@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -327,18 +326,15 @@ func TestStrictMatch_RedactedQueryParamAndPath(t *testing.T) {
 
 func TestKeyedDefaultMode_RedactedPathSegmentAndPoolOrder(t *testing.T) {
 	useTestURLRedaction(t)
-	t.Setenv(provenswitch.Env, "")
 	ctx := context.Background()
 	h := newHTTP()
 
 	for _, tc := range []struct {
-		name        string
-		autoDynamic bool
-		urlNoise    []string
+		name     string
+		urlNoise []string
 	}{
-		{name: "autoDynamic_off", autoDynamic: false, urlNoise: nil},
-		{name: "autoDynamic_on", autoDynamic: true, urlNoise: nil},
-		{name: "with_urlNoise", autoDynamic: false, urlNoise: []string{"^/unused$"}},
+		{name: "no_urlNoise", urlNoise: nil},
+		{name: "with_urlNoise", urlNoise: []string{"^/unused$"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			redTok := testRedactURL("real_path_tok")
@@ -347,7 +343,7 @@ func TestKeyedDefaultMode_RedactedPathSegmentAndPoolOrder(t *testing.T) {
 			db := keyedDB(m)
 
 			live := sent("/v1/real_path_tok/events", map[string]string{"Content-Type": "application/json"}, `{"k":1}`)
-			ok, served, diag, err := h.match(ctx, live, db, nil, nil, tc.urlNoise, tc.autoDynamic, false, false, false, false)
+			ok, served, diag, err := h.match(ctx, live, db, nil, nil, tc.urlNoise, false)
 			if err != nil {
 				t.Fatalf("match error: %v", err)
 			}
@@ -365,7 +361,7 @@ func TestKeyedDefaultMode_RedactedPathSegmentAndPoolOrder(t *testing.T) {
 		db := keyedDB(first, second)
 
 		live := sent("/v1/real_path_tok/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
-		ok, served, diag, err := h.match(ctx, live, db, nil, nil, nil, false, false, false, false, false)
+		ok, served, diag, err := h.match(ctx, live, db, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("match error: %v", err)
 		}
@@ -385,12 +381,12 @@ func TestKeyedDefaultMode_RedactedPathSegmentAndPoolOrder(t *testing.T) {
 
 		// Call token B first -> must get second-redacted, NOT first-redacted!
 		liveB := sent("/v1/real_path_tok_b/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
-		ok, served, diag, err := h.match(ctx, liveB, db, nil, nil, nil, false, false, false, false, false)
+		ok, served, diag, err := h.match(ctx, liveB, db, nil, nil, nil, false)
 		if err != nil || !ok || served == nil || served.Name != "second-redacted" {
 			t.Fatalf("token B: ok=%v served=%v diag=%+v err=%v, want second-redacted", ok, served, diag, err)
 		}
 		liveA := sent("/v1/real_path_tok_a/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
-		ok, served, diag, err = h.match(ctx, liveA, db, nil, nil, nil, false, false, false, false, false)
+		ok, served, diag, err = h.match(ctx, liveA, db, nil, nil, nil, false)
 		if err != nil || !ok || served == nil || served.Name != "first-redacted" {
 			t.Fatalf("token A: ok=%v served=%v diag=%+v err=%v, want first-redacted", ok, served, diag, err)
 		}
@@ -405,7 +401,7 @@ func TestKeyedDefaultMode_RedactedPathSegmentAndPoolOrder(t *testing.T) {
 		db := keyedDB(first, second)
 
 		live := sent("/v1/real_path_tok_a/events", map[string]string{"Content-Type": "application/json"}, `{"same":true}`)
-		ok, served, diag, err := h.match(ctx, live, db, nil, nil, nil, false, false, false, false, false)
+		ok, served, diag, err := h.match(ctx, live, db, nil, nil, nil, false)
 		if err != nil || !ok || served == nil || served.Name != "first-redacted" {
 			t.Fatalf("pool order violated for identical redacted URL: ok=%v served=%v diag=%+v err=%v, want first-redacted", ok, served, diag, err)
 		}
@@ -432,18 +428,13 @@ func TestRedactedURL_AmbiguousFailsClosedInBothModes(t *testing.T) {
 		return m1, m2
 	}
 
-	for _, proven := range []string{"", "1"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			m1, m2 := mkPair()
-			db := keyedDB(m1, m2)
-			live := sent("/v1/x?a=alpha&b=bravo", ct, "")
-			live.method = "GET"
-			ok, served, _, err := h.match(context.Background(), live, db, nil, nil, nil, false, false, false, false, false)
-			if ok || served != nil || err == nil || !strings.Contains(err.Error(), "ambiguous") {
-				t.Fatalf("proven=%q: ok=%v served=%v err=%v; want ambiguous miss error", proven, ok, served, err)
-			}
-		})
+	m1, m2 := mkPair()
+	db := keyedDB(m1, m2)
+	live := sent("/v1/x?a=alpha&b=bravo", ct, "")
+	live.method = "GET"
+	ok, served, _, err := h.match(context.Background(), live, db, nil, nil, nil, false)
+	if ok || served != nil || err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("ambiguous redacted URL: ok=%v served=%v err=%v; want ambiguous miss error", ok, served, err)
 	}
 }
 
@@ -616,7 +607,6 @@ func TestRedactedURL_AuxiliaryPathsAndMutantGuards(t *testing.T) {
 	})
 
 	t.Run("ClosestOnAnotherRoute_false_when_closest_mock_matches_modulo_redacted_path", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		redTok := testRedactURL("real_path_tok")
 		m := recorded("closest-red", "/v1/"+redTok+"/events", map[string]string{"Content-Type": "application/json"}, `{"expected":1}`)
 		m.Noise = redactedNoiseFor(redTok)
@@ -626,7 +616,7 @@ func TestRedactedURL_AuxiliaryPathsAndMutantGuards(t *testing.T) {
 			t.Fatalf("NewRequest: %v", err)
 		}
 		reqHTTP.Header.Set("Content-Type", "application/json")
-		report := h.buildHTTPMismatchReportRouted(ctx, reqHTTP, []byte(`{"expected":2}`), nil, []*models.Mock{m}, nil, nil, nil, false, &matchDiag{phase: models.MatchPhaseBody})
+		report := h.buildHTTPMismatchReportRouted(ctx, reqHTTP, []byte(`{"expected":2}`), nil, []*models.Mock{m}, nil, nil, nil, &matchDiag{phase: models.MatchPhaseBody})
 		if report == nil {
 			t.Fatal("buildHTTPMismatchReportRouted returned nil")
 		}
@@ -636,7 +626,6 @@ func TestRedactedURL_AuxiliaryPathsAndMutantGuards(t *testing.T) {
 	})
 
 	t.Run("pass1_absent_header_fallback_matches_redacted_query_and_path", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		models.RegisterAbsentHeaderNamePolicy(func(name string, _ []string) bool {
 			return name == "x-apm-span"
 		})
@@ -825,7 +814,8 @@ func TestRedactedURL_SigV4PresignedScopeInDefaultMode(t *testing.T) {
 		u := "/bkt/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=" +
 			url.QueryEscape("AKIA_LIVE_KEY_999/20130524/"+region+"/"+service+"/aws4_request") +
 			"&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=" + liveSig
-		r := sent(u, ct, "")
+		r := sent(u, nil, "")
+		r.header.Set("Host", "s3.us-east-1.amazonaws.com")
 		r.method = "GET"
 		return r
 	}

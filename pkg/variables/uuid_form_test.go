@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The api-server's create flow under keploy record's carry: each test's
@@ -247,46 +246,40 @@ func TestTable_AGroupOfTwoMintedUUIDsEqualByChanceBinds(t *testing.T) {
 			{"T's id named no learned value", true, id(formTLive, nil, ""), false, false},
 		}
 	}
-	for _, sw := range []string{"1", ""} {
-		t.Run("KEPLOY_PROVEN="+sw, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, sw)
-			for _, r := range rows(t) {
-				t.Run(r.name, func(t *testing.T) {
-					tb := carriedTable(t, r.carried)
-					bad, with, _, ok := tb.BindAll(tb.Gen(), r.call)
-					if want := r.on && sw == "1" || r.off && sw == ""; ok != want {
-						t.Fatalf("bound %v, want %v (bad %+v beside %+v)", ok, want, bad, with)
-					}
-				})
+	for _, r := range rows(t) {
+		t.Run(r.name, func(t *testing.T) {
+			tb := carriedTable(t, r.carried)
+			bad, with, _, ok := tb.BindAll(tb.Gen(), r.call)
+			if want := r.on; ok != want {
+				t.Fatalf("bound %v, want %v (bad %+v beside %+v)", ok, want, bad, with)
 			}
-			// One test, its audit id's group #2 equal to its own app id's.
-			t.Run("the same test's two minted ids", func(t *testing.T) {
-				var tb Table
-				tb.StartOpeningTest("TestT", func() {}, nil, nil, nil)
-				if bad, with, _, ok := tb.BindAll(tb.Gen(), tOwn("appId").binds(t)); !ok {
-					t.Fatalf("T's app id did not bind: %+v beside %+v", bad, with)
-				}
-				aud := idBind{field: "documents.0._id", live: formAudL, recorded: formAud, of: formAud, names: []string{"_id"}}
-				_, with, _, ok := tb.BindAll(tb.Gen(), aud.binds(t))
-				if ok != (sw == "1") {
-					t.Fatalf("the audit id bound %v beside %+v, want %v", ok, with, sw == "1")
-				}
-				// In one call, too.
-				var one Table
-				_, with, _, ok = one.BindAll(one.Gen(), callBinds(t, tOwn("appId"), aud))
-				if ok != (sw == "1") {
-					t.Fatalf("in one call, the two ids bound %v beside %+v, want %v", ok, with, sw == "1")
-				}
-			})
 		})
 	}
+	// One test, its audit id's group #2 equal to its own app id's.
+	t.Run("the same test's two minted ids", func(t *testing.T) {
+		var tb Table
+		tb.StartOpeningTest("TestT", func() {}, nil, nil, nil)
+		if bad, with, _, ok := tb.BindAll(tb.Gen(), tOwn("appId").binds(t)); !ok {
+			t.Fatalf("T's app id did not bind: %+v beside %+v", bad, with)
+		}
+		aud := idBind{field: "documents.0._id", live: formAudL, recorded: formAud, of: formAud, names: []string{"_id"}}
+		_, with, _, ok := tb.BindAll(tb.Gen(), aud.binds(t))
+		if !ok {
+			t.Fatalf("the audit id bound %v beside %+v, want true", ok, with)
+		}
+		// In one call, too.
+		var one Table
+		_, with, _, ok = one.BindAll(one.Gen(), callBinds(t, tOwn("appId"), aud))
+		if !ok {
+			t.Fatalf("in one call, the two ids bound %v beside %+v, want true", ok, with)
+		}
+	})
 }
 
 // #5153's shape stays word by word with no evidence held elsewhere, named
 // or not: "<P>/7" and "<Q>/7" where "<B>/3" and "<D>/5" were recorded, each
 // UUID one value by its form, leave "7" its own value, refused.
 func TestTable_AWordBesideAUUIDByItsFormIsItsOwnValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const (
 		recB  = "c9bf9e57-1685-4c89-bafb-ff5af830be8a"
 		recD  = "aabbccdd-eeff-4a11-9b22-334455667788"
@@ -314,7 +307,6 @@ func TestTable_AWordBesideAUUIDByItsFormIsItsOwnValue(t *testing.T) {
 // Clock reads bound at words of a time stamp, as today: a shared word of two
 // reads made an hour apart is refused, of two made in one second it binds.
 func TestTable_ClockWordsBesideTheUUIDForm(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	at := time.Date(2026, 11, 11, 1, 2, 3, 0, time.UTC)
 	read := func(d time.Duration) []models.ClockRead {
 		return []models.ClockRead{{At: at.Add(d), Res: time.Second}}

@@ -156,10 +156,11 @@ func TestMatchCommand_LiteralDriftPicksTheRightShape(t *testing.T) {
 	const shape = "SELECT `id`, `email` FROM `customers` WHERE `id` = '%s'"
 	const decoy = "SELECT `id`, `email` FROM `couriers` WHERE `id` = '%s'"
 
-	db := &fakeMockDb{session: []*models.Mock{
-		readbackMock("m-decoy", fmt.Sprintf(decoy, "1dc32a3c-a50c-5e92-9797-a6b6c4c7156e"), "decoy-row", zeroTime()),
-		readbackMock("m-target", fmt.Sprintf(shape, "1dc32a3c-a50c-5e92-9797-a6b6c4c7156e"), "target-row", zeroTime()),
-	}}
+	decoyMock := readbackMock("m-decoy", fmt.Sprintf(decoy, "1dc32a3c-a50c-5e92-9797-a6b6c4c7156e"), "decoy-row", zeroTime())
+	decoyMock.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+	targetMock := readbackMock("m-target", fmt.Sprintf(shape, "1dc32a3c-a50c-5e92-9797-a6b6c4c7156e"), "target-row", zeroTime())
+	targetMock.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+	db := &fakeMockDb{session: []*models.Mock{decoyMock, targetMock}}
 	eng := schemanoise.New(mysqlNoiseAdapter{}, false, false)
 
 	live := comQueryReq(fmt.Sprintf(shape, "2a22d715-4799-5150-80d6-a0dd935fbda2"))

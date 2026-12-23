@@ -4,13 +4,12 @@ import (
 	"context"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/realclient"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
-// reportRealRun says, as a recording ends under the proven switch with a
+// reportRealRun says, as a recording ends with a
 // mock.real list, what keploy could neither capture nor relay as real
 // (capture_incomplete, design v14 §3.2): no test case holds what those
 // connections carried, and capture is never silent. The recording is
@@ -107,9 +106,9 @@ func sessionEnd(stopReason string, agentHeldBack, captureLossy, storeWrote, agen
 }
 
 // mockReal is keploy.yml mock.real as the recorder reads it: only under the
-// proven switch, and none without a config.
+// exact serving, and none without a config.
 func (r *Recorder) mockReal() []string {
-	if !provenswitch.On() || r.config == nil {
+	if r.config == nil {
 		return nil
 	}
 	return r.config.Mock.Real

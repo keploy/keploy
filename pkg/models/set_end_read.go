@@ -12,7 +12,7 @@ const SetEndReadQuery = "setend"
 
 // WithSetEndRead marks ctx as keploy test's read of a test set's end: the
 // misses of the calls its application made after the set's last test, read
-// once that test is over (the replay's unclaimed calls, proven switch). The
+// once that test is over (the replay's unclaimed calls, exact serving). The
 // agent then has every parser that holds a call for a test of the set file
 // its miss before the read (integrations.SetEndFiler): no test of the set is
 // left to answer it. Every other read of the misses, a test's end among them,

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // strictRejectAsBefore is StrictRejectRecordedJSONBody as it was before it
@@ -109,42 +108,39 @@ func TestARecordingWithNoLearnedNoiseIsComparedUnderTheCallersOwnNoise(t *testin
 		{"header.x-trace": {}, "url.query.at": {}},
 		{"body.tags": {}, "header.x-trace": {}},
 	}
-	for _, proven := range []string{"", "1"} {
-		t.Setenv(provenswitch.Env, proven)
-		for _, strict := range []bool{false, true} {
-			for _, viaBodies := range []bool{false, true} {
-				for si, stored := range storeds {
-					for ui, user := range users {
-						for li, live := range lives {
-							spy := &knownSpy{fakeAdapter: fakeAdapter{body: []byte(recorded), hasBody: true, stored: stored}}
-							var a Adapter = spy
-							if viaBodies {
-								a = knownBodySpy{spy}
+	for _, strict := range []bool{false, true} {
+		for _, viaBodies := range []bool{false, true} {
+			for si, stored := range storeds {
+				for ui, user := range users {
+					for li, live := range lives {
+						spy := &knownSpy{fakeAdapter: fakeAdapter{body: []byte(recorded), hasBody: true, stored: stored}}
+						var a Adapter = spy
+						if viaBodies {
+							a = knownBodySpy{spy}
+						}
+						e := New(a, false, strict)
+						userBefore, storedBefore := maps.Clone(user), maps.Clone(stored)
+						wantOK, wantDrift := strictRejectAsBefore(e, nil, NewJSONBody([]byte(recorded)), true, NewJSONBody([]byte(live)), user)
+						spy.known = nil
+						gotOK, gotDrift := e.StrictRejectRecordedJSONBody(nil, NewJSONBody([]byte(recorded)), true, NewJSONBody([]byte(live)), user)
+						name := func() string {
+							return fmt.Sprintf("proven=%q strict=%v bodies=%v stored#%d user#%d live#%d", "1", strict, viaBodies, si, ui, li)
+						}
+						if gotOK != wantOK || !reflect.DeepEqual(gotDrift, wantDrift) {
+							t.Errorf("%s: got (%v, %v), before (%v, %v)", name(), gotOK, gotDrift, wantOK, wantDrift)
+						}
+						if !reflect.DeepEqual(user, userBefore) || !reflect.DeepEqual(stored, storedBefore) {
+							t.Errorf("%s: the compare wrote to its noise: user %v (was %v), stored %v (was %v)", name(), user, userBefore, stored, storedBefore)
+						}
+						if !strict && len(stored) == 0 {
+							continue // not compared
+						}
+						if len(StripBodyPrefix(stored)) == 0 {
+							if mapPointer(spy.known) != mapPointer(user) {
+								t.Errorf("%s: nothing learned, yet the compare got a noise set of its own, not the caller's", name())
 							}
-							e := New(a, false, strict)
-							userBefore, storedBefore := maps.Clone(user), maps.Clone(stored)
-							wantOK, wantDrift := strictRejectAsBefore(e, nil, NewJSONBody([]byte(recorded)), true, NewJSONBody([]byte(live)), user)
-							spy.known = nil
-							gotOK, gotDrift := e.StrictRejectRecordedJSONBody(nil, NewJSONBody([]byte(recorded)), true, NewJSONBody([]byte(live)), user)
-							name := func() string {
-								return fmt.Sprintf("proven=%q strict=%v bodies=%v stored#%d user#%d live#%d", proven, strict, viaBodies, si, ui, li)
-							}
-							if gotOK != wantOK || !reflect.DeepEqual(gotDrift, wantDrift) {
-								t.Errorf("%s: got (%v, %v), before (%v, %v)", name(), gotOK, gotDrift, wantOK, wantDrift)
-							}
-							if !reflect.DeepEqual(user, userBefore) || !reflect.DeepEqual(stored, storedBefore) {
-								t.Errorf("%s: the compare wrote to its noise: user %v (was %v), stored %v (was %v)", name(), user, userBefore, stored, storedBefore)
-							}
-							if !strict && len(stored) == 0 {
-								continue // not compared
-							}
-							if len(StripBodyPrefix(stored)) == 0 {
-								if mapPointer(spy.known) != mapPointer(user) {
-									t.Errorf("%s: nothing learned, yet the compare got a noise set of its own, not the caller's", name())
-								}
-							} else if user != nil && mapPointer(spy.known) == mapPointer(user) {
-								t.Errorf("%s: learned noise, yet the compare got the caller's own noise", name())
-							}
+						} else if user != nil && mapPointer(spy.known) == mapPointer(user) {
+							t.Errorf("%s: learned noise, yet the compare got the caller's own noise", name())
 						}
 					}
 				}

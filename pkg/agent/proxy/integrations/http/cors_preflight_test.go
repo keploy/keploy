@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -73,7 +72,6 @@ func isPhase(t *testing.T, where string, m *models.Mock) bool {
 // as asked, owned by none), by both recorders; the call it guards is the
 // test's data, as before.
 func TestAnAllowedCORSPreflightIsRecordedAsAPhaseOfTheCallItGuards(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for path, m := range recordBoth(t, preflightReq, preflightAllowed) {
 		if !isPhase(t, path+" preflight", m) {
 			t.Errorf("%s: an allowed CORS preflight is recorded as the test's data", path)
@@ -91,7 +89,6 @@ func TestAnAllowedCORSPreflightIsRecordedAsAPhaseOfTheCallItGuards(t *testing.T)
 // OPTIONS, and a preflight the server refused (the browser never made the
 // call: the refusal is what the test got) stay the test's data.
 func TestOnlyAnAllowedCORSPreflightIsAPhase(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for name, ex := range map[string][2]string{
 		"an app's own OPTIONS":                {strings.Replace(preflightReq, "Access-Control-Request-Method: POST\r\n", "", 1), preflightAllowed},
 		"an OPTIONS with no Origin":           {strings.Replace(preflightReq, "Origin: http://localhost:3000\r\n", "", 1), preflightAllowed},
@@ -102,16 +99,6 @@ func TestOnlyAnAllowedCORSPreflightIsAPhase(t *testing.T) {
 			if isPhase(t, name+", "+path, m) {
 				t.Errorf("%s (%s): recorded as a phase", name, path)
 			}
-		}
-	}
-}
-
-// Without the proven switch a preflight is recorded as every exchange was.
-func TestWithoutTheSwitchACORSPreflightIsRecordedAsBefore(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	for path, m := range recordBoth(t, preflightReq, preflightAllowed) {
-		if isPhase(t, path, m) {
-			t.Errorf("%s: a preflight is recorded as a phase without the switch", path)
 		}
 	}
 }

@@ -497,7 +497,7 @@ func (p *pushedIndex) Endpoint() string {
 
 // UsePushed makes the agent name container destinations from the lists its
 // keploy CLI gives it (ApplySnapshot): a docker-mode agent, which cannot read
-// Docker, calls it at its start, under the proven switch.
+// Docker, calls it at its start, .
 func UsePushed() {
 	Default.mu.Lock()
 	defer Default.mu.Unlock()

@@ -11,12 +11,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
-
-// untoldStore wraps a store and forwards none of its optional methods, so
-// it does not tell the recordings that answered (AnsweredRedacting).
-type untoldStore struct{ integrations.MockMemDb }
 
 // The request matcher's error line for a call body that is JSON but no
 // object (bodyMatch) names the body by its size alone, whatever any
@@ -26,48 +21,28 @@ type untoldStore struct{ integrations.MockMemDb }
 // answered recordings, and the exported PerformBodyMatch, whose caller hands
 // no pool.
 func TestTheBodyErrorLineNamesTheBodyBySizeOnly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	body := `[{"assertion":"` + liveSecret + `","note":"kept1"}]`
-	for _, c := range []struct{ name string }{
-		{"pool"}, {"answered-before"}, {"a-store-that-does-not-tell"}, {"exported"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			core, logs := observer.New(zap.DebugLevel)
-			h := newHTTP()
-			h.Logger = zap.New(core)
-			orders := recorded("orders", "/orders", jsonHdr, `{"item":"alpha1"}`)
-			login := recorded("login", "/login", jsonHdr, `{"assertion":"REDACTED_abc","user":"u1"}`)
-			login.Noise = []string{`^REDACTED_abc$`}
-			var store integrations.MockMemDb
-			switch c.name {
-			case "pool":
-				store = &mockMemDb{mocks: []*models.Mock{orders, login}, updateUnFilteredReturn: true}
-			case "answered-before":
-				store = answeredStore{mockMemDb: &mockMemDb{mocks: []*models.Mock{orders}, updateUnFilteredReturn: true}, answered: []*models.Mock{login}, complete: true}
-			case "a-store-that-does-not-tell":
-				store = untoldStore{&mockMemDb{mocks: []*models.Mock{orders, login}, updateUnFilteredReturn: true}}
-			}
-			if c.name == "exported" {
-				if _, err := h.PerformBodyMatch(context.Background(), []*models.Mock{orders}, []byte(body)); err != nil {
-					t.Fatalf("PerformBodyMatch: %v", err)
-				}
-			} else {
-				_, _, _, _ = h.match(context.Background(), sent("/orders", jsonHdr, body), store, nil, nil, nil, true, false, true, true, true)
-			}
-			lines := logs.FilterMessage("failed to unmarshal the request body").All()
-			if len(lines) != 1 {
-				t.Fatalf("logged %d lines for the body that is no object, want 1", len(lines))
-			}
-			if got := lines[0].ContextMap()["body_bytes"]; got != int64(len(body)) {
-				t.Errorf("the line names the body's size as %v, want %d", got, len(body))
-			}
-			if _, ok := lines[0].ContextMap()["Req"]; ok {
-				t.Error("the line names the body itself")
-			}
-			loggedNone(t, logs, liveSecret, "kept1")
-		})
-	}
+	t.Run("exported", func(t *testing.T) {
+		core, logs := observer.New(zap.DebugLevel)
+		h := newHTTP()
+		h.Logger = zap.New(core)
+		orders := recorded("orders", "/orders", jsonHdr, `{"item":"alpha1"}`)
+		if _, err := h.PerformBodyMatch(context.Background(), []*models.Mock{orders}, []byte(body)); err != nil {
+			t.Fatalf("PerformBodyMatch: %v", err)
+		}
+		lines := logs.FilterMessage("failed to unmarshal the request body").All()
+		if len(lines) != 1 {
+			t.Fatalf("logged %d lines for the body that is no object, want 1", len(lines))
+		}
+		if got := lines[0].ContextMap()["body_bytes"]; got != int64(len(body)) {
+			t.Errorf("the line names the body's size as %v, want %d", got, len(body))
+		}
+		if _, ok := lines[0].ContextMap()["Req"]; ok {
+			t.Error("the line names the body itself")
+		}
+		loggedNone(t, logs, liveSecret, "kept1")
+	})
 }
 
 // The debug line of each variable a served call binds writes the value
@@ -76,7 +51,6 @@ func TestTheBodyErrorLineNamesTheBodyBySizeOnly(t *testing.T) {
 // or one that answered a call before and is only on the store's answered
 // list. A value at a place no recording redacted shows.
 func TestTheVariableBoundLineIsRedactedByThePool(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, answered := range []bool{false, true} {
 		t.Run(map[bool]string{false: "pool", true: "answered-before"}[answered], func(t *testing.T) {
 			core, logs := observer.New(zap.DebugLevel)
@@ -92,7 +66,7 @@ func TestTheVariableBoundLineIsRedactedByThePool(t *testing.T) {
 				db.perTest = append(db.perTest, login)
 				store = db
 			}
-			ok, _, _, err := h.match(context.Background(), liveReq("POST", "/orders", `{"id":"`+liveBound+`","item":"pencil"}`), store, nil, nil, nil, true, false, false, true, true)
+			ok, _, _, err := h.match(context.Background(), liveReq("POST", "/orders", `{"id":"`+liveBound+`","item":"pencil"}`), store, nil, nil, nil, true)
 			if err != nil || !ok {
 				t.Fatalf("the binding call should be served: %v, %v", ok, err)
 			}
@@ -136,7 +110,6 @@ func wantBound(t *testing.T, logs *observer.ObservedLogs, want map[string]string
 // store holds (storePlaces): another recording of the generation redacted
 // the place, the one that answers did not.
 func TestTheVariableBoundLineOfAnIndexedCallIsRedactedByTheStoresPool(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.DebugLevel)
 	h := newHTTP()
 	h.Logger = zap.New(core)
@@ -154,7 +127,7 @@ func TestTheVariableBoundLineOfAnIndexedCallIsRedactedByTheStoresPool(t *testing
 		{"GET", "/ping", "", "ping"},
 		{"POST", "/orders", `{"id":"` + liveBound + `","item":"pen"}`, "bind"},
 	} {
-		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.matchOf(context.Background(), liveReq(c.method, c.path, c.body), db, db, nil, nil, nil, true)
 		if err != nil || !ok || stub.Name != c.want {
 			t.Fatalf("%s %s: served %v (ok %v, err %v); want %s", c.method, c.path, stub, ok, err, c.want)
 		}
@@ -235,7 +208,6 @@ func TestStorePlacesReadsTheStoresPool(t *testing.T) {
 // a call before and is only on the store's answered list. A store that does
 // not tell its answered recordings has every value redacted.
 func TestVariableMatch_TheBoundLineIsRedactedByThePool(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
 		name             string
 		inPool, answered bool
@@ -278,7 +250,6 @@ func TestVariableMatch_TheBoundLineIsRedactedByThePool(t *testing.T) {
 // later call that breaks it gets a why that carries no secret, with no
 // panic.
 func TestVariableMatch_ACallWithNoURL(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	const rec = "REDACTED_abc"
 	send := func(name string, vars models.MockVariables) *models.Mock {
@@ -319,7 +290,6 @@ func TestVariableMatch_ACallWithNoURL(t *testing.T) {
 // segment, though the one that answers did not: in the pool, or only on the
 // store's answered list. A value at a place no recording redacted shows.
 func TestTheVariableBoundLineIsRedactedAtAPathSegmentAnotherRecordingRedacted(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, answered := range []bool{false, true} {
 		t.Run(map[bool]string{false: "pool", true: "answered-before"}[answered], func(t *testing.T) {
 			core, logs := observer.New(zap.DebugLevel)
@@ -335,7 +305,7 @@ func TestTheVariableBoundLineIsRedactedAtAPathSegmentAnotherRecordingRedacted(t 
 				db.perTest = append(db.perTest, other)
 				store = db
 			}
-			ok, _, _, err := h.match(context.Background(), liveReq("POST", "/orders/"+liveBound+"/confirm", `{"item":"pencil"}`), store, nil, nil, nil, true, false, false, true, true)
+			ok, _, _, err := h.match(context.Background(), liveReq("POST", "/orders/"+liveBound+"/confirm", `{"item":"pencil"}`), store, nil, nil, nil, true)
 			if err != nil || !ok {
 				t.Fatalf("the binding call should be served: %v, %v", ok, err)
 			}

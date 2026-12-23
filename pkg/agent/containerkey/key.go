@@ -32,9 +32,9 @@
 // container's instance and the scope it was used in (InstanceKey,
 // ScopeKey), and handed to the parsers with the connection (FromContext).
 // It stands in for the address where a matcher compares one: S1 compares it
-// in place of the Host. A recording made without the proven switch, or of a
-// destination that is not a container, has no key, and is compared by its
-// address as before.
+// in place of the Host. A recording without container metadata, or of a
+// destination that is not a container, has no key and is compared by its
+// address.
 package containerkey
 
 import (

@@ -13,7 +13,7 @@ var ErrReadinessUnsupported = errors.New("keploy's agent cannot tell when the ap
 
 // AppReadiness is the agent's answer to whether the application keploy test
 // runs is ready, and whether its start is going on (GET
-// /agent/app/readiness, under the proven switch; design v14 §8.4, row W6).
+// /agent/app/readiness, ; design v14 §8.4, row W6).
 // keploy test fires its first test once the application listens where that
 // test dials, and calls a start that moves none of the progress below across
 // its watchdog's count a stall: its test set is not judged.

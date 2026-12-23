@@ -10,7 +10,7 @@ import (
 // the view built once, a recording a parser parsed once) is recomputed the
 // way it was before it was kept, and any difference panics. On in the
 // proxy's and the parsers' rows and wherever KEPLOY_EXACT_VIEW_VERIFY=1
-// (CI's lanes under the proven switch; the agent takes it from its
+// (CI's lanes ; the agent takes it from its
 // --exact-view-verify flag, pkg/agent/proxy.SetExactViewVerify); off in a
 // user's run, where the recomputation is the cost the kept read saves.
 var ExactViewVerify atomic.Bool

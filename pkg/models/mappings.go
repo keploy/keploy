@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"gopkg.in/yaml.v3"
 )
 
@@ -15,7 +14,7 @@ const MappingKind = "TestMocksMapping"
 
 // MappingSourceKeployTest is the Mapping.Source of a mappings.yaml keploy test
 // wrote: what a replay's passing tests consumed, not what each test recorded.
-// Under the proven switch it does not say what a test owns.
+// it does not say what a test owns.
 const MappingSourceKeployTest = "keploy test"
 
 // MockEntry represents a single mock entry with its name and kind.
@@ -27,7 +26,7 @@ type MockEntry struct {
 	ResTimestampMock string `json:"resTimestampMock,omitempty" yaml:"resTimestampMock,omitempty" bson:"res_timestamp_mock,omitempty"`
 	Start            string `json:"start,omitempty" yaml:"start,omitempty" bson:"start,omitempty"`
 	// Key is, for a start-up: or worker: entry keploy mock record wrote
-	// under the proven switch, the key of the claim active when it was
+	// the key of the claim active when it was
 	// recorded; for a worker: entry moved out of a test's list, the key the
 	// move names, else that test's, else the entry's own
 	// (MappingDb.MoveToWorker). Replay serves it only while a test process of
@@ -44,7 +43,7 @@ type MockEntry struct {
 	// A replay requires it only once keploy has stopped the set's
 	// application, and never waits for it before.
 	AtStop bool `json:"atStop,omitempty" yaml:"atStop,omitempty" bson:"at_stop,omitempty"`
-	// Group is, under the proven switch, the concurrency group of a mock
+	// Group is, the concurrency group of a mock
 	// recorded while several tests' requests were open (Mapping.Groups):
 	// the test that lists it is the one whose request came first, which
 	// time alone cannot tell made it. keploy record's full round shares it
@@ -53,68 +52,61 @@ type MockEntry struct {
 	// lists it. Empty for a mock recorded while one test's request was
 	// open, or none.
 	Group string `json:"group,omitempty" yaml:"group,omitempty" bson:"group,omitempty"`
-	// Unresolved says, under the proven switch, that keploy record's full
+	// Unresolved says, that keploy record's full
 	// round could not tell which test of its group made this mock's call,
 	// and charged the test that lists it now (it placed it there, not time):
 	// MockEntryUnresolvedAmbiguous, which every replay charges a test that
 	// lists it with, or MockEntryUnresolvedUnproven.
 	Unresolved string `json:"unresolved,omitempty" yaml:"unresolved,omitempty" bson:"unresolved,omitempty"`
-	// Reason says why keploy placed this entry where it is (a routing at
-	// record, a move by record's judging), in words with its undo; written
-	// under the proven switch, and, without it, on a worker-scope entry a
-	// user's worker-mock rule marked (WorkerRuleReason). Like every field of an
-	// entry, it is read and kept by each rewrite of mappings.yaml, whatever
-	// the switch.
+	// Reason says why keploy placed this entry where it is (a routing at record,
+	// a move by record's judging), in words with its undo; written and, without
+	// it, on a worker-scope entry a user's worker-mock rule marked
+	// (WorkerRuleReason). Like every field of an entry, it is read and kept by
+	// each rewrite of mappings.yaml, whatever.
 	Reason string `json:"reason,omitempty" yaml:"reason,omitempty" bson:"reason,omitempty"`
-	// Owner is, on a worker-scope entry record's judging moved out of a
-	// test's list (MappingDb.MoveToWorker, under the proven switch), the test
-	// it was moved from: the test whose window recorded it (the
-	// compatibility audit's B4). Empty on every other entry. Read and kept by
-	// each rewrite of mappings.yaml, whatever the switch.
+	// Owner is, on a worker-scope entry record's judging moved out of a test's
+	// list (MappingDb.MoveToWorker, the test it was moved from: the test whose
+	// window recorded it (the compatibility audit's B4). Empty on every other
+	// entry. Read and kept by each rewrite of mappings.yaml, whatever.
 	Owner string `json:"owner,omitempty" yaml:"owner,omitempty" bson:"owner,omitempty"`
 	// Drift says, on a moved entry, that the move rests on its Owner's
-	// quarantine: the pairing that moved it drifted, which holds the
-	// recording against its Owner, so the move is kept only while the Owner
-	// does not run. Judging quarantines such an Owner as
-	// keploy/unseparable_write (keploy cannot tell the Owner's own write
-	// from the call), or for a failure of its own; a confirming round that
-	// does not confirm the move undoes it. record's judging sets Drift on the
-	// moves it passes MoveToWorker. A replay under the switch that runs the
-	// Owner (its quarantine no longer applies: its test was edited, or
-	// verdicts.yaml lost its entry) gives the entry back to the Owner's own
-	// list: today's rule, failing closed. An exact move (no Drift) keeps its
-	// Owner running beside it, as judging kept it. Read and kept by each
-	// rewrite, whatever the switch.
+	// quarantine: the pairing that moved it drifted, which holds the recording
+	// against its Owner, so the move is kept only while the Owner does not run.
+	// Judging quarantines such an Owner as keploy/unseparable_write (keploy
+	// cannot tell the Owner's own write from the call), or for a failure of its
+	// own; a confirming round that does not confirm the move undoes it. record's
+	// judging sets Drift on the moves it passes MoveToWorker. A replay that runs
+	// the Owner (its quarantine no longer applies: its test was edited, or
+	// verdicts.yaml lost its entry) gives the entry back to the Owner's own list:
+	// today's rule, failing closed. An exact move (no Drift) keeps its Owner
+	// running beside it, as judging kept it. Read and kept by each rewrite,
+	// whatever.
 	Drift bool `json:"drift,omitempty" yaml:"drift,omitempty" bson:"drift,omitempty"`
-	// Trails is, on a worker-scope entry record's judging moved out of a
-	// test's list (MappingDb.MoveToWorker, under the proven switch), the ID
-	// of the earlier test whose call the entry trails: the application
-	// made it for that test once it had answered it (a clean-up it runs in
-	// the background, such as deleting what the test made), so its request
-	// carries a value that test's own call sent. Judging writes it only on
-	// proof, and the entry's Reason says which proof held. Under the switch
-	// keploy mock replay tells the agent (models.ScopeTableReq.Trails), and
-	// the learn step reads the places that test's own list left the run as
-	// the call's own (learn.Trail): only that test's, every other test's
-	// stays outside the call's scope. Empty on every other entry, and an
-	// entry given back to its Owner drops it. Read and kept by each rewrite,
-	// whatever the switch.
+	// Trails is, on a worker-scope entry record's judging moved out of a test's
+	// list (MappingDb.MoveToWorker, the ID of the earlier test whose call the
+	// entry trails: the application made it for that test once it had answered it
+	// (a clean-up it runs in the background, such as deleting what the test
+	// made), so its request carries a value that test's own call sent. Judging
+	// writes it only on proof, and the entry's Reason says which proof held.
+	// Keploy mock replay tells the agent (models.ScopeTableReq.Trails), and the
+	// learn step reads the places that test's own list left the run as the call's
+	// own (learn.Trail): only that test's, every other test's stays outside the
+	// call's scope. Empty on every other entry, and an entry given back to its
+	// Owner drops it. Read and kept by each rewrite, whatever.
 	Trails string `json:"trails,omitempty" yaml:"trails,omitempty" bson:"trails,omitempty"`
-	// Rule is, on a worker-scope entry a rule the user declared in
-	// keploy.yml placed there (keploy mock record, under the proven switch),
-	// that rule as "<id>@<first 8 hex of its digest>". Empty on every other
-	// entry, and an entry given back to its list drops it. Read and kept by
-	// each rewrite, whatever the switch. Not Group, which is the concurrency
-	// group.
+	// Rule is, on a worker-scope entry a rule the user declared in keploy.yml
+	// placed there (keploy mock record, that rule as "<id>@<first 8 hex of its
+	// digest>". Empty on every other entry, and an entry given back to its list
+	// drops it. Read and kept by each rewrite, whatever. Not Group, which is the
+	// concurrency group.
 	Rule string `json:"rule,omitempty" yaml:"rule,omitempty" bson:"rule,omitempty"`
-	// Sources is, on an entry of any list whose recording a source rule the
-	// user declared in keploy.yml matched (kind clock or minted; keploy mock
-	// record, under the proven switch, before its full round), the source
-	// each rule gives one field of the request (DeclaredSource). keploy
-	// mock replay tells the agent (models.ScopeTableReq.Sources), whose
-	// learn step decides such a field by it. Empty on every other entry.
-	// Read and kept by each rewrite, whatever the switch, and kept by a
-	// move to worker:.
+	// Sources is, on an entry of any list whose recording a source rule the user
+	// declared in keploy.yml matched (kind clock or minted; keploy mock record,
+	// before its full round), the source each rule gives one field of the request
+	// (DeclaredSource). keploy mock replay tells the agent
+	// (models.ScopeTableReq.Sources), whose learn step decides such a field by
+	// it. Empty on every other entry. Read and kept by each rewrite, whatever and
+	// kept by a move to worker:.
 	Sources []DeclaredSource `json:"sources,omitempty" yaml:"sources,omitempty" bson:"sources,omitempty"`
 	// Series is, on an entry Rule placed, the series it belongs to, as
 	// "<rule id>/<trailed test, or ->/<n>": every entry of one series
@@ -186,27 +178,25 @@ type MockEntry struct {
 	// once its place is reached. A series' bound is the longest one its
 	// entries say. Kept as Series is.
 	Due string `json:"due,omitempty" yaml:"due,omitempty" bson:"due,omitempty"`
-	// NotRequired says, on an entry of a test's own list, that keploy's
-	// judging (keploy mock record's, or keploy mock judge's) proved the
-	// recording served, not required, and why, in keploy's words: the test's
-	// record made the call, round F (the judging's replay of the tests its
-	// command runs) did not make it while the test ran, and the test failed
-	// on nothing else. Under keploy mock record, round F runs the code that
-	// recorded the call, so whether the app makes it while the test runs
-	// depends on more than the code (how fast an answer comes, for one);
-	// keploy mock judge runs the code as it is when it judges. The words may
-	// also name a race note: the call of the same test (the first sent, when
-	// several were), made in the round too, that the recording shows was still
-	// unanswered when this one was sent. The note is information only: a call
-	// without one is marked all the same. Under the proven switch a replay
-	// serves the recording, when the app makes the call, by the same matching
-	// as the test's other recordings, and does not charge that test, and only
-	// that test, for not making it, unless the store refused the recording,
-	// which nothing could serve. keploy writes a mark only from that judging
-	// (a pull of a published recording gives back the mark its publish
-	// carried); a replay honours any mark an entry of the test's own list
-	// carries, one edited by hand too. Read and kept by each rewrite of
-	// mappings.yaml, whatever the switch.
+	// NotRequired says, on an entry of a test's own list, that keploy's judging
+	// (keploy mock record's, or keploy mock judge's) proved the recording served,
+	// not required, and why, in keploy's words: the test's record made the call,
+	// round F (the judging's replay of the tests its command runs) did not make
+	// it while the test ran, and the test failed on nothing else. Under keploy
+	// mock record, round F runs the code that recorded the call, so whether the
+	// app makes it while the test runs depends on more than the code (how fast an
+	// answer comes, for one); keploy mock judge runs the code as it is when it
+	// judges. The words may also name a race note: the call of the same test (the
+	// first sent, when several were), made in the round too, that the recording
+	// shows was still unanswered when this one was sent. The note is information
+	// only: a call without one is marked all the same. a replay serves the
+	// recording, when the app makes the call, by the same matching as the test's
+	// other recordings, and does not charge that test, and only that test, for
+	// not making it, unless the store refused the recording, which nothing could
+	// serve. keploy writes a mark only from that judging (a pull of a published
+	// recording gives back the mark its publish carried); a replay honours any
+	// mark an entry of the test's own list carries, one edited by hand too. Read
+	// and kept by each rewrite of mappings.yaml, whatever.
 	NotRequired string `json:"notRequired,omitempty" yaml:"notRequired,omitempty" bson:"not_required,omitempty"`
 }
 
@@ -217,6 +207,13 @@ type MockEntry struct {
 // whose judging enables them (replay.RegisterS12Serving), under the proven
 // switch. Every other set keeps today's rules (the compatibility audit's B3).
 const RecordedWithS12Routing = "s12-routing"
+
+// RecordedWithProvenMigrated is the Mapping.RecordedWith mark written after a
+// pre-flip legacy test set completes its one-time automatic learn migration
+// (varying fields and/or legacy Host backfill). Unlike RecordedWithS12Routing,
+// it does NOT enable S12 looser background serving, so migrated pre-flip sets
+// keep strict background rules.
+const RecordedWithProvenMigrated = "proven-migrated"
 
 // RecordedWithRealClock is the Mapping.RecordedWith mark of a test set
 // captured while the test process ran on the real wall clock rather than
@@ -254,6 +251,11 @@ const (
 	// (no call matched it exactly, two pair with it, retries differed, a
 	// call drifted from it): it stays with a test the round charged for it.
 	MockEntryUnresolvedUnproven = "unproven"
+	// MockEntryUnresolvedOrderAssumed: overlapping tests made byte-identical
+	// requests with distinct answers, and their recorded responses did not
+	// yield a unique pairing. Served in recorded order (exact request match)
+	// and labeled "order assumed" (not failed, not counted as proven).
+	MockEntryUnresolvedOrderAssumed = "order assumed"
 )
 
 // ConcurrencyGroup is one set of tests whose requests were open together
@@ -330,33 +332,31 @@ type Mapping struct {
 	Suites  []SuiteSpan `json:"suites,omitempty" yaml:"suites,omitempty" bson:"suites,omitempty"`
 	Boots   []BootSpec  `json:"boots,omitempty" yaml:"boots,omitempty" bson:"boots,omitempty"`
 	Runner  []MockEntry `json:"runner,omitempty" yaml:"runner,omitempty" bson:"runner,omitempty"`
-	// Worker is the set's worker scope (design v14, the founder's D1 to
-	// D4): the data-plane mocks no test case owns, which the application made
-	// on its own rather than for a test's request (a queue consumer, a timer,
-	// work a test left running), in recorded order, each with its Place.
+	// Worker is the set's worker scope (design v14, the founder's D1 to D4): the
+	// data-plane mocks no test case owns, which the application made on its own
+	// rather than for a test's request (a queue consumer, a timer, work a test
+	// left running), in recorded order, each with its Place.
 	//
-	// Under the proven switch a worker mock answers whether or not a test is
-	// open, from its place on (never before it: what it answers may be what a
-	// later test caused), each at most one request, as the test mocks do. No
-	// test is charged with it: the set is. At the set's end every worker mock
-	// whose place its run reached must have answered, unless its parser marks
-	// its answer idle (an empty poll). A request no mock answers is a miss, as
-	// anywhere.
+	// A worker mock answers whether or not a test is open, from its place on
+	// (never before it: what it answers may be what a later test caused), each at
+	// most one request, as the test mocks do. No test is charged with it: the set
+	// is. At the set's end every worker mock whose place its run reached must
+	// have answered, unless its parser marks its answer idle (an empty poll). A
+	// request no mock answers is a miss, as anywhere.
 	//
-	// keploy record writes it under the switch: a test mock recorded while no
-	// test's window was open (the gap's traffic, the app's start, what came
-	// after the last test), and an answer its parser declares idle wherever
-	// it was recorded (IsIdleAnswer), is the scope's, at the place its
-	// recording holds it (DeriveWindowMappings). Omitted when empty; a reader
-	// that predates it ignores the key.
+	// Keploy record writes it: a test mock recorded while no test's window was
+	// open (the gap's traffic, the app's start, what came after the last test),
+	// and an answer its parser declares idle wherever it was recorded
+	// (IsIdleAnswer), is the scope's, at the place its recording holds it
+	// (DeriveWindowMappings). Omitted when empty; a reader that predates it
+	// ignores the key.
 	//
-	// keploy mock (record and replay) keeps it plainer: record lists here
-	// every call made outside every test's window after the first test began
-	// and, under the switch, every idle answer recorded after it, inside a
-	// test's window or not, with its claim's key and no place, and a reader
-	// may move a test's call here. Replay serves each from the set's start,
-	// in a test's window or between tests, at most once, and requires none of
-	// them (ScopeTableReq.Worker).
+	// Keploy mock (record and replay) keeps it plainer: record lists here every
+	// call made outside every test's window after the first test began and every
+	// idle answer recorded after it, inside a test's window or not, with its
+	// claim's key and no place, and a reader may move a test's call here. Replay
+	// serves each from the set's start, in a test's window or between tests, at
+	// most once, and requires none of them (ScopeTableReq.Worker).
 	Worker []MockEntry `json:"worker,omitempty" yaml:"worker,omitempty" bson:"worker,omitempty"`
 	// Source is the keploy command that wrote the file's test entries, when
 	// it is not keploy record: MappingSourceKeployTest. A writer that names
@@ -364,28 +364,27 @@ type Mapping struct {
 	// only keploy record wrote, in one keploy test wrote before it said so,
 	// and in one a cloud store handed back (which keeps no source).
 	Source string `json:"source,omitempty" yaml:"source,omitempty" bson:"source,omitempty"`
-	// Groups are, under the proven switch, the concurrency groups the
+	// Groups are, the concurrency groups the
 	// entries name (MockEntry.Group): the sets of tests whose requests were
 	// open together while a mock was recorded. Omitted for a set recorded
 	// one request at a time; a reader that predates it ignores the key, and
 	// serves every entry to the test that lists it.
 	Groups []ConcurrencyGroup `json:"groups,omitempty" yaml:"groups,omitempty" bson:"groups,omitempty"`
-	// Shared are, under the proven switch, the mocks recorded while several
+	// Shared are, the mocks recorded while several
 	// tests' requests were open whose first-opened test the recording did
 	// not keep (deleted, or lost): no kept test lists them, and keploy
 	// record's full round shares them between the kept tests of their group
 	// (MockEntry.Group). Every other replay leaves them unowned, as it does
 	// a mock no test lists.
 	Shared []MockEntry `json:"shared,omitempty" yaml:"shared,omitempty" bson:"shared,omitempty"`
-	// RecordedWith names, set-wide, what keploy record recorded the set with
-	// that changes how it is served or reported: RecordedWithS12Routing for a
-	// set a proven-routing record wrote (routed at record, its background
-	// served by the background rules), and RecordedWithRealClock for a set
-	// captured while the test process ran on the real clock rather than frozen
-	// time. keploy record writes it under the proven switch. Read and kept by
-	// each rewrite of mappings.yaml, whatever the switch, and by a writer that
-	// names none; omitted when empty, so a file without it is written as
-	// before. Only its use is under the switch.
+	// RecordedWith names, set-wide, what keploy record recorded the set with that
+	// changes how it is served or reported: RecordedWithS12Routing for a set a
+	// proven-routing record wrote (routed at record, its background served by the
+	// background rules), and RecordedWithRealClock for a set captured while the
+	// test process ran on the real clock rather than frozen time. keploy record
+	// writes it. Read and kept by each rewrite of mappings.yaml, whatever and by
+	// a writer that names none; omitted when empty, so a file without it is
+	// written as before. Only its use is.
 	RecordedWith []string `json:"recordedWith,omitempty" yaml:"recordedWith,omitempty" bson:"recorded_with,omitempty"`
 	// Rules is the digest ("sha256:<hex>") of the rules declared in
 	// keploy.yml (mock.rules) that keploy mock record placed the set's
@@ -544,14 +543,11 @@ func (m *Mapping) BackgroundMockNames() []string {
 // WorkerRuleReasonPrefix starts the Reason of a worker-scope entry that a
 // user's worker-mock rule put there (WorkerRuleReason): a call the user said
 // the application makes on its own, not for one test, typically once in each
-// of its worker processes (a signing-key fetch, an ORM's table schema read).
-// Which test makes such a call at replay depends on which test first reaches a
-// cold process, so a replay without the proven switch serves the mocks of
-// entries carrying it to every test (ServeAsSession). A mock a test consumed
-// stays in that test's list as well, so a keploy that does not read the
-// marker replays the set as before. It is a stable token, the marker replays
-// read: it must never change, or sets marked with the old one are no longer
-// served so.
+// of its worker processes (a signing-key fetch, an ORM's table schema read). A
+// mock a test consumed stays in that test's list as well, so a keploy that
+// does not read the marker replays the set as before. It is a stable token,
+// the marker replays read: it must never change, or sets marked with the old
+// one are no longer served so.
 const WorkerRuleReasonPrefix = "worker-rule:"
 
 // WorkerRuleReason is the Reason of a worker-scope entry the user's rule ruleID
@@ -719,12 +715,9 @@ func serveAsSessionWhere(filtered, unfiltered []*Mock, names []string, allow fun
 	return kept, unfiltered
 }
 
-// WithoutWorkerRuleEntries is entries less those a user's worker-mock rule
-// marked (IsWorkerRuleEntry), which a replay without the proven switch alone
-// serves to every test. Every other reader of the worker scope (the proven
-// switch's serving, the background recordings a miss is told apart by) reads
-// the scope without them, as it was before rules marked any. It returns
-// entries itself when it holds none.
+// Every other reader of the worker scope ( 's serving, the background
+// recordings a miss is told apart by) reads the scope without them, as it was
+// before rules marked any. It returns entries itself when it holds none.
 func WithoutWorkerRuleEntries(entries []MockEntry) []MockEntry {
 	n := 0
 	for _, e := range entries {
@@ -747,7 +740,7 @@ func WithoutWorkerRuleEntries(entries []MockEntry) []MockEntry {
 type MappedTestCase struct {
 	ID string `json:"id" yaml:"id" bson:"id"`
 	// Mocks is written and read as mock_entries (MarshalYAML, MarshalJSON);
-	// mocks is the key of the older shapes only, and under the proven switch
+	// mocks is the key of the older shapes only, and
 	// an entry with both is refused (errBothMockLists).
 	Mocks []MockEntry `json:"mocks" yaml:"mocks" bson:"mocks"`
 	// Cases names the test cases this test produced when its record captured incoming requests.
@@ -756,70 +749,59 @@ type MappedTestCase struct {
 	CaseSteps map[string]string   `json:"case_steps,omitempty" yaml:"case_steps,omitempty" bson:"case_steps,omitempty"`
 	Dir       string              `json:"dir,omitempty" yaml:"dir,omitempty" bson:"dir,omitempty"`
 	Starts    int                 `json:"starts,omitempty" yaml:"starts,omitempty" bson:"starts,omitempty"`
-	// At is when the test began in its recording: the clock its replay runs
-	// on while it is open (design v14 §3.4). keploy mock record writes it
-	// under the proven switch only, and a replay acts on it only under the
-	// switch; zero in recordings made before keploy kept it, and in those
-	// made without the switch. Read and kept by each rewrite of
-	// mappings.yaml, whatever the switch, as Key.
+	// At is when the test began in its recording: the clock its replay runs on
+	// while it is open (design v14 §3.4). keploy mock record writes it only, and
+	// a replay acts on it only. Read and kept by each rewrite of mappings.yaml,
+	// whatever as Key.
 	At time.Time `json:"at,omitzero" yaml:"at,omitempty" bson:"at,omitempty"`
-	// End is when the test ended in its recording: the latest end of its
-	// scope (POST /agent/scope/end) of the record that wrote At, so End - At
-	// is the test's recorded duration. keploy mock record writes it beside
-	// At, under the proven switch only, and every write that sets At sets
-	// End with it, so an entry never pairs one record's begin with another's
-	// end. Nothing in a replay acts on it: it is for readers that show the
-	// recording. Zero where At is, and for a test whose scope never ended.
-	// Read and kept by each rewrite of mappings.yaml, whatever the switch, as
-	// Key.
+	// End is when the test ended in its recording: the latest end of its scope
+	// (POST /agent/scope/end) of the record that wrote At, so End - At is the
+	// test's recorded duration. keploy mock record writes it beside At, only, and
+	// every write that sets At sets End with it, so an entry never pairs one
+	// record's begin with another's end. Nothing in a replay acts on it: it is
+	// for readers that show the recording. Zero where At is, and for a test whose
+	// scope never ended. Read and kept by each rewrite of mappings.yaml, whatever
+	// as Key.
 	End time.Time `json:"end,omitzero" yaml:"end,omitempty" bson:"end,omitempty"`
-	// Real is the mock.real destinations the test used while it was open in
-	// its recording (design v14 §4): its replay runs on the real clock, and
-	// the verdict fails when CI never reaches one. Written, and acted on by
-	// a replay, under the proven switch only; empty in recordings made
-	// without it. Read and kept by each rewrite, whatever the switch, as Key.
+	// Real is the mock.real destinations the test used while it was open in its
+	// recording (design v14 §4): its replay runs on the real clock, and the
+	// verdict fails when CI never reaches one. Written, and acted on by a replay,
+	// only; empty in recordings made without it. Read and kept by each rewrite,
+	// whatever as Key.
 	Real []string `json:"real,omitempty" yaml:"real,omitempty" bson:"real,omitempty"`
-	// Given is the values the test gave while it was open in its recording
-	// (POST /agent/scope/given), in the order it gave them: each replay
-	// binds the value the test gives then with the recorded one (design
-	// given-api §3). Written, and acted on by a replay, under the proven
-	// switch only; empty in recordings made without it. Read and kept by
-	// each rewrite, whatever the switch, as Key.
+	// Given is the values the test gave while it was open in its recording (POST
+	// /agent/scope/given), in the order it gave them: each replay binds the value
+	// the test gives then with the recorded one (design given-api §3). Written,
+	// and acted on by a replay only; empty in recordings made without it. Read
+	// and kept by each rewrite, whatever as Key.
 	Given []GivenValue `json:"given,omitempty" yaml:"given,omitempty" bson:"given,omitempty"`
-	// Variables is, by name, each variable a value the test's client sent in
-	// one of its requests binds (learn.Place.Client): its recorded value, and
-	// where the request of the test case that sent it holds it, as Bind
-	// "test case <name>, request <place>" (CaseBind). A call of the test that
-	// carries the value names the variable with use places only, as it names
-	// a template key's (MockVariables). Each replay binds it from the live
-	// request that pairs with that test case; a test whose request pairs with
-	// none binds nothing, so every use of the variable misses. Written by
-	// record's full round under the proven switch only, and replaced by each
-	// record of the test (MappingDb.UpsertCases); read and kept by each
-	// rewrite, whatever the switch, as Key.
+	// Variables is, by name, each variable a value the test's client sent in one
+	// of its requests binds (learn.Place.Client): its recorded value, and where
+	// the request of the test case that sent it holds it, as Bind "test case
+	// <name>, request <place>" (CaseBind). A call of the test that carries the
+	// value names the variable with use places only, as it names a template key's
+	// (MockVariables). Each replay binds it from the live request that pairs with
+	// that test case; a test whose request pairs with none binds nothing, so
+	// every use of the variable misses. Written by record's full round only, and
+	// replaced by each record of the test (MappingDb.UpsertCases); read and kept
+	// by each rewrite, whatever as Key.
 	Variables MockVariables `json:"variables,omitempty" yaml:"variables,omitempty" bson:"variables,omitempty"`
-	// Key is the key of the claim the test ran under in its recording: the
-	// test process's (POST /agent/instance). A reader who moves one of the
-	// test's calls to the set's worker: list gives the moved entry this key,
-	// so a replay serves it while that process holds the run (MockEntry.Key).
-	// keploy mock record writes it under the proven switch only; empty in
-	// recordings made before keploy kept it, in those made without the
-	// switch, and for a test run under no claim. Read and kept by each
-	// rewrite of mappings.yaml, whatever the switch: mapdb keeps every
-	// field keploy writes on a test entry whatever the switch, and what
-	// acts on it checks the switch itself. A rewrite without the switch
-	// that dropped the key would leave a later move of the test's call no
-	// key to give.
+	// Key is the key of the claim the test ran under in its recording: the test
+	// process's (POST /agent/instance). A reader who moves one of the test's
+	// calls to the set's worker: list gives the moved entry this key, so a replay
+	// serves it while that process holds the run (MockEntry.Key). keploy mock
+	// record writes it only. Read and kept by each rewrite of mappings.yaml,
+	// whatever: mapdb keeps every field keploy writes on a test entry whatever
+	// and what acts on it checks itself.
 	Key string `json:"key,omitempty" yaml:"key,omitempty" bson:"key,omitempty"`
-	// Seed is the seed the test's browser drew its random numbers from in
-	// its recording (models.ScopeWindow.Seed): each replay's begin is
-	// answered it, so the replay's pages draw what the recording's drew. It
-	// is the entry's, not derived from the test's name: an entry renamed
-	// keeps it, and a record of the test draws a new one. Written, and
-	// answered by a replay, under the proven switch only; empty in
-	// recordings made before keploy kept it, in those made with seeding
-	// off, and for a test whose harness drives no browser. Read and kept by
-	// each rewrite, whatever the switch, as Key.
+	// Seed is the seed the test's browser drew its random numbers from in its
+	// recording (models.ScopeWindow.Seed): each replay's begin is answered it, so
+	// the replay's pages draw what the recording's drew. It is the entry's, not
+	// derived from the test's name: an entry renamed keeps it, and a record of
+	// the test draws a new one. Written, and answered by a replay, only; empty in
+	// recordings made before keploy kept it, in those made with seeding off, and
+	// for a test whose harness drives no browser. Read and kept by each rewrite,
+	// whatever as Key.
 	Seed string `json:"seed,omitempty" yaml:"seed,omitempty" bson:"seed,omitempty"`
 }
 
@@ -870,10 +852,8 @@ func (tc MappedTestCase) MarshalJSON() ([]byte, error) {
 // errRecordedBegin is a test entry whose at: is not a time.
 const errRecordedBegin = "a test's recorded begin (at) is not a time: %w"
 
-// recordedBeginYAML is a test entry's at:, whatever the proven switch: a
-// writer that rewrites the file with the switch off keeps it, as it keeps the
-// entry's mocks (MappedTestCase.At). One that is not a time is an error, never
-// a reason to read the entry in another shape and lose its mocks.
+// One that is not a time is an error, never a reason to read the entry in
+// another shape and lose its mocks.
 func recordedBeginYAML(node *yaml.Node) (time.Time, error) {
 	if !nodeHasField(node, "at") {
 		return time.Time{}, nil
@@ -890,7 +870,7 @@ func recordedBeginYAML(node *yaml.Node) (time.Time, error) {
 // errRecordedEnd is a test entry whose end: is not a time.
 const errRecordedEnd = "a test's recorded end (end) is not a time: %w"
 
-// recordedEndYAML is a test entry's end:, whatever the proven switch, as
+// recordedEndYAML is a test entry's end:, whatever exact serving, as
 // recordedBeginYAML. One that is not a time is an error, never a reason to
 // read the entry in another shape and lose its mocks.
 func recordedEndYAML(node *yaml.Node) (time.Time, error) {
@@ -923,7 +903,7 @@ func recordedEndJSON(data []byte) (time.Time, error) {
 // errRecordedReal is a test entry whose real: is not a list of destinations.
 const errRecordedReal = "a test's mock.real destinations (real) are not a list of strings: %w"
 
-// recordedRealYAML is a test entry's real:, whatever the proven switch, as
+// recordedRealYAML is a test entry's real:, whatever exact serving, as
 // recordedBeginYAML. One that is not a list of strings is an error, never a
 // reason to read the entry without it: its replay would run frozen and its
 // verdict would not ask for the destinations.
@@ -957,7 +937,7 @@ func recordedRealJSON(data []byte) ([]string, error) {
 // errRecordedGiven is a test entry whose given: is not a list of givens.
 const errRecordedGiven = "a test's given values (given) are not a list of name, value and source: %w"
 
-// recordedGivenYAML is a test entry's given:, whatever the proven switch, as
+// recordedGivenYAML is a test entry's given:, whatever exact serving, as
 // recordedBeginYAML. One that is not a list of givens is an error, never a
 // reason to read the entry without it: its replay would bind each given with
 // no recorded value, and check none.
@@ -1053,11 +1033,9 @@ func ParseCaseBind(bind string) (testCase, place string, ok bool) {
 // errRecordedKey is a test entry whose key: is not a string.
 const errRecordedKey = "a test's claim key (key) is not a string: %w"
 
-// recordedKeyYAML is a test entry's key:, whatever the proven switch: a
-// writer that rewrites the file with the switch off keeps it, as it keeps
-// the entry's mocks. One that is not a string is an error, never a reason to
-// read the entry without it: an edit that moves the test's call to worker:
-// would lose the key its replay serves it under.
+// One that is not a string is an error, never a reason to read the entry
+// without it: an edit that moves the test's call to worker: would lose the key
+// its replay serves it under.
 func recordedKeyYAML(node *yaml.Node) (string, error) {
 	if !nodeHasField(node, "key") {
 		return "", nil
@@ -1088,7 +1066,7 @@ func recordedKeyJSON(data []byte) (string, error) {
 // errRecordedSeed is a test entry whose seed: is not a string.
 const errRecordedSeed = "a test's browser seed (seed) is not a string: %w"
 
-// recordedSeedYAML is a test entry's seed:, whatever the proven switch, as
+// recordedSeedYAML is a test entry's seed:, whatever exact serving, as
 // recordedBeginYAML. One that is not a string is an error, never a reason to
 // read the entry without it: its replay would draw other numbers than its
 // recording.
@@ -1187,11 +1165,10 @@ func (tc *MappedTestCase) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
-// errBothMockLists is a test entry with a mock_entries list and a mocks list
-// beside it, under the proven switch: keploy reads mock_entries only, so the
-// mocks list (a hand edit, or an undo followed to the letter) would be dropped
-// without a word, and the next rewrite of the file would erase it. With the
-// switch off the entry reads as it did before: mock_entries alone.
+// ErrBothMockLists is a test entry with a mock_entries list and a mocks list
+// beside it, keploy reads mock_entries only, so the mocks list (a hand edit,
+// or an undo followed to the letter) would be dropped without a word, and the
+// next rewrite of the file would erase it.
 const errBothMockLists = "test %q in mappings has both `mocks` and `mock_entries`, and keploy reads only `mock_entries`: move the entries under `mocks` into `mock_entries`, then delete `mocks`"
 
 // BothMockListsError is the refusal of a test entry that holds both mock
@@ -1205,7 +1182,7 @@ func (e *BothMockListsError) Error() string { return fmt.Sprintf(errBothMockList
 // unmarshalYAMLEntry reads a test entry's id, mocks and the persisted
 // format's other fields, in whichever shape the entry has.
 func (tc *MappedTestCase) unmarshalYAMLEntry(node *yaml.Node) error {
-	if provenswitch.On() && mergedField(node, "mock_entries") != nil && nodeHasEntries(mergedField(node, "mocks"), "mocks") {
+	if mergedField(node, "mock_entries") != nil && nodeHasEntries(mergedField(node, "mocks"), "mocks") {
 		var e struct {
 			ID string `yaml:"id"`
 		}
@@ -1296,7 +1273,7 @@ func (tc *MappedTestCase) UnmarshalJSON(data []byte) error {
 
 // unmarshalJSONEntry is unmarshalYAMLEntry for a JSON entry.
 func (tc *MappedTestCase) unmarshalJSONEntry(data []byte) error {
-	if provenswitch.On() && jsonContainsField(data, "mock_entries") && jsonHasEntries(data, "mocks") {
+	if jsonContainsField(data, "mock_entries") && jsonHasEntries(data, "mocks") {
 		var e struct {
 			ID string `json:"id"`
 		}

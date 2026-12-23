@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"hash/fnv"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -59,6 +60,18 @@ func (n learnNoise) learnLivePrint(live httpParts) (uint64, bool) {
 // shared by replay's learnIndex/learnOwned/learnKeyIndexOf and record's
 // full-round exact fast path.
 func learnPartsPrint(p httpParts, n learnNoise) (uint64, bool) {
+	// AWS SigV4 presigned URLs carry grammar-owned signing query parameters
+	// (X-Amz-Credential, X-Amz-Date, X-Amz-Signature, X-Amz-Security-Token)
+	// that httpKnown.ExcusedPair compares by SigV4 grammar rather than raw
+	// string equality, so a re-signed replay call does not share the recorded
+	// literal query fingerprint. Return (0, false) so presigned recordings land
+	// in the unprinted bucket and live presigned calls scan their path bucket,
+	// matching learn.Compare / full-scan exactGroup identically.
+	if len(p.query["X-Amz-Signature"]) > 0 {
+		if _, ok := parsePresignedSigV4(url.Values(p.query)); ok {
+			return 0, false
+		}
+	}
 	bodySum, ok := learnPrint(p.body)
 	if !ok {
 		return 0, false

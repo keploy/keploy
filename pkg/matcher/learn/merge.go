@@ -9,7 +9,6 @@ import (
 	"sort"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // MergeReqBodyNoise returns a fresh map combining the existing on-disk
@@ -69,20 +68,6 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 		return nil
 	}
 	var added []string
-	if !provenswitch.On() {
-		// Without the switch nothing learns variables, and noise merges as
-		// it always has.
-		for k := range st.ReqBodyNoise {
-			if _, ok := mock.Spec.ReqBodyNoise[k]; !ok {
-				added = append(added, k+" (noise)")
-			}
-		}
-		if len(st.ReqBodyNoise) > 0 {
-			mock.Spec.ReqBodyNoise = MergeReqBodyNoise(mock.Spec.ReqBodyNoise, st.ReqBodyNoise)
-		}
-		sort.Strings(added)
-		return added
-	}
 	if len(st.Variables) > 0 || len(binds) > 0 {
 		// Keep in-memory declared variables already on mock (e.g. when
 		// KeptLearning.Onto overlays learning onto served mocks); disk
@@ -181,6 +166,23 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 		_, clock := mock.Spec.Clocks[k]
 		if varPlaces[k] || clock {
 			delete(mock.Spec.ReqBodyNoise, k)
+		}
+	}
+	if st.LearnedHost != "" && mock.Kind == models.HTTP && mock.Spec.HTTPReq != nil {
+		if _, hasDest := mock.RecordedDestination(); !hasDest {
+			hdr := make(map[string]string, len(mock.Spec.HTTPReq.Header)+1)
+			for k, v := range mock.Spec.HTTPReq.Header {
+				hdr[k] = v
+			}
+			hdr["Host"] = st.LearnedHost
+			mock.Spec.HTTPReq.Header = hdr
+			added = append(added, "header.host (legacy migration)")
+		}
+	}
+	if len(st.LearnedLiterals) > 0 && mock.Kind == models.PostgresV3 && mock.Spec.PostgresV3 != nil && mock.Spec.PostgresV3.Query != nil {
+		if len(mock.Spec.PostgresV3.Query.Literals) == 0 {
+			mock.Spec.PostgresV3.Query.Literals = append(models.PostgresV3Cells(nil), st.LearnedLiterals...)
+			added = append(added, "postgres.literals (legacy migration)")
 		}
 	}
 	sort.Strings(added)
@@ -385,7 +387,7 @@ func FoldLearned(states map[string]models.MockState) (map[string]models.MockStat
 	withLearning := make(map[string]models.MockState)
 	binds := map[string]models.MockVariables{}
 	for name, st := range states {
-		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Clocks) > 0 {
+		if len(st.ReqBodyNoise) > 0 || len(st.Variables) > 0 || len(st.Clocks) > 0 || st.LearnedHost != "" || len(st.LearnedLiterals) > 0 {
 			withLearning[name] = st
 		}
 		for target, vs := range st.Binds {

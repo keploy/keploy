@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"maps"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // decodedJSON is doc decoded as json.Unmarshal decodes it into an
@@ -25,32 +23,27 @@ func decodedJSON(t *testing.T, doc string) any {
 // finds differing. Two documents that differ where no noise or redacted
 // value is read print differently.
 func TestAPrintIsTheSameWhereTheDocumentsAreTheSame(t *testing.T) {
-	for _, proven := range []bool{false, true} {
-		for _, tc := range fieldsDifferingRows {
-			t.Run(tc.name, func(t *testing.T) {
-				if proven {
-					t.Setenv(provenswitch.Env, "1")
+	for _, tc := range fieldsDifferingRows {
+		t.Run(tc.name, func(t *testing.T) {
+			exp, act := decodedJSON(t, tc.exp), decodedJSON(t, tc.act)
+			got := DecodedJSONFieldsDiffering(exp, act, tc.known, tc.typeStrict(), tc.excludedFunc())
+			more := maps.Clone(tc.known)
+			if more == nil {
+				more = map[string][]string{}
+			}
+			more["no field of the rows"] = []string{"^x$"}
+			for _, noise := range []map[string][]string{tc.known, more} {
+				p := NewJSONPrinter(noise)
+				pe, decided := p.Print(exp, tc.excludedFunc())
+				pa, _ := p.Print(act, nil)
+				if got == nil && decided && pe != pa {
+					t.Fatalf("%s and %s are the same under %v (learned %v), and their prints under %v differ", tc.exp, tc.act, tc.known, tc.learned, noise)
 				}
-				exp, act := decodedJSON(t, tc.exp), decodedJSON(t, tc.act)
-				got := DecodedJSONFieldsDiffering(exp, act, tc.known, tc.typeStrict(), tc.excludedFunc())
-				more := maps.Clone(tc.known)
-				if more == nil {
-					more = map[string][]string{}
+				if got != nil && len(tc.known) == 0 && !tc.excluded && pe == pa {
+					t.Fatalf("%s and %s differ at %q, and their prints under %v are the same", tc.exp, tc.act, got, noise)
 				}
-				more["no field of the rows"] = []string{"^x$"}
-				for _, noise := range []map[string][]string{tc.known, more} {
-					p := NewJSONPrinter(noise)
-					pe, decided := p.Print(exp, tc.excludedFunc())
-					pa, _ := p.Print(act, nil)
-					if got == nil && decided && pe != pa {
-						t.Fatalf("proven %v: %s and %s are the same under %v (learned %v), and their prints under %v differ", proven, tc.exp, tc.act, tc.known, tc.learned, noise)
-					}
-					if got != nil && len(tc.known) == 0 && !tc.excluded && pe == pa {
-						t.Fatalf("proven %v: %s and %s differ at %q, and their prints under %v are the same", proven, tc.exp, tc.act, got, noise)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 

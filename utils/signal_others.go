@@ -110,8 +110,14 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 		logger.Debug("Output is NOT a TTY (Docker Compose -> Stdout/Stderr)")
 	}
 	// Set the output of the command to stdout/stderr, cut of the values the
-	// redactor holds when it holds any (ChildConsole).
-	console, err := SetChildConsoleTee(cmd, o.outputTee)
+	// redactor holds when it holds any (ChildConsole), or suppressed when
+	// requested by ctx (e.g. post-record learn round).
+	var console *ChildConsole
+	if ChildOutputSuppressed(ctx) {
+		console, err = SetChildConsoleSuppressed(cmd, CombineOutputTee(o.outputTee, ChildOutputCapture(ctx)))
+	} else {
+		console, err = SetChildConsoleTee(cmd, o.outputTee)
+	}
 	if err != nil {
 		return CmdError{Type: Init, Err: err}
 	}
@@ -142,7 +148,7 @@ func ExecuteCommand(ctx context.Context, logger *zap.Logger, userCmd string, kin
 // tries to read terminal size for rendering progress bars. Without a PTY,
 // the OS would pause the background process with SIGTTOU/SIGTTIN. userCmd is
 // the user's command cmd runs, which its log line names (logAppStart).
-func executeWithPTY(_ context.Context, logger *zap.Logger, cmd *exec.Cmd, userCmd AppCommand, tee func() io.Writer) CmdError {
+func executeWithPTY(ctx context.Context, logger *zap.Logger, cmd *exec.Cmd, userCmd AppCommand, tee func() io.Writer) CmdError {
 	// Start the command with a PTY
 	// pty.Start creates a PTY pair, assigns the slave PTY to cmd's stdin/stdout/stderr,
 	// and starts the command
@@ -174,9 +180,16 @@ func executeWithPTY(_ context.Context, logger *zap.Logger, cmd *exec.Cmd, userCm
 	// Trigger initial resize
 	resizeCh <- syscall.SIGWINCH
 
-	// Copy PTY output to real stdout, cut as ChildConsole's would be, and to
-	// the tee when one is set (WithOutputTee).
-	output := StartChildOutputCopy(teeTo(os.Stdout, tee), ptmx, false)
+	// Copy PTY output to real stdout (or capture/discard when suppressed), cut
+	// as ChildConsole's would be, and to the tee when one is set (WithOutputTee).
+	var ptyOut io.Writer = os.Stdout
+	if ChildOutputSuppressed(ctx) {
+		ptyOut = io.Discard
+		if capW := ChildOutputCapture(ctx); capW != nil {
+			ptyOut = capW
+		}
+	}
+	output := StartChildOutputCopy(teeTo(ptyOut, tee), ptmx, false)
 
 	// Wait for the command to finish
 	cmdErr := cmd.Wait()

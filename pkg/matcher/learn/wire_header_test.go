@@ -145,6 +145,87 @@ func TestARecordingsTextHoldsNoFrameHeader(t *testing.T) {
 	}
 }
 
+// MySQL result sets carry wire framing (per-row headers, EOF trailers, raw
+// Payload duplicates) and column-definition schema metadata (ColumnDefinition41),
+// none of which are application values. Stripping them keeps WarmSet small and
+// fast while preserving every application row value and query parameter.
+func TestMySQLResultSetStripsWireMetadataKeepsRowValues(t *testing.T) {
+	col := &mysql.ColumnDefinition41{
+		Header:       mysql.Header{PayloadLength: 88, SequenceID: 7},
+		Catalog:      "def",
+		Schema:       "fuzz_schema_meta",
+		Table:        "orders_tbl_meta",
+		OrgTable:     "orders_tbl_meta",
+		Name:         "order_token",
+		OrgName:      "order_token",
+		CharacterSet: 255,
+		ColumnLength: 1020,
+		Type:         253,
+		Flags:        4097,
+	}
+	myMock := &models.Mock{
+		Name: "mock-mysql-rs",
+		Kind: models.MySQL,
+		Spec: models.MockSpec{
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 42, SequenceID: 0}, Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{
+						Command:        3,
+						ParameterCount: 1,
+						Query:          "SELECT order_token FROM orders WHERE id = ?",
+						Parameters:     []mysql.Parameter{{Name: "p1", Value: "req-param-778899"}},
+					},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				Payload: "RAW_WIRE_PAYLOAD_DUPLICATE_998877",
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 199, SequenceID: 1}, Type: "TextResultSet"},
+					Message: &mysql.TextResultSet{
+						ColumnCount:     1,
+						Columns:         []*mysql.ColumnDefinition41{col},
+						EOFAfterColumns: []byte{0xfe, 0x00, 0x00, 0x02, 0x00},
+						Rows: []*mysql.TextRow{{
+							Header: mysql.Header{PayloadLength: 73, SequenceID: 9},
+							Values: []mysql.ColumnEntry{{
+								Type:     mysql.FieldTypeVarString,
+								Name:     "order_token",
+								Value:    "app-secret-token-445566",
+								Unsigned: true,
+							}},
+						}},
+						FinalResponse: &mysql.GenericResponse{Type: "EOF", Data: []byte{0xfe, 0x00}},
+					},
+				},
+			}},
+		},
+	}
+
+	raw := RawOf(myMock, true)
+	b := raw.payload()
+
+	// Original mock must remain completely untouched for replay wire encoding.
+	rs := myMock.Spec.MySQLResponses[0].Message.(*mysql.TextResultSet)
+	if len(rs.Columns) != 1 || rs.Rows[0].Header.SequenceID != 9 || myMock.Spec.MySQLResponses[0].Payload == "" {
+		t.Fatalf("RawOf mutated the MySQL recording in place")
+	}
+
+	// Wire/schema metadata must be stripped.
+	for _, stripped := range []string{"fuzz_schema_meta", "orders_tbl_meta", "RAW_WIRE_PAYLOAD_DUPLICATE_998877", "4097", "1020"} {
+		if strings.Contains(b.text, stripped) {
+			t.Errorf("MySQL payload text retained wire/schema metadata %q: %q", stripped, b.text)
+		}
+	}
+
+	// Negative counter-test: actual application values and query parameters MUST remain searchable.
+	for _, kept := range []string{"app-secret-token-445566", "req-param-778899", "SELECT order_token FROM orders"} {
+		if !strings.Contains(b.text, kept) {
+			t.Errorf("MySQL payload text dropped application value %q: %q", kept, b.text)
+		}
+	}
+}
+
 // containsToken reports whether word stands in text bounded by non-digits.
 func containsToken(text, word string) bool {
 	for i := 0; ; {

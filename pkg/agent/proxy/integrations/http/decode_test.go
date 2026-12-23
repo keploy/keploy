@@ -22,7 +22,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
@@ -168,7 +167,6 @@ func TestDecodeHTTPWaitsForTheNextRequestOnASmallReadOnEachPath(t *testing.T) {
 			dst:  &models.ConditionalDstCfg{Addr: "127.0.0.1:9999", Port: 9999},
 			opts: models.OutgoingOptions{PassThroughPorts: []models.PassThroughRule{{Port: 9999, Mode: models.PassThroughSkip}}},
 			setup: func(t *testing.T, _ *HTTP) {
-				t.Setenv(provenswitch.Env, "1") // the switch reads the user's rules
 			},
 		},
 		{

@@ -10,50 +10,51 @@ import (
 //
 // THE CONTRACT, and the reason it is narrow:
 //
-//	0        the wrapped test command succeeded (or there was none)
-//	<runner> the wrapped command's OWN exit code, propagated verbatim: the
-//	         test command of `keploy mock` (mock.propagateExit), and the app
-//	         `keploy record` runs, when it dies while it is recorded (128+N
-//	         for signal N; record.recordExitCode). Three exceptions, all
-//	         `keploy record`'s: an app that SIGTERM or SIGINT stopped (143,
-//	         130) ends it normally, with 0 (record.appStoppedBySignal); under
-//	         docker compose a run the keploy agent's crash ended (compose
-//	         stops the app over it, or never starts it) is not the app's own
-//	         end but keploy's failure, 1; and a compose project that stopped
-//	         before the app ever started fails with 1 though compose reported
-//	         0 (both record.composeEnd).
-//	         Otherwise Keploy never overwrites it: every CI job depends on
-//	         this. A wrapped command's own 1, 3, 4, 5, 6 or 8 reads the same
-//	         as Keploy's codes below: that is the price of passing it
-//	         through untouched.
-//	128+N    a run the user's signal N stopped before it had its verdict
-//	         (SIGINT 130, SIGHUP 129, SIGTERM 143), with no failure armed
-//	         first: `keploy mock replay` (keploy#4700), and `keploy test`
-//	         under KEPLOY_PROVEN=1 (replay.armStoppedRunExitCode). With the
-//	         switch off, a stopped `keploy test` exits 0 unless what it
-//	         reached already fails it.
-//	1        a generic Keploy-side failure
-//	3,4,6    a SPECIFIC Keploy-side failure, listed below (5 is the enterprise
-//	         build's: a command that needs a session it cannot use)
-//	8        a USAGE error — a mistyped or unknown command/verb, a flag that
-//	         could not be parsed, or the wrong number of arguments. Not a
-//	         Keploy failure and not the runner: the command never ran. Returned straight from main's exitCodeForCmdErr
-//	         (it does not flow through ErrCode / SetExitCodeOnce), so it is the
-//	         one code here not tied to an ErrCode.
+// 0 the wrapped test command succeeded (or there was none)
+// <runner> the wrapped command's OWN exit code, propagated verbatim: the
+// Test command of `keploy mock` (mock.propagateExit), and the app
+// `keploy record` runs, when it dies while it is recorded (128+N
+// For signal N; record.recordExitCode). Three exceptions, all
+// `keploy record`'s: an app that SIGTERM or SIGINT stopped (143,
+// 130) ends it normally, with 0 (record.appStoppedBySignal); under
+// Docker compose a run the keploy agent's crash ended (compose
+// Stops the app over it, or never starts it) is not the app's own
+// End but keploy's failure, 1; and a compose project that stopped
+// Before the app ever started fails with 1 though compose reported
+// 0 (both record.composeEnd).
+// Otherwise Keploy never overwrites it: every CI job depends on
+// This. A wrapped command's own 1, 3, 4, 5, 6 or 8 reads the same
+// As Keploy's codes below: that is the price of passing it
+// Through untouched.
+// 128+N a run the user's signal N stopped before it had its verdict
+// (SIGINT 130, SIGHUP 129, SIGTERM 143), with no failure armed
+// First: `keploy mock replay` (keploy#4700), and `keploy test`
+// (replay.armStoppedRunExitCode). With the
+// Reached already fails it.
+// 1 a generic Keploy-side failure
+// 3,4,6 a SPECIFIC Keploy-side failure, listed below (5 is the enterprise
+// Build's: a command that needs a session it cannot use)
+// 8 a USAGE error — a mistyped or unknown command/verb, a flag that
+// Could not be parsed, or the wrong number of arguments. Not a
+// Keploy failure and not the runner: the command never ran. Returned straight
+// from main's exitCodeForCmdErr
+// (it does not flow through ErrCode / SetExitCodeOnce), so it is the
+// One code here not tied to an ErrCode.
 //
-// Every code of Keploy's own stays below 10: the enterprise build's `keploy ui`
-// contract (ui-capture's spec/reserved-exit-codes.json) gives 10-125 to its
-// own codes, and that build carries these.
+// Every code of Keploy's own stays below 10: the enterprise build's `keploy
+// ui` contract (ui-capture's spec/reserved-exit-codes.json) gives 10-125 to
+// its own codes, and that build carries these.
 //
 // The specific codes exist so a caller can react correctly instead of pattern
 // matching log text or guessing from a bare 1. The VS Code extension, for
 // example, used to show an eBPF/setcap tutorial on ANY non-zero exit while
-// unelevated on Linux — which meant a plainly failing `pytest` (exit 1, the most
-// common non-zero code there is) told the user they had a permissions problem.
+// unelevated on Linux — which meant a plainly failing `pytest` (exit 1, the
+// most common non-zero code there is) told the user they had a permissions
+// problem.
 //
-// Apart from 8 (a usage error, above), these are only ever set for a Keploy-side
-// failure, so nothing that succeeded starts failing. Deliberately kept clear of
-// the shell's reserved range (126, 127) and of 128+N signal codes.
+// Apart from 8 (a usage error, above), these are only ever set for a Keploy-
+// side failure, so nothing that succeeded starts failing. Deliberately kept
+// clear of the shell's reserved range (126, 127) and of 128+N signal codes.
 const (
 	// ExitKeployError is the generic Keploy-side failure.
 	ExitKeployError = 1

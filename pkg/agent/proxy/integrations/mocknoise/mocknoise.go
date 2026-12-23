@@ -8,17 +8,12 @@
 // type ALIASES over this package, so migrated and unmigrated callers can still
 // exchange values. See that file for why aliases and not wrapper types.
 //
-// Mock-noise ("req_body_noise") is the field-path noise keploy auto-learns
-// during auto-replay (config.Test.MockNoiseDetection, formerly
-// SchemaNoiseDetection): when a
-// recorded request body and the live one differ on a field, the drifting field
-// path is recorded as noise on the mock so a later strict replay tolerates it
-// instead of failing. Historically this whole flow lived inside the HTTP
-// integration; a second protocol (Pulsar) had to copy the flag handling,
-// known-noise merge, JSON diffing, strict rejection and learn-merge wholesale.
+// Historically this whole flow lived inside the HTTP integration; a second
+// protocol (Pulsar) had to copy the flag handling, known-noise merge, JSON
+// diffing, strict rejection and learn-merge wholesale.
 //
-// This package owns that algorithm exactly once. A protocol becomes a client by
-// implementing the small Adapter interface — supplying only the protocol-
+// This package owns that algorithm exactly once. A protocol becomes a client
+// by implementing the small Adapter interface — supplying only the protocol-
 // specific bits (how to read the recorded request body and where its learned
 // noise is stored). Everything else is provided by Engine. A brand-new parser
 // (Kafka, Redis, …) gains detection + strict enforcement by implementing
@@ -39,7 +34,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Adapter is the per-protocol contract for plugging into the shared mock-noise
@@ -114,12 +108,10 @@ func (JSONDiffer) Diff(_ *models.Mock, recorded, live []byte, known map[string][
 // Adapter. Construct one per replay with the resolved flags via New.
 type Engine struct {
 	adapter   Adapter
-	detection bool // config.Test.MockNoiseDetection (formerly SchemaNoiseDetection)
+	detection bool
 	strict    bool // config.Test.MockNoiseStrict (formerly SchemaNoiseStrict)
 }
 
-// New builds an Engine for an adapter with the resolved schema-noise flags
-// (config.Test.SchemaNoiseDetection / SchemaNoiseStrict).
 func New(a Adapter, detection, strict bool) *Engine {
 	return &Engine{adapter: a, detection: detection, strict: strict}
 }
@@ -643,14 +635,12 @@ func StripBodyPrefix(in map[string][]string) map[string][]string {
 	if len(in) == 0 {
 		return nil
 	}
-	proven := provenswitch.On()
 	out := make(map[string][]string, len(in))
 	for k, v := range in {
-		// Under the proven switch the learn step also learns noise in a
-		// request's other parts (header.<name>, url.query.<name>,
-		// url.path.<i>; package matcher/learn), in the same store. None
-		// of them is a body path.
-		if proven && learnedOutsideBody(k) {
+		// The learn step also learns noise in a request's other parts
+		// (header.<name>, url.query.<name>, url.path.<i>; package
+		// matcher/learn), in the same store. None of them is a body path.
+		if learnedOutsideBody(k) {
 			continue
 		}
 		out[strings.TrimPrefix(k, "body.")] = v

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -49,13 +48,12 @@ func clockMissIn(t *testing.T, in *req, body map[string][]string, mocks ...*mode
 // the call (clockConn).
 func clockMissWhere(t *testing.T, appClock bool, in *req, body map[string][]string, urlNoise []string, mocks ...*models.Mock) (*models.MockMismatchReport, []observer.LoggedEntry) {
 	t.Helper()
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 	in.arrived = base.Add(2 * time.Second)
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
 	db := &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}
-	ok, _, diag, err := h.match(clockConn(appClock, base), in, db, models.ProvenFlakyHeaderNoise(), body, urlNoise, true, false, false, true, true)
+	ok, _, diag, err := h.match(clockConn(appClock, base), in, db, models.ProvenFlakyHeaderNoise(), body, urlNoise, true)
 	if err != nil || ok || diag == nil {
 		t.Fatalf("match ok=%v diag=%v err=%v; want a miss", ok, diag, err)
 	}
@@ -275,7 +273,6 @@ func TestARecordingOfAnotherRouteIsComparedByTheWalkAlone(t *testing.T) {
 // another route, it is not the call either: its learned reads of the clock
 // give no reason, though every field that differs is still named.
 func TestAnAnsweredRecordingOfAnotherRouteGivesNoClockReason(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	stamped := stampedSend()
 	db := answeredDb{mockMemDb: &mockMemDb{}, answered: []*models.Mock{stamped}}
 	in := sent("/search", map[string]string{"Content-Type": "application/json"}, `{"txt":"E2E"}`)
@@ -302,14 +299,13 @@ func TestAnAnsweredRecordingOfAnotherRouteGivesNoClockReason(t *testing.T) {
 // missed. Of the call's own route the same field keeps its reason
 // (TestStrictNoisePatternMissWarnsItsReason).
 func TestARecordingOfAnotherRouteGivesNoNoisePatternReason(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	body := map[string][]string{"id": {`^1$`}}
 	rec := recorded("mock-x", "/x", map[string]string{"Content-Type": "application/json"}, `{"id":1}`)
 	in := sent("/y", map[string]string{"Content-Type": "application/json"}, `{"id":2}`)
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
 	db := &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}
-	ok, _, diag, err := h.match(context.Background(), in, db, models.ProvenFlakyHeaderNoise(), body, nil, true, false, false, true, true)
+	ok, _, diag, err := h.match(context.Background(), in, db, models.ProvenFlakyHeaderNoise(), body, nil, true)
 	if err != nil || ok || diag == nil {
 		t.Fatalf("match ok=%v diag=%v err=%v; want a miss", ok, diag, err)
 	}
@@ -396,7 +392,6 @@ func TestAWordReadInAPathSegmentIsOfTheRouteOnlyInItsForm(t *testing.T) {
 // masked, differs there ("me-" where the date was) and is no instant whole
 // is refused, as a path difference.
 func TestAClockSegmentKeployYmlUrlNoiseCoversIsNotChecked(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 	for _, c := range []struct {
 		pat, seg string
@@ -497,7 +492,6 @@ func TestAnAbsentClockReadIsNamedByItsShape(t *testing.T) {
 // read in its window, is answered, for keploy.yml declares the place not
 // compared.
 func TestAClockSegmentKeployYmlUrlNoiseMasksInItsWholePathIsNotChecked(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const call = "/v1/u/2026-09-02T09:00:00Z"
 	rec := pathStamped().Spec.HTTPReq.URL
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
@@ -543,7 +537,6 @@ func TestAClockSegmentAfterUrlNoiseThatJoinsSegmentsIsTheLearnStepsSegment(t *te
 		t.Fatalf("the learn step reads the path as %q; want the instant at url.path.2", learned)
 	}
 	t.Run("a read in its window", func(t *testing.T) {
-		t.Setenv("KEPLOY_PROVEN", "1")
 		base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 		in := sent("/v1/a/b/2026-10-26T15:50:36Z", json, `{}`)
 		in.arrived = base.Add(2 * time.Second)
@@ -607,7 +600,6 @@ func TestAPathPlaceThatNamesNoSegmentOfTheCallIsOneItDoesNotCarry(t *testing.T) 
 // nothing, and leaves the instant whole, so a read in the call's window is
 // answered, as with no pattern.
 func TestAClockSegmentUrlNoiseMatchesInPartOfTheCallsValueIsCheckedAsSent(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	const pat, call = `2026-10-`, "/v1/u/2026-10-26T15:50:36Z"
 	re := regexp.MustCompile(pat)
 	if !re.MatchString(call) || re.MatchString(pathStamped().Spec.HTTPReq.URL) {

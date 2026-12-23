@@ -13,7 +13,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -119,41 +118,34 @@ func TestExpectContinue_MockManager_AcceptedAndRefusedOrder(t *testing.T) {
 
 	for _, ord := range orders {
 		t.Run(ord.name, func(t *testing.T) {
-			for _, proven := range []string{"", "1"} {
-				t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, proven)
-					p := startedDrainProxy(t, 100)
-					p.learnTracker = learn.NewTracker()
-					now := time.Now()
-					start := now.Add(time.Second)
-					m1 := expectUploadMock("mock-part-1", start.Add(10*time.Millisecond), ord.firstRefused)
-					m2 := expectUploadMock("mock-part-2", start.Add(20*time.Millisecond), !ord.firstRefused)
-					if ord.cursorSaturate {
-						m1.Spec.Metadata[models.MetadataLifetimeKey] = "per_test"
-						m1.TestModeInfo.Lifetime = models.LifetimePerTest
-						m1.TestModeInfo.Consume = models.ConsumeCursorSaturate
-						m2.Spec.Metadata[models.MetadataLifetimeKey] = "per_test"
-						m2.TestModeInfo.Lifetime = models.LifetimePerTest
-						m2.TestModeInfo.Consume = models.ConsumeCursorSaturate
-					}
-					mm := NewMockManager(nil, nil, zap.NewNop())
-					t.Cleanup(mm.Close)
-					mm.SeedRecordedWindows([]models.TestWindow{{Start: start, End: start.Add(900 * time.Millisecond)}})
-					mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, models.BaseTime, now.Add(time.Hour))
-					p.setMockManager(mm)
-					t.Cleanup(func() { p.setMockManager(nil) })
-					if proven == "1" {
-						owned := []*models.Mock{roundMock(mm, "mock-part-1"), roundMock(mm, "mock-part-2")}
-						mm.ServeExactTest("test-0", owned)
-					}
-					p.ContinueTestErrorCapture()
-					h := httpint.New(zap.NewNop())
-					first := sendExpectUpload(t, h, p, mm)
-					second := sendExpectUpload(t, h, p, mm)
-					if first != ord.wantFirst || second != ord.wantSecond {
-						t.Fatalf("order mismatch: got first=%q second=%q; want first=%q second=%q", first, second, ord.wantFirst, ord.wantSecond)
-					}
-				})
+			p := startedDrainProxy(t, 100)
+			p.learnTracker = learn.NewTracker()
+			now := time.Now()
+			start := now.Add(time.Second)
+			m1 := expectUploadMock("mock-part-1", start.Add(10*time.Millisecond), ord.firstRefused)
+			m2 := expectUploadMock("mock-part-2", start.Add(20*time.Millisecond), !ord.firstRefused)
+			if ord.cursorSaturate {
+				m1.Spec.Metadata[models.MetadataLifetimeKey] = "per_test"
+				m1.TestModeInfo.Lifetime = models.LifetimePerTest
+				m1.TestModeInfo.Consume = models.ConsumeCursorSaturate
+				m2.Spec.Metadata[models.MetadataLifetimeKey] = "per_test"
+				m2.TestModeInfo.Lifetime = models.LifetimePerTest
+				m2.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			}
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SeedRecordedWindows([]models.TestWindow{{Start: start, End: start.Add(900 * time.Millisecond)}})
+			mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, models.BaseTime, now.Add(time.Hour))
+			p.setMockManager(mm)
+			t.Cleanup(func() { p.setMockManager(nil) })
+			owned := []*models.Mock{roundMock(mm, "mock-part-1"), roundMock(mm, "mock-part-2")}
+			mm.ServeExactTest("test-0", owned)
+			p.ContinueTestErrorCapture()
+			h := httpint.New(zap.NewNop())
+			first := sendExpectUpload(t, h, p, mm)
+			second := sendExpectUpload(t, h, p, mm)
+			if first != ord.wantFirst || second != ord.wantSecond {
+				t.Fatalf("order mismatch: got first=%q second=%q; want first=%q second=%q", first, second, ord.wantFirst, ord.wantSecond)
 			}
 		})
 	}

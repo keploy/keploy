@@ -6,12 +6,11 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
 // extraCall tells, for a request no mock answered under exact serving (the
-// proven switch), whether it is one call more than the open test recorded:
+// exact serving), whether it is one call more than the open test recorded:
 // identical, as the matcher judges it, to a call the test's own mocks already
 // answered. It returns how many times that call was recorded for the test,
 // 0 when the request is not such a call or exact serving is off, and the
@@ -25,8 +24,8 @@ import (
 // The test's answered mocks are matched as the live pool would be, on a view
 // that holds only them and that no match can consume, so one definition of
 // "the same call" serves both the answer and this verdict.
-func (h *HTTP) extraCall(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation bool) (int, time.Time) {
-	n, first, _ := h.extraCallOf(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
+func (h *HTTP) extraCall(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) (int, time.Time) {
+	n, first, _ := h.extraCallOf(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise)
 	return n, first
 }
 
@@ -37,7 +36,7 @@ func (h *HTTP) extraCall(ctx context.Context, input *req, mockDb integrations.Mo
 // the request matches the answered mocks together and none alone. It is
 // empty where n is -1 (the call's view moved): no recording of a list that
 // may be of another view answers the call again.
-func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation bool) (int, time.Time, []*models.Mock) {
+func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) (int, time.Time, []*models.Mock) {
 	consumed, oneView := integrations.ConsumedInCallView(mockDb)
 	if !oneView {
 		return -1, time.Time{}, nil
@@ -46,7 +45,7 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 	if len(answered) == 0 {
 		return 0, time.Time{}, nil
 	}
-	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
+	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise)
 	if !dry(answered) {
 		return 0, time.Time{}, nil
 	}
@@ -76,12 +75,12 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 // SkippedReads). None when the store keeps none, as with no gate skip, and
 // none when the call's view moved (integrations.SkippedReadsInCallView): the
 // list may then be another test's.
-func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation bool) []string {
+func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) []string {
 	reads := FilterHTTPMocks(integrations.SkippedReadsInCallView(mockDb))
 	if len(reads) == 0 {
 		return nil
 	}
-	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
+	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise)
 	var names []string
 	for _, a := range reads {
 		if dry([]*models.Mock{a}) {
@@ -98,10 +97,10 @@ func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integratio
 // for the request (strictOwned.at: those of its method and masked path, those
 // of its method that learned a place of their URL, and those that declare
 // variables), the only ones the variable and strict passes, which decide
-// every call under the proven switch, may answer it with: never every
+// every call may answer it with: never every
 // recording the test owns. db is the call's held store, base the store it is
 // held from, whose index the strict pass keeps too.
-func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseStrict bool) bool {
+func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) bool {
 	sr, ok := db.(integrations.SharedReads)
 	if !ok {
 		return false
@@ -119,7 +118,7 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	for i, p := range at {
 		mocks[i] = owned[p]
 	}
-	if !h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise, autoURLDynamic, false, schemaNoiseStrict, true)(mocks) {
+	if !h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise)(mocks) {
 		return false
 	}
 	// Do not hide a strictly more specific (literal) background/session
@@ -171,20 +170,114 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 // them and that no match can consume, with the test's bindings on a copy (a
 // mock that declares a variable is matched as it was answered, and the dry
 // match binds nothing).
-func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation bool) func(mocks []*models.Mock) bool {
+func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise, bodyNoise map[string][]string, urlNoise []string) func(mocks []*models.Mock) bool {
 	vars := variableTable(mockDb)
 	return func(mocks []*models.Mock) bool {
 		v := vars
 		if v != nil {
 			v = v.Clone()
 		}
-		matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
+		matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, false)
 		return err == nil && matched && mk != nil && mk.Spec.HTTPReq != nil
 	}
 }
 
+// bindsVariable reports whether m binds any fresh variable from the request.
+func bindsVariable(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	for _, v := range m.Spec.Variables {
+		if v.Bind != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// bindToUseClone returns a shallow copy of m whose Bind variables are pinned
+// to Use assertions against the already-bound live values in the test's
+// variable table (and Echo variables are omitted so strict comparison checks
+// exact equality). That ensures an exact own-repeat re-serves ONLY when the
+// live request carries the exact same bound value (e.g. X-Req-Id: "rec"
+// matching bound "rec") and NEVER accepts a different payload (e.g. a 3rd
+// distinct charge {"key":"x-3"} != bound "x-1"/"x-2").
+func bindToUseClone(m *models.Mock) *models.Mock {
+	if m == nil || !bindsVariable(m) {
+		return m
+	}
+	cp := *m
+	vars := make(models.MockVariables, len(m.Spec.Variables))
+	for name, v := range m.Spec.Variables {
+		if v.Bind != "" {
+			if v.Echo {
+				// Echo variables are not persisted across calls in the variable
+				// table; omitting them falls back to strict byte-for-byte
+				// equality against the recorded request.
+				continue
+			}
+			nv := v
+			nv.Use = append(append([]string(nil), v.Use...), v.Bind)
+			nv.Bind = ""
+			vars[name] = nv
+		} else {
+			vars[name] = v
+		}
+	}
+	cp.Spec.Variables = vars
+	return &cp
+}
+
+// filterExactOwnRepeatCandidates keeps only consumed mocks of the open test
+// that exactly match the live request without binding any new value: plain
+// exact mocks, Use-only mocks, and Bind mocks whose Bind places strictly equal
+// the already-bound values from when the mock was consumed.
+func (h *HTTP) filterExactOwnRepeatCandidates(ctx context.Context, input *req, mockDb integrations.MockMemDb, mocks []*models.Mock, headerNoise, bodyNoise map[string][]string, urlNoise []string) []*models.Mock {
+	var out []*models.Mock
+	var dry func([]*models.Mock) bool
+	for _, m := range mocks {
+		if !bindsVariable(m) {
+			out = append(out, m)
+			continue
+		}
+		if dry == nil {
+			dry = h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise)
+		}
+		if dry([]*models.Mock{bindToUseClone(m)}) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// renderOwnRepeat returns the mock to re-serve for an exact own-repeat match
+// of an already-consumed recording of the open test: for variable-bearing
+// recordings it re-runs the read-only variable match (with Bind pinned to Use)
+// to render response bindings; for plain recordings it returns own directly.
+func (h *HTTP) renderOwnRepeat(ctx context.Context, input *req, mockDb integrations.MockMemDb, own *models.Mock, headerNoise, bodyNoise map[string][]string, urlNoise []string) *models.Mock {
+	if own == nil || own.Spec.HTTPReq == nil {
+		return nil
+	}
+	if !hasVariables(own) {
+		return own
+	}
+	candidate := bindToUseClone(own)
+	if !hasVariables(candidate) {
+		return own
+	}
+	v := variableTable(mockDb)
+	if v != nil {
+		v = v.Clone()
+	}
+	matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: []*models.Mock{candidate}, vars: v}, headerNoise, bodyNoise, urlNoise, false)
+	if err != nil || !matched || mk == nil || mk.Spec.HTTPReq == nil {
+		return nil
+	}
+	return mk
+}
+
 // answeredDiag widens the diagnosis of a miss, under exact serving (the
-// proven switch), to the open test's answered mocks. Each test mock answers
+// exact serving), to the open test's answered mocks. Each test mock answers
 // once and is then in no read, so a call a test makes after the recording
 // it most resembles answered finds that recording nowhere: the miss would
 // name no closest recording ("no_mocks"), or a farther one, although the
@@ -201,7 +294,7 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 // that is what each reports. The caller leaves an extra call's diagnosis as
 // the match found it.
 func (h *HTTP) answeredDiag(ctx context.Context, input *req, mockDb integrations.MockMemDb, diag *matchDiag, headerNoise, bodyNoise map[string][]string, urlNoise []string) *matchDiag {
-	if !provenswitch.On() || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
+	if diag != nil && (diag.variable != nil || diag.answered != nil) {
 		return diag
 	}
 	consumed, _ := integrations.ConsumedInCallView(mockDb)
@@ -291,13 +384,13 @@ func (a answeredOnly) AbsentNameOK(key string) bool {
 // a no-op so dry matching on answeredOnly never mutates per-test attribution.
 func (answeredOnly) RecordExcusedAbsentHeaderNames(*models.Mock, []models.ExcusedAbsentHeader) {}
 
-// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator as
-// fail-closed false so dry matching on answeredOnly never enters the Pass-1
-// lenient absent-header-key fallback tier.
+// TolerateAbsentHeaderKeys implements integrations.Pass1AbsentTolerator
+// fail-closed: answeredOnly dry matching (ownCall / extraCall) never enters
+// the Pass-1 absent-header fallback tier.
 func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
 
-// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator as
-// fail-closed false on answeredOnly.
+// IsExplicitWorkerOrStartup implements integrations.Pass1AbsentTolerator
+// fail-closed on answeredOnly.
 func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
 
 var (

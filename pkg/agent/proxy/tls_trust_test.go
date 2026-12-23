@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // What a client does on one connection to keploy's TLS server.
@@ -131,7 +130,6 @@ func tlsLosses(p *Proxy) (abandoned, failed uint64) {
 // another process's hang-up still is. Before, each hang-up left the test not
 // judged.
 func TestAProcessThatSentACallThroughKeploysCertificateCancelsItsHangUps(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := trustProxy()
 	const browser, other = 4242, 5151
 	if a, f := serveFrom(t, p, browser, sendsACall); a != 0 || f != 0 {
@@ -161,7 +159,6 @@ func TestAProcessThatSentACallThroughKeploysCertificateCancelsItsHangUps(t *test
 // whose only call was in plain text; and a connection whose process is
 // unknown (tgid 0) trusts no other.
 func TestOnlyACallMakesAProcessTrustedAndOnlyFromThenOn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Run("a hang-up decided by a read before the process's first call", func(t *testing.T) {
 		p := trustProxy()
 		if a, _ := serveFrom(t, p, 4242, hangsUpSilent); a != 1 {
@@ -205,7 +202,6 @@ func TestOnlyACallMakesAProcessTrustedAndOnlyFromThenOn(t *testing.T) {
 // own in the next test, cancels nothing. Before, each was charged at once,
 // and its test was not judged.
 func TestAHangUpBeforeTheProcesssFirstCallInTheSameTestIsACancel(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const browser, other = 4242, 5151
 	t.Run("the process's call later in the same test", func(t *testing.T) {
 		p := trustProxy()
@@ -252,21 +248,4 @@ func TestAHangUpBeforeTheProcesssFirstCallInTheSameTestIsACancel(t *testing.T) {
 func nextTest(p *Proxy) {
 	p.EndTestErrorCapture()
 	p.BeginTestErrorCapture()
-}
-
-// Without the proven switch nothing is trusted and nothing is held: a
-// process's hang-up before its call in the same test is charged, and so is
-// its handshake given up once keploy's certificate is in after the call, as
-// on main.
-func TestWithoutTheSwitchAProcessCallMakesNoHangUpACancel(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	p := trustProxy()
-	serve(t, p, 4242, givesUpOnceTheCertificateIsIn)
-	serve(t, p, 4242, sendsACall)
-	if a, _ := tlsLosses(p); a != 1 {
-		t.Fatalf("a hang-up before the process's call in the same test: charged %d tls_handshake_abandoned, want 1", a)
-	}
-	if a, _ := serveFrom(t, p, 4242, givesUpOnceTheCertificateIsIn); a != 2 {
-		t.Fatalf("charged %d tls_handshake_abandoned in all, want 2", a)
-	}
 }

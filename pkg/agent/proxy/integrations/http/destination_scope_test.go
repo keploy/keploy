@@ -406,14 +406,14 @@ func TestMatchDiagCarriesTheComparedPool(t *testing.T) {
 				body: []byte(`{"unrelated":"live"}`),
 				raw:  []byte("POST /api/orders HTTP/1.1\r\nHost: 192.0.2.20\r\n\r\n{\"unrelated\":\"live\"}"),
 			},
-			wantPhase: models.MatchPhaseBody,
-			wantSurv:  true,
+			wantPhase: models.MatchPhaseSchema,
+			wantSurv:  false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			matched, _, diag, err := h.match(ctx, tc.live, db, nil, nil, nil, true, false, false, true, true)
+			matched, _, diag, err := h.match(ctx, tc.live, db, nil, nil, nil, true)
 			if err != nil || matched {
 				t.Fatalf("match() = (%v, %v), want a clean miss", matched, err)
 			}

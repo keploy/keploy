@@ -1269,12 +1269,13 @@ func (a *App) stopComposeApp(ctx context.Context) (killed string, err error) {
 		return "", *a.composeAppHalt()
 	}
 	if !w.running {
-		if w.seen && !wasStopping {
+		if w.seen && !w.created && !wasStopping {
 			h := composeHalt{exitCode: w.exitCode}
 			a.composeApp.halted.CompareAndSwap(nil, &h)
 			return "", *a.composeAppHalt()
 		}
-		// Gone, or stopped by keploy already: nothing to stop.
+		// Never started (Status == "created", e.g. compose waiting on
+		// depends_on), gone, or stopped by keploy already: nothing to stop.
 		return "", nil
 	}
 	// The app's first start, kept before keploy's start of it again

@@ -140,34 +140,12 @@ dropped — this is what prevents cross-test bleed.
 Session and connection mocks are **never** dropped by the window
 check.
 
-Configure via `keploy.yaml`:
-
-```yaml
-test:
-  strictMockWindow: true   # cross-test bleed prevention
-```
-
-Or via environment variable:
-
-```bash
-KEPLOY_STRICT_MOCK_WINDOW=1 keploy test -c "..."
-```
-
-**Default is `true`** now that every stateful-protocol recorder
-classifies mocks finely enough (session vs per-test for connection-
-alive commands, per-connection data mocks) that legitimate cross-
-test sharing is encoded as Session/Connection lifetime rather than
-implicit out-of-window reuse.
-
-Opt out via `test.strictMockWindow: false` in `keploy.yaml` or
-`KEPLOY_STRICT_MOCK_WINDOW=0` in the environment for older
-recordings that still rely on the legacy lax behaviour. The env
-var OR-es with the config: an enabling value forces strict on;
-an explicit disabling value ("0") forces strict off regardless of
-the config. Strict mode is the default, so a normal run prints
-nothing about it. With `--debug`, the agent logs it once per
-process: `strict mock-window containment is on`, with
-`opt_out_config: test.strictMockWindow: false`.
+**Always enabled.** Every stateful-protocol recorder classifies mocks
+finely enough (session vs per-test for connection-alive commands,
+per-connection data mocks) that legitimate cross-test sharing is encoded
+as Session/Connection lifetime rather than implicit out-of-window reuse.
+Legacy opt-out knobs (`test.strictMockWindow: false` and
+`KEPLOY_STRICT_MOCK_WINDOW=0`) have been removed.
 
 ## Observability — hit counts
 
@@ -198,11 +176,8 @@ With `LifetimeConnection` wired into both MySQL and Postgres matchers
 (this PR), PREPARE/execute correlation works under strict mode as
 long as your recording includes the Parse/COM_STMT_PREPARE frames with
 a stable `connID`. If you're replaying an older recording that lacks
-`type: "connection"` tagging, either:
-- Re-record with the current keploy so Parse frames are tagged at
-  capture time, or
-- Opt out of strict mode: `test.strictMockWindow: false` (or
-  `KEPLOY_STRICT_MOCK_WINDOW=0`).
+`type: "connection"` tagging, re-record with the current keploy so Parse frames
+are tagged at capture time.
 
 **"My HTTP mocks are being consumed when I expected reuse"**
 Check `spec.metadata.type` — if absent, they're per-test by default.

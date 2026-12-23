@@ -1,16 +1,142 @@
 package utils
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
 	keployLog "go.keploy.io/server/v3/utils/log"
 )
+
+type suppressChildOutputKey struct{}
+type childOutputCaptureKey struct{}
+
+// ChildOutputTail is a thread-safe bounded writer that retains the last
+// maxBytes written to it so suppressed child output (e.g., during keploy
+// record's post-record learn round) can be surfaced when the round fails or
+// crash-loops.
+type ChildOutputTail struct {
+	mu        sync.Mutex
+	maxBytes  int
+	buf       []byte
+	truncated bool
+}
+
+// NewChildOutputTail returns a ChildOutputTail keeping up to maxBytes of the
+// most recent output.
+func NewChildOutputTail(maxBytes int) *ChildOutputTail {
+	if maxBytes <= 0 {
+		maxBytes = 16 << 10
+	}
+	return &ChildOutputTail{maxBytes: maxBytes}
+}
+
+func (t *ChildOutputTail) Write(p []byte) (int, error) {
+	if t == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(p) >= t.maxBytes {
+		t.buf = append(t.buf[:0], p[len(p)-t.maxBytes:]...)
+		t.truncated = true
+		return len(p), nil
+	}
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.maxBytes {
+		drop := len(t.buf) - t.maxBytes
+		copy(t.buf, t.buf[drop:])
+		t.buf = t.buf[:t.maxBytes]
+		t.truncated = true
+	}
+	return len(p), nil
+}
+
+// Len returns the number of bytes currently held in the tail buffer.
+func (t *ChildOutputTail) Len() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.buf)
+}
+
+// String returns the captured output trimmed of surrounding whitespace,
+// prefixed with a truncation marker if older bytes were dropped.
+func (t *ChildOutputTail) String() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	trimmed := strings.TrimSpace(string(bytes.Trim(t.buf, "\x00")))
+	if trimmed == "" {
+		return ""
+	}
+	if t.truncated {
+		return "...(truncated)...\n" + trimmed
+	}
+	return trimmed
+}
+
+// WithChildOutputCapture attaches w to ctx so suppressed child application
+// output is buffered into w instead of discarded, allowing callers to surface
+// why a suppressed run (such as a post-record learn round) failed.
+func WithChildOutputCapture(ctx context.Context, w io.Writer) context.Context {
+	if w == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, childOutputCaptureKey{}, w)
+}
+
+// ChildOutputCapture returns the capture writer attached by
+// WithChildOutputCapture, or nil if none was set.
+func ChildOutputCapture(ctx context.Context) io.Writer {
+	if ctx == nil {
+		return nil
+	}
+	w, _ := ctx.Value(childOutputCaptureKey{}).(io.Writer)
+	return w
+}
+
+// CombineOutputTee combines an optional existing tee factory with an extra
+// writer (such as ChildOutputCapture(ctx)).
+func CombineOutputTee(existing func() io.Writer, extra io.Writer) func() io.Writer {
+	if extra == nil {
+		return existing
+	}
+	if existing == nil {
+		return func() io.Writer { return extra }
+	}
+	return func() io.Writer { return TeeWriter(existing(), extra) }
+}
+
+// WithSuppressChildOutput returns a context under which child application
+// stdout/stderr is discarded instead of written to keploy's console (while
+// any output tee still receives it). Used by keploy record's post-record
+// learn round so keploy record's stdout contains only the recording
+// session's app output.
+func WithSuppressChildOutput(ctx context.Context) context.Context {
+	return context.WithValue(ctx, suppressChildOutputKey{}, true)
+}
+
+// ChildOutputSuppressed reports whether child application output should be
+// suppressed from keploy's stdout/stderr under ctx.
+func ChildOutputSuppressed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(suppressChildOutputKey{}).(bool)
+	return v
+}
 
 // ChildConsole is the stdout and stderr of a child process keploy starts.
 //
@@ -38,7 +164,8 @@ type ChildConsole struct {
 	parentEnds []*os.File
 	copies     []*ChildOutputCopy
 	// tee, when set, is a writer for each pipe the child gets: SetChildConsoleTee.
-	tee func() io.Writer
+	tee      func() io.Writer
+	suppress bool
 }
 
 // SetChildConsole sets cmd's Stdout and Stderr to keploy's own, through a
@@ -56,12 +183,23 @@ func SetChildConsole(cmd *exec.Cmd) (*ChildConsole, error) {
 // tee's writes are not waited on for errors: a failing one drops what it was
 // given, as keploy's console does. A nil tee is SetChildConsole.
 func SetChildConsoleTee(cmd *exec.Cmd, tee func() io.Writer) (*ChildConsole, error) {
-	c := &ChildConsole{tee: tee}
+	return setChildConsole(cmd, tee, false)
+}
+
+// SetChildConsoleSuppressed is SetChildConsoleTee with keploy's console output
+// suppressed (redirected to os.DevNull / io.Discard) while still feeding tee
+// if non-nil.
+func SetChildConsoleSuppressed(cmd *exec.Cmd, tee func() io.Writer) (*ChildConsole, error) {
+	return setChildConsole(cmd, tee, true)
+}
+
+func setChildConsole(cmd *exec.Cmd, tee func() io.Writer, suppress bool) (*ChildConsole, error) {
+	c := &ChildConsole{tee: tee, suppress: suppress}
 	out, err := c.file(os.Stdout)
 	if err != nil {
 		return nil, err
 	}
-	if out != os.Stdout && sameFile(os.Stdout, os.Stderr) {
+	if (suppress && tee == nil) || (out != os.Stdout && sameFile(os.Stdout, os.Stderr)) {
 		cmd.Stdout, cmd.Stderr = out, out
 		return c, nil
 	}
@@ -74,9 +212,18 @@ func SetChildConsoleTee(cmd *exec.Cmd, tee func() io.Writer) (*ChildConsole, err
 	return c, nil
 }
 
-// file is what the child gets for dst: dst itself, or a pipe copied to it cut.
+// file is what the child gets for dst: dst itself, os.DevNull when suppressed
+// with no tee, or a pipe copied to dst (or io.Discard when suppressed) cut.
 func (c *ChildConsole) file(dst *os.File) (*os.File, error) {
-	if c.tee == nil && !keployLog.CutsChildOutput() {
+	if c.suppress && c.tee == nil {
+		devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		if err != nil {
+			return nil, fmt.Errorf("open %s to suppress child output: %w", os.DevNull, err)
+		}
+		c.parentEnds = append(c.parentEnds, devNull)
+		return devNull, nil
+	}
+	if !c.suppress && c.tee == nil && !keployLog.CutsChildOutput() {
 		return dst, nil
 	}
 	r, w, err := childConsolePipe()
@@ -84,7 +231,11 @@ func (c *ChildConsole) file(dst *os.File) (*os.File, error) {
 		return nil, fmt.Errorf("make the pipe the child's output is cut through: %w", err)
 	}
 	c.parentEnds = append(c.parentEnds, w)
-	cp := StartChildOutputCopy(teeTo(dst, c.tee), r, true)
+	var baseDst io.Writer = dst
+	if c.suppress {
+		baseDst = io.Discard
+	}
+	cp := StartChildOutputCopy(teeTo(baseDst, c.tee), r, true)
 	c.copies = append(c.copies, cp)
 	go func() {
 		<-cp.Done()

@@ -991,15 +991,7 @@ func TestAgentArgsCarryTheDockerEndpointOnlyUnderTheSwitch(t *testing.T) {
 	t.Cleanup(func() { contextEndpoint = saved })
 	contextEndpoint = func() string { return "unix:///home/u/.docker/desktop/docker.sock" }
 
-	asked := 0
-	contextEndpoint = func() string { asked++; return "unix:///home/u/.docker/desktop/docker.sock" }
-	t.Setenv("DOCKER_HOST", "")
-	t.Setenv("KEPLOY_PROVEN", "")
-	if got := AgentArgs(); got != nil || asked != 0 {
-		t.Fatalf("switch off: AgentArgs() = %q, the docker CLI asked %d times", got, asked)
-	}
 	t.Setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
-	t.Setenv("KEPLOY_PROVEN", "1")
 	if got := AgentArgs(); len(got) != 1 || got[0] != "--docker-host=unix:///run/user/1000/docker.sock" {
 		t.Fatalf("DOCKER_HOST: AgentArgs() = %q", got)
 	}

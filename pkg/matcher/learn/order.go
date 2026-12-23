@@ -380,9 +380,19 @@ const unnamedWhy = "no path names this field alone: its key holds '.', '[' or ']
 // could not read; "" where none may.
 func (dc *decider) unreadByWords(rec, live Leaf) string {
 	var c valueChange
-	for i, e := range dc.byWords {
-		if i == 0 {
-			c = dc.dr.changeOf(rec, live)
+	cRead := false
+	for _, e := range dc.byWords {
+		if e.unreadBinary != nil {
+			if e.unreadBinary.blocksLeaf(rec, live, dc.in.Window, dc.dr.zone) {
+				if e.unreadBinary.holdsObjectIDLeaf(rec, live) {
+					return unreadName(e.Mock, e) + " (" + binaryObjectIDHeldWhy + ")"
+				}
+				return unreadName(e.Mock, e) + " (" + e.Unread + ")"
+			}
+			continue
+		}
+		if !cRead {
+			c, cRead = dc.dr.changeOf(rec, live), true
 		}
 		if e.unreadWords.mayHold(c) {
 			return unreadName(e.Mock, e) + " (" + e.Unread + ")"
@@ -636,7 +646,7 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 	}
 	paired := !rd.ChangedShape && len(rd.Separators) == 0 && !slices.ContainsFunc(rd.Words, func(w readWord) bool { return w.RecIdx < 0 || w.LiveIdx < 0 })
 	copied := false
-	if paired && (!stdGroups(rec, live) || len(rd.Words) != len(rd.RecWords) || len(rd.Words) != len(rd.LiveWords) || !shown && held(0)) {
+	if paired && !sameBcrypt(rec, live) && (!stdGroups(rec, live) || len(rd.Words) != len(rd.RecWords) || len(rd.Words) != len(rd.LiveWords) || !shown && held(0)) {
 		if !shown {
 			return Decision{}, false
 		}
@@ -852,29 +862,56 @@ func randomToken(rec, live string) bool {
 	return wordBits(lettersOf(r)) >= tokenBits && wordBits(lettersOf(l)) >= tokenBits && b64Text(rec, nil) == "" && b64Text(live, nil) == ""
 }
 
-// lettersOf is s without the standard base64 alphabet's '+' and '/', which
+// lettersOf is s without base64/bcrypt punctuation ('+', '/', '.'), which
 // wordBits would count as 8 bits each: a token's bits are its letters' and
 // digits'.
 func lettersOf(s string) string {
 	return strings.Map(func(c rune) rune {
-		if c == '+' || c == '/' {
+		if c == '+' || c == '/' || c == '.' {
 			return -1
 		}
 		return c
 	}, s)
 }
 
-// tokenAlphabet reports whether rec and live are both of one base64
-// alphabet: the URL-safe one ('-' and '_' among the letters), or the
-// standard one ('+' and '/'), whole groups of four characters there with the
-// same '=' padding in each run (Go's base64.StdEncoding, a 256-bit key's 44
-// characters). A text that mixes the two alphabets is neither.
+// tokenAlphabet reports whether rec and live are both of one token alphabet:
+// the URL-safe base64 alphabet ('-' and '_' among the letters), the standard
+// base64 alphabet ('+' and '/', whole groups of four with matching '='
+// padding), or a matching 60-character bcrypt hash ($2[abxy]$NN$<53 chars of
+// [./A-Za-z0-9]> with the same version and cost prefix).
 func tokenAlphabet(rec, live string) bool {
 	const letters = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	if strings.Trim(rec, "-_"+letters) == "" && strings.Trim(live, "-_"+letters) == "" {
 		return true
 	}
-	return stdGroups(rec, live)
+	if stdGroups(rec, live) {
+		return true
+	}
+	return sameBcrypt(rec, live)
+}
+
+// bcryptHash reports whether s is a standard 60-character modular crypt bcrypt
+// hash: $2[abxy]$[0-9][0-9]$ followed by 53 characters from [./A-Za-z0-9].
+func bcryptHash(s string) bool {
+	if len(s) != 60 || s[0] != '$' || s[1] != '2' || s[3] != '$' || s[6] != '$' {
+		return false
+	}
+	switch s[2] {
+	case 'a', 'b', 'x', 'y':
+	default:
+		return false
+	}
+	if s[4] < '0' || s[4] > '9' || s[5] < '0' || s[5] > '9' {
+		return false
+	}
+	const bcryptAlphabet = "./0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	return strings.Trim(s[7:], bcryptAlphabet) == ""
+}
+
+// sameBcrypt reports whether rec and live are both valid 60-character bcrypt
+// hashes sharing the same version and cost prefix ($2[abxy]$NN$).
+func sameBcrypt(rec, live string) bool {
+	return bcryptHash(rec) && bcryptHash(live) && rec[:7] == live[:7]
 }
 
 // stdGroups reports whether rec and live are both of the standard base64
@@ -3241,9 +3278,25 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		}
 	}
 
-	if !provedClock && !dc.dr.clientTests && c.rm != nil && c.lm != nil && cutWhy == "" {
-		if wb := dc.in.Window.fromTestBegin(); wb != nil && wb.holdsRead(*c.rm, *c.lm, zone) {
-			provedClock = true
+	if !dc.dr.clientTests && c.rm != nil && c.lm != nil {
+		if wb := dc.in.Window.fromTestBegin(); wb != nil {
+			if wb.holdsRead(*c.rm, *c.lm, zone) {
+				if !c.text && len(hs) == 0 {
+					return dc.clock(path, at, n, *c, models.ClockOffset{Res: max(c.rm.res, c.lm.res)}, "a read of the application's clock made since its test began in both runs, before its call's window", false)
+				}
+				if cutWhy == "" {
+					provedClock = true
+				}
+			} else if !c.text && len(hs) == 0 && wb.offsets {
+				wbOwn := *wb
+				wbOwn.Rec.Began, wbOwn.F.Began = time.Time{}, time.Time{}
+				if ob, _, bok := clockInWindow(path, c.ri, c.li, &wbOwn, zone); bok && ob.Min > 0 && ob.Since == "" {
+					enc := max(c.rm.res, c.lm.res)
+					if g, uncompared := dc.offsetGuard(path, ob, enc, &wbOwn); !uncompared && g == "" && dc.hasSiblingClockRead(path, *c, ob, enc, &wbOwn, zone) {
+						return dc.clock(path, at, n, *c, ob, "a read of the application's clock plus a forward offset anchored by a sibling clock read made since its test began in both runs", false)
+					}
+				}
+			}
 		}
 	}
 
@@ -3363,6 +3416,48 @@ func madeSinceBegin(w *Window, recBegan time.Time, c changedInstant, zone *time.
 	return ""
 }
 
+// hasSiblingClockRead reports whether the same call carries another drifted
+// typed Instant leaf that is a plain clock read in wb (fromTestBegin) in both
+// runs, and whose positive distance to c agrees across runs within wb's span
+// (and strictly narrower than ob.Unit()). This proves the handler read the
+// clock since TestFrom for this call (e.g. _created_at alongside
+// expiresAt = now + 365d) without loosening standalone early-offset refusals.
+func (dc *decider) hasSiblingClockRead(path string, c changedInstant, ob models.ClockOffset, enc time.Duration, wb *Window, zone *time.Location) bool {
+	if wb == nil || ob.Unit() <= time.Second {
+		return false
+	}
+	maxSkew := wb.Rec.To.Sub(wb.Rec.From) + wb.F.To.Sub(wb.F.From) + enc
+	for _, sp := range dc.in.Drift {
+		if sp == path {
+			continue
+		}
+		sr, okRec := dc.in.Rec.Leaves[sp]
+		sl, okLive := dc.in.Live.Leaves[sp]
+		if !okRec || !okLive || sr.Type != Instant || sl.Type != Instant || sr.Value == sl.Value {
+			continue
+		}
+		sibR, okR := readTyped(sr)
+		sibL, okL := readTyped(sl)
+		sibIW, _ := readTypedPair(sr, sl)
+		if !okR || !okL || sibR.names != namesMoment || sibL.names != namesMoment || sibIW == nil || sibIW.Rec == nil || sibIW.Live == nil {
+			continue
+		}
+		if !wb.holdsRead(*sibIW.Rec, *sibIW.Live, zone) {
+			continue
+		}
+		dR := c.ri.at.Sub(sibR.at)
+		dL := c.li.at.Sub(sibL.at)
+		if dR <= 0 || dL <= 0 {
+			continue
+		}
+		diff := (dL - dR).Abs()
+		if diff <= maxSkew && diff < ob.Unit() {
+			return true
+		}
+	}
+	return false
+}
+
 // offsetGuard is main's refusal of a read plus an offset a window w holds
 // (typed.go's clockOffset), whichever reading found the offset: one keploy
 // cannot narrow to one value, one a window meets a wall time shown twice in
@@ -3455,8 +3550,16 @@ func (dc *decider) clock(path string, at variables.Address, n int, c changedInst
 		// a coarse copy (copied), which the order reads after the clock.
 		return dc.noPayloadRefusal(path, at, n, r, l)
 	}
+	var clockEcho []variables.Address
 	if echo := dc.instantEchoed(c); echo != "" {
-		return dc.heldRead(dc.cannotCheck(path, at, n, r, l, "keploy cannot check a clock read its own call's recorded answer holds ("+echo+"): it would serve that answer's recorded moment"))
+		if dc.in.Caps.EchoClock && !c.text && c.unnamed == "" {
+			if addrs, ok := dc.exactTypedClockEcho(c); ok {
+				clockEcho = addrs
+			}
+		}
+		if len(clockEcho) == 0 {
+			return dc.heldRead(dc.cannotCheck(path, at, n, r, l, "keploy cannot check a clock read its own call's recorded answer holds ("+echo+"): it would serve that answer's recorded moment"))
+		}
 	}
 	if c.text {
 		lay := models.ClockOffset{Layout: clockTextLayout(r)}.MeetLayout(clockTextLayout(l))
@@ -3522,6 +3625,7 @@ func (dc *decider) clock(path string, at variables.Address, n int, c changedInst
 		off.Why = d.Line
 	}
 	d.Clock = &off
+	d.Echo = clockEcho
 	return d
 }
 
@@ -3713,7 +3817,53 @@ func (dc *decider) instantEchoed(c changedInstant) string {
 	return ""
 }
 
-// httpDateHeader reports whether path is an HTTP answer's Date header.
+// exactTypedClockEcho reports whether every recorded answer leaf that echoes c
+// (other than HTTP's Date header) is a typed Instant leaf carrying c.r verbatim
+// (exact precision, never coarsened or reformatted text), returning the whole-
+// field addresses of those answer leaves so an adapter with Caps.EchoClock can
+// check the live clock window and rewrite every echoing answer leaf cleanly.
+func (dc *decider) exactTypedClockEcho(c changedInstant) ([]variables.Address, bool) {
+	type ask struct {
+		key      instantKey
+		unit     time.Duration
+		text     string
+		declared bool
+	}
+	held := map[ask]bool{}
+	var out []variables.Address
+	for _, a := range dc.in.Resp {
+		if httpDateHeader(a.Path) {
+			continue
+		}
+		typed := a.Type == Instant
+		t := dc.x.text(a.Value)
+		echoed := textHoldsInstant(t, c.r, false) || c.rm != nil && dc.echoesMoment(t, *c.rm, func(e moment, unit time.Duration, w string, declared bool) bool {
+			if typed {
+				w = ""
+			}
+			k := ask{e.key, unit, w, declared}
+			h, ok := held[k]
+			if !ok {
+				h = dc.heldElsewhere(e, *c.rm, unit, w, declared)
+				held[k] = h
+			}
+			return h
+		})
+		if !echoed {
+			continue
+		}
+		if !typed || a.Value != c.r {
+			return nil, false
+		}
+		addr := dc.in.AddressOf(a, true)
+		if addr.Place.Part == 0 || len(addr.Steps) > 0 {
+			return nil, false
+		}
+		addr.Word = -1
+		out = append(out, addr)
+	}
+	return out, len(out) > 0
+}
 func httpDateHeader(path string) bool {
 	name, ok := strings.CutPrefix(path, "header.")
 	return ok && strings.EqualFold(name, "Date")

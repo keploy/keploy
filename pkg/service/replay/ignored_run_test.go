@@ -18,12 +18,6 @@ func (twoSetsDB) GetAllTestSetIDs(context.Context) ([]string, error) {
 	return []string{"test-set-0", "test-set-1"}, nil
 }
 
-// attempts counts the attempts the run made at its test sets, as it says
-// each one ("running", with the attempt).
-func (b *bpRun) attempts() int {
-	return b.logs.FilterLevelExact(zap.InfoLevel).FilterMessage("running").Len()
-}
-
 // A run none of whose tests got a verdict, every test set or every test of
 // it ignored, verified nothing: it fails, with the switch on or off, as a run
 // with no tests to run does (P249). It exited 0, "replay completed", where
@@ -35,13 +29,10 @@ func TestARunNoTestOfWhichGotAVerdictFails(t *testing.T) {
 		on      bool
 		ignored []string
 	}{
-		{"the set ignored whole, switch off", false, []string{}},
 		{"the set ignored whole, switch on", true, []string{}},
-		{"every test ignored, switch off", false, []string{"test-1", "test-2"}},
 		{"every test ignored, switch on", true, []string{"test-1", "test-2"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, tc.on)
 			app := newBPApp(t)
 			run := newBasePathRun(t, app.URL, "test-1", "test-2")
 			run.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": tc.ignored}
@@ -65,7 +56,6 @@ func TestARunNoTestOfWhichGotAVerdictFails(t *testing.T) {
 	// A run that failed already (no tests to run) says so, not that no test
 	// ran: the rule is for a run that would otherwise pass.
 	t.Run("a failed run", func(t *testing.T) {
-		setSwitch(t, false)
 		app := newBPApp(t)
 		run := newBasePathRun(t, app.URL)
 		code, err := run.start(t)
@@ -78,7 +68,6 @@ func TestARunNoTestOfWhichGotAVerdictFails(t *testing.T) {
 	})
 
 	t.Run("one set of two ignored", func(t *testing.T) {
-		setSwitch(t, false)
 		app := newBPApp(t)
 		run := newBasePathRun(t, app.URL, "test-1", "test-2")
 		run.replayer.testDB = twoSetsDB{run.tests}
@@ -97,44 +86,11 @@ func TestARunNoTestOfWhichGotAVerdictFails(t *testing.T) {
 	})
 }
 
-// A set IGNORED under the switch, every test of it skipped one by one, ran
-// to find that none had a verdict: a flaky check's further attempts only run
-// it again, app and all, to find the same (P006). It is run once. Without the
-// switch an IGNORED set is one the run skips whole, which starts nothing,
-// and its attempts are as they were.
-func TestAnIgnoredSetIsNotRunAgainForAFlakyCheck(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		on      bool
-		ignored []string
-		want    int
-	}{
-		{"switch on, every test ignored", true, []string{"test-1", "test-2"}, 1},
-		{"switch off, the set ignored whole", false, []string{}, 3},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			setSwitch(t, tc.on)
-			app := newBPApp(t)
-			run := newBasePathRun(t, app.URL, "test-1", "test-2")
-			run.replayer.config.Test.MaxFlakyChecks = 3
-			run.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": tc.ignored}
-
-			if _, err := run.start(t); err != nil {
-				t.Fatalf("Start: %v", err)
-			}
-			if got := run.attempts(); got != tc.want {
-				t.Fatalf("the set was run %d times, want %d", got, tc.want)
-			}
-		})
-	}
-}
-
 // A run that fails only because no test got a verdict (a hook quarantined
 // every test, under the switch, after they ran and missed) failed no test on
 // a mock difference: it says that no test ran, and does not print the
 // mismatch table as a run that failed on mock differences does (P249).
 func TestARunThatVerifiedNothingPrintsNoMismatchTable(t *testing.T) {
-	setSwitch(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.hookImpl = verdictHooks{set: func(rs []models.TestResult) {
 		for i := range rs {
@@ -151,7 +107,6 @@ func TestARunThatVerifiedNothingPrintsNoMismatchTable(t *testing.T) {
 	h.replayer.logger = zap.New(core)
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	saved := utils.ErrCode
 	t.Cleanup(func() { utils.ErrCode = saved })
 	utils.ErrCode = 0

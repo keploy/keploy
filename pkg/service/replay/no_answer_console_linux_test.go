@@ -16,7 +16,6 @@ import (
 // the stand-in (an assertion keploy does not know passes any answer): the
 // console then printed "Testrun passed" for the FAILED test.
 func TestRunTestSet_ATestWithNoAnswerPrintsNoPassLine(t *testing.T) {
-	setSwitch(t, false)
 	h := newPartialRunHarness(t, 1, 0)
 	h.cases[0].Assertions = map[models.AssertionType]interface{}{"json_path": "$.id"}
 	h.replayer.hookImpl = prHooks{simErr: map[string]error{"test-1": errors.New("connection refused")}}

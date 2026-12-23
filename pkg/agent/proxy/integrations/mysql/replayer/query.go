@@ -121,7 +121,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 			}
 
 			// Match the request with the mock
-			resp, ok, miss, err := matchCommand(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise)
+			resp, ok, miss, err := matchCommandLearn(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, opts.Learn)
 			if err != nil {
 				if err == io.EOF {
 					logger.Debug("Connection closing due to EOF from matchCommand",
@@ -174,7 +174,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				case miss.nextSteps != "":
 					nextSteps = miss.nextSteps
 				case miss.strictRejected > 0:
-					nextSteps = fmt.Sprintf("schema-noise strict rejected %d candidate mock(s): the listed request fields drifted outside configured/learned noise. Mark them under test.globalNoise.requestBody, run once with --schema-noise-detection to learn them, or re-record.", miss.strictRejected)
+					nextSteps = fmt.Sprintf("schema-noise strict rejected %d candidate mock(s): the listed request fields drifted outside configured/learned noise. Mark them under test.globalNoise.requestBody or re-record.", miss.strictRejected)
 				}
 				report := &models.MockMismatchReport{
 					At:            time.Now(),

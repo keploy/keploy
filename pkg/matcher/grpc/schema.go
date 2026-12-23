@@ -140,18 +140,3 @@ func valuesOf(s, prefix string, depth int, out map[string]string) bool {
 	}
 	return true
 }
-
-// allFields reports whether every block of a braced value is a field
-// ("N: …"): a message, not bytes written as hex or a packed list.
-func allFields(inner string) bool {
-	for _, block := range splitTopLevelBlocks(strings.TrimSpace(inner)) {
-		block = strings.TrimSpace(block)
-		if block == "" || strings.HasPrefix(block, "#") {
-			continue
-		}
-		if blockFieldNumber(block) < 0 {
-			return false
-		}
-	}
-	return true
-}

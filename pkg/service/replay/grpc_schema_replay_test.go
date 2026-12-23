@@ -15,7 +15,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/protoschema"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"google.golang.org/grpc"
 )
 
@@ -86,8 +85,7 @@ func shapeSource(t *testing.T, withQty bool, label string) *fakeSchemas {
 // does not define it. proto3 writes no field at zero, so with no such proto
 // (a plain keploy test, a release none was uploaded for, main's proto in its
 // place) or one that defines the field (its value left zero), it fails, as
-// one that changed a value does. Never in auto-replay or under the proven
-// switch, nor under --schema-match.
+// one that changed a value does. Never in auto-replay, nor under --schema-match.
 func TestAGRPCAnswerThatOnlyGainedAFieldPasses(t *testing.T) {
 	app := newShapeApp(t)
 	tc := app.call(t, "test-1", "/orders.Orders/Get", nil)
@@ -121,12 +119,6 @@ func TestAGRPCAnswerThatOnlyGainedAFieldPasses(t *testing.T) {
 	if st, _ := runWith(shapeAdded, added, func(c *config.Config) { c.Test.AutoReplay = true }); st != models.TestSetStatusFailed {
 		t.Fatalf("auto-replay passed an added field: %s, want FAILED", st)
 	}
-	t.Run("proven switch", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
-		if st, _ := runWith(shapeAdded, added, nil); st == models.TestSetStatusPassed {
-			t.Fatal("under the proven switch an added field passed")
-		}
-	})
 	// --schema-match does not auto-pass a gRPC answer, and compares it as
 	// recorded (it has no shape comparison for gRPC): a changed value fails.
 	if st, _ := runWith(shapeAdded, added, func(c *config.Config) { c.Test.SchemaMatch = true }); st != models.TestSetStatusFailed {

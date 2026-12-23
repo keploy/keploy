@@ -181,7 +181,6 @@ func TestStrictBodyNoisePatternSaysWhy(t *testing.T) {
 // pattern reaches is excused only when its recorded and its live value
 // each match it; otherwise its clock read is checked.
 func TestAClockReadKeployYmlPatternHoldsBothSides(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 	old := time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	stamp := []string{`^\d{4}-\d{2}-\d{2}T`}
@@ -235,12 +234,11 @@ func whyOf(diag *matchDiag, path string) string {
 // A miss on a field a keploy.yml pattern guards warns with its reason, as
 // such, never as a read of the application's clock.
 func TestStrictNoisePatternMissWarnsItsReason(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	rec := recorded("m", "/x", map[string]string{"Content-Type": "application/json"}, `{"id":1}`)
 	in := sent("/x", map[string]string{"Content-Type": "application/json"}, `{"id":2}`)
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
-	ok, _, _, err := h.match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), map[string][]string{"id": {`^1$`}}, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), map[string][]string{"id": {`^1$`}}, nil, true)
 	if err != nil || ok {
 		t.Fatalf("match ok=%v err=%v; want the live id outside the pattern refused", ok, err)
 	}
@@ -259,7 +257,6 @@ func TestStrictNoisePatternMissWarnsItsReason(t *testing.T) {
 // both sides, is one line of under 600 bytes, where each element was one
 // line before (566 KB in all).
 func TestStrictNoisePatternMissWarnsOncePerField(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	ids := func(c string, length func(int) int) string {
 		values := make([]string, 3000)
 		for i := range values {
@@ -272,7 +269,7 @@ func TestStrictNoisePatternMissWarnsOncePerField(t *testing.T) {
 	in := sent("/x", json, ids("l", func(i int) int { return (i/50)%60 + 2 }))
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
-	ok, _, _, err := h.match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), map[string][]string{"ids": {`^\d$`}}, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(context.Background(), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), map[string][]string{"ids": {`^\d$`}}, nil, true)
 	if err != nil || ok {
 		t.Fatalf("match ok=%v err=%v; want the elements outside the pattern refused", ok, err)
 	}
@@ -339,7 +336,6 @@ func TestExactlyElsewhereAsksByTheShapeKeyWhenAPatternGuardsTheTarget(t *testing
 // value: when it matches one, the read is still checked, and the call is
 // refused with the clock's reason at that field.
 func TestAClockReadInTheURLKeployYmlPatternHoldsBothSides(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 	old := time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	pattern := []string{`\d{4}-\d{2}-\d{2}T[0-9:]+Z`}

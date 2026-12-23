@@ -4,9 +4,7 @@ import (
 	"context"
 	"time"
 
-	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/utils"
 )
@@ -18,7 +16,7 @@ import (
 var setEndDrainBudget = 30 * time.Second
 
 // whyAppNotStopped says why keploy read a set's end with its application
-// still running, under the proven switch: the set's report carries it
+// still running, : the set's report carries it
 // (models.TestReport.AppNotStopped), as a call the app makes after that read
 // is not judged (P101-c).
 func whyAppNotStopped(cmdType utils.CmdType, serveTest bool) string {
@@ -88,24 +86,18 @@ type testCaseCounter interface {
 	CountTestCases(ctx context.Context, testSetID string) (int, error)
 }
 
-// lastSetThatRuns is the index in testSets of the last set that begins its
-// session on the agent (noLaterSetRuns), -1 for none: the last test case it
-// sends (lastSentOf) carries KEPLOY-LAST-TESTCASE, and its final attempt
-// stops the application --keep-app-alive keeps across sets (P101-c), or,
-// with the proven switch off, a docker compose stack reused across them
-// (stopForSetEndRead). A set
-// wholly ignored (wholeSetIgnored), or with no test case, returns before it
-// begins one (RunTestSet) and runs nothing of the app's: a stop at the run's
-// teardown, after every read, would leave its closes in no verdict, and no
-// test case would carry KEPLOY-LAST-TESTCASE.
-// A set whose test cases cannot be read here counts as one that runs:
-// stopping the app before a set that runs would fail its tests, and
-// RunTestSet fails one that cannot be read. So do the two other sets that
-// return before their session, each FAILED, which fails the run: one refused
-// as half-written (refuseInterruptedSet) and one none of whose -t-named test
-// cases is recorded (failSetUnrun). After a trailing one of those, no
-// request carries the header and the kept application stops only in the
-// run's teardown, on a run that has already failed.
+// A set wholly ignored (wholeSetIgnored), or with no test case, returns before
+// it begins one (RunTestSet) and runs nothing of the app's: a stop at the
+// run's teardown, after every read, would leave its closes in no verdict, and
+// no test case would carry KEPLOY-LAST-TESTCASE. A set whose test cases cannot
+// be read here counts as one that runs: stopping the app before a set that
+// runs would fail its tests, and RunTestSet fails one that cannot be read. So
+// do the two other sets that return before their session, each FAILED, which
+// fails the run: one refused as half-written (refuseInterruptedSet) and one
+// none of whose -t-named test cases is recorded (failSetUnrun). After a
+// trailing one of those, no request carries the header and the kept
+// application stops only in the run's teardown, on a run that has already
+// failed.
 func (r *Replayer) lastSetThatRuns(ctx context.Context, testSets []string) int {
 	counter, hasCounter := r.testDB.(testCaseCounter)
 	for i := len(testSets) - 1; i >= 0; i-- {
@@ -162,7 +154,7 @@ func (r *Replayer) lastSentOf(tests []*models.TestCase, refused map[string][]tem
 // says why its stop had to kill it ("" when it did not, or when await gave
 // the app up: the run's ctx ended first, or its stop made no progress for
 // its bound). Under the
-// proven switch the cancel's cause is models.ErrAppStoppedForSetEnd; with it
+// exact serving the cancel's cause is models.ErrAppStoppedForSetEnd; with it
 // off it is a plain cancel, the stop the run's end gives the app, and the
 // read it comes before is of the calls the app made after the run's last
 // test, for the set's report alone (stopForSetEndRead). Not under docker
@@ -174,9 +166,8 @@ func keepAliveStopper(ctx context.Context, cmdType utils.CmdType, await func(ctx
 		return ctx, nil, func(models.AppError) {}
 	}
 	var cause error
-	if provenswitch.On() {
-		cause = models.ErrAppStoppedForSetEnd
-	}
+	cause = models.ErrAppStoppedForSetEnd
+
 	appCtx, cancel := context.WithCancelCause(ctx)
 	exited := make(chan struct{})
 	var killed string
@@ -194,17 +185,8 @@ func keepAliveStopper(ctx context.Context, cmdType utils.CmdType, await func(ctx
 	return appCtx, stop, ran
 }
 
-// noAttemptFollows reports whether attempt is the last a set can be given:
-// the last flaky check, and no --must-pass, which runs a set again after its
-// failing tests are taken out, however many attempts it has had.
-func noAttemptFollows(attempt int, test config.Test) bool {
-	return attempt == int(test.MaxFlakyChecks) && !test.MustPass
-}
-
-// composeAppStopper is an instrumentation that stops and starts the app's
-// container of a docker compose stack, its stack running on (AgentClient;
-// P101-c): at the set's end under the proven switch, and before the set's
-// report with it off (stopAppBeforeReport).
+// ComposeAppStopper is an instrumentation that stops and starts the app's
+// container of a docker compose stack, its stack running on (AgentClient.
 type composeAppStopper interface {
 	StopComposeApp(ctx context.Context) (string, error)
 	// StartComposeApp says what keploy read of the container as it started

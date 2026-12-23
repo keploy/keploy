@@ -8,7 +8,6 @@ import (
 
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -24,15 +23,10 @@ import (
 // it or lacks it. The answer read beside it is spanned over its own times, as
 // every mock left out is. Under either switch.
 func TestATaggedAnswerARetiredSessionLeavesOutRecordsNoSpan(t *testing.T) {
-	for _, on := range []string{"0", "1"} {
-		t.Run(provenswitch.Env+"="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
-			for _, unread := range []bool{true, false} {
-				for _, viaOrphans := range []bool{true, false} {
-					leftOutTaggedOrNot(t, unread, viaOrphans)
-				}
-			}
-		})
+	for _, unread := range []bool{true, false} {
+		for _, viaOrphans := range []bool{true, false} {
+			leftOutTaggedOrNot(t, unread, viaOrphans)
+		}
 	}
 }
 

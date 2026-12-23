@@ -273,20 +273,20 @@ func (r Result) HasMissingDeps() bool {
 // It is NOT used by the live `keploy test` output: that path prints through
 // pkg/matcher's DiffsPrinter, which knows nothing about DepResult. During a
 // replay run a vanished dependency surfaces as the replayer's own log line
-// (per-test Debug with the knob off, Error with it on, plus one Warn per test
-// set) and in the persisted report; the expected-vs-actual block below appears
-// when the user runs `keploy report`.
+// (per-test Debug with the knob off, Error plus one Warn per test set) and in
+// the persisted report; the expected-vs-actual block below appears when the
+// user runs `keploy report`.
 //
 // It returns the empty string for an empty row set, which is what keeps output
 // byte-identical for every test that has no per-test dependency bookkeeping
 // (i.e. everything recorded before this slice).
 //
-// Failed rows get one line per failed DepMetaResult in the same expected/actual
-// language the body-diff block uses. The writer emits no matched rows at all
-// (the consumed side is a count, Result.DepsConsumed), but the matched arm is
-// kept so a row from any other producer still renders as a compact
-// "consumed (presence only)" line, visually distinct from a real assertion
-// exactly as design §2 requires, rather than being silently dropped.
+// Failed rows get one line per failed DepMetaResult in the same
+// expected/actual language the body-diff block uses. The writer emits no
+// matched rows at all (the consumed side is a count, Result.DepsConsumed), but
+// the matched arm is kept so a row from any other producer still renders as a
+// compact "consumed (presence only)" line, visually distinct from a real
+// assertion exactly as design §2 requires, rather than being silently dropped.
 func FormatDepResults(deps []DepResult) string {
 	if len(deps) == 0 {
 		return ""
@@ -325,7 +325,7 @@ func FormatDepResults(deps []DepResult) string {
 const DepNoticePrefix = "DEPENDENCY NOT EXERCISED:"
 
 // DepNoticeHint names the knob that turns the notice into a verdict.
-const DepNoticeHint = "reported only — run with --assert-dependencies to fail on this"
+const DepNoticeHint = "reported only — recorded dependency was not observed during this test's window"
 
 // FormatDepNotice renders the COMPACT one-line notice for a test that did not
 // fail but lost a recorded outgoing call.

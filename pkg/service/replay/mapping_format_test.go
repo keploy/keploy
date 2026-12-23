@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -15,20 +16,39 @@ import (
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 )
 
-// TestRunTestSetLeavesARecordedJSONMappingAlone: without --update-test-mapping
-// a replay writes a test set's mappings file only when the set has none, and
-// adds at most a startup section to one it has. A set recorded with
-// --storage-format json has mappings.json. Through the real mapping store, a
-// run of such a set, in either storage format, must leave the recorded test
-// entries of that file as they are: replacing each test's recorded mocks with
-// the ones this run consumed (here a session mock every test shares) changes
-// which mocks a later mapping-based replay, strict or not, gives each test.
+type ownMappingHooks struct {
+	prHooks
+	setup   []models.MockState
+	pending []models.MockState
+	drained bool
+}
+
+func (h *ownMappingHooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSetID string) (interface{}, error) {
+	if suffix, ok := strings.CutPrefix(tc.Name, "test-"); ok {
+		h.pending = []models.MockState{{Name: "mock-own-" + suffix, Kind: models.HTTP}}
+	}
+	return h.prHooks.SimulateRequest(ctx, tc, testSetID)
+}
+
+func (h *ownMappingHooks) GetConsumedMocks(ctx context.Context) ([]models.MockState, error) {
+	if !h.drained {
+		h.drained = true
+		return h.setup, nil
+	}
+	out := h.pending
+	h.pending = nil
+	return out, nil
+}
+
+// TestRunTestSetLeavesARecordedJSONMappingAlone: a replay leaves a recorded
+// test set's mappings.json as it was (in either storage format) and never
+// creates a sibling mappings.yaml beside it.
 func TestRunTestSetLeavesARecordedJSONMappingAlone(t *testing.T) {
 	session := []models.MockState{{Name: "mock-session", Kind: models.HTTP, Lifetime: models.LifetimeSession}}
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
 		t.Run(string(format)+" replay", func(t *testing.T) {
 			h := newPartialRunHarness(t, 4, 0)
-			h.replayer.hookImpl = prHooks{consumed: session}
+			h.replayer.hookImpl = &ownMappingHooks{setup: session}
 			dir := h.replayer.config.Path
 
 			recorded := make(map[string][]models.MockEntry, 4)
@@ -61,12 +81,9 @@ func TestRunTestSetLeavesARecordedJSONMappingAlone(t *testing.T) {
 				raw, _ := os.ReadFile(jsonFile)
 				t.Fatalf("a default %s replay replaced the recorded test entries of mappings.json\nrecorded: %v\nafter the run:\n%s", format, recorded, raw)
 			}
-			// The one change such a run may make: the startup section it captured,
-			// added to a file that had none (backfillStartupSection). Checking it
-			// shows the run reached the mapping write at all.
 			startup, err := reader.GetStartup(context.Background(), "test-set-0")
-			if err != nil || len(startup) != 1 || startup[0].Name != "mock-session" {
-				t.Fatalf("control: want the run to add its startup section {mock-session}, got %+v (err %v)", startup, err)
+			if err != nil || len(startup) != 0 {
+				t.Fatalf("want replay to leave mappings.json startup section untouched, got %+v (err %v)", startup, err)
 			}
 		})
 	}

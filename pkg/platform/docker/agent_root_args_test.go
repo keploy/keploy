@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/keploy/shlex"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
@@ -106,4 +108,40 @@ func TestGenerateKeployAgentService_CarriesTheCLIsRootSettings(t *testing.T) {
 		}
 		checkRootSettings(t, "compose agent command", s.flag, composeCommand(t, svc))
 	}
+}
+func stmtAssignsAliasCalling(stmt ast.Stmt, name string) bool {
+	assign, ok := stmt.(*ast.AssignStmt)
+	if !ok || len(assign.Lhs) != 1 {
+		return false
+	}
+	if ident, ok := assign.Lhs[0].(*ast.Ident); !ok || ident.Name != "alias" {
+		return false
+	}
+	found := false
+	for _, rhs := range assign.Rhs {
+		ast.Inspect(rhs, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == name {
+					found = true
+				}
+			}
+			return true
+		})
+	}
+	return found
+}
+func composeCommand(t *testing.T, svc *yaml.Node) []string {
+	t.Helper()
+	for i := 0; i+1 < len(svc.Content); i += 2 {
+		if svc.Content[i].Value != "command" {
+			continue
+		}
+		var out []string
+		for _, n := range svc.Content[i+1].Content {
+			out = append(out, n.Value)
+		}
+		return out
+	}
+	t.Fatal("the generated agent service has no command")
+	return nil
 }

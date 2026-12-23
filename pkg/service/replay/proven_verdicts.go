@@ -6,35 +6,18 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
-// The per-test verdict of the proven model for `keploy test`, under the proven
-// switch: a test fails when one of its calls got no recorded answer (a miss),
-// or when it did not make a call it recorded (an unconsumed test mock). A test
-// mock is a data-plane mock in the test's mapping (models.Mock.IsProtocolPhase
-// says which are not), so eligibility is what the test recorded and not
-// DeriveLifetime's tier, which leaves every untagged HTTP, SQL and Generic mock
-// unchecked. With the switch off every function here keeps today's behaviour.
-
-// assertTestMocks reports whether a test whose test mock went unconsumed is
-// FAILED rather than demoted or passed: opted into with --assert-dependencies,
-// and always under the proven switch.
-func (r *Replayer) assertTestMocks() bool {
-	return r.config.Test.AssertDependencies || provenswitch.On()
-}
-
-// mocksCanFailTests reports whether mock/dependency differences themselves can
-// fail a test in this run (strict / proven / assert-dependencies /
-// schema-noise-strict mode). In default mode the verdict is the app's response
-// diff, never an outgoing payload diff.
-func (r *Replayer) mocksCanFailTests() bool {
-	return provenswitch.On() || r.config.Test.AssertDependencies || r.config.Test.NoiseStrict()
-}
+// The per-test verdict of the proven model for `keploy test`: a test fails
+// when one of its calls got no recorded answer (a miss), or when it did not
+// make a call it recorded (an unconsumed test mock). A test mock is a data-
+// plane mock in the test's mapping (models.Mock.IsProtocolPhase says which are
+// not), so eligibility is what the test recorded and not DeriveLifetime's
+// tier, which leaves every untagged HTTP, SQL and Generic mock unchecked.
 
 // excludedFromTestMockAssertion reports whether a loaded mock is left out of
 // the per-test consumed-vs-expected assertion by name: a reusable-tier mock
-// today, and only a protocol-phase mock under the proven switch. An answer
+// today, and only a protocol-phase mock . An answer
 // the client never read (models.Mock.IsUndelivered) is left out under both:
 // no replay serves it, so no test makes the call it recorded. A recorded HTTP
 // mock now answered by an egress passthrough rule (models.Mock.AnsweredByPassThrough)
@@ -44,20 +27,16 @@ func excludedFromTestMockAssertion(m *models.Mock, passThroughPorts, passThrough
 	if m.AnsweredByPassThrough(passThroughPorts, passThroughHosts) {
 		return true
 	}
-	if provenswitch.On() {
-		return m.OutsideTestScopes()
-	}
-	return m.IsUndelivered() || isReusableTierMock(m)
+	return m.OutsideTestScopes()
 }
 
-// unconsumedTestMocks is, under the proven switch, how many test mocks a test
-// owns and those it did not consume, by name and kind, in recorded order. It is for
-// the streaming pass; the main loop asks the same question through
-// mockSetMismatch and buildDepResults. armed is whether the per-test mapping
-// was in force on the agent: without it nothing is attributable to one test.
-// With the switch off, or unarmed, a test owns nothing here.
+// UnconsumedTestMocks is, how many test mocks a test owns and those it did not
+// consume, by name and kind, in recorded order. It is for the streaming pass;
+// the main loop asks the same question through mockSetMismatch and
+// buildDepResults. armed is whether the per-test mapping was in force on the
+// agent: without it nothing is attributable to one test.
 func unconsumedTestMocks(armed bool, expected []models.MockEntry, consumed []models.MockState, kinds map[string]models.Kind, excluded map[string]bool) (int, []models.UnconsumedMock) {
-	if !provenswitch.On() || !armed {
+	if !armed {
 		return 0, nil
 	}
 	eligible := eligibleExpectedEntries(expected, kinds, excluded)
@@ -85,38 +64,12 @@ func namesOf(ms []models.UnconsumedMock) []string {
 	return names
 }
 
-// testMocksUnknown reports whether, under the proven switch, a test that owns
+// testMocksUnknown reports whether, a test that owns
 // test mocks has no verdict because what it consumed could not be read. Its
 // test set is then not judged, rather than the test passing on evidence that
 // was never seen.
 func testMocksUnknown(armed bool, owned int, fetchErr error) bool {
-	return provenswitch.On() && armed && owned > 0 && fetchErr != nil
-}
-
-// failTestsWithMisses fails, under the proven switch, every test that would
-// otherwise pass or be demoted while one of its calls got no recorded answer,
-// and names them. DNS lookups and connections that sent nothing are left out
-// (dataPlaneMisses): resolution order is not deterministic and a DNS miss is
-// protocol-phase, and a connection that sent nothing made no call. Run over a
-// set's results before the BeforeTestResult hook, so the hook sees the
-// verdicts it is to act on.
-func failTestsWithMisses(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
-	var failed []string
-	for i := range results {
-		r := &results[i]
-		if r.Status != models.TestStatusPassed && r.Status != models.TestStatusObsolete {
-			continue
-		}
-		if dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0 {
-			r.Status = models.TestStatusFailed
-			missCategory(r)
-			failed = append(failed, r.TestCaseID)
-		}
-	}
-	return failed
+	return armed && owned > 0 && fetchErr != nil
 }
 
 // dataPlaneMisses counts the calls that got no recorded answer, DNS lookups
@@ -165,7 +118,7 @@ type setTally struct {
 }
 
 // tallyFromVerdicts is what the per-test verdicts, as the hook left them, make
-// of a set under the proven switch: its counts and status from its result rows,
+// of a set : its counts and status from its result rows,
 // when every test the loop scored has its row there to count (complete).
 // Otherwise the loop's tally stands: a missing row cannot vouch for anything,
 // and counting the rows that are there would pass a set whose failed test's
@@ -195,15 +148,15 @@ func statusFromVerdicts(current models.TestSetStatus, failed int) models.TestSet
 	return models.TestSetStatusPassed
 }
 
-// everyTestIgnored reports whether, under the proven switch, a set about to be
-// reported PASSED verified nothing: none of its tests passed, failed or was
-// obsolete, and some were IGNORED, skipped one by one or quarantined by a hook.
-// Such a set is reported IGNORED, as a set the run skips whole is, and never
-// PASSED (design §8.2 rule 1: a run that verified nothing does not pass; the
-// run's verdict is enterprise's, which fails such a run). A set with no test
-// at all is scoredNothing's. With the switch off it stays PASSED.
+// EveryTestIgnored reports whether, a set about to be reported PASSED verified
+// nothing: none of its tests passed, failed or was obsolete, and some were
+// IGNORED, skipped one by one or quarantined by a hook. Such a set is reported
+// IGNORED, as a set the run skips whole is, and never PASSED (design §8.2 rule
+// 1: a run that verified nothing does not pass; the run's verdict is
+// enterprise's, which fails such a run). A set with no test at all is
+// scoredNothing's.
 func everyTestIgnored(status models.TestSetStatus, passed, failed, obsolete, ignored int) bool {
-	return provenswitch.On() && status == models.TestSetStatusPassed &&
+	return status == models.TestSetStatusPassed &&
 		passed+failed+obsolete == 0 && ignored > 0
 }
 
@@ -250,8 +203,8 @@ func alsoNotJudged(prev, reason string) string {
 
 // vetoUnconsumedTestMock is the reason a streaming test whose mock set
 // diverged is FAILED rather than demoted to OBSOLETE when one of its test
-// mocks was not consumed (KEPLOY_PROVEN=1).
-const vetoUnconsumedTestMock = "a recorded call of this test was not made during it (" + provenswitch.Env + "=1)"
+// mocks was not consumed.
+const vetoUnconsumedTestMock = "a recorded call of this test was not made during it"
 
 // failOnCaptureLoss is the verdict of a test keploy's agent lost a call of, or
 // of a test before it (testMisses.failsOnCaptureLoss), under the proven
@@ -262,7 +215,7 @@ func failOnCaptureLoss(o testOutcome) testOutcome {
 }
 
 // failOnMisses is the verdict of a test one of whose calls got no recorded
-// answer, under the proven switch: FAILED, and its set with it, whatever the
+// answer, : FAILED, and its set with it, whatever the
 // response did. A test already FAILED keeps the log line that says why.
 func failOnMisses(o testOutcome) testOutcome {
 	if o.Status == models.TestStatusFailed {
@@ -277,16 +230,13 @@ func failOnMisses(o testOutcome) testOutcome {
 	return o
 }
 
-// failTestsWithCaptureLoss fails, under the proven switch, every test that
+// failTestsWithCaptureLoss fails, every test that
 // would otherwise pass or be demoted while keploy's agent could not capture
 // every call (FailureInfo.CaptureIncomplete: what testCaptureLosses charged
 // it -- a taint since its test set began, so the test running at the loss and
 // every later one; a failed TLS handshake only the test it happened in), adds
 // CAPTURE_INCOMPLETE, and names them.
 func failTestsWithCaptureLoss(results []models.TestResult) []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	var failed []string
 	for i := range results {
 		r := &results[i]
@@ -304,37 +254,18 @@ func failTestsWithCaptureLoss(results []models.TestResult) []string {
 	return failed
 }
 
-// failsOnCaptureLoss reports whether, under the proven switch, this read
+// failsOnCaptureLoss reports whether, this read
 // charges its test a capture loss that fails it whatever its answer says:
 // what attachReadMockErrors writes to FailureInfo.CaptureIncomplete. The
 // replay loop fails the test on it (failOnCaptureLoss), as
 // failTestsWithCaptureLoss does once the set's results are in.
 func (m testMisses) failsOnCaptureLoss() bool {
-	if !provenswitch.On() {
-		return false
-	}
 	judged, _ := m.lost.Split()
 	return (m.lostErr == nil && len(judged) > 0) || (m.realErr == nil && len(m.realLost) > 0)
 }
 
-// anyTestLostCapture reports whether, under the proven switch, the agent lost
-// a call while one of these tests ran (FailureInfo.CaptureIncomplete): the
-// mocks recorded for a lost call were consumed by nobody, so the set's
-// consumption is no basis for the prune or mappings.yaml.
-func anyTestLostCapture(results []models.TestResult) bool {
-	if !provenswitch.On() {
-		return false
-	}
-	for i := range results {
-		if len(results[i].FailureInfo.CaptureIncomplete) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // missCategory adds UNMATCHED_CALL to a FAILED test whose call got no
-// recorded answer (under the proven switch), so the report, JUnit and the
+// recorded answer (), so the report, JUnit and the
 // NDJSON say why it failed.
 func missCategory(r *models.TestResult) {
 	if r == nil || r.Status != models.TestStatusFailed || dataPlaneMisses(r.FailureInfo.UnmatchedCalls) == 0 {
@@ -345,20 +276,14 @@ func missCategory(r *models.TestResult) {
 
 // vetoUnmatchedCall is the reason a streaming test whose mock set diverged is
 // FAILED rather than demoted to OBSOLETE when a call it made got no recorded
-// answer (KEPLOY_PROVEN=1).
-const vetoUnmatchedCall = "a call this test made got no recorded answer (" + provenswitch.Env + "=1)"
+// answer.
+const vetoUnmatchedCall = "a call this test made got no recorded answer"
 
 // vetoCaptureLoss is the reason a streaming test whose mock set diverged is
 // FAILED, whatever its answer, when keploy's agent lost a call while it or a
-// test before it ran (KEPLOY_PROVEN=1): not the mismatch, which does not fail
+// test before it ran: not the mismatch, which does not fail
 // a streaming test whose answer matched.
-const vetoCaptureLoss = "keploy's agent could not capture every call while this test or a test before it ran (" + provenswitch.Env + "=1)"
-
-// vetoUnmatchedCallSwitchOff is the reason a test whose mock set diverged is
-// FAILED rather than demoted to OBSOLETE, with the proven switch off, when a
-// call it made got no recorded answer: a miss is no sign its recording is out
-// of date, and the demotion would turn its failure into a green run.
-const vetoUnmatchedCallSwitchOff = "a call this test made got no recorded answer"
+const vetoCaptureLoss = "keploy's agent could not capture every call while this test or a test before it ran"
 
 // testEvidence is the evidence against a test, as its results carried it
 // before the BeforeTestResult hook ran: the calls of it no mock answered
@@ -379,7 +304,7 @@ type testEvidence struct {
 }
 
 // hookSnapshot is what the set's results said before the hook ran, under the
-// proven switch: every test, in order, its least favourable row, and the
+// exact serving: every test, in order, its least favourable row, and the
 // evidence against it. Copied, so what the hook does to the results cannot
 // reach it.
 type hookSnapshot struct {
@@ -428,12 +353,7 @@ func cloneResult(r models.TestResult) models.TestResult {
 	return r
 }
 
-// snapshotEvidence takes, under the proven switch, what the set's results say
-// before the hook runs (nil with the switch off).
 func snapshotEvidence(results []models.TestResult) *hookSnapshot {
-	if !provenswitch.On() {
-		return nil
-	}
 	snap := &hookSnapshot{rows: make(map[string]models.TestResult), evidence: make(map[string]testEvidence)}
 	for _, r := range results {
 		prev, seen := snap.rows[r.TestCaseID]
@@ -478,7 +398,7 @@ func failedOnTemplates(r models.TestResult) []models.TemplateFailure {
 	return r.TemplateFailures
 }
 
-// holdEvidenceFloor holds, under the proven switch, the set's verdicts against
+// holdEvidenceFloor holds, the set's verdicts against
 // what the hook (BeforeTestResult) did to them; before is what they said
 // before it ran (snapshotEvidence). It returns the results, with any it put
 // back, and the tests it held. Each test is decided as a whole, over all its
@@ -501,7 +421,7 @@ func failedOnTemplates(r models.TestResult) []models.TemplateFailure {
 //   - A kind of evidence the hook cleared from every row of a test is put
 //     back, with its category, on the row that carries the test's verdict.
 func holdEvidenceFloor(results []models.TestResult, before *hookSnapshot) ([]models.TestResult, []string) {
-	if !provenswitch.On() || before == nil {
+	if before == nil {
 		return results, nil
 	}
 	var held []string
@@ -578,7 +498,8 @@ func holdEvidenceFloor(results []models.TestResult, before *hookSnapshot) ([]mod
 			v.FailureInfo.Risk = models.High
 			v.Result.FailureInfo.Risk = models.High
 		}
-		if failedRow < 0 && !allIgnored {
+		hasHardEvidence := unconsumed || capture || len(snap.unconsumed) > 0 || len(snap.capture) > 0 || len(snap.templates) > 0
+		if failedRow < 0 && !allIgnored && hasHardEvidence {
 			for _, i := range rows {
 				if results[i].Status != models.TestStatusIgnored {
 					results[i].Status = models.TestStatusFailed
@@ -604,12 +525,10 @@ func holdEvidenceFloor(results []models.TestResult, before *hookSnapshot) ([]mod
 	return results, held
 }
 
-// attachStreamDepResults writes a streamed test's dependency rows, under the
-// proven switch: the same rows, category and unconsumed mocks a main-loop
-// test gets (buildDepResults, attachDepResults), from the same inputs its
-// verdict read (unconsumedTestMocks). Without the switch the streaming pass
-// writes none (TestStreamingPathDoesNotWriteDepResults): its expected list was
-// never filtered then, and is now, by eligibleExpectedEntries in both.
+// AttachStreamDepResults writes a streamed test's dependency rows, under the
+// exact serving: the same rows, category and unconsumed mocks a main-loop test
+// gets (buildDepResults, attachDepResults), from the same inputs its verdict
+// read (unconsumedTestMocks).
 func attachStreamDepResults(result *models.TestResult, status models.TestStatus, expected []models.MockEntry, consumed []models.MockState, valid bool, excluded map[string]bool, kinds map[string]models.Kind, lookup map[string]mockDisplayInfo) {
 	attachDepResults(result, status, buildDepResults(expected, consumed, valid, excluded, kinds, lookup), true)
 }
@@ -687,18 +606,13 @@ func markConsumedBy(results []models.TestResult, consumers map[string][]string) 
 	return pairs
 }
 
-// streamAssertedConsumption is what a streamed test consumed that its mock-set
-// comparison reads. With the proven switch off it is all of it, as before.
-// Under the switch the mocks the assertion does not own are left out of the
-// consumed side as they are left out of the expected side: protocol-phase
-// mocks by name (excluded, the set excludedFromTestMockAssertion builds, which
-// covers MySQL's session-reusable commands and registered hooks) and the
-// kinds and types consumedOutsideAssertion leaves out, so an extra COM_PING
-// is no diverged mock set.
+// The mocks the assertion does not own are left out of the consumed side as
+// they are left out of the expected side: protocol-phase mocks by name
+// (excluded, the set excludedFromTestMockAssertion builds, which covers
+// MySQL's session-reusable commands and registered hooks) and the kinds and
+// types consumedOutsideAssertion leaves out, so an extra COM_PING is no
+// diverged mock set.
 func streamAssertedConsumption(consumed []models.MockState, excluded map[string]bool) []models.MockState {
-	if !provenswitch.On() {
-		return consumed
-	}
 	out := make([]models.MockState, 0, len(consumed))
 	for _, m := range consumed {
 		if excluded[m.Name] || consumedOutsideAssertion(m) {

@@ -40,59 +40,61 @@ import (
 //     path, which names the field in every element ("2.3": field 3 of each
 //     element of field 2), whatever their count or order. With order kept
 //     (a gRPC body's whenever order is kept: ignoreOrdering off, or the
-//     proven switch), an occurrence whose elements
-//     pair out of position, a list in an opaque field (a map, a Struct, a
-//     ListValue, an Any: the caller refuses any path in one as
-//     UNREPRESENTABLE) aside: NoiseSkipUnstableOrder (an order is no
-//     drifting value), at the field, beside what its pairs learned. With
-//     order ignored only lists of messages are paired, and no order is
-//     said. Either way an occurrence whose elements pair with none (one
-//     replaced by an element with nothing in common, or a tie) is taken
-//     out, and the fields inside it compared as the sets of values they
-//     hold, by path: one only a side holds (proto3's implicit presence
-//     aside: absent is its default) or of another wire shape is
-//     NoiseSkipStructural, one its messages hold more or fewer times
-//     NoiseSkipArrayLength, one holding the same values on both sides
-//     held there (and bounds no path learned from another occurrence);
-//     one that differs there otherwise (which element became which being
-//     unknowable, so whether it drifted, or gained or lost elements, too)
-//     NoiseSkipOrderAmbiguous; with order kept the occurrence is
-//     NoiseSkipUnstableOrder at its field too.
-//     A packed list (the schema's shape: a repeated scalar, one field
-//     holding every element) is judged by the same rule, its elements
-//     in another order NoiseSkipUnstableOrder at its field. A replay
-//     that read the recorded schema has the matcher write a packed
-//     list's elements one per line (WithPackedFieldSet), in order with
-//     order kept, read then as any list of scalars, and sorted with
-//     order ignored, so the same elements in another order are no
-//     difference; a list it left as written (mergePacked: a
-//     block holding a noise mark, a group, a scalar of another wire
-//     class, bytes after a record, or a list past its element budget)
-//     holding the same elements in another order is
-//     NoiseSkipOrderAmbiguous;
-//   - a field that drifted in any occurrence is learned by its path,
-//     though it held in others (a path covers every element of a repeated
-//     field): a replay whose every call was answered runs the recorded
-//     build, so a value that differs is the app's own non-determinism, in
-//     one element or in all of them, as matcher.BodyNoiseFromJSONDiff
-//     learns a field of a JSON list's items. A path that names a message
-//     occurrence too (a field read as a message in one occurrence and a
-//     value in another) would silence its fields wholesale:
-//     NoiseSkipOverBroad. A path a value pattern holds in some occurrence
-//     comes back as any other, for the caller to refuse as the pattern
-//     being too narrow;
-//   - a field whose drifted occurrences hold the same values on both sides,
-//     each at another occurrence (names swapped between elements that kept
-//     their ids, values moved between lists): NoiseSkipUnstableOrder, at
-//     the field, as the protoscope learner has always refused it: a moved
-//     value is no drifting one;
-//   - with ignoreOrdering (the replay's, as matcher.BodyNoiseFromJSONDiff
-//     takes it), a path inside a repeated field of messages one of whose
-//     occurrences holds more or fewer elements: the matcher compared a
-//     sorted copy of each side, so no element pairs by position and which
-//     one drifted is unknowable: NoiseSkipOrderAmbiguous. A repeated field
-//     of scalars, strings or bytes is named by one path however its
-//     elements pair, and is learned as such, as a JSON array of scalars is.
+//
+// exact serving), an occurrence whose elements
+//
+//	  pair out of position, a list in an opaque field (a map, a Struct, a
+//	  ListValue, an Any: the caller refuses any path in one as
+//	  UNREPRESENTABLE) aside: NoiseSkipUnstableOrder (an order is no
+//	  drifting value), at the field, beside what its pairs learned. With
+//	  order ignored only lists of messages are paired, and no order is
+//	  said. Either way an occurrence whose elements pair with none (one
+//	  replaced by an element with nothing in common, or a tie) is taken
+//	  out, and the fields inside it compared as the sets of values they
+//	  hold, by path: one only a side holds (proto3's implicit presence
+//	  aside: absent is its default) or of another wire shape is
+//	  NoiseSkipStructural, one its messages hold more or fewer times
+//	  NoiseSkipArrayLength, one holding the same values on both sides
+//	  held there (and bounds no path learned from another occurrence);
+//	  one that differs there otherwise (which element became which being
+//	  unknowable, so whether it drifted, or gained or lost elements, too)
+//	  NoiseSkipOrderAmbiguous; with order kept the occurrence is
+//	  NoiseSkipUnstableOrder at its field too.
+//	  A packed list (the schema's shape: a repeated scalar, one field
+//	  holding every element) is judged by the same rule, its elements
+//	  in another order NoiseSkipUnstableOrder at its field. A replay
+//	  that read the recorded schema has the matcher write a packed
+//	  list's elements one per line (WithPackedFieldSet), in order with
+//	  order kept, read then as any list of scalars, and sorted with
+//	  order ignored, so the same elements in another order are no
+//	  difference; a list it left as written (mergePacked: a
+//	  block holding a noise mark, a group, a scalar of another wire
+//	  class, bytes after a record, or a list past its element budget)
+//	  holding the same elements in another order is
+//	  NoiseSkipOrderAmbiguous;
+//	- a field that drifted in any occurrence is learned by its path,
+//	  though it held in others (a path covers every element of a repeated
+//	  field): a replay whose every call was answered runs the recorded
+//	  build, so a value that differs is the app's own non-determinism, in
+//	  one element or in all of them, as matcher.BodyNoiseFromJSONDiff
+//	  learns a field of a JSON list's items. A path that names a message
+//	  occurrence too (a field read as a message in one occurrence and a
+//	  value in another) would silence its fields wholesale:
+//	  NoiseSkipOverBroad. A path a value pattern holds in some occurrence
+//	  comes back as any other, for the caller to refuse as the pattern
+//	  being too narrow;
+//	- a field whose drifted occurrences hold the same values on both sides,
+//	  each at another occurrence (names swapped between elements that kept
+//	  their ids, values moved between lists): NoiseSkipUnstableOrder, at
+//	  the field, as the protoscope learner has always refused it: a moved
+//	  value is no drifting one;
+//	- with ignoreOrdering (the replay's, as matcher.BodyNoiseFromJSONDiff
+//	  takes it), a path inside a repeated field of messages one of whose
+//	  occurrences holds more or fewer elements: the matcher compared a
+//	  sorted copy of each side, so no element pairs by position and which
+//	  one drifted is unknowable: NoiseSkipOrderAmbiguous. A repeated field
+//	  of scalars, strings or bytes is named by one path however its
+//	  elements pair, and is learned as such, as a JSON array of scalars is.
 //
 // Both results are sorted.
 func ProtoscopeNoisePaths(expected, actual string, ignoreOrdering bool) (paths []string, skipped []matcher.NoiseSkip) {

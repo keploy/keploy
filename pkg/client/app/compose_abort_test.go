@@ -27,7 +27,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -1067,11 +1066,10 @@ func TestAFailedUpIsReadFromTheDaemonThenFromPs(t *testing.T) {
 		name    string
 		dc      func() docker.Client
 		service string
-		proven  bool
 		wantPs  bool
 	}{
 		{name: "the daemon answers", dc: func() docker.Client { return project() }},
-		{name: "the daemon answers under the proven switch", dc: func() docker.Client { return project() }, proven: true},
+		{name: "the daemon answers under the proven switch", dc: func() docker.Client { return project() }},
 		{name: "keploy's agent's container does not exist", wantPs: true, dc: func() docker.Client {
 			return newAbortDaemon("tmpproj", &abortContainer{name: "dep", service: "dep", status: "exited", exitCode: 3})
 		}},
@@ -1090,9 +1088,6 @@ func TestAFailedUpIsReadFromTheDaemonThenFromPs(t *testing.T) {
 		{name: "an app's service keploy does not know", wantPs: true, service: "-", dc: func() docker.Client { return project() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.proven {
-				t.Setenv(provenswitch.Env, "1")
-			}
 			argvLog := stubDockerCLI(t, `{"Service":"from-ps","State":"exited","ExitCode":9,"ID":"ps-1"}`+"\n", 0)
 			a := &App{logger: zap.NewNop(), docker: tc.dc(), kind: utils.DockerCompose, composeService: "runner", keployContainer: "keploy-v3-test",
 				cmd: utils.NewAppCommand("docker compose -f /tmp/keploy-compose.yaml up"), composeFile: "/tmp/keploy-compose.yaml"}

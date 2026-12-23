@@ -844,10 +844,11 @@ func TestNoteDiscardedWindowImmediateOnDropSafetyGuardsAndLifecycle(t *testing.T
 	t.Run("shared_mock_before_first_sent_TC_fires_OnDrop_immediately", func(t *testing.T) {
 		base := time.Now().Round(0)
 		m, _, dropped := newPrimedDiscardedTestMgr(t, base)
-		// A mock any test may need (servedToAnyTest: e.g. LifetimeSession)
-		// must NEVER defer OnDrop even when cutDroppedItems receives
-		// deferred=true.
+		// A mock any test may need (servedToAnyTest: e.g. protocol-phase DNS
+		// session mock) must NEVER defer OnDrop even when cutDroppedItems
+		// receives deferred=true.
 		sharedMk := perTestWriteMockAt(base.Add(-20*time.Second), "http://dep/shared-session")
+		sharedMk.Kind = models.DNS
 		sharedMk.TestModeInfo.Lifetime = models.LifetimeSession
 		epoch := m.revokeEpoch.Load()
 		m.cutDroppedItems([]cutItem{{mock: sharedMk, deferred: true}}, epoch, true, "test", false)

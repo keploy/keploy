@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -99,10 +98,6 @@ func TestAStagedSetIsReadForTheLearnStepInRecordsFullRoundAlone(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, true},
-		{"proven switch off", func(t *testing.T, r *warmRow) {
-			r.mm.SetPairing(true)
-			t.Setenv(provenswitch.Env, "")
-		}, false},
 		{"not record's full round", func(t *testing.T, r *warmRow) { r.mm.SetPairing(false) }, false},
 		{"the set's learn step ended", func(t *testing.T, r *warmRow) {
 			r.mm.SetPairing(true)
@@ -111,7 +106,6 @@ func TestAStagedSetIsReadForTheLearnStepInRecordsFullRoundAlone(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			r := newWarmRow(t, zap.NewNop())
 			c.set(t, r)
 			done, err := r.p.warmLearnSet()
@@ -148,7 +142,6 @@ func TestAStagedSetIsReadForTheLearnStepInRecordsFullRoundAlone(t *testing.T) {
 	}
 
 	t.Run("its log line", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		core, logs := observer.New(zapcore.InfoLevel)
 		r := newWarmRow(t, zap.New(core))
 		r.mm.SetPairing(true)
@@ -174,7 +167,6 @@ func TestAStagedSetIsReadForTheLearnStepInRecordsFullRoundAlone(t *testing.T) {
 	// one of them from the trees, so the set's calls read none on their
 	// answer path.
 	t.Run("a set with no on-disk store", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		r := newWarmRow(t, zap.NewNop())
 		start := r.all[0].Spec.ReqTimestampMock
 		r.mm.SetMocksWithWindow(r.all, nil, start, start.Add(2*time.Hour))
@@ -205,7 +197,6 @@ func TestAStagedSetIsReadForTheLearnStepInRecordsFullRoundAlone(t *testing.T) {
 	// staged recordings, then the store's first), so a round whose calls
 	// read the set on their answer path says why.
 	t.Run("a store that fails mid-read", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		core, logs := observer.New(zapcore.InfoLevel)
 		r := newWarmRow(t, zap.New(core))
 		r.mm.SetPairing(true)
@@ -240,7 +231,6 @@ func TestAStagedSetIsReadForTheLearnStepInRecordsFullRoundAlone(t *testing.T) {
 	})
 
 	t.Run("no mock manager", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		p := startedDrainProxy(t, 10)
 		p.learnTracker = learn.NewTracker()
 		if done, err := p.warmLearnSet(); !errors.Is(err, errNoMockManager) || done != nil {
@@ -266,7 +256,6 @@ func TestAStagedSetIsReadForTheLearnStepInRecordsFullRoundAlone(t *testing.T) {
 // they are read first only because the trees' recordings are sorted by
 // request time before they are merged with the disk's.
 func TestASetsStagingReadsTheFirstTestsRecordingsFirst(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	prev := runtime.GOMAXPROCS(1)
 	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
 	const tests, each, boot = 3, 4, 3

@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -25,87 +24,84 @@ import (
 // later rewrite of mappings.yaml keeps them, and the set's rules digest
 // (SetRules) with them.
 func TestMoveToWorkerWritesRuleAndSeries(t *testing.T) {
-	for _, sw := range []string{"1", ""} {
-		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-			t.Run("switch="+sw+"/"+format.FileExtension(), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, sw)
-				ctx := context.Background()
-				db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
-				m := goldenMapping()
-				again := m.Worker[1] // mock-9: in worker: with no marks, placed again by a move that names them all
-				again.Name = "mock-9"
-				m.Worker = append(m.Worker, again)
-				m.Worker[0].Rule, m.Worker[0].Series, m.Worker[0].Read = "r-old@00000000", "r-old/-/0", true // mock-2: placed again by a move that names none
-				m.Worker[0].Unchanged, m.Worker[0].Once, m.Worker[0].Optional, m.Worker[0].Due = true, true, true, "5s"
-				m.Worker[1].Rule, m.Worker[1].Series, m.Worker[1].Read = "r-bg@0badcafe", "r-bg/-/0", true // mock-5: no move names it
-				m.Worker[1].Unchanged, m.Worker[1].Once, m.Worker[1].Optional, m.Worker[1].Due = true, true, true, "20s"
-				if err := db.Insert(ctx, m); err != nil {
-					t.Fatal(err)
+	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
+		t.Run(format.FileExtension(), func(t *testing.T) {
+			ctx := context.Background()
+			db := NewWithFormat(zap.NewNop(), t.TempDir(), "mappings", format)
+			m := goldenMapping()
+			again := m.Worker[1] // mock-9: in worker: with no marks, placed again by a move that names them all
+			again.Name = "mock-9"
+			m.Worker = append(m.Worker, again)
+			m.Worker[0].Rule, m.Worker[0].Series, m.Worker[0].Read = "r-old@00000000", "r-old/-/0", true // mock-2: placed again by a move that names none
+			m.Worker[0].Unchanged, m.Worker[0].Once, m.Worker[0].Optional, m.Worker[0].Due = true, true, true, "5s"
+			m.Worker[1].Rule, m.Worker[1].Series, m.Worker[1].Read = "r-bg@0badcafe", "r-bg/-/0", true // mock-5: no move names it
+			m.Worker[1].Unchanged, m.Worker[1].Once, m.Worker[1].Optional, m.Worker[1].Due = true, true, true, "20s"
+			if err := db.Insert(ctx, m); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.MoveToWorker(ctx, "test-set-0", []models.MockEntry{
+				{Name: "mock-7", Place: "post-url-0", Trails: "post-url-0", Rule: "cleanup@3f2a91c0", Series: "cleanup/post-url-0/0", Unchanged: true, Reason: "trailing from post-url-0"},
+				{Name: "mock-2"},
+				{Name: "mock-6", Place: "post-url-0", Rule: "seen@44aa55bb", Series: "seen/-/0", Once: true, Optional: true, Due: "10s"},
+				{Name: "mock-9", Place: "post-url-1", Rule: "lease@5e6f7a8b", Series: "lease/-/0", Read: true, Unchanged: true, Once: true, Optional: true, Due: "1m30s"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetRules(ctx, "test-set-0", "sha256:abc123"); err != nil {
+				t.Fatal(err)
+			}
+			// The rewrites a record and a judge make after the move.
+			if err := db.UpsertBatch(ctx, "test-set-0", map[string][]models.MockEntry{
+				"post-url-1": {{Name: "mock-8", Kind: "Mongo"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.UpsertBoots(ctx, "test-set-0", []models.BootSpec{{Key: "app", Mocks: []models.MockEntry{}}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.MoveToWorker(ctx, "test-set-0", []models.MockEntry{{Name: "mock-3"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.MarkRecordedWith(ctx, "test-set-0", "feature-x"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.GetMapping(ctx, "test-set-0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			type marks struct {
+				rule, series                    string
+				read, unchanged, once, optional bool
+				due                             string
+			}
+			want := map[string]marks{
+				"mock-7": {"cleanup@3f2a91c0", "cleanup/post-url-0/0", false, true, false, false, ""},
+				"mock-2": {},
+				"mock-5": {"r-bg@0badcafe", "r-bg/-/0", true, true, true, true, "20s"},
+				"mock-3": {},
+				"mock-6": {"seen@44aa55bb", "seen/-/0", false, false, true, true, "10s"},
+				"mock-9": {"lease@5e6f7a8b", "lease/-/0", true, true, true, true, "1m30s"},
+			}
+			seen := map[string]bool{}
+			for _, e := range got.Worker {
+				seen[e.Name] = true
+				w, ok := want[e.Name]
+				if !ok {
+					continue
 				}
-				if _, err := db.MoveToWorker(ctx, "test-set-0", []models.MockEntry{
-					{Name: "mock-7", Place: "post-url-0", Trails: "post-url-0", Rule: "cleanup@3f2a91c0", Series: "cleanup/post-url-0/0", Unchanged: true, Reason: "trailing from post-url-0"},
-					{Name: "mock-2"},
-					{Name: "mock-6", Place: "post-url-0", Rule: "seen@44aa55bb", Series: "seen/-/0", Once: true, Optional: true, Due: "10s"},
-					{Name: "mock-9", Place: "post-url-1", Rule: "lease@5e6f7a8b", Series: "lease/-/0", Read: true, Unchanged: true, Once: true, Optional: true, Due: "1m30s"},
-				}); err != nil {
-					t.Fatal(err)
+				if e.Rule != w.rule || e.Series != w.series || e.Read != w.read || e.Unchanged != w.unchanged || e.Once != w.once || e.Optional != w.optional || e.Due != w.due {
+					t.Errorf("worker entry %s has rule %q series %q read %v unchanged %v once %v optional %v due %q after the rewrites; want %q %q %v %v %v %v %q", e.Name, e.Rule, e.Series, e.Read, e.Unchanged, e.Once, e.Optional, e.Due, w.rule, w.series, w.read, w.unchanged, w.once, w.optional, w.due)
 				}
-				if err := db.SetRules(ctx, "test-set-0", "sha256:abc123"); err != nil {
-					t.Fatal(err)
+			}
+			for name := range want {
+				if !seen[name] {
+					t.Errorf("worker entry %s is missing after the rewrites", name)
 				}
-				// The rewrites a record and a judge make after the move.
-				if err := db.UpsertBatch(ctx, "test-set-0", map[string][]models.MockEntry{
-					"post-url-1": {{Name: "mock-8", Kind: "Mongo"}},
-				}); err != nil {
-					t.Fatal(err)
-				}
-				if err := db.UpsertBoots(ctx, "test-set-0", []models.BootSpec{{Key: "app", Mocks: []models.MockEntry{}}}); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := db.MoveToWorker(ctx, "test-set-0", []models.MockEntry{{Name: "mock-3"}}); err != nil {
-					t.Fatal(err)
-				}
-				if err := db.MarkRecordedWith(ctx, "test-set-0", "feature-x"); err != nil {
-					t.Fatal(err)
-				}
-				got, err := db.GetMapping(ctx, "test-set-0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				type marks struct {
-					rule, series                    string
-					read, unchanged, once, optional bool
-					due                             string
-				}
-				want := map[string]marks{
-					"mock-7": {"cleanup@3f2a91c0", "cleanup/post-url-0/0", false, true, false, false, ""},
-					"mock-2": {},
-					"mock-5": {"r-bg@0badcafe", "r-bg/-/0", true, true, true, true, "20s"},
-					"mock-3": {},
-					"mock-6": {"seen@44aa55bb", "seen/-/0", false, false, true, true, "10s"},
-					"mock-9": {"lease@5e6f7a8b", "lease/-/0", true, true, true, true, "1m30s"},
-				}
-				seen := map[string]bool{}
-				for _, e := range got.Worker {
-					seen[e.Name] = true
-					w, ok := want[e.Name]
-					if !ok {
-						continue
-					}
-					if e.Rule != w.rule || e.Series != w.series || e.Read != w.read || e.Unchanged != w.unchanged || e.Once != w.once || e.Optional != w.optional || e.Due != w.due {
-						t.Errorf("worker entry %s has rule %q series %q read %v unchanged %v once %v optional %v due %q after the rewrites; want %q %q %v %v %v %v %q", e.Name, e.Rule, e.Series, e.Read, e.Unchanged, e.Once, e.Optional, e.Due, w.rule, w.series, w.read, w.unchanged, w.once, w.optional, w.due)
-					}
-				}
-				for name := range want {
-					if !seen[name] {
-						t.Errorf("worker entry %s is missing after the rewrites", name)
-					}
-				}
-				if got.Rules != "sha256:abc123" {
-					t.Errorf("the set's rules digest is %q after the rewrites; want sha256:abc123", got.Rules)
-				}
-			})
-		}
+			}
+			if got.Rules != "sha256:abc123" {
+				t.Errorf("the set's rules digest is %q after the rewrites; want sha256:abc123", got.Rules)
+			}
+		})
 	}
 }
 
@@ -114,7 +110,6 @@ func TestMoveToWorkerWritesRuleAndSeries(t *testing.T) {
 // digest removes the key; the digest the file carries already writes
 // nothing; a set with no mapping file is refused for that, not created.
 func TestSetRulesKeepsHandEditsAndRefusesAMissingSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	dir := t.TempDir()
 	db := NewWithFormat(zap.NewNop(), dir, "mappings", yaml.FormatYAML)

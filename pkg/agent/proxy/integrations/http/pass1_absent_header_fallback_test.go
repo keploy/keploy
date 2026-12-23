@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -107,7 +106,6 @@ func makeHTTPUnitMock(name, method, rawURL string, hdrs map[string]string, body 
 // match outcomes, selected mock names, and servedAs answers as a bare store
 // without Pass1AbsentTolerator.
 func TestPass1AbsentHeaderFallback_DefaultFlagOff_CorpusByteIdentical(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 
 	perTest := []*models.Mock{
@@ -148,9 +146,8 @@ func TestPass1AbsentHeaderFallback_DefaultFlagOff_CorpusByteIdentical(t *testing
 			bare := &bareCorpusDb{perTest: perTest, session: session}
 			off := &stubPass1ToleratorDb{perTest: perTest, session: session, tolerate: false}
 
-			var howBare, howOff servedAs
-			okBare, stubBare, _, errBare := h.matchServing(context.Background(), &howBare, in, bare, bare, nil, nil, nil, true, false, false, true, false)
-			okOff, stubOff, _, errOff := h.matchServing(context.Background(), &howOff, in, off, off, nil, nil, nil, true, false, false, true, false)
+			okBare, stubBare, _, errBare := h.matchOf(context.Background(), in, bare, bare, nil, nil, nil, true)
+			okOff, stubOff, _, errOff := h.matchOf(context.Background(), in, off, off, nil, nil, nil, true)
 
 			if errBare != nil || errOff != nil {
 				t.Fatalf("unexpected errs: bare=%v off=%v", errBare, errOff)
@@ -168,8 +165,8 @@ func TestPass1AbsentHeaderFallback_DefaultFlagOff_CorpusByteIdentical(t *testing
 			if nameBare != nameOff {
 				t.Fatalf("selected mock mismatch: bare=%q off=%q", nameBare, nameOff)
 			}
-			if howBare.answer != howOff.answer || !slices.Equal(howBare.fields, howOff.fields) || len(howOff.toleratedAbsentKeys) != 0 {
-				t.Fatalf("servedAs mismatch: bare=%+v off=%+v", howBare, howOff)
+			if len(off.recorded) != 0 {
+				t.Fatalf("unexpected tolerated absent headers recorded when flag off: %+v", off.recorded)
 			}
 		})
 	}
@@ -208,7 +205,6 @@ func installPass1TestPolicy(t *testing.T) {
 
 func TestPass1AbsentHeaderFallback_DirectMatch_EmitsAnswerAndTrail(t *testing.T) {
 	installPass1TestPolicy(t)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mk := makeHTTPUnitMock("pt-1", "GET", "http://api.local/v1/items", map[string]string{"Host": "api.local", "X-Apm-Span": "s1"}, "", models.LifetimePerTest, t0)
 	db := &stubPass1ToleratorDb{perTest: []*models.Mock{mk}, tolerate: true}
@@ -225,7 +221,7 @@ func TestPass1AbsentHeaderFallback_DirectMatch_EmitsAnswerAndTrail(t *testing.T)
 	in := &req{method: "GET", url: u, header: nethttp.Header{"Host": {"api.local"}}}
 
 	h := &HTTP{Logger: zap.NewNop()}
-	ok, stub, diag, err := h.match(ctx, in, db, nil, nil, nil, true, false, false, true, false)
+	ok, stub, diag, err := h.match(ctx, in, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("strict match err = %v", err)
 	}
@@ -236,7 +232,7 @@ func TestPass1AbsentHeaderFallback_DirectMatch_EmitsAnswerAndTrail(t *testing.T)
 		t.Fatalf("canRunAbsentHeaderFallback = false for schema miss diag=%+v", diag)
 	}
 	fbCtx := context.WithValue(ctx, absentHeaderFallbackOnlyKey{}, true)
-	ok, stub, _, err = h.match(fbCtx, in, db, nil, nil, nil, false, false, false, true, false)
+	ok, stub, _, err = h.match(fbCtx, in, db, nil, nil, nil, true)
 	if err != nil || !ok || stub == nil || stub.Name != "pt-1" {
 		t.Fatalf("fallback match = (%v, %v, %v), want (true, pt-1, nil)", ok, stub, err)
 	}
@@ -251,7 +247,6 @@ func TestPass1AbsentHeaderFallback_DirectMatch_EmitsAnswerAndTrail(t *testing.T)
 
 func TestPass1AbsentHeaderFallback_NeverCombinesWithAutoURLDynamic(t *testing.T) {
 	installPass1TestPolicy(t)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mk := makeHTTPUnitMock("pt-dyn", "GET", "http://api.local/v1/users/12345", map[string]string{"Host": "api.local", "X-Apm-Span": "s1"}, "", models.LifetimePerTest, t0)
 	db := &stubPass1ToleratorDb{perTest: []*models.Mock{mk}, tolerate: true}
@@ -260,13 +255,13 @@ func TestPass1AbsentHeaderFallback_NeverCombinesWithAutoURLDynamic(t *testing.T)
 	in := &req{method: "GET", url: u, header: nethttp.Header{"Host": {"api.local"}}}
 
 	h := &HTTP{Logger: zap.NewNop()}
-	ok, stub, diag, err := h.match(context.Background(), in, db, nil, nil, nil, true, false, false, true, false)
+	ok, stub, diag, err := h.match(context.Background(), in, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("match err = %v", err)
 	}
 	if !ok && canRunAbsentHeaderFallback(diag, db) {
 		fbCtx := context.WithValue(context.Background(), absentHeaderFallbackOnlyKey{}, true)
-		ok, stub, _, err = h.match(fbCtx, in, db, nil, nil, nil, false, false, false, true, false)
+		ok, stub, _, err = h.match(fbCtx, in, db, nil, nil, nil, true)
 		if err != nil {
 			t.Fatalf("fallback match err = %v", err)
 		}
@@ -276,7 +271,7 @@ func TestPass1AbsentHeaderFallback_NeverCombinesWithAutoURLDynamic(t *testing.T)
 	}
 }
 
-func pass1FallbackUnitCall(t *testing.T, db integrations.MockMemDb, method, raw string, hdr nethttp.Header, body []byte, strict, stateful bool) (bool, string, servedAs) {
+func pass1FallbackUnitCall(t *testing.T, db integrations.MockMemDb, method, raw string, hdr nethttp.Header, body []byte, _ bool, stateful bool) (bool, string, []string) {
 	t.Helper()
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -284,23 +279,24 @@ func pass1FallbackUnitCall(t *testing.T, db integrations.MockMemDb, method, raw 
 	}
 	in := &req{method: method, url: u, header: hdr, body: body}
 	h := &HTTP{Logger: zap.NewNop()}
-	var how servedAs
-	ok, stub, diag, err := h.matchServing(context.Background(), &how, in, db, db, nil, nil, nil, true, false, strict, stateful, false)
+	ok, stub, diag, err := h.matchOf(context.Background(), in, db, db, nil, nil, nil, stateful)
 	if err != nil {
-		t.Fatalf("matchServing err: %v", err)
+		t.Fatalf("matchOf err: %v", err)
 	}
+	var tolerated []string
 	if !ok && canRunAbsentHeaderFallback(diag, db) {
 		fbCtx := context.WithValue(context.Background(), absentHeaderFallbackOnlyKey{}, true)
-		ok, stub, _, err = h.matchServing(fbCtx, &how, in, db, db, nil, nil, nil, false, false, strict, stateful, false)
+		fbCtx = context.WithValue(fbCtx, absentHeaderToleratedOutKey{}, &tolerated)
+		ok, stub, _, err = h.matchOf(fbCtx, in, db, db, nil, nil, nil, stateful)
 		if err != nil {
-			t.Fatalf("fallback matchServing err: %v", err)
+			t.Fatalf("fallback matchOf err: %v", err)
 		}
 	}
 	name := ""
 	if stub != nil {
 		name = stub.Name
 	}
-	return ok, name, how
+	return ok, name, tolerated
 }
 
 // TestPass1AbsentHeaderFallback_DenyListRefusesCredentialNames proves that
@@ -308,7 +304,6 @@ func pass1FallbackUnitCall(t *testing.T, db integrations.MockMemDb, method, raw 
 // *-sig), and presence-discriminator names are never tolerated by the Pass-1
 // absent-header-key fallback, while ordinary telemetry headers are tolerated.
 func TestPass1AbsentHeaderFallback_DenyListRefusesCredentialNames(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 
 	// Fail-closed default: when no AbsentHeaderNamePolicy is registered,
@@ -376,17 +371,13 @@ func TestPass1AbsentHeaderFallback_DenyListRefusesCredentialNames(t *testing.T) 
 // the exact same mock, answer kind, and zero tolerated absent header keys.
 func TestPass1AbsentHeaderFallback_FlagOnStrictlyMatchedCallsByteIdentical(t *testing.T) {
 	installPass1TestPolicy(t)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mkCorpus := func() ([]*models.Mock, []*models.Mock) {
 		perTest := []*models.Mock{
 			makeHTTPUnitMock("pt-strict", "GET", "http://api.local/v1/items", map[string]string{"Host": "api.local", "X-Keep": "1"}, "", models.LifetimePerTest, t0),
 			makeHTTPUnitMock("pt-missing-hdr", "GET", "http://api.local/v1/only-missing", map[string]string{"Host": "api.local", "X-Apm-Span": "1"}, "", models.LifetimePerTest, t0.Add(time.Millisecond)),
-			makeHTTPUnitMock("pt-dyn", "GET", "http://api.local/v1/users/1001", map[string]string{"Host": "api.local"}, "", models.LifetimePerTest, t0.Add(2*time.Millisecond)),
-			makeHTTPUnitMock("pt-dyn-hdr", "GET", "http://api.local/v1/users/9999", map[string]string{"Host": "api.local", "X-Apm-Span": "1"}, "", models.LifetimePerTest, t0.Add(2*time.Millisecond)),
-			makeHTTPUnitMock("pt-fuzzy-1", "POST", "http://api.local/v1/orders", map[string]string{"Host": "api.local", "Content-Type": "application/json"}, `{"id":1,"kind":"alpha"}`, models.LifetimePerTest, t0.Add(3*time.Millisecond)),
-			makeHTTPUnitMock("pt-fuzzy-2", "POST", "http://api.local/v1/orders", map[string]string{"Host": "api.local", "Content-Type": "application/json"}, `{"id":2,"kind":"bravo"}`, models.LifetimePerTest, t0.Add(4*time.Millisecond)),
-			makeHTTPUnitMock("pt-fuzzy-hdr", "POST", "http://api.local/v1/orders", map[string]string{"Host": "api.local", "Content-Type": "application/json", "X-Apm-Span": "1"}, `{"id":99,"kind":"bravo"}`, models.LifetimePerTest, t0.Add(5*time.Millisecond)),
+			makeHTTPUnitMock("pt-exact-body", "POST", "http://api.local/v1/orders", map[string]string{"Host": "api.local", "Content-Type": "application/json"}, `{"id":99,"kind":"bravo"}`, models.LifetimePerTest, t0.Add(4*time.Millisecond)),
+			makeHTTPUnitMock("pt-exact-body-hdr", "POST", "http://api.local/v1/orders", map[string]string{"Host": "api.local", "Content-Type": "application/json", "X-Apm-Span": "1"}, `{"id":99,"kind":"bravo"}`, models.LifetimePerTest, t0.Add(5*time.Millisecond)),
 		}
 		session := []*models.Mock{
 			makeHTTPUnitMock("sess-strict", "GET", "http://api.local/v1/health", map[string]string{"Host": "api.local"}, "", models.LifetimeSession, t0),
@@ -400,8 +391,7 @@ func TestPass1AbsentHeaderFallback_FlagOnStrictlyMatchedCallsByteIdentical(t *te
 	}{
 		{"strict_per_test", "GET", "http://api.local/v1/items", nethttp.Header{"Host": {"api.local"}, "X-Keep": {"1"}}, nil},
 		{"strict_session", "GET", "http://api.local/v1/health", nethttp.Header{"Host": {"api.local"}}, nil},
-		{"auto_url_dynamic_beats_fallback", "GET", "http://api.local/v1/users/9999", nethttp.Header{"Host": {"api.local"}}, nil},
-		{"fuzzy_json_body", "POST", "http://api.local/v1/orders", nethttp.Header{"Host": {"api.local"}, "Content-Type": {"application/json"}}, []byte(`{"id":99,"kind":"bravo"}`)},
+		{"strict_exact_body_beats_fallback", "POST", "http://api.local/v1/orders", nethttp.Header{"Host": {"api.local"}, "Content-Type": {"application/json"}}, []byte(`{"id":99,"kind":"bravo"}`)},
 	}
 	for _, tc := range calls {
 		t.Run(tc.name, func(t *testing.T) {
@@ -409,13 +399,13 @@ func TestPass1AbsentHeaderFallback_FlagOnStrictlyMatchedCallsByteIdentical(t *te
 			pt2, s2 := mkCorpus()
 			off := &stubPass1ToleratorDb{perTest: pt1, session: s1, tolerate: false}
 			on := &stubPass1ToleratorDb{perTest: pt2, session: s2, tolerate: true}
-			okOff, nOff, hOff := pass1FallbackUnitCall(t, off, tc.method, tc.raw, tc.hdr.Clone(), tc.body, false, true)
-			okOn, nOn, hOn := pass1FallbackUnitCall(t, on, tc.method, tc.raw, tc.hdr.Clone(), tc.body, false, true)
+			okOff, nOff, _ := pass1FallbackUnitCall(t, off, tc.method, tc.raw, tc.hdr.Clone(), tc.body, false, true)
+			okOn, nOn, tolOn := pass1FallbackUnitCall(t, on, tc.method, tc.raw, tc.hdr.Clone(), tc.body, false, true)
 			if !okOff {
 				t.Fatalf("corpus row %s did not match strictly with flag off", tc.name)
 			}
-			if okOn != okOff || nOn != nOff || hOn.answer != hOff.answer || len(hOn.toleratedAbsentKeys) != 0 {
-				t.Errorf("flag ON changed strictly matched call: off=(%v,%q,%q) on=(%v,%q,%q,%v)", okOff, nOff, hOff.answer, okOn, nOn, hOn.answer, hOn.toleratedAbsentKeys)
+			if okOn != okOff || nOn != nOff || len(tolOn) != 0 {
+				t.Errorf("flag ON changed strictly matched call: off=(%v,%q) on=(%v,%q,%v)", okOff, nOff, okOn, nOn, tolOn)
 			}
 		})
 	}
@@ -426,7 +416,6 @@ func TestPass1AbsentHeaderFallback_FlagOnStrictlyMatchedCallsByteIdentical(t *te
 // order on equal timestamps deterministically across repeated runs.
 func TestPass1AbsentHeaderFallback_DeterministicRecordOrder(t *testing.T) {
 	installPass1TestPolicy(t)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	for run := 0; run < 30; run++ {
 		h := map[string]string{"Host": "api.local", "X-Apm-Span": "1"}
@@ -463,7 +452,6 @@ func TestPass1AbsentHeaderFallback_DeterministicRecordOrder(t *testing.T) {
 // refuses, the fallback does not run and the call misses as today.
 func TestPass1AbsentHeaderFallback_StrictCandidateBlocksFallback(t *testing.T) {
 	installPass1TestPolicy(t)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mk := func() []*models.Mock {
 		return []*models.Mock{
@@ -488,7 +476,6 @@ func TestPass1AbsentHeaderFallback_StrictCandidateBlocksFallback(t *testing.T) {
 // kept for byte-identical repeats.
 func TestPass1AbsentHeaderFallback_StatedLifetimeConsumeOnServe(t *testing.T) {
 	installPass1TestPolicy(t)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mk := func(name string, off time.Duration) *models.Mock {
 		m := makeHTTPUnitMock(name, "GET", "http://api.local/v1/seq", map[string]string{"Host": "api.local", "X-Apm-Span": "1"}, "", models.LifetimePerTest, t0.Add(off))
@@ -571,7 +558,6 @@ func (c *cursorPass1ToleratorDb) AdvanceMockCursor(key string, servedIdx, n int)
 // advance through their own cursor group instead of sticking on the first mock.
 func TestPass1AbsentHeaderFallback_StatefulWorkerAdvancesCursor(t *testing.T) {
 	installPass1TestPolicy(t)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	mk := func(name string, off time.Duration) *models.Mock {
 		m := makeHTTPUnitMock(name, "GET", "http://api.local/v1/worker-poll", map[string]string{"Host": "api.local", "X-Apm-Span": "1"}, "", models.LifetimeSession, t0.Add(off))
@@ -605,7 +591,6 @@ func TestPass1AbsentHeaderFallback_StatefulWorkerAdvancesCursor(t *testing.T) {
 // Pass-1 fallback tier.
 func TestPass1AbsentHeaderFallback_UnderscoreCredentialAndDiscriminatorSpellings(t *testing.T) {
 	installPass1TestPolicy(t)
-	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
 	denied := []string{
 		"api-key", "X-Api-Key", "X-Functions-Key", "X-Webhook-Sig",

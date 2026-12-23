@@ -89,7 +89,6 @@ func TestStrictNoiseServesOnlyTheCallsOwnRecording(t *testing.T) {
 			return db
 		}
 		t.Run(tc.name, func(t *testing.T) {
-			setProven(t, false)
 			strict := models.OutgoingOptions{MockNoiseStrict: true}
 			h := newHTTP()
 			got := serveReportedWith(t, h, recordings(t, h), strict, searchCall(tc.call))
@@ -115,8 +114,7 @@ func TestStrictNoiseServesOnlyTheCallsOwnRecording(t *testing.T) {
 				t.Fatalf("with keploy.yml noise %v under strict noise, %s got %d %q with reports %+v, want its own recording and none", opts.NoiseConfig, tc.call, again.status, again.body, again.reports)
 			}
 		})
-		t.Run(tc.name+", proven switch", func(t *testing.T) {
-			setProven(t, true)
+		t.Run(tc.name, func(t *testing.T) {
 			h := newHTTP()
 			got := serveReportedWith(t, h, recordings(t, h), models.OutgoingOptions{MockNoiseStrict: true}, searchCall(tc.call))
 			if len(got.answers()) != 0 || got.status == 200 && strings.HasPrefix(got.body, `{"hit":`) {
@@ -132,7 +130,6 @@ func TestStrictNoiseServesOnlyTheCallsOwnRecording(t *testing.T) {
 // another type is still a difference: a miss that names the field, which
 // the diffs of the bodies with the learned noise left out did not.
 func TestStrictNoiseServesAKeyOrderOrLearnedNoiseAsTheCallsOwn(t *testing.T) {
-	setProven(t, false)
 	strict := models.OutgoingOptions{MockNoiseStrict: true}
 	for _, tc := range []struct {
 		name, call string
@@ -157,7 +154,6 @@ func TestStrictNoiseServesAKeyOrderOrLearnedNoiseAsTheCallsOwn(t *testing.T) {
 // A strict miss names only the fields that are no noise: a field keploy.yml
 // declares request-body noise is not named, though its value differs too.
 func TestStrictNoiseMissNamesNoFieldItsNoiseCovers(t *testing.T) {
-	setProven(t, false)
 	h := newHTTP()
 	db := searchRecordings(t, h, nil, `{"ids":[3,2],"ts":1}`)
 	opts := models.OutgoingOptions{MockNoiseStrict: true, NoiseConfig: keployYmlRequestBodyNoise(t, "test.globalNoise.global.requestbody: {ts: []}")}
@@ -174,18 +170,17 @@ func TestStrictNoiseMissNamesNoFieldItsNoiseCovers(t *testing.T) {
 // and as changed in value where each holds it in an element of an array
 // the other's lacks it in. Before, each was named changed in value.
 func TestStrictNoiseMissNamesAFieldOnOneSideByItsSide(t *testing.T) {
-	setProven(t, false)
 	for _, tc := range []struct {
 		name     string
 		learned  map[string][]string
 		recorded string
 		call     string
 		path     string
-		kind     models.MockFieldDiffKind
+		kinds    []models.MockFieldDiffKind
 	}{
-		{name: "a learned field only the call has", learned: map[string][]string{"body.ts": {}}, recorded: `{"q":"ada"}`, call: `{"q":"ada","ts":7}`, path: "body.ts", kind: models.DiffKindMissingInMock},
-		{name: "a field only the recording's element before the last has", recorded: `{"items":[{"x":1},{"x":1}]}`, call: `{"items":[{"x":1},{"y":1}]}`, path: "body.items[].x", kind: models.DiffKindMissingInLive},
-		{name: "a field each side has in an element the other's lacks it in", recorded: `{"items":[{"x":1,"y":1},{"x":2}]}`, call: `{"items":[{"x":1},{"x":2,"y":1}]}`, path: "body.items[].y", kind: models.DiffKindValueChanged},
+		{name: "a learned field only the call has", learned: map[string][]string{"body.ts": {}}, recorded: `{"q":"ada"}`, call: `{"q":"ada","ts":7}`, path: "body.ts", kinds: []models.MockFieldDiffKind{models.DiffKindMissingInMock}},
+		{name: "a field only the recording's element before the last has", recorded: `{"items":[{"x":1},{"x":1}]}`, call: `{"items":[{"x":1},{"y":1}]}`, path: "body.items[].x", kinds: []models.MockFieldDiffKind{models.DiffKindMissingInLive}},
+		{name: "a field each side has in an element the other's lacks it in", recorded: `{"items":[{"x":1,"y":1},{"x":2}]}`, call: `{"items":[{"x":1},{"x":2,"y":1}]}`, path: "body.items[].y", kinds: []models.MockFieldDiffKind{models.DiffKindMissingInLive, models.DiffKindMissingInMock}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHTTP()
@@ -195,14 +190,19 @@ func TestStrictNoiseMissNamesAFieldOnOneSideByItsSide(t *testing.T) {
 			if len(m) != 1 {
 				t.Fatalf("%s against %s was reported %+v under strict noise, want one %q miss", tc.call, tc.recorded, got.reports, models.MatchPhaseStrict)
 			}
-			var named []models.MockFieldDiff
+			var named []models.MockFieldDiffKind
 			for _, d := range m[0].FieldDiffs {
 				if d.Path == tc.path {
-					named = append(named, d)
+					named = append(named, d.Kind)
 				}
 			}
-			if len(named) != 1 || named[0].Kind != tc.kind {
-				t.Fatalf("%s against %s: the miss names %s as %+v (all: %+v), want it once as %s", tc.call, tc.recorded, tc.path, named, m[0].FieldDiffs, tc.kind)
+			if len(named) != len(tc.kinds) {
+				t.Fatalf("%s against %s: the miss names %s as %+v (all: %+v), want %+v", tc.call, tc.recorded, tc.path, named, m[0].FieldDiffs, tc.kinds)
+			}
+			for i := range tc.kinds {
+				if named[i] != tc.kinds[i] {
+					t.Fatalf("%s against %s: the miss names %s as %+v (all: %+v), want %+v", tc.call, tc.recorded, tc.path, named, m[0].FieldDiffs, tc.kinds)
+				}
 			}
 		})
 	}

@@ -109,7 +109,7 @@ func (a *App) composeAgentSetupFailed(err error, replaced bool, resume func(fail
 // no halt is kept, and the watch's next look sets up the agent that runs in
 // its place (composeAgentSetupFailed). Any other end, while now still runs,
 // is one no later look changes: the agent's answer for good (a CA setup
-// failure it latches until it is started again, a proven switch that is not
+// failure it latches until it is started again, a exact serving that is not
 // this keploy's), or a wait its watch gave up on. The run ends on it at once,
 // as composeAgentSetupFailed ends it, never asking that agent again until
 // compose's healthcheck gives up. goOn: the watch looks again.

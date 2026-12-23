@@ -53,7 +53,7 @@ type keptInside struct {
 }
 
 // add counts misses made during a test (in-test reads). An answered call
-// (models.UnmatchedCall.Answer, proven switch) is no miss, and a connection
+// (models.UnmatchedCall.Answer, exact serving) is no miss, and a connection
 // that sent nothing (models.MatchPhaseNoRequest) asked for nothing.
 func (k *keptInside) add(read []models.UnmatchedCall) {
 	k.addClassified(read, false)
@@ -131,6 +131,42 @@ func (d keptDest) logName() string {
 	default:
 		return models.TaggedHostLogName(d.destination, d.hostTag)
 	}
+}
+
+// keptInsideState is a deep snapshot of keptInside so a silent migration learn
+// pass can restore pre-pass state without leaking misses into the real replay.
+type keptInsideState struct {
+	dests            map[string]*keptDest
+	order            []string
+	inTestCalls      int
+	outsideTestCalls int
+}
+
+func (k *keptInside) save() keptInsideState {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	s := keptInsideState{
+		order:            append([]string(nil), k.order...),
+		inTestCalls:      k.inTestCalls,
+		outsideTestCalls: k.outsideTestCalls,
+	}
+	if len(k.dests) > 0 {
+		s.dests = make(map[string]*keptDest, len(k.dests))
+		for key, d := range k.dests {
+			cp := *d
+			s.dests[key] = &cp
+		}
+	}
+	return s
+}
+
+func (k *keptInside) restore(s keptInsideState) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.dests = s.dests
+	k.order = s.order
+	k.inTestCalls = s.inTestCalls
+	k.outsideTestCalls = s.outsideTestCalls
 }
 
 // snapshot returns the destinations in the order each was first missed, plus

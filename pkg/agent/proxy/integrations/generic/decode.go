@@ -31,8 +31,9 @@ const quietWindow = 10 * time.Millisecond
 // at the look, counted in the socket's bytes, and a sender that puts back
 // into the socket what each read takes from it never lets that count fall:
 // the request ends here, said in a Warn, and it is never held growing
-// without bound.
-const readOnLimit = 64 * pUtil.ReadChunkSize
+// without bound. Variable so Linux tests can exercise the cap deterministically
+// below default rmem_max without depending on kernel TCP autotuning.
+var readOnLimit int64 = 64 * pUtil.ReadChunkSize
 
 // Package-private hooks overridden only by deterministic framing tests so
 // framing can be verified without real-time sleeps.
@@ -46,7 +47,7 @@ var (
 // its read or write of clientConn is ended (pUtil.InterruptOnDone), and it is
 // waited for (pUtil.JoinParser). It used to return ctx's error at once and
 // leave the goroutine reading, matching and logging after it had returned.
-func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clientConn net.Conn, dstCfg *models.ConditionalDstCfg, mockDb integrations.MockMemDb, _ models.OutgoingOptions) error {
+func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clientConn net.Conn, dstCfg *models.ConditionalDstCfg, mockDb integrations.MockMemDb, opts models.OutgoingOptions) error {
 	defer pUtil.InterruptOnDone(ctx, clientConn)()
 	// The first round's request begins with reqBuf, the bytes the proxy
 	// read. A parser handed none has no request until it reads one: a round
@@ -309,13 +310,22 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// once. An exchange the test's own recordings answer never asks.
 			held := db
 			db = integrations.OwnRepeatRead(db, call, func() bool {
-				return findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests, true) != -1
+				return findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests) != -1
 			})
 			// bestMatchedIndx := 0
 			// fuzzy match gives the index for the best matched generic mock
-			matched, genericResponses, err := fuzzyMatch(ctx, logger, genericRequests, db)
+			matched, genericResponses, err := fuzzyMatchWithLearn(ctx, logger, genericRequests, db, opts.Learn && !integrations.LearnEnded(db))
 			if err != nil {
 				utils.LogError(logger, err, "error while matching generic mocks")
+			}
+			// Consistent exact own-repeat re-serve rule: an exchange that
+			// EXACTLY matches a mock already consumed by the SAME open test is
+			// re-served (never fuzzy, never another test's mock, never after
+			// the test closed or restaged).
+			if !matched && err == nil {
+				if resp, yes := exactOwnRepeat(genericRequests, db); yes {
+					matched, genericResponses = true, resp
+				}
 			}
 
 			if !matched {

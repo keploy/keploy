@@ -5,7 +5,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // timedVarDb is varDb in a replay that turned the time default on or off
@@ -84,11 +83,10 @@ func TestVariables_ATimeWhoseBindDoesNotHoldInAReplayIsCheckedByItsForm(t *testi
 		{what: "a time a clock rule checks by form beside the variables, under the time default", clocks: map[string]models.ClockOffset{"body.updatedAt": {Form: form}}, timeForm: true, body: putBody(liveCreated, liveID, "2026-11-12T01:00:07Z"), served: true},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			h := newHTTP()
 			db := timedVarDb{varDb: &varDb{perTest: pool(tc.byForm, tc.clocks)}, timeForm: tc.timeForm}
 			match := func(r *req) (bool, *models.Mock, *matchDiag) {
-				ok, stub, diag, err := h.match(t.Context(), r, db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, diag, err := h.match(t.Context(), r, db, nil, nil, nil, true)
 				if err != nil {
 					t.Fatalf("match: %v", err)
 				}
@@ -154,11 +152,10 @@ func TestVariables_ACheckByFormHoldsOnlyAtAWholeUseOfAnEarlierBind(t *testing.T)
 			create: `{"createdAt":"` + live + `"}`, body: `{"note":"made at ` + next + ` by k"}`},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			h := newHTTP()
 			db := timedVarDb{varDb: &varDb{perTest: tc.pool}, timeForm: true}
 			match := func(r *req) (bool, *models.Mock, *matchDiag) {
-				ok, stub, diag, err := h.match(t.Context(), r, db, nil, nil, nil, true, false, false, true, true)
+				ok, stub, diag, err := h.match(t.Context(), r, db, nil, nil, nil, true)
 				if err != nil {
 					t.Fatalf("match: %v", err)
 				}

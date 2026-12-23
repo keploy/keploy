@@ -34,65 +34,63 @@ func TestReadBackOfAPutHoldsOverCallsThatKeepTheRecord(t *testing.T) {
 	recordedAnswer := kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)
 	put := func() *req { return live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault) }
 	get := func() *req { return live("GET", kpPath(kpRecKey), "", kpVault) }
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven+"/a-get-between", func(t *testing.T) {
-			m := kpMocks(recordedAnswer)
-			m = append(m, learnRecorded("mock-2", 1400*time.Millisecond, "GET", kpPath(kpRecKey), "", kpVault, recordedAnswer))
-			_, served := kpRun(t, proven, m, []*req{put(), get(), get()})
-			for i := 1; i <= 2; i++ {
-				if got := served[i].Spec.HTTPResp.Body; got != kpLiveRecord {
-					t.Fatalf("GET %d answered\n%s\nwant what this run's PUT stored", i, got)
-				}
+	t.Run("a-get-between", func(t *testing.T) {
+		m := kpMocks(recordedAnswer)
+		m = append(m, learnRecorded("mock-2", 1400*time.Millisecond, "GET", kpPath(kpRecKey), "", kpVault, recordedAnswer))
+		_, served := kpRun(t, m, []*req{put(), get(), get()})
+		for i := 1; i <= 2; i++ {
+			if got := served[i].Spec.HTTPResp.Body; got != kpLiveRecord {
+				t.Fatalf("GET %d answered\n%s\nwant what this run's PUT stored", i, got)
 			}
+		}
+	})
+	t.Run("a-refused-put-between", func(t *testing.T) {
+		const cas = `{"data":{"status":"active"},"options":{"cas":0}}`
+		m := kpMocks(recordedAnswer)
+		refused := kpStatus(learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpPath(kpRecKey), cas, kpVault, `{"errors":["check-and-set parameter did not match"]}`), 400)
+		m = []*models.Mock{m[0], refused, m[1]}
+		_, served := kpRun(t, m, []*req{put(), live("PUT", kpPath(kpRecKey), cas, kpVault), get()})
+		if got := served[2].Spec.HTTPResp.Body; got != kpLiveRecord {
+			t.Fatalf("a GET after a PUT answered 400 answered\n%s\nwant what the PUT before it stored", got)
+		}
+	})
+	t.Run("another-key-deleted-between", func(t *testing.T) {
+		m := kpMocks(recordedAnswer)
+		del := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", kpPath(other), "", kpVault, `{}`)
+		m = []*models.Mock{m[0], del, m[1]}
+		_, served := kpRun(t, m, []*req{put(), live("DELETE", kpPath(other), "", kpVault), get()})
+		if got := served[2].Spec.HTTPResp.Body; got != kpLiveRecord {
+			t.Fatalf("a GET after a DELETE of another key answered\n%s\nwant what this run's PUT stored", got)
+		}
+	})
+	t.Run("named-as-the-test-case", func(t *testing.T) {
+		m := kpMocks(recordedAnswer)
+		m[0].Name = "test case post-query-83"
+		_, served := kpRun(t, m, []*req{live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpRecNano), kpVault), get()})
+		if got := served[1].Spec.HTTPResp.Body; got != kpGetAnswer(kpRecKey, kpLiveBy, kpRecNano) {
+			t.Fatalf("a GET after a PUT whose mock bears the name of the test case's place answered\n%s\nwant what the PUT stored", got)
+		}
+	})
+	t.Run("an-answer-header", func(t *testing.T) {
+		m := kpMocks(recordedAnswer)
+		m[1].Spec.HTTPResp.Header["X-Owner"] = kpRecBy
+		_, served := kpRun(t, m, []*req{put(), get()})
+		if got := served[1].Spec.HTTPResp.Body; got != kpLiveRecord {
+			t.Fatalf("the GET answered\n%s\nwant what this run's PUT stored", got)
+		}
+		if got := served[1].Spec.HTTPResp.Header["X-Owner"]; got != kpRecBy {
+			t.Fatalf("the GET's header X-Owner answered %q, want its recording: a store answers what it stored in its body", got)
+		}
+	})
+	t.Run("one-masked-url", func(t *testing.T) {
+		_, served := kpRunNoise(t, []string{kpUUID}, kpMocks(recordedAnswer), []*req{
+			live("PUT", kpPath(liveKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
+			live("GET", kpPath(liveKey), "", kpVault),
 		})
-		t.Run("proven="+proven+"/a-refused-put-between", func(t *testing.T) {
-			const cas = `{"data":{"status":"active"},"options":{"cas":0}}`
-			m := kpMocks(recordedAnswer)
-			refused := kpStatus(learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpPath(kpRecKey), cas, kpVault, `{"errors":["check-and-set parameter did not match"]}`), 400)
-			m = []*models.Mock{m[0], refused, m[1]}
-			_, served := kpRun(t, proven, m, []*req{put(), live("PUT", kpPath(kpRecKey), cas, kpVault), get()})
-			if got := served[2].Spec.HTTPResp.Body; got != kpLiveRecord {
-				t.Fatalf("a GET after a PUT answered 400 answered\n%s\nwant what the PUT before it stored", got)
-			}
-		})
-		t.Run("proven="+proven+"/another-key-deleted-between", func(t *testing.T) {
-			m := kpMocks(recordedAnswer)
-			del := learnRecorded("mock-2", 1200*time.Millisecond, "DELETE", kpPath(other), "", kpVault, `{}`)
-			m = []*models.Mock{m[0], del, m[1]}
-			_, served := kpRun(t, proven, m, []*req{put(), live("DELETE", kpPath(other), "", kpVault), get()})
-			if got := served[2].Spec.HTTPResp.Body; got != kpLiveRecord {
-				t.Fatalf("a GET after a DELETE of another key answered\n%s\nwant what this run's PUT stored", got)
-			}
-		})
-		t.Run("proven="+proven+"/named-as-the-test-case", func(t *testing.T) {
-			m := kpMocks(recordedAnswer)
-			m[0].Name = "test case post-query-83"
-			_, served := kpRun(t, proven, m, []*req{live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpRecNano), kpVault), get()})
-			if got := served[1].Spec.HTTPResp.Body; got != kpGetAnswer(kpRecKey, kpLiveBy, kpRecNano) {
-				t.Fatalf("a GET after a PUT whose mock bears the name of the test case's place answered\n%s\nwant what the PUT stored", got)
-			}
-		})
-		t.Run("proven="+proven+"/an-answer-header", func(t *testing.T) {
-			m := kpMocks(recordedAnswer)
-			m[1].Spec.HTTPResp.Header["X-Owner"] = kpRecBy
-			_, served := kpRun(t, proven, m, []*req{put(), get()})
-			if got := served[1].Spec.HTTPResp.Body; got != kpLiveRecord {
-				t.Fatalf("the GET answered\n%s\nwant what this run's PUT stored", got)
-			}
-			if got := served[1].Spec.HTTPResp.Header["X-Owner"]; got != kpRecBy {
-				t.Fatalf("the GET's header X-Owner answered %q, want its recording: a store answers what it stored in its body", got)
-			}
-		})
-		t.Run("proven="+proven+"/one-masked-url", func(t *testing.T) {
-			_, served := kpRunNoise(t, proven, []string{kpUUID}, kpMocks(recordedAnswer), []*req{
-				live("PUT", kpPath(liveKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
-				live("GET", kpPath(liveKey), "", kpVault),
-			})
-			if got := served[1].Spec.HTTPResp.Body; got != kpLiveRecord {
-				t.Fatalf("a GET of the URL the PUT went to answered\n%s\nwant what the PUT stored", got)
-			}
-		})
-	}
+		if got := served[1].Spec.HTTPResp.Body; got != kpLiveRecord {
+			t.Fatalf("a GET of the URL the PUT went to answered\n%s\nwant what the PUT stored", got)
+		}
+	})
 }
 
 // The read-back stops where the GET may not read what the PUT stored: a PUT
@@ -106,64 +104,62 @@ func TestReadBackOfAPutStopsWhereTheRecordMayDiffer(t *testing.T) {
 	recordedAnswer := kpGetAnswer(kpRecKey, kpRecBy, kpRecNano)
 	put := func() *req { return live("PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault) }
 	get := func() *req { return live("GET", kpPath(kpRecKey), "", kpVault) }
-	for _, proven := range []string{"1", "0"} {
-		t.Run("proven="+proven+"/put-answered-500", func(t *testing.T) {
-			m := kpMocks(recordedAnswer)
-			failed := kpStatus(learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpRecBy, kpRecNano), kpVault, `{"errors":["internal error"]}`), 500)
-			m = []*models.Mock{m[0], failed, m[1]}
-			_, served := kpRun(t, proven, m, []*req{put(), put(), get()})
-			if got := served[2].Spec.HTTPResp.Body; got != recordedAnswer {
-				t.Fatalf("a GET after a PUT answered 500 answered\n%s\nwant its recording", got)
-			}
-		})
-		t.Run("proven="+proven+"/two-masked-urls", func(t *testing.T) {
-			_, served := kpRunNoise(t, proven, []string{kpUUID}, kpMocks(recordedAnswer), []*req{
-				live("PUT", kpPath(keyA), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
-				live("GET", kpPath(keyB), "", kpVault),
-			})
-			if got := served[1].Spec.HTTPResp.Body; got != recordedAnswer {
-				t.Fatalf("a GET of another URL than the PUT's in this run answered\n%s\nwant its recording", got)
-			}
-		})
-		t.Run("proven="+proven+"/no-host", func(t *testing.T) {
-			m := kpMocks(recordedAnswer)
-			calls := []*req{put(), get()}
-			for i := range m {
-				delete(m[i].Spec.HTTPReq.Header, "Host")
-				calls[i].header.Del("Host")
-			}
-			_, served := kpRun(t, proven, m, calls)
-			if got := served[1].Spec.HTTPResp.Body; got != recordedAnswer {
-				t.Fatalf("a GET with no Host answered\n%s\nwant its recording", got)
-			}
-		})
-		for _, method := range []string{"POST", "PATCH"} {
-			// A POST or a PATCH to the record's URL after the PUT changes it
-			// in a way keploy does not follow, though its JSON body holds a
-			// value the GET's recorded answer holds, drifted with the PUT's.
-			t.Run("proven="+proven+"/a-"+method+"-between", func(t *testing.T) {
-				owner := func(by string) string { return `{"data":{"createdBy":"` + by + `"}}` }
-				m := kpMocks(recordedAnswer)
-				w := learnRecorded("mock-2", 1200*time.Millisecond, method, kpPath(kpRecKey), owner(kpRecBy), kpVault, `{"data":{"version":2}}`)
-				m = []*models.Mock{m[0], w, m[1]}
-				_, served := kpRun(t, proven, m, []*req{put(), live(method, kpPath(kpRecKey), owner(kpLiveBy), kpVault), get()})
-				if got := served[2].Spec.HTTPResp.Body; got != recordedAnswer {
-					t.Fatalf("a GET after a %s of the record answered\n%s\nwant its recording", method, got)
-				}
-			})
+	t.Run("put-answered-500", func(t *testing.T) {
+		m := kpMocks(recordedAnswer)
+		failed := kpStatus(learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpPath(kpRecKey), kpPut(kpRecKey, kpRecBy, kpRecNano), kpVault, `{"errors":["internal error"]}`), 500)
+		m = []*models.Mock{m[0], failed, m[1]}
+		_, served := kpRun(t, m, []*req{put(), put(), get()})
+		if got := served[2].Spec.HTTPResp.Body; got != recordedAnswer {
+			t.Fatalf("a GET after a PUT answered 500 answered\n%s\nwant its recording", got)
 		}
-		t.Run("proven="+proven+"/replaced", func(t *testing.T) {
-			const revoked = `{"data":{"_id":"` + kpRecKey + `","status":"revoked"}}`
-			answer := `{"data":{"data":{"_id":"` + kpRecKey + `","status":"revoked"},"metadata":{"owner":"` + kpRecBy + `","version":2}}}`
-			m := kpMocks(answer)
-			second := learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpPath(kpRecKey), revoked, kpVault, `{"data":{"version":2}}`)
-			m = []*models.Mock{m[0], second, m[1]}
-			_, served := kpRun(t, proven, m, []*req{put(), live("PUT", kpPath(kpRecKey), revoked, kpVault), get()})
-			if got := served[2].Spec.HTTPResp.Body; got != answer {
-				t.Fatalf("a GET after a second PUT answered\n%s\nwant its recording: the field only the first PUT stored is not read back", got)
+	})
+	t.Run("two-masked-urls", func(t *testing.T) {
+		_, served := kpRunNoise(t, []string{kpUUID}, kpMocks(recordedAnswer), []*req{
+			live("PUT", kpPath(keyA), kpPut(kpRecKey, kpLiveBy, kpLiveNano), kpVault),
+			live("GET", kpPath(keyB), "", kpVault),
+		})
+		if got := served[1].Spec.HTTPResp.Body; got != recordedAnswer {
+			t.Fatalf("a GET of another URL than the PUT's in this run answered\n%s\nwant its recording", got)
+		}
+	})
+	t.Run("no-host", func(t *testing.T) {
+		m := kpMocks(recordedAnswer)
+		calls := []*req{put(), get()}
+		for i := range m {
+			delete(m[i].Spec.HTTPReq.Header, "Host")
+			calls[i].header.Del("Host")
+		}
+		_, served := kpRun(t, m, calls)
+		if got := served[1].Spec.HTTPResp.Body; got != recordedAnswer {
+			t.Fatalf("a GET with no Host answered\n%s\nwant its recording", got)
+		}
+	})
+	for _, method := range []string{"POST", "PATCH"} {
+		// A POST or a PATCH to the record's URL after the PUT changes it
+		// in a way keploy does not follow, though its JSON body holds a
+		// value the GET's recorded answer holds, drifted with the PUT's.
+		t.Run("a-"+method+"-between", func(t *testing.T) {
+			owner := func(by string) string { return `{"data":{"createdBy":"` + by + `"}}` }
+			m := kpMocks(recordedAnswer)
+			w := learnRecorded("mock-2", 1200*time.Millisecond, method, kpPath(kpRecKey), owner(kpRecBy), kpVault, `{"data":{"version":2}}`)
+			m = []*models.Mock{m[0], w, m[1]}
+			_, served := kpRun(t, m, []*req{put(), live(method, kpPath(kpRecKey), owner(kpLiveBy), kpVault), get()})
+			if got := served[2].Spec.HTTPResp.Body; got != recordedAnswer {
+				t.Fatalf("a GET after a %s of the record answered\n%s\nwant its recording", method, got)
 			}
 		})
 	}
+	t.Run("replaced", func(t *testing.T) {
+		const revoked = `{"data":{"_id":"` + kpRecKey + `","status":"revoked"}}`
+		answer := `{"data":{"data":{"_id":"` + kpRecKey + `","status":"revoked"},"metadata":{"owner":"` + kpRecBy + `","version":2}}}`
+		m := kpMocks(answer)
+		second := learnRecorded("mock-2", 1200*time.Millisecond, "PUT", kpPath(kpRecKey), revoked, kpVault, `{"data":{"version":2}}`)
+		m = []*models.Mock{m[0], second, m[1]}
+		_, served := kpRun(t, m, []*req{put(), live("PUT", kpPath(kpRecKey), revoked, kpVault), get()})
+		if got := served[2].Spec.HTTPResp.Body; got != answer {
+			t.Fatalf("a GET after a second PUT answered\n%s\nwant its recording: the field only the first PUT stored is not read back", got)
+		}
+	})
 }
 
 // noPanic runs f, failing t where it panics: a guard against an index or a

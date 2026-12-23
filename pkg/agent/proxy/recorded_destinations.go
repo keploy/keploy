@@ -9,11 +9,10 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
-// What the proxy learns of a test set's recorded destinations is read from
-// the mocks it is staged with: the MySQL ports it routes to the MySQL parser
+// What the proxy learns of a test set's recorded destinations is read from the
+// mocks it is staged with: the MySQL ports it routes to the MySQL parser
 // (deriveMysqlPorts), whether a built-in default MySQL port held another
 // dependency, which a replay then serves on its client's bytes
 // (recordedNotMysql), and which destinations were recorded speaking HTTP/2 or
@@ -33,13 +32,12 @@ import (
 // recording, bounded by its distinct destinations.
 //
 // The ports a recording reached, which keploy mock's loopback rules read
-// (recordedPorts), are seeded the same way under the proven switch, where
-// keploy mock replay stages as keploy test does (keploy #4970): a local
-// dependency the recording reached only inside tests is a recorded port while
-// the app starts and while each test runs, whose own mocks reach the proxy
-// through the exact view, never staged. The store keeps the first mock of
-// each port (reachedPortKey) beside the destinations' (LoadDestinations).
-// Without the switch a set's ports are, as before, what its stagings stage.
+// (recordedPorts), are seeded the same way where keploy mock replay stages as
+// keploy test does (keploy #4970): a local dependency the recording reached
+// only inside tests is a recorded port while the app starts and while each
+// test runs, whose own mocks reach the proxy through the exact view, never
+// staged. The store keeps the first mock of each port (reachedPortKey) beside
+// the destinations' (LoadDestinations).
 
 // destinationKey identifies a recorded destination as the proxy's seeded
 // rules read it: a MySQL mock's address (destAddr) with the recorded
@@ -123,22 +121,15 @@ func http1DestinationKey(m *models.Mock) string {
 // switch, each port reached (reachedPortKey). Used to seed resident mock sets
 // alongside DiskMocks.LoadDestinations. Returns nil when none match.
 func SelectRecordedDestinations(lists ...[]*models.Mock) []*models.Mock {
-	proven := provenswitch.On()
 	firstByKey := map[string]*models.Mock{}
 	for _, list := range lists {
 		for _, m := range list {
 			if m == nil {
 				continue
 			}
-			keys := [2]string{destinationKey(m), ""}
-			n := 1
-			if proven {
-				keys[1] = reachedPortKey(m)
-				n = 2
-			}
+			keys := [2]string{destinationKey(m), reachedPortKey(m)}
 			reqTs := placeNano(m.Spec.ReqTimestampMock)
-			for i := 0; i < n; i++ {
-				k := keys[i]
+			for _, k := range keys {
 				if k == "" {
 					continue
 				}
@@ -335,7 +326,7 @@ func (p *Proxy) SeedRecordedDestinations(mocks []*models.Mock) {
 	// and, of another dependency reached at a built-in default MySQL port,
 	// its kind and the address it reached there (otherDependencyAddr), which
 	// tells a replay that port held something other than MySQL. Under the
-	// proven switch the store also keeps the first mock of each port reached
+	// exact serving the store also keeps the first mock of each port reached
 	// (reachedPortKey): one of no recorded destination (destinationKey "")
 	// feeds none of these rules, being no MySQL mock, at no default MySQL
 	// port, and of no HTTP/2 authority.
@@ -355,14 +346,8 @@ func (p *Proxy) SeedRecordedDestinations(mocks []*models.Mock) {
 	}
 	p.seededDests.Store(&seeded)
 	p.recordedH2.seed(mocks)
-	// The ports, of the mocks the store keeps of each (reachedPortKey), and
-	// none without the proven switch, where a set's ports are what its
-	// stagings stage.
-	if provenswitch.On() {
-		recorded.seed(mocks)
-	} else {
-		recorded.seed(nil)
-	}
+	recorded.seed(mocks)
+
 }
 
 // SeedRecordedHTTP1Destinations tells the proxy the stored set's recorded

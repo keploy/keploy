@@ -29,7 +29,6 @@ import (
 	"github.com/olekukonko/tablewriter/tw"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/textcut"
 	"go.uber.org/zap"
@@ -260,8 +259,8 @@ func (ni noiseIndex) lookup(keyLower string, idKeys bool) (regs []*regexp.Regexp
 			}
 			continue
 		}
-		if e.typeStrict && provenswitch.On() {
-			// Under the proven switch a learned entry names exactly the field
+		if e.typeStrict {
+			// a learned entry names exactly the field
 			// that drifted and its subtree (the learn step writes it so,
 			// package matcher/learn). As a substring it would also excuse a
 			// field whose name it happens to contain: "items[].id" in
@@ -1854,14 +1853,14 @@ func (d *DiffsPrinter) RenderAppender() error {
 	return nil
 }
 
-// SchemaError represents a single schema mismatch
+// SchemaError represents a single schema mismatch.
 type SchemaError struct {
 	Reason   string
 	Expected string
 	Actual   string
 }
 
-// SchemaDiffPrinter for printing schema mismatch errors
+// SchemaDiffPrinter for printing schema mismatch errors.
 type SchemaDiffPrinter struct {
 	out      io.Writer
 	testCase string
@@ -1911,16 +1910,12 @@ func (s *SchemaDiffPrinter) Render() error {
 	table.Header([]string{"Schema Check Failed", "Expected", "Actual"})
 
 	for _, e := range s.errors {
-		exp := e.Expected
-		act := e.Actual
-		reason := e.Reason
-
-		table.Append([]string{reason, exp, act})
+		_ = table.Append([]string{e.Reason, e.Expected, e.Actual})
 	}
 
-	fmt.Fprintf(s.out, "\nTestrun failed for testcase with id: %s\n", s.testCase)
-	table.Render()
-	fmt.Fprintln(s.out) // Add a newline after
+	_, _ = fmt.Fprintf(s.out, "\nTestrun failed for testcase with id: %s\n", s.testCase)
+	_ = table.Render()
+	_, _ = fmt.Fprintln(s.out)
 	return nil
 }
 
@@ -2436,80 +2431,6 @@ func SubstringKeyMatch(s string, mp map[string][]string) ([]string, bool) {
 // 	}
 // 	return []string{}, false
 // }
-
-func AddHTTPBodyToMap(body string, m map[string][]string) error {
-	// add body
-	if json.Valid([]byte(body)) {
-		var result interface{}
-
-		err := json.Unmarshal([]byte(body), &result)
-		if err != nil {
-			return err
-		}
-		j := Flatten(result)
-		for k, v := range j {
-			nk := "body"
-			if k != "" {
-				nk = nk + "." + k
-			}
-			m[nk] = v
-		}
-	} else {
-		// add it as raw text
-		m["body"] = []string{body}
-	}
-	return nil
-}
-
-// Flatten takes a map and returns a new one where nested maps are replaced
-// by dot-delimited keys.
-// examples of valid jsons - https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/parse#examples
-func Flatten(j interface{}) map[string][]string {
-	if j == nil {
-		return map[string][]string{"": {""}}
-	}
-	o := make(map[string][]string)
-	x := reflect.ValueOf(j)
-	switch x.Kind() {
-	case reflect.Map:
-		m, ok := j.(map[string]interface{})
-		if !ok {
-			return map[string][]string{}
-		}
-		for k, v := range m {
-			nm := Flatten(v)
-			for nk, nv := range nm {
-				fk := k
-				if nk != "" {
-					fk = fk + "." + nk
-				}
-				o[fk] = nv
-			}
-		}
-	case reflect.Bool:
-		o[""] = []string{strconv.FormatBool(x.Bool())}
-	case reflect.Float64:
-		o[""] = []string{strconv.FormatFloat(x.Float(), 'E', -1, 64)}
-	case reflect.String:
-		o[""] = []string{x.String()}
-	case reflect.Slice:
-		child, ok := j.([]interface{})
-		if !ok {
-			return map[string][]string{}
-		}
-		for _, av := range child {
-			nm := Flatten(av)
-			for nk, nv := range nm {
-				if ov, exists := o[nk]; exists {
-					o[nk] = append(ov, nv...)
-				} else {
-					o[nk] = nv
-				}
-			}
-		}
-	}
-	return o
-}
 
 func ArrayToMap(arr []string) map[string]bool {
 	res := map[string]bool{}

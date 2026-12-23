@@ -28,7 +28,6 @@ func TestTheStopKillsABusyProcessTheInterruptLeftThatIgnoresSigterm(t *testing.T
 	if !inOwnProcess(t) {
 		return
 	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	if adopting.Load() {
 		t.Fatal("this process adopts the application's daemons; the row is of one that does not")
 	}

@@ -1,7 +1,6 @@
 package http
 
 import (
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -44,42 +43,7 @@ func TestATestMintedIDIsNeverAnsweredAsTheCallsOwn(t *testing.T) {
 			recordedAs(t, h, "mock-get-book", 3, getOrder(recBook), jsonAnswer(200, `{"id":"`+recBook+`","item":"book"}`), nil),
 		}, updateUnFilteredReturn: true}
 	}
-	t.Run("off", func(t *testing.T) {
-		setProven(t, false)
-		h := newHTTP()
-		db := recordings(t, h)
-		for _, c := range []struct {
-			name, raw, mock string
-		}{
-			{"POST /orders for a pen", createOrder(newPen, "pen"), "mock-create-pen"},
-			{"POST /orders for a book", createOrder(newBook, "book"), "mock-create-book"},
-		} {
-			got := serveReported(t, h, db, c.raw)
-			if got.status != 201 {
-				t.Fatalf("%s got %d %q, want the closest POST recording served", c.name, got.status, got.body)
-			}
-			a := got.answers()
-			if len(a) != 1 || a[0].Answer != models.AnswerClosestBody || a[0].ClosestMock != c.mock || !slices.Equal(a[0].Differs, []string{"body.id"}) {
-				t.Fatalf("%s's answer reports are %+v, want one %q with %s at body.id", c.name, a, models.AnswerClosestBody, c.mock)
-			}
-			if a[0].CountsAgainstTest() || a[0].NextSteps == "" {
-				t.Errorf("%s's report counts against its test (%v) or has no next step (%q)", c.name, a[0].CountsAgainstTest(), a[0].NextSteps)
-			}
-		}
-		got := serveReported(t, h, db, getOrder(newBook))
-		if got.status != 200 || !strings.Contains(got.body, recBook) {
-			t.Fatalf("GET /orders/%s got %d %q, want the recorded order's answer served", newBook, got.status, got.body)
-		}
-		a := got.answers()
-		if len(a) != 1 || a[0].Answer != models.AnswerOtherID || a[0].ClosestMock != "mock-get-book" || !slices.Equal(a[0].Differs, []string{"url.path.1"}) {
-			t.Fatalf("GET /orders/%s's answer reports are %+v, want one %q with mock-get-book at url.path.1", newBook, a, models.AnswerOtherID)
-		}
-		if want := "GET /orders/" + newBook + " was answered with the recording of GET /orders/" + recBook; !strings.Contains(a[0].Diff, want) {
-			t.Errorf("the report says %q, want it to say %q", a[0].Diff, want)
-		}
-	})
 	t.Run("on", func(t *testing.T) {
-		setProven(t, true)
 		h := newHTTP()
 		db := recordings(t, h)
 		for _, raw := range []string{createOrder(newPen, "pen"), createOrder(newBook, "book"), getOrder(newBook)} {

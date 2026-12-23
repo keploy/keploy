@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -17,7 +16,6 @@ import (
 func TestSeeProcessTellsTheBuildEachProcess(t *testing.T) {
 	prev := OnProcess
 	t.Cleanup(func() { OnProcess = prev })
-	t.Setenv(provenswitch.Env, "1")
 
 	OnProcess = nil
 	seeProcess(Process{Pid: 7, KernelPid: 7})
@@ -38,12 +36,6 @@ func TestSeeProcessTellsTheBuildEachProcess(t *testing.T) {
 			t.Fatalf("OnProcess saw %+v, want %+v", seen, want)
 		}
 	}
-
-	t.Setenv(provenswitch.Env, "")
-	seeProcess(Process{Pid: 43, KernelPid: 43})
-	if len(seen) != len(want) {
-		t.Fatalf("with the switch off OnProcess saw %+v", seen)
-	}
 }
 
 // Under the proven switch, handleConnection tells OnProcess the process of
@@ -62,7 +54,6 @@ func TestHandleConnectionTellsTheBuildTheCaller(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			prev := OnProcess
 			t.Cleanup(func() { OnProcess = prev })
-			t.Setenv(provenswitch.Env, "1")
 			seen := make(chan Process, 1)
 			OnProcess = func(p Process) { seen <- p }
 

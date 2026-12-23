@@ -2,7 +2,7 @@ package models
 
 // ComposeAppStart is what keploy read of the application's container of a
 // docker compose stack as it started it again for a test-set, under the
-// proven switch (StartComposeApp): whether the application that runs now is
+// exact serving (StartComposeApp): whether the application that runs now is
 // a new one, whose capture losses start afresh, or the one before, which
 // carries what its processes lost into the test-set.
 type ComposeAppStart int

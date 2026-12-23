@@ -1353,10 +1353,10 @@ func (a *AgentClient) watchAgentAt(ctx context.Context, uri string) (errs <-chan
 		clk, release = stall.Process()
 	}
 	look, silence, every, lookAt, wait := bootLook, bootSilence, stillWaitingLooks, lookAtAgent, agentLookFirstWait
-	// Each look on a connection of its own, as keploy's own health check
-	// sends it (the default transport, with its proxy settings), and in a
-	// scheme the embedder registered on it (k8s-proxy's keploy-agent://)
-	// through the round tripper it registered (ownConnections).
+	// Each look on a connection of its own, as keploy's own health check sends it
+	// (the default transport, with its proxy settings), and in a scheme the
+	// embedder registered on it (k8s-proxy's keploy-agent://) through the round
+	// tripper it registered (ownConnections).
 	client := &http.Client{Transport: ownConnections(http.DefaultTransport)}
 	healthURL, shown := uri+"/health", pkg.ShownAgentURI(uri)
 	go func() {

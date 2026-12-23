@@ -19,7 +19,7 @@ var strictKeyIndexes struct {
 }
 
 // strictKeyIndexOf is the index that files each HTTP recording, under n's
-// url noise, as a call under the proven switch with no exact view reads it
+// url noise, as a call with no exact view reads it
 // (keyedStrictRead), and as buildStrictIndex files a staging generation:
 //   - one that declares variables under strictVarsKey: the variable pass
 //     reads every one of them;
@@ -97,33 +97,34 @@ func strictPrintKey(k string, sum uint64) string {
 	return "b" + k + string(b[:])
 }
 
-// keyedStrictRead answers a call under the proven switch with no exact view,
-// through the stores' key indexes (strictKeyIndexOf), as matchCascade's read
-// of the whole pool answers it, the recordings that declare variables
-// through the variable pass, then the rest through the strict pass:
-//   - the variable pass reads every recording that declares variables, the
-//     per-test ones, then the session ones, less what is spent, as
-//     splitVariableMocks orders them out of the read's pool, so it finds the
-//     hits it finds there and serves the one it serves there;
-//   - the strict pass reads, of each tier, the recordings strictSieve lets
-//     be the call: of the call's method and masked path, and of those, where
-//     the call's body has a print (livePrint), only the ones of that print
-//     and those whose body it compares otherwise (bodyBucket.of),
-//     and those of its method that learned a place of their URL. Each list
-//     is in the tier's order, and fits are compared on each recording alone,
-//     so the fits of one list are the read's fits of that tier in order;
-//     where two lists of a tier hold fits, they are put in the order of the
-//     tier's list of the call's method, which holds both (strictFitsInOrder).
+// KeyedStrictRead answers a call with no exact view, through the stores' key
+// indexes (strictKeyIndexOf), as matchCascade's read of the whole pool answers
+// it, the recordings that declare variables through the variable pass, then
+// the rest through the strict pass:
+//   - The variable pass reads every recording that declares variables, the
 //
-// Its one caller, matchCascade, calls it under the switch alone. served nil
-// and retry false is no answer here, and the call reads the whole pool: an
-// exact view or a stateful sequence view is in force, the store reads no
-// key, or any outcome but an answer (a miss, a recording with variables that
-// fits the call but whose variables do not hold, an answered stateful walk),
-// which the read decides and reports. So each call is answered, missed and
-// reported as the whole read does it.
-// retry is true when another connection took the recording first, or a
-// variable's bind met another's, as the read retries then.
+// Per-test ones, then the session ones, less what is spent, as
+// splitVariableMocks orders them out of the read's pool, so it finds the hits
+// it finds there and serves the one it serves there;
+//   - The strict pass reads, of each tier, the recordings strictSieve lets
+//
+// Be the call: of the call's method and masked path, and of those, where the
+// call's body has a print (livePrint), only the ones of that print and those
+// whose body it compares otherwise (bodyBucket.of), and those of its method
+// that learned a place of their URL. Each list is in the tier's order, and
+// fits are compared on each recording alone, so the fits of one list are the
+// read's fits of that tier in order; where two lists of a tier hold fits, they
+// are put in the order of the tier's list of the call's method, which holds
+// both (strictFitsInOrder).
+//
+// Its one caller, matchCascade, calls it alone. served nil and retry false is
+// no answer here, and the call reads the whole pool: an exact view or a
+// stateful sequence view is in force, the store reads no key, or any outcome
+// but an answer (a miss, a recording with variables that fits the call but
+// whose variables do not hold, an answered stateful walk), which the read
+// decides and reports. So each call is answered, missed and reported as the
+// whole read does it. retry is true when another connection took the recording
+// first, or a variable's bind met another's, as the read retries then.
 func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrations.MockMemDb, scope varScope, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (served *models.Mock, retry bool, err error) {
 	if integrations.ExactServing(mockDb) {
 		return nil, false, nil
@@ -248,6 +249,7 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 			fits = append(fits, ordered...)
 		}
 	}
+	fits = filterKeptForRepeats(mockDb, input.body, fits)
 	if len(fits) == 0 {
 		return nil, false, nil
 	}

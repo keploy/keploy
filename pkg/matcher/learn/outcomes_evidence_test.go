@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // Rows for the evidence at a place (Decide): which earlier places count,
@@ -263,7 +262,6 @@ func TestOutcomeAnInstantAnAnswerOutsideTheScopeGaveIsRefusedNamingTheEdit(t *te
 		return in
 	}
 	iClock(t, "an instant a recording of the set F gave as recorded holds", oWord(t, Decide(set(false)), rec, live))
-	t.Setenv(provenswitch.Env, "1")
 	oRefused(t, "an instant round F's view of a recording of the set holds", oWord(t, Decide(set(true)), rec, live), "another-scope", "mock-41")
 }
 

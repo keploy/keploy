@@ -14,7 +14,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -185,7 +184,7 @@ func HandshakeCause(err error) error {
 // comes to: its beginning (HandshakeBegin); its failure (HandshakeFailed,
 // with HandleTLSConnection's error); and, the handshake done, the client's
 // hang-up having sent nothing since (SilentHangUp, with the read's error:
-// under the proven switch, which reads the client a record at a time until
+// which reads the client a record at a time until
 // then). Every path that makes such a
 // handshake -- handleConnection, the opportunistic upgrade, the relay's, the
 // MySQL replayer's, a record upgrader's -- hands its context one, so what a
@@ -196,18 +195,17 @@ type ClientEvents interface {
 	SilentHangUp(err error)
 }
 
-// HangUpHolder is a connection keploy's proxy keeps (its accepted ones)
-// that a test's end waits on, by events, while a client's hang-up on a TLS
-// handshake keploy makes over it is not yet told: from the handshake's
-// beginning until its failure is told (ClientEvents.HandshakeFailed), or,
-// under the proven switch, until the client's first byte after it, or its
-// silent hang-up is told (SilentHangUp); without the switch, until the
-// handshake is done. While held, a socket that shows the client gone (its
-// end of the stream, or a reset, received and not yet told) holds work: a
-// handler that has not run since the client hung up -- on a loaded host, as
-// long as the scheduler makes it -- is waited for before the test's scope
-// ends, so the hang-up is told in the scope it happened in and charged to
-// that test, never dropped as one after it, nor counted in the next.
+// HangUpHolder is a connection keploy's proxy keeps (its accepted ones) that a
+// test's end waits on, by events, while a client's hang-up on a TLS handshake
+// keploy makes over it is not yet told: from the handshake's beginning until
+// its failure is told (ClientEvents.HandshakeFailed), or, until the client's
+// first byte after it, or its silent hang-up is told (SilentHangUp). While
+// held, a socket that shows the client gone (its end of the stream, or a
+// reset, received and not yet told) holds work: a handler that has not run
+// since the client hung up -- on a loaded host, as long as the scheduler makes
+// it -- is waited for before the test's scope ends, so the hang-up is told in
+// the scope it happened in and charged to that test, never dropped as one
+// after it, nor counted in the next.
 type HangUpHolder interface {
 	HoldHangUp() (release func())
 }
@@ -365,16 +363,15 @@ func HandleTLSConnection(ctx context.Context, logger *zap.Logger, conn net.Conn,
 		},
 	}
 
-	// Wrap the TCP conn with TLS. Under the proven switch, over a conn that
+	// Wrap the TCP conn with TLS. over a conn that
 	// hands crypto/tls a record at a time until the client's first byte
 	// after the handshake, so that whether it sent any is known
 	// (SilentSinceHandshake); without it, as before.
 	var records *recordConn
 	under := conn
-	if provenswitch.On() {
-		records = newRecordConn(conn)
-		under = records
-	}
+	records = newRecordConn(conn)
+	under = records
+
 	tlsConn := tls.Server(under, config)
 
 	// Perform the handshake

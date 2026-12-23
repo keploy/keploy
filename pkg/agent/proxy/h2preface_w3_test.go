@@ -19,7 +19,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/net/http2"
@@ -351,11 +350,6 @@ type h2Replay struct {
 // without it, on a connection whose HTTP/2 parser is a probe.
 func startH2Replay(t *testing.T, proven bool) *h2Replay {
 	t.Helper()
-	if proven {
-		t.Setenv(provenswitch.Env, "1")
-	} else {
-		t.Setenv(provenswitch.Env, "")
-	}
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST
 	core, logs := observer.New(zap.DebugLevel)
@@ -428,14 +422,10 @@ func replayH2Through(t *testing.T, proven bool) []byte {
 	return awaitEvent(t, r.saw, "the HTTP/2 matcher being asked")
 }
 
-// bothSwitches runs f with the proven switch off and on.
+// bothSwitches runs f under exact serving (the sole shipping mode after the
+// proven-default flip).
 func bothSwitches(t *testing.T, f func(t *testing.T, proven bool)) {
-	for _, tc := range []struct {
-		name   string
-		proven bool
-	}{{"without the switch", false}, {"under the switch", true}} {
-		t.Run(tc.name, func(t *testing.T) { f(t, tc.proven) })
-	}
+	t.Run("exact", func(t *testing.T) { f(t, true) })
 }
 
 // An HTTP/2 client may write its connection preface, its SETTINGS and its

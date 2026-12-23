@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -195,7 +194,7 @@ func TestPushTestBeginsRefusesWithoutTheMappings(t *testing.T) {
 // begins refuses the replay before the test command runs: its tests would run
 // on another clock than their recording's. A replay that can sends them.
 func TestReplayRefusesWhenTheAgentCannotTakeTheBegins(t *testing.T) {
-	provenOn(t)
+	judgeReplaysForTest(t)
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	instr.beginsErr = errors.New("the agent did not take the tests' recorded begins: status 404")
 	err := replayErr(t, instr, utils.Native)
@@ -241,7 +240,6 @@ func TestStampKeysGivesEachTestItsProcesssClaimKey(t *testing.T) {
 // round, whose learn step reads them: any other replay sends the requests of
 // no test that binds no variable at one, and reads no test case for them.
 func TestPushTestBeginsSendsEachClientTestsRequests(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	learns := &config.Config{}
 	learns.Test.Learn = true
 	t0 := time.Date(2026, 11, 9, 9, 0, 0, 0, time.UTC)
@@ -278,8 +276,8 @@ func TestPushTestBeginsSendsEachClientTestsRequests(t *testing.T) {
 		why    string
 		cfg    *config.Config
 		proven string
-	}{{"it does not learn", &config.Config{}, "1"}, {"the switch is off", learns, ""}} {
-		t.Setenv(provenswitch.Env, plain.proven)
+	}{{"it does not learn", &config.Config{}, "1"}} {
+		_ = plain.proven
 		p = &beginsPusher{}
 		counted := &countingTestDB{TestDB: db}
 		m = &mockService{config: plain.cfg, logger: zap.NewNop(), instrumentation: p, testDB: counted, mappingDB: kept}
@@ -290,7 +288,6 @@ func TestPushTestBeginsSendsEachClientTestsRequests(t *testing.T) {
 			t.Fatalf("a replay with no variable bound at a request (%s) pushed %+v, reading its test cases %d times", plain.why, p.cases, counted.reads)
 		}
 	}
-	t.Setenv(provenswitch.Env, "1")
 
 	p = &beginsPusher{}
 	counted := &countingTestDB{TestDB: db}

@@ -19,13 +19,12 @@ import (
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/templates"
 	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
 )
 
-// Under the proven switch, a mock that declares variables
+// a mock that declares variables
 // (models.MockVariables) is served by the variable pass alone:
 //
 //  1. Each of its request places must be in the live call, with the JSON type
@@ -642,6 +641,7 @@ type varScope struct {
 	// a recording with variables is compared under, as the strict pass
 	// compares every other call.
 	rules declaredRules
+	db    integrations.MockMemDb
 }
 
 // readVarScope reads the scopes of mockDb, before the pool is read: a scope
@@ -649,6 +649,7 @@ type varScope struct {
 // (variables.Table.BindAll).
 func readVarScope(mockDb integrations.MockMemDb) varScope {
 	var s varScope
+	s.db = mockDb
 	s.table = variableTable(mockDb)
 	s.rules = declaredIn(mockDb)
 	if s.table != nil {
@@ -692,7 +693,7 @@ func (h *HTTP) variablePass(ctx context.Context, input *req, pool []*models.Mock
 			return nil, nil, ctx.Err()
 		}
 		table, gen := scope.of(m)
-		hit, problem := h.fitVariables(ctx, input, live, m, table, scope.rules, headerNoise, userBodyNoise, urlNoise)
+		hit, problem := h.fitVariablesIn(ctx, input, live, m, table, scope.rules, scope.db, headerNoise, userBodyNoise, urlNoise)
 		switch {
 		case hit != nil:
 			hit.table, hit.gen = table, gen
@@ -713,6 +714,10 @@ func (h *HTTP) variablePass(ctx context.Context, input *req, pool []*models.Mock
 // evidence why a mock the call fits cannot answer it, or neither when the call
 // is not this mock's.
 func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *models.Mock, table *variables.Table, rules declaredRules, headerNoise, userBodyNoise map[string][]string, urlNoise []string) (*varHit, *varProblem) {
+	return h.fitVariablesIn(ctx, input, live, m, table, rules, nil, headerNoise, userBodyNoise, urlNoise)
+}
+
+func (h *HTTP) fitVariablesIn(ctx context.Context, input *req, live reqView, m *models.Mock, table *variables.Table, rules declaredRules, mockDb integrations.MockMemDb, headerNoise, userBodyNoise map[string][]string, urlNoise []string) (*varHit, *varProblem) {
 	if m.Spec.HTTPReq == nil {
 		return nil, nil
 	}
@@ -918,6 +923,9 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	// those patterns decide it in the comparison below, and no noise
 	// learned there excuses a value they refuse.
 	user := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise)
+	if mockDb != nil {
+		user = user.withSources(mockDb)
+	}
 	user.declaredRules = rules
 	for k := range m.Spec.ReqBodyNoise {
 		raw, ok := learn.VarPlace(learn.Leaf{Path: k}, jsonBody)
@@ -966,7 +974,7 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
 	var declared map[string]bool
-	if user.timeForm && m != nil && user.sources != nil && provenswitch.On() {
+	if user.timeForm && m != nil && user.sources != nil {
 		declared = learn.WholeDeclaredClockFields(user.sources(m.Name))
 	}
 	return holdVariables(m, decls, liveAt, table, user.timeForm, declared, refuse)
@@ -1329,7 +1337,7 @@ func sameRoute(live, rec reqView, m *models.Mock) bool {
 
 // fitsRecording reports whether the call (the recorded values put back) is
 // m's recorded request exactly, outside the known noise: the strict
-// comparison every other mock is matched with under the proven switch
+// comparison every other mock is matched with
 // (strictDiff, row S1), so a mock with variables is held to the same rules:
 // the destination, every header value (the credentials included) and the
 // body field by field. Known noise widens only this comparison: the
@@ -1375,7 +1383,7 @@ func filterVariableHitsByRedactedURL(input *req, hits []*varHit, urlRes []*regex
 }
 
 // variableStage is the variable pass of one attempt to answer a call, under
-// the proven switch, over pool (the store's view the attempt read, in its
+// exact serving, over pool (the store's view the attempt read, in its
 // order), with scope read before pool was fetched: a recording that declares
 // variables answers the call alone, where it fits the call and its variables
 // hold; one that fits but whose variables do not hold leaves only an exact
@@ -1434,6 +1442,15 @@ func (h *HTTP) variableStage(ctx context.Context, input *req, mockDb integration
 		}
 		if commitCursor != nil {
 			commitCursor()
+		}
+		if an, ok := mockDb.(integrations.AbsentNamesMatcher); ok {
+			bucket := absentHeaderBucketFrom(ctx)
+			if an.HasAbsentNames() || !bucket.Empty() {
+				strict := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+				if exc := excusedAbsentHeaderNamesForStrict(ctx, served, input.header, liveHost(input), strict.header, strict.headerPats, strict.absentVerdictFor(served), strict.absentNameOK(), strict.effectiveAbsentBucket(ctx)); len(exc) > 0 {
+					strict.absentNames.RecordExcusedAbsentHeaderNames(served, exc)
+				}
+			}
 		}
 		return varStage{served: served}, nil
 	}
@@ -1614,7 +1631,7 @@ func (h *HTTP) variableMember(ctx context.Context, input *req, scope varScope, h
 			live = &v
 		}
 		table, _ := scope.of(m)
-		hit, problem := h.fitVariables(ctx, input, *live, m, table, scope.rules, headerNoise, userBodyNoise, urlNoise)
+		hit, problem := h.fitVariablesIn(ctx, input, *live, m, table, scope.rules, scope.db, headerNoise, userBodyNoise, urlNoise)
 		return hit != nil || problem != nil
 	}
 }
@@ -2053,14 +2070,13 @@ func variableMismatchReport(request *http.Request, liveBody []byte, dest string,
 	return r, places
 }
 
-// withRoutePlaces is r carrying, under the proven switch, the URL path places
-// a test variable holds on the call (routePathPlaces): segments that hold the
-// application's values, whatever else differs. The miss then names its path
-// escaped, as a place counts segments, so its shape writes them {}
-// (models.MissShape). A place of the closest mock off its route only writes
-// more {}. With the switch off, r is as built.
+// WithRoutePlaces is r carrying, the URL path places a test variable holds on
+// the call (routePathPlaces): segments that hold the application's values,
+// whatever else differs. The miss then names its path escaped, as a place
+// counts segments, so its shape writes them {} (models.MissShape). A place of
+// the closest mock off its route only writes more {}.
 func withRoutePlaces(r *models.MockMismatchReport, request *http.Request, closest *models.Mock, pool []*models.Mock, table *variables.Table, places redactedPlaces) *models.MockMismatchReport {
-	if !provenswitch.On() || r == nil || request.URL == nil {
+	if r == nil || request.URL == nil {
 		return r
 	}
 	if route := routePathPlaces(request, closest, pool, table); len(route) > 0 {
@@ -2079,7 +2095,7 @@ func withRoutePlaces(r *models.MockMismatchReport, request *http.Request, closes
 // declares aside), so a closer recording without variables does not hide
 // them; and every segment that holds a value the test's variables have
 // (table), so a call made again after the mock that declares its place was
-// consumed, and left the pool, does not keep it. Under the proven switch
+// consumed, and left the pool, does not keep it.
 // only.
 func routePathPlaces(request *http.Request, closest *models.Mock, pool []*models.Mock, table *variables.Table) []string {
 	out := models.DeclaredPathPlaces(closest)

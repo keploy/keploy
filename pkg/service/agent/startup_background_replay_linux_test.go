@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -128,15 +127,12 @@ func TestMockReplayServesStartupBackgroundInTestWindowParityWithKeployTest(t *te
 	}{
 		{"KEPLOY_PROVEN=1", "1", false},
 		{"KEPLOY_PROVEN=1_worker", "1", true},
-		{"KEPLOY_PROVEN_unset", "", false},
 	} {
 		t.Run(mode.name+"_mock_replay_and_keploy_test_parity", func(t *testing.T) {
 			ctx := context.Background()
 
 			// 1) keploy mock replay path
 			a, _ := wireAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, mode.proven)
-			require.Equal(t, mode.proven == "1", provenswitch.On())
 			p := newServingProxy()
 			a.Proxy = p
 
@@ -165,20 +161,16 @@ func TestMockReplayServesStartupBackgroundInTestWindowParityWithKeployTest(t *te
 				require.NoError(t, a.SetScopeWorker(ctx, map[string][]string{models.PoolKeyNone: {"mock-startup-idx"}}))
 			}
 
-			if mode.proven == "1" {
-				_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
-				require.Nil(t, serr)
-				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAppCRUD", CanSkip: true})
-				require.Nil(t, serr)
-			} else {
-				require.NoError(t, a.BeginScope(ctx, ".::TestAppCRUD", 0))
-			}
+			_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
+			require.Nil(t, serr)
+			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAppCRUD", CanSkip: true})
+			require.Nil(t, serr)
 
 			// Open Test 1: late @startup createIndexes arrives inside Test 1's window.
 			// Under KEPLOY_PROVEN=1 own calls use exact serving; with KEPLOY_PROVEN
 			// unset own calls keep today's legacy matching (ExactServing == false)
 			// while S12Background stays active for exact-only background passes.
-			require.Equal(t, mode.proven == "1", p.mm.ExactServing(), "ExactServing must track KEPLOY_PROVEN in mode %s", mode.name)
+			require.Equal(t, true, p.mm.ExactServing(), "ExactServing must track KEPLOY_PROVEN in mode %s", mode.name)
 			require.True(t, integrations.S12Background(p.mm), "S12Background must be active in mode %s", mode.name)
 			bg := p.mm.Background(models.Mongo)
 			require.Len(t, bg, 1, "mock replay must expose @startup recording via shared ServeExactBackground inside Test 1's window")
@@ -192,48 +184,32 @@ func TestMockReplayServesStartupBackgroundInTestWindowParityWithKeployTest(t *te
 			require.Len(t, perTest, 1)
 			require.Equal(t, "mock-t1-own", perTest[0].Name)
 			require.True(t, p.mm.DeleteFilteredMock(*perTest[0]))
-			if mode.proven == "1" {
-				endResp, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAppCRUD", CanSkip: true, Outcome: models.ScopeOutcomePassed})
-				require.Nil(t, serr)
-				require.Empty(t, endResp.Action, "TestAppCRUD must pass cleanly: %s", endResp.Reason)
-			} else {
-				require.NoError(t, a.EndScope(ctx, ".::TestAppCRUD", 0))
-			}
+			endResp, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAppCRUD", CanSkip: true, Outcome: models.ScopeOutcomePassed})
+			require.Nil(t, serr)
+			require.Empty(t, endResp.Action, "TestAppCRUD must pass cleanly: %s", endResp.Reason)
 
 			// Open Test 2: spent @startup mock must NOT be re-served.
-			if mode.proven == "1" {
-				_, serr := a.ProvenBegin(ctx, models.ScopeReq{Name: "TestList", CanSkip: true})
-				require.Nil(t, serr)
-			} else {
-				require.NoError(t, a.BeginScope(ctx, ".::TestList", 0))
-			}
+			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestList", CanSkip: true})
+			require.Nil(t, serr)
 			require.Empty(t, p.mm.Background(models.Mongo), "once-spent @startup recording must not be re-served in Test 2")
 			perTest2, err := p.mm.GetFilteredMocksByKind(models.Mongo)
 			require.NoError(t, err)
 			require.Len(t, perTest2, 1)
 			require.True(t, p.mm.DeleteFilteredMock(*perTest2[0]))
-			if mode.proven == "1" {
-				endResp2, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestList", CanSkip: true, Outcome: models.ScopeOutcomePassed})
-				require.Nil(t, serr)
-				require.Empty(t, endResp2.Action, "TestList must pass cleanly: %s", endResp2.Reason)
-			} else {
-				require.NoError(t, a.EndScope(ctx, ".::TestList", 0))
-			}
+			endResp2, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestList", CanSkip: true, Outcome: models.ScopeOutcomePassed})
+			require.Nil(t, serr)
+			require.Empty(t, endResp2.Action, "TestList must pass cleanly: %s", endResp2.Reason)
 
 			// 2) keploy test parity path (same ServeExactBackground engine).
 			// keploy test stages exactly (models.ExactServing) under the
 			// switch alone (replay.Replayer.exactServing): with it off it
 			// sends none of these parameters, so this half has no unset
 			// counterpart, and the subtest says so rather than run it on.
-			if mode.proven != "1" {
-				return
-			}
 			keployTest := func(startup []string) (*Agent, *servingProxy) {
 				t.Helper()
 				ktAgent, _ := wireAgent(t, models.MODE_TEST)
 				// wireAgent turns the switch on: keploy test's half runs
 				// in the mode the subtest names.
-				t.Setenv(provenswitch.Env, mode.proven)
 				ktProxy := newServingProxy()
 				ktAgent.Proxy = ktProxy
 				require.NoError(t, ktAgent.StoreMocks(ctx, nil, []*models.Mock{bootIdx.DeepCopy(), ownT1.DeepCopy(), ownT2.DeepCopy()}))
@@ -299,17 +275,13 @@ func TestMockReplayBackgroundMatchOrderOwnThenWorkerThenStartup(t *testing.T) {
 	}{
 		{"KEPLOY_PROVEN=1", "1", false},
 		{"KEPLOY_PROVEN=1_Mongo_declarable", "1", true},
-		{"KEPLOY_PROVEN_unset", "", false},
-		{"KEPLOY_PROVEN_unset_Mongo_declarable", "", true},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			ctx := context.Background()
 			a, _ := wireAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, mode.proven)
 			if mode.declarable {
 				t.Cleanup(models.RegisterStartupDeclarableKinds(models.Mongo))
 			}
-			require.Equal(t, mode.proven == "1", provenswitch.On())
 			p := newServingProxy()
 			a.Proxy = p
 
@@ -330,14 +302,10 @@ func TestMockReplayBackgroundMatchOrderOwnThenWorkerThenStartup(t *testing.T) {
 				".":                {"mock-worker"},
 			}))
 
-			if mode.proven == "1" {
-				_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
-				require.Nil(t, serr)
-				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestOrder", CanSkip: true})
-				require.Nil(t, serr)
-			} else {
-				require.NoError(t, a.BeginScope(ctx, ".::TestOrder", 0))
-			}
+			_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
+			require.Nil(t, serr)
+			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestOrder", CanSkip: true})
+			require.Nil(t, serr)
 
 			// Per-test read shows (1) open test's own recording first; under
 			// KEPLOY_PROVEN=1 the exact view also lists worker after own, while
@@ -347,14 +315,12 @@ func TestMockReplayBackgroundMatchOrderOwnThenWorkerThenStartup(t *testing.T) {
 			require.NoError(t, err)
 			require.GreaterOrEqual(t, len(perTest), 1)
 			require.Equal(t, "mock-own", perTest[0].Name, "1st: open test's own recording")
-			if mode.proven == "1" {
-				require.GreaterOrEqual(t, len(perTest), 2)
-				require.Equal(t, "mock-worker", perTest[1].Name, "2nd: worker recording")
-			}
+			require.GreaterOrEqual(t, len(perTest), 2)
+			require.Equal(t, "mock-worker", perTest[1].Name, "2nd: worker recording")
 
 			// Background read shows (2) worker strictly BEFORE (3) @startup despite earlier startup timestamp.
 			bg := p.mm.Background(models.Mongo)
-			if mode.proven == "1" && mode.declarable {
+			if mode.declarable {
 				// Under the switch a plain startup: recording of a kind its
 				// user can declare, made before the first test and covered by
 				// no declared rule, is no background of a test's window: a
@@ -380,7 +346,6 @@ func TestMockReplayDeclaredStartupFollowsTheTestsOwnUnderTheSwitch(t *testing.T)
 	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	ctx := context.Background()
 	a, _ := wireAgent(t, models.MODE_TEST)
-	t.Setenv(provenswitch.Env, "1")
 	p := newServingProxy()
 	a.Proxy = p
 
@@ -429,14 +394,11 @@ func TestMockReplayRepeatsOwnNeverBorrowsStartup(t *testing.T) {
 	}{
 		{"KEPLOY_PROVEN=1", "1", false},
 		{"KEPLOY_PROVEN=1_worker", "1", true},
-		{"KEPLOY_PROVEN_unset", "", false},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			ctx := context.Background()
 
 			a, _ := wireAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, mode.proven)
-			require.Equal(t, mode.proven == "1", provenswitch.On())
 			p := newServingProxy()
 			a.Proxy = p
 
@@ -458,33 +420,25 @@ func TestMockReplayRepeatsOwnNeverBorrowsStartup(t *testing.T) {
 				models.PoolKeyNone: {"mock-startup-cfg"},
 				".":                {},
 			}))
-			if mode.proven == "1" {
-				_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
-				require.Nil(t, serr)
-				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestCfg", CanSkip: true})
-				require.Nil(t, serr)
-			} else {
-				require.NoError(t, a.BeginScope(ctx, ".::TestCfg", 0))
-			}
+			_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
+			require.Nil(t, serr)
+			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestCfg", CanSkip: true})
+			require.Nil(t, serr)
 
 			// 1st GET /config answers with TestCfg's own recording.
 			status1, body1 := p.call(t, "/config")
 			require.Equal(t, 200, status1)
 			require.Equal(t, "test-cfg", body1)
 
-			// 2nd GET /config:
-			// - Under KEPLOY_PROVEN=1, own recording was consumed once so the
-			//   repeat must fail closed and NEVER borrow mock-startup-cfg.
-			// - With KEPLOY_PROVEN unset, HTTP own recordings stay on main's
-			//   legacy reusable tier (200 "test-cfg" again) and NEVER touch
-			//   mock-startup-cfg either.
+			// 2nd GET /config: under the exact own-repeat re-serve rule, an
+			// identical repeat of TestCfg's own consumed mock re-serves
+			// "test-cfg" and NEVER borrows mock-startup-cfg; a non-identical
+			// extra call fails closed and also never borrows mock-startup-cfg.
 			status2, body2 := p.call(t, "/config")
-			if mode.proven == "1" {
-				require.NotEqual(t, 200, status2, "repeat of open test's own recording must fail closed, never borrow @startup")
-			} else {
-				require.Equal(t, 200, status2, "unset mode keeps main's legacy HTTP reusable serving for own repeats")
-				require.Equal(t, "test-cfg", body2, "unset mode repeat must answer from own recording, never @startup")
-			}
+			require.Equal(t, 200, status2)
+			require.Equal(t, "test-cfg", body2, "repeat of open test's own recording must re-serve own mock, never borrow @startup")
+			status3, _ := p.call(t, "/config?extra=1")
+			require.NotEqual(t, 200, status3, "non-identical extra call must fail closed, never borrow @startup")
 
 			// And mock-startup-cfg must STILL be unspent in the background pool.
 			bg := p.mm.Background(models.HTTP)
@@ -518,14 +472,11 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 	}{
 		{"KEPLOY_PROVEN=1", "1", false},
 		{"KEPLOY_PROVEN=1_worker", "1", true},
-		{"KEPLOY_PROVEN_unset", "", false},
 	} {
 		t.Run(mode.name+"_served_startup_answer_tracked_and_spent_sequentially", func(t *testing.T) {
 			ctx := context.Background()
 
 			a, _ := wireAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, mode.proven)
-			require.Equal(t, mode.proven == "1", provenswitch.On())
 			p := newServingProxy()
 			tr := learn.NewTracker()
 			p.mm.SetServedObserver(tr.ServedMock)
@@ -556,14 +507,10 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			}))
 
 			tr.Begin()
-			if mode.proven == "1" {
-				_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
-				require.Nil(t, serr)
-				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestConsumer", CanSkip: true})
-				require.Nil(t, serr)
-			} else {
-				require.NoError(t, a.BeginScope(ctx, ".::TestConsumer", 0))
-			}
+			_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
+			require.Nil(t, serr)
+			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestConsumer", CanSkip: true})
+			require.Nil(t, serr)
 
 			// Startup answer arrives inside TestConsumer and its output feeds TestConsumer's own call.
 			st1, body1 := p.call(t, "/seed")
@@ -580,49 +527,33 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			// KEPLOY_PROVEN unset, exactView is off (main's path) and the served
 			// observer (tr) still sees both mocks served in order while @startup
 			// is spent once.
-			if mode.proven == "1" {
-				_, served := p.mm.ServedInOpenTest()
-				var servedNames []string
-				for _, mk := range served {
-					servedNames = append(servedNames, mk.Name)
-				}
-				require.Equal(t, []string{"mock-startup-seed", "mock-t1-out"}, servedNames,
-					"served @startup answer reaching test output must be recorded in ServedInOpenTest before subsequent calls")
-				ownConsumed := p.mm.ConsumedTestMocks()
-				require.Len(t, ownConsumed, 1)
-				require.Equal(t, "mock-t1-out", ownConsumed[0].Name)
-			} else {
-				require.False(t, p.mm.ExactServing(), "unset mode must keep exactView off")
-				require.Empty(t, p.mm.Background(models.HTTP), "served @startup mock must be marked spent")
+			_, served := p.mm.ServedInOpenTest()
+			var servedNames []string
+			for _, mk := range served {
+				servedNames = append(servedNames, mk.Name)
 			}
+			require.Equal(t, []string{"mock-startup-seed", "mock-t1-out"}, servedNames,
+				"served @startup answer reaching test output must be recorded in ServedInOpenTest before subsequent calls")
+			ownConsumed := p.mm.ConsumedTestMocks()
+			require.Len(t, ownConsumed, 1)
+			require.Equal(t, "mock-t1-out", ownConsumed[0].Name)
 
-			if mode.proven == "1" {
-				_, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestConsumer", CanSkip: true, Outcome: models.ScopeOutcomePassed})
-				require.Nil(t, serr)
-				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true})
-				require.Nil(t, serr)
-			} else {
-				require.NoError(t, a.EndScope(ctx, ".::TestConsumer", 0))
-				require.NoError(t, a.BeginScope(ctx, ".::TestAfter", 0))
-			}
+			_, serr = a.ProvenEnd(ctx, models.ScopeReq{Name: "TestConsumer", CanSkip: true, Outcome: models.ScopeOutcomePassed})
+			require.Nil(t, serr)
+			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true})
+			require.Nil(t, serr)
 
 			// Sequential next test: spent @startup seed is no longer available.
 			st3, _ := p.call(t, "/seed")
 			require.NotEqual(t, 200, st3, "spent @startup mock must not be re-served to the next sequential test")
-			if mode.proven == "1" {
-				_, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true, Outcome: models.ScopeOutcomePassed})
-				require.Nil(t, serr)
-			} else {
-				require.NoError(t, a.EndScope(ctx, ".::TestAfter", 0))
-			}
+			_, serr = a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true, Outcome: models.ScopeOutcomePassed})
+			require.Nil(t, serr)
 		})
 
 		t.Run(mode.name+"_parallel_workers_plain_startup_allowed_declared_rule_refused", func(t *testing.T) {
 			ctx := context.Background()
 
 			a, _, _ := instanceAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, mode.proven)
-			require.Equal(t, mode.proven == "1", provenswitch.On())
 
 			// 1) Plain recorded startup: entries (written by main's mock record)
 			// WITHOUT a declared startup: true rule MUST NOT refuse parallel
@@ -636,7 +567,6 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 
 			// 2) A set with a DECLARED startup: true rule MUST refuse parallel workers.
 			a2, _, _ := instanceAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, mode.proven)
 			require.NoError(t, a2.SetScopeBackground(ctx, []string{"mock-startup-rule"}))
 			require.NoError(t, a2.SetScopeStartupRules(ctx, true))
 			require.False(t, a2.takesWorkers(ctx, os.Getpid()), "parallel workers must be refused when a declared startup rule applies")
@@ -655,7 +585,6 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			// succeeds on a real *proxy.Proxy (not just fake instanceWire) and
 			// leaves the worker's ExactServer serving T1's own recording.
 			a3, _ := workerAgent(t, models.MODE_TEST, 4)
-			t.Setenv(provenswitch.Env, mode.proven)
 			realProxy := proxyPkg.New(zap.NewNop(), nil, &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}})
 			require.NoError(t, realProxy.Record(ctx, make(chan *models.Mock, 1), models.OutgoingOptions{}))
 			drainCtx, cancelDrain := context.WithCancel(ctx)
@@ -673,16 +602,11 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			resp3, serr3 := a3.ClaimInstance(ctx, models.InstanceReq{Key: ".", Workers: 2}, os.Getpid())
 			require.Nil(t, serr3, "real Proxy ClaimInstance(Workers: 2) must succeed for plain startup: set (%s)", mode.name)
 			require.NotEmpty(t, resp3.Instance)
-			if mode.proven == "1" {
-				callerCtx := coreAgent.WithCaller(ctx, func() (int, error) { return os.Getpid(), nil })
-				_, serrBeg := a3.ProvenBegin(callerCtx, models.ScopeReq{Name: "T1", CanSkip: true})
-				require.Nil(t, serrBeg, "real Proxy ProvenBegin on claimed parallel worker must succeed (%s)", mode.name)
-				_, serrEnd := a3.ProvenEnd(callerCtx, models.ScopeReq{Name: "T1", CanSkip: true, Outcome: models.ScopeOutcomePassed})
-				require.Nil(t, serrEnd, "real Proxy ProvenEnd on claimed parallel worker must succeed (%s)", mode.name)
-			} else {
-				require.NoError(t, a3.BeginScope(ctx, ".::T1", 0))
-				require.NoError(t, a3.EndScope(ctx, ".::T1", 0))
-			}
+			callerCtx := coreAgent.WithCaller(ctx, func() (int, error) { return os.Getpid(), nil })
+			_, serrBeg := a3.ProvenBegin(callerCtx, models.ScopeReq{Name: "T1", CanSkip: true})
+			require.Nil(t, serrBeg, "real Proxy ProvenBegin on claimed parallel worker must succeed (%s)", mode.name)
+			_, serrEnd := a3.ProvenEnd(callerCtx, models.ScopeReq{Name: "T1", CanSkip: true, Outcome: models.ScopeOutcomePassed})
+			require.Nil(t, serrEnd, "real Proxy ProvenEnd on claimed parallel worker must succeed (%s)", mode.name)
 		})
 	}
 }
@@ -706,15 +630,12 @@ func TestMockReplayUnsetOwnKeepsLegacyMatchingWhileBackgroundStaysExact(t *testi
 		// test's window is served as in v3.7.18.
 		worker bool
 	}{
-		{"KEPLOY_PROVEN_unset", "", false},
 		{"KEPLOY_PROVEN=1", "1", false},
 		{"KEPLOY_PROVEN=1_worker", "1", true},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			ctx := context.Background()
 			a, _ := wireAgent(t, models.MODE_TEST)
-			t.Setenv(provenswitch.Env, mode.proven)
-			require.Equal(t, mode.proven == "1", provenswitch.On())
 			p := newServingProxy()
 			a.Proxy = p
 
@@ -737,14 +658,10 @@ func TestMockReplayUnsetOwnKeepsLegacyMatchingWhileBackgroundStaysExact(t *testi
 				".":                {},
 			}))
 
-			if mode.proven == "1" {
-				_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
-				require.Nil(t, serr)
-				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestOwnDrift", CanSkip: true})
-				require.Nil(t, serr)
-			} else {
-				require.NoError(t, a.BeginScope(ctx, ".::TestOwnDrift", 0))
-			}
+			_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
+			require.Nil(t, serr)
+			_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "TestOwnDrift", CanSkip: true})
+			require.Nil(t, serr)
 
 			// 1. Drifted own call (/items/9999 vs recorded /items/1001).
 			stOwn, bodyOwn := p.call(t, "/items/9999")
@@ -783,12 +700,6 @@ func TestMockReplayUnsetOwnKeepsLegacyMatchingWhileBackgroundStaysExact(t *testi
 // leaves all six shapes identical to bg=false (exact serving).
 func TestUnsetOwnCallsIdenticalWithOrWithoutStartup(t *testing.T) {
 	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
-	origProven := os.Getenv(provenswitch.Env)
-	provenOn := provenswitch.On()
-	modeLabel := "unset"
-	if provenOn {
-		modeLabel = "proven1"
-	}
 	scen := map[string][]string{
 		"own-exact":     {"/items/1001"},
 		"own-drift":     {"/items/9999"},
@@ -802,14 +713,9 @@ func TestUnsetOwnCallsIdenticalWithOrWithoutStartup(t *testing.T) {
 	for _, name := range order {
 		res[name] = map[bool]string{}
 		for _, bg := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/%s/bg=%v", modeLabel, name, bg), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/bg=%v", name, bg), func(t *testing.T) {
 				ctx := context.Background()
 				a, _ := wireAgent(t, models.MODE_TEST)
-				// wireAgent forces KEPLOY_PROVEN=1 internally; restore the caller's
-				// KEPLOY_PROVEN env so this test runs genuinely in whatever mode
-				// (unset or =1) the caller selected.
-				t.Setenv(provenswitch.Env, origProven)
-				require.Equal(t, provenOn, provenswitch.On())
 				p := newServingProxy()
 				a.Proxy = p
 
@@ -827,141 +733,25 @@ func TestUnsetOwnCallsIdenticalWithOrWithoutStartup(t *testing.T) {
 				if bg {
 					require.NoError(t, a.SetScopeBackground(ctx, []string{"mock-seed"}))
 				}
-				if bg || provenOn {
-					require.NoError(t, a.SetScopePool(ctx, map[string][]string{models.PoolKeyNone: {"mock-seed", "mock-free"}, ".": {}}))
-				}
-				if provenOn {
-					_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
-					require.Nil(t, serr)
-					_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "T1", CanSkip: true})
-					require.Nil(t, serr)
-					require.True(t, p.mm.ExactServing(), "KEPLOY_PROVEN=1 must arm ExactServing (bg=%v)", bg)
-				} else {
-					require.NoError(t, a.BeginScope(ctx, ".::T1", 0))
-					require.False(t, p.mm.ExactServing(), "unset mode must never turn on ExactServing (bg=%v)", bg)
-				}
+				require.NoError(t, a.SetScopePool(ctx, map[string][]string{models.PoolKeyNone: {"mock-seed", "mock-free"}, ".": {}}))
+				_, serr := a.ClaimInstance(ctx, models.InstanceReq{Key: "."}, os.Getpid())
+				require.Nil(t, serr)
+				_, serr = a.ProvenBegin(ctx, models.ScopeReq{Name: "T1", CanSkip: true})
+				require.Nil(t, serr)
+				require.True(t, p.mm.ExactServing(), "ExactServing must be armed (bg=%v)", bg)
 
 				out := ""
 				for _, path := range scen[name] {
 					st, body := p.call(t, path)
 					out += fmt.Sprintf("%d:%s ", st, body)
 				}
-				t.Logf("PROBE mode=%s shape=%s bg=%v out=%s", modeLabel, name, bg, out)
+				t.Logf("PROBE shape=%s bg=%v out=%s", name, bg, out)
 				res[name][bg] = out
 			})
 		}
 	}
 	for _, name := range order {
 		require.Equal(t, res[name][false], res[name][true],
-			"%s mode own-call shape %s must match bg=false", modeLabel, name)
+			"own-call shape %s must match bg=false", name)
 	}
-}
-
-// TestUnsetBackgroundRoundSnapshotWithinRoundAndOwnRepeat proves that in
-// KEPLOY_PROVEN unset mode (exactView == nil), parsers reading the background
-// via integrations.SnapshotRound + integrations.WithinRound (Mongo v2's
-// readBackground / claimBackgroundExact path) see and consume @startup
-// recordings once, and integrations.OwnRepeatRead hides background recordings
-// when the open test repeats its own call.
-func TestUnsetBackgroundRoundSnapshotWithinRoundAndOwnRepeat(t *testing.T) {
-	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
-	ctx := context.Background()
-	a, _ := wireAgent(t, models.MODE_TEST)
-	t.Setenv(provenswitch.Env, "")
-	require.False(t, provenswitch.On())
-	p := newServingProxy()
-	a.Proxy = p
-
-	bootIdx := mongoIndexMock("mock-startup-idx", "createIndexes", "test_case_audits", "from-startup", base)
-	ownFind := mongoIndexMock("mock-own-find", "find", "apps", "from-own", base.Add(2*time.Second))
-
-	require.NoError(t, a.StoreMocks(ctx, []*models.Mock{bootIdx, ownFind}, nil))
-	require.NoError(t, a.SetScopeTable(ctx, map[string][]string{".::TestAppCRUD": {"mock-own-find"}}))
-	require.NoError(t, a.SetRecordedWindows(ctx, []models.TestWindow{
-		{TestCase: ".::TestAppCRUD", Start: base.Add(time.Second), End: base.Add(3 * time.Second)},
-	}))
-	require.NoError(t, a.SetScopeBackground(ctx, []string{"mock-startup-idx"}))
-	require.NoError(t, a.SetScopePool(ctx, map[string][]string{
-		models.PoolKeyNone: {"mock-startup-idx"},
-		".":                {},
-	}))
-	require.NoError(t, a.BeginScope(ctx, ".::TestAppCRUD", 0))
-	require.False(t, p.mm.ExactServing(), "unset mode must keep ExactServing() == false")
-
-	// 1) SnapshotRound returns Background=true with mock-startup-idx unused.
-	snap, ok := integrations.SnapshotRound(p.mm, integrations.RoundQuery{Kind: models.Mongo})
-	require.True(t, ok, "SnapshotRound must succeed in unset mode when ServeExactBackground is active")
-	require.True(t, snap.Background)
-	require.Len(t, snap.BackgroundUnused, 1)
-	require.Equal(t, "mock-startup-idx", snap.BackgroundUnused[0].Name)
-
-	// 2) OwnRepeatRead installs owns on BackgroundHider when S12Background is active in unset mode.
-	held, _ := p.mm.HoldToRound(integrations.CallRound{})
-	wrapped := integrations.OwnRepeatRead(held, integrations.CallRound{}, func() bool { return true })
-	hider, okHider := wrapped.(integrations.BackgroundHider)
-	require.True(t, okHider)
-	require.True(t, hider.HidesBackground(), "OwnRepeatRead must install owns on BackgroundHider in unset mode when S12Background is active")
-
-	// 3) WithinRound consumes mock-startup-idx atomically once, then refuses a 2nd consume.
-	takeDb := integrations.WithinRound(p.mm, snap.At)
-	require.True(t, takeDb.DeleteStartupMock(*snap.BackgroundUnused[0]), "WithinRound must consume @startup mock once")
-	require.False(t, takeDb.DeleteStartupMock(*snap.BackgroundUnused[0]), "WithinRound must refuse 2nd consume of spent @startup mock")
-
-	snap2, ok2 := integrations.SnapshotRound(p.mm, integrations.RoundQuery{Kind: models.Mongo})
-	require.True(t, ok2)
-	require.Empty(t, snap2.BackgroundUnused)
-	require.Len(t, snap2.BackgroundSpent, 1)
-	require.Equal(t, "mock-startup-idx", snap2.BackgroundSpent[0].Name)
-}
-
-// TestUnsetBootDeleteFilteredFallsThroughToStartupAndSpendsOnce proves that at
-// boot before any test scope opens in KEPLOY_PROVEN unset mode, calling
-// DeleteFilteredMock on a @startup mock in m.startup falls through cleanly to
-// deleteStartupTier (removing it from m.startup rather than stranding it),
-// marks it spent in bg so it is not re-served inside Test 1, and returns false
-// on any second consume attempt.
-func TestUnsetBootDeleteFilteredFallsThroughToStartupAndSpendsOnce(t *testing.T) {
-	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
-	ctx := context.Background()
-	a, _ := wireAgent(t, models.MODE_TEST)
-	t.Setenv(provenswitch.Env, "")
-	require.False(t, provenswitch.On())
-	p := newServingProxy()
-	a.Proxy = p
-
-	bootIdx := mongoIndexMock("mock-boot-idx", "listIndexes", "app_config_audits", "from-boot", base)
-	ownFind := mongoIndexMock("mock-own-find", "find", "apps", "from-own", base.Add(2*time.Second))
-
-	require.NoError(t, a.StoreMocks(ctx, []*models.Mock{bootIdx, ownFind}, nil))
-	require.NoError(t, a.SetScopeTable(ctx, map[string][]string{".::TestAppCRUD": {"mock-own-find"}}))
-	require.NoError(t, a.SetScopeBackground(ctx, []string{"mock-boot-idx"}))
-	require.NoError(t, a.SetScopePool(ctx, map[string][]string{
-		models.PoolKeyNone: {"mock-boot-idx"},
-		".":                {},
-	}))
-	// Stage initial boot pool (BaseTime..now) exactly as replay.go step 6 does.
-	require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
-		AfterTime:  models.BaseTime,
-		BeforeTime: time.Now(),
-	}))
-	// Before Test 1 opens, boot mock lives in m.startup and S12Background stays off.
-	require.False(t, integrations.S12Background(p.mm), "S12Background must stay off during boot in unset mode")
-	startupBefore, err := p.mm.GetStartupMocks()
-	require.NoError(t, err)
-	require.NotEmpty(t, startupBefore)
-
-	// DeleteFilteredMock must fall through to deleteStartupMock, remove mock-boot-idx
-	// from m.startup, and mark it spent so it cannot strand or loop.
-	require.True(t, p.mm.DeleteFilteredMock(*bootIdx), "boot DeleteFilteredMock must fall through to startup tier")
-	require.False(t, p.mm.DeleteFilteredMock(*bootIdx), "2nd boot consume must return false cleanly")
-	startupAfter, err := p.mm.GetStartupMocks()
-	require.NoError(t, err)
-	for _, mk := range startupAfter {
-		require.NotEqual(t, "mock-boot-idx", mk.Name, "consumed boot mock must not remain stranded in m.startup")
-	}
-
-	// Opening Test 1 must NOT re-serve the already boot-consumed @startup mock.
-	require.NoError(t, a.BeginScope(ctx, ".::TestAppCRUD", 0))
-	require.True(t, integrations.S12Background(p.mm))
-	require.Empty(t, p.mm.Background(models.Mongo), "boot-consumed @startup mock must stay spent inside Test 1")
 }

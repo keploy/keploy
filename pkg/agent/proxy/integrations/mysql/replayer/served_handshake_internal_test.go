@@ -122,7 +122,6 @@ func TestAHandshakesViewIsWhatTheApplicationSentAndFWrote(t *testing.T) {
 // serve of the recording, one F may have given otherwise (here one no adapter
 // stated), and a later call would read that serve as stated.
 func TestAHandshakeTheStoreDidNotConsumeStatesNothing(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	for _, tc := range []struct {
 		name     string
 		consumed bool

@@ -36,10 +36,6 @@ import (
 // nothing, and says it at debug level.
 func (p *Proxy) closeUnknown(pc *pairedConn, err error, fields ...zap.Field) {
 	fields = append([]zap.Field{zap.String("connection", fmt.Sprintf("%s -> %s", pc.app, pc.proxy)), zap.Error(err)}, fields...)
-	if !p.holdsPairedBytes() {
-		p.logger.Debug(closeUnknownLost, fields...)
-		return
-	}
 	p.pairUntold(pc, math.MaxUint64, closeUnknownLost, fields...)
 }
 
@@ -427,7 +423,7 @@ func (p *Proxy) pairLost(pc *pairedConn, low, top uint64, msg string, fields ...
 		owners[i] = c.test
 		p.paired.own(c, pc.app)
 	}
-	next := "keploy cannot vouch for the calls of the test that was open (under the proven switch, that test is not verified); check the agent's log for why the connection ended"
+	next := "keploy cannot vouch for the calls of the test that was open (that test is not verified); check the agent's log for why the connection ended"
 	if open {
 		p.chargeOpen(pc, models.CaptureLossAppBytesLost, low, top)
 	} else {

@@ -14,7 +14,6 @@ import (
 	"github.com/docker/docker/api/types/volume"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/docker"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -288,15 +287,8 @@ func TestRunComposeInProcessTearsDownOnCancel(t *testing.T) {
 // container through the compose project on its agent's container, and says
 // so when it cannot find it, then takes the stack down once.
 func TestACancelledInProcessRunStopsTheAppInEveryMode(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		proven string
-	}{
-		{name: "under the switch", proven: "1"},
-		{name: "with the switch off", proven: ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
+	{
+		t.Run("exact", func(t *testing.T) {
 			blockUntilCancel := make(chan struct{})
 			stack := &fakeComposeStack{upBlocksUntil: blockUntilCancel}
 			exited := container.InspectResponse{
@@ -339,7 +331,7 @@ func TestACancelledInProcessRunStopsTheAppInEveryMode(t *testing.T) {
 			warned := logs.FilterMessage(cannotStop).Len() == 1
 			if asked := d.askedAbout(a.keployContainer); !asked || !warned {
 				t.Fatalf("keploy looked for the app's container through its agent's project: %v, and warned %q: %v; "+
-					"want both (the switch %q)", asked, cannotStop, warned, tc.proven)
+					"want both", asked, cannotStop, warned)
 			}
 		})
 	}

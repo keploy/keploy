@@ -12,32 +12,24 @@ import (
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
-// A test's end count (design v14 §5.2; release1-cut §5.1 item 5; verify-v14
-// M1 and M2), under the proven switch; with it off, the same settle before a
-// read of a test's misses, for an agent started settling reads whose calls
-// are counted (Agent.settlesReads). Before a test is judged at its end, and,
-// with the switch off, before one opens at its begin, every call the
-// application made must be in the proxy's hands, and in a replay answered
-// (under the switch a begin waits only for what the previous end cut:
-// settleBegin):
+// A test's end count (design v14 §5.2; release1-cut §5.1 item 5.
 //
-//  1. every connection the application had made is in the proxy's hands:
-//     each of its own connections numbered up to the AppConns read is paired
-//     with the proxy's side or lost, and then every connection the kernel
-//     completed to the proxy has been accepted (ProxyConns, then
-//     WaitProxySettled on the counts it read);
-//  2. no accepted connection holds bytes the proxy has not read;
-//  3. in a replay, no accepted connection holds a request the proxy read and
-//     has not answered: its handler is blocked reading it, or waits out an
-//     answer the dependency held idle (integrations.MarkIdle: a long poll
-//     that has caught up with the recording), its parser holds none it read
-//     ahead (integrations.HoldRequest), and its handler is done with it if
-//     it closed. A record skips it: a relayed request waits for its real
-//     server, which the end never waits on.
+//  1. Every connection the application had made is in the proxy's hands:
+// Each of its own connections numbered up to the AppConns read is paired with
+// the proxy's side or lost, and then every connection the kernel completed to
+// the proxy has been accepted (ProxyConns, then WaitProxySettled on the counts
+// it read);
+//  2. No accepted connection holds bytes the proxy has not read;
+//  3. In a replay, no accepted connection holds a request the proxy read and
+// Has not answered: its handler is blocked reading it, or waits out an answer
+// the dependency held idle (integrations.MarkIdle: a long poll that has caught
+// up with the recording), its parser holds none it read ahead
+// (integrations.HoldRequest), and its handler is done with it if it closed. A
+// record skips it: a relayed request waits for its real server, which the end
+// never waits on.
 //
 // Each step waits on an event: an accept, a read beginning or returning, a
 // request held or released, an idle wait marked or released, a connection
@@ -45,20 +37,19 @@ import (
 // application's FIN has not reached yet, which no event tells, the orphan's
 // state, looked at again until it takes the FIN or is gone
 // (proxy.WaitPairedBytes). No wall clock decides: only a hang budget measured
-// in time the agent could run ends that look as unknown. A test
-// whose calls keploy cannot count (models.ErrProxyConnsUnsupported, or hooks
-// not loaded) is not settled: "unknown" is never "none in flight". Nor is one
-// with a connection whose parser reads ahead and does not say what it holds,
-// or says that for now it cannot tell (holdsUnknown): its end leaves it not
-// verified. A test during which the kernel dropped, at the proxy's listener,
-// what can lose a connection (chargeDrops) is charged that as a capture loss
-// of its own (models.CaptureLossListenerDropped), so it alone is not judged,
-// and the tests around it are; one dropped between two tests is the next
-// test's, as a miss there is (markDrops); one before a test process's claim,
-// or after the run's last test, is the run's, where every loss there is
-// (closeDropsGapHeld, closeDropsGap). An agent that counts no
-// capture losses leaves the end of the test charged not verified instead
-// (dropped). The run's read of its misses
+// in time the agent could run ends that look as unknown. A test whose calls
+// keploy cannot count (models.ErrProxyConnsUnsupported, or hooks not loaded)
+// is not settled: "unknown" is never "none in flight". Nor is one with a
+// connection whose parser reads ahead and does not say what it holds, or says
+// that for now it cannot tell (holdsUnknown): its end leaves it not verified.
+// A test during which the kernel dropped, at the proxy's listener, what can
+// lose a connection (chargeDrops) is charged that as a capture loss of its own
+// (models.CaptureLossListenerDropped), so it alone is not judged, and the
+// tests around it are; one dropped between two tests is the next test's, as a
+// miss there is (markDrops); one before a test process's claim, or after the
+// run's last test, is the run's, where every loss there is (closeDropsGapHeld,
+// closeDropsGap). An agent that counts no capture losses leaves the end of the
+// test charged not verified instead (dropped). The run's read of its misses
 // settles the same way, so a call after the last test's end is read, never
 // filed after it.
 //
@@ -66,10 +57,10 @@ import (
 // and counts, for each thing the wait waits on, the wake-ups in a row at which
 // it did not move (the accept and application connection counts; then each
 // connection that still holds work: its bytes, its held requests, its close).
-// At settleStallLimit it fails the wait, and the test is not judged. It counts its own wake-ups, not seconds: a
-// starved agent starves its watchdog equally, so load alone cannot trip it,
-// and a deadlock can. Under the proven switch, a connection it gives up on
-// is charged to the settle that gave up, named with what it held (gaveUp),
+// At settleStallLimit it fails the wait, and the test is not judged. It counts
+// its own wake-ups, not seconds: a starved agent starves its watchdog equally,
+// so load alone cannot trip it, and a deadlock can. a connection it gives up
+// on is charged to the settle that gave up, named with what it held (gaveUp),
 // and no later settle waits for it while its handler has not passed that
 // (coreAgent.InFlightScope's GiveUp): the next test's begin goes on, and a
 // later test's end is not verified only when the application queued calls
@@ -238,7 +229,7 @@ func (a *Agent) waitProxyInFlight(ctx context.Context, ir coreAgent.InFlightRead
 }
 
 func (a *Agent) settleKeeping(ctx context.Context, answers bool, worker uint32, keep func(coreAgent.InFlightScope)) (models.ListenDrops, error) {
-	return a.settleInternal(ctx, answers, worker, keep, provenswitch.On())
+	return a.settleInternal(ctx, answers, worker, keep, true)
 }
 
 func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32, keep func(coreAgent.InFlightScope), useScope bool) (models.ListenDrops, error) {
@@ -252,7 +243,7 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 		defer ps.PairedBytesSettled(worker)
 	}
 	cut := false
-	if keep != nil && provenswitch.On() {
+	if keep != nil {
 		defer func() {
 			if sr, ok := a.Proxy.(coreAgent.InFlightScoper); ok && !cut {
 				keep(inFlightScope(sr, worker))
@@ -267,24 +258,8 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 	if err != nil {
 		return none, fmt.Errorf("keploy cannot count the calls still waiting for its proxy: %w", err)
 	}
-	// The scope, the give-up and the watchdog's own counts are the proven
-	// switch's: with it off, a settle (a read's, for an agent that settles
-	// its reads) waits as it always did.
-	proven := provenswitch.On()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	// With the switch off a NAT'd connection that drops the run to not
-	// counted ends a settle in flight: the call it waits for can never
-	// settle, and the read it is for cannot vouch for every miss.
-	if lost := a.countingLostSignal(); lost != nil {
-		go func() {
-			select {
-			case <-lost:
-				cancel(a.countingLost())
-			case <-ctx.Done():
-			}
-		}()
-	}
 	// The watchdog reads the counts at every wake-up: that read is also what
 	// ends an application connection's wait when the kernel dropped its
 	// event (WaitAppConnsSettled). While the wait is for the counts, what it
@@ -311,10 +286,7 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 			if err != nil {
 				return nil
 			}
-			v := c.Accepted + c.AppSettled
-			if proven || useScope {
-				v = min(c.AppSettled, counts.AppConns) + min(c.Accepted, accepts.Load())
-			}
+			v := min(c.AppSettled, counts.AppConns) + min(c.Accepted, accepts.Load())
 			if pb, ok := a.Proxy.(coreAgent.PairedBytesWaiter); ok {
 				v += pb.PairedBytesProgress()
 			}
@@ -810,25 +782,20 @@ func (a *Agent) settledSince(ctx context.Context, answers bool, worker uint32, w
 	return dropped{what: what, n: n, netUnread: why, gap: gap > 0}
 }
 
-// settleBegin settles, before a test's begin (or a test case's open) opens
-// its window, what the test before it owned. Under the proven switch that
-// is the work the previous end cut (settledSince) that its connections
-// still hold, which only an end that returned unsettled leaves (its request
-// was cancelled, it failed before its cut and cut as it failed, or its
-// watchdog gave up on others), and nothing else: a
-// call the application made after that cut is the new test's, or
-// background work, so an application that keeps calling (a timer whose
-// calls a slow handler holds) never holds a begin, and neither does a call
-// made before the first test. A connection of that work the begin's own
-// watchdog finds stuck is given up on (InFlightScope.GiveUp: no later wait
-// waits for it) and logged, and the begin goes on: it was the previous
-// test's, whose end has already failed. With the switch off a begin
-// settles as it always did (settle). It returns the proxy listener's drops,
-// read once settled, which open the test's drops' window (markDrops).
+// SettleBegin settles, before a test's begin (or a test case's open) opens its
+// window, what the test before it owned. that is the work the previous end cut
+// (settledSince) that its connections still hold, which only an end that
+// returned unsettled leaves (its request was cancelled, it failed before its
+// cut and cut as it failed, or its watchdog gave up on others), and nothing
+// else: a call the application made after that cut is the new test's, or
+// background work, so an application that keeps calling (a timer whose calls a
+// slow handler holds) never holds a begin, and neither does a call made before
+// the first test. A connection of that work the begin's own watchdog finds
+// stuck is given up on (InFlightScope.GiveUp: no later wait waits for it) and
+// logged, and the begin goes on: it was the previous test's, whose end has
+// already failed. It returns the proxy listener's drops, read once settled,
+// which open the test's drops' window (markDrops).
 func (a *Agent) settleBegin(ctx context.Context, answers bool, worker uint32) (models.ListenDrops, error) {
-	if !provenswitch.On() {
-		return a.settle(ctx, answers)
-	}
 	ir, ok := a.Proxy.(coreAgent.InFlightReader)
 	if !ok || a.Proxy == nil {
 		return models.ListenDrops{}, errors.New("this keploy agent's proxy cannot tell which calls it still holds")
@@ -848,21 +815,16 @@ func (a *Agent) settleBegin(ctx context.Context, answers bool, worker uint32) (m
 	return c.ListenDrops, nil
 }
 
-// beginWindow, under the proven switch, cuts where a test's window begins on
-// the proxy's connections (coreAgent.InFlightWindower), once the calls
-// before it are settled: the test's end then waits only for the requests
-// opened since (an HTTP/2 or gRPC stream opened before the test began, a
-// long-lived one that keeps sending, is not the test's and never holds its
-// end). With the switch off it cuts nothing. A test worker's window (worker
-// not 0) cuts its own worker's connections alone
-// (coreAgent.InFlightWorkerScoper): a cut on another worker's would take
-// that worker's open test's requests out of its end's wait. A proxy that
-// cannot keep workers apart cuts none for it, so its end waits for more,
-// never less.
+// BeginWindow, cuts where a test's window begins on the proxy's connections
+// (coreAgent.InFlightWindower), once the calls before it are settled: the
+// test's end then waits only for the requests opened since (an HTTP/2 or gRPC
+// stream opened before the test began, a long-lived one that keeps sending, is
+// not the test's and never holds its end). A test worker's window (worker not
+// 0) cuts its own worker's connections alone (coreAgent.InFlightWorkerScoper):
+// a cut on another worker's would take that worker's open test's requests out
+// of its end's wait. A proxy that cannot keep workers apart cuts none for it,
+// so its end waits for more, never less.
 func (a *Agent) beginWindow(worker uint32) {
-	if !provenswitch.On() {
-		return
-	}
 	if w, ok := a.Proxy.(coreAgent.InFlightWorkerScoper); ok {
 		w.InFlightBeginWindowOf(worker)
 		return

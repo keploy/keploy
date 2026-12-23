@@ -450,7 +450,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 		// Unknown, and said in one line naming the connection, the bytes
 		// and why they cannot be counted.
 		p, app, proxySide, reader := heldPair(t)
-		p.settleReads = true
 		core, logs := observer.New(zapcore.WarnLevel)
 		p.logger = zap.New(core)
 		fillSendBuffer(t, p, app, proxySide)
@@ -476,7 +475,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 	})
 	t.Run("the proxy's side cannot be read", func(t *testing.T) {
 		p, app, proxySide, reader := heldPair(t)
-		p.settleReads = true
 		core, logs := observer.New(zapcore.WarnLevel)
 		p.logger = zap.New(core)
 		if _, err := app.Write([]byte("hello")); err != nil {
@@ -519,7 +517,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 		pcs, _ := p.paired.upTo(1)
 		untilSendBufferEmpty(t, pcs[0])
 		hideFromTable(t, proxySide.LocalAddr())
-		p.settleReads = true
 		core, logs := observer.New(zapcore.WarnLevel)
 		p.logger = zap.New(core)
 		_ = reader.Close()
@@ -537,7 +534,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 		// Whether the side was reset cannot be told: unknown, said with
 		// the read's error.
 		p, _, proxySide, reader := heldPair(t)
-		p.settleReads = true
 		core, logs := observer.New(zapcore.WarnLevel)
 		p.logger = zap.New(core)
 		hideFromTable(t, proxySide.LocalAddr())
@@ -561,7 +557,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 				// Transport resets a connection whose response body
 				// it closes before the end with bytes still unread.
 				p, app, proxySide, reader := heldPair(t)
-				p.settleReads = true
 				core, logs := observer.New(zapcore.WarnLevel)
 				p.logger = zap.New(core)
 				p.paired.held.Store(readBefore)
@@ -604,7 +599,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 	}
 	t.Run("the processes cannot be read", func(t *testing.T) {
 		p, _, _, reader := heldPair(t)
-		p.settleReads = true
 		core, logs := observer.New(zapcore.WarnLevel)
 		p.logger = zap.New(core)
 		was := heldSocketsRead
@@ -629,7 +623,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 			// unknown, left without a verdict for the test open (the
 			// tests its connection could have served).
 			p, app, proxySide, reader := heldPair(t)
-			p.settleReads = true
 			core, logs := observer.New(zapcore.WarnLevel)
 			p.logger = zap.New(core)
 			if _, err := app.Write([]byte("hello")); err != nil {
@@ -693,7 +686,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 		// way then, and the close makes no record, as for a side the
 		// table shows past it.
 		p, app, side, reader := heldPair(t)
-		p.settleReads = true
 		core, logs := observer.New(zapcore.WarnLevel)
 		p.logger = zap.New(core)
 		if _, err := app.Write([]byte("hello")); err != nil {
@@ -741,7 +733,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 		// is unknown, a loss of the test open, said with the read's
 		// error, and it waits for nothing.
 		p, app, proxySide, reader := heldPair(t)
-		p.settleReads = true
 		core, logs := observer.New(zapcore.WarnLevel)
 		p.logger = zap.New(core)
 		if _, err := app.Write([]byte("hello")); err != nil {
@@ -779,7 +770,6 @@ func TestACloseReadsAnApplicationSocketTheTableHidesFromItsHolderOnDarwin(t *tes
 		// megabytes were still on their way.
 		listed := readXNUTable
 		p, app, proxySide, reader := heldPair(t)
-		p.settleReads = true
 		core, logs := observer.New(zapcore.WarnLevel)
 		p.logger = zap.New(core)
 		if _, err := app.Write([]byte("hello")); err != nil {

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // instantOfWord is the instant the reader reads at the first changed word
@@ -223,32 +222,29 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		name   string
-		proven string
-		tell   func(tr *Tracker)
-		want   []string // the instants of fView, in order
+		name string
+		tell func(tr *Tracker)
+		want []string // the instants of fView, in order
 	}{
-		{"told with a view", "1", func(tr *Tracker) { tr.ServedMockLive(m, "a", view(viewAt)) }, []string{viewAt}},
-		{"told with a view, the switch off", "0", func(tr *Tracker) { tr.ServedMockLive(m, "a", view(viewAt)) }, nil},
-		{"told as recorded", "1", func(tr *Tracker) { tr.ServedMockAsRecorded(m) }, nil},
-		{"told nothing", "1", func(*Tracker) {}, nil},
-		{"told with a view that cannot be read", "1", func(tr *Tracker) {
+		{"told with a view", func(tr *Tracker) { tr.ServedMockLive(m, "a", view(viewAt)) }, []string{viewAt}},
+		{"told as recorded", func(tr *Tracker) { tr.ServedMockAsRecorded(m) }, nil},
+		{"told nothing", func(*Tracker) {}, nil},
+		{"told with a view that cannot be read", func(tr *Tracker) {
 			tr.ServedMockLive(m, "a", func() (*models.Mock, error) { return nil, errors.New("gone") })
 		}, nil},
-		{"told as recorded, then with a view", "1", func(tr *Tracker) {
+		{"told as recorded, then with a view", func(tr *Tracker) {
 			tr.ServedMockAsRecorded(m)
 			tr.ServedMock(m)
 			tr.ServedMockLive(m, "a", view(viewAt))
 		}, []string{viewAt}},
-		{"told with a view stamped with no time", "1", func(tr *Tracker) { tr.ServedMockLive(m, "a", unstamped(viewAt)) }, []string{viewAt}},
-		{"told with two views", "1", func(tr *Tracker) {
+		{"told with a view stamped with no time", func(tr *Tracker) { tr.ServedMockLive(m, "a", unstamped(viewAt)) }, []string{viewAt}},
+		{"told with two views", func(tr *Tracker) {
 			tr.ServedMockLive(m, "a", view(viewAt))
 			tr.ServedMock(m)
 			tr.ServedMockLive(m, "b", view(otherAt))
 		}, []string{viewAt, otherAt}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.proven)
 			clear(loads)
 			tr := NewTracker()
 			tr.Begin()
@@ -287,18 +283,6 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 					}
 				}
 			}
-			// With the switch off the set keeps no view's instants: it reads
-			// the views for their words, and nothing reads their instants.
-			if o.places != nil && c.proven == "0" {
-				if len(o.places.views) == 0 {
-					t.Errorf("the set kept no view: the switch-off row reads nothing")
-				}
-				for key, v := range o.places.views {
-					if len(v.moments) != 0 {
-						t.Errorf("switch off: the set keeps %d instants of the view %q", len(v.moments), key)
-					}
-				}
-			}
 			for id, n := range loads {
 				if n != 1 {
 					t.Errorf("the view %s was read %d times over two reads of one set; want once", id, n)
@@ -311,12 +295,9 @@ func TestReaderKeepsRoundFsViewOfASetRecordingsInstants(t *testing.T) {
 	// one keploy cannot tell: its words say unread, the fail-closed side.
 	// With the switch off nothing reads a view's instants, so nothing
 	// reads it again: its words stay read, as without the reader.
-	for _, proven := range []string{"1", "0"} {
-		t.Run("a view read for its words and not again, switch "+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			viewReadForItsWordsAndNotAgain(t, m, viewAt, proven == "1")
-		})
-	}
+	t.Run("a view read for its words and not again", func(t *testing.T) {
+		viewReadForItsWordsAndNotAgain(t, m, viewAt, true)
+	})
 }
 
 // viewReadForItsWordsAndNotAgain tells m's set a view that reads once and

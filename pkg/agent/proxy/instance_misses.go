@@ -39,7 +39,7 @@ type missWindow struct {
 	// or when the replayer/agent predates the BeginTestErrorCapture wiring.
 	// ContinueTestErrorCapture carries them into the next test's window;
 	// BeginTestErrorCapture (a set's first test) carries them as the set's
-	// (beforeSetMiss), with the proven switch on or off;
+	// (beforeSetMiss);
 	// GetMockErrors returns them where no window is opened at all. Only
 	// mock-not-found errors are retained (background noise — OTel, health
 	// checks — is still discarded), and the buffer is bounded so it can't grow

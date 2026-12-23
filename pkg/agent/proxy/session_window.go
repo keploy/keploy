@@ -485,6 +485,35 @@ func (m *MockManager) rangeSessionMocksWithKeyIn(v *exactView, ix *integrations.
 	m.treesMu.RLock()
 	startup, session := m.startup, m.unfiltered
 	m.treesMu.RUnlock()
+	// When no test is open and a gap call already consumed a worker-scope
+	// recording (consumeBetween), honor v.gapOrder just as GetSessionMocks
+	// does so keyed parsers (e.g. MySQL) walk remaining unconsumed startup /
+	// between-test worker mocks before repeating an already-served one.
+	if v != nil && v.test == "" && v.outside != nil && v.outside.anyBetween(v.epoch.Load()) {
+		var collected []*models.Mock
+		var seen map[*models.Mock]struct{}
+		collect := func(mk *models.Mock) bool {
+			if _, dup := seen[mk]; dup {
+				return true
+			}
+			if seen == nil {
+				seen = make(map[*models.Mock]struct{}, 8)
+			}
+			seen[mk] = struct{}{}
+			collected = append(collected, mk)
+			return true
+		}
+		if startup != nil && startup.size() > 0 {
+			walk(startup, collect)
+		}
+		walk(session, collect)
+		for _, mk := range v.gapOrder(collected) {
+			if !fn(mk) {
+				break
+			}
+		}
+		return nil
+	}
 	// GetSessionMocks dedups by pointer only when the startup tier holds
 	// anything, and then across both tiers.
 	if startup == nil || startup.size() == 0 {
