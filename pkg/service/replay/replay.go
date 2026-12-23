@@ -4682,6 +4682,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// What is sent: the request with this run's template values, on a
 			// copy. testCase stays as written.
 			sent := toSend(tmplRun, testCase)
+			// sentAt is when the request goes out (TestResult.SentAt); a
+			// reset request sent again below keeps it.
+			sentAt := time.Now().UTC()
 			resp, loopErr := r.simulate(runTestSetCtx, &sent, testSetID)
 
 			// A "connection reset by peer" / unexpected EOF while exchanging
@@ -4777,7 +4780,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				// that differs is a judged failure; only one that matches
 				// fails closed, not judged, below.
 				if testCaseResult, differs := r.startFailedRow(tmplRun, &sent, noAnswerView(tmplRun, &sent), resp, testSetID, started); differs {
-					testCaseResult.AnsweredAt = answeredAt
+					testCaseResult.AnsweredAt, testCaseResult.SentAt = answeredAt, sentAt
 					sayStartJudged(r.logger, testCase.Name, loopErr)
 					noteNoAnswer(testCase.Name, loopErr)
 					drainBeforeFiling(runTestSetCtx, testCase.Name, answeredInGap, gapReadErr)
@@ -5324,6 +5327,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						},
 						Res:          *httpResp,
 						AnsweredAt:   answeredAt,
+						SentAt:       sentAt,
 						TestCasePath: filepath.Join(r.config.Path, testSetID),
 						MockPath:     filepath.Join(r.config.Path, testSetID, "mocks.yaml"),
 						Noise:        testCase.Noise,
@@ -5350,6 +5354,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						GrpcReq:      sent.GrpcReq,
 						GrpcRes:      *grpcResp,
 						AnsweredAt:   answeredAt,
+						SentAt:       sentAt,
 						TestCasePath: filepath.Join(r.config.Path, testSetID),
 						MockPath:     filepath.Join(r.config.Path, testSetID, "mocks.yaml"),
 						Noise:        testCase.Noise,
@@ -5924,6 +5929,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// expected to stream, likewise (a streamed response never
 			// captures).
 			sent := toSend(tmplRun, tc)
+			// sentAt is when the request goes out (TestResult.SentAt); a
+			// reset request sent again below keeps it.
+			sentAt := time.Now().UTC()
 			resp, simErr := r.simulate(runTestSetCtx, &sent, testSetID)
 			expectedStream := streamView(tmplRun, &sent)
 			// What the stream delivered, kept only when a recorded frame
@@ -6110,7 +6118,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						// closed, not judged, below.
 						start := &models.HTTPResp{StatusCode: streamResp.StatusCode, StatusMessage: streamResp.StatusMessage, Header: streamResp.Header}
 						if testCaseResult, differs := r.startFailedRow(tmplRun, &sent, expectedStream, start, testSetID, started); differs {
-							testCaseResult.AnsweredAt = answeredAt
+							testCaseResult.AnsweredAt, testCaseResult.SentAt = answeredAt, sentAt
 							sayStartJudged(r.logger, tc.Name, streamErr)
 							noteNoAnswer(tc.Name, streamErr)
 							endStreamOnFailure(r.logger, tc.Name, endStream())
@@ -6531,6 +6539,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					},
 					Res:          *httpResp,
 					AnsweredAt:   answeredAt,
+					SentAt:       sentAt,
 					TestCasePath: filepath.Join(r.config.Path, testSetID),
 					MockPath:     filepath.Join(r.config.Path, testSetID, "mocks.yaml"),
 					Noise:        tc.Noise,

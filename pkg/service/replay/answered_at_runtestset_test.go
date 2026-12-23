@@ -14,15 +14,29 @@ import (
 )
 
 // answerTimingHooks answers every request as the partial-run harness does,
-// noting when each answer left the app (returned), and answers the tests named
-// in slowStream with a stream that keeps the reader waiting before its body,
-// noting when the stream's body was handed over (streamed).
+// noting when each request reached the app (reached, one per try) and when
+// each answer left it (returned). It answers the tests named in slowStream with
+// a stream that keeps the reader waiting before its body, noting when the
+// stream's body was handed over (streamed), and resets the first try of the
+// tests named in reset, as docker's userland proxy does to a connection it has
+// just accepted, so the replayer sends them again.
 type answerTimingHooks struct {
 	prHooks
 	slowStream map[string]bool
+	reset      map[string]bool
 	mu         sync.Mutex
+	reached    map[string][]time.Time
 	returned   map[string]time.Time
 	streamed   map[string]time.Time
+}
+
+// reach notes a try of name reaching the app, and reports whether it is the
+// first.
+func (h *answerTimingHooks) reach(name string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.reached[name] = append(h.reached[name], time.Now().UTC())
+	return len(h.reached[name]) == 1
 }
 
 func (h *answerTimingHooks) note(m map[string]time.Time, name string) {
@@ -32,6 +46,9 @@ func (h *answerTimingHooks) note(m map[string]time.Time, name string) {
 }
 
 func (h *answerTimingHooks) SimulateRequest(ctx context.Context, tc *models.TestCase, testSetID string) (interface{}, error) {
+	if first := h.reach(tc.Name); first && h.reset[tc.Name] {
+		return nil, io.ErrUnexpectedEOF
+	}
 	if h.slowStream[tc.Name] {
 		defer h.note(h.returned, tc.Name)
 		return &pkg.StreamingHTTPResponse{
@@ -72,13 +89,18 @@ func (b *slowBody) Read(p []byte) (int, error) {
 // AnsweredAt is when the replayer held the app's whole answer: it is set on
 // every test the app answered, never before the answer left the app, and, for
 // a stream, never before the stream's body was read to its end — the stream's
-// headers arrive long before. A test the app gave no answer to has none.
+// headers arrive long before. SentAt is when the request went out: before it
+// reached the app, and, for a request reset and sent again, before its first
+// try, so [SentAt, AnsweredAt] holds every try. A test the app gave no answer
+// to has neither.
 func TestRunTestSetStampsWhenTheAppsAnswerWasWhole(t *testing.T) {
 	h := newPartialRunHarness(t, 4, 0)
 	h.streaming("test-3")
 	hooks := &answerTimingHooks{
 		prHooks:    prHooks{simErr: map[string]error{"test-2": errors.New("connection refused")}},
 		slowStream: map[string]bool{"test-3": true},
+		reset:      map[string]bool{"test-4": true},
+		reached:    map[string][]time.Time{},
 		returned:   map[string]time.Time{},
 		streamed:   map[string]time.Time{},
 	}
@@ -105,6 +127,18 @@ func TestRunTestSetStampsWhenTheAppsAnswerWasWhole(t *testing.T) {
 		if returned := hooks.returned[name]; res.AnsweredAt.Before(returned) {
 			t.Fatalf("%s: AnsweredAt %v is before the app's answer left it (%v)", name, res.AnsweredAt, returned)
 		}
+		if res.SentAt.IsZero() {
+			t.Fatalf("%s: the request was sent and answered, but its result has no SentAt", name)
+		}
+		if first := hooks.reached[name][0]; res.SentAt.After(first) {
+			t.Fatalf("%s: SentAt %v is after the request's first try reached the app (%v)", name, res.SentAt, first)
+		}
+		if res.SentAt.After(res.AnsweredAt) {
+			t.Fatalf("%s: SentAt %v is after AnsweredAt %v", name, res.SentAt, res.AnsweredAt)
+		}
+	}
+	if tries := len(hooks.reached["test-4"]); tries != 2 {
+		t.Fatalf("precondition: test-4 reached the app %d time(s); want 2 (reset, then sent again)", tries)
 	}
 	streamed, ok := hooks.streamed["test-3"]
 	if !ok {
@@ -117,7 +151,7 @@ func TestRunTestSetStampsWhenTheAppsAnswerWasWhole(t *testing.T) {
 	if !ok {
 		t.Fatalf("test-2 has no result")
 	}
-	if !res.AnsweredAt.IsZero() {
-		t.Fatalf("test-2: the app gave no answer, but its result has AnsweredAt %v", res.AnsweredAt)
+	if !res.AnsweredAt.IsZero() || !res.SentAt.IsZero() {
+		t.Fatalf("test-2: the app gave no answer, but its result has AnsweredAt %v, SentAt %v", res.AnsweredAt, res.SentAt)
 	}
 }
