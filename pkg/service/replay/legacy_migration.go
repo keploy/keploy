@@ -116,7 +116,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 			return
 		}
 	} else {
-		if m.WasRecordedWith(models.RecordedWithS12Routing) || m.WasRecordedWith(models.RecordedWithProvenMigrated) {
+		if (m.WasRecordedWith(models.RecordedWithS12Routing) || m.WasRecordedWith(models.RecordedWithProvenMigrated)) && !hasUnsettledConcurrentGroups(m) {
 			return
 		}
 		// A mockless on-disk test set (e.g. recorded with --disableAutoReplay
@@ -156,7 +156,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	// Save replay config, finalAttempt, and run-level counters/mocks so the
 	// migration learn pass cannot stop a --keep-app-alive app prematurely or
 	// leak metrics/state into the real RunTestSet that immediately follows.
-	prevLearn, prevPool, prevLearnsNoise := r.config.Test.Learn, r.config.Test.LearnPool, r.config.Test.LearnsNoise
+	prevLearn, prevPool, prevLearnsNoise, prevShareConcurrent := r.config.Test.Learn, r.config.Test.LearnPool, r.config.Test.LearnsNoise, r.config.Test.ShareConcurrent
 	prevSkipCov, prevDisableLineCov := r.config.Test.SkipCoverage, r.config.Test.DisableLineCoverage
 	prevFinalAttempt := r.finalAttempt
 	prevLegacyMigrating := r.legacyMigrating
@@ -189,6 +189,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		r.config.Test.Learn = prevLearn
 		r.config.Test.LearnPool = prevPool
 		r.config.Test.LearnsNoise = prevLearnsNoise
+		r.config.Test.ShareConcurrent = prevShareConcurrent
 		r.config.Test.SkipCoverage = prevSkipCov
 		r.config.Test.DisableLineCoverage = prevDisableLineCov
 		r.finalAttempt = prevFinalAttempt
@@ -200,6 +201,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		r.setAppExit = models.AppError{}
 		r.setInternalErr = nil
 		r.setLearnPersisted = false
+		r.setSharesWrittenToDisk = false
 		r.setRunID = ""
 
 		r.completeTestReportMu.Lock()
@@ -226,6 +228,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	r.config.Test.Learn = true
 	r.config.Test.LearnPool = true
 	r.config.Test.LearnsNoise = true
+	r.config.Test.ShareConcurrent = true
 	r.config.Test.SkipCoverage = true
 	r.config.Test.DisableLineCoverage = true
 	r.finalAttempt = false
@@ -234,6 +237,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	r.setAppExit = models.AppError{}
 	r.setInternalErr = nil
 	r.setLearnPersisted = false
+	r.setSharesWrittenToDisk = false
 	r.exact = nil
 
 	runSet := r.RunTestSet
@@ -258,39 +262,89 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		return
 	}
 
-	// For a legacy recording without mappings.yaml, do NOT create an empty
+	// For a legacy recording without mappings.yaml: if settled concurrent
+	// shares already wrote mappings.yaml (carrying RecordedWithProvenMigrated),
+	// no separate marker file is needed. Otherwise do NOT create an empty
 	// mappings.yaml (which would alter background/worker derivation when
-	// m == nil). Instead write a durable one-time migration marker inside the
-	// test-set directory so subsequent `keploy test` processes never re-run
-	// Learn mode and silently mask future regressions.
+	// m == nil); write the durable one-time migration marker instead so
+	// subsequent `keploy test` processes never re-run Learn mode.
 	if m == nil {
+		if r.setSharesWrittenToDisk {
+			return
+		}
+		markerPath := filepath.Join(r.config.Path, testSetID, legacyMigrationMarkerName)
 		if err := writeLegacyMigrationMarker(r.config.Path, testSetID); err != nil {
+			if isReadOnlyFSError(err) {
+				r.logger.Info("could not write legacy migration marker (read-only filesystem); continuing with replay",
+					zap.String("test-set", testSetID),
+					zap.String("file", markerPath))
+				return
+			}
 			r.logger.Debug("failed to write legacy migration marker for mappingless test-set",
 				zap.String("test-set", testSetID),
 				zap.Error(err))
+			return
+		}
+		if r.config.Path != "" {
+			r.logger.Info("wrote legacy migration marker on disk",
+				zap.String("test-set", testSetID),
+				zap.String("file", markerPath))
 		}
 		return
 	}
 
+	// If m already carried RecordedWithS12Routing or RecordedWithProvenMigrated
+	// (we ran only to settle unsettled concurrent groups), keep its existing
+	// recordedWith mark intact.
+	if m.WasRecordedWith(models.RecordedWithS12Routing) || m.WasRecordedWith(models.RecordedWithProvenMigrated) {
+		return
+	}
+
+	mapPath := filepath.Join(r.config.Path, testSetID, "mappings.yaml")
 	// Mark mappings.yaml with RecordedWithProvenMigrated (NOT
 	// RecordedWithS12Routing, which would falsely enable looser S12
 	// background serving on pre-flip sets). Prefer MarkRecordedWith to
 	// preserve existing YAML comments and formatting.
 	if marker, ok := r.mappingDB.(mappingRecordedWithMarker); ok {
 		if err := marker.MarkRecordedWith(ctx, testSetID, models.RecordedWithProvenMigrated); err != nil {
+			if isReadOnlyFSError(err) {
+				r.logger.Info("could not stamp mappings.yaml with proven-migrated (read-only filesystem); continuing with replay",
+					zap.String("test-set", testSetID),
+					zap.String("file", mapPath))
+				return
+			}
 			r.logger.Debug("failed to stamp migrated test-set mappings.yaml via MarkRecordedWith",
 				zap.String("test-set", testSetID),
 				zap.Error(err))
+			return
 		}
+		r.logger.Info("updated mappings.yaml on disk with proven-migrated stamp",
+			zap.String("test-set", testSetID),
+			zap.String("file", mapPath))
 		return
+	}
+	if cur, curErr := mr.GetMapping(ctx, testSetID); curErr == nil && cur != nil {
+		m = cur
 	}
 	if m.TestSetID == "" {
 		m.TestSetID = testSetID
 	}
-	m.RecordedWith = append(m.RecordedWith, models.RecordedWithProvenMigrated)
+	if !m.WasRecordedWith(models.RecordedWithProvenMigrated) {
+		m.RecordedWith = append(m.RecordedWith, models.RecordedWithProvenMigrated)
+	}
 	if err := r.mappingDB.Insert(ctx, m); err != nil {
+		if isReadOnlyFSError(err) {
+			r.logger.Info("could not stamp mappings.yaml with proven-migrated (read-only filesystem); continuing with replay",
+				zap.String("test-set", testSetID),
+				zap.String("file", mapPath))
+			return
+		}
 		r.logger.Debug("failed to stamp migrated test-set mappings.yaml",
 			zap.String("test-set", testSetID),
 			zap.Error(err))
+		return
 	}
+	r.logger.Info("updated mappings.yaml on disk with proven-migrated stamp",
+		zap.String("test-set", testSetID),
+		zap.String("file", mapPath))
 }

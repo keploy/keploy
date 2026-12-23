@@ -131,13 +131,13 @@ func TestR25_Q1_UniqueRecordedResponsePairingSettlesAsProven(t *testing.T) {
 	}
 }
 
-// TestR25_Q1_NoUniquePairingServesRecordedOrderLabeledOrderAssumed verifies
-// [plg-87] Q1: when overlapping tests make byte-identical requests with
+// TestR25_Q1_NoUniquePairingFailsAmbiguousNamingBothCandidates verifies
+// Rule (2): when overlapping tests make byte-identical requests with
 // different answers and NO unique pairing exists from the recorded responses,
-// Keploy serves in recorded order (exact match) and labels the tests
-// 'order assumed' — neither failed nor counted as proven — in both learn-round
-// settlement and subsequent strict replay annotation.
-func TestR25_Q1_NoUniquePairingServesRecordedOrderLabeledOrderAssumed(t *testing.T) {
+// Keploy NEVER passes green by luck — it charges both tests FAILED with
+// MissConcurrentAmbiguous naming both candidate mocks, and marks the entries
+// MockEntryUnresolvedAmbiguous so subsequent strict replays also fail closed.
+func TestR25_Q1_NoUniquePairingFailsAmbiguousNamingBothCandidates(t *testing.T) {
 	registerShareKeys(t)
 
 	m1 := mongoFindMock("mock-1", 100, 1)
@@ -172,32 +172,37 @@ func TestR25_Q1_NoUniquePairingServesRecordedOrderLabeledOrderAssumed(t *testing
 		{TestCaseID: "test-2", Status: models.TestStatusPassed},
 	}
 	charged := p.settleShares(nil, results, map[string][]string{"mock-1": {"test-1"}, "mock-2": {"test-2"}}, true, nil)
-	if len(charged) != 0 {
-		t.Fatalf("order-assumed class must not fail/charge tests, got charged=%v", charged)
+	if !reflect.DeepEqual(charged, []string{"test-1", "test-2"}) {
+		t.Fatalf("ambiguous class must charge both tests, got charged=%v", charged)
 	}
-	gotShares, _ := p.setShares(models.TestSetStatusPassed)
+	gotShares, _ := p.setShares(models.TestSetStatusFailed)
 	if len(gotShares.Pins) != 0 {
-		t.Fatalf("order-assumed mocks must NOT be counted as proven (Pins), got %+v", gotShares.Pins)
+		t.Fatalf("ambiguous mocks must NOT be pinned, got %+v", gotShares.Pins)
 	}
 	wantMoves := map[string]models.ShareMove{
-		"mock-1": {To: "test-1", Marker: models.MockEntryUnresolvedOrderAssumed},
-		"mock-2": {To: "test-2", Marker: models.MockEntryUnresolvedOrderAssumed},
+		"mock-1": {To: "test-1", Marker: models.MockEntryUnresolvedAmbiguous},
+		"mock-2": {To: "test-2", Marker: models.MockEntryUnresolvedAmbiguous},
 	}
 	if !reflect.DeepEqual(gotShares.Moves, wantMoves) {
 		t.Fatalf("Moves = %+v, want %+v", gotShares.Moves, wantMoves)
 	}
 	for _, r := range results {
-		if r.Status != models.TestStatusPassed || !r.OrderAssumed {
-			t.Fatalf("test %s = (status=%s, orderAssumed=%v), want (PASSED, true)", r.TestCaseID, r.Status, r.OrderAssumed)
+		if r.Status != models.TestStatusFailed {
+			t.Fatalf("test %s status = %s, want FAILED", r.TestCaseID, r.Status)
+		}
+		if len(r.FailureInfo.UnmatchedCalls) == 0 || r.FailureInfo.UnmatchedCalls[0].Reason != models.MissConcurrentAmbiguous {
+			t.Fatalf("test %s unmatched calls = %+v, want MissConcurrentAmbiguous", r.TestCaseID, r.FailureInfo.UnmatchedCalls)
+		}
+		if !reflect.DeepEqual(r.FailureInfo.UnmatchedCalls[0].Concurrent.Class, []string{"mock-1", "mock-2"}) {
+			t.Fatalf("test %s Concurrent.Class = %v, want [mock-1 mock-2]", r.TestCaseID, r.FailureInfo.UnmatchedCalls[0].Concurrent.Class)
 		}
 	}
 
-	// Verify subsequent strict replay (annotateConcurrent) preserves OrderAssumed
-	// without failing the tests.
+	// Verify subsequent strict replay (annotateConcurrent) keeps failing ambiguous tests.
 	e1 := shEntry(m1, "g1")
-	e1.Unresolved = models.MockEntryUnresolvedOrderAssumed
+	e1.Unresolved = models.MockEntryUnresolvedAmbiguous
 	e2 := shEntry(m2, "g1")
-	e2.Unresolved = models.MockEntryUnresolvedOrderAssumed
+	e2.Unresolved = models.MockEntryUnresolvedAmbiguous
 	strictMap := map[string][]models.MockEntry{"test-1": {e1}, "test-2": {e2}}
 	pStrict := newExactPlan(strictMap, nil, []*models.Mock{m1, m2})
 	pStrict.share = sharePlanOf(concurrencyOf(groups, strictMap, nil), nil, []*models.Mock{m1, m2})
@@ -205,13 +210,8 @@ func TestR25_Q1_NoUniquePairingServesRecordedOrderLabeledOrderAssumed(t *testing
 		{TestCaseID: "test-1", Status: models.TestStatusPassed},
 		{TestCaseID: "test-2", Status: models.TestStatusPassed},
 	}
-	if strictCharged := pStrict.annotateConcurrent(nil, strictResults, nil); len(strictCharged) != 0 {
-		t.Fatalf("strict replay must not fail order-assumed tests, got charged=%v", strictCharged)
-	}
-	for _, r := range strictResults {
-		if r.Status != models.TestStatusPassed || !r.OrderAssumed {
-			t.Fatalf("strict replay test %s = (status=%s, orderAssumed=%v), want (PASSED, true)", r.TestCaseID, r.Status, r.OrderAssumed)
-		}
+	if strictCharged := pStrict.annotateConcurrent(nil, strictResults, nil); !reflect.DeepEqual(strictCharged, []string{"test-1", "test-2"}) {
+		t.Fatalf("strict replay must fail unresolved-ambiguous tests, got charged=%v", strictCharged)
 	}
 }
 
@@ -246,7 +246,7 @@ func TestR25_Q1_LiveResponseIsNeverConsulted(t *testing.T) {
 
 	// Even if live replay responses contain qty=2 and qty=1 (which would have
 	// uniquely paired if consulted!), settlement MUST ignore live responses and
-	// leave the class 'order assumed' (not pinned!).
+	// mark the class ambiguous (not pinned!).
 	results := []models.TestResult{
 		{
 			TestCaseID: "test-1",
@@ -259,12 +259,15 @@ func TestR25_Q1_LiveResponseIsNeverConsulted(t *testing.T) {
 			Result:     models.Result{BodyResult: []models.BodyResult{{Normal: true, Actual: `{"qty":1}`}}},
 		},
 	}
-	_ = p.settleShares(nil, results, map[string][]string{"mock-1": {"test-1"}, "mock-2": {"test-2"}}, true, nil)
-	gotShares, _ := p.setShares(models.TestSetStatusPassed)
+	charged := p.settleShares(nil, results, map[string][]string{"mock-1": {"test-1"}, "mock-2": {"test-2"}}, true, nil)
+	if len(charged) != 2 {
+		t.Fatalf("expected both tests charged ambiguous, got charged=%v", charged)
+	}
+	gotShares, _ := p.setShares(models.TestSetStatusFailed)
 	if len(gotShares.Pins) != 0 {
 		t.Fatalf("live response was consulted to create Pins=%+v; must never use live responses", gotShares.Pins)
 	}
-	if gotShares.Moves["mock-1"].Marker != models.MockEntryUnresolvedOrderAssumed {
-		t.Fatalf("expected order assumed when recorded responses are ambiguous, got %+v", gotShares.Moves)
+	if gotShares.Moves["mock-1"].Marker != models.MockEntryUnresolvedAmbiguous {
+		t.Fatalf("expected ambiguous marker when recorded responses do not disambiguate, got %+v", gotShares.Moves)
 	}
 }

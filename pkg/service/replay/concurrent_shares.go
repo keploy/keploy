@@ -242,6 +242,12 @@ type sharePlan struct {
 	// prePaired holds candidate mocks whose ownership was uniquely proven from
 	// the recording before serving in shareConcurrent.
 	prePaired map[string]string
+	// baseMapping holds a pre-shareConcurrent snapshot of the set's mapping
+	// (test cases, worker scope, groups) so settled pins can be persisted to
+	// disk and held in memory (for read-only checkouts). fromWindows records
+	// whether the set had no on-disk mappings.yaml when loaded.
+	baseMapping *models.Mapping
+	fromWindows bool
 	// settled is what the set's end settled (settleShares), for the hook.
 	settled models.SetShares
 }
@@ -909,24 +915,30 @@ func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.Te
 					continue
 				}
 				// Otherwise attempt exact unique pairing from the RECORDING only.
+				// Require every mock to have been consumed by its uniquely
+				// paired test so a swapped replay execution is never accepted.
 				classTests := keysSorted(testSet)
 				if len(classTests) == len(class) {
 					if pairing, ok := pairClassFromRecording(class, classTests, sp.info, sp.recordedResp); ok {
+						consistent := true
 						for _, n := range class {
-							s.recordedPaired[n] = pairing[n]
+							if pairing[n] == "" || pairing[n] != consumer[n] {
+								consistent = false
+								break
+							}
 						}
-						continue
+						if consistent {
+							for _, n := range class {
+								s.recordedPaired[n] = pairing[n]
+							}
+							continue
+						}
 					}
 				}
-				// No unique pairing from recording: if requests are byte-identical
-				// (exact match, len(L) == 0), serve in recorded order and label
-				// the tests 'order assumed' instead of failing or claiming proven.
-				if len(L) == 0 {
-					for _, n := range class {
-						s.orderAssumed[n] = true
-					}
-					continue
-				}
+				// No unique pairing from the recording: never pass green by
+				// luck on recorded/execution order when two overlapping calls
+				// have identical requests and different answers. Fall through
+				// to mark the entire class ambiguous (naming all candidates).
 			}
 			for _, n := range class {
 				classNote[n] = class
