@@ -107,11 +107,13 @@ func TestStrictSigV4NeverComparesTheAccessKeyOrTheDate(t *testing.T) {
 	}
 }
 
-// What does not parse as SigV4 on either side, and every other scheme, is
-// compared whole, as before.
+// What does not parse as SigV4 on either side (or changes Basic username /
+// auth scheme) is refused; rotated Bearer tokens are handled by dynamic
+// credential matching (TestDynamicHTTP_CredentialHeaders) when auto-header
+// matching is enabled.
 func TestStrictSigV4ComparesAnythingElseWhole(t *testing.T) {
 	for _, tc := range []struct{ name, rec, live string }{
-		{"bearer", "Bearer token-1", "Bearer token-2"},
+		{"basic different user", "Basic YWxpY2U6c2VjcmV0", "Basic Ym9iOnNlY3JldA=="},
 		{"sigv4a", strings.Replace(sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(1)), sigV4Algorithm, "AWS4-ECDSA-P256-SHA256", 1), strings.Replace(sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(2)), sigV4Algorithm, "AWS4-ECDSA-P256-SHA256", 1)},
 		{"short signature", strings.Replace(sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(1)), sig(1), "abc", 1), sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(2))},
 		{"another field", sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(1)) + ", Extra=1", sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(2)) + ", Extra=1"},

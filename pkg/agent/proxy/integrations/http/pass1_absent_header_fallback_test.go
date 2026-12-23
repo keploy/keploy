@@ -38,6 +38,14 @@ func (s *stubPass1ToleratorDb) GetSessionMocks() ([]*models.Mock, error) {
 	return s.session, nil
 }
 
+func (s *stubPass1ToleratorDb) GetFilteredMocks() ([]*models.Mock, error) {
+	return s.GetPerTestMocksInWindow()
+}
+
+func (s *stubPass1ToleratorDb) GetUnFilteredMocks() ([]*models.Mock, error) {
+	return s.session, nil
+}
+
 func (s *stubPass1ToleratorDb) DeleteFilteredMock(m models.Mock) bool {
 	if s.deletedPerTest == nil {
 		s.deletedPerTest = map[string]bool{}
@@ -73,6 +81,8 @@ type bareCorpusDb struct {
 
 func (b *bareCorpusDb) GetPerTestMocksInWindow() ([]*models.Mock, error) { return b.perTest, nil }
 func (b *bareCorpusDb) GetSessionMocks() ([]*models.Mock, error)         { return b.session, nil }
+func (b *bareCorpusDb) GetFilteredMocks() ([]*models.Mock, error)        { return b.perTest, nil }
+func (b *bareCorpusDb) GetUnFilteredMocks() ([]*models.Mock, error)      { return b.session, nil }
 func (b *bareCorpusDb) DeleteFilteredMock(models.Mock) bool              { return true }
 func (b *bareCorpusDb) MarkMockAsUsed(models.Mock) bool                  { return true }
 func (b *bareCorpusDb) UpdateUnFilteredMock(_, _ *models.Mock) bool      { return true }

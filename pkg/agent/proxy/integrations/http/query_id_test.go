@@ -29,7 +29,7 @@ func TestAnotherIDInTheQueryIsNamedAndItsNoiseMakesTheRecordingItsOwn(t *testing
 		{"a uuid query id", "/orders?id=" + queryUUID1 + "&keploy-run=1", "/orders?id=" + queryUUID2 + "&keploy-run=2", []string{uuid}},
 		{"a 14-digit query id", "/orders?id=12345678901234", "/orders?id=98765432109876", []string{`^[0-9]{10,}$`}},
 		{"a path id and a query uuid", "/users/1?v=" + queryUUID1, "/users/3?v=" + queryUUID2, []string{`^/users/[0-9]+$`, uuid}},
-		{"a token id beside a page that is the same", "/orders?page=2&ref=ord_8ab071aa4d5a130a", "/orders?page=2&ref=ord_dcce109751713323", []string{ordHex16}},
+		{"a token id beside a page that is the same", "/orders?page=2&ref=ord_00000000000000a1", "/orders?page=2&ref=ord_00000000000000a2", []string{ordHex16}},
 		{"a Stripe-like customer query id", "/customers?id=cus_NffrFeUfNV2Hib", "/customers?id=cus_Qa1b2C3d4E5f6G", []string{cusAlnum14}},
 		{"two uuid ids, one entry", "/orders?a=" + queryUUID1 + "&b=" + queryUUID1, "/orders?a=" + queryUUID2 + "&b=" + queryUUID2, []string{uuid}},
 		{"a repeated parameter, one member differs", "/orders?tag=a&tag=" + queryUUID1, "/orders?tag=" + queryUUID2 + "&tag=a", []string{uuid}},

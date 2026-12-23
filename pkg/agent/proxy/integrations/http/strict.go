@@ -235,6 +235,18 @@ func sameDestinationMocks(live destination, mocks []*models.Mock) []*models.Mock
 // connection took the recording first; comparedPool is the set the miss
 // report says was compared.
 func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
+	return h.strictServeMode(ctx, input, pool, comparedPool, mockDb, n, statefulMocks, false)
+}
+
+// strictServeWithDynamic is strictServe for normal replay misses in
+// matchCascade: on zero exact fits, it consults dynamicValServe before
+// diagnosing a strict miss. Exact-only callers (exactOnly after a failed
+// variable binding, serveExactWorkerOnMovedRound) keep calling strictServe.
+func (h *HTTP) strictServeWithDynamic(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
+	return h.strictServeMode(ctx, input, pool, comparedPool, mockDb, n, statefulMocks, true)
+}
+
+func (h *HTTP) strictServeMode(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks, allowDynamic bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
 	live := liveDestination(ctx, input)
 	pool = filterKeptForRepeats(mockDb, input.body, pool)
 	fits, err := strictFits(ctx, input, live, pool, n, h.verifying())
@@ -242,6 +254,25 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 		return nil, nil, false, err
 	}
 	if len(fits) == 0 {
+		if allowDynamic {
+			// Strictly on a normal replay miss, check if one recording differs
+			// solely in closed-allowlist dynamic per-run values via the shared
+			// dynamicval package, echoing matched IDs into the served response.
+			dynServed, dynAns, dynRetry, dynErr := h.dynamicValServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks)
+			if dynErr != nil {
+				return nil, nil, false, dynErr
+			}
+			if dynRetry {
+				return nil, nil, true, nil
+			}
+			if dynAns != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAns}, false, nil
+			}
+			if dynServed != nil {
+				return dynServed, nil, false, nil
+			}
+		}
+
 		// A miss: find the closest recording in pool, matching strictCompare's
 		// order and tie-breaking without comparing recordings that cannot beat
 		// the closest already found.
@@ -428,6 +459,17 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	if !claimed {
 		return nil, nil, true, nil
 	}
+	recordStrictServedAbsentExcusals(ctx, picked, input, n)
+	if commit != nil {
+		commit()
+	}
+	return served, nil, false, nil
+}
+
+// recordStrictServedAbsentExcusals records absent-header audit evidence for a
+// served mock whenever strictDiff excused absent recorded headers via
+// AbsentPropagatedMatcher or AbsentNamesMatcher.
+func recordStrictServedAbsentExcusals(ctx context.Context, picked *models.Mock, input *req, n strictNoise) {
 	if n.absent != nil {
 		if absentOK := n.absent.AbsentOK(picked); absentOK != nil {
 			if keys := excusedAbsentHeadersForStrict(picked, input.header, n.header, n.headerPats, absentOK); len(keys) > 0 {
@@ -440,10 +482,6 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 			n.absentNames.RecordExcusedAbsentHeaderNames(picked, exc)
 		}
 	}
-	if commit != nil {
-		commit()
-	}
-	return served, nil, false, nil
 }
 
 // nearest is a recording the strict comparison found closest to a call: the

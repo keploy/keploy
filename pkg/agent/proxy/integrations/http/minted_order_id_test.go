@@ -46,7 +46,17 @@ func TestATestMintedIDIsNeverAnsweredAsTheCallsOwn(t *testing.T) {
 	t.Run("on", func(t *testing.T) {
 		h := newHTTP()
 		db := recordings(t, h)
-		for _, raw := range []string{createOrder(newPen, "pen"), createOrder(newBook, "book"), getOrder(newBook)} {
+		// POST /orders for "pen" has a unique recording whose only diff is a
+		// freshly minted ord-<16-hex> ID not shared across other recordings ->
+		// matched and echoed with live newPen (never recPen).
+		penGot := serveReported(t, h, db, createOrder(newPen, "pen"))
+		if penGot.status != 201 || !strings.Contains(penGot.body, newPen) || strings.Contains(penGot.body, recPen) || strings.Contains(penGot.body, recBook) {
+			t.Errorf("POST /orders (pen) expected 201 echoing %q without leaking recorded IDs, got %d %q", newPen, penGot.status, penGot.body)
+		}
+		// Known-value guard: recBook appears across 2 distinct recorded mocks
+		// (POST + GET), so without a variable binding it stays strictly refused
+		// and never serves another call's recording.
+		for _, raw := range []string{createOrder(newBook, "book"), getOrder(newBook)} {
 			call, _, _ := strings.Cut(raw, " HTTP/1.1")
 			got := serveReported(t, h, db, raw)
 			if strings.Contains(got.body, recBook) || strings.Contains(got.body, recPen) {

@@ -877,6 +877,11 @@ func canaryTraffic(t *testing.T) map[integrations.IntegrationType][]canaryExchan
 						fmt.Sprintf("%x\r\n%s\r\n", len(`{"token":"`+s+`"}`), `{"token":"`+s+`"}`) + "0\r\n\r\n")),
 					srv(canaryHTTPResponse("Content-Type: application/json\r\n", `{"stored":"`+s+`"}`)),
 				},
+				// Both Authorization Bearer and body.token are dynamic per-run
+				// tokens; drift the path too so the strict near-miss is refused.
+				near: func(x canaryExchange) canaryExchange {
+					return x.with(nearSecret).replaced("/v1/upload ", "/v1/uploaX ")
+				},
 			},
 			{
 				name: "a request that waits for 100 Continue before its body",
@@ -886,6 +891,11 @@ func canaryTraffic(t *testing.T) map[integrations.IntegrationType][]canaryExchan
 					srv([]byte("HTTP/1.1 100 Continue\r\n\r\n")),
 					cli([]byte(`{"token":"` + s + `"}`)),
 					srv(canaryHTTPResponse("Content-Type: application/json\r\n", `{"stored":"`+s+`"}`)),
+				},
+				// Both Authorization Bearer and body.token are dynamic per-run
+				// tokens; drift the path too so the strict near-miss is refused.
+				near: func(x canaryExchange) canaryExchange {
+					return x.with(nearSecret).replaced("/v1/upload ", "/v1/uploaX ")
 				},
 			},
 			{

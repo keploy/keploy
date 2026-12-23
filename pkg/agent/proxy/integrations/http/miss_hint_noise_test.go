@@ -35,7 +35,8 @@ func missIn(t *testing.T, on, noAuto bool, cfg map[string]map[string][]string, r
 	t.Helper()
 	noise := NewRequestNoise(zap.NewNop(), models.OutgoingOptions{NoiseConfig: cfg, DisableAutoHeaderNoise: noAuto})
 	db := &mockMemDb{mocks: recs, updateUnFilteredReturn: true}
-	ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", liveHdr, liveBody), db, noise.Header, noise.Body, noise.URL, true)
+	ctx := withRequestNoiseContext(context.Background(), noise)
+	ok, _, diag, err := newHTTP().match(ctx, sent("/x", liveHdr, liveBody), db, noise.Header, noise.Body, noise.URL, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -650,7 +651,7 @@ func TestTheHintOffersNoAuthorizationNoise(t *testing.T) {
 		hint            string
 		noise           string // the header whose noise, declared, serves the call
 	}{
-		{name: "a Bearer Authorization drifted, switch on", on: true,
+		{name: "a Bearer Authorization drifted, switch on", on: true, noAuto: true,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr("Authorization", "Bearer u"),
 			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindValueChanged}, hint: drifted, noise: "authorization"},
 		{name: "a recorded Bearer Authorization missing, switch on", on: true,
@@ -659,10 +660,10 @@ func TestTheHintOffersNoAuthorizationNoise(t *testing.T) {
 		{name: "a Bearer Authorization only the call carries, switch on", on: true,
 			recHdr: hdr(), liveHdr: hdr("Authorization", "Bearer u"),
 			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindMissingInMock}, hint: structural, noise: "authorization"},
-		{name: "a Bearer Authorization drifted beside another Bearer recording, switch on", on: true, other: bearer,
+		{name: "a Bearer Authorization drifted beside another Bearer recording, switch on", on: true, noAuto: true, other: bearer,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr("Authorization", "Bearer u"),
 			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindValueChanged}, hint: drifted, noise: "authorization"},
-		{name: "a Bearer Authorization drifted beside a signed recording, switch on", on: true, other: signed,
+		{name: "a Bearer Authorization drifted beside a signed recording, switch on", on: true, noAuto: true, other: signed,
 			recHdr: hdr("Authorization", "Bearer t"), liveHdr: hdr("Authorization", "Bearer u"),
 			diff: models.MockFieldDiff{Path: "header.authorization", Kind: models.DiffKindValueChanged}, hint: drifted, noise: "authorization"},
 		{name: "a recorded Bearer Authorization missing beside a signed recording, switch on", on: true, other: signed,

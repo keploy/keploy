@@ -22,6 +22,8 @@ type stubAbsentNamesMemDb struct {
 
 func (s *stubAbsentNamesMemDb) GetPerTestMocksInWindow() ([]*models.Mock, error) { return nil, nil }
 func (s *stubAbsentNamesMemDb) GetSessionMocks() ([]*models.Mock, error)         { return nil, nil }
+func (s *stubAbsentNamesMemDb) GetFilteredMocks() ([]*models.Mock, error)        { return nil, nil }
+func (s *stubAbsentNamesMemDb) GetUnFilteredMocks() ([]*models.Mock, error)      { return nil, nil }
 
 func (s *stubAbsentNamesMemDb) BackgroundRecordings(kind models.Kind) []models.BackgroundRecording {
 	if kind != models.HTTP {

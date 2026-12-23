@@ -304,9 +304,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			noise := requestNoiseFor(h.Logger, opts)
 			headerNoise, bodyNoise, urlNoise := noise.Header, noise.Body, noise.URL
 			input.headerValueOnly = noise.HeaderValueOnly
-			if noise.HasAbsentHeaderBucket() {
-				reqCtx = withAbsentHeaderBucket(reqCtx, noise.absentBucket())
-			}
+			reqCtx = withRequestNoiseContext(reqCtx, noise)
 
 			if ce := h.Logger.Check(zap.DebugLevel, "header noise"); ce != nil {
 				ce.Write(zap.Any("header noise", headerNoise))
@@ -1290,9 +1288,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 	noise := requestNoiseFor(h.Logger, opts)
 	headerNoise, bodyNoise, urlNoise := noise.Header, noise.Body, noise.URL
 	input.headerValueOnly = noise.HeaderValueOnly
-	if noise.HasAbsentHeaderBucket() {
-		reqCtx = withAbsentHeaderBucket(reqCtx, noise.absentBucket())
-	}
+	reqCtx = withRequestNoiseContext(reqCtx, noise)
 
 	db := mockDb
 	call = integrations.MarkCallRound(mockDb)
@@ -1481,11 +1477,12 @@ type RequestNoise struct {
 	// still enforced (credential/signature/CSRF/idempotency headers from
 	// models.FlakyValueOnlyHeaders when auto header noise is enabled and not
 	// overridden by user header noise).
-	HeaderValueOnly   map[string]bool
-	Body              map[string][]string
-	URL               []string
-	AbsentNames       map[string]struct{}
-	AbsentNamesByHost map[string]map[string]struct{}
+	HeaderValueOnly        map[string]bool
+	Body                   map[string][]string
+	URL                    []string
+	AbsentNames            map[string]struct{}
+	AbsentNamesByHost      map[string]map[string]struct{}
+	DisableAutoHeaderNoise bool
 }
 
 type headerValueOnlyKey struct{}
@@ -1546,6 +1543,39 @@ func absentHeaderBucketFrom(ctx context.Context) models.RequestHeaderAbsentNoise
 	}
 	b, _ := ctx.Value(absentHeaderBucketKey{}).(models.RequestHeaderAbsentNoise)
 	return b
+}
+
+type disableAutoHeaderNoiseKey struct{}
+
+func withDisableAutoHeaderNoise(ctx context.Context, disabled bool) context.Context {
+	if !disabled {
+		return ctx
+	}
+	return context.WithValue(ctx, disableAutoHeaderNoiseKey{}, true)
+}
+
+func disableAutoHeaderNoiseFrom(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	disabled, _ := ctx.Value(disableAutoHeaderNoiseKey{}).(bool)
+	return disabled
+}
+
+// withRequestNoiseContext attaches all per-request RequestNoise options
+// (value-only headers, absent-header bucket, and DisableAutoHeaderNoise) onto
+// ctx in one place so every matcher entry point sees the exact same policy.
+func withRequestNoiseContext(ctx context.Context, noise RequestNoise) context.Context {
+	if len(noise.HeaderValueOnly) > 0 {
+		ctx = withHeaderValueOnly(ctx, noise.HeaderValueOnly)
+	}
+	if noise.HasAbsentHeaderBucket() {
+		ctx = withAbsentHeaderBucket(ctx, noise.absentBucket())
+	}
+	if noise.DisableAutoHeaderNoise {
+		ctx = withDisableAutoHeaderNoise(ctx, true)
+	}
+	return ctx
 }
 
 // foldNoiseKeys returns a copy of src with its keys lowercased, merging keys
@@ -1700,12 +1730,13 @@ func NewRequestNoise(logger *zap.Logger, opts models.OutgoingOptions) RequestNoi
 	// present-header value comparison never consult it.
 	absentBucket := models.ParseRequestHeaderNoise(opts.NoiseConfig)
 	return RequestNoise{
-		Header:            headerNoise,
-		HeaderValueOnly:   headerValueOnly,
-		Body:              bodyNoise,
-		URL:               urlNoise,
-		AbsentNames:       absentBucket.AppWide,
-		AbsentNamesByHost: absentBucket.ByHost,
+		Header:                 headerNoise,
+		HeaderValueOnly:        headerValueOnly,
+		Body:                   bodyNoise,
+		URL:                    urlNoise,
+		AbsentNames:            absentBucket.AppWide,
+		AbsentNamesByHost:      absentBucket.ByHost,
+		DisableAutoHeaderNoise: opts.DisableAutoHeaderNoise,
 	}
 }
 

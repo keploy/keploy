@@ -126,9 +126,7 @@ func (h *HTTP) variableMatch(ctx context.Context, scope VariableScope, call Vari
 	if len(withVars) == 0 {
 		return VariableResult{Outcome: VariableNone, Rest: rest}, nil, nil
 	}
-	if len(noise.HeaderValueOnly) > 0 {
-		ctx = withHeaderValueOnly(ctx, noise.HeaderValueOnly)
-	}
+	ctx = withRequestNoiseContext(ctx, noise)
 	hits, problem, err := h.variablePass(ctx, call.req(), withVars, scope.s, noise.Header, noise.Body, noise.URL)
 	if err != nil {
 		return VariableResult{}, nil, err

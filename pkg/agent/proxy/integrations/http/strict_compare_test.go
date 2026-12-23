@@ -120,13 +120,22 @@ func TestStrictComparesHeaderValues(t *testing.T) {
 	}
 }
 
-// Under the switch the credentials leave the static list and are compared;
-// without it Authorization is noise, as before.
+// Under the switch the credentials leave the static presence list: missing a
+// recorded credential always misses, and with auto-header matching disabled
+// (--disableAutoHeaderNoise) every credential value is compared literally.
+// Rotated credentials present on both sides with the same scheme are covered
+// by TestDynamicHTTP_CredentialHeaders.
 func TestStrictComparesCredentials(t *testing.T) {
+	noAutoCtx := withDisableAutoHeaderNoise(context.Background(), true)
 	for _, h := range models.CredentialHeaders {
 		rec := recorded("m", "/v1/charge", map[string]string{h: "rec-value"}, "")
-		if got, diag := strictMatch(t, sent("/v1/charge", map[string]string{h: "other-value"}, ""), nil, nil, nil, rec); got != nil {
-			t.Fatalf("%s: another credential was served", h)
+		if got, diag := strictMatch(t, sent("/v1/charge", map[string]string{}, ""), nil, nil, nil, rec); got != nil {
+			t.Fatalf("%s: missing credential was served", h)
+		} else if !hasField(differs(diag), "header."+h) {
+			t.Fatalf("%s missing: differs %v", h, differs(diag))
+		}
+		if got, diag := strictMatchIn(t, noAutoCtx, sent("/v1/charge", map[string]string{h: "other-value"}, ""), nil, nil, nil, rec); got != nil {
+			t.Fatalf("%s: another credential was served with auto-header noise disabled", h)
 		} else if !hasField(differs(diag), "header."+h) {
 			t.Fatalf("%s: differs %v", h, differs(diag))
 		}

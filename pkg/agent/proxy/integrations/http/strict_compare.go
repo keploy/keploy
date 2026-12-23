@@ -98,6 +98,9 @@ type strictNoise struct {
 	// absentBucket is the parsed "requestheader" noise bucket ("may be absent"
 	// only; never affects present-header value comparison).
 	absentBucket models.RequestHeaderAbsentNoise
+	// disableAutoHeaderNoise mirrors models.OutgoingOptions.DisableAutoHeaderNoise
+	// so dynamic header matching respects --disableAutoHeaderNoise uniformly.
+	disableAutoHeaderNoise bool
 }
 
 // guardsPlace reports whether keploy.yml's entry with patterns names the
@@ -134,7 +137,9 @@ func (h *HTTP) newStrictNoise(headerNoise, bodyNoise map[string][]string, urlNoi
 }
 
 func (h *HTTP) newStrictNoiseFor(ctx context.Context, input *req, headerNoise, bodyNoise map[string][]string, urlNoise []string) strictNoise {
-	return h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withValueOnly(headerValueOnlyFor(ctx, input))
+	n := h.newStrictNoise(headerNoise, bodyNoise, urlNoise).withValueOnly(headerValueOnlyFor(ctx, input))
+	n.disableAutoHeaderNoise = disableAutoHeaderNoiseFrom(ctx)
+	return n
 }
 
 func (n strictNoise) withValueOnly(m map[string]bool) strictNoise {
@@ -524,6 +529,12 @@ func (k strictKnown) redacted(recorded string) bool {
 type strictField struct {
 	diff  models.MockFieldDiff
 	shape string
+	// rawExpected and rawActual retain scalar leaf values when diff.Expected /
+	// diff.Actual are redacted for array-element reports (risk containing "[]"),
+	// allowing miss-time dynamicval matching on array leaves without altering
+	// report output.
+	rawExpected string
+	rawActual   string
 	// why is, of a read of the application's clock a replay refused
 	// (clockDiffs), the reason learn.CheckClockRead gives; of a field
 	// keploy.yml's noise guards with patterns a side is outside of, that
@@ -2551,7 +2562,9 @@ func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape strin
 		}
 		if strings.Contains(risk, "[]") {
 			// Elements of an array share one name, so the values would not
-			// say which element changed: the field alone.
+			// say which element changed: the field alone. Preserve raw values
+			// on strictField for miss-time dynamicval evaluation.
+			f.rawExpected, f.rawActual = f.diff.Expected, f.diff.Actual
 			f.diff.Expected, f.diff.Actual = "", ""
 		}
 		*out = append(*out, f)

@@ -1049,7 +1049,7 @@ func (h *HTTP) matchCascade(ctx context.Context, input *req, mockDb, base integr
 			}
 			return matched, served, diag, nil
 		}
-		served, diag, retry, err := h.strictServe(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
+		served, diag, retry, err := h.strictServeWithDynamic(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
 		if errors.Is(err, errClaimPreempted) {
 			return false, nil, nil, nil
 		}

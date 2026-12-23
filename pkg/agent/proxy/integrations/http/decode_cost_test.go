@@ -53,7 +53,7 @@ func requestNoiseCases() map[string]models.OutgoingOptions {
 // sortedRequestNoise is n with its URL patterns and each header's patterns
 // sorted: NewRequestNoise lists them in its maps' iteration order.
 func sortedRequestNoise(n RequestNoise) RequestNoise {
-	out := RequestNoise{Body: n.Body}
+	out := RequestNoise{Body: n.Body, DisableAutoHeaderNoise: n.DisableAutoHeaderNoise}
 	if n.HeaderValueOnly != nil {
 		out.HeaderValueOnly = make(map[string]bool, len(n.HeaderValueOnly))
 		for k, v := range n.HeaderValueOnly {
