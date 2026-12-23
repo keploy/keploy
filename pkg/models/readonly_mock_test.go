@@ -402,6 +402,16 @@ func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
 		{"quoted_ident_apostrophe_subquery_for_update", `SELECT "a'b" FROM orders WHERE EXISTS (SELECT 1 FROM locks WHERE id = 1 FOR UPDATE)`},
 		{"backtick_ident_apostrophe_subquery_lock", "SELECT `a'b` FROM orders WHERE EXISTS (SELECT 1 FROM locks WHERE id = 1 LOCK IN SHARE MODE)"},
 		{"backslash_quote_desync_udf", "SELECT '\\', my_evil_fn(42), '\"' -- \"\nFROM orders"},
+		{"pg_hash_op_for_update", "SELECT id FROM orders WHERE (id # 1) > 0 FOR UPDATE"},
+		{"pg_hash_op_multi_delete", "SELECT id FROM orders WHERE (id # 1) > 0; DELETE FROM orders"},
+		{"pg_jsonb_hash_op_udf", "SELECT data #> '{a}', my_evil_fn(id)\nFROM orders"},
+		{"pg_dash_comment_no_space_udf", "SELECT id --'\n, my_evil_fn(id) --'\nFROM orders"},
+		{"pg_nested_block_comment_udf", "SELECT id /* /* */ ' */ , my_evil_fn(id) /* /* */ ' */ FROM orders"},
+		{"non_ascii_fn_cafe", "SELECT café(id) FROM orders"},
+		{"non_ascii_fn_e", "SELECT é(id) FROM orders"},
+		{"non_ascii_fn_suffix", "SELECT my_fn_é(42) FROM orders"},
+		{"unspaced_into_quoted_table", `SELECT id INTO"backup_tbl" FROM orders`},
+		{"unspaced_into_mysql_var", "SELECT id INTO@x FROM orders"},
 		{"spaced_schema_fn", "SELECT public . count(id) FROM orders"},
 	} {
 		if IsReadOnlyDataMock(makePGQueryMock("pg-"+tc.name, tc.sql)) {

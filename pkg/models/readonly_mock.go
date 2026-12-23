@@ -305,6 +305,9 @@ var strictReadOnlySQLFunctions = map[string]bool{
 // TVF/LATERAL in FROM/JOIN) PLUS a strict allowlist on every function call
 // anywhere in the statement.
 func isStrictReadOnlySQLSelect(sql string) bool {
+	if sqlHasRawLexerHazard(sql) {
+		return false
+	}
 	if !isReadOnlySQLSelect(sql) {
 		return false
 	}
@@ -316,6 +319,82 @@ func isStrictReadOnlySQLSelect(sql string) bool {
 		return false
 	}
 	return sqlCallsOnlyAllowlistedPureFunctions(norm)
+}
+
+// sqlHasRawLexerHazard runs BEFORE normalizeSQLForReadCheck to reject raw SQL
+// constructs whose comment or quote semantics diverge between PostgreSQL and
+// MySQL:
+//   - '#' outside quotes (PostgreSQL operator vs MySQL line comment),
+//   - '--' outside quotes not followed by whitespace/EOF (PostgreSQL vs MySQL),
+//   - nested or unclosed '/*' block comments (PostgreSQL nested comments), and
+//   - backslashes or unclosed quotes inside '...', "...", or `...`.
+func sqlHasRawLexerHazard(sql string) bool {
+	n := len(sql)
+	for i := 0; i < n; {
+		ch := sql[i]
+		if ch == '\'' || ch == '"' || ch == '`' {
+			quote := ch
+			i++
+			closed := false
+			for i < n {
+				if sql[i] == '\\' {
+					return true
+				}
+				if sql[i] == quote {
+					if i+1 < n && sql[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return true
+			}
+			continue
+		}
+		if ch == '#' {
+			return true
+		}
+		if ch == '-' && i+1 < n && sql[i+1] == '-' {
+			if i+2 < n {
+				next := sql[i+2]
+				if next != ' ' && next != '\t' && next != '\r' && next != '\n' {
+					return true
+				}
+			}
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			i += 2
+			closed := false
+			for i+1 < n {
+				if sql[i] == '/' && sql[i+1] == '*' {
+					// Reject nested block comment opener fail-closed.
+					return true
+				}
+				if sql[i] == '*' && sql[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return true
+			}
+			continue
+		}
+		i++
+	}
+	return false
 }
 
 // sqlHasDollarQuoteOrSubqueryLockOutsideStrings fails closed on:
@@ -415,6 +494,9 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 		i++
 	}
 	for i := 0; i < len(words); i++ {
+		if words[i] == "INTO" {
+			return true
+		}
 		if words[i] == "FOR" {
 			if i+1 < len(words) && (words[i+1] == "UPDATE" || words[i+1] == "SHARE") {
 				return true
@@ -525,7 +607,7 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 }
 
 func isSQLIdentStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80
 }
 
 func isSQLIdentPart(b byte) bool {
