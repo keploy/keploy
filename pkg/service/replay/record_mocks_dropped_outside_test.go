@@ -158,10 +158,9 @@ func TestRunTestSet_ALookupTheAppMakesAsItStopsIsNamedBesideTheDropWithTheSwitch
 	}
 }
 
-// Under the switch a call no test owns that counts (a write the application
-// made as it started) leaves a set whose recording dropped mocks not judged,
-// its reason naming the drop; a start-up lookup beside it, which fails
-// nothing, does not name the drop again.
+// A counted call no test owns (a late in-test call) leaves a set whose
+// recording dropped mocks not judged, its reason naming the drop; a start-up
+// lookup beside it, which fails nothing, does not name the drop again.
 func TestRunTestSet_ACountedCallAndAStartupLookupNameTheDropOnceUnderTheSwitch(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
 	withSetDir(t, h)
@@ -169,8 +168,9 @@ func TestRunTestSet_ACountedCallAndAStartupLookupNameTheDropOnceUnderTheSwitch(t
 	h.replayer.testSetConf = droppedRecordingConf{d: loginDropped()}
 	h.instr.mockErrorsFor = misses(func() ([]models.UnmatchedCall, error) {
 		lookup, _ := startupLookupMiss()
-		write, _ := beforeFirst()
-		return append(lookup, write...), nil
+		late := []models.UnmatchedCall{{Protocol: "Mongo", ActualSummary: "insert on events", Destination: "mongo:27017",
+			Kind: models.MissInTest, Late: true, MadeIn: "test-1"}}
+		return append(lookup, late...), nil
 	})
 
 	status := h.run(t)

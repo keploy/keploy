@@ -7,8 +7,6 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/utils"
-	"go.uber.org/zap"
 )
 
 // The calls a test set's application made after its last test that no mock
@@ -119,18 +117,4 @@ func describeUnclaimedForLog(c models.UnmatchedCall) string {
 		s += " to " + models.TaggedHostLogName(c.Destination, c.HostTag)
 	}
 	return s
-}
-
-// logUnclaimed says, at ERROR, each call that fails the set.
-func (r *Replayer) logUnclaimed(testSetID string, calls []models.UnmatchedCall) {
-	for _, c := range calls {
-		r.logger.Error("test-set failed: the application made a call after its last test that no mock answered",
-			zap.String("test-set", testSetID),
-			zap.String("protocol", c.Protocol),
-			zap.String("call", models.UnmatchedCallLogShape(c)),
-			utils.PathTagField(c.PathTag),
-			zap.String("destination", models.HostShape(c.Destination)), utils.HostTagField(c.HostTag),
-			zap.Strings("differs", models.FieldShapes(c.Differs)),
-			zap.String("next_step", "a call the application starts after it has answered a test (a fire-and-forget publish or write) is no test's; it changed or is new since the recording: fix the application, or re-record if the change is intended"))
-	}
 }

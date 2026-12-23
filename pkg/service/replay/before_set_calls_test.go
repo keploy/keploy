@@ -1,18 +1,18 @@
 package replay
 
 import (
-	"strings"
 	"sync/atomic"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
-// F2: a call the application makes as it starts, before its set's first test,
-// that no mock answered is the set's, no test's. Under the proven switch the
-// agent hands it to the first test's read marked as made before the set
-// (BeforeSet), and it fails the set, named, charging no test. It was dropped
-// with a warning, and such a set passed.
+// A call the application makes as it starts, before its set's first test,
+// that no mock answered is reported in TestReport.OutsideTestMisses with ONE
+// clear Info notice and charges no test; it never fails a set whose tests
+// passed on their own calls.
 
 // beforeFirst is the first test's read: the write the application made as it
 // started, which no mock answered, handed over as the set's.
@@ -23,6 +23,8 @@ func beforeFirst() ([]models.UnmatchedCall, error) {
 
 func TestRunTestSet_ACallBeforeTheFirstTestThatNoMockAnsweredFailsTheSet(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
+	core, logs := observer.New(zap.InfoLevel)
+	h.replayer.logger = zap.New(core)
 	var reads atomic.Int32
 	h.instr.mockErrorsFor = counted(&reads, misses(beforeFirst))
 
@@ -40,37 +42,44 @@ func TestRunTestSet_ACallBeforeTheFirstTestThatNoMockAnsweredFailsTheSet(t *test
 	if reads.Load() != 3 {
 		t.Fatalf("%d reads of the agent's misses; want one per test and one after the last, no more", reads.Load())
 	}
-	if status != models.TestSetStatusFailed || rep.Status != string(models.TestSetStatusFailed) {
-		t.Fatalf("status %s (report %s); a call before the first test that no mock answered must fail the set", status, rep.Status)
+	if status != models.TestSetStatusPassed || rep.Status != string(models.TestSetStatusPassed) {
+		t.Fatalf("status %s (report %s); a call before the first test must not fail a set whose tests passed", status, rep.Status)
 	}
-	if len(rep.UnclaimedCalls) != 1 || rep.UnclaimedCalls[0].ActualSummary != "insert on events" || !rep.UnclaimedCalls[0].BeforeSet {
-		t.Fatalf("unclaimed calls %+v; want the insert, made before the set", rep.UnclaimedCalls)
+	if len(rep.UnclaimedCalls) != 0 {
+		t.Fatalf("unclaimed calls %+v; want none for outside-of-test startup call", rep.UnclaimedCalls)
 	}
-	if reason := rep.FailureReason; !strings.Contains(reason, "before the set's first test") || !strings.Contains(reason, "Mongo insert on events to mongo:27017") {
-		t.Fatalf("failure reason %q does not name the call", reason)
+	if len(rep.OutsideTestMisses) != 1 || rep.OutsideTestMisses[0].Call != "insert on events" || rep.OutsideTestMisses[0].When != models.OutsideBeforeFirstTest {
+		t.Fatalf("outsideTestMisses %+v; want the insert named before_first_test", rep.OutsideTestMisses)
+	}
+	if n := logs.FilterMessageSnippet("outside every test got no recorded answer (fail nothing)").Len(); n != 1 {
+		t.Fatalf("got %d Info outside-test summary lines, want 1", n)
 	}
 	if h.replayer.notJudged("test-set-0") {
-		t.Fatal("the set is marked not judged; it was judged, FAILED")
+		t.Fatal("the set is marked not judged; it was judged, PASSED")
 	}
 }
 
-// Made before the first test and after the last, both are named, and the set
-// fails once.
+// Made before the first test and after the last, both are named in
+// OutsideTestMisses and neither fails a set whose tests passed.
 func TestRunTestSet_CallsBeforeTheFirstTestAndAfterTheLastAreBothNamed(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(beforeFirst, nil, afterLast)
 
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s, want FAILED", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s, want PASSED", status)
 	}
 	rep := h.report.report
-	if len(rep.UnclaimedCalls) != 2 {
-		t.Fatalf("unclaimed calls %+v; want the insert and the publish", rep.UnclaimedCalls)
+	if len(rep.UnclaimedCalls) != 0 {
+		t.Fatalf("unclaimed calls %+v; want none", rep.UnclaimedCalls)
 	}
-	for _, want := range []string{"before the set's first test", "insert on events", "after the set's last test", "POST /publish"} {
-		if !strings.Contains(rep.FailureReason, want) {
-			t.Fatalf("failure reason %q does not say %q", rep.FailureReason, want)
-		}
+	if len(rep.OutsideTestMisses) != 2 {
+		t.Fatalf("outsideTestMisses %+v; want both the before_first_test insert and after_last_test publish", rep.OutsideTestMisses)
+	}
+	if rep.OutsideTestMisses[0].When != models.OutsideBeforeFirstTest || rep.OutsideTestMisses[0].Call != "insert on events" {
+		t.Fatalf("first outside miss %+v; want before_first_test insert on events", rep.OutsideTestMisses[0])
+	}
+	if rep.OutsideTestMisses[1].When != models.OutsideAfterLastTest || rep.OutsideTestMisses[1].Protocol != "HTTP" {
+		t.Fatalf("second outside miss %+v; want after_last_test HTTP publish", rep.OutsideTestMisses[1])
 	}
 }
 
@@ -102,11 +111,14 @@ func TestBeforeSetCallsAreTheSetsOwn(t *testing.T) {
 	if len(rest) != 1 || rest[0].ActualSummary != "GET /own" {
 		t.Fatalf("the test keeps %+v; want only its own call", rest)
 	}
-	if got := b.failing(); len(got) != 1 {
-		t.Fatalf("the set holds %+v; want the insert", got)
+	if got := b.failing(); len(got) != 0 {
+		t.Fatalf("before-set call must not be in failing(): %+v", got)
+	}
+	if got := b.outside(true); len(got) != 1 || got[0].ActualSummary != "insert on events" {
+		t.Fatalf("the set outside list holds %+v; want the insert", got)
 	}
 	b.reset()
-	if got := b.failing(); len(got) != 0 {
+	if got := b.outside(true); len(got) != 0 {
 		t.Fatalf("after the reset the set holds %+v; want nothing", got)
 	}
 }
@@ -116,11 +128,17 @@ func TestBeforeSetCallsAreTheSetsOwn(t *testing.T) {
 func TestRunTestSet_ACallBeforeTheFirstTestIsNotTheNextSetsToo(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(beforeFirst)
-	if status := h.runServing(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s, want FAILED", status)
+	if status := h.runServing(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s, want PASSED", status)
+	}
+	if len(h.report.report.OutsideTestMisses) != 1 {
+		t.Fatalf("first run outsideTestMisses %+v; want 1", h.report.report.OutsideTestMisses)
 	}
 	h.instr.mockErrorsFor = misses()
 	if status := h.runServing(t); status != models.TestSetStatusPassed {
-		t.Fatalf("the next run of the set is %s (reason %q); the previous run's call before its first test is not its", status, h.report.report.FailureReason)
+		t.Fatalf("the next run of the set is %s (reason %q)", status, h.report.report.FailureReason)
+	}
+	if len(h.report.report.OutsideTestMisses) != 0 {
+		t.Fatalf("next run outsideTestMisses %+v; the previous run's call before its first test is not its", h.report.report.OutsideTestMisses)
 	}
 }

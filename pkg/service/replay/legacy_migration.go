@@ -198,6 +198,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 		// Reset per-set mutable state populated by the learn pass.
 		r.exact = nil
 		r.setEnd, r.setEndCalls, r.setEndAnswers = nil, nil, nil
+		r.setCalls.reset()
 		r.setAppExit = models.AppError{}
 		r.setInternalErr = nil
 		r.setLearnPersisted = false
@@ -234,6 +235,7 @@ func (r *Replayer) maybeMigrateLegacyTestSet(ctx context.Context, testSetID, tes
 	r.finalAttempt = false
 	r.legacyMigrating = true
 	r.setEnd, r.setEndCalls, r.setEndAnswers = nil, nil, nil
+	r.setCalls.reset()
 	r.setAppExit = models.AppError{}
 	r.setInternalErr = nil
 	r.setLearnPersisted = false

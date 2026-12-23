@@ -69,7 +69,8 @@ func outsideLines(logs *observer.ObservedLogs) []observer.LoggedEntry {
 
 func TestRunTestSet_ACallBetweenTwoTestsFailsTheSetAndNoTest(t *testing.T) {
 	h := newPartialRunHarness(t, 3, 0)
-	logs := observeSetLogs(h)
+	core, logs := observer.New(zap.InfoLevel)
+	h.replayer.logger = zap.New(core)
 	h.instr.mockErrorsFor = misses(nil, betweenWrite)
 
 	status := h.run(t)
@@ -83,99 +84,67 @@ func TestRunTestSet_ACallBetweenTwoTestsFailsTheSetAndNoTest(t *testing.T) {
 			t.Fatalf("the call between the tests was charged to %s: %+v", r.TestCaseID, r.FailureInfo.UnmatchedCalls)
 		}
 	}
-	if status != models.TestSetStatusFailed || rep.Status != string(models.TestSetStatusFailed) {
-		t.Fatalf("status %s (report %s); a call between two tests that no mock answered must fail the set", status, rep.Status)
+	if status != models.TestSetStatusPassed || rep.Status != string(models.TestSetStatusPassed) {
+		t.Fatalf("status %s (report %s); a call between two tests must not fail a set whose tests passed", status, rep.Status)
 	}
-	if len(rep.UnclaimedCalls) != 1 {
-		t.Fatalf("unclaimed calls %+v; want the delete", rep.UnclaimedCalls)
+	if len(rep.UnclaimedCalls) != 0 {
+		t.Fatalf("unclaimed calls %+v; want none", rep.UnclaimedCalls)
 	}
-	if c := rep.UnclaimedCalls[0]; !c.Between || c.MadeAfter != "test-1" || c.MadeBefore != "test-2" {
-		t.Fatalf("the delete reads %+v; want it Between test-1 and test-2", c)
+	if len(rep.OutsideTestMisses) != 1 || rep.OutsideTestMisses[0].Protocol != "Mongo" || rep.OutsideTestMisses[0].Call != "delete on sessions" || rep.OutsideTestMisses[0].When != models.OutsideBetweenTests {
+		t.Fatalf("outsideTestMisses %+v; want Mongo delete on sessions between_tests", rep.OutsideTestMisses)
 	}
-	for _, want := range []string{"between two tests", models.KindOutsideEveryTest, "Mongo delete on sessions to mongo:27017", "made after test test-1 ended and before test test-2 began"} {
-		if !strings.Contains(rep.FailureReason, want) {
-			t.Fatalf("failure reason %q does not say %q", rep.FailureReason, want)
-		}
-	}
-	if strings.Contains(rep.FailureReason, "decided only after") {
-		t.Fatalf("failure reason %q says a late in-test call; there is none", rep.FailureReason)
-	}
-	lines := outsideLines(logs)
-	if len(lines) != 1 {
-		t.Fatalf("%d outside_every_test lines; want one: %+v", len(lines), logs.All())
-	}
-	f := lines[0].ContextMap()
-	for k, want := range map[string]string{
-		"test-set": "test-set-0", "protocol": "Mongo", "call": "delete on sessions", "destination": "{}:27017",
-		"after": "test-1", "before": "test-2", "closest": "", "made_in": "",
-		"facts": "no recording of this call in the set", "recorded": models.RecordedNone,
-		"next_step": "record the test set again in its place: " + recordAgainOf(h, "test-set-0"),
-	} {
-		if got := f[k]; got != want {
-			t.Errorf("line field %s = %v; want %q", k, got, want)
-		}
+	if n := logs.FilterMessageSnippet("outside every test got no recorded answer (fail nothing)").Len(); n != 1 {
+		t.Fatalf("got %d Info outside-test summary lines, want 1", n)
 	}
 	if h.replayer.notJudged("test-set-0") {
-		t.Fatal("the set is marked not judged; it was judged, FAILED")
+		t.Fatal("the set is marked not judged; it was judged, PASSED")
 	}
 }
 
-// A call between tests that came close to a recording names the recording
-// and the fields it differs in (their shapes, never a value), and says to
-// record again only if the application changed it on purpose.
+// A call between tests that came close to a recording names the closest
+// recording in OutsideTestMisses without failing a set whose tests passed.
 func TestRunTestSet_ACallBetweenTestsNamesItsClosestRecordingsFields(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
-	logs := observeSetLogs(h)
 	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "PUT /carts/9f1c2d3e-0a1b-4c5d-8e9f-a0b1c2d3e4f5", Destination: "carts:8080",
 			Kind: models.MissOutsideTest, Between: true, ClosestMock: "mock-7", Differs: []string{"body.items[0].qty"}}}, nil
 	})
 
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s, want FAILED", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s, want PASSED", status)
 	}
-	lines := outsideLines(logs)
-	if len(lines) != 1 {
-		t.Fatalf("%d outside_every_test lines; want one", len(lines))
+	rep := h.report.report
+	if len(rep.OutsideTestMisses) != 1 {
+		t.Fatalf("outsideTestMisses %+v; want 1", rep.OutsideTestMisses)
 	}
-	f := lines[0].ContextMap()
-	if f["after"] != "test-1" || f["before"] != "test-2" || f["closest"] != "mock-7" {
-		t.Fatalf("line %+v; want it between test-1 and test-2, closest mock-7", f)
-	}
-	if got := f["call"]; got != "PUT /{}/{}" {
-		t.Errorf("call %v; want its log shape, path values left out", got)
-	}
-	if got := f["facts"]; got != "the closest recording is mock-7, which it differs from in body.items[0].qty" {
-		t.Errorf("facts %v", got)
-	}
-	if got := f["next_step"]; got != "if the application changed this call on purpose, record the test set again in its place: "+recordAgainOf(h, "test-set-0") {
-		t.Errorf("next_step %v", got)
+	m := rep.OutsideTestMisses[0]
+	if m.When != models.OutsideBetweenTests || m.ClosestMock != "mock-7" || m.Call != "PUT /{}/{}" {
+		t.Fatalf("outsideTestMiss %+v; want between_tests, closest mock-7, call PUT /{}/{}", m)
 	}
 }
 
-// Several calls between tests fail the set once, each named.
+// Several calls between tests emit ONE Info notice naming all of them and do
+// not fail a set whose tests passed.
 func TestRunTestSet_SeveralCallsBetweenTestsFailTheSetOnceEachNamed(t *testing.T) {
 	h := newPartialRunHarness(t, 3, 0)
-	logs := observeSetLogs(h)
+	core, logs := observer.New(zap.InfoLevel)
+	h.replayer.logger = zap.New(core)
 	h.instr.mockErrorsFor = misses(nil, betweenWrite, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /audit", Destination: "audit:80", Kind: models.MissOutsideTest, Between: true}}, nil
 	})
 
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s, want FAILED", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s, want PASSED", status)
 	}
 	rep := h.report.report
-	if len(rep.UnclaimedCalls) != 2 {
-		t.Fatalf("unclaimed calls %+v; want the delete and the audit post", rep.UnclaimedCalls)
+	if len(rep.UnclaimedCalls) != 0 {
+		t.Fatalf("unclaimed calls %+v; want none", rep.UnclaimedCalls)
 	}
-	if c := rep.UnclaimedCalls[1]; c.MadeAfter != "test-2" || c.MadeBefore != "test-3" {
-		t.Fatalf("the audit post reads %+v; want it between test-2 and test-3", c)
+	if len(rep.OutsideTestMisses) != 2 {
+		t.Fatalf("outsideTestMisses %+v; want both the delete and the audit post", rep.OutsideTestMisses)
 	}
-	if !strings.Contains(rep.FailureReason, "made 2 call(s) between two tests") || strings.Count(rep.FailureReason, "between two tests") != 1 {
-		t.Fatalf("failure reason %q; want one clause naming both calls", rep.FailureReason)
-	}
-	if n := len(outsideLines(logs)); n != 2 {
-		t.Fatalf("%d outside_every_test lines; want one per call", n)
+	if n := logs.FilterMessageSnippet("2 calls outside every test got no recorded answer (fail nothing)").Len(); n != 1 {
+		t.Fatalf("got %d Info outside-test summary lines for 2 calls, want 1", n)
 	}
 	for _, r := range rep.Tests {
 		if r.Status != models.TestStatusPassed {
@@ -243,15 +212,18 @@ func TestSetCallsPlaceACallBetweenTestsByTheReads(t *testing.T) {
 	if rest := s.takeOf(gap, "test-2"); len(rest) != 0 {
 		t.Fatalf("the test keeps %+v; want nothing", rest)
 	}
-	if got := s.failing(); len(got) != 1 || got[0].MadeAfter != "test-1" || got[0].MadeBefore != "test-2" {
-		t.Fatalf("the set holds %+v; want the delete between test-1 and test-2", got)
+	if got := s.failing(); len(got) != 0 {
+		t.Fatalf("a call between tests must not be in failing(): %+v", got)
+	}
+	if got := s.outside(true); len(got) != 1 || got[0].MadeAfter != "test-1" || got[0].MadeBefore != "test-2" {
+		t.Fatalf("the set outside list holds %+v; want the delete between test-1 and test-2", got)
 	}
 	s.reset()
 	s.takeOf(gap, "test-1")
-	if got := s.failing(); len(got) != 1 || got[0].MadeAfter != "" || got[0].MadeBefore != "test-1" {
-		t.Fatalf("after the reset the set holds %+v; want it named before test-1 alone", got)
+	if got := s.outside(true); len(got) != 1 || got[0].MadeAfter != "" || got[0].MadeBefore != "test-1" {
+		t.Fatalf("after the reset the set outside list holds %+v; want it named before test-1 alone", got)
 	}
-	if w := betweenWhere(s.failing()[0]); w != "made before test test-1 began" {
+	if w := betweenWhere(s.outside(true)[0]); w != "made before test test-1 began" {
 		t.Fatalf("where %q", w)
 	}
 	if got := (&Replayer{}).recordAgainCommand("test-set-0"); got != (utils.RecordAgain{}) {
@@ -412,14 +384,14 @@ func TestRunTestSet_ABackgroundOrHeldLateCallIsNoOutsideLine(t *testing.T) {
 	}, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "Kafka", ActualSummary: "fetch orders", Kind: models.MissInTest, Late: true, MadeIn: "test-1", Held: true}}, nil
 	})
-	if status := h.run(t); status != models.TestSetStatusFailed {
-		t.Fatalf("status %s; want FAILED for the held call", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s; held call is notice-only matching v3.13.23", status)
 	}
 	if lines := outsideLines(logs); len(lines) != 0 {
 		t.Fatalf("a held call was said outside every test: %+v", lines)
 	}
-	if !strings.Contains(h.report.report.FailureReason, "held for a later test's recording") {
-		t.Fatalf("failure reason %q; want the held clause", h.report.report.FailureReason)
+	if len(h.report.report.OutsideTestMisses) != 2 {
+		t.Fatalf("outsideTestMisses %+v; want before_first_test and held_for_a_later_test", h.report.report.OutsideTestMisses)
 	}
 }
 
@@ -464,12 +436,11 @@ func TestRunTestSet_ASetFailedOnlyOutsideEveryTestSaysSo(t *testing.T) {
 		failed string
 		want   bool
 	}{
-		{name: "a call between two tests", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite}, want: true},
 		{name: "a late in-test call", reads: []func() ([]models.UnmatchedCall, error){nil, read(late)}, want: true},
-		{name: "a call between two tests and a test's own miss", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, read(own)}, want: true},
-		{name: "a call between two tests and one before the first", reads: []func() ([]models.UnmatchedCall, error){read(before), betweenWrite}},
-		{name: "a call between two tests and a held one", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, read(held)}},
-		{name: "a call between two tests and one after the last", reads: []func() ([]models.UnmatchedCall, error){nil, betweenWrite, nil, afterLast}},
+		{name: "a late in-test call and a test's own miss", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), read(own)}, want: true},
+		{name: "a late in-test call and a notice-only before-first call", reads: []func() ([]models.UnmatchedCall, error){read(before), read(late)}, want: true},
+		{name: "a late in-test call and a notice-only held one", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), read(held)}, want: true},
+		{name: "a late in-test call and a notice-only after-last call", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), nil, afterLast}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 3, 0)
@@ -544,9 +515,11 @@ func TestUnderTheSwitchASetWhoseWorkerScopeIsNotMadeIsNotOutsideOnly(t *testing.
 			h.mocks.filtered = []*models.Mock{httpAt("mock-boot", 500), httpAt("mock-a", 1010)}
 			mappingFile(t, h, nil)
 			h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, tc.made)}
-			h.instr.mockErrorsFor = misses(nil, betweenWrite)
+			h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
+				return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Kind: models.MissInTest, Late: true, MadeIn: "test-1"}}, nil
+			})
 			if got := h.run(t); got != models.TestSetStatusFailed {
-				t.Fatalf("set %s, want FAILED for the call between the tests", got)
+				t.Fatalf("set %s, want FAILED for the late in-test call", got)
 			}
 			rep := h.report.report
 			if rep.OutsideOnly != tc.want {

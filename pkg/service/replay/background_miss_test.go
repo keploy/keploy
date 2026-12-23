@@ -37,6 +37,10 @@ func TestABackgroundMissFailsNoTestAndNoSet(t *testing.T) {
 	before.Kind, before.Recorded, before.BeforeSet = models.MissOutsideTest, 0, true
 	ownBefore := own
 	ownBefore.Kind, ownBefore.BeforeSet = models.MissOutsideTest, true
+	ownLate := own
+	ownLate.Kind, ownLate.Late, ownLate.MadeIn = models.MissInTest, true, "test-1"
+	bgLate := poll
+	bgLate.Kind, bgLate.Late, bgLate.MadeIn = models.MissInTest, true, "test-1"
 	if rest := set.take([]models.UnmatchedCall{before}); len(rest) != 0 {
 		t.Fatalf("the set's background call stayed with the test: %+v", rest)
 	}
@@ -44,8 +48,15 @@ func TestABackgroundMissFailsNoTestAndNoSet(t *testing.T) {
 		t.Fatalf("a background call before the set's first test fails the set: %+v", f)
 	}
 	set.take([]models.UnmatchedCall{ownBefore})
-	if f := set.failing(); len(f) != 1 || f[0].Background {
-		t.Fatalf("the set's own call before its first test: failing %+v; want it alone", f)
+	if f := set.failing(); len(f) != 0 {
+		t.Fatalf("a call before the set's first test must be notice-only, not failing: %+v", f)
+	}
+	if out := set.outside(true); len(out) != 2 {
+		t.Fatalf("outside(true) = %+v; want both BeforeSet calls reported as notices", out)
+	}
+	set.take([]models.UnmatchedCall{bgLate, ownLate})
+	if f := set.failing(); len(f) != 1 || f[0].Background || !f[0].Late {
+		t.Fatalf("late in-test call: failing %+v; want only ownLate (not background)", f)
 	}
 }
 

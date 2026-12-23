@@ -2,6 +2,7 @@ package replay
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -32,20 +33,23 @@ func ownMiss() ([]models.UnmatchedCall, error) {
 	return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /v1/secret/app", Destination: "openbao:8200"}}, nil
 }
 
-// Under the proven switch a call that found no mock, in a set whose
-// recording's agent dropped mocks after capturing them, leaves the set not
-// judged: the mock it needed may be one the recording lacks. Its reason names
-// the drop (counts and the first dropped) and where the call was made: a
-// test's own, or one no test owns (before the first test, after the last).
+// A call that found no mock, in a set whose recording's agent dropped mocks
+// after capturing them, leaves the set not judged: the mock it needed may be
+// one the recording lacks. Its reason names the drop (counts and the first
+// dropped) and where the call was made: a test's own, or a counted late
+// in-test call no single test was charged with.
 func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksIsNotJudged(t *testing.T) {
+	lateMiss := func() ([]models.UnmatchedCall, error) {
+		return []models.UnmatchedCall{{Protocol: "Mongo", ActualSummary: "insert on events", Destination: "mongo:27017",
+			Kind: models.MissInTest, Late: true, MadeIn: "test-1"}}, nil
+	}
 	for _, tc := range []struct {
 		name  string
 		reads func() ([]models.UnmatchedCall, error)
 		where string
 	}{
 		{"a test's own call", misses(nil, ownMiss), "1 test(s) (test-2)"},
-		{"a call before the first test", misses(beforeFirst), "1 call(s) no test owns"},
-		{"a call after the last test", misses(nil, nil, afterLast), "1 call(s) no test owns"},
+		{"a late in-test call", misses(nil, lateMiss), "1 call(s) no test owns"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
@@ -114,12 +118,17 @@ func TestRunTestSet_AMissInASetWhoseRecordingDroppedMocksKeepsItsAppsHalt(t *tes
 	}
 }
 
-// A set not judged already (here a call after its last test, of a recording
-// whose stop had to kill the app) names the drop in its reason too.
+// A set not judged already (here a failed set-end read alongside a late
+// in-test call) names the drop in its reason too.
 func TestRunTestSet_ASetNotJudgedAlreadyNamesItsRecordingsDroppedMocks(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
-	h.replayer.testSetConf = droppedRecordingConf{d: loginDropped(), killed: recordingKill}
-	h.instr.mockErrorsFor = misses(nil, nil, afterLast)
+	h.replayer.testSetConf = droppedRecordingConf{d: loginDropped()}
+	h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
+		return []models.UnmatchedCall{{Protocol: "Mongo", ActualSummary: "insert on events", Destination: "mongo:27017",
+			Kind: models.MissInTest, Late: true, MadeIn: "test-1"}}, nil
+	}, func() ([]models.UnmatchedCall, error) {
+		return nil, errors.New("agent closed")
+	})
 
 	status := h.run(t)
 
@@ -127,7 +136,7 @@ func TestRunTestSet_ASetNotJudgedAlreadyNamesItsRecordingsDroppedMocks(t *testin
 	if status != models.TestSetStatusInternalErr || !h.replayer.notJudged("test-set-0") {
 		t.Fatalf("status %s, not judged %v; want INTERNAL_ERR, not judged", status, h.replayer.notJudged("test-set-0"))
 	}
-	for _, want := range []string{"the recording's stop had to kill the application", "the recording's agent dropped mocks", "1 call(s) no test owns"} {
+	for _, want := range []string{"agent closed", "the recording's agent dropped mocks", "1 call(s) no test owns"} {
 		if !strings.Contains(reason, want) {
 			t.Fatalf("failure reason %q does not say %q", reason, want)
 		}

@@ -2,7 +2,6 @@ package replay
 
 import (
 	"context"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -22,11 +21,9 @@ func (c cutRecordingConf) Read(context.Context, string) (*models.TestSet, error)
 
 const recordingKill = "keploy stopped the application at the recording's end and a process of it had not exited 3s later (the grace keploy's stop gives each of its process groups), so keploy killed it"
 
-// P101-b-k: a recording whose stop had to kill the app lacks what the app did
-// as it stopped. A call the replay's app makes after the set's last test that
-// no mock answered may be one of those, so under the proven switch it leaves
-// the set not judged, naming the recording's kill and the call, instead of
-// failing it. Without such a call the set is judged as any other.
+// An outside-of-test call after the set's last test (even when the recording's
+// stop had to kill the app) is reported in TestReport.OutsideTestMisses and
+// never fails or marks unjudged a set whose tests passed on their own calls.
 func TestRunTestSet_ACallAfterTheLastTestOfARecordingItsStopCutIsNotJudged(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.testSetConf = cutRecordingConf{why: recordingKill}
@@ -36,18 +33,17 @@ func TestRunTestSet_ACallAfterTheLastTestOfARecordingItsStopCutIsNotJudged(t *te
 	status := h.run(t)
 
 	rep := h.report.report
-	if status != models.TestSetStatusInternalErr || rep.Status != string(models.TestSetStatusInternalErr) {
-		t.Fatalf("status %s (report %s); a call after the last test of a recording its stop cut must leave the set not judged", status, rep.Status)
+	if status != models.TestSetStatusPassed || rep.Status != string(models.TestSetStatusPassed) {
+		t.Fatalf("status %s (report %s); an outside-of-test call after the last test must not fail or unjudge a set whose tests passed", status, rep.Status)
 	}
-	if !h.replayer.notJudged("test-set-0") {
-		t.Fatal("the set is not marked not judged")
+	if h.replayer.notJudged("test-set-0") {
+		t.Fatal("the set is marked not judged; it was judged, PASSED")
 	}
-	reason := rep.FailureReason
-	if !strings.Contains(reason, "the recording's stop had to kill the application") || !strings.Contains(reason, recordingKill) || !strings.Contains(reason, "POST /publish to broker:9099") {
-		t.Fatalf("failure reason %q does not name the recording's kill and the call", reason)
+	if len(rep.UnclaimedCalls) != 0 {
+		t.Fatalf("unclaimed calls %+v; want none", rep.UnclaimedCalls)
 	}
-	if len(rep.UnclaimedCalls) != 1 {
-		t.Fatalf("unclaimed calls %+v; want the publish still named", rep.UnclaimedCalls)
+	if len(rep.OutsideTestMisses) != 1 || rep.OutsideTestMisses[0].When != models.OutsideAfterLastTest {
+		t.Fatalf("outsideTestMisses %+v; want the publish named after_last_test", rep.OutsideTestMisses)
 	}
 
 	h = newPartialRunHarness(t, 2, 0)

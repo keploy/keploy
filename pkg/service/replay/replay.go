@@ -1581,6 +1581,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			// historical per-test-set restart behaviour is preserved
 			// whenever the one-shot spawn didn't fire.
 			r.setEnd, r.setEndCalls, r.setEndAnswers = nil, nil, nil
+			r.setCalls.reset()
 			r.setAppExit = models.AppError{}
 			// The set's exact plan is this run's: a run that ends before it
 			// makes one tells its end hooks no earlier set's shares.
@@ -2428,6 +2429,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			utils.LogError(r.logger, err, "error in testLoopErrGrp")
 		}
 	}()
+
+	// Clear previous set's calls before any early-return noteSetEnd path
+	// (NO_TESTS_TO_RUN, wholeSetIgnored, failSetUnrun) can fire.
+	r.setCalls.reset()
 
 	testCases, err := r.testDB.GetTestCases(runTestSetCtx, testSetID)
 	if err != nil {
@@ -6705,29 +6710,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if testSetStatus == models.TestSetStatusPassed {
 					testSetStatus = models.TestSetStatusFailed
 					failedBySetCalls = true
-				}
-			}
-			if len(calls) > 0 {
-				unclaimed = append(unclaimed, calls...)
-				if unclaimedReason != "" {
-					unclaimedReason += "; "
-				}
-				unclaimedReason += unclaimedWhy(calls) + r.exact.returnedWhy(calls)
-				ownWhy = joinWhy(ownWhy, unclaimedWhy(calls)+r.exact.returnedWhy(calls))
-				r.logUnclaimed(testSetID, calls)
-				switch {
-				case conf.RecordStopKilled != "":
-					// The recording's stop killed the app: what it did as
-					// it stopped is not in the recording, so such a call
-					// may be one the recording lacks (P101-b-k).
-					notJudged = alsoNotJudged(notJudged, "not judged: "+unclaimedReason+"; the recording's stop had to kill the application ("+conf.RecordStopKilled+"), so what it did as it stopped is not in the recording")
-					r.logger.Error("test-set is not judged: its application made calls after the set's last test that no mock answered, and its recording lacks what the application did as it stopped (the recording's stop had to kill it); the run goes on to the next test-set",
-						zap.String("test-set", testSetID), zap.String("recording", conf.RecordStopKilled),
-						zap.String("next_step", "make the application exit promptly on SIGINT, then record the test-set again"))
-					testSetStatus = models.TestSetStatusInternalErr
-					r.markNotJudged(testSetID)
-				case testSetStatus == models.TestSetStatusPassed:
-					testSetStatus = models.TestSetStatusFailed
 				}
 			}
 			if _, stopped := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), nil); unclaimedErr != nil && runTestSetCtx.Err() != nil && (stopped || stoppedByUser()) {

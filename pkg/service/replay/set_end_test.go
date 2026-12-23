@@ -424,26 +424,29 @@ func (h *setCallsRecorder) last() []models.UnmatchedCall {
 	return h.told[len(h.told)-1]
 }
 
-// Under the proven switch the calls the set's end charged to the set, made
-// before its first test and after its last, are told to a SetCallsHook with
-// the set's end, each as its parser reported it, so record's judging can read
-// one that is a recording made elsewhere (a2). A set's end whose report
-// does not say the status it ended with tells none.
+// The calls the set's end charged to the set (late in-test calls) are told to
+// a SetCallsHook with the set's end, each as its parser reported it, so
+// record's judging can read one that is a recording made elsewhere (a2). A
+// set's end whose report does not say the status it ended with tells none.
 func TestTheCallsChargedToTheSetAreToldToTheHooks(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
-	before := func() ([]models.UnmatchedCall, error) {
+	late1 := func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "DELETE /msg", Destination: "sqs:4566",
-			Kind: models.MissOutsideTest, BeforeSet: true, ClosestMock: "mock-6", NotOwned: true}}, nil
+			Kind: models.MissInTest, Late: true, MadeIn: "test-1", ClosestMock: "mock-6", NotOwned: true}}, nil
 	}
-	h.instr.mockErrorsFor = misses(before, nil, afterLast)
+	late2 := func() ([]models.UnmatchedCall, error) {
+		return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /publish", Destination: "broker:9099",
+			Kind: models.MissInTest, Late: true, MadeIn: "test-2"}}, nil
+	}
+	h.instr.mockErrorsFor = misses(nil, late1, late2)
 	rec := &setCallsRecorder{TestHooks: h.replayer.GetTestHooks()}
 	h.replayer.SetTestHooks(rec)
 
 	status := h.run(t)
 	h.replayer.tellSetEnd("test-set-0", status, nil)
 	got := rec.last()
-	if len(got) != 2 || got[0].ClosestMock != "mock-6" || !got[0].NotOwned || !got[0].BeforeSet || got[1].ActualSummary != "POST /publish" {
-		t.Fatalf("told %+v; want the delete made before the set, named as mock-6, and the publish after the last test", got)
+	if len(got) != 2 || got[0].ClosestMock != "mock-6" || !got[0].NotOwned || !got[0].Late || got[1].ActualSummary != "POST /publish" {
+		t.Fatalf("told %+v; want the two late calls (mock-6 and POST /publish)", got)
 	}
 
 	h.replayer.tellSetEnd("test-set-0", models.TestSetStatusInternalErr, errors.New("the report could not be written"))

@@ -41,11 +41,11 @@ func TestRunTestSet_ACallOutsideEveryTestIsToldWhatItsWholeSetRecorded(t *testin
 			h.mocks.filtered = []*models.Mock{tick}
 			logs := observeSetLogs(h)
 			call := c.call
-			call.Kind, call.Between, call.MatchPhase = models.MissOutsideTest, true, models.MatchPhaseNoMocks
+			call.Kind, call.Late, call.MadeIn, call.MatchPhase = models.MissInTest, true, "test-1", models.MatchPhaseNoMocks
 			h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) { return []models.UnmatchedCall{call}, nil })
 
 			if status := h.run(t); status != models.TestSetStatusFailed {
-				t.Fatalf("status %s; a call outside every test that no mock answered fails the set", status)
+				t.Fatalf("status %s; a late in-test call that no mock answered fails the set", status)
 			}
 			lines := outsideLines(logs)
 			if len(lines) != 1 {

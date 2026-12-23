@@ -7812,13 +7812,22 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		// keploy test's read of a test's end (models.TestEndRead): a miss
 		// whose mark names another test was made in that one, and keploy
 		// decided it only after that test's end was read. It is the set's
-		// too, never the reading test's. An earlier set's test's call
+		// too, never the reading test's. Likewise, on a set-end read
+		// (models.SetEndRead), any non-held call made inside a test
+		// (Marked.Test != "" or MissInTest/MissExtraCall) that arrived after
+		// the last test's read is a late in-test miss (WG-1), never an
+		// outside-of-test shutdown call. An earlier set's test's call
 		// (earlierSetMiss) is no call of this set's.
 		madeElsewhere := !isBefore && !isEarlier && endRead
+		setEndLate := !isBefore && !isEarlier && !isBetween && models.SetEndRead(ctx)
 		for i := first; i < len(errs); i++ {
-			if isLate || (madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) {
+			if isLate ||
+				(madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) ||
+				(setEndLate && !errs[i].Held && (errs[i].Marked.Test != "" || errs[i].Kind == models.MissInTest || errs[i].Kind == models.MissExtraCall)) {
 				errs[i].Late = true
-				errs[i].MadeIn = errs[i].Marked.Test
+				if errs[i].MadeIn == "" {
+					errs[i].MadeIn = errs[i].Marked.Test
+				}
 			}
 		}
 	}
