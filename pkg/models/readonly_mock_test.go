@@ -398,6 +398,10 @@ func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
 		{"subquery_lock_in_share", "SELECT id FROM (SELECT id FROM orders LOCK IN SHARE MODE) s"},
 		{"dollar_quote_bypass", "SELECT $$'$$, my_evil_fn(42), $$'$$ FROM orders"},
 		{"tagged_dollar_quote", "SELECT $tag$'$tag$, lo_open(1, 2), $tag$'$tag$ FROM orders"},
+		{"non_ascii_dollar_quote", "SELECT $é$'$é$, my_evil_fn(42), $é$'$é$ FROM orders"},
+		{"quoted_ident_apostrophe_subquery_for_update", `SELECT "a'b" FROM orders WHERE EXISTS (SELECT 1 FROM locks WHERE id = 1 FOR UPDATE)`},
+		{"backtick_ident_apostrophe_subquery_lock", "SELECT `a'b` FROM orders WHERE EXISTS (SELECT 1 FROM locks WHERE id = 1 LOCK IN SHARE MODE)"},
+		{"backslash_quote_desync_udf", "SELECT '\\', my_evil_fn(42), '\"' -- \"\nFROM orders"},
 		{"spaced_schema_fn", "SELECT public . count(id) FROM orders"},
 	} {
 		if IsReadOnlyDataMock(makePGQueryMock("pg-"+tc.name, tc.sql)) {

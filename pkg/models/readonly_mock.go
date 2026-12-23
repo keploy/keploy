@@ -318,9 +318,16 @@ func isStrictReadOnlySQLSelect(sql string) bool {
 	return sqlCallsOnlyAllowlistedPureFunctions(norm)
 }
 
-// sqlHasDollarQuoteOrSubqueryLockOutsideStrings fails closed on Postgres
-// dollar-quoted strings ($$ / $tag$) and on locking clauses even when followed
-// by ')' or ';' in a subquery (e.g. "FOR UPDATE)", "FOR SHARE)", "LOCK IN SHARE MODE)").
+// sqlHasDollarQuoteOrSubqueryLockOutsideStrings fails closed on:
+//   - any backslash inside a single-quoted literal (Postgres
+//     standard_conforming_strings=on vs MySQL \' desync),
+//   - any '$' outside quotes that is not a pure positional parameter $[1-9][0-9]*
+//     (rejecting $$, $tag$, non-ASCII $é$, etc.), and
+//   - locking clauses (FOR UPDATE/SHARE/NO KEY UPDATE/KEY SHARE, LOCK IN SHARE
+//     MODE) even when followed by ')' or ';' in a subquery.
+//
+// Double-quoted and backtick-quoted identifiers are skipped cleanly so a "'"
+// inside an identifier name cannot swallow trailing locking clauses.
 func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 	n := len(norm)
 	var words []string
@@ -328,10 +335,12 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 		ch := norm[i]
 		if ch == '\'' {
 			i++
+			closed := false
 			for i < n {
-				if norm[i] == '\\' && i+1 < n {
-					i += 2
-					continue
+				if norm[i] == '\\' {
+					// Fail closed on backslash in single-quoted literal to prevent
+					// Postgres vs MySQL quote-escape desync.
+					return true
 				}
 				if norm[i] == '\'' {
 					if i+1 < n && norm[i+1] == '\'' {
@@ -339,28 +348,57 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 						continue
 					}
 					i++
+					closed = true
 					break
 				}
 				i++
+			}
+			if !closed {
+				return true
+			}
+			words = append(words, "")
+			continue
+		}
+		if ch == '"' || ch == '`' {
+			quote := ch
+			i++
+			closed := false
+			for i < n {
+				if norm[i] == '\\' {
+					return true
+				}
+				if norm[i] == quote {
+					if i+1 < n && norm[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return true
 			}
 			words = append(words, "")
 			continue
 		}
 		if ch == '$' {
-			// Reject Postgres dollar-quoting: $$ or $ident$ (positional $1 is allowed).
+			// Allow only pure ASCII positional parameters $[1-9][0-9]*; fail
+			// closed on $$, $tag$, non-ASCII $é$, or any other '$' token.
 			j := i + 1
-			if j < n && norm[j] == '$' {
+			if j >= n || norm[j] < '1' || norm[j] > '9' {
 				return true
 			}
-			if j < n && isSQLIdentStart(norm[j]) {
-				for j < n && (isSQLIdentStart(norm[j]) || (norm[j] >= '0' && norm[j] <= '9')) {
-					j++
-				}
-				if j < n && norm[j] == '$' {
-					return true
-				}
+			for j < n && norm[j] >= '0' && norm[j] <= '9' {
+				j++
 			}
-			i++
+			if j < n && (isSQLIdentPart(norm[j]) || norm[j] >= 0x80 || norm[j] == '$') {
+				return true
+			}
+			words = append(words, "")
+			i = j
 			continue
 		}
 		if isSQLIdentStart(ch) {
