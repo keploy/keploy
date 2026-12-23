@@ -26,6 +26,8 @@ func everyFieldDoc(t *testing.T) *NetworkTrafficDoc {
 		Variables:    models.MockVariables{"orderId": {Use: []string{"req.body.orderId"}, Answer: []string{"resp.body.id"}}},
 		Clocks:       map[string]models.ClockOffset{"req.header.Date": {Min: time.Second, Max: 2 * time.Second, Zone: "UTC"}},
 		Real:         []string{"localhost:5432", "auth.example.com:443"},
+		LiveConnection: &models.LiveConnectionUse{Kind: models.LiveConnectionReverseHTTP2, Link: models.LiveLinkContent,
+			Path: "GET /api/v1/items", Detail: "the question carried the test's method and path"},
 		Authored: &models.Authored{How: models.AuthoredDerived, Reason: "declined card", Source: "checkout::TestCheckout/mock-1",
 			Request: "sha256:5d1e", Answer: "sha256:9a0b", Malformed: true, Delta: &models.AuthoredDelta{Status: 402, Body: &body,
 				JSONPatch: `[{"op":"add","path":"/code","value":"declined"}]`, Header: map[string]string{"Retry-After": "5"}, DropHeader: []string{"Etag"}}},
