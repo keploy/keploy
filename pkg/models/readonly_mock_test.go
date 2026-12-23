@@ -413,6 +413,14 @@ func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
 		{"unspaced_into_quoted_table", `SELECT id INTO"backup_tbl" FROM orders`},
 		{"unspaced_into_mysql_var", "SELECT id INTO@x FROM orders"},
 		{"spaced_schema_fn", "SELECT public . count(id) FROM orders"},
+		{"pg_bare_cr_dash_comment_delete", "SELECT id FROM orders -- \r; DELETE FROM orders"},
+		{"pg_bare_cr_dash_comment_for_update", "SELECT id FROM orders --\rFOR UPDATE"},
+		{"pg_bare_cr_dash_comment_udf", "SELECT id -- \r, pg_advisory_lock(1)\nFROM orders"},
+		{"pg_uescape_nextval", `SELECT U&"!006eextval" UESCAPE '!' ('orders_id_seq') FROM orders`},
+		{"pg_uescape_udf", `SELECT U&"my_evil_fn" UESCAPE '!' (id) FROM orders`},
+		{"mariadb_exec_comment_for_update", "SELECT id FROM orders /*M! FOR UPDATE */"},
+		{"mariadb_exec_comment_lower_delete", "SELECT id FROM orders /*m!100001 ; DELETE FROM orders */"},
+		{"mysql_session_var_assign", "SELECT @counter := @counter + 1 FROM orders"},
 	} {
 		if IsReadOnlyDataMock(makePGQueryMock("pg-"+tc.name, tc.sql)) {
 			t.Fatalf("PostgresV3 %s (%q) must NOT be read-only", tc.name, tc.sql)
@@ -420,6 +428,24 @@ func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
 		if IsReadOnlyDataMock(makeMySQLQueryMock("mysql-"+tc.name, tc.sql)) {
 			t.Fatalf("MySQL %s (%q) must NOT be read-only", tc.name, tc.sql)
 		}
+	}
+	// PostgreSQL backtick is an operator char, NOT an identifier quote: fail closed
+	// for PostgresV3 while still allowing MySQL backtick-quoted identifiers.
+	for _, tc := range []struct{ name, sql string }{
+		{"pg_backtick_op_udf", "SELECT id ` 1, my_evil_fn(id) + (id ` 1) FROM orders"},
+		{"pg_backtick_op_subquery_lock", "SELECT id FROM orders WHERE id ` 1 AND EXISTS (SELECT 1 FROM locks WHERE id = 1 FOR UPDATE) AND id ` 1"},
+		{"pg_backtick_op_into", "SELECT id ` 1 INTO\"backup\" FROM orders WHERE id ` 1"},
+	} {
+		if IsReadOnlyDataMock(makePGQueryMock("pg-"+tc.name, tc.sql)) {
+			t.Fatalf("PostgresV3 %s (%q) must NOT be read-only", tc.name, tc.sql)
+		}
+	}
+	// Benign controls: CRLF -- comment, ':=' inside string literal, MySQL backtick identifiers.
+	if !IsReadOnlyDataMock(makePGQueryMock("pg-crlf-comment", "SELECT id -- trace\r\nFROM orders WHERE tag = 'a:=b'")) {
+		t.Fatal("PostgresV3 benign CRLF comment + literal ':=' should remain read-only")
+	}
+	if !IsReadOnlyDataMock(makeMySQLQueryMock("mysql-backtick-benign", "SELECT `id` FROM `orders` WHERE `tag` = 'a:=b'")) {
+		t.Fatal("MySQL benign backtick identifiers should remain read-only")
 	}
 
 	// Malformed base64 Redis payload fails closed instead of falling back to raw string.

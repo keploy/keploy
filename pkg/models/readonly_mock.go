@@ -153,7 +153,7 @@ func isReadOnlyMySQLMock(m *Mock) bool {
 	default:
 		return false
 	}
-	return isStrictReadOnlySQLSelect(query)
+	return isStrictReadOnlySQLSelect(query, true)
 }
 
 func isReadOnlyPostgresV3Mock(m *Mock) bool {
@@ -173,7 +173,7 @@ func isReadOnlyPostgresV3Mock(m *Mock) bool {
 	if q.Response == nil || q.Response.Error != nil || q.Response.CopyIn != nil || q.Response.CopyOut != nil {
 		return false
 	}
-	return isStrictReadOnlySQLSelect(q.SQLNormalized)
+	return isStrictReadOnlySQLSelect(q.SQLNormalized, false)
 }
 
 func isReadOnlyMongoMock(m *Mock) bool {
@@ -304,8 +304,8 @@ var strictReadOnlySQLFunctions = map[string]bool{
 // FROM, no locking clauses, no SELECT INTO, no CALL/EXPLAIN/WITH/DML/DDL, no
 // TVF/LATERAL in FROM/JOIN) PLUS a strict allowlist on every function call
 // anywhere in the statement.
-func isStrictReadOnlySQLSelect(sql string) bool {
-	if sqlHasRawLexerHazard(sql) {
+func isStrictReadOnlySQLSelect(sql string, allowBackticks bool) bool {
+	if sqlHasRawLexerHazard(sql, allowBackticks) {
 		return false
 	}
 	if !isReadOnlySQLSelect(sql) {
@@ -322,16 +322,22 @@ func isStrictReadOnlySQLSelect(sql string) bool {
 }
 
 // sqlHasRawLexerHazard runs BEFORE normalizeSQLForReadCheck to reject raw SQL
-// constructs whose comment or quote semantics diverge between PostgreSQL and
-// MySQL:
+// constructs whose comment, quote, or operator semantics diverge between
+// PostgreSQL and MySQL/MariaDB:
+//   - '`' outside quotes when !allowBackticks (PostgreSQL operator char),
 //   - '#' outside quotes (PostgreSQL operator vs MySQL line comment),
-//   - '--' outside quotes not followed by whitespace/EOF (PostgreSQL vs MySQL),
-//   - nested or unclosed '/*' block comments (PostgreSQL nested comments), and
+//   - ':=' outside quotes (MySQL session user-variable assignment),
+//   - '--' outside quotes not followed by whitespace/EOF, or containing bare
+//     '\r' not followed by '\n' (PostgreSQL CR comment termination vs MySQL),
+//   - '/*!', '/*M!', '/*m!' executable comments, or nested/unclosed '/*', and
 //   - backslashes or unclosed quotes inside '...', "...", or `...`.
-func sqlHasRawLexerHazard(sql string) bool {
+func sqlHasRawLexerHazard(sql string, allowBackticks bool) bool {
 	n := len(sql)
 	for i := 0; i < n; {
 		ch := sql[i]
+		if ch == '`' && !allowBackticks {
+			return true
+		}
 		if ch == '\'' || ch == '"' || ch == '`' {
 			quote := ch
 			i++
@@ -359,20 +365,32 @@ func sqlHasRawLexerHazard(sql string) bool {
 		if ch == '#' {
 			return true
 		}
+		if ch == ':' && i+1 < n && sql[i+1] == '=' {
+			return true
+		}
 		if ch == '-' && i+1 < n && sql[i+1] == '-' {
 			if i+2 < n {
 				next := sql[i+2]
-				if next != ' ' && next != '\t' && next != '\r' && next != '\n' {
+				if next != ' ' && next != '\t' && next != '\n' && !(next == '\r' && i+3 < n && sql[i+3] == '\n') {
 					return true
 				}
 			}
 			i += 2
 			for i < n && sql[i] != '\n' {
+				if sql[i] == '\r' && (i+1 >= n || sql[i+1] != '\n') {
+					return true
+				}
 				i++
 			}
 			continue
 		}
 		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			if i+2 < n && sql[i+2] == '!' {
+				return true
+			}
+			if i+3 < n && (sql[i+2] == 'M' || sql[i+2] == 'm') && sql[i+3] == '!' {
+				return true
+			}
 			i += 2
 			closed := false
 			for i+1 < n {
@@ -494,7 +512,7 @@ func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
 		i++
 	}
 	for i := 0; i < len(words); i++ {
-		if words[i] == "INTO" {
+		if words[i] == "INTO" || words[i] == "UESCAPE" {
 			return true
 		}
 		if words[i] == "FOR" {
@@ -519,7 +537,8 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 	n := len(norm)
 	for i := 0; i < n; {
 		ch := norm[i]
-		// Skip single-quoted string literals.
+		// Skip single-quoted string literals, but fail closed if immediately
+		// followed by '(' (e.g. Postgres U&"fn" UESCAPE '!' (...)).
 		if ch == '\'' {
 			i++
 			for i < n {
@@ -536,6 +555,13 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 					break
 				}
 				i++
+			}
+			j := i
+			for j < n && norm[j] == ' ' {
+				j++
+			}
+			if j < n && norm[j] == '(' {
+				return false
 			}
 			continue
 		}
