@@ -121,7 +121,7 @@ type TestReport struct {
 	AbsentHeadersNotExcusedReason string `json:"absentHeadersNotExcusedReason,omitempty" yaml:"absentHeadersNotExcusedReason,omitempty"`
 	// AbsentHeaderNamesUnsupported is true when at least one /updatemockparams
 	// ack in this test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
-	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty"`
+	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty" bson:"absentheadernamesunsupported,omitempty"`
 }
 
 // Three-state values for TestReport.DroppedJavaAgentsState.
@@ -287,7 +287,7 @@ type TestResult struct {
 	// ExcusedAbsentHeaderNames lists the absent outgoing request header names
 	// excused during this test case by the per-test list or the requestheader
 	// bucket, attributed at excusal time by open test ID.
-	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty"`
+	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty" bson:"excusedabsentheadernames,omitempty"`
 	// Answers are the answered calls (UnmatchedCall.Answer) charged to this
 	// test's window, or to the gap before it, as misses are: under the
 	// proven switch a pairing record's full round made and a background
@@ -1823,6 +1823,27 @@ type GrpcDecodeInfo struct {
 	ExpectedJSON string `json:"expected_json,omitempty" bson:"expected_json,omitempty" yaml:"expected_json,omitempty"`
 	ActualJSON   string `json:"actual_json,omitempty" bson:"actual_json,omitempty" yaml:"actual_json,omitempty"`
 	MessageIndex int    `json:"message_index,omitempty" bson:"message_index,omitempty" yaml:"message_index,omitempty"`
+	// Request names the schema the call's first message was decoded with:
+	// the recorded release's, as Expected, since the replay sends the
+	// recorded request. RequestJSON is that message with field names. Set
+	// whenever that schema reads it into at most 64 KiB, whether or not the
+	// response sides could be read, so a report shows the call as this run
+	// read it and never decodes it again later with whatever proto is
+	// uploaded then. Display only.
+	Request     string `json:"request,omitempty" bson:"request,omitempty" yaml:"request,omitempty"`
+	RequestJSON string `json:"request_json,omitempty" bson:"request_json,omitempty" yaml:"request_json,omitempty"`
+	// RequestNote says why the request is not in RequestJSON though the
+	// recorded release's schema was read: it does not define the method, the
+	// request is recorded or decoded past what a report keeps, or it did not
+	// decode. "" when it is there, or when there was no schema (Note says
+	// why). Display only.
+	RequestNote string `json:"request_note,omitempty" bson:"request_note,omitempty" yaml:"request_note,omitempty"`
+	// FieldNumbers names the test's noise keys written by field number
+	// (TestResult.Noise, "body.2.1"): each prefix's dotted path of names
+	// ("items.sku") mapped to its path of field numbers ("2.1"), read from
+	// the recorded side's schema alone, never from the messages, and bounded
+	// (protoschema.FieldNamesOf). How a report names such a key. Display only.
+	FieldNumbers map[string]string `json:"field_numbers,omitempty" bson:"field_numbers,omitempty" yaml:"field_numbers,omitempty"`
 	// ExpectedUnknownFields and ActualUnknownFields count the fields each
 	// side carries that its schema does not define (shown as "#<number>").
 	ExpectedUnknownFields int `json:"expected_unknown_fields,omitempty" bson:"expected_unknown_fields,omitempty" yaml:"expected_unknown_fields,omitempty"`

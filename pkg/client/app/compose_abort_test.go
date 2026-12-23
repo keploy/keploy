@@ -21,6 +21,7 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/system"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/internal/testnet"
@@ -151,6 +152,14 @@ func (d *abortDaemon) ContainerRemove(_ context.Context, ref string, o container
 
 func (d *abortDaemon) ContainerLogs(context.Context, string, container.LogsOptions) (io.ReadCloser, error) {
 	return nil, errors.New("no logs here")
+}
+
+func (d *abortDaemon) VolumeList(context.Context, volume.ListOptions) (volume.ListResponse, error) {
+	return volume.ListResponse{}, nil
+}
+
+func (d *abortDaemon) VolumeRemove(context.Context, string, bool) error {
+	return nil
 }
 
 func (d *abortDaemon) trailNow() []string {

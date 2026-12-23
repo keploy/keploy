@@ -334,6 +334,15 @@ type MockPayloadBatchPrefetcher interface {
 	PrefetchMocks(ctx context.Context, mocks []*models.Mock) error
 }
 
+// MocksStoredHook is an optional extension to TestHooks notified immediately
+// after StoreMocks finishes sending a test set's mocks to the agent — before
+// MakeAgentReadyForDockerCompose unblocks app startup — so hooks such as
+// mock-decryption summaries log in true execution order rather than after app
+// boot.
+type MocksStoredHook interface {
+	AfterMocksStored(ctx context.Context, testSetID string)
+}
+
 // wholeSetMockMutator is the hook a replay called with a test set's mocks
 // loaded whole, which it no longer loads (MockPayloadMutator). Hooks that
 // still implement it are refused, loudly, rather than left uncalled: a

@@ -147,10 +147,16 @@ func (c *Conn) NetConn() net.Conn { return c.Conn }
 func (c *Conn) Read(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(p) == 0 {
+	if len(p) == 0 && c.Logger != nil {
 		c.Logger.Debug("the length is 0 for the reading from customConn")
 	}
-	return c.Reader.Read(p)
+	if c.Reader != nil {
+		return c.Reader.Read(p)
+	}
+	if c.Conn != nil {
+		return c.Conn.Read(p)
+	}
+	return 0, net.ErrClosed
 }
 
 type Peer string
@@ -423,13 +429,13 @@ func ReadHTTPHeadersUntilEnd(ctx context.Context, logger *zap.Logger, conn net.C
 	initialBuf, err := ReadBytes(ctx, logger, conn)
 
 	// Early return if we receive EOF with no data
-	if err == io.EOF && len(initialBuf) == 0 {
+	if errors.Is(err, io.EOF) && len(initialBuf) == 0 {
 		logger.Debug("received EOF, closing conn", zap.Error(err))
-		return nil, readErr
+		return nil, io.EOF
 	}
 
 	// Handle errors other than EOF
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		utils.LogError(logger, err, "failed to read HTTP headers")
 		// Wrap, do not replace: utils.LogError swallows context.Canceled so the
 		// agent does not shout about connections it tore down itself, and that
@@ -448,6 +454,12 @@ func ReadHTTPHeadersUntilEnd(ctx context.Context, logger *zap.Logger, conn net.C
 		return initialBuf, nil
 	}
 
+	// Peer closed right after sending partial headers on the first read.
+	if errors.Is(err, io.EOF) {
+		logger.Debug("received EOF before complete HTTP headers", zap.Int("size", len(initialBuf)), zap.Error(err))
+		return initialBuf, io.EOF
+	}
+
 	// If not, continue reading until we find the end of headers
 	var buffer []byte
 	buffer = append(buffer, initialBuf...)
@@ -464,22 +476,25 @@ func ReadHTTPHeadersUntilEnd(ctx context.Context, logger *zap.Logger, conn net.C
 			}
 			// Read more data until we find the header end sequence
 			part, err := ReadBytes(ctx, logger, conn)
+			if len(part) > 0 {
+				// Append the new data to the buffer
+				buffer = append(buffer, part...)
+
+				// Check if we reached the end of headers (even when the peer
+				// half-closed/closed immediately after the final header bytes).
+				if HasCompleteHTTPHeaders(buffer) {
+					logger.Debug("received complete HTTP headers", zap.Int("size", len(buffer)))
+					return buffer, nil
+				}
+			}
 			if err != nil {
-				if err == io.EOF && len(part) == 0 {
-					break // EOF reached, but nothing more to read
+				if errors.Is(err, io.EOF) {
+					logger.Debug("received EOF before complete HTTP headers", zap.Int("size", len(buffer)), zap.Error(err))
+					return buffer, io.EOF
 				}
 				utils.LogError(logger, err, "error while reading HTTP headers")
 				// Wrap, not replace — see the note on the first read above.
 				return nil, fmt.Errorf("%w: %w", readErr, err)
-			}
-
-			// Append the new data to the buffer
-			buffer = append(buffer, part...)
-
-			// Check if we reached the end of headers
-			if HasCompleteHTTPHeaders(buffer) {
-				logger.Debug("received complete HTTP headers", zap.Int("size", len(buffer)))
-				return buffer, nil
 			}
 		}
 	}

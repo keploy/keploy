@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/errdefs"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
@@ -31,6 +32,14 @@ func (offlineComposeDocker) ContainerRemove(context.Context, string, container.R
 
 func (offlineComposeDocker) ContainerInspect(context.Context, string) (container.InspectResponse, error) {
 	return container.InspectResponse{}, errdefs.NotFound(errors.New("not found"))
+}
+
+func (offlineComposeDocker) VolumeList(context.Context, volume.ListOptions) (volume.ListResponse, error) {
+	return volume.ListResponse{}, nil
+}
+
+func (offlineComposeDocker) VolumeRemove(context.Context, string, bool) error {
+	return nil
 }
 
 // installComposeEnvRecorder puts a stand-in `docker` binary at the front of

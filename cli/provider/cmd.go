@@ -809,6 +809,11 @@ func (c *CmdConfigurator) validate(ctx context.Context, cmd *cobra.Command) erro
 		return err
 	}
 
+	// Local interactive CLI runs may print sanitized health URLs and clear
+	// destination host:port on stdout; embedded replay callers (such as
+	// k8s-proxy) and container/CI/debug-bundle runs stay {}-shaped.
+	c.cfg.LocalCLILogs = !c.cfg.InDocker
+
 	// Only a run that records or tests keploy.yml's app writes the name into
 	// it; every other command, the agent and mock record among them, reads it.
 	appName, err := AppName(c.logger, c.cfg.AppName, ConfigFile, RecordsOrTests(cmd))
@@ -2313,11 +2318,14 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 				c.cfg.Test.SkipCoverage = true
 			}
 
-			if c.cfg.Test.Delay <= 5 {
+			// Suppress the fixed --delay hint when --health-url gates startup,
+			// and never print an unrelated --trigger example (such as cloud
+			// replay's remote trigger example during local replay).
+			if c.cfg.Test.Delay <= 5 && strings.TrimSpace(c.cfg.Test.HealthURL) == "" {
 				c.logger.Info(fmt.Sprintf("Delay is set to %d seconds, incase your app takes more time to start use --delay to set custom delay", c.cfg.Test.Delay))
 				if c.cfg.InDocker {
 					c.logger.Info(LogExample(DelayExample(utils.CmdType(c.cfg.CommandType))))
-				} else {
+				} else if cmd.Example != "" && !strings.Contains(cmd.Example, "--trigger") {
 					c.logger.Info("Example usage: " + cmd.Example)
 				}
 			}
@@ -2774,6 +2782,10 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			c.cfg.Agent.MemoryLimit = 0
 		}
 
+	}
+
+	if cmd.Name() == "test" || cmd.Name() == "replay" {
+		log.KeepLogFile(utils.LogFile)
 	}
 
 	return nil

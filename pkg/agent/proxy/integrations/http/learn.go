@@ -485,7 +485,7 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 // known is what a comparison with the recorded mock m excuses: keploy.yml's
 // noise, the noise learned onto m, and m's obfuscated values (Mock.Noise).
 func (n learnNoise) known(m *models.Mock) learn.Known {
-	return httpKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
+	return httpKnown{n: n, learned: m.Spec.ReqBodyNoise, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise, clocks: clocksWith(m, n.declaredRules), declared: declaredClockFields(m, n.declaredRules)}
 }
 
 // declaredClocksOf is learned, the drifted leaves of a call paired with m,
@@ -566,13 +566,14 @@ func claimTimesOf(learned []learn.Learned, w *learn.Window, timeForm bool) []lea
 // knownAsRecorded is known without the noise learned onto m: the recording
 // as the learn step first compared it, for a spent mock (learn.Candidate).
 func (n learnNoise) knownAsRecorded(m *models.Mock) learn.Known {
-	return httpKnown{n: n, values: util.NewNoiseChecker(m.Noise)}
+	return httpKnown{n: n, values: util.NewNoiseChecker(m.Noise), mockNoise: m.Noise}
 }
 
 type httpKnown struct {
-	n       learnNoise
-	learned map[string][]string
-	values  *util.NoiseChecker
+	n         learnNoise
+	learned   map[string][]string
+	values    *util.NoiseChecker
+	mockNoise []string
 	// clocks are the places an earlier learning learned as reads of the
 	// application's clock (clocksOf): no learned noise excuses them, so the
 	// learn step reads each again, in this call's window.
@@ -640,11 +641,30 @@ func (k httpKnown) ExcusedPair(rec, live learn.Leaf, inRec, inLive bool) (bool, 
 			return true, false
 		}
 	}
-	if scalarLeaf(ref) && k.values != nil && k.values.IsNoisy(ref.Value) {
-		// A value the obfuscator redacted is not compared; where
-		// keploy.yml's patterns guard the leaf, the live value alone is
-		// held to them.
-		return !guarded || both && k.n.declared(live), false
+	if scalarLeaf(ref) {
+		if strings.HasPrefix(ref.Path, "url.") {
+			// URL leaves (url.path.N, url.query.K) honor only exact quoted-literal
+			// redactions from Mock.Noise verified through SetURLRedaction, and
+			// require a non-empty live value.
+			if inRec && inLive {
+				var site URLRedactionSite
+				if strings.HasPrefix(ref.Path, "url.path.") {
+					site = URLRedactionSite{Kind: URLRedactionPathSegment}
+				} else if qName, ok := strings.CutPrefix(ref.Path, "url.query."); ok {
+					site = URLRedactionSite{Kind: URLRedactionQueryParam, Name: qName}
+				}
+				if site.Kind != 0 && rec.Value != live.Value && hasURLRedaction() && redactedURLValueMatches(k.mockNoise, site, rec.Value, live.Value) {
+					return !guarded || k.n.declared(live), false
+				}
+			}
+			return false, false
+		}
+		if k.values != nil && k.values.IsNoisy(ref.Value) {
+			// A value the obfuscator redacted is not compared; where
+			// keploy.yml's patterns guard the leaf, the live value alone is
+			// held to them.
+			return !guarded || both && k.n.declared(live), false
+		}
 	}
 	return false, false
 }
@@ -3640,6 +3660,85 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		}
 		if len(group) == 0 {
 			return nil, nil
+		}
+		if hasURLRedaction() {
+			// Enforce raw %2F segment boundaries (liveParts/recordedParts use
+			// decoded Path), literal-over-redacted specificity tiering, and
+			// fail-closed ambiguity before serving any learned recording.
+			liveEscaped := input.url.EscapedPath()
+			if hasEncodedSlash(liveEscaped) || slices.ContainsFunc(group, func(m *models.Mock) bool {
+				return m != nil && m.Spec.HTTPReq != nil && hasEncodedSlash(rawURLPathOnly(m.Spec.HTTPReq.URL))
+			}) {
+				filtered := group[:0:0]
+				for _, m := range group {
+					if m == nil || m.Spec.HTTPReq == nil {
+						continue
+					}
+					recRaw := rawURLPathOnly(m.Spec.HTTPReq.URL)
+					if (hasEncodedSlash(liveEscaped) || hasEncodedSlash(recRaw)) && recRaw != liveEscaped {
+						_, rDec, rOK := decodedURLPathSegments(recRaw)
+						_, lDec, lOK := decodedURLPathSegments(liveEscaped)
+						if !rOK || !lOK || len(rDec) != len(lDec) {
+							continue
+						}
+						segOffset := 0
+						if len(rDec) > 0 && rDec[0] == "" {
+							segOffset = 1
+						}
+						ok := true
+						for i := range rDec {
+							if rDec[i] == lDec[i] {
+								continue
+							}
+							if len(n.url) > 0 && maskURLNoise(rDec[i], n.url) == maskURLNoise(lDec[i], n.url) {
+								continue
+							}
+							if redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionPathSegment}, rDec[i], lDec[i]) {
+								continue
+							}
+							if i >= segOffset && len(m.Spec.ReqBodyNoise) > 0 {
+								if _, noisy := m.Spec.ReqBodyNoise["url.path."+strconv.Itoa(i-segOffset)]; noisy {
+									continue
+								}
+							}
+							ok = false
+							break
+						}
+						if !ok {
+							continue
+						}
+					}
+					filtered = append(filtered, m)
+				}
+				group = filtered
+				if len(group) == 0 {
+					return nil, nil
+				}
+			}
+			var minSlots int
+			group, minSlots = preferFewerRedactedURLFits(input, group, n.url)
+			if minSlots > 0 {
+				// If an unspent variable-declaring mock (excluded from
+				// learnedGroupOf) has strictly fewer redacted URL slots, yield
+				// to matchServing so variableStage decides the call before
+				// failing closed on ambiguity among higher-slot learned mocks.
+				var varPool []*models.Mock
+				if pt, pErr := mockDb.GetPerTestMocksInWindow(); pErr == nil {
+					varPool = append(varPool, pt...)
+				}
+				//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
+				if sess, sErr := mockDb.GetSessionMocks(); sErr == nil {
+					varPool = append(varPool, sess...)
+				}
+				for _, vm := range integrations.WithoutSpent(mockDb, filterHTTPPrimary(varPool)) {
+					if hasVariables(vm) && vm.Spec.HTTPReq != nil && string(vm.Spec.HTTPReq.Method) == input.method && httpURLRedactedSlots(input, vm, n.url) < minSlots {
+						return nil, nil
+					}
+				}
+				if ambiguousRedactedURLFits(input, group, n.url, minSlots) {
+					return nil, errAmbiguousRedactedURL
+				}
+			}
 		}
 		hit := group[0]
 		if len(hit.Spec.ReqBodyNoise) == 0 {

@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -430,10 +432,12 @@ func TestHTTPReadThrough_FallbackExactWriteExclusionPrecedenceAndRegressionGuard
 			encGctx = context.WithValue(encGctx, models.ErrGroupKey, encGroup)
 			encGctx = context.WithValue(encGctx, models.ClientConnectionIDKey, "conn-encode-tls")
 			encGctx = syncMock.NewContext(encGctx, syncMock.New(zap.NewNop()))
+			obsCore, obsLogs := observer.New(zap.ErrorLevel)
+			encH := &HTTP{Logger: zap.New(obsCore)}
 			encDone := make(chan error, 1)
-			wrappedProxyClient := pUtil.NewSafeConn(&pUtil.Conn{Conn: proxyTLSClient, Logger: zap.NewNop()}, zap.NewNop())
+			wrappedProxyClient := pUtil.NewSafeConn(&pUtil.Conn{Conn: proxyTLSClient, Reader: proxyTLSClient, Logger: zap.NewNop()}, zap.NewNop())
 			go func() {
-				encDone <- h.encodeHTTP(encGctx, rawHTTPSReq, wrappedProxyClient, proxyDest, make(chan *models.Mock, 1), models.OutgoingOptions{}, func(m *models.Mock) {
+				encDone <- encH.encodeHTTP(encGctx, rawHTTPSReq, wrappedProxyClient, proxyDest, make(chan *models.Mock, 1), models.OutgoingOptions{}, func(m *models.Mock) {
 					encRecorded <- m
 				})
 			}()
@@ -444,9 +448,14 @@ func TestHTTPReadThrough_FallbackExactWriteExclusionPrecedenceAndRegressionGuard
 			_ = appTLSClient.Close()
 			_ = proxyTLSClient.Close()
 			_ = proxyDest.Close()
-			<-encDone
+			if encErr := <-encDone; encErr != nil && (errors.Is(encErr, pUtil.ErrParserPanicked) || strings.Contains(encErr.Error(), "panicked")) {
+				t.Fatalf("encodeHTTP panicked: %v", encErr)
+			}
 			_ = encGroup.Wait()
 			encCancel()
+			if entries := obsLogs.All(); len(entries) > 0 {
+				t.Fatalf("encodeHTTP logged unexpected error(s) (e.g. recovered panic): %+v", entries)
+			}
 			select {
 			case encMock := <-encRecorded:
 				if encMock.Spec.Metadata["tls"] != "true" {
