@@ -4682,9 +4682,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// What is sent: the request with this run's template values, on a
 			// copy. testCase stays as written.
 			sent := toSend(tmplRun, testCase)
-			// sentAt is when the request goes out (TestResult.SentAt); a
-			// reset request sent again below keeps it.
-			sentAt := time.Now().UTC()
 			resp, loopErr := r.simulate(runTestSetCtx, &sent, testSetID)
 
 			// A "connection reset by peer" / unexpected EOF while exchanging
@@ -4745,16 +4742,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 			}
 
-			// answeredAt is when the replayer held the app's whole answer, the
-			// re-sent request's for a reset one (TestResult.AnsweredAt): the
-			// answer is read in full before simulate returns, and one that
-			// stopped part-way (pkg.AnswerBegan) as far as it came. None
-			// without an answer.
-			var answeredAt time.Time
-			if loopErr == nil || (pkg.AnswerBegan(loopErr) && resp != nil) {
-				answeredAt = time.Now().UTC()
-			}
-
 			// The test case has its answer, or none: it ends here. Under exact
 			// serving the agent serves the pool from now, so what is read next
 			// is final, and a call the application makes from here, a late
@@ -4780,7 +4767,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				// that differs is a judged failure; only one that matches
 				// fails closed, not judged, below.
 				if testCaseResult, differs := r.startFailedRow(tmplRun, &sent, noAnswerView(tmplRun, &sent), resp, testSetID, started); differs {
-					testCaseResult.AnsweredAt, testCaseResult.SentAt = answeredAt, sentAt
 					sayStartJudged(r.logger, testCase.Name, loopErr)
 					noteNoAnswer(testCase.Name, loopErr)
 					drainBeforeFiling(runTestSetCtx, testCase.Name, answeredInGap, gapReadErr)
@@ -5326,8 +5312,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 							RawFormBody:       sent.HTTPReq.RawFormBody,
 						},
 						Res:          *httpResp,
-						AnsweredAt:   answeredAt,
-						SentAt:       sentAt,
 						TestCasePath: filepath.Join(r.config.Path, testSetID),
 						MockPath:     filepath.Join(r.config.Path, testSetID, "mocks.yaml"),
 						Noise:        testCase.Noise,
@@ -5353,8 +5337,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						TestCaseID:   testCase.Name,
 						GrpcReq:      sent.GrpcReq,
 						GrpcRes:      *grpcResp,
-						AnsweredAt:   answeredAt,
-						SentAt:       sentAt,
 						TestCasePath: filepath.Join(r.config.Path, testSetID),
 						MockPath:     filepath.Join(r.config.Path, testSetID, "mocks.yaml"),
 						Noise:        testCase.Noise,
@@ -5929,9 +5911,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// expected to stream, likewise (a streamed response never
 			// captures).
 			sent := toSend(tmplRun, tc)
-			// sentAt is when the request goes out (TestResult.SentAt); a
-			// reset request sent again below keeps it.
-			sentAt := time.Now().UTC()
 			resp, simErr := r.simulate(runTestSetCtx, &sent, testSetID)
 			expectedStream := streamView(tmplRun, &sent)
 			// What the stream delivered, kept only when a recorded frame
@@ -5961,15 +5940,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						unreadDrain = "what " + tc.Name + " consumed before its connection reset"
 					}
 				}
-			}
-
-			// answeredAt is when the replayer held the app's whole answer
-			// (TestResult.AnsweredAt): an unstreamed one is read in full
-			// before simulate returns; a stream's is moved to the end of its
-			// read below. None without an answer.
-			var answeredAt time.Time
-			if simErr == nil {
-				answeredAt = time.Now().UTC()
 			}
 
 			if simErr != nil {
@@ -6098,9 +6068,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					} else {
 						streamMatched, capturedBody, streamMismatchInfo, streamErr = pkg.CompareHTTPStream(expectedStream.HTTPResp, streamReader, streamResp.StreamConfig, jsonNoiseKeys, r.logger)
 					}
-					// The stream is read as far as it goes: the app's answer
-					// is whole, or ended (TestResult.AnsweredAt).
-					answeredAt = time.Now().UTC()
 					if closeErr := streamResp.Reader.Close(); closeErr != nil {
 						r.logger.Debug("failed to close streaming response reader", zap.Error(closeErr))
 					}
@@ -6118,7 +6085,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						// closed, not judged, below.
 						start := &models.HTTPResp{StatusCode: streamResp.StatusCode, StatusMessage: streamResp.StatusMessage, Header: streamResp.Header}
 						if testCaseResult, differs := r.startFailedRow(tmplRun, &sent, expectedStream, start, testSetID, started); differs {
-							testCaseResult.AnsweredAt, testCaseResult.SentAt = answeredAt, sentAt
 							sayStartJudged(r.logger, tc.Name, streamErr)
 							noteNoAnswer(tc.Name, streamErr)
 							endStreamOnFailure(r.logger, tc.Name, endStream())
@@ -6538,8 +6504,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						RawFormBody:       sent.HTTPReq.RawFormBody,
 					},
 					Res:          *httpResp,
-					AnsweredAt:   answeredAt,
-					SentAt:       sentAt,
 					TestCasePath: filepath.Join(r.config.Path, testSetID),
 					MockPath:     filepath.Join(r.config.Path, testSetID, "mocks.yaml"),
 					Noise:        tc.Noise,
