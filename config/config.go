@@ -3,7 +3,9 @@ package config
 
 import (
 	"fmt"
+	"hash/fnv"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -545,6 +547,13 @@ type Test struct {
 	// keploy.yml inherited is left out with a warning (Replayer.selectTestSets).
 	SelectedFromCommandLine bool `json:"-" yaml:"-" mapstructure:"-"`
 
+	// Shard is `keploy test --shard i/n`: run only the test sets whose
+	// name hashes to shard i of n, splitting a suite across parallel CI
+	// jobs. Empty (the default) runs every selected set. Mocks are per
+	// test set, so sharding needs no cross-set coordination. See
+	// ParseShard and ShardOf.
+	Shard string `json:"shard,omitempty" yaml:"shard,omitempty" mapstructure:"shard"`
+
 	// APITimeoutSet says APITimeout is the user's own: --api-timeout, or
 	// test.apiTimeout in keploy.yml. Under the proven switch it is the only
 	// bound on the app's answer to a test case. keploy sets none of its
@@ -898,6 +907,52 @@ func SetSelectedTests(conf *Config, testSets []string) {
 	for _, testSet := range TestSetNames(testSets) {
 		conf.Test.SelectedTests[testSet] = []string{}
 	}
+}
+
+// ParseShard parses a --shard value of the form i/n: the 0-based
+// index i of the shard to run, out of n shards in total. The empty
+// string is the disabled sentinel and returns (0, 0, nil). Anything
+// malformed — missing or extra separators, non-numeric parts, a
+// total below 1, or an index outside [0, n) — is an error.
+func ParseShard(s string) (index, total int, err error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, 0, nil
+	}
+	parts := strings.Split(s, "/")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("invalid shard %q: want the form i/n with exactly one slash (for example 0/4)", s)
+	}
+	index, err = strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid shard %q: index %q is not a number: %w", s, strings.TrimSpace(parts[0]), err)
+	}
+	total, err = strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid shard %q: total %q is not a number: %w", s, strings.TrimSpace(parts[1]), err)
+	}
+	if total < 1 {
+		return 0, 0, fmt.Errorf("invalid shard %q: total must be at least 1", s)
+	}
+	if index < 0 || index >= total {
+		return 0, 0, fmt.Errorf("invalid shard %q: index must be between 0 and %d", s, total-1)
+	}
+	return index, total, nil
+}
+
+// ShardOf returns which of total shards a test set belongs to: an
+// FNV-1a hash of the set's name modulo total. The same name always
+// lands in the same shard for a given total, on every machine and
+// every run, and adding a differently-named set never moves an
+// existing set between shards at a fixed total (only changing the
+// total re-deals). total <= 0 yields 0.
+func ShardOf(name string, total int) int {
+	if total <= 0 {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return int(h.Sum32() % uint32(total))
 }
 
 // TestSetNames is the test set names a flag's values give: each trimmed, the

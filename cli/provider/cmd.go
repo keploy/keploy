@@ -598,6 +598,7 @@ func (c *CmdConfigurator) AddUncommonFlags(cmd *cobra.Command) {
 		cmd.Flags().Uint32("grpc-port", c.cfg.Test.GRPCPort, "Custom grpc port to replace the actual port in the testcases")
 		cmd.Flags().Uint32("sse-port", c.cfg.Test.SSEPort, "Custom SSE port to replace the actual port in the SSE testcases")
 		cmd.Flags().Uint64P("delay", "d", 5, "User provided time to run its application")
+		cmd.Flags().String("shard", c.cfg.Test.Shard, "Shard test sets across parallel CI jobs as i/n (0-based index i of n shards, e.g. 0/4): only test sets hashing to this shard run. Empty (default) runs every selected set")
 		cmd.Flags().String("health-url", c.cfg.Test.HealthURL, "HTTP(S) URL polled before the first test is fired; the first 2xx response proceeds immediately. If it gives no 2xx within --health-poll-timeout, the first test waits instead for the app to accept a connection on its port. Empty (default): the first test waits --delay, then for the app to accept a connection on its port.")
 		cmd.Flags().String("health-path", c.cfg.Test.HealthPath, "Request path polled on the address the recorded tests actually dial, before the first test is fired — e.g. /health. Needs no host or port, so it works when the published port is assigned at runtime. Any completed HTTP response counts as ready. Ignored when --health-url is set (that takes precedence). Empty (default) uses a keploy-reserved probe path.")
 		cmd.Flags().String("health-scheme", c.cfg.Test.HealthScheme, "Override the scheme for --health-path probing (http or https). Empty (default) uses the scheme the recorded tests dial. Ignored when --health-url is set.")
@@ -2174,6 +2175,24 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			// the run, and one keploy.yml inherited is left out with a
 			// warning (Replayer.selectTestSets). -t "" names nothing.
 			c.cfg.Test.SelectedFromCommandLine = cmd.Flags().Changed("testsets") && len(config.TestSetNames(testSets)) > 0
+
+			// --shard: the flag wins over keploy.yml when explicitly
+			// passed; either way the resolved value must parse —
+			// a malformed shard run sideways would silently select
+			// the wrong sets in every parallel job.
+			if cmd.Flags().Changed("shard") {
+				shard, err := cmd.Flags().GetString("shard")
+				if err != nil {
+					errMsg := "failed to get the shard flag"
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
+				}
+				c.cfg.Test.Shard = shard
+			}
+			if _, _, err := config.ParseShard(c.cfg.Test.Shard); err != nil {
+				utils.LogError(c.logger, err, "invalid shard")
+				return err
+			}
 			// Whether the bound on the app's answer is the user's own
 			// (config.Test.APITimeoutSet): the flag, or keploy.yml.
 			c.cfg.Test.APITimeoutSet = cmd.Flags().Changed("api-timeout") ||

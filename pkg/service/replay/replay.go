@@ -10750,11 +10750,24 @@ func (r *Replayer) selectTestSets(testSetIDs []string) ([]string, error) {
 	if len(selected) > 0 {
 		r.config.Test.SelectedTests = keyed
 	}
+	// Sharding filters the already-validated selection: unknown-name
+	// refusals above ran against the full selection, so a shard can
+	// narrow a run but never hide a misspelled -t name.
+	shardIndex, shardTotal, err := config.ParseShard(r.config.Test.Shard)
+	if err != nil {
+		return nil, err
+	}
 	var testSets []string
 	for _, id := range testSetIDs {
 		if _, ok := r.config.Test.SelectedTests[id]; ok || len(r.config.Test.SelectedTests) == 0 {
+			if shardTotal > 0 && config.ShardOf(id, shardTotal) != shardIndex {
+				continue
+			}
 			testSets = append(testSets, id)
 		}
+	}
+	if shardTotal > 0 && len(testSets) == 0 {
+		return nil, fmt.Errorf("shard %s selected no test sets of the %d recorded: check the index/total (or drop --shard to run every selected set)", r.config.Test.Shard, len(testSetIDs))
 	}
 	natsort.Sort(testSets)
 	return r.applyTestSetOrder(testSets), nil
