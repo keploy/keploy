@@ -58,15 +58,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Add Private Parsers
-        uses: ./.github/actions/setup-private-parsers
-        with:
-          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
-          go-cache: true
-          integration-ref: ${{ env.INTEGRATION_REF }}
-
-      - name: Cache zig
-        uses: actions/cache@v4
+      - name: Restore zig cache
+        id: zig_cache
+        uses: actions/cache/restore@v4
         with:
           path: .zig
           key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/linux/zig-toolchain.sh') }}
@@ -76,6 +70,52 @@ jobs:
           sh .github/scripts/linux/zig-toolchain.sh "$GITHUB_WORKSPACE/.zig"
           echo "KEPLOY_ZIG=$GITHUB_WORKSPACE/.zig/zig/zig" >> "$GITHUB_ENV"
           echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-cache" >> "$GITHUB_ENV"
+
+      - name: Verify zig cache contains only zig toolchain
+        id: verify_zig_cache
+        if: ${{ steps.zig_cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          zigdir="$(realpath -m "$GITHUB_WORKSPACE/.zig")"
+          if [ ! -d "$zigdir/zig" ] || [ ! -x "$zigdir/zig/zig" ]; then
+            echo "::error::missing $zigdir/zig/zig"
+            exit 1
+          fi
+          extra="$(find "$zigdir" -mindepth 1 -maxdepth 1 ! -name zig)"
+          if [ -n "$extra" ]; then
+            echo "::error::unexpected entries in $zigdir; refusing to save zig cache:"
+            printf '%s\n' "$extra"
+            exit 1
+          fi
+          found="$(find "$zigdir" -ipath '*keploy/integrations*')"
+          if [ -n "$found" ]; then
+            echo "::error::private keploy/integrations path found in $zigdir; refusing to save zig cache"
+            exit 1
+          fi
+          rc=0
+          content_hits="$(LC_ALL=C grep -r -a -i -l -E 'keploy[/:]integrations' "$zigdir")" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::private keploy/integrations content found in $zigdir; refusing to save zig cache:"
+            printf '%s\n' "$content_hits" | head -n 20
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "::error::failed to scan $zigdir content (grep exit $rc); refusing to save zig cache"
+            exit 1
+          fi
+
+      - name: Save zig cache
+        if: ${{ steps.zig_cache.outputs.cache-hit != 'true' && steps.verify_zig_cache.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/linux/zig-toolchain.sh') }}
+
+      - name: Add Private Parsers
+        uses: ./.github/actions/setup-private-parsers
+        with:
+          ssh-private-key: ${{ secrets.INTEGRATIONS_REPO_DEPLOY_KEY_PRIVATE }}
+          go-cache: true
+          integration-ref: ${{ env.INTEGRATION_REF }}
 
       - name: Build keploy the release way
         env:
