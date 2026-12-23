@@ -129,6 +129,12 @@ type exactPlan struct {
 	// share is the set's shares (concurrent_shares.go): nil for a set whose
 	// mapping states no concurrency.
 	share *sharePlan
+	// absentUnmapped holds, for test cases ABSENT from a non-empty mappings.yaml
+	// whose recorded window was zero/skewed and matched no unmapped mock, the
+	// unmapped data-plane mocks they may consume strictly (one-shot) via
+	// ExactServing.Concurrent. Explicitly empty entries (`mocks: []`) are never
+	// listed here.
+	absentUnmapped map[string][]string
 	// background says background serving serves the set (s12Serves): its
 	// staging says so to the agent, and its end does not require its worker
 	// scope answered (unansweredWorker).
@@ -387,6 +393,15 @@ func (r *Replayer) provenMappings(ctx context.Context, testSetID string) (map[st
 // one whose ownership its test windows give.
 func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, error) {
 	const absent = "the test set has no mappings.yaml"
+	if mem := r.getInMemoryMapping(testSetID); mem != nil {
+		mappings := make(map[string][]models.MockEntry, len(mem.TestCases))
+		for _, tc := range mem.TestCases {
+			mappings[tc.ID] = tc.Mocks
+		}
+		worker := models.WithoutWorkerRuleEntries(mem.Worker)
+		conc := concurrencyOf(mem.Groups, mappings, mem.Shared)
+		return mappings, worker, conc, mem.RecordedWith, absent, nil
+	}
 	if r.mappingDB == nil {
 		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil
 	}
@@ -940,8 +955,13 @@ func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name str
 	plan.testView = name
 	ex := &models.ExactServing{Test: name, Owned: append([]string(nil), plan.owned[name]...)}
 	// keploy record's full round: the recordings it shares with the tests
-	// that ran beside it, after its own.
+	// that ran beside it, after its own. For an absent test case with a
+	// zero/skewed window, serve remaining unmapped exact mocks one-shot when
+	// the agent supports ExactServing.Concurrent.
 	ex.Concurrent = plan.concurrentServing(name)
+	if len(ex.Concurrent) == 0 && len(plan.absentUnmapped[name]) > 0 && r.agentServesConcurrent() {
+		ex.Concurrent = append([]string(nil), plan.absentUnmapped[name]...)
+	}
 	params := models.MockFilterParams{
 		OpenTestID:               name,
 		Variables:                open.vars,

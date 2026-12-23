@@ -935,11 +935,11 @@ func TestAnnotateConcurrentSaysTrulyWhyARecordingWasNotShared(t *testing.T) {
 		want(t, u, n, models.ConcurrentNotSharedUnproven, "")
 	})
 	t.Run("the full round, a kind that registered no keys", func(t *testing.T) {
-		h := &models.Mock{Name: "h", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
-		s := newShareSet(t, groups, map[string][]models.MockEntry{"a": {{Name: "h", Kind: string(models.HTTP), Group: "g1"}}, "b": {}}, nil, nil, h)
-		u, n := annotate(s.p, "h")
+		d := &models.Mock{Name: "d", Kind: models.REDIS, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
+		s := newShareSet(t, groups, map[string][]models.MockEntry{"a": {{Name: "d", Kind: string(models.REDIS), Group: "g1"}}, "b": {}}, nil, nil, d)
+		u, n := annotate(s.p, "d")
 		want(t, u, n, models.ConcurrentNotSharedKind, "")
-		if n.Kind != string(models.HTTP) {
+		if n.Kind != string(models.REDIS) {
 			t.Fatalf("b's miss names kind %q", n.Kind)
 		}
 	})
@@ -979,10 +979,10 @@ func TestAnnotateConcurrentSaysTrulyWhyARecordingWasNotShared(t *testing.T) {
 		return r.exact
 	}
 	t.Run("the full round, an agent that does not serve shared recordings, of a kind that registered no keys", func(t *testing.T) {
-		h := &models.Mock{Name: "h", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
-		u, n := annotate(unserved(h, models.MockEntry{Name: "h", Kind: string(models.HTTP), Group: "g1"}), "h")
+		d := &models.Mock{Name: "d", Kind: models.REDIS, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
+		u, n := annotate(unserved(d, models.MockEntry{Name: "d", Kind: string(models.REDIS), Group: "g1"}), "d")
 		want(t, u, n, models.ConcurrentNotSharedKind, "")
-		if n.Kind != string(models.HTTP) {
+		if n.Kind != string(models.REDIS) {
 			t.Fatalf("b's miss names kind %q", n.Kind)
 		}
 	})
@@ -1107,21 +1107,21 @@ func TestAnnotateConcurrentSaysOnlyWhatIsTrueOfTheCall(t *testing.T) {
 	theirs := shMock("theirs", 150, "SELECT", "bind.$1=z", "ok")
 	other := shMock("other", 200, "SELECT", "bind.$1=w", "ok")
 	mg := &models.Mock{Name: "mock-0", Kind: models.Mongo, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
-	h := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
+	h := &models.Mock{Name: "mock-1", Kind: models.REDIS, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
 	mocks := []*models.Mock{own, grouped, theirs, other, mg, h}
-	// a lists an Http recording of g1 too, c one of g2, and one of g1 no
+	// a lists a Redis recording of g1 too, c one of g2, and one of g1 no
 	// kept test lists (Mapping.Shared): none is one a's call may be.
-	ownH := &models.Mock{Name: "mock-a1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
-	otherH := &models.Mock{Name: "mock-c1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
-	sharedH := &models.Mock{Name: "mock-s1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
+	ownH := &models.Mock{Name: "mock-a1", Kind: models.REDIS, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
+	otherH := &models.Mock{Name: "mock-c1", Kind: models.REDIS, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
+	sharedH := &models.Mock{Name: "mock-s1", Kind: models.REDIS, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
 	mocks = append(mocks, ownH, otherH, sharedH)
 	mappings := map[string][]models.MockEntry{
-		"a": {shEntry(own, ""), shEntry(grouped, "g1"), {Name: "mock-a1", Kind: string(models.HTTP), Group: "g1"}},
-		"b": {shEntry(theirs, "g1"), {Name: "mock-0", Kind: string(models.Mongo), Group: "g1"}, {Name: "mock-1", Kind: string(models.HTTP), Group: "g1"}},
-		"c": {shEntry(other, "g2"), {Name: "mock-c1", Kind: string(models.HTTP), Group: "g2"}},
+		"a": {shEntry(own, ""), shEntry(grouped, "g1"), {Name: "mock-a1", Kind: string(models.REDIS), Group: "g1"}},
+		"b": {shEntry(theirs, "g1"), {Name: "mock-0", Kind: string(models.Mongo), Group: "g1"}, {Name: "mock-1", Kind: string(models.REDIS), Group: "g1"}},
+		"c": {shEntry(other, "g2"), {Name: "mock-c1", Kind: string(models.REDIS), Group: "g2"}},
 		"d": {},
 	}
-	shared := []models.MockEntry{{Name: "mock-s1", Kind: string(models.HTTP), Group: "g1"}}
+	shared := []models.MockEntry{{Name: "mock-s1", Kind: string(models.REDIS), Group: "g1"}}
 	groups := []models.ConcurrencyGroup{g1, g2}
 	strict := func() *exactPlan {
 		p := newExactPlan(mappings, nil, mocks)
@@ -1163,9 +1163,9 @@ func TestAnnotateConcurrentSaysOnlyWhatIsTrueOfTheCall(t *testing.T) {
 		nothing(t, miss(strict(), "ShareTest", "other"))
 	})
 	t.Run("strict, a kind keploy shares none of says so, not that only the full round shares", func(t *testing.T) {
-		n := miss(strict(), "HTTP", "mock-1")
-		if n.AttributedTo != "b" || n.WhyNot != models.ConcurrentNotSharedKind || n.Kind != string(models.HTTP) {
-			t.Fatalf("a's miss says %+v; want attributed to b, keploy sharing no Http recording", n)
+		n := miss(strict(), "Redis", "mock-1")
+		if n.AttributedTo != "b" || n.WhyNot != models.ConcurrentNotSharedKind || n.Kind != string(models.REDIS) {
+			t.Fatalf("a's miss says %+v; want attributed to b, keploy sharing no Redis recording", n)
 		}
 	})
 	t.Run("the full round, a recording it shared with it drifted", func(t *testing.T) {
@@ -1174,9 +1174,9 @@ func TestAnnotateConcurrentSaysOnlyWhatIsTrueOfTheCall(t *testing.T) {
 	})
 	t.Run("the full round, no closest: only its own kind, as what it may be (P2)", func(t *testing.T) {
 		s := newShareSet(t, groups, mappings, shared, nil, mocks...)
-		n := miss(s.p, "HTTP", "")
-		if n.AttributedTo != "" || !reflect.DeepEqual(n.MayBe, []string{"b"}) || n.WhyNot != models.ConcurrentNotSharedKind || n.Kind != string(models.HTTP) {
-			t.Fatalf("a's HTTP miss says %+v; want it may be b's, keploy sharing no Http recording", n)
+		n := miss(s.p, "Redis", "")
+		if n.AttributedTo != "" || !reflect.DeepEqual(n.MayBe, []string{"b"}) || n.WhyNot != models.ConcurrentNotSharedKind || n.Kind != string(models.REDIS) {
+			t.Fatalf("a's Redis miss says %+v; want it may be b's, keploy sharing no Redis recording", n)
 		}
 	})
 	t.Run("the full round, no closest: a recording of its kind it shared with it is none it may be", func(t *testing.T) {
@@ -1199,17 +1199,17 @@ func TestAnnotateConcurrentSaysOnlyWhatIsTrueOfTheCall(t *testing.T) {
 	})
 	t.Run("no closest, recordings of its kind not shared for different reasons", func(t *testing.T) {
 		// e's recording sorts before b's: the tests are said in their order.
-		h2 := &models.Mock{Name: "mock-02", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
-		e := models.MockEntry{Name: "mock-02", Kind: string(models.HTTP), Group: "g3", Unresolved: models.MockEntryUnresolvedUnproven}
+		h2 := &models.Mock{Name: "mock-02", Kind: models.REDIS, Spec: models.MockSpec{ReqTimestampMock: shareT0}}
+		e := models.MockEntry{Name: "mock-02", Kind: string(models.REDIS), Group: "g3", Unresolved: models.MockEntryUnresolvedUnproven}
 		m := map[string][]models.MockEntry{"a": mappings["a"], "b": mappings["b"], "e": {e}}
 		gs := []models.ConcurrencyGroup{g1, {ID: "g3", Tests: []string{"a", "e"}}}
 		p := newExactPlan(m, nil, append(mocks, h2))
 		p.share = sharePlanOf(concurrencyOf(gs, m, nil), nil, append(mocks, h2))
-		results := []models.TestResult{{TestCaseID: "a", Status: models.TestStatusFailed, FailureInfo: models.FailureInfo{UnmatchedCalls: []models.UnmatchedCall{{Protocol: "HTTP", Kind: models.MissInTest}}}}}
+		results := []models.TestResult{{TestCaseID: "a", Status: models.TestStatusFailed, FailureInfo: models.FailureInfo{UnmatchedCalls: []models.UnmatchedCall{{Protocol: "Redis", Kind: models.MissInTest}}}}}
 		p.annotateConcurrent(nil, results, nil)
 		n := results[0].FailureInfo.UnmatchedCalls[0].Concurrent
 		if n == nil || !reflect.DeepEqual(n.MayBe, []string{"b", "e"}) || n.WhyNot != "" || n.Kind != "" {
-			t.Fatalf("a's HTTP miss says %+v; want it may be b's or e's, and no one reason", n)
+			t.Fatalf("a's Redis miss says %+v; want it may be b's or e's, and no one reason", n)
 		}
 	})
 }

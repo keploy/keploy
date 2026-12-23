@@ -2403,6 +2403,13 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 
 		case learn.Paired:
 			m, c, own := sc.mocks[res.Index], sc.cands[res.Index], sc.own[res.Index]
+			if m.TestModeInfo.Concurrent {
+				// Never learn drift against a recording shared between tests
+				// recorded concurrently: what changed may belong to another
+				// overlapping test's call. Shared candidates must match exact.
+				res.Outcome, res.Reason, res.Why = learn.Miss, models.MissConcurrentAmbiguous, "keploy does not learn drift against a recording shared between tests recorded concurrently"
+				return nil, &learnMiss{res: res, closest: m, pool: sc.http}, nil
+			}
 			if alone != "" {
 				// The store showed a test's view the tracker had no test
 				// open beside (integrations.RoundSnapshot.ViewAlone): the

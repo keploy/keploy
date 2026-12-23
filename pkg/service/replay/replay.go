@@ -835,6 +835,14 @@ type Replayer struct {
 	// ran persistLearned with nil error; legacy migration stamps a set only
 	// when the learn pass passed and persisted cleanly.
 	setLearnPersisted bool
+	// setSharesWrittenToDisk reports whether persistSettledShares wrote
+	// mappings.yaml on disk during this RunTestSet.
+	setSharesWrittenToDisk bool
+	// inMemoryMappings holds settled mappings computed during an automatic
+	// legacy migration learn pass so the immediately-following RunTestSet
+	// uses the settled pins even on a read-only checkout (chmod a-w / EROFS).
+	inMemoryMappingsMu sync.RWMutex
+	inMemoryMappings   map[string]*models.Mapping
 	// legacyMigrating is true while maybeMigrateLegacyTestSet runs an automatic
 	// one-time learn pass for an unmarked pre-flip set; when true, a failed
 	// learn pass must not persist mutations to mocks.yaml.
@@ -2778,6 +2786,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// an owner this run runs (returnStaleMoves).
 		var s12Background bool
 		var returnedMoves map[string]string
+		var recordedWith []string
 		if r.exactServing() {
 			if !isMappingEnabled {
 				// Explicit disableMapping: true — skip per-test mappings.yaml
@@ -2788,7 +2797,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			} else {
 				// the mapping decides what each test
 				// case owns, and a mapping that cannot be read refuses the set.
-				var recordedWith []string
 				if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
 					return nil, nil, err
 				}
@@ -2883,8 +2891,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return nil, nil, err
 		}
 		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
+		var absentFallback map[string][]string
 		if fromWindows {
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
+		} else if r.exactServing() && isMappingEnabled {
+			absentFallback, conc = r.scopeAbsentTestCases(testSetID, testCases, expectedTestMockMappings, workerScope, mocksThatHaveMappings, passThroughMockNames, conc, skipped.windowed, filtered, unfiltered)
+			if r.sharing() && conc == nil {
+				conc = synthesizeOverlapConcurrency(testCases, expectedTestMockMappings, filtered, unfiltered)
+			}
 		}
 		mockLookup = lookup
 		addKinds(filtered)
@@ -2915,12 +2929,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				r.exact.bootSeen = r.instrument && !serveTest && (strings.TrimSpace(conf.AppCommand) != "" || strings.TrimSpace(r.config.Command) != "")
 			} else {
 				r.exact = newExactPlanWithExcluded(expectedTestMockMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+				r.exact.absentUnmapped = absentFallback
+				if len(absentFallback) > 0 {
+					r.exact.ownsTestMocks = true
+				}
 				r.exact.noteAhead(expectedTestMockMappings, testCases)
 				r.exact.order, r.exact.mainPass = passOrder(testCases)
 				if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
 					return nil, nil, err
 				}
-				r.exact.share.setRecordedResponses(testCases)
+				if r.exact.share != nil {
+					r.exact.share.setRecordedResponses(testCases)
+					r.exact.share.baseMapping = snapshotBaseMapping(testSetID, testCases, expectedTestMockMappings, workerScope, conc, recordedWith)
+					r.exact.share.fromWindows = fromWindows
+				}
 				// keploy record's full round shares the recordings made while
 				// several tests' requests were open between those tests, when
 				// the agent serves them (models.ExactConcurrentHeader, read
@@ -7174,11 +7196,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					zap.String("reason", learnRefuseReason))
 			}
 		} else if err := r.persistLearned(runTestSetCtx, testSetID, learnedKept, r.learnedElsewhere(runTestSetCtx, testSetID), ownerOf(expectedTestMockMappings), actualTestMockMappings, r.exact.consumerOf()); err != nil {
-			utils.LogError(r.logger, err, "keploy did not complete the full round of this record: what its learn step learned was not kept", zap.String("testSetID", testSetID))
-			internalFailure = fmt.Errorf("what the learn step learned was not kept: %w", err)
-			testSetStatus = models.TestSetStatusInternalErr
+			if r.legacyMigrating && isReadOnlyFSError(err) {
+				r.logger.Info("could not persist learned mock fields (read-only filesystem); continuing with replay",
+					zap.String("testSetID", testSetID),
+					zap.Error(err))
+				r.setLearnPersisted = true
+				r.persistSettledShares(runTestSetCtx, testSetID, testSetStatus)
+			} else {
+				utils.LogError(r.logger, err, "keploy did not complete the full round of this record: what its learn step learned was not kept", zap.String("testSetID", testSetID))
+				internalFailure = fmt.Errorf("what the learn step learned was not kept: %w", err)
+				testSetStatus = models.TestSetStatusInternalErr
+			}
 		} else {
 			r.setLearnPersisted = true
+			r.persistSettledShares(runTestSetCtx, testSetID, testSetStatus)
 			// For a disableMapping set (no mappings.yaml by design), record the
 			// one-time migration marker after a clean post-record learn pass so
 			// subsequent `keploy test --disable-mapping` runs do not redundantly

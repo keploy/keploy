@@ -239,13 +239,14 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 		}
 	}()
 
-	prevLearn, prevPool, prevLearnsNoise := cfg.Test.Learn, cfg.Test.LearnPool, cfg.Test.LearnsNoise
+	prevLearn, prevPool, prevLearnsNoise, prevShareConcurrent := cfg.Test.Learn, cfg.Test.LearnPool, cfg.Test.LearnsNoise, cfg.Test.ShareConcurrent
 	prevSelected := cfg.Test.SelectedTests
 	prevSkipCov, prevDisableLineCov := cfg.Test.SkipCoverage, cfg.Test.DisableLineCoverage
 	prevMocking, prevAPITimeout, prevAPITimeoutSet := cfg.Test.Mocking, cfg.Test.APITimeout, cfg.Test.APITimeoutSet
 	cfg.Test.Learn = true
 	cfg.Test.LearnPool = true
 	cfg.Test.LearnsNoise = true
+	cfg.Test.ShareConcurrent = true
 	cfg.Test.SelectedTests = selected
 	cfg.Test.SkipCoverage = true
 	cfg.Test.DisableLineCoverage = true
@@ -256,6 +257,7 @@ func runPostRecordLearnRound(logger *zap.Logger, cfg *config.Config, serviceFact
 		cfg.Test.Learn = prevLearn
 		cfg.Test.LearnPool = prevPool
 		cfg.Test.LearnsNoise = prevLearnsNoise
+		cfg.Test.ShareConcurrent = prevShareConcurrent
 		cfg.Test.SelectedTests = prevSelected
 		cfg.Test.SkipCoverage = prevSkipCov
 		cfg.Test.DisableLineCoverage = prevDisableLineCov
