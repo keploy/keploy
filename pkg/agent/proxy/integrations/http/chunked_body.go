@@ -236,16 +236,6 @@ func contentLengthValue(v string) (int, error) {
 	return int(n), nil
 }
 
-// messageHead finds the header section that governs msg's body: the request's
-// own, or for a response the first one that is not an interim 1xx response (a
-// 103 Early Hints or an unsolicited 100 Continue can precede the final response
-// in the same read, and has no body). It returns that section (start line and
-// header fields), the offset of the body after it, the response status (0 for
-// a request), and ok=false while that section has not fully arrived. A
-// section ends where net/http's reader ends it (headerSectionEnd), at a bare
-// LF line end too. The empty lines before a request line (emptyLinesBefore)
-// are skipped: two of them in front of the next request are no empty header
-// section.
 // headScanner incrementally locates the governing HTTP/1 header section in a
 // growing byte buffer in strictly O(N) total work across all reads, while
 // enforcing a maximum header section size (maxBytes). Leading empty lines
@@ -357,6 +347,16 @@ func (s *headScanner) advance(msg []byte, maxBytes int) (head []byte, bodyStart 
 	}
 }
 
+// messageHead finds the header section that governs msg's body: the request's
+// own, or for a response the first one that is not an interim 1xx response (a
+// 103 Early Hints or an unsolicited 100 Continue can precede the final response
+// in the same read, and has no body). It returns that section (start line and
+// header fields), the offset of the body after it, the response status (0 for
+// a request), and ok=false while that section has not fully arrived. A
+// section ends where net/http's reader ends it (headerSectionEnd), at a bare
+// LF line end too. The empty lines before a request line (emptyLinesBefore)
+// are skipped: two of them in front of the next request are no empty header
+// section.
 func messageHead(msg []byte, response bool) (head []byte, bodyStart int, status int, ok bool) {
 	pos := 0
 	if !response {

@@ -29,6 +29,44 @@ import (
 	"go.uber.org/zap"
 )
 
+// oversizedHeaderWarns rate-limits oversized HTTP/1 header warnings across
+// connections so a burst of connections hitting KEPLOY_HTTP_MAX_HEADER_BYTES
+// logs one WARN with a held-back count and next step instead of one per
+// connection (matching supervisor.ErrReported).
+var oversizedHeaderWarns = supervisor.NewWarnLimiters(30 * time.Second)
+
+// warnOversizedHeader reports an oversized HTTP/1 header stop under the
+// supervisor.ErrReported contract: Debug while the recording is stopping,
+// otherwise rate-limited at WARN across connections with a held-back count
+// and next_step (held-back occurrences are logged at Debug).
+func warnOversizedHeader(logger *zap.Logger, sess *supervisor.Session, msg string, err error) {
+	warnOversizedHeaderWith(logger, sess, oversizedHeaderWarns, msg, err)
+}
+
+func warnOversizedHeaderWith(logger *zap.Logger, sess *supervisor.Session, lim *supervisor.WarnLimiters, msg string, err error) {
+	if logger == nil {
+		return
+	}
+	limit := pUtil.MaxHTTPHeaderBytes()
+	if sess != nil && sess.RecordingStopping() {
+		logger.Debug(msg, zap.Error(err), zap.Int("limit_bytes", limit), zap.Bool("recordingStopping", true))
+		return
+	}
+	fields := []zap.Field{zap.Error(err), zap.Int("limit_bytes", limit)}
+	if lim != nil {
+		ok, held := lim.Allow(msg)
+		if !ok {
+			logger.Debug(msg, fields...)
+			return
+		}
+		if held > 0 {
+			fields = append(fields, zap.Uint64("sameWarningsHeldBack", held))
+		}
+	}
+	fields = append(fields, zap.String("next_step", fmt.Sprintf("live traffic is forwarded unchanged; later HTTP/1 exchanges on this connection are not recorded. Raise KEPLOY_HTTP_MAX_HEADER_BYTES above %d bytes if this application legitimately sends larger HTTP/1 headers.", limit)))
+	logger.Warn(msg, fields...)
+}
+
 // recordV2 is the FakeConn-based record path. The relay owns and writes the
 // real sockets; recordV2 only observes the teed chunks via sess.ClientStream
 // / sess.DestStream and emits mocks with timestamps derived from the chunks'
@@ -325,7 +363,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 			}
 			sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: request read failed: "+err.Error())
 			if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
-				logger.Warn("V2 HTTP record: request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", zap.Error(err))
+				warnOversizedHeader(logger, sess, "V2 HTTP record: request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", err)
 				return fmt.Errorf("%w: %w", supervisor.ErrReported, err)
 			}
 			utils.LogError(logger, err, "V2 HTTP record: failed to read full request")
@@ -374,7 +412,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				ecErr = utils.WithholdInput(ecErr)
 				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+ecErr.Error())
 				if errors.Is(ecErr, pUtil.ErrHTTPHeaderTooLarge) {
-					logger.Warn("V2 HTTP record: response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during 100-continue handshake; stopping parser (live traffic forwarded unchanged)", zap.Error(ecErr))
+					warnOversizedHeader(logger, sess, "V2 HTTP record: response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during 100-continue handshake; stopping parser (live traffic forwarded unchanged)", ecErr)
 					return fmt.Errorf("%w: %w", supervisor.ErrReported, ecErr)
 				}
 				utils.LogError(logger, ecErr, "V2 HTTP record: failed to read response during 100-continue handshake")
@@ -405,7 +443,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				err = utils.WithholdInput(err)
 				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: request read failed: "+err.Error())
 				if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
-					logger.Warn("V2 HTTP record: request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", zap.Error(err))
+					warnOversizedHeader(logger, sess, "V2 HTTP record: request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", err)
 					return fmt.Errorf("%w: %w", supervisor.ErrReported, err)
 				}
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full request")
@@ -1025,7 +1063,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				err = utils.WithholdInput(err)
 				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+err.Error())
 				if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
-					logger.Warn("V2 HTTP record: late response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES after open-at-stop; stopping parser (live traffic forwarded unchanged)", zap.Error(err))
+					warnOversizedHeader(logger, sess, "V2 HTTP record: late response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES after open-at-stop; stopping parser (live traffic forwarded unchanged)", err)
 					return fmt.Errorf("%w: %w", supervisor.ErrReported, err)
 				}
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full response")
@@ -1141,7 +1179,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				err = utils.WithholdInput(err)
 				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+err.Error())
 				if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
-					logger.Warn("V2 HTTP record: response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", zap.Error(err))
+					warnOversizedHeader(logger, sess, "V2 HTTP record: response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", err)
 					return fmt.Errorf("%w: %w", supervisor.ErrReported, err)
 				}
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full response")

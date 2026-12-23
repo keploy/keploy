@@ -22,6 +22,7 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -257,7 +258,7 @@ func TestDecodeHTTP_OversizedHeaderReturns431AndReportsMismatch(t *testing.T) {
 							},
 							HTTPResp: &models.HTTPResp{
 								StatusCode: 200,
-								Header:     map[string]string{"Content-Type": "text/plain"},
+								Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len("RECOVERED-OK"))},
 								Body:       "RECOVERED-OK",
 							},
 						},
@@ -268,7 +269,7 @@ func TestDecodeHTTP_OversizedHeaderReturns431AndReportsMismatch(t *testing.T) {
 			defer func() { _ = app.Close() }()
 			defer func() { _ = proxy.Close() }()
 
-			firstChunk := []byte("POST /upload HTTP/1.1\r\nHost: api.example\r\nX-Secret: super-secret-token-value\r\nX-Pad: ")
+			firstChunk := []byte("POST /upload?secret=query-token HTTP/1.1\r\nHost: api.example\r\nX-Secret: super-secret-token-value\r\nX-Pad: ")
 			done := make(chan error, 1)
 			go func() {
 				err := h.decodeHTTP(ctx, firstChunk, proxy, nil, db, models.OutgoingOptions{})
@@ -331,6 +332,12 @@ func TestDecodeHTTP_OversizedHeaderReturns431AndReportsMismatch(t *testing.T) {
 			if strings.Contains(gotReports[0].Error(), "super-secret-token-value") || strings.Contains(rep.Diff, "super-secret-token-value") {
 				t.Fatal("raw header secret leaked into mismatch report!")
 			}
+			if rep.ActualSummary != "POST /upload" {
+				t.Fatalf("ActualSummary = %q, want %q (METHOD path without query)", rep.ActualSummary, "POST /upload")
+			}
+			if strings.Contains(rep.ActualSummary, "query-token") || strings.Contains(rep.Diff, "query-token") {
+				t.Fatalf("query string leaked into 431 mismatch report: summary=%q diff=%q", rep.ActualSummary, rep.Diff)
+			}
 			if alloc := ms1.TotalAlloc - ms0.TotalAlloc; alloc > 2<<20 {
 				t.Fatalf("oversized header rejection allocated %d bytes, want <= 2 MiB", alloc)
 			}
@@ -362,9 +369,12 @@ func TestDecodeHTTP_OversizedHeaderReturns431AndReportsMismatch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("after-431 normal ReadResponse: %v", err)
 			}
-			body2, _ := io.ReadAll(resp2.Body)
+			body2, rerr := io.ReadAll(resp2.Body)
 			_ = resp2.Body.Close()
 			_ = app2.Close()
+			if rerr != nil {
+				t.Fatalf("after-431 ReadAll: %v", rerr)
+			}
 			if resp2.StatusCode != 200 || string(body2) != "RECOVERED-OK" {
 				t.Fatalf("after-431 recovery: status=%d body=%q, want 200 RECOVERED-OK", resp2.StatusCode, body2)
 			}
@@ -486,6 +496,13 @@ func TestDecodeHTTP_OversizedHeaderReturns431AndReportsMismatch(t *testing.T) {
 // interim chains forward live traffic byte-for-byte unchanged, log at WARN
 // (never ERROR), keep subsequent keep-alive requests flowing unchanged, and
 // allow fresh connections to record normally.
+func resetOversizedWarnLimiter(t *testing.T) {
+	t.Helper()
+	prev := oversizedHeaderWarns
+	oversizedHeaderWarns = supervisor.NewWarnLimiters(30 * time.Second)
+	t.Cleanup(func() { oversizedHeaderWarns = prev })
+}
+
 func TestRecordV2_OversizedHeaderForwardsLiveTrafficUnchanged(t *testing.T) {
 	const capBytes = 8192
 	t.Setenv("KEPLOY_HTTP_MAX_HEADER_BYTES", strconv.Itoa(capBytes))
@@ -501,6 +518,7 @@ func TestRecordV2_OversizedHeaderForwardsLiveTrafficUnchanged(t *testing.T) {
 	}
 
 	t.Run("request_header_cap_plus_one_and_keepalive_continuation", func(t *testing.T) {
+		resetOversizedWarnLimiter(t)
 		c := newRelayedConn(t)
 		c.start(t)
 
@@ -618,6 +636,7 @@ func TestRecordV2_OversizedHeaderForwardsLiveTrafficUnchanged(t *testing.T) {
 	})
 
 	t.Run("spilled_response_header_cap_plus_one_cannot_bypass_cap", func(t *testing.T) {
+		resetOversizedWarnLimiter(t)
 		// Regression guard for large_body.go: a response whose body exceeds
 		// largeRespSpillThreshold AND whose header exceeds cap must STILL be
 		// stopped by the header cap (not spilled & recorded via messageHead).
@@ -670,6 +689,7 @@ func TestRecordV2_OversizedHeaderForwardsLiveTrafficUnchanged(t *testing.T) {
 	})
 
 	t.Run("expect_100_continue_cumulative_103_exceeding_cap", func(t *testing.T) {
+		resetOversizedWarnLimiter(t)
 		c := newRelayedConn(t)
 		c.start(t)
 
@@ -922,6 +942,7 @@ func TestEncodeV1_OversizedHeaderForwardsLiveTrafficUnchanged(t *testing.T) {
 	})
 
 	t.Run("expect_100_continue_cumulative_103_exceeding_cap", func(t *testing.T) {
+		resetOversizedWarnLimiter(t)
 		reqHead := []byte("POST /v1-expect HTTP/1.1\r\nHost: api.example\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
 		reqBody := []byte("DATA")
 		interim := []byte("HTTP/1.1 103 Early Hints\r\nLink: </" + strings.Repeat("b", 400) + ".css>; rel=preload\r\n\r\n")
@@ -997,6 +1018,81 @@ func TestEncodeV1_OversizedHeaderForwardsLiveTrafficUnchanged(t *testing.T) {
 			t.Fatalf("expected 0 mocks on capped v1 100-continue, got %d", len(mocks))
 		}
 	})
+}
+
+func TestWarnOversizedHeader_RateLimitsAndDemotesWhileStopping(t *testing.T) {
+	const msg = "V2 HTTP record: request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)"
+	t.Setenv("KEPLOY_HTTP_MAX_HEADER_BYTES", "8192")
+
+	t.Run("demotes_to_debug_while_recording_is_stopping", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		stopped := make(chan struct{})
+		close(stopped)
+		sess := &supervisor.Session{RecordingDone: stopped}
+		lim := supervisor.NewWarnLimiters(time.Minute)
+
+		warnOversizedHeaderWith(zap.New(core), sess, lim, msg, pUtil.ErrHTTPHeaderTooLarge)
+
+		if got := logs.FilterLevelExact(zapcore.WarnLevel).Len(); got != 0 {
+			t.Fatalf("stopping session logged %d WARNs, want 0", got)
+		}
+		dbg := logs.FilterLevelExact(zapcore.DebugLevel).All()
+		if len(dbg) != 1 || dbg[0].ContextMap()["recordingStopping"] != true {
+			t.Fatalf("expected 1 Debug entry with recordingStopping=true, got %+v", dbg)
+		}
+	})
+
+	t.Run("rate_limits_across_connections_with_held_back_count_and_next_step", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		running := &supervisor.Session{RecordingDone: make(chan struct{})}
+		lim := supervisor.NewWarnLimiters(25 * time.Millisecond)
+
+		for i := 0; i < 10; i++ {
+			warnOversizedHeaderWith(zap.New(core), running, lim, msg, pUtil.ErrHTTPHeaderTooLarge)
+		}
+		warns := logs.FilterLevelExact(zapcore.WarnLevel).All()
+		if len(warns) != 1 {
+			t.Fatalf("burst of 10 connections logged %d WARNs, want 1", len(warns))
+		}
+		if ns, _ := warns[0].ContextMap()["next_step"].(string); !strings.Contains(ns, "KEPLOY_HTTP_MAX_HEADER_BYTES") {
+			t.Fatalf("first WARN missing next_step mentioning KEPLOY_HTTP_MAX_HEADER_BYTES: %+v", warns[0].ContextMap())
+		}
+		if gotDbg := logs.FilterLevelExact(zapcore.DebugLevel).Len(); gotDbg != 9 {
+			t.Fatalf("expected 9 held-back Debug entries, got %d", gotDbg)
+		}
+
+		// After the limiter window elapses, the next WARN carries sameWarningsHeldBack=9.
+		time.Sleep(35 * time.Millisecond)
+		warnOversizedHeaderWith(zap.New(core), running, lim, msg, pUtil.ErrHTTPHeaderTooLarge)
+		warns = logs.FilterLevelExact(zapcore.WarnLevel).All()
+		if len(warns) != 2 {
+			t.Fatalf("after window logged %d WARNs, want 2", len(warns))
+		}
+		if held, _ := warns[1].ContextMap()["sameWarningsHeldBack"].(uint64); held != 9 {
+			t.Fatalf("sameWarningsHeldBack = %v, want 9", warns[1].ContextMap()["sameWarningsHeldBack"])
+		}
+	})
+}
+
+func TestOversizedRequestSummary(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"origin_form_strips_query", "POST /v1/orders?token=abc&sig=xyz HTTP/1.1\r\nHost: api.example\r\n", "POST /v1/orders"},
+		{"leading_blank_lines", "\r\n\r\nGET /items#frag HTTP/1.1\r\nHost: api.example\r\n", "GET /items"},
+		{"absolute_form_strips_host_and_query", "PUT https://api.example:8443/v2/users?key=1 HTTP/1.1\r\n", "PUT /v2/users"},
+		{"incomplete_request_line_fallback", "GET /still-streaming-no-newline", "HTTP/1 request with oversized header section"},
+		{"invalid_method_fallback", "Bearer eyJhbGciOiJIUzI1NiJ9 HTTP/1.1\r\n", "HTTP/1 request with oversized header section"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := oversizedRequestSummary([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("oversizedRequestSummary(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
 }
 
 func BenchmarkHeadScanner_1MiB_1KiBChunks(b *testing.B) {
