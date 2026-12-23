@@ -399,8 +399,8 @@ func TestASetAHookCheckedKeepsItsReport(t *testing.T) {
 	if status := h.run(t); status != models.TestSetStatusPassed || h.report.report.FailureReason != "" {
 		t.Fatalf("status %s, reason %q: want PASSED with no reason for a hook that says only blanks", status, h.report.report.FailureReason)
 	}
-	if got := h.mocks.pruneCalls(); got != 0 {
-		t.Fatalf("UpdateMocks calls = %d, want 0: removeUnusedMocks is ignored in proven mode", got)
+	if got := h.mocks.pruneCalls(); got != 1 {
+		t.Fatalf("UpdateMocks calls = %d, want 1 when RemoveUnusedMocks=true on a passing checked set", got)
 	}
 }
 

@@ -2128,6 +2128,63 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 				c.cfg.Test.HealthPollTimeout = d
 			}
 
+			// Case 40g compatibility: honor --remove-unused-mocks, --must-pass,
+			// --max-fail-attempts, and --flaky-check-retry as in v3.8.9/v3.13.23.
+			if cmd.Flags().Changed("remove-unused-mocks") {
+				rem, err := cmd.Flags().GetBool("remove-unused-mocks")
+				if err != nil {
+					errMsg := "failed to get the remove-unused-mocks flag"
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
+				}
+				c.cfg.Test.RemoveUnusedMocks = rem
+			}
+			mustPass, err := cmd.Flags().GetBool("must-pass")
+			if err != nil {
+				errMsg := "failed to get the must-pass flag"
+				utils.LogError(c.logger, err, errMsg)
+				return errors.New(errMsg)
+			}
+			if cmd.Flags().Changed("must-pass") {
+				c.cfg.Test.MustPass = mustPass
+			}
+			mustPass = c.cfg.Test.MustPass
+			if mustPass {
+				c.cfg.Test.SkipCoverage = true
+			}
+			if mustPass && !cmd.Flags().Changed("flaky-check-retry") && c.cfg.Test.MaxFlakyChecks <= 1 {
+				c.cfg.Test.MaxFlakyChecks = 3
+			}
+			if cmd.Flags().Changed("flaky-check-retry") {
+				c.cfg.Test.MaxFlakyChecks, err = cmd.Flags().GetUint32("flaky-check-retry")
+				if err != nil {
+					errMsg := "failed to get the provided flaky-check-retry count"
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
+				}
+				if c.cfg.Test.MaxFlakyChecks == 0 {
+					return fmt.Errorf("value for maxFlakyChecks cannot be zero")
+				}
+			} else if viper.InConfig("test.maxFlakyChecks") && c.cfg.Test.MaxFlakyChecks == 0 {
+				return fmt.Errorf("value for maxFlakyChecks cannot be zero")
+			} else if c.cfg.Test.MaxFlakyChecks == 0 {
+				c.cfg.Test.MaxFlakyChecks = 1
+			}
+			if cmd.Flags().Changed("max-fail-attempts") {
+				c.cfg.Test.MaxFailAttempts, err = cmd.Flags().GetUint32("max-fail-attempts")
+				if err != nil {
+					errMsg := "failed to get the provided max-fail-attempts count"
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
+				}
+			}
+			if mustPass && c.cfg.Test.MaxFailAttempts == 0 {
+				return fmt.Errorf("in must pass mode, value for maxFailAttempts cannot be zero")
+			}
+			if mustPass && len(c.cfg.Test.SelectedTests) == 0 {
+				return fmt.Errorf("--test-sets flag must be set to use --must-pass=true")
+			}
+
 			// get disable-mapping flag value
 			if cmd.Flags().Changed("disable-mapping") || !viper.IsSet("disableMapping") {
 				disableMapping, err := cmd.Flags().GetBool("disable-mapping")

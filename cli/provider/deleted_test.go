@@ -41,6 +41,14 @@ func deletedRunKeepingViper(t *testing.T, read bool, args ...string) (*config.Co
 		// What PreProcessFlags' viper.Unmarshal reads from it.
 		cfg.InCi = viper.GetBool("inCi")
 		cfg.Test.FallBackOnMiss = viper.GetBool("test.fallBackOnMiss")
+		cfg.Test.MustPass = viper.GetBool("test.mustPass")
+		cfg.Test.MaxFailAttempts = viper.GetUint32("test.maxFailAttempts")
+		cfg.Test.MaxFlakyChecks = viper.GetUint32("test.maxFlakyChecks")
+		cfg.Test.RemoveUnusedMocks = viper.GetBool("test.removeUnusedMocks")
+		cfg.Test.UpdateTestMapping = viper.GetBool("test.updateTestMapping")
+		if rawSel := viper.GetStringMapStringSlice("test.selectedTests"); len(rawSel) > 0 {
+			cfg.Test.SelectedTests = rawSel
+		}
 	}
 	core, logs := observer.New(zap.WarnLevel)
 	c := NewCmdConfigurator(zap.New(core), cfg)
@@ -66,7 +74,6 @@ func deletedRunKeepingViper(t *testing.T, read bool, args ...string) (*config.Co
 func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.T) {
 	for _, args := range [][]string{
 		{"--in-ci"}, {"--inCi"}, {"--fallBack-on-miss"}, {"--fallBackOnMiss"},
-		{"--remove-unused-mocks"}, {"--removeUnusedMocks"},
 		{"--compare-all"}, {"--compareAll"},
 		{"--strict-failure"}, {"--assert-dependencies"},
 	} {
@@ -75,8 +82,8 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 			if err != nil {
 				t.Fatalf("ValidateFlags(%v): %v; want deprecated flag accepted with notice", args, err)
 			}
-			if cfg.InCi || cfg.Test.FallBackOnMiss || cfg.Test.RemoveUnusedMocks {
-				t.Fatalf("retired flag was not cleared: inCi=%v fallBack=%v removeUnused=%v", cfg.InCi, cfg.Test.FallBackOnMiss, cfg.Test.RemoveUnusedMocks)
+			if cfg.InCi || cfg.Test.FallBackOnMiss {
+				t.Fatalf("retired flag was not cleared: inCi=%v fallBack=%v", cfg.InCi, cfg.Test.FallBackOnMiss)
 			}
 			if !cfg.Test.CompareAll || !cfg.Test.StrictFailure || !cfg.Test.AssertDependencies {
 				t.Fatalf("always-on settings not kept true: %+v", cfg.Test)
@@ -300,16 +307,21 @@ func TestDeletedFlagsRefusedAsUnknown(t *testing.T) {
 		name       string
 		keepEffect bool
 	}{
-		{"--must-pass", "must-pass", false},
-		{"--max-fail-attempts=2", "max-fail-attempts", false},
-		{"--flaky-check-retry=2", "flaky-check-retry", false},
+		{"--must-pass", "must-pass", true},
+		{"--max-fail-attempts=2", "max-fail-attempts", true},
+		{"--flaky-check-retry=2", "flaky-check-retry", true},
 		{"--mock-noise-detection", "mock-noise-detection", false},
 		{"--schema-noise-detection", "schema-noise-detection", false},
 		{"--health-poll-timeout=30s", "health-poll-timeout", true},
 	}
 	for _, tc := range removedTestFlags {
 		t.Run("test/"+tc.flag, func(t *testing.T) {
-			cfg, logs, err := deletedRun(t, "", tc.flag)
+			runArgs := []string{tc.flag}
+			if tc.name == "must-pass" {
+				// v3.8.9 validation: --must-pass requires --test-sets.
+				runArgs = append(runArgs, "--test-sets=test-set-0")
+			}
+			cfg, logs, err := deletedRun(t, "", runArgs...)
 			if err != nil {
 				t.Fatalf("ValidateFlags(%q) = %v; want accepted", tc.flag, err)
 			}
@@ -322,8 +334,23 @@ func TestDeletedFlagsRefusedAsUnknown(t *testing.T) {
 				t.Fatalf("flag --%s must stay registered and hidden from --help (got %+v)", tc.name, f)
 			}
 			if tc.keepEffect {
-				if cfg.Test.HealthPollTimeout.String() != "30s" {
-					t.Fatalf("health-poll-timeout was not preserved: got %v, want 30s", cfg.Test.HealthPollTimeout)
+				switch tc.name {
+				case "health-poll-timeout":
+					if cfg.Test.HealthPollTimeout.String() != "30s" {
+						t.Fatalf("health-poll-timeout was not preserved: got %v, want 30s", cfg.Test.HealthPollTimeout)
+					}
+				case "must-pass":
+					if !cfg.Test.MustPass {
+						t.Fatalf("must-pass was not preserved: got %v, want true", cfg.Test.MustPass)
+					}
+				case "max-fail-attempts":
+					if cfg.Test.MaxFailAttempts != 2 {
+						t.Fatalf("max-fail-attempts was not preserved: got %d, want 2", cfg.Test.MaxFailAttempts)
+					}
+				case "flaky-check-retry":
+					if cfg.Test.MaxFlakyChecks != 2 {
+						t.Fatalf("flaky-check-retry was not preserved: got %d, want 2", cfg.Test.MaxFlakyChecks)
+					}
 				}
 				if len(logs.FilterMessageSnippet("deprecated settings are still honored").All()) != 1 {
 					t.Fatalf("expected 1 compatibility notice for %q, got %+v", tc.flag, logs.All())
@@ -468,10 +495,16 @@ func TestDeletedProvenFlipConfigKeysWarnAndIgnored(t *testing.T) {
 		"  mockNoiseDetection: true",
 		"  schemaNoiseDetection: true",
 		"  healthPollTimeout: 30s",
+		"  selectedTests:",
+		"    test-set-0: []",
 	}, "\n") + "\n"
-	_, logs, err := deletedRun(t, yml)
+	cfg, logs, err := deletedRun(t, yml)
 	if err != nil {
 		t.Fatalf("ValidateFlags: %v", err)
+	}
+	if !cfg.Test.MustPass || cfg.Test.MaxFailAttempts != 3 || cfg.Test.MaxFlakyChecks != 2 {
+		t.Fatalf("Case 40g replay options not honored: mustPass=%v maxFail=%d maxFlaky=%d",
+			cfg.Test.MustPass, cfg.Test.MaxFailAttempts, cfg.Test.MaxFlakyChecks)
 	}
 	said := logs.FilterMessageSnippet("deleted settings are ignored").All()
 	if len(said) != 1 {
@@ -479,9 +512,6 @@ func TestDeletedProvenFlipConfigKeysWarnAndIgnored(t *testing.T) {
 	}
 	joined := strings.Join(toStrings(said[0].ContextMap()["ignored"]), "\n")
 	for _, wantKey := range []string{
-		"test.mustPass",
-		"test.maxFailAttempts",
-		"test.maxFlakyChecks",
 		"test.mockNoiseDetection",
 		"test.schemaNoiseDetection",
 	} {
@@ -491,9 +521,33 @@ func TestDeletedProvenFlipConfigKeysWarnAndIgnored(t *testing.T) {
 	}
 	kept := logs.FilterMessageSnippet("deprecated settings are still honored").All()
 	if len(kept) != 1 {
-		t.Fatalf("expected 1 compatibility notice for test.healthPollTimeout, got %d", len(kept))
+		t.Fatalf("expected 1 compatibility notice for kept settings, got %d", len(kept))
 	}
-	if !strings.Contains(strings.Join(toStrings(kept[0].ContextMap()["deprecated"]), "\n"), "test.healthPollTimeout") {
-		t.Errorf("compatibility notice missing test.healthPollTimeout: %+v", kept[0].ContextMap())
+	keptJoined := strings.Join(toStrings(kept[0].ContextMap()["deprecated"]), "\n")
+	for _, wantKey := range []string{
+		"test.mustPass",
+		"test.maxFailAttempts",
+		"test.maxFlakyChecks",
+		"test.healthPollTimeout",
+	} {
+		if !strings.Contains(keptJoined, wantKey) {
+			t.Errorf("compatibility notice missing %q: %+v", wantKey, kept[0].ContextMap())
+		}
 	}
+}
+
+func TestCase40g_MustPassEmptyTestSetsAndZeroFlakyChecksRejected(t *testing.T) {
+	t.Run("--must-pass with empty -t fails", func(t *testing.T) {
+		_, _, err := deletedRun(t, "", "--must-pass", "-t", "")
+		if err == nil || !strings.Contains(err.Error(), "--test-sets") {
+			t.Fatalf("expected --test-sets error for --must-pass -t \"\", got: %v", err)
+		}
+	})
+
+	t.Run("keploy.yml maxFlakyChecks: 0 fails", func(t *testing.T) {
+		_, _, err := deletedRun(t, "test:\n  maxFlakyChecks: 0\n")
+		if err == nil || !strings.Contains(err.Error(), "maxFlakyChecks cannot be zero") {
+			t.Fatalf("expected maxFlakyChecks cannot be zero error, got: %v", err)
+		}
+	})
 }

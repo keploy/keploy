@@ -477,8 +477,8 @@ func TestUnderTheSwitchASetWhoseCountIsLostIsNotJudged(t *testing.T) {
 	status := h.run(t)
 	judged := !h.replayer.notJudged("test-set-0")
 	skipped := logs.FilterMessageSnippet("skipping mock pruning").All()
-	if len(skipped) != 0 || h.mocks.pruneCalls() != 0 {
-		t.Fatalf("under the switch the run prunes nothing: %d prune calls, %+v", h.mocks.pruneCalls(), skipped)
+	if len(skipped) != 1 || h.mocks.pruneCalls() != 0 {
+		t.Fatalf("an unjudged set must skip mock pruning with 1 warning: %d prune calls, %+v", h.mocks.pruneCalls(), skipped)
 	}
 	if status != models.TestSetStatusInternalErr || judged {
 		t.Fatalf("status %q, judged %v; want %q and not judged", status, judged, models.TestSetStatusInternalErr)
@@ -921,12 +921,14 @@ func TestUnderTheSwitchALossWhileATestRanHoldsThePruneAndMappings(t *testing.T) 
 	session := []models.MockState{{Name: "mock-session", Kind: models.HTTP, Lifetime: models.LifetimeSession}}
 	tls := models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: 1, What: "to 10.0.0.9:443"}}
 	for _, tc := range []struct {
-		name    string
-		answers []models.CaptureLosses
+		name      string
+		answers   []models.CaptureLosses
+		wantPrune int
 	}{
 		// The mark, then one read as each test ends: lost while test-2 ran.
-		{name: "lost while a test ran", answers: []models.CaptureLosses{nil, nil, tls}},
-		{name: "nothing lost", answers: []models.CaptureLosses{nil}},
+		{name: "lost while a test ran", answers: []models.CaptureLosses{nil, nil, tls}, wantPrune: 0},
+		// Control case: with nothing lost and RemoveUnusedMocks=true, pruning runs once.
+		{name: "nothing lost", answers: []models.CaptureLosses{nil}, wantPrune: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 4, 0)
@@ -938,8 +940,8 @@ func TestUnderTheSwitchALossWhileATestRanHoldsThePruneAndMappings(t *testing.T) 
 
 			_ = h.run(t)
 
-			if got := h.mocks.pruneCalls(); got != 0 {
-				t.Fatalf("the run made %d UpdateMocks calls, want none", got)
+			if got := h.mocks.pruneCalls(); got != tc.wantPrune {
+				t.Fatalf("the run made %d UpdateMocks calls, want %d", got, tc.wantPrune)
 			}
 			if got := h.mappings.insertCalls(); got != 0 {
 				t.Fatalf("the run wrote mappings.yaml %d times, want none", got)

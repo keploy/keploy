@@ -753,8 +753,8 @@ func TestRunTestSetHealthyRunPasses(t *testing.T) {
 	if got := len(h.report.results); got != 4 {
 		t.Fatalf("recorded %d test results; want 4 — the loop did not run every test", got)
 	}
-	if got := h.mocks.pruneCalls(); got != 0 {
-		t.Fatalf("in proven mode RemoveUnusedMocks is ignored, got %d UpdateMocks calls; want 0", got)
+	if got := h.mocks.pruneCalls(); got != 1 {
+		t.Fatalf("complete passing run with RemoveUnusedMocks=true made %d UpdateMocks calls; want 1", got)
 	}
 }
 

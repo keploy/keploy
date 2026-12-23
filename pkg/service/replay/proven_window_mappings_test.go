@@ -172,22 +172,27 @@ func TestRunTestSetUnderTheProvenSwitchCreatesNoMappings(t *testing.T) {
 			h.replayer.hookImpl = prHooks{consumedFor: drainedByWindow(h, tc.consumed)}
 			_ = h.run(t)
 
-			if got := mappedOnDisk(t, db); got != nil {
-				t.Fatalf("mappings.yaml maps %v; want nil (no file)", got)
-			}
-			// Not writing mappings.yaml on replay is the rule, not a hold: no warning.
-			held := logs.FilterMessage("not writing mappings.yaml").All()
-			if len(held) != 0 {
-				t.Fatalf("want no warning, got %+v", held)
+			if tc.update {
+				// Case 40g: --update-test-mapping writes mappings for passing tests.
+				if got := mappedOnDisk(t, db); got == nil {
+					t.Fatalf("with --update-test-mapping=true expected mappings.yaml written, got nil")
+				}
+			} else {
+				if got := mappedOnDisk(t, db); got != nil {
+					t.Fatalf("mappings.yaml maps %v; want nil (no file)", got)
+				}
+				// Not writing mappings.yaml on replay is the rule when --update-test-mapping is off.
+				held := logs.FilterMessage("not writing mappings.yaml").All()
+				if len(held) != 0 {
+					t.Fatalf("want no warning, got %+v", held)
+				}
 			}
 		})
 	}
 }
 
-// A set keploy record mapped keeps its file as record wrote it under the
-// switch, --update-test-mapping or not: the replay writes nothing, whatever
-// its tests consumed (test-2 left its recorded call unconsumed and fails for
-// it; test-1 consumed a mock more than it owns).
+// Case 40g: with --update-test-mapping=true, passing test-1 updates its
+// mapping to what it consumed while failing test-2 keeps its recorded entry.
 func TestRunTestSetUnderTheProvenSwitchARecordedMappingStaysAsRecordWroteIt(t *testing.T) {
 	h := newMappingRunHarness(t, 2)
 	pinWindows(h)
@@ -206,7 +211,7 @@ func TestRunTestSetUnderTheProvenSwitchARecordedMappingStaysAsRecordWroteIt(t *t
 	if got := statusOf(t, h, "test-2"); got != models.TestStatusFailed {
 		t.Fatalf("precondition: test-2 left its recorded call unconsumed and should fail under the switch, got %s", got)
 	}
-	want := map[string][]string{"test-1": {"mock-1"}, "test-2": {"mock-2"}}
+	want := map[string][]string{"test-1": {"mock-1", "mock-3"}, "test-2": {"mock-2"}}
 	if got := mappedOnDisk(t, db); !reflect.DeepEqual(got, want) {
 		t.Fatalf("mappings.yaml maps %v; want %v", got, want)
 	}

@@ -223,10 +223,8 @@ func TestUnderTheSwitchAMappedMockTheSetLacksFailsItsTestCase(t *testing.T) {
 	}
 }
 
-// The settings exact serving deletes are ignored under the switch, and
-// work as before without it: removeUnusedMocks prunes nothing (a passing
-// test leaves none of its mocks unconsumed, and the pool's are other runs'),
-// and disableStatefulMocks does not turn the pool's cursors off.
+// Case 40g: removeUnusedMocks is restored (prunes on a complete passing run),
+// while disableStatefulMocks remains ignored under exact serving.
 func TestUnderTheSwitchTheDeletedSettingsAreIgnored(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.config.Test.RemoveUnusedMocks = true
@@ -234,7 +232,7 @@ func TestUnderTheSwitchTheDeletedSettingsAreIgnored(t *testing.T) {
 	if status := h.run(t); status != models.TestSetStatusPassed {
 		t.Fatalf("status %q", status)
 	}
-	want := 0
+	want := 1
 	if got := h.mocks.pruneCalls(); got != want {
 		t.Fatalf("pruned %d times, want %d", got, want)
 	}

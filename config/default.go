@@ -261,6 +261,9 @@ func New() *Config {
 	config.Test.CompareAll = true
 	config.Test.StrictFailure = true
 	config.Test.AssertDependencies = true
+	// Case 40g: restore v3.8.9 defaults for --must-pass / --flaky-check-retry.
+	config.Test.MaxFailAttempts = 5
+	config.Test.MaxFlakyChecks = 1
 	return config
 }
 

@@ -1537,10 +1537,20 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		}
 		r.completeTestReportMu.RUnlock()
 
+		var initialFailedTCs map[string]bool
+		flaky := false
+		backupCreated := false
+		keptRefused := false
+		var halt, ran setAttempt
 		r.completeTestReportMu.Lock()
 		r.setRefusal = nil
 		r.completeTestReportMu.Unlock()
-		for attempt := 1; attempt <= 1; attempt++ {
+		attempts := int(r.config.Test.MaxFlakyChecks)
+		if attempts < 1 {
+			attempts = 1
+		}
+		var lastSetStatus models.TestSetStatus
+		for attempt := 1; attempt <= attempts; attempt++ {
 
 			// clearing testcase from map is required for 2 reasons:
 			// 1st: in next attempt, we need to append results in a fresh array,
@@ -1585,9 +1595,10 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			// The set's exact plan is this run's: a run that ends before it
 			// makes one tells its end hooks no earlier set's shares.
 			r.exact = nil
-			r.finalAttempt = true
+			r.finalAttempt = !r.config.Test.MustPass && attempt == attempts
 			r.maybeMigrateLegacyTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
 			testSetStatus, err := r.RunTestSet(ctx, testSet, testRunID, effectiveKeepAlive)
+			lastSetStatus = testSetStatus
 			r.tellSetEnd(testSet, testSetStatus, err)
 			// Each attempt runs once.
 			if err != nil {
@@ -1642,6 +1653,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				// (models.ErrAgentPredatesMockStream).
 				return fmt.Errorf("failed to run test set: %w", err)
 			}
+			var halted setAttempt
 			switch testSetStatus {
 			case models.TestSetStatusAppHalted, models.TestSetStatusFaultUserApp:
 				testSetResult = false
@@ -1652,6 +1664,10 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				// stack of its own. Either way the run's stop names the halt.
 				abortTestRun = shouldAbortTestRun(testSetStatus, cmdType) || keptAppExit(ctx) != (models.AppError{})
 				why := haltedRunReason(testSet, testSetStatus, r.setAppExit, nil)
+				halted = setAttempt{n: attempt, status: testSetStatus, why: why}
+				if halt.n == 0 {
+					halt = halted
+				}
 				setStops = noteSetStop(setStops, setStopAt, testSet, why)
 				setStopLogs[testSet] = r.setAppExit.AppLogs
 			case models.TestSetStatusInternalErr:
@@ -1675,8 +1691,14 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				return nil
 			case models.TestSetStatusFailed:
 				testSetResult = false
+				if ran.n == 0 {
+					ran = setAttempt{n: attempt, status: testSetStatus}
+				}
 			case models.TestSetStatusPassed:
 				testSetResult = true
+				if ran.n == 0 {
+					ran = setAttempt{n: attempt, status: testSetStatus}
+				}
 			case models.TestSetStatusIgnored:
 				testSetResult = false
 			case models.TestSetStatusNoTestsToRun:
@@ -1684,7 +1706,9 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			}
 
 			if testSetStatus != models.TestSetStatusIgnored {
-				testRunResult = testRunResult && testSetResult
+				if !r.config.Test.MustPass {
+					testRunResult = testRunResult && testSetResult
+				}
 				if abortTestRun {
 					break
 				}
@@ -1703,6 +1727,98 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			failedTcIDs := getFailedTCs(tcResults)
 			r.failedTCsBySetID[testSet] = failedTcIDs
 			r.passedTCsBySetID[testSet] = getPassedTCs(tcResults)
+
+			if !r.config.Test.MustPass {
+				if attempts <= 1 {
+					continue
+				}
+				if attempt == 1 {
+					initialFailedTCs = make(map[string]bool, len(failedTcIDs))
+					for _, id := range failedTcIDs {
+						initialFailedTCs[id] = true
+					}
+					continue
+				}
+				if halt.n != 0 && ran.n != 0 {
+					utils.LogError(r.logger, nil, "the testset is flaky: its application halted on one attempt and ran to a verdict on another, and the halt fails the run whatever that verdict",
+						zap.String("testSet", testSet),
+						zap.Int("haltedAttempt", halt.n), zap.String("haltedStatus", string(halt.status)), zap.String("halt", halt.why),
+						zap.Int("verdictAttempt", ran.n), zap.String("verdictStatus", string(ran.status)),
+						zap.String("next_step", "see why the application exited on the halted attempt (its logs in that attempt's output), then run the test-set again"))
+					haltFlakyTestSets = append(haltFlakyTestSets, testSet)
+					testRunResult = false
+					break
+				}
+				if len(failedTcIDs) != len(initialFailedTCs) {
+					utils.LogError(r.logger, nil, "the testset is flaky, rerun the testset with --must-pass flag to remove flaky testcases", zap.String("testSet", testSet))
+					flakyTestSets = append(flakyTestSets, testSet)
+					testRunResult = false
+					break
+				}
+				for _, id := range failedTcIDs {
+					if _, ok := initialFailedTCs[id]; !ok {
+						flaky = true
+						utils.LogError(r.logger, nil, "the testset is flaky, rerun the testset with --must-pass flag to remove flaky testcases", zap.String("testSet", testSet))
+						break
+					}
+				}
+				if flaky {
+					flakyTestSets = append(flakyTestSets, testSet)
+					testRunResult = false
+					break
+				}
+				continue
+			}
+
+			// Case 40g: --must-pass deletes failing testcases and reruns (restored from v3.8.9).
+			if halted.n != 0 {
+				r.logger.Warn("--must-pass removes no test case for an attempt the application halted: its tests failed for the exit, not for what they check",
+					zap.String("testSet", testSet), zap.Int("attempt", halted.n), zap.String("halt", halted.why))
+				continue
+			}
+			if r.config.Test.MaxFailAttempts == 0 {
+				utils.LogError(r.logger, nil, "no. of testset failure occurred during rerun reached maximum limit, testset still failing, increase count of maxFailureAttempts", zap.String("testSet", testSet))
+				testRunResult = false
+				break
+			}
+			failedTcIDs, refusedTcIDs := mustPassDeletions(tcResults)
+			if len(refusedTcIDs) > 0 && !keptRefused {
+				keptRefused = true
+				r.logger.Warn("--must-pass keeps the test cases refused when their test set loaded, or selected and not in it: they were never sent, so they are not removed, and the set fails until they are mended",
+					zap.String("testSet", testSet), zap.Strings("testCaseIDs", refusedTcIDs))
+			}
+			if len(failedTcIDs) == 0 {
+				if len(refusedTcIDs) > 0 {
+					testRunResult = false
+					break
+				}
+				continue
+			}
+			if !backupCreated {
+				if err := r.createBackup(testSet); err != nil {
+					utils.LogError(r.logger, err, "--must-pass deletes no test case of a test set it could not back up", zap.String("testSet", testSet))
+					testRunResult = false
+					break
+				}
+				backupCreated = true
+			}
+			r.logger.Info("deleting failing testcases", zap.String("testSet", testSet), zap.Strings("testCaseIDs", failedTcIDs))
+			if err := r.testDB.DeleteTests(ctx, testSet, failedTcIDs); err != nil {
+				utils.LogError(r.logger, err, "failed to delete failing testcases", zap.String("testSet", testSet), zap.Strings("testCaseIDs", failedTcIDs))
+				testRunResult = false
+				break
+			}
+			if !r.dropDeletedFromSelection(testSet, failedTcIDs) {
+				r.logger.Warn("--must-pass removed every test case selected in this test set: it has nothing left to run, so it is not run again, and its last attempt's verdict stands",
+					zap.String("testSet", testSet), zap.Strings("removed", failedTcIDs))
+				testRunResult = false
+				break
+			}
+			r.config.Test.MaxFailAttempts--
+			attempt = 0
+		}
+		if r.config.Test.MustPass && lastSetStatus != models.TestSetStatusIgnored {
+			testRunResult = testRunResult && testSetResult && halt.n == 0
 		}
 
 		// The set's report is already written to disk and flaky / --must-pass
@@ -7491,22 +7607,16 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 	}
 
-	// Unused-mock pruning is permanently disabled in proven mode: a passing
-	// test leaves none of its mocks unconsumed, and pool mocks may belong to
-	// other runs. Warn once if the operator still requested it.
-	r.warnIgnoredRemoveUnusedMocks()
-	// Only record writes mappings.yaml in proven mode: a replay never changes
-	// what a test owns.
-	wouldWrite := r.mappingDB != nil && (r.config.Test.UpdateTestMapping ||
-		len(actualTestMockMappings.TestCases) > 0 || len(actualTestMockMappings.Startup) > 0)
-	if wouldWrite {
-		if r.config.Test.UpdateTestMapping {
-			r.noteIgnored("updateTestMapping (--update-test-mapping)", "only a record writes mappings.yaml")
-		}
-		r.logger.Debug("not writing mappings.yaml",
-			zap.String("testSetID", testSetID),
-			zap.String("reason", "only a record writes mappings.yaml"))
-	}
+	// Case 40g: restore v3.8.9 --remove-unused-mocks and --update-test-mapping
+	// behaviour when explicitly requested (default false leaves recordings and
+	// mappings untouched under strict matching).
+	r.pruneUnusedMocksIfRequested(runTestSetCtx, testSetID, testCases, activeTestCases,
+		testCaseResults, testSetStatus, failure, obsolete, ignored, resultsComplete,
+		notJudged, unchecked, captureIncomplete, captureUnverified,
+		expectedTestMockMappings, passingTotalConsumedMocks, actualTestMockMappings, startTime)
+	r.updateTestMappingsIfRequested(ctx, testSetID, testSetStatus, testCaseResults,
+		resultsComplete, notJudged, unchecked, captureIncomplete, captureUnverified,
+		actualTestMockMappings)
 
 	// TODO Need to decide on whether to use global variable or not
 	//

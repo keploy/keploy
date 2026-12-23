@@ -1280,13 +1280,6 @@ func (r *Replayer) warnIgnoredDisableStatefulMocks() {
 	r.noteIgnored("disableStatefulMocks", "a test's own mocks answer once each, in recorded order")
 }
 
-func (r *Replayer) warnIgnoredRemoveUnusedMocks() {
-	if !r.config.Test.RemoveUnusedMocks {
-		return
-	}
-	r.noteIgnored("removeUnusedMocks (--remove-unused-mocks)", "a passing test leaves none of its mocks unconsumed, and the pool's are other runs' too")
-}
-
 // NoteIgnored says once per run that setting does not apply.
 func (r *Replayer) noteIgnored(setting, why string) {
 	if _, said := r.ignoredSaid.LoadOrStore(setting, true); said {

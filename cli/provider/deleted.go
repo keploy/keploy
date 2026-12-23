@@ -102,28 +102,34 @@ var (
 		},
 		{
 			Row:   "proven-default flip",
-			Flags: []string{"must-pass", "max-fail-attempts", "flaky-check-retry", "mock-noise-detection", "schema-noise-detection", "proven", "settle-reads", "remove-unused-mocks"},
+			Flags: []string{"mock-noise-detection", "schema-noise-detection", "proven", "settle-reads"},
 			FlagSpecs: []DeletedFlagSpec{
-				{Name: "must-pass", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; failing tests are never deleted."},
-				{Name: "max-fail-attempts", Commands: []string{"test"}, Kind: DeletedFlagUint32, DefaultU32: 5, Usage: "[DEPRECATED] Ignored; failing tests are never deleted."},
-				{Name: "flaky-check-retry", Commands: []string{"test"}, Kind: DeletedFlagUint32, DefaultU32: 1, Usage: "[DEPRECATED] Ignored; use keploy test --judge for flake checks."},
 				{Name: "mock-noise-detection", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; keploy record learns noise automatically."},
 				{Name: "schema-noise-detection", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; keploy record learns noise automatically."},
-				{Name: "remove-unused-mocks", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; replay does not mutate recorded mocks."},
 				{Name: "proven", Commands: []string{"agent"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Internal compatibility flag; exact serving is always enabled."},
 				{Name: "settle-reads", Commands: []string{"agent"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Internal compatibility flag; reads are always settled."},
 			},
-			Keys: []string{"test.mustPass", "mustPass", "test.maxFailAttempts", "maxFailAttempts", "test.maxFlakyChecks", "maxFlakyChecks", "test.mockNoiseDetection", "mockNoiseDetection", "test.schemaNoiseDetection", "schemaNoiseDetection", "proven", "test.proven", "test.removeUnusedMocks", "removeUnusedMocks"},
+			Keys:    []string{"test.mockNoiseDetection", "mockNoiseDetection", "test.schemaNoiseDetection", "schemaNoiseDetection", "proven", "test.proven"},
+			Instead: "exact serving with post-record learning is now the sole default mode; remove this deprecated setting",
+		},
+		{
+			Row:   "proven-default flip (replay options compatibility)",
+			Flags: []string{"must-pass", "max-fail-attempts", "flaky-check-retry", "remove-unused-mocks"},
+			FlagSpecs: []DeletedFlagSpec{
+				{Name: "must-pass", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Kept for backwards compatibility; removes failing testcases until passing."},
+				{Name: "max-fail-attempts", Commands: []string{"test"}, Kind: DeletedFlagUint32, DefaultU32: 5, Usage: "[DEPRECATED] Kept for backwards compatibility; caps must-pass failure attempts."},
+				{Name: "flaky-check-retry", Commands: []string{"test"}, Kind: DeletedFlagUint32, DefaultU32: 1, Usage: "[DEPRECATED] Kept for backwards compatibility; retries test sets to detect flakiness."},
+				{Name: "remove-unused-mocks", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Kept for backwards compatibility; prunes unused mocks for passing test sets."},
+			},
+			Keys: []string{"test.mustPass", "mustPass", "test.maxFailAttempts", "maxFailAttempts", "test.maxFlakyChecks", "maxFlakyChecks", "test.removeUnusedMocks", "removeUnusedMocks"},
 			OldDefaults: map[string][]string{
 				"test.maxFailAttempts": {"5"},
 				"maxFailAttempts":      {"5"},
 				"test.maxFlakyChecks":  {"1"},
 				"maxFlakyChecks":       {"1"},
 			},
-			Instead: "exact serving with post-record learning is now the sole default mode; remove this deprecated setting",
-			Ignore: func(cfg *config.Config) {
-				cfg.Test.RemoveUnusedMocks = false
-			},
+			KeepEffect: true,
+			Instead:    "still honored for backwards compatibility with v3.8.9/v3.13.23 (Case 40g)",
 		},
 		{
 			Row:   "proven-default flip (always on)",
