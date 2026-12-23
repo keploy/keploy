@@ -1385,7 +1385,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	// where surviving app state across the boundary could change expected
 	// before-state — still restarts per test-set. An explicit --keep-app-alive
 	// keeps working unchanged (OR can only widen).
-	composeReuse := cmdType == utils.DockerCompose && r.config.Test.Mocking
+	composeReuse := cmdType == utils.DockerCompose && r.mocksDependencies()
 	effectiveKeepAlive := (r.config.Test.KeepAppAlive || composeReuse) && r.instrument && cmdType != utils.Empty
 
 	// Records a --keep-app-alive app failure so the run can exit non-zero on
@@ -4600,11 +4600,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			//     of any non-empty expected set) and falsely mark the test
 			//     OBSOLETE — and, on the rows side, report every dependency as
 			//     missing — because of an unrelated transport error.
-			depAssertionValid := r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks && instrumentConsumedFetchErr == nil
+			// When mocking is off (--mocking=false) or --global-passthrough is
+			// active, every outgoing call reaches its real upstream by design
+			// so zero mocks are consumed and per-test mock-set assertions do
+			// not apply (Case 37g-2).
+			depAssertionValid := r.instrument && r.mocksDependencies() && useMappingBased && isMappingEnabled && hasExpectedMocks && instrumentConsumedFetchErr == nil
 			// a test that owns test mocks has no verdict
 			// when what it consumed could not be read: whether it made every
 			// recorded call is unknown.
-			testMocksUnread := testMocksUnknown(r.instrument && useMappingBased && isMappingEnabled, len(filteredExpectedNames), instrumentConsumedFetchErr)
+			testMocksUnread := testMocksUnknown(r.instrument && r.mocksDependencies() && useMappingBased && isMappingEnabled, len(filteredExpectedNames), instrumentConsumedFetchErr)
 			if testMocksUnread {
 				consumedUnread = appendOnce(consumedUnread, testCase.Name)
 			} else {
@@ -5679,7 +5683,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			expectedMocks := deferred.expectedMocks
 			mockSetMismatch := false
 			hasExpectedMocks := len(expectedMocks) > 0
-			if r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks {
+			if r.instrument && r.mocksDependencies() && useMappingBased && isMappingEnabled && hasExpectedMocks {
 				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), expectedMocks)
 			}
 			// Consumers must treat an absent DepResult as "not available for this run
@@ -5895,7 +5899,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// test case (pre-stream + in-stream). If CompareHTTPStream
 			// already forced emitFailureLogs=false on a streaming body
 			// mismatch, it stays suppressed: that mismatch was logged.
-			if r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks {
+			if r.instrument && r.mocksDependencies() && useMappingBased && isMappingEnabled && hasExpectedMocks {
 				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), expectedMocks)
 			}
 
@@ -5922,7 +5926,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// and fails when one of them was not consumed. Decided once what
 			// it consumed is read whole, before the comparison, so that
 			// nothing says it passed.
-			streamArmed := r.instrument && useMappingBased && isMappingEnabled
+			streamArmed := r.instrument && r.mocksDependencies() && useMappingBased && isMappingEnabled
 			streamTestMocksUnread := false
 			streamOwned, streamUnconsumed := unconsumedTestMocks(streamArmed, expectedTestMockMappings[tc.Name], consumedMocks, mockKindByName, reusableMockNames)
 			var streamF2dExcused map[string]bool
@@ -6486,7 +6490,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// (exactPlan.background) but its trailing writes (models.MockEntry.
 		// Trails, exactPlan.unansweredWorker): nothing waits for a set with
 		// none.
-		checkWorker := r.exact != nil && (!r.exact.background || len(r.exact.trailingWrites()) > 0) && captureOpened &&
+		checkWorker := r.exact != nil && r.mocksDependencies() && (!r.exact.background || len(r.exact.trailingWrites()) > 0) && captureOpened &&
 			(testSetStatus == models.TestSetStatusPassed || failedForNotFoundAlone(testSetStatus, failure, len(missing), realWhy, unclaimedReason))
 		if checkWorker {
 			workerMissing, workerUnread = r.awaitWorkerScope(runTestSetCtx, r.exact, totalConsumedMocks.Map(), func(read []models.MockState) {

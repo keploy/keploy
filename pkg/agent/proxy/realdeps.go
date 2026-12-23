@@ -70,15 +70,22 @@ func (st *realState) listedName(qname string) (string, bool) {
 //
 // A list keploy cannot read is an error, and nothing is installed.
 func (p *Proxy) SetRealDeps(ctx context.Context, raw []string) error {
-	if p.GlobalPassthrough {
-		// Every connection would be live: a call mock.real does not list
-		// would reach its destination instead of being recorded or failing
-		// as a miss (design v14 U18).
-		return errors.New("this keploy agent was started with global passthrough, which mock.real replaces: start it without --global-passthrough (keploy.yml globalPassthrough), and list the destinations it reaches for real in mock.real")
-	}
 	list, err := realdeps.Parse(raw)
 	if err != nil {
 		return err
+	}
+	if p.GlobalPassthrough {
+		if list.Empty() {
+			// Empty mock.real is the default when a user runs `keploy record`
+			// or `keploy test` with --global-passthrough: never refuse it.
+			p.realTracker.Reset()
+			p.real.Store(nil)
+			return nil
+		}
+		// Non-empty mock.real conflicts with global passthrough: every
+		// connection would be live instead of only mock.real's destinations
+		// (design v14 U18).
+		return errors.New("this keploy agent was started with global passthrough, which mock.real replaces: start it without --global-passthrough (keploy.yml globalPassthrough), and list the destinations it reaches for real in mock.real")
 	}
 	p.realTracker.Reset()
 	if list.Empty() {
@@ -112,6 +119,9 @@ func (p *Proxy) KeepRealDeps(ctx context.Context, raw []string) error {
 	list, err := realdeps.Parse(raw)
 	if err != nil {
 		return err
+	}
+	if p.GlobalPassthrough && list.Empty() {
+		return nil
 	}
 	if cur := p.real.Load(); !p.GlobalPassthrough && (cur == nil && list.Empty() || cur != nil && slices.Equal(cur.list.Labels(), list.Labels())) {
 		return nil

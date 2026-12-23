@@ -642,6 +642,7 @@ func newPartialRunHarness(t *testing.T, n int, failUpdateFromNth int) *prRun {
 		cases = append(cases, prTestCase(fmt.Sprintf("test-%d", i), addr))
 	}
 	cfg := &config.Config{}
+	cfg.Test.Mocking = true
 	cfg.Path = t.TempDir()
 	// --must-pass backs a test set up before it deletes from it, and deletes
 	// nothing when the backup fails, so the set has a directory on disk as a

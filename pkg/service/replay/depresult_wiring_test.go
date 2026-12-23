@@ -166,12 +166,26 @@ func TestRunTestSetWiring(t *testing.T) {
 		why        string
 	}{
 		{
-			name:       "the dependency-assertion predicate still requires instrument mode",
+			name:       "the dependency-assertion predicate still requires instrument mode and mocked dependencies",
 			assignment: "depAssertionValid",
-			want:       []string{"instrument", "useMappingBased", "isMappingEnabled", "hasExpectedMocks", "instrumentConsumedFetchErr"},
+			want:       []string{"instrument", "mocksDependencies", "useMappingBased", "isMappingEnabled", "hasExpectedMocks", "instrumentConsumedFetchErr"},
 			why: "Dropping r.instrument would emit dependency rows in --base-path / remote-agent runs, " +
 				"where the per-test mock mapping is never armed on the agent and 'which mock this request " +
-				"consumed' is decided across all tests. Every row would be a false MISSING.",
+				"consumed' is decided across all tests. Every row would be a false MISSING. Dropping " +
+				"r.mocksDependencies would fail --global-passthrough and --mocking=false tests whose " +
+				"outbound calls went live.",
+		},
+		{
+			name:       "streaming mock assertions require mocked dependencies",
+			assignment: "streamArmed",
+			want:       []string{"instrument", "mocksDependencies", "useMappingBased", "isMappingEnabled"},
+			why:        "Under --global-passthrough or --mocking=false outbound calls go live, so streaming tests must not fail on unconsumed mocks.",
+		},
+		{
+			name:       "worker-scope set-end check requires mocked dependencies",
+			assignment: "checkWorker",
+			want:       []string{"exact", "mocksDependencies", "captureOpened"},
+			why:        "Under --global-passthrough or --mocking=false outbound calls go live, so set-end must not stall or fail waiting for worker mocks.",
 		},
 		{
 			name:       "mockSetMismatch is computed under that same predicate",
@@ -526,12 +540,12 @@ func TestSafetyPredicatesArePinnedVerbatim(t *testing.T) {
 		{
 			name:       "the dependency-assertion predicate is a pure conjunction",
 			assignment: "depAssertionValid",
-			want: "r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks && " +
+			want: "r.instrument && r.mocksDependencies() && useMappingBased && isMappingEnabled && hasExpectedMocks && " +
 				"instrumentConsumedFetchErr == nil",
 			why: "Every conjunct removes a mode in which 'which mock this request consumed' is not " +
-				"attributable to one test. Turning any && into || makes the predicate true in modes " +
-				"where the per-test mapping was never armed: healthy tests get demoted to OBSOLETE " +
-				"and every dependency is reported MISSING.",
+				"attributable to one test (or calls were intentionally sent live). Turning any && into || " +
+				"makes the predicate true in modes where the per-test mapping was never armed: healthy " +
+				"tests get demoted to OBSOLETE and every dependency is reported MISSING.",
 		},
 		{
 			name:       "the resolved verdict is folded back into testPass, not recomputed",

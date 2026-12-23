@@ -2202,13 +2202,16 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 				}
 			}
 		}
-		globalPassthrough, err := cmd.Flags().GetBool("global-passthrough")
-		if err != nil {
-			errMsg := "failed to read the global passthrough flag"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
+		// The flag, when given, wins over keploy.yml's record.globalPassthrough.
+		if cmd.Flags().Changed("global-passthrough") {
+			globalPassthrough, err := cmd.Flags().GetBool("global-passthrough")
+			if err != nil {
+				errMsg := "failed to read the global passthrough flag"
+				utils.LogError(c.logger, err, errMsg)
+				return errors.New(errMsg)
+			}
+			c.cfg.Record.GlobalPassthrough = globalPassthrough
 		}
-		c.cfg.Record.GlobalPassthrough = globalPassthrough
 
 		// The flag, when given, wins over keploy.yml's record.disableHandshakeHold.
 		if cmd.Flags().Changed("disable-handshake-hold") {

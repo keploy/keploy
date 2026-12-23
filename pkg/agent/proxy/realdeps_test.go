@@ -398,12 +398,16 @@ func TestAReplaysRealConnectAnswersAsTheRealDestination(t *testing.T) {
 	require.Nil(t, d.Keep, "a dependency's connect in a replay dials nothing")
 }
 
-// An agent started with global passthrough would make every call live, so
-// it refuses a run's mock.real, an empty one too: the run fails instead of
-// passing calls through that mock.real does not list (U18).
+// Case 37g-2: an agent started with global passthrough accepts an empty
+// mock.real (the default when running `keploy record` or `keploy test` with
+// --global-passthrough), while still refusing an explicit non-empty mock.real
+// list whose boundary global passthrough would defeat (U18).
 func TestAnAgentWithGlobalPassthroughRefusesMockReal(t *testing.T) {
 	p := &Proxy{logger: zap.NewNop(), GlobalPassthrough: true}
-	require.ErrorContains(t, p.SetRealDeps(context.Background(), nil), "global passthrough")
+	require.NoError(t, p.SetRealDeps(context.Background(), nil), "nil mock.real must be accepted under --global-passthrough")
+	require.NoError(t, p.SetRealDeps(context.Background(), []string{}), "empty slice mock.real must be accepted under --global-passthrough")
+	require.ErrorIs(t, p.SetRealDeps(context.Background(), []string{""}), realdeps.ErrBadEntry)
+	require.ErrorIs(t, p.SetRealDeps(context.Background(), []string{"   "}), realdeps.ErrBadEntry)
 	require.ErrorContains(t, p.SetRealDeps(context.Background(), []string{"localhost:5432"}), "global passthrough")
 	require.Nil(t, p.realList())
 }
@@ -634,7 +638,8 @@ func TestKeepRealDepsKeepsTheRunsBookkeeping(t *testing.T) {
 	require.Nil(t, fresh.realList(), "an empty list clears a list it held")
 
 	gp := &Proxy{logger: zap.NewNop(), GlobalPassthrough: true}
-	require.Error(t, gp.KeepRealDeps(ctx, nil), "global passthrough is refused, kept or not")
+	require.NoError(t, gp.KeepRealDeps(ctx, nil), "empty mock.real must be accepted under --global-passthrough")
+	require.Error(t, gp.KeepRealDeps(ctx, []string{"localhost:5432"}), "non-empty mock.real is still refused under global passthrough")
 }
 
 // In a record, a connect to a container: entry's container the index was

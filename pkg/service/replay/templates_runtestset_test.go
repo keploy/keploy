@@ -211,6 +211,7 @@ type tmplHarness struct {
 func newTmplHarness(t *testing.T, conf *tmplConf, cases []*models.TestCase, tune func(*config.Config)) *tmplHarness {
 	t.Helper()
 	cfg := &config.Config{}
+	cfg.Test.Mocking = true
 	cfg.Path = t.TempDir()
 	cfg.Test.Host = "127.0.0.1"
 	cfg.Test.APITimeout = 5
