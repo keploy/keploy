@@ -380,7 +380,7 @@ func strictFitsAndNear(ctx context.Context, input *req, live destination, pool [
 			fits = append(fits, m)
 			continue
 		}
-		if len(fits) == 0 && sieveMayBe && routeMatches(d) {
+		if len(fits) == 0 && candidate && routeMatches(d) {
 			c := nearest{mock: m, diffs: d, route: true}
 			if c.closerThan(near) {
 				near = c
@@ -538,6 +538,17 @@ func strictCompare(ctx context.Context, input *req, live destination, pool []*mo
 func strictClosest(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) (nearest, error) {
 	sieve := newStrictSieve(input, n)
 	var near nearest
+	// On a large pool (> 32 mocks) of large bodies (>= 64 KiB) outside verify
+	// mode, cap diagnostic closest-mock comparisons once route-matching
+	// candidates have been inspected so a 502 miss does not decode thousands
+	// of large JSON DOMs solely to pick a mismatch hint.
+	const (
+		largeClosestBodyBytes     = 64 << 10
+		largeClosestPoolFloor     = 32
+		largeClosestMaxRouteDiffs = 2
+	)
+	largePoolCap := !verify && len(input.body) >= largeClosestBodyBytes && len(pool) > largeClosestPoolFloor
+	routeChecked := 0
 	// Pass 1: recordings that may be of the call's route. Only route-matching
 	// recordings are kept here so off-route tie-breaking stays in pool order
 	// in pass 2.
@@ -558,6 +569,10 @@ func strictClosest(ctx context.Context, input *req, live destination, pool []*mo
 			if len(near.diffs) == 1 {
 				break
 			}
+		}
+		routeChecked++
+		if largePoolCap && routeChecked >= largeClosestMaxRouteDiffs {
+			break
 		}
 	}
 	if !near.route {

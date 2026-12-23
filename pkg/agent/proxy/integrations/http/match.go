@@ -937,10 +937,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// stateful walk, a refused render or bind), reads the store.
 		var indexedNoFitsGen uint64
 		if !openOnly && !refusedOnly && !exactGiant && provenswitch.On() && base != nil && !reread {
-			nextCtx, newEnd, served, retry, noFitsGen, err := h.strictIndexedAdmit(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, endTurn == nil)
-			if newEnd != nil {
-				endTurn = newEnd
-			}
+			nextCtx, served, retry, noFitsGen, err := h.strictIndexedAdmit(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, true, &endTurn)
 			ctx = nextCtx
 			if err != nil {
 				return false, nil, nil, err
@@ -1092,10 +1089,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			// passes below compare the whole pool; one they do not answer
 			// reads it.
 			if !openOnly && !refusedOnly && !exactGiant {
-				nextCtx, newEnd, served, retry, err := h.keyedStrictReadAdmit(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, endTurn == nil)
-				if newEnd != nil {
-					endTurn = newEnd
-				}
+				nextCtx, served, retry, err := h.keyedStrictReadAdmit(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, &endTurn)
 				ctx = nextCtx
 				if err != nil {
 					return false, nil, nil, err

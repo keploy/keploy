@@ -335,34 +335,48 @@ func storeReads(db integrations.MockMemDb) (perTest, session, combined []*models
 // recordings the variable pass read, are compared with those of a read while
 // the generation holds, and a difference panics.
 func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (served *models.Mock, retry bool, err error) {
-	_, end, served, retry, _, err := h.strictIndexedAdmit(ctx, input, db, base, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, false)
-	if end != nil {
-		end()
-	}
+	var end func()
+	defer func() {
+		if end != nil {
+			end()
+		}
+	}()
+	_, served, retry, _, err = h.strictIndexedAdmit(ctx, input, db, base, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, false, &end)
 	return served, retry, err
 }
 
-func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks, mayAdmit bool) (outCtx context.Context, endTurn func(), served *models.Mock, retry bool, noFitsGen uint64, err error) {
+func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks, mayAdmit bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, noFitsGen uint64, err error) {
 	outCtx = ctx
 	owner, tells := db.(integrations.TestOwner)
 	if !tells {
-		return outCtx, nil, nil, false, 0, nil
+		return outCtx, nil, false, 0, nil
 	}
-	if mayAdmit && int64(len(input.body)) > heavyCallBytes {
+	hasTurn := func() bool { return endTurn != nil && *endTurn != nil }
+	setTurn := func(turn context.Context, end func()) {
+		ctx, outCtx = turn, turn
+		if endTurn != nil {
+			*endTurn = end
+		}
+	}
+	if mayAdmit && !hasTurn() && int64(len(input.body)) > heavyCallBytes {
 		turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
 		if aErr != nil {
-			return outCtx, nil, nil, false, 0, aErr
+			return outCtx, nil, false, 0, aErr
 		}
-		ctx, outCtx, endTurn = turn, turn, end
+		setTurn(turn, end)
 	}
 	scope := readVarScope(db)
 	sieve := newStrictSieve(input, n)
+	envActive := envrewrite.Active(ctx)
 	var (
 		printComputed bool
 		printSum      uint64
 		printOK       bool
 	)
 	livePrintFn := func() (uint64, bool) {
+		if envActive {
+			return 0, false
+		}
 		if !printComputed {
 			printSum, printOK = livePrint(db, n, input.body)
 			printComputed = true
@@ -371,7 +385,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	}
 	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, input.body, livePrintFn)
 	if err != nil || !ok {
-		return outCtx, endTurn, nil, false, 0, err
+		return outCtx, nil, false, 0, err
 	}
 	own := owner.OwnedByOpenTest
 	ctx = context.WithValue(ctx, ownedKey{}, own)
@@ -379,17 +393,17 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	withVars := look.variables(mockSpent, spent)
 	if h.verifying() {
 		if err := verifyIndexedVariables(db, look.gen, withVars); err != nil {
-			return outCtx, endTurn, nil, false, 0, err
+			return outCtx, nil, false, 0, err
 		}
 	}
 	if len(withVars) > 0 {
-		if mayAdmit && endTurn == nil {
+		if mayAdmit && !hasTurn() {
 			if weight := int64(len(input.body)) + recordedBytes(withVars, models.Method(input.method)); weight > heavyCallBytes {
 				turn, end, aErr := admit(ctx, input.client, weight)
 				if aErr != nil {
-					return outCtx, endTurn, nil, false, 0, aErr
+					return outCtx, nil, false, 0, aErr
 				}
-				ctx, outCtx, endTurn = turn, turn, end
+				setTurn(turn, end)
 			}
 		}
 		// A recording that fits the call but whose variables do not hold
@@ -397,7 +411,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		// exactOnly does after a read: the bucket below is that comparison.
 		hits, _, err := h.variablePass(ctx, input, withVars, scope, headerNoise, userBodyNoise, urlNoise)
 		if err != nil {
-			return outCtx, endTurn, nil, false, 0, err
+			return outCtx, nil, false, 0, err
 		}
 		if len(hits) > 0 {
 			if hasURLRedaction() {
@@ -406,12 +420,12 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				if varMinSlots > 0 {
 					// Fall back to whole-pool variableStage so lower-slot plain
 					// mocks can preempt and ambiguous redacted hits fail closed.
-					return outCtx, endTurn, nil, false, 0, nil
+					return outCtx, nil, false, 0, nil
 				}
 			}
 			hit, commitCursor, answered := h.pickHit(hits, own, db, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
 			if answered != nil {
-				return outCtx, endTurn, nil, false, 0, nil
+				return outCtx, nil, false, 0, nil
 			}
 			// The indexed look read no pool: the debug line of a bind
 			// reads the store's (storePlaces).
@@ -419,26 +433,26 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				return storePlaces(db, hit.mock, input.url.EscapedPath())
 			})
 			if err != nil || retry || problem != nil {
-				return outCtx, endTurn, nil, retry, 0, err
+				return outCtx, nil, retry, 0, err
 			}
 			if commitCursor != nil {
 				commitCursor()
 			}
-			return outCtx, endTurn, served, false, 0, nil
+			return outCtx, served, false, 0, nil
 		}
 	}
 	live := liveDestination(ctx, input)
 	cands, err := look.candidates(ctx, sieve, input.body, livePrintFn, mockSpent, spent)
 	if err != nil {
-		return outCtx, endTurn, nil, false, 0, err
+		return outCtx, nil, false, 0, err
 	}
-	if mayAdmit && endTurn == nil && len(cands) > 0 {
+	if mayAdmit && !hasTurn() && len(cands) > 0 {
 		if weight := int64(len(input.body)) + recordedBytes(cands, models.Method(input.method)); weight > heavyCallBytes {
 			turn, end, aErr := admit(ctx, input.client, weight)
 			if aErr != nil {
-				return outCtx, endTurn, nil, false, 0, aErr
+				return outCtx, nil, false, 0, aErr
 			}
-			ctx, outCtx, endTurn = turn, turn, end
+			setTurn(turn, end)
 		}
 	}
 	strictVisits.Add(int64(len(cands)))
@@ -446,12 +460,12 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	const largeStreamPruneBytes = 64 << 10
 	for _, m := range cands {
 		if ctx.Err() != nil {
-			return outCtx, endTurn, nil, false, 0, ctx.Err()
+			return outCtx, nil, false, 0, ctx.Err()
 		}
 		// On a large single-entry bucket where raw bytes differ, skip full
 		// JSON DOM decoding when streaming body prints already prove the
-		// bodies cannot match (no noise/clocks/redaction).
-		if len(input.body) >= largeStreamPruneBytes && m.Spec.HTTPReq != nil && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
+		// bodies cannot match (no noise/clocks/redaction/envrewrite).
+		if !envActive && len(input.body) >= largeStreamPruneBytes && m.Spec.HTTPReq != nil && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
 			if bSum, ok := livePrintFn(); ok {
 				if rSum, rOK := plainPrint(m); rOK && rSum != bSum {
 					continue
@@ -473,20 +487,20 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	}
 	if h.verifying() {
 		if err := verifyStrictIndexed(ctx, input, live, db, look.gen, fits, n); err != nil {
-			return outCtx, endTurn, nil, false, 0, err
+			return outCtx, nil, false, 0, err
 		}
 	}
 	if len(fits) == 0 {
-		if len(withVars) == 0 && !envrewrite.Active(ctx) && integrations.KeptGeneration(look.gen) {
+		if len(withVars) == 0 && !envActive && integrations.KeptGeneration(look.gen) {
 			noFitsGen = look.gen
 		}
-		return outCtx, endTurn, nil, false, noFitsGen, nil
+		return outCtx, nil, false, noFitsGen, nil
 	}
 	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, db, n, statefulMocks)
 	if answered != nil {
-		return outCtx, endTurn, nil, false, 0, err
+		return outCtx, nil, false, 0, err
 	}
-	return outCtx, endTurn, served, retry, 0, err
+	return outCtx, served, retry, 0, err
 }
 
 // verifyIndexedVariables compares the recordings the variable pass reads for

@@ -268,12 +268,27 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 		}
 		return valueRedacted
 	}
-	// Large bodies (> 256 KiB) are rendered via a bounded streaming preview so
-	// a 16–64 MiB mismatch never unmarshals a multi-GB DOM or allocates tens
-	// of megabytes of indented JSON only to truncate it to maxRenderBodyLen.
+	ct := strings.ToLower(contentType)
+	// Large bodies (> 256 KiB) are rendered via bounded previews so a 16–64 MiB
+	// mismatch never unmarshals a multi-GB DOM or allocates tens of megabytes
+	// only to truncate to maxRenderBodyLen, while still redacting sensitive
+	// form/multipart keys before emitting any preview bytes.
 	const maxFullRedactBodyBytes = 256 << 10
 	if len(body) > maxFullRedactBodyBytes {
 		if places.noisy(body) {
+			return valueRedacted
+		}
+		if strings.Contains(ct, "x-www-form-urlencoded") {
+			prefix := truncateValue(body, maxRenderBodyLen*2)
+			if cut := strings.LastIndexByte(prefix, '&'); cut > 0 {
+				prefix = prefix[:cut]
+			}
+			return redactQuery(prefix, places.values, places.field)
+		}
+		if strings.Contains(ct, "multipart/form-data") {
+			if out, ok := places.redactMultipart(truncateValue(body, maxRenderBodyLen*2), contentType); ok {
+				return out
+			}
 			return valueRedacted
 		}
 		if preview, ok := redactLargeJSONPreview(body, places, maxRenderBodyLen); ok {
@@ -293,7 +308,6 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 		}
 		return string(out)
 	}
-	ct := strings.ToLower(contentType)
 	if strings.Contains(ct, "x-www-form-urlencoded") {
 		return redactQuery(body, places.values, places.field)
 	}
@@ -452,7 +466,14 @@ func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (stri
 			stack = append(stack, frame{isObj: false})
 		case '"':
 			s := tok.String()
-			if places.noisy(s) || looksLikeSecretValue(s) || !utf8.ValidString(s) {
+			if len(s) > limit*2 {
+				prefix := truncateValue(s, limit)
+				if places.noisy(prefix) || looksLikeSecretValue(prefix) || !utf8.ValidString(prefix) {
+					writeQuoted(valueRedacted)
+				} else {
+					writeQuoted(prefix)
+				}
+			} else if places.noisy(s) || looksLikeSecretValue(s) || !utf8.ValidString(s) {
 				writeQuoted(valueRedacted)
 			} else {
 				writeQuoted(s)

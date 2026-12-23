@@ -1978,11 +1978,11 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 	case mediaTypeKey(recCT) == "multipart/form-data":
 		return k.multipartDiffs(recCT, r.Body, input.header.Get("Content-Type"), live)
 	}
-	// On large plain bodies (>= 64 KiB) with no learned noise, user body noise,
-	// clocks, redaction, or env rewrites, compare streaming canonical prints
-	// before materializing JSON DOMs. Two JSON documents that differ in
-	// canonical print are guaranteed to differ in jsonDiffsTracked.
-	const largePlainBodyDiffBytes = 64 << 10
+	// On very large plain bodies (>= 1 MiB) with no learned noise, user body
+	// noise, clocks, redaction, or env rewrites, compare streaming canonical
+	// prints before materializing multi-GB JSON DOMs. Smaller bodies keep full
+	// field-level diffs so strictClosest ranking and diagnostics stay exact.
+	const largePlainBodyDiffBytes = 1 << 20
 	if (len(rec) >= largePlainBodyDiffBytes || len(live) >= largePlainBodyDiffBytes) &&
 		len(k.learned) == 0 && len(k.but) == 0 && len(k.clocks) == 0 && len(k.declared) == 0 &&
 		k.n.body.Empty() && k.values == nil && !envrewrite.Active(k.envCtx) {

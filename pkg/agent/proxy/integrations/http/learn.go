@@ -1757,46 +1757,21 @@ func givenEarlier(paired *models.Mock, set, served, given []*models.Mock, earlie
 // nothing and serves nothing.
 func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise) *learnMiss {
 	live := liveParts(ctx, input)
-	// On large JSON bodies, check streaming order-insensitive JSON prints
-	// before materializing multi-GB DOM shapes: MissUnstableOrder requires
-	// len(Reordered) > 0 && len(Drift) == 0, which leaves the order-insensitive
-	// print invariant for any plain JSON recording.
+	// On large plain bodies (>= 64 KiB) with no JSON array syntax ('[') and no
+	// repeated query parameter keys, ArrayReordered cannot fire on any path
+	// (MissUnstableOrder requires len(Reordered) > 0), so skip materializing
+	// multi-GB DOM shapes.
 	const largeOrderMissBytes = 64 << 10
-	if len(live.body) >= largeOrderMissBytes && n.body.Empty() && live.mediaType != "application/x-www-form-urlencoded" && live.mediaType != "multipart/form-data" {
-		if liveUnord, ok := streamBodyPrintUnordered(live.body); ok {
-			r, err := h.learnReads(mockDb, nil)
-			if err != nil {
-				return nil
-			}
-			liveSegs := segmentCount(n.maskedPath(live.path))
-			mayReorder := false
-			check := func(mocks []*models.Mock) {
-				for _, m := range filterHTTPPrimary(mocks) {
-					if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
-						continue
-					}
-					rp := recordedParts(m)
-					if rp.method != live.method || segmentCount(n.maskedPath(rp.path)) != liveSegs || destOf(live, rp) != sameDest {
-						continue
-					}
-					if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 || bodyClock(m.Spec.Clocks) || rp.mediaType != live.mediaType {
-						mayReorder = true
-						return
-					}
-					recUnord, rok := streamBodyPrintUnordered(rp.body)
-					if !rok || recUnord == liveUnord {
-						mayReorder = true
-						return
-					}
-				}
-			}
-			check(r.perTest)
-			if !mayReorder {
-				check(r.session)
-			}
-			if !mayReorder {
-				return nil
-			}
+	if len(live.body) >= largeOrderMissBytes &&
+		live.header["content-encoding"] == "" &&
+		!hasGzipMagic(live.body) &&
+		live.mediaType != "application/x-www-form-urlencoded" &&
+		live.mediaType != "multipart/form-data" {
+		if bytes.IndexByte(live.body, '[') < 0 {
+			return nil
+		}
+		if n.body.Empty() && h.streamCanSkipOrderMiss(mockDb, live, n) {
+			return nil
 		}
 	}
 	liveShape := n.shape(live, sameDest)
@@ -1809,6 +1784,76 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 		return nil
 	}
 	return &learnMiss{res: res, closest: sc.mocks[res.Index], pool: sc.http}
+}
+
+func hasGzipMagic(b []byte) bool {
+	return len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b
+}
+
+// streamCanSkipOrderMiss reports whether every candidate mock sharing live's
+// (method, path-segment count) can be proved in O(depth) streaming memory to
+// have no reordered JSON array relative to live (so reorderedArrays is
+// guaranteed empty). Any noisy/clocked/compressed/unparseable candidate fails
+// closed and returns false so the full DOM orderMiss runs.
+func (h *HTTP) streamCanSkipOrderMiss(mockDb integrations.MockMemDb, live httpParts, n learnNoise) bool {
+	liveArrs, ok := streamJSONArrays(live.body)
+	if !ok {
+		return false
+	}
+	if len(liveArrs) == 0 {
+		return true
+	}
+	perTest, err := mockDb.GetPerTestMocksInWindow()
+	if err != nil {
+		return false
+	}
+	// Match h.learnReads session scope 1-for-1 so mocks surfaced through
+	// GetSessionMocks are never overlooked by the fast skip.
+	//nolint:staticcheck // must match h.learnReads session scope
+	session, err := mockDb.GetSessionMocks()
+	if err != nil {
+		return false
+	}
+	liveSegs := segmentCount(n.maskedPath(live.path))
+	checkMock := func(m *models.Mock) bool {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			return true
+		}
+		rp := recordedParts(m)
+		if rp.method != live.method || segmentCount(n.maskedPath(rp.path)) != liveSegs {
+			return true
+		}
+		if len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Noise) > 0 ||
+			rp.header["content-encoding"] != "" ||
+			hasGzipMagic(rp.body) {
+			return false
+		}
+		if bytes.IndexByte(rp.body, '[') < 0 {
+			return true
+		}
+		recArrs, recOK := streamJSONArrays(rp.body)
+		if !recOK {
+			return false
+		}
+		for pathHash, la := range liveArrs {
+			if ra, exists := recArrs[pathHash]; exists &&
+				ra.count == la.count &&
+				(ra.ord1 != la.ord1 || ra.ord2 != la.ord2) {
+				if !singleElemDiffCannotReorder(rp.body[ra.start:ra.end], live.body[la.start:la.end]) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for _, list := range [][]*models.Mock{perTest, session} {
+		for _, m := range list {
+			if !checkMock(m) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // learnMatch decides a request of record's full round (opts.Learn, under the

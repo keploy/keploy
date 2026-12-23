@@ -61,12 +61,12 @@ func parseBodyNoiseMask(noise map[string][]string, rejectQuery bool, cache map[s
 			bodyKeys = append(bodyKeys, k)
 		case rejectQuery && (k == "url.query" || strings.HasPrefix(k, "url.query.")):
 			return nil, false
-		case strings.HasPrefix(k, "header.") || strings.HasPrefix(k, "url.path.") || (!rejectQuery && strings.HasPrefix(k, "url.")):
+		case strings.HasPrefix(k, "header.") || strings.HasPrefix(k, "url.path.") || (!rejectQuery && (k == "url" || strings.HasPrefix(k, "url."))):
 			// Does not affect the printed portion.
 		default:
-			if rejectQuery {
-				return nil, false
-			}
+			// Fail closed for any unrecognized or root-array body key (e.g.
+			// "body[0].ts", "body[].ts") so we never silently ignore noise.
+			return nil, false
 		}
 	}
 	if len(bodyKeys) == 0 {
@@ -997,40 +997,51 @@ func streamHashMaskedValue(dec *jsontext.Decoder, body []byte, depth int, mask *
 	return finishObjHash(count, sumAdd, sumXor), spOK
 }
 
-// streamBodyPrintUnordered hashes a valid JSON body in a single O(depth)
-// streaming pass where both object members AND array elements are combined
-// commutatively. Two JSON documents that differ solely by key order or array
-// element order always share a print; any scalar/structural change outside a
-// permutation changes the print. Duplicate keys, keys with '.' or '[', or
-// invalid JSON return (0, false) so callers fail closed.
-func streamBodyPrintUnordered(body []byte) (uint64, bool) {
+// maxOrderMissArrays bounds the per-document array summary table built by
+// streamJSONArrays before failing closed to the full DOM comparison.
+const maxOrderMissArrays = 64
+
+type arraySummary struct {
+	count int
+	ord1  uint64
+	ord2  uint64
+	start int
+	end   int
+}
+
+// streamJSONArrays walks a valid JSON document once in O(depth) memory and
+// records a (count, 128-bit ordered hash) summary for every JSON array of
+// length >= 2 keyed by its exact path hash.
+//
+// Soundness property (when no body noise applies): two JSON arrays at the same
+// path with equal count and equal (ord1, ord2) hashes have identical elements
+// in identical order (modulo object key order), guaranteeing ArrayReordered is
+// false. Any same-length array with a differing ordered hash fails closed to
+// the full DOM comparison so drifted-element reorders and partial swaps never
+// drop MissUnstableOrder. Invalid JSON, duplicate object keys, depth >
+// bodyPrintMaxDepth, path hash collisions, or > maxOrderMissArrays arrays fail
+// closed by returning (nil, false).
+func streamJSONArrays(body []byte) (map[uint64]arraySummary, bool) {
 	if len(body) == 0 {
-		return 0, false
+		return nil, false
 	}
 	dec := jsontext.NewDecoder(
 		bytes.NewBuffer(body),
 		jsontext.AllowInvalidUTF8(true),
 		jsontext.AllowDuplicateNames(true),
 	)
-	root, st := streamHashUnorderedValue(dec, body, 0)
+	out := make(map[uint64]arraySummary, 4)
+	_, st := streamHashArraysValue(dec, body, 0, fnv64aConst('R'), out)
 	if st != spOK {
-		return 0, false
+		return nil, false
 	}
 	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return 0, false
+		return nil, false
 	}
-	return mix64(root ^ uint64('U')), true
+	return out, true
 }
 
-func finishArrUnorderedHash(count int, sumAdd, sumXor uint64) uint64 {
-	var b [24]byte
-	binary.LittleEndian.PutUint64(b[0:8], uint64(count))
-	binary.LittleEndian.PutUint64(b[8:16], sumAdd)
-	binary.LittleEndian.PutUint64(b[16:24], sumXor)
-	return fnv64aBytes('u', b[:])
-}
-
-func streamHashUnorderedValue(dec *jsontext.Decoder, body []byte, depth int) (uint64, streamPrintStatus) {
+func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHash uint64, out map[uint64]arraySummary) (uint64, streamPrintStatus) {
 	switch dec.PeekKind() {
 	case '{':
 		if depth+1 > bodyPrintMaxDepth {
@@ -1053,14 +1064,8 @@ func streamHashUnorderedValue(dec *jsontext.Decoder, body []byte, depth int) (ui
 			}
 			var kh uint64
 			if isB {
-				if bytes.ContainsAny(kb, ".[") {
-					return 0, spReject
-				}
 				kh = fnv64aBytes('k', kb)
 			} else {
-				if strings.ContainsAny(ks, ".[") {
-					return 0, spReject
-				}
 				kh = fnv64aString('k', ks)
 			}
 			if count < bodyPrintSmallObjKeys {
@@ -1080,7 +1085,8 @@ func streamHashUnorderedValue(dec *jsontext.Decoder, body []byte, depth int) (ui
 				}
 				seenSet[kh] = struct{}{}
 			}
-			vh, vst := streamHashUnorderedValue(dec, body, depth+1)
+			childPath := mix64(pathHash ^ bits.RotateLeft64(kh, 13))
+			vh, vst := streamHashArraysValue(dec, body, depth+1, childPath, out)
 			if vst != spOK {
 				return 0, vst
 			}
@@ -1097,24 +1103,46 @@ func streamHashUnorderedValue(dec *jsontext.Decoder, body []byte, depth int) (ui
 		if depth+1 > bodyPrintMaxDepth {
 			return 0, spInvalidJSON
 		}
+		arrStart := int(dec.InputOffset())
 		if _, err := dec.ReadToken(); err != nil {
 			return 0, spInvalidJSON
 		}
-		var sumAdd, sumXor uint64
+		h := fnv.New64a()
+		_, _ = h.Write([]byte{'['})
+		var ord2 uint64 = 0x517cc1b727220a95
+		var buf [8]byte
 		count := 0
 		for dec.PeekKind() != ']' {
-			eh, est := streamHashUnorderedValue(dec, body, depth+1)
+			elemPath := mix64(pathHash ^ (uint64(count+1) * 0x9e3779b97f4a7c15))
+			eh, est := streamHashArraysValue(dec, body, depth+1, elemPath, out)
 			if est != spOK {
 				return 0, est
 			}
-			sumAdd += mix64(eh)
-			sumXor ^= mix64(eh + 0x9e3779b97f4a7c15)
+			binary.LittleEndian.PutUint64(buf[:], eh)
+			_, _ = h.Write(buf[:])
+			ord2 = mix64(bits.RotateLeft64(ord2, 11) ^ eh ^ uint64(count+1))
 			count++
 		}
 		if _, err := dec.ReadToken(); err != nil {
 			return 0, spInvalidJSON
 		}
-		return finishArrUnorderedHash(count, sumAdd, sumXor), spOK
+		arrEnd := int(dec.InputOffset())
+		binary.LittleEndian.PutUint64(buf[:], uint64(count))
+		_, _ = h.Write(buf[:])
+		ord1 := h.Sum64()
+		if count >= 2 {
+			if _, dup := out[pathHash]; dup || len(out) >= maxOrderMissArrays {
+				return 0, spReject
+			}
+			out[pathHash] = arraySummary{
+				count: count,
+				ord1:  ord1,
+				ord2:  ord2,
+				start: arrStart,
+				end:   arrEnd,
+			}
+		}
+		return ord1, spOK
 
 	case '"':
 		sb, ss, isB, ok := readJSONStringZeroCopy(dec, body)
@@ -1131,14 +1159,10 @@ func streamHashUnorderedValue(dec *jsontext.Decoder, body []byte, depth int) (ui
 		if err != nil || tok.Kind() != '0' {
 			return 0, spInvalidJSON
 		}
-		f, ferr := tok.Float()
-		if ferr != nil && !errors.Is(ferr, strconv.ErrRange) {
-			return 0, spReject
-		}
-		if f == 0 {
-			f = 0
-		}
-		return fnv64aNumber(math.Float64bits(f)), spOK
+		// Hash the exact number token text so >53-bit integers (e.g. snowflake
+		// IDs) never collide under float64 rounding; formatting differences
+		// (1 vs 1.0) safely fail closed to the DOM comparison.
+		return fnv64aString('n', tok.String()), spOK
 
 	case 't':
 		if _, err := dec.ReadToken(); err != nil {
@@ -1160,5 +1184,181 @@ func streamHashUnorderedValue(dec *jsontext.Decoder, body []byte, depth int) (ui
 
 	default:
 		return 0, spInvalidJSON
+	}
+}
+
+// singleElemDiffCannotReorder proves in O(len(recArr)) time and O(1) memory
+// (zero whole-array DOM) that matcher.ArrayReordered(recArr, liveArr) is
+// necessarily false when:
+//  1. recArr and liveArr are valid JSON arrays of equal length where every
+//     element i != k is byte-for-byte identical (diffCount == 1);
+//  2. recArr[k] and liveArr[k] (bounded <= 64 KiB) have identical leaf paths
+//     and differ in at most one leaf (so liveArr[k] already matches L-1 of its
+//     L leaves against recArr[k], meaning any j != k must match ALL L leaves
+//     to strictly prefer j); AND
+//  3. recArr contains no backslash escapes AND at least one plain JSON string
+//     leaf of liveArr[k] (quoted `"..."`) does not appear anywhere in recArr
+//     outside index k — proving no j != k can match all L leaves of liveArr[k].
+//
+// Any other shape (diffCount >= 2, > 1 differing leaf, backslash escapes, no
+// unique plain string leaf, or oversized element) returns false (fail closed).
+func singleElemDiffCannotReorder(recArr, liveArr []byte) bool {
+	if idx := bytes.IndexByte(recArr, '['); idx >= 0 {
+		recArr = recArr[idx:]
+	}
+	if idx := bytes.IndexByte(liveArr, '['); idx >= 0 {
+		liveArr = liveArr[idx:]
+	}
+	if len(recArr) < 2 || len(liveArr) < 2 ||
+		bytes.IndexByte(recArr, '\\') >= 0 ||
+		!utf8.Valid(recArr) || !utf8.Valid(liveArr) {
+		return false
+	}
+	rDec := jsontext.NewDecoder(bytes.NewBuffer(recArr), jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true))
+	lDec := jsontext.NewDecoder(bytes.NewBuffer(liveArr), jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true))
+	if tok, err := rDec.ReadToken(); err != nil || tok.Kind() != '[' {
+		return false
+	}
+	if tok, err := lDec.ReadToken(); err != nil || tok.Kind() != '[' {
+		return false
+	}
+	diffCount := 0
+	var recDiff, liveDiff []byte
+	var recBeforeEnd, recAfterStart int
+	for rDec.PeekKind() != ']' && lDec.PeekKind() != ']' {
+		rs := int(rDec.InputOffset())
+		if err := rDec.SkipValue(); err != nil {
+			return false
+		}
+		re := int(rDec.InputOffset())
+		ls := int(lDec.InputOffset())
+		if err := lDec.SkipValue(); err != nil {
+			return false
+		}
+		le := int(lDec.InputOffset())
+		rSlice := bytes.TrimSpace(recArr[rs:re])
+		lSlice := bytes.TrimSpace(liveArr[ls:le])
+		// Trim leading comma that sits between elements in InputOffset spans.
+		if len(rSlice) > 0 && rSlice[0] == ',' {
+			rSlice = bytes.TrimSpace(rSlice[1:])
+		}
+		if len(lSlice) > 0 && lSlice[0] == ',' {
+			lSlice = bytes.TrimSpace(lSlice[1:])
+		}
+		if bytes.Equal(rSlice, lSlice) {
+			continue
+		}
+		diffCount++
+		if diffCount > 1 {
+			return false
+		}
+		recDiff = rSlice
+		liveDiff = lSlice
+		recBeforeEnd = rs
+		recAfterStart = re
+	}
+	if rDec.PeekKind() != ']' || lDec.PeekKind() != ']' {
+		return false
+	}
+	if diffCount == 0 {
+		return true
+	}
+	const maxElemBytes = 64 << 10
+	if len(recDiff) > maxElemBytes || len(liveDiff) > maxElemBytes {
+		return false
+	}
+	rVal, ok := decodeJSONForOrderCheck(recDiff)
+	if !ok {
+		return false
+	}
+	lVal, ok := decodeJSONForOrderCheck(liveDiff)
+	if !ok {
+		return false
+	}
+	rLeaves := map[string]string{}
+	lLeaves := map[string]string{}
+	var lStrQuoted [][]byte
+	if !collectElemLeaves(rVal, "", rLeaves, nil) || !collectElemLeaves(lVal, "", lLeaves, &lStrQuoted) {
+		return false
+	}
+	if len(rLeaves) != len(lLeaves) || len(lLeaves) == 0 {
+		return false
+	}
+	leafDiffs := 0
+	for k, lv := range lLeaves {
+		rv, exists := rLeaves[k]
+		if !exists {
+			return false
+		}
+		if rv != lv {
+			leafDiffs++
+			if leafDiffs > 1 {
+				return false
+			}
+		}
+	}
+	if leafDiffs == 0 {
+		return true
+	}
+	recBefore := recArr[1:recBeforeEnd]
+	recAfter := recArr[recAfterStart : len(recArr)-1]
+	for _, needle := range lStrQuoted {
+		if !bytes.Contains(recBefore, needle) && !bytes.Contains(recAfter, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeJSONForOrderCheck(raw []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	return v, true
+}
+
+func collectElemLeaves(v any, p string, out map[string]string, strQuoted *[][]byte) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		if len(x) == 0 {
+			out[p] = "{}"
+			return true
+		}
+		for k, child := range x {
+			if !collectElemLeaves(child, p+"\x00"+strconv.Quote(k), out, strQuoted) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		return false // nested arrays inside differing element fail closed
+	case string:
+		out[p] = "s:" + x
+		if strQuoted != nil && strings.IndexByte(x, '\\') < 0 && strings.IndexByte(x, '"') < 0 {
+			q := make([]byte, len(x)+2)
+			q[0] = '"'
+			copy(q[1:], x)
+			q[len(q)-1] = '"'
+			*strQuoted = append(*strQuoted, q)
+		}
+		return true
+	case json.Number:
+		out[p] = "n:" + x.String()
+		return true
+	case bool:
+		if x {
+			out[p] = "b:1"
+		} else {
+			out[p] = "b:0"
+		}
+		return true
+	case nil:
+		out[p] = "z:"
+		return true
+	default:
+		return false
 	}
 }

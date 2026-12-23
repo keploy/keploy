@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
@@ -424,8 +425,12 @@ func TestStrictParity_ReadOrderNoiseAndClockSoundness(t *testing.T) {
 		if lm := hl.orderMiss(context.Background(), postCall("application/json", flipped), db, ln); lm != nil {
 			t.Fatalf("orderMiss on 1-byte scalar flip = %+v, want nil", lm)
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Fatalf("orderMiss streaming skip took %v, want < 2s", elapsed)
+		budget := 2 * time.Second
+		if raceOn {
+			budget = 5 * time.Second
+		}
+		if elapsed := time.Since(start); elapsed > budget {
+			t.Fatalf("orderMiss streaming skip took %v, want < %v", elapsed, budget)
 		}
 
 		// Genuine array reorder (small and >64 KiB) MUST still be detected as MissUnstableOrder.
@@ -656,4 +661,224 @@ func TestStrictParity_2000LargeRecordingsColdWarmLastNone(t *testing.T) {
 			t.Fatalf("warm live=none strictDiffs = %d, want <= 2 (O(1) bounded work)", diffsWarm)
 		}
 	})
+}
+
+func TestStrictParity_RootArrayReqBodyNoiseFailsClosed(t *testing.T) {
+	for _, pat := range []string{"body[0].ts", "body[].ts", "body.items[0].ts", "body.items[].ts"} {
+		if mask, ok := parseBodyNoiseMask(map[string][]string{pat: nil}, true, nil); ok || mask != nil {
+			t.Fatalf("parseBodyNoiseMask(%q) = (%v, %v), want (nil, false)", pat, mask, ok)
+		}
+	}
+
+	pad := strings.Repeat("a", 70<<10)
+	recBody := fmt.Sprintf(`[{"ts":"1","pad":"%s"}]`, pad)
+	liveBody := fmt.Sprintf(`[{"ts":"2","pad":"%s"}]`, pad)
+
+	for _, verify := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verify=%v", verify), func(t *testing.T) {
+			t.Setenv(provenswitch.Env, "1")
+			was := integrations.ExactViewVerify.Load()
+			integrations.ExactViewVerify.Store(verify)
+			t.Cleanup(func() { integrations.ExactViewVerify.Store(was) })
+			m := postItem("arr-noise", "application/json", recBody, 0)
+			m.Spec.ReqBodyNoise = map[string][]string{"body[0].ts": nil}
+			db := newViewDb([]*models.Mock{m}, nil)
+			h := newHTTP()
+			got := strictMatchOf(t, h, postCall("application/json", liveBody), db, db, nil)
+			if got == nil || got.Name != "arr-noise" {
+				t.Fatalf("verify=%v: matched %v, want arr-noise", verify, got)
+			}
+		})
+	}
+}
+
+func TestStrictParity_ReentrantAdmitAndNilRecordedBytes(t *testing.T) {
+	if got := recordedBytes([]*models.Mock{
+		nil,
+		{},
+		{Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: models.Method("POST"), Body: "abc"}}},
+	}, models.Method("POST")); got != 3 {
+		t.Fatalf("recordedBytes with nil mock/HTTPReq = %d, want 3", got)
+	}
+
+	prev := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	turn, endOuter, err := admit(ctx, nil, heavyCallBytes+1)
+	if err != nil {
+		t.Fatalf("outer admit failed: %v", err)
+	}
+	defer endOuter()
+
+	reCtx, endInner, err := admit(turn, nil, heavyCallBytes+1)
+	if err != nil {
+		t.Fatalf("re-entrant admit failed: %v", err)
+	}
+	if reCtx != turn {
+		t.Fatalf("re-entrant admit returned different context")
+	}
+	endInner()
+}
+
+func TestStrictParity_EnvRewriteLargeSingleBucket(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	was := integrations.ExactViewVerify.Load()
+	integrations.ExactViewVerify.Store(true)
+	t.Cleanup(func() { integrations.ExactViewVerify.Store(was) })
+	envrewrite.Register(stubEnvReqMatcher{}, nil)
+	t.Cleanup(func() { envrewrite.Register(nil, nil) })
+
+	pad := strings.Repeat("x", 70<<10)
+	recBody := fmt.Sprintf(`{"vpc":"vpc-prod","pad":"%s"}`, pad)
+	liveBody := fmt.Sprintf(`{"vpc":"vpc-replay","pad":"%s"}`, pad)
+
+	ctx := models.WithEnvRewrites(context.Background(), []models.EnvRewrite{
+		{Key: "CLOUD_VPC", Recorded: "vpc-prod", Replayed: "vpc-replay"},
+	})
+	m := postItem("env-big", "application/json", recBody, 0)
+	db := newViewDb([]*models.Mock{m}, nil)
+	h := newHTTP()
+
+	ok, got, _, err := h.matchOf(ctx, postCall("application/json", liveBody), db, db, nil, nil, nil, false, false, false, true, true)
+	if err != nil || !ok || got == nil || got.Name != "env-big" {
+		t.Fatalf("envrewrite >=64KiB single bucket = (%v, %v, %v), want env-big", ok, got, err)
+	}
+}
+
+func TestStrictParity_OrderMissReorderedArrayWithDriftedLeaf(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	pad := strings.Repeat("q", 70<<10)
+	recBody := fmt.Sprintf(`{"ts":"1","pad":"%s","items":["a","b","c"]}`, pad)
+	liveBody := fmt.Sprintf(`{"ts":"2","pad":"%s","items":["c","a","b"]}`, pad)
+
+	// 1. Plain mock with drifted scalar + reordered array: streamCanSkipOrderMiss
+	// MUST NOT skip (the array's multiset matches with different order).
+	mPlain := postItem("arr-drift-plain", "application/json", recBody, 0)
+	dbPlain := newViewDb([]*models.Mock{mPlain}, nil)
+	hl, ln, _ := learnOn(t)
+	liveCall := postCall("application/json", liveBody)
+	if hl.streamCanSkipOrderMiss(dbPlain, liveParts(context.Background(), liveCall), ln) {
+		t.Fatalf("streamCanSkipOrderMiss falsely skipped >=64KiB reordered array alongside drifted scalar")
+	}
+
+	// 2. When the drifted leaf is excused by ReqBodyNoise, orderMiss MUST
+	// report MissUnstableOrder on the reordered array.
+	mNoisy := postItem("arr-drift-noisy", "application/json", recBody, 0)
+	mNoisy.Spec.ReqBodyNoise = map[string][]string{"body.ts": nil}
+	dbNoisy := newViewDb([]*models.Mock{mNoisy}, nil)
+	lm := hl.orderMiss(context.Background(), liveCall, dbNoisy, ln)
+	if lm == nil || lm.res.Reason != models.MissUnstableOrder {
+		t.Fatalf("orderMiss on >=64KiB reordered array + excused drifted leaf = %+v, want MissUnstableOrder", lm)
+	}
+
+	// 3. Reordered object array whose elements ALSO carry drifted leaves inside
+	// the elements (not a pure multiset permutation): orderMiss MUST still
+	// report MissUnstableOrder on >=64KiB bodies.
+	recObjArr := fmt.Sprintf(`{"pad":"%s","items":[{"id":1,"name":"a","ts":10},{"id":2,"name":"b","ts":20}]}`, pad)
+	liveObjArr := fmt.Sprintf(`{"pad":"%s","items":[{"id":2,"name":"b","ts":21},{"id":1,"name":"a","ts":11}]}`, pad)
+	mObjArr := postItem("obj-arr-drift", "application/json", recObjArr, 0)
+	dbObjArr := newViewDb([]*models.Mock{mObjArr}, nil)
+	lmObjArr := hl.orderMiss(context.Background(), postCall("application/json", liveObjArr), dbObjArr, ln)
+	if lmObjArr == nil || lmObjArr.res.Reason != models.MissUnstableOrder {
+		t.Fatalf("orderMiss on >=64KiB reordered object array with drifted element leaves = %+v, want MissUnstableOrder", lmObjArr)
+	}
+
+	// 4. Swapped >53-bit integer IDs (equal in float64) MUST NOT collide in
+	// streamJSONArrays and MUST still report MissUnstableOrder.
+	recBigInt := fmt.Sprintf(`{"pad":"%s","ids":[9007199254740992,9007199254740993]}`, pad)
+	liveBigInt := fmt.Sprintf(`{"pad":"%s","ids":[9007199254740993,9007199254740992]}`, pad)
+	mBigInt := postItem("bigint-arr", "application/json", recBigInt, 0)
+	dbBigInt := newViewDb([]*models.Mock{mBigInt}, nil)
+	lmBigInt := hl.orderMiss(context.Background(), postCall("application/json", liveBigInt), dbBigInt, ln)
+	if lmBigInt == nil || lmBigInt.res.Reason != models.MissUnstableOrder {
+		t.Fatalf("orderMiss on >=64KiB swapped >53-bit integers = %+v, want MissUnstableOrder", lmBigInt)
+	}
+
+	// 5. Adversarial single-element diff where another element shares all of
+	// live[k]'s leaves (with an extra key): MUST NOT skip orderMiss.
+	recAdv := fmt.Sprintf(`{"pad":"%s","items":[{"id":"b","v":"1"},{"id":"b","v":"2","extra":true}]}`, pad)
+	liveAdv := fmt.Sprintf(`{"pad":"%s","items":[{"id":"b","v":"2"},{"id":"b","v":"2","extra":true}]}`, pad)
+	mAdv := postItem("adv-extra-key", "application/json", recAdv, 0)
+	dbAdv := newViewDb([]*models.Mock{mAdv}, nil)
+	if hl.streamCanSkipOrderMiss(dbAdv, liveParts(context.Background(), postCall("application/json", liveAdv)), ln) {
+		t.Fatalf("streamCanSkipOrderMiss falsely skipped single-element diff whose leaves appear in another element")
+	}
+
+	// 6. Dotted key vs nested object and empty object leaves MUST NOT collide
+	// in singleElemDiffCannotReorder / collectElemLeaves and MUST still report
+	// MissUnstableOrder.
+	recDot := fmt.Sprintf(`{"pad":"%s","items":[{"s":"u","a.b":1,"c.d":2},{"s":"o","a":{"b":1},"c":{"d":2}}]}`, pad)
+	liveDot := fmt.Sprintf(`{"pad":"%s","items":[{"s":"u","a":{"b":1},"c":{"d":2}},{"s":"o","a":{"b":1},"c":{"d":2}}]}`, pad)
+	mDot := postItem("adv-dotted-key", "application/json", recDot, 0)
+	dbDot := newViewDb([]*models.Mock{mDot}, nil)
+	lmDot := hl.orderMiss(context.Background(), postCall("application/json", liveDot), dbDot, ln)
+	if lmDot == nil || lmDot.res.Reason != models.MissUnstableOrder {
+		t.Fatalf("orderMiss on >=64KiB dotted-key vs nested-object reorder = %+v, want MissUnstableOrder", lmDot)
+	}
+	recEmptyObj := fmt.Sprintf(`{"pad":"%s","items":[{"s":"u","e1":{},"e2":{}},{"s":"o","f1":{},"f2":{}}]}`, pad)
+	liveEmptyObj := fmt.Sprintf(`{"pad":"%s","items":[{"s":"u","f1":{},"f2":{}},{"s":"o","f1":{},"f2":{}}]}`, pad)
+	if singleElemDiffCannotReorder([]byte(recEmptyObj), []byte(liveEmptyObj)) {
+		t.Fatalf("singleElemDiffCannotReorder falsely skipped empty-object structural diff")
+	}
+
+	// 7. Invalid UTF-8 bytes inside JSON strings MUST fail closed (never match
+	// U+FFFD-decoded needles against raw non-UTF-8 bytes) and still report
+	// MissUnstableOrder.
+	recUTF8 := fmt.Sprintf("{\"pad\":\"%s\",\"items\":[{\"s\":\"\xff\",\"a\":1},{\"s\":\"\xff\",\"a\":2}]}", pad)
+	liveUTF8 := fmt.Sprintf("{\"pad\":\"%s\",\"items\":[{\"s\":\"\xff\",\"a\":2},{\"s\":\"\xff\",\"a\":2}]}", pad)
+	mUTF8 := postItem("adv-invalid-utf8", "application/json", recUTF8, 0)
+	dbUTF8 := newViewDb([]*models.Mock{mUTF8}, nil)
+	lmUTF8 := hl.orderMiss(context.Background(), postCall("application/json", liveUTF8), dbUTF8, ln)
+	if lmUTF8 == nil || lmUTF8.res.Reason != models.MissUnstableOrder {
+		t.Fatalf("orderMiss on >=64KiB invalid-UTF8 array reorder = %+v, want MissUnstableOrder", lmUTF8)
+	}
+
+	// 8. Plain >=64KiB object without any JSON array skips cleanly.
+	plainRec := postItem("plain-obj", "application/json", fmt.Sprintf(`{"id":"a","pad":"%s"}`, pad), 0)
+	plainDb := newViewDb([]*models.Mock{plainRec}, nil)
+	lmPlain := hl.orderMiss(context.Background(), postCall("application/json", fmt.Sprintf(`{"id":"b","pad":"%s"}`, pad)), plainDb, ln)
+	if lmPlain != nil {
+		t.Fatalf("orderMiss on >=64KiB plain object without array = %+v, want nil", lmPlain)
+	}
+}
+
+func TestStrictParity_StrictClosestMidSizedBodyFieldDiff(t *testing.T) {
+	pad := strings.Repeat("p", 128<<10)
+	liveBody := fmt.Sprintf(`{"a":"live-a","b":"same-b","pad":"%s"}`, pad)
+	mOneDiff := postItem("one-diff", "application/json", fmt.Sprintf(`{"a":"rec-a","b":"same-b","pad":"%s"}`, pad), 0)
+	mTwoDiff := postItem("two-diff", "application/json", fmt.Sprintf(`{"a":"rec-a","b":"rec-b","pad":"%s"}`, pad), time.Millisecond)
+
+	in := postCall("application/json", liveBody)
+	live := liveDestination(context.Background(), in)
+	near, err := strictClosest(context.Background(), in, live, []*models.Mock{mTwoDiff, mOneDiff}, strictNoise{}, false)
+	if err != nil {
+		t.Fatalf("strictClosest(128 KiB) err = %v", err)
+	}
+	if near.mock == nil || near.mock.Name != "one-diff" {
+		t.Fatalf("strictClosest(128 KiB) = %v, want one-diff", near.mock)
+	}
+	if len(near.diffs) != 1 || near.diffs[0].diff.Path != "body.a" {
+		t.Fatalf("strictClosest(128 KiB) diffs = %+v, want single diff at body.a", near.diffs)
+	}
+}
+
+func TestStrictParity_LargeBodyRedactionFormAndHugeString(t *testing.T) {
+	secret := "MyPlainPassword123"
+	bigForm := "password=" + secret + "&pad=" + strings.Repeat("z", 300<<10)
+	outForm := redactBody(bigForm, "application/x-www-form-urlencoded", redactedPlaces{})
+	if strings.Contains(outForm, secret) {
+		t.Fatalf("redactBody(>256KiB form) leaked password: %q", outForm[:min(len(outForm), 120)])
+	}
+	if !strings.Contains(outForm, valueRedacted) && !strings.Contains(outForm, url.QueryEscape(valueRedacted)) {
+		t.Fatalf("redactBody(>256KiB form) did not emit redaction marker: %q", outForm[:min(len(outForm), 120)])
+	}
+
+	bigJSON := `{"blob":"` + strings.Repeat("A", 1<<20) + `"}`
+	outJSON := redactBody(bigJSON, "application/json", redactedPlaces{})
+	if len(outJSON) > maxRenderBodyLen*4 {
+		t.Fatalf("redactBody(1 MiB single JSON string) output len = %d, want bounded <= %d", len(outJSON), maxRenderBodyLen*4)
+	}
 }
