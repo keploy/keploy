@@ -79,7 +79,7 @@ func TestHandleConnection_OversizedPartialHTTPHeader_Replay431AndRecovery(t *tes
 				},
 				HTTPResp: &models.HTTPResp{
 					StatusCode: 200,
-					Header:     map[string]string{"Content-Type": "text/plain"},
+					Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len("PROXY-HEALTHY"))},
 					Body:       "PROXY-HEALTHY",
 				},
 			},
@@ -149,9 +149,12 @@ func TestHandleConnection_OversizedPartialHTTPHeader_Replay431AndRecovery(t *tes
 	if err != nil {
 		t.Fatalf("app2 ReadResponse: %v", err)
 	}
-	body2, _ := io.ReadAll(resp2.Body)
+	body2, rerr := io.ReadAll(resp2.Body)
 	_ = resp2.Body.Close()
 	_ = app2.Close()
+	if rerr != nil {
+		t.Fatalf("app2 ReadAll: %v", rerr)
+	}
 	_ = awaitEvent(t, done2, "handleConnection returning after normal replay")
 	if resp2.StatusCode != 200 || string(body2) != "PROXY-HEALTHY" {
 		t.Fatalf("after-431 proxy replay: status=%d body=%q, want 200 PROXY-HEALTHY", resp2.StatusCode, body2)
@@ -211,7 +214,8 @@ func TestHandleConnection_OversizedPartialHTTPHeader_RecordPassthroughAndRecover
 
 	dest := ipv4Dest(t, ln.Addr().String())
 	mocks := make(chan *models.Mock, 8)
-	p := New(zap.NewNop(), fakeDestInfo{dest: dest}, config.New())
+	recCore, recLogs := observer.New(zapcore.DebugLevel)
+	p := New(zap.New(recCore), fakeDestInfo{dest: dest}, config.New())
 	p.Integrations = map[integrations.IntegrationType]integrations.Integrations{integrations.HTTP: httpint.New(p.logger)}
 	p.integrationsPriority = []ParserPriority{{Priority: 1, ParserType: integrations.HTTP}}
 	p.nsswitchData = []byte("preseeded-by-test")
@@ -244,6 +248,13 @@ func TestHandleConnection_OversizedPartialHTTPHeader_RecordPassthroughAndRecover
 	}
 	if !bytes.Equal(gotResp, wantResp) {
 		t.Fatalf("app got %q, want %q", gotResp, wantResp)
+	}
+	// In record mode, proxy.go logs the partial-header cap hit at Debug (not
+	// WARN) so the V2 recorder owns the single rate-limited WARN per event.
+	for _, entry := range recLogs.FilterLevelExact(zapcore.WarnLevel).All() {
+		if strings.Contains(entry.Message, "continuing with bounded prefix") {
+			t.Fatalf("proxy.go logged duplicate WARN in record mode: %q", entry.Message)
+		}
 	}
 
 	// Conn 2: normal connection records cleanly after the capped connection.
@@ -308,7 +319,7 @@ func TestHandleConnection_PartialHTTPHeader_PrefixBoundarySplit(t *testing.T) {
 				},
 				HTTPResp: &models.HTTPResp{
 					StatusCode: 200,
-					Header:     map[string]string{"Content-Type": "text/plain"},
+					Header:     map[string]string{"Content-Type": "text/plain", "Content-Length": strconv.Itoa(len("SPLIT-OK"))},
 					Body:       "SPLIT-OK",
 				},
 			},
@@ -333,9 +344,12 @@ func TestHandleConnection_PartialHTTPHeader_PrefixBoundarySplit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResponse: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, rerr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	_ = app.Close()
+	if rerr != nil {
+		t.Fatalf("ReadAll: %v", rerr)
+	}
 	_ = awaitEvent(t, done, "handleConnection returning after split header")
 	if resp.StatusCode != 200 || string(body) != "SPLIT-OK" {
 		t.Fatalf("prefix split: status=%d body=%q, want 200 SPLIT-OK", resp.StatusCode, body)

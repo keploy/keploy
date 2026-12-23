@@ -80,7 +80,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					report := &models.MockMismatchReport{
 						At:            time.Now(),
 						Protocol:      "HTTP",
-						ActualSummary: "HTTP/1 request with oversized header section",
+						ActualSummary: oversizedRequestSummary(reqBuf),
 						Diff:          fmt.Sprintf("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES (%d bytes)", limit),
 						NextSteps:     fmt.Sprintf("Raise KEPLOY_HTTP_MAX_HEADER_BYTES above %d bytes if this application legitimately sends larger HTTP/1 headers.", limit),
 					}
