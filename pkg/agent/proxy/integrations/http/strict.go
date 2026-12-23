@@ -272,7 +272,11 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 // has answered); retry is true when another connection took the recording
 // first.
 func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	fits, minRedactedSlots := preferFewerRedactedURLFits(input, fits, n.url)
 	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
+	if ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
+		return nil, nil, false, errAmbiguousRedactedURL
+	}
 	// A stateful walk is fixed by every recording the store stages that is
 	// this very call, those spent included (servedWalk).
 	member := func(m *models.Mock) bool {
@@ -411,7 +415,9 @@ func (s strictSieve) mayBe(m *models.Mock) bool {
 // learnsURL reports whether m learned a place of its URL or a read of the
 // clock at one: a key of its learned noise or of its clocks that names a URL
 // place or a container of one (learnedAt), read wide: any key that begins
-// with "url".
+// with "url"; or whether a path segment of m was redacted into Mock.Noise
+// (pathDiffs lets a redacted segment differ, so strictSieve and strictIndex
+// must not prune m by exact recorded path).
 func learnsURL(m *models.Mock) bool {
 	for k := range m.Spec.ReqBodyNoise {
 		if strings.HasPrefix(k, "url") {
@@ -423,7 +429,7 @@ func learnsURL(m *models.Mock) bool {
 			return true
 		}
 	}
-	return false
+	return pathHasRedactedSegment(m)
 }
 
 // strictDiffs counts strictDiff's comparisons: what the rows count to see

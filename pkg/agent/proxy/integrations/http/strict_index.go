@@ -352,6 +352,15 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 			return nil, false, err
 		}
 		if len(hits) > 0 {
+			if hasURLRedaction() {
+				var varMinSlots int
+				hits, _, varMinSlots = filterVariableHitsByRedactedURL(input, hits, n.url)
+				if varMinSlots > 0 {
+					// Fall back to whole-pool variableStage so lower-slot plain
+					// mocks can preempt and ambiguous redacted hits fail closed.
+					return nil, false, nil
+				}
+			}
 			hit, commitCursor, answered := h.pickHit(hits, own, db, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
 			if answered != nil {
 				return nil, false, nil

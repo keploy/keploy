@@ -6357,62 +6357,83 @@ func CompressWithoutEnd(logger *zap.Logger, encoding string, data []byte) ([]byt
 	return compress(logger, encoding, data, false)
 }
 
+// CompressTo streams data compressed per encoding directly into dst using the
+// pooled encoders (gzipWriters, brotliWriters, zstdWriters). When end is true
+// the stream is closed; when false it is flushed without closing (for
+// FaultStoppedReading). Returns supported=false without writing to dst when
+// encoding is not one keploy compresses. On error the encoder is discarded
+// rather than returned to the pool.
+func CompressTo(logger *zap.Logger, encoding string, dst io.Writer, data []byte, end bool) (supported bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "gzip":
+		if logger != nil {
+			logger.Debug("compressing data using gzip")
+		}
+		gw := gzipWriters.Get().(*gzip.Writer)
+		gw.Reset(dst)
+		if err := compressInto(logger, gw, "gzip", data, end); err != nil {
+			return true, err
+		}
+		gw.Reset(nil)
+		gzipWriters.Put(gw)
+		return true, nil
+	case "br":
+		if logger != nil {
+			logger.Debug("compressing data using brotli")
+		}
+		pool := &brotliWriters[brotliClass(len(data))]
+		bw, _ := pool.Get().(*brotli.Writer)
+		if bw == nil {
+			bw = brotli.NewWriter(nil)
+		}
+		bw.Reset(dst)
+		if err := compressInto(logger, bw, "brotli", data, end); err != nil {
+			return true, err
+		}
+		bw.Reset(nil)
+		pool.Put(bw)
+		return true, nil
+	case "zstd":
+		if logger != nil {
+			logger.Debug("compressing data using zstd")
+		}
+		zw, _ := zstdWriters.Get().(*zstd.Encoder)
+		if zw == nil {
+			var zerr error
+			zw, zerr = zstd.NewWriter(nil,
+				zstd.WithEncoderConcurrency(1),
+				zstd.WithWindowSize(ZstdHTTPMaxWindow))
+			if zerr != nil {
+				utils.LogError(logger, zerr, "failed to create zstd writer")
+				return true, zerr
+			}
+		}
+		zw.Reset(dst)
+		if err := compressInto(logger, zw, "zstd", data, end); err != nil {
+			return true, err
+		}
+		zw.Reset(nil)
+		zstdWriters.Put(zw)
+		return true, nil
+	}
+	return false, nil
+}
+
 // compress is Compress, which ends the stream, or CompressWithoutEnd, which
 // does not. A writer goes back to its pool only once it compressed data
 // whole: Reset makes a flushed writer, as a closed one, what a new writer is.
 // It goes back Reset to no buffer, so the pool keeps no call's bytes
 // reachable: else a flushed writer, and a closed gzip one, would point at them.
 func compress(logger *zap.Logger, encoding string, data []byte, end bool) ([]byte, error) {
-	switch strings.ToLower(strings.TrimSpace(encoding)) {
-	case "gzip":
-		logger.Debug("compressing data using gzip")
-		var compressedBuffer bytes.Buffer
-		gw := gzipWriters.Get().(*gzip.Writer)
-		gw.Reset(&compressedBuffer)
-		if err := compressInto(logger, gw, "gzip", data, end); err != nil {
-			return nil, err
-		}
-		gw.Reset(nil)
-		gzipWriters.Put(gw)
-		return compressedBuffer.Bytes(), nil
-	case "br":
-		logger.Debug("compressing data using brotli")
-		var compressedBuffer bytes.Buffer
-		pool := &brotliWriters[brotliClass(len(data))]
-		bw, _ := pool.Get().(*brotli.Writer)
-		if bw == nil {
-			bw = brotli.NewWriter(nil)
-		}
-		bw.Reset(&compressedBuffer)
-		if err := compressInto(logger, bw, "brotli", data, end); err != nil {
-			return nil, err
-		}
-		bw.Reset(nil)
-		pool.Put(bw)
-		return compressedBuffer.Bytes(), nil
-	case "zstd":
-		logger.Debug("compressing data using zstd")
-		var compressedBuffer bytes.Buffer
-		zw, _ := zstdWriters.Get().(*zstd.Encoder)
-		if zw == nil {
-			var err error
-			zw, err = zstd.NewWriter(nil,
-				zstd.WithEncoderConcurrency(1),
-				zstd.WithWindowSize(ZstdHTTPMaxWindow))
-			if err != nil {
-				utils.LogError(logger, err, "failed to create zstd writer")
-				return nil, err
-			}
-		}
-		zw.Reset(&compressedBuffer)
-		if err := compressInto(logger, zw, "zstd", data, end); err != nil {
-			return nil, err
-		}
-		zw.Reset(nil)
-		zstdWriters.Put(zw)
-		return compressedBuffer.Bytes(), nil
+	var compressedBuffer bytes.Buffer
+	supported, err := CompressTo(logger, encoding, &compressedBuffer, data, end)
+	if err != nil {
+		return nil, err
 	}
-	return data, nil
+	if !supported {
+		return data, nil
+	}
+	return compressedBuffer.Bytes(), nil
 }
 
 // compressInto writes data through w, a compressor named name, and then
