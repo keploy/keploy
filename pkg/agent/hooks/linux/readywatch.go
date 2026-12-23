@@ -100,13 +100,11 @@ type readyWatch struct {
 	cpu cpuTally
 }
 
-// StartProvenReady starts the readiness watch for keploy test only, and
-// returns the agent-info flag that turns the kernel's side on: the programs
-// first, then the flag.
+// startProvenReady starts the readiness watch only when provenMonitorsEnabled
+// is true and mode is MODE_TEST. In production (Case 43, matching v3.13.23
+// without KEPLOY_PROVEN), nothing is attached and no flag is returned.
 func (h *Hooks) startProvenReady(cg string, docker bool, mode models.Mode) (uint32, error) {
-	if mode != models.MODE_TEST {
-		// Only keploy test waits on it: elsewhere its fork and exec
-		// tracepoints would run on every process for no reader.
+	if !provenMonitorsEnabled || mode != models.MODE_TEST {
 		return 0, nil
 	}
 	w, err := startReadyWatch(&h.objects, cg, docker)

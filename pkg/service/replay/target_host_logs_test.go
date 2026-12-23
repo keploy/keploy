@@ -107,6 +107,7 @@ func untilLine(t *testing.T, ctx context.Context, logs *observer.ObservedLogs, s
 }
 
 func TestNoLogLineNamesTheReplayTargetsHostWhole(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	target := net.JoinHostPort(canaryHost, "8080")
 	for _, row := range []struct {
 		name string

@@ -512,6 +512,7 @@ func TestUnderTheSwitchAHealthPathIsReadyOnAnyAnswer(t *testing.T) {
 // --health-url's first 2xx. So is a set whose first test says nowhere it
 // dials.
 func TestUnderTheSwitchAnAppKeployDidNotStartIsWaitedForOnlyByItsHealthURL(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 1000)
 	r := &Replayer{logger: zap.NewNop(), config: testCfg()}
@@ -797,6 +798,7 @@ func httpCase(url string) []*models.TestCase {
 // judged at its first read (nothing moved), and once the application listens
 // the next is ready and the stall forgotten.
 func TestUnderTheSwitchAKeptAliveAppsLaterSetsCarryItsStall(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 2)
 	idle := models.AppReadiness{Progress: models.ReadyProgress{Execs: 1}}
@@ -830,6 +832,7 @@ func TestUnderTheSwitchAKeptAliveAppsLaterSetsCarryItsStall(t *testing.T) {
 // one that cannot be read leaves the set unable to tell its application's
 // listens from an earlier one's: not judged, without a wait.
 func TestUnderTheSwitchARestartedSetsMarkIsTheAgentsListenCount(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	_ = manualWake(t)
 	a := &fakeAgent{answers: []models.AppReadiness{{Listens: []models.AppListen{{Port: 1}, {Port: 2, Seq: 1}}, ListensLost: 3}}}
 	r := &Replayer{logger: zap.NewNop(), config: testCfg(), instrumentation: readyInstr{fakeAgent: a}}
@@ -856,6 +859,7 @@ func TestUnderTheSwitchARestartedSetsMarkIsTheAgentsListenCount(t *testing.T) {
 // A set whose first test says nowhere it dials is not waited for: the agent
 // is never asked.
 func TestUnderTheSwitchASetWithNoDialTargetAsksTheAgentNothing(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	_ = manualWake(t) // nothing wakes a wait: one would never end
 	a := &fakeAgent{answers: []models.AppReadiness{{}}}
 	r := &Replayer{logger: zap.NewNop(), config: testCfg(), instrumentation: readyInstr{fakeAgent: a}}
@@ -876,6 +880,7 @@ func TestUnderTheSwitchASetWithNoDialTargetAsksTheAgentNothing(t *testing.T) {
 
 // Every set waits for its application (kept-alive later sets included).
 func TestUnderTheSwitchEverySetWaitsForItsApplication(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	// With proven mode always on, every set (first or later, kept-alive or
 	// fresh) runs readiness waiting unconditionally via waitForKeptOrFreshApp.
 	r := &Replayer{logger: zap.NewNop(), config: testCfg()}
@@ -886,6 +891,7 @@ func TestUnderTheSwitchEverySetWaitsForItsApplication(t *testing.T) {
 
 // An invalid --health-url is said once a run, however many sets.
 func TestUnderTheSwitchAnInvalidHealthURLIsSaidOnce(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	core, logs := observer.New(zapcore.ErrorLevel)
 	cfg := testCfg()
 	cfg.Test.HealthURL = "localhost:8080/health"
@@ -1005,6 +1011,7 @@ func (h markedHooks) SimulateRequest(ctx context.Context, tc *models.TestCase, i
 // agent's listen count before it starts it: the set is ready on its own
 // start's listen, never on the earlier one's still live on the port.
 func TestUnderTheSwitchARestartedSetIsMarkedBeforeItsApplicationStarts(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 1<<30)
 	h := newPartialRunHarness(t, 1, 0)
@@ -1128,6 +1135,7 @@ func TestUnderTheSwitchAnAgentThatCannotWatchLeavesAHealthURLToDecide(t *testing
 // A keploy that cannot ask its agent: a health URL decides alone, and with
 // none the first test's own connect does, after --delay as ever.
 func TestUnderTheSwitchAnUnaskableAgentLeavesItToTheHealthURLOrTheDelay(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 1000)
 	var n atomic.Int32
@@ -1341,6 +1349,7 @@ func TestUnderTheSwitchAStallWithItsCPUTimeUnknownSaysSo(t *testing.T) {
 // The run stopping while the mark is read is a stop, not a set unable to
 // tell its listens apart.
 func TestUnderTheSwitchAStopDuringTheMarkIsAStop(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	a := &fakeAgent{answers: []models.AppReadiness{{}}, errs: []error{context.Canceled}}
@@ -1353,6 +1362,7 @@ func TestUnderTheSwitchAStopDuringTheMarkIsAStop(t *testing.T) {
 // A set under the switch whose application never gets ready sends none of
 // its tests, and is not judged, through RunTestSet.
 func TestUnderTheSwitchASetWhoseAppNeverGetsReadySendsNothing(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 3)
 	h := newPartialRunHarness(t, 2, 0)
@@ -1393,6 +1403,7 @@ func healthCounter(t *testing.T) (string, *atomic.Int32) {
 // An application keploy did not start (no command), under the switch, is
 // waited for by its --health-url before the first test, through RunTestSet.
 func TestUnderTheSwitchAnAppWithNoCommandIsWaitedForByItsHealthURL(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	stopWakes := autoWake(t)
 	defer stopWakes()
 	h := newPartialRunHarness(t, 1, 0)
@@ -1406,6 +1417,7 @@ func TestUnderTheSwitchAnAppWithNoCommandIsWaitedForByItsHealthURL(t *testing.T)
 
 // So is an application at a --base-path.
 func TestUnderTheSwitchABasePathAppIsWaitedForByItsHealthURL(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	stopWakes := autoWake(t)
 	defer stopWakes()
 	app := newBPApp(t)
@@ -1609,6 +1621,7 @@ func (m markerInstr) MarkReadiness(context.Context) (models.AppReadiness, error)
 // forgets what the last set's processes did), however many listens it
 // answers (none, from that count on).
 func TestUnderTheSwitchTheMarkIsTheAgentsCount(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	a := &fakeAgent{answers: []models.AppReadiness{{}}}
 	r := &Replayer{logger: zap.NewNop(), config: testCfg(), instrumentation: markerInstr{readyInstr: readyInstr{fakeAgent: a}, marked: models.AppReadiness{ListenCount: 5, ListensLost: 2}}}
 	r.markReadiness(context.Background())
@@ -1622,6 +1635,7 @@ func TestUnderTheSwitchTheMarkIsTheAgentsCount(t *testing.T) {
 // the YAML report store, which keploy test uses and which fails the read of
 // a set with none.
 func TestUnderTheSwitchANotJudgedSetSaysWhyOnce(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	stopWakes := autoWake(t)
 	defer stopWakes()
 	stallLimit(t, 2)
@@ -1734,6 +1748,7 @@ func (stuckDocker) PublishedContainerPort(ctx context.Context, _ uint16) (uint16
 // A native application listens on the port its first test dials: no look at
 // docker, however docker answers, before its listen there is its readiness.
 func TestUnderTheSwitchANativeAppsPortNeedsNoLookAtDocker(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 2)
 	a := &fakeAgent{answers: []models.AppReadiness{{Listens: []models.AppListen{{Port: 8080, Here: true, Live: true}}}}}
@@ -1782,6 +1797,7 @@ func TestUnderTheSwitchAWarmDockerSetReadyOnDockersAnswerPaysNoDelay(t *testing.
 // progress since; and a start with two restarts before the mark, none
 // since, has its CPU time counted, and goes on.
 func TestUnderTheSwitchASetsRestartsBeginAtItsMark(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 3)
 	was := readyStatusEvery
@@ -1828,6 +1844,7 @@ func TestUnderTheSwitchASetsRestartsBeginAtItsMark(t *testing.T) {
 // set, the loop gone round again since (more restarts, more CPU time), is
 // not judged at its first read: the same thing again is no progress.
 func TestUnderTheSwitchAKeptAliveRestartLoopsStallIsCarried(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 2)
 	a := &fakeAgent{answers: []models.AppReadiness{{Progress: models.ReadyProgress{Execs: 1, Restarts: 4}}}, moving: true}
@@ -1901,6 +1918,7 @@ func TestOnlyANeverReadySetsUnreadResultsGoUnsaid(t *testing.T) {
 // with its agent), a set's restarts begin at 0: three before the wait's
 // first read are three, said, and its CPU time no progress.
 func TestUnderTheSwitchWithNoMarkASetsRestartsBeginAtNone(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 3)
 	looped := models.AppReadiness{Progress: models.ReadyProgress{Restarts: 3}, LastRestart: "/usr/bin/app"}

@@ -244,22 +244,41 @@ func TestTheLastRestartIsItsNameUpToTheNUL(t *testing.T) {
 	}
 }
 
-// The readiness watch is started only for keploy test (MODE_TEST): during
-// record or off mode, no fork/exec tracepoints are attached and AppReadiness
-// reports unsupported.
-func TestTheReadinessWatchStaysOffOutsideTestMode(t *testing.T) {
+// Case 43: by default (matching v3.13.23 without KEPLOY_PROVEN), the readiness
+// watch stays off across all modes (including MODE_TEST): no fork/exec/bind
+// programs are attached, no FlagProvenReady is set, its maps load at their
+// smallest, and AppReadiness reports unsupported.
+func TestTheReadinessWatchStaysOff(t *testing.T) {
 	h := &Hooks{}
-	for _, mode := range []models.Mode{models.MODE_RECORD, models.MODE_OFF} {
+	for _, mode := range []models.Mode{models.MODE_TEST, models.MODE_RECORD, models.MODE_OFF} {
 		flags, err := h.startProvenReady("/nonexistent", false, mode)
 		if err != nil || flags != 0 {
-			t.Fatalf("startProvenReady(mode=%q) = %d, %v; want 0, nil (only keploy test reads it)", mode, flags, err)
+			t.Fatalf("startProvenReady(mode=%q) = %d, %v; want 0, nil", mode, flags, err)
 		}
-		if h.ready != nil {
-			t.Fatalf("startProvenReady(mode=%q) set h.ready != nil", mode)
+		if flags&structs.FlagProvenReady != 0 || h.ready != nil {
+			t.Fatalf("startProvenReady(mode=%q) started watch: flags=%#x ready=%v", mode, flags, h.ready)
 		}
 	}
 	if _, err := h.AppReadiness(0); !errors.Is(err, models.ErrReadinessUnsupported) {
 		t.Fatalf("AppReadiness with no watch started: %v, want models.ErrReadinessUnsupported", err)
+	}
+	spec, err := hookSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := uint32(os.Getpagesize())
+	for _, name := range []string{"ready_socks", "ready_mains", "ready_live", "ready_listen_events", "ready_seen", "ready_holders"} {
+		m := spec.Maps[name]
+		if m == nil {
+			t.Fatalf("the object has no %s", name)
+		}
+		want := uint32(1)
+		if name == "ready_listen_events" {
+			want = page
+		}
+		if m.MaxEntries != want {
+			t.Errorf("%s: MaxEntries = %d, want %d", name, m.MaxEntries, want)
+		}
 	}
 }
 

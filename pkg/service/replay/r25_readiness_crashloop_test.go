@@ -48,6 +48,7 @@ func TestR25_ReadinessCrashLoopFastFailsInsteadOfWaiting10Minutes(t *testing.T) 
 // readiness succeeds as soon as the reachable port listens instead of waiting
 // 10 minutes on the permanently unreachable loopback-only port.
 func TestR25_ReadinessFallsBackPastLoopbackOnlyDockerPort(t *testing.T) {
+	enableProvenReadinessForTest(t)
 	wake := manualWake(t)
 	stallLimit(t, 10)
 	tcs := []*models.TestCase{

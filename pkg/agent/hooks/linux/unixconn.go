@@ -494,11 +494,14 @@ func (h *Hooks) isMember(tgid uint32) bool {
 // loadUnixConnFn is loadUnixConn, swapped by tests.
 var loadUnixConnFn = loadUnixConn
 
-// The report is a detector: keploy does not support Unix sockets, and a test
-// it sees make such a call is said so, not judged. A kernel that can load it
-// neither way gets one WARN, and no report: keploy cannot see such calls
-// there, and judges every test as it would without one.
+// startUnixConn loads the AF_UNIX connect report only when
+// provenMonitorsEnabled is true. In production (Case 43, matching v3.13.23
+// without KEPLOY_PROVEN), nothing is loaded or attached and Unix socket calls
+// do not mark tests NOT JUDGED.
 func (h *Hooks) startUnixConn(ctx context.Context) {
+	if !provenMonitorsEnabled {
+		return
+	}
 	h.objectsMutex.RLock()
 	u, err := loadUnixConnFn(h.logger, &h.objects)
 	h.objectsMutex.RUnlock()

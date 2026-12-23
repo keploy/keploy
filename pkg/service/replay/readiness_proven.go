@@ -1324,16 +1324,16 @@ func composeMappings(cmd, containerName string) []portMapping {
 	return nil
 }
 
-// appReady waits for the set's application before its first test: with the
-// older recordings as keploy always has (waitForAppReady, for an application
-// keploy started; none for one it did not), and under it for the event
-// (provenReadiness): ready (true), the run stopped (false, ""), or why the
-// application never got ready (false, why), and then the set is not judged.
-// warm says the application is one kept alive from an earlier set
-// (--keep-app-alive past the first), whose listens are all its own and whose
-// stall, nothing moved since, is the same stall.
+// provenReadinessEnabled gates the kernel-readywatch readiness loop (Case 43).
+// Always false in production (no CLI flag or env var), so keploy test uses
+// v3.13.23's waitForAppReadyStatus without attaching readywatch BPF programs.
+var provenReadinessEnabled = false
+
+// appReady waits for the set's application before its first test: using
+// waitForAppReadyStatus (v3.13.23 behaviour, Case 43) for an application
+// keploy started, and returning ready immediately for one it did not.
 func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, testSetID string, started, warm bool) (bool, string) {
-	if strings.TrimSpace(r.config.Test.AppReadyProbeAddr) != "" || r.config.Test.DisableAppReadyProbe {
+	if !provenReadinessEnabled || strings.TrimSpace(r.config.Test.AppReadyProbeAddr) != "" || r.config.Test.DisableAppReadyProbe {
 		if !started {
 			return true, ""
 		}
@@ -1493,6 +1493,9 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 // unable to tell its application's listens from an earlier one's.
 func (r *Replayer) markReadiness(ctx context.Context) {
 	r.readySince, r.readySinceErr = nil, ""
+	if !provenReadinessEnabled {
+		return
+	}
 	var st models.AppReadiness
 	var err error
 	if m, ok := r.instrumentation.(readinessMarker); ok {
@@ -1513,15 +1516,20 @@ func (r *Replayer) markReadiness(ctx context.Context) {
 	}
 }
 
+// waitsForApp says whether a set waits for its application before its first
+// test: always for fresh starts and the first set, and skipped on post-first
+// sets of a kept-alive application (v3.13.23 behaviour, Case 43).
+func waitsForApp(serveTest, firstSet bool) bool {
+	return !serveTest || firstSet || provenReadinessEnabled
+}
+
 // waitForKeptOrFreshApp runs the readiness gate for testSetID across both the
-// compose and non-compose branches. Every set waits for its application before
-// its first test. When an earlier test set in the same kept-alive run hit the
-// readiness ceiling, later sets probe once whether the port now accepts
-// (running full appReady if so to honor Stage 2 HTTP/gRPC checks), and
-// otherwise return the stored not-ready reason immediately without re-paying
-// the full ceiling.
-func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*models.TestCase, testSetID string, _, warm bool) (bool, string) {
-	if warm {
+// compose and non-compose branches. When an earlier test set in the same
+// kept-alive run hit the readiness ceiling, later sets probe once whether the
+// port now accepts (running full appReady if so to honor Stage 2 HTTP/gRPC
+// checks), and otherwise return the stored not-ready reason immediately.
+func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*models.TestCase, testSetID string, serveTest, warm bool) (bool, string) {
+	if !waitsForApp(serveTest, r.isFirstTestSet) {
 		if why, addr := r.keptAppNeverReady(); why != "" {
 			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
 				r.readyHosts.Store(testSetID, []string{host})
@@ -1535,6 +1543,8 @@ func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*model
 			}
 			return false, why
 		}
+		r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
+		return true, ""
 	}
 	return r.appReady(ctx, testCases, testSetID, true, warm)
 }

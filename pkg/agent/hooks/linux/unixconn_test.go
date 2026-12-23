@@ -100,12 +100,38 @@ func TestUnixConnectJudge(t *testing.T) {
 	}
 }
 
+// Case 43: by default (matching v3.13.23 without KEPLOY_PROVEN), the AF_UNIX
+// report never loads, attaches, or warns, so Unix sockets do not mark tests
+// NOT JUDGED and no unixconn BTF/fexit memory is spent.
+func TestTheUnixReportStaysUnloaded(t *testing.T) {
+	was := loadUnixConnFn
+	called := false
+	loadUnixConnFn = func(*zap.Logger, *bpfObjects) (*unixConn, error) {
+		called = true
+		return nil, errors.New("should not be called")
+	}
+	t.Cleanup(func() { loadUnixConnFn = was })
+	h := &Hooks{logger: zap.NewNop()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.startUnixConn(ctx)
+	if called || h.unix != nil {
+		t.Fatalf("unixconn started unexpectedly: called=%v unix=%+v", called, h.unix)
+	}
+	if err := h.CaptureLossesErr(); err != nil {
+		t.Fatalf("CaptureLossesErr = %v, want nil", err)
+	}
+}
+
 // A kernel that loads the report neither way: keploy cannot see Unix-socket
 // calls there, and does not support them anyway, so it says so once and
 // judges every test as it would without the report: no unix_unseen, no
 // unknown count. (The fallback loading, and a detected call marking its
 // test, are the integration tests'.)
 func TestAUnixReportThatCannotLoadIsOneWarnAndJudgesAsBefore(t *testing.T) {
+	orig := provenMonitorsEnabled
+	provenMonitorsEnabled = true
+	t.Cleanup(func() { provenMonitorsEnabled = orig })
 	was := loadUnixConnFn
 	loadUnixConnFn = func(*zap.Logger, *bpfObjects) (*unixConn, error) {
 		return nil, errors.New("load the unixconn object: the verifier refused it")

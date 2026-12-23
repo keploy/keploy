@@ -104,10 +104,14 @@ type udpWatch struct {
 	drain *reportDrain
 }
 
-// StartProvenUDP starts the UDP watch only, and returns the agent-info flags
-// that turn the kernel's side on: the programs first, then the flag, so the
-// kernel never registers what no reader drains.
+// startProvenUDP starts the UDP watch only when provenMonitorsEnabled is true.
+// In production (Case 43, matching v3.13.23 without KEPLOY_PROVEN), nothing is
+// attached, no flag is returned, UDP:443 is never refused, and non-DNS UDP
+// replies are not counted as capture loss.
 func (h *Hooks) startProvenUDP(cg string) (uint32, error) {
+	if !provenMonitorsEnabled {
+		return 0, nil
+	}
 	w, err := startUDPWatch(&h.objects, cg)
 	if err != nil {
 		return 0, err

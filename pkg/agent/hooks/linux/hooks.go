@@ -71,13 +71,16 @@ type Hooks struct {
 	app     appConnState
 	appOnce sync.Once
 	appMu   sync.Mutex
-	// unix is the AF_UNIX connect report (unixconn.go), under unixMu.
+	// unix is the AF_UNIX connect report (unixconn.go), under unixMu; nil
+	// while proven monitors are off (Case 43).
 	unixMu sync.Mutex
 	unix   *unixConn
-	// Udp is Exact serving's UDP watch (udpwatch.go), under udpMu.
+	// udp is the UDP watch (udpwatch.go), under udpMu; nil while proven
+	// monitors are off (Case 43).
 	udpMu sync.Mutex
 	udp   *udpWatch
-	// Ready is Exact serving's readiness watch (readywatch.go), under readyMu.
+	// ready is the readiness watch (readywatch.go), under readyMu; nil while
+	// proven monitors are off (Case 43).
 	readyMu sync.Mutex
 	ready   *readyWatch
 	// clientPIDNS is the pid namespace the registered client said it runs
@@ -467,7 +470,43 @@ func hookSpec() (*ebpf.CollectionSpec, error) {
 			prog.AttachType = p.aType
 		}
 	}
+	shrinkUnswitchedMaps(spec)
 	return spec, nil
+}
+
+// provenMonitorsEnabled gates the three non-matching kernel monitors
+// (udpwatch, unixconn, readywatch) that v3.13.23 kept off without
+// KEPLOY_PROVEN (Case 43). Always false in production; no CLI flag or
+// environment variable enables it.
+var provenMonitorsEnabled = false
+
+// unswitchedMaps are the maps only the UDP and readiness watches use, which
+// the kernel allocates whole at load (an LRU hash, a ring buffer): while
+// provenMonitorsEnabled is false nothing uses them, so they are loaded at
+// their smallest (one entry, or one page for a ring buffer).
+var unswitchedMaps = []string{
+	"udp_peer_first", "udp_member_addrs", "udp_reply_events",
+	"ready_socks", "ready_mains", "ready_live",
+	"ready_listen_events", "ready_seen", "ready_holders",
+}
+
+// shrinkUnswitchedMaps loads unswitchedMaps at their smallest while
+// provenMonitorsEnabled is false: one entry, or one page for a ring buffer.
+func shrinkUnswitchedMaps(spec *ebpf.CollectionSpec) {
+	if provenMonitorsEnabled {
+		return
+	}
+	for _, name := range unswitchedMaps {
+		m, ok := spec.Maps[name]
+		if !ok {
+			continue
+		}
+		if m.Type == ebpf.RingBuf {
+			m.MaxEntries = uint32(os.Getpagesize())
+		} else {
+			m.MaxEntries = 1
+		}
+	}
 }
 
 func (h *Hooks) load(ctx context.Context, opts agent.HookCfg, setupOpts config.Agent) error {
