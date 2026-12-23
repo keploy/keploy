@@ -70,7 +70,7 @@ const (
 	softLimitLowerStep = 4 << 20  // 4 MiB
 	softLimitRaiseStep = 16 << 20 // 16 MiB
 	// softLimitSlack is what the derived GOMEMLIMIT leaves under the guard's
-	// ceiling (deriveSoftLimit): the softLimitLowerStep the installed limit
+	// pause point (deriveSoftLimit): the softLimitLowerStep the installed limit
 	// may lag the derivation by, and 12 MiB more of memory Go does not manage
 	// grown between two samples.
 	softLimitSlack = 16 << 20 // 16 MiB
@@ -169,11 +169,26 @@ type guard struct {
 	softLimitDerived bool
 	tooSmall         bool
 	// Where no limit is derived (deriveSoftLimit: memory.stat or the
-	// runtime's figures unreadable, or a budget too small to record), the
-	// budget's 90% is installed on the first such sample (goMemAligned) and
-	// again only when the ring buffer's size (lastOverhead) changes.
+	// runtime's figures unreadable, or a budget too small to record),
+	// goMemTarget (pauseThreshold - softLimitSlack, floored at 64 MiB) is
+	// installed on the first such sample (goMemAligned) and again only when
+	// the ring buffer's size (lastOverhead) changes.
 	goMemAligned bool
 	lastOverhead int64
+	// prevRefaultFile records the previous sample's cgroup v2
+	// workingset_refault_file count (when available) so the ceiling backstop
+	// can distinguish genuinely hot/thrashing executable or file pages from
+	// plain cold page cache (spill files, large ELF reads) that the kernel
+	// reclaims without OOM-killing.
+	prevRefaultFile    int64
+	hasPrevRefaultFile bool
+	// backstopPaused records that the current pause was entered solely due to
+	// the raw-workingSet ceiling backstop (refault_at_ceiling or
+	// raw_ceiling_no_refault_stat) so resume requires real hysteresis instead
+	// of flapping on a single flat-refault or 1-byte-below-ceiling tick.
+	backstopPaused bool
+	lastRefaultAt  time.Time
+
 	// One-time log latches, so a persistent misconfiguration is reported
 	// once, not on every sample.
 	goMemFlooredLogged, nonViableLogged, containerUnderFlagLogged bool
@@ -205,10 +220,12 @@ var goMemorySampleNames = [...]string{
 
 // cgroupSample is one reading of the container's cgroup.
 type cgroupSample struct {
-	workingSet int64 // memory.current less inactive_file, as kubectl top reports it
-	activeFile int64 // active_file: page cache, which the kernel reclaims before it OOM-kills
-	statOK     bool  // memory.stat was read: activeFile is known
-	limit      int64 // the cgroup's memory limit; 0: none (or unreadable)
+	workingSet  int64 // memory.current less inactive_file, as kubectl top reports it
+	activeFile  int64 // active_file: page cache, which the kernel reclaims before it OOM-kills
+	refaultFile int64 // workingset_refault_file (cgroup v2): rises when hot file pages are evicted and faulted back in
+	statOK      bool  // memory.stat was read: activeFile is known
+	refaultOK   bool  // workingset_refault_file was present in memory.stat
+	limit       int64 // the cgroup's memory limit; 0: none (or unreadable)
 }
 
 // readGoMemoryStats reads goMemory from runtime/metrics; any figure the
@@ -243,25 +260,31 @@ func (m goMemory) unmarked() int64 {
 
 // heldAndNext judges a working-set sample by what the Go runtime reports of
 // its heap:
-//   - held is the working set less what no collection has found live: the heap
-//     objects beyond what the last GC marked live (its garbage, and everything
-//     allocated since it) and the free heap. What is left is what the last GC
-//     found live plus all the memory a collection cannot free: Go's own
-//     non-heap memory, heap fragmentation, and memory Go does not manage. Every
-//     GC, the runtime's own or forced, brings it up to date.
+//   - held is the memory the kernel cannot reclaim (workingSet less its active
+//     page cache, activeFile) minus what no Go collection has found live: the
+//     heap objects beyond what the last GC marked live (its garbage, and
+//     everything allocated since it) and the free heap. What is left is what
+//     the last GC found live plus all non-reclaimable memory a collection
+//     cannot free: Go's own non-heap memory, heap fragmentation, and anonymous
+//     or kernel memory Go does not manage. Subtracting activeFile matches next
+//     and deriveSoftLimit so cold page cache from reading app ELF binaries
+//     during GoTLS pre-staging or spill files does not pause recording; hot
+//     file cache that actually thrashes is caught by the refault-gated ceiling
+//     backstop in sample().
 //   - next is the memory the kernel cannot reclaim (the working set less its
 //     active page cache, activeFile) by the time the runtime's next GC is due:
 //     the heap grows into its free memory first, then on to its goal.
 //
 // Before the first GC nothing has been found live, so every object counts as
-// held. Unreadable figures leave the working set alone, as the guard judged
-// it before (held = next = working set).
+// held. Unreadable figures leave the non-reclaimable working set alone
+// (held = next = max(workingSet - activeFile, 0)).
 func heldAndNext(workingSet, activeFile int64, m goMemory) (held, next int64) {
+	nonReclaimable := max(workingSet-activeFile, 0)
 	if !m.ok {
-		return workingSet, workingSet
+		return nonReclaimable, nonReclaimable
 	}
-	held = max(workingSet-m.unmarked()-m.free, 0)
-	next = max(workingSet-activeFile, 0) + max(m.goal-m.objects-m.free, 0)
+	held = max(nonReclaimable-m.unmarked()-m.free, 0)
+	next = nonReclaimable + max(m.goal-m.objects-m.free, 0)
 	return held, next
 }
 
@@ -269,17 +292,17 @@ func heldAndNext(workingSet, activeFile int64, m goMemory) (held, next int64) {
 // it comes from.
 type softLimit struct {
 	bytes   int64 // the limit to install
-	derived bool  // from the budget; false: goMemTarget, 90% of the budget
+	derived bool  // from the budget; false: goMemTarget (pauseThreshold - softLimitSlack)
 	hard    int64 // the budget: --memory-limit, or the container's limit where that is lower
 	nonGo   int64 // memory in the container the Go runtime does not manage, page cache aside
-	room    int64 // hard less nonGo less the margin: what Go may use
+	room    int64 // rawPause less nonGo less softLimitSlack: what Go may use before pausing
 	need    int64 // Go memory no collection can free now
 	// floorBytes is need plus minGoMemLimitBytes: the least soft limit, so
 	// that the GC has at least 64 MiB to allocate between its collections.
 	floorBytes int64
-	// short: the room is under floorBytes and under 90% of the budget: the
-	// memory Go does not manage, not the budget's 90%, leaves Go less than
-	// its floor, and the limit installed is over the room.
+	// short: the room is under floorBytes and under goMemTarget: the memory
+	// Go does not manage leaves Go less than its floor, and the limit
+	// installed is over the room.
 	short bool
 	// source and raise: where hard came from and what the lines advise
 	// raising (limitSource).
@@ -310,30 +333,20 @@ type softLimit struct {
 //     limits). It is the capture ring buffer, BPF maps, cgo and other
 //     processes' memory, socket buffers. Pages Go has mapped but not yet
 //     touched make it read low, by the little the runtime has mapped ahead.
-//   - The margin is the room the guard's ceiling leaves under the budget (a
-//     quarter of what the pause point leaves: 5% of the budget where the pause
-//     point is at 80%, 48 MiB on a 1 GiB sidecar with a 64 MiB ring buffer;
-//     32 MiB where the 128 MiB headroom floor binds) plus softLimitSlack (16
-//     MiB): 64 MiB on that sidecar. With Go at its soft limit, the memory the
-//     kernel cannot reclaim is then due 16 MiB, and the 3% of the heap goal
-//     the runtime keeps under its soft limit, under the ceiling, so the
-//     guard's ceiling rule (sample) does not fire on a heap the soft limit holds
-//     unless the memory Go does not manage has grown more than that since the
-//     last sample.
+//   - The room leaves softLimitSlack (16 MiB) below the raw pause threshold
+//     (pauseThreshold + overhead) after subtracting non-Go memory, so Go's
+//     own GC collects garbage BEFORE the working set crosses the pause point.
 //
-// The limit is never over 90% of the budget (goMemTarget, the limit where
-// none is derived): where that already leaves room under the budget, a higher
-// soft limit would only let the runtime keep more garbage, and take the
-// working set nearer the budget. Under that, it is never under the Go memory no
-// collection can free (need: the last GC's live heap and Go's own memory
-// outside the heap) plus minGoMemLimitBytes (floorBytes): a soft limit at
-// what Go holds makes the GC run back to back. The floor is over the room
-// only when Go's live memory is within 64 MiB of it: with the budget at
-// --memory-limit, that is past the pause point on every low-latency budget
-// and every proxy-mode one of 534 MiB or more, so recording pauses there.
-// Where the room is under the floor (short), the floor is installed, up to
-// 90% of the budget, and applySoftLimit reports the budget too small if
-// pausing recording does not bring Go's live memory back under it.
+// The limit is never over goMemTarget (pauseThreshold - softLimitSlack,
+// floored at minGoMemLimitBytes, the fallback when no limit is derived):
+// where that already leaves room under the pause threshold, a higher soft
+// limit would only let the runtime keep more garbage. Under that, it is never
+// under the Go memory no collection can free (need: the last GC's live heap
+// and Go's own memory outside the heap) plus minGoMemLimitBytes (floorBytes):
+// a soft limit at what Go holds makes the GC run back to back. Where the room
+// is under the floor (short), the floor is installed, up to goMemTarget, and
+// applySoftLimit reports the budget too small if pausing recording does not
+// bring Go's live memory back under it.
 //
 // With no memory.stat, unreadable runtime figures, or a budget too small to
 // record, it is goMemTarget.
@@ -345,8 +358,11 @@ func deriveSoftLimit(dec memoryDecision, cs cgroupSample, m goMemory) softLimit 
 	s.derived = true
 	s.hard, s.source, s.raise = dec.limit, dec.source, dec.raise
 	s.nonGo = max(cs.workingSet-cs.activeFile-m.mapped, 0)
-	margin := (dec.effLimit-dec.pauseThreshold)/4 + softLimitSlack
-	s.room = s.hard - s.nonGo - margin
+	// Keep non-Go memory + Go's soft limit softLimitSlack (16 MiB) below the
+	// raw pause point (pauseThreshold + overhead) so Go's own GC collects
+	// garbage BEFORE the guard pauses recording.
+	rawPause := dec.pauseThreshold + dec.overhead
+	s.room = rawPause - s.nonGo - softLimitSlack
 	s.need = max(m.mapped-m.free-m.unmarked(), 0)
 	s.floorBytes = s.need + minGoMemLimitBytes
 	s.bytes = min(max(s.room, s.floorBytes), dec.goMemTarget)
@@ -442,18 +458,12 @@ func MemoryLimitGeneration() uint64 {
 	return memoryLimitGen.Load()
 }
 
-// GoMemoryBudget returns the Go memory budget the guard holds the agent to:
-// 90% of its memory budget (--memory-limit, or the container's limit where
-// that is lower) left after the capture ring buffer, floored at 64 MiB: the
-// GOMEMLIMIT the guard sets where it cannot measure the memory Go does not
-// manage. It is 0 when no guard runs. Where it can, GOMEMLIMIT is fitted
-// lower, to the room the budget leaves Go once that memory is measured
-// (deriveSoftLimit). A reader that sizes a buffer as a
-// share of the agent's memory, such as the enterprise agent's capture
-// budget, sizes it from this, so that the share is what it was before
-// GOMEMLIMIT was fitted: on a 1 GiB sidecar with a 64 MiB ring buffer,
-// 864 MiB where GOMEMLIMIT is 708. A reader sized against the Go heap's own
-// limit (pkg/matcher/learn's set budget) keeps reading GOMEMLIMIT.
+// GoMemoryBudget returns the fallback Go memory budget the guard holds the
+// agent to: pauseThreshold minus softLimitSlack (16 MiB), floored at 64 MiB,
+// for the effective budget (--memory-limit, or the container's limit where
+// that is lower, less the capture ring buffer). It is 0 when no guard runs.
+// Where non-Go memory can be measured, GOMEMLIMIT is fitted lower to the room
+// left below the pause point (deriveSoftLimit).
 func GoMemoryBudget() int64 {
 	return goMemoryBudget.Load()
 }
@@ -511,6 +521,7 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 	}
 	if limitBytes == 0 || !isDocker {
 		goMemoryBudget.Store(0)
+		syncMock.SetStartupPressureBudgetForLimit(0)
 		return nil
 	}
 
@@ -519,17 +530,12 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 		return fmt.Errorf("failed to resolve container memory usage path: %w", err)
 	}
 
-	// Inform the Go runtime about the memory constraint so the GC becomes
-	// more aggressive well before the cgroup hard-limit is hit.  We use
-	// 90% of the container limit because the remaining 10% is needed for
-	// non-Go memory (kernel buffers, page cache, OS overhead).  Without
-	// this headroom the GC won't kick in until the cgroup is already at
-	// the OOM boundary, causing connection drops and I/O disruptions.
-	// Floored (see minGoMemLimitBytes) so a small limit can't drive the GC
-	// nearly continuous; run() realigns this once the overhead is known, and
-	// sets it from the budget less the memory Go does not manage, as
-	// measured (deriveSoftLimit).
-	goMemLimit := int64(float64(limitBytes) * 0.9)
+	// Inform the Go runtime about the memory constraint so the GC collects
+	// BEFORE the guard's pause threshold (80% of limit minus softLimitSlack),
+	// rather than above it. Floored at minGoMemLimitBytes so a small limit
+	// cannot drive continuous GC; sampleSoftLimit() and run() immediately
+	// refine this using measured non-Go memory and fixed overhead.
+	goMemLimit := thresholdBytes(limitBytes, pauseThresholdRatio) - softLimitSlack
 	if goMemLimit < minGoMemLimitBytes {
 		goMemLimit = minGoMemLimitBytes
 	}
@@ -563,6 +569,7 @@ func Start(ctx context.Context, logger *zap.Logger, isDocker bool, memoryLimitMB
 
 func (g *guard) run(ctx context.Context) {
 	defer goMemoryBudget.Store(0)
+	defer syncMock.SetStartupPressureBudgetForLimit(0)
 	defer g.resetPressure()
 	defer installMemoryLimitDirect(g.prevMemLimit)
 
@@ -636,7 +643,12 @@ func (g *guard) sample() (next time.Duration, more bool) {
 	// the previous working-set-vs-limit behaviour. The limit is the
 	// container's where that is under --memory-limit (budget).
 	dec := g.decide(cs)
+	if cs.refaultOK && !g.hasPrevRefaultFile {
+		g.prevRefaultFile = cs.refaultFile
+		g.hasPrevRefaultFile = true
+	}
 	goMemoryBudget.Store(dec.goMemTarget)
+	syncMock.SetStartupPressureBudgetForLimit(dec.effLimit)
 
 	// GOMEMLIMIT: the room the budget leaves Go once the memory Go does
 	// not manage is measured (deriveSoftLimit, applySoftLimit), so that the
@@ -720,11 +732,55 @@ func (g *guard) sample() (next time.Duration, more bool) {
 	// waits, the guard samples every bandCheckInterval.
 	held, nextGC := heldAndNext(currentBytes, cs.activeFile, m)
 	heldEff, nextEff := max(held-dec.overhead, 0), max(nextGC-dec.overhead, 0)
-	if heldEff >= dec.pauseThreshold || (dec.effCurrent >= dec.pauseThreshold && nextEff >= dec.ceiling) {
-		g.enterPressure(now, dec,
+
+	// Refault-gated raw-workingSet OOM backstop: subtracting activeFile from
+	// held prevents cold file cache (ELF reads, spill files) from pausing
+	// recording, while keeping real OOM protection if active_file holds hot
+	// pages (such as executable .text) that are actively thrashing. When
+	// workingset_refault_file is available (cgroup v2), fire the raw-ceiling
+	// backstop only when refaults rose since the previous sample; when the
+	// stat is unavailable (e.g. cgroup v1), keep the conservative raw ceiling
+	// check and record that in the pause log.
+	refaultRising := false
+	if cs.refaultOK {
+		if g.hasPrevRefaultFile && cs.refaultFile > g.prevRefaultFile {
+			refaultRising = true
+			g.lastRefaultAt = now
+		}
+		g.prevRefaultFile = cs.refaultFile
+		g.hasPrevRefaultFile = true
+	}
+	rawCeilingBackstop := false
+	backstopReason := ""
+	if dec.effCurrent >= dec.ceiling {
+		if cs.refaultOK {
+			if refaultRising {
+				rawCeilingBackstop = true
+				backstopReason = "refault_at_ceiling"
+			}
+		} else {
+			rawCeilingBackstop = true
+			backstopReason = "raw_ceiling_no_refault_stat"
+		}
+	}
+
+	normalPause := heldEff >= dec.pauseThreshold || (dec.effCurrent >= dec.pauseThreshold && nextEff >= dec.ceiling)
+	if normalPause || rawCeilingBackstop {
+		g.backstopPaused = g.backstopPaused || (rawCeilingBackstop && !normalPause)
+		why := []zap.Field{
 			zap.Int64("held_memory_bytes", heldEff),
 			zap.Int64("working_set_at_next_gc_bytes", nextEff),
-			zap.Int64("ceiling_bytes", dec.ceiling))
+			zap.Int64("ceiling_bytes", dec.ceiling),
+			zap.Int64("active_file_bytes", cs.activeFile),
+			zap.Int64("go_mem_limit_bytes", g.softLimit),
+		}
+		if backstopReason != "" {
+			why = append(why,
+				zap.String("backstop_reason", backstopReason),
+				zap.Int64("workingset_refault_file", cs.refaultFile),
+				zap.Bool("refault_stat_ok", cs.refaultOK))
+		}
+		g.enterPressure(now, dec, why...)
 		return defaultCheckInterval, true
 	}
 
@@ -736,24 +792,45 @@ func (g *guard) sample() (next time.Duration, more bool) {
 				zap.Int64("held_memory_bytes", heldEff),
 				zap.Int64("working_set_at_next_gc_bytes", nextEff),
 				zap.Int64("pause_threshold_bytes", dec.pauseThreshold),
-				zap.Int64("ceiling_bytes", dec.ceiling))
+				zap.Int64("ceiling_bytes", dec.ceiling),
+				zap.Int64("active_file_bytes", cs.activeFile),
+				zap.Int64("go_mem_limit_bytes", g.softLimit))
 			g.overLogged = true
 		}
 	} else {
 		g.overLogged = false
 	}
 
-	// Resume once held memory is back at the resume point, and the
-	// working set too unless the next GC is due under the ceiling.
-	if g.underPressure && heldEff <= dec.resumeThreshold &&
-		(dec.effCurrent <= dec.resumeThreshold || nextEff < dec.ceiling) {
+	// Resume once held memory is back at the resume point, with hysteresis for
+	// ceiling-backstop pauses so a single flat-refault tick or a 1-byte drop
+	// below dec.ceiling cannot flap pause/resume/FreeOSMemory:
+	//   - refault_at_ceiling (cs.refaultOK): require effCurrent <= resumeThreshold
+	//     OR at least reclaimCooldown of flat refaults with nextEff < ceiling.
+	//   - raw_ceiling_no_refault_stat (!cs.refaultOK): require effCurrent <= resumeThreshold.
+	//   - normal pause: require effCurrent <= resumeThreshold OR nextEff < ceiling.
+	canResume := false
+	if g.underPressure && heldEff <= dec.resumeThreshold {
+		if g.backstopPaused {
+			if cs.refaultOK {
+				canResume = dec.effCurrent <= dec.resumeThreshold ||
+					(!refaultRising && now.Sub(g.lastRefaultAt) >= reclaimCooldown && nextEff < dec.ceiling)
+			} else {
+				canResume = dec.effCurrent <= dec.resumeThreshold
+			}
+		} else {
+			canResume = dec.effCurrent <= dec.resumeThreshold || nextEff < dec.ceiling
+		}
+	}
+	if canResume {
 		g.resetPressure()
 		g.logger.Info("Cleared keploy-agent memory pressure after memory recovered",
 			zap.Int64("memory_usage_bytes", dec.effCurrent),
 			zap.Int64("held_memory_bytes", heldEff),
 			zap.Int64("resume_threshold_bytes", dec.resumeThreshold),
 			zap.Int64("fixed_overhead_bytes", dec.overhead),
-			zap.Int64("effective_limit_bytes", dec.effLimit))
+			zap.Int64("effective_limit_bytes", dec.effLimit),
+			zap.Int64("active_file_bytes", cs.activeFile),
+			zap.Int64("go_mem_limit_bytes", g.softLimit))
 	}
 
 	// Recording with the working set over the pause point, the sample that
@@ -803,7 +880,12 @@ func (g *guard) sampleSoftLimit() {
 		return
 	}
 	dec := g.decide(cs)
+	if cs.refaultOK && !g.hasPrevRefaultFile {
+		g.prevRefaultFile = cs.refaultFile
+		g.hasPrevRefaultFile = true
+	}
 	goMemoryBudget.Store(dec.goMemTarget)
+	syncMock.SetStartupPressureBudgetForLimit(dec.effLimit)
 	if sl := deriveSoftLimit(dec, cs, m); sl.derived {
 		g.applySoftLimit(sl, g.timeNow())
 	}
@@ -859,7 +941,7 @@ func (g *guard) limitSource(limit, containerLimit int64) (source, raise string) 
 }
 
 // applySoftLimit installs a GOMEMLIMIT derived from the budget
-// (deriveSoftLimit) over the one installed (Start's 90% of --memory-limit
+// (deriveSoftLimit) over the one installed (Start's below-pause fallback target
 // at first): lower once the derivation is softLimitLowerStep under it, higher
 // at once where Go's live memory with its floor is over it, and otherwise
 // higher only once the derivation has been softLimitRaiseStep over it
@@ -920,6 +1002,7 @@ func (g *guard) applySoftLimit(s softLimit, now time.Time) {
 
 func (g *guard) resetPressure() {
 	g.underPressure = false
+	g.backstopPaused = false
 	applyPausedState(false)
 }
 
@@ -1011,24 +1094,29 @@ func readMemoryCurrent(path string) (int64, error) {
 // readPageCache returns the cgroup's inactive_file and active_file from the
 // memory.stat beside memCurrentPath (both cgroup versions name them so);
 // ok is false when memory.stat cannot be read.
-func readPageCache(memCurrentPath string) (inactiveFile, activeFile int64, ok bool) {
+func readPageCache(memCurrentPath string) (inactiveFile, activeFile, refaultFile int64, ok, refaultOK bool) {
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(memCurrentPath), "memory.stat"))
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, 0, false, false
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		name, value, found := strings.Cut(line, " ")
-		if !found || (name != "inactive_file" && name != "active_file") {
+		if !found {
 			continue
 		}
-		n, _ := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if name == "inactive_file" {
-			inactiveFile = n
-		} else {
-			activeFile = n
+		switch name {
+		case "inactive_file":
+			inactiveFile, _ = strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		case "active_file":
+			activeFile, _ = strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		case "workingset_refault_file":
+			if v, pErr := strconv.ParseInt(strings.TrimSpace(value), 10, 64); pErr == nil {
+				refaultFile = v
+				refaultOK = true
+			}
 		}
 	}
-	return inactiveFile, activeFile, true
+	return inactiveFile, activeFile, refaultFile, true, refaultOK
 }
 
 // readCgroupSample reads the container's working set:
@@ -1040,17 +1128,23 @@ func readPageCache(memCurrentPath string) (inactiveFile, activeFile int64, ok bo
 // If memory.stat is unavailable the raw memory.current value is the working
 // set, so the guard still functions (conservatively), and statOK is false.
 //
-// It also reads the active page cache, and the memory limit from limitPath: a
-// byte count, "max" (cgroup v2: none), or a count at or over
-// unlimitedCgroupBytes (cgroup v1's "none") reads as no limit (0), as does an
-// unreadable file.
+// It also reads the active page cache, workingset_refault_file (cgroup v2),
+// and the memory limit from limitPath: a byte count, "max" (cgroup v2: none),
+// or a count at or over unlimitedCgroupBytes (cgroup v1's "none") reads as no
+// limit (0), as does an unreadable file.
 func readCgroupSample(memCurrentPath, limitPath string) (cgroupSample, error) {
 	currentBytes, err := readMemoryCurrent(memCurrentPath)
 	if err != nil {
 		return cgroupSample{}, err
 	}
-	inactiveFile, activeFile, statOK := readPageCache(memCurrentPath)
-	s := cgroupSample{workingSet: max(currentBytes-inactiveFile, 0), activeFile: activeFile, statOK: statOK}
+	inactiveFile, activeFile, refaultFile, statOK, refaultOK := readPageCache(memCurrentPath)
+	s := cgroupSample{
+		workingSet:  max(currentBytes-inactiveFile, 0),
+		activeFile:  activeFile,
+		refaultFile: refaultFile,
+		statOK:      statOK,
+		refaultOK:   refaultOK,
+	}
 	if data, err := os.ReadFile(limitPath); err == nil {
 		if n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64); err == nil && n > 0 && n < unlimitedCgroupBytes {
 			s.limit = n
@@ -1609,16 +1703,6 @@ func evaluateMemory(currentBytes, limitBytes, overhead int64) memoryDecision {
 	// the real usage, not a zero.
 	d := memoryDecision{limit: limitBytes, overhead: overhead, effLimit: effLimit, effCurrent: effCurrent}
 
-	// GOMEMLIMIT floored so a tiny budget can't drive near-continuous GC. effLimit
-	// may be negative here when overhead > limit; 0.9×negative is still below the
-	// floor, so it lands on the floor and is safe.
-	goTarget := int64(float64(effLimit) * 0.9)
-	if goTarget < minGoMemLimitBytes {
-		goTarget = minGoMemLimitBytes
-		d.goMemFloored = true
-	}
-	d.goMemTarget = goTarget
-
 	// Proxy mode (overhead == 0): there is no fixed floor to compensate for, so
 	// guard the raw working set against the plain ratios exactly as before — no
 	// absolute headroom, no non-viability. Those rules exist only to stop a large
@@ -1629,23 +1713,30 @@ func evaluateMemory(currentBytes, limitBytes, overhead int64) memoryDecision {
 		d.pauseThreshold = thresholdBytes(effLimit, pauseThresholdRatio)
 		d.resumeThreshold = thresholdBytes(effLimit, resumeThresholdRatio)
 		d.ceiling = ceilingBytes(effLimit, d.pauseThreshold)
-		return d
+	} else if effLimit < minViableEffLimitBytes {
+		// Low-latency: the ring buffer is a fixed floor. Require a usable budget above
+		// it — pause and resume must be separated by a real band — else hold paused
+		// and report the config as too small (also catches overhead >= limit =>
+		// effLimit <= 0).
+		d.viable = false
+	} else {
+		d.viable = true
+		pauseHeadroom := max(effLimit-thresholdBytes(effLimit, pauseThresholdRatio), int64(minPauseHeadroomBytes))
+		resumeHeadroom := max(effLimit-thresholdBytes(effLimit, resumeThresholdRatio), int64(minResumeHeadroomBytes))
+		d.pauseThreshold = effLimit - pauseHeadroom
+		d.resumeThreshold = effLimit - resumeHeadroom
+		d.ceiling = ceilingBytes(effLimit, d.pauseThreshold)
 	}
 
-	// Low-latency: the ring buffer is a fixed floor. Require a usable budget above
-	// it — pause and resume must be separated by a real band — else hold paused
-	// and report the config as too small (also catches overhead ≥ limit ⇒
-	// effLimit ≤ 0).
-	if effLimit < minViableEffLimitBytes {
-		d.viable = false
-		return d
+	// GOMEMLIMIT fallback target sits softLimitSlack (16 MiB) below pauseThreshold
+	// so Go collects BEFORE crossing the pause point, floored at minGoMemLimitBytes
+	// so a tiny or non-viable budget cannot drive near-continuous GC.
+	goTarget := d.pauseThreshold - softLimitSlack
+	if !d.viable || goTarget < minGoMemLimitBytes {
+		goTarget = minGoMemLimitBytes
+		d.goMemFloored = true
 	}
-	d.viable = true
-	pauseHeadroom := max(effLimit-thresholdBytes(effLimit, pauseThresholdRatio), int64(minPauseHeadroomBytes))
-	resumeHeadroom := max(effLimit-thresholdBytes(effLimit, resumeThresholdRatio), int64(minResumeHeadroomBytes))
-	d.pauseThreshold = effLimit - pauseHeadroom
-	d.resumeThreshold = effLimit - resumeHeadroom
-	d.ceiling = ceilingBytes(effLimit, d.pauseThreshold)
+	d.goMemTarget = goTarget
 	return d
 }
 

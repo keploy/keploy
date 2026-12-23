@@ -915,6 +915,15 @@ type SyncMockManager struct {
 	// recording is let go (ForgetDestination).
 	destTCs map[string]int
 
+	// startupPressureBytes counts estimated heap bytes of startup-window mocks
+	// preserved while memory pressure was active during the current recording
+	// session (reset in StartRecordSession and SetOutputChannel). Bounded by
+	// startupPressureCap (when > 0, test seam) or StartupPressureBudgetBytes().
+	// Guarded by mu for check+add in AddMock; atomic so SetOutputChannel can
+	// reset it on session switch without acquiring mu under outChanMu.
+	startupPressureBytes atomic.Int64
+	startupPressureCap   int64
+
 	// copies is, per copy key a kind's replay serves its mocks by
 	// (ServedByCopy), the earliest request of a mock of it the current
 	// recording's consumer took: a mock no test owns whose copy it holds is
@@ -972,6 +981,46 @@ type SyncMockManager struct {
 // pressureRange is one closed [start, end] span of a Spans.
 type pressureRange struct {
 	start, end time.Time
+}
+
+// MinStartupPressureBudgetBytes floors the memory budget kept for startup-window
+// mocks during memory pressure. The budget scales with the memory guard's
+// effective container limit as effLimit / startupPressureBudgetDivisor, never
+// below 16 MiB, so boot-time calls (such as auth logins or secret fetches)
+// survive transient startup pressure pauses while remaining strictly bounded.
+const (
+	MinStartupPressureBudgetBytes int64 = 16 << 20
+	startupPressureBudgetDivisor  int64 = 64
+)
+
+var startupPressureBudgetBytes atomic.Int64
+
+// StartupPressureBudgetForLimit returns the bounded startup-window pressure
+// budget for an effective container memory limit: effLimit/64, floored at
+// MinStartupPressureBudgetBytes (16 MiB).
+func StartupPressureBudgetForLimit(effLimitBytes int64) int64 {
+	b := effLimitBytes / startupPressureBudgetDivisor
+	if b < MinStartupPressureBudgetBytes {
+		return MinStartupPressureBudgetBytes
+	}
+	return b
+}
+
+// SetStartupPressureBudgetForLimit updates the process-wide startup-window
+// pressure budget from the memory guard's current effective limit.
+func SetStartupPressureBudgetForLimit(effLimitBytes int64) int64 {
+	b := StartupPressureBudgetForLimit(effLimitBytes)
+	startupPressureBudgetBytes.Store(b)
+	return b
+}
+
+// StartupPressureBudgetBytes returns the current bounded memory budget kept
+// for startup-window mocks arriving under memory pressure.
+func StartupPressureBudgetBytes() int64 {
+	if b := startupPressureBudgetBytes.Load(); b > 0 {
+		return b
+	}
+	return MinStartupPressureBudgetBytes
 }
 
 // ownedMock pairs a buffered mock with the name of the test case that owns it,
@@ -1198,6 +1247,7 @@ func (m *SyncMockManager) SetOutputChannel(out chan<- *models.Mock) {
 	// After the epoch: a drop of the last recording's that read it before
 	// has opened its span already, and one that reads it now opens none.
 	m.endSharedLoss()
+	m.startupPressureBytes.Store(0)
 	// The new session's holds are told of its own stop, not the last one's
 	// (HoldExchanges): a hold from before keeps the channel it took.
 	m.newHoldsSession()
@@ -4919,9 +4969,17 @@ const heldLetGo = "the agent was short of memory and let go of the mocks it held
 // dropOut says its drops, at Debug for the rest, and an unread answer's always
 // at Debug, taking no sample, as it costs no test case. Each names the mock and
 // why. Called with no lock held.
-func (m *SyncMockManager) reportPressureDrop(mock *models.Mock, why string) {
+func (m *SyncMockManager) reportPressureDrop(mock *models.Mock, why string) uint64 {
+	return m.reportPressureDropWithCount(mock, why, true)
+}
+
+// reportPressureDropWithCount records a memory-pressure drop. Callers that
+// also notify OnDrop for the same mock pass countUnhooked=false so
+// DropBreakdown().PressureDropsCountable never double-counts a drop already
+// accounted for by OnDrop (preserving DropBreakdownStats conservation).
+func (m *SyncMockManager) reportPressureDropWithCount(mock *models.Mock, why string, countUnhooked bool) uint64 {
 	m.pressureDropped.Add(1)
-	if mock != nil && !mock.IsUndelivered() {
+	if countUnhooked && mock != nil && !mock.IsUndelivered() {
 		m.pressureDroppedCountable.Add(1)
 	}
 	m.nameDrop(mock, why)
@@ -4937,9 +4995,10 @@ func (m *SyncMockManager) reportPressureDrop(mock *models.Mock, why string) {
 	// agent is short of memory, and most of it is not logged.
 	ce := m.dropLogger().Check(level, "syncMock: memory pressure dropped a mock: the recording does not hold it")
 	if ce == nil {
-		return
+		return n
 	}
 	ce.Write(dropFields(mock, n, why)...)
+	return n
 }
 
 // dropNamesMax bounds the mocks a recording's summary names: it is one log
@@ -5092,36 +5151,59 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		dest, known = m.mockDest(mock)
 	}
 	m.mu.Lock()
+	// Tag startup-window traffic BEFORE evaluating memory pressure.
+	// Startup-window mocks (app boot logins, secret fetches, initial DB/config
+	// calls captured before StartupMockTestCaseWindow kept test cases) are
+	// required by every subsequent test case at replay — SetMemoryPressure
+	// already preserves buffered IsStartup mocks for this exact reason.
+	// Dropping incoming startup mocks silently under a brief startup pause
+	// produces a recording that looks healthy and CrashLoops at replay.
+	//
+	// Instead, keep incoming startup mocks under pressure up to a bounded
+	// budget (effLimit/64, floor 16 MiB). If that budget is exceeded, drop
+	// loudly: report the drop, open the leave-out span (sharedLoss via
+	// leaveOutAfter for boot/pre-TC1 mocks, per-test window via leaveOutOver
+	// for post-TC1 startup-window mocks), and notify OnDrop so CLI and Console
+	// explicitly mark the recording incomplete.
+	isStartup := mock != nil && (mock.TestModeInfo.IsStartup || m.startupLocked(dest, known))
+	if isStartup {
+		mock.TestModeInfo.IsStartup = true
+	}
 	if m.lostToPressureLocked(mock) {
-		m.mu.Unlock()
-		m.reportPressureDrop(mock, string(MockDroppedUnderPressure))
-		return MockDroppedUnderPressure
+		if isStartup {
+			sz := mockSize(mock)
+			budget := m.startupPressureCap
+			if budget <= 0 {
+				budget = StartupPressureBudgetBytes()
+			}
+			used := m.startupPressureBytes.Load()
+			if used < budget && sz <= budget-used {
+				m.startupPressureBytes.Add(sz)
+			} else {
+				epoch := m.revokeEpoch.Load()
+				onDropFn := m.onDrop.Load()
+				m.mu.Unlock()
+				// DropBreakdownStats tracks only unhooked drops: if OnDrop will
+				// be invoked for this mock, skip pressureDroppedCountable so
+				// ingress conservation (emitted + pruned + onDrop +
+				// TotalIngressUncountedDrops + inBuffer == processed) never
+				// double-counts the same mock.
+				n := m.reportPressureDropWithCount(mock, string(MockDroppedUnderPressure), onDropFn == nil)
+				left := m.leaveOutAfter(mock, "", epoch, string(MockDroppedUnderPressure))
+				m.sayLeftOutAfter(mock, string(MockDroppedUnderPressure), n, left)
+				if onDropFn != nil && !mock.IsUndelivered() {
+					(*onDropFn)(mock)
+				}
+				return MockDroppedUnderPressure
+			}
+		} else {
+			m.mu.Unlock()
+			m.reportPressureDrop(mock, string(MockDroppedUnderPressure))
+			return MockDroppedUnderPressure
+		}
 	}
 	// Mock is being kept — count it as successfully added.
 	m.totalAdded.Add(1)
-
-	// Tag startup-window traffic. A mock is "startup" when it is captured
-	// either (a) before the first inbound request — classic app-bootstrap
-	// traffic (e.g. an AWS Secret Manager fetch at boot) that ran before any
-	// test window exists — or (b) while we are still inside the startup window,
-	// i.e. fewer than models.StartupMockTestCaseWindow unique test cases have
-	// been recorded. Case (b) widens the old "before firstReqSeen" rule so the
-	// boot-through-Nth-test mock corpus is preserved wholesale: the IsStartup
-	// tag is the single signal every reaper below keys off (dedup DeleteMocks-
-	// StrictlyBefore, the ResolveRange keep=false / out-of-window / stale-cutoff
-	// rescues, FlushOwnedWindows, and the memory-pressure wipe), so tagging here
-	// makes static-dedup pruning a no-op until the (N+1)-th test case. (firstReqSeen
-	// is subsumed by the count test — count is 0 before the first request — but
-	// is kept explicit so the boot case still holds if the window is ever 0.)
-	//
-	// A manager whose mocks go to several recordings (SetDestinationOf) reads
-	// the count of the recording the mock goes to (startupLocked): one whose
-	// recording it cannot tell, or whose recording's requests it does not
-	// resolve itself, stays tagged. Whether one is served to any test is then
-	// the first test case of its own recording's to say (servedToAnyTest).
-	if mock != nil && m.startupLocked(dest, known) {
-		mock.TestModeInfo.IsStartup = true
-	}
 	m.stampOutsideRequestsLocked(mock)
 
 	// Decide forward vs buffer vs drop under a single snapshot of
@@ -6715,6 +6797,7 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.firstReqSeen = false
 	m.resolvedTestCount = 0
 	m.destTCs = nil
+	m.startupPressureBytes.Store(0)
 	m.readThrough.reset()
 	m.discarded.reset()
 	m.recordingFrom.Store(time.Now().UnixNano())
@@ -6724,6 +6807,17 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.resetRecordingStop()
 	// A recording that ended (EndRecording) is over: this one captures.
 	m.ResumeRecording()
+}
+
+// SetStartupPressureBudgetForTest overrides the per-manager startup-window
+// pressure byte budget in tests (0 restores StartupPressureBudgetBytes()).
+func (m *SyncMockManager) SetStartupPressureBudgetForTest(bytes int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.startupPressureCap = bytes
+	m.mu.Unlock()
 }
 
 // RecordingFrom is when the current recording started (StartRecordSession):
