@@ -151,19 +151,30 @@ func (ix *strictOwned) at(s strictSieve) []int {
 	return ix.join(ix.byKey[s.method+" "+s.masked], ix.byURL[s.method])
 }
 
-// atBody is at for a call whose body has the print body where printed
-// (livePrint): of its method and masked path, only the recordings of that
-// print and those whose body does not compare plainly (plainPrint), of the
-// view's list owned, which the index is of.
-func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
+// atBody is at for a call whose body has the print returned lazily by
+// livePrintFn (livePrint): of its method and masked path, when the bucket has
+// more than one recording, only the recordings of that print, masked-print
+// matches (strictMaskedPrint), and those whose body does not compare plainly,
+// of the view's list owned, which the index is of. Single-recording buckets
+// skip printing so a large exact-byte match avoids scanning the body twice.
+func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, liveBody []byte, livePrintFn func() (uint64, bool)) ([]int, error) {
 	key := s.method + " " + s.masked
 	exact := ix.byKey[key]
-	if printed && len(exact) > 0 {
-		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(owned[p]) })
-		if err != nil {
-			return nil, err
+	if len(exact) > 1 {
+		if body, printed := livePrintFn(); printed {
+			b, err := ix.bodies.fileMasked(ctx, key, exact,
+				func(p int) (uint64, bool) { return plainPrint(owned[p]) },
+				func(p int, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+					return strictMaskedPrint(owned[p], cache)
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			exact = b.ofMasked(body, func(mask *bodyNoiseMask) (uint64, bool) {
+				return streamBodyPrintMasked(liveBody, mask)
+			})
 		}
-		exact = b.of(body)
 	}
 	return ix.join(exact, ix.byURL[s.method]), nil
 }
@@ -239,33 +250,41 @@ func buildLearnOwned(owned []*models.Mock, n learnNoise) *learnOwned {
 	return ix
 }
 
-// filePath lazily files byPath[key] by learnPlainPrint, sharing the filed
-// bodyBucket between replay's ranksBody and record's full-round fast path.
+// filePath lazily files byPath[key] by learnPlainPrint and learnMaskedPrint,
+// sharing the filed bodyBucket between replay's ranksBody and record's
+// full-round fast path.
 func (ix *learnOwned) filePath(ctx context.Context, key string, exact []int, owned []*models.Mock) (*bodyBucket, error) {
 	ln := learnNoise{url: ix.url}
-	return ix.bodies.file(ctx, key, exact, func(r int) (uint64, bool) {
-		m := owned[ix.pos[r]]
-		return learnPlainPrint(m, recordedParts(m), ln)
-	})
+	return ix.bodies.fileMasked(ctx, key, exact,
+		func(r int) (uint64, bool) {
+			m := owned[ix.pos[r]]
+			return learnPlainPrint(m, recordedParts(m), ln)
+		},
+		func(r int, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+			m := owned[ix.pos[r]]
+			return learnMaskedPrint(m, recordedParts(m), ln, cache)
+		},
+	)
 }
 
 // ranksBody are the entries a call of method whose masked path is masked may
 // be, in recorded order: those of its method and masked path, and those of
 // its method and segment count a segment of whose path may be excused
-// (learnIndex.positions' rule). Where the call's request has the print body
-// (printed: learnLivePrint), of those of its method and masked path only the
-// recordings of that print and those whose request the learn step does not
-// compare plainly (learnPlainPrint), of the view's list owned, which the
-// index is of.
-func (ix *learnOwned) ranksBody(ctx context.Context, method, masked string, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
+// (learnIndex.positions' rule). Where the bucket has more than one recording
+// and livePrintFn returns a print (learnLivePrint), only the recordings of
+// that print, matching masked groups (liveMaskedFn), and those whose request
+// the learn step does not compare plainly, of the view's list owned.
+func (ix *learnOwned) ranksBody(ctx context.Context, method, masked string, owned []*models.Mock, livePrintFn func() (uint64, bool), liveMaskedFn func(*bodyNoiseMask) (uint64, bool)) ([]int, error) {
 	key := method + " " + masked
 	exact := ix.byPath[key]
-	if printed && len(exact) > 1 {
-		b, err := ix.filePath(ctx, key, exact, owned)
-		if err != nil {
-			return nil, err
+	if len(exact) > 1 {
+		if body, printed := livePrintFn(); printed {
+			b, err := ix.filePath(ctx, key, exact, owned)
+			if err != nil {
+				return nil, err
+			}
+			exact = b.ofMasked(body, liveMaskedFn)
 		}
-		exact = b.of(body)
 	}
 	return joinWild(exact, ix.wild[method+" "+strconv.Itoa(segmentCount(masked))]), nil
 }

@@ -76,6 +76,128 @@ type learnIndexes struct {
 	shared genIndexes[*learnIndex]
 	// owned is the index of the open test's own recordings beside shared.
 	owned ownedIndexes[*learnOwned]
+	// skip caches whether the current exact test view holds any recording
+	// with learned noise (ReqBodyNoise) or obfuscation noise (Mock.Noise),
+	// so replay's learnedMatchOf skips building learn indexes and shapes
+	// when no recording can possibly be served by it.
+	skip learnedSkipCache
+}
+
+type learnedSharedSkipKey struct {
+	store  integrations.MockMemDb
+	shared integrations.SharedGen
+}
+
+type learnedOwnedSkipKey struct {
+	store integrations.MockMemDb
+	view  uint64
+}
+
+type learnedSkipCache struct {
+	mu               sync.Mutex
+	sharedKey        learnedSharedSkipKey
+	hasShared        bool
+	sharedHasLearned bool
+	sharedHasNoise   bool
+	ownedKey         learnedOwnedSkipKey
+	hasOwned         bool
+	ownedHasLearned  bool
+	ownedHasNoise    bool
+}
+
+func (c *learnedSkipCache) release(store integrations.MockMemDb) {
+	c.mu.Lock()
+	if c.hasShared && c.sharedKey.store == store {
+		c.hasShared = false
+		c.sharedKey = learnedSharedSkipKey{}
+	}
+	if c.hasOwned && c.ownedKey.store == store {
+		c.hasOwned = false
+		c.ownedKey = learnedOwnedSkipKey{}
+	}
+	c.mu.Unlock()
+}
+
+// mayHaveLearnedMatch reports whether db may hold any HTTP recording that
+// learnedMatchOf could act on (carries Spec.ReqBodyNoise, or carries
+// Mock.Noise while a URL redaction callback is active). For SharedReads
+// stores the shared part is cached per (base, SharedGen) across test opens
+// and the owned part is cached per (base, view), so replay skips
+// learnedMatchOf in O(1) without re-reading SharedMocks on each test open.
+func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
+	if base == nil || reflect.ValueOf(base).Kind() != reflect.Pointer || !integrations.ExactServing(db) {
+		return true
+	}
+	sr, ok := db.(integrations.SharedReads)
+	if !ok {
+		return true
+	}
+	sg, ok := sr.SharedGeneration(models.HTTP)
+	if !ok {
+		return true
+	}
+	view, owned, ok := sr.OwnedRecordings()
+	if !ok {
+		return true
+	}
+	sKey := learnedSharedSkipKey{store: base, shared: sg}
+	oKey := learnedOwnedSkipKey{store: base, view: view}
+	c := &h.learnIx.skip
+	c.mu.Lock()
+	sharedHit := c.hasShared && c.sharedKey == sKey
+	sLearned, sNoise := c.sharedHasLearned, c.sharedHasNoise
+	ownedHit := c.hasOwned && c.ownedKey == oKey
+	oLearned, oNoise := c.ownedHasLearned, c.ownedHasNoise
+	c.mu.Unlock()
+
+	scan := func(ms []*models.Mock) (hasLearned, hasNoise bool) {
+		for _, m := range ms {
+			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) || isOpenAtStop(m) || isExpectContinueRefused(m) {
+				continue
+			}
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				hasLearned = true
+			}
+			if len(m.Noise) > 0 {
+				hasNoise = true
+			}
+			if hasLearned && hasNoise {
+				return true, true
+			}
+		}
+		return hasLearned, hasNoise
+	}
+
+	if !ownedHit {
+		integrations.WhenRestaged(base, c, func() { c.release(base) })
+		oLearned, oNoise = scan(owned)
+		c.mu.Lock()
+		c.ownedKey, c.hasOwned, c.ownedHasLearned, c.ownedHasNoise = oKey, true, oLearned, oNoise
+		c.mu.Unlock()
+	}
+	if !sharedHit {
+		integrations.WhenRestaged(base, c, func() { c.release(base) })
+		sharedPT, sharedS, ok := sr.SharedMocks()
+		if !ok {
+			return true
+		}
+		if again, ok := sr.SharedGeneration(models.HTTP); !ok || again != sg {
+			return true
+		}
+		ptL, ptN := scan(sharedPT)
+		sL, sN := false, false
+		if !ptL || !ptN {
+			sL, sN = scan(sharedS)
+		}
+		sLearned, sNoise = ptL || sL, ptN || sN
+		c.mu.Lock()
+		c.sharedKey, c.hasShared, c.sharedHasLearned, c.sharedHasNoise = sKey, true, sLearned, sNoise
+		c.mu.Unlock()
+		if again, ok := sr.SharedGeneration(models.HTTP); !ok || again != sg {
+			c.release(base)
+		}
+	}
+	return (oLearned || sLearned) || (hasURLRedaction() && (oNoise || sNoise))
 }
 
 // genIndexes keeps the last index of a store's reads an HTTP parser built at
@@ -250,15 +372,16 @@ type learnLook struct {
 }
 
 // of is the learn step's indexed read of what db reads now, for base, for a
-// call of method whose masked path is masked and whose body has the print
-// body where printed (learnLivePrint), or false where the call reads the
-// store instead; err is ctx's, where it ends while the test's own recordings
-// are filed by their bodies. While a test is open it is the index of the shared part
-// of its reads (genIndexes.sharedOf, built from SharedMocks) beside the
-// test's unanswered recordings the call may be, read now through the index
-// of the test's own (ownedIndexes); otherwise the index of db's staging
-// generation (genIndexes.of), built from read, the store's read.
+// call of method whose masked path is masked and whose body print is computed
+// lazily by livePrintFn (learnLivePrint) and liveMaskedFn
+// (learnMaskedLivePrint), or false where the call reads the store instead; err
+// is ctx's, where it ends while the test's own recordings are filed by their
+// bodies.
 func (x *learnIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n learnNoise, method, masked string, body uint64, printed bool, read func() (perTest, session []*models.Mock, err error)) (learnLook, bool, error) {
+	return x.ofLazy(ctx, base, db, n, method, masked, func() (uint64, bool) { return body, printed }, nil, read)
+}
+
+func (x *learnIndexes) ofLazy(ctx context.Context, base, db integrations.MockMemDb, n learnNoise, method, masked string, livePrintFn func() (uint64, bool), liveMaskedFn func(*bodyNoiseMask) (uint64, bool), read func() (perTest, session []*models.Mock, err error)) (learnLook, bool, error) {
 	url := urlNoiseKey(n.url)
 	if sr, ok := db.(integrations.SharedReads); ok {
 		var perTest, session []*models.Mock
@@ -276,7 +399,7 @@ func (x *learnIndexes) of(ctx context.Context, base, db integrations.MockMemDb, 
 			if !ok {
 				return learnLook{}, false, nil
 			}
-			ranks, err := own.ranksBody(ctx, method, masked, owned, body, printed)
+			ranks, err := own.ranksBody(ctx, method, masked, owned, livePrintFn, liveMaskedFn)
 			if err != nil {
 				return learnLook{}, false, err
 			}
@@ -373,31 +496,41 @@ func learnsWide(m *models.Mock) bool {
 	return learnsURL(m) || len(m.Noise) > 0
 }
 
-// filePath lazily files byPath[key] by learnPlainPrint, sharing the filed
-// bodyBucket between replay's positions and record's full-round fast path.
+// filePath lazily files byPath[key] by learnPlainPrint and learnMaskedPrint,
+// sharing the filed bodyBucket between replay's positions and record's
+// full-round fast path.
 func (ix *learnIndex) filePath(ctx context.Context, key string, exact []int) (*bodyBucket, error) {
 	ln := learnNoise{url: ix.urlPats}
-	return ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) {
-		m := ix.entries[p].m
-		return learnPlainPrint(m, recordedParts(m), ln)
-	})
+	return ix.bodies.fileMasked(ctx, key, exact,
+		func(p int) (uint64, bool) {
+			m := ix.entries[p].m
+			return learnPlainPrint(m, recordedParts(m), ln)
+		},
+		func(p int, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+			m := ix.entries[p].m
+			return learnMaskedPrint(m, recordedParts(m), ln, cache)
+		},
+	)
 }
 
 // positions are the entries a call of method whose masked path is masked may
 // be, in the scope's order: those filed under its path and those whose path
 // may be excused at a segment, of its segment count. Of those filed under its
-// path, where the call's request has the print body (printed: learnLivePrint),
-// only the recordings of that print and those whose request the learn step
-// does not compare plainly (learnPlainPrint): exactGroup never takes another.
-func (ix *learnIndex) positions(ctx context.Context, method, masked string, body uint64, printed bool) ([]int, error) {
+// path, where the bucket has more than one recording and livePrintFn returns a
+// print (learnLivePrint), only the recordings of that print, matching masked
+// groups (liveMaskedFn), and those whose request the learn step does not
+// compare plainly: exactGroup never takes another.
+func (ix *learnIndex) positions(ctx context.Context, method, masked string, livePrintFn func() (uint64, bool), liveMaskedFn func(*bodyNoiseMask) (uint64, bool)) ([]int, error) {
 	key := method + " " + masked
 	exact := ix.byPath[key]
-	if printed && len(exact) > 1 {
-		b, err := ix.filePath(ctx, key, exact)
-		if err != nil {
-			return nil, err
+	if len(exact) > 1 {
+		if body, printed := livePrintFn(); printed {
+			b, err := ix.filePath(ctx, key, exact)
+			if err != nil {
+				return nil, err
+			}
+			exact = b.ofMasked(body, liveMaskedFn)
 		}
-		exact = b.of(body)
 	}
 	return joinWild(exact, ix.wild[method+" "+strconv.Itoa(segmentCount(masked))]), nil
 }
@@ -421,8 +554,8 @@ func joinWild(exact, wild []int) []int {
 // merged in recorded order, the test's first where two are of one instant
 // and name. The shared part holds none of the test's own recordings
 // (integrations.SharedReads).
-func (l learnLook) entries(ctx context.Context, method, masked string, body uint64, printed bool, spent func(string) bool) ([]learnEntry, error) {
-	ps, err := l.ix.positions(ctx, method, masked, body, printed)
+func (l learnLook) entries(ctx context.Context, method, masked string, livePrintFn func() (uint64, bool), liveMaskedFn func(*bodyNoiseMask) (uint64, bool), spent func(string) bool) ([]learnEntry, error) {
+	ps, err := l.ix.positions(ctx, method, masked, livePrintFn, liveMaskedFn)
 	if err != nil {
 		return nil, err
 	}
@@ -551,14 +684,45 @@ func (h *HTTP) learnedGroupOf(ctx context.Context, base, db integrations.MockMem
 }
 
 func (h *HTTP) learnedGroupOfLazy(ctx context.Context, base, db integrations.MockMemDb, tracker *learn.Tracker, live httpParts, liveShapeFn func() learn.Shape, n learnNoise, reread bool) ([]*models.Mock, func(*models.Mock) bool, error) {
+	return h.learnedGroupCore(ctx, base, db, tracker, live, liveShapeFn, n, reread, false)
+}
+
+// learnedGroupForReplay is learnedGroupOfLazy for replay's learnedMatchOf:
+// avoids building full JSON DOM shapes (learn.DecodeJSON / learn.JSONLeaves /
+// reorderedArrays / prune) when recorded and live bodies are byte-identical
+// (comparing head-only shapes) or when a single-entry plain/masked streaming
+// print already proves the bodies cannot match.
+func (h *HTTP) learnedGroupForReplay(ctx context.Context, base, db integrations.MockMemDb, tracker *learn.Tracker, live httpParts, liveShapeFn func() learn.Shape, n learnNoise, reread bool) ([]*models.Mock, func(*models.Mock) bool, error) {
+	return h.learnedGroupCore(ctx, base, db, tracker, live, liveShapeFn, n, reread, true)
+}
+
+func (h *HTTP) learnedGroupCore(ctx context.Context, base, db integrations.MockMemDb, tracker *learn.Tracker, live httpParts, liveShapeFn func() learn.Shape, n learnNoise, reread, rawFast bool) ([]*models.Mock, func(*models.Mock) bool, error) {
 	read := func() (scopeReads, error) { return h.learnReads(db, tracker) }
 	var look learnLook
 	indexed := false
 	sieve := n.learnSieveOf(live)
-	body, printed := n.learnLivePrint(live)
+	declaresSources := integrations.DeclaresSources(db)
+	var (
+		printComputed bool
+		printSum      uint64
+		printOK       bool
+	)
+	livePrintFn := func() (uint64, bool) {
+		if !printComputed {
+			printSum, printOK = n.learnLivePrint(live)
+			printComputed = true
+		}
+		return printSum, printOK
+	}
+	var liveMaskedFn func(*bodyNoiseMask) (uint64, bool)
+	if !declaresSources {
+		liveMaskedFn = func(mask *bodyNoiseMask) (uint64, bool) {
+			return n.learnMaskedLivePrint(live, mask)
+		}
+	}
 	if !reread {
 		var err error
-		look, indexed, err = h.learnIx.of(ctx, base, db, n, live.method, sieve.masked, body, printed, func() ([]*models.Mock, []*models.Mock, error) {
+		look, indexed, err = h.learnIx.ofLazy(ctx, base, db, n, live.method, sieve.masked, livePrintFn, liveMaskedFn, func() ([]*models.Mock, []*models.Mock, error) {
 			r, err := read()
 			return r.perTest, r.session, err
 		})
@@ -570,7 +734,7 @@ func (h *HTTP) learnedGroupOfLazy(ctx context.Context, base, db integrations.Moc
 	gen := look.gen
 	if indexed {
 		var err error
-		if entries, err = look.entries(ctx, live.method, sieve.masked, body, printed, mockSpentOf(db)); err != nil {
+		if entries, err = look.entries(ctx, live.method, sieve.masked, livePrintFn, liveMaskedFn, mockSpentOf(db)); err != nil {
 			return nil, nil, err
 		}
 	} else {
@@ -578,6 +742,7 @@ func (h *HTTP) learnedGroupOfLazy(ctx context.Context, base, db integrations.Moc
 		// reads the recordings it may be through the store's key indexes,
 		// which read the store as it is now, as its read does.
 		gen, _ = integrations.StagingGenerationOf(db, models.HTTP)
+		body, printed := livePrintFn()
 		entries, indexed = keyedLearnEntries(db, n, live.method, sieve.masked, body, printed)
 	}
 	if !indexed {
@@ -588,6 +753,12 @@ func (h *HTTP) learnedGroupOfLazy(ctx context.Context, base, db integrations.Moc
 		if len(r.perTest) == 0 && len(r.session) == 0 {
 			return nil, nil, nil
 		}
+		if rawFast && !r.verify {
+			entries = entriesFromScopeReads(r, n)
+			r.sieve = sieve
+			group, owner, err := exactGroupFromEntriesFast(ctx, r, entries, live, liveShapeFn, n, livePrintFn, liveMaskedFn, declaresSources)
+			return group, owner, err
+		}
 		group, owner := r.learnedGroup(live, liveShapeFn(), n, n.learnSieveOf(live))
 		return group, owner, nil
 	}
@@ -595,15 +766,28 @@ func (h *HTTP) learnedGroupOfLazy(ctx context.Context, base, db integrations.Moc
 	if !verify && len(entries) == 0 {
 		return nil, nil, nil
 	}
-	liveShape := liveShapeFn()
 	r := h.learnRules(db, tracker)
 	if verify {
 		r = r.answersOnce()
 	}
 	r.sieve = sieve
-	sc := scopeOfEntries(r, entries, live, liveShape, n)
-	group, owner := exactGroup(liveShape, sc, false), sc.owner()
+	var (
+		group []*models.Mock
+		owner func(*models.Mock) bool
+	)
+	if rawFast {
+		var err error
+		group, owner, err = exactGroupFromEntriesFast(ctx, r, entries, live, liveShapeFn, n, livePrintFn, liveMaskedFn, declaresSources)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		liveShape := liveShapeFn()
+		sc := scopeOfEntries(r, entries, live, liveShape, n)
+		group, owner = exactGroup(liveShape, sc, false), sc.owner()
+	}
 	if verify {
+		liveShape := liveShapeFn()
 		full, err := read()
 		if err != nil {
 			return nil, nil, err
@@ -631,5 +815,133 @@ func (h *HTTP) learnedGroupOfLazy(ctx context.Context, base, db integrations.Moc
 			}
 		}
 	}
+	return group, owner, nil
+}
+
+// entriesFromScopeReads flattens r.perTest and r.session into learnEntry
+// order matching buildLearnIndex / scopeReads.scope.
+func entriesFromScopeReads(r scopeReads, n learnNoise) []learnEntry {
+	var out []learnEntry
+	add := func(mocks []*models.Mock, perTest bool) {
+		for _, m := range inRecordedOrder(filterHTTPPrimary(mocks)) {
+			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
+				continue
+			}
+			rp := recordedParts(m)
+			out = append(out, learnEntry{m: m, perTest: perTest, masked: n.maskedPath(rp.path)})
+		}
+	}
+	add(r.perTest, true)
+	add(r.session, false)
+	return out
+}
+
+// exactGroupFromEntriesFast computes exactGroup(liveShape, scopeOfEntries(...), false)
+// without materializing JSON DOM shapes when recorded and live bodies are
+// byte-identical (comparing head-only shapes via shapeHead) or when a
+// streaming print mismatch already proves a non-identical plain/masked body
+// cannot match.
+func exactGroupFromEntriesFast(
+	ctx context.Context,
+	r scopeReads,
+	entries []learnEntry,
+	live httpParts,
+	liveShapeFn func() learn.Shape,
+	n learnNoise,
+	livePrintFn func() (uint64, bool),
+	liveMaskedFn func(*bodyNoiseMask) (uint64, bool),
+	declaresSources bool,
+) ([]*models.Mock, func(*models.Mock) bool, error) {
+	liveOpKey := operationKey(live.method, sameDest, segmentCount(r.sieve.masked))
+	var (
+		liveHead      learn.Shape
+		liveHeadReady bool
+		ownGroup      []*models.Mock
+		poolGroup     []*models.Mock
+		ownSet        map[*models.Mock]bool
+	)
+	getLiveHead := func() learn.Shape {
+		if !liveHeadReady {
+			liveHead = n.shapeHead(live, sameDest)
+			liveHeadReady = true
+		}
+		return liveHead
+	}
+	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		learnVisits.Add(1)
+		rp := recordedParts(e.m)
+		d := destOf(live, rp)
+		if operationKey(rp.method, d, segmentCount(e.masked)) != liveOpKey {
+			continue
+		}
+		own, _ := ownership(e.m, e.perTest, r.owner, r.windows, r.inFlight, r.pools)
+		own = own && r.open && !e.m.IsProtocolPhase()
+		spent := own && r.answered(e.m.Name)
+		if !r.sieve.shapes(e.m, e.masked, spent) {
+			continue
+		}
+		if own {
+			if ownSet == nil {
+				ownSet = map[*models.Mock]bool{}
+			}
+			ownSet[e.m] = true
+		}
+		if spent {
+			continue
+		}
+		// Fast path 1: full raw-byte body equality under the same media type
+		// guarantees identical body fixed parts, identical body leaves, and
+		// identical JSON body trees in learn.Compare — compare head only.
+		if n.hold == nil && sameRawBody(rp, live) {
+			lh := getLiveHead()
+			rh := n.shapeHead(rp, d)
+			if diff := learn.Compare(lh, rh, n.known(e.m)); diff.Structural == "" && len(diff.Drift) == 0 && len(diff.Reordered) == 0 {
+				if own {
+					ownGroup = append(ownGroup, e.m)
+				} else {
+					poolGroup = append(poolGroup, e.m)
+				}
+			}
+			continue
+		}
+		// Fast path 2: when bodies are not byte-equal and the recording has no
+		// obfuscation noise, reject via streaming body print before building
+		// JSON DOM shapes (handles single-entry buckets and unindexed reads).
+		if len(e.m.Noise) == 0 {
+			if liveSum, printed := livePrintFn(); printed {
+				if recSum, ok := learnPlainPrint(e.m, rp, n); ok {
+					if recSum != liveSum {
+						continue
+					}
+				} else if !declaresSources {
+					if mask, recSum, ok := learnMaskedPrint(e.m, rp, n, nil); ok {
+						if mask == nil {
+							if recSum != liveSum {
+								continue
+							}
+						} else if liveMaskedFn != nil {
+							if mSum, mOK := liveMaskedFn(mask); mOK && mSum != recSum {
+								continue
+							}
+						}
+					}
+				}
+			}
+		}
+		ls := liveShapeFn()
+		rs := n.shape(rp, d)
+		if diff := learn.Compare(ls, rs, n.known(e.m)); diff.Structural == "" && len(diff.Drift) == 0 && len(diff.Reordered) == 0 {
+			if own {
+				ownGroup = append(ownGroup, e.m)
+			} else {
+				poolGroup = append(poolGroup, e.m)
+			}
+		}
+	}
+	group := append(ownGroup, poolGroup...)
+	owner := func(m *models.Mock) bool { return ownSet[m] }
 	return group, owner, nil
 }

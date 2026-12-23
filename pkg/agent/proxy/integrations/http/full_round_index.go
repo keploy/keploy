@@ -247,7 +247,7 @@ func (h *HTTP) tryExactLearnMatch(
 			if len(ownRanks) == 0 {
 				return fullRoundOutcome{step: fullRoundFallback}, nil
 			}
-			m, recShape, rp, decl, matched, err := h.matchOwnedDirect(ctx, ownIx, pathKey, ownRanks, meta, tracker, live, liveShape, n, livePrint, hasLivePrint)
+			m, recShape, rp, decl, matched, err := h.matchOwnedDirect(ctx, ownIx, pathKey, ownRanks, meta, mockDb, tracker, live, liveShape, n, livePrint, hasLivePrint)
 			if err != nil {
 				return fullRoundOutcome{}, err
 			}
@@ -545,6 +545,7 @@ func (h *HTTP) matchOwnedDirect(
 	pathKey string,
 	allRanks []int,
 	meta integrations.RoundMeta,
+	mockDb integrations.MockMemDb,
 	tracker *learn.Tracker,
 	live httpParts,
 	liveShape learn.Shape,
@@ -561,17 +562,30 @@ func (h *HTTP) matchOwnedDirect(
 		if err != nil {
 			return nil, learn.Shape{}, httpParts{}, false, false, err
 		}
-		same := b.byPrint[livePrint]
-		rest := b.rest
-		if len(same) == 0 && len(rest) == 0 {
-			return nil, learn.Shape{}, httpParts{}, false, false, nil
-		}
-		if len(same) > 0 && len(rest) == 0 {
-			ranks, cur = same, b.cursorOf(livePrint)
-		} else if len(same) == 0 {
-			ranks, cur = rest, &b.restCur
+		if len(b.masked) > 0 {
+			var liveMaskedFn func(*bodyNoiseMask) (uint64, bool)
+			if !integrations.DeclaresSources(mockDb) {
+				liveMaskedFn = func(mask *bodyNoiseMask) (uint64, bool) {
+					return n.learnMaskedLivePrint(live, mask)
+				}
+			}
+			ranks = b.ofMasked(livePrint, liveMaskedFn)
+			if len(ranks) == 0 {
+				return nil, learn.Shape{}, httpParts{}, false, false, nil
+			}
 		} else {
-			return h.matchOwnedTwoCursors(ownIx.pos, same, b.cursorOf(livePrint), rest, &b.restCur, meta, tracker, live, liveShape, n)
+			same := b.byPrint[livePrint]
+			rest := b.rest
+			if len(same) == 0 && len(rest) == 0 {
+				return nil, learn.Shape{}, httpParts{}, false, false, nil
+			}
+			if len(same) > 0 && len(rest) == 0 {
+				ranks, cur = same, b.cursorOf(livePrint)
+			} else if len(same) == 0 {
+				ranks, cur = rest, &b.restCur
+			} else {
+				return h.matchOwnedTwoCursors(ownIx.pos, same, b.cursorOf(livePrint), rest, &b.restCur, meta, tracker, live, liveShape, n)
+			}
 		}
 	} else {
 		ranks, cur = allRanks, ownIx.allCur[pathKey]
@@ -748,6 +762,7 @@ func newOwnedRankStream(
 	meta integrations.RoundMeta,
 	livePrint uint64,
 	hasLivePrint bool,
+	liveMaskedFn func(*bodyNoiseMask) (uint64, bool),
 ) (*ownedRankStream, error) {
 	st := &ownedRankStream{meta: meta, posMap: ownIx.pos, curRank: -1}
 	addCursor := func(ranks []int, cur *atomic.Int64) {
@@ -771,8 +786,12 @@ func newOwnedRankStream(
 			if err != nil {
 				return nil, err
 			}
-			addCursor(b.byPrint[livePrint], b.cursorOf(livePrint))
-			addCursor(b.rest, &b.restCur)
+			if len(b.masked) > 0 {
+				addCursor(b.ofMasked(livePrint, liveMaskedFn), nil)
+			} else {
+				addCursor(b.byPrint[livePrint], b.cursorOf(livePrint))
+				addCursor(b.rest, &b.restCur)
+			}
 		} else {
 			addCursor(allRanks, ownIx.allCur[pathKey])
 		}
@@ -836,6 +855,7 @@ func collectSharedUnspent(
 	spent func(string) bool,
 	livePrint uint64,
 	hasLivePrint bool,
+	liveMaskedFn func(*bodyNoiseMask) (uint64, bool),
 ) ([]learnEntry, error) {
 	var idxs []int
 	collect := func(ps []int) {
@@ -851,8 +871,12 @@ func collectSharedUnspent(
 			if err != nil {
 				return nil, err
 			}
-			collect(b.byPrint[livePrint])
-			collect(b.rest)
+			if len(b.masked) > 0 {
+				collect(b.ofMasked(livePrint, liveMaskedFn))
+			} else {
+				collect(b.byPrint[livePrint])
+				collect(b.rest)
+			}
 		} else {
 			collect(allIdxs)
 		}
@@ -895,11 +919,17 @@ func (h *HTTP) matchOpenTestMerged(
 	livePrint uint64,
 	hasLivePrint bool,
 ) (*models.Mock, learn.Shape, httpParts, bool, bool, map[*models.Mock]bool, []*models.Mock, bool, error) {
-	ownSt, err := newOwnedRankStream(ctx, ownIx, pathKey, ownRanks, ownWild, meta, livePrint, hasLivePrint)
+	var liveMaskedFn func(*bodyNoiseMask) (uint64, bool)
+	if !integrations.DeclaresSources(mockDb) {
+		liveMaskedFn = func(mask *bodyNoiseMask) (uint64, bool) {
+			return n.learnMaskedLivePrint(live, mask)
+		}
+	}
+	ownSt, err := newOwnedRankStream(ctx, ownIx, pathKey, ownRanks, ownWild, meta, livePrint, hasLivePrint, liveMaskedFn)
 	if err != nil {
 		return nil, learn.Shape{}, httpParts{}, false, false, nil, nil, false, err
 	}
-	sharedList, err := collectSharedUnspent(ctx, sharedIx, pathKey, sharedEntries, sharedWild, meta.IsSpent, livePrint, hasLivePrint)
+	sharedList, err := collectSharedUnspent(ctx, sharedIx, pathKey, sharedEntries, sharedWild, meta.IsSpent, livePrint, hasLivePrint, liveMaskedFn)
 	if err != nil {
 		return nil, learn.Shape{}, httpParts{}, false, false, nil, nil, false, err
 	}
@@ -1088,6 +1118,7 @@ func newPoolIndexStream(
 	spent func(string) bool,
 	livePrint uint64,
 	hasLivePrint bool,
+	liveMaskedFn func(*bodyNoiseMask) (uint64, bool),
 ) (*poolIndexStream, error) {
 	st := &poolIndexStream{entries: ix.entries, spent: spent, curIdx: -1}
 	addCursor := func(idxs []int, cur *atomic.Int64) {
@@ -1111,8 +1142,12 @@ func newPoolIndexStream(
 			if err != nil {
 				return nil, err
 			}
-			addCursor(b.byPrint[livePrint], b.cursorOf(livePrint))
-			addCursor(b.rest, &b.restCur)
+			if len(b.masked) > 0 {
+				addCursor(b.ofMasked(livePrint, liveMaskedFn), nil)
+			} else {
+				addCursor(b.byPrint[livePrint], b.cursorOf(livePrint))
+				addCursor(b.rest, &b.restCur)
+			}
 		} else {
 			addCursor(allIdxs, ix.allCur[pathKey])
 		}
@@ -1177,7 +1212,13 @@ func (h *HTTP) matchPoolView(
 	livePrint uint64,
 	hasLivePrint bool,
 ) (*models.Mock, learn.Shape, httpParts, bool, []*models.Mock, bool, error) {
-	st, err := newPoolIndexStream(ctx, poolIx, pathKey, poolEntries, poolWild, meta.IsSpent, livePrint, hasLivePrint)
+	var liveMaskedFn func(*bodyNoiseMask) (uint64, bool)
+	if !integrations.DeclaresSources(mockDb) {
+		liveMaskedFn = func(mask *bodyNoiseMask) (uint64, bool) {
+			return n.learnMaskedLivePrint(live, mask)
+		}
+	}
+	st, err := newPoolIndexStream(ctx, poolIx, pathKey, poolEntries, poolWild, meta.IsSpent, livePrint, hasLivePrint, liveMaskedFn)
 	if err != nil || !st.has {
 		return nil, learn.Shape{}, httpParts{}, false, nil, false, err
 	}

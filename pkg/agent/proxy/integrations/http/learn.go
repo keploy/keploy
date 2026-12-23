@@ -252,8 +252,24 @@ func operationKey(method, dest string, segments int) string {
 	return method + " " + dest + " /" + strconv.Itoa(segments)
 }
 
-// shape is p as the learn step compares it, its destination named d.
-func (n learnNoise) shape(p httpParts, d string) learn.Shape {
+// sameRawBody reports whether rp and live carry identical raw body bytes under
+// the same media type (and identical full Content-Type for multipart so
+// boundaries match). When true and n.hold is nil, both sides produce identical
+// body fixed parts, identical body leaves, and identical JSON body trees in
+// learnNoise.shape.
+func sameRawBody(rp, live httpParts) bool {
+	if rp.mediaType != live.mediaType {
+		return false
+	}
+	if rp.mediaType == "multipart/form-data" && rp.header["content-type"] != live.header["content-type"] {
+		return false
+	}
+	return bytes.Equal(rp.body, live.body)
+}
+
+// shapeHead builds the non-body portion of shape(p, d): operation key, media
+// type, path segments, query parameters, and headers.
+func (n learnNoise) shapeHead(p httpParts, d string) learn.Shape {
 	segs := n.segments(p.path)
 	s := learn.Shape{Key: operationKey(p.method, d, len(segs)), Fixed: map[string]string{"media type": p.mediaType}, Leaves: map[string]learn.Leaf{}}
 	add := func(name, value string, unnamed bool) {
@@ -295,6 +311,15 @@ func (n learnNoise) shape(p httpParts, d string) learn.Shape {
 			continue
 		}
 		add("header."+k, v, false)
+	}
+	return s
+}
+
+// shape is p as the learn step compares it, its destination named d.
+func (n learnNoise) shape(p httpParts, d string) learn.Shape {
+	s := n.shapeHead(p, d)
+	add := func(name, value string, unnamed bool) {
+		s.Leaves[name] = learn.Leaf{Path: name, Noise: name, Type: learn.String, Value: value, Unnamed: unnamed}
 	}
 	switch {
 	case len(p.body) == 0:
@@ -1732,6 +1757,48 @@ func givenEarlier(paired *models.Mock, set, served, given []*models.Mock, earlie
 // nothing and serves nothing.
 func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise) *learnMiss {
 	live := liveParts(ctx, input)
+	// On large JSON bodies, check streaming order-insensitive JSON prints
+	// before materializing multi-GB DOM shapes: MissUnstableOrder requires
+	// len(Reordered) > 0 && len(Drift) == 0, which leaves the order-insensitive
+	// print invariant for any plain JSON recording.
+	const largeOrderMissBytes = 64 << 10
+	if len(live.body) >= largeOrderMissBytes && n.body.Empty() && live.mediaType != "application/x-www-form-urlencoded" && live.mediaType != "multipart/form-data" {
+		if liveUnord, ok := streamBodyPrintUnordered(live.body); ok {
+			r, err := h.learnReads(mockDb, nil)
+			if err != nil {
+				return nil
+			}
+			liveSegs := segmentCount(n.maskedPath(live.path))
+			mayReorder := false
+			check := func(mocks []*models.Mock) {
+				for _, m := range filterHTTPPrimary(mocks) {
+					if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
+						continue
+					}
+					rp := recordedParts(m)
+					if rp.method != live.method || segmentCount(n.maskedPath(rp.path)) != liveSegs || destOf(live, rp) != sameDest {
+						continue
+					}
+					if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 || bodyClock(m.Spec.Clocks) || rp.mediaType != live.mediaType {
+						mayReorder = true
+						return
+					}
+					recUnord, rok := streamBodyPrintUnordered(rp.body)
+					if !rok || recUnord == liveUnord {
+						mayReorder = true
+						return
+					}
+				}
+			}
+			check(r.perTest)
+			if !mayReorder {
+				check(r.session)
+			}
+			if !mayReorder {
+				return nil
+			}
+		}
+	}
 	liveShape := n.shape(live, sameDest)
 	sc, err := h.learnScope(mockDb, nil, live, liveShape, n, true)
 	if err != nil {
@@ -3643,6 +3710,18 @@ func (h *HTTP) learnedMatch(ctx context.Context, input *req, mockDb integrations
 // staging generation is kept for base, which every call's held store shares
 // the reads of while its staging is the call's (learnIndexes.of).
 func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions) (*models.Mock, error) {
+	origCtx := ctx
+	if int64(len(input.body)) > heavyCallBytes {
+		turn, endTurn, aErr := admit(ctx, input.client, int64(len(input.body)))
+		if aErr != nil {
+			if errors.Is(aErr, context.Canceled) && origCtx.Err() == nil {
+				return nil, errClientGone
+			}
+			return nil, aErr
+		}
+		defer endTurn()
+		ctx = turn
+	}
 	live := liveParts(ctx, input)
 	var liveShape learn.Shape
 	var liveShapeComputed bool
@@ -3660,10 +3739,16 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 	reread := false
 	for {
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.Canceled) && origCtx.Err() == nil {
+				return nil, errClientGone
+			}
 			return nil, ctx.Err()
 		}
-		group, owner, err := h.learnedGroupOfLazy(ctx, base, mockDb, learn.TrackerFrom(ctx), live, liveShapeFn, n, reread)
+		group, owner, err := h.learnedGroupForReplay(ctx, base, mockDb, learn.TrackerFrom(ctx), live, liveShapeFn, n, reread)
 		if err != nil {
+			if errors.Is(err, context.Canceled) && origCtx.Err() == nil {
+				return nil, errClientGone
+			}
 			return nil, nil
 		}
 		if len(group) == 0 {

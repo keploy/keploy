@@ -935,8 +935,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// it, as from the read below (strictIndexed); a miss, and a call a
 		// recording with variables answers but cannot serve (an answered
 		// stateful walk, a refused render or bind), reads the store.
+		var indexedNoFitsGen uint64
 		if !openOnly && !refusedOnly && !exactGiant && provenswitch.On() && base != nil && !reread {
-			served, retry, err := h.strictIndexed(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+			nextCtx, newEnd, served, retry, noFitsGen, err := h.strictIndexedAdmit(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, endTurn == nil)
+			if newEnd != nil {
+				endTurn = newEnd
+			}
+			ctx = nextCtx
 			if err != nil {
 				return false, nil, nil, err
 			}
@@ -947,6 +952,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			if served != nil {
 				return true, served, nil, nil
 			}
+			indexedNoFitsGen = noFitsGen
 		}
 
 		// With the switch off a call that is a recording's very request is
@@ -1086,7 +1092,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			// passes below compare the whole pool; one they do not answer
 			// reads it.
 			if !openOnly && !refusedOnly && !exactGiant {
-				served, retry, err := h.keyedStrictRead(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+				nextCtx, newEnd, served, retry, err := h.keyedStrictReadAdmit(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, endTurn == nil)
+				if newEnd != nil {
+					endTurn = newEnd
+				}
+				ctx = nextCtx
 				if err != nil {
 					return false, nil, nil, err
 				}
@@ -1212,6 +1222,17 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// fallback below (design v14 row S1).
 		if provenswitch.On() {
 			if exactGiant {
+				if endTurn == nil {
+					turn, end, aErr := admit(matchCtx, input.client, int64(len(input.body)))
+					if aErr != nil {
+						return false, nil, nil, aErr
+					}
+					endTurn = end
+					matchCtx = turn
+					if !refusedOnly {
+						ctx = turn
+					}
+				}
 				matched, served, diag, retry, err := h.matchGiantStrict(matchCtx, input, mockDb, perTestMocks, comparedPool, exactWinKey, openOnly, strict, statefulMocks, own)
 				if errors.Is(err, errClaimPreempted) {
 					return false, nil, nil, nil
@@ -1224,7 +1245,26 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 				return matched, served, diag, nil
 			}
-			served, diag, retry, err := h.strictServe(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
+			if endTurn == nil {
+				if weight := int64(len(input.body)) + recordedBytes(unfilteredMocks, models.Method(input.method)); weight > heavyCallBytes {
+					turn, end, aErr := admit(matchCtx, input.client, weight)
+					if aErr != nil {
+						return false, nil, nil, aErr
+					}
+					endTurn = end
+					matchCtx = turn
+					if !refusedOnly {
+						ctx = turn
+					}
+				}
+			}
+			knownNoFits := false
+			if indexedNoFitsGen != 0 && !envActive {
+				if curGen, ok := integrations.StagingGenerationOf(mockDb, models.HTTP); ok && curGen == indexedNoFitsGen {
+					knownNoFits = true
+				}
+			}
+			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits)
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
 			}

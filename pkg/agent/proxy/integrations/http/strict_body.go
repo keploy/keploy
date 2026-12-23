@@ -24,17 +24,104 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
+// maxMaskedBodyGroups bounds how many distinct ReqBodyNoise body-mask
+// shapes a single (method, path) bucket indexes before additional masks
+// fall back to rest. Real services use 1–2 masks per endpoint.
+const maxMaskedBodyGroups = 8
+
+// bodyNoiseMask is a canonical set of simple dotted JSON body paths (for
+// example "body.ts" or "body.meta.id") whose scalar values may vary while
+// their type and presence stay fixed (ReqBodyNoise).
+type bodyNoiseMask struct {
+	key      string
+	exact    map[string]struct{}
+	prefixes map[string]struct{}
+}
+
+// parseBodyNoiseMask extracts a simple dotted body-field mask from noise
+// (Spec.ReqBodyNoise). When rejectQuery is true (learn step), any url.query
+// noise rejects the mask because learnPartsPrint includes query parameters.
+// Returns (nil, true) when noise has no body.* keys (so the body itself is
+// plain); returns (nil, false) when any body key uses array/wildcard syntax
+// or covers the whole body.
+func parseBodyNoiseMask(noise map[string][]string, rejectQuery bool, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, bool) {
+	if len(noise) == 0 {
+		return nil, true
+	}
+	var bodyKeys []string
+	for k := range noise {
+		switch {
+		case k == "body":
+			return nil, false
+		case strings.HasPrefix(k, "body."):
+			suffix := k[len("body."):]
+			if suffix == "" || strings.ContainsAny(suffix, "[]*") || strings.HasPrefix(suffix, ".") || strings.HasSuffix(suffix, ".") || strings.Contains(suffix, "..") {
+				return nil, false
+			}
+			bodyKeys = append(bodyKeys, k)
+		case rejectQuery && (k == "url.query" || strings.HasPrefix(k, "url.query.")):
+			return nil, false
+		case strings.HasPrefix(k, "header.") || strings.HasPrefix(k, "url.path.") || (!rejectQuery && strings.HasPrefix(k, "url.")):
+			// Does not affect the printed portion.
+		default:
+			if rejectQuery {
+				return nil, false
+			}
+		}
+	}
+	if len(bodyKeys) == 0 {
+		return nil, true
+	}
+	slices.Sort(bodyKeys)
+	key := strings.Join(bodyKeys, "\x00")
+	if cache != nil {
+		if m, ok := cache[key]; ok {
+			return m, true
+		}
+	}
+	exact := make(map[string]struct{}, len(bodyKeys))
+	prefixes := make(map[string]struct{})
+	for _, k := range bodyKeys {
+		exact[k] = struct{}{}
+		// Record every proper dotted prefix below "body." (e.g. "body.a" for
+		// "body.a.b") so the streaming walker knows when to keep tracking
+		// paths into nested objects.
+		for idx := len("body."); idx < len(k); idx++ {
+			if k[idx] == '.' {
+				prefixes[k[:idx]] = struct{}{}
+			}
+		}
+	}
+	m := &bodyNoiseMask{key: key, exact: exact, prefixes: prefixes}
+	if cache != nil {
+		cache[key] = m
+	}
+	return m, true
+}
+
+// maskedBodyGroup holds the positions in a bodyBucket that share one
+// bodyNoiseMask, filed by their masked JSON print. all keeps every position
+// in bucket order so lookups fail closed when the live body cannot be printed
+// under mask (e.g. non-JSON, duplicate key, or non-scalar at a masked path).
+type maskedBodyGroup struct {
+	mask    *bodyNoiseMask
+	byPrint map[uint64][]int
+	all     []int
+}
+
 // bodyBucket is one bucket of an index filed by the bodies of its recordings
 // (bodyFilings.file): the positions of the recordings whose body the pass
-// compares plainly by their body's print, and the positions of the others
-// (rest), each in the bucket's order, which its positions increase in. A
-// call whose body has a print may be only the recordings of that print and
-// the rest: of a recording whose body the pass compares plainly, it finds no
-// difference in the body only where the call's body has the recording's
-// print. The strict pass files its recordings by plainPrint, the learn step
-// by learnPlainPrint.
+// compares plainly by their body's print, the positions of recordings with
+// simple ReqBodyNoise masks filed by their noise-masked JSON print (masked),
+// and the positions of the others (rest), each in the bucket's order, which
+// its positions increase in. A call whose body has a print may be only the
+// recordings of that print, the masked groups' matching prints, and the rest:
+// of a recording whose body the pass compares plainly, it finds no difference
+// in the body only where the call's body has the recording's print. The strict
+// pass files its recordings by plainPrint, the learn step by learnPlainPrint.
 type bodyBucket struct {
 	byPrint map[uint64][]int
+	masked  []*maskedBodyGroup
 	rest    []int
 	// next holds monotonic CAS cursors for multi-entry byPrint sub-buckets
 	// (nil when every print sub-bucket has <= 1 entry). Used only by record's
@@ -93,6 +180,15 @@ var strictBodyFilings, learnBodyFilings atomic.Int64
 // pass compares that recording's body otherwise. A bucket is filed once, on
 // the first call that reads it so; key names it.
 func (f *bodyFilings) file(ctx context.Context, key string, ps []int, print func(p int) (uint64, bool)) (*bodyBucket, error) {
+	return f.fileMasked(ctx, key, ps, print, nil)
+}
+
+// fileMasked is file with an optional noise-masked print classifier maskPrint
+// for recordings print declined (e.g. ReqBodyNoise on simple dotted body
+// paths). Recordings sharing a mask are grouped into up to maxMaskedBodyGroups
+// masked sub-buckets; any recording maskPrint declines (or beyond the cap)
+// stays in rest.
+func (f *bodyFilings) fileMasked(ctx context.Context, key string, ps []int, print func(p int) (uint64, bool), maskPrint func(p int, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool)) (*bodyBucket, error) {
 	f.mu.RLock()
 	if b, ok := f.filed[key]; ok {
 		f.mu.RUnlock()
@@ -112,22 +208,52 @@ func (f *bodyFilings) file(ctx context.Context, key string, ps []int, print func
 	}
 	f.mu.RUnlock()
 	b := &bodyBucket{byPrint: map[uint64][]int{}}
+	var maskCache map[string]*bodyNoiseMask
+	var maskGroups map[string]*maskedBodyGroup
+	addPlain := func(sum uint64, p int) {
+		s := append(b.byPrint[sum], p)
+		b.byPrint[sum] = s
+		if len(s) == 2 {
+			if b.next == nil {
+				b.next = map[uint64]*atomic.Int64{}
+			}
+			b.next[sum] = &atomic.Int64{}
+		}
+	}
 	for _, p := range ps {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if sum, ok := print(p); ok {
-			s := append(b.byPrint[sum], p)
-			b.byPrint[sum] = s
-			if len(s) == 2 {
-				if b.next == nil {
-					b.next = map[uint64]*atomic.Int64{}
-				}
-				b.next[sum] = &atomic.Int64{}
-			}
-		} else {
-			b.rest = append(b.rest, p)
+			addPlain(sum, p)
+			continue
 		}
+		if maskPrint != nil {
+			if maskCache == nil {
+				maskCache = map[string]*bodyNoiseMask{}
+			}
+			if mask, sum, ok := maskPrint(p, maskCache); ok {
+				if mask == nil {
+					addPlain(sum, p)
+					continue
+				}
+				if maskGroups == nil {
+					maskGroups = map[string]*maskedBodyGroup{}
+				}
+				mg := maskGroups[mask.key]
+				if mg == nil && len(b.masked) < maxMaskedBodyGroups {
+					mg = &maskedBodyGroup{mask: mask, byPrint: map[uint64][]int{}}
+					maskGroups[mask.key] = mg
+					b.masked = append(b.masked, mg)
+				}
+				if mg != nil {
+					mg.byPrint[sum] = append(mg.byPrint[sum], p)
+					mg.all = append(mg.all, p)
+					continue
+				}
+			}
+		}
+		b.rest = append(b.rest, p)
 	}
 	f.filings.Add(1)
 	f.mu.Lock()
@@ -137,16 +263,67 @@ func (f *bodyFilings) file(ctx context.Context, key string, ps []int, print func
 }
 
 // of are the positions of the bucket a call whose body has the print sum may
-// be, in the bucket's order.
+// be, in the bucket's order. Any masked groups are included whole (fail
+// closed) when called without a live masked printer; use ofMasked when a live
+// masked printer is available.
 func (b *bodyBucket) of(sum uint64) []int {
+	return b.ofMasked(sum, nil)
+}
+
+// ofMasked are the positions of the bucket a call whose plain print is sum
+// may be, in the bucket's order. For each masked group in b.masked, liveMasked
+// computes the call's print under that group's mask; when liveMasked is nil or
+// returns ok=false, the entire group (mg.all) is included so lookup fails
+// closed.
+func (b *bodyBucket) ofMasked(sum uint64, liveMasked func(*bodyNoiseMask) (uint64, bool)) []int {
 	same := b.byPrint[sum]
-	if len(b.rest) == 0 {
-		return same
+	if len(b.masked) == 0 {
+		if len(b.rest) == 0 {
+			return same
+		}
+		if len(same) == 0 {
+			return b.rest
+		}
+		out := append(append(make([]int, 0, len(same)+len(b.rest)), same...), b.rest...)
+		slices.Sort(out)
+		return out
 	}
-	if len(same) == 0 {
-		return b.rest
+	var parts [][]int
+	total := 0
+	if len(same) > 0 {
+		parts = append(parts, same)
+		total += len(same)
 	}
-	out := append(append(make([]int, 0, len(same)+len(b.rest)), same...), b.rest...)
+	if len(b.rest) > 0 {
+		parts = append(parts, b.rest)
+		total += len(b.rest)
+	}
+	for _, mg := range b.masked {
+		var p []int
+		if liveMasked != nil {
+			if mSum, ok := liveMasked(mg.mask); ok {
+				p = mg.byPrint[mSum]
+			} else {
+				p = mg.all
+			}
+		} else {
+			p = mg.all
+		}
+		if len(p) > 0 {
+			parts = append(parts, p)
+			total += len(p)
+		}
+	}
+	switch len(parts) {
+	case 0:
+		return nil
+	case 1:
+		return parts[0]
+	}
+	out := make([]int, 0, total)
+	for _, p := range parts {
+		out = append(out, p...)
+	}
 	slices.Sort(out)
 	return out
 }
@@ -184,11 +361,41 @@ func plainPrint(m *models.Mock) (uint64, bool) {
 	case "application/x-www-form-urlencoded", "multipart/form-data":
 		return 0, false
 	}
+	if len(m.Noise) == 0 {
+		return bodyPrint(recordedBody(r), nil)
+	}
 	k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
 	if k.redacted(r.Body) {
 		return 0, false
 	}
 	return bodyPrint(recordedBody(r), k.redacted)
+}
+
+// strictMaskedPrint computes a noise-masked JSON body print for a recording
+// with simple ReqBodyNoise (no body clocks, no form/multipart, no redaction).
+// Returns (nil, sum, true) when ReqBodyNoise touches only non-body fields
+// (header/url), so the recording files directly under its plain body print;
+// returns (mask, sum, true) when body.* paths are masked; returns (nil, 0,
+// false) to fail closed into rest.
+func strictMaskedPrint(m *models.Mock, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+	r := m.Spec.HTTPReq
+	if r == nil || r.BodyUndecoded || len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) || len(m.Noise) > 0 {
+		return nil, 0, false
+	}
+	switch mediaTypeKey(headerValue(r.Header, "Content-Type")) {
+	case "application/x-www-form-urlencoded", "multipart/form-data":
+		return nil, 0, false
+	}
+	mask, ok := parseBodyNoiseMask(m.Spec.ReqBodyNoise, false, cache)
+	if !ok {
+		return nil, 0, false
+	}
+	if mask == nil {
+		sum, ok := bodyPrint(recordedBody(r), nil)
+		return nil, sum, ok
+	}
+	sum, ok := streamBodyPrintMasked(recordedBody(r), mask)
+	return mask, sum, ok
 }
 
 // bodyClock reports whether clocks name a place of the request body (the
@@ -634,5 +841,324 @@ func hashJSONValue(v interface{}, redacted func(string) bool) (uint64, bool) {
 		return fnv64aConst('z'), true
 	default:
 		return 0, false
+	}
+}
+
+// streamBodyPrintMasked hashes a valid JSON body in a single O(depth)
+// streaming pass while replacing scalar values at mask.exact paths with
+// type-tag sentinels ('S' string, 'N' number, 'B' bool, 'Z' null). Non-JSON
+// bodies, duplicate object keys, keys holding '.' or '[', and non-scalar
+// values at masked paths return (0, false) so callers fail closed.
+func streamBodyPrintMasked(body []byte, mask *bodyNoiseMask) (uint64, bool) {
+	if mask == nil {
+		return streamBodyPrint(body, nil, true)
+	}
+	if len(body) == 0 {
+		return 0, false
+	}
+	var dec *jsontext.Decoder
+	if len(body) <= maxPooledJSONBodyBytes {
+		p := bodyPrintDecPool.Get().(*pooledBodyPrintDec)
+		p.buf = *bytes.NewBuffer(body)
+		p.dec.Reset(
+			&p.buf,
+			jsontext.AllowInvalidUTF8(true),
+			jsontext.AllowDuplicateNames(true),
+		)
+		dec = p.dec
+		defer func() {
+			p.buf = bytes.Buffer{}
+			p.dec.Reset(&p.buf)
+			bodyPrintDecPool.Put(p)
+		}()
+	} else {
+		dec = jsontext.NewDecoder(
+			bytes.NewBuffer(body),
+			jsontext.AllowInvalidUTF8(true),
+			jsontext.AllowDuplicateNames(true),
+		)
+	}
+	var stackBuf [256]byte
+	pathBuf := append(stackBuf[:0], "body"...)
+	root, st := streamHashMaskedValue(dec, body, 0, mask, pathBuf)
+	if st != spOK {
+		return 0, false
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return 0, false
+	}
+	return mix64(root ^ uint64('J')), true
+}
+
+func streamHashMaskedValue(dec *jsontext.Decoder, body []byte, depth int, mask *bodyNoiseMask, pathBuf []byte) (uint64, streamPrintStatus) {
+	if dec.PeekKind() != '{' {
+		return streamHashValue(dec, body, depth, nil, true)
+	}
+	if depth+1 > bodyPrintMaxDepth {
+		return 0, spInvalidJSON
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return 0, spInvalidJSON
+	}
+	var seenSmall [bodyPrintSmallObjKeys]uint64
+	var seenSet map[uint64]struct{}
+	var sumAdd, sumXor uint64
+	count := 0
+	baseLen := len(pathBuf)
+	for dec.PeekKind() != '}' {
+		if dec.PeekKind() != '"' {
+			return 0, spInvalidJSON
+		}
+		kb, ks, isB, ok := readJSONStringZeroCopy(dec, body)
+		if !ok {
+			return 0, spInvalidJSON
+		}
+		var kh uint64
+		if isB {
+			if bytes.ContainsAny(kb, ".[") {
+				return 0, spReject
+			}
+			kh = fnv64aBytes('k', kb)
+			pathBuf = append(pathBuf[:baseLen], '.')
+			pathBuf = append(pathBuf, kb...)
+		} else {
+			if strings.ContainsAny(ks, ".[") {
+				return 0, spReject
+			}
+			kh = fnv64aString('k', ks)
+			pathBuf = append(pathBuf[:baseLen], '.')
+			pathBuf = append(pathBuf, ks...)
+		}
+		if count < bodyPrintSmallObjKeys {
+			if slices.Contains(seenSmall[:count], kh) {
+				return 0, spReject
+			}
+			seenSmall[count] = kh
+		} else {
+			if seenSet == nil {
+				seenSet = make(map[uint64]struct{}, bodyPrintSmallObjKeys*2)
+				for _, prev := range seenSmall {
+					seenSet[prev] = struct{}{}
+				}
+			}
+			if _, dup := seenSet[kh]; dup {
+				return 0, spReject
+			}
+			seenSet[kh] = struct{}{}
+		}
+		fullPath := unsafe.String(unsafe.SliceData(pathBuf), len(pathBuf))
+		var vh uint64
+		var vst streamPrintStatus
+		if _, masked := mask.exact[fullPath]; masked {
+			switch dec.PeekKind() {
+			case '"':
+				if _, err := dec.ReadToken(); err != nil {
+					return 0, spInvalidJSON
+				}
+				vh, vst = fnv64aConst('S'), spOK
+			case '0':
+				tok, err := dec.ReadToken()
+				if err != nil || tok.Kind() != '0' {
+					return 0, spInvalidJSON
+				}
+				if _, ferr := tok.Float(); ferr != nil && !errors.Is(ferr, strconv.ErrRange) {
+					return 0, spReject
+				}
+				vh, vst = fnv64aConst('N'), spOK
+			case 't', 'f':
+				if _, err := dec.ReadToken(); err != nil {
+					return 0, spInvalidJSON
+				}
+				vh, vst = fnv64aConst('B'), spOK
+			case 'n':
+				if _, err := dec.ReadToken(); err != nil {
+					return 0, spInvalidJSON
+				}
+				vh, vst = fnv64aConst('Z'), spOK
+			default:
+				// Non-scalar (object/array) at a masked path: fail closed.
+				return 0, spReject
+			}
+		} else if _, hasPrefix := mask.prefixes[fullPath]; hasPrefix {
+			vh, vst = streamHashMaskedValue(dec, body, depth+1, mask, pathBuf)
+		} else {
+			vh, vst = streamHashValue(dec, body, depth+1, nil, true)
+		}
+		if vst != spOK {
+			return 0, vst
+		}
+		sumAdd += mix64(kh ^ bits.RotateLeft64(vh, 17))
+		sumXor ^= mix64(kh + vh)
+		count++
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return 0, spInvalidJSON
+	}
+	return finishObjHash(count, sumAdd, sumXor), spOK
+}
+
+// streamBodyPrintUnordered hashes a valid JSON body in a single O(depth)
+// streaming pass where both object members AND array elements are combined
+// commutatively. Two JSON documents that differ solely by key order or array
+// element order always share a print; any scalar/structural change outside a
+// permutation changes the print. Duplicate keys, keys with '.' or '[', or
+// invalid JSON return (0, false) so callers fail closed.
+func streamBodyPrintUnordered(body []byte) (uint64, bool) {
+	if len(body) == 0 {
+		return 0, false
+	}
+	dec := jsontext.NewDecoder(
+		bytes.NewBuffer(body),
+		jsontext.AllowInvalidUTF8(true),
+		jsontext.AllowDuplicateNames(true),
+	)
+	root, st := streamHashUnorderedValue(dec, body, 0)
+	if st != spOK {
+		return 0, false
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return 0, false
+	}
+	return mix64(root ^ uint64('U')), true
+}
+
+func finishArrUnorderedHash(count int, sumAdd, sumXor uint64) uint64 {
+	var b [24]byte
+	binary.LittleEndian.PutUint64(b[0:8], uint64(count))
+	binary.LittleEndian.PutUint64(b[8:16], sumAdd)
+	binary.LittleEndian.PutUint64(b[16:24], sumXor)
+	return fnv64aBytes('u', b[:])
+}
+
+func streamHashUnorderedValue(dec *jsontext.Decoder, body []byte, depth int) (uint64, streamPrintStatus) {
+	switch dec.PeekKind() {
+	case '{':
+		if depth+1 > bodyPrintMaxDepth {
+			return 0, spInvalidJSON
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, spInvalidJSON
+		}
+		var seenSmall [bodyPrintSmallObjKeys]uint64
+		var seenSet map[uint64]struct{}
+		var sumAdd, sumXor uint64
+		count := 0
+		for dec.PeekKind() != '}' {
+			if dec.PeekKind() != '"' {
+				return 0, spInvalidJSON
+			}
+			kb, ks, isB, ok := readJSONStringZeroCopy(dec, body)
+			if !ok {
+				return 0, spInvalidJSON
+			}
+			var kh uint64
+			if isB {
+				if bytes.ContainsAny(kb, ".[") {
+					return 0, spReject
+				}
+				kh = fnv64aBytes('k', kb)
+			} else {
+				if strings.ContainsAny(ks, ".[") {
+					return 0, spReject
+				}
+				kh = fnv64aString('k', ks)
+			}
+			if count < bodyPrintSmallObjKeys {
+				if slices.Contains(seenSmall[:count], kh) {
+					return 0, spReject
+				}
+				seenSmall[count] = kh
+			} else {
+				if seenSet == nil {
+					seenSet = make(map[uint64]struct{}, bodyPrintSmallObjKeys*2)
+					for _, prev := range seenSmall {
+						seenSet[prev] = struct{}{}
+					}
+				}
+				if _, dup := seenSet[kh]; dup {
+					return 0, spReject
+				}
+				seenSet[kh] = struct{}{}
+			}
+			vh, vst := streamHashUnorderedValue(dec, body, depth+1)
+			if vst != spOK {
+				return 0, vst
+			}
+			sumAdd += mix64(kh ^ bits.RotateLeft64(vh, 17))
+			sumXor ^= mix64(kh + vh)
+			count++
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, spInvalidJSON
+		}
+		return finishObjHash(count, sumAdd, sumXor), spOK
+
+	case '[':
+		if depth+1 > bodyPrintMaxDepth {
+			return 0, spInvalidJSON
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, spInvalidJSON
+		}
+		var sumAdd, sumXor uint64
+		count := 0
+		for dec.PeekKind() != ']' {
+			eh, est := streamHashUnorderedValue(dec, body, depth+1)
+			if est != spOK {
+				return 0, est
+			}
+			sumAdd += mix64(eh)
+			sumXor ^= mix64(eh + 0x9e3779b97f4a7c15)
+			count++
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, spInvalidJSON
+		}
+		return finishArrUnorderedHash(count, sumAdd, sumXor), spOK
+
+	case '"':
+		sb, ss, isB, ok := readJSONStringZeroCopy(dec, body)
+		if !ok {
+			return 0, spInvalidJSON
+		}
+		if isB {
+			return fnv64aBytes('s', sb), spOK
+		}
+		return fnv64aString('s', ss), spOK
+
+	case '0':
+		tok, err := dec.ReadToken()
+		if err != nil || tok.Kind() != '0' {
+			return 0, spInvalidJSON
+		}
+		f, ferr := tok.Float()
+		if ferr != nil && !errors.Is(ferr, strconv.ErrRange) {
+			return 0, spReject
+		}
+		if f == 0 {
+			f = 0
+		}
+		return fnv64aNumber(math.Float64bits(f)), spOK
+
+	case 't':
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, spInvalidJSON
+		}
+		return fnv64aConst('t'), spOK
+
+	case 'f':
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, spInvalidJSON
+		}
+		return fnv64aConst('f'), spOK
+
+	case 'n':
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, spInvalidJSON
+		}
+		return fnv64aConst('z'), spOK
+
+	default:
+		return 0, spInvalidJSON
 	}
 }

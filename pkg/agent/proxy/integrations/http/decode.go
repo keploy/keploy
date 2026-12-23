@@ -656,8 +656,10 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						db = integrations.OwnRepeatRead(db, call, func() bool {
 							return h.ownCall(reqCtx, input, held, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseStrict())
 						})
-						stub, err = h.learnedMatchOf(reqCtx, input, db, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts)
-						ok = stub != nil
+						if h.verifying() || h.mayHaveLearnedMatch(db, mockDb) {
+							stub, err = h.learnedMatchOf(reqCtx, input, db, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts)
+							ok = stub != nil
+						}
 					}
 				}
 				if !ok && err == nil {
