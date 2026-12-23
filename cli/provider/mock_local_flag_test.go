@@ -83,7 +83,7 @@ func TestMockReplayStrictAndOnMissRespectKeployYml(t *testing.T) {
 		errContains string
 	}{
 		{name: "keploy.yml mock.strict ignored", yml: "mock:\n  strict: true\n", strict: false, onMiss: "fail"},
-		{name: "CLI --strict refused as unknown", yml: "mock:\n  name: orders\n", flags: []string{"--strict"}, parseErr: "unknown flag"},
+		{name: "CLI --strict accepted hidden and ignored", yml: "mock:\n  name: orders\n", flags: []string{"--strict"}, strict: false, onMiss: "fail"},
 		{name: "MOCK_STRICT ignored", yml: "mock:\n  name: orders\n", env: map[string]string{"MOCK_STRICT": "true"}, strict: false, onMiss: "fail"},
 		{name: "keploy.yml mock.onMiss, no flag", yml: "mock:\n  onMiss: passthrough\n", onMiss: "passthrough"},
 		{name: "keploy.yml mock.onMiss, --on-miss fail", yml: "mock:\n  onMiss: passthrough\n", flags: []string{"--on-miss", "fail"}, onMiss: "fail"},

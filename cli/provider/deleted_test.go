@@ -59,10 +59,10 @@ func deletedRunKeepingViper(t *testing.T, read bool, args ...string) (*config.Co
 	return cfg, logs, c.ValidateFlags(context.Background(), cmd)
 }
 
-// Under the proven switch a setting the proven model deletes (U18) that
-// nothing reads is gone: its flag is an unknown flag, which keploy refuses,
-// and its keploy.yml key is ignored, with one notice naming each key and its
-// row. Without the switch both are taken as before.
+// TestUnderTheSwitchADeletedSettingsFlagIsHiddenAndWarns verifies that
+// deprecated flags remain accepted (hidden from --help) so pipelines upgrading
+// from v3.8.9 do not fail with "unknown flag", emit one notice, and clear
+// retired settings just like their keploy.yml keys.
 func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.T) {
 	for _, args := range [][]string{
 		{"--in-ci"}, {"--inCi"}, {"--fallBack-on-miss"}, {"--fallBackOnMiss"},
@@ -71,15 +71,19 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 		{"--strict-failure"}, {"--assert-dependencies"},
 	} {
 		t.Run(args[0], func(t *testing.T) {
-			cfg := config.New()
-			c := NewCmdConfigurator(zap.NewNop(), cfg)
-			cmd := &cobra.Command{Use: "test"}
-			if err := c.AddFlags(cmd); err != nil {
-				t.Fatalf("AddFlags: %v", err)
+			cfg, logs, err := deletedRun(t, "", args...)
+			if err != nil {
+				t.Fatalf("ValidateFlags(%v): %v; want deprecated flag accepted with notice", args, err)
 			}
-			err := cmd.ParseFlags(args)
-			if err == nil || !strings.Contains(err.Error(), "unknown flag") {
-				t.Fatalf("ParseFlags(%v): %v; want the deleted flag refused as unknown", args, err)
+			if cfg.InCi || cfg.Test.FallBackOnMiss || cfg.Test.RemoveUnusedMocks {
+				t.Fatalf("retired flag was not cleared: inCi=%v fallBack=%v removeUnused=%v", cfg.InCi, cfg.Test.FallBackOnMiss, cfg.Test.RemoveUnusedMocks)
+			}
+			if !cfg.Test.CompareAll || !cfg.Test.StrictFailure || !cfg.Test.AssertDependencies {
+				t.Fatalf("always-on settings not kept true: %+v", cfg.Test)
+			}
+			said := logs.FilterMessageSnippet("deleted settings are ignored").All()
+			if len(said) != 1 {
+				t.Fatalf("ParseFlags/ValidateFlags(%v): said %d times, want 1", args, len(said))
 			}
 		})
 	}
@@ -232,6 +236,45 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 			t.Fatalf("the notice %v does not name test.fuzzyMatch", said)
 		}
 	})
+
+	// Enterprise RegisterDeletedSettings rows with FlagSpecs register hidden
+	// flags on their target commands and emit the single ignored notice.
+	t.Run("a registered row with FlagSpecs", func(t *testing.T) {
+		saved := deletedSettings()
+		t.Cleanup(func() {
+			deletedMu.Lock()
+			deleted = saved
+			deletedMu.Unlock()
+		})
+		RegisterDeletedSettings(DeletedSetting{
+			Row: "enterprise compat",
+			FlagSpecs: []DeletedFlagSpec{
+				{Name: "auto-replay-strict-failure", Commands: []string{"record"}, Kind: DeletedFlagBool, DefaultBool: false},
+			},
+			Instead: "always on",
+		})
+		cfg := config.New()
+		core, logs := observer.New(zap.WarnLevel)
+		c := NewCmdConfigurator(zap.New(core), cfg)
+		cmd := &cobra.Command{Use: "record"}
+		if err := c.AddFlags(cmd); err != nil {
+			t.Fatalf("AddFlags: %v", err)
+		}
+		f := cmd.Flags().Lookup("auto-replay-strict-failure")
+		if f == nil || !f.Hidden {
+			t.Fatalf("enterprise FlagSpec not registered hidden: %+v", f)
+		}
+		if err := cmd.ParseFlags([]string{"--auto-replay-strict-failure"}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		if err := c.checkDeletedSettings(cmd); err != nil {
+			t.Fatalf("checkDeletedSettings: %v", err)
+		}
+		said := logs.FilterMessageSnippet("deleted settings are ignored").All()
+		if len(said) != 1 || !strings.Contains(strings.Join(toStrings(said[0].ContextMap()["ignored"]), "\n"), "--auto-replay-strict-failure") {
+			t.Fatalf("expected notice naming --auto-replay-strict-failure, got %+v", logs.All())
+		}
+	})
 }
 
 func toStrings(v interface{}) []string {
@@ -248,42 +291,63 @@ func toStrings(v interface{}) []string {
 	return nil
 }
 
-// TestDeletedFlagsRefusedAsUnknown verifies that deprecated flags removed in
-// the proven-default flip are refused directly by Cobra as unknown flags with
-// no compatibility shim.
+// TestDeletedFlagsAcceptedHiddenAndWarned verifies that deprecated flags from
+// v3.8.9 remain registered (hidden from --help), parse with their old types
+// and defaults, and never fail with "unknown flag".
 func TestDeletedFlagsRefusedAsUnknown(t *testing.T) {
-	removedTestFlags := []string{
-		"--must-pass",
-		"--max-fail-attempts=2",
-		"--flaky-check-retry=2",
-		"--mock-noise-detection",
-		"--schema-noise-detection",
-		"--health-poll-timeout=30s",
+	removedTestFlags := []struct {
+		flag       string
+		name       string
+		keepEffect bool
+	}{
+		{"--must-pass", "must-pass", false},
+		{"--max-fail-attempts=2", "max-fail-attempts", false},
+		{"--flaky-check-retry=2", "flaky-check-retry", false},
+		{"--mock-noise-detection", "mock-noise-detection", false},
+		{"--schema-noise-detection", "schema-noise-detection", false},
+		{"--health-poll-timeout=30s", "health-poll-timeout", true},
 	}
-	for _, flag := range removedTestFlags {
-		t.Run("test/"+flag, func(t *testing.T) {
-			cfg := config.New()
-			c := NewCmdConfigurator(zap.NewNop(), cfg)
+	for _, tc := range removedTestFlags {
+		t.Run("test/"+tc.flag, func(t *testing.T) {
+			cfg, logs, err := deletedRun(t, "", tc.flag)
+			if err != nil {
+				t.Fatalf("ValidateFlags(%q) = %v; want accepted", tc.flag, err)
+			}
 			cmd := &cobra.Command{Use: "test"}
-			if err := c.AddFlags(cmd); err != nil {
+			if err := NewCmdConfigurator(zap.NewNop(), config.New()).AddFlags(cmd); err != nil {
 				t.Fatalf("AddFlags: %v", err)
 			}
-			err := cmd.ParseFlags([]string{flag})
-			if err == nil || !strings.Contains(err.Error(), "unknown flag") {
-				t.Fatalf("ParseFlags(%q) = %v; want unknown flag error", flag, err)
+			f := cmd.Flags().Lookup(tc.name)
+			if f == nil || !f.Hidden {
+				t.Fatalf("flag --%s must stay registered and hidden from --help (got %+v)", tc.name, f)
+			}
+			if tc.keepEffect {
+				if cfg.Test.HealthPollTimeout.String() != "30s" {
+					t.Fatalf("health-poll-timeout was not preserved: got %v, want 30s", cfg.Test.HealthPollTimeout)
+				}
+				if len(logs.FilterMessageSnippet("deprecated settings are still honored").All()) != 1 {
+					t.Fatalf("expected 1 compatibility notice for %q, got %+v", tc.flag, logs.All())
+				}
+			} else if len(logs.FilterMessageSnippet("deleted settings are ignored").All()) != 1 {
+				t.Fatalf("expected 1 ignored notice for %q, got %+v", tc.flag, logs.All())
 			}
 		})
 	}
-	t.Run("agent/--proven", func(t *testing.T) {
+	t.Run("agent/--proven_and_--settle-reads", func(t *testing.T) {
 		cfg := config.New()
 		c := NewCmdConfigurator(zap.NewNop(), cfg)
 		cmd := &cobra.Command{Use: "agent"}
 		if err := c.AddFlags(cmd); err != nil {
 			t.Fatalf("AddFlags: %v", err)
 		}
-		err := cmd.ParseFlags([]string{"--proven"})
-		if err == nil || !strings.Contains(err.Error(), "unknown flag") {
-			t.Fatalf("ParseFlags(--proven) = %v; want unknown flag error", err)
+		for _, name := range []string{"proven", "settle-reads"} {
+			f := cmd.Flags().Lookup(name)
+			if f == nil || !f.Hidden {
+				t.Fatalf("agent --%s must stay registered and hidden (got %+v)", name, f)
+			}
+		}
+		if err := cmd.ParseFlags([]string{"--proven", "--settle-reads"}); err != nil {
+			t.Fatalf("ParseFlags(--proven --settle-reads) = %v; want nil", err)
 		}
 	})
 	for _, flag := range []string{"--strict", "--run-only=TestA"} {
@@ -296,12 +360,17 @@ func TestDeletedFlagsRefusedAsUnknown(t *testing.T) {
 			if err := c.AddFlags(cmd); err != nil {
 				t.Fatalf("AddFlags: %v", err)
 			}
-			if cmd.Flags().Lookup("strict") != nil || cmd.Flags().Lookup("run-only") != nil {
-				t.Fatalf("mock replay --help must not register deleted --strict or --run-only flags")
+			for _, name := range []string{"strict", "run-only"} {
+				f := cmd.Flags().Lookup(name)
+				if f == nil || !f.Hidden {
+					t.Fatalf("mock replay --%s must be registered and hidden (got %+v)", name, f)
+				}
 			}
-			err := cmd.ParseFlags([]string{flag})
-			if err == nil || !strings.Contains(err.Error(), "unknown flag") {
-				t.Fatalf("ParseFlags(%q) = %v; want unknown flag error", flag, err)
+			if strings.Contains(cmd.Flags().FlagUsages(), "--strict") || strings.Contains(cmd.Flags().FlagUsages(), "--run-only") {
+				t.Fatalf("mock replay --help must hide --strict and --run-only")
+			}
+			if err := cmd.ParseFlags([]string{flag}); err != nil {
+				t.Fatalf("ParseFlags(%q) = %v; want nil", flag, err)
 			}
 		})
 	}
@@ -356,32 +425,40 @@ mock:
 	}
 }
 
-// TestDeletedMockReplayConfigKeysWarnAndIgnored verifies that setting deleted
-// mock.strict / mock.runOnly in keploy.yml or env warns and clears the fields.
+// TestDeletedMockReplayConfigKeysWarnAndIgnored verifies that mock.strict is
+// ignored with a warning while mock.runOnly is kept for compatibility with a
+// notice (so existing runs do not unexpectedly select more tests).
 func TestDeletedMockReplayConfigKeysWarnAndIgnored(t *testing.T) {
 	t.Setenv("MOCK_STRICT", "true")
 	cfg, logs, err := deletedRun(t, "mock:\n  strict: true\n  runOnly:\n    - TestA\n")
 	if err != nil {
 		t.Fatalf("ValidateFlags: %v", err)
 	}
-	if cfg.Mock.Strict || len(cfg.Mock.RunOnly) != 0 {
-		t.Fatalf("deleted mock keys were not cleared: strict=%v runOnly=%v", cfg.Mock.Strict, cfg.Mock.RunOnly)
+	if cfg.Mock.Strict {
+		t.Fatalf("deleted mock.strict was not cleared: strict=%v", cfg.Mock.Strict)
 	}
 	said := logs.FilterMessageSnippet("deleted settings are ignored").All()
 	if len(said) != 1 {
 		t.Fatalf("expected 1 deleted-settings warning, got %d", len(said))
 	}
 	joined := strings.Join(toStrings(said[0].ContextMap()["ignored"]), "\n")
-	for _, want := range []string{"mock.strict", "mock.runOnly", "MOCK_STRICT"} {
+	for _, want := range []string{"mock.strict", "MOCK_STRICT"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("deleted-settings notice missing %q; got:\n%s", want, joined)
 		}
 	}
+	kept := logs.FilterMessageSnippet("deprecated settings are still honored").All()
+	if len(kept) != 1 {
+		t.Fatalf("expected 1 compatibility notice for mock.runOnly, got %d", len(kept))
+	}
+	if !strings.Contains(strings.Join(toStrings(kept[0].ContextMap()["deprecated"]), "\n"), "mock.runOnly") {
+		t.Errorf("compatibility notice missing mock.runOnly: %+v", kept[0].ContextMap())
+	}
 }
 
-// TestDeletedProvenFlipConfigKeysWarnAndIgnored verifies that setting any of
-// the six deprecated keploy.yml keys deleted by the proven-default flip emits
-// an explicit "deleted settings are ignored" warning naming each key.
+// TestDeletedProvenFlipConfigKeysWarnAndIgnored verifies that setting retired
+// keploy.yml keys emits an explicit warning, while test.healthPollTimeout stays
+// honored with a compatibility notice.
 func TestDeletedProvenFlipConfigKeysWarnAndIgnored(t *testing.T) {
 	yml := strings.Join([]string{
 		"test:",
@@ -407,10 +484,16 @@ func TestDeletedProvenFlipConfigKeysWarnAndIgnored(t *testing.T) {
 		"test.maxFlakyChecks",
 		"test.mockNoiseDetection",
 		"test.schemaNoiseDetection",
-		"test.healthPollTimeout",
 	} {
 		if !strings.Contains(joined, wantKey) {
 			t.Errorf("deleted-settings notice missing %q; got:\n%s", wantKey, joined)
 		}
+	}
+	kept := logs.FilterMessageSnippet("deprecated settings are still honored").All()
+	if len(kept) != 1 {
+		t.Fatalf("expected 1 compatibility notice for test.healthPollTimeout, got %d", len(kept))
+	}
+	if !strings.Contains(strings.Join(toStrings(kept[0].ContextMap()["deprecated"]), "\n"), "test.healthPollTimeout") {
+		t.Errorf("compatibility notice missing test.healthPollTimeout: %+v", kept[0].ContextMap())
 	}
 }

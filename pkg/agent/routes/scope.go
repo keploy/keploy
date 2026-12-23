@@ -583,12 +583,22 @@ func (a *Agent) HandleScopeGate(w http.ResponseWriter, r *http.Request) {
 	// the list for one that applies it. A run list is not part of it.
 	switch {
 	case proven && req.Run != nil:
-		writeScopeError(w, r, &models.ScopeError{
-			Status:  http.StatusUnprocessableEntity,
-			Code:    models.ScopeErrBadRequest,
-			Message: "a run list is not used: keploy skips only the tests verdicts.yaml quarantines",
-			Remedy:  "send the skip map, or nothing",
-		})
+		g, ok := a.svc.(scopeGate)
+		if !ok {
+			writeScopeError(w, r, &models.ScopeError{
+				Status:  http.StatusNotImplemented,
+				Code:    models.ScopeErrInternal,
+				Message: "this agent cannot gate which tests run",
+				Remedy:  "upgrade the keploy agent",
+			})
+			return
+		}
+		if err := g.SetScopeGate(r.Context(), req.Run, req.Reason); err != nil {
+			writeScopeError(w, r, &models.ScopeError{Status: http.StatusInternalServerError, Code: models.ScopeErrInternal, Message: err.Error()})
+			return
+		}
+		render.Status(r, http.StatusOK)
+		render.JSON(w, r, models.ScopeGateResp{V: models.ScopeProtocolVersion, Status: "ok"})
 		return
 	case proven:
 		if err := p.SetScopeSkips(r.Context(), req.Skip, req.Needs, req.SetFlags, req.CloudSet); err != nil {

@@ -4,17 +4,22 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
 
-// keploy record and keploy test drop deprecated bypassRules from keploy.yml
-// (mock.real replaces them) and refuse --pass-through-ports.
+// Case 26 / Case 37g (restored from v3.8.9): keploy record and keploy test hand
+// the agent (the kernel) only the port-only bypassRules' ports, the flag's
+// among them, and keep the rules with a host or a path for the proxy. One with
+// a host or a path on a mysqlPorts port, which no MySQL call can match, stops
+// the command at start, named.
 func TestScopedBypassRulesStayOutOfTheKernel(t *testing.T) {
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
@@ -24,14 +29,17 @@ func TestScopedBypassRulesStayOutOfTheKernel(t *testing.T) {
 	const scoped = "bypassRules:\n  - host: api.example.com\n    port: 443\n  - port: 7003\n  - path: /v1/health\n    port: 8080\n"
 	for _, command := range []string{"record", "test"} {
 		for _, tc := range []struct {
-			name    string
-			yml     string
-			args    []string
-			refused string
+			name      string
+			yml       string
+			args      []string
+			wantPorts []uint
+			wantRules int
+			refused   string
 		}{
-			{"host and path rules dropped", scoped, nil, ""},
-			{"pass-through-ports flag refused", scoped, []string{"--pass-through-ports", "7002"}, "mock.real"},
-			{"port-only rule on mysql port dropped", "mysqlPorts: [3307]\nbypassRules:\n  - port: 3307\n", nil, ""},
+			{"host and path rules", scoped, nil, []uint{7003}, 3, ""},
+			{"host and path rules, and the flag", scoped, []string{"--pass-through-ports", "7002"}, []uint{7003, 7002}, 4, ""},
+			{"a host rule on a mysql port", "mysqlPorts: [3307]\n" + scoped + "  - host: db.internal\n    port: 3307\n", nil, nil, 0, `{host: "db.internal", path: "", port: 3307}`},
+			{"a port-only rule on a mysql port", "mysqlPorts: [3307]\nbypassRules:\n  - port: 3307\n", nil, []uint{3307}, 1, ""},
 		} {
 			t.Run(command+" "+tc.name, func(t *testing.T) {
 				viper.Reset()
@@ -60,19 +68,22 @@ func TestScopedBypassRulesStayOutOfTheKernel(t *testing.T) {
 				}
 				err := c.ValidateFlags(context.Background(), cmd)
 				if tc.refused != "" {
-					if err == nil || !strings.Contains(err.Error(), tc.refused) {
-						t.Fatalf("ValidateFlags = %v, want a refusal naming %s", err, tc.refused)
+					if err == nil || !strings.Contains(err.Error(), tc.refused) || !strings.Contains(err.Error(), "{port: N}") {
+						t.Fatalf("ValidateFlags = %v, want a refusal naming %s and the port-only rule", err, tc.refused)
 					}
 					return
 				}
 				if err != nil {
 					t.Fatalf("ValidateFlags: %v", err)
 				}
-				if got := config.GetByPassPorts(cfg); len(got) != 0 {
-					t.Errorf("the kernel's ports = %v, want empty (bypassRules dropped)", got)
+				if got := config.GetByPassPorts(cfg); !slices.Equal(got, tc.wantPorts) {
+					t.Errorf("the kernel's ports = %v, want %v", got, tc.wantPorts)
 				}
-				if len(cfg.BypassRules) != 0 {
-					t.Errorf("bypassRules = %+v, want empty (bypassRules dropped)", cfg.BypassRules)
+				if len(cfg.BypassRules) != tc.wantRules {
+					t.Errorf("bypassRules = %+v, want %d of them for the proxy", cfg.BypassRules, tc.wantRules)
+				}
+				if tc.wantRules >= 3 && cfg.BypassRules[0] != (models.BypassRule{Host: "api.example.com", Port: 443}) {
+					t.Errorf("the host rule did not reach the proxy as written: %+v", cfg.BypassRules[0])
 				}
 			})
 		}

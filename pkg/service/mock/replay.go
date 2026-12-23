@@ -165,12 +165,6 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		return err
 	}
 
-	if len(m.config.Mock.RunOnly) > 0 {
-		return errors.New("--run-only is not used: select the tests with your own test command; keploy skips only the tests verdicts.yaml quarantines")
-	}
-	if m.config.Mock.Strict && !wholeRunMode.Load() {
-		return errors.New("--strict is not used: keploy's verdict fails a run on every call the recording did not answer, charged to a test or not")
-	}
 	if m.config.Mock.Strict && wholeRunMode.Load() {
 		m.logger.Info("--strict is already enabled by default in whole-run mode; every missed call fails under --on-miss fail",
 			zap.String("mock-set", name))
@@ -191,9 +185,11 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		policy = models.MissFail
 	}
 	if policy != models.MissFail && !wholeRunMode.Load() {
-		// A call served live is not a miss, so it would reach no test's
-		// evidence and no verdict: a test that called real infra would pass.
-		return fmt.Errorf("--on-miss %s is not supported: keploy judges each test by the calls the recording answers, so a miss must fail it (--on-miss fail)", policy)
+		// Case 26 compatibility: keep --on-miss passthrough|record accepted on
+		// native projects with one notice instead of refusing v3.8.9/v3.13.23
+		// command lines.
+		m.logger.Warn("--on-miss "+string(policy)+" is running in compatibility mode: calls served live are not isolated by the recording; prefer keploy.yml mock.real or --on-miss fail",
+			zap.String("mock-set", name), zap.String("on-miss", string(policy)))
 	}
 
 	m.logger.Info("Replaying mocks for your test command",
@@ -361,12 +357,19 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		}
 
 	}
-	// the deny list is the only gate: a run list
-	// (--run-only, or a wrapping build's ScopeGateSource) is not pushed.
 	var gate requestedGate
 	if err := m.pushSkips(ctx, name, skips); err != nil {
 		utils.LogError(m.logger, err, "refusing to replay", zap.String("mock-set", name))
 		return err
+	}
+	if len(m.config.Mock.RunOnly) > 0 {
+		gate = requestedGate{run: m.config.Mock.RunOnly, reason: "not in --run-only"}
+		if pusher, ok := m.instrumentation.(ScopeGatePusher); ok {
+			if err := pusher.PushScopeGate(ctx, gate.run, gate.reason); err != nil && !errors.Is(err, models.ErrScopeGateUnsupported) {
+				utils.LogError(m.logger, err, "could not install --run-only scope gate", zap.String("mock-set", name))
+				return err
+			}
+		}
 	}
 
 	// 6. Stage the whole pool as the initial serving window (BaseTime..now, no
@@ -2262,10 +2265,15 @@ type requestedGate struct {
 }
 
 // gateAllows reports whether a gate's run list lets the named test run: it, or
-// a test it is a subtest of, is listed.
+// a test it is a subtest of, is listed (matching either the full test ID or the
+// bare test name after "::").
 func gateAllows(run []string, name string) bool {
+	bare := name
+	if idx := strings.LastIndex(name, "::"); idx >= 0 {
+		bare = name[idx+2:]
+	}
 	for _, r := range run {
-		if name == r || strings.HasPrefix(name, r+"/") {
+		if name == r || strings.HasPrefix(name, r+"/") || bare == r || strings.HasPrefix(bare, r+"/") {
 			return true
 		}
 	}

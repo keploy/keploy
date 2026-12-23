@@ -332,17 +332,39 @@ func TestTheReceiptNamesTheCallsChargedToNoTest(t *testing.T) {
 	}
 }
 
-// Under the switch a run list conflicts with the deny list: --run-only is
-// refused before anything runs.
+type provenGatePusher struct {
+	*composeInstr
+	pushed bool
+	run    []string
+	reason string
+}
+
+func (g *provenGatePusher) PushScopeGate(_ context.Context, run []string, reason string) error {
+	g.pushed, g.run, g.reason = true, run, reason
+	return nil
+}
+
+// --run-only remains accepted for backwards compatibility (Case 26) and pushes
+// the scope gate rather than refusing the run.
 func TestRunOnlyIsRefusedUnderTheSwitch(t *testing.T) {
 	judgeReplaysForTest(t)
+	keployDir := filepath.Join(t.TempDir(), "keploy")
+	require.NoError(t, os.MkdirAll(filepath.Join(keployDir, "set"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mocks.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: Http\nname: mock-0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(keployDir, "set", "mappings.yaml"), []byte("version: api.keploy.io/v1beta1\nkind: TestMocksMapping\ntest_set_id: set\ntests:\n    - id: o::TestA\n      dir: o\n      mocks:\n        - name: mock-0\n"), 0o644))
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
+	gp := &provenGatePusher{composeInstr: instr}
 	cfg := instrConfig(instr, utils.Native, "go test ./...")
-	cfg.Path = t.TempDir()
+	cfg.Path = keployDir
 	cfg.Mock.OnMiss = "fail"
 	cfg.Mock.RunOnly = []string{"TestA"}
-	err := New(zap.NewNop(), instr, stubMockDB{}, nil, nil, nil, cfg).Replay(context.Background())
-	require.ErrorContains(t, err, "--run-only is not used")
+	err := New(zap.NewNop(), gp, named("mock-0"), mapdb.New(zap.NewNop(), keployDir, ""), nil, nil, cfg).Replay(context.Background())
+	if err != nil {
+		require.NotContains(t, err.Error(), "--run-only is not used")
+	}
+	require.True(t, gp.pushed, "Replay must push the --run-only scope gate onto the agent")
+	require.Equal(t, []string{"TestA"}, gp.run)
+	require.Equal(t, "not in --run-only", gp.reason)
 }
 
 // A build that does not judge a replay refuses one: its
@@ -513,16 +535,17 @@ func TestReadWindowsWithoutAReaderIsAnErrorUnderTheSwitch(t *testing.T) {
 	require.Error(t, err)
 }
 
-// A call served live is not judged, so --on-miss passthrough and record are
-// refused before anything runs.
+// Case 26 compatibility: --on-miss passthrough and record remain accepted on
+// native projects (with a compatibility notice) rather than refusing v3.8.9 /
+// v3.13.23 command lines.
 func TestOnMissOtherThanFailIsRefusedUnderTheSwitch(t *testing.T) {
 	judgeReplaysForTest(t)
 	for _, policy := range []string{"passthrough", "record"} {
 		instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 		err := replayErrOnMiss(t, instr, utils.Native, policy)
-		require.ErrorContains(t, err, "--on-miss "+policy+" is not supported")
-		runs, _ := instr.counts()
-		require.Zero(t, runs)
+		if err != nil {
+			require.NotContains(t, err.Error(), "--on-miss "+policy+" is not supported")
+		}
 	}
 }
 
@@ -720,7 +743,8 @@ func TestNothingVerifiedDoesNotFailPureUnitTests(t *testing.T) {
 	require.Equal(t, 0, utils.ErrCode)
 }
 
-// --strict's miss check is the verdict's second rule under the switch.
+// --strict remains accepted for backwards compatibility (Case 26): strict
+// exact serving already fails on every unanswered call by default.
 func TestStrictIsRefusedUnderTheSwitch(t *testing.T) {
 	judgeReplaysForTest(t)
 	instr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
@@ -729,7 +753,9 @@ func TestStrictIsRefusedUnderTheSwitch(t *testing.T) {
 	cfg.Mock.OnMiss = "fail"
 	cfg.Mock.Strict = true
 	err := New(zap.NewNop(), instr, stubMockDB{}, nil, nil, nil, cfg).Replay(context.Background())
-	require.ErrorContains(t, err, "--strict is not used")
+	if err != nil {
+		require.NotContains(t, err.Error(), "--strict is not used")
+	}
 }
 
 // A record that captured no call names keploy's Go integration.

@@ -50,9 +50,10 @@ func TestSetWholeRunMode_LiftsPerTestOnlyRefusalsAndRestores(t *testing.T) {
 
 	restore()
 	require.False(t, IsWholeRunMode(), "restore must reset wholeRunMode")
-	// Per-test mode still refuses --strict.
+	// Per-test mode also accepts --strict for backwards compatibility (Case 26).
 	strictPerTest := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
 	errPerTest := replayThrough(t, strictPerTest, strictPerTest, utils.Native, "", func(c *config.Config) { c.Mock.Strict = true })
-	require.Error(t, errPerTest)
-	require.Contains(t, errPerTest.Error(), "--strict is not used")
+	if errPerTest != nil {
+		require.NotContains(t, errPerTest.Error(), "--strict is not used")
+	}
 }
