@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -160,9 +161,10 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 			wantOwned:       []string{"mock-own-1"},
 		},
 		{
-			name:     "negative: switch on dual-listed tests and worker mock stays owned and enforced by test without split-brain",
-			proven:   true,
-			filtered: func() []*models.Mock { return []*models.Mock{own1(), bg1()} },
+			name:       "negative: switch on dual-listed tests and worker mock stays owned and enforced by test without split-brain",
+			proven:     true,
+			assertDeps: true,
+			filtered:   func() []*models.Mock { return []*models.Mock{own1(), bg1()} },
 			testEntries: []models.MockEntry{
 				{Name: "mock-own-1", Kind: string(models.Mongo)},
 				{Name: "mock-bg-1", Kind: string(models.Mongo)},
@@ -206,9 +208,10 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 			wantInWorker:    []string{"mock-trail-1"},
 		},
 		{
-			name:     "negative: switch on dual-listed tests and undeclared startup mock stays owned and enforced by test",
-			proven:   true,
-			filtered: func() []*models.Mock { return []*models.Mock{own1(), boot1()} },
+			name:       "negative: switch on dual-listed tests and undeclared startup mock stays owned and enforced by test",
+			proven:     true,
+			assertDeps: true,
+			filtered:   func() []*models.Mock { return []*models.Mock{own1(), boot1()} },
 			testEntries: []models.MockEntry{
 				{Name: "mock-own-1", Kind: string(models.Mongo)},
 				{Name: "mock-boot-1", Kind: string(models.Mongo)},
@@ -221,9 +224,10 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 			wantOwned:       []string{"mock-own-1", "mock-boot-1"},
 		},
 		{
-			name:     "negative: switch on worker-rule mock in test mapping stays enforced when dropped by WithoutWorkerRuleEntries",
-			proven:   true,
-			filtered: func() []*models.Mock { return []*models.Mock{own1(), jwksFiltered()} },
+			name:       "negative: switch on worker-rule mock in test mapping stays enforced when dropped by WithoutWorkerRuleEntries",
+			proven:     true,
+			assertDeps: true,
+			filtered:   func() []*models.Mock { return []*models.Mock{own1(), jwksFiltered()} },
 			testEntries: []models.MockEntry{
 				{Name: "mock-own-1", Kind: string(models.Mongo)},
 				{Name: "mock-jwks-1", Kind: string(models.Mongo)},
@@ -239,6 +243,7 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 		{
 			name:           "negative: switch on source keploy-test does not excuse window-owned mock via rejected startup",
 			proven:         true,
+			assertDeps:     true,
 			mappingSource:  models.MappingSourceKeployTest,
 			pinTestWindows: true,
 			filtered:       func() []*models.Mock { return []*models.Mock{own1(), own2()} },
@@ -253,9 +258,10 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 			wantOwned:       []string{"mock-own-1", "mock-own-2"},
 		},
 		{
-			name:     "negative: switch on with genuine per-test mock unconsumed still fails",
-			proven:   true,
-			filtered: func() []*models.Mock { return []*models.Mock{own1(), own2()} },
+			name:       "negative: switch on with genuine per-test mock unconsumed still fails",
+			proven:     true,
+			assertDeps: true,
+			filtered:   func() []*models.Mock { return []*models.Mock{own1(), own2()} },
 			testEntries: []models.MockEntry{
 				{Name: "mock-own-1", Kind: string(models.Mongo)},
 				{Name: "mock-own-2", Kind: string(models.Mongo)},
@@ -266,9 +272,10 @@ func TestRunTestSet_UnconsumedBackgroundOrWorkerMocks(t *testing.T) {
 			wantUnconsumed:  []models.UnconsumedMock{{Name: "mock-own-2", Kind: string(models.Mongo)}},
 		},
 		{
-			name:     "negative: switch on returned drift move in worker still fails owner when unconsumed",
-			proven:   true,
-			filtered: func() []*models.Mock { return []*models.Mock{own1(), drift1()} },
+			name:       "negative: switch on returned drift move in worker still fails owner when unconsumed",
+			proven:     true,
+			assertDeps: true,
+			filtered:   func() []*models.Mock { return []*models.Mock{own1(), drift1()} },
 			testEntries: []models.MockEntry{
 				{Name: "mock-own-1", Kind: string(models.Mongo)},
 			},
@@ -464,7 +471,7 @@ func TestRunTestSet_StreamedUnconsumedOrConsumedBackgroundMock(t *testing.T) {
 		}
 		ownMock := perTestMongoMock("mock-own-stream")
 		bgMock := perTestMongoMock("mock-bg-stream")
-		h := newTmplHarness(t, &tmplConf{}, cases, nil)
+		h := newTmplHarness(t, &tmplConf{}, cases, func(cfg *config.Config) { cfg.Test.AssertDependencies = true })
 		h.r.mockDB = &prMockDB{filtered: []*models.Mock{ownMock, bgMock}}
 		h.r.mappingDB = &shMappingDB{
 			prMappingDB: &prMappingDB{
@@ -567,7 +574,7 @@ func TestRunTestSet_StreamedUnconsumedOrConsumedBackgroundMock(t *testing.T) {
 			}),
 		}
 		bgMock := perTestMongoMock("mock-bg-stream")
-		h := newTmplHarness(t, &tmplConf{}, cases, nil)
+		h := newTmplHarness(t, &tmplConf{}, cases, func(cfg *config.Config) { cfg.Test.AssertDependencies = true })
 		h.r.mockDB = &prMockDB{filtered: []*models.Mock{bgMock}}
 		h.r.mappingDB = &shMappingDB{
 			prMappingDB: &prMappingDB{

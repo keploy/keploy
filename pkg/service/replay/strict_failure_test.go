@@ -70,6 +70,7 @@ func TestProvenSwitchVetoesTheObsoleteDemotion(t *testing.T) {
 			h.mappings.onDisk = map[string][]models.MockEntry{"test-1": {{Name: "mock-recorded", Kind: string(models.HTTP)}}}
 			hooks := prHooks{wrongBody: map[string]bool{"test-1": true}}
 			if phase == "streaming pass" {
+				h.replayer.config.Test.AssertDependencies = true
 				h.streaming("test-1")
 				// The streaming pass calls a mock set diverged when the test
 				// consumed a per-test mock its mapping does not list.

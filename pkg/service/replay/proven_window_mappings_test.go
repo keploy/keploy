@@ -192,6 +192,7 @@ func TestRunTestSetUnderTheProvenSwitchARecordedMappingStaysAsRecordWroteIt(t *t
 	h := newMappingRunHarness(t, 2)
 	pinWindows(h)
 	h.replayer.config.Test.UpdateTestMapping = true
+	h.replayer.config.Test.AssertDependencies = true
 	h.mocks.filtered = []*models.Mock{mongoMockAt("mock-1", 1010), mongoMockAt("mock-2", 2010), mongoMockAt("mock-3", 1020)}
 	db := mappingFile(t, h, map[string][]models.MockEntry{
 		"test-1": mongoEntries("mock-1"),

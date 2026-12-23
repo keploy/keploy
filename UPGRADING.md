@@ -115,7 +115,6 @@ no effect — remove them from your `keploy.yml` and CI scripts:
 | `--in-ci` | `inCi` | Read by nothing; remove the flag/key. |
 | `--compare-all` | `test.compareAll`, `compareAll` | All response body types are always compared; remove the flag/key. |
 | `--strict-failure` | `test.strictFailure`, `strictFailure` | Response failures are always `FAILED` (never demoted to `OBSOLETE`); remove the flag/key. |
-| `--assert-dependencies` | `test.assertDependencies`, `assertDependencies` | Recorded per-test dependencies are always asserted; remove the flag/key. |
 | `mock replay --strict` | `mock.strict`, `MOCK_STRICT` | `keploy mock replay` fails on every unanswered call by default; remove the flag/key/env. |
 | `mock replay --run-only` | `mock.runOnly`, `MOCK_RUNONLY` | Select tests with your own test command; remove the flag/key/env. |
 | *(no CLI flag)* | `test.strictMockWindow`, `strictMockWindow`, `KEPLOY_STRICT_MOCK_WINDOW` | Strict per-test mock window containment is always on; remove `strictMockWindow: false` and `KEPLOY_STRICT_MOCK_WINDOW=0`. |

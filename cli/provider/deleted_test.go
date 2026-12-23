@@ -68,7 +68,7 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 		{"--in-ci"}, {"--inCi"}, {"--fallBack-on-miss"}, {"--fallBackOnMiss"},
 		{"--remove-unused-mocks"}, {"--removeUnusedMocks"},
 		{"--compare-all"}, {"--compareAll"},
-		{"--strict-failure"}, {"--assert-dependencies"},
+		{"--strict-failure"},
 	} {
 		t.Run(args[0], func(t *testing.T) {
 			cfg := config.New()
@@ -87,22 +87,74 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 	t.Run("forced-true keys warn when explicitly disabled", func(t *testing.T) {
 		t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
 		t.Setenv("KEPLOY_COMPAREALL", "false")
-		cfg, logs, err := deletedRun(t, "test:\n  strictFailure: false\n  assertDependencies: false\n  strictMockWindow: false\n")
+		cfg, logs, err := deletedRun(t, "test:\n  strictFailure: false\n  strictMockWindow: false\n")
 		if err != nil {
 			t.Fatalf("ValidateFlags: %v", err)
 		}
-		if !cfg.Test.CompareAll || !cfg.Test.StrictFailure || !cfg.Test.AssertDependencies || !cfg.Test.StrictMockWindow {
+		if !cfg.Test.CompareAll || !cfg.Test.StrictFailure || !cfg.Test.StrictMockWindow {
 			t.Fatalf("forced-true keys were not restored: %+v", cfg.Test)
+		}
+		if cfg.Test.AssertDependencies {
+			t.Fatalf("AssertDependencies should default to false (Case 40e), got true")
 		}
 		said := logs.FilterMessageSnippet("deleted settings are ignored").All()
 		if len(said) != 1 {
 			t.Fatalf("said %d times, want once", len(said))
 		}
 		joined := strings.Join(toStrings(said[0].ContextMap()["ignored"]), "\n")
-		for _, want := range []string{"compareAll, from the environment's KEPLOY_COMPAREALL", "test.strictFailure", "test.assertDependencies", "test.strictMockWindow", "KEPLOY_STRICT_MOCK_WINDOW"} {
+		for _, want := range []string{"compareAll, from the environment's KEPLOY_COMPAREALL", "test.strictFailure", "test.strictMockWindow", "KEPLOY_STRICT_MOCK_WINDOW"} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("the notice does not name %q: %s", want, joined)
 			}
+		}
+	})
+
+	t.Run("assert-dependencies CLI flag and keploy.yml key bind cleanly without deleted warning", func(t *testing.T) {
+		original := NativeCommandSupported
+		t.Cleanup(func() { NativeCommandSupported = original })
+		RegisterNativeCommandSupport(func(string, string) bool { return true })
+		for _, tc := range []struct {
+			name string
+			yml  string
+			args []string
+			want bool
+		}{
+			{name: "default false", yml: "", args: nil, want: false},
+			{name: "CLI --assert-dependencies", yml: "", args: []string{"--assert-dependencies"}, want: true},
+			{name: "keploy.yml true", yml: "test:\n  assertDependencies: true\n", args: nil, want: true},
+			{name: "CLI --assert-dependencies=false overrides keploy.yml true", yml: "test:\n  assertDependencies: true\n", args: []string{"--assert-dependencies=false"}, want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				viper.Reset()
+				t.Cleanup(viper.Reset)
+				cfg := config.New()
+				core, logs := observer.New(zap.WarnLevel)
+				c := NewCmdConfigurator(zap.New(core), cfg)
+				cmd := &cobra.Command{Use: "test"}
+				if err := c.AddFlags(cmd); err != nil {
+					t.Fatalf("AddFlags: %v", err)
+				}
+				dir := writeKeployYML(t, tc.yml)
+				if err := os.MkdirAll(filepath.Join(dir, "keploy"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				args := append([]string{"--config-path", dir, "-c", "python app.py", "-p", dir}, tc.args...)
+				if err := cmd.ParseFlags(args); err != nil {
+					t.Fatalf("ParseFlags(%v): %v", args, err)
+				}
+				if err := c.PreProcessFlags(cmd); err != nil {
+					t.Fatalf("PreProcessFlags: %v", err)
+				}
+				if err := c.ValidateFlags(context.Background(), cmd); err != nil {
+					t.Fatalf("ValidateFlags: %v", err)
+				}
+				if cfg.Test.AssertDependencies != tc.want {
+					t.Fatalf("cfg.Test.AssertDependencies = %v, want %v", cfg.Test.AssertDependencies, tc.want)
+				}
+				if len(logs.FilterMessageSnippet("deleted settings are ignored").All()) != 0 {
+					t.Fatalf("assert-dependencies triggered deleted-settings warning: %v", logs.All())
+				}
+			})
 		}
 	})
 

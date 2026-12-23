@@ -790,9 +790,13 @@ func attachDepResults(
 	// run, which omitempty then keeps off the wire entirely.
 	tcResult.Result.DepsChecked = dep.Checked
 	tcResult.Result.DepsConsumed = dep.Consumed
-	// each unconsumed test mock fails the test, and
-	// its name is the evidence (unconsumed_mock).
-	tcResult.FailureInfo.UnconsumedMocks = dep.Missing
+	// Under --assert-dependencies each unconsumed test mock fails the test, and
+	// its name is the evidence (unconsumed_mock). When off (default, Case 40e),
+	// a passing test keeps missing dependencies in Result.DepResult and emits a
+	// notice rather than populating FailureInfo.UnconsumedMocks.
+	if assertDependencies {
+		tcResult.FailureInfo.UnconsumedMocks = dep.Missing
+	}
 
 	missingNames = models.MissingDepNames(dep.Rows)
 	if len(missingNames) == 0 {
@@ -859,7 +863,12 @@ func recordUnexercised(set map[string]models.TestStatus, name string, status mod
 // verdict, so the log tells the user which knob to look at instead of pointing
 // them at re-recording.
 func vetoFlagName(depAssertFail, strictFailure bool) string {
-	if depAssertFail || strictFailure {
+	switch {
+	case depAssertFail && strictFailure:
+		return "--assert-dependencies, exact serving"
+	case depAssertFail:
+		return "--assert-dependencies"
+	case strictFailure:
 		return "exact serving"
 	}
 	return ""
@@ -1044,8 +1053,15 @@ func dependencyAssertionInertMessage(reason string) string {
 //
 // The message is chosen from the reason (dependencyAssertionInertMessage)
 // because the scopes are not the same claim.
+// assertTestMocks reports whether unmade recorded per-test dependencies fail
+// a test whose response matched (Case 40e: off by default, enabled via
+// --assert-dependencies / test.assertDependencies).
+func (r *Replayer) assertTestMocks() bool {
+	return r != nil && r.config != nil && r.config.Test.AssertDependencies
+}
+
 func (r *Replayer) warnDependencyAssertionInert(testSetID string, useMappingBased, isMappingEnabled, consumedFetchFailed, _, noEligibleDeps bool, warned *bool) {
-	if warned == nil || *warned {
+	if !r.assertTestMocks() || warned == nil || *warned {
 		return
 	}
 	// The streaming pass judges its tests on their test mocks too.
@@ -1055,7 +1071,6 @@ func (r *Replayer) warnDependencyAssertionInert(testSetID string, useMappingBase
 	}
 	*warned = true
 	msg := dependencyAssertionInertMessage(reason)
-	msg = "dependency assertion" + strings.TrimPrefix(msg, "--assert-dependencies")
 	r.logger.Warn(msg,
 		zap.String("testset", testSetID),
 		zap.String("reason", reason))
@@ -1153,7 +1168,7 @@ func (r *Replayer) warnUnexercisedDependencies(testSetID string, tests map[strin
 	if passed == 0 {
 		return
 	}
-	r.logger.Warn("some tests did not exercise a dependency their recording says they use. Note that an outgoing call made AFTER the response is written is not attributable to this test's window",
+	r.logger.Warn("some tests did not exercise a dependency their recording says they use, and were not failed for it (run with --assert-dependencies to fail on this). Note that an outgoing call made AFTER the response is written is not attributable to this test's window",
 		zap.String("testset", testSetID),
 		zap.Int("tests", len(names)),
 		zap.Int("responseStillMatched", passed),

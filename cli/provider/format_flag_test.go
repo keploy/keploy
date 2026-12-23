@@ -168,19 +168,31 @@ func TestReportFormatFlagHelpListsJSON(t *testing.T) {
 	}
 }
 
-// --assert-dependencies was removed in the proven-default flip (dependency
-// assertions are always on). Passing it must be refused as an unknown flag.
+// Case 40e: --assert-dependencies is registered on `keploy test` with default
+// false so unmade recorded dependencies stay green with a notice by default,
+// and passing --assert-dependencies makes them red.
 func TestAssertDependenciesFlag(t *testing.T) {
 	cfg := config.New()
+	if cfg.Test.AssertDependencies {
+		t.Fatal("config.New().Test.AssertDependencies = true; want false by default (Case 40e)")
+	}
 	c := NewCmdConfigurator(zap.NewNop(), cfg)
 	cmd := &cobra.Command{Use: "test"}
 	if err := c.AddFlags(cmd); err != nil {
 		t.Fatalf("AddFlags: %v", err)
 	}
-	if flag := cmd.Flags().Lookup("assert-dependencies"); flag != nil {
-		t.Fatal("assert-dependencies flag must not be registered on `keploy test` after the proven-default flip")
+	flag := cmd.Flags().Lookup("assert-dependencies")
+	if flag == nil {
+		t.Fatal("assert-dependencies flag must be registered on `keploy test` (Case 40e)")
 	}
-	if err := cmd.ParseFlags([]string{"--assert-dependencies"}); err == nil || !strings.Contains(err.Error(), "unknown flag") {
-		t.Fatalf("ParseFlags(--assert-dependencies) = %v; want unknown flag error", err)
+	if flag.DefValue != "false" {
+		t.Fatalf("assert-dependencies default = %q, want \"false\"", flag.DefValue)
+	}
+	if err := cmd.ParseFlags([]string{"--assert-dependencies"}); err != nil {
+		t.Fatalf("ParseFlags(--assert-dependencies) = %v; want nil", err)
+	}
+	got, err := cmd.Flags().GetBool("assert-dependencies")
+	if err != nil || !got {
+		t.Fatalf("GetBool(assert-dependencies) = %v, %v; want true, nil", got, err)
 	}
 }

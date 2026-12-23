@@ -83,8 +83,8 @@ var (
 		},
 		{
 			Row:     "proven-default flip (always on)",
-			Flags:   []string{"compare-all", "strict-failure", "assert-dependencies"},
-			Keys:    []string{"test.compareAll", "compareAll", "test.strictFailure", "strictFailure", "test.assertDependencies", "assertDependencies", "test.strictMockWindow", "strictMockWindow"},
+			Flags:   []string{"compare-all", "strict-failure"},
+			Keys:    []string{"test.compareAll", "compareAll", "test.strictFailure", "strictFailure", "test.strictMockWindow", "strictMockWindow"},
 			EnvVars: []string{"KEPLOY_STRICT_MOCK_WINDOW"},
 			OldDefaults: map[string][]string{
 				"test.compareAll": {"false", "0"},
@@ -95,7 +95,6 @@ var (
 			Ignore: func(cfg *config.Config) {
 				cfg.Test.CompareAll = true
 				cfg.Test.StrictFailure = true
-				cfg.Test.AssertDependencies = true
 				cfg.Test.StrictMockWindow = true
 			},
 		},

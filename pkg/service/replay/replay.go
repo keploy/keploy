@@ -2697,6 +2697,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// mock names excluded from per-test unconsumed-mock assertions on both the
 	// expected and consumed sides.
 	var backgroundExcluded []string
+	var recordedWindowExpected map[string][]models.MockEntry
 	isMappingEnabled := !r.config.DisableMapping
 	r.exact = nil
 	selectedTests := matcherUtils.ArrayToMap(r.config.Test.SelectedTests[testSetID])
@@ -2964,6 +2965,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			obs.AfterMocksStored(ctx, testSetID)
 		}
 		perTestRegion = pkg.PerTestRegion(filtered)
+		if !useMappingBased {
+			recordedWindowExpected = deriveRecordedWindowExpected(testCases, filtered, startupMockNames) //nolint:contextcheck // transitive sync call to display() without ctx
+		}
 		if r.exactServing() {
 			if !isMappingEnabled {
 				r.exact = newExactPlanWithExcluded(nil, nil, passThroughMockNames, filtered, unfiltered)
@@ -4705,12 +4709,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// its misses, before the comparison, so the verdict holds it.
 			lostCapture := read.failsOnCaptureLoss()
 			// Fails this test whatever its answer says when a call of it got no
-			// recorded answer, was not captured, or a recorded call of it was not made:
-			// a comparison that matches prints no pass line for it.
-			failedOnItsOwn := earlyMissed > 0 || lostCapture || mockSetMismatch
+			// recorded answer, was not captured, or (with --assert-dependencies)
+			// a recorded call of it was not made: a comparison that matches
+			// prints no pass line for it.
+			failedOnItsOwn := earlyMissed > 0 || lostCapture || (mockSetMismatch && r.assertTestMocks())
 			// A matching answer does not pass a test the verdict fails anyway.
 			// Its comparison prints no pass line; it is compared as before.
-			noPassLine := failedOnItsOwn || resolveTestOutcome(true, mockSetMismatch, r.config.Test.NoiseStrict(), true, true).Status != models.TestStatusPassed
+			noPassLine := failedOnItsOwn || resolveTestOutcome(true, mockSetMismatch, r.config.Test.NoiseStrict(), r.assertTestMocks(), true).Status != models.TestStatusPassed
 
 			switch testCase.Kind {
 			case models.HTTP:
@@ -4850,7 +4855,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				f2dExcused = nil
 				f2dNotices = nil
 			}
-			outcome := resolveTestOutcome(testPass, mockSetMismatch, r.config.Test.NoiseStrict(), true, true)
+			outcome := resolveTestOutcome(testPass, mockSetMismatch, r.config.Test.NoiseStrict(), r.assertTestMocks(), true)
 			// A template failure is never demoted to OBSOLETE.
 			outcome = keepTemplateFailure(outcome, len(templateFailures) > 0)
 			// Under D5 (decision (f)), outgoing mock misses in T1 record/test
@@ -4901,11 +4906,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					zap.Strings("expectedMocks", filteredExpectedNames),
 					zap.Strings("actualMocks", filteredMockNames))
 			case mismatchLogDependencyReject:
-				// Rejects it, whatever the flags say.
 				r.logger.Error("a recorded call of this test was not made during its window; failing testcase even though the response matched",
 					zap.String("testcase", testCase.Name),
 					zap.String("testset", testSetID),
-					zap.String("reason", vetoFlagName(true, false)),
+					zap.String("reason", vetoFlagName(r.assertTestMocks(), false)),
 					zap.Strings("expectedMocks", filteredExpectedNames),
 					zap.Strings("actualMocks", filteredMockNames))
 			case mismatchLogIgnoredResponseMatched:
@@ -5193,10 +5197,28 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if testStatus == models.TestStatusPassed && len(f2dExcused) > 0 {
 						depAssert = clearExcusedDepAssertion(depAssert, f2dExcused)
 					}
-					_, depLevel := attachDepResults(testCaseResult, testStatus, depAssert, true)
+					_, depLevel := attachDepResults(testCaseResult, testStatus, depAssert, r.assertTestMocks())
 					recordUnexercised(depMissingTests, testCase.Name, testStatus, depLevel)
 					recordUnexercisedMocks(r.unexercisedMocksByTest, testCase.Name, depAssert.Missing, depLevel)
-					r.mockMismatchFailures.SetUnmadeOutgoingCalls(testSetID, testCase.Name, nil)
+					if !r.assertTestMocks() && testStatus == models.TestStatusPassed && perTestConsumedKnown {
+						var unmadeMissing []models.UnconsumedMock
+						if depAssert.Checked {
+							unmadeMissing = depAssert.Missing
+						} else if !useMappingBased && len(recordedWindowExpected[testCase.Name]) > 0 {
+							unmadeMissing = unmadeFromWindowExpected(recordedWindowExpected[testCase.Name], perTestConsumed, reusableMockNames, mockKindByName, mockLookup) //nolint:contextcheck // sync helper uses pre-existing display() without ctx
+						}
+						unmadeRows := buildUnmadeOutgoingCallRows(testSetID, testCase.Name, unmadeMissing, mockLookup) //nolint:contextcheck // sync helper uses pre-existing display() without ctx
+						r.mockMismatchFailures.SetUnmadeOutgoingCalls(testSetID, testCase.Name, unmadeRows)
+						if len(unmadeRows) > 0 && depAssert.Checked {
+							// The test's unmade row is its one report: what else it left
+							// unexercised that no test drives (Kafka group coordination
+							// recorded in its window by timing) folds with that row
+							// instead of adding the set-level WARN for the same test.
+							recordUnexercisedMocks(r.unexercisedMocksByTest, testCase.Name, filterTestDrivenUnconsumed(depAssert.Missing, mockLookup), depLevel)
+						}
+					} else {
+						r.mockMismatchFailures.SetUnmadeOutgoingCalls(testSetID, testCase.Name, nil)
+					}
 					switch depLevel {
 					case depLogError:
 						r.logger.Error("dependency assertion failed: an expected dependency was not observed during this test's window",
@@ -5209,7 +5231,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						// to tolerate, so a Warn here would add hundreds of new
 						// lines per run to any suite with a drifting mock pool.
 						// The test-set summary below carries the signal instead.
-						r.logger.Debug("expected dependencies were not observed during this test's window",
+						r.logger.Debug("expected dependencies were not observed during this test's window (reported only; set test.assertDependencies / --assert-dependencies to fail on this)",
 							zap.String("testcase", testCase.Name),
 							zap.String("testset", testSetID),
 							zap.Strings("missingDependencies", depAssert.LogNames))
@@ -5944,7 +5966,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 			}
 			// Said here unless the mock-set mismatch line below says it (once).
-			if len(streamUnconsumed) > 0 && !mockSetMismatch {
+			if len(streamUnconsumed) > 0 && r.assertTestMocks() && !mockSetMismatch {
 				r.logger.Error("recorded calls of this streaming test were not made during it; failing it",
 					zap.String("testcase", tc.Name),
 					zap.String("testset", testSetID),
@@ -5979,11 +6001,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 			streamTemplateFailures := reportFailures(r.streamTemplateFailures(tmplRun, &tmplCheck, &sent, streamReceived, streamComplete, httpResp, testSetID))
 			var streamOpts []httpMatcher.MatchOption
-			if len(streamTemplateFailures) > 0 || len(streamUnconsumed) > 0 || streamMissed > 0 || streamLostCapture {
+			if len(streamTemplateFailures) > 0 || (len(streamUnconsumed) > 0 && r.assertTestMocks()) || streamMissed > 0 || streamLostCapture {
 				streamOpts = append(streamOpts, httpMatcher.WithoutPassLine())
 			}
 			testPass, testResult := r.compareHTTPResp(expectedStream, httpResp, testSetID, emitFailureLogs, streamOpts...)
-			if len(streamUnconsumed) > 0 || streamMissed > 0 || streamLostCapture {
+			if (len(streamUnconsumed) > 0 && r.assertTestMocks()) || streamMissed > 0 || streamLostCapture {
 				testPass = false
 			}
 			if testResult == nil {
@@ -6064,10 +6086,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						zap.String("kept_failed_by", vetoTemplateFailure),
 						zap.Strings("expectedMocks", reportedExpected),
 						zap.Strings("actualMocks", mockNames))
-				} else if len(streamUnconsumed) > 0 || streamCallsMissed > 0 || streamLostCapture {
+				} else if (len(streamUnconsumed) > 0 && r.assertTestMocks()) || streamCallsMissed > 0 || streamLostCapture {
 					reason := vetoUnconsumedTestMock
 					switch {
-					case len(streamUnconsumed) > 0:
+					case len(streamUnconsumed) > 0 && r.assertTestMocks():
 					case streamCallsMissed > 0:
 						reason = vetoUnmatchedCall
 					default:
@@ -6190,7 +6212,35 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if testStatus == models.TestStatusObsolete {
 					testCaseResult.FailureInfo.MappingStale = mappingStaleReason
 				}
-				attachStreamDepResults(testCaseResult, testStatus, expectedTestMockMappings[tc.Name], consumedMocks, streamArmed && streamConsumedErr == nil, withExcusedNames(reusableMockNames, streamF2dExcused), mockKindByName, mockLookup)
+				streamDepAssert, streamDepLevel := attachStreamDepResults(testCaseResult, testStatus, expectedTestMockMappings[tc.Name], consumedMocks, streamArmed && streamConsumedErr == nil, withExcusedNames(reusableMockNames, streamF2dExcused), mockKindByName, mockLookup, r.assertTestMocks()) //nolint:contextcheck // transitive sync call to display() without ctx
+				recordUnexercised(depMissingTests, tc.Name, testStatus, streamDepLevel)
+				recordUnexercisedMocks(r.unexercisedMocksByTest, tc.Name, streamDepAssert.Missing, streamDepLevel)
+				if !r.assertTestMocks() && testStatus == models.TestStatusPassed && streamArmed && streamConsumedErr == nil {
+					var unmadeMissing []models.UnconsumedMock
+					if streamDepAssert.Checked {
+						unmadeMissing = streamDepAssert.Missing
+					}
+					unmadeRows := buildUnmadeOutgoingCallRows(testSetID, tc.Name, unmadeMissing, mockLookup) //nolint:contextcheck // sync helper uses pre-existing display() without ctx
+					r.mockMismatchFailures.SetUnmadeOutgoingCalls(testSetID, tc.Name, unmadeRows)
+					if len(unmadeRows) > 0 && streamDepAssert.Checked {
+						recordUnexercisedMocks(r.unexercisedMocksByTest, tc.Name, filterTestDrivenUnconsumed(streamDepAssert.Missing, mockLookup), streamDepLevel)
+					}
+				} else {
+					r.mockMismatchFailures.SetUnmadeOutgoingCalls(testSetID, tc.Name, nil)
+				}
+				switch streamDepLevel {
+				case depLogError:
+					r.logger.Error("dependency assertion failed: an expected dependency was not observed during this streaming test's window",
+						zap.String("testcase", tc.Name),
+						zap.String("testset", testSetID),
+						zap.Strings("missingDependencies", streamDepAssert.LogNames))
+				case depLogDebug:
+					r.logger.Debug("expected dependencies were not observed during this streaming test's window (reported only; set test.assertDependencies / --assert-dependencies to fail on this)",
+						zap.String("testcase", tc.Name),
+						zap.String("testset", testSetID),
+						zap.Strings("missingDependencies", streamDepAssert.LogNames))
+				case depLogNone:
+				}
 				if r.exact != nil && len(r.exact.absentUnmapped[tc.Name]) > 0 && r.agentServesConcurrent() {
 					notice := fmt.Sprintf("%s is not in mappings.yaml: answered from the whole test set", tc.Name)
 					testCaseResult.MappingNotice = notice

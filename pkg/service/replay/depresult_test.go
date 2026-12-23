@@ -1073,7 +1073,7 @@ func TestResolveTestOutcome(t *testing.T) {
 			want: testOutcome{
 				Status: models.TestStatusFailed, FailsTestSet: true,
 				RecordMismatch: true, Log: mismatchLogVetoedFailure,
-				VetoFlags: "exact serving", DepAssertFail: true,
+				VetoFlags: "--assert-dependencies", DepAssertFail: true,
 			},
 		},
 		{
@@ -1091,7 +1091,7 @@ func TestResolveTestOutcome(t *testing.T) {
 			want: testOutcome{
 				Status: models.TestStatusFailed, FailsTestSet: true,
 				RecordMismatch: true, Log: mismatchLogVetoedFailure,
-				VetoFlags: "exact serving", DepAssertFail: true,
+				VetoFlags: "--assert-dependencies, exact serving", DepAssertFail: true,
 			},
 		},
 	}
@@ -1717,9 +1717,9 @@ func TestVetoFlagName(t *testing.T) {
 		want          string
 	}{
 		{want: ""},
-		{depAssertFail: true, want: "exact serving"},
+		{depAssertFail: true, want: "--assert-dependencies"},
 		{strictFailure: true, want: "exact serving"},
-		{depAssertFail: true, strictFailure: true, want: "exact serving"},
+		{depAssertFail: true, strictFailure: true, want: "--assert-dependencies, exact serving"},
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, vetoFlagName(tt.depAssertFail, tt.strictFailure))
@@ -1757,7 +1757,7 @@ func TestWarnUnexercisedDependencies_ClaimsOnlyWhatTheDataSupports(t *testing.T)
 		t.Fatalf("expected exactly one summary WARN, got %d: %v", len(entries), entries)
 	}
 	msg := entries[0].Message
-	for _, banned := range []string{"never made", "the response still matched, so", "--assert-dependencies"} {
+	for _, banned := range []string{"never made", "the response still matched, so"} {
 		if strings.Contains(msg, banned) {
 			t.Errorf("the summary unexpectedly claims %q:\n%s", banned, msg)
 		}

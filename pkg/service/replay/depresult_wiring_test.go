@@ -202,7 +202,7 @@ func TestRunTestSetWiring(t *testing.T) {
 			// the veto is read through r.strictFailure(), which answers for the
 			// knob AND for the proven switch that turns it on for everyone.
 			want: []string{"resolveTestOutcome", "testPass", "mockSetMismatch",
-				"NoiseStrict", "true"},
+				"NoiseStrict", "assertTestMocks", "true"},
 			why: "resolveTestOutcome is where --assert-dependencies turns a PASSED-and-green test into a " +
 				"FAILED-and-red one. Passing anything other than the raw testPass and the three knobs " +
 				"silently removes a promotion.",
@@ -224,7 +224,7 @@ func TestRunTestSetWiring(t *testing.T) {
 		{
 			name: "the rows are attached to the persisted result",
 			call: "attachDepResults",
-			want: []string{"testCaseResult", "testStatus", "depAssert", "true"},
+			want: []string{"testCaseResult", "testStatus", "depAssert", "assertTestMocks"},
 			why: "Without this call the rows are computed and thrown away: nothing reaches the report, " +
 				"JUnit, --format json, or the DEPENDENCY_MISSING category.",
 		},
@@ -306,6 +306,80 @@ func TestStreamingPathDoesNotWriteDepResults(t *testing.T) {
 		t.Fatalf("expected exactly one attachDepResults call in RunTestSet, found %d", len(calls))
 	}
 	_ = posOfCall(t, fn, "attachStreamDepResults")
+}
+
+// Case 40e (SELF-REVIEW rule #7): EVERY non-test caller of attachDepResults
+// and attachStreamDepResults in pkg/service/replay must thread the runtime
+// assertDependencies flag (assertTestMocks / assertDependencies), never a
+// hardcoded boolean literal.
+func TestEveryAttachDepResultsCallerThreadsAssertDependencies(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	fset := token.NewFileSet()
+	var attachCount, streamCount int
+	for _, entry := range entries {
+		fname := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(fname, ".go") || strings.HasSuffix(fname, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, fname, nil, 0)
+		if err != nil {
+			t.Fatalf("ParseFile(%s): %v", fname, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			var name string
+			switch fun := call.Fun.(type) {
+			case *ast.Ident:
+				name = fun.Name
+			case *ast.SelectorExpr:
+				name = fun.Sel.Name
+			default:
+				return true
+			}
+			if name != "attachDepResults" && name != "attachStreamDepResults" {
+				return true
+			}
+			if name == "attachDepResults" {
+				attachCount++
+			} else {
+				streamCount++
+			}
+			if len(call.Args) == 0 {
+				t.Errorf("%s: %s called with 0 args", fset.Position(call.Pos()), name)
+				return true
+			}
+			last := call.Args[len(call.Args)-1]
+			if lit, ok := last.(*ast.Ident); ok && (lit.Name == "true" || lit.Name == "false") {
+				t.Errorf("%s (%s): %s hardcodes assertDependencies=%s instead of threading r.assertTestMocks()/assertDependencies",
+					fname, fset.Position(call.Pos()), name, lit.Name)
+				return true
+			}
+			idents := map[string]bool{}
+			ast.Inspect(last, func(an ast.Node) bool {
+				if id, ok := an.(*ast.Ident); ok {
+					idents[id.Name] = true
+				}
+				return true
+			})
+			if !idents["assertTestMocks"] && !idents["assertDependencies"] {
+				t.Errorf("%s (%s): %s final arg does not thread assertTestMocks/assertDependencies (idents=%v)",
+					fname, fset.Position(call.Pos()), name, sortedKeys(idents))
+			}
+			return true
+		})
+	}
+	if attachCount < 2 {
+		t.Fatalf("expected at least 2 non-test attachDepResults callers (main loop + attachStreamDepResults), found %d", attachCount)
+	}
+	if streamCount < 1 {
+		t.Fatalf("expected at least 1 non-test attachStreamDepResults caller, found %d", streamCount)
+	}
 }
 
 // ancestorsOf returns the node chain from fn down to the innermost node whose

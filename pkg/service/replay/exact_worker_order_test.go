@@ -213,6 +213,7 @@ func TestTheEndOfEachPassTellsTheAgentWhatTheRunPassed(t *testing.T) {
 			// test-1 fails (the harness's application consumes none of
 			// its mock-a), so the passing ones run again.
 			h.replayer.config.RetryPassing = tc.retry
+			h.replayer.config.Test.AssertDependencies = tc.retry
 			h.instr.stopAppAfterNUpdates = tc.stopNth
 			if tc.unsaved != "" {
 				h.report.failInsertOf = map[string]error{tc.unsaved: errors.New("report store is unwritable")}

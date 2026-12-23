@@ -194,6 +194,7 @@ func TestExactServing_HonorsDisableMappingSharedPool(t *testing.T) {
 // it did not make; the rest of the set runs.
 func TestUnderTheSwitchAMappedMockTheSetLacksFailsItsTestCase(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
+	h.replayer.config.Test.AssertDependencies = true
 	pinWindows(h)
 	h.mocks.filtered = []*models.Mock{{Name: "mock-a", Kind: models.HTTP}}
 	mappingFile(t, h, map[string][]models.MockEntry{"test-1": mongoEntries("mock-a", "mock-9")})

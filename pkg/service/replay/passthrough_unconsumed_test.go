@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -133,6 +134,7 @@ func TestRunTestSet_OldRecordingElasticAPMMockNotUnconsumed(t *testing.T) {
 		{
 			name:           "proven on with elastic-apm-v2-events off still asserts recorded APM mock",
 			proven:         true,
+			assertDeps:     true,
 			extraMock:      apmPort8200,
 			passThroughOff: true,
 			wantSetStatus:  models.TestSetStatusFailed,
@@ -142,6 +144,7 @@ func TestRunTestSet_OldRecordingElasticAPMMockNotUnconsumed(t *testing.T) {
 		{
 			name:           "proven on still asserts app JSON POST /intake/v2/events on 8080",
 			proven:         true,
+			assertDeps:     true,
 			extraMock:      appJSON8080,
 			wantSetStatus:  models.TestSetStatusFailed,
 			wantTestStatus: models.TestStatusFailed,
@@ -224,7 +227,7 @@ func TestRunTestSet_StreamedOldRecordingElasticAPMMockNotUnconsumed(t *testing.T
 				"http://apm-server:8200/intake/v2/events",
 				map[string]string{"Host": "apm-server:8200", "Content-Type": "application/x-ndjson"},
 			)
-			h := newTmplHarness(t, conf, cases, nil)
+			h := newTmplHarness(t, conf, cases, func(cfg *config.Config) { cfg.Test.AssertDependencies = true })
 			h.r.mockDB = &prMockDB{filtered: []*models.Mock{apmMock}}
 			if disable {
 				h.r.config.Record.PassThroughHosts = []models.PassThroughRule{{ID: "elastic-apm-v2-events", Mode: models.PassThroughOff}}

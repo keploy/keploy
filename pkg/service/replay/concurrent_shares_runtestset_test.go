@@ -140,7 +140,7 @@ func shareRun(t *testing.T, test config.Test, serves bool, calls ...map[string]s
 	c1.TestModeInfo = models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true}
 	c2.TestModeInfo = c1.TestModeInfo
 	h := newTmplHarness(t, &tmplConf{}, cases, func(c *config.Config) {
-		c.Test.Learn, c.Test.ShareConcurrent = test.Learn, test.ShareConcurrent
+		c.Test.Learn, c.Test.ShareConcurrent, c.Test.AssertDependencies = test.Learn, test.ShareConcurrent, test.AssertDependencies
 	})
 	h.r.mockDB = shMockDB{&prMockDB{filtered: []*models.Mock{c1, c2}}}
 	h.r.mappingDB = &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
@@ -189,8 +189,8 @@ func TestRunTestSet_TheFullRoundSharesTheRecordingsOfTestsRecordedTogether(t *te
 // after them pins what a shared round settles, so their verdicts are strict
 // keploy test's, test for test, which CI gives too.
 func TestRunTestSet_ALearnRoundThatPinsNothingSharesNothing(t *testing.T) {
-	strict, _ := shareRun(t, config.Test{}, true)
-	learnOnly, instr := shareRun(t, config.Test{Learn: true}, true)
+	strict, _ := shareRun(t, config.Test{AssertDependencies: true}, true)
+	learnOnly, instr := shareRun(t, config.Test{Learn: true, AssertDependencies: true}, true)
 	if instr.shared != 0 {
 		t.Fatalf("a learn round that pins nothing named shared recordings %d times", instr.shared)
 	}

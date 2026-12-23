@@ -3,10 +3,13 @@ package replay
 import (
 	"bytes"
 	"context"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -206,6 +209,7 @@ func TestUnmadeRecordedOutgoingCallEdgeCases(t *testing.T) {
 		pinWindows(h)
 		h.replayer.config.Command = "./app"
 		h.replayer.config.CommandType = string(utils.Native)
+		h.replayer.config.Test.AssertDependencies = true
 		produce := kafkaProduceMock("mock-kafka-produce-3", "order-events", "kafka:9092", attrAt(1040))
 		h.mocks.filtered = []*models.Mock{produce}
 		h.mappings.exists = true
@@ -719,50 +723,154 @@ func (noopUnmadePayloadSource) LoadPayload(context.Context, models.PayloadAt) (*
 func (noopUnmadePayloadSource) SetPayloadMutator(models.PayloadMutator) {}
 func (noopUnmadePayloadSource) PayloadMutator() models.PayloadMutator   { return nil }
 
-func filterTestDrivenUnconsumed(missing []models.UnconsumedMock, lookup map[string]mockDisplayInfo) []models.UnconsumedMock {
-	if len(missing) == 0 {
-		return nil
-	}
-	out := make([]models.UnconsumedMock, 0, len(missing))
-	for _, m := range missing {
-		info, ok := lookup[m.Name]
-		if ok && !info.testDriven {
-			continue
+// Case 40e: assertDependencies is off by default as today — a test with a
+// matching response whose recorded per-test dependency was not made stays
+// green (PASSED, exit 0) and emits a notice; enabling --assert-dependencies /
+// AssertDependencies=true turns that exact same test red (FAILED, exit 1).
+func TestCase40e_AssertDependenciesOffByDefaultGreenWithNotice_FlagMakesRed(t *testing.T) {
+	for _, assertDeps := range []bool{false, true} {
+		label := "default_off_green_with_notice"
+		if assertDeps {
+			label = "flag_on_red"
 		}
-		out = append(out, m)
-	}
-	return out
-}
+		t.Run(label, func(t *testing.T) {
+			h := newPartialRunHarness(t, 1, 0)
+			h.cases[0].Name = "post-api-v1-orders-3"
+			pinWindows(h)
+			h.replayer.config.Command = "./app"
+			h.replayer.config.CommandType = string(utils.Native)
+			h.replayer.config.Test.AssertDependencies = assertDeps
 
-func buildUnmadeOutgoingCallRows(
-	testSetID, testID string,
-	missing []models.UnconsumedMock,
-	lookup map[string]mockDisplayInfo,
-) []TestFailure {
-	missing = filterTestDrivenUnconsumed(missing, lookup)
-	if len(missing) == 0 {
-		return nil
-	}
-	rows := make([]TestFailure, 0, len(missing))
-	for _, m := range missing {
-		info := lookup[m.Name]
-		proto := strings.TrimSpace(info.protocol)
-		if proto == "" {
-			proto = strings.TrimSpace(m.Kind)
-		}
-		summary := shapeUnmadeSummary(proto, info.summaryOf(), m.Name)
-		dest := unmadeDestination(info)
-		rows = append(rows, TestFailure{
-			TestSetID:     testSetID,
-			TestID:        testID,
-			FailureReason: unmadeCallReason,
-			MismatchReport: &models.MockMismatchReport{
-				Protocol:      proto,
-				ActualSummary: summary,
-				Destination:   dest,
-				ClosestMock:   m.Name,
-			},
+			produce := kafkaProduceMock("mock-kafka-produce-3", "order-events", "kafka:9092", attrAt(1040))
+			h.mocks.filtered = []*models.Mock{produce}
+			h.mappings.exists = true
+			h.mappings.onDisk = map[string][]models.MockEntry{
+				"post-api-v1-orders-3": {{Name: "mock-kafka-produce-3", Kind: string(models.KAFKA)}},
+			}
+			// App returns matching response, never calls Kafka (0 consumed mocks).
+			h.replayer.hookImpl = prHooks{}
+
+			var consoleBuf bytes.Buffer
+			h.replayer.console = &consoleBuf
+			core, logs := observer.New(zapcore.InfoLevel)
+			h.replayer.logger = zap.New(core)
+
+			saved := utils.ErrCode
+			utils.ErrCode = 0
+			t.Cleanup(func() { utils.ErrCode = saved })
+
+			ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
+			defer cancel()
+			_ = h.replayer.Start(ctx)
+
+			got := resultOf(t, h, "post-api-v1-orders-3")
+			if !assertDeps {
+				if utils.ErrCode != 0 {
+					t.Fatalf("default assertDependencies=false must keep exit 0, got %d", utils.ErrCode)
+				}
+				if got.Status != models.TestStatusPassed {
+					t.Fatalf("default assertDependencies=false: status=%s, want PASSED", got.Status)
+				}
+				// Must surface a notice (WARN or OUTGOING CALL DIFFS).
+				warned := false
+				for _, e := range logs.All() {
+					if e.Level == zapcore.WarnLevel && (strings.Contains(e.Message, "did not exercise a dependency") || strings.Contains(e.Message, "unmade")) {
+						warned = true
+					}
+				}
+				if !warned && !strings.Contains(consoleBuf.String(), "OUTGOING CALL DIFFS") {
+					t.Fatalf("default assertDependencies=false emitted no notice! logs=%v console=%q", logs.All(), consoleBuf.String())
+				}
+			} else {
+				if utils.ErrCode == 0 {
+					t.Fatalf("assertDependencies=true must fail the run (non-zero exit), got 0")
+				}
+				if got.Status != models.TestStatusFailed {
+					t.Fatalf("assertDependencies=true: status=%s, want FAILED", got.Status)
+				}
+			}
 		})
 	}
-	return rows
+
+	// Streaming HTTP path (Case 40e Blocker 1 regression): attachStreamDepResults
+	// must thread r.assertTestMocks() so a streaming test with matching frames
+	// and an unmade recorded per-test dependency stays PASSED (exit 0, empty
+	// FailureInfo.UnconsumedMocks, populated Result.DepResult + notice) when
+	// AssertDependencies=false, and FAILS (non-zero exit) when true.
+	for _, assertDeps := range []bool{false, true} {
+		label := "streaming_default_off_green_with_notice"
+		if assertDeps {
+			label = "streaming_flag_on_red"
+		}
+		t.Run(label, func(t *testing.T) {
+			const body = "{\"ok\":1}\n"
+			app := newTmplApp(t, func(_ *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/feed", func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, body)
+				})
+			})
+			cases := []*models.TestCase{
+				tmplCase(1, app.addr, "GET", "/feed", nil, "", models.HTTPResp{
+					StatusCode: 200, StatusMessage: "OK",
+					Header:     map[string]string{"Content-Type": "application/x-ndjson", "Date": "Mon, 05 Oct 2026 10:00:00 GMT"},
+					Body:       body,
+					StreamBody: []models.HTTPStreamChunk{{Data: []models.HTTPStreamDataField{{Key: "raw", Value: body}}}},
+				}),
+			}
+			produce := kafkaProduceMock("mock-kafka-stream-1", "stream-events", "kafka:9092", attrAt(1040))
+			h := newTmplHarness(t, &tmplConf{}, cases, func(cfg *config.Config) {
+				cfg.Test.AssertDependencies = assertDeps
+			})
+			h.r.mockDB = &prMockDB{filtered: []*models.Mock{produce}}
+			h.r.mappingDB = &shMappingDB{
+				prMappingDB: &prMappingDB{
+					exists: true,
+					onDisk: map[string][]models.MockEntry{"test-1": {{Name: "mock-kafka-stream-1", Kind: string(models.KAFKA)}}},
+				},
+				mapping: &models.Mapping{
+					TestCases: []models.MappedTestCase{{ID: "test-1", Mocks: []models.MockEntry{{Name: "mock-kafka-stream-1", Kind: string(models.KAFKA)}}}},
+				},
+			}
+			var consoleBuf bytes.Buffer
+			h.r.console = &consoleBuf
+			core, logs := observer.New(zapcore.InfoLevel)
+			h.r.logger = zap.New(core)
+
+			status := h.run(t)
+			got := h.result(t, "test-1")
+			if !assertDeps {
+				if status != models.TestSetStatusPassed {
+					t.Fatalf("streaming default assertDependencies=false: set status=%s, want PASSED", status)
+				}
+				if got.Status != models.TestStatusPassed {
+					t.Fatalf("streaming default assertDependencies=false: status=%s, want PASSED", got.Status)
+				}
+				if len(got.FailureInfo.UnconsumedMocks) != 0 {
+					t.Fatalf("streaming default assertDependencies=false must leave FailureInfo.UnconsumedMocks empty, got %v", got.FailureInfo.UnconsumedMocks)
+				}
+				if len(got.Result.DepResult) == 0 {
+					t.Fatal("streaming default assertDependencies=false must populate Result.DepResult")
+				}
+				warned := false
+				for _, e := range logs.All() {
+					if e.Level == zapcore.WarnLevel && (strings.Contains(e.Message, "did not exercise a dependency") || strings.Contains(e.Message, "unmade")) {
+						warned = true
+					}
+				}
+				unmade := h.r.mockMismatchFailures.GetUnmadeOutgoingCalls()
+				if !warned && len(unmade) == 0 && !strings.Contains(consoleBuf.String(), "OUTGOING CALL DIFFS") {
+					t.Fatalf("streaming default assertDependencies=false emitted no notice! logs=%v unmade=%v console=%q", logs.All(), unmade, consoleBuf.String())
+				}
+			} else {
+				if status != models.TestSetStatusFailed {
+					t.Fatalf("streaming assertDependencies=true: set status=%s, want FAILED", status)
+				}
+				if got.Status != models.TestStatusFailed {
+					t.Fatalf("streaming assertDependencies=true: status=%s, want FAILED", got.Status)
+				}
+			}
+		})
+	}
 }

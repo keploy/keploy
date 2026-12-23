@@ -60,6 +60,7 @@ func TestUnderTheSwitchASetWithNoMappingsOwnsWhatItsWindowsHeld(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fastWorkerWait(t)
 			h := newPartialRunHarness(t, 2, 0)
+			h.replayer.config.Test.AssertDependencies = true
 			pinWindows(h)
 			core, logs := observer.New(zap.InfoLevel)
 			h.replayer.logger = zap.New(core)
@@ -132,6 +133,7 @@ func (m skippingMockDB) GetTestSetMocks(context.Context, string, time.Time, time
 // for it; one that never recorded it is not.
 func TestUnderTheSwitchATestOwnsADocumentTheDecodersSkipped(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
+	h.replayer.config.Test.AssertDependencies = true
 	pinWindows(h)
 	h.mocks.filtered = []*models.Mock{httpAt("mock-a", 1010), httpAt("mock-b", 2010)}
 	h.replayer.mockDB = skippingMockDB{prMockDB: h.mocks, skipped: []models.WindowedMock{
@@ -159,6 +161,7 @@ func TestUnderTheSwitchAMappingKeployTestWroteIsNotTrusted(t *testing.T) {
 	made := map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}}
 
 	on := newPartialRunHarness(t, 1, 0)
+	on.replayer.config.Test.AssertDependencies = true
 	pinWindows(on)
 	db := mappingFile(t, on, nil)
 	if err := db.Insert(context.Background(), &models.Mapping{
@@ -291,6 +294,7 @@ func TestUnderTheSwitchATestIsJudgedForItsGenericExchanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 1, 0)
+			h.replayer.config.Test.AssertDependencies = true
 			pinWindows(h)
 			h.mocks.filtered = []*models.Mock{
 				genericAt("mock-hello", 1010, models.MetadataLifetimeSession),
@@ -900,6 +904,7 @@ func TestUnderTheSwitchAFailedReadOfTheWorkerScopeLeavesTheSetUnjudged(t *testin
 func TestUnderTheSwitchAFailedSetDoesNotWaitForItsWorkerScope(t *testing.T) {
 	fastWorkerWait(t)
 	h := newPartialRunHarness(t, 1, 0)
+	h.replayer.config.Test.AssertDependencies = true
 	pinWindows(h)
 	h.replayer.config.Command = "./app"
 	core, logs := observer.New(zap.InfoLevel)

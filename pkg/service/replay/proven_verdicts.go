@@ -525,12 +525,14 @@ func holdEvidenceFloor(results []models.TestResult, before *hookSnapshot) ([]mod
 	return results, held
 }
 
-// AttachStreamDepResults writes a streamed test's dependency rows, under the
-// exact serving: the same rows, category and unconsumed mocks a main-loop test
-// gets (buildDepResults, attachDepResults), from the same inputs its verdict
-// read (unconsumedTestMocks).
-func attachStreamDepResults(result *models.TestResult, status models.TestStatus, expected []models.MockEntry, consumed []models.MockState, valid bool, excluded map[string]bool, kinds map[string]models.Kind, lookup map[string]mockDisplayInfo) {
-	attachDepResults(result, status, buildDepResults(expected, consumed, valid, excluded, kinds, lookup), true)
+// AttachStreamDepResults writes a streamed test's dependency rows: the same
+// rows, category and (when assertDependencies is true) unconsumed mocks a
+// main-loop test gets (buildDepResults, attachDepResults), from the same
+// inputs its verdict read (unconsumedTestMocks).
+func attachStreamDepResults(result *models.TestResult, status models.TestStatus, expected []models.MockEntry, consumed []models.MockState, valid bool, excluded map[string]bool, kinds map[string]models.Kind, lookup map[string]mockDisplayInfo, assertDependencies bool) (depAssertion, depLogLevel) {
+	summary := buildDepResults(expected, consumed, valid, excluded, kinds, lookup)
+	_, level := attachDepResults(result, status, summary, assertDependencies)
+	return summary, level
 }
 
 // noteConsumers records that test consumed each of consumed: each mock its

@@ -45,7 +45,7 @@ func TestAnAnswerTheClientNeverReadIsNoCallTheVerdictRequires(t *testing.T) {
 			h := newPartialRunHarness(t, 1, 0)
 			pinWindows(h)
 			h.replayer.config.Command = "./app"
-			h.replayer.config.Test.AssertDependencies = !tc.on
+			h.replayer.config.Test.AssertDependencies = true
 			core, logs := observer.New(zap.InfoLevel)
 			h.replayer.logger = zap.New(core)
 			h.mocks.filtered = []*models.Mock{unreadAt("mock-unread-boot", 500), httpAt("mock-a", 1010), unreadAt("mock-unread-in-test", 1020)}

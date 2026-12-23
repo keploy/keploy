@@ -301,14 +301,11 @@ func TestMissingDepLogNamesAndUnmadeRowsNeverLeakSecrets(t *testing.T) {
 func TestReplayRunDepLogsWriteNoSecretAtAnyLevel(t *testing.T) {
 	cases := adversarialCredCases()
 	for _, row := range []struct{ proven, assertDeps bool }{{true, false}, {true, true}} {
-		proven, assertDeps := row.proven, row.assertDeps
-		errorLine := assertDeps || proven
+		assertDeps := row.assertDeps
+		errorLine := assertDeps
 		mode := "debug_reported_only"
 		if assertDeps {
 			mode = "error_assert_dependencies"
-		}
-		if proven {
-			mode = "error_proven_switch"
 		}
 		t.Run(mode, func(t *testing.T) {
 			// Split across batches <= depMissingRowCap so every non-DNS mock is

@@ -75,6 +75,7 @@ func resultOf(t *testing.T, h *prRun, name string) models.TestResult {
 // consume it, and fails, and so does its set.
 func TestRunTestSet_UnconsumedTestMockFailsTheTest(t *testing.T) {
 	h := newPartialRunHarness(t, 1, 0)
+	h.replayer.config.Test.AssertDependencies = true
 	if m := sessionTierHTTP("mock-1"); m.TestModeInfo.Lifetime != models.LifetimeSession {
 		t.Fatalf("precondition: the fixture must be session-tier, got %s", m.TestModeInfo.Lifetime)
 	}
@@ -209,6 +210,7 @@ func TestRunTestSet_HookVerdictsDriveTheSet(t *testing.T) {
 // The streaming pass owns test mocks too.
 func TestRunTestSet_StreamingTestFailsOnAnUnconsumedTestMock(t *testing.T) {
 	h := newPartialRunHarness(t, 1, 0)
+	h.replayer.config.Test.AssertDependencies = true
 	h.streaming("test-1")
 	mappedTo(h, sessionTierHTTP("mock-1"))
 
@@ -447,7 +449,7 @@ func TestRunTestSet_AStreamedTestWithAnUnconsumedTestMockIsNeverObsolete(t *test
 					StreamBody: []models.HTTPStreamChunk{{Data: []models.HTTPStreamDataField{{Key: "raw", Value: expected}}}},
 				}),
 			}
-			h := newTmplHarness(t, conf, cases, nil)
+			h := newTmplHarness(t, conf, cases, func(cfg *config.Config) { cfg.Test.AssertDependencies = true })
 			h.r.mappingDB = &mappedDB{tests: map[string][]models.MockEntry{"test-1": {{Name: "mock-1", Kind: string(models.HTTP)}}}}
 			h.r.hookImpl = &consumingHooks{TestHooks: h.r.hookImpl}
 			core, logs := observer.New(zap.DebugLevel)
@@ -483,10 +485,17 @@ func TestRunTestSet_AStreamedTestWithAnUnconsumedTestMockIsNeverObsolete(t *test
 // The veto of an OBSOLETE demotion names "exact serving", whatever flags were
 // passed.
 func TestVetoFlagNameNamesTheSwitch(t *testing.T) {
-	const want = "exact serving"
-	for _, v := range [][2]bool{{true, false}, {false, true}, {true, true}} {
-		if got := vetoFlagName(v[0], v[1]); got != want {
-			t.Fatalf("vetoFlagName%v = %q, want %q", v, got, want)
+	cases := []struct {
+		v    [2]bool
+		want string
+	}{
+		{[2]bool{true, false}, "--assert-dependencies"},
+		{[2]bool{false, true}, "exact serving"},
+		{[2]bool{true, true}, "--assert-dependencies, exact serving"},
+	}
+	for _, tc := range cases {
+		if got := vetoFlagName(tc.v[0], tc.v[1]); got != tc.want {
+			t.Fatalf("vetoFlagName%v = %q, want %q", tc.v, got, tc.want)
 		}
 	}
 	if got := vetoFlagName(false, false); got != "" {
@@ -529,12 +538,12 @@ func TestWarnDependencyAssertionInertUnderTheSwitch(t *testing.T) {
 		instrument, streaming bool
 		want                  string
 	}{
-		{"not instrument mode", false, false, "dependency assertion is inert for this test set"},
+		{"not instrument mode", false, false, "--assert-dependencies is inert for this test set"},
 		{"streaming tests", true, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			core, logs := observer.New(zap.WarnLevel)
-			r := &Replayer{logger: zap.New(core), instrument: tc.instrument, config: &config.Config{}}
+			r := &Replayer{logger: zap.New(core), instrument: tc.instrument, config: &config.Config{Test: config.Test{AssertDependencies: true}}}
 			warned := false
 			r.warnDependencyAssertionInert("test-set-0", true, true, false, tc.streaming, false, &warned)
 			entries := logs.All()
@@ -569,6 +578,7 @@ func TestRunTestSet_AHookCannotPassATestWithEvidenceAgainstIt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
+			h.replayer.config.Test.AssertDependencies = true
 			h.mocks.filtered = append(h.mocks.filtered, sessionTierHTTP("mock-2"))
 			h.mappings.onDisk = map[string][]models.MockEntry{"test-2": {{Name: "mock-2", Kind: string(models.HTTP)}}}
 			h.replayer.hookImpl = verdictHooks{set: setStatus("test-2", tc.set)}
@@ -707,6 +717,7 @@ func TestRunTestSet_AStreamedTestWithAMissFails(t *testing.T) {
 // sibling in the report row.
 func TestRunTestSet_AnUnconsumedTestMockNamesTheSiblingThatConsumedIt(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
+	h.replayer.config.Test.AssertDependencies = true
 	mappedTo(h, sessionTierHTTP("mock-1"))
 	var calls atomic.Int32
 	h.replayer.hookImpl = prHooks{consumedFor: func() []models.MockState {
@@ -842,6 +853,7 @@ func TestRunTestSet_AHookCannotClearOrSidestepTheEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
+			h.replayer.config.Test.AssertDependencies = true
 			if tc.unconsumed {
 				// test-2 owns mock-2, which nothing consumes; test-1 owns none.
 				h.mocks.filtered = append(h.mocks.filtered, sessionTierHTTP("mock-2"))
@@ -936,6 +948,7 @@ func TestRunTestSet_AHookCannotRemoveATestWithEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 3, 0)
+			h.replayer.config.Test.AssertDependencies = true
 			h.mocks.filtered = append(h.mocks.filtered, sessionTierHTTP("mock-2"))
 			h.mappings.onDisk = map[string][]models.MockEntry{"test-2": {{Name: "mock-2", Kind: string(models.HTTP)}}}
 			h.instr.mockErrorsFor = missesByTest(nil, httpMiss)
@@ -960,6 +973,7 @@ func TestRunTestSet_AHookCannotRemoveATestWithEvidence(t *testing.T) {
 // category, are put back on the quarantined test.
 func TestRunTestSet_AQuarantinedTestKeepsItsEvidence(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
+	h.replayer.config.Test.AssertDependencies = true
 	h.mocks.filtered = append(h.mocks.filtered, sessionTierHTTP("mock-2"))
 	h.mappings.onDisk = map[string][]models.MockEntry{"test-2": {{Name: "mock-2", Kind: string(models.HTTP)}}}
 	h.instr.mockErrorsFor = missesByTest(nil, func() ([]models.UnmatchedCall, error) {

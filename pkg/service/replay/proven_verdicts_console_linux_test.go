@@ -47,15 +47,10 @@ func TestRunTestSet_AProvenFailurePrintsNoPassLine(t *testing.T) {
 			// without failing the test verdict, so a matching response still prints
 			// the pass line.
 			{"a miss", true, true, false, true, false, false},
-			{"an unconsumed test mock", true, false, true, false, false, false},
+			{"an unconsumed test mock", true, false, true, false, true, false},
 			// Proven mode fails a test keploy's agent lost a call of.
 			{"a capture loss", true, false, false, false, false, true},
 		} {
-			if c.assertDeps && path == "streamed" {
-				// A streamed test asserts its dependencies only under the
-				// switch: nothing fails it here.
-				continue
-			}
 			t.Run(path+"/"+c.name, func(t *testing.T) {
 				app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 					mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +175,7 @@ func TestRunTestSet_NoAdditiveAutoPassForATestFailedOnItsOwn(t *testing.T) {
 					writeJSON(w, http.StatusOK, `{"ok":true,"added":1}`)
 				})
 			})
-			h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{tmplCase(1, app.addr, "GET", "/orders", nil, "", recorded(200, nil, `{"ok":true}`, nil))}, nil)
+			h := newTmplHarness(t, &tmplConf{}, []*models.TestCase{tmplCase(1, app.addr, "GET", "/orders", nil, "", recorded(200, nil, `{"ok":true}`, nil))}, func(cfg *config.Config) { cfg.Test.AssertDependencies = true })
 			if failOwn {
 				h.r.mappingDB = &prMappingDB{
 					onDisk: map[string][]models.MockEntry{

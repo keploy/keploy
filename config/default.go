@@ -260,7 +260,6 @@ func New() *Config {
 	config.Test.StrictMockWindow = true
 	config.Test.CompareAll = true
 	config.Test.StrictFailure = true
-	config.Test.AssertDependencies = true
 	return config
 }
 
