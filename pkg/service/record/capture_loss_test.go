@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/internal/logleak"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
@@ -44,7 +45,10 @@ func pid(n uint64) models.CaptureLosses {
 
 func record3(t *testing.T, instr Instrumentation) (*captureWatch, bool, *observer.ObservedLogs) {
 	t.Helper()
-	core, logs := observer.New(zapcore.ErrorLevel)
+	origDelay := captureLossRetryDelay
+	captureLossRetryDelay = time.Millisecond
+	t.Cleanup(func() { captureLossRetryDelay = origDelay })
+	core, logs := observer.New(zapcore.WarnLevel)
 	w := watchCaptureLosses(context.Background(), zap.New(core), instr)
 	for _, n := range []string{"test-1", "test-2", "test-3"} {
 		w.afterTestCase(context.Background(), n)
@@ -65,26 +69,27 @@ func TestTheCaptureWatchHandlesUnsupportedOrMissingCount(t *testing.T) {
 	}
 }
 
-// Under the proven switch the test case being recorded at a loss and every
-// later one are named, and the recording fails; the one before is not.
+// Standalone keploy record names the test case being recorded at a loss and
+// every later one at WARN, saves the recording, and exits 0 (fail=false,
+// incomplete=true); the test case before the loss is not named.
 func TestARecordingThatLostACaptureNamesTheTestCasesFromTheLossOn(t *testing.T) {
 	instr := &countingInstr{answers: []models.CaptureLosses{pid(1), pid(1), pid(4)}}
 	w, failed, logs := record3(t, instr)
-	if !failed || w.String() != "tainted=[test-2,test-3] unverified=[]" {
-		t.Fatalf("failed %v, %s; want test-2 and test-3 tainted and the recording failed", failed, w)
+	if failed || w.String() != "tainted=[test-2,test-3] unverified=[]" {
+		t.Fatalf("failed %v, %s; want test-2 and test-3 tainted and standalone record exiting 0", failed, w)
 	}
-	errs := logs.FilterMessageSnippet("the recording is incomplete").All()
-	if len(errs) != 1 {
-		t.Fatalf("%d 'recording is incomplete' ERRORs, want 1", len(errs))
+	warns := logs.FilterMessageSnippet("the recording is incomplete").All()
+	if len(warns) != 1 || warns[0].Level != zapcore.WarnLevel {
+		t.Fatalf("%d 'recording is incomplete' WARNs, want 1", len(warns))
 	}
-	if r := fmt.Sprint(errs[0].ContextMap()["reason"]); r == "" {
-		t.Fatal("the ERROR gives no reason")
+	if r := fmt.Sprint(warns[0].ContextMap()["reason"]); r == "" {
+		t.Fatal("the WARN gives no reason")
 	}
 }
 
 // A TLS client's rejection of keploy's certificate is the test case's it
 // happened in, not a taint of every later one: only the test cases recorded
-// while one happened are named. It named every test case from the first on.
+// while one happened are named, and standalone record exits 0.
 func TestARecordingNamesOnlyTheTestCasesATLSRejectionHappenedIn(t *testing.T) {
 	tls := func(n uint64) models.CaptureLosses {
 		return models.CaptureLosses{{Kind: models.CaptureLossTLSAbort, Count: n, What: "to 10.0.0.1:443"}}
@@ -92,12 +97,12 @@ func TestARecordingNamesOnlyTheTestCasesATLSRejectionHappenedIn(t *testing.T) {
 	// The base, then each test case's check.
 	instr := &countingInstr{answers: []models.CaptureLosses{nil, tls(1), tls(1), tls(2)}}
 	w, failed, _ := record3(t, instr)
-	if !failed || w.String() != "tainted=[test-1,test-3] unverified=[]" {
-		t.Fatalf("failed %v, %s; want test-1 and test-3 tainted, not test-2, and the recording failed", failed, w)
+	if failed || w.String() != "tainted=[test-1,test-3] unverified=[]" {
+		t.Fatalf("failed %v, %s; want test-1 and test-3 tainted, not test-2, and standalone record exiting 0", failed, w)
 	}
 }
 
-// The recording's ERROR gives every loss as its reason, not only the last
+// The recording's WARN gives every loss as its reason, not only the last
 // tainted test case's own: test-1's failed handshake is still why the
 // recording is incomplete when test-3 is named for a PID-map refusal.
 func TestARecordingsReasonNamesEveryLossNotOnlyTheLast(t *testing.T) {
@@ -105,15 +110,15 @@ func TestARecordingsReasonNamesEveryLossNotOnlyTheLast(t *testing.T) {
 	both := models.CaptureLosses{pid(1)[0], tls}
 	instr := &countingInstr{answers: []models.CaptureLosses{nil, {tls}, {tls}, both}}
 	w, failed, logs := record3(t, instr)
-	if !failed || w.String() != "tainted=[test-1,test-3] unverified=[]" {
-		t.Fatalf("failed %v, %s; want test-1 and test-3 tainted and the recording failed", failed, w)
+	if failed || w.String() != "tainted=[test-1,test-3] unverified=[]" {
+		t.Fatalf("failed %v, %s; want test-1 and test-3 tainted and standalone record exiting 0", failed, w)
 	}
-	errs := logs.FilterMessageSnippet("the recording is incomplete").All()
-	if len(errs) != 1 {
-		t.Fatalf("%d 'recording is incomplete' ERRORs, want 1", len(errs))
+	warns := logs.FilterMessageSnippet("the recording is incomplete").All()
+	if len(warns) != 1 || warns[0].Level != zapcore.WarnLevel {
+		t.Fatalf("%d 'recording is incomplete' WARNs, want 1", len(warns))
 	}
-	if r := fmt.Sprint(errs[0].ContextMap()["reason"]); r != both.Text() {
-		t.Fatalf("the ERROR's reason %q, want every loss: %q", r, both.Text())
+	if r := fmt.Sprint(warns[0].ContextMap()["reason"]); r != both.Text() {
+		t.Fatalf("the WARN's reason %q, want every loss: %q", r, both.Text())
 	}
 }
 
@@ -126,17 +131,17 @@ func TestARecordingsFinalReadCountsEachTestCasesOwnHandshakes(t *testing.T) {
 	}
 	// The base, each test case's check, then the final read.
 	instr := &countingInstr{answers: []models.CaptureLosses{nil, tls(1), tls(1), tls(2), tls(2)}}
-	core, logs := observer.New(zapcore.ErrorLevel)
+	core, logs := observer.New(zapcore.WarnLevel)
 	w := watchCaptureLosses(context.Background(), zap.New(core), instr)
 	for _, n := range []string{"test-1", "test-2", "test-3"} {
 		w.afterTestCase(context.Background(), n)
 	}
 	w.afterTestCases(context.Background())
-	if !w.finish("test-set-0", false) || w.String() != "tainted=[test-1,test-3] unverified=[]" {
-		t.Fatalf("%s; want test-1 and test-3 tainted and the recording failed", w)
+	if w.finish("test-set-0", false) || w.String() != "tainted=[test-1,test-3] unverified=[]" {
+		t.Fatalf("%s; want test-1 and test-3 tainted and standalone record exiting 0", w)
 	}
 	if n := len(logs.FilterMessageSnippet("after the last test case").All()); n != 0 {
-		t.Fatalf("%d 'after the last test case' ERRORs, want none: every handshake was charged to a test case", n)
+		t.Fatalf("%d 'after the last test case' WARNs, want none: every handshake was charged to a test case", n)
 	}
 }
 
@@ -209,18 +214,87 @@ func TestARecordingWhoseCountCannotBeReadIsNotVerified(t *testing.T) {
 		instr *countingInstr
 		want  string
 	}{
-		{"at the start", &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{1: errors.New("connection refused")}}, "tainted=[] unverified=[test-1,test-2,test-3]"},
-		{"at one test case", &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{3: errors.New("connection reset")}}, "tainted=[] unverified=[test-2]"},
+		// Both initial read and retry fail (reads 1 and 2).
+		{"at the start", &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{1: errors.New("connection refused"), 2: errors.New("connection refused")}}, "tainted=[] unverified=[test-1,test-2,test-3]"},
+		// Both initial read and retry fail on test-2 (reads 3 and 4).
+		{"at one test case", &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{3: errors.New("connection reset"), 4: errors.New("connection reset")}}, "tainted=[] unverified=[test-2]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, failed, logs := record3(t, tc.instr)
-			if !failed || w.String() != tc.want {
-				t.Fatalf("failed %v, %s; want %s and the recording failed", failed, w, tc.want)
+			if failed || w.String() != tc.want {
+				t.Fatalf("failed %v, %s; want %s and standalone record exiting 0", failed, w, tc.want)
 			}
-			if logs.FilterMessageSnippet("the recording is not verified").Len() != 1 {
-				t.Fatal("no 'recording is not verified' ERROR")
+			warns := logs.FilterMessageSnippet("the recording is not verified").All()
+			if len(warns) != 1 || warns[0].Level != zapcore.WarnLevel {
+				t.Fatalf("%d 'recording is not verified' WARNs, want 1", len(warns))
 			}
 		})
+	}
+}
+
+func TestAFailedReadIsRetriedOnceAndSucceeds(t *testing.T) {
+	origDelay := captureLossRetryDelay
+	captureLossRetryDelay = time.Millisecond
+	t.Cleanup(func() { captureLossRetryDelay = origDelay })
+	// Transient error on base read (read 1), test-2 read (read 4), and final read (read 7).
+	instr := &countingInstr{
+		answers: []models.CaptureLosses{nil},
+		errAt: map[int]error{
+			1: errors.New("transient base err"),
+			4: errors.New("transient test-2 err"),
+			7: errors.New("transient final err"),
+		},
+	}
+	core, logs := observer.New(zapcore.WarnLevel)
+	w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+	for _, n := range []string{"test-1", "test-2", "test-3"} {
+		w.afterTestCase(context.Background(), n)
+	}
+	w.afterTestCases(context.Background())
+	fail, incomplete := w.finishRun("test-set-0", false, "")
+	if fail || incomplete || w.String() != "tainted=[] unverified=[]" || logs.Len() != 0 {
+		t.Fatalf("transient read errors should recover on retry: fail=%v incomplete=%v state=%s warns=%d", fail, incomplete, w, logs.Len())
+	}
+	if instr.reads != 8 {
+		t.Fatalf("reads = %d, want 8 (5 logical reads + 3 single retries)", instr.reads)
+	}
+}
+
+func TestAStopBeforeCaptureBeganIsNoWatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	instr := &countingInstr{answers: []models.CaptureLosses{nil}, errAt: map[int]error{1: errors.New("should not read")}}
+	core, logs := observer.New(zapcore.WarnLevel)
+	w := watchCaptureLosses(ctx, zap.New(core), instr)
+	w.afterTestCase(ctx, "test-1")
+	w.afterTestCases(ctx)
+	fail, incomplete := w.finishRun("test-set-0", false, "")
+	if fail || incomplete || instr.reads != 0 || logs.Len() != 0 {
+		t.Fatalf("pre-cancelled watch: fail=%v incomplete=%v reads=%d warns=%d; want all zero", fail, incomplete, instr.reads, logs.Len())
+	}
+}
+
+func TestAReadAfterTheFinalOneCoversAnUnreadTestCase(t *testing.T) {
+	origDelay := captureLossRetryDelay
+	captureLossRetryDelay = time.Millisecond
+	t.Cleanup(func() { captureLossRetryDelay = origDelay })
+	// Base (1), test-1 (2), clean final read (3); then agent exits so trailing
+	// drain-saved test-2 fails read (4) and retry (5).
+	instr := &countingInstr{
+		answers: []models.CaptureLosses{nil},
+		errAt: map[int]error{
+			4: errors.New("agent exited"),
+			5: errors.New("agent exited"),
+		},
+	}
+	core, logs := observer.New(zapcore.WarnLevel)
+	w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+	w.afterTestCase(context.Background(), "test-1")
+	w.afterTestCases(context.Background())
+	w.afterTestCase(context.Background(), "test-2")
+	fail, incomplete := w.finishRun("test-set-0", false, "")
+	if fail || incomplete || w.String() != "tainted=[] unverified=[]" || logs.Len() != 0 {
+		t.Fatalf("clean final read should cover trailing drain-saved test-2: fail=%v incomplete=%v state=%s warns=%d", fail, incomplete, w, logs.Len())
 	}
 }
 
@@ -285,21 +359,25 @@ func (w *watchingInstr) WatchAgentInstance() models.AgentInstanceWatch {
 	return w.watch
 }
 
-// P056: an agent started again in its place while the recording ran counts
-// from nothing, and what the one before counted it could not capture, or
-// captured but had not handed over, went with it: the recording is not
-// verified, and fails. One process answering for all of it passes, and the
-// watch is begun once and ended.
+// An agent started again in its place while the recording ran counts from
+// nothing: standalone keploy record logs one WARN, marks the recording
+// incomplete, and exits 0 (fail=false). One process answering for all of it
+// logs nothing, and the watch is begun once and ended.
 func TestARecordingWhoseAgentWasStartedAgainIsNotVerified(t *testing.T) {
 	for _, replaced := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replaced=%v", replaced), func(t *testing.T) {
 			instr := &watchingInstr{countingInstr: &countingInstr{answers: []models.CaptureLosses{nil}}, watch: &fakeAgentWatch{replaced: replaced}}
-			_, failed, logs := record3(t, instr)
-			if failed != replaced {
-				t.Fatalf("failed %v; want %v", failed, replaced)
+			core, logs := observer.New(zapcore.WarnLevel)
+			w := watchCaptureLosses(context.Background(), zap.New(core), instr)
+			for _, n := range []string{"test-1", "test-2", "test-3"} {
+				w.afterTestCase(context.Background(), n)
+			}
+			failed, incomplete := w.finishRun("test-set-0", false, "")
+			if failed || incomplete != replaced {
+				t.Fatalf("failed %v, incomplete %v; want failed=false, incomplete=%v", failed, incomplete, replaced)
 			}
 			if n := logs.FilterMessageSnippet("keploy's agent was started again while it recorded").Len(); (n == 1) != replaced {
-				t.Fatalf("%d 'started again' ERROR(s) with replaced=%v", n, replaced)
+				t.Fatalf("%d 'started again' WARN(s) with replaced=%v", n, replaced)
 			}
 			if instr.watched != 1 || !instr.watch.stopped {
 				t.Fatalf("watched %d time(s), stopped %v; want once, then stopped", instr.watched, instr.watch.stopped)
@@ -480,21 +558,21 @@ func TestARecordJudgedLaterHandsOverWhatNoTestCaseHolds(t *testing.T) {
 }
 
 // Without a later pass (keploy record alone, or an auto-replay turned off),
-// record judges its own losses as it always did: the recording fails, and
-// mock.real connections neither captured nor relayed fail it too.
-func TestARecordNoPassJudgesFailsOnItsLosses(t *testing.T) {
+// standalone keploy record saves the recording, reports incomplete=true, and
+// exits 0 (fail=false) with a clear WARN line; mock.real losses behave the same.
+func TestARecordNoPassJudgesWarnsAndExitsZeroOnItsLosses(t *testing.T) {
 	undo := JudgeLossesLater(func(RecordedLosses) { t.Fatal("handed over with the pass undone") })
 	undo()
 	instr := &countingInstr{answers: []models.CaptureLosses{nil, pid(1), pid(1)}}
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), instr)
 	w.afterTestCase(context.Background(), "test-1")
 	w.afterTestCases(context.Background())
-	if !w.finish("test-set-0", false) {
-		t.Fatal("a recording no later pass judges did not fail on its loss")
+	if fail, incomplete := w.finishRun("test-set-0", false, ""); fail || !incomplete {
+		t.Fatalf("standalone loss: finishRun = (%v, %v), want (false, true)", fail, incomplete)
 	}
 	w = watchCaptureLosses(context.Background(), zap.NewNop(), &countingInstr{answers: []models.CaptureLosses{nil}})
-	if !w.finish("test-set-0", true) {
-		t.Fatal("mock.real connections neither captured nor relayed did not fail the recording")
+	if fail, incomplete := w.finishRun("test-set-0", true, ""); fail || !incomplete {
+		t.Fatalf("standalone mock.real uncaptured: finishRun = (%v, %v), want (false, true)", fail, incomplete)
 	}
 }
 
@@ -637,12 +715,12 @@ func TestARecordJudgedLaterIsIncompleteNotFailed(t *testing.T) {
 }
 
 // A failed read of the mock.real connections is handed over as that, not as
-// connections lost, and fails the recording judged on its own.
+// connections lost; standalone keploy record reports incomplete=true and exits 0.
 func TestARecordHandsOverAFailedReadOfMockReal(t *testing.T) {
 	unread := "keploy could not read from its agent which mock.real connections it could not capture: agent gone"
 	w := watchCaptureLosses(context.Background(), zap.NewNop(), &countingInstr{answers: []models.CaptureLosses{nil}})
-	if fail, _ := w.finishRun("test-set-0", false, unread); !fail {
-		t.Fatal("a recording judged on its own did not fail on an unread mock.real")
+	if fail, incomplete := w.finishRun("test-set-0", false, unread); fail || !incomplete {
+		t.Fatalf("standalone unread mock.real: finishRun = (%v, %v), want (false, true)", fail, incomplete)
 	}
 	got := judgeLater(t)
 	w = watchCaptureLosses(context.Background(), zap.NewNop(), &countingInstr{answers: []models.CaptureLosses{nil}})
@@ -703,8 +781,8 @@ func TestARecordingsLossLinesNameNoHost(t *testing.T) {
 	for _, n := range []string{"test-1", "test-2", "test-3"} {
 		w.afterTestCase(context.Background(), n)
 	}
-	if !w.finish("test-set-0", false) {
-		t.Fatal("precondition: the recording that lost a call passed")
+	if fail, incomplete := w.finishRun("test-set-0", false, ""); fail || !incomplete {
+		t.Fatalf("precondition: finishRun = (%v, %v), want (false, true)", fail, incomplete)
 	}
 	shaped := false
 	for _, e := range logs.All() {
