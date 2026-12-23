@@ -231,7 +231,7 @@ type TestResult struct {
 	// answer can have depended on. Zero when the application gave no answer
 	// (a CreateFailedTestResult row) or the result predates the field.
 	// Started and Completed are whole seconds; this one is exact.
-	AnsweredAt time.Time `json:"answered_at,omitzero" yaml:"answered_at,omitempty"`
+	AnsweredAt time.Time `json:"answered_at,omitzero" yaml:"answered_at,omitempty" bson:"answeredat,omitempty"`
 	// MockMismatches captures expected vs actually-consumed mocks for THIS test.
 	// Distinct from FailureInfo.MockMismatch (which only fires when the mock
 	// pool diverged AND the test case is OBSOLETE) — this field is set for

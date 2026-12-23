@@ -285,7 +285,9 @@ func NewWindowClassifierLeftOut(windows, leftOut []TestWindow) *WindowClassifier
 }
 
 // IsWorker reports whether DeriveWindowMappings(windows, ...) would place m in
-// WindowMappings.Worker.
+// WindowMappings.Worker. With left-out spans (NewWindowClassifierLeftOut) it
+// departs from DeriveWindowMappings in one case: a call the gap rule would
+// place there is not a worker call when one of those spans holds it.
 func (c *WindowClassifier) IsWorker(m *Mock) bool {
 	if c == nil || m == nil {
 		return false
