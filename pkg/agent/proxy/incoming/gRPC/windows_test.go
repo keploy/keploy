@@ -503,6 +503,20 @@ func TestCallWindowsSignalTheFirstRequestOnlyForARecordableSyncCall(t *testing.T
 			t.Fatal("a call without --sync signalled the first request")
 		}
 	})
+	t.Run("async_buffer_on_first_request", func(t *testing.T) {
+		m := syncMock.New(zap.NewNop())
+		m.SetBufferOnFirstRequest(true)
+		c := newCallWindows(m, false, nil)
+		defer c.stop()
+		c.started(req, time.Now(), true)
+		if m.GetFirstReqSeen() {
+			t.Fatal("a paused call signalled the first request")
+		}
+		c.started(later, time.Now(), false)
+		if !m.GetFirstReqSeen() {
+			t.Fatal("a non-sync call with BufferOnFirstRequest did not signal the first request")
+		}
+	})
 	t.Run("stopped", func(t *testing.T) {
 		m := syncMock.New(zap.NewNop())
 		c := newCallWindows(m, true, nil)
@@ -548,4 +562,79 @@ func TestCallWindowsGiveBackASamplingSlotHoweverTheCallEnds(t *testing.T) {
 	if len(sem) != 0 {
 		t.Fatalf("a call still open when the connection's calls were handled kept its slot: %d held", len(sem))
 	}
+}
+
+// TestCallWindows_FilteredHealthProbeDoesNotSignalFirstRequest verifies B4:
+// filtered gRPC/h2c health probes (/grpc.health.v1.Health/Check and
+// Host-filtered probes) arriving before the first real RPC must NOT latch
+// firstReqSeen (so boot-time startup mocks stay protected), while the first
+// non-filtered real RPC signals firstReqSeen before the app handles it.
+func TestCallWindows_FilteredHealthProbeDoesNotSignalFirstRequest(t *testing.T) {
+	m := syncMock.New(zap.NewNop())
+	m.StartRecordSession()
+	m.SetBufferOnFirstRequest(true)
+	outCh := make(chan *models.Mock, 8)
+	m.SetOutputChannel(outCh)
+
+	opts := models.IncomingOptions{
+		Filters: []models.Filter{
+			{BypassRule: models.BypassRule{Path: `^/grpc\.health\.v1\.Health/`}},
+			{Headers: map[string]string{"Host": `^probe\.internal$`}},
+		},
+	}
+	c := newCallWindows(m, false, nil)
+	c.setFilter(zap.NewNop(), func() models.IncomingOptions { return opts })
+
+	// 1. Filtered gRPC health probe on stream 1 -> must NOT flip firstReqSeen.
+	healthFields := []hpack.HeaderField{
+		{Name: ":method", Value: "POST"},
+		{Name: ":path", Value: "/grpc.health.v1.Health/Check"},
+		{Name: ":authority", Value: "orders.svc.local:50051"},
+		{Name: "content-type", Value: "application/grpc"},
+	}
+	var b1 []byte
+	b1 = append(b1, http2.ClientPreface...)
+	b1 = append(b1, headersFrameBytes(t, 1, healthFields, true)...)
+	c.started(b1, time.Now(), false)
+	if m.GetFirstReqSeen() {
+		t.Fatal("filtered /grpc.health.v1.Health/Check probe prematurely signaled firstReqSeen")
+	}
+
+	// 2. Host-filtered probe on stream 3 -> must NOT flip firstReqSeen.
+	hostProbeFields := []hpack.HeaderField{
+		{Name: ":method", Value: "POST"},
+		{Name: ":path", Value: "/orders.v1.Orders/Create"},
+		{Name: ":authority", Value: "probe.internal"},
+		{Name: "content-type", Value: "application/grpc"},
+	}
+	c.started(headersFrameBytes(t, 3, hostProbeFields, true), time.Now(), false)
+	if m.GetFirstReqSeen() {
+		t.Fatal("Host-filtered gRPC probe prematurely signaled firstReqSeen")
+	}
+
+	// Startup mock arriving after both probes must still bypass the buffer
+	// straight to outCh (firstReqSeen is still false).
+	bootMock := &models.Mock{Name: "boot-after-health-probe", Kind: models.GRPC_EXPORT}
+	m.AddMock(bootMock)
+	select {
+	case got := <-outCh:
+		if got.Name != bootMock.Name {
+			t.Fatalf("outCh got %q, want %q", got.Name, bootMock.Name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("startup mock after filtered health probes did not bypass buffer to outCh")
+	}
+
+	// 3. First real non-filtered RPC on stream 5 -> MUST flip firstReqSeen!
+	realFields := []hpack.HeaderField{
+		{Name: ":method", Value: "POST"},
+		{Name: ":path", Value: "/orders.v1.Orders/Create"},
+		{Name: ":authority", Value: "orders.svc.local:50051"},
+		{Name: "content-type", Value: "application/grpc"},
+	}
+	c.started(headersFrameBytes(t, 5, realFields, true), time.Now(), false)
+	if !m.GetFirstReqSeen() {
+		t.Fatal("first real non-filtered gRPC RPC did not signal firstReqSeen")
+	}
+	c.stop()
 }

@@ -3130,6 +3130,9 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 			case <-ticker.C:
 				if mgr := syncMock.Get(); mgr != nil {
 					mgr.FlushOwnedWindows()
+					if mgr.BufferOnFirstRequest() && mgr.FirstReqSeenFast() {
+						mgr.SweepStaleMocks()
+					}
 				}
 			}
 		}

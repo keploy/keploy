@@ -41,6 +41,7 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 	// (callWindows). Whatever is left open when the connection's calls are
 	// all handled ends then: a call with no answer, or cut off.
 	calls := newCallWindows(syncMock.FromContextOrGlobal(ctx), synchronous, sample)
+	calls.setFilter(logger, loadOpts)
 	defer calls.stop()
 
 	// Close connections on ctx cancellation to unblock all goroutines.

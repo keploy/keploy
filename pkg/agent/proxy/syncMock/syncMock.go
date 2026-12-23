@@ -274,6 +274,12 @@ type SyncMockManager struct {
 	resolvedTestCount int
 	// firstReqAtomic mirrors firstReqSeen for lock-free pre-sizing bypass.
 	firstReqAtomic atomic.Bool
+	// bufferOnFirstRequest marks that the recording's ingress capture path
+	// buffers and resolves egress mocks per request even without --sync (for
+	// example, static deduplication). When true, incoming HTTP/gRPC handlers
+	// signal first-request before forwarding the request to the application so
+	// Test #1's egress calls enter the buffer instead of bypassing to outChan.
+	bufferOnFirstRequest atomic.Bool
 	// pausedReqSeen records that an incoming request arrived while paused
 	// (NoteNotRecordedUnderPressure) so its outgoing calls are never promoted
 	// to startup-protected mocks. Reset on StartRecordSession.
@@ -7062,6 +7068,7 @@ func (m *SyncMockManager) StartRecordSession() {
 	m.mu.Lock()
 	m.firstReqSeen = false
 	m.firstReqAtomic.Store(false)
+	m.bufferOnFirstRequest.Store(false)
 	m.pausedReqSeen.Store(false)
 	m.resolvedTestCount = 0
 	m.destTCs = nil
@@ -7303,6 +7310,35 @@ func (m *SyncMockManager) GetFirstReqSeen() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.firstReqSeen
+}
+
+// FirstReqSeenFast reports whether first-request has been signaled in the
+// current record session without acquiring m.mu.
+func (m *SyncMockManager) FirstReqSeenFast() bool {
+	if m == nil {
+		return false
+	}
+	return m.firstReqAtomic.Load()
+}
+
+// SetBufferOnFirstRequest marks whether incoming HTTP/gRPC handlers should
+// signal first-request before forwarding a capturable request to the app even
+// without --sync (for example, when static deduplication is active).
+func (m *SyncMockManager) SetBufferOnFirstRequest(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.bufferOnFirstRequest.Store(enabled)
+}
+
+// BufferOnFirstRequest reports whether incoming HTTP/gRPC handlers should
+// signal first-request before forwarding a capturable request to the app even
+// without --sync.
+func (m *SyncMockManager) BufferOnFirstRequest() bool {
+	if m == nil {
+		return false
+	}
+	return m.bufferOnFirstRequest.Load()
 }
 
 // GetDropStats returns a snapshot of the current pressure state and drop

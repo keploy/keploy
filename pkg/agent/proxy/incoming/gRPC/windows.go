@@ -2,11 +2,18 @@ package proxy
 
 import (
 	"encoding/binary"
+	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
+	Utils "go.keploy.io/server/v3/pkg/agent/hooks/conn"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // callWindows holds the windows (syncMock.OpenWindow) of one connection's gRPC
@@ -46,6 +53,8 @@ type callWindows struct {
 	sample     func() (release func(), ok bool)
 	slots      map[uint32]func()
 	sampledOut map[uint32]bool
+	logger     *zap.Logger
+	loadOpts   func() models.IncomingOptions
 }
 
 func newCallWindows(mgr *syncMock.SyncMockManager, synchronous bool, sample func() (release func(), ok bool)) *callWindows {
@@ -55,31 +64,59 @@ func newCallWindows(mgr *syncMock.SyncMockManager, synchronous bool, sample func
 	}
 }
 
+// setFilter attaches ingress filter options so filtered gRPC/h2c health probes
+// (e.g. /grpc.health.v1.Health/Check or Host-filtered probes) do not latch
+// SetFirstRequestSignaled before the first real application request arrives.
+func (c *callWindows) setFilter(logger *zap.Logger, loadOpts func() models.IncomingOptions) {
+	if c == nil {
+		return
+	}
+	c.logger = logger
+	c.loadOpts = loadOpts
+}
+
 // started opens, at, the window of each call whose request b, the client's
 // next bytes, opens: at is b's stamp, taken before b is written to the app.
-// With --sync, a call read while the memory guard had not paused recording
-// (paused false), which may be recorded, signals the recording's first
-// request (synchronous).
+// With --sync or BufferOnFirstRequest, a non-filtered call read while the
+// memory guard had not paused recording (paused false) signals the recording's
+// first request.
 func (c *callWindows) started(b []byte, at time.Time, paused bool) {
-	for _, id := range c.starts.scan(b) {
-		w := c.mgr.OpenWindow(at, nil)
-		c.mu.Lock()
-		if c.stopped {
-			c.mu.Unlock()
-			w.Close()
-			continue
-		}
-		c.open[id] = w
-		if c.sample != nil {
-			if release, ok := c.sample(); ok {
-				c.slots[id] = release
-			} else {
-				c.sampledOut[id] = true
+	var opts models.IncomingOptions
+	var hasFilters bool
+	if c.loadOpts != nil && !c.mgr.FirstReqSeenFast() {
+		opts = c.loadOpts()
+		hasFilters = len(opts.Filters) > 0
+	}
+	evts := c.starts.scanEvents(b, hasFilters)
+	for _, ev := range evts {
+		if ev.opened {
+			w := c.mgr.OpenWindow(at, nil)
+			c.mu.Lock()
+			if c.stopped {
+				c.mu.Unlock()
+				w.Close()
+				continue
 			}
+			c.open[ev.id] = w
+			if c.sample != nil {
+				if release, ok := c.sample(); ok {
+					c.slots[ev.id] = release
+				} else {
+					c.sampledOut[ev.id] = true
+				}
+			}
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
-		if c.synchronous && !paused {
-			c.mgr.SetFirstRequestSignaled()
+		if (c.synchronous || c.mgr.BufferOnFirstRequest()) && !paused && !c.mgr.FirstReqSeenFast() {
+			if !hasFilters {
+				if ev.opened {
+					c.mgr.SetFirstRequestSignaled()
+				}
+			} else if ev.headersDone {
+				if ev.req == nil || !Utils.IsIngressFiltered(c.logger, ev.req, opts) {
+					c.mgr.SetFirstRequestSignaled()
+				}
+			}
 		}
 	}
 }
@@ -156,12 +193,47 @@ type startScanner struct {
 	have    int    // bytes held of the header of the frame in progress
 	left    int    // bytes left of the payload of the frame in progress
 	last    uint32 // the highest stream id a HEADERS frame opened
+
+	// Lightweight HPACK state used only while ingress filters are active and
+	// firstReqSeen is still false so filtered gRPC/h2c health probes do not
+	// prematurely latch firstReqSeen before the first real request.
+	hdec       *hpack.Decoder
+	curStream  uint32
+	curCapture bool
+	curPayload []byte
+	curBlock   []byte
+	curFlags   http2.Flags
+	curType    http2.FrameType
+	curFailed  bool
+}
+
+type startEvent struct {
+	id          uint32
+	opened      bool
+	headersDone bool
+	req         *http.Request
 }
 
 // scan follows b, the client's next bytes, and returns, in order, the ids of
 // the streams the HEADERS frames whose header b completes open.
 func (s *startScanner) scan(b []byte) []uint32 {
-	var out []uint32
+	evts := s.scanEvents(b, false)
+	if len(evts) == 0 {
+		return nil
+	}
+	out := make([]uint32, 0, len(evts))
+	for _, ev := range evts {
+		if ev.opened {
+			out = append(out, ev.id)
+		}
+	}
+	return out
+}
+
+const maxScanHeaderBlockBytes = 64 << 10
+
+func (s *startScanner) scanEvents(b []byte, decodeHeaders bool) []startEvent {
+	var out []startEvent
 	if k := min(len(http2.ClientPreface)-s.preface, len(b)); k > 0 {
 		s.preface += k
 		b = b[k:]
@@ -175,18 +247,135 @@ func (s *startScanner) scan(b []byte) []uint32 {
 				break
 			}
 			s.left = int(s.hdr[0])<<16 | int(s.hdr[1])<<8 | int(s.hdr[2])
+			s.curType = http2.FrameType(s.hdr[3])
+			s.curFlags = http2.Flags(s.hdr[4])
 			id := binary.BigEndian.Uint32(s.hdr[5:]) & (1<<31 - 1)
-			if http2.FrameType(s.hdr[3]) == http2.FrameHeaders && id > s.last {
+			s.curCapture = false
+			s.curPayload = s.curPayload[:0]
+			if s.curType == http2.FrameHeaders && id > s.last {
 				s.last = id
-				out = append(out, id)
+				out = append(out, startEvent{id: id, opened: true})
+				if decodeHeaders {
+					s.curStream = id
+					s.curCapture = true
+					s.curBlock = s.curBlock[:0]
+					s.curFailed = false
+				}
+			} else if decodeHeaders && s.curType == http2.FrameContinuation && s.curStream != 0 && id == s.curStream {
+				s.curCapture = true
 			}
 		}
 		k := min(s.left, len(b)-i)
+		if s.curCapture && !s.curFailed && k > 0 {
+			if len(s.curPayload)+k <= maxScanHeaderBlockBytes {
+				s.curPayload = append(s.curPayload, b[i:i+k]...)
+			} else {
+				s.curFailed = true
+			}
+		}
 		s.left -= k
 		i += k
 		if s.left == 0 {
 			s.have = 0
+			if s.curCapture {
+				s.finishHeaderFrame(&out)
+			}
 		}
 	}
 	return out
+}
+
+func (s *startScanner) finishHeaderFrame(out *[]startEvent) {
+	payload := s.curPayload
+	if !s.curFailed && s.curType == http2.FrameHeaders {
+		var padLen int
+		if s.curFlags.Has(http2.FlagHeadersPadded) {
+			if len(payload) < 1 {
+				s.curFailed = true
+			} else {
+				padLen = int(payload[0])
+				payload = payload[1:]
+			}
+		}
+		if !s.curFailed && s.curFlags.Has(http2.FlagHeadersPriority) {
+			if len(payload) < 5 {
+				s.curFailed = true
+			} else {
+				payload = payload[5:]
+			}
+		}
+		if !s.curFailed {
+			if padLen > len(payload) {
+				s.curFailed = true
+			} else {
+				payload = payload[:len(payload)-padLen]
+			}
+		}
+	}
+	if !s.curFailed {
+		if len(s.curBlock)+len(payload) <= maxScanHeaderBlockBytes {
+			s.curBlock = append(s.curBlock, payload...)
+		} else {
+			s.curFailed = true
+		}
+	}
+	endHeaders := (s.curType == http2.FrameHeaders && s.curFlags.Has(http2.FlagHeadersEndHeaders)) ||
+		(s.curType == http2.FrameContinuation && s.curFlags.Has(http2.FlagContinuationEndHeaders))
+	if !endHeaders {
+		return
+	}
+	id := s.curStream
+	s.curStream = 0
+	s.curCapture = false
+	var req *http.Request
+	if !s.curFailed && len(s.curBlock) > 0 {
+		req = s.decodeFilterRequest(s.curBlock)
+	}
+	s.curBlock = s.curBlock[:0]
+	*out = append(*out, startEvent{id: id, headersDone: true, req: req})
+}
+
+func (s *startScanner) decodeFilterRequest(block []byte) *http.Request {
+	hdr := make(http.Header)
+	var method, path, authority string
+	if s.hdec == nil {
+		s.hdec = hpack.NewDecoder(4096, nil)
+	}
+	s.hdec.SetEmitFunc(func(f hpack.HeaderField) {
+		switch f.Name {
+		case ":method":
+			method = f.Value
+		case ":path":
+			path = f.Value
+		case ":authority":
+			authority = f.Value
+		default:
+			if !strings.HasPrefix(f.Name, ":") {
+				hdr.Add(f.Name, f.Value)
+			}
+		}
+	})
+	if _, err := s.hdec.Write(block); err != nil {
+		return nil
+	}
+	if err := s.hdec.Close(); err != nil {
+		return nil
+	}
+	if method == "" {
+		method = http.MethodPost
+	}
+	if authority != "" && hdr.Get("Host") == "" {
+		hdr.Set("Host", authority)
+	}
+	u := &url.URL{Path: path}
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		u.Path = path[:idx]
+		u.RawQuery = path[idx+1:]
+	}
+	return &http.Request{
+		Method: method,
+		URL:    u,
+		Host:   authority,
+		Header: hdr,
+	}
 }

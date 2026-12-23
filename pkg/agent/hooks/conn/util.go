@@ -67,6 +67,11 @@ var CaptureHook CaptureFunc = Capture
 // nil means no dedup.
 var GRPCCaptureHook func(req *models.GrpcReq, resp *models.GrpcResp) (isDuplicate bool, schemaKey string)
 
+// GRPCCaptureHookWithContext is the context-aware twin of GRPCCaptureHook for
+// multi-app agents (e.g. DaemonSet) where static deduplication is isolated per
+// session on ctx. When non-nil it takes precedence over GRPCCaptureHook.
+var GRPCCaptureHookWithContext func(ctx context.Context, req *models.GrpcReq, resp *models.GrpcResp) (isDuplicate bool, schemaKey string)
+
 // MaxTestCaseSize is the maximum combined size of HTTP/gRPC request and
 // response (5 MiB). An exchange over it is not recorded as a test case, and is
 // counted for the recording's summary (NoteOverSizeLimit, TestCaseLimit).
@@ -474,7 +479,9 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		return
 	}
 
-	if synchronous {
+	mgr := syncMock.FromContextOrGlobal(ctx)
+	buffering := synchronous || mgr.BufferOnFirstRequest()
+	if buffering {
 		// The request's open window (the ingress opened it at the request's
 		// first byte: syncMock.OpenWindow) kept every mock it may own from the
 		// reapers while it was in flight. Claim it for this resolve. The
@@ -507,7 +514,6 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 		//     gets; the ingress ends the window, as for a left-out request;
 		//   - given up while the test case waited for the queue: it went out
 		//     without mocks it may own, and RevokeTestCase leaves it out.
-		mgr := syncMock.FromContextOrGlobal(ctx)
 		win := syncMock.WindowFromContext(ctx)
 		if win.LeftOut() {
 			// The manager warned of it as LeftOut found the window given up;
@@ -517,29 +523,45 @@ func Capture(ctx context.Context, logger *zap.Logger, t chan *models.TestCase, r
 				zap.Time("in_flight_since", reqTimeTest))
 			return
 		}
-		// Per-session counter: resolves to the ctx-carried manager for
-		// multi-app callers, or the package-global manager otherwise —
-		// the latter reproduces the old GlobalTestCounter sequence.
-		currentID := mgr.NextTestID()
-		testName := fmt.Sprintf("test-%d", currentID)
-		testCase.Name = testName
-		// Pass testName (the locally-synthesised "test-N" identifier),
-		// not testCase.Name. CodeQL flow analysis treats testCase as
-		// HTTP-sourced and any read from its fields as potentially
-		// sensitive — even though we just wrote a synthetic ID into
-		// .Name a line earlier. Forwarding the local string severs
-		// the taint flow and stops the go/clear-text-logging false
-		// positives that fire downstream (syncMock.go diag/Info
-		// logs include test_name for ResolveRange traceability).
+		var agentName string
+		if synchronous {
+			// Per-session counter: resolves to the ctx-carried manager for
+			// multi-app callers, or the package-global manager otherwise --
+			// the latter reproduces the old GlobalTestCounter sequence.
+			currentID := mgr.NextTestID()
+			testName := fmt.Sprintf("test-%d", currentID)
+			testCase.Name = testName
+			// Pass testName (the locally-synthesised "test-N" identifier),
+			// not testCase.Name. CodeQL flow analysis treats testCase as
+			// HTTP-sourced and any read from its fields as potentially
+			// sensitive -- even though we just wrote a synthetic ID into
+			// .Name a line earlier. Forwarding the local string severs
+			// the taint flow and stops the go/clear-text-logging false
+			// positives that fire downstream (syncMock.go diag/Info
+			// logs include test_name for ResolveRange traceability).
+			agentName = testName
+		} else {
+			if testCase.Name == "" {
+				captureID := mgr.NewCaptureID()
+				testCase.CaptureID = captureID
+				agentName = captureID
+			} else {
+				agentName = testCase.Name
+			}
+		}
 		if !HandOn(ctx, t, testCase) {
 			return
 		}
 		sent = true
-		if !mgr.ResolveKeptIfOpen(win, reqTimeTest, resTimeTest, testName, mapping) {
+		if !mgr.ResolveKeptIfOpen(win, reqTimeTest, resTimeTest, agentName, mapping && agentName != "") {
 			// Given up while the test case waited for the queue: the manager
 			// warned of it as ResolveKeptIfOpen found it so, and the test case
 			// is left out after all; the ingress ends the window.
-			mgr.RevokeTestCase(testName)
+			if agentName != "" {
+				mgr.RevokeTestCase(agentName)
+			} else if !reqTimeTest.IsZero() {
+				mgr.RevokeTestCase(models.RevokeNameByRequest(reqTimeTest))
+			}
 			logger.Debug("Test case left out: its request's window was given up while its test case waited for the recording's queue",
 				zap.String("method", req.Method),
 				zap.Time("in_flight_since", reqTimeTest))
@@ -657,7 +679,12 @@ func evalFilters(logger *zap.Logger, req *http.Request, opts models.IncomingOpti
 					utils.LogError(logger, err, "bad header regex")
 					continue
 				}
-				for _, v := range req.Header.Values(key) {
+				valsList := req.Header.Values(key)
+				if len(valsList) == 0 && strings.EqualFold(key, "Host") && req.Host != "" {
+					// net/http.ReadRequest strips Host from req.Header into req.Host.
+					valsList = []string{req.Host}
+				}
+				for _, v := range valsList {
 					if rx.MatchString(v) {
 						headerMatch = true
 						break
@@ -964,6 +991,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	for _, m := range http2Stream.GRPCResp.AllMessages() {
 		totalSize += len(m.DecodedData)
 	}
+	buffering := synchronous || mgr.BufferOnFirstRequest()
 	if totalSize > MaxTestCaseSize {
 		// The method by its path's shape and per-session tag, as an HTTP call
 		// over the limit is named by its request's: the path is the app's.
@@ -974,6 +1002,10 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 			utils.PathTagField(models.URLPathTag(ctx, http.MethodPost, u)))
 		// Counted and told as an HTTP call over the limit is (Capture).
 		NoteGRPCOverSizeLimit(ctx, logger, u.Path, TestCaseLimit)
+		if buffering {
+			win.Close()
+			mgr.SweepStaleMocks()
+		}
 		return
 	}
 
@@ -982,27 +1014,42 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	testName := http2Stream.GRPCReq.Headers.Ordinary("Keploy-Test-Name")
 	var isDuplicate bool
 	var schemaKey string
-	if GRPCCaptureHook != nil {
+	if GRPCCaptureHookWithContext != nil {
+		isDuplicate, schemaKey = GRPCCaptureHookWithContext(ctx, http2Stream.GRPCReq, http2Stream.GRPCResp)
+	} else if GRPCCaptureHook != nil {
 		isDuplicate, schemaKey = GRPCCaptureHook(http2Stream.GRPCReq, http2Stream.GRPCResp)
 	}
 
+	if isDuplicate {
+		win.Close()
+		if buffering {
+			dupName := ""
+			if synchronous {
+				dupName = fmt.Sprintf("test-%d", mgr.NextTestID())
+			}
+			mgr.ResolveRange(reqTime, resTime, dupName, false, mapping)
+		}
+		return
+	}
+
+	var captureID string
 	if synchronous {
 		// The name its mocks are mapped to and its test case's (below), as an
 		// HTTP request's is (Capture): the recording joins a mapping to its
 		// test case by it.
 		testName = fmt.Sprintf("test-%d", mgr.NextTestID())
+	} else if buffering && testName == "" {
+		captureID = mgr.NewCaptureID()
 	}
-	if isDuplicate {
-		win.Close()
-		if synchronous {
-			mgr.ResolveRange(reqTime, resTime, testName, false, mapping)
-		}
-		return
+	agentName := testName
+	if captureID != "" {
+		agentName = captureID
 	}
 
 	testCase := &models.TestCase{
 		Version:    models.GetVersion(),
 		Name:       testName,
+		CaptureID:  captureID,
 		Kind:       models.GRPC_EXPORT,
 		Created:    time.Now().Unix(),
 		SourcePod:  SourcePodFromContext(ctx),
@@ -1017,7 +1064,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	// The clock its window start is on (proven switch).
 	StampOrigin(ctx, testCase)
 
-	if synchronous {
+	if buffering {
 		// As Capture: the window is claimed only once the test case is in
 		// the recording's queue, as a claimed window pins the hold.
 		if win.LeftOut() {
@@ -1028,8 +1075,12 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		if !HandOn(ctx, t, testCase) {
 			return
 		}
-		if !mgr.ResolveKeptIfOpen(win, reqTime, resTime, testName, mapping) {
-			mgr.RevokeTestCase(testName)
+		if !mgr.ResolveKeptIfOpen(win, reqTime, resTime, agentName, mapping && agentName != "") {
+			if agentName != "" {
+				mgr.RevokeTestCase(agentName)
+			} else if !reqTime.IsZero() {
+				mgr.RevokeTestCase(models.RevokeNameByRequest(reqTime))
+			}
 			logger.Debug("gRPC test case left out: its call's window was given up while its test case waited for the recording's queue",
 				zap.Time("in_flight_since", reqTime))
 			return

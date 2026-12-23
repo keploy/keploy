@@ -634,8 +634,15 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 		// The exchange may be captured: open its window before the request
 		// reaches the app, so no egress call it makes is ever older than it.
 		// One that cannot be captured opens none: nothing would decide it.
-		if captureEnabled {
-			win = syncMock.FromContextOrGlobal(ctx).OpenWindow(reqTimestamp, nil)
+		// Only pm.synchronous (forceCloseMode) enters this loop; signal
+		// first-request on the session's own manager before forwarding,
+		// skipping Upgrade tunnels, filtered probes, and paused exchanges.
+		if captureEnabled && !isHTTPUpgrade(req) {
+			mgr := syncMock.FromContextOrGlobal(ctx)
+			win = mgr.OpenWindow(reqTimestamp, nil)
+			if !mgr.FirstReqSeenFast() && !hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) && !pausedNow() {
+				mgr.SetFirstRequestSignaled()
+			}
 		}
 		// A pause read as the request comes is counted at once, as the
 		// zero-copy loop counts it: the exchange opens no window, so a stop's
@@ -658,11 +665,6 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 				// genuinely oversized streams.
 				releaseLock()
 				streamingExchange = true
-			} else if captureEnabled && pm.synchronous && acquiredLock {
-				mgr := syncMock.Get()
-				if !mgr.GetFirstReqSeen() {
-					mgr.SetFirstRequestSignaled()
-				}
 			}
 
 			// Mark the connection closed for keep-alive in these modes even if
@@ -1653,15 +1655,6 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 			return
 		}
 
-		// An exchange that may be captured opens its window here, after every
-		// way it can turn out not to be (a bypass, an Upgrade tunnel, paused
-		// recording) and before the request reaches the app, so no egress call
-		// it makes is ever older than it. One that cannot be captured opens
-		// none: nothing would decide it, and a tunnel can last for hours.
-		if captureEnabled {
-			win = syncMock.FromContextOrGlobal(ctx).OpenWindow(reqTimestamp, nil)
-		}
-
 		// MSG_PEEK before reusing a pooled upstream conn.
 		if !upConnFresh && !peekUpstreamLive(upConn) {
 			logger.Debug("Stale upstream pool entry detected (FIN in queue); redialing",
@@ -1757,6 +1750,22 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				// Stream-forward but disable replay — partial-body
 				// replay would be worse than a clean 502.
 				canReplay = false
+			}
+		}
+
+		// An exchange that may be captured opens its window here, after every
+		// pre-upstream bailout (bypass, Upgrade tunnel, stale redial 502,
+		// malformed/truncated body 400, paused recording) and before the
+		// request reaches the app, so no egress call it makes is ever older
+		// than it. When per-request buffering is active without --sync (e.g.
+		// static dedup), signal first-request BEFORE forwarding Test #1 to
+		// the app so its egress calls enter the buffer and are mapped to
+		// Test #1 instead of bypassing to outChan unmapped.
+		if captureEnabled && !isIngressRecordingPaused() {
+			mgr := syncMock.FromContextOrGlobal(ctx)
+			win = mgr.OpenWindow(reqTimestamp, nil)
+			if (pm.synchronous || mgr.BufferOnFirstRequest()) && !mgr.FirstReqSeenFast() && !hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
+				mgr.SetFirstRequestSignaled()
 			}
 		}
 
