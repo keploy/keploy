@@ -593,6 +593,13 @@ type SyncMockManager struct {
 	droppedMu      sync.Mutex
 	droppedTCNames map[string]uint64
 	droppedTCOrder []droppedName
+	// pressureCountedTCNames tracks test cases already counted in
+	// suppressedUnderPressure by a LostToMemoryPressure window give-up
+	// (ResolveKeptIfOpen -> reportLeftOut) so the recording stream
+	// (routes/record.go) does not count the same revoked test case twice.
+	// Guarded by droppedMu and FIFO-bounded at maxDroppedTCNames.
+	pressureCountedTCNames map[string]uint64
+	pressureCountedTCOrder []droppedName
 
 	// revokeCapable gates the deferred-orphan revoke protocol: it is set true
 	// (via SetRevokeCapable) only when the CLI negotiated
@@ -658,6 +665,10 @@ type SyncMockManager struct {
 	// notRecorded counts the requests an ingress did not record because the
 	// memory guard had paused recording (NoteNotRecordedUnderPressure).
 	notRecorded notRecordedUnderPressure
+	// suppressedUnderPressure counts captured test cases left out on the
+	// recording stream because memory pressure overlapped their capture window
+	// (NoteSuppressedUnderPressure).
+	suppressedUnderPressure atomic.Uint64
 	// overSize counts the requests an ingress served and did not record as
 	// test cases because each was over keploy's size limit for a test case
 	// (NoteOverSizeLimit).
@@ -6085,13 +6096,25 @@ func (w *Window) Keep() bool {
 	if w.Claim() {
 		return true
 	}
-	w.reportLossOnce()
+	w.reportLossOnce("")
 	return false
 }
 
+func (w *Window) isGivenUp() bool {
+	if w == nil {
+		return false
+	}
+	w.m.mu.Lock()
+	gu := w.givenUp
+	w.m.mu.Unlock()
+	return gu
+}
+
 // reportLossOnce tells the manager and tallies, once, that this given-up window
-// was left out of the recording. Caller must not hold w.m.mu.
-func (w *Window) reportLossOnce() {
+// was left out of the recording. testName, when non-empty, claims the pressure
+// suppression slot atomically on w.m so a concurrent stream drop cannot
+// double-count the same test case. Caller must not hold w.m.mu.
+func (w *Window) reportLossOnce(testName string) {
 	if w == nil {
 		return
 	}
@@ -6109,7 +6132,7 @@ func (w *Window) reportLossOnce() {
 			}
 			return
 		}
-		w.m.reportLeftOut(w, cause)
+		w.m.reportLeftOut(w, cause, testName)
 		var takeBack func()
 		if w.lost != nil {
 			takeBack = w.lost(cause)
@@ -6923,8 +6946,11 @@ func (m *SyncMockManager) reportGivenUp(gaveUp []*Window, cause LossCause) {
 // The line says what happened and what the recording does about it. It asks
 // nothing of whoever records: there is nothing to turn down that would not
 // also change what is recorded.
-func (m *SyncMockManager) reportLeftOut(w *Window, cause LossCause) {
+func (m *SyncMockManager) reportLeftOut(w *Window, cause LossCause, testName string) {
 	n := m.keptLeftOut.Add(1)
+	if cause == LostToMemoryPressure {
+		m.NoteSuppressedUnderPressureForTC(testName)
+	}
 	// Sampled on the losses told so far, not on n: n falls again with every
 	// loss taken back (Window.Replaced), and would make each next one a first.
 	told := m.leftOutTold.Add(1)
@@ -8242,7 +8268,8 @@ func (m *SyncMockManager) lockOrder() uint64 {
 func (m *SyncMockManager) resolveRangeWithOpts(start, end time.Time, testName string, keep bool, mapping bool, w *Window, claimWindow bool, useDestOverride bool, destOverride string) bool {
 	end = models.ReconcileMonotonicEnd(start, end)
 	if keep && models.IsInvertedWindow(start, end) {
-		if claimWindow && w != nil && w.LeftOut() {
+		if claimWindow && w != nil && w.isGivenUp() {
+			w.reportLossOnce(testName)
 			return false
 		}
 		// Refuse mocks for an inverted kept window without incrementing the
@@ -8300,7 +8327,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 		if w.m == m {
 			if w.givenUp {
 				m.mu.Unlock()
-				w.reportLossOnce()
+				w.reportLossOnce(testName)
 				return false
 			}
 			w.kept = true
@@ -8321,7 +8348,7 @@ func (m *SyncMockManager) resolveRangeInternal(start, end time.Time, testName st
 			if w.givenUp {
 				w.m.mu.Unlock()
 				m.mu.Unlock()
-				w.reportLossOnce()
+				w.reportLossOnce(testName)
 				return false
 			}
 			w.kept = true

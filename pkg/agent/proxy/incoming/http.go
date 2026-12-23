@@ -626,7 +626,8 @@ func (pm *IngressProxyManager) handleHttp1WithConn(ctx context.Context, clientCo
 				return
 			}
 			pauseCounted = true
-			if lostToPause || reqCapture.LostToPause() || respCapture.LostToPause() {
+			if (lostToPause || reqCapture.LostToPause() || respCapture.LostToPause()) &&
+				!hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
 				syncMock.FromContextOrGlobal(ctx).NoteNotRecordedUnderPressure(connName)
 			}
 		}
@@ -1177,7 +1178,7 @@ func (pm *IngressProxyManager) notRecordedStream(ctx context.Context, logger *za
 	}
 	(*win).Close()
 	*win = nil
-	if !hooksUtils.IsFiltered(logger, req, pm.loadIncomingOpts()) {
+	if !hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
 		// The URL by its shape (utils.GetReqMeta): a streamed answer's
 		// URL often carries its token in the query (an EventSource can
 		// send no header).
@@ -1585,7 +1586,8 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 		// pause costs anything.
 		noteIngressRequest()
 		paused := isIngressRecordingPaused()
-		if paused && connCapture && !isHTTPUpgrade(req) {
+		if paused && connCapture && !isHTTPUpgrade(req) &&
+			!hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
 			notRecordedUnderPressure()
 		}
 		if forceCloseActive && paused {
@@ -1773,7 +1775,8 @@ func (pm *IngressProxyManager) handleHttp1ZeroCopy(ctx context.Context, clientCo
 				return
 			}
 			cutCounted = true
-			if reqCapture.LostToPause() || respCapture.LostToPause() {
+			if (reqCapture.LostToPause() || respCapture.LostToPause()) &&
+				!hooksUtils.IsIngressFiltered(logger, req, pm.loadIncomingOpts()) {
 				notRecordedUnderPressure()
 			}
 		}
