@@ -286,25 +286,18 @@ func (t *openCallTracker) callUnregister(unreg func()) {
 
 // onInitialBuffer checks an already-accumulated response buffer (for example a
 // prefetched Expect: 100-continue response) when frame.end reported !done && err == nil.
-// It is a no-op if the call is already registered.
-func (t *openCallTracker) onInitialBuffer(msg []byte, readAt time.Time) {
-	if t == nil || t.closed || t.registered || len(msg) == 0 {
+// It is a no-op if the call is already registered or headers have not completed.
+func (t *openCallTracker) onInitialBuffer(frame *messageFrame, msg []byte, readAt time.Time) {
+	if t == nil || t.closed || t.registered || len(msg) == 0 || frame == nil || !frame.headDone {
 		return
 	}
-	head, bodyStart, status, ok := messageHead(msg, true)
-	if !ok {
-		return
-	}
-	cl, chunked, err := parseHeaders(head, true)
-	if err != nil {
-		return
-	}
-	t.register(head, msg[bodyStart:], status, cl, chunked, readAt)
+	head := msg[frame.headStart:frame.bodyStart]
+	t.register(head, msg[frame.bodyStart:], frame.status, frame.contentLength, frame.chunked, readAt)
 }
 
 // onInMemoryProgress is called by the response reader after a chunk has been
 // appended to msg at offset from and frame.end(msg) reported !done && err == nil.
-func (t *openCallTracker) onInMemoryProgress(msg []byte, from int, readAt time.Time) {
+func (t *openCallTracker) onInMemoryProgress(frame *messageFrame, msg []byte, from int, readAt time.Time) {
 	if t == nil || t.closed {
 		return
 	}
@@ -318,15 +311,11 @@ func (t *openCallTracker) onInMemoryProgress(msg []byte, from int, readAt time.T
 		}
 		return
 	}
-	head, bodyStart, status, ok := messageHead(msg, true)
-	if !ok {
+	if frame == nil || !frame.headDone {
 		return
 	}
-	cl, chunked, err := parseHeaders(head, true)
-	if err != nil {
-		return
-	}
-	t.register(head, msg[bodyStart:], status, cl, chunked, readAt)
+	head := msg[frame.headStart:frame.bodyStart]
+	t.register(head, msg[frame.bodyStart:], frame.status, frame.contentLength, frame.chunked, readAt)
 }
 
 // onSpillTransition is called when a chunk completes the response head and
