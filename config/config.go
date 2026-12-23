@@ -470,6 +470,9 @@ type Contract struct {
 	Generate bool     `json:"generate" yaml:"generate" mapstructure:"generate"`
 	Driven   string   `json:"driven" yaml:"driven" mapstructure:"driven"`
 	Mappings Mappings `json:"mappings" yaml:"mappings" mapstructure:"mappings"`
+
+	// VirtualCPRPath is the source directory for contract downloads.
+	VirtualCPRPath string `json:"virtualCPRPath" yaml:"virtualCPRPath" mapstructure:"virtualCPRPath"`
 }
 
 type Mappings struct {

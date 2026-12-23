@@ -4,6 +4,7 @@ package contract
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 
@@ -511,17 +512,35 @@ func (s *contract) GenerateFromTests(ctx context.Context) error {
 	return nil
 }
 
+func (s *contract) virtualCPRDirectory() (string, error) {
+	dir := s.config.Contract.VirtualCPRPath
+	if dir == "" {
+		dir = filepath.Join("..", "VirtualCPR")
+	}
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve VirtualCPR path %q: %w", dir, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("cannot access VirtualCPR directory %q (see contract.virtualCPRPath in keploy.yml): %w", path, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("VirtualCPR path %q (see contract.virtualCPRPath in keploy.yml) must be a directory", path)
+	}
+	return path, nil
+}
+
 func (s *contract) DownloadTests(_ string) error {
+	cprFolder, err := s.virtualCPRDirectory()
+	if err != nil {
+		utils.LogError(s.logger, err, "failed to get VirtualCPR directory")
+		return err
+	}
 
 	targetPath := "./Download/Tests"
 	if err := yaml.CreateDir(targetPath, s.logger); err != nil {
 		utils.LogError(s.logger, err, "failed to create directory", zap.String("directory", targetPath))
-		return err
-	}
-
-	cprFolder, err := filepath.Abs("../VirtualCPR")
-	if err != nil {
-		utils.LogError(s.logger, err, "failed to get absolute path", zap.String("path", "../VirtualCPR"))
 		return err
 	}
 
@@ -567,19 +586,18 @@ func (s *contract) DownloadTests(_ string) error {
 // DownloadMocks downloads the mocks for a specific service and stores them in the target path.
 // The mocks are extracted from the VirtualCPR folder and saved in the "Download/Mocks" directory.
 func (s *contract) DownloadMocks(ctx context.Context, _ string) error {
+	cprFolder, err := s.virtualCPRDirectory()
+	if err != nil {
+		utils.LogError(s.logger, err, "failed to get VirtualCPR directory")
+		return err
+	}
+
 	// Set the target path where the downloaded mocks will be stored
 	targetPath := "./Download/Mocks"
 
 	// Create the target directory if it doesn't already exist
 	if err := yaml.CreateDir(targetPath, s.logger); err != nil {
 		utils.LogError(s.logger, err, "failed to create directory", zap.String("directory", targetPath))
-		return err
-	}
-
-	// Get the absolute path to the VirtualCPR folder
-	cprFolder, err := filepath.Abs("../VirtualCPR")
-	if err != nil {
-		utils.LogError(s.logger, err, "failed to get absolute path", zap.String("path", "../VirtualCPR"))
 		return err
 	}
 

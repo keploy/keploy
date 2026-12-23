@@ -231,6 +231,9 @@ contract:
   services: []
   tests: []
   path: ""
+  # VirtualCPR source for contract downloads. Relative paths are resolved from
+  # the working directory. An empty value uses ../VirtualCPR.
+  virtualCPRPath: ""
   download: false
   generate: false
 inCi: false
