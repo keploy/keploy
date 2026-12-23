@@ -14,6 +14,8 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -31,6 +33,7 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/testutil/heapbound"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // pseudoIncompressibleBytes returns deterministic high-entropy ASCII bytes
@@ -907,6 +910,154 @@ func TestAnswerStreaming_SpillErrorPropagatesCleanly(t *testing.T) {
 			t.Fatalf("wrote %d/%d partial bytes on spill write error, want 0", n, dst.Len())
 		}
 	})
+}
+
+// TestAnswerStreaming_BodySpillDisabledAndUnwritableTMPDIR proves two spill
+// fallback invariants:
+//  1. When a caller attaches a BodySpillOpener that intentionally returns
+//     (nil, nil) (e.g. enterprise with spill disabled), writeMockResponse stays
+//     in memory and NEVER writes a plaintext temp file to TMPDIR.
+//  2. When no opener is attached (plain OSS replay) and TMPDIR is unwritable,
+//     writeMockResponse warns and falls back gracefully to in-memory
+//     compression instead of failing the serve.
+func TestAnswerStreaming_BodySpillDisabledAndUnwritableTMPDIR(t *testing.T) {
+	prev := answerCompressSpillThreshold
+	answerCompressSpillThreshold = 8 << 10
+	t.Cleanup(func() { answerCompressSpillThreshold = prev })
+
+	body := string(pseudoIncompressibleBytes(88, 32<<10))
+	stub := makeAnswerMock("spill-disabled", "GET", 1, 1, 200, "gzip", body, nil, false, true)
+	want := verbatimMainBuildResponse(t, stub)
+
+	t.Run("attached_opener_nil_nil_stays_in_memory_without_plaintext_temp", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		t.Setenv("TEMP", tmpDir)
+		t.Setenv("TMP", tmpDir)
+
+		var openerCalled atomic.Bool
+		ctx := supervisor.WithBodySpillOpener(context.Background(), func() (supervisor.BodySpill, error) {
+			openerCalled.Store(true)
+			return nil, nil
+		})
+		h := &HTTP{Logger: zap.NewNop()}
+		var dst bytes.Buffer
+		n, err := h.writeMockResponse(ctx, &dst, stub)
+		if err != nil {
+			t.Fatalf("writeMockResponse with (nil, nil) opener failed: %v", err)
+		}
+		if !openerCalled.Load() {
+			t.Fatal("attached BodySpillOpener was not consulted")
+		}
+		if int(n) != len(want) {
+			t.Fatalf("wrote %d bytes, want %d", n, len(want))
+		}
+		sameAnswer(t, "nil-nil opener", want, dst.Bytes())
+
+		entries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", tmpDir, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected 0 plaintext temp files in TMPDIR when opener returned (nil, nil), found %d", len(entries))
+		}
+	})
+
+	t.Run("attached_opener_nil_nil_succeeds_even_with_unwritable_tmpdir", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		t.Setenv("TMPDIR", missingDir)
+		t.Setenv("TEMP", missingDir)
+		t.Setenv("TMP", missingDir)
+
+		ctx := supervisor.WithBodySpillOpener(context.Background(), func() (supervisor.BodySpill, error) {
+			return nil, nil
+		})
+		core, logs := observer.New(zap.WarnLevel)
+		h := &HTTP{Logger: zap.New(core)}
+		var dst bytes.Buffer
+		if _, err := h.writeMockResponse(ctx, &dst, stub); err != nil {
+			t.Fatalf("writeMockResponse with (nil, nil) opener and missing TMPDIR failed: %v", err)
+		}
+		sameAnswer(t, "nil-nil opener missing TMPDIR", want, dst.Bytes())
+		if logs.Len() != 0 {
+			t.Fatalf("attached (nil, nil) opener must stay in memory without attempting local temp spill, got warnings: %+v", logs.All())
+		}
+	})
+
+	t.Run("oss_unwritable_tmpdir_warns_and_falls_back_to_memory", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		t.Setenv("TMPDIR", missingDir)
+		t.Setenv("TEMP", missingDir)
+		t.Setenv("TMP", missingDir)
+
+		core, logs := observer.New(zap.WarnLevel)
+		h := &HTTP{Logger: zap.New(core)}
+		var dst bytes.Buffer
+		if _, err := h.writeMockResponse(context.Background(), &dst, stub); err != nil {
+			t.Fatalf("OSS fallback on unwritable TMPDIR failed: %v", err)
+		}
+		sameAnswer(t, "OSS fallback", want, dst.Bytes())
+		if logs.FilterMessageSnippet("falling back to in-memory compression").Len() == 0 {
+			t.Fatal("expected warning log when local temp spill falls back to in-memory compression")
+		}
+	})
+}
+
+// TestAnswerStreaming_HeldWholeSpillErrorPropagatesToDecodeHTTP proves that a
+// pre-write serialization/spill failure on a deferred large held whole answer
+// propagates out of decodeHTTP as a serialization error instead of being
+// swallowed and logged as a client disconnect.
+func TestAnswerStreaming_HeldWholeSpillErrorPropagatesToDecodeHTTP(t *testing.T) {
+	prev := answerCompressSpillThreshold
+	answerCompressSpillThreshold = 8 << 10
+	t.Cleanup(func() { answerCompressSpillThreshold = prev })
+
+	registerStandIn(t)
+	body := string(pseudoIncompressibleBytes(91, 96<<10))
+	stub := makeAnswerMock("held-spill-err", "GET", 1, 1, 200, "gzip", body, nil, false, false)
+	stub.TestModeInfo.Lifetime = models.LifetimePerTest
+	stub.Spec.ReqTimestampMock = releaseAt(5)
+	stub.Spec.ResTimestampMock = releaseAt(25)
+	stub.Spec.HTTPResp.Marks = &models.HTTPAnswerMarks{
+		Head:   releaseAt(25),
+		Writes: []models.HTTPAnswerWrite{{TS: releaseAt(25), Offset: len(body)}},
+	}
+
+	wantErr := errors.New("held answer spill budget exhausted")
+	core, logs := observer.New(zap.InfoLevel)
+	h := &HTTP{Logger: zap.New(core)}
+	db := newPlacedDb(stub)
+	app, proxy := tcpPair(t)
+	defer func() { _ = app.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx = integrations.WithRequestHolder(ctx, &idleCount{})
+	ctx = supervisor.WithBodySpillOpener(ctx, func() (supervisor.BodySpill, error) {
+		return nil, wantErr
+	})
+
+	reqRaw := []byte("GET /blob HTTP/1.1\r\nHost: api.example\r\n\r\n")
+	errCh := make(chan error, 1)
+	go func() {
+		err := h.decodeHTTP(ctx, bytes.Clone(reqRaw), proxy, nil, db, models.OutgoingOptions{})
+		_ = proxy.Close()
+		errCh <- err
+	}()
+
+	db.waitHeld(t)
+	db.reach(models.RunOpen(1))
+
+	err := <-errCh
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("decodeHTTP err = %v, want %v", err, wantErr)
+	}
+	if logs.FilterMessageSnippet("the application closed the connection").Len() != 0 {
+		t.Fatal("held spill error was misclassified and logged as a client disconnect")
+	}
+	if logs.FilterMessageSnippet("failed to serialize matched mock response").Len() == 0 {
+		t.Fatal("expected serialization error log for held spill failure")
+	}
 }
 
 // Keep unused integrations import satisfied if needed in later tests.

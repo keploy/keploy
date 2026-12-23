@@ -330,7 +330,7 @@ func (h *HTTP) serveStoppedReading(ctx context.Context, clientConn net.Conn, stu
 		return header, body[:fault.BodyBytes]
 	}
 	pastFIN := heldPastFIN(clientConn, fault)
-	if _, err := h.writeAnswer(ctx, clientConn, loaded, read, fault, nil); err != nil {
+	if _, _, err := h.writeAnswer(ctx, clientConn, loaded, read, fault, nil); err != nil {
 		if ctx.Err() != nil {
 			return true, nil
 		}

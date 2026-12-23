@@ -21,6 +21,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 const (
@@ -114,17 +115,27 @@ func (s *localAnswerSpill) Close() error {
 }
 
 // openAnswerSpill returns the caller's BodySpill from ctx (e.g. enterprise's
-// encryptedBodySpill) when configured, propagating any budget/quota error; when
-// no opener is attached to ctx it falls back to an unlinked local temp spill.
-func openAnswerSpill(ctx context.Context) (supervisor.BodySpill, error) {
-	sp, err := supervisor.OpenBodySpill(ctx)
+// encryptedBodySpill) when an opener is attached:
+//   - (sp, nil) with sp != nil -> stream through sp;
+//   - (nil, nil) -> spill intentionally disabled by caller; stay in memory and
+//     NEVER write a plaintext temporary file;
+//   - (nil, err) -> explicit budget/quota error; propagate cleanly.
+//
+// When no opener is attached to ctx (plain OSS replay), it opens an unlinked
+// local temp spill, falling back gracefully to in-memory compression with a
+// warning if TMPDIR is unwritable.
+func (h *HTTP) openAnswerSpill(ctx context.Context) (supervisor.BodySpill, error) {
+	if supervisor.HasBodySpillOpener(ctx) {
+		return supervisor.OpenBodySpill(ctx)
+	}
+	sp, err := newLocalAnswerSpill()
 	if err != nil {
-		return nil, err
+		if h.Logger != nil {
+			h.Logger.Warn("failed to open local temp spill for large compressed HTTP answer; falling back to in-memory compression", zap.Error(err))
+		}
+		return nil, nil
 	}
-	if sp != nil {
-		return sp, nil
-	}
-	return newLocalAnswerSpill()
+	return sp, nil
 }
 
 // answerRewrite changes an answer's wire headers and body for one serve
@@ -331,10 +342,8 @@ func respSpillsOnCompress(stub *models.Mock) bool {
 	if int64(len(stub.Spec.HTTPResp.Body)) < answerCompressSpillThreshold {
 		return false
 	}
-	for k, v := range stub.Spec.HTTPResp.Header {
-		if strings.EqualFold(k, "Content-Encoding") {
-			return isCompressibleEncoding(v)
-		}
+	if v, ok := stub.Spec.HTTPResp.Header["Content-Encoding"]; ok {
+		return isCompressibleEncoding(v)
 	}
 	return false
 }
@@ -350,24 +359,29 @@ func respSpillsOnCompress(stub *models.Mock) bool {
 //     stream through BodySpill + bodydigest.WireDigester to preserve exact
 //     Content-Length and wire digests in O(1) RAM.
 func (h *HTTP) writeMockResponse(ctx context.Context, w io.Writer, stub *models.Mock) (int64, error) {
-	return h.writeAnswer(ctx, w, stub, nil, nil, nil)
+	n, _, err := h.writeAnswer(ctx, w, stub, nil, nil, nil)
+	return n, err
 }
 
-func (h *HTTP) writeMockResponseBefore(ctx context.Context, w io.Writer, stub *models.Mock, beforeWrite func(int64)) (int64, error) {
-	return h.writeAnswer(ctx, w, stub, nil, nil, beforeWrite)
+func (h *HTTP) writeMockResponseBefore(ctx context.Context, w io.Writer, stub *models.Mock, beforeWrite func(statusCode int, answerBytes int64)) (int64, error) {
+	n, _, err := h.writeAnswer(ctx, w, stub, nil, nil, beforeWrite)
+	return n, err
 }
 
-func (h *HTTP) writeAnswer(ctx context.Context, w io.Writer, stub *models.Mock, rewrite answerRewrite, held *models.Fault, beforeWrite func(int64)) (int64, error) {
+// writeAnswer serializes and writes stub's answer to w. writeErr is true only
+// when the error came from writing to w (e.g. client closed socket) and false
+// for pre-write serialization, hydration, compression, or spill failures.
+func (h *HTTP) writeAnswer(ctx context.Context, w io.Writer, stub *models.Mock, rewrite answerRewrite, held *models.Fault, beforeWrite func(statusCode int, answerBytes int64)) (int64, bool, error) {
 	if rewrite == nil && held == nil && keepsAnswer(stub) && rawRespBodyLen(stub) < answerSingleWriteMax && !respSpillsOnCompress(stub) {
 		wire, err := keptAnswers.serve(stub, h.encodeRecordedAnswer)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if beforeWrite != nil {
-			beforeWrite(int64(len(wire)))
+			beforeWrite(stub.Spec.HTTPResp.StatusCode, int64(len(wire)))
 		}
 		n, err := w.Write(wire)
-		return int64(n), err
+		return int64(n), err != nil, err
 	}
 	name := ""
 	if stub != nil {
@@ -375,10 +389,10 @@ func (h *HTTP) writeAnswer(ctx context.Context, w io.Writer, stub *models.Mock, 
 	}
 	stub, err := withResponse(stub)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if stub == nil || stub.Spec.HTTPResp == nil {
-		return 0, fmt.Errorf("http: mock %q has no response to serialize", name)
+		return 0, false, fmt.Errorf("http: mock %q has no response to serialize", name)
 	}
 	resp := stub.Spec.HTTPResp
 	protoMajor, protoMinor := 1, 1
@@ -413,66 +427,70 @@ func (h *HTTP) writeAnswer(ctx context.Context, w io.Writer, stub *models.Mock, 
 
 	// Compressed path at or above spill threshold: stream through BodySpill
 	// so exact Content-Length and wire digests are preserved with O(1) RAM.
+	// If openAnswerSpill returns (nil, nil), spill is disabled or TMPDIR is
+	// unwritable; fall through to the in-memory compression path below.
 	if enc != "" && int64(len(bodyBytes)) >= answerCompressSpillThreshold {
-		spill, serr := openAnswerSpill(ctx)
+		spill, serr := h.openAnswerSpill(ctx)
 		if serr != nil {
-			return 0, fmt.Errorf("http: mock %q: open answer spill: %w", name, serr)
+			return 0, false, fmt.Errorf("http: mock %q: open answer spill: %w", name, serr)
 		}
-		defer func() { _ = spill.Close() }()
+		if spill != nil {
+			defer func() { _ = spill.Close() }()
 
-		wd := bodydigest.NewWireDigester(note)
-		var dst io.Writer = spill
-		if wd != nil {
-			dst = io.MultiWriter(spill, wd)
-		}
-		if _, cerr := pkg.CompressTo(h.Logger, enc, dst, bodyBytes, held == nil); cerr != nil {
-			return 0, cerr
-		}
-		wireLen := spill.Size()
-		bodydigest.ApplyStreamed(note, header, bodyBytes, int(wireLen), wd)
-		var lengthBuf [20]byte
-		var nameBuf [32]string
-		length, chunkHead := prepareAnswerFraming(&lengthBuf, header, protoMajor, protoMinor, held, wireLen)
-		head := formatAnswerHead(&nameBuf, protoMajor, protoMinor, resp.StatusCode, status, header, noBody, length, chunkHead, 0)
-		tailLen := int64(0)
-		if chunkHead != nil {
-			tailLen = int64(len("\r\n"))
-		}
-		if beforeWrite != nil {
-			beforeWrite(int64(len(head)) + wireLen + tailLen)
-		}
+			wd := bodydigest.NewWireDigester(note)
+			var dst io.Writer = spill
+			if wd != nil {
+				dst = io.MultiWriter(spill, wd)
+			}
+			if _, cerr := pkg.CompressTo(h.Logger, enc, dst, bodyBytes, held == nil); cerr != nil {
+				return 0, false, cerr
+			}
+			wireLen := spill.Size()
+			bodydigest.ApplyStreamed(note, header, bodyBytes, int(wireLen), wd)
+			var lengthBuf [20]byte
+			var nameBuf [32]string
+			length, chunkHead := prepareAnswerFraming(&lengthBuf, header, protoMajor, protoMinor, held, wireLen)
+			head := formatAnswerHead(&nameBuf, protoMajor, protoMinor, resp.StatusCode, status, header, noBody, length, chunkHead, 0)
+			tailLen := int64(0)
+			if chunkHead != nil {
+				tailLen = int64(len("\r\n"))
+			}
+			if beforeWrite != nil {
+				beforeWrite(resp.StatusCode, int64(len(head))+wireLen+tailLen)
+			}
 
-		var total int64
-		hn, werr := w.Write(head)
-		total += int64(hn)
-		if werr != nil {
-			return total, werr
-		}
-		if wireLen > 0 {
-			bufPtr := answerCopyBufPool.Get().(*[]byte)
-			cn, cerr := io.CopyBuffer(w, newSpillReader(spill), *bufPtr)
-			answerCopyBufPool.Put(bufPtr)
-			total += cn
-			if cerr != nil {
-				return total, cerr
+			var total int64
+			hn, werr := w.Write(head)
+			total += int64(hn)
+			if werr != nil {
+				return total, true, werr
 			}
-		}
-		if chunkHead != nil {
-			tn, terr := w.Write([]byte("\r\n"))
-			total += int64(tn)
-			if terr != nil {
-				return total, terr
+			if wireLen > 0 {
+				bufPtr := answerCopyBufPool.Get().(*[]byte)
+				cn, cerr := io.CopyBuffer(w, newSpillReader(spill), *bufPtr)
+				answerCopyBufPool.Put(bufPtr)
+				total += cn
+				if cerr != nil {
+					return total, true, cerr
+				}
 			}
+			if chunkHead != nil {
+				tn, terr := w.Write([]byte("\r\n"))
+				total += int64(tn)
+				if terr != nil {
+					return total, true, terr
+				}
+			}
+			return total, false, nil
 		}
-		return total, nil
 	}
 
-	// Below spill threshold (compressed) or uncompressed (any size):
+	// Below spill threshold (compressed), spill disabled/unavailable, or uncompressed (any size):
 	respBytes := bodyBytes
 	if enc != "" {
 		var compBuf bytes.Buffer
 		if _, cerr := pkg.CompressTo(h.Logger, enc, &compBuf, bodyBytes, held == nil); cerr != nil {
-			return 0, cerr
+			return 0, false, cerr
 		}
 		respBytes = compBuf.Bytes()
 	}
@@ -494,22 +512,23 @@ func (h *HTTP) writeAnswer(ctx context.Context, w io.Writer, stub *models.Mock, 
 			out = append(out, "\r\n"...)
 		}
 		if beforeWrite != nil {
-			beforeWrite(int64(len(out)))
+			beforeWrite(resp.StatusCode, int64(len(out)))
 		}
 		n, werr := w.Write(out)
-		return int64(n), werr
+		return int64(n), werr != nil, werr
 	}
 
 	// At or above 64 KiB: scatter-gather writev via net.Buffers (zero body copy).
 	head := formatAnswerHead(&nameBuf, protoMajor, protoMinor, resp.StatusCode, status, header, noBody, length, chunkHead, 0)
 	if beforeWrite != nil {
-		beforeWrite(int64(len(head) + len(respBytes) + tailLen))
+		beforeWrite(resp.StatusCode, int64(len(head)+len(respBytes)+tailLen))
 	}
 	bufs := net.Buffers{head, respBytes}
 	if chunkHead != nil {
 		bufs = append(bufs, []byte("\r\n"))
 	}
-	return bufs.WriteTo(w)
+	wn, werr := bufs.WriteTo(w)
+	return wn, werr != nil, werr
 }
 
 func appendHeaderLine(out []byte, key, value string) []byte {

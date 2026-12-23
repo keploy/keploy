@@ -252,6 +252,17 @@ func encodeParts(encoding, body string, writes []models.HTTPAnswerWrite) (parts 
 	return pkg.CompressParts(encoding, body, offsets)
 }
 
+// heldSerializeError distinguishes a pre-write serialization/hydration/spill
+// failure during deferred writeHeld from a client socket write failure so
+// decodeHTTP logs and propagates it as a serialization error rather than
+// misclassifying it as a client disconnect.
+type heldSerializeError struct {
+	err error
+}
+
+func (e *heldSerializeError) Error() string { return e.err.Error() }
+func (e *heldSerializeError) Unwrap() error { return e.err }
+
 // writeHeld writes a to conn as the run's place makes each part due: the
 // head once headAt is, then each piece, one chunk each, then the last chunk.
 // While it waits, the connection is marked idle (integrations.MarkIdle): a
@@ -274,7 +285,10 @@ func (h *HTTP) writeHeld(ctx context.Context, conn net.Conn, a *heldAnswer) erro
 		var out []byte
 		if !headDone && due(a.headAt) {
 			if a.wholeStub != nil {
-				if _, err := h.writeMockResponse(ctx, conn, a.wholeStub); err != nil {
+				if _, writeErr, err := h.writeAnswer(ctx, conn, a.wholeStub, nil, nil, nil); err != nil {
+					if !writeErr {
+						return &heldSerializeError{err: err}
+					}
 					return err
 				}
 				headDone = true

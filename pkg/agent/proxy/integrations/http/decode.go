@@ -1108,6 +1108,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if ctx.Err() != nil {
 						return
 					}
+					var serErr *heldSerializeError
+					if errors.As(err, &serErr) {
+						utils.LogError(h.Logger, serErr.err, "failed to serialize matched mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+						errCh <- serErr.err
+						return
+					}
 					// The application closed its connection while the
 					// answer waited for its place: the rest is dropped.
 					h.Logger.Info("the application closed the connection of a mock's answer while the answer waited for its recorded place; the rest of the answer is dropped",
@@ -1130,14 +1136,10 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// When debug logging is enabled, log the answer length right before
 			// the first wire write so callers reading the response see the log
 			// deterministically.
-			var beforeWrite func(int64)
+			var beforeWrite func(int, int64)
 			if debugOn(h.Logger) {
-				beforeWrite = func(n int64) {
+				beforeWrite = func(statusCode int, n int64) {
 					if ce := h.Logger.Check(zap.DebugLevel, "Mock Response sending back to client"); ce != nil {
-						statusCode := 0
-						if stub.Spec.HTTPResp != nil {
-							statusCode = stub.Spec.HTTPResp.StatusCode
-						}
 						ce.Write(zap.String("mock name", stub.Name), zap.Int("status", statusCode),
 							zap.Int64("answer bytes", n))
 					}
