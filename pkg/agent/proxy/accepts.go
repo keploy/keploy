@@ -179,12 +179,12 @@ func (p *Proxy) noteMark(ln net.Listener, markErr error) {
 	}
 }
 
-// DecideCounted records, once the canary has run and before the proxy says it
+// decideCounted records, once the canary has run and before the proxy says it
 // is ready, whether the kernel counts the calls waiting for the proxy: the
-// listener is marked, the canary was counted, and, for a proxy that holds its
-// paired connections for their bytes (holdsPairedBytes), those bytes can be
-// read. A count lost later does not change it (a read that then cannot vouch
-// for every call says so: models.ErrProxyConnsUnsupported).
+// listener is marked, the canary was counted, and the bytes on its paired
+// connections can be read. A count lost later does not change it (a read that
+// then cannot vouch for every call says so: models.ErrProxyConnsUnsupported);
+// a NAT'd connection drops it for good (dropCounting).
 func (p *Proxy) decideCounted() {
 	if _, err := p.Accepted(); err != nil {
 		return
@@ -198,6 +198,73 @@ func (p *Proxy) decideCounted() {
 // CountedFromStart reports whether, when the proxy came up, the kernel counted
 // the calls waiting for it (decideCounted): agent.CountingReporter.
 func (p *Proxy) CountedFromStart() bool {
+	return p.countedFromStart.Load() || p.countingLost.Load() != nil
+}
+
+// CountingLost is why the run's calls stopped being counted after its start
+// (dropCounting), nil while they are: every read of a test's misses from then
+// on, and one in flight then, cannot vouch for every miss
+// (agent.CountingReporter). The channel is closed then.
+func (p *Proxy) CountingLost() (<-chan struct{}, error) {
+	if e := p.countingLost.Load(); e != nil {
+		return p.countingLostCh, *e
+	}
+	return p.countingLostCh, nil
+}
+
+// dropCounting is a counted proxy's answer to a connection the kernel tied to
+// none of the application's (a NAT between them, as in Docker or cloud
+// networks): it cannot be paired, and the application's connection it is the
+// proxy's side of will never settle. The proxy routes that connection by its
+// source port, as today, so the application's call goes on working; every other
+// connection still goes where its own pairing says (usesPairing). The run is
+// counted no more, and every later read of misses or test-end settle answers
+// unread (CountingLost). The first such connection is logged once at WARN;
+// each later one at DEBUG. It reports whether the connection is routed by its
+// source port (false for a proxy that was not counting).
+func (p *Proxy) dropCounting(conn net.Conn) bool {
+	// The count before the reason: the caller that drops it sets the reason
+	// first and clears the count after, so a count read as cleared here has
+	// its reason set by the time it is read below.
+	counted := p.countedFromStart.Load()
+	if p.countingLost.Load() != nil {
+		p.logger.Debug("keploy routes a connection to its proxy that the kernel could not tie to one of the application's by its source port",
+			zap.String("from", conn.RemoteAddr().String()))
+		return true
+	}
+	if !counted {
+		return false
+	}
+	// The reason first, and by one caller only: a connection that drops the
+	// count beside this one finds it set, and is routed too; and
+	// CountedFromStart (so usesPairing), which reads either, never sees
+	// neither.
+	err := fmt.Errorf("%w: keploy found a connection to its proxy, from %s, that the kernel could not tie to one of the application's (a NAT between them?), so it cannot attribute this run's calls to its tests", models.ErrProxyConnsUnsupported, conn.RemoteAddr())
+	if !p.countingLost.CompareAndSwap(nil, &err) {
+		return true
+	}
+	p.countedFromStart.Store(false)
+	if p.countingLostCh != nil {
+		close(p.countingLostCh)
+	}
+	p.logger.Warn("keploy found a NAT'd connection it cannot attribute: it routes each such connection by its source port, as before, and every other one by its own pairing, but kernel connection counting stops so every later read of a test's misses is unread and no noise is learned for test sets read after it",
+		zap.String("from", conn.RemoteAddr().String()),
+		zap.String("next_step", "keploy's proxy must see the application's own addresses: check for a NAT between the application and the agent"))
+	return true
+}
+
+// usesPairing reports whether the proxy takes its connections' destinations
+// from the kernel's pairing: true for a proxy whose calls were counted from its
+// start (CountedFromStart), even after a NAT'd connection dropped the count
+// (dropCounting) — only the NAT'd connection itself falls back to source-port
+// routing, while every paired connection keeps its own pairing.
+func (p *Proxy) usesPairing() bool {
+	return p.CountedFromStart()
+}
+
+// keepsConnections reports whether paired connections are still held for
+// paired-byte settling (false once dropCounting stopped counting the run).
+func (p *Proxy) keepsConnections() bool {
 	return p.countedFromStart.Load()
 }
 
@@ -371,8 +438,12 @@ func (p *Proxy) countAccept(conn net.Conn) bool {
 		p.failCount(err)
 		return false
 	}
-	p.pairs.Store(pairKey(conn), pairing)
-	if pairing.AppSeq != 0 && pairing.Dst != nil {
+	// Kept only for a proxy that takes destinations from it: otherwise
+	// pairedDest never takes the entry back.
+	if p.usesPairing() {
+		p.pairs.Store(pairKey(conn), pairing)
+	}
+	if pairing.AppSeq != 0 && pairing.Dst != nil && p.keepsConnections() {
 		// Held until the proxy is done with it: a test's end waits for the
 		// bytes the application writes to it (pairbytes.go).
 		p.paired.add(tc, pairing.AppSeq, pairing.Dst.Instance)
@@ -405,16 +476,19 @@ func pairKey(conn net.Conn) net.Conn {
 }
 
 // pairedDest is where an accepted connection of the counted listener is
-// going, from its own socket (ProxyConnPairing): ok says the counter had it.
-// A connection the kernel tied to no application connection has no destination
-// (dst nil): the proxy refuses it, a capture loss, rather than guess one from
-// a key another connection may share. Taken once.
+// going, from its own socket (ProxyConnPairing), when the proxy uses the
+// pairing (usesPairing): ok says the counter had it. A connection the kernel
+// tied to no application connection has no destination (dst nil): that one
+// connection is routed by its source port (dropCounting), and every other
+// keeps its own pairing. Taken once.
 func (p *Proxy) pairedDest(conn net.Conn) (dst *agent.NetworkAddress, ok bool) {
 	if p.listenerCounter == nil {
 		return nil, false
 	}
+	// Taken whether or not it is used: one stored before the count was
+	// dropped (dropCounting) is not left behind.
 	v, ok := p.pairs.LoadAndDelete(pairKey(conn))
-	if !ok {
+	if !ok || !p.usesPairing() {
 		return nil, false
 	}
 	pairing := v.(agent.ProxyConnPairing)

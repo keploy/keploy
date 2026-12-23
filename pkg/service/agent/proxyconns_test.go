@@ -572,7 +572,8 @@ type countedMarkingProxy struct {
 	counted bool
 }
 
-func (p *countedMarkingProxy) CountedFromStart() bool { return p.counted }
+func (p *countedMarkingProxy) CountedFromStart() bool                 { return p.counted }
+func (p *countedMarkingProxy) CountingLost() (<-chan struct{}, error) { return nil, nil }
 
 // Hook latches, once the proxy is up, whether the kernel counts its calls: an
 // agent started settling reads settles them only where its proxy was counted

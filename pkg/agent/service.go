@@ -779,11 +779,13 @@ type PairedBytesChecker interface {
 
 // CountingReporter says whether the kernel counted the calls waiting for the
 // proxy when it came up (its listener marked, its own check of the count
-// passed, and the bytes on its paired connections readable), and why, with
-// older recordings, they stopped being counted since (a NAT'd
-// connection), nil while they are.
+// passed, and the bytes on its paired connections readable), and why they
+// stopped being counted since (a NAT'd connection), nil while they are.
 type CountingReporter interface {
 	CountedFromStart() bool
+	// CountingLost is a channel closed once there is that reason, and the
+	// reason.
+	CountingLost() (<-chan struct{}, error)
 }
 
 type AuxiliaryProxyHook interface {

@@ -5,9 +5,11 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
@@ -107,4 +109,113 @@ func TestTheLossMarkAdvancesOnAReadWhoseSettleFailed(t *testing.T) {
 	h.connHooks.mu.Unlock()
 	_, err = a.GetMockErrors(context.Background())
 	require.NoError(t, err, "the loss was the failed read's; none since")
+}
+
+// natProxy is a real proxy whose dropped count the test sets: a NAT'd
+// connection drops a counted run to not counted (CountingLost).
+type natProxy struct {
+	*proxyPkg.Proxy
+	ch   chan struct{}
+	lost atomic.Pointer[error]
+}
+
+func (p *natProxy) CountingLost() (<-chan struct{}, error) {
+	if e := p.lost.Load(); e != nil {
+		return p.ch, *e
+	}
+	return p.ch, nil
+}
+
+func (p *natProxy) drop() {
+	err := fmt.Errorf("%w: a NAT'd connection", models.ErrProxyConnsUnsupported)
+	p.lost.Store(&err)
+	close(p.ch)
+}
+
+// Once a NAT'd connection has dropped the run to not counted, no read of its
+// misses is complete: an in-flight settle ends unread immediately (rather than
+// stalling until the watchdog fires), and every later read is unread at once.
+func TestAReadAfterTheRunDroppedToNotCountedIsUnread(t *testing.T) {
+	h := &numberingHooks{connHooks: &connHooks{}}
+	a, p := realSettlingAgentWith(t, true, h, zap.NewNop())
+	np := &natProxy{Proxy: p, ch: make(chan struct{})}
+	a.Proxy = np
+	accepted, err := p.Accepted()
+	require.NoError(t, err)
+	h.count(accepted + 1) // a call the kernel completed to the proxy, never accepted
+	read := make(chan error, 1)
+	go func() {
+		_, err := a.GetMockErrors(context.Background())
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		t.Fatalf("the read did not wait for the call in flight: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	np.drop()
+	select {
+	case err := <-read:
+		require.ErrorIs(t, err, models.ErrUnmatchedCallsUnread, "the settle in flight when the run dropped to not counted")
+		require.ErrorContains(t, err, "NAT'd connection", "ended by the drop, not by the stall watchdog")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the settle in flight did not end when the run dropped to not counted")
+	}
+	// Nothing in flight now: a read that settled would come back complete.
+	h.count(accepted)
+	_, err = a.GetMockErrors(context.Background())
+	require.ErrorIs(t, err, models.ErrUnmatchedCallsUnread, "a read after it")
+}
+
+// droppingHooks are numberingHooks that drop the run to not counted (its
+// reason set, its signal not yet closed) as the settle reads the counts: the
+// settle can then finish before its abort goroutine hears of the drop.
+type droppingHooks struct {
+	*numberingHooks
+	np    *natProxy
+	armed atomic.Bool
+}
+
+func (h *droppingHooks) ProxyConnsEstablished(ctx context.Context) (uint64, error) {
+	if h.armed.CompareAndSwap(true, false) {
+		err := fmt.Errorf("%w: a NAT'd connection", models.ErrProxyConnsUnsupported)
+		h.np.lost.Store(&err)
+	}
+	return h.numberingHooks.ProxyConnsEstablished(ctx)
+}
+
+// A drop while the read settles leaves the read unread even when the settle
+// finished first: a call accepted after the drop is not kept, so the settle
+// could not have seen it.
+func TestADropDuringTheSettleLeavesTheReadUnread(t *testing.T) {
+	h := &droppingHooks{numberingHooks: &numberingHooks{connHooks: &connHooks{}}}
+	a, p := realSettlingAgentWith(t, true, h, zap.NewNop())
+	np := &natProxy{Proxy: p, ch: make(chan struct{})}
+	h.np = np
+	a.Proxy = np
+	accepted, err := p.Accepted()
+	require.NoError(t, err)
+	h.count(accepted)
+	h.armed.Store(true)
+	_, err = a.GetMockErrors(context.Background())
+	require.ErrorIs(t, err, models.ErrUnmatchedCallsUnread, "dropped while the read settled")
+	require.ErrorContains(t, err, "NAT'd connection")
+}
+
+// The same mid-settle drop must also fail settledSince (used by endTest and
+// exact test-case settling), not only GetMockErrors, so no caller can judge a
+// test passed after counting was lost mid-settle.
+func TestADropDuringTheSettleFailsSettledSince(t *testing.T) {
+	h := &droppingHooks{numberingHooks: &numberingHooks{connHooks: &connHooks{}}}
+	a, p := realSettlingAgentWith(t, true, h, zap.NewNop())
+	np := &natProxy{Proxy: p, ch: make(chan struct{})}
+	h.np = np
+	a.Proxy = np
+	accepted, err := p.Accepted()
+	require.NoError(t, err)
+	h.count(accepted)
+	h.armed.Store(true)
+	err = a.settledSince(context.Background(), true, 0, "test-1")
+	require.ErrorIs(t, err, models.ErrProxyConnsUnsupported, "dropped while settledSince settled")
+	require.ErrorContains(t, err, "NAT'd connection")
 }

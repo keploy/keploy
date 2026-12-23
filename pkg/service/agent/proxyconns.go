@@ -215,6 +215,28 @@ func (a *Agent) latchCounting() {
 	}
 }
 
+// countingLost is why the run's calls stopped being counted after the agent's
+// start (a NAT'd connection: the proxy's CountingLost), nil while they are.
+func (a *Agent) countingLost() error {
+	cr, ok := a.Proxy.(coreAgent.CountingReporter)
+	if !ok {
+		return nil
+	}
+	_, err := cr.CountingLost()
+	return err
+}
+
+// countingLostSignal is a channel closed once countingLost says why (nil when
+// the proxy does not report CountingLost).
+func (a *Agent) countingLostSignal() <-chan struct{} {
+	cr, ok := a.Proxy.(coreAgent.CountingReporter)
+	if !ok {
+		return nil
+	}
+	ch, _ := cr.CountingLost()
+	return ch
+}
+
 // Compile-time proof that the agent offers begin and end the count: the
 // background rules' waits type-assert for it.
 var _ coreAgent.ProxyConnCounter = (*Agent)(nil)

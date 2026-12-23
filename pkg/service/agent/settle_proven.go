@@ -254,12 +254,27 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 	if !ok || a.Proxy == nil {
 		return none, errors.New("this keploy agent's proxy cannot tell which calls it still holds")
 	}
+	if lost := a.countingLost(); lost != nil {
+		return none, lost
+	}
 	counts, err := a.ProxyConns(ctx)
 	if err != nil {
 		return none, fmt.Errorf("keploy cannot count the calls still waiting for its proxy: %w", err)
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	// A NAT'd connection that drops the run to not counted ends a settle in
+	// flight immediately: the NAT'd call can never pair or settle via kernel
+	// counts, and the read it is for cannot vouch for every miss.
+	if lost := a.countingLostSignal(); lost != nil {
+		go func() {
+			select {
+			case <-lost:
+				cancel(a.countingLost())
+			case <-ctx.Done():
+			}
+		}()
+	}
 	// The watchdog reads the counts at every wake-up: that read is also what
 	// ends an application connection's wait when the kernel dropped its
 	// event (WaitAppConnsSettled). While the wait is for the counts, what it
@@ -333,9 +348,17 @@ func (a *Agent) settleInternal(ctx context.Context, answers bool, worker uint32,
 		// seen neither busy nor unknown.
 		pending, unknown := view.InFlightState(answers)
 		if pending == 0 {
+			if lost := a.countingLost(); lost != nil {
+				return none, lost
+			}
 			c, err := a.ProxyConns(ctx)
 			if err != nil {
 				return none, fmt.Errorf("keploy cannot count the calls still waiting for its proxy: %w", err)
+			}
+			// Re-check after ProxyConns(ctx), because ProxyConns does not
+			// watch ctx and dropCounting may have fired while it read.
+			if lost := a.countingLost(); lost != nil {
+				return none, lost
 			}
 			// Settled, but for a connection whose parser reads ahead and does
 			// not say which requests it holds, or says that for now it cannot

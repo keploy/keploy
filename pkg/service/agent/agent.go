@@ -1244,6 +1244,11 @@ func (a *Agent) GetMockErrors(ctx context.Context) ([]models.UnmatchedCall, erro
 		if errors.As(settleErr, &g) {
 			a.logger.Warn("keploy's agent made no progress settling the application's calls before reading the misses; it gave up on them, so this read cannot vouch for every miss", zap.Strings("connections", g.held))
 		}
+		if lost := a.countingLost(); settleErr == nil && lost != nil {
+			// Dropped while it settled: a call accepted since is not kept,
+			// so the settle could not have seen it.
+			settleErr = lost
+		}
 	}
 	// What the listener dropped since the last test case's end, the settle
 	// included, is counted now (closeDropsGap), just before the misses are
@@ -1383,7 +1388,7 @@ func (a *Agent) CloseActiveTestWindow(ctx context.Context, testName string) erro
 // non-exact test window's close (CloseActiveTestWindow): by the kernel's
 // connection counts where they count, else by what the proxy holds.
 func (a *Agent) settleBeforeWindowClose(ctx context.Context, testName string) {
-	if a.countsCalls.Load() {
+	if a.countsCalls.Load() && a.countingLost() == nil {
 		if _, err := a.settleWindowClose(ctx); err != nil {
 			a.logger.Debug("non-exact window close settle ended before all calls drained",
 				zap.String("test", testName), zap.Error(err))

@@ -398,12 +398,17 @@ type Proxy struct {
 	// inflight keeps every accepted connection, so a test's end, or a read of
 	// its misses, can tell when none holds its calls (inflight.go).
 	inflight inflight
-	// CountedFromStart: once the canary had run, before the proxy said it was
-	// ready, the kernel counted the connections to its listener and, for a proxy
-	// that holds its paired connections for their bytes, those bytes could be
-	// read (decideCounted). The proxy still routes every other connection by its
+	// countedFromStart: once the canary had run, before the proxy said it was
+	// ready, the kernel counted the connections to its listener and those
+	// bytes could be read (decideCounted). It drops to false, for good, at the
+	// first connection the kernel tied to none of the application's
+	// (dropCounting); the proxy still routes every other connection by its
 	// pairing (usesPairing reads CountedFromStart).
 	countedFromStart atomic.Bool
+	// countingLost is why the run's calls stopped being counted (dropCounting);
+	// nil while they are. countingLostCh is closed then.
+	countingLost   atomic.Pointer[error]
+	countingLostCh chan struct{}
 
 	// nodataRelayLogged dedupes the "relayed NODATA" Info log to once per
 	// (name,qtype): glibc fires A+AAAA for essentially every hostname and every
@@ -1441,6 +1446,7 @@ func New(logger *zap.Logger, info agent.DestInfo, opts *config.Config) *Proxy {
 		IncomingProxyPort:         opts.IncomingProxyPort,
 		DNSPort:                   opts.DNSPort, // default: 26789
 		synchronous:               opts.Agent.Synchronous,
+		countingLostCh:            make(chan struct{}),
 		IP4:                       "127.0.0.1", // default: "127.0.0.1" <-> (2130706433)
 		IP6:                       "::1",       //default: "::1" <-> ([4]uint32{0000, 0000, 0000, 0001})
 		ipMutex:                   &sync.Mutex{},
@@ -3423,13 +3429,23 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	probeProxy(p.logger, "accept", clientConnID, zap.Int("srcPort", sourcePort))
 
 	p.logger.Debug("Inside handleConnection of proxyServer", zap.Int("source port", sourcePort), zap.Int64("Time", time.Now().Unix()))
-	// When the proxy uses the kernel's pairing (exact serving, or calls counted
-	// from its start: usesPairing), a connection the kernel paired with the
-	// application's carries its own destination, handed over with the connection
-	// itself (pairKey). A paired one never takes a destination by source port,
-	// which another connection may share (accepts.go).
+	// When the proxy uses the kernel's pairing (calls counted from its start:
+	// usesPairing), a connection the kernel paired with the application's
+	// carries its own destination, handed over with the connection itself
+	// (pairKey); one it paired with none (a NAT between them) is routed by its
+	// source port, as today, rather than refused (dropCounting). A paired one
+	// never takes a destination by source port, which another connection may
+	// share (accepts.go).
 	var err error
 	destInfo, counted := p.pairedDest(srcConn)
+	if counted && destInfo == nil && p.dropCounting(srcConn) {
+		// A connection the kernel tied to none of the application's (a NAT
+		// between them, as in Docker or cloud networks) is routed by its source
+		// port, as today: the run is no longer counted, and every later read of
+		// its misses is unread (CountingLost). Every other connection keeps its
+		// own pairing.
+		counted = false
+	}
 	if counted {
 		if destInfo == nil {
 			p.refuseUnpaired(srcConn)

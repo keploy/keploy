@@ -22,6 +22,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 
 	"go.keploy.io/server/v3/config"
@@ -414,14 +415,11 @@ type syscallConner interface {
 
 // A NAT between the application and the proxy (here a DNAT of the address the
 // application connects to, 127.0.0.2, to the proxy's concrete listener
-// 127.0.0.1, for its port) fails safe: the proxy's side of the connection shows
-// other addresses than the application's, so the kernel ties it to nothing.
-// The proxy refuses it (a capture loss), the application's connection stays
-// unsettled while it lives, and is lost when it closes: never settled as if
-// the proxy had it, so the test that made it is not verified.
-func TestANATedConnectionIsNotVerified(t *testing.T) {
-	// Refusing it is the switch's: with the switch off see
-	// TestANATedConnectionDropsASettlingRunToNotCountedWithTheSwitchOff.
+// 127.0.0.1, for its port) routes the NAT'd connection by its source port as
+// today rather than refusing it: no CaptureLossUnpairedConn is recorded,
+// counting stops for the rest of the run (CountingLost set and channel closed),
+// and one WARN explains what is lost for matching.
+func TestANATedConnectionDropsASettlingRunToNotCounted(t *testing.T) {
 	iptables, err := exec.LookPath("iptables")
 	if err != nil {
 		t.Skipf("no iptables here: %v", err)
@@ -430,7 +428,8 @@ func TestANATedConnectionIsNotVerified(t *testing.T) {
 	loadProxyConnObject(t, h)
 	cfg := config.New()
 	cfg.ProxyPort = 0
-	p := proxy.New(zap.NewNop(), h, cfg)
+	core, logs := observer.New(zap.WarnLevel)
+	p := proxy.New(zap.New(core), h, cfg)
 	p.SetListenerCounter(h)
 	ctx, cancel := context.WithCancel(context.Background())
 	ready, done := make(chan error, 1), make(chan error, 1)
@@ -438,6 +437,9 @@ func TestANATedConnectionIsNotVerified(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 	if err := <-ready; err != nil {
 		t.Fatal(err)
+	}
+	if !p.CountedFromStart() {
+		t.Fatal("the settling proxy was not counted from its start")
 	}
 	port := p.Listener.Addr().(*net.TCPAddr).Port
 	info := structs.AgentInfo{DNSPort: -1, IsDocker: 1}
@@ -450,41 +452,34 @@ func TestANATedConnectionIsNotVerified(t *testing.T) {
 		t.Skipf("cannot add a DNAT rule: %v: %s", err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command(iptables, append([]string{"-t", "nat", "-D"}, rule...)...).Run() })
-	a := agentsvc.New(zap.NewNop(), h, p, nil, nil, cfg)
 
 	app := appSocket(t, h)
+	t.Cleanup(func() { _ = unix.Close(app) })
 	if err := unix.Connect(app, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 2}}); err != nil {
 		t.Fatal(err)
 	}
-	// The proxy accepts its side (numbered, the canary's after it) and,
-	// with no pair, refuses it before the application sent anything: a FIN,
-	// not a reset, so the application's connection is still alive
-	// (CLOSE_WAIT).
+	// With no destination registered in the by-port map, source-port routing
+	// closes the connection as untracked (EOF) rather than refusing it as an
+	// unpaired capture loss.
 	if n, err := unix.Read(app, make([]byte, 1)); n != 0 || err != nil {
-		t.Fatalf("the application's read on the refused connection: %d, %v; want EOF", n, err)
+		t.Fatalf("the application's read on the NAT'd connection: %d, %v; want EOF", n, err)
 	}
-	c, err := a.ProxyConns(ctx)
-	if err != nil || c.AppConns != 1 || c.AppSettled != 0 || c.Accepted != 2 {
-		t.Fatalf("with the NATed connection alive: ProxyConns = %+v, %v; want 1 application connection, unsettled, and its proxy side accepted with the canary", c, err)
-	}
-	var unpaired bool
 	for _, l := range p.CaptureLosses() {
-		unpaired = unpaired || (l.Kind == models.CaptureLossUnpairedConn && l.Count == 1)
+		if l.Kind == models.CaptureLossUnpairedConn {
+			t.Fatalf("the proxy's capture losses %+v: the NAT'd connection must be routed, not refused", p.CaptureLosses())
+		}
 	}
-	if !unpaired {
-		t.Fatalf("the proxy's capture losses %+v: want the unpaired connection", p.CaptureLosses())
+	lostCh, lost := p.CountingLost()
+	if lost == nil || !errors.Is(lost, models.ErrProxyConnsUnsupported) {
+		t.Fatalf("CountingLost = %v, want ErrProxyConnsUnsupported after a NAT'd connection", lost)
 	}
-	// The application sends its call on it and closes: its connection, which
-	// sent its call, is lost, never settled as the proxy's.
-	if _, err := unix.Write(app, []byte("GET / HTTP/1.1\r\n\r\n")); err != nil {
-		t.Fatal(err)
+	select {
+	case <-lostCh:
+	default:
+		t.Fatal("CountingLost's channel is not closed")
 	}
-	_ = unix.Close(app)
-	if err := a.WaitProxySettled(ctx, c); err != nil {
-		t.Fatalf("WaitProxySettled after the close: %v", err)
-	}
-	if lost := h.CaptureLosses(); len(lost) != 1 || lost[0].Kind != models.CaptureLossAppConnLost {
-		t.Fatalf("the hooks' capture losses %+v: want the application connection lost", lost)
+	if n := logs.FilterMessageSnippet("NAT'd connection it cannot attribute").Len(); n != 1 {
+		t.Fatalf("%d WARNs of the NAT, want 1", n)
 	}
 }
 
