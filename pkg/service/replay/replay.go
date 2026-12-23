@@ -2725,8 +2725,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// mocks are loaded (loadTestSetMocks), or below, before the tests run,
 	// when they are not loaded here.
 	var mockLookup map[string]mockDisplayInfo
+	// readOnlyKeysByName caches compact (Kind, Request, Answer) keys for
+	// proven read-only mocks (F2d) without retaining mock payloads in memory.
+	// mockRefByName retains only the lightweight index entries so indexed
+	// on-disk mocks can be hydrated on demand iff a test actually misses mocks.
+	readOnlyKeysByName := make(map[string]f2dMockKey)
+	readOnlyRejectedByName := make(map[string]bool)
+	mockRefByName := make(map[string]*models.Mock)
+	// fewerIdenticalReadsByTest tracks per-test F2d notices (latest cycle wins).
+	fewerIdenticalReadsByTest := make(map[string][]models.FewerIdenticalReadNotice)
 	addKinds := func(mocks []*models.Mock) {
+		indexReadOnlyIdenticalKeys(readOnlyKeysByName, mocks)
 		for _, m := range mocks {
+			if m != nil && m.Name != "" {
+				mockRefByName[m.Name] = m
+			}
 			mockKindByName[m.Name] = m.Kind
 			if m.AnsweredByPassThrough(r.config.Record.PassThroughPorts, r.config.Record.PassThroughHosts) {
 				passThroughMockNames[m.Name] = true
@@ -4572,11 +4585,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 
 			mockSetMismatch := false
+			var f2dExcused map[string]bool
+			var f2dNotices []models.FewerIdenticalReadNotice
 			if depAssertionValid {
 				// Compare only per-test mocks (DNS + reusable/startup tiers
 				// excluded above) since those are the only mocks
 				// deterministically tied to a single test.
 				mockSetMismatch = !isMockSubset(filteredMockNames, filteredExpectedNames)
+				if mockSetMismatch {
+					resolveReadOnlyIdenticalKeysOnDemand(runTestSetCtx, filteredExpectedNames, filteredMockNames, mockRefByName, readOnlyKeysByName, readOnlyRejectedByName)
+					var allExcused bool
+					f2dExcused, allExcused, f2dNotices = evaluateFewerIdenticalReads(testCase.Name, filteredExpectedNames, filteredMockNames, readOnlyKeysByName, mockLookup)
+					if allExcused {
+						mockSetMismatch = false
+					}
+				}
 			}
 			// noEligibleDeps: the recording DOES map dependencies to this
 			// test and the filter above removed every one of them, so
@@ -4790,9 +4813,31 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// visible in the report / JUnit /
 			//     -Format json — only the verdict differs.
 			// Demotion for a response-failing test.
+			if !testPass && len(f2dExcused) > 0 {
+				// F2d only applies when the test response matched; a wrong
+				// response keeps the mock-set mismatch and emits no passing notice.
+				mockSetMismatch = true
+				f2dExcused = nil
+				f2dNotices = nil
+			}
 			outcome := resolveTestOutcome(testPass, mockSetMismatch, r.config.Test.NoiseStrict(), true, true)
 			// A template failure is never demoted to OBSOLETE.
 			outcome = keepTemplateFailure(outcome, len(templateFailures) > 0)
+			if outcome.Status == models.TestStatusPassed && len(f2dNotices) > 0 {
+				fewerIdenticalReadsByTest[testCase.Name] = f2dNotices
+				for _, n := range f2dNotices {
+					r.logger.Info("fewer identical read-only calls made than recorded; testcase passed (equal to today, now visible)",
+						zap.String("testcase", testCase.Name),
+						zap.String("testset", testSetID),
+						zap.String("protocol", n.Protocol),
+						zap.String("call", n.Call),
+						zap.Int("actualCount", n.ActualCount),
+						zap.Int("recordedCount", n.RecordedCount),
+						zap.Strings("unusedMocks", n.UnusedMocks))
+				}
+			} else {
+				delete(fewerIdenticalReadsByTest, testCase.Name)
+			}
 			// Under D5 (decision (f)), outgoing mock misses in T1 record/test
 			// are reported clearly under unmatched_calls and never fail the
 			// test verdict.
@@ -5115,6 +5160,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// loop already computes — no new capture path, and mock
 					// matching / serving is untouched.
 					depAssert := buildDepResults(expectedMocks, perTestConsumed, depAssertionValid && perTestConsumedKnown, reusableMockNames, mockKindByName, mockLookup)
+					if testStatus == models.TestStatusPassed && len(f2dExcused) > 0 {
+						depAssert = clearExcusedDepAssertion(depAssert, f2dExcused)
+					}
 					_, depLevel := attachDepResults(testCaseResult, testStatus, depAssert, true)
 					recordUnexercised(depMissingTests, testCase.Name, testStatus, depLevel)
 					recordUnexercisedMocks(r.unexercisedMocksByTest, testCase.Name, depAssert.Missing, depLevel)
@@ -5838,11 +5886,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			streamArmed := r.instrument && useMappingBased && isMappingEnabled
 			streamTestMocksUnread := false
 			streamOwned, streamUnconsumed := unconsumedTestMocks(streamArmed, expectedTestMockMappings[tc.Name], consumedMocks, mockKindByName, reusableMockNames)
+			var streamF2dExcused map[string]bool
+			var streamF2dNotices []models.FewerIdenticalReadNotice
 			if testMocksUnknown(streamArmed, streamOwned, streamConsumedErr) {
 				// Not judged rather than failed on a partial read.
 				consumedUnread = appendOnce(consumedUnread, tc.Name)
 				streamUnconsumed = nil
 				streamTestMocksUnread = true
+			} else if streamArmed && streamConsumedErr == nil && len(streamUnconsumed) > 0 && !hadStreamingMismatch {
+				streamEligibleNames := eligibleExpectedNamesOf(expectedTestMockMappings[tc.Name], mockKindByName, reusableMockNames)
+				streamConsumedNames := consumedAssertedNamesOf(consumedMocks, reusableMockNames)
+				resolveReadOnlyIdenticalKeysOnDemand(runTestSetCtx, streamEligibleNames, streamConsumedNames, mockRefByName, readOnlyKeysByName, readOnlyRejectedByName)
+				var allExcused bool
+				streamF2dExcused, allExcused, streamF2dNotices = evaluateFewerIdenticalReads(tc.Name, streamEligibleNames, streamConsumedNames, readOnlyKeysByName, mockLookup)
+				if allExcused {
+					streamUnconsumed = nil
+					mockSetMismatch = false
+				}
 			}
 			// Said here unless the mock-set mismatch line below says it (once).
 			if len(streamUnconsumed) > 0 && !mockSetMismatch {
@@ -5945,6 +6005,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				zap.String("testCaseID", tc.Name),
 				zap.Strings("mockNames", mockNames))
 
+			if !testPass && len(streamF2dExcused) > 0 {
+				mockSetMismatch = true
+				streamF2dExcused = nil
+				streamF2dNotices = nil
+			}
 			if mockSetMismatch {
 				reportedExpected := reportedExpectedNames(expectedMocks, undeliveredMockNames)
 				if testPass {
@@ -6012,7 +6077,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				for _, m := range consumedMocks {
 					passingTotalConsumedMocks[m.Name] = m
 				}
+				if len(streamF2dNotices) > 0 {
+					fewerIdenticalReadsByTest[tc.Name] = streamF2dNotices
+					for _, n := range streamF2dNotices {
+						r.logger.Info("fewer identical read-only calls made than recorded; streaming testcase passed (equal to today, now visible)",
+							zap.String("testcase", tc.Name),
+							zap.String("testset", testSetID),
+							zap.String("protocol", n.Protocol),
+							zap.String("call", n.Call),
+							zap.Int("actualCount", n.ActualCount),
+							zap.Int("recordedCount", n.RecordedCount),
+							zap.Strings("unusedMocks", n.UnusedMocks))
+					}
+				}
 			} else {
+				delete(fewerIdenticalReadsByTest, tc.Name)
 				testStatus = models.TestStatusFailed
 				failure++
 				testSetStatus = models.TestSetStatusFailed
@@ -6070,7 +6149,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if testStatus == models.TestStatusObsolete {
 					testCaseResult.FailureInfo.MappingStale = mappingStaleReason
 				}
-				attachStreamDepResults(testCaseResult, testStatus, expectedTestMockMappings[tc.Name], consumedMocks, streamArmed && streamConsumedErr == nil, reusableMockNames, mockKindByName, mockLookup)
+				attachStreamDepResults(testCaseResult, testStatus, expectedTestMockMappings[tc.Name], consumedMocks, streamArmed && streamConsumedErr == nil, withExcusedNames(reusableMockNames, streamF2dExcused), mockKindByName, mockLookup)
 
 				// Finalize the capture window now - AFTER CompareHTTPStream and the
 				// post-stream consumed-mock drain above, so in-stream mock misses
@@ -7277,6 +7356,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	shape.unclaimedWhy = ownWhy
 	outsideOnly := failedOutsideOnly(testSetStatus, unclaimed, failedBySetCalls || failure > 0,
 		withUnchecked(uncheckedFirst, withCaptureIncomplete(captureIncomplete, describeTestSetFailure(testSetStatus, testCaseResults, shape))))
+	fewerIdenticalReads := flattenFewerIdenticalReadNotices(fewerIdenticalReadsByTest, testCaseResults)
+	for _, n := range fewerIdenticalReads {
+		captureWarnings = append(captureWarnings, formatFewerIdenticalReadWarning(n))
+	}
 	testReport = &models.TestReport{
 		Version:       models.GetVersion(),
 		TestSet:       testSetID,
@@ -7309,6 +7392,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		ExcusedAbsentHeaders:         r.absentExcused.summarize(allConsumedAcrossCycles),
 		AbsentHeadersNotApplied:      r.absentNotApplied.reason(),
 		AbsentHeaderNamesUnsupported: r.absentHeaderNames.isUnsupported(),
+		FewerIdenticalReads:          fewerIdenticalReads,
 	}
 	reportCtx := context.WithoutCancel(runTestSetCtx)
 	if !r.legacyMigrating {

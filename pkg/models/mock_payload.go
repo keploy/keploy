@@ -158,6 +158,9 @@ type payloadOnDisk struct {
 	// IsMySQLStatementLifecycle's and mysqlIsSessionReusableCommand's.
 	mysqlStatementLifecycle bool
 	mysqlSessionReusable    bool
+	// readOnlyData is IsReadOnlyDataMock's fail-closed verdict computed while
+	// the payload was in memory so indexed on-disk mocks answer identically.
+	readOnlyData bool
 	// authored is IsAuthored's: whether the mock's Spec.Authored was set.
 	authored bool
 	// messageDelivery is isBuiltInMessageDelivery's: whether the mock carries
@@ -221,6 +224,7 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 		at:                      at,
 		mysqlStatementLifecycle: m.IsMySQLStatementLifecycle(),
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
+		readOnlyData:            IsReadOnlyDataMock(m),
 	}
 	d.fingerprint = requestFingerprint(m)
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))

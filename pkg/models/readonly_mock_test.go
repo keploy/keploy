@@ -1,0 +1,364 @@
+package models
+
+import (
+	"fmt"
+	"testing"
+
+	"go.keploy.io/server/v3/pkg/models/mysql"
+)
+
+func makeMySQLAutocommitResultSet() mysql.Response {
+	// Protocol 4.1 EOF packet: 4-byte header (payloadLen=5, seq=1) + 0xFE + 2B warnings + 2B status (AUTOCOMMIT=0x0002).
+	eof := &mysql.GenericResponse{
+		Data: []byte{0x05, 0x00, 0x00, 0x01, 0xFE, 0x00, 0x00, 0x02, 0x00},
+	}
+	return mysql.Response{
+		Message: &mysql.TextResultSet{
+			FinalResponse: eof,
+		},
+	}
+}
+
+func makeMySQLQueryMock(name, sql string) *Mock {
+	return &Mock{
+		Name: name,
+		Kind: MySQL,
+		Spec: MockSpec{
+			Metadata:       map[string]string{"destPort": "3306", "database": "app"},
+			MySQLRequests:  []mysql.Request{{Message: &mysql.QueryPacket{Query: sql}}},
+			MySQLResponses: []mysql.Response{makeMySQLAutocommitResultSet()},
+		},
+	}
+}
+
+func makePGQueryMock(name, sql string) *Mock {
+	return &Mock{
+		Name: name,
+		Kind: PostgresV3,
+		Spec: MockSpec{
+			PostgresV3: &PostgresV3Spec{
+				Type: PostgresV3TypeQuery,
+				Query: &PostgresV3QuerySpec{
+					SQLNormalized: sql,
+					Response:      &PostgresV3Response{CommandComplete: "SELECT 1"},
+				},
+			},
+		},
+	}
+}
+
+func makeMongoOpMsgMock(name, reqJSON, respJSON string) *Mock {
+	return &Mock{
+		Name: name,
+		Kind: Mongo,
+		Spec: MockSpec{
+			Metadata: map[string]string{"destPort": "27017"},
+			MongoRequests: []MongoRequest{{
+				Message: &MongoOpMessage{
+					Sections: []string{"{ SectionSingle msg: " + reqJSON + " }"},
+				},
+			}},
+			MongoResponses: []MongoResponse{{
+				Message: &MongoOpMessage{
+					Sections: []string{"{ SectionSingle msg: " + respJSON + " }"},
+				},
+			}},
+		},
+	}
+}
+
+func makeRESPArray(args ...string) string {
+	out := fmt.Sprintf("*%d\r\n", len(args))
+	for _, a := range args {
+		out += fmt.Sprintf("$%d\r\n%s\r\n", len(a), a)
+	}
+	return out
+}
+
+func makeRedisMock(name, reqRaw, respRaw string) *Mock {
+	return &Mock{
+		Name: name,
+		Kind: REDIS,
+		Spec: MockSpec{
+			GenericRequests:  []Payload{{Origin: FromClient, Message: []OutputBinary{{Type: "utf-8", Data: reqRaw}}}},
+			GenericResponses: []Payload{{Origin: FromServer, Message: []OutputBinary{{Type: "utf-8", Data: respRaw}}}},
+		},
+	}
+}
+
+func TestIsReadOnlyDataMock_SQLConditionsFailClosed(t *testing.T) {
+	disallowed := []struct {
+		name string
+		sql  string
+	}{
+		{"select_for_update", "SELECT id, val FROM orders WHERE id = 1 FOR UPDATE"},
+		{"select_for_share", "SELECT id, val FROM orders WHERE id = 1 FOR SHARE"},
+		{"select_for_no_key_update", "SELECT id FROM orders WHERE id = 1 FOR NO KEY UPDATE"},
+		{"select_for_key_share", "SELECT id FROM orders WHERE id = 1 FOR KEY SHARE"},
+		{"select_lock_in_share_mode", "SELECT id FROM orders WHERE id = 1 LOCK IN SHARE MODE"},
+		{"select_for_update_comment_bypass", "SELECT id FROM orders FOR/**/UPDATE"},
+		{"select_into_table", "SELECT id, val INTO orders_backup FROM orders"},
+		{"select_into_outfile", "SELECT id INTO OUTFILE '/tmp/out.csv' FROM orders"},
+		{"fn_nextval", "SELECT nextval('order_id_seq') FROM orders"},
+		{"fn_setval", "SELECT setval('order_id_seq', 100) FROM orders"},
+		{"fn_pg_advisory_lock", "SELECT pg_advisory_lock(42) FROM orders"},
+		{"fn_lo_create", "SELECT lo_create(0) FROM orders"},
+		{"fn_lo_open", "SELECT lo_open(1234, 131072) FROM orders"},
+		{"fn_lo_put", "SELECT lo_put(1234, 0, 'abc') FROM orders"},
+		{"fn_lo_unlink", "SELECT lo_unlink(1234) FROM orders"},
+		{"fn_dblink", "SELECT dblink('dbname=other', 'DELETE FROM t') FROM orders"},
+		{"fn_user_function", "SELECT my_custom_audit_fn(id) FROM orders"},
+		{"fn_user_function_in_where", "SELECT id FROM orders WHERE mutate_counter(id) > 0"},
+		{"fn_schema_qualified", "SELECT public.count(id) FROM orders"},
+		{"fn_quoted_ident", `SELECT "nextval"('order_id_seq') FROM orders`},
+		{"fn_backtick_ident", "SELECT `my_fn`(id) FROM orders"},
+		{"call_proc", "CALL refresh_inventory(1)"},
+		{"explain_analyze_delete", "EXPLAIN ANALYZE DELETE FROM orders WHERE id = 1"},
+		{"explain_analyze_insert", "EXPLAIN ANALYZE INSERT INTO orders (id) VALUES (1)"},
+		{"with_delete", "WITH gone AS (DELETE FROM orders WHERE id = 1 RETURNING id) SELECT id FROM gone"},
+		{"with_insert", "WITH added AS (INSERT INTO audit (id) VALUES (1) RETURNING id) SELECT id FROM added"},
+		{"with_update", "WITH changed AS (UPDATE orders SET val = 'x' RETURNING id) SELECT id FROM changed"},
+		{"multi_statement", "SELECT id FROM orders; DELETE FROM orders"},
+	}
+
+	for _, tc := range disallowed {
+		t.Run("pg_"+tc.name, func(t *testing.T) {
+			if IsReadOnlyDataMock(makePGQueryMock("pg-"+tc.name, tc.sql)) {
+				t.Fatalf("PostgresV3 SQL %q must NOT be classified as read-only", tc.sql)
+			}
+		})
+		t.Run("mysql_"+tc.name, func(t *testing.T) {
+			if IsReadOnlyDataMock(makeMySQLQueryMock("mysql-"+tc.name, tc.sql)) {
+				t.Fatalf("MySQL SQL %q must NOT be classified as read-only", tc.sql)
+			}
+		})
+	}
+
+	allowed := []struct {
+		name string
+		sql  string
+	}{
+		{"plain_select", "SELECT id, val FROM orders WHERE id = $1"},
+		{"pure_agg_and_scalar_fns", "SELECT COUNT(*), COALESCE(LOWER(val), 'none') FROM orders WHERE id IN (1, 2, 3)"},
+		{"string_literal_with_fn_names", "SELECT id FROM orders WHERE note = 'dblink() my_user_fn()'"},
+		{"cast_varchar", "SELECT CAST(id AS VARCHAR(32)) FROM orders WHERE id = 1"},
+	}
+	for _, tc := range allowed {
+		t.Run("pg_ok_"+tc.name, func(t *testing.T) {
+			if !IsReadOnlyDataMock(makePGQueryMock("pg-ok-"+tc.name, tc.sql)) {
+				t.Fatalf("PostgresV3 pure SELECT %q should be read-only", tc.sql)
+			}
+		})
+		t.Run("mysql_ok_"+tc.name, func(t *testing.T) {
+			if !IsReadOnlyDataMock(makeMySQLQueryMock("mysql-ok-"+tc.name, tc.sql)) {
+				t.Fatalf("MySQL pure SELECT %q should be read-only", tc.sql)
+			}
+		})
+	}
+
+	// PostgresV3 side-effect or error response fails closed.
+	pgErr := makePGQueryMock("pg-err", "SELECT id FROM orders")
+	pgErr.Spec.PostgresV3.Query.Response = &PostgresV3Response{Error: &PostgresV3Error{Message: "boom"}}
+	if IsReadOnlyDataMock(pgErr) {
+		t.Fatal("PostgresV3 query with Error response must not be read-only")
+	}
+	pgSide := makePGQueryMock("pg-side", "SELECT id FROM orders")
+	pgSide.Spec.PostgresV3.Query.SideEffects = &PostgresV3SideEffects{}
+	if IsReadOnlyDataMock(pgSide) {
+		t.Fatal("PostgresV3 query with SideEffects must not be read-only")
+	}
+}
+
+func TestIsReadOnlyDataMock_MongoConditionsFailClosed(t *testing.T) {
+	closedResp := `{"cursor":{"id":0,"firstBatch":[{"_id":1}]},"ok":1}`
+	okResp := `{"ok":1}`
+
+	disallowed := []struct {
+		name string
+		req  string
+		resp string
+	}{
+		{"aggregate_out", `{"aggregate":"orders","pipeline":[{"$match":{"a":1}},{"$out":"orders_copy"}],"cursor":{},"$db":"app"}`, closedResp},
+		{"aggregate_merge", `{"aggregate":"orders","pipeline":[{"$merge":{"into":"orders_copy"}}],"cursor":{},"$db":"app"}`, closedResp},
+		{"aggregate_nested_unionwith_merge", `{"aggregate":"orders","pipeline":[{"$unionWith":{"coll":"other","pipeline":[{"$merge":{"into":"sink"}}]}}],"cursor":{},"$db":"app"}`, closedResp},
+		{"aggregate_changestream", `{"aggregate":"orders","pipeline":[{"$changeStream":{}}],"cursor":{},"$db":"app"}`, closedResp},
+		{"find_and_modify", `{"findAndModify":"orders","query":{"_id":1},"update":{"$set":{"v":2}},"$db":"app"}`, okResp},
+		{"getmore_tailable", `{"getMore":12345,"collection":"oplog","maxTimeMS":1000,"$db":"local"}`, closedResp},
+		{"find_tailable", `{"find":"oplog","tailable":true,"awaitData":true,"$db":"local"}`, closedResp},
+		{"insert", `{"insert":"orders","documents":[{"_id":1}],"$db":"app"}`, okResp},
+		{"open_cursor_response", `{"find":"orders","filter":{"_id":1},"$db":"app"}`, `{"cursor":{"id":99,"firstBatch":[{"_id":1}]},"ok":1}`},
+	}
+	for _, tc := range disallowed {
+		t.Run(tc.name, func(t *testing.T) {
+			if IsReadOnlyDataMock(makeMongoOpMsgMock("mongo-"+tc.name, tc.req, tc.resp)) {
+				t.Fatalf("Mongo %s must NOT be classified as read-only", tc.name)
+			}
+		})
+	}
+
+	if !IsReadOnlyDataMock(makeMongoOpMsgMock("mongo-find-ok", `{"find":"orders","filter":{"_id":1},"$db":"app"}`, closedResp)) {
+		t.Fatal("Mongo closed-cursor find should be read-only")
+	}
+	if !IsReadOnlyDataMock(makeMongoOpMsgMock("mongo-agg-ok", `{"aggregate":"orders","pipeline":[{"$match":{"_id":1}}],"cursor":{},"$db":"app"}`, closedResp)) {
+		t.Fatal("Mongo pure read aggregate should be read-only")
+	}
+}
+
+func TestIsReadOnlyDataMock_RedisConditionsFailClosed(t *testing.T) {
+	disallowed := []struct {
+		name string
+		req  string
+		resp string
+	}{
+		{"getdel", makeRESPArray("GETDEL", "k"), "$1\r\nv\r\n"},
+		{"getex", makeRESPArray("GETEX", "k", "EX", "60"), "$1\r\nv\r\n"},
+		{"getset", makeRESPArray("GETSET", "k", "v2"), "$1\r\nv\r\n"},
+		{"spop", makeRESPArray("SPOP", "s"), "$1\r\na\r\n"},
+		{"blpop", makeRESPArray("BLPOP", "q", "1"), "*2\r\n$1\r\nq\r\n$1\r\nx\r\n"},
+		{"brpop", makeRESPArray("BRPOP", "q", "1"), "*2\r\n$1\r\nq\r\n$1\r\nx\r\n"},
+		{"xreadgroup", makeRESPArray("XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", ">"), "*0\r\n"},
+		{"eval", makeRESPArray("EVAL", "return redis.call('SET','k','v')", "0"), "+OK\r\n"},
+		{"evalsha", makeRESPArray("EVALSHA", "deadbeef", "0"), "+OK\r\n"},
+		{"fcall", makeRESPArray("FCALL", "myfunc", "0"), "+OK\r\n"},
+		{"scan_cursor_chain", makeRESPArray("SCAN", "0", "COUNT", "10"), "*2\r\n$2\r\n42\r\n*0\r\n"},
+		{"hscan_cursor_chain", makeRESPArray("HSCAN", "h", "0"), "*2\r\n$1\r\n0\r\n*0\r\n"},
+		{"pipeline_get_and_set", makeRESPArray("GET", "k") + makeRESPArray("SET", "k", "v"), "$1\r\nv\r\n+OK\r\n"},
+		{"redis_error_resp", makeRESPArray("GET", "k"), "-ERR wrong kind\r\n"},
+		{"inline_multiline", "GET k\r\nSET k v\r\n", "$1\r\nv\r\n"},
+	}
+	for _, tc := range disallowed {
+		t.Run(tc.name, func(t *testing.T) {
+			if IsReadOnlyDataMock(makeRedisMock("redis-"+tc.name, tc.req, tc.resp)) {
+				t.Fatalf("Redis %s must NOT be classified as read-only", tc.name)
+			}
+		})
+	}
+
+	if !IsReadOnlyDataMock(makeRedisMock("redis-get-ok", makeRESPArray("GET", "item:42"), "$3\r\nval\r\n")) {
+		t.Fatal("Redis GET should be read-only")
+	}
+	// Bulk string argument starting with '*' must still parse cleanly as 1 command.
+	if !IsReadOnlyDataMock(makeRedisMock("redis-get-star-key", makeRESPArray("GET", "*pattern*"), "$3\r\nval\r\n")) {
+		t.Fatal("Redis GET with argument starting with '*' should be read-only")
+	}
+}
+
+func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
+	baseHTTP := func() *Mock {
+		return &Mock{
+			Name: "http-1",
+			Kind: HTTP,
+			Spec: MockSpec{
+				HTTPReq: &HTTPReq{
+					Method: Method("GET"),
+					URL:    "http://127.0.0.1:19102/item/42",
+					Header: map[string]string{"Host": "127.0.0.1:19102"},
+				},
+				HTTPResp: &HTTPResp{StatusCode: 200, Body: `{"id":42}`},
+			},
+		}
+	}
+	if !IsReadOnlyDataMock(baseHTTP()) {
+		t.Fatal("clean HTTP GET 200 should be read-only")
+	}
+
+	// HTTP GET with body -> NOT read-only
+	withBody := baseHTTP()
+	withBody.Spec.HTTPReq.Body = `{"action":"mutate"}`
+	if IsReadOnlyDataMock(withBody) {
+		t.Fatal("HTTP GET with request body must NOT be read-only")
+	}
+
+	// HTTP GET with BodyRaw -> NOT read-only
+	withRawBody := baseHTTP()
+	withRawBody.Spec.HTTPReq.BodyRaw = []byte("payload")
+	if IsReadOnlyDataMock(withRawBody) {
+		t.Fatal("HTTP GET with BodyRaw must NOT be read-only")
+	}
+
+	// HTTP GET with Upgrade header -> NOT read-only
+	withUpgrade := baseHTTP()
+	withUpgrade.Spec.HTTPReq.Header["Upgrade"] = "websocket"
+	if IsReadOnlyDataMock(withUpgrade) {
+		t.Fatal("HTTP GET with Upgrade header must NOT be read-only")
+	}
+
+	// HTTP GET with Connection: keep-alive, Upgrade -> NOT read-only
+	withConnUpgrade := baseHTTP()
+	withConnUpgrade.Spec.HTTPReq.Header["Connection"] = "keep-alive, Upgrade"
+	if IsReadOnlyDataMock(withConnUpgrade) {
+		t.Fatal("HTTP GET with Connection: Upgrade must NOT be read-only")
+	}
+
+	// HTTP 101 Switching Protocols -> NOT read-only
+	with101 := baseHTTP()
+	with101.Spec.HTTPResp.StatusCode = 101
+	if IsReadOnlyDataMock(with101) {
+		t.Fatal("HTTP 101 response must NOT be read-only")
+	}
+
+	// HTTP POST -> NOT read-only
+	withPost := baseHTTP()
+	withPost.Spec.HTTPReq.Method = Method("POST")
+	if IsReadOnlyDataMock(withPost) {
+		t.Fatal("HTTP POST must NOT be read-only")
+	}
+
+	// HTTP/2 controls
+	baseH2 := func() *Mock {
+		return &Mock{
+			Name: "h2-1",
+			Kind: HTTP2,
+			Spec: MockSpec{
+				HTTP2Req: &HTTP2Req{
+					Method:  Method("GET"),
+					URL:     "/item/42",
+					Headers: map[string]string{":authority": "svc:8443"},
+				},
+				HTTP2Resp: &HTTP2Resp{StatusCode: 200, Body: `{"id":42}`},
+			},
+		}
+	}
+	if !IsReadOnlyDataMock(baseH2()) {
+		t.Fatal("clean HTTP/2 GET 200 should be read-only")
+	}
+	h2Body := baseH2()
+	h2Body.Spec.HTTP2Req.Body = `{"q":"x"}`
+	if IsReadOnlyDataMock(h2Body) {
+		t.Fatal("HTTP/2 GET with request body must NOT be read-only")
+	}
+	h2Upgrade := baseH2()
+	h2Upgrade.Spec.HTTP2Req.Headers["Upgrade"] = "h2c"
+	if IsReadOnlyDataMock(h2Upgrade) {
+		t.Fatal("HTTP/2 GET with Upgrade header must NOT be read-only")
+	}
+	h2Proto := baseH2()
+	h2Proto.Spec.HTTP2Req.Headers[":protocol"] = "websocket"
+	if IsReadOnlyDataMock(h2Proto) {
+		t.Fatal("HTTP/2 GET with :protocol header must NOT be read-only")
+	}
+
+	// Unknown/unsure kinds fail closed.
+	if IsReadOnlyDataMock(&Mock{Name: "gen-1", Kind: GENERIC}) {
+		t.Fatal("GENERIC mock must NOT be read-only")
+	}
+	if IsReadOnlyDataMock(&Mock{Name: "grpc-1", Kind: GRPC_EXPORT}) {
+		t.Fatal("GRPC_EXPORT mock must NOT be read-only")
+	}
+	if IsReadOnlyDataMock(nil) {
+		t.Fatal("nil mock must NOT be read-only")
+	}
+
+	// Indexed on-disk mocks (LeavePayloadOnDisk) preserve IsReadOnlyDataMock verdict.
+	onDiskGet := baseHTTP()
+	onDiskGet.LeavePayloadOnDisk(noopPayloadSource{}, PayloadAt{Name: onDiskGet.Name})
+	if !IsReadOnlyDataMock(onDiskGet) {
+		t.Fatal("on-disk indexed HTTP GET 200 mock must preserve readOnlyData=true")
+	}
+	onDiskPost := baseHTTP()
+	onDiskPost.Spec.HTTPReq.Method = Method("POST")
+	onDiskPost.LeavePayloadOnDisk(noopPayloadSource{}, PayloadAt{Name: onDiskPost.Name})
+	if IsReadOnlyDataMock(onDiskPost) {
+		t.Fatal("on-disk indexed HTTP POST mock must preserve readOnlyData=false")
+	}
+}
