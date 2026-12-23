@@ -22,20 +22,17 @@ func passthroughCmd(t *testing.T, args ...string) *cobra.Command {
 	return cmd
 }
 
-// Under the proven switch a flag that made calls live is refused, naming
-// mock.real; without it, or not given, nothing is.
+// Case 26 / Case 37g: passthrough CLI flags remain accepted (never refused in
+// ValidateFlags) so v3.8.9 / v3.13.23 command lines keep working.
 func TestRefusePassthroughFlags(t *testing.T) {
-	for _, arg := range []string{"--global-passthrough", "--opportunistic-tls-intercept", "--mocking=false", "--pass-through-ports=8126"} {
-		err := refusePassthroughFlags(passthroughCmd(t, arg), passthroughFlags...)
-		require.ErrorContains(t, err, "mock.real", arg)
+	for _, arg := range []string{"--global-passthrough", "--opportunistic-tls-intercept", "--mocking=false", "--mocking=true", "--pass-through-ports=8126"} {
+		require.NoError(t, refusePassthroughFlags(passthroughCmd(t, arg), passthroughFlags...), arg)
 	}
 	require.NoError(t, refusePassthroughFlags(passthroughCmd(t), passthroughFlags...))
 }
 
-// Under the proven switch the keploy.yml keys that made calls live are
-// cleared, with one notice that names them (and, for keploy mock's
-// bypassRules, where the app's own port goes); without it they are
-// untouched.
+// Case 26 / Case 37g: deprecated passthrough settings are preserved for
+// backwards compatibility and emit one deprecation notice pointing at mock.real.
 func TestDropPassthroughKeys(t *testing.T) {
 	live := func() *config.Config {
 		cfg := &config.Config{}
@@ -50,25 +47,25 @@ func TestDropPassthroughKeys(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 	cfg := live()
 	dropPassthroughKeys(zap.New(core), cfg, "test")
-	require.False(t, cfg.Record.GlobalPassthrough)
-	require.False(t, cfg.Agent.OpportunisticTLSIntercept)
-	require.True(t, cfg.Test.Mocking)
-	require.Nil(t, cfg.Record.PassThroughPorts)
-	require.Nil(t, cfg.Record.PassThroughHosts)
-	require.Nil(t, cfg.BypassRules)
+	require.True(t, cfg.Record.GlobalPassthrough)
+	require.True(t, cfg.Agent.OpportunisticTLSIntercept)
+	require.False(t, cfg.Test.Mocking)
+	require.Len(t, cfg.Record.PassThroughPorts, 1)
+	require.Len(t, cfg.Record.PassThroughHosts, 1)
+	require.Len(t, cfg.BypassRules, 1)
 	require.Equal(t, 1, logs.Len())
 	e := logs.All()[0]
 	require.Contains(t, e.Message, "mock.real")
-	require.Equal(t, []any{"globalPassthrough", "opportunisticTlsIntercept", "test.mocking: false", "record.passThroughPorts/passThroughHosts", "bypassRules"}, e.ContextMap()["ignored"])
+	require.Equal(t, []any{"globalPassthrough", "opportunisticTlsIntercept", "test.mocking: false", "record.passThroughPorts/passThroughHosts", "bypassRules"}, e.ContextMap()["deprecated"])
 	require.NotContains(t, e.ContextMap(), "app_port")
 
 	core, logs = observer.New(zap.WarnLevel)
 	cfg = live()
 	dropPassthroughKeys(zap.New(core), cfg, "mock")
-	require.False(t, cfg.Test.Mocking, "keploy mock has no test.mocking to drop")
+	require.False(t, cfg.Test.Mocking, "keploy mock has no test.mocking to warn on")
 	require.Contains(t, logs.All()[0].ContextMap()["app_port"], "--pass-through-ports")
 
 	core, logs = observer.New(zap.WarnLevel)
 	dropPassthroughKeys(zap.New(core), &config.Config{Test: config.Test{Mocking: true}}, "test")
-	require.Zero(t, logs.Len(), "nothing to ignore, nothing said")
+	require.Zero(t, logs.Len(), "nothing deprecated set, nothing said")
 }

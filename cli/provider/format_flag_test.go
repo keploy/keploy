@@ -168,8 +168,8 @@ func TestReportFormatFlagHelpListsJSON(t *testing.T) {
 	}
 }
 
-// --assert-dependencies was removed in the proven-default flip (dependency
-// assertions are always on). Passing it must be refused as an unknown flag.
+// --assert-dependencies remains registered hidden for v3.8.9 CLI compat
+// (dependency assertions are always on in strict exact serving).
 func TestAssertDependenciesFlag(t *testing.T) {
 	cfg := config.New()
 	c := NewCmdConfigurator(zap.NewNop(), cfg)
@@ -177,10 +177,11 @@ func TestAssertDependenciesFlag(t *testing.T) {
 	if err := c.AddFlags(cmd); err != nil {
 		t.Fatalf("AddFlags: %v", err)
 	}
-	if flag := cmd.Flags().Lookup("assert-dependencies"); flag != nil {
-		t.Fatal("assert-dependencies flag must not be registered on `keploy test` after the proven-default flip")
+	flag := cmd.Flags().Lookup("assert-dependencies")
+	if flag == nil || !flag.Hidden {
+		t.Fatalf("assert-dependencies flag must stay registered hidden on `keploy test`: %+v", flag)
 	}
-	if err := cmd.ParseFlags([]string{"--assert-dependencies"}); err == nil || !strings.Contains(err.Error(), "unknown flag") {
-		t.Fatalf("ParseFlags(--assert-dependencies) = %v; want unknown flag error", err)
+	if err := cmd.ParseFlags([]string{"--assert-dependencies"}); err != nil {
+		t.Fatalf("ParseFlags(--assert-dependencies) = %v; want nil", err)
 	}
 }

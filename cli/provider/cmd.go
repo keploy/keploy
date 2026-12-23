@@ -532,6 +532,7 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		return errors.New("unknown command name")
 	}
 
+	RegisterDeletedFlagsForCommand(cmd)
 	return nil
 }
 
@@ -639,7 +640,9 @@ func aliasNormalizeFunc(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		"language":                  "language",
 		"ignoreOrdering":            "ignore-ordering",
 		"coverage":                  "coverage",
+		"removeUnusedMocks":         "remove-unused-mocks",
 		"goCoverage":                "go-coverage",
+		"fallBackOnMiss":            "fallBack-on-miss",
 		"basePath":                  "base-path",
 		"ignoreStaticAssets":        "ignore-static-assets",
 		"updateTemplate":            "update-template",
@@ -681,15 +684,20 @@ func aliasNormalizeFunc(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		"healthUrl":                 "health-url",
 		"healthPath":                "health-path",
 		"healthScheme":              "health-scheme",
+		"healthPollTimeout":         "health-poll-timeout",
 		"disableAppReadyProbe":      "disable-app-ready-probe",
 		"urlMethods":                "url-methods",
+		"inCi":                      "in-ci",
 		"protoFile":                 "proto-file",
 		"protoDir":                  "proto-dir",
 		"protoInclude":              "proto-include",
 		"allowHighRisk":             "allow-high-risk",
 		"disableMapping":            "disable-mapping",
+		"compareAll":                "compare-all",
 		"schemaMatch":               "schema-match",
+		"mockNoiseDetection":        "mock-noise-detection",
 		"mockNoiseStrict":           "mock-noise-strict",
+		"schemaNoiseDetection":      "schema-noise-detection",
 		"schemaNoiseStrict":         "schema-noise-strict",
 		"updateTestMapping":         "update-test-mapping",
 		"capturePackets":            "capture-packets",
@@ -1996,11 +2004,13 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			}
 		}
 
-		if _, err := cmd.Flags().GetUintSlice("passThroughPorts"); err != nil {
+		bypassPorts, err := cmd.Flags().GetUintSlice("passThroughPorts")
+		if err != nil {
 			errMsg := "failed to read the ports of outgoing calls to be ignored"
 			utils.LogError(c.logger, err, errMsg)
 			return errors.New(errMsg)
 		}
+		config.SetByPassPorts(c.cfg, bypassPorts)
 
 		if cmd.Name() == "record" {
 			metadata, err := cmd.Flags().GetString("metadata")
@@ -2107,6 +2117,16 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			// (config.Test.APITimeoutSet): the flag, or keploy.yml.
 			c.cfg.Test.APITimeoutSet = cmd.Flags().Changed("api-timeout") ||
 				viper.InConfig("test.apiTimeout") && !c.generatedAPITimeout()
+
+			if cmd.Flags().Changed("health-poll-timeout") {
+				d, err := cmd.Flags().GetDuration("health-poll-timeout")
+				if err != nil {
+					errMsg := "failed to get the health-poll-timeout flag"
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
+				}
+				c.cfg.Test.HealthPollTimeout = d
+			}
 
 			// get disable-mapping flag value
 			if cmd.Flags().Changed("disable-mapping") || !viper.IsSet("disableMapping") {
@@ -2791,6 +2811,21 @@ func (c *CmdConfigurator) addMockFlags(cmd *cobra.Command) error {
 		cmd.Flags().String("coverage-report", c.cfg.Mock.CoverageReport, "Coverage report the test command writes, when it is not a default location (coverage.out, coverage/lcov.info, coverage.xml, jacoco.xml, ...)")
 		cmd.Flags().StringSlice("allow-egress", c.cfg.Test.AllowEgress, "What the replay may reach on the real network (repeat or comma-separated), the same list as keploy test's test.allowEgress. \"dns\" forwards a DNS query no mock answers to the host's and public resolvers too; without it a miss is forwarded only to a resolver inside the replay's own network (docker's, the container network's or the cluster's)")
 	}
+	RegisterDeletedFlagsForCommand(cmd)
+	return nil
+}
+
+// readMockRunOnly resolves --run-only against keploy.yml's mock.runOnly.
+func (c *CmdConfigurator) readMockRunOnly(cmd *cobra.Command) error {
+	if !cmd.Flags().Changed("run-only") && viper.IsSet("mock.runOnly") {
+		return nil
+	}
+	runOnly, err := cmd.Flags().GetStringArray("run-only")
+	if err != nil {
+		utils.LogError(c.logger, err, "failed to get the run-only flag")
+		return errors.New("failed to get the run-only flag")
+	}
+	c.cfg.Mock.RunOnly = runOnly
 	return nil
 }
 
@@ -3083,6 +3118,9 @@ func (c *CmdConfigurator) validateMockFlags(ctx context.Context, cmd *cobra.Comm
 		}
 
 		if err := c.readMockCoverageFlags(cmd); err != nil {
+			return err
+		}
+		if err := c.readMockRunOnly(cmd); err != nil {
 			return err
 		}
 		if err := c.readMockAllowEgress(cmd); err != nil {

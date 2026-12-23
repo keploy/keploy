@@ -23,49 +23,43 @@ var passthroughFlags = []string{"global-passthrough", "opportunistic-tls-interce
 // passthroughHint is what every refusal and notice tells the user to do.
 const passthroughHint = "list the destinations keploy reaches for real in keploy.yml mock.real (localhost:5432, auth.example.com:443, container:redis); every other call is recorded and mocked"
 
-// refusePassthroughFlags refuses, a deleted
-// passthrough flag the user gave.
-func refusePassthroughFlags(cmd *cobra.Command, names ...string) error {
-	for _, n := range names {
-		if f := cmd.Flags().Lookup(n); f != nil && f.Changed {
-			return fmt.Errorf("--%s is deleted: %s", n, passthroughHint)
-		}
-	}
+// refusePassthroughFlags keeps deprecated passthrough CLI flags accepted for
+// backwards compatibility with v3.8.9/v3.13.23 (Case 26 / Case 37g). Any active
+// passthrough setting is kept intact and logged once by dropPassthroughKeys.
+func refusePassthroughFlags(_ *cobra.Command, _ ...string) error {
 	return nil
 }
 
-// dropPassthroughKeys clears, every keploy.yml
-// setting that made cmdName's calls live, and says once which it ignored.
-// keploy mock's own --pass-through-ports is the caller's to keep.
+// dropPassthroughKeys preserves deprecated passthrough settings from CLI flags
+// or keploy.yml for backwards compatibility with v3.8.9/v3.13.23 (Case 26 /
+// Case 37g) and emits one deprecation notice pointing users at mock.real.
 func dropPassthroughKeys(logger *zap.Logger, cfg *config.Config, cmdName string) {
-	var ignored []string
+	if cfg == nil {
+		return
+	}
+	var deprecated []string
 	if cfg.Record.GlobalPassthrough || cfg.Agent.GlobalPassthrough {
-		ignored = append(ignored, "globalPassthrough")
-		cfg.Record.GlobalPassthrough, cfg.Agent.GlobalPassthrough = false, false
+		deprecated = append(deprecated, "globalPassthrough")
 	}
 	if cfg.Record.OpportunisticTLSIntercept || cfg.Agent.OpportunisticTLSIntercept {
-		ignored = append(ignored, "opportunisticTlsIntercept")
-		cfg.Record.OpportunisticTLSIntercept, cfg.Agent.OpportunisticTLSIntercept = false, false
+		deprecated = append(deprecated, "opportunisticTlsIntercept")
 	}
 	if cmdName == "test" && !cfg.Test.Mocking {
-		ignored = append(ignored, "test.mocking: false")
-		cfg.Test.Mocking = true
+		deprecated = append(deprecated, "test.mocking: false")
 	}
 	if len(cfg.Record.PassThroughPorts) > 0 || len(cfg.Record.PassThroughHosts) > 0 {
-		ignored = append(ignored, "record.passThroughPorts/passThroughHosts")
-		cfg.Record.PassThroughPorts, cfg.Record.PassThroughHosts = nil, nil
+		deprecated = append(deprecated, "record.passThroughPorts/passThroughHosts")
 	}
 	var fields []zap.Field
 	if len(cfg.BypassRules) > 0 {
-		ignored = append(ignored, "bypassRules")
-		cfg.BypassRules = nil
+		deprecated = append(deprecated, "bypassRules")
 		if cmdName == "mock" {
 			fields = append(fields, zap.String("app_port", "keploy mock's --pass-through-ports still keeps the app's own port off keploy's proxy; mock.real is for its dependencies"))
 		}
 	}
-	if len(ignored) == 0 {
+	if len(deprecated) == 0 || logger == nil {
 		return
 	}
-	fields = append(fields, zap.Strings("ignored", ignored))
-	logger.Warn(fmt.Sprintf("deprecated passthrough settings in keploy.yml are ignored: %s", passthroughHint), fields...)
+	fields = append(fields, zap.Strings("deprecated", deprecated))
+	logger.Warn(fmt.Sprintf("deprecated passthrough settings are still honored for compatibility: prefer %s", passthroughHint), fields...)
 }

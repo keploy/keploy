@@ -38,6 +38,8 @@ type wireSvc struct {
 	needs     map[string][]models.ScopeNeed
 	setFlags  []string
 	cloudSet  bool
+	gateRun   []string
+	gateWhy   string
 	beginResp models.ScopeBeginResp
 	beginErr  *models.ScopeError
 	endResp   models.ScopeEndResp
@@ -65,15 +67,19 @@ func (s *wireSvc) ProvenEnd(ctx context.Context, req models.ScopeReq) (models.Sc
 	return s.endResp, s.endErr
 }
 
+func (s *wireSvc) SetScopeGate(_ context.Context, run []string, reason string) error {
+	s.gateRun, s.gateWhy = run, reason
+	return nil
+}
+
+func (s *wireSvc) ScopeRun(string) (bool, string)        { return true, "" }
+func (s *wireSvc) NoteScopeGated(string, int, time.Time) {}
+func (s *wireSvc) NoteUngatable(string)                  {}
+
 func (s *wireSvc) SetScopeSkips(_ context.Context, skip map[string]string, needs map[string][]models.ScopeNeed, setFlags []string, cloudSet bool) error {
 	s.skips, s.needs, s.setFlags, s.cloudSet = skip, needs, setFlags, cloudSet
 	return nil
 }
-
-func (s *wireSvc) SetScopeGate(context.Context, []string, string) error { return nil }
-func (s *wireSvc) ScopeRun(string) (bool, string)                       { return true, "" }
-func (s *wireSvc) NoteScopeGated(string, int, time.Time)                {}
-func (s *wireSvc) NoteUngatable(string)                                 {}
 
 // BeginScope is the old path, taken when the switch is off.
 func (s *wireSvc) BeginScope(_ context.Context, name string, _ int) error {
@@ -192,12 +198,17 @@ func TestTheGateTakesTheSkipMapAndAcknowledgesIt(t *testing.T) {
 	}
 }
 
-// Under the switch a run list is not part of the gate.
+// --run-only compatibility (Case 26): HandleScopeGate installs a run list
+// without clearing verdicts.yaml skips, while malformed JSON still fails 400.
 func TestAProvenAgentRefusesARunList(t *testing.T) {
-	a := &Agent{logger: zap.NewNop(), svc: &wireSvc{}}
-	rec := call(t, a.HandleScopeGate, `{"run":["TestA"]}`)
-	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "run list") {
-		t.Fatalf("gate: %d %s", rec.Code, rec.Body.String())
+	svc := &wireSvc{skips: map[string]string{"orders::TestQ": "quarantined"}}
+	a := &Agent{logger: zap.NewNop(), svc: svc}
+	rec := call(t, a.HandleScopeGate, `{"run":["TestA"],"reason":"not in --run-only"}`)
+	if rec.Code != http.StatusOK || !reflect.DeepEqual(svc.gateRun, []string{"TestA"}) || svc.gateWhy != "not in --run-only" {
+		t.Fatalf("gate: %d %s, run=%v why=%q", rec.Code, rec.Body.String(), svc.gateRun, svc.gateWhy)
+	}
+	if svc.skips["orders::TestQ"] != "quarantined" {
+		t.Fatalf("installing run list must preserve verdicts.yaml skips: %v", svc.skips)
 	}
 	rec = call(t, a.HandleScopeGate, `{`)
 	var got map[string]string

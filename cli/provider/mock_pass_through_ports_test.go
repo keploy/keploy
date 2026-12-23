@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -69,22 +70,24 @@ func TestMockRecordPassThroughPortsLoadWithARulesConfig(t *testing.T) {
 	}
 }
 
-// keploy mock drops deprecated bypassRules from keploy.yml (mock.real replaces
-// them) while keeping its own --pass-through-ports flag for the app's port.
+// Case 26 / Case 37g (restored from v3.8.9): keploy mock preserves bypassRules
+// from keploy.yml alongside --pass-through-ports and still refuses a host rule
+// on a mysqlPorts port.
 func TestMockRecordDropsDeprecatedBypassRules(t *testing.T) {
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
 	RegisterNativeCommandSupport(func(string, string) bool { return true })
 	t.Cleanup(viper.Reset)
 	for _, tc := range []struct {
-		name string
-		rule string
-		args []string
-		want []uint
+		name    string
+		rule    string
+		args    []string
+		want    []uint
+		refused string
 	}{
-		{"a host rule is dropped", "  - host: db.internal\n    port: 3307\n", nil, nil},
-		{"a port-only rule is dropped", "  - port: 3307\n", nil, nil},
-		{"flag reaches kernel ports", "  - port: 3307\n", []string{"--pass-through-ports", "8080"}, []uint{8080}},
+		{"a host rule on mysql port refused", "  - host: db.internal\n    port: 3307\n", nil, nil, `{host: "db.internal", path: "", port: 3307}`},
+		{"a port-only rule preserved", "  - port: 3307\n", nil, []uint{3307}, ""},
+		{"flag reaches kernel ports alongside rule", "  - port: 3307\n", []string{"--pass-through-ports", "8080"}, []uint{3307, 8080}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			viper.Reset()
@@ -102,7 +105,14 @@ func TestMockRecordDropsDeprecatedBypassRules(t *testing.T) {
 			if err := c.PreProcessFlags(cmd); err != nil {
 				t.Fatalf("PreProcessFlags: %v", err)
 			}
-			if err := c.ValidateFlags(context.Background(), cmd); err != nil {
+			err := c.ValidateFlags(context.Background(), cmd)
+			if tc.refused != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refused) || !strings.Contains(err.Error(), "{port: N}") {
+					t.Fatalf("ValidateFlags = %v, want refusal naming %s", err, tc.refused)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("ValidateFlags = %v, want nil", err)
 			}
 			got := config.GetByPassPorts(cfg)

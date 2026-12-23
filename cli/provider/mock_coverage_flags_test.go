@@ -3,7 +3,6 @@ package provider
 import (
 	"math"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -158,17 +157,28 @@ func TestMockSetNameRespectsKeployYml(t *testing.T) {
 	}
 }
 
-// --run-only was removed in the proven-default flip: it must not be registered
-// on keploy mock replay and must be refused as an unknown flag.
+// Case 26 compat: --run-only remains registered (hidden from --help) on
+// keploy mock replay so v3.8.9/v3.13.23 pipelines do not fail with
+// "unknown flag".
 func TestMockRunOnlyFlagRespectsKeployYml(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	viper.Reset()
-	cmd, _, _ := replayCmd(t)
-	if cmd.Flags().Lookup("run-only") != nil {
-		t.Fatal("--run-only must not be registered on keploy mock replay")
+	mockParent := &cobra.Command{Use: "mock"}
+	cmd := &cobra.Command{Use: "replay"}
+	mockParent.AddCommand(cmd)
+	cfg := config.New()
+	c := NewCmdConfigurator(zap.NewNop(), cfg)
+	if err := c.AddFlags(cmd); err != nil {
+		t.Fatalf("AddFlags(mock replay): %v", err)
 	}
-	err := cmd.ParseFlags([]string{"--run-only", "TestC"})
-	if err == nil || !strings.Contains(err.Error(), "unknown flag") {
-		t.Fatalf("ParseFlags(--run-only): got %v, want unknown flag error", err)
+	f := cmd.Flags().Lookup("run-only")
+	if f == nil {
+		t.Fatal("--run-only must stay registered hidden on keploy mock replay")
+	}
+	if !f.Hidden {
+		t.Fatal("--run-only must be hidden from keploy mock replay --help")
+	}
+	if err := cmd.ParseFlags([]string{"--run-only", "TestC"}); err != nil {
+		t.Fatalf("ParseFlags(--run-only): unexpected error %v", err)
 	}
 }

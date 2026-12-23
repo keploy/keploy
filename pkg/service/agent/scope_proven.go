@@ -1623,6 +1623,13 @@ func (a *Agent) ProvenBegin(ctx context.Context, req models.ScopeReq) (models.Sc
 	}
 	a.provenMu.Unlock()
 	if a.replaying() && !gated {
+		if run, runReason := a.ScopeRun(id); !run {
+			if runName, _ := a.ScopeRun(req.Name); !runName {
+				reason, gated, outcome = runReason, true, models.ScopeOutcomeGated
+			}
+		}
+	}
+	if a.replaying() && !gated {
 		// A proxy that cannot answer them as recorded would refuse each
 		// answer: the test waits on those tests, as each need says.
 		if n := a.answerAsRecorded(id, worker, asRecorded); n != nil {

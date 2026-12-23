@@ -14,17 +14,46 @@ import (
 	"go.uber.org/zap"
 )
 
-// DeletedSetting is a setting the proven model deletes (design v14 U18). A
-// row is deleted by the change that lands what replaces it; its flags are
-// unknown flags, which the command refuses, and its keploy.yml keys are
-// ignored, with one notice for all of them. Ignoring one never makes keploy
-// looser: each deleted setting weakened matching, skipped tests, or changed
-// nothing keploy reads.
+// DeletedFlagKind names the pflag type of a deprecated CLI flag kept registered
+// (hidden from --help) so pipelines upgrading from v3.8.9/v3.13.23 do not fail
+// with "unknown flag".
+type DeletedFlagKind uint8
+
+const (
+	DeletedFlagBool DeletedFlagKind = iota
+	DeletedFlagString
+	DeletedFlagUint32
+	DeletedFlagDuration
+	DeletedFlagStringArray
+)
+
+// DeletedFlagSpec describes a removed CLI flag that remains registered hidden
+// with its pre-flip type and default on Commands.
+type DeletedFlagSpec struct {
+	Name        string
+	Commands    []string // e.g. "test", "record", "agent", "mock:replay"
+	Kind        DeletedFlagKind
+	DefaultBool bool
+	DefaultStr  string
+	DefaultU32  uint32
+	DefaultDur  time.Duration
+	Usage       string
+}
+
+// DeletedSetting is a setting the proven model retired (design v14 U18). Its
+// CLI flags remain registered (hidden from --help) with their old types and
+// defaults so existing pipelines do not abort with "unknown flag". By default
+// a deleted setting is ignored with one notice; rows with KeepEffect set still
+// take effect for backwards compatibility where ignoring them would change test
+// selection or turn passing runs red.
 type DeletedSetting struct {
-	// Row is the U18 row, as the refusal and the notice name it.
+	// Row is the U18 row, as the notice names it.
 	Row string
 	// Flags are its flags, on whichever command has them.
 	Flags []string
+	// FlagSpecs registers hidden flags with their exact pre-flip types and
+	// defaults on the matching commands (RegisterDeletedFlagsForCommand).
+	FlagSpecs []DeletedFlagSpec
 	// Keys are its keploy.yml keys, dotted ("test.fallBackOnMiss").
 	Keys []string
 	// EnvVars are explicit environment variable names to check in addition to
@@ -34,29 +63,36 @@ type DeletedSetting struct {
 	// pre-flip `keploy config --generate` (for example test.maxFailAttempts: 5,
 	// test.healthPollTimeout: 3m, test.compareAll: false). A keploy.yml
 	// carrying the generated pre-flip default stays silent, while an explicit
-	// non-default value or environment override still warns.
+	// non-default value, CLI flag, or environment override still warns.
 	OldDefaults map[string][]string
 	// WarnWhenFalse warns when a forced-true key is explicitly set to a
 	// falsy value (for example strictMockWindow: false or
 	// KEPLOY_STRICT_MOCK_WINDOW=0) instead of warning on non-zero values.
 	WarnWhenFalse bool
+	// KeepEffect marks compatibility settings whose pre-flip effect is kept
+	// because ignoring them would change test selection or break slow-starting
+	// apps (for example --run-only and --health-poll-timeout).
+	KeepEffect bool
 	// Instead is what to do instead.
 	Instead string
 	// Ignore clears what the keys set in cfg, so nothing that still reads
 	// them sees them, whether keploy.yml or the environment set them. A
-	// row without one is read by nothing.
+	// row without one is read by nothing or kept for compatibility.
 	Ignore func(cfg *config.Config)
 }
 
 var (
 	deletedMu sync.RWMutex
-	// deleted are the rows nothing reads (U18 "Read by nothing in a path
-	// here", §1 rule 4); keploy's enterprise build adds its own
-	// (RegisterDeletedSettings). The other rows are their own changes'.
+	// deleted are the rows retired by the proven-default flip; keploy's
+	// enterprise build adds its own via RegisterDeletedSettings.
 	deleted = []DeletedSetting{
 		{
-			Row:     "read by nothing",
-			Flags:   []string{"fallBack-on-miss", "in-ci"},
+			Row:   "read by nothing",
+			Flags: []string{"fallBack-on-miss", "in-ci"},
+			FlagSpecs: []DeletedFlagSpec{
+				{Name: "fallBack-on-miss", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; replay is always deterministic."},
+				{Name: "in-ci", Commands: []string{"record", "test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; CI is detected automatically."},
+			},
 			Keys:    []string{"test.fallBackOnMiss", "fallBackOnMiss", "inCi"},
 			Instead: "nothing reads it: remove it",
 			Ignore: func(cfg *config.Config) {
@@ -66,24 +102,37 @@ var (
 		},
 		{
 			Row:   "proven-default flip",
-			Flags: []string{"must-pass", "max-fail-attempts", "flaky-check-retry", "mock-noise-detection", "schema-noise-detection", "health-poll-timeout", "proven", "remove-unused-mocks"},
-			Keys:  []string{"test.mustPass", "mustPass", "test.maxFailAttempts", "maxFailAttempts", "test.maxFlakyChecks", "maxFlakyChecks", "test.mockNoiseDetection", "mockNoiseDetection", "test.schemaNoiseDetection", "schemaNoiseDetection", "test.healthPollTimeout", "healthPollTimeout", "proven", "test.proven", "test.removeUnusedMocks", "removeUnusedMocks"},
-			OldDefaults: map[string][]string{
-				"test.maxFailAttempts":   {"5"},
-				"maxFailAttempts":        {"5"},
-				"test.maxFlakyChecks":    {"1"},
-				"maxFlakyChecks":         {"1"},
-				"test.healthPollTimeout": {"3m", "3m0s", "180s", "60s", "1m", "1m0s"},
-				"healthPollTimeout":      {"3m", "3m0s", "180s", "60s", "1m", "1m0s"},
+			Flags: []string{"must-pass", "max-fail-attempts", "flaky-check-retry", "mock-noise-detection", "schema-noise-detection", "proven", "settle-reads", "remove-unused-mocks"},
+			FlagSpecs: []DeletedFlagSpec{
+				{Name: "must-pass", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; failing tests are never deleted."},
+				{Name: "max-fail-attempts", Commands: []string{"test"}, Kind: DeletedFlagUint32, DefaultU32: 5, Usage: "[DEPRECATED] Ignored; failing tests are never deleted."},
+				{Name: "flaky-check-retry", Commands: []string{"test"}, Kind: DeletedFlagUint32, DefaultU32: 1, Usage: "[DEPRECATED] Ignored; use keploy test --judge for flake checks."},
+				{Name: "mock-noise-detection", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; keploy record learns noise automatically."},
+				{Name: "schema-noise-detection", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; keploy record learns noise automatically."},
+				{Name: "remove-unused-mocks", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Ignored; replay does not mutate recorded mocks."},
+				{Name: "proven", Commands: []string{"agent"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Internal compatibility flag; exact serving is always enabled."},
+				{Name: "settle-reads", Commands: []string{"agent"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Internal compatibility flag; reads are always settled."},
 			},
-			Instead: "exact serving with post-record learning is now the sole default mode; remove this deprecated key from keploy.yml",
+			Keys: []string{"test.mustPass", "mustPass", "test.maxFailAttempts", "maxFailAttempts", "test.maxFlakyChecks", "maxFlakyChecks", "test.mockNoiseDetection", "mockNoiseDetection", "test.schemaNoiseDetection", "schemaNoiseDetection", "proven", "test.proven", "test.removeUnusedMocks", "removeUnusedMocks"},
+			OldDefaults: map[string][]string{
+				"test.maxFailAttempts": {"5"},
+				"maxFailAttempts":      {"5"},
+				"test.maxFlakyChecks":  {"1"},
+				"maxFlakyChecks":       {"1"},
+			},
+			Instead: "exact serving with post-record learning is now the sole default mode; remove this deprecated setting",
 			Ignore: func(cfg *config.Config) {
 				cfg.Test.RemoveUnusedMocks = false
 			},
 		},
 		{
-			Row:     "proven-default flip (always on)",
-			Flags:   []string{"compare-all", "strict-failure", "assert-dependencies"},
+			Row:   "proven-default flip (always on)",
+			Flags: []string{"compare-all", "strict-failure", "assert-dependencies"},
+			FlagSpecs: []DeletedFlagSpec{
+				{Name: "compare-all", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Always enabled in exact serving."},
+				{Name: "strict-failure", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Always enabled in exact serving."},
+				{Name: "assert-dependencies", Commands: []string{"test"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Always enabled in exact serving."},
+			},
 			Keys:    []string{"test.compareAll", "compareAll", "test.strictFailure", "strictFailure", "test.assertDependencies", "assertDependencies", "test.strictMockWindow", "strictMockWindow"},
 			EnvVars: []string{"KEPLOY_STRICT_MOCK_WINDOW"},
 			OldDefaults: map[string][]string{
@@ -91,7 +140,7 @@ var (
 				"compareAll":      {"false", "0"},
 			},
 			WarnWhenFalse: true,
-			Instead:       "this check is always on in proven exact serving; remove this key/env override",
+			Instead:       "this check is always on in proven exact serving; remove this key/flag/env override",
 			Ignore: func(cfg *config.Config) {
 				cfg.Test.CompareAll = true
 				cfg.Test.StrictFailure = true
@@ -100,21 +149,48 @@ var (
 			},
 		},
 		{
-			Row:     "proven-default flip (mock replay)",
-			Flags:   []string{"strict", "run-only"},
-			Keys:    []string{"mock.strict", "mock.runOnly"},
-			EnvVars: []string{"MOCK_STRICT", "MOCK_RUNONLY"},
-			Instead: "keploy mock replay fails on every unanswered call by default; select tests with your own test command and remove this deprecated key",
+			Row:   "proven-default flip (mock replay)",
+			Flags: []string{"strict"},
+			FlagSpecs: []DeletedFlagSpec{
+				{Name: "strict", Commands: []string{"mock:replay"}, Kind: DeletedFlagBool, DefaultBool: false, Usage: "[DEPRECATED] Always enabled; every unanswered call fails the replay."},
+			},
+			Keys:    []string{"mock.strict"},
+			EnvVars: []string{"MOCK_STRICT"},
+			Instead: "keploy mock replay fails on every unanswered call by default; remove this deprecated setting",
 			Ignore: func(cfg *config.Config) {
 				cfg.Mock.Strict = false
-				cfg.Mock.RunOnly = nil
 			},
+		},
+		{
+			Row:   "proven-default flip (readiness compatibility)",
+			Flags: []string{"health-poll-timeout"},
+			FlagSpecs: []DeletedFlagSpec{
+				{Name: "health-poll-timeout", Commands: []string{"test"}, Kind: DeletedFlagDuration, DefaultDur: config.DefaultHealthPollTimeout, Usage: "[DEPRECATED] Readiness poll ceiling kept for backwards compatibility."},
+			},
+			Keys: []string{"test.healthPollTimeout", "healthPollTimeout"},
+			OldDefaults: map[string][]string{
+				"test.healthPollTimeout": {"3m", "3m0s", "180s", "60s", "1m", "1m0s"},
+				"healthPollTimeout":      {"3m", "3m0s", "180s", "60s", "1m", "1m0s"},
+			},
+			KeepEffect: true,
+			Instead:    "still honored for backwards compatibility; exact serving waits on the app's readiness event by default",
+		},
+		{
+			Row:   "proven-default flip (mock replay selection compatibility)",
+			Flags: []string{"run-only"},
+			FlagSpecs: []DeletedFlagSpec{
+				{Name: "run-only", Commands: []string{"mock:replay"}, Kind: DeletedFlagStringArray, Usage: "[DEPRECATED] Test filter kept for backwards compatibility; prefer filtering via your test command."},
+			},
+			Keys:       []string{"mock.runOnly"},
+			EnvVars:    []string{"MOCK_RUNONLY"},
+			KeepEffect: true,
+			Instead:    "still honored for backwards compatibility; prefer selecting tests with your own test command",
 		},
 	}
 )
 
 // RegisterDeletedSettings adds rows to the deleted settings every command
-// checks (checkDeletedSettings).
+// registers (RegisterDeletedFlagsForCommand) and checks (checkDeletedSettings).
 func RegisterDeletedSettings(rows ...DeletedSetting) {
 	deletedMu.Lock()
 	defer deletedMu.Unlock()
@@ -127,18 +203,102 @@ func deletedSettings() []DeletedSetting {
 	return append([]DeletedSetting(nil), deleted...)
 }
 
-// checkDeletedSettings ignores the deleted keys keploy.yml or the environment
-// (KEPLOY_<KEY>, viper's AutomaticEnv) sets, saying once which and what each
-// row is. Deleted CLI flags are no longer registered on cobra commands, so
-// cobra itself rejects them as unknown flags. A key at its zero value or
-// pre-flip generated default in keploy.yml sets nothing: an older keploy wrote
-// its whole default config into keploy.yml, these keys among it, so that one
-// is not said.
+func deletedCommandKey(cmd *cobra.Command) string {
+	if cmd == nil {
+		return ""
+	}
+	if cmd.Parent() != nil && cmd.Parent().Name() == "mock" {
+		return "mock:" + cmd.Name()
+	}
+	return cmd.Name()
+}
+
+// RegisterDeletedFlagsForCommand registers all hidden compatibility flags from
+// built-in and enterprise-registered DeletedSetting rows that target cmd.
+func RegisterDeletedFlagsForCommand(cmd *cobra.Command) {
+	key := deletedCommandKey(cmd)
+	if key == "" {
+		return
+	}
+	for _, row := range deletedSettings() {
+		for _, spec := range row.FlagSpecs {
+			matched := false
+			for _, c := range spec.Commands {
+				if c == key {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			if cmd.Flags().Lookup(spec.Name) != nil {
+				continue
+			}
+			switch spec.Kind {
+			case DeletedFlagBool:
+				cmd.Flags().Bool(spec.Name, spec.DefaultBool, spec.Usage)
+			case DeletedFlagString:
+				cmd.Flags().String(spec.Name, spec.DefaultStr, spec.Usage)
+			case DeletedFlagUint32:
+				cmd.Flags().Uint32(spec.Name, spec.DefaultU32, spec.Usage)
+			case DeletedFlagDuration:
+				cmd.Flags().Duration(spec.Name, spec.DefaultDur, spec.Usage)
+			case DeletedFlagStringArray:
+				cmd.Flags().StringArray(spec.Name, nil, spec.Usage)
+			}
+			_ = cmd.Flags().MarkHidden(spec.Name)
+		}
+	}
+}
+
+func rowFlagNames(row DeletedSetting) []string {
+	seen := make(map[string]struct{}, len(row.Flags)+len(row.FlagSpecs))
+	out := make([]string, 0, len(row.Flags)+len(row.FlagSpecs))
+	for _, name := range row.Flags {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, spec := range row.FlagSpecs {
+		if _, ok := seen[spec.Name]; ok {
+			continue
+		}
+		seen[spec.Name] = struct{}{}
+		out = append(out, spec.Name)
+	}
+	return out
+}
+
+// checkDeletedSettings inspects deprecated CLI flags, keploy.yml keys, and
+// environment variables (KEPLOY_<KEY>, viper's AutomaticEnv). Retired settings
+// are cleared and reported in one "deleted settings are ignored" warning;
+// KeepEffect settings remain active and are reported in one compatibility
+// notice. A keploy.yml key at its zero value or pre-flip generated default
+// stays silent.
 func (c *CmdConfigurator) checkDeletedSettings(cmd *cobra.Command) error {
-	_ = cmd
 	rows := deletedSettings()
 	var ignored []string
+	var kept []string
+	recordNotice := func(row DeletedSetting, msg string) {
+		if row.KeepEffect {
+			kept = append(kept, msg)
+		} else {
+			ignored = append(ignored, msg)
+		}
+	}
 	for _, row := range rows {
+		if cmd != nil {
+			for _, name := range rowFlagNames(row) {
+				f := cmd.Flags().Lookup(name)
+				if f == nil || !f.Changed {
+					continue
+				}
+				recordNotice(row, fmt.Sprintf("--%s, from the command line (%s; %s)", name, row.Row, row.Instead))
+			}
+		}
 		for _, key := range row.Keys {
 			env := "KEPLOY_" + strings.ToUpper(key)
 			envVal, inEnv := os.LookupEnv(env)
@@ -165,7 +325,7 @@ func (c *CmdConfigurator) checkDeletedSettings(cmd *cobra.Command) error {
 			if inEnv {
 				from = "the environment's " + env
 			}
-			ignored = append(ignored, fmt.Sprintf("%s, from %s (%s; %s)", key, from, row.Row, row.Instead))
+			recordNotice(row, fmt.Sprintf("%s, from %s (%s; %s)", key, from, row.Row, row.Instead))
 		}
 		for _, env := range row.EnvVars {
 			envVal, inEnv := os.LookupEnv(env)
@@ -179,16 +339,21 @@ func (c *CmdConfigurator) checkDeletedSettings(cmd *cobra.Command) error {
 			} else if zeroSetting(envVal) {
 				continue
 			}
-			ignored = append(ignored, fmt.Sprintf("%s, from the environment's %s (%s; %s)", env, env, row.Row, row.Instead))
+			recordNotice(row, fmt.Sprintf("%s, from the environment's %s (%s; %s)", env, env, row.Row, row.Instead))
 		}
-		if row.Ignore != nil {
+		if row.Ignore != nil && !row.KeepEffect {
 			row.Ignore(c.cfg)
 		}
 	}
 	if len(ignored) > 0 {
 		c.logger.Warn("deleted settings are ignored",
 			zap.Strings("ignored", ignored),
-			zap.String("next_step", "remove them from keploy.yml, or unset them in the environment"))
+			zap.String("next_step", "remove them from the command line, keploy.yml, or the environment"))
+	}
+	if len(kept) > 0 {
+		c.logger.Warn("deprecated settings are still honored for compatibility",
+			zap.Strings("deprecated", kept),
+			zap.String("next_step", "migrate away from these deprecated settings when convenient"))
 	}
 	return nil
 }
