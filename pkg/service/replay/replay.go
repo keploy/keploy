@@ -2737,7 +2737,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	addKinds := func(mocks []*models.Mock) {
 		indexReadOnlyIdenticalKeys(readOnlyKeysByName, mocks)
 		for _, m := range mocks {
-			if m != nil && m.Name != "" {
+			if m != nil && m.Name != "" && m.PayloadOnDisk() && models.IsReadOnlyDataMock(m) {
 				mockRefByName[m.Name] = m
 			}
 			mockKindByName[m.Name] = m.Kind
@@ -4823,21 +4823,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			outcome := resolveTestOutcome(testPass, mockSetMismatch, r.config.Test.NoiseStrict(), true, true)
 			// A template failure is never demoted to OBSOLETE.
 			outcome = keepTemplateFailure(outcome, len(templateFailures) > 0)
-			if outcome.Status == models.TestStatusPassed && len(f2dNotices) > 0 {
-				fewerIdenticalReadsByTest[testCase.Name] = f2dNotices
-				for _, n := range f2dNotices {
-					r.logger.Info("fewer identical read-only calls made than recorded; testcase passed (equal to today, now visible)",
-						zap.String("testcase", testCase.Name),
-						zap.String("testset", testSetID),
-						zap.String("protocol", n.Protocol),
-						zap.String("call", n.Call),
-						zap.Int("actualCount", n.ActualCount),
-						zap.Int("recordedCount", n.RecordedCount),
-						zap.Strings("unusedMocks", n.UnusedMocks))
-				}
-			} else {
-				delete(fewerIdenticalReadsByTest, testCase.Name)
-			}
 			// Under D5 (decision (f)), outgoing mock misses in T1 record/test
 			// are reported clearly under unmatched_calls and never fail the
 			// test verdict.
@@ -4862,6 +4847,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				r.logger.Error("keploy's agent could not capture every call while this test or a test before it ran; failing testcase; the report says what under capture_incomplete",
 					zap.String("testcase", testCase.Name),
 					zap.String("testset", testSetID))
+			}
+			if outcome.Status == models.TestStatusPassed && len(f2dNotices) > 0 {
+				fewerIdenticalReadsByTest[testCase.Name] = f2dNotices
+				for _, n := range f2dNotices {
+					r.logger.Info("fewer identical read-only calls made than recorded; testcase passed (equal to today, now visible)",
+						zap.String("testcase", testCase.Name),
+						zap.String("testset", testSetID),
+						zap.String("protocol", n.Protocol),
+						zap.String("call", n.Call),
+						zap.Int("actualCount", n.ActualCount),
+						zap.Int("recordedCount", n.RecordedCount),
+						zap.Strings("unusedMocks", n.UnusedMocks))
+				}
+			} else {
+				delete(fewerIdenticalReadsByTest, testCase.Name)
 			}
 			switch outcome.Log {
 			case mismatchLogSchemaNoiseReject:
@@ -6089,6 +6089,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 							zap.Int("recordedCount", n.RecordedCount),
 							zap.Strings("unusedMocks", n.UnusedMocks))
 					}
+				} else {
+					delete(fewerIdenticalReadsByTest, tc.Name)
 				}
 			} else {
 				delete(fewerIdenticalReadsByTest, tc.Name)

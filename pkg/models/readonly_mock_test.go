@@ -361,4 +361,63 @@ func TestIsReadOnlyDataMock_HTTPConditionsFailClosed(t *testing.T) {
 	if IsReadOnlyDataMock(onDiskPost) {
 		t.Fatal("on-disk indexed HTTP POST mock must preserve readOnlyData=false")
 	}
+
+	// Offloaded HTTP request body (BodyRef) fails closed.
+	withBodyRef := baseHTTP()
+	withBodyRef.Spec.HTTPReq.BodyRef = BodyRef{Path: "body.bin", Size: 2048}
+	if IsReadOnlyDataMock(withBodyRef) {
+		t.Fatal("HTTP GET with offloaded BodyRef must NOT be read-only")
+	}
+
+	// PostgresV3 nil response, non-read class, and in-tx PrecedingTxState fail closed.
+	pgNilResp := makePGQueryMock("pg-nil-resp", "SELECT id FROM orders WHERE id = $1")
+	pgNilResp.Spec.PostgresV3.Query.Response = nil
+	if IsReadOnlyDataMock(pgNilResp) {
+		t.Fatal("PostgresV3 query with nil response must NOT be read-only")
+	}
+	pgDDL := makePGQueryMock("pg-ddl", "SELECT id FROM orders WHERE id = $1")
+	pgDDL.Spec.PostgresV3.Query.Class = "ddl"
+	if IsReadOnlyDataMock(pgDDL) {
+		t.Fatal("PostgresV3 query with non-read Class must NOT be read-only")
+	}
+	pgInTx := makePGQueryMock("pg-intx", "SELECT id FROM orders WHERE id = $1")
+	pgInTx.Spec.PostgresV3.Query.PrecedingTxState = "T"
+	if IsReadOnlyDataMock(pgInTx) {
+		t.Fatal("PostgresV3 query inside transaction (PrecedingTxState=T) must NOT be read-only")
+	}
+	pgIdleTx := makePGQueryMock("pg-idle", "SELECT id FROM orders WHERE id = $1")
+	pgIdleTx.Spec.PostgresV3.Query.PrecedingTxState = "I"
+	if !IsReadOnlyDataMock(pgIdleTx) {
+		t.Fatal("PostgresV3 idle query (PrecedingTxState=I) should be read-only")
+	}
+
+	// Subquery locking clauses, dollar-quoting, and spaced schema-qualified calls fail closed.
+	for _, tc := range []struct{ name, sql string }{
+		{"subquery_for_update", "SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM locks WHERE id = 1 FOR UPDATE)"},
+		{"subquery_for_share", "SELECT id FROM (SELECT id FROM orders FOR SHARE) s"},
+		{"subquery_lock_in_share", "SELECT id FROM (SELECT id FROM orders LOCK IN SHARE MODE) s"},
+		{"dollar_quote_bypass", "SELECT $$'$$, my_evil_fn(42), $$'$$ FROM orders"},
+		{"tagged_dollar_quote", "SELECT $tag$'$tag$, lo_open(1, 2), $tag$'$tag$ FROM orders"},
+		{"spaced_schema_fn", "SELECT public . count(id) FROM orders"},
+	} {
+		if IsReadOnlyDataMock(makePGQueryMock("pg-"+tc.name, tc.sql)) {
+			t.Fatalf("PostgresV3 %s (%q) must NOT be read-only", tc.name, tc.sql)
+		}
+		if IsReadOnlyDataMock(makeMySQLQueryMock("mysql-"+tc.name, tc.sql)) {
+			t.Fatalf("MySQL %s (%q) must NOT be read-only", tc.name, tc.sql)
+		}
+	}
+
+	// Malformed base64 Redis payload fails closed instead of falling back to raw string.
+	badB64Redis := &Mock{
+		Name: "redis-bad-b64",
+		Kind: REDIS,
+		Spec: MockSpec{
+			GenericRequests:  []Payload{{Origin: FromClient, Message: []OutputBinary{{Type: "base64", Data: "GET key_not_b64!!!"}}}},
+			GenericResponses: []Payload{{Origin: FromServer, Message: []OutputBinary{{Type: "utf-8", Data: "+OK\r\n"}}}},
+		},
+	}
+	if IsReadOnlyDataMock(badB64Redis) {
+		t.Fatal("Redis mock with invalid base64 payload must NOT be read-only")
+	}
 }

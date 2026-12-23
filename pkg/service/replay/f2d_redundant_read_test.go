@@ -261,9 +261,28 @@ func TestF2d_FailClosedControls(t *testing.T) {
 		roKeys := make(map[string]f2dMockKey)
 		rejected := make(map[string]bool)
 		resolveReadOnlyIdenticalKeysOnDemand(context.Background(), []string{"disk-1", "disk-2"}, []string{"disk-1"}, refs, roKeys, rejected)
+		if len(refs) != 0 {
+			t.Fatalf("resolved on-disk refs should be dropped from refs map, got %d remaining", len(refs))
+		}
 		_, allExcused, notices := evaluateFewerIdenticalReads("tc-disk", []string{"disk-1", "disk-2"}, []string{"disk-1"}, roKeys, nil)
 		if !allExcused || len(notices) != 1 || notices[0].ActualCount != 1 || notices[0].RecordedCount != 2 {
 			t.Fatalf("on-disk indexed 1-of-2 identical HTTP GET should be excused, got allExcused=%v notices=%+v", allExcused, notices)
+		}
+	})
+
+	t.Run("flatten_skips_failed_or_capture_lost_tests", func(t *testing.T) {
+		byTest := map[string][]models.FewerIdenticalReadNotice{
+			"tc-pass": {{TestCase: "tc-pass", Protocol: "HTTP", Call: "GET /a", RecordedCount: 2, ActualCount: 1}},
+			"tc-fail": {{TestCase: "tc-fail", Protocol: "HTTP", Call: "GET /b", RecordedCount: 2, ActualCount: 1}},
+			"tc-drop": {{TestCase: "tc-drop", Protocol: "HTTP", Call: "GET /c", RecordedCount: 2, ActualCount: 1}},
+		}
+		results := []models.TestResult{
+			{TestCaseID: "tc-pass", Status: models.TestStatusPassed},
+			{TestCaseID: "tc-fail", Status: models.TestStatusFailed},
+		}
+		got := flattenFewerIdenticalReadNotices(byTest, results)
+		if len(got) != 1 || got[0].TestCase != "tc-pass" {
+			t.Fatalf("expected only tc-pass notice, got %+v", got)
 		}
 	})
 }

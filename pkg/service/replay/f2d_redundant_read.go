@@ -3,7 +3,6 @@ package replay
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -115,6 +114,7 @@ func resolveReadOnlyIdenticalKeysOnDemand(
 			return
 		}
 		ref := refs[name]
+		delete(refs, name)
 		if ref == nil || !models.IsReadOnlyDataMock(ref) {
 			if rejected != nil {
 				rejected[name] = true
@@ -296,31 +296,22 @@ func withExcusedNames(base, excused map[string]bool) map[string]bool {
 }
 
 // flattenFewerIdenticalReadNotices collects per-test notices in test-result
-// order (then sorted for any remaining keys) for TestReport.FewerIdenticalReads.
+// order ONLY for tests whose final verdict is PASSED (filtering out any test
+// subsequently failed by capture loss or a BeforeTestResult hook).
 func flattenFewerIdenticalReadNotices(byTest map[string][]models.FewerIdenticalReadNotice, results []models.TestResult) []models.FewerIdenticalReadNotice {
-	if len(byTest) == 0 {
+	if len(byTest) == 0 || len(results) == 0 {
 		return nil
 	}
 	seen := make(map[string]bool, len(byTest))
 	var out []models.FewerIdenticalReadNotice
 	for _, tr := range results {
-		if seen[tr.TestCaseID] {
+		if tr.Status != models.TestStatusPassed || seen[tr.TestCaseID] {
 			continue
 		}
 		if ns := byTest[tr.TestCaseID]; len(ns) > 0 {
 			seen[tr.TestCaseID] = true
 			out = append(out, ns...)
 		}
-	}
-	var rest []string
-	for tc := range byTest {
-		if !seen[tc] && len(byTest[tc]) > 0 {
-			rest = append(rest, tc)
-		}
-	}
-	sort.Strings(rest)
-	for _, tc := range rest {
-		out = append(out, byTest[tc]...)
 	}
 	return out
 }

@@ -112,6 +112,7 @@ func hasHTTPRequestBody(req *HTTPReq) bool {
 	return strings.TrimSpace(req.Body) != "" ||
 		len(req.BodyRaw) > 0 ||
 		req.BodyUndecoded ||
+		req.BodyRef != (BodyRef{}) ||
 		len(req.Form) > 0 ||
 		req.Binary != ""
 }
@@ -160,13 +161,16 @@ func isReadOnlyPostgresV3Mock(m *Mock) bool {
 		return false
 	}
 	q := m.Spec.PostgresV3.Query
-	if strings.EqualFold(strings.TrimSpace(q.Class), "write") {
+	if cls := strings.TrimSpace(q.Class); cls != "" && !strings.EqualFold(cls, "read") {
+		return false
+	}
+	if tx := strings.TrimSpace(q.PrecedingTxState); tx != "" && !strings.EqualFold(tx, "I") && !strings.EqualFold(tx, "idle") {
 		return false
 	}
 	if q.SideEffects != nil {
 		return false
 	}
-	if q.Response != nil && (q.Response.Error != nil || q.Response.CopyIn != nil || q.Response.CopyOut != nil) {
+	if q.Response == nil || q.Response.Error != nil || q.Response.CopyIn != nil || q.Response.CopyOut != nil {
 		return false
 	}
 	return isStrictReadOnlySQLSelect(q.SQLNormalized)
@@ -308,7 +312,87 @@ func isStrictReadOnlySQLSelect(sql string) bool {
 	if !ok || norm == "" {
 		return false
 	}
+	if sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm) {
+		return false
+	}
 	return sqlCallsOnlyAllowlistedPureFunctions(norm)
+}
+
+// sqlHasDollarQuoteOrSubqueryLockOutsideStrings fails closed on Postgres
+// dollar-quoted strings ($$ / $tag$) and on locking clauses even when followed
+// by ')' or ';' in a subquery (e.g. "FOR UPDATE)", "FOR SHARE)", "LOCK IN SHARE MODE)").
+func sqlHasDollarQuoteOrSubqueryLockOutsideStrings(norm string) bool {
+	n := len(norm)
+	var words []string
+	for i := 0; i < n; {
+		ch := norm[i]
+		if ch == '\'' {
+			i++
+			for i < n {
+				if norm[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if norm[i] == '\'' {
+					if i+1 < n && norm[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			words = append(words, "")
+			continue
+		}
+		if ch == '$' {
+			// Reject Postgres dollar-quoting: $$ or $ident$ (positional $1 is allowed).
+			j := i + 1
+			if j < n && norm[j] == '$' {
+				return true
+			}
+			if j < n && isSQLIdentStart(norm[j]) {
+				for j < n && (isSQLIdentStart(norm[j]) || (norm[j] >= '0' && norm[j] <= '9')) {
+					j++
+				}
+				if j < n && norm[j] == '$' {
+					return true
+				}
+			}
+			i++
+			continue
+		}
+		if isSQLIdentStart(ch) {
+			start := i
+			for i < n && (isSQLIdentStart(norm[i]) || (norm[i] >= '0' && norm[i] <= '9')) {
+				i++
+			}
+			words = append(words, strings.ToUpper(norm[start:i]))
+			continue
+		}
+		if ch != ' ' {
+			words = append(words, string(ch))
+		}
+		i++
+	}
+	for i := 0; i < len(words); i++ {
+		if words[i] == "FOR" {
+			if i+1 < len(words) && (words[i+1] == "UPDATE" || words[i+1] == "SHARE") {
+				return true
+			}
+			if i+3 < len(words) && words[i+1] == "NO" && words[i+2] == "KEY" && words[i+3] == "UPDATE" {
+				return true
+			}
+			if i+2 < len(words) && words[i+1] == "KEY" && words[i+2] == "SHARE" {
+				return true
+			}
+		}
+		if words[i] == "LOCK" && i+3 < len(words) && words[i+1] == "IN" && words[i+2] == "SHARE" && words[i+3] == "MODE" {
+			return true
+		}
+	}
+	return false
 }
 
 func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
@@ -379,8 +463,15 @@ func sqlCallsOnlyAllowlistedPureFunctions(norm string) bool {
 				j++
 			}
 			if j < n && norm[j] == '(' {
-				// Reject schema-qualified function calls (e.g. pg_catalog.nextval, public.my_fn).
+				// Reject schema-qualified function calls (including spaced "public . count(...)").
 				if hasDot {
+					return false
+				}
+				k := start - 1
+				for k >= 0 && norm[k] == ' ' {
+					k--
+				}
+				if k >= 0 && norm[k] == '.' {
 					return false
 				}
 				upper := strings.ToUpper(ident)
@@ -470,9 +561,11 @@ func isReadOnlyRedisMock(m *Mock) bool {
 
 func decodeGenericMessage(msg OutputBinary) string {
 	if strings.EqualFold(strings.TrimSpace(msg.Type), "base64") {
-		if b, err := base64.StdEncoding.DecodeString(msg.Data); err == nil {
-			return string(b)
+		b, err := base64.StdEncoding.DecodeString(msg.Data)
+		if err != nil {
+			return ""
 		}
+		return string(b)
 	}
 	return msg.Data
 }
