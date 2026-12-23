@@ -583,8 +583,9 @@ func TestUnderTheSwitchAnAgentReplacedUnderAComposeAppThatRanLeavesTheSetUnjudge
 		}
 		t.Run(name, func(t *testing.T) {
 			h, c, f := harness(t, errors.New("keploy could not interrupt the application's container: context deadline exceeded"))
-			if s, n := h.runServing(t), chargedWith(h, models.CaptureLossPIDMap); s != models.TestSetStatusInternalErr || n == 0 {
-				t.Fatalf("set 1: %s, %d tests charged pid_map_refused; want INTERNAL_ERR (its stop failed), charged", s, n)
+			h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
+			if s, n := h.runServing(t), chargedWith(h, models.CaptureLossPIDMap); s != models.TestSetStatusFailed || n == 0 {
+				t.Fatalf("set 1: %s, %d tests charged pid_map_refused; want FAILED (stop error is a warning under Case 40a), charged", s, n)
 			}
 			c.stopErr = nil
 			f.mu.Lock()

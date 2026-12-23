@@ -51,8 +51,9 @@ func TestASetReadWithItsAppRunningSaysSo(t *testing.T) {
 
 // The final attempt of a run's last set stops the app --keep-app-alive keeps
 // across sets before its end's read, and says nothing more; an earlier
-// attempt, or another set, leaves it running and says so. A stop that had to
-// kill it leaves the set not judged, as for a set's own app.
+// attempt, or another set, leaves it running and says so. Under Case 40a
+// (restoring v3.13.23), a stop error or forced kill after green tests logs a
+// warning and keeps PASSED.
 func TestTheLastSetStopsTheAppKeptAcrossSets(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -63,7 +64,7 @@ func TestTheLastSetStopsTheAppKeptAcrossSets(t *testing.T) {
 		status      models.TestSetStatus
 	}{
 		{"the last set's final attempt", true, true, "", 1, false, models.TestSetStatusPassed},
-		{"the last set's final attempt, its stop killing", true, true, "keploy interrupted the application at the set's end and a process of it had not exited 3s later (the grace keploy's stop gives each of its process groups), so keploy killed it", 1, false, models.TestSetStatusInternalErr},
+		{"the last set's final attempt, its stop killing", true, true, "keploy interrupted the application at the set's end and a process of it had not exited 3s later (the grace keploy's stop gives each of its process groups), so keploy killed it", 1, false, models.TestSetStatusPassed},
 		{"an earlier attempt of the last set", true, false, "", 0, true, models.TestSetStatusPassed},
 		{"another set", false, true, "", 0, true, models.TestSetStatusPassed},
 	} {

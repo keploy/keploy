@@ -2405,9 +2405,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// started up (awaitAppExit), its run still on: the stop made no
 	// progress for the set's drain bound.
 	appStopGaveUp := false
+	// composeHalted: the set's end found its compose app exited on its own
+	// (models.ErrAppExitedOnItsOwn), taking keploy's agent down with the
+	// stack, so post-halt agent RPCs (including this teardown defer) are
+	// skipped (Case 40a).
+	composeHalted := false
 	defer func() {
 		// Notify the agent before cancelling the app context so proxy logs shutdown errors as debug.
-		if r.instrument && !serveTest {
+		if r.instrument && !serveTest && !composeHalted {
 			notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if err := r.instrumentation.NotifyGracefulShutdown(notifyCtx); err != nil {
 				r.logger.Debug("failed to notify agent of graceful shutdown", zap.Error(err))
@@ -2676,11 +2681,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// composeRestart, set, starts this set's compose app again, which the
 	// last set's end stopped, once the set is staged on the agent.
 	var composeRestart composeAppStopper
-	// ComposeHalted: the set's end found its compose app exited on its own
-	// (models.ErrAppExitedOnItsOwn), its exit taking keploy's agent down with the
-	// stack: its end is not read, and which stops it before the set is judged,
-	// the set is APP_HALTED.
-	composeHalted := false
 	// appStopKilled is that why, as the app's run returned it; read once the
 	// run has returned. appLeftRunning is what of the app its stop left
 	// running (models.AppError.LeftRunning), read then too.
@@ -3043,21 +3043,24 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			composeRestart = stopper
 			r.pidMarked = false
 		}
-		if ok {
+		if ok && (!serveTest || (r.noLaterSetRuns && r.finalAttempt)) {
 			stopAppBeforeSetEnd = func() string {
 				killed, err := stopper.StopComposeApp(utils.WithTestsDone(context.WithoutCancel(runTestSetCtx)))
 				r.composeAppStopped = true
 				switch {
 				case errors.Is(err, models.ErrAppExitedOnItsOwn):
-					// The app exited on its own before the set's end:
-					// the set is APP_HALTED, as compose's abort on its exit
-					// made it, and its end is not read (the halt takes the
-					// stack, keploy's agent with it, down).
-					setErrStatus(models.TestSetStatusAppHalted)
+					// The app exited on its own before the set's end: the halt
+					// takes the stack, keploy's agent with it, down so the
+					// set's end is not read. After green tests, keep PASSED
+					// with a warning (Case 40a).
 					composeHalted = true
 					return ""
 				case err != nil:
-					return "keploy could not stop the application's container at the set's end (" + err.Error() + ")"
+					// Read all the same: the agent runs on in the stack, and
+					// an error stopping after tests is a warning (Case 40a).
+					r.logger.Warn("keploy could not stop the application's container before reading the calls it made after the test-set's last test: a call it makes as it stops later is not read",
+						zap.String("test-set", testSetID), zap.Error(err))
+					return ""
 				case killed != "":
 					return "keploy interrupted the application at the set's end and " + killed
 				}
@@ -6411,8 +6414,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// consumedAtStopUnread is why what the app consumed as the set's end
 	// stopped it could not be read.
 	var consumedAtStopUnread error
-	// stopKilled is why the set's end had to kill the app it stopped: its
-	// shutdown is then not known, and the set is not judged.
+	// stopKilled is why the set's end had to kill the app it stopped; after
+	// tests finish, this is logged as a warning keeping the judged verdict
+	// (Case 40a, matching v3.13.23).
 	stopKilled := ""
 	// realRun is what the set's run saw of mock.real beyond its test cases;
 	// realListed the destinations the recordings of the test cases that ran
@@ -6501,6 +6505,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 			})
 		}
+		// Run the test-set's post-script BEFORE stopping the application so
+		// post-scripts that talk to the running app succeed (Case 40a).
+		if conf.PostScript != "" {
+			script := utils.NewAppCommand(conf.PostScript)
+			r.logger.Info("Running Post-script", zap.Inline(script), zap.String("test-set", testSetID))
+			utils.LogWholeCommand(r.logger, "script", script)
+			err = r.executeScript(runTestSetCtx, conf.PostScript)
+			if err != nil {
+				return models.TestSetStatusFaultScript, fmt.Errorf("failed to execute post-script: %w", err)
+			}
+		}
 		stopDrained := false
 		// The final attempt of a run's last set that runs stops the app
 		// --keep-app-alive keeps across sets before its end's read, as a set
@@ -6520,7 +6535,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			cancelLogs()
 			stopKilled = stopAppBeforeSetEnd()
 			if composeHalted {
-				testSetStatus = models.TestSetStatusAppHalted
+				_, stoppedBefore := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), nil)
+				if !stoppedEarly && !stoppedBefore && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed) {
+					r.logger.Warn("the application's container had exited on its own before keploy stopped it at the test-set's end; keeping test-set verdict",
+						zap.String("test-set", testSetID),
+						zap.String("status", string(testSetStatus)))
+				} else if !stoppedBefore {
+					setErrStatus(models.TestSetStatusAppHalted)
+					testSetStatus = models.TestSetStatusAppHalted
+				}
 			}
 			// What the app consumed as it stopped (a shutdown call a pool
 			// mock answered) is drained now, into the set's: what the learn
@@ -6616,8 +6639,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// mock.real (design v14 §4, §8.2): what the set's run reached, and
 		// what keploy could not capture outside its test cases.
 		var realErr error
-		if !r.noAgent {
-			// A run with no agent (a base path) has no REAL bookkeeping.
+		if !r.noAgent && !composeHalted {
+			// A run with no agent (a base path) or a halted compose stack has
+			// no live agent to query for REAL bookkeeping.
 			realRun, realErr = realclient.Run(context.WithoutCancel(runTestSetCtx), r.instrumentation, r.mockReal())
 		}
 		switch {
@@ -6673,7 +6697,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				r.logger.Warn("keploy reads the set's end with its application still running: a call it makes after this read is not judged",
 					zap.String("test-set", testSetID), zap.String("reason", appNotStopped))
 			}
-			calls, answeredAfter, unclaimedErr := r.unclaimedCalls(runTestSetCtx)
+			var calls, answeredAfter []models.UnmatchedCall
+			var unclaimedErr error
+			if !composeHalted {
+				calls, answeredAfter, unclaimedErr = r.unclaimedCalls(runTestSetCtx)
+			}
 			setAnswers = append(r.setCalls.answers(), answeredAfter...)
 			if workerUnread != nil {
 				notJudged = alsoNotJudged(notJudged, "keploy could not read what the test set's worker scope (the calls no test owns) answered: "+workerUnread.Error())
@@ -6782,16 +6810,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				r.logger.Warn(why, zap.String("test-set", testSetID), zap.String("next_step", mocksDroppedNext))
 			}
 		}
-		// The set's end had to kill the app it stopped (it had not exited
-		// when the stop's grace ran out): what the app would have done as
-		// it stopped is not known, so neither is the set's verdict.
+		// An error or forced kill while stopping the application at the set's
+		// end after tests have finished is a warning, keeping the judged
+		// test-set verdict (Case 40a).
 		if stopKilled != "" && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed || notJudged != "") {
-			notJudged = alsoNotJudged(notJudged, "not judged: "+stopKilled+", and what it would have done as it stopped is not known")
-			r.logger.Error("test-set is not judged: keploy had to kill the application it stopped at the set's end; the run goes on to the next test-set",
-				zap.String("test-set", testSetID), zap.String("reason", stopKilled),
-				zap.String("next_step", "make the application exit promptly on SIGINT (a shutdown that waits on something slow or that never comes, a handler that ignores it), then run the test-set again"))
-			testSetStatus = models.TestSetStatusInternalErr
-			r.markNotJudged(testSetID)
+			r.logger.Warn("keploy had to kill or could not cleanly stop the application at the set's end; keeping test-set verdict",
+				zap.String("test-set", testSetID), zap.String("reason", stopKilled))
 		}
 		// What the app consumed as the set's end stopped it could not be
 		// read: what was learned on it cannot be vouched for. A set that
@@ -6815,16 +6839,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			r.markNotJudged(testSetID)
 		}
 
-	}
-	if conf.PostScript != "" {
-		//Execute the Post-script after each test-set if provided
-		script := utils.NewAppCommand(conf.PostScript)
-		r.logger.Info("Running Post-script", zap.Inline(script), zap.String("test-set", testSetID))
-		utils.LogWholeCommand(r.logger, "script", script)
-		err = r.executeScript(runTestSetCtx, conf.PostScript)
-		if err != nil {
-			return models.TestSetStatusFaultScript, fmt.Errorf("failed to execute post-script: %w", err)
-		}
 	}
 
 	riskHigh, riskMed, riskLow := 0, 0, 0
@@ -7088,7 +7102,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// A count that could not be read (pidMapVerdict.unverified) changes no
 	// status, but holds the prune and mappings.yaml the same way: a consumed
 	// set nothing shows is complete is no basis for deleting recorded mocks.
-	pidVerdict := r.pidMapCaptureIncomplete(ctx, testSetID)
+	var pidVerdict pidMapVerdict
+	if !composeHalted {
+		pidVerdict = r.pidMapCaptureIncomplete(ctx, testSetID)
+	}
 	captureIncomplete, captureUnverified := pidVerdict.incomplete, pidVerdict.unverified
 	var captureWarnings []string
 	// captureUnverifiedLog is captureUnverified as a log line carries it: a
@@ -7113,15 +7130,26 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 	// The set's application stopped at its end (stopAppBeforeSetEnd): what
 	// its stop's closes lost is counted before the set's reads below, so it
-	// is the set's, never a later set's.
+	// is the set's, never a later set's. A halted compose stack took its agent
+	// down with it, so skip post-halt agent RPCs (Case 40a) while still
+	// applying already-collected owned losses so defer cleanup does not call
+	// the dead agent either.
 	var drainErr error
-	if stopAppBeforeSetEnd != nil {
-		drainErr = r.drainCaptureLosses(context.WithoutCancel(ctx))
+	var late models.CaptureLosses
+	var lateErr error
+	if !composeHalted {
+		if stopAppBeforeSetEnd != nil {
+			drainErr = r.drainCaptureLosses(context.WithoutCancel(ctx))
+		}
+		late, lateErr = r.endCaptureLosses(context.WithoutCancel(ctx))
+		// What a cut-short end owned that its loss was counted for after the
+		// end: named in its test case's report, or the set's (applyOwnedLosses).
+		r.takeOwnedLosses(context.WithoutCancel(ctx))
+	} else {
+		// Reset per-set capture-loss cursor so a later set on the same
+		// Replayer never inherits a halted set's lossLastRead state.
+		r.lossLast, r.lossLastRead, r.lossLastAgent = nil, false, ""
 	}
-	late, lateErr := r.endCaptureLosses(context.WithoutCancel(ctx))
-	// What a cut-short end owned that its loss was counted for after the
-	// end: named in its test case's report, or the set's (applyOwnedLosses).
-	r.takeOwnedLosses(context.WithoutCancel(ctx))
 	ownedBySet, ownedErr := r.applyOwnedLosses(testCaseResults)
 	ownedApplied = true
 	late = append(late, ownedBySet...)
@@ -7329,30 +7357,36 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					zap.String("testSetID", testSetID),
 					zap.String("reason", learnRefuseReason))
 			}
-		} else if err := r.persistLearned(runTestSetCtx, testSetID, learnedKept, r.learnedElsewhere(runTestSetCtx, testSetID), ownerOf(expectedTestMockMappings), actualTestMockMappings, r.exact.consumerOf()); err != nil {
-			if r.legacyMigrating && isReadOnlyFSError(err) {
-				r.logger.Info("could not persist learned mock fields (read-only filesystem); continuing with replay",
-					zap.String("testSetID", testSetID),
-					zap.Error(err))
-				r.setLearnPersisted = true
-				r.persistSettledShares(runTestSetCtx, testSetID, testSetStatus)
-			} else {
-				utils.LogError(r.logger, err, "keploy did not complete the full round of this record: what its learn step learned was not kept", zap.String("testSetID", testSetID))
-				internalFailure = fmt.Errorf("what the learn step learned was not kept: %w", err)
-				testSetStatus = models.TestSetStatusInternalErr
-			}
 		} else {
-			r.setLearnPersisted = true
-			r.persistSettledShares(runTestSetCtx, testSetID, testSetStatus)
-			// For a disableMapping set (no mappings.yaml by design), record the
-			// one-time migration marker after a clean post-record learn pass so
-			// subsequent `keploy test --disable-mapping` runs do not redundantly
-			// re-run the automatic legacy migration learn pass.
-			if r.config != nil && r.config.DisableMapping && !r.legacyMigrating {
-				if err := writeLegacyMigrationMarker(r.config.Path, testSetID); err != nil {
-					r.logger.Debug("failed to write migration marker after disableMapping learn pass",
+			var elsewhere []models.MockState
+			if !composeHalted {
+				elsewhere = r.learnedElsewhere(runTestSetCtx, testSetID)
+			}
+			if err := r.persistLearned(runTestSetCtx, testSetID, learnedKept, elsewhere, ownerOf(expectedTestMockMappings), actualTestMockMappings, r.exact.consumerOf()); err != nil {
+				if r.legacyMigrating && isReadOnlyFSError(err) {
+					r.logger.Info("could not persist learned mock fields (read-only filesystem); continuing with replay",
 						zap.String("testSetID", testSetID),
 						zap.Error(err))
+					r.setLearnPersisted = true
+					r.persistSettledShares(runTestSetCtx, testSetID, testSetStatus)
+				} else {
+					utils.LogError(r.logger, err, "keploy did not complete the full round of this record: what its learn step learned was not kept", zap.String("testSetID", testSetID))
+					internalFailure = fmt.Errorf("what the learn step learned was not kept: %w", err)
+					testSetStatus = models.TestSetStatusInternalErr
+				}
+			} else {
+				r.setLearnPersisted = true
+				r.persistSettledShares(runTestSetCtx, testSetID, testSetStatus)
+				// For a disableMapping set (no mappings.yaml by design), record the
+				// one-time migration marker after a clean post-record learn pass so
+				// subsequent `keploy test --disable-mapping` runs do not redundantly
+				// re-run the automatic legacy migration learn pass.
+				if r.config != nil && r.config.DisableMapping && !r.legacyMigrating {
+					if err := writeLegacyMigrationMarker(r.config.Path, testSetID); err != nil {
+						r.logger.Debug("failed to write migration marker after disableMapping learn pass",
+							zap.String("testSetID", testSetID),
+							zap.Error(err))
+					}
 				}
 			}
 		}

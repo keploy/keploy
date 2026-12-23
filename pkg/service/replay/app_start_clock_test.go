@@ -141,7 +141,8 @@ func TestAComposeSetTellsTheAgentOnlyAnAppStartedAnew(t *testing.T) {
 			n := &appNotices{}
 			h.replayer.instrumentation = &noticedCompose{composeInstr: c, appNotices: n}
 			h.replayer.lossAppRunsOn = tc.runsOn1
-			h.runServing(t) // the stack's first set starts its app
+			h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
+			h.runServing(t) // the stack's first set stops its app at end
 			c.unread = tc.unread
 			if tc.runsOn2 {
 				h.replayer.lossAppRunsOn = true
@@ -170,6 +171,7 @@ func TestAKeptStacksAppStartedAnewIsToldBeforeItStarts(t *testing.T) {
 	h := composeHarness(t, c)
 	n := &appNotices{}
 	h.replayer.instrumentation = &noticedCompose{composeInstr: c, appNotices: n}
+	h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
 	if status := h.runServing(t); status != models.TestSetStatusPassed {
 		t.Fatalf("the stack's first set: status %s, want PASSED", status)
 	}

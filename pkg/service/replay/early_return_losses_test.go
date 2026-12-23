@@ -362,6 +362,7 @@ func TestAComposeSetStopsItsAppBeforeAnIgnoredOrEmptyLastSet(t *testing.T) {
 				h.replayer.markPIDMaps(context.Background())
 				run := h.run
 				if kept {
+					h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
 					run = h.runServing
 				}
 				if status := run(t); status != models.TestSetStatusFailed {

@@ -791,8 +791,9 @@ func TestUnderTheSwitchACallAfterTheLastTestOfAHaltedComposeAppGoesUnjudged(t *t
 		t.Fatal(err)
 	}
 	h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}, "test-2": {mongoAt("mock-b", 2010)}})}
-	if got := h.runServing(t); got != models.TestSetStatusAppHalted || c.stops != 1 {
-		t.Fatalf("set %s after %d stop(s), want APP_HALTED after one: the application exited on its own", got, c.stops)
+	h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
+	if got := h.runServing(t); got != models.TestSetStatusPassed || c.stops != 1 {
+		t.Fatalf("set %s after %d stop(s), want PASSED (with warning, Case 40a) after one stop", got, c.stops)
 	}
 	said := logs.FilterMessageSnippet("went unjudged").All()
 	if len(said) != 1 {
