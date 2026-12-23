@@ -3,7 +3,6 @@ package http
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -16,17 +15,14 @@ import (
 
 func refPlainPrint(body []byte) (uint64, bool) {
 	v, isJSON := decodeJSONDoc(body)
-	h := fnv.New64a()
 	if !isJSON {
-		_, _ = h.Write([]byte{'R'})
-		_, _ = h.Write(body)
-		return h.Sum64(), true
+		return rawBodyPrint(body), true
 	}
-	_, _ = h.Write([]byte{'J'})
-	if !printJSON(h, v, nil) {
+	h, ok := hashJSONValue(v, nil)
+	if !ok {
 		return 0, false
 	}
-	return h.Sum64(), true
+	return mix64(h ^ uint64('J')), true
 }
 
 func refMaskedPrint(body []byte, mask *bodyNoiseMask) (uint64, bool) {

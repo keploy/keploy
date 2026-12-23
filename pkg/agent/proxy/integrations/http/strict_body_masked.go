@@ -21,12 +21,7 @@ import (
 // without heap-allocating a hash.Hash64 interface value.
 type fnv64a uint64
 
-const (
-	fnvOffset64 = 14695981039346656037
-	fnvPrime64  = 1099511628211
-)
-
-func newFNV64a() fnv64a { return fnvOffset64 }
+func newFNV64a() fnv64a { return fnv64a(fnvOffset64) }
 
 func (h *fnv64a) writeByte(b byte) {
 	x := uint64(*h)
@@ -262,7 +257,7 @@ func maskedLiveBodyPrint(body []byte, mask *bodyNoiseMask) (uint64, bool) {
 
 // isJSONObjectOrArrayTrimmed reports whether trimmed body bytes start with '{' or '['.
 func isJSONObjectOrArrayTrimmed(b []byte) bool {
-	i := skipJSONWS(b, 0)
+	i := skipFastJSONWS(b, 0)
 	return i < len(b) && (b[i] == '{' || b[i] == '[')
 }
 
@@ -398,7 +393,7 @@ type jsonKVSpan struct {
 // duplicate object keys, dot/bracket in object keys under a mask, depth > 32,
 // or invalid/non-JSON bytes), the caller falls back to decodeJSONDoc.
 func fastPrintJSON(b []byte, mask *bodyNoiseMask) (sum uint64, ok bool, handled bool) {
-	pos := skipJSONWS(b, 0)
+	pos := skipFastJSONWS(b, 0)
 	if pos >= len(b) {
 		return 0, false, false
 	}
@@ -412,7 +407,7 @@ func fastPrintJSON(b []byte, mask *bodyNoiseMask) (sum uint64, ok bool, handled 
 	if !valid {
 		return 0, false, false
 	}
-	if skipJSONWS(b, end) != len(b) {
+	if skipFastJSONWS(b, end) != len(b) {
 		return 0, false, false
 	}
 	h := newFNV64a()
@@ -426,7 +421,7 @@ func fastPrintJSON(b []byte, mask *bodyNoiseMask) (sum uint64, ok bool, handled 
 	return uint64(h), true, true
 }
 
-func skipJSONWS(b []byte, i int) int {
+func skipFastJSONWS(b []byte, i int) int {
 	for i < len(b) {
 		switch b[i] {
 		case ' ', '\t', '\n', '\r':
@@ -512,7 +507,7 @@ func skipFastJSONValue(b []byte, pos, depth int) (int, bool) {
 	case '"':
 		return skipFastJSONString(b, pos)
 	case '{':
-		i := skipJSONWS(b, pos+1)
+		i := skipFastJSONWS(b, pos+1)
 		if i < len(b) && b[i] == '}' {
 			return i + 1, true
 		}
@@ -521,16 +516,16 @@ func skipFastJSONValue(b []byte, pos, depth int) (int, bool) {
 			if !ok {
 				return 0, false
 			}
-			i = skipJSONWS(b, endKey)
+			i = skipFastJSONWS(b, endKey)
 			if i >= len(b) || b[i] != ':' {
 				return 0, false
 			}
-			i = skipJSONWS(b, i+1)
+			i = skipFastJSONWS(b, i+1)
 			endVal, ok := skipFastJSONValue(b, i, depth+1)
 			if !ok {
 				return 0, false
 			}
-			i = skipJSONWS(b, endVal)
+			i = skipFastJSONWS(b, endVal)
 			if i >= len(b) {
 				return 0, false
 			}
@@ -540,10 +535,10 @@ func skipFastJSONValue(b []byte, pos, depth int) (int, bool) {
 			if b[i] != ',' {
 				return 0, false
 			}
-			i = skipJSONWS(b, i+1)
+			i = skipFastJSONWS(b, i+1)
 		}
 	case '[':
-		i := skipJSONWS(b, pos+1)
+		i := skipFastJSONWS(b, pos+1)
 		if i < len(b) && b[i] == ']' {
 			return i + 1, true
 		}
@@ -552,7 +547,7 @@ func skipFastJSONValue(b []byte, pos, depth int) (int, bool) {
 			if !ok {
 				return 0, false
 			}
-			i = skipJSONWS(b, endVal)
+			i = skipFastJSONWS(b, endVal)
 			if i >= len(b) {
 				return 0, false
 			}
@@ -562,7 +557,7 @@ func skipFastJSONValue(b []byte, pos, depth int) (int, bool) {
 			if b[i] != ',' {
 				return 0, false
 			}
-			i = skipJSONWS(b, i+1)
+			i = skipFastJSONWS(b, i+1)
 		}
 	case 't':
 		if pos+4 <= len(b) && b[pos+1] == 'r' && b[pos+2] == 'u' && b[pos+3] == 'e' {
@@ -591,7 +586,7 @@ func hashFastJSONValue(h *fnv64a, b []byte, pos, end, depth int, masked bool, ma
 	case '{':
 		var stackBuf [24]jsonKVSpan
 		kvs := stackBuf[:0]
-		i := skipJSONWS(b, pos+1)
+		i := skipFastJSONWS(b, pos+1)
 		if i < end && b[i] != '}' {
 			for {
 				endKey, ok := skipFastJSONString(b, i)
@@ -604,19 +599,19 @@ func hashFastJSONValue(h *fnv64a, b []byte, pos, end, depth int, masked bool, ma
 					// in learnedNoiseAt; defer to reference decoded walker.
 					return false
 				}
-				i = skipJSONWS(b, endKey)
-				i = skipJSONWS(b, i+1) // past ':'
+				i = skipFastJSONWS(b, endKey)
+				i = skipFastJSONWS(b, i+1) // past ':'
 				valStart := i
 				valEnd, ok := skipFastJSONValue(b, valStart, depth+1)
 				if !ok {
 					return false
 				}
 				kvs = append(kvs, jsonKVSpan{key: key, valStart: valStart, valEnd: valEnd})
-				i = skipJSONWS(b, valEnd)
+				i = skipFastJSONWS(b, valEnd)
 				if b[i] == '}' {
 					break
 				}
-				i = skipJSONWS(b, i+1) // past ','
+				i = skipFastJSONWS(b, i+1) // past ','
 			}
 		}
 		// Sort keys lexicographically.
@@ -672,7 +667,7 @@ func hashFastJSONValue(h *fnv64a, b []byte, pos, end, depth int, masked bool, ma
 	case '[':
 		var stackElems [16][2]int
 		elems := stackElems[:0]
-		i := skipJSONWS(b, pos+1)
+		i := skipFastJSONWS(b, pos+1)
 		if i < end && b[i] != ']' {
 			for {
 				elStart := i
@@ -681,11 +676,11 @@ func hashFastJSONValue(h *fnv64a, b []byte, pos, end, depth int, masked bool, ma
 					return false
 				}
 				elems = append(elems, [2]int{elStart, elEnd})
-				i = skipJSONWS(b, elEnd)
+				i = skipFastJSONWS(b, elEnd)
 				if b[i] == ']' {
 					break
 				}
-				i = skipJSONWS(b, i+1) // past ','
+				i = skipFastJSONWS(b, i+1) // past ','
 			}
 		}
 		h.tag('a', len(elems))

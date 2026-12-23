@@ -238,6 +238,8 @@ func verifyRecordedBodyType(m *models.Mock, r *models.HTTPReq, c *cachedBodyType
 	if want := pkg.GuessContentType(unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))); c.typ != want {
 		panic(fmt.Sprintf("exact view verify: cached bodyType of %s: cached %q, fresh %q", m.Name, c.typ, want))
 	}
+}
+
 // fastURLPathOnly returns the exact path models.ParseRequestURL(raw) would
 // return with RawQuery == "" for common ASCII path-only or http(s):// URLs
 // without percent-encoding, query strings, fragments, userinfo, or IPv6
