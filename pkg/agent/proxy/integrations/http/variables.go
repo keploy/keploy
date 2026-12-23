@@ -1035,6 +1035,23 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 			hit.local[d.name] = variables.Binding{Name: d.name, Value: d.recorded, Recorded: d.recorded, Mock: m.Name}
 			continue
 		}
+		if allSigV4AuthVar(d, places) {
+			if p := holdsAt(m.Name, d, places, d.recorded, m.Name, places[0].raw, "", liveAt, timeForm); p != nil {
+				return nil, p
+			}
+			if len(d.answer) > 0 {
+				src := places[0]
+				if d.bind != nil {
+					src = *d.bind
+				}
+				v := liveAt[src.key()]
+				if v.empty() {
+					return nil, emptyBind(m.Name, d, v)
+				}
+				hit.local[d.name] = variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: src.raw}
+			}
+			continue
+		}
 		if d.bind == nil {
 			place, sent := "", ""
 			if len(d.use) > 0 {
@@ -1226,6 +1243,11 @@ func holdsAt(mock string, d varDecl, places []varPlace, want, boundMock, boundPl
 		if variables.SameValue(want, l.value, l.number()) {
 			continue
 		}
+		if isSigV4AuthVar(d, vp) {
+			if diffs, ok := sigV4AuthorizationDiffs(d.recorded, l.value); ok && len(diffs) == 0 {
+				continue
+			}
+		}
 		if heldByForm(d, vp, l, clockForm, timeForm) {
 			continue
 		}
@@ -1274,6 +1296,35 @@ func heldByForm(d varDecl, vp varPlace, l held, clockForm string, timeForm bool)
 	}
 	recLeaf := learn.Leaf{Path: vp.raw, Type: t, Value: d.recorded}
 	return learn.HoldsBoundClockForm(clockForm, vp.raw, recLeaf, leaf, timeForm)
+}
+
+// isSigV4AuthVar reports whether d declares a whole-header variable at
+// header.Authorization whose recorded value is an AWS SigV4 header (never a
+// test-given value). Recordings made before SigV4 grammar handling in the
+// learn step could bind header.Authorization across repeated AWS/S3 calls
+// that fell in the same second; at replay time a 1-second boundary crossing
+// produces a fresh HMAC signature even though the structural SigV4 parts hold.
+func isSigV4AuthVar(d varDecl, vp varPlace) bool {
+	if models.IsGivenVariable(d.name) || !vp.whole() {
+		return false
+	}
+	if vp.place.Part != variables.PartHeader || !strings.EqualFold(vp.place.Name, "authorization") {
+		return false
+	}
+	_, ok := parseSigV4Authorization(d.recorded)
+	return ok
+}
+
+func allSigV4AuthVar(d varDecl, places []varPlace) bool {
+	if len(places) == 0 {
+		return false
+	}
+	for _, vp := range places {
+		if !isSigV4AuthVar(d, vp) {
+			return false
+		}
+	}
+	return true
 }
 
 func emptyBind(mock string, d varDecl, v held) *varProblem {
