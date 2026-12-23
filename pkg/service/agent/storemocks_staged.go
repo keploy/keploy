@@ -317,7 +317,7 @@ func (a *Agent) BeginStoreMocks(_ context.Context, req models.StoreMocksBeginReq
 	if unfilteredDisk == nil {
 		storage.unfiltered = make([]*models.Mock, 0, presizeCap(req.UnfilteredCount))
 	}
-	proven := provenswitch.On()
+	proven := provenswitch.ExactMatching()
 	if proven {
 		storage.dests = recordedDests{}
 	}

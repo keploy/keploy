@@ -966,7 +966,7 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
 	var declared map[string]bool
-	if user.timeForm && m != nil && user.sources != nil && provenswitch.On() {
+	if user.timeForm && m != nil && user.sources != nil && provenswitch.ExactMatching() {
 		declared = learn.WholeDeclaredClockFields(user.sources(m.Name))
 	}
 	return holdVariables(m, decls, liveAt, table, user.timeForm, declared, refuse)

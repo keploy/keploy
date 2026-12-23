@@ -2586,7 +2586,7 @@ func hostPortFromAuthority(authority, scheme string) (string, int) {
 // goroutine since MockManager owns a per-instance ticker that only
 // stops on Close().
 func (p *Proxy) setMockManager(m *MockManager) {
-	if provenswitch.On() && m != nil {
+	if provenswitch.ExactMatching() && m != nil {
 		// Every mock served in a test is an earlier place of its recording
 		// for the learn step (package matcher/learn), and each test's view
 		// carries the tracker's open test as it is installed.
@@ -2603,7 +2603,7 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Where no test's view is in force m says it cannot tell, and a
 		// call's span then carries its test's begin as LiveSpan's does.
 		p.learnTracker.SetServeOwnerOf(m.ServeOwnerOf)
-	} else if provenswitch.On() {
+	} else if provenswitch.ExactMatching() {
 		// No manager serves: the tracker keeps no hold on the one it drops.
 		p.learnTracker.SetServeOwnerOf(nil)
 	} else if m != nil {
@@ -3652,7 +3652,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	if tracked != nil {
 		parserCtx = integrations.WithRequestHolder(parserCtx, tracked)
 	}
-	if proven {
+	if provenswitch.ExactMatching() {
 		parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
 		parserCtx = learn.WithTracker(parserCtx, p.learnTracker)
 		// The zone of the process that made the connection, by its origin
@@ -5403,7 +5403,7 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// its first test's read hands it over as the set's (beforeSetMiss).
 	p.missCutPending.Store(true)
 	p.hasTestCaptureReader.Store(false)
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		// A new test set: what the previous set served is no earlier place
 		// of this one's, whose mocks reuse its names (package matcher/learn).
 		// A fresh agent holds no manager yet, so its first set begins on the
@@ -5435,7 +5435,7 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Whether this session's client reads its sets' ends, on the run's
 	// manager alone: no set's end read asks a test worker's (AtSetEnd).
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		// A new test set, as for the learn step above: its variables begin
 		// with none bound, the previous set's run's neither (its mocks
 		// reuse the names), and what its start-up binds before its first
@@ -6062,7 +6062,7 @@ func (p *Proxy) giveExactOn(m *MockManager, test string, b models.VariableBindin
 	if err := m.GiveExactTest(test, b); err != nil {
 		return err
 	}
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnTracker.GiveValue(learn.TestGiven(b.Mock, b.Name, b.Recorded, b.Value))
 	}
 	return nil
@@ -6206,7 +6206,7 @@ func (p *Proxy) learnBoundary(step func(*learn.Tracker)) {
 // (learn.Tracker.GiveRequest), so a call the request releases reads its
 // window with it.
 func (p *Proxy) TakeTestRequest(req *models.TestRequest) {
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnTracker.GiveRequest(req)
 	}
 }
@@ -6246,7 +6246,7 @@ var _ agent.ClientTestsReader = (*Proxy)(nil)
 // learn.Tracker.SetCases), and the test's variables bound at them
 // (caseBinds), under the proven switch.
 func (p *Proxy) TakeClientCases(test string, cases []models.ClientCase) {
-	if !provenswitch.On() {
+	if !provenswitch.ExactMatching() {
 		return
 	}
 	cs := make([]learn.ClientCase, 0, len(cases))
@@ -6264,7 +6264,7 @@ var _ agent.ClientCasesTaker = (*Proxy)(nil)
 // or a variable of the test is bound at one not yet paired (caseBinds), under
 // the proven switch.
 func (p *Proxy) WantsIncoming() bool {
-	return provenswitch.On() && (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
+	return provenswitch.ExactMatching() && (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
 }
 
 // TakeIncoming gives the learn step a request of the running client test
@@ -6275,7 +6275,7 @@ func (p *Proxy) WantsIncoming() bool {
 // unread says why keploy could not read it, "" where it could, and words
 // are the words of what it could not read (learn.Tracker.IncomingWords).
 func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.RequestWords, at time.Time) {
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnTracker.IncomingWords(req, unread, words, at)
 		p.bindCase(req, unread, at)
 	}
@@ -6294,7 +6294,7 @@ func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.Re
 // it; words says whether the learn step took it, which alone reads a
 // body's words.
 func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *learn.RequestWords) (done func(*models.HTTPReq, string, *learn.RequestWords), words bool) {
-	if !provenswitch.On() {
+	if !provenswitch.ExactMatching() {
 		return nil, false
 	}
 	learned, bind := p.learnTracker.IncomingComing(req, at, passed), p.pairCase(req, learn.ComingUnread)
@@ -6322,7 +6322,7 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 // in its recording (agent.RecordedBeginTaker; learn.Tracker.RecordedBegin),
 // under the proven switch.
 func (p *Proxy) TakeRecordedBegin(at time.Time) {
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnTracker.RecordedBegin(at)
 	}
 }
@@ -6550,7 +6550,7 @@ func (p *Proxy) warmLearnSet() (<-chan learn.SetUse, error) {
 	if m == nil {
 		return nil, errNoMockManager
 	}
-	if !provenswitch.On() || !m.learns() {
+	if !provenswitch.ExactMatching() || !m.learns() {
 		return nil, nil
 	}
 	return p.learnTracker.WarmSet(func(visit func(*models.Mock) bool) error {
@@ -7460,7 +7460,7 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 				zap.String("reason", reason))
 		}
 	}
-	if provenswitch.On() && w == &p.missWindow {
+	if provenswitch.ExactMatching() && w == &p.missWindow {
 		// The learn step's earlier places are the running test's.
 		p.learnBoundary(func(t *learn.Tracker) {
 			if awaits {
@@ -7522,17 +7522,17 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
-			case provenswitch.On() && madeOutsideEveryTest(err):
+			case provenswitch.ExactMatching() && madeOutsideEveryTest(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = betweenTestsMiss{err}
-			case provenswitch.On() && madeInATestView(err):
+			case provenswitch.ExactMatching() && madeInATestView(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = lateInTestMiss{err}
-			case !provenswitch.On() && closedAfter != "":
+			case !provenswitch.ExactMatching() && closedAfter != "":
 				if isCarryOver {
 					err = carryOver.error
 				} else if madeInATestView(err) {
@@ -7654,7 +7654,7 @@ func (p *Proxy) WithdrawTestErrorCapture() { p.withdrawCaptureOn(&p.missWindow) 
 // withdrawCaptureOn is WithdrawTestErrorCapture on the misses window w
 // (openCaptureOn).
 func (p *Proxy) withdrawCaptureOn(w *missWindow) {
-	if provenswitch.On() && w == &p.missWindow {
+	if provenswitch.ExactMatching() && w == &p.missWindow {
 		p.learnBoundary(func(t *learn.Tracker) { t.End() })
 	}
 	p.captureMu.Lock()
@@ -7666,7 +7666,7 @@ func (p *Proxy) withdrawCaptureOn(w *missWindow) {
 
 // EndTestErrorCapture stops collecting errors and returns all accumulated errors.
 func (p *Proxy) EndTestErrorCapture() []error {
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		p.learnBoundary(func(t *learn.Tracker) { t.End() })
 	}
 	acc := p.activeTestErrors.Swap(nil)
@@ -7809,7 +7809,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 			rawErrs = append(rawErrs, acc.drain()...)
 		}
 		p.testWindows.Add(1)
-		if provenswitch.On() && w == &p.missWindow {
+		if provenswitch.ExactMatching() && w == &p.missWindow {
 			// The test is over: no test is open until the next one begins.
 			p.learnBoundary(func(t *learn.Tracker) { t.End() })
 		}
@@ -7994,7 +7994,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		// decided it only after that test's end was read. It is the set's
 		// too, never the reading test's. An earlier set's test's call
 		// (earlierSetMiss) is no call of this set's.
-		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.On() || p.nonExactWindowClosing.Load())
+		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.ExactMatching() || p.nonExactWindowClosing.Load())
 		for i := first; i < len(errs); i++ {
 			if isLate || (madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) {
 				errs[i].Late = true
@@ -8426,7 +8426,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
-		} else if !provenswitch.On() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
+		} else if !provenswitch.ExactMatching() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
 			toSend = carryOverMiss{proxyErr}
 		}
 	}

@@ -678,7 +678,7 @@ func (ys *MockYaml) PersistLearned(ctx context.Context, testSetID string, mockSt
 // are compared. Without the switch what it adds decides, as before (noise
 // only merges, and only a new place changes it).
 func mergedOnto(mock *models.Mock, st models.MockState, binds models.MockVariables) ([]string, bool) {
-	if !provenswitch.On() {
+	if !provenswitch.ExactMatching() {
 		a := mergeLearned(mock, st, binds)
 		return a, len(a) > 0
 	}

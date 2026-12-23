@@ -174,7 +174,7 @@ func (m *MockManager) rearmAppStart(learnNewSet func() error, set uint64) error 
 	if err != nil {
 		return err
 	}
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		if learnNewSet != nil {
 			if err := learnNewSet(); err != nil {
 				return err

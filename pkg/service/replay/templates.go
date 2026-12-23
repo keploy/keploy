@@ -748,7 +748,7 @@ func refusedUnsent(res models.TestResult) bool {
 // declared to use one is then asserted to send this run's value. None for a
 // set without templates, a test case that is not HTTP, or with the switch off.
 func requestVariables(run *templates.Run, tc *models.TestCase) []models.VariableBinding {
-	if !provenswitch.On() || run == nil || run.Empty() || tc == nil || tc.Kind != models.HTTP {
+	if !provenswitch.ExactMatching() || run == nil || run.Empty() || tc == nil || tc.Kind != models.HTTP {
 		return nil
 	}
 	var out []models.VariableBinding
@@ -814,7 +814,7 @@ func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.Te
 			}
 		}
 	}
-	if provenswitch.On() && !r.learning() && tc != nil {
+	if provenswitch.ExactMatching() && !r.learning() && tc != nil {
 		if prov, ok := r.hookImpl.(OpeningVariablesProvider); ok {
 			o.vars = mergeOpeningVariables(r.logger, testSetID, tc.Name, o.vars, prov.OpeningVariables(testSetID, tc.Name))
 		}
@@ -1070,7 +1070,7 @@ type variableReader interface {
 // test case that captured nothing only loses its report rows, said once per
 // set (warned).
 func (r *Replayer) testVariables(ctx context.Context, run *templates.Run, tc *models.TestCase, caps []templates.Capture, openingVars []models.VariableBinding, warned *bool) (bound []models.VariableBinding, fails []models.TemplateFailure, unjudged string) {
-	if !provenswitch.On() || !r.instrument || tc == nil || tc.Kind != models.HTTP {
+	if !provenswitch.ExactMatching() || !r.instrument || tc == nil || tc.Kind != models.HTTP {
 		return nil, nil, ""
 	}
 	err := errors.New("this keploy cannot read the variables its agent bound")

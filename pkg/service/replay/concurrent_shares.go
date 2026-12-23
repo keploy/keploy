@@ -651,7 +651,7 @@ func (s *settlement) move(name, test, marker string) {
 // settled for the set's end hook (SetSharesHook). A no-op with the switch
 // off, and for a plan that does not share.
 func (p *exactPlan) settleShares(keys *models.LogKeySession, results []models.TestResult, consumers map[string][]string, complete bool, lookup map[string]mockDisplayInfo) []string {
-	if !provenswitch.On() || p == nil || p.share == nil || !p.share.sharing {
+	if !provenswitch.ExactMatching() || p == nil || p.share == nil || !p.share.sharing {
 		return nil
 	}
 	sp := p.share
@@ -1105,7 +1105,7 @@ func (p *exactPlan) consumerOf() map[string]string {
 // settleShares charged as matched by no call of the tests it shared them
 // between say so already, and are left as they are.
 func (p *exactPlan) annotateConcurrent(keys *models.LogKeySession, results []models.TestResult, lookup map[string]mockDisplayInfo) []string {
-	if !provenswitch.On() || p == nil || p.share == nil {
+	if !provenswitch.ExactMatching() || p == nil || p.share == nil {
 		return nil
 	}
 	sp := p.share

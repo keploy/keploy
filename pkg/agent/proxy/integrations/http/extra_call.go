@@ -201,7 +201,7 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 // that is what each reports. The caller leaves an extra call's diagnosis as
 // the match found it.
 func (h *HTTP) answeredDiag(ctx context.Context, input *req, mockDb integrations.MockMemDb, diag *matchDiag, headerNoise, bodyNoise map[string][]string, urlNoise []string) *matchDiag {
-	if !provenswitch.On() || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
+	if !provenswitch.ExactMatching() || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
 		return diag
 	}
 	consumed, _ := integrations.ConsumedInCallView(mockDb)

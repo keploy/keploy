@@ -1977,7 +1977,7 @@ func (m *MockManager) SetMocksWithWindow(filtered, unfiltered []*models.Mock, st
 // outside the variables' lock (OpenTestWithWindow), which a staging takes
 // after it.
 func (m *MockManager) keepRunOnlyForAnExactStartUp(start time.Time) {
-	if !provenswitch.On() || !start.Equal(models.BaseTime) {
+	if !provenswitch.ExactMatching() || !start.Equal(models.BaseTime) {
 		return
 	}
 	if m.exactView() == nil {
@@ -4044,7 +4044,7 @@ func inRecordedWindow(mk *models.Mock, start, end, gapFrom time.Time, hasGap boo
 	if req.IsZero() || res.IsZero() {
 		return true
 	}
-	if res.Before(req) && !provenswitch.On() {
+	if res.Before(req) && !provenswitch.ExactMatching() {
 		return false
 	}
 	if place := models.PlaceOf(mk); !place.Before(start) && !place.After(end) {
@@ -6082,7 +6082,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock) b
 	// Update legacy/global tree first (it keeps its window index right; see
 	// TreeDb.update)
 	updatedGlobal, replaced, replacedKey := globalTree.updateReplacingWithKey(old.TestModeInfo, new.TestModeInfo, new, *old)
-	if updatedGlobal && replaced != nil && provenswitch.On() && m.exactView() != nil {
+	if updatedGlobal && replaced != nil && provenswitch.ExactMatching() && m.exactView() != nil {
 		// What the staging put in the trees, before this staging's first
 		// filing of a copy of it: the base its retry cycles are served
 		// (keptOverlay.onto).
@@ -7002,7 +7002,7 @@ func (m *MockManager) BackgroundRecordingsIn(call integrations.CallRound, kind m
 		return in.of(kind)
 	}
 	in = in.at(call.Epoch())
-	if call.InTest() && provenswitch.On() && in != nil && len(in.startup) > 0 {
+	if call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0 {
 		return in.ofLeavingOut(kind, in.startup)
 	}
 	return in.of(kind)
@@ -7373,7 +7373,7 @@ func (m *MockManager) markMockAsUsed(mock models.Mock, g *roundGuard) bool {
 	// What the tier reads of the staging (learnedAfterEndPrepared), prepared
 	// before the door: that takes swapMu, which nothing holding the round
 	// lock takes, and the tier may run holding it.
-	if provenswitch.On() && m.exact.learnEnded.Load() {
+	if provenswitch.ExactMatching() && m.exact.learnEnded.Load() {
 		m.prepareOutside()
 	}
 	return m.consumeValueAt(mock, false, g, true, m.markUsedTier)
@@ -8435,7 +8435,7 @@ func reqBodyNoiseOf(spec models.MockSpec) map[string][]string {
 // carries: the tree's copy's, as before the proven switch, and under it the
 // caller's (the copy the learn step attached what it learned to).
 func learnedNoiseOf(tree, caller models.MockSpec) map[string][]string {
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		return caller.ReqBodyNoise
 	}
 	return tree.ReqBodyNoise
@@ -8446,7 +8446,7 @@ func learnedNoiseOf(tree, caller models.MockSpec) map[string][]string {
 // learn step learned on it (MockSpec.Learned), which record's full round
 // writes onto the recording. Without the switch nothing, as before it.
 func variablesOf(spec models.MockSpec) models.MockVariables {
-	if !provenswitch.On() {
+	if !provenswitch.ExactMatching() {
 		return nil
 	}
 	out := spec.Variables.Clone()
@@ -8464,7 +8464,7 @@ func variablesOf(spec models.MockSpec) models.MockVariables {
 // under the proven switch its own, which record's full round writes onto the
 // recording. Without the switch nothing, as before it.
 func clocksOf(spec models.MockSpec) map[string]models.ClockOffset {
-	if !provenswitch.On() {
+	if !provenswitch.ExactMatching() {
 		return nil
 	}
 	return maps.Clone(spec.Clocks)
@@ -8475,7 +8475,7 @@ func clocksOf(spec models.MockSpec) map[string]models.ClockOffset {
 // (MockSpec.LearnedBinds): under the proven switch only.
 func bindsOf(spec models.MockSpec) map[string]models.MockVariables {
 	binds := spec.LearnedBinds()
-	if !provenswitch.On() || len(binds) == 0 {
+	if !provenswitch.ExactMatching() || len(binds) == 0 {
 		return nil
 	}
 	out := make(map[string]models.MockVariables, len(binds))
@@ -8615,7 +8615,7 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 	}
 	// Variables/clocks/binds stay proven-switch-gated: that is where record's
 	// full-round learning accumulates them across a reusable recording's pairings.
-	if provenswitch.On() && havePrev {
+	if provenswitch.ExactMatching() && havePrev {
 		mock.Variables = models.MergeVariables(prev.Variables, mock.Variables)
 		mock.Clocks = models.MergeClocks(prev.Clocks, mock.Clocks)
 		mock.Binds = models.MergeBinds(prev.Binds, mock.Binds)

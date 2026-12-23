@@ -260,7 +260,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// as it comes: a use of its connection's container in the scope
 			// open now (containerkey), which every match of it then reads.
 			reqCtx := ctx
-			if provenswitch.On() {
+			if provenswitch.ExactMatching() {
 				reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
 			}
 
@@ -536,7 +536,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				how servedAs
 			)
 			switch {
-			case provenswitch.On() && opts.Learn && !integrations.LearnEnded(mockDb):
+			case provenswitch.ExactMatching() && opts.Learn && !integrations.LearnEnded(mockDb):
 				// Record's full round: the learn step decides every request
 				// (design v14 §7.2), and its first pass is the request's
 				// first read of the round. Once the set's learn step ended
@@ -614,7 +614,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// Under the switch a replay first honours what the learn step
 				// learned onto the recording; anything else goes on to the
 				// matcher as before.
-				proven := provenswitch.On()
+				proven := provenswitch.ExactMatching()
 				if proven {
 					// The request's first read of the round, before any
 					// matcher reads the store: its staging and view, kept
@@ -757,7 +757,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// normal matched path (answerFault -> serveFault -> hold).
 				if !ok && (lmiss == nil || !lmiss.moved) && h.hasOpenAtStopHTTPMocks(db) {
 					detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
-					if provenswitch.On() {
+					if provenswitch.ExactMatching() {
 						detect, correlate = false, true
 					}
 					openCtx := context.WithValue(reqCtx, openAtStopOnlyKey{}, true)
@@ -829,7 +829,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// begin or end replaced it, so the miss names no recording of
 				// another test's view, or the pool's, as its closest.
 				db = integrations.DiagnoseInCallView(db)
-				if !ambiguousRedacted && lmiss == nil && provenswitch.On() && bytes.IndexByte(input.body, '[') >= 0 {
+				if !ambiguousRedacted && lmiss == nil && provenswitch.ExactMatching() && bytes.IndexByte(input.body, '[') >= 0 {
 					// A call that came with an array in another order is
 					// unstable_order in every round, not only the full one.
 					// input.body is already decompressed per Content-Encoding
@@ -898,7 +898,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// cannot place the test's own (nAt zero).
 				var elsewhere *models.Mock
 				staged := false
-				if !ambiguousRedacted && report != nil && provenswitch.On() && (n == 0 || !nAt.IsZero()) {
+				if !ambiguousRedacted && report != nil && provenswitch.ExactMatching() && (n == 0 || !nAt.IsZero()) {
 					elsewhere, staged = notOwnedRecordingBefore(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call, nAt)
 				} else if report != nil {
 					// A call no lookup is asked for (its view moved, or
@@ -936,7 +936,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// skipped that test, whose write the call's change then
 				// likely follows. The miss stays the test's own.
 				var earlierRec *models.Mock
-				if !ambiguousRedacted && elsewhere == nil && !staged && n == 0 && report != nil && provenswitch.On() {
+				if !ambiguousRedacted && elsewhere == nil && !staged && n == 0 && report != nil && provenswitch.ExactMatching() {
 					earlierRec = earlierRecording(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call)
 				}
 				// The call's view went after the call was decided: a
@@ -1299,7 +1299,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 		tls:     isHTTPExchangeTLS(dstCfg, clientConn, opts.TLS, request.URL),
 	}
 	reqCtx := ctx
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		reqCtx = withLiveDestination(ctx, liveDestination(ctx, input))
 	}
 
@@ -1311,13 +1311,13 @@ func (h *HTTP) tryServeExpectContinueRefused(
 	}
 
 	db := mockDb
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		call = integrations.MarkCallRound(mockDb)
 		db, _ = integrations.HoldToRound(mockDb, call)
 	}
 
 	detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		detect, correlate = false, true
 	}
 	refusedCtx := context.WithValue(reqCtx, expectContinueRefusedOnlyKey{}, true)
@@ -1756,7 +1756,7 @@ var requestNoiseBuilds atomic.Int64
 // (the matchers only read it). Building it on every request was about 15% of
 // a served call's CPU.
 func requestNoiseFor(logger *zap.Logger, opts models.OutgoingOptions) RequestNoise {
-	proven := provenswitch.On()
+	proven := provenswitch.ExactMatching()
 	policyGen := models.AbsentHeaderNamePolicyGeneration()
 	if m := lastRequestNoise.Load(); m != nil && m.proven == proven && m.policyGen == policyGen &&
 		m.disableAuto == opts.DisableAutoHeaderNoise && sameNoiseConfig(m.cfg, opts.NoiseConfig) {

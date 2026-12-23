@@ -1341,7 +1341,7 @@ func (a *Agent) BeginTestErrorCapture(ctx context.Context) error {
 	// proxy whose learn step reads the test case's request opens the window
 	// with the learn step's test awaiting it, in one step
 	// (coreAgent.TestRequestTaker).
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		if takerCtx, ok := a.Proxy.(interface{ BeginTestCaseCaptureCtx(context.Context) }); ok {
 			takerCtx.BeginTestCaseCaptureCtx(ctx)
 		} else if taker, ok := a.Proxy.(coreAgent.TestRequestTaker); ok {
@@ -1373,8 +1373,8 @@ func (a *Agent) BeginTestErrorCapture(ctx context.Context) error {
 func (a *Agent) ContinueTestErrorCapture(ctx context.Context) error {
 	takerCtx, takesCtx := a.Proxy.(interface{ ContinueTestCaseCaptureCtx(context.Context) })
 	taker, takes := a.Proxy.(coreAgent.TestRequestTaker)
-	takesCtx = takesCtx && provenswitch.On()
-	takes = takes && provenswitch.On()
+	takesCtx = takesCtx && provenswitch.ExactMatching()
+	takes = takes && provenswitch.ExactMatching()
 	cCtx, carriesCtx := a.Proxy.(interface{ ContinueTestErrorCaptureCtx(context.Context) })
 	c, carries := a.Proxy.(interface{ ContinueTestErrorCapture() })
 	if !takesCtx && !takes && !carriesCtx && !carries {
@@ -1520,7 +1520,7 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 	// test window and the filters pass them through.
 	copy(storage.filtered, filtered)
 	copy(storage.unfiltered, unfiltered)
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		// Which recorded container keys are ambiguous, and the destinations
 		// the recording names (read only by the proven paths), are read from
 		// the whole set, before any mock is refused or consumed.
@@ -1649,13 +1649,13 @@ func (a *Agent) wireAppClock() {
 	}
 	r, reads := ActiveHooks.(AppClockReader)
 	_, own := ActiveHooks.(*AgentHook)
-	realClock := !reads && own && provenswitch.On()
+	realClock := !reads && own && provenswitch.ExactMatching()
 	// With the switch off the learn step reads no clock, and is handed none
 	// below, as before. The background check alone reads a call's span
 	// then (coreAgent.BackgroundClockSetter): on the real clock where the
 	// hooks say no clock is moved (BackgroundClockReader), or are this
 	// build's own, which move none; hooks that say neither hand it none.
-	if bs, ok := a.Proxy.(coreAgent.BackgroundClockSetter); ok && !provenswitch.On() {
+	if bs, ok := a.Proxy.(coreAgent.BackgroundClockSetter); ok && !provenswitch.ExactMatching() {
 		var f func(time.Time) (time.Time, bool)
 		if br, tells := ActiveHooks.(BackgroundClockReader); tells {
 			f = br.BackgroundAppClock
@@ -1788,7 +1788,7 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	// is read from the whole set (containerkey.RecordedTally), and the
 	// destinations the recording names are noted (recordedDests), every mock
 	// counted as it is decoded, before any is refused or parked on disk.
-	proven := provenswitch.On()
+	proven := provenswitch.ExactMatching()
 	var tally containerkey.RecordedTally
 	if proven {
 		storage.dests = recordedDests{}
@@ -2842,7 +2842,7 @@ func (a *Agent) TestVariables() ([]models.VariableBinding, bool) {
 // UpdateMockParams applies filtering parameters and updates the agent's mock manager
 func (a *Agent) UpdateMockParams(ctx context.Context, params models.MockFilterParams) error {
 	// keploy test's exact serving, under the proven switch (exact_proven.go).
-	if params.Exact != nil && provenswitch.On() {
+	if params.Exact != nil && provenswitch.ExactMatching() {
 		return a.serveKeployTestExactly(ctx, params, nil)
 	}
 	return a.stageMocks(ctx, params, nil, nil)
@@ -2903,7 +2903,7 @@ type opening struct{ given []models.VariableBinding }
 // with (models.ClientTestsReadHeader).
 func (a *Agent) ReadsClientTests() bool {
 	c, ok := a.Proxy.(coreAgent.ClientTestsReader)
-	return ok && provenswitch.On() && c.ClientTests()
+	return ok && provenswitch.ExactMatching() && c.ClientTests()
 }
 
 // ReadsTestRequest reports whether OpenTestCase hands the learn step the
@@ -2912,7 +2912,7 @@ func (a *Agent) ReadsClientTests() bool {
 // (models.TestRequestReadHeader).
 func (a *Agent) ReadsTestRequest() bool {
 	_, ok := a.Proxy.(coreAgent.TestRequestTaker)
-	return ok && provenswitch.On()
+	return ok && provenswitch.ExactMatching()
 }
 
 // OpenTestCase applies a keploy test case's mock filter that opens a test
@@ -2927,7 +2927,7 @@ func (a *Agent) ReadsTestRequest() bool {
 // one only when it keeps no variables, and none were given
 // (opensWithoutVariables).
 func (a *Agent) OpenTestCase(ctx context.Context, params models.MockFilterParams) error {
-	if !provenswitch.On() || !params.BeginsTestVariables() {
+	if !provenswitch.ExactMatching() || !params.BeginsTestVariables() {
 		return errors.New("this mock filter opens no test case, and begins no test's variables")
 	}
 	// The test case's own request, for the learn step: the replay sends the

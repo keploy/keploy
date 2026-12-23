@@ -615,7 +615,7 @@ func (t *Tracker) BeginAwaitingAt(at time.Time) {
 func (t *Tracker) beginAt(at time.Time) func() {
 	say := t.closeUnread()
 	t.epoch++
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		t.keepRun(ranCalls(t.served, t.orderLocked()))
 	}
 	t.served = nil
@@ -1813,7 +1813,7 @@ func (t *Tracker) Served(n uint64, e Earlier) {
 		// the one its test's end saw. A later call's copy rule then cannot
 		// tell where F served it among other served sources, and refuses
 		// (servedOrder).
-		if n > t.setEpoch && provenswitch.On() {
+		if n > t.setEpoch && provenswitch.ExactMatching() {
 			t.keepRun(ranCalls([]Earlier{e}, Order{}))
 		}
 	case e.StartUp && e.Own:
