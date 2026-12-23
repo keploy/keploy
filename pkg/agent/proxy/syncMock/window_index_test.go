@@ -339,7 +339,10 @@ func (s *twinSide) closeOutput() {
 
 func newTwinSide(bound bool) *twinSide {
 	s := &twinSide{out: make(chan *models.Mock, 1<<16), maps: make(chan models.TestMockMapping, 1<<16), rows: map[string]string{}}
-	m := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
+	m := &SyncMockManager{
+		buffer:      make([]*models.Mock, 0, defaultMockBufferCapacity),
+		startupPool: &startupPressurePool{},
+	}
 	if bound {
 		m.SetOutputChannel(s.out)
 	}
