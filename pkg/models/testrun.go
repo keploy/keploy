@@ -115,6 +115,25 @@ type TestReport struct {
 	// AbsentHeaderNamesUnsupported is true when at least one /updatemockparams
 	// ack in this test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
 	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty" bson:"absentheadernamesunsupported,omitempty"`
+	// FewerIdenticalReads lists per-test redundant identical read-only calls
+	// that were recorded more times than replayed (1 <= actual < recorded)
+	// while an identical read-only mock (same Kind, Request, and Answer key)
+	// was consumed in the same test and the test response matched. These tests
+	// remain PASSED (no new verdict); each notice names the test case, call,
+	// counts, and unused mock(s) so it is visible in the report and console.
+	FewerIdenticalReads []FewerIdenticalReadNotice `json:"fewerIdenticalReads,omitempty" yaml:"fewer_identical_reads,omitempty" bson:"feweridenticalreads,omitempty"`
+}
+
+// FewerIdenticalReadNotice records one distinct read-only dependency call that
+// a passing test executed fewer times than recorded (1 <= actual < recorded)
+// with an identical read-only mock consumed in the same test.
+type FewerIdenticalReadNotice struct {
+	TestCase      string   `json:"testCase" yaml:"test_case" bson:"testcase,omitempty"`
+	Protocol      string   `json:"protocol" yaml:"protocol" bson:"protocol,omitempty"`
+	Call          string   `json:"call" yaml:"call" bson:"call,omitempty"`
+	RecordedCount int      `json:"recordedCount" yaml:"recorded_count" bson:"recordedcount,omitempty"`
+	ActualCount   int      `json:"actualCount" yaml:"actual_count" bson:"actualcount,omitempty"`
+	UnusedMocks   []string `json:"unusedMocks,omitempty" yaml:"unused_mocks,omitempty" bson:"unusedmocks,omitempty"`
 }
 
 // Three-state values for TestReport.DroppedJavaAgentsState.

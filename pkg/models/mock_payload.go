@@ -235,7 +235,10 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 	d.replaces = m.Spec.Authored.replaces()
 	d.httpPassThrough = extractHTTPPassThrough(m)
 	d.consumerLoop = consumerLoopHooks.lookup(m)
-	d.readOnlyCallSig, d.readOnlyData = ReadOnlyCallSignature(m)
+	d.readOnlyData = IsReadOnlyDataMock(m)
+	if d.readOnlyData {
+		d.readOnlyCallSig, _ = ReadOnlyCallSignature(m)
+	}
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
 		// make a mock one later (curation's ReclassAsBackgroundConfig turns a

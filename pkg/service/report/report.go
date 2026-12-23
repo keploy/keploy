@@ -567,6 +567,11 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 			return fmt.Errorf("failed to print absent propagated header summary in printSummary: %w", err)
 		}
 	}
+	if fewerBlock := fewerIdenticalReadsBlock(names, reports); fewerBlock != "" {
+		if _, err := r.out.WriteString(fewerBlock); err != nil {
+			return fmt.Errorf("failed to print fewer identical reads summary in printSummary: %w", err)
+		}
+	}
 
 	fmt.Fprintln(r.out, "<=========================================>")
 	err := r.out.Flush()
@@ -659,6 +664,37 @@ func formatExcusedAbsentHeader(h models.ExcusedAbsentHeaderSummary) string {
 	default:
 		return fmt.Sprintf("%s (%d call(s))", h.Name, h.Calls)
 	}
+}
+
+// fewerIdenticalReadsBlock renders per-test notices for passing tests that made
+// fewer identical read-only dependency calls than recorded (1 <= actual < recorded).
+// Returns "" when none exist so legacy report summaries stay byte-identical.
+func fewerIdenticalReadsBlock(names []string, reports map[string]*models.TestReport) string {
+	var b strings.Builder
+	for _, name := range names {
+		rep := reports[name]
+		if rep == nil || len(rep.FewerIdenticalReads) == 0 {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("\nFEWER IDENTICAL READS (PASSED):\n")
+		}
+		fmt.Fprintf(&b, "\t%s:\n", name)
+		for _, n := range rep.FewerIdenticalReads {
+			call := strings.TrimSpace(n.Call)
+			if n.Protocol != "" && !strings.HasPrefix(strings.ToUpper(call), strings.ToUpper(n.Protocol)+" ") {
+				call = n.Protocol + " " + call
+			}
+			if len(n.UnusedMocks) > 0 {
+				fmt.Fprintf(&b, "\t  - %s: %d/%d identical read-only call(s) to %s (unused: %s)\n",
+					n.TestCase, n.ActualCount, n.RecordedCount, call, strings.Join(n.UnusedMocks, ", "))
+			} else {
+				fmt.Fprintf(&b, "\t  - %s: %d/%d identical read-only call(s) to %s\n",
+					n.TestCase, n.ActualCount, n.RecordedCount, call)
+			}
+		}
+	}
+	return b.String()
 }
 
 // skippedTests are the IGNORED tests of the reports that carry a skip reason,
