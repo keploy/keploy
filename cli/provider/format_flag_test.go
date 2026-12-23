@@ -34,7 +34,7 @@ func TestReportFormatFlag_Validation(t *testing.T) {
 		name string
 		args []string
 		// cfgFormat is what PreProcessFlags resolved from keploy.yml /
-		// KEPLOY_REPORT_FORMAT before ValidateFlags runs.
+		// REPORT_FORMAT before ValidateFlags runs.
 		cfgFormat  string
 		wantFormat string
 		wantErr    []string
