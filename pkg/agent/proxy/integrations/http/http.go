@@ -291,6 +291,10 @@ func (h *HTTP) MockOutgoing(ctx context.Context, src net.Conn, dstCfg *models.Co
 			h.Logger.Debug("mock miss — 502 already sent to client", zap.Error(err))
 			return err
 		}
+		if errors.Is(err, util.ErrHTTPHeaderTooLarge) {
+			h.Logger.Debug("oversized HTTP request header — 431 already sent to client", zap.Error(err))
+			return err
+		}
 		utils.LogError(h.Logger, err, "failed to decode the http message from the yaml")
 		return err
 	}

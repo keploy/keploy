@@ -324,6 +324,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				exchName = earlyExchName
 			}
 			sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: request read failed: "+err.Error())
+			if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
+				logger.Warn("V2 HTTP record: request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", zap.Error(err))
+				return fmt.Errorf("%w: %w", supervisor.ErrReported, err)
+			}
 			utils.LogError(logger, err, "V2 HTTP record: failed to read full request")
 			return err
 		}
@@ -369,6 +373,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				}
 				ecErr = utils.WithholdInput(ecErr)
 				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+ecErr.Error())
+				if errors.Is(ecErr, pUtil.ErrHTTPHeaderTooLarge) {
+					logger.Warn("V2 HTTP record: response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during 100-continue handshake; stopping parser (live traffic forwarded unchanged)", zap.Error(ecErr))
+					return fmt.Errorf("%w: %w", supervisor.ErrReported, ecErr)
+				}
 				utils.LogError(logger, ecErr, "V2 HTTP record: failed to read response during 100-continue handshake")
 				return ecErr
 			}
@@ -396,6 +404,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// does): withheld wherever it goes.
 				err = utils.WithholdInput(err)
 				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: request read failed: "+err.Error())
+				if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
+					logger.Warn("V2 HTTP record: request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", zap.Error(err))
+					return fmt.Errorf("%w: %w", supervisor.ErrReported, err)
+				}
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full request")
 				return err
 			}
@@ -1012,6 +1024,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				}
 				err = utils.WithholdInput(err)
 				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+err.Error())
+				if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
+					logger.Warn("V2 HTTP record: late response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES after open-at-stop; stopping parser (live traffic forwarded unchanged)", zap.Error(err))
+					return fmt.Errorf("%w: %w", supervisor.ErrReported, err)
+				}
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full response")
 				return err
 			}
@@ -1124,6 +1140,10 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				// does): withheld wherever it goes.
 				err = utils.WithholdInput(err)
 				sess.ReportStoppedOnNamed(models.HTTP, reqTs, exchName, "http decode error: response read failed: "+err.Error())
+				if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
+					logger.Warn("V2 HTTP record: response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; stopping parser (live traffic forwarded unchanged)", zap.Error(err))
+					return fmt.Errorf("%w: %w", supervisor.ErrReported, err)
+				}
 				utils.LogError(logger, err, "V2 HTTP record: failed to read full response")
 				return err
 			}
@@ -2129,8 +2149,12 @@ func nextRequestV2(sess *supervisor.Session, gap *http1GapState) (fakeconn.Chunk
 // client transmitted body bytes in the same write without waiting for 100
 // Continue).
 func (h *HTTP) readRequestHeadV2Gap(stream *fakeconn.FakeConn, finalReq *[]byte, gap *http1GapState) (trailingInChunk bool, err error) {
+	maxHdr := pUtil.MaxHTTPHeaderBytes()
+	scan := newRequestHeadScanner()
 	for {
-		if _, bodyStart, _, ok := messageHead(*finalReq, false); ok {
+		if _, bodyStart, _, ok, serr := scan.advance(*finalReq, maxHdr); serr != nil {
+			return false, serr
+		} else if ok {
 			*finalReq = (*finalReq)[:bodyStart]
 			dropEmptyLinesBeforeRequest(finalReq)
 			return false, nil
@@ -2146,7 +2170,11 @@ func (h *HTTP) readRequestHeadV2Gap(stream *fakeconn.FakeConn, finalReq *[]byte,
 		}
 		from := len(*finalReq)
 		*finalReq = append(*finalReq, c.Bytes...)
-		_, bodyStart, _, ok := messageHead(*finalReq, false)
+		_, bodyStart, _, ok, serr := scan.advance(*finalReq, maxHdr)
+		if serr != nil {
+			_, _ = stream.ReadChunk()
+			return false, serr
+		}
 		if ok {
 			trailingInChunk = len(*finalReq) > bodyStart
 			*finalReq = (*finalReq)[:bodyStart]
@@ -2255,6 +2283,8 @@ func peekEitherStream(sess *supervisor.Session, stopCh <-chan struct{}) (dChunk 
 //     (answer-before-body), bodyOmitted=true.
 func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-chan struct{}, gap *http1GapState) (expectContinueOutcome, error) {
 	dest := sess.DestStream
+	maxHdr := pUtil.MaxHTTPHeaderBytes()
+	totalHdrBytes := 0
 	for {
 		var headBuf []byte
 		var first fakeconn.Chunk
@@ -2262,6 +2292,7 @@ func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-
 		var writes []respWrite
 		var lastRead time.Time
 		var lastWritten time.Time
+		scan := newSingleSectionHeadScanner()
 		for {
 			c, err := dest.PeekOrStop(stopCh)
 			if err != nil {
@@ -2290,8 +2321,17 @@ func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-
 			}
 			from := len(headBuf)
 			headBuf = append(headBuf, c.Bytes...)
-			end := headerSectionEnd(headBuf)
-			if end >= 0 {
+			remaining := maxHdr - totalHdrBytes
+			if remaining <= 0 {
+				_, _ = dest.ReadChunk()
+				return expectContinueOutcome{}, fmt.Errorf("%w (%d bytes; set KEPLOY_HTTP_MAX_HEADER_BYTES to raise)", pUtil.ErrHTTPHeaderTooLarge, maxHdr)
+			}
+			_, end, _, ok, serr := scan.advance(headBuf, remaining)
+			if serr != nil {
+				_, _ = dest.ReadChunk()
+				return expectContinueOutcome{}, fmt.Errorf("%w (%d bytes; set KEPLOY_HTTP_MAX_HEADER_BYTES to raise)", pUtil.ErrHTTPHeaderTooLarge, maxHdr)
+			}
+			if ok {
 				headBuf = headBuf[:end]
 			}
 			if len(headBuf)-from < len(c.Bytes) {
@@ -2306,7 +2346,8 @@ func inspectDestContinueV2(sess *supervisor.Session, reqMethod string, stopCh <-
 				lastWritten = c.WrittenAt
 			}
 			noteWrite(&writes, len(headBuf), c.WrittenAt)
-			if end >= 0 {
+			if ok {
+				totalHdrBytes += len(headBuf)
 				break
 			}
 		}
@@ -2561,7 +2602,7 @@ func readMessageV2OrStopWithOpenTracker(stream *fakeconn.FakeConn, msg *[]byte, 
 		if lastRead != nil {
 			initRead = *lastRead
 		}
-		openTrack.onInitialBuffer(*msg, initRead)
+		openTrack.onInitialBuffer(frame, *msg, initRead)
 	}
 	for !done && err == nil {
 		// The chunk is looked at before it is taken: only the end of the
@@ -2602,7 +2643,7 @@ func readMessageV2OrStopWithOpenTracker(stream *fakeconn.FakeConn, msg *[]byte, 
 			noteWrite(writes, len(*msg), c.WrittenAt)
 		}
 		if openTrack != nil && !done && err == nil {
-			openTrack.onInMemoryProgress(*msg, from, c.ReadAt)
+			openTrack.onInMemoryProgress(frame, *msg, from, c.ReadAt)
 		}
 	}
 	return lastWr, err
@@ -2616,9 +2657,61 @@ func readMessageV2OrStopWithOpenTracker(stream *fakeconn.FakeConn, msg *[]byte, 
 // Content-Length, chunked framing (chunkedBody), or, for a response with
 // neither, the stream's end.
 type messageFrame struct {
-	response  bool
-	reqMethod string      // a response's request's method
-	body      chunkedBody // frames a chunked body as it arrives
+	response      bool
+	reqMethod     string      // a response's request's method
+	body          chunkedBody // frames a chunked body as it arrives
+	headInit      bool
+	maxHdr        int
+	headScan      headScanner
+	headDone      bool
+	headErr       error
+	headStart     int
+	bodyStart     int
+	status        int
+	contentLength int
+	chunked       bool
+}
+
+// ensureHead incrementally scans and parses msg's governing header section
+// once, caching both the parsed framing fields and any terminal error so
+// callers such as large-response spill detection and end share one O(N)
+// header scan and enforce KEPLOY_HTTP_MAX_HEADER_BYTES uniformly.
+func (f *messageFrame) ensureHead(msg []byte) (head []byte, bodyStart, status int, ok bool, err error) {
+	if f.headErr != nil {
+		return nil, 0, 0, false, f.headErr
+	}
+	if f.headDone {
+		return msg[f.headStart:f.bodyStart], f.bodyStart, f.status, true, nil
+	}
+	if !f.headInit {
+		if f.response {
+			f.headScan = newResponseHeadScanner()
+		} else {
+			f.headScan = newRequestHeadScanner()
+		}
+		f.maxHdr = pUtil.MaxHTTPHeaderBytes()
+		f.headInit = true
+	}
+	head, bodyStart, status, ok, serr := f.headScan.advance(msg, f.maxHdr)
+	if serr != nil {
+		f.headErr = serr
+		return nil, 0, 0, false, serr
+	}
+	if !ok {
+		return nil, 0, 0, false, nil
+	}
+	contentLength, chunked, perr := parseHeaders(head, f.response)
+	if perr != nil {
+		f.headErr = perr
+		return nil, 0, 0, false, perr
+	}
+	f.headDone = true
+	f.headStart = bodyStart - len(head)
+	f.bodyStart = bodyStart
+	f.status = status
+	f.contentLength = contentLength
+	f.chunked = chunked
+	return head, bodyStart, status, true, nil
 }
 
 // end reports the length of the message msg starts with, and true, once all
@@ -2626,17 +2719,23 @@ type messageFrame struct {
 // is not. A body that runs to the stream's end never ends here. msg must only
 // grow between calls. A header section net/http's reader refuses
 // (parseHeaders: a Content-Length that is not one length, a negative one
-// among them) and a malformed chunked body are errors. A head-only answer's
-// framing fields are read too, as net/http reads them.
+// among them), a header section exceeding KEPLOY_HTTP_MAX_HEADER_BYTES, and a
+// malformed chunked body are errors. A head-only answer's framing fields are
+// read too, as net/http reads them.
 func (f *messageFrame) end(msg []byte) (int, bool, error) {
-	head, bodyStart, status, ok := messageHead(msg, f.response)
-	if !ok {
-		return 0, false, nil
+	if !f.headDone {
+		_, _, _, ok, err := f.ensureHead(msg)
+		if err != nil {
+			return 0, false, err
+		}
+		if !ok {
+			return 0, false, nil
+		}
 	}
-	contentLength, chunked, err := parseHeaders(head, f.response)
-	if err != nil {
-		return 0, false, err
-	}
+	bodyStart := f.bodyStart
+	status := f.status
+	contentLength := f.contentLength
+	chunked := f.chunked
 	if f.response && (framedHeadOnly(f.reqMethod, status) || tunnelFollows(f.reqMethod, status)) {
 		// What follows the head is no part of the response (a 101's: the
 		// switched-to protocol's; a CONNECT's 2xx: the tunnel's).

@@ -169,6 +169,13 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 			// then is it known whether the client is waiting for a 100
 			// (Continue) before its body.
 			if _, _, err := h.readRequestHead(ctx, &finalReq, clientConn, destConn); err != nil {
+				if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
+					h.Logger.Warn("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during record; forwarding live traffic unchanged without recording",
+						zap.Int("buffered_bytes", len(finalReq)),
+						zap.Int("limit_bytes", pUtil.MaxHTTPHeaderBytes()))
+					relayRawPassthrough(clientConn, destConn)
+					return nil
+				}
 				errCh <- err
 				return nil
 			}
@@ -186,6 +193,9 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 			)
 			if awaitsContinue(finalReq) {
 				var continueBuf []byte
+				maxHdr := pUtil.MaxHTTPHeaderBytes()
+				continueTotal := 0
+				continueScan := newSingleSectionHeadScanner()
 				for {
 					chunk, rerr := pUtil.ReadBytes(ctx, h.Logger, destConn)
 					if rerr != nil {
@@ -199,6 +209,31 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 								return nil
 							}
 							continueBuf = append(continueBuf, chunk...)
+							eofBuf := continueBuf
+							eofTotal := continueTotal
+							eofScan := continueScan
+							for {
+								remaining := maxHdr - eofTotal
+								if remaining <= 0 {
+									h.Logger.Warn("HTTP 100-continue response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during record; forwarding live traffic unchanged without recording",
+										zap.Int("buffered_bytes", eofTotal+len(eofBuf)),
+										zap.Int("limit_bytes", maxHdr))
+									return nil
+								}
+								_, end, _, ok, serr := eofScan.advance(eofBuf, remaining)
+								if serr != nil {
+									h.Logger.Warn("HTTP 100-continue response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during record; forwarding live traffic unchanged without recording",
+										zap.Int("buffered_bytes", eofTotal+len(eofBuf)),
+										zap.Int("limit_bytes", maxHdr))
+									return nil
+								}
+								if !ok || !pUtil.IsInterimStatus(responseStatus(eofBuf[:end])) {
+									break
+								}
+								eofTotal += end
+								eofBuf = eofBuf[end:]
+								eofScan = newSingleSectionHeadScanner()
+							}
 							// Server sent its response and closed before any
 							// client body byte arrived (answer-before-body).
 							reqBodyOmitted = true
@@ -225,10 +260,26 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 
 					decided := false
 					for {
-						end := headerSectionEnd(continueBuf)
-						if end < 0 {
+						remaining := maxHdr - continueTotal
+						if remaining <= 0 {
+							h.Logger.Warn("HTTP 100-continue response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during record; forwarding live traffic unchanged without recording",
+								zap.Int("buffered_bytes", continueTotal+len(continueBuf)),
+								zap.Int("limit_bytes", maxHdr))
+							relayRawPassthrough(clientConn, destConn)
+							return nil
+						}
+						_, end, _, ok, serr := continueScan.advance(continueBuf, remaining)
+						if serr != nil {
+							h.Logger.Warn("HTTP 100-continue response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during record; forwarding live traffic unchanged without recording",
+								zap.Int("buffered_bytes", continueTotal+len(continueBuf)),
+								zap.Int("limit_bytes", maxHdr))
+							relayRawPassthrough(clientConn, destConn)
+							return nil
+						}
+						if !ok {
 							break
 						}
+						continueTotal += end
 						status := responseStatus(continueBuf[:end])
 						if status == http.StatusContinue {
 							decided = true
@@ -236,6 +287,7 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 						}
 						if pUtil.IsInterimStatus(status) {
 							continueBuf = continueBuf[end:]
+							continueScan = newSingleSectionHeadScanner()
 							continue
 						}
 						// Final status >= 300 is a refusal at HEADERS. For 2xx,
@@ -380,6 +432,13 @@ func (h *HTTP) encodeHTTP(ctx context.Context, reqBuf []byte, clientConn, destCo
 				zap.Int64("dur_ns", time.Since(chunkedRespStart).Nanoseconds()),
 				zap.Int("finalRespLen", len(finalResp)),
 				zap.Error(err))
+			if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
+				h.Logger.Warn("HTTP response header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES during record; forwarding live traffic unchanged without recording",
+					zap.Int("buffered_bytes", len(finalResp)),
+					zap.Int("limit_bytes", pUtil.MaxHTTPHeaderBytes()))
+				relayRawPassthrough(clientConn, destConn)
+				return nil
+			}
 			if startsWithInterimResponse(resp) {
 				// The mock is the FINAL response (parseFinalHTTP skips the
 				// interim 1xx this first read began with): time it by the

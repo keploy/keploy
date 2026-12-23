@@ -75,6 +75,31 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// The whole header section first: only then is it known whether
 			// the client is waiting for a 100 (Continue) before its body.
 			if _, _, err := h.readRequestHead(ctx, &reqBuf, client, nil); err != nil {
+				if errors.Is(err, pUtil.ErrHTTPHeaderTooLarge) {
+					limit := pUtil.MaxHTTPHeaderBytes()
+					report := &models.MockMismatchReport{
+						At:            time.Now(),
+						Protocol:      "HTTP",
+						ActualSummary: "HTTP/1 request with oversized header section",
+						Diff:          fmt.Sprintf("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES (%d bytes)", limit),
+						NextSteps:     fmt.Sprintf("Raise KEPLOY_HTTP_MAX_HEADER_BYTES above %d bytes if this application legitimately sends larger HTTP/1 headers.", limit),
+					}
+					missErr := models.NewMockMismatchError(err, report)
+					reported := models.ReportMockMismatch(ctx, missErr)
+					const resp431 = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+					if _, werr := clientConn.Write([]byte(resp431)); werr != nil {
+						h.Logger.Debug("failed to write 431 response to client", zap.Error(werr))
+					}
+					switch {
+					case reported && provenswitch.On():
+						errCh <- nil
+					case reported:
+						errCh <- models.MismatchReported{Err: missErr}
+					default:
+						errCh <- missErr
+					}
+					return
+				}
 				errCh <- err
 				return
 			}
