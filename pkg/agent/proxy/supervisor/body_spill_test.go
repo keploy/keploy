@@ -6,6 +6,18 @@ import (
 )
 
 func TestOpenBodySpillWithoutOpenerReturnsNil(t *testing.T) {
+	if HasBodySpillOpener(context.Background()) {
+		t.Fatal("HasBodySpillOpener(Background) = true, want false")
+	}
+	if HasBodySpillOpener(nil) { //nolint:staticcheck // verify nil-context safety explicitly
+		t.Fatal("HasBodySpillOpener(nil) = true, want false")
+	}
+	if HasBodySpillOpener(WithBodySpillOpener(context.Background(), nil)) {
+		t.Fatal("HasBodySpillOpener(nil opener) = true, want false")
+	}
+	if !HasBodySpillOpener(WithBodySpillOpener(context.Background(), func() (BodySpill, error) { return nil, nil })) {
+		t.Fatal("HasBodySpillOpener(non-nil opener) = false, want true")
+	}
 	sp, err := OpenBodySpill(context.Background())
 	if err != nil || sp != nil {
 		t.Fatalf("OpenBodySpill(Background) = (%v, %v), want (nil, nil)", sp, err)
