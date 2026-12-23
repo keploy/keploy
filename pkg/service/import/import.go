@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -716,12 +717,22 @@ func (r *PostmanRequest) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(data, &rawURL); err != nil {
 			return err
 		}
+		if strings.TrimSpace(rawURL) == "" {
+			return errors.New("postman request URL string is empty")
+		}
 		*r = PostmanRequest{Method: http.MethodGet, URL: rawURL}
 		return nil
 	}
 
 	type requestObject PostmanRequest
-	return json.Unmarshal(data, (*requestObject)(r))
+	if err := json.Unmarshal(data, (*requestObject)(r)); err != nil {
+		return err
+	}
+	// Postman treats a request without a method as GET.
+	if r.Method == "" {
+		r.Method = http.MethodGet
+	}
+	return nil
 }
 
 type PostmanRequestBody struct {

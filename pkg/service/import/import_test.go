@@ -80,7 +80,7 @@ func TestItemsContainerUnmarshal_KeepsRootRequests(t *testing.T) {
 }
 
 func TestPostmanURLStringRequests(t *testing.T) {
-	const url = "https://example.com/health"
+	const healthURL = "https://example.com/health"
 	var items ItemsContainer
 	err := json.Unmarshal([]byte(`[
 		{"name":"Health","request":"https://example.com/health","response":[{"code":200,"body":"healthy"}]},
@@ -88,7 +88,7 @@ func TestPostmanURLStringRequests(t *testing.T) {
 			"response":[{"originalRequest":"https://example.com/health"}]}]}
 	]`), &items)
 	require.NoError(t, err)
-	want := PostmanRequest{Method: "GET", URL: url}
+	want := PostmanRequest{Method: "GET", URL: healthURL}
 	require.Len(t, items.TestDataItems, 1)
 	item := items.TestDataItems[0]
 	assert.Equal(t, want, item.Request)
@@ -102,6 +102,14 @@ func TestPostmanURLStringRequests(t *testing.T) {
 	assert.Equal(t, want, nested[0].Request)
 	require.Len(t, nested[0].Response, 1)
 	assert.Equal(t, &want, nested[0].Response[0].OriginalRequest)
+}
+
+func TestPostmanRequestEdgeCases(t *testing.T) {
+	var r PostmanRequest
+	require.Error(t, json.Unmarshal([]byte(`"  "`), &r))
+
+	require.NoError(t, json.Unmarshal([]byte(`{"url":"https://example.com/health"}`), &r))
+	assert.Equal(t, "GET", r.Method)
 }
 
 func TestPostmanItem_CollectRequests_NestedFolders(t *testing.T) {
