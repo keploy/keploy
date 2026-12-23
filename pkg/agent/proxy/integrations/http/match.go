@@ -765,14 +765,23 @@ func normalizedNonNoiseHeaders(hdr map[string]string, ignoreHdr, valueOnly map[s
 // refused Expect: 100-continue exchanges: the primary candidate set for
 // post-body matching.
 func filterHTTPPrimary(mocks []*models.Mock) []*models.Mock {
-	var httpMocks []*models.Mock
-	for _, mock := range mocks {
-		if mock == nil || mock.Kind != models.Kind(models.HTTP) || isOpenAtStop(mock) || isExpectContinueRefused(mock) {
-			continue
-		}
-		httpMocks = append(httpMocks, mock)
+	if len(mocks) == 0 {
+		return nil
 	}
-	return httpMocks
+	for i, mock := range mocks {
+		if mock == nil || mock.Kind != models.Kind(models.HTTP) || isOpenAtStop(mock) || isExpectContinueRefused(mock) {
+			httpMocks := make([]*models.Mock, 0, len(mocks)-1)
+			httpMocks = append(httpMocks, mocks[:i]...)
+			for _, m := range mocks[i+1:] {
+				if m == nil || m.Kind != models.Kind(models.HTTP) || isOpenAtStop(m) || isExpectContinueRefused(m) {
+					continue
+				}
+				httpMocks = append(httpMocks, m)
+			}
+			return httpMocks
+		}
+	}
+	return mocks
 }
 
 // filterHTTPOpenAtStop keeps only HTTP mocks recorded with Fault.OpenAtStop:
@@ -801,9 +810,14 @@ func storeOf(ctx context.Context) integrations.MockMemDb {
 // once served or kept for its byte-identical repeats, and a cursor that starts
 // over with each test, apply to its own only; every other recording, as with
 // no test open, is served as a reusable one. For one match's goroutine.
+var neverOwnedByOpenTest = func(*models.Mock) bool { return false }
+
 func openTestOwner(mockDb integrations.MockMemDb, perTest []*models.Mock) func(*models.Mock) bool {
 	if o, tells := mockDb.(integrations.TestOwner); tells {
 		return o.OwnedByOpenTest
+	}
+	if len(perTest) == 0 {
+		return neverOwnedByOpenTest
 	}
 	var pool map[*models.Mock]struct{}
 	return func(m *models.Mock) bool {

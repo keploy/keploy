@@ -172,8 +172,18 @@ func recordedBody(r *models.HTTPReq) []byte {
 
 // recordedStrictURL is the recorded request's path and query as the strict
 // comparison reads them (recordedURL), parsed once per recording as
-// recordedParts' are, and shared the same way: read only.
+// recordedParts' are, and shared the same way: read only. Simple ASCII URLs
+// without query strings, percent-escapes, fragments, or URLParams are sliced
+// directly with zero allocations.
 func recordedStrictURL(m *models.Mock) (string, url.Values) {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return "", nil
+	}
+	if len(m.Spec.HTTPReq.URLParams) == 0 {
+		if path, ok := fastURLPathOnly(m.Spec.HTTPReq.URL); ok {
+			return path, nil
+		}
+	}
 	s := parsedOf(m).strict
 	return s.path, s.query
 }
@@ -228,6 +238,65 @@ func verifyRecordedBodyType(m *models.Mock, r *models.HTTPReq, c *cachedBodyType
 	if want := pkg.GuessContentType(unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))); c.typ != want {
 		panic(fmt.Sprintf("exact view verify: cached bodyType of %s: cached %q, fresh %q", m.Name, c.typ, want))
 	}
+// fastURLPathOnly returns the exact path models.ParseRequestURL(raw) would
+// return with RawQuery == "" for common ASCII path-only or http(s):// URLs
+// without percent-encoding, query strings, fragments, userinfo, or IPv6
+// literals, using zero allocations. Any other input returns ("", false) so
+// callers fall back to net/url.
+func fastURLPathOnly(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '?' || c == '#' || c == '%' || c == '\\' {
+			return "", false
+		}
+	}
+	if raw[0] == '/' {
+		if len(raw) > 1 && raw[1] == '/' {
+			return "", false
+		}
+		return raw, true
+	}
+	var rest string
+	switch {
+	case strings.HasPrefix(raw, "http://"):
+		rest = raw[7:]
+	case strings.HasPrefix(raw, "https://"):
+		rest = raw[8:]
+	default:
+		return "", false
+	}
+	slash := strings.IndexByte(rest, '/')
+	auth := rest
+	if slash >= 0 {
+		auth = rest[:slash]
+	}
+	colon := -1
+	for i := 0; i < len(auth); i++ {
+		c := auth[i]
+		if c == ':' {
+			if colon >= 0 {
+				return "", false
+			}
+			colon = i
+			continue
+		}
+		if colon >= 0 {
+			if c < '0' || c > '9' {
+				return "", false
+			}
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+			return "", false
+		}
+	}
+	if slash < 0 {
+		return "", true
+	}
+	return rest[slash:], true
 }
 
 // parsedOf is m's entry in parsedRecordings, parsed now when it has none or

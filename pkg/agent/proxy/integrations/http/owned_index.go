@@ -153,17 +153,21 @@ func (ix *strictOwned) at(s strictSieve) []int {
 
 // atBody is at for a call whose body has the print body where printed
 // (livePrint): of its method and masked path, only the recordings of that
-// print and those whose body does not compare plainly (plainPrint), of the
-// view's list owned, which the index is of.
-func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
+// print, the matching ReqBodyNoise-masked sub-buckets, and those whose body
+// does not compare plainly or by mask, of the view's list owned, which the
+// index is of.
+func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, liveBody []byte, body uint64, printed bool) ([]int, error) {
 	key := s.method + " " + s.masked
 	exact := ix.byKey[key]
 	if printed && len(exact) > 0 {
-		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(owned[p]) })
+		b, err := ix.bodies.fileStrict(ctx, key, exact,
+			func(p int) (uint64, bool) { return plainPrint(owned[p]) },
+			func(p int) (*bodyNoiseMask, uint64, bool) { return maskedPrint(owned[p]) },
+		)
 		if err != nil {
 			return nil, err
 		}
-		exact = b.of(body)
+		exact = b.ofWithBody(body, liveBody)
 	}
 	return ix.join(exact, ix.byURL[s.method]), nil
 }

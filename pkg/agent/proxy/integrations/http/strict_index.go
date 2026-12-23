@@ -92,17 +92,21 @@ func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise
 
 // positions are the entries a call of the sieve's method and masked path may
 // be (strictSieve.mayBe), in the pool's order: of its bucket, where the call's
-// body has a print (body, livePrint), only the recordings of that print and
-// those whose body does not compare plainly (plainPrint).
-func (ix *strictIndex) positions(ctx context.Context, s strictSieve, body uint64, printed bool) ([]int, error) {
+// body has a print (body, livePrint), only the recordings of that print, the
+// matching ReqBodyNoise-masked sub-buckets, and those whose body does not
+// compare plainly or by mask.
+func (ix *strictIndex) positions(ctx context.Context, s strictSieve, liveBody []byte, body uint64, printed bool) ([]int, error) {
 	key := s.method + " " + s.masked
 	exact, wild := ix.byPath[key], ix.wild[s.method]
 	if printed && len(exact) > 0 {
-		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) })
+		b, err := ix.bodies.fileStrict(ctx, key, exact,
+			func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) },
+			func(p int) (*bodyNoiseMask, uint64, bool) { return maskedPrint(ix.entries[p]) },
+		)
 		if err != nil {
 			return nil, err
 		}
-		exact = b.of(body)
+		exact = b.ofWithBody(body, liveBody)
 	}
 	if len(wild) == 0 {
 		return exact, nil
@@ -150,7 +154,7 @@ type strictLook struct {
 // printed (livePrint), or false where the call reads the store instead
 // (learnIndexes.of's rule). err is ctx's, where it ends while the test's own
 // recordings are filed by their bodies.
-func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n strictNoise, s strictSieve, body uint64, printed bool) (strictLook, bool, error) {
+func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n strictNoise, s strictSieve, liveBody []byte, body uint64, printed bool) (strictLook, bool, error) {
 	url := urlNoiseKey(n.url)
 	if sr, ok := db.(integrations.SharedReads); ok {
 		var perTest, session []*models.Mock
@@ -168,7 +172,7 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			if !ok {
 				return strictLook{}, false, nil
 			}
-			at, err := own.atBody(ctx, s, owned, body, printed)
+			at, err := own.atBody(ctx, s, owned, liveBody, body, printed)
 			if err != nil {
 				return strictLook{}, false, err
 			}
@@ -235,8 +239,8 @@ func (l strictLook) variables(mockSpent func(string) bool, spent func(*models.Mo
 // unanswered recordings, then the tier's shared part) then the session read
 // (the test's unanswered recordings, then the tier's shared part less those).
 // body and printed are the call's body's print (livePrint).
-func (l strictLook) candidates(ctx context.Context, s strictSieve, body uint64, printed bool, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
-	ps, err := l.ix.positions(ctx, s, body, printed)
+func (l strictLook) candidates(ctx context.Context, s strictSieve, liveBody []byte, body uint64, printed bool, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
+	ps, err := l.ix.positions(ctx, s, liveBody, body, printed)
 	if err != nil {
 		return nil, err
 	}
@@ -328,8 +332,8 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 	}
 	scope := readVarScope(db)
 	sieve := newStrictSieve(input, n)
-	body, printed := livePrint(db, n, input.body)
-	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, body, printed)
+	body, printed := livePrintFor(ctx, db, n, input.body)
+	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, input.body, body, printed)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -379,7 +383,7 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 		}
 	}
 	live := liveDestination(ctx, input)
-	cands, err := look.candidates(ctx, sieve, body, printed, mockSpent, spent)
+	cands, err := look.candidates(ctx, sieve, input.body, body, printed, mockSpent, spent)
 	if err != nil {
 		return nil, false, err
 	}

@@ -210,14 +210,24 @@ type declaredRules struct {
 	timeForm bool
 }
 
+var noDeclaredBackground = func(*models.Mock) bool { return false }
+
 // declaredIn is what db's scope table declares of its recordings: their
 // sources (sourcesIn), which of them the background serves, and whether
-// the time default is on; none of it from a store that cannot tell.
+// the time default is on; none of it from a store that cannot tell or declares
+// no sources.
 func declaredIn(db integrations.MockMemDb) declaredRules {
+	tf := integrations.TimeFormOf(db)
+	if sd, ok := db.(integrations.SourcesDeclarer); ok && !sd.DeclaresSources() {
+		return declaredRules{background: noDeclaredBackground, timeForm: tf}
+	}
+	if _, ok := db.(integrations.DeclaredSourcesOf); !ok {
+		return declaredRules{background: noDeclaredBackground, timeForm: tf}
+	}
 	return declaredRules{
 		sources:    sourcesIn(db),
 		background: func(m *models.Mock) bool { return integrations.DeclaredBackground(db, m) },
-		timeForm:   integrations.TimeFormOf(db),
+		timeForm:   tf,
 	}
 }
 
@@ -235,6 +245,9 @@ func sourcesIn(db integrations.MockMemDb) func(mock string) []models.DeclaredSou
 // excuses no value; an entry naming a header in any case with no patterns
 // wins.
 func splitHeaderNoise(logger *zap.Logger, noise map[string][]string) (whole map[string]bool, pats map[string][]*regexp.Regexp) {
+	if len(noise) == 0 {
+		return nil, nil
+	}
 	whole = make(map[string]bool, len(noise))
 	for k, v := range noise {
 		if len(v) == 0 {
@@ -1462,6 +1475,9 @@ func (k strictKnown) queryDiffsWithExcusals(rec, live url.Values) ([]strictField
 }
 
 func (k strictKnown) queryDiffsInternal(rec, live url.Values, collect bool) ([]strictField, []envrewrite.FieldExcusal) {
+	if len(rec) == 0 && len(live) == 0 {
+		return nil, nil
+	}
 	byGrammar, signing := presignedDiffs(rec, live)
 	names := map[string]bool{}
 	for name := range rec {
@@ -1559,6 +1575,9 @@ func (k strictKnown) headerDiffsWithVerdict(rec map[string]string, live http.Hea
 }
 
 func (k strictKnown) headerDiffsWithExcusalsVerdict(rec map[string]string, live http.Header, sent []byte, absentVerdict func(key, recVal string) integrations.AbsentHeaderVerdict, host string) ([]strictField, []envrewrite.HeaderExcusal) {
+	if len(k.n.headerPats) == 0 && k.headersEqualFast(rec, live) {
+		return nil, nil
+	}
 	absentNames := k.n.absentNameOK()
 	absentBucket := k.n.effectiveAbsentBucket(k.envCtx)
 	recH := make(map[string]string, len(rec))
@@ -1837,11 +1856,105 @@ func excusedAbsentHeaderNamesForStrict(ctx context.Context, mock *models.Mock, l
 	return out
 }
 
+// headersEqualFast checks the common case where every header key in rec and
+// live is canonical ASCII, no header patterns apply, and every non-ignored
+// header is present on both sides with a byte-equal single value (excluding
+// x-amz-content-sha256, which also validates the live payload hash). Returning
+// false falls back to the full headerDiffsWithExcusalsVerdict path.
+func (k strictKnown) headersEqualFast(rec map[string]string, live http.Header) bool {
+	refusedOnly := k.envCtx != nil && expectContinueRefusedOnly(k.envCtx)
+	for name, rv := range rec {
+		if !isCanonicalASCIIHeaderKey(name) {
+			return false
+		}
+		if k.ignoreCanonicalHeader(name, refusedOnly) {
+			continue
+		}
+		if name == "X-Amz-Content-Sha256" {
+			return false
+		}
+		lvs, ok := live[name]
+		if !ok || len(lvs) != 1 || lvs[0] != rv {
+			return false
+		}
+	}
+	for name := range live {
+		if !isCanonicalASCIIHeaderKey(name) {
+			return false
+		}
+		if k.ignoreCanonicalHeader(name, refusedOnly) {
+			continue
+		}
+		if _, ok := rec[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (k strictKnown) ignoreCanonicalHeader(name string, refusedOnly bool) bool {
+	if name == "Host" || name == "Content-Length" {
+		return true
+	}
+	if len(name) >= 6 && name[:6] == "Keploy" {
+		return true
+	}
+	if refusedOnly && name == "Transfer-Encoding" {
+		return true
+	}
+	if len(k.n.header) > 0 {
+		// k.n.header is keyed by lowercased header name.
+		var buf [64]byte
+		if len(name) <= len(buf) {
+			for i := 0; i < len(name); i++ {
+				c := name[i]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				buf[i] = c
+			}
+			return k.n.header[string(buf[:len(name)])]
+		}
+		return k.n.header[strings.ToLower(name)]
+	}
+	return false
+}
+
+// isCanonicalASCIIHeaderKey reports whether s is non-empty ASCII and already in
+// Go net/textproto.CanonicalMIMEHeaderKey form (so two distinct strings cannot
+// fold to the same lowercased header name).
+func isCanonicalASCIIHeaderKey(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	upper := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return false
+		}
+		if upper {
+			if c >= 'a' && c <= 'z' {
+				return false
+			}
+		} else {
+			if c >= 'A' && c <= 'Z' {
+				return false
+			}
+		}
+		upper = c == '-'
+	}
+	return true
+}
+
 // sameHeaderValue reports whether a header's recorded value (its lines joined
 // with ",", as the recorder writes them) and its live lines are the same, in
 // the same order: the order of a repeated header's lines is significant (RFC
 // 9110 §5.3).
 func sameHeaderValue(name, rec string, live []string) bool {
+	if len(live) == 1 && rec == live[0] {
+		return true
+	}
 	switch name {
 	case "content-type":
 		return mediaTypeKey(rec) == mediaTypeKey(strings.Join(live, ","))
@@ -1854,12 +1967,43 @@ func sameHeaderValue(name, rec string, live []string) bool {
 // mediaTypeKey is a Content-Type's media types, lowercased and sorted, without
 // their parameters.
 func mediaTypeKey(ct string) string {
+	if simple, ok := simpleMediaType(ct); ok {
+		return simple
+	}
 	mts := parseMediaTypes(ct)
 	for i := range mts {
 		mts[i] = strings.ToLower(mts[i])
 	}
 	sort.Strings(mts)
 	return strings.Join(mts, ",")
+}
+
+// simpleMediaType fast-paths a single parameter-free ASCII media type such as
+// "application/json" without calling mime.ParseMediaType (which always
+// allocates a params map). Returns ("", false) for any comma, semicolon,
+// uppercase letter, or unusual token so parseMediaTypes handles it.
+func simpleMediaType(ct string) (string, bool) {
+	if ct == "" {
+		return "", true
+	}
+	slash := -1
+	for i := 0; i < len(ct); i++ {
+		c := ct[i]
+		if c == '/' {
+			if slash >= 0 || i == 0 || i == len(ct)-1 {
+				return "", false
+			}
+			slash = i
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '+' || c == '_') {
+			return "", false
+		}
+	}
+	if slash < 0 {
+		return "", false
+	}
+	return ct, true
 }
 
 // productName is a User-Agent's first product token without its version

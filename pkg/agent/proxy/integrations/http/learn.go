@@ -200,6 +200,9 @@ func (h *HTTP) newLearnNoise(opts models.OutgoingOptions, bodyNoise map[string][
 		absentBucket: models.ParseRequestHeaderNoise(opts.NoiseConfig),
 	}
 	n.headers, n.headerPats = splitHeaderNoise(h.Logger, opts.NoiseConfig["header"])
+	if n.headers == nil {
+		n.headers = map[string]bool{}
+	}
 	n.ownHeaders = map[string]bool{}
 	n.valueOnlyHeaders = map[string]bool{}
 	if !opts.DisableAutoHeaderNoise {

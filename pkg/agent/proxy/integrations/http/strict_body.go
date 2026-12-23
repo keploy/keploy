@@ -21,20 +21,28 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
+const maxMasksPerBucket = 64
+
+type maskedBodySubBucket struct {
+	mask    *bodyNoiseMask
+	byPrint map[uint64][]int
+	all     []int
+}
+
 // bodyBucket is one bucket of an index filed by the bodies of its recordings
-// (bodyFilings.file): the positions of the recordings whose body the pass
-// compares plainly by their body's print, and the positions of the others
-// (rest), each in the bucket's order, which its positions increase in. A
-// call whose body has a print may be only the recordings of that print and
-// the rest: of a recording whose body the pass compares plainly, it finds no
-// difference in the body only where the call's body has the recording's
-// print. The strict pass files its recordings by plainPrint, the learn step
-// by learnPlainPrint.
+// (bodyFilings.file / bodyFilings.fileStrict): the positions of the recordings
+// whose body the pass compares plainly by their body's print, optional
+// ReqBodyNoise-masked JSON sub-buckets (masked), and the positions of the
+// others (rest), each in the bucket's order, which its positions increase in. A
+// call whose body has a print may be only the recordings of that print, the
+// matching masked sub-bucket entries, and the rest.
 type bodyBucket struct {
 	byPrint map[uint64][]int
+	masked  []maskedBodySubBucket
 	rest    []int
 	// next holds monotonic CAS cursors for multi-entry byPrint sub-buckets
 	// (nil when every print sub-bucket has <= 1 entry). Used only by record's
@@ -136,6 +144,92 @@ func (f *bodyFilings) file(ctx context.Context, key string, ps []int, print func
 	return b, nil
 }
 
+// fileStrict is file extended with ReqBodyNoise-masked JSON sub-buckets for
+// the strict pass. Recordings that plainFn prints go into byPrint; those
+// maskedFn prints go into either byPrint (when mask == nil, e.g. header-only
+// ReqBodyNoise) or a per-mask sub-bucket (up to maxMasksPerBucket distinct
+// masks per path); all others go into rest.
+func (f *bodyFilings) fileStrict(ctx context.Context, key string, ps []int, plainFn func(p int) (uint64, bool), maskedFn func(p int) (*bodyNoiseMask, uint64, bool)) (*bodyBucket, error) {
+	f.mu.RLock()
+	if b, ok := f.filed[key]; ok {
+		f.mu.RUnlock()
+		return b, nil
+	}
+	f.mu.RUnlock()
+	select {
+	case f.turn <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-f.turn }()
+	f.mu.RLock()
+	if b, ok := f.filed[key]; ok {
+		f.mu.RUnlock()
+		return b, nil
+	}
+	f.mu.RUnlock()
+	b := &bodyBucket{byPrint: map[uint64][]int{}}
+	var maskIdx map[string]int
+	for _, p := range ps {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if sum, ok := plainFn(p); ok {
+			s := append(b.byPrint[sum], p)
+			b.byPrint[sum] = s
+			if len(s) == 2 {
+				if b.next == nil {
+					b.next = map[uint64]*atomic.Int64{}
+				}
+				b.next[sum] = &atomic.Int64{}
+			}
+			continue
+		}
+		if mask, sum, ok := maskedFn(p); ok {
+			if mask == nil {
+				s := append(b.byPrint[sum], p)
+				b.byPrint[sum] = s
+				if len(s) == 2 {
+					if b.next == nil {
+						b.next = map[uint64]*atomic.Int64{}
+					}
+					b.next[sum] = &atomic.Int64{}
+				}
+				continue
+			}
+			idx, exists := -1, false
+			if maskIdx != nil {
+				idx, exists = maskIdx[mask.sig]
+			}
+			if !exists {
+				if len(b.masked) >= maxMasksPerBucket {
+					b.rest = append(b.rest, p)
+					continue
+				}
+				if maskIdx == nil {
+					maskIdx = make(map[string]int, 4)
+				}
+				idx = len(b.masked)
+				maskIdx[mask.sig] = idx
+				b.masked = append(b.masked, maskedBodySubBucket{
+					mask:    mask,
+					byPrint: map[uint64][]int{},
+				})
+			}
+			sub := &b.masked[idx]
+			sub.byPrint[sum] = append(sub.byPrint[sum], p)
+			sub.all = append(sub.all, p)
+			continue
+		}
+		b.rest = append(b.rest, p)
+	}
+	f.filings.Add(1)
+	f.mu.Lock()
+	f.filed[key] = b
+	f.mu.Unlock()
+	return b, nil
+}
+
 // of are the positions of the bucket a call whose body has the print sum may
 // be, in the bucket's order.
 func (b *bodyBucket) of(sum uint64) []int {
@@ -149,6 +243,63 @@ func (b *bodyBucket) of(sum uint64) []int {
 	out := append(append(make([]int, 0, len(same)+len(b.rest)), same...), b.rest...)
 	slices.Sort(out)
 	return out
+}
+
+// ofWithBody are the positions of the bucket a strict call whose body has the
+// plain print sum and raw bytes liveBody may be, in the bucket's order,
+// including matching ReqBodyNoise-masked JSON sub-buckets.
+func (b *bodyBucket) ofWithBody(sum uint64, liveBody []byte) []int {
+	if len(b.masked) == 0 {
+		return b.of(sum)
+	}
+	var first []int
+	var out []int
+	add := func(ps []int) {
+		if len(ps) == 0 {
+			return
+		}
+		if first == nil && out == nil {
+			first = ps
+			return
+		}
+		if out == nil {
+			out = make([]int, 0, len(first)+len(ps))
+			out = append(out, first...)
+			first = nil
+		}
+		out = append(out, ps...)
+	}
+	add(b.byPrint[sum])
+	isJSONObjOrArr := isJSONObjectOrArrayTrimmed(liveBody)
+	for i := range b.masked {
+		if !isJSONObjOrArr {
+			continue
+		}
+		sub := &b.masked[i]
+		if msum, ok := maskedLiveBodyPrint(liveBody, sub.mask); ok {
+			add(sub.byPrint[msum])
+		} else {
+			// Fail-closed: if liveBody looked like JSON yet could not be
+			// masked-printed, include all recordings of this mask sub-bucket.
+			add(sub.all)
+		}
+	}
+	add(b.rest)
+	if out == nil {
+		return first
+	}
+	slices.Sort(out)
+	return out
+}
+
+// livePrintFor is livePrint disabled when connection env rewrites are active
+// (envrewrite.MatchValue / MatchEmptied may excuse body differences on any
+// field).
+func livePrintFor(ctx context.Context, db integrations.MockMemDb, n strictNoise, body []byte) (uint64, bool) {
+	if ctx != nil && envrewrite.Active(ctx) {
+		return 0, false
+	}
+	return livePrint(db, n, body)
 }
 
 // livePrint is the print of a strict call's body where its bucket is read by
@@ -183,6 +334,10 @@ func plainPrint(m *models.Mock) (uint64, bool) {
 	switch mediaTypeKey(headerValue(r.Header, "Content-Type")) {
 	case "application/x-www-form-urlencoded", "multipart/form-data":
 		return 0, false
+	}
+	raw := unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
+	if len(m.Noise) == 0 {
+		return bodyPrint(raw, nil)
 	}
 	k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
 	if k.redacted(r.Body) {
