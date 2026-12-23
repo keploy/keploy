@@ -127,6 +127,7 @@ func (m *SyncMockManager) EndRecording() {
 		if mk != nil && !mk.IsUndelivered() {
 			countable++
 		}
+		m.releaseBufferedStartup(mk)
 	}
 	if countable > 0 {
 		m.endRecordingBufferDrops.Add(countable)
