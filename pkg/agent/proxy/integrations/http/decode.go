@@ -323,22 +323,24 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			}
 			if rule, matched := passThroughEgressDecision(opts, ptHost, ptPort, input.method, input.url, request.Header); matched {
 				mode := rule.Mode
-				out := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
 				served := "synthetic-200"
 				// Serve a recorded mock when one exists — for recordOne always, and
 				// for skip too: an existing test-set may have legitimately recorded
 				// this endpoint (before it became a skip default), and synthesizing a
 				// 200 over it would change replay behaviour on unchanged test data.
 				// Non-consuming; falls back to the synthetic 200 when nothing matches.
-				if recorded := h.serveOnePassThroughMock(mockDb, input, ptHost, ptPort, rule.QueryKeys); recorded != nil {
-					out = recorded
+				var werr error
+				if recorded := h.findPassThroughMock(mockDb, input, ptHost, ptPort, rule.QueryKeys); recorded != nil {
 					served = "recorded"
+					_, werr = h.writeMockResponse(ctx, clientConn, recorded)
+				} else {
+					_, werr = clientConn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
 				}
 				if ce := h.Logger.Check(zap.DebugLevel, "egress passthrough: serving without mock match"); ce != nil {
 					ce.Write(zap.String("mode", string(mode)), zap.String("served", served),
 						zap.String("path", utils.URLPathShape(input.url)), zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 				}
-				if _, werr := clientConn.Write(out); werr != nil {
+				if werr != nil {
 					if ctx.Err() != nil {
 						return
 					}
@@ -433,14 +435,8 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 								}
 							}
 							wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, recorded)
-							out, serr := h.buildMockResponseBytes(recorded)
-							if serr != nil {
-								wireTee.finish(false)
-								failAsync(serr, "async: failed to serialize recorded delivery")
-								return
-							}
-							nWritten, werr := writeConn.Write(out)
-							wireTee.finish(werr == nil && nWritten == len(out))
+							_, werr := h.writeMockResponse(ctx, writeConn, recorded)
+							wireTee.finish(werr == nil)
 							if werr != nil {
 								failAsync(werr, "async: failed to write delivery to client")
 								return
@@ -1128,23 +1124,27 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				continue
 			}
 
-			// Serialize the matched mock's response to wire bytes (hydrates a
+			// Stream the matched mock's response to wire bytes (hydrates a
 			// spilled body, recomputes Content-Length, compresses per
-			// Content-Encoding). Shared with the async serving branch above.
-			respBytes, err := h.buildMockResponseBytes(stub)
-			if err != nil {
-				wireTee.finish(false)
-				utils.LogError(h.Logger, err, "failed to serialize matched mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
-				errCh <- err
-				return
+			// Content-Encoding, zero-copy writev >= 64 KiB, BodySpill >= T).
+			// When debug logging is enabled, log the answer length right before
+			// the first wire write so callers reading the response see the log
+			// deterministically.
+			var beforeWrite func(int64)
+			if debugOn(h.Logger) {
+				beforeWrite = func(n int64) {
+					if ce := h.Logger.Check(zap.DebugLevel, "Mock Response sending back to client"); ce != nil {
+						statusCode := 0
+						if stub.Spec.HTTPResp != nil {
+							statusCode = stub.Spec.HTTPResp.StatusCode
+						}
+						ce.Write(zap.String("mock name", stub.Name), zap.Int("status", statusCode),
+							zap.Int64("answer bytes", n))
+					}
+				}
 			}
-			if ce := h.Logger.Check(zap.DebugLevel, "Mock Response sending back to client"); ce != nil {
-				ce.Write(zap.String("mock name", stub.Name), zap.Int("status", stub.Spec.HTTPResp.StatusCode),
-					zap.Int("answer bytes", len(respBytes)))
-			}
-
-			nWritten, err := writeConn.Write(respBytes)
-			wireTee.finish(err == nil && nWritten == len(respBytes))
+			nWritten, err := h.writeMockResponseBefore(ctx, writeConn, stub, beforeWrite)
+			wireTee.finish(err == nil)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -1158,7 +1158,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			if err != nil {
 				h.Logger.Debug("failed to read the request buffer from the client", zap.Error(err))
 				if ce := h.Logger.Check(zap.DebugLevel, "This was the last response from the server"); ce != nil {
-					ce.Write(zap.Int("answer bytes", len(respBytes)))
+					ce.Write(zap.Int64("answer bytes", nWritten))
 				}
 				errCh <- nil
 				return
@@ -1291,14 +1291,8 @@ func (h *HTTP) tryServeExpectContinueRefused(
 	}
 
 	wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, stub)
-	respBytes, serr := h.buildMockResponseBytes(stub)
-	if serr != nil {
-		wireTee.finish(false)
-		utils.LogError(h.Logger, serr, "failed to serialize matched refused 100-continue mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
-		return stub.Name, call, false, false, serr
-	}
-	nWritten, werr := writeConn.Write(respBytes)
-	wireTee.finish(werr == nil && nWritten == len(respBytes))
+	_, werr := h.writeMockResponse(ctx, writeConn, stub)
+	wireTee.finish(werr == nil)
 	if werr != nil {
 		if ctx.Err() != nil {
 			return stub.Name, call, true, true, nil

@@ -175,15 +175,25 @@ func (h *HTTP) serveFault(ctx context.Context, mockDb integrations.MockMemDb, cl
 	}
 	pastFIN := heldPastFIN(clientConn, effective)
 	if effective.SendsHead() {
-		head, err := h.faultHead(stub, effective)
+		head, bodySlice, err := h.faultHeadParts(stub, effective)
 		if err != nil {
 			return true, err
 		}
-		if _, err := clientConn.Write(head); err != nil {
+		var werr error
+		if len(bodySlice) < answerSingleWriteMax {
+			if len(bodySlice) > 0 {
+				head = append(head, bodySlice...)
+			}
+			_, werr = clientConn.Write(head)
+		} else {
+			bufs := net.Buffers{head, bodySlice}
+			_, werr = bufs.WriteTo(clientConn)
+		}
+		if werr != nil {
 			if ctx.Err() != nil {
 				return true, nil
 			}
-			return true, fmt.Errorf("http: write the head of mock %q, cut short: %w", stub.Name, err)
+			return true, fmt.Errorf("http: write the head of mock %q, cut short: %w", stub.Name, werr)
 		}
 	}
 	if bodyAlreadyDelivered {
@@ -219,20 +229,37 @@ func (h *HTTP) serveFault(ctx context.Context, mockDb integrations.MockMemDb, cl
 // truncate always has one: an upstream's close ends a body its head did not
 // frame whole.
 func (h *HTTP) faultHead(stub *models.Mock, fault *models.Fault) ([]byte, error) {
-	name := stub.Name
-	loaded, err := withResponse(stub)
+	head, bodySlice, err := h.faultHeadParts(stub, fault)
 	if err != nil {
 		return nil, err
 	}
+	if len(bodySlice) == 0 {
+		return head, nil
+	}
+	out := make([]byte, len(head)+len(bodySlice))
+	copy(out, head)
+	copy(out[len(head):], bodySlice)
+	return out, nil
+}
+
+// faultHeadParts formats the status line and headers separately from a
+// read-only zero-copy slice of the partial body so serveFault can scatter-
+// gather large partial bodies via net.Buffers without copying them.
+func (h *HTTP) faultHeadParts(stub *models.Mock, fault *models.Fault) ([]byte, []byte, error) {
+	name := stub.Name
+	loaded, err := withResponse(stub)
+	if err != nil {
+		return nil, nil, err
+	}
 	resp := loaded.Spec.HTTPResp
 	if resp == nil || resp.StatusCode == 0 {
-		return nil, fmt.Errorf("http: mock %q has a fault after the head (%s) and no recorded head", name, fault)
+		return nil, nil, fmt.Errorf("http: mock %q has a fault after the head (%s) and no recorded head", name, fault)
 	}
 	if fault.BodyBytes > 0 && len(resp.StreamBody) > 0 {
-		return nil, fmt.Errorf("http: mock %q: its fault sends %d body bytes and its body is kept as a stream's frames, which do not keep the bytes the upstream sent (a field's spacing, the line ends, an event cut short); record the call again", name, fault.BodyBytes)
+		return nil, nil, fmt.Errorf("http: mock %q: its fault sends %d body bytes and its body is kept as a stream's frames, which do not keep the bytes the upstream sent (a field's spacing, the line ends, an event cut short); record the call again", name, fault.BodyBytes)
 	}
 	if fault.BodyBytes > int64(len(resp.Body)) {
-		return nil, fmt.Errorf("http: mock %q: its fault sends %d body bytes and its body holds %d", name, fault.BodyBytes, len(resp.Body))
+		return nil, nil, fmt.Errorf("http: mock %q: its fault sends %d body bytes and its body holds %d", name, fault.BodyBytes, len(resp.Body))
 	}
 	protoMajor, protoMinor := 1, 1
 	if loaded.Spec.HTTPReq != nil {
@@ -240,9 +267,13 @@ func (h *HTTP) faultHead(stub *models.Mock, fault *models.Fault) ([]byte, error)
 	}
 	header := pkg.ToWireHTTPHeader(resp.Header, resp.HeaderLineLengths)
 	if fault.Kind == models.FaultTruncate && header.Get("Content-Length") == "" && header.Get("Transfer-Encoding") == "" {
-		return nil, fmt.Errorf("http: mock %q: its answer is cut short (%s) and its head has no Content-Length or Transfer-Encoding, so the application would read the cut as the body's end; give the head the whole body's Content-Length", name, fault)
+		return nil, nil, fmt.Errorf("http: mock %q: its answer is cut short (%s) and its head has no Content-Length or Transfer-Encoding, so the application would read the cut as the body's end; give the head the whole body's Content-Length", name, fault)
 	}
-	out := make([]byte, 0, 256+int(fault.BodyBytes))
+	headCap := 256
+	if fault.BodyBytes < answerSingleWriteMax {
+		headCap += int(fault.BodyBytes)
+	}
+	out := make([]byte, 0, headCap)
 	out = append(out, "HTTP/"...)
 	out = strconv.AppendInt(out, int64(protoMajor), 10)
 	out = append(out, '.')
@@ -258,7 +289,11 @@ func (h *HTTP) faultHead(stub *models.Mock, fault *models.Fault) ([]byte, error)
 		}
 	}
 	out = append(out, "\r\n"...)
-	return append(out, resp.Body[:fault.BodyBytes]...), nil
+	var bodySlice []byte
+	if fault.BodyBytes > 0 {
+		bodySlice = readOnlyStringBytes(resp.Body)[:fault.BodyBytes]
+	}
+	return out, bodySlice, nil
 }
 
 // serveStoppedReading enacts a stopped_reading fault (models.FaultStoppedReading)
@@ -294,12 +329,8 @@ func (h *HTTP) serveStoppedReading(ctx context.Context, clientConn net.Conn, stu
 	read := func(header http.Header, body string) (http.Header, string) {
 		return header, body[:fault.BodyBytes]
 	}
-	answer, err := h.encodeAnswer(loaded, read, fault)
-	if err != nil {
-		return true, err
-	}
 	pastFIN := heldPastFIN(clientConn, fault)
-	if _, err := clientConn.Write(answer); err != nil {
+	if _, err := h.writeAnswer(ctx, clientConn, loaded, read, fault, nil); err != nil {
 		if ctx.Err() != nil {
 			return true, nil
 		}
