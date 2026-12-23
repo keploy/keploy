@@ -89,62 +89,75 @@ func composeHarness(t *testing.T, c *composeInstr) *prRun {
 	return h
 }
 
-// P101-c: under the proven switch keploy stops a compose app's container at
-// the set's end, its stack (keploy's agent among it) running on, and reads the
-// set's end with the app stopped: no read with the app running is said. The
-// next set of a stack kept across sets starts it again before its tests.
+// Case 40a: a kept compose stack stays up between sets and is stopped only on
+// the run's last set that runs (noLaterSetRuns && finalAttempt); if a set
+// follows an explicit stop, it starts the app container again once the agent
+// is ready.
 func TestAComposeSetStopsItsAppBeforeItsEndsRead(t *testing.T) {
 	c := &composeInstr{}
 	h := composeHarness(t, c)
+	// Earlier set of a kept compose stack: stays up, 0 stops.
 	if status := h.runServing(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s, want PASSED", status)
+		t.Fatalf("earlier set: status %s, want PASSED", status)
+	}
+	if c.stops != 0 || c.starts != 0 || h.replayer.composeAppStopped {
+		t.Fatalf("earlier kept-stack set: %d stops, %d starts, stopped %v; want kept compose stack to stay up (0 stops)",
+			c.stops, c.starts, h.replayer.composeAppStopped)
+	}
+	// Last set that runs (final attempt): stops once before its end read.
+	h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
+	if status := h.runServing(t); status != models.TestSetStatusPassed {
+		t.Fatalf("last set: status %s, want PASSED", status)
 	}
 	if c.stops != 1 || c.starts != 0 || h.report.report.AppNotStopped != "" || !h.replayer.composeAppStopped {
 		t.Fatalf("%d stops, %d starts, app_not_stopped %q, stopped %v; want the app stopped once before the read, nothing said",
 			c.stops, c.starts, h.report.report.AppNotStopped, h.replayer.composeAppStopped)
 	}
-	// The next set starts it again, once the set is staged on the agent (as
-	// compose starts the first set's app only then), and stops it at its end.
+	// A subsequent set after a stop starts it again once the agent is ready.
 	c.order = nil
+	h.replayer.noLaterSetRuns, h.replayer.finalAttempt = false, true
 	if status := h.runServing(t); status != models.TestSetStatusPassed {
-		t.Fatalf("the next set: status %s, want PASSED", status)
+		t.Fatalf("the set after stop: status %s, want PASSED", status)
 	}
-	if c.starts != 1 || c.stops != 2 {
-		t.Fatalf("the next set: %d starts, %d stops; want the app started again once, and stopped at its end", c.starts, c.stops)
+	if c.starts != 1 || c.stops != 1 {
+		t.Fatalf("the set after stop: %d starts, %d stops; want the app started again once and kept up", c.starts, c.stops)
 	}
 	if strings.Join(c.order, ",") != "agent ready,start" {
-		t.Fatalf("the next set: %v; want the app started once the agent is ready for the set", c.order)
+		t.Fatalf("the set after stop: %v; want the app started once the agent is ready for the set", c.order)
 	}
 }
 
-// A compose app's stop that had to kill it, or that failed, leaves the set's
-// end not judged, naming why; an app that could not be started again halts
-// the set; with the switch off nothing is stopped at the end of a kept stack's
-// set that another follows (compose_report_stop_test.go).
+// Case 40a: after green tests, a compose app's stop that had to kill it,
+// failed, or found the container exited logs a warning and keeps PASSED; an
+// app that could not be started again still halts the set (APP_HALTED).
 func TestAComposeAppsStopThatKilledOrFailedLeavesTheSetUnjudged(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		c      *composeInstr
-		reason string
+		name string
+		c    *composeInstr
+		warn string
 	}{
-		{"killed", &composeInstr{killed: "its container had not stopped 5s later (the grace keploy's stop gives a docker compose app), so keploy killed it"}, "keploy interrupted the application at the set's end and its container had not stopped"},
-		{"failed", &composeInstr{stopErr: errors.New("daemon gone")}, "could not stop the application's container at the set's end (daemon gone)"},
+		{"killed", &composeInstr{killed: "its container had not stopped 5s later (the grace keploy's stop gives a docker compose app), so keploy killed it"}, "had to kill or could not cleanly stop"},
+		{"failed", &composeInstr{stopErr: errors.New("daemon gone")}, "could not stop the application's container before reading"},
+		{"exited", &composeInstr{stopErr: fmt.Errorf("the application's container exited with code 3: %w", models.ErrAppExitedOnItsOwn)}, "exited on its own before keploy stopped it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := composeHarness(t, tc.c)
+			h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
+			logs := observeWarnings(h)
 			status := h.runServing(t)
-			if status != models.TestSetStatusInternalErr || !h.replayer.notJudged("test-set-0") || !strings.Contains(h.report.report.FailureReason, tc.reason) {
-				t.Fatalf("status %s, not judged %v, reason %q; want INTERNAL_ERR naming %q", status, h.replayer.notJudged("test-set-0"), h.report.report.FailureReason, tc.reason)
+			if status != models.TestSetStatusPassed || h.replayer.notJudged("test-set-0") {
+				t.Fatalf("status %s, not judged %v, reason %q; want PASSED with warning (Case 40a)", status, h.replayer.notJudged("test-set-0"), h.report.report.FailureReason)
+			}
+			warned := false
+			for _, e := range logs.All() {
+				if strings.Contains(e.Message, tc.warn) {
+					warned = true
+				}
+			}
+			if !warned {
+				t.Fatalf("missing WARN containing %q", tc.warn)
 			}
 		})
-	}
-	// A compose app that exited on its own before the set's end is a halt,
-	// not a stop: the set is APP_HALTED, as compose's abort made it, and its
-	// end is not read (the halt took keploy's agent down with the stack).
-	halted := &composeInstr{stopErr: fmt.Errorf("the application's container exited with code 3: %w", models.ErrAppExitedOnItsOwn)}
-	h0 := composeHarness(t, halted)
-	if status := h0.runServing(t); status != models.TestSetStatusAppHalted || h0.replayer.notJudged("test-set-0") {
-		t.Fatalf("an app that exited on its own: status %s, not judged %v; want APP_HALTED, its end not read", status, h0.replayer.notJudged("test-set-0"))
 	}
 
 	c := &composeInstr{startErr: errors.New("no such container")}

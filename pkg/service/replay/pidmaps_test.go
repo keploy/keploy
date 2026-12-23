@@ -1099,12 +1099,12 @@ func TestUnderTheSwitchALostProcessTaintsEverySetItLivesInto(t *testing.T) {
 				}
 				run := h.run
 				if tc.serving {
+					if _, isCompose := h.replayer.instrumentation.(*composeLossInstr); isCompose {
+						h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
+					}
 					run = h.runServing
 				}
 				wantFirst := models.TestSetStatusFailed // its second test is tainted
-				if c, ok := h.replayer.instrumentation.(*composeLossInstr); ok && c.stopErr != nil {
-					wantFirst = models.TestSetStatusInternalErr
-				}
 				if status := run(t); status != wantFirst {
 					t.Fatalf("the first set: status %s, want %s", status, wantFirst)
 				}
@@ -1250,6 +1250,7 @@ func TestUnderTheSwitchAComposeStartToldFailedThatRanIsNoStartAnew(t *testing.T)
 				lost: models.CaptureLosses{{Kind: kind, Count: 1, What: "the latest: pid 41 (worker)"}}}
 			h.replayer.instrumentation = ci
 			h.replayer.config.Test.Mocking = true
+			h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
 			if s := h.runServing(t); s != models.TestSetStatusPassed {
 				t.Fatalf("set 1: %s, want PASSED", s)
 			}
@@ -1275,8 +1276,9 @@ func TestUnderTheSwitchAnAppRunsOnOnlyUntilItsStopEndsIt(t *testing.T) {
 	li := &prLossInstr{prInstr: h.instr, answers: []models.CaptureLosses{nil, nil, {{Kind: kind, Count: 1, What: "pid 41"}}}}
 	h.replayer.instrumentation = &composeLossInstr{composeInstr: c, loss: li}
 	h.replayer.config.Test.Mocking = true
-	if s := h.runServing(t); s != models.TestSetStatusInternalErr {
-		t.Fatalf("set 1: %s, want INTERNAL_ERR (its stop failed)", s)
+	h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
+	if s := h.runServing(t); s != models.TestSetStatusFailed {
+		t.Fatalf("set 1: %s, want FAILED (stop error is a warning under Case 40a)", s)
 	}
 	c.stopErr = nil
 	resetResults(h)
@@ -1356,8 +1358,9 @@ func TestUnderTheSwitchAFailedStartAfterAFailedStopKeepsTheBase(t *testing.T) {
 	li := &prLossInstr{prInstr: h.instr, answers: []models.CaptureLosses{nil, nil, {{Kind: kind, Count: 1, What: "pid 41"}}}}
 	h.replayer.instrumentation = &composeLossInstr{composeInstr: c, loss: li}
 	h.replayer.config.Test.Mocking = true
-	if s := h.runServing(t); s != models.TestSetStatusInternalErr {
-		t.Fatalf("set 1: %s, want INTERNAL_ERR (its stop failed)", s)
+	h.replayer.noLaterSetRuns, h.replayer.finalAttempt = true, true
+	if s := h.runServing(t); s != models.TestSetStatusFailed {
+		t.Fatalf("set 1: %s, want FAILED (stop error is a warning under Case 40a)", s)
 	}
 	c.stopErr = nil
 	c.startErr = errors.New(`keploy could not start the application's container "app" again: context deadline exceeded`)

@@ -203,19 +203,26 @@ func (k *killedAtStop) Run(ctx context.Context, _ models.RunOptions) models.AppE
 	return models.AppError{AppErrorType: models.ErrCtxCanceled}
 }
 
-// An app the set's end had to kill leaves the set without a verdict: what it
-// would have done as it stopped is not known.
+// Case 40a: an app the set's end had to kill after green tests logs a warning
+// and keeps the PASSED verdict.
 func TestRunTestSet_AnAppTheSetEndHadToKillLeavesTheSetUnjudged(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
+	logs := observeWarnings(h)
 	h.replayer.instrumentation = &killedAtStop{prInstr: h.instr}
-	if status := h.run(t); status != models.TestSetStatusInternalErr {
-		t.Fatalf("status %s; a set whose app had to be killed at its end has no verdict", status)
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %s; a set whose tests passed before stop had to kill must stay PASSED (Case 40a)", status)
 	}
-	if !h.replayer.notJudged("test-set-0") {
-		t.Fatal("the set is not recorded as not judged")
+	if h.replayer.notJudged("test-set-0") {
+		t.Fatal("the set is recorded as not judged; want PASSED with warning")
 	}
-	if reason := h.report.report.FailureReason; !strings.Contains(reason, "so keploy killed it") || !strings.Contains(reason, "would have done as it stopped is not known") {
-		t.Fatalf("failure reason %q does not say the app was killed at the set's end", reason)
+	warned := false
+	for _, e := range logs.All() {
+		if strings.Contains(e.Message, "had to kill or could not cleanly stop") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatal("missing WARN when stop had to kill app after green tests")
 	}
 }
 
