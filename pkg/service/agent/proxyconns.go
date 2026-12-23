@@ -197,9 +197,39 @@ func (a *Agent) markProxyListener() {
 	h, ok := a.Hooks.(coreAgent.ProxyConnsReporter)
 	p, ok2 := a.Proxy.(coreAgent.ListenerCountTaker)
 	if !ok || !ok2 {
+		a.noteReadsUnsettled()
 		return
 	}
 	p.SetListenerCounter(h)
+}
+
+// noteReadsUnsettled logs once that the hooks here do not count connections
+// waiting for the proxy, so replay reads mock errors at once as before instead
+// of failing every read with ErrProxyConnsUnsupported / INTERNAL_ERR.
+func (a *Agent) noteReadsUnsettled() {
+	if a.logger == nil {
+		return
+	}
+	a.unsettledNoted.Do(func() {
+		a.logger.Info("keploy's hooks here do not count the calls waiting for its proxy, so it reads each test's misses at once, as before: a miss it decides after the application answered its test may be read with a later test")
+	})
+}
+
+// canSettleReads reports whether this agent can settle replay reads and test
+// boundaries using kernel/shim connection counts. When the proxy implements
+// coreAgent.CountingReporter (every real *proxy.Proxy), it settles only if
+// the proxy proved it could count from start (countsCalls latched by
+// latchCounting): macOS/Windows hooks without ProxyConnsReporter, refused
+// listener marks, uncounted canaries, and unsupported OS/build-tag builds
+// read at once instead of turning green sets into INTERNAL_ERR. Once counted
+// from start, a count lost later keeps canSettleReads true so the lost read
+// still fails closed with ErrUnmatchedCallsUnread.
+func (a *Agent) canSettleReads() bool {
+	if _, ok := a.Proxy.(coreAgent.CountingReporter); ok {
+		return a.countsCalls.Load()
+	}
+	_, ok := a.Hooks.(coreAgent.ProxyConnsReporter)
+	return ok
 }
 
 // latchCounting records, once the agent's proxy is up, whether the kernel
