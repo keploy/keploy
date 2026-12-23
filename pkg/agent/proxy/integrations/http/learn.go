@@ -3644,7 +3644,15 @@ func (h *HTTP) learnedMatch(ctx context.Context, input *req, mockDb integrations
 // the reads of while its staging is the call's (learnIndexes.of).
 func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions) (*models.Mock, error) {
 	live := liveParts(ctx, input)
-	liveShape := n.shape(live, sameDest)
+	var liveShape learn.Shape
+	var liveShapeComputed bool
+	liveShapeFn := func() learn.Shape {
+		if !liveShapeComputed {
+			liveShape = n.shape(live, sameDest)
+			liveShapeComputed = true
+		}
+		return liveShape
+	}
 	// reread: a claim of the pass before failed (another call took the
 	// recording first): the call reads the store itself from then on, so a
 	// recording the index still lists and the store no longer hands out is
@@ -3654,7 +3662,7 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		group, owner, err := h.learnedGroupOf(ctx, base, mockDb, learn.TrackerFrom(ctx), live, liveShape, n, reread)
+		group, owner, err := h.learnedGroupOfLazy(ctx, base, mockDb, learn.TrackerFrom(ctx), live, liveShapeFn, n, reread)
 		if err != nil {
 			return nil, nil
 		}
