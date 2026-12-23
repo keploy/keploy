@@ -1,7 +1,6 @@
 package http
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -42,12 +41,7 @@ func (a *AgentClient) pushRealDeps(ctx context.Context, req0 models.RealDepsReq)
 	if err != nil {
 		return fmt.Errorf("failed to marshal mock.real: %w", err)
 	}
-	req, err := newAgentRequest(ctx, http.MethodPost, fmt.Sprintf("%s/real", a.conf.AgentURI()), bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := doAgent(&a.client, req)
+	res, err := a.postIdempotentJSON(ctx, fmt.Sprintf("%s/real", a.conf.AgentURI()), body)
 	if err != nil {
 		return fmt.Errorf("failed to send the agent mock.real: %w", err)
 	}
