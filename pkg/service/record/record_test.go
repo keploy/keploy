@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
@@ -1462,6 +1463,102 @@ func TestStart_ReturningBeforeItsConsumersDoesNotWedgeTheForwarders(t *testing.T
 			"stream whose output no consumer can read, and only stopping when "+
 			"the stream goes quiet. Abandon has to be in its MAIN select, not "+
 			"only in its sends", elapsed, mappingIdleGrace)
+	}
+}
+
+type agentNotReadyInstr struct {
+	*fakeInstr
+	running chan struct{}
+	once    sync.Once
+}
+
+func (a *agentNotReadyInstr) MakeAgentReadyForDockerCompose(context.Context) error {
+	return fmt.Errorf("agent gone before release: %w", pkg.ErrAgentNotReady)
+}
+
+func (a *agentNotReadyInstr) Run(ctx context.Context, _ models.RunOptions) models.AppError {
+	a.once.Do(func() { close(a.running) })
+	<-ctx.Done()
+	return models.AppError{AppErrorType: models.ErrCtxCanceled}
+}
+
+// TestStart_AgentGoneNotReadyLogsAndContinues verifies that when
+// MakeAgentReadyForDockerCompose returns pkg.ErrAgentNotReady (e.g. a pod
+// deleted or evicted at record start before its agent could release the app),
+// Start logs the error and continues recording rather than returning an error
+// that would fail a multi-pod recording for surviving pods.
+func TestStart_AgentGoneNotReadyLogsAndContinues(t *testing.T) {
+	saved := utils.ErrCode
+	t.Cleanup(func() { utils.ErrCode = saved })
+
+	f := &fakeInstr{
+		mappings: make(chan models.TestMockMapping),
+		incoming: make(chan *models.TestCase),
+		outgoing: make(chan *models.Mock),
+	}
+	instr := &agentNotReadyInstr{
+		fakeInstr: f,
+		running:   make(chan struct{}),
+	}
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer agent.Close()
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	cfg := &config.Config{}
+	cfg.CommandType = string(utils.DockerCompose)
+	cfg.Agent.AgentURI = agent.URL
+	r := &Recorder{
+		logger:          zap.New(core),
+		testDB:          &recTestDB{},
+		mockDB:          &recMockDB{unencodable: map[string]bool{}},
+		mappingDb:       &recMappingDB{},
+		telemetry:       &recTelemetry{},
+		instrumentation: instr,
+		testSetConf:     recTestSetConf{},
+		hooks:           BaseRecordHooks{},
+		config:          cfg,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- r.Start(ctx) }()
+
+	const readyMsg = "Keploy agent is ready to record test cases and mocks."
+	deadline := time.After(30 * time.Second)
+	for logs.FilterMessage(readyMsg).Len() == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("Start returned early on pkg.ErrAgentNotReady instead of continuing: %v", err)
+		case <-deadline:
+			t.Fatal("Start did not reach ready log after pkg.ErrAgentNotReady within 30s")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	failedLogs := logs.FilterMessage("Failed to make the request to make agent ready for the docker compose").All()
+	if len(failedLogs) != 1 {
+		t.Fatalf("expected MakeAgentReady error logged once, got %d", len(failedLogs))
+	}
+	var gotErr error
+	for _, field := range failedLogs[0].Context {
+		if e, ok := field.Interface.(error); ok && field.Key == "error" {
+			gotErr = e
+		}
+	}
+	if !errors.Is(gotErr, pkg.ErrAgentNotReady) {
+		t.Fatalf("logged error = %v, want pkg.ErrAgentNotReady", gotErr)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start returned unexpected error on clean cancel: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Start did not exit after cancel")
 	}
 }
 

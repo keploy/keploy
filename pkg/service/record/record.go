@@ -3114,7 +3114,12 @@ func (r *Recorder) Start(ctx context.Context) (startErr error) {
 		err := r.instrumentation.MakeAgentReadyForDockerCompose(ctx)
 		if err != nil {
 			utils.LogError(r.logger, err, "Failed to make the request to make agent ready for the docker compose")
-			if ctx.Err() == nil {
+			// A deleted or evicted pod's agent answers pkg.ErrAgentNotReady;
+			// log and continue as v3.13.23 does so one evicted pod at record
+			// start does not abort a multi-pod recording for surviving pods.
+			// Explicit agent setup refusals still return early and abandon
+			// forwarders.
+			if ctx.Err() == nil && !errors.Is(err, pkg.ErrAgentNotReady) {
 				stopReason = "failed to make agent ready for docker compose"
 				return err
 			}
