@@ -30,6 +30,70 @@ legacy fuzzy-matching path and the `KEPLOY_PROVEN` switch have been removed.
      Legacy fuzzy and lax fallbacks have been deleted rather than kept behind
      a flag.
 
+## Breaking changes
+
+### Passthrough / live-egress settings replaced by `mock.real`
+
+The weakening settings that let calls bypass recording or mocking
+(`--pass-through-ports` / `--passThroughPorts`, `--global-passthrough`,
+`--opportunistic-tls-intercept`, and `--mocking=false` on `keploy record` and
+`keploy test`, along with the `keploy.yml` keys `bypassRules`,
+`record.passThroughPorts`, `record.passThroughHosts`, `globalPassthrough`,
+`opportunisticTlsIntercept`, and `test.mocking: false`) have been **deleted**.
+
+`keploy.yml`'s **`mock.real`** is now the single way to keep a dependency live
+(reached for real, never recorded and never mocked) in both `keploy record` and
+`keploy test`. Every other outgoing call is recorded and mocked.
+
+- Passing a deleted CLI flag (`--pass-through-ports`, `--passThroughPorts`,
+  `--global-passthrough`, `--opportunistic-tls-intercept`, `--mocking=false`)
+  exits non-zero with a clear refusal pointing to `keploy.yml mock.real`.
+- Leaving old passthrough keys in `keploy.yml` logs a
+  `deprecated passthrough settings in keploy.yml are ignored` warning and
+  ignores them (all unlisted destinations are recorded and mocked).
+- `keploy mock`'s own `--pass-through-ports` (the application's ingress port)
+  and Kubernetes Console / `k8s-proxy` recording-session telemetry-egress
+  `passThroughPorts` / `passThroughHosts` rules are unaffected.
+
+#### Before
+
+```bash
+keploy record -c "./app" --pass-through-ports 9094
+keploy test   -c "./app" --pass-through-ports 9094
+```
+
+```yaml
+# keploy.yml (before — deleted/ignored)
+globalPassthrough: false
+record:
+  passThroughPorts:
+    - port: 9095
+      mode: skip
+  passThroughHosts:
+    - host: "*.telemetry.internal"
+      mode: skip
+bypassRules:
+  - host: '^mtls\.internal$'
+    port: 9097
+```
+
+#### After
+
+```bash
+keploy record -c "./app"
+keploy test   -c "./app"
+```
+
+```yaml
+# keploy.yml (after — list each destination reached for real in mock.real)
+mock:
+  real:
+    - localhost:9094          # loopback dependency (127.0.0.1 and ::1)
+    - 127.0.0.1:9097          # IP literal (e.g. pinned mTLS server, no TLS MITM)
+    - auth.example.com:443    # DNS name + port
+    - container:redis         # every container of the redis image repository
+```
+
 ## Removed CLI Flags and `keploy.yml` Keys
 
 The following CLI flags have been removed outright (passing them returns the

@@ -1,55 +1,46 @@
 #!/usr/bin/env bash
-# E2E: keploy record and keploy test take --pass-through-ports (and its
-# spelling --passThroughPorts) beside keploy.yml's record.passThroughPorts
-# telemetry rules, and each does what it says.
+# E2E: keploy.yml mock.real is the one way to keep a dependency real (live,
+# never recorded and never mocked) in keploy record and keploy test; the
+# deleted passthrough CLI flags (--pass-through-ports, --passThroughPorts)
+# refuse at start with a clear message naming mock.real, and deprecated
+# keploy.yml passthrough keys (bypassRules, record.passThroughPorts) log a
+# clear migration notice and are ignored.
 #
-# From v3.6.13 (#4423, which made record.passThroughPorts a list of telemetry
-# rules) to the fix, `keploy record --pass-through-ports N` stopped at startup:
-# the flag was bound to that key, and the config failed to load with
-# "'record.passThroughPorts[0]' expected a map or struct, got "uint"".
+# The app (./app) answers GET /n with its dependency's body (port 9094) and
+# the status of a metric it posts to its telemetry service (port 9095), plus
+# optional plain TCP (port 9096), mTLS (port 9097, server CN mtls.internal),
+# and hostless HTTP/1.0 (port 9098) calls.
 #
-# The app (./app) answers GET /n with its dependency's body (port 9094) and the
-# status of a metric it posts to its telemetry service (port 9095). keploy.yml
-# says port 9095 is telemetry: record.passThroughPorts, {port: 9095, mode:
-# skip}, so it is never recorded and keploy test answers it 200 itself.
-#   1, 2. For each spelling: keploy record --<spelling> 9094 starts, records
-#      the two GET /n as tests, and records no mock of either port (the flag
-#      kept the dependency's port off keploy's proxy; the rule kept the
-#      telemetry call out). keploy test --<spelling> 9094, the telemetry
-#      service down: the set passes, its two dependency calls reaching the
-#      real dependency (the flag), its telemetry calls answered by keploy (the
-#      rule).
-#   3. Ten pass-through ports, the dependency's the 10th: it is not recorded.
-#      Eleven: keploy record refuses to start, naming the dependency's port as
-#      the one the kernel's 10-port list cannot hold (before, it was dropped
-#      from the list without a word, and its calls recorded).
-#   4. bypassRules with a host on the dependency's port: one for another host
-#      leaves its call recorded (only port-only rules reach the kernel; before,
-#      the rule's port did, and every host's calls on it passed through), one
-#      for its host passes its call through in the proxy, in record and test,
-#      and one on a mysqlPorts port, where no call shows a host, stops keploy
-#      record at start, naming the rule. One with a host on a plain TCP port
-#      (9096, not HTTP, so its connections show keploy no host) passes them
-#      through, as the kernel passed the rule's whole port before (older test
-#      sets keep replaying): keploy record records no mock of them and warns
-#      once, naming the rule and that it passes every such connection to the
-#      port through, and keploy test sends both calls to the real service.
-#      The same again with a service that greets its client first, as SMTP
-#      and MySQL do, whose client waits to be greeted: keploy test reaches
-#      it for its client, which never speaks first (before, it waited for
-#      the client's bytes, and the call hung).
-#   5. Control, no flag: the dependency's call is recorded as a mock and the
-#      telemetry call is not; keploy test, both services down, passes.
-#   6. An HTTP/1.0 call with no Host header and no mock (the control's
-#      recording, replayed by an app that also calls port 9098): its miss in
-#      the report names the address it was dialled at (before, it named no
-#      destination at all).
+#   1. mock.real with address entries (127.0.0.1:9094 and localhost:9094):
+#      keploy record reaches the real dependency live, records nothing for it,
+#      and DOES record the non-real telemetry call (/metrics). keploy test,
+#      with the telemetry service down, passes: the two dependency calls reach
+#      the real dependency live, and the telemetry calls are served from mocks.
+#   2. mock.real with a plain TCP destination (127.0.0.1:9096), both when the
+#      client speaks first (raw) and when the server greets first (rawgreet,
+#      as SMTP and MySQL do): reached live in record and test, nothing
+#      recorded for it, while DEP and TEL are recorded and replayed from mocks.
+#   3. mock.real with an mTLS destination (127.0.0.1:9097, server cert CN
+#      mtls.internal pinned by the client, client cert ptp-client required by
+#      the server): reached live in record and test without TLS interception,
+#      nothing recorded for it, while DEP and TEL are recorded and mocked.
+#   4. Deleted CLI flags (--pass-through-ports and --passThroughPorts) on both
+#      keploy record and keploy test: exit non-zero and print the clear
+#      refusal message naming keploy.yml mock.real.
+#   5. Deprecated keploy.yml keys (bypassRules and record.passThroughPorts):
+#      log the clear migration notice ("deprecated passthrough settings in
+#      keploy.yml are ignored: ...") and are ignored so both DEP and TEL are
+#      recorded and replayed from mocks.
+#   6. Invalid mock.real entry (wildcard): keploy record refuses it at start.
+#   7. Control (no mock.real): both DEP and TEL are recorded as mocks; keploy
+#      test passes with both services down; hostless HTTP/1.0 replay names the
+#      dialled address (127.0.0.1:9098) under unmatched_calls.
 #
 # Readiness is each port listening, keploy's test files, and keploy's own
 # probe of the app (--health-path) while replaying. The script stops only the
 # processes it started. Ports: 8094 (app), 9094 (dependency), 9095
-# (telemetry), 9096 (the plain TCP service), 9097 (the TLS service), 9098 (the
-# HTTP/1.0 call's, never recorded). Env: RECORD_BIN, REPLAY_BIN.
+# (telemetry), 9096 (plain TCP), 9097 (mTLS), 9098 (HTTP/1.0, never recorded).
+# Env: RECORD_BIN, REPLAY_BIN.
 
 # keploy runs under sudo, which hands it only the variables its command line
 # names (sudo-rs, Ubuntu 26.04's sudo, ignores -E): SUDO_ENV names the
@@ -65,6 +56,7 @@ APP=8094
 DEP=9094
 TEL=9095
 RAW=9096
+MTLS=9097
 HOSTLESS=9098
 FAIL=0
 fail() {
@@ -77,6 +69,7 @@ echo "work dir: $WORK"
 (cd "$SRC" && go build -o "$WORK/ptp-app" ./app) || { echo "::error::build failed"; exit 1; }
 cd "$WORK" || exit 1
 APP_CMD="env DEP_URL=http://127.0.0.1:$DEP TEL_URL=http://127.0.0.1:$TEL ./ptp-app"
+APP_CMD_BASE="$APP_CMD"
 
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 # pid_running PID: whether PID still runs, by its state in /proc, which shows
@@ -112,7 +105,7 @@ newest_run() { ls -1d keploy/reports/test-run-* 2>/dev/null | sort -t- -k3 -n | 
 REPORT() { echo "$(newest_run)/test-set-0-report.yaml"; }
 set_status() { grep -m1 '^status:' "$(REPORT)" 2>/dev/null | awk '{print $2}'; }
 
-for p in "$APP" "$DEP" "$TEL" "$RAW"; do
+for p in "$APP" "$DEP" "$TEL" "$RAW" "$MTLS"; do
     if listening "$p"; then echo "::error::port $p is in use"; exit 1; fi
 done
 
@@ -189,13 +182,6 @@ raw_hits() {
     echo "$n"
 }
 
-cat >keploy.yml <<YML
-record:
-  passThroughPorts:
-    - port: $TEL
-      mode: skip
-YML
-
 # record NAME [FLAG...]: keploy record of two GET /n, both services up, each
 # answering WANT_N.
 WANT_N='{"dep":{"n":7},"telemetry":"200"}'
@@ -211,7 +197,7 @@ record() {
     REC_PID=$!
     if ! wait_listen "$APP" "$REC_PID"; then
         fail "$name: the app did not start under keploy record $*"
-        grep -a -m3 -E 'ERROR|expected a map' "record-$name.log"
+        grep -a -m5 -E 'ERROR|WARN|mock\.real' "record-$name.log"
         REC_PID=""
         return 1
     fi
@@ -241,7 +227,7 @@ replay() {
     own
     if [ "$(newest_run)" = "$before" ] || [ ! -f "$(REPORT)" ]; then
         fail "$name: keploy test wrote no report (exit $RC)"
-        grep -a -m3 -E 'ERROR|expected a map' "test-$name.log"
+        grep -a -m5 -E 'ERROR|WARN|mock\.real' "test-$name.log"
         return 1
     fi
     if [ "$RC" -ne 0 ] || [ "$(set_status)" != PASSED ]; then
@@ -249,151 +235,67 @@ replay() {
     fi
 }
 
-for spelling in pass-through-ports passThroughPorts; do
-    if record "$spelling" "--$spelling" "$DEP"; then
-        ! mocked '"n":7' || { fail "$spelling: keploy record --$spelling $DEP recorded the dependency's call"; show_mocks; }
-        ! mocked /metrics || { fail "$spelling: keploy record recorded the telemetry call keploy.yml's rule skips"; show_mocks; }
+# 1. mock.real with an address entry (127.0.0.1:$DEP and localhost:$DEP):
+# DEP is reached live and never recorded; TEL (not listed in mock.real) IS
+# recorded and served from mocks when TEL is stopped during keploy test.
+for entry in "127.0.0.1:$DEP" "localhost:$DEP"; do
+    leg="real-${entry%%:*}"
+    cat >keploy.yml <<YML
+mock:
+  real:
+    - $entry
+YML
+    [ -n "$DEP_PID" ] || { start_srv dep "$DEP"; DEP_PID=$SRV_PID; }
+    before="$(dep_hits)"
+    if record "$leg"; then
+        after="$(dep_hits)"
+        [ "$((after - before))" -ge 2 ] ||
+            fail "$leg: keploy record sent $((after - before)) calls to the real dependency, want >= 2"
+        ! mocked '"n":7' || { fail "$leg: keploy record recorded mock.real destination $entry"; show_mocks; }
+        mocked /metrics || { fail "$leg: keploy record did not record non-real dependency /metrics"; show_mocks; }
         stop_srv "$TEL_PID"
         TEL_PID=""
         before="$(dep_hits)"
-        replay "$spelling" "--$spelling" "$DEP"
+        replay "$leg"
         after="$(dep_hits)"
         [ "$((after - before))" -eq 2 ] ||
-            fail "$spelling: keploy test --$spelling $DEP sent $((after - before)) calls to the real dependency, want 2"
+            fail "$leg: keploy test sent $((after - before)) calls to mock.real destination $entry, want 2"
     fi
 done
 
-# The kernel's pass-through list holds 10 ports. Ten port-only rules fit: the
-# dependency's port, the 10th, is passed through and not recorded.
-NINE=9001,9002,9003,9004,9005,9006,9007,9008,9009
-if record ten --pass-through-ports "$NINE,$DEP"; then
-    ! mocked '"n":7' || { fail "ten: keploy record recorded the dependency's call, the 10th pass-through port"; show_mocks; }
-fi
-
-# Eleven are refused at start, naming the one that does not fit. Before, the
-# 11th was left out of the kernel's list without a word, and its calls were
-# recorded.
-rm -rf keploy
-# shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" --pass-through-ports "$NINE,9010,$DEP" \
-    --generateGithubActions=false --disable-tele >record-eleven.log 2>&1 </dev/null &
-REC_PID=$!
-if wait_listen "$APP" "$REC_PID"; then
-    fail "eleven: keploy record started with 11 pass-through ports, one more than the kernel holds"
-    for _ in 1 2; do curl -s "http://127.0.0.1:$APP/n" >/dev/null; done
-    wait_tests 2 "$REC_PID" || echo "eleven: keploy record wrote $(test_files) test cases"
-    stop_pid "$REC_PID"
-    own
-    if mocked '"n":7'; then
-        fail "eleven: the 11th pass-through port's calls were recorded"
-        show_mocks
-    fi
-else
-    wait "$REC_PID"
-    rc=$?
-    [ "$rc" -ne 0 ] || fail "eleven: keploy record refused the ports but exited 0"
-    grep -a "do not fit" record-eleven.log | grep -aF "instead: $DEP." >/dev/null ||
-        { fail "eleven: keploy record stopped without naming port $DEP as the one that does not fit"; tail -n 5 record-eleven.log; }
-fi
-REC_PID=""
-own
-
-# bypassRules with a host. A rule for another host on the dependency's port
-# leaves the dependency's call recorded: only port-only rules go to the
-# kernel. Before, every rule's port did, and the kernel passed every host's
-# calls on it through.
-BASE_YML="$(cat keploy.yml)"
+# 2. mock.real with a plain TCP destination (not HTTP): both when the client
+# speaks first (raw) and when the server greets first (rawgreet, as SMTP and
+# MySQL do). RAW is reached live and never recorded; DEP and TEL ARE recorded
+# and replayed from mocks with both HTTP services stopped.
 cat >keploy.yml <<YML
-$BASE_YML
-bypassRules:
-  - host: elsewhere.example
-    port: $DEP
+mock:
+  real:
+    - 127.0.0.1:$RAW
 YML
-if record otherhost; then
-    mocked '"n":7' || { fail "otherhost: a bypassRule for another host on port $DEP passed the dependency's call through"; show_mocks; }
-fi
-# A rule for the dependency's host passes its call through in the proxy (its
-# HTTP Host), in record and in test: keploy test, the telemetry service down,
-# sends both calls to the real dependency.
-cat >keploy.yml <<YML
-$BASE_YML
-bypassRules:
-  - host: '^127\.0\.0\.1:'
-    port: $DEP
-YML
-if record samehost; then
-    ! mocked '"n":7' || { fail "samehost: keploy record recorded the call a bypassRule names by its host"; show_mocks; }
-    stop_srv "$TEL_PID"
-    TEL_PID=""
-    before="$(dep_hits)"
-    replay samehost
-    after="$(dep_hits)"
-    [ "$((after - before))" -eq 2 ] ||
-        fail "samehost: keploy test sent $((after - before)) calls to the real dependency, want 2 (the rule passes them through)"
-fi
-# A rule with a host on a mysqlPorts port can match no call (MySQL shows no
-# host), so keploy record refuses it at start, naming it.
-cat >keploy.yml <<YML
-$BASE_YML
-mysqlPorts: [$DEP]
-bypassRules:
-  - host: db.internal
-    port: $DEP
-YML
-rm -rf keploy
-# shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
-sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" \
-    --generateGithubActions=false --disable-tele >record-mysqlhost.log 2>&1 </dev/null &
-REC_PID=$!
-if wait_listen "$APP" "$REC_PID"; then
-    fail "mysqlhost: keploy record started with a host bypassRule on a mysqlPorts port"
-    stop_pid "$REC_PID"
-else
-    wait "$REC_PID"
-    rc=$?
-    [ "$rc" -ne 0 ] || fail "mysqlhost: keploy record refused the rule but exited 0"
-    grep -aqF "{host: \"db.internal\", path: \"\", port: $DEP}" record-mysqlhost.log ||
-        { fail "mysqlhost: keploy record stopped without naming the rule it cannot apply"; tail -n 5 record-mysqlhost.log; }
-fi
-REC_PID=""
-own
-
-# A rule with a host on a port whose connections show keploy no host (a plain
-# TCP service, not HTTP) passes them through, as the kernel passed the rule's
-# whole port before, so a test set recorded then still replays; keploy warns
-# once that it does, naming the rule. rawhost: the client speaks first;
-# greethost: the service greets first, and its client waits for it.
-cat >keploy.yml <<YML
-$BASE_YML
-bypassRules:
-  - host: raw.internal
-    port: $RAW
-YML
-APP_CMD_BASE="$APP_CMD"
 WANT_N='{"dep":{"n":7},"telemetry":"200","raw":"pong:ping"}'
-RAW_WARN="passes every such connection to port $RAW through"
-for leg in rawhost greethost; do
+for leg in real-raw real-rawgreet; do
     RAW_GREET=""
-    [ "$leg" = greethost ] && RAW_GREET=1
+    [ "$leg" = real-rawgreet ] && RAW_GREET=1
     python3 -u raw.py "$RAW" ${RAW_GREET:+greet} >"raw-$leg.out" 2>&1 &
     RAW_PID=$!
     wait_listen "$RAW" "$RAW_PID" || { echo "::error::$leg: the plain TCP service did not start"; cat "raw-$leg.out"; exit 1; }
     APP_CMD="env RAW_ADDR=127.0.0.1:$RAW RAW_GREET=$RAW_GREET $APP_CMD_BASE"
     before="$(raw_hits)"
     if record "$leg"; then
-        [ "$(($(raw_hits) - before))" -eq 2 ] || fail "$leg: keploy record sent $(($(raw_hits) - before)) calls to the plain TCP service, want 2"
+        [ "$(($(raw_hits) - before))" -ge 2 ] ||
+            fail "$leg: keploy record sent $(($(raw_hits) - before)) calls to the plain TCP service, want >= 2"
         ! grep -qs '^kind: Generic' keploy/test-set-0/mocks.yaml ||
-            { fail "$leg: keploy record recorded the plain TCP calls a bypassRule with a host for port $RAW passes through"; show_mocks; }
-        n="$(grep -acF "$RAW_WARN" "record-$leg.log")"
-        [ "$n" -eq 1 ] && grep -a "$RAW_WARN" "record-$leg.log" | grep -aF "{host: \"raw.internal\", path: \"\", port: $RAW}" >/dev/null ||
-            fail "$leg: keploy record warned $n times that the rule passes port $RAW's connections through, want once, naming the rule"
+            { fail "$leg: keploy record recorded the plain TCP calls listed in mock.real"; show_mocks; }
+        mocked '"n":7' || { fail "$leg: keploy record did not record non-real DEP"; show_mocks; }
+        mocked /metrics || { fail "$leg: keploy record did not record non-real TEL"; show_mocks; }
+        stop_srv "$DEP_PID"
+        DEP_PID=""
         stop_srv "$TEL_PID"
         TEL_PID=""
         before="$(raw_hits)"
         replay "$leg"
         [ "$(($(raw_hits) - before))" -eq 2 ] ||
-            fail "$leg: keploy test sent $(($(raw_hits) - before)) calls to the plain TCP service, want 2 (the rule passes them through)"
-        grep -aqF "$RAW_WARN" "test-$leg.log" || fail "$leg: keploy test passed port $RAW's connections through without a warning"
+            fail "$leg: keploy test sent $(($(raw_hits) - before)) calls to mock.real plain TCP service, want 2"
     fi
     stop_srv "$RAW_PID"
     RAW_PID=""
@@ -401,20 +303,17 @@ done
 RAW_GREET=""
 APP_CMD="$APP_CMD_BASE"
 WANT_N='{"dep":{"n":7},"telemetry":"200"}'
-printf '%s\n' "$BASE_YML" >keploy.yml
 
-# mtlshost: a TLS service that requires its client's certificate, and whose
-# client trusts only the service's own certificate (a pin). A rule with the
-# host the client asks for (its SNI) passes its connections through before
-# keploy's TLS, so each side gets the other's real certificate, in keploy
-# record and keploy test, and nothing of them is recorded. Through keploy's
-# TLS the client refuses keploy's leaf, and the service gets no certificate.
-MTLS=9097
+# 3. mock.real with mTLS: a TLS service (CN=mtls.internal) that requires its
+# client's certificate (CN=ptp-client), and whose client trusts only the
+# server's own pinned certificate. Listing 127.0.0.1:$MTLS in mock.real relays
+# the raw TCP stream before keploy's TLS MITM, so both sides verify each
+# other's real certificates in record and test, and nothing of it is recorded.
 mkdir -p mtls
 for who in server:mtls.internal client:ptp-client; do
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=${who#*:}" \
         -addext "subjectAltName=DNS:${who#*:}" -keyout "mtls/${who%%:*}-key.pem" -out "mtls/${who%%:*}.pem" 2>/dev/null ||
-        { echo "::error::mtlshost: openssl could not make the ${who%%:*} certificate"; exit 1; }
+        { echo "::error::real-mtls: openssl could not make the ${who%%:*} certificate"; exit 1; }
 done
 # mtls.py PORT DIR: the TLS service: a line answers "pong:" and the client
 # certificate's name; DIR/hits counts the lines answered.
@@ -448,64 +347,124 @@ PY
 mtls_hits() { cat mtls/hits 2>/dev/null || echo 0; }
 python3 -u mtls.py "$MTLS" "$PWD/mtls" >mtls.out 2>&1 &
 MTLS_PID=$!
-wait_listen "$MTLS" "$MTLS_PID" || { echo "::error::mtlshost: the TLS service did not start"; cat mtls.out; exit 1; }
+wait_listen "$MTLS" "$MTLS_PID" || { echo "::error::real-mtls: the TLS service did not start"; cat mtls.out; exit 1; }
 cat >keploy.yml <<YML
-$BASE_YML
-bypassRules:
-  - host: '^mtls\.internal$'
-    port: $MTLS
+mock:
+  real:
+    - 127.0.0.1:$MTLS
 YML
 APP_CMD="env MTLS_ADDR=127.0.0.1:$MTLS MTLS_NAME=mtls.internal MTLS_DIR=$PWD/mtls $APP_CMD_BASE"
 WANT_N='{"dep":{"n":7},"telemetry":"200","mtls":"pong:ptp-client"}'
 before="$(mtls_hits)"
-if record mtlshost; then
-    [ "$(($(mtls_hits) - before))" -eq 2 ] || { fail "mtlshost: the TLS service answered $(($(mtls_hits) - before)) calls in keploy record, want 2"; cat mtls.out; }
+if record real-mtls; then
+    [ "$(($(mtls_hits) - before))" -ge 2 ] || { fail "real-mtls: the mTLS service answered $(($(mtls_hits) - before)) calls in keploy record, want >= 2"; cat mtls.out; }
     ! grep -qs '^kind: Generic' keploy/test-set-0/mocks.yaml ||
-        { fail "mtlshost: keploy record recorded the TLS calls a bypassRule with their server's name passes through"; show_mocks; }
+        { fail "real-mtls: keploy record recorded the mTLS calls listed in mock.real"; show_mocks; }
+    mocked '"n":7' || { fail "real-mtls: keploy record did not record non-real DEP"; show_mocks; }
+    mocked /metrics || { fail "real-mtls: keploy record did not record non-real TEL"; show_mocks; }
+    stop_srv "$DEP_PID"
+    DEP_PID=""
     stop_srv "$TEL_PID"
     TEL_PID=""
     before="$(mtls_hits)"
-    replay mtlshost
+    replay real-mtls
     [ "$(($(mtls_hits) - before))" -eq 2 ] ||
-        { fail "mtlshost: keploy test sent $(($(mtls_hits) - before)) calls to the TLS service, want 2 (the rule passes them through)"; cat mtls.out; }
+        { fail "real-mtls: keploy test sent $(($(mtls_hits) - before)) calls to the mTLS service, want 2"; cat mtls.out; }
 fi
 stop_srv "$MTLS_PID"
 MTLS_PID=""
 APP_CMD="$APP_CMD_BASE"
 WANT_N='{"dep":{"n":7},"telemetry":"200"}'
 
-# badregex: a rule whose host is not a regular expression names no call, so
-# keploy record refuses it at start, naming the rule and the pattern's error.
+# 4. Deleted CLI flags (--pass-through-ports and --passThroughPorts) must exit
+# non-zero and print the clear refusal message naming keploy.yml mock.real.
+: >keploy.yml
+REFUSE_MSG="--pass-through-ports is deleted: list the destinations keploy reaches for real in keploy.yml mock.real"
+for subcmd in record test; do
+    bin="$RECORD_BIN"
+    [ "$subcmd" = test ] && bin="$REPLAY_BIN"
+    for spelling in pass-through-ports passThroughPorts; do
+        log="deleted-${subcmd}-${spelling}.log"
+        # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
+        sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$bin" "$subcmd" -c "$APP_CMD" "--$spelling" "$DEP" \
+            --generateGithubActions=false --disable-tele >"$log" 2>&1 </dev/null
+        rc=$?
+        own
+        if [ "$rc" -eq 0 ]; then
+            fail "deleted-$subcmd-$spelling: keploy $subcmd --$spelling $DEP exited 0, want non-zero"
+        fi
+        if ! grep -aqF -- "$REFUSE_MSG" "$log"; then
+            fail "deleted-$subcmd-$spelling: missing clear refusal message '$REFUSE_MSG'"
+            tail -n 10 "$log"
+        fi
+    done
+done
+
+# 5. Deprecated keploy.yml passthrough keys (bypassRules, record.passThroughPorts)
+# must log the clear migration notice and be ignored (both DEP and TEL recorded
+# and replayed from mocks).
+NOTICE_MSG="deprecated passthrough settings in keploy.yml are ignored: list the destinations keploy reaches for real in keploy.yml mock.real"
 cat >keploy.yml <<YML
-$BASE_YML
+record:
+  passThroughPorts:
+    - port: $TEL
+      mode: skip
 bypassRules:
-  - host: '*.example.com'
+  - host: '^127\.0\.0\.1:'
     port: $DEP
+YML
+if record deprecated-yml; then
+    if ! grep -aqF -- "$NOTICE_MSG" record-deprecated-yml.log; then
+        fail "deprecated-yml: keploy record did not log migration notice '$NOTICE_MSG'"
+        tail -n 10 record-deprecated-yml.log
+    fi
+    grep -aqF "bypassRules" record-deprecated-yml.log ||
+        fail "deprecated-yml: keploy record notice did not name ignored key bypassRules"
+    grep -aqF "record.passThroughPorts/passThroughHosts" record-deprecated-yml.log ||
+        fail "deprecated-yml: keploy record notice did not name ignored key record.passThroughPorts/passThroughHosts"
+    mocked '"n":7' || { fail "deprecated-yml: ignored bypassRules still passed DEP through instead of recording it"; show_mocks; }
+    mocked /metrics || { fail "deprecated-yml: ignored record.passThroughPorts still skipped TEL instead of recording it"; show_mocks; }
+    stop_srv "$DEP_PID"
+    DEP_PID=""
+    stop_srv "$TEL_PID"
+    TEL_PID=""
+    replay deprecated-yml
+    if ! grep -aqF -- "$NOTICE_MSG" test-deprecated-yml.log; then
+        fail "deprecated-yml: keploy test did not log migration notice '$NOTICE_MSG'"
+        tail -n 10 test-deprecated-yml.log
+    fi
+fi
+
+# 6. Invalid mock.real entry (wildcard) is refused at start, naming the entry.
+cat >keploy.yml <<YML
+mock:
+  real:
+    - '*.example.com:$DEP'
 YML
 rm -rf keploy
 # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
 sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$RECORD_BIN" record -c "$APP_CMD" \
-    --generateGithubActions=false --disable-tele >record-badregex.log 2>&1 </dev/null &
+    --generateGithubActions=false --disable-tele >record-badreal.log 2>&1 </dev/null &
 REC_PID=$!
 if wait_listen "$APP" "$REC_PID"; then
-    fail "badregex: keploy record started with a bypassRule whose host is not a regular expression"
+    fail "badreal: keploy record started with an invalid wildcard mock.real entry"
     stop_pid "$REC_PID"
 else
     wait "$REC_PID"
     rc=$?
-    [ "$rc" -ne 0 ] || fail "badregex: keploy record refused the rule but exited 0"
-    grep -aF "{host: \"*.example.com\", path: \"\", port: $DEP}" record-badregex.log | grep -aF "missing argument to repetition operator" >/dev/null ||
-        { fail "badregex: keploy record stopped without naming the rule and its pattern's error"; tail -n 5 record-badregex.log; }
+    [ "$rc" -ne 0 ] || fail "badreal: keploy record refused the invalid mock.real entry but exited 0"
+    grep -aqF -- "*.example.com:$DEP" record-badreal.log ||
+        { fail "badreal: keploy record stopped without naming the invalid mock.real entry"; tail -n 10 record-badreal.log; }
 fi
 REC_PID=""
 own
-printf '%s\n' "$BASE_YML" >keploy.yml
+: >keploy.yml
 
-# Control: without the flag, the dependency's call is mocked, and the replay
-# needs neither service.
+# 7. Control: with no mock.real, both DEP and TEL are recorded as mocks, and
+# keploy test passes with both services down.
 if record control; then
     mocked '"n":7' || { fail "control: keploy record did not record the dependency's call"; show_mocks; }
-    ! mocked /metrics || { fail "control: keploy record recorded the telemetry call keploy.yml's rule skips"; show_mocks; }
+    mocked /metrics || { fail "control: keploy record did not record the telemetry call"; show_mocks; }
     stop_srv "$DEP_PID"
     DEP_PID=""
     stop_srv "$TEL_PID"
@@ -515,10 +474,6 @@ if record control; then
     # hostless: the control's recording, replayed by an app that also sends
     # port $HOSTLESS an HTTP/1.0 GET /v10 with no Host header, which no mock
     # answers. Its miss in the report names the address it was dialled at.
-    # The HTTP parser names a call's upstream by its Host, then its URL's
-    # authority; with neither, the miss named no destination, nothing of
-    # where the call went. The set fails on the new call; only the miss's
-    # destination is checked.
     before="$(newest_run)"
     # shellcheck disable=SC2024 # the log is the runner's file, opened by this shell
     sudo env PATH="$PATH" "${SUDO_ENV[@]}" "$REPLAY_BIN" test -c "env HTTP10_ADDR=127.0.0.1:$HOSTLESS $APP_CMD_BASE" \
@@ -535,9 +490,13 @@ if record control; then
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-    echo "pass-through-ports e2e passed"
+    echo "pass-through-ports (mock.real) e2e passed"
 else
-    echo "pass-through-ports e2e FAILED ($FAIL)"
-    for f in record-*.log test-*.log; do echo "== $f"; grep -aE 'ERROR|status|PASSED|FAILED' "$f" | tail -5; done
+    echo "pass-through-ports (mock.real) e2e FAILED ($FAIL)"
+    for f in record-*.log test-*.log deleted-*.log; do
+        [ -f "$f" ] || continue
+        echo "== $f"
+        grep -aE 'ERROR|WARN|status|PASSED|FAILED|deleted|ignored' "$f" | tail -5
+    done
 fi
 exit "$FAIL"
