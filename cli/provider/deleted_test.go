@@ -67,8 +67,7 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 	for _, args := range [][]string{
 		{"--in-ci"}, {"--inCi"}, {"--fallBack-on-miss"}, {"--fallBackOnMiss"},
 		{"--remove-unused-mocks"}, {"--removeUnusedMocks"},
-		{"--compare-all"}, {"--compareAll"},
-		{"--strict-failure"}, {"--assert-dependencies"},
+		{"--assert-dependencies"},
 	} {
 		t.Run(args[0], func(t *testing.T) {
 			cfg := config.New()
@@ -86,12 +85,11 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 
 	t.Run("forced-true keys warn when explicitly disabled", func(t *testing.T) {
 		t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
-		t.Setenv("KEPLOY_COMPAREALL", "false")
-		cfg, logs, err := deletedRun(t, "test:\n  strictFailure: false\n  assertDependencies: false\n  strictMockWindow: false\n")
+		cfg, logs, err := deletedRun(t, "test:\n  assertDependencies: false\n  strictMockWindow: false\n")
 		if err != nil {
 			t.Fatalf("ValidateFlags: %v", err)
 		}
-		if !cfg.Test.CompareAll || !cfg.Test.StrictFailure || !cfg.Test.AssertDependencies || !cfg.Test.StrictMockWindow {
+		if !cfg.Test.AssertDependencies || !cfg.Test.StrictMockWindow {
 			t.Fatalf("forced-true keys were not restored: %+v", cfg.Test)
 		}
 		said := logs.FilterMessageSnippet("deleted settings are ignored").All()
@@ -99,7 +97,7 @@ func TestUnderTheSwitchADeletedSettingsFlagIsUnknownAndItsKeyIgnored(t *testing.
 			t.Fatalf("said %d times, want once", len(said))
 		}
 		joined := strings.Join(toStrings(said[0].ContextMap()["ignored"]), "\n")
-		for _, want := range []string{"compareAll, from the environment's KEPLOY_COMPAREALL", "test.strictFailure", "test.assertDependencies", "test.strictMockWindow", "KEPLOY_STRICT_MOCK_WINDOW"} {
+		for _, want := range []string{"test.assertDependencies", "test.strictMockWindow", "KEPLOY_STRICT_MOCK_WINDOW"} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("the notice does not name %q: %s", want, joined)
 			}
@@ -286,7 +284,7 @@ func TestDeletedFlagsRefusedAsUnknown(t *testing.T) {
 			t.Fatalf("ParseFlags(--proven) = %v; want unknown flag error", err)
 		}
 	})
-	for _, flag := range []string{"--strict", "--run-only=TestA"} {
+	for _, flag := range []string{"--run-only=TestA"} {
 		t.Run("mock-replay/"+flag, func(t *testing.T) {
 			cfg := config.New()
 			c := NewCmdConfigurator(zap.NewNop(), cfg)
@@ -296,8 +294,8 @@ func TestDeletedFlagsRefusedAsUnknown(t *testing.T) {
 			if err := c.AddFlags(cmd); err != nil {
 				t.Fatalf("AddFlags: %v", err)
 			}
-			if cmd.Flags().Lookup("strict") != nil || cmd.Flags().Lookup("run-only") != nil {
-				t.Fatalf("mock replay --help must not register deleted --strict or --run-only flags")
+			if cmd.Flags().Lookup("run-only") != nil {
+				t.Fatalf("mock replay --help must not register deleted --run-only flag")
 			}
 			err := cmd.ParseFlags([]string{flag})
 			if err == nil || !strings.Contains(err.Error(), "unknown flag") {
@@ -341,8 +339,9 @@ mock:
 	if n := len(logs.FilterMessageSnippet("deleted settings are ignored").All()); n != 0 {
 		t.Fatalf("pre-flip default keploy.yml emitted %d deleted-settings warnings, want 0: %+v", n, logs.All())
 	}
-	if !cfg.Test.CompareAll || !cfg.Test.StrictMockWindow {
-		t.Fatalf("forced-true settings were not enforced on pre-flip default keploy.yml: %+v", cfg.Test)
+	if cfg.Test.CompareAll || cfg.Test.StrictFailure || !cfg.Test.StrictMockWindow {
+		t.Fatalf("pre-flip default keploy.yml settings mismatch: compareAll=%v strictFailure=%v strictMockWindow=%v",
+			cfg.Test.CompareAll, cfg.Test.StrictFailure, cfg.Test.StrictMockWindow)
 	}
 
 	// v3.5.2-v3.6.40 generated keploy.yml defaulted healthPollTimeout to 60s.
@@ -357,25 +356,23 @@ mock:
 }
 
 // TestDeletedMockReplayConfigKeysWarnAndIgnored verifies that setting deleted
-// mock.strict / mock.runOnly in keploy.yml or env warns and clears the fields.
+// mock.runOnly in keploy.yml warns and clears the field, while mock.strict is
+// restored as an active setting.
 func TestDeletedMockReplayConfigKeysWarnAndIgnored(t *testing.T) {
-	t.Setenv("MOCK_STRICT", "true")
-	cfg, logs, err := deletedRun(t, "mock:\n  strict: true\n  runOnly:\n    - TestA\n")
+	cfg, logs, err := deletedRun(t, "mock:\n  runOnly:\n    - TestA\n")
 	if err != nil {
 		t.Fatalf("ValidateFlags: %v", err)
 	}
-	if cfg.Mock.Strict || len(cfg.Mock.RunOnly) != 0 {
-		t.Fatalf("deleted mock keys were not cleared: strict=%v runOnly=%v", cfg.Mock.Strict, cfg.Mock.RunOnly)
+	if len(cfg.Mock.RunOnly) != 0 {
+		t.Fatalf("deleted mock key was not cleared: runOnly=%v", cfg.Mock.RunOnly)
 	}
 	said := logs.FilterMessageSnippet("deleted settings are ignored").All()
 	if len(said) != 1 {
 		t.Fatalf("expected 1 deleted-settings warning, got %d", len(said))
 	}
 	joined := strings.Join(toStrings(said[0].ContextMap()["ignored"]), "\n")
-	for _, want := range []string{"mock.strict", "mock.runOnly", "MOCK_STRICT"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("deleted-settings notice missing %q; got:\n%s", want, joined)
-		}
+	if !strings.Contains(joined, "mock.runOnly") {
+		t.Errorf("deleted-settings notice missing %q; got:\n%s", "mock.runOnly", joined)
 	}
 }
 

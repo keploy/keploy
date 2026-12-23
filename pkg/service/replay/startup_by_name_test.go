@@ -27,16 +27,19 @@ func TestAStreamingTestsStartupConsumptionIsNoMismatch(t *testing.T) {
 		return st
 	}
 	for _, c := range []struct {
-		name  string
-		extra models.MockState
-		want  models.TestStatus
+		name   string
+		extra  models.MockState
+		strict bool
+		want   models.TestStatus
 	}{
-		{"a fetch the startup section lists", kafka("kafka-late", 600), models.TestStatusFailed},
-		{"a fetch requested and answered before the first test", kafka("kafka-boot", 500), models.TestStatusFailed},
-		{"another test's mock", kafka("own-1b", 1060), models.TestStatusFailed},
+		{"a fetch the startup section lists", kafka("kafka-late", 600), false, models.TestStatusFailed},
+		{"a fetch requested and answered before the first test", kafka("kafka-boot", 500), false, models.TestStatusFailed},
+		{"another test's mock (default strictFailure=false)", kafka("own-1b", 1060), false, models.TestStatusObsolete},
+		{"another test's mock with --strict-failure", kafka("own-1b", 1060), true, models.TestStatusFailed},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newPartialRunHarness(t, 2, 0)
+			h.replayer.config.Test.StrictFailure = c.strict
 			pinWindows(h)
 			h.streaming("test-2")
 			h.mappings.exists = true

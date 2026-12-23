@@ -107,7 +107,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 			At:             started.UTC().Truncate(time.Second),
 			Command:        m.userCommand.WholeUnredacted(),
 			OnMiss:         m.config.Mock.OnMiss,
-			Strict:         false,
+			Strict:         m.config.Mock.Strict,
 			ExitCode:       code,
 			RunnerExitCode: runner,
 			FailedBy:       failed,
@@ -170,10 +170,6 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	}
 	if m.config.Mock.Strict && !wholeRunMode.Load() {
 		return errors.New("--strict is not used: keploy's verdict fails a run on every call the recording did not answer, charged to a test or not")
-	}
-	if m.config.Mock.Strict && wholeRunMode.Load() {
-		m.logger.Info("--strict is already enabled by default in whole-run mode; every missed call fails under --on-miss fail",
-			zap.String("mock-set", name))
 	}
 	if !wholeRunMode.Load() {
 		if err := m.refuseProvenDocker("replay"); err != nil {
@@ -760,6 +756,46 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		utils.SayWhole(m.console, "mock set "+name+", what keploy could not capture", lost.LogText(), lost.Text())
 	}
 
+	// Single place that decides mock replay's --strict exit-code gate:
+	//   - explicit --strict=true / mock.strict: true -> fails on any unread
+	//     miss list, any counted miss, or any call answered as another;
+	//   - unset (default false) -> calls with no recorded counterpart print
+	//     and keep the user command's exit code as in v3.13.23, while calls
+	//     strict matching refused because a recorded call differed in a real
+	//     value (counts.strictRefused > 0) stay red with their reason;
+	//   - explicit --strict=false / mock.strict: false -> keeps the user
+	//     command's exit code even on strict value refusals, with one notice
+	//     (the refused calls themselves stay refused).
+	strictDec := resolveMockStrictOutcome(
+		m.config.Mock.Strict,
+		m.config.Mock.StrictExplicit,
+		counts.missed >= 0,
+		counts.missedData,
+		counts.strictRefused,
+		len(counts.asAnother),
+	)
+	if strictDec.fail && utils.ErrCode == 0 {
+		utils.ErrCode = 1
+		if failedBy == "" {
+			failedBy = FailedByStrict
+		}
+		if strictDec.keployErr != "" {
+			keployFailure = errors.New(strictDec.keployErr)
+		}
+		m.logger.Error(strictDec.logMsg,
+			zap.String("mock-set", name),
+			zap.Int("missed", counts.missedData),
+			zap.Int("strict_refused", counts.strictRefused),
+			zap.Int("answered_as_another", len(counts.asAnother)),
+			zap.String("why", counts.missesUnread),
+			zap.String("next_step", strictDec.nextStep))
+	} else if strictDec.notice != "" {
+		m.logger.Warn(strictDec.notice,
+			zap.String("mock-set", name),
+			zap.Int("strict_refused", counts.strictRefused),
+			zap.String("next_step", "inspect the refused call(s) above; remove --strict=false to fail the run on strict value refusals"))
+	}
+
 	// Last, because it is the weakest evidence: a count of untracked
 	// processes that could not be read, from an agent that counts them (one
 	// that never does is "unknown" and passes, as before), proves neither a
@@ -879,7 +915,7 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 		At:              started.UTC().Truncate(time.Second),
 		Command:         m.userCommand.WholeUnredacted(),
 		OnMiss:          string(policy),
-		Strict:          false,
+		Strict:          m.config.Mock.Strict,
 		ExitCode:        utils.ErrCode,
 		RunnerExitCode:  runnerExit,
 		FailedBy:        failedBy,
@@ -2394,9 +2430,10 @@ func RegisterReplayOutcomeReporter(fn func(context.Context, ReplayOutcome)) {
 // replayCounts are the agent's end-of-run counts. -1 means that read failed:
 // unknown, which is not the same as zero.
 type replayCounts struct {
-	consumed   int
-	missed     int
-	missedData int
+	consumed      int
+	missed        int
+	missedData    int
+	strictRefused int
 	// From a read that was incomplete (missesUnread), the calls it gave, each
 	// also said in its WARN.
 	asAnother []models.UnmatchedCall
@@ -2641,6 +2678,9 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 	for _, miss := range misses {
 		if miss.CountsAgainstTest() {
 			counts.missedData++
+			if miss.StrictValueRefusal() {
+				counts.strictRefused++
+			}
 		}
 	}
 	if consumedErr != nil {

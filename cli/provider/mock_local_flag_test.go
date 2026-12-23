@@ -64,34 +64,36 @@ func TestMockLocalRespectsKeployYml(t *testing.T) {
 	}
 }
 
-// keploy.yml's mock.onMiss counts as --on-miss does on `keploy mock replay`,
-// as does the environment; the flag, when given, wins over both. Deleted
-// mock.strict / --strict is ignored in keploy.yml / env and refused as an
-// unknown flag on the CLI.
+// keploy.yml's mock.onMiss and mock.strict count as --on-miss and --strict do
+// on `keploy mock replay`, as does the environment; the flag, when given, wins
+// over both.
 func TestMockReplayStrictAndOnMissRespectKeployYml(t *testing.T) {
 	original := NativeCommandSupported
 	t.Cleanup(func() { NativeCommandSupported = original })
 	RegisterNativeCommandSupport(func(string, string) bool { return true })
 	t.Cleanup(viper.Reset)
 	for _, tc := range []struct {
-		name, yml   string
-		env         map[string]string
-		flags       []string
-		strict      bool
-		onMiss      string
-		parseErr    string
-		errContains string
+		name, yml      string
+		env            map[string]string
+		flags          []string
+		strict         bool
+		strictExplicit bool
+		onMiss         string
+		parseErr       string
+		errContains    string
 	}{
-		{name: "keploy.yml mock.strict ignored", yml: "mock:\n  strict: true\n", strict: false, onMiss: "fail"},
-		{name: "CLI --strict refused as unknown", yml: "mock:\n  name: orders\n", flags: []string{"--strict"}, parseErr: "unknown flag"},
-		{name: "MOCK_STRICT ignored", yml: "mock:\n  name: orders\n", env: map[string]string{"MOCK_STRICT": "true"}, strict: false, onMiss: "fail"},
+		{name: "keploy.yml mock.strict true", yml: "mock:\n  strict: true\n", strict: true, strictExplicit: true, onMiss: "fail"},
+		{name: "keploy.yml mock.strict false explicit", yml: "mock:\n  strict: false\n", strict: false, strictExplicit: true, onMiss: "fail"},
+		{name: "CLI --strict true", yml: "mock:\n  name: orders\n", flags: []string{"--strict"}, strict: true, strictExplicit: true, onMiss: "fail"},
+		{name: "CLI --strict=false overrides keploy.yml true", yml: "mock:\n  strict: true\n", flags: []string{"--strict=false"}, strict: false, strictExplicit: true, onMiss: "fail"},
+		{name: "MOCK_STRICT true", yml: "mock:\n  name: orders\n", env: map[string]string{"MOCK_STRICT": "true"}, strict: true, strictExplicit: true, onMiss: "fail"},
 		{name: "keploy.yml mock.onMiss, no flag", yml: "mock:\n  onMiss: passthrough\n", onMiss: "passthrough"},
 		{name: "keploy.yml mock.onMiss, --on-miss fail", yml: "mock:\n  onMiss: passthrough\n", flags: []string{"--on-miss", "fail"}, onMiss: "fail"},
 		{name: "keploy.yml mock.onMiss spelled loosely", yml: "mock:\n  onMiss: \" Record \"\n", onMiss: "record"},
 		{name: "MOCK_ONMISS, no keploy.yml onMiss", yml: "mock:\n  name: orders\n", env: map[string]string{"MOCK_ONMISS": "record"}, onMiss: "record"},
 		{name: "keploy.yml mock.onMiss unknown", yml: "mock:\n  onMiss: retry\n", errContains: `invalid on-miss value "retry"`},
 		{name: "--on-miss unknown over keploy.yml", yml: "mock:\n  onMiss: record\n", flags: []string{"--on-miss", "retry"}, errContains: `invalid on-miss value "retry"`},
-		{name: "neither set", yml: "mock:\n  name: orders\n", strict: false, onMiss: "fail"},
+		{name: "neither set", yml: "mock:\n  name: orders\n", strict: false, strictExplicit: false, onMiss: "fail"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			viper.Reset()
@@ -127,8 +129,9 @@ func TestMockReplayStrictAndOnMissRespectKeployYml(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ValidateFlags: %v", err)
 			}
-			if cfg.Mock.Strict != tc.strict || cfg.Mock.OnMiss != tc.onMiss {
-				t.Fatalf("mock.strict = %v, mock.onMiss = %q; want %v, %q", cfg.Mock.Strict, cfg.Mock.OnMiss, tc.strict, tc.onMiss)
+			if cfg.Mock.Strict != tc.strict || cfg.Mock.StrictExplicit != tc.strictExplicit || cfg.Mock.OnMiss != tc.onMiss {
+				t.Fatalf("mock.strict = %v (explicit=%v), mock.onMiss = %q; want %v (explicit=%v), %q",
+					cfg.Mock.Strict, cfg.Mock.StrictExplicit, cfg.Mock.OnMiss, tc.strict, tc.strictExplicit, tc.onMiss)
 			}
 		})
 	}

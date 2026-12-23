@@ -1073,25 +1073,25 @@ func TestResolveTestOutcome(t *testing.T) {
 			want: testOutcome{
 				Status: models.TestStatusFailed, FailsTestSet: true,
 				RecordMismatch: true, Log: mismatchLogVetoedFailure,
-				VetoFlags: "exact serving", DepAssertFail: true,
+				VetoFlags: "--assert-dependencies", DepAssertFail: true,
 			},
 		},
 		{
-			name:            "response failed, --strict-failure: FAILED, and the log names exact serving",
+			name:            "response failed, --strict-failure: FAILED, and the log names --strict-failure",
 			mockSetMismatch: true, strictFailure: true,
 			want: testOutcome{
 				Status: models.TestStatusFailed, FailsTestSet: true,
 				RecordMismatch: true, Log: mismatchLogVetoedFailure,
-				VetoFlags: "exact serving",
+				VetoFlags: "--strict-failure",
 			},
 		},
 		{
-			name:            "both vetoes are named exact serving",
+			name:            "both vetoes are named together",
 			mockSetMismatch: true, assertDependencies: true, strictFailure: true,
 			want: testOutcome{
 				Status: models.TestStatusFailed, FailsTestSet: true,
 				RecordMismatch: true, Log: mismatchLogVetoedFailure,
-				VetoFlags: "exact serving", DepAssertFail: true,
+				VetoFlags: "--assert-dependencies, --strict-failure", DepAssertFail: true,
 			},
 		},
 	}
@@ -1717,9 +1717,9 @@ func TestVetoFlagName(t *testing.T) {
 		want          string
 	}{
 		{want: ""},
-		{depAssertFail: true, want: "exact serving"},
-		{strictFailure: true, want: "exact serving"},
-		{depAssertFail: true, strictFailure: true, want: "exact serving"},
+		{depAssertFail: true, want: "--assert-dependencies"},
+		{strictFailure: true, want: "--strict-failure"},
+		{depAssertFail: true, strictFailure: true, want: "--assert-dependencies, --strict-failure"},
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, vetoFlagName(tt.depAssertFail, tt.strictFailure))

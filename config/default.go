@@ -257,9 +257,9 @@ func New() *Config {
 	config.Agent.EnableIPv6Redirect = true
 	// Proven exact-serving invariants are always on, even for callers like
 	// `keploy agent` that skip CLI deleted-setting validation.
+	// CompareAll and StrictFailure keep their v3.13.23 defaults (false; cloud
+	// replay defaults StrictFailure=true unless explicitly overridden).
 	config.Test.StrictMockWindow = true
-	config.Test.CompareAll = true
-	config.Test.StrictFailure = true
 	config.Test.AssertDependencies = true
 	return config
 }

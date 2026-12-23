@@ -82,31 +82,24 @@ var (
 			},
 		},
 		{
-			Row:     "proven-default flip (always on)",
-			Flags:   []string{"compare-all", "strict-failure", "assert-dependencies"},
-			Keys:    []string{"test.compareAll", "compareAll", "test.strictFailure", "strictFailure", "test.assertDependencies", "assertDependencies", "test.strictMockWindow", "strictMockWindow"},
-			EnvVars: []string{"KEPLOY_STRICT_MOCK_WINDOW"},
-			OldDefaults: map[string][]string{
-				"test.compareAll": {"false", "0"},
-				"compareAll":      {"false", "0"},
-			},
+			Row:           "proven-default flip (always on)",
+			Flags:         []string{"assert-dependencies"},
+			Keys:          []string{"test.assertDependencies", "assertDependencies", "test.strictMockWindow", "strictMockWindow"},
+			EnvVars:       []string{"KEPLOY_STRICT_MOCK_WINDOW"},
 			WarnWhenFalse: true,
 			Instead:       "this check is always on in proven exact serving; remove this key/env override",
 			Ignore: func(cfg *config.Config) {
-				cfg.Test.CompareAll = true
-				cfg.Test.StrictFailure = true
 				cfg.Test.AssertDependencies = true
 				cfg.Test.StrictMockWindow = true
 			},
 		},
 		{
 			Row:     "proven-default flip (mock replay)",
-			Flags:   []string{"strict", "run-only"},
-			Keys:    []string{"mock.strict", "mock.runOnly"},
-			EnvVars: []string{"MOCK_STRICT", "MOCK_RUNONLY"},
-			Instead: "keploy mock replay fails on every unanswered call by default; select tests with your own test command and remove this deprecated key",
+			Flags:   []string{"run-only"},
+			Keys:    []string{"mock.runOnly"},
+			EnvVars: []string{"MOCK_RUNONLY"},
+			Instead: "select tests with your own test command and remove this deprecated key",
 			Ignore: func(cfg *config.Config) {
-				cfg.Mock.Strict = false
 				cfg.Mock.RunOnly = nil
 			},
 		},

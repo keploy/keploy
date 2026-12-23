@@ -134,6 +134,21 @@ func (c UnmatchedCall) CountsAgainstTest() bool {
 	return c.Answer == "" && !c.Background && !strings.EqualFold(c.Protocol, "DNS") && c.MatchPhase != MatchPhaseNoRequest
 }
 
+// StrictValueRefusal reports whether this counted miss is a call strict
+// matching refused because a recorded counterpart of the same shape/route
+// differed in a real value (MatchPhaseBody, MatchPhaseStrict, or
+// MatchPhaseVariable), as opposed to a call without any recorded counterpart.
+func (c UnmatchedCall) StrictValueRefusal() bool {
+	if !c.CountsAgainstTest() {
+		return false
+	}
+	switch c.MatchPhase {
+	case MatchPhaseBody, MatchPhaseStrict, MatchPhaseVariable:
+		return true
+	}
+	return false
+}
+
 // CountsAgainstTest is UnmatchedCall.CountsAgainstTest for the report a miss
 // is made from, for the places that hold the report and not the call.
 func (r *MockMismatchReport) CountsAgainstTest() bool {

@@ -4710,7 +4710,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			failedOnItsOwn := earlyMissed > 0 || lostCapture || mockSetMismatch
 			// A matching answer does not pass a test the verdict fails anyway.
 			// Its comparison prints no pass line; it is compared as before.
-			noPassLine := failedOnItsOwn || resolveTestOutcome(true, mockSetMismatch, r.config.Test.NoiseStrict(), true, true).Status != models.TestStatusPassed
+			noPassLine := failedOnItsOwn || resolveTestOutcome(true, mockSetMismatch, r.config.Test.NoiseStrict(), true, r.strictFailure()).Status != models.TestStatusPassed
 
 			switch testCase.Kind {
 			case models.HTTP:
@@ -4850,7 +4850,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				f2dExcused = nil
 				f2dNotices = nil
 			}
-			outcome := resolveTestOutcome(testPass, mockSetMismatch, r.config.Test.NoiseStrict(), true, true)
+			outcome := resolveTestOutcome(testPass, mockSetMismatch, r.config.Test.NoiseStrict(), true, r.strictFailure())
 			// A template failure is never demoted to OBSOLETE.
 			outcome = keepTemplateFailure(outcome, len(templateFailures) > 0)
 			// Under D5 (decision (f)), outgoing mock misses in T1 record/test
@@ -6079,14 +6079,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						zap.String("kept_failed_by", reason),
 						zap.Strings("expectedMocks", reportedExpected),
 						zap.Strings("actualMocks", mockNames))
-				} else {
-					// A failed answer is FAILED whatever the mock set did: the
-					// set's other consumption (a session-tier mock it shares) is
-					// no reason to re-record it.
+				} else if r.strictFailure() {
+					// Under --strict-failure, a failed answer is FAILED
+					// whatever the mock set did: the set's other consumption
+					// (a session-tier mock it shares) is no reason to re-record it.
 					r.logger.Error(formatVetoedFailureMessage(tc, httpResp, streamRead.calls),
 						zap.String("testcase", tc.Name),
 						zap.String("testset", testSetID),
 						zap.String("kept_failed_by", vetoFlagName(false, true)),
+						zap.Strings("expectedMocks", reportedExpected),
+						zap.Strings("actualMocks", mockNames))
+				} else {
+					r.logger.Error("mock mapping mismatch detected for streaming testcase; marking as obsolete",
+						zap.String("testcase", tc.Name),
+						zap.String("testset", testSetID),
 						zap.Strings("expectedMocks", reportedExpected),
 						zap.Strings("actualMocks", mockNames))
 				}
@@ -6131,6 +6137,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				} else {
 					delete(fewerIdenticalReadsByTest, tc.Name)
 				}
+			} else if mockSetMismatch && !r.strictFailure() && len(streamTemplateFailures) == 0 && len(streamUnconsumed) == 0 && streamCallsMissed == 0 && !streamLostCapture {
+				delete(fewerIdenticalReadsByTest, tc.Name)
+				testStatus = models.TestStatusObsolete
+				obsolete++
 			} else {
 				delete(fewerIdenticalReadsByTest, tc.Name)
 				testStatus = models.TestStatusFailed

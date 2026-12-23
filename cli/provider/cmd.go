@@ -599,6 +599,8 @@ func (c *CmdConfigurator) AddUncommonFlags(cmd *cobra.Command) {
 		cmd.Flags().String("coverage-report-path", c.cfg.Test.CoverageReportPath, "Write a go coverage profile to the file in the given directory.")
 		cmd.Flags().VarP(&c.cfg.Test.Language, "language", "l", "Application programming language")
 		cmd.Flags().Bool("ignore-ordering", c.cfg.Test.IgnoreOrdering, "Ignore ordering of array in response")
+		cmd.Flags().Bool("compare-all", false, "Compare all response body types including non-JSON (default: false: a non-JSON body of the recorded kind passes with a notice naming the field; true compares every body)")
+		cmd.Flags().Bool("strict-failure", c.cfg.Test.StrictFailure, "Mark response-failing tests as FAILED even if the consumed mock set also diverged from the recorded mapping (default: false on test/console, true on cloud replay; when false, such tests are demoted to OBSOLETE as in v3.13.23)")
 		cmd.Flags().Bool("skip-coverage", c.cfg.Test.SkipCoverage, "skip code coverage computation while running the test cases")
 		cmd.Flags().String("jacoco-agent-path", c.cfg.Test.JacocoAgentPath, "Only applicable for test coverage for Java projects. You can override the jacoco agent jar by proving its path")
 		cmd.Flags().String("base-path", c.cfg.Test.BasePath, "Custom api basePath/origin to replace the actual basePath/origin in the testcases; App flag is ignored and app will not be started & instrumented when this is set since the application running on a different machine. Write it as an http or https URL with a host (http://staging:8080/api) or as a path prefix (/api). Its host and port are where the HTTP tests are sent, under that host's name (test.host is not used, a test.port still replaces the port); gRPC tests go to that host on the port they were recorded on (or test.grpcPort). For gRPC tests recorded over TLS whose app answers without TLS, name the gRPC app's own host and port (http://H:<gRPC port>) and pass --port for the HTTP tests. No outgoing call is mocked")
@@ -638,6 +640,8 @@ func aliasNormalizeFunc(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		"coverageReportPath":        "coverage-report-path",
 		"language":                  "language",
 		"ignoreOrdering":            "ignore-ordering",
+		"compareAll":                "compare-all",
+		"strictFailure":             "strict-failure",
 		"coverage":                  "coverage",
 		"goCoverage":                "go-coverage",
 		"basePath":                  "base-path",
@@ -2145,6 +2149,28 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			// the config file doesn't set the key — otherwise the flag's
 			// default would silently clobber a yaml-only configuration
 			// (same guard pattern as disable-mapping above).
+			if cmd.Flags().Changed("compare-all") {
+				c.cfg.Test.CompareAll, err = cmd.Flags().GetBool("compare-all")
+				if err != nil {
+					errMsg := "failed to read the --compare-all flag; check the flag name with --help and confirm this command supports it"
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
+				}
+			} else if !viper.IsSet("test.compareAll") && viper.IsSet("compareAll") {
+				c.cfg.Test.CompareAll = viper.GetBool("compareAll")
+			}
+
+			if cmd.Flags().Changed("strict-failure") {
+				c.cfg.Test.StrictFailure, err = cmd.Flags().GetBool("strict-failure")
+				if err != nil {
+					errMsg := "failed to read the --strict-failure flag; check the flag name with --help and confirm this command supports it"
+					utils.LogError(c.logger, err, errMsg)
+					return errors.New(errMsg)
+				}
+			} else if !viper.IsSet("test.strictFailure") && viper.IsSet("strictFailure") {
+				c.cfg.Test.StrictFailure = viper.GetBool("strictFailure")
+			}
+
 			if cmd.Flags().Changed("schema-noise-strict") || !viper.IsSet("test.schemaNoiseStrict") {
 				c.cfg.Test.SchemaNoiseStrict, err = cmd.Flags().GetBool("schema-noise-strict")
 				if err != nil {
@@ -2785,6 +2811,7 @@ func (c *CmdConfigurator) addMockFlags(cmd *cobra.Command) error {
 		cmd.Flags().Bool("ignore-static-assets", c.cfg.Record.IgnoreStaticAssets, "Skip recording successful GET/HEAD web static asset responses (CSS, JS, fonts, images, audio, video) as test cases when --record-requests is enabled")
 	case "replay":
 		cmd.Flags().String("on-miss", c.cfg.Mock.OnMiss, "What to do when an outgoing call matches no recorded mock: fail | passthrough | record")
+		cmd.Flags().Bool("strict", c.cfg.Mock.Strict, "Exit non-zero if any call missed its recorded mock (default: false: unrecorded calls print and keep the test command's exit code, while calls strict matching refused because a recorded call differed in a real value stay red unless --strict=false is explicitly set)")
 		cmd.Flags().Bool("emit-mock-events", c.cfg.Mock.EmitMockEvents, "Log one line per mock as it is first served (stdout; stderr under --json)")
 		cmd.Flags().Uint64P("delay", "d", 0, "Seconds to wait for the runner to be ready before it starts issuing calls")
 		cmd.Flags().Float64("min-coverage", c.cfg.Mock.MinCoverage, "Fail the replay when the test run covers less than this percentage of the code, from the coverage report the test command writes (0 disables)")
@@ -3058,6 +3085,33 @@ func (c *CmdConfigurator) validateMockFlags(ctx context.Context, cmd *cobra.Comm
 			return fmt.Errorf("invalid on-miss value %q (--on-miss, or mock.onMiss in keploy.yml): allowed values are fail, passthrough, record", onMiss)
 		}
 		c.cfg.Mock.OnMiss = onMiss
+
+		strictFlagChanged := cmd.Flags().Changed("strict")
+		strictConfigSet := viper.InConfig("mock.strict") || viper.InConfig("strict")
+		strictEnvVal, strictInEnv := os.LookupEnv("MOCK_STRICT")
+		keployMockStrictEnv, keployMockStrictInEnv := os.LookupEnv("KEPLOY_MOCK_STRICT")
+		c.cfg.Mock.StrictExplicit = strictFlagChanged || strictConfigSet || (strictInEnv && strings.TrimSpace(strictEnvVal) != "") || (keployMockStrictInEnv && strings.TrimSpace(keployMockStrictEnv) != "")
+		switch {
+		case strictFlagChanged:
+			strictVal, err := cmd.Flags().GetBool("strict")
+			if err != nil {
+				utils.LogError(c.logger, err, "failed to get the strict flag")
+				return errors.New("failed to get the strict flag")
+			}
+			c.cfg.Mock.Strict = strictVal
+		case strictInEnv && strings.TrimSpace(strictEnvVal) != "":
+			if v, err := strconv.ParseBool(strings.TrimSpace(strictEnvVal)); err == nil {
+				c.cfg.Mock.Strict = v
+			}
+		case keployMockStrictInEnv && strings.TrimSpace(keployMockStrictEnv) != "":
+			if v, err := strconv.ParseBool(strings.TrimSpace(keployMockStrictEnv)); err == nil {
+				c.cfg.Mock.Strict = v
+			}
+		case viper.InConfig("mock.strict"):
+			c.cfg.Mock.Strict = viper.GetBool("mock.strict")
+		case viper.InConfig("strict"):
+			c.cfg.Mock.Strict = viper.GetBool("strict")
+		}
 
 		// Guarded on Changed||!IsSet for the reason spelled out for
 		// schema-noise-detection above: AddFlags captured this flag's default

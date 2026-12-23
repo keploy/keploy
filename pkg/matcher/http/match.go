@@ -290,13 +290,16 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 	// computed FROM those bytes.
 	bodyActuallyCompared := false
 
-	// A body that is no JSON is compared byte for byte with --compare-all, (every
-	// part of a response is compared there), and whenever the recorded and the
-	// live body differ in kind: JSON against no JSON, or an empty body against a
-	// non-empty one. Left uncompared, a test that recorded {"n":7} passed on the
-	// app's 200 with keploy's plain-text "no matching mock" in its place, or with
-	// no body at all.
+	// A body that is no JSON is compared byte for byte with --compare-all, and
+	// whenever the recorded and the live body differ in kind: JSON against no
+	// JSON, or an empty body against a non-empty one. Left uncompared, a test
+	// that recorded {"n":7} passed on the app's 200 with keploy's plain-text
+	// "no matching mock" in its place, or with no body at all. With
+	// --compare-all false (the v3.13.23 default), a non-JSON body of the
+	// recorded kind passes and emits a notice naming the field when it differs.
 	expectedJSON := jsonValid234([]byte(tc.HTTPResp.Body))
+	kindDiffers := expectedJSON != (bodyType == models.JSON) || (tc.HTTPResp.Body == "") != (actualResponse.Body == "")
+	compareNonJSON := compareAll || kindDiffers
 
 	var jsonComparisonResult matcherUtils.JSONComparisonResult
 	if undecodedBody {
@@ -328,11 +331,24 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		// app's answers.
 		logger.Debug("compared bodies", zap.Int("expected_bytes", len(cleanExp)), zap.Int("actual_bytes", len(cleanAct)))
 	} else if !skipBody {
-		bodyActuallyCompared = true
-		// A body that is a presigned URL is compared but for its
-		// signature and session token (matcher presigned.go).
-		if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
-			pass = false
+		if !compareNonJSON && bodyType != models.JSON {
+			if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
+				logger.Warn("non-JSON response body differed, passing because --compare-all is false (pass --compare-all=true to compare non-JSON bodies)",
+					zap.String("testcase", tc.Name),
+					zap.String("field", "body"),
+					zap.String("bodyType", string(bodyType)),
+					zap.Int("expected_bytes", len(tc.HTTPResp.Body)),
+					zap.Int("actual_bytes", len(actualResponse.Body)))
+			} else {
+				logger.Debug("Skipping body comparison for non-JSON response", zap.String("bodyType", string(bodyType)))
+			}
+		} else {
+			bodyActuallyCompared = true
+			// A body that is a presigned URL is compared but for its
+			// signature and session token (matcher presigned.go).
+			if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
+				pass = false
+			}
 		}
 	}
 

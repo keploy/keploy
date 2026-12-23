@@ -67,8 +67,8 @@ func TestMatch_ProvenSwitchComparesANonJSONBody(t *testing.T) {
 		return ok
 	}
 
-	if match(other, false) {
-		t.Fatal("a non-JSON body that differs matched")
+	if !match(other, false) {
+		t.Fatal("without --compare-all a non-JSON body of the recorded kind must pass with a notice as in v3.13.23")
 	}
 	if !match(same, false) {
 		t.Fatal("the recorded non-JSON body did not match")
@@ -114,11 +114,16 @@ func TestMatch_ATextBodyThatChangedFailsOnlyUnderTheSwitch(t *testing.T) {
 	}
 
 	ok, res := match(&models.TestCase{Name: "text", HTTPResp: exp})
-	if ok || res.BodyResult[0].Normal {
-		t.Fatal("a text body that changed passed")
+	if !ok || !res.BodyResult[0].Normal {
+		t.Fatal("without --compare-all a text body of the recorded kind must pass as in v3.13.23")
 	}
-	if contentLengthNormal(res) {
-		t.Fatal("KEPLOY_PROVEN=1: the Content-Length of a text body that changed was excused")
+	if !contentLengthNormal(res) {
+		t.Fatal("without --compare-all the Content-Length of an uncompared text body must be excused")
+	}
+
+	actDiff := resp(noMock, "text/plain")
+	if okStrict, resStrict := Match(&models.TestCase{Name: "text", HTTPResp: exp}, &actDiff, nil, true, true, zap.NewNop(), false); okStrict || resStrict.BodyResult[0].Normal {
+		t.Fatal("with --compare-all=true a text body that changed must fail")
 	}
 
 	noised := &models.TestCase{Name: "noised", HTTPResp: exp, Noise: map[string][]string{"body": {}}}

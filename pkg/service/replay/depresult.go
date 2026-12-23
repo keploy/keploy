@@ -699,6 +699,10 @@ type testOutcome struct {
 //
 // Nothing here is reachable unless mockSetMismatch is true, which is itself
 // gated on depAssertionValid at the call site.
+func (r *Replayer) strictFailure() bool {
+	return r != nil && r.config != nil && r.config.Test.StrictFailure
+}
+
 func resolveTestOutcome(responseMatched, mockSetMismatch, schemaNoiseStrict, assertDependencies, strictFailure bool) testOutcome {
 	depAssertFail := dependencyAssertionRejects(mockSetMismatch, assertDependencies)
 	out := testOutcome{DepAssertFail: depAssertFail}
@@ -859,8 +863,13 @@ func recordUnexercised(set map[string]models.TestStatus, name string, status mod
 // verdict, so the log tells the user which knob to look at instead of pointing
 // them at re-recording.
 func vetoFlagName(depAssertFail, strictFailure bool) string {
-	if depAssertFail || strictFailure {
-		return "exact serving"
+	switch {
+	case depAssertFail && strictFailure:
+		return "--assert-dependencies, --strict-failure"
+	case depAssertFail:
+		return "--assert-dependencies"
+	case strictFailure:
+		return "--strict-failure"
 	}
 	return ""
 }

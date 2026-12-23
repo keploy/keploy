@@ -480,17 +480,22 @@ func TestRunTestSet_AStreamedTestWithAnUnconsumedTestMockIsNeverObsolete(t *test
 	}
 }
 
-// The veto of an OBSOLETE demotion names "exact serving", whatever flags were
-// passed.
+// vetoFlagName names the restored flag(s) that kept a response-failing test
+// FAILED instead of demoting it to OBSOLETE (Case 40h).
 func TestVetoFlagNameNamesTheSwitch(t *testing.T) {
-	const want = "exact serving"
-	for _, v := range [][2]bool{{true, false}, {false, true}, {true, true}} {
-		if got := vetoFlagName(v[0], v[1]); got != want {
-			t.Fatalf("vetoFlagName%v = %q, want %q", v, got, want)
-		}
+	cases := []struct {
+		dep, strict bool
+		want        string
+	}{
+		{true, false, "--assert-dependencies"},
+		{false, true, "--strict-failure"},
+		{true, true, "--assert-dependencies, --strict-failure"},
+		{false, false, ""},
 	}
-	if got := vetoFlagName(false, false); got != "" {
-		t.Fatalf("vetoFlagName with no veto = %q, want none", got)
+	for _, c := range cases {
+		if got := vetoFlagName(c.dep, c.strict); got != c.want {
+			t.Fatalf("vetoFlagName(%v, %v) = %q, want %q", c.dep, c.strict, got, c.want)
+		}
 	}
 }
 
@@ -774,29 +779,42 @@ func TestRunTestSetTalliesWithTheRowsCompleteness(t *testing.T) {
 	}
 }
 
-// A streamed test whose answer is wrong is FAILED under the switch, whatever
-// its mock set did: here it made its recorded call and a session-tier call
-// another test owns, which the switch counts (consumedOutsideAssertion), so
-// its mock set diverges. Demoting it to OBSOLETE would pass a set that fails
-// with the switch off.
+// A streamed test whose answer is wrong and whose mock set diverged is demoted
+// to OBSOLETE when --strict-failure is false (default, matching v3.13.23), and
+// stays FAILED naming "--strict-failure" when --strict-failure is true.
 func TestRunTestSet_AStreamedWrongAnswerIsNeverObsoleteUnderTheSwitch(t *testing.T) {
-	h := newPartialRunHarness(t, 1, 0)
-	h.streaming("test-1")
-	mappedTo(h, sessionTierHTTP("mock-1"))
-	session := func(name string) models.MockState {
-		return models.MockState{Name: name, Kind: models.HTTP, Type: "HTTP_CLIENT", Lifetime: models.LifetimeSession}
-	}
-	h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-1": true}, consumed: []models.MockState{session("mock-1"), session("mock-x")}}
-	core, logs := observer.New(zap.InfoLevel)
-	h.replayer.logger = zap.New(core)
+	for _, tc := range []struct {
+		name          string
+		strictFailure bool
+		wantTest      models.TestStatus
+		wantSet       models.TestSetStatus
+	}{
+		{"default strictFailure=false demotes to OBSOLETE", false, models.TestStatusObsolete, models.TestSetStatusPassed},
+		{"strictFailure=true keeps FAILED", true, models.TestStatusFailed, models.TestSetStatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPartialRunHarness(t, 1, 0)
+			h.replayer.config.Test.StrictFailure = tc.strictFailure
+			h.streaming("test-1")
+			mappedTo(h, sessionTierHTTP("mock-1"))
+			session := func(name string) models.MockState {
+				return models.MockState{Name: name, Kind: models.HTTP, Type: "HTTP_CLIENT", Lifetime: models.LifetimeSession}
+			}
+			h.replayer.hookImpl = prHooks{wrongBody: map[string]bool{"test-1": true}, consumed: []models.MockState{session("mock-1"), session("mock-x")}}
+			core, logs := observer.New(zap.InfoLevel)
+			h.replayer.logger = zap.New(core)
 
-	status := h.run(t)
-	if got := resultOf(t, h, "test-1"); got.Status != models.TestStatusFailed || status != models.TestSetStatusFailed {
-		t.Fatalf("test %s, set %s; a wrong answer must fail the test and its set", got.Status, status)
-	}
-	said := logs.FilterMessageSnippet("mock mapping diverged (kept FAILED)").All()
-	if len(said) != 1 || said[0].ContextMap()["kept_failed_by"] != "exact serving" {
-		t.Fatalf("the mismatch was said %+v; want once, kept FAILED, naming exact serving", said)
+			status := h.run(t)
+			if got := resultOf(t, h, "test-1"); got.Status != tc.wantTest || status != tc.wantSet {
+				t.Fatalf("test %s, set %s; want test=%s set=%s", got.Status, status, tc.wantTest, tc.wantSet)
+			}
+			if tc.strictFailure {
+				said := logs.FilterMessageSnippet("mock mapping diverged (kept FAILED)").All()
+				if len(said) != 1 || said[0].ContextMap()["kept_failed_by"] != "--strict-failure" {
+					t.Fatalf("the mismatch was said %+v; want once, kept FAILED, naming --strict-failure", said)
+				}
+			}
+		})
 	}
 }
 

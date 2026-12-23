@@ -413,6 +413,12 @@ type MockCmd struct {
 	// lookup's, or one on a connection whose client sent nothing
 	// (models.UnmatchedCall.CountsAgainstTest).
 	Strict bool `json:"strict" yaml:"strict" mapstructure:"strict"`
+	// StrictExplicit records whether Strict was explicitly supplied via
+	// --strict, mock.strict in keploy.yml, or MOCK_STRICT, distinguishing
+	// unset (default false, where strict value refusals stay red) from an
+	// explicit --strict=false (which returns the test command's exit code with
+	// one notice while keeping refused calls refused).
+	StrictExplicit bool `json:"-" yaml:"-" mapstructure:"-"`
 	// Local forces the file-backed store even when a cloud registry is
 	// configured (enterprise). Registry-first by default; --local opts out.
 	Local bool `json:"local" yaml:"local" mapstructure:"local"`
@@ -650,7 +656,7 @@ type Test struct {
 	MockNoiseStrict bool `json:"mockNoiseStrict" yaml:"mockNoiseStrict" mapstructure:"mockNoiseStrict"`
 	// Deprecated: use MockNoiseStrict.
 	SchemaNoiseStrict           bool          `json:"schemaNoiseStrict" yaml:"schemaNoiseStrict" mapstructure:"schemaNoiseStrict"`                                                   // replay-path enforcement: for a mock that already carries learned req_body_noise, match strictly — every request-body field must match except the learned-noise paths, so a non-noise drift fails the match. Left false on the auto-replay path so it can still learn noise leniently. Available to any parser implementing the shared schema-noise adapter.
-	StrictFailure               bool          `json:"strictFailure" yaml:"strictFailure" mapstructure:"strictFailure"`                                                               // Always true in exact serving (proven-default flip); response failures are always FAILED.
+	StrictFailure               bool          `json:"strictFailure" yaml:"strictFailure" mapstructure:"strictFailure"`                                                               // Default false on test/console/keploy.yml (true on cloud replay); when false, response-failing tests with diverged mappings are marked OBSOLETE as in v3.13.23.
 	AssertDependencies          bool          `json:"assertDependencies" yaml:"assertDependencies" mapstructure:"assertDependencies"`                                                // Always true in exact serving (proven-default flip); recorded per-test dependencies are always asserted.
 	StrictMockWindow            bool          `json:"strictMockWindow" yaml:"strictMockWindow" mapstructure:"strictMockWindow"`                                                      // Always true in exact serving (proven-default flip); strict per-test mock window containment is always on.
 	KeepAppAlive                bool          `json:"keepAppAlive" yaml:"keepAppAlive" mapstructure:"keepAppAlive"`                                                                  // Start the user app ONCE on the outer errgroup at Start() time instead of restarting it per test-set. Skips the per-test-set RunApplication spawn + NotifyGracefulShutdown (reuses the existing serveTest gating) and skips the --delay wait on every test-set after the first (the app is already warm after the boundary). Matches the production globality autoreplay shape where a single user-app process serves every test-set back-to-back; required for cross-test-set bugs that need a long-lived TCP connection (asyncpg pool, JDBC HikariCP pool, etc.) to surface — see keploy/integrations#203 for the session-tier staleness case. Works for every cmdType that manages a user application (docker-compose, docker-run, docker-start, native); cmdType == Empty (no -c) short-circuits the one-shot spawn since there's nothing to manage. Default FALSE preserves the historical per-test-set restart behaviour.

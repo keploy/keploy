@@ -258,14 +258,14 @@ func TestMatch_CompareAll_Disabled(t *testing.T) {
 	}
 	noiseConfig := map[string]map[string][]string{}
 
-	// Act - proven exact serving always compares non-JSON bodies even when compareAll=false.
+	// Act - with compareAll=false (v3.13.23 default), non-JSON same-kind diff passes with a notice.
 	pass, result := Match(tc, actualResponse, noiseConfig, false, false, logger, true)
 
-	// Assert - must fail because non-JSON body comparison is always enabled.
-	assert.False(t, pass, "Should fail because non-JSON bodies are always compared")
+	// Assert - passes because compareAll is false and both bodies are non-JSON.
+	assert.True(t, pass, "Should pass because compareAll is false and both bodies are non-JSON")
 	require.NotNil(t, result)
 	assert.True(t, result.StatusCode.Normal)
-	assert.False(t, result.BodyResult[0].Normal)
+	assert.True(t, result.BodyResult[0].Normal)
 }
 
 // TestMatch_CompareAll_Enabled tests that when compareAll is true,

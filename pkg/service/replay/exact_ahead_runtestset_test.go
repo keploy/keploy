@@ -262,9 +262,9 @@ func aheadRun(t *testing.T, o aheadOpts) ([]string, *tmplHarness, *aheadInstr) {
 	}
 	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 		for _, p := range []string{"/a", "/b", "/c"} {
-			body := p[1:]
+			body := `{"v":"` + p[1:] + `"}`
 			if p == "/a" {
-				body = "not a" // test-1 fails every time: the passing ones run again
+				body = `{"v":"not a"}` // test-1 fails every time: the passing ones run again
 			}
 			path := p
 			mux.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
@@ -292,9 +292,9 @@ func aheadRun(t *testing.T, o aheadOpts) ([]string, *tmplHarness, *aheadInstr) {
 		}
 	})
 	cases := []*models.TestCase{
-		tmplCase(1, app.addr, "GET", "/a", nil, "", recorded(200, nil, "a", nil)),
-		tmplCase(2, app.addr, "GET", "/b", nil, "", recorded(200, nil, "b", nil)),
-		tmplCase(3, app.addr, "GET", "/c", nil, "", recorded(200, nil, "c", nil)),
+		tmplCase(1, app.addr, "GET", "/a", nil, "", recorded(200, nil, `{"v":"a"}`, nil)),
+		tmplCase(2, app.addr, "GET", "/b", nil, "", recorded(200, nil, `{"v":"b"}`, nil)),
+		tmplCase(3, app.addr, "GET", "/c", nil, "", recorded(200, nil, `{"v":"c"}`, nil)),
 		// Streaming test cases: deferred to the pass after the cycles.
 		tmplCase(4, app.addr, "GET", "/d", nil, "", models.HTTPResp{StatusCode: 200,
 			Header: map[string]string{"Content-Type": "application/x-ndjson"}, Body: "{\"d\":1}\n"}),
@@ -304,7 +304,7 @@ func aheadRun(t *testing.T, o aheadOpts) ([]string, *tmplHarness, *aheadInstr) {
 	if o.earlyStream {
 		cases[2] = tmplCase(3, app.addr, "GET", "/d", nil, "", models.HTTPResp{StatusCode: 200,
 			Header: map[string]string{"Content-Type": "application/x-ndjson"}, Body: "{\"d\":1}\n"})
-		cases[3] = tmplCase(4, app.addr, "GET", "/c", nil, "", recorded(200, nil, "c", nil))
+		cases[3] = tmplCase(4, app.addr, "GET", "/c", nil, "", recorded(200, nil, `{"v":"c"}`, nil))
 	}
 	conf := &tmplConf{}
 	for _, tc := range cases {

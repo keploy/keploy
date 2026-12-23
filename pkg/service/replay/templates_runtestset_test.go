@@ -3340,8 +3340,9 @@ func TestRunTestSet_ATemplateFailureIsNeverDemotedToObsolete(t *testing.T) {
 			if len(said) != 1 {
 				t.Fatalf("the mismatch was said %d time(s); want once, as FAILED", len(said))
 			}
-			if reason := fmt.Sprint(said[0].ContextMap()["kept_failed_by"]); reason != "exact serving" {
-				t.Errorf("the line gives kept_failed_by %q; want %q", reason, "exact serving")
+			wantReason := vetoFlagName(true, c.strict)
+			if reason := fmt.Sprint(said[0].ContextMap()["kept_failed_by"]); reason != wantReason {
+				t.Errorf("the line gives kept_failed_by %q; want %q", reason, wantReason)
 			}
 			// The diverged mock set is still recorded for the end-of-run
 			// mismatch table, as for any failure it would have demoted.
