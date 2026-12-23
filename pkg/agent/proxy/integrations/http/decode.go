@@ -323,26 +323,38 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			}
 			if rule, matched := passThroughEgressDecision(opts, ptHost, ptPort, input.method, input.url, request.Header); matched {
 				mode := rule.Mode
-				out := []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
 				served := "synthetic-200"
 				// Serve a recorded mock when one exists — for recordOne always, and
 				// for skip too: an existing test-set may have legitimately recorded
 				// this endpoint (before it became a skip default), and synthesizing a
 				// 200 over it would change replay behaviour on unchanged test data.
 				// Non-consuming; falls back to the synthetic 200 when nothing matches.
-				if recorded := h.serveOnePassThroughMock(mockDb, input, ptHost, ptPort, rule.QueryKeys); recorded != nil {
-					out = recorded
+				var werr error
+				var isWriteErr bool
+				logPassthrough := func(int, int64) {
+					if ce := h.Logger.Check(zap.DebugLevel, "egress passthrough: serving without mock match"); ce != nil {
+						ce.Write(zap.String("mode", string(mode)), zap.String("served", served),
+							zap.String("path", utils.URLPathShape(input.url)), zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+					}
+				}
+				if recorded := h.findPassThroughMock(mockDb, input, ptHost, ptPort, rule.QueryKeys); recorded != nil {
 					served = "recorded"
+					_, isWriteErr, werr = h.writeMockResponseBefore(ctx, clientConn, recorded, logPassthrough)
+				} else {
+					logPassthrough(http.StatusOK, 0)
+					_, werr = clientConn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+					isWriteErr = werr != nil
 				}
-				if ce := h.Logger.Check(zap.DebugLevel, "egress passthrough: serving without mock match"); ce != nil {
-					ce.Write(zap.String("mode", string(mode)), zap.String("served", served),
-						zap.String("path", utils.URLPathShape(input.url)), zap.Any("metadata", utils.GetReqMeta(ctx, request)))
-				}
-				if _, werr := clientConn.Write(out); werr != nil {
+				if werr != nil {
 					if ctx.Err() != nil {
 						return
 					}
-					utils.LogError(h.Logger, werr, "egress passthrough: failed to write response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+					if !isWriteErr {
+						_ = clientConn.Close()
+						utils.LogError(h.Logger, werr, "egress passthrough: failed to read or serialize recorded response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+					} else {
+						utils.LogError(h.Logger, werr, "egress passthrough: failed to write response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+					}
 					errCh <- werr
 					return
 				}
@@ -433,14 +445,8 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 								}
 							}
 							wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, recorded)
-							out, serr := h.buildMockResponseBytes(recorded)
-							if serr != nil {
-								wireTee.finish(false)
-								failAsync(serr, "async: failed to serialize recorded delivery")
-								return
-							}
-							nWritten, werr := writeConn.Write(out)
-							wireTee.finish(werr == nil && nWritten == len(out))
+							_, werr := h.writeMockResponse(ctx, writeConn, recorded)
+							wireTee.finish(werr == nil)
 							if werr != nil {
 								failAsync(werr, "async: failed to write delivery to client")
 								return
@@ -672,6 +678,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				errCh <- io.EOF
 				return
 			}
+			ambiguousRedacted := false
+			if errors.Is(err, errAmbiguousRedactedURL) {
+				ambiguousRedacted = true
+				ok, stub, err = false, nil, nil
+			}
 			if err != nil {
 				utils.LogError(h.Logger, err, "error while matching http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 				errCh <- err
@@ -688,7 +699,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			// whose view moved is told neither (-1) and matches none: no
 			// recording of a list that may be of another view answers it
 			// again.
-			if !ok {
+			if !ok && !ambiguousRedacted {
 				if extra < 0 {
 					extra, extraAt, extraMatched = h.extraCallOf(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
 				}
@@ -731,6 +742,10 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						errCh <- io.EOF
 						return
 					}
+					if errors.Is(oErr, errAmbiguousRedactedURL) {
+						ambiguousRedacted = true
+						oErr = nil
+					}
 					if oErr != nil {
 						utils.LogError(h.Logger, oErr, "error while matching open-at-stop http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- oErr
@@ -747,7 +762,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// open-at-stop (keeping today's order: held open first) have
 				// all missed with zero strict schema survivors, and never
 				// under KEPLOY_PROVEN=1 or expectContinueRefusedOnly.
-				if !ok && (lmiss == nil || !lmiss.moved) && canRunAbsentHeaderFallback(diag, db) {
+				if !ok && !ambiguousRedacted && (lmiss == nil || !lmiss.moved) && canRunAbsentHeaderFallback(diag, db) {
 					fbCtx := context.WithValue(reqCtx, absentHeaderFallbackOnlyKey{}, true)
 					fbHow := servedAs{}
 					fbOK, fbStub, _, fbErr := h.matchServing(fbCtx, &fbHow, input, db, mockDb, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, !opts.DisableMockCorrelation)
@@ -755,6 +770,10 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						h.Logger.Debug("the client left while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- io.EOF
 						return
+					}
+					if errors.Is(fbErr, errAmbiguousRedactedURL) {
+						ambiguousRedacted = true
+						fbErr = nil
 					}
 					if fbErr != nil {
 						utils.LogError(h.Logger, fbErr, "error while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
@@ -785,7 +804,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// begin or end replaced it, so the miss names no recording of
 				// another test's view, or the pool's, as its closest.
 				db = integrations.DiagnoseInCallView(db)
-				if lmiss == nil && provenswitch.On() && bytes.IndexByte(input.body, '[') >= 0 {
+				if !ambiguousRedacted && lmiss == nil && provenswitch.On() && bytes.IndexByte(input.body, '[') >= 0 {
 					// A call that came with an array in another order is
 					// unstable_order in every round, not only the full one.
 					// input.body is already decompressed per Content-Encoding
@@ -813,10 +832,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// installed new and never again, so a hold that saw its
 				// view move sees it moved from then on.
 				n, nAt := extra, extraAt
-				if n < 0 {
+				if ambiguousRedacted {
+					n = 0
+				} else if n < 0 {
 					n, nAt = h.extraCall(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)
 				}
-				if n == 0 && lmiss == nil {
+				if !ambiguousRedacted && n == 0 && lmiss == nil {
 					// (A learn-step miss names the candidate it refused.)
 					diag = h.answeredDiag(reqCtx, input, db, diag, headerNoise, bodyNoise, urlNoise)
 				}
@@ -852,7 +873,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// cannot place the test's own (nAt zero).
 				var elsewhere *models.Mock
 				staged := false
-				if report != nil && provenswitch.On() && (n == 0 || !nAt.IsZero()) {
+				if !ambiguousRedacted && report != nil && provenswitch.On() && (n == 0 || !nAt.IsZero()) {
 					elsewhere, staged = notOwnedRecordingBefore(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call, nAt)
 				} else if report != nil {
 					// A call no lookup is asked for (its view moved, or
@@ -879,7 +900,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// never made, so its recording is what the call matches.
 				var earlier integrations.AnsweredCall
 				repeated := false
-				if n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
+				if !ambiguousRedacted && n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
 					earlier, repeated = repeatNoteOf(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), n)
 				}
 				// A call of the test's own that changed (it is no
@@ -890,7 +911,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// skipped that test, whose write the call's change then
 				// likely follows. The miss stays the test's own.
 				var earlierRec *models.Mock
-				if elsewhere == nil && !staged && n == 0 && report != nil && provenswitch.On() {
+				if !ambiguousRedacted && elsewhere == nil && !staged && n == 0 && report != nil && provenswitch.On() {
 					earlierRec = earlierRecording(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), call)
 				}
 				// The call's view went after the call was decided: a
@@ -971,11 +992,16 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						zap.Stringer("next_step", models.LazyMissLogNextStep(report)))
 				}
 
+				if ambiguousRedacted && report != nil {
+					report.Diff = errAmbiguousRedactedURL.Error()
+					report.NextSteps = "Multiple equal-tier redacted URL recordings with different URLs and responses matched; refusing to guess."
+				}
+
 				// On-miss policy (keploy mock replay --on-miss): passthrough or
 				// record dials the real dependency and relays the exchange so an
 				// unrecorded call succeeds instead of hard-failing. record also
 				// captures it for the CLI to append to the set at end-of-run.
-				if opts.OnMiss.PassesThroughOnMiss() {
+				if !ambiguousRedacted && opts.OnMiss.PassesThroughOnMiss() {
 					handled, phErr := h.serveOnMiss(ctx, clientConn, reqBuf, request, input.body, dstCfg, opts)
 					if phErr != nil && ctx.Err() != nil {
 						// The call's end cut the passthrough short (its
@@ -1005,7 +1031,9 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// apart from noise, bound values, and reads of the clock),
 				// after any on-miss passthrough above so live-served calls
 				// pay nothing (background_mark.go).
-				h.markBackground(reqCtx, report, input, db, mockDb, call, staged, headerNoise, bodyNoise, urlNoise)
+				if !ambiguousRedacted {
+					h.markBackground(reqCtx, report, input, db, mockDb, call, staged, headerNoise, bodyNoise, urlNoise)
+				}
 
 				// Send a 502 so the application gets a proper HTTP error
 				// instead of a silent connection close.
@@ -1112,6 +1140,13 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if ctx.Err() != nil {
 						return
 					}
+					var serErr *heldSerializeError
+					if errors.As(err, &serErr) {
+						_ = clientConn.Close()
+						utils.LogError(h.Logger, serErr.err, "failed to serialize matched mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+						errCh <- serErr.err
+						return
+					}
 					// The application closed its connection while the
 					// answer waited for its place: the rest is dropped.
 					h.Logger.Info("the application closed the connection of a mock's answer while the answer waited for its recorded place; the rest of the answer is dropped",
@@ -1128,28 +1163,33 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				continue
 			}
 
-			// Serialize the matched mock's response to wire bytes (hydrates a
+			// Stream the matched mock's response to wire bytes (hydrates a
 			// spilled body, recomputes Content-Length, compresses per
-			// Content-Encoding). Shared with the async serving branch above.
-			respBytes, err := h.buildMockResponseBytes(stub)
-			if err != nil {
-				wireTee.finish(false)
-				utils.LogError(h.Logger, err, "failed to serialize matched mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
-				errCh <- err
-				return
+			// Content-Encoding, zero-copy writev >= 64 KiB, BodySpill >= T).
+			// When debug logging is enabled, log the answer length right before
+			// the first wire write so callers reading the response see the log
+			// deterministically.
+			var beforeWrite func(int, int64)
+			if debugOn(h.Logger) {
+				beforeWrite = func(statusCode int, n int64) {
+					if ce := h.Logger.Check(zap.DebugLevel, "Mock Response sending back to client"); ce != nil {
+						ce.Write(zap.String("mock name", stub.Name), zap.Int("status", statusCode),
+							zap.Int64("answer bytes", n))
+					}
+				}
 			}
-			if ce := h.Logger.Check(zap.DebugLevel, "Mock Response sending back to client"); ce != nil {
-				ce.Write(zap.String("mock name", stub.Name), zap.Int("status", stub.Spec.HTTPResp.StatusCode),
-					zap.Int("answer bytes", len(respBytes)))
-			}
-
-			nWritten, err := writeConn.Write(respBytes)
-			wireTee.finish(err == nil && nWritten == len(respBytes))
+			nWritten, isWriteErr, err := h.writeMockResponseBefore(ctx, writeConn, stub, beforeWrite)
+			wireTee.finish(err == nil)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				utils.LogError(h.Logger, err, "failed to write the mock output to the user application", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+				if !isWriteErr {
+					_ = clientConn.Close()
+					utils.LogError(h.Logger, err, "failed to serialize or read spilled mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+				} else {
+					utils.LogError(h.Logger, err, "failed to write the mock output to the user application", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+				}
 				errCh <- err
 				return
 			}
@@ -1158,7 +1198,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 			if err != nil {
 				h.Logger.Debug("failed to read the request buffer from the client", zap.Error(err))
 				if ce := h.Logger.Check(zap.DebugLevel, "This was the last response from the server"); ce != nil {
-					ce.Write(zap.Int("answer bytes", len(respBytes)))
+					ce.Write(zap.Int64("answer bytes", nWritten))
 				}
 				errCh <- nil
 				return
@@ -1291,14 +1331,8 @@ func (h *HTTP) tryServeExpectContinueRefused(
 	}
 
 	wireTee, writeConn := beginStartupWireTee(mockDb, clientConn, stub)
-	respBytes, serr := h.buildMockResponseBytes(stub)
-	if serr != nil {
-		wireTee.finish(false)
-		utils.LogError(h.Logger, serr, "failed to serialize matched refused 100-continue mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
-		return stub.Name, call, false, false, serr
-	}
-	nWritten, werr := writeConn.Write(respBytes)
-	wireTee.finish(werr == nil && nWritten == len(respBytes))
+	_, werr := h.writeMockResponse(ctx, writeConn, stub)
+	wireTee.finish(werr == nil)
 	if werr != nil {
 		if ctx.Err() != nil {
 			return stub.Name, call, true, true, nil

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -554,8 +555,7 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 		return false
 	}
 	epochReq := epochMock.Spec.HTTPReq
-	epochURL, err := parseRecordedURL(epochReq.URL)
-	if err == nil && string(epochReq.Method) == input.method && epochURL.Path == input.url.Path {
+	if _, err := parseRecordedURL(epochReq.URL); err == nil && string(epochReq.Method) == input.method && openAtStopPathMatches(rawURLPathOnly(epochReq.URL), input.url.EscapedPath(), epochMock.Noise) {
 		cands := make([]*models.Mock, 0, len(openMocks)+1)
 		cands = append(cands, openMocks...)
 		cands = append(cands, epochMock)
@@ -566,33 +566,45 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 		if op.Spec.HTTPReq == nil || string(op.Spec.HTTPReq.Method) != input.method {
 			continue
 		}
-		opURL, uerr := parseRecordedURL(op.Spec.HTTPReq.URL)
-		if uerr != nil || opURL.Path != input.url.Path {
+		if _, uerr := parseRecordedURL(op.Spec.HTTPReq.URL); uerr != nil || !openAtStopPathMatches(rawURLPathOnly(op.Spec.HTTPReq.URL), input.url.EscapedPath(), op.Noise) {
 			continue
 		}
-		if nonKeployQueryEqual(liveQ, queryOf(op.Spec.HTTPReq)) && op.Spec.HTTPReq.Body == string(input.body) {
+		if nonKeployQueryEqualWithRedacted(liveQ, queryOf(op.Spec.HTTPReq), op.Noise) && op.Spec.HTTPReq.Body == string(input.body) {
 			return true
 		}
 	}
 	return false
 }
 
-func nonKeployQueryEqual(a, b url.Values) bool {
-	seen := make(map[string]struct{}, len(a)+len(b))
-	for k := range a {
+func openAtStopPathMatches(mockRawPath, liveRawPath string, mockNoise []string) bool {
+	if mockRawPath == liveRawPath {
+		return true
+	}
+	_, ok := pathSegmentsMatchRedacted(mockRawPath, liveRawPath, nil, mockNoise)
+	return ok
+}
+
+func nonKeployQueryEqualWithRedacted(live, rec url.Values, recNoise []string) bool {
+	seen := make(map[string]struct{}, len(live)+len(rec))
+	for k := range live {
 		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
 			seen[k] = struct{}{}
 		}
 	}
-	for k := range b {
+	for k := range rec {
 		if !strings.HasPrefix(strings.ToLower(k), "keploy") {
 			seen[k] = struct{}{}
 		}
 	}
 	for k := range seen {
-		if a.Get(k) != b.Get(k) {
-			return false
+		lv, rv := live.Get(k), rec.Get(k)
+		if lv == rv {
+			continue
 		}
+		if redactedURLValueMatches(recNoise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: k}, rv, lv) {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -627,8 +639,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 		if string(m.Spec.HTTPReq.Method) != input.method {
 			continue
 		}
-		mURL, err := parseRecordedURL(m.Spec.HTTPReq.URL)
-		if err != nil || mURL.Path != input.url.Path {
+		if _, err := parseRecordedURL(m.Spec.HTTPReq.URL); err != nil || !openAtStopPathMatches(rawURLPathOnly(m.Spec.HTTPReq.URL), input.url.EscapedPath(), m.Noise) {
 			continue
 		}
 		if isOpenAtStop(m) {
@@ -678,7 +689,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	for _, op := range open {
 		outranksAll := true
 		for _, ans := range answered {
-			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, ignoreHdr, valueOnly) {
+			if !openAtStopOutranksAnswered(liveHdr, liveQ, liveBody, op.Spec.HTTPReq, ans.Spec.HTTPReq, op.Noise, ans.Noise, ignoreHdr, valueOnly) {
 				outranksAll = false
 				break
 			}
@@ -690,7 +701,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 	return false
 }
 
-func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, ignoreHdr, valueOnly map[string]bool) bool {
+func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liveBody string, openReq, ansReq *models.HTTPReq, openNoise, ansNoise []string, ignoreHdr, valueOnly map[string]bool) bool {
 	openHdr := normalizedNonNoiseHeaders(openReq.Header, ignoreHdr, valueOnly)
 	ansHdr := normalizedNonNoiseHeaders(ansReq.Header, ignoreHdr, valueOnly)
 	seenHdr := make(map[string]struct{}, len(openHdr)+len(ansHdr))
@@ -730,8 +741,18 @@ func openAtStopOutranksAnswered(liveHdr map[string]string, liveQ url.Values, liv
 		if ov == av {
 			continue
 		}
+		lv := liveQ.Get(k)
+		site := URLRedactionSite{Kind: URLRedactionQueryParam, Name: k}
+		openMatches := ov == lv || redactedURLValueMatches(openNoise, site, ov, lv)
+		ansMatches := av == lv || redactedURLValueMatches(ansNoise, site, av, lv)
+		if ansMatches && av == lv && ov != lv {
+			return false
+		}
+		if openMatches && ansMatches && ov != lv && av != lv {
+			continue
+		}
 		sawDiff = true
-		if liveQ.Get(k) != ov {
+		if !openMatches {
 			return false
 		}
 	}
@@ -1354,6 +1375,8 @@ func (h *HTTP) matchGiantStrict(
 		maxBootEpoch  int
 		maxBootKnown  bool
 		firstFit      *models.Mock
+		bestSlots     = -1
+		bestTier      []*models.Mock
 		bestNear      nearest
 		streamErr     error
 	)
@@ -1376,6 +1399,29 @@ func (h *HTTP) matchGiantStrict(
 			return false
 		}
 		if len(fits) > 0 {
+			if hasURLRedaction() {
+				chunkBest, chunkSlots := preferFewerRedactedURLFits(input, fits, strict.url)
+				if bestSlots < 0 || chunkSlots < bestSlots {
+					bestSlots = chunkSlots
+					bestTier = append(bestTier[:0], chunkBest...)
+					firstFit = nil
+				} else if chunkSlots == bestSlots {
+					bestTier = append(bestTier, chunkBest...)
+				} else {
+					return true
+				}
+				chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
+				if firstFit == nil || betterStartupBootCandidate(firstFit, chunkBest[0], own, startupCutoff) {
+					firstFit = chunkBest[0]
+				}
+				// Only early-stop on a 0-slot (literal) fit; a redacted fit
+				// (>0 slots) must scan remaining chunks so a later literal
+				// recording still outranks it and equal-tier ambiguity is caught.
+				if bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(firstFit, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+					return false
+				}
+				return true
+			}
 			if maxBootKnown && maxBootEpoch <= 0 {
 				firstFit = fits[0]
 				return false
@@ -1406,6 +1452,12 @@ func (h *HTTP) matchGiantStrict(
 	}
 	if streamErr != nil {
 		return false, nil, nil, false, streamErr
+	}
+	if bestSlots > 0 {
+		bestTier = preferLatestStartupBoot(bestTier, own, startupCutoff)
+		if ambiguousRedactedURLFits(input, bestTier, strict.url, bestSlots) {
+			return false, nil, nil, false, errAmbiguousRedactedURL
+		}
 	}
 	if firstFit == nil {
 		phase := models.MatchPhaseStrict
@@ -1520,12 +1572,20 @@ func (h *HTTP) matchGiantLax(
 	// across all chunks and never drop SortOrder-bumped resident mocks.
 	streamExactBody := func(streamKeys []string, dynID bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
 		var (
-			bootInit      bool
-			startupCutoff time.Time
-			maxBootEpoch  int
-			maxBootKnown  bool
-			best          *models.Mock
-			streamErr     error
+			bootInit         bool
+			startupCutoff    time.Time
+			maxBootEpoch     int
+			maxBootKnown     bool
+			best             *models.Mock
+			bestSlots        = -1
+			bestFromPass1    bool
+			bestTier         []*models.Mock
+			unnoisedLitBest  *models.Mock
+			minFallbackSlots = -1
+			streamCallBody   = callBodyRead{raw: input.body}
+			urlRes           []*regexp.Regexp
+			urlResBuilt      bool
+			streamErr        error
 		)
 		if sErr := mergeHTTPGiantChunks(mockDb, perTestMocks, streamKeys, 2048, func(raw []*models.Mock) bool {
 			if !bootInit {
@@ -1545,12 +1605,89 @@ func (h *HTTP) matchGiantLax(
 			if len(sm) == 0 {
 				return true
 			}
+			heldFn := func(m *models.Mock) bool {
+				return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
+			}
+			if hasURLRedaction() {
+				if !urlResBuilt {
+					urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
+				}
+				if !maxBootKnown || maxBootEpoch > 0 {
+					sm = preferLatestStartupBoot(sm, own, startupCutoff)
+				}
+				sortByRedactedURLSlots(input, sm, urlRes)
+				p1, p2, unnoised := h.exactBodyChunkForRedactionCtx(ctx, input, urlRes, sm, heldFn)
+				if !bestFromPass1 && len(unnoised) > 0 {
+					if !maxBootKnown || maxBootEpoch > 0 {
+						unnoised = preferLatestStartupBoot(unnoised, own, startupCutoff)
+					}
+					if unnoisedLitBest == nil || betterStartupBootCandidate(unnoisedLitBest, unnoised[0], own, startupCutoff) {
+						unnoisedLitBest = unnoised[0]
+					}
+				}
+				if minFallbackSlots != 0 {
+					var fbPeers []*models.Mock
+					for _, m := range sm {
+						slots := httpURLRedactedSlots(input, m, urlRes)
+						if minFallbackSlots < 0 || slots < minFallbackSlots {
+							fbPeers = append(fbPeers, m)
+						}
+					}
+					if len(fbPeers) > 0 {
+						fbPeers = integrations.WithoutKept(mockDb, fbPeers)
+					}
+					if len(fbPeers) > 0 {
+						for _, m := range h.sameCallBodies(fbPeers, streamCallBody.get(), userBodyNoise) {
+							if s := httpURLRedactedSlots(input, m, urlRes); minFallbackSlots < 0 || s < minFallbackSlots {
+								minFallbackSlots = s
+							}
+						}
+						if minFallbackSlots != 0 && mockCorrelation && !provenswitch.On() && len(input.body) > 0 {
+							for _, ch := range h.correlationMatches(input.body, fbPeers, true) {
+								if s := httpURLRedactedSlots(input, ch.mock, urlRes); minFallbackSlots < 0 || s < minFallbackSlots {
+									minFallbackSlots = s
+								}
+							}
+						}
+					}
+				}
+				var matchedBodies []*models.Mock
+				fromPass1 := false
+				if len(p1) > 0 {
+					matchedBodies = p1
+					fromPass1 = true
+				} else if !bestFromPass1 && len(p2) > 0 {
+					matchedBodies = p2
+				}
+				if len(matchedBodies) == 0 {
+					return true
+				}
+				chunkBest, chunkSlots := preferFewerRedactedURLFits(input, matchedBodies, urlRes)
+				if (fromPass1 && !bestFromPass1) || bestSlots < 0 || chunkSlots < bestSlots {
+					bestFromPass1 = fromPass1
+					bestSlots = chunkSlots
+					bestTier = append(bestTier[:0], chunkBest...)
+					best = nil
+				} else if fromPass1 == bestFromPass1 && chunkSlots == bestSlots {
+					bestTier = append(bestTier, chunkBest...)
+				} else {
+					return true
+				}
+				if !maxBootKnown || maxBootEpoch > 0 {
+					chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
+				}
+				if best == nil || betterStartupBootCandidate(best, chunkBest[0], own, startupCutoff) {
+					best = chunkBest[0]
+				}
+				if bestFromPass1 && bestSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+					return false
+				}
+				return true
+			}
 			if !maxBootKnown || maxBootEpoch > 0 {
 				sm = preferLatestStartupBoot(sm, own, startupCutoff)
 			}
-			okB, cand := h.exactBodyMatch(input.body, sm, func(m *models.Mock) bool {
-				return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
-			})
+			okB, cand := h.exactBodyMatch(input.body, sm, heldFn)
 			if !okB {
 				return true
 			}
@@ -1570,6 +1707,20 @@ func (h *HTTP) matchGiantLax(
 		}
 		if streamErr != nil {
 			return false, nil, nil, false, streamErr
+		}
+		if best != nil && !bestFromPass1 && bestSlots > 0 && unnoisedLitBest != nil {
+			best = unnoisedLitBest
+			bestSlots = 0
+			bestTier = []*models.Mock{unnoisedLitBest}
+		}
+		if best != nil && bestSlots > 0 && minFallbackSlots >= 0 && minFallbackSlots < bestSlots {
+			return false, nil, nil, false, nil
+		}
+		if bestSlots > 0 {
+			bestTier = preferLatestStartupBoot(bestTier, own, startupCutoff)
+			if ambiguousRedactedURLFits(input, bestTier, urlRes, bestSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
 		}
 		if best == nil {
 			return false, nil, nil, false, nil
@@ -1628,10 +1779,18 @@ func (h *HTTP) matchGiantLax(
 			maxBootKnown     bool
 			corrBest         *models.Mock
 			corrBindings     map[string]string
+			corrSlots        = -1
+			corrTier         []*models.Mock
 			sameCallBest     *models.Mock
+			sameCallSlots    = -1
+			sameCallTier     []*models.Mock
 			singleBodyBest   *models.Mock
 			totalBodyMatched int
 			fuzzyBest        *models.Mock
+			fuzzySlots       = -1
+			fuzzyTier        []*models.Mock
+			urlRes           []*regexp.Regexp
+			urlResBuilt      bool
 			totalShortListed int
 			sawSchema        bool
 			sawAfterKept     bool
@@ -1666,10 +1825,46 @@ func (h *HTTP) matchGiantLax(
 			if !maxBootKnown || maxBootEpoch > 0 {
 				sm = preferLatestStartupBoot(sm, own, startupCutoff)
 			}
+			if hasURLRedaction() {
+				if !urlResBuilt {
+					urlRes, urlResBuilt = compileURLNoise(h.Logger, urlNoise), true
+				}
+				sortByRedactedURLSlots(input, sm, urlRes)
+			}
 
 			// Tier 1: correlation match (highest priority across all chunks).
 			if wantCorr {
-				if okC, bestC, bindings := h.correlationMatch(input.body, sm, true); okC {
+				if hasURLRedaction() {
+					if corrHits := h.correlationMatches(input.body, sm, true); len(corrHits) > 0 {
+						corrMocks := make([]*models.Mock, len(corrHits))
+						bindingsByMock := make(map[*models.Mock]map[string]string, len(corrHits))
+						for i, ch := range corrHits {
+							corrMocks[i] = ch.mock
+							bindingsByMock[ch.mock] = ch.bindings
+						}
+						chunkBest, chunkSlots := preferFewerRedactedURLFits(input, corrMocks, urlRes)
+						if corrSlots < 0 || chunkSlots < corrSlots {
+							corrSlots = chunkSlots
+							corrTier = append(corrTier[:0], chunkBest...)
+							corrBest = nil
+							corrBindings = nil
+						} else if chunkSlots == corrSlots {
+							corrTier = append(corrTier, chunkBest...)
+						}
+						if chunkSlots == corrSlots {
+							if !maxBootKnown || maxBootEpoch > 0 {
+								chunkBest = preferLatestStartupBoot(chunkBest, own, startupCutoff)
+							}
+							if corrBest == nil || betterStartupBootCandidate(corrBest, chunkBest[0], own, startupCutoff) {
+								corrBest = chunkBest[0]
+								corrBindings = bindingsByMock[corrBest]
+							}
+							if corrSlots == 0 && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(corrBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+								return false
+							}
+						}
+					}
+				} else if okC, bestC, bindings := h.correlationMatch(input.body, sm, true); okC {
 					if maxBootKnown && maxBootEpoch <= 0 {
 						corrBest = bestC
 						corrBindings = bindings
@@ -1685,9 +1880,9 @@ func (h *HTTP) matchGiantLax(
 				}
 			}
 
-			// If Tier 2 already has a final winner, skip Tier 2/3 work while
-			// scanning remaining chunks for Tier 1.
-			if giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+			// If Tier 2 already has a final literal winner, skip Tier 2/3 work
+			// while scanning remaining chunks for Tier 1.
+			if (!hasURLRedaction() || sameCallSlots == 0) && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
 				return true
 			}
 
@@ -1729,8 +1924,31 @@ func (h *HTTP) matchGiantLax(
 			totalShortListed += len(shortListed)
 
 			// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy,
-			// while still letting a later pre-cutoff boot epoch replace an earlier boot).
+			// while still letting a later pre-cutoff boot epoch or strictly fewer
+			// redacted URL slots replace an earlier candidate).
 			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
+				if hasURLRedaction() {
+					scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
+					if sameCallSlots < 0 || scSlots < sameCallSlots {
+						sameCallSlots = scSlots
+						sameCallTier = append(sameCallTier[:0], scBest...)
+						sameCallBest = nil
+					} else if scSlots == sameCallSlots {
+						sameCallTier = append(sameCallTier, scBest...)
+					} else {
+						return true
+					}
+					if !maxBootKnown || maxBootEpoch > 0 {
+						scBest = preferLatestStartupBoot(scBest, own, startupCutoff)
+					}
+					if sameCallBest == nil || betterStartupBootCandidate(sameCallBest, scBest[0], own, startupCutoff) {
+						sameCallBest = scBest[0]
+					}
+					if sameCallSlots == 0 && !wantCorr && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+						return false
+					}
+					return true
+				}
 				if maxBootKnown && maxBootEpoch <= 0 {
 					sameCallBest = sc[0]
 					return wantCorr
@@ -1745,7 +1963,22 @@ func (h *HTTP) matchGiantLax(
 			}
 
 			// Tier 3: pairwise O(1)-RAM global best fuzzy match across all chunks.
-			okF, chunkBest, fErr := h.performFuzzyMatch(ctx, shortListed, input.body)
+			fuzzyCands := shortListed
+			if hasURLRedaction() {
+				fzBest, fzSlots := preferFewerRedactedURLFits(input, shortListed, urlRes)
+				if fuzzySlots < 0 || fzSlots < fuzzySlots {
+					fuzzySlots = fzSlots
+					fuzzyTier = append(fuzzyTier[:0], fzBest...)
+					fuzzyBest = nil
+					fuzzyCands = fzBest
+				} else if fzSlots == fuzzySlots {
+					fuzzyTier = append(fuzzyTier, fzBest...)
+					fuzzyCands = fzBest
+				} else {
+					return true
+				}
+			}
+			okF, chunkBest, fErr := h.performFuzzyMatch(ctx, fuzzyCands, input.body)
 			if fErr != nil {
 				streamErr = fErr
 				return false
@@ -1778,6 +2011,12 @@ func (h *HTTP) matchGiantLax(
 
 		// Resolve winner strictly by tier priority: Tier 1 > Tier 2 / SingleBody > Tier 3.
 		if corrBest != nil {
+			if corrSlots > 0 {
+				corrTier = preferLatestStartupBoot(corrTier, own, startupCutoff)
+				if ambiguousRedactedURLFits(input, corrTier, urlRes, corrSlots) {
+					return false, nil, nil, false, errAmbiguousRedactedURL
+				}
+			}
 			sv, claimed, cErr := h.claim(ctx, corrBest, mockDb, nil, corrBindings)
 			if cErr != nil {
 				return false, nil, nil, false, cErr
@@ -1788,6 +2027,18 @@ func (h *HTTP) matchGiantLax(
 			recordServedAbsentExcusedForHTTP(ctx, mockDb, corrBest, input, headerNoise, false)
 			noteServedAs(how, dynID, false)
 			return true, sv, nil, false, nil
+		}
+		if sameCallSlots > 0 {
+			sameCallTier = preferLatestStartupBoot(sameCallTier, own, startupCutoff)
+			if ambiguousRedactedURLFits(input, sameCallTier, urlRes, sameCallSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+		}
+		if sameCallBest == nil && fuzzySlots > 0 {
+			fuzzyTier = preferLatestStartupBoot(fuzzyTier, own, startupCutoff)
+			if ambiguousRedactedURLFits(input, fuzzyTier, urlRes, fuzzySlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
 		}
 		if isJSON && totalBodyMatched == 1 && singleBodyBest != nil {
 			detected, _ := noiseEngine.Detect(singleBodyBest, input.body, userBodyNoise)
@@ -2074,13 +2325,61 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	}
 
 	schemaMatched = preferLatestStartupBoot(schemaMatched, own, integrations.StartupCutoffOf(mockDb))
+	var urlRes []*regexp.Regexp
+	if hasURLRedaction() {
+		urlRes = compileURLNoise(h.Logger, urlNoise)
+		sortByRedactedURLSlots(input, schemaMatched, urlRes)
+	}
 
 	// Exact body match
 	// A value the obfuscator redacted is excused there, but one that
 	// keploy.yml's request-body patterns guard holds the live value.
-	ok, bestMatch := h.exactBodyMatchCtx(ctx, input.body, schemaMatched, func(m *models.Mock) bool {
+	heldFn := func(m *models.Mock) bool {
 		return len(noiseEngine.PatternDrift(m, input.body, userBodyNoise)) == 0
-	})
+	}
+	var (
+		ok        bool
+		bestMatch *models.Mock
+	)
+	if hasURLRedaction() {
+		matchedBodies := h.exactBodyMatchesForRedactionCtx(ctx, input, urlRes, schemaMatched, heldFn)
+		if len(matchedBodies) > 0 {
+			bestTier, minSlots := preferFewerRedactedURLFits(input, matchedBodies, urlRes)
+			// Do not let a redacted-URL Pass-2 match short-circuit ahead of a
+			// strictly more specific (lower-slot) literal-URL mock that matches
+			// via learned/user ReqBodyNoise (sameCallBodies) or Spec.Correlations.
+			yieldToLowerSlot := false
+			if minSlots > 0 {
+				var lowerSlot []*models.Mock
+				for _, m := range schemaMatched {
+					if httpURLRedactedSlots(input, m, urlRes) < minSlots {
+						lowerSlot = append(lowerSlot, m)
+					}
+				}
+				if len(lowerSlot) > 0 {
+					lowerFresh := integrations.WithoutKept(mockDb, lowerSlot)
+					if len(lowerFresh) > 0 {
+						if mockCorrelation && !provenswitch.On() && len(input.body) > 0 && len(h.correlationMatches(input.body, lowerFresh, true)) > 0 {
+							yieldToLowerSlot = true
+						} else if len(h.sameCallBodies(lowerFresh, callBody.get(), userBodyNoise)) > 0 {
+							yieldToLowerSlot = true
+						}
+					}
+				}
+			}
+			if !yieldToLowerSlot {
+				if ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
+					return false, nil, nil, false, errAmbiguousRedactedURL
+				}
+				bestTier = preferLatestStartupBoot(bestTier, own, integrations.StartupCutoffOf(mockDb))
+				bestMatch = bestTier[0]
+				schemaMatched = bestTier
+				ok = true
+			}
+		}
+	} else {
+		ok, bestMatch = h.exactBodyMatchCtx(ctx, input.body, schemaMatched, heldFn)
+	}
 	if ok {
 		var commitCursor func()
 		if !headerTolerated {
@@ -2144,7 +2443,32 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	// not served stale or rejected by strict noise.
 	// Under the proven switch an echo is a variable of its call, followed
 	// by the variable pass; shape-detected correlations are not honoured.
-	if okC, bestC, bindings := h.correlationMatch(input.body, schemaMatched, mockCorrelation && !provenswitch.On()); okC {
+	var (
+		okC      bool
+		bestC    *models.Mock
+		bindings map[string]string
+	)
+	if hasURLRedaction() {
+		if corrHits := h.correlationMatches(input.body, schemaMatched, mockCorrelation && !provenswitch.On()); len(corrHits) > 0 {
+			corrMocks := make([]*models.Mock, len(corrHits))
+			bindingsByMock := make(map[*models.Mock]map[string]string, len(corrHits))
+			for i, ch := range corrHits {
+				corrMocks[i] = ch.mock
+				bindingsByMock[ch.mock] = ch.bindings
+			}
+			bestTier, minSlots := preferFewerRedactedURLFits(input, corrMocks, urlRes)
+			if minSlots > 0 && ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+			bestTier = preferLatestStartupBoot(bestTier, own, integrations.StartupCutoffOf(mockDb))
+			bestC = bestTier[0]
+			bindings = bindingsByMock[bestC]
+			okC = true
+		}
+	} else {
+		okC, bestC, bindings = h.correlationMatch(input.body, schemaMatched, mockCorrelation && !provenswitch.On())
+	}
+	if okC {
 		if ce := h.Logger.Check(zap.DebugLevel, "correlation match found"); ce != nil {
 			ce.Write(zap.String("mock name", bestC.Name))
 		}
@@ -2255,12 +2579,26 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	sameCall := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise)
 	isMatched := len(sameCall) > 0
 	if isMatched {
+		if hasURLRedaction() && len(sameCall) > 1 {
+			bestTier, minSlots := preferFewerRedactedURLFits(input, sameCall, urlRes)
+			if ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+			sameCall = bestTier
+		}
 		bestMatch = sameCall[0]
 	} else {
 		// Pass-1 guarded absent-header fallback never reaches fuzzy
 		// Levenshtein-body selection.
 		if headerTolerated {
 			return rd.miss(&matchDiag{phase: models.MatchPhaseBody, schemaMatched: shortListed})
+		}
+		if hasURLRedaction() && len(shortListed) > 1 {
+			bestTier, minSlots := preferFewerRedactedURLFits(input, shortListed, urlRes)
+			if ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
+				return false, nil, nil, false, errAmbiguousRedactedURL
+			}
+			shortListed = bestTier
 		}
 		h.Logger.Debug("Performing fuzzy match for req buffer")
 		isMatched, bestMatch, err = h.performFuzzyMatch(ctx, shortListed, input.body)
@@ -3311,6 +3649,14 @@ func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDyna
 }
 
 func (h *HTTP) matchURLPathCtx(ctx context.Context, mockURL, reqPath string, urlNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathWithNoise(ctx, mockURL, reqPath, urlNoise, nil, autoDynamic)
+}
+
+func (h *HTTP) matchURLPathWithNoise(ctx context.Context, mockURL, reqPath string, urlNoise, mockNoise []string, autoDynamic bool) bool {
+	return h.matchURLPathWithRawNoise(ctx, mockURL, reqPath, reqPath, urlNoise, mockNoise, autoDynamic)
+}
+
+func (h *HTTP) matchURLPathWithRawNoise(ctx context.Context, mockURL, reqPath, liveRawPath string, urlNoise, mockNoise []string, autoDynamic bool) bool {
 	mockPath, ok := recordedURLPath(mockURL)
 	if !ok {
 		return false
@@ -3356,6 +3702,12 @@ func (h *HTTP) matchURLPathCtx(ctx context.Context, mockURL, reqPath string, url
 		if maskURLNoise(mockPath, noiseRes) == maskURLNoise(reqPath, noiseRes) {
 			return true
 		}
+	}
+	// A path segment redacted by the secret obfuscator is listed in Mock.Noise
+	// as an exact regex. Match segment-by-segment so non-redacted segments
+	// remain strict while redacted segments still match on replay.
+	if len(mockNoise) > 0 && pathMatchesModuloRedactedRaw(rawURLPathOnly(mockURL), mockPath, reqPath, liveRawPath, urlNoise, mockNoise, h.Logger) {
+		return true
 	}
 	// Auto-detected dynamic segments — the zero-config DEFAULT. Used only as a
 	// fallback (autoDynamic is set on the second matching pass, after an exact +
@@ -3408,6 +3760,137 @@ func pathMatchesModuloDynamicSegments(mockPath, reqPath string) bool {
 		return false // a non-id segment, or a type change, -> genuinely different path
 	}
 	return differed
+}
+
+// pathMatchesModuloRedactedRaw preserves raw percent-encoded path boundaries
+// (such as %2F) before segment splitting when either raw path contains '%'.
+func pathMatchesModuloRedactedRaw(mockRawPath, mockPath, reqPath, liveRawPath string, urlNoise, mockNoise []string, logger *zap.Logger) bool {
+	if len(mockNoise) == 0 || !hasURLRedaction() {
+		return false
+	}
+	if strings.IndexByte(mockRawPath, '%') >= 0 || strings.IndexByte(liveRawPath, '%') >= 0 {
+		var noiseRes []*regexp.Regexp
+		if len(urlNoise) > 0 {
+			noiseRes = compileURLNoise(logger, urlNoise)
+		}
+		slots, ok := pathSegmentsMatchRedacted(mockRawPath, liveRawPath, noiseRes, mockNoise)
+		return ok && slots > 0
+	}
+	return pathMatchesModuloRedacted(mockPath, reqPath, urlNoise, mockNoise, logger)
+}
+
+// pathMatchesModuloRedacted reports whether mockPath and reqPath match after
+// applying any configured urlNoise to the whole paths and verifying every
+// differing segment via the registered URLRedaction callback against an exact
+// anchored literal in mockNoise. Fails closed when no callback is registered.
+func pathMatchesModuloRedacted(mockPath, reqPath string, urlNoise, mockNoise []string, logger *zap.Logger) bool {
+	if len(mockNoise) == 0 || !hasURLRedaction() {
+		return false
+	}
+	maskedMock, maskedReq := mockPath, reqPath
+	if len(urlNoise) > 0 {
+		noiseRes := compileURLNoise(logger, urlNoise)
+		maskedMock = maskURLNoise(mockPath, noiseRes)
+		maskedReq = maskURLNoise(reqPath, noiseRes)
+	}
+	ms := strings.Split(maskedMock, "/")
+	rs := strings.Split(maskedReq, "/")
+	if len(ms) != len(rs) {
+		return false
+	}
+	rawMS := strings.Split(mockPath, "/")
+	rawRS := strings.Split(reqPath, "/")
+	alignedRaw := len(rawMS) == len(ms) && len(rawRS) == len(rs)
+	site := URLRedactionSite{Kind: URLRedactionPathSegment}
+	redactedAny := false
+	for i := range ms {
+		if ms[i] == rs[i] {
+			continue
+		}
+		if rs[i] == "" || (alignedRaw && rawRS[i] == "") {
+			return false
+		}
+		if redactedURLValueMatches(mockNoise, site, ms[i], rs[i]) ||
+			(alignedRaw && redactedURLValueMatches(mockNoise, site, rawMS[i], rawRS[i])) {
+			redactedAny = true
+			continue
+		}
+		return false
+	}
+	return redactedAny
+}
+
+// queryValuesMatchModuloRedacted reports whether recVals and liveVals have the
+// same cardinality and match as multisets when allowing exact anchored-literal
+// entries in mockNoise to match non-empty live values verified by the
+// registered URLRedaction callback at Site{Kind: URLRedactionQueryParam, Name: key}.
+func queryValuesMatchModuloRedacted(key string, recVals, liveVals []string, noiseRes []*regexp.Regexp, mockNoise []string) bool {
+	if len(mockNoise) == 0 || !hasURLRedaction() || len(recVals) != len(liveVals) || len(recVals) == 0 {
+		return false
+	}
+	site := URLRedactionSite{Kind: URLRedactionQueryParam, Name: key}
+	if len(recVals) == 1 {
+		return redactedURLValueMatches(mockNoise, site, recVals[0], liveVals[0])
+	}
+	f := urlRedaction.Load()
+	if f == nil {
+		return false
+	}
+	// First pair exact (or urlNoise-masked) literals one-to-one so unredacted
+	// values and live values already equal to recorded stand-ins consume first.
+	liveCounts := make(map[string]int, len(liveVals))
+	for _, lv := range liveVals {
+		liveCounts[maskURLNoise(lv, noiseRes)]++
+	}
+	var remRec []string
+	for _, rv := range recVals {
+		mrv := maskURLNoise(rv, noiseRes)
+		if liveCounts[mrv] > 0 {
+			liveCounts[mrv]--
+			continue
+		}
+		if !noiseHasURLLiteral(mockNoise, rv) {
+			return false
+		}
+		remRec = append(remRec, rv)
+	}
+	if len(remRec) == 0 {
+		return true
+	}
+	// Every remaining recorded value must match a distinct remaining live value
+	// through the deterministic callback (bijection on multisets).
+	remRecCounts := make(map[string]int, len(remRec))
+	for _, rv := range remRec {
+		remRecCounts[rv]++
+	}
+	matchedLive := make(map[string]int, len(recVals))
+	for _, rv := range recVals {
+		matchedLive[maskURLNoise(rv, noiseRes)]++
+	}
+	for _, rv := range remRec {
+		matchedLive[maskURLNoise(rv, noiseRes)]--
+	}
+	for _, lv := range liveVals {
+		mlv := maskURLNoise(lv, noiseRes)
+		if matchedLive[mlv] > 0 {
+			matchedLive[mlv]--
+			continue
+		}
+		if lv == "" {
+			return false
+		}
+		red, ok := (*f)(site, lv)
+		if !ok || remRecCounts[red] == 0 {
+			return false
+		}
+		remRecCounts[red]--
+	}
+	for _, left := range remRecCounts {
+		if left != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // urlNoisePlaceholder is what a url-noise match is replaced with on BOTH the
@@ -3750,7 +4233,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req,
 		if mock.Spec.HTTPReq.Method != method {
 			continue
 		}
-		if !h.matchURLPathCtx(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, false) {
+		if !h.matchURLPathWithRawNoise(ctx, mock.Spec.HTTPReq.URL, input.url.Path, input.url.EscapedPath(), urlNoise, mock.Noise, false) {
 			continue
 		}
 		mockCT := mock.Spec.HTTPReq.Header["Content-Type"]
@@ -3772,8 +4255,22 @@ func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req,
 		if !hdrOK || len(tolerated) == 0 {
 			continue
 		}
-		if !h.queryParamsMatchCtx(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, false) {
-			continue
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, false) {
+			matchedViaURLQuery := false
+			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
+				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
+					if recURLQuery := recU.Query(); len(recURLQuery) > 0 {
+						joined := make(map[string]string, len(recURLQuery))
+						for k, vs := range recURLQuery {
+							joined[k] = strings.Join(vs, ", ")
+						}
+						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, false)
+					}
+				}
+			}
+			if !matchedViaURLQuery {
+				continue
+			}
 		}
 		if sharedTolerated == nil {
 			sharedTolerated = tolerated
@@ -3795,6 +4292,9 @@ func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req,
 	out := make([]*models.Mock, 0, len(perTestSurvivors)+len(workerStartupSurvivors))
 	out = append(out, perTestSurvivors...)
 	out = append(out, workerStartupSurvivors...)
+	if hasURLRedaction() && len(out) > 1 {
+		sortByRedactedURLSlots(input, out, compileURLNoise(h.Logger, urlNoise))
+	}
 	return out, sharedTolerated, nil
 }
 
@@ -4066,6 +4566,10 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 }
 
 func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise []string, autoDynamic bool) bool {
+	return h.queryParamsMatchWithNoise(ctx, mockParams, reqQuery, urlNoise, nil, autoDynamic)
+}
+
+func (h *HTTP) queryParamsMatchWithNoise(ctx context.Context, mockParams map[string]string, reqQuery url.Values, urlNoise, mockNoise []string, autoDynamic bool) bool {
 	shouldIgnore := func(key string) bool {
 		return strings.HasPrefix(strings.ToLower(key), "keploy")
 	}
@@ -4089,6 +4593,18 @@ func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]st
 			continue
 		}
 		if _, exists := mockParams[key]; !exists {
+			return false
+		}
+	}
+
+	// A SigV4 presigned URL whose recording redacted its credential still
+	// keeps its scope: another region, service or terminator is another call.
+	if len(mockNoise) > 0 && hasURLRedaction() && mockParamRedacted(mockParams, amzCredential, mockNoise) {
+		rec := make(url.Values, len(mockParams))
+		for k, v := range mockParams {
+			rec[k] = strings.Split(v, ", ")
+		}
+		if _, diffs := presignedDiffs(rec, reqQuery); len(diffs) > 0 {
 			return false
 		}
 	}
@@ -4118,13 +4634,23 @@ func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]st
 		if !noiseCompiled {
 			noiseRes, noiseCompiled = compileURLNoise(h.Logger, urlNoise), true
 		}
-		// Values differ as-joined. Compare order-independently: split the
-		// recorded value back into members, mask each side with url noise, and
-		// sort before comparing (mirrors CompareMultiValueHeaders). A reorder
-		// of the same values matches; a real difference still fails.
+		// Values differ as-joined. If the recorded value is a single redacted
+		// stand-in for the whole joined parameter text, verify it directly.
+		if len(mockNoise) > 0 && hasURLRedaction() && redactedURLValueMatches(mockNoise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: key}, recorded, actual) {
+			continue
+		}
+		// Compare order-independently: split the recorded value back into
+		// members, mask each side with url noise, and sort before comparing
+		// (mirrors CompareMultiValueHeaders). A reorder of the same values
+		// matches; a real difference still fails.
 		recVals := strings.Split(recorded, ", ")
 		if len(recVals) != len(liveVals) {
 			return false
+		}
+		if len(mockNoise) > 0 && hasURLRedaction() {
+			if queryValuesMatchModuloRedacted(key, recVals, liveVals, noiseRes, mockNoise) {
+				continue
+			}
 		}
 		rv, av := maskAndSort(recVals, noiseRes), maskAndSort(liveVals, noiseRes)
 		for i := range rv {
@@ -4166,7 +4692,13 @@ func (h *HTTP) queryParamsMatchCtx(ctx context.Context, mockParams map[string]st
 }
 
 func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*models.Mock, headerNoise map[string][]string, urlNoise []string, autoDynamic bool) ([]*models.Mock, error) {
-	var schemaMatched []*models.Mock
+	var (
+		schemaMatched []*models.Mock
+		redactedSlots []int
+		hasRedacted   bool
+		urlNoiseRes   []*regexp.Regexp
+		urlNoiseBuilt bool
+	)
 
 	// Parse the live query once, not once per candidate mock: url.Query()
 	// re-parses and re-allocates the whole query string on every call and this
@@ -4213,7 +4745,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 
 		// URL path match
-		if !h.matchURLPathCtx(ctx, mock.Spec.HTTPReq.URL, input.url.Path, urlNoise, autoDynamic) {
+		if !h.matchURLPathWithRawNoise(ctx, mock.Spec.HTTPReq.URL, input.url.Path, input.url.EscapedPath(), urlNoise, mock.Noise, autoDynamic) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The url path of mock and request aren't the same"); ce != nil {
 				// Both paths in their shape: a segment of either can hold
 				// a token, whatever a recording redacted.
@@ -4279,15 +4811,64 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 			continue
 		}
 
-		// Query parameter match (key set AND value; url noise aware)
-		if !h.queryParamsMatchCtx(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, autoDynamic) {
-			if ce := h.Logger.Check(zap.DebugLevel, "The query params of mock and request aren't the same"); ce != nil {
-				ce.Write(zap.String("mock name", mock.Name))
+		// Query parameter match (key set AND value; url noise aware).
+		// When URLParams recorded a repeated key as a single redacted joined
+		// string while URL holds the individual redacted values, fall back to
+		// the parsed URL query parameters.
+		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, autoDynamic) {
+			matchedViaURLQuery := false
+			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
+				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
+					if recURLQuery := recU.Query(); len(recURLQuery) > 0 {
+						joined := make(map[string]string, len(recURLQuery))
+						for k, vs := range recURLQuery {
+							joined[k] = strings.Join(vs, ", ")
+						}
+						matchedViaURLQuery = h.queryParamsMatchWithNoise(ctx, joined, reqQuery, urlNoise, mock.Noise, autoDynamic)
+					}
+				}
 			}
-			continue
+			if !matchedViaURLQuery {
+				if ce := h.Logger.Check(zap.DebugLevel, "The query params of mock and request aren't the same"); ce != nil {
+					ce.Write(zap.String("mock name", mock.Name))
+				}
+				continue
+			}
 		}
 
+		// Track redacted URL slot count so exact-literal URL matches (0 slots)
+		// strictly outrank 1-slot redacted matches, which outrank 2-slot, etc.
 		schemaMatched = append(schemaMatched, mock)
+		if hasURLRedaction() {
+			slots := 0
+			if len(mock.Noise) > 0 {
+				if !urlNoiseBuilt {
+					urlNoiseRes, urlNoiseBuilt = compileURLNoise(h.Logger, urlNoise), true
+				}
+				slots = httpURLRedactedSlots(input, mock, urlNoiseRes)
+				if slots > 0 {
+					hasRedacted = true
+				}
+			}
+			redactedSlots = append(redactedSlots, slots)
+		}
+	}
+
+	if hasRedacted && len(schemaMatched) > 1 {
+		type ranked struct {
+			m     *models.Mock
+			slots int
+		}
+		items := make([]ranked, len(schemaMatched))
+		for i, m := range schemaMatched {
+			items[i] = ranked{m: m, slots: redactedSlots[i]}
+		}
+		sort.SliceStable(items, func(i, j int) bool {
+			return items[i].slots < items[j].slots
+		})
+		for i, it := range items {
+			schemaMatched[i] = it.m
+		}
 	}
 
 	return schemaMatched, nil
@@ -4454,6 +5035,120 @@ func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched
 	}
 
 	return false, nil
+}
+
+// exactBodyChunkForRedactionCtx splits exact-body matching across Pass 1
+// (byte-equal / unique env-rewrite), Pass 2 (noise-aware obfuscated/form/JSON
+// mocks with Mock.Noise), and zero-redacted-slot un-noised mocks whose body
+// matches canonically (reordered JSON or form-encoded/Unix-timestamp params).
+// Keeping unnoisedLit separate lets Pass 2 never steal a literal-URL mock
+// whose Mock.Noise is empty, without altering Pass 2 when no noised mock matches.
+func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, urlRes []*regexp.Regexp, schemaMatched []*models.Mock, held func(*models.Mock) bool) (pass1, pass2, unnoisedLit []*models.Mock) {
+	reqBodyStr := string(input.body)
+	for _, m := range schemaMatched {
+		if m != nil && m.Spec.HTTPReq != nil && m.Spec.HTTPReq.EffectiveBody() == reqBodyStr {
+			pass1 = append(pass1, m)
+		}
+	}
+	if len(pass1) > 0 {
+		return pass1, nil, nil
+	}
+	if envrewrite.Active(ctx) {
+		isJSON := pkg.IsJSON(input.body)
+		var envHits []*models.Mock
+		for _, m := range schemaMatched {
+			if m == nil || m.Spec.HTTPReq == nil {
+				continue
+			}
+			mockBody := m.Spec.HTTPReq.EffectiveBody()
+			matched := false
+			if isJSON && pkg.IsJSON([]byte(mockBody)) {
+				matched = envrewrite.MatchJSONBody(ctx, []byte(mockBody), input.body)
+			} else {
+				_, matched = envrewrite.MatchValue(ctx, mockBody, reqBodyStr)
+			}
+			if matched && held(m) {
+				envHits = append(envHits, m)
+			}
+		}
+		if len(envHits) == 1 {
+			return envHits, nil, nil
+		}
+	}
+	isReqJSON := pkg.IsJSON(input.body)
+	var reqData interface{}
+	if isReqJSON {
+		if err := json.Unmarshal(input.body, &reqData); err != nil {
+			isReqJSON = false
+		}
+	}
+	reqIsForm := !isReqJSON && looksLikeFormEncoded(reqBodyStr)
+	for _, mock := range schemaMatched {
+		if mock == nil || mock.Spec.HTTPReq == nil {
+			continue
+		}
+		mockBody := mock.Spec.HTTPReq.EffectiveBody()
+		nc := util.NewNoiseChecker(mock.Noise)
+		if nc == nil {
+			if httpURLRedactedSlots(input, mock, urlRes) == 0 {
+				if reqIsForm && looksLikeFormEncoded(mockBody) {
+					if formBodiesMatchModuloNoise(mockBody, reqBodyStr, nil) && held(mock) {
+						unnoisedLit = append(unnoisedLit, mock)
+					}
+					continue
+				}
+				if isReqJSON && pkg.IsJSON([]byte(mockBody)) {
+					var mockData interface{}
+					if json.Unmarshal([]byte(mockBody), &mockData) == nil && reflect.DeepEqual(mockData, reqData) && held(mock) {
+						unnoisedLit = append(unnoisedLit, mock)
+					}
+				}
+			}
+			continue
+		}
+		if nc.IsNoisy(mockBody) && held(mock) {
+			pass2 = append(pass2, mock)
+			continue
+		}
+		if reqIsForm && looksLikeFormEncoded(mockBody) {
+			if formBodiesMatchModuloNoise(mockBody, reqBodyStr, nc) && held(mock) {
+				pass2 = append(pass2, mock)
+			}
+			continue
+		}
+		if !isReqJSON || !pkg.IsJSON([]byte(mockBody)) {
+			continue
+		}
+		var mockData interface{}
+		if err := json.Unmarshal([]byte(mockBody), &mockData); err != nil {
+			continue
+		}
+		matched, total, _ := util.JSONBodyMatchScore(mockData, reqData, nc)
+		if matched == total && !util.HasExtraNonNoisyKeys(mockData, reqData, nc) && held(mock) {
+			pass2 = append(pass2, mock)
+		}
+	}
+	return nil, pass2, unnoisedLit
+}
+
+// exactBodyMatchesForRedactionCtx returns every mock in schemaMatched that
+// matches input.body on the winning exact-body pass when URL redaction is
+// active, including zero-slot un-noised canonical form/JSON peers whenever
+// Pass 2 matched only redacted-URL (>0 slot) mocks.
+func (h *HTTP) exactBodyMatchesForRedactionCtx(ctx context.Context, input *req, urlRes []*regexp.Regexp, schemaMatched []*models.Mock, held func(*models.Mock) bool) []*models.Mock {
+	pass1, pass2, unnoisedLit := h.exactBodyChunkForRedactionCtx(ctx, input, urlRes, schemaMatched, held)
+	if len(pass1) > 0 {
+		return pass1
+	}
+	if len(pass2) == 0 {
+		return nil
+	}
+	if len(unnoisedLit) > 0 {
+		if _, minSlots := preferFewerRedactedURLFits(input, pass2, urlRes); minSlots > 0 {
+			return append(pass2, unnoisedLit...)
+		}
+	}
+	return pass2
 }
 
 // bodyMatch reports whether the call's body reqBody has every top-level key
@@ -4687,7 +5382,7 @@ func formBodiesMatchModuloNoise(mockBody, reqBody string, nc *util.NoiseChecker)
 			if _, exists := out[key]; !exists {
 				out[key] = nil
 			}
-			if nc.IsNoisy(key + "=" + val) {
+			if nc != nil && nc.IsNoisy(key+"="+val) {
 				continue
 			}
 			// Stop-gap until the recorder emits explicit noise patterns
@@ -5696,7 +6391,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 	// not take for the call's, url noise and id segments relaxed as the
 	// match relaxed them (the proven switch relaxes no id segment).
 	r.ClosestOnAnotherRoute = string(mockReq.Method) != request.Method ||
-		!h.MatchURLPath(mockReq.URL, request.URL.Path, urlNoise, autoURLDynamic && !provenswitch.On())
+		!h.matchURLPathWithRawNoise(context.Background(), mockReq.URL, request.URL.Path, request.URL.EscapedPath(), urlNoise, closestMock.Noise, autoURLDynamic && !provenswitch.On())
 	if r != nil {
 		r.FieldReasons = reasonsOf(guarded)
 	}

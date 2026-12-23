@@ -171,6 +171,133 @@ func TestStartProfileFilesArePrivateUnderZeroUmask(t *testing.T) {
 		}
 	})
 
+	t.Run("container_sudo_uid_without_sudo_user", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("requires root to verify container SUDO_UID/SUDO_GID profile lifecycle")
+		}
+		nobody, err := user.Lookup("nobody")
+		if err != nil {
+			t.Skipf("user nobody not found: %v", err)
+		}
+		uid64, err := strconv.ParseUint(nobody.Uid, 10, 32)
+		if err != nil {
+			t.Fatalf("parse nobody uid %q: %v", nobody.Uid, err)
+		}
+		gid64, err := strconv.ParseUint(nobody.Gid, 10, 32)
+		if err != nil {
+			t.Fatalf("parse nobody gid %q: %v", nobody.Gid, err)
+		}
+		otherUID := uint64(1)
+		if uid64 == otherUID {
+			otherUID = 2
+		}
+		otherUIDStr := strconv.FormatUint(otherUID, 10)
+
+		profDir := t.TempDir()
+		cpuFile := filepath.Join(profDir, "docker-cpu.prof")
+		heapFile := filepath.Join(profDir, "docker-heap.prof")
+
+		runAgent := func(sudoUID, sudoGID string) {
+			t.Helper()
+			subTmp := t.TempDir()
+			scmd := exec.Command(os.Args[0])
+			scmd.Args = []string{"keploy", "--help"}
+			scmd.Env = append(os.Environ(),
+				subprocessEnv+"=1",
+				"TMPDIR="+subTmp,
+				"HOME="+subTmp,
+				"SUDO_USER=",
+				"SUDO_UID="+sudoUID,
+				"SUDO_GID="+sudoGID,
+				"CPU_PROFILE="+cpuFile,
+				"HEAP_PROFILE="+heapFile,
+			)
+			scmd.Dir = profDir
+			var sout bytes.Buffer
+			scmd.Stdout, scmd.Stderr = &sout, &sout
+			if err := scmd.Run(); err != nil {
+				t.Fatalf("keploy --help subprocess (SUDO_UID=%q SUDO_GID=%q) failed: %v\n%s", sudoUID, sudoGID, err, sout.String())
+			}
+		}
+
+		// Run 1: container receives only SUDO_UID and SUDO_GID (no SUDO_USER).
+		// Both newly created profiles must be 0600 owned by nobody:nobody.
+		runAgent(nobody.Uid, nobody.Gid)
+		for name, p := range map[string]string{"CPU_PROFILE": cpuFile, "HEAP_PROFILE": heapFile} {
+			st, err := os.Lstat(p)
+			if err != nil {
+				t.Fatalf("run1 lstat %s (%s): %v", name, p, err)
+			}
+			if got := st.Mode().Perm(); got != 0o600 {
+				t.Fatalf("run1 %s mode = %#o, want 0600", name, got)
+			}
+			sys, ok := st.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatal("stat.Sys() is not *syscall.Stat_t")
+			}
+			if sys.Uid != uint32(uid64) || sys.Gid != uint32(gid64) {
+				t.Fatalf("run1 %s owner = %d:%d, want %d:%d", name, sys.Uid, sys.Gid, uid64, gid64)
+			}
+		}
+
+		// Run 2: reopening existing caller-owned 0600 files must pass
+		// verifyExistingProfileFile, truncate/overwrite them, and preserve 0600 + owner.
+		const sentinel = "preexisting-caller-profile-sentinel\n"
+		for _, p := range []string{cpuFile, heapFile} {
+			if err := os.WriteFile(p, []byte(sentinel), 0o600); err != nil {
+				t.Fatalf("seed %s: %v", p, err)
+			}
+			if err := os.Chown(p, int(uid64), int(gid64)); err != nil {
+				t.Fatalf("chown %s: %v", p, err)
+			}
+		}
+		runAgent(nobody.Uid, nobody.Gid)
+		for name, p := range map[string]string{"CPU_PROFILE": cpuFile, "HEAP_PROFILE": heapFile} {
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("run2 read %s: %v", name, err)
+			}
+			if string(got) == sentinel {
+				t.Fatalf("run2 did not reopen/overwrite caller-owned %s", name)
+			}
+			st, err := os.Lstat(p)
+			if err != nil {
+				t.Fatalf("run2 lstat %s: %v", name, err)
+			}
+			if gotPerm := st.Mode().Perm(); gotPerm != 0o600 {
+				t.Fatalf("run2 %s mode = %#o, want 0600", name, gotPerm)
+			}
+			sys, ok := st.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatal("stat.Sys() is not *syscall.Stat_t")
+			}
+			if sys.Uid != uint32(uid64) || sys.Gid != uint32(gid64) {
+				t.Fatalf("run2 %s owner = %d:%d, want %d:%d", name, sys.Uid, sys.Gid, uid64, gid64)
+			}
+		}
+
+		// Run 3: a different non-root SUDO_UID must still be refused from
+		// overwriting nobody's profile files.
+		for _, p := range []string{cpuFile, heapFile} {
+			if err := os.WriteFile(p, []byte(sentinel), 0o600); err != nil {
+				t.Fatalf("re-seed %s: %v", p, err)
+			}
+			if err := os.Chown(p, int(uid64), int(gid64)); err != nil {
+				t.Fatalf("re-chown %s: %v", p, err)
+			}
+		}
+		runAgent(otherUIDStr, otherUIDStr)
+		for name, p := range map[string]string{"CPU_PROFILE": cpuFile, "HEAP_PROFILE": heapFile} {
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("run3 read %s: %v", name, err)
+			}
+			if string(got) != sentinel {
+				t.Fatalf("run3 overwrote foreign %s under mismatched SUDO_UID=%s", name, otherUIDStr)
+			}
+		}
+	})
+
 	t.Run("refuses_links_and_fifo", func(t *testing.T) {
 		const wantBody = "profile-sentinel-content\n"
 		testDir := t.TempDir()

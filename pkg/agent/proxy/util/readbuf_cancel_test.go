@@ -137,8 +137,8 @@ func TestReadHelpersStillSurfaceRealFailures(t *testing.T) {
 // this the continuation site is covered by nothing — a mutant reverting just
 // that site to a bare readErr survives the rest of this file (verified).
 //
-// The injected error must be non-EOF. The EOF branch inside the loop breaks the
-// select rather than the loop, so injecting EOF here spins instead of returning.
+// The injected error must be non-EOF: EOF returns io.EOF cleanly without
+// logging an error, whereas this helper exercises the error-wrapping branch.
 type stepConn struct {
 	net.Conn
 	mu   sync.Mutex

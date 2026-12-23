@@ -47,8 +47,8 @@ type respSpillWriteError struct {
 func (e *respSpillWriteError) Error() string { return e.err.Error() }
 func (e *respSpillWriteError) Unwrap() error { return e.err }
 
-// spillErrWriter distinguishes BodySpill.Write failures from upstream reader
-// errors during io.CopyBuffer.
+// spillErrWriter distinguishes BodySpill.Write failures (including short
+// writes) from upstream reader errors during io.CopyBuffer or CompressTo.
 type spillErrWriter struct {
 	w   io.Writer
 	err error
@@ -56,6 +56,9 @@ type spillErrWriter struct {
 
 func (s *spillErrWriter) Write(p []byte) (int, error) {
 	n, err := s.w.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
 	if err != nil && s.err == nil {
 		s.err = err
 	}
@@ -63,10 +66,12 @@ func (s *spillErrWriter) Write(p []byte) (int, error) {
 }
 
 // spillReader implements io.Reader over a supervisor.BodySpill starting at
-// offset 0.
+// offset 0, recording any non-EOF ReadAt failure so callers can distinguish
+// spill storage/decryption errors from client socket write errors.
 type spillReader struct {
 	s   supervisor.BodySpill
 	off int64
+	err error
 }
 
 func newSpillReader(s supervisor.BodySpill) *spillReader {
@@ -76,6 +81,9 @@ func newSpillReader(s supervisor.BodySpill) *spillReader {
 func (r *spillReader) Read(p []byte) (int, error) {
 	n, err := r.s.ReadAt(p, r.off)
 	r.off += int64(n)
+	if err != nil && !errors.Is(err, io.EOF) && r.err == nil {
+		r.err = err
+	}
 	return n, err
 }
 
