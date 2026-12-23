@@ -1362,3 +1362,397 @@ func collectElemLeaves(v any, p string, out map[string]string, strQuoted *[][]by
 		return false
 	}
 }
+
+type jsonByteSpan struct {
+	start int
+	end   int
+}
+
+func jsonKindOfToken(k jsontext.Kind) string {
+	switch k {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case '0':
+		return "number"
+	case 't', 'f':
+		return "boolean"
+	case 'n':
+		return "null"
+	default:
+		return "unknown"
+	}
+}
+
+// streamPlainJSONDiffs compares two plain JSON documents (no learned noise,
+// user body noise, clocks, redaction, or env rewrites) without materializing
+// full DOM trees, emitting the exact same []strictField list as decodeJSONDoc
+// + jsonDiffsTracked. When stopAt > 0, comparison may stop early once at least
+// stopAt differences have been found, provided both documents are valid JSON
+// (so truncated/corrupt JSON still falls back to bodyChanged()).
+func streamPlainJSONDiffs(rec, live []byte, stopAt int) ([]strictField, bool) {
+	if len(bytes.TrimSpace(rec)) == 0 || len(bytes.TrimSpace(live)) == 0 {
+		return nil, false
+	}
+	if !utf8.Valid(rec) || !utf8.Valid(live) {
+		return nil, false
+	}
+	// Trim only RFC 8259 leading/trailing whitespace (never ':' or ',') so
+	// invalid leading-delimiter payloads fail closed to decodeJSONDoc.
+	rStart := 0
+	for rStart < len(rec) && (rec[rStart] == ' ' || rec[rStart] == '\t' || rec[rStart] == '\r' || rec[rStart] == '\n') {
+		rStart++
+	}
+	lStart := 0
+	for lStart < len(live) && (live[lStart] == ' ' || live[lStart] == '\t' || live[lStart] == '\r' || live[lStart] == '\n') {
+		lStart++
+	}
+	if rStart >= len(rec) || lStart >= len(live) {
+		return nil, false
+	}
+	// Trim trailing whitespace so top-level trailing-token check is exact.
+	rEnd := len(rec)
+	for rEnd > rStart && (rec[rEnd-1] == ' ' || rec[rEnd-1] == '\t' || rec[rEnd-1] == '\r' || rec[rEnd-1] == '\n') {
+		rEnd--
+	}
+	lEnd := len(live)
+	for lEnd > lStart && (live[lEnd-1] == ' ' || live[lEnd-1] == '\t' || live[lEnd-1] == '\r' || live[lEnd-1] == '\n') {
+		lEnd--
+	}
+	var out []strictField
+	stoppedEarly := false
+	ok := streamDiffJSONSpan(
+		rec, live,
+		jsonByteSpan{start: rStart, end: rEnd},
+		jsonByteSpan{start: lStart, end: lEnd},
+		"", "body", stopAt, 0, true, &out, &stoppedEarly,
+	)
+	if !ok {
+		return nil, false
+	}
+	if stoppedEarly {
+		// Confirm both full documents are valid JSON before trusting an early
+		// stop: invalid JSON on either side would yield a single bodyChanged()
+		// diff under decodeJSONDoc, which could beat stopAt >= 2.
+		if !jsontext.Value(rec).IsValid() || !jsontext.Value(live).IsValid() {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func streamDiffJSONSpan(
+	rec, live []byte,
+	rSpan, lSpan jsonByteSpan,
+	risk, shape string,
+	stopAt, depth int,
+	isRoot bool,
+	out *[]strictField,
+	stoppedEarly *bool,
+) bool {
+	if depth > bodyPrintMaxDepth {
+		return false
+	}
+	rBytes := rec[rSpan.start:rSpan.end]
+	lBytes := live[lSpan.start:lSpan.end]
+	// Below root, both spans were already syntax-validated by SkipValue(), so
+	// byte-identical subtrees are guaranteed valid and equal with 0 allocs.
+	if !isRoot && bytes.Equal(rBytes, lBytes) {
+		return true
+	}
+	rDec := jsontext.NewDecoder(bytes.NewReader(rBytes), jsontext.AllowDuplicateNames(true))
+	lDec := jsontext.NewDecoder(bytes.NewReader(lBytes), jsontext.AllowDuplicateNames(true))
+	rk := rDec.PeekKind()
+	lk := lDec.PeekKind()
+	if rk == 0 || lk == 0 {
+		return false
+	}
+	name := "body"
+	if risk != "" {
+		name = "body." + risk
+	}
+	rKind := jsonKindOfToken(rk)
+	lKind := jsonKindOfToken(lk)
+	if rKind != lKind {
+		// Validate syntax of both spans before reporting a type change so
+		// malformed JSON still falls back to decodeJSONDoc -> bodyChanged().
+		if err := rDec.SkipValue(); err != nil {
+			return false
+		}
+		if err := lDec.SkipValue(); err != nil {
+			return false
+		}
+		if isRoot {
+			if _, err := rDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+		}
+		*out = append(*out, shaped(name, shape, models.DiffKindTypeChanged, rKind, lKind))
+		return true
+	}
+
+	switch rk {
+	case '{':
+		rEntries, ok := scanJSONObjectSpans(rDec, rBytes, rSpan.start)
+		if !ok {
+			return false
+		}
+		lEntries, ok := scanJSONObjectSpans(lDec, lBytes, lSpan.start)
+		if !ok {
+			return false
+		}
+		if isRoot {
+			if _, err := rDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+		}
+		keys := make([]string, 0, len(rEntries)+len(lEntries))
+		for k := range rEntries {
+			keys = append(keys, k)
+		}
+		for k := range lEntries {
+			if _, seen := rEntries[k]; !seen {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
+			if stopAt > 0 && len(*out) >= stopAt {
+				*stoppedEarly = true
+				return true
+			}
+			childRisk := key
+			if risk != "" {
+				childRisk = risk + "." + key
+			}
+			childShape := shape + "." + shapeKey(key)
+			rs, inRec := rEntries[key]
+			ls, inLive := lEntries[key]
+			switch {
+			case inRec && inLive:
+				if !streamDiffJSONSpan(rec, live, rs, ls, childRisk, childShape, stopAt, depth+1, false, out, stoppedEarly) {
+					return false
+				}
+			case !inLive:
+				*out = append(*out, shaped("body."+childRisk, childShape, models.DiffKindMissingInLive, "", ""))
+			default:
+				*out = append(*out, shaped("body."+childRisk, childShape, models.DiffKindMissingInMock, "", ""))
+			}
+		}
+		return true
+
+	case '[':
+		if _, err := rDec.ReadToken(); err != nil {
+			return false
+		}
+		if _, err := lDec.ReadToken(); err != nil {
+			return false
+		}
+		type elemPair struct {
+			r jsonByteSpan
+			l jsonByteSpan
+		}
+		var diffPairs []elemPair
+		rLen, lLen := 0, 0
+		for rDec.PeekKind() != ']' && lDec.PeekKind() != ']' {
+			rs, ok := skipJSONValueSpan(rDec, rBytes, rSpan.start)
+			if !ok {
+				return false
+			}
+			ls, ok := skipJSONValueSpan(lDec, lBytes, lSpan.start)
+			if !ok {
+				return false
+			}
+			if !bytes.Equal(rec[rs.start:rs.end], live[ls.start:ls.end]) {
+				diffPairs = append(diffPairs, elemPair{r: rs, l: ls})
+			}
+			rLen++
+			lLen++
+		}
+		for rDec.PeekKind() != ']' {
+			if _, ok := skipJSONValueSpan(rDec, rBytes, rSpan.start); !ok {
+				return false
+			}
+			rLen++
+		}
+		for lDec.PeekKind() != ']' {
+			if _, ok := skipJSONValueSpan(lDec, lBytes, lSpan.start); !ok {
+				return false
+			}
+			lLen++
+		}
+		if _, err := rDec.ReadToken(); err != nil {
+			return false
+		}
+		if _, err := lDec.ReadToken(); err != nil {
+			return false
+		}
+		if isRoot {
+			if _, err := rDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+		}
+		if rLen != lLen {
+			*out = append(*out, shaped(name, shape, models.DiffKindValueChanged, strconv.Itoa(rLen)+" elements", strconv.Itoa(lLen)+" elements"))
+			return true
+		}
+		elemRisk, elemShape := risk+"[]", shape+"[]"
+		for _, p := range diffPairs {
+			if stopAt > 0 && len(*out) >= stopAt {
+				*stoppedEarly = true
+				return true
+			}
+			if !streamDiffJSONSpan(rec, live, p.r, p.l, elemRisk, elemShape, stopAt, depth+1, false, out, stoppedEarly) {
+				return false
+			}
+		}
+		return true
+
+	case '"':
+		rt, rErr := rDec.ReadToken()
+		lt, lErr := lDec.ReadToken()
+		if rErr != nil || lErr != nil || rt.Kind() != '"' || lt.Kind() != '"' {
+			return false
+		}
+		rs, ls := rt.String(), lt.String()
+		if isRoot {
+			if _, err := rDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+		}
+		if rs == ls {
+			return true
+		}
+		f := shaped(name, shape, models.DiffKindValueChanged, rs, ls)
+		if strings.Contains(risk, "[]") {
+			f.diff.Expected, f.diff.Actual = "", ""
+		}
+		*out = append(*out, f)
+		return true
+
+	case '0':
+		rt, rErr := rDec.ReadToken()
+		lt, lErr := lDec.ReadToken()
+		if rErr != nil || lErr != nil || rt.Kind() != '0' || lt.Kind() != '0' {
+			return false
+		}
+		if isRoot {
+			if _, err := rDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+		}
+		rs := string(bytes.TrimSpace(rBytes))
+		ls := string(bytes.TrimSpace(lBytes))
+		if rs == ls || sameScalar(json.Number(rs), json.Number(ls)) {
+			return true
+		}
+		f := shaped(name, shape, models.DiffKindValueChanged, rs, ls)
+		if strings.Contains(risk, "[]") {
+			f.diff.Expected, f.diff.Actual = "", ""
+		}
+		*out = append(*out, f)
+		return true
+
+	case 't', 'f':
+		rt, rErr := rDec.ReadToken()
+		lt, lErr := lDec.ReadToken()
+		if rErr != nil || lErr != nil {
+			return false
+		}
+		rb, lb := rt.Bool(), lt.Bool()
+		if isRoot {
+			if _, err := rDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+		}
+		if rb == lb {
+			return true
+		}
+		f := shaped(name, shape, models.DiffKindValueChanged, strconv.FormatBool(rb), strconv.FormatBool(lb))
+		if strings.Contains(risk, "[]") {
+			f.diff.Expected, f.diff.Actual = "", ""
+		}
+		*out = append(*out, f)
+		return true
+
+	case 'n':
+		if _, err := rDec.ReadToken(); err != nil {
+			return false
+		}
+		if _, err := lDec.ReadToken(); err != nil {
+			return false
+		}
+		if isRoot {
+			if _, err := rDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func skipJSONValueSpan(dec *jsontext.Decoder, local []byte, baseOff int) (jsonByteSpan, bool) {
+	start := skipJSONWS(local, int(dec.InputOffset()))
+	if start >= len(local) {
+		return jsonByteSpan{}, false
+	}
+	if err := dec.SkipValue(); err != nil {
+		return jsonByteSpan{}, false
+	}
+	end := int(dec.InputOffset())
+	if end < start || end > len(local) {
+		return jsonByteSpan{}, false
+	}
+	return jsonByteSpan{start: baseOff + start, end: baseOff + end}, true
+}
+
+func scanJSONObjectSpans(dec *jsontext.Decoder, local []byte, baseOff int) (map[string]jsonByteSpan, bool) {
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, false
+	}
+	entries := make(map[string]jsonByteSpan)
+	for dec.PeekKind() != '}' {
+		if dec.PeekKind() != '"' {
+			return nil, false
+		}
+		tok, err := dec.ReadToken()
+		if err != nil || tok.Kind() != '"' {
+			return nil, false
+		}
+		key := tok.String()
+		sp, ok := skipJSONValueSpan(dec, local, baseOff)
+		if !ok {
+			return nil, false
+		}
+		entries[key] = sp
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, false
+	}
+	return entries, true
+}

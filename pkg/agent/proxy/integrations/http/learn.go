@@ -1757,10 +1757,9 @@ func givenEarlier(paired *models.Mock, set, served, given []*models.Mock, earlie
 // nothing and serves nothing.
 func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise) *learnMiss {
 	live := liveParts(ctx, input)
-	// On large plain bodies (>= 64 KiB) with no JSON array syntax ('[') and no
-	// repeated query parameter keys, ArrayReordered cannot fire on any path
-	// (MissUnstableOrder requires len(Reordered) > 0), so skip materializing
-	// multi-GB DOM shapes.
+	// On large plain bodies (>= 64 KiB) with no JSON array syntax ('['),
+	// ArrayReordered cannot fire on any JSON body path (MissUnstableOrder
+	// requires len(Reordered) > 0), so skip materializing multi-GB DOM shapes.
 	const largeOrderMissBytes = 64 << 10
 	if len(live.body) >= largeOrderMissBytes &&
 		live.header["content-encoding"] == "" &&

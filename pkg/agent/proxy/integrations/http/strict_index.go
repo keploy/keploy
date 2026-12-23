@@ -166,7 +166,7 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 	url := urlNoiseKey(n.url)
 	if sr, ok := db.(integrations.SharedReads); ok {
 		var perTest, session []*models.Mock
-		ix, key, ok := x.shared.sharedOf(base, db, url, func() error {
+		ix, key, ok := x.shared.sharedOf(ctx, base, db, url, func() error {
 			var ok bool
 			if perTest, session, ok = sr.SharedMocks(); !ok {
 				return errNoSharedReads
@@ -176,8 +176,11 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			return buildStrictIndex(key.gen, perTest, session, n)
 		})
 		if ok {
-			own, view, owned, ok := x.owned.of(base, sr, url, func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
+			own, view, owned, ok := x.owned.of(ctx, base, sr, url, func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
 			if !ok {
+				if err := ctx.Err(); err != nil {
+					return strictLook{}, false, err
+				}
 				return strictLook{}, false, nil
 			}
 			at, err := own.atBody(ctx, s, owned, liveBody, livePrintFn)
@@ -198,9 +201,12 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			}
 			return look, true, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return strictLook{}, false, err
+		}
 	}
 	var perTest, session []*models.Mock
-	ix, ok := x.genIndexes.of(base, db, url, func() error {
+	ix, ok := x.genIndexes.of(ctx, base, db, url, func() error {
 		var err error
 		perTest, session, _, err = strictPool(db)
 		return err
@@ -208,6 +214,9 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 		return buildStrictIndex(key.gen, perTest, session, n)
 	})
 	if !ok {
+		if err := ctx.Err(); err != nil {
+			return strictLook{}, false, err
+		}
 		return strictLook{}, false, nil
 	}
 	return strictLook{ix: ix, gen: ix.gen}, true, nil
@@ -246,7 +255,7 @@ func (l strictLook) variables(mockSpent func(string) bool, spent func(*models.Mo
 // of an open test's shared part the pool is the per-test read (the test's
 // unanswered recordings, then the tier's shared part) then the session read
 // (the test's unanswered recordings, then the tier's shared part less those).
-// body and printed are the call's body's print (livePrint).
+// livePrintFn lazily computes the call's body print (livePrint) when needed.
 func (l strictLook) candidates(ctx context.Context, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool), mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
 	ps, err := l.ix.positions(ctx, s, liveBody, livePrintFn)
 	if err != nil {
@@ -481,7 +490,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				}
 			}
 		}
-		if len(strictDiff(ctx, input, live, m, n)) == 0 {
+		if strictFitsMock(ctx, input, live, m, n) {
 			fits = append(fits, m)
 		}
 	}

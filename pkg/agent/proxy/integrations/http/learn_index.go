@@ -206,13 +206,20 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
 // generation, so a store whose generation moves on every call (one not under
 // exact serving) is walked as before and never pays for an index it would
 // not reuse.
+type pendingGenBuild[T any] struct {
+	done chan struct{}
+	ix   T
+	ok   bool
+}
+
 type genIndexes[T any] struct {
 	mu   sync.Mutex
 	last T
 	// key is last's; has is false while none is kept.
-	key  learnIndexKey
-	has  bool
-	seen learnIndexKey
+	key     learnIndexKey
+	has     bool
+	seen    learnIndexKey
+	pending map[learnIndexKey]*pendingGenBuild[T]
 }
 
 // learnIndexKey names what an index is of: a store (base), and its staging
@@ -257,8 +264,8 @@ func sharedKey(db integrations.MockMemDb) (learnIndexKey, bool) {
 // from another store by identity, or this is the first call to read base at
 // this generation. read is the store's read the index is built from, and
 // build builds it from that read.
-func (x *genIndexes[T]) of(base, db integrations.MockMemDb, url string, read func() error, build func(learnIndexKey) T) (T, bool) {
-	ix, _, ok := x.keyed(base, db, url, stagedKey, false, read, build)
+func (x *genIndexes[T]) of(ctx context.Context, base, db integrations.MockMemDb, url string, read func() error, build func(learnIndexKey) T) (T, bool) {
+	ix, _, ok := x.keyed(ctx, base, db, url, stagedKey, false, read, build)
 	return ix, ok
 }
 
@@ -267,63 +274,122 @@ func (x *genIndexes[T]) of(base, db integrations.MockMemDb, url string, read fun
 // The index is built on the first call that reads it, since a SharedGen
 // moves on no consume and on no test's open or close, and is kept across
 // tests while it holds. The key it returns is the index's.
-func (x *genIndexes[T]) sharedOf(base, db integrations.MockMemDb, url string, read func() error, build func(learnIndexKey) T) (T, learnIndexKey, bool) {
-	return x.keyed(base, db, url, sharedKey, true, read, build)
+func (x *genIndexes[T]) sharedOf(ctx context.Context, base, db integrations.MockMemDb, url string, read func() error, build func(learnIndexKey) T) (T, learnIndexKey, bool) {
+	return x.keyed(ctx, base, db, url, sharedKey, true, read, build)
 }
 
 // keyed is of with the generation sample takes of db: the index kept for
 // base at that key, or one built from read, then, when sample takes the same
 // key again after the read (what it read is of that one generation); on the
-// second call at the key, or on the first with eager.
-func (x *genIndexes[T]) keyed(base, db integrations.MockMemDb, url string, sample func(integrations.MockMemDb) (learnIndexKey, bool), eager bool, read func() error, build func(learnIndexKey) T) (T, learnIndexKey, bool) {
+// second call at the key, or on the first with eager. Concurrent callers for
+// the same key coalesce behind a single builder, waiting on its completion or
+// on their own context; if the builder cancels or fails, the next waiter builds.
+func (x *genIndexes[T]) keyed(ctx context.Context, base, db integrations.MockMemDb, url string, sample func(integrations.MockMemDb) (learnIndexKey, bool), eager bool, read func() error, build func(learnIndexKey) T) (T, learnIndexKey, bool) {
 	var none T
 	if !integrations.ExactServing(db) || base == nil || reflect.ValueOf(base).Kind() != reflect.Pointer {
 		return none, learnIndexKey{}, false
 	}
-	key, ok := sample(db)
-	if !ok {
-		return none, learnIndexKey{}, false
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	key.store, key.url = base, url
-	x.mu.Lock()
-	if x.has && x.key == key {
-		ix := x.last
+	for {
+		if ctx.Err() != nil {
+			return none, learnIndexKey{}, false
+		}
+		key, ok := sample(db)
+		if !ok {
+			return none, learnIndexKey{}, false
+		}
+		key.store, key.url = base, url
+
+		x.mu.Lock()
+		if x.has && x.key == key {
+			ix := x.last
+			x.mu.Unlock()
+			return ix, key, true
+		}
+		if p := x.pending[key]; p != nil {
+			x.mu.Unlock()
+			select {
+			case <-p.done:
+			case <-ctx.Done():
+				return none, learnIndexKey{}, false
+			}
+			if p.ok {
+				if again, ok := sample(db); ok && again.gen == key.gen && again.shared == key.shared {
+					return p.ix, key, true
+				}
+			}
+			continue
+		}
+		second := x.seen == key
+		x.seen = key
+		// The kept index is of another store, generation or url noise: let go
+		// of it, and of the recordings it holds, now rather than at the next
+		// build.
+		x.last, x.key, x.has = none, learnIndexKey{}, false
+		if !second && !eager {
+			x.mu.Unlock()
+			integrations.WhenRestaged(base, x, func() { x.release(base) })
+			return none, learnIndexKey{}, false
+		}
+		p := &pendingGenBuild[T]{done: make(chan struct{})}
+		if x.pending == nil {
+			x.pending = make(map[learnIndexKey]*pendingGenBuild[T], 1)
+		}
+		x.pending[key] = p
 		x.mu.Unlock()
+
+		// And when base lets its recordings go (a staging, a store into a tree,
+		// a delete, its Close), let go of what is kept of base then, rather than
+		// at the next call, which may come only in a later set, or never.
+		integrations.WhenRestaged(base, x, func() { x.release(base) })
+
+		var (
+			ix    T
+			built bool
+		)
+		func() {
+			defer func() {
+				x.mu.Lock()
+				if built {
+					p.ix, p.ok = ix, true
+					x.last, x.key, x.has = ix, key, true
+				}
+				if x.pending[key] == p {
+					delete(x.pending, key)
+				}
+				close(p.done)
+				x.mu.Unlock()
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			if read() != nil {
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if again, ok := sample(db); !ok || again.gen != key.gen || again.shared != key.shared {
+				// The generation moved under the read: what it read is of no one
+				// generation.
+				return
+			}
+			ix = build(key)
+			built = true
+		}()
+		if !built {
+			return none, learnIndexKey{}, false
+		}
+		if again, ok := sample(db); !ok || again.gen != key.gen || again.shared != key.shared {
+			// base let its recordings go between the read and the keep: its
+			// release ran before this index was kept (the store moves its
+			// generation before it runs them).
+			x.release(base)
+		}
 		return ix, key, true
 	}
-	second := x.seen == key
-	x.seen = key
-	// The kept index is of another store, generation or url noise: let go
-	// of it, and of the recordings it holds, now rather than at the next
-	// build.
-	x.last, x.key, x.has = none, learnIndexKey{}, false
-	x.mu.Unlock()
-	// And when base lets its recordings go (a staging, a store into a tree,
-	// a delete, its Close), let go of what is kept of base then, rather than
-	// at the next call, which may come only in a later set, or never.
-	integrations.WhenRestaged(base, x, func() { x.release(base) })
-	if !second && !eager {
-		return none, learnIndexKey{}, false
-	}
-	if read() != nil {
-		return none, learnIndexKey{}, false
-	}
-	if again, ok := sample(db); !ok || again.gen != key.gen || again.shared != key.shared {
-		// The generation moved under the read: what it read is of no one
-		// generation.
-		return none, learnIndexKey{}, false
-	}
-	ix := build(key)
-	x.mu.Lock()
-	x.last, x.key, x.has = ix, key, true
-	x.mu.Unlock()
-	if again, ok := sample(db); !ok || again.gen != key.gen || again.shared != key.shared {
-		// base let its recordings go between the read and the keep: its
-		// release ran before this index was kept (the store moves its
-		// generation before it runs them).
-		x.release(base)
-	}
-	return ix, key, true
 }
 
 // release lets go of what x keeps of store: its index, and the key of its
@@ -385,7 +451,7 @@ func (x *learnIndexes) ofLazy(ctx context.Context, base, db integrations.MockMem
 	url := urlNoiseKey(n.url)
 	if sr, ok := db.(integrations.SharedReads); ok {
 		var perTest, session []*models.Mock
-		ix, key, ok := x.shared.sharedOf(base, db, url, func() error {
+		ix, key, ok := x.shared.sharedOf(ctx, base, db, url, func() error {
 			var ok bool
 			if perTest, session, ok = sr.SharedMocks(); !ok {
 				return errNoSharedReads
@@ -395,8 +461,11 @@ func (x *learnIndexes) ofLazy(ctx context.Context, base, db integrations.MockMem
 			return buildLearnIndex(key, perTest, session, n)
 		})
 		if ok {
-			own, view, owned, ok := x.owned.of(base, sr, url, func(owned []*models.Mock) *learnOwned { return buildLearnOwned(owned, n) })
+			own, view, owned, ok := x.owned.of(ctx, base, sr, url, func(owned []*models.Mock) *learnOwned { return buildLearnOwned(owned, n) })
 			if !ok {
+				if err := ctx.Err(); err != nil {
+					return learnLook{}, false, err
+				}
 				return learnLook{}, false, nil
 			}
 			ranks, err := own.ranksBody(ctx, method, masked, owned, livePrintFn, liveMaskedFn)
@@ -421,9 +490,12 @@ func (x *learnIndexes) ofLazy(ctx context.Context, base, db integrations.MockMem
 			}
 			return look, true, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return learnLook{}, false, err
+		}
 	}
 	var perTest, session []*models.Mock
-	ix, ok := x.genIndexes.of(base, db, url, func() error {
+	ix, ok := x.genIndexes.of(ctx, base, db, url, func() error {
 		var err error
 		perTest, session, err = read()
 		return err
@@ -431,6 +503,9 @@ func (x *learnIndexes) ofLazy(ctx context.Context, base, db integrations.MockMem
 		return buildLearnIndex(key, perTest, session, n)
 	})
 	if !ok {
+		if err := ctx.Err(); err != nil {
+			return learnLook{}, false, err
+		}
 		return learnLook{}, false, nil
 	}
 	return learnLook{ix: ix, gen: ix.gen}, true, nil

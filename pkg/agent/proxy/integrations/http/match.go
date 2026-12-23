@@ -1253,7 +1253,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 			}
 			knownNoFits := false
-			if indexedNoFitsGen != 0 && !envActive {
+			if indexedNoFitsGen != 0 && !envActive && !integrations.CallViewMoved(mockDb) {
 				if curGen, ok := integrations.StagingGenerationOf(mockDb, models.HTTP); ok && curGen == indexedNoFitsGen {
 					knownNoFits = true
 				}
@@ -2787,7 +2787,7 @@ func (h *HTTP) resolveGiantStrictCursor(ctx context.Context, input *req, live de
 	matchesFit := func(m *models.Mock) bool {
 		return m != nil && m.Spec.HTTPReq != nil &&
 			m.TestModeInfo.Consume == models.ConsumeCursorSaturate &&
-			ofBand(m) && sieve.mayBe(m) && len(strictDiff(ctx, input, live, m, strict)) == 0
+			ofBand(m) && sieve.mayBe(m) && strictFitsMock(ctx, input, live, m, strict)
 	}
 	if exact {
 		return streamExactSequenceWalk(mockDb, perTestMocks, []string{exactWinKey}, filterStrictChunk,

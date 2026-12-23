@@ -107,7 +107,7 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 		return false
 	}
 	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
-	ix, _, owned, ok := h.strictIx.owned.of(base, sr, urlNoiseKey(n.url), func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
+	ix, _, owned, ok := h.strictIx.owned.of(ctx, base, sr, urlNoiseKey(n.url), func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
 	if !ok {
 		return false
 	}

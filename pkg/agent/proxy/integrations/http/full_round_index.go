@@ -215,14 +215,17 @@ func (h *HTTP) tryExactLearnMatch(
 		if !ok {
 			return fullRoundOutcome{step: fullRoundFallback}, nil
 		}
-		ownIx, ownView, _, ok := h.learnIx.owned.of(mockDb, sr, urlKey, func(owned []*models.Mock) *learnOwned {
+		ownIx, ownView, _, ok := h.learnIx.owned.of(ctx, mockDb, sr, urlKey, func(owned []*models.Mock) *learnOwned {
 			return buildLearnOwned(owned, n)
 		})
 		if !ok || ownIx == nil || ownView != meta.OwnedGen {
+			if err := ctx.Err(); err != nil {
+				return fullRoundOutcome{}, err
+			}
 			return fullRoundOutcome{step: fullRoundFallback}, nil
 		}
 		var sharedPT, sharedS []*models.Mock
-		sharedIx, sharedKey, ok := h.learnIx.shared.sharedOf(mockDb, mockDb, urlKey, func() error {
+		sharedIx, sharedKey, ok := h.learnIx.shared.sharedOf(ctx, mockDb, mockDb, urlKey, func() error {
 			var sok bool
 			if sharedPT, sharedS, sok = sr.SharedMocks(); !sok {
 				return errNoSharedReads
@@ -232,6 +235,9 @@ func (h *HTTP) tryExactLearnMatch(
 			return buildLearnIndex(key, sharedPT, sharedS, n)
 		})
 		if !ok || sharedIx == nil || sharedKey.shared != meta.SharedGen {
+			if err := ctx.Err(); err != nil {
+				return fullRoundOutcome{}, err
+			}
 			return fullRoundOutcome{step: fullRoundFallback}, nil
 		}
 		viewFlatIx = sharedIx
@@ -275,7 +281,7 @@ func (h *HTTP) tryExactLearnMatch(
 			return fullRoundOutcome{step: fullRoundFallback}, nil
 		}
 		var poolPT, poolS []*models.Mock
-		poolIx, ok := h.learnIx.genIndexes.of(mockDb, mockDb, urlKey, func() error {
+		poolIx, ok := h.learnIx.genIndexes.of(ctx, mockDb, mockDb, urlKey, func() error {
 			var err error
 			if poolPT, err = mockDb.GetPerTestMocksInWindow(); err != nil {
 				return err
@@ -287,6 +293,9 @@ func (h *HTTP) tryExactLearnMatch(
 			return buildLearnIndex(key, poolPT, poolS, n)
 		})
 		if !ok || poolIx == nil || poolIx.gen != meta.StagingGen {
+			if err := ctx.Err(); err != nil {
+				return fullRoundOutcome{}, err
+			}
 			return fullRoundOutcome{step: fullRoundFallback}, nil
 		}
 		viewFlatIx = poolIx

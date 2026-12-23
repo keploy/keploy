@@ -47,6 +47,8 @@ var heavyTurns = sync.OnceValue(func() chan struct{} {
 	return make(chan struct{}, runtime.GOMAXPROCS(0))
 })
 
+type admittedKey struct{}
+
 // admit gives a call that weighs over heavyCallBytes its turn: it waits until
 // a turn is free (heavyTurns), holding nothing but its request. A client that
 // times out and calls again would otherwise add a call beside each one still
@@ -59,8 +61,6 @@ var heavyTurns = sync.OnceValue(func() chan struct{} {
 // The context returned is the call's, for the match. end gives the turn back,
 // and must be called once the match is over. A lighter call takes no turn and
 // is not watched: it runs to its end, past its client if that one left.
-type admittedKey struct{}
-
 func admit(ctx context.Context, client net.Conn, weight int64) (_ context.Context, end func(), err error) {
 	if weight <= heavyCallBytes || ctx.Value(admittedKey{}) != nil {
 		return ctx, func() {}, nil

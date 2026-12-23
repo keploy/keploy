@@ -333,6 +333,14 @@ type strictKnown struct {
 	// mockMeta carries the candidate mock's Spec.Metadata for deterministic
 	// outgoing header excusal checks (nil when absent).
 	mockMeta map[string]string
+	// boolOnly allows stopping at a whole-body difference on large plain bodies
+	// when the caller only needs a yes/no fit decision (never when differing
+	// field names or counts feed ranking, diagnostics, or background marks).
+	boolOnly bool
+	// bodyDiffLimit, when > 0, allows streamPlainJSONDiffs to stop early once
+	// at least bodyDiffLimit differences have been found (used by strictClosest
+	// and strictDiffOffRoute when a closer candidate is already known).
+	bodyDiffLimit int
 	// recRawPath and liveRawPath preserve raw percent-encoded path boundaries
 	// (such as %2F) for redacted segment verification when URL redaction is active.
 	recRawPath  string
@@ -623,7 +631,14 @@ func newStrictKnown(m *models.Mock, n strictNoise, but map[string]bool) strictKn
 // call. live is where the live request went; ctx is its connection's, whose
 // learn tracker tells the call's window on the application's clock.
 func strictDiff(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) []strictField {
-	return strictDiffWith(ctx, input, live, m, n, nil, nil)
+	return strictDiffMode(ctx, input, live, m, n, nil, nil, false)
+}
+
+// strictFitsMock reports whether m's recording is this very call (yes/no).
+// Because no caller reads which or how many fields differ, large plain bodies
+// may stop at a streaming print mismatch without walking individual leaves.
+func strictFitsMock(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise) bool {
+	return len(strictDiffMode(ctx, input, live, m, n, nil, nil, true)) == 0
 }
 
 // strictHeadDiff compares only the request head (method, destination, path,
@@ -666,6 +681,10 @@ func strictHeadDiff(ctx context.Context, input *req, live destination, m *models
 // checked against bgSpans (learn.CallSpansOf, bounded by the set's begin,
 // never by a serve) instead of learn.ClockSpanOf.
 func strictDiffWith(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, but map[string]bool, bgSpans []learn.Span) []strictField {
+	return strictDiffMode(ctx, input, live, m, n, but, bgSpans, false)
+}
+
+func strictDiffMode(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, but map[string]bool, bgSpans []learn.Span, boolOnly bool) []strictField {
 	r := m.Spec.HTTPReq
 	if r == nil {
 		return []strictField{field(models.MockFieldDiff{Path: "method", Kind: models.DiffKindMissingInMock, Actual: input.method})}
@@ -673,6 +692,7 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	strictDiffs.Add(1)
 	k := newStrictKnown(m, n, but)
 	k.envCtx = ctx
+	k.boolOnly = boolOnly
 	var out []strictField
 	if string(r.Method) != input.method {
 		out = append(out, field(valueDiff("method", string(r.Method), input.method)))
@@ -698,6 +718,66 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 		return append(out, k.clockDiffsIn(ctx, input, m, bgSpans)...)
 	}
 	return append(out, k.clockDiffs(ctx, input, m)...)
+}
+
+// strictDiffRouteLimited compares a route-candidate m in strictClosest pass 1.
+// It returns (diffs, true) only when m is on the call's route and has strictly
+// fewer than limit differences (or any non-zero differences when limit == 0).
+// Off-route recordings and candidates that cannot beat limit stop before
+// scanning/allocating unnecessary body diffs while preserving exact parity
+// with strictCompare.
+func strictDiffRouteLimited(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, limit int) ([]strictField, bool) {
+	r := m.Spec.HTTPReq
+	if r == nil {
+		return nil, false
+	}
+	strictDiffs.Add(1)
+	k := newStrictKnown(m, n, nil)
+	k.envCtx = ctx
+	var out []strictField
+	if string(r.Method) != input.method {
+		return nil, false
+	}
+	for _, d := range destinationDiff(live, m) {
+		out = append(out, field(d))
+	}
+	if !routeMatches(out) {
+		return nil, false
+	}
+	recPath, recQuery := recordedStrictURL(m)
+	livePath := ""
+	var liveQuery url.Values
+	if input.url != nil {
+		livePath, liveQuery = input.url.Path, input.url.Query()
+		if len(m.Noise) > 0 && hasURLRedaction() {
+			k.recRawPath = rawURLPathOnly(r.URL)
+			k.liveRawPath = input.url.EscapedPath()
+		}
+	}
+	out = append(out, k.pathDiffs(recPath, livePath)...)
+	if !routeMatches(out) {
+		return nil, false
+	}
+	out = append(out, k.queryDiffs(recQuery, liveQuery)...)
+	if limit > 0 && len(out) >= limit {
+		return nil, false
+	}
+	out = append(out, k.headerDiffsWithVerdict(r.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))...)
+	if limit > 0 && len(out) >= limit {
+		return nil, false
+	}
+	if limit > 0 {
+		k.bodyDiffLimit = limit - len(out)
+	}
+	out = append(out, k.bodyDiffs(r, input)...)
+	if limit > 0 && len(out) >= limit {
+		return nil, false
+	}
+	out = append(out, k.clockDiffs(ctx, input, m)...)
+	if len(out) == 0 || (limit > 0 && len(out) >= limit) {
+		return nil, false
+	}
+	return out, true
 }
 
 // strictDiffOffRoute compares an off-route recording m against input for
@@ -743,6 +823,9 @@ func strictDiffOffRoute(ctx context.Context, input *req, live destination, liveP
 	out = append(out, k.headerDiffsWithVerdict(r.Header, input.header, input.sentBody(), k.n.absentVerdictFor(m), liveHost(input))...)
 	if limit > 0 && len(out) >= limit {
 		return nil, false
+	}
+	if limit > 0 {
+		k.bodyDiffLimit = limit - len(out)
 	}
 	out = append(out, k.bodyDiffs(r, input)...)
 	if limit > 0 && len(out) >= limit {
@@ -1978,17 +2061,31 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 	case mediaTypeKey(recCT) == "multipart/form-data":
 		return k.multipartDiffs(recCT, r.Body, input.header.Get("Content-Type"), live)
 	}
-	// On very large plain bodies (>= 1 MiB) with no learned noise, user body
-	// noise, clocks, redaction, or env rewrites, compare streaming canonical
-	// prints before materializing multi-GB JSON DOMs. Smaller bodies keep full
-	// field-level diffs so strictClosest ranking and diagnostics stay exact.
-	const largePlainBodyDiffBytes = 1 << 20
-	if (len(rec) >= largePlainBodyDiffBytes || len(live) >= largePlainBodyDiffBytes) &&
-		len(k.learned) == 0 && len(k.but) == 0 && len(k.clocks) == 0 && len(k.declared) == 0 &&
-		k.n.body.Empty() && k.values == nil && !envrewrite.Active(k.envCtx) {
-		if rSum, rOK := bodyPrint(rec, nil); rOK {
-			if lSum, lOK := bodyPrint(live, nil); lOK && rSum != lSum {
-				return []strictField{bodyChanged()}
+	// On large plain bodies with no learned noise, user body noise, clocks,
+	// redaction, or env rewrites:
+	//   - boolOnly callers (index confirm, fits, member checks) only need a
+	//     yes/no verdict and may return bodyChanged() on a streaming print
+	//     mismatch without walking individual leaves.
+	//   - All callers that read WHICH or HOW MANY fields differ (closerThan /
+	//     ClosestMock, answeredDiag, backgroundCall) stream exact leaf-level
+	//     diffs with streamPlainJSONDiffs so ranking and background verdicts
+	//     stay identical to full DOM comparison without multi-GB allocations.
+	const (
+		largePlainBodyBoolBytes   = 1 << 20
+		largePlainBodyStreamBytes = 32 << 10
+	)
+	plainBody := len(k.learned) == 0 && len(k.but) == 0 && len(k.clocks) == 0 && len(k.declared) == 0 &&
+		k.n.body.Empty() && k.values == nil && !envrewrite.Active(k.envCtx)
+	if plainBody {
+		if k.boolOnly && (len(rec) >= largePlainBodyBoolBytes || len(live) >= largePlainBodyBoolBytes) {
+			if rSum, rOK := bodyPrint(rec, nil); rOK {
+				if lSum, lOK := bodyPrint(live, nil); lOK && rSum != lSum {
+					return []strictField{bodyChanged()}
+				}
+			}
+		} else if len(rec) >= largePlainBodyStreamBytes || len(live) >= largePlainBodyStreamBytes {
+			if diffs, ok := streamPlainJSONDiffs(rec, live, k.bodyDiffLimit); ok {
+				return diffs
 			}
 		}
 	}

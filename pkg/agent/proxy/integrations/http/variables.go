@@ -1336,7 +1336,7 @@ func sameRoute(live, rec reqView, m *models.Mock) bool {
 // variables are checked at their places apart from it, so a noise entry over
 // a variable's place never excuses a wrong value there.
 func (h *HTTP) fitsRecording(ctx context.Context, asRecorded *req, m *models.Mock, user strictNoise) bool {
-	return len(strictDiff(ctx, asRecorded, liveDestination(ctx, asRecorded), m, user)) == 0
+	return strictFitsMock(ctx, asRecorded, liveDestination(ctx, asRecorded), m, user)
 }
 
 // varStage is the variable pass's decision of a call in one attempt

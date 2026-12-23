@@ -48,7 +48,7 @@ func notOwnedRecordingBefore(ctx context.Context, input *req, mockDb integration
 	// another miss spent its name first, and then offers the next.
 	var accepted *models.Mock
 	match := func(m *models.Mock) bool {
-		if m.Spec.HTTPReq == nil || len(strictDiff(ctx, input, live, m, n)) != 0 {
+		if m.Spec.HTTPReq == nil || !strictFitsMock(ctx, input, live, m, n) {
 			return false
 		}
 		if at := m.Spec.ReqTimestampMock; !before.IsZero() && (at.IsZero() || !at.Before(before)) {

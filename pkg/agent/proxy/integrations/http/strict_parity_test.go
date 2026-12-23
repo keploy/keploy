@@ -1,18 +1,23 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -620,7 +625,13 @@ func TestStrictParity_2000LargeRecordingsColdWarmLastNone(t *testing.T) {
 	})
 
 	// Cell 3 & 4: cold live=none, then warm live=none on the same indexed view.
+	// With knownNoFits skipping strictFitsAndNear and strictClosest ranking all
+	// route candidates via streamPlainJSONDiffs (no two-recording cap), each
+	// live=none call performs at most nMocks comparisons (not 2*nMocks) with
+	// zero bucket re-filings on warm calls.
 	t.Run("cold_and_warm_live_none", func(t *testing.T) {
+		prevVerify := integrations.ExactViewVerify.Swap(false)
+		t.Cleanup(func() { integrations.ExactViewVerify.Store(prevVerify) })
 		h := newHTTP()
 		db := newViewDb(makePool(), nil)
 
@@ -638,11 +649,11 @@ func TestStrictParity_2000LargeRecordingsColdWarmLastNone(t *testing.T) {
 		if filingsCold != 1 {
 			t.Fatalf("cold live=none body filings = %d, want 1", filingsCold)
 		}
-		if diffsCold > 2 {
-			t.Fatalf("cold live=none strictDiffs = %d, want <= 2 (no O(N) DOM rescan)", diffsCold)
+		if diffsCold > nMocks {
+			t.Fatalf("cold live=none strictDiffs = %d, want <= %d (knownNoFits skips duplicate fits scan)", diffsCold, nMocks)
 		}
 
-		// Warm live=none on the same indexed view: zero re-filings, bounded O(1) diffs.
+		// Warm live=none on the same indexed view: zero re-filings, single closest pass.
 		filingsBefore = strictBodyFilings.Load()
 		var okWarm bool
 		var stubWarm *models.Mock
@@ -657,8 +668,8 @@ func TestStrictParity_2000LargeRecordingsColdWarmLastNone(t *testing.T) {
 		if filingsWarm != 0 {
 			t.Fatalf("warm live=none re-filed %d buckets, want 0", filingsWarm)
 		}
-		if diffsWarm > 2 {
-			t.Fatalf("warm live=none strictDiffs = %d, want <= 2 (O(1) bounded work)", diffsWarm)
+		if diffsWarm > nMocks {
+			t.Fatalf("warm live=none strictDiffs = %d, want <= %d (single closest pass)", diffsWarm, nMocks)
 		}
 	})
 }
@@ -881,4 +892,338 @@ func TestStrictParity_LargeBodyRedactionFormAndHugeString(t *testing.T) {
 	if len(outJSON) > maxRenderBodyLen*4 {
 		t.Fatalf("redactBody(1 MiB single JSON string) output len = %d, want bounded <= %d", len(outJSON), maxRenderBodyLen*4)
 	}
+}
+
+// TestStreamPlainJSONDiffs_ExactParityWithDOM proves streamPlainJSONDiffs emits
+// the exact same field paths, kinds, order, and Expected/Actual values as
+// decodeJSONDoc + jsonDiffsTracked across edge shapes, and fails closed on
+// invalid UTF-8 or malformed JSON (including under stopAt early-exit).
+func TestStreamPlainJSONDiffs_ExactParityWithDOM(t *testing.T) {
+	pad := strings.Repeat("p", 64<<10)
+	cases := []struct {
+		name string
+		rec  string
+		live string
+	}{
+		{
+			name: "reordered_keys_and_numeric_equivalence",
+			rec:  `{"b":1.0,"a":"x","c":1e2,"d":{"k2":2,"k1":1}}`,
+			live: `{"a":"x","b":1,"c":100,"d":{"k1":1,"k2":3}}`,
+		},
+		{
+			name: "duplicate_keys_last_wins",
+			rec:  `{"a":1,"a":2,"b":"same"}`,
+			live: `{"a":2,"b":"diff"}`,
+		},
+		{
+			name: "missing_extra_and_type_change",
+			rec:  `{"onlyRec":1,"kind":"str","arr":[1,2]}`,
+			live: `{"onlyLive":2,"kind":42,"arr":[1,2,3]}`,
+		},
+		{
+			name: "array_element_diff_clears_expected_actual",
+			rec:  `{"items":[{"id":1,"v":"a"},{"id":2,"v":"b"}]}`,
+			live: `{"items":[{"id":1,"v":"a"},{"id":2,"v":"c"}]}`,
+		},
+		{
+			name: "escaped_strings_and_null_bool",
+			rec:  `{"s":"line1\nline2","n":null,"f":true}`,
+			live: `{"s":"line1\nline3","n":null,"f":false}`,
+		},
+		{
+			name: "large_body_over_1mib_single_leaf_diff",
+			rec:  fmt.Sprintf(`{"amount":100,"pad":"%s"}`, pad+strings.Repeat("q", 1<<20)),
+			live: fmt.Sprintf(`{"amount":200,"pad":"%s"}`, pad+strings.Repeat("q", 1<<20)),
+		},
+	}
+
+	var k strictKnown
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rv, rok := decodeJSONDoc([]byte(tc.rec))
+			lv, lok := decodeJSONDoc([]byte(tc.live))
+			if !rok || !lok {
+				t.Fatalf("fixture JSON invalid")
+			}
+			var want []strictField
+			k.jsonDiffsTracked(rv, lv, "body", "", "body", false, &want, nil)
+			got, ok := streamPlainJSONDiffs([]byte(tc.rec), []byte(tc.live), 0)
+			if !ok {
+				t.Fatalf("streamPlainJSONDiffs returned ok=false on valid JSON")
+			}
+			if !sameStrictFields(got, want) {
+				t.Fatalf("fields mismatch:\ngot  = %+v\nwant = %+v", got, want)
+			}
+			for i := range want {
+				if got[i].diff != want[i].diff || got[i].shape != want[i].shape {
+					t.Fatalf("diff[%d] mismatch:\ngot  = %+v\nwant = %+v", i, got[i], want[i])
+				}
+			}
+		})
+	}
+
+	// Corrupt tail with stopAt > 0 must fall back (ok=false) so bodyChanged()
+	// (1 diff) is never hidden behind an early stop at 2 diffs.
+	if _, ok := streamPlainJSONDiffs([]byte(`{"a":1,"b":2,"c":3}`), []byte(`{"a":9,"b":8,"c":`), 2); ok {
+		t.Fatal("streamPlainJSONDiffs accepted truncated JSON under stopAt=2, want ok=false")
+	}
+	// Invalid UTF-8 falls back (ok=false).
+	if _, ok := streamPlainJSONDiffs([]byte("{\"s\":\"\xff\"}"), []byte(`{"s":"a"}`), 0); ok {
+		t.Fatal("streamPlainJSONDiffs accepted invalid UTF-8, want ok=false")
+	}
+	// Leading ':' or ',' is invalid JSON and must fail closed (never stripped
+	// like post-token object/array delimiters).
+	bigValid := fmt.Sprintf(`{"a":1,"b":2,"pad":"%s"}`, pad)
+	for _, prefix := range []string{":", ",", " : ", "\t,"} {
+		if _, ok := streamPlainJSONDiffs([]byte(bigValid), []byte(prefix+bigValid), 0); ok {
+			t.Fatalf("streamPlainJSONDiffs accepted leading %q on identical-after-prefix body", prefix)
+		}
+		bigDiff := fmt.Sprintf(`{"a":9,"b":8,"pad":"%s"}`, pad)
+		if _, ok := streamPlainJSONDiffs([]byte(bigValid), []byte(prefix+bigDiff), 0); ok {
+			t.Fatalf("streamPlainJSONDiffs accepted leading %q on differing-after-prefix body", prefix)
+		}
+		m := postItem("lead-delim", "application/json", bigValid, 0)
+		in := postCall("application/json", prefix+bigValid)
+		if strictFitsMock(context.Background(), in, liveDestination(context.Background(), in), m, strictNoise{}) {
+			t.Fatalf("strictFitsMock served corrupt body with leading %q", prefix)
+		}
+	}
+}
+
+// TestStrictClosest_LargeBodyOWPoolOwnWinsOverBackground verifies that bodies
+// over 1 MiB still rank by exact differing field count (not whole-'body' = 1),
+// so the test's own recording O (2 diffs: query.seq + body.f0) beats a worker
+// recording W (10 body diffs) as ClosestMock.
+func TestStrictClosest_LargeBodyOWPoolOwnWinsOverBackground(t *testing.T) {
+	pad := strings.Repeat("z", (1<<20)+1024)
+	bodyO := fmt.Sprintf(`{"f0":"v0","f1":"v1","f2":"v2","f3":"v3","f4":"v4","f5":"v5","f6":"v6","f7":"v7","f8":"v8","f9":"v9","pad":"%s"}`, pad)
+	bodyW := fmt.Sprintf(`{"f0":"w0","f1":"w1","f2":"w2","f3":"w3","f4":"w4","f5":"w5","f6":"w6","f7":"w7","f8":"w8","f9":"w9","pad":"%s"}`, pad)
+	bodyLive := fmt.Sprintf(`{"f0":"LIVE","f1":"v1","f2":"v2","f3":"v3","f4":"v4","f5":"v5","f6":"v6","f7":"v7","f8":"v8","f9":"v9","pad":"%s"}`, pad)
+
+	makeFlushMock := func(name, seq, body string, offset time.Duration) *models.Mock {
+		m := postItem(name, "application/json", body, offset)
+		m.Spec.HTTPReq.URL = "http://api.local/v1/flush?seq=" + seq
+		return m
+	}
+	mockO := makeFlushMock("own-flush", "1", bodyO, 0)
+	mockW := makeFlushMock("worker:flush", "2", bodyW, time.Millisecond)
+
+	in := postCall("application/json", bodyLive)
+	in.url, _ = url.Parse("http://api.local/v1/flush?seq=2")
+	live := liveDestination(context.Background(), in)
+
+	near, err := strictClosest(context.Background(), in, live, []*models.Mock{mockO, mockW}, strictNoise{}, true)
+	if err != nil {
+		t.Fatalf("strictClosest(>1 MiB O/W) err = %v", err)
+	}
+	if near.mock == nil || near.mock.Name != "own-flush" {
+		gotName := "<nil>"
+		if near.mock != nil {
+			gotName = near.mock.Name
+		}
+		t.Fatalf("strictClosest(>1 MiB O/W) picked %s (%d diffs), want own-flush (2 diffs)", gotName, len(near.diffs))
+	}
+	if len(near.diffs) != 2 {
+		t.Fatalf("strictClosest(>1 MiB O/W) diffs = %+v, want 2 (query.seq + body.f0)", near.diffs)
+	}
+}
+
+// TestStrictClosest_LargePoolNoTwoRecordingCap verifies strictClosest compares
+// every route candidate (own and background alike) on large pools (>32 mocks)
+// with >= 64 KiB bodies, matching strictCompare in verify mode instead of
+// stopping after two recordings.
+func TestStrictClosest_LargePoolNoTwoRecordingCap(t *testing.T) {
+	pad := strings.Repeat("p", 70<<10)
+	makeBody := func(diffCount int) string {
+		var b strings.Builder
+		b.WriteString(`{"pad":"`)
+		b.WriteString(pad)
+		b.WriteString(`"`)
+		for i := 0; i < 10; i++ {
+			v := "same"
+			if i < diffCount {
+				v = fmt.Sprintf("diff-%d", i)
+			}
+			fmt.Fprintf(&b, `,"f%d":"%s"`, i, v)
+		}
+		b.WriteByte('}')
+		return b.String()
+	}
+	liveBody := makeBody(0)
+	pool := make([]*models.Mock, 0, 41)
+	// Own mock has 6 diffs; W1..W4 have 8 diffs; W5 has 2 diffs; W6..W40 have 8 diffs.
+	pool = append(pool, postItem("own-flush", "application/json", makeBody(6), 0))
+	for i := 1; i <= 40; i++ {
+		dc := 8
+		if i == 5 {
+			dc = 2
+		}
+		pool = append(pool, postItem(fmt.Sprintf("worker:flush-%d", i), "application/json", makeBody(dc), time.Duration(i)*time.Millisecond))
+	}
+
+	in := postCall("application/json", liveBody)
+	live := liveDestination(context.Background(), in)
+	near, err := strictClosest(context.Background(), in, live, pool, strictNoise{}, true)
+	if err != nil {
+		t.Fatalf("strictClosest(41 x 70 KiB) err = %v", err)
+	}
+	if near.mock == nil || near.mock.Name != "worker:flush-5" {
+		gotName := "<nil>"
+		if near.mock != nil {
+			gotName = near.mock.Name
+		}
+		t.Fatalf("strictClosest(41 x 70 KiB) = %s (%d diffs), want worker:flush-5 (2 diffs)", gotName, len(near.diffs))
+	}
+}
+
+// TestRedactBody_LargeBodyJWTCrossing4096AndMultipartOver256KiB verifies that:
+//  1. A bare JWT crossing character 4096 inside a > 8 KiB string in a > 256 KiB
+//     JSON body under a non-sensitive key is fully redacted (never partially
+//     printed), and the preview is 2-space indented.
+//  2. An unanchored noise pattern matching one field in a > 256 KiB JSON body
+//     redacts only that field, not the entire body.
+//  3. A > 256 KiB multipart/form-data body renders its non-sensitive form
+//     fields with sensitive fields redacted instead of collapsing to "(redacted)".
+func TestRedactBody_LargeBodyJWTCrossing4096AndMultipartOver256KiB(t *testing.T) {
+	// 1. Bare JWT crossing char 4096 inside a > 8 KiB string under "log".
+	jwtHeader := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+	jwtClaims := strings.Repeat("a", 1500)
+	jwtSig := "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	jwtToken := jwtHeader + "." + jwtClaims + "." + jwtSig
+	logVal := strings.Repeat("x", 3000) + " " + jwtToken + " " + strings.Repeat("y", 4000)
+	bigJSON := fmt.Sprintf(`{"log":%q,"pad":"%s"}`, logVal, strings.Repeat("z", 300<<10))
+	out := redactBody(bigJSON, "application/json", redactedPlaces{})
+	if strings.Contains(out, jwtHeader) || strings.Contains(out, jwtSig) {
+		t.Fatalf("redactBody leaked JWT crossing char 4096: %q", out[:min(len(out), 200)])
+	}
+	if !strings.Contains(out, `"log": "(redacted)"`) {
+		t.Fatalf("redactBody did not redact 'log' field with indented preview: %q", out[:min(len(out), 200)])
+	}
+
+	// 2. Unanchored noise regex on one field keeps sibling fields visible.
+	places := redactedPlaces{values: util.NewNoiseChecker([]string{`secret-token-xyz`})}
+	bigNoisyJSON := fmt.Sprintf(`{"visible":"keep-me","tokenField":"prefix-secret-token-xyz-suffix","pad":"%s"}`, strings.Repeat("z", 300<<10))
+	outNoisy := redactBody(bigNoisyJSON, "application/json", places)
+	if !strings.Contains(outNoisy, `"visible": "keep-me"`) {
+		t.Fatalf("unanchored noise pattern redacted whole large JSON body: %q", outNoisy[:min(len(outNoisy), 200)])
+	}
+	if strings.Contains(outNoisy, "secret-token-xyz") {
+		t.Fatalf("unanchored noise pattern leaked secret field: %q", outNoisy[:min(len(outNoisy), 200)])
+	}
+
+	// 3. Multipart > 256 KiB renders fields with sensitive parts redacted.
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	_ = mw.WriteField("username", "alice")
+	_ = mw.WriteField("password", "SuperSecretPass99")
+	_ = mw.WriteField("upload", strings.Repeat("B", 300<<10))
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	outMP := redactBody(mpBuf.String(), mw.FormDataContentType(), redactedPlaces{})
+	if outMP == valueRedacted {
+		t.Fatalf("redactBody(>256KiB multipart) collapsed entire body to %q", valueRedacted)
+	}
+	if !strings.Contains(outMP, "alice") {
+		t.Fatalf("redactBody(>256KiB multipart) lost non-sensitive form field 'alice': %q", outMP[:min(len(outMP), 300)])
+	}
+	if strings.Contains(outMP, "SuperSecretPass99") {
+		t.Fatalf("redactBody(>256KiB multipart) leaked sensitive field 'password'")
+	}
+	if !strings.Contains(outMP, valueRedacted) {
+		t.Fatalf("redactBody(>256KiB multipart) did not redact 'password' field: %q", outMP[:min(len(outMP), 300)])
+	}
+}
+
+// TestIndexSingleflight_ParallelFirstCallsBuildOnce verifies that 50 concurrent
+// first callers hitting genIndexes.sharedOf or ownedIndexes.of coalesce behind
+// a single builder (1 build, not 50), and that a canceled builder cleanly hands
+// off to a waiting caller.
+func TestIndexSingleflight_ParallelFirstCallsBuildOnce(t *testing.T) {
+	t.Run("genIndexes_sharedOf_50_parallel_builds_once", func(t *testing.T) {
+		db := newViewDb([]*models.Mock{postItem("m-1", "application/json", `{"a":1}`, 0)}, nil)
+		var g genIndexes[int]
+		var builds atomic.Int64
+		gate := make(chan struct{})
+		const N = 50
+		var wg sync.WaitGroup
+		wg.Add(N)
+		for i := 0; i < N; i++ {
+			go func() {
+				defer wg.Done()
+				<-gate
+				ix, _, ok := g.sharedOf(context.Background(), db, db, "", func() error {
+					time.Sleep(15 * time.Millisecond)
+					return nil
+				}, func(learnIndexKey) int {
+					return int(builds.Add(1))
+				})
+				if !ok || ix != 1 {
+					t.Errorf("sharedOf = (%d, %v), want (1, true)", ix, ok)
+				}
+			}()
+		}
+		close(gate)
+		wg.Wait()
+		if got := builds.Load(); got != 1 {
+			t.Fatalf("genIndexes.sharedOf built %d times across %d parallel callers, want 1", got, N)
+		}
+	})
+
+	t.Run("ownedIndexes_of_50_parallel_builds_once", func(t *testing.T) {
+		db := newViewDb([]*models.Mock{postItem("m-1", "application/json", `{"a":1}`, 0)}, nil)
+		sr, ok := any(db).(integrations.SharedReads)
+		if !ok {
+			t.Skip("viewDb does not implement SharedReads")
+		}
+		var o ownedIndexes[int]
+		var builds atomic.Int64
+		gate := make(chan struct{})
+		const N = 50
+		var wg sync.WaitGroup
+		wg.Add(N)
+		for i := 0; i < N; i++ {
+			go func() {
+				defer wg.Done()
+				<-gate
+				ix, _, _, ok := o.of(context.Background(), db, sr, "", func([]*models.Mock) int {
+					time.Sleep(15 * time.Millisecond)
+					return int(builds.Add(1))
+				})
+				if !ok || ix != 1 {
+					t.Errorf("ownedIndexes.of = (%d, %v), want (1, true)", ix, ok)
+				}
+			}()
+		}
+		close(gate)
+		wg.Wait()
+		if got := builds.Load(); got != 1 {
+			t.Fatalf("ownedIndexes.of built %d times across %d parallel callers, want 1", got, N)
+		}
+	})
+
+	t.Run("waiter_respects_own_ctx_cancellation", func(t *testing.T) {
+		db := newViewDb([]*models.Mock{postItem("m-1", "application/json", `{"a":1}`, 0)}, nil)
+		var g genIndexes[int]
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var builderDone sync.WaitGroup
+		builderDone.Add(1)
+		go func() {
+			defer builderDone.Done()
+			_, _, _ = g.sharedOf(context.Background(), db, db, "", func() error {
+				close(started)
+				<-release
+				return nil
+			}, func(learnIndexKey) int { return 42 })
+		}()
+		<-started
+		wCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if _, _, ok := g.sharedOf(wCtx, db, db, "", func() error { return nil }, func(learnIndexKey) int { return 99 }); ok {
+			t.Fatal("canceled waiter unexpectedly succeeded while builder held pending slot")
+		}
+		close(release)
+		builderDone.Wait()
+	})
 }

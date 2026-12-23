@@ -27,11 +27,18 @@ import (
 // recordings' paths, never the recordings: each call reads the list of the
 // view open now (OwnedRecordings), so a test's recordings go with its view,
 // whatever the parser keeps until its next call.
+type pendingOwnedBuild[T any] struct {
+	done chan struct{}
+	ix   T
+	ok   bool
+}
+
 type ownedIndexes[T any] struct {
-	mu   sync.Mutex
-	key  ownedIndexKey
-	last T
-	has  bool
+	mu      sync.Mutex
+	key     ownedIndexKey
+	last    T
+	has     bool
+	pending map[ownedIndexKey]*pendingOwnedBuild[T]
 }
 
 // ownedIndexKey names what an ownedIndexes index is of: the store the reads
@@ -46,34 +53,90 @@ type ownedIndexKey struct {
 // of is the index of the open test's own recordings sr reads now, for base,
 // with url the url noise its paths are masked with, built from the view's
 // list where none is kept for it, the view's number, and its list, which the
-// index's positions are of; false while no test is open. The view's list is
-// the store's and is never changed here.
-func (x *ownedIndexes[T]) of(base integrations.MockMemDb, sr integrations.SharedReads, url string, build func(owned []*models.Mock) T) (T, uint64, []*models.Mock, bool) {
+// index's positions are of; false while no test is open or ctx ended.
+// Concurrent callers for the same view coalesce behind a single builder,
+// waiting on its completion or on their own context. The view's list is the
+// store's and is never changed here.
+func (x *ownedIndexes[T]) of(ctx context.Context, base integrations.MockMemDb, sr integrations.SharedReads, url string, build func(owned []*models.Mock) T) (T, uint64, []*models.Mock, bool) {
 	var none T
-	view, owned, ok := sr.OwnedRecordings()
-	if !ok {
-		return none, 0, nil, false
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	key := ownedIndexKey{store: base, view: view, url: url}
-	x.mu.Lock()
-	if x.has && x.key == key {
-		ix := x.last
+	for {
+		if ctx.Err() != nil {
+			return none, 0, nil, false
+		}
+		view, owned, ok := sr.OwnedRecordings()
+		if !ok {
+			return none, 0, nil, false
+		}
+		key := ownedIndexKey{store: base, view: view, url: url}
+		x.mu.Lock()
+		if x.has && x.key == key {
+			ix := x.last
+			x.mu.Unlock()
+			return ix, view, owned, true
+		}
+		if p := x.pending[key]; p != nil {
+			x.mu.Unlock()
+			select {
+			case <-p.done:
+			case <-ctx.Done():
+				return none, 0, nil, false
+			}
+			if p.ok {
+				if curView, curOwned, curOK := sr.OwnedRecordings(); curOK && curView == view {
+					return p.ix, curView, curOwned, true
+				}
+			}
+			continue
+		}
+		// The kept index is of another test's view: let go of it, and of the
+		// recordings it holds, now rather than at the next build.
+		x.last, x.key, x.has = none, ownedIndexKey{}, false
+		p := &pendingOwnedBuild[T]{done: make(chan struct{})}
+		if x.pending == nil {
+			x.pending = make(map[ownedIndexKey]*pendingOwnedBuild[T], 1)
+		}
+		x.pending[key] = p
 		x.mu.Unlock()
+
+		// And when base lets its recordings go (a staging, its Close), let go
+		// of what is kept of base then, rather than at the next call, which may
+		// come only in a later set, or never.
+		integrations.WhenRestaged(base, x, func() { x.release(base) })
+
+		var (
+			ix    T
+			built bool
+		)
+		func() {
+			defer func() {
+				x.mu.Lock()
+				if built {
+					p.ix, p.ok = ix, true
+					x.last, x.key, x.has = ix, key, true
+				}
+				if x.pending[key] == p {
+					delete(x.pending, key)
+				}
+				close(p.done)
+				x.mu.Unlock()
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			ix = build(owned)
+			built = true
+		}()
+		if !built {
+			return none, 0, nil, false
+		}
+		if curView, _, curOK := sr.OwnedRecordings(); !curOK || curView != view {
+			x.release(base)
+		}
 		return ix, view, owned, true
 	}
-	// The kept index is of another test's view: let go of it, and of the
-	// recordings it holds, now rather than at the next build.
-	x.last, x.key, x.has = none, ownedIndexKey{}, false
-	x.mu.Unlock()
-	// And when base lets its recordings go (a staging, its Close), let go
-	// of what is kept of base then, rather than at the next call, which may
-	// come only in a later set, or never.
-	integrations.WhenRestaged(base, x, func() { x.release(base) })
-	ix := build(owned)
-	x.mu.Lock()
-	x.last, x.key, x.has = ix, key, true
-	x.mu.Unlock()
-	return ix, view, owned, true
 }
 
 // release lets go of what x keeps of store.

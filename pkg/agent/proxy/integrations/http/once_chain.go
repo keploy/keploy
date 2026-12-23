@@ -48,7 +48,7 @@ func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMe
 		return nil, nil
 	}
 	m := pool[i]
-	if hasVariables(m) || len(strictDiff(ctx, input, liveDestination(ctx, input), m, n)) != 0 {
+	if hasVariables(m) || !strictFitsMock(ctx, input, liveDestination(ctx, input), m, n) {
 		return nil, nil
 	}
 	// Consumed as the strict pass consumes what it picked (strictIndexed):

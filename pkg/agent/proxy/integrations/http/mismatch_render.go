@@ -269,15 +269,12 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 		return valueRedacted
 	}
 	ct := strings.ToLower(contentType)
-	// Large bodies (> 256 KiB) are rendered via bounded previews so a 16–64 MiB
-	// mismatch never unmarshals a multi-GB DOM or allocates tens of megabytes
-	// only to truncate to maxRenderBodyLen, while still redacting sensitive
-	// form/multipart keys before emitting any preview bytes.
+	// When no per-field redaction map applies, large bodies (> 256 KiB) are
+	// rendered via bounded previews so a 16–64 MiB mismatch avoids full-DOM
+	// unmarshaling or allocating tens of megabytes only to truncate to
+	// maxRenderBodyLen, while still redacting sensitive values first.
 	const maxFullRedactBodyBytes = 256 << 10
 	if len(body) > maxFullRedactBodyBytes {
-		if places.noisy(body) {
-			return valueRedacted
-		}
 		if strings.Contains(ct, "x-www-form-urlencoded") {
 			prefix := truncateValue(body, maxRenderBodyLen*2)
 			if cut := strings.LastIndexByte(prefix, '&'); cut > 0 {
@@ -286,13 +283,15 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 			return redactQuery(prefix, places.values, places.field)
 		}
 		if strings.Contains(ct, "multipart/form-data") {
-			if out, ok := places.redactMultipart(truncateValue(body, maxRenderBodyLen*2), contentType); ok {
+			if out, ok := places.redactMultipartBounded(body, contentType, maxRenderBodyLen); ok {
 				return out
 			}
-			return valueRedacted
 		}
 		if preview, ok := redactLargeJSONPreview(body, places, maxRenderBodyLen); ok {
 			return preview
+		}
+		if places.noisy(body) {
+			return valueRedacted
 		}
 		return scrubSecretsInText(truncateValue(body, maxRenderBodyLen*2))
 	}
@@ -367,9 +366,10 @@ func redactJSONValue(v interface{}, places redactedPlaces, path string) {
 }
 
 // redactLargeJSONPreview streams up to limit bytes of a large JSON body using
-// jsontext.Decoder, redacting sensitive keys and credential-shaped/noisy
-// scalars without decoding the full document into memory. Returns ("", false)
-// if body does not begin like a JSON value or fails to tokenize.
+// jsontext.Decoder, writing 2-space-indented JSON while redacting sensitive
+// keys and credential-shaped/noisy scalars (tested on the full string before
+// any truncation) without decoding the full document into memory. Returns
+// ("", false) if body does not begin like a JSON value or fails to tokenize.
 func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (string, bool) {
 	trimmed := strings.TrimLeft(body, " \t\r\n")
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
@@ -386,6 +386,12 @@ func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (stri
 		redactValue bool
 	}
 	var stack []frame
+	writeIndent := func(depth int) {
+		out.WriteByte('\n')
+		for i := 0; i < depth; i++ {
+			out.WriteString("  ")
+		}
+	}
 	writeQuoted := func(s string) {
 		b, err := json.Marshal(s)
 		if err != nil {
@@ -407,7 +413,11 @@ func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (stri
 			if len(stack) == 0 {
 				return "", false
 			}
+			hadItems := stack[len(stack)-1].needComma
 			stack = stack[:len(stack)-1]
+			if hadItems {
+				writeIndent(len(stack))
+			}
 			out.WriteByte(byte(k))
 			continue
 		}
@@ -418,12 +428,13 @@ func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (stri
 				if top.needComma {
 					out.WriteByte(',')
 				}
+				writeIndent(n)
 				top.needComma = true
 				top.expectKey = false
 				key := tok.String()
 				top.redactValue = isSensitiveHeader(key)
 				writeQuoted(key)
-				out.WriteByte(':')
+				out.WriteString(": ")
 				continue
 			}
 			if top.isObj {
@@ -434,6 +445,7 @@ func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (stri
 				if top.needComma {
 					out.WriteByte(',')
 				}
+				writeIndent(n)
 				top.needComma = true
 			}
 		}
@@ -466,15 +478,12 @@ func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (stri
 			stack = append(stack, frame{isObj: false})
 		case '"':
 			s := tok.String()
-			if len(s) > limit*2 {
-				prefix := truncateValue(s, limit)
-				if places.noisy(prefix) || looksLikeSecretValue(prefix) || !utf8.ValidString(prefix) {
-					writeQuoted(valueRedacted)
-				} else {
-					writeQuoted(prefix)
-				}
-			} else if places.noisy(s) || looksLikeSecretValue(s) || !utf8.ValidString(s) {
+			// Test the full string for secrets and noise before any truncation
+			// so a token crossing the preview boundary is never partially emitted.
+			if places.noisy(s) || looksLikeSecretValue(s) || !utf8.ValidString(s) {
 				writeQuoted(valueRedacted)
+			} else if len(s) > limit {
+				writeQuoted(truncateValue(s, limit))
 			} else {
 				writeQuoted(s)
 			}

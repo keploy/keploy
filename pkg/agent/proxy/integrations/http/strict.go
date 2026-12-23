@@ -293,7 +293,7 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	// A stateful walk is fixed by every recording the store stages that is
 	// this very call, those spent included (servedWalk).
 	member := func(m *models.Mock) bool {
-		return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && len(strictDiff(ctx, input, live, m, n)) == 0
+		return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 	}
 	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
 	if answered != nil {
@@ -349,8 +349,35 @@ func (c nearest) closerThan(o nearest) bool {
 // (verify, the handler's: HTTP.verifying) every recording is compared too,
 // and a difference panics.
 func strictFits(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) ([]*models.Mock, error) {
-	fits, _, err := strictFitsAndNear(ctx, input, live, pool, n, verify)
-	return fits, err
+	sieve := newStrictSieve(input, n)
+	hasEnvRewrites := envrewrite.Active(ctx)
+	strictVisits.Add(int64(len(pool)))
+	var fits []*models.Mock
+	for _, m := range pool {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		candidate := sieve.mayBe(m)
+		if !candidate && hasEnvRewrites && m != nil && m.Spec.HTTPReq != nil {
+			candidate = string(m.Spec.HTTPReq.Method) == sieve.method
+		}
+		if !candidate {
+			continue
+		}
+		if strictFitsMock(ctx, input, live, m, n) {
+			fits = append(fits, m)
+		}
+	}
+	if verify {
+		all, _, err := strictCompare(ctx, input, live, pool, n)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Equal(all, fits) {
+			panic(fmt.Sprintf("exact view verify: strict fits of %s %s: sieved %v, compared %v", input.method, sieve.path, strictNames(fits), strictNames(all)))
+		}
+	}
+	return fits, nil
 }
 
 // strictFitsAndNear is strictFits while also retaining the closest
@@ -538,40 +565,42 @@ func strictCompare(ctx context.Context, input *req, live destination, pool []*mo
 func strictClosest(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) (nearest, error) {
 	sieve := newStrictSieve(input, n)
 	var near nearest
-	// On a large pool (> 32 mocks) of large bodies (>= 64 KiB) outside verify
-	// mode, cap diagnostic closest-mock comparisons once route-matching
-	// candidates have been inspected so a 502 miss does not decode thousands
-	// of large JSON DOMs solely to pick a mismatch hint.
-	const (
-		largeClosestBodyBytes     = 64 << 10
-		largeClosestPoolFloor     = 32
-		largeClosestMaxRouteDiffs = 2
-	)
-	largePoolCap := !verify && len(input.body) >= largeClosestBodyBytes && len(pool) > largeClosestPoolFloor
-	routeChecked := 0
-	// Pass 1: recordings that may be of the call's route. Only route-matching
-	// recordings are kept here so off-route tie-breaking stays in pool order
-	// in pass 2.
+	// Pass 1: recordings that may be of the call's route. Compare every
+	// route-matching recording (own and background alike) so ClosestMock
+	// stays identical to strictCompare and never alters miss attribution;
+	// strictDiffRouteLimited stops early once a candidate cannot beat near.
+	// Deduplicate identical *models.Mock pointers (when per-test and session
+	// views overlap) since a repeated pointer can never beat an earlier tie.
+	var seen map[*models.Mock]struct{}
+	if len(pool) > 32 {
+		seen = make(map[*models.Mock]struct{}, len(pool))
+	}
 	for _, m := range pool {
 		if ctx.Err() != nil {
 			return nearest{}, ctx.Err()
 		}
+		if seen != nil {
+			if _, dup := seen[m]; dup {
+				continue
+			}
+			seen[m] = struct{}{}
+		}
 		if !sieve.mayBe(m) {
 			continue
 		}
-		d := strictDiff(ctx, input, live, m, n)
-		if len(d) == 0 || !routeMatches(d) {
-			continue
-		}
-		c := nearest{mock: m, diffs: d, route: true}
-		if c.closerThan(near) {
-			near = c
-			if len(near.diffs) == 1 {
+		limit := 0
+		if near.route {
+			limit = len(near.diffs)
+			if limit == 1 {
 				break
 			}
 		}
-		routeChecked++
-		if largePoolCap && routeChecked >= largeClosestMaxRouteDiffs {
+		d, closer := strictDiffRouteLimited(ctx, input, live, m, n, limit)
+		if !closer || len(d) == 0 {
+			continue
+		}
+		near = nearest{mock: m, diffs: d, route: true}
+		if len(near.diffs) == 1 {
 			break
 		}
 	}
