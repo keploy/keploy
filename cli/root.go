@@ -62,7 +62,12 @@ func Root(ctx context.Context, logger *zap.Logger, svcFactory ServiceFactory, cm
 		defaultHelpFunc(cmd, args)
 	})
 
-	rootCmd.CompletionOptions.DisableDefaultCmd = true
+	// Keep shell completion available but hidden. #1116 asked for the
+	// default completion command gone because it headed the help
+	// listing; disabling it entirely (#1117) also removed a working
+	// `keploy completion <shell>`. HiddenDefaultCmd keeps the command
+	// functional without advertising it in help.
+	rootCmd.CompletionOptions.HiddenDefaultCmd = true
 
 	rootCmd.SetHelpTemplate(provider.RootCustomHelpTemplate)
 

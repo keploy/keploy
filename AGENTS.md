@@ -145,6 +145,7 @@ committed fixtures.
 | `keploy report`              | `pkg/service/report`             | Summarize a previous test run                                                    |
 | `keploy export` / `import`   | `cli/export.go`, `cli/import.go` | Move test-sets between repos                                                     |
 | `keploy update`              | `cli/update.go`                  | Self-update the binary                                                           |
+| `keploy completion <shell>`  | `cli/root.go` (cobra default)    | Generates a bash/zsh/fish/powershell completion script; hidden from help (#1116) |
 | `keploy ca clean`            | `cli/ca.go`                      | Remove the retired static MITM CA (matched by fingerprint) from this host's trust store |
 | `keploy agent`               | `cli/agent.go`                   | Internal — used by the Docker image entrypoint                                   |
 
