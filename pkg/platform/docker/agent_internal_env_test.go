@@ -71,3 +71,49 @@ func TestTheAgentContainerForwardsExplicitKeployInternalOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestTheAgentContainerForwardsHTTPMaxHeaderBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		envVal  string
+		wantVal string
+	}{
+		{name: "unset clears stale value"},
+		{name: "whitespace-only clears stale value", envVal: "   "},
+		{name: "explicit 4 MiB forwarded", envVal: "4194304", wantVal: "4194304"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(httpMaxHeaderBytesEnv, tc.envVal)
+			prev := DockerConfig.Envs
+			t.Cleanup(func() { DockerConfig.Envs = prev })
+			DockerConfig.Envs = map[string]string{httpMaxHeaderBytesEnv: "999999"}
+
+			setAgentEnvs(&config.Config{InstallationID: "install-1"})
+			gotAliasVal, ok := DockerConfig.Envs[httpMaxHeaderBytesEnv]
+			if tc.wantVal == "" {
+				if ok {
+					t.Errorf("docker run alias: %s=%q still set, want absent", httpMaxHeaderBytesEnv, gotAliasVal)
+				}
+			} else if !ok || gotAliasVal != tc.wantVal {
+				t.Errorf("docker run alias: %s=%q (set %v), want %q", httpMaxHeaderBytesEnv, gotAliasVal, ok, tc.wantVal)
+			}
+
+			svc, err := (&Impl{logger: zap.NewNop(), conf: &config.Config{}}).GenerateKeployAgentService(models.SetupOptions{
+				AgentPort: 16789, ProxyPort: 16790, DnsPort: 16791, Mode: models.MODE_TEST,
+			})
+			if err != nil {
+				t.Fatalf("GenerateKeployAgentService: %v", err)
+			}
+			env := mappingValue(svc, "environment")
+			wantEntry := httpMaxHeaderBytesEnv + "=" + tc.wantVal
+			hasAny := env != nil && sequenceContainsPrefix(env, httpMaxHeaderBytesEnv+"=")
+			if tc.wantVal == "" {
+				if hasAny {
+					t.Errorf("compose agent service environment %s unexpectedly has %s", formatSequence(env), httpMaxHeaderBytesEnv)
+				}
+			} else if env == nil || !sequenceContainsPrefix(env, wantEntry) {
+				t.Errorf("compose agent service environment %s missing %s", formatSequence(env), wantEntry)
+			}
+		})
+	}
+}

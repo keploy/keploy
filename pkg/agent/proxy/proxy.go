@@ -4391,9 +4391,15 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		headerBuf, err := util.ReadHTTPHeadersUntilEndWithPrefix(parserCtx, p.logger, srcConn, initialBuf)
 		if err != nil {
 			if errors.Is(err, util.ErrHTTPHeaderTooLarge) {
-				logger.Warn("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; continuing with bounded prefix",
-					zap.Int("buffered_bytes", len(headerBuf)),
-					zap.Int("limit_bytes", util.MaxHTTPHeaderBytes()))
+				if rule.Mode == models.MODE_RECORD {
+					logger.Debug("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; continuing with bounded prefix",
+						zap.Int("buffered_bytes", len(headerBuf)),
+						zap.Int("limit_bytes", util.MaxHTTPHeaderBytes()))
+				} else {
+					logger.Warn("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; continuing with bounded prefix",
+						zap.Int("buffered_bytes", len(headerBuf)),
+						zap.Int("limit_bytes", util.MaxHTTPHeaderBytes()))
+				}
 				initialBuf = headerBuf
 			} else if errors.Is(err, io.EOF) {
 				logger.Debug("client closed connection before completing HTTP headers", zap.Error(err))
