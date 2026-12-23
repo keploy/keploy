@@ -194,6 +194,11 @@ type payloadOnDisk struct {
 	// payload was in memory: those read only the payload and the metadata
 	// kept with the mock.
 	deps MockDeps
+	// readOnlyData and readOnlyCallSig are IsReadOnlyDataMock's and
+	// ReadOnlyCallSignature's, worked out while the payload was in memory so
+	// replay ownership and F1a/F2d checks work on indexed on-disk mocks.
+	readOnlyData    bool
+	readOnlyCallSig string
 }
 
 // onDiskPredicates is every registry whose predicates read a mock's payload;
@@ -230,6 +235,7 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 	d.replaces = m.Spec.Authored.replaces()
 	d.httpPassThrough = extractHTTPPassThrough(m)
 	d.consumerLoop = consumerLoopHooks.lookup(m)
+	d.readOnlyCallSig, d.readOnlyData = ReadOnlyCallSignature(m)
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
 		// make a mock one later (curation's ReclassAsBackgroundConfig turns a

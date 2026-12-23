@@ -250,3 +250,43 @@ func TestIsReadOnlyDataMock_HTTPConditions(t *testing.T) {
 		t.Fatal("Generic/unknown mock kind must fail closed (not read-only)")
 	}
 }
+
+func TestIsReadOnlyDataMock_SurvivesLeavePayloadOnDisk(t *testing.T) {
+	roCases := []*Mock{
+		httpReadMock("GET", "", map[string]string{"Accept": "application/json"}),
+		http2ReadMock("GET", "", map[string]string{"accept": "application/json"}),
+		pgQueryMock("SELECT id, name FROM items WHERE id = $1"),
+		mysqlQueryMock("SELECT id, name FROM items WHERE id = 1"),
+		roMongoOpMsgMock(`{"find":"items","filter":{"active":true},"$db":"app"}`),
+		redisCommandMock("GET", "k"),
+	}
+	for i, m := range roCases {
+		sigBefore, okBefore := ReadOnlyCallSignature(m)
+		if !okBefore || sigBefore == "" || !IsReadOnlyDataMock(m) {
+			t.Fatalf("roCases[%d] before LeavePayloadOnDisk: ok=%v sig=%q", i, okBefore, sigBefore)
+		}
+		m.LeavePayloadOnDisk(nil, PayloadAt{Name: m.Name})
+		sigAfter, okAfter := ReadOnlyCallSignature(m)
+		if !IsReadOnlyDataMock(m) || !okAfter || sigAfter != sigBefore {
+			t.Fatalf("roCases[%d] after LeavePayloadOnDisk: ro=%v ok=%v sig=%q want %q", i, IsReadOnlyDataMock(m), okAfter, sigAfter, sigBefore)
+		}
+	}
+
+	writeCases := []*Mock{
+		httpReadMock("POST", `{"x":1}`, nil),
+		httpReadMock("GET", `{"mutate":true}`, nil),
+		httpReadMock("GET", "", map[string]string{"Upgrade": "websocket"}),
+		pgQueryMock("SELECT nextval('items_id_seq') FROM items"),
+		roMongoOpMsgMock(`{"aggregate":"items","pipeline":[{"$out":"copy"}],"cursor":{},"$db":"app"}`),
+		redisCommandMock("GETDEL", "k"),
+	}
+	for i, m := range writeCases {
+		m.LeavePayloadOnDisk(nil, PayloadAt{Name: m.Name})
+		if IsReadOnlyDataMock(m) {
+			t.Fatalf("writeCases[%d] after LeavePayloadOnDisk must stay false", i)
+		}
+		if sig, ok := ReadOnlyCallSignature(m); ok || sig != "" {
+			t.Fatalf("writeCases[%d] after LeavePayloadOnDisk must have empty signature; got %q", i, sig)
+		}
+	}
+}

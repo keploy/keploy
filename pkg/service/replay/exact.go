@@ -704,7 +704,6 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 		windows = append(windows, models.RecordedWindow(tc))
 	}
 	var mocks []models.WindowedMock
-	byName := make(map[string]*models.Mock)
 	seen := map[string]bool{}
 	for _, list := range stored {
 		for _, mk := range list {
@@ -712,7 +711,6 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 				continue
 			}
 			seen[mk.Name] = true
-			byName[mk.Name] = mk
 			mocks = append(mocks, models.NewWindowedMock(mk))
 		}
 	}
@@ -724,37 +722,14 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 		mocks = append(mocks, w)
 	}
 	derived := models.DeriveWindowMappings(windows, mocks)
-	// F1a (legacy mappingless sets only — mappings.yaml absent): a periodic
-	// read-only background worker (e.g. 400ms health/config poll) fires outside
-	// test windows AND may coincide with a test's wall-clock window during
-	// recording. Route an in-window mock to the optional worker scope ONLY when:
-	//   1. models.IsReadOnlyDataMock(mk) is true (strict fail-closed allowlist), AND
-	//   2. its canonical read-only signature already appears in derived.Worker
-	//      (recorded OUTSIDE every test window in this same set).
-	// Test-only calls, writes, and sets with mappings.yaml are never affected.
-	outsideReadOnlySigs := make(map[string]bool)
-	for _, e := range derived.Worker {
-		if sig, ok := models.ReadOnlyCallSignature(byName[e.Name]); ok {
-			outsideReadOnlySigs[sig] = true
-		}
-	}
 	out := make(map[string][]models.MockEntry, len(derived.Tests))
-	mapped := 0
 	for _, tc := range derived.Tests {
-		kept := make([]models.MockEntry, 0, len(tc.Mocks))
-		for _, e := range tc.Mocks {
-			if len(outsideReadOnlySigs) > 0 {
-				if sig, ok := models.ReadOnlyCallSignature(byName[e.Name]); ok && outsideReadOnlySigs[sig] {
-					opt := e
-					opt.Optional = true
-					derived.Worker = append(derived.Worker, opt)
-					continue
-				}
-			}
-			kept = append(kept, e)
-		}
-		out[tc.ID] = kept
-		mapped += len(kept)
+		out[tc.ID] = tc.Mocks
+	}
+	derived.Worker = routeCoincidentReadOnlyWorkerMocks(out, derived.Worker, stored...)
+	mapped := 0
+	for _, entries := range out {
+		mapped += len(entries)
 	}
 	// No mappings.yaml says which calls keploy record's stop made
 	// (MockEntry.AtStop): each worker-scope call recorded after the set's last
@@ -792,6 +767,64 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 			zap.String("next_step", "if one of these tests fails with a call it did not make or a call no recorded mock answered, record the test set again, one request at a time"))
 	}
 	return out, derived.Worker, concurrencyOf(derived.Groups, out, nil)
+}
+
+// routeCoincidentReadOnlyWorkerMocks handles sets recorded without s12-routing
+// (legacy mappingless sets and OSS keploy record mappings derived purely from
+// wall-clock windows): when a periodic background worker runs a strictly
+// read-only call both outside test windows (present in worker) and
+// coincidentally inside a test's wall-clock window during recording, move the
+// coincident in-window copy out of the test's owned list into the worker scope
+// with Optional=true so phase variance on replay never fails the test while
+// keeping the recording available to serve the worker via exact matching.
+//
+// Fail-closed: only mocks passing models.IsReadOnlyDataMock (strict allowlist)
+// whose canonical ReadOnlyCallSignature matches a mock already recorded in the
+// outside-window worker scope are moved. Writes, non-read-only calls, and
+// test-only reads are never moved.
+func routeCoincidentReadOnlyWorkerMocks(mappings map[string][]models.MockEntry, worker []models.MockEntry, stored ...[]*models.Mock) []models.MockEntry {
+	if len(worker) == 0 || len(mappings) == 0 {
+		return worker
+	}
+	byName := make(map[string]*models.Mock)
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk != nil && mk.Name != "" {
+				byName[mk.Name] = mk
+			}
+		}
+	}
+	outsideReadOnlySigs := make(map[string]bool)
+	for _, e := range worker {
+		if sig, ok := models.ReadOnlyCallSignature(byName[e.Name]); ok {
+			outsideReadOnlySigs[sig] = true
+		}
+	}
+	if len(outsideReadOnlySigs) == 0 {
+		return worker
+	}
+	outWorker := worker
+	for tcID, entries := range mappings {
+		var kept []models.MockEntry
+		moved := false
+		for _, e := range entries {
+			if sig, ok := models.ReadOnlyCallSignature(byName[e.Name]); ok && outsideReadOnlySigs[sig] {
+				opt := e
+				opt.Optional = true
+				outWorker = append(outWorker, opt)
+				moved = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+		if moved {
+			if kept == nil {
+				kept = []models.MockEntry{}
+			}
+			mappings[tcID] = kept
+		}
+	}
+	return outWorker
 }
 
 // newExactPlan is the plan for a set whose test cases own mappings, whose

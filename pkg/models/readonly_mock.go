@@ -13,6 +13,15 @@ import (
 // Returns ("", false) for any write, mutating/unsure read, fault, or
 // unclassified protocol.
 func ReadOnlyCallSignature(m *Mock) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	if m.onDisk != nil {
+		if !m.onDisk.readOnlyData || m.onDisk.readOnlyCallSig == "" {
+			return "", false
+		}
+		return m.onDisk.readOnlyCallSig, true
+	}
 	if !IsReadOnlyDataMock(m) {
 		return "", false
 	}
@@ -75,6 +84,9 @@ func ReadOnlyCallSignature(m *Mock) (string, bool) {
 func IsReadOnlyDataMock(m *Mock) bool {
 	if m == nil {
 		return false
+	}
+	if m.onDisk != nil {
+		return m.onDisk.readOnlyData
 	}
 	if m.IsUndelivered() || m.Kind == ConnectionFailure || m.Kind == RevokedTests || m.IsAsync() || m.TestModeInfo.IsAsyncLane || m.Spec.Fault != nil {
 		return false
