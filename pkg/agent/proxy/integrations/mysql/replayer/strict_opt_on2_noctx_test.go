@@ -2,11 +2,15 @@ package replayer
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
 	"vitess.io/vitess/go/vt/sqlparser"
 )
 
@@ -79,6 +83,8 @@ func TestStrictOpt_MaskedLiteralsEqualAndIsDMLParity(t *testing.T) {
 		"REPLACE INTO kv(k, v) VALUES ('a', 'b')",
 		"/*+ HINT */ SELECT 1",
 		"   \t\nSELECT 1",
+		"-- insert",
+		"--foo\nINSERT INTO t VALUES (1)",
 		"SELECT 'unterminated",
 	}
 	for _, s := range samples {
@@ -158,5 +164,97 @@ func TestStrictOpt_ExecuteParamKeyCrossTypeAndSkipSentinel(t *testing.T) {
 	wantSkip := keyExecuteParamSkip + foldKey("SELECT v FROM t WHERE id = ?")
 	if len(keys) != 1 || keys[0] != wantSkip {
 		t.Fatalf("noisy mock executeParamKeys = %v, want [%q]", keys, wantSkip)
+	}
+
+	// Double-rounding boundary (>2^53): int64(576460855382638591) equals
+	// float64(576460855382638592.0) under paramValueEqual, but float32(x) !=
+	// float32(float64(x)), so execParamsHash must refuse and file under skip.
+	const dblRoundInt = int64(576460855382638591)
+	if _, ok := execParamsHash([]mysql.Parameter{{Value: dblRoundInt}}); ok {
+		t.Fatalf("expected execParamsHash to refuse double-rounding int64 %d", dblRoundInt)
+	}
+	dblMock := &models.Mock{
+		Kind: models.MySQL,
+		Spec: models.MockSpec{
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: comStmtExecute},
+					Meta:    map[string]string{mysql.MetaQuery: "SELECT v FROM t WHERE id = ?"},
+					Message: &mysql.StmtExecutePacket{Parameters: []mysql.Parameter{{Value: dblRoundInt}}},
+				},
+			}},
+		},
+	}
+	if got := executeParamKeys(dblMock); len(got) != 1 || got[0] != wantSkip {
+		t.Fatalf("double-rounding int64 mock executeParamKeys = %v, want [%q]", got, wantSkip)
+	}
+
+	// Clocks and Variables must also set the skip sentinel.
+	clockMock := &models.Mock{
+		Kind: models.MySQL,
+		Spec: models.MockSpec{
+			Clocks: map[string]models.ClockOffset{"body.parameters.0.value": {}},
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: comStmtExecute},
+					Meta:    map[string]string{mysql.MetaQuery: "SELECT v FROM t WHERE id = ?"},
+					Message: &mysql.StmtExecutePacket{Parameters: []mysql.Parameter{{Value: "x"}}},
+				},
+			}},
+		},
+	}
+	if got := executeParamKeys(clockMock); len(got) != 1 || got[0] != wantSkip {
+		t.Fatalf("clock mock executeParamKeys = %v, want [%q]", got, wantSkip)
+	}
+}
+
+func TestStrictOpt_TryMySQLLearnCancelledCtxDoesNotMatch(t *testing.T) {
+	recTime := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	recMock := &models.Mock{
+		Name: "mock-mysql-cancel-1",
+		Kind: models.MySQL,
+		Spec: models.MockSpec{
+			ReqTimestampMock: recTime,
+			ResTimestampMock: recTime.Add(time.Millisecond),
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_QUERY)},
+					Message: &mysql.QueryPacket{
+						Query: "INSERT INTO orders (request_id, item) VALUES ('1111aaaa-2222-48d1-8aaa-0123456789ab', 'book')",
+					},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Type: mysql.StatusToString(mysql.OK)},
+					Message: &mysql.OKPacket{AffectedRows: 1},
+				},
+			}},
+		},
+	}
+	liveReq := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Type: mysql.CommandStatusToString(mysql.COM_QUERY)},
+			Message: &mysql.QueryPacket{
+				Query: "INSERT INTO orders (request_id, item) VALUES ('9999cccc-7777-4c9e-9bbb-fedcba987654', 'book')",
+			},
+		},
+	}
+
+	tracker := learn.NewTracker()
+	tracker.NewSet()
+	tracker.Begin()
+
+	// Control: live ctx pairs cleanly.
+	liveCtx := learn.WithTracker(context.Background(), tracker)
+	if cand, resp, _ := tryMySQLLearn(liveCtx, zap.NewNop(), nil, []*models.Mock{recMock}, liveReq, nil, nil, func(*models.Mock) bool { return true }, nil, time.Time{}); cand == nil || resp == nil {
+		t.Fatal("control: expected live ctx tryMySQLLearn to pair")
+	}
+
+	// Cancelled ctx must refuse without matching.
+	cancelCtx, cancel := context.WithCancel(liveCtx)
+	cancel()
+	if cand, resp, _ := tryMySQLLearn(cancelCtx, zap.NewNop(), nil, []*models.Mock{recMock}, liveReq, nil, nil, func(*models.Mock) bool { return true }, nil, time.Time{}); cand != nil || resp != nil {
+		t.Fatalf("cancelled ctx tryMySQLLearn matched %v, want nil", cand)
 	}
 }

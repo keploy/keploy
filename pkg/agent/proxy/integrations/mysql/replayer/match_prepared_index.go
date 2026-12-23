@@ -358,7 +358,8 @@ func execParamsHash(params []mysql.Parameter) (uint64, bool) {
 				mixByte(0)
 			}
 		case int:
-			if !mixNum(float32(v)) {
+			f32 := float32(v)
+			if f32 != float32(float64(v)) || !mixNum(f32) {
 				return 0, false
 			}
 		case int32:
@@ -366,7 +367,8 @@ func execParamsHash(params []mysql.Parameter) (uint64, bool) {
 				return 0, false
 			}
 		case int64:
-			if !mixNum(float32(v)) {
+			f32 := float32(v)
+			if f32 != float32(float64(v)) || !mixNum(f32) {
 				return 0, false
 			}
 		case uint32:
@@ -374,7 +376,8 @@ func execParamsHash(params []mysql.Parameter) (uint64, bool) {
 				return 0, false
 			}
 		case uint64:
-			if !mixNum(float32(v)) {
+			f32 := float32(v)
+			if f32 != float32(float64(v)) || !mixNum(f32) {
 				return 0, false
 			}
 		case float32:
@@ -409,7 +412,7 @@ func executeParamKeys(m *models.Mock) []string {
 	if m == nil || m.Kind != models.MySQL {
 		return nil
 	}
-	hasNoise := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0
+	hasNoise := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.Variables) > 0
 	var keys []string
 	for i := range m.Spec.MySQLRequests {
 		r := &m.Spec.MySQLRequests[i]

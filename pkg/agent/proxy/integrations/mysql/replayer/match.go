@@ -2551,11 +2551,14 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// See firstPass: the window's FIFO candidate, and its match on the
 			// parameters alone, outrank every other fallback.
 			(windowPass && req.Header.Type == sCOM_STMT_EXEC && (paramsOnlyMockWindow != nil || fallbacks.windowPick() != nil)) ||
-			// When executeParamIndex ran, settle only on a definitive exact
-			// match (stmtMatched or defExecMock); otherwise fall back to
-			// executeIndex so FIFO / miss diagnostics see every recording of
-			// the statement.
-			(keyedExecParam && defExecMock != nil) ||
+			// When executeParamIndex ran, settle on a non-owned exact match
+			// (defExecMock) only when hasPTKey is false (perTestTier was walked
+			// whole in Pass 1 so all testsOwn candidates were already seen).
+			// Under hasPTKey (SharedPoolActive), shared-pool mocks with other
+			// params (testsOwn FIFO priority 2) were skipped by the keyed
+			// lookup, so fall through to executeIndex unless stmtMatched
+			// already satisfied a testsOwn match.
+			(keyedExecParam && !hasPTKey && defExecMock != nil) ||
 			// With no window, the keyed pass has compared every candidate of
 			// the live query and every mock the open test owns (exact
 			// serving: the per-test tier is the open test's unanswered mocks,
@@ -4856,7 +4859,7 @@ func isDMLIdentity(sql string) bool {
 	i := 0
 	for i < len(sql) {
 		c := sql[i]
-		if c >= 0x80 || c == '/' {
+		if c >= 0x80 || c == '/' || c == '-' {
 			return sqlparser.IsDML(sql)
 		}
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {

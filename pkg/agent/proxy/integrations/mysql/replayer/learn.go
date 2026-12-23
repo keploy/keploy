@@ -165,6 +165,9 @@ func tryMySQLLearn(
 	resolveQuery func(*models.Mock) string,
 	arrived time.Time,
 ) (*models.Mock, *mysql.Response, mysqlLearnedDelta) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, mysqlLearnedDelta{}
+	}
 	tracker := learn.TrackerFrom(ctx)
 	if tracker == nil || tracker.LearnEnded() || len(pool) == 0 {
 		return nil, nil, mysqlLearnedDelta{}
@@ -342,6 +345,9 @@ func tryMySQLLearn(
 			sort.Strings(drifted)
 
 			win := windowFor(cand, isOwn)
+			if ctx != nil && ctx.Err() != nil {
+				return matchedCand{}, 0, nil
+			}
 			classified := learn.ClassifyFollowing(dc, drifted, liveShape, candShape, cand.Spec.ReqTimestampMock, earlier, nil, nil, win, nil)
 			if len(classified) != len(drifted) {
 				continue
@@ -422,6 +428,9 @@ func tryMySQLLearn(
 				count++
 				names = append(names, cand.Name)
 			}
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return matchedCand{}, 0, nil
 		}
 		return found, count, names
 	}
