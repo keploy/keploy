@@ -26,21 +26,23 @@ import (
 
 const (
 	// jacocoReleaseVersion is the CLI distribution PreProcess downloads.
-	// The agent default in java.go is a different artifact (0.8.13 from the
-	// local Maven repo) and is not this download.
-	jacocoReleaseVersion = "0.8.12"
+	// 0.8.16 is the first release covering Java 27 class files (major 71);
+	// 0.8.12's ASM cannot parse those, so coverage silently vanished for
+	// Java 27 apps. The agent defaults in java.go are different artifacts
+	// (from the local Maven repo) and are not this download.
+	jacocoReleaseVersion = "0.8.16"
 
-	// jacocoZipSHA256 is the sha256 of jacoco-0.8.12.zip. The same bytes are
+	// jacocoZipSHA256 is the sha256 of jacoco-0.8.16.zip. The same bytes are
 	// published on GitHub releases and on Maven Central. The Maven Central
 	// copy matches the sha1 Maven publishes beside it
-	// (c77282468d7e311b7e3e4b03dc9a8c7837902b4b).
-	jacocoZipSHA256 = "35cf2a2b8937659ecbc8d0d3902dfa7f55b7ed2250e82424036a3e1d12462cd7"
+	// (abd615d11b2adef760a3c67735c34c39f1983022).
+	jacocoZipSHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
 
 	// jacocoCliSHA256 is the sha256 of lib/jacococli.jar extracted from
-	// jacoco-0.8.12.zip.
-	jacocoCliSHA256 = "594c01125b84864a7fc5a9efab19b71b7de36b27346863f6d7cd0cd45400ceb0"
+	// jacoco-0.8.16.zip.
+	jacocoCliSHA256 = "1f2a806225623fbd9f53d1ee0e42a6975323de0adebe01c12fc464ed147d756a"
 
-	// The 0.8.12 zip is about 4 MiB and lib/jacococli.jar is about 573 KiB.
+	// The 0.8.16 zip is about 4 MiB and lib/jacococli.jar is about 605 KiB.
 	maxJacocoZipBytes     = 32 << 20
 	maxJacocoJarBytes     = 8 << 20
 	jacocoDownloadTimeout = 2 * time.Minute
@@ -231,6 +233,81 @@ func downloadAndExtractJaCoCoCli(ctx context.Context, logger *zap.Logger, versio
 	return nil
 }
 
+// jacocoStallTimeout bounds how long the download body may go without
+// a single byte arriving before the install gives up. It is a stall
+// bound, not an overall deadline: a slow download that keeps making
+// progress may run as long as it needs (the http.Client timeout above
+// it remains as the overall backstop). A var so tests can shrink it.
+var jacocoStallTimeout = 30 * time.Second
+
+// readWithStallTimeout reads r to EOF (bounded at maxBytes) where the
+// stall timer resets on every chunk: progress always extends the
+// deadline, and silence past stall fails fast instead of waiting out
+// the http.Client's 2-minute overall timeout. On early return the
+// caller's body close unblocks the reader goroutine, which then
+// exits via done.
+func readWithStallTimeout(ctx context.Context, r io.Reader, maxBytes int64, stall time.Duration) ([]byte, error) {
+	type chunk struct {
+		data []byte
+		err  error
+	}
+	done := make(chan struct{})
+	defer close(done)
+	chunks := make(chan chunk, 1)
+	go func() {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case chunks <- chunk{data: cp}:
+				case <-done:
+					return
+				}
+			}
+			if err != nil {
+				select {
+				case chunks <- chunk{err: err}:
+				case <-done:
+				}
+				return
+			}
+		}
+	}()
+
+	var out []byte
+	timer := time.NewTimer(stall)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, fmt.Errorf("JaCoCo download stalled: no bytes received for %s", stall)
+		case c := <-chunks:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(stall)
+			if c.err != nil {
+				if errors.Is(c.err, io.EOF) {
+					return out, nil
+				}
+				return nil, c.err
+			}
+			out = append(out, c.data...)
+			if int64(len(out)) > maxBytes {
+				return nil, fmt.Errorf("JaCoCo download is larger than %d bytes", maxBytes)
+			}
+		}
+	}
+}
+
 // installJaCoCoCLI downloads one JaCoCo distribution over HTTPS, verifies its
 // sha256, and writes lib/jacococli.jar into dir. Both the archive digest and
 // the extracted jar digest are required and verified before the jar is renamed
@@ -297,12 +374,9 @@ func installJaCoCoCLI(ctx context.Context, logger *zap.Logger, baseClient *http.
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("JaCoCo download returned %s", resp.Status)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, zipBytes+1))
+	body, err := readWithStallTimeout(ctx, resp.Body, zipBytes, jacocoStallTimeout)
 	if err != nil {
 		return fmt.Errorf("failed to read jacoco distribution archive: %w", err)
-	}
-	if int64(len(body)) > zipBytes {
-		return fmt.Errorf("JaCoCo download is larger than %d bytes", zipBytes)
 	}
 	sum := sha256.Sum256(body)
 	gotZipSHA := hex.EncodeToString(sum[:])
