@@ -101,7 +101,7 @@ func testMocksUnknown(armed bool, owned int, fetchErr error) bool {
 // set's results before the BeforeTestResult hook, so the hook sees the
 // verdicts it is to act on.
 func failTestsWithMisses(results []models.TestResult) []string {
-	if !provenswitch.On() {
+	if !provenswitch.On() && !provenswitch.ExactMatching() {
 		return nil
 	}
 	var failed []string
@@ -110,13 +110,40 @@ func failTestsWithMisses(results []models.TestResult) []string {
 		if r.Status != models.TestStatusPassed && r.Status != models.TestStatusObsolete {
 			continue
 		}
-		if dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0 {
+		var fail bool
+		if provenswitch.On() {
+			fail = dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0
+		} else {
+			fail = hasRecordedValueMismatch(r.FailureInfo.UnmatchedCalls)
+		}
+		if fail {
 			r.Status = models.TestStatusFailed
 			missCategory(r)
 			failed = append(failed, r.TestCaseID)
 		}
 	}
 	return failed
+}
+
+// hasRecordedValueMismatch reports whether calls contains a data-plane miss
+// refused because a recorded counterpart differed in a real value. An
+// unrecorded call with no recorded counterpart (empty ClosestMock, another
+// route, no mocks, or out-of-scope destination) stays as in v3.13.23 when the
+// application swallows the 502.
+func hasRecordedValueMismatch(calls []models.UnmatchedCall) bool {
+	for _, c := range dataPlaneCalls(calls) {
+		if c.ClosestMock == "" || c.ClosestOnAnotherRoute {
+			continue
+		}
+		if c.MatchPhase == models.MatchPhaseNoMocks || c.MatchPhase == models.MatchPhaseNoRequest {
+			continue
+		}
+		if c.DestinationScope == models.DestinationScopeNotInComparedSet {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // dataPlaneMisses counts the calls that got no recorded answer, DNS lookups

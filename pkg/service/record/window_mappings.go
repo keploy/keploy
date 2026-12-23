@@ -106,7 +106,7 @@ func windowTestName(id string) string {
 // (models.RecordedWithS12Routing): its set is served by today's. Under a
 // build that enables them it is said, with how to record one that is.
 func (r *Recorder) newWindowMappings() *windowMappings {
-	if !provenswitch.ExactMatching() {
+	if !provenswitch.On() {
 		return nil
 	}
 	if r.config.Record.Synchronous || r.config.DisableMapping {
@@ -475,7 +475,7 @@ type recordedWithMarker interface {
 // nothing, so its set is served by today's rules, as every set recorded before
 // proven routing is: keploy alone records nothing background serving would serve.
 func s12Record(db MappingDb) (recordedWithMarker, bool) {
-	if !provenswitch.ExactMatching() || !replay.S12Serving() {
+	if !provenswitch.On() || !replay.S12Serving() {
 		return nil, false
 	}
 	marker, ok := db.(recordedWithMarker)
