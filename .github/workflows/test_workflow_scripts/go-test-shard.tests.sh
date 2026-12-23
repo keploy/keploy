@@ -230,8 +230,8 @@ assert 'go-test-shard.sh" "${{ matrix.shard }}" "${{ matrix.total }}"' in unit_s
 all_runs = "\n".join(s.get("run", "") for j in jobs.values() for s in j.get("steps", []))
 required_snippets = [
     "go-test-shard.sh",
-    "KEPLOY_PROVEN=1 KEPLOY_LEARN_SET_EVERY_CACHE=1 go test -count=1 ./pkg/matcher/learn/",
-    "KEPLOY_PROVEN=1 KEPLOY_LEARN_LAZY_EVERY_RAW=1 go test -count=1 ./pkg/matcher/learn/",
+    "KEPLOY_LEARN_SET_EVERY_CACHE=1 go test -count=1 ./pkg/matcher/learn/",
+    "KEPLOY_LEARN_LAZY_EVERY_RAW=1 go test -count=1 ./pkg/matcher/learn/",
     "go test -race -count=1 -run '^Test(Tracker|Order)",
     "KEPLOY_LARGE_STREAM_MIB=256 go test -count=1 -timeout 20m -v",
     "KEPLOY_TEST_KCMP_REQUIRED=1 /tmp/utils.test",

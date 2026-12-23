@@ -22,7 +22,6 @@ func beforeFirst() ([]models.UnmatchedCall, error) {
 }
 
 func TestRunTestSet_ACallBeforeTheFirstTestThatNoMockAnsweredFailsTheSet(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	var reads atomic.Int32
 	h.instr.mockErrorsFor = counted(&reads, misses(beforeFirst))
@@ -58,7 +57,6 @@ func TestRunTestSet_ACallBeforeTheFirstTestThatNoMockAnsweredFailsTheSet(t *test
 // Made before the first test and after the last, both are named, and the set
 // fails once.
 func TestRunTestSet_CallsBeforeTheFirstTestAndAfterTheLastAreBothNamed(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(beforeFirst, nil, afterLast)
 
@@ -79,7 +77,6 @@ func TestRunTestSet_CallsBeforeTheFirstTestAndAfterTheLastAreBothNamed(t *testin
 // A DNS miss, or a connection that sent no request, made as the application
 // started counts against no set either.
 func TestRunTestSet_AControlPlaneMissBeforeTheFirstTestLeavesTheSetGreen(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{
@@ -117,7 +114,6 @@ func TestBeforeSetCallsAreTheSetsOwn(t *testing.T) {
 // A set run again (as a run's next set is) starts with none of the previous
 // run's calls made before its first test.
 func TestRunTestSet_ACallBeforeTheFirstTestIsNotTheNextSetsToo(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(beforeFirst)
 	if status := h.runServing(t); status != models.TestSetStatusFailed {

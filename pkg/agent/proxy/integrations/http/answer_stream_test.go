@@ -31,7 +31,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/testutil/heapbound"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -73,10 +72,8 @@ func (c *writeCountingConn) Write(p []byte) (int, error) {
 // serveOneWireExchange drives real decodeHTTP over a loopback TCP pair for one
 // small GET request and returns the exact raw wire bytes the client received
 // plus the TotalAlloc delta during the serve.
-func serveOneWireExchange(t *testing.T, proven bool, stub *models.Mock, reqRaw string, wrapProxy func(net.Conn) net.Conn) ([]byte, uint64) {
+func serveOneWireExchange(t *testing.T, _ bool, stub *models.Mock, reqRaw string, wrapProxy func(net.Conn) net.Conn) ([]byte, uint64) {
 	t.Helper()
-	provenswitch.Pin(proven)
-	t.Cleanup(provenswitch.Unpin)
 
 	h := &HTTP{Logger: zap.NewNop()}
 	db := &mockMemDb{
@@ -195,55 +192,51 @@ func TestAnswerStreaming_PlainBoundedAlloc(t *testing.T) {
 	body := string(bytes.Repeat([]byte("a"), bodySize))
 	reqRaw := "GET /blob HTTP/1.1\r\nHost: api.example\r\n\r\n"
 
-	for _, proven := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
-			stub := makeAnswerMock("plain-16m", "GET", 1, 1, 200, "", body, nil, false, false)
-			tr := heapbound.NewTracker()
-			// Drain via decodeHTTP without holding the whole wire response in got.
-			provenswitch.Pin(proven)
-			t.Cleanup(provenswitch.Unpin)
-			h := &HTTP{Logger: zap.NewNop()}
-			db := &mockMemDb{mocks: []*models.Mock{stub}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
-			app, proxy := tcpPair(t)
-			started := make(chan struct{})
-			runDecode(t, proxy, func(ctx context.Context) error {
-				<-started
-				return h.decodeHTTP(ctx, []byte(reqRaw), proxy, nil, db, models.OutgoingOptions{})
-			})
-
-			runtime.GC()
-			var ms0 runtime.MemStats
-			runtime.ReadMemStats(&ms0)
-			close(started)
-
-			resp, err := http.ReadResponse(bufio.NewReaderSize(app, 64<<10), nil)
-			if err != nil {
-				t.Fatalf("ReadResponse: %v", err)
-			}
-			n, err := io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if err != nil {
-				t.Fatalf("read body: %v", err)
-			}
-			if n != bodySize {
-				t.Fatalf("got %d bytes, want %d", n, bodySize)
-			}
-			tr.Record()
-			var ms1 runtime.MemStats
-			runtime.ReadMemStats(&ms1)
-			_ = app.Close()
-
-			alloc := ms1.TotalAlloc - ms0.TotalAlloc
-			// Serving a 16 MiB plain response must allocate far below the body
-			// size (main allocates >16 MiB in encodeAnswer).
-			const maxAlloc = 2 << 20
-			if alloc > maxAlloc {
-				t.Fatalf("16 MiB plain answer serve allocated %s, want <= %s", heapbound.FormatBytes(alloc), heapbound.FormatBytes(maxAlloc))
-			}
-			tr.AssertPeakLarge(t, "16 MiB plain answer serve", 2<<20)
-			runtime.KeepAlive(stub)
+	t.Run("exact_default", func(t *testing.T) {
+		stub := makeAnswerMock("plain-16m", "GET", 1, 1, 200, "", body, nil, false, false)
+		tr := heapbound.NewTracker()
+		// Drain via decodeHTTP without holding the whole wire response in got.
+		h := &HTTP{Logger: zap.NewNop()}
+		db := &mockMemDb{mocks: []*models.Mock{stub}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
+		app, proxy := tcpPair(t)
+		started := make(chan struct{})
+		runDecode(t, proxy, func(ctx context.Context) error {
+			<-started
+			return h.decodeHTTP(ctx, []byte(reqRaw), proxy, nil, db, models.OutgoingOptions{})
 		})
-	}
+
+		runtime.GC()
+		var ms0 runtime.MemStats
+		runtime.ReadMemStats(&ms0)
+		close(started)
+
+		resp, err := http.ReadResponse(bufio.NewReaderSize(app, 64<<10), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		n, err := io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if n != bodySize {
+			t.Fatalf("got %d bytes, want %d", n, bodySize)
+		}
+		tr.Record()
+		var ms1 runtime.MemStats
+		runtime.ReadMemStats(&ms1)
+		_ = app.Close()
+
+		alloc := ms1.TotalAlloc - ms0.TotalAlloc
+		// Serving a 16 MiB plain response must allocate far below the body
+		// size (main allocates >16 MiB in encodeAnswer).
+		const maxAlloc = 2 << 20
+		if alloc > maxAlloc {
+			t.Fatalf("16 MiB plain answer serve allocated %s, want <= %s", heapbound.FormatBytes(alloc), heapbound.FormatBytes(maxAlloc))
+		}
+		tr.AssertPeakLarge(t, "16 MiB plain answer serve", 2<<20)
+		runtime.KeepAlive(stub)
+	})
 }
 
 // TestAnswerStreaming_CompressedBoundedAllocAndHeap proves serving a 32 MiB
@@ -270,8 +263,6 @@ func TestAnswerStreaming_CompressedBoundedAllocAndHeap(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.enc, func(t *testing.T) {
 			stub := makeAnswerMock("comp-32m-"+tc.enc, "GET", 1, 1, 200, tc.enc, body, nil, false, tc.enc == "gzip")
-			provenswitch.Pin(false)
-			t.Cleanup(provenswitch.Unpin)
 			h := &HTTP{Logger: zap.NewNop()}
 			db := &mockMemDb{mocks: []*models.Mock{stub}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
 
@@ -808,8 +799,6 @@ func TestAnswerStreaming_MatchesMainByteForByte(t *testing.T) {
 		want1 := verbatimMainBuildResponse(t, m1)
 		want2 := verbatimMainBuildResponse(t, m2)
 
-		provenswitch.Pin(false)
-		t.Cleanup(provenswitch.Unpin)
 		db := &mockMemDb{mocks: []*models.Mock{m1, m2}, updateUnFilteredReturn: true, deleteFilteredReturn: true}
 		app, proxy := tcpPair(t)
 		req1 := "GET /one HTTP/1.1\r\nHost: api.example\r\n\r\n"

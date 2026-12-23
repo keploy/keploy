@@ -9,7 +9,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -23,7 +22,6 @@ import (
 // install, test-0's pairing still names test-0, never test-1. Unmarked, a
 // test's end placed it by when keploy decided it.
 func TestAPairingIsMarkedInTheTestThatMadeItsCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	start := time.Now().Add(time.Second)

@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -17,7 +16,6 @@ import (
 // included: they pair with that record's calls. A write for a test that did
 // not run in it (no begin) keeps them.
 func TestUpsertCasesKeepsEachTestsGivens(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 10, 27, 9, 0, 0, 0, time.UTC)
 	g1 := []models.GivenValue{{Name: "given:app", Value: "app-1", Source: "a_test.go:20"}}
 	g2 := []models.GivenValue{{Name: "given:app", Value: "app-2"}, {Name: "given:app#2", Value: "app-3"}}

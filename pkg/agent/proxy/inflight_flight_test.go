@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -192,8 +191,6 @@ func TestAServeSaidInItsRequestIsOrderedPastAHeartbeat(t *testing.T) {
 	}
 	for name, door := range doors {
 		t.Run("under exact serving, through the proxy's observers: "+name, func(t *testing.T) {
-			provenswitch.Pin(true)
-			t.Cleanup(provenswitch.Unpin)
 			tr := learn.NewTracker()
 			p := &Proxy{learnTracker: tr}
 			a := exactMock("a", 0, models.LifetimeSession)
@@ -222,8 +219,6 @@ func TestAServeSaidInItsRequestIsOrderedPastAHeartbeat(t *testing.T) {
 		// keeps that view for its life (scopedFor): the view tells the
 		// serve's request as the manager does, and stays the view.
 		t.Run("under exact serving, on a worker's view made before it began: "+name, func(t *testing.T) {
-			provenswitch.Pin(true)
-			t.Cleanup(provenswitch.Unpin)
 			tr := learn.NewTracker()
 			p := &Proxy{learnTracker: tr}
 			a := exactMock("a", 0, models.LifetimeSession)
@@ -361,8 +356,6 @@ func TestAConsumeTheViewRefusedMakesItsRequestNoServe(t *testing.T) {
 	}
 	for name, door := range doors {
 		t.Run(name, func(t *testing.T) {
-			provenswitch.Pin(true)
-			t.Cleanup(provenswitch.Unpin)
 			tr := learn.NewTracker()
 			p := &Proxy{learnTracker: tr}
 			a := exactMock("a", 0, models.LifetimePerTest)

@@ -233,109 +233,106 @@ func TestRecordV2_ThroughTheRelayAResponseTheClientClosedPartwayIsRecordedAsFarA
 		// relay never says the stream ended where the client stopped: the
 		// client's end came first, and the same rows hold.
 		for _, silent := range []bool{false, true} {
-			for _, proven := range []string{"", "1"} {
-				after := "the rest after the FIN"
-				if silent {
-					after = "the server silent after the FIN"
-				}
-				t.Run(row.name+"/"+after+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
-					c := newRelayedConn(t)
-					c.startRelay(t)
-					if !row.behind {
-						c.startParser(t)
-					}
-					write(t, c.app, c.src, jdkRequest(7))
-					relayed(t, c.dest, jdkRequest(7))
-					head := row.head
-					if head == "" {
-						head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2000\r\n\r\n"
-					}
-					whole := head + body
-					read := row.read
-					if read == "" {
-						read = head + body[:500]
-					}
-					if _, err := c.dest.Write([]byte(read)); err != nil {
-						t.Fatal(err)
-					}
-					relayed(t, c.app, read)
-					if row.mark != "" {
-						c.sess.MarkMockIncomplete(row.mark)
-					}
-					if err := c.app.Close(); err != nil {
-						t.Fatal(err)
-					}
-					awaitFIN(t, c.dest)
-					if !silent {
-						if _, err := c.dest.Write([]byte(whole[len(read):])); err != nil {
-							t.Fatal(err)
-						}
-					}
-					if row.behind {
-						_ = c.dest.Close()
-						select {
-						case <-c.relayDone:
-						case <-time.After(10 * time.Second):
-							t.Fatal("the relay did not end once both sides had closed")
-						}
-						c.startParser(t)
-					}
-					mocks := c.end(t)
-					if !row.leftOut {
-						if len(mocks) != 1 {
-							t.Fatalf("recorded %d mocks, want the one exchange, as far as the client read it", len(mocks))
-						}
-						if row.noBody {
-							got := mocks[0].Spec.HTTPResp
-							if got == nil || got.StatusCode != 304 || got.Body != "" || got.Header["Content-Length"] != "2000" {
-								t.Fatalf("recorded %+v, want the 304 with its Content-Length of 2000 and no body", got)
-							}
-							if f := mocks[0].Spec.Fault; f != nil {
-								t.Fatalf("the 304 is recorded with the fault %s, want it whole: its head is all of it", f)
-							}
-						} else {
-							// A row's own head is one the server's close ends.
-							sent := sentAs{length: 2000}
-							if row.head != "" {
-								sent = sentByClose
-							}
-							wantStoppedReading(t, mocks[0], body[:500], sent)
-						}
-						if s := c.spans.all(); len(s) != 0 || c.mgr.MocksLeftOut() != 0 {
-							t.Fatalf("left out %v (%d counted), want nothing", s, c.mgr.MocksLeftOut())
-						}
-						if w := c.warnings(); len(w) != 0 {
-							t.Fatalf("logged at %v: %q", w[0].Level, w[0].Message)
-						}
-						return
-					}
-					if len(mocks) != 0 {
-						t.Fatalf("recorded %d mock(s), the first a %d with a %d-byte body; want none: what the client took is no response",
-							len(mocks), mocks[0].Spec.HTTPResp.StatusCode, len(mocks[0].Spec.HTTPResp.Body))
-					}
-					if n := c.mgr.MocksLeftOut(); n != 1 || len(c.spans.all()) != 1 {
-						t.Fatalf("%d mocks left out, spans %v; want the one exchange, spanned", n, c.spans.all())
-					}
-					reason, step := supervisor.LeftOutClientClosedPartway, "the client closed partway"
-					if row.mark != "" {
-						reason, step = row.mark+": "+supervisor.LeftOutClientClosedPartway, "reason=per_conn_cap"
-					}
-					if l := c.leftOut(reason); len(l) != 1 {
-						t.Fatalf("%d left-out lines with the reason %q, want one", len(l), reason)
-					} else if l[0].Message == supervisor.LeftOutWarnMsg && !strings.Contains(l[0].ContextMap()["next_step"].(string), step) {
-						t.Fatalf("the left-out WARN's next_step is %q, want the one of its cause (%q)", l[0].ContextMap()["next_step"], step)
-					}
-					if m, ok := c.sess.TakeMockIncomplete(); ok {
-						t.Fatalf("the mark %q is still set: the exchange reported under it did not take it", m)
-					}
-					for _, w := range c.warnings() {
-						if w.Message != supervisor.LeftOutWarnMsg {
-							t.Fatalf("logged at %v: %q", w.Level, w.Message)
-						}
-					}
-				})
+			after := "the rest after the FIN"
+			if silent {
+				after = "the server silent after the FIN"
 			}
+			t.Run(row.name+"/"+after, func(t *testing.T) {
+				c := newRelayedConn(t)
+				c.startRelay(t)
+				if !row.behind {
+					c.startParser(t)
+				}
+				write(t, c.app, c.src, jdkRequest(7))
+				relayed(t, c.dest, jdkRequest(7))
+				head := row.head
+				if head == "" {
+					head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2000\r\n\r\n"
+				}
+				whole := head + body
+				read := row.read
+				if read == "" {
+					read = head + body[:500]
+				}
+				if _, err := c.dest.Write([]byte(read)); err != nil {
+					t.Fatal(err)
+				}
+				relayed(t, c.app, read)
+				if row.mark != "" {
+					c.sess.MarkMockIncomplete(row.mark)
+				}
+				if err := c.app.Close(); err != nil {
+					t.Fatal(err)
+				}
+				awaitFIN(t, c.dest)
+				if !silent {
+					if _, err := c.dest.Write([]byte(whole[len(read):])); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if row.behind {
+					_ = c.dest.Close()
+					select {
+					case <-c.relayDone:
+					case <-time.After(10 * time.Second):
+						t.Fatal("the relay did not end once both sides had closed")
+					}
+					c.startParser(t)
+				}
+				mocks := c.end(t)
+				if !row.leftOut {
+					if len(mocks) != 1 {
+						t.Fatalf("recorded %d mocks, want the one exchange, as far as the client read it", len(mocks))
+					}
+					if row.noBody {
+						got := mocks[0].Spec.HTTPResp
+						if got == nil || got.StatusCode != 304 || got.Body != "" || got.Header["Content-Length"] != "2000" {
+							t.Fatalf("recorded %+v, want the 304 with its Content-Length of 2000 and no body", got)
+						}
+						if f := mocks[0].Spec.Fault; f != nil {
+							t.Fatalf("the 304 is recorded with the fault %s, want it whole: its head is all of it", f)
+						}
+					} else {
+						// A row's own head is one the server's close ends.
+						sent := sentAs{length: 2000}
+						if row.head != "" {
+							sent = sentByClose
+						}
+						wantStoppedReading(t, mocks[0], body[:500], sent)
+					}
+					if s := c.spans.all(); len(s) != 0 || c.mgr.MocksLeftOut() != 0 {
+						t.Fatalf("left out %v (%d counted), want nothing", s, c.mgr.MocksLeftOut())
+					}
+					if w := c.warnings(); len(w) != 0 {
+						t.Fatalf("logged at %v: %q", w[0].Level, w[0].Message)
+					}
+					return
+				}
+				if len(mocks) != 0 {
+					t.Fatalf("recorded %d mock(s), the first a %d with a %d-byte body; want none: what the client took is no response",
+						len(mocks), mocks[0].Spec.HTTPResp.StatusCode, len(mocks[0].Spec.HTTPResp.Body))
+				}
+				if n := c.mgr.MocksLeftOut(); n != 1 || len(c.spans.all()) != 1 {
+					t.Fatalf("%d mocks left out, spans %v; want the one exchange, spanned", n, c.spans.all())
+				}
+				reason, step := supervisor.LeftOutClientClosedPartway, "the client closed partway"
+				if row.mark != "" {
+					reason, step = row.mark+": "+supervisor.LeftOutClientClosedPartway, "reason=per_conn_cap"
+				}
+				if l := c.leftOut(reason); len(l) != 1 {
+					t.Fatalf("%d left-out lines with the reason %q, want one", len(l), reason)
+				} else if l[0].Message == supervisor.LeftOutWarnMsg && !strings.Contains(l[0].ContextMap()["next_step"].(string), step) {
+					t.Fatalf("the left-out WARN's next_step is %q, want the one of its cause (%q)", l[0].ContextMap()["next_step"], step)
+				}
+				if m, ok := c.sess.TakeMockIncomplete(); ok {
+					t.Fatalf("the mark %q is still set: the exchange reported under it did not take it", m)
+				}
+				for _, w := range c.warnings() {
+					if w.Message != supervisor.LeftOutWarnMsg {
+						t.Fatalf("logged at %v: %q", w.Level, w.Message)
+					}
+				}
+			})
 		}
 	}
 }
@@ -364,44 +361,41 @@ func TestRecordV2_ThroughTheRelayAResponseTheClientStoppedReadingThatDoesNotDeco
 		{"a trailer line ended by a bare LF", head + "1\r\n{\r\n0\r\nX-Checksum: 1\n", "\r\n", "a line ends with a bare LF", false},
 	} {
 		read := row.read
-		for _, proven := range []string{"", "1"} {
-			t.Run(row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-				t.Setenv("KEPLOY_PROVEN", proven)
-				c := newRelayedConn(t)
-				c.start(t)
-				write(t, c.app, c.src, jdkRequest(7))
-				relayed(t, c.dest, jdkRequest(7))
-				if _, err := c.dest.Write([]byte(read)); err != nil {
-					t.Fatal(err)
+		t.Run(row.name, func(t *testing.T) {
+			c := newRelayedConn(t)
+			c.start(t)
+			write(t, c.app, c.src, jdkRequest(7))
+			relayed(t, c.dest, jdkRequest(7))
+			if _, err := c.dest.Write([]byte(read)); err != nil {
+				t.Fatal(err)
+			}
+			relayed(t, c.app, read)
+			if err := c.app.Close(); err != nil {
+				t.Fatal(err)
+			}
+			awaitFIN(t, c.dest)
+			if _, err := c.dest.Write([]byte(row.rest)); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.dest.Close()
+			select {
+			case err := <-c.done:
+				if err == nil || !strings.Contains(err.Error(), row.err) {
+					t.Fatalf("recordV2 = %v, want the error that it could not read the body (%q)", err, row.err)
 				}
-				relayed(t, c.app, read)
-				if err := c.app.Close(); err != nil {
-					t.Fatal(err)
-				}
-				awaitFIN(t, c.dest)
-				if _, err := c.dest.Write([]byte(row.rest)); err != nil {
-					t.Fatal(err)
-				}
-				_ = c.dest.Close()
-				select {
-				case err := <-c.done:
-					if err == nil || !strings.Contains(err.Error(), row.err) {
-						t.Fatalf("recordV2 = %v, want the error that it could not read the body (%q)", err, row.err)
-					}
-				case <-time.After(10 * time.Second):
-					t.Fatal("recordV2 did not return within 10s of the connection's end")
-				}
-				if row.cutByTheStream && !c.sess.EndedWhereClientStopped() {
-					t.Fatal("the relay did not say the destination's stream ended where the client stopped")
-				}
-				select {
-				case m := <-c.mocks:
-					t.Fatalf("recorded a %d with the body %q (fault: %s); want nothing: net/http does not read it",
-						m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.Body, m.Spec.Fault)
-				default:
-				}
-			})
-		}
+			case <-time.After(10 * time.Second):
+				t.Fatal("recordV2 did not return within 10s of the connection's end")
+			}
+			if row.cutByTheStream && !c.sess.EndedWhereClientStopped() {
+				t.Fatal("the relay did not say the destination's stream ended where the client stopped")
+			}
+			select {
+			case m := <-c.mocks:
+				t.Fatalf("recorded a %d with the body %q (fault: %s); want nothing: net/http does not read it",
+					m.Spec.HTTPResp.StatusCode, m.Spec.HTTPResp.Body, m.Spec.Fault)
+			default:
+			}
+		})
 	}
 }
 
@@ -415,43 +409,38 @@ func TestRecordV2_ThroughTheRelayAGzipBodyTheClientStoppedReadingIsDecodedAsFarA
 	text := strings.Repeat("keploy records what the client read. ", 400)
 	z := string(gzipped(t, text))
 	read := "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n" + z[:len(z)/2]
-	for _, proven := range []string{"", "1"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv("KEPLOY_PROVEN", proven)
-			c := newRelayedConn(t)
-			c.start(t)
-			write(t, c.app, c.src, jdkRequest(7))
-			relayed(t, c.dest, jdkRequest(7))
-			if _, err := c.dest.Write([]byte(read)); err != nil {
-				t.Fatal(err)
-			}
-			relayed(t, c.app, read)
-			if err := c.app.Close(); err != nil {
-				t.Fatal(err)
-			}
-			awaitFIN(t, c.dest)
-			if _, err := c.dest.Write([]byte(z[len(z)/2:])); err != nil {
-				t.Fatal(err)
-			}
-			mocks := c.end(t)
-			if len(mocks) != 1 {
-				t.Fatalf("recorded %d mocks, want the one exchange, decoded as far as the client read it", len(mocks))
-			}
-			got := mocks[0].Spec.HTTPResp
-			if f := mocks[0].Spec.Fault; f == nil || f.Kind != models.FaultStoppedReading || got.Body == "" || !strings.HasPrefix(text, got.Body) {
-				t.Fatalf("recorded %d bytes of body (fault: %s), want a leading part of the %d the server sent, with a stopped_reading fault",
-					len(got.Body), f, len(text))
-			}
-			if cl := got.Header["Content-Length"]; cl != strconv.Itoa(len(got.Body)) {
-				t.Fatalf("recorded with a Content-Length of %q, want a whole answer's head: the %d bytes of body the app decoded", cl, len(got.Body))
-			}
-			// Replay serves the body decoded, compressed again: the fault
-			// counts the bytes it serves, not the compressed ones the app
-			// read; and the upstream's close was to end the body.
-			if f := mocks[0].Spec.Fault; f.BodyBytes != int64(len(got.Body)) || f.ContentLength != 0 || f.Chunked {
-				t.Fatalf("recorded the fault %+v, want %d body bytes (the body decoded), framed by the close", f, len(got.Body))
-			}
-		})
+	c := newRelayedConn(t)
+	c.start(t)
+	write(t, c.app, c.src, jdkRequest(7))
+	relayed(t, c.dest, jdkRequest(7))
+	if _, err := c.dest.Write([]byte(read)); err != nil {
+		t.Fatal(err)
+	}
+	relayed(t, c.app, read)
+	if err := c.app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitFIN(t, c.dest)
+	if _, err := c.dest.Write([]byte(z[len(z)/2:])); err != nil {
+		t.Fatal(err)
+	}
+	mocks := c.end(t)
+	if len(mocks) != 1 {
+		t.Fatalf("recorded %d mocks, want the one exchange, decoded as far as the client read it", len(mocks))
+	}
+	got := mocks[0].Spec.HTTPResp
+	if f := mocks[0].Spec.Fault; f == nil || f.Kind != models.FaultStoppedReading || got.Body == "" || !strings.HasPrefix(text, got.Body) {
+		t.Fatalf("recorded %d bytes of body (fault: %s), want a leading part of the %d the server sent, with a stopped_reading fault",
+			len(got.Body), f, len(text))
+	}
+	if cl := got.Header["Content-Length"]; cl != strconv.Itoa(len(got.Body)) {
+		t.Fatalf("recorded with a Content-Length of %q, want a whole answer's head: the %d bytes of body the app decoded", cl, len(got.Body))
+	}
+	// Replay serves the body decoded, compressed again: the fault
+	// counts the bytes it serves, not the compressed ones the app
+	// read; and the upstream's close was to end the body.
+	if f := mocks[0].Spec.Fault; f.BodyBytes != int64(len(got.Body)) || f.ContentLength != 0 || f.Chunked {
+		t.Fatalf("recorded the fault %+v, want %d body bytes (the body decoded), framed by the close", f, len(got.Body))
 	}
 }
 

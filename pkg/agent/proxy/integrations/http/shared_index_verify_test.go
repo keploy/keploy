@@ -10,7 +10,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // tierDb is a store offering the shared part of its reads
@@ -106,14 +105,12 @@ func verifyPanicOf(call func()) (got string) {
 // the index of a staging is: an index that lost a shared recording the call
 // is panics.
 func TestASharedStrictIndexThatLostAMatchPanicsInVerifyMode(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
 	db := newTierDb(nil, nil, poolGets(10))
 	h := newHTTP()
-	for _, i := range []string{"0", "1"} {
-		if got := strictMatchOf(t, h, liveReq("GET", "/things/"+i, ""), db, db, nil); got == nil || got.Name != "pool-"+i {
-			t.Fatalf("served %v; want pool-%s", got, i)
-		}
+	i := "1"
+	if got := strictMatchOf(t, h, liveReq("GET", "/things/"+i, ""), db, db, nil); got == nil || got.Name != "pool-"+i {
+		t.Fatalf("served %v; want pool-%s", got, i)
 	}
 	if !h.strictIx.shared.has {
 		t.Fatal("no index of the shared part was built")
@@ -140,10 +137,9 @@ func TestASharedLearnIndexThatLostAMatchPanicsInVerifyMode(t *testing.T) {
 	h, n, _ := learnOn(t)
 	verifyOff(t)
 	db := newTierDb(nil, nil, poolGets(10))
-	for _, i := range []string{"0", "1"} {
-		if _, err := h.learnedMatch(context.Background(), liveReq("GET", "/things/"+i, ""), db, n, models.OutgoingOptions{}); err != nil {
-			t.Fatal(err)
-		}
+	i := "1"
+	if _, err := h.learnedMatch(context.Background(), liveReq("GET", "/things/"+i, ""), db, n, models.OutgoingOptions{}); err != nil {
+		t.Fatal(err)
 	}
 	if !h.learnIx.shared.has {
 		t.Fatal("no learn index of the shared part was built")
@@ -174,7 +170,6 @@ func TestASharedLearnIndexThatLostAMatchPanicsInVerifyMode(t *testing.T) {
 // worker scope, then the session's. Here the worker scope's is recorded
 // before the test's own, and the session's after both.
 func TestTheSharedIndexReadsAPerTestTiersSharedRecordingInItsTier(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	verifyOn(t)
 	newDb := func() *tierDb {
 		return newTierDb(

@@ -2,7 +2,7 @@ package models
 
 import "gopkg.in/yaml.v3"
 
-// Where a run's calls to local listeners went, under the proven switch
+// Where a run's calls to local listeners went,
 // (design v14 §3.1; release 1 = one run's process tree, release1-cut §5.1
 // items 3 and 8). keploy relays a call to a listener the run's own process
 // tree owns to the real handler (LIVE), and records and mocks a call to any

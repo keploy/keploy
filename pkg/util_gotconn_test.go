@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/neterr"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -74,60 +73,51 @@ func TestSimulateHTTP_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
 }
 
 func TestSimulateHTTPStreaming_OnGotConnRunsBeforeServerSeesRequest(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
+	var gotConnCalls atomic.Int32
+	var gotConnRanBeforeHandler atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gotConnCalls.Load() > 0 {
+			gotConnRanBeforeHandler.Store(true)
 		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			var gotConnCalls atomic.Int32
-			var gotConnRanBeforeHandler atomic.Bool
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: hi\n\n"))
+	}))
+	defer srv.Close()
 
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if gotConnCalls.Load() > 0 {
-					gotConnRanBeforeHandler.Store(true)
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("data: hi\n\n"))
-			}))
-			defer srv.Close()
-
-			tc := &models.TestCase{
-				Name: "tc-gotconn-stream",
-				Kind: models.HTTP,
-				HTTPReq: models.HTTPReq{
-					Method:     models.Method("GET"),
-					URL:        srv.URL + "/events",
-					ProtoMajor: 1,
-					ProtoMinor: 1,
-					Timestamp:  time.Now(),
-				},
-				HTTPResp: models.HTTPResp{
-					Header: map[string]string{"Content-Type": "text/event-stream"},
-				},
-			}
-
-			resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
-				APITimeout:    5,
-				Unbounded:     proven == "1",
-				TargetFromURL: true,
-				OnGotConn: func(_ context.Context) error {
-					gotConnCalls.Add(1)
-					return nil
-				},
-			})
-			require.NoError(t, err)
-			body, readErr := io.ReadAll(resp.Reader)
-			require.NoError(t, readErr)
-			require.Equal(t, "data: hi\n\n", string(body))
-			require.NoError(t, resp.Reader.Close())
-			require.Equal(t, http.StatusOK, resp.StatusCode)
-			require.Equal(t, int32(1), gotConnCalls.Load())
-			require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the streaming handler receives the request")
-		})
+	tc := &models.TestCase{
+		Name: "tc-gotconn-stream",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/events",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+		HTTPResp: models.HTTPResp{
+			Header: map[string]string{"Content-Type": "text/event-stream"},
+		},
 	}
+
+	resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		Unbounded:     true,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) error {
+			gotConnCalls.Add(1)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	body, readErr := io.ReadAll(resp.Reader)
+	require.NoError(t, readErr)
+	require.Equal(t, "data: hi\n\n", string(body))
+	require.NoError(t, resp.Reader.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), gotConnCalls.Load())
+	require.True(t, gotConnRanBeforeHandler.Load(), "OnGotConn must run before the streaming handler receives the request")
 }
 
 func TestSimulateHTTP_OnGotConnFiresOnSuccessfulConnAfterConnRefused(t *testing.T) {
@@ -256,7 +246,6 @@ func advanceAnswerStallClock(t *testing.T, ctx context.Context, clk *stall.Manua
 }
 
 func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -298,7 +287,6 @@ func TestSimulateGRPC_OnGotConnHoldsAnswerStall(t *testing.T) {
 }
 
 func TestSimulateHTTP_OnGotConnHoldsAnswerStall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -463,250 +451,214 @@ func (c *gotConnReadCountingConn) Read(p []byte) (int, error) {
 }
 
 func TestSimulateHTTP_OnGotConnErrorAbortsBeforeRequestBytesReachApp(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			cl := &gotConnReadCountingListener{Listener: ln}
-			var handlerHits atomic.Int32
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				handlerHits.Add(1)
-				w.WriteHeader(http.StatusOK)
-			}))
-			srv.Listener = cl
-			srv.Start()
-			defer srv.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	cl := &gotConnReadCountingListener{Listener: ln}
+	var handlerHits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handlerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Listener = cl
+	srv.Start()
+	defer srv.Close()
 
-			wantErr := errors.New("agent clock reanchor disarm failed")
-			tc := &models.TestCase{
-				Name: "http-gotconn-abort",
-				Kind: models.HTTP,
-				HTTPReq: models.HTTPReq{
-					Method:     models.Method("POST"),
-					URL:        srv.URL + "/never-sent-http1",
-					Body:       `{"secret":"must-not-reach-app"}`,
-					ProtoMajor: 1,
-					ProtoMinor: 1,
-					Timestamp:  time.Now(),
-				},
-			}
-			var calls atomic.Int32
-			var outerGotConnCalls atomic.Int32
-			var connClosedBeforeReturn atomic.Bool
-			ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-				GotConn: func(info httptrace.GotConnInfo) {
-					outerGotConnCalls.Add(1)
-					if info.Conn != nil && errors.Is(info.Conn.SetReadDeadline(time.Now()), net.ErrClosed) {
-						connClosedBeforeReturn.Store(true)
-					}
-				},
-			})
-			_, simErr := SimulateHTTP(ctx, tc, "test-set-0", zap.NewNop(), SimulationConfig{
-				APITimeout:    5,
-				TargetFromURL: true,
-				OnGotConn: func(_ context.Context) error {
-					calls.Add(1)
-					return wantErr
-				},
-			})
-			require.ErrorIs(t, simErr, wantErr)
-			sae, ok := simErr.(*SendAbortedError)
-			require.True(t, ok, "SimulateHTTP abort must return *SendAbortedError directly, got %T", simErr)
-			require.Equal(t, wantErr, sae.Err)
-			srv.Close()
-			require.Equal(t, int32(1), calls.Load(), "OnGotConn must fire once and never retry after abort")
-			require.Equal(t, int32(1), outerGotConnCalls.Load(), "outer GotConn trace must observe the aborted connection")
-			require.True(t, connClosedBeforeReturn.Load(), "withOnGotConn must close info.Conn synchronously before GotConn returns")
-			require.Equal(t, int32(0), handlerHits.Load(), "HTTP/1.1 handler must never receive an aborted request")
-			require.Equal(t, int64(0), cl.bytesRead.Load(), "zero request bytes must reach the HTTP/1.1 server socket")
-		})
+	wantErr := errors.New("agent clock reanchor disarm failed")
+	tc := &models.TestCase{
+		Name: "http-gotconn-abort",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("POST"),
+			URL:        srv.URL + "/never-sent-http1",
+			Body:       `{"secret":"must-not-reach-app"}`,
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
 	}
+	var calls atomic.Int32
+	var outerGotConnCalls atomic.Int32
+	var connClosedBeforeReturn atomic.Bool
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			outerGotConnCalls.Add(1)
+			if info.Conn != nil && errors.Is(info.Conn.SetReadDeadline(time.Now()), net.ErrClosed) {
+				connClosedBeforeReturn.Store(true)
+			}
+		},
+	})
+	_, simErr := SimulateHTTP(ctx, tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) error {
+			calls.Add(1)
+			return wantErr
+		},
+	})
+	require.ErrorIs(t, simErr, wantErr)
+	sae, ok := simErr.(*SendAbortedError)
+	require.True(t, ok, "SimulateHTTP abort must return *SendAbortedError directly, got %T", simErr)
+	require.Equal(t, wantErr, sae.Err)
+	srv.Close()
+	require.Equal(t, int32(1), calls.Load(), "OnGotConn must fire once and never retry after abort")
+	require.Equal(t, int32(1), outerGotConnCalls.Load(), "outer GotConn trace must observe the aborted connection")
+	require.True(t, connClosedBeforeReturn.Load(), "withOnGotConn must close info.Conn synchronously before GotConn returns")
+	require.Equal(t, int32(0), handlerHits.Load(), "HTTP/1.1 handler must never receive an aborted request")
+	require.Equal(t, int64(0), cl.bytesRead.Load(), "zero request bytes must reach the HTTP/1.1 server socket")
 }
 
 func TestSimulateHTTPStreaming_OnGotConnErrorAbortsBeforeRequestBytesReachApp(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			cl := &gotConnReadCountingListener{Listener: ln}
-			var handlerHits atomic.Int32
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				handlerHits.Add(1)
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.WriteHeader(http.StatusOK)
-			}))
-			srv.Listener = cl
-			srv.Start()
-			defer srv.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	cl := &gotConnReadCountingListener{Listener: ln}
+	var handlerHits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handlerHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Listener = cl
+	srv.Start()
+	defer srv.Close()
 
-			wantErr := errors.New("agent clock reanchor disarm failed")
-			tc := &models.TestCase{
-				Name: "http-stream-gotconn-abort",
-				Kind: models.HTTP,
-				HTTPReq: models.HTTPReq{
-					Method:     models.Method("GET"),
-					URL:        srv.URL + "/never-sent-stream",
-					ProtoMajor: 1,
-					ProtoMinor: 1,
-					Timestamp:  time.Now(),
-				},
-				HTTPResp: models.HTTPResp{
-					Header: map[string]string{"Content-Type": "text/event-stream"},
-				},
-			}
-			var outerGotConnCalls atomic.Int32
-			var connClosedBeforeReturn atomic.Bool
-			ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-				GotConn: func(info httptrace.GotConnInfo) {
-					outerGotConnCalls.Add(1)
-					if info.Conn != nil && errors.Is(info.Conn.SetReadDeadline(time.Now()), net.ErrClosed) {
-						connClosedBeforeReturn.Store(true)
-					}
-				},
-			})
-			_, simErr := SimulateHTTPStreaming(ctx, tc, "test-set-0", zap.NewNop(), SimulationConfig{
-				APITimeout:    5,
-				TargetFromURL: true,
-				OnGotConn: func(_ context.Context) error {
-					return wantErr
-				},
-			})
-			require.ErrorIs(t, simErr, wantErr)
-			sae, ok := simErr.(*SendAbortedError)
-			require.True(t, ok, "SimulateHTTPStreaming abort must return *SendAbortedError directly, got %T", simErr)
-			require.Equal(t, wantErr, sae.Err)
-			srv.Close()
-			require.Equal(t, int32(1), outerGotConnCalls.Load(), "outer GotConn trace must observe the aborted streaming connection")
-			require.True(t, connClosedBeforeReturn.Load(), "withOnGotConn must close streaming info.Conn synchronously before GotConn returns")
-			require.Equal(t, int32(0), handlerHits.Load(), "streaming handler must never receive an aborted request")
-			require.Equal(t, int64(0), cl.bytesRead.Load(), "zero request bytes must reach the streaming server socket")
-		})
+	wantErr := errors.New("agent clock reanchor disarm failed")
+	tc := &models.TestCase{
+		Name: "http-stream-gotconn-abort",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/never-sent-stream",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+		HTTPResp: models.HTTPResp{
+			Header: map[string]string{"Content-Type": "text/event-stream"},
+		},
 	}
+	var outerGotConnCalls atomic.Int32
+	var connClosedBeforeReturn atomic.Bool
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			outerGotConnCalls.Add(1)
+			if info.Conn != nil && errors.Is(info.Conn.SetReadDeadline(time.Now()), net.ErrClosed) {
+				connClosedBeforeReturn.Store(true)
+			}
+		},
+	})
+	_, simErr := SimulateHTTPStreaming(ctx, tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) error {
+			return wantErr
+		},
+	})
+	require.ErrorIs(t, simErr, wantErr)
+	sae, ok := simErr.(*SendAbortedError)
+	require.True(t, ok, "SimulateHTTPStreaming abort must return *SendAbortedError directly, got %T", simErr)
+	require.Equal(t, wantErr, sae.Err)
+	srv.Close()
+	require.Equal(t, int32(1), outerGotConnCalls.Load(), "outer GotConn trace must observe the aborted streaming connection")
+	require.True(t, connClosedBeforeReturn.Load(), "withOnGotConn must close streaming info.Conn synchronously before GotConn returns")
+	require.Equal(t, int32(0), handlerHits.Load(), "streaming handler must never receive an aborted request")
+	require.Equal(t, int64(0), cl.bytesRead.Load(), "zero request bytes must reach the streaming server socket")
 }
 
 func TestSimulateHTTP_H2COnGotConnErrorAbortsBeforeHandler(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			cl := &gotConnReadCountingListener{Listener: ln}
-			var handlerHits atomic.Int32
-			var protocols http.Protocols
-			protocols.SetUnencryptedHTTP2(true)
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				handlerHits.Add(1)
-				w.WriteHeader(http.StatusOK)
-			}))
-			srv.Listener = cl
-			srv.Config.Protocols = &protocols
-			srv.Start()
-			defer srv.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	cl := &gotConnReadCountingListener{Listener: ln}
+	var handlerHits atomic.Int32
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handlerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Listener = cl
+	srv.Config.Protocols = &protocols
+	srv.Start()
+	defer srv.Close()
 
-			wantErr := errors.New("agent clock reanchor disarm failed")
-			const sentinel = "never-sent-h2c-body-sentinel"
-			tc := &models.TestCase{
-				Name: "h2c-gotconn-abort",
-				Kind: models.HTTP,
-				HTTPReq: models.HTTPReq{
-					Method:     models.Method("POST"),
-					URL:        srv.URL + "/never-sent-h2c",
-					Body:       sentinel,
-					ProtoMajor: 2,
-					ProtoMinor: 0,
-					Timestamp:  time.Now(),
-				},
-			}
-			var calls atomic.Int32
-			var outerGotConnCalls atomic.Int32
-			var connClosedBeforeReturn atomic.Bool
-			ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-				GotConn: func(info httptrace.GotConnInfo) {
-					outerGotConnCalls.Add(1)
-					if info.Conn != nil && errors.Is(info.Conn.SetReadDeadline(time.Now()), net.ErrClosed) {
-						connClosedBeforeReturn.Store(true)
-					}
-				},
-			})
-			_, simErr := SimulateHTTP(ctx, tc, "test-set-0", zap.NewNop(), SimulationConfig{
-				APITimeout:    5,
-				TargetFromURL: true,
-				OnGotConn: func(_ context.Context) error {
-					calls.Add(1)
-					return wantErr
-				},
-			})
-			require.ErrorIs(t, simErr, wantErr)
-			sae, ok := simErr.(*SendAbortedError)
-			require.True(t, ok, "h2c SimulateHTTP abort must return *SendAbortedError directly, got %T", simErr)
-			require.Equal(t, wantErr, sae.Err)
-			srv.Close()
-			require.Equal(t, int32(1), calls.Load(), "h2c OnGotConn must fire once and never retry")
-			require.Equal(t, int32(1), outerGotConnCalls.Load(), "outer GotConn trace must observe the aborted h2c connection")
-			require.True(t, connClosedBeforeReturn.Load(), "withOnGotConn must close h2c info.Conn synchronously before GotConn returns")
-			require.Equal(t, int32(0), handlerHits.Load(), "h2c handler must never receive an aborted request")
-			require.False(t, bytes.Contains(cl.snapshot(), []byte(sentinel)), "aborted h2c request body must never reach the wire")
-			assertNoHTTP2RequestFrames(t, cl.snapshot())
-		})
+	wantErr := errors.New("agent clock reanchor disarm failed")
+	const sentinel = "never-sent-h2c-body-sentinel"
+	tc := &models.TestCase{
+		Name: "h2c-gotconn-abort",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("POST"),
+			URL:        srv.URL + "/never-sent-h2c",
+			Body:       sentinel,
+			ProtoMajor: 2,
+			ProtoMinor: 0,
+			Timestamp:  time.Now(),
+		},
 	}
+	var calls atomic.Int32
+	var outerGotConnCalls atomic.Int32
+	var connClosedBeforeReturn atomic.Bool
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			outerGotConnCalls.Add(1)
+			if info.Conn != nil && errors.Is(info.Conn.SetReadDeadline(time.Now()), net.ErrClosed) {
+				connClosedBeforeReturn.Store(true)
+			}
+		},
+	})
+	_, simErr := SimulateHTTP(ctx, tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) error {
+			calls.Add(1)
+			return wantErr
+		},
+	})
+	require.ErrorIs(t, simErr, wantErr)
+	sae, ok := simErr.(*SendAbortedError)
+	require.True(t, ok, "h2c SimulateHTTP abort must return *SendAbortedError directly, got %T", simErr)
+	require.Equal(t, wantErr, sae.Err)
+	srv.Close()
+	require.Equal(t, int32(1), calls.Load(), "h2c OnGotConn must fire once and never retry")
+	require.Equal(t, int32(1), outerGotConnCalls.Load(), "outer GotConn trace must observe the aborted h2c connection")
+	require.True(t, connClosedBeforeReturn.Load(), "withOnGotConn must close h2c info.Conn synchronously before GotConn returns")
+	require.Equal(t, int32(0), handlerHits.Load(), "h2c handler must never receive an aborted request")
+	require.False(t, bytes.Contains(cl.snapshot(), []byte(sentinel)), "aborted h2c request body must never reach the wire")
+	assertNoHTTP2RequestFrames(t, cl.snapshot())
 }
 
 func TestSimulateGRPC_OnGotConnErrorAbortsBeforeNewStream(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			var handlerHits atomic.Int32
-			g := grpc.NewServer(
-				grpc.ForceServerCodec(rawSrvCodec{}),
-				grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
-					handlerHits.Add(1)
-					var m rawMessage
-					_ = stream.RecvMsg(&m)
-					return stream.SendMsg(&rawMessage{data: pbMsg("ok")})
-				}),
-			)
-			serveDone := make(chan struct{})
-			go func() {
-				defer close(serveDone)
-				_ = g.Serve(ln)
-			}()
-			t.Cleanup(func() { g.Stop(); _ = ln.Close(); <-serveDone })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handlerHits atomic.Int32
+	g := grpc.NewServer(
+		grpc.ForceServerCodec(rawSrvCodec{}),
+		grpc.UnknownServiceHandler(func(_ interface{}, stream grpc.ServerStream) error {
+			handlerHits.Add(1)
+			var m rawMessage
+			_ = stream.RecvMsg(&m)
+			return stream.SendMsg(&rawMessage{data: pbMsg("ok")})
+		}),
+	)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = g.Serve(ln)
+	}()
+	t.Cleanup(func() { g.Stop(); _ = ln.Close(); <-serveDone })
 
-			wantErr := errors.New("agent clock reanchor disarm failed")
-			tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
-			_, simErr := SimulateGRPC(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
-				APITimeout: 5,
-				OnGotConn: func(_ context.Context) error {
-					return wantErr
-				},
-			})
-			require.ErrorIs(t, simErr, wantErr)
-			sae, ok := simErr.(*SendAbortedError)
-			require.True(t, ok, "SimulateGRPC abort must return *SendAbortedError directly, got %T", simErr)
-			require.Equal(t, wantErr, sae.Err)
-			require.Equal(t, int32(0), handlerHits.Load(), "gRPC handler must never receive an aborted RPC")
-		})
-	}
+	wantErr := errors.New("agent clock reanchor disarm failed")
+	tc := grpcTestCase(ln.Addr().String(), []models.GrpcLengthPrefixedMessage{{}})
+	_, simErr := SimulateGRPC(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout: 5,
+		OnGotConn: func(_ context.Context) error {
+			return wantErr
+		},
+	})
+	require.ErrorIs(t, simErr, wantErr)
+	sae, ok := simErr.(*SendAbortedError)
+	require.True(t, ok, "SimulateGRPC abort must return *SendAbortedError directly, got %T", simErr)
+	require.Equal(t, wantErr, sae.Err)
+	require.Equal(t, int32(0), handlerHits.Load(), "gRPC handler must never receive an aborted RPC")
 }
 
 type gotConnCloseSpyConn struct {
@@ -877,203 +829,187 @@ func (l *acceptCountingListener) Accept() (net.Conn, error) {
 }
 
 func TestSimulateHTTP_OnGotConnAbortWithAgentRefusalFailsPromptly(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "unset"
-		if proven == "1" {
-			mode = "1"
-		}
-		for _, kind := range []string{"http1", "stream", "h2c", "h2c-stream"} {
-			for _, errShape := range []string{"plain", "agent-refused"} {
-				for _, ends := range []bool{false, true} {
-					name := fmt.Sprintf("proven=%s/%s/%s/endsWithApp=%v", mode, kind, errShape, ends)
-					t.Run(name, func(t *testing.T) {
-						t.Setenv(provenswitch.Env, proven)
-						var hookErr error
-						if errShape == "plain" {
-							hookErr = errors.New("agent clock reanchor disarm failed")
-						} else {
-							hookErr = buildAgentRefusedHookErr(t)
-						}
+	for _, kind := range []string{"http1", "stream", "h2c", "h2c-stream"} {
+		for _, errShape := range []string{"plain", "agent-refused"} {
+			for _, ends := range []bool{false, true} {
+				name := fmt.Sprintf("%s/%s/endsWithApp=%v", kind, errShape, ends)
+				t.Run(name, func(t *testing.T) {
+					var hookErr error
+					if errShape == "plain" {
+						hookErr = errors.New("agent clock reanchor disarm failed")
+					} else {
+						hookErr = buildAgentRefusedHookErr(t)
+					}
 
-						ln, err := net.Listen("tcp", "127.0.0.1:0")
-						require.NoError(t, err)
-						acc := &acceptCountingListener{Listener: ln}
-						cl := &gotConnReadCountingListener{Listener: acc}
-						var handlerHits atomic.Int32
-						srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-							handlerHits.Add(1)
-							w.WriteHeader(http.StatusOK)
-						}))
-						srv.Listener = cl
-						isH2C := kind == "h2c" || kind == "h2c-stream"
-						isStream := kind == "stream" || kind == "h2c-stream"
-						if isH2C {
-							var protocols http.Protocols
-							protocols.SetUnencryptedHTTP2(true)
-							srv.Config.Protocols = &protocols
-						}
-						srv.Start()
-						defer srv.Close()
+					ln, err := net.Listen("tcp", "127.0.0.1:0")
+					require.NoError(t, err)
+					acc := &acceptCountingListener{Listener: ln}
+					cl := &gotConnReadCountingListener{Listener: acc}
+					var handlerHits atomic.Int32
+					srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						handlerHits.Add(1)
+						w.WriteHeader(http.StatusOK)
+					}))
+					srv.Listener = cl
+					isH2C := kind == "h2c" || kind == "h2c-stream"
+					isStream := kind == "stream" || kind == "h2c-stream"
+					if isH2C {
+						var protocols http.Protocols
+						protocols.SetUnencryptedHTTP2(true)
+						srv.Config.Protocols = &protocols
+					}
+					srv.Start()
+					defer srv.Close()
 
-						const sentinel = "never-sent-abort-body-sentinel"
-						tc := &models.TestCase{
-							Name: "abort-agent-refusal",
-							Kind: models.HTTP,
-							HTTPReq: models.HTTPReq{
-								Method:     models.Method("POST"),
-								URL:        srv.URL + "/abort-check",
-								Body:       sentinel,
-								ProtoMajor: 1,
-								ProtoMinor: 1,
-								Timestamp:  time.Now(),
-							},
-						}
-						if isH2C {
-							tc.HTTPReq.ProtoMajor, tc.HTTPReq.ProtoMinor = 2, 0
-						}
-						if isStream {
-							tc.HTTPResp.Header = map[string]string{"Content-Type": "text/event-stream"}
-						}
+					const sentinel = "never-sent-abort-body-sentinel"
+					tc := &models.TestCase{
+						Name: "abort-agent-refusal",
+						Kind: models.HTTP,
+						HTTPReq: models.HTTPReq{
+							Method:     models.Method("POST"),
+							URL:        srv.URL + "/abort-check",
+							Body:       sentinel,
+							ProtoMajor: 1,
+							ProtoMinor: 1,
+							Timestamp:  time.Now(),
+						},
+					}
+					if isH2C {
+						tc.HTTPReq.ProtoMajor, tc.HTTPReq.ProtoMinor = 2, 0
+					}
+					if isStream {
+						tc.HTTPResp.Header = map[string]string{"Content-Type": "text/event-stream"}
+					}
 
-						core, logs := observer.New(zapcore.DebugLevel)
-						logger := zap.New(core)
-						base := context.Background()
-						if ends {
-							base = EndsWithApp(base)
-						}
-						ctx, cancel := context.WithTimeout(base, 6*time.Second)
-						defer cancel()
+					core, logs := observer.New(zapcore.DebugLevel)
+					logger := zap.New(core)
+					base := context.Background()
+					if ends {
+						base = EndsWithApp(base)
+					}
+					ctx, cancel := context.WithTimeout(base, 6*time.Second)
+					defer cancel()
 
-						var calls atomic.Int32
-						cfg := SimulationConfig{
-							APITimeout:    5,
-							TargetFromURL: true,
-							OnGotConn: func(context.Context) error {
-								calls.Add(1)
-								return hookErr
-							},
-						}
-						start := time.Now()
-						if isStream {
-							_, err = SimulateHTTPStreaming(ctx, tc, "test-set-0", logger, cfg)
-						} else {
-							_, err = SimulateHTTP(ctx, tc, "test-set-0", logger, cfg)
-						}
-						elapsed := time.Since(start)
-						require.Eventually(t, func() bool { return acc.n.Load() >= 1 }, 2*time.Second, time.Millisecond,
-							"server accept loop must count the aborted connection before srv.Close")
-						srv.Close()
+					var calls atomic.Int32
+					cfg := SimulationConfig{
+						APITimeout:    5,
+						TargetFromURL: true,
+						OnGotConn: func(context.Context) error {
+							calls.Add(1)
+							return hookErr
+						},
+					}
+					start := time.Now()
+					if isStream {
+						_, err = SimulateHTTPStreaming(ctx, tc, "test-set-0", logger, cfg)
+					} else {
+						_, err = SimulateHTTP(ctx, tc, "test-set-0", logger, cfg)
+					}
+					elapsed := time.Since(start)
+					require.Eventually(t, func() bool { return acc.n.Load() >= 1 }, 2*time.Second, time.Millisecond,
+						"server accept loop must count the aborted connection before srv.Close")
+					srv.Close()
 
-						var refusedLines []string
-						for _, e := range logs.All() {
-							if strings.Contains(e.Message, "refused") {
-								refusedLines = append(refusedLines, e.Level.String()+": "+e.Message)
-							}
+					var refusedLines []string
+					for _, e := range logs.All() {
+						if strings.Contains(e.Message, "refused") {
+							refusedLines = append(refusedLines, e.Level.String()+": "+e.Message)
 						}
+					}
 
-						require.ErrorIs(t, err, hookErr)
-						sae, ok := err.(*SendAbortedError)
-						require.True(t, ok, "abort must return *SendAbortedError directly, got %T", err)
-						require.Equal(t, hookErr, sae.Err)
-						require.True(t, IsSendAborted(err))
-						require.True(t, IsAppNoAnswer(err), "SendAbortedError must count as IsAppNoAnswer so replay keeps prune/mapping holds")
-						require.False(t, isPreResponseConnRefused(err), "SendAbortedError must never read as app connection refused")
-						require.False(t, IsAppConnectionError(err), "SendAbortedError must never read as APP_CONNECTION_ERROR")
-						require.False(t, IsTransportConnReset(err), "SendAbortedError must never trigger reset retry")
-						require.False(t, IsAppTimeout(err), "SendAbortedError must never read as APP_TIMEOUT")
-						require.Equal(t, int32(1), calls.Load())
-						require.Equal(t, int32(1), acc.n.Load(), "aborted request must not probe or re-dial the app")
-						require.Equal(t, int32(0), handlerHits.Load(), "aborted request must never reach the app")
-						require.False(t, bytes.Contains(cl.snapshot(), []byte(sentinel)), "aborted request body must never reach the wire")
-						if isH2C {
-							assertNoHTTP2RequestFrames(t, cl.snapshot())
-						} else {
-							require.Equal(t, int64(0), cl.bytesRead.Load(), "zero request bytes at the app socket")
-						}
-						require.Empty(t, refusedLines, "agent error must not be logged as the app refusing the request")
-						require.Less(t, elapsed, 500*time.Millisecond, "aborted request must fail immediately")
-					})
-				}
+					require.ErrorIs(t, err, hookErr)
+					sae, ok := err.(*SendAbortedError)
+					require.True(t, ok, "abort must return *SendAbortedError directly, got %T", err)
+					require.Equal(t, hookErr, sae.Err)
+					require.True(t, IsSendAborted(err))
+					require.True(t, IsAppNoAnswer(err), "SendAbortedError must count as IsAppNoAnswer so replay keeps prune/mapping holds")
+					require.False(t, isPreResponseConnRefused(err), "SendAbortedError must never read as app connection refused")
+					require.False(t, IsAppConnectionError(err), "SendAbortedError must never read as APP_CONNECTION_ERROR")
+					require.False(t, IsTransportConnReset(err), "SendAbortedError must never trigger reset retry")
+					require.False(t, IsAppTimeout(err), "SendAbortedError must never read as APP_TIMEOUT")
+					require.Equal(t, int32(1), calls.Load())
+					require.Equal(t, int32(1), acc.n.Load(), "aborted request must not probe or re-dial the app")
+					require.Equal(t, int32(0), handlerHits.Load(), "aborted request must never reach the app")
+					require.False(t, bytes.Contains(cl.snapshot(), []byte(sentinel)), "aborted request body must never reach the wire")
+					if isH2C {
+						assertNoHTTP2RequestFrames(t, cl.snapshot())
+					} else {
+						require.Equal(t, int64(0), cl.bytesRead.Load(), "zero request bytes at the app socket")
+					}
+					require.Empty(t, refusedLines, "agent error must not be logged as the app refusing the request")
+					require.Less(t, elapsed, 500*time.Millisecond, "aborted request must fail immediately")
+				})
 			}
 		}
 	}
 }
 
 func TestSimulateHTTPStreaming_OnGotConnHandsOffCancelToReaderClose(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "proven=unset"
-		if proven == "1" {
-			mode = "proven=1"
+	sendSecond := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
 		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			sendSecond := make(chan struct{})
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				flusher, ok := w.(http.Flusher)
-				if !ok {
-					http.Error(w, "no flusher", http.StatusInternalServerError)
-					return
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("data: first\n\n"))
-				flusher.Flush()
-				select {
-				case <-sendSecond:
-				case <-r.Context().Done():
-					return
-				}
-				_, _ = w.Write([]byte("data: second\n\n"))
-				flusher.Flush()
-			}))
-			defer srv.Close()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: first\n\n"))
+		flusher.Flush()
+		select {
+		case <-sendSecond:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte("data: second\n\n"))
+		flusher.Flush()
+	}))
+	defer srv.Close()
 
-			tc := &models.TestCase{
-				Name: "tc-gotconn-stream-handoff",
-				Kind: models.HTTP,
-				HTTPReq: models.HTTPReq{
-					Method:     models.Method("GET"),
-					URL:        srv.URL + "/events-delayed",
-					ProtoMajor: 1,
-					ProtoMinor: 1,
-					Timestamp:  time.Now(),
-				},
-				HTTPResp: models.HTTPResp{
-					Header: map[string]string{"Content-Type": "text/event-stream"},
-				},
-			}
-
-			resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
-				APITimeout:    5,
-				Unbounded:     proven == "1",
-				TargetFromURL: true,
-				OnGotConn: func(_ context.Context) error {
-					return nil
-				},
-			})
-			require.NoError(t, err)
-			defer func() { _ = resp.Reader.Close() }()
-
-			br := bufio.NewReader(resp.Reader)
-			line1, err := br.ReadString('\n')
-			require.NoError(t, err)
-			require.Equal(t, "data: first\n", line1)
-			blank1, err := br.ReadString('\n')
-			require.NoError(t, err)
-			require.Equal(t, "\n", blank1)
-
-			// Wait briefly after SimulateHTTPStreaming has returned so a broken
-			// cancel hand-off cancels the request context before the second
-			// frame is written.
-			time.Sleep(50 * time.Millisecond)
-			close(sendSecond)
-
-			rest, err := io.ReadAll(br)
-			require.NoError(t, err, "live stream must remain open until resp.Reader.Close() cancels it")
-			require.Equal(t, "data: second\n\n", string(rest))
-			require.NoError(t, resp.Reader.Close())
-		})
+	tc := &models.TestCase{
+		Name: "tc-gotconn-stream-handoff",
+		Kind: models.HTTP,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			URL:        srv.URL + "/events-delayed",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Timestamp:  time.Now(),
+		},
+		HTTPResp: models.HTTPResp{
+			Header: map[string]string{"Content-Type": "text/event-stream"},
+		},
 	}
+
+	resp, err := SimulateHTTPStreaming(context.Background(), tc, "test-set-0", zap.NewNop(), SimulationConfig{
+		APITimeout:    5,
+		Unbounded:     true,
+		TargetFromURL: true,
+		OnGotConn: func(_ context.Context) error {
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = resp.Reader.Close() }()
+
+	br := bufio.NewReader(resp.Reader)
+	line1, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "data: first\n", line1)
+	blank1, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "\n", blank1)
+
+	// Wait briefly after SimulateHTTPStreaming has returned so a broken
+	// cancel hand-off cancels the request context before the second
+	// frame is written.
+	time.Sleep(50 * time.Millisecond)
+	close(sendSecond)
+
+	rest, err := io.ReadAll(br)
+	require.NoError(t, err, "live stream must remain open until resp.Reader.Close() cancels it")
+	require.Equal(t, "data: second\n\n", string(rest))
+	require.NoError(t, resp.Reader.Close())
 }
 
 func TestSendAbortedError_NotClassifiedAsAppTransportFailure(t *testing.T) {
@@ -1108,41 +1044,32 @@ func TestSendAbortedError_NotClassifiedAsAppTransportFailure(t *testing.T) {
 }
 
 func TestDoRequestWithConnRefusedRetry_StopsWhenReqContextCanceledWithRefusalCause(t *testing.T) {
-	for _, proven := range []string{"", "1"} {
-		mode := "unset"
-		if proven == "1" {
-			mode = "1"
-		}
-		t.Run("proven="+mode, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			acc := &acceptCountingListener{Listener: ln}
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusOK)
-			}))
-			srv.Listener = acc
-			srv.Start()
-			defer srv.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	acc := &acceptCountingListener{Listener: ln}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Listener = acc
+	srv.Start()
+	defer srv.Close()
 
-			cause := buildAgentRefusedHookErr(t)
-			outerCtx, outerCancel := context.WithTimeout(EndsWithApp(context.Background()), 3*time.Second)
-			defer outerCancel()
-			reqCtx, reqCancel := context.WithCancelCause(outerCtx)
-			reqCancel(cause)
+	cause := buildAgentRefusedHookErr(t)
+	outerCtx, outerCancel := context.WithTimeout(EndsWithApp(context.Background()), 3*time.Second)
+	defer outerCancel()
+	reqCtx, reqCancel := context.WithCancelCause(outerCtx)
+	reqCancel(cause)
 
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, srv.URL+"/check", strings.NewReader("payload"))
-			require.NoError(t, err)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, srv.URL+"/check", strings.NewReader("payload"))
+	require.NoError(t, err)
 
-			start := time.Now()
-			resp, doErr := doRequestWithConnRefusedRetry(outerCtx, zap.NewNop(), srv.Client(), req, nil, 0)
-			elapsed := time.Since(start)
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
-			}
-			require.ErrorIs(t, doErr, cause)
-			require.Equal(t, int32(0), acc.n.Load(), "request with canceled context must never dial or probe the app")
-			require.Less(t, elapsed, 300*time.Millisecond, "request with canceled context must fail immediately without re-sending")
-		})
+	start := time.Now()
+	resp, doErr := doRequestWithConnRefusedRetry(outerCtx, zap.NewNop(), srv.Client(), req, nil, 0)
+	elapsed := time.Since(start)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
 	}
+	require.ErrorIs(t, doErr, cause)
+	require.Equal(t, int32(0), acc.n.Load(), "request with canceled context must never dial or probe the app")
+	require.Less(t, elapsed, 300*time.Millisecond, "request with canceled context must fail immediately without re-sending")
 }

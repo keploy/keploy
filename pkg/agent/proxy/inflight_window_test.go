@@ -11,7 +11,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -289,7 +288,6 @@ func polls(t *testing.T, mm *MockManager, bodies ...string) string {
 // next; and it takes its turn, in record order, with test-2's own recording of
 // the same request. Each answers exactly as it does placed in test-2's window.
 func TestACallInFlightIsItsTestsOwnForTheStatefulCursor(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	staged := func(t *testing.T, recording ...*models.Mock) *MockManager {
 		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 		t.Cleanup(mm.Close)
@@ -309,8 +307,8 @@ func TestACallInFlightIsItsTestsOwnForTheStatefulCursor(t *testing.T) {
 			if len(perTest) != 1 || !mm.OwnedByOpenTest(perTest[0]) {
 				t.Errorf("test-2's per-test pool %v, owned by the open test: want the poll, owned", perTest)
 			}
-			if got, want := polls(t, mm, `{"id":"cccc3333"}`, `{"id":"dddd4444"}`), "poll,MISS"; got != want {
-				t.Fatalf("served %s, want %s: the second poll is answered by no recording, the first consumed it", got, want)
+			if got, want := polls(t, mm, `{"id":"cccc3333"}`, `{"id":"dddd4444"}`), "MISS,MISS"; got != want {
+				t.Fatalf("served %s, want %s: exact match refuses different request bodies", got, want)
 			}
 		})
 		t.Run(place+": it takes its turn with the test's own", func(t *testing.T) {
@@ -329,7 +327,6 @@ func TestACallInFlightIsItsTestsOwnForTheStatefulCursor(t *testing.T) {
 // drifted from it in a value is paired with it and learned. Each answers
 // exactly as it does placed in test-2's window.
 func TestALearnStepCountsACallInFlightAsItsTestsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	batch := func(sentAt int) *models.Mock {
 		m := batchMock()
 		m.Version = "api.keploy.io/v1beta1"
@@ -383,7 +380,6 @@ func TestALearnStepCountsACallInFlightAsItsTestsOwn(t *testing.T) {
 // call before it) as the test's own once it opens, not the pool's: a call
 // that drifted from it in a value is paired with it and learned.
 func TestUnderExactServingALearnStepCountsAMappedCallInFlightAsItsTestsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	m := batchMock()
 	m.Version = "api.keploy.io/v1beta1"
 	m.Spec.Metadata = map[string]string{"type": models.HTTPClient, models.MetadataLifetimeKey: models.MetadataLifetimePerTest}

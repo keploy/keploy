@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
@@ -107,7 +106,6 @@ func TestTheStillWaitingLineNamesThePortsTheAppListensOnInstead(t *testing.T) {
 // the application's stall: it is not cut, however long, and the stall starts
 // again once the wait ends.
 func TestARefusedRequestsWaitIsNotTheAppsStallUnderTheProvenSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	clk := &stall.ManualClock{}
 	w := newAnswerWatch(context.Background(), SimulationConfig{Unbounded: true, StallGrace: 10 * time.Second, StallClock: clk})
 	defer w.stop()

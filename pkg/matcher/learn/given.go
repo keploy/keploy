@@ -1,7 +1,14 @@
 package learn
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"math"
 	"mime"
 	"net/url"
 	"slices"
@@ -169,6 +176,9 @@ func GivenRequest(req *models.TestRequest) Earlier {
 	}
 	e := Earlier{Mock: givenPlace(req.Test), Given: true, Unread: req.Unread}
 	if req.Unread != "" {
+		if strings.Contains(req.Unread, "still encoded") && len(req.Parts) > 0 {
+			e.unreadBinary = parseBinaryRequestBody(req.Parts)
+		}
 		return e
 	}
 	recMedia, sentMedia := requestMedia(req.Parts)
@@ -199,7 +209,7 @@ func GivenRequest(req *models.TestRequest) Earlier {
 				why = bodyUnread(part.Name, part.Sent, sentMedia)
 			}
 			if why != "" {
-				return Earlier{Mock: e.Mock, Given: true, Unread: why}
+				return Earlier{Mock: e.Mock, Given: true, Unread: why, unreadBinary: parseBinaryRequestBody(req.Parts)}
 			}
 		}
 		from := len(e.Seen)
@@ -256,7 +266,7 @@ func GivenRequest(req *models.TestRequest) Earlier {
 			r, rok := binaryText(part.Recorded)
 			l, lok := binaryText(part.Sent)
 			if !rok || !lok {
-				return Earlier{Mock: e.Mock, Given: true, Unread: binaryUnread}
+				return Earlier{Mock: e.Mock, Given: true, Unread: binaryUnread, unreadBinary: parseBinaryRequestBody(req.Parts)}
 			}
 			if r != "" || l != "" {
 				e.Seen = append(e.Seen, Seen{Side: Request, Leaf: Leaf{Path: "binary{text}", Noise: "binary{text}", Type: String, Value: r}, Live: l})
@@ -560,6 +570,398 @@ const undeclaredUnread = "its body declares no media type (no Content-Type) and 
 // binaryUnread is why a test case's request could not be read when its body
 // is bytes that are no text (binaryText).
 const binaryUnread = "its body is bytes that are no text, kept as their base64, and keploy cannot tell the words the application was given from the bytes that frame them"
+
+// binaryObjectIDHeldWhy is why a drifted ObjectID is refused when it appears
+// in the test case's binary request body (as 24-hex ASCII, 12 raw bytes, or
+// base64 of those 12 bytes) or in its readable non-body parts.
+const binaryObjectIDHeldWhy = "its binary request holds the ObjectID (as 24-hex, 12 raw bytes, or base64), so the client may have supplied it"
+
+// maxDecodedBinaryBody bounds Content-Encoding decompression of a binary test
+// request body so a malicious/corrupt stream cannot exhaust memory; bodies
+// exceeding this cap fail closed (nil binaryRequestBody).
+const maxDecodedBinaryBody = 32 << 20
+
+// binaryRequestBody holds the decoded recorded and sent bytes of a binary test
+// request body (after decoding any declared Content-Encoding) alongside its
+// non-body request parts (URL, headers, form parts). It is populated ONLY when
+// both sides are complete and decodable; missing, truncated, corrupt, or
+// unknown-encoding bodies leave unreadBinary nil (fail closed).
+type binaryRequestBody struct {
+	rec, live               []byte
+	nonBodyRec, nonBodyLive [][]byte
+}
+
+func requestHeaderPart(parts []models.TestRequestPart, name string) (recorded, sent string) {
+	for _, p := range parts {
+		if h, ok := strings.CutPrefix(p.Name, "header."); ok && strings.EqualFold(h, name) {
+			return p.Recorded, p.Sent
+		}
+	}
+	return "", ""
+}
+
+func parseDeclaredContentLength(v string) (int, bool, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false, true
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, true, false
+	}
+	return n, true, true
+}
+
+func decodeContentEncoding(raw []byte, encHeader string) ([]byte, bool) {
+	encHeader = strings.TrimSpace(encHeader)
+	if encHeader == "" {
+		return raw, true
+	}
+	parts := strings.Split(encHeader, ",")
+	cur := raw
+	// Per RFC 9110, multiple Content-Encodings are applied in listed order, so
+	// decoding runs in reverse order.
+	for i := len(parts) - 1; i >= 0; i-- {
+		enc := strings.ToLower(strings.TrimSpace(parts[i]))
+		switch enc {
+		case "", "identity":
+			continue
+		case "gzip", "x-gzip":
+			gr, err := gzip.NewReader(bytes.NewReader(cur))
+			if err != nil {
+				return nil, false
+			}
+			out, err := io.ReadAll(io.LimitReader(gr, maxDecodedBinaryBody+1))
+			cerr := gr.Close()
+			if err != nil || cerr != nil || len(out) > maxDecodedBinaryBody {
+				return nil, false
+			}
+			cur = out
+		case "deflate":
+			zr, err := zlib.NewReader(bytes.NewReader(cur))
+			if err != nil {
+				return nil, false
+			}
+			out, err := io.ReadAll(io.LimitReader(zr, maxDecodedBinaryBody+1))
+			cerr := zr.Close()
+			if err != nil || cerr != nil || len(out) > maxDecodedBinaryBody {
+				return nil, false
+			}
+			cur = out
+		default:
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func parseBinaryRequestBody(parts []models.TestRequestPart) *binaryRequestBody {
+	recEnc, sentEnc := requestHeaderPart(parts, "content-encoding")
+	recCLStr, sentCLStr := requestHeaderPart(parts, "content-length")
+	recCL, hasRecCL, recCLOK := parseDeclaredContentLength(recCLStr)
+	sentCL, hasSentCL, sentCLOK := parseDeclaredContentLength(sentCLStr)
+	if !recCLOK || !sentCLOK {
+		return nil
+	}
+
+	var recRaw, sentRaw []byte
+	var hasRecBody, hasSentBody bool
+	var nonBodyRec, nonBodyLive [][]byte
+	for _, p := range parts {
+		switch p.Name {
+		case "body":
+			if p.Recorded != "" {
+				recRaw = []byte(p.Recorded)
+				hasRecBody = true
+			}
+			if p.Sent != "" {
+				sentRaw = []byte(p.Sent)
+				hasSentBody = true
+			}
+		case "binary":
+			if p.Recorded != "" {
+				s, ok := decodeBase64(p.Recorded)
+				if !ok {
+					return nil
+				}
+				recRaw = []byte(s)
+				hasRecBody = true
+			}
+			if p.Sent != "" {
+				s, ok := decodeBase64(p.Sent)
+				if !ok {
+					return nil
+				}
+				sentRaw = []byte(s)
+				hasSentBody = true
+			}
+		default:
+			if !givenPart(p.Name) {
+				continue
+			}
+			if p.Recorded != "" {
+				nonBodyRec = append(nonBodyRec, []byte(p.Recorded))
+			}
+			if p.Sent != "" {
+				nonBodyLive = append(nonBodyLive, []byte(p.Sent))
+			}
+		}
+	}
+	if !hasRecBody && !hasSentBody {
+		return nil
+	}
+	if hasRecCL && len(recRaw) != recCL {
+		return nil
+	}
+	if hasSentCL && len(sentRaw) != sentCL {
+		return nil
+	}
+	// If one side declares a non-zero body and the other is unexpectedly empty
+	// with a non-identity encoding or missing bytes, fail closed when Content-Length
+	// doesn't confirm an intentionally empty body.
+	if hasRecBody && !hasSentBody && !hasSentCL {
+		return nil
+	}
+	if hasSentBody && !hasRecBody && !hasRecCL {
+		return nil
+	}
+	var decRec, decSent []byte
+	var ok bool
+	if len(recRaw) > 0 {
+		decRec, ok = decodeContentEncoding(recRaw, recEnc)
+		if !ok {
+			return nil
+		}
+	}
+	if len(sentRaw) > 0 {
+		decSent, ok = decodeContentEncoding(sentRaw, sentEnc)
+		if !ok {
+			return nil
+		}
+	}
+	return &binaryRequestBody{
+		rec:         decRec,
+		live:        decSent,
+		nonBodyRec:  nonBodyRec,
+		nonBodyLive: nonBodyLive,
+	}
+}
+
+func parseHexObjectID(s string) ([12]byte, bool) {
+	var raw [12]byte
+	if len(s) != 24 {
+		return raw, false
+	}
+	for i := 0; i < 24; i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return raw, false
+		}
+	}
+	if _, err := hex.Decode(raw[:], []byte(s)); err != nil {
+		return raw, false
+	}
+	return raw, true
+}
+
+// containsFoldASCII reports whether hay contains needle (which must be
+// lowercased ASCII hex) matching ASCII letters case-insensitively.
+func containsFoldASCII(hay, needle []byte) bool {
+	n := len(needle)
+	if n == 0 || len(hay) < n {
+		return false
+	}
+	limit := len(hay) - n
+	for i := 0; i <= limit; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			c := hay[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func bytesHoldObjectID(hay []byte, raw [12]byte) bool {
+	if len(hay) < 12 {
+		return false
+	}
+	if bytes.Contains(hay, raw[:]) {
+		return true
+	}
+	if len(hay) >= 16 {
+		b64Std := base64.StdEncoding.EncodeToString(raw[:])
+		if bytes.Contains(hay, []byte(b64Std)) {
+			return true
+		}
+		b64URL := base64.URLEncoding.EncodeToString(raw[:])
+		if b64URL != b64Std && bytes.Contains(hay, []byte(b64URL)) {
+			return true
+		}
+	}
+	if len(hay) >= 24 {
+		hexLower := make([]byte, 24)
+		hex.Encode(hexLower, raw[:])
+		if containsFoldASCII(hay, hexLower) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *binaryRequestBody) holdsObjectID(raw [12]byte) bool {
+	if b == nil {
+		return true
+	}
+	if bytesHoldObjectID(b.rec, raw) || bytesHoldObjectID(b.live, raw) {
+		return true
+	}
+	for _, p := range b.nonBodyRec {
+		if bytesHoldObjectID(p, raw) {
+			return true
+		}
+	}
+	for _, p := range b.nonBodyLive {
+		if bytesHoldObjectID(p, raw) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsObjectIDLeaf reports whether (r, l) is a 24-hex ObjectID pair and
+// either the recorded or live ObjectID appears in the binary request body or
+// readable non-body parts.
+func (b *binaryRequestBody) holdsObjectIDLeaf(r, l Leaf) bool {
+	if r.Type == Instant || l.Type == Instant {
+		return false
+	}
+	recID, rok := parseHexObjectID(r.Value)
+	liveID, lok := parseHexObjectID(l.Value)
+	if !rok || !lok {
+		return false
+	}
+	return b.holdsObjectID(recID) || b.holdsObjectID(liveID)
+}
+
+// bytesHoldInstant reports whether hay holds t in common binary or ASCII
+// encodings (4-byte BE/LE uint32 epoch seconds, 8-byte BE/LE int64 epoch
+// seconds/milliseconds/microseconds/nanoseconds, ASCII epoch seconds or
+// milliseconds, or UTC ISO-8601 date-time prefixes).
+func bytesHoldInstant(hay []byte, t time.Time) bool {
+	if len(hay) < 4 {
+		return false
+	}
+	sec := t.Unix()
+	if sec >= 0 && sec <= math.MaxUint32 {
+		var b4 [4]byte
+		binary.BigEndian.PutUint32(b4[:], uint32(sec))
+		if bytes.Contains(hay, b4[:]) {
+			return true
+		}
+		binary.LittleEndian.PutUint32(b4[:], uint32(sec))
+		if bytes.Contains(hay, b4[:]) {
+			return true
+		}
+	}
+	if len(hay) >= 8 {
+		var b8 [8]byte
+		for _, v := range [4]int64{sec, t.UnixMilli(), t.UnixMicro(), t.UnixNano()} {
+			binary.BigEndian.PutUint64(b8[:], uint64(v))
+			if bytes.Contains(hay, b8[:]) {
+				return true
+			}
+			binary.LittleEndian.PutUint64(b8[:], uint64(v))
+			if bytes.Contains(hay, b8[:]) {
+				return true
+			}
+		}
+	}
+	if len(hay) >= 10 {
+		if bytes.Contains(hay, []byte(strconv.FormatInt(sec, 10))) {
+			return true
+		}
+		if len(hay) >= 13 && bytes.Contains(hay, []byte(strconv.FormatInt(t.UnixMilli(), 10))) {
+			return true
+		}
+		if len(hay) >= 19 {
+			utc := t.UTC()
+			if bytes.Contains(hay, []byte(utc.Format("2006-01-02T15:04:05"))) ||
+				bytes.Contains(hay, []byte(utc.Format("2006-01-02 15:04:05"))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (b *binaryRequestBody) holdsInstant(t time.Time) bool {
+	if b == nil {
+		return true
+	}
+	if bytesHoldInstant(b.rec, t) || bytesHoldInstant(b.live, t) {
+		return true
+	}
+	for _, p := range b.nonBodyRec {
+		if bytesHoldInstant(p, t) {
+			return true
+		}
+	}
+	for _, p := range b.nonBodyLive {
+		if bytesHoldInstant(p, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// blocksLeaf reports whether the binary request body must refuse the drift
+// from r to l: fail closed when b is nil, for any non-ObjectID/non-clock-read
+// leaf, when either the recorded or live ObjectID is present in the decoded
+// binary request body or readable non-body parts, or when a typed Instant is
+// not a verified clock read in w (or w.fromTestBegin()) or appears in any
+// binary or non-body request bytes.
+func (b *binaryRequestBody) blocksLeaf(r, l Leaf, w *Window, zone *time.Location) bool {
+	if b == nil {
+		return true
+	}
+	if r.Type == Instant || l.Type == Instant {
+		if r.Type != Instant || l.Type != Instant || w == nil {
+			return true
+		}
+		rt, okR := readTyped(r)
+		lt, okL := readTyped(l)
+		iw, _ := readTypedPair(r, l)
+		if !okR || !okL || rt.names == namesTimeOfDay || lt.names == namesTimeOfDay || iw == nil || iw.Rec == nil || iw.Live == nil {
+			return true
+		}
+		clockRead := w.holdsRead(*iw.Rec, *iw.Live, zone)
+		if !clockRead {
+			if wb := w.fromTestBegin(); wb != nil && wb.holdsRead(*iw.Rec, *iw.Live, zone) {
+				clockRead = true
+			}
+		}
+		if !clockRead {
+			return true
+		}
+		return b.holdsInstant(rt.at) || b.holdsInstant(lt.at)
+	}
+	recID, rok := parseHexObjectID(r.Value)
+	liveID, lok := parseHexObjectID(l.Value)
+	if !rok || !lok {
+		return true
+	}
+	return b.holdsObjectID(recID) || b.holdsObjectID(liveID)
+}
 
 // givenPart reports whether a part of a test case's request is one the
 // application is given: none that addresses or frames the request (a Host,

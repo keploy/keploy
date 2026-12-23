@@ -12,7 +12,7 @@ const TestEndReadQuery = "testend"
 
 // WithTestEndRead marks ctx as keploy test's read of test's misses, made once
 // test has its answer or keploy gave up on it: the read every test's end
-// makes, with the proven switch on or off. The agent first moves the run's
+// makes. The agent first moves the run's
 // place to test's end (integrations.RunPlacer), so an answer recorded after
 // test ended, before the next test began, is due from then on, as a test's
 // end under exact serving already does. An empty test marks nothing.

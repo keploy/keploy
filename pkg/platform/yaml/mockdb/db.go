@@ -23,7 +23,6 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/pathsafe"
 	"go.uber.org/zap"
@@ -535,15 +534,14 @@ func (ys *MockYaml) prunePass(ctx context.Context, at os.FileInfo, path, mockFil
 	return st, pinned, rw.commitLive(lock, pinned)
 }
 
-// updateMocksGob implements RemoveUnusedMocks for mocks.gob. The
-// filter decision matches the YAML path exactly (keep config mocks,
-// mocks named in mockNames, post-replay mocks, and startup mocks
-// recorded before startupCutoffTime — prune everything else). The
-// rewrite rules are different because gob doesn't support append: the
-// kept mocks are streamed into a fresh single-encoder stream with the magic
-// header, which replaces the file once complete. An existing gob writer
-// on this MockYaml must be quiesced before we touch the file so a
-// concurrent InsertMock doesn't race the truncate-and-rewrite.
+// The filter decision matches the YAML path exactly (keep config mocks, mocks
+// named in mockNames, post-replay mocks, and startup mocks recorded before
+// startupCutoffTime — prune everything else). The rewrite rules are different
+// because gob doesn't support append: the kept mocks are streamed into a fresh
+// single-encoder stream with the magic header, which replaces the file once
+// complete. An existing gob writer on this MockYaml must be quiesced before we
+// touch the file so a concurrent InsertMock doesn't race the truncate-and-
+// rewrite.
 func (ys *MockYaml) updateMocksGob(ctx context.Context, testSetID, gobPath string, mockNames map[string]models.MockState, pruneBefore, startupCutoffTime time.Time) error {
 	ys.Logger.Debug("pruning unused mocks (gob)",
 		zap.Any("consumedMocks", mockNames),
@@ -670,18 +668,12 @@ func (ys *MockYaml) PersistLearned(ctx context.Context, testSetID string, mockSt
 	return ys.persistLearned(ctx, testSetID, mockStates)
 }
 
-// mergedOnto merges st onto mock (mergeLearned) and returns what it added
-// and whether it changed the mock. Under the proven switch a merge can change
-// a mock and add nothing: an answer place on a variable the mock has, an echo
-// or a clock read that no longer holds, noise at a variable's place dropped;
-// the merge changes only the mock's variables and its request noise, which
-// are compared. Without the switch what it adds decides, as before (noise
-// only merges, and only a new place changes it).
+// MergedOnto merges st onto mock (mergeLearned) and returns what it added and
+// whether it changed the mock. a merge can change a mock and add nothing: an
+// answer place on a variable the mock has, an echo or a clock read that no
+// longer holds, noise at a variable's place dropped; the merge changes only
+// the mock's variables and its request noise, which are compared.
 func mergedOnto(mock *models.Mock, st models.MockState, binds models.MockVariables) ([]string, bool) {
-	if !provenswitch.On() {
-		a := mergeLearned(mock, st, binds)
-		return a, len(a) > 0
-	}
 	vars, noise := mock.Spec.Variables.Clone(), learn.MergeReqBodyNoise(nil, mock.Spec.ReqBodyNoise)
 	a := mergeLearned(mock, st, binds)
 	return a, len(a) > 0 || !reflect.DeepEqual(vars, mock.Spec.Variables.Clone()) ||
@@ -2219,7 +2211,8 @@ func (r *mockRouter) sessionPools(ctx context.Context, logger *zap.Logger, after
 //
 //   - Filtered (poolPerTest): the per-test mocks, in file order. From a gob
 //     file, PostgresV2 mocks too, through the lax window filter, which the
-//     proven switch skips (a test owns what its mapping lists).
+//
+// exact serving skips (a test owns what its mapping lists).
 //   - Unfiltered (poolSession): the session and connection mocks, through the
 //     lax FilterConfigMocks.
 //   - AllSession (poolAllSession): Unfiltered without the mapping prune.
@@ -2329,19 +2322,16 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		warnConnFailuresNotReplayed(logger, testSetID, connFailures)
 		warnUnmetRequirements(logger, testSetID, gobPath, deps.Unmet())
 		if want&poolPerTest != 0 {
-			if provenswitch.On() {
-				// Under the proven switch a test owns the mocks its mapping
-				// lists, whatever their recorded times say, so the per-test
-				// pool is read whole, as a yaml or json file's is, for the
-				// agent to serve by mapping. The window filter left out a mock
-				// whose response is stamped before its request (a recorder's
-				// bad stamp, not a bad answer) before the agent saw it: the
-				// test that owns it was judged for a recorded call it did not
-				// make, and its call to that dependency missed.
-				out.Filtered = r.perTest
-			} else {
-				out.Filtered = pkg.FilterTcsMocks(ctx, logger, r.perTest, afterTime, beforeTime, false)
-			}
+			// a test owns the mocks its mapping
+			// lists, whatever their recorded times say, so the per-test
+			// pool is read whole, as a yaml or json file's is, for the
+			// agent to serve by mapping. The window filter left out a mock
+			// whose response is stamped before its request (a recorder's
+			// bad stamp, not a bad answer) before the agent saw it: the
+			// test that owns it was judged for a recorded call it did not
+			// make, and its call to that dependency missed.
+			out.Filtered = r.perTest
+
 		}
 		if err := r.separateSharedMocks(out.Filtered); err != nil {
 			return models.TestSetMocks{}, err

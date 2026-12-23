@@ -56,15 +56,28 @@ type keyParts struct {
 	lists map[string]*keyPart
 }
 
+// isExplicitSessionMock reports whether mk is a non-protocol-phase recording
+// that explicitly declares lifetime: session in its metadata (not merely
+// derived by replay classification). Such recordings belong to the pre-test /
+// between-tests session tier even when a recording predates test 1 without
+// landing in the startup pool slice, while never leaking into an open test.
+func isExplicitSessionMock(mk *models.Mock) bool {
+	if mk == nil || mk.IsProtocolPhase() || mk.TestModeInfo.LifetimeDerived {
+		return false
+	}
+	return mk.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimeSession
+}
+
 // keyPart is the split of the entries filed under one key, each in tree order
 // and live when it was built: phase holds the protocol-phase ones, which every
-// exact view shows; rest holds every other, and byName their positions in
-// rest by mock name, so a view finds the few of them it shows (its worker
-// scope, its pool) without examining the rest.
+// exact view shows; rest holds every other, byName their positions in rest by
+// mock name, and session the positions in rest of explicit non-derived
+// lifetime: session recordings (shown only outside open tests).
 type keyPart struct {
-	phase  []keyedEntry
-	rest   []keyedEntry
-	byName map[string][]int
+	phase   []keyedEntry
+	rest    []keyedEntry
+	byName  map[string][]int
+	session []int
 }
 
 // storedLocked moves the tree's generation: every change that stores a value
@@ -124,7 +137,11 @@ func (db *TreeDb) buildPartLocked(ix *integrations.MockIndex, key string) {
 			p.phase = append(p.phase, e)
 			continue
 		}
-		p.byName[e.mk.Name] = append(p.byName[e.mk.Name], len(p.rest))
+		idx := len(p.rest)
+		p.byName[e.mk.Name] = append(p.byName[e.mk.Name], idx)
+		if isExplicitSessionMock(e.mk) {
+			p.session = append(p.session, idx)
+		}
 		p.rest = append(p.rest, e)
 	}
 	ps.lists[key] = p
@@ -207,10 +224,14 @@ func (v *exactView) sharesRestTo(mk *models.Mock, windowed bool) bool {
 		return false
 	}
 	if v.test != "" {
-		// Under the background rules the pool answers in a test too,
-		// after the test's own and the worker scope (keep); an async
-		// lane's recording keeps today's rules.
-		return v.declaredInPool(mk) || v.bg.inPool(mk.Name) && !mk.IsAsync()
+		// Under the background rules or explicit disableMapping sharedPool,
+		// the pool answers in a test too, after the test's own and the worker
+		// scope (keep); an async lane's recording keeps today's rules under
+		// background rules.
+		return v.declaredInPool(mk) || v.inSharedPool(mk) || v.bg.inPool(mk.Name) && !mk.IsAsync()
+	}
+	if !windowed && isExplicitSessionMock(mk) {
+		return true
 	}
 	if _, ok := v.pool[mk.Name]; ok {
 		return true
@@ -261,7 +282,8 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		return s.extra
 	}
 	shownBuilds.Add(1)
-	var pool, bgPool, declared map[string]struct{}
+	var pool, bgPool, declared, shared map[string]struct{}
+	var sessionPos []int
 	if v.test != "" {
 		if v.bg != nil {
 			pool = v.bg.pool
@@ -269,14 +291,18 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		if v.declared != nil {
 			declared = v.declared.names
 		}
+		if v.sharedPool != nil {
+			shared = v.sharedPool.names
+		}
 	} else {
 		pool = v.pool
 		if v.bg != nil {
 			bgPool = v.bg.pool
 		}
+		sessionPos = p.session
 	}
 	var extra []keyedEntry
-	if looks := len(v.worker) + len(pool) + len(bgPool) + len(declared); looks < len(p.rest) {
+	if looks := len(v.worker) + len(pool) + len(bgPool) + len(declared) + len(shared) + len(sessionPos); looks < len(p.rest) {
 		keyedExamined.Add(uint64(looks))
 		var pos []int
 		for name := range v.worker {
@@ -291,6 +317,10 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		for name := range declared {
 			pos = append(pos, p.byName[name]...)
 		}
+		for name := range shared {
+			pos = append(pos, p.byName[name]...)
+		}
+		pos = append(pos, sessionPos...)
 		slices.Sort(pos)
 		pos = slices.Compact(pos)
 		for _, i := range pos {

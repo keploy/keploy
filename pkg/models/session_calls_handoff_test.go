@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // manySessionCalls is n declared calls, each its own host and path.
@@ -29,11 +27,6 @@ func TestTheDeclaredSessionCallsGoToTheAgentWhole(t *testing.T) {
 	t.Cleanup(func() { SetSessionCalls(nil) })
 	big := manySessionCalls(2500)
 	SetSessionCalls(big)
-	t.Setenv(provenswitch.Env, "")
-	if d := DeclaredSessionCallsToHand(); d != nil {
-		t.Fatalf("switch off: the agent is handed %d session calls", len(d.Rules))
-	}
-	t.Setenv(provenswitch.Env, "1")
 	b, err := json.Marshal(DeclaredSessionCallsToHand())
 	if err != nil {
 		t.Fatal(err)

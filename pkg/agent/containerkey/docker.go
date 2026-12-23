@@ -24,7 +24,6 @@ import (
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
 	"go.keploy.io/server/v3/pkg/platform/engine"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 )
@@ -1753,15 +1752,11 @@ var contextEndpoint = func() string {
 }
 
 // AgentArgs is what the native launcher appends to its agent's argv under the
-// proven switch: the Docker endpoint the tests' containers run on, so the
+// exact serving: the Docker endpoint the tests' containers run on, so the
 // agent reads the same daemon. That is DOCKER_HOST when set, else the docker
 // CLI's current context (Docker Desktop for Linux, rootless, colima: none of
-// them at the default socket). Without the switch, nothing, so the argv is
-// what it was without container keys.
+// them at the default socket).
 func AgentArgs() []string {
-	if !provenswitch.On() {
-		return nil
-	}
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {
 		host = contextEndpoint()

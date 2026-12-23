@@ -57,7 +57,6 @@ func strictMatch(t *testing.T, input *req, headerNoise, bodyNoise map[string][]s
 // strictMatchIn is strictMatch on a connection whose context is ctx.
 func strictMatchIn(t *testing.T, ctx context.Context, input *req, headerNoise, bodyNoise map[string][]string, urlNoise []string, mocks ...*models.Mock) (*models.Mock, *matchDiag) {
 	t.Helper()
-	t.Setenv("KEPLOY_PROVEN", "1")
 	hn := models.ProvenFlakyPresenceExcusedHeaderNoise()
 	for k, v := range headerNoise {
 		hn[k] = v
@@ -66,7 +65,7 @@ func strictMatchIn(t *testing.T, ctx context.Context, input *req, headerNoise, b
 		ctx = withHeaderValueOnly(ctx, vo)
 	}
 	db := &mockMemDb{mocks: mocks, updateUnFilteredReturn: true}
-	ok, stub, diag, err := newHTTP().match(ctx, input, db, hn, bodyNoise, urlNoise, true, false, false, true, true)
+	ok, stub, diag, err := newHTTP().match(ctx, input, db, hn, bodyNoise, urlNoise, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -156,15 +155,6 @@ func TestStrictComparesCredentials(t *testing.T) {
 		}
 		if _, ok := flakyValueOnlyHeaderNoise()[h]; ok {
 			t.Fatalf("under the switch decode still treats %s as value-only noise", h)
-		}
-	}
-	t.Setenv("KEPLOY_PROVEN", "")
-	for _, h := range models.CredentialHeaders {
-		if _, ok := flakyHeaderNoise()[h]; ok {
-			t.Fatalf("without the switch %s must not be in presence-excusing flakyHeaderNoise", h)
-		}
-		if _, ok := flakyValueOnlyHeaderNoise()[h]; !ok {
-			t.Fatalf("without the switch %s left flakyValueOnlyHeaderNoise", h)
 		}
 	}
 }
@@ -411,11 +401,10 @@ func TestStrictHasNoFuzzyFallback(t *testing.T) {
 		t.Fatalf("diag = %+v, differs %v; want the strict phase, closest a, body.amount", diag, differs(diag))
 	}
 
-	t.Setenv("KEPLOY_PROVEN", "")
 	db := &mockMemDb{mocks: []*models.Mock{a, b}, updateUnFilteredReturn: true}
-	ok, stub, _, err := newHTTP().match(context.Background(), sent("/v1/charge", ct, `{"amount":250,"currency":"USD","ref":"x1"}`), db, models.FlakyHeaderNoise(), nil, nil, true, false, false, true, true)
-	if err != nil || !ok || stub.Name != "a" {
-		t.Fatalf("without the switch the fuzzy fallback served %v (ok %v, err %v), want a as on main", stub, ok, err)
+	ok, stub, _, err := newHTTP().match(context.Background(), sent("/v1/charge", ct, `{"amount":250,"currency":"USD","ref":"x1"}`), db, models.FlakyHeaderNoise(), nil, nil, true)
+	if err != nil || ok || stub != nil {
+		t.Fatalf("fuzzy fallback must not serve in proven mode: stub=%v (ok=%v, err=%v)", stub, ok, err)
 	}
 }
 
@@ -587,7 +576,6 @@ func TestStrictARedactedFormValueMayChange(t *testing.T) {
 // replayed as it is (ConsumeReuse) takes none, and the pool's order is not
 // the record's.
 func TestStrictTheCallsRecordingsTakeTurnsInRecordOrder(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Unix(1_700_000_000, 0)
 	cm := func(name string, ts time.Time, consume models.ConsumeMode) *models.Mock {
 		m := onHost(name, "/counter", "api.example")
@@ -762,7 +750,6 @@ func TestStrictALearnedQueryValueIsOneValue(t *testing.T) {
 // A recording replayed as it is (ConsumeReuse) answers as it is, ahead of
 // stateful ones: it takes no turn.
 func TestStrictARecordingReplayedAsItIsTakesNoTurn(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Unix(1_700_000_000, 0)
 	once := onHost("once", "/counter", "api.example")
 	once.TestModeInfo.Consume = models.ConsumeReuse
@@ -1083,7 +1070,6 @@ func TestARefusedClockReadNamesItsFieldAndWhyInTheMissReport(t *testing.T) {
 // A refused read of the clock is said in the agent's log too, for each
 // field: the closest mock, the field by its shape and why, with no value.
 func TestARefusedClockReadIsLoggedWithItsFieldAndWhy(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 	recAt := time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC)
 	stamp := func(at time.Time) string { return at.Format(time.RFC3339) }
@@ -1096,7 +1082,7 @@ func TestARefusedClockReadIsLoggedWithItsFieldAndWhy(t *testing.T) {
 	in.arrived = base.Add(2 * time.Second)
 	core, logs := observer.New(zap.WarnLevel)
 	h := &HTTP{Logger: zap.New(core)}
-	ok, _, _, err := h.match(clockConn(true, base), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(clockConn(true, base), in, &mockMemDb{mocks: []*models.Mock{rec}, updateUnFilteredReturn: true}, models.ProvenFlakyHeaderNoise(), nil, nil, true)
 	if err != nil || ok {
 		t.Fatalf("match ok=%v err=%v; want the moved reads of the clock refused", ok, err)
 	}
@@ -1140,18 +1126,13 @@ func TestARefusedClockReadsFieldIsNamedByItsShape(t *testing.T) {
 	}
 }
 
-// Without the proven switch keploy reads no learned read of the clock, and
-// compares as before it.
-func TestNoClockIsReadWithTheSwitchOff(t *testing.T) {
+// clocksOf always returns a mock's learned clock offsets (proven exact serving
+// is the sole default mode).
+func TestClockIsReadInProvenMode(t *testing.T) {
 	m := httpMock("m", "GET", "/v1")
 	m.Spec.Clocks = map[string]models.ClockOffset{"body.since": {Res: time.Second}}
-	t.Setenv("KEPLOY_PROVEN", "")
-	if clocksOf(m) != nil {
-		t.Fatal("a clock read with the switch off")
-	}
-	t.Setenv("KEPLOY_PROVEN", "1")
 	if clocksOf(m) == nil {
-		t.Fatal("no clock read with the switch on")
+		t.Fatal("no clock read in proven mode")
 	}
 }
 
@@ -1163,7 +1144,6 @@ func TestNoClockIsReadWithTheSwitchOff(t *testing.T) {
 // request key; learned noise on the place no longer excuses it in the learn
 // step, which reads the place again.
 func TestAClockReadsRefusalsAndKeployYmlNoise(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "1")
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 	plain := models.ClockOffset{Res: time.Second}
 	now, old := base.Add(time.Second).Format(time.RFC3339), time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC).Format(time.RFC3339)

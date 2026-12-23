@@ -13,7 +13,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -30,7 +29,6 @@ type roundStore struct {
 
 func newRoundStore(t *testing.T) *roundStore {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	ms := map[string]*models.Mock{}
 	var all []*models.Mock
 	for i, name := range []string{"own", "own2", "next", "next2", "other", "pool", "w-boot"} {
@@ -1286,7 +1284,6 @@ func TestTheRoundsCandidatesOnDiskNameWhatCouldNotBeRead(t *testing.T) {
 // finds nothing, and the store says it was restaged. A call marked in the
 // new staging consumes the recording.
 func TestAConsumeHeldToACallsMarkIsRefusedOnceTheSetIsStagedAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	own := r3Mock("t-jobs", now, "GET", "/jobs/1", "", `{"job":1}`)
 	mm := NewMockManager(nil, nil, zap.NewNop())
@@ -1365,7 +1362,6 @@ func TestAConsumeHeldToACallsMarkIsRefusedOnceTheSetIsStagedAgain(t *testing.T) 
 // the staging moves partway through the walk, and a walk made after the move
 // says the set was staged again even when it finds nothing to give.
 func TestAKeyedWalkOfAHeldStoreStopsWhereTheStagingMoved(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	first := r3Mock("t-jobs-1", now, "GET", "/jobs/1", "", `{"job":1}`)
 	second := r3Mock("t-jobs-2", now.Add(time.Millisecond), "GET", "/jobs/2", "", `{"job":2}`)

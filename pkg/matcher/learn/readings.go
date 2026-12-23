@@ -1323,7 +1323,7 @@ const (
 // ("41+00:00" of an aware datetime) is read, whatever runs it makes. script
 // is the reason to give where the form's text of a script keploy reads only
 // whole changed (scriptWhy and its kin: where that text stands).
-func unparsed(rec, live string, clock clockSet, script string) string {
+func unparsed(rec, live string, clock clockSet, w *Window, script string) string {
 	if rec == live {
 		return ""
 	}
@@ -1335,10 +1335,12 @@ func unparsed(rec, live string, clock clockSet, script string) string {
 	}
 	r, l := b64Runs(rec), b64Runs(live)
 	for _, side := range []struct {
-		own, other map[string]bool
-		recorded   bool
-	}{{r, l, true}, {l, r, false}} {
-		for t := range side.own {
+		text     string
+		other    map[string]bool
+		recorded bool
+	}{{rec, l, true}, {live, r, false}} {
+		for st, en, ok := nextB64Run(side.text, 0); ok; st, en, ok = nextB64Run(side.text, en) {
+			t := side.text[st:en]
 			// A run of the standard alphabet ('+', '=' padding, never '-'
 			// or '_') that changed.
 			if side.other[t] || !strings.ContainsAny(t, "+=") || strings.ContainsAny(t, "-_") {
@@ -1356,12 +1358,92 @@ func unparsed(rec, live string, clock clockSet, script string) string {
 					changedClock = false
 				}
 			}
-			if !changedClock {
+			if !changedClock && !inConstantOffsetClockSpan(rec, live, side.recorded, st, en, w) {
 				return "it changed in a run of the base64 alphabet that does not decode"
 			}
 		}
 	}
 	return ""
+}
+
+// asciiUpper uppercases ASCII letters byte-for-byte so byte offsets remain
+// identical to s even when s contains multi-byte UTF-8 runes.
+func asciiUpper(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			if b == nil {
+				b = []byte(s)
+			}
+			b[i] = c - ('a' - 'A')
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
+}
+
+// inConstantOffsetClockSpan reports whether byte span [st, en) on the given
+// side of (rec, live) lies inside a paired, valid clockLayouts timestamp whose
+// recorded and live instants share a constant offset from w (for example, a
+// future aware ISO-8601 expiry "2026-12-21T22:20:03.557813+00:00" at call+3s
+// whose ".557813+00" sub-run contains '+' and is not base64). An instant whose
+// offset from w differs between the two runs returns false so unparsed stays
+// fail-closed.
+func inConstantOffsetClockSpan(rec, live string, recorded bool, st, en int, w *Window) bool {
+	recUp, liveUp := asciiUpper(rec), asciiUpper(live)
+	hasWin := w != nil && !w.Rec.From.IsZero() && !w.Rec.To.IsZero() && !w.F.From.IsZero() && !w.F.To.IsZero()
+	winOverlaps := func(win *Window, rt, lt time.Time, rres, lres time.Duration) bool {
+		if win == nil || win.Rec.From.IsZero() || win.Rec.To.IsZero() || win.F.From.IsZero() || win.F.To.IsZero() {
+			return false
+		}
+		rMin := rt.Sub(win.Rec.To)
+		rMax := rt.Add(rres).Sub(win.Rec.From)
+		lMin := lt.Sub(win.F.To)
+		lMax := lt.Add(lres).Sub(win.F.From)
+		return rMin <= lMax && lMin <= rMax
+	}
+	for _, lay := range clockLayouts {
+		if lay.wraps {
+			continue
+		}
+		rm := lay.matches(lay.re, recUp, 0, len(recUp))
+		lm := lay.matches(lay.re, liveUp, 0, len(liveUp))
+		for j := 0; j < len(rm) && j < len(lm); j++ {
+			m := rm[j]
+			if !recorded {
+				m = lm[j]
+			}
+			if st < m[0] || en > m[1] {
+				continue
+			}
+			rt, rres, ok1 := lay.read(recUp[rm[j][0]:rm[j][1]])
+			lt, lres, ok2 := lay.read(liveUp[lm[j][0]:lm[j][1]])
+			if !ok1 || !ok2 {
+				continue
+			}
+			if hasWin {
+				if rres <= 0 {
+					rres = time.Nanosecond
+				}
+				if lres <= 0 {
+					lres = time.Nanosecond
+				}
+				if winOverlaps(w, rt, lt, rres, lres) ||
+					winOverlaps(w.fromTestBegin(), rt, lt, rres, lres) ||
+					winOverlaps(w.sinceBegin(), rt, lt, rres, lres) {
+					return true
+				}
+				continue
+			}
+			if leadMoved(rt, lt, rres, lres, false) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // b64Runs are the runs of the base64 alphabets in s, with their padding.
@@ -2018,6 +2100,10 @@ func nonASCIIRuns(s string) []string {
 // place, appearedIn), is refused before any lead or window excuses its words:
 // what F saw came from what F served, whatever moved it.
 func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld) string {
+	return unaccountedWith(dc, v, at, served, raw, fol, eh, fol != nil)
+}
+
+func unaccountedWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld, skipShort bool) string {
 	if v.unparsed != "" {
 		return v.unparsed
 	}
@@ -2032,6 +2118,7 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 	word := v.wordOf
 	held := dc.wordsHeld(v, keep, raw)
 	return v.eachChanged(func(i int, t string, recorded bool) string {
+		shortSub := skipShort && (recorded && v.chanceShortSubPart(t, v.rec, true) || !recorded && v.chanceShortSubPart(t, v.live, false))
 		for _, e := range served {
 			// The run's exchange (Earlier.Run) is an earlier place of every
 			// test of the set: the set's start-up's, or an earlier test's
@@ -2068,6 +2155,16 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 					if fol.excusedSeen(e, ed, v, i, t, at, why, s.Leaf.Path) {
 						continue
 					}
+					srcText := s.Leaf.Value
+					if !recorded {
+						srcText = s.Live
+					}
+					if fol != nil && v.wordInsideAnotherID(srcText, t, recorded) {
+						continue
+					}
+					if shortSub {
+						continue
+					}
 					return why
 				}
 				if s.Undeclared && gluedIn(ed, t, recorded) {
@@ -2081,7 +2178,7 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 			}
 			// A protocol-phase answer's own clock reads blanked
 			// (instants.go, rule 2).
-			if held.of(j).raw[changedWord{i, t}] && !insideAnotherID(v, x, dc.searched(x, keep), t, recorded) {
+			if held.of(j).raw[changedWord{i, t}] && !insideAnotherID(v, dc.searched(x, keep), t, recorded) {
 				note := x.atNote(at)
 				place := x.mock + "'s payload"
 				if f, _ := dc.fieldOf(x, dc.searched(x, keep), t); f != "" {
@@ -2090,6 +2187,9 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 				place += note
 				why := word(t, recorded) + " appears in an earlier recording, in " + place + ": keploy cannot tell whether it came from there; " + notClock(v) + ". " + correction(x.mock, !x.served)
 				if fol.excusedRaw(x, v, i, t, at, why, place) {
+					continue
+				}
+				if shortSub && (fol == nil || !strings.Contains(fol.refused, "at one instant")) {
 					continue
 				}
 				return why
@@ -2109,6 +2209,9 @@ func unaccounted(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, 
 				}
 				why := word(t, recorded) + " appears in an earlier recording, in " + place + x.atNote(at) + ", where the recording did not give the application that word: keploy cannot tell whether it came from there; " + notClock(v) + ". " + correction(x.mock, false)
 				if fol.excusedLive(x, v, i, t, at, why, place) {
+					continue
+				}
+				if shortSub && !rawHoldsLiveGain(x, v) {
 					continue
 				}
 				return why
@@ -2180,12 +2283,15 @@ func unseenWhy(dc *DriftCache, x Raw, held, keep bool, named, t string, at time.
 // at such a place before the call, which one of the two values lacks, is no
 // word the value copied there and is let go (follows.excusedGiven): a group
 // of a random id that another test's random id holds by chance.
-func givenWhy(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, places func() *offsetPlaces, fol *follows) string {
+func givenWhyWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, places func() *offsetPlaces, fol *follows, skipShort bool) string {
 	keep, kept := false, false
 	return v.eachChanged(func(i int, t string, recorded bool) string {
 		op := places()
 		if op.unread != "" {
 			return op.unread
+		}
+		if skipShort && (recorded && v.chanceShortSubPart(t, v.rec, true) || !recorded && v.chanceShortSubPart(t, v.live, false)) {
+			return ""
 		}
 		for _, g := range op.words {
 			// A word the value was recorded with, in a recording made

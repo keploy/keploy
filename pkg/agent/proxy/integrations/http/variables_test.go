@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -152,7 +151,7 @@ func matchVar(t *testing.T, h *HTTP, db *varDb, r *req) (bool, *models.Mock, *ma
 // matchVarIn is matchVar on a connection whose context is ctx.
 func matchVarIn(t *testing.T, ctx context.Context, h *HTTP, db *varDb, r *req) (bool, *models.Mock, *matchDiag) {
 	t.Helper()
-	ok, stub, diag, err := h.match(ctx, r, db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, diag, err := h.match(ctx, r, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("match: %v", err)
 	}
@@ -174,7 +173,6 @@ func wantProblem(t *testing.T, ok bool, diag *matchDiag, why string) *varProblem
 }
 
 func TestVariables_BindThenUseAndAnswer(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
 
@@ -198,7 +196,6 @@ func TestVariables_BindThenUseAndAnswer(t *testing.T) {
 }
 
 func TestVariables_AUseOfAnotherValueIsAMissWithEvidence(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct{ name, asked string }{
 		{"another id", "ord-other-3"},
 		{"the recorded id (a stale constant)", "ord-rec-1"},
@@ -238,7 +235,6 @@ func TestVariables_AUseOfAnotherValueIsAMissWithEvidence(t *testing.T) {
 // no differing value (a use before the call that binds it), and an encoded
 // slash before the place does not shift it.
 func TestVariables_AMissNamesItsVariablesPlaces(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Run("a use before the binding call", func(t *testing.T) {
 		h := newHTTP()
 		db := &varDb{perTest: createAndReadBack("kqzxwv")}
@@ -293,18 +289,6 @@ func TestVariables_AMissNamesItsVariablesPlaces(t *testing.T) {
 		}
 		if got := models.MissShape(models.UnmatchedCall{Protocol: rep.Protocol, ActualSummary: rep.ActualSummary, FieldDiffs: rep.FieldDiffs, VariablePlaces: rep.VariablePlaces}); got != "PUT /orders/{}" {
 			t.Fatalf("the miss's shape is %q, want PUT /orders/{}", got)
-		}
-		t.Setenv(provenswitch.Env, "")
-		if off := h.buildHTTPMismatchReport(context.Background(), r, live.body, db, nil, nil, nil, diag); off.VariablePlaces != nil {
-			t.Fatalf("with the switch off a miss carries no places, got %v", off.VariablePlaces)
-		}
-		encoded, err := url.Parse("/orders/a%2Fb")
-		if err != nil {
-			t.Fatal(err)
-		}
-		er := &http.Request{Method: "PUT", URL: encoded, Header: http.Header{"Content-Type": []string{"application/json"}}}
-		if off := h.buildHTTPMismatchReport(context.Background(), er, live.body, db, nil, nil, nil, diag); off.VariablePlaces != nil || off.ActualSummary != "PUT /orders/a/b" {
-			t.Fatalf("with the switch off a miss names its path decoded, as before, with no places: got %q %v", off.ActualSummary, off.VariablePlaces)
 		}
 	})
 	t.Run("buildHTTPMismatchReport with no closest mock takes the matcher's pool", func(t *testing.T) {
@@ -457,7 +441,6 @@ func TestVariables_AMissNamesItsVariablesPlaces(t *testing.T) {
 // A mismatch never falls through to a lenient pass: a recording of another
 // order, which main's id-shaped URL pass would serve, does not answer it.
 func TestVariables_AMismatchIsNotServedByALenientPass(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	mocks := createAndReadBack("4f2a9c71")
 	other := at(varMock("mock-9", "GET", "http://store/orders/77d01b3e", "", 200, `{"id":"77d01b3e"}`, nil), 3)
@@ -478,7 +461,6 @@ func TestVariables_AMismatchIsNotServedByALenientPass(t *testing.T) {
 }
 
 func TestVariables_AUseBeforeItsBindingCallIsAMiss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
 	ok, _, diag := matchVar(t, h, db, liveReq("GET", "/orders/ord-live-9", ""))
@@ -489,7 +471,6 @@ func TestVariables_AUseBeforeItsBindingCallIsAMiss(t *testing.T) {
 // nothing this run, misses saying why (variables.Table.Note), never naming a
 // call that binds it.
 func TestVariables_AUseOfAVariableItsTestCaseBoundNothingSaysWhy(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
 	db.table.Start(nil)
@@ -502,7 +483,6 @@ func TestVariables_AUseOfAVariableItsTestCaseBoundNothingSaysWhy(t *testing.T) {
 }
 
 func TestVariables_ABindingPlaceHoldsTheBoundValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	first := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("r1", "body.id")}), 1)
@@ -525,7 +505,6 @@ func TestVariables_ABindingPlaceHoldsTheBoundValue(t *testing.T) {
 // Two variables recorded as two values stay two values: the app sending the
 // user's id where it sent the order's is caught at the binding place.
 func TestVariables_AVariableCannotTakeAnothersValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	login := at(varMock("mock-1", "POST", "http://auth/login", `{"user":"u-rec"}`, 200, `{}`,
 		models.MockVariables{"userId": bindV("u-rec", "body.user")}), 1)
@@ -566,7 +545,6 @@ func clockV(t *testing.T, recorded, bind string, marked bool) models.MockVariabl
 // the learn step did not mark, whichever binds first: the second is refused
 // with the first's evidence. In one call as across calls.
 func TestVariables_TwoMarkedClockReadsMayShareALiveValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const live = "2026-10-19T08:00:00Z"
 	for _, c := range []struct {
 		name                      string
@@ -622,7 +600,6 @@ func TestVariables_TwoMarkedClockReadsMayShareALiveValue(t *testing.T) {
 // bind refused because of a binding made after the check (another
 // connection's, meanwhile) is checked again, which sees it.
 func TestVariables_ABindRefusedOverWhatTheCheckReadIsAMiss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	m := varMock("mock-2", "POST", "http://store/polls", `{"at":"r-2"}`, 200, `{}`, models.MockVariables{"polled": bindV("r-2", "body.at")})
 	for _, c := range []struct {
 		name  string
@@ -670,7 +647,6 @@ func TestVariables_ABindRefusedOverWhatTheCheckReadIsAMiss(t *testing.T) {
 // (which would check the call again, forever). Once the first test began, the
 // early scope is the next test's, and its values are another test's.
 func TestVariables_AStartUpCallIsCheckedBesideTheFirstTestsCallInFlight(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	boot := reusable(at(varMock("boot", "POST", "http://store/sessions", `{"key":"s-rec"}`, 200, `{}`,
 		models.MockVariables{"run-session": bindV("s-rec", "body.key")}), 1))
@@ -719,7 +695,6 @@ func TestVariables_AStartUpCallIsCheckedBesideTheFirstTestsCallInFlight(t *testi
 }
 
 func TestVariables_AnEmptyValueBindsNothing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, body := range []string{`{"id":null,"item":"pen"}`, `{"id":"","item":"pen"}`} {
 		h := newHTTP()
 		db := &varDb{perTest: createAndReadBack("ord-rec-1")}
@@ -734,7 +709,6 @@ func TestVariables_AnEmptyValueBindsNothing(t *testing.T) {
 }
 
 func TestVariables_AVariablePlaceKeepsItsJSONType(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"123","item":"pen"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("123", "body.id")}), 1)
@@ -747,7 +721,6 @@ func TestVariables_AVariablePlaceKeepsItsJSONType(t *testing.T) {
 }
 
 func TestVariables_TheRestOfTheCallIsComparedExactly(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
 	for _, body := range []string{
@@ -766,7 +739,6 @@ func TestVariables_TheRestOfTheCallIsComparedExactly(t *testing.T) {
 }
 
 func TestVariables_KnownNoiseIsNotCompared(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	mk := func() *models.Mock {
 		m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1","at":"2026-01-01T00:00:00Z","n":1}`, 201, `{}`,
@@ -785,7 +757,6 @@ func TestVariables_KnownNoiseIsNotCompared(t *testing.T) {
 }
 
 func TestVariables_URLQueryAndHeaderPlaces(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	tok := at(varMock("mock-1", "GET", "http://auth/session?nonce=n-rec", "", 200, `{"ok":true}`,
 		models.MockVariables{"nonce": bindV("n-rec", "url.query.nonce")}), 1)
@@ -811,7 +782,6 @@ func TestVariables_URLQueryAndHeaderPlaces(t *testing.T) {
 // A dependency polled for the same order answers its recordings in record
 // order, as main's stateful cursor serves them, and stays on the last.
 func TestVariables_RepeatedRecordingsAnswerInRecordOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := reusable(at(varMock("mock-1", "POST", "http://jobs/jobs", `{"id":"j-rec"}`, 201, `{}`,
 		models.MockVariables{"jobId": bindV("j-rec", "body.id")}), 1))
@@ -842,7 +812,6 @@ func TestVariables_RepeatedRecordingsAnswerInRecordOrder(t *testing.T) {
 // Two creates of one shape, recorded as two variables: each live create binds
 // the next variable in record order, and each read-back finds its own.
 func TestVariables_TwoCreatesOfOneShapeBindTwoVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	mocks := []*models.Mock{
 		reusable(at(varMock("mock-1", "POST", "http://store/orders", `{"id":"a-rec"}`, 201, `{}`,
@@ -875,7 +844,6 @@ func TestVariables_TwoCreatesOfOneShapeBindTwoVariables(t *testing.T) {
 // An echo belongs to its call: a reusable mock answers each call with that
 // call's own value, and the test's table is untouched.
 func TestVariables_AnEchoIsTheCallsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := reusable(at(varMock("mock-1", "POST", "http://pay/charge", `{"key":"k-rec","amount":5}`, 200, `{"key":"k-rec","ok":true}`,
 		models.MockVariables{"chargeKey": {Recorded: "k-rec", Bind: "body.key", Answer: []string{"body.key"}, Echo: true}}), 1))
@@ -894,7 +862,6 @@ func TestVariables_AnEchoIsTheCallsOwn(t *testing.T) {
 // A mock that only answers a variable is served by the variable pass: with the
 // value the test bound, and never before it is bound.
 func TestVariables_AnAnswerOnlyMock(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("r1", "body.id")}), 2)
@@ -913,7 +880,6 @@ func TestVariables_AnAnswerOnlyMock(t *testing.T) {
 }
 
 func TestVariables_ACallRecordedWithAnotherValueIsAnotherTests(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("r1", "body.id")}), 1)
@@ -932,7 +898,6 @@ func TestVariables_ACallRecordedWithAnotherValueIsAnotherTests(t *testing.T) {
 }
 
 func TestVariables_AnAnswerIsWrittenAsItsPlaceIsTyped(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := at(varMock("mock-1", "POST", "http://store/orders", `{"n":1001}`, 201, `{"n":1001,"s":"1001"}`,
 		models.MockVariables{"n": bindV("1001", "body.n", "body.n", "body.s")}), 1)
@@ -963,7 +928,6 @@ func TestVariables_AnAnswerIsWrittenAsItsPlaceIsTyped(t *testing.T) {
 }
 
 func TestVariables_ADigestOfTheRecordedBodyIsComputedAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	recBody := `{"id":"r1"}`
 	sum := md5.Sum([]byte(recBody))
@@ -985,7 +949,6 @@ func TestVariables_ADigestOfTheRecordedBodyIsComputedAgain(t *testing.T) {
 }
 
 func TestVariables_ADeclarationKeployCannotFollowIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for name, vars := range map[string]models.MockVariables{
 		"a place the recording lacks":  {"orderId": bindV("r1", "body.missing")},
 		"another recorded value":       {"orderId": bindV("r9", "body.id")},
@@ -1003,27 +966,7 @@ func TestVariables_ADeclarationKeployCannotFollowIsRefused(t *testing.T) {
 	}
 }
 
-func TestVariables_SwitchOffTheBlockIsNotRead(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	h := newHTTP()
-	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
-	// As on main: the exact pass answers a call that holds the recorded value,
-	// as recorded, and nothing is bound.
-	ok, stub, _ := matchVar(t, h, db, liveReq("POST", "/orders", `{"id":"ord-rec-1","item":"pen"}`))
-	if !ok || stub.Name != "mock-1" || stub.Spec.HTTPResp.Body != `{"id":"ord-rec-1"}` {
-		t.Fatalf("switch off: ok=%v stub=%+v", ok, stub)
-	}
-	ok, stub, _ = matchVar(t, h, db, liveReq("GET", "/orders/ord-rec-1", ""))
-	if !ok || stub.Spec.HTTPResp.Body != `{"id":"ord-rec-1","item":"pen","n":1}` {
-		t.Fatalf("switch off: answered %v %+v", ok, stub)
-	}
-	if len(db.table.Snapshot()) != 0 {
-		t.Fatal("switch off bound a variable")
-	}
-}
-
 func TestVariables_AMockWithoutTheBlockMatchesAsOnMain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	plain := varMock("mock-9", "GET", "http://store/health", "", 200, `{"up":true}`, nil)
 	db := &varDb{perTest: append(createAndReadBack("r"), plain)}
@@ -1036,7 +979,6 @@ func TestVariables_AMockWithoutTheBlockMatchesAsOnMain(t *testing.T) {
 // Outside its variable places a call is compared as recorded: a URL segment
 // that is no variable's does not drift, whatever it looks like.
 func TestVariables_AURLSegmentOutsideTheVariablesIsExact(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"o-rec"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("o-rec", "body.id")}), 1)
@@ -1058,7 +1000,6 @@ func TestVariables_AURLSegmentOutsideTheVariablesIsExact(t *testing.T) {
 // A declaration keploy cannot follow speaks only for the calls of its own
 // route: another call is matched as it would be without it.
 func TestVariables_ABrokenDeclarationLeavesOtherCallsAlone(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	broken := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("r1", "body.missing")}), 1)
@@ -1079,11 +1020,10 @@ func TestVariables_ABrokenDeclarationLeavesOtherCallsAlone(t *testing.T) {
 // Under the switch a correlation written on a mock by any other means is not
 // honoured: an echo is a variable of its call.
 func TestVariables_ACorrelationIsNotHonouredUnderTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &mockMemDb{mocks: []*models.Mock{correlationMock(recUUID, true)}, updateUnFilteredReturn: true}
 	live := jsonReq("POST", "/pay", `{"amount":10,"idempotencyKey":"`+newUUID+`"}`)
-	_, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true, false, false, true, true)
+	_, stub, _, err := h.match(context.Background(), live, db, nil, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1095,7 +1035,6 @@ func TestVariables_ACorrelationIsNotHonouredUnderTheSwitch(t *testing.T) {
 // After a variable did not hold, only an exact recording of the call answers
 // it: a recording of the same route with another body does not.
 func TestVariables_AfterAMismatchOnlyAnExactBodyAnswers(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := at(varMock("mock-1", "POST", "http://store/carts", `{"cart":"c-rec"}`, 201, `{}`,
 		models.MockVariables{"cartId": bindV("c-rec", "body.cart")}), 1)
@@ -1114,7 +1053,6 @@ func TestVariables_AfterAMismatchOnlyAnExactBodyAnswers(t *testing.T) {
 }
 
 func TestVariables_EveryPlaceOfACallHoldsItsVariable(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for name, vars := range map[string]models.MockVariable{
 		"a bind and a use in one call": {Recorded: "r1", Bind: "body.id", Use: []string{"header.X-Id"}},
 		"an echo and its use":          {Recorded: "r1", Bind: "body.id", Use: []string{"header.X-Id"}, Echo: true},
@@ -1137,7 +1075,6 @@ func TestVariables_EveryPlaceOfACallHoldsItsVariable(t *testing.T) {
 }
 
 func TestVariables_AnEchoOfAnEmptyValueIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := reusable(at(varMock("mock-1", "POST", "http://pay/charge", `{"key":"k-rec"}`, 200, `{"key":"k-rec"}`,
 		models.MockVariables{"key": {Recorded: "k-rec", Bind: "body.key", Answer: []string{"body.key"}, Echo: true}}), 1))
@@ -1147,7 +1084,6 @@ func TestVariables_AnEchoOfAnEmptyValueIsRefused(t *testing.T) {
 }
 
 func TestVariables_AHeaderAnswerIsServed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1"}`, 201, `{}`,
 		models.MockVariables{"id": bindV("r1", "body.id", "header.X-Order")}), 1)
@@ -1160,7 +1096,6 @@ func TestVariables_AHeaderAnswerIsServed(t *testing.T) {
 }
 
 func TestVariables_MoreDeclarationsKeployRefuses(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for name, vars := range map[string]models.MockVariables{
 		"an answer at a request place": {"id": bindV("r1", "body.id", "url.path[0]")},
 		"one place twice":              {"a": bindV("r1", "header.X-Id"), "b": useV("r1", []string{"header.x-id"})},
@@ -1181,20 +1116,19 @@ func TestVariables_MoreDeclarationsKeployRefuses(t *testing.T) {
 // The known noise of a call with variables is the user's body noise and the
 // obfuscator's redacted values, as for any other call.
 func TestVariables_UserNoiseAndRedactedValuesAreKnownNoise(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1","at":"t1","secret":"REDACTED_1"}`, 201, `{}`,
 		models.MockVariables{"id": bindV("r1", "body.id")}), 1)
 	m.Noise = []string{`^REDACTED_\d+$`}
 	db := &varDb{perTest: []*models.Mock{m}}
 	live := liveReq("POST", "/orders", `{"id":"l1","at":"t2","secret":"sk_live_9"}`)
-	ok, _, _, err := h.match(context.Background(), live, db, nil, map[string][]string{"at": {}}, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(context.Background(), live, db, nil, map[string][]string{"at": {}}, nil, true)
 	if err != nil || !ok {
 		t.Fatalf("a drift under the user's noise and a redacted value should fit: ok=%v err=%v", ok, err)
 	}
 	db = &varDb{perTest: []*models.Mock{at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1","at":"t1","secret":"REDACTED_1"}`, 201, `{}`,
 		models.MockVariables{"id": bindV("r1", "body.id")}), 1)}}
-	if ok, _, _, _ := h.match(context.Background(), live, db, nil, map[string][]string{"at": {}}, nil, true, false, false, true, true); ok {
+	if ok, _, _, _ := h.match(context.Background(), live, db, nil, map[string][]string{"at": {}}, nil, true); ok {
 		t.Fatal("without the obfuscator's patterns the secret is compared")
 	}
 }
@@ -1202,7 +1136,6 @@ func TestVariables_UserNoiseAndRedactedValuesAreKnownNoise(t *testing.T) {
 // A call answered by a mock with variables, and diffed against one it did not
 // fit, never names a variable's place as the difference.
 func TestVariables_TheClosestMockDiffLeavesTheVariablesOut(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1","item":"pen"}`, 201, `{}`,
 		models.MockVariables{"id": bindV("r1", "body.id")}), 1)
@@ -1233,7 +1166,6 @@ func TestVariables_TheClosestMockDiffLeavesTheVariablesOut(t *testing.T) {
 // either bound, are each answered: the second's bind collides, it is checked
 // again, and the next recording binds its variable.
 func TestVariables_ConcurrentCreatesOfOneShapeAreEachAnswered(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	first := reusable(at(varMock("mock-1", "POST", "http://store/orders", `{"id":"a-rec"}`, 201, `{}`,
 		models.MockVariables{"first": bindV("a-rec", "body.id")}), 1))
@@ -1268,7 +1200,6 @@ func TestVariables_ConcurrentCreatesOfOneShapeAreEachAnswered(t *testing.T) {
 // A call checked in one test binds nothing in the next: a straggler of the
 // previous test is checked again against the new one.
 func TestVariables_AStragglerBindsNothingInTheNextTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
 	ctx := context.Background()
@@ -1292,7 +1223,6 @@ func TestVariables_AStragglerBindsNothingInTheNextTest(t *testing.T) {
 // A call that sent the bound value but whose mock another connection took
 // first is checked again; with no recording left it is a miss.
 func TestVariables_AMockAnotherCallTookIsCheckedAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
 	ctx := context.Background()
@@ -1317,7 +1247,6 @@ func TestVariables_AMockAnotherCallTookIsCheckedAgain(t *testing.T) {
 // a type change against the recording, a use before the binding call and a
 // value another variable holds are no field difference (the diff says it).
 func TestVariables_TheEvidenceSaysWhatDiffers(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"123","item":"pen"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("123", "body.id")}), 1)
@@ -1338,7 +1267,6 @@ func TestVariables_TheEvidenceSaysWhatDiffers(t *testing.T) {
 // The report renders the call as it was received; only its field diffs leave
 // a variable's place out, and only for a call to the mock's route.
 func TestVariables_TheReportRendersTheCallAsReceived(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1","item":"pen"}`, 201, `{}`,
 		models.MockVariables{"id": bindV("r1", "body.id")}), 1)
@@ -1365,37 +1293,16 @@ func httpRequest(method, path string) *http.Request {
 	return r
 }
 
-// With the switch off the miss report of a call against a mock with
-// variables is main's: its field diffs name every place that differs.
-func TestVariables_SwitchOffTheReportIsAsOnMain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	h := newHTTP()
-	m := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1","item":"pen"}`, 201, `{}`,
-		models.MockVariables{"id": bindV("r1", "body.id")}), 1)
-	db := &varDb{perTest: []*models.Mock{m}}
-	req := makeReq("POST", "/orders")
-	req.Header = http.Header{"Content-Type": []string{"application/json"}}
-	rep := h.buildHTTPMismatchReport(context.Background(), req, []byte(`{"id":"l1","item":"book"}`), db, nil, nil, nil, &matchDiag{phase: models.MatchPhaseBody, candidates: 1, schemaMatched: []*models.Mock{m}})
-	paths := map[string]bool{}
-	for _, d := range rep.FieldDiffs {
-		paths[d.Path] = true
-	}
-	if !paths["body.id"] || !paths["body.item"] {
-		t.Fatalf("switch off: field diffs %+v", rep.FieldDiffs)
-	}
-}
-
 // A call made after its test's scope began is answered in it: the scope it is
 // checked in is the one it binds in.
 func TestVariables_ACallAfterTheScopeBeganIsAnswered(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{perTest: createAndReadBack("ord-rec-1")}
 	db.table.Reset() // a test began
 	// A safety net for a call that would be checked again forever.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ok, _, _, err := h.match(ctx, liveReq("POST", "/orders", `{"id":"l1","item":"pen"}`), db, nil, nil, nil, true, false, false, true, true)
+	ok, _, _, err := h.match(ctx, liveReq("POST", "/orders", `{"id":"l1","item":"pen"}`), db, nil, nil, nil, true)
 	if err != nil || !ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
@@ -1422,13 +1329,12 @@ func (d *swapDb) GetPerTestMocksInWindow() ([]*models.Mock, error) {
 // A call checked against the previous test's pool binds nothing in the test
 // that began meanwhile: it is checked again against the new pool.
 func TestVariables_ACallOfThePreviousPoolBindsNothingInTheNextTest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &swapDb{}
 	db.perTest = createAndReadBack("ord-rec-1")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ok, stub, _, err := h.match(ctx, liveReq("POST", "/orders", `{"id":"straggler","item":"pen"}`), db, nil, nil, nil, true, false, false, true, true)
+	ok, stub, _, err := h.match(ctx, liveReq("POST", "/orders", `{"id":"straggler","item":"pen"}`), db, nil, nil, nil, true)
 	if err != nil || ok {
 		t.Fatalf("the straggler: ok=%v stub=%v err=%v", ok, stub, err)
 	}
@@ -1441,7 +1347,6 @@ func TestVariables_ACallOfThePreviousPoolBindsNothingInTheNextTest(t *testing.T)
 // kind of variable place; a variable place that changed its JSON type is
 // named.
 func TestVariables_TheClosestMockDiffLeavesEveryVariablePlaceOut(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := at(varMock("mock-1", "POST", "http://store/orders/o-rec?trace=t-rec", `{"id":"i-rec","n":"5","item":"pen"}`, 201, `{}`,
 		models.MockVariables{
@@ -1494,7 +1399,6 @@ func (d *resetOnCursorDb) MockCursorIndex(key string, n int) int {
 // A call whose answer could not be rendered because a test began meanwhile is
 // checked again against the new test, and its evidence is that check's.
 func TestVariables_AMissCheckedAcrossABeginIsCheckedAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"r1"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("r1", "body.id")}), 1)
@@ -1511,7 +1415,7 @@ func TestVariables_AMissCheckedAcrossABeginIsCheckedAgain(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ok, _, diag, err := h.match(ctx, liveReq("GET", "/orders/latest", ""), db, nil, nil, nil, true, false, false, true, true)
+	ok, _, diag, err := h.match(ctx, liveReq("GET", "/orders/latest", ""), db, nil, nil, nil, true)
 	if err != nil || ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
@@ -1524,7 +1428,6 @@ func TestVariables_AMissCheckedAcrossABeginIsCheckedAgain(t *testing.T) {
 // an app whose counter mints the same number for an order is not taken for
 // one that sent the user's value where the order's goes.
 func TestVariables_AGivenValueIsNoOtherVariables(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"5"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("5", "body.id")}), 1)
@@ -1539,7 +1442,6 @@ func TestVariables_AGivenValueIsNoOtherVariables(t *testing.T) {
 // the key's is refused with evidence: a key holds one recorded value for the
 // set, so it is no other test's call.
 func TestVariables_AGivenKeyRecordedWithAnotherValueIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	read := at(varMock("mock-1", "GET", "http://store/users/u_rec_9999", "", 200, `{}`,
 		models.MockVariables{"id": useV("u_rec_9999", []string{"url.path[1]"})}), 1)
@@ -1553,7 +1455,6 @@ func TestVariables_AGivenKeyRecordedWithAnotherValueIsRefused(t *testing.T) {
 // follow: a reusable mock of another test that names a template key with its
 // own recorded value does not hide this test's wrong id.
 func TestVariables_AValueThatDiffersIsTheEvidence(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	other := reusable(at(varMock("mock-b", "GET", "http://store/users/o_123", "", 200, `{}`,
 		models.MockVariables{"id": useV("o_123", []string{"url.path[1]"})}), 1))
@@ -1591,7 +1492,6 @@ func servedNames(t *testing.T, h *HTTP, db *varDb, live string, calls int) []str
 // variables does: the recording that uses the token the first one binds is
 // still the second call's, although the first call came before its bind.
 func TestVariables_ARepeatedCallTakesTheRecordingsInRecordOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name   string
 		v1, v2 models.MockVariables
@@ -1613,7 +1513,6 @@ func TestVariables_ARepeatedCallTakesTheRecordingsInRecordOrder(t *testing.T) {
 // binds) is passed over: the next recording in record order that holds
 // answers, each in turn.
 func TestVariables_ARecordingWhoseVariablesDoNotHoldIsPassedOver(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	db := &varDb{session: []*models.Mock{
 		pollAt("r-1", 1, "one", models.MockVariables{"token": bindV("T", "body.token")}),
 		pollAt("r-2", 2, "two", models.MockVariables{"other": useV("T", []string{"body.token"})}),
@@ -1663,7 +1562,6 @@ func getMe(t *testing.T, h *HTTP, db *varDb, live string, calls int) string {
 // Two tests repeat one request, each with its own token: each takes its own
 // recordings in record order, the other test's holding their places.
 func TestVariables_EachTestTakesItsRecordingsInRecordOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{session: []*models.Mock{meAt("a-1", 1, "tA"), meAt("a-2", 2, "tA"), meAt("b-1", 3, "tB"), meAt("b-2", 4, "tB")}}
 	loginAs(t, h, db, "tA", "LA")
@@ -1677,7 +1575,6 @@ func TestVariables_EachTestTakesItsRecordingsInRecordOrder(t *testing.T) {
 // A test whose recordings come after another test's that did not run takes
 // its own in order, passing over the other test's.
 func TestVariables_ATestPassesAnotherTestsRecordings(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{session: []*models.Mock{meAt("a-1", 1, "tA"), meAt("b-1", 2, "tB"), meAt("b-2", 3, "tB")}}
 	loginAs(t, h, db, "tB", "LB")
@@ -1694,7 +1591,6 @@ func TestVariables_ATestPassesAnotherTestsRecordings(t *testing.T) {
 // A call past the last of a test's recordings stays on its last, as a
 // saturating cursor does, and does not take the next test's place.
 func TestVariables_AnExtraCallStaysOnTheTestsLastRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{session: []*models.Mock{meAt("a-1", 1, "tA"), meAt("a-2", 2, "tA"), meAt("b-1", 3, "tB"), meAt("b-2", 4, "tB")}}
 	loginAs(t, h, db, "tA", "LA")
@@ -1710,7 +1606,6 @@ func TestVariables_AnExtraCallStaysOnTheTestsLastRecording(t *testing.T) {
 // are taken in record order, each once, and the last answers a call past
 // them.
 func TestVariables_EchoRecordingsOfOneCallAnswerInRecordOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	echo := func(name, key string, seq int) *models.Mock {
 		return reusable(at(varMock(name, "POST", "http://pay/charge", `{"key":"`+key+`"}`, 200, `{"echo":"`+key+`","n":"`+name+`"}`,
@@ -1736,7 +1631,6 @@ func TestVariables_EchoRecordingsOfOneCallAnswerInRecordOrder(t *testing.T) {
 // fit only the two recordings made without it, the next two fit all four (as
 // TestMatch_StatefulCursorKeyIsTheRequest pins for identical recordings).
 func TestVariables_ACallWhoseFittingRecordingsGrowCarriesOn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	echo := func(name, key string, seq int, auth bool) *models.Mock {
 		m := varMock(name, "POST", "http://pay/charge", `{"key":"`+key+`"}`, 200, `{"echo":"`+key+`","n":"`+name+`"}`,
@@ -1770,7 +1664,6 @@ func TestVariables_ACallWhoseFittingRecordingsGrowCarriesOn(t *testing.T) {
 // other caller's (one count per request handed caller B's first call the
 // count's first place, and caller A then never got a-1).
 func TestVariables_TwoCallersTakeTheirOwnRecordingsInTurn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	me := func(name string, seq int, v, rec string) *models.Mock {
 		m := varMock(name, "GET", "http://svc/me", "", 200, `{"me":"`+name+`"}`,
@@ -1809,14 +1702,13 @@ func TestVariables_TwoCallersTakeTheirOwnRecordingsInTurn(t *testing.T) {
 // With stateful mocks off, the first recording that fits and holds answers
 // every call, as it does without variables.
 func TestVariables_StatefulMocksOffServeTheFirstRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	db := &varDb{session: []*models.Mock{
 		pollAt("a-1", 1, "pending", models.MockVariables{"token": bindV("T", "body.token")}),
 		pollAt("a-2", 2, "done", models.MockVariables{"token": useV("T", []string{"body.token"})}),
 	}}
 	for i := 0; i < 2; i++ {
-		ok, stub, _, err := h.match(context.Background(), liveReq("POST", "http://svc/poll", `{"token":"L"}`), db, nil, nil, nil, true, false, false, false, true)
+		ok, stub, _, err := h.match(context.Background(), liveReq("POST", "http://svc/poll", `{"token":"L"}`), db, nil, nil, nil, false)
 		if err != nil || !ok || stub.Name != "a-1" {
 			t.Fatalf("call %d: ok=%v stub=%v err=%v, want a-1", i+1, ok, stub, err)
 		}
@@ -1827,7 +1719,6 @@ func TestVariables_StatefulMocksOffServeTheFirstRecording(t *testing.T) {
 // replays the same answer every time (ConsumeReuse) is not one of them, so
 // calls past the stateful ones stay on their last.
 func TestVariables_OnlyStatefulRecordingsTakeTurns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	same := pollAt("s-3", 3, "same", models.MockVariables{"token": useV("T", []string{"body.token"})})
 	same.TestModeInfo.Consume = models.ConsumeReuse
 	db := &varDb{session: []*models.Mock{
@@ -1844,7 +1735,6 @@ func TestVariables_OnlyStatefulRecordingsTakeTurns(t *testing.T) {
 // places: a request-body noise entry over a use place never excuses another
 // value there.
 func TestVariables_NoiseOverAUsePlaceDoesNotExcuseAnotherValue(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	create := at(varMock("mock-1", "POST", "http://store/orders", `{"id":"ord-rec-1","item":"pen"}`, 201, `{}`,
 		models.MockVariables{"orderId": bindV("ord-rec-1", "body.id")}), 1)
@@ -1853,7 +1743,7 @@ func TestVariables_NoiseOverAUsePlaceDoesNotExcuseAnotherValue(t *testing.T) {
 	db := &varDb{perTest: []*models.Mock{create, confirm}}
 	noise := map[string][]string{"id": {}}
 	call := func(r *req) (bool, *matchDiag) {
-		ok, _, diag, err := h.match(context.Background(), r, db, nil, noise, nil, true, false, false, true, true)
+		ok, _, diag, err := h.match(context.Background(), r, db, nil, noise, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1878,7 +1768,6 @@ func TestVariables_NoiseOverAUsePlaceDoesNotExcuseAnotherValue(t *testing.T) {
 // this call. Main compared header keys only, so it answered (reported by
 // A2's #4801 review).
 func TestVariables_AWrongHeaderTokenMissesThoughAnotherRecordingHasItAsALiteral(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	login := at(varMock("login", "GET", "http://auth/session?token=t-rec", "", 200, `{"ok":true}`,
 		models.MockVariables{"token": bindV("t-rec", "url.query.token")}), 1)
@@ -1923,7 +1812,6 @@ func TestVariables_AWrongHeaderTokenMissesThoughAnotherRecordingHasItAsALiteral(
 // other host's mock as its evidence. Every miss under the switch names where
 // the call went.
 func TestVariables_ARefusedMockIsNoOtherHostsEvidence(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	bad := at(varMock("bad-on-store", "POST", "http://store/orders", `{"id":"r1"}`, 201, `{"id":"r1"}`,
 		models.MockVariables{"orderId": bindV("r1", "body.missing")}), 1)
@@ -1957,7 +1845,6 @@ func TestVariables_ARefusedMockIsNoOtherHostsEvidence(t *testing.T) {
 // their own recordings in record order (the shared-cursor bug of keploy
 // #4745's review, F17, through the variable pass).
 func TestVariables_EachCallerTakesItsOwnRecordingsInTurn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	mk := func(name, tok string, seq int) *models.Mock {
 		// A variable at the response only (bind from the request body is
@@ -1972,7 +1859,7 @@ func TestVariables_EachCallerTakesItsOwnRecordingsInTurn(t *testing.T) {
 	call := func(tok string) string {
 		r := liveReq("POST", "http://api-server/v1/authorize", `{"resource":"c1"}`)
 		r.header.Set("Authorization", "Bearer "+tok)
-		ok, stub, diag, err := h.match(context.Background(), r, db, models.ProvenFlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+		ok, stub, diag, err := h.match(context.Background(), r, db, models.ProvenFlakyHeaderNoise(), nil, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1996,10 +1883,9 @@ func TestVariables_EachCallerTakesItsOwnRecordingsInTurn(t *testing.T) {
 // whose variables do not hold: a header in keploy.yml's header noise, and a
 // body field in its request-body noise.
 func TestVariables_KeployYmlNoiseWidensTheComparison(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	call := func(db *varDb, r *req, headerNoise, bodyNoise map[string][]string) (bool, *models.Mock) {
-		ok, stub, _, err := h.match(context.Background(), r, db, headerNoise, bodyNoise, nil, true, false, false, true, true)
+		ok, stub, _, err := h.match(context.Background(), r, db, headerNoise, bodyNoise, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2060,7 +1946,6 @@ func TestVariables_KeployYmlNoiseWidensTheComparison(t *testing.T) {
 // equal times (FilterConfigMocksMapping), and staging numbers it so
 // (buildTier's ID), whatever the names say; serving one marks no other.
 func TestVariables_RecordingsOfOneInstantTakeTurnsInRecordedOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	echo := func(name, key string) *models.Mock {
 		return reusable(at(varMock(name, "POST", "http://pay/charge", `{"key":"`+key+`"}`, 200, `{"echo":"`+key+`"}`,
 			models.MockVariables{"key": {Recorded: key, Bind: "body.key", Answer: []string{"body.echo"}, Echo: true}}), 1))
@@ -2073,7 +1958,7 @@ func TestVariables_RecordingsOfOneInstantTakeTurnsInRecordedOrder(t *testing.T) 
 		return pool
 	}
 	charge := func(h *HTTP, db *varDb, i int, stateful bool) string {
-		ok, stub, diag, err := h.match(context.Background(), liveReq("POST", "/charge", `{"key":"x-`+strconv.Itoa(i)+`"}`), db, nil, nil, nil, true, false, false, stateful, true)
+		ok, stub, diag, err := h.match(context.Background(), liveReq("POST", "/charge", `{"key":"x-`+strconv.Itoa(i)+`"}`), db, nil, nil, nil, stateful)
 		if err != nil || !ok {
 			t.Fatalf("charge %d: ok=%v err=%v diag=%+v", i+1, ok, err, diag)
 		}
@@ -2098,7 +1983,6 @@ func TestVariables_RecordingsOfOneInstantTakeTurnsInRecordedOrder(t *testing.T) 
 // (bodydigest.Apply), and a header whose value is the variable's is not one of
 // them. Its note is dropped from the served copy, not from the pooled mock.
 func TestVariables_ADigestHeaderAVariableSetsIsNotRecomputed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	recBody := `{"id":"r1"}`
 	sum := md5.Sum([]byte(recBody))
@@ -2134,7 +2018,6 @@ func TestVariables_ADigestHeaderAVariableSetsIsNotRecomputed(t *testing.T) {
 // never put back there); one on the place a variable holds is refused, the
 // two learnings named.
 func TestVariables_AClockReadBesideAVariableIsCheckedInItsCallsWindow(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Date(2026, 10, 26, 15, 50, 35, 0, time.UTC)
 	recAt := time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	now := base.Add(time.Second).Format(time.RFC3339)
@@ -2211,7 +2094,6 @@ func TestVariables_AClockReadBesideAVariableIsCheckedInItsCallsWindow(t *testing
 // consistent with the variable, refused when out of window or disagreeing
 // with the bound variable (parity with Mongo's replay).
 func TestAPlaceLearnedAsOneThingIsServed(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	base := time.Date(2026, 10, 30, 5, 8, 52, 0, time.UTC)
 	rec := strconv.FormatInt(base.Unix(), 10)
 	body := func(v string) string {

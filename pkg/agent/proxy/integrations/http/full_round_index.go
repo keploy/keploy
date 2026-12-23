@@ -14,7 +14,7 @@ import (
 
 // Record's full-round exact-match fast path (learnMatchIn).
 //
-// In record's full round (opts.Learn under KEPLOY_PROVEN=1), every call is
+// In record's full round (opts.Learn), every call is
 // decided by learnMatchIn. Without an index, each call took a full
 // RoundSnapshot (copying every recording and tracker slice), sorted all
 // recordings in recorded order, built learn.Shape (decoding JSON bodies) for
@@ -362,9 +362,16 @@ func (h *HTTP) tryExactLearnMatch(
 				return fullRoundOutcome{step: fullRoundFallback}, nil
 			}
 			rp = recordedParts(picked)
-			rec = n.shape(rp, destOf(live, rp))
+			rec = n.shape(rp, destOfLearn(live, rp))
 			hasDeclared = len(learn.Compare(liveShape, rec, n.known(picked)).Declared) > 0
 		}
+	}
+
+	// Pre-2025 host-less HTTP/1.1 mocks require maybeBackfillLegacyHost +
+	// claimLearned to stamp LearnedHost; hand off to the full learn path so
+	// Host is persisted on the first learn pass even on an exact match.
+	if isLegacyHostlessHTTP11(picked) {
+		return fullRoundOutcome{step: fullRoundFallback}, nil
 	}
 
 	if stuck(picked) {
@@ -401,7 +408,7 @@ func (h *HTTP) tryExactLearnMatch(
 
 	claimDb := integrations.WithinRound(mockDb, meta.At)
 	ownerFn := func(m *models.Mock) bool { return m == picked && firstOwn }
-	out, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, ownerFn), picked, claimDb, nil, nil)
+	out, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, ownerFn), picked, claimDb)
 	if err != nil || !claimed {
 		if firstOwn {
 			tracker.Unanswer(meta.Learn.Number, picked.Name)
@@ -420,6 +427,7 @@ func (h *HTTP) tryExactLearnMatch(
 	if e, ok := n.servedExchange(tracker.Drifts(), picked, nil, rec, rp, liveShape, input, live, out, firstOwn, answerView{}); ok {
 		tracker.Served(meta.Learn.Number, learn.Named(e, nil, nil))
 	}
+	n.recordExcusedAbsentHeaders(ctx, out, input)
 	fullRoundFastHits.Add(1)
 	return fullRoundOutcome{step: fullRoundServed, out: out, callRound: cr, setCall: setCall}, nil
 }
@@ -598,7 +606,7 @@ func (h *HTTP) matchOwnedDirect(
 		}
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			continue
 		}
@@ -682,7 +690,7 @@ func (h *HTTP) matchOwnedTwoCursors(
 		}
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			continue
 		}
@@ -927,7 +935,7 @@ func (h *HTTP) matchOpenTestMerged(
 		}
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			return learn.Shape{}, httpParts{}, false, false
 		}
@@ -1003,7 +1011,7 @@ func (h *HTTP) matchOpenTestMerged(
 	for _, m := range poolCands {
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			continue
 		}
@@ -1197,7 +1205,7 @@ func (h *HTTP) matchPoolView(
 		st.next()
 		fullRoundVisits.Add(1)
 		rp := recordedParts(m)
-		d := destOf(live, rp)
+		d := destOfLearn(live, rp)
 		if d != sameDest {
 			continue
 		}

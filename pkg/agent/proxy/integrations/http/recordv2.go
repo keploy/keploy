@@ -24,7 +24,6 @@ import (
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -1448,7 +1447,7 @@ func (h *HTTP) recordV2(ctx context.Context, sess *supervisor.Session) error {
 				noteFaultRecorded(logger, mock)
 			}
 			if mock != nil {
-				// Recorded, not passed through: under the proven switch the
+				// Recorded, not passed through: the
 				// connection's local destination is listed mocked
 				// (integrations.CallServed).
 				integrations.CallServed(ctx)
@@ -1726,13 +1725,10 @@ func streamEndedByStop(sess *supervisor.Session) bool {
 	return first == fakeconn.FromDest && sess.EndFollowedStop()
 }
 
-// openAtStopResTimestamp returns the response timestamp for an OpenAtStop mock.
-// Because the exchange was still open when the recording stopped, its response
-// had not ended before stopAt (or before the last response write or the
-// request). Keeping ResTimestampMock >= max(lastResTs, stopAt, reqTs) reflects
-// the true open span and prevents Res < Req inversions (which
-// pkg.LeaveOutAnsweredBeforeAsked drops at replay) if the request timestamp is
-// clamped forward by supervisor.Session.enforceReqMonotonic.
+// OpenAtStopResTimestamp returns the response timestamp for an OpenAtStop
+// mock. Because the exchange was still open when the recording stopped, its
+// response had not ended before stopAt (or before the last response write or
+// the request).
 func openAtStopResTimestamp(reqTs, lastResTs, stopAt time.Time) time.Time {
 	res := lastResTs
 	if res.IsZero() || (!reqTs.IsZero() && res.Before(reqTs)) {
@@ -3398,7 +3394,7 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 			meta["passthrough"] = string(models.PassThroughRecordOne)
 		}
 	}
-	// A CORS preflight the server allowed, under the proven switch, is a
+	// A CORS preflight the server allowed, is a
 	// phase of the call it guards (corsPreflightPhase): protocol-phase, served
 	// to any test as often as asked, owned by none.
 	preflight := corsPreflightPhase(req, respParsed.StatusCode)
@@ -3480,19 +3476,19 @@ func (h *HTTP) buildHTTPMock(ctx context.Context, m *FinalHTTP, destPort uint, c
 			LifetimeDerived: true,
 		},
 	}
-	// Under the proven switch, the clock the request's stamp is on
-	// (FinalHTTP.ReqClock), as keploy/integrations' Mongo v2 recorder names
-	// its own: so a set that holds recordings of two record runs (a partial
-	// record keeps the tests it did not record anew) orders this call only
-	// against its own run's recordings (the replay's teardown bound). A
-	// stamp the producer did not take names none, and the mock gets no
-	// clock: an untrusted stamp never routes. Without the switch nothing is
-	// written. The origin is the mock's own: the agent adds the process that
-	// made the call to it, keeping its clock (starts.Registry.StampOrigin).
-	if provenswitch.On() {
+	// The clock the request's stamp is on (FinalHTTP.ReqClock), as
+	// keploy/integrations' Mongo v2 recorder names its own: so a set that holds
+	// recordings of two record runs (a partial record keeps the tests it did not
+	// record anew) orders this call only against its own run's recordings (the
+	// replay's teardown bound). A stamp the producer did not take names none, and
+	// the mock gets no clock: an untrusted stamp never routes. The origin is the
+	// mock's own: the agent adds the process that made the call to it, keeping
+	// its clock (starts.Registry.StampOrigin).
+	{
 		if id := fakeconn.ClockID(m.ReqClock); id != "" {
 			mock.Origin = &models.Origin{Clock: id}
 		}
+
 	}
 	// recordOne dedup, committed only now that a mock is actually being emitted.
 	// It is m's (FinalHTTP.recordOne), given back if the recording loses the

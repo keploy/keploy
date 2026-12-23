@@ -1,7 +1,10 @@
 package http
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
+	"io"
 	"net/url"
 	"reflect"
 	"runtime"
@@ -141,12 +144,30 @@ func recordedParts(m *models.Mock) httpParts {
 }
 
 // recordedBody is r's body as the parts read it: the recorded body's own
-// bytes, never a copy (parseRecordedParts).
+// bytes, never a copy (parseRecordedParts), except for legacy pre-decompression
+// gzip request recordings (Content-Encoding: gzip with raw gzip magic 0x1f 0x8b
+// stored directly in r.Body), which are decompressed once to match decode.go's
+// decompressed input.body.
 func recordedBody(r *models.HTTPReq) []byte {
 	if r.BodyUndecoded {
 		return []byte(r.BodyRaw)
 	}
-	return unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
+	raw := unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
+	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		for k, v := range r.Header {
+			if strings.EqualFold(k, "Content-Encoding") && strings.Contains(strings.ToLower(v), "gzip") {
+				if gr, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
+					dec, readErr := io.ReadAll(io.LimitReader(gr, pkg.MaxDecompressedSize+1))
+					_ = gr.Close()
+					if readErr == nil && int64(len(dec)) <= pkg.MaxDecompressedSize {
+						return dec
+					}
+				}
+				break
+			}
+		}
+	}
+	return raw
 }
 
 // recordedStrictURL is the recorded request's path and query as the strict

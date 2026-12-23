@@ -16,7 +16,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // objectSpecs are keploy's objects' specs, as the agent loads them: the main
@@ -140,72 +139,62 @@ func counted(t *testing.T, on bool) {
 // program; a covered program's are logged, never charged; a guard-free one is
 // not read. With the switch off nothing is charged, and both are logged.
 func TestTheSkipsOfALosingProgramAreChargedUnderTheSwitch(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			provenswitch.Pin(on)
-			t.Cleanup(provenswitch.Unpin)
-			counts := fakeMisses(t)
-			loses, covered, free := new(ebpf.Program), new(ebpf.Program), new(ebpf.Program)
-			counts[loses], counts[covered] = 5, 7 // between the programs' attach and the watch: this session's
-			core, logs := observer.New(zapcore.WarnLevel)
-			w := newSkipWatch(zap.New(core), nil)
-			w.watch(map[string]*ebpf.Program{"k_unnamed_program": loses, "syscall_probe_entry_socket": covered, "k_connect4": free})
-			for _, wp := range w.progs {
-				if wp.prog == free {
-					t.Fatal("the watch reads a guard-free program")
-				}
+	counts := fakeMisses(t)
+	loses, covered, free := new(ebpf.Program), new(ebpf.Program), new(ebpf.Program)
+	counts[loses], counts[covered] = 5, 7 // between the programs' attach and the watch: this session's
+	core, logs := observer.New(zapcore.WarnLevel)
+	w := newSkipWatch(zap.New(core), nil)
+	w.watch(map[string]*ebpf.Program{"k_unnamed_program": loses, "syscall_probe_entry_socket": covered, "k_connect4": free})
+	for _, wp := range w.progs {
+		if wp.prog == free {
+			t.Fatal("the watch reads a guard-free program")
+		}
+	}
+	counts[loses], counts[covered] = 8, 1007
+	got := w.losses()
+	if len(got) != 1 || got[0].Kind != models.CaptureLossKernelSkip || got[0].Count != 8 || got[0].What != "k_unnamed_program" {
+		t.Fatalf("under the switch: %v, want one kernel_skipped of 8 (counted from the programs' load) naming k_unnamed_program", got)
+	}
+	// The first skip of each is logged, once.
+	counts[loses], counts[covered] = 9, 1008
+	w.losses()
+	var lost, backed int
+	for _, e := range logs.All() {
+		prog := e.ContextMap()["program"]
+		switch {
+		case prog == "k_unnamed_program" && strings.Contains(e.Message, "may have been a call"):
+			lost++
+			if e.ContextMap()["next_step"] != models.KernelSkipRemedy {
+				t.Errorf("the losing program's WARN gives no remedy: %v", e.ContextMap())
 			}
-			counts[loses], counts[covered] = 8, 1007
-			got := w.losses()
-			if !on {
-				if len(got) != 0 {
-					t.Fatalf("with the switch off: %v, want nothing charged", got)
-				}
-			} else if len(got) != 1 || got[0].Kind != models.CaptureLossKernelSkip || got[0].Count != 8 || got[0].What != "k_unnamed_program" {
-				t.Fatalf("under the switch: %v, want one kernel_skipped of 8 (counted from the programs' load) naming k_unnamed_program", got)
+		case prog == "syscall_probe_entry_socket" && strings.Contains(e.Message, "keploy captures nothing less for it: k_sock_create") && strings.Contains(e.Message, "; not covered: "):
+			backed++
+		default:
+			t.Errorf("unexpected log: %s %v", e.Message, e.ContextMap())
+		}
+	}
+	if lost != 1 || backed != 1 {
+		t.Fatalf("logged the losing program's first skip %d time(s) and the covered one's %d, want once each", lost, backed)
+	}
+	// The session's end says what each skipped in it.
+	w.close()
+	var summary int
+	for _, e := range logs.All() {
+		if strings.HasPrefix(e.Message, "in this session") {
+			summary++
+			if n := e.ContextMap()["skipped_runs"]; n != uint64(9) && n != uint64(1008) {
+				t.Errorf("the session's summary says %v skipped runs: %v", n, e.ContextMap())
 			}
-			// The first skip of each is logged, once.
-			counts[loses], counts[covered] = 9, 1008
-			w.losses()
-			var lost, backed int
-			for _, e := range logs.All() {
-				prog := e.ContextMap()["program"]
-				switch {
-				case prog == "k_unnamed_program" && strings.Contains(e.Message, "may have been a call"):
-					lost++
-					if e.ContextMap()["next_step"] != models.KernelSkipRemedy {
-						t.Errorf("the losing program's WARN gives no remedy: %v", e.ContextMap())
-					}
-				case prog == "syscall_probe_entry_socket" && strings.Contains(e.Message, "keploy captures nothing less for it: k_sock_create") && strings.Contains(e.Message, "; not covered: "):
-					backed++
-				default:
-					t.Errorf("unexpected log: %s %v", e.Message, e.ContextMap())
-				}
-			}
-			if lost != 1 || backed != 1 {
-				t.Fatalf("logged the losing program's first skip %d time(s) and the covered one's %d, want once each", lost, backed)
-			}
-			// The session's end says what each skipped in it.
-			w.close()
-			var summary int
-			for _, e := range logs.All() {
-				if strings.HasPrefix(e.Message, "in this session") {
-					summary++
-					if n := e.ContextMap()["skipped_runs"]; n != uint64(9) && n != uint64(1008) {
-						t.Errorf("the session's summary says %v skipped runs: %v", n, e.ContextMap())
-					}
-				}
-			}
-			if summary != 2 {
-				t.Fatalf("the session's end logged %d summaries, want one per program that skipped", summary)
-			}
-			// What was skipped before the end stays charged; nothing later is.
-			counts[loses] = 50
-			got = w.losses()
-			if on && (len(got) != 1 || got[0].Count != 9) {
-				t.Fatalf("after the end: %v, want the 9 skipped before it", got)
-			}
-		})
+		}
+	}
+	if summary != 2 {
+		t.Fatalf("the session's end logged %d summaries, want one per program that skipped", summary)
+	}
+	// What was skipped before the end stays charged; nothing later is.
+	counts[loses] = 50
+	got = w.losses()
+	if true && (len(got) != 1 || got[0].Count != 9) {
+		t.Fatalf("after the end: %v, want the 9 skipped before it", got)
 	}
 }
 
@@ -238,8 +227,6 @@ func TestAProgramTheCoverageMapDoesNotNameLosesCalls(t *testing.T) {
 // The processes k_sock_create could not classify are charged from the
 // watch's start, under the switch.
 func TestAProcessTheBackstopCouldNotClassifyIsCharged(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	w := newSkipWatch(zap.NewNop(), nil)
 	w.failBase, w.failLast = 2, pidMapInsertFailure{Failures: 5, LastTGID: 77}
 	got := w.losses()
@@ -326,8 +313,6 @@ func TestTheSweepLoopSweepsAgainAfterZombiesOrAFailure(t *testing.T) {
 // The hooks' capture losses carry what their skip watch charges, and their
 // error what it could not read: deleting either wiring fails this.
 func TestTheHooksChargeTheirSkipWatchs(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	counts := fakeMisses(t)
 	unix := new(ebpf.Program)
 	h := &Hooks{logger: zap.NewNop(), skips: newSkipWatch(zap.NewNop(), nil)}
@@ -380,8 +365,6 @@ func TestTheSweepsRefusalIsLoggedOnce(t *testing.T) {
 // in about one session in six), charge nothing; the skips of every losing
 // program are a kernel_skipped loss, evidence only: neither is a verdict.
 func TestOnlyALosingProgramsSkipsAreALoss(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	for name, s := range programSkips {
 		if s.class == skipGuardFree {
 			continue
@@ -428,11 +411,9 @@ func TestAnUnreadableSkipCountIsNoVerdict(t *testing.T) {
 		{"a losing program's skips, the switch on", "k_unnamed_program", false, true, false},
 		{"a covered program's skips, the switch on", "syscall_probe_entry_socket", false, true, false},
 		{"socket_classify_failures, the switch on", "syscall_probe_entry_socket", true, true, true},
-		{"socket_classify_failures, the switch off", "syscall_probe_entry_socket", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			provenswitch.Pin(tc.on)
-			t.Cleanup(provenswitch.Unpin)
+			_ = tc.on
 			counted(t, true)
 			was := programMisses
 			programMisses = func(*ebpf.Program) (uint64, error) { return 0, errors.New("bad file descriptor") }
@@ -462,8 +443,6 @@ func TestAnUnreadableSkipCountIsNoVerdict(t *testing.T) {
 // watch: no program is read, nothing is charged, nothing is unknown, and one
 // INFO line says so (for example, production hosts on kernel 5.10).
 func TestAKernelThatCountsNoSkipsJudgesTheRunNormally(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	counted(t, false)
 	was := programMisses
 	programMisses = func(*ebpf.Program) (uint64, error) {
@@ -501,8 +480,6 @@ func TestAKernelThatCountsNoSkipsJudgesTheRunNormally(t *testing.T) {
 // evidence. Taking the failure for "not counted" would read nothing for the
 // session.
 func TestAFailedAskOfTheKernelLeavesTheSkipsRead(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	counts := fakeMisses(t)
 	recursionMissesCounted = func(*ebpf.Program) (bool, error) { return false, unix.EPERM }
 	core, logs := observer.New(zapcore.InfoLevel)
@@ -522,8 +499,6 @@ func TestAFailedAskOfTheKernelLeavesTheSkipsRead(t *testing.T) {
 // unixconn report) charges nothing, under the switch or not, and is said at
 // INFO in the session's summary only.
 func TestAnUnsupportedProgramsSkipsAreSaidAtInfoOnly(t *testing.T) {
-	provenswitch.Pin(true)
-	t.Cleanup(provenswitch.Unpin)
 	counts := fakeMisses(t)
 	p := new(ebpf.Program)
 	core, logs := observer.New(zapcore.InfoLevel)

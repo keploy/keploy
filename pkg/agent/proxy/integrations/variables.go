@@ -7,7 +7,7 @@ import (
 )
 
 // VariableFollower reports whether the parser of one kind of mock follows,
-// under exact serving (the proven switch), every variable a mock of that kind
+// under exact serving (exact serving), every variable a mock of that kind
 // declares (models.MockVariables): takes the live value where the variable is
 // bound, and answers each of its answer places with the value it has in the
 // replay. why says what it does not follow, for a mock it does not. A mock

@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -52,7 +51,6 @@ func TestARetryCycleDeliversARecordedNotificationAgainAndTheStreamingTailDoesNot
 		filters func(t *testing.T) passFilters
 	}{
 		{"switch off: test windows", func(t *testing.T) passFilters {
-			t.Setenv(provenswitch.Env, "")
 			mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 			t.Cleanup(mm.Close)
 			mm.ResetForReplaySession()
@@ -136,7 +134,6 @@ func TestTheStreamingTailAloneDoesNotDeliverARecordedNotificationTwice(t *testin
 	base := time.Date(2026, 9, 30, 9, 0, 0, 0, time.UTC)
 	ctx := context.Background()
 	t.Run("switch off: test windows", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 		defer mm.Close()
 		mm.ResetForReplaySession()

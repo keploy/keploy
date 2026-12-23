@@ -11,7 +11,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -460,42 +459,35 @@ func TestATestsViewIsStampedWithTheTrackersOpenTest(t *testing.T) {
 // (WithdrawTestErrorCapture) carries 0. With the switch off it gives the
 // store no tracker, and every view carries 0.
 func TestTheProxyStampsATestsViewWithItsTrackersOpenTest(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{false: "", true: "1"}[on])
-			own := exactMock("own", 0, models.LifetimePerTest)
-			p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 4), learnTracker: learn.NewTracker()}
-			mm := stagedManager(t, []*models.Mock{own}, nil)
-			p.setMockManager(mm)
-			p.BeginTestErrorCapture()
-			mm.ServeExactTest("T1", []*models.Mock{own})
-			want := uint64(0)
-			if on {
-				want = p.learnTracker.Epoch()
-				if want == 0 {
-					t.Fatal("the capture window began no tracker test")
-				}
-			}
-			if got := stampOf(mm); got != want {
-				t.Fatalf("the test's view carries %d; want %d", got, want)
-			}
-			p.EndTestErrorCapture()
-			mm.ServeExactTest("T1", []*models.Mock{own})
-			if got := stampOf(mm); got != 0 {
-				t.Fatalf("the test's view installed again after its window closed carries %d", got)
-			}
-			p.ContinueTestErrorCapture()
-			p.WithdrawTestErrorCapture()
-			mm.ServeExactTest("T2", []*models.Mock{own})
-			if got := stampOf(mm); got != 0 {
-				t.Fatalf("a view installed after its window was taken back carries %d", got)
-			}
-			p.learnTracker.NewSet()
-			mm.ServeExactTest("T3", []*models.Mock{own})
-			if got := stampOf(mm); got != 0 {
-				t.Fatalf("a view installed after a new set, before its first test began, carries %d", got)
-			}
-		})
+	own := exactMock("own", 0, models.LifetimePerTest)
+	p := &Proxy{logger: zap.NewNop(), errChannel: make(chan error, 4), learnTracker: learn.NewTracker()}
+	mm := stagedManager(t, []*models.Mock{own}, nil)
+	p.setMockManager(mm)
+	p.BeginTestErrorCapture()
+	mm.ServeExactTest("T1", []*models.Mock{own})
+	want := uint64(0)
+	want = p.learnTracker.Epoch()
+	if want == 0 {
+		t.Fatal("the capture window began no tracker test")
+	}
+	if got := stampOf(mm); got != want {
+		t.Fatalf("the test's view carries %d; want %d", got, want)
+	}
+	p.EndTestErrorCapture()
+	mm.ServeExactTest("T1", []*models.Mock{own})
+	if got := stampOf(mm); got != 0 {
+		t.Fatalf("the test's view installed again after its window closed carries %d", got)
+	}
+	p.ContinueTestErrorCapture()
+	p.WithdrawTestErrorCapture()
+	mm.ServeExactTest("T2", []*models.Mock{own})
+	if got := stampOf(mm); got != 0 {
+		t.Fatalf("a view installed after its window was taken back carries %d", got)
+	}
+	p.learnTracker.NewSet()
+	mm.ServeExactTest("T3", []*models.Mock{own})
+	if got := stampOf(mm); got != 0 {
+		t.Fatalf("a view installed after a new set, before its first test began, carries %d", got)
 	}
 }
 

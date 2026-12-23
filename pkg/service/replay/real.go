@@ -7,11 +7,10 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // RealRunHook is an optional TestHooks extension: it is told, under the
-// proven switch with a mock.real list, what each test set's run saw of
+// exact serving with a mock.real list, what each test set's run saw of
 // mock.real beyond its test cases (the destinations it reached, and what
 // keploy could not capture outside them), and the destinations the
 // recordings of its test cases that ran list, for a verdict of its own
@@ -34,7 +33,7 @@ type realTestAgent interface {
 // change. A read that fails leaves the test
 // without a verdict, as a failed read of its misses does.
 func (r *Replayer) readRealTest(ctx context.Context, read *testMisses) {
-	if !provenswitch.On() || len(r.mockReal()) == 0 || r.noAgent {
+	if len(r.mockReal()) == 0 || r.noAgent {
 		return
 	}
 	a, ok := r.instrumentation.(realTestAgent)
@@ -112,9 +111,9 @@ func realSetFailure(run *models.RealRun, listed, used []string) string {
 }
 
 // mockReal is keploy.yml mock.real as the replayer reads it: only under the
-// proven switch, and none without a config.
+// exact serving, and none without a config.
 func (r *Replayer) mockReal() []string {
-	if !provenswitch.On() || r.config == nil {
+	if r.config == nil {
 		return nil
 	}
 	return r.config.Mock.Real

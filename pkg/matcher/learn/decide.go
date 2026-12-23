@@ -13,7 +13,7 @@ import (
 // recording and the same call in record's full round is exactly one
 // WordOutcome, a Clock, a Value (bound to the earliest place that shows it,
 // or fresh at its first call) or Refused, each with one line a person or a
-// tool reads. It is called only under the proven switch. Until an order is
+// tool reads. It is called . Until an order is
 // registered (decideBy) it refuses every changed word as one keploy cannot
 // check yet: it fails closed.
 
@@ -119,7 +119,7 @@ const (
 // and check a time in a claim of a JWT by its form (ClaimByForm:
 // learn.HoldsClaimByForm at a models.ClockOffset.Claim place). An adapter
 // that does not set ClaimByForm gets such a time refused, as before.
-type Caps struct{ BindAtWord, AnswerAtWord, FViewStated, ClaimByForm bool }
+type Caps struct{ BindAtWord, AnswerAtWord, FViewStated, ClaimByForm, EchoClock bool }
 
 // Scope is where mappings.yaml names a mock, as models.Mapping.MockPlaces
 // writes it: "test <name>" for a test's own list, "startup:", "worker:", or

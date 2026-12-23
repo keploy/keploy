@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,10 @@ func cursorMock(name string, ts time.Time) *models.Mock {
 	m.TestModeInfo.Consume = models.ConsumeCursorSaturate
 	m.Spec.ReqTimestampMock = ts
 	return m
+}
+
+func apiGet(path string) *req {
+	return &req{method: "GET", url: &url.URL{Scheme: "http", Host: "api", Path: path}, header: http.Header{"Host": {"api"}}}
 }
 
 // TestMatch_StatefulCursorSaturate is the core of the stateful-dependency fix:
@@ -45,7 +50,7 @@ func TestMatch_StatefulCursorSaturate(t *testing.T) {
 	// Three recordings, read five times: advance 1,2,3 then saturate on 3.
 	want := []string{"resp-1", "resp-2", "resp-3", "resp-3", "resp-3"}
 	for i, w := range want {
-		ok, stub, _, err := h.match(ctx, putGet("/counter"), db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.match(ctx, apiGet("/counter"), db, nil, nil, nil, true)
 		if err != nil || !ok || stub == nil {
 			t.Fatalf("call %d: ok=%v stub=%v err=%v", i+1, ok, stub, err)
 		}
@@ -78,7 +83,7 @@ func TestMatch_StatefulCursorTiedTimesServeInRecordedNumberOrder(t *testing.T) {
 	want = append(append(want, mocks...), mocks[n-1], mocks[n-1])
 	var got []string
 	for i := range want {
-		ok, stub, _, err := h.match(ctx, putGet("/counter"), db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.match(ctx, apiGet("/counter"), db, nil, nil, nil, true)
 		if err != nil || !ok || stub == nil {
 			t.Fatalf("read %d: ok=%v stub=%v err=%v", i+1, ok, stub, err)
 		}
@@ -110,7 +115,7 @@ func TestMatch_StatefulCursorDisabledIsLegacy(t *testing.T) {
 	var first string
 	for i := 0; i < 4; i++ {
 		// statefulMocks = false (last arg): cursor is bypassed.
-		ok, stub, _, err := h.match(ctx, putGet("/counter"), db, nil, nil, nil, true, false, false, false, true)
+		ok, stub, _, err := h.match(ctx, apiGet("/counter"), db, nil, nil, nil, false)
 		if err != nil || !ok || stub == nil {
 			t.Fatalf("call %d: ok=%v stub=%v err=%v", i+1, ok, stub, err)
 		}
@@ -138,7 +143,7 @@ func TestMatch_StatefulCursorSingleRecordingSaturates(t *testing.T) {
 	}
 
 	for i := 0; i < 5; i++ {
-		ok, stub, _, err := h.match(ctx, putGet("/counter"), db, nil, nil, nil, true, false, false, true, true)
+		ok, stub, _, err := h.match(ctx, apiGet("/counter"), db, nil, nil, nil, true)
 		if err != nil || !ok || stub == nil {
 			t.Fatalf("read %d: a single recording must keep being served (no miss): ok=%v stub=%v err=%v", i+1, ok, stub, err)
 		}
@@ -173,13 +178,13 @@ func TestMatch_StatefulCursorKeyIsTheRequest(t *testing.T) {
 		updateUnFilteredReturn: true,
 	}
 	withAuth := func() *req {
-		r := putGet("/counter")
-		r.header = http.Header{"Authorization": []string{"Bearer t"}}
+		r := apiGet("/counter")
+		r.header.Set("Authorization", "Bearer t")
 		return r
 	}
 	var got []string
-	for _, in := range []*req{putGet("/counter"), putGet("/counter"), withAuth(), withAuth()} {
-		ok, stub, _, err := h.match(ctx, in, db, nil, nil, nil, true, false, false, true, true)
+	for _, in := range []*req{apiGet("/counter"), apiGet("/counter"), withAuth(), withAuth()} {
+		ok, stub, _, err := h.match(ctx, in, db, nil, nil, nil, true)
 		if err != nil || !ok || stub == nil {
 			t.Fatalf("ok=%v stub=%v err=%v", ok, stub, err)
 		}

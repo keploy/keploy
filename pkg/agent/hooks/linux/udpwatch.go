@@ -19,11 +19,10 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/captureloss"
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
-// The proven switch's watch on the application's non-DNS UDP (keploy/ebpf
+// Exact serving's watch on the application's non-DNS UDP (keploy/ebpf
 // k_udp.h, design v14 §3.2 (c)). keploy leaves such UDP where the
 // application sends it, so a datagram that answers it was answered live,
 // neither recorded nor mocked: counted as a udp_reply capture loss. An answer
@@ -36,7 +35,7 @@ import (
 // answered again after a read is counted again. A datagram to UDP port 443
 // (QUIC) is refused in the kernel, so the client falls back to TCP; a
 // connect() to it never is (glibc's address sort probes addresses with one).
-// Only under KEPLOY_PROVEN: the agent then sets FlagProvenUDP and attaches the
+// Only: the agent then sets FlagProvenUDP and attaches the
 // bind, ingress, egress and release programs, which today's users never run.
 
 // udpDest mirrors struct dest_info_t.
@@ -105,14 +104,10 @@ type udpWatch struct {
 	drain *reportDrain
 }
 
-// startProvenUDP starts the UDP watch under the proven switch only, and
-// returns the agent-info flags that turn the kernel's side on: the programs
-// first, then the flag, so the kernel never registers what no reader drains.
-// With the switch off nothing is attached and no flag is returned.
+// StartProvenUDP starts the UDP watch only, and returns the agent-info flags
+// that turn the kernel's side on: the programs first, then the flag, so the
+// kernel never registers what no reader drains.
 func (h *Hooks) startProvenUDP(cg string) (uint32, error) {
-	if !provenswitch.On() {
-		return 0, nil
-	}
 	w, err := startUDPWatch(&h.objects, cg)
 	if err != nil {
 		return 0, err

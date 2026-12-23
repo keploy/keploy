@@ -555,6 +555,7 @@ var (
 	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
 	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
 	_ integrations.Pass1AbsentTolerator    = (*scopedMockDb)(nil)
+	_ integrations.OwnRepeatAnswerer       = (*scopedMockDb)(nil)
 )
 
 // AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
@@ -612,19 +613,18 @@ func (s *scopedMockDb) IsExplicitWorkerOrStartup(name string) bool {
 	return integrations.IsExplicitWorkerOrStartupFor(s.MockMemDb, name)
 }
 
-// passThrough reports whether this view passes every read and consume
-// straight to the store it wraps: while the store serves each test exactly
-// its own mocks (exact serving, the proven switch), it alone decides what
-// every read shows and whether a consume may answer. A view made before
-// exact serving began, which serves its connection for the connection's
-// life, then narrows nothing by its worker's or start's scope, holds no
-// consumed recording of its own, keys no cursor or kept recording by its
-// scope, and hands each consume's answer, a refusal included, to the
-// parser, as the bare manager scopedFor hands a connection opened under
-// exact serving does. That holds while an agent serves one test process and
-// one open test at a time, as it does under the switch (scope_proven); once
-// workers run tests in parallel under it, the scoped cursors and kept
-// recordings this bypasses are needed again.
+// PassThrough reports whether this view passes every read and consume straight
+// to the store it wraps: while the store serves each test exactly its own
+// mocks (exact serving, exact serving), it alone decides what every read shows
+// and whether a consume may answer. A view made before exact serving began,
+// which serves its connection for the connection's life, then narrows nothing
+// by its worker's or start's scope, holds no consumed recording of its own,
+// keys no cursor or kept recording by its scope, and hands each consume's
+// answer, a refusal included, to the parser, as the bare manager scopedFor
+// hands a connection opened under exact serving does. That holds while an
+// agent serves one test process and one open test at a time, as it does
+// (scope_proven); once workers run tests in parallel under it, the scoped
+// cursors and kept recordings this bypasses are needed again.
 func (s *scopedMockDb) passThrough() bool { return s.ExactServing() }
 
 // ConsumedTestMocks forwards the store's answered test mocks
@@ -643,6 +643,11 @@ func (s *scopedMockDb) ConsumedTestMocks() []*models.Mock {
 // none.
 func (s *scopedMockDb) AnswerRepeatRead(matched []*models.Mock) (integrations.RepeatReadAnswer, bool) {
 	return integrations.AnswerRepeatRead(s.MockMemDb, matched)
+}
+
+// AnswerOwnRepeat forwards integrations.OwnRepeatAnswerer through scopedMockDb.
+func (s *scopedMockDb) AnswerOwnRepeat(matched []*models.Mock) (*models.Mock, bool) {
+	return integrations.AnswerOwnRepeat(s.MockMemDb, matched)
 }
 
 // CallViewMoved forwards the held store's answer (integrations.CallViewTeller)
@@ -1276,7 +1281,7 @@ func (s *scopedMockDb) StatementCatalog(kind models.Kind) []*models.Mock {
 	return nil
 }
 
-// Variables forwards the replay's variable table. Under the proven switch one
+// Variables forwards the replay's variable table. one
 // test is open at a time in an agent, so every view shares the one table.
 func (s *scopedMockDb) Variables() *variables.Table {
 	if v, ok := s.MockMemDb.(integrations.VariableStore); ok {
@@ -1823,7 +1828,7 @@ func (p *Proxy) scopedFor(kpid uint32, mgr integrations.MockMemDb) integrations.
 	if mgr == nil {
 		return mgr
 	}
-	// Under exact serving (the proven switch) the manager itself decides what
+	// Under exact serving (exact serving) the manager itself decides what
 	// every read shows (exact.go): no per-worker or per-start view narrows or
 	// widens it.
 	if mm, ok := mgr.(*MockManager); ok && mm.exactView() != nil {

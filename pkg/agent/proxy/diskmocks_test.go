@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -858,47 +857,37 @@ func TestDiskMocks_HTTP1SpilledResponseServedThroughParser(t *testing.T) {
 	body := `{"items":"` + strings.Repeat("x", 16<<10) + `"}`
 	req := "GET /orders HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\n\r\n"
 
-	for _, proven := range []string{"", "1"} {
-		name := "default"
-		if proven == "1" {
-			name = "proven"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	src := r3Mock("http1-spilled", ts, "GET", "/orders", "", body)
+	src.TestModeInfo.Lifetime = models.LifetimeSession
+	src.TestModeInfo.LifetimeDerived = true
 
-			src := r3Mock("http1-spilled", ts, "GET", "/orders", "", body)
-			src.TestModeInfo.Lifetime = models.LifetimeSession
-			src.TestModeInfo.LifetimeDerived = true
+	d := newStoreWith(t, 0, src)
+	defer func() { _ = d.Close() }()
+	if got := d.SpilledResponses(); got != 1 {
+		t.Fatalf("SpilledResponses = %d, want 1", got)
+	}
 
-			d := newStoreWith(t, 0, src)
-			defer func() { _ = d.Close() }()
-			if got := d.SpilledResponses(); got != 1 {
-				t.Fatalf("SpilledResponses = %d, want 1", got)
-			}
+	all, err := d.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if len(all) != 1 || !all[0].HasSpilledResponse() || all[0].Spec.HTTPResp != nil {
+		t.Fatalf("expected 1 spilled HTTP/1 mock after LoadAll, got len=%d spilled=%v resp=%v", len(all), len(all) > 0 && all[0].HasSpilledResponse(), len(all) > 0 && all[0].Spec.HTTPResp != nil)
+	}
 
-			all, err := d.LoadAll()
-			if err != nil {
-				t.Fatalf("LoadAll: %v", err)
-			}
-			if len(all) != 1 || !all[0].HasSpilledResponse() || all[0].Spec.HTTPResp != nil {
-				t.Fatalf("expected 1 spilled HTTP/1 mock after LoadAll, got len=%d spilled=%v resp=%v", len(all), len(all) > 0 && all[0].HasSpilledResponse(), len(all) > 0 && all[0].Spec.HTTPResp != nil)
-			}
+	p := startedDrainProxy(t, 10)
+	p.learnTracker = learn.NewTracker()
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(nil, all, models.BaseTime, ts.Add(time.Hour))
 
-			p := startedDrainProxy(t, 10)
-			p.learnTracker = learn.NewTracker()
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			defer mm.Close()
-			mm.SetMocksWithWindow(nil, all, models.BaseTime, ts.Add(time.Hour))
-
-			code, gotBody := r3Send(t, p, mm, models.OutgoingOptions{}, req)
-			if code != http.StatusOK || gotBody != body {
-				t.Fatalf("parser served code=%d len=%d, want 200 len=%d", code, len(gotBody), len(body))
-			}
-			// Pooled mock remains spilled in place (parser hydrates a shallow copy).
-			if !all[0].HasSpilledResponse() || all[0].Spec.HTTPResp != nil {
-				t.Fatalf("pooled HTTP/1 mock was hydrated in place instead of on a copy")
-			}
-		})
+	code, gotBody := r3Send(t, p, mm, models.OutgoingOptions{}, req)
+	if code != http.StatusOK || gotBody != body {
+		t.Fatalf("parser served code=%d len=%d, want 200 len=%d", code, len(gotBody), len(body))
+	}
+	// Pooled mock remains spilled in place (parser hydrates a shallow copy).
+	if !all[0].HasSpilledResponse() || all[0].Spec.HTTPResp != nil {
+		t.Fatalf("pooled HTTP/1 mock was hydrated in place instead of on a copy")
 	}
 }
 
@@ -974,54 +963,44 @@ func TestDiskMocks_UnfilteredReadThroughNotSpilled(t *testing.T) {
 	}
 	httpRT.Name = models.ReadThroughMockName(httpKey)
 
-	for _, proven := range []string{"", "1"} {
-		name := "default"
-		if proven == "1" {
-			name = "proven"
+	d := newStoreWith(t, 0, mongoRT.DeepCopy(), httpRT.DeepCopy())
+	defer func() { _ = d.Close() }()
+
+	if got := d.SpilledResponses(); got != 0 {
+		t.Fatalf("SpilledResponses = %d, want 0 for read-through mocks", got)
+	}
+
+	all, err := d.LoadAll()
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("LoadAll len = %d, want 2", len(all))
+	}
+	for _, m := range all {
+		if m.HasSpilledResponse() {
+			t.Fatalf("read-through mock %q unexpectedly spilled", m.Name)
 		}
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+		if !m.IsReadThrough() {
+			t.Fatalf("mock %q lost IsReadThrough() after DiskMocks round-trip", m.Name)
+		}
+	}
 
-			d := newStoreWith(t, 0, mongoRT.DeepCopy(), httpRT.DeepCopy())
-			defer func() { _ = d.Close() }()
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(nil, all, models.BaseTime, ts.Add(time.Hour))
 
-			if got := d.SpilledResponses(); got != 0 {
-				t.Fatalf("SpilledResponses = %d, want 0 for read-through mocks", got)
-			}
+	mongoProbe := mongoRT.DeepCopy()
+	mongoProbe.Spec.MongoResponses = nil
+	gotMongo, matchedMongo := mm.MatchReadThrough(mongoProbe)
+	if !matchedMongo || gotMongo == nil || gotMongo.Name != mongoRT.Name {
+		t.Fatalf("MatchReadThrough(mongoRT) = (%v, %v), want %q", gotMongo, matchedMongo, mongoRT.Name)
+	}
 
-			all, err := d.LoadAll()
-			if err != nil {
-				t.Fatalf("LoadAll: %v", err)
-			}
-			if len(all) != 2 {
-				t.Fatalf("LoadAll len = %d, want 2", len(all))
-			}
-			for _, m := range all {
-				if m.HasSpilledResponse() {
-					t.Fatalf("read-through mock %q unexpectedly spilled", m.Name)
-				}
-				if !m.IsReadThrough() {
-					t.Fatalf("mock %q lost IsReadThrough() after DiskMocks round-trip", m.Name)
-				}
-			}
-
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			defer mm.Close()
-			mm.SetMocksWithWindow(nil, all, models.BaseTime, ts.Add(time.Hour))
-
-			mongoProbe := mongoRT.DeepCopy()
-			mongoProbe.Spec.MongoResponses = nil
-			gotMongo, matchedMongo := mm.MatchReadThrough(mongoProbe)
-			if !matchedMongo || gotMongo == nil || gotMongo.Name != mongoRT.Name {
-				t.Fatalf("MatchReadThrough(mongoRT) = (%v, %v), want %q", gotMongo, matchedMongo, mongoRT.Name)
-			}
-
-			httpProbe := httpRT.DeepCopy()
-			httpProbe.Spec.HTTPResp = nil
-			gotHTTP, matchedHTTP := mm.MatchReadThrough(httpProbe)
-			if !matchedHTTP || gotHTTP == nil || gotHTTP.Name != httpRT.Name {
-				t.Fatalf("MatchReadThrough(httpRT) = (%v, %v), want %q", gotHTTP, matchedHTTP, httpRT.Name)
-			}
-		})
+	httpProbe := httpRT.DeepCopy()
+	httpProbe.Spec.HTTPResp = nil
+	gotHTTP, matchedHTTP := mm.MatchReadThrough(httpProbe)
+	if !matchedHTTP || gotHTTP == nil || gotHTTP.Name != httpRT.Name {
+		t.Fatalf("MatchReadThrough(httpRT) = (%v, %v), want %q", gotHTTP, matchedHTTP, httpRT.Name)
 	}
 }

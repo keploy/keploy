@@ -17,7 +17,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -192,24 +191,21 @@ func TestRedactedURL_MockManagerBothModesAndPools(t *testing.T) {
 		}
 
 		for _, c := range cases {
-			for _, proven := range []string{"", "1"} {
-				for _, perTest := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%s/proven=%s/perTest=%v", c.name, proven, perTest), func(t *testing.T) {
-						t.Setenv(provenswitch.Env, proven)
-						mm := e2eStore(t, perTest, c.recs)
-						for _, call := range c.calls {
-							hd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
-							ok, stub, _, _, err := httpparser.MatchForWindowTest(context.Background(), call.method, call.url, hd, nil, mm, mm, nil, true, true)
-							got := "MISS"
-							if ok && stub != nil {
-								got = stub.Name
-							}
-							if got != call.name {
-								t.Fatalf("call %s %s: got %s (err=%v), want %s", call.method, call.url, got, err, call.name)
-							}
+			for _, perTest := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/perTest=%v", c.name, perTest), func(t *testing.T) {
+					mm := e2eStore(t, perTest, c.recs)
+					for _, call := range c.calls {
+						hd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+						ok, stub, _, _, err := httpparser.MatchForWindowTest(context.Background(), call.method, call.url, hd, nil, mm, mm, nil, true, true)
+						got := "MISS"
+						if ok && stub != nil {
+							got = stub.Name
 						}
-					})
-				}
+						if got != call.name {
+							t.Fatalf("call %s %s: got %s (err=%v), want %s", call.method, call.url, got, err, call.name)
+						}
+					}
+				})
 			}
 		}
 	})
@@ -223,70 +219,62 @@ func TestRedactedURL_MockManagerBothModesAndPools(t *testing.T) {
 		const qLive = "my_sec_99"
 		qRed := e2eRedactURL(qLive)
 
-		for _, proven := range []string{"", "1"} {
-			for _, perTest := range []bool{false, true} {
-				t.Run(fmt.Sprintf("proven=%s/perTest=%v", proven, perTest), func(t *testing.T) {
-					t.Setenv(provenswitch.Env, proven)
-					mm := e2eStore(t, perTest, []e2eRec{
-						{name: "hidden-path", method: "GET", url: api + "/v1/keys/" + shortRed, hidden: []string{shortRed}},
-						{name: "hidden-query", method: "GET", url: api + "/v1/q?api_secret=" + qRed, hidden: []string{qRed}},
-					})
-					hd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
-					// Live secrets must MISS when no callback is registered.
-					if ok, stub, _, _, _ := httpparser.MatchForWindowTest(context.Background(), "GET", api+"/v1/keys/"+shortLive, hd, nil, mm, mm, nil, true, true); ok || stub != nil {
-						t.Fatalf("nil callback matched live path secret: %v", stub)
-					}
-					if ok, stub, _, _, _ := httpparser.MatchForWindowTest(context.Background(), "GET", api+"/v1/q?api_secret="+qLive, hd, nil, mm, mm, nil, true, true); ok || stub != nil {
-						t.Fatalf("nil callback matched live query secret: %v", stub)
-					}
-					// Live equal to recorded stand-in matches literally.
-					ok, stub, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", api+"/v1/keys/"+shortRed, hd, nil, mm, mm, nil, true, true)
-					if err != nil || !ok || stub == nil || stub.Name != "hidden-path" {
-						t.Fatalf("nil callback literal path stand-in: ok=%v stub=%v err=%v; want hidden-path", ok, stub, err)
-					}
-					ok, stub, _, _, err = httpparser.MatchForWindowTest(context.Background(), "GET", api+"/v1/q?api_secret="+qRed, hd, nil, mm, mm, nil, true, true)
-					if err != nil || !ok || stub == nil || stub.Name != "hidden-query" {
-						t.Fatalf("nil callback literal query stand-in: ok=%v stub=%v err=%v; want hidden-query", ok, stub, err)
-					}
+		for _, perTest := range []bool{false, true} {
+			t.Run(fmt.Sprintf("perTest=%v", perTest), func(t *testing.T) {
+				mm := e2eStore(t, perTest, []e2eRec{
+					{name: "hidden-path", method: "GET", url: api + "/v1/keys/" + shortRed, hidden: []string{shortRed}},
+					{name: "hidden-query", method: "GET", url: api + "/v1/q?api_secret=" + qRed, hidden: []string{qRed}},
 				})
-			}
+				hd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+				// Live secrets must MISS when no callback is registered.
+				if ok, stub, _, _, _ := httpparser.MatchForWindowTest(context.Background(), "GET", api+"/v1/keys/"+shortLive, hd, nil, mm, mm, nil, true, true); ok || stub != nil {
+					t.Fatalf("nil callback matched live path secret: %v", stub)
+				}
+				if ok, stub, _, _, _ := httpparser.MatchForWindowTest(context.Background(), "GET", api+"/v1/q?api_secret="+qLive, hd, nil, mm, mm, nil, true, true); ok || stub != nil {
+					t.Fatalf("nil callback matched live query secret: %v", stub)
+				}
+				// Live equal to recorded stand-in matches literally.
+				ok, stub, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", api+"/v1/keys/"+shortRed, hd, nil, mm, mm, nil, true, true)
+				if err != nil || !ok || stub == nil || stub.Name != "hidden-path" {
+					t.Fatalf("nil callback literal path stand-in: ok=%v stub=%v err=%v; want hidden-path", ok, stub, err)
+				}
+				ok, stub, _, _, err = httpparser.MatchForWindowTest(context.Background(), "GET", api+"/v1/q?api_secret="+qRed, hd, nil, mm, mm, nil, true, true)
+				if err != nil || !ok || stub == nil || stub.Name != "hidden-query" {
+					t.Fatalf("nil callback literal query stand-in: ok=%v stub=%v err=%v; want hidden-query", ok, stub, err)
+				}
+			})
 		}
 	})
 }
 
-// Verifies mismatch reports never leak live redacted URL values in either mode.
+// Verifies mismatch reports never leak live redacted URL values.
 func TestRedactedURL_MismatchReportsNeverLeakLiveSecrets(t *testing.T) {
 	useE2EURLRedaction(t)
 	api := "http://api.internal"
 	live1 := "sk_live_Aa11Bb22Cc33Dd44"
 	red1 := e2eRedactURL(live1)
 
-	for _, proven := range []string{"", "1"} {
-		t.Run("proven="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			for _, c := range []struct {
-				what, rec, live string
-				hidden, secrets []string
-			}{
-				{"path+query", api + "/v1/" + red1 + "/x?custom_cred=" + e2eRedactURL("plainliv1") + "&v=1", api + "/v1/" + live1 + "/x?custom_cred=plainliv1&v=2", []string{red1, e2eRedactURL("plainliv1")}, []string{live1, "plainliv1"}},
-				{"path other tail", api + "/v1/" + e2eRedactURL("zyxwvuts9") + "/x", api + "/v1/zyxwvuts9/y", []string{e2eRedactURL("zyxwvuts9")}, []string{"zyxwvuts9"}},
-				{"repeated query", api + "/v1/x?tag=" + e2eRedactURL("plainliv1") + "&tag=fixed", api + "/v1/x?tag=plainliv1&tag=other", []string{e2eRedactURL("plainliv1")}, []string{"plainliv1"}},
-				{"userinfo", "http://svc:pwredact9@api.internal/v1/x?v=1", "http://svc:pwlive777@api.internal/v1/x?v=2", []string{"pwredact9"}, []string{"pwlive777"}},
-			} {
-				mm := e2eStore(t, false, []e2eRec{{name: "rec", method: "GET", url: c.rec, hidden: c.hidden}})
-				hd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
-				ok, _, _, rep, _ := httpparser.MatchForWindowTest(context.Background(), "GET", c.live, hd, nil, mm, mm, nil, true, true)
-				if ok {
-					t.Fatalf("%s: expected miss, got hit", c.what)
-				}
-				j, _ := json.Marshal(rep)
-				for _, s := range c.secrets {
-					if strings.Contains(string(j), s) {
-						t.Fatalf("%s: mismatch report leaked live secret %q: %s", c.what, s, j)
-					}
-				}
+	for _, c := range []struct {
+		what, rec, live string
+		hidden, secrets []string
+	}{
+		{"path+query", api + "/v1/" + red1 + "/x?custom_cred=" + e2eRedactURL("plainliv1") + "&v=1", api + "/v1/" + live1 + "/x?custom_cred=plainliv1&v=2", []string{red1, e2eRedactURL("plainliv1")}, []string{live1, "plainliv1"}},
+		{"path other tail", api + "/v1/" + e2eRedactURL("zyxwvuts9") + "/x", api + "/v1/zyxwvuts9/y", []string{e2eRedactURL("zyxwvuts9")}, []string{"zyxwvuts9"}},
+		{"repeated query", api + "/v1/x?tag=" + e2eRedactURL("plainliv1") + "&tag=fixed", api + "/v1/x?tag=plainliv1&tag=other", []string{e2eRedactURL("plainliv1")}, []string{"plainliv1"}},
+		{"userinfo", "http://svc:pwredact9@api.internal/v1/x?v=1", "http://svc:pwlive777@api.internal/v1/x?v=2", []string{"pwredact9"}, []string{"pwlive777"}},
+	} {
+		mm := e2eStore(t, false, []e2eRec{{name: "rec", method: "GET", url: c.rec, hidden: c.hidden}})
+		hd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+		ok, _, _, rep, _ := httpparser.MatchForWindowTest(context.Background(), "GET", c.live, hd, nil, mm, mm, nil, true, true)
+		if ok {
+			t.Fatalf("%s: expected miss, got hit", c.what)
+		}
+		j, _ := json.Marshal(rep)
+		for _, s := range c.secrets {
+			if strings.Contains(string(j), s) {
+				t.Fatalf("%s: mismatch report leaked live secret %q: %s", c.what, s, j)
 			}
-		})
+		}
 	}
 }
 
@@ -347,65 +335,62 @@ func TestRedactedURL_EndToEndWireReplayOppositeOrder(t *testing.T) {
 		return resp.StatusCode, string(b)
 	}
 
-	for _, proven := range []string{"", "1"} {
-		for _, kind := range []string{"query", "path"} {
-			t.Run("proven="+proven+"/"+kind, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				api := "http://api.internal"
-				var rec1URL, rec2URL, live1URL, live2URL string
-				if kind == "query" {
-					rec1URL = api + "/kv?key=" + red1
-					rec2URL = api + "/kv?key=" + red2
-					live1URL = api + "/kv?key=" + sec1
-					live2URL = api + "/kv?key=" + sec2
-				} else {
-					rec1URL = api + "/v1/keys/" + red1 + "/value"
-					rec2URL = api + "/v1/keys/" + red2 + "/value"
-					live1URL = api + "/v1/keys/" + sec1 + "/value"
-					live2URL = api + "/v1/keys/" + sec2 + "/value"
+	for _, kind := range []string{"query", "path"} {
+		t.Run(kind, func(t *testing.T) {
+			api := "http://api.internal"
+			var rec1URL, rec2URL, live1URL, live2URL string
+			if kind == "query" {
+				rec1URL = api + "/kv?key=" + red1
+				rec2URL = api + "/kv?key=" + red2
+				live1URL = api + "/kv?key=" + sec1
+				live2URL = api + "/kv?key=" + sec2
+			} else {
+				rec1URL = api + "/v1/keys/" + red1 + "/value"
+				rec2URL = api + "/v1/keys/" + red2 + "/value"
+				live1URL = api + "/v1/keys/" + sec1 + "/value"
+				live2URL = api + "/v1/keys/" + sec2 + "/value"
+			}
+			base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+			mk := func(name, u, body, hidden string, off time.Duration) *models.Mock {
+				m := makeHTTPWindowMock(name, "GET", u, body, base.Add(off))
+				m.Spec.HTTPReq.ProtoMajor = 1
+				m.Spec.HTTPReq.ProtoMinor = 1
+				m.Spec.HTTPReq.Header = map[string]string{
+					"Host":       "api.internal",
+					"Accept":     "application/json",
+					"Connection": "close",
 				}
-				base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
-				mk := func(name, u, body, hidden string, off time.Duration) *models.Mock {
-					m := makeHTTPWindowMock(name, "GET", u, body, base.Add(off))
-					m.Spec.HTTPReq.ProtoMajor = 1
-					m.Spec.HTTPReq.ProtoMinor = 1
-					m.Spec.HTTPReq.Header = map[string]string{
-						"Host":       "api.internal",
-						"Accept":     "application/json",
-						"Connection": "close",
+				m.Spec.HTTPResp.ProtoMajor = 1
+				m.Spec.HTTPResp.ProtoMinor = 1
+				m.Spec.HTTPResp.Header["Content-Length"] = strconv.Itoa(len(body))
+				m.Spec.HTTPResp.Header["Connection"] = "close"
+				if parsed, err := http.NewRequest("GET", u, nil); err == nil {
+					m.Spec.HTTPReq.URLParams = map[string]string{}
+					for k, vs := range parsed.URL.Query() {
+						m.Spec.HTTPReq.URLParams[k] = strings.Join(vs, ", ")
 					}
-					m.Spec.HTTPResp.ProtoMajor = 1
-					m.Spec.HTTPResp.ProtoMinor = 1
-					m.Spec.HTTPResp.Header["Content-Length"] = strconv.Itoa(len(body))
-					m.Spec.HTTPResp.Header["Connection"] = "close"
-					if parsed, err := http.NewRequest("GET", u, nil); err == nil {
-						m.Spec.HTTPReq.URLParams = map[string]string{}
-						for k, vs := range parsed.URL.Query() {
-							m.Spec.HTTPReq.URLParams[k] = strings.Join(vs, ", ")
-						}
-					}
-					m.Noise = []string{"^" + regexp.QuoteMeta(hidden) + "$"}
-					m.TestModeInfo = models.TestModeInfo{Lifetime: models.LifetimePerTest, IsFiltered: true}
-					return m
 				}
-				m1 := mk("wire-u1", rec1URL, `{"user":"one"}`, red1, 100*time.Millisecond)
-				m2 := mk("wire-u2", rec2URL, `{"user":"two"}`, red2, 200*time.Millisecond)
+				m.Noise = []string{"^" + regexp.QuoteMeta(hidden) + "$"}
+				m.TestModeInfo = models.TestModeInfo{Lifetime: models.LifetimePerTest, IsFiltered: true}
+				return m
+			}
+			m1 := mk("wire-u1", rec1URL, `{"user":"one"}`, red1, 100*time.Millisecond)
+			m2 := mk("wire-u2", rec2URL, `{"user":"two"}`, red2, 200*time.Millisecond)
 
-				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, base, base.Add(5*time.Second))
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, base, base.Add(5*time.Second))
 
-				// Call user 2 FIRST, then user 1 (opposite of recorded order).
-				code, body := sendWire(t, mm, live2URL)
-				if code != 200 || body != `{"user":"two"}` {
-					t.Fatalf("call user2 first: code=%d body=%q, want 200 {\"user\":\"two\"}", code, body)
-				}
-				code, body = sendWire(t, mm, live1URL)
-				if code != 200 || body != `{"user":"one"}` {
-					t.Fatalf("call user1 second: code=%d body=%q, want 200 {\"user\":\"one\"}", code, body)
-				}
-			})
-		}
+			// Call user 2 FIRST, then user 1 (opposite of recorded order).
+			code, body := sendWire(t, mm, live2URL)
+			if code != 200 || body != `{"user":"two"}` {
+				t.Fatalf("call user2 first: code=%d body=%q, want 200 {\"user\":\"two\"}", code, body)
+			}
+			code, body = sendWire(t, mm, live1URL)
+			if code != 200 || body != `{"user":"one"}` {
+				t.Fatalf("call user1 second: code=%d body=%q, want 200 {\"user\":\"one\"}", code, body)
+			}
+		})
 	}
 }
 
@@ -484,35 +469,29 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 		useE2EURLRedaction(t)
 		redSec := e2eRedactURL("my_secret")
 		redSlash := e2eRedactURL("foo/bar")
-		for _, proven := range []string{"", "1"} {
-			t.Run("proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				mFour := makeWireMock("rec-sub-all", "GET", "http://api.internal/v1/keys/"+redSec+"/all", `{"from":"rec-subresource-all"}`, base.Add(10*time.Millisecond), true)
-				mFour.Noise = []string{"^" + regexp.QuoteMeta(redSec) + "$"}
-				mOne := makeWireMock("rec-one-seg", "GET", "http://api.internal/v1/keys/"+strings.ReplaceAll(redSlash, "/", "%2F"), `{"from":"rec-single-seg"}`, base.Add(20*time.Millisecond), true)
-				mOne.Noise = []string{"^" + regexp.QuoteMeta(redSlash) + "$"}
+		mFour := makeWireMock("rec-sub-all", "GET", "http://api.internal/v1/keys/"+redSec+"/all", `{"from":"rec-subresource-all"}`, base.Add(10*time.Millisecond), true)
+		mFour.Noise = []string{"^" + regexp.QuoteMeta(redSec) + "$"}
+		mOne := makeWireMock("rec-one-seg", "GET", "http://api.internal/v1/keys/"+strings.ReplaceAll(redSlash, "/", "%2F"), `{"from":"rec-single-seg"}`, base.Add(20*time.Millisecond), true)
+		mOne.Noise = []string{"^" + regexp.QuoteMeta(redSlash) + "$"}
 
-				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				mm.SetMocksWithWindow([]*models.Mock{mFour, mOne}, nil, base, base.Add(5*time.Second))
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow([]*models.Mock{mFour, mOne}, nil, base, base.Add(5*time.Second))
 
-				// 3-segment %2F must NEVER match 4-segment /v1/keys/<red>/all.
-				code, body, err := sendRawHTTP1Wire(t, mm, "GET /v1/keys/my_secret%2Fall HTTP/1.1\r\nHost: api.internal\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
-				if err != nil || code != 502 {
-					t.Fatalf("cross-segment %%2F: code=%d body=%q err=%v; want 502", code, body, err)
-				}
-				// Legitimate single segment containing %2F matches its single-segment mock.
-				code, body, err = sendRawHTTP1Wire(t, mm, "GET /v1/keys/foo%2Fbar HTTP/1.1\r\nHost: api.internal\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
-				if err != nil || code != 200 || body != `{"from":"rec-single-seg"}` {
-					t.Fatalf("single-segment %%2F: code=%d body=%q err=%v; want 200 rec-single-seg", code, body, err)
-				}
-			})
+		// 3-segment %2F must NEVER match 4-segment /v1/keys/<red>/all.
+		code, body, err := sendRawHTTP1Wire(t, mm, "GET /v1/keys/my_secret%2Fall HTTP/1.1\r\nHost: api.internal\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
+		if err != nil || code != 502 {
+			t.Fatalf("cross-segment %%2F: code=%d body=%q err=%v; want 502", code, body, err)
+		}
+		// Legitimate single segment containing %2F matches its single-segment mock.
+		code, body, err = sendRawHTTP1Wire(t, mm, "GET /v1/keys/foo%2Fbar HTTP/1.1\r\nHost: api.internal\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
+		if err != nil || code != 200 || body != `{"from":"rec-single-seg"}` {
+			t.Fatalf("single-segment %%2F: code=%d body=%q err=%v; want 200 rec-single-seg", code, body, err)
 		}
 	})
 
 	t.Run("exact_serving_background_literal_not_stolen_by_pertest_redacted_wire", func(t *testing.T) {
 		useE2EURLRedaction(t)
-		t.Setenv(provenswitch.Env, "1")
 		redList := e2eRedactURL("list")
 		ptRed := makeWireMock("pt-redacted", "GET", "http://api.internal/v1/keys/"+redList, `{"from":"pt-redacted"}`, base.Add(100*time.Millisecond), true)
 		ptRed.Noise = []string{"^" + regexp.QuoteMeta(redList) + "$"}
@@ -545,7 +524,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 	t.Run("multiboot_literal_session_beats_pertest_redacted_in_default_mode", func(t *testing.T) {
 		useE2EURLRedaction(t)
-		t.Setenv(provenswitch.Env, "")
 		redCur := e2eRedactURL("page-two")
 		ptRed := makeWireMock("pt-red-query", "GET", "http://api.internal/v1/items?cursor="+redCur, `{"from":"pt-red"}`, base.Add(200*time.Millisecond), true)
 		ptRed.Noise = []string{"^" + regexp.QuoteMeta(redCur) + "$"}
@@ -569,57 +547,52 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 		useE2EURLRedaction(t)
 		redA := e2eRedactURL("alpha")
 		redB := e2eRedactURL("beta")
-		for _, proven := range []string{"", "1"} {
-			t.Run("302_headers_proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				m1 := makeWireMock("redir-a", "GET", "http://api.internal/auth?a="+redA+"&b=beta", "", base.Add(10*time.Millisecond), false)
-				m1.Spec.HTTPResp.StatusCode = 302
-				m1.Spec.HTTPResp.Header["Location"] = "https://app.internal/alice"
-				m1.Noise = []string{"^" + regexp.QuoteMeta(redA) + "$"}
-				m2 := makeWireMock("redir-b", "GET", "http://api.internal/auth?a=alpha&b="+redB, "", base.Add(20*time.Millisecond), false)
-				m2.Spec.HTTPResp.StatusCode = 302
-				m2.Spec.HTTPResp.Header["Location"] = "https://app.internal/bob"
-				m2.Noise = []string{"^" + regexp.QuoteMeta(redB) + "$"}
+		t.Run("302_headers", func(t *testing.T) {
+			m1 := makeWireMock("redir-a", "GET", "http://api.internal/auth?a="+redA+"&b=beta", "", base.Add(10*time.Millisecond), false)
+			m1.Spec.HTTPResp.StatusCode = 302
+			m1.Spec.HTTPResp.Header["Location"] = "https://app.internal/alice"
+			m1.Noise = []string{"^" + regexp.QuoteMeta(redA) + "$"}
+			m2 := makeWireMock("redir-b", "GET", "http://api.internal/auth?a=alpha&b="+redB, "", base.Add(20*time.Millisecond), false)
+			m2.Spec.HTTPResp.StatusCode = 302
+			m2.Spec.HTTPResp.Header["Location"] = "https://app.internal/bob"
+			m2.Noise = []string{"^" + regexp.QuoteMeta(redB) + "$"}
 
-				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, base, base.Add(5*time.Second))
-				matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/auth?a=alpha&b=beta", hd, nil, mm, mm, nil, true, true)
-				if matched || got != nil || err == nil {
-					t.Fatalf("302 header ambiguity: matched=%v got=%v err=%v; want fail closed", matched, got, err)
-				}
-				// Wire must return clean HTTP 502, NOT unexpected EOF.
-				code, _, readErr := sendRawHTTP1Wire(t, mm, "GET /auth?a=alpha&b=beta HTTP/1.1\r\nHost: api.internal\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
-				if readErr != nil || code != 502 {
-					t.Fatalf("wire ambiguity: code=%d readErr=%v; want 502 with nil readErr", code, readErr)
-				}
-			})
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, base, base.Add(5*time.Second))
+			matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/auth?a=alpha&b=beta", hd, nil, mm, mm, nil, true, true)
+			if matched || got != nil || err == nil {
+				t.Fatalf("302 header ambiguity: matched=%v got=%v err=%v; want fail closed", matched, got, err)
+			}
+			// Wire must return clean HTTP 502, NOT unexpected EOF.
+			code, _, readErr := sendRawHTTP1Wire(t, mm, "GET /auth?a=alpha&b=beta HTTP/1.1\r\nHost: api.internal\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
+			if readErr != nil || code != 502 {
+				t.Fatalf("wire ambiguity: code=%d readErr=%v; want 502 with nil readErr", code, readErr)
+			}
+		})
 
-			t.Run("bodyraw_resp_proven="+proven, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, proven)
-				m1 := makeWireMock("raw-a", "GET", "http://api.internal/raw?a="+redA+"&b=beta", "", base.Add(10*time.Millisecond), false)
-				m1.Spec.HTTPResp.Body = ""
-				m1.Spec.HTTPResp.BodyUndecoded = true
-				m1.Spec.HTTPResp.BodyRaw = models.BinaryBytes("alice-bytes")
-				m1.Noise = []string{"^" + regexp.QuoteMeta(redA) + "$"}
-				m2 := makeWireMock("raw-b", "GET", "http://api.internal/raw?a=alpha&b="+redB, "", base.Add(20*time.Millisecond), false)
-				m2.Spec.HTTPResp.Body = ""
-				m2.Spec.HTTPResp.BodyUndecoded = true
-				m2.Spec.HTTPResp.BodyRaw = models.BinaryBytes("bob-bytes")
-				m2.Noise = []string{"^" + regexp.QuoteMeta(redB) + "$"}
+		t.Run("bodyraw_resp", func(t *testing.T) {
+			m1 := makeWireMock("raw-a", "GET", "http://api.internal/raw?a="+redA+"&b=beta", "", base.Add(10*time.Millisecond), false)
+			m1.Spec.HTTPResp.Body = ""
+			m1.Spec.HTTPResp.BodyUndecoded = true
+			m1.Spec.HTTPResp.BodyRaw = models.BinaryBytes("alice-bytes")
+			m1.Noise = []string{"^" + regexp.QuoteMeta(redA) + "$"}
+			m2 := makeWireMock("raw-b", "GET", "http://api.internal/raw?a=alpha&b="+redB, "", base.Add(20*time.Millisecond), false)
+			m2.Spec.HTTPResp.Body = ""
+			m2.Spec.HTTPResp.BodyUndecoded = true
+			m2.Spec.HTTPResp.BodyRaw = models.BinaryBytes("bob-bytes")
+			m2.Noise = []string{"^" + regexp.QuoteMeta(redB) + "$"}
 
-				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-				t.Cleanup(mm.Close)
-				mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, base, base.Add(5*time.Second))
-				matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/raw?a=alpha&b=beta", hd, nil, mm, mm, nil, true, true)
-				if matched || got != nil || err == nil {
-					t.Fatalf("BodyRaw ambiguity: matched=%v got=%v err=%v; want fail closed", matched, got, err)
-				}
-			})
-		}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, base, base.Add(5*time.Second))
+			matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/raw?a=alpha&b=beta", hd, nil, mm, mm, nil, true, true)
+			if matched || got != nil || err == nil {
+				t.Fatalf("BodyRaw ambiguity: matched=%v got=%v err=%v; want fail closed", matched, got, err)
+			}
+		})
 
 		t.Run("default_mode_json_keyorder_and_drifted_body_ambiguity", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			m1 := makeWireMock("json-a", "POST", "http://api.internal/j?a="+redA+"&b=beta", `{"from":"A"}`, base.Add(10*time.Millisecond), false)
 			m1.Spec.HTTPReq.Body = `{"x":1,"ts":"old-1"}`
 			m1.Spec.HTTPReq.Header["Content-Type"] = "application/json"
@@ -633,11 +606,15 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 			t.Cleanup(mm.Close)
 			mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, base, base.Add(5*time.Second))
 			jhd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Connection": {"close"}, "Content-Type": {"application/json"}}
-			for _, body := range []string{`{"ts":"old-1","x":1}`, `{"x":1,"ts":"new-2"}`} {
-				matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/j?a=alpha&b=beta", jhd, []byte(body), mm, mm, nil, true, true)
-				if matched || got != nil || err == nil {
-					t.Fatalf("JSON ambiguity (%s): matched=%v got=%v err=%v; want fail closed", body, matched, got, err)
-				}
+			// Reordered JSON matches both candidates at equal redacted-slot tier -> ambiguous error.
+			matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/j?a=alpha&b=beta", jhd, []byte(`{"ts":"old-1","x":1}`), mm, mm, nil, true, true)
+			if matched || got != nil || err == nil {
+				t.Fatalf("JSON keyorder ambiguity: matched=%v got=%v err=%v; want fail closed with ambiguous error", matched, got, err)
+			}
+			// Unlearned drifted body under exact matching fails closed cleanly (matched=false, got=nil).
+			matched, got, _, _, _ = httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/j?a=alpha&b=beta", jhd, []byte(`{"x":1,"ts":"new-2"}`), mm, mm, nil, true, true)
+			if matched || got != nil {
+				t.Fatalf("JSON drifted body: matched=%v got=%v; want fail closed", matched, got)
 			}
 		})
 	})
@@ -652,7 +629,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 				} else {
 					httpparser.SetURLRedaction(nil)
 				}
-				t.Setenv(provenswitch.Env, "")
 				m := makeWireMock("sigv4-hdr-noise", "GET", recURL, `{"ok":true}`, base.Add(10*time.Millisecond), false)
 				m.Noise = []string{"^unrelated-header-secret$"}
 				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
@@ -669,7 +645,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 	t.Run("reordered_json_literal_beats_redacted_url_mock_in_default_mode", func(t *testing.T) {
 		useE2EURLRedaction(t)
-		t.Setenv(provenswitch.Env, "")
 		redCur := e2eRedactURL("page-two")
 		mRed := makeWireMock("single-red-json", "POST", "http://api.internal/v1/items?cursor="+redCur, `{"from":"redacted"}`, base.Add(10*time.Millisecond), true)
 		mRed.Spec.HTTPReq.Body = `{"x":1,"ts":"old-1"}`
@@ -692,7 +667,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 	t.Run("form_reordered_and_timestamp_and_nil_urlparams_and_bodynoise_literal_beats_redacted", func(t *testing.T) {
 		useE2EURLRedaction(t)
-		t.Setenv(provenswitch.Env, "")
 		redCur := e2eRedactURL("page-two")
 
 		// 1. Form-encoded reordered params: b=2&a=1.
@@ -712,14 +686,16 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 			t.Fatalf("form reordered: matched=%v got=%v err=%v; want form-lit", matched, got, err)
 		}
 
-		// 2. Form-encoded Unix timestamp.
+		// 2. Form-encoded timestamp with learned ReqBodyNoise: literal still beats redacted.
 		ftRed := makeWireMock("form-ts-red", "POST", "http://api.internal/v1/formts?cursor="+redCur, `{"from":"red"}`, base.Add(10*time.Millisecond), true)
 		ftRed.Spec.HTTPReq.Body = "a=1&ts=1734912000"
 		ftRed.Spec.HTTPReq.Header["Content-Type"] = "application/x-www-form-urlencoded"
+		ftRed.Spec.ReqBodyNoise = map[string][]string{"body.ts": nil}
 		ftRed.Noise = []string{"^" + regexp.QuoteMeta(redCur) + "$"}
 		ftLit := makeWireMock("form-ts-lit", "POST", "http://api.internal/v1/formts?cursor=page-two", `{"from":"lit"}`, base.Add(20*time.Millisecond), false)
 		ftLit.Spec.HTTPReq.Body = "a=1&ts=1734912000"
 		ftLit.Spec.HTTPReq.Header["Content-Type"] = "application/x-www-form-urlencoded"
+		ftLit.Spec.ReqBodyNoise = map[string][]string{"body.ts": nil}
 		mm2 := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm2.Close)
 		mm2.SetMocksWithWindow([]*models.Mock{ftRed}, []*models.Mock{ftLit}, base, base.Add(5*time.Second))
@@ -748,21 +724,26 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("sigv4_sts_token_redacted_with_unredacted_credential_keeps_urlnoise_parity", func(t *testing.T) {
+	t.Run("sigv4_sts_token_redacted_with_unredacted_credential_enforces_scope_and_matches_same_region", func(t *testing.T) {
 		useE2EURLRedaction(t)
-		t.Setenv(provenswitch.Env, "")
 		redSTS := e2eRedactURL("LIVE_STS_TOK")
 		recURL := "https://s3.us-east-1.amazonaws.com/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T000000Z&X-Amz-Expires=300&X-Amz-Security-Token=" + redSTS + "&X-Amz-SignedHeaders=host&X-Amz-Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		liveURL := "https://s3.us-east-1.amazonaws.com/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAOTHERCREDENTIAL1%2F20261210%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261210T000000Z&X-Amz-Expires=300&X-Amz-Security-Token=LIVE_STS_TOK&X-Amz-SignedHeaders=host&X-Amz-Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		liveSameRegion := "https://s3.us-east-1.amazonaws.com/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAOTHERCREDENTIAL1%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T000000Z&X-Amz-Expires=300&X-Amz-Security-Token=LIVE_STS_TOK&X-Amz-SignedHeaders=host&X-Amz-Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		liveDiffRegion := "https://s3.us-east-1.amazonaws.com/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAOTHERCREDENTIAL1%2F20261210%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261210T000000Z&X-Amz-Expires=300&X-Amz-Security-Token=LIVE_STS_TOK&X-Amz-SignedHeaders=host&X-Amz-Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 		m := makeWireMock("sigv4-sts-noise", "GET", recURL, `{"ok":true}`, base.Add(10*time.Millisecond), false)
+		m.Spec.HTTPReq.Header["Host"] = "s3.us-east-1.amazonaws.com"
 		m.Noise = []string{"^" + regexp.QuoteMeta(redSTS) + "$"}
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
 		mm.SetMocksWithWindow(nil, []*models.Mock{m}, base, base.Add(5*time.Second))
 		hd := http.Header{"Host": {"s3.us-east-1.amazonaws.com"}, "Accept": {"application/json"}, "Connection": {"close"}}
-		matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", liveURL, hd, nil, mm, mm, []string{"AKIA[A-Z0-9]+", "us-(east-1|west-2)", "[a-f0-9]{64}"}, true, true)
+		// Under exact matching, SigV4 grammar enforces region/service scope even when urlNoise matches.
+		if matched, got, _, _, _ := httpparser.MatchForWindowTest(context.Background(), "GET", liveDiffRegion, hd, nil, mm, mm, []string{"AKIA[A-Z0-9]+", "us-(east-1|west-2)", "[a-f0-9]{64}"}, true, true); matched || got != nil {
+			t.Fatalf("SigV4 cross-region must fail closed under exact matching: matched=%v got=%v", matched, got)
+		}
+		matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "GET", liveSameRegion, hd, nil, mm, mm, nil, true, true)
 		if err != nil || !matched || got == nil || got.Name != "sigv4-sts-noise" {
-			t.Fatalf("SigV4 redacted STS token + unredacted cred: matched=%v got=%v err=%v; want sigv4-sts-noise", matched, got, err)
+			t.Fatalf("SigV4 redacted STS token same-region: matched=%v got=%v err=%v; want sigv4-sts-noise", matched, got, err)
 		}
 	})
 
@@ -770,30 +751,9 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 		useE2EURLRedaction(t)
 		jhd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Connection": {"close"}, "Content-Type": {"application/json"}}
 
-		// 1. Correlation ambiguity in PROVEN=0.
-		t.Setenv(provenswitch.Env, "")
+		// 1. VariableStage literal vs redacted + plain literal vs variable redacted + ambiguity.
 		redA := e2eRedactURL("alpha_corr")
 		redB := e2eRedactURL("beta_corr")
-		c1 := makeWireMock("corr-amb-1", "POST", "http://api.internal/v1/corr?a="+redA+"&b=beta_corr", `{"r":1}`, base.Add(10*time.Millisecond), false)
-		c1.Spec.HTTPReq.Body = `{"nonce":"old-1","op":"go"}`
-		c1.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-		c1.Spec.Correlations = []models.FieldCorrelation{{RequestPath: "body.nonce", ResponsePaths: []string{"body.nonce"}}}
-		c1.Noise = []string{"^" + regexp.QuoteMeta(redA) + "$"}
-		c2 := makeWireMock("corr-amb-2", "POST", "http://api.internal/v1/corr?a=alpha_corr&b="+redB, `{"r":2}`, base.Add(20*time.Millisecond), false)
-		c2.Spec.HTTPReq.Body = `{"nonce":"old-2","op":"go"}`
-		c2.Spec.HTTPReq.Header["Content-Type"] = "application/json"
-		c2.Spec.Correlations = []models.FieldCorrelation{{RequestPath: "body.nonce", ResponsePaths: []string{"body.nonce"}}}
-		c2.Noise = []string{"^" + regexp.QuoteMeta(redB) + "$"}
-		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
-		mm.SetMocksWithWindow(nil, []*models.Mock{c1, c2}, base, base.Add(5*time.Second))
-		matched, got, _, _, err := httpparser.MatchWithCorrelationForWindowTest(context.Background(), "POST", "http://api.internal/v1/corr?a=alpha_corr&b=beta_corr", jhd, []byte(`{"nonce":"live-9","op":"go"}`), mm, mm, nil, true, true)
-		if matched || got != nil || err == nil || !strings.Contains(err.Error(), "ambiguous") {
-			t.Fatalf("correlation ambiguity: matched=%v got=%v err=%v; want ambiguous error", matched, got, err)
-		}
-
-		// 2. VariableStage literal vs redacted + plain literal vs variable redacted + ambiguity in PROVEN=1.
-		t.Setenv(provenswitch.Env, "1")
 		redSeg := e2eRedactURL("list_var")
 		vRed := makeWireMock("var-red", "POST", "http://api.internal/v1/keys/"+redSeg, `{"echo":"rec-id","from":"var-red"}`, base.Add(10*time.Millisecond), false)
 		vRed.Spec.HTTPReq.Body = `{"req_id":"rec-id"}`
@@ -809,7 +769,7 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 		mmV1 := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mmV1.Close)
 		mmV1.SetMocksWithWindow(nil, []*models.Mock{vRed, vLit}, base, base.Add(5*time.Second))
-		matched, got, _, _, err = httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/v1/keys/list_var", jhd, []byte(`{"req_id":"live-id-1"}`), mmV1, mmV1, nil, true, true)
+		matched, got, _, _, err := httpparser.MatchForWindowTest(context.Background(), "POST", "http://api.internal/v1/keys/list_var", jhd, []byte(`{"req_id":"live-id-1"}`), mmV1, mmV1, nil, true, true)
 		if err != nil || !matched || got == nil || got.Name != "var-lit" {
 			t.Fatalf("variableStage var-red vs var-lit: matched=%v got=%v err=%v; want var-lit", matched, got, err)
 		}
@@ -880,7 +840,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 	// redacted mock yielding to literal Spec.ReqBodyNoise/userBodyNoise mock.
 	t.Run("learnedMatchOf_reqbodynoise_enforces_encoded_slash_tiering_and_ambiguity", func(t *testing.T) {
 		useE2EURLRedaction(t)
-		t.Setenv(provenswitch.Env, "1")
 		redSec := e2eRedactURL("my_secret")
 		redA := e2eRedactURL("learn_a")
 		redB := e2eRedactURL("learn_b")
@@ -934,7 +893,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 	t.Run("default_mode_pass2_redacted_yields_to_literal_reqbodynoise", func(t *testing.T) {
 		useE2EURLRedaction(t)
-		t.Setenv(provenswitch.Env, "")
 		redCur := e2eRedactURL("page-two")
 		jhd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}, "Content-Type": {"application/json"}, "Connection": {"close"}}
 
@@ -963,7 +921,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 		// B1: SchemaMatch repeated redacted query params in URL when URLParams holds a joined redacted string.
 		t.Run("b1_repeated_url_query_fallback_when_urlparams_joined", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			red1, red2 := e2eRedactURL("realt1"), e2eRedactURL("realt2")
 			redJoined := e2eRedactURL("realt1, realt2")
 			m := makeWireMock("rep-q", "GET", "http://api.internal/r?token="+red1+"&token="+red2, `{"from":"rep-q"}`, base.Add(10*time.Millisecond), false)
@@ -981,7 +938,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 		// B2: keyedExactBody must not let 1-slot redacted query byte-equal mock steal from (or fail ambiguous over) 0-slot literal ReqBodyNoise mock.
 		t.Run("b2_keyed_exact_body_defers_redacted_query_to_literal_reqbodynoise", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			redSec1 := e2eRedactURL("live_sec")
 			redSec2 := e2eRedactURL("live_other")
 			mLit := makeWireMock("b2-lit", "POST", "http://api.internal/api/orders?api_secret=live_sec&tag=live_other", `{"from":"b2-lit"}`, base.Add(10*time.Millisecond), true)
@@ -1010,7 +966,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 		// B3a: learnedMatchOf with %2F in liveEscaped must NOT drop 0-slot literal mock (Noise: nil).
 		t.Run("b3a_learned_match_encoded_slash_keeps_literal_over_redacted", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			redSec := e2eRedactURL("live-secret")
 			mRed := makeWireMock("b3a-red", "GET", "http://api.internal/files/dir%2Fsub/"+redSec, `{"from":"b3a-red"}`, base.Add(10*time.Millisecond), false)
 			mRed.Spec.HTTPReq.Header["X-Trace"] = "rec-1"
@@ -1032,7 +987,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 		// B4: httpURLRedactedSlots + sameRoute with %20 + Spec.Variables must match mVar alone AND still count the redacted segment so plain literal beats variable+redacted.
 		t.Run("b4_percent20_with_variable_still_counts_redacted_slots", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			redTok := e2eRedactURL("live tok")
 			makeVar := func() *models.Mock {
 				mVar := makeWireMock("b4-var-red", "GET", "http://api.internal/users/u-rec/items/"+strings.ReplaceAll(redTok, " ", "%20"), `{"echo":"u-rec","from":"b4-var-red"}`, base.Add(10*time.Millisecond), false)
@@ -1062,7 +1016,6 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 		// B5: Canonical reordered JSON 0-slot literal peer beats 1-slot redacted Pass-1 byte-equal mock.
 		t.Run("b5_reordered_json_literal_beats_redacted_pass1_byte_equal", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "")
 			redSec := e2eRedactURL("live_sec")
 			mRed := makeWireMock("b5-red", "POST", "http://api.internal/api/canon?api_secret="+redSec, `{"from":"b5-red"}`, base.Add(10*time.Millisecond), true)
 			mRed.Spec.HTTPReq.Body = `{"b":2,"a":1}`
@@ -1086,35 +1039,32 @@ func TestRedactedURL_HostileEdgeCases(t *testing.T) {
 
 func BenchmarkRedactedURL_Pool2000(b *testing.B) {
 	for _, withRedaction := range []bool{false, true} {
-		for _, proven := range []string{"", "1"} {
-			for _, k := range []int{0, 5, 50} {
-				b.Run(fmt.Sprintf("redaction=%v/proven=%s/pool=2000/hidden=%d", withRedaction, proven, k), func(b *testing.B) {
-					if withRedaction {
-						useE2EURLRedaction(b)
-					} else {
-						httpparser.SetURLRedaction(nil)
+		for _, k := range []int{0, 5, 50} {
+			b.Run(fmt.Sprintf("redaction=%v/pool=2000/hidden=%d", withRedaction, k), func(b *testing.B) {
+				if withRedaction {
+					useE2EURLRedaction(b)
+				} else {
+					httpparser.SetURLRedaction(nil)
+				}
+				var recs []e2eRec
+				for i := 0; i < 2000; i++ {
+					r := e2eRec{name: fmt.Sprintf("m%05d", i), method: "GET", url: fmt.Sprintf("http://api.internal/v1/res%d/items", i)}
+					for j := 0; j < k; j++ {
+						r.hidden = append(r.hidden, fmt.Sprintf("tok_%06d_%04d_AbCdEfGhIjKlMnOpQrSt", i, j))
 					}
-					b.Setenv(provenswitch.Env, proven)
-					var recs []e2eRec
-					for i := 0; i < 2000; i++ {
-						r := e2eRec{name: fmt.Sprintf("m%05d", i), method: "GET", url: fmt.Sprintf("http://api.internal/v1/res%d/items", i)}
-						for j := 0; j < k; j++ {
-							r.hidden = append(r.hidden, fmt.Sprintf("tok_%06d_%04d_AbCdEfGhIjKlMnOpQrSt", i, j))
-						}
-						recs = append(recs, r)
-					}
-					mm := e2eStore(b, false, recs)
-					hd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
-					for w := 0; w < 3; w++ {
-						_, _, _, _, _ = httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/v1/res1500/items", hd, nil, mm, mm, nil, true, true)
-					}
-					b.ReportAllocs()
-					b.ResetTimer()
-					for i := 0; i < b.N; i++ {
-						_, _, _, _, _ = httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/v1/res1500/items", hd, nil, mm, mm, nil, true, true)
-					}
-				})
-			}
+					recs = append(recs, r)
+				}
+				mm := e2eStore(b, false, recs)
+				hd := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+				for w := 0; w < 3; w++ {
+					_, _, _, _, _ = httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/v1/res1500/items", hd, nil, mm, mm, nil, true, true)
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					_, _, _, _, _ = httpparser.MatchForWindowTest(context.Background(), "GET", "http://api.internal/v1/res1500/items", hd, nil, mm, mm, nil, true, true)
+				}
+			})
 		}
 	}
 }

@@ -20,13 +20,11 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
-// SetRealDepsErrNoSwitch refuses mock.real to an agent without the switch.
-var SetRealDepsErrNoSwitch = errors.New("mock.real is the proven model's, and this keploy agent runs without " + provenswitch.Env)
+var ErrSetRealDepsNoSwitch = errors.New("mock.real is not supported by this keploy agent")
 
 // realState is a run's mock.real as the proxy decides connections by it: the
 // list, and the run's name book.
@@ -72,9 +70,6 @@ func (st *realState) listedName(qname string) (string, bool) {
 //
 // A list keploy cannot read is an error, and nothing is installed.
 func (p *Proxy) SetRealDeps(ctx context.Context, raw []string) error {
-	if !provenswitch.On() {
-		return SetRealDepsErrNoSwitch
-	}
 	if p.GlobalPassthrough {
 		// Every connection would be live: a call mock.real does not list
 		// would reach its destination instead of being recorded or failing
@@ -114,9 +109,6 @@ func (p *Proxy) SetRealDeps(ctx context.Context, raw []string) error {
 // what the run saw of it, its bookkeeping and its names; one that holds
 // another list, or none, installs raw afresh (SetRealDeps).
 func (p *Proxy) KeepRealDeps(ctx context.Context, raw []string) error {
-	if !provenswitch.On() {
-		return SetRealDepsErrNoSwitch
-	}
 	list, err := realdeps.Parse(raw)
 	if err != nil {
 		return err
@@ -193,11 +185,8 @@ func realUseOrigin(from realdeps.Origin) realdeps.Origin {
 	return from
 }
 
-// realList is the run's list when one is installed and the switch is on.
+// RealList is the run's list when one is installed and is on.
 func (p *Proxy) realList() *realState {
-	if !provenswitch.On() {
-		return nil
-	}
 	return p.real.Load()
 }
 
@@ -274,7 +263,7 @@ func (p *Proxy) serveReal(ctx context.Context, src net.Conn, dstAddr, containerR
 	return true, wrapped, p.relayReal(ctx, src, br, dec, dstAddr, connID, from, predialed)
 }
 
-// realLabelAt is the mock.real entry (proven switch) that a connection to
+// realLabelAt is the mock.real entry (exact serving) that a connection to
 // dstAddr reaches by its address alone (realdeps.Decider.AtAccept), and
 // whether there is one: not for an address several name entries share, which
 // only a client's bytes would name.
@@ -581,7 +570,7 @@ func (p *Proxy) otherLoopback(dec realdeps.Decision, dstAddr string, err error) 
 	return other.String(), true
 }
 
-// RealDestination is, under the proven switch, the mock.real entry a
+// RealDestination is, the mock.real entry a
 // recorded mock's destination is (realdeps.List.Recorded): a call to it is
 // reached for real, never served from a mock, so a test that owns the mock
 // (a recording made before the destination was listed) is neither served it

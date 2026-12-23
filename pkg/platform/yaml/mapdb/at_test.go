@@ -7,7 +7,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -15,7 +14,6 @@ import (
 // mocks, read back by GetMapping, kept by a later write that carries none, and replaced by a
 // later write that carries another.
 func TestUpsertCasesKeepsEachTestsRecordedBegin(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	first := time.Date(2026, 10, 6, 9, 30, 15, 0, time.UTC)
 	second := first.Add(time.Hour)
 	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {

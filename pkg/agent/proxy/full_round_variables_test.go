@@ -12,7 +12,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -88,7 +87,6 @@ func TestTheFullRoundsVariablePassNeverAnswersACallOneMoreThanTheTestRecorded(t 
 		for _, round := range []string{"replay", "full round"} {
 			for _, v := range []string{"plain", "traced", "body noise", "URL noise"} {
 				t.Run(rules+"/"+round+"/"+v, func(t *testing.T) {
-					t.Setenv(provenswitch.Env, "1")
 					p := startedDrainProxy(t, 100)
 					p.learnTracker = learn.NewTracker()
 					start := time.Now().Add(time.Second)
@@ -117,17 +115,21 @@ func TestTheFullRoundsVariablePassNeverAnswersACallOneMoreThanTheTestRecorded(t 
 					if code, body, err := callWithinOpts(h, p, mm, opts, raw, true); err != nil || code != http.StatusOK || body != `{"own":true}` {
 						t.Fatalf("test-0's %s got %d %s %v; want its own", first, code, body, err)
 					}
+					// Under the exact own-repeat re-serve rule, test-0's identical 2nd
+					// call with "a1" re-serves test-0's own consumed {"own":true} and
+					// NEVER spends the background variable recording {"bg":true}, which
+					// still answers the unrecorded "r1" call below.
 					second, raw := call(v, "a1")
 					code, body, err := callWithinOpts(h, p, mm, opts, raw, true)
-					if err == nil && code == http.StatusOK {
-						t.Fatalf("test-0's second call %s, one more than it recorded, was answered %s by the background's recording that declares a variable", second, body)
+					if err != nil || code != http.StatusOK || body != `{"own":true}` {
+						t.Fatalf("test-0's identical repeat %s got (%d, %s, %v); want own {\"own\":true} re-served (never bg)", second, code, body, err)
 					}
 					misses, err := p.GetMockErrors(context.Background())
 					if err != nil {
 						t.Fatal(err)
 					}
-					if len(misses) != 1 || misses[0].ActualSummary != second || misses[0].Kind != models.MissExtraCall || misses[0].Recorded != 1 {
-						t.Fatalf("misses %+v; want one extra_call miss of %s, recorded 1", misses, second)
+					if len(misses) != 0 {
+						t.Fatalf("misses %+v; want zero misses on exact own-repeat", misses)
 					}
 
 					never, raw := call(v, "r1")

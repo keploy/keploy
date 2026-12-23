@@ -3,6 +3,7 @@ package learn
 import (
 	"encoding/json"
 	"iter"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -16,7 +17,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -157,6 +157,14 @@ type Earlier struct {
 	// value whose change they cannot hold (RequestWords.mayHold) reads
 	// the place as no source of it, not as unread (requestUnreadOf).
 	unreadWords *RequestWords
+	// unreadBinary, of a test case's request whose body is binary (GivenRequest),
+	// holds the decoded recorded and live body bytes (after decoding declared
+	// Content-Encoding) plus non-body parts when complete and decodable. Used
+	// ONLY to check whether a drifted 24-hex ObjectID was given by the client
+	// (as 24-hex ASCII, 12 raw bytes, or base64 of those 12 bytes). Every
+	// non-ObjectID change and every missing/truncated/undecodable body still
+	// fails closed as Unread.
+	unreadBinary *binaryRequestBody
 	// coming, of an incoming place whose body was still coming as the place
 	// was read (Tracker.IncomingComing; Unread is then ComingUnread), is what
 	// keploy read of the request as it arrived and the words of its body
@@ -1772,11 +1780,11 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 	// the call where no client test's request keploy could not read keeps
 	// its words, else of that change (requestUnreadOf).
 	callUnread, byWords := requestUnread(served), unreadWordsIn(served)
-	unreadOf := func(r, l Leaf) string {
+	unreadOf := func(r, l Leaf, w *Window) string {
 		if !byWords {
 			return callUnread
 		}
-		return dc.requestUnreadOf(served, r, l)
+		return dc.requestUnreadOf(served, r, l, w)
 	}
 	all := raw
 	// The places F gave the application earlier in the set (given), read
@@ -1869,7 +1877,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		if unreadRaw != "" {
 			return Learned{Kind: KindUnaccounted, Recorded: r, Live: l, Why: unreadRaw}
 		}
-		unreadReq := unreadOf(r, l)
+		unreadReq := unreadOf(r, l, w)
 		if r.Type == Instant || l.Type == Instant {
 			return dc.classifyInstant(r, l, at, rdPlaced, raw, resp, w, unreadReq, places, skip)
 		}
@@ -1879,7 +1887,9 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 			fol = &follows{dc: dc, rec: r.Value, live: l.Value, at: at, served: rdServed, raw: raw, places: places}
 		}
 		if r.Value != "" {
-			if from, ok := appearedIn(dc, dc.ofIn(r.Value, l.Value, w, at), at, rdPlaced, raw, fol, eh); ok && skip&skipSource == 0 {
+			echo := Echoes(dc, r, resp)
+			hasEcho := len(echo) > 0
+			if from, ok := appearedInWith(dc, dc.ofIn(r.Value, l.Value, w, at), at, rdPlaced, raw, fol, eh, fol != nil && !hasEcho); ok && skip&skipSource == 0 {
 				ln.Kind, ln.From = KindVariable, from
 				if from.Side == "" || from.Echo {
 					ln.Why = evidence(dc.ofIn(r.Value, l.Value, w, at), from)
@@ -1904,7 +1914,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 						ln.From.SetAside, ln.Why = true, why
 					}
 				}
-			} else if echo := Echoes(dc, r, resp); len(echo) > 0 {
+			} else if hasEcho {
 				ln.Kind, ln.Echo = KindEcho, echo
 			}
 		}
@@ -1936,7 +1946,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 				// any lead or window excuses its words (offset.go).
 				why = offsetWhy(m)
 				offWhy = why
-			} else if why = unaccounted(dc, v, at, rdServed, raw, fol, eh); why != "" {
+			} else if why = unaccountedWith(dc, v, at, rdServed, raw, fol, eh, fol != nil && ln.Kind != KindEcho); why != "" {
 				sourced = true
 				if fol != nil && fol.refused != "" {
 					why += "; " + fol.refused
@@ -1947,7 +1957,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 				// an instant of it copied from there, or picked from it,
 				// which the word rule leaves to the clock (the echo of
 				// those places).
-				if why = givenWhy(dc, v, at, rdServed, raw, places, fol); why == "" {
+				if why = givenWhyWith(dc, v, at, rdServed, raw, places, fol, fol != nil && ln.Kind != KindEcho); why == "" {
 					why = dc.echoedElsewhere(v.instants, at, inst, raw, places)
 				} else if fol != nil && fol.refused != "" {
 					why += "; " + fol.refused
@@ -2217,53 +2227,46 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		}
 		return ln
 	}
-	// ofRun is ln, the reading of (r, l) in w, under the run's rule: the
-	// run's variable (Place.Run: a value the set's start-up or an earlier
-	// test sent) that, read as a value no earlier place is the source of and
-	// no moved place builds by an offset, is a plain read of the clock its
-	// own call's window holds in both runs, the whole value or one word of it
-	// (clientWord, the word read by the leaf alone), is learned as that read,
-	// checked in that window at every replay, never as the variable (founder,
-	// 2026-10-30). Its own call holds it by the rules the leaf learns its own
-	// reads by (DriftCache.readsOwn): an instant its window holds, a time of
-	// day its window holds modulo a day, and any read in a call keploy knows
-	// no window of, which the leaf learns in its call's own span. Where that window
-	// does not hold it, one that holds it in one run's own window and since
-	// its test began in the other (Window.oneRunSinceBegin, the copy rule's
-	// windows below: a full round slower than the recording) learns it as
-	// that read since its test began. The earlier call held the same value
-	// in both runs, so it is a read of the clock in the same second as well,
-	// and two calls that read one clock in one second are a coincidence, not
-	// dataflow. As the variable, a replay whose clock crosses a second
-	// between the two calls would fail the later one, and the earlier call's
-	// place would carry a variable and a clock read at once, which the HTTP
-	// replay refuses for every test, the earlier one's included. Of an
-	// earlier place no clock read was learned at, a copy neither run's own
-	// call's window holds (sent a minute later) stays the variable, and so
-	// does one the re-read learns as anything but that read: an id minted
-	// that second with a random word in it is refused read without its
+	// OfRun is ln, the reading of (r, l) in w, under the run's rule: the run's
+	// variable (Place.Run: a value the set's start-up or an earlier test sent)
+	// that, read as a value no earlier place is the source of and no moved place
+	// builds by an offset, is a plain read of the clock its own call's window
+	// holds in both runs, the whole value or one word of it (clientWord, the word
+	// read by the leaf alone), is learned as that read, checked in that window at
+	// every replay, never as the variable (founder, 2026-10-30). Its own call
+	// holds it by the rules the leaf learns its own reads by
+	// (DriftCache.readsOwn): an instant its window holds, a time of day its
+	// window holds modulo a day, and any read in a call keploy knows no window
+	// of, which the leaf learns in its call's own span. Where that window does
+	// not hold it, one that holds it in one run's own window and since its test
+	// began in the other (Window.oneRunSinceBegin, the copy rule's windows below:
+	// a full round slower than the recording) learns it as that read since its
+	// test began. The earlier call held the same value in both runs, so it is a
+	// read of the clock in the same second as well, and two calls that read one
+	// clock in one second are a coincidence, not dataflow. As the variable, a
+	// replay whose clock crosses a second between the two calls would fail the
+	// later one, and the earlier call's place would carry a variable and a clock
+	// read at once, which the HTTP replay refuses for every test, the earlier
+	// one's included. Of an earlier place no clock read was learned at, a copy
+	// neither run's own call's window holds (sent a minute later) stays the
+	// variable, and so does one the re-read learns as anything but that read: an
+	// id minted that second with a random word in it is refused read without its
 	// source (the word drifted alike in both calls, which only dataflow
-	// explains). Only the whole value, or its one changed word, read as the
-	// clock is the clock's.
+	// explains). Only the whole value, or its one changed word, read as the clock
+	// is the clock's.
 	//
-	// Whose earlier place is itself a plain read of the clock (Place.Clock:
-	// the earlier call's learn step learned it so), a copy the re-read does
-	// not learn as this call's read is refused (clockSourceWhy), never
-	// followed, wherever its call stands: keploy cannot tell a copy of that
-	// read from a read of the clock made in the same second where keploy
-	// does not see it (a token the test's client holds, minted at that
-	// second; a value this call made the same second, which its answer
-	// echoes), and followed, the earlier place would carry a variable and a
-	// clock read at once, which the HTTP replay refuses for every test, the
-	// earlier one's included, and a replay whose two reads cross a second
-	// would fail the later test.
-	//
-	// Without the proven switch the run's rule is not applied: a value the
-	// set's start-up sent stays its variable, which every plan refuses at a
-	// test's call (only a test's own calls carry its variables), as before
-	// the run's variables (provenswitch).
+	// Whose earlier place is itself a plain read of the clock (Place.Clock: the
+	// earlier call's learn step learned it so), a copy the re-read does not learn
+	// as this call's read is refused (clockSourceWhy), never followed, wherever
+	// its call stands: keploy cannot tell a copy of that read from a read of the
+	// clock made in the same second where keploy does not see it (a token the
+	// test's client holds, minted at that second; a value this call made the same
+	// second, which its answer echoes), and followed, the earlier place would
+	// carry a variable and a clock read at once, which the HTTP replay refuses
+	// for every test, the earlier one's included, and a replay whose two reads
+	// cross a second would fail the later test.
 	ofRun := func(ln Learned, r, l Leaf, w *Window) Learned {
-		if ln.Kind != KindVariable || !ln.From.Run || !provenswitch.On() {
+		if ln.Kind != KindVariable || !ln.From.Run {
 			return ln
 		}
 		for i, ow := range append([]*Window{w}, w.oneRunSinceBegin()...) {
@@ -2283,35 +2286,28 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 		}
 		return ln
 	}
-	// ofSentBefore is ln, the reading of (r, l) in w, under the rule for a
-	// start-up's same-second read: a value whose source is a place found in
-	// a raw mock's payload that the application sent before the call's test
-	// began in both runs (Place.sentBefore: one instant whole, only in what
-	// the application sent there; F gave it the mock only before the test
-	// began, its stated view holding the value F saw; the recording made the
-	// mock before its test's recorded begin, w.Rec.Began, so only keploy
-	// mock's client tests, whose windows know each run's test begin) is
-	// read as a value no earlier place is the source of and no moved place
-	// builds by an offset, and learned as the plain read of the clock that
-	// reading gives, checked in its call's window at every replay. That
-	// reading learns a read only where the call's own window holds it in
-	// both runs (clientTestUnread, windowHolds); a read plus an offset, or
-	// anything else it learns, is not taken. Two calls that read one clock in
-	// one second in both runs are a coincidence keploy cannot tell from a
-	// copy; a replay passes the later one's value only as a read made in its
-	// own call's window, whichever second the start-up read. api-server's
+	// OfSentBefore is ln, the reading of (r, l) in w, under the rule for a start-
+	// up's same-second read: a value whose source is a place found in a raw
+	// mock's payload that the application sent before the call's test began in
+	// both runs (Place.sentBefore: one instant whole, only in what the
+	// application sent there; F gave it the mock only before the test began, its
+	// stated view holding the value F saw; the recording made the mock before its
+	// test's recorded begin, w.Rec.Began, so only keploy mock's client tests,
+	// whose windows know each run's test begin) is read as a value no earlier
+	// place is the source of and no moved place builds by an offset, and learned
+	// as the plain read of the clock that reading gives, checked in its call's
+	// window at every replay. That reading learns a read only where the call's
+	// own window holds it in both runs (clientTestUnread, windowHolds); a read
+	// plus an offset, or anything else it learns, is not taken. Two calls that
+	// read one clock in one second in both runs are a coincidence keploy cannot
+	// tell from a copy; a replay passes the later one's value only as a read made
+	// in its own call's window, whichever second the start-up read. api-server's
 	// TestAppCRUD: the pool's start-up sweep sent "expires_at <= now" in the
-	// second the test's PAT PUT stamped lastUsedAt, in record and in its
-	// full round.
-	// Never for a place of the test's own calls (the copy rules read those),
-	// an instant an answer gave (followed whole, a founder decision), a
-	// place F served with no view stated or with several (one view must show
-	// the same second), a window of one run alone, or keploy test's calls,
-	// which know no test begin. Without the proven switch it is not applied,
-	// as ofRun is not.
+	// second the test's PAT PUT stamped lastUsedAt, in record and in its full
+	// round.
 	ofSentBefore := func(ln Learned, r, l Leaf, w *Window) Learned {
 		from := ln.From
-		if ln.Kind != KindVariable || from.sentBefore.IsZero() || w == nil || !from.sentBefore.Before(w.Rec.Began) || !provenswitch.On() {
+		if ln.Kind != KindVariable || from.sentBefore.IsZero() || w == nil || !from.sentBefore.Before(w.Rec.Began) {
 			return ln
 		}
 		if own := leaf(r, l, w, skipBoth); own.Kind == KindClockRead {
@@ -2686,13 +2682,8 @@ func sinceRereadWindow(w *Window, follow bool) *Window {
 }
 
 // OffsetReadUnder is ln as a learn step whose store says timeForm
-// (integrations.TimeFormOf: the time default on) takes it: ln itself under
-// the time default; with it off (keploy.yml's mock.times: strict), a read
-// since its test began that the HTTP learn step learned in place of a
-// refusal (Learned.strictRefusal: the offset rule's own, or one of no clock
-// read in its call's window) is that refusal again, as before the default
-// was: strict checks a time by its range and provenance, and the read keeps
-// the range alone. Every other leaf is ln.
+// (integrations.TimeFormOf: the time default on) takes it: ln itself under the
+// time default. Every other leaf is ln.
 func OffsetReadUnder(ln Learned, timeForm bool) Learned {
 	if timeForm || ln.strictRefusal == nil {
 		return ln
@@ -3660,7 +3651,7 @@ func newDrift(rec, live string, w *Window, lead bool, call time.Time, zone *time
 		default:
 			script = escapedScriptWhy
 		}
-		if why := unparsed(f[0], f[1], d.clock, script); why != "" {
+		if why := unparsed(f[0], f[1], d.clock, w, script); why != "" {
 			d.unparsed = why
 			break
 		}
@@ -3826,9 +3817,19 @@ func unescapedAt(s string) (string, []int) {
 func unescapedBy(s string, track bool) (string, []int) {
 	var at []int
 	if track {
-		at = make([]int, len(s)+1)
-		for i := range at {
-			at[i] = i
+		// Guard against int overflow in len(s)+1 before allocating (CodeQL
+		// go/allocation-size-overflow); strings beyond 64 MiB fall back to
+		// overflow-safe append.
+		const maxUnescapeTrackPrealloc = 1 << 26
+		if len(s) <= maxUnescapeTrackPrealloc {
+			at = make([]int, len(s)+1)
+			for i := range at {
+				at[i] = i
+			}
+		} else {
+			for i := 0; i <= len(s); i++ {
+				at = append(at, i)
+			}
 		}
 	}
 	// Each escape on its own (a stray '%' leaves the others to decode), and
@@ -4228,29 +4229,31 @@ func appeared(dc *DriftCache, recorded, now string, at time.Time, served []Earli
 // given whole when recorded and another value in the full round stays the
 // given's, refused naming it, never learned as noise.
 func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld) (Place, bool) {
+	return appearedInWith(dc, v, at, served, raw, fol, eh, fol != nil)
+}
+
+func appearedInWith(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, raw []Raw, fol *follows, eh *earlierHeld, skipShort bool) (Place, bool) {
 	recorded := v.rec
-	// The place is where the value was sent whole, not where it was answered
-	// or sent inside a longer value (a variable is bound where the
-	// application sent it, whole): the test's own call that sent it first,
-	// else the run's where a plan binds it (callBinds); then a client test's
-	// request that sent it whole; then a call that sent it whole where no
-	// plan binds it (the pool's; the run's without the proven switch); then
-	// a call inside a longer value, the test's own first, else the run's,
-	// else another's; an answer that gave it only when no call sent it.
-	// Earliest within each.
-	// A client test's request whose JWT claim holds the value (Place.Claim)
-	// is a place to bind it, ranked after a call that sent it whole where a
-	// plan binds it and before the test's request that sent it whole
+	// The place is where the value was sent whole, not where it was answered or
+	// sent inside a longer value (a variable is bound where the application sent
+	// it, whole): the test's own call that sent it first, else the run's where a
+	// plan binds it (callBinds); then a client test's request that sent it whole;
+	// then a call that sent it whole where no plan binds it (the pool's; then a
+	// call inside a longer value, the test's own first, else the run's, else
+	// another's; an answer that gave it only when no call sent it. Earliest
+	// within each. A client test's request whose JWT claim holds the value
+	// (Place.Claim) is a place to bind it, ranked after a call that sent it whole
+	// where a plan binds it and before the test's request that sent it whole
 	// (clientWholeRank), so before a call no plan binds at (one that sent it
 	// whole where none binds it, or inside a longer value: an auth check, a
-	// forwarded token): such a call never hides the claim.
-	// A client test's request that held the one word the value changed by
-	// (Place.Word) is a place to bind that word, ranked after the test's
-	// request that sent the value whole and before such a call, for the
-	// same reason. A bindable source that sent a single token whole inside
-	// this leaf (Place.UseSteps, every surrounding byte identical) ranks
-	// next (own call, then run call, then client request), before unbindable
-	// places. rank scales placeRank by 8 so every sub-rank lies between.
+	// forwarded token): such a call never hides the claim. A client test's
+	// request that held the one word the value changed by (Place.Word) is a place
+	// to bind that word, ranked after the test's request that sent the value
+	// whole and before such a call, for the same reason. A bindable source that
+	// sent a single token whole inside this leaf (Place.UseSteps, every
+	// surrounding byte identical) ranks next (own call, then run call, then
+	// client request), before unbindable places. rank scales placeRank by 8 so
+	// every sub-rank lies between.
 	var best Place
 	rank := 8 * noPlaceRank
 	for _, e := range served {
@@ -4488,7 +4491,7 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 			}
 		}
 		for _, w := range searched {
-			if (ContainsToken(texts[0], w) || ContainsToken(texts[1], w)) && !insideAnotherID(v, x, texts, w, true) {
+			if (ContainsToken(texts[0], w) || ContainsToken(texts[1], w)) && !insideAnotherID(v, texts, w, true) {
 				field, given := dc.fieldOf(x, texts, w)
 				p := Place{Mock: x.mock, Field: field, Held: w, AtCall: atCall, noTime: x.noTime, unserved: !x.served, givenWhole: given && w == recorded}
 				p.startUp = x.swapHolds(texts[0], raw, func(own string) bool { return holdsToken(own, w) })
@@ -4514,6 +4517,16 @@ func appearedIn(dc *DriftCache, v *valueDrift, at time.Time, served []Earlier, r
 				}
 				if w == recorded {
 					return p, true
+				}
+				if skipShort && v.chanceShortSubPart(w, recorded, true) && !rawHoldsLiveGain(x, v) {
+					followed := false
+					if fol != nil && x.served && x.Live() {
+						fv, _ := fol.dc.liveAt(x, texts[0], keep, v, func(own string) bool { return holdsToken(own, p.Held) })
+						followed = fv == fFollowed
+					}
+					if !followed {
+						continue
+					}
 				}
 				if !parted {
 					part, parted = p, true
@@ -4815,10 +4828,6 @@ func placeRank(e Earlier, s Seen, whole bool) int {
 	case !whole:
 		r += clientWholeRank + 3
 	case !callBinds(e.Own, e.Run):
-		// A call that sent the value whole where no plan binds it (the
-		// run's without the proven switch, then the pool's) never hides a
-		// client test's request that binds it, whole, at a claim or at a
-		// word: the plan would refuse the find at the call.
 		r += clientWholeRank
 	}
 	return r
@@ -4836,14 +4845,12 @@ const (
 )
 
 // CallBinds says whether a plan binds a variable at the call p names, which
-// sent the value whole: the test's own call (Own), or, under the proven
-// switch, the run's (Run: the set's start-up's, or an earlier test's own
-// call). Without the switch only a test's own calls carry its variables,
-// and a mock of the pool (neither) carries none. A client test's request
+// sent the value whole: the test's own call (Own), or the run's (Run: the
+// set's start-up's, or an earlier test's own call). A client test's request
 // (Client) is no call: its test case binds there (BindAt).
 func (p Place) CallBinds() bool { return callBinds(p.Own, p.Run) }
 
-func callBinds(own, run bool) bool { return own || run && provenswitch.On() }
+func callBinds(own, run bool) bool { return own || run }
 
 // SentWhere says where in the run from's place was sent, as a reason names
 // it: in the test set's start-up (InStartUp), in an earlier test of the set
@@ -5089,9 +5096,12 @@ func rawOfNow(m *models.Mock, served bool) Raw {
 	}
 	// The payload's own text, not its JSON: a JSON string escapes what
 	// separates a value from its neighbours ("\r\n" of a RESP frame), and a
-	// value after an escape would be no token there.
+	// value after an escape would be no token there. Go struct field names of
+	// models.MockSpec (such as "postgresV3", "query", "response") are omitted
+	// so YAML/JSON schema keywords never masquerade as application data, while
+	// user-data map keys (headers, parameterStatus, BSON docs) are kept.
 	payload := dropKeys(v, 0)
-	r.rText, r.rFields = textFields(payload)
+	r.rText, r.rFields = textFieldsForSpec(payload)
 	if r.startUp {
 		for i, f := range r.rFields {
 			r.rFields[i].conn = !f.key && connFields[f.path]
@@ -5247,22 +5257,52 @@ func putBack(v interface{}, kept []keptBody) bool {
 // reached the application on record, a clock as its resTimestampMock is.
 // spec is not changed: the copy is.
 func payloadSpec(spec models.MockSpec) models.MockSpec {
+	// DNS resolution is infrastructure transport (rcode=0, qclass=1, qtype=1,
+	// TTL, container IPs), never application business data handed to the app.
+	spec.DNSReq = nil
+	spec.DNSResp = nil
 	if r := spec.HTTPResp; r != nil && r.Marks != nil {
 		c := *r
 		c.Marks = nil
 		spec.HTTPResp = &c
 	}
-	if pg := spec.PostgresV3; pg != nil && pg.Query != nil {
-		q := *pg.Query
-		q.InvocationID = ""
-		if r := q.Response; r != nil && (r.TimeZone != "" || r.DateStyle != "" || r.IntervalStyle != "") {
-			c := *r
-			c.TimeZone, c.DateStyle, c.IntervalStyle = "", "", ""
-			q.Response = &c
-		}
-		q.SQLNormalized = pgMarkersBlanked(q.SQLNormalized, len(q.BindValues)+len(q.Literals))
+	if pg := spec.PostgresV3; pg != nil {
 		p := *pg
-		p.Query = &q
+		// Keploy's internal mock discriminator ("query", "session", "catalog",
+		// "data", "generator") is never application data.
+		p.Type = ""
+		if p.Session != nil {
+			s := *p.Session
+			// Wire handshake framing (3.0, S/N, observed auth mode) is never
+			// application data; keep ServerVersion, ParameterStatus, and
+			// BackendProcessID/BackendSecretKey (connFields).
+			s.ProtocolVersion = ""
+			s.SSLResponse = ""
+			s.ObservedAuthMode = ""
+			p.Session = &s
+		}
+		if p.Query != nil {
+			q := *p.Query
+			q.Class = ""
+			q.Lifetime = ""
+			q.SQLAstHash = ""
+			q.ParamOIDs = nil
+			q.VolatilePositions = nil
+			q.InvocationID = ""
+			q.PrecedingTxState = ""
+			q.BindFormats = nil
+			q.ResultFormats = nil
+			if r := q.Response; r != nil && (r.TimeZone != "" || r.DateStyle != "" || r.IntervalStyle != "" || len(r.RowDescription) > 0) {
+				c := *r
+				c.TimeZone, c.DateStyle, c.IntervalStyle = "", "", ""
+				// RowDescription carries Postgres wire column metadata (typeOid,
+				// tableOid, typeSize, format), never application row values.
+				c.RowDescription = nil
+				q.Response = &c
+			}
+			q.SQLNormalized = pgMarkersBlanked(q.SQLNormalized, len(q.BindValues)+len(q.Literals))
+			p.Query = &q
+		}
 		spec.PostgresV3 = &p
 	}
 	if len(spec.MongoRequests) > 0 {
@@ -5284,16 +5324,14 @@ func payloadSpec(spec models.MockSpec) models.MockSpec {
 	if len(spec.MySQLRequests) > 0 {
 		reqs := make([]mysql.Request, len(spec.MySQLRequests))
 		for i, r := range spec.MySQLRequests {
-			r.Header = unframed(r.Header)
-			reqs[i] = r
+			reqs[i] = stripMySQLRequestPayload(r)
 		}
 		spec.MySQLRequests = reqs
 	}
 	if len(spec.MySQLResponses) > 0 {
 		resps := make([]mysql.Response, len(spec.MySQLResponses))
 		for i, r := range spec.MySQLResponses {
-			r.Header = unframed(r.Header)
-			resps[i] = r
+			resps[i] = stripMySQLResponsePayload(r)
 		}
 		spec.MySQLResponses = resps
 	}
@@ -5309,40 +5347,162 @@ func unframed(p *mysql.PacketInfo) *mysql.PacketInfo {
 	return &mysql.PacketInfo{Type: p.Type}
 }
 
-// textOf writes v's keys and scalars to sb, each on a line of its own, in a
-// stable order.
-func textOf(v interface{}, sb *strings.Builder) {
-	switch t := v.(type) {
-	case map[string]interface{}:
-		keys := make([]string, 0, len(t))
-		for k := range t {
-			keys = append(keys, k)
+// stripMySQLRequestPayload returns a shallow copy of r with wire framing
+// metadata stripped while keeping application query/parameter data intact.
+func stripMySQLRequestPayload(r mysql.Request) mysql.Request {
+	r.Header = unframed(r.Header)
+	switch msg := r.Message.(type) {
+	case *mysql.QueryPacket:
+		if msg != nil {
+			r.Message = map[string]interface{}{
+				"query":      msg.Query,
+				"parameters": stripMySQLParams(msg.Parameters),
+			}
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			sb.WriteString(k)
-			sb.WriteByte('\n')
-			textOf(t[k], sb)
+	case *mysql.StmtExecutePacket:
+		if msg != nil {
+			r.Message = map[string]interface{}{
+				"statement_id": msg.StatementID,
+				"parameters":   stripMySQLParams(msg.Parameters),
+			}
 		}
-	case []interface{}:
-		for _, child := range t {
-			textOf(child, sb)
-		}
-	case string:
-		sb.WriteString(t)
-		sb.WriteByte('\n')
-	case json.Number:
-		sb.WriteString(t.String())
-		sb.WriteByte('\n')
-	case bool:
-		sb.WriteString(strconv.FormatBool(t))
-		sb.WriteByte('\n')
 	}
+	return r
+}
+
+func stripMySQLParams(params []mysql.Parameter) []interface{} {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make([]interface{}, len(params))
+	for i, p := range params {
+		out[i] = p.Value
+	}
+	return out
+}
+
+// stripMySQLResponsePayload returns a shallow copy of r with MySQL wire
+// framing and column-definition schema metadata stripped (analogous to
+// PostgresV3's RowDescription stripping) while preserving all application
+// row values, column names, LastInsertID/AffectedRows, and error messages.
+func stripMySQLResponsePayload(r mysql.Response) mysql.Response {
+	r.Header = unframed(r.Header)
+	if r.Message != nil {
+		// When Message holds the decoded response, Payload is duplicate raw
+		// wire bytes and only inflates WarmSet memory and CPU.
+		r.Payload = ""
+	}
+	switch msg := r.Message.(type) {
+	case *mysql.TextResultSet:
+		if msg != nil {
+			r.Message = stripMySQLRows(len(msg.Rows), func(i int) []mysql.ColumnEntry {
+				if msg.Rows[i] == nil {
+					return nil
+				}
+				return msg.Rows[i].Values
+			})
+		}
+	case *mysql.BinaryProtocolResultSet:
+		if msg != nil {
+			r.Message = stripMySQLRows(len(msg.Rows), func(i int) []mysql.ColumnEntry {
+				if msg.Rows[i] == nil {
+					return nil
+				}
+				return msg.Rows[i].Values
+			})
+		}
+	}
+	return r
+}
+
+func stripMySQLRows(n int, rowValues func(int) []mysql.ColumnEntry) map[string]interface{} {
+	if n == 0 {
+		return nil
+	}
+	rows := make([]map[string]interface{}, 0, n)
+	for i := 0; i < n; i++ {
+		vals := rowValues(i)
+		if len(vals) == 0 {
+			continue
+		}
+		row := make(map[string]interface{}, len(vals))
+		for j, cell := range vals {
+			if cell.Value == nil {
+				continue
+			}
+			k := cell.Name
+			if k == "" {
+				k = strconv.Itoa(j)
+			}
+			row[k] = cell.Value
+		}
+		if len(row) > 0 {
+			rows = append(rows, row)
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return map[string]interface{}{"rows": rows}
+}
+
+// textOf writes a decoded models.MockSpec payload's non-struct keys and scalars
+// to sb, each on a line of its own, in a stable order — matching textFieldsForSpec.
+func textOf(v interface{}, sb *strings.Builder) {
+	var walk func(v interface{}, path string)
+	walk = func(v interface{}, path string) {
+		switch t := v.(type) {
+		case map[string]interface{}:
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				p := k
+				if path != "" {
+					p = path + "." + k
+				}
+				if !isSpecStructPath(p) {
+					sb.WriteString(k)
+					sb.WriteByte('\n')
+				}
+				walk(t[k], p)
+			}
+		case []interface{}:
+			for i, child := range t {
+				walk(child, path+"["+strconv.Itoa(i)+"]")
+			}
+		case string:
+			sb.WriteString(t)
+			sb.WriteByte('\n')
+		case json.Number:
+			sb.WriteString(t.String())
+			sb.WriteByte('\n')
+		case bool:
+			sb.WriteString(strconv.FormatBool(t))
+			sb.WriteByte('\n')
+		}
+	}
+	walk(v, "")
 }
 
 // textFields is v's text as textOf writes it, with where each of its
 // scalars and keys stands in it (rawField).
 func textFields(v interface{}) (string, []rawField) {
+	return textFieldsWithFilter(v, false)
+}
+
+// textFieldsForSpec is textFields for a decoded models.MockSpec payload:
+// Go struct field names of models.MockSpec (such as "postgresV3", "query",
+// "response") are omitted from the text and field slice so Keploy's own YAML
+// schema keywords never match as data handed to the app, while map keys that
+// carry real user data (HTTP headers, parameterStatus, BSON/JSON keys) remain.
+func textFieldsForSpec(v interface{}) (string, []rawField) {
+	return textFieldsWithFilter(v, true)
+}
+
+func textFieldsWithFilter(v interface{}, skipSpecStructKeys bool) (string, []rawField) {
 	var sb strings.Builder
 	var fields []rawField
 	var walk func(v interface{}, path string)
@@ -5365,7 +5525,9 @@ func textFields(v interface{}) (string, []rawField) {
 				if path != "" {
 					p = path + "." + k
 				}
-				scalar(k, p, true)
+				if !skipSpecStructKeys || !isSpecStructPath(p) {
+					scalar(k, p, true)
+				}
 				walk(t[k], p)
 			}
 		case []interface{}:
@@ -5382,6 +5544,85 @@ func textFields(v interface{}) (string, []rawField) {
 	}
 	walk(v, "")
 	return sb.String(), fields
+}
+
+var (
+	specStructPathsOnce sync.Once
+	specStructPathsMap  map[string]bool
+)
+
+func specStructPaths() map[string]bool {
+	specStructPathsOnce.Do(func() {
+		specStructPathsMap = make(map[string]bool)
+		collectStructJSONPaths(reflect.TypeOf(models.MockSpec{}), "", make(map[reflect.Type]bool), specStructPathsMap)
+	})
+	return specStructPathsMap
+}
+
+func collectStructJSONPaths(t reflect.Type, prefix string, active map[reflect.Type]bool, out map[string]bool) {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || active[t] {
+		return
+	}
+	active[t] = true
+	defer delete(active, t)
+
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.IsExported() {
+			continue
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" && sf.Anonymous {
+			collectStructJSONPaths(sf.Type, prefix, active, out)
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		p := name
+		if prefix != "" {
+			p = prefix + "." + name
+		}
+		out[p] = true
+		ft := sf.Type
+		for ft.Kind() == reflect.Pointer || ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct {
+			collectStructJSONPaths(ft, p, active, out)
+		}
+	}
+}
+
+func isSpecStructPath(path string) bool {
+	if !strings.ContainsRune(path, '[') {
+		return specStructPaths()[path]
+	}
+	var b strings.Builder
+	b.Grow(len(path))
+	inBracket := false
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == '[' {
+			inBracket = true
+			continue
+		}
+		if inBracket {
+			if c == ']' {
+				inBracket = false
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return specStructPaths()[b.String()]
 }
 
 // fieldOf is the field of x's text, as searched (texts: its text and its
@@ -5937,6 +6178,148 @@ func (d *valueDrift) readIDParts(forms [][2]string) {
 	}
 }
 
+// minSubPartLen is the minimum rune length for a sub-word or sub-piece sliced
+// out of a longer multi-part value that changed in multiple non-clock words
+// (e.g. a random decimal "123.45" -> "789.12", numeric "12.34" -> "56.78", IP,
+// JSONB with multiple random fields, or composite random token) to be treated
+// as provenance against earlier places or payloads. Whole-value matches
+// (part == whole), single-word counter/prefix drifts ("k-1" -> "k-3",
+// "batch-00" -> "batch-07", "q-1" -> "q-2"), timestamps/instants, and decoded
+// runs are never suppressed.
+const minSubPartLen = 3
+
+// instantWordSet returns whether any instant span covers all of s, and the
+// set of isWord tokens inside every instant span of s.
+func instantWordSet(s string) (whole bool, words map[string]bool) {
+	spans := instantSpans(s)
+	if len(spans) == 0 {
+		return false, nil
+	}
+	words = map[string]bool{}
+	for _, sp := range spans {
+		if sp.start == 0 && sp.end == len(s) {
+			whole = true
+		}
+		for w := range tokensBy(s[sp.start:sp.end], isWord) {
+			words[w] = true
+		}
+	}
+	return whole, words
+}
+
+func (v *valueDrift) inInstantToken(t string, recorded bool) bool {
+	if len(v.instants) == 0 {
+		return false
+	}
+	s := v.rec
+	if !recorded {
+		s = v.live
+	}
+	_, words := instantWordSet(s)
+	return words[t]
+}
+
+func isClockToken(part string, recorded bool, cs clockSet) bool {
+	if clockSide(part, recorded, []clockSet{cs}) {
+		return true
+	}
+	for w := range tokensBy(part, isWord) {
+		if clockSide(w, recorded, []clockSet{cs}) {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *valueDrift) hasMultipleChangedWords() bool {
+	if v.clock.whole || len(v.lost) == 0 || len(v.gained) == 0 {
+		return false
+	}
+	recSet := tokensBy(v.rec, isWord)
+	liveSet := tokensBy(v.live, isWord)
+	if (v.decoded || len(v.instants) > 0) && (len(recSet) < 4 || len(liveSet) < 4) {
+		return false
+	}
+	var recInstWords, liveInstWords map[string]bool
+	if len(v.instants) > 0 {
+		recWhole, rw := instantWordSet(v.rec)
+		liveWhole, lw := instantWordSet(v.live)
+		if recWhole || liveWhole {
+			return false
+		}
+		recInstWords, liveInstWords = rw, lw
+	}
+	recChanged := 0
+	for t := range recSet {
+		if !liveSet[t] && !isClockToken(t, true, v.clock) && !recInstWords[t] {
+			recChanged++
+			if recChanged >= 2 {
+				break
+			}
+		}
+	}
+	if recChanged < 2 {
+		return false
+	}
+	liveChanged := 0
+	for t := range liveSet {
+		if !recSet[t] && !isClockToken(t, false, v.clock) && !liveInstWords[t] {
+			liveChanged++
+			if liveChanged >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// subPartCountsAsEvidence reports whether a sub-word or sub-piece sliced out
+// of a longer multi-part value carries enough length and entropy to count as
+// provenance evidence (>= minSubPartLen runes AND >= unreadFloorBits bits).
+// 1-2 character fragments carry at most 2*log2(36) ≈ 10.34 bits (< 11 bits),
+// while 3+ letters/hex or 4+ digits cross both thresholds.
+func subPartCountsAsEvidence(part string) bool {
+	return utf8.RuneCountInString(part) >= minSubPartLen && wordBits(part) >= unreadFloorBits
+}
+
+func (v *valueDrift) chanceShortSubPart(part, whole string, recorded bool) bool {
+	if part == whole || subPartCountsAsEvidence(part) {
+		return false
+	}
+	if isClockToken(part, recorded, v.clock) || v.inInstantToken(part, recorded) {
+		return false
+	}
+	if v.decoded && !tokensBy(whole, isWord)[part] && !tokensBy(whole, wordByte)[part] {
+		return false
+	}
+	return v.hasMultipleChangedWords()
+}
+
+// rawHoldsLiveGain reports whether x was served with a stated live view that
+// holds an evidence-sized word v gained (subPartCountsAsEvidence), showing x
+// co-drifted with v rather than colliding by chance on a 1-2 character
+// sub-part.
+func rawHoldsLiveGain(x Raw, v *valueDrift) bool {
+	if !x.served || !x.Live() {
+		return false
+	}
+	liveText := x.live.payload().text
+	if liveText == "" {
+		return false
+	}
+	for i := range readings {
+		for g := range v.gained[i] {
+			if !subPartCountsAsEvidence(g) {
+				continue
+			}
+			if ContainsToken(liveText, g) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // randomTokenChanceMaxLen is the maximum length of a delimiter-split sub-word
 // inside an opaque base64url random token that pruneRandomTokenSubWords treats
 // as a chance fragment (1-3 characters, such as "a" or "x9" between '-'/'_'
@@ -6024,26 +6407,40 @@ func (d *valueDrift) pruneRandomTokenSubWords() {
 }
 
 // insideAnotherID reports whether t, a word of value v (recorded, or as it
-// stands now) found in x, an earlier recording record's full round never
-// served, is no source of v there: t stands in v only inside ids that
-// changed whole (idParts), and x's searched texts hold it only inside other
-// ids (heldAsID): ids that hold no other word of v's id around it. An id
-// that changed in every word was made or copied as one; F gave no view of x
-// to show the word was copied from there (a served one's view decides it:
-// follows), and a word inside an id that shares no other word with v's is
-// not v's id. Where x holds the word as an id of its own, or inside an id
+// stands now) found in x, an earlier recording (served or unserved), is no
+// source of v there: t stands in v only inside ids that changed whole
+// (idParts), and x's searched texts hold it only inside other ids
+// (heldAsID): ids that hold no other word of v's id around it. An id that
+// changed in every word was made or copied as one, so a colliding sub-word
+// (such as a 4-hex group of a random v4 UUID) inside an unrelated id is no
+// source of v. Where x holds the word as an id of its own, or inside an id
 // that holds another word of v's id (v's id whole, or a part of it), or
 // v's id kept a word, x stays a candidate source.
-func insideAnotherID(v *valueDrift, x Raw, texts [2]string, t string, recorded bool) bool {
+func insideAnotherID(v *valueDrift, texts [2]string, t string, recorded bool) bool {
 	side := 1
 	if recorded {
 		side = 0
 	}
 	others, ok := v.idParts[side][t]
-	if x.served || !ok {
+	if !ok {
 		return false
 	}
 	return !heldAsID(texts[0], t, others) && !heldAsID(texts[1], t, others)
+}
+
+// wordInsideAnotherID reports whether w, a changed word of d (on side
+// recorded), stands in d only inside ids that changed whole (idParts) and
+// text holds w only inside unrelated ids (!heldAsID).
+func (d *valueDrift) wordInsideAnotherID(text, w string, recorded bool) bool {
+	side := 1
+	if recorded {
+		side = 0
+	}
+	others, ok := d.idParts[side][w]
+	if !ok {
+		return false
+	}
+	return !heldAsID(text, w, others)
 }
 
 // heldAsID reports whether s holds the word t as an id of its own, or

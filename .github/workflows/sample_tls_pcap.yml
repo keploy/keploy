@@ -80,9 +80,6 @@ jobs:
           - name: capture-only
             flags: "--capture-packets"
             description: "default record path; parsers handle protocol-aware MITM"
-          - name: with-opportunistic
-            flags: "--capture-packets --opportunistic-tls-intercept"
-            description: "peek-and-hijack passthrough; no parser dispatch after MITM"
         # Upstream TLS verification gets TWO extra jobs, not a third column.
         # A third `mode` entry would fan out across all three binary configs
         # for coverage a single run already gives: the flag is read once, by
@@ -119,14 +116,6 @@ jobs:
               name: verify-upstream
               flags: "--capture-packets --upstream-tls-verify"
               description: "keploy verifies the real upstream's certificate on the default record path"
-          - config:
-              job: record_build_replay_build
-              record_src: build
-              replay_src: build
-            mode:
-              name: verify-upstream-opportunistic
-              flags: "--capture-packets --opportunistic-tls-intercept --upstream-tls-verify"
-              description: "keploy verifies the real upstream's certificate on the peek-and-hijack path"
     name: ${{ matrix.config.job }} (${{ matrix.mode.name }})
     steps:
       - name: Checkout keploy repository

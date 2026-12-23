@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -202,7 +201,6 @@ func TestPtRecorder_2xxFirstDropsRest(t *testing.T) {
 // (keploy record and keploy test keep them until they read mock.real; keploy
 // mock's CLI clears them).
 func TestPassThroughEgressDecisionUnderTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	u := &url.URL{Path: "/v1/traces"}
 	opts := models.OutgoingOptions{PassThroughPorts: []models.PassThroughRule{{Port: 9999, Mode: models.PassThroughSkip}}}
 	if _, ok := passThroughEgressDecision(opts, "app", 9999, "POST", &url.URL{Path: "/x"}, nil); !ok {
@@ -233,63 +231,54 @@ func TestDecodeHTTP_ElasticAPMIntakePassThrough(t *testing.T) {
 
 	cases := []struct {
 		name       string
-		proven     bool
 		req        string
 		port       uint
 		wantPrefix string
 	}{
 		{
 			name:       "proven unset NDJSON on 443",
-			proven:     false,
 			req:        fmt.Sprintf("POST /intake/v2/events HTTP/1.1\r\nHost: apm.example.com\r\nContent-Type: application/x-ndjson\r\nContent-Length: %d\r\n\r\n%s", len(ndjsonBody), ndjsonBody),
 			port:       443,
 			wantPrefix: "HTTP/1.1 200",
 		},
 		{
 			name:       "proven unset default port 8200",
-			proven:     false,
 			req:        fmt.Sprintf("POST /intake/v2/events HTTP/1.1\r\nHost: apm-server:8200\r\nContent-Length: %d\r\n\r\n%s", len(ndjsonBody), ndjsonBody),
 			port:       8200,
 			wantPrefix: "HTTP/1.1 200",
 		},
 		{
 			name:       "proven unset app JSON on 8080 stays dependency",
-			proven:     false,
 			req:        fmt.Sprintf("POST /intake/v2/events HTTP/1.1\r\nHost: app:8080\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(jsonBody), jsonBody),
 			port:       8080,
 			wantPrefix: "HTTP/1.1 502",
 		},
 		{
 			name:       "proven unset OpenBao POST on port 8200 stays dependency",
-			proven:     false,
 			req:        fmt.Sprintf("POST /v1/transit/encrypt/k HTTP/1.1\r\nHost: openbao:8200\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(baoBody), baoBody),
 			port:       8200,
 			wantPrefix: "HTTP/1.1 502",
 		},
 		{
 			name:       "proven on NDJSON on 443",
-			proven:     true,
 			req:        fmt.Sprintf("POST /intake/v2/events HTTP/1.1\r\nHost: apm.example.com\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(ndjsonBody), ndjsonBody),
 			port:       443,
 			wantPrefix: "HTTP/1.1 200",
 		},
 		{
 			name:       "proven on default port 8200",
-			proven:     true,
 			req:        fmt.Sprintf("POST /intake/v2/events HTTP/1.1\r\nHost: apm-server:8200\r\nContent-Length: %d\r\n\r\n%s", len(ndjsonBody), ndjsonBody),
 			port:       8200,
 			wantPrefix: "HTTP/1.1 200",
 		},
 		{
 			name:       "proven on app JSON on 8080 stays dependency",
-			proven:     true,
 			req:        fmt.Sprintf("POST /intake/v2/events HTTP/1.1\r\nHost: app:8080\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(jsonBody), jsonBody),
 			port:       8080,
 			wantPrefix: "HTTP/1.1 502",
 		},
 		{
 			name:       "proven on OpenBao POST on port 8200 stays dependency",
-			proven:     true,
 			req:        fmt.Sprintf("POST /v1/transit/encrypt/k HTTP/1.1\r\nHost: openbao:8200\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(baoBody), baoBody),
 			port:       8200,
 			wantPrefix: "HTTP/1.1 502",
@@ -298,11 +287,6 @@ func TestDecodeHTTP_ElasticAPMIntakePassThrough(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.proven {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
 			app, proxy := tcpPair(t)
 			h := &HTTP{Logger: zap.NewNop()}
 			ctx, cancel := context.WithCancel(context.Background())

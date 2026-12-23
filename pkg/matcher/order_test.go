@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
-
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func decodeArray(t *testing.T, s string) []interface{} {
@@ -148,12 +146,10 @@ func TestArrayReorderedRefusesAnExplainableDriftRatherThanGreening(t *testing.T)
 }
 
 func TestResponseIgnoreOrdering(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	if !ResponseIgnoreOrdering(true) || ResponseIgnoreOrdering(false) {
-		t.Fatal("switch off: the configured ignoreOrdering must pass through unchanged")
+	if !ResponseIgnoreOrdering(true) {
+		t.Fatal("ResponseIgnoreOrdering(true) must stay true so test.ignoreOrdering keeps working")
 	}
-	t.Setenv(provenswitch.Env, "1")
-	if ResponseIgnoreOrdering(true) {
-		t.Fatal("KEPLOY_PROVEN=1: response arrays must be compared in order even with test.ignoreOrdering on")
+	if ResponseIgnoreOrdering(false) {
+		t.Fatal("ResponseIgnoreOrdering(false) must stay false so order-sensitive comparisons enforce order")
 	}
 }

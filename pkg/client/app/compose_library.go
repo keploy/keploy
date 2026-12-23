@@ -144,10 +144,19 @@ func (a *App) runComposeInProcess(ctx context.Context, composeDown func()) utils
 	// rather than the App's own logger, which may have been created before
 	// the CLI raised the level.
 	composeOut := io.Writer(os.Stdout)
-	if log.IsQuietMode() {
+	composeErr := io.Writer(os.Stderr)
+	if utils.ChildOutputSuppressed(ctx) {
+		if capW := utils.ChildOutputCapture(ctx); capW != nil {
+			composeOut = capW
+			composeErr = capW
+		} else {
+			composeOut = io.Discard
+			composeErr = io.Discard
+		}
+	} else if log.IsQuietMode() {
 		composeOut = io.Discard
 	}
-	err = runner.Up(upCtx, opts, composeOut, os.Stderr)
+	err = runner.Up(upCtx, opts, composeOut, composeErr)
 	close(upDone)
 
 	// Wait for the teardown to finish before returning.

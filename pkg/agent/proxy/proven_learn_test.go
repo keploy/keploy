@@ -21,7 +21,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -80,7 +79,6 @@ func post(body string) string {
 // A request the learn step refuses on the order rule is a miss of its test,
 // with its reason and the candidate it refused: judging's unstable_order.
 func TestALearnStepMissCarriesItsReason(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	p.ContinueTestErrorCapture()
@@ -104,7 +102,6 @@ func TestALearnStepMissCarriesItsReason(t *testing.T) {
 // from, and the consumed mock carries what was learned, which the replay
 // writes onto the recording; the echo is rendered into the answer.
 func TestALearnStepPairingAnswersAndLearns(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	p.ContinueTestErrorCapture()
@@ -130,7 +127,6 @@ func TestALearnStepPairingAnswersAndLearns(t *testing.T) {
 // where it is used and where it is bound (Binds), which the replay writes onto
 // both recordings.
 func TestALearnStepFollowsAVariableAcrossCalls(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	p.ContinueTestErrorCapture()
@@ -255,7 +251,6 @@ func r3States(mm *MockManager) map[string]models.MockState {
 // mapping names (or recorded in its window); another test's is never paired,
 // even in a full record (the round-3 reviewer's repro).
 func TestALearnStepNeverPairsAnotherTestsRecording(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -288,7 +283,6 @@ func TestALearnStepNeverPairsAnotherTestsRecording(t *testing.T) {
 // moved, still finds its earlier places in what test 1 served: the id that
 // flowed from test 1's create is refused, never learned as noise.
 func TestALearnStepLateCallKeepsItsEarlierPlaces(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -331,7 +325,6 @@ func TestALearnStepLateCallKeepsItsEarlierPlaces(t *testing.T) {
 func TestALearnStepReadsWhatTheStoreServedBeforeTheTestAsGiven(t *testing.T) {
 	for _, where := range []string{"at the start-up", "in the previous test", "the first before the test, the second in it"} {
 		t.Run(where, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			now := time.Now()
@@ -400,7 +393,6 @@ func TestALearnStepReadsWhatTheStoreServedBeforeTheTestAsGiven(t *testing.T) {
 // state, not on the pooled recording. (A test's own mock answers one call of
 // its test: TestALearnStepOwnMockAnswersOnceSoTheNextIsPaired.)
 func TestALearnStepReusedMockWithAnEchoAnswersAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -434,7 +426,6 @@ func TestALearnStepReusedMockWithAnEchoAnswersAgain(t *testing.T) {
 // carrying what was learned: the consumed state has neither the echo
 // variable nor any learned noise, so the recording never gets it.
 func TestALearnStepStartupTierMockKeepsWhatWasLearned(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -471,7 +462,6 @@ func TestALearnStepStartupTierMockKeepsWhatWasLearned(t *testing.T) {
 // the consumed state ends with the rid echo alone: the path echo F served
 // with is never written, and the next replay misses the first call.
 func TestALearnStepReusedMockKeepsEveryEchoItWasServedWith(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -506,7 +496,6 @@ func TestALearnStepReusedMockKeepsEveryEchoItWasServedWith(t *testing.T) {
 // (LearnPool false), which design §7.5 says never changes the pool, and the
 // start-up mock may carry that test's variables.
 func TestALearnStepStartupMockIsNotTheOpenTestsOwn(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -541,7 +530,6 @@ func TestALearnStepStartupMockIsNotTheOpenTestsOwn(t *testing.T) {
 // the variable bound at mock-a. So CI refuses a second call that sends
 // another id than the first.
 func TestALearnStepOwnMockAnswersOnceSoTheNextIsPaired(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -592,7 +580,6 @@ func TestALearnStepOwnMockAnswersOnceSoTheNextIsPaired(t *testing.T) {
 // (request_changed), as the mocks served before test 2 began do not: it is
 // learned as a read of the clock.
 func TestALearnStepAnotherTestsVisibleRecordingIsNoSource(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	p.learnTracker.SetAppClock(func(r time.Time) (time.Time, bool) { return r, true })
@@ -634,7 +621,6 @@ func TestALearnStepAnotherTestsVisibleRecordingIsNoSource(t *testing.T) {
 // with the first call's, next to a fresh span in both: it flowed, so the
 // call is refused, never learned as noise.
 func TestALearnStepATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -671,7 +657,6 @@ func TestALearnStepATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
 // (same method, host and segment count), which would learn the path segment
 // that tells the endpoints apart as noise onto that other recording.
 func TestALearnStepAnExtraIdenticalCallIsAMiss(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -706,7 +691,6 @@ func TestALearnStepAnExtraIdenticalCallIsAMiss(t *testing.T) {
 // over a group that answering shrinks: 1, 2, 3, so the report is the one
 // recorded and nothing is learned on it.
 func TestALearnStepOwnRecordingsAnswerInRecordedOrder(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -750,7 +734,6 @@ func TestALearnStepOwnRecordingsAnswerInRecordedOrder(t *testing.T) {
 // than recorded, a miss, never paired with the farther key-mate of another
 // endpoint (which would learn the path segment that tells them apart).
 func TestALearnStepAConsumedPerTestMockStillCompetes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -785,7 +768,6 @@ func TestALearnStepAConsumedPerTestMockStillCompetes(t *testing.T) {
 // own: it answers any number of the test's identical requests, as the pool
 // does (design §5.2), and is never paired.
 func TestALearnStepAProtocolPhaseMockAnswersAgain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -817,7 +799,6 @@ func TestALearnStepAProtocolPhaseMockAnswersAgain(t *testing.T) {
 // miss, and the same-key recording of another endpoint is never paired
 // (gone spent mocks still compete), under -race.
 func TestALearnStepConcurrentExtraCallsOnPerTestMocks(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, calls := range []int{3, 5, 8} {
 		for round := 0; round < 5; round++ {
 			p := startedDrainProxy(t, 100)
@@ -943,7 +924,6 @@ func TestANewSessionPlacesNoRecordingByTheLastSessionsWindows(t *testing.T) {
 // learn step learned as a variable rides the consumed mock's state, as on
 // every other door: persistLearned writes it onto the recording.
 func TestALearnStepVariableRidesExactServing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, exact := range []bool{false, true} {
 		p := startedDrainProxy(t, 100)
 		p.learnTracker = learn.NewTracker()
@@ -992,7 +972,6 @@ func TestALearnStepVariableRidesExactServing(t *testing.T) {
 // pool's, the on-disk ones too (MockManager.RecordedBefore over the agent's
 // DiskMocks), and the token came from the login.
 func TestAPoolMocksEarlierPlacesAreReadFromTheDiskToo(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	base := time.Now().Add(-time.Hour)
@@ -1032,7 +1011,6 @@ func TestAPoolMocksEarlierPlacesAreReadFromTheDiskToo(t *testing.T) {
 // row of another test the agent keeps on disk is no earlier place of it, so
 // a value that coincides with one is still learned.
 func TestATestsOwnCallIsNotRefusedForAnotherTestsRowOnDisk(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	base := time.Now().Add(-time.Hour)
@@ -1080,7 +1058,6 @@ func TestATestsOwnCallIsNotRefusedForAnotherTestsRowOnDisk(t *testing.T) {
 // or not that header is its server's stamp. The instants are fixed in UTC,
 // so the row reads the same in every zone.
 func TestAStartUpPoolCallsClockReadIsReadInTheWindowDecodeHTTPEnds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	iso := func(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z07:00") }
 	rec := time.Date(2026, 10, 20, 15, 49, 55, 0, time.UTC)
 	for _, tc := range []struct {
@@ -1140,7 +1117,6 @@ func TestAStartUpPoolCallsClockReadIsReadInTheWindowDecodeHTTPEnds(t *testing.T)
 // none (a keploy older than its agent), the call is refused for the request
 // it could not read, never learned as noise.
 func TestALearnStepRefusesAPickFromTheTestCasesRequest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	book := func() *models.Mock {
 		m := batchMock()
 		m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body = "/book", `{"slot":"11:14"}`
@@ -1176,14 +1152,6 @@ func TestALearnStepRefusesAPickFromTheTestCasesRequest(t *testing.T) {
 			}
 		})
 	}
-	// With the switch off, nothing is handed.
-	t.Setenv(provenswitch.Env, "0")
-	p := &Proxy{learnTracker: learn.NewTracker()}
-	p.learnTracker.Begin()
-	p.TakeTestRequest(slots)
-	if _, earlier, _, _ := p.learnTracker.Test(); len(earlier) != 0 {
-		t.Fatalf("switch off, the tracker holds %+v", earlier)
-	}
 }
 
 // The test case's request carries where the test began in its recording
@@ -1204,10 +1172,9 @@ func TestTheTestCasesRecordedBeginReachesTheLearnStepsWindow(t *testing.T) {
 		{"handed its recorded begin", "1", &models.TestRequest{Test: "test-1", RecordedAt: recBegin}, recBegin},
 		{"a request of none", "1", &models.TestRequest{Test: "test-1"}, time.Time{}},
 		{"handed none", "1", nil, time.Time{}},
-		{"the switch off", "0", &models.TestRequest{Test: "test-1", RecordedAt: recBegin}, time.Time{}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, c.on)
+			_ = c.on
 			start := time.Now()
 			p := &Proxy{learnTracker: learn.NewTracker()}
 			p.learnTracker.SetAppClock(func(r time.Time) (time.Time, bool) { return r, true })
@@ -1246,45 +1213,40 @@ func TestAMockModeAgentsLearnStepReadsClientTests(t *testing.T) {
 // (TakeRecordedBegin; learn.Tracker.RecordedBegin): the test's first call
 // has a window from it. With the switch off it is given nothing.
 func TestAMockModeAgentsLearnStepReadsTheAppsZoneAndATestsRecordedBegin(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		t.Run(map[bool]string{true: "switch on", false: "switch off"}[on], func(t *testing.T) {
-			t.Setenv(provenswitch.Env, map[bool]string{true: "1", false: ""}[on])
-			cfg := config.New()
-			cfg.Agent.MockMode = true
-			p := New(zap.NewNop(), fakeDestInfo{}, cfg)
-			// The agent's own zone, with its name where its TZ or
-			// /etc/localtime gives one (learn.ReadZone), so a learning that
-			// depends on it names it; it writes Go's time.Local's offsets.
-			tz, tzSet := os.LookupEnv("TZ")
-			want, err := learn.ReadZone("/", tz, tzSet)
-			if err != nil {
-				want = time.Local
-			}
-			got := p.learnTracker.Drifts().Zone()
-			if got == nil || got.String() != want.String() {
-				t.Fatalf("the learn step's zone %v; want the agent's own, %v", got, want)
-			}
-			for _, at := range []time.Time{time.Now(), time.Now().AddDate(0, 6, 0)} {
-				_, g := at.In(got).Zone()
-				_, l := at.In(time.Local).Zone()
-				if g != l {
-					t.Fatalf("the learn step's zone %v writes offset %d at %s; Go's time.Local %d", got, g, at, l)
-				}
-			}
-			rec := time.Date(2026, 10, 22, 11, 14, 15, 0, time.UTC)
-			paired := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: rec.Add(time.Second)}}
-			p.learnTracker.SetAppClock(func(r time.Time) (time.Time, bool) { return r, true })
-			p.TakeRecordedBegin(rec)
-			began := time.Now()
-			p.learnTracker.BeginAt(began)
-			w := p.learnTracker.CallWindowFrom(time.Time{}, paired, began.Add(time.Millisecond))
-			if on && (w == nil || !w.Rec.From.Equal(rec)) {
-				t.Fatalf("window %+v; want one from the test's recorded begin", w)
-			}
-			if !on && w != nil {
-				t.Fatalf("switch off: window %+v; want none", w)
-			}
-		})
+	cfg := config.New()
+	cfg.Agent.MockMode = true
+	p := New(zap.NewNop(), fakeDestInfo{}, cfg)
+	// The agent's own zone, with its name where its TZ or
+	// /etc/localtime gives one (learn.ReadZone), so a learning that
+	// depends on it names it; it writes Go's time.Local's offsets.
+	tz, tzSet := os.LookupEnv("TZ")
+	want, err := learn.ReadZone("/", tz, tzSet)
+	if err != nil {
+		want = time.Local
+	}
+	got := p.learnTracker.Drifts().Zone()
+	if got == nil || got.String() != want.String() {
+		t.Fatalf("the learn step's zone %v; want the agent's own, %v", got, want)
+	}
+	for _, at := range []time.Time{time.Now(), time.Now().AddDate(0, 6, 0)} {
+		_, g := at.In(got).Zone()
+		_, l := at.In(time.Local).Zone()
+		if g != l {
+			t.Fatalf("the learn step's zone %v writes offset %d at %s; Go's time.Local %d", got, g, at, l)
+		}
+	}
+	rec := time.Date(2026, 10, 22, 11, 14, 15, 0, time.UTC)
+	paired := &models.Mock{Name: "mock-1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: rec.Add(time.Second)}}
+	p.learnTracker.SetAppClock(func(r time.Time) (time.Time, bool) { return r, true })
+	p.TakeRecordedBegin(rec)
+	began := time.Now()
+	p.learnTracker.BeginAt(began)
+	w := p.learnTracker.CallWindowFrom(time.Time{}, paired, began.Add(time.Millisecond))
+	if true && (w == nil || !w.Rec.From.Equal(rec)) {
+		t.Fatalf("window %+v; want one from the test's recorded begin", w)
+	}
+	if !true && w != nil {
+		t.Fatalf("switch off: window %+v; want none", w)
 	}
 }
 
@@ -1293,7 +1255,6 @@ func TestAMockModeAgentsLearnStepReadsTheAppsZoneAndATestsRecordedBegin(t *testi
 // opens the test brings it (TakeTestRequest); a window opened otherwise
 // (keploy mock's, or with the switch off) awaits none.
 func TestATestCasesCaptureWindowAwaitsItsRequest(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for name, open := range map[string]func(*Proxy){
 		"begin":    (*Proxy).BeginTestCaseCapture,
 		"continue": (*Proxy).ContinueTestCaseCapture,
@@ -1351,7 +1312,6 @@ func TestATestCasesCaptureWindowAwaitsItsRequest(t *testing.T) {
 // one of the unclaimed others' (mock-u or mock-v) and carries the note
 // naming a recording an earlier test's call consumed.
 func TestAPairedCallsRepeatNoteFollowsTheMissesRule(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	now := time.Now()
@@ -1395,11 +1355,13 @@ func TestAPairedCallsRepeatNoteFollowsTheMissesRule(t *testing.T) {
 	if code, got := r3Send(t, p, mm, opts, get); code != http.StatusOK {
 		t.Fatalf("test-2's call 1: %d %s", code, got)
 	}
-	if code, got, err := callWithinOpts(httpint.New(zap.NewNop()), p, mm, opts, get, true); err == nil && code == http.StatusOK {
-		t.Fatalf("test-2's call 2, one more than it recorded, was answered %s; want a miss, never another test's recording paired", got)
+	// Under the exact own-repeat re-serve rule, test-2's identical 2nd call
+	// re-serves test-2's own consumed mock-t (200) and NEVER pairs mock-u/mock-v.
+	if code, got, err := callWithinOpts(httpint.New(zap.NewNop()), p, mm, opts, get, true); err != nil || code != http.StatusOK || got != `{"rate":1.1}` {
+		t.Fatalf("test-2's identical repeat call 2 got (%d, %s, %v); want own mock-t re-served", code, got, err)
 	}
-	if calls, err := p.GetMockErrors(context.Background()); err != nil || len(calls) != 1 || calls[0].Answer != "" || calls[0].Kind != models.MissExtraCall || calls[0].Recorded != 1 || calls[0].Repeat != nil {
-		t.Fatalf("test-2's reports are %+v (%v); want one extra_call miss, recorded 1, with no repeat note", calls, err)
+	if calls, err := p.GetMockErrors(context.Background()); err != nil || len(calls) != 0 {
+		t.Fatalf("test-2's reports are %+v (%v); want zero pairings/misses on exact own-repeat", calls, err)
 	}
 	p.ContinueTestErrorCapture()
 	mm.ServeExactTest("test-4", nil)

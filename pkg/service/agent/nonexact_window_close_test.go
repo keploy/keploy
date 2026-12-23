@@ -9,7 +9,6 @@ import (
 	"go.keploy.io/server/v3/config"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -81,7 +80,6 @@ func (p *windowCloseSettleProxy) finishOne() {
 // then, before test-2 opens. Closing first made that call miss though its
 // recording was in the pool.
 func TestAgentCloseActiveTestWindowSettlesInFlightOnItsOwnPoolBeforeClosing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	p := newWindowCloseSettleProxy(1)
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST
@@ -123,7 +121,6 @@ func TestAgentCloseActiveTestWindowSettlesInFlightOnItsOwnPoolBeforeClosing(t *t
 // TestAgentCloseActiveTestWindowClosesWithNothingInFlight: with no call in
 // flight the close empties the pool at once and returns.
 func TestAgentCloseActiveTestWindowClosesWithNothingInFlight(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
 	p := newWindowCloseSettleProxy(0)
 	cfg := config.New()
 	cfg.Agent.Mode = models.MODE_TEST

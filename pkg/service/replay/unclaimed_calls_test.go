@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // P101: a call the application makes after its set's last test that no mock
@@ -33,68 +32,42 @@ func afterLast() ([]models.UnmatchedCall, error) {
 	return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /publish", Destination: "broker:9099", Diff: "body: after 1-changed"}}, nil
 }
 
-func provenOn(t *testing.T, on bool) {
-	t.Helper()
-	if on {
-		t.Setenv(provenswitch.Env, "1")
-	} else {
-		t.Setenv(provenswitch.Env, "")
-	}
-}
-
 func TestRunTestSet_ACallAfterTheLastTestThatNoMockAnsweredFailsTheSet(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprintf("switch=%v", on), func(t *testing.T) {
-			provenOn(t, on)
-			h := newPartialRunHarness(t, 2, 0)
-			var reads atomic.Int32
-			h.instr.mockErrorsFor = counted(&reads, misses(nil, nil, afterLast))
+	h := newPartialRunHarness(t, 2, 0)
+	var reads atomic.Int32
+	h.instr.mockErrorsFor = counted(&reads, misses(nil, nil, afterLast))
 
-			status := h.run(t)
+	status := h.run(t)
 
-			rep := h.report.report
-			for _, r := range rep.Tests {
-				if r.Status != models.TestStatusPassed {
-					t.Fatalf("test %s is %s; the call after the last test is no test's", r.TestCaseID, r.Status)
-				}
-			}
-			if reads.Load() != 3 {
-				t.Fatalf("%d reads of the agent's misses; want one per test and one after the last", reads.Load())
-			}
-			if !on {
-				// Switch off: the set PASSED, as before, and its report
-				// names the publish as made after its last test.
-				if status != models.TestSetStatusPassed || len(rep.UnclaimedCalls) != 0 {
-					t.Fatalf("switch off: status %s, unclaimed %v; want PASSED and none, as before", status, rep.UnclaimedCalls)
-				}
-				if got := rep.OutsideTestMisses; len(got) != 1 || got[0].Call != "POST /{}" || got[0].When != models.OutsideAfterLastTest {
-					t.Fatalf("switch off: the report names %+v outside every test; want the publish, made after the last test", got)
-				}
-				return
-			}
-			if got := rep.OutsideTestMisses; len(got) != 0 {
-				t.Fatalf("the report names %+v among the calls that fail nothing; the publish fails the set", got)
-			}
-			if status != models.TestSetStatusFailed || rep.Status != string(models.TestSetStatusFailed) {
-				t.Fatalf("status %s (report %s); a call after the last test that no mock answered must fail the set", status, rep.Status)
-			}
-			if len(rep.UnclaimedCalls) != 1 || rep.UnclaimedCalls[0].ActualSummary != "POST /publish" {
-				t.Fatalf("unclaimed calls %+v; want the publish", rep.UnclaimedCalls)
-			}
-			if reason := rep.FailureReason; !strings.Contains(reason, "after the set's last test") || !strings.Contains(reason, "POST /publish to broker:9099") {
-				t.Fatalf("failure reason %q does not name the call", reason)
-			}
-			if h.replayer.notJudged("test-set-0") {
-				t.Fatal("the set is marked not judged; it was judged, FAILED")
-			}
-		})
+	rep := h.report.report
+	for _, r := range rep.Tests {
+		if r.Status != models.TestStatusPassed {
+			t.Fatalf("test %s is %s; the call after the last test is no test's", r.TestCaseID, r.Status)
+		}
+	}
+	if reads.Load() != 3 {
+		t.Fatalf("%d reads of the agent's misses; want one per test and one after the last", reads.Load())
+	}
+	if got := rep.OutsideTestMisses; len(got) != 0 {
+		t.Fatalf("the report names %+v among the calls that fail nothing; the publish fails the set", got)
+	}
+	if status != models.TestSetStatusFailed || rep.Status != string(models.TestSetStatusFailed) {
+		t.Fatalf("status %s (report %s); a call after the last test that no mock answered must fail the set", status, rep.Status)
+	}
+	if len(rep.UnclaimedCalls) != 1 || rep.UnclaimedCalls[0].ActualSummary != "POST /publish" {
+		t.Fatalf("unclaimed calls %+v; want the publish", rep.UnclaimedCalls)
+	}
+	if reason := rep.FailureReason; !strings.Contains(reason, "after the set's last test") || !strings.Contains(reason, "POST /publish to broker:9099") {
+		t.Fatalf("failure reason %q does not name the call", reason)
+	}
+	if h.replayer.notJudged("test-set-0") {
+		t.Fatal("the set is marked not judged; it was judged, FAILED")
 	}
 }
 
 // A test's own miss still fails it, and the call after the last test is
 // named beside it.
 func TestRunTestSet_ACallAfterTheLastTestIsNamedOnAFailedSet(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "GET /own"}}, nil
@@ -119,7 +92,6 @@ func TestRunTestSet_ACallAfterTheLastTestIsNamedOnAFailedSet(t *testing.T) {
 // A DNS miss, or a connection that sent no request, never counts against a
 // test, nor against a set.
 func TestRunTestSet_AControlPlaneMissAfterTheLastTestLeavesTheSetGreen(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(nil, nil, func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{
@@ -150,7 +122,6 @@ func TestRunTestSet_AnUnreadableReadAfterTheLastTestLeavesTheSetUnjudged(t *test
 		}, 1},
 	} {
 		t.Run(read.name, func(t *testing.T) {
-			provenOn(t, true)
 			h := newPartialRunHarness(t, 2, 0)
 			h.instr.mockErrorsFor = misses(nil, nil, read.fn)
 			if status := h.run(t); status != models.TestSetStatusInternalErr {
@@ -190,7 +161,6 @@ func TestUnclaimedWhy(t *testing.T) {
 // app made after its last test: that is evidence against the set, not a test,
 // as the evidence floor keeps it against a test.
 func TestRunTestSet_ACallAfterTheLastTestFailsASetWhoseTestsWereAllQuarantined(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	h.replayer.hookImpl = verdictHooks{set: func(rs []models.TestResult) {
 		for i := range rs {
@@ -232,7 +202,6 @@ func (f *haltsAfterLastTest) GetMockErrors(ctx context.Context) ([]models.Unmatc
 // read (INTERNAL_ERR, not judged), which would also keep the run going past
 // an app that exited.
 func TestRunTestSet_AnAppThatExitsAfterTheLastTestIsHalted(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	instr := &haltsAfterLastTest{prInstr: h.instr, at: 2} // the last test's read
 	h.replayer.instrumentation = instr
@@ -271,7 +240,6 @@ func (f *stopsAtSetEnd) GetMockErrors(ctx context.Context) ([]models.UnmatchedCa
 // A read of the set's end that the user's stop cuts short is the stop's: the
 // set is USER_ABORT, not a set whose calls could not be read (not judged).
 func TestRunTestSet_AStopThatCutsTheSetEndReadShortIsTheStops(t *testing.T) {
-	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
 	instr := &stopsAtSetEnd{prInstr: h.instr, at: 3} // a read per test, then the set's
 	instr.stop = func() { h.cancel() }

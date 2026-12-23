@@ -664,10 +664,9 @@ send_request() {
   echo "$kp_pid Keploy PID"
   echo "Killing keploy"
   sudo kill "$kp_pid" 2>/dev/null || true
-  # Wait for keploy to exit gracefully, then reap the spring-boot JVM grandchild
-  # and hard-kill keploy as a fallback, so port 9966 is actually released before
-  # the next launch rather than depending on incidental latency.
-  for _ in $(seq 1 15); do kill -0 "$kp_pid" 2>/dev/null || break; sleep 1; done
+  # Wait for keploy (including its post-record learn round) to exit gracefully,
+  # then reap the spring-boot JVM grandchild and hard-kill keploy as a fallback.
+  for _ in $(seq 1 120); do kill -0 "$kp_pid" 2>/dev/null || break; sleep 1; done
   sudo pkill -f 'spring-petclinic-rest.*jar' 2>/dev/null || true
   sudo kill -9 "$kp_pid" 2>/dev/null || true
 }

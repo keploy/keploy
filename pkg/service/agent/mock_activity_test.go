@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -127,36 +126,25 @@ func TestAgentMockStatsPopulatesActivity(t *testing.T) {
 }
 
 func TestAgentBeginAndContinueCapturePassContext(t *testing.T) {
-	for _, tc := range []struct {
-		proven string
-		want   []string
-	}{
-		{"", []string{"begin-ctx", "continue-ctx"}},
-		{"1", []string{"begin-case-ctx", "continue-case-ctx"}},
-	} {
-		t.Run("KEPLOY_PROVEN="+tc.proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, tc.proven)
-			p := &activityStubProxy{}
-			a := &Agent{logger: zap.NewNop(), Proxy: p}
-			beginCtx := context.WithValue(context.Background(), ctxMarkerKey{}, "begin-token")
-			continueCtx := context.WithValue(context.Background(), ctxMarkerKey{}, "continue-token")
-			if err := a.BeginTestErrorCapture(beginCtx); err != nil {
-				t.Fatalf("BeginTestErrorCapture: %v", err)
-			}
-			if err := a.ContinueTestErrorCapture(continueCtx); err != nil {
-				t.Fatalf("ContinueTestErrorCapture: %v", err)
-			}
-			if len(p.calls) != len(tc.want) || p.calls[0] != tc.want[0] || p.calls[1] != tc.want[1] {
-				t.Fatalf("calls = %v, want %v", p.calls, tc.want)
-			}
-			if len(p.seenCtxMarkers) != 2 || p.seenCtxMarkers[0] != "begin-token" || p.seenCtxMarkers[1] != "continue-token" {
-				t.Fatalf("forwarded ctx markers = %v, want [begin-token continue-token]", p.seenCtxMarkers)
-			}
-		})
+	want := []string{"begin-case-ctx", "continue-case-ctx"}
+	p := &activityStubProxy{}
+	a := &Agent{logger: zap.NewNop(), Proxy: p}
+	beginCtx := context.WithValue(context.Background(), ctxMarkerKey{}, "begin-token")
+	continueCtx := context.WithValue(context.Background(), ctxMarkerKey{}, "continue-token")
+	if err := a.BeginTestErrorCapture(beginCtx); err != nil {
+		t.Fatalf("BeginTestErrorCapture: %v", err)
+	}
+	if err := a.ContinueTestErrorCapture(continueCtx); err != nil {
+		t.Fatalf("ContinueTestErrorCapture: %v", err)
+	}
+	if len(p.calls) != len(want) || p.calls[0] != want[0] || p.calls[1] != want[1] {
+		t.Fatalf("calls = %v, want %v", p.calls, want)
+	}
+	if len(p.seenCtxMarkers) != 2 || p.seenCtxMarkers[0] != "begin-token" || p.seenCtxMarkers[1] != "continue-token" {
+		t.Fatalf("forwarded ctx markers = %v, want [begin-token continue-token]", p.seenCtxMarkers)
 	}
 
 	t.Run("legacy proxy fallback without Ctx methods", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		p := &legacyCaptureStubProxy{}
 		a := &Agent{logger: zap.NewNop(), Proxy: p}
 		if err := a.BeginTestErrorCapture(context.Background()); err != nil {

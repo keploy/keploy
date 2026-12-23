@@ -12,7 +12,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // viewDb is a store that offers the shared part of its reads
@@ -67,7 +66,6 @@ func (d *viewDb) GetSessionMocks() ([]*models.Mock, error) {
 // read's order, where a call's own bucket and the URL learners interleave.
 // The seeds share nothing but the count and run at once.
 func TestAnOwnedIndexedStrictMatchIsTheOneAReadGives(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	var interleaved atomic.Int64
 	t.Run("seeds", func(t *testing.T) {
 		for seed := int64(1); seed <= randomStrictSeeds(); seed++ {

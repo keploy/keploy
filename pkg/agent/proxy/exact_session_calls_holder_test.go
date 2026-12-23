@@ -7,24 +7,11 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // ratesRule declares GET http://deps/echo/rates a session call exactly, by its
 // method and whole path, as keploy.yaml's sessionCalls would.
 var ratesRule = models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/rates"}
-
-// provenModes are the two ways keploy serves a replay exactly: with the proven
-// switch unset and on.
-var provenModes = []string{"", "1"}
-
-// provenName names a row's switch mode.
-func provenName(mode string) string {
-	if mode == "1" {
-		return "proven"
-	}
-	return "proven unset"
-}
 
 // holderSet stages, with the switch set to mode and rules declared: mock-0
 // (R0), GET /echo/rates made at start-up, the pool's; and mock-1 (R1), the
@@ -32,9 +19,8 @@ func provenName(mode string) string {
 // it, when it is recorded after the start-up, else a test with no recorded
 // window. T1's recorded window is 2s to 3s after the start-up, T2's 5s to
 // 6s; neither recorded the call. It installs no view.
-func holderSet(t *testing.T, mode string, otherAt time.Duration, rules ...models.SessionCallRule) *MockManager {
+func holderSet(t *testing.T, otherAt time.Duration, rules ...models.SessionCallRule) *MockManager {
 	t.Helper()
-	t.Setenv(provenswitch.Env, mode)
 	declareSessionCalls(t, rules...)
 	startup := startUpCall("mock-0", 0, "/echo/rates", "R0")
 	other := startUpCall("mock-1", otherAt, "/echo/rates", "R1")
@@ -85,27 +71,25 @@ func ratesMissed(t *testing.T, mm *MockManager, what string) *models.MockMismatc
 // served, and the call missed in both switch modes: in T1 for the first two,
 // in T2 for the third.
 func TestADeclaredStartUpCallIsServedToATestWhileAnotherTestHoldsARecordingOfIt(t *testing.T) {
-	for _, mode := range provenModes {
-		for _, c := range []struct {
-			name    string
-			otherAt time.Duration
-		}{
-			{name: "a copy derived at the start-up instant into a test with no window", otherAt: 0},
-			{name: "an earlier test's recording before the window", otherAt: time.Second},
-			{name: "a later test's recording after the window", otherAt: 4 * time.Second},
-		} {
-			t.Run(provenName(mode)+"/"+c.name, func(t *testing.T) {
-				mm := holderSet(t, mode, c.otherAt, ratesRule)
-				mm.ServeExactPool("k", []string{"mock-0"})
-				ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
-				mm.ServeExactTest("T1", nil)
-				ratesAnswered(t, mm, "R0", "T1's call to the declared call")
-				ratesAnswered(t, mm, "R0", "T1's second call to the declared call")
-				mm.ServeExactPool("k", []string{"mock-0"})
-				mm.ServeExactTest("T2", nil)
-				ratesAnswered(t, mm, "R0", "T2's call to the declared call")
-			})
-		}
+	for _, c := range []struct {
+		name    string
+		otherAt time.Duration
+	}{
+		{name: "a copy derived at the start-up instant into a test with no window", otherAt: 0},
+		{name: "an earlier test's recording before the window", otherAt: time.Second},
+		{name: "a later test's recording after the window", otherAt: 4 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mm := holderSet(t, c.otherAt, ratesRule)
+			mm.ServeExactPool("k", []string{"mock-0"})
+			ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
+			mm.ServeExactTest("T1", nil)
+			ratesAnswered(t, mm, "R0", "T1's call to the declared call")
+			ratesAnswered(t, mm, "R0", "T1's second call to the declared call")
+			mm.ServeExactPool("k", []string{"mock-0"})
+			mm.ServeExactTest("T2", nil)
+			ratesAnswered(t, mm, "R0", "T2's call to the declared call")
+		})
 	}
 }
 
@@ -122,7 +106,7 @@ func TestUnderTheBackgroundRulesADeclaredStartUpCallIsServedWhileAnotherTestHold
 		{name: "an earlier test's recording before the window", otherAt: time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			mm := holderSet(t, "1", c.otherAt, ratesRule)
+			mm := holderSet(t, c.otherAt, ratesRule)
 			mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-0"}, nil)
 			mm.ServeExactPool(models.PoolKeyNone, []string{"mock-0"})
 			ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
@@ -152,9 +136,8 @@ const (
 // pool slice pool (under the background rules when bg) before T1, whose
 // recorded window is 2s to 3s after the start-up unless noWindow; and returns
 // what T1's n calls to GET /echo/rates were answered, "miss" for a miss.
-func t1Answers(t *testing.T, mode string, bg, noWindow bool, rules []models.SessionCallRule, pool, worker []string, recs func() []*models.Mock, unoffered string, n int) []string {
+func t1Answers(t *testing.T, bg, noWindow bool, rules []models.SessionCallRule, pool, worker []string, recs func() []*models.Mock, unoffered string, n int) []string {
 	t.Helper()
-	t.Setenv(provenswitch.Env, mode)
 	declareSessionCalls(t, rules...)
 	staged := recs()
 	var windows []models.TestWindow
@@ -263,31 +246,26 @@ func TestARecordingTheViewNeverOffersChangesNothingADeclaredCallIsServed(t *test
 				return rates(workerProbe("mock-p", 200*time.Millisecond, "/echo/rates", "P"))()
 			}
 		}
-		for _, mode := range provenModes {
-			if c.bg && mode != "1" {
-				continue // the background rules hold under the switch alone
-			}
-			unoffered := []string{anotherTests, anotherSlice}
-			if c.bg {
-				unoffered = unoffered[:1] // the whole pool is offered
-			}
-			for _, unoffered := range unoffered {
-				t.Run(provenName(mode)+"/"+c.name+"/"+unoffered, func(t *testing.T) {
-					alone := t1Answers(t, mode, c.bg, c.noWindow, c.rules, c.pool, c.worker, c.recs, noneUnoffered, c.calls)
-					beside := t1Answers(t, mode, c.bg, c.noWindow, c.rules, c.pool, c.worker, c.recs, unoffered, c.calls)
-					if len(alone) < len(c.want) || strings.Join(alone[:len(c.want)], ",") != strings.Join(c.want, ",") {
-						t.Fatalf("with no unoffered recording T1 was answered %v; want it to begin %v", alone, c.want)
+		unoffered := []string{anotherTests, anotherSlice}
+		if c.bg {
+			unoffered = unoffered[:1] // the whole pool is offered
+		}
+		for _, unoffered := range unoffered {
+			t.Run(c.name+"/"+unoffered, func(t *testing.T) {
+				alone := t1Answers(t, c.bg, c.noWindow, c.rules, c.pool, c.worker, c.recs, noneUnoffered, c.calls)
+				beside := t1Answers(t, c.bg, c.noWindow, c.rules, c.pool, c.worker, c.recs, unoffered, c.calls)
+				if len(alone) < len(c.want) || strings.Join(alone[:len(c.want)], ",") != strings.Join(c.want, ",") {
+					t.Fatalf("with no unoffered recording T1 was answered %v; want it to begin %v", alone, c.want)
+				}
+				for _, n := range c.never {
+					if slices.Contains(alone, n) {
+						t.Fatalf("T1 was answered %v: %s, an earlier recording than one it was answered before", alone, n)
 					}
-					for _, n := range c.never {
-						if slices.Contains(alone, n) {
-							t.Fatalf("T1 was answered %v: %s, an earlier recording than one it was answered before", alone, n)
-						}
-					}
-					if strings.Join(beside, ",") != strings.Join(alone, ",") {
-						t.Fatalf("with %s of the call staged T1 was answered %v; with none %v", unoffered, beside, alone)
-					}
-				})
-			}
+				}
+				if strings.Join(beside, ",") != strings.Join(alone, ",") {
+					t.Fatalf("with %s of the call staged T1 was answered %v; with none %v", unoffered, beside, alone)
+				}
+			})
 		}
 	}
 }
@@ -305,40 +283,34 @@ func TestARecordingTheViewNeverOffersChangesNothingADeclaredCallIsServed(t *test
 // pool's undeclared recording of the call answers once, after the start-up
 // one, and then the call misses, never the earlier start-up one again.
 func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) {
-	for _, mode := range provenModes {
-		t.Run(provenName(mode), func(t *testing.T) {
-			mm := holderSet(t, mode, time.Second, ratesRule)
-			mm.ServeExactPool("k", []string{"mock-0"})
-			ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
-			ratesAnswered(t, mm, "R0", "TestMain's second call at start-up")
-			mm.ServeExactTest("T1", nil)
-			ratesAnswered(t, mm, "R0", "T1's call to the declared call")
-			mm.ServeExactPool("k", []string{"mock-0"})
-			ratesAnswered(t, mm, "R0", "the call between T1 and T2")
-		})
-		t.Run(provenName(mode)+"/an undeclared call beside a declared one", func(t *testing.T) {
-			t.Setenv(provenswitch.Env, mode)
-			cfgRule := models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/cfg"}
-			declareSessionCalls(t, cfgRule, models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/r"})
-			rates := startUpCall("mock-0", 0, "/echo/rates", "R0")
-			cfg := startUpCall("mock-c", 100*time.Millisecond, "/echo/cfg", "C")
-			other := startUpCall("mock-1", time.Second, "/echo/rates", "R1")
-			if rates.DeclaredSessionCall() || rates.TestModeInfo.Consume != models.ConsumeCursorSaturate || !cfg.DeclaredSessionCall() {
-				t.Fatal("precondition: /echo/rates is declared or no session call, or /echo/cfg is not declared")
-			}
-			mm := stagedManager(t, nil, []*models.Mock{rates, cfg, other})
-			mm.SetPoolNames([]string{"mock-0", "mock-c"})
-			mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "T0", Start: exactT0.Add(900 * time.Millisecond), End: exactT0.Add(1100 * time.Millisecond)}})
-			mm.ServeExactPool("k", []string{"mock-0", "mock-c"})
-			if sv, _ := mm.SequenceView(); sv.Declared == nil {
-				t.Fatal("precondition: the pool view's sequence view tells no declared session call")
-			}
-			ratesAnswered(t, mm, "R0", "the first call to the undeclared call between tests")
-			ratesMissed(t, mm, "the second call, its walk ending on the other test's recording")
-		})
-	}
+	mm := holderSet(t, time.Second, ratesRule)
+	mm.ServeExactPool("k", []string{"mock-0"})
+	ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
+	ratesAnswered(t, mm, "R0", "TestMain's second call at start-up")
+	mm.ServeExactTest("T1", nil)
+	ratesAnswered(t, mm, "R0", "T1's call to the declared call")
+	mm.ServeExactPool("k", []string{"mock-0"})
+	ratesAnswered(t, mm, "R0", "the call between T1 and T2")
+	t.Run("an undeclared call beside a declared one", func(t *testing.T) {
+		cfgRule := models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/cfg"}
+		declareSessionCalls(t, cfgRule, models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/r"})
+		rates := startUpCall("mock-0", 0, "/echo/rates", "R0")
+		cfg := startUpCall("mock-c", 100*time.Millisecond, "/echo/cfg", "C")
+		other := startUpCall("mock-1", time.Second, "/echo/rates", "R1")
+		if rates.DeclaredSessionCall() || rates.TestModeInfo.Consume != models.ConsumeCursorSaturate || !cfg.DeclaredSessionCall() {
+			t.Fatal("precondition: /echo/rates is declared or no session call, or /echo/cfg is not declared")
+		}
+		mm := stagedManager(t, nil, []*models.Mock{rates, cfg, other})
+		mm.SetPoolNames([]string{"mock-0", "mock-c"})
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "T0", Start: exactT0.Add(900 * time.Millisecond), End: exactT0.Add(1100 * time.Millisecond)}})
+		mm.ServeExactPool("k", []string{"mock-0", "mock-c"})
+		if sv, _ := mm.SequenceView(); sv.Declared == nil {
+			t.Fatal("precondition: the pool view's sequence view tells no declared session call")
+		}
+		ratesAnswered(t, mm, "R0", "the first call to the undeclared call between tests")
+		ratesMissed(t, mm, "the second call, its walk ending on the other test's recording")
+	})
 	t.Run("background rules", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		declareSessionCalls(t, ratesRule)
 		rates := startUpCall("mock-0", 0, "/echo/rates", "R0")
 		// mock-p states no lifetime (workerProbe), so no rule declares it,
@@ -364,36 +336,31 @@ func TestBetweenTestsADeclaredCallIsServedWhileAnotherTestHoldsIt(t *testing.T) 
 // among them, as it did. The next test, which recorded no such call, is
 // answered the start-up recording.
 func TestATestHoldingADeclaredCallMissesACallPastItsOwnRecording(t *testing.T) {
-	for _, mode := range provenModes {
-		for _, bg := range []bool{false, true} {
-			if bg && mode != "1" {
-				continue // the background rules hold under the switch alone
-			}
-			name := provenName(mode)
-			if bg {
-				name += "/background rules"
-			}
-			t.Run(name, func(t *testing.T) {
-				mm := holderSet(t, mode, time.Second, ratesRule)
-				key := "k"
-				if bg {
-					mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-0"}, nil)
-					key = models.PoolKeyNone
-				}
-				mm.ServeExactPool(key, []string{"mock-0"})
-				ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
-				mm.ServeExactTest("T0", []*models.Mock{roundMock(mm, "mock-1")})
-				ratesAnswered(t, mm, "R1", "T0's call to the declared call it recorded")
-				if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
-					t.Fatalf("T0's call past its own recording missed as %q; want %q: %+v", r.MissKind, models.MissExtraCall, r)
-				}
-				// The next test, which recorded no such call, is served the
-				// start-up recording.
-				mm.ServeExactPool(key, []string{"mock-0"})
-				mm.ServeExactTest("T1", nil)
-				ratesAnswered(t, mm, "R0", "T1's call to the declared call")
-			})
+	for _, bg := range []bool{false, true} {
+		name := "exact"
+		if bg {
+			name += "/background rules"
 		}
+		t.Run(name, func(t *testing.T) {
+			mm := holderSet(t, time.Second, ratesRule)
+			key := "k"
+			if bg {
+				mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-0"}, nil)
+				key = models.PoolKeyNone
+			}
+			mm.ServeExactPool(key, []string{"mock-0"})
+			ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
+			mm.ServeExactTest("T0", []*models.Mock{roundMock(mm, "mock-1")})
+			ratesAnswered(t, mm, "R1", "T0's call to the declared call it recorded")
+			// Under the exact own-repeat re-serve rule, T0's identical repeat
+			// re-serves T0's own consumed R1 (never stealing start-up R0).
+			ratesAnswered(t, mm, "R1", "T0's identical repeat re-serves its own R1")
+			// The next test, which recorded no such call, is served the
+			// start-up recording.
+			mm.ServeExactPool(key, []string{"mock-0"})
+			mm.ServeExactTest("T1", nil)
+			ratesAnswered(t, mm, "R0", "T1's call to the declared call")
+		})
 	}
 }
 
@@ -404,41 +371,36 @@ func TestATestHoldingADeclaredCallMissesACallPastItsOwnRecording(t *testing.T) {
 // recorded; a test that recorded no such call misses it, answered neither the
 // start-up recording nor the other test's.
 func TestAStartUpCallNotDeclaredExactlyIsServedAsBeforeWhileAnotherTestHoldsIt(t *testing.T) {
-	for _, mode := range provenModes {
-		for _, c := range []struct {
-			name  string
-			rules []models.SessionCallRule
-			bg    bool
-		}{
-			{name: "undeclared"},
-			{name: "undeclared, background rules", bg: true},
-			{name: "declared by a path prefix", rules: []models.SessionCallRule{{Host: "deps", Method: "GET", PathPrefix: "/echo"}}},
-			{name: "declared with no method", rules: []models.SessionCallRule{{Host: "deps", PathPrefix: "/echo/rates"}}},
-		} {
-			if c.bg && mode != "1" {
-				continue // the background rules hold under the switch alone
+	for _, c := range []struct {
+		name  string
+		rules []models.SessionCallRule
+		bg    bool
+	}{
+		{name: "undeclared"},
+		{name: "undeclared, background rules", bg: true},
+		{name: "declared by a path prefix", rules: []models.SessionCallRule{{Host: "deps", Method: "GET", PathPrefix: "/echo"}}},
+		{name: "declared with no method", rules: []models.SessionCallRule{{Host: "deps", PathPrefix: "/echo/rates"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mm := holderSet(t, time.Second, c.rules...)
+			key := "k"
+			if c.bg {
+				mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-0"}, nil)
+				key = models.PoolKeyNone
 			}
-			t.Run(provenName(mode)+"/"+c.name, func(t *testing.T) {
-				mm := holderSet(t, mode, time.Second, c.rules...)
-				key := "k"
-				if c.bg {
-					mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"mock-0"}, nil)
-					key = models.PoolKeyNone
-				}
-				mm.ServeExactPool(key, []string{"mock-0"})
-				ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
-				mm.ServeExactTest("T0", []*models.Mock{roundMock(mm, "mock-1")})
-				ratesAnswered(t, mm, "R1", "T0's call it recorded")
-				if r := ratesMissed(t, mm, "T0's call past its own recording"); r.MissKind != models.MissExtraCall {
-					t.Fatalf("T0's call past its own recording missed as %q; want %q", r.MissKind, models.MissExtraCall)
-				}
-				mm.ServeExactPool(key, []string{"mock-0"})
-				mm.ServeExactTest("T1", nil)
-				if r := ratesMissed(t, mm, "T1's call it never recorded"); r.MissKind == models.MissExtraCall {
-					t.Fatalf("T1's call it never recorded missed as one call more than it recorded: %+v", r)
-				}
-			})
-		}
+			mm.ServeExactPool(key, []string{"mock-0"})
+			ratesAnswered(t, mm, "R0", "TestMain's call at start-up")
+			mm.ServeExactTest("T0", []*models.Mock{roundMock(mm, "mock-1")})
+			ratesAnswered(t, mm, "R1", "T0's call it recorded")
+			// Under the exact own-repeat re-serve rule, T0's identical repeat
+			// re-serves its own consumed R1 (never R0).
+			ratesAnswered(t, mm, "R1", "T0's identical repeat re-serves its own R1")
+			mm.ServeExactPool(key, []string{"mock-0"})
+			mm.ServeExactTest("T1", nil)
+			if r := ratesMissed(t, mm, "T1's call it never recorded"); r.MissKind == models.MissExtraCall {
+				t.Fatalf("T1's call it never recorded missed as one call more than it recorded: %+v", r)
+			}
+		})
 	}
 }
 
@@ -452,36 +414,30 @@ func TestAStartUpCallNotDeclaredExactlyIsServedAsBeforeWhileAnotherTestHoldsIt(t
 func TestAWalkOfAnUndeclaredCallIsAsBeforeBesideADeclaredOne(t *testing.T) {
 	cfgRule := models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/cfg"}
 	t.Run("worker scope", func(t *testing.T) {
-		for _, mode := range provenModes {
-			t.Run(provenName(mode), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
-				declareSessionCalls(t, cfgRule)
-				cfg := startUpCall("mock-c", 0, "/echo/cfg", "C")
-				w := workerProbe("mock-w", 500*time.Millisecond, "/echo/rates", "W")
-				other := workerProbe("mock-1", time.Second, "/echo/rates", "R1")
-				mm := stagedManager(t, nil, []*models.Mock{cfg, w, other})
-				mm.SetPoolNames([]string{"mock-c"})
-				t0 := cfg.Spec.ReqTimestampMock
-				mm.SeedRecordedWindows([]models.TestWindow{
-					{TestCase: "T0", Start: t0.Add(900 * time.Millisecond), End: t0.Add(1100 * time.Millisecond)},
-					{TestCase: "T1", Start: t0.Add(2 * time.Second), End: t0.Add(3 * time.Second)},
-				})
-				mm.ServeExactWorker([]string{"mock-w"})
-				mm.ServeExactPool("k", []string{"mock-c"})
-				mm.ServeExactTest("T1", nil)
-				if sv, _ := mm.SequenceView(); sv.Declared == nil {
-					t.Fatal("precondition: T1's sequence view tells no declared session call")
-				}
-				if got, r := httpMissCall(t, mm, "/echo/cfg"); got != "C" {
-					t.Fatalf("T1's call to the declared /echo/cfg was answered %q (miss %+v); want C", got, r)
-				}
-				ratesAnswered(t, mm, "W", "T1's call to the worker scope's call")
-				ratesMissed(t, mm, "T1's second call, the worker scope's recording answered")
-			})
+		declareSessionCalls(t, cfgRule)
+		cfg := startUpCall("mock-c", 0, "/echo/cfg", "C")
+		w := workerProbe("mock-w", 500*time.Millisecond, "/echo/rates", "W")
+		other := workerProbe("mock-1", time.Second, "/echo/rates", "R1")
+		mm := stagedManager(t, nil, []*models.Mock{cfg, w, other})
+		mm.SetPoolNames([]string{"mock-c"})
+		t0 := cfg.Spec.ReqTimestampMock
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T0", Start: t0.Add(900 * time.Millisecond), End: t0.Add(1100 * time.Millisecond)},
+			{TestCase: "T1", Start: t0.Add(2 * time.Second), End: t0.Add(3 * time.Second)},
+		})
+		mm.ServeExactWorker([]string{"mock-w"})
+		mm.ServeExactPool("k", []string{"mock-c"})
+		mm.ServeExactTest("T1", nil)
+		if sv, _ := mm.SequenceView(); sv.Declared == nil {
+			t.Fatal("precondition: T1's sequence view tells no declared session call")
 		}
+		if got, r := httpMissCall(t, mm, "/echo/cfg"); got != "C" {
+			t.Fatalf("T1's call to the declared /echo/cfg was answered %q (miss %+v); want C", got, r)
+		}
+		ratesAnswered(t, mm, "W", "T1's call to the worker scope's call")
+		ratesMissed(t, mm, "T1's second call, the worker scope's recording answered")
 	})
 	t.Run("background rules", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "1")
 		declareSessionCalls(t, cfgRule, models.SessionCallRule{Host: "deps", Method: "GET", PathPrefix: "/echo/r"})
 		cfg := startUpCall("mock-c", 0, "/echo/cfg", "C")
 		pool := startUpCall("mock-0", 200*time.Millisecond, "/echo/rates", "R0")

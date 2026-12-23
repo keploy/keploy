@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -26,18 +25,8 @@ type skipCase struct {
 // caller that skips for a reason does (a cloud replay skipping a test with no
 // mapping entry), and every other run must stay what it was.
 var skipCases = []skipCase{
-	{name: "switch on", on: true, reasoned: true},
-	{name: "switch off, a caller gave reasons", on: false, reasoned: true},
-	{name: "switch off, no reason", on: false, reasoned: false},
-}
-
-func (c skipCase) setSwitch(t *testing.T) {
-	t.Helper()
-	if c.on {
-		t.Setenv(provenswitch.Env, "1")
-	} else {
-		t.Setenv(provenswitch.Env, "")
-	}
+	{name: "reasoned", on: true, reasoned: true},
+	{name: "no reason", on: true, reasoned: false},
 }
 
 // A test set the run ignores whole used to be reported as counts with no rows,
@@ -49,7 +38,6 @@ func (c skipCase) setSwitch(t *testing.T) {
 func TestRunTestSet_FullyIgnoredSetHasARowPerTest(t *testing.T) {
 	for _, c := range skipCases {
 		t.Run(c.name, func(t *testing.T) {
-			c.setSwitch(t)
 			h := newPartialRunHarness(t, 3, 0)
 			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {}}
 			if c.reasoned {
@@ -74,7 +62,11 @@ func TestRunTestSet_FullyIgnoredSetHasARowPerTest(t *testing.T) {
 				}
 				return
 			}
-			want := map[string]string{"test-1": "flaky/replay_only: why one", "test-2": "", "test-3": "manual: why three"}
+			want := map[string]string{"test-1": "", "test-2": "", "test-3": ""}
+			if c.reasoned {
+				want["test-1"] = "flaky/replay_only: why one"
+				want["test-3"] = "manual: why three"
+			}
 			if len(rep.Tests) != len(want) || len(h.report.results) != len(want) {
 				t.Fatalf("rows %d (stored %d), want %d", len(rep.Tests), len(h.report.results), len(want))
 			}
@@ -92,7 +84,6 @@ func TestRunTestSet_FullyIgnoredSetHasARowPerTest(t *testing.T) {
 // The run's own selection decides which tests exist: a test it did not select
 // is not reported as skipped.
 func TestRunTestSet_FullyIgnoredSetRowsFollowTheSelection(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 3, 0)
 	h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {}}
 	h.replayer.config.Test.SelectedTests = map[string][]string{"test-set-0": {"test-2"}}
@@ -109,7 +100,6 @@ func TestRunTestSet_FullyIgnoredSetRowsFollowTheSelection(t *testing.T) {
 func TestRunTestSet_IgnoredTestCarriesItsReason(t *testing.T) {
 	for _, c := range skipCases {
 		t.Run(c.name, func(t *testing.T) {
-			c.setSwitch(t)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-2"}}
 			want := ""
@@ -150,7 +140,6 @@ func TestRunTestSet_AQuarantinedTestIsSaidAndSummarised(t *testing.T) {
 	reason := models.SkipReasonText("flaky", "replay_only", "failed the replay after record\nwith no keploy evidence")
 	for _, c := range skipCases {
 		t.Run(c.name, func(t *testing.T) {
-			c.setSwitch(t)
 			h := newPartialRunHarness(t, 2, 0)
 			h.replayer.config.Test.IgnoredTests = map[string][]string{"test-set-0": {"test-2"}}
 			if c.reasoned {
@@ -169,10 +158,7 @@ func TestRunTestSet_AQuarantinedTestIsSaidAndSummarised(t *testing.T) {
 				}
 				return
 			}
-			line, heading := "skipping a test for a reason", "\tTests skipped by keploy for a reason: 1\n"
-			if c.on {
-				line, heading = "skipping a quarantined test (KEPLOY_PROVEN=1)", "\tQuarantined tests, skipped by keploy (KEPLOY_PROVEN=1): 1\n"
-			}
+			line, heading := "skipping a quarantined test", "\tQuarantined tests, skipped by keploy: 1\n"
 			if len(said) != 1 || said[0].Message != line || said[0].ContextMap()["testcase"] != "test-2" || said[0].ContextMap()["reason"] != reason {
 				t.Fatalf("said %+v; want %q once, for test-2, with its reason", said, line)
 			}
@@ -185,7 +171,6 @@ func TestRunTestSet_AQuarantinedTestIsSaidAndSummarised(t *testing.T) {
 
 // The run's printed summary carries the list, with and without ANSI.
 func TestPrintSummaryListsTheQuarantinedTests(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, noANSI := range []bool{false, true} {
 		h := newPartialRunHarness(t, 1, 0)
 		h.replayer.config.DisableANSI = noANSI
@@ -199,16 +184,10 @@ func TestPrintSummaryListsTheQuarantinedTests(t *testing.T) {
 	}
 }
 
-// An IGNORED result is of the test's own kind under the switch, and HTTP with
-// it off, as before.
+// An IGNORED result is of the test's own kind.
 func TestIgnoredKind(t *testing.T) {
 	grpcCase := &models.TestCase{Kind: models.GRPC_EXPORT}
-	t.Setenv(provenswitch.Env, "")
-	if got := ignoredKind(grpcCase); got != models.HTTP {
-		t.Fatalf("switch off: %s, want HTTP as before", got)
-	}
-	t.Setenv(provenswitch.Env, "1")
 	if got := ignoredKind(grpcCase); got != models.GRPC_EXPORT {
-		t.Fatalf("switch on: %s, want the test's own kind", got)
+		t.Fatalf("ignoredKind = %s, want the test's own kind", got)
 	}
 }

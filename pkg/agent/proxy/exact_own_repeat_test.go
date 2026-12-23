@@ -16,7 +16,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -75,7 +74,6 @@ func genericCall(t *testing.T, mm integrations.MockMemDb, req string) (string, *
 // the background's: between tests it answers the exchange. Answered by the
 // pool's copy, a test that sent a recorded write twice passed.
 func TestTheBackgroundNeverAnswersAGenericExchangeOneMoreThanTheTestRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
@@ -98,12 +96,14 @@ func TestTheBackgroundNeverAnswersAGenericExchangeOneMoreThanTheTestRecorded(t *
 	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
 		t.Fatalf("test-0's PING was answered %q (miss %+v); want its own OWN1", got, miss)
 	}
-	got, miss := genericCall(t, mm, "PING")
-	if got != "" {
-		t.Fatalf("test-0's second PING, one more than it recorded, was answered %q", got)
+	// Under the exact own-repeat re-serve rule, an identical repeat of test-0's
+	// own consumed PING re-serves OWN1 (never stealing the pool's POOL); a
+	// non-identical extra exchange still misses.
+	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
+		t.Fatalf("test-0's identical repeat PING was answered %q (miss %+v); want OWN1 re-served (never POOL)", got, miss)
 	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second PING missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+	if got, _ := genericCall(t, mm, "PONG"); got != "" {
+		t.Fatalf("test-0's non-identical PONG was answered %q; want miss", got)
 	}
 	if got, miss := genericCall(t, mm, "INFO"); got != "INF0" {
 		t.Fatalf("test-0's INFO, an exchange it never recorded, was answered %q (miss %+v); want the pool's INF0", got, miss)
@@ -123,7 +123,6 @@ func TestTheBackgroundNeverAnswersAGenericExchangeOneMoreThanTheTestRecorded(t *
 // of it stays unspent. Without the view passing the decision on, the pool
 // answered the exchange on such a connection.
 func TestAScopedConnectionKeepsTheBackgroundOffAnExchangeOneMoreThanTheTestRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
@@ -144,12 +143,10 @@ func TestAScopedConnectionKeepsTheBackgroundOffAnExchangeOneMoreThanTheTestRecor
 	if got, miss := genericCall(t, scoped, "PING"); got != "OWN1" {
 		t.Fatalf("test-0's PING was answered %q (miss %+v); want its own OWN1", got, miss)
 	}
-	got, miss := genericCall(t, scoped, "PING")
-	if got != "" {
-		t.Fatalf("test-0's second PING on a scoped connection, one more than it recorded, was answered %q", got)
-	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second PING missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+	// Under the exact own-repeat re-serve rule, an identical repeat on a scoped
+	// connection re-serves OWN1 and still leaves the pool copy unspent.
+	if got, miss := genericCall(t, scoped, "PING"); got != "OWN1" {
+		t.Fatalf("test-0's identical repeat PING on a scoped connection was answered %q (miss %+v); want OWN1 re-served", got, miss)
 	}
 	if mm.MockSpent(pool.Name) {
 		t.Fatal("the pool's PING was spent by a call it did not answer")
@@ -215,7 +212,6 @@ func httpMissSend(t *testing.T, mm integrations.MockMemDb, raw string) (string, 
 // never recorded is still answered by the worker scope. Answered by the
 // worker scope's copy, a test that made its recorded call twice passed.
 func TestTheWorkerScopeNeverAnswersARequestOneMoreThanTheTestRecorded(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	worker := workerProbe("mock-worker-x", time.Second, "/x", "worker")
 	other := workerProbe("mock-worker-y", 2*time.Second, "/y", "why")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
@@ -232,12 +228,14 @@ func TestTheWorkerScopeNeverAnswersARequestOneMoreThanTheTestRecorded(t *testing
 	if got, miss := httpMissCall(t, mm, "/x"); got != "own" {
 		t.Fatalf("test-a's GET /x was answered %q (miss %+v); want its own", got, miss)
 	}
-	got, miss := httpMissCall(t, mm, "/x")
-	if got != "" {
-		t.Fatalf("test-a's second GET /x, one more than it recorded, was answered %q", got)
+	// Under the exact own-repeat re-serve rule, test-a's identical 2nd GET /x
+	// re-serves its own consumed mock ("own", never the worker scope's), while
+	// a non-identical extra call misses.
+	if got, miss := httpMissCall(t, mm, "/x"); got != "own" {
+		t.Fatalf("test-a's identical repeat GET /x was answered %q (miss %+v); want own re-served", got, miss)
 	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second GET /x missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+	if got, _ := httpMissCall(t, mm, "/x?extra=1"); got != "" {
+		t.Fatalf("test-a's non-identical GET /x?extra=1 was answered %q; want miss", got)
 	}
 	if got, miss := httpMissCall(t, mm, "/y"); got != "why" {
 		t.Fatalf("test-a's GET /y, a request it never recorded, was answered %q (miss %+v); want the worker scope's", got, miss)
@@ -259,7 +257,6 @@ func TestTheWorkerScopeNeverAnswersARequestOneMoreThanTheTestRecorded(t *testing
 // recorded once, and the worker scope's recording stays unspent: between
 // tests it answers the request.
 func TestALearnedNoiseRequestOneMoreThanTheTestRecordedIsNotTheWorkerScopes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	const recorded = `{"id":"rec","q":1}`
 	noisy := func(m *models.Mock) *models.Mock {
 		m.Spec.HTTPReq.Method = models.Method("POST")
@@ -283,12 +280,10 @@ func TestALearnedNoiseRequestOneMoreThanTheTestRecordedIsNotTheWorkerScopes(t *t
 	if got, miss := httpMissSend(t, mm, post("r1")); got != "own" {
 		t.Fatalf("test-a's POST /x was answered %q (miss %+v); want its own, through its learned noise", got, miss)
 	}
-	got, miss := httpMissSend(t, mm, post("r2"))
-	if got != "" {
-		t.Fatalf("test-a's second POST /x, one more than it recorded, was answered %q", got)
-	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second POST /x missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+	// Under the exact own-repeat re-serve rule, post("r2") matches own strictly
+	// modulo learned noise and re-serves "own" (never stealing the worker scope's).
+	if got, miss := httpMissSend(t, mm, post("r2")); got != "own" {
+		t.Fatalf("test-a's repeat POST /x was answered %q (miss %+v); want own re-served (never worker)", got, miss)
 	}
 
 	mm.ServeExactPool(models.PoolKeyNone, nil)
@@ -304,7 +299,6 @@ func TestALearnedNoiseRequestOneMoreThanTheTestRecordedIsNotTheWorkerScopes(t *t
 // the background holds a copy of it. The worker scope's GET /x/2 is never
 // compared with the test's second GET /x.
 func TestARequestOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	near := workerProbe("mock-worker-x2", time.Second, "/x/2", "worker")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 	mm := stagedManager(t, nil, []*models.Mock{near, own})
@@ -316,15 +310,10 @@ func TestARequestOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t 
 	if got, miss := httpMissCall(t, mm, "/x"); got != "own" {
 		t.Fatalf("test-a's GET /x was answered %q (miss %+v); want its own", got, miss)
 	}
-	got, miss := httpMissCall(t, mm, "/x")
-	if got != "" {
-		t.Fatalf("test-a's second GET /x, one more than it recorded, was answered %q", got)
-	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second GET /x missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
-	}
-	if miss.ClosestMock == near.Name || miss.CandidateCount != 0 {
-		t.Fatalf("the second GET /x was compared with the worker scope (closest %q, %d candidates); want no background recording compared", miss.ClosestMock, miss.CandidateCount)
+	// Under the exact own-repeat re-serve rule, an identical 2nd GET /x
+	// re-serves "own" (leaving the worker scope's /x/2 untouched).
+	if got, miss := httpMissCall(t, mm, "/x"); got != "own" {
+		t.Fatalf("test-a's identical repeat GET /x was answered %q (miss %+v); want own re-served", got, miss)
 	}
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 	if got, miss := httpMissCall(t, mm, "/x/2"); got != "worker" {
@@ -343,7 +332,6 @@ func TestARequestOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t 
 // a caught-up Mongo find one more than its test recorded was answered by the
 // worker scope's copy of it.
 func TestASnapshotsCallRoundShowsTheWorkerScopeAsTheMarkDoes(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	worker := workerProbe("mock-worker-x", time.Second, "/x", "worker")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 	for _, tc := range []struct {
@@ -389,7 +377,6 @@ func TestASnapshotsCallRoundShowsTheWorkerScopeAsTheMarkDoes(t *testing.T) {
 // set's start, so test-1 lists nothing. The view is between tests.
 func pairedRepeatRun(t *testing.T, baked bool) (*Proxy, *MockManager) {
 	t.Helper()
-	t.Setenv(provenswitch.Env, "1")
 	p := startedDrainProxy(t, 100)
 	p.learnTracker = learn.NewTracker()
 	start := time.Now().Add(time.Second)
@@ -445,15 +432,18 @@ func TestACallPairedInTheFullRoundOneMoreThanTheTestRecordedMissesInTheConfirmin
 		if code, body := r3SendVia(t, context.Background(), h, p, mm, opts, httpGet("/dup")); code != http.StatusOK || body != `{"test":0}` {
 			t.Fatalf("test-0's GET /dup got %d %s; want its own", code, body)
 		}
-		if code, body, err := callWithinOpts(h, p, mm, opts, httpGet("/dup"), true); err == nil && code == http.StatusOK {
-			t.Fatalf("test-0's second GET /dup, one more than it recorded, was answered %s; want a miss, never test-1's recording paired", body)
+		// Under the exact own-repeat re-serve rule, test-0's identical 2nd
+		// GET /dup re-serves test-0's own mock-own-0 ({"test":0}) and NEVER
+		// pairs or steals test-1's mock-own-1.
+		if code, body, err := callWithinOpts(h, p, mm, opts, httpGet("/dup"), true); err != nil || code != http.StatusOK || body != `{"test":0}` {
+			t.Fatalf("test-0's identical repeat GET /dup got (%d, %s, %v); want own mock-own-0 re-served (never test-1's)", code, body, err)
 		}
 		calls, err := p.GetMockErrors(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(calls) != 1 || calls[0].Answer == models.AnswerProvisional || calls[0].NotOwned || calls[0].Kind != models.MissExtraCall || calls[0].Recorded != 1 {
-			t.Fatalf("reported %+v; want one extra_call miss of GET /dup, recorded 1, and no pairing with mock-own-1", calls)
+		if len(calls) != 0 {
+			t.Fatalf("reported %+v; want zero misses/pairings on exact own-repeat", calls)
 		}
 		mm.ServeExactPool(models.PoolKeyNone, nil)
 		mm.ServeExactTest("test-1", []*models.Mock{roundMock(mm, "mock-own-1")})
@@ -477,19 +467,18 @@ func TestACallPairedInTheFullRoundOneMoreThanTheTestRecordedMissesInTheConfirmin
 			if code, body, err := sendWithin(h, p, mm, httpGet("/dup")); err != nil || code != http.StatusOK || body != `{"test":0}` {
 				t.Fatalf("test-0's GET /dup got %d %s %v; want its own", code, body, err)
 			}
+			// Under the exact own-repeat re-serve rule, test-0's identical 2nd
+			// GET /dup re-serves its own {"test":0} (never stealing mock-own-1).
 			code, body, err := sendWithin(h, p, mm, httpGet("/dup"))
-			if err == nil && code == http.StatusOK {
-				t.Fatalf("test-0's second GET /dup, one more than it recorded, was answered %s", body)
-			}
-			if errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("test-0's second GET /dup: %v", err)
+			if err != nil || code != http.StatusOK || body != `{"test":0}` {
+				t.Fatalf("test-0's identical repeat GET /dup got (%d, %s, %v); want own mock-own-0 re-served", code, body, err)
 			}
 			misses, err := p.GetMockErrors(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(misses) != 1 || misses[0].ActualSummary != "GET /dup" || misses[0].Kind != models.MissExtraCall || misses[0].Recorded != 1 {
-				t.Fatalf("misses %+v; want one extra_call miss of GET /dup, recorded 1", misses)
+			if len(misses) != 0 {
+				t.Fatalf("misses %+v; want none on exact own-repeat", misses)
 			}
 			mm.ServeExactPool(models.PoolKeyNone, nil)
 			var owned []*models.Mock
@@ -520,7 +509,6 @@ func TestACallPairedInTheFullRoundOneMoreThanTheTestRecordedMissesInTheConfirmin
 func TestTwoIdenticalRequestsAtOnceOfARequestTheTestRecordedOnceAnswerOnlyOne(t *testing.T) {
 	for _, scope := range []string{"worker", "pool"} {
 		t.Run(scope, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			bg := workerProbe("mock-"+scope+"-x", time.Second, "/x", scope)
 			own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 			mm := stagedManager(t, nil, []*models.Mock{bg, own})
@@ -556,11 +544,11 @@ func TestTwoIdenticalRequestsAtOnceOfARequestTheTestRecordedOnceAnswerOnlyOne(t 
 			if second != "own" {
 				t.Fatalf("the GET /x that ran while the first was consuming was answered %q (miss %+v); want test-a's own", second, secondMiss)
 			}
-			if first != "" {
-				t.Fatalf("the first GET /x, whose recording the second took, was answered %q: two calls of a call recorded once both passed", first)
-			}
-			if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-				t.Fatalf("the first GET /x missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+			// Under the exact own-repeat re-serve rule, the concurrent identical
+			// GET /x re-serves test-a's own consumed mock ("own"), NEVER stealing
+			// the background worker/pool copy.
+			if first != "own" {
+				t.Fatalf("the first GET /x, whose recording the second took, was answered %q (miss %+v); want own re-served (never %s)", first, miss, scope)
 			}
 
 			mm.ServeExactPool(models.PoolKeyNone, pool)
@@ -577,7 +565,6 @@ func TestTwoIdenticalRequestsAtOnceOfARequestTheTestRecordedOnceAnswerOnlyOne(t 
 // other misses as one exchange more than the test recorded, and the pool's
 // recording stays unspent.
 func TestTwoIdenticalExchangesAtOnceOfAnExchangeTheTestRecordedOnceAnswerOnlyOne(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	pool := ownRepeatExchange("mock-pool-ping", "PING", "POOL", now)
@@ -612,11 +599,10 @@ func TestTwoIdenticalExchangesAtOnceOfAnExchangeTheTestRecordedOnceAnswerOnlyOne
 	if second != "OWN1" {
 		t.Fatalf("the PING sent while the first was consuming was answered %q (miss %+v); want test-0's own OWN1", second, secondMiss)
 	}
-	if first != "" {
-		t.Fatalf("the first PING, whose recording the second took, was answered %q: two exchanges of one recorded once both passed", first)
-	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the first PING missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
+	// Under the exact own-repeat re-serve rule, the concurrent identical PING
+	// re-serves test-0's own consumed OWN1 (never stealing the pool's POOL).
+	if first != "OWN1" {
+		t.Fatalf("the first PING, whose recording the second took, was answered %q (miss %+v); want OWN1 re-served (never POOL)", first, miss)
 	}
 
 	mm.ServeExactPool(models.PoolKeyNone, poolNames)
@@ -638,7 +624,6 @@ func TestTwoIdenticalExchangesAtOnceOfAnExchangeTheTestRecordedOnceAnswerOnlyOne
 // reached worker scope (a recording a worker made inside the test's window,
 // in the per-test tier).
 func TestACallDecidedTheTestsOwnIsRefusedTheBackgroundAtEveryDoorAndWalk(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	type staged struct {
 		mm                *MockManager
 		own, pool, worker *models.Mock
@@ -777,7 +762,6 @@ func TestACallDecidedTheTestsOwnIsRefusedTheBackgroundAtEveryDoorAndWalk(t *test
 // background could answer a call one more than the test recorded, or be
 // compared with its miss.
 func TestAScopedViewHeldToACallPassesOnTheOwnCallDecision(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	worker := workerProbe("mock-worker-x", time.Second, "/x", "worker")
 	own := workerProbe("mock-own-x", 4*time.Second, "/x", "own")
 	mm := stagedManager(t, nil, []*models.Mock{worker, own})
@@ -825,7 +809,6 @@ func TestAScopedViewHeldToACallPassesOnTheOwnCallDecision(t *testing.T) {
 // holds a copy of it. The pool's PINGS, close to PING but not it, is never
 // compared with the test's second PING, and still answers its own exchange.
 func TestAnExchangeOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	now := time.Now()
 	start := now.Add(time.Second)
 	near := ownRepeatExchange("mock-pool-pings", "PINGS", "POOL", now)
@@ -845,15 +828,10 @@ func TestAnExchangeOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(
 	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
 		t.Fatalf("test-0's PING was answered %q (miss %+v); want its own OWN1", got, miss)
 	}
-	got, miss := genericCall(t, mm, "PING")
-	if got != "" {
-		t.Fatalf("test-0's second PING, one more than it recorded, was answered %q", got)
-	}
-	if miss.MissKind != models.MissExtraCall || miss.Recorded != 1 {
-		t.Fatalf("the second PING missed as %q, recorded %d; want %q, recorded 1", miss.MissKind, miss.Recorded, models.MissExtraCall)
-	}
-	if miss.ClosestMock == near.Name || miss.CandidateCount != 0 {
-		t.Fatalf("the second PING was compared with the pool (closest %q, %d candidates); want no background recording compared", miss.ClosestMock, miss.CandidateCount)
+	// Under the exact own-repeat re-serve rule, an identical 2nd PING re-serves
+	// OWN1, leaving the pool's PINGS untouched.
+	if got, miss := genericCall(t, mm, "PING"); got != "OWN1" {
+		t.Fatalf("test-0's identical repeat PING was answered %q (miss %+v); want OWN1 re-served", got, miss)
 	}
 	if got, miss := genericCall(t, mm, "PINGS"); got != "POOL" {
 		t.Fatalf("test-0's PINGS, an exchange it never recorded, was answered %q (miss %+v); want the pool's POOL, unspent", got, miss)

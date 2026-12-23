@@ -233,8 +233,8 @@ func RecordExcusedAbsentHeaderNames(db MockMemDb, m *models.Mock, excusals []mod
 // guarded absent-header-key fallback tier.
 type Pass1AbsentTolerator interface {
 	// TolerateAbsentHeaderKeys reports whether the currently open test opted
-	// into the Pass-1 guarded absent-header-key fallback tier. Always false in
-	// KEPLOY_PROVEN=1, on staging/pool calls, and when no test is open.
+	// into the Pass-1 guarded absent-header-key fallback tier. Always false on
+	// staging/pool calls and when no test is open.
 	// Pure read — must NOT mutate state.
 	TolerateAbsentHeaderKeys() bool
 	// IsExplicitWorkerOrStartup reports whether mock name was explicitly named

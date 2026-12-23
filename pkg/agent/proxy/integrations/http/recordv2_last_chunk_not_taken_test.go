@@ -66,85 +66,82 @@ func TestRecordV2_ThroughTheRelayAChunkedResponseWhoseLastChunkTheClientDidNotTa
 		{name: "a stream the client abandoned", read: head + chunk + chunk, after: chunk + "0\r\n\r\n", body: data + data},
 	} {
 		for _, beforeFIN := range []bool{true, false} {
-			for _, proven := range []string{"", "1"} {
-				when := "after the client's FIN"
-				if beforeFIN {
-					when = "before the client's FIN"
-				}
-				t.Run(when+"/"+row.name+"/KEPLOY_PROVEN="+proven, func(t *testing.T) {
-					t.Setenv("KEPLOY_PROVEN", proven)
-					c := newRelayedConn(t)
-					var held *readsHeldAfter
-					if beforeFIN {
-						held = &readsHeldAfter{n: len(row.read), release: make(chan struct{})}
-						c.wrapDst = func(u net.Conn) net.Conn { held.Conn = u; return held }
-					}
-					c.start(t)
-					if held != nil {
-						// Before the relay's own cleanup waits for it to end.
-						t.Cleanup(held.let)
-					}
-					write(t, c.app, c.src, jdkRequest(7))
-					relayed(t, c.dest, jdkRequest(7))
-					if _, err := c.dest.Write([]byte(row.read)); err != nil {
-						t.Fatal(err)
-					}
-					relayed(t, c.app, row.read)
-					if beforeFIN {
-						// At the proxy's socket, unread: the relay's forwarder
-						// reads it only once the client's FIN is in.
-						write(t, c.dest, c.dst, row.after)
-					}
-					if err := c.app.Close(); err != nil {
-						t.Fatal(err)
-					}
-					awaitFIN(t, c.dest)
-					if beforeFIN {
-						held.let()
-					} else if _, err := c.dest.Write([]byte(row.after)); err != nil {
-						t.Fatal(err)
-					}
-					if row.later != "" {
-						for limit := time.Now().Add(10 * time.Second); !c.sess.EndedWhereClientStopped(); {
-							if time.Now().After(limit) {
-								t.Fatal("the relay did not say the client stopped")
-							}
-							time.Sleep(time.Millisecond)
-						}
-						if _, err := c.dest.Write([]byte(row.later)); err != nil {
-							t.Fatal(err)
-						}
-					}
-					if row.mark != "" {
-						c.sess.MarkMockIncomplete(row.mark)
-					}
-					mocks := c.end(t)
-					if !c.sess.EndedWhereClientStopped() {
-						t.Fatal("the relay did not say the destination's stream ended where the client stopped")
-					}
-					if row.mark != "" {
-						if len(mocks) != 0 {
-							t.Fatalf("recorded %d mock(s), the first with the body %q; want none: a chunk the capture lost",
-								len(mocks), mocks[0].Spec.HTTPResp.Body)
-						}
-						reason := row.mark + ": " + supervisor.LeftOutClientClosedPartway
-						if l := c.leftOut(reason); len(l) != 1 || c.mgr.MocksLeftOut() != 1 {
-							t.Fatalf("%d left-out lines for a chunk the capture lost, %d left out; want the one exchange", len(l), c.mgr.MocksLeftOut())
-						}
-						return
-					}
-					if len(mocks) != 1 {
-						t.Fatalf("recorded %d mocks, want the one exchange, as far as the client read it", len(mocks))
-					}
-					wantStoppedReading(t, mocks[0], row.body, sentChunked)
-					if s := c.spans.all(); len(s) != 0 || c.mgr.MocksLeftOut() != 0 {
-						t.Fatalf("left out %v (%d counted), want nothing", s, c.mgr.MocksLeftOut())
-					}
-					if w := c.warnings(); len(w) != 0 {
-						t.Fatalf("logged at %v: %q", w[0].Level, w[0].Message)
-					}
-				})
+			when := "after the client's FIN"
+			if beforeFIN {
+				when = "before the client's FIN"
 			}
+			t.Run(when+"/"+row.name, func(t *testing.T) {
+				c := newRelayedConn(t)
+				var held *readsHeldAfter
+				if beforeFIN {
+					held = &readsHeldAfter{n: len(row.read), release: make(chan struct{})}
+					c.wrapDst = func(u net.Conn) net.Conn { held.Conn = u; return held }
+				}
+				c.start(t)
+				if held != nil {
+					// Before the relay's own cleanup waits for it to end.
+					t.Cleanup(held.let)
+				}
+				write(t, c.app, c.src, jdkRequest(7))
+				relayed(t, c.dest, jdkRequest(7))
+				if _, err := c.dest.Write([]byte(row.read)); err != nil {
+					t.Fatal(err)
+				}
+				relayed(t, c.app, row.read)
+				if beforeFIN {
+					// At the proxy's socket, unread: the relay's forwarder
+					// reads it only once the client's FIN is in.
+					write(t, c.dest, c.dst, row.after)
+				}
+				if err := c.app.Close(); err != nil {
+					t.Fatal(err)
+				}
+				awaitFIN(t, c.dest)
+				if beforeFIN {
+					held.let()
+				} else if _, err := c.dest.Write([]byte(row.after)); err != nil {
+					t.Fatal(err)
+				}
+				if row.later != "" {
+					for limit := time.Now().Add(10 * time.Second); !c.sess.EndedWhereClientStopped(); {
+						if time.Now().After(limit) {
+							t.Fatal("the relay did not say the client stopped")
+						}
+						time.Sleep(time.Millisecond)
+					}
+					if _, err := c.dest.Write([]byte(row.later)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if row.mark != "" {
+					c.sess.MarkMockIncomplete(row.mark)
+				}
+				mocks := c.end(t)
+				if !c.sess.EndedWhereClientStopped() {
+					t.Fatal("the relay did not say the destination's stream ended where the client stopped")
+				}
+				if row.mark != "" {
+					if len(mocks) != 0 {
+						t.Fatalf("recorded %d mock(s), the first with the body %q; want none: a chunk the capture lost",
+							len(mocks), mocks[0].Spec.HTTPResp.Body)
+					}
+					reason := row.mark + ": " + supervisor.LeftOutClientClosedPartway
+					if l := c.leftOut(reason); len(l) != 1 || c.mgr.MocksLeftOut() != 1 {
+						t.Fatalf("%d left-out lines for a chunk the capture lost, %d left out; want the one exchange", len(l), c.mgr.MocksLeftOut())
+					}
+					return
+				}
+				if len(mocks) != 1 {
+					t.Fatalf("recorded %d mocks, want the one exchange, as far as the client read it", len(mocks))
+				}
+				wantStoppedReading(t, mocks[0], row.body, sentChunked)
+				if s := c.spans.all(); len(s) != 0 || c.mgr.MocksLeftOut() != 0 {
+					t.Fatalf("left out %v (%d counted), want nothing", s, c.mgr.MocksLeftOut())
+				}
+				if w := c.warnings(); len(w) != 0 {
+					t.Fatalf("logged at %v: %q", w[0].Level, w[0].Message)
+				}
+			})
 		}
 	}
 }

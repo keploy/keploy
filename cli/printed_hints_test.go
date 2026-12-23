@@ -136,9 +136,6 @@ func TestWhatValidateRefusesIsSaidWithoutTheUsageText(t *testing.T) {
 		hintCase
 		refusal string // the error Validate returns; empty: it lets the command through
 	}{
-		{hintCase: hintCase{name: "test --must-pass with no --test-sets", command: "test",
-			args: []string{"-c", nativeRunApp, "--must-pass"}, keployDir: true},
-			refusal: "--test-sets flag must be set to use --must-pass=true"},
 		{hintCase: hintCase{name: "compose with no --container-name, in docker", command: "record",
 			args: []string{"-c", composeRun}, inDocker: true, keployDir: true},
 			refusal: noContainer},

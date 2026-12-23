@@ -81,6 +81,13 @@ func replayPoolWithWindows(t *testing.T, pool []*models.Mock, tests []ownerTestC
 	return got
 }
 
+func checkWithWindowsNoise(t *testing.T, recs []connRec, noise []string, tests []ownerTestCase) {
+	t.Helper()
+	pool, _ := connPool(recs)
+	withReqNoise(pool, noise...)
+	checkPoolWithWindows(t, pool, tests)
+}
+
 func checkWithWindows(t *testing.T, recs []connRec, tests []ownerTestCase) {
 	t.Helper()
 	pool, _ := connPool(recs)
@@ -166,7 +173,7 @@ func TestWindowOwnershipNestedOuterInnerDifferentAnswers(t *testing.T) {
 			{name: "outer", start: 0, end: 30 * time.Millisecond, calls: []connCall{{"L1", "exec:live-out", "outer-fifo/on"}}},
 			{name: "inner", start: 10 * time.Millisecond, end: 20 * time.Millisecond, calls: []connCall{{"L1", "exec:live-in", "inner-fifo/on"}}},
 		}
-		checkWithWindows(t, recs, tests)
+		checkWithWindowsNoise(t, recs, []string{"body.parameters.0.value"}, tests)
 	})
 
 	t.Run("outer call at 5ms inner call at 15ms", func(t *testing.T) {
@@ -352,7 +359,7 @@ func TestWindowOwnershipRanksDriftedQueryByOwnerRank(t *testing.T) {
 		{name: "outer", start: 0, end: 30 * time.Millisecond, calls: []connCall{{"L1", insLive, "outer-ins/on"}}},
 		{name: "inner", start: 10 * time.Millisecond, end: 20 * time.Millisecond, calls: []connCall{{"L1", insLive, "inner-ins/on"}}},
 	}
-	checkWithWindows(t, recs, tests)
+	checkWithWindowsNoise(t, recs, []string{"body.query.literals.0", "body.query.literals.1"}, tests)
 }
 
 // Online augmenting-path reclaim when unrelated concurrent windows blanket an
@@ -618,7 +625,7 @@ func TestWindowOwnershipTransactionSpanPicksOwnConnection(t *testing.T) {
 		},
 		{name: "u2", start: 80 * time.Millisecond, end: 90 * time.Millisecond},
 	}
-	checkWithWindows(t, recs, tests)
+	checkWithWindowsNoise(t, recs, []string{"body.query.literals.0"}, tests)
 }
 
 // A drifted COM_QUERY runs the in-window pass first (which does not settle) and
@@ -651,7 +658,7 @@ func TestWindowOwnershipScoreResetOnFullScanRetry(t *testing.T) {
 			},
 		},
 	}
-	checkWithWindows(t, recs, tests)
+	checkWithWindowsNoise(t, recs, []string{"body.query.literals.0"}, tests)
 }
 
 // Inside an overlapping window where both candidates have rank 2 (blanketed by
@@ -1212,6 +1219,9 @@ func TestWindowOwnershipTalliesEachDecision(t *testing.T) {
 		for _, fullScan := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/fullScan=%v", c.name, fullScan), func(t *testing.T) {
 				pool, _ := connPool(c.recs)
+				if c.name == "drifted query ranked over score" {
+					withReqNoise(pool, "body.query.literals.0", "body.query.literals.1")
+				}
 				_, _, _, got := replayReclaim(t, recordedLifetimes(pool), c.sql, c.tests, fullScan)
 				for test, want := range c.want {
 					if !slices.Equal(got[test], want) {

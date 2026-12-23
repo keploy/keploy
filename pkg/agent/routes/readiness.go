@@ -20,7 +20,7 @@ type appReadinessMarker interface {
 
 // HandleAppReadiness answers GET /app/readiness with what the agent knows of
 // the application's listens and of its start's progress (models.AppReadiness),
-// under the proven switch. 501 from an agent that cannot tell, 500 when it
+// . 501 from an agent that cannot tell, 500 when it
 // cannot tell right now: both mean "unknown", never "not ready".
 func (a *Agent) HandleAppReadiness(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")

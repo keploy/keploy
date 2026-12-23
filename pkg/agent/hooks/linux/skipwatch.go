@@ -21,7 +21,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // The runs of keploy's kernel programs the kernel skipped.
@@ -52,7 +51,7 @@ import (
 //     Its skips are logged at WARN, and charge no test;
 //   - loses: a skipped run may have been a call of the application's that
 //     keploy then never sees, or its connection. It is logged at WARN, and,
-//     under the proven switch, charged as evidence, never a verdict
+// charged as evidence, never a verdict
 //     (models.CaptureLossKernelSkip, models.CaptureLossKind.Evidence): the
 //     count is the kernel's recursion_misses (5.12+), so it fails no test
 //     and leaves none not judged, and a kernel without it (5.10) judges the
@@ -430,14 +429,13 @@ func (w *skipWatch) logSkips(wp *watchedProgram, lead string) {
 		w.logger.Info(lead+" that "+wp.skip.does+": nothing is charged for it", fields...)
 	default:
 		consequence := "a skipped run may have been a call of the application's, or its connection, that keploy did not see"
-		if provenswitch.On() {
-			consequence += "; it is evidence, not a verdict: in a recording the tests from it on carry it, for the replay that judges them, and in a replay it judges nothing"
-		}
+		consequence += "; it is evidence, not a verdict: in a recording the tests from it on carry it, for the replay that judges them, and in a replay it judges nothing"
+
 		w.logger.Warn(lead+" that "+wp.skip.does+": "+consequence, append(fields, zap.String("next_step", models.KernelSkipRemedy))...)
 	}
 }
 
-// losses is what the skips charge, under the proven switch only (nothing
+// losses is what the skips charge, only (nothing
 // without it): the losing programs' skipped runs since the watch began, one
 // kernel_skipped count naming them (evidence only), and the processes
 // k_sock_create could not classify (not judged: its count is the cgroup
@@ -447,9 +445,6 @@ func (w *skipWatch) losses() models.CaptureLosses {
 	defer w.mu.Unlock()
 	if !w.closed {
 		w.read()
-	}
-	if !provenswitch.On() {
-		return nil
 	}
 	var out models.CaptureLosses
 	var total uint64
@@ -477,9 +472,6 @@ func (w *skipWatch) losses() models.CaptureLosses {
 func (w *skipWatch) err() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !provenswitch.On() {
-		return nil
-	}
 	return w.readErr
 }
 
@@ -770,7 +762,7 @@ func (h *Hooks) skipsForget(progs map[string]*ebpf.Program) {
 }
 
 // skipLosses is what the kernel's skips of keploy's programs charge
-// (skipWatch.losses), under the proven switch.
+// (skipWatch.losses), .
 func (h *Hooks) skipLosses() models.CaptureLosses {
 	h.objectsMutex.RLock()
 	defer h.objectsMutex.RUnlock()

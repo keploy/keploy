@@ -16,13 +16,13 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	nativeDockerClient "github.com/docker/docker/client"
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/proxy"
 	pTls "go.keploy.io/server/v3/pkg/agent/proxy/tls"
 	"go.keploy.io/server/v3/pkg/agent/token"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/agentargs"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
@@ -778,10 +778,10 @@ func (idc *Impl) extractServicePorts(serviceNode *yaml.Node) []string {
 		valueNode := serviceNode.Content[i+1]
 
 		if keyNode.Value == "ports" {
-			// `ports: *appports` matches no arm of the switch below, so the app's
-			// published ports came back empty. keploy-agent publishes on the app's
-			// behalf under `network_mode: service:keploy-agent`, so the app then
-			// has no published port at all and is unreachable from the host.
+			// `ports: *appports` matches no arm of below, so the app's published ports
+			// came back empty. keploy-agent publishes on the app's behalf under
+			// `network_mode: service:keploy-agent`, so the app then has no published
+			// port at all and is unreachable from the host.
 			return idc.parsePortsNode(aliasTarget(valueNode))
 		}
 	}
@@ -1198,12 +1198,7 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 	if opts.RecordRequests {
 		command = append(command, "--record-requests")
 	}
-	if opts.SettleReads {
-		command = append(command, "--settle-reads")
-	}
-	// The proven model's staging switch: the agent container is not given
-	// KEPLOY_PROVEN, so it travels as a flag.
-	command = append(command, provenswitch.AgentArgs()...)
+	command = append(command, proxy.ExactViewVerifyAgentArgs()...)
 	if idc.conf.Record.Synchronous {
 		command = append(command, "--sync")
 	}

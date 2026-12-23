@@ -262,31 +262,29 @@ func TestARequestWhoseParserIsHeldPastItsWindowIsAnsweredWhole(t *testing.T) {
 		for _, cut := range []int{1000, 32 << 10, 40<<10 - 1} {
 			for _, piece := range []int{0, 1 << 10} {
 				t.Run(fmt.Sprintf("%s, cut at %d, %s", name, cut, map[bool]string{false: "tcp", true: "through a layer that reads ahead"}[piece > 0]), func(t *testing.T) {
-					eachSwitch(t, func(t *testing.T) {
-						app, proxySide := tcpPair(t)
-						conn := &heldPast{Conn: arriving(proxySide, len(req)), cut: cut, rest: len(req) - cut, piece: piece}
-						done := make(chan error, 1)
-						go func() {
-							done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
-						}()
-						readAnswer(t, app, "PONG")
-						if _, err := app.Write(req); err != nil {
-							t.Fatal(err)
-						}
-						readAnswer(t, app, "BIGOK")
-						conn.mu.Lock()
-						idle, early := conn.idle, conn.early
-						conn.mu.Unlock()
-						if idle != 0 {
-							t.Fatalf("the parser waited on an empty socket %d times after it read what the socket held", idle)
-						}
-						// PING, whole, is answered at its round's first timeout.
-						if early != 1 {
-							t.Fatalf("the parser read %d times before it answered a whole request; want 1", early)
-						}
-						_ = app.Close()
-						awaitEnd(t, done, "a connection the application closed")
-					})
+					app, proxySide := tcpPair(t)
+					conn := &heldPast{Conn: arriving(proxySide, len(req)), cut: cut, rest: len(req) - cut, piece: piece}
+					done := make(chan error, 1)
+					go func() {
+						done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
+					}()
+					readAnswer(t, app, "PONG")
+					if _, err := app.Write(req); err != nil {
+						t.Fatal(err)
+					}
+					readAnswer(t, app, "BIGOK")
+					conn.mu.Lock()
+					idle, early := conn.idle, conn.early
+					conn.mu.Unlock()
+					if idle != 0 {
+						t.Fatalf("the parser waited on an empty socket %d times after it read what the socket held", idle)
+					}
+					// PING, whole, is answered at its round's first timeout.
+					if early != 1 {
+						t.Fatalf("the parser read %d times before it answered a whole request; want 1", early)
+					}
+					_ = app.Close()
+					awaitEnd(t, done, "a connection the application closed")
 				})
 			}
 		}
@@ -299,29 +297,27 @@ func TestARequestWhoseParserIsHeldPastItsWindowIsAnsweredWhole(t *testing.T) {
 // it read, past its look as before it.
 func TestAnEndReadAsTheParserReadsOnEndsTheParser(t *testing.T) {
 	req := varied(40<<10, true)
-	eachSwitch(t, func(t *testing.T) {
-		app, proxySide := tcpPair(t)
-		conn := &heldPast{Conn: proxySide, cut: 1000, rest: len(req) - 1000, eof: true}
-		done := make(chan error, 1)
-		go func() {
-			done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, bigExchanges(req)["recorded whole"], models.OutgoingOptions{})
-		}()
-		readAnswer(t, app, "PONG")
-		if _, err := app.Write(req); err != nil {
-			t.Fatal(err)
-		}
-		readAnswer(t, app, "BIGOK")
-		awaitEnd(t, done, "a connection whose end the parser read")
-		conn.mu.Lock()
-		eofRead, after := conn.eofRead, conn.deadlinesAfterEOF
-		conn.mu.Unlock()
-		if !eofRead {
-			t.Fatal("the parser never read the connection's end as it read on")
-		}
-		if after != 0 {
-			t.Fatalf("the parser set %d read deadlines after it read the connection's end", after)
-		}
-	})
+	app, proxySide := tcpPair(t)
+	conn := &heldPast{Conn: proxySide, cut: 1000, rest: len(req) - 1000, eof: true}
+	done := make(chan error, 1)
+	go func() {
+		done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, bigExchanges(req)["recorded whole"], models.OutgoingOptions{})
+	}()
+	readAnswer(t, app, "PONG")
+	if _, err := app.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	readAnswer(t, app, "BIGOK")
+	awaitEnd(t, done, "a connection whose end the parser read")
+	conn.mu.Lock()
+	eofRead, after := conn.eofRead, conn.deadlinesAfterEOF
+	conn.mu.Unlock()
+	if !eofRead {
+		t.Fatal("the parser never read the connection's end as it read on")
+	}
+	if after != 0 {
+		t.Fatalf("the parser set %d read deadlines after it read the connection's end", after)
+	}
 }
 
 // Bytes that never pause end, though the parser was held past their window,
@@ -343,49 +339,47 @@ func TestAHeldRequestWhoseBytesNeverPauseEndsAfterWhatTheSocketHeld(t *testing.T
 		{"held past the deadline it reads on with", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				app, proxySide := tcpPair(t)
-				if tc, ok := proxySide.(*net.TCPConn); ok {
-					_ = tc.SetReadBuffer(4 << 20)
-				}
-				var written atomic.Int64
-				conn := &heldPast{Conn: proxySide, cut: 1000, rest: 1, more: true, lateReadOn: c.late, wrote: written.Load}
-				done := make(chan error, 1)
-				go func() {
-					done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, bigStore(), models.OutgoingOptions{})
-				}()
-				readAnswer(t, app, "PONG")
-				stop, wrote := make(chan struct{}), make(chan struct{})
-				go func() {
-					defer close(wrote)
-					chunk := bytes.Repeat([]byte("Z"), 2<<10)
-					for {
-						select {
-						case <-stop:
-							return
-						default:
-						}
-						n, err := app.Write(chunk)
-						written.Add(int64(n))
-						if err != nil {
-							return
-						}
-						time.Sleep(2 * time.Millisecond)
+			app, proxySide := tcpPair(t)
+			if tc, ok := proxySide.(*net.TCPConn); ok {
+				_ = tc.SetReadBuffer(4 << 20)
+			}
+			var written atomic.Int64
+			conn := &heldPast{Conn: proxySide, cut: 1000, rest: 1, more: true, lateReadOn: c.late, wrote: written.Load}
+			done := make(chan error, 1)
+			go func() {
+				done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, bigStore(), models.OutgoingOptions{})
+			}()
+			readAnswer(t, app, "PONG")
+			stop, wrote := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(wrote)
+				chunk := bytes.Repeat([]byte("Z"), 2<<10)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
 					}
-				}()
-				t.Cleanup(func() { close(stop); _ = app.Close(); <-wrote })
-				awaitMiss(t, done)
-				ended := written.Load()
-				conn.mu.Lock()
-				phase, after, seen, atMore := conn.phase, conn.after, conn.seen, conn.writtenAtMore
-				conn.mu.Unlock()
-				if phase != 5 {
-					t.Fatalf("the parser's holds ended at phase %d; want both (5)", phase)
+					n, err := app.Write(chunk)
+					written.Add(int64(n))
+					if err != nil {
+						return
+					}
+					time.Sleep(2 * time.Millisecond)
 				}
-				if during := ended - atMore; int64(after) > seen+during+pUtil.ReadChunkSize {
-					t.Fatalf("the parser read %d bytes after its look; the socket held %d then, and %d were written as it read on", after, seen, during)
-				}
-			})
+			}()
+			t.Cleanup(func() { close(stop); _ = app.Close(); <-wrote })
+			awaitMiss(t, done)
+			ended := written.Load()
+			conn.mu.Lock()
+			phase, after, seen, atMore := conn.phase, conn.after, conn.seen, conn.writtenAtMore
+			conn.mu.Unlock()
+			if phase != 5 {
+				t.Fatalf("the parser's holds ended at phase %d; want both (5)", phase)
+			}
+			if during := ended - atMore; int64(after) > seen+during+pUtil.ReadChunkSize {
+				t.Fatalf("the parser read %d bytes after its look; the socket held %d then, and %d were written as it read on", after, seen, during)
+			}
 		})
 	}
 }
@@ -479,29 +473,27 @@ func TestARequestInTheSocketAtARoundsEndIsReadWhole(t *testing.T) {
 	req := varied(40<<10, true)
 	for name, store := range bigExchanges(req) {
 		t.Run(name, func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				app, proxySide := tcpPair(t)
-				conn := &heldAtARoundsEnd{Conn: proxySide, first: 1000, rest: len(req) - 1000, gotFirst: make(chan struct{})}
-				done := make(chan error, 1)
-				go func() {
-					done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
-				}()
-				readAnswer(t, app, "PONG")
-				if _, err := app.Write(req[:1000]); err != nil {
-					t.Fatal(err)
-				}
-				select {
-				case <-conn.gotFirst:
-				case <-time.After(10 * time.Second):
-					t.Fatal("the parser never read the request's first part")
-				}
-				if _, err := app.Write(req[1000:]); err != nil {
-					t.Fatal(err)
-				}
-				readAnswer(t, app, "BIGOK")
-				_ = app.Close()
-				awaitEnd(t, done, "a connection the application closed")
-			})
+			app, proxySide := tcpPair(t)
+			conn := &heldAtARoundsEnd{Conn: proxySide, first: 1000, rest: len(req) - 1000, gotFirst: make(chan struct{})}
+			done := make(chan error, 1)
+			go func() {
+				done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
+			}()
+			readAnswer(t, app, "PONG")
+			if _, err := app.Write(req[:1000]); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-conn.gotFirst:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the parser never read the request's first part")
+			}
+			if _, err := app.Write(req[1000:]); err != nil {
+				t.Fatal(err)
+			}
+			readAnswer(t, app, "BIGOK")
+			_ = app.Close()
+			awaitEnd(t, done, "a connection the application closed")
 		})
 	}
 }
@@ -522,19 +514,17 @@ func TestADeadlineThatCannotBeSetPastTheWindowEndsTheParser(t *testing.T) {
 		{"only the deadline that has passed", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				app, proxySide := tcpPair(t)
-				conn := &heldPast{Conn: proxySide, cut: 1000, rest: len(req) - 1000, deadlineErr: errors.New("the deadline cannot be set"), pastOnly: c.pastOnly}
-				done := make(chan error, 1)
-				go func() {
-					done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
-				}()
-				readAnswer(t, app, "PONG")
-				if _, err := app.Write(req); err != nil {
-					t.Fatal(err)
-				}
-				awaitEnd(t, done, "a connection whose deadline cannot be set")
-			})
+			app, proxySide := tcpPair(t)
+			conn := &heldPast{Conn: proxySide, cut: 1000, rest: len(req) - 1000, deadlineErr: errors.New("the deadline cannot be set"), pastOnly: c.pastOnly}
+			done := make(chan error, 1)
+			go func() {
+				done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, store, models.OutgoingOptions{})
+			}()
+			readAnswer(t, app, "PONG")
+			if _, err := app.Write(req); err != nil {
+				t.Fatal(err)
+			}
+			awaitEnd(t, done, "a connection whose deadline cannot be set")
 		})
 	}
 }
@@ -613,35 +603,33 @@ func (c *refills) Read(p []byte) (int, error) {
 // the application wrote. The request is the parser's first and the store is
 // empty, so its miss compares the read-on with nothing.
 func TestARequestWhoseSenderRefillsEveryReadEndsAtTheReadOnLimit(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		app, proxySide := tcpPair(t)
-		conn := &refills{Conn: proxySide, cut: 40 << 10, held: 64 << 10, stopAfter: 8 << 20}
-		core, logs := observer.New(zapcore.WarnLevel)
-		done := make(chan error, 1)
-		go func() {
-			done <- decodeGeneric(context.Background(), zap.New(core), nil, conn, nil, eofStore{}, models.OutgoingOptions{})
-		}()
-		if _, err := app.Write(bytes.Repeat([]byte("Z"), 64<<10)); err != nil {
-			t.Fatal(err)
-		}
-		awaitMiss(t, done)
-		conn.mu.Lock()
-		looked, after := conn.looked, conn.total-conn.atLook
-		conn.mu.Unlock()
-		if !looked {
-			t.Fatal("the parser never looked at what the socket holds")
-		}
-		want := conn.held + 2<<20
-		if after < want || after >= want+pUtil.ReadChunkSize {
-			t.Fatalf("the parser read %d bytes past its look; want %d (what the socket held plus 2 MiB), within one read", after, want)
-		}
-		warns := logs.FilterMessageSnippet("never paused").All()
-		if len(warns) != 1 || logs.Len() != 1 {
-			t.Fatalf("%d warnings, %d of them that the request's bytes never paused; want that one", logs.Len(), len(warns))
-		}
-		fields := warns[0].ContextMap()
-		if fields["client"] != proxySide.RemoteAddr().String() || fields["bytesReadPastWindow"] != int64(after) {
-			t.Fatalf("the warning's fields %v; want the client %s and %d bytes", fields, proxySide.RemoteAddr(), after)
-		}
-	})
+	app, proxySide := tcpPair(t)
+	conn := &refills{Conn: proxySide, cut: 40 << 10, held: 64 << 10, stopAfter: 8 << 20}
+	core, logs := observer.New(zapcore.WarnLevel)
+	done := make(chan error, 1)
+	go func() {
+		done <- decodeGeneric(context.Background(), zap.New(core), nil, conn, nil, eofStore{}, models.OutgoingOptions{})
+	}()
+	if _, err := app.Write(bytes.Repeat([]byte("Z"), 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	awaitMiss(t, done)
+	conn.mu.Lock()
+	looked, after := conn.looked, conn.total-conn.atLook
+	conn.mu.Unlock()
+	if !looked {
+		t.Fatal("the parser never looked at what the socket holds")
+	}
+	want := conn.held + 2<<20
+	if after < want || after >= want+pUtil.ReadChunkSize {
+		t.Fatalf("the parser read %d bytes past its look; want %d (what the socket held plus 2 MiB), within one read", after, want)
+	}
+	warns := logs.FilterMessageSnippet("never paused").All()
+	if len(warns) != 1 || logs.Len() != 1 {
+		t.Fatalf("%d warnings, %d of them that the request's bytes never paused; want that one", logs.Len(), len(warns))
+	}
+	fields := warns[0].ContextMap()
+	if fields["client"] != proxySide.RemoteAddr().String() || fields["bytesReadPastWindow"] != int64(after) {
+		t.Fatalf("the warning's fields %v; want the client %s and %d bytes", fields, proxySide.RemoteAddr(), after)
+	}
 }

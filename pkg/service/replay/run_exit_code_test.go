@@ -110,7 +110,7 @@ func TestArmRunExitCode(t *testing.T) {
 // before the verdict exits 128+N whatever it reached, so a test with no
 // verdict, which a read the stop cut short also makes, changes nothing.
 func TestArmStartExitCode(t *testing.T) {
-	const sighup, sigint, sigterm = 1, 2, 15
+	const sigint, sigterm = 2, 15
 	for _, c := range []struct {
 		name           string
 		on             bool
@@ -141,27 +141,9 @@ func TestArmStartExitCode(t *testing.T) {
 		{name: "on: a cancel that is no signal's", on: true, stopped: true, testRunResult: true, want: 0},
 		{name: "on: not stopped, though a signal was noted", on: true, signal: sigint, testRunResult: true, want: 0},
 		{name: "on: not stopped, a test with no verdict", on: true, testRunResult: true, verdictReached: true, noVerdict: true, want: 0},
-		{name: "off: stopped after a test with no verdict", stopped: true, signal: sigint, testRunResult: true, noVerdict: true, want: 1, saidNoVerdict: true},
-		{name: "off: stopped after a test with no verdict, once the run has its verdict", stopped: true, signal: sigint, testRunResult: true, verdictReached: true, noVerdict: true, want: 1, saidNoVerdict: true},
-		{name: "off: stopped after a failed set and a test with no verdict", stopped: true, signal: sigint, noVerdict: true, want: 1},
-		{name: "off: stopped with nothing wrong", stopped: true, signal: sigint, testRunResult: true, passed: 2, want: 0},
-		{name: "off: stopped with nothing wrong, Start's error the stop's", stopped: true, signal: sigint, err: context.Canceled, testRunResult: true, passed: 2, want: 0},
-		{name: "off: stopped after an obsolete test only", stopped: true, signal: sigint, testRunResult: true, obsolete: 1, want: 0},
-		{name: "off: stopped before any test got a verdict", stopped: true, signal: sigint, testRunResult: true, want: 130, saidNothing: true},
-		{name: "off: SIGTERM before any test got a verdict", stopped: true, signal: sigterm, testRunResult: true, want: 143, saidNothing: true},
-		{name: "off: SIGHUP before any test got a verdict", stopped: true, signal: sighup, testRunResult: true, want: 129, saidNothing: true},
-		{name: "off: stopped before any test got a verdict, Start's error the stop's", stopped: true, signal: sigint, err: context.Canceled, testRunResult: true, want: 130, saidNothing: true},
-		{name: "off: stopped after ignored tests only", stopped: true, signal: sigint, testRunResult: true, ignored: 2, want: 130, saidNothing: true},
-		{name: "off: stopped before any test got a verdict, a code armed", stopped: true, signal: sigint, testRunResult: true, armed: 3, want: 3},
-		{name: "off: stopped before any test got a verdict by a cancel that is no signal's", stopped: true, testRunResult: true, want: 0},
-		{name: "off: stopped once the run has its verdict, with no test judged", stopped: true, signal: sigint, testRunResult: true, verdictReached: true, want: 0},
-		{name: "off: not stopped, no test judged, though a signal was noted", signal: sigint, testRunResult: true, verdictReached: true, want: 0},
-		{name: "off: stopped after a failed test", stopped: true, signal: sigint, testRunResult: true, failed: 2, want: 1},
-		{name: "off: not stopped, a test with no verdict, its set passed", testRunResult: true, verdictReached: true, noVerdict: true, want: 0},
-		{name: "off: not stopped, an error", err: errors.New("no test sets found"), testRunResult: true, want: 1},
+		{name: "on: not stopped, an error", on: true, err: errors.New("no test sets found"), testRunResult: true, want: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, c.on)
 			saved := utils.ErrCode
 			t.Cleanup(func() { utils.ErrCode = saved })
 			utils.ErrCode = c.armed
@@ -228,7 +210,6 @@ func startStopped(t *testing.T, h *prRun, signal int, arm func(stop func())) (in
 	t.Helper()
 	h.replayer.config.Command = "./app"
 	h.replayer.config.CommandType = string(utils.Native)
-	h.replayer.config.Test.MaxFlakyChecks = 1
 	saved := utils.ErrCode
 	t.Cleanup(func() { utils.ErrCode = saved })
 	utils.ErrCode = 0
@@ -335,25 +316,10 @@ func TestAStoppedRunWithNoVerdictDoesNotExitZero(t *testing.T) {
 			statuses: []models.TestSetStatus{models.TestSetStatusPassed}, want: 0},
 		{name: "switch on: a cancel that is no signal's", on: true, signal: 0, stopAt: "test-3",
 			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort}, want: 0},
-		{name: "switch off: test-2 a demoted wrong answer, no stop", signal: sigint, demoted: true,
-			statuses: []models.TestSetStatus{models.TestSetStatusInternalErr}, want: 1},
-		{name: "switch off: test-2 a demoted wrong answer, the stop at test-3", signal: sigint, demoted: true, stopAt: "test-3",
-			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort, models.TestSetStatusInternalErr}, want: 1},
-		{name: "switch off: test-2 a demoted wrong answer, the stop at test-3 of 4", signal: sigint, demoted: true, stopAt: "test-3", tests: 4,
-			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort, models.TestSetStatusInternalErr}, want: 1},
-		{name: "switch off: every test judged so far, the stop at test-3 of 4", signal: sigint, stopAt: "test-3", tests: 4,
-			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort, models.TestSetStatusPassed}, want: 0},
 		{name: "switch on: test-2's misses unread, the stop at test-3 of 4", on: true, signal: sigint, reads: unreadAtTest2, stopAt: "test-3", tests: 4,
 			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort}, want: 130},
-		{name: "switch off: test-2 failed before the stop", signal: sigint, wrong: true, stopAt: "test-3",
-			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort, models.TestSetStatusFailed}, want: 1},
-		{name: "switch off: every test judged so far, the stop at test-3", signal: sigint, stopAt: "test-3",
-			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort, models.TestSetStatusPassed}, want: 0},
-		{name: "switch off: test-2's misses unread, the stop at test-3", signal: sigint, reads: unreadAtTest2, stopAt: "test-3",
-			statuses: []models.TestSetStatus{models.TestSetStatusUserAbort, models.TestSetStatusPassed}, want: 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			setSwitch(t, c.on)
 			n := c.tests
 			if n == 0 {
 				n = 3
@@ -382,31 +348,5 @@ func TestAStoppedRunWithNoVerdictDoesNotExitZero(t *testing.T) {
 				t.Fatalf("the set is %s, and the run exits %d; want %d", status, code, c.want)
 			}
 		})
-	}
-}
-
-// A run's marks of tests with no verdict are its own: a run after one that
-// demoted a wrong answer, on the same replayer, is not failed by that one's
-// when its user stops it with nothing wrong (switch off).
-func TestAStoppedRunIsNotFailedByAnEarlierRunsNoVerdict(t *testing.T) {
-	setSwitch(t, false)
-	h := newPartialRunHarness(t, 3, 0)
-	hooks := prHooks{}
-	demoteTest2(h, &hooks, 3)
-	if code, status := startStopped(t, h, 2, func(func()) { h.replayer.hookImpl = hooks }); code != 1 || status != models.TestSetStatusInternalErr {
-		t.Fatalf("the first run exits %d with its set %s; the case needs 1 and INTERNAL_ERR", code, status)
-	}
-	if got := h.replayer.noVerdicts(); fmt.Sprint(got) != "map[test-set-0:[test-2]]" {
-		t.Fatalf("the first run marks %v; the case needs test-2 of test-set-0", got)
-	}
-	h.report.mu.Lock()
-	h.report.results, h.report.report = nil, nil
-	h.report.mu.Unlock()
-	code, status := startStopped(t, h, 2, func(stop func()) { h.replayer.hookImpl = stopHooks{TestHooks: prHooks{}, stop: stop, send: "test-3"} })
-	if got := h.replayer.noVerdicts(); len(got) != 0 {
-		t.Fatalf("the second run, with every answer right, marks %v", got)
-	}
-	if code != 0 {
-		t.Fatalf("the second run, stopped with nothing wrong, exits %d with its set %s; want 0", code, status)
 	}
 }

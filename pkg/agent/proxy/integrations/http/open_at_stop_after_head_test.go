@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/fakeconn"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
@@ -1565,8 +1564,8 @@ func TestRecordV2_OpenAtStopResTimestampAtLeastStopAtSurvivesMonotonicClamp(t *t
 		if m.Spec.ResTimestampMock.Before(m.Spec.ReqTimestampMock) {
 			t.Fatalf("ResTimestampMock (%v) < ReqTimestampMock (%v): replay would drop the watch", m.Spec.ResTimestampMock, m.Spec.ReqTimestampMock)
 		}
-		if pkg.LeaveOutAnsweredBeforeAsked(zap.NewNop(), m) {
-			t.Fatalf("LeaveOutAnsweredBeforeAsked returned true for OpenAtStop mock (req=%v res=%v)", m.Spec.ReqTimestampMock, m.Spec.ResTimestampMock)
+		if m.Spec.ReqTimestampMock.After(m.Spec.ResTimestampMock) {
+			t.Fatalf("OpenAtStop mock stamped req after res (req=%v res=%v)", m.Spec.ReqTimestampMock, m.Spec.ResTimestampMock)
 		}
 		// Replay path: ensure EnactFault holds cleanly for the recorded mock.
 		h := &HTTP{Logger: zap.NewNop()}

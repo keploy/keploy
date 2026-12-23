@@ -149,6 +149,36 @@ func (m *MockManager) AnswerRepeatRead(matched []*models.Mock) (integrations.Rep
 
 var _ integrations.RepeatReadAnswerer = (*MockManager)(nil)
 
+// AnswerOwnRepeat implements integrations.OwnRepeatAnswerer for the open test
+// view in force: returns the last recording in matched that is owned and
+// already consumed by the currently open test (never a shared/concurrent
+// candidate mock, never another test's mock, never when no test is open).
+func (m *MockManager) AnswerOwnRepeat(matched []*models.Mock) (*models.Mock, bool) {
+	v := m.exactView()
+	if v == nil || v.test == "" {
+		return nil, false
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var picked *models.Mock
+	for _, mk := range matched {
+		if mk == nil || mk.TestModeInfo.Concurrent {
+			continue
+		}
+		i, own := v.index[mk.Name]
+		if !own || v.owned[i] != mk || v.isCand(i) || !v.consumed[i] {
+			continue
+		}
+		picked = mk
+	}
+	if picked == nil {
+		return nil, false
+	}
+	return picked, true
+}
+
+var _ integrations.OwnRepeatAnswerer = (*MockManager)(nil)
+
 // oneFewerLocked is, v.mu held, the positions of v's own recordings its
 // outcome does not charge as unmade: of each repeated read v honours
 // (exactView.repeats), the one recording the test left unmade, when it made

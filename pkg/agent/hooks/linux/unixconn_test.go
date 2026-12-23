@@ -18,7 +18,6 @@ import (
 	"go.keploy.io/server/v3/internal/testnet"
 	"go.keploy.io/server/v3/pkg/agent/bpfsafety"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 func unixEvent(kind uint32, p string, ino uint64) unixConnectEvent {
@@ -101,30 +100,12 @@ func TestUnixConnectJudge(t *testing.T) {
 	}
 }
 
-// With the proven switch off nothing loads, attaches or warns: nothing reads
-// the report without it. (Loading needs root and keploy's objects: a load
-// tried here fails, and the report would be left off, not absent.)
-func TestTheUnixReportStaysUnloadedWithoutTheSwitch(t *testing.T) {
-	t.Setenv(provenswitch.Env, "0")
-	h := &Hooks{logger: zap.NewNop()}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	h.startUnixConn(ctx)
-	if h.unix != nil {
-		t.Fatalf("with the switch off the report was started: %+v", h.unix)
-	}
-	if err := h.CaptureLossesErr(); err != nil {
-		t.Fatalf("with the switch off, CaptureLossesErr = %v, want nil", err)
-	}
-}
-
 // A kernel that loads the report neither way: keploy cannot see Unix-socket
 // calls there, and does not support them anyway, so it says so once and
 // judges every test as it would without the report: no unix_unseen, no
 // unknown count. (The fallback loading, and a detected call marking its
 // test, are the integration tests'.)
 func TestAUnixReportThatCannotLoadIsOneWarnAndJudgesAsBefore(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	was := loadUnixConnFn
 	loadUnixConnFn = func(*zap.Logger, *bpfObjects) (*unixConn, error) {
 		return nil, errors.New("load the unixconn object: the verifier refused it")

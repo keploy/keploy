@@ -92,12 +92,15 @@ func TestAnExtraCallOfATestsOwnStaysItsMissAfterABackgroundSpend(t *testing.T) {
 	got, e := runTest(t, a, p, "TestA", "/a", "/sweep")
 	require.Equal(t, []string{"200 a", "200 swept"}, got)
 	require.NotEqual(t, models.ScopeActionFail, e.Action, e.Reason)
-	got, e = runTest(t, a, p, "TestB", "/sweep", "/sweep")
+	// Under the exact own-repeat re-serve rule, TestB's identical 2nd sweep
+	// re-serves its own consumed mock ("own sweep", never stealing the worker
+	// recording), while a non-identical extra call misses and fails TestB.
+	got, e = runTest(t, a, p, "TestB", "/sweep", "/sweep", "/sweep?extra=1")
 	t.Logf("TestB got %v action=%q reason=%q", got, e.Action, e.Reason)
 	require.Equal(t, "200 own sweep", got[0])
-	require.True(t, strings.HasPrefix(got[1], "502"), "TestB's second sweep was answered: %s", got[1])
-	require.Equal(t, models.ScopeActionFail, e.Action, "the call past TestB's own recording must fail it")
-	require.Contains(t, e.Reason, "was called 2 times, recorded 1")
+	require.Equal(t, "200 own sweep", got[1], "identical repeat of TestB's own consumed mock must re-serve own sweep")
+	require.True(t, strings.HasPrefix(got[2], "502"), "TestB's non-identical extra call was answered: %s", got[2])
+	require.Equal(t, models.ScopeActionFail, e.Action, "the non-identical extra call must fail TestB")
 }
 
 // Which misses read at a test's end repeat a spent recording of the set's

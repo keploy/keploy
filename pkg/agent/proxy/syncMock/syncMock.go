@@ -15,7 +15,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -128,31 +127,10 @@ func (r resolvedWindow) exclusiveEnd() time.Time {
 	return r.end
 }
 
-// ownerWindowLocked returns the recently-resolved window that owns a per-test
-// mock timestamped t: one whose [start,end] contains t (inclusive, matching
-// ResolveRange's current-window test). Sequential request windows never
-// overlap, but concurrent sync-mode requests' windows can; a KEPT window then
-// wins over a static-dedup duplicate, because pruning a kept test's mock fails
-// its replay while keeping a duplicate's costs one extra mock. Among windows
-// with the same verdict the oldest wins. Caller holds m.mu.
-//
-// A kept window owns the part after its request yielded (Window.Yield) only
-// where no other request claims t: a kept window over t that had not yielded
-// by then wins over it, and while a window still open claims t
-// (openClaimLocked) it is not its, nor any resolved window's but a
-// duplicate's, so a reaper holds it for that request (holdOrDropLocked).
-//
-// Only RESOLVED windows are here. A window still open (OpenWindow) has no end
-// and no verdict yet; a mock it may own that a reaper would drop — a
-// duplicate's verdict, the stale cutoff — is held for it instead (holdOrDropLocked),
-// and goes to the first kept window resolved over it.
-func (m *SyncMockManager) ownerWindowLocked(t time.Time) (resolvedWindow, bool) {
-	owner, ok, _, _ := m.ownerOrSharedLocked(t)
-	return owner, ok
-}
-
-// ownerOrSharedLocked is ownerWindowLocked, and also returns, when no window
-// owns t yet because a window still open claims it, the resolved kept window
+// ownerOrSharedLocked finds the resolved window owning t (one whose [start,end]
+// contains t, with a kept window winning over a static-dedup duplicate), and
+// also returns, when no window owns t yet because a window still open claims
+// it, the resolved kept window
 // whose part after its yield covers it (shared, with behind true): the mock
 // goes to the open window's request if it takes it, else back to that one, so
 // the late path that finds it holds it at once, with a record of that window
@@ -398,7 +376,7 @@ type SyncMockManager struct {
 	// the stops of recordings that ended found in flight, until the next
 	// incoming stream takes them (TakeLeftovers). Guarded by mu.
 	leftovers map[int64]struct{}
-	// testSpans is, under the proven switch, the spans of the last
+	// testSpans is, the spans of the last
 	// maxRecentWindows windows whose request became a test case, as its test
 	// case states them (noteTestSpanLocked); testSpansNext is the one the next
 	// replaces once it is full. spanWatch is the channels TestSpanAt handed
@@ -407,7 +385,7 @@ type SyncMockManager struct {
 	testSpans     []testSpan
 	testSpansNext int
 	spanWatch     map[*Window]chan struct{}
-	// scopes is, under the proven switch, the test scopes open now
+	// scopes is, the test scopes open now
 	// (BeginTestScope): tests whose recording opens no window. Guarded by mu.
 	scopes []*TestScope
 	// exchangeHolds is the exchanges parsers hold while they cannot yet tell
@@ -5189,12 +5167,11 @@ func (m *SyncMockManager) AddMock(mock *models.Mock) MockDrop {
 		// The proven model's container key of the connection the mock came
 		// from (containerkey). Stamped here, as the parser hands the mock
 		// over, while its connection is still open.
-		if provenswitch.On() {
-			containerkey.Default.Stamp(mock)
-			// And the process its call came from, and its test worker.
-			starts.Default.StampOrigin(mock)
-			starts.Default.StampInstance(mock)
-		}
+		containerkey.Default.Stamp(mock)
+		// And the process its call came from, and its test worker.
+		starts.Default.StampOrigin(mock)
+		starts.Default.StampInstance(mock)
+
 		// The address its connection reached, in every mode, stamped while
 		// its connection is open (starts.Registry.StampDest).
 		starts.Default.StampDest(mock)
@@ -5663,17 +5640,17 @@ func isAsyncPreserved(mock *models.Mock) bool {
 	return mock != nil && (mock.TestModeInfo.IsAsyncLane || mock.IsAsync())
 }
 
-// attributedReusable reports whether mock is attributed as a reusable mock,
+// AttributedReusable reports whether mock is attributed as a reusable mock,
 // owned by no test window: a session or connection mock, but for one reusable
 // only by its recorder's statement (a MySQL SET, BEGIN or COMMIT;
-// models.Mock.ReusableByStatementOnly), and, under the proven switch, a test
-// mock (models.Mock.IsProtocolPhase, not async-egress). Serving gives some
-// test mocks the session tier: a Generic exchange its recorder stated
-// per-test, a Postgres v1/v2 data mock the lax kind fallback promotes
-// (models.Mock.DeriveLifetime). Under the switch each is owned by its window,
-// as a recording made without --sync maps it from its window, so the replay
-// serves it to its test: an unowned test mock is the pool's, which serves no
-// data-plane mock while a test is open.
+// models.Mock.ReusableByStatementOnly), and, a test mock
+// (models.Mock.IsProtocolPhase, not async-egress). Serving gives some test
+// mocks the session tier: a Generic exchange its recorder stated per-test, a
+// Postgres v1/v2 data mock the lax kind fallback promotes
+// (models.Mock.DeriveLifetime). Each is owned by its window, as a recording
+// made without --sync maps it from its window, so the replay serves it to its
+// test: an unowned test mock is the pool's, which serves no data-plane mock
+// while a test is open.
 func attributedReusable(mock *models.Mock) bool {
 	lt := mock.TestModeInfo.Lifetime
 	if lt != models.LifetimeSession && lt != models.LifetimeConnection {
@@ -5682,7 +5659,7 @@ func attributedReusable(mock *models.Mock) bool {
 	if mock.ReusableByStatementOnly() {
 		return false
 	}
-	return !(provenswitch.On() && !mock.IsProtocolPhase() && !mock.IsAsync())
+	return mock.IsProtocolPhase() || mock.IsAsync()
 }
 
 // mapsTo reports whether a test's mapping lists mock once the test's window

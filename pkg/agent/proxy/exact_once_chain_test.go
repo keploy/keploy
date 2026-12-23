@@ -16,7 +16,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -219,7 +218,6 @@ func chainLines(logs *observer.ObservedLogs) []string {
 // one answered, one call more than the test recorded (a miss), and the
 // write missed either way.
 func TestAOnceChainsNextAnswersAheadOfTheOpenTestsOwnOnItsConnection(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Run("the test's own read answered first, as in the run", func(t *testing.T) {
 		core, logs := observer.New(zap.InfoLevel)
 		lg := zap.New(core)
@@ -251,14 +249,16 @@ func TestAOnceChainsNextAnswersAheadOfTheOpenTestsOwnOnItsConnection(t *testing.
 // recording, one where another call came between, and a series the scope
 // table does not mark once. No line says a chain answered.
 func TestNoOnceChainInProgressLeavesTheOpenTestsOwnFirst(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, tc := range []struct {
 		name  string
 		once  bool
 		calls []string
 		want  []string
 	}{
-		{"no chain begun on the connection", true, []string{chainGet(chainRead), chainGet(chainRead)}, []string{answerV2, "a miss"}},
+		// Under the exact own-repeat re-serve rule, an identical 2nd call of the
+		// open test's own consumed mock re-serves answerV2 (still never starting
+		// a once chain).
+		{"no chain begun on the connection", true, []string{chainGet(chainRead), chainGet(chainRead)}, []string{answerV2, answerV2}},
 		{"another call between ends the chain", true, []string{chainGet(chainByID), chainGet(chainApps), chainGet(chainRead)}, []string{answerByID, answerApps, answerV2}},
 		{"a series not marked once begins none", false, []string{chainGet(chainByID), chainGet(chainRead)}, []string{answerByID, answerV2}},
 	} {
@@ -285,7 +285,6 @@ func TestNoOnceChainInProgressLeavesTheOpenTestsOwnFirst(t *testing.T) {
 // connection, the same read on another is answered with the open test's
 // own recording, and the chain's connection then still reads the chain's.
 func TestAnotherConnectionGetsTheOpenTestsOwnWhileAChainIsInProgress(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mm := patChain(t, zap.NewNop(), true, nil)
 	a, b := dialParser(t, mm, zap.NewNop()), dialParser(t, mm, zap.NewNop())
 	got := []string{a.send(chainGet(chainByID)), b.send(chainGet(chainRead)), a.send(chainGet(chainRead)), a.send(chainPut(1))}
@@ -298,7 +297,6 @@ func TestAnotherConnectionGetsTheOpenTestsOwnWhileAChainIsInProgress(t *testing.
 // which binds them: the chain does not answer it ahead, and the call is
 // answered as before, the open test's own first.
 func TestAOnceChainsNextThatDeclaresVariablesIsLeftToTheVariablePass(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mm := patChain(t, zap.NewNop(), true, func(byName map[string]*models.Mock) {
 		for _, n := range []string{"mock-218", "mock-308"} {
 			byName[n].Spec.HTTPReq.Header["X-Req-Id"] = "rec"
@@ -316,7 +314,6 @@ func TestAOnceChainsNextThatDeclaresVariablesIsLeftToTheVariablePass(t *testing.
 // unanswered, as any answer that cannot be loaded does: the call is not
 // handed to the open test's own recording instead.
 func TestAOnceChainsNextWhoseAnswerCannotLoadEndsTheCall(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	mm := patChain(t, zap.NewNop(), true, func(byName map[string]*models.Mock) {
 		byName["mock-218"].SetResponseHydrator(func() (*models.HTTPResp, []models.MongoResponse, error) {
 			return nil, nil, errors.New("the spilled answer is gone")
@@ -336,7 +333,6 @@ func TestAOnceChainsNextWhoseAnswerCannotLoadEndsTheCall(t *testing.T) {
 // a line says the chain ended. Before, the chain answered it ahead of
 // TestOther's own, which then went unanswered.
 func TestAOnceChainEndsWhenTheReplayMovesToAnotherTestsWindow(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.InfoLevel)
 	lg := zap.New(core)
 	mm := NewMockManager(nil, nil, lg)
@@ -367,7 +363,6 @@ func TestAOnceChainEndsWhenTheReplayMovesToAnotherTestsWindow(t *testing.T) {
 // ended. Carried in the answer's view, the chain would follow into
 // TestOther's window and starve its own read.
 func TestAOnceChainEndsWhenTheViewMovesWhileItsFirstCallIsInFlight(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.InfoLevel)
 	lg := zap.New(core)
 	mm := NewMockManager(nil, nil, lg)
@@ -403,7 +398,6 @@ func TestAOnceChainEndsWhenTheViewMovesWhileItsFirstCallIsInFlight(t *testing.T)
 // served wherever they land), and the write is not the chain's to answer:
 // the read that ended it was answered so, not by the chain.
 func TestAOnceChainEndsWhenItsTestsWindowEnds(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.InfoLevel)
 	lg := zap.New(core)
 	mm := patChain(t, lg, true, nil)
@@ -443,7 +437,6 @@ func endedLines(logs *observer.ObservedLogs) []string {
 // answered by the parser itself) ends the connection's chain as any other
 // answer does: the read by name after it is the open test's own, version 2.
 func TestACallAnsweredByNoRecordingEndsTheOnceChain(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.InfoLevel)
 	lg := zap.New(core)
 	mm := patChain(t, lg, true, nil)
@@ -467,7 +460,6 @@ func TestACallAnsweredByNoRecordingEndsTheOnceChain(t *testing.T) {
 // mock-218 now answering version 9, and the read is not answered from the
 // set staged after its mark.
 func TestAOnceChainsNextIsReadInTheCallsHeldRound(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	core, logs := observer.New(zap.InfoLevel)
 	lg := zap.New(core)
 	mm := patChain(t, lg, true, nil)

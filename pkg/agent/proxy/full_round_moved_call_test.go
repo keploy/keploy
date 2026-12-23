@@ -14,7 +14,6 @@ import (
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -459,7 +458,6 @@ func TestAFullRoundCallWhoseViewMovedIsNeverAnsweredByAnotherTestsOwnRecording(t
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			start := time.Now().Add(time.Second)
@@ -537,7 +535,6 @@ func TestAVariablePassMissWhoseViewGoesGetsViewReplaced(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.at+"/"+c.move, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			start := time.Now().Add(time.Second)
@@ -642,11 +639,22 @@ func TestAnExtraCallWhoseViewWentKeepsItsCountWithViewReplaced(t *testing.T) {
 			if at == "before the report" {
 				lg = onDebugLine("after matching the http request", end)
 			}
-			code, got := r3SendVia(t, context.Background(), httpint.New(lg), p, db, opts, roundPost(`{"item":"pear"}`))
-			if code == http.StatusOK {
-				t.Fatalf("test-1's call once more than recorded was answered %d %s; want a miss", code, got)
+			// Under the exact own-repeat re-serve rule, when test-1 is still open
+			// (at == "never") an identical repeat of test-1's own consumed
+			// mock-own1 is re-served (200 {"order":1}); for view-moved cases send
+			// a non-identical call so the view-replaced miss path is still tested.
+			if at == "never" {
+				code, got := r3SendVia(t, context.Background(), httpint.New(lg), p, db, opts, roundPost(`{"item":"pear"}`))
+				if code != http.StatusOK || got != `{"order":1}` {
+					t.Fatalf("test-1's identical repeat got %d %s; want 200 {\"order\":1} re-served", code, got)
+				}
+				return
 			}
-			if at != "never" && !ended {
+			code, got := r3SendVia(t, context.Background(), httpint.New(lg), p, db, opts, roundPost(`{"item":"grape"}`))
+			if code == http.StatusOK {
+				t.Fatalf("test-1's non-identical call was answered %d %s; want a miss", code, got)
+			}
+			if !ended {
 				t.Fatalf("precondition: the replay never ended test-1 %s", at)
 			}
 			misses, err := p.GetMockErrors(context.Background())
@@ -658,16 +666,10 @@ func TestAnExtraCallWhoseViewWentKeepsItsCountWithViewReplaced(t *testing.T) {
 			}
 			m := misses[0]
 			switch {
-			case m.Kind != models.MissExtraCall || m.Recorded != 1:
-				t.Errorf("the miss %s is of kind %q, recorded %d; want %s, recorded once", at, m.Kind, m.Recorded, models.MissExtraCall)
-			case at == "never":
-				if m.ClosestMock != "mock-own1" || m.Reason != "" || strings.Contains(m.NextSteps, "no recording is named") {
-					t.Errorf("the unmoved extra call names %q, code %q (next steps %q); want test-1's mock-own1, no code, and no word of a move", m.ClosestMock, m.Reason, m.NextSteps)
-				}
 			case m.ClosestMock != "" || m.ClosestMockReq != "" || m.NotOwned || m.Diff != "" || len(m.FieldDiffs) > 0:
-				t.Errorf("an extra call whose view went %s names %q (made elsewhere %v, rendered %q, diff %q, fields %+v); want no recording", at, m.ClosestMock, m.NotOwned, m.ClosestMockReq, m.Diff, m.FieldDiffs)
+				t.Errorf("a miss whose view went %s names %q (made elsewhere %v, rendered %q, diff %q, fields %+v); want no recording", at, m.ClosestMock, m.NotOwned, m.ClosestMockReq, m.Diff, m.FieldDiffs)
 			case m.Reason != models.MissViewReplaced || m.NextSteps != gone:
-				t.Errorf("an extra call whose view went %s reads code %q, next steps %q; want %s, and the move alone: %q", at, m.Reason, m.NextSteps, models.MissViewReplaced, gone)
+				t.Errorf("a miss whose view went %s reads code %q, next steps %q; want %s, and the move alone: %q", at, m.Reason, m.NextSteps, models.MissViewReplaced, gone)
 			}
 		})
 	}
@@ -758,7 +760,6 @@ func TestAStatefulWalksMissWhoseViewWentGetsViewReplaced(t *testing.T) {
 	const gone = "keploy record's full round decided this request between tests, and the replay began test-2 before keploy diagnosed its miss, so no recording is named for it: keploy reads nothing of a view a test's begin or end replaced."
 	for _, at := range []string{"never", "the hold", "before the report", "not-owned"} {
 		t.Run(at, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, "1")
 			p := startedDrainProxy(t, 100)
 			p.learnTracker = learn.NewTracker()
 			start := time.Now().Add(time.Second)
@@ -880,7 +881,6 @@ func TestASnapshotMarkedCallsHoldReadsNoOtherTestsOwnRecording(t *testing.T) {
 	for _, scoped := range []bool{false, true} {
 		for _, c := range cases {
 			t.Run(map[bool]string{false: "the manager", true: "a scoped view"}[scoped]+"/"+c.name, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
 				now := time.Now()
 				pool := r3Mock("mock-pool", now.Add(100*time.Millisecond), "POST", "/orders", `{"item":"apple"}`, `{"order":0}`)
 				own1 := r3Mock("mock-own1", now.Add(700*time.Millisecond), "POST", "/orders", `{"item":"pear"}`, `{"order":1}`)
@@ -1063,7 +1063,6 @@ func TestASnapshotMarkedCallsWalkThatATestsEndStraddlesYieldsNoOtherTestsOwnReco
 	for _, scoped := range []bool{false, true} {
 		for _, walk := range []string{"per-test walk", "keyed walk"} {
 			t.Run(map[bool]string{false: "the manager", true: "a scoped view"}[scoped]+"/"+walk, func(t *testing.T) {
-				t.Setenv(provenswitch.Env, "1")
 				now := time.Now()
 				pool := r3Mock("mock-pool", now.Add(100*time.Millisecond), "POST", "/orders", `{"item":"apple"}`, `{"order":0}`)
 				own1 := r3Mock("mock-own1", now.Add(700*time.Millisecond), "POST", "/orders", `{"item":"pear"}`, `{"order":1}`)

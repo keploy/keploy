@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // agentInstanceWatcher is an Instrumentation that can tell which agent
@@ -13,7 +12,7 @@ type agentInstanceWatcher interface {
 	WatchAgentInstance() models.AgentInstanceWatch
 }
 
-// watchAgent begins, under the proven switch, the watch a test set is judged
+// watchAgent begins, the watch a test set is judged
 // with: what the set is judged on (the calls no mock answered, what its
 // tests consumed, what keploy could not capture) is held in the agent
 // process's memory, so the set is judged only if one process answered for
@@ -25,7 +24,7 @@ type agentInstanceWatcher interface {
 // too: its set's evidence is held in the agent all the same. nil when the run
 // has no agent, or the instrumentation cannot tell which process answers it.
 func (r *Replayer) watchAgent() models.AgentInstanceWatch {
-	if r.noAgent || !provenswitch.On() {
+	if r.noAgent {
 		return nil
 	}
 	w, ok := r.instrumentation.(agentInstanceWatcher)

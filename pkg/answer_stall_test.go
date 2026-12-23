@@ -17,7 +17,6 @@ import (
 	"github.com/andybalholm/brotli"
 
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils/stall"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -32,20 +31,16 @@ func waitArmed(t *testing.T, clk *stall.ManualClock, w *answerWatch) {
 	}
 }
 
-// The stall rule is on only under the proven switch with no bound of the
-// user's (Unbounded): otherwise nothing is watched.
+// The stall rule is on only with no bound of the user's (Unbounded): otherwise
+// nothing is watched.
 func TestTheAnswerStallRuleIsOnOnlyWithNoBoundOfTheUsers(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	if w := newAnswerWatch(context.Background(), SimulationConfig{Unbounded: true}); w != nil {
-		t.Fatal("a watch without the switch")
-	}
-	t.Setenv(provenswitch.Env, "1")
 	if w := newAnswerWatch(context.Background(), SimulationConfig{}); w != nil {
+		w.stop()
 		t.Fatal("a watch with the user's own bound")
 	}
 	w := newAnswerWatch(context.Background(), SimulationConfig{Unbounded: true, StallClock: &stall.ManualClock{}})
 	if w == nil {
-		t.Fatal("no watch under the switch with no bound of the user's")
+		t.Fatal("no watch with no bound of the user's")
 	}
 	w.stop()
 }
@@ -57,7 +52,6 @@ func TestTheAnswerStallRuleIsOnOnlyWithNoBoundOfTheUsers(t *testing.T) {
 // starved host) cuts nothing, and neither does time keploy spent not waiting
 // on the app (a stream it is slow to read).
 func TestTheAnswerStallRuleCutsOnlyAGraceOfRunnableTimeWaitedWithNoProgress(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	clk := &stall.ManualClock{}
 	w := newAnswerWatch(context.Background(), SimulationConfig{Unbounded: true, StallGrace: 10 * time.Second, StallClock: clk})
 	defer w.stop()
@@ -158,7 +152,6 @@ func TestTheAnswerStallRuleCutsOnlyAGraceOfRunnableTimeWaitedWithNoProgress(t *t
 // cut, even after it: the cut's own error is never io.EOF. Any other error
 // after the cut is what the rule waited for.
 func TestAStreamsCleanEndIsNeverTakenForTheCut(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	clk := &stall.ManualClock{}
 	w := newAnswerWatch(context.Background(), SimulationConfig{Unbounded: true, StallGrace: time.Second, StallClock: clk})
 	defer w.stop()
@@ -185,7 +178,6 @@ func TestAStreamsCleanEndIsNeverTakenForTheCut(t *testing.T) {
 // cut after some of its frames came is an ErrStreamHeldOpen, saying what of
 // its recording came; one none of whose frames came is an ErrAnswerStalled.
 func TestTheAnswerStallSaysWhatItWaitedFor(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	clk := &stall.ManualClock{}
 	w := newAnswerWatch(context.Background(), SimulationConfig{Unbounded: true, StallGrace: 10 * time.Second, StallClock: clk})
 	defer w.stop()
@@ -375,7 +367,6 @@ func stallConfig() SimulationConfig {
 // no keepalive at all, judged on what came; R5 an answer that never comes and
 // R6 a request body the app never reads, with nothing to compare.
 func TestEveryAnswerThatNeverEndedEndsOnTheStallRule(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	url := stallApp(t)
 	stream := func(path, ctype string, chunks []models.HTTPStreamChunk) *models.TestCase {
 		return &models.TestCase{Name: path, Kind: models.HTTP,
@@ -572,7 +563,6 @@ func TestEveryAnswerThatNeverEndedEndsOnTheStallRule(t *testing.T) {
 // END_STREAM, so no PING is ever counted. R3 is judged on what came; R4 has
 // no answer, and says how much of the request the app never took.
 func TestTheGRPCWaitsThatNeverEndedEndOnTheStallRule(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	hold := make(chan struct{})
 	t.Cleanup(func() { close(hold) })
 
@@ -631,7 +621,6 @@ func TestTheGRPCWaitsThatNeverEndedEndOnTheStallRule(t *testing.T) {
 // (ErrAnswerStalled), never a pass on the recording, with no bound of the
 // user's or with one.
 func TestTheGRPCAppsKeepalivesAreNoProgress(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	hold := make(chan struct{})
 	t.Cleanup(func() { close(hold) })
 	drain := func(stream grpc.ServerStream) {

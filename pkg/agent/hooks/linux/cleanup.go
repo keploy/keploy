@@ -36,13 +36,13 @@ var keployBPFProgNames = map[string]ebpf.AttachType{
 	"k_udp6_sendmsg": ebpf.AttachCGroupUDP6Sendmsg,
 	"k_udp4_recvmsg": ebpf.AttachCGroupUDP4Recvmsg,
 	"k_udp6_recvmsg": ebpf.AttachCGroupUDP6Recvmsg,
-	// Attached only under the proven switch (udpwatch.go).
+	// Attached (udpwatch.go).
 	"k_udp_bind4":        ebpf.AttachCGroupInet4Bind,
 	"k_udp_bind6":        ebpf.AttachCGroupInet6Bind,
 	"k_udp_ingress":      ebpf.AttachCGroupInetIngress,
 	"k_udp_egress":       ebpf.AttachCGroupInetEgress,
 	"k_udp_sock_release": ebpf.AttachCgroupInetSockRelease,
-	// Attached only under the proven switch (readywatch.go).
+	// Attached (readywatch.go).
 	"k_ready_bind4":    ebpf.AttachCGroupInet4Bind,
 	"k_ready_bind6":    ebpf.AttachCGroupInet6Bind,
 	"k_ready_connect4": ebpf.AttachCGroupInet4Connect,

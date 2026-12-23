@@ -11,7 +11,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -95,7 +94,6 @@ func learnedFileWithEdit(t *testing.T, ys *MockYaml, set string, e learnedFileEd
 // round), in every storage format; the documents it learned for are written
 // anew, with what it learned.
 func TestPersistLearnedCopiesTheMocksItLearnedNothingFor(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	// The edited mock comes after the one learned for, and before it.
 	for _, edit := range [][2]string{{"mock-1", "mock-0"}, {"mock-0", "mock-1"}} {
 		for _, e := range learnedFileEdits(edit[0]) {
@@ -167,7 +165,6 @@ func learnedReadBack(t *testing.T, ys *MockYaml, set string) map[string]*models.
 // another mock's merge adds something or none does, in every storage format:
 // the write-back copies as read only a document it changes nothing of.
 func TestPersistLearnedWritesAChangeThatAddsNothing(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, e := range learnedFileEdits("mock-1") {
 		for _, other := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/other-learns-%v", e.format, other), func(t *testing.T) {
@@ -207,7 +204,6 @@ func TestPersistLearnedWritesAChangeThatAddsNothing(t *testing.T) {
 // nothing, and copied as the file holds it, hand edit and all, while another
 // mock's new noise is written, in every storage format.
 func TestPersistLearnedCopiesAMockItLearnsNothingNewFor(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	for _, e := range learnedFileEdits("mock-0") {
 		t.Run(string(e.format), func(t *testing.T) {
 			ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", e.format)
@@ -258,7 +254,6 @@ func TestPersistLearnedCopiesAMockItLearnsNothingNewFor(t *testing.T) {
 // nothing, as a yaml or json file is: an answer place and an echo that no
 // longer holds are not lost.
 func TestPersistLearnedWritesAChangeThatAddsNothingToAGobSet(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	t.Setenv("KEPLOY_MOCK_FORMAT", mockFormatGob)
 	dir := t.TempDir()
 	ys := New(zap.NewNop(), dir, "")
@@ -294,7 +289,6 @@ func TestPersistLearnedWritesAChangeThatAddsNothingToAGobSet(t *testing.T) {
 // a mock, is dropped by a merge that adds nothing, and the mock is written
 // without it.
 func TestPersistLearnedDropsNoiseAtAVariablesPlaceItAddsNothingTo(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ys := New(zap.NewNop(), t.TempDir(), "")
 	ctx := context.Background()
 	set := "test-set-0"
@@ -327,7 +321,6 @@ func TestPersistLearnedDropsNoiseAtAVariablesPlaceItAddsNothingTo(t *testing.T) 
 // nothing for, whole and without the separator's start, and the file ends
 // with a newline, so a later write starts on a line of its own.
 func TestPersistLearnedCopiesALastMockBeforeAnUnfinishedSeparator(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", yaml.FormatYAML)
 	ctx := context.Background()
 	set := "test-set-0"
@@ -351,30 +344,4 @@ func TestPersistLearnedCopiesALastMockBeforeAnUnfinishedSeparator(t *testing.T) 
 		t.Fatalf("mock-1 is not as the hand edit left it:\n%s\nwant:\n%s", now, was)
 	}
 	learnedReadBack(t, ys, set)
-}
-
-// Even with the proven switch off, the noise write-back copies every document
-// it changes nothing of verbatim, keeping hand edits intact and avoiding
-// needless re-encoding of unchanged mocks.
-func TestPersistMockNoiseSwitchOffCopiesUnchangedMocksVerbatim(t *testing.T) {
-	t.Setenv(provenswitch.Env, "")
-	for _, e := range learnedFileEdits("mock-1") {
-		t.Run(string(e.format), func(t *testing.T) {
-			ys := NewWithFormat(zap.NewNop(), t.TempDir(), "mocks", e.format)
-			set := "test-set-0"
-			path, _, edited := learnedFileWithEdit(t, ys, set, e)
-			if err := ys.PersistMockNoise(context.Background(), set, map[string]models.MockState{
-				"mock-0": {Name: "mock-0", ReqBodyNoise: map[string][]string{"header.x-trace": {}}},
-			}); err != nil {
-				t.Fatal(err)
-			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if now, was := learnedFileDocs(t, e.format, string(data))["mock-1"], learnedFileDocs(t, e.format, edited)["mock-1"]; now != was {
-				t.Fatalf("switch off: mock-1 was not copied verbatim:\n%s\nwant:\n%s", now, was)
-			}
-		})
-	}
 }

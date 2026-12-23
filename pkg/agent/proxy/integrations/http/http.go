@@ -135,7 +135,7 @@ type FinalHTTP struct {
 	// ReqClock is the clock ReqTimestampMock is on: the request's first
 	// chunk's (fakeconn.Chunk.ReadClock), as the producer that took the
 	// stamp named it; fakeconn.ClockUnset for a stamp it did not take, which
-	// names none. Under the proven switch buildHTTPMock writes its id on the
+	// names none. buildHTTPMock writes its id on the
 	// mock (models.Origin.Clock).
 	ReqClock fakeconn.Clock
 	// RespReadInPart: Resp may be only the part of the response its client
@@ -480,7 +480,7 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 			meta["passthrough"] = string(models.PassThroughRecordOne)
 		}
 	}
-	// A CORS preflight the server allowed, under the proven switch, is a
+	// A CORS preflight the server allowed, is a
 	// phase of the call it guards (corsPreflightPhase): protocol-phase, served
 	// to any test as often as asked, owned by none.
 	preflight := corsPreflightPhase(req, respParsed.StatusCode)
@@ -562,7 +562,7 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 		// LifetimeDerived so DeriveLifetime is a no-op at ingest (its config-tag
 		// branch is short-circuited by LifetimeDerived, so the in-process value
 		// must already be correct — hence keying it off ptRecordOne and preflight,
-		// not the tag). An allowed CORS preflight under the proven switch is
+		// not the tag). An allowed CORS preflight is
 		// session-lifetime too (corsPreflightPhase).
 		TestModeInfo: models.TestModeInfo{
 			Lifetime:        ptLifetime,
@@ -580,7 +580,7 @@ func (h *HTTP) parseFinalHTTP(ctx context.Context, mock *FinalHTTP, destPort uin
 		}
 	}
 
-	// Recorded, not passed through: under the proven switch the connection's
+	// Recorded, not passed through: the connection's
 	// local destination is listed mocked (integrations.CallServed).
 	integrations.CallServed(ctx)
 	if onMockRecorded != nil {

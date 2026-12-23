@@ -573,6 +573,15 @@ func (h *HTTP) learnedGroupOfLazy(ctx context.Context, base, db integrations.Moc
 		if entries, err = look.entries(ctx, live.method, sieve.masked, body, printed, mockSpentOf(db)); err != nil {
 			return nil, nil, err
 		}
+		if spent := spentReaderOf(db); spent != nil {
+			kept := entries[:0]
+			for _, e := range entries {
+				if !spent(e.m) {
+					kept = append(kept, e)
+				}
+			}
+			entries = kept
+		}
 	} else {
 		// With no index of its own (no exact view, or a reread) the call
 		// reads the recordings it may be through the store's key indexes,

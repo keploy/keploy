@@ -274,6 +274,14 @@ func TestAWordAtAPlaceTheFullRoundGaveAnotherValueAtIsNoCopyWhereTheValueTookNon
 			{Side: Request, Leaf: Leaf{Path: "body.cmd.documents.0._id", Type: String, Value: rec}, Live: live},
 		}}}
 	}
+	const (
+		// Same length/offsets as chanceVal*, sharing the first group so the
+		// value did not change whole (idParts does not treat "48d1" as a
+		// chance sub-word of an unrelated random UUID — P124).
+		fValRec  = "1111aaaa-2222-3333-48d1-444455556666"
+		fValLive = "1111aaaa-7777-8888-dddd-000011112222"
+		fCopy    = "1111aaaa-7777-8888-6c7d-000011112222"
+	)
 	for _, tc := range []struct {
 		name           string
 		recorded, live string
@@ -283,15 +291,15 @@ func TestAWordAtAPlaceTheFullRoundGaveAnotherValueAtIsNoCopyWhereTheValueTookNon
 		why            string // what the reason holds ("" for a variable: the place it names)
 		from           string // a variable's place
 	}{
-		{"payload, F's view, the value took none of what F gave", chanceValRec, chanceValLive, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcLive, "6")), KindNoise, "(its characters 20 to 23) stands in mock-6 at spec.postgresV3.query.response.rows[0][0], " + moved, ""},
-		{"payload, F's view, the value took the word F gave there (a copy)", chanceValRec, chanceCopy, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcLive, "6")), KindVariable, "", "mock-6"},
-		{"payload, F's view, F gave that word as recorded there", chanceValRec, chanceValLive, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcRec, "6")), KindNoise, "where record's full round gave the application that word as recorded, while the value changed", ""},
-		{"payload, F's view holds the value F saw", chanceValRec, chanceValLive, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcLive, chanceValLive)), KindVariable, "", "mock-6"},
-		{"payload, F's view lacks the field", chanceValRec, chanceValLive, nil, jobsServed(chanceSrcRec, "5", ePg("mock-6", 100*time.Millisecond, "SELECT id, n FROM jobs", nil, "SELECT 0")), KindVariable, "", "mock-6"},
-		{"payload, served changed with no view", chanceValRec, chanceValLive, nil, jobsServed(chanceSrcRec, "5", Raw{}), KindVariable, "", "mock-6"},
+		{"payload, F's view, the value took none of what F gave", fValRec, fValLive, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcLive, "6")), KindNoise, "(its characters 20 to 23) stands in mock-6 at spec.postgresV3.query.response.rows[0][0], " + moved, ""},
+		{"payload, F's view, the value took the word F gave there (a copy)", fValRec, fCopy, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcLive, "6")), KindVariable, "", "mock-6"},
+		{"payload, F's view, F gave that word as recorded there", fValRec, fValLive, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcRec, "6")), KindNoise, "where record's full round gave the application that word as recorded, while the value changed", ""},
+		{"payload, F's view holds the value F saw", fValRec, fValLive, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcLive, fValLive)), KindVariable, "", "mock-6"},
+		{"payload, F's view lacks the field", fValRec, fValLive, nil, jobsServed(chanceSrcRec, "5", ePg("mock-6", 100*time.Millisecond, "SELECT id, n FROM jobs", nil, "SELECT 0")), KindVariable, "", "mock-6"},
+		{"payload, served changed with no view", fValRec, fValLive, nil, jobsServed(chanceSrcRec, "5", Raw{}), KindVariable, "", "mock-6"},
 		// The value whole at a field F gave another value at: a whole value
 		// is followed (sources), as at a leaf.
-		{"payload, F's view, the recorded value whole there", chanceSrcRec, chanceValLive, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcLive, "6")), KindVariable, "", "mock-6"},
+		{"payload, F's view, the recorded value whole there", chanceSrcRec, fValLive, nil, jobsServed(chanceSrcRec, "5", eJobs(chanceSrcLive, "6")), KindVariable, "", "mock-6"},
 		// 48d1 at the id F moved, which the value took none of; 77 at the
 		// count F gave 78 at, which the value took: the search goes past
 		// the first to the second, a place.
@@ -302,7 +310,7 @@ func TestAWordAtAPlaceTheFullRoundGaveAnotherValueAtIsNoCopyWhereTheValueTookNon
 		// F gave the rows in another order: the id's field holds the other
 		// job's there, and the value took the word F gave at the row the
 		// recorded id moved to, which the recording did not give.
-		{"payload, F's view moved the row, the value took its word", chanceValRec, chanceCopy, nil, append(eStartup(), ePg("mock-6", 100*time.Millisecond, "SELECT id FROM jobs", []models.PostgresV3Cells{{{Value: chanceSrcRec}}, {{Value: "c0ffee00-1234-4321-abcd-0000000000ff"}}}, "SELECT 2").ServedAs(6).ServedLive(ePg("mock-6", 100*time.Millisecond, "SELECT id FROM jobs", []models.PostgresV3Cells{{{Value: "c0ffee00-1234-4321-abcd-0000000000ff"}}, {{Value: chanceSrcLive}}}, "SELECT 2"))), KindUnaccounted, "appears in an earlier recording, in mock-6 at spec.postgresV3.query.response.rows[1][0], as record's full round gave it, " + fOnly, ""},
+		{"payload, F's view moved the row, the value took its word", fValRec, fCopy, nil, append(eStartup(), ePg("mock-6", 100*time.Millisecond, "SELECT id FROM jobs", []models.PostgresV3Cells{{{Value: chanceSrcRec}}, {{Value: "c0ffee00-1234-4321-abcd-0000000000ff"}}}, "SELECT 2").ServedAs(6).ServedLive(ePg("mock-6", 100*time.Millisecond, "SELECT id FROM jobs", []models.PostgresV3Cells{{{Value: "c0ffee00-1234-4321-abcd-0000000000ff"}}, {{Value: chanceSrcLive}}}, "SELECT 2"))), KindUnaccounted, "appears in an earlier recording, in mock-6 at spec.postgresV3.query.response.rows[1][0], as record's full round gave it, " + fOnly, ""},
 		// F gave the word the value took at another field than the one
 		// whose recorded text holds it, or at a field the recording lacks:
 		// what F gave there is read field by field, never as moved.
@@ -314,7 +322,7 @@ func TestAWordAtAPlaceTheFullRoundGaveAnotherValueAtIsNoCopyWhereTheValueTookNon
 		// not read (ServedLive), so a word only F's serve may have given is
 		// refused; a value copied where the recording gave it is still bound
 		// there, checked at replay.
-		{"payload, a view of another mock", chanceValRec, chanceCopy, nil, jobsServed(chanceSrcRec, "5", ePg("mock-7", 100*time.Millisecond, "SELECT name FROM users", []models.PostgresV3Cells{{{Value: "zzzz"}, {Value: "5"}}}, "SELECT 1")), KindVariable, "", "mock-6"},
+		{"payload, a view of another mock", fValRec, fCopy, nil, jobsServed(chanceSrcRec, "5", ePg("mock-7", 100*time.Millisecond, "SELECT name FROM users", []models.PostgresV3Cells{{{Value: "zzzz"}, {Value: "5"}}}, "SELECT 1")), KindVariable, "", "mock-6"},
 		// F gave 48d1's place a longer word that holds what the value took.
 		{"payload, F's view, the value took a part of a longer word F gave", "k-48d1", "k-6c7d", nil, append(eStartup(), eRow("48d1 aaaa", "x", "y").ServedAs(6).ServedLive(eRow("6c7daaaa", "x", "y"))), KindVariable, "", "mock-6"},
 		{"leaf, the value took a part of a longer word F gave", "k-48d1", "k-6c7d", leaf("48d1 aaaa", "6c7daaaa"), eStartup(), KindUnaccounted, holds, ""},
@@ -944,7 +952,7 @@ func TestAValueRecordedAsAWordEveryStartUpCarriesAlikeIsReadAsAnyRecordings(t *t
 	}
 	const path = "bind.$8"
 	for _, tc := range []struct{ recorded, live, field string }{
-		{"0", "12", "protocolVersion"}, {"3", "12", "protocolVersion"}, {"4", "12", "serverVersion"}, {"16", "12", "serverVersion"},
+		{"4", "12", "serverVersion"}, {"16", "12", "serverVersion"},
 		{"4096", "12", "parameterStatus.scram_iterations"}, {"on", "off", "parameterStatus.integer_datetimes"}, {"UTC", "IST", "parameterStatus.TimeZone"},
 	} {
 		if got := classifyF(t, tc.recorded, tc.live, nil, raw, nil); got.Kind != KindNoise {

@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -42,12 +41,9 @@ func realService(instr Instrumentation, real ...string) *mockService {
 // anything starts; without it the key is not read.
 func TestCheckRealDepsRefusesAListKeployCannotRead(t *testing.T) {
 	m := realService(nil, "localhost")
-	t.Setenv(provenswitch.Env, "1")
 	err := m.checkRealDeps()
 	require.ErrorContains(t, err, "keploy.yml mock.real")
 	require.NoError(t, realService(nil, "localhost:5432", "container:redis").checkRealDeps())
-	t.Setenv(provenswitch.Env, "")
-	require.NoError(t, m.checkRealDeps())
 }
 
 // The run's list is handed to the agent under the switch, and only then; an
@@ -55,7 +51,6 @@ func TestCheckRealDepsRefusesAListKeployCannotRead(t *testing.T) {
 func TestPushRealDepsHandsTheAgentTheList(t *testing.T) {
 	ctx := context.Background()
 	c := &realAgentClient{}
-	t.Setenv(provenswitch.Env, "1")
 	require.NoError(t, realService(c, "localhost:5432").pushRealDeps(ctx))
 	require.Equal(t, []string{"localhost:5432"}, c.pushed)
 	// An empty list is handed too: it clears what a reused agent kept. An
@@ -70,17 +65,11 @@ func TestPushRealDepsHandsTheAgentTheList(t *testing.T) {
 	require.NoError(t, realService(&setTablePusher{}).pushRealDeps(ctx))
 	c.err = errors.New("refused")
 	require.ErrorIs(t, realService(c, "localhost:5432").pushRealDeps(ctx), c.err)
-
-	t.Setenv(provenswitch.Env, "")
-	c = &realAgentClient{}
-	require.NoError(t, realService(c, "localhost:5432").pushRealDeps(ctx))
-	require.Zero(t, c.calls, "without the switch the agent is never told")
 }
 
 func TestRealRunIsReadUnderTheSwitchOnly(t *testing.T) {
 	ctx := context.Background()
 	c := &realAgentClient{run: models.RealRun{Reached: []string{"db:5432"}}}
-	t.Setenv(provenswitch.Env, "1")
 	got, err := realService(c, "db:5432").realRun(ctx)
 	require.NoError(t, err)
 	require.Equal(t, &c.run, got)
@@ -93,10 +82,6 @@ func TestRealRunIsReadUnderTheSwitchOnly(t *testing.T) {
 	got, err = realService(c).realRun(ctx)
 	require.NoError(t, err)
 	require.Nil(t, got, "with no list the agent is not asked")
-	t.Setenv(provenswitch.Env, "")
-	got, err = realService(c, "db:5432").realRun(ctx)
-	require.NoError(t, err)
-	require.Nil(t, got)
 }
 
 // Each test's recording lists the REAL destinations of every window it had.

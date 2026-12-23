@@ -27,7 +27,7 @@ func (h *HTTP) tryReadThrough(ctx context.Context, input *req, mockDb integratio
 	if input == nil || mockDb == nil {
 		return nil, false
 	}
-	if diag != nil && (diag.answered != nil || diag.variable != nil || diag.phase == models.MatchPhaseStrict) {
+	if diag != nil && (diag.answered != nil || diag.variable != nil || (diag.phase == models.MatchPhaseStrict && !onlyAbsentHeaderDiffs(diag))) {
 		return nil, false
 	}
 	if lmiss != nil && (lmiss.moved || lmiss.answered != nil || lmiss.closest != nil || lmiss.res.Reason != models.MissUnmockedCall) {

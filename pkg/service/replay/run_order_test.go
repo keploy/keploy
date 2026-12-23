@@ -12,7 +12,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // orderOf is the test of each row, one per line, as the report lists them.
@@ -263,52 +262,43 @@ func (m *missOnRun) GetMockErrors(context.Context) ([]models.UnmatchedCall, erro
 // what reads a test's last row (lastResultOfEachTest, returnedMissed) reads
 // cycle 2's. Each cycle's row stays, and the set counts test-3 once.
 func TestRunTestSetRetryPassingWritesATestsRowsCycleByCycle(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprintf("proven=%v", on), func(t *testing.T) {
-			if on {
-				t.Setenv(provenswitch.Env, "1")
-			} else {
-				t.Setenv(provenswitch.Env, "")
-			}
-			h := newPartialRunHarness(t, 4, 0)
-			h.replayer.config.RetryPassing = true
-			run := &retryRun{calls: map[string]int{}}
-			h.replayer.hookImpl = cycleHooks{run: run, wrongAll: map[string]bool{"test-2": true}, noAnswerFrom: map[string]int{"test-3": 2}}
-			miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /gone", ClosestMock: "mock-given-back"}
-			h.replayer.instrumentation = &missOnRun{prInstr: h.instr, run: run, test: "test-3", nth: 2, miss: miss}
-			_ = h.run(t)
-			rep := h.report.report
-			if rep == nil {
-				t.Fatal("precondition: the set wrote no report")
-			}
-			run.mu.Lock()
-			ran := run.calls["test-3"]
-			run.mu.Unlock()
-			if ran != 2 {
-				t.Fatalf("precondition: test-3 ran %d time(s), want 2 (a second cycle)", ran)
-			}
-			var got []string
-			for _, r := range rep.Tests {
-				got = append(got, r.TestCaseID+":"+string(r.Status))
-			}
-			want := []string{"test-1:PASSED", "test-2:FAILED", "test-3:PASSED", "test-3:FAILED", "test-4:PASSED"}
-			if !slices.Equal(got, want) {
-				t.Fatalf("the report's rows are\n%v\nwant\n%v", got, want)
-			}
-			for _, r := range lastResultOfEachTest(rep.Tests) {
-				if r.TestCaseID == "test-3" && r.Status != models.TestStatusFailed {
-					t.Fatalf("test-3's last row is %s, want its last cycle's (FAILED)", r.Status)
-				}
-			}
-			plan := &exactPlan{returned: map[string]string{"mock-given-back": "test-1"}}
-			back := plan.returnedMissed(rep.Tests)
-			if wantBack := []string{"test-3: GET /{} (mock-given-back, given back to test-1)"}; !slices.Equal(back, wantBack) {
-				t.Fatalf("returnedMissed = %q, want cycle 2's miss %q", back, wantBack)
-			}
-			if rep.Success != 2 || rep.Failure != 2 || rep.Total != 4 {
-				t.Fatalf("the set counts passed %d, failed %d of %d; want 2, 2 of 4 (test-3 once)", rep.Success, rep.Failure, rep.Total)
-			}
-		})
+	h := newPartialRunHarness(t, 4, 0)
+	h.replayer.config.RetryPassing = true
+	run := &retryRun{calls: map[string]int{}}
+	h.replayer.hookImpl = cycleHooks{run: run, wrongAll: map[string]bool{"test-2": true}, noAnswerFrom: map[string]int{"test-3": 2}}
+	miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /gone", ClosestMock: "mock-given-back"}
+	h.replayer.instrumentation = &missOnRun{prInstr: h.instr, run: run, test: "test-3", nth: 2, miss: miss}
+	_ = h.run(t)
+	rep := h.report.report
+	if rep == nil {
+		t.Fatal("precondition: the set wrote no report")
+	}
+	run.mu.Lock()
+	ran := run.calls["test-3"]
+	run.mu.Unlock()
+	if ran != 2 {
+		t.Fatalf("precondition: test-3 ran %d time(s), want 2 (a second cycle)", ran)
+	}
+	var got []string
+	for _, r := range rep.Tests {
+		got = append(got, r.TestCaseID+":"+string(r.Status))
+	}
+	want := []string{"test-1:PASSED", "test-2:FAILED", "test-3:PASSED", "test-3:FAILED", "test-4:PASSED"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("the report's rows are\n%v\nwant\n%v", got, want)
+	}
+	for _, r := range lastResultOfEachTest(rep.Tests) {
+		if r.TestCaseID == "test-3" && r.Status != models.TestStatusFailed {
+			t.Fatalf("test-3's last row is %s, want its last cycle's (FAILED)", r.Status)
+		}
+	}
+	plan := &exactPlan{returned: map[string]string{"mock-given-back": "test-1"}}
+	back := plan.returnedMissed(rep.Tests)
+	if wantBack := []string{"test-3: GET /{} (mock-given-back, given back to test-1)"}; !slices.Equal(back, wantBack) {
+		t.Fatalf("returnedMissed = %q, want cycle 2's miss %q", back, wantBack)
+	}
+	if rep.Success != 2 || rep.Failure != 2 || rep.Total != 4 {
+		t.Fatalf("the set counts passed %d, failed %d of %d; want 2, 2 of 4 (test-3 once)", rep.Success, rep.Failure, rep.Total)
 	}
 }
 
@@ -366,48 +356,41 @@ func TestRunTestSetEveryAtOnceWriterOfALaterCycleWritesTheEarlierRowFirst(t *tes
 		}},
 	}
 	for _, p := range paths {
-		for _, on := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/proven=%v", p.name, on), func(t *testing.T) {
-				if on {
-					t.Setenv(provenswitch.Env, "1")
-				} else {
-					t.Setenv(provenswitch.Env, "")
+		t.Run(p.name, func(t *testing.T) {
+			h := newPartialRunHarness(t, 4, 0)
+			if p.grpc {
+				for _, tc := range h.cases {
+					tc.Kind = models.GRPC_EXPORT
 				}
-				h := newPartialRunHarness(t, 4, 0)
-				if p.grpc {
-					for _, tc := range h.cases {
-						tc.Kind = models.GRPC_EXPORT
-					}
+			}
+			h.replayer.config.RetryPassing = true
+			run := &retryRun{calls: map[string]int{}}
+			h.replayer.hookImpl = secondRunHooks{run: run, test: "test-3", second: p.second}
+			_ = h.run(t)
+			rep := h.report.report
+			if rep == nil {
+				t.Fatal("precondition: the set wrote no report")
+			}
+			run.mu.Lock()
+			ran := run.calls["test-3"]
+			run.mu.Unlock()
+			if ran != 2 {
+				t.Fatalf("precondition: test-3 ran %d time(s), want 2 (a second cycle)", ran)
+			}
+			var got []string
+			for _, r := range rep.Tests {
+				got = append(got, r.TestCaseID+":"+string(r.Status))
+			}
+			want := []string{"test-1:PASSED", "test-2:FAILED", "test-3:PASSED", "test-3:FAILED", "test-4:PASSED"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("the report's rows are\n%v\nwant\n%v", got, want)
+			}
+			for _, r := range lastResultOfEachTest(rep.Tests) {
+				if r.TestCaseID == "test-3" && r.Status != models.TestStatusFailed {
+					t.Fatalf("test-3's last row is %s, want its last cycle's (FAILED)", r.Status)
 				}
-				h.replayer.config.RetryPassing = true
-				run := &retryRun{calls: map[string]int{}}
-				h.replayer.hookImpl = secondRunHooks{run: run, test: "test-3", second: p.second}
-				_ = h.run(t)
-				rep := h.report.report
-				if rep == nil {
-					t.Fatal("precondition: the set wrote no report")
-				}
-				run.mu.Lock()
-				ran := run.calls["test-3"]
-				run.mu.Unlock()
-				if ran != 2 {
-					t.Fatalf("precondition: test-3 ran %d time(s), want 2 (a second cycle)", ran)
-				}
-				var got []string
-				for _, r := range rep.Tests {
-					got = append(got, r.TestCaseID+":"+string(r.Status))
-				}
-				want := []string{"test-1:PASSED", "test-2:FAILED", "test-3:PASSED", "test-3:FAILED", "test-4:PASSED"}
-				if !slices.Equal(got, want) {
-					t.Fatalf("the report's rows are\n%v\nwant\n%v", got, want)
-				}
-				for _, r := range lastResultOfEachTest(rep.Tests) {
-					if r.TestCaseID == "test-3" && r.Status != models.TestStatusFailed {
-						t.Fatalf("test-3's last row is %s, want its last cycle's (FAILED)", r.Status)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 
@@ -430,7 +413,6 @@ func (h renameHooks) BeforeTestResult(_ context.Context, _, _ string, results []
 // the test takes its place in the run, and the renamed row comes after every
 // test.
 func TestRunTestSetFloorPutsATestBackInItsPlace(t *testing.T) {
-	t.Setenv(provenswitch.Env, "1")
 	h := newPartialRunHarness(t, 5, 0)
 	h.replayer.hookImpl = renameHooks{from: "test-3", to: "test-3-renamed"}
 	_ = h.run(t)

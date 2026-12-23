@@ -21,15 +21,15 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
 
-// Readiness under the proven switch (design v14 §8.4, row W6). keploy test
+// Readiness (design v14 §8.4, row W6). keploy test
 // fires a set's first test when the application is ready, never after a time:
 //
 //   - an application keploy started (a native command, docker run, compose):
@@ -84,12 +84,17 @@ const (
 
 // readyStallFor is how long the watchdog waits on an application that makes no
 // progress (design v14's lead decision: 600 wake-ups once a second, ten
-// minutes), and readyStatusFor how often a wait that goes on says what it
-// waits on: each a time, counted in the watchdog's wake-ups (readyStallLimit,
-// readyStatusEvery).
+// minutes), readyCrashLoopFor is how long it waits once an application has
+// already restarted readyCrashLoopRestarts times without ever listening on any
+// port (e.g., a compose service with restart: unless-stopped failing on boot),
+// and readyStatusFor how often a wait that goes on says what it waits on: each
+// a time, counted in the watchdog's wake-ups (readyStallLimit,
+// readyCrashLoopLimit, readyStatusEvery).
 const (
-	readyStallFor  = 10 * time.Minute
-	readyStatusFor = time.Minute
+	readyStallFor          = 10 * time.Minute
+	readyCrashLoopFor      = 15 * time.Second
+	readyCrashLoopRestarts = 3
+	readyStatusFor         = time.Minute
 )
 
 // wakeUpsIn is how many of the watchdog's wake-ups, readyWakeEvery apart, d
@@ -99,6 +104,10 @@ func wakeUpsIn(d time.Duration) int { return int(d / readyWakeEvery) }
 // readyStallLimit is the watchdog's count of wake-ups in a row with no
 // progress: readyStallFor's worth. A test sets its own.
 var readyStallLimit = wakeUpsIn(readyStallFor)
+
+// readyCrashLoopLimit caps the no-progress count when an application is
+// crash-looping (>= readyCrashLoopRestarts restarts without ever listening).
+var readyCrashLoopLimit = wakeUpsIn(readyCrashLoopFor)
 
 // watchdogSpan says n of the watchdog's wake-ups, and about the time they
 // span: n of readyWakeEvery, less when the first of them is the one
@@ -180,6 +189,10 @@ type provenReadiness struct {
 	// listen is the port the application listens on for it (port, mapped
 	// through a container's published ports).
 	listen uint16
+	// altListens are container listen ports of later reachable tests in the
+	// same set, used in Docker mode only when the primary port listens
+	// exclusively on loopback (permanently unreachable via published ports).
+	altListens []uint16
 	// docker: the application runs in a container; a listen on loopback
 	// only is not where a published port reaches it.
 	docker bool
@@ -199,6 +212,15 @@ type provenReadiness struct {
 	stalledAt *progressMark
 	// onStall, when set, is told the progress a stall ended the wait at.
 	onStall func(progressMark)
+	// onListened, when set, is called once when the app first listens on its
+	// target port while a --health-url is active (before probe-induced misses
+	// accumulate), so real boot misses are preserved before any fallback drain.
+	onListened func()
+	// onHealthFallback, when set, is called when --health-url did not return
+	// 2xx within healthFallbackTimeout and wait falls back to port readiness,
+	// so BeforeSet misses caused by keploy's own failed health probes are
+	// drained rather than failing the test-set.
+	onHealthFallback func()
 	// warm: the application is one kept alive from an earlier set; ready at
 	// the first look, no --delay is added.
 	warm bool
@@ -210,6 +232,8 @@ type provenReadiness struct {
 	// first test's (p.listen), from docker: until it answers, no listen
 	// matches.
 	resolve func(context.Context) uint16
+	// resolveAlts, when set alongside resolve, resolves altListens in Docker mode.
+	resolveAlts func(context.Context) []uint16
 	// tally, when set, counts the reads of the agent started and taken: a
 	// test that drives the watchdog by hand sends a wake-up once the read
 	// before it was weighed. Nil outside tests.
@@ -267,12 +291,21 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 	// The port the application listens on for the first test's, when it
 	// takes a look at docker to say (resolve): none matches until it
 	// answers, and one that never does is a stall, said.
+	type resolvedPorts struct {
+		primary uint16
+		alts    []uint16
+	}
 	resolved := p.resolve == nil
-	ports := make(chan uint16, 1)
+	ports := make(chan resolvedPorts, 1)
 	if !resolved {
 		tally := p.tally
 		go func() {
-			ports <- p.resolve(pctx)
+			primary := p.resolve(pctx)
+			var alts []uint16
+			if p.resolveAlts != nil {
+				alts = p.resolveAlts(pctx)
+			}
+			ports <- resolvedPorts{primary: primary, alts: alts}
 			if tally != nil {
 				tally.portsSent.Add(1)
 			}
@@ -286,6 +319,27 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 	probes := make(chan probeResult, 1)
 	probing := false
 	lastProbe := ""
+	// When --health-url is set (not --health-path) and probing the app's
+	// address is enabled, track when the app began listening on p.listen so a
+	// health URL pointing at a per-test mocked endpoint (returning non-2xx
+	// forever before test-1 starts) falls back cleanly to listen readiness
+	// after healthFallbackTimeout instead of hanging until the 10-minute stall.
+	// Cap the default fallback wait to 15s once the app is already listening
+	// (honoring any explicit HealthPollTimeout) and pace HTTP health retries
+	// to 500ms so a non-2xx health URL never storms the agent's miss buffer.
+	healthFallbackTimeout := 15 * time.Second
+	if p.cfg != nil && p.cfg.Test.HealthPollTimeout > 0 {
+		healthFallbackTimeout = p.cfg.Test.HealthPollTimeout
+	}
+	healthRetryEvery := 500 * time.Millisecond
+	if healthFallbackTimeout < healthRetryEvery {
+		healthRetryEvery = 0
+	}
+	var lastHealthProbeAt time.Time
+	canFallbackHealth := health != "" && !healthAny && (p.cfg == nil || !p.cfg.Test.DisableAppReadyProbe)
+	var listenedAt time.Time
+	var listenedPort uint16
+	waitStart := time.Now()
 	// wakes counts the watchdog's wake-ups, and probeFrom and readFrom
 	// their count when the probe and the read in flight began: 0 for the
 	// first look, begun at the wait's start, however many wake-ups came
@@ -294,6 +348,12 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 	startProbe := func() {
 		if probing || (health == "" && !p.dial) {
 			return
+		}
+		if health != "" && healthRetryEvery > 0 && !lastHealthProbeAt.IsZero() && time.Since(lastHealthProbeAt) < healthRetryEvery {
+			return
+		}
+		if health != "" {
+			lastHealthProbeAt = time.Now()
 		}
 		probing, probeFrom = true, wakes
 		go func() {
@@ -362,11 +422,16 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 			stalls++
 		}
 		last = mark
-		if counted++; counted%readyStatusEvery == 0 && stalls < readyStallLimit {
-			p.sayStillWaiting(health, lastProbe, lastErr, st, said, mark, stalls, st.Progress.Restarts-min(st.Progress.Restarts, restarts0))
+		restarts := st.Progress.Restarts - min(st.Progress.Restarts, restarts0)
+		limit := readyStallLimit
+		if read {
+			limit = p.stallLimitFor(st, restarts)
+		}
+		if counted++; counted%readyStatusEvery == 0 && stalls < limit {
+			p.sayStillWaiting(health, lastProbe, lastErr, st, said, mark, stalls, restarts)
 			said = mark
 		}
-		return stalls >= readyStallLimit
+		return stalls >= limit
 	}
 	stalled := func() (bool, string) {
 		if p.onStall != nil && read && lastErr == "" && !reading {
@@ -416,10 +481,22 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 			if readFrom == 0 {
 				firstSt = &r.st
 			}
-			if health == "" && resolved {
+			if resolved {
 				if port, ok := p.listened(st); ok {
-					ready, why := p.afterEvent(ctx, fmt.Sprintf("the application listens on :%d", port), atFirstLook())
-					return ready, why, true
+					if health == "" {
+						ready, why := p.afterEvent(ctx, fmt.Sprintf("the application listens on :%d", port), atFirstLook())
+						return ready, why, true
+					}
+					if listenedAt.IsZero() {
+						listenedAt = time.Now()
+						listenedPort = port
+						if p.onListened != nil {
+							p.onListened()
+						}
+					}
+				} else {
+					listenedAt = time.Time{}
+					listenedPort = 0
 				}
 			}
 			mark = p.progressOf(st, restarts0)
@@ -445,8 +522,8 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 	}
 	// takePort takes docker's answer: the port the first test's is in the
 	// container, and ready (done) if the application listens there already.
-	takePort := func(port uint16) (ready bool, why string, done bool) {
-		resolved, p.listen = true, port
+	takePort := func(rp resolvedPorts) (ready bool, why string, done bool) {
+		resolved, p.listen, p.altListens = true, rp.primary, rp.alts
 		if p.tally != nil {
 			p.tally.ports.Add(1)
 		}
@@ -492,6 +569,34 @@ func (p provenReadiness) wait(ctx context.Context) (bool, string) {
 				return p.afterEvent(ctx, r.what, probeFrom == 0)
 			}
 			lastProbe = r.what // the next probe at the next wake-up
+			if canFallbackHealth {
+				if !listenedAt.IsZero() && time.Since(listenedAt) >= healthFallbackTimeout {
+					if p.onHealthFallback != nil {
+						p.onHealthFallback()
+					}
+					p.logger.Info("the health URL has not answered 2xx within the poll timeout; falling back to the application listening on its port",
+						zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(health))),
+						zap.Uint16("port", listenedPort),
+						zap.Duration("pollTimeout", healthFallbackTimeout),
+						zap.String("lastProbe", lastProbe),
+					)
+					return p.afterEvent(ctx, fmt.Sprintf("the application listens on :%d (%s did not answer 2xx within %s)", listenedPort, targetLogName(ctx, sanitizeHealthURL(health)), healthFallbackTimeout), false)
+				}
+				if p.agent == nil && p.host != "" && p.port != "" && time.Since(waitStart) >= healthFallbackTimeout {
+					if ok, what := takesConnect(pctx, net.JoinHostPort(p.host, p.port)); ok {
+						if p.onHealthFallback != nil {
+							p.onHealthFallback()
+						}
+						p.logger.Info("the health URL has not answered 2xx within the poll timeout; falling back to the application accepting connections",
+							zap.String("healthUrl", targetLogName(ctx, sanitizeHealthURL(health))),
+							zap.String("address", p.keys.HostLogName(net.JoinHostPort(p.host, p.port))),
+							zap.Duration("pollTimeout", healthFallbackTimeout),
+							zap.String("lastProbe", lastProbe),
+						)
+						return p.afterEvent(ctx, what, false)
+					}
+				}
+			}
 		case r := <-reads:
 			if ready, why, done := onRead(r); done {
 				return ready, why
@@ -581,6 +686,17 @@ func (p provenReadiness) progressOf(st models.AppReadiness, restarts0 uint64) pr
 	return m
 }
 
+// stallLimitFor returns the effective watchdog no-progress wake-up limit:
+// readyStallLimit normally, capped at readyCrashLoopLimit once the application
+// has restarted repeatedly without ever listening on any port.
+func (p provenReadiness) stallLimitFor(st models.AppReadiness, restarts uint64) int {
+	limit := readyStallLimit
+	if !p.listenedAnywhere(st) && restarts >= readyCrashLoopRestarts && readyCrashLoopLimit < limit {
+		limit = readyCrashLoopLimit
+	}
+	return limit
+}
+
 // sayStillWaiting says, every readyStatusEvery wake-ups of a wait, what it
 // waits on and what moved since it last said: an endless wait is told.
 // It names the host the set's first test dials, and the health URL's, by
@@ -589,6 +705,7 @@ func (p provenReadiness) progressOf(st models.AppReadiness, restarts0 uint64) pr
 // dial's error names the host): a host name is traffic. The not-judged reason
 // (stalled) names them whole, for the report and the console.
 func (p provenReadiness) sayStillWaiting(health, lastProbe, lastErr string, st models.AppReadiness, was, now progressMark, stalls int, restarts uint64) {
+	limit := p.stallLimitFor(st, restarts)
 	waits := fmt.Sprintf("a listen on :%d, where the set's first test dials %s", p.listen, p.keys.HostLogName(net.JoinHostPort(p.host, p.port)))
 	switch {
 	case p.resolve != nil && p.listen == 0 && health == "" && !p.dial:
@@ -599,8 +716,8 @@ func (p provenReadiness) sayStillWaiting(health, lastProbe, lastErr string, st m
 	case p.dial:
 		waits = p.keys.HostLogName(net.JoinHostPort(p.host, p.port)) + " taking a connect (keploy's agent cannot tell when the application listens)"
 	}
-	fields := []zap.Field{zap.String("waitingFor", waits), zap.Int("wakeUpsWithNoProgress", stalls), zap.Int("notJudgedAt", readyStallLimit),
-		zap.Duration("noProgressFor", time.Duration(stalls)*readyWakeEvery), zap.Duration("notJudgedAfter", time.Duration(readyStallLimit)*readyWakeEvery)}
+	fields := []zap.Field{zap.String("waitingFor", waits), zap.Int("wakeUpsWithNoProgress", stalls), zap.Int("notJudgedAt", limit),
+		zap.Duration("noProgressFor", time.Duration(stalls)*readyWakeEvery), zap.Duration("notJudgedAfter", time.Duration(limit)*readyWakeEvery)}
 	if p.agent != nil {
 		fields = append(fields, zap.String("listening", p.listeningOn(st)),
 			zap.Uint64("newListens", now.p.Listens-min(now.p.Listens, was.p.Listens)),
@@ -623,7 +740,7 @@ func (p provenReadiness) sayStillWaiting(health, lastProbe, lastErr string, st m
 	if lastErr != "" {
 		fields = append(fields, zap.String("lastReadError", lastErr))
 	}
-	p.logger.Info("still waiting for the application before the set's first test (KEPLOY_PROVEN=1)", fields...)
+	p.logger.Info("still waiting for the application before the set's first test", fields...)
 }
 
 // reachable says a listen of the application's is where keploy's requests
@@ -650,12 +767,39 @@ func (p provenReadiness) reachable(l models.AppListen) bool {
 // a listen the kernel had no room to report (keploy cannot vouch for whose
 // it was) are no readiness.
 func (p provenReadiness) listened(st models.AppReadiness) (uint16, bool) {
-	for _, l := range p.setListens(st) {
+	listens := p.setListens(st)
+	for _, l := range listens {
 		if l.Port == p.listen && p.reachable(l) && l.Live {
 			return p.listen, true
 		}
 	}
+	if p.docker && len(p.altListens) > 0 && p.listenedLoopbackOnly(listens, p.listen) {
+		for _, alt := range p.altListens {
+			for _, l := range listens {
+				if l.Port == alt && p.reachable(l) && l.Live {
+					return alt, true
+				}
+			}
+		}
+	}
 	return 0, false
+}
+
+// listenedLoopbackOnly reports whether port has a live listen in the agent's
+// network namespace exclusively on loopback (unreachable via Docker published
+// ports).
+func (p provenReadiness) listenedLoopbackOnly(listens []models.AppListen, port uint16) bool {
+	loopback := false
+	for _, l := range listens {
+		if l.Port != port || !l.Here || !l.Live {
+			continue
+		}
+		if p.reachable(l) {
+			return false
+		}
+		loopback = true
+	}
+	return loopback
 }
 
 // setListens are the listens the kernel reported since the set began.
@@ -748,12 +892,13 @@ func (p provenReadiness) healthTarget() (string, bool) {
 // stalled is the not-judged reason of a wait that saw no progress across the
 // watchdog's count.
 func (p provenReadiness) stalled(health, lastProbe, lastErr string, st models.AppReadiness, restarts uint64) string {
-	idle := fmt.Sprintf("it made no progress (no new listen, and before it listened no new connect, process fork or exec, or CPU time used) across %s", watchdogSpan(readyStallLimit))
+	limit := p.stallLimitFor(st, restarts)
+	idle := fmt.Sprintf("it made no progress (no new listen, and before it listened no new connect, process fork or exec, or CPU time used) across %s", watchdogSpan(limit))
 	if !p.listenedAnywhere(st) && !st.CPUKnown {
-		idle = fmt.Sprintf("it made no progress (no new listen, connect, process fork or exec; its CPU time keploy could not read) across %s", watchdogSpan(readyStallLimit))
+		idle = fmt.Sprintf("it made no progress (no new listen, connect, process fork or exec; its CPU time keploy could not read) across %s", watchdogSpan(limit))
 	}
 	if p.agent == nil {
-		idle = fmt.Sprintf("across %s; keploy's agent cannot tell when the application listens", watchdogSpan(readyStallLimit))
+		idle = fmt.Sprintf("across %s; keploy's agent cannot tell when the application listens", watchdogSpan(limit))
 	}
 	var what string
 	switch {
@@ -883,9 +1028,22 @@ func answers(ctx context.Context, target string, anyAnswer bool) (bool, string) 
 	return false, fmt.Sprintf("last answer: %d", resp.StatusCode)
 }
 
-// firstDialTarget is where the set's first test that says dials: an HTTP
-// test's resolved URL (with its scheme), a gRPC test's host and port.
-func firstDialTarget(ctx context.Context, testCfg config.Test, testCases []*models.TestCase, testSetID string, logger *zap.Logger, published func(context.Context, string, uint16) uint16) (scheme, host, port string, ok bool) {
+type dialTarget struct {
+	scheme, host, port string
+}
+
+// dialTargets returns all distinct reachable test dial targets in test order.
+func dialTargets(ctx context.Context, testCfg config.Test, testCases []*models.TestCase, testSetID string, logger *zap.Logger, reach pkg.AppPortReachability, published func(context.Context, string, uint16) uint16) []dialTarget {
+	var out []dialTarget
+	seen := map[string]bool{}
+	add := func(sc, h, p string) {
+		key := net.JoinHostPort(h, p)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, dialTarget{scheme: sc, host: h, port: p})
+	}
 	for _, tc := range testCases {
 		if tc == nil {
 			continue
@@ -893,15 +1051,34 @@ func firstDialTarget(ctx context.Context, testCfg config.Test, testCases []*mode
 		switch tc.Kind {
 		case models.HTTP:
 			if sc, h, p, ok := resolveProbeTarget(ctx, testCfg, tc, testSetID, logger, published); ok {
-				return sc, h, p, true
+				if reach != nil && probeTargetUnreachable(ctx, reach, h, p, tc.AppPort) {
+					continue
+				}
+				add(sc, h, p)
 			}
 		case models.GRPC_EXPORT:
 			if h, p, ok := resolveGRPCProbeTarget(ctx, testCfg, tc, testSetID, logger, published); ok {
-				return "", h, p, true
+				if reach != nil && probeTargetUnreachable(ctx, reach, h, p, tc.AppPort) {
+					continue
+				}
+				add("", h, p)
 			}
 		}
 	}
-	return "", "", "", false
+	return out
+}
+
+// firstDialTarget is where the set's first reachable test dials: an HTTP
+// test's resolved URL (with its scheme), a gRPC test's host and port. Tests
+// whose resolved target is unreachable from the host (e.g. an unpublished
+// container port) are skipped just as probeTargetForSet skips them so the
+// readiness gate waits for the reachable port where tests actually go.
+func firstDialTarget(ctx context.Context, testCfg config.Test, testCases []*models.TestCase, testSetID string, logger *zap.Logger, reach pkg.AppPortReachability, published func(context.Context, string, uint16) uint16) (scheme, host, port string, ok bool) {
+	targets := dialTargets(ctx, testCfg, testCases, testSetID, logger, reach, published)
+	if len(targets) == 0 {
+		return "", "", "", false
+	}
+	return targets[0].scheme, targets[0].host, targets[0].port, true
 }
 
 // portMapping is one published port: the host's, and the container's it
@@ -1148,7 +1325,7 @@ func composeMappings(cmd, containerName string) []portMapping {
 }
 
 // appReady waits for the set's application before its first test: with the
-// proven switch off as keploy always has (waitForAppReady, for an application
+// older recordings as keploy always has (waitForAppReady, for an application
 // keploy started; none for one it did not), and under it for the event
 // (provenReadiness): ready (true), the run stopped (false, ""), or why the
 // application never got ready (false, why), and then the set is not judged.
@@ -1156,7 +1333,7 @@ func composeMappings(cmd, containerName string) []portMapping {
 // (--keep-app-alive past the first), whose listens are all its own and whose
 // stall, nothing moved since, is the same stall.
 func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, testSetID string, started, warm bool) (bool, string) {
-	if !provenswitch.On() {
+	if strings.TrimSpace(r.config.Test.AppReadyProbeAddr) != "" || r.config.Test.DisableAppReadyProbe {
 		if !started {
 			return true, ""
 		}
@@ -1175,9 +1352,10 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 		return ready, why
 	}
 	p := provenReadiness{logger: r.logger, cfg: r.config, docker: utils.IsDockerCmd(utils.CmdType(r.config.CommandType)), keys: models.LogKeys(ctx)}
-	scheme, host, port, ok := firstDialTarget(ctx, r.config.Test, testCases, testSetID, r.logger, publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
+	targets := dialTargets(ctx, r.config.Test, testCases, testSetID, r.logger, appPortReachabilityOf(r.instrumentation), publishedPortsOf(r.logger, r.instrumentation).of(testSetID))
+	ok := len(targets) > 0
 	if ok {
-		p.scheme, p.host, p.port = scheme, host, port
+		p.scheme, p.host, p.port = targets[0].scheme, targets[0].host, targets[0].port
 	}
 	// The hosts the set's not-ready reason may name whole (the report's and
 	// the console's), which its log line names by their shape and tag.
@@ -1240,14 +1418,62 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 		p.stalledAt = r.readyStalledAt
 	}
 	p.onStall = func(m progressMark) { r.readyStalledAt = &m }
+	if health != "" && r.instrument && !r.noAgent && r.instrumentation != nil {
+		// Preserve any real boot misses recorded before the app started
+		// listening; if --health-url hits a per-test-mocked endpoint and falls
+		// back to listen readiness, drain only the BeforeSet misses generated
+		// by keploy's own failed health probes.
+		var drainedBoot bool
+		p.onListened = func() {
+			if drainedBoot {
+				return
+			}
+			drainedBoot = true
+			if calls, err := r.instrumentation.GetMockErrors(ctx); err == nil && len(calls) > 0 {
+				r.setCalls.take(calls)
+			}
+		}
+		p.onHealthFallback = func() {
+			calls, err := r.instrumentation.GetMockErrors(ctx)
+			if err != nil || len(calls) == 0 {
+				return
+			}
+			var keep []models.UnmatchedCall
+			for _, c := range calls {
+				if !c.BeforeSet {
+					keep = append(keep, c)
+				}
+			}
+			if len(keep) > 0 {
+				r.setCalls.take(keep)
+			}
+		}
+	}
 	p.tally = r.readyTally
 	if n, err := strconv.ParseUint(p.port, 10, 16); err == nil {
+		var altHostPorts []uint16
+		seenPort := map[uint16]bool{uint16(n): true}
+		for _, t := range targets[1:] {
+			if ap, err := strconv.ParseUint(t.port, 10, 16); err == nil && ap > 0 && !seenPort[uint16(ap)] {
+				seenPort[uint16(ap)] = true
+				altHostPorts = append(altHostPorts, uint16(ap))
+			}
+		}
 		if p.docker {
 			// The container port docker publishes it to: a look at docker,
 			// under the watchdog.
 			pub, _ := r.instrumentation.(publishedPortReader)
 			cmd, name := r.config.Command, r.config.ContainerName
 			p.resolve = func(ctx context.Context) uint16 { return listenPortFor(ctx, pub, cmd, name, uint16(n)) }
+			if len(altHostPorts) > 0 {
+				p.resolveAlts = func(ctx context.Context) []uint16 {
+					out := make([]uint16, 0, len(altHostPorts))
+					for _, hp := range altHostPorts {
+						out = append(out, listenPortFor(ctx, pub, cmd, name, hp))
+					}
+					return out
+				}
+			}
 		} else {
 			p.listen = uint16(n) // a native application listens on it
 		}
@@ -1259,7 +1485,7 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 	return ready, why
 }
 
-// markReadiness reads, under the proven switch, the agent's count of the
+// markReadiness reads, the agent's count of the
 // listens it was told before keploy starts a set's application anew: that
 // set's readiness looks only at those after (provenReadiness.since). An agent
 // that cannot watch leaves nothing to mark (the wait warns, and the first
@@ -1267,9 +1493,6 @@ func (r *Replayer) appReady(ctx context.Context, testCases []*models.TestCase, t
 // unable to tell its application's listens from an earlier one's.
 func (r *Replayer) markReadiness(ctx context.Context) {
 	r.readySince, r.readySinceErr = nil, ""
-	if !provenswitch.On() {
-		return
-	}
 	var st models.AppReadiness
 	var err error
 	if m, ok := r.instrumentation.(readinessMarker); ok {
@@ -1290,25 +1513,15 @@ func (r *Replayer) markReadiness(ctx context.Context) {
 	}
 }
 
-// waitsForApp says a set waits for its application before its first test:
-// always under the proven switch, a kept-alive application's later sets too
-// (one ready is ready at the first read; one that stalled, nothing moved
-// since, is not judged at once); with it off, not a kept-alive application's
-// after the first set (--keep-app-alive: the app is warm, and
-// waitForAppReady's --delay would be dead time per set).
-func waitsForApp(serveTest, firstSet bool) bool {
-	return !serveTest || firstSet || provenswitch.On()
-}
-
 // waitForKeptOrFreshApp runs the readiness gate for testSetID across both the
-// compose and non-compose branches. When an earlier test set in the same
-// kept-alive run hit the readiness ceiling, later sets never assume the app is
-// "already warm": they record the probed host for log redaction on testSetID,
-// probe once whether the port now accepts (running full appReady if so to
-// honor Stage 2 HTTP/gRPC checks), and otherwise return the stored not-ready
-// reason immediately without re-paying the full ceiling.
-func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*models.TestCase, testSetID string, serveTest, warm bool) (bool, string) {
-	if !waitsForApp(serveTest, r.isFirstTestSet) {
+// compose and non-compose branches. Every set waits for its application before
+// its first test. When an earlier test set in the same kept-alive run hit the
+// readiness ceiling, later sets probe once whether the port now accepts
+// (running full appReady if so to honor Stage 2 HTTP/gRPC checks), and
+// otherwise return the stored not-ready reason immediately without re-paying
+// the full ceiling.
+func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*models.TestCase, testSetID string, _, warm bool) (bool, string) {
+	if warm {
 		if why, addr := r.keptAppNeverReady(); why != "" {
 			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
 				r.readyHosts.Store(testSetID, []string{host})
@@ -1322,8 +1535,6 @@ func (r *Replayer) waitForKeptOrFreshApp(ctx context.Context, testCases []*model
 			}
 			return false, why
 		}
-		r.logger.Debug("--keep-app-alive: skipping waitForAppReady on post-first test-set; app already warm")
-		return true, ""
 	}
 	return r.appReady(ctx, testCases, testSetID, true, warm)
 }

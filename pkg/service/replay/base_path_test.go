@@ -485,7 +485,6 @@ func newBasePathRunOf(t *testing.T, basePath string, template map[string]interfa
 	// What config/default.go sets, which a bare config.Config does not.
 	cfg.Test.Host = "localhost"
 	cfg.Test.APITimeout = 5
-	cfg.Test.MaxFlakyChecks = 1
 
 	core, logs := observer.New(zap.InfoLevel)
 	run := &bpRun{
@@ -707,8 +706,6 @@ func TestBasePathRunItsUserStopsGoesNoFurther(t *testing.T) {
 			app := newBPApp(t)
 			app.hold[tc.hold], app.cut[tc.cut] = true, true
 			run := newBasePathRun(t, app.URL, tc.tests...)
-			run.replayer.config.Test.MustPass = true
-			run.replayer.config.Test.MaxFailAttempts = 5 // the default
 
 			code, err := run.startStoppedBy(t, func(interrupt func()) {
 				run.agent.afterSimulate = func(test string) {
@@ -824,8 +821,6 @@ func TestBasePathRunEndedOtherThanByItsUserFails(t *testing.T) {
 			app := newBPApp(t)
 			app.hold["/test-2"] = true
 			run := newBasePathRun(t, app.URL, "test-1", "test-2", "test-3-stream")
-			run.replayer.config.Test.MustPass = true
-			run.replayer.config.Test.MaxFailAttempts = 5
 			root, end := tc.root()
 			go func() {
 				<-app.held

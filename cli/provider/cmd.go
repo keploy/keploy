@@ -30,7 +30,6 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/engine"
 	"go.keploy.io/server/v3/pkg/platform/telemetry"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/service/tools"
 	"go.keploy.io/server/v3/utils"
 	"go.keploy.io/server/v3/utils/log"
@@ -247,12 +246,6 @@ type CmdConfigurator struct {
 	configRead bool
 }
 
-// pinProvenSwitch is what the agent's --proven flag decides: the agent's
-// switch, pinned on or off from the flag (provenswitch.Pin). A variable only so
-// a test can see the call without pinning the switch for the rest of its
-// process, since a pin cannot be undone; a test pins this default.
-var pinProvenSwitch = provenswitch.Pin
-
 // setDockerHost is what the agent's --docker-host flag decides: the Docker
 // endpoint its container keys are resolved through. A variable so a test can
 // see the call.
@@ -264,7 +257,7 @@ var setDockerHost = containerkey.SetDockerHost
 var setExactViewVerify = proxy.SetExactViewVerify
 
 // usePushedContainers is what a docker-mode agent does at start under the
-// proven switch: it has no Docker socket, so it names container destinations
+// exact serving: it has no Docker socket, so it names container destinations
 // from the list its keploy CLI pushes. A variable so a test can see the call.
 var usePushedContainers = containerkey.UsePushed
 
@@ -386,7 +379,6 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		_ = cmd.Flags().MarkDeprecated("app-id", "DEPRECATED: was used for unique name for the user's application")
 		cmd.Flags().Bool("generate-github-actions", c.cfg.GenerateGithubActions, "Generate Github Actions workflow file")
 		cmd.Flags().String("keploy-container", c.cfg.KeployContainer, "Keploy server container name")
-		cmd.Flags().Bool("in-ci", c.cfg.InCi, "is CI Running or not")
 
 		// add rest of the uncommon flags for record and test commands
 		c.AddUncommonFlags(cmd)
@@ -495,25 +487,10 @@ func (c *CmdConfigurator) AddFlags(cmd *cobra.Command) error {
 		_ = cmd.Flags().MarkHidden("mock-mode")
 		cmd.Flags().Bool("record-requests", c.cfg.Agent.RecordRequests, "Internal: keeps the ingress hooks on in mock mode. Set by the orchestrator, not by users.")
 		_ = cmd.Flags().MarkHidden("record-requests")
-		// Internal orchestrator→agent flag: a run that learns noise settles
-		// each test's calls before its misses are read (SetupOptions.SettleReads).
-		cmd.Flags().Bool("settle-reads", c.cfg.Agent.SettleReads, "Internal: settle a test's calls before a replay reads its misses. Set by the orchestrator, not by users.")
-		_ = cmd.Flags().MarkHidden("settle-reads")
-		// Internal orchestrator→agent flag: the proven model's staging switch.
-		// The CLI reads KEPLOY_PROVEN, but the agent does not inherit it (sudo
-		// drops the environment, the agent container is not given it), so the
-		// launchers pass it as this flag (provenswitch.AgentArgs), and the agent
-		// pins its switch from it, on or off. It is read with
-		// cmd.Flags().GetBool only: viper's KEPLOY_ env mapping would make
-		// viper.GetBool("proven") answer from the agent's own KEPLOY_PROVEN,
-		// which must never decide an agent's switch.
-		cmd.Flags().Bool(provenswitch.AgentFlag, false, "Internal: the proven model's staging switch (KEPLOY_PROVEN=1), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
-		_ = cmd.Flags().MarkHidden(provenswitch.AgentFlag)
 		// Internal orchestrator→agent flag: the exact view's verify mode
-		// (KEPLOY_EXACT_VIEW_VERIFY=1 on the client, CI's lanes under the
-		// proven switch), which the agent does not inherit either.
-		cmd.Flags().Bool(provenswitch.VerifyFlag, false, "Internal: recompute each read of the exact view and fail on any difference (KEPLOY_EXACT_VIEW_VERIFY=1), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
-		_ = cmd.Flags().MarkHidden(provenswitch.VerifyFlag)
+		// (KEPLOY_EXACT_VIEW_VERIFY=1 on the client), which the agent does not inherit.
+		cmd.Flags().Bool(proxy.ExactViewVerifyFlag, false, "Internal: recompute each read of the exact view and fail on any difference (KEPLOY_EXACT_VIEW_VERIFY=1), passed by the keploy client that starts this agent. Not intended to be set by users directly.")
+		_ = cmd.Flags().MarkHidden(proxy.ExactViewVerifyFlag)
 		// Internal orchestrator->agent flag: forwards an explicit
 		// KEPLOY_INTERNAL setting across sudo (telemetry.AgentArgs) so the
 		// native agent emits the same raw keploy_internal_env fact.
@@ -598,11 +575,10 @@ func (c *CmdConfigurator) AddUncommonFlags(cmd *cobra.Command) {
 		cmd.Flags().Uint32("grpc-port", c.cfg.Test.GRPCPort, "Custom grpc port to replace the actual port in the testcases")
 		cmd.Flags().Uint32("sse-port", c.cfg.Test.SSEPort, "Custom SSE port to replace the actual port in the SSE testcases")
 		cmd.Flags().Uint64P("delay", "d", 5, "User provided time to run its application")
-		cmd.Flags().String("health-url", c.cfg.Test.HealthURL, "HTTP(S) URL polled before the first test is fired; the first 2xx response proceeds immediately. If it gives no 2xx within --health-poll-timeout, the first test waits instead for the app to accept a connection on its port. Empty (default): the first test waits --delay, then for the app to accept a connection on its port.")
+		cmd.Flags().String("health-url", c.cfg.Test.HealthURL, "HTTP(S) URL polled before the first test is fired; the first 2xx response proceeds immediately. Empty (default): the first test waits --delay, then for the app to accept a connection on its port.")
 		cmd.Flags().String("health-path", c.cfg.Test.HealthPath, "Request path polled on the address the recorded tests actually dial, before the first test is fired — e.g. /health. Needs no host or port, so it works when the published port is assigned at runtime. Any completed HTTP response counts as ready. Ignored when --health-url is set (that takes precedence). Empty (default) uses a keploy-reserved probe path.")
 		cmd.Flags().String("health-scheme", c.cfg.Test.HealthScheme, "Override the scheme for --health-path probing (http or https). Empty (default) uses the scheme the recorded tests dial. Ignored when --health-url is set.")
-		cmd.Flags().Bool("disable-app-ready-probe", c.cfg.Test.DisableAppReadyProbe, "Turn off every address-based readiness probe before the first test (the docker/compose published-port gates, --app-ready-probe-addr, and the recorded-target fallback), plus the reset-resend readiness re-gate. Use when a connect-then-close probe is destructive in your environment — notably an app reached through `kubectl port-forward`, where probing can tear the forward down. With no --health-url, replay waits the fixed --delay and then fires the first test. A --health-url is still polled; when it has not answered 2xx within --health-poll-timeout and keploy runs the app itself, replay keeps polling it until it does, the app exits, or keploy is stopped, saying every 30 s that it still waits (for an app keploy does not run, it falls back to the fixed --delay). A test request the app refuses is sent again every 250 ms while keploy runs the app, with no probe of its address in between.")
-		cmd.Flags().Duration("health-poll-timeout", c.cfg.Test.HealthPollTimeout, "How long keploy waits for an HTTP answer before the first test (--health-url's 2xx, or any answer on the app's port, a docker or compose published port included, counted from its TCP accept) before it settles for that accept, warns and fires (e.g. 60s, 3m). The wait for that accept has no time limit: it ends when the app accepts, when the app exits (the test set then fails), or when keploy is stopped. A ready app pays nothing.")
+		cmd.Flags().Bool("disable-app-ready-probe", c.cfg.Test.DisableAppReadyProbe, "Turn off every address-based readiness probe before the first test (the docker/compose published-port gates, --app-ready-probe-addr, and the recorded-target fallback), plus the reset-resend readiness re-gate. Use when a connect-then-close probe is destructive in your environment — notably an app reached through `kubectl port-forward`, where probing can tear the forward down. With no --health-url, replay waits the fixed --delay and then fires the first test. A --health-url is still polled until it answers 2xx, the app exits, or keploy is stopped. A test request the app refuses is sent again every 250 ms while keploy runs the app, with no probe of its address in between.")
 		cmd.Flags().String("proto-file", c.cfg.Test.ProtoFile, "Path of main proto file")
 		cmd.Flags().String("proto-dir", c.cfg.Test.ProtoDir, "Path of the directory where all protos of a service are located")
 		cmd.Flags().StringArray("proto-include", c.cfg.Test.ProtoInclude, "Path of directories to be included while parsing import statements in proto files")
@@ -624,9 +600,6 @@ func (c *CmdConfigurator) AddUncommonFlags(cmd *cobra.Command) {
 		cmd.Flags().VarP(&c.cfg.Test.Language, "language", "l", "Application programming language")
 		cmd.Flags().Bool("ignore-ordering", c.cfg.Test.IgnoreOrdering, "Ignore ordering of array in response")
 		cmd.Flags().Bool("skip-coverage", c.cfg.Test.SkipCoverage, "skip code coverage computation while running the test cases")
-		cmd.Flags().Bool("remove-unused-mocks", c.cfg.Test.RemoveUnusedMocks, "Clear the unused mocks for the passed test-sets")
-		cmd.Flags().Bool("fallBack-on-miss", c.cfg.Test.FallBackOnMiss, "[DEPRECATED] This flag is ignored. Replay is now always deterministic.")
-		_ = cmd.Flags().MarkDeprecated("fallBack-on-miss", "replay is now always deterministic; this flag is ignored")
 		cmd.Flags().String("jacoco-agent-path", c.cfg.Test.JacocoAgentPath, "Only applicable for test coverage for Java projects. You can override the jacoco agent jar by proving its path")
 		cmd.Flags().String("base-path", c.cfg.Test.BasePath, "Custom api basePath/origin to replace the actual basePath/origin in the testcases; App flag is ignored and app will not be started & instrumented when this is set since the application running on a different machine. Write it as an http or https URL with a host (http://staging:8080/api) or as a path prefix (/api). Its host and port are where the HTTP tests are sent, under that host's name (test.host is not used, a test.port still replaces the port); gRPC tests go to that host on the port they were recorded on (or test.grpcPort). For gRPC tests recorded over TLS whose app answers without TLS, name the gRPC app's own host and port (http://H:<gRPC port>) and pass --port for the HTTP tests. No outgoing call is mocked")
 		cmd.Flags().Bool("update-template", c.cfg.Test.UpdateTemplate, "[DEPRECATED] This flag is ignored. config.yaml keeps the recorded template values; {{capture ...}} placeholders take each run's values as it goes.")
@@ -634,23 +607,9 @@ func (c *CmdConfigurator) AddUncommonFlags(cmd *cobra.Command) {
 		cmd.Flags().Bool("mocking", true, "enable/disable mocking for the testcases")
 		cmd.Flags().StringSlice("allow-egress", c.cfg.Test.AllowEgress, "What the replay may reach on the real network (repeat or comma-separated). \"dns\" forwards a DNS query no mock answers to the host's and public resolvers too; without it a miss is forwarded only to a resolver inside the replay's own network (docker's, the container network's or the cluster's)")
 		cmd.Flags().Bool("disable-line-coverage", c.cfg.Test.DisableLineCoverage, "Disable line coverage generation.")
-		cmd.Flags().Bool("must-pass", c.cfg.Test.MustPass, "enforces that the tests must pass, if it doesn't, remove failing testcases")
-		cmd.Flags().Uint32Var(&c.cfg.Test.MaxFailAttempts, "max-fail-attempts", 5, "maximum number of testset failure that can be allowed during must-pass mode")
-		cmd.Flags().Uint32Var(&c.cfg.Test.MaxFlakyChecks, "flaky-check-retry", 1, "maximum number of retries to check for flakiness")
-		cmd.Flags().Bool("compare-all", false, "Compare all response body types including non-JSON (default: false: a non-JSON body is compared only when it differs in kind from the recorded one - JSON against non-JSON, or empty against non-empty - or under KEPLOY_PROVEN=1, which compares every body)")
 		cmd.Flags().Bool("schema-match", false, "Compare only the schema of the response body")
-		cmd.Flags().Bool("mock-noise-detection", c.cfg.Test.MockNoiseDetection, "Detect request-body fields that drift between recording and replay and persist them as field-path noise (req_body_noise) during auto-replay matching. Available to any parser that implements the shared mock-noise adapter")
 		cmd.Flags().Bool("mock-noise-strict", c.cfg.Test.MockNoiseStrict, "Strictly enforce learned request-body noise during mock matching: a candidate mock carrying req_body_noise is rejected when any field OUTSIDE its learned/user-configured noise drifted. Available to any parser that implements the shared mock-noise adapter")
-		cmd.Flags().Bool("schema-noise-detection", c.cfg.Test.SchemaNoiseDetection, "Detect request-body fields that drift between recording and replay and persist them as field-path noise (req_body_noise) during auto-replay matching. Available to any parser that implements the shared schema-noise adapter")
 		cmd.Flags().Bool("schema-noise-strict", c.cfg.Test.SchemaNoiseStrict, "Strictly enforce learned request-body noise during mock matching: a candidate mock carrying req_body_noise is rejected when any field OUTSIDE its learned/user-configured noise drifted. Available to any parser that implements the shared schema-noise adapter. Same behaviour the in-cluster replay path enforces; previously configurable only via keploy.yml")
-		cmd.Flags().Bool("strict-failure", c.cfg.Test.StrictFailure, "Mark response-failing tests as FAILED even if the consumed mock set also diverged from the recorded mapping. By default such a test is demoted to OBSOLETE and reported not judged: keploy cannot tell a regression from a stale mapping, so the test set is not judged and keploy exits non-zero; re-record, or run with --disable-mapping --update-test-mapping. The per-test mappingDiff block is still written for diagnostics.")
-		// Default false is deliberate: a response-matched test whose
-		// expected mock went unconsumed passes today, so defaulting this true
-		// would flip existing suites red on upgrade. With it off, a
-		// response-failing one is demoted to OBSOLETE and reported not judged;
-		// with it on, that test is FAILED instead. See
-		// keploy-consumer-design-v2.md §5 (false-pass row 0) and §7 slice 4.
-		cmd.Flags().Bool("assert-dependencies", c.cfg.Test.AssertDependencies, "Fail a test whose recorded per-test dependency was NOT observed during that test's window (an expected, mapped, non-reusable-tier mock went unconsumed): FAILED status, failed test set, non-zero exit. Default false — such a test still passes when its response matched (a response-failing one is demoted to OBSOLETE and reported not judged). Unlike --strict-failure (which promotes only tests whose RESPONSE also failed) this catches the response-matched-but-dependency-vanished case. ELIGIBILITY: only per-test-tier mocks are asserted; untagged HTTP/Postgres/MySQL egress is session-tier and is excluded, so for such a recording nothing is eligible and every test reports dependencies_checked=false (NOT CHECKED, not clean). keploy logs one warning per test set naming the reason whenever the assertion cannot run. Full contract: the assertDependencies doc in config.")
 		cmd.Flags().Bool("update-test-mapping", c.cfg.Test.UpdateTestMapping, "Update the mapping of the test cases that pass from what they consumed (a test case that does not pass keeps its recorded mapping)")
 		// Start the user app ONCE for the whole replay run instead of
 		// restarting it per test-set. Required to surface cross-test-set
@@ -680,9 +639,7 @@ func aliasNormalizeFunc(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		"language":                  "language",
 		"ignoreOrdering":            "ignore-ordering",
 		"coverage":                  "coverage",
-		"removeUnusedMocks":         "remove-unused-mocks",
 		"goCoverage":                "go-coverage",
-		"fallBackOnMiss":            "fallBack-on-miss",
 		"basePath":                  "base-path",
 		"ignoreStaticAssets":        "ignore-static-assets",
 		"updateTemplate":            "update-template",
@@ -724,20 +681,15 @@ func aliasNormalizeFunc(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		"healthUrl":                 "health-url",
 		"healthPath":                "health-path",
 		"healthScheme":              "health-scheme",
-		"healthPollTimeout":         "health-poll-timeout",
 		"disableAppReadyProbe":      "disable-app-ready-probe",
 		"urlMethods":                "url-methods",
-		"inCi":                      "in-ci",
 		"protoFile":                 "proto-file",
 		"protoDir":                  "proto-dir",
 		"protoInclude":              "proto-include",
 		"allowHighRisk":             "allow-high-risk",
 		"disableMapping":            "disable-mapping",
-		"compareAll":                "compare-all",
 		"schemaMatch":               "schema-match",
-		"mockNoiseDetection":        "mock-noise-detection",
 		"mockNoiseStrict":           "mock-noise-strict",
-		"schemaNoiseDetection":      "schema-noise-detection",
 		"schemaNoiseStrict":         "schema-noise-strict",
 		"updateTestMapping":         "update-test-mapping",
 		"capturePackets":            "capture-packets",
@@ -1548,18 +1500,6 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 		utils.LogFile = nil
 	}
 
-	// A KEPLOY_PROVEN keploy cannot read would otherwise mean "off" without a
-	// word, and run a staging lane on the old paths. Checked after the logger
-	// moved to stderr for machine-readable output, so the refusal never lands
-	// in a document. Not for the agent: its switch comes from its --proven flag
-	// alone, and its own environment is ignored (see the agent arm below).
-	if cmd.Name() != "agent" {
-		if err := provenswitch.Validate(); err != nil {
-			utils.LogError(c.logger, err, "refusing to start")
-			return err
-		}
-	}
-
 	disableAnsi, _ := (cmd.Flags().GetBool("disable-ansi"))
 	// Skip printing logo for agent command to avoid duplicate logos in native mode
 	if cmd.Name() != "agent" && !machine {
@@ -1636,7 +1576,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 		c.logger.Info("Color encoding is disabled")
 	}
 
-	// Under the proven switch a deleted setting's flag is unknown, and its
+	// a deleted setting's flag is unknown, and its
 	// keploy.yml key is ignored, with one notice (U18, deleted.go). Not for
 	// the agent: its CLI forwards no deleted flag.
 	if cmd.Name() != "agent" {
@@ -1661,7 +1601,6 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 	if cmd.Name() == "test" {
 		schemaMatch, _ := cmd.Flags().GetBool("schema-match")
 		if schemaMatch {
-			// since schemaMatch is not being set in the config from the flag, we are setting it here
 			c.cfg.Test.SchemaMatch = schemaMatch
 		}
 	}
@@ -1933,7 +1872,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return nil
 		}
 
-		// Under the proven switch mock.real replaces every setting that made
+		// mock.real replaces every setting that made
 		// calls live (U18): their flags are refused here, their keploy.yml
 		// keys dropped at the end of this case.
 		if err := refusePassthroughFlags(cmd, passthroughFlags...); err != nil {
@@ -1941,10 +1880,6 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return err
 		}
 		if cmd.Name() == "test" {
-			if err := refuseHealthPollTimeout(cmd); err != nil {
-				utils.LogError(c.logger, err, "refusing a deleted readiness flag")
-				return err
-			}
 			allowEgress, err := models.NormalizeAllowEgress(c.cfg.Test.AllowEgress)
 			if err != nil {
 				utils.LogError(c.logger, err, "refusing test.allowEgress")
@@ -2061,16 +1996,10 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			}
 		}
 
-		bypassPorts, err := cmd.Flags().GetUintSlice("passThroughPorts")
-		if err != nil {
+		if _, err := cmd.Flags().GetUintSlice("passThroughPorts"); err != nil {
 			errMsg := "failed to read the ports of outgoing calls to be ignored"
 			utils.LogError(c.logger, err, errMsg)
 			return errors.New(errMsg)
-		}
-		if !provenswitch.On() {
-			// Under the switch the flag is refused above, and its keploy.yml
-			// default (bypassRules) is dropped below.
-			config.SetByPassPorts(c.cfg, bypassPorts)
 		}
 
 		if cmd.Name() == "record" {
@@ -2170,7 +2099,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 				config.SetSelectedTests(c.cfg, testSets)
 			}
 			// Whether the selection is this command line's own: with the
-			// proven switch off, a name it gives that is not recorded fails
+			// older recordings, a name it gives that is not recorded fails
 			// the run, and one keploy.yml inherited is left out with a
 			// warning (Replayer.selectTestSets). -t "" names nothing.
 			c.cfg.Test.SelectedFromCommandLine = cmd.Flags().Changed("testsets") && len(config.TestSetNames(testSets)) > 0
@@ -2212,31 +2141,6 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			// a user who passes either one gets the behaviour they asked for.
 			//
 			// Both are guarded on Changed||!IsSet for the same reason strict
-			// below is: AddFlags captured each flag's default from a ZERO
-			// config, and viper.Unmarshal fills c.cfg from keploy.yml only
-			// afterwards. An unguarded read therefore overwrites a yaml-only
-			// value with the flag's stale default — so `test.schemaNoise-
-			// Detection: true` in keploy.yml silently stopped working. That was
-			// already true of the deprecated key before this change; fixing it
-			// here because a rename whose whole claim is "your existing
-			// keploy.yml keeps working" cannot ship with that hole open.
-			if cmd.Flags().Changed("schema-noise-detection") || !viper.IsSet("test.schemaNoiseDetection") {
-				c.cfg.Test.SchemaNoiseDetection, err = cmd.Flags().GetBool("schema-noise-detection")
-				if err != nil {
-					errMsg := "failed to read the --schema-noise-detection flag; check the flag name with --help and confirm this command supports it"
-					utils.LogError(c.logger, err, errMsg)
-					return errors.New(errMsg)
-				}
-			}
-			if cmd.Flags().Changed("mock-noise-detection") || !viper.IsSet("test.mockNoiseDetection") {
-				c.cfg.Test.MockNoiseDetection, err = cmd.Flags().GetBool("mock-noise-detection")
-				if err != nil {
-					errMsg := "failed to read the --mock-noise-detection flag; check the flag name with --help and confirm this command supports it"
-					utils.LogError(c.logger, err, errMsg)
-					return errors.New(errMsg)
-				}
-			}
-
 			// Only let the flag override when it was explicitly passed or
 			// the config file doesn't set the key — otherwise the flag's
 			// default would silently clobber a yaml-only configuration
@@ -2260,58 +2164,6 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			// Reconcile once, here, so every later reader sees one answer
 			// regardless of which spelling the user or their keploy.yml used.
 			c.cfg.Test.NormalizeMockNoise()
-
-			// enforce that the test-sets are provided when --must-pass is set to true
-			// to prevent accidental deletion of failed testcases in testsets which was due to application changes
-			// and not due to flakiness or our internal issue.
-			mustPass, err := cmd.Flags().GetBool("must-pass")
-			if err != nil {
-				errMsg := "failed to get the must-pass flag"
-				utils.LogError(c.logger, err, errMsg)
-				return errors.New(errMsg)
-			}
-
-			if mustPass {
-				c.cfg.Test.SkipCoverage = true
-			}
-
-			// in mustpass mode, set the maxFlakyChecks count to 3 explicitly,
-			// if it is not set through cmd flag.
-			if mustPass && !cmd.Flags().Changed("flaky-check-retry") {
-				c.cfg.Test.MaxFlakyChecks = 3
-			}
-
-			// if the user passes a value for this field, store it
-			if cmd.Flags().Changed("flaky-check-retry") {
-				c.cfg.Test.MaxFlakyChecks, err = cmd.Flags().GetUint32("flaky-check-retry")
-				if err != nil {
-					errMsg := "failed to get the provided flaky-check-retry count"
-					utils.LogError(c.logger, err, errMsg)
-					return errors.New(errMsg)
-				}
-			}
-
-			// if the user passes a value for this field, store it
-			if cmd.Flags().Changed("max-fail-attempts") {
-				c.cfg.Test.MaxFailAttempts, err = cmd.Flags().GetUint32("max-fail-attempts")
-				if err != nil {
-					errMsg := "failed to get the provided max-fail-attempts count"
-					utils.LogError(c.logger, err, errMsg)
-					return errors.New(errMsg)
-				}
-			}
-
-			// don't allow zero maxFlakyChecks and if must pass mode is enabled, then maxFailAttempts can't be zero.
-			if c.cfg.Test.MaxFlakyChecks == 0 {
-				return fmt.Errorf("value for maxFlakyChecks cannot be zero")
-			}
-			if mustPass && c.cfg.Test.MaxFailAttempts == 0 {
-				return fmt.Errorf("in must pass mode, value for maxFailAttempts cannot be zero")
-			}
-
-			if mustPass && !cmd.Flags().Changed("test-sets") {
-				return fmt.Errorf("--test-sets flag must be set to use --must-pass=true")
-			}
 
 			// skip coverage by default if command is of type docker
 			if utils.CmdType(c.cfg.CommandType) != "native" && !cmd.Flags().Changed("skip-coverage") {
@@ -2407,11 +2259,8 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			}
 		}
 		dropPassthroughKeys(c.logger, c.cfg, cmd.Name())
-		if cmd.Name() == "test" {
-			dropHealthPollTimeout(c.logger, c.cfg)
-		}
 		// The bypassRules are final here: keploy.yml's, the flag's ports, and
-		// what the proven switch dropped.
+		// what was dropped.
 		if err := config.CheckBypassRules(c.cfg); err != nil {
 			utils.LogError(c.logger, nil, err.Error())
 			return err
@@ -2519,37 +2368,13 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 		}
 		c.cfg.Agent.RecordRequests = recordRequests
 
-		settleReads, err := cmd.Flags().GetBool("settle-reads")
-		if err != nil {
-			errMsg := "failed to read the settle-reads flag"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
-		}
-		c.cfg.Agent.SettleReads = settleReads
-
-		proven, err := cmd.Flags().GetBool(provenswitch.AgentFlag)
-		if err != nil {
-			errMsg := "failed to read the proven flag"
-			utils.LogError(c.logger, err, errMsg)
-			return errors.New(errMsg)
-		}
-		// On or off, from the flag alone: the agent's own environment never
-		// decides, so it cannot disagree with the CLI that started it.
-		pinProvenSwitch(proven)
-		if provenswitch.On() {
-			c.logger.Debug("the proven model's staging switch is on in this agent (KEPLOY_PROVEN=1, passed as --proven)")
-		}
-		if v, ignored := provenswitch.IgnoredEnv(); ignored {
-			c.logger.Warn("KEPLOY_PROVEN in the agent's own environment is ignored: an agent takes the proven switch only from the --proven flag of the keploy that starts it",
-				zap.String("value", v), zap.Bool("proven", provenswitch.On()))
-		}
 		if internal, err := cmd.Flags().GetBool(telemetry.AgentFlag); err == nil && internal {
 			telemetry.MarkInternal()
 		}
 		if host, err := cmd.Flags().GetString(containerkey.AgentFlag); err == nil && host != "" {
 			setDockerHost(host)
 		}
-		if verify, err := cmd.Flags().GetBool(provenswitch.VerifyFlag); err == nil && verify {
+		if verify, err := cmd.Flags().GetBool(proxy.ExactViewVerifyFlag); err == nil && verify {
 			setExactViewVerify(true)
 			c.logger.Info("the exact view's verify mode is on in this agent: each read it keeps is recomputed, and a difference fails the read (KEPLOY_EXACT_VIEW_VERIFY=1, passed as --exact-view-verify)")
 		}
@@ -2594,7 +2419,7 @@ func (c *CmdConfigurator) ValidateFlags(ctx context.Context, cmd *cobra.Command)
 			return nil
 		}
 		c.cfg.Agent.IsDocker = isdocker
-		if isdocker && provenswitch.On() {
+		if isdocker {
 			// keploy's agent container has no Docker socket: it names
 			// container destinations from the list its keploy CLI pushes
 			// (containerkey).
@@ -2925,9 +2750,9 @@ func (c *CmdConfigurator) UpdateConfigData(defaultCfg config.Config) config.Conf
 	defaultCfg.AppName = c.cfg.AppName
 	defaultCfg.Test.APITimeout = c.cfg.Test.APITimeout
 	defaultCfg.ContainerName = c.cfg.ContainerName
-	defaultCfg.Test.IgnoreOrdering = c.cfg.Test.IgnoreOrdering
 	defaultCfg.Test.Language = c.cfg.Test.Language
 	defaultCfg.DisableANSI = c.cfg.DisableANSI
+	defaultCfg.Test.IgnoreOrdering = c.cfg.Test.IgnoreOrdering
 	defaultCfg.Test.SkipCoverage = c.cfg.Test.SkipCoverage
 	defaultCfg.Test.Mocking = c.cfg.Test.Mocking
 	defaultCfg.Test.DisableLineCoverage = c.cfg.Test.DisableLineCoverage
@@ -2960,12 +2785,10 @@ func (c *CmdConfigurator) addMockFlags(cmd *cobra.Command) error {
 		cmd.Flags().Bool("ignore-static-assets", c.cfg.Record.IgnoreStaticAssets, "Skip recording successful GET/HEAD web static asset responses (CSS, JS, fonts, images, audio, video) as test cases when --record-requests is enabled")
 	case "replay":
 		cmd.Flags().String("on-miss", c.cfg.Mock.OnMiss, "What to do when an outgoing call matches no recorded mock: fail | passthrough | record")
-		cmd.Flags().Bool("strict", c.cfg.Mock.Strict, "Exit non-zero if a call missed its recorded mock (dependency contract drift); a DNS lookup or a connection that sent nothing does not count")
 		cmd.Flags().Bool("emit-mock-events", c.cfg.Mock.EmitMockEvents, "Log one line per mock as it is first served (stdout; stderr under --json)")
 		cmd.Flags().Uint64P("delay", "d", 0, "Seconds to wait for the runner to be ready before it starts issuing calls")
 		cmd.Flags().Float64("min-coverage", c.cfg.Mock.MinCoverage, "Fail the replay when the test run covers less than this percentage of the code, from the coverage report the test command writes (0 disables)")
 		cmd.Flags().String("coverage-report", c.cfg.Mock.CoverageReport, "Coverage report the test command writes, when it is not a default location (coverage.out, coverage/lcov.info, coverage.xml, jacoco.xml, ...)")
-		cmd.Flags().StringArray("run-only", c.cfg.Mock.RunOnly, "Run only this test (repeat the flag for more; the name as the test runner's harness reports it, and a subtest runs with its test); the harness skips the rest")
 		cmd.Flags().StringSlice("allow-egress", c.cfg.Test.AllowEgress, "What the replay may reach on the real network (repeat or comma-separated), the same list as keploy test's test.allowEgress. \"dns\" forwards a DNS query no mock answers to the host's and public resolvers too; without it a miss is forwarded only to a resolver inside the replay's own network (docker's, the container network's or the cluster's)")
 	}
 	return nil
@@ -3066,22 +2889,6 @@ func (c *CmdConfigurator) readMockCoverageFlags(cmd *cobra.Command) error {
 		}
 		c.cfg.Mock.CoverageReport = covReport
 	}
-	return nil
-}
-
-// readMockRunOnly resolves --run-only against keploy.yml's mock.runOnly,
-// guarded like the coverage flags so an untouched flag does not erase a
-// committed list.
-func (c *CmdConfigurator) readMockRunOnly(cmd *cobra.Command) error {
-	if !cmd.Flags().Changed("run-only") && viper.IsSet("mock.runOnly") {
-		return nil
-	}
-	runOnly, err := cmd.Flags().GetStringArray("run-only")
-	if err != nil {
-		utils.LogError(c.logger, err, "failed to get the run-only flag")
-		return errors.New("failed to get the run-only flag")
-	}
-	c.cfg.Mock.RunOnly = runOnly
 	return nil
 }
 
@@ -3188,18 +2995,15 @@ func (c *CmdConfigurator) validateMockFlags(ctx context.Context, cmd *cobra.Comm
 		utils.LogError(c.logger, err, "failed to read pass-through-ports")
 		return errors.New("failed to read pass-through-ports")
 	}
-	if provenswitch.On() {
-		// keploy.yml's settings that made calls live go, mock.real replacing
-		// them (U18); the command's own --pass-through-ports, which keeps
-		// the app's ingress port off the proxy until the ingress row (PR 4),
-		// is kept.
-		dropPassthroughKeys(c.logger, c.cfg, "mock")
-		if cmd.Flags().Changed("pass-through-ports") {
-			config.SetByPassPorts(c.cfg, bypassPorts)
-		}
-	} else {
+	// keploy.yml's settings that made calls live go, mock.real replacing
+	// them (U18); the command's own --pass-through-ports, which keeps
+	// the app's ingress port off the proxy until the ingress row (PR 4),
+	// is kept.
+	dropPassthroughKeys(c.logger, c.cfg, "mock")
+	if cmd.Flags().Changed("pass-through-ports") {
 		config.SetByPassPorts(c.cfg, bypassPorts)
 	}
+
 	if err := config.CheckBypassRules(c.cfg); err != nil {
 		utils.LogError(c.logger, nil, err.Error())
 		return err
@@ -3210,14 +3014,13 @@ func (c *CmdConfigurator) validateMockFlags(ctx context.Context, cmd *cobra.Comm
 		return err
 	}
 
-	// --local, --strict and --on-miss are not read from their flags here:
+	// --local and --on-miss are not read from their flags here:
 	// PreProcessFlags' viper.Unmarshal has already put the flag, when given
-	// (--local=false and --strict=false too), over the environment, over
-	// keploy.yml's mock.local, mock.strict and mock.onMiss, and over the
-	// flag's default. Reading a flag here again replaced keploy.yml's value
-	// with that default, captured from a zero config before keploy.yml was
-	// read: a committed `mock.local: true` still went to the registry, and a
-	// committed `mock.strict: true` never made a replay strict.
+	// (--local=false too), over the environment, over keploy.yml's mock.local
+	// and mock.onMiss, and over the flag's default. Reading a flag here again
+	// replaced keploy.yml's value with that default, captured from a zero
+	// config before keploy.yml was read: a committed `mock.local: true` still
+	// went to the registry.
 
 	// The flag, when given, wins over keploy.yml's record.disableHandshakeHold.
 	if cmd.Flags().Changed("disable-handshake-hold") {
@@ -3282,9 +3085,6 @@ func (c *CmdConfigurator) validateMockFlags(ctx context.Context, cmd *cobra.Comm
 		if err := c.readMockCoverageFlags(cmd); err != nil {
 			return err
 		}
-		if err := c.readMockRunOnly(cmd); err != nil {
-			return err
-		}
 		if err := c.readMockAllowEgress(cmd); err != nil {
 			return err
 		}
@@ -3303,7 +3103,7 @@ const GeneratedAPITimeoutDefault = 5
 // the coordinator's ruling): the value is GeneratedAPITimeoutDefault, and the
 // keploy.yml that holds it starts with keploy's "# Generated by Keploy"
 // header. Any other value, or a file without the header, is the user's.
-// Under the proven switch it says so once, and how to keep a bound.
+// it says so once, and how to keep a bound.
 func (c *CmdConfigurator) generatedAPITimeout() bool {
 	if viper.GetUint64("test.apiTimeout") != GeneratedAPITimeoutDefault {
 		return false
@@ -3312,10 +3112,9 @@ func (c *CmdConfigurator) generatedAPITimeout() bool {
 	if !ok {
 		return false
 	}
-	if provenswitch.On() {
-		c.logger.Info(fmt.Sprintf("keploy.yml's test.apiTimeout: %d is the default an older keploy wrote into it, not a bound you chose, so keploy test waits for your app's answer to each test however long it takes. "+
-			"To keep a bound, pass --api-timeout, or remove the \"# Generated by Keploy\" line from %s.", GeneratedAPITimeoutDefault, file))
-	}
+	c.logger.Info(fmt.Sprintf("keploy.yml's test.apiTimeout: %d is the default an older keploy wrote into it, not a bound you chose, so keploy test waits for your app's answer to each test however long it takes. "+
+		"To keep a bound, pass --api-timeout, or remove the \"# Generated by Keploy\" line from %s.", GeneratedAPITimeoutDefault, file))
+
 	return true
 }
 

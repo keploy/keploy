@@ -11,24 +11,8 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
-
-// eachSwitch runs f with the proven switch off and on: the generic parser
-// reads its connection the same way under both.
-func eachSwitch(t *testing.T, f func(t *testing.T)) {
-	for _, on := range []string{"", "1"} {
-		name := "switch off"
-		if on != "" {
-			name = "switch on"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
-			f(t)
-		})
-	}
-}
 
 // eofStore answers a request with its recorded response, from the generic
 // exchanges it holds.
@@ -80,29 +64,27 @@ func readAnswer(t *testing.T, app net.Conn, want string) {
 // more" and dropped them: the request was never answered, nor filed as a
 // miss, and the application hung on it.
 func TestTheGenericParserAnswersARequestAsLongAsItsReadBuffer(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		for _, n := range []int{1024, 2048} {
-			app, proxySide := net.Pipe()
-			ctx, cancel := context.WithCancel(context.Background())
-			done := make(chan error, 1)
-			go func() {
-				done <- decodeGeneric(ctx, zap.NewNop(), []byte("PING"), proxySide, nil, bigStore(n), models.OutgoingOptions{})
-			}()
-			readAnswer(t, app, "PONG")
-			// A pipe's write waits for the parser to read it: bounded, so a
-			// parser that stopped reading fails the test instead of hanging it.
-			if err := app.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := app.Write(bytes.Repeat([]byte("A"), n)); err != nil {
-				t.Fatal(err)
-			}
-			readAnswer(t, app, "BIGOK")
-			cancel()
-			_ = app.Close()
-			<-done
+	for _, n := range []int{1024, 2048} {
+		app, proxySide := net.Pipe()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- decodeGeneric(ctx, zap.NewNop(), []byte("PING"), proxySide, nil, bigStore(n), models.OutgoingOptions{})
+		}()
+		readAnswer(t, app, "PONG")
+		// A pipe's write waits for the parser to read it: bounded, so a
+		// parser that stopped reading fails the test instead of hanging it.
+		if err := app.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
 		}
-	})
+		if _, err := app.Write(bytes.Repeat([]byte("A"), n)); err != nil {
+			t.Fatal(err)
+		}
+		readAnswer(t, app, "BIGOK")
+		cancel()
+		_ = app.Close()
+		<-done
+	}
 }
 
 // tcpPair is a loopback TCP connection: the application's end, and the
@@ -153,37 +135,33 @@ func awaitEnd(t *testing.T, done <-chan error, what string) {
 // more" too, so the parser polled the closed connection for ever, a
 // goroutine and a connection that never ended.
 func TestTheGenericParserEndsWhenTheApplicationCloses(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		app, proxySide := tcpPair(t)
-		done := make(chan error, 1)
-		go func() {
-			done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), proxySide, nil, bigStore(), models.OutgoingOptions{})
-		}()
-		readAnswer(t, app, "PONG")
-		_ = app.Close()
-		awaitEnd(t, done, "a connection the application closed")
-	})
+	app, proxySide := tcpPair(t)
+	done := make(chan error, 1)
+	go func() {
+		done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), proxySide, nil, bigStore(), models.OutgoingOptions{})
+	}()
+	readAnswer(t, app, "PONG")
+	_ = app.Close()
+	awaitEnd(t, done, "a connection the application closed")
 }
 
 // A request the application sends just before it closes its side of the
 // connection (a half-close) is answered, and then the parser ends.
 func TestTheGenericParserAnswersTheLastRequestOfAHalfClose(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		app, proxySide := tcpPair(t)
-		done := make(chan error, 1)
-		go func() {
-			done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), proxySide, nil, bigStore(), models.OutgoingOptions{})
-		}()
-		readAnswer(t, app, "PONG")
-		if _, err := io.WriteString(app, "PING"); err != nil {
-			t.Fatal(err)
-		}
-		if err := app.CloseWrite(); err != nil {
-			t.Fatal(err)
-		}
-		readAnswer(t, app, "PONG")
-		awaitEnd(t, done, "a half-closed connection")
-	})
+	app, proxySide := tcpPair(t)
+	done := make(chan error, 1)
+	go func() {
+		done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), proxySide, nil, bigStore(), models.OutgoingOptions{})
+	}()
+	readAnswer(t, app, "PONG")
+	if _, err := io.WriteString(app, "PING"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	readAnswer(t, app, "PONG")
+	awaitEnd(t, done, "a half-closed connection")
 }
 
 // closesAfterAnswer is the proxy's end of a connection whose application,
@@ -216,18 +194,16 @@ func (c *closesAfterAnswer) Read(p []byte) (int, error) {
 // and then the parser ends. Before, the parser took the EOF for "nothing
 // more" and dropped the request: never answered, nor filed as a miss.
 func TestTheGenericParserAnswersARequestReturnedWithItsEOF(t *testing.T) {
-	eachSwitch(t, func(t *testing.T) {
-		app, proxySide := tcpPair(t)
-		conn := &closesAfterAnswer{Conn: proxySide, last: []byte("PING")}
-		done := make(chan error, 1)
-		go func() {
-			done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, bigStore(), models.OutgoingOptions{})
-		}()
-		awaitEnd(t, done, "a connection whose last request came with its EOF")
-		// Ended: what it wrote is all the application gets.
-		_ = proxySide.Close()
-		readAnswer(t, app, "PONGPONG")
-	})
+	app, proxySide := tcpPair(t)
+	conn := &closesAfterAnswer{Conn: proxySide, last: []byte("PING")}
+	done := make(chan error, 1)
+	go func() {
+		done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), conn, nil, bigStore(), models.OutgoingOptions{})
+	}()
+	awaitEnd(t, done, "a connection whose last request came with its EOF")
+	// Ended: what it wrote is all the application gets.
+	_ = proxySide.Close()
+	readAnswer(t, app, "PONGPONG")
 }
 
 // A request longer than one read is answered with its recording, whether
@@ -249,24 +225,22 @@ func TestTheGenericParserAnswersARequestLongerThanARead(t *testing.T) {
 		recorded.Spec.GenericResponses = []models.Payload{{Message: []models.OutputBinary{{Type: models.String, Data: "BIGOK"}}}}
 		store := eofStore{mocks: []*models.Mock{recordedExchange("mock-ping", "PING", "PONG"), recorded}}
 		t.Run(name, func(t *testing.T) {
-			eachSwitch(t, func(t *testing.T) {
-				app, proxySide := tcpPair(t)
-				done := make(chan error, 1)
-				go func() {
-					done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), arriving(proxySide, len(req)), nil, store, models.OutgoingOptions{})
-				}()
-				readAnswer(t, app, "PONG")
-				// One write, then the half-close: the request's end is its
-				// EOF, whatever pieces its reads return.
-				if _, err := app.Write(req); err != nil {
-					t.Fatal(err)
-				}
-				if err := app.CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
-				readAnswer(t, app, "BIGOK")
-				awaitEnd(t, done, "a half-closed connection")
-			})
+			app, proxySide := tcpPair(t)
+			done := make(chan error, 1)
+			go func() {
+				done <- decodeGeneric(context.Background(), zap.NewNop(), []byte("PING"), arriving(proxySide, len(req)), nil, store, models.OutgoingOptions{})
+			}()
+			readAnswer(t, app, "PONG")
+			// One write, then the half-close: the request's end is its
+			// EOF, whatever pieces its reads return.
+			if _, err := app.Write(req); err != nil {
+				t.Fatal(err)
+			}
+			if err := app.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			readAnswer(t, app, "BIGOK")
+			awaitEnd(t, done, "a half-closed connection")
 		})
 	}
 }

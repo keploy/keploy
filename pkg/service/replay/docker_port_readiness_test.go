@@ -106,7 +106,6 @@ func TestDockerPublishedHostPortRefusesAMappingDockerRefuses(t *testing.T) {
 // environment expands in it reaches a line. A docker run's own -p is still
 // waited on, and its container's own -p after the image is not read.
 func TestTheSetsWaitReadsNoMappingInANativeAppsCommand(t *testing.T) {
-	t.Setenv("KEPLOY_PROVEN", "0")
 	t.Setenv("KEPLOY_ROW_PW", "S3CR3T_FROM_ENV")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -142,10 +141,9 @@ func TestTheSetsWaitReadsNoMappingInANativeAppsCommand(t *testing.T) {
 		cfg.Command = c.cmd
 		cfg.Test.Delay = 0
 		cfg.Test.HealthURL = ""
-		r := &Replayer{logger: zap.New(core), config: cfg}
-		ready, why := r.appReady(context.Background(), nil, "test-set-0", true, false)
+		ready, why, _ := waitForAppReadyStatus(context.Background(), zap.New(core), cfg, httpProbeTarget{})
 		if !ready || why != "" {
-			t.Errorf("%q: appReady = %v %q, want ready", c.cmd, ready, why)
+			t.Errorf("%q: waitForAppReadyStatus = %v %q, want ready", c.cmd, ready, why)
 		}
 		for _, e := range logs.All() {
 			line := e.Level.String() + " " + e.Message + " " + fmt.Sprint(e.ContextMap())
@@ -299,7 +297,7 @@ func TestWaitForAppReady_DockerPortGate_DeadPortWaitsUntilTheAppExits(t *testing
 
 	cfg := &config.Config{Command: "docker run -p " + port + ":" + port + " img"}
 	cfg.Test.Delay = 0
-	cfg.Test.HealthPollTimeout = 200 * time.Millisecond // no ceiling on the accept
+	setTestHealthPollTimeout(t, 200*time.Millisecond) // no ceiling on the accept
 
 	// The app's exit cancels its run's context: only that ends the wait.
 	ctx, cancel := context.WithTimeout(pkg.EndsWithApp(context.Background()), 1500*time.Millisecond)
@@ -320,7 +318,7 @@ func TestWaitForAppReady_DockerPortGate_CtxCancel(t *testing.T) {
 
 	cfg := &config.Config{Command: "docker run -p " + port + ":" + port + " img"}
 	cfg.Test.Delay = 0
-	cfg.Test.HealthPollTimeout = 30 * time.Second
+	setTestHealthPollTimeout(t, 30*time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()

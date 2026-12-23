@@ -18,7 +18,7 @@ import (
 // declared rules give recordings' fields (mappings' sources:), off an entry
 // of any list: a test's and worker: alike. An entry with none has none.
 func TestTheReplayPushesTheDeclaredSourcesOfTheRecordings(t *testing.T) {
-	provenOn(t)
+	judgeReplaysForTest(t)
 	repo := t.TempDir()
 	t.Chdir(repo)
 	keployDir := filepath.Join(repo, "keploy")
@@ -43,7 +43,7 @@ func TestTheReplayPushesTheDeclaredSourcesOfTheRecordings(t *testing.T) {
 // command that runs the replay turned it on (config.MockCmd.TimeForm,
 // keploy's T2 commands), off for every other caller.
 func TestTheReplayPushesTheTimeDefaultItsCommandSet(t *testing.T) {
-	provenOn(t)
+	judgeReplaysForTest(t)
 	for _, on := range []bool{true, false} {
 		repo := t.TempDir()
 		t.Chdir(repo)
