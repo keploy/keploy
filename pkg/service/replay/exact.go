@@ -152,6 +152,12 @@ type exactPlan struct {
 	// not stop, whose end says which went unjudged (unjudgedAtStop).
 	// stopsDerived only picks what a failure says of them (stopsDerivedWhy).
 	stopsDerived bool
+	// readOnlyWorker marks worker-scope mocks proven read-only
+	// (models.IsReadOnlyDataMock). Used strictly to avoid failing legacy
+	// mappingless sets (stopsDerived) on unmade post-last-test (AtStop)
+	// read-only periodic ticks, while keeping all writes and in-set worker
+	// mocks fail-closed.
+	readOnlyWorker map[string]bool
 }
 
 // noteAhead fills p.ahead from what each test case of cases owns: its mapped
@@ -356,6 +362,8 @@ func (p *exactPlan) unansweredWorkerOf(consumed map[string]models.MockState, sto
 	for _, e := range p.worker {
 		switch {
 		case p.idle[e.Name], e.Optional, p.optional[e.Name], e.AtStop && !stopped:
+			continue
+		case e.AtStop && p.stopsDerived && p.readOnlyWorker[e.Name]:
 			continue
 		case e.Place == "" && !p.bootSeen, e.Place != "" && !p.begun[e.Place]:
 			continue
@@ -812,6 +820,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 	}
 	idle := map[string]bool{}
 	openAtStop := map[string]bool{}
+	readOnly := map[string]bool{}
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk != nil && mk.Name != "" {
@@ -820,6 +829,9 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 				}
 				if f := mk.FaultOf(); f != nil && f.OpenAtStop {
 					openAtStop[mk.Name] = true
+				}
+				if models.IsReadOnlyDataMock(mk) {
+					readOnly[mk.Name] = true
 				}
 			}
 		}
@@ -856,6 +868,12 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 				p.optional = map[string]bool{}
 			}
 			p.optional[e.Name] = true
+		}
+		if readOnly[e.Name] {
+			if p.readOnlyWorker == nil {
+				p.readOnlyWorker = map[string]bool{}
+			}
+			p.readOnlyWorker[e.Name] = true
 		}
 	}
 	seen := map[string]bool{}

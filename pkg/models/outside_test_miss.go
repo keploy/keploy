@@ -66,7 +66,7 @@ const (
 	outsideNextCall = "the application made this call outside every test, and no recording answers it, so keploy answered it itself and relayed nothing: " +
 		"if the application should make it in its tests' runs too, record the test set again so the recording holds it; " +
 		"if it differs from the recording's (a configuration that differs at replay), make the replay's configuration match the recording's; " +
-		"to let it reach its real destination, add a bypassRules entry for its host and port"
+		"to let it reach its real destination, add it to mock.real in keploy.yml"
 	outsideNextBetween = "cut-off post-response tail contamination: the application made this call between two tests after the previous test's window closed and before the next test began, so it is not blamed on the next test; " +
 		"if this is expected asynchronous background traffic, classify it with a workerMockRule or wait for it before answering the request"
 	outsideNextTrailing = "post-response tail attributed to an earlier test: this call arrived after that test's window closed and is not blamed on the following test; " +

@@ -48,15 +48,15 @@ func TestOutsideTestMissesSingleInfoSummary(t *testing.T) {
 	}
 	// What to do is each kind's own next step, once: no recording answers
 	// these calls, so the first is to record the set again (sessionCalls only
-	// shares a call a recording holds); then the HTTP calls' bypassRules and
+	// shares a call a recording holds); then the HTTP calls' mock.real and
 	// the lookup's allowEgress opt-ins.
 	steps, _ := infos[0].ContextMap()["next_steps"].([]any)
 	if len(steps) != 2 {
 		t.Fatalf("outside-test Info next_steps = %v, want the HTTP calls' and the lookup's", infos[0].ContextMap()["next_steps"])
 	}
 	call, lookup := fmt.Sprint(steps[0]), fmt.Sprint(steps[1])
-	if call != misses[0].NextStep || !strings.Contains(call, "record the test set again") || !strings.Contains(call, "bypassRules") {
-		t.Errorf("next_steps[0] = %q, want the HTTP calls' next step (record again, bypassRules)", call)
+	if call != misses[0].NextStep || !strings.Contains(call, "record the test set again") || !strings.Contains(call, "mock.real") {
+		t.Errorf("next_steps[0] = %q, want the HTTP calls' next step (record again, mock.real)", call)
 	}
 	if lookup != misses[len(misses)-1].NextStep || !strings.Contains(lookup, "record the test set again") || !strings.Contains(lookup, "allowEgress") {
 		t.Errorf("next_steps[1] = %q, want the lookup's next step (record again, allowEgress)", lookup)
