@@ -153,7 +153,7 @@ var errKeyedRead = errors.New("error while matching the request with the mocks")
 // ok is false, and the call reads the whole pool, under exact serving, which
 // reads by the test's mapping, or when the store reads no key.
 func (h *HTTP) keyedLaxRead(input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string) (laxRead, func(*models.Mock) bool, bool) {
-	if provenswitch.On() || integrations.ExactServing(mockDb) {
+	if provenswitch.ExactMatching() || integrations.ExactServing(mockDb) {
 		return laxRead{}, nil, false
 	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {

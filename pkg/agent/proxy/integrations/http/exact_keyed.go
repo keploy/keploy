@@ -86,7 +86,7 @@ type keyedHit struct {
 // does; mayAdmit is false once the call holds one.
 func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string, statefulMocks, mayAdmit bool) (keyedHit, error) {
 	hit := keyedHit{ctx: ctx}
-	if provenswitch.On() || len(urlNoise) > 0 || integrations.ExactServing(mockDb) {
+	if provenswitch.ExactMatching() || len(urlNoise) > 0 || integrations.ExactServing(mockDb) {
 		return hit, nil
 	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {

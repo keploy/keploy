@@ -156,7 +156,7 @@ func backgroundRecordingsOf(names, startup []string, resident [][]*models.Mock, 
 		want[n] = true
 	}
 	plain := make(map[string]bool, len(startup))
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		for _, n := range startup {
 			plain[n] = true
 		}

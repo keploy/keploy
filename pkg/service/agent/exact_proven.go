@@ -155,7 +155,7 @@ func (a *Agent) mockBackgroundRules() string {
 // nil with the switch off: every background recording is then the
 // background's in a test's window too, as before. Caller holds a.provenMu.
 func plainStartupNames(background []string, worker map[string][]string) []string {
-	if !provenswitch.On() || len(background) == 0 {
+	if !provenswitch.ExactMatching() || len(background) == 0 {
 		return nil
 	}
 	inWorker := map[string]bool{}
@@ -228,7 +228,7 @@ func (a *Agent) hasDeclaredStartupRule() bool {
 // sorted order so recordings captured under any key remain reachable.
 // Caller holds a.provenMu.
 func (a *Agent) backgroundKeysLocked(key string) []string {
-	if !provenswitch.On() && a.proven.key == "" {
+	if !provenswitch.ExactMatching() && a.proven.key == "" {
 		kset := make(map[string]struct{}, len(a.proven.pool)+len(a.proven.worker)+1)
 		kset[models.PoolKeyNone] = struct{}{}
 		for k := range a.proven.pool {
@@ -1542,7 +1542,7 @@ func reachableWorker(worker []models.MockEntry, reachedTest map[string]bool, rea
 // settles one (a staging that names them, under the proven switch), else
 // today's ("").
 func (a *Agent) stagingRules(ex *models.ExactServing) string {
-	if ex == nil || ex.Background != models.RecordedWithS12Routing || !provenswitch.On() {
+	if ex == nil || ex.Background != models.RecordedWithS12Routing || !provenswitch.ExactMatching() {
 		return ""
 	}
 	return models.RecordedWithS12Routing

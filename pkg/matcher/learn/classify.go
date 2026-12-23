@@ -2263,7 +2263,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 	// test's call (only a test's own calls carry its variables), as before
 	// the run's variables (provenswitch).
 	ofRun := func(ln Learned, r, l Leaf, w *Window) Learned {
-		if ln.Kind != KindVariable || !ln.From.Run || !provenswitch.On() {
+		if ln.Kind != KindVariable || !ln.From.Run || !provenswitch.ExactMatching() {
 			return ln
 		}
 		for i, ow := range append([]*Window{w}, w.oneRunSinceBegin()...) {
@@ -2311,7 +2311,7 @@ func classifyRead(dc *DriftCache, drift []string, live, rec Shape, at time.Time,
 	// as ofRun is not.
 	ofSentBefore := func(ln Learned, r, l Leaf, w *Window) Learned {
 		from := ln.From
-		if ln.Kind != KindVariable || from.sentBefore.IsZero() || w == nil || !from.sentBefore.Before(w.Rec.Began) || !provenswitch.On() {
+		if ln.Kind != KindVariable || from.sentBefore.IsZero() || w == nil || !from.sentBefore.Before(w.Rec.Began) || !provenswitch.ExactMatching() {
 			return ln
 		}
 		if own := leaf(r, l, w, skipBoth); own.Kind == KindClockRead {
@@ -4843,7 +4843,7 @@ const (
 // (Client) is no call: its test case binds there (BindAt).
 func (p Place) CallBinds() bool { return callBinds(p.Own, p.Run) }
 
-func callBinds(own, run bool) bool { return own || run && provenswitch.On() }
+func callBinds(own, run bool) bool { return own || run && provenswitch.ExactMatching() }
 
 // SentWhere says where in the run from's place was sent, as a reason names
 // it: in the test set's start-up (InStartUp), in an earlier test of the set

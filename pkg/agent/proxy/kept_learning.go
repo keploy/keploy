@@ -132,7 +132,7 @@ func learnsBeyond(base, caller *models.Mock) bool {
 // the recording exact serving handed out as base: under the proven switch,
 // with the set's learn step ended, caller learns beyond base.
 func (m *MockManager) learnedAfterEnd(base, caller *models.Mock) bool {
-	return provenswitch.On() && m.exact.learnEnded.Load() && learnsBeyond(base, caller)
+	return provenswitch.ExactMatching() && m.exact.learnEnded.Load() && learnsBeyond(base, caller)
 }
 
 // servedAs is the copy exact serving hands out of mk, a tree's value
@@ -147,7 +147,7 @@ func (m *MockManager) servedAs(mk *models.Mock) *models.Mock {
 // recording of the caller's name as exact serving hands it out
 // (servedAsNamed).
 func (m *MockManager) learnedAfterEndNamed(caller *models.Mock) bool {
-	if caller == nil || !provenswitch.On() || !m.exact.learnEnded.Load() {
+	if caller == nil || !provenswitch.ExactMatching() || !m.exact.learnEnded.Load() {
 		return false
 	}
 	return learnsBeyond(m.servedAsNamed(caller), caller)
@@ -161,7 +161,7 @@ func (m *MockManager) learnedAfterEndNamed(caller *models.Mock) bool {
 // The tier refuses that consume and the parser reads again, as a consume
 // outside every test does while a staging lands (consumeOutside).
 func (m *MockManager) learnedAfterEndPrepared(caller *models.Mock) (learned, ok bool) {
-	if !provenswitch.On() || !m.exact.learnEnded.Load() {
+	if !provenswitch.ExactMatching() || !m.exact.learnEnded.Load() {
 		return false, true
 	}
 	st := m.outsideNow()

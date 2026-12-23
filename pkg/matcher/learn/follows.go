@@ -319,7 +319,7 @@ func (f *follows) refute(x Raw, texts [2]string, keep bool, v *valueDrift, p Pla
 // echo of what F gave (echoRaw) reads a recorded text holding F's value
 // before the search reaches this rule, and no row reaches it.
 func (f *follows) notServed(x Raw, texts [2]string, v *valueDrift, p Place) bool {
-	if f == nil || x.served && !x.servedAfter || !provenswitch.On() {
+	if f == nil || x.served && !x.servedAfter || !provenswitch.ExactMatching() {
 		return false
 	}
 	for _, text := range texts {

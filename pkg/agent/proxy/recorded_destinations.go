@@ -123,7 +123,7 @@ func http1DestinationKey(m *models.Mock) string {
 // switch, each port reached (reachedPortKey). Used to seed resident mock sets
 // alongside DiskMocks.LoadDestinations. Returns nil when none match.
 func SelectRecordedDestinations(lists ...[]*models.Mock) []*models.Mock {
-	proven := provenswitch.On()
+	proven := provenswitch.ExactMatching()
 	firstByKey := map[string]*models.Mock{}
 	for _, list := range lists {
 		for _, m := range list {
@@ -358,7 +358,7 @@ func (p *Proxy) SeedRecordedDestinations(mocks []*models.Mock) {
 	// The ports, of the mocks the store keeps of each (reachedPortKey), and
 	// none without the proven switch, where a set's ports are what its
 	// stagings stage.
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		recorded.seed(mocks)
 	} else {
 		recorded.seed(nil)

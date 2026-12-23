@@ -106,7 +106,7 @@ const (
 // Outside record's full round nothing here runs, and served and miss are
 // both nil: the caller matches the call as it would have.
 func (h *HTTP) LearnMatch(ctx context.Context, call VariableCall, noise RequestNoise, mockDb integrations.MockMemDb, opts models.OutgoingOptions, round integrations.CallRound, written func(served *models.Mock) *models.Mock, hold func(leaf string) LearnHold) (served *models.Mock, miss *LearnMiss, err error) {
-	if !provenswitch.On() || !opts.Learn || integrations.LearnEnded(mockDb) {
+	if !provenswitch.ExactMatching() || !opts.Learn || integrations.LearnEnded(mockDb) {
 		return nil, nil, nil
 	}
 	in := call.req()

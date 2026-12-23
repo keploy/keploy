@@ -4030,7 +4030,7 @@ func (m *MockManager) teardownAfter(key, clock string) func(time.Time) bool {
 // no origin (models.Origin): there every recording bounds every other, as
 // before.
 func mockClock(mk *models.Mock) string {
-	if mk.Origin == nil || !provenswitch.On() {
+	if mk.Origin == nil || !provenswitch.ExactMatching() {
 		return ""
 	}
 	return mk.Origin.Clock
@@ -4508,7 +4508,7 @@ func (m *MockManager) exactConsumeAt(mk *models.Mock, evicts bool, g *roundGuard
 	return settleInForce(m, exactRefused, func(v *exactView) (exactVerdict, <-chan struct{}) {
 		openAtStop := mk != nil && mk.FaultOf() != nil && mk.FaultOf().OpenAtStop
 		if v != nil && mk != nil && (openAtStop || evicts || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
-			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.On() && m.exact.learnEnded.Load()) {
+			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.ExactMatching() && m.exact.learnEnded.Load()) {
 				// What a spend reads (consumeOutside), and the staged
 				// recording its take names (stagedRecording), before the
 				// round lock: it reads the staging under swapMu.

@@ -55,7 +55,7 @@ func (m *MockManager) isBackgroundMockName(name string) bool {
 		for _, list := range in.byKind {
 			for _, rec := range list {
 				if rec.Mock != nil && rec.Mock.Name == name {
-					return !rec.Startup || !provenswitch.On()
+					return !rec.Startup || !provenswitch.ExactMatching()
 				}
 			}
 		}

@@ -401,7 +401,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	if d.compact != nil {
 		var meta compactAddMeta
 		meta.listedKind = diskListsKind(m.Kind)
-		if provenswitch.On() {
+		if provenswitch.ExactMatching() {
 			meta.protocolPhase = m.IsProtocolPhase()
 			meta.clockID, meta.hasClock = d.internClockLocked(mockClock(m))
 		}
@@ -438,7 +438,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 		// The teardown bound reads which are protocol-phase (RangeTimes), under
 		// the proven switch only.
-		if provenswitch.On() {
+		if provenswitch.ExactMatching() {
 			if m.IsProtocolPhase() {
 				if d.phase == nil {
 					d.phase = make(map[string]bool)
@@ -489,7 +489,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	// keploy mock replay reads (recordedPorts.seed): its staging reads only
 	// what was recorded before the set's first test.
 	keys := []string{destinationKey(m)}
-	if provenswitch.On() {
+	if provenswitch.ExactMatching() {
 		keys = append(keys, reachedPortKey(m))
 	}
 	for _, k := range keys {
@@ -1484,7 +1484,7 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 // names, so a kind the disk does not list is never told whole with its
 // on-disk recordings missing.
 func diskListsKind(kind models.Kind) bool {
-	return provenswitch.On() || models.AnswerPlacedKind(kind)
+	return provenswitch.ExactMatching() || models.AnswerPlacedKind(kind)
 }
 
 // RangeKind calls visit, in recorded order (request time), with each on-disk
