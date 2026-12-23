@@ -286,7 +286,7 @@ func readResponseV2OrStopWithOpenTracker(
 
 	_, done, err := frame.end(*msg)
 	if openTrack != nil && !done && err == nil && len(*msg) > 0 {
-		openTrack.onInitialBuffer(*msg, initReadAt)
+		openTrack.onInitialBuffer(frame, *msg, initReadAt)
 	}
 	for !done && err == nil {
 		c, perr := stream.PeekOrStop(stop)
@@ -344,7 +344,7 @@ func readResponseV2OrStopWithOpenTracker(
 			noteWrite(writes, len(*msg), c.WrittenAt)
 		}
 		if openTrack != nil && !done && err == nil {
-			openTrack.onInMemoryProgress(*msg, from, c.ReadAt)
+			openTrack.onInMemoryProgress(frame, *msg, from, c.ReadAt)
 		}
 	}
 	return lastWr, err
@@ -358,17 +358,13 @@ func maybeStartRespSpill(ctx context.Context, msg *[]byte, rs *respSpillState, f
 }
 
 func maybeStartRespSpillWithOpenTracker(ctx context.Context, msg *[]byte, rs *respSpillState, frame *messageFrame, discardBody bool, openTrack *openCallTracker, readAt time.Time) (transitioned, done bool, err error) {
-	head, bodyStart, status, ok := messageHead(*msg, true)
-	if !ok {
+	_, bodyStart, status, ok, herr := frame.ensureHead(*msg)
+	if herr != nil || !ok {
+		// Defer header cap / parse errors to frame.end(*msg) in the caller
+		// immediately below so every error follows one consistent path.
 		return false, false, nil
 	}
-	contentLength, chunked, perr := parseHeaders(head, true)
-	if perr != nil {
-		// Defer header parse errors to frame.end(*msg) in the caller loop so
-		// the peeked chunk is still consumed from stream before returning err,
-		// matching readMessageV2OrStopWithHook on zero-loss malformed responses.
-		return false, false, nil
-	}
+	contentLength, chunked := frame.contentLength, frame.chunked
 	if framedHeadOnly(frame.reqMethod, status) || tunnelFollows(frame.reqMethod, status) {
 		return false, false, nil
 	}
@@ -431,17 +427,14 @@ func maybeStartRespSpillAfterAppend(
 	openTrack *openCallTracker,
 	readAt time.Time,
 ) (transitioned, done bool, err error) {
-	head, bodyStart, status, ok := messageHead(*msg, true)
-	if !ok {
-		return false, false, nil
-	}
-	contentLength, chunked, perr := parseHeaders(head, true)
-	if perr != nil {
-		// Defer header parse errors to frame.end(*msg) in the caller loop so
-		// the peeked chunk is still consumed from stream before returning err,
+	_, bodyStart, status, ok, herr := frame.ensureHead(*msg)
+	if herr != nil || !ok {
+		// Defer header cap / parse errors to frame.end(*msg) in the caller loop
+		// so the peeked chunk is still consumed from stream before returning err,
 		// matching readMessageV2OrStopWithHook on zero-loss malformed responses.
 		return false, false, nil
 	}
+	contentLength, chunked := frame.contentLength, frame.chunked
 	if framedHeadOnly(frame.reqMethod, status) || tunnelFollows(frame.reqMethod, status) {
 		return false, false, nil
 	}

@@ -22,12 +22,17 @@ import (
 // request line, which are then dropped from finalReq
 // (dropEmptyLinesBeforeRequest).
 func (h *HTTP) readRequestHead(ctx context.Context, finalReq *[]byte, clientConn, destConn net.Conn) (head []byte, bodyStart int, err error) {
-	head, bodyStart, _, ok := messageHead(*finalReq, false)
+	maxHdr := pUtil.MaxHTTPHeaderBytes()
+	scan := newRequestHeadScanner()
+	head, bodyStart, _, ok, serr := scan.advance(*finalReq, maxHdr)
+	if serr != nil {
+		return nil, 0, serr
+	}
 	if ok {
 		h.Logger.Debug("this request has complete headers in the first chunk itself.")
 	}
 
-	for ; !ok; head, bodyStart, _, ok = messageHead(*finalReq, false) {
+	for !ok {
 		h.Logger.Debug("couldn't get complete headers in first chunk so reading more chunks")
 		reqHeader, err := pUtil.ReadBytes(ctx, h.Logger, clientConn)
 		if err != nil {
@@ -52,6 +57,10 @@ func (h *HTTP) readRequestHead(ctx context.Context, finalReq *[]byte, clientConn
 		}
 
 		*finalReq = append(*finalReq, reqHeader...)
+		head, bodyStart, _, ok, serr = scan.advance(*finalReq, maxHdr)
+		if serr != nil {
+			return nil, 0, serr
+		}
 	}
 	return head, bodyStart - dropEmptyLinesBeforeRequest(finalReq), nil
 }
@@ -264,9 +273,16 @@ func (h *HTTP) handleChunkedResponses(ctx context.Context, finalResp *[]byte, cl
 		bodyStart int
 		status    int
 	)
+	maxHdr := pUtil.MaxHTTPHeaderBytes()
+	scan := newResponseHeadScanner()
 	for {
 		var ok bool
-		if head, bodyStart, status, ok = messageHead(resp, true); ok {
+		var serr error
+		head, bodyStart, status, ok, serr = scan.advance(resp, maxHdr)
+		if serr != nil {
+			return serr
+		}
+		if ok {
 			break // the final (non-1xx) response's header section is here
 		}
 		h.Logger.Debug("the response's header section is not complete yet; reading more")
