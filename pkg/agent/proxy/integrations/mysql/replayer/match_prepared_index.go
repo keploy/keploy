@@ -1,6 +1,7 @@
 package replayer
 
 import (
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,10 +48,11 @@ import (
 // key either: an EXECUTE the test owns is read in the per-test tier, ahead of
 // every staged one.
 var (
-	preparedIndex    = &integrations.MockIndex{Keys: preparedKeys, OwnedKeys: fileNone}
-	queryIndex       = &integrations.MockIndex{Keys: queryKeys, OwnedKeys: fileNone}
-	executeIndex     = &integrations.MockIndex{Keys: executeKeys, OwnedKeys: fileNone}
-	unnamedExecIndex = &integrations.MockIndex{Keys: unnamedExecKeys, OwnedKeys: fileNone}
+	preparedIndex     = &integrations.MockIndex{Keys: preparedKeys, OwnedKeys: fileNone}
+	queryIndex        = &integrations.MockIndex{Keys: queryKeys, OwnedKeys: fileNone}
+	executeIndex      = &integrations.MockIndex{Keys: executeKeys, OwnedKeys: fileNone}
+	executeParamIndex = &integrations.MockIndex{Keys: executeParamKeys, OwnedKeys: fileNone}
+	unnamedExecIndex  = &integrations.MockIndex{Keys: unnamedExecKeys, OwnedKeys: fileNone}
 )
 
 const (
@@ -75,6 +77,13 @@ const (
 	// query, definitively or for the FIFO fallback, only when the two
 	// identities are equal ignoring case (matchStmtExecutePacketQueryAware).
 	keyExecute = "E\x00"
+	// keyExecuteParam + foldKey(stmt) + NUL + execParamsHash: O(1) exact-param
+	// bucket for COM_STMT_EXECUTE cohorts sharing one SQL statement.
+	keyExecuteParam = "EP\x00"
+	// keyExecuteParamSkip + foldKey(stmt): sentinel filed whenever any mock of
+	// that statement carries noise, legacy parameters, query attributes, or an
+	// unhashable parameter type, causing lookup to fall back to executeIndex.
+	keyExecuteParamSkip = "ES\x00"
 	// keyExecuteUnnamed: a mock with a COM_STMT_EXECUTE request that recorded
 	// no query. Its statement is the one its PREPARE in the pool names, which
 	// no key of its own can say, so a live EXECUTE is matched by the full scan
@@ -179,6 +188,44 @@ func preparedKeys(m *models.Mock) []string {
 	return keys
 }
 
+const queryIndexKeyMaxRaw = 4096
+
+// queryIndexKey computes the queryIndex bucket key for a statement identity.
+// Short statements use the exact text directly; statements larger than 4 KiB
+// use a 24-byte FNV-1a bucket hash over length + head/mid/tail slices so
+// multi-MiB COM_QUERY payloads allocate 24 bytes instead of copying the full
+// SQL string into map keys. Every bucket candidate still runs full exact
+// matchQueryLive byte-for-byte comparison, preserving 1-byte soundness.
+func queryIndexKey(stmt string) string {
+	if len(stmt) <= queryIndexKeyMaxRaw {
+		return keyQuery + stmt
+	}
+	const (
+		offset64 = uint64(14695981039346656037)
+		prime64  = uint64(1099511628211)
+	)
+	h := offset64
+	mixByte := func(b byte) {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	n := uint64(len(stmt))
+	for shift := 0; shift < 64; shift += 8 {
+		mixByte(byte(n >> shift))
+	}
+	mixSlice := func(s string) {
+		for i := 0; i < len(s); i++ {
+			mixByte(s[i])
+		}
+	}
+	const sample = 64
+	mid := len(stmt) / 2
+	mixSlice(stmt[:sample])
+	mixSlice(stmt[mid-sample/2 : mid+sample/2])
+	mixSlice(stmt[len(stmt)-sample:])
+	return keyQuery + "\x01" + strconv.FormatUint(h, 16)
+}
+
 // queryKeys is queryIndex's Keys: each COM_QUERY's statement.
 func queryKeys(m *models.Mock) []string {
 	if m == nil || m.Kind != models.MySQL {
@@ -191,7 +238,7 @@ func queryKeys(m *models.Mock) []string {
 			continue
 		}
 		if qp, ok := r.Message.(*mysql.QueryPacket); ok && qp != nil {
-			keys = appendKey(keys, keyQuery+sqlStatementIdentity(qp.Query))
+			keys = appendKey(keys, queryIndexKey(sqlStatementIdentity(qp.Query)))
 		}
 	}
 	return keys
@@ -213,6 +260,180 @@ func executeKeys(m *models.Mock) []string {
 			if q := r.StoredQuery(); q != "" {
 				keys = appendKey(keys, keyExecute+foldKey(sqlStatementIdentity(q)))
 			}
+		}
+	}
+	return keys
+}
+
+// execParamsHash computes an order- and type-compatible 64-bit FNV-1a bucket
+// fingerprint over COM_STMT_EXECUTE parameter values. All numeric types map
+// through float32 bits so cross-type matches permitted by paramValueEqual
+// (e.g. int64 vs float64 or float32 vs float64 after YAML round-trip) always
+// land in the same bucket. Large strings/bytes (>256 B) sample head/mid/tail
+// 64-byte windows in O(1); every bucket candidate still runs full exact
+// matchStmtExecuteLive verification.
+func execParamsHash(params []mysql.Parameter) (uint64, bool) {
+	const (
+		offset64 = uint64(14695981039346656037)
+		prime64  = uint64(1099511628211)
+	)
+	h := offset64
+	mixByte := func(b byte) {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	mixU64 := func(v uint64) {
+		for shift := 0; shift < 64; shift += 8 {
+			mixByte(byte(v >> shift))
+		}
+	}
+	mixStringSample := func(s string) {
+		mixU64(uint64(len(s)))
+		if len(s) <= 256 {
+			for i := 0; i < len(s); i++ {
+				mixByte(s[i])
+			}
+			return
+		}
+		const sample = 64
+		mid := len(s) / 2
+		for i := 0; i < sample; i++ {
+			mixByte(s[i])
+		}
+		for i := mid - sample/2; i < mid+sample/2; i++ {
+			mixByte(s[i])
+		}
+		for i := len(s) - sample; i < len(s); i++ {
+			mixByte(s[i])
+		}
+	}
+	mixBytesSample := func(b []byte) {
+		mixU64(uint64(len(b)))
+		if len(b) <= 256 {
+			for _, c := range b {
+				mixByte(c)
+			}
+			return
+		}
+		const sample = 64
+		mid := len(b) / 2
+		for _, c := range b[:sample] {
+			mixByte(c)
+		}
+		for _, c := range b[mid-sample/2 : mid+sample/2] {
+			mixByte(c)
+		}
+		for _, c := range b[len(b)-sample:] {
+			mixByte(c)
+		}
+	}
+	mixNum := func(f float32) bool {
+		if math.IsNaN(float64(f)) {
+			return false
+		}
+		if f == 0 {
+			f = 0 // canonicalize -0.0 and +0.0
+		}
+		mixByte(4)
+		mixU64(uint64(math.Float32bits(f)))
+		return true
+	}
+
+	mixU64(uint64(len(params)))
+	for i := range params {
+		switch v := params[i].Value.(type) {
+		case nil:
+			mixByte(0)
+		case string:
+			mixByte(1)
+			mixStringSample(v)
+		case []byte:
+			mixByte(2)
+			mixBytesSample(v)
+		case bool:
+			mixByte(3)
+			if v {
+				mixByte(1)
+			} else {
+				mixByte(0)
+			}
+		case int:
+			if !mixNum(float32(v)) {
+				return 0, false
+			}
+		case int32:
+			if !mixNum(float32(v)) {
+				return 0, false
+			}
+		case int64:
+			if !mixNum(float32(v)) {
+				return 0, false
+			}
+		case uint32:
+			if !mixNum(float32(v)) {
+				return 0, false
+			}
+		case uint64:
+			if !mixNum(float32(v)) {
+				return 0, false
+			}
+		case float32:
+			if !mixNum(v) {
+				return 0, false
+			}
+		case float64:
+			if !mixNum(float32(v)) {
+				return 0, false
+			}
+		default:
+			return 0, false
+		}
+	}
+	return h, true
+}
+
+func executeParamKey(stmtFold string, params []mysql.Parameter) (string, bool) {
+	h, ok := execParamsHash(params)
+	if !ok {
+		return "", false
+	}
+	return keyExecuteParam + stmtFold + "\x00" + strconv.FormatUint(h, 16), true
+}
+
+// executeParamKeys is executeParamIndex's Keys: files each non-noisy,
+// non-legacy COM_STMT_EXECUTE with a stored query under its (statement,
+// parameter-hash) bucket, or under keyExecuteParamSkip+stmtFold when any
+// noise, legacy format, query attribute, or custom value requires scanning
+// executeIndex in full.
+func executeParamKeys(m *models.Mock) []string {
+	if m == nil || m.Kind != models.MySQL {
+		return nil
+	}
+	hasNoise := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0
+	var keys []string
+	for i := range m.Spec.MySQLRequests {
+		r := &m.Spec.MySQLRequests[i]
+		if r.Header == nil || r.Header.Type != comStmtExecute {
+			continue
+		}
+		ep, ok := r.Message.(*mysql.StmtExecutePacket)
+		if !ok || ep == nil {
+			continue
+		}
+		q := r.StoredQuery()
+		if q == "" {
+			continue
+		}
+		stmtFold := foldKey(sqlStatementIdentity(q))
+		if hasNoise || legacyRecorded(ep) || readsQueryAttributes(q) ||
+			(ep.NewParamsBindFlag == 1 && executeAttributesFrom(ep, -1) != len(ep.Parameters)) {
+			keys = appendKey(keys, keyExecuteParamSkip+stmtFold)
+			continue
+		}
+		if k, ok := executeParamKey(stmtFold, ep.Parameters); ok {
+			keys = appendKey(keys, k)
+		} else {
+			keys = appendKey(keys, keyExecuteParamSkip+stmtFold)
 		}
 	}
 	return keys

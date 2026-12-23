@@ -2546,6 +2546,14 @@ func (o *OwnCall) See(m *models.Mock) {
 	o.prev.at = m.Spec.ReqTimestampMock
 }
 
+// At is the previous call's request time recorded by o so far, zero when none.
+func (o *OwnCall) At() time.Time {
+	if o == nil {
+		return time.Time{}
+	}
+	return o.prev.At()
+}
+
 // Window is the window of the call that reached keploy at the real instant
 // arrival (OwnCall); nil where the call has none (CallWindowFrom's rules:
 // paired has no recorded time, no previous call is recorded, and the

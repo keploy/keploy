@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -572,7 +573,77 @@ func hasSQLCommentMarker(s string) bool {
 }
 
 func equalFoldCollapsedSpace(a, b string) bool {
-	return strings.EqualFold(strings.Join(strings.Fields(a), " "), strings.Join(strings.Fields(b), " "))
+	// Zero-allocation streaming equivalent of:
+	//   strings.EqualFold(strings.Join(strings.Fields(a), " "), strings.Join(strings.Fields(b), " "))
+	// Handles both ASCII and full UTF-8 (including Unicode whitespace and case
+	// folding) without allocating slices or strings.
+	nextRune := func(s string, p int) (rune, int) {
+		if c := s[p]; c < utf8.RuneSelf {
+			return rune(c), 1
+		}
+		return utf8.DecodeRuneInString(s[p:])
+	}
+	isSpace := func(r rune) bool {
+		if r < utf8.RuneSelf {
+			return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f'
+		}
+		return unicode.IsSpace(r)
+	}
+	skipSpaces := func(s string, p int) int {
+		for p < len(s) {
+			r, w := nextRune(s, p)
+			if !isSpace(r) {
+				break
+			}
+			p += w
+		}
+		return p
+	}
+	equalFoldRune := func(ra, rb rune) bool {
+		if ra == rb {
+			return true
+		}
+		if ra < utf8.RuneSelf && rb < utf8.RuneSelf {
+			if ra >= 'A' && ra <= 'Z' {
+				ra += 'a' - 'A'
+			}
+			if rb >= 'A' && rb <= 'Z' {
+				rb += 'a' - 'A'
+			}
+			return ra == rb
+		}
+		if rb < ra {
+			ra, rb = rb, ra
+		}
+		for f := unicode.SimpleFold(ra); f != ra; f = unicode.SimpleFold(f) {
+			if f == rb {
+				return true
+			}
+		}
+		return false
+	}
+
+	i := skipSpaces(a, 0)
+	j := skipSpaces(b, 0)
+	for i < len(a) && j < len(b) {
+		ra, wa := nextRune(a, i)
+		rb, wb := nextRune(b, j)
+		sa, sb := isSpace(ra), isSpace(rb)
+		if sa || sb {
+			if sa != sb {
+				return false
+			}
+			i = skipSpaces(a, i+wa)
+			j = skipSpaces(b, j+wb)
+			continue
+		}
+		if !equalFoldRune(ra, rb) {
+			return false
+		}
+		i += wa
+		j += wb
+	}
+	return skipSpaces(a, i) == len(a) && skipSpaces(b, j) == len(b)
 }
 
 // strictEngine is the engine allowsDrift and allowsLiterals compare with:
@@ -1142,30 +1213,53 @@ func mysqlRequestDoc(bundle *mysql.PacketBundle, statementParams int, query stri
 // (CALL) or function (SELECT f()), a view, a trigger, or EXECUTE of a
 // statement prepared from a variable.
 func readsQueryAttributes(query string) bool {
-	for i := 0; i < len(query); i++ {
-		if query[i] >= utf8.RuneSelf {
-			// A rune outside ASCII may lower-case to an ASCII letter (the
-			// Kelvin sign to 'k'): read it as strings.ToLower does.
-			return strings.Contains(strings.ToLower(query), attributeFunction)
-		}
-	}
-	// ASCII: strings.ToLower lower-cases A-Z only. Compared in place, so the
-	// matcher, which asks for every candidate, allocates nothing.
 	n := len(attributeFunction)
-	for i := 0; i+n <= len(query); i++ {
-		j := 0
-		for ; j < n; j++ {
-			c := query[i+j]
+	if len(query) < n {
+		return false
+	}
+	// Stream rune-by-rune with zero heap allocations even on multi-MiB UTF-8
+	// queries: matches strings.Contains(strings.ToLower(query), attributeFunction)
+	// exactly, including non-ASCII runes whose unicode.ToLower is ASCII.
+	for i := 0; i < len(query); {
+		var r rune
+		var w int
+		if query[i] < utf8.RuneSelf {
+			c := query[i]
 			if 'A' <= c && c <= 'Z' {
 				c += 'a' - 'A'
 			}
-			if c != attributeFunction[j] {
-				break
+			r, w = rune(c), 1
+		} else {
+			r, w = utf8.DecodeRuneInString(query[i:])
+			r = unicode.ToLower(r)
+		}
+		if r == rune(attributeFunction[0]) {
+			pos := i + w
+			j := 1
+			for j < n && pos < len(query) {
+				var nr rune
+				var nw int
+				if query[pos] < utf8.RuneSelf {
+					c := query[pos]
+					if 'A' <= c && c <= 'Z' {
+						c += 'a' - 'A'
+					}
+					nr, nw = rune(c), 1
+				} else {
+					nr, nw = utf8.DecodeRuneInString(query[pos:])
+					nr = unicode.ToLower(nr)
+				}
+				if nr != rune(attributeFunction[j]) {
+					break
+				}
+				pos += nw
+				j++
+			}
+			if j == n {
+				return true
 			}
 		}
-		if j == n {
-			return true
-		}
+		i += w
 	}
 	return false
 }

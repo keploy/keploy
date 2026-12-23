@@ -222,24 +222,64 @@ func tryMySQLLearn(
 	_, earlier, _, _, _ := tracker.Places()
 	dc := tracker.DriftsOf(ctx)
 
+	// Pre-index data-plane recordings from staged ∪ pool sorted by request time
+	// once so windowFor finds each candidate's previous call in O(log N) instead
+	// of scanning staged+pool linearly per candidate (O(N^2)).
+	var prevEvents []*models.Mock
+	prevEventsBuilt := false
+	buildPrevEvents := func() {
+		if prevEventsBuilt {
+			return
+		}
+		prevEventsBuilt = true
+		prevEvents = make([]*models.Mock, 0, len(staged)+len(pool))
+		for _, s := range staged {
+			if s != nil && !s.Spec.ReqTimestampMock.IsZero() && !s.IsProtocolPhase() {
+				prevEvents = append(prevEvents, s)
+			}
+		}
+		for _, s := range pool {
+			if s != nil && !s.Spec.ReqTimestampMock.IsZero() && !s.IsProtocolPhase() {
+				prevEvents = append(prevEvents, s)
+			}
+		}
+		sort.Slice(prevEvents, func(i, j int) bool {
+			return prevEvents[i].Spec.ReqTimestampMock.Before(prevEvents[j].Spec.ReqTimestampMock)
+		})
+	}
+
 	windowFor := func(cand *models.Mock, isOwn bool) *learn.Window {
+		buildPrevEvents()
+		to := cand.Spec.ReqTimestampMock
+		idx := 0
+		if !to.IsZero() {
+			idx = sort.Search(len(prevEvents), func(i int) bool {
+				return !prevEvents[i].Spec.ReqTimestampMock.Before(to)
+			})
+		}
 		if isOwn && !tracker.ClientTests() {
 			if oc := tracker.NewOwnCall(cand, nil, windows); oc != nil {
-				for _, s := range staged {
-					oc.See(s)
-				}
-				for _, s := range pool {
-					oc.See(s)
+				for j := idx - 1; j >= 0; j-- {
+					if j&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+						return nil
+					}
+					oc.See(prevEvents[j])
+					if !oc.At().IsZero() {
+						break
+					}
 				}
 				return oc.Window(arrived)
 			}
 		}
 		prev := learn.NewPreviousCall(cand)
-		for _, s := range staged {
-			prev.See(s)
-		}
-		for _, s := range pool {
-			prev.See(s)
+		for j := idx - 1; j >= 0; j-- {
+			if j&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			prev.See(prevEvents[j])
+			if !prev.At().IsZero() {
+				break
+			}
 		}
 		return tracker.CallWindowFrom(prev.At(), cand, arrived)
 	}
@@ -254,7 +294,10 @@ func tryMySQLLearn(
 		var names []string
 		count := 0
 		bestDrift := 0
-		for _, cand := range tier {
+		for idx, cand := range tier {
+			if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+				return matchedCand{}, 0, nil
+			}
 			candBundle := &cand.Spec.MySQLRequests[0].PacketBundle
 			candQuery := candBundle.StoredQuery()
 			if candQuery == "" && resolveQuery != nil {
