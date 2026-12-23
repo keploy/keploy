@@ -69,7 +69,7 @@ func DecodeQuery(_ context.Context, logger *zap.Logger, data []byte, clientCapab
 	if paramCount > uint64((len(data)-pos)/2) {
 		return nil, fmt.Errorf("malformed query packet: parameter_count %d is more than the packet can hold", paramCount)
 	}
-	packet.ParameterCount = int(paramCount)
+	packet.ParameterCount = int(paramCount) // #nosec G115 -- bounds-checked unconverted immediately above
 
 	if paramCount > 0 {
 		params, bitmap, flag, end, err := readAttributes(data, pos, packet.ParameterCount, true)
@@ -148,8 +148,9 @@ func readAttributes(data []byte, pos, count int, protocol bool) (params []mysql.
 		if nameLen > uint64(len(data)-pos) {
 			return nil, nil, 0, 0, io.ErrUnexpectedEOF
 		}
-		params[i].Name = string(data[pos : pos+int(nameLen)])
-		pos += int(nameLen)
+		nameLenInt := int(nameLen) // #nosec G115 -- bounds-checked unconverted immediately above
+		params[i].Name = string(data[pos : pos+nameLenInt])
+		pos += nameLenInt
 	}
 
 	// Read Parameter Values
@@ -182,12 +183,13 @@ func readAttributes(data []byte, pos, count int, protocol bool) (params []mysql.
 				return nil, nil, 0, 0, io.ErrUnexpectedEOF
 			}
 
-			if intUtil.IsASCII(string(data[pos : pos+int(length)])) {
-				param.Value = string(data[pos : pos+int(length)])
+			lengthInt := int(length) // #nosec G115 -- bounds-checked unconverted immediately above
+			if intUtil.IsASCII(string(data[pos : pos+lengthInt])) {
+				param.Value = string(data[pos : pos+lengthInt])
 			} else {
-				param.Value = intUtil.EncodeBase64(data[pos : pos+int(length)])
+				param.Value = intUtil.EncodeBase64(data[pos : pos+lengthInt])
 			}
-			pos += int(length)
+			pos += lengthInt
 		case mysql.FieldTypeLong:
 			if len(data[pos:]) < 4 {
 				return nil, nil, 0, 0, fmt.Errorf("malformed FieldTypeLong value")
