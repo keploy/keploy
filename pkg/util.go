@@ -4898,27 +4898,36 @@ func filterConfigMocksMappingMode(_ context.Context, logger *zap.Logger, m []*mo
 // path must set the variable before the binary starts; in-process
 // tests should drive the per-call bool instead, which is both
 // simpler and deterministic.
-var strictWindowEnvOverride = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")))
-	switch v {
+var strictWindowEnvOverride = parseStrictWindowEnvOverride(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW"))
+
+// parseStrictWindowEnvOverride reports whether a raw
+// KEPLOY_STRICT_MOCK_WINDOW value enables strict containment
+// process-wide. Case- and surrounding-whitespace-insensitive;
+// anything else (unset, empty, unrecognized) does not enable.
+func parseStrictWindowEnvOverride(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "1", "true", "yes", "on":
 		return true
 	}
 	return false
-}()
+}
 
 // strictWindowEnvExplicitOff reports whether the env var was set to a
 // disabling value. Used so KEPLOY_STRICT_MOCK_WINDOW=0 can force
 // strict off even when the per-call flag says true or the config
 // default has flipped.
-var strictWindowEnvExplicitOff = func() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW")))
-	switch v {
+var strictWindowEnvExplicitOff = parseStrictWindowExplicitOff(os.Getenv("KEPLOY_STRICT_MOCK_WINDOW"))
+
+// parseStrictWindowExplicitOff reports whether a raw
+// KEPLOY_STRICT_MOCK_WINDOW value explicitly disables strict
+// containment. Case- and surrounding-whitespace-insensitive.
+func parseStrictWindowExplicitOff(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "0", "false", "no", "off":
 		return true
 	}
 	return false
-}()
+}
 
 // IsStrictMockWindow reports whether strict mock-window containment is
 // effectively enabled — either via the per-call flag (from
