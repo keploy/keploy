@@ -346,6 +346,37 @@ func extractJaCoCoCLI(body []byte, cliPath, wantJarSHA256 string, jarBytes int64
 
 	var member *zip.File
 	for _, file := range zipReader.File {
+
+		if strings.HasSuffix(file.Name, "jacococli.jar") {
+			cliFile, err := file.Open()
+			if err != nil {
+				return err
+			}
+			defer func() {
+				if err := cliFile.Close(); err != nil {
+					utils.LogError(logger, err, "failed to close jacoco cli jar file")
+				}
+			}()
+
+			outFile, err := os.Create(cliPath)
+			if err != nil {
+				return err
+			}
+			defer func() {
+				if err := outFile.Close(); err != nil {
+					utils.LogError(logger, err, "failed to close the output file for jacoco cli jar")
+				}
+			}()
+
+			const maxCopyBytes = 100 << 20
+			n, err := io.CopyN(outFile, cliFile, maxCopyBytes)
+			if err != nil && err != io.ErrUnexpectedEOF {
+				return err
+			}
+			if n == maxCopyBytes {
+				return fmt.Errorf("jacococli.jar exceeds maximum allowed size of %d bytes", maxCopyBytes)
+
+
 		if !isExactJacocoCliEntry(file.Name) {
 			continue
 		}
