@@ -8,9 +8,11 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 )
 
-// A held small answer (Mock.ResponseIsHeld) is resident, so RawOf IDs the
-// recording like an inline answer's; a plain spilled mock keeps no ID.
-func TestRawOfIDsAHeldSpilledMock(t *testing.T) {
+// RawOf reads a held mock's Spec as it is: without its held answer. Its
+// text is therefore not all of its payload, so it keeps no ID — the ID is
+// only claimed where the full recording was read (inline, hydrated, or
+// through the set's lazy load).
+func TestRawOfDoesNotIDAnUnhydratedHeldMock(t *testing.T) {
 	at := time.Unix(1_700_000_000, 0).UTC()
 	newMock := func(held bool) *models.Mock {
 		m := &models.Mock{
@@ -35,8 +37,8 @@ func TestRawOfIDsAHeldSpilledMock(t *testing.T) {
 		t.Fatalf("plain spilled mock Raw id = %q, want empty", got.id)
 	}
 	held := newMock(true)
-	if got := RawOf(held, true); got.id != MockID(held) {
-		t.Fatalf("held mock Raw id = %q, want MockID %q", got.id, MockID(held))
+	if got := RawOf(held, true); got.id != "" {
+		t.Fatalf("unhydrated held mock Raw id = %q, want empty (its text lacks the held answer)", got.id)
 	}
 }
 
@@ -74,6 +76,9 @@ func TestReadRawOfAHeldMockUsesTheSetCache(t *testing.T) {
 	}
 	if !strings.Contains(raw.Text(), "held-answer-marker") {
 		t.Fatalf("held mock payload lacks its answer: %q", raw.Text())
+	}
+	if raw.id != MockID(m) {
+		t.Fatalf("held mock Raw id = %q, want MockID %q (lazy load reads the whole recording)", raw.id, MockID(m))
 	}
 	if raw.id != MockID(m) {
 		t.Fatalf("held mock Raw id = %q, want MockID %q", raw.id, MockID(m))

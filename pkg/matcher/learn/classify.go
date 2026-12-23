@@ -5086,7 +5086,7 @@ func rawOfNow(m *models.Mock, served bool) Raw {
 		return r
 	}
 	r.rRead, r.startUp = true, isStartUp(m)
-	if !m.HasSpilledResponse() || m.ResponseIsHeld() {
+	if !m.HasSpilledResponse() {
 		r.id = MockID(m)
 	}
 	// The payload's own text, not its JSON: a JSON string escapes what
