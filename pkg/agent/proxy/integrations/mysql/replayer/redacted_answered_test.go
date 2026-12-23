@@ -206,14 +206,16 @@ func TestMySQLRetryWithNoWindowOpenStaysRedacted(t *testing.T) {
 // every value, before its own recordings are staged). Served from the tests' windows and served exactly (where each answered
 // call sends its recording's unredacted literals).
 func TestMySQLAnsweredRedactingRecordingDoesNotRedactTheNextTestsMiss(t *testing.T) {
+	// The key's column, ref, marks no credential: a value bound to one that
+	// does is hidden whatever its recording redacted (sensitiveFor).
 	const secret = "sk9LIVEsecret77"
 	ph1, ph2 := "xq7Lm2Pw9Rt4Zk", "Vb3Nc8Qd1Ws6Jh"
 	// The first test's recording redacted the key, the next test's the org
 	// (it kept the key the call sent).
-	first := "SELECT v FROM kv WHERE api_key = '" + ph1 + "' AND org = 'acme'"
-	second := "SELECT v FROM kv WHERE api_key = '" + secret + "' AND org = '" + ph2 + "'"
-	liveFirst := "SELECT v FROM kv WHERE api_key = '" + secret + "' AND org = 'acme'"
-	live := "SELECT v FROM kv WHERE api_key = '" + secret + "' AND org = 'globex'"
+	first := "SELECT v FROM kv WHERE ref = '" + ph1 + "' AND org = 'acme'"
+	second := "SELECT v FROM kv WHERE ref = '" + secret + "' AND org = '" + ph2 + "'"
+	liveFirst := "SELECT v FROM kv WHERE ref = '" + secret + "' AND org = 'acme'"
+	live := "SELECT v FROM kv WHERE ref = '" + secret + "' AND org = 'globex'"
 	for _, tc := range []struct {
 		name  string
 		exact bool

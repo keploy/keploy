@@ -3,6 +3,7 @@ package replay
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -146,6 +147,40 @@ func TestPrintMismatchReport_KeepsDiffForInScopeMiss(t *testing.T) {
 	}
 }
 
+// A report that carries both whole requests is shown as a request diff, which
+// shows the values but not the noise paths a hint tells the reader to mark:
+// the paths are named under it, each once.
+func TestPrintMismatchReport_NamesTheFieldPathsBesideTheRequestDiff(t *testing.T) {
+	r := &models.MockMismatchReport{
+		Protocol:      "MySQL",
+		ActualSummary: "COM_STMT_EXECUTE SELECT name FROM users WHERE id = ? AND api_key = ?",
+		ClosestMock:   "mock-execute-users",
+		FieldDiffs: []models.MockFieldDiff{
+			{Path: "body.parameters.1.value", Kind: models.DiffKindValueChanged, Expected: "k1", Actual: "k2"},
+			{Path: "body.parameters.1.value", Kind: models.DiffKindValueChanged, Expected: "k1", Actual: "k2"},
+		},
+		ClosestMockReq: "COM_STMT_EXECUTE SELECT name FROM users WHERE id = ? AND api_key = ?\nparam 1: 41 (VAR_STRING)\nparam 2: k1 (VAR_STRING)",
+		ReceivedReq:    "COM_STMT_EXECUTE SELECT name FROM users WHERE id = ? AND api_key = ?\nparam 1: 41 (VAR_STRING)\nparam 2: k2 (VAR_STRING)",
+		NextSteps:      "mark the listed field as noise, written as listed",
+	}
+
+	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+
+	if strings.Count(out, "Fields that differ: body.parameters.1.value\n") != 1 {
+		t.Errorf("the field path the hint refers to is not named, once, under the request diff:\n%s", out)
+	}
+	if !strings.Contains(out, "k2") {
+		t.Errorf("the request diff lost the value that differs:\n%s", out)
+	}
+
+	// An HTTP or a MongoDB request diff shows its field paths itself.
+	r.Protocol = "HTTP"
+	out = printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	if strings.Contains(out, "Fields that differ") {
+		t.Errorf("an HTTP request diff repeats its field paths:\n%s", out)
+	}
+}
+
 // The likely-causes paragraph is identical for every out-of-scope miss and an
 // out-of-scope container produces one miss per outgoing call it makes. It is
 // printed ONCE for the test, after that test's calls — not once per call, which
@@ -284,5 +319,87 @@ func TestTheMismatchTableNamesADestinationBesideItsHostTag(t *testing.T) {
 	})
 	if !strings.Contains(out, "  →  orders.internal:80 [host tag #3fa2c1d0e9b8]") {
 		t.Errorf("the earlier set's call names its destination as\n%s", out)
+	}
+}
+
+// A MySQL command diff prints each line that differs whole, under what it is:
+// no word of a statement is lost to a wrap, and a statement is not called a
+// url.
+func TestPrintMismatchReport_ShowsAMySQLCommandDiffWhole(t *testing.T) {
+	const (
+		recorded = "SELECT id, name FROM products WHERE id = ?"
+		drifted  = "SELECT id, name FROM products WHERE id = ? AND stock >= 0 LIMIT 1"
+	)
+	long := "SELECT " + strings.Repeat("a_rather_long_column_name, ", 12) + "id FROM products WHERE id = ? AND stock >= 0"
+	for name, live := range map[string]string{"the PR's example": drifted, "a statement of many lines' width": long} {
+		t.Run(name, func(t *testing.T) {
+			r := &models.MockMismatchReport{
+				Protocol:       "MySQL",
+				ActualSummary:  "COM_STMT_EXECUTE " + live,
+				ClosestMock:    "mock-40",
+				ClosestMockReq: "COM_STMT_EXECUTE " + recorded + "\nparam 1: 1 (LONGLONG)",
+				ReceivedReq:    "COM_STMT_EXECUTE " + live + "\nparam 1: 1 (LONGLONG)",
+			}
+			out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+			for _, want := range []string{"statement  - " + recorded + "\n", "+ " + live + "\n"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output lost %q:\n%s", want, out)
+				}
+			}
+			for _, label := range []string{"url:", "method:", "param 1"} {
+				if strings.Contains(out, label) {
+					t.Errorf("output shows %q, which did not change or is no MySQL label:\n%s", label, out)
+				}
+			}
+		})
+	}
+}
+
+// Fields keep their order and fields of the same name are paired by their
+// order: none is lost, and param 2 comes before param 10.
+func TestPrintMismatchReport_KeepsEveryMySQLFieldInOrder(t *testing.T) {
+	fields := func(last string) string {
+		var b strings.Builder
+		for i := 1; i <= 10; i++ {
+			v := "v"
+			if i == 2 || i == 10 {
+				v = last
+			}
+			fmt.Fprintf(&b, "\nparam %d: %s (VAR_STRING)", i, v)
+		}
+		b.WriteString("\nattribute k: one (STRING)\nattribute k: " + last + " (STRING)")
+		return b.String()
+	}
+	r := &models.MockMismatchReport{
+		Protocol:       "MySQL",
+		ActualSummary:  "COM_STMT_EXECUTE SELECT 1",
+		ClosestMock:    "mock-1",
+		ClosestMockReq: "COM_STMT_EXECUTE SELECT 1" + fields("old"),
+		ReceivedReq:    "COM_STMT_EXECUTE SELECT 1" + fields("new"),
+	}
+	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	p2, p10, k2 := strings.Index(out, "param 2 "), strings.Index(out, "param 10 "), strings.Index(out, "attribute k (#2)")
+	if p2 < 0 || p10 < 0 || k2 < 0 || p2 > p10 || p10 > k2 {
+		t.Errorf("want param 2, then param 10, then the second attribute k:\n%s", out)
+	}
+	if strings.Contains(out, "attribute k (#1)") || strings.Contains(out, "param 1 ") {
+		t.Errorf("a field that did not change is shown:\n%s", out)
+	}
+}
+
+// A command diff that reads alike prints the report's field table, else its
+// Diff, instead of an empty box.
+func TestPrintMismatchReport_FallsBackWhenTheMySQLCommandsReadAlike(t *testing.T) {
+	r := &models.MockMismatchReport{
+		Protocol:       "MySQL",
+		ActualSummary:  "COM_QUERY SELECT 1",
+		ClosestMock:    "mock-1",
+		ClosestMockReq: "COM_QUERY SELECT 1\nattribute k: [masked] (STRING)",
+		ReceivedReq:    "COM_QUERY  SELECT 1\nattribute k: [masked] (STRING)",
+		FieldDiffs:     []models.MockFieldDiff{{Path: "body.attributes.k.value", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "3"}},
+	}
+	out := printedTo(func(w io.Writer) { printMismatchReport(w, r) })
+	if !strings.Contains(out, "FIELD") || !strings.Contains(out, "body.attributes.k") || strings.Contains(out, "Command diff") {
+		t.Errorf("want the field table in place of an empty command diff:\n%s", out)
 	}
 }
