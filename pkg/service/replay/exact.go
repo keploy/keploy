@@ -135,6 +135,10 @@ type exactPlan struct {
 	// ExactServing.Concurrent. Explicitly empty entries (`mocks: []`) are never
 	// listed here.
 	absentUnmapped map[string][]string
+	// mappingNotices holds per-test user-visible notices computed while
+	// preparing the exact plan (for example, when an unclaimed mock fits two
+	// or more overlapping recorded test windows including an empty-list test).
+	mappingNotices map[string]string
 	// background says background serving serves the set (s12Serves): its
 	// staging says so to the agent, and its end does not require its worker
 	// scope answered (unansweredWorker).

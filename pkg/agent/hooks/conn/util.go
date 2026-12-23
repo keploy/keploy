@@ -967,16 +967,24 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		isDuplicate, schemaKey = GRPCCaptureHook(http2Stream.GRPCReq, http2Stream.GRPCResp)
 	}
 
+	buffering := synchronous || mgr.BufferOnFirstRequest()
+	var captureID string
 	if synchronous {
 		// The name its mocks are mapped to and its test case's (below), as an
 		// HTTP request's is (Capture): the recording joins a mapping to its
 		// test case by it.
 		testName = fmt.Sprintf("test-%d", mgr.NextTestID())
+	} else if buffering && testName == "" {
+		captureID = mgr.NewCaptureID()
+	}
+	agentName := testName
+	if captureID != "" {
+		agentName = captureID
 	}
 	if isDuplicate {
 		win.Close()
-		if synchronous {
-			mgr.ResolveRange(reqTime, resTime, testName, false, mapping)
+		if buffering {
+			mgr.ResolveRange(reqTime, resTime, agentName, false, mapping)
 		}
 		return
 	}
@@ -984,6 +992,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	testCase := &models.TestCase{
 		Version:    models.GetVersion(),
 		Name:       testName,
+		CaptureID:  captureID,
 		Kind:       models.GRPC_EXPORT,
 		Created:    time.Now().Unix(),
 		SourcePod:  SourcePodFromContext(ctx),
@@ -998,7 +1007,7 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 	// The clock its window start is on (exact serving).
 	StampOrigin(ctx, testCase)
 
-	if synchronous {
+	if buffering {
 		// As Capture: the window is claimed only once the test case is in
 		// the recording's queue, as a claimed window pins the hold.
 		if win.LeftOut() {
@@ -1009,8 +1018,8 @@ func CaptureGRPC(ctx context.Context, logger *zap.Logger, t chan *models.TestCas
 		if !HandOn(ctx, t, testCase) {
 			return
 		}
-		if !mgr.ResolveKeptIfOpen(win, reqTime, resTime, testName, mapping) {
-			mgr.RevokeTestCase(testName)
+		if !mgr.ResolveKeptIfOpen(win, reqTime, resTime, agentName, mapping) {
+			mgr.RevokeTestCase(agentName)
 			logger.Debug("gRPC test case left out: its call's window was given up while its test case waited for the recording's queue",
 				zap.Time("in_flight_since", reqTime))
 			return

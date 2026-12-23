@@ -503,6 +503,20 @@ func TestCallWindowsSignalTheFirstRequestOnlyForARecordableSyncCall(t *testing.T
 			t.Fatal("a call without --sync signalled the first request")
 		}
 	})
+	t.Run("async_buffer_on_first_request", func(t *testing.T) {
+		m := syncMock.New(zap.NewNop())
+		m.SetBufferOnFirstRequest(true)
+		c := newCallWindows(m, false, nil)
+		defer c.stop()
+		c.started(req, time.Now(), true)
+		if m.GetFirstReqSeen() {
+			t.Fatal("a paused call signalled the first request")
+		}
+		c.started(later, time.Now(), false)
+		if !m.GetFirstReqSeen() {
+			t.Fatal("a non-sync call with BufferOnFirstRequest did not signal the first request")
+		}
+	})
 	t.Run("stopped", func(t *testing.T) {
 		m := syncMock.New(zap.NewNop())
 		c := newCallWindows(m, true, nil)

@@ -755,7 +755,7 @@ type Replayer struct {
 	// notices emitted during this run so they are logged once (even under
 	// retries) and repeated in COMPLETE TESTRUN SUMMARY. Guarded by
 	// completeTestReportMu.
-	mappingNoticeSeen map[[2]string]bool
+	mappingNoticeSeen map[[3]string]bool
 	mappingNotices    []string
 	// setRefusal is the MockPayloadRefusal that refused the current test set's
 	// latest attempt (failSetRefusedMock), cleared before each test set and
@@ -2929,6 +2929,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		addKinds(unfiltered)
 		addSkippedKinds(skipped.kinds)
 		var absentFallback map[string][]string
+		var planMappingNotices map[string]string
 		if fromWindows {
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
 		} else if r.exactServing() && isMappingEnabled {
@@ -2943,6 +2944,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			workerScope, _ = routeCoincidentReadOnlyWorkerMocks(r.logger, testSetID, expectedTestMockMappings, workerScope, filtered, unfiltered)
 			recordedWithS12 := (&models.Mapping{RecordedWith: recordedWith}).WasRecordedWith(models.RecordedWithS12Routing)
 			absentFallback, conc = r.scopeAbsentTestCasesWithRecordInfo(testSetID, testCases, expectedTestMockMappings, workerScope, mocksThatHaveMappings, passThroughMockNames, conc, skipped.windowed, recordedWithS12, filtered, unfiltered)
+			planMappingNotices = r.reclaimUnclaimedMocksForEmptyTests(testSetID, testCases, expectedTestMockMappings, workerScope, mocksThatHaveMappings, passThroughMockNames, conc, skipped.windowed, filtered, unfiltered)
 			if r.sharing() && conc == nil {
 				conc = synthesizeOverlapConcurrency(testCases, expectedTestMockMappings, filtered, unfiltered)
 			}
@@ -2973,6 +2975,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			} else {
 				r.exact = newExactPlanWithExcluded(expectedTestMockMappings, workerScope, passThroughMockNames, filtered, unfiltered)
 				r.exact.absentUnmapped = absentFallback
+				r.exact.mappingNotices = planMappingNotices
 				if len(absentFallback) > 0 {
 					r.exact.ownsTestMocks = true
 				}
@@ -5235,6 +5238,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 								zap.String("testCase", testCase.Name))
 						}
 					}
+					if r.exact != nil {
+						if notice := r.exact.mappingNotices[testCase.Name]; notice != "" {
+							if testCaseResult.MappingNotice == "" {
+								testCaseResult.MappingNotice = notice
+							} else {
+								testCaseResult.MappingNotice += "; " + notice
+							}
+							if r.recordMappingNotice(testSetID, testCase.Name, notice) {
+								r.logger.Info(notice,
+									zap.String("testSet", testSetID),
+									zap.String("testCase", testCase.Name))
+							}
+						}
+					}
 
 					// Existing FailureInfo.MockMismatch semantics preserved:
 					// only set when the test became OBSOLETE due to a real
@@ -6198,6 +6215,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						r.logger.Info(notice,
 							zap.String("testSet", testSetID),
 							zap.String("testCase", tc.Name))
+					}
+				}
+				if r.exact != nil {
+					if notice := r.exact.mappingNotices[tc.Name]; notice != "" {
+						if testCaseResult.MappingNotice == "" {
+							testCaseResult.MappingNotice = notice
+						} else {
+							testCaseResult.MappingNotice += "; " + notice
+						}
+						if r.recordMappingNotice(testSetID, tc.Name, notice) {
+							r.logger.Info(notice,
+								zap.String("testSet", testSetID),
+								zap.String("testCase", tc.Name))
+						}
 					}
 				}
 
@@ -9229,9 +9260,9 @@ func (r *Replayer) recordMappingNotice(testSetID, testCaseName, notice string) b
 	r.completeTestReportMu.Lock()
 	defer r.completeTestReportMu.Unlock()
 	if r.mappingNoticeSeen == nil {
-		r.mappingNoticeSeen = make(map[[2]string]bool)
+		r.mappingNoticeSeen = make(map[[3]string]bool)
 	}
-	key := [2]string{testSetID, testCaseName}
+	key := [3]string{testSetID, testCaseName, notice}
 	if r.mappingNoticeSeen[key] {
 		return false
 	}

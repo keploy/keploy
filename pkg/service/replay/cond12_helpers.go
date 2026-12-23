@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -864,4 +865,272 @@ func mergeConcurrency(a, b *setConcurrency) *setConcurrency {
 		out.entries[name] = ge
 	}
 	return out
+}
+
+// reclaimUnclaimedMocksForEmptyTests recovers backward compatibility for
+// recordings produced by earlier releases (e.g. non-sync --static-dedup where
+// Test #1's egress calls bypassed the syncMock buffer before first-request was
+// signaled, leaving Test #1 with an explicit empty `mocks: []` in mappings.yaml
+// while its recorded data-plane mock(s) sit unclaimed in mocks.yaml).
+//
+// Rules:
+//   - Only data-plane mocks claimed by NO entry anywhere in mappings.yaml
+//     (not in any live or orphaned test, not in startup/worker/curated/
+//     passthrough/concurrency) and not OutsideTestScopes/IsAsync/IsReadThrough/
+//     IsIdleAnswer are considered.
+//   - If an unclaimed mock's recorded placement time lies inside the recorded
+//     window of EXACTLY ONE live test and that test has an explicit empty list
+//     (`mocks: []`) in mappings.yaml, the mock is assigned directly to that
+//     test in expected so strict ownership and exact matching apply cleanly.
+//   - If TWO OR MORE live tests' recorded windows contain the unclaimed mock
+//     (overlapping windows), it is NOT auto-assigned to any test: strict
+//     default behavior is preserved (no silent wrong green) and a user-visible
+//     MappingNotice is returned for each fitting test (plus a WARN log).
+//   - Hand-edited mappings.yaml entries that moved a mock to another test or
+//     worker scope mark that mock as claimed, so an empty test stays strictly
+//     empty.
+func (r *Replayer) reclaimUnclaimedMocksForEmptyTests(
+	testSetID string,
+	testCases []*models.TestCase,
+	expected map[string][]models.MockEntry,
+	workerScope []models.MockEntry,
+	mocksThatHaveMappings map[string]bool,
+	passThroughMockNames map[string]bool,
+	conc *setConcurrency,
+	skipped []models.WindowedMock,
+	stored ...[]*models.Mock,
+) map[string]string {
+	if len(expected) == 0 || len(testCases) == 0 {
+		return nil
+	}
+
+	type liveWin struct {
+		id         string
+		start, end time.Time
+		empty      bool
+	}
+	var wins []liveWin
+	hasEmpty := false
+	for _, tc := range testCases {
+		if tc == nil || tc.Name == "" {
+			continue
+		}
+		w := models.RecordedWindow(tc)
+		if w.Start.IsZero() {
+			continue
+		}
+		end := w.End
+		if end.IsZero() || end.Before(w.Start) {
+			end = w.Start
+		}
+		entries, present := expected[tc.Name]
+		empty := present && len(entries) == 0 && (conc == nil || len(conc.ofTest[tc.Name]) == 0)
+		if empty {
+			hasEmpty = true
+		}
+		wins = append(wins, liveWin{
+			id:    tc.Name,
+			start: w.Start,
+			end:   end,
+			empty: empty,
+		})
+	}
+	if !hasEmpty {
+		return nil
+	}
+
+	// Build the set of all mocks claimed anywhere in mappings.yaml (including
+	// live tests, orphaned tests, startup/worker-rule/curated, passthrough,
+	// and concurrency groups).
+	claimed := make(map[string]bool, len(mocksThatHaveMappings)+len(workerScope)+len(passThroughMockNames))
+	for _, entries := range expected {
+		for _, e := range entries {
+			if e.Name != "" {
+				claimed[e.Name] = true
+			}
+		}
+	}
+	for n := range mocksThatHaveMappings {
+		claimed[n] = true
+	}
+	for _, w := range workerScope {
+		if w.Name != "" {
+			claimed[w.Name] = true
+		}
+	}
+	for n := range passThroughMockNames {
+		claimed[n] = true
+	}
+	if conc != nil {
+		for n := range conc.entries {
+			claimed[n] = true
+		}
+	}
+	// Preserve the explicit all-empty multi-test mapping contract
+	// (TestUnderTheSwitchAnAllEmptyMappingIsNotDerivedFromWindows): when a
+	// multi-test mappings.yaml claims zero mocks anywhere, every test's empty
+	// list is treated as authoritative rather than a partial static-dedup
+	// recording where Test #1 missed first-request buffering.
+	if len(expected) >= 2 && len(claimed) == 0 {
+		return nil
+	}
+
+	var unclaimed []models.WindowedMock
+	seen := map[string]bool{}
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" || seen[mk.Name] || claimed[mk.Name] {
+				continue
+			}
+			if mk.OutsideTestScopes() || mk.IsAsync() || mk.IsReadThrough() || models.IsIdleAnswer(mk) {
+				continue
+			}
+			place := models.PlaceOf(mk)
+			if place.IsZero() {
+				place = mk.Spec.ReqTimestampMock
+			}
+			if place.IsZero() {
+				continue
+			}
+			seen[mk.Name] = true
+			unclaimed = append(unclaimed, models.WindowedMock{
+				Name:  mk.Name,
+				Kind:  mk.Kind,
+				At:    mk.Spec.ReqTimestampMock,
+				Res:   mk.Spec.ResTimestampMock,
+				Place: place,
+			})
+		}
+	}
+	for _, w := range skipped {
+		if w.Name == "" || seen[w.Name] || claimed[w.Name] || !w.TestMock || w.Idle {
+			continue
+		}
+		place := w.Place
+		if place.IsZero() {
+			place = w.At
+		}
+		if place.IsZero() {
+			continue
+		}
+		w.Place = place
+		seen[w.Name] = true
+		unclaimed = append(unclaimed, w)
+	}
+	if len(unclaimed) == 0 {
+		return nil
+	}
+
+	sort.SliceStable(unclaimed, func(i, j int) bool {
+		if !unclaimed[i].Place.Equal(unclaimed[j].Place) {
+			return unclaimed[i].Place.Before(unclaimed[j].Place)
+		}
+		if c := models.CompareRecordedNumbers(unclaimed[i].Name, unclaimed[j].Name); c != 0 {
+			return c < 0
+		}
+		return unclaimed[i].Name < unclaimed[j].Name
+	})
+
+	reclaimedByTest := map[string][]string{}
+	type ambigRecord struct {
+		mocks map[string]bool
+		peers map[string]bool
+	}
+	ambigByTest := map[string]*ambigRecord{}
+
+	for _, wm := range unclaimed {
+		var fittingAll []string
+		var fittingEmpty []string
+		for _, w := range wins {
+			if !wm.Place.Before(w.start) && !wm.Place.After(w.end) {
+				fittingAll = append(fittingAll, w.id)
+				if w.empty {
+					fittingEmpty = append(fittingEmpty, w.id)
+				}
+			}
+		}
+		if len(fittingEmpty) == 0 {
+			continue
+		}
+		if len(fittingAll) == 1 && len(fittingEmpty) == 1 {
+			tid := fittingEmpty[0]
+			expected[tid] = append(expected[tid], models.MockEntry{
+				Name:             wm.Name,
+				Kind:             string(wm.Kind),
+				Timestamp:        wm.At.Unix(),
+				ReqTimestampMock: models.FormatMockTimestamp(wm.At),
+				ResTimestampMock: models.FormatMockTimestamp(wm.Res),
+			})
+			reclaimedByTest[tid] = append(reclaimedByTest[tid], wm.Name)
+			continue
+		}
+		// Two or more live tests' windows contain this unclaimed mock: keep
+		// strict default behavior (do not guess an owner) and emit a visible
+		// notice for every fitting test.
+		for _, tid := range fittingAll {
+			rec := ambigByTest[tid]
+			if rec == nil {
+				rec = &ambigRecord{mocks: map[string]bool{}, peers: map[string]bool{}}
+				ambigByTest[tid] = rec
+			}
+			rec.mocks[wm.Name] = true
+			for _, other := range fittingAll {
+				rec.peers[other] = true
+			}
+		}
+	}
+
+	if len(reclaimedByTest) > 0 && r != nil && r.logger != nil {
+		tests := make([]string, 0, len(reclaimedByTest))
+		totalMocks := 0
+		for tid, ms := range reclaimedByTest {
+			tests = append(tests, tid)
+			totalMocks += len(ms)
+		}
+		sort.Strings(tests)
+		r.logger.Info("reclaimed unclaimed recorded mock(s) whose recorded time lies solely inside an empty-list test window",
+			zap.String("testSetID", testSetID),
+			zap.Int("testCount", len(tests)),
+			zap.Int("mockCount", totalMocks),
+			zap.Strings("tests", tests[:min(len(tests), 20)]))
+	}
+
+	if len(ambigByTest) == 0 {
+		return nil
+	}
+
+	notices := make(map[string]string, len(ambigByTest))
+	affectedTests := make([]string, 0, len(ambigByTest))
+	allAmbigMocks := map[string]bool{}
+	for tid, rec := range ambigByTest {
+		affectedTests = append(affectedTests, tid)
+		mocks := make([]string, 0, len(rec.mocks))
+		for m := range rec.mocks {
+			mocks = append(mocks, m)
+			allAmbigMocks[m] = true
+		}
+		sort.Strings(mocks)
+		peers := make([]string, 0, len(rec.peers))
+		for p := range rec.peers {
+			peers = append(peers, p)
+		}
+		sort.Strings(peers)
+		notices[tid] = fmt.Sprintf(
+			"%s: unclaimed recorded mock(s) [%s] lie inside overlapping recorded windows (%s); kept default strict mapping without auto-assigning",
+			tid, strings.Join(mocks, ", "), strings.Join(peers, ", "),
+		)
+	}
+	sort.Strings(affectedTests)
+	if r != nil && r.logger != nil {
+		ambigMocks := make([]string, 0, len(allAmbigMocks))
+		for m := range allAmbigMocks {
+			ambigMocks = append(ambigMocks, m)
+		}
+		sort.Strings(ambigMocks)
+		r.logger.Warn("unclaimed recorded mock(s) fit multiple overlapping test windows including an empty-list test; kept default strict mapping without auto-assigning",
+			zap.String("testSetID", testSetID),
+			zap.Strings("mocks", ambigMocks[:min(len(ambigMocks), 20)]),
+			zap.Strings("overlappingTests", affectedTests[:min(len(affectedTests), 20)]))
+	}
+	return notices
 }
