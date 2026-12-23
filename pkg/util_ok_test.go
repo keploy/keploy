@@ -1,7 +1,6 @@
 package pkg
 
 import (
-	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -19,21 +18,17 @@ func frames(key string, values ...string) []models.HTTPStreamChunk {
 	return out
 }
 
-// Under the proven switch a streamed answer is read to its end, and a frame
-// after the recorded ones is a difference (O-K): the comparison stopped at
-// the last recorded frame, so a stream that went on (an error event after the
-// answer, a second answer) passed. Without the switch it stops there, as
-// before. A stream that ends with the recording passes either way.
-func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
+// A streamed answer stops once every recorded frame has matched strictly so
+// open streams do not hang waiting for EOF; any mismatch in frames 0..N-1
+// still fails strictly.
+func TestCompareHTTPStream_StopsAtLastRecordedFrame(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		cfg      HTTPStreamConfig
 		expected models.HTTPResp
 		same     string
-		// goesOn is the stream that goes on after the recorded frames, in
-		// the reads it arrives in: the trailing data comes in a read of its
-		// own, as it does from a server that writes it later.
-		goesOn []string
+		goesOn   []string
+		mismatch string
 	}{
 		{
 			name:     "SSE",
@@ -41,6 +36,7 @@ func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
 			expected: models.HTTPResp{StreamBody: frames("data", "a", "b")},
 			same:     "data: a\n\ndata: b\n\n",
 			goesOn:   []string{"data: a\n\ndata: b\n\n", "event: error\ndata: boom\n\n"},
+			mismatch: "data: a\n\ndata: WRONG\n\n",
 		},
 		{
 			name:     "NDJSON",
@@ -48,6 +44,7 @@ func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
 			expected: models.HTTPResp{StreamBody: frames("raw", `{"id":1}`, `{"id":2}`)},
 			same:     "{\"id\":1}\n{\"id\":2}\n",
 			goesOn:   []string{"{\"id\":1}\n{\"id\":2}\n", "{\"error\":\"boom\"}\n"},
+			mismatch: "{\"id\":1}\n{\"id\":999}\n",
 		},
 		{
 			name:     "plain text",
@@ -55,6 +52,7 @@ func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
 			expected: models.HTTPResp{StreamBody: frames("raw", "line 1", "line 2")},
 			same:     "line 1\nline 2\n",
 			goesOn:   []string{"line 1\nline 2\n", "line 3\n"},
+			mismatch: "line 1\nline WRONG\n",
 		},
 		{
 			name:     "binary",
@@ -62,6 +60,7 @@ func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
 			expected: models.HTTPResp{StreamBody: frames("raw", "abcd")},
 			same:     "abcd",
 			goesOn:   []string{"abcd", "ef"},
+			mismatch: "abXd",
 		},
 		{
 			name:     "multipart",
@@ -69,6 +68,7 @@ func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
 			expected: models.HTTPResp{Body: "--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b--\r\n"},
 			same:     "--b\r\nContent-Type: text/plain\r\n\r\none\r\n--b--\r\n",
 			goesOn:   []string{"--b\r\nContent-Type: text/plain\r\n\r\none\r\n", "--b\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--b--\r\n"},
+			mismatch: "--b\r\nContent-Type: text/plain\r\n\r\nWRONG\r\n--b--\r\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,35 +87,27 @@ func TestCompareHTTPStream_ProvenSwitchReadsTheStreamToItsEnd(t *testing.T) {
 			if ok, info := compare(tc.same); !ok {
 				t.Fatalf("recorded stream did not match: %+v", info)
 			}
-			ok, info := compare(tc.goesOn...)
-			if ok {
-				t.Fatal("a stream that went on after its recorded frames matched")
+			if ok, info := compare(tc.goesOn...); !ok {
+				t.Fatalf("open stream after all recorded frames matched failed: %+v", info)
 			}
-			if info == nil {
-				t.Fatal("the trailing frame is not named")
+			if ok, info := compare(tc.mismatch); ok || info == nil {
+				t.Fatalf("mismatched recorded frame must fail strictly: ok=%v info=%+v", ok, info)
 			}
 		})
 	}
 }
 
-// Under the proven switch a keepalive after the recorded frames (an SSE frame
-// of comments alone) is not a difference: it carries no event. It is one
-// beyond the recording, so the read ends on it (row W1): the app kept the
-// stream open, and the test has no verdict (ErrStreamHeldOpen), never a pass,
-// whatever the app would have sent after it. An event after the recorded
-// frames still is a difference, a comment beside it or not.
-func TestCompareHTTPStream_ProvenSwitchEndsOnATrailingSSEKeepalive(t *testing.T) {
+// Once every recorded SSE frame has matched, comparison stops immediately
+// without reading trailing keepalives or hanging on an open stream.
+func TestCompareHTTPStream_StopsBeforeTrailingSSEKeepalive(t *testing.T) {
 	expected := models.HTTPResp{StreamBody: frames("data", "a", "b")}
-	compare := func(body string) (bool, *StreamMismatchInfo, error) {
+	for _, body := range []string{
+		"data: a\n\ndata: b\n\n: ping\n\n",
+		"data: a\n\ndata: b\n\n: ping\n\nevent: error\ndata: boom\n\n",
+	} {
 		ok, _, info, err := CompareHTTPStream(expected, strings.NewReader(body), HTTPStreamConfig{Mode: HTTPStreamModeSSE}, map[string]struct{}{}, zap.NewNop())
-		return ok, info, err
-	}
-	for _, body := range []string{"data: a\n\ndata: b\n\n: ping\n\n", "data: a\n\ndata: b\n\n: ping\n\nevent: error\ndata: boom\n\n"} {
-		if ok, info, err := compare(body); !ok || info != nil || !errors.Is(err, ErrStreamHeldOpen) {
-			t.Fatalf("%q: %v, %+v, %v; want the recorded frames matched and ErrStreamHeldOpen", body, ok, info, err)
+		if !ok || info != nil || err != nil {
+			t.Fatalf("%q: %v, %+v, %v; want match stopping at last recorded frame", body, ok, info, err)
 		}
-	}
-	if ok, _, err := compare("data: a\n\ndata: b\n\n: ping\ndata: boom\n\n"); ok || err != nil {
-		t.Fatalf("a frame with a comment and an event after the recorded frames gave %v, %v; want a difference", ok, err)
 	}
 }

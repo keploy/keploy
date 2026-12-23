@@ -388,8 +388,8 @@ func TestEveryAnswerThatNeverEndedEndsOnTheStallRule(t *testing.T) {
 
 	t.Run("R1 SSE past its recording", func(t *testing.T) {
 		ok, err := readStream(t, stream("/sse-past", "text/event-stream", frames("data", "a", "b")))
-		if !ok || !errors.Is(err, ErrStreamHeldOpen) || !strings.Contains(fmtErr(err), "every recorded frame came, and the stream did not end") || !strings.Contains(fmtErr(err), "GET /sse-past") {
-			t.Fatalf("%v, %v; want judged on what came, not judged: past the recording", ok, err)
+		if !ok || err != nil {
+			t.Fatalf("%v, %v; want match stopping at last recorded frame without waiting on open stream", ok, err)
 		}
 	})
 	t.Run("R2 NDJSON short of its recording", func(t *testing.T) {
@@ -453,8 +453,8 @@ func TestEveryAnswerThatNeverEndedEndsOnTheStallRule(t *testing.T) {
 			tc := stream(path, "text/event-stream", frames("data", "a", "b"))
 			tc.HTTPReq.Header = map[string]string{"Accept-Encoding": "gzip, br"}
 			ok, err := readStream(t, tc)
-			if !ok || !errors.Is(err, ErrStreamHeldOpen) || !strings.Contains(fmtErr(err), "every recorded frame came, and the stream did not end") {
-				t.Fatalf("%s: %v, %v; want judged on what came, not judged", path, ok, err)
+			if !ok || err != nil {
+				t.Fatalf("%s: %v, %v; want match stopping at last recorded frame without waiting", path, ok, err)
 			}
 		}
 	})

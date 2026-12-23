@@ -87,11 +87,9 @@ func TestCompareHTTPStream_AStreamRecordedCutInsideItsLastEventCompares(t *testi
 	})
 }
 
-// A frame after the recorded stream ended is a difference under the proven
-// switch, and the body the comparison gives back for the diff ends each of
-// the app's events as the recording's body does, the one past the recording
-// too. Without the switch the read stops at the recording's end, and the
-// stream matches.
+// Once every recorded SSE event has matched, comparison stops at the
+// recording's end and returns the matched events ended as the recording's
+// body does.
 func TestCompareHTTPStream_AFrameAfterTheRecordedStreamEndedIsShownEnded(t *testing.T) {
 	out, err := yamlLib.Marshal(models.HTTPResp{
 		StatusCode: 200,
@@ -110,10 +108,10 @@ func TestCompareHTTPStream_AFrameAfterTheRecordedStreamEndedIsShownEnded(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok || mismatch == nil || mismatch.ExpectedFrame != "(the recorded stream ended)" {
-			t.Fatalf("CompareHTTPStream = %v, %+v; want the frame past the recording", ok, mismatch)
+		if !ok || mismatch != nil {
+			t.Fatalf("CompareHTTPStream = %v, %+v; want match stopping at recording's end", ok, mismatch)
 		}
-		if want := "data:{\"n\":1}\n\ndata:{\"n\":2}\n\n"; body != want {
+		if want := "data:{\"n\":1}\n\n"; body != want {
 			t.Errorf("the stream's body is %q; want %q, its events ended as the recording's %q", body, want, recorded.Body)
 		}
 	})

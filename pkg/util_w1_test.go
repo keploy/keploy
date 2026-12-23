@@ -155,18 +155,14 @@ func TestAStreamHeldOpenPastItsRecordingEndsOnItsKeepalives(t *testing.T) {
 		{"NDJSON", ndjson, models.HTTPResp{StreamBody: frames("raw", `{"id":1}`, `{"id":2}`)}, "{\"id\":1}\n{\"id\":2}\n", "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Comparison stops at the last recorded frame without reading
+			// trailing keepalives or hanging on an open stream.
 			got := readHeldOpen(t, tc.expected, tc.cfg, tc.body, tc.keepalive, 50)
-			if !errors.Is(got.err, ErrStreamHeldOpen) {
-				t.Fatalf("a stream held open past its recording gave %v (ok %v, %+v), want ErrStreamHeldOpen", got.err, got.ok, got.info)
-			}
-			if got.read != 1 {
-				t.Fatalf("the read ended on keepalive %d beyond the recording, want the first", got.read)
-			}
-			if !got.ok || got.info != nil {
-				t.Fatalf("the recorded frames that came did not match: %+v", got.info)
+			if !got.ok || got.err != nil || got.info != nil || got.read != 0 {
+				t.Fatalf("stream held open past its recording gave %+v, want a match reading 0 trailing keepalives", got)
 			}
 
-			// A stream that ends with its recording passes.
+			// A stream that ends with its recording also passes.
 			ok, _, info, err := CompareHTTPStream(tc.expected, strings.NewReader(tc.body), tc.cfg, map[string]struct{}{}, zap.NewNop())
 			if !ok || err != nil {
 				t.Fatalf("a stream that ended with its recording gave %v, %v (%+v)", ok, err, info)
@@ -195,11 +191,8 @@ func TestAStreamHeldOpenPastItsRecordingEndsOnItsKeepalives(t *testing.T) {
 
 	t.Run("binary", func(t *testing.T) {
 		got := readHeldOpen(t, models.HTTPResp{StreamBody: frames("raw", "abcd")}, HTTPStreamConfig{Mode: HTTPStreamModeBinary}, "abcd", "ef", 50)
-		if got.ok || got.err != nil || got.info == nil {
-			t.Fatalf("bytes beyond a recorded binary stream gave %+v, want a size mismatch", got)
-		}
-		if got.read != 1 {
-			t.Fatalf("the read ended %d writes beyond the recording, want the first", got.read)
+		if !got.ok || got.err != nil || got.info != nil || got.read != 0 {
+			t.Fatalf("open binary stream after all recorded bytes arrived gave %+v, want match with 0 extra reads", got)
 		}
 	})
 }

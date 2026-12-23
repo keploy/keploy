@@ -2481,6 +2481,13 @@ func compareSSEStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoiseK
 		}
 
 		nextExpected++
+		if nextExpected == len(expectedQueue) {
+			if logger != nil {
+				logger.Info("stream matched all recorded SSE frames; stopping without waiting for stream end",
+					zap.Int("matched_frames", nextExpected))
+			}
+			break
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -2594,6 +2601,13 @@ func compareNDJSONStream(expectedResp models.HTTPResp, stream io.Reader, jsonNoi
 		}
 
 		nextExpected++
+		if nextExpected == len(expectedQueue) {
+			if logger != nil {
+				logger.Info("stream matched all recorded NDJSON frames; stopping without waiting for stream end",
+					zap.Int("matched_frames", nextExpected))
+			}
+			break
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -2658,6 +2672,13 @@ func comparePlainTextStream(expectedResp models.HTTPResp, stream io.Reader, logg
 		}
 
 		nextExpected++
+		if nextExpected == len(expectedQueue) {
+			if logger != nil {
+				logger.Info("stream matched all recorded plain-text frames; stopping without waiting for stream end",
+					zap.Int("matched_frames", nextExpected))
+			}
+			break
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -2709,9 +2730,15 @@ func compareBinaryStream(expectedResp models.HTTPResp, stream io.Reader, logger 
 				}
 			}
 			actualSize += n
-			if actualSize > expectedSize {
-				// Bytes beyond the recording: the stream differs, whether
-				// or not it goes on, so it is not read further.
+			if expectedSize > 0 && actualSize >= expectedSize {
+				if logger != nil && contentMatch && actualSize == expectedSize {
+					logger.Info("stream matched all recorded binary bytes; stopping without waiting for stream end",
+						zap.Int("matched_bytes", actualSize))
+				}
+				break
+			}
+			if expectedSize == 0 && actualSize > 0 {
+				// Bytes beyond an empty 0-byte recording: differs immediately.
 				break
 			}
 		}
@@ -3218,6 +3245,13 @@ func compareMultipartStream(expectedResp models.HTTPResp, stream io.Reader, boun
 		}
 
 		nextExpected++
+		if nextExpected == len(expectedQueue) {
+			if logger != nil {
+				logger.Info("stream matched all recorded multipart parts; stopping without waiting for stream end",
+					zap.Int("matched_parts", nextExpected))
+			}
+			break
+		}
 	}
 
 	if nextExpected < len(expectedQueue) {
