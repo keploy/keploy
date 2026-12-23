@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -5574,9 +5575,85 @@ func GuessContentType(data []byte) models.BodyType {
 	return models.UnknownType
 }
 
+const (
+	jsonMaxNestingDepth  = 10000
+	maxPooledIsJSONBytes = 64 << 10
+)
+
+type pooledIsJSONDec struct {
+	buf bytes.Buffer
+	dec *jsontext.Decoder
+}
+
+var isJSONDecPool = sync.Pool{
+	New: func() any {
+		p := &pooledIsJSONDec{}
+		p.dec = jsontext.NewDecoder(
+			&p.buf,
+			jsontext.AllowInvalidUTF8(true),
+			jsontext.AllowDuplicateNames(true),
+		)
+		return p
+	},
+}
+
+// IsJSON reports whether body is a single valid JSON value matching
+// encoding/json.Unmarshal into any, using a single-pass O(depth) streaming
+// decoder so large bodies never materialize a Go interface{} tree. Feeding
+// *bytes.Buffer lets jsontext read body in place without doubling an internal
+// buffer on large single strings.
 func IsJSON(body []byte) bool {
-	var js interface{}
-	return json.Unmarshal(body, &js) == nil
+	if len(body) == 0 {
+		return false
+	}
+	var dec *jsontext.Decoder
+	if len(body) <= maxPooledIsJSONBytes {
+		p := isJSONDecPool.Get().(*pooledIsJSONDec)
+		p.buf = *bytes.NewBuffer(body)
+		p.dec.Reset(
+			&p.buf,
+			jsontext.AllowInvalidUTF8(true),
+			jsontext.AllowDuplicateNames(true),
+		)
+		dec = p.dec
+		defer func() {
+			p.buf = bytes.Buffer{}
+			p.dec.Reset(&p.buf)
+			isJSONDecPool.Put(p)
+		}()
+	} else {
+		dec = jsontext.NewDecoder(
+			bytes.NewBuffer(body),
+			jsontext.AllowInvalidUTF8(true),
+			jsontext.AllowDuplicateNames(true),
+		)
+	}
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return false
+	}
+	for {
+		switch tok.Kind() {
+		case '{', '[':
+			if dec.StackDepth() > jsonMaxNestingDepth {
+				return false
+			}
+		case '0':
+			if _, ferr := tok.Float(); ferr != nil {
+				return false
+			}
+		}
+		if dec.StackDepth() == 0 {
+			break
+		}
+		tok, err = dec.ReadToken()
+		if err != nil {
+			return false
+		}
+	}
+	// Reject trailing tokens or trailing syntax errors after the first value.
+	_, err = dec.ReadToken()
+	return errors.Is(err, io.EOF)
 }
 
 func IsXML(data []byte) bool {
@@ -5586,12 +5663,13 @@ func IsXML(data []byte) bool {
 
 // IsCSV checks if data can be parsed as CSV by looking for common characteristics
 func IsCSV(data []byte) bool {
-	// Very simple CSV check: look for commas in the first line
-	content := string(data)
-	if lines := strings.Split(content, "\n"); len(lines) > 0 {
-		return strings.Contains(lines[0], ",")
+	// Very simple CSV check: look for commas in the first line without copying
+	// or splitting the entire body.
+	firstLine := data
+	if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+		firstLine = data[:nl]
 	}
-	return false
+	return bytes.IndexByte(firstLine, ',') >= 0
 }
 
 // MaxDecompressedSize caps Decompress on paths with no downstream size limit

@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/agnivade/levenshtein"
 	"go.keploy.io/server/v3/pkg"
@@ -3585,15 +3587,45 @@ func FilterHTTPMocks(mocks []*models.Mock) []*models.Mock {
 
 // MatchBodyType Body type match check (content type matching)
 func (h *HTTP) MatchBodyType(mockBody string, reqBody []byte) bool {
-	if mockBody == "" && string(reqBody) == "" {
+	if mockBody == "" && len(reqBody) == 0 {
 		return true
 	}
-	mockBodyType := pkg.GuessContentType([]byte(mockBody))
+	var mockBytes []byte
+	if len(mockBody) > 0 {
+		mockBytes = unsafe.Slice(unsafe.StringData(mockBody), len(mockBody))
+	}
+	if bytes.Equal(mockBytes, reqBody) {
+		return true
+	}
+	mockBodyType := pkg.GuessContentType(mockBytes)
 	reqBodyType := pkg.GuessContentType(reqBody)
 	if ce := h.Logger.Check(zap.DebugLevel, "mock body type"); ce != nil {
 		ce.Write(zap.Any("mock body type", mockBodyType), zap.Any("req body type", reqBodyType))
 	}
 	return mockBodyType == reqBodyType
+}
+
+// matchMockBodyType compares mock's recorded body type with reqBody while
+// short-circuiting on byte-identical bodies (zero copy, zero parse), caching
+// mock's guessed BodyType in recordedBodyTypes, and guessing reqBody at most
+// once per SchemaMatch call.
+func (h *HTTP) matchMockBodyType(mock *models.Mock, reqBody []byte, reqBodyType *models.BodyType, reqBodyTypeRead *bool) bool {
+	mockBytes := recordedBody(mock.Spec.HTTPReq)
+	if len(mockBytes) == 0 && len(reqBody) == 0 {
+		return true
+	}
+	if bytes.Equal(mockBytes, reqBody) {
+		return true
+	}
+	mockBodyType := recordedBodyType(mock)
+	if !*reqBodyTypeRead {
+		*reqBodyType = pkg.GuessContentType(reqBody)
+		*reqBodyTypeRead = true
+	}
+	if ce := h.Logger.Check(zap.DebugLevel, "mock body type"); ce != nil {
+		ce.Write(zap.Any("mock body type", mockBodyType), zap.Any("req body type", *reqBodyType))
+	}
+	return mockBodyType == *reqBodyType
 }
 
 // recordedPaths memoises the path of each recorded request URL. SchemaMatch
@@ -4208,6 +4240,8 @@ func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req,
 	inputCTValues := input.header.Values("Content-Type")
 	var inputMediaTypes []string
 	inputMediaTypesRead := false
+	var reqBodyType models.BodyType
+	reqBodyTypeRead := false
 
 	absentNames := integrations.AbsentNamesFor(mockDb)
 	absentBucket := absentHeaderBucketFrom(ctx)
@@ -4247,7 +4281,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeaders(ctx context.Context, input *req,
 				continue
 			}
 		}
-		if !expectContinueRefusedOnly(ctx) && !h.MatchBodyType(mock.Spec.HTTPReq.EffectiveBody(), input.body) {
+		if !expectContinueRefusedOnly(ctx) && !h.matchMockBodyType(mock, input.body, &reqBodyType, &reqBodyTypeRead) {
 			continue
 		}
 		absentVerdict := integrations.AbsentVerdictFor(mockDb, mock)
@@ -4717,6 +4751,8 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 	inputCTValues := input.header.Values("Content-Type")
 	var inputMediaTypes []string
 	inputMediaTypesRead := false
+	var reqBodyType models.BodyType
+	reqBodyTypeRead := false
 
 	db := storeOf(ctx)
 	absentNames := integrations.AbsentNamesFor(db)
@@ -4786,7 +4822,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		}
 		// Body type check (skipped during headers-only pre-100-continue checks
 		// where input.body has not been read yet).
-		if !expectContinueRefusedOnly(ctx) && !h.MatchBodyType(mock.Spec.HTTPReq.EffectiveBody(), input.body) {
+		if !expectContinueRefusedOnly(ctx) && !h.matchMockBodyType(mock, input.body, &reqBodyType, &reqBodyTypeRead) {
 			if ce := h.Logger.Check(zap.DebugLevel, "The body of mock and request aren't of same type"); ce != nil {
 				ce.Write(zap.String("mock name", mock.Name))
 			}
