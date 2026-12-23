@@ -208,6 +208,25 @@ func (m *mockService) Record(ctx context.Context) error {
 	// The agent is up: from here a Ctrl+C no longer stops it; the teardown
 	// does, once the drain is done.
 
+	// 2. Docker compose inverts this function's normal order: handing over
+	//    mock.real and arming the capture (step 4) need a live agent, but under
+	//    compose the agent is a service inside the compose project keploy
+	//    generates, so it does not exist until the wrapped `docker compose up`
+	//    runs. startComposeApp brings the project up and waits for the agent
+	//    to answer; the app itself stays parked at the agent's healthcheck
+	//    until releaseComposeApp releases it, so nothing it does escapes
+	//    mock.real or the capture. Its exit is collected at step 6 instead of
+	//    being started there.
+	composeAppExit, err := m.startComposeApp(ctx, errGrp, "record", parent)
+	if err != nil {
+		if parent.Err() != nil {
+			return nil
+		}
+		stopReason = "failed to bring up the keploy-agent compose service"
+		utils.LogError(m.logger, err, stopReason)
+		return fmt.Errorf("%s: %w", stopReason, err)
+	}
+
 	// Record leaves what each test did against real infra for judging.
 	var recordTests []models.ScopeWindow
 	var recordReal *models.RealRun
@@ -306,8 +325,14 @@ func (m *mockService) Record(ctx context.Context) error {
 	// the agent is stopped: the agent holds a stop signal it gets meanwhile
 	// (a `pkill keploy`, or a stop of its container, reaches it too) until
 	// they have, or it ended the streams the drain still needed
-	// (models.DrainsAfterStopHeader).
-	captureCtx = models.WithDrainsAfterStop(captureCtx)
+	// (models.DrainsAfterStopHeader). Not under compose: the streams close
+	// only once `docker compose up` has exited, which waits on the agent, a
+	// service in the project; held for them, it would be killed only at
+	// compose's stop timeout.
+	agentHolds := composeAppExit == nil
+	if agentHolds {
+		captureCtx = models.WithDrainsAfterStop(captureCtx)
+	}
 	// This round's streams end by the agent's markers when it can
 	// (round_end.go): its token names them to the agent.
 	round := newRoundEnd(m.instrumentation)
@@ -426,9 +451,20 @@ func (m *mockService) Record(ctx context.Context) error {
 
 	// 4c. What the agent had already refused a place in its PID maps before
 	//     the test command runs: the run's own refusals are what it grows by
-	//     (PIDMapReader).
-	pidBase := m.pidMapBaseline(ctx)
+	//     (PIDMapReader). Read here, with the compose app still parked.
+	pidBase := m.pidMapBaseline(ctx, "record")
 	lossesBase := m.captureLossBaseline(ctx)
+
+	// 5a. Release the compose app now that mock.real is installed and the
+	//     capture is armed and draining. This is the post-arm half of step 2.
+	if err := m.releaseComposeApp(ctx); err != nil {
+		if parent.Err() != nil {
+			return nil
+		}
+		stopReason = "failed to release the app behind the keploy-agent healthcheck"
+		utils.LogError(m.logger, err, stopReason)
+		return fmt.Errorf("%s: %w", stopReason, err)
+	}
 
 	// 5. Optional record timer.
 	if m.config.Mock.RecordTimer > 0 {
@@ -444,8 +480,15 @@ func (m *mockService) Record(ctx context.Context) error {
 	}
 
 	// 6. Block until the wrapped runner exits. Its exit — clean or failing —
-	//    is the NORMAL end of a mock recording, not an app crash.
-	appErr := m.runStopNoted(parent, ctx)
+	//    is the NORMAL end of a mock recording, not an app crash. Under
+	//    compose it was already started at step 2, so wait on that same exit
+	//    rather than starting it a second time.
+	var appErr models.AppError
+	if composeAppExit != nil {
+		appErr = <-composeAppExit
+	} else {
+		appErr = m.runStopNoted(parent, ctx)
+	}
 
 	// 8. Drain the trailing mocks, THEN stop capturing.
 	//
@@ -464,7 +507,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// be a race. This returns as soon as the agent stops sending.
 	drainStart := time.Now()
 	drainFrom.Store(drainStart.UnixNano())
-	lost, unconfirmed := m.drainTrailingMocks(consumerDone, drainStart, true, func() (uint64, bool) {
+	lost, unconfirmed := m.drainTrailingMocks(consumerDone, drainStart, agentHolds, func() (uint64, bool) {
 		return uint64(heldSeen.Load() + heldDone.Load() + casesSeen.Load()), heldBusy.Load()
 	}, func() uint64 { return uint64(heldSeen.Load()) }, recordDrainWords, round)
 	// sayUnconfirmed is said once the recording is saved, and only then: a
@@ -486,7 +529,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// its HTTP server only while a recording's streams are open, and once
 	// they close it answers no more, which would read as a lost count and
 	// keep a recording that is short of an untracked process's calls.
-	pidCheck := m.pidMapRefusedDuring(persistCtx, pidBase)
+	pidCheck := m.pidMapRefusedDuring(persistCtx, pidBase, "record")
 	// So is what else it could not capture ().
 	lostAll, lostErr := m.captureLossesDuring(persistCtx, lossesBase)
 	// A record that is judged keeps what it captured whatever the agent
@@ -512,7 +555,7 @@ func (m *mockService) Record(ctx context.Context) error {
 		if capture != nil {
 			streams = append(streams, roundStream{kind: models.TestCaseStream, done: capture.done})
 		}
-		strict := startedAgent(m.instrumentation)
+		strict := agentHolds && startedAgent(m.instrumentation)
 		var refused error
 		lost, refused = m.endRound(round, func() bool { return strict }, streams, recordDrainWords)
 		if refused != nil {
@@ -668,7 +711,7 @@ func (m *mockService) Record(ctx context.Context) error {
 			// Not the user: the agent died under the test command, which is
 			// why it ended its stream early. Say why, as a run that did not
 			// finish does.
-			if cause := m.runFailure(ctx); cause != nil {
+			if cause := m.runFailure(ctx, appErr); cause != nil {
 				err = fmt.Errorf("%s: %w", stopReason, cause)
 			}
 		}
@@ -732,7 +775,7 @@ func (m *mockService) Record(ctx context.Context) error {
 	// stop and not its verdict -- and only the agent's container says so.
 	// Under compose the test command may also never have run, whatever
 	// compose reported: its container says so, and nothing was recorded.
-	if cause := m.runFailure(ctx); cause != nil {
+	if cause := m.runFailure(ctx, appErr); cause != nil {
 		if derr := m.mockDB.DiscardStagedSet(storeCtx, staging); derr != nil {
 			m.logger.Debug("failed to discard staging set after an incomplete recording", zap.String("staging", staging), zap.Error(derr))
 		}
@@ -742,8 +785,10 @@ func (m *mockService) Record(ctx context.Context) error {
 	}
 
 	// 9. Correlate per-test scope windows into mappings.yaml (best-effort).
+	// Under docker compose the agent stops with the project when the runner
+	// exits, so post-exit HTTP window/real reads cannot query it.
 	var windows []models.ScopeWindow
-	{
+	if !m.isDockerCompose() {
 		// What each test did is the record's judging input: a record that
 		// cannot read it keeps nothing and says so. The read waits on the
 		// run's own context, not a clock: the user's interrupt, or the agent
@@ -2084,7 +2129,13 @@ func armGivenUp() {
 
 // runFailure is why a run the user did not stop ended, or nil when nothing
 // failed. The agent's death fails the run's own errgroup (ctx).
-func (m *mockService) runFailure(ctx context.Context) error {
+func (m *mockService) runFailure(ctx context.Context, appErr models.AppError) error {
+	if cause := m.composeAgentFailure(); cause != nil {
+		return cause
+	}
+	if cause := m.composeEnd(appErr.ExitCode); cause != nil {
+		return cause
+	}
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}

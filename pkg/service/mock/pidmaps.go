@@ -61,9 +61,12 @@ type pidMapCheck struct {
 }
 
 // pidMapBaseline reads the agent's refusals before the test command runs.
-func (m *mockService) pidMapBaseline(ctx context.Context) pidMapBase {
+// Under compose the agent is reachable once startComposeApp has returned,
+// while the app is still parked behind its healthcheck; a compose recording
+// is not checked at all (pidMapRefusedDuring), so it is not read.
+func (m *mockService) pidMapBaseline(ctx context.Context, phase string) pidMapBase {
 	reader, ok := m.instrumentation.(PIDMapReader)
-	if !ok {
+	if !ok || (m.isDockerCompose() && phase != "replay") {
 		return pidMapBase{}
 	}
 	at, err := readPIDMapRefusals(ctx, m.logger, reader)
@@ -74,15 +77,36 @@ func (m *mockService) pidMapBaseline(ctx context.Context) pidMapBase {
 }
 
 // pidMapRefusedDuring is what the agent refused from base on, read once the
-// test command has exited.
-func (m *mockService) pidMapRefusedDuring(ctx context.Context, base pidMapBase) pidMapCheck {
+// test command has exited. Natively the agent is still up and is asked. Under
+// compose it has stopped with the project: a replay reads the account it left
+// on stopping, and a recording, for which it leaves none, cannot be checked.
+func (m *mockService) pidMapRefusedDuring(ctx context.Context, base pidMapBase, phase string) pidMapCheck {
 	if !base.known {
 		return pidMapCheck{unreadable: base.unreadable}
 	}
-	reader := m.instrumentation.(PIDMapReader) // base.known: it is one
-	now, err := readPIDMapRefusals(ctx, m.logger, reader)
-	if err != nil {
-		return pidMapCheck{unreadable: m.pidMapReadFailed("after the test command ran", err, true)}
+	var now models.PIDMapRefusals
+	if m.isDockerCompose() {
+		reader, ok := m.instrumentation.(ComposeOutcomeReader)
+		if !ok || phase != "replay" {
+			m.logger.Debug("under docker compose the agent stops with the project and leaves no account of a recording; capture completeness is not checked")
+			return pidMapCheck{}
+		}
+		outcome, err := reader.ComposeAgentOutcome()
+		switch {
+		case err != nil:
+			return pidMapCheck{unreadable: m.pidMapReadFailed("after the test command ran", err, true)}
+		case outcome.PIDMapRefusals == nil && outcome.PIDMapRefusalsError != "":
+			return pidMapCheck{unreadable: m.pidMapReadFailed("after the test command ran", errors.New("the agent could not read its count as it stopped: "+outcome.PIDMapRefusalsError), true)}
+		case outcome.PIDMapRefusals == nil:
+			return pidMapCheck{unreadable: m.pidMapReadFailed("after the test command ran", models.ErrPIDMapRefusalsUnsupported, true)}
+		}
+		now = *outcome.PIDMapRefusals
+	} else {
+		reader := m.instrumentation.(PIDMapReader) // base.known: it is one
+		var err error
+		if now, err = readPIDMapRefusals(ctx, m.logger, reader); err != nil {
+			return pidMapCheck{unreadable: m.pidMapReadFailed("after the test command ran", err, true)}
+		}
 	}
 	return pidMapCheck{refused: now.Since(base.at), known: true}
 }

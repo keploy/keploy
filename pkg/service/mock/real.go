@@ -2,6 +2,7 @@ package mock
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -16,8 +17,20 @@ type RealDepsAgent = realclient.Agent
 func (m *mockService) checkRealDeps() error { return realclient.Check(m.config.Mock.Real) }
 
 // pushRealDeps hands the agent the run's mock.real (realclient.Push).
+// Under docker compose, a real hand-over failure names compose and includes
+// the agent container's last redacted log lines so the failure is actionable.
 func (m *mockService) pushRealDeps(ctx context.Context) error {
-	return realclient.Push(ctx, m.logger, m.instrumentation, m.config.Mock.Real)
+	err := realclient.Push(ctx, m.logger, m.instrumentation, m.config.Mock.Real)
+	if err == nil || !m.isDockerCompose() {
+		return err
+	}
+	if cause := m.composeAgentFailure(); cause != nil {
+		err = fmt.Errorf("%w (%w)", err, cause)
+	}
+	if tail := m.composeAgentLogTail(ctx); tail != "" {
+		return fmt.Errorf("docker compose keploy-agent mock.real hand-over failed: %w (agent logs: %s)", err, tail)
+	}
+	return fmt.Errorf("docker compose keploy-agent mock.real hand-over failed: %w", err)
 }
 
 // realRun reads what the run saw of mock.real beyond its tests
