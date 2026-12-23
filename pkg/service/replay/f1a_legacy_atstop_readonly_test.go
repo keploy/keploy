@@ -31,8 +31,11 @@ func TestF1a_LegacyAtStopReadOnlyWorkerRelaxedWritesStillFailClosed(t *testing.T
 		Kind: models.PostgresV3,
 		Spec: models.MockSpec{
 			PostgresV3: &models.PostgresV3Spec{
-				Type:  models.PostgresV3TypeQuery,
-				Query: &models.PostgresV3QuerySpec{SQLNormalized: "SELECT val FROM config WHERE id = $1"},
+				Type: models.PostgresV3TypeQuery,
+				Query: &models.PostgresV3QuerySpec{
+					SQLNormalized: "SELECT val FROM config WHERE id = $1",
+					Response:      &models.PostgresV3Response{CommandComplete: "SELECT 1"},
+				},
 			},
 		},
 	}
