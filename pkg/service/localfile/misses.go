@@ -124,6 +124,27 @@ func WriteMisses(logger *zap.Logger, keployDir, set string, w Writer, misses []m
 		RemoveMisses(keployDir, set, w.File)
 		return ""
 	}
+	if w.File == MissesFile {
+		// Keep mock replay's misses file outside the user's project directory so
+		// replays never create new files or touch keploy/.gitignore inside the
+		// repository, while still giving the console an exact path to inspect.
+		var body []byte
+		body, err := yaml.Marshal(MissesReport{Set: set, By: w.Command, At: time.Now().UTC().Truncate(time.Second), Misses: calls})
+		var written string
+		if err == nil {
+			header := "# Written by `" + w.Command + "`: " + w.Holds + ", whole, beside the path tag keploy's log names it by. Stored outside the project directory.\n"
+			written, err = WriteExternal(logger, keployDir, set, w.File, append([]byte(header), body...))
+		}
+		// Clean up any legacy in-set file from an older release without creating dirs.
+		_ = setfile.RemoveInRecording(keployDir, filepath.Join(dir, w.File))
+		if err != nil {
+			_ = RemoveExternal(keployDir, set, w.File)
+			logger.Warn(w.Unwritten, zap.String("dir", dir), zap.Error(err),
+				zap.String("next_step", "check that your user cache directory is writable by the user running keploy"))
+			return ""
+		}
+		return written
+	}
 	next := "check that " + dir + " and keploy/.gitignore are writable by the user running keploy"
 	unignored, err := missesIgnored(logger, keployDir, dir, w.File)
 	if unignored {
@@ -151,6 +172,9 @@ func WriteMisses(logger *zap.Logger, keployDir, set string, w Writer, misses []m
 // a run before the one that is ending, which keploy did not judge, or which
 // missed none. The other command's file is left as it is.
 func RemoveMisses(keployDir, set, file string) {
+	if file == MissesFile {
+		_ = RemoveExternal(keployDir, set, file)
+	}
 	dir := filepath.Join(keployDir, set)
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		return

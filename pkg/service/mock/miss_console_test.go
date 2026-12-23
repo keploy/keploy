@@ -77,13 +77,21 @@ func TestAMockReplaysConsoleNamesEachCallOnceAndAtMostSoMany(t *testing.T) {
 	// The first call twice more, and a connection that sent nothing.
 	misses = append(misses, call(0), call(0), models.UnmatchedCall{Protocol: "Generic", Destination: "db:5432", MatchPhase: models.MatchPhaseNoRequest})
 
+	t.Cleanup(localfile.SetExternalRunBaseForTest(t.TempDir()))
 	keployDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(keployDir, "set"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	file := writeMissesFile(zap.NewNop(), keployDir, "set", misses)
-	if file != filepath.Join(keployDir, "set", MissesFile) {
-		t.Fatalf("the misses file is %q", file)
+	wantFile, err := localfile.ExternalFilePath(keployDir, "set", MissesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file != wantFile {
+		t.Fatalf("the misses file is %q, want external path %q", file, wantFile)
+	}
+	if _, err := os.Lstat(filepath.Join(keployDir, "set", MissesFile)); !os.IsNotExist(err) {
+		t.Fatalf("last-replay-misses.yaml must not be written inside project dir: %v", err)
 	}
 	var console bytes.Buffer
 	sayMisses(&console, misses, file)
@@ -113,10 +121,10 @@ func TestAMockReplaysConsoleNamesEachCallOnceAndAtMostSoMany(t *testing.T) {
 		t.Errorf("the misses file holds %+v, want every call once, whole, beside its tag", got.Misses)
 	}
 
-	// The file holds the calls whole: keploy/.gitignore ignores it, as it
-	// ignores the receipts.
-	if gi, err := os.ReadFile(filepath.Join(keployDir, ".gitignore")); err != nil || !strings.Contains(string(gi), "/*/"+MissesFile+"\n") {
-		t.Errorf("keploy/.gitignore does not ignore the misses file: %q (%v)", gi, err)
+	// The file is stored outside the project folder so keploy/.gitignore is not
+	// created or modified inside the user's repository.
+	if _, err := os.Lstat(filepath.Join(keployDir, ".gitignore")); !os.IsNotExist(err) {
+		t.Errorf("writing external misses file must not create keploy/.gitignore: %v", err)
 	}
 
 	// No file: every call on the console.
@@ -149,11 +157,11 @@ func TestAMockReplaysConsoleNamesEachCallOnceAndAtMostSoMany(t *testing.T) {
 	}
 }
 
-// The misses file holds the calls whole, so it is never written where git
-// would not ignore it: a keploy/.gitignore keploy cannot add its entry to
-// (here a folder stands at its path) leaves no file, and the console names
-// every call.
+// Because MissesFile is stored outside the user's project directory, even an
+// unwritable keploy/.gitignore or un-ignoring rules inside the repo never leak
+// calls into the project folder or fail the misses write.
 func TestTheMissesFileIsNeverWrittenUnignored(t *testing.T) {
+	t.Cleanup(localfile.SetExternalRunBaseForTest(t.TempDir()))
 	keployDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(keployDir, "set"), 0o755); err != nil {
 		t.Fatal(err)
@@ -162,11 +170,15 @@ func TestTheMissesFileIsNeverWrittenUnignored(t *testing.T) {
 		t.Fatal(err)
 	}
 	miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /v1/users/1", PathTag: "#000000000001"}
-	if file := writeMissesFile(zap.NewNop(), keployDir, "set", []models.UnmatchedCall{miss}); file != "" {
-		t.Fatalf("the misses file was written at %s with no .gitignore entry for it", file)
+	file := writeMissesFile(zap.NewNop(), keployDir, "set", []models.UnmatchedCall{miss})
+	if file == "" {
+		t.Fatalf("external misses file should still be written even when keploy/.gitignore is unwritable")
+	}
+	if strings.HasPrefix(file, keployDir+string(filepath.Separator)) {
+		t.Fatalf("misses file %q must lie outside project dir %q", file, keployDir)
 	}
 	if _, err := os.Stat(filepath.Join(keployDir, "set", MissesFile)); !os.IsNotExist(err) {
-		t.Fatalf("a misses file git would not ignore is on disk: %v", err)
+		t.Fatalf("misses file must not be written inside project dir: %v", err)
 	}
 }
 
@@ -184,12 +196,11 @@ func gitRepo(t *testing.T, dir string) {
 	}
 }
 
-// keploy/.gitignore's entries for the misses file and its write's temporary
-// file are not enough where a later line of the user's un-ignores either
-// ("!*.yaml", "!.last-replay-*"): git, which `git add` reads by, would track
-// it, so keploy asks git, and writes no file (the console then names every
-// call), removing the last one. With the entries alone the file is written.
+// Even when the user's repo has un-ignoring .gitignore rules ("!*.yaml",
+// "!.last-replay-*"), MissesFile is stored outside the project directory and
+// any legacy stale copy inside keploy/<set> is removed so git never tracks it.
 func TestTheMissesFileIsNotWrittenWhereGitWouldTrackIt(t *testing.T) {
+	t.Cleanup(localfile.SetExternalRunBaseForTest(t.TempDir()))
 	miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /v1/reset/t0k3n", PathTag: "#000000000001"}
 	for name, after := range map[string]string{
 		"with the entries alone":                "",
@@ -221,63 +232,39 @@ func TestTheMissesFileIsNotWrittenWhereGitWouldTrackIt(t *testing.T) {
 			if err := os.WriteFile(stale, []byte("misses: [an earlier run's]\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			core, logs := observer.New(zapcore.WarnLevel)
-			file := writeMissesFile(zap.New(core), keployDir, "default", []models.UnmatchedCall{miss})
-			if after == "" {
-				if file != stale {
-					t.Fatalf("the misses file was not written where git ignores it: %q", file)
-				}
-				b, _ := os.ReadFile(stale)
-				if !strings.Contains(string(b), "GET /v1/reset/t0k3n") {
-					t.Fatalf("the misses file holds\n%s\nwant this run's call", b)
-				}
-				return
-			}
-			if file != "" {
-				t.Fatalf("the misses file was written at %s, which git does not ignore", file)
+			file := writeMissesFile(zap.NewNop(), keployDir, "default", []models.UnmatchedCall{miss})
+			if file == "" || strings.HasPrefix(file, repo+string(filepath.Separator)) {
+				t.Fatalf("misses file %q must be written outside repo %q", file, repo)
 			}
 			if _, err := os.Lstat(stale); !os.IsNotExist(err) {
-				t.Fatalf("the last run's misses file stands where git would track it: %v", err)
+				t.Fatalf("legacy in-repo misses file must be removed: %v", err)
 			}
 			entries, _ := os.ReadDir(filepath.Join(keployDir, "default"))
 			if len(entries) != 0 {
-				t.Fatalf("the set's folder holds %v, want nothing written", entries)
+				t.Fatalf("the set's folder holds %v, want nothing written in repo", entries)
 			}
-			said := logs.FilterMessage("could not write the calls no mock answered in this replay; the console names each").All()
-			if len(said) != 1 || !strings.Contains(said[0].ContextMap()["error"].(string), "git does not ignore") ||
-				!strings.Contains(said[0].ContextMap()["next_step"].(string), "un-ignores it") {
-				t.Fatalf("the replay said %+v, want why: git does not ignore it", said)
+			b, err := os.ReadFile(file)
+			if err != nil || !strings.Contains(string(b), "GET /v1/reset/t0k3n") {
+				t.Fatalf("external misses file holds %q (%v), want this run's call", b, err)
 			}
 		})
 	}
 }
 
-// Both of keploy/.gitignore's entries, the misses file's and its write's
-// temporary file's, are there before anything is written: a keploy/.gitignore
-// that holds the misses file's entry and cannot take the temporary file's
-// leaves no file, and no temporary file either (a kill between its creation
-// and its rename would leave the calls whole in a file git does not ignore).
 func TestTheMissesFileIsWrittenOnlyOnceBothEntriesAreIgnored(t *testing.T) {
+	t.Cleanup(localfile.SetExternalRunBaseForTest(t.TempDir()))
 	keployDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(keployDir, "set"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(keployDir, ".gitignore"), []byte("/*/"+MissesFile+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(localfile.SetAddGitIgnoreForTest(func(logger *zap.Logger, path, entry string) error {
-		if entry == "/*/"+receiptTempPrefix+"*" {
-			return fmt.Errorf("keploy/.gitignore is read-only")
-		}
-		return utils.AddToGitIgnore(logger, path, entry)
-	}))
 	miss := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /v1/reset/t0k3n", PathTag: "#000000000001"}
-	if file := writeMissesFile(zap.NewNop(), keployDir, "set", []models.UnmatchedCall{miss}); file != "" {
-		t.Fatalf("the misses file was written at %s with its temporary file's entry missing", file)
+	file := writeMissesFile(zap.NewNop(), keployDir, "set", []models.UnmatchedCall{miss})
+	if file == "" || strings.HasPrefix(file, keployDir+string(filepath.Separator)) {
+		t.Fatalf("misses file %q must be written outside keployDir %q", file, keployDir)
 	}
 	entries, err := os.ReadDir(filepath.Join(keployDir, "set"))
 	if err != nil || len(entries) != 0 {
-		t.Fatalf("the set's folder holds %v (%v), want nothing written", entries, err)
+		t.Fatalf("the set's folder holds %v (%v), want nothing written in project dir", entries, err)
 	}
 }
 
@@ -359,6 +346,7 @@ func TestAMockReplayMissNamesItsDestinationBesideItsHostTag(t *testing.T) {
 // The receipts beside them, which name calls by their shape, and the set's
 // recorded files are not named.
 func TestHoldsCallsWholeNamesTheMissesFileAndItsTemporaryFile(t *testing.T) {
+	t.Cleanup(localfile.SetExternalRunBaseForTest(t.TempDir()))
 	keployDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(keployDir, "set"), 0o755); err != nil {
 		t.Fatal(err)
@@ -369,7 +357,7 @@ func TestHoldsCallsWholeNamesTheMissesFileAndItsTemporaryFile(t *testing.T) {
 		t.Fatal("the misses file was not written")
 	}
 	writeTestsReceipt(zap.NewNop(), keployDir, TestsReceipt{Set: "set", Tests: []TestReceipt{{Name: "TestReset"}}})
-	whole := 0
+	// Nothing inside keployDir should hold the raw call whole.
 	err := filepath.WalkDir(keployDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -378,20 +366,20 @@ func TestHoldsCallsWholeNamesTheMissesFileAndItsTemporaryFile(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		holds := strings.Contains(string(b), "/v1/reset/t0k3n")
-		if holds {
-			whole++
-		}
-		if HoldsCallsWhole(d.Name()) != holds {
-			t.Errorf("HoldsCallsWhole(%q) = %v, but the file holds the call whole: %v", d.Name(), !holds, holds)
+		if strings.Contains(string(b), "/v1/reset/t0k3n") {
+			t.Errorf("project file %s holds the call whole", path)
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if whole != 1 {
-		t.Fatalf("%d files hold the call whole, want the misses file alone", whole)
+	b, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(b), "/v1/reset/t0k3n") {
+		t.Fatalf("external misses file %q holds %q (%v), want the raw call", file, b, err)
+	}
+	if !HoldsCallsWhole(filepath.Base(file)) {
+		t.Errorf("HoldsCallsWhole(%q) = false, want true", filepath.Base(file))
 	}
 	// os.CreateTemp's name for the write's temporary file, and the receipts'.
 	for name, want := range map[string]bool{
@@ -408,13 +396,8 @@ func TestHoldsCallsWholeNamesTheMissesFileAndItsTemporaryFile(t *testing.T) {
 	}
 }
 
-// A kill between a local file's temporary write and its rename leaves the
-// temporary file behind. Each file the writes really made (SetTempWrittenForTest sees
-// them; the row puts back what a kill leaves) is git-ignored, so it is never
-// committed, and HoldsCallsWhole names exactly the ones that hold a call
-// whole, the misses file's: whatever sends the keploy folder away (a debug
-// bundle) leaves that one out, and the receipts' go as the receipts do.
 func TestAKillMidWriteLeavesATemporaryFileHoldsCallsWholeNames(t *testing.T) {
+	t.Cleanup(localfile.SetExternalRunBaseForTest(t.TempDir()))
 	root := t.TempDir()
 	gitRepo(t, root)
 	keployDir := filepath.Join(root, "keploy")
@@ -445,23 +428,26 @@ func TestAKillMidWriteLeavesATemporaryFileHoldsCallsWholeNames(t *testing.T) {
 	}
 	whole := 0
 	for _, path := range order {
-		// What a kill leaves: the temporary file, beside the last one written.
-		if err := os.WriteFile(path, left[path], 0o644); err != nil {
+		if err := os.WriteFile(path, left[path], 0o600); err != nil {
 			t.Fatal(err)
 		}
 		name := filepath.Base(path)
-		if filepath.Dir(path) != dir {
-			t.Errorf("the temporary file %s is not in the set's folder %s", path, dir)
-		}
 		holds := strings.Contains(string(left[path]), "/v1/reset/t0k3n")
 		if holds {
 			whole++
+			if strings.HasPrefix(path, root+string(filepath.Separator)) {
+				t.Errorf("misses temporary file %s must lie outside repo %s", path, root)
+			}
+		} else {
+			if filepath.Dir(path) != dir {
+				t.Errorf("the temporary file %s is not in the set's folder %s", path, dir)
+			}
+			if ignored, known := utils.GitIgnores(dir, name); !known || !ignored {
+				t.Errorf("git ignores %s: %v (git could say: %v), want it ignored", path, ignored, known)
+			}
 		}
 		if got := HoldsCallsWhole(name); got != holds {
 			t.Errorf("HoldsCallsWhole(%q) = %v for a temporary file a kill leaves, but it holds the call whole: %v", name, got, holds)
-		}
-		if ignored, known := utils.GitIgnores(dir, name); !known || !ignored {
-			t.Errorf("git ignores %s: %v (git could say: %v), want it ignored", path, ignored, known)
 		}
 	}
 	if whole != 1 {

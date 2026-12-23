@@ -22,6 +22,7 @@ import (
 // byte for byte. A call whose matcher gave no next step is told the
 // writer's; one whose matcher gave one keeps it.
 func TestEachCommandWritesItsOwnMissesFile(t *testing.T) {
+	t.Cleanup(SetExternalRunBaseForTest(t.TempDir()))
 	keployDir := t.TempDir()
 	dir := filepath.Join(keployDir, "set")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -43,14 +44,25 @@ func TestEachCommandWritesItsOwnMissesFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		file := WriteMisses(zap.NewNop(), keployDir, "set", w, misses)
-		if file != filepath.Join(dir, w.File) {
-			t.Fatalf("%s wrote the misses file at %q, want its own %s", w.Command, file, w.File)
+		wantPath := filepath.Join(dir, w.File)
+		if w.File == MissesFile {
+			var err error
+			wantPath, err = ExternalFilePath(keployDir, "set", w.File)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, w.File)); !os.IsNotExist(err) {
+				t.Fatalf("%s must not write inside project set dir: %v", w.Command, err)
+			}
+		}
+		if file != wantPath {
+			t.Fatalf("%s wrote the misses file at %q, want %q", w.Command, file, wantPath)
 		}
 		raw, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		head := "# Written by `" + w.Command + "`: " + w.Holds + ", whole, beside the path tag keploy's log names it by. Local and git-ignored.\n"
+		head := "# Written by `" + w.Command + "`: " + w.Holds + ", whole, beside the path tag keploy's log names it by."
 		if !strings.HasPrefix(string(raw), head) {
 			t.Errorf("%s's misses file begins\n%s", w.Command, strings.SplitN(string(raw), "\n", 2)[0])
 		}
@@ -75,7 +87,7 @@ func TestEachCommandWritesItsOwnMissesFile(t *testing.T) {
 		if file := WriteMisses(zap.NewNop(), keployDir, "set", w, nil); file != "" {
 			t.Fatalf("%s's run with no miss wrote %s", w.Command, file)
 		}
-		if _, err := os.Lstat(filepath.Join(dir, w.File)); !os.IsNotExist(err) {
+		if _, err := os.Lstat(wantPath); !os.IsNotExist(err) {
 			t.Errorf("%s's last run's misses file stands after a run with no miss: %v", w.Command, err)
 		}
 		if b, err := os.ReadFile(other); err != nil || !bytes.Equal(b, was) {
@@ -93,6 +105,7 @@ func TestEachCommandWritesItsOwnMissesFile(t *testing.T) {
 // out. A receipt's temporary file, which names calls by their shape, is not
 // named.
 func TestHoldsCallsWholeNamesEachMissesFileAndItsTemporaryFile(t *testing.T) {
+	t.Cleanup(SetExternalRunBaseForTest(t.TempDir()))
 	keployDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(keployDir, "set"), 0o755); err != nil {
 		t.Fatal(err)
@@ -172,7 +185,9 @@ func TestAMissesFileGitDoesNotIgnoreIsNotWritten(t *testing.T) {
 	if err != nil {
 		t.Fatalf("this test needs git, to read what git ignores: %v", err)
 	}
-	for _, file := range []string{MissesFile, TestMissesFile} {
+	// TestMissesFile lives inside keploy/<set> so gitignore enforcement applies.
+	// MissesFile (last-replay-misses.yaml) is written outside the project dir.
+	for _, file := range []string{TestMissesFile} {
 		repo := t.TempDir()
 		if out, err := exec.Command(git, "init", "-q", repo).CombinedOutput(); err != nil {
 			t.Fatalf("git init: %v: %s", err, out)
