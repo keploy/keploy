@@ -205,3 +205,36 @@ func TestRecordIncoming_AnH2CRequestEndingInTrailersKeepsItsBody(t *testing.T) {
 	_, inHeaders := tc.HTTPReq.Header["X-Checksum"]
 	require.False(t, inHeaders, "the request's trailer was kept as a header: %v", tc.HTTPReq.Header)
 }
+
+func TestRecordIncoming_FilteredH2CProbeDoesNotCountUnderPressure(t *testing.T) {
+	restore := memoryguard.SetRecordingPausedForTest(true)
+	t.Cleanup(restore)
+
+	loadOpts := func() models.IncomingOptions {
+		return models.IncomingOptions{
+			Filters: []models.Filter{{
+				Headers: map[string]string{"User-Agent": "kube-probe"},
+			}},
+		}
+	}
+
+	g1 := startGRPCIngressWith(t, nil, loadOpts)
+	handler := func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}
+	probeReq, err := http.NewRequest(http.MethodGet, "http://vault.local:8200/healthz", nil)
+	require.NoError(t, err)
+	probeReq.Header.Set("User-Agent", "kube-probe/1.28")
+	require.Equal(t, "ok", h2cThrough(t, g1, handler, probeReq))
+	g1.noneRecorded(t)
+	require.Equal(t, uint64(0), g1.m.NotRecordedUnderPressure().Total,
+		"filtered kube-probe h2c request while paused must not increment NotRecordedUnderPressure")
+
+	g2 := startGRPCIngressWith(t, nil, loadOpts)
+	bizReq, err := http.NewRequest(http.MethodGet, "http://vault.local:8200/v1/orders", nil)
+	require.NoError(t, err)
+	require.Equal(t, "ok", h2cThrough(t, g2, handler, bizReq))
+	g2.noneRecorded(t)
+	require.Equal(t, uint64(1), g2.m.NotRecordedUnderPressure().Total,
+		"non-filtered h2c request while paused must increment NotRecordedUnderPressure")
+}

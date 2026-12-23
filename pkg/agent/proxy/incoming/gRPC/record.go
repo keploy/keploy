@@ -132,12 +132,28 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 			// An HTTP request sent over cleartext HTTP/2 (h2c), not a gRPC
 			// call: recorded as the HTTP request it is, by the HTTP
 			// capture, with its filters, deduper and body handling, as an
-			// HTTP/1.x request is (incoming/http.go). A pause of the memory
-			// guard as its request was read costs it, as it costs an
-			// HTTP/1.x request read then (pausedAtRequest): its mocks went.
+			// HTTP/1.x request is (incoming/http.go). Check ingress filters
+			// before pressure counting so excluded probes never inflate
+			// memory-guard drop totals.
+			if Utils.IsIngressFiltered(logger, stream.HTTPReq, opts) {
+				if stream.HTTPReq.Body != nil {
+					_ = stream.HTTPReq.Body.Close()
+				}
+				if stream.HTTPResp != nil && stream.HTTPResp.Body != nil {
+					_ = stream.HTTPResp.Body.Close()
+				}
+				return
+			}
+			// A pause of the memory guard as its request was read costs it,
+			// as it costs an HTTP/1.x request read then (pausedAtRequest):
+			// its mocks went.
 			if Utils.SkipGRPCUnderPressure(ctx, stream.RequestPaused) {
-				_ = stream.HTTPReq.Body.Close()
-				_ = stream.HTTPResp.Body.Close()
+				if stream.HTTPReq.Body != nil {
+					_ = stream.HTTPReq.Body.Close()
+				}
+				if stream.HTTPResp != nil && stream.HTTPResp.Body != nil {
+					_ = stream.HTTPResp.Body.Close()
+				}
 				return
 			}
 			Utils.CaptureHook(syncMock.WithWindow(windowCtx, win), logger, t, stream.HTTPReq, stream.HTTPResp, stream.ReqTime, stream.RespTime, opts, synchronous, mapping, appPort)
@@ -611,7 +627,7 @@ func leaveOutAnswers(logger *zap.Logger, sm *pkg.DefaultStreamManager, calls *ca
 	for _, a := range answered {
 		switch {
 		case models.IsHTTPStreamResponse(a.HTTPResp):
-			if !Utils.IsFiltered(logger, a.HTTPReq, opts) {
+			if !Utils.IsIngressFiltered(logger, a.HTTPReq, opts) {
 				logger.Info("Not recording a streaming response as a test case: keploy does not support streaming test cases",
 					zap.String("method", a.HTTPReq.Method),
 					zap.String("path", utils.URLPathShape(a.HTTPReq.URL)),

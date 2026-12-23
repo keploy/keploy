@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
+	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
 
@@ -70,5 +72,143 @@ func TestNotRecordedUnderPressureNilSafe(t *testing.T) {
 	}
 	if got := IngressConn(WithIngressConn(ctx, "c -> a")); got != "c -> a" {
 		t.Fatalf("IngressConn = %q", got)
+	}
+}
+
+func TestSuppressedUnderPressureCounter(t *testing.T) {
+	t.Parallel()
+	var nilMgr *SyncMockManager
+	nilMgr.NoteSuppressedUnderPressure()
+	if got := nilMgr.SuppressedUnderPressure(); got != 0 {
+		t.Fatalf("nil manager SuppressedUnderPressure = %d, want 0", got)
+	}
+	m := New(zap.NewNop())
+	if got := m.SuppressedUnderPressure(); got != 0 {
+		t.Fatalf("initial SuppressedUnderPressure = %d, want 0", got)
+	}
+	m.NoteSuppressedUnderPressure()
+	m.NoteSuppressedUnderPressure()
+	if got := m.SuppressedUnderPressure(); got != 2 {
+		t.Fatalf("SuppressedUnderPressure = %d, want 2", got)
+	}
+	if got := m.NotRecordedUnderPressure().Total; got != 0 {
+		t.Fatalf("NotRecordedUnderPressure = %d, want 0 (independent counter)", got)
+	}
+}
+
+func TestNoteSuppressedUnderPressureForTC_AtomicSingleCount(t *testing.T) {
+	t.Parallel()
+	var nilMgr *SyncMockManager
+	if nilMgr.NoteSuppressedUnderPressureForTC("tc-1") {
+		t.Fatal("nil manager should return false")
+	}
+
+	m := New(zap.NewNop())
+	// Empty name always counts.
+	if !m.NoteSuppressedUnderPressureForTC("") {
+		t.Fatal("first empty name should increment")
+	}
+	if !m.NoteSuppressedUnderPressureForTC("") {
+		t.Fatal("second empty name should increment")
+	}
+	if got := m.SuppressedUnderPressure(); got != 2 {
+		t.Fatalf("SuppressedUnderPressure after 2 empty names = %d, want 2", got)
+	}
+
+	// Same name claimed concurrently across goroutines counts exactly once.
+	const workers = 16
+	start := make(chan struct{})
+	done := make(chan bool, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			done <- m.NoteSuppressedUnderPressureForTC("cap:race-tc")
+		}()
+	}
+	close(start)
+	won := 0
+	for i := 0; i < workers; i++ {
+		if <-done {
+			won++
+		}
+	}
+	if won != 1 {
+		t.Fatalf("concurrent winners = %d, want 1", won)
+	}
+	if got := m.SuppressedUnderPressure(); got != 3 {
+		t.Fatalf("SuppressedUnderPressure after concurrent race-tc = %d, want 3", got)
+	}
+
+	// A new output-channel epoch allows the same name to be counted again once.
+	m.SetOutputChannel(make(chan *models.Mock, 1))
+	if !m.NoteSuppressedUnderPressureForTC("cap:race-tc") {
+		t.Fatal("expected claim to succeed in new recording epoch")
+	}
+	if m.NoteSuppressedUnderPressureForTC("cap:race-tc") {
+		t.Fatal("expected duplicate claim in new epoch to be rejected")
+	}
+	if got := m.SuppressedUnderPressure(); got != 4 {
+		t.Fatalf("SuppressedUnderPressure after new epoch = %d, want 4", got)
+	}
+}
+
+func TestResolveKeptIfOpen_InvertedWindowPressureNoDoubleCount(t *testing.T) {
+	t.Parallel()
+	for _, order := range []string{"resolve_before_stream", "stream_before_resolve"} {
+		order := order
+		t.Run(order, func(t *testing.T) {
+			t.Parallel()
+			m := New(zap.NewNop())
+			w := m.OpenWindow(time.Now(), nil)
+			// Force window into givenUp with LostToMemoryPressure.
+			m.mu.Lock()
+			w.givenUp = true
+			w.cause = LostToMemoryPressure
+			m.mu.Unlock()
+
+			const tcName = "cap:inverted-pressure-tc"
+			// Inverted range: start > end triggers the inverted-window branch in resolveRangeWithOpts.
+			now := time.Now()
+			start := now.Add(time.Second)
+			end := now
+
+			if order == "resolve_before_stream" {
+				if kept := m.ResolveKeptIfOpen(w, start, end, tcName, true); kept {
+					t.Fatal("expected inverted given-up window to return false")
+				}
+				if m.NoteSuppressedUnderPressureForTC(tcName) {
+					t.Fatal("stream backstop must not double-count after inverted ResolveKeptIfOpen")
+				}
+			} else {
+				if !m.NoteSuppressedUnderPressureForTC(tcName) {
+					t.Fatal("expected stream backstop to claim first")
+				}
+				if kept := m.ResolveKeptIfOpen(w, start, end, tcName, true); kept {
+					t.Fatal("expected inverted given-up window to return false")
+				}
+			}
+			if got := m.SuppressedUnderPressure(); got != 1 {
+				t.Fatalf("%s: SuppressedUnderPressure = %d, want 1", order, got)
+			}
+		})
+	}
+}
+
+func TestNoteSuppressedUnderPressureForTC_BoundedMapGrowth(t *testing.T) {
+	t.Parallel()
+	m := New(zap.NewNop())
+	total := maxDroppedTCNames + 64
+	for i := 0; i < total; i++ {
+		name := "cap:bounded-" + time.Duration(i).String()
+		if !m.NoteSuppressedUnderPressureForTC(name) {
+			t.Fatalf("expected unique name %d to count", i)
+		}
+	}
+	m.mu.Lock()
+	mapLen := len(m.pressureCountedTCNames)
+	orderLen := len(m.pressureCountedTCOrder)
+	m.mu.Unlock()
+	if mapLen > maxDroppedTCNames || orderLen > maxDroppedTCNames {
+		t.Fatalf("pressureCountedTC map/order grew past bound: map=%d order=%d cap=%d", mapLen, orderLen, maxDroppedTCNames)
 	}
 }
