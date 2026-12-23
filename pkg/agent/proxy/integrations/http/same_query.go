@@ -21,6 +21,6 @@ func SameRecordedQuery(rec *models.Mock, learned map[string][]string, query url.
 		return false
 	}
 	_, recorded := recordedURL(rec.Spec.HTTPReq)
-	k := strictKnown{learned: learned}
+	k := strictKnown{learned: learned, mockNoise: rec.Noise}
 	return len(k.queryDiffs(recorded, query)) == 0
 }

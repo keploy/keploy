@@ -149,6 +149,27 @@ func (h *HTTP) variableMatch(ctx context.Context, scope VariableScope, call Vari
 		}
 		return VariableResult{Outcome: VariableNone, Rest: rest}, nil, nil
 	}
+	if hasURLRedaction() {
+		input := call.req()
+		urlRes := compileURLNoise(h.Logger, noise.URL)
+		var bestMocks []*models.Mock
+		var varMinSlots int
+		hits, bestMocks, varMinSlots = filterVariableHitsByRedactedURL(input, hits, urlRes)
+		if varMinSlots > 0 {
+			if len(rest) > 0 {
+				live := liveDestination(ctx, input)
+				n := h.newStrictNoiseFor(ctx, input, noise.Header, noise.Body, noise.URL).withValueOnly(noise.HeaderValueOnly).withAbsentBucket(noise.absentBucket()).withSources(mockDb)
+				if restFits, rErr := strictFits(ctx, input, live, filterHTTPPrimary(rest), n, h.verifying()); rErr == nil && len(restFits) > 0 {
+					if _, restMinSlots := preferFewerRedactedURLFits(input, restFits, n.url); restMinSlots < varMinSlots {
+						return VariableResult{Outcome: VariableNone, Rest: rest}, nil, nil
+					}
+				}
+			}
+			if ambiguousRedactedURLFits(input, bestMocks, urlRes, varMinSlots) {
+				return VariableResult{}, nil, errAmbiguousRedactedURL
+			}
+		}
+	}
 	hit, commitCursor, _ := h.pickHit(hits, nil, mockDb, false, nil)
 	served, problem, retry, err := h.serveVariablesBy(hit, mockDb, consume, written, func() redactedPlaces {
 		return heldPlaces(mockDb, hit.mock, pool, call.req().url.EscapedPath())
