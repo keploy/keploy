@@ -168,8 +168,12 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	if len(m.config.Mock.RunOnly) > 0 {
 		return errors.New("--run-only is not used: select the tests with your own test command; keploy skips only the tests verdicts.yaml quarantines")
 	}
-	if m.config.Mock.Strict {
+	if m.config.Mock.Strict && !wholeRunMode.Load() {
 		return errors.New("--strict is not used: keploy's verdict fails a run on every call the recording did not answer, charged to a test or not")
+	}
+	if m.config.Mock.Strict && wholeRunMode.Load() {
+		m.logger.Info("--strict is already enabled by default in whole-run mode; every missed call fails under --on-miss fail",
+			zap.String("mock-set", name))
 	}
 	if !wholeRunMode.Load() {
 		if err := m.refuseProvenDocker("replay"); err != nil {
@@ -1294,7 +1298,7 @@ func (m *mockService) pushProvenTable(ctx context.Context, name string, loaded, 
 		m.logger.Info("the reads that the tests this replay skips recorded answer whichever test makes them, a test that recorded the same read included, each at most once, and no test is required to make them", zap.Int("reads", len(moved)), zap.Int("skipped tests", len(skipped)), zap.String("mock-set", name))
 	}
 	table = heldOnly(table, loaded)
-	if !ownsTestMocks(table, loaded) {
+	if !ownsTestMocks(table, loaded) && !wholeRunMode.Load() {
 		m.logger.Warn("no test of this mock set owns a recorded call: it has no mappings.yaml, or its mapping lists no data-plane mock the agent holds, so every call a test makes to a dependency misses",
 			zap.String("mock-set", name),
 			zap.String("next_step", "record the set again with this keploy: keploy mock record writes mappings.yaml"))

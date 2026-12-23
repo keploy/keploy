@@ -19,12 +19,12 @@ func TestSetWholeRunMode_LiftsPerTestOnlyRefusalsAndRestores(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "runs the test command natively")
 
-	// With SetWholeRunMode(true), the per-test-only docker and --on-miss!=fail
-	// refusals are lifted so whole-run unit mode works while strict matching in
-	// the agent stays unconditionally on.
+	// With SetWholeRunMode(true), the per-test-only docker, --strict, and
+	// --on-miss!=fail refusals are lifted so whole-run unit mode works while
+	// strict matching in the agent stays unconditionally on.
 	restore := SetWholeRunMode(true)
 	t.Cleanup(restore)
-	require.True(t, wholeRunMode.Load())
+	require.True(t, IsWholeRunMode())
 
 	for _, policy := range []string{"passthrough", "record"} {
 		instr2 := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
@@ -35,6 +35,13 @@ func TestSetWholeRunMode_LiftsPerTestOnlyRefusalsAndRestores(t *testing.T) {
 		}
 	}
 
+	// --strict is accepted in whole-run mode (already strict by default).
+	strictInstr := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
+	strictErr := replayThrough(t, strictInstr, strictInstr, utils.Native, "", func(c *config.Config) { c.Mock.Strict = true })
+	if strictErr != nil {
+		require.NotContains(t, strictErr.Error(), "--strict is not used")
+	}
+
 	rec := &runnerInstr{composeInstr: newInstr(t, agentUpAfterRun, false, models.AppError{AppErrorType: models.ErrAppStopped})}
 	recErr := recordSet(t, rec, nil, func(c *config.Config) { c.CommandType = string(utils.DockerCompose) })
 	if recErr != nil {
@@ -42,5 +49,10 @@ func TestSetWholeRunMode_LiftsPerTestOnlyRefusalsAndRestores(t *testing.T) {
 	}
 
 	restore()
-	require.False(t, wholeRunMode.Load(), "restore must reset wholeRunMode")
+	require.False(t, IsWholeRunMode(), "restore must reset wholeRunMode")
+	// Per-test mode still refuses --strict.
+	strictPerTest := newInstr(t, agentUpFromSetup, false, models.AppError{AppErrorType: models.ErrAppStopped})
+	errPerTest := replayThrough(t, strictPerTest, strictPerTest, utils.Native, "", func(c *config.Config) { c.Mock.Strict = true })
+	require.Error(t, errPerTest)
+	require.Contains(t, errPerTest.Error(), "--strict is not used")
 }

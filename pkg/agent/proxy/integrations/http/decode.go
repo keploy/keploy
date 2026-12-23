@@ -1023,8 +1023,17 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					if phErr != nil {
 						h.Logger.Debug("on-miss passthrough failed; falling back to hard miss", zap.Error(phErr), zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 					} else if handled {
-						// Served live — continue the keep-alive loop for the next
-						// request on this connection. Not reported as a miss.
+						// Served live under --on-miss passthrough or record:
+						// still report the unrecorded call to the miss
+						// reporter so the CLI can explicitly name every missed
+						// call while keeping the live-served keep-alive
+						// exchange intact.
+						if report != nil {
+							report.NextSteps = fmt.Sprintf("served live from upstream under --on-miss %s", opts.OnMiss)
+						}
+						baseErr := fmt.Errorf("%w for %s", ErrMockNotMatched, models.WithPathTag(shapeSummary(request), missTag))
+						missErr := models.NewMockMismatchError(baseErr, report)
+						_ = models.ReportMockMismatch(ctx, missErr)
 						reqBuf, err = nextRequest(ctx, h.Logger, client, rest)
 						if err != nil {
 							h.Logger.Debug("client closed connection after on-miss passthrough", zap.Error(err))

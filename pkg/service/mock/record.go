@@ -84,6 +84,11 @@ func SetWholeRunMode(on bool) func() {
 	return func() { wholeRunMode.Store(prev) }
 }
 
+// IsWholeRunMode reports whether whole-run unit mode is currently active.
+func IsWholeRunMode() bool {
+	return wholeRunMode.Load()
+}
+
 // Record runs the wrapped test command and captures every outgoing dependency
 // call into the configured named mock set. It writes ONLY mocks (no incoming
 // test cases), overwrites the set in place so a re-record produces a clean

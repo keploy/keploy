@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -200,5 +201,66 @@ func TestAnOnMissCallTheDependencyNeverAnswersEndsWithTheContext(t *testing.T) {
 	}
 	if n := reported.Load(); n != 0 {
 		t.Fatalf("the call the context's end cut short was reported as %d miss(es)", n)
+	}
+}
+
+func TestServeOnMissReportsMismatchWhileServingLive(t *testing.T) {
+	for _, policy := range []models.MissPolicy{models.MissPassthrough, models.MissRecord} {
+		t.Run(string(policy), func(t *testing.T) {
+			dep := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("live-ok"))
+			}))
+			t.Cleanup(dep.Close)
+			ResetCaptured()
+			t.Cleanup(ResetCaptured)
+
+			app, proxy := tcpPair(t)
+			var reportedMu sync.Mutex
+			var reported []error
+			ctx, cancel := context.WithCancel(models.WithMockMismatchReporter(context.Background(), func(err error) {
+				reportedMu.Lock()
+				reported = append(reported, err)
+				reportedMu.Unlock()
+			}))
+			defer cancel()
+
+			h := &HTTP{Logger: zap.NewNop()}
+			dst := &models.ConditionalDstCfg{Addr: strings.TrimPrefix(dep.URL, "http://")}
+			done := make(chan error, 1)
+			go func() {
+				done <- h.decodeHTTP(ctx, []byte("GET /v1/drifted HTTP/1.1\r\nHost: api.example\r\n\r\n"), proxy, dst, &mockMemDb{}, models.OutgoingOptions{OnMiss: policy})
+			}()
+
+			resp, err := http.ReadResponse(bufio.NewReader(app), nil)
+			if err != nil {
+				t.Fatalf("read live response: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "live-ok" {
+				t.Fatalf("got %d %q, want 200 live-ok", resp.StatusCode, string(body))
+			}
+			_ = app.Close()
+			cancel()
+			<-done
+
+			reportedMu.Lock()
+			defer reportedMu.Unlock()
+			if len(reported) != 1 {
+				t.Fatalf("reported %d misses, want 1", len(reported))
+			}
+			var reporter interface{ MismatchReport() *models.MockMismatchReport }
+			if !errors.As(reported[0], &reporter) || reporter.MismatchReport() == nil {
+				t.Fatalf("reported error %T (%v) missing MismatchReport()", reported[0], reported[0])
+			}
+			rep := reporter.MismatchReport()
+			if !strings.Contains(rep.ActualSummary, "GET") || !strings.Contains(rep.ActualSummary, "/v1/drifted") {
+				t.Fatalf("ActualSummary = %q, want GET /v1/drifted", rep.ActualSummary)
+			}
+			if !strings.Contains(rep.NextSteps, string(policy)) {
+				t.Fatalf("NextSteps = %q, want mention of policy %q", rep.NextSteps, policy)
+			}
+		})
 	}
 }
