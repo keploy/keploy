@@ -45,7 +45,7 @@ func TestSpecMetadataStaysAbsentWhenUnset(t *testing.T) {
 	if md := specMetadata(models.TestCase{}); md != nil {
 		t.Fatalf("expected nil metadata for unset fields, got %v", md)
 	}
-	if schema := buildHTTPSchema(httpTestCase()); schema.Metadata != nil {
+	if schema := buildHTTPSchema(httpTestCase(), zap.NewNop()); schema.Metadata != nil {
 		t.Fatalf("unmarked http testcase must not grow a metadata map, got %v", schema.Metadata)
 	}
 	if spec := buildGrpcSpec(grpcTestCase()); spec.Metadata != nil {
@@ -222,33 +222,123 @@ func writeAndReadBack(t *testing.T, tc models.TestCase, format string) *models.T
 	return nil
 }
 
-// In proven mode no time-shaped HTTP response field is auto-noised for its look
-// when encoding/decoding YAML or JSON test cases.
-func TestTimeShapedNoiseIsNotAutoAdded(t *testing.T) {
+// Case 37n: time-shaped HTTP response fields are auto-noised as today when the
+// recording has no learned/existing entry for them (using exact header keys so
+// "Date" never substring-matches lookalikes), while preserving any existing
+// learned/user entry untouched across case and exact/substring spellings.
+func TestTimeShapedNoiseAutoAddedWhenUnlearned(t *testing.T) {
+	want := map[string][]string{
+		"header.=date":    {},
+		"body.created_at": {},
+		"body.updated_at": {},
+		"body.since":      {},
+		"body.seq":        {},
+	}
 	for _, format := range []string{"yaml", "json"} {
 		t.Run(format, func(t *testing.T) {
 			tc := timeShapedTestCase(time.Now())
 			back := writeAndReadBack(t, tc, format)
-			if len(back.Noise) != 0 {
-				t.Fatalf("the test case was written with noise %v; no field should be auto-noised for its look", back.Noise)
-			}
-			if _, ok := back.Assertions[models.NoiseAssertion]; ok {
-				t.Fatalf("the test case was written with a noise assertion: %v", back.Assertions)
+			if !reflect.DeepEqual(back.Noise, want) {
+				t.Fatalf("noise = %v, want %v", back.Noise, want)
 			}
 			if len(tc.Noise) != 0 {
-				t.Fatalf("encoding added %v to the caller's test case", tc.Noise)
+				t.Fatalf("encoding mutated caller's tc.Noise: %v", tc.Noise)
+			}
+		})
+		t.Run(format+", preserves learned regex entry across case and exact header spellings", func(t *testing.T) {
+			tc := timeShapedTestCase(time.Now())
+			tc.Noise = map[string][]string{
+				"body.Created_At": {`^2026-`},
+				"header.date":     {`^Wed`},
+			}
+			back := writeAndReadBack(t, tc, format)
+			if got := back.Noise["body.Created_At"]; len(got) != 1 || got[0] != `^2026-` {
+				t.Fatalf("learned body entry overwritten: got %v, want [^2026-]", got)
+			}
+			if _, dup := back.Noise["body.created_at"]; dup {
+				t.Fatalf("duplicate lowercased body.created_at added alongside body.Created_At: %v", back.Noise)
+			}
+			if got := back.Noise["header.date"]; len(got) != 1 || got[0] != `^Wed` {
+				t.Fatalf("learned header entry overwritten: got %v, want [^Wed]", got)
+			}
+			if _, dup := back.Noise["header.=date"]; dup {
+				t.Fatalf("header.=date added alongside existing header.date regex: %v", back.Noise)
+			}
+			if _, ok := back.Noise["body.updated_at"]; !ok {
+				t.Fatalf("unlearned time field body.updated_at missing from noise: %v", back.Noise)
+			}
+		})
+		t.Run(format+", omits top-level time key that would override nested regex or leak onto non-time nested key", func(t *testing.T) {
+			now := time.Now().UTC()
+			tc := models.TestCase{
+				Version: models.GetVersion(),
+				Kind:    models.HTTP,
+				Name:    "no-global-override",
+				HTTPReq: models.HTTPReq{Method: "GET", URL: "http://app/items"},
+				HTTPResp: models.HTTPResp{
+					StatusCode: 200,
+					Timestamp:  now,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body: fmt.Sprintf(`{"createdAt":%q,"value":%q,"order":{"createdAt":%q,"value":"ok"},"meta":{"date":%q,"date_status":"active"}}`,
+						now.Format(time.RFC3339), now.Format(time.RFC3339), now.Format(time.RFC3339), now.Format(time.RFC3339)),
+				},
+				Noise: map[string][]string{"body.order.createdAt": {`^2020-`}},
+			}
+			back := writeAndReadBack(t, tc, format)
+			if _, leaked := back.Noise["body.createdAt"]; leaked {
+				t.Fatalf("top-level body.createdAt would globally override body.order.createdAt regex: %v", back.Noise)
+			}
+			if _, leaked := back.Noise["body.value"]; leaked {
+				t.Fatalf("top-level body.value would globally silence non-time order.value: %v", back.Noise)
+			}
+			if _, leaked := back.Noise["body.meta.date"]; leaked {
+				t.Fatalf("dotted body.meta.date would substring-silence meta.date_status: %v", back.Noise)
+			}
+			if got := back.Noise["body.order.createdAt"]; len(got) != 1 || got[0] != `^2020-` {
+				t.Fatalf("existing nested regex lost: %v", back.Noise)
+			}
+		})
+		t.Run(format+", omits mixed-case sibling non-time collision and protected headers", func(t *testing.T) {
+			now := time.Now().UTC()
+			tc := models.TestCase{
+				Version: models.GetVersion(),
+				Kind:    models.HTTP,
+				Name:    "mixed-case-and-protected",
+				HTTPReq: models.HTTPReq{Method: "GET", URL: "http://app/items"},
+				HTTPResp: models.HTTPResp{
+					StatusCode: 200,
+					Timestamp:  now,
+					Header: map[string]string{
+						"Content-Type":   "application/json",
+						"Date":           now.Format(http.TimeFormat),
+						"ETag":           now.Format(time.RFC3339),
+						"X-Auth-Expires": now.Format(time.RFC3339),
+					},
+					Body: fmt.Sprintf(`{"createdAt":%q,"createdat":"not-a-time","meta":{"date":%q,"Date":"not-a-time"}}`,
+						now.Format(time.RFC3339), now.Format(time.RFC3339)),
+				},
+			}
+			back := writeAndReadBack(t, tc, format)
+			for _, forbidden := range []string{"body.createdAt", "body.meta.date", "header.=etag", "header.=x-auth-expires"} {
+				if _, exists := back.Noise[forbidden]; exists {
+					t.Fatalf("forbidden write-time noise key %q persisted: %v", forbidden, back.Noise)
+				}
+			}
+			if _, ok := back.Noise["header.=date"]; !ok {
+				t.Fatalf("standard Date header missing from noise: %v", back.Noise)
 			}
 		})
 	}
 }
 
-// In proven mode no time-shaped gRPC response field is auto-noised for its look;
-// user-supplied noise entries stay untouched.
-func TestGrpcTimeShapedNoiseIsNotAutoAdded(t *testing.T) {
+// Case 37n: time-shaped gRPC response fields are auto-noised when unlearned
+// (with exact header keys), while user/learned noise entries (body.4,
+// body.decoded_data.*, header.=*) are preserved verbatim.
+func TestGrpcTimeShapedNoiseAutoAddedWhenUnlearned(t *testing.T) {
 	now := time.Now()
 	mk := func() models.TestCase {
 		tc := grpcTestCase()
-		tc.Noise = map[string][]string{"body.4": {"^x"}, "body.9": {"^v"}}
+		tc.Noise = map[string][]string{"body.decoded_data.4": {"^x"}, "body.9": {"^v"}}
 		tc.GrpcResp = models.GrpcResp{
 			Headers:  models.GrpcHeaders{PseudoHeaders: map[string]string{":status": "200"}, OrdinaryHeaders: map[string]string{"content-type": "application/grpc"}},
 			Trailers: models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0", "x-served-at": now.UTC().Format(time.RFC3339)}},
@@ -260,21 +350,22 @@ func TestGrpcTimeShapedNoiseIsNotAutoAdded(t *testing.T) {
 		t.Run(format, func(t *testing.T) {
 			tc := mk()
 			back := writeAndReadBack(t, tc, format)
-			if len(back.Noise) != 2 || len(back.Noise["body.4"]) != 1 || back.Noise["body.4"][0] != "^x" || len(back.Noise["body.9"]) != 1 || back.Noise["body.9"][0] != "^v" {
-				t.Fatalf("gRPC noise was modified: got %v, want only user entries body.4 and body.9", back.Noise)
+			if len(back.Noise["body.decoded_data.4"]) != 1 || back.Noise["body.decoded_data.4"][0] != "^x" || len(back.Noise["body.9"]) != 1 || back.Noise["body.9"][0] != "^v" {
+				t.Fatalf("learned/user gRPC entries overwritten: got %v", back.Noise)
+			}
+			if _, dup := back.Noise["body.4"]; dup {
+				t.Fatalf("body.4 added alongside existing body.decoded_data.4 regex: %v", back.Noise)
+			}
+			if _, ok := back.Noise["header.=x-served-at"]; !ok {
+				t.Fatalf("unlearned gRPC time trailer missing exact header key: got %v", back.Noise)
 			}
 		})
 	}
 }
 
-// The false green the switch closes, end to end through the matcher a replay
-// judges with: a test case whose created_at replays the same is kept, and a
-// replay whose created_at changed must fail it. With the switch off the same
-// change passes, the field noised for its look. The Date header, which the
-// server mints on every answer, still passes when it changes: the replayer
-// forgives a per-request response header by its name (WithAutoHeaderNoise, on
-// unless --disableAutoHeaderNoise), never by its value.
-func TestUnderTheProvenSwitchAStableTimeShapedFieldIsAsserted(t *testing.T) {
+// Case 37n: times in responses are ignored as today when the recording has no
+// learned entry for them, while lookalike headers and non-time fields stay strict.
+func TestTimeShapedFieldAutoAddedWhenUnlearned(t *testing.T) {
 	now := time.Now()
 	replayed := func(created time.Time) *models.HTTPResp {
 		return &models.HTTPResp{
@@ -295,22 +386,23 @@ func TestUnderTheProvenSwitchAStableTimeShapedFieldIsAsserted(t *testing.T) {
 			if !match(t, tc, same) {
 				t.Fatal("a replay that answered the recorded created_at (and a new Date) failed")
 			}
-			if match(t, tc, changed) {
-				t.Fatal("a replay whose created_at changed passed: the field is not asserted")
+			if !match(t, tc, changed) {
+				t.Fatal("Case 37n: a changed unlearned time-shaped field must pass as today")
 			}
 		})
 	}
 }
 
-// A test case can reach the encoder with no noise map at all: a test case
-// created from the dashboard (its form sends no noise), or any stored case
-// decoded from JSON whose "noise" is absent or null. With the proven switch
-// off the encoder adds the response's time-shaped fields (a Date header) as
-// noise, and it must add them to a map, not to the nil one: assigning to an
-// entry of a nil map panics, and that panic took down the k8s-proxy laying out
-// such a case for a replay. The case is written with the same noise as one
-// that came with an empty map.
+// Case 37n: a test case with nil Noise map does not panic and gets time-shaped
+// noise written without mutating tc.Noise.
 func TestATestCaseWithNoNoiseMapIsWrittenWithItsTimeShapedNoise(t *testing.T) {
+	want := map[string][]string{
+		"header.=date":    {},
+		"body.created_at": {},
+		"body.updated_at": {},
+		"body.since":      {},
+		"body.seq":        {},
+	}
 	for _, format := range []string{"yaml", "json"} {
 		t.Run(format, func(t *testing.T) {
 			tc := timeShapedTestCase(time.Now())
@@ -319,10 +411,38 @@ func TestATestCaseWithNoNoiseMapIsWrittenWithItsTimeShapedNoise(t *testing.T) {
 			if p := panicOf(func() { back = writeAndReadBack(t, tc, format) }); p != nil {
 				t.Fatalf("writing a test case that has no noise map panicked: %v", p)
 			}
-			if len(back.Noise) != 0 {
-				t.Fatalf("the test case was written with noise %v, want empty (time-shaped fields are asserted by default)", back.Noise)
+			if !reflect.DeepEqual(back.Noise, want) {
+				t.Fatalf("noise = %v, want %v", back.Noise, want)
 			}
 		})
+	}
+}
+
+// Case 37n R3 regression: a JSON object carrying an empty-string key whose
+// value reads as a time alongside non-time sibling keys must NEVER emit bare
+// "body" (which would silence the entire response body on replay), and a
+// malformed exact header candidate ("header.=") is ignored.
+func TestEmptyJSONKeyDoesNotEmitBareBodyNoise(t *testing.T) {
+	now := time.Now().UTC()
+	tc := &models.TestCase{
+		Version: models.GetVersion(),
+		Kind:    models.HTTP,
+		Name:    "empty-key-json",
+		HTTPReq: models.HTTPReq{Method: "GET", URL: "http://localhost:8081/empty-key"},
+		HTTPResp: models.HTTPResp{
+			StatusCode: 200,
+			Timestamp:  now,
+			Header:     map[string]string{"Content-Type": "application/json"},
+			Body:       fmt.Sprintf(`{"":%q,"status":"ok"}`, now.Format(time.RFC3339)),
+		},
+	}
+	back := writeAndReadBack(t, *tc, "yaml")
+	if _, hasBareBody := back.Noise["body"]; hasBareBody {
+		t.Fatalf("JSON object with empty-string time key falsely emitted bare body noise: %v", back.Noise)
+	}
+	merged := mergeUnlearnedWriteTimeNoise(nil, []string{"header.=", "header.=\x00bad"}, nil, false)
+	if len(merged) != 0 {
+		t.Fatalf("malformed exact header candidates must be ignored, got %v", merged)
 	}
 }
 

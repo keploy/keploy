@@ -4,13 +4,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/matcher"
+	grpcMatcher "go.keploy.io/server/v3/pkg/matcher/grpc"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/utils"
@@ -18,11 +24,11 @@ import (
 	yamlLib "gopkg.in/yaml.v3"
 )
 
-// buildHTTPSchema assembles the HTTPSchema that will live in a doc's Spec.
-// This is the "meaningful work" shared between the YAML and JSON encode paths;
-// it does not touch any yaml.Node or produce any serialized bytes.
-func buildHTTPSchema(tc models.TestCase) models.HTTPSchema {
-	noise := tc.Noise
+// buildHTTPSchema assembles the HTTPSchema that will live in a doc's Spec,
+// plus adds time-shaped response noise for any field without an existing or
+// learned noise entry (Case 37n).
+func buildHTTPSchema(tc models.TestCase, logger *zap.Logger) models.HTTPSchema {
+	noise := addTimeShapedNoise(tc, tc.Noise, logger)
 
 	httpSchema := models.HTTPSchema{
 		Request:  tc.HTTPReq,
@@ -48,6 +54,234 @@ func buildHTTPSchema(tc models.TestCase) models.HTTPSchema {
 	}
 	httpSchema.Metadata = specMetadata(tc)
 	return httpSchema
+}
+
+// mergeUnlearnedWriteTimeNoise is the single write-time guard shared by HTTP
+// and gRPC encoders: it adds unlearned time-shaped header (exact key) and body
+// keys into a clone of noise without overriding existing/learned entries,
+// without auto-noising protected headers, and without persisting a non-exact
+// body key that would globally/substring-collide with existing noise or any
+// non-time path in the same document (Case 37n).
+func mergeUnlearnedWriteTimeNoise(
+	noise map[string][]string,
+	candidateKeys []string,
+	nonTimeJSONPaths []string,
+	checkProtoscope bool,
+) map[string][]string {
+	merged := make(map[string][]string, len(noise)+len(candidateKeys))
+	for k, v := range noise {
+		merged[k] = v
+	}
+	existingBody, existingHeader, existingSkipBody := matcher.SplitNoise(merged, nil)
+	bodyCov := matcher.NewBodyNoiseCoverage(existingBody)
+	hasKeyFold := func(target string) bool {
+		for k := range merged {
+			if strings.EqualFold(k, target) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, k := range candidateKeys {
+		if name, isExactHdr := matcher.ParseExactHeaderNoiseKey(k); isExactHdr {
+			if !models.IsProtectedHeader(name) && !matcher.HeaderNoiseCovers(existingHeader, name) {
+				merged[k] = []string{}
+			}
+			continue
+		}
+		if k == "body" {
+			if !existingSkipBody && len(existingBody) == 0 && !hasKeyFold("body") {
+				merged["body"] = []string{}
+			}
+			continue
+		}
+		if rel, isBody := strings.CutPrefix(k, "body."); isBody {
+			if existingSkipBody || bodyCov.Covers(rel) {
+				continue
+			}
+			if checkProtoscope && grpcMatcher.ProtoscopeNoiseCovers(existingBody, rel) {
+				continue
+			}
+			if !matcher.WriteTimeBodyKeySafe(rel, existingBody, nonTimeJSONPaths) {
+				continue
+			}
+			merged[k] = []string{}
+			continue
+		}
+	}
+	return merged
+}
+
+// addTimeShapedNoise adds to noise every response header (as an exact header
+// noise key "header.=<name>" so "date" never substring-matches lookalikes, and
+// skipping models.IsProtectedHeader) and body field whose values ALL read as a
+// time (pkg.IsTimeAt anchored to the response timestamp), ONLY when that field
+// does not already carry an explicit or learned entry in noise (Case 37n).
+// It clones noise before mutating so the caller's tc.Noise map is never
+// modified in place, and handles nil noise safely.
+func addTimeShapedNoise(tc models.TestCase, noise map[string][]string, logger *zap.Logger) map[string][]string {
+	ref := tc.HTTPResp.Timestamp
+	if ref.IsZero() && tc.Created > 0 {
+		ref = time.Unix(tc.Created, 0)
+	}
+	if ref.IsZero() {
+		ref = time.Now()
+	}
+	allTime := func(vals []string) bool {
+		if len(vals) == 0 {
+			return false
+		}
+		for _, v := range vals {
+			if !pkg.IsTimeAt(v, ref) {
+				return false
+			}
+		}
+		return true
+	}
+	headerTime := func(vals []string) bool {
+		for _, v := range vals {
+			if pkg.IsTimeAt(v, ref) {
+				return true
+			}
+		}
+		return pkg.IsTimeAt(strings.Join(vals, ", "), ref)
+	}
+
+	var candidateKeys []string
+	for name, vals := range pkg.ToHTTPHeader(tc.HTTPResp.Header) {
+		if headerTime(vals) {
+			candidateKeys = append(candidateKeys, matcher.ExactHeaderNoiseKey(name))
+		}
+	}
+
+	var nonTimeJSONPaths []string
+	body := tc.HTTPResp.Body
+	if json.Valid([]byte(body)) {
+		dec := json.NewDecoder(strings.NewReader(body))
+		dec.UseNumber()
+		var doc interface{}
+		if err := dec.Decode(&doc); err != nil {
+			utils.LogError(logger, err, "error in parsing http response body")
+		} else {
+			flat := Flatten(doc)
+			jsonBody := false
+			rootBodyTime := false
+			for rel, vals := range flat {
+				if rel == "" {
+					if allTime(vals) {
+						rootBodyTime = true
+					}
+					continue
+				}
+				jsonBody = true
+				if !allTime(vals) {
+					nonTimeJSONPaths = append(nonTimeJSONPaths, rel)
+				}
+			}
+			if !jsonBody && rootBodyTime {
+				candidateKeys = append(candidateKeys, "body")
+			}
+			if jsonBody {
+				for _, rel := range matcher.CollapseIDKeyedPaths(doc, func(rel string) bool { return allTime(flat[rel]) }) {
+					candidateKeys = append(candidateKeys, "body."+rel)
+				}
+			}
+		}
+	} else if allTime([]string{body}) {
+		candidateKeys = append(candidateKeys, "body")
+	}
+	return mergeUnlearnedWriteTimeNoise(noise, candidateKeys, nonTimeJSONPaths, false)
+}
+
+// FlattenHTTPResponse flattens response headers and JSON body leaves into
+// dotted keys ("header.X", "body.a.b") for time-shaped noise detection.
+func FlattenHTTPResponse(h http.Header, body string) (map[string][]string, error) {
+	m := map[string][]string{}
+	for k, v := range h {
+		m["header."+k] = []string{strings.Join(v, "")}
+	}
+	if err := AddHTTPBodyToMap(body, m); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+// AddHTTPBodyToMap flattens a JSON HTTP body into dotted "body.*" entries on m.
+func AddHTTPBodyToMap(body string, m map[string][]string) error {
+	if json.Valid([]byte(body)) {
+		dec := json.NewDecoder(strings.NewReader(body))
+		dec.UseNumber()
+		var result interface{}
+		if err := dec.Decode(&result); err != nil {
+			return err
+		}
+		for k, v := range Flatten(result) {
+			nk := "body"
+			if k != "" {
+				nk = nk + "." + k
+			}
+			m[nk] = v
+		}
+	} else {
+		m["body"] = []string{body}
+	}
+	return nil
+}
+
+// Flatten returns a flat map of dot-delimited keys for a parsed JSON value.
+func Flatten(j interface{}) map[string][]string {
+	if j == nil {
+		return map[string][]string{"": {""}}
+	}
+	if num, ok := j.(json.Number); ok {
+		return map[string][]string{"": {num.String()}}
+	}
+	o := make(map[string][]string)
+	x := reflect.ValueOf(j)
+	switch x.Kind() {
+	case reflect.Map:
+		m, ok := j.(map[string]interface{})
+		if !ok {
+			return map[string][]string{}
+		}
+		if len(m) == 0 {
+			return map[string][]string{"": {""}}
+		}
+		for k, v := range m {
+			for nk, nv := range Flatten(v) {
+				fk := k
+				if nk != "" {
+					fk = fk + "." + nk
+				}
+				o[fk] = append(o[fk], nv...)
+			}
+		}
+	case reflect.Bool:
+		o[""] = []string{strconv.FormatBool(x.Bool())}
+	case reflect.Float64:
+		o[""] = []string{strconv.FormatFloat(x.Float(), 'E', -1, 64)}
+	case reflect.String:
+		o[""] = []string{x.String()}
+	case reflect.Slice:
+		child, ok := j.([]interface{})
+		if !ok {
+			return map[string][]string{}
+		}
+		if len(child) == 0 {
+			return map[string][]string{"": {""}}
+		}
+		for _, av := range child {
+			for nk, nv := range Flatten(av) {
+				if ov, exists := o[nk]; exists {
+					o[nk] = append(ov, nv...)
+				} else {
+					o[nk] = nv
+				}
+			}
+		}
+	default:
+	}
+	return o
 }
 
 // piiNotes are the anchors that tell a reader what PII masking did to a test
@@ -129,14 +363,24 @@ func readSpecMetadata(tc *models.TestCase, md map[string]string) {
 	}
 }
 
-// BuildGrpcSpec is the gRPC spec both encoders (YAML and JSON) write. A test
+// buildGrpcSpec is the gRPC spec both encoders (YAML and JSON) write. A test
 // case written again (normalize, an edit, a re-record) keeps every assertion
 // it carries -- status_code, json_contains, header checks -- and its
-// description, as an HTTP one does: only noise is rebuilt from tc.Noise.
-//
-// It gets none, for the reason addTimeShapedNoise gives.
+// description, as an HTTP one does: only noise is rebuilt from tc.Noise,
+// adding time-shaped noise for response fields without a learned/existing entry
+// (Case 37n).
 func buildGrpcSpec(tc models.TestCase) models.GrpcSpec {
 	noise := tc.Noise
+	ref := tc.GrpcResp.Timestamp
+	if ref.IsZero() && tc.Created > 0 {
+		ref = time.Unix(tc.Created, 0)
+	}
+	if ref.IsZero() {
+		ref = time.Now()
+	}
+	if keys, nonTimeJSONPaths := grpcMatcher.TimeShapedNoiseWithContextAt(tc.GrpcResp, ref); len(keys) > 0 {
+		noise = mergeUnlearnedWriteTimeNoise(noise, keys, nonTimeJSONPaths, true)
+	}
 	return models.GrpcSpec{
 		Metadata: specMetadata(tc),
 		GrpcReq:  tc.GrpcReq,
@@ -206,7 +450,7 @@ func EncodeTestcaseJSON(tc models.TestCase, logger *zap.Logger) (*yaml.NetworkTr
 			return nil, err
 		}
 		doc.Curl = tc.Curl
-		specBytes, err := json.Marshal(buildHTTPSchema(tc))
+		specBytes, err := json.Marshal(buildHTTPSchema(tc, logger))
 		if err != nil {
 			utils.LogError(logger, err, "failed to marshal HTTPSchema to JSON")
 			return nil, err
@@ -257,7 +501,7 @@ func EncodeTestcase(tc models.TestCase, logger *zap.Logger) (*yaml.NetworkTraffi
 		logger.Debug("Encoding HTTP test case")
 		doc.Curl = tc.Curl
 
-		httpSchema := buildHTTPSchema(tc)
+		httpSchema := buildHTTPSchema(tc, logger)
 		err := yaml.EncodeNode(&doc.Spec, httpSchema)
 		if err != nil {
 			utils.LogError(logger, err, "failed to encode testcase into a yaml doc")

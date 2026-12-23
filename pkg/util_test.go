@@ -2932,3 +2932,34 @@ func TestAnHTTP2RecordedRequestOverTLSIsReplayedOverHTTP2(t *testing.T) {
 	assert.Equal(t, "HTTP/2.0", send(2))
 	assert.Equal(t, "HTTP/1.1", send(1))
 }
+
+func TestIsTime_VariousFormats_808(t *testing.T) {
+	now := time.Now()
+	hist := now.Add(-60 * 24 * time.Hour)
+	testCases := []struct {
+		name     string
+		input    string
+		expected bool
+	}{
+		{"RFC3339", "2023-01-17T16:34:58Z", true},
+		{"UnixDate", "Tue Jan 17 16:34:58 UTC 2023", true},
+		{"DateTime", "2026-03-19 10:20:30", true},
+		{"NumericTimestamp", fmt.Sprintf("%f", float64(now.UnixNano())), true},
+		{"AlmostNow", fmt.Sprintf("%f", float64(now.Add(-time.Hour).UnixNano())), true},
+		{"TooOldNumeric", fmt.Sprintf("%f", float64(now.Add(-48*time.Hour).UnixNano())), false},
+		{"PlainAmount", "12345", false},
+		{"InvalidString", "not a date", false},
+		{"EmptyString", "", false},
+		{"NaN", "NaN", false},
+		{"PosInf", "+Inf", false},
+		{"NegInf", "-Inf", false},
+		{"HugeFloat", "1e30", false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, IsTime(tc.input))
+		})
+	}
+	assert.True(t, IsTimeAt(fmt.Sprintf("%d", hist.UnixNano()), hist), "historical epoch-nano must match against its recorded anchor")
+	assert.False(t, IsTimeAt("1234567890", hist), "plain 10-digit number must never match as epoch-nano")
+}

@@ -315,9 +315,22 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		}
 		if validatedJSON.IsIdentical() {
 			jsonComparisonResult, err = matcherUtils.JSONDiffWithNoiseControl(validatedJSON, bodyNoise, ignoreOrdering, logger)
-			pass = jsonComparisonResult.IsExact()
 			if err != nil {
 				return false, res
+			}
+			pass = jsonComparisonResult.IsExact()
+			// Case 37n: lazily ignore differing time-shaped JSON response body
+			// fields ONLY on mismatch when the recording has no learned or
+			// configured noise entry for them, so already-passing and
+			// already-noised responses pay zero walk overhead.
+			if !pass {
+				if augNoise := addUnlearnedTimeShapedNoise(tc, actualResponse, bodyNoise, ignoreOrdering, true); len(augNoise) > len(bodyNoise) {
+					jsonComparisonResult, err = matcherUtils.JSONDiffWithNoiseControl(validatedJSON, augNoise, ignoreOrdering, logger)
+					if err != nil {
+						return false, res
+					}
+					pass = jsonComparisonResult.IsExact()
+				}
 			}
 		} else {
 			pass = false
@@ -331,7 +344,7 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 		bodyActuallyCompared = true
 		// A body that is a presigned URL is compared but for its
 		// signature and session token (matcher presigned.go).
-		if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) {
+		if tc.HTTPResp.Body != actualResponse.Body && !matcherUtils.SamePresignedSigV4(tc.HTTPResp.Body, actualResponse.Body) && (expectedJSON || bodyType != models.Plain || !isUnlearnedPlainTimeBody(tc, actualResponse, bodyNoise)) {
 			pass = false
 		}
 	}
@@ -491,6 +504,9 @@ func Match(tc *models.TestCase, actualResponse *models.HTTPResp, noiseConfig map
 				}
 			}
 		}
+		// Case 37n: forgive unlearned time-shaped header value drift by exact
+		// header row (never seeding headerNoise, which uses substring match).
+		forgiveUnlearnedTimeHeaders(tc, res, headerNoise)
 
 		// If body matches but content-length differs, ignore the content-length
 		// difference. A body of another kind is always compared, and every body is,

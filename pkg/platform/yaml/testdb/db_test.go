@@ -462,13 +462,10 @@ func TestInsertTestCase_WritesFilePartCarriedInTheTestCase(t *testing.T) {
 	}
 }
 
-// TestAStoredCaseWithNoNoiseMapIsWrittenThroughEveryWriter: the writers a
-// test case from a store goes through (InsertTestCase, UpdateTestCase, which
-// k8s-proxy lays a replay's cases out with, and TestCaseFile) take the case as
-// the store decoded it, and a case created from the dashboard has no noise map.
-// With the proven switch off each writes the time-shaped Date header as noise
-// and gives the caller's case the map it wrote, as it does for a case that came
-// with one; none panics.
+// TestAStoredCaseWithNoNoiseMapIsWrittenThroughEveryWriter: every writer in
+// testdb (InsertTestCase, UpdateTestCase, TestCaseFile+ReplaceFiles, and
+// UpdateAssertions) routes both HTTP and gRPC cases through the single
+// write-time noise helper without panicking or mutating caller maps.
 func TestAStoredCaseWithNoNoiseMapIsWrittenThroughEveryWriter(t *testing.T) {
 	writers := map[string]func(db *TestYaml, tc *models.TestCase) error{
 		"insert": func(db *TestYaml, tc *models.TestCase) error {
@@ -488,36 +485,77 @@ func TestAStoredCaseWithNoNoiseMapIsWrittenThroughEveryWriter(t *testing.T) {
 			}
 			return db.ReplaceFiles(context.Background(), []yaml.File{f})
 		},
+		"update_assertions": func(db *TestYaml, tc *models.TestCase) error {
+			if err := db.InsertTestCase(context.Background(), tc, "test-set-0", false); err != nil {
+				return err
+			}
+			return db.UpdateAssertions(context.Background(), tc.Name, "test-set-0", map[models.AssertionType]interface{}{
+				models.NoiseAssertion: map[string][]string{},
+			})
+		},
 	}
-	for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
-		for name, write := range writers {
-			t.Run(string(format)+", "+name, func(t *testing.T) {
-				db := NewWithFormat(zap.NewNop(), t.TempDir(), format)
-				tc := &models.TestCase{
+	now := time.Now().UTC()
+	cases := []struct {
+		label string
+		make  func() *models.TestCase
+		want  map[string][]string
+	}{
+		{
+			label: "http",
+			make: func() *models.TestCase {
+				return &models.TestCase{
 					Version:  models.GetVersion(),
 					Kind:     models.HTTP,
 					Name:     "get-health-1",
 					HTTPReq:  models.HTTPReq{Method: "GET", URL: "http://localhost:8081/health"},
-					HTTPResp: models.HTTPResp{StatusCode: 200, Header: map[string]string{"Date": time.Now().UTC().Format(http.TimeFormat)}, Body: "ok"},
+					HTTPResp: models.HTTPResp{StatusCode: 200, Header: map[string]string{"Date": now.Format(http.TimeFormat)}, Body: "ok"},
 				}
-				var err error
-				if p := panicOf(func() { err = write(db, tc) }); p != nil {
-					t.Fatalf("writing a test case that has no noise map panicked: %v", p)
+			},
+			want: map[string][]string{"header.=date": {}},
+		},
+		{
+			label: "grpc",
+			make: func() *models.TestCase {
+				tc := &models.TestCase{
+					Version: models.GetVersion(),
+					Kind:    models.GRPC_EXPORT,
+					Name:    "grpc-health-1",
+					GrpcResp: models.GrpcResp{
+						Timestamp: now,
+						Headers:   models.GrpcHeaders{OrdinaryHeaders: map[string]string{"x-served-at": now.Format(time.RFC3339)}},
+					},
 				}
-				if err != nil {
-					t.Fatalf("write: %v", err)
-				}
-				if len(tc.Noise) != 0 {
-					t.Fatalf("the caller's test case has noise %v after the write, want empty", tc.Noise)
-				}
-				stored, err := db.GetTestCases(context.Background(), "test-set-0")
-				if err != nil || len(stored) != 1 {
-					t.Fatalf("stored test cases = %d (err %v), want 1", len(stored), err)
-				}
-				if len(stored[0].Noise) != 0 {
-					t.Fatalf("the stored test case has noise %v, want empty", stored[0].Noise)
-				}
-			})
+				tc.GrpcResp.SetMessages([]models.GrpcLengthPrefixedMessage{{DecodedData: `1: {"ok"}`}})
+				return tc
+			},
+			want: map[string][]string{"header.=x-served-at": {}},
+		},
+	}
+	for _, kindCase := range cases {
+		for _, format := range []yaml.Format{yaml.FormatYAML, yaml.FormatJSON} {
+			for name, write := range writers {
+				t.Run(kindCase.label+", "+string(format)+", "+name, func(t *testing.T) {
+					db := NewWithFormat(zap.NewNop(), t.TempDir(), format)
+					tc := kindCase.make()
+					var err error
+					if p := panicOf(func() { err = write(db, tc) }); p != nil {
+						t.Fatalf("writing a test case that has no noise map panicked: %v", p)
+					}
+					if err != nil {
+						t.Fatalf("write: %v", err)
+					}
+					stored, err := db.GetTestCases(context.Background(), "test-set-0")
+					if err != nil || len(stored) != 1 {
+						t.Fatalf("stored test cases = %d (err %v), want 1", len(stored), err)
+					}
+					if !reflect.DeepEqual(stored[0].Noise, kindCase.want) {
+						t.Fatalf("the stored test case has noise %v, want %v", stored[0].Noise, kindCase.want)
+					}
+					if len(tc.Noise) != 0 {
+						t.Fatalf("writing mutated the caller's tc.Noise: %v", tc.Noise)
+					}
+				})
+			}
 		}
 	}
 }

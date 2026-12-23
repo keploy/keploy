@@ -282,6 +282,69 @@ func ToHTTPHeader(mockHeader map[string]string) http.Header {
 	return header
 }
 
+// looksLikeTime is a fast-path byte-prefix check that rejects strings which
+// cannot possibly match any of the date/time formats we try below.
+func looksLikeTime(s string) bool {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	c := s[i]
+	if c >= '0' && c <= '9' {
+		return true
+	}
+	if len(s)-i < 3 {
+		return false
+	}
+	switch s[i : i+3] {
+	case "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun",
+		"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+		"Jul", "Aug", "Sep", "Oct", "Nov", "Dec":
+		return true
+	}
+	return false
+}
+
+// IsTime verifies whether a given string represents a valid date/time or an
+// epoch-nanosecond number within 24 hours of now.
+func IsTime(stringDate string) bool {
+	return IsTimeAt(stringDate, time.Now())
+}
+
+// IsTimeAt is IsTime anchored at ref (used when checking epoch-nanosecond
+// timestamps on historical recordings against their recorded clock). When ref
+// is zero, time.Now() is used.
+func IsTimeAt(stringDate string, ref time.Time) bool {
+	date := strings.TrimSpace(stringDate)
+	if date == "" {
+		return false
+	}
+	if secondsFloat, err := strconv.ParseFloat(date, 64); err == nil && !math.IsNaN(secondsFloat) && !math.IsInf(secondsFloat, 0) && secondsFloat > 0 && secondsFloat < 9e18 {
+		seconds := int64(secondsFloat / 1e9)
+		nanoseconds := int64(secondsFloat) % 1e9
+		expectedTime := time.Unix(seconds, nanoseconds)
+		anchor := ref
+		if anchor.IsZero() {
+			anchor = time.Now()
+		}
+		if delta := anchor.Sub(expectedTime); delta < 24*time.Hour && delta > -24*time.Hour {
+			return true
+		}
+	}
+	if !looksLikeTime(date) {
+		return false
+	}
+	for _, dateFormat := range dateFormats {
+		if _, err := time.Parse(dateFormat, date); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 type SimulationConfig struct {
 	APITimeout uint64
 	// Unbounded: no clock bounds the app's answer, and APITimeout is not
@@ -3631,6 +3694,30 @@ func parseIDIndex(ID, identifier string) (int, bool) {
 	}
 	return Indx, true
 }
+
+var (
+	dateFormats = []string{
+		time.Layout,
+		time.ANSIC,
+		time.UnixDate,
+		time.RubyDate,
+		time.RFC822,
+		time.RFC822Z,
+		time.RFC850,
+		time.RFC1123,
+		time.RFC1123Z,
+		time.RFC3339,
+		time.RFC3339Nano,
+		time.Kitchen,
+		time.Stamp,
+		time.StampMilli,
+		time.StampMicro,
+		time.StampNano,
+		time.DateTime,
+		time.DateOnly,
+		time.TimeOnly,
+	}
+)
 
 // ExtractPort is the port rawURL names, or its scheme's default (443 for
 // https, 80 otherwise) when it names none.

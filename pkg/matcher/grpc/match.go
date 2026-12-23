@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/k0kubun/pp/v3"
 	"go.keploy.io/server/v3/pkg/envrewrite"
@@ -416,10 +417,11 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 	// (chosen after noise).
 	var jsonComparisonResult matcher.JSONComparisonResult
 
+	expRef := grpcExpRef(tc)
 	cmps := make([]msgComparison, 0, compareCount)
 	for msgIdx := 0; msgIdx < compareCount; msgIdx++ {
 		cmp := compareGrpcMessage(msgIdx, indexed, expMsgs[msgIdx], actMsgs[msgIdx],
-			differences, result, bodyNoise, ignoreOrdering, canonOrder{unordered: mo.unordered, packed: mo.packed}, mo.warnOnce, logger)
+			differences, result, bodyNoise, expRef, ignoreOrdering, canonOrder{unordered: mo.unordered, packed: mo.packed}, mo.warnOnce, logger)
 		for k, i := range cmp.rows {
 			bodyRows[k] = i
 		}
@@ -481,6 +483,11 @@ func Match(tc *models.TestCase, actualResp *models.GrpcResp, noiseConfig map[str
 		}
 	}
 	sort.Strings(patternWhys)
+
+	// Case 37n: forgive unlearned time-shaped gRPC headers and trailers by
+	// exact block and key when both sides carry time values and no explicit or
+	// learned noise pattern kept that path.
+	forgiveUnlearnedTimeMetadata(tc, differences, keptPaths, headerRows, trailerRows, result)
 
 	// A value the server mints fresh on every call (the date, a request or
 	// trace id) is forgiven, as the HTTP matcher forgives it
@@ -1148,6 +1155,7 @@ func compareGrpcMessage(
 	differences map[string]grpcDiff,
 	result *models.Result,
 	bodyNoise map[string][]string,
+	expRef time.Time,
 	ignoreOrdering bool,
 	ord canonOrder,
 	warnOnce func(key string) bool,
@@ -1232,6 +1240,15 @@ func compareGrpcMessage(
 			if err != nil {
 				logger.Error("Failed to perform JSON diff with noise control", zap.Error(err))
 				decodedDataNormal = false
+			} else if !decodedDataNormal {
+				if augNoise := addUnlearnedMessageTimeNoise(expMsg.DecodedData, actMsg.DecodedData, expRef, bodyNoise, ignoreOrdering); len(augNoise) > len(bodyNoise) {
+					jsonComparisonResult, err = matcher.JSONDiffWithNoiseControl(validatedJSON, augNoise, ignoreOrdering, logger)
+					decodedDataNormal = jsonComparisonResult.IsExact()
+					if err != nil {
+						logger.Error("Failed to perform JSON diff with noise control", zap.Error(err))
+						decodedDataNormal = false
+					}
+				}
 			}
 		} else {
 			logger.Debug("JSON structures are not identical, marking as mismatch")
@@ -1284,6 +1301,17 @@ func compareGrpcMessage(
 			expCanon, actCanon = canonicalizePair(expectedDecodedData, actualDecodedData, keepOrder, ord)
 		}
 		decodedDataNormal = expCanon == actCanon
+		if !decodedDataNormal {
+			if augNoise := addUnlearnedMessageTimeNoise(expMsg.DecodedData, actMsg.DecodedData, expRef, bodyNoise, ignoreOrdering); len(augNoise) > len(bodyNoise) {
+				expStripped, _ := stripProtoscopeNoise(expMsg.DecodedData, augNoise)
+				actStripped, _ := stripProtoscopeNoise(actMsg.DecodedData, augNoise)
+				expCanonAug, actCanonAug := canonicalizePair(expStripped, actStripped, keepOrder, ord)
+				if expCanonAug == actCanonAug {
+					expCanon, actCanon = expCanonAug, actCanonAug
+					decodedDataNormal = true
+				}
+			}
+		}
 		if !decodedDataNormal && keepOrder && CanonicalizeTopLevelBlocks(expectedDecodedData) == CanonicalizeTopLevelBlocks(actualDecodedData) {
 			decodedMessage = reorderedRepeatedMessage
 		}
