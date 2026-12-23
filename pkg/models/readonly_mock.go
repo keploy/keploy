@@ -2,10 +2,64 @@ package models
 
 import (
 	"encoding/base64"
+	"fmt"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
+
+// ReadOnlyCallSignature returns a canonical deterministic signature for m ONLY
+// when IsReadOnlyDataMock(m) is true (strict fail-closed read-only check).
+// Returns ("", false) for any write, mutating/unsure read, fault, or
+// unclassified protocol.
+func ReadOnlyCallSignature(m *Mock) (string, bool) {
+	if !IsReadOnlyDataMock(m) {
+		return "", false
+	}
+	switch m.Kind {
+	case HTTP, MySQL, Mongo:
+		return ReadThroughKey(m)
+	case HTTP2:
+		if m.Spec.HTTP2Req == nil {
+			return "", false
+		}
+		return hashReadThroughParts(
+			string(HTTP2),
+			strings.ToUpper(strings.TrimSpace(string(m.Spec.HTTP2Req.Method))),
+			strings.ToLower(strings.TrimSpace(m.Spec.HTTP2Req.Scheme)),
+			strings.ToLower(strings.TrimSpace(m.Spec.HTTP2Req.Authority)),
+			strings.TrimSpace(m.Spec.HTTP2Req.URL),
+		), true
+	case PostgresV3:
+		if m.Spec.PostgresV3 == nil || m.Spec.PostgresV3.Query == nil {
+			return "", false
+		}
+		port := readThroughDestPort(m.Spec.Metadata)
+		parts := []string{
+			string(PostgresV3),
+			port,
+			strings.TrimSpace(m.Spec.PostgresV3.Query.SQLNormalized),
+		}
+		for _, oid := range m.Spec.PostgresV3.Query.ParamOIDs {
+			parts = append(parts, fmt.Sprintf("oid:%d", oid))
+		}
+		for _, bv := range m.Spec.PostgresV3.Query.BindValues {
+			parts = append(parts, fmt.Sprintf("v:%v", bv.Value))
+		}
+		return hashReadThroughParts(parts...), true
+	case REDIS:
+		port := readThroughDestPort(m.Spec.Metadata)
+		parts := []string{string(REDIS), port}
+		for _, req := range m.Spec.GenericRequests {
+			for _, msg := range req.Message {
+				parts = append(parts, decodeGenericMessage(msg))
+			}
+		}
+		return hashReadThroughParts(parts...), true
+	default:
+		return "", false
+	}
+}
 
 // IsReadOnlyDataMock reports, fail-closed, whether m is a proven read-only
 // data-plane mock (never a write/mutating call, never an unknown/unclassified

@@ -2,8 +2,10 @@ package replay
 
 import (
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 func TestF1a_LegacyAtStopReadOnlyWorkerRelaxedWritesStillFailClosed(t *testing.T) {
@@ -121,4 +123,72 @@ func TestF1a_LegacyAtStopReadOnlyWorkerRelaxedWritesStillFailClosed(t *testing.T
 			t.Fatalf("non-legacy must keep requiring all recorded AtStop mocks; got missing=%v", missing)
 		}
 	})
+}
+
+func TestF1a_LegacyWindowOwnershipRoutesCoincidentReadOnlyWorkerTicksOnly(t *testing.T) {
+	base := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	mkHTTP := func(name, method, url, body string, at time.Time) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method(method),
+					URL:    url,
+					Header: map[string]string{"Host": "127.0.0.1:19101"},
+					Body:   body,
+				},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(5 * time.Millisecond),
+			},
+		}
+	}
+
+	tc1 := &models.TestCase{
+		Name:     "test-1",
+		Kind:     models.HTTP,
+		HTTPReq:  models.HTTPReq{Timestamp: base.Add(1000 * time.Millisecond)},
+		HTTPResp: models.HTTPResp{Timestamp: base.Add(1100 * time.Millisecond)},
+	}
+	// Outside-window periodic read-only worker tick (GET /worker/tick) + outside-window write (POST /worker/flush).
+	outReadTick := mkHTTP("mock-out-read-tick", "GET", "http://127.0.0.1:19101/worker/tick", "", base.Add(400*time.Millisecond))
+	outWrite := mkHTTP("mock-out-write", "POST", "http://127.0.0.1:19101/worker/flush", `{"n":1}`, base.Add(500*time.Millisecond))
+
+	// Inside test-1's window:
+	// 1. Coincident read-only worker tick identical to outReadTick -> MUST route to optional Worker.
+	inReadTick := mkHTTP("mock-in-read-tick", "GET", "http://127.0.0.1:19101/worker/tick", "", base.Add(1020*time.Millisecond))
+	// 2. Test's own read-only call (never seen outside windows) -> MUST stay owned by test-1.
+	inOwnRead := mkHTTP("mock-in-own-read", "GET", "http://127.0.0.1:19101/orders/1", "", base.Add(1040*time.Millisecond))
+	// 3. In-window write identical to outWrite -> MUST stay owned by test-1 (writes NEVER relaxed).
+	inWrite := mkHTTP("mock-in-write", "POST", "http://127.0.0.1:19101/worker/flush", `{"n":1}`, base.Add(1060*time.Millisecond))
+	// 4. In-window GET with request body (19:09 non-read-only) -> MUST stay owned by test-1.
+	inGetWithBody := mkHTTP("mock-in-get-body", "GET", "http://127.0.0.1:19101/worker/tick", `{"mutate":true}`, base.Add(1070*time.Millisecond))
+
+	r := &Replayer{logger: zap.NewNop()}
+	owned, worker, _ := r.windowOwnershipOf("test-set-0", []*models.TestCase{tc1}, "no mappings.yaml", nil,
+		[]*models.Mock{outReadTick, outWrite, inReadTick, inOwnRead, inWrite, inGetWithBody})
+
+	gotOwned := map[string]bool{}
+	for _, e := range owned["test-1"] {
+		gotOwned[e.Name] = true
+	}
+	if gotOwned["mock-in-read-tick"] {
+		t.Fatalf("coincident read-only worker tick must be routed out of test-1 owned list; got %+v", owned["test-1"])
+	}
+	for _, wantOwn := range []string{"mock-in-own-read", "mock-in-write", "mock-in-get-body"} {
+		if !gotOwned[wantOwn] {
+			t.Fatalf("%s must remain strictly owned by test-1; got %+v", wantOwn, owned["test-1"])
+		}
+	}
+
+	foundOpt := false
+	for _, e := range worker {
+		if e.Name == "mock-in-read-tick" {
+			foundOpt = e.Optional
+		}
+	}
+	if !foundOpt {
+		t.Fatalf("mock-in-read-tick must appear in worker scope with Optional=true; worker=%+v", worker)
+	}
 }
