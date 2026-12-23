@@ -491,9 +491,10 @@ func TestHeldAndNext(t *testing.T) {
 		// The heap grows into its free memory first, then on to the goal.
 		{name: "growth until the next GC is due", ws: mib(600), m: heap(300, 200, 50, 500), wantHeld: mib(450), wantNext: mib(750)},
 		{name: "live memory is held", ws: mib(600), m: heap(400, 400, 0, 800), wantHeld: mib(600), wantNext: mib(1000)},
-		// Active page cache is held, as the working set holds it, but the
-		// kernel reclaims it before the limit: next leaves it out.
-		{name: "active page cache", ws: mib(600), active: mib(40), m: heap(300, 200, 50, 500), wantHeld: mib(450), wantNext: mib(710)},
+		// Active page cache is reclaimable by the kernel before OOM-kill, so both
+		// held and next leave it out (hot refaulting file cache is caught by the
+		// workingset_refault_file ceiling backstop in sample()).
+		{name: "active page cache", ws: mib(600), active: mib(40), m: heap(300, 200, 50, 500), wantHeld: mib(410), wantNext: mib(710)},
 		// Before the first GC nothing has been found live.
 		{name: "no GC yet", ws: mib(300), m: goMemory{objects: mib(200), free: mib(20), goal: mib(4), ok: true}, wantHeld: mib(280), wantNext: mib(300)},
 		{name: "a live figure over the objects", ws: mib(300), m: heap(100, 120, 0, 240), wantHeld: mib(300), wantNext: mib(440)},
@@ -1014,7 +1015,7 @@ func TestPersistentReadFailuresStopTheGuard(t *testing.T) {
 			f.readErr = errors.New("unreadable")
 		}
 	})
-	if want := int64(float64(mib(512)) * 0.9); budget != want {
+	if want := evaluateMemory(0, mib(512), 0).goMemTarget; budget != want {
 		t.Errorf("GoMemoryBudget after the 500 ms sample: %d MiB; want %d MiB", budget>>20, want>>20)
 	}
 	if got := GoMemoryBudget(); got != 0 {
@@ -1202,6 +1203,11 @@ func churn(d time.Duration) {
 // same on a loaded host.
 func TestRealGarbageOverThePausePointNeitherPausesNorCollects(t *testing.T) {
 	g, maxWS := realGuard(t, 120, 0)
+	// Hold GOMEMLIMIT at the old ceiling-paced value (350 MiB) in this test so
+	// the real runtime's churned garbage actually crosses the 409.6 MiB pause
+	// point, exercising heldAndNext's no-pause-on-garbage invariant.
+	g.setMemoryLimit = func(b int64) int64 { return b }
+	debug.SetMemoryLimit(mib(350))
 	debug.FreeOSMemory()
 	live := make([][]byte, 180)
 	for i := range live {
@@ -1462,10 +1468,23 @@ func withGoal(m goMemory, goalMB int64) goMemory {
 // budget.
 func TestDeriveSoftLimit(t *testing.T) {
 	t.Parallel()
-	// A 1 GiB sidecar with a 64 MiB ring buffer: margin 48 + 16 MiB. Go holds
-	// 230 MiB no GC can free (400 mapped, 20 free, 150 unmarked).
+	// A 1 GiB sidecar with a 64 MiB ring buffer: raw pause = 832 MiB, slack 16 MiB.
+	// With 252 MiB non-Go, Go's room is 832 - 252 - 16 = 564 MiB.
+	// Go holds 230 MiB no GC can free (400 mapped, 20 free, 150 unmarked).
 	sidecar := goFig(350, 200, 20, 400)
-	ninety := func(budgetMB int64) int64 { return int64(float64(mib(budgetMB)) * 0.9) }
+	fallbackTarget := func(limitMB, overheadMB int64) int64 {
+		return evaluateMemory(0, mib(limitMB), mib(overheadMB)).goMemTarget
+	}
+	room768 := evaluateMemory(0, mib(768), mib(64)).pauseThreshold + mib(64) - mib(252) - softLimitSlack
+	room4096Proxy := func(nonGoMB int64) int64 {
+		return evaluateMemory(0, mib(4096), 0).pauseThreshold - mib(nonGoMB) - softLimitSlack
+	}
+	room2048Proxy := func(nonGoMB int64) int64 {
+		return evaluateMemory(0, mib(2048), 0).pauseThreshold - mib(nonGoMB) - softLimitSlack
+	}
+	room512Proxy := func(nonGoMB int64) int64 {
+		return evaluateMemory(0, mib(512), 0).pauseThreshold - mib(nonGoMB) - softLimitSlack
+	}
 	tests := []struct {
 		name                string
 		limitMB, overheadMB int64 // --memory-limit, ring buffer
@@ -1477,80 +1496,71 @@ func TestDeriveSoftLimit(t *testing.T) {
 	}{
 		{name: "1 GiB sidecar, 252 MiB not Go's", limitMB: 1024, overheadMB: 64, m: sidecar,
 			cs:   cgroupSample{workingSet: mib(652), statOK: true, limit: mib(1024)},
-			want: mib(708), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
+			want: mib(564), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
 		{name: "page cache is not memory Go does not manage", limitMB: 1024, overheadMB: 64, m: sidecar,
 			cs:   cgroupSample{workingSet: mib(802), activeFile: mib(150), statOK: true, limit: mib(1024)},
-			want: mib(708), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
+			want: mib(564), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
 		{name: "memory Go does not manage grown by 100 MiB", limitMB: 1024, overheadMB: 64, m: sidecar,
 			cs:   cgroupSample{workingSet: mib(752), statOK: true, limit: mib(1024)},
-			want: mib(608), derived: true, wantNonGo: mib(352), wantHard: mib(1024)},
+			want: mib(464), derived: true, wantNonGo: mib(352), wantHard: mib(1024)},
 		{name: "a cgroup limit over --memory-limit", limitMB: 1024, overheadMB: 64, m: sidecar,
 			cs:   cgroupSample{workingSet: mib(652), statOK: true, limit: mib(2048)},
-			want: mib(708), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
-		// The budget is the container's 768 MiB: margin 35.2 + 16 MiB.
+			want: mib(564), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
 		{name: "a cgroup limit under --memory-limit", limitMB: 1024, overheadMB: 64, m: sidecar,
 			cs:   cgroupSample{workingSet: mib(652), statOK: true, limit: mib(768)},
-			want: mib(768) - mib(252) - (mib(704)-thresholdBytes(mib(704), pauseThresholdRatio))/4 - softLimitSlack, derived: true, wantNonGo: mib(252), wantHard: mib(768)},
-		// 4 GiB proxy mode: margin 204.8 + 16 MiB. The room is over 90% of
-		// the budget with 50 MiB not Go's, under it with 600.
-		{name: "4 GiB: never over 90% of the budget", limitMB: 4096, m: goFig(1500, 1200, 50, 1600),
-			cs:   cgroupSample{workingSet: mib(1650), statOK: true, limit: mib(4096)},
-			want: ninety(4096), derived: true, wantNonGo: mib(50), wantHard: mib(4096)},
+			want: room768, derived: true, wantNonGo: mib(252), wantHard: mib(768)},
+		// 4 GiB with 64 MiB ring buffer and 0 non-Go measured: room (3273.6 MiB)
+		// exceeds goMemTarget (3209.6 MiB), so goMemTarget caps the derived limit.
+		{name: "4 GiB: never over goMemTarget", limitMB: 4096, overheadMB: 64, m: goFig(1500, 1200, 50, 1600),
+			cs:   cgroupSample{workingSet: mib(1600), statOK: true, limit: mib(4096)},
+			want: fallbackTarget(4096, 64), derived: true, wantNonGo: 0, wantHard: mib(4096)},
 		{name: "4 GiB, 600 MiB not Go's", limitMB: 4096, m: goFig(1500, 1200, 50, 1600),
 			cs:   cgroupSample{workingSet: mib(2200), statOK: true, limit: mib(4096)},
-			want: mib(4096) - mib(600) - (mib(4096)-thresholdBytes(mib(4096), pauseThresholdRatio))/4 - softLimitSlack, derived: true, wantNonGo: mib(600), wantHard: mib(4096)},
-		// Live memory under the pause point, as recording ordinarily runs,
-		// on three budgets: under the room with 64 MiB to spare, or the 90%
-		// of the budget installed.
-		{name: "1 GiB sidecar, 560 MiB live: 570 MiB no GC can free, under the 708 MiB room with 64 MiB", limitMB: 1024, overheadMB: 64,
+			want: room4096Proxy(600), derived: true, wantNonGo: mib(600), wantHard: mib(4096)},
+		// 1 GiB sidecar with 560 MiB live (need 570 MiB -> floor 634 MiB > room 564 MiB):
+		// floor binds and flags short, still capped below goMemTarget (752 MiB).
+		{name: "1 GiB sidecar, 560 MiB live: 570 MiB no GC can free, floor binds over 564 MiB room", limitMB: 1024, overheadMB: 64,
 			m: goFig(600, 560, 10, 620), cs: cgroupSample{workingSet: mib(872), statOK: true, limit: mib(1024)},
-			want: mib(708), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
+			want: mib(570) + mib(64), derived: true, short: true, wantNonGo: mib(252), wantHard: mib(1024)},
 		{name: "2 GiB proxy mode, 1550 MiB live", limitMB: 2048, m: goFig(1580, 1550, 10, 1610),
 			cs:   cgroupSample{workingSet: mib(1660), statOK: true, limit: mib(2048)},
-			want: ninety(2048), derived: true, wantNonGo: mib(50), wantHard: mib(2048)},
+			want: fallbackTarget(2048, 0), derived: true, short: true, wantNonGo: mib(50), wantHard: mib(2048)},
+		{name: "2 GiB proxy mode, 1200 MiB live fits room", limitMB: 2048, m: goFig(1230, 1200, 10, 1260),
+			cs:   cgroupSample{workingSet: mib(1310), statOK: true, limit: mib(2048)},
+			want: room2048Proxy(50), derived: true, wantNonGo: mib(50), wantHard: mib(2048)},
 		{name: "4 GiB proxy mode, 3100 MiB live", limitMB: 4096, m: goFig(3150, 3100, 20, 3200),
 			cs:   cgroupSample{workingSet: mib(3250), statOK: true, limit: mib(4096)},
-			want: ninety(4096), derived: true, wantNonGo: mib(50), wantHard: mib(4096)},
-		// 512 MiB proxy mode, 20 MiB not Go's: margin 25.6 + 16 MiB, a room of
-		// 450.4 MiB; 365 MiB no GC can free.
-		{name: "512 MiB proxy mode, 360 MiB live", limitMB: 512, m: goFig(370, 360, 5, 380),
-			cs:   cgroupSample{workingSet: mib(400), statOK: true, limit: mib(512)},
-			want: mib(512) - mib(20) - (mib(512)-thresholdBytes(mib(512), pauseThresholdRatio))/4 - softLimitSlack, derived: true, wantNonGo: mib(20), wantHard: mib(512)},
-		// Go's live memory with its floor over the room, and the room over 90%
-		// of the budget: the budget, not the container, is what is short.
-		{name: "the floor over a room that is over 90% of the budget", limitMB: 4096, m: goFig(3820, 3800, 10, 3840),
+			want: room4096Proxy(50), derived: true, short: false, wantNonGo: mib(50), wantHard: mib(4096)},
+		{name: "512 MiB proxy mode, 250 MiB live fits room", limitMB: 512, m: goFig(260, 250, 5, 270),
+			cs:   cgroupSample{workingSet: mib(290), statOK: true, limit: mib(512)},
+			want: room512Proxy(20), derived: true, wantNonGo: mib(20), wantHard: mib(512)},
+		{name: "the floor over goMemTarget is capped at goMemTarget", limitMB: 4096, m: goFig(3820, 3800, 10, 3840),
 			cs:   cgroupSample{workingSet: mib(3890), statOK: true, limit: mib(4096)},
-			want: ninety(4096), derived: true, wantNonGo: mib(50), wantHard: mib(4096)},
-		// 350 MiB not Go's leaves Go 610 MiB; 610 MiB no GC can free: a floor
-		// of 674 MiB, under 90% of the budget (864 MiB).
-		{name: "a floor over the room, under 90% of the budget", limitMB: 1024, overheadMB: 64, m: goFig(610, 600, 0, 620),
+			want: fallbackTarget(4096, 0), derived: true, short: true, wantNonGo: mib(50), wantHard: mib(4096)},
+		{name: "a floor over the room, under goMemTarget", limitMB: 1024, overheadMB: 64, m: goFig(610, 600, 0, 620),
 			cs:   cgroupSample{workingSet: mib(970), statOK: true, limit: mib(1024)},
 			want: mib(610) + mib(64), derived: true, short: true, wantNonGo: mib(350), wantHard: mib(1024)},
-		{name: "a floor over the room and over 90% of the budget", limitMB: 1024, overheadMB: 64, m: goFig(810, 800, 0, 820),
+		{name: "a floor over the room and over goMemTarget", limitMB: 1024, overheadMB: 64, m: goFig(810, 800, 0, 820),
 			cs:   cgroupSample{workingSet: mib(1020), statOK: true, limit: mib(1024)},
-			want: ninety(960), derived: true, short: true, wantNonGo: mib(200), wantHard: mib(1024)},
-		// 700 MiB not Go's leaves Go 260 MiB; it holds 320 MiB no GC can free.
+			want: fallbackTarget(1024, 64), derived: true, short: true, wantNonGo: mib(200), wantHard: mib(1024)},
 		{name: "a container too small for Go's live memory", limitMB: 1024, overheadMB: 64, m: goFig(330, 300, 10, 360),
 			cs:   cgroupSample{workingSet: mib(1060), statOK: true, limit: mib(1024)},
 			want: mib(320) + mib(64), derived: true, short: true, wantNonGo: mib(700), wantHard: mib(1024)},
-		// The sidecar's 252 MiB not Go's, against --memory-limit: 90% of it,
-		// 864 MiB, would have Go's next GC due at 1116 MiB, over its 976 MiB
-		// ceiling.
 		{name: "no container limit: the room --memory-limit leaves Go", limitMB: 1024, overheadMB: 64, m: sidecar,
 			cs:   cgroupSample{workingSet: mib(652), statOK: true},
-			want: mib(708), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
+			want: mib(564), derived: true, wantNonGo: mib(252), wantHard: mib(1024)},
 		{name: "no container limit, short", limitMB: 1024, overheadMB: 64, m: goFig(330, 300, 10, 360),
 			cs:   cgroupSample{workingSet: mib(1060), statOK: true},
 			want: mib(320) + mib(64), derived: true, short: true, wantNonGo: mib(700), wantHard: mib(1024)},
 		{name: "memory.stat unreadable", limitMB: 1024, overheadMB: 64, m: sidecar,
 			cs:   cgroupSample{workingSet: mib(652), limit: mib(1024)},
-			want: ninety(960)},
+			want: fallbackTarget(1024, 64)},
 		{name: "runtime figures unreadable", limitMB: 1024, overheadMB: 64, m: goMemory{mapped: mib(400)},
 			cs:   cgroupSample{workingSet: mib(652), statOK: true, limit: mib(1024)},
-			want: ninety(960)},
+			want: fallbackTarget(1024, 64)},
 		{name: "a budget too small to record", limitMB: 512, overheadMB: 256, m: sidecar,
 			cs:   cgroupSample{workingSet: mib(652), statOK: true, limit: mib(512)},
-			want: ninety(256)},
+			want: fallbackTarget(512, 256)},
 	}
 	for _, tt := range tests {
 		// The budget run() judges against: the lower of the container's
@@ -1609,25 +1619,25 @@ func TestTheGuardDerivesTheSoftLimitFromTheContainer(t *testing.T) {
 		want   []int64
 		at     []time.Duration
 	}{
-		{name: "the first sample installs it", run: twoSamples, want: []int64{mib(708)}, at: []time.Duration{500 * ms}},
-		// 810 MiB no GC can free and 200 MiB not Go's: a floor over 90% of
-		// the budget, which is installed once.
-		{name: "Go's live memory with its floor over 90% of the budget", ws: mib(1020), m: &over90, run: twoSamples,
-			want: []int64{int64(float64(mib(960)) * 0.9)}, at: []time.Duration{500 * ms}},
+		{name: "the first sample installs it", run: twoSamples, want: []int64{mib(564)}, at: []time.Duration{500 * ms}},
+		// 810 MiB no GC can free and 200 MiB not Go's: a floor over goMemTarget (752 MiB),
+		// which is installed once.
+		{name: "Go's live memory with its floor over goMemTarget", ws: mib(1020), m: &over90, run: twoSamples,
+			want: []int64{evaluateMemory(0, mib(1024), mib(64)).goMemTarget}, at: []time.Duration{500 * ms}},
 		{name: "no container limit: the room --memory-limit leaves Go", limit: -1, run: twoSamples,
-			want: []int64{mib(708)}, at: []time.Duration{500 * ms}},
+			want: []int64{mib(564)}, at: []time.Duration{500 * ms}},
 		// The sidecar's limit is --memory-limit's: losing it leaves the room.
 		{name: "the container's limit stops being readable: the same room, from --memory-limit", run: 2200 * ms,
 			limits: []limitPhase{{1200 * ms, 0}},
-			want:   []int64{mib(708)}, at: []time.Duration{500 * ms}},
+			want:   []int64{mib(564)}, at: []time.Duration{500 * ms}},
 		{name: "a container limit read, then lost: the same room throughout", limit: -1, run: 3200 * ms,
 			limits: []limitPhase{{1200 * ms, mib(1024)}, {2200 * ms, 0}},
-			want:   []int64{mib(708)}, at: []time.Duration{500 * ms}},
+			want:   []int64{mib(564)}, at: []time.Duration{500 * ms}},
 		{name: "memory Go does not manage grows", phases: []phase{{from: 1200 * ms, ws: mib(752)}}, run: 2200 * ms,
-			want: []int64{mib(708), mib(608)}, at: []time.Duration{500 * ms, 1500 * ms}},
+			want: []int64{mib(564), mib(464)}, at: []time.Duration{500 * ms, 1500 * ms}},
 		{name: "memory Go does not manage shrinks", phases: []phase{{from: 1200 * ms, ws: mib(552)}}, run: 6700 * ms,
-			want: []int64{mib(708), mib(808)}, at: []time.Duration{500 * ms, 5500 * ms}},
-		{name: "memory Go does not manage moves by 3 MiB", run: 6200 * ms, want: []int64{mib(708)}, at: []time.Duration{500 * ms}, phases: []phase{
+			want: []int64{mib(564), mib(664)}, at: []time.Duration{500 * ms, 5500 * ms}},
+		{name: "memory Go does not manage moves by 3 MiB", run: 6200 * ms, want: []int64{mib(564)}, at: []time.Duration{500 * ms}, phases: []phase{
 			{from: 700 * ms, ws: mib(655)}, {from: 1200 * ms, ws: mib(649)}, {from: 1700 * ms, ws: mib(655)},
 			{from: 2200 * ms, ws: mib(649)}, {from: 2700 * ms, ws: mib(655)}, {from: 3200 * ms, ws: mib(649)},
 			{from: 3700 * ms, ws: mib(655)}, {from: 4200 * ms, ws: mib(649)}, {from: 4700 * ms, ws: mib(655)},
@@ -1678,12 +1688,12 @@ func TestTheFloorIsRaisedAtOnceOverARoomThatCameBack(t *testing.T) {
 	f := sidecarMemory()
 	g := fakeGuard(t, 1024, 64, f)
 	simulate(t, g, 2500*ms, phases(f,
-		// 200 MiB more not Go's: a room of 508 MiB.
+		// 200 MiB more not Go's: a room of 364 MiB.
 		phase{from: 1000 * ms, ws: mib(852), m: goFig(350, 200, 20, 400)},
 		// Back to 252 MiB not Go's, and live memory grown: 490 MiB no GC can
-		// free, a floor of 554 MiB over the 508 MiB installed.
+		// free, a floor of 554 MiB over the 364 MiB installed -> jumps straight back to 564 MiB room.
 		phase{from: 2000 * ms, ws: mib(782), m: goFig(500, 470, 10, 530)}))
-	want, at := []int64{mib(708), mib(508), mib(708)}, []time.Duration{500 * ms, 1000 * ms, 2000 * ms}
+	want, at := []int64{mib(564), mib(364), mib(564)}, []time.Duration{500 * ms, 1000 * ms, 2000 * ms}
 	if len(f.installs) != 3 || len(f.installAt) != 3 {
 		t.Fatalf("installed %v at %v; want %v at %v", f.installs, f.installAt, want, at)
 	}
@@ -1703,7 +1713,9 @@ func TestTheFloorIsRaisedAtOnceOverARoomThatCameBack(t *testing.T) {
 // reported at Info, as the first one was.
 func TestWhereNoLimitIsDerivedTheBudgets90PercentIsInstalledOnce(t *testing.T) {
 	ms := time.Millisecond
-	ninety := func(mb int64) int64 { return int64(float64(mib(mb)) * 0.9) }
+	fallbackTarget := func(limitMB, ringMB int64) int64 {
+		return evaluateMemory(0, mib(limitMB), mib(ringMB)).goMemTarget
+	}
 	unreadable := func(noStat, noRuntime bool) *fakeMemory {
 		f := sidecarMemory()
 		f.noStat, f.m.ok = noStat, !noRuntime
@@ -1726,24 +1738,24 @@ func TestWhereNoLimitIsDerivedTheBudgets90PercentIsInstalledOnce(t *testing.T) {
 		want            []int64
 		at              []time.Duration
 		// The Info lines that set a derived GOMEMLIMIT, by time: the first
-		// derived install, and each that follows a 90% install. nil: none.
+		// derived install, and each that follows a fallback install. nil: none.
 		infoAt []time.Duration
 	}{
 		{name: "memory.stat unreadable", limitMB: 1024, ringMB: 64, f: unreadable(true, false), run: 2200 * ms,
-			want: []int64{ninety(960)}, at: []time.Duration{500 * ms}},
+			want: []int64{fallbackTarget(1024, 64)}, at: []time.Duration{500 * ms}},
 		{name: "the runtime's figures unreadable", limitMB: 1024, ringMB: 64, f: unreadable(false, true), run: 2200 * ms,
-			want: []int64{ninety(960)}, at: []time.Duration{500 * ms}},
+			want: []int64{fallbackTarget(1024, 64)}, at: []time.Duration{500 * ms}},
 		{name: "proxy mode, memory.stat unreadable", limitMB: 1024, f: unreadable(true, false), run: 2200 * ms,
-			want: []int64{ninety(1024)}, at: []time.Duration{500 * ms}},
+			want: []int64{fallbackTarget(1024, 0)}, at: []time.Duration{500 * ms}},
 		{name: "memory.stat unreadable, the ring buffer grows", limitMB: 1024, ringMB: 64, f: unreadable(true, false),
-			ringAt: 1200 * ms, run: 3200 * ms, want: []int64{ninety(960), ninety(896)}, at: []time.Duration{500 * ms, 1500 * ms}},
+			ringAt: 1200 * ms, run: 3200 * ms, want: []int64{fallbackTarget(1024, 64), fallbackTarget(1024, 128)}, at: []time.Duration{500 * ms, 1500 * ms}},
 		{name: "a budget too small to record", limitMB: 300, ringMB: 64, f: tooSmall(), run: 2200 * ms,
-			want: []int64{ninety(236)}, at: []time.Duration{500 * ms}},
+			want: []int64{minGoMemLimitBytes}, at: []time.Duration{500 * ms}},
 		{name: "a budget too small to record, the ring buffer grows", limitMB: 300, ringMB: 64, f: tooSmall(),
-			ringAt: 1200 * ms, run: 3200 * ms, want: []int64{ninety(236), ninety(172)}, at: []time.Duration{500 * ms, 1500 * ms}},
+			ringAt: 1200 * ms, run: 3200 * ms, want: []int64{minGoMemLimitBytes, minGoMemLimitBytes}, at: []time.Duration{500 * ms, 1500 * ms}},
 		{name: "memory.stat lost, back, and lost again", limitMB: 1024, ringMB: 64, f: sidecarMemory(), run: 4200 * ms,
 			stats: []statPhase{{1200 * ms, true}, {2200 * ms, false}, {3200 * ms, true}},
-			want:  []int64{mib(708), ninety(960), mib(708), ninety(960)}, at: []time.Duration{500 * ms, 1500 * ms, 2500 * ms, 3500 * ms},
+			want:  []int64{mib(564), fallbackTarget(1024, 64), mib(564), fallbackTarget(1024, 64)}, at: []time.Duration{500 * ms, 1500 * ms, 2500 * ms, 3500 * ms},
 			infoAt: []time.Duration{500 * ms, 2500 * ms}},
 	}
 	for _, tt := range tests {
@@ -1903,9 +1915,9 @@ func TestTooSmallIsReportedOnlyWhenPausedRecordingDoesNotFit(t *testing.T) {
 			case "both":
 				source, raise = "--memory-limit and container", "--memory-limit and the container's memory limit"
 			}
-			if c["go_mem_limit_bytes"] != mib(384) || c["go_room_bytes"] != mib(260) || c["go_live_memory_bytes"] != mib(320) ||
+			if c["go_mem_limit_bytes"] != mib(384) || c["go_room_bytes"] != mib(116) || c["go_live_memory_bytes"] != mib(320) ||
 				c["limit_bytes"] != mib(1024) || c["limit_source"] != source || c["non_go_memory_bytes"] != mib(700) {
-				t.Errorf("too-small line's sizes %v; want GOMEMLIMIT 384 MiB over a 260 MiB room, 320 MiB live, 1024 MiB limit from %s, 700 MiB not Go's", c, source)
+				t.Errorf("too-small line's sizes %v; want GOMEMLIMIT 384 MiB over a 116 MiB room, 320 MiB live, 1024 MiB limit from %s, 700 MiB not Go's", c, source)
 			}
 			if !strings.HasSuffix(lines[0].Message, "; raise "+raise) {
 				t.Errorf("too-small line %q; want it to advise raising %s", lines[0].Message, raise)
@@ -1923,9 +1935,9 @@ func TestTheGuardBudgetsAgainstTheLowerOfTheContainersLimitAndTheFlag(t *testing
 	// --memory-limit 1024 MiB with a 64 MiB ring buffer. Against a 768 MiB
 	// container: pause point 627.2 MiB, ceiling 732.8 MiB; against 1024 MiB:
 	// 832 and 976 MiB. 252 MiB not Go's in each.
-	heldOver := withGoal(goFig(400, 390, 0, 410), 780) // held 652 MiB
+	heldOver := withGoal(goFig(400, 390, 0, 410), 780) // held 652 MiB, need 400 MiB -> floor 464 MiB
 	nextOver := withGoal(goFig(450, 200, 0, 448), 600) // held 450 MiB; working set 700, next GC due at 850
-	room768 := mib(768) - mib(252) - (mib(704)-thresholdBytes(mib(704), pauseThresholdRatio))/4 - softLimitSlack
+	room768 := evaluateMemory(0, mib(768), mib(64)).pauseThreshold + mib(64) - mib(252) - softLimitSlack
 	tests := []struct {
 		name      string
 		container int64
@@ -1934,12 +1946,12 @@ func TestTheGuardBudgetsAgainstTheLowerOfTheContainersLimitAndTheFlag(t *testing
 		pause     bool
 		install   int64
 	}{
-		{name: "a 768 MiB container: held memory over its pause point", container: mib(768), ws: mib(662), m: heldOver, pause: true, install: room768},
+		{name: "a 768 MiB container: held memory over its pause point", container: mib(768), ws: mib(662), m: heldOver, pause: true, install: mib(400) + mib(64)},
 		{name: "a 768 MiB container: the next GC due over its ceiling", container: mib(768), ws: mib(700), m: nextOver, pause: true, install: room768},
-		{name: "a 2 GiB container: held memory under the pause point", container: mib(2048), ws: mib(662), m: heldOver, install: mib(708)},
-		{name: "a 2 GiB container: the working set under the pause point", container: mib(2048), ws: mib(700), m: nextOver, install: mib(708)},
-		{name: "no container limit: held memory under the pause point", ws: mib(662), m: heldOver, install: mib(708)},
-		{name: "no container limit: the working set under the pause point", ws: mib(700), m: nextOver, install: mib(708)},
+		{name: "a 2 GiB container: held memory under the pause point", container: mib(2048), ws: mib(662), m: heldOver, install: mib(564)},
+		{name: "a 2 GiB container: the working set under the pause point", container: mib(2048), ws: mib(700), m: nextOver, install: mib(564)},
+		{name: "no container limit: held memory under the pause point", ws: mib(662), m: heldOver, install: mib(564)},
+		{name: "no container limit: the working set under the pause point", ws: mib(700), m: nextOver, install: mib(564)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2087,18 +2099,19 @@ func TestATooSmallContainerIsReportedOnceEachWay(t *testing.T) {
 	// Paused from 500 ms, sampled every 500 ms: collected again at 5.5 s,
 	// reported at 6 s.
 	simulate(t, g, 9*time.Second, phases(f,
-		// 190 MiB no GC can free: a floor of 254 MiB, within the 260 MiB room
-		// but not by softLimitRaiseStep.
-		phase{from: 6500 * ms, ws: mib(700 + 240), m: goFig(230, 190, 10, 240)},
+		// 556 MiB not Go's -> room = 832 - 556 - 16 = 260 MiB.
+		// 190 MiB no GC can free: floor 254 MiB <= room 260 MiB < floor+16 MiB
+		// (270 MiB), exercising the softLimitRaiseStep hysteresis band.
+		phase{from: 6500 * ms, ws: mib(556 + 240), m: goFig(230, 190, 10, 240)},
 		phase{from: 7000 * ms, ws: mib(1060), m: goFig(330, 300, 10, 360)},
-		// 252 MiB not Go's: a room of 708 MiB.
+		// 252 MiB not Go's: a room of 564 MiB.
 		phase{from: 7500 * ms, ws: mib(252 + 360), m: goFig(330, 300, 10, 360)}))
 	if lines := tooSmallLines(logs); len(lines) != 1 || lines[0].Time.Sub(simStart) != 6000*ms {
 		t.Errorf("%d too-small lines; want one, at 6 s", len(lines))
 	}
 	room := logs.FilterMessageSnippet("has room for the keploy-agent's live Go memory plus 64 MiB again").All()
-	if len(room) != 1 || room[0].Time.Sub(simStart) != 7500*ms || room[0].ContextMap()["go_room_bytes"] != mib(708) {
-		t.Errorf("%d room-again lines; want one, at 7.5 s, with the 708 MiB room", len(room))
+	if len(room) != 1 || room[0].Time.Sub(simStart) != 7500*ms || room[0].ContextMap()["go_room_bytes"] != mib(564) {
+		t.Errorf("%d room-again lines; want one, at 7.5 s, with the 564 MiB room", len(room))
 	} else if c := room[0].ContextMap(); c["limit_bytes"] != mib(1024) || c["limit_source"] != "--memory-limit and container" {
 		t.Errorf("room-again line's limit_bytes %v, limit_source %v; want 1024 MiB from both", c["limit_bytes"], c["limit_source"])
 	}
@@ -2126,8 +2139,8 @@ func TestTheCeilingRuleLeavesAHeapItsSoftLimitHoldsAlone(t *testing.T) {
 	if edges, _ := simulate(t, g, twoSamples, nil); len(edges) != 0 || f.forced() != 0 {
 		t.Errorf("pause edges %v, %d forced collections; want none", edges, f.forced())
 	}
-	if len(f.installs) != 1 || f.installs[0] != mib(708) {
-		t.Errorf("installed %v; want 708 MiB", f.installs)
+	if len(f.installs) != 1 || f.installs[0] != mib(564) {
+		t.Errorf("installed %v; want 564 MiB", f.installs)
 	}
 }
 
@@ -2154,8 +2167,13 @@ func TestRealSoftLimitKeepsTheWorkingSetUnderTheContainerLimit(t *testing.T) {
 	<-done
 	forced := forcedGCs() - f0
 	runtime.KeepAlive(live)
-	if want := mib(512) - mib(120) - (mib(512)-thresholdBytes(mib(512), pauseThresholdRatio))/4 - softLimitSlack; soft != want {
-		t.Fatalf("soft limit %d; want %d", soft, want)
+	// With 230 MiB live (+ ~10 MiB Go runtime outside heap) and 120 MiB non-Go
+	// in a 512 MiB container: rawPause = 409.6 MiB -> room = 273.6 MiB, while
+	// floorBytes = need + 64 MiB (~304 MiB) is installed; either way the working
+	// set stays well under the 512 MiB container limit without pausing.
+	wantRoom := evaluateMemory(0, mib(512), 0).pauseThreshold - mib(120) - softLimitSlack
+	if soft < wantRoom || soft > evaluateMemory(0, mib(512), 0).goMemTarget {
+		t.Fatalf("soft limit %d MiB outside [%d, %d] MiB", soft>>20, wantRoom>>20, evaluateMemory(0, mib(512), 0).goMemTarget>>20)
 	}
 	if maxWS() >= mib(512) {
 		t.Errorf("the working set reached %d MiB, the container's 512 MiB limit", maxWS()>>20)
@@ -2178,13 +2196,13 @@ func TestTheDerivedLimitIsInForceFromTheStart(t *testing.T) {
 		want, limit int64
 		source      string
 	}{
-		// Its own budget, margin 35.2 + 16 MiB.
+		// Its own budget: rawPause (768 MiB container, 64 MiB ring) - 252 MiB - 16 MiB.
 		{name: "a 768 MiB container under the 1024 MiB --memory-limit", container: mib(768),
-			want:  mib(768) - mib(252) - (mib(704)-thresholdBytes(mib(704), pauseThresholdRatio))/4 - softLimitSlack,
+			want:  evaluateMemory(0, mib(768), mib(64)).pauseThreshold + mib(64) - mib(252) - softLimitSlack,
 			limit: mib(768), source: "container"},
 		{name: "a container limit equal to --memory-limit", container: mib(1024),
-			want: mib(708), limit: mib(1024), source: "--memory-limit and container"},
-		{name: "no container limit", want: mib(708), limit: mib(1024), source: "--memory-limit"},
+			want: mib(564), limit: mib(1024), source: "--memory-limit and container"},
+		{name: "no container limit", want: mib(564), limit: mib(1024), source: "--memory-limit"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := sidecarMemory()
@@ -2224,10 +2242,10 @@ func TestGoMemoryBudgetIsTheBudgetNotTheFittedLimit(t *testing.T) {
 		m               goMemory
 		want            int64
 	}{
-		{name: "1 GiB sidecar: GOMEMLIMIT fitted to 708 MiB", limitMB: 1024, ringMB: 64, container: mib(1024), want: int64(float64(mib(960)) * 0.9)},
-		{name: "a 768 MiB container under --memory-limit", limitMB: 1024, ringMB: 64, container: mib(768), want: int64(float64(mib(704)) * 0.9)},
-		{name: "no container limit", limitMB: 1024, ringMB: 64, want: int64(float64(mib(960)) * 0.9)},
-		// 90% of 70 MiB is 63 MiB.
+		{name: "1 GiB sidecar: GOMEMLIMIT fitted to 564 MiB", limitMB: 1024, ringMB: 64, container: mib(1024), want: evaluateMemory(0, mib(1024), mib(64)).goMemTarget},
+		{name: "a 768 MiB container under --memory-limit", limitMB: 1024, ringMB: 64, container: mib(768), want: evaluateMemory(0, mib(768), mib(64)).goMemTarget},
+		{name: "no container limit", limitMB: 1024, ringMB: 64, want: evaluateMemory(0, mib(1024), mib(64)).goMemTarget},
+		// pauseThreshold(70 MiB) - 16 MiB = 40 MiB < 64 MiB floor.
 		{name: "a 70 MiB proxy budget: floored at 64 MiB", limitMB: 70, ws: mib(40), m: goFig(20, 10, 2, 30), want: minGoMemLimitBytes},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

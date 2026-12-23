@@ -30,6 +30,11 @@ func TestAMockTheManagerDropsAsItIsHandedOverIsSaidLost(t *testing.T) {
 	}{
 		{"memory pressure", func(m *syncMock.SyncMockManager, ch chan *models.Mock) {
 			m.SetOutputChannel(ch)
+			m.SetFirstRequestSignaled()
+			past := time.Now().Add(-time.Hour)
+			for range models.StartupMockTestCaseWindow {
+				m.ResolveRange(past, past, "", true, false)
+			}
 			m.SetMemoryPressure(true)
 		}, true},
 		{"output closed", func(m *syncMock.SyncMockManager, ch chan *models.Mock) {
@@ -168,6 +173,11 @@ func TestAMockTheManagerDropsIsSpannedOverItsTimesAndClearsPendingWork(t *testin
 		}, syncMock.MockDroppedOutputFull, true},
 		{"memory pressure", func(_ *testing.T, m *syncMock.SyncMockManager) {
 			m.SetOutputChannel(make(chan *models.Mock, 1))
+			m.SetFirstRequestSignaled()
+			past := time.Now().Add(-time.Hour)
+			for range models.StartupMockTestCaseWindow {
+				m.ResolveRange(past, past, "", true, false)
+			}
 			m.SetMemoryPressure(true)
 		}, syncMock.MockDroppedUnderPressure, false},
 	} {

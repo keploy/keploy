@@ -47,6 +47,10 @@ func TestAddMockSaysWhatItDidWithEachMock(t *testing.T) {
 	t.Run("memory pressure", func(t *testing.T) {
 		core, logs := observer.New(zapcore.DebugLevel)
 		m := New(zap.New(core))
+		// Advance past the startup window so this subtest exercises ordinary
+		// per-test pressure drops (startup-window mocks are kept up to budget).
+		m.firstReqSeen = true
+		m.resolvedTestCount = models.StartupMockTestCaseWindow
 		ch := make(chan *models.Mock, 4)
 		m.SetOutputChannel(ch)
 		m.SetMemoryPressure(true)
@@ -65,6 +69,7 @@ func TestAddMockSaysWhatItDidWithEachMock(t *testing.T) {
 		if got := m.AddMock(session); got != MockTaken {
 			t.Fatalf("a session mock asked under pressure: %q, want it taken", got)
 		}
+		m.FlushOwnedWindows()
 		if got := <-ch; got != session {
 			t.Fatalf("the output got %v, want the session mock", got)
 		}
@@ -424,7 +429,10 @@ func noDrops(t *testing.T, d SessionDrops) {
 // one session's stop is not the next one's loss. A mock dropped is in its
 // count alone, not also among those added.
 func TestASessionReportsItsOwnDrops(t *testing.T) {
-	m := New(zap.NewNop())
+	m := New(zap.New(zapcore.NewNopCore()))
+	// Advance past the startup window so per-test mocks during pressure drop.
+	m.firstReqSeen = true
+	m.resolvedTestCount = models.StartupMockTestCaseWindow
 	session := func(prefix string) (pressure, closed *models.Mock) {
 		t.Helper()
 		m.SetOutputChannel(make(chan *models.Mock, 4))

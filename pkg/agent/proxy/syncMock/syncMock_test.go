@@ -27,6 +27,8 @@ func TestMemoryPressureKeepsCalmCapturedMocksDropsPressureRequestMocks(t *testin
 	calmTime := time.Now().Add(-10 * time.Second)
 
 	mgr := &SyncMockManager{
+		firstReqSeen:      true,
+		resolvedTestCount: models.StartupMockTestCaseWindow,
 		buffer: []*models.Mock{
 			{Spec: models.MockSpec{ReqTimestampMock: calmTime}},
 			{Spec: models.MockSpec{ReqTimestampMock: calmTime}},
@@ -85,7 +87,10 @@ func TestAPauseCostsTheMocksOfRequestsMadeDuringItWhenEverTheyAreDecoded(t *test
 	ofConnection := func(at time.Time) *models.Mock {
 		return &models.Mock{Spec: models.MockSpec{ReqTimestampMock: at, Metadata: map[string]string{"type": "connection"}}}
 	}
-	mgr := &SyncMockManager{}
+	mgr := &SyncMockManager{
+		firstReqSeen:      true,
+		resolvedTestCount: models.StartupMockTestCaseWindow,
+	}
 
 	mgr.SetMemoryPressure(true)
 	during := time.Now()
@@ -1758,6 +1763,8 @@ func TestSetMemoryPressurePreservesStartupMocks(t *testing.T) {
 	pressureCaptured := &models.Mock{Spec: models.MockSpec{ReqTimestampMock: inPressure}}
 
 	mgr := withPressure(pressureRange{start: now.Add(-4 * time.Second), end: now.Add(-2 * time.Second)})
+	mgr.firstReqSeen = true
+	mgr.resolvedTestCount = models.StartupMockTestCaseWindow
 	mgr.buffer = []*models.Mock{pressureCaptured, startup}
 
 	mgr.SetMemoryPressure(true)

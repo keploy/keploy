@@ -384,6 +384,15 @@ func loseMockForOutput(prefix string) {
 func loseMockToPressure(t *testing.T, prefix string) {
 	t.Helper()
 	mgr := syncmgr.Get()
+	// Advance past the startup window using an old timestamp and empty test
+	// name (matching leaveOutOnGlobalManager) so this helper exercises
+	// post-startup per-test pressure drops without colliding with later tests'
+	// recentWindows at now-1m.
+	mgr.SetFirstRequestSignaled()
+	past := time.Now().Add(-time.Hour)
+	for range models.StartupMockTestCaseWindow {
+		mgr.ResolveRange(past, past, "", true, false)
+	}
 	mgr.SetMemoryPressure(true)
 	defer mgr.SetMemoryPressure(false)
 	m := &models.Mock{Kind: models.Kind("Kafka"), ConnectionID: prefix + "-pressure"}
