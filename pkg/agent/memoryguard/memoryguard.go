@@ -174,6 +174,19 @@ type guard struct {
 	// again only when the ring buffer's size (lastOverhead) changes.
 	goMemAligned bool
 	lastOverhead int64
+	// prevRefaultFile records the previous sample's cgroup v2
+	// workingset_refault_file count (when available) so the ceiling backstop
+	// can distinguish genuinely hot/thrashing executable or file pages from
+	// plain cold page cache (spill files, large ELF reads) that the kernel
+	// reclaims without OOM-killing.
+	prevRefaultFile    int64
+	hasPrevRefaultFile bool
+	// backstopPaused records that the current pause was entered solely due to
+	// the raw-workingSet ceiling backstop (refault_at_ceiling or
+	// raw_ceiling_no_refault_stat) so resume requires real hysteresis instead
+	// of flapping on a single flat-refault or 1-byte-below-ceiling tick.
+	backstopPaused bool
+	lastRefaultAt  time.Time
 	// One-time log latches, so a persistent misconfiguration is reported
 	// once, not on every sample.
 	goMemFlooredLogged, nonViableLogged, containerUnderFlagLogged bool
@@ -205,10 +218,12 @@ var goMemorySampleNames = [...]string{
 
 // cgroupSample is one reading of the container's cgroup.
 type cgroupSample struct {
-	workingSet int64 // memory.current less inactive_file, as kubectl top reports it
-	activeFile int64 // active_file: page cache, which the kernel reclaims before it OOM-kills
-	statOK     bool  // memory.stat was read: activeFile is known
-	limit      int64 // the cgroup's memory limit; 0: none (or unreadable)
+	workingSet  int64 // memory.current less inactive_file, as kubectl top reports it
+	activeFile  int64 // active_file: page cache, which the kernel reclaims before it OOM-kills
+	refaultFile int64 // workingset_refault_file (cgroup v2): rises when hot file pages are evicted and faulted back in
+	statOK      bool  // memory.stat was read: activeFile is known
+	refaultOK   bool  // workingset_refault_file was present in memory.stat
+	limit       int64 // the cgroup's memory limit; 0: none (or unreadable)
 }
 
 // readGoMemoryStats reads goMemory from runtime/metrics; any figure the
@@ -243,12 +258,16 @@ func (m goMemory) unmarked() int64 {
 
 // heldAndNext judges a working-set sample by what the Go runtime reports of
 // its heap:
-//   - held is the working set less what no collection has found live: the heap
-//     objects beyond what the last GC marked live (its garbage, and everything
-//     allocated since it) and the free heap. What is left is what the last GC
-//     found live plus all the memory a collection cannot free: Go's own
-//     non-heap memory, heap fragmentation, and memory Go does not manage. Every
-//     GC, the runtime's own or forced, brings it up to date.
+//   - held is the memory the kernel cannot reclaim (workingSet less its active
+//     page cache, activeFile) minus what no Go collection has found live: the
+//     heap objects beyond what the last GC marked live (its garbage, and
+//     everything allocated since it) and the free heap. What is left is what
+//     the last GC found live plus all non-reclaimable memory a collection
+//     cannot free: Go's own non-heap memory, heap fragmentation, and anonymous
+//     or kernel memory Go does not manage. Subtracting activeFile matches next
+//     and deriveSoftLimit so cold page cache from reading app ELF binaries or
+//     spill files does not pause recording; hot file cache that actually
+//     thrashes is caught by the refault-gated ceiling backstop in sample().
 //   - next is the memory the kernel cannot reclaim (the working set less its
 //     active page cache, activeFile) by the time the runtime's next GC is due:
 //     the heap grows into its free memory first, then on to its goal.
@@ -260,7 +279,7 @@ func heldAndNext(workingSet, activeFile int64, m goMemory) (held, next int64) {
 	if !m.ok {
 		return workingSet, workingSet
 	}
-	held = max(workingSet-m.unmarked()-m.free, 0)
+	held = max(workingSet-activeFile-m.unmarked()-m.free, 0)
 	next = max(workingSet-activeFile, 0) + max(m.goal-m.objects-m.free, 0)
 	return held, next
 }
@@ -636,6 +655,10 @@ func (g *guard) sample() (next time.Duration, more bool) {
 	// the previous working-set-vs-limit behaviour. The limit is the
 	// container's where that is under --memory-limit (budget).
 	dec := g.decide(cs)
+	if cs.refaultOK && !g.hasPrevRefaultFile {
+		g.prevRefaultFile = cs.refaultFile
+		g.hasPrevRefaultFile = true
+	}
 	goMemoryBudget.Store(dec.goMemTarget)
 
 	// GOMEMLIMIT: the room the budget leaves Go once the memory Go does
@@ -720,11 +743,54 @@ func (g *guard) sample() (next time.Duration, more bool) {
 	// waits, the guard samples every bandCheckInterval.
 	held, nextGC := heldAndNext(currentBytes, cs.activeFile, m)
 	heldEff, nextEff := max(held-dec.overhead, 0), max(nextGC-dec.overhead, 0)
-	if heldEff >= dec.pauseThreshold || (dec.effCurrent >= dec.pauseThreshold && nextEff >= dec.ceiling) {
-		g.enterPressure(now, dec,
+
+	// Refault-gated raw-workingSet OOM backstop: subtracting activeFile from
+	// held prevents cold file cache (ELF reads, spill files) from pausing
+	// recording, while keeping real OOM protection if active_file holds hot
+	// pages (such as executable .text) that are actively thrashing. When
+	// workingset_refault_file is available (cgroup v2), fire the raw-ceiling
+	// backstop only when refaults rose since the previous sample; when the
+	// stat is unavailable (e.g. cgroup v1), keep the conservative raw ceiling
+	// check and record that in the pause log.
+	refaultRising := false
+	if cs.refaultOK {
+		if g.hasPrevRefaultFile && cs.refaultFile > g.prevRefaultFile {
+			refaultRising = true
+			g.lastRefaultAt = now
+		}
+		g.prevRefaultFile = cs.refaultFile
+		g.hasPrevRefaultFile = true
+	}
+	rawCeilingBackstop := false
+	backstopReason := ""
+	if dec.effCurrent >= dec.ceiling {
+		if cs.refaultOK {
+			if refaultRising {
+				rawCeilingBackstop = true
+				backstopReason = "refault_at_ceiling"
+			}
+		} else {
+			rawCeilingBackstop = true
+			backstopReason = "raw_ceiling_no_refault_stat"
+		}
+	}
+
+	normalPause := heldEff >= dec.pauseThreshold || (dec.effCurrent >= dec.pauseThreshold && nextEff >= dec.ceiling)
+	if normalPause || rawCeilingBackstop {
+		g.backstopPaused = g.backstopPaused || (rawCeilingBackstop && !normalPause)
+		why := []zap.Field{
 			zap.Int64("held_memory_bytes", heldEff),
 			zap.Int64("working_set_at_next_gc_bytes", nextEff),
-			zap.Int64("ceiling_bytes", dec.ceiling))
+			zap.Int64("ceiling_bytes", dec.ceiling),
+			zap.Int64("active_file_bytes", cs.activeFile),
+		}
+		if backstopReason != "" {
+			why = append(why,
+				zap.String("backstop_reason", backstopReason),
+				zap.Int64("workingset_refault_file", cs.refaultFile),
+				zap.Bool("refault_stat_ok", cs.refaultOK))
+		}
+		g.enterPressure(now, dec, why...)
 		return defaultCheckInterval, true
 	}
 
@@ -736,7 +802,8 @@ func (g *guard) sample() (next time.Duration, more bool) {
 				zap.Int64("held_memory_bytes", heldEff),
 				zap.Int64("working_set_at_next_gc_bytes", nextEff),
 				zap.Int64("pause_threshold_bytes", dec.pauseThreshold),
-				zap.Int64("ceiling_bytes", dec.ceiling))
+				zap.Int64("ceiling_bytes", dec.ceiling),
+				zap.Int64("active_file_bytes", cs.activeFile))
 			g.overLogged = true
 		}
 	} else {
@@ -744,8 +811,15 @@ func (g *guard) sample() (next time.Duration, more bool) {
 	}
 
 	// Resume once held memory is back at the resume point, and the
-	// working set too unless the next GC is due under the ceiling.
-	if g.underPressure && heldEff <= dec.resumeThreshold &&
+	// working set too unless the next GC is due under the ceiling. When
+	// paused by the raw-ceiling backstop, require hysteresis before resuming:
+	// with workingset_refault_file (cgroup v2), wait for reclaimCooldown of
+	// flat refaults (or effCurrent <= resumeThreshold); without it (cgroup v1),
+	// wait until effCurrent <= resumeThreshold so a 1-byte dip below ceiling
+	// cannot flap pause/resume on every tick.
+	backstopReady := !g.backstopPaused || dec.effCurrent <= dec.resumeThreshold ||
+		(cs.refaultOK && !g.lastRefaultAt.IsZero() && now.Sub(g.lastRefaultAt) >= reclaimCooldown)
+	if g.underPressure && backstopReady && heldEff <= dec.resumeThreshold &&
 		(dec.effCurrent <= dec.resumeThreshold || nextEff < dec.ceiling) {
 		g.resetPressure()
 		g.logger.Info("Cleared keploy-agent memory pressure after memory recovered",
@@ -803,6 +877,10 @@ func (g *guard) sampleSoftLimit() {
 		return
 	}
 	dec := g.decide(cs)
+	if cs.refaultOK && !g.hasPrevRefaultFile {
+		g.prevRefaultFile = cs.refaultFile
+		g.hasPrevRefaultFile = true
+	}
 	goMemoryBudget.Store(dec.goMemTarget)
 	if sl := deriveSoftLimit(dec, cs, m); sl.derived {
 		g.applySoftLimit(sl, g.timeNow())
@@ -920,6 +998,8 @@ func (g *guard) applySoftLimit(s softLimit, now time.Time) {
 
 func (g *guard) resetPressure() {
 	g.underPressure = false
+	g.backstopPaused = false
+	g.lastRefaultAt = time.Time{}
 	applyPausedState(false)
 }
 
@@ -1008,27 +1088,35 @@ func readMemoryCurrent(path string) (int64, error) {
 	return currentBytes, nil
 }
 
-// readPageCache returns the cgroup's inactive_file and active_file from the
-// memory.stat beside memCurrentPath (both cgroup versions name them so);
-// ok is false when memory.stat cannot be read.
-func readPageCache(memCurrentPath string) (inactiveFile, activeFile int64, ok bool) {
+// readPageCache returns the cgroup's inactive_file, active_file, and cgroup v2
+// workingset_refault_file from the memory.stat beside memCurrentPath; ok is
+// false when memory.stat cannot be read, and refaultOK is true only when a
+// valid non-negative workingset_refault_file line is present.
+func readPageCache(memCurrentPath string) (inactiveFile, activeFile, refaultFile int64, ok, refaultOK bool) {
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(memCurrentPath), "memory.stat"))
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, 0, false, false
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		name, value, found := strings.Cut(line, " ")
-		if !found || (name != "inactive_file" && name != "active_file") {
+		if !found {
 			continue
 		}
-		n, _ := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if name == "inactive_file" {
+		switch name {
+		case "inactive_file":
+			n, _ := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 			inactiveFile = n
-		} else {
+		case "active_file":
+			n, _ := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 			activeFile = n
+		case "workingset_refault_file":
+			if n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil && n >= 0 {
+				refaultFile = n
+				refaultOK = true
+			}
 		}
 	}
-	return inactiveFile, activeFile, true
+	return inactiveFile, activeFile, refaultFile, true, refaultOK
 }
 
 // readCgroupSample reads the container's working set:
@@ -1040,17 +1128,23 @@ func readPageCache(memCurrentPath string) (inactiveFile, activeFile int64, ok bo
 // If memory.stat is unavailable the raw memory.current value is the working
 // set, so the guard still functions (conservatively), and statOK is false.
 //
-// It also reads the active page cache, and the memory limit from limitPath: a
-// byte count, "max" (cgroup v2: none), or a count at or over
-// unlimitedCgroupBytes (cgroup v1's "none") reads as no limit (0), as does an
-// unreadable file.
+// It also reads the active page cache, workingset_refault_file (cgroup v2),
+// and the memory limit from limitPath: a byte count, "max" (cgroup v2: none),
+// or a count at or over unlimitedCgroupBytes (cgroup v1's "none") reads as no
+// limit (0), as does an unreadable file.
 func readCgroupSample(memCurrentPath, limitPath string) (cgroupSample, error) {
 	currentBytes, err := readMemoryCurrent(memCurrentPath)
 	if err != nil {
 		return cgroupSample{}, err
 	}
-	inactiveFile, activeFile, statOK := readPageCache(memCurrentPath)
-	s := cgroupSample{workingSet: max(currentBytes-inactiveFile, 0), activeFile: activeFile, statOK: statOK}
+	inactiveFile, activeFile, refaultFile, statOK, refaultOK := readPageCache(memCurrentPath)
+	s := cgroupSample{
+		workingSet:  max(currentBytes-inactiveFile, 0),
+		activeFile:  activeFile,
+		refaultFile: refaultFile,
+		statOK:      statOK,
+		refaultOK:   refaultOK,
+	}
 	if data, err := os.ReadFile(limitPath); err == nil {
 		if n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64); err == nil && n > 0 && n < unlimitedCgroupBytes {
 			s.limit = n
