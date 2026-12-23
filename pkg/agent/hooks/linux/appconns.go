@@ -192,7 +192,28 @@ func (h *Hooks) CaptureLosses() models.CaptureLosses {
 	out = append(out, h.udpLosses()...)
 	out = append(out, h.unseenLosses()...)
 	out = append(out, h.skipLosses()...)
-	return append(out, h.dnsSlotOverflowLosses()...)
+	out = append(out, h.dnsSlotOverflowLosses()...)
+	return append(out, h.v6onlyBypassLosses()...)
+}
+
+// v6onlyBypassLosses reports IPV6_V6ONLY connections in record mode that
+// k_connect6 passed through live because proxy_info.ip6 was IPv4-mapped (not
+// native IPv6), so those calls are never silently unrecorded.
+func (h *Hooks) v6onlyBypassLosses() models.CaptureLosses {
+	h.objectsMutex.RLock()
+	defer h.objectsMutex.RUnlock()
+	m := h.objects.V6onlyBypassCount
+	if m == nil {
+		return nil
+	}
+	var n uint64
+	if err := m.Lookup(uint32(0), &n); err != nil || n == 0 {
+		return nil
+	}
+	return models.CaptureLosses{{
+		Kind:  models.CaptureLossV6OnlyBypass,
+		Count: n,
+	}}
 }
 
 // appConnLosses are the application connections lost before the proxy got

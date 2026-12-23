@@ -66,7 +66,7 @@ func TestHooksRedirectTargets(t *testing.T) {
 		if !got.OptionalV6 {
 			t.Fatalf("OptionalV6 = false, want true")
 		}
-		// Once SetProxyLoopbackV6(true) publishes native ::1, ProxyIPv6 returns "::1" and
+		// Once SetProxyOptionalV6(true) publishes native ::1, ProxyIPv6 returns "::1" and
 		// RedirectTargets adds ::1 to Proxy with OptionalV6=true so IPv6-disabled
 		// hosts still tolerate ::1 bind unavailability.
 		hLoop := &Hooks{proxyIP4: "127.0.0.1", proxyIP6: [4]uint32{0, 0, 0, 1}}
@@ -143,10 +143,11 @@ func TestGetProxyInfoHostNetworkAndDaemonSet(t *testing.T) {
 
 	h := NewHooks(zap.NewNop(), &config.Config{})
 
-	t.Run("dual-stack docker container uses container IPv4 and native container IPv6", func(t *testing.T) {
+	t.Run("dual-stack docker container starts IPv4-mapped with optional native container IPv6", func(t *testing.T) {
 		t.Setenv("KEPLOY_HOST_NETWORK", "")
 		t.Setenv("KEPLOY_DAEMONSET_ENABLED", "")
-		info, err := h.resolveProxyInfo(context.Background(), config.Agent{
+		hd := NewHooks(zap.NewNop(), &config.Config{})
+		info, err := hd.resolveProxyInfo(context.Background(), config.Agent{
 			SetupOptions: models.SetupOptions{IsDocker: true, ProxyPort: 16789, EnableIPv6Redirect: true},
 		}, agent.HookCfg{IsDocker: true})
 		if err != nil {
@@ -155,11 +156,61 @@ func TestGetProxyInfoHostNetworkAndDaemonSet(t *testing.T) {
 		if info.IP4 != bridgeIP4 {
 			t.Fatalf("IP4 = %#x, want container IP %#x", info.IP4, bridgeIP4)
 		}
-		if info.IP6 != nativeBridge6 {
-			t.Fatalf("IP6 = %#x, want native container IPv6 %#x", info.IP6, nativeBridge6)
+		if info.IP6 != bridgeMapped6 {
+			t.Fatalf("initial IP6 = %#x, want safe IPv4-mapped fallback %#x before container IPv6 binds", info.IP6, bridgeMapped6)
 		}
-		if h.wantLoopbackV6 {
-			t.Fatal("wantLoopbackV6 = true in Docker mode, want false")
+		if !hd.hasOptionalV6 || hd.optionalNativeV6 != nativeBridge6 {
+			t.Fatalf("optionalNativeV6 = (%v, %#x), want (true, %#x)", hd.hasOptionalV6, hd.optionalNativeV6, nativeBridge6)
+		}
+		parseSpec := func(s string) bindaddr.SpecificAddr {
+			t.Helper()
+			sa, perr := bindaddr.ParseSpecific(s)
+			if perr != nil {
+				t.Fatalf("ParseSpecific(%q): %v", s, perr)
+			}
+			return sa
+		}
+		rt := hd.RedirectTargets()
+		wantProxy := []bindaddr.SpecificAddr{
+			bindaddr.Loopback4(),
+			parseSpec("172.17.0.2"),
+			parseSpec("fd00::2"),
+		}
+		wantDNS := []bindaddr.SpecificAddr{
+			parseSpec("172.17.0.2"),
+			parseSpec("fd00::2"),
+		}
+		if !reflect.DeepEqual(rt.Proxy, wantProxy) || !reflect.DeepEqual(rt.DNS, wantDNS) || !rt.OptionalV6 {
+			t.Fatalf("RedirectTargets() = %+v, want Proxy=%v DNS=%v OptionalV6=true", rt, wantProxy, wantDNS)
+		}
+		// When container IPv6 binds, SetProxyOptionalV6(true) promotes ProxyIPv6().
+		if err := hd.SetProxyOptionalV6(true); err != nil {
+			t.Fatalf("SetProxyOptionalV6(true): %v", err)
+		}
+		if got := hd.ProxyIPv6(); got != "fd00::2" {
+			t.Fatalf("ProxyIPv6() after bound=true = %q, want fd00::2", got)
+		}
+		// When container IPv6 bind fails (e.g. tentative/EADDRNOTAVAIL),
+		// SetProxyOptionalV6(false) keeps IPv4-mapped fallback without failing start.
+		hdFail := NewHooks(zap.NewNop(), &config.Config{})
+		if _, err := hdFail.resolveProxyInfo(context.Background(), config.Agent{
+			SetupOptions: models.SetupOptions{IsDocker: true, ProxyPort: 16789, EnableIPv6Redirect: true},
+		}, agent.HookCfg{IsDocker: true}); err != nil {
+			t.Fatalf("resolveProxyInfo (fallback): %v", err)
+		}
+		if err := hdFail.SetProxyOptionalV6(false); err != nil {
+			t.Fatalf("SetProxyOptionalV6(false): %v", err)
+		}
+		if got := hdFail.ProxyIPv6(); got != "" {
+			t.Fatalf("ProxyIPv6() after bound=false = %q, want empty (IPv4-mapped fallback)", got)
+		}
+		rtAfter := hdFail.RedirectTargets()
+		wantFallbackProxy := []bindaddr.SpecificAddr{
+			bindaddr.Loopback4(),
+			parseSpec("172.17.0.2"),
+		}
+		if !reflect.DeepEqual(rtAfter.Proxy, wantFallbackProxy) {
+			t.Fatalf("RedirectTargets().Proxy after unbound container IPv6 = %v, want %v", rtAfter.Proxy, wantFallbackProxy)
 		}
 	})
 
@@ -178,8 +229,8 @@ func TestGetProxyInfoHostNetworkAndDaemonSet(t *testing.T) {
 		if info.IP6 != loMapped6 {
 			t.Fatalf("IP6 = %#x, want v4-mapped loopback %#x for hostNetwork sidecar", info.IP6, loMapped6)
 		}
-		if h.wantLoopbackV6 {
-			t.Fatal("wantLoopbackV6 = true for hostNetwork sidecar, want false")
+		if h.hasOptionalV6 {
+			t.Fatal("hasOptionalV6 = true for hostNetwork sidecar, want false")
 		}
 	})
 
@@ -198,8 +249,8 @@ func TestGetProxyInfoHostNetworkAndDaemonSet(t *testing.T) {
 		if info.IP6 != bridgeMapped6 {
 			t.Fatalf("IP6 = %#x, want v4-mapped %#x for DaemonSet (must not switch to node global IPv6)", info.IP6, bridgeMapped6)
 		}
-		if h.wantLoopbackV6 {
-			t.Fatal("wantLoopbackV6 = true for DaemonSet, want false")
+		if h.hasOptionalV6 {
+			t.Fatal("hasOptionalV6 = true for DaemonSet, want false")
 		}
 	})
 
@@ -221,8 +272,8 @@ func TestGetProxyInfoHostNetworkAndDaemonSet(t *testing.T) {
 		if !reflect.DeepEqual(rt.Proxy, wantProxy) || !rt.OptionalV6 {
 			t.Fatalf("RedirectTargets() = %+v, want Proxy=%v OptionalV6=true", rt, wantProxy)
 		}
-		if err := hn.SetProxyLoopbackV6(false); err != nil {
-			t.Fatalf("SetProxyLoopbackV6(false): %v", err)
+		if err := hn.SetProxyOptionalV6(false); err != nil {
+			t.Fatalf("SetProxyOptionalV6(false): %v", err)
 		}
 		if got := hn.ProxyIPv6(); got != "" {
 			t.Fatalf("ProxyIPv6() after unbound ::1 = %q, want empty", got)

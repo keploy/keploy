@@ -54,12 +54,38 @@ func (p *Proxy) listen(ctx context.Context, addr string) (net.Listener, error) {
 	return p.listenTargets(ctx, []bindaddr.SpecificAddr{sa}, uint16(port), false)
 }
 
+// listenSpecificTCP is bindaddr.ListenTCP, overridden in unit tests to simulate
+// per-address bind refusals (EPERM/EACCES/EADDRINUSE/EAFNOSUPPORT).
+var listenSpecificTCP = bindaddr.ListenTCP
+
+// optionalV6BindErr marks a retryable port-unavailable failure on an optional
+// IPv6 proxy listener target so Proxy.start only falls back to IPv4-only when
+// optional IPv6 prevented port allocation (never on primary IPv4 bind errors).
+type optionalV6BindErr struct {
+	err error
+}
+
+func (e *optionalV6BindErr) Error() string { return e.err.Error() }
+func (e *optionalV6BindErr) Unwrap() error { return e.err }
+
+func ipv4OnlyTargets(addrs []bindaddr.SpecificAddr) []bindaddr.SpecificAddr {
+	out := make([]bindaddr.SpecificAddr, 0, len(addrs))
+	for _, sa := range addrs {
+		if !sa.Is6() {
+			out = append(out, sa)
+		}
+	}
+	return out
+}
+
 // listenTargets opens plain-TCP proxy listeners on every concrete address in
 // addrs (wrapping multiple addresses in a bindaddr.MultiListener whose Addr()
-// is the primary IPv4 address). When optionalV6 is true, a bind error on an
-// IPv6 loopback target (e.g. IPv6 disabled on the host) is skipped once the
-// primary IPv4 target is bound. When listenerCounter is set, EVERY underlying
-// socket is marked before listen() and has TCP Fast Open disabled.
+// is the primary IPv4 address). When optionalV6 is true, any refusal on an
+// optional IPv6 target once the primary IPv4 target is bound (e.g. IPv6
+// disabled, EPERM/EACCES from a sandbox/LSM, or fixed-port EADDRINUSE without
+// a portMover) is logged at Warn and skipped so IPv4 workflows never fail
+// startup. When listenerCounter is set, EVERY underlying socket is marked
+// before listen() and has TCP Fast Open disabled.
 func (p *Proxy) listenTargets(ctx context.Context, addrs []bindaddr.SpecificAddr, port uint16, optionalV6 bool) (net.Listener, error) {
 	if len(addrs) == 0 {
 		addrs = []bindaddr.SpecificAddr{bindaddr.Loopback4()}
@@ -79,15 +105,20 @@ func (p *Proxy) listenTargets(ctx context.Context, addrs []bindaddr.SpecificAddr
 			err     error
 		)
 		if p.listenerCounter == nil {
-			ln, err = bindaddr.ListenTCP(context.Background(), sa, boundPort)
+			ln, err = listenSpecificTCP(context.Background(), sa, boundPort)
 		} else {
 			ln, markErr, err = listenMarkedSpecific(ctx, sa, boundPort, p.listenerCounter.MarkProxyListener)
 		}
 		if err != nil {
-			if optionalV6 && sa.Is6() && len(opened) > 0 && bindaddr.IsIPv6Unavailable(err) {
-				p.logger.Debug("skipping unavailable optional IPv6 proxy listener target",
-					zap.String("target", sa.HostPort(boundPort)), zap.Error(err))
-				continue
+			canRetryPortMove := p.portMover != nil && isPortUnavailable(err)
+			if optionalV6 && sa.Is6() && len(opened) > 0 {
+				if !canRetryPortMove {
+					p.logger.Warn("skipping optional IPv6 proxy listener target; continuing with IPv4 fallback",
+						zap.String("target", sa.HostPort(boundPort)), zap.Error(err))
+					continue
+				}
+				closeAll()
+				return nil, &optionalV6BindErr{err: err}
 			}
 			closeAll()
 			return nil, err
@@ -138,9 +169,10 @@ func (p *Proxy) adoptListener(ln net.Listener) net.Listener {
 	return ln
 }
 
-// listenerHasLoopbackV6 reports whether ln (or any underlying listener in a
-// bindaddr.MultiListener) is actively bound on IPv6 loopback (::1).
-func listenerHasLoopbackV6(ln net.Listener) bool {
+// listenerHasNativeV6 reports whether ln (or any underlying listener in a
+// bindaddr.MultiListener) is actively bound on a native (non-IPv4-mapped)
+// IPv6 address (such as ::1 on a host or a container's global IPv6 address).
+func listenerHasNativeV6(ln net.Listener) bool {
 	if ln == nil {
 		return false
 	}
@@ -149,7 +181,7 @@ func listenerHasLoopbackV6(ln net.Listener) bool {
 		listeners = ml.Listeners()
 	}
 	for _, l := range listeners {
-		if ta, ok := l.Addr().(*net.TCPAddr); ok && ta.IP != nil && ta.IP.To4() == nil && ta.IP.IsLoopback() {
+		if ta, ok := l.Addr().(*net.TCPAddr); ok && ta.IP != nil && ta.IP.To4() == nil {
 			return true
 		}
 	}

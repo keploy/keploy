@@ -300,6 +300,11 @@ const (
 	// the agent's lifetime (the bounded per-nameserver slot pool fails closed
 	// rather than SNATing replies to a wrong nameserver).
 	CaptureLossDNSSlotOverflow CaptureLossKind = "dns_slot_overflow"
+	// CaptureLossV6OnlyBypass: an IPV6_V6ONLY socket in record mode dialed a
+	// native IPv6 destination while keploy's proxy only had an IPv4-mapped
+	// target, so k_connect6 passed it through live rather than failing with
+	// ENETUNREACH; those calls went live and were not recorded.
+	CaptureLossV6OnlyBypass CaptureLossKind = "v6only_bypass"
 )
 
 // AppBytesUntoldRemedy is what to do about a close of the proxy's that
@@ -1071,7 +1076,7 @@ func (k CaptureLossKind) namesNoHost() bool {
 		CaptureLossUnclassified, CaptureLossAppSubtreeUntracked, CaptureLossProcessUnshimmed, CaptureLossAgentStartedAgain,
 		CaptureLossUnixSocket, CaptureLossUnixUnseen, CaptureLossListenerDropped,
 		CaptureLossAppConnLost, CaptureLossUnpairedConn, CaptureLossAppBytesLost, CaptureLossAppBytesUntold, CaptureLossUDPReply, CaptureLossSTARTTLS,
-		CaptureLossParserStall, CaptureLossDropped, CaptureLossUnseenConnection, CaptureLossDNSSlotOverflow:
+		CaptureLossParserStall, CaptureLossDropped, CaptureLossUnseenConnection, CaptureLossDNSSlotOverflow, CaptureLossV6OnlyBypass:
 		return true
 	}
 	return false
@@ -1110,6 +1115,8 @@ func captureLossText(c CaptureLoss) string {
 		return fmt.Sprintf("%d connection(s) of the application's to keploy's proxy closed before the proxy received them, so what they carried was neither recorded nor mocked", c.Count)
 	case CaptureLossDNSSlotOverflow:
 		return fmt.Sprintf("%d DNS queries refused: more than 16 distinct nameservers", c.Count)
+	case CaptureLossV6OnlyBypass:
+		return fmt.Sprintf("the application opened %d IPV6_V6ONLY connection(s) that bypassed keploy's IPv4-mapped proxy target (no native IPv6 proxy address bound), so those calls went live and were not recorded", c.Count)
 	case CaptureLossRealUncaptured:
 		return fmt.Sprintf("keploy could neither capture nor relay as real %d connection(s) to a mock.real destination's address", c.Count)
 	case CaptureLossTLSAbandoned:

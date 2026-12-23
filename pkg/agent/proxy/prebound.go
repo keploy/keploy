@@ -271,9 +271,13 @@ func preBindProxyTargets(ctx context.Context, logger *zap.Logger, targets []bind
 		bound := []bindaddr.SpecificAddr{primary}
 		actualPort := uint16(ln.Addr().(*net.TCPAddr).Port)
 		for _, extra := range secondary {
-			lnExtra, err := bindaddr.ListenTCP(ctx, extra, actualPort)
+			lnExtra, err := listenSpecificTCP(ctx, extra, actualPort)
 			if err != nil {
-				if optionalV6 && extra.Is6() && bindaddr.IsIPv6Unavailable(err) {
+				if optionalV6 && extra.Is6() && !isPortUnavailable(err) {
+					if logger != nil {
+						logger.Warn("skipping optional IPv6 pre-bound proxy listener target; continuing with IPv4 fallback",
+							zap.String("target", extra.HostPort(actualPort)), zap.Error(err))
+					}
 					continue
 				}
 				for _, l := range opened {
@@ -333,9 +337,13 @@ func preBindProxyTargets(ctx context.Context, logger *zap.Logger, targets []bind
 		candBound := []bindaddr.SpecificAddr{primary}
 		secFailed := false
 		for _, extra := range secondary {
-			lnExtra, serr := bindaddr.ListenTCP(ctx, extra, uint16(cand))
+			lnExtra, serr := listenSpecificTCP(ctx, extra, uint16(cand))
 			if serr != nil {
-				if optionalV6 && extra.Is6() && bindaddr.IsIPv6Unavailable(serr) {
+				if optionalV6 && extra.Is6() && (!isPortUnavailable(serr) || attempt == ephemeralDNSBindAttempts-1) {
+					if logger != nil {
+						logger.Warn("skipping optional IPv6 pre-bound proxy listener target; continuing with IPv4 fallback",
+							zap.String("target", extra.HostPort(uint16(cand))), zap.Error(serr))
+					}
 					continue
 				}
 				for _, l := range opened {

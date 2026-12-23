@@ -3072,6 +3072,19 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 			listener = ln
 			return err
 		}, func() { _ = listener.Close() })
+		var optV6Err *optionalV6BindErr
+		if err != nil && targets.OptionalV6 && errors.As(err, &optV6Err) {
+			v4Only := ipv4OnlyTargets(targets.Proxy)
+			if len(v4Only) > 0 && len(v4Only) < len(targets.Proxy) {
+				p.logger.Warn("optional IPv6 proxy bind prevented port allocation; retrying IPv4-only proxy bind",
+					zap.Uint32("port", p.Port), zap.Error(err))
+				err = p.bindOrMove("proxy", &p.Port, func(port uint32) error {
+					ln, lerr := p.listenTargets(ctx, v4Only, uint16(port), false)
+					listener = ln
+					return lerr
+				}, func() { _ = listener.Close() })
+			}
+		}
 		if err != nil {
 			utils.LogError(p.logger, err, fmt.Sprintf("failed to start proxy on port:%v", p.Port))
 			// What StartProxy installed before this -- the run's CA in the trust
@@ -3086,11 +3099,13 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 		}
 	}
 	p.Listener = listener
-	// Publish native ::1 to the kernel hooks ONLY when [::1] actually bound;
-	// if [::1] was skipped (OptionalV6 on an IPv6-disabled host), keep the
-	// IPv4-mapped fallback so BPF never redirects to an unbound ::1.
-	if setter, ok := p.DestInfo.(agent.ProxyLoopbackV6Setter); ok {
-		if err := setter.SetProxyLoopbackV6(listenerHasLoopbackV6(listener)); err != nil {
+	// Publish an optional native IPv6 address (::1 on non-Docker hosts, or a
+	// dual-stack container's native IPv6 address) to the kernel hooks ONLY once
+	// the proxy listener actually bound it; if IPv6 was skipped (OptionalV6 on
+	// an IPv6-disabled host or tentative/EADDRNOTAVAIL container address), keep
+	// the IPv4-mapped fallback so BPF never redirects to an unbound IPv6 socket.
+	if setter, ok := p.DestInfo.(agent.ProxyOptionalV6Setter); ok {
+		if err := setter.SetProxyOptionalV6(listenerHasNativeV6(listener)); err != nil {
 			_ = listener.Close()
 			p.detachThenRemoveCA(ctx)
 			endListen()

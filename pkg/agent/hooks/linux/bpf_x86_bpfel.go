@@ -83,6 +83,7 @@ const (
 	bpfMapUdpReplyEpoch               = "udp_reply_epoch"
 	bpfMapUdpReplyEvents              = "udp_reply_events"
 	bpfMapUdpReplyEventsLost          = "udp_reply_events_lost"
+	bpfMapV6onlyBypassCount           = "v6only_bypass_count"
 	bpfProgK_appConnRelease           = "k_app_conn_release"
 	bpfProgK_bind4                    = "k_bind4"
 	bpfProgK_bind6                    = "k_bind6"
@@ -268,6 +269,7 @@ type bpfMapSpecs struct {
 	UdpReplyEpoch               *ebpf.MapSpec `ebpf:"udp_reply_epoch"`
 	UdpReplyEvents              *ebpf.MapSpec `ebpf:"udp_reply_events"`
 	UdpReplyEventsLost          *ebpf.MapSpec `ebpf:"udp_reply_events_lost"`
+	V6onlyBypassCount           *ebpf.MapSpec `ebpf:"v6only_bypass_count"`
 }
 
 // bpfVariableSpecs contains global variables before they are loaded into the kernel.
@@ -363,6 +365,7 @@ type bpfMaps struct {
 	UdpReplyEpoch               *ebpf.Map `ebpf:"udp_reply_epoch"`
 	UdpReplyEvents              *ebpf.Map `ebpf:"udp_reply_events"`
 	UdpReplyEventsLost          *ebpf.Map `ebpf:"udp_reply_events_lost"`
+	V6onlyBypassCount           *ebpf.Map `ebpf:"v6only_bypass_count"`
 }
 
 func (m *bpfMaps) Close() error {
@@ -434,6 +437,7 @@ func (m *bpfMaps) Close() error {
 		m.UdpReplyEpoch,
 		m.UdpReplyEvents,
 		m.UdpReplyEventsLost,
+		m.V6onlyBypassCount,
 	)
 }
 

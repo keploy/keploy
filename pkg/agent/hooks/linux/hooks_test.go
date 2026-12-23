@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/pkg/agent/hooks/structs"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -104,7 +105,9 @@ func TestGetProxyInfoDockerSendsConnectionsToTheContainersAddress(t *testing.T) 
 		wantProxy string
 	}{
 		{"IPv4 only", "10.244.0.5", "", "10.244.0.5", "::ffff:10.244.0.5", "10.244.0.5", ""},
-		{"dual-stack", "10.244.0.5", "fd00:10:244::5", "10.244.0.5", "fd00:10:244::5", "10.244.0.5", "fd00:10:244::5"},
+		// Dual-stack containers start on IPv4-mapped IPv6 until the proxy confirms
+		// the optional native IPv6 listener bound via SetProxyOptionalV6(true).
+		{"dual-stack", "10.244.0.5", "fd00:10:244::5", "10.244.0.5", "::ffff:10.244.0.5", "10.244.0.5", ""},
 		{"IPv6 only, unique local", "", "fd00:10:244::5", "127.0.0.1", "fd00:10:244::5", "127.0.0.1", "fd00:10:244::5"},
 		{"IPv6 only, global", "", "2001:db8:1:2:3:4:5:6", "127.0.0.1", "2001:db8:1:2:3:4:5:6", "127.0.0.1", "2001:db8:1:2:3:4:5:6"},
 	} {
@@ -138,6 +141,18 @@ func TestGetProxyInfoDockerSendsConnectionsToTheContainersAddress(t *testing.T) 
 			}
 			if h.proxyIP6 != info.IP6 {
 				t.Fatalf("the hooks log the IPv6 redirect target as %08x, but the kernel is told %08x", h.proxyIP6, info.IP6)
+			}
+			if tc.name == "dual-stack" {
+				_, optV6, hasOptV6, err := h.getProxyInfoWithOptionalV6(context.Background(), opts, agent.HookCfg{IsDocker: true})
+				if err != nil {
+					t.Fatalf("getProxyInfoWithOptionalV6: %v", err)
+				}
+				if !hasOptV6 {
+					t.Fatalf("dual-stack container should mark native IPv6 bind as optional")
+				}
+				if got := ip6Text(optV6); got != "fd00:10:244::5" {
+					t.Fatalf("optional native IPv6 target = %s, want fd00:10:244::5", got)
+				}
 			}
 		})
 	}
@@ -202,7 +217,7 @@ func TestGetProxyInfo_NonDocker_ReturnsNonZeroIPv6(t *testing.T) {
 	}
 
 	// Initial non-Docker GetProxyInfo returns safe ::ffff:127.0.0.1 fallback
-	// until Proxy confirms [::1] actually bound via SetProxyLoopbackV6(true).
+	// until Proxy confirms [::1] actually bound via SetProxyOptionalV6(true).
 	want, err := ToIPv4MappedIPv6("127.0.0.1")
 	if err != nil {
 		t.Fatalf("ToIPv4MappedIPv6 helper error: %v", err)
@@ -414,6 +429,10 @@ func TestTheHooksLoadWithoutAVerifierLog(t *testing.T) {
 
 func TestAttachSetsockoptAndUnLoad(t *testing.T) {
 	t.Run("attaches AttachCGroupSetsockopt and closes on unLoad", func(t *testing.T) {
+		orig := agent.AgentInfoCustomizer
+		agent.AgentInfoCustomizer = nil
+		t.Cleanup(func() { agent.AgentInfoCustomizer = orig })
+
 		h := newTestHooks(t)
 		attach, got, _ := refusingAttach()
 		if err := h.attachSetsockopt("/sys/fs/cgroup", bpfObjects{}, attach); err != nil {
@@ -432,15 +451,45 @@ func TestAttachSetsockoptAndUnLoad(t *testing.T) {
 		}
 	})
 
-	t.Run("returns attach error", func(t *testing.T) {
+	t.Run("skips attach in observe-only mode", func(t *testing.T) {
+		orig := agent.AgentInfoCustomizer
+		agent.AgentInfoCustomizer = func(info *structs.AgentInfo) {
+			info.Flags |= structs.FlagObserveOnly
+		}
+		t.Cleanup(func() { agent.AgentInfoCustomizer = orig })
+
 		h := newTestHooks(t)
-		attach, _, refused := refusingAttach(ebpf.AttachCGroupSetsockopt)
-		err := h.attachSetsockopt("/sys/fs/cgroup", bpfObjects{}, attach)
-		if !errors.Is(err, refused[ebpf.AttachCGroupSetsockopt]) {
-			t.Fatalf("attachSetsockopt error = %v, want %v", err, refused[ebpf.AttachCGroupSetsockopt])
+		attach, got, _ := refusingAttach(ebpf.AttachCGroupSetsockopt)
+		if err := h.attachSetsockopt("/sys/fs/cgroup", bpfObjects{}, attach); err != nil {
+			t.Fatalf("attachSetsockopt in observe-only mode returned error: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("observe-only mode must not attach k_setsockopt, got %v", got)
 		}
 		if h.setsockopt != nil {
-			t.Fatalf("h.setsockopt = %v, want nil on failure", h.setsockopt)
+			t.Fatalf("h.setsockopt = %v, want nil in observe-only mode", h.setsockopt)
 		}
 	})
+
+	t.Run("warns and continues when attach is refused with EPERM", func(t *testing.T) {
+		orig := agent.AgentInfoCustomizer
+		agent.AgentInfoCustomizer = nil
+		t.Cleanup(func() { agent.AgentInfoCustomizer = orig })
+
+		h := newTestHooks(t)
+		attach, _, _ := refusingAttach(ebpf.AttachCGroupSetsockopt)
+		if err := h.attachSetsockopt("/sys/fs/cgroup", bpfObjects{}, attach); err != nil {
+			t.Fatalf("attachSetsockopt must warn and continue on EPERM, got error: %v", err)
+		}
+		if h.setsockopt != nil {
+			t.Fatalf("h.setsockopt = %v, want nil on refused attach", h.setsockopt)
+		}
+	})
+}
+
+func TestV6OnlyBypassLossesNilSafe(t *testing.T) {
+	h := newTestHooks(t)
+	if got := h.v6onlyBypassLosses(); len(got) != 0 {
+		t.Fatalf("v6onlyBypassLosses with nil map = %+v, want empty", got)
+	}
 }

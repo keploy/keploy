@@ -69,11 +69,14 @@ type ProxyPortsSetter interface {
 	SetProxyPorts(proxyPort, dnsPort uint32) error
 }
 
-// ProxyLoopbackV6Setter is the optional extension implemented by hooks that
-// advertise native ::1 in the kernel only once the proxy listener actually
-// bound [::1], keeping the IPv4-mapped fallback if [::1] was unavailable.
-type ProxyLoopbackV6Setter interface {
-	SetProxyLoopbackV6(bound bool) error
+// ProxyOptionalV6Setter is the optional extension implemented by hooks that
+// advertise an optional native IPv6 proxy address (::1 on non-Docker hosts, or
+// the container's native IPv6 address in a dual-stack container) in the kernel
+// only once the proxy listener actually bound that IPv6 address, keeping the
+// IPv4-mapped fallback if IPv6 bind was unavailable (e.g. IPv6 disabled or
+// tentative/EADDRNOTAVAIL).
+type ProxyOptionalV6Setter interface {
+	SetProxyOptionalV6(bound bool) error
 }
 
 // DNSMaxSlots is the maximum number of distinct UDP DNS nameservers that can

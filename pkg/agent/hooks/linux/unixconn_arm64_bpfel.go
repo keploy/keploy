@@ -56,6 +56,7 @@ const (
 	unixconnMapUnixConnectEventsLost       = "unix_connect_events_lost"
 	unixconnMapUnixPending                 = "unix_pending"
 	unixconnMapUnixSendsSeen               = "unix_sends_seen"
+	unixconnMapV6onlyBypassCount           = "v6only_bypass_count"
 	unixconnProgK_unixDgramConnect         = "k_unix_dgram_connect"
 	unixconnProgK_unixDgramSendmsg         = "k_unix_dgram_sendmsg"
 	unixconnProgK_unixStreamConnect        = "k_unix_stream_connect"
@@ -164,6 +165,7 @@ type unixconnMapSpecs struct {
 	UnixConnectEventsLost       *ebpf.MapSpec `ebpf:"unix_connect_events_lost"`
 	UnixPending                 *ebpf.MapSpec `ebpf:"unix_pending"`
 	UnixSendsSeen               *ebpf.MapSpec `ebpf:"unix_sends_seen"`
+	V6onlyBypassCount           *ebpf.MapSpec `ebpf:"v6only_bypass_count"`
 }
 
 // unixconnVariableSpecs contains global variables before they are loaded into the kernel.
@@ -232,6 +234,7 @@ type unixconnMaps struct {
 	UnixConnectEventsLost       *ebpf.Map `ebpf:"unix_connect_events_lost"`
 	UnixPending                 *ebpf.Map `ebpf:"unix_pending"`
 	UnixSendsSeen               *ebpf.Map `ebpf:"unix_sends_seen"`
+	V6onlyBypassCount           *ebpf.Map `ebpf:"v6only_bypass_count"`
 }
 
 func (m *unixconnMaps) Close() error {
@@ -276,6 +279,7 @@ func (m *unixconnMaps) Close() error {
 		m.UnixConnectEventsLost,
 		m.UnixPending,
 		m.UnixSendsSeen,
+		m.V6onlyBypassCount,
 	)
 }
 

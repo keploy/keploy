@@ -112,7 +112,7 @@ func findCgroupV2Mount(t *testing.T) string {
 //     k_sockops, and k_app_conn_release are attached to an isolated cgroup v2.
 //  2. resolveProxyInfo starts on the safe ::ffff:127.0.0.1 fallback while
 //     RedirectTargets requests [127.0.0.1, ::1] (OptionalV6=true).
-//  3. Once the real [::1] proxy listener binds, SetProxyLoopbackV6(true)
+//  3. Once the real [::1] proxy listener binds, SetProxyOptionalV6(true)
 //     writes native ::1 into keploy_agent_registration_map.
 //  4. A real child process dials an unreachable external IPv6 destination
 //     ([2001:db8::99]:44321) over a tcp6 socket with IPV6_V6ONLY=1.
@@ -175,7 +175,7 @@ func TestV6OnlyAppDialRedirectsToLoopbackV6AndResolvesViaGetForConn(t *testing.T
 	t.Cleanup(func() { _ = sockTP.Close() })
 
 	// Resolve proxy info as a non-Docker host with IPv6 redirect enabled:
-	// initial target must be safe ::ffff:127.0.0.1 until SetProxyLoopbackV6(true).
+	// initial target must be safe ::ffff:127.0.0.1 until SetProxyOptionalV6(true).
 	setupOpts := config.Agent{
 		IsDocker:           false,
 		EnableIPv6Redirect: true,
@@ -260,11 +260,11 @@ func TestV6OnlyAppDialRedirectsToLoopbackV6AndResolvesViaGetForConn(t *testing.T
 	}
 
 	// [::1] bound -> publish native ::1 to kernel keploy_agent_registration_map.
-	if err := h.SetProxyLoopbackV6(true); err != nil {
-		t.Fatalf("SetProxyLoopbackV6(true): %v", err)
+	if err := h.SetProxyOptionalV6(true); err != nil {
+		t.Fatalf("SetProxyOptionalV6(true): %v", err)
 	}
 	if got := h.ProxyIPv6(); got != "::1" {
-		t.Fatalf("ProxyIPv6() after SetProxyLoopbackV6(true) = %q, want \"::1\"", got)
+		t.Fatalf("ProxyIPv6() after SetProxyOptionalV6(true) = %q, want \"::1\"", got)
 	}
 
 	const (

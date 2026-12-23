@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils/bindaddr"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type loopbackV6DestInfo struct {
@@ -34,7 +37,7 @@ func (d *loopbackV6DestInfo) RedirectTargets() agent.RedirectTargets {
 	return d.targets
 }
 
-func (d *loopbackV6DestInfo) SetProxyLoopbackV6(bound bool) error {
+func (d *loopbackV6DestInfo) SetProxyOptionalV6(bound bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.setCalled++
@@ -65,13 +68,13 @@ func (d *loopbackV6DestInfo) DeleteForConn(_ context.Context, _ netip.AddrPort) 
 
 // TestProxyServesNativeIPv6LoopbackAndReportsBoundState proves end-to-end:
 //  1. When RedirectTargets includes [127.0.0.1, ::1] (OptionalV6=true) and [::1]
-//     binds, Proxy.start invokes SetProxyLoopbackV6(true) BEFORE signalling
+//     binds, Proxy.start invokes SetProxyOptionalV6(true) BEFORE signalling
 //     ready, accepts a tcp6 (IPV6_V6ONLY=1) connection on [::1]:port, resolves
 //     the destination through DestInfo, and serves a real round-trip through
 //     the proxy.
 //  2. When only 127.0.0.1 is bound (IPv6 unavailable), Proxy.start invokes
-//     SetProxyLoopbackV6(false) so hooks never publish a dead ::1 target.
-//  3. If SetProxyLoopbackV6 returns an error, Proxy.start fails closed, reports
+//     SetProxyOptionalV6(false) so hooks never publish a dead ::1 target.
+//  3. If SetProxyOptionalV6 returns an error, Proxy.start fails closed, reports
 //     the error on readyChan, and closes the listener.
 func TestProxyServesNativeIPv6LoopbackAndReportsBoundState(t *testing.T) {
 	newTestProxy := func(di *loopbackV6DestInfo) *Proxy {
@@ -146,7 +149,7 @@ func TestProxyServesNativeIPv6LoopbackAndReportsBoundState(t *testing.T) {
 		called, bound := di.setCalled, di.bound
 		di.mu.Unlock()
 		if called != 1 || !bound {
-			t.Fatalf("SetProxyLoopbackV6 before ready: called=%d bound=%v, want called=1 bound=true", called, bound)
+			t.Fatalf("SetProxyOptionalV6 before ready: called=%d bound=%v, want called=1 bound=true", called, bound)
 		}
 
 		proxyPort := p.Listener.Addr().(*net.TCPAddr).Port
@@ -211,7 +214,7 @@ func TestProxyServesNativeIPv6LoopbackAndReportsBoundState(t *testing.T) {
 		called, bound := di.setCalled, di.bound
 		di.mu.Unlock()
 		if called != 1 || bound {
-			t.Fatalf("SetProxyLoopbackV6 for IPv4-only listener: called=%d bound=%v, want called=1 bound=false", called, bound)
+			t.Fatalf("SetProxyOptionalV6 for IPv4-only listener: called=%d bound=%v, want called=1 bound=false", called, bound)
 		}
 
 		cancel()
@@ -222,7 +225,51 @@ func TestProxyServesNativeIPv6LoopbackAndReportsBoundState(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed and closes listener when SetProxyLoopbackV6 errors", func(t *testing.T) {
+	t.Run("dual-stack container starts on IPv4 when optional native IPv6 returns EADDRNOTAVAIL", func(t *testing.T) {
+		unassignableV6, err := bindaddr.ParseSpecific("2001:db8::99")
+		if err != nil {
+			t.Fatalf("ParseSpecific: %v", err)
+		}
+		di := &loopbackV6DestInfo{
+			targets: agent.RedirectTargets{
+				Proxy:      []bindaddr.SpecificAddr{bindaddr.Loopback4(), unassignableV6},
+				DNS:        []bindaddr.SpecificAddr{bindaddr.Loopback4(), unassignableV6},
+				OptionalV6: true,
+			},
+		}
+		p := newTestProxy(di)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		ready := make(chan error, 1)
+		done := make(chan error, 1)
+		go func() { done <- p.start(ctx, ready) }()
+
+		select {
+		case err := <-ready:
+			if err != nil {
+				t.Fatalf("Proxy.start failed on EADDRNOTAVAIL optional container IPv6: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Proxy.start ready")
+		}
+
+		di.mu.Lock()
+		called, bound := di.setCalled, di.bound
+		di.mu.Unlock()
+		if called != 1 || bound {
+			t.Fatalf("SetProxyOptionalV6 after EADDRNOTAVAIL: called=%d bound=%v, want called=1 bound=false", called, bound)
+		}
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Proxy.start shutdown")
+		}
+	})
+
+	t.Run("fails closed and closes listener when SetProxyOptionalV6 errors", func(t *testing.T) {
 		wantErr := errors.New("bpf map update failed")
 		di := &loopbackV6DestInfo{
 			targets: agent.RedirectTargets{
@@ -246,13 +293,76 @@ func TestProxyServesNativeIPv6LoopbackAndReportsBoundState(t *testing.T) {
 				t.Fatalf("readyChan err = %v, want %v", rerr, wantErr)
 			}
 		default:
-			t.Fatal("expected readyChan to receive SetProxyLoopbackV6 error")
+			t.Fatal("expected readyChan to receive SetProxyOptionalV6 error")
 		}
 		if p.Listener == nil {
 			t.Fatal("expected p.Listener to have been bound before closing")
 		}
 		if _, aerr := p.Listener.Accept(); !errors.Is(aerr, net.ErrClosed) {
 			t.Fatalf("p.Listener.Accept() after fail-closed = %v, want net.ErrClosed", aerr)
+		}
+	})
+}
+
+// TestListenTargetsOptionalV6RefusalFallsBackToIPv4 proves that when an
+// optional IPv6 proxy bind ([::1] or dual-stack container IPv6) is refused by
+// a sandbox/LSM (EPERM/EACCES), disabled IPv6 (EAFNOSUPPORT/EADDRNOTAVAIL), or
+// fixed-port conflict without portMover (EADDRINUSE), IPv4 proxy startup still
+// succeeds with a Warn log and listenerHasNativeV6 == false, whereas a required
+// IPv6-only target (optionalV6=false) still fails closed.
+func TestListenTargetsOptionalV6RefusalFallsBackToIPv4(t *testing.T) {
+	cases := []struct {
+		name  string
+		v6Err error
+	}{
+		{name: "EPERM", v6Err: syscall.EPERM},
+		{name: "EACCES", v6Err: syscall.EACCES},
+		{name: "EAFNOSUPPORT", v6Err: syscall.EAFNOSUPPORT},
+		{name: "EADDRNOTAVAIL", v6Err: syscall.EADDRNOTAVAIL},
+		{name: "fixed_port_EADDRINUSE", v6Err: syscall.EADDRINUSE},
+	}
+
+	orig := listenSpecificTCP
+	t.Cleanup(func() { listenSpecificTCP = orig })
+
+	for _, tc := range cases {
+		t.Run("optional_"+tc.name, func(t *testing.T) {
+			listenSpecificTCP = func(ctx context.Context, sa bindaddr.SpecificAddr, port uint16, control ...bindaddr.ControlFunc) (net.Listener, error) {
+				if sa.Is6() {
+					return nil, tc.v6Err
+				}
+				return orig(ctx, sa, port, control...)
+			}
+			core, logs := observer.New(zapcore.WarnLevel)
+			p := New(zap.New(core), &loopbackV6DestInfo{}, config.New())
+			ln, err := p.listenTargets(context.Background(), []bindaddr.SpecificAddr{bindaddr.Loopback4(), bindaddr.Loopback6()}, 0, true)
+			if err != nil {
+				t.Fatalf("listenTargets(optionalV6=true, v6Err=%v) failed: %v", tc.v6Err, err)
+			}
+			defer func() { _ = ln.Close() }()
+			if listenerHasNativeV6(ln) {
+				t.Fatalf("expected IPv4-only fallback listener after v6Err=%v", tc.v6Err)
+			}
+			if logs.FilterMessageSnippet("skipping optional IPv6 proxy listener target").Len() == 0 {
+				t.Fatalf("expected Warn log when optional IPv6 bind refused with %v, got %d warn entries", tc.v6Err, logs.Len())
+			}
+		})
+	}
+
+	t.Run("required_ipv6_only_EPERM_still_fails_closed", func(t *testing.T) {
+		listenSpecificTCP = func(ctx context.Context, sa bindaddr.SpecificAddr, port uint16, control ...bindaddr.ControlFunc) (net.Listener, error) {
+			if sa.Is6() {
+				return nil, syscall.EPERM
+			}
+			return orig(ctx, sa, port, control...)
+		}
+		p := New(zap.NewNop(), &loopbackV6DestInfo{}, config.New())
+		ln, err := p.listenTargets(context.Background(), []bindaddr.SpecificAddr{bindaddr.Loopback6()}, 0, false)
+		if !errors.Is(err, syscall.EPERM) {
+			if ln != nil {
+				_ = ln.Close()
+			}
+			t.Fatalf("listenTargets(optionalV6=false, v6Err=EPERM) err=%v, want EPERM", err)
 		}
 	})
 }

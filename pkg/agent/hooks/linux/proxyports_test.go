@@ -89,10 +89,11 @@ func TestTheLoadedHooksAreToldTheProxysMovedPorts(t *testing.T) {
 	}
 }
 
-// SetProxyLoopbackV6 publishes native ::1 into keploy_agent_registration_map
-// ONLY once the proxy confirms [::1] actually bound on a non-Docker host, and
-// keeps the IPv4-mapped ::ffff:127.0.0.1 fallback if [::1] could not bind.
-func TestSetProxyLoopbackV6PublishesNativeLoopbackOnlyWhenBound(t *testing.T) {
+// SetProxyOptionalV6 publishes an optional native IPv6 address (::1 on
+// non-Docker hosts, or a dual-stack container's native IPv6 address) into
+// keploy_agent_registration_map ONLY once the proxy confirms it actually bound,
+// keeping the IPv4-mapped fallback if IPv6 could not bind.
+func TestSetProxyOptionalV6PublishesNativeIPv6OnlyWhenBound(t *testing.T) {
 	m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: uint32(binary.Size(structs.AgentInfo{})), MaxEntries: 1})
 	if err != nil {
 		t.Skipf("no kernel map for the agent info (needs root): %v", err)
@@ -105,7 +106,15 @@ func TestSetProxyLoopbackV6PublishesNativeLoopbackOnlyWhenBound(t *testing.T) {
 	}
 	nativeLoop6 := [4]uint32{0, 0, 0, 1}
 
-	h := &Hooks{logger: zap.NewNop(), agentRegistrationMap: m, wantLoopbackV6: true, proxyIP4: "127.0.0.1", proxyIP6: mapped}
+	h := &Hooks{
+		logger:               zap.NewNop(),
+		agentRegistrationMap: m,
+		hasOptionalV6:        true,
+		optionalNativeV6:     nativeLoop6,
+		fallbackMappedV6:     mapped,
+		proxyIP4:             "127.0.0.1",
+		proxyIP6:             mapped,
+	}
 	initial := structs.AgentInfo{
 		KeployAgentNsPid: 7,
 		DNSPort:          26789,
@@ -116,8 +125,8 @@ func TestSetProxyLoopbackV6PublishesNativeLoopbackOnlyWhenBound(t *testing.T) {
 	}
 
 	// [::1] actually bound -> kernel receives native ::1 and subsequent SetProxyPorts preserves it.
-	if err := h.SetProxyLoopbackV6(true); err != nil {
-		t.Fatalf("SetProxyLoopbackV6(true): %v", err)
+	if err := h.SetProxyOptionalV6(true); err != nil {
+		t.Fatalf("SetProxyOptionalV6(true): %v", err)
 	}
 	var got structs.AgentInfo
 	if err := m.Lookup(uint32(0), &got); err != nil {
@@ -137,12 +146,20 @@ func TestSetProxyLoopbackV6PublishesNativeLoopbackOnlyWhenBound(t *testing.T) {
 	}
 
 	// [::1] unavailable -> kernel stays on ::ffff:127.0.0.1 (never publishes dead ::1).
-	h2 := &Hooks{logger: zap.NewNop(), agentRegistrationMap: m, wantLoopbackV6: true, proxyIP4: "127.0.0.1", proxyIP6: mapped}
+	h2 := &Hooks{
+		logger:               zap.NewNop(),
+		agentRegistrationMap: m,
+		hasOptionalV6:        true,
+		optionalNativeV6:     nativeLoop6,
+		fallbackMappedV6:     mapped,
+		proxyIP4:             "127.0.0.1",
+		proxyIP6:             mapped,
+	}
 	if err := h2.SendAgentInfo(initial); err != nil {
 		t.Fatal(err)
 	}
-	if err := h2.SetProxyLoopbackV6(false); err != nil {
-		t.Fatalf("SetProxyLoopbackV6(false): %v", err)
+	if err := h2.SetProxyOptionalV6(false); err != nil {
+		t.Fatalf("SetProxyOptionalV6(false): %v", err)
 	}
 	if err := m.Lookup(uint32(0), &got); err != nil {
 		t.Fatal(err)
