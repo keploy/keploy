@@ -3,14 +3,18 @@
 // gRPC, MongoDB, SQL, Redis, Kafka, generic).
 //
 // Design rule (Case 38 / 2026-12-24):
-//   - Values that genuinely change on every run by nature (UUID, ULID,
-//     ObjectID, KSUID, prefixed structured IDs, high-entropy opaque tokens
-//     >= 20 chars not sent in clear elsewhere, timestamps near recording &
-//     replay clocks, and standard correlation/tracing headers) are matched
-//     only when EVERY differing field of a candidate fits the allowlist.
-//   - Plain business values (prices, counts, strings, enums, booleans, static
-//     dates, plain 10-digit numbers, short tokens < 20 chars, or values sent
-//     in clear elsewhere) NEVER match and remain strict misses.
+//   - Values that genuinely change on every run by nature (UUID with/without
+//     dashes, ULID, ObjectID, KSUID, >=16-char hex span/nonce IDs with digits
+//     and hex letters, structured IDs wrapped with identical prefix/suffix such
+//     as "<uuid>.json" or "user/<oid>/avatar", high-entropy opaque tokens
+//     >= 20 chars not sent in clear elsewhere, timestamps matching the same
+//     relative clock offset or today's plain date, and standard correlation/
+//     tracing headers) are matched only when EVERY differing field of a
+//     candidate fits the allowlist.
+//   - Plain business values (amounts, phone numbers, order numbers, version
+//     strings, dates of birth, plain strings, enums, booleans, static dates,
+//     short tokens < 20 chars, or values sent in clear elsewhere) NEVER match
+//     and remain strict misses.
 package dynamicval
 
 import (
@@ -23,7 +27,7 @@ import (
 
 const (
 	// MinOpaqueTokenLen is the strict minimum length for a generic
-	// high-entropy opaque token (non-UUID/ULID/ObjectID/KSUID).
+	// high-entropy opaque token (non-UUID/ULID/ObjectID/KSUID/hex-ID).
 	MinOpaqueTokenLen = 20
 
 	// MaxOpaqueTokenLen bounds generic opaque token scanning.
@@ -33,10 +37,28 @@ const (
 	// generic opaque token.
 	MinOpaqueTokenEntropy = 3.2
 
+	// MinHexIDLen is the minimum length for a hex span ID / 8-byte nonce.
+	MinHexIDLen = 16
+
+	// MaxHexIDLen bounds hex ID matching (up to 64 hex chars / 256-bit trace).
+	MaxHexIDLen = 64
+
 	// DefaultClockWindow is the default maximum distance between a recorded
 	// timestamp and Options.RecordedAt, and between a live timestamp and
-	// Options.Now.
+	// Options.Now, for direct near-clock checks.
 	DefaultClockWindow = time.Hour
+
+	// DefaultOffsetTolerance is the allowed drift between (liveTime - Now) and
+	// (recTime - RecordedAt) so relative-offset timestamps like "expires in 24h"
+	// or "since 30 days" match while fixed dates (dates of birth, static
+	// deadlines, or changed TTLs) stay rejected.
+	DefaultOffsetTolerance = 10 * time.Second
+
+	// maxRelativeEpochAge caps how far a numeric epoch (sec/ms/us/ns/decimal)
+	// may sit from RecordedAt/Now when matching by relative offset, preventing
+	// plain 10-digit numbers from decades ago from ever matching even if a
+	// replay runs seconds after a record.
+	maxRelativeEpochAge = 366 * 24 * time.Hour
 )
 
 // Kind identifies which closed-allowlist class matched both recorded and live
@@ -49,6 +71,7 @@ const (
 	KindULID              Kind = "ulid"
 	KindObjectID          Kind = "objectid"
 	KindKSUID             Kind = "ksuid"
+	KindHexID             Kind = "hex_id"
 	KindPrefixedID        Kind = "prefixed_id"
 	KindOpaqueToken       Kind = "opaque_token"
 	KindTimestamp         Kind = "timestamp"
@@ -67,8 +90,8 @@ type Options struct {
 	// Now is the replay clock. If zero, time.Now() is used.
 	Now time.Time
 
-	// ClockWindow bounds |recTime - RecordedAt| and |liveTime - Now|.
-	// If <= 0, DefaultClockWindow (1h) is used.
+	// ClockWindow bounds |recTime - RecordedAt| and |liveTime - Now| for
+	// near-clock matches. If <= 0, DefaultClockWindow (1h) is used.
 	ClockWindow time.Duration
 
 	// SeenClear, when non-nil, reports whether liveVal was already observed in
@@ -125,9 +148,10 @@ func IsCredentialHeader(headerName string) bool {
 }
 
 // MatchValue reports whether recVal and liveVal (non-empty and distinct)
-// belong to the SAME closed per-run dynamic class: structured ID, prefixed
-// structured ID, high-entropy opaque token (>= 20 chars, not seen in clear
-// elsewhere), or timestamp near RecordedAt and Now.
+// belong to the SAME closed per-run dynamic class: structured ID, wrapped/
+// prefixed/suffixed structured ID, >=16-char hex ID (with digits and hex
+// letters), high-entropy opaque token (>= 20 chars, not seen in clear
+// elsewhere), or timestamp matching the clock / relative clock offset.
 func MatchValue(recVal, liveVal string, opts Options) (Kind, bool) {
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false
@@ -147,24 +171,15 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false
 	}
-	if IsUUID(recVal) && IsUUID(liveVal) {
-		return KindUUID, true
-	}
-	if IsULID(recVal) && IsULID(liveVal) {
-		return KindULID, true
-	}
-	if IsObjectID(recVal) && IsObjectID(liveVal) {
-		return KindObjectID, true
-	}
-	if IsKSUID(recVal) && IsKSUID(liveVal) {
-		return KindKSUID, true
+	if kind, ok := matchBareStructuredID(recVal, liveVal); ok {
+		return kind, true
 	}
 	if IsPrefixedStructuredID(recVal, liveVal) {
 		return KindPrefixedID, true
 	}
-	// Never downgrade a structured ID (or prefixed structured ID with a
-	// different prefix, e.g. ord_<id> vs inv_<id>, or UUID vs ObjectID) into
-	// a generic high-entropy opaque token.
+	// Never downgrade a structured ID (or wrapped structured ID with a
+	// different prefix/suffix, e.g. ord_<id> vs inv_<id>, or UUID vs ObjectID)
+	// into a generic high-entropy opaque token.
 	if isAnyStructuredID(recVal) || isAnyStructuredID(liveVal) {
 		return KindNone, false
 	}
@@ -183,10 +198,32 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 	return KindNone, false
 }
 
+func matchBareStructuredID(recVal, liveVal string) (Kind, bool) {
+	if IsUUID(recVal) && IsUUID(liveVal) {
+		return KindUUID, true
+	}
+	if IsUUIDNoDash(recVal) && IsUUIDNoDash(liveVal) {
+		return KindUUID, true
+	}
+	if IsULID(recVal) && IsULID(liveVal) {
+		return KindULID, true
+	}
+	if IsObjectID(recVal) && IsObjectID(liveVal) {
+		return KindObjectID, true
+	}
+	if IsKSUID(recVal) && IsKSUID(liveVal) {
+		return KindKSUID, true
+	}
+	if len(recVal) == len(liveVal) && IsHexID(recVal) && IsHexID(liveVal) {
+		return KindHexID, true
+	}
+	return KindNone, false
+}
+
 // MatchHeader checks a header value pair (case-insensitive headerName):
 //   - "date" requires MatchTimestamp.
-//   - Standard correlation/tracing headers accept MatchIDOrToken or W3C/AWS/B3
-//     trace formats.
+//   - Standard correlation/tracing headers accept W3C/AWS/B3 trace formats or
+//     MatchIDOrToken.
 //   - Any other header falls through to MatchValue.
 //
 // Callers implementing Case 38 C2 (credential headers) check
@@ -215,9 +252,19 @@ func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) 
 }
 
 // MatchTimestamp reports whether recVal and liveVal parse as the SAME
-// timestamp format (RFC3339/Nano, HTTP-date, 10-digit Unix seconds, or
-// 13-digit Unix milliseconds) AND recVal lies within ClockWindow of
-// opts.RecordedAt AND liveVal lies within ClockWindow of opts.Now.
+// timestamp format and satisfy either:
+//   - Plain date ("2006-01-02"): ONLY when recVal is today at opts.RecordedAt
+//     AND liveVal is today at opts.Now (rejecting static dates / dates of birth).
+//   - Full date-time / epoch (RFC3339/Nano, HTTP-date, SQL/Python naive
+//     datetime "2006-01-02 15:04:05[.ffffff]", Unix sec/ms/us/ns, or decimal
+//     Unix seconds like time.time()):
+//     1) Same relative offset from clock:
+//     |(liveTime - now) - (recTime - recordedAt)| <= DefaultOffsetTolerance
+//     (so "expires in 24h" and "since 30 days" pass while a real other
+//     date or changed TTL fails; numeric epochs also require recTime
+//     within maxRelativeEpochAge of recordedAt so plain 10-digit numbers
+//     from decades ago never match), OR
+//     2) Both near their respective clocks within opts.ClockWindow.
 func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
@@ -229,17 +276,33 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	if isPlainDate(recVal) && isPlainDate(liveVal) {
+		return isDateOnDay(recVal, opts.RecordedAt) && isDateOnDay(liveVal, now)
+	}
 	window := opts.ClockWindow
 	if window <= 0 {
 		window = DefaultClockWindow
 	}
-	recTime, recFmt := parseTimestamp(recVal)
-	liveTime, liveFmt := parseTimestamp(liveVal)
+	recTime, recFmt := parseTimestamp(recVal, opts.RecordedAt.Location())
+	liveTime, liveFmt := parseTimestamp(liveVal, now.Location())
 	if recFmt == tsFormatNone || recFmt != liveFmt {
 		return false
 	}
-	return absDuration(recTime.Sub(opts.RecordedAt)) <= window &&
-		absDuration(liveTime.Sub(now)) <= window
+	recOffset := recTime.Sub(opts.RecordedAt)
+	liveOffset := liveTime.Sub(now)
+	// 1. Direct near-clock match (within ClockWindow of both anchors).
+	if absDuration(recOffset) <= window && absDuration(liveOffset) <= window {
+		return true
+	}
+	// 2. Relative-offset match ("expires in 24h", "since 30 days"):
+	//    live - now == recorded - recordedAt within DefaultOffsetTolerance.
+	if isNumericEpochFormat(recFmt) && absDuration(recOffset) > maxRelativeEpochAge {
+		return false
+	}
+	if absDuration(liveOffset-recOffset) <= DefaultOffsetTolerance {
+		return true
+	}
+	return false
 }
 
 // IsUUID reports whether s is an RFC 4122 UUID (8-4-4-4-12 hex).
@@ -260,6 +323,12 @@ func IsUUID(s string) bool {
 		}
 	}
 	return true
+}
+
+// IsUUIDNoDash reports whether s is a 32-hex-character UUID without dashes
+// (requiring both digits and hex letters, not all identical).
+func IsUUIDNoDash(s string) bool {
+	return len(s) == 32 && isMixedHex(s)
 }
 
 // IsULID reports whether s is a 26-character Crockford base32 ULID.
@@ -291,13 +360,27 @@ func IsULID(s string) bool {
 
 // IsObjectID reports whether s is a non-trivial 24-hex MongoDB ObjectID.
 func IsObjectID(s string) bool {
-	if len(s) != 24 {
+	return len(s) == 24 && isMixedHex(s)
+}
+
+// IsHexID reports whether s is a hex identifier (span ID, 8-byte nonce, trace
+// ID) of length 16..64 containing BOTH digits and hex letters (a-f/A-F), not
+// all identical. Pure decimal numbers and pure alphabetic words return false.
+func IsHexID(s string) bool {
+	if len(s) < MinHexIDLen || len(s) > MaxHexIDLen {
+		return false
+	}
+	return isMixedHex(s)
+}
+
+func isMixedHex(s string) bool {
+	if len(s) == 0 {
 		return false
 	}
 	hasDigit, hasHexAlpha := false, false
 	first := s[0]
 	allSame := true
-	for i := 0; i < 24; i++ {
+	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if !isHexByte(c) {
 			return false
@@ -336,42 +419,90 @@ func IsKSUID(s string) bool {
 	return boolCount(hasLower, hasUpper, hasDigit) >= 2 && shannonEntropy(s) >= MinOpaqueTokenEntropy
 }
 
-// IsPrefixedStructuredID reports whether recVal and liveVal share an identical
-// non-empty prefix ending in '-' or '_' followed by the SAME structured ID
-// class (UUID, ULID, ObjectID, or KSUID).
+func isWrapperDelim(c byte) bool {
+	return c == '-' || c == '_' || c == '/' || c == '.' || c == ':'
+}
+
+// IsPrefixedStructuredID reports whether recVal and liveVal wrap a structured
+// ID (UUID, dashless UUID, ULID, ObjectID, KSUID, or >=16-char hex ID) with
+// an identical static prefix, suffix, or both (e.g. "req-<uuid>",
+// "<uuid>.json", "user/<oid>/avatar"). The static prefix must end on a
+// delimiter and the static suffix must start on a delimiter so arbitrary
+// substrings inside a token are never split.
 func IsPrefixedStructuredID(recVal, liveVal string) bool {
-	for _, sep := range []byte{'-', '_'} {
-		ri := strings.IndexByte(recVal, sep)
-		li := strings.IndexByte(liveVal, sep)
-		if ri <= 0 || ri != li || recVal[:ri+1] != liveVal[:li+1] {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	// Longest common prefix.
+	maxPref := len(recVal)
+	if len(liveVal) < maxPref {
+		maxPref = len(liveVal)
+	}
+	pref := 0
+	for pref < maxPref && recVal[pref] == liveVal[pref] {
+		pref++
+	}
+	// Trim prefix back to the last delimiter boundary (or 0 for ID-in-front).
+	for pref > 0 && !isWrapperDelim(recVal[pref-1]) {
+		pref--
+	}
+
+	// Longest common suffix in the remaining slice.
+	recRem, liveRem := recVal[pref:], liveVal[pref:]
+	maxSuf := len(recRem)
+	if len(liveRem) < maxSuf {
+		maxSuf = len(liveRem)
+	}
+	suf := 0
+	for suf < maxSuf && recRem[len(recRem)-1-suf] == liveRem[len(liveRem)-1-suf] {
+		suf++
+	}
+	// Trim suffix back to the first delimiter boundary (or 0 for ID-at-end).
+	for suf > 0 && !isWrapperDelim(recRem[len(recRem)-suf]) {
+		suf--
+	}
+
+	// Must have at least one non-empty static affix (prefix or suffix).
+	if pref == 0 && suf == 0 {
+		return false
+	}
+	recMid := recRem[:len(recRem)-suf]
+	liveMid := liveRem[:len(liveRem)-suf]
+	if recMid == "" || liveMid == "" || recMid == liveMid {
+		return false
+	}
+	_, ok := matchBareStructuredID(recMid, liveMid)
+	return ok
+}
+
+func isAnyStructuredID(s string) bool {
+	if isBareStructuredID(s) {
+		return true
+	}
+	// Check wrapped forms split on delimiter boundaries (e.g. "ord_<oid>",
+	// "<uuid>.json", "user/<oid>/avatar") so a different prefix/suffix never
+	// falls through to KindOpaqueToken.
+	for i := 0; i < len(s); i++ {
+		if !isWrapperDelim(s[i]) {
 			continue
 		}
-		rs, ls := recVal[ri+1:], liveVal[li+1:]
-		if (IsUUID(rs) && IsUUID(ls)) ||
-			(IsULID(rs) && IsULID(ls)) ||
-			(IsObjectID(rs) && IsObjectID(ls)) ||
-			(IsKSUID(rs) && IsKSUID(ls)) {
+		if i > 0 && isBareStructuredID(s[:i]) {
 			return true
+		}
+		if i+1 < len(s) && isBareStructuredID(s[i+1:]) {
+			return true
+		}
+		for j := i + 1; j < len(s); j++ {
+			if isWrapperDelim(s[j]) && j > i+1 && isBareStructuredID(s[i+1:j]) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func isAnyStructuredID(s string) bool {
-	if IsUUID(s) || IsULID(s) || IsObjectID(s) || IsKSUID(s) {
-		return true
-	}
-	for _, sep := range []byte{'-', '_'} {
-		idx := strings.IndexByte(s, sep)
-		if idx <= 0 {
-			continue
-		}
-		suf := s[idx+1:]
-		if IsUUID(suf) || IsULID(suf) || IsObjectID(suf) || IsKSUID(suf) {
-			return true
-		}
-	}
-	return false
+func isBareStructuredID(s string) bool {
+	return IsUUID(s) || IsUUIDNoDash(s) || IsULID(s) || IsObjectID(s) || IsKSUID(s) || IsHexID(s)
 }
 
 // IsHighEntropyOpaqueToken reports whether s satisfies the strict generic
@@ -448,13 +579,43 @@ const (
 	tsFormatNone tsFormat = iota
 	tsFormatRFC3339
 	tsFormatHTTPDate
+	tsFormatNaiveDateTime
 	tsFormatUnixSec
 	tsFormatUnixMilli
+	tsFormatUnixMicro
+	tsFormatUnixNano
+	tsFormatUnixFloat
 )
 
-func parseTimestamp(s string) (time.Time, tsFormat) {
+func isNumericEpochFormat(f tsFormat) bool {
+	switch f {
+	case tsFormatUnixSec, tsFormatUnixMilli, tsFormatUnixMicro, tsFormatUnixNano, tsFormatUnixFloat:
+		return true
+	}
+	return false
+}
+
+func isPlainDate(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	_, err := time.Parse("2006-01-02", s)
+	return err == nil
+}
+
+func isDateOnDay(dateStr string, anchor time.Time) bool {
+	if dateStr == anchor.UTC().Format("2006-01-02") {
+		return true
+	}
+	return dateStr == anchor.Format("2006-01-02")
+}
+
+func parseTimestamp(s string, loc *time.Location) (time.Time, tsFormat) {
 	if s == "" {
 		return time.Time{}, tsFormatNone
+	}
+	if loc == nil {
+		loc = time.UTC
 	}
 	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
 		if t, err := time.Parse(layout, s); err == nil {
@@ -466,16 +627,51 @@ func parseTimestamp(s string) (time.Time, tsFormat) {
 			return t, tsFormatHTTPDate
 		}
 	}
-	if len(s) == 10 && isAllDigits(s) {
-		sec, err := strconv.ParseInt(s, 10, 64)
-		if err == nil && sec >= 946684800 && sec <= 4102444800 {
-			return time.Unix(sec, 0).UTC(), tsFormatUnixSec
+	// Naive SQL/Python datetime without zone: "2006-01-02 15:04:05[.fffffffff]"
+	if len(s) >= 19 && s[4] == '-' && s[7] == '-' && s[10] == ' ' && s[13] == ':' && s[16] == ':' {
+		for _, layout := range []string{"2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05"} {
+			if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+				return t, tsFormatNaiveDateTime
+			}
 		}
 	}
-	if len(s) == 13 && isAllDigits(s) {
-		ms, err := strconv.ParseInt(s, 10, 64)
-		if err == nil && ms >= 946684800000 && ms <= 4102444800000 {
-			return time.UnixMilli(ms).UTC(), tsFormatUnixMilli
+	// Decimal Unix seconds (Python time.time()): 10 digits + "." + 1..9 digits
+	if dot := strings.IndexByte(s, '.'); dot == 10 && len(s) > 11 && len(s) <= 20 {
+		intPart, fracPart := s[:dot], s[dot+1:]
+		if isAllDigits(intPart) && isAllDigits(fracPart) {
+			sec, err := strconv.ParseInt(intPart, 10, 64)
+			if err == nil && sec >= 946684800 && sec <= 4102444800 {
+				// Scale fractional digits to nanoseconds.
+				padded := fracPart + strings.Repeat("0", 9-len(fracPart))
+				nsec, nerr := strconv.ParseInt(padded, 10, 64)
+				if nerr == nil {
+					return time.Unix(sec, nsec).UTC(), tsFormatUnixFloat
+				}
+			}
+		}
+	}
+	if isAllDigits(s) {
+		switch len(s) {
+		case 10:
+			sec, err := strconv.ParseInt(s, 10, 64)
+			if err == nil && sec >= 946684800 && sec <= 4102444800 {
+				return time.Unix(sec, 0).UTC(), tsFormatUnixSec
+			}
+		case 13:
+			ms, err := strconv.ParseInt(s, 10, 64)
+			if err == nil && ms >= 946684800000 && ms <= 4102444800000 {
+				return time.UnixMilli(ms).UTC(), tsFormatUnixMilli
+			}
+		case 16:
+			us, err := strconv.ParseInt(s, 10, 64)
+			if err == nil && us >= 946684800000000 && us <= 4102444800000000 {
+				return time.UnixMicro(us).UTC(), tsFormatUnixMicro
+			}
+		case 19:
+			ns, err := strconv.ParseInt(s, 10, 64)
+			if err == nil && ns >= 946684800000000000 && ns <= 4102444800000000000 {
+				return time.Unix(0, ns).UTC(), tsFormatUnixNano
+			}
 		}
 	}
 	return time.Time{}, tsFormatNone
