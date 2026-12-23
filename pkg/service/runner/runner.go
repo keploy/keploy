@@ -476,11 +476,65 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	// The mocks the set's worker-mock rules / curated-background marked, served
 	// to every step as session mocks (models.ServeWorkerScopeAsSession): added
 	// once to the set-load maps (not merged into every test's startupMockNames /
+	// MockMapping) so mapping-mode IsFiltered preference holds via
+	// IsSessionMapped without O(T*C) MockMapping bloat. Curated entries only
+	// promote when IsCuratedReadOnlyMock && !IsMessageDelivery; entries that
+	// fail closed stay in filtered and are not added to workerMockSet.
+	workerRuleMocks, curatedMocks := r.workerScopeNames(gCtx, testSetID)
+	if len(workerRuleMocks)+len(curatedMocks) > 0 {
+		if mocksThatHaveMappings == nil {
+			mocksThatHaveMappings = make(map[string]bool, len(workerRuleMocks)+len(curatedMocks))
+		}
+		if mocksWeNeed == nil {
+			mocksWeNeed = make(map[string]bool, len(workerRuleMocks)+len(curatedMocks))
+		}
+		for _, n := range workerRuleMocks {
+			mocksThatHaveMappings[n] = true
+			mocksWeNeed[n] = true
+		}
+		for _, n := range curatedMocks {
+			mocksThatHaveMappings[n] = true
+			mocksWeNeed[n] = true
+		}
+	}
+
 	// Disk fetch uses the widest window; per-test containment is
 	// enforced by the agent via UpdateMockParams at step time.
 	filtered, unfiltered, skipped, err := r.loadMocks(gCtx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 	if err != nil {
 		return nil, err
+	}
+	filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
+
+	var workerMockSet map[string]struct{}
+	promotedCurated := 0
+	if len(workerRuleMocks) > 0 || len(curatedMocks) > 0 {
+		workerMockSet = make(map[string]struct{}, len(workerRuleMocks)+len(curatedMocks))
+		for _, n := range workerRuleMocks {
+			workerMockSet[n] = struct{}{}
+		}
+		if len(curatedMocks) > 0 {
+			curatedWant := make(map[string]struct{}, len(curatedMocks))
+			for _, n := range curatedMocks {
+				curatedWant[n] = struct{}{}
+			}
+			for _, m := range unfiltered {
+				if m != nil && m.TestModeInfo.IsSessionMapped {
+					if _, ok := curatedWant[m.Name]; ok {
+						if _, already := workerMockSet[m.Name]; !already {
+							promotedCurated++
+						}
+						workerMockSet[m.Name] = struct{}{}
+					}
+				}
+			}
+		}
+		if len(workerMockSet) > 0 && r.logger != nil {
+			r.logger.Info("serving worker-scope mocks as session mocks across steps",
+				zap.String("testSetID", testSetID),
+				zap.Int("workerRuleMocks", len(workerRuleMocks)),
+				zap.Int("curatedPromotedMocks", promotedCurated))
+		}
 	}
 
 	// mockKindByName lets the mismatch-reporting path filter DNS
@@ -555,6 +609,7 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		id:               testSetID,
 		mappings:         mappings,
 		startupMockNames: startupMockNames,
+		workerMockNames:  workerMockSet,
 		mockKindByName:   mockKindByName,
 		useMappingBased:  useMappingBased,
 		totalConsumed:    map[string]models.MockState{},
@@ -599,6 +654,47 @@ func (r *Runner) loadMocksPerPool(ctx context.Context, testSetID string, mocksTh
 		return nil, nil, nil, fmt.Errorf("failed to get unfiltered mocks: %w", err)
 	}
 	return filtered, unfiltered, nil, nil
+}
+
+// workerRuleNames returns the combined session-served worker mock names
+// (user worker-rule entries and curated-background entries).
+func (r *Runner) workerRuleNames(ctx context.Context, testSetID string) []string {
+	rules, curated := r.workerScopeNames(ctx, testSetID)
+	if len(rules) == 0 && len(curated) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rules)+len(curated))
+	out = append(out, rules...)
+	out = append(out, curated...)
+	return out
+}
+
+// workerScopeNames returns the set's user worker-rule mock names and two-pass
+// curated-background mock names separately: none with mapping disabled, and
+// none from a store that cannot read the whole mapping or on read error
+// (which costs those mocks, not the run).
+func (r *Runner) workerScopeNames(ctx context.Context, testSetID string) (workerRule, curated []string) {
+	if r.mappingDB == nil || (r.config != nil && r.config.DisableMapping) {
+		return nil, nil
+	}
+	mr, ok := r.mappingDB.(interface {
+		GetMapping(ctx context.Context, testSetID string) (*models.Mapping, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	m, err := mr.GetMapping(ctx, testSetID)
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Debug("failed to read the worker mocks from mappings; continuing without them",
+				zap.String("testSetID", testSetID), zap.Error(err))
+		}
+		return nil, nil
+	}
+	if m == nil {
+		return nil, nil
+	}
+	return m.WorkerRuleMockNames(), m.CuratedBackgroundMockNames()
 }
 
 // loadMappingsForSet returns the full per-test-case mapping and the

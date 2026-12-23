@@ -15,12 +15,16 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // stubMappingDB is a hand-rolled minimal stub. We don't pull in testify
@@ -374,5 +378,183 @@ func TestASkippedConnectionFailureIsLeftOutOfTheStepReportByName(t *testing.T) {
 	setup.mappings = map[string][]models.MockEntry{"step-1": {{Name: "mock-acme"}}}
 	if entries := expectedEntriesForTest(setup, "step-1"); len(entries) != 1 || entries[0].Kind != "" {
 		t.Fatalf("expected entries = %+v; the skipped mock-acme must keep no kind", entries)
+	}
+}
+
+// wholeMappingDB is stubMappingDB that also reads the whole mapping.
+type wholeMappingDB struct {
+	*stubMappingDB
+	mapping *models.Mapping
+	err     error
+}
+
+func (w *wholeMappingDB) GetMapping(context.Context, string) (*models.Mapping, error) {
+	return w.mapping, w.err
+}
+
+// The runner serves the mocks a set's worker-mock rules marked as keploy test
+// does: the marked worker entries only, none with mapping disabled, and none,
+// without failing the run, when the mapping cannot be read whole.
+func TestWorkerRuleNamesAreTheMarkedWorkerEntries(t *testing.T) {
+	db := &wholeMappingDB{stubMappingDB: &stubMappingDB{}, mapping: &models.Mapping{Worker: []models.MockEntry{
+		{Name: "jwks-1", Reason: models.WorkerRuleReason("jwks")},
+		{Name: "poll-1"},
+		{Name: "jwks-2", Reason: models.WorkerRuleReason("jwks")},
+	}}}
+	r := &Runner{logger: zap.NewNop(), mappingDB: db}
+	if got := r.workerRuleNames(context.Background(), "set"); !reflect.DeepEqual(got, []string{"jwks-1", "jwks-2"}) {
+		t.Fatalf("worker mocks %v; want [jwks-1 jwks-2]", got)
+	}
+	if got := (&Runner{logger: zap.NewNop(), mappingDB: &stubMappingDB{}}).workerRuleNames(context.Background(), "set"); got != nil {
+		t.Fatalf("a store that cannot read the whole mapping gave %v", got)
+	}
+	db.err = errors.New("boom")
+	if got := r.workerRuleNames(context.Background(), "set"); got != nil {
+		t.Fatalf("a failed read gave %v", got)
+	}
+	db.err = nil
+	disabled := &Runner{logger: zap.NewNop(), mappingDB: db, config: &config.Config{DisableMapping: true}}
+	if got := disabled.workerRuleNames(context.Background(), "set"); got != nil {
+		t.Fatalf("with mapping disabled: %v", got)
+	}
+}
+
+// The runner stores the mocks a set's worker-mock rules marked on the agent as
+// session mocks, once each, emits an INFO notice, and excludes them from
+// per-step mismatch checks without bloating startupMockNames.
+func TestTheRunnerStoresTheWorkerMocksAsSessionMocks(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	instr := &setupInstr{}
+	perTest := func(name string) *models.Mock {
+		return &models.Mock{Name: name, Kind: models.HTTP,
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true}}
+	}
+	r := &Runner{
+		logger:          zap.New(core),
+		instrumentation: instr,
+		mappingDB: &wholeMappingDB{
+			stubMappingDB: &stubMappingDB{mappings: map[string][]models.MockEntry{"step-1": {{Name: "jwks-1"}, {Name: "own-1"}}}, hasMeaningful: true},
+			mapping:       &models.Mapping{Worker: []models.MockEntry{{Name: "jwks-1", Reason: models.WorkerRuleReason("jwks")}}},
+		},
+		mockDB: &skippingMockDB{filtered: []*models.Mock{perTest("jwks-1"), perTest("own-1")}},
+	}
+	setup, err := r.setupTestSet(context.Background(), "test-set-0", time.Time{})
+	if err != nil {
+		t.Fatalf("setupTestSet: %v", err)
+	}
+	defer setup.cleanup()
+	var jwks []*models.Mock
+	for _, m := range instr.stored {
+		if m.Name == "jwks-1" {
+			jwks = append(jwks, m)
+		}
+	}
+	if len(jwks) != 1 || jwks[0].TestModeInfo.Lifetime != models.LifetimeSession || jwks[0].TestModeInfo.IsFiltered || !jwks[0].TestModeInfo.IsSessionMapped {
+		t.Fatalf("stored jwks-1 %d times (%+v); want once, a session-mapped session mock", len(jwks), jwks)
+	}
+	if _, ok := setup.workerMockNames["jwks-1"]; !ok {
+		t.Fatalf("setup.workerMockNames = %v; want jwks-1 tracked for mismatch exclusion", setup.workerMockNames)
+	}
+	if slices.Contains(setup.startupMockNames, "jwks-1") {
+		t.Fatalf("setup.startupMockNames = %v; worker mocks must not bloat per-step MockMapping", setup.startupMockNames)
+	}
+	if notices := logs.FilterMessage("serving worker-scope mocks as session mocks across steps").All(); len(notices) != 1 {
+		t.Fatalf("expected 1 INFO notice for worker-scope promotion, got %d (%+v)", len(notices), logs.All())
+	}
+	// Verify checkMockMismatches excludes session-served worker mocks.
+	mm := r.checkMockMismatches(setup, []MockRef{{Name: "jwks-1"}, {Name: "own-1"}}, []models.MockState{{Name: "jwks-1", Kind: models.HTTP}, {Name: "own-1", Kind: models.HTTP}})
+	if len(mm.ExpectedMocks) != 1 || mm.ExpectedMocks[0].Name != "own-1" || len(mm.ConsumedMocks) != 1 || mm.ConsumedMocks[0].Name != "own-1" {
+		t.Fatalf("checkMockMismatches did not exclude worker mock jwks-1: %+v", mm)
+	}
+}
+
+// TestTheRunnerCuratedBackgroundFailClosed verifies that Runner.setupTestSet
+// promotes read-only curated-background mocks to session mocks and tracks them
+// in workerMockNames, while failing closed on curated writes (e.g. HTTP POST)
+// and broker message deliveries (e.g. Kafka Fetch with records): those stay
+// per-test and are NOT added to workerMockNames.
+func TestTheRunnerCuratedBackgroundFailClosed(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	instr := &setupInstr{}
+	roCurated := &models.Mock{
+		Name: "curated-get-1",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", models.MetadataCuratedReadOnlyKey: "true"},
+			HTTPReq:  &models.HTTPReq{Method: models.Method("GET"), URL: "/cfg"},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+	}
+	writeCurated := &models.Mock{
+		Name: "curated-post-1",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks"},
+			HTTPReq:  &models.HTTPReq{Method: models.Method("POST"), URL: "/orders"},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+	}
+	kafkaDelivery := &models.Mock{
+		Name: "curated-kafka-fetch-1",
+		Kind: models.KAFKA,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", models.MetadataCuratedReadOnlyKey: "true"},
+			GenericRequests: []models.Payload{{
+				Message: []models.OutputBinary{{Data: `{"header":{"apiKey":1,"apiVersion":11}}`}},
+			}},
+			GenericResponses: []models.Payload{{
+				Message: []models.OutputBinary{{Data: `{"body":{"errorCode":0,"topics":[{"partitions":[{"errorCode":0,"recordBatches":[{"records":[{"value":"order-1"}]}]}]}]}}`}},
+			}},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+	}
+	own := &models.Mock{
+		Name:         "own-1",
+		Kind:         models.HTTP,
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true, IsFiltered: true},
+	}
+	r := &Runner{
+		logger:          zap.New(core),
+		instrumentation: instr,
+		mappingDB: &wholeMappingDB{
+			stubMappingDB: &stubMappingDB{mappings: map[string][]models.MockEntry{"step-1": {{Name: "own-1"}}}, hasMeaningful: true},
+			mapping: &models.Mapping{Worker: []models.MockEntry{
+				{Name: "curated-get-1", Rule: models.CuratedBackgroundRule},
+				{Name: "curated-post-1", Rule: models.CuratedBackgroundRule},
+				{Name: "curated-kafka-fetch-1", Rule: models.CuratedBackgroundRule},
+			}},
+		},
+		mockDB: &skippingMockDB{filtered: []*models.Mock{roCurated, writeCurated, kafkaDelivery, own}},
+	}
+	setup, err := r.setupTestSet(context.Background(), "test-set-curated", time.Time{})
+	if err != nil {
+		t.Fatalf("setupTestSet: %v", err)
+	}
+	defer setup.cleanup()
+
+	storedByName := make(map[string]*models.Mock, len(instr.stored))
+	for _, m := range instr.stored {
+		storedByName[m.Name] = m
+	}
+	if got := storedByName["curated-get-1"]; got == nil || got.TestModeInfo.Lifetime != models.LifetimeSession || !got.TestModeInfo.IsSessionMapped {
+		t.Fatalf("curated-get-1 = %+v, want promoted LifetimeSession + IsSessionMapped", got)
+	}
+	if _, ok := setup.workerMockNames["curated-get-1"]; !ok {
+		t.Fatal("promoted curated-get-1 missing from setup.workerMockNames")
+	}
+	if notices := logs.FilterMessage("serving worker-scope mocks as session mocks across steps").All(); len(notices) != 1 {
+		t.Fatalf("expected 1 INFO notice for curated promotion, got %d", len(notices))
+	}
+	for _, failClosed := range []string{"curated-post-1", "curated-kafka-fetch-1"} {
+		got := storedByName[failClosed]
+		if got == nil {
+			t.Fatalf("%s missing from stored mocks", failClosed)
+		}
+		if got.TestModeInfo.Lifetime != models.LifetimePerTest || got.TestModeInfo.IsSessionMapped {
+			t.Fatalf("%s was wrongly promoted: Lifetime=%v IsSessionMapped=%v", failClosed, got.TestModeInfo.Lifetime, got.TestModeInfo.IsSessionMapped)
+		}
+		if _, ok := setup.workerMockNames[failClosed]; ok {
+			t.Fatalf("unpromoted %s must not be tracked in setup.workerMockNames", failClosed)
+		}
 	}
 }
