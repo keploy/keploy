@@ -43,8 +43,14 @@ func TestASmallMongoAnswerIsKeptApartAndHydratesOnServe(t *testing.T) {
 		t.Fatalf("expected the small Mongo mock loaded spilled, got spilled=%v responses=%d",
 			loaded[0].HasSpilledResponse(), len(loaded[0].Spec.MongoResponses))
 	}
+	if !loaded[0].ResponseIsHeld() {
+		t.Fatal("small Mongo mock loaded spilled but not held (resident for learn layer)")
+	}
 	if err := loaded[0].HydrateResponse(); err != nil {
 		t.Fatalf("HydrateResponse: %v", err)
+	}
+	if loaded[0].ResponseIsHeld() {
+		t.Fatal("hydrated mock still reports held")
 	}
 	if got := mongoSectionOf(t, loaded[0]); got != strings.Repeat("d", 200) {
 		t.Fatalf("hydrated section = %q..., want 200 d's", got[:min(10, len(got))])
@@ -184,6 +190,9 @@ func TestAMongoAnswerIsHeldOnlyUnderResponseSpillMinBytes(t *testing.T) {
 	m := loaded[0]
 	if !m.HasSpilledResponse() {
 		t.Fatal("big Mongo mock loaded inline, want spilled")
+	}
+	if m.ResponseIsHeld() {
+		t.Fatal("big Mongo mock reported held; answers at/over the spill minimum are read per serve")
 	}
 
 	before := d.DecodedBytes()
@@ -331,6 +340,71 @@ func TestUnfilteredSmallMongoSessionMockSpillsButReadThroughDoesNot(t *testing.T
 		default:
 			t.Fatalf("unexpected mock %q", m.Name)
 		}
+	}
+}
+
+// TestHeldAnswerBytesAndEstimatedDecodedBytes pins the residency estimates:
+// a held small answer counts beside its record, a large per-serve answer
+// does not.
+func TestHeldAnswerBytesAndEstimatedDecodedBytes(t *testing.T) {
+	if got := heldAnswerBytes(diskEntry{}); got != 0 {
+		t.Fatalf("inline entry held bytes = %d, want 0", got)
+	}
+	if got := heldAnswerBytes(diskEntry{respOff: 0, respLen: responseSpillMinBytes}); got != 0 {
+		t.Fatalf("large answer held bytes = %d, want 0", got)
+	}
+
+	d := newStoreWith(t, 0,
+		mongoAnswerMock("small-mongo", 1_700_000_900, 200),
+		mongoAnswerMock("big-mongo", 1_700_000_901, responseSpillMinBytes+1024),
+	)
+	defer func() { _ = d.Close() }()
+
+	small := d.byName["small-mongo"]
+	if got := heldAnswerBytes(small); got != int64(small.respLen) {
+		t.Fatalf("small entry held bytes = %d, want respLen %d", got, small.respLen)
+	}
+	est := int64(2 * 3072)
+	if byRatio := d.totalRecordBytes.Load() * 9 / 2; byRatio > est {
+		est = byRatio
+	}
+	if got, want := d.EstimatedDecodedBytes(), est+int64(small.respLen); got != want {
+		t.Fatalf("EstimatedDecodedBytes = %d, want %d (record-based estimate + held small answer)", got, want)
+	}
+}
+
+// TestStartupBandBudgetCountsHeldAnswers pins the startup-band admission
+// estimate: with a budget sized to the old record-only estimate of the
+// first entry, that entry's held answer pushes it over budget, so nothing
+// is cached and the second LoadBefore re-decodes every mock.
+func TestStartupBandBudgetCountsHeldAnswers(t *testing.T) {
+	const n = 5
+	ms := make([]*models.Mock, 0, n)
+	for i := range n {
+		ms = append(ms, mongoAnswerMock(fmt.Sprintf("boot-mongo-%d", i), 1_700_001_000+int64(i), 4000))
+	}
+	d := newStoreWith(t, 0, ms...)
+	defer func() { _ = d.Close() }()
+
+	first := d.byName["boot-mongo-0"]
+	if heldAnswerBytes(first) == 0 {
+		t.Fatal("precondition: first entry's answer is not held")
+	}
+	d.SetStartupCacheBudget(2*int64(first.length) + decodedOverhead)
+
+	cut := time.Unix(1_700_001_000+3600, 0).UTC()
+	if got, err := d.LoadBefore(cut); err != nil || len(got) != n {
+		t.Fatalf("call 1: len=%d err=%v, want %d mocks", len(got), err, n)
+	}
+	dec1 := d.BeforeDecodes()
+	if dec1 != n {
+		t.Fatalf("call 1 decodes = %d, want %d", dec1, n)
+	}
+	if got, err := d.LoadBefore(cut); err != nil || len(got) != n {
+		t.Fatalf("call 2: len=%d err=%v, want %d mocks", len(got), err, n)
+	}
+	if dec2 := d.BeforeDecodes() - dec1; dec2 != n {
+		t.Fatalf("call 2 decodes = %d, want %d (held answers count against the band budget, so nothing was cached)", dec2, n)
 	}
 }
 

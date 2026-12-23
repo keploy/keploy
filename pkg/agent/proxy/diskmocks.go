@@ -141,6 +141,10 @@ type DiskMocks struct {
 	loadAllCalls       atomic.Int64
 	diskLoads          atomic.Int64
 	totalRecordBytes   atomic.Int64
+	// heldBytes counts kept-apart answers under responseSpillMinBytes: readAt
+	// holds them decoded with their mock and its copies, so residency
+	// estimates must count them beside totalRecordBytes (records only).
+	heldBytes atomic.Int64
 
 	// compact, when non-nil (enabled by SetIndexBudget before Add), replaces
 	// d.entries, d.byName, and the PROVEN auxiliary maps (byKind/kindOf/phase/
@@ -394,6 +398,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen,
 		respMeta: spillMeta, messageDelivery: isDelivery}
 	d.totalRecordBytes.Add(int64(n))
+	if spill && respLen < responseSpillMinBytes {
+		d.heldBytes.Add(int64(respLen))
+	}
 	if m.TestModeInfo.SortOrder > d.maxPreSetSortOrder {
 		d.maxPreSetSortOrder = m.TestModeInfo.SortOrder
 	}
@@ -749,6 +756,11 @@ func (d *DiskMocks) readAt(e diskEntry) (*models.Mock, error) {
 			m.SetSpilled(hydrate, e.respMeta.bytes, e.respMeta.digest)
 		} else {
 			m.SetResponseHydrator(hydrate)
+		}
+		if respLen < responseSpillMinBytes {
+			// The heldAnswer above retains this answer decoded, shared by
+			// the mock's copies: it is resident, not parked per serve.
+			m.MarkResponseHeld()
 		}
 	}
 	return m, nil
@@ -1120,7 +1132,7 @@ func (d *DiskMocks) LoadBefore(t time.Time) ([]*models.Mock, error) {
 		cached := make([]*models.Mock, len(sel))
 		var used int64
 		for k, e := range sel {
-			est := 2*int64(e.length) + decodedOverhead
+			est := 2*int64(e.length) + heldAnswerBytes(e) + decodedOverhead
 			if used+est <= budget {
 				cached[k] = decoded[k]
 				used += est
@@ -1330,6 +1342,17 @@ var diskStores atomic.Uint64
 // record's: its struct, its spec's and the maps and slices they hold.
 const decodedOverhead = 1 << 10
 
+// heldAnswerBytes is the answer bytes e's decoded mock retains: a kept-apart
+// answer under responseSpillMinBytes is held decoded with the mock (shared
+// by its copies, so counted once), while a larger one is read per serve and
+// released. Residency estimates add it beside the record-based estimates.
+func heldAnswerBytes(e diskEntry) int64 {
+	if e.respOff >= 0 && e.respLen < responseSpillMinBytes {
+		return int64(e.respLen)
+	}
+	return 0
+}
+
 // recordedAt is e's recording as RangeRecordedBefore hands it: kept by
 // keep where one is set (nil: decoded now). Its key names the store, how
 // its onLoad was set when it was read, and e's record.
@@ -1342,7 +1365,7 @@ func (d *DiskMocks) recordedAt(e diskEntry, keep *RecordingKeeper) (*models.Mock
 		return decode()
 	}
 	key := strconv.FormatUint(d.id, 10) + ":" + strconv.FormatUint(d.loadGen.Load(), 10) + ":" + strconv.FormatInt(e.off, 10)
-	return (*keep)(key, 2*int64(e.length)+decodedOverhead, decode)
+	return (*keep)(key, 2*int64(e.length)+heldAnswerBytes(e)+decodedOverhead, decode)
 }
 
 // LoadStatements returns the statement catalog: for each statement the mocks
@@ -2570,7 +2593,9 @@ func (d *DiskMocks) IndexSegmented() bool {
 
 // EstimatedDecodedBytes estimates the Go heap footprint if every stored mock in
 // this store were decoded simultaneously, using the measured ~3 KB/mock and
-// 4.5x encoded-bytes ratio (never encoded bytes alone).
+// 4.5x encoded-bytes ratio (never encoded bytes alone). Held kept-apart
+// answers (heldBytes) are retained decoded beside their records, so they are
+// added on top of the record-based estimate.
 func (d *DiskMocks) EstimatedDecodedBytes() int64 {
 	n := int64(d.Len())
 	if n == 0 {
@@ -2578,10 +2603,11 @@ func (d *DiskMocks) EstimatedDecodedBytes() int64 {
 	}
 	byRatio := (d.totalRecordBytes.Load() * 9) / 2
 	byCount := n * 3072
+	est := byCount
 	if byRatio > byCount {
-		return byRatio
+		est = byRatio
 	}
-	return byCount
+	return est + d.heldBytes.Load()
 }
 
 // DiskLoads returns the cumulative number of individual mock decodes from this

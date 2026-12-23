@@ -3428,7 +3428,7 @@ func NewDriftCache() *DriftCache {
 // err is non-nil when the answer cannot be read back: what it held cannot be
 // told, and nothing may be learned on the strength of its absence.
 func (dc *DriftCache) ReadRaw(m *models.Mock, served bool) (Raw, error) {
-	if dc == nil || !m.HasSpilledResponse() {
+	if dc == nil || !m.HasSpilledResponse() || (m.ResponseIsHeld() && dc.set != nil && dc.set.keepsPayloads()) {
 		if dc == nil {
 			return ReadRaw(m, served)
 		}
@@ -3476,12 +3476,14 @@ func ReadRaw(m *models.Mock, served bool) (Raw, error) {
 // decode of the whole recording: read once per test, a set's tests read its
 // recordings once each (api-server's suite: about half of the agent's CPU).
 // A recording whose answer the agent parked on disk is read as it is, once
-// per test: ReadRaw is what reads it back.
+// per test: ReadRaw is what reads it back. A held small answer
+// (Mock.ResponseIsHeld) is resident instead: the set keeps its payload
+// once, like an inline answer's.
 func (dc *DriftCache) RawOf(m *models.Mock, served bool) Raw {
 	if dc == nil {
 		return RawOf(m, served)
 	}
-	if dc.set != nil && !m.HasSpilledResponse() && dc.set.keepsPayloads() {
+	if dc.set != nil && (!m.HasSpilledResponse() || m.ResponseIsHeld()) && dc.set.keepsPayloads() {
 		return dc.LazyRawOf(m, served, withAnswer(m))
 	}
 	dc.mu.Lock()
@@ -5084,7 +5086,7 @@ func rawOfNow(m *models.Mock, served bool) Raw {
 		return r
 	}
 	r.rRead, r.startUp = true, isStartUp(m)
-	if !m.HasSpilledResponse() {
+	if !m.HasSpilledResponse() || m.ResponseIsHeld() {
 		r.id = MockID(m)
 	}
 	// The payload's own text, not its JSON: a JSON string escapes what

@@ -147,6 +147,29 @@ func TestResponsePayloadDigest(t *testing.T) {
 	})
 }
 
+func TestResponseIsHeld(t *testing.T) {
+	held := &Mock{Name: "held", Kind: Mongo}
+	held.SetResponseHydrator(func() (*HTTPResp, []MongoResponse, error) {
+		return nil, []MongoResponse{{}}, nil
+	})
+	if held.ResponseIsHeld() {
+		t.Fatal("plain hydrator reported held")
+	}
+	held.MarkResponseHeld()
+	if !held.ResponseIsHeld() {
+		t.Fatal("marked mock not held")
+	}
+	if !held.ShallowCopy().ResponseIsHeld() {
+		t.Fatal("shallow copy lost held")
+	}
+	if err := held.HydrateResponse(); err != nil {
+		t.Fatalf("HydrateResponse: %v", err)
+	}
+	if held.ResponseIsHeld() {
+		t.Fatal("hydrated mock still held")
+	}
+}
+
 func TestRecordedResponseBytes(t *testing.T) {
 	t.Run("http and http2", func(t *testing.T) {
 		m1 := &Mock{Kind: HTTP, Spec: MockSpec{HTTPResp: &HTTPResp{Body: "abcdef"}}}
