@@ -122,6 +122,14 @@ type ComposeEndReader interface {
 	ComposeEndAfterReady(appExit int) error
 }
 
+// ComposeAgentLogsReader is an optional Instrumentation extension for a docker
+// compose run: returns the last redacted log lines from the keploy-agent
+// container (bounded and best-effort) so hand-over failures name what the agent
+// printed. AgentClient implements it.
+type ComposeAgentLogsReader interface {
+	ComposeAgentLogTail(ctx context.Context) string
+}
+
 // ScopePusher is an optional Instrumentation extension: Replay uses it to hand
 // the agent the per-test name→mock-names table (from mappings.yaml) so the
 // runner's /agent/scope/begin calls can restrict the served pool per test,

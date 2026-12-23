@@ -36,6 +36,7 @@ import (
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/errdefs"
+	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/klauspost/compress/zstd"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"go.keploy.io/server/v3/config"
@@ -4838,6 +4839,54 @@ func (a *AgentClient) composeAgentFailure(stopped app.StoppedAgent) error {
 		return a.agentStoppedBeforeReady(exit, true)
 	}
 	return fmt.Errorf("the keploy agent stopped while the app was running: %w", exit)
+}
+
+// ComposeAgentLogTail reads the last redacted lines written by the compose
+// keploy-agent container, bounded by a short timeout, so a post-bringup
+// hand-over failure (such as mock.real) can surface what the agent said.
+func (a *AgentClient) ComposeAgentLogTail(ctx context.Context) string {
+	if a.dockerClient == nil {
+		return ""
+	}
+	a.mu.Lock()
+	var containerName string
+	if a.agentContainer != nil {
+		containerName = a.agentContainer.name
+	}
+	a.mu.Unlock()
+	if containerName == "" && a.conf != nil {
+		containerName = a.conf.KeployContainer
+	}
+	if containerName == "" {
+		return ""
+	}
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	logReader, err := a.dockerClient.ContainerLogs(logCtx, containerName, container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Tail:       "12",
+	})
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = logReader.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(logReader, 16*1024))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var stdoutBuf, stderrBuf bytes.Buffer
+	if _, err := stdcopy.StdCopy(&stdoutBuf, &stderrBuf, bytes.NewReader(raw)); err != nil && stdoutBuf.Len() == 0 && stderrBuf.Len() == 0 {
+		return lastAgentOutputLines(string(raw), 6, 1024)
+	}
+	combined := strings.TrimSpace(stdoutBuf.String())
+	if stderr := strings.TrimSpace(stderrBuf.String()); stderr != "" {
+		if combined != "" {
+			combined += "\n"
+		}
+		combined += stderr
+	}
+	return lastAgentOutputLines(combined, 6, 1024)
 }
 
 // ComposeEndAfterReady is what ended a docker compose run keploy saw its

@@ -24,9 +24,11 @@ type lossBase struct {
 }
 
 // captureLossBaseline reads the counts the run's losses are counted from.
+// Under docker compose the agent stops with the project, so post-run HTTP reads
+// cannot query it.
 func (m *mockService) captureLossBaseline(ctx context.Context) lossBase {
 	reader, ok := m.instrumentation.(CaptureLossReader)
-	if !ok {
+	if !ok || m.isDockerCompose() {
 		return lossBase{}
 	}
 	at, err := reader.GetCaptureLosses(ctx)
