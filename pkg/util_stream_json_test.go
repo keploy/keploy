@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	yamlLib "gopkg.in/yaml.v3"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -482,7 +484,7 @@ func TestAStreamRecordedWithKeepalivesAloneIsComparedWithWhatItHolds(t *testing.
 					}
 					for _, a := range c.answers {
 						want := a.want
-						if a.wantOff != "" && false {
+						if a.wantOff != "" {
 							want = a.wantOff
 						}
 						ok, _, info, err := CompareHTTPStream(resp, strings.NewReader(a.body), c.cfg, map[string]struct{}{}, zap.NewNop())
@@ -529,9 +531,10 @@ func (r *readPast) Read(p []byte) (int, error) {
 	return 0, errReadPast
 }
 
-// Every stream comparison reads past its last recorded frame to verify no
-// trailing frames or unrecorded data follow.
-func TestAStreamIsReadPastItsLastRecordedFrame(t *testing.T) {
+// Every non-empty stream comparison stops at its last recorded frame without
+// reading past it (so open SSE/NDJSON/plain-text/multipart/binary streams do
+// not hang) and emits an INFO notice.
+func TestAStreamStopsAtItsLastRecordedFrame(t *testing.T) {
 	for _, c := range []struct {
 		name, contentType, body string
 		cfg                     HTTPStreamConfig
@@ -556,11 +559,66 @@ func TestAStreamIsReadPastItsLastRecordedFrame(t *testing.T) {
 				if answer == "" {
 					answer = c.body
 				}
+				core, logs := observer.New(zapcore.InfoLevel)
 				stream := &readPast{body: answer}
-				_, _, _, _ = CompareHTTPStream(resp, stream, c.cfg, map[string]struct{}{}, zap.NewNop())
-				require.NotZero(t, stream.past, "every stream must be read past its last recorded frame")
+				ok, _, info, err := CompareHTTPStream(resp, stream, c.cfg, map[string]struct{}{}, zap.New(core))
+				require.Zero(t, stream.past, "must not read past the last recorded frame of an open stream")
+				require.NoError(t, err)
+				require.True(t, ok, "every recorded frame matched: %+v", info)
+				require.NotEmpty(t, logs.All(), "stopping at last recorded frame must emit an INFO notice")
 			})
 		}
+	}
+
+	// Live io.Pipe proof: open SSE and NDJSON streams that never close and emit
+	// zero keepalives must finish immediately once the last recorded frame arrives.
+	for _, tc := range []struct {
+		name string
+		cfg  HTTPStreamConfig
+		resp models.HTTPResp
+		wire string
+	}{
+		{
+			name: "open_sse_pipe_no_hang",
+			cfg:  HTTPStreamConfig{Mode: HTTPStreamModeSSE},
+			resp: models.HTTPResp{StreamBody: frames("data", "hello", "world")},
+			wire: "data: hello\n\ndata: world\n\n",
+		},
+		{
+			name: "open_ndjson_pipe_no_hang",
+			cfg:  HTTPStreamConfig{Mode: HTTPStreamModeNDJSON},
+			resp: models.HTTPResp{StreamBody: frames("raw", `{"n":1}`, `{"n":2}`)},
+			wire: "{\"n\":1}\n{\"n\":2}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			defer func() { _ = pw.Close() }()
+			defer func() { _ = pr.Close() }()
+			go func() {
+				_, _ = io.WriteString(pw, tc.wire)
+				// Intentionally leave pw open forever (simulating an open event stream).
+			}()
+			done := make(chan error, 1)
+			go func() {
+				ok, _, info, err := CompareHTTPStream(tc.resp, pr, tc.cfg, map[string]struct{}{}, zap.NewNop())
+				if err != nil {
+					done <- err
+					return
+				}
+				if !ok {
+					done <- errors.New("unexpected mismatch: " + info.Reason)
+					return
+				}
+				done <- nil
+			}()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("CompareHTTPStream hung on an open stream after all recorded frames arrived")
+			}
+		})
 	}
 }
 

@@ -395,21 +395,21 @@ func TestSimulateHTTP_SSEStreamMatchAndEarlyClose_316(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, streamResp)
 
-	// Compare the stream: read-to-end rejects the unexpected 3rd frame and
-	// closing the reader closes the server stream.
+	// Compare the stream: stops at the last recorded frame (matching strictly)
+	// and closing the reader closes the open server stream.
 	noiseKeys := map[string]struct{}{}
 	matched, _, mismatchInfo, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
 	_ = streamResp.Reader.Close()
 	require.NoError(t, compareErr)
-	require.False(t, matched)
-	require.NotNil(t, mismatchInfo)
+	require.True(t, matched)
+	require.Nil(t, mismatchInfo)
 
 	assert.Equal(t, http.StatusOK, streamResp.StatusCode)
 
 	select {
 	case <-serverClosed:
 	case <-time.After(1 * time.Second):
-		t.Fatal("expected server stream to be closed by client after extra SSE frame mismatch")
+		t.Fatal("expected server stream to be closed by client after matching recorded SSE frames")
 	}
 }
 
@@ -685,21 +685,21 @@ func TestSimulateHTTP_NDJSONStreamMatchAndEarlyClose_319(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, streamResp)
 
-	// Compare the stream: read-to-end rejects the unexpected 3rd line and
-	// closing the reader closes the server stream.
+	// Compare the stream: stops at the last recorded line (matching strictly)
+	// and closing the reader closes the open server stream.
 	noiseKeys := map[string]struct{}{}
 	matched, _, mismatchInfo, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
 	_ = streamResp.Reader.Close()
 	require.NoError(t, compareErr)
-	require.False(t, matched)
-	require.NotNil(t, mismatchInfo)
+	require.True(t, matched)
+	require.Nil(t, mismatchInfo)
 
 	assert.Equal(t, http.StatusOK, streamResp.StatusCode)
 
 	select {
 	case <-serverClosed:
 	case <-time.After(1 * time.Second):
-		t.Fatal("expected NDJSON stream to be closed by client after extra line mismatch")
+		t.Fatal("expected NDJSON stream to be closed by client after matching recorded lines")
 	}
 }
 
@@ -772,21 +772,21 @@ func TestSimulateHTTP_MultipartStreamMatchAndEarlyClose_320(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, streamResp)
 
-	// Compare the stream: read-to-end rejects the unexpected 3rd part and
-	// closing the reader closes the server stream.
+	// Compare the stream: stops at the last recorded part (matching strictly)
+	// and closing the reader closes the open server stream.
 	noiseKeys := map[string]struct{}{}
 	matched, _, mismatchInfo, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
 	_ = streamResp.Reader.Close()
 	require.NoError(t, compareErr)
-	require.False(t, matched)
-	require.NotNil(t, mismatchInfo)
+	require.True(t, matched)
+	require.Nil(t, mismatchInfo)
 
 	assert.Equal(t, http.StatusOK, streamResp.StatusCode)
 
 	select {
 	case <-serverClosed:
 	case <-time.After(1 * time.Second):
-		t.Fatal("expected multipart stream to be closed by client after extra part mismatch")
+		t.Fatal("expected multipart stream to be closed by client after matching recorded parts")
 	}
 }
 
@@ -845,21 +845,21 @@ func TestSimulateHTTP_PlainTextStreamMatchAndEarlyClose_321(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, streamResp)
 
-	// Compare the stream: read-to-end rejects the unexpected 3rd line and
-	// closing the reader closes the server stream.
+	// Compare the stream: stops at the last recorded line (matching strictly)
+	// and closing the reader closes the open server stream.
 	noiseKeys := map[string]struct{}{}
 	matched, _, mismatchInfo, compareErr := CompareHTTPStream(tc.HTTPResp, streamResp.Reader, streamResp.StreamConfig, noiseKeys, logger)
 	_ = streamResp.Reader.Close()
 	require.NoError(t, compareErr)
-	require.False(t, matched)
-	require.NotNil(t, mismatchInfo)
+	require.True(t, matched)
+	require.Nil(t, mismatchInfo)
 
 	assert.Equal(t, http.StatusOK, streamResp.StatusCode)
 
 	select {
 	case <-serverClosed:
 	case <-time.After(1 * time.Second):
-		t.Fatal("expected plain text stream to be closed by client after extra line mismatch")
+		t.Fatal("expected plain text stream to be closed by client after matching recorded lines")
 	}
 }
 
