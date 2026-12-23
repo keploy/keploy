@@ -532,13 +532,129 @@ func extractURL(url interface{}) string {
 	case string:
 		return v
 	case map[string]interface{}:
-		if raw, ok := v["raw"].(string); ok {
+		if raw, ok := v["raw"].(string); ok && raw != "" {
 			return raw
 		}
-		return ""
+		return buildURLFromParts(v)
 	default:
 		return ""
 	}
+}
+
+// buildURLFromParts assembles a Postman url object that has no raw string,
+// following Postman's own serialisation of its parts.
+func buildURLFromParts(u map[string]interface{}) string {
+	var b strings.Builder
+
+	if protocol, _ := u["protocol"].(string); protocol != "" {
+		b.WriteString(protocol)
+		if !strings.HasSuffix(protocol, "://") {
+			b.WriteString("://")
+		}
+	}
+	if host := strings.Join(stringValues(u["host"]), "."); host != "" {
+		b.WriteString(host)
+	}
+	if port, _ := u["port"].(string); port != "" {
+		b.WriteString(":")
+		b.WriteString(port)
+	}
+	b.WriteString(buildURLPath(u["path"]))
+	b.WriteString(buildURLQuery(u["query"]))
+	if hash, _ := u["hash"].(string); hash != "" {
+		b.WriteString("#")
+		b.WriteString(hash)
+	}
+
+	return b.String()
+}
+
+func buildURLPath(path interface{}) string {
+	switch p := path.(type) {
+	case string:
+		if p == "" {
+			return ""
+		}
+		if strings.HasPrefix(p, "/") {
+			return p
+		}
+		return "/" + p
+	case []string:
+		return joinURLPathSegments(p)
+	case []interface{}:
+		segments := make([]string, 0, len(p))
+		for _, segment := range p {
+			switch s := segment.(type) {
+			case string:
+				segments = append(segments, s)
+			case map[string]interface{}:
+				if value, ok := s["value"].(string); ok {
+					segments = append(segments, value)
+				}
+			}
+		}
+		return joinURLPathSegments(segments)
+	default:
+		return ""
+	}
+}
+
+func joinURLPathSegments(segments []string) string {
+	if len(segments) == 0 {
+		return ""
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
+func buildURLQuery(query interface{}) string {
+	var params []string
+	addParam := func(param map[string]interface{}) {
+		if disabled, ok := param["disabled"].(bool); ok && disabled {
+			return
+		}
+		key, hasKey := param["key"].(string)
+		value, hasValue := param["value"].(string)
+		if !hasKey && !hasValue {
+			return
+		}
+		paramStr := ""
+		if hasKey {
+			paramStr = normalizeQueryParam(key, true)
+		}
+		if hasValue {
+			paramStr += "=" + normalizeQueryParam(value, false)
+		}
+		if paramStr != "" {
+			params = append(params, paramStr)
+		}
+	}
+	switch q := query.(type) {
+	case []interface{}:
+		for _, item := range q {
+			if param, ok := item.(map[string]interface{}); ok {
+				addParam(param)
+			}
+		}
+	case []map[string]interface{}:
+		for _, param := range q {
+			addParam(param)
+		}
+	}
+	if len(params) == 0 {
+		return ""
+	}
+	return "?" + strings.Join(params, "&")
+}
+
+// normalizeQueryParam encodes characters that would change the query string
+// when parsed back, matching Postman's query parameter serialisation.
+func normalizeQueryParam(value string, encodeEquals bool) string {
+	value = strings.ReplaceAll(value, "&", "%26")
+	value = strings.ReplaceAll(value, "#", "%23")
+	if encodeEquals {
+		value = strings.ReplaceAll(value, "=", "%3D")
+	}
+	return value
 }
 
 func processUrlencodedBody(body []map[string]interface{}) string {
