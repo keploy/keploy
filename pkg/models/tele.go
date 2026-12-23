@@ -14,6 +14,7 @@ const (
 )
 
 type TeleEvent struct {
+	EventID        string                 `json:"event_id,omitempty"`
 	InstallationID string                 `json:"installationId"`
 	EventType      string                 `json:"eventType"`
 	Meta           map[string]interface{} `json:"meta"`
