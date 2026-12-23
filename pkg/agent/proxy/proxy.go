@@ -4383,19 +4383,34 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 
 		logger.Debug("Partial HTTP headers detected, reading more data to get complete headers")
 
-		// Read more data from the TCP connection to get the complete HTTP headers.
-		headerBuf, err := util.ReadHTTPHeadersUntilEnd(parserCtx, p.logger, srcConn)
+		// Read more data from the TCP connection to get the complete HTTP headers,
+		// scanning incrementally across the initialBuf boundary and capping at
+		// KEPLOY_HTTP_MAX_HEADER_BYTES. On ErrHTTPHeaderTooLarge, preserve all
+		// buffered bytes and continue to parser dispatch so record mode forwards
+		// live traffic unchanged and replay mode answers 431 + mismatch report.
+		headerBuf, err := util.ReadHTTPHeadersUntilEndWithPrefix(parserCtx, p.logger, srcConn, initialBuf)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
+			if errors.Is(err, util.ErrHTTPHeaderTooLarge) {
+				if rule.Mode == models.MODE_RECORD {
+					logger.Debug("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; continuing with bounded prefix",
+						zap.Int("buffered_bytes", len(headerBuf)),
+						zap.Int("limit_bytes", util.MaxHTTPHeaderBytes()))
+				} else {
+					logger.Warn("HTTP request header section exceeded KEPLOY_HTTP_MAX_HEADER_BYTES; continuing with bounded prefix",
+						zap.Int("buffered_bytes", len(headerBuf)),
+						zap.Int("limit_bytes", util.MaxHTTPHeaderBytes()))
+				}
+				initialBuf = headerBuf
+			} else if errors.Is(err, io.EOF) {
 				logger.Debug("client closed connection before completing HTTP headers", zap.Error(err))
 				return io.EOF
+			} else {
+				utils.LogError(logger, err, "failed to read the complete HTTP headers from client")
+				return err
 			}
-			// Log the error if we fail to read the complete HTTP headers.
-			utils.LogError(logger, err, "failed to read the complete HTTP headers from client")
-			return err
+		} else {
+			initialBuf = headerBuf
 		}
-		// Append the additional data to the initial buffer.
-		initialBuf = append(initialBuf, headerBuf...)
 	}
 
 	// For HTTP/2 connections, the initial buffer may hold only part of the

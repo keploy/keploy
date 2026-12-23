@@ -2633,8 +2633,24 @@ func (r PostgresV3CellRaw) RawBytesAndFormat() (int16, []byte) {
 // GobEncode writes the cell to a gob stream using the tag-byte
 // format documented above. Equivalent of MarshalYAML for the gob
 // transport path (sidecar → agent).
+//
+// Predefined and process-constant scalar tags are hand-encoded in
+// postgres_v3_cell_gobwrite.go (byte-identical to gob.NewEncoder,
+// avoiding the ~1.1 KB per-cell encoder allocation). Composite tags
+// always fall through to gobEncodeWithGob, which constructs a fresh
+// gob.NewEncoder with zero shared encoder state.
 func (c PostgresV3Cell) GobEncode() ([]byte, error) {
+	if !cellWriteByGob.Load() {
+		if b, ok, err := encodeCellFast(c.Value); ok {
+			return b, err
+		}
+	}
+	return c.gobEncodeWithGob()
+}
+
+func (c PostgresV3Cell) gobEncodeWithGob() ([]byte, error) {
 	var buf bytes.Buffer
+	cellGobEncoders.Add(1)
 	enc := gob.NewEncoder(&buf)
 	switch v := c.Value.(type) {
 	case nil:

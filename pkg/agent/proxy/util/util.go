@@ -167,6 +167,30 @@ const (
 	Destination Peer = "destination"
 )
 
+// DefaultMaxHTTPHeaderBytes is the default cap on an HTTP/1 header section
+// (1 MiB, matching Go's net/http.DefaultMaxHeaderBytes). Overridable via
+// KEPLOY_HTTP_MAX_HEADER_BYTES.
+const DefaultMaxHTTPHeaderBytes = 1 << 20
+
+// ErrHTTPHeaderTooLarge is returned when an HTTP/1 header section exceeds
+// MaxHTTPHeaderBytes().
+var ErrHTTPHeaderTooLarge = errors.New("HTTP header section exceeds limit")
+
+// MaxHTTPHeaderBytes returns the configured maximum HTTP/1 header section size
+// in bytes from KEPLOY_HTTP_MAX_HEADER_BYTES, falling back to
+// DefaultMaxHTTPHeaderBytes when unset, non-positive, or unparseable.
+func MaxHTTPHeaderBytes() int {
+	raw := strings.TrimSpace(os.Getenv("KEPLOY_HTTP_MAX_HEADER_BYTES"))
+	if raw == "" {
+		return DefaultMaxHTTPHeaderBytes
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return DefaultMaxHTTPHeaderBytes
+	}
+	return v
+}
+
 func HasCompleteHTTPHeaders(buf []byte) bool {
 
 	// Check for the presence of the end of headers sequence "\r\n\r\n"
@@ -177,6 +201,24 @@ func HasCompleteHTTPHeaders(buf []byte) bool {
 
 	// Check if the buffer contains the end of headers sequence
 	return bytes.Contains(buf, endOfHeaders)
+}
+
+// findHeaderEndFrom searches buf starting at scanFrom (backing up by at most
+// 3 bytes to catch "\r\n\r\n" split across chunks) and returns the offset
+// immediately past "\r\n\r\n", or -1 if not yet present.
+func findHeaderEndFrom(buf []byte, scanFrom int) int {
+	if len(buf) < 4 {
+		return -1
+	}
+	start := scanFrom - 3
+	if start < 0 {
+		start = 0
+	}
+	idx := bytes.Index(buf[start:], []byte("\r\n\r\n"))
+	if idx < 0 {
+		return -1
+	}
+	return start + idx + 4
 }
 
 // Pre-computed byte slices for IsHTTPReq to avoid per-call allocations.
@@ -423,46 +465,88 @@ func ReadBuffConn(ctx context.Context, logger *zap.Logger, conn net.Conn, buffer
 }
 
 func ReadHTTPHeadersUntilEnd(ctx context.Context, logger *zap.Logger, conn net.Conn) ([]byte, error) {
+	return ReadHTTPHeadersUntilEndWithPrefix(ctx, logger, conn, nil)
+}
+
+// ReadHTTPHeadersUntilEndWithPrefix reads from conn onto prefix until the
+// HTTP/1 header terminator ("\r\n\r\n") is seen, scanning strictly in O(N)
+// time and capping the header section at MaxHTTPHeaderBytes().
+//
+// When the header section exceeds MaxHTTPHeaderBytes(), it returns the bytes
+// buffered so far alongside an error wrapping ErrHTTPHeaderTooLarge so record
+// callers can still forward the live connection unchanged without losing bytes.
+func ReadHTTPHeadersUntilEndWithPrefix(ctx context.Context, logger *zap.Logger, conn net.Conn, prefix []byte) ([]byte, error) {
 	readErr := errors.New("failed to read HTTP headers")
+	limit := MaxHTTPHeaderBytes()
 
-	// Read the incoming data (headers)
-	initialBuf, err := ReadBytes(ctx, logger, conn)
-
-	// Early return if we receive EOF with no data
-	if errors.Is(err, io.EOF) && len(initialBuf) == 0 {
-		logger.Debug("received EOF, closing conn", zap.Error(err))
-		return nil, io.EOF
+	checkHeader := func(buf []byte, scanFrom int) (done bool, err error) {
+		if end := findHeaderEndFrom(buf, scanFrom); end >= 0 {
+			if end > limit {
+				return false, fmt.Errorf("%w (%d bytes; set KEPLOY_HTTP_MAX_HEADER_BYTES to raise)", ErrHTTPHeaderTooLarge, limit)
+			}
+			return true, nil
+		}
+		if len(buf) > limit {
+			return false, fmt.Errorf("%w (%d bytes; set KEPLOY_HTTP_MAX_HEADER_BYTES to raise)", ErrHTTPHeaderTooLarge, limit)
+		}
+		return false, nil
 	}
 
-	// Handle errors other than EOF
-	if err != nil && !errors.Is(err, io.EOF) {
-		utils.LogError(logger, err, "failed to read HTTP headers")
-		// Wrap, do not replace: utils.LogError swallows context.Canceled so the
-		// agent does not shout about connections it tore down itself, and that
-		// guard only works while the cancellation is still visible. Returning a
-		// bare readErr here erased it, so the next LogError up the stack
-		// reported a routine shutdown at ERROR — which the node lanes fail a
-		// recording on, turning a clean stop into a red run.
-		return nil, fmt.Errorf("%w: %w", readErr, err)
-	}
-
-	// Check if the initial buffer already contains complete headers
-	if HasCompleteHTTPHeaders(initialBuf) {
-		// Its size, never the headers: they carry the request's credentials
-		// (Authorization, Cookie, API keys).
-		logger.Debug("received complete HTTP headers in initial buffer", zap.Int("size", len(initialBuf)))
-		return initialBuf, nil
-	}
-
-	// Peer closed right after sending partial headers on the first read.
-	if errors.Is(err, io.EOF) {
-		logger.Debug("received EOF before complete HTTP headers", zap.Int("size", len(initialBuf)), zap.Error(err))
-		return initialBuf, io.EOF
-	}
-
-	// If not, continue reading until we find the end of headers
 	var buffer []byte
-	buffer = append(buffer, initialBuf...)
+	scanFrom := 0
+	if len(prefix) > 0 {
+		done, herr := checkHeader(prefix, 0)
+		if herr != nil {
+			return prefix, herr
+		}
+		if done {
+			logger.Debug("received complete HTTP headers in initial buffer", zap.Int("size", len(prefix)))
+			return prefix, nil
+		}
+		buffer = append(buffer, prefix...)
+		scanFrom = len(buffer)
+	} else {
+		// Read the initial incoming data (headers)
+		initialBuf, err := ReadBytes(ctx, logger, conn)
+
+		// Early return if we receive EOF with no data
+		if errors.Is(err, io.EOF) && len(initialBuf) == 0 {
+			logger.Debug("received EOF, closing conn", zap.Error(err))
+			return nil, io.EOF
+		}
+
+		// Handle errors other than EOF
+		if err != nil && !errors.Is(err, io.EOF) {
+			utils.LogError(logger, err, "failed to read HTTP headers")
+			// Wrap, do not replace: utils.LogError swallows context.Canceled so the
+			// agent does not shout about connections it tore down itself, and that
+			// guard only works while the cancellation is still visible. Returning a
+			// bare readErr here erased it, so the next LogError up the stack
+			// reported a routine shutdown at ERROR — which the node lanes fail a
+			// recording on, turning a clean stop into a red run.
+			return nil, fmt.Errorf("%w: %w", readErr, err)
+		}
+
+		done, herr := checkHeader(initialBuf, 0)
+		if herr != nil {
+			return initialBuf, herr
+		}
+		if done {
+			// Its size, never the headers: they carry the request's credentials
+			// (Authorization, Cookie, API keys).
+			logger.Debug("received complete HTTP headers in initial buffer", zap.Int("size", len(initialBuf)))
+			return initialBuf, nil
+		}
+
+		// Peer closed right after sending partial headers on the first read.
+		if errors.Is(err, io.EOF) {
+			logger.Debug("received EOF before complete HTTP headers", zap.Int("size", len(initialBuf)), zap.Error(err))
+			return initialBuf, io.EOF
+		}
+
+		buffer = append(buffer, initialBuf...)
+		scanFrom = len(buffer)
+	}
 
 	for {
 		select {
@@ -477,15 +561,19 @@ func ReadHTTPHeadersUntilEnd(ctx context.Context, logger *zap.Logger, conn net.C
 			// Read more data until we find the header end sequence
 			part, err := ReadBytes(ctx, logger, conn)
 			if len(part) > 0 {
-				// Append the new data to the buffer
 				buffer = append(buffer, part...)
 
-				// Check if we reached the end of headers (even when the peer
-				// half-closed/closed immediately after the final header bytes).
-				if HasCompleteHTTPHeaders(buffer) {
+				// Incrementally scan only the newly appended bytes (plus 3-byte overlap),
+				// even when the peer half-closed/closed immediately after the final header bytes.
+				done, herr := checkHeader(buffer, scanFrom)
+				if herr != nil {
+					return buffer, herr
+				}
+				if done {
 					logger.Debug("received complete HTTP headers", zap.Int("size", len(buffer)))
 					return buffer, nil
 				}
+				scanFrom = len(buffer)
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
