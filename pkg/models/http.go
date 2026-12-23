@@ -322,9 +322,10 @@ type HTTPResp struct {
 	// one recorded response keploy sends back out at replay.
 	HeaderLineLengths HeaderLineLengths `json:"header_line_lengths,omitempty" yaml:"header_line_lengths,omitempty"`
 
-	// bodyOnWire: Body is the bytes the upstream sent before a fault
-	// (HTTPSchema.MarshalYAML sets it on the copy it writes), so YAML keeps
-	// it as they came, never split into frames (streamChunksForYAML).
+	// bodyOnWire: Body holds the exact bytes the upstream sent (set by
+	// KeepWireBody for recorded HTTP mocks in mockdb and by HTTPSchema.MarshalYAML
+	// for faults that send the head), so YAML keeps Body verbatim as a scalar
+	// instead of splitting it into lossy stream frames (streamChunksForYAML).
 	bodyOnWire bool
 
 	// Marks: when each part of a mock's answer reached the application
@@ -347,6 +348,19 @@ func (h HTTPReq) EffectiveBodyBytes() []byte {
 		return []byte(h.BodyRaw)
 	}
 	return []byte(h.Body)
+}
+
+// KeepWireBody marks h so MarshalYAML writes Body verbatim as a scalar
+// rather than splitting it into lossy stream frames (e.g. SSE frames drop the
+// optional space after ':' and normalize CRLF to LF). Used when persisting
+// recorded HTTP mocks so replay serves the exact bytes the upstream sent and
+// keeps HTTPAnswerMarks offsets aligned with those bytes. A response already
+// decoded from legacy YAML frames (len(StreamBody) > 0) stays framed when
+// re-encoded.
+func (h *HTTPResp) KeepWireBody() {
+	if h != nil {
+		h.bodyOnWire = true
+	}
 }
 
 // EffectiveBody returns BodyRaw as a string when BodyUndecoded is set, else Body.

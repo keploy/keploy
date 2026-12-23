@@ -650,3 +650,49 @@ func TestALineStreamsFlatBodySplitsBackIntoItsFrames(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPResp_KeepWireBodyPreservesExactSSEBytes(t *testing.T) {
+	ts := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		wire string
+	}{
+		{"space after data colon", "data: longpoll-ok-after-615s\n\n"},
+		{"no space after data colon", "data:no-space\n\n"},
+		{"CRLF line endings", "event: crlf\r\nid: 1\r\ndata: hello\r\n\r\n"},
+		{"bare CR line endings", "data: cr\r\r"},
+		{"multi-line mixed spacing and comments", ": keepalive\n\n:tight\n\nevent: msg\ndata: line 1\ndata:line 2\ndata:  line 3\n\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"Content-Type": "text/event-stream"},
+				Body:       tc.wire,
+				Timestamp:  ts,
+			}
+			resp.KeepWireBody()
+			out, err := yamlLib.Marshal(resp)
+			require.NoError(t, err)
+			var got HTTPResp
+			require.NoError(t, yamlLib.Unmarshal(out, &got))
+			assert.Equal(t, tc.wire, got.Body, "KeepWireBody must round-trip exact wire bytes")
+			assert.Empty(t, got.StreamBody, "KeepWireBody must not split into lossy frames")
+		})
+	}
+
+	t.Run("legacy framed response stays framed", func(t *testing.T) {
+		resp := HTTPResp{
+			StatusCode: 200,
+			Header:     map[string]string{"Content-Type": "text/event-stream"},
+			StreamBody: []HTTPStreamChunk{{TS: ts, Data: []HTTPStreamDataField{{Key: "data", Value: "old"}}}},
+			Timestamp:  ts,
+		}
+		resp.KeepWireBody()
+		out, err := yamlLib.Marshal(resp)
+		require.NoError(t, err)
+		var got HTTPResp
+		require.NoError(t, yamlLib.Unmarshal(out, &got))
+		require.Len(t, got.StreamBody, 1)
+		assert.Equal(t, "old", got.StreamBody[0].Data[0].Value)
+	})
+}

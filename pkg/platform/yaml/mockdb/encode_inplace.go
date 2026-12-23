@@ -151,10 +151,12 @@ func httpSpecOf(mock *models.Mock) (models.HTTPSchema, error) {
 	if mock.Spec.HTTPResp == nil {
 		return models.HTTPSchema{}, fmt.Errorf("%w: %s mock %q has nil Spec.HTTPResp", models.ErrMockMalformed, mock.Kind, mock.Name)
 	}
+	resp := *mock.Spec.HTTPResp
+	resp.KeepWireBody()
 	return models.HTTPSchema{
 		Metadata:         mock.Spec.Metadata,
 		Request:          *mock.Spec.HTTPReq,
-		Response:         *mock.Spec.HTTPResp,
+		Response:         resp,
 		Created:          mock.Spec.Created,
 		ReqTimestampMock: mock.Spec.ReqTimestampMock,
 		ResTimestampMock: mock.Spec.ResTimestampMock,
