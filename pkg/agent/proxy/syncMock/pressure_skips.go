@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 // maxPressureSkipConns bounds how many connections the count of requests not
@@ -39,6 +41,15 @@ type notRecordedUnderPressure struct {
 func (m *SyncMockManager) NoteNotRecordedUnderPressure(conn string) {
 	if m == nil {
 		return
+	}
+	if d := m.destOf.Load(); d != nil && d.of != nil && conn != "" {
+		if dest := d.of(&models.Mock{ConnectionID: conn}); dest != "" {
+			m.markDestPastStartup(dest)
+		} else {
+			m.pausedReqSeen.Store(true)
+		}
+	} else {
+		m.pausedReqSeen.Store(true)
 	}
 	s := &m.notRecorded
 	s.mu.Lock()
