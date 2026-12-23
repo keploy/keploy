@@ -706,13 +706,17 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// requests cannot be told: its end finds it. The listener's drops
 		// read now close the gap's window, whose drops are this test case's
 		// (markDrops), and open its own: they are what its end compares.
-		drops, err := a.settle(ctx, true)
-		if err != nil && !errors.Is(err, errHoldsUnknown) {
-			return err
+		if a.canSettleReads() {
+			drops, err := a.settle(ctx, true)
+			if err != nil && !errors.Is(err, errHoldsUnknown) {
+				return err
+			}
+			// Its end waits only for the requests opened from here.
+			a.beginWindow(0)
+			a.markDrops(ctx, drops, true)
+		} else {
+			a.beginWindow(0)
 		}
-		// Its end waits only for the requests opened from here.
-		a.beginWindow(0)
-		a.markDrops(ctx, drops, true)
 	default:
 		// A test case that ends is served the pool whatever its settling
 		// found, and told it is not verified when keploy cannot tell its
@@ -720,7 +724,9 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// One cut short marks what it could not see reached with the test
 		// case's name, or the gap's for a pool call between test cases
 		// (endingTestCase, settledSince), which its owned losses then say.
-		unknown = a.settledSince(ctx, true, 0, endingTestCase(es))
+		if a.canSettleReads() {
+			unknown = a.settledSince(ctx, true, 0, endingTestCase(es))
+		}
 	}
 	// A retry cycle's filters carry the rewinds of its consumed history, as
 	// the windows' do: the cycle is a new pass over the set, whose test cases

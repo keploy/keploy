@@ -109,7 +109,8 @@ type Agent struct {
 	// bytes on its paired connections readable). Latched at the start
 	// (latchCounting): a count lost later is a read that cannot vouch for
 	// every miss, never a return to reads that do not settle.
-	countsCalls atomic.Bool
+	countsCalls    atomic.Bool
+	unsettledNoted sync.Once
 	// activeClients sync.Map
 	// New field for storing client-specific mocks
 	clientMocks sync.Map // map[uint64]*ClientMockStorage
@@ -1236,7 +1237,7 @@ func (a *Agent) GetMockErrors(ctx context.Context) ([]models.UnmatchedCall, erro
 	// last test's end is read, never filed after it. One keploy cannot settle is
 	// a read that cannot vouch for every miss.
 	var settleErr error
-	if a.replaying() {
+	if a.replaying() && a.canSettleReads() {
 		// The settle's own read of the listener's drops is not used:
 		// closeDropsGap, below, reads them after it.
 		_, settleErr = a.settle(ctx, true)
