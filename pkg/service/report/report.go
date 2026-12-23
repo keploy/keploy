@@ -87,11 +87,12 @@ type reportStreamer interface {
 // printSummary, dropping request/response/body diff payloads during streaming.
 func summaryTestResult(tc *models.TestResult) models.TestResult {
 	return models.TestResult{
-		TestCaseID: tc.TestCaseID,
-		Status:     tc.Status,
-		TimeTaken:  tc.TimeTaken,
-		SkipKind:   tc.SkipKind,
-		SkipReason: tc.SkipReason,
+		TestCaseID:    tc.TestCaseID,
+		Status:        tc.Status,
+		TimeTaken:     tc.TimeTaken,
+		SkipKind:      tc.SkipKind,
+		SkipReason:    tc.SkipReason,
+		MappingNotice: tc.MappingNotice,
 		FailureInfo: models.FailureInfo{
 			Risk:     tc.FailureInfo.Risk,
 			Category: tc.FailureInfo.Category,
@@ -263,6 +264,9 @@ func (r *Report) printTests(ctx context.Context, tests []models.TestResult) erro
 		// Background writes its window answered by their kind, unchecked: a
 		// report without answers prints nothing more.
 		fmt.Fprint(r.out, uncheckedLines(t))
+		if t.MappingNotice != "" {
+			fmt.Fprintf(r.out, "  %s\n", t.MappingNotice)
+		}
 		fmt.Fprintln(r.out, "\n--------------------------------------------------------------------")
 	}
 	err := r.out.Flush()
@@ -567,6 +571,11 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 			return fmt.Errorf("failed to print absent propagated header summary in printSummary: %w", err)
 		}
 	}
+	if noticeBlock := mappingNoticesBlock(names, reports); noticeBlock != "" {
+		if _, err := r.out.WriteString(noticeBlock); err != nil {
+			return fmt.Errorf("failed to print mapping notices in printSummary: %w", err)
+		}
+	}
 
 	fmt.Fprintln(r.out, "<=========================================>")
 	err := r.out.Flush()
@@ -606,6 +615,23 @@ func skippedTestsBlock(heading string, tests []skippedTest) string {
 	b.WriteString("\n" + heading + "\n")
 	for _, q := range tests {
 		fmt.Fprintf(&b, "\t- %s/%s: %s\n", q.set, q.test, models.SkipReasonOneLine(q.reason))
+	}
+	return b.String()
+}
+
+func mappingNoticesBlock(names []string, reports map[string]*models.TestReport) string {
+	var b strings.Builder
+	for _, name := range names {
+		rep := reports[name]
+		if rep == nil {
+			continue
+		}
+		for _, t := range rep.Tests {
+			if t.MappingNotice == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "%s\n", t.MappingNotice)
+		}
 	}
 	return b.String()
 }
@@ -1128,7 +1154,7 @@ func (r *Report) extractFailedTestsFromResults(tests []models.TestResult) []mode
 // OBSOLETE (FailureInfo.MappingStale) is admitted too: it is not judged, and
 // fails its run.
 func shouldRenderDiff(result models.TestResult) bool {
-	return result.Status == models.TestStatusFailed || result.Result.HasMissingDeps() || demotedWrongAnswer(result)
+	return result.Status == models.TestStatusFailed || result.Result.HasMissingDeps() || demotedWrongAnswer(result) || result.MappingNotice != ""
 }
 
 // demotedWrongAnswer reports whether t is a wrong answer keploy test demoted to
@@ -1270,14 +1296,21 @@ func (r *Report) printFailedTestReports(ctx context.Context, admitted []models.T
 	return nil
 }
 
-// writeDepNoticeSummary appends the compact dependency block, if any.
+// writeDepNoticeSummary appends the compact dependency and mapping notice
+// blocks, if any.
 func (r *Report) writeDepNoticeSummary(notices, admitted []models.TestResult) error {
-	block := renderDepNoticeSummary(notices, admitted)
-	if block == "" {
-		return nil
+	if block := renderDepNoticeSummary(notices, admitted); block != "" {
+		if _, err := r.out.WriteString(block); err != nil {
+			return fmt.Errorf("failed to write dependency notice summary: %w", err)
+		}
 	}
-	if _, err := r.out.WriteString(block); err != nil {
-		return fmt.Errorf("failed to write dependency notice summary: %w", err)
+	for _, t := range notices {
+		if t.MappingNotice == "" {
+			continue
+		}
+		if _, err := fmt.Fprintf(r.out, "%s\n", t.MappingNotice); err != nil {
+			return fmt.Errorf("failed to write mapping notice summary: %w", err)
+		}
 	}
 	return nil
 }
@@ -1319,6 +1352,9 @@ func (r *Report) renderSingleFailedTest(_ context.Context, sb *strings.Builder, 
 	// reacting to keploy's synthetic error), so lead with the root cause.
 	renderUnmatchedCalls(sb, test)
 	sb.WriteString(uncheckedLines(test))
+	if test.MappingNotice != "" {
+		sb.WriteString("  " + test.MappingNotice + "\n")
+	}
 
 	// Template variable places the answer did not satisfy. Each fails the
 	// test case on its own, so a test case can fail here with every row of
@@ -1662,6 +1698,9 @@ func (r *Report) renderSingleFullBodyFailedTest(ctx context.Context, sb *strings
 	// Template variable places the answer did not satisfy: each fails the
 	// test case on its own, also where every row below is normal.
 	renderTemplateFailures(sb, test.TemplateFailures)
+	if test.MappingNotice != "" {
+		sb.WriteString("  " + test.MappingNotice + "\n")
+	}
 
 	// Route DiffsPrinter output into this builder (no os.Stdout)
 	localOut := &writerAdapter{sb: sb}

@@ -168,6 +168,14 @@ func synthesizeOverlapConcurrency(cases []*models.TestCase, mappings map[string]
 	}
 	var wins []win
 	for _, tc := range cases {
+		if tc == nil {
+			continue
+		}
+		if len(mappings) > 0 {
+			if _, mapped := mappings[tc.Name]; !mapped {
+				continue
+			}
+		}
 		w := models.RecordedWindow(tc)
 		if w.TestCase == "" || w.Start.IsZero() {
 			continue
@@ -366,13 +374,20 @@ func (r *Replayer) persistSettledShares(ctx context.Context, testSetID string, s
 // mappings.yaml (`_, present := expected[tc.Name]; !present`) from explicitly
 // empty entries (`present && len(expected[tc.Name]) == 0`, i.e. `mocks: []`).
 //
-// Absent test cases are scoped strictly from UNMAPPED data-plane mocks (never
-// touching mocks owned by mapped tests or worker/passthrough mocks):
-//  1. First by their recorded windows (models.DeriveWindowMappings).
-//  2. For any absent test case whose window is zero/skewed/hand-edited and
-//     received 0 window-derived mocks while unmapped data-plane mocks remain,
-//     returns those remaining unmapped mocks in absentFallback so the test can
-//     match strictly (one-shot) without weakening mapped or explicit-empty tests.
+// Absent test cases are classified in order:
+//   - Omitted 0-call recorded tests (isOmittedZeroCallTest: non-zero recorded
+//     window inside the session span with zero non-excluded data-plane mocks
+//     in its window and no overlap with any live mapped test) stay strictly
+//     empty across both s12-routing streaming recordings and legacy recordings
+//     so an unexpected dependency call fails closed.
+//   - Tier 1: Window derivation (models.DeriveWindowMappings) over unmapped
+//     and orphaned-test-only data-plane mocks (reclaiming orphaned mocks for
+//     hand-renamed tests and scoping recorder-omitted tests to their own calls).
+//   - Tier 2: Remaining unmapped/orphaned data-plane mocks for absent tests
+//     with zero/skewed windows via strict one-shot ExactServing.Concurrent.
+//   - Tier 3: Live mapped data-plane mocks (window-matched first, then set
+//     order) via ExactServing.Concurrent for hand-added copies when no mock
+//     was found in Tier 1, without stealing from mapped tests or learning drift.
 //
 // Explicitly empty entries (`mocks: []`) are never modified and remain strictly empty.
 func (r *Replayer) scopeAbsentTestCases(
@@ -386,44 +401,220 @@ func (r *Replayer) scopeAbsentTestCases(
 	skipped []models.WindowedMock,
 	stored ...[]*models.Mock,
 ) (absentFallback map[string][]string, updatedConc *setConcurrency) {
+	return r.scopeAbsentTestCasesWithRecordInfo(testSetID, testCases, expected, workerScope, mocksThatHaveMappings, passThroughMockNames, conc, skipped, true, stored...)
+}
+
+// isOmittedZeroCallTest reports whether an absent test in a recording where
+// 0-call tests may be omitted from mappings.yaml (legacy recordings or
+// streaming-mapped recordings where record.go skipped len(realMockEntries)==0)
+// looks like a genuine recorded 0-call test rather than a hand-renamed or
+// hand-added test. Such tests MUST stay strictly empty so a new unexpected
+// dependency call fails closed.
+func isOmittedZeroCallTest(
+	tc *models.TestCase,
+	hasRecSpan bool,
+	minRecStart, maxRecEnd time.Time,
+	mappedWindows []models.TestWindow,
+	allMockTimes []time.Time,
+) bool {
+	win := models.RecordedWindow(tc)
+	if win.Start.IsZero() {
+		return false
+	}
+	if !hasRecSpan {
+		return false
+	}
+	const sessionSlack = 5 * time.Minute
+	if win.Start.Before(minRecStart.Add(-sessionSlack)) || win.Start.After(maxRecEnd.Add(sessionSlack)) {
+		return false
+	}
+	winEnd := win.End
+	if winEnd.IsZero() || winEnd.Before(win.Start) {
+		winEnd = win.Start
+	}
+	// If any data-plane mock was recorded inside this test's window, it is a
+	// renamed or copied test, not an omitted 0-call test.
+	for _, mt := range allMockTimes {
+		if !mt.Before(win.Start) && !mt.After(winEnd) {
+			return false
+		}
+	}
+	// If this test's window overlaps any live mapped test's window (e.g. a
+	// hand-added copy of a mapped test), it is not an isolated 0-call test.
+	for _, mw := range mappedWindows {
+		mwEnd := mw.End
+		if mwEnd.IsZero() || mwEnd.Before(mw.Start) {
+			mwEnd = mw.Start
+		}
+		if !winEnd.Before(mw.Start) && !win.Start.After(mwEnd) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Replayer) scopeAbsentTestCasesWithRecordInfo(
+	testSetID string,
+	testCases []*models.TestCase,
+	expected map[string][]models.MockEntry,
+	workerScope []models.MockEntry,
+	mocksThatHaveMappings map[string]bool,
+	passThroughMockNames map[string]bool,
+	conc *setConcurrency,
+	skipped []models.WindowedMock,
+	_ bool,
+	stored ...[]*models.Mock,
+) (absentFallback map[string][]string, updatedConc *setConcurrency) {
 	updatedConc = conc
 	if len(expected) == 0 || len(testCases) == 0 {
 		return nil, updatedConc
 	}
 
-	var absentCases []*models.TestCase
-	var absentNames []string
+	liveTestIDs := make(map[string]bool, len(testCases))
+	var rawAbsent []*models.TestCase
+	var mappedWindows []models.TestWindow
+	var minRecStart, maxRecEnd time.Time
+	hasRecSpan := false
+	extendSpan := func(start, end time.Time) {
+		if start.IsZero() {
+			return
+		}
+		if end.IsZero() || end.Before(start) {
+			end = start
+		}
+		if !hasRecSpan || start.Before(minRecStart) {
+			minRecStart = start
+		}
+		if !hasRecSpan || end.After(maxRecEnd) {
+			maxRecEnd = end
+		}
+		hasRecSpan = true
+	}
 	for _, tc := range testCases {
 		if tc == nil || tc.Name == "" {
 			continue
 		}
+		liveTestIDs[tc.Name] = true
 		if _, present := expected[tc.Name]; !present {
-			absentCases = append(absentCases, tc)
-			absentNames = append(absentNames, tc.Name)
+			rawAbsent = append(rawAbsent, tc)
+			continue
 		}
+		if w := models.RecordedWindow(tc); !w.Start.IsZero() {
+			mappedWindows = append(mappedWindows, w)
+			extendSpan(w.Start, w.End)
+		}
+	}
+	if len(rawAbsent) == 0 {
+		return nil, updatedConc
+	}
+
+	// Partition mapped mocks into live-test-owned vs orphaned-test-owned vs
+	// non-test (startup/worker-rule/curated/passthrough/live-concurrency)
+	// BEFORE checking isOmittedZeroCallTest so background worker, startup,
+	// curated, or passthrough mocks inside a 0-call test's recorded window
+	// never defeat fail-closed isolation.
+	allExpectedMocks := make(map[string]bool, len(mocksThatHaveMappings))
+	liveMapped := make(map[string]bool, len(mocksThatHaveMappings))
+	for testID, entries := range expected {
+		isLive := liveTestIDs[testID]
+		for _, e := range entries {
+			if e.Name == "" {
+				continue
+			}
+			allExpectedMocks[e.Name] = true
+			if isLive {
+				liveMapped[e.Name] = true
+			}
+		}
+	}
+
+	nonTestExcluded := make(map[string]bool, len(workerScope)+len(passThroughMockNames))
+	for n := range mocksThatHaveMappings {
+		if !allExpectedMocks[n] {
+			// Startup, worker-rule, or curated mock not owned by any test entry.
+			nonTestExcluded[n] = true
+		}
+	}
+	for _, w := range workerScope {
+		if w.Name != "" {
+			nonTestExcluded[w.Name] = true
+		}
+	}
+	for n := range passThroughMockNames {
+		nonTestExcluded[n] = true
+	}
+	if conc != nil {
+		for n, ge := range conc.entries {
+			if ge.listedBy == "" || liveTestIDs[ge.listedBy] {
+				nonTestExcluded[n] = true
+				continue
+			}
+			if grp, ok := conc.groups[ge.entry.Group]; ok {
+				for _, tid := range grp.Tests {
+					if liveTestIDs[tid] {
+						nonTestExcluded[n] = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	var allMockTimes []time.Time
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || nonTestExcluded[mk.Name] || mk.OutsideTestScopes() || mk.IsAsync() || mk.IsReadThrough() {
+				continue
+			}
+			if !mk.Spec.ReqTimestampMock.IsZero() {
+				allMockTimes = append(allMockTimes, mk.Spec.ReqTimestampMock)
+				extendSpan(mk.Spec.ReqTimestampMock, mk.Spec.ResTimestampMock)
+			}
+			if place := models.PlaceOf(mk); !place.IsZero() && !place.Equal(mk.Spec.ReqTimestampMock) {
+				allMockTimes = append(allMockTimes, place)
+				extendSpan(place, place)
+			}
+		}
+	}
+	for _, w := range skipped {
+		if !w.TestMock || nonTestExcluded[w.Name] {
+			continue
+		}
+		if !w.At.IsZero() {
+			allMockTimes = append(allMockTimes, w.At)
+			extendSpan(w.At, w.At)
+		}
+		if !w.Place.IsZero() && !w.Place.Equal(w.At) {
+			allMockTimes = append(allMockTimes, w.Place)
+			extendSpan(w.Place, w.Place)
+		}
+	}
+
+	var absentCases []*models.TestCase
+	var absentNames []string
+	for _, tc := range rawAbsent {
+		if isOmittedZeroCallTest(tc, hasRecSpan, minRecStart, maxRecEnd, mappedWindows, allMockTimes) {
+			// Omitted 0-call test from a legacy or streaming-mapped recording:
+			// keep strictly empty so any new unexpected dependency call fails
+			// closed.
+			continue
+		}
+		absentCases = append(absentCases, tc)
+		absentNames = append(absentNames, tc.Name)
 	}
 	if len(absentCases) == 0 {
 		return nil, updatedConc
 	}
 
-	// Build exclusion set: every mock already owned by a mapped test, startup,
-	// worker scope, passthrough, or existing concurrency entry is off-limits.
-	excluded := make(map[string]bool, len(mocksThatHaveMappings)+len(workerScope)+len(passThroughMockNames))
-	for n := range mocksThatHaveMappings {
+	// Tier 1/2 exclusion set: non-test mocks and live-mapped mocks are off-limits
+	// to reclamation, while truly unmapped and orphaned-test-only mocks enter
+	// the candidate pool.
+	excluded := make(map[string]bool, len(nonTestExcluded)+len(liveMapped))
+	for n := range nonTestExcluded {
 		excluded[n] = true
 	}
-	for _, w := range workerScope {
-		if w.Name != "" {
-			excluded[w.Name] = true
-		}
-	}
-	for n := range passThroughMockNames {
+	for n := range liveMapped {
 		excluded[n] = true
-	}
-	if conc != nil {
-		for n := range conc.entries {
-			excluded[n] = true
-		}
 	}
 
 	var unmappedWindowed []models.WindowedMock
@@ -447,75 +638,185 @@ func (r *Replayer) scopeAbsentTestCases(
 		unmappedWindowed = append(unmappedWindowed, w)
 	}
 
-	sort.Strings(absentNames)
-	r.logger.Info("some test cases are absent from mappings.yaml; scoping them from recorded windows and unmapped exact mocks (explicitly empty entries remain strictly empty)",
-		zap.String("testSetID", testSetID),
-		zap.Int("count", len(absentNames)),
-		zap.Strings("absentTests", absentNames[:min(len(absentNames), 20)]),
-		zap.Int("unmappedCandidateMocks", len(unmappedWindowed)))
-
-	if len(unmappedWindowed) == 0 {
-		return nil, updatedConc
-	}
-
 	// Tier 1: Derive recorded-window ownership over ONLY the absent test cases
-	// and the unmapped data-plane mocks.
-	windows := make([]models.TestWindow, 0, len(absentCases))
-	for _, tc := range absentCases {
-		windows = append(windows, models.RecordedWindow(tc))
-	}
-	derived := models.DeriveWindowMappings(windows, unmappedWindowed)
+	// and the unmapped/orphaned data-plane mocks.
 	assignedToAbsent := map[string]bool{}
-	for _, mtc := range derived.Tests {
-		if len(mtc.Mocks) == 0 {
-			continue
+	if len(unmappedWindowed) > 0 {
+		windows := make([]models.TestWindow, 0, len(absentCases))
+		for _, tc := range absentCases {
+			windows = append(windows, models.RecordedWindow(tc))
 		}
-		expected[mtc.ID] = mtc.Mocks
-		for _, e := range mtc.Mocks {
-			assignedToAbsent[e.Name] = true
+		derived := models.DeriveWindowMappings(windows, unmappedWindowed)
+		for _, mtc := range derived.Tests {
+			if len(mtc.Mocks) == 0 {
+				continue
+			}
+			expected[mtc.ID] = mtc.Mocks
+			for _, e := range mtc.Mocks {
+				assignedToAbsent[e.Name] = true
+			}
 		}
-	}
-	if len(derived.Groups) > 0 {
-		absentConc := concurrencyOf(derived.Groups, expected, nil)
-		updatedConc = mergeConcurrency(updatedConc, absentConc)
+		if len(assignedToAbsent) > 0 {
+			// Strip reclaimed mocks from orphaned mapping entries so ownersOf()
+			// attributes them solely to the renamed test, while leaving any
+			// unreclaimed deleted-test mocks in their orphaned entry (out of pool).
+			for testID, entries := range expected {
+				if liveTestIDs[testID] {
+					continue
+				}
+				var kept []models.MockEntry
+				for _, e := range entries {
+					if !assignedToAbsent[e.Name] {
+						kept = append(kept, e)
+					}
+				}
+				expected[testID] = kept
+			}
+		}
+		if len(derived.Groups) > 0 {
+			absentConc := concurrencyOf(derived.Groups, expected, nil)
+			updatedConc = mergeConcurrency(updatedConc, absentConc)
+		}
 	}
 
 	// Tier 2: For any absent test case that got 0 window-derived mocks (e.g.
 	// hand-added or renamed test with zero/skewed timestamps), expose remaining
-	// unassigned unmapped data-plane mocks via strict one-shot exact serving
-	// without touching any mock owned by a mapped test.
+	// unassigned unmapped/orphaned data-plane mocks via strict one-shot exact
+	// serving without touching any mock owned by a live mapped test.
+	sortDataMocks := func(ms []*models.Mock) {
+		sort.SliceStable(ms, func(i, j int) bool {
+			a, b := ms[i], ms[j]
+			if !a.Spec.ReqTimestampMock.Equal(b.Spec.ReqTimestampMock) {
+				return a.Spec.ReqTimestampMock.Before(b.Spec.ReqTimestampMock)
+			}
+			if c := models.CompareRecordedNumbers(a.Name, b.Name); c != 0 {
+				return c < 0
+			}
+			return a.Name < b.Name
+		})
+	}
 	var remaining []*models.Mock
 	for _, mk := range unmappedDataMocks {
 		if !assignedToAbsent[mk.Name] {
 			remaining = append(remaining, mk)
 		}
 	}
-	if len(remaining) == 0 {
-		return nil, updatedConc
-	}
-	sort.SliceStable(remaining, func(i, j int) bool {
-		a, b := remaining[i], remaining[j]
-		if !a.Spec.ReqTimestampMock.Equal(b.Spec.ReqTimestampMock) {
-			return a.Spec.ReqTimestampMock.Before(b.Spec.ReqTimestampMock)
+	if len(remaining) > 0 {
+		sortDataMocks(remaining)
+		remainingNames := make([]string, 0, len(remaining))
+		for _, mk := range remaining {
+			remainingNames = append(remainingNames, mk.Name)
 		}
-		if c := models.CompareRecordedNumbers(a.Name, b.Name); c != 0 {
-			return c < 0
+		for _, tc := range absentCases {
+			if len(expected[tc.Name]) > 0 {
+				continue
+			}
+			if absentFallback == nil {
+				absentFallback = make(map[string][]string)
+			}
+			absentFallback[tc.Name] = append([]string(nil), remainingNames...)
 		}
-		return a.Name < b.Name
-	})
-	remainingNames := make([]string, 0, len(remaining))
-	for _, mk := range remaining {
-		remainingNames = append(remainingNames, mk.Name)
 	}
+
+	// Tier 3: For any absent test case that STILL has 0 mocks (e.g. a hand-added
+	// copy like test-4.yaml when every mock in the set belongs to a live mapped
+	// test), serve live data-plane mocks via ExactServing.Concurrent (window-
+	// matched mocks first, then remaining set data-plane mocks in recorded
+	// order). Mapped tests use ServeExactTest (ignoring exact.claims) and read
+	// fresh copies from mocksByName, so borrowing can never steal from a mapped
+	// test, never learns drift (Concurrent=true), and still strictly exact-
+	// matches every outbound call across all protocols.
+	var needBorrow []*models.TestCase
 	for _, tc := range absentCases {
-		if len(expected[tc.Name]) > 0 {
-			continue
+		if len(expected[tc.Name]) == 0 {
+			needBorrow = append(needBorrow, tc)
 		}
-		if absentFallback == nil {
-			absentFallback = make(map[string][]string)
-		}
-		absentFallback[tc.Name] = append([]string(nil), remainingNames...)
 	}
+	borrowedCount := 0
+	if len(needBorrow) > 0 {
+		var liveDataMocks []*models.Mock
+		var liveWindowed []models.WindowedMock
+		seenLive := map[string]bool{}
+		for _, list := range stored {
+			for _, mk := range list {
+				if mk == nil || mk.Name == "" || seenLive[mk.Name] || !liveMapped[mk.Name] || nonTestExcluded[mk.Name] || mk.OutsideTestScopes() || mk.IsAsync() || mk.IsReadThrough() {
+					continue
+				}
+				seenLive[mk.Name] = true
+				liveDataMocks = append(liveDataMocks, mk)
+				liveWindowed = append(liveWindowed, models.NewWindowedMock(mk))
+			}
+		}
+		for _, w := range skipped {
+			if w.Name == "" || seenLive[w.Name] || !liveMapped[w.Name] || nonTestExcluded[w.Name] || !w.TestMock {
+				continue
+			}
+			seenLive[w.Name] = true
+			liveWindowed = append(liveWindowed, w)
+		}
+		sortDataMocks(liveDataMocks)
+		if len(liveDataMocks) > 0 {
+			for _, tc := range needBorrow {
+				existing := absentFallback[tc.Name]
+				var winMatched []string
+				winSeen := map[string]bool{}
+				win := models.RecordedWindow(tc)
+				if !win.Start.IsZero() || !win.End.IsZero() {
+					d := models.DeriveWindowMappings([]models.TestWindow{win}, liveWindowed)
+					for _, mtc := range d.Tests {
+						for _, e := range mtc.Mocks {
+							if e.Name != "" && !winSeen[e.Name] {
+								winSeen[e.Name] = true
+								winMatched = append(winMatched, e.Name)
+							}
+						}
+					}
+				}
+				// When Tier 2 already provided unassigned unmapped/orphaned mocks for
+				// a zero-window absent test, keep that unmapped pool intact. Only
+				// supplement with live data-plane mocks when the test has no Tier 2
+				// mocks yet OR when its recorded window matches live mocks (e.g. a
+				// hand-added copy of a live test in a set that also has a deleted test).
+				if len(existing) > 0 && len(winMatched) == 0 {
+					continue
+				}
+				if absentFallback == nil {
+					absentFallback = make(map[string][]string, len(needBorrow))
+				}
+				var ranked []string
+				added := map[string]bool{}
+				for _, name := range winMatched {
+					if !added[name] {
+						added[name] = true
+						ranked = append(ranked, name)
+					}
+				}
+				for _, name := range existing {
+					if !added[name] {
+						added[name] = true
+						ranked = append(ranked, name)
+					}
+				}
+				for _, mk := range liveDataMocks {
+					if !added[mk.Name] {
+						added[mk.Name] = true
+						ranked = append(ranked, mk.Name)
+					}
+				}
+				absentFallback[tc.Name] = ranked
+				borrowedCount = len(liveDataMocks)
+			}
+		}
+	}
+
+	sort.Strings(absentNames)
+	r.logger.Info("some test cases are absent from mappings.yaml; scoping them from recorded windows and unmapped/orphaned/borrowed exact mocks (explicitly empty entries remain strictly empty)",
+		zap.String("testSetID", testSetID),
+		zap.Int("count", len(absentNames)),
+		zap.Strings("absentTests", absentNames[:min(len(absentNames), 20)]),
+		zap.Int("unmappedOrOrphanedMocks", len(unmappedWindowed)),
+		zap.Int("borrowedLiveMocks", borrowedCount))
+
 	return absentFallback, updatedConc
 }
 

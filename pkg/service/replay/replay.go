@@ -751,6 +751,12 @@ type Replayer struct {
 	// replay hook refused one of its mocks, with why, for the run's summary
 	// (failSetRefusedMock). Guarded by completeTestReportMu.
 	refusedSets map[string]string
+	// mappingNoticeSeen and mappingNotices track per-test whole-set fallback
+	// notices emitted during this run so they are logged once (even under
+	// retries) and repeated in COMPLETE TESTRUN SUMMARY. Guarded by
+	// completeTestReportMu.
+	mappingNoticeSeen map[[2]string]bool
+	mappingNotices    []string
 	// setRefusal is the MockPayloadRefusal that refused the current test set's
 	// latest attempt (failSetRefusedMock), cleared before each test set and
 	// attempt and handed to AfterTestSetRun via WithSetRefusal. Guarded by
@@ -1107,6 +1113,8 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	r.consumedMockNames = make(map[string]struct{})
 	r.totalTestTimeTaken = 0
 	r.refusedSets = nil
+	r.mappingNoticeSeen = nil
+	r.mappingNotices = nil
 	r.completeTestReportMu.Unlock()
 	r.forgetQuarantined()
 	r.earlierSetCalls.reset()
@@ -2859,11 +2867,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 
 			if len(selectedTests) > 0 {
+				hasAbsentSelected := false
 				for testID := range selectedTests {
 					if mocks, ok := expectedTestMockMappings[testID]; ok {
 						for _, m := range mocks {
 							mocksWeNeed[m.Name] = true
 						}
+					} else {
+						hasAbsentSelected = true
+					}
+				}
+				// A selected test absent from mappings.yaml (hand-renamed or
+				// hand-added) may reclaim an orphaned mock or borrow from live
+				// data-plane mocks in scopeAbsentTestCases; do not prune them
+				// before scoping runs.
+				if hasAbsentSelected {
+					for n := range mocksThatHaveMappings {
+						mocksWeNeed[n] = true
 					}
 				}
 			} else {
@@ -2891,19 +2911,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return nil, nil, err
 		}
 		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
-		var absentFallback map[string][]string
-		if fromWindows {
-			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
-		} else if r.exactServing() && isMappingEnabled {
-			absentFallback, conc = r.scopeAbsentTestCases(testSetID, testCases, expectedTestMockMappings, workerScope, mocksThatHaveMappings, passThroughMockNames, conc, skipped.windowed, filtered, unfiltered)
-			if r.sharing() && conc == nil {
-				conc = synthesizeOverlapConcurrency(testCases, expectedTestMockMappings, filtered, unfiltered)
-			}
-		}
 		mockLookup = lookup
 		addKinds(filtered)
 		addKinds(unfiltered)
 		addSkippedKinds(skipped.kinds)
+		var absentFallback map[string][]string
+		if fromWindows {
+			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
+		} else if r.exactServing() && isMappingEnabled {
+			recordedWithS12 := (&models.Mapping{RecordedWith: recordedWith}).WasRecordedWith(models.RecordedWithS12Routing)
+			absentFallback, conc = r.scopeAbsentTestCasesWithRecordInfo(testSetID, testCases, expectedTestMockMappings, workerScope, mocksThatHaveMappings, passThroughMockNames, conc, skipped.windowed, recordedWithS12, filtered, unfiltered)
+			if r.sharing() && conc == nil {
+				conc = synthesizeOverlapConcurrency(testCases, expectedTestMockMappings, filtered, unfiltered)
+			}
+		}
 		if filtered == nil && unfiltered == nil {
 			r.logger.Debug("no mocks found for test set", zap.String("testSetID", testSetID))
 		}
@@ -5148,6 +5169,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if excused := r.drainExcusedAbsentHeaderNamesForTest(runTestSetCtx, testSetID, testCase.Name, opening); len(excused) > 0 {
 						testCaseResult.ExcusedAbsentHeaderNames = excused
 					}
+					if r.exact != nil && len(r.exact.absentUnmapped[testCase.Name]) > 0 && r.agentServesConcurrent() {
+						notice := fmt.Sprintf("%s is not in mappings.yaml: answered from the whole test set", testCase.Name)
+						testCaseResult.MappingNotice = notice
+						if r.recordMappingNotice(testSetID, testCase.Name, notice) {
+							r.logger.Info(notice,
+								zap.String("testSet", testSetID),
+								zap.String("testCase", testCase.Name))
+						}
+					}
 
 					// Existing FailureInfo.MockMismatch semantics preserved:
 					// only set when the test became OBSOLETE due to a real
@@ -6071,6 +6101,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					testCaseResult.FailureInfo.MappingStale = mappingStaleReason
 				}
 				attachStreamDepResults(testCaseResult, testStatus, expectedTestMockMappings[tc.Name], consumedMocks, streamArmed && streamConsumedErr == nil, reusableMockNames, mockKindByName, mockLookup)
+				if r.exact != nil && len(r.exact.absentUnmapped[tc.Name]) > 0 && r.agentServesConcurrent() {
+					notice := fmt.Sprintf("%s is not in mappings.yaml: answered from the whole test set", tc.Name)
+					testCaseResult.MappingNotice = notice
+					if r.recordMappingNotice(testSetID, tc.Name, notice) {
+						r.logger.Info(notice,
+							zap.String("testSet", testSetID),
+							zap.String("testCase", tc.Name))
+					}
+				}
 
 				// Finalize the capture window now - AFTER CompareHTTPStream and the
 				// post-stream consumed-mock drain above, so in-stream mock misses
@@ -9009,6 +9048,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 			_, _ = fmt.Fprint(r.out(), r.quarantinedSummary())
 			_, _ = fmt.Fprint(r.out(), r.refusedSetsSummary())
 			_, _ = fmt.Fprint(r.out(), r.earlierSetLossesSummary())
+			_, _ = fmt.Fprint(r.out(), r.mappingNoticesSummary())
 			if _, err := pp.Fprintf(r.out(), "\n<=========================================> \n\n"); err != nil {
 				utils.LogError(r.logger, err, "failed to print separator")
 				return
@@ -9076,6 +9116,7 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 			_, _ = fmt.Fprint(r.out(), r.quarantinedSummary())
 			_, _ = fmt.Fprint(r.out(), r.refusedSetsSummary())
 			_, _ = fmt.Fprint(r.out(), r.earlierSetLossesSummary())
+			_, _ = fmt.Fprint(r.out(), r.mappingNoticesSummary())
 			_, _ = fmt.Fprint(r.out(), "\n<=========================================> \n\n")
 		}
 	} else if refused := r.refusedSetsSummary(); refused != "" {
@@ -9084,6 +9125,40 @@ func (r *Replayer) printSummary(_ context.Context, _ bool) {
 		// summary still lists it, with its reason.
 		_, _ = fmt.Fprint(r.out(), "\n <=========================================> \n  COMPLETE TESTRUN SUMMARY. \n\tTotal tests: 0"+refused+"\n<=========================================> \n\n")
 	}
+}
+
+func (r *Replayer) recordMappingNotice(testSetID, testCaseName, notice string) bool {
+	if notice == "" {
+		return false
+	}
+	r.completeTestReportMu.Lock()
+	defer r.completeTestReportMu.Unlock()
+	if r.mappingNoticeSeen == nil {
+		r.mappingNoticeSeen = make(map[[2]string]bool)
+	}
+	key := [2]string{testSetID, testCaseName}
+	if r.mappingNoticeSeen[key] {
+		return false
+	}
+	r.mappingNoticeSeen[key] = true
+	r.mappingNotices = append(r.mappingNotices, notice)
+	return true
+}
+
+func (r *Replayer) mappingNoticesSummary() string {
+	r.completeTestReportMu.Lock()
+	notices := append([]string(nil), r.mappingNotices...)
+	r.completeTestReportMu.Unlock()
+	if len(notices) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n")
+	for _, n := range notices {
+		b.WriteString("\n\tNote: ")
+		b.WriteString(n)
+	}
+	return b.String()
 }
 func (r *Replayer) RunApplication(ctx context.Context, opts models.RunOptions) models.AppError {
 	return r.instrumentation.Run(ctx, opts)
