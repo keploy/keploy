@@ -158,8 +158,22 @@ func WriteTextResultSetWithSeqDelta(ctx context.Context, logger *zap.Logger, w i
 // EncodeTextResultSet encodes resultSet framed as the connection it is sent on
 // negotiated (see mysql.MetadataFraming).
 func EncodeTextResultSet(ctx context.Context, logger *zap.Logger, resultSet *mysql.TextResultSet, framing mysql.MetadataFraming) ([]byte, error) {
-	var buf bytes.Buffer
-	if _, err := writeTextResultSetBody(ctx, logger, &buf, resultSet, 0, framing); err != nil {
+	return EncodeTextResultSetSized(ctx, logger, resultSet, framing, 0)
+}
+
+// EncodeTextResultSetSized is EncodeTextResultSet into a buffer of sizeHint
+// bytes to start with (the encoded size, when the caller knows it from an
+// earlier serve), so a large answer is encoded into one buffer of its size
+// instead of growing one again and again.
+func EncodeTextResultSetSized(ctx context.Context, logger *zap.Logger, resultSet *mysql.TextResultSet, framing mysql.MetadataFraming, sizeHint int) ([]byte, error) {
+	// With a size, one allocation of exactly sizeHint bytes (bytes.Buffer.Grow
+	// may allocate twice that in builds without its append optimization, such
+	// as -race). Without one, the zero Buffer, which starts at 64 bytes.
+	buf := new(bytes.Buffer)
+	if sizeHint > 0 {
+		buf = bytes.NewBuffer(make([]byte, 0, sizeHint))
+	}
+	if _, err := writeTextResultSetBody(ctx, logger, buf, resultSet, 0, framing); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -253,8 +267,20 @@ func WriteBinaryResultSetWithSeqDelta(ctx context.Context, logger *zap.Logger, w
 // EncodeBinaryResultSet encodes resultSet framed as the connection it is sent on
 // negotiated (see mysql.MetadataFraming).
 func EncodeBinaryResultSet(ctx context.Context, logger *zap.Logger, resultSet *mysql.BinaryProtocolResultSet, framing mysql.MetadataFraming) ([]byte, error) {
-	var buf bytes.Buffer
-	if _, err := writeBinaryResultSetBody(ctx, logger, &buf, resultSet, 0, framing); err != nil {
+	return EncodeBinaryResultSetSized(ctx, logger, resultSet, framing, 0)
+}
+
+// EncodeBinaryResultSetSized is EncodeBinaryResultSet into a buffer of
+// sizeHint bytes to start with (see EncodeTextResultSetSized).
+func EncodeBinaryResultSetSized(ctx context.Context, logger *zap.Logger, resultSet *mysql.BinaryProtocolResultSet, framing mysql.MetadataFraming, sizeHint int) ([]byte, error) {
+	// With a size, one allocation of exactly sizeHint bytes (bytes.Buffer.Grow
+	// may allocate twice that in builds without its append optimization, such
+	// as -race). Without one, the zero Buffer, which starts at 64 bytes.
+	buf := new(bytes.Buffer)
+	if sizeHint > 0 {
+		buf = bytes.NewBuffer(make([]byte, 0, sizeHint))
+	}
+	if _, err := writeBinaryResultSetBody(ctx, logger, buf, resultSet, 0, framing); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

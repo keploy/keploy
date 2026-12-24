@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -48,10 +49,6 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 	// why the response "body" bucket must not soften request matching).
 	userBodyNoise := requestBodyNoise(opts.NoiseConfig)
 
-	// Reusable buffered writer for streaming responses (including multi-thousand-row
-	// and >= 16 MiB result sets) directly onto clientConn in O(1) memory.
-	bw := bufio.NewWriterSize(clientConn, 64<<10)
-
 	commandCount := 0
 	for {
 		select {
@@ -61,9 +58,10 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 			commandCount++
 
 			// Set a read deadline on the client connection while waiting for
-			// the next command's initial 4-byte header. ReadCommandPacket
-			// clears the deadline as soon as the header arrives so >= 16 MiB
-			// multi-packet commands never time out mid-body.
+			// the next command's initial 4-byte header. For a payload of
+			// 64 KiB or more ReadCommandPacket clears the deadline once the
+			// header arrives, so >= 16 MiB multi-packet commands never time
+			// out mid-body.
 			readTimeout := 2 * opts.SQLDelay
 			if readTimeout < time.Second {
 				readTimeout = 2 * time.Second
@@ -219,7 +217,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				// The connection serves on after a miss: a statement the
 				// client closed is forgotten whether or not its close matched.
 				forgetClosedStatement(logger, commandPkt, decodeCtx)
-				answered, err := answerMiss(ctx, logger, clientConn, bw, req, decodeCtx, missErr)
+				answered, err := answerMiss(ctx, logger, clientConn, req, decodeCtx, missErr)
 				if !answered {
 					logger.Error("Connection closing due to no matching mock found.", missFields...)
 					return err
@@ -248,12 +246,9 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				continue
 			}
 
-			// Stream the matched response row-by-row onto the buffered connection
+			// Stream the matched response row-by-row onto a pooled buffered
 			// writer so large result sets and >= 16 MiB rows serve in O(1) memory.
-			written, err := wire.WriteEncoded(ctx, logger, bw, &resp.PacketBundle, clientConn, decodeCtx)
-			if err == nil {
-				err = bw.Flush()
-			}
+			written, err := writeResponse(ctx, logger, clientConn, &resp.PacketBundle, decodeCtx)
 			if err != nil {
 				if ctx.Err() != nil {
 					logger.Debug("context done while writing the response to the client", zap.Error(ctx.Err()))
@@ -292,6 +287,31 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 			}
 		}
 	}
+}
+
+// responseWriterSize is the buffer each response is written through: large
+// enough that a result set of many small rows goes out in few writes.
+const responseWriterSize = 64 << 10
+
+// responseWriters holds the buffered writers responses are written through.
+// A connection takes one only while it writes a response and gives it back
+// after the flush, so an idle connection holds no buffer: 500 idle pooled
+// connections would otherwise pin 500 x 64 KiB.
+var responseWriters = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, responseWriterSize) }}
+
+// writeResponse writes packet's wire bytes to clientConn through a pooled
+// buffered writer and flushes them. The writer goes back to the pool with
+// no reference to clientConn and nothing buffered, whatever the result.
+func writeResponse(ctx context.Context, logger *zap.Logger, clientConn net.Conn, packet *mysql.PacketBundle, decodeCtx *wire.DecodeContext) (int64, error) {
+	bw := responseWriters.Get().(*bufio.Writer)
+	bw.Reset(clientConn)
+	n, err := wire.WriteEncoded(ctx, logger, bw, packet, clientConn, decodeCtx)
+	if err == nil {
+		err = bw.Flush()
+	}
+	bw.Reset(nil)
+	responseWriters.Put(bw)
+	return n, err
 }
 
 // requestBodyNoise is the requestBody bucket of the user's noise
@@ -375,7 +395,7 @@ const (
 // When the ERR packet cannot be written the connection ends: answered is
 // false, and err is the miss marked reported (models.MismatchReported), so the
 // proxy logs it and does not queue it a second time.
-func answerMiss(ctx context.Context, logger *zap.Logger, clientConn net.Conn, bw *bufio.Writer, req mysql.Request, decodeCtx *wire.DecodeContext, missErr error) (answered bool, err error) {
+func answerMiss(ctx context.Context, logger *zap.Logger, clientConn net.Conn, req mysql.Request, decodeCtx *wire.DecodeContext, missErr error) (answered bool, err error) {
 	if !models.ReportMockMismatch(ctx, missErr) {
 		return false, missErr
 	}
@@ -395,15 +415,7 @@ func answerMiss(ctx context.Context, logger *zap.Logger, clientConn net.Conn, bw
 			ErrorMessage:   missErrMessage,
 		},
 	}
-	if bw != nil {
-		_, err = wire.WriteEncoded(ctx, logger, bw, errPkt, clientConn, decodeCtx)
-		if err == nil {
-			err = bw.Flush()
-		}
-	} else {
-		_, err = wire.WriteEncoded(ctx, logger, clientConn, errPkt, clientConn, decodeCtx)
-	}
-	if err != nil {
+	if _, err = writeResponse(ctx, logger, clientConn, errPkt, decodeCtx); err != nil {
 		logger.Debug("could not answer a command with no matching mock with an error", zap.Error(err))
 		return false, models.MismatchReported{Err: missErr}
 	}

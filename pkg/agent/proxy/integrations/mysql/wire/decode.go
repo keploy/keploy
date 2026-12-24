@@ -232,8 +232,8 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 			// Do not change the last operation if the packet is a prepared statement, it will be changed when the prepared statement is fully received
 			setPacketInfo(ctx, parsedPacket, pkt, "COM_STMT_PREPARE_OK", clientConn, lastOp, decodeCtx)
 			// Store slim statement metadata (StatementID/NumParams/NumColumns)
-			// under the per-connection cap so ParamDefs/ColumnDefs are never
-			// pinned in memory after the mock is emitted.
+			// so ParamDefs/ColumnDefs are never pinned in memory after the
+			// mock is emitted.
 			decodeCtx.RememberPreparedStatement(pkt.StatementID, pkt, "")
 
 		} else {
@@ -369,7 +369,6 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 
 	case payloadType == mysql.COM_STMT_EXECUTE:
 		stmtID := stmtIDFromExecute(payload)
-		decodeCtx.TouchPreparedStatement(stmtID)
 		longData := decodeCtx.LongDataParams[stmtID]
 		if len(payload) >= 10 {
 			// Execution consumes any long-data parameters buffered for this
@@ -414,7 +413,6 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 		// drop our record of it too — otherwise the next EXECUTE would skip a
 		// parameter whose value is genuinely in the payload.
 		delete(decodeCtx.LongDataParams, pkt.StatementID)
-		decodeCtx.TouchPreparedStatement(pkt.StatementID)
 
 		setPacketInfo(ctx, parsedPacket, pkt, mysql.CommandStatusToString(mysql.COM_STMT_RESET), clientConn, mysql.COM_STMT_RESET, decodeCtx)
 

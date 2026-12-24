@@ -2407,3 +2407,93 @@ func TestRecordV2_CursorFetchWith16MiBRowFramedAndLeftOut(t *testing.T) {
 		t.Fatalf("leftOut = %d, want 1 (the COM_STMT_FETCH)", leftOut.count())
 	}
 }
+
+// TestRecordV2_PipelinedPacketsOf16MiBOrMoreLeftOutAlone is the layout the
+// recorder was first tested with for packets of 16 MiB or more: the client
+// sends every command before the server's first answer (a pipelined batch,
+// as MariaDB Connector/J sends one).
+//
+// On a capture not proven lossless, each exchange with a 17 MiB command or
+// row alone fills the hold for responses that overlap later commands, so it
+// cannot be held: it is left out alone, and every other exchange of the
+// connection is still recorded. Holding it tripped the hold's byte bound and
+// stopped the connection's recording.
+//
+// Behind a lossless relay the hold evicts its oldest exchanges instead of
+// stopping, so both 17 MiB exchanges are recorded whole.
+func TestRecordV2_PipelinedPacketsOf16MiBOrMoreLeftOutAlone(t *testing.T) {
+	t.Parallel()
+	bigText := strings.Repeat("x", 17<<20)
+	insert := "INSERT INTO blobs VALUES ('" + bigText + "')"
+	xs := kitTraffic(t, []int{7}, false)
+	col := columnPayload(t, &mysql.ColumnDefinition41{Catalog: "def", Name: "b", OrgName: "b", FixedLength: 0x0c, CharacterSet: 0x2e, ColumnLength: 1 << 30, Type: byte(mysql.FieldTypeVarString)})
+	row := lenenc(bigText)
+	insertCmd := splitPacket(append([]byte{mysql.COM_QUERY}, insert...), 0)
+	okAt2 := wrapPacket([]byte{0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00}, 2)
+	selectCmd := cannedCOMQuery(t, 0, "SELECT b FROM blobs")
+	selectReply := append(append(append(wrapPacket([]byte{0x01}, 1), wrapPacket(col, 2)...), wrapPacket(eofPayload, 3)...), splitPacket(row, 4)...)
+	selectReply = append(selectReply, wrapPacket(eofPayload, 6)...)
+	s := layOut(xs)
+	client := append(append(append([]byte{}, insertCmd...), selectCmd...), s.client...)
+	server := append(append(append([]byte{}, okAt2...), selectReply...), s.server...)
+	numbered := func() (c, d []fakeconn.Chunk) {
+		seq := uint64(handshakeChunks)
+		number := func(bufs [][]byte, dir fakeconn.Direction) []fakeconn.Chunk {
+			out := make([]fakeconn.Chunk, len(bufs))
+			for i, b := range bufs {
+				seq++
+				out[i] = fakeconn.Chunk{Dir: dir, ConnSeq: fakeconn.ConnSeqOf(seq), Bytes: b}
+			}
+			return out
+		}
+		c = number(chunked(client, 65536), fakeconn.FromClient)
+		return c, number(chunked(server, 65536), fakeconn.FromDest)
+	}
+
+	t.Run("not proven lossless", func(t *testing.T) {
+		c, d := numbered()
+		rec := recordChunks(t, c, d, true, 2*time.Minute)
+		requireRecordedOn(t, rec, 2, len(xs))
+		for _, m := range rec.mocks {
+			if qp, _ := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); qp != nil && strings.Contains(qp.Query, "blobs") {
+				t.Fatalf("recorded %q (%s): a pipelined exchange that alone fills the hold must be left out", qp.Query[:min(len(qp.Query), 40)], describe(m))
+			}
+		}
+	})
+	t.Run("lossless relay", func(t *testing.T) {
+		c, d := numbered()
+		rec := recordPushedWithSessionOpt(t, c, d, true, 2*time.Minute, true, nil, nil, "", func(s *supervisor.Session) { s.MarkLosslessRelay() })
+		if !rec.returned || rec.err != nil {
+			t.Fatalf("RecordV2 returned=%v err=%v: an exchange it can frame must not stop the connection's recording", rec.returned, rec.err)
+		}
+		if got, n := rec.leftOut.count(), rec.mgr.MocksLeftOut(); got != 0 || n != 0 {
+			t.Fatalf("%d exchanges left out (%d counted), want 0 behind a lossless relay", got, n)
+		}
+		if got := queryMocks(rec.mocks); got != len(xs)+2 {
+			t.Fatalf("%d query mocks, want %d", got, len(xs)+2)
+		}
+		if want := int64(len(rec.mocks)); rec.cleared < want {
+			t.Fatalf("pending work cleared %d times, want at least %d", rec.cleared, want)
+		}
+		sawInsert, sawSelect := false, false
+		var kitOnly []*models.Mock
+		for _, m := range rec.mocks {
+			qp, _ := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+			switch {
+			case qp != nil && qp.Query == insert:
+				sawInsert = true
+			case qp != nil && qp.Query == "SELECT b FROM blobs":
+				rs, _ := m.Spec.MySQLResponses[0].Message.(*mysql.TextResultSet)
+				sawSelect = rs != nil && len(rs.Rows) == 1 && rs.Rows[0].Values[0].Value == bigText
+			default:
+				kitOnly = append(kitOnly, m)
+			}
+		}
+		if w := wrongMocks(t, kitOnly); len(w) > 0 {
+			t.Fatalf("%d wrong kit mock(s) recorded; the first: %.200s", len(w), w[0])
+		}
+		if !sawInsert || !sawSelect {
+			t.Fatalf("behind a lossless relay both 17 MiB exchanges must be recorded whole: insert=%v select=%v", sawInsert, sawSelect)
+		}
+	})
+}

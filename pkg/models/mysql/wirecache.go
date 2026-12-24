@@ -38,6 +38,26 @@ import (
 // connections share one framing.
 type EncodedPayload struct {
 	p atomic.Pointer[encodedPayload]
+	// served is the length of the answer's first serve plus one; zero
+	// until the answer has been served once (NoteServed). Replay streams an
+	// answer's first serve and caches it only from its second, so an answer
+	// served once, as most are, never takes a whole-answer buffer.
+	served atomic.Int64
+}
+
+// NoteServed records that the answer was served (streamed) as n bytes, the
+// first time it is called.
+func (c *EncodedPayload) NoteServed(n int64) {
+	if n >= 0 {
+		c.served.CompareAndSwap(0, n+1)
+	}
+}
+
+// ServedBefore returns the length NoteServed recorded for the answer's first
+// serve, and whether it has been served before.
+func (c *EncodedPayload) ServedBefore() (int64, bool) {
+	v := c.served.Load()
+	return v - 1, v > 0
 }
 
 // encodedPayload is a cached payload and the framing it was encoded for.

@@ -2954,7 +2954,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					},
 				}
 
-				// Wire the synthetic stmtID into the bounded runtime maps so
+				// Wire the synthetic stmtID into the runtime maps so
 				// the subsequent EXECUTE can be resolved by query.
 				decodeCtx.RememberPreparedStatement(newStmtID, prepareOk, sp.Query)
 
@@ -3203,8 +3203,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			responseCopy.Message = &prepareOkRespCopy
 
 			if sp, ok := req.Message.(*mysql.StmtPreparePacket); ok && sp != nil {
-				// Store slim metadata + query under the per-connection cap so
-				// EXEC/CLOSE resolve by query without pinning ParamDefs/ColumnDefs.
+				// Store slim metadata + query so EXEC/CLOSE resolve by query
+				// without pinning ParamDefs/ColumnDefs.
 				decodeCtx.RememberPreparedStatement(prepareOkRespCopy.StatementID, &prepareOkRespCopy, sp.Query)
 				if debugOn {
 					logger.Debug("Recorded runtime PREP mapping with new statement ID",

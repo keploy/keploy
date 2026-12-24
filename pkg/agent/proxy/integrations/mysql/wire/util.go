@@ -15,26 +15,6 @@ import (
 
 const RESET = 0x00
 
-// DefaultMaxPreparedStatements bounds the per-connection prepared-statement
-// metadata maps on DecodeContext (matching MySQL's default
-// max_prepared_stmt_count=16382 with headroom). Connections that prepare
-// statements in a loop without closing them evict the least-recently-used
-// statement rather than growing unboundedly or refusing new statements.
-const DefaultMaxPreparedStatements = 16384
-
-// maxUnknownLongDataParams caps the per-statement parameter set in
-// LongDataParams when no PreparedStatements metadata is known for stmtID.
-const maxUnknownLongDataParams = 4096
-
-// preparedLRUNode is one slot in DecodeContext's pointer-free flat intrusive
-// doubly-linked LRU list (12 bytes/entry, noscan). Indices are 1-based so zero
-// represents none/empty without initialization.
-type preparedLRUNode struct {
-	stmtID uint32
-	prev   int32
-	next   int32
-}
-
 type DecodeContext struct {
 	Mode               models.Mode
 	LastOp             *LastOperation
@@ -90,19 +70,6 @@ type DecodeContext struct {
 	StmtIDToQuery map[uint32]string
 	// Statement ID counter for generating unique statement IDs during replay
 	NextStmtID uint32
-	// MaxPreparedStatements caps the per-connection statement tracking maps
-	// (PreparedStatements, StmtIDToQuery, StmtParamTypes, LongDataParams).
-	// Zero uses DefaultMaxPreparedStatements.
-	MaxPreparedStatements int
-	// Pointer-free flat intrusive LRU for per-connection prepared statements
-	// (single-goroutine per connection; ~28 bytes/stmt total, 0 heap allocs
-	// per insert once at steady state).
-	preparedSlots []preparedLRUNode
-	preparedIndex map[uint32]int32
-	preparedHead  int32
-	preparedTail  int32
-	preparedFree  int32
-	preparedCount int
 
 	// LastRequestNextSeq is the wire sequence ID that the server's first
 	// response packet to the current command must carry (lastClientSeq + 1,
@@ -144,28 +111,19 @@ type DecodeContext struct {
 
 const CLIENT_DEPRECATE_EOF = 0x01000000
 
-func (d *DecodeContext) maxPreparedStatements() int {
-	if d != nil && d.MaxPreparedStatements > 0 {
-		return d.MaxPreparedStatements
-	}
-	return DefaultMaxPreparedStatements
-}
-
 // RememberPreparedStatement records slim metadata (StatementID, NumParams,
 // NumColumns only -- never pinning full ParamDefs/ColumnDefs slices) and/or
-// the statement's SQL query for stmtID, marks stmtID as most-recently-used,
-// and evicts the least-recently-used statement from all per-connection maps
-// if the connection cap is exceeded.
+// the statement's SQL query for stmtID.
+//
+// A statement stays tracked until the client closes it (COM_STMT_CLOSE) or
+// resets the session (COM_RESET_CONNECTION, COM_CHANGE_USER), as the server
+// keeps it: nothing is ever evicted while the client may still execute it,
+// however many the connection holds open. The server's own limit
+// (max_prepared_stmt_count) is what bounds them; a PREPARE it refuses is
+// answered with an ERR packet and never tracked.
 func (d *DecodeContext) RememberPreparedStatement(stmtID uint32, meta *mysql.StmtPrepareOkPacket, query string) {
 	if d == nil {
 		return
-	}
-	// Evict before inserting a brand-new statement so per-connection maps and
-	// preparedSlots stay <= capLimit without a 16,385-entry growth doubling.
-	if _, exists := d.preparedIndex[stmtID]; !exists {
-		if capLimit := d.maxPreparedStatements(); d.preparedCount >= capLimit {
-			d.evictPreparedToCap(capLimit - 1)
-		}
 	}
 	if meta != nil {
 		if d.PreparedStatements == nil {
@@ -193,23 +151,10 @@ func (d *DecodeContext) RememberPreparedStatement(stmtID uint32, meta *mysql.Stm
 		}
 		d.StmtIDToQuery[stmtID] = query
 	}
-	d.touchPreparedLRU(stmtID, true)
-	d.evictPreparedIfOverCap()
-}
-
-// TouchPreparedStatement refreshes stmtID's LRU recency if it is tracked on
-// this connection, keeping hot startup-prepared statements pinned ahead of
-// leaked one-shot statements.
-func (d *DecodeContext) TouchPreparedStatement(stmtID uint32) {
-	if d == nil {
-		return
-	}
-	d.touchPreparedLRU(stmtID, false)
 }
 
 // ForgetPreparedStatement removes stmtID from all per-connection statement
-// maps and the LRU list (called on COM_STMT_CLOSE or when a PREPARE is left
-// out).
+// maps (called on COM_STMT_CLOSE or when a PREPARE is left out).
 func (d *DecodeContext) ForgetPreparedStatement(stmtID uint32) {
 	if d == nil {
 		return
@@ -218,7 +163,6 @@ func (d *DecodeContext) ForgetPreparedStatement(stmtID uint32) {
 	delete(d.StmtIDToQuery, stmtID)
 	delete(d.StmtParamTypes, stmtID)
 	delete(d.LongDataParams, stmtID)
-	d.lruRemove(stmtID)
 }
 
 // ResetPreparedStatements clears every prepared statement and associated
@@ -232,12 +176,6 @@ func (d *DecodeContext) ResetPreparedStatements() {
 	clear(d.StmtIDToQuery)
 	clear(d.StmtParamTypes)
 	clear(d.LongDataParams)
-	clear(d.preparedIndex)
-	d.preparedSlots = d.preparedSlots[:0]
-	d.preparedHead = 0
-	d.preparedTail = 0
-	d.preparedFree = 0
-	d.preparedCount = 0
 }
 
 // ResetPreparedStatementsOnSessionReset clears all prepared-statement maps
@@ -261,8 +199,8 @@ func (d *DecodeContext) ResetPreparedStatementsOnSessionReset(req, resp *mysql.P
 }
 
 // RememberLongDataParam records that paramID of stmtID was sent out of band
-// via COM_STMT_SEND_LONG_DATA, keeping LongDataParams bounded by the
-// connection's statement cap even for unknown statement IDs.
+// via COM_STMT_SEND_LONG_DATA. The next COM_STMT_EXECUTE of stmtID, its
+// COM_STMT_RESET or COM_STMT_CLOSE, or a session reset, drops the record.
 func (d *DecodeContext) RememberLongDataParam(stmtID uint32, paramID uint16) {
 	if d == nil {
 		return
@@ -275,108 +213,7 @@ func (d *DecodeContext) RememberLongDataParam(stmtID uint32, paramID uint16) {
 		params = make(map[uint16]bool)
 		d.LongDataParams[stmtID] = params
 	}
-	if ps := d.PreparedStatements[stmtID]; ps == nil && len(params) >= maxUnknownLongDataParams && !params[paramID] {
-		return
-	}
 	params[paramID] = true
-	d.touchPreparedLRU(stmtID, true)
-	d.evictPreparedIfOverCap()
-}
-
-func (d *DecodeContext) lruUnlink(idx int32) {
-	n := &d.preparedSlots[idx-1]
-	if n.prev != 0 {
-		d.preparedSlots[n.prev-1].next = n.next
-	} else {
-		d.preparedHead = n.next
-	}
-	if n.next != 0 {
-		d.preparedSlots[n.next-1].prev = n.prev
-	} else {
-		d.preparedTail = n.prev
-	}
-	n.prev = 0
-	n.next = 0
-}
-
-func (d *DecodeContext) lruPushFront(idx int32) {
-	n := &d.preparedSlots[idx-1]
-	n.prev = 0
-	n.next = d.preparedHead
-	if d.preparedHead != 0 {
-		d.preparedSlots[d.preparedHead-1].prev = idx
-	} else {
-		d.preparedTail = idx
-	}
-	d.preparedHead = idx
-}
-
-func (d *DecodeContext) lruMoveToFront(idx int32) {
-	if d.preparedHead == idx {
-		return
-	}
-	d.lruUnlink(idx)
-	d.lruPushFront(idx)
-}
-
-func (d *DecodeContext) lruRemove(stmtID uint32) {
-	idx, ok := d.preparedIndex[stmtID]
-	if !ok {
-		return
-	}
-	d.lruUnlink(idx)
-	delete(d.preparedIndex, stmtID)
-	d.preparedSlots[idx-1] = preparedLRUNode{next: d.preparedFree}
-	d.preparedFree = idx
-	d.preparedCount--
-}
-
-func (d *DecodeContext) touchPreparedLRU(stmtID uint32, insert bool) {
-	if idx, ok := d.preparedIndex[stmtID]; ok {
-		d.lruMoveToFront(idx)
-		return
-	}
-	if !insert {
-		return
-	}
-	if d.preparedIndex == nil {
-		d.preparedIndex = make(map[uint32]int32)
-	}
-	var idx int32
-	if d.preparedFree != 0 {
-		idx = d.preparedFree
-		d.preparedFree = d.preparedSlots[idx-1].next
-		d.preparedSlots[idx-1] = preparedLRUNode{stmtID: stmtID}
-	} else {
-		d.preparedSlots = append(d.preparedSlots, preparedLRUNode{stmtID: stmtID})
-		idx = int32(len(d.preparedSlots))
-	}
-	d.preparedIndex[stmtID] = idx
-	d.lruPushFront(idx)
-	d.preparedCount++
-}
-
-func (d *DecodeContext) evictPreparedIfOverCap() {
-	d.evictPreparedToCap(d.maxPreparedStatements())
-}
-
-func (d *DecodeContext) evictPreparedToCap(target int) {
-	if target < 0 {
-		target = 0
-	}
-	for d.preparedCount > target && d.preparedTail != 0 {
-		idx := d.preparedTail
-		oldestID := d.preparedSlots[idx-1].stmtID
-		d.lruUnlink(idx)
-		delete(d.preparedIndex, oldestID)
-		d.preparedSlots[idx-1] = preparedLRUNode{next: d.preparedFree}
-		d.preparedFree = idx
-		d.preparedCount--
-		delete(d.PreparedStatements, oldestID)
-		delete(d.StmtIDToQuery, oldestID)
-		delete(d.StmtParamTypes, oldestID)
-		delete(d.LongDataParams, oldestID)
-	}
 }
 
 // NextResponseSeq returns the wire sequence ID that a synthetic response to
@@ -409,8 +246,6 @@ func (d *DecodeContext) rememberParamTypes(stmtID uint32, params []mysql.Paramet
 		d.StmtParamTypes = make(map[uint32][]mysql.Parameter)
 	}
 	d.StmtParamTypes[stmtID] = types
-	d.touchPreparedLRU(stmtID, true)
-	d.evictPreparedIfOverCap()
 }
 
 func (d *DecodeContext) effectiveClientCaps() uint32 {

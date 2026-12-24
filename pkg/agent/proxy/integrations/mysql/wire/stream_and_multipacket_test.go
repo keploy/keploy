@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	mysqlUtils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
@@ -20,7 +22,7 @@ import (
 // TestWriteEncodedMatchesEncodeToBinaryAcrossTextBinaryAndFramings verifies
 // that streaming WriteEncoded produces byte-for-byte identical wire output to
 // EncodeToBinary across small cached result sets, large streamed result sets
-// (> wireCacheMaxStreamEntry), text and binary protocols, legacy EOF and
+// (streamed on their first serve), text and binary protocols, legacy EOF and
 // CLIENT_DEPRECATE_EOF, and MariaDB metadata framings.
 func TestWriteEncodedMatchesEncodeToBinaryAcrossTextBinaryAndFramings(t *testing.T) {
 	ctx, logger := context.Background(), zap.NewNop()
@@ -60,8 +62,9 @@ func TestWriteEncodedMatchesEncodeToBinaryAcrossTextBinaryAndFramings(t *testing
 						t.Fatalf("EncodeToBinary(binary=%v, rows=%d): %v", binaryRows, rowCount, err)
 					}
 
-					// First WriteEncoded (cache miss -> populates small cache) and second (cache hit -> zero-copy write).
-					for pass := 1; pass <= 2; pass++ {
+					// First WriteEncoded (streamed), second (encoded once and
+					// cached) and third (cache hit -> zero-copy write).
+					for pass := 1; pass <= 3; pass++ {
 						var buf bytes.Buffer
 						n, err := WriteEncoded(ctx, logger, &buf, &a, conn, dc)
 						if err != nil {
@@ -75,11 +78,11 @@ func TestWriteEncodedMatchesEncodeToBinaryAcrossTextBinaryAndFramings(t *testing
 				}
 			}
 
-			// Large result set (> wireCacheMaxStreamEntry) must stream directly
-			// without populating WireCache and match EncodeToBinary byte-for-byte.
+			// A large result set's first serve must stream directly without
+			// populating WireCache and match EncodeToBinary byte-for-byte.
 			bigVal := strings.Repeat("A", 16<<10)
 			for _, binaryRows := range []bool{false, true} {
-				a := makeLargeResultSetBundle(binaryRows, 64, bigVal) // ~1 MiB > 512 KiB
+				a := makeLargeResultSetBundle(binaryRows, 64, bigVal) // ~1 MiB, served once
 				want, err := EncodeToBinary(ctx, logger, &mysql.PacketBundle{Header: a.Header, Message: uncached(a.Message)}, conn, dc)
 				if err != nil {
 					t.Fatalf("EncodeToBinary(large binary=%v): %v", binaryRows, err)
@@ -97,6 +100,99 @@ func TestWriteEncodedMatchesEncodeToBinaryAcrossTextBinaryAndFramings(t *testing
 				}
 			}
 		})
+	}
+}
+
+// TestWriteEncodedCachesAnswersFromTheSecondServe: a lookup answer served
+// again and again from a reusable mock (1 MiB and 8 MiB of short rows) is
+// streamed on its first serve, encoded once into a buffer of exactly its size
+// and cached on its second, and copied from the cache after that, as before
+// streaming; every serve is byte-for-byte EncodeToBinary's. An answer served
+// once never takes a whole-answer buffer.
+func TestWriteEncodedCachesAnswersFromTheSecondServe(t *testing.T) {
+	ctx, logger := context.Background(), zap.NewNop()
+	dc, conn := encodeConn(t)
+	cell := strings.Repeat("r", 100)
+	for _, c := range []struct {
+		binaryRows bool
+		rows       int
+	}{{false, 10000}, {true, 10000}, {false, 80000}} {
+		a := makeLargeResultSetBundle(c.binaryRows, c.rows, cell)
+		want, err := EncodeToBinary(ctx, logger, &mysql.PacketBundle{Header: a.Header, Message: uncached(a.Message)}, conn, dc)
+		if err != nil {
+			t.Fatalf("EncodeToBinary(binary=%v rows=%d): %v", c.binaryRows, c.rows, err)
+		}
+		if len(want) < 1<<20 {
+			t.Fatalf("fixture: answer is %d bytes, want 1 MiB or more", len(want))
+		}
+		before := ResultSetEncodes()
+		for serve := 1; serve <= 3; serve++ {
+			var buf bytes.Buffer
+			n, err := WriteEncoded(ctx, logger, &buf, &a, conn, dc)
+			if err != nil {
+				t.Fatalf("WriteEncoded serve %d (binary=%v rows=%d): %v", serve, c.binaryRows, c.rows, err)
+			}
+			if n != int64(len(want)) || !bytes.Equal(buf.Bytes(), want) {
+				t.Fatalf("WriteEncoded serve %d (binary=%v rows=%d): got %d bytes, want %d (equal=%v)", serve, c.binaryRows, c.rows, n, len(want), bytes.Equal(buf.Bytes(), want))
+			}
+			cached := wireCacheOf(a.Message).Load(dc.MetadataFraming())
+			switch {
+			case serve == 1 && cached != nil:
+				t.Fatalf("binary=%v rows=%d: the first serve populated WireCache; it must stream", c.binaryRows, c.rows)
+			case serve >= 2 && cached == nil:
+				t.Fatalf("binary=%v rows=%d: not cached after serve %d", c.binaryRows, c.rows, serve)
+			case serve >= 2 && (len(cached) != len(want)-4 || cap(cached) > len(cached)+8192):
+				t.Fatalf("binary=%v rows=%d: cached %d bytes in a %d-byte buffer, want exactly %d", c.binaryRows, c.rows, len(cached), cap(cached), len(want)-4)
+			}
+		}
+		if got := ResultSetEncodes() - before; got != 2 {
+			t.Fatalf("binary=%v rows=%d: encoded %d times over 3 serves, want 2 (streamed, then cached)", c.binaryRows, c.rows, got)
+		}
+	}
+}
+
+// TestWriteEncodedConcurrentServesOfOneLargeAnswer: eight connections serve
+// one 1 MiB answer at once, three times each (first serves streamed, a second
+// serve encoded and cached, later ones copied), and every serve is
+// byte-for-byte EncodeToBinary's; the answer ends cached once at its exact
+// size.
+func TestWriteEncodedConcurrentServesOfOneLargeAnswer(t *testing.T) {
+	ctx, logger := context.Background(), zap.NewNop()
+	dc, conn := encodeConn(t)
+	for _, binaryRows := range []bool{false, true} {
+		a := makeLargeResultSetBundle(binaryRows, 10000, strings.Repeat("c", 100))
+		want, err := EncodeToBinary(ctx, logger, &mysql.PacketBundle{Header: a.Header, Message: uncached(a.Message)}, conn, dc)
+		if err != nil {
+			t.Fatalf("EncodeToBinary(binary=%v): %v", binaryRows, err)
+		}
+		errs := make(chan error, 8*3)
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for serve := 0; serve < 3; serve++ {
+					var buf bytes.Buffer
+					n, err := WriteEncoded(ctx, logger, &buf, &a, conn, dc)
+					if err == nil && (n != int64(len(want)) || !bytes.Equal(buf.Bytes(), want)) {
+						err = fmt.Errorf("served %d bytes, want %d (equal=%v)", n, len(want), bytes.Equal(buf.Bytes(), want))
+					}
+					if err != nil {
+						errs <- err
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("binary=%v: %v", binaryRows, err)
+		}
+		cached := wireCacheOf(a.Message).Load(dc.MetadataFraming())
+		if len(cached) != len(want)-4 {
+			t.Fatalf("binary=%v: cached %d bytes after 24 serves, want %d", binaryRows, len(cached), len(want)-4)
+		}
 	}
 }
 
@@ -297,101 +393,108 @@ func TestWriteEncodedStreamingResultSetConstantMemory(t *testing.T) {
 			bundle := makeLargeResultSetBundle(binaryRows, numRows, cell)
 			bw := bufio.NewWriterSize(io.Discard, 64<<10)
 
-			// Warm up once, then measure TotalAlloc of one full 40 MiB stream.
-			if _, err := WriteEncoded(ctx, logger, bw, &bundle, conn, dc); err != nil {
+			// Warm up once on another result set of the same shape (its first
+			// serve streams and caches nothing), then measure TotalAlloc of
+			// each of bundle's serves.
+			warm := makeLargeResultSetBundle(binaryRows, numRows, cell)
+			if _, err := WriteEncoded(ctx, logger, bw, &warm, conn, dc); err != nil {
 				t.Fatalf("warmup WriteEncoded: %v", err)
 			}
 			if err := bw.Flush(); err != nil {
 				t.Fatalf("warmup flush: %v", err)
 			}
-
-			runtime.GC()
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			written, err := WriteEncoded(ctx, logger, bw, &bundle, conn, dc)
-			if err == nil {
-				err = bw.Flush()
+			serve := func() (written int64, allocBytes uint64) {
+				t.Helper()
+				runtime.GC()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				written, err := WriteEncoded(ctx, logger, bw, &bundle, conn, dc)
+				if err == nil {
+					err = bw.Flush()
+				}
+				runtime.ReadMemStats(&after)
+				if err != nil {
+					t.Fatalf("WriteEncoded: %v", err)
+				}
+				if written < 40<<20 {
+					t.Fatalf("expected >= 40 MiB streamed, wrote %d bytes", written)
+				}
+				return written, after.TotalAlloc - before.TotalAlloc
 			}
-			runtime.ReadMemStats(&after)
-			if err != nil {
-				t.Fatalf("WriteEncoded: %v", err)
-			}
-			if written < 40<<20 {
-				t.Fatalf("expected >= 40 MiB streamed, wrote %d bytes", written)
-			}
-			allocBytes := after.TotalAlloc - before.TotalAlloc
-			// Whole-resultset buffering allocates >= 80-160 MiB; streaming must
-			// stay under 4 MiB even under -race instrumentation.
+			// First serve: streamed. Whole-resultset buffering allocates >=
+			// 80-160 MiB; streaming must stay under 4 MiB even under -race
+			// instrumentation.
+			written, allocBytes := serve()
 			if allocBytes > 4<<20 {
 				t.Fatalf("streaming %d bytes allocated %d bytes (want <= 4 MiB)", written, allocBytes)
+			}
+			// Second serve: the answer fits the cache's budget, so it is
+			// encoded once into one buffer of its exact size and cached.
+			if _, alloc2 := serve(); alloc2 > uint64(written)+4<<20 {
+				t.Fatalf("caching serve of %d bytes allocated %d bytes (want <= its size + 4 MiB)", written, alloc2)
+			}
+			// Third serve: copied from the cache.
+			if _, alloc3 := serve(); alloc3 > 4<<20 {
+				t.Fatalf("cached serve of %d bytes allocated %d bytes (want <= 4 MiB)", written, alloc3)
 			}
 			t.Logf("streamed %d MiB (%s) with TotalAlloc=%d KiB", written>>20, name, allocBytes>>10)
 		})
 	}
 }
 
-// TestDecodeContextPreparedStatementCapAndReset verifies the bounded LRU cap,
-// slim metadata storage, hot-statement pinning, COM_STMT_CLOSE cleanup,
-// COM_RESET_CONNECTION / COM_CHANGE_USER reset, and unknown-stmtID
-// LongDataParams bounding.
-func TestDecodeContextPreparedStatementCapAndReset(t *testing.T) {
-	const capLimit = 8
-	dc := &DecodeContext{MaxPreparedStatements: capLimit}
+// TestDecodeContextPreparedStatementsKeptUntilClosedOrReset: every prepared
+// statement the client has not closed stays tracked, however many are open
+// (20,000, past MySQL's default max_prepared_stmt_count of 16,382), with slim
+// metadata only; COM_STMT_CLOSE forgets one statement from all four maps, a
+// successful COM_RESET_CONNECTION or COM_CHANGE_USER forgets all, and a failed
+// one forgets none.
+func TestDecodeContextPreparedStatementsKeptUntilClosedOrReset(t *testing.T) {
+	const open = 20000
+	dc := &DecodeContext{}
 
-	// Fill up to exact capLimit (just below eviction boundary).
-	for id := uint32(1); id <= capLimit; id++ {
+	for id := uint32(1); id <= open; id++ {
 		full := &mysql.StmtPrepareOkPacket{
 			StatementID: id,
 			NumParams:   2,
 			NumColumns:  3,
 			ParamDefs: []*mysql.ColumnDefinition41{{
-				Catalog: "def", Name: strings.Repeat("p", 4096),
+				Catalog: "def", Name: strings.Repeat("p", 64),
 			}},
 			ColumnDefs: []*mysql.ColumnDefinition41{{
-				Catalog: "def", Name: strings.Repeat("c", 4096),
+				Catalog: "def", Name: strings.Repeat("c", 64),
 			}},
 			EOFAfterParamDefs:  []byte{5, 0, 0, 1, 0xfe, 0, 0, 2, 0},
 			EOFAfterColumnDefs: []byte{5, 0, 0, 2, 0xfe, 0, 0, 2, 0},
 		}
-		dc.RememberPreparedStatement(id, full, "SELECT ?")
+		dc.RememberPreparedStatement(id, full, fmt.Sprintf("SELECT ? FROM t%d", id))
 		dc.rememberParamTypes(id, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLong)}, {Type: uint16(mysql.FieldTypeVarString)}})
 		dc.RememberLongDataParam(id, 0)
 	}
-	if len(dc.PreparedStatements) != capLimit || len(dc.StmtIDToQuery) != capLimit {
-		t.Fatalf("at cap: prepared=%d queries=%d, want %d", len(dc.PreparedStatements), len(dc.StmtIDToQuery), capLimit)
+	if len(dc.PreparedStatements) != open || len(dc.StmtIDToQuery) != open || len(dc.StmtParamTypes) != open || len(dc.LongDataParams) != open {
+		t.Fatalf("%d open statements: prepared=%d queries=%d types=%d long=%d, want all %d",
+			open, len(dc.PreparedStatements), len(dc.StmtIDToQuery), len(dc.StmtParamTypes), len(dc.LongDataParams), open)
 	}
-	// Slim copy must NOT pin ParamDefs/ColumnDefs/EOF slices.
-	if ps := dc.PreparedStatements[1]; ps == nil || ps.ParamDefs != nil || ps.ColumnDefs != nil || ps.EOFAfterParamDefs != nil || ps.EOFAfterColumnDefs != nil || ps.NumParams != 2 || ps.NumColumns != 3 {
-		t.Fatalf("stored prepared statement metadata not slimmed: %#v", ps)
-	}
-
-	// Touch stmtID=1 (hot startup statement), then insert 1 above cap:
-	// stmtID=2 (coldest) must be evicted while hot stmtID=1 and new stmtID=9 survive.
-	dc.TouchPreparedStatement(1)
-	dc.RememberPreparedStatement(capLimit+1, &mysql.StmtPrepareOkPacket{StatementID: capLimit + 1, NumParams: 1}, "SELECT 9")
-	if len(dc.PreparedStatements) != capLimit {
-		t.Fatalf("above cap: prepared=%d, want %d", len(dc.PreparedStatements), capLimit)
-	}
-	if _, ok := dc.PreparedStatements[1]; !ok {
-		t.Fatal("hot touched statement 1 was evicted")
-	}
-	if _, ok := dc.PreparedStatements[2]; ok {
-		t.Fatal("cold LRU statement 2 was not evicted")
-	}
-	if _, ok := dc.StmtIDToQuery[2]; ok {
-		t.Fatal("cold LRU statement 2 query leaked in StmtIDToQuery")
-	}
-	if _, ok := dc.StmtParamTypes[2]; ok {
-		t.Fatal("cold LRU statement 2 leaked in StmtParamTypes")
-	}
-	if _, ok := dc.LongDataParams[2]; ok {
-		t.Fatal("cold LRU statement 2 leaked in LongDataParams")
-	}
-	if _, ok := dc.PreparedStatements[capLimit+1]; !ok {
-		t.Fatal("newly admitted statement above cap must never be refused")
+	for _, id := range []uint32{1, open / 2, open} {
+		ps := dc.PreparedStatements[id]
+		if ps == nil || ps.StatementID != id || ps.NumParams != 2 || ps.NumColumns != 3 {
+			t.Fatalf("statement %d not kept: %#v", id, ps)
+		}
+		// Slim copy must NOT pin ParamDefs/ColumnDefs/EOF slices.
+		if ps.ParamDefs != nil || ps.ColumnDefs != nil || ps.EOFAfterParamDefs != nil || ps.EOFAfterColumnDefs != nil {
+			t.Fatalf("stored prepared statement %d metadata not slimmed: %#v", id, ps)
+		}
+		if q := dc.StmtIDToQuery[id]; q != fmt.Sprintf("SELECT ? FROM t%d", id) {
+			t.Fatalf("statement %d query = %q", id, q)
+		}
 	}
 
-	// ForgetPreparedStatement removes from all 4 maps.
+	// Re-preparing under a known id refreshes its metadata in place.
+	dc.RememberPreparedStatement(1, &mysql.StmtPrepareOkPacket{StatementID: 1, NumParams: 1}, "SELECT 1")
+	if ps := dc.PreparedStatements[1]; ps.NumParams != 1 || ps.NumColumns != 0 || dc.StmtIDToQuery[1] != "SELECT 1" {
+		t.Fatalf("re-prepared statement 1 = %#v, query %q", ps, dc.StmtIDToQuery[1])
+	}
+
+	// ForgetPreparedStatement removes from all 4 maps, and only that statement.
 	dc.ForgetPreparedStatement(1)
 	if _, ok := dc.PreparedStatements[1]; ok {
 		t.Fatal("ForgetPreparedStatement left entry in PreparedStatements")
@@ -399,14 +502,23 @@ func TestDecodeContextPreparedStatementCapAndReset(t *testing.T) {
 	if _, ok := dc.StmtIDToQuery[1]; ok {
 		t.Fatal("ForgetPreparedStatement left entry in StmtIDToQuery")
 	}
+	if _, ok := dc.StmtParamTypes[1]; ok {
+		t.Fatal("ForgetPreparedStatement left entry in StmtParamTypes")
+	}
+	if _, ok := dc.LongDataParams[1]; ok {
+		t.Fatal("ForgetPreparedStatement left entry in LongDataParams")
+	}
+	if len(dc.PreparedStatements) != open-1 {
+		t.Fatalf("after one close: prepared=%d, want %d", len(dc.PreparedStatements), open-1)
+	}
 
 	// ERR response to COM_RESET_CONNECTION must NOT clear statements.
 	dc.ResetPreparedStatementsOnSessionReset(
 		&mysql.PacketBundle{Message: &mysql.ResetConnectionPacket{Command: mysql.COM_RESET_CONNECTION}},
 		&mysql.PacketBundle{Message: &mysql.ERRPacket{Header: mysql.ERR}},
 	)
-	if len(dc.PreparedStatements) == 0 {
-		t.Fatal("failed COM_RESET_CONNECTION (ERR) cleared prepared statements")
+	if len(dc.PreparedStatements) != open-1 {
+		t.Fatalf("failed COM_RESET_CONNECTION (ERR) changed prepared statements: %d", len(dc.PreparedStatements))
 	}
 
 	// Successful COM_RESET_CONNECTION clears all 4 maps.
@@ -419,21 +531,16 @@ func TestDecodeContextPreparedStatementCapAndReset(t *testing.T) {
 			len(dc.PreparedStatements), len(dc.StmtIDToQuery), len(dc.StmtParamTypes), len(dc.LongDataParams))
 	}
 
-	// Unknown stmtID COM_STMT_SEND_LONG_DATA spam stays strictly bounded by capLimit.
-	for id := uint32(1000); id < 1100; id++ {
-		dc.RememberLongDataParam(id, 0)
-	}
-	if len(dc.LongDataParams) > capLimit {
-		t.Fatalf("LongDataParams grew to %d (cap %d)", len(dc.LongDataParams), capLimit)
-	}
-
 	// Successful COM_CHANGE_USER clears all maps as well.
+	dc.RememberPreparedStatement(7, &mysql.StmtPrepareOkPacket{StatementID: 7, NumParams: 1}, "SELECT ?")
+	dc.RememberLongDataParam(7, 0)
+	dc.RememberLongDataParam(1000, 3)
 	dc.ResetPreparedStatementsOnSessionReset(
 		&mysql.PacketBundle{Message: &mysql.ChangeUserPacket{Command: mysql.COM_CHANGE_USER}},
 		&mysql.PacketBundle{Message: &mysql.OKPacket{Header: mysql.OK}},
 	)
-	if len(dc.LongDataParams) != 0 {
-		t.Fatalf("COM_CHANGE_USER leaked LongDataParams: %d", len(dc.LongDataParams))
+	if len(dc.PreparedStatements) != 0 || len(dc.StmtIDToQuery) != 0 || len(dc.LongDataParams) != 0 {
+		t.Fatalf("COM_CHANGE_USER leaked maps: prep=%d q=%d long=%d", len(dc.PreparedStatements), len(dc.StmtIDToQuery), len(dc.LongDataParams))
 	}
 }
 
@@ -541,8 +648,9 @@ func TestWriteEncodedClientStopsReadingMidStream(t *testing.T) {
 			t.Parallel()
 			dc, conn := encodeConn(t)
 
-			// > 1 MiB result set -> takes the streaming Write*ResultSet path.
-			pkt := makeLargeResultSetBundle(binaryMode, 256, strings.Repeat("Z", 4096))
+			// A 5 MiB result set, served for the first time -> takes the
+			// streaming Write*ResultSet path.
+			pkt := makeLargeResultSetBundle(binaryMode, 1280, strings.Repeat("Z", 4096))
 
 			failW := &failingAfterNWriter{remaining: 8192, err: io.ErrClosedPipe}
 			n, err := WriteEncoded(ctx, logger, failW, &pkt, conn, dc)
@@ -558,6 +666,9 @@ func TestWriteEncodedClientStopsReadingMidStream(t *testing.T) {
 			if failW.writesAfterErr != 0 {
 				t.Fatalf("WriteEncoded kept calling Write after first error: writesAfterErr=%d", failW.writesAfterErr)
 			}
+			if c := wireCacheOf(pkt.Message); c != nil && c.Load(dc.MetadataFraming()) != nil {
+				t.Fatal("a failed streamed write populated WireCache")
+			}
 
 			// Verify a subsequent healthy write succeeds completely and matches EncodeToBinary.
 			var full bytes.Buffer
@@ -565,8 +676,11 @@ func TestWriteEncodedClientStopsReadingMidStream(t *testing.T) {
 			if err != nil {
 				t.Fatalf("second healthy WriteEncoded failed: %v", err)
 			}
-			if fullN != int64(full.Len()) || full.Len() < 1<<20 {
+			if fullN != int64(full.Len()) || full.Len() < 5<<20 {
 				t.Fatalf("unexpected healthy stream size: fullN=%d buf=%d", fullN, full.Len())
+			}
+			if c := wireCacheOf(pkt.Message); c != nil && c.Load(dc.MetadataFraming()) != nil {
+				t.Fatal("the first full serve populated WireCache; it must stream")
 			}
 		})
 	}

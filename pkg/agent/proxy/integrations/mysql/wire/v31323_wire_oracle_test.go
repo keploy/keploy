@@ -238,16 +238,23 @@ func TestWriteEncodedMatchesV31323StandaloneOracle(t *testing.T) {
 						}
 					}
 				}
-				// Large streamed (> 512 KiB) must also match v3.13.23 byte-for-byte.
-				large := makeLargeResultSetBundle(binaryRows, 64, strings.Repeat("Q", 16<<10))
+				// A large (5 MiB) answer must also match v3.13.23 byte-for-byte:
+				// streamed on its first serve (the cache stays empty), cached
+				// from its second.
+				large := makeLargeResultSetBundle(binaryRows, 320, strings.Repeat("Q", 16<<10))
 				wantLarge := refEncodeResultSetBundleV31323(t, &large, dc.MetadataFraming())
-				var buf bytes.Buffer
-				n, err := WriteEncoded(ctx, logger, &buf, &large, conn, dc)
-				if err != nil {
-					t.Fatalf("WriteEncoded large binary=%v: %v", binaryRows, err)
-				}
-				if n != int64(len(wantLarge)) || !bytes.Equal(buf.Bytes(), wantLarge) {
-					t.Fatalf("WriteEncoded large binary=%v mismatch vs v3.13.23 oracle (got %d, want %d)", binaryRows, n, len(wantLarge))
+				for pass := 1; pass <= 2; pass++ {
+					var buf bytes.Buffer
+					n, err := WriteEncoded(ctx, logger, &buf, &large, conn, dc)
+					if err != nil {
+						t.Fatalf("WriteEncoded large pass=%d binary=%v: %v", pass, binaryRows, err)
+					}
+					if n != int64(len(wantLarge)) || !bytes.Equal(buf.Bytes(), wantLarge) {
+						t.Fatalf("WriteEncoded large pass=%d binary=%v mismatch vs v3.13.23 oracle (got %d, want %d)", pass, binaryRows, n, len(wantLarge))
+					}
+					if cached := wireCacheOf(large.Message).Load(dc.MetadataFraming()); (pass == 1) != (cached == nil) {
+						t.Fatalf("WriteEncoded large pass=%d binary=%v: cached=%v, want streamed uncached on the first serve and cached from the second", pass, binaryRows, cached != nil)
+					}
 				}
 			}
 		})

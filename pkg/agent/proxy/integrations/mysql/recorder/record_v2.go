@@ -1869,7 +1869,16 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		reportFault(logger, sess, desyncErr, false)
 		return leaveOutInFlight(sess, stopTs, desyncErr)
 	}
-	recordOrHold := func(reqTs time.Time, cmdLast, respStart uint32, heldBytes int64, emit func()) error {
+	// recordOrHold records the exchange (emit), or holds it while its response
+	// overlaps later commands. leaveOutAlone, when set, leaves the exchange
+	// out instead of holding it when it alone fills the hold
+	// (maxOverlapHoldBytes) on a connection whose capture is not proven
+	// lossless: holding it would trip the hold's byte bound at once and stop
+	// the connection's recording, losing every exchange after it for one
+	// that cannot be held. Left out, it keeps its place in the hold (a
+	// placeholder of no bytes) so the order of the responses is still
+	// checked, and the recording goes on from the next command.
+	recordOrHold := func(reqTs time.Time, cmdLast, respStart uint32, heldBytes int64, emit, leaveOutAlone func()) error {
 		respEnd := sess.DestStream.LastReadConnSeq()
 		if respEnd == 0 {
 			respEnd = respStart
@@ -1882,6 +1891,10 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			sess.ClientStream.HoldFrom(reqTs)
 		}
 		if shouldHoldForOverlap(sess, cmdLast, respEnd) {
+			if emit != nil && leaveOutAlone != nil && heldBytes >= maxOverlapHoldBytes && !isPositivelyLossless() {
+				leaveOutAlone()
+				emit, heldBytes = nil, 0
+			}
 			overlap.holdAnswered(sess, reqTs, respEnd, heldBytes, emit)
 			return enforceOverlapCap(reqTs, nil)
 		}
@@ -2624,7 +2637,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				lastEnd = later(reqTs, resTs)
 				inResp = false
 				if taken == nil {
-					if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil); oerr != nil {
+					if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil, nil); oerr != nil {
 						return oerr
 					}
 				}
@@ -2692,7 +2705,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				leaveOut(sess, reqTs, resTs, notRecorded("the replayer cannot serve a cursor's COM_STMT_FETCH"))
 				inResp = false
 				if taken == nil {
-					if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil); oerr != nil {
+					if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil, nil); oerr != nil {
 						return oerr
 					}
 				}
@@ -2727,7 +2740,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			leaveOut(sess, reqTs, resTs, fmt.Errorf("command %s has no decoder", cmdPkt.Header.Type))
 			inResp = false
 			if taken == nil {
-				if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil); oerr != nil {
+				if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil, nil); oerr != nil {
 					return oerr
 				}
 			}
@@ -2754,7 +2767,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			lastEnd = later(reqTs, resTs)
 			inResp = false
 			if taken == nil {
-				if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil); oerr != nil {
+				if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, 0, nil, nil); oerr != nil {
 					return oerr
 				}
 			}
@@ -2847,7 +2860,10 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			clearPending(sess)
 			continue
 		}
-		if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, heldBytes, func() { record(resTs) }); oerr != nil {
+		leaveOutAlone := func() {
+			leaveOut(sess, reqTs, resTs, notRecorded("the %s exchange (%d bytes) alone fills the hold for responses that overlap later commands, on a connection whose capture is not proven lossless", cmdPkt.Header.Type, heldBytes))
+		}
+		if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, heldBytes, func() { record(resTs) }, leaveOutAlone); oerr != nil {
 			return oerr
 		}
 	}

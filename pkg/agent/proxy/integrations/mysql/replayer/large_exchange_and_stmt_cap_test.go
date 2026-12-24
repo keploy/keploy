@@ -201,10 +201,9 @@ func TestReplayLarge16MiBCommandAndResultSetRoundTrip(t *testing.T) {
 }
 
 // TestSimulateCommandPhasePreparedStatementCapAndReset proves that replay's
-// command phase bounds prepared statements on long-lived connections, frees
-// them on COM_STMT_CLOSE, and clears all maps on COM_RESET_CONNECTION.
+// command phase frees prepared statements on COM_STMT_CLOSE and clears all
+// maps on COM_RESET_CONNECTION.
 func TestSimulateCommandPhasePreparedStatementCapAndReset(t *testing.T) {
-	const capLimit = 4
 	ctx, logger := context.Background(), zap.NewNop()
 
 	resetMock := &models.Mock{Version: "api.keploy.io/v1beta1", Name: "reset-conn", Kind: models.MySQL}
@@ -241,13 +240,12 @@ func TestSimulateCommandPhasePreparedStatementCapAndReset(t *testing.T) {
 	}
 
 	decodeCtx := &wire.DecodeContext{
-		Mode:                  models.MODE_TEST,
-		LastOp:                wire.NewLastOpMap(),
-		PreparedStatements:    make(map[uint32]*mysql.StmtPrepareOkPacket),
-		StmtIDToQuery:         make(map[uint32]string),
-		ServerGreetings:       wire.NewGreetings(),
-		NextStmtID:            1,
-		MaxPreparedStatements: capLimit,
+		Mode:               models.MODE_TEST,
+		LastOp:             wire.NewLastOpMap(),
+		PreparedStatements: make(map[uint32]*mysql.StmtPrepareOkPacket),
+		StmtIDToQuery:      make(map[uint32]string),
+		ServerGreetings:    wire.NewGreetings(),
+		NextStmtID:         1,
 	}
 	decodeCtx.ServerGreetings.Store(serverEnd, &mysql.HandshakeV10Packet{CapabilityFlags: mysql.CLIENT_PROTOCOL_41})
 
@@ -268,8 +266,7 @@ func TestSimulateCommandPhasePreparedStatementCapAndReset(t *testing.T) {
 		}
 	}
 
-	// Prepare 10 distinct statements without closing (synthetic PREPARE_OK path):
-	// cap must hold maps strictly <= capLimit.
+	// Prepare 10 distinct statements without closing (synthetic PREPARE_OK path).
 	for i := 0; i < 10; i++ {
 		q := "SELECT " + strings.Repeat("1", i+1)
 		sendPkt(append([]byte{mysql.COM_STMT_PREPARE}, q...))
@@ -316,114 +313,124 @@ func TestSimulateCommandPhasePreparedStatementCapAndReset(t *testing.T) {
 	}
 }
 
-// TestSimulateCommandPhaseEvictedPreparedStatementReExecuted proves that when
-// unclosed prepared statements exceed MaxPreparedStatements:
-//  1. an actively-used statement refreshed by COM_STMT_EXECUTE stays live;
-//  2. an idle statement evicted by the cap returns a clean error on re-execute
-//     without panicking or corrupting decodeCtx state.
-func TestSimulateCommandPhaseEvictedPreparedStatementReExecuted(t *testing.T) {
+// TestSimulateCommandPhaseTwentyThousandOpenStatementsStayExecutable: a
+// connection that prepares 20,000 statements and closes none (Connector/J with
+// useServerPrepStmts=true, cachePrepStmts=true, prepStmtCacheSize=20000
+// against a server with a raised max_prepared_stmt_count, or TiDB) can still
+// execute the first and the last one, and the connection stays open. A
+// statement the client has not closed is never forgotten: its EXECUTE could
+// not be decoded and the connection would end.
+func TestSimulateCommandPhaseTwentyThousandOpenStatementsStayExecutable(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	logger := zap.NewNop()
 
-	const capLimit = 4
-	okExec := &models.Mock{
-		Version: models.GetVersion(),
-		Kind:    models.MySQL,
-		Name:    "exec-ok",
-		Spec: models.MockSpec{
-			Metadata: map[string]string{"type": "mocks", "requestOperation": "COM_STMT_EXECUTE", mysql.MetaQuery: "SELECT 2"},
-			MySQLRequests: []mysql.Request{{
-				PacketBundle: mysql.PacketBundle{
-					Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_EXECUTE"},
-					Message: &mysql.StmtExecutePacket{
-						Status:      mysql.COM_STMT_EXECUTE,
-						StatementID: 2,
+	const open = 20000
+	query := func(i int) string { return "SELECT col_" + letterName(i) + " FROM t" }
+	execMock := func(i int, stmtID uint32, affected uint64) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    fmt.Sprintf("exec-%d", i),
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", "requestOperation": "COM_STMT_EXECUTE", mysql.MetaQuery: query(i)},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_EXECUTE"},
+						Message: &mysql.StmtExecutePacket{Status: mysql.COM_STMT_EXECUTE, StatementID: stmtID},
+						Meta:    map[string]string{mysql.MetaQuery: query(i)},
 					},
-				},
-			}},
-			MySQLResponses: []mysql.Response{{
-				PacketBundle: mysql.PacketBundle{
-					Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "OK"},
-					Message: &mysql.OKPacket{Header: 0x00, StatusFlags: 0x0002},
-				},
-			}},
-		},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "OK"},
+						Message: &mysql.OKPacket{Header: 0x00, AffectedRows: affected, StatusFlags: 0x0002},
+					},
+				}},
+			},
+		}
 	}
 
 	mockDB := &fakeMockDb{
-		perTest: []*models.Mock{okExec},
-		session: []*models.Mock{nativeHandshake(), versionMock()},
+		session: []*models.Mock{nativeHandshake(), versionMock(), execMock(1, 1, 11), execMock(open, open, 22)},
 	}
 	clientEnd, proxyEnd := net.Pipe()
 	defer func() { _ = clientEnd.Close(); _ = proxyEnd.Close() }()
 
 	decodeCtx := &wire.DecodeContext{
-		Mode:                  models.MODE_TEST,
-		LastOp:                wire.NewLastOpMap(),
-		PreparedStatements:    make(map[uint32]*mysql.StmtPrepareOkPacket),
-		StmtIDToQuery:         make(map[uint32]string),
-		ServerGreetings:       wire.NewGreetings(),
-		NextStmtID:            1,
-		MaxPreparedStatements: capLimit,
+		Mode:               models.MODE_TEST,
+		LastOp:             wire.NewLastOpMap(),
+		PreparedStatements: make(map[uint32]*mysql.StmtPrepareOkPacket),
+		StmtIDToQuery:      make(map[uint32]string),
+		ServerGreetings:    wire.NewGreetings(),
+		NextStmtID:         1,
 	}
 	decodeCtx.ServerGreetings.Store(proxyEnd, &mysql.HandshakeV10Packet{CapabilityFlags: mysql.CLIENT_PROTOCOL_41})
 
 	ret := make(chan error, 1)
 	go func() {
 		ret <- simulateCommandPhase(ctx, logger, proxyEnd, testDBAddr, mockDB, decodeCtx, models.OutgoingOptions{})
+		_ = proxyEnd.Close()
 	}()
 
 	sendPkt := func(payload []byte) {
 		t.Helper()
 		if _, _, err := mysqlUtils.WriteFramedPayload(clientEnd, payload, 0); err != nil {
+			select {
+			case rerr := <-ret:
+				t.Fatalf("write command: %v (connection ended: %v)", err, rerr)
+			default:
+			}
 			t.Fatalf("write command: %v", err)
 		}
 	}
 
-	// Prepare statements 1..capLimit.
-	ids := make([]uint32, 0, capLimit+1)
-	for i := 1; i <= capLimit; i++ {
-		sendPkt(append([]byte{mysql.COM_STMT_PREPARE}, fmt.Sprintf("SELECT %d", i)...))
+	ids := make([]uint32, 0, open)
+	for i := 1; i <= open; i++ {
+		sendPkt(append([]byte{mysql.COM_STMT_PREPARE}, query(i)...))
 		prepOK, err := mysqlUtils.ReadPacketBufferChecked(ctx, logger, clientEnd, nil)
 		if err != nil {
 			t.Fatalf("read PREPARE_OK %d: %v", i, err)
 		}
+		if prepOK[4] != mysql.OK {
+			t.Fatalf("PREPARE %d got 0x%02x, want OK", i, prepOK[4])
+		}
 		ids = append(ids, binary.LittleEndian.Uint32(prepOK[5:9]))
 	}
-	// Touch statement 2 by executing it (zero-param execute packet: cmd + 4B stmtID + 1B flags + 4B iterCount).
+
+	// Zero-param execute: cmd + 4B stmtID + 1B flags + 4B iteration count.
 	execPayload := func(id uint32) []byte {
 		p := make([]byte, 10)
 		p[0] = mysql.COM_STMT_EXECUTE
 		binary.LittleEndian.PutUint32(p[1:5], id)
-		p[5] = 0
 		binary.LittleEndian.PutUint32(p[6:10], 1)
 		return p
 	}
-	sendPkt(execPayload(ids[1]))
-	execResp, err := mysqlUtils.ReadPacketBufferChecked(ctx, logger, clientEnd, nil)
-	if err != nil {
-		t.Fatalf("read EXECUTE response for active stmt %d: %v", ids[1], err)
+	for _, c := range []struct {
+		id       uint32
+		affected byte
+	}{{ids[0], 11}, {ids[open-1], 22}, {ids[0], 11}} {
+		sendPkt(execPayload(c.id))
+		resp, err := mysqlUtils.ReadPacketBufferChecked(ctx, logger, clientEnd, nil)
+		if err != nil {
+			select {
+			case rerr := <-ret:
+				t.Fatalf("EXECUTE of open statement %d: connection ended: %v (read: %v)", c.id, rerr, err)
+			case <-time.After(time.Second):
+			}
+			t.Fatalf("read EXECUTE response for open statement %d: %v", c.id, err)
+		}
+		if resp[4] != mysql.OK || resp[5] != c.affected {
+			t.Fatalf("EXECUTE of open statement %d got % x, want OK with %d affected rows", c.id, resp[4:], c.affected)
+		}
 	}
-	if execResp[4] != mysql.OK {
-		t.Fatalf("active stmt execute got 0x%02x, want OK", execResp[4])
+	_ = clientEnd.Close()
+	if err := <-ret; err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("simulateCommandPhase returned: %v", err)
 	}
-
-	// Prepare one more statement (capLimit+1): evicts LRU statement ids[0] while keeping ids[1].
-	sendPkt(append([]byte{mysql.COM_STMT_PREPARE}, fmt.Sprintf("SELECT %d", capLimit+1)...))
-	if _, err := mysqlUtils.ReadPacketBufferChecked(ctx, logger, clientEnd, nil); err != nil {
-		t.Fatalf("read PREPARE_OK %d: %v", capLimit+1, err)
-	}
-
-	// Re-executing the evicted statement ids[0] returns a clean decode error without panicking.
-	sendPkt(execPayload(ids[0]))
-	err = <-ret
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("prepared statement with ID %d not found", ids[0])) {
-		t.Fatalf("re-executing evicted statement %d: got err=%v, want not-found error", ids[0], err)
-	}
-	if _, ok := decodeCtx.PreparedStatements[ids[1]]; !ok {
-		t.Fatalf("actively-used statement %d should still be tracked after LRU eviction", ids[1])
+	if len(decodeCtx.PreparedStatements) != open || len(decodeCtx.StmtIDToQuery) != open {
+		t.Fatalf("after %d open PREPAREs the connection tracks prepared=%d queries=%d", open, len(decodeCtx.PreparedStatements), len(decodeCtx.StmtIDToQuery))
 	}
 }
 
@@ -605,4 +612,15 @@ func TestMatchCommandPrepareOKUsesDecodeCtxNextResponseSeq(t *testing.T) {
 	if len(okPkt.EOFAfterParamDefs) < 4 || okPkt.EOFAfterParamDefs[3] != 4 {
 		t.Fatalf("EOFAfterParamDefs seq = % x, want seq byte 4", okPkt.EOFAfterParamDefs)
 	}
+}
+
+// letterName spells i in base-26 letters (0 -> "a", 26 -> "ba"), so the
+// queries of different statements differ in more than a literal number, which
+// the matcher's statement identity reads as the same statement.
+func letterName(i int) string {
+	b := []byte{byte('a' + i%26)}
+	for i /= 26; i > 0; i /= 26 {
+		b = append([]byte{byte('a' + i%26)}, b...)
+	}
+	return string(b)
 }

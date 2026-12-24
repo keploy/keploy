@@ -19,10 +19,15 @@ import (
 )
 
 // wireCacheMaxStreamEntry is the largest estimated result set payload that
-// WriteEncoded materializes into the shared EncodedPayload cache. Larger
-// result sets stream row-by-row directly into the caller's writer (O(1) extra
-// heap) instead of allocating a whole-resultset buffer or evicting hot small
-// entries from WireCache.
+// WriteEncoded materializes into the shared EncodedPayload cache on its first
+// serve. A larger result set streams row by row directly into the caller's
+// writer (O(1) extra heap) on its first serve. From its second serve, when its
+// payload fits the cache's budget (mysql.WireCacheBudget), it is encoded once
+// into a buffer of exactly the size its first serve wrote and cached, and every
+// later serve copies the cached bytes, as main does: re-encoding every cell of
+// a lookup answer served again and again from a reusable mock took over twice
+// as long as the copy. A large answer served once, as most are, never takes a
+// whole-answer buffer.
 const wireCacheMaxStreamEntry = 512 << 10
 
 // maxEncodedAnswer is the largest encoded answer (1 GiB) whose framed copy
@@ -86,10 +91,23 @@ func WriteEncoded(ctx context.Context, logger *zap.Logger, w io.Writer, packet *
 			return n, err
 		}
 		if exceedsTextStreamThreshold(pkt, wireCacheMaxStreamEntry) {
+			cache := pkt.WireCache()
+			if prev, ok := cache.ServedBefore(); ok && cacheable(prev) {
+				data, err := query.EncodeTextResultSetSized(ctx, logger, pkt, framing, int(prev-4))
+				if err != nil {
+					return 0, fmt.Errorf("error encoding TextResultSet: %v", err)
+				}
+				data = cache.Store(framing, data)
+				resultSetEncodes.Add(1)
+				n, err := writeHeaderAndPayload(w, query.ColumnCountPayloadLen(pkt.ColumnCount, framing), firstSeq, data)
+				logEncodedPacket(logger, packet.Header.Type, n, err)
+				return n, err
+			}
 			n, err := query.WriteTextResultSet(ctx, logger, w, pkt, firstSeq, framing)
 			if err != nil {
 				return n, fmt.Errorf("error encoding TextResultSet: %v", err)
 			}
+			cache.NoteServed(n)
 			resultSetEncodes.Add(1)
 			logEncodedPacket(logger, packet.Header.Type, n, nil)
 			return n, nil
@@ -121,10 +139,23 @@ func WriteEncoded(ctx context.Context, logger *zap.Logger, w io.Writer, packet *
 			return n, err
 		}
 		if exceedsBinaryStreamThreshold(pkt, wireCacheMaxStreamEntry) {
+			cache := pkt.WireCache()
+			if prev, ok := cache.ServedBefore(); ok && cacheable(prev) {
+				data, err := query.EncodeBinaryResultSetSized(ctx, logger, pkt, framing, int(prev-4))
+				if err != nil {
+					return 0, fmt.Errorf("error encoding BinaryProtocolResultSet: %v", err)
+				}
+				data = cache.Store(framing, data)
+				resultSetEncodes.Add(1)
+				n, err := writeHeaderAndPayload(w, query.ColumnCountPayloadLen(pkt.ColumnCount, framing), firstSeq, data)
+				logEncodedPacket(logger, packet.Header.Type, n, err)
+				return n, err
+			}
 			n, err := query.WriteBinaryResultSet(ctx, logger, w, pkt, firstSeq, framing)
 			if err != nil {
 				return n, fmt.Errorf("error encoding BinaryProtocolResultSet: %v", err)
 			}
+			cache.NoteServed(n)
 			resultSetEncodes.Add(1)
 			logEncodedPacket(logger, packet.Header.Type, n, nil)
 			return n, nil
@@ -198,6 +229,12 @@ func logEncodedPacket(logger *zap.Logger, pktType string, written int64, err err
 	if ce := logger.Check(zap.DebugLevel, "Encoded Packet"); ce != nil {
 		ce.Write(zap.String("packet", pktType), zap.Int64("bytes", written))
 	}
+}
+
+// cacheable reports whether an answer whose serve wrote n bytes (its first
+// packet's 4-byte header included) fits the encode cache's budget.
+func cacheable(n int64) bool {
+	return n > 4 && n-4+mysql.WireEntryCost <= mysql.WireCacheBudget
 }
 
 func exceedsTextStreamThreshold(rs *mysql.TextResultSet, limit int64) bool {
