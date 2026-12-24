@@ -40,6 +40,13 @@ func isJSONContainerString(s string) bool {
 // objects or arrays that are structurally equal independent of object key
 // order (preserving array element order, value types, and exact numeric value).
 func sameJSONStringValue(recStr, liveStr string) bool {
+	return sameJSONStringValueWith(recStr, liveStr, nil)
+}
+
+// sameJSONStringValueWith compares two JSON object/array strings structurally,
+// optionally invoking leafExcuse("json:"+key, recVal, liveVal) on differing
+// scalar leaves (both strings or both numbers).
+func sameJSONStringValueWith(recStr, liveStr string, leafExcuse func(fieldPath, recVal, liveVal string) bool) bool {
 	if len(recStr) > maxJSONParamBytes || len(liveStr) > maxJSONParamBytes {
 		return false
 	}
@@ -54,7 +61,7 @@ func sameJSONStringValue(recStr, liveStr string) bool {
 	if !ok {
 		return false
 	}
-	return sameJSONValue(rv, lv, 0)
+	return sameJSONValue(rv, lv, "", 0, leafExcuse)
 }
 
 func decodeStrictJSONContainer(s string) (any, bool) {
@@ -77,7 +84,7 @@ func decodeStrictJSONContainer(s string) (any, bool) {
 	}
 }
 
-func sameJSONValue(a, b any, depth int) bool {
+func sameJSONValue(a, b any, key string, depth int, leafExcuse func(fieldPath, recVal, liveVal string) bool) bool {
 	if depth > maxJSONParamDepth {
 		return false
 	}
@@ -89,7 +96,7 @@ func sameJSONValue(a, b any, depth int) bool {
 		}
 		for k, valA := range av {
 			valB, exists := bv[k]
-			if !exists || !sameJSONValue(valA, valB, depth+1) {
+			if !exists || !sameJSONValue(valA, valB, k, depth+1, leafExcuse) {
 				return false
 			}
 		}
@@ -100,7 +107,7 @@ func sameJSONValue(a, b any, depth int) bool {
 			return false
 		}
 		for i := range av {
-			if !sameJSONValue(av[i], bv[i], depth+1) {
+			if !sameJSONValue(av[i], bv[i], key, depth+1, leafExcuse) {
 				return false
 			}
 		}
@@ -110,10 +117,25 @@ func sameJSONValue(a, b any, depth int) bool {
 		if !ok {
 			return false
 		}
-		return sameJSONNumber(string(av), string(bv))
+		if sameJSONNumber(string(av), string(bv)) {
+			return true
+		}
+		if leafExcuse != nil {
+			return leafExcuse("json:"+key, string(av), string(bv))
+		}
+		return false
 	case string:
 		bv, ok := b.(string)
-		return ok && av == bv
+		if !ok {
+			return false
+		}
+		if av == bv {
+			return true
+		}
+		if leafExcuse != nil {
+			return leafExcuse("json:"+key, av, bv)
+		}
+		return false
 	case bool:
 		bv, ok := b.(bool)
 		return ok && av == bv
@@ -303,7 +325,7 @@ func (g *strictGate) allowsExcusedDrift(mock *models.Mock, verdicts *map[*models
 			}
 			continue
 		}
-		if allowJSON && sameJSONStringValue(rs, ls) {
+		if allowJSON && sameJSONStringValueWith(rs, ls, extraExcuse) {
 			continue
 		}
 		if extraExcuse != nil && extraExcuse(path, rs, ls) {
@@ -316,11 +338,13 @@ func (g *strictGate) allowsExcusedDrift(mock *models.Mock, verdicts *map[*models
 
 // pickUniqueExcusedMock scans cands (first those where testsOwn(m) is true,
 // then the rest if none of the open test's own recordings fit) and returns
-// a recording ONLY when EXACTLY ONE distinct candidate fits the predicate.
-// Ambiguous multi-fits (>=2) return nil (fail closed). Respects ctx.Err().
-func pickUniqueExcusedMock(ctx context.Context, cands []*models.Mock, testsOwn func(*models.Mock) bool, fits func(*models.Mock) bool) *models.Mock {
+// (match, count) where count==1 means a unique fit (or all fitting recordings
+// represent the exact same recorded MySQL request, served in recorded order),
+// count==0 means no fit, and count>=2 means ambiguous multi-fit across
+// distinct recorded requests (match is nil, fail closed).
+func pickUniqueExcusedMock(ctx context.Context, cands []*models.Mock, testsOwn func(*models.Mock) bool, fits func(*models.Mock) bool) (*models.Mock, int) {
 	if len(cands) == 0 {
-		return nil
+		return nil, 0
 	}
 	limit := len(cands)
 	if limit > maxUniqueFitCandidates {
@@ -329,7 +353,8 @@ func pickUniqueExcusedMock(ctx context.Context, cands []*models.Mock, testsOwn f
 	checkTier := func(wantOwn bool) (*models.Mock, int) {
 		var match *models.Mock
 		count := 0
-		seen := make(map[*models.Mock]struct{}, limit)
+		seenPtr := make(map[*models.Mock]struct{}, limit)
+		seenName := make(map[string]struct{}, limit)
 		for i := 0; i < limit; i++ {
 			if ctx != nil && ctx.Err() != nil {
 				return nil, 0
@@ -338,35 +363,67 @@ func pickUniqueExcusedMock(ctx context.Context, cands []*models.Mock, testsOwn f
 			if m == nil {
 				continue
 			}
-			if _, dup := seen[m]; dup {
+			if _, dup := seenPtr[m]; dup {
 				continue
 			}
-			seen[m] = struct{}{}
+			seenPtr[m] = struct{}{}
+			if m.Name != "" {
+				if _, dup := seenName[m.Name]; dup {
+					continue
+				}
+				seenName[m.Name] = struct{}{}
+			}
 			if testsOwn != nil && testsOwn(m) != wantOwn {
 				continue
 			}
 			if !fits(m) {
 				continue
 			}
-			count++
-			if count > 1 {
-				return nil, count
+			if match == nil {
+				match = m
+				count = 1
+				continue
 			}
-			match = m
+			if sameRecordedMySQLRequest(match, m) {
+				continue
+			}
+			return nil, count + 1
 		}
 		return match, count
 	}
 	if m, n := checkTier(true); n > 0 {
 		if n == 1 {
-			return m
+			return m, 1
 		}
-		return nil // ambiguous inside open test's own recordings
+		return nil, n // ambiguous inside open test's own recordings
 	}
 	if testsOwn == nil {
-		return nil
+		return nil, 0
 	}
-	if m, n := checkTier(false); n == 1 {
-		return m
+	if m, n := checkTier(false); n > 0 {
+		if n == 1 {
+			return m, 1
+		}
+		return nil, n
 	}
-	return nil
+	return nil, 0
+}
+
+func sameRecordedMySQLRequest(a, b *models.Mock) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || len(a.Spec.MySQLRequests) == 0 || len(b.Spec.MySQLRequests) == 0 {
+		return false
+	}
+	ra, rb := a.Spec.MySQLRequests[0], b.Spec.MySQLRequests[0]
+	if ra.Header == nil || rb.Header == nil || ra.Header.Type != rb.Header.Type {
+		return false
+	}
+	ba, ea := json.Marshal(ra.Message)
+	bb, eb := json.Marshal(rb.Message)
+	if ea != nil || eb != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb) && ra.StoredQuery() == rb.StoredQuery()
 }

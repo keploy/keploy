@@ -497,7 +497,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// test's own recordings answer never asks.
 	var own []*models.Mock
 	held := db
-	db = integrations.OwnRepeatRead(db, call, func() bool {
+	db = integrations.OwnRepeatCall(db, call, mysqlCommandIsWrite(req, decodeCtx), func() bool {
 		own = ownCommands.Of(held, commandType(req.PacketBundle))
 		return len(ownRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 1)) > 0
 	})
@@ -2557,13 +2557,28 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if req.Header.Type == sCOM_QUERY && !queryMatched && queryExactMock != nil {
 		matchedResp, matchedMock, queryMatched = queryExactResp, queryExactMock, true
 	}
-	// Unique-fit S5 JSON key-order excusal for COM_QUERY inline JSON literals
-	// and read query attributes when no exact or noise-covered match succeeded.
+	// Unique-fit excusal for COM_QUERY inline literals & read attributes:
+	// Tier 2 (S5 JSON key-order unique-fit) takes precedence over Tier 3
+	// (S20 dynamicval + JSON key-order unique-fit). Ambiguous (>=2) fits refuse.
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && sameStatementOnly && len(queryLiteralCands) > 0 {
-		if unique := pickUniqueExcusedMock(ctx, queryLiteralCands, testsOwn, func(m *models.Mock) bool {
+		if unique, n := pickUniqueExcusedMock(ctx, queryLiteralCands, testsOwn, func(m *models.Mock) bool {
 			return gate.allowsExcusedDrift(m, &gate.literalVerdicts, literalsLeftOut, true, nil)
-		}); unique != nil {
+		}); n == 1 && unique != nil {
 			matchedResp, matchedMock, queryMatched = &unique.Spec.MySQLResponses[0], unique, true
+		} else if n == 0 {
+			qp, _ := req.Message.(*mysql.QueryPacket)
+			var sqlText string
+			if qp != nil {
+				sqlText = qp.Query
+			}
+			fnames := extractSQLValueFieldNames(sqlText)
+			attrNames := extractLiveAttrNames(req)
+			if uniqueDV, nDV := pickUniqueExcusedMock(ctx, queryLiteralCands, testsOwn, func(m *models.Mock) bool {
+				excuse := newMySQLDynamicValExcuse(mockDb, m, fnames, attrNames)
+				return gate.allowsExcusedDrift(m, &gate.literalVerdicts, literalsLeftOut, true, excuse)
+			}); nDV == 1 && uniqueDV != nil {
+				matchedResp, matchedMock, queryMatched = &uniqueDV.Spec.MySQLResponses[0], uniqueDV, true
+			}
 		}
 	}
 	// Drifted DML reclaim: if a transactional/DML COM_QUERY (e.g. INSERT with a
@@ -2702,8 +2717,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		} else if matchedMock = fallbacks.scorePick(); matchedMock != nil {
 			matchedResp = recordedResponse(matchedMock)
 		} else if sameStatementOnly {
-			// Unique-fit S5 JSON key-order excusal for COM_STMT_EXECUTE
-			// parameters when no exact or noise-covered match succeeded.
+			// Unique-fit excusal for COM_STMT_EXECUTE parameters:
+			// Tier 2 (S5 JSON key-order unique-fit) precedes Tier 3
+			// (S20 dynamicval + JSON key-order unique-fit). Ambiguous fits refuse.
 			var execDriftCands []*models.Mock
 			for i := range fallbacks.list {
 				e := &fallbacks.list[i]
@@ -2711,14 +2727,24 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					execDriftCands = append(execDriftCands, e.mock)
 				}
 			}
-			if unique := pickUniqueExcusedMock(ctx, execDriftCands, testsOwn, func(m *models.Mock) bool {
+			if unique, n := pickUniqueExcusedMock(ctx, execDriftCands, testsOwn, func(m *models.Mock) bool {
 				return gate.allowsExcusedDrift(m, &gate.driftVerdicts, nil, true, nil)
-			}); unique != nil {
+			}); n == 1 && unique != nil {
 				matchedResp, matchedMock = recordedResponse(unique), unique
-			} else if lostExactOwnCount == 1 && lostExactOwnMock != nil {
+			} else if n == 0 && len(execDriftCands) > 0 {
+				fnames := extractSQLValueFieldNames(liveStmtQuery)
+				attrNames := extractLiveAttrNames(req)
+				if uniqueDV, nDV := pickUniqueExcusedMock(ctx, execDriftCands, testsOwn, func(m *models.Mock) bool {
+					excuse := newMySQLDynamicValExcuse(mockDb, m, fnames, attrNames)
+					return gate.allowsExcusedDrift(m, &gate.driftVerdicts, nil, true, excuse)
+				}); nDV == 1 && uniqueDV != nil {
+					matchedResp, matchedMock = recordedResponse(uniqueDV), uniqueDV
+				}
+			}
+			if matchedMock == nil && lostExactOwnCount == 1 && lostExactOwnMock != nil {
 				matchedResp, matchedMock = lostExactOwnResp, lostExactOwnMock
 				noticeLostStatementOnce(logger, mockDb, lostExactOwnMock.Name, liveStmtQuery)
-			} else {
+			} else if matchedMock == nil {
 				// A miss: its report reads the gate's diagnostics as the walk
 				// gave them.
 				fallbacks.diagnose()
