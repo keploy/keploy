@@ -3881,7 +3881,7 @@ func TestCounterpartGate_OnDiskPhaseFirstCachingBatchCtxAndSpeed(t *testing.T) {
 		}
 		// Once eMeta2 is consumed, sole free metadata-SQL execute must stay red (1),
 		// proving its cached key was not wiped to "".
-		consumed := map[string]bool{eMeta2.Name: true}
+		consumed := map[string]models.MockState{eMeta2.Name: {Name: eMeta2.Name}}
 		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-meta", missMeta, consumed, lookup); got != 1 {
 			t.Fatalf("sole free metadata-SQL execute after sibling consumed got %d; want 1", got)
 		}
