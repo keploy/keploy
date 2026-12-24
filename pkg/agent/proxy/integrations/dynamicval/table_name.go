@@ -196,6 +196,14 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 	// true composite '_' names carrying a UUID or calendar segment (e.g.
 	// sess_<uuid>_item_<uuid>, events_<uuid>_2020-01) so Case 2b inspects
 	// every segment individually.
+	if isUnderscoreUUID(recMid) && isUnderscoreUUID(liveMid) {
+		mv, _, mr := MatchFieldValueVerdict("session_id", strings.ReplaceAll(recMid, "_", "-"), strings.ReplaceAll(liveMid, "_", "-"), opts)
+		if mv == VerdictAppMinted || mv == VerdictUnclear {
+			return mv, mr
+		}
+		return VerdictDifferent, mr
+	}
+
 	skipWholeToken := strings.ContainsAny(recMid, ".:/") || strings.ContainsAny(liveMid, ".:/") ||
 		isCompositeMidTable(recMid) || isCompositeMidTable(liveMid)
 	if !skipWholeToken && ((IsUUID(recMid) && IsUUID(liveMid)) || !hasDifferingLowerWordEdge(recMid, liveMid)) {
@@ -359,11 +367,36 @@ func isCompactNanoIDPair(a, b string) bool {
 	return tokensPairwiseIndependent(a, b)
 }
 
+func isUnderscoreUUID(s string) bool {
+	if len(s) != 36 || s[8] != '_' || s[13] != '_' || s[18] != '_' || s[23] != '_' {
+		return false
+	}
+	return IsUUID(strings.ReplaceAll(s, "_", "-"))
+}
+
+func isUniformCaseASCII(s string) bool {
+	hasLower, hasUpper := false, false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			hasLower = true
+		} else if s[i] >= 'A' && s[i] <= 'Z' {
+			hasUpper = true
+		}
+		if hasLower && hasUpper {
+			return false
+		}
+	}
+	return true
+}
+
 func isCompositeMidTable(s string) bool {
 	if strings.ContainsRune(s, '_') {
 		segs := strings.Split(s, "_")
 		for i, seg := range segs {
-			if IsUUID(seg) || isHyphenCalendarSegment(seg) || isNumericCalendarStamp(seg) {
+			if IsUUID(seg) ||
+				(isUniformCaseASCII(seg) && (IsUUIDNoDash(seg) || IsULID(seg) || IsObjectID(seg) || isHexWithAlphaAndDigit(seg))) ||
+				isLetterMarkedCalendarLike(seg) ||
+				isHyphenCalendarSegment(seg) || isNumericCalendarStamp(seg) {
 				return true
 			}
 			// Catch underscore-only static YYYY_MM / YYYY_MM_DD trailing/embedded segments
@@ -749,22 +782,19 @@ func isShortRandomToken(s string) bool {
 }
 
 // hasDifferingLowerWordEdge reports whether a and b both begin or end with
-// different plain word segments delimited by the SAME separator ('_', '-',
-// '.', ':', '/') (e.g. "cart_<nanoid>" vs "room_<nanoid>", "US_<nanoid>" vs
-// "EU_<nanoid>", "<uuid>_orders" vs "<uuid>_users", "<nanoid>.orders" vs
-// "<nanoid>.users"). Trailing segments require len>=2 (unless separated by '.')
-// so random 21-char NanoIDs that happen to end in "_f"/"-u" stay accepted.
+// different static segments delimited by the SAME separator ('_', '-', '.',
+// ':', '/') — matching-case words (e.g. "cart_<nanoid>" vs "room_<nanoid>",
+// "US_<nanoid>" vs "EU_<nanoid>", "a_<nanoid>" vs "b_<nanoid>",
+// "<nanoid>_prod" vs "<nanoid>_staging"), shared-prefix entities ("tenantA" vs
+// "tenantB"), or (for non-standard-length tokens) versions ("v1" vs "v2") and
+// short numbers ("1" vs "2"). For exact standard random token lengths (21, 32,
+// 43, 64) with no '.' where both sides satisfy isNamedRandomOpaqueToken, short
+// (<=3-char) accidental edge chunks before/after non-hex/non-ULID rests are
+// exempted so random NanoID/base64url draws are not falsely refused.
 func hasDifferingLowerWordEdge(a, b string) bool {
-	// Standard-length (21, 32, 43, 64) random NanoID/base64url tokens drawn
-	// from [A-Za-z0-9_-] occasionally start or end with a 2-3 letter chunk
-	// before '_' or '-'. When both sides are the exact same standard opaque
-	// token length, have no '.', and both satisfy isNamedRandomOpaqueToken,
-	// do not mistake an accidental edge slice for a static prefix/suffix.
-	if len(a) == len(b) && (len(a) == 21 || len(a) == 32 || len(a) == 43 || len(a) == 64) &&
+	stdOpaque := len(a) == len(b) && (len(a) == 21 || len(a) == 32 || len(a) == 43 || len(a) == 64) &&
 		!strings.ContainsRune(a, '.') && !strings.ContainsRune(b, '.') &&
-		isNamedRandomOpaqueToken(a) && isNamedRandomOpaqueToken(b) {
-		return false
-	}
+		isNamedRandomOpaqueToken(a) && isNamedRandomOpaqueToken(b)
 	isSep := func(c byte) bool {
 		return c == '_' || c == '-' || c == '.' || c == ':' || c == '/'
 	}
@@ -776,13 +806,13 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		}
 		return "", 0, "", false
 	}
-	lastSeg := func(s string) (string, byte, bool) {
+	lastSeg := func(s string) (string, byte, string, bool) {
 		for i := len(s) - 1; i >= 0; i-- {
 			if isSep(s[i]) {
-				return s[i+1:], s[i], true
+				return s[i+1:], s[i], s[:i], true
 			}
 		}
-		return "", 0, false
+		return "", 0, "", false
 	}
 	isWordEdgePair := func(x, y string) bool {
 		if x == "" || y == "" || x == y {
@@ -800,8 +830,24 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		}
 		return false
 	}
-	isStructuredHexOrUUID := func(s string) bool {
-		if IsUUID(s) || IsUUIDNoDash(s) || isHexDigestLen(s) {
+	isStaticEdgePair := func(x, y string) bool {
+		if isWordEdgePair(x, y) {
+			return true
+		}
+		if x == "" || y == "" || x == y {
+			return false
+		}
+		if isShortVersionPiece(x) && isShortVersionPiece(y) {
+			return true
+		}
+		if isPlainASCIIDigits(x) && isPlainASCIIDigits(y) && len(x) < 5 && len(y) < 5 {
+			return true
+		}
+		return false
+	}
+	isStructuredIDRest := func(s string) bool {
+		if IsUUID(s) || IsUUIDNoDash(s) || IsULID(s) || IsObjectID(s) ||
+			isHexDigestLen(s) || isHexWithAlphaAndDigit(s) {
 			return true
 		}
 		if len(s) < 16 {
@@ -815,20 +861,27 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		return true
 	}
 	if fa, sepA, restA, okA := firstSeg(a); okA {
-		if fb, sepB, restB, okB := firstSeg(b); okB && sepA == sepB && isWordEdgePair(fa, fb) {
-			switch {
-			case sepA == '.':
-				return true
-			case len(fa) >= 2 && len(fb) >= 2:
-				return true
-			case sepA == '_' && isStructuredHexOrUUID(restA) && isStructuredHexOrUUID(restB):
+		if fb, sepB, restB, okB := firstSeg(b); okB && sepA == sepB {
+			if stdOpaque && sepA != '.' {
+				if isWordEdgePair(fa, fb) && ((wordEdgeCaseStyle(fa) == 1 && len(fa) >= 4 && len(fb) >= 4) ||
+					(isStructuredIDRest(restA) && isStructuredIDRest(restB))) {
+					return true
+				}
+			} else if isStaticEdgePair(fa, fb) && (sepA != '-' || (len(fa) >= 2 && len(fb) >= 2)) {
 				return true
 			}
 		}
 	}
-	if la, sepA, okA := lastSeg(a); okA {
-		if lb, sepB, okB := lastSeg(b); okB && sepA == sepB && isWordEdgePair(la, lb) {
-			if sepA == '.' || (len(la) >= 2 && len(lb) >= 2) {
+	if la, sepA, restA, okA := lastSeg(a); okA {
+		if lb, sepB, restB, okB := lastSeg(b); okB && sepA == sepB {
+			if stdOpaque && sepA != '.' {
+				if isWordEdgePair(la, lb) && ((wordEdgeCaseStyle(la) == 1 && len(la) >= 4 && len(lb) >= 4) ||
+					(isStructuredIDRest(restA) && isStructuredIDRest(restB))) {
+					return true
+				}
+			} else if sepA == '.' || (len(la) >= 2 && len(lb) >= 2 && isWordEdgePair(la, lb)) ||
+				(isShortVersionPiece(la) && isShortVersionPiece(lb)) ||
+				(isPlainASCIIDigits(la) && isPlainASCIIDigits(lb) && len(la) < 5 && len(lb) < 5 && la != lb) {
 				return true
 			}
 		}

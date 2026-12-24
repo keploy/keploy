@@ -1053,8 +1053,8 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 			t.Fatalf("JSON list with 1 unequal item left (word vs uuid): want SERVED via dynamicval, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 
-		// Point 54(d): depth limit inside a bipartite JSON array pair check
-		// must return no pair (REFUSED) even when accompanied by an unclear sibling.
+		// Depth limit inside a bipartite JSON array returns Unclear (served with 1 notice).
+		// pair check returns Unclear (served in recorded order with 1 notice).
 		nest := func(leaf string) string {
 			var sb strings.Builder
 			for i := 0; i < 70; i++ {
@@ -1070,10 +1070,11 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 		liveDeep := `[{"k":"same"},{"u":"kM8pQ2w","deep":` + nest("live") + `}]`
 		mDeep := mkTestMySQLQueryMock(t, "json-deep-bipartite", "INSERT INTO jobs (meta) VALUES ('"+recDeep+"')", "ok-deep", recAt, nil, nil)
 		mmDeep := makeExactTestMySQLManager(t, "tc-deep", []*models.Mock{mDeep}, []*models.Mock{mDeep}, []*models.Mock{mDeep}, winStart, winEnd, recAt)
-		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+		deepCore, deepLogs := observer.New(zapcore.InfoLevel)
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(deepCore),
 			liveTestQueryReq("INSERT INTO jobs (meta) VALUES ('"+liveDeep+"')"),
-			mmDeep, &wire.DecodeContext{}); err != nil || ok {
-			t.Fatalf("JSON bipartite pair hitting depth limit with unclear sibling must be REFUSED, got ok=%v err=%v", ok, err)
+			mmDeep, &wire.DecodeContext{}); err != nil || !ok || okInfo(resp) != "ok-deep" || deepLogs.Len() != 1 {
+			t.Fatalf("JSON bipartite pair hitting depth limit: want SERVED with 1 notice, got resp=%q ok=%v err=%v miss=%s logs=%d", okInfo(resp), ok, err, miss, deepLogs.Len())
 		}
 
 		// >=8 hex table suffix with letters+digits (and same-length 8+ all-digit

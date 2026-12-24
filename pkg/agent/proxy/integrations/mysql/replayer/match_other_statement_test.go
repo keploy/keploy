@@ -161,7 +161,7 @@ func TestAnExecuteOfAStatementNoRecordingRanIsAMiss(t *testing.T) {
 		})
 		lostDup := diffMock("exec-lost-8-dup", "c1", []mysql.Request{executeReq(1, "8")}, diffBase.Add(4*time.Millisecond), models.LifetimePerTest, "mocks")
 		runOtherStatementCases(t, []*models.Mock{lost, lostDup}, []*models.Mock{lost, lostDup}, []otherStatementCase{
-			{name: "two lost recordings fit (ambiguous refused)", stmts: stmts(otherQuery), req: executeReq(2, "8"), notExact: "exec-lost-8", nearest: "exec-lost-8"},
+			{name: "two lost recordings fit (served in recorded order)", stmts: stmts(otherQuery), req: executeReq(2, "8"), exact: "exec-lost-8", notExact: "exec-lost-8", nearest: "exec-lost-8"},
 		})
 	})
 	// A parameter that differs is noise: configured, or learned on the

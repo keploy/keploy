@@ -290,11 +290,19 @@ func TestMySQLSendLongDataReplayVerdict(t *testing.T) {
 		}
 	})
 
-	t.Run("plain_word_text_diff_fails_verdict", func(t *testing.T) {
+	t.Run("plain_word_chunk_served_with_notice", func(t *testing.T) {
 		rec := []*models.Mock{mkSLD("txt-active", 0, []byte("active"))}
-		st, _ := runCase(t, "test-txt-diff", rec, [][]byte{[]byte("deleted")}, 0)
+		st, notices := runCase(t, "test-txt-chunk", rec, [][]byte{[]byte("deleted")}, 0)
+		if st != models.TestStatusPassed || notices != 1 {
+			t.Fatalf("cut chunk active vs deleted verdict = (%s, notices=%d), want (PASSED, 1)", st, notices)
+		}
+	})
+
+	t.Run("wrong_parameter_id_fails_verdict", func(t *testing.T) {
+		rec := []*models.Mock{mkSLD("txt-param0", 0, []byte("active"))}
+		st, _ := runCase(t, "test-wrong-param-id", rec, [][]byte{[]byte("active")}, 1)
 		if st != models.TestStatusFailed {
-			t.Fatalf("plain-word active vs deleted verdict = %s, want FAILED", st)
+			t.Fatalf("wrong ParameterID verdict = %s, want FAILED", st)
 		}
 	})
 }

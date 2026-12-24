@@ -1600,14 +1600,14 @@ func TestMySQL_RealMockManager_ListOrderLookAlikesMaskedAndOwnRepeatRerun(t *tes
 			}
 
 			openTwoTest(mmDyn6465, "T2", []*models.Mock{mDyn65}, nil, t2Start, t2End)
-			for _, rev := range []bool{false, true} {
-				badD65, badD65Ctx := mkMySQLExecLive(1, arrSQL, []mysql.Parameter{
-					{Type: uint16(mysql.FieldTypeVarString), Value: "dyn65"},
-					{Type: uint16(mysql.FieldTypeVarString), Value: buildDynObjArr(65, "6ba7b810-9dad-41d1-80b4-", rev, true)},
-				})
-				if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), badD65, mmDyn6465, badD65Ctx); err != nil || ok {
-					t.Fatalf("T2 65-elem dyn obj array (reverse=%v) 1-item changed: want REFUSED, got ok=%v err=%v", rev, ok, err)
-				}
+			// In-order 65-elem dyn obj array with 1 proven different item stays REFUSED;
+			// reversed 65-elem (>64 unordered limit) returns Unclear and is served with 1 notice.
+			badD65InOrder, badD65InOrderCtx := mkMySQLExecLive(1, arrSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "dyn65"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: buildDynObjArr(65, "6ba7b810-9dad-41d1-80b4-", false, true)},
+			})
+			if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), badD65InOrder, mmDyn6465, badD65InOrderCtx); err != nil || ok {
+				t.Fatalf("T2 65-elem dyn obj array (reverse=false) 1-item changed: want REFUSED, got ok=%v err=%v", ok, err)
 			}
 			goodD65, goodD65Ctx := mkMySQLExecLive(1, arrSQL, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: "dyn65"},
@@ -2809,17 +2809,22 @@ func TestMySQL_RealMockManager_Point50EveryContentFieldCompared(t *testing.T) {
 			}}
 		}
 
-		// Plain text content diff ("active" vs "deleted") & ParameterID diff -> REFUSED.
+		// ParameterID diff -> REFUSED (structure). A cut COM_STMT_SEND_LONG_DATA
+		// chunk with differing text is UNCLEAR (never refuses on a cut
+		// piece; full reassembled value is judged at COM_STMT_EXECUTE).
 		mTxt := mkSLD("p50-sld-txt", 0, []byte("active"))
 		mmTxt := makeFilledExactMySQLManager(t, "tc-p50-sld-txt", []*models.Mock{mTxt}, []*models.Mock{mTxt}, winStart, winEnd)
-		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte("deleted")), mmTxt, &wire.DecodeContext{}); err != nil || ok {
-			t.Fatalf("COM_STMT_SEND_LONG_DATA active vs deleted: want REFUSED, got ok=%v err=%v", ok, err)
-		}
 		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(1, []byte("active")), mmTxt, &wire.DecodeContext{}); err != nil || ok {
 			t.Fatalf("COM_STMT_SEND_LONG_DATA paramID 1 vs 0: want REFUSED, got ok=%v err=%v", ok, err)
 		}
 		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte("active")), mmTxt, &wire.DecodeContext{}); err != nil || !ok {
 			t.Fatalf("COM_STMT_SEND_LONG_DATA exact match: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		mTxtChunk := mkSLD("p50-sld-txt-chunk", 0, []byte("active"))
+		mmTxtChunk := makeFilledExactMySQLManager(t, "tc-p50-sld-txt-chunk", []*models.Mock{mTxtChunk}, []*models.Mock{mTxtChunk}, winStart, winEnd)
+		txtCore, txtLogs := observer.New(zapcore.InfoLevel)
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(txtCore), liveSLD(0, []byte("deleted")), mmTxtChunk, &wire.DecodeContext{}); err != nil || !ok || txtLogs.Len() == 0 {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA cut chunk active vs deleted: want SERVED with 1 notice, got ok=%v err=%v miss=%s logs=%d", ok, err, miss, txtLogs.Len())
 		}
 
 		// Binary BLOB diff -> UNCLEAR, SERVED with one notice (not refused, matching S24 and EXECUTE BLOB).
@@ -2833,14 +2838,19 @@ func TestMySQL_RealMockManager_Point50EveryContentFieldCompared(t *testing.T) {
 			t.Fatal("COM_STMT_SEND_LONG_DATA binary diff: expected one unclear notice")
 		}
 
-		// JSON chunk with app-made UUID -> SERVED; changed status -> REFUSED.
+		// JSON chunk with app-made UUID -> SERVED quietly; differing cut-chunk text
+		// ("active" vs "deleted") -> UNCLEAR with 1 notice (full reassembled
+		// parameter is judged strictly at COM_STMT_EXECUTE).
 		mJSON := mkSLD("p50-sld-json", 0, []byte(`{"id":"550e8400-e29b-41d4-a716-446655440001","state":"active"}`))
 		mmJSON := makeFilledExactMySQLManager(t, "tc-p50-sld-json", []*models.Mock{mJSON}, []*models.Mock{mJSON}, winStart, winEnd)
-		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte(`{"id":"6ba7b810-9dad-41d1-80b4-00c04fd43002","state":"deleted"}`)), mmJSON, &wire.DecodeContext{}); err != nil || ok {
-			t.Fatalf("COM_STMT_SEND_LONG_DATA JSON active vs deleted: want REFUSED, got ok=%v err=%v", ok, err)
-		}
 		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte(`{"id":"6ba7b810-9dad-41d1-80b4-00c04fd43002","state":"active"}`)), mmJSON, &wire.DecodeContext{}); err != nil || !ok {
 			t.Fatalf("COM_STMT_SEND_LONG_DATA JSON new UUID: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		mJSONDiff := mkSLD("p50-sld-json-diff", 0, []byte(`{"id":"550e8400-e29b-41d4-a716-446655440001","state":"active"}`))
+		mmJSONDiff := makeFilledExactMySQLManager(t, "tc-p50-sld-json-diff", []*models.Mock{mJSONDiff}, []*models.Mock{mJSONDiff}, winStart, winEnd)
+		jsonCore, jsonLogs := observer.New(zapcore.InfoLevel)
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(jsonCore), liveSLD(0, []byte(`{"id":"6ba7b810-9dad-41d1-80b4-00c04fd43002","state":"deleted"}`)), mmJSONDiff, &wire.DecodeContext{}); err != nil || !ok || jsonLogs.Len() == 0 {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA cut chunk JSON active vs deleted: want SERVED with 1 notice, got ok=%v err=%v miss=%s logs=%d", ok, err, miss, jsonLogs.Len())
 		}
 	})
 

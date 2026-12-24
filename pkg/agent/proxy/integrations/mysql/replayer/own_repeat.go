@@ -1,6 +1,7 @@
 package replayer
 
 import (
+	"bytes"
 	"context"
 	"time"
 
@@ -49,6 +50,152 @@ func commandType(b mysql.PacketBundle) string {
 // of another statement matches a live CLOSE too, below the pool's CLOSE of
 // the live statement: that one ends the scan, and the pool answers it.
 func ownRepeats(ctx context.Context, req mysql.Request, db integrations.MockMemDb, own []*models.Mock, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string, limit int) []*models.Mock {
+	return ownRepeatsWithOpts(ctx, req, db, own, decodeCtx, noiseEngine, userBodyNoise, limit, false)
+}
+
+// ownExactRepeats returns only the open test's own recordings that match req
+// EXACTLY (never app-made or Unclear look-alikes). A cheap O(1)-per-mock
+// prefilter eliminates non-equal candidates before invoking the matcher so
+// drifted workloads (e.g. 1,000 INSERTs with fresh UUIDs) pay near-zero cost.
+func ownExactRepeats(ctx context.Context, req mysql.Request, db integrations.MockMemDb, own []*models.Mock, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string, limit int) []*models.Mock {
+	if len(own) == 0 {
+		return nil
+	}
+	filtered := prefilterExactOwnCandidates(req, own)
+	if len(filtered) == 0 {
+		return nil
+	}
+	return ownRepeatsWithOpts(ctx, req, db, filtered, decodeCtx, noiseEngine, userBodyNoise, limit, true)
+}
+
+func prefilterExactOwnCandidates(req mysql.Request, own []*models.Mock) []*models.Mock {
+	if req.Header == nil {
+		return own
+	}
+	var out []*models.Mock
+	switch req.Header.Type {
+	case "COM_QUERY":
+		act, ok := req.Message.(*mysql.QueryPacket)
+		if !ok || act == nil {
+			return own
+		}
+		actNorm := sqlStatementIdentity(act.Query)
+		for _, mk := range own {
+			if mk == nil || len(mk.Spec.MySQLRequests) == 0 {
+				continue
+			}
+			exp, ok := mk.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+			if !ok || exp == nil {
+				continue
+			}
+			if exp.Query == act.Query || sqlStatementIdentity(exp.Query) == actNorm {
+				out = append(out, mk)
+			}
+		}
+		return out
+	case "COM_STMT_EXECUTE":
+		act, ok := req.Message.(*mysql.StmtExecutePacket)
+		if !ok || act == nil {
+			return own
+		}
+		for _, mk := range own {
+			if mk == nil || len(mk.Spec.MySQLRequests) == 0 {
+				continue
+			}
+			exp, ok := mk.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
+			if !ok || exp == nil || len(exp.Parameters) != len(act.Parameters) {
+				continue
+			}
+			match := true
+			for i := range act.Parameters {
+				av, ev := act.Parameters[i].Value, exp.Parameters[i].Value
+				switch a := av.(type) {
+				case string:
+					if e, ok := ev.(string); ok && a != e {
+						match = false
+					}
+				case []byte:
+					if e, ok := ev.([]byte); ok && !bytes.Equal(a, e) {
+						match = false
+					}
+				case int64:
+					if e, ok := ev.(int64); ok && a != e {
+						match = false
+					}
+				case uint64:
+					if e, ok := ev.(uint64); ok && a != e {
+						match = false
+					}
+				case float64:
+					if e, ok := ev.(float64); ok && a != e {
+						match = false
+					}
+				case int:
+					if e, ok := ev.(int); ok && a != e {
+						match = false
+					}
+				}
+				if !match {
+					break
+				}
+			}
+			if match {
+				out = append(out, mk)
+			}
+		}
+		return out
+	case "COM_INIT_DB":
+		act, ok := req.Message.(*mysql.InitDBPacket)
+		if !ok || act == nil {
+			return own
+		}
+		for _, mk := range own {
+			if mk == nil || len(mk.Spec.MySQLRequests) == 0 {
+				continue
+			}
+			exp, ok := mk.Spec.MySQLRequests[0].Message.(*mysql.InitDBPacket)
+			if ok && exp != nil && exp.Schema == act.Schema {
+				out = append(out, mk)
+			}
+		}
+		return out
+	case "COM_STMT_PREPARE":
+		act, ok := req.Message.(*mysql.StmtPreparePacket)
+		if !ok || act == nil {
+			return own
+		}
+		actNorm := sqlStatementIdentity(act.Query)
+		for _, mk := range own {
+			if mk == nil || len(mk.Spec.MySQLRequests) == 0 {
+				continue
+			}
+			exp, ok := mk.Spec.MySQLRequests[0].Message.(*mysql.StmtPreparePacket)
+			if ok && exp != nil && (exp.Query == act.Query || sqlStatementIdentity(exp.Query) == actNorm) {
+				out = append(out, mk)
+			}
+		}
+		return out
+	case "COM_STMT_SEND_LONG_DATA":
+		act, ok := req.Message.(*mysql.StmtSendLongDataPacket)
+		if !ok || act == nil {
+			return own
+		}
+		for _, mk := range own {
+			if mk == nil || len(mk.Spec.MySQLRequests) == 0 {
+				continue
+			}
+			exp, ok := mk.Spec.MySQLRequests[0].Message.(*mysql.StmtSendLongDataPacket)
+			if ok && exp != nil && exp.ParameterID == act.ParameterID && bytes.Equal(exp.Data, act.Data) {
+				out = append(out, mk)
+			}
+		}
+		return out
+	default:
+		return own
+	}
+}
+
+func ownRepeatsWithOpts(ctx context.Context, req mysql.Request, db integrations.MockMemDb, own []*models.Mock, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string, limit int, exactOnly bool) []*models.Mock {
 	if len(own) == 0 {
 		return nil
 	}
@@ -57,7 +204,10 @@ func ownRepeats(ctx context.Context, req mysql.Request, db integrations.MockMemD
 	for _, mk := range own {
 		ownSet[mk] = struct{}{}
 	}
-	opts := matchOptions{refused: make(map[*models.Mock]struct{})}
+	opts := matchOptions{
+		refused:   make(map[*models.Mock]struct{}),
+		exactOnly: exactOnly,
+	}
 	var out []*models.Mock
 	for limit == 0 || len(out) < limit {
 		var probed *models.Mock

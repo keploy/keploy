@@ -755,7 +755,9 @@ func sldAllowsExact(ctx context.Context, mock *models.Mock, live *mysql.PacketBu
 			return true, true, r
 		}
 	}
-	return false, false, ""
+	// A cut COM_STMT_SEND_LONG_DATA chunk never refuses on its own
+	// (the full reassembled parameter is judged strictly at COM_STMT_EXECUTE).
+	return true, true, "long_data_chunk_unclear"
 }
 
 type mysqlOutsideNoticeSlot struct{}

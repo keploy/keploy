@@ -19,10 +19,12 @@ import (
 )
 
 type sqlFieldNames struct {
-	paramCols     []string
-	litCols       []string
-	paramInGroups [][]int
-	litInGroups   [][]int
+	paramCols      []string
+	litCols        []string
+	paramInGroups  [][]int
+	litInGroups    [][]int
+	paramRowGroups [][][]int
+	litRowGroups   [][][]int
 }
 
 // mysqlLeafEvaluator judges one differing value pair (recVal, liveVal) at
@@ -86,6 +88,13 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	nodeCol := make(map[sqlparser.SQLNode]string)
 	nodeInGroup := make(map[sqlparser.SQLNode]int)
 	nextInGroup := 1
+	type insertRowCell struct {
+		groupID int
+		rowIdx  int
+	}
+	nodeRowCell := make(map[sqlparser.SQLNode]insertRowCell)
+	nextRowGroup := 1
+	rowGroupCounts := make(map[int]int)
 	var bindExpr func(expr sqlparser.Expr, col string)
 	bindExpr = func(expr sqlparser.Expr, col string) {
 		if expr == nil || col == "" {
@@ -104,12 +113,43 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
 		switch n := node.(type) {
 		case *sqlparser.Insert:
-			if len(n.Columns) > 0 {
-				if vals, ok := n.Rows.(sqlparser.Values); ok {
+			if vals, ok := n.Rows.(sqlparser.Values); ok {
+				if len(n.Columns) > 0 {
 					for _, row := range vals {
 						for i, expr := range row {
 							if i < len(n.Columns) {
 								bindExpr(expr, n.Columns[i].String())
+							}
+						}
+					}
+				}
+				// Tag multi-row INSERT VALUES tuples (>=2 rows, uniform width >=1,
+				// all-literal or all-argument cells) as an unordered row group so
+				// swapped rows from a Go map or Hibernate Set are served.
+				if len(vals) >= 2 && len(vals[0]) >= 1 {
+					width := len(vals[0])
+					allLit, allArg := true, true
+					for _, row := range vals {
+						if len(row) != width {
+							allLit, allArg = false, false
+							break
+						}
+						for _, expr := range row {
+							if _, isLit := expr.(*sqlparser.Literal); !isLit {
+								allLit = false
+							}
+							if _, isArg := expr.(*sqlparser.Argument); !isArg {
+								allArg = false
+							}
+						}
+					}
+					if allLit || allArg {
+						rgid := nextRowGroup
+						nextRowGroup++
+						rowGroupCounts[rgid] = len(vals)
+						for ri, row := range vals {
+							for _, expr := range row {
+								nodeRowCell[expr] = insertRowCell{groupID: rgid, rowIdx: ri}
 							}
 						}
 					}
@@ -157,6 +197,8 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	// positional '?' placeholders (arguments).
 	var litGroupByID map[int][]int
 	var paramGroupByID map[int][]int
+	var litRowsByID map[int][][]int
+	var paramRowsByID map[int][][]int
 	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
 		switch n := node.(type) {
 		case *sqlparser.Literal:
@@ -168,6 +210,15 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 				}
 				litGroupByID[gid] = append(litGroupByID[gid], idx)
 			}
+			if rc, ok := nodeRowCell[n]; ok && rc.groupID > 0 {
+				if litRowsByID == nil {
+					litRowsByID = make(map[int][][]int)
+				}
+				if litRowsByID[rc.groupID] == nil {
+					litRowsByID[rc.groupID] = make([][]int, rowGroupCounts[rc.groupID])
+				}
+				litRowsByID[rc.groupID][rc.rowIdx] = append(litRowsByID[rc.groupID][rc.rowIdx], idx)
+			}
 		case *sqlparser.Argument:
 			idx := len(res.paramCols)
 			res.paramCols = append(res.paramCols, nodeCol[n])
@@ -176,6 +227,15 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 					paramGroupByID = make(map[int][]int)
 				}
 				paramGroupByID[gid] = append(paramGroupByID[gid], idx)
+			}
+			if rc, ok := nodeRowCell[n]; ok && rc.groupID > 0 {
+				if paramRowsByID == nil {
+					paramRowsByID = make(map[int][][]int)
+				}
+				if paramRowsByID[rc.groupID] == nil {
+					paramRowsByID[rc.groupID] = make([][]int, rowGroupCounts[rc.groupID])
+				}
+				paramRowsByID[rc.groupID][rc.rowIdx] = append(paramRowsByID[rc.groupID][rc.rowIdx], idx)
 			}
 		}
 		return true, nil
@@ -187,6 +247,14 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 		}
 		if grp := paramGroupByID[gid]; len(grp) >= 2 {
 			res.paramInGroups = append(res.paramInGroups, grp)
+		}
+	}
+	for rgid := 1; rgid < nextRowGroup; rgid++ {
+		if rows := litRowsByID[rgid]; len(rows) >= 2 && len(rows[0]) >= 1 {
+			res.litRowGroups = append(res.litRowGroups, rows)
+		}
+		if rows := paramRowsByID[rgid]; len(rows) >= 2 && len(rows[0]) >= 1 {
+			res.paramRowGroups = append(res.paramRowGroups, rows)
 		}
 	}
 
@@ -603,32 +671,6 @@ func getMySQLTablePairMemory(mockDb integrations.MockMemDb) *dynamicval.TableNam
 	return mem
 }
 
-func containsASCIIFold(s, sub string) bool {
-	if len(sub) == 0 || len(sub) > len(s) {
-		return false
-	}
-	for i := 0; i+len(sub) <= len(s); i++ {
-		match := true
-		for j := 0; j < len(sub); j++ {
-			a, b := s[i+j], sub[j]
-			if a >= 'a' && a <= 'z' {
-				a -= 'a' - 'A'
-			}
-			if b >= 'a' && b <= 'z' {
-				b -= 'a' - 'A'
-			}
-			if a != b {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
-		}
-	}
-	return false
-}
-
 func firstASCIIWordUpper(s string) string {
 	s = skipLeadingSQLSpaceAndComments(s)
 	if s == "" {
@@ -756,48 +798,17 @@ func sqlCouldDifferInDynamicTable(recSQL, liveSQL string) bool {
 	default:
 		return false
 	}
+	// Fast path: if the primary table names already differ, delegate directly
+	// to extractSQLDifferingTablePairs + MatchTableNameVerdict (never require
+	// digits so digit-less NanoID tables are judged by MatchTableNameVerdict).
 	recTbl := firstSQLTableToken(recSQL)
 	liveTbl := firstSQLTableToken(liveSQL)
-	if recTbl != "" && liveTbl != "" {
-		if strings.EqualFold(recTbl, liveTbl) {
-			// Primary table is identical: unless a JOIN introduces a second
-			// table, this cannot be a dynamic table-name difference.
-			if !containsASCIIFold(recSQL, "JOIN") {
-				return false
-			}
-		} else {
-			// Primary tables differ: require at least one digit in BOTH table
-			// names (every date/minute/UUID/token dynamic table name carries
-			// digits; plain-word tables like users vs orders or events_alpha
-			// vs events_beta fail fast here with zero Vitess parse).
-			hasDigit := func(s string) bool {
-				for i := 0; i < len(s); i++ {
-					if s[i] >= '0' && s[i] <= '9' {
-						return true
-					}
-				}
-				return false
-			}
-			if !hasDigit(recTbl) || !hasDigit(liveTbl) {
-				return false
-			}
-			return true
-		}
+	if recTbl != "" && liveTbl != "" && !strings.EqualFold(recTbl, liveTbl) {
+		return true
 	}
-	// Fallback for multi-table JOINs: verify via Vitess AST that at least one
-	// table name actually differs (so same-table literal syntax diffs such as
-	// string vs 0b bit-literal never enter dynamic-table excusal).
-	hasDigit := func(s string) bool {
-		for i := 0; i < len(s); i++ {
-			if s[i] >= '0' && s[i] <= '9' {
-				return true
-			}
-		}
-		return false
-	}
-	if !hasDigit(recSQL) || !hasDigit(liveSQL) {
-		return false
-	}
+	// Multi-table / subquery statements (JOIN, INSERT...SELECT, DELETE/UPDATE
+	// with IN (SELECT ... FROM tmp_...)): walk all TableName nodes in both ASTs
+	// and let MatchTableNameVerdict decide any differing pair.
 	p := getReadOnlyParser()
 	if p == nil {
 		return false
@@ -827,7 +838,7 @@ func sqlCouldDifferInDynamicTable(recSQL, liveSQL string) bool {
 		return false
 	}
 	for i := range recT {
-		if !strings.EqualFold(recT[i], liveT[i]) && hasDigit(recT[i]) && hasDigit(liveT[i]) {
+		if !strings.EqualFold(recT[i], liveT[i]) {
 			return true
 		}
 	}

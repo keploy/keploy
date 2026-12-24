@@ -223,7 +223,7 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 					return dynamicval.VerdictDifferent, "json_missing_key"
 				}
 				vv, vr := sameJSONValueVerdict(ctx, av[unmatchedA[0]], bv[unmatchedB[0]], "", depth+1, allowUnorderedArrays, leafEval, orderedNodes)
-				if vv == dynamicval.VerdictDifferent || vr == "json_depth_limit" || vr == "json_node_limit" {
+				if vv == dynamicval.VerdictDifferent {
 					return dynamicval.VerdictDifferent, "json_missing_key"
 				}
 				if kv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
@@ -236,7 +236,10 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 				}
 				return overall, unclearReason
 			}
-			outcomes, okMatch := matchBipartiteOutcomes(len(unmatchedA), len(unmatchedB), func(ri, lj int) mysqlBipartiteOutcome {
+			if len(unmatchedA) > maxUnorderedListLen {
+				return dynamicval.VerdictUnclear, "unordered_limit_exceeded"
+			}
+			outcomes, okMatch, limitHit := matchBipartiteOutcomesWithLimit(len(unmatchedA), len(unmatchedB), func(ri, lj int) mysqlBipartiteOutcome {
 				if dynamicval.IsPlainWordVsDynamicListPair(unmatchedA[ri], unmatchedB[lj]) {
 					return mysqlBipartiteOutcome{matched: false}
 				}
@@ -245,7 +248,7 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 					return mysqlBipartiteOutcome{matched: false}
 				}
 				vv, vr := sameJSONValueVerdict(ctx, av[unmatchedA[ri]], bv[unmatchedB[lj]], "", depth+1, allowUnorderedArrays, leafEval, orderedNodes)
-				if vv == dynamicval.VerdictDifferent || vr == "json_depth_limit" || vr == "json_node_limit" {
+				if vv == dynamicval.VerdictDifferent {
 					return mysqlBipartiteOutcome{matched: false}
 				}
 				anyU := kv == dynamicval.VerdictUnclear || vv == dynamicval.VerdictUnclear
@@ -255,6 +258,9 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 				}
 				return mysqlBipartiteOutcome{matched: true, anyUnclear: anyU, dynDiffs: 1, unclearReason: ur}
 			}, canceled)
+			if limitHit {
+				return dynamicval.VerdictUnclear, "unordered_limit_exceeded"
+			}
 			if !okMatch {
 				return dynamicval.VerdictDifferent, "json_missing_key"
 			}
@@ -271,15 +277,25 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 		if !ok || len(av) != len(bv) {
 			return dynamicval.VerdictDifferent, "json_array_len_mismatch"
 		}
-		// Fast path: in-order comparison first.
+		// Fast path: in-order comparison first. When len(av)^2 exceeds the
+		// bipartite pair budget (65+ elements), count positional mismatches so
+		// an in-order array with a single proven different element (not a
+		// reordered list) is refused before falling through to the unordered
+		// >64 Unclear limit.
 		orderedOverall := dynamicval.VerdictAppMinted
 		orderedUnclear := ""
 		orderedOK := true
+		posDiffCount := 0
+		checkAllPos := allowUnorderedArrays && (len(av) > maxUnorderedListLen || len(av)*len(av) > maxBipartitePairChecks)
 		for i := range av {
 			v, r := sameJSONValueVerdict(ctx, av[i], bv[i], key, depth+1, allowUnorderedArrays, leafEval, orderedNodes)
 			if v == dynamicval.VerdictDifferent {
 				orderedOK = false
-				break
+				posDiffCount++
+				if !checkAllPos || posDiffCount >= 2 {
+					break
+				}
+				continue
 			}
 			if v == dynamicval.VerdictUnclear {
 				if r == "json_depth_limit" || r == "json_node_limit" {
@@ -293,6 +309,9 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 		}
 		if orderedOK && orderedOverall == dynamicval.VerdictAppMinted {
 			return dynamicval.VerdictAppMinted, ""
+		}
+		if checkAllPos && posDiffCount == 1 {
+			return dynamicval.VerdictDifferent, "json_array_order_mismatch"
 		}
 		if !allowUnorderedArrays || len(av) <= 1 {
 			if orderedOK {
@@ -372,20 +391,32 @@ func matchBipartiteOutcomes(
 	pairFn func(ri, lj int) mysqlBipartiteOutcome,
 	canceled func() bool,
 ) ([]mysqlBipartiteOutcome, bool) {
+	edges, ok, _ := matchBipartiteOutcomesWithLimit(nR, nL, pairFn, canceled)
+	return edges, ok
+}
+
+func matchBipartiteOutcomesWithLimit(
+	nR, nL int,
+	pairFn func(ri, lj int) mysqlBipartiteOutcome,
+	canceled func() bool,
+) ([]mysqlBipartiteOutcome, bool, bool) {
 	if nR != nL || nR <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	adj := make([][]mysqlBipartiteEdge, nR)
 	liveHasEdge := make([]bool, nL)
 	pairChecks := 0
 	for ri := 0; ri < nR; ri++ {
 		if canceled != nil && canceled() {
-			return nil, false
+			return nil, false, false
 		}
 		for lj := 0; lj < nL; lj++ {
 			pairChecks++
-			if pairChecks > maxBipartitePairChecks || (canceled != nil && canceled()) {
-				return nil, false
+			if canceled != nil && canceled() {
+				return nil, false, false
+			}
+			if pairChecks > maxBipartitePairChecks {
+				return nil, false, true
 			}
 			sub := pairFn(ri, lj)
 			if !sub.matched {
@@ -395,7 +426,7 @@ func matchBipartiteOutcomes(
 			liveHasEdge[lj] = true
 		}
 		if len(adj[ri]) == 0 {
-			return nil, false
+			return nil, false, false
 		}
 		// Prefer confirmed app-made edges ahead of unclear edges, then fewer diffs.
 		for a := 1; a < len(adj[ri]); a++ {
@@ -410,7 +441,7 @@ func matchBipartiteOutcomes(
 	}
 	for lj := 0; lj < nL; lj++ {
 		if !liveHasEdge[lj] {
-			return nil, false
+			return nil, false, false
 		}
 	}
 
@@ -438,6 +469,7 @@ func matchBipartiteOutcomes(
 	visited := make([]int, nL)
 	visitGen := 0
 	dfsSteps := 0
+	dfsLimitHit := false
 	var dfs func(ri int) bool
 	dfs = func(ri int) bool {
 		if canceled != nil && canceled() {
@@ -445,7 +477,11 @@ func matchBipartiteOutcomes(
 		}
 		for _, e := range adj[ri] {
 			dfsSteps++
-			if dfsSteps > maxBipartiteDFSSteps || (canceled != nil && canceled()) {
+			if canceled != nil && canceled() {
+				return false
+			}
+			if dfsSteps > maxBipartiteDFSSteps {
+				dfsLimitHit = true
 				return false
 			}
 			if visited[e.lIdx] == visitGen {
@@ -467,10 +503,10 @@ func matchBipartiteOutcomes(
 		}
 		visitGen++
 		if !dfs(ri) {
-			return nil, false
+			return nil, false, dfsLimitHit
 		}
 	}
-	return matchEdge, true
+	return matchEdge, true, false
 }
 
 func mysqlBipartiteEdgeBetter(a, b mysqlBipartiteOutcome) bool {
@@ -554,7 +590,7 @@ func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth
 		remA, remB = unA, unB
 	}
 	if len(remA) > maxUnorderedListLen {
-		return dynamicval.VerdictDifferent, "json_array_over_limit"
+		return dynamicval.VerdictUnclear, "unordered_limit_exceeded"
 	}
 
 	if len(remA) == 1 {
@@ -562,13 +598,13 @@ func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth
 		// so dynamicval decides (never refused by an extra word-vs-id rule).
 		pairNodes := 0
 		v, r := sameJSONValueVerdict(ctx, remA[0], remB[0], key, depth, true, leafEval, &pairNodes)
-		if v == dynamicval.VerdictDifferent || r == "json_depth_limit" || r == "json_node_limit" {
+		if v == dynamicval.VerdictDifferent {
 			return dynamicval.VerdictDifferent, "json_array_multiset_mismatch"
 		}
 		return v, r
 	}
 	canceled := func() bool { return ctx != nil && ctx.Err() != nil }
-	matchedEdges, ok := matchBipartiteOutcomes(len(remA), len(remB), func(ri, lj int) mysqlBipartiteOutcome {
+	matchedEdges, ok, limitHit := matchBipartiteOutcomesWithLimit(len(remA), len(remB), func(ri, lj int) mysqlBipartiteOutcome {
 		if sa, okA := remA[ri].(string); okA {
 			if sb, okB := remB[lj].(string); okB && dynamicval.IsPlainWordVsDynamicListPair(sa, sb) {
 				return mysqlBipartiteOutcome{}
@@ -576,7 +612,7 @@ func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth
 		}
 		pairNodes := 0
 		v, r := sameJSONValueVerdict(ctx, remA[ri], remB[lj], key, depth, true, leafEval, &pairNodes)
-		if v == dynamicval.VerdictDifferent || r == "json_depth_limit" || r == "json_node_limit" {
+		if v == dynamicval.VerdictDifferent {
 			return mysqlBipartiteOutcome{}
 		}
 		return mysqlBipartiteOutcome{
@@ -586,6 +622,9 @@ func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth
 			unclearReason: r,
 		}
 	}, canceled)
+	if limitHit {
+		return dynamicval.VerdictUnclear, "unordered_limit_exceeded"
+	}
 	if !ok {
 		return dynamicval.VerdictDifferent, "json_array_multiset_mismatch"
 	}
@@ -1283,11 +1322,20 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 					remLive = append(remLive, j)
 				}
 			}
+			if len(remRec) > maxUnorderedListLen {
+				markGroup(grp, makePath)
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(grp[remRec[0]])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
+			}
 			if len(remRec) == 1 {
 				// One unequal item left on each side: judge directly like a single value.
 				p := makePath(grp[remRec[0]])
 				ev, er := evalInListElemPair(ctx, p, recVals[remRec[0]], liveVals[remLive[0]], isLiteral, leafEval)
-				if ev == dynamicval.VerdictDifferent || er == "json_depth_limit" || er == "json_node_limit" {
+				if ev == dynamicval.VerdictDifferent {
 					continue
 				}
 				markGroup(grp, makePath)
@@ -1301,7 +1349,7 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 				}
 				continue
 			}
-			matchedEdges, ok := matchBipartiteOutcomes(len(remRec), len(remLive), func(ri, lj int) mysqlBipartiteOutcome {
+			matchedEdges, ok, limitHit := matchBipartiteOutcomesWithLimit(len(remRec), len(remLive), func(ri, lj int) mysqlBipartiteOutcome {
 				rv, lv := recVals[remRec[ri]], liveVals[remLive[lj]]
 				if rs, okR := rv.(string); okR {
 					if ls, okL := lv.(string); okL {
@@ -1316,7 +1364,7 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 				}
 				p := makePath(grp[remRec[ri]])
 				ev, er := evalInListElemPair(ctx, p, rv, lv, isLiteral, leafEval)
-				if ev == dynamicval.VerdictDifferent || er == "json_depth_limit" || er == "json_node_limit" {
+				if ev == dynamicval.VerdictDifferent {
 					return mysqlBipartiteOutcome{}
 				}
 				return mysqlBipartiteOutcome{
@@ -1326,6 +1374,15 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 					unclearReason: er,
 				}
 			}, canceled)
+			if limitHit {
+				markGroup(grp, makePath)
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(grp[remRec[0]])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
+			}
 			if !ok {
 				continue
 			}
@@ -1350,6 +1407,214 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 	}
 	if len(inGroups.litInGroups) > 0 {
 		checkGroups(inGroups.litInGroups, func(i int) string {
+			return "body.query.literals." + strconv.Itoa(i)
+		}, true)
+	}
+	// Multi-row INSERT VALUES row-order matching: match rows as an
+	// unordered multiset via O(N) exact row stripping first, then bounded
+	// bipartite matching on remaining rows (limits return Unclear).
+	checkRowGroups := func(groups [][][]int, makePath func(int) string, isLiteral bool) {
+		for _, rows := range groups {
+			if canceled() {
+				return
+			}
+			if len(rows) < 2 {
+				continue
+			}
+			width := len(rows[0])
+			if width == 0 {
+				continue
+			}
+			hasDrift := false
+			for _, row := range rows {
+				for _, idx := range row {
+					if _, ok := vDrift[makePath(idx)]; ok {
+						hasDrift = true
+						break
+					}
+				}
+				if hasDrift {
+					break
+				}
+			}
+			if !hasDrift {
+				continue
+			}
+			n := len(rows)
+			recRows := make([][]any, n)
+			liveRows := make([][]any, n)
+			recKeys := make([]string, n)
+			liveKeys := make([]string, n)
+			valid := true
+			for r := 0; r < n; r++ {
+				if r&0xff == 0 && canceled() {
+					return
+				}
+				if len(rows[r]) != width {
+					valid = false
+					break
+				}
+				recRows[r] = make([]any, width)
+				liveRows[r] = make([]any, width)
+				var rkBuf, lkBuf strings.Builder
+				for c, idx := range rows[r] {
+					p := makePath(idx)
+					rv, rOK := lookupJSONBodyPath(recMap, p)
+					lv, lOK := lookupJSONBodyPath(liveMap, p)
+					if !rOK || !lOK {
+						valid = false
+						break
+					}
+					rk, ok1 := canonicalInListElemKey(rv, isLiteral)
+					lk, ok2 := canonicalInListElemKey(lv, isLiteral)
+					if !ok1 || !ok2 {
+						valid = false
+						break
+					}
+					recRows[r][c] = rv
+					liveRows[r][c] = lv
+					if c > 0 {
+						rkBuf.WriteByte(0)
+						lkBuf.WriteByte(0)
+					}
+					rkBuf.WriteString(rk)
+					lkBuf.WriteString(lk)
+				}
+				if !valid {
+					break
+				}
+				recKeys[r] = rkBuf.String()
+				liveKeys[r] = lkBuf.String()
+			}
+			if !valid {
+				continue
+			}
+			markAllRows := func() {
+				for _, row := range rows {
+					markGroup(row, makePath)
+				}
+			}
+			liveBuckets := make(map[string][]int, n)
+			for j, lk := range liveKeys {
+				liveBuckets[lk] = append(liveBuckets[lk], j)
+			}
+			matchedLive := make([]bool, n)
+			var remRec []int
+			for i, rk := range recKeys {
+				if idxs := liveBuckets[rk]; len(idxs) > 0 {
+					matchedLive[idxs[0]] = true
+					liveBuckets[rk] = idxs[1:]
+				} else {
+					remRec = append(remRec, i)
+				}
+			}
+			if len(remRec) == 0 {
+				markAllRows()
+				continue
+			}
+			if leafEval == nil {
+				continue
+			}
+			remLive := make([]int, 0, len(remRec))
+			for j, used := range matchedLive {
+				if !used {
+					remLive = append(remLive, j)
+				}
+			}
+			if len(remRec) > maxUnorderedListLen {
+				markAllRows()
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[0]][0])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
+			}
+			evalRowPair := func(ri, lj int) (dynamicval.Verdict, string, int) {
+				rowVerdict := dynamicval.VerdictAppMinted
+				rowReason := ""
+				diffs := 0
+				for c := 0; c < width; c++ {
+					rv, lv := recRows[ri][c], liveRows[lj][c]
+					rk, ok1 := canonicalInListElemKey(rv, isLiteral)
+					lk, ok2 := canonicalInListElemKey(lv, isLiteral)
+					if ok1 && ok2 && rk == lk {
+						continue
+					}
+					diffs++
+					p := makePath(rows[ri][c])
+					ev, er := evalInListElemPair(ctx, p, rv, lv, isLiteral, leafEval)
+					if ev == dynamicval.VerdictDifferent {
+						return dynamicval.VerdictDifferent, er, diffs
+					}
+					if ev == dynamicval.VerdictUnclear && rowVerdict != dynamicval.VerdictUnclear {
+						rowVerdict = dynamicval.VerdictUnclear
+						rowReason = er
+					}
+				}
+				return rowVerdict, rowReason, diffs
+			}
+			if len(remRec) == 1 {
+				rv, rr, _ := evalRowPair(remRec[0], remLive[0])
+				if rv == dynamicval.VerdictDifferent {
+					continue
+				}
+				markAllRows()
+				if rv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[0]][0])
+					unclearReason = rr
+					if unclearReason == "" {
+						unclearReason = "insert_rows_unclear"
+					}
+				}
+				continue
+			}
+			matchedEdges, ok, limitHit := matchBipartiteOutcomesWithLimit(len(remRec), len(remLive), func(ri, lj int) mysqlBipartiteOutcome {
+				rv, rr, diffs := evalRowPair(remRec[ri], remLive[lj])
+				if rv == dynamicval.VerdictDifferent {
+					return mysqlBipartiteOutcome{}
+				}
+				return mysqlBipartiteOutcome{
+					matched:       true,
+					anyUnclear:    rv == dynamicval.VerdictUnclear,
+					dynDiffs:      diffs,
+					unclearReason: rr,
+				}
+			}, canceled)
+			if limitHit {
+				markAllRows()
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[0]][0])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
+			}
+			if !ok {
+				continue
+			}
+			markAllRows()
+			for ri, e := range matchedEdges {
+				if e.anyUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[ri]][0])
+					unclearReason = e.unclearReason
+					if unclearReason == "" {
+						unclearReason = "insert_rows_unclear"
+					}
+					break
+				}
+			}
+		}
+	}
+	if len(inGroups.paramRowGroups) > 0 {
+		checkRowGroups(inGroups.paramRowGroups, func(i int) string {
+			return "body.parameters." + strconv.Itoa(i) + ".value"
+		}, false)
+	}
+	if len(inGroups.litRowGroups) > 0 {
+		checkRowGroups(inGroups.litRowGroups, func(i int) string {
 			return "body.query.literals." + strconv.Itoa(i)
 		}, true)
 	}
@@ -2433,6 +2698,12 @@ func maskAndExtractRawSQLLiterals(sql string) (string, []rawSQLLiteral) {
 			i = j
 		case c == '"':
 			j := scanQuoted(sql, i, '"')
+			if j >= i+2 && sql[j-1] == '"' && precededBySQLKeywordFold(sql[:i], "INFILE") {
+				b.WriteString("?s")
+				lits = append(lits, rawSQLLiteral{val: unquoteDoubleQuotedSQLLiteral(sql[i:j]), kind: rawLitString})
+				i = j
+				continue
+			}
 			b.WriteString(sql[i:j])
 			i = j
 		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
@@ -2579,4 +2850,29 @@ func evaluateRawSQLQueryDrift(ctx context.Context, recSQL, liveSQL string, leafE
 		}
 	}
 	return overall, reason
+}
+
+func precededBySQLKeywordFold(prefix, kw string) bool {
+	end := len(prefix)
+	for end > 0 && (prefix[end-1] == ' ' || prefix[end-1] == '\t' || prefix[end-1] == '\n' || prefix[end-1] == '\r') {
+		end--
+	}
+	if end < len(kw) {
+		return false
+	}
+	start := end - len(kw)
+	if !strings.EqualFold(prefix[start:end], kw) {
+		return false
+	}
+	return start == 0 || !isIdentByte(prefix[start-1])
+}
+
+func unquoteDoubleQuotedSQLLiteral(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		inner := s[1 : len(s)-1]
+		inner = strings.ReplaceAll(inner, `""`, `"`)
+		inner = strings.ReplaceAll(inner, `\"`, `"`)
+		return inner
+	}
+	return s
 }
