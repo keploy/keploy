@@ -105,6 +105,16 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 		return isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc)
 	}
 
+	// Compact YYYYMMDDHH hour numbers (e.g. 2026122310 vs 2026122511) matching
+	// the recording and live clock hour in one consistent timezone/offset.
+	// Checked before 10-digit Unix-epoch parsing because YYYYMMDDHH falls inside
+	// the 2033-2035 Unix-seconds range.
+	if len(recVal) == 10 && len(liveVal) == 10 && !isNonCalendarFieldName(opts.FieldName) {
+		if isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
+			return true
+		}
+	}
+
 	tol := DefaultOffsetTolerance
 	if opts.ClockWindow > 0 && opts.ClockWindow < tol {
 		tol = opts.ClockWindow
@@ -710,6 +720,66 @@ func parseCompactCalendarDate(s string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC), true
+}
+
+func parseCompactDateHour(s string) (time.Time, bool) {
+	if len(s) != 10 || !isAllDigits(s) {
+		return time.Time{}, false
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	m := int(s[4]-'0')*10 + int(s[5]-'0')
+	d := int(s[6]-'0')*10 + int(s[7]-'0')
+	h := int(s[8]-'0')*10 + int(s[9]-'0')
+	if y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > daysInCalendarMonth(y, m) || h < 0 || h > 23 {
+		return time.Time{}, false
+	}
+	return time.Date(y, time.Month(m), d, h, 0, 0, 0, time.UTC), true
+}
+
+func isCompactDateHourWithinWindow(s string, clock time.Time, maxWindow time.Duration) bool {
+	if clock.IsZero() {
+		return false
+	}
+	dt, ok := parseCompactDateHour(s)
+	if !ok {
+		return false
+	}
+	cu := clock.UTC()
+	clockHour := time.Date(cu.Year(), cu.Month(), cu.Day(), cu.Hour(), 0, 0, 0, time.UTC)
+	return withinDuration(dt.Sub(clockHour), maxWindow)
+}
+
+func clockTruncHourUTC(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, time.UTC)
+}
+
+func isCompactDateHourCurrentConsistent(recVal, liveVal string, recAt, now time.Time, extraLoc *time.Location) bool {
+	recH, ok1 := parseCompactDateHour(recVal)
+	liveH, ok2 := parseCompactDateHour(liveVal)
+	if !ok1 || !ok2 || recAt.IsZero() || now.IsZero() {
+		return false
+	}
+	return matchConsistentClock(recAt, now, extraLoc, func(recT, liveT time.Time) bool {
+		return clockTruncHourUTC(recT) == recH && clockTruncHourUTC(liveT) == liveH
+	})
+}
+
+func isCompactDateHourSameOffsetConsistent(recVal, liveVal string, recAt, now time.Time, extraLoc *time.Location) bool {
+	recH, ok1 := parseCompactDateHour(recVal)
+	liveH, ok2 := parseCompactDateHour(liveVal)
+	if !ok1 || !ok2 || recAt.IsZero() || now.IsZero() {
+		return false
+	}
+	return matchConsistentClock(recAt, now, extraLoc, func(recT, liveT time.Time) bool {
+		rClockH := clockTruncHourUTC(recT)
+		lClockH := clockTruncHourUTC(liveT)
+		if rClockH == lClockH {
+			return false
+		}
+		rOff := recH.Sub(rClockH)
+		lOff := liveH.Sub(lClockH)
+		return rOff == lOff && withinDuration(rOff, MaxRelativeTimeOffset)
+	})
 }
 
 func isCompactDateWithinWindow(s string, clock time.Time, maxWindow time.Duration) bool {
@@ -1376,7 +1446,7 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 		return false
 	}
 	rLen, lLen := len(recVal), len(liveVal)
-	if rLen == 0 || lLen == 0 || rLen > 9 || lLen > 9 {
+	if rLen == 0 || lLen == 0 || rLen > 10 || lLen > 10 {
 		return false
 	}
 
@@ -1386,6 +1456,16 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 		now = time.Now().UTC()
 	} else {
 		origNowLoc = now.Location()
+	}
+
+	// 0. Compact YYYYMMDDHH hour number (e.g. 2026122310 vs 2026122511) at the
+	//    same hour offset (including current hour) in one consistent timezone.
+	if rLen == 10 && lLen == 10 && isAllDigits(recVal) && isAllDigits(liveVal) {
+		if isNonCalendarFieldName(opts.FieldName) {
+			return false
+		}
+		return isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) ||
+			isCompactDateHourSameOffsetConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc)
 	}
 
 	// 1. 4-digit year ("2026" vs "2027", offset in [-10..+10]).

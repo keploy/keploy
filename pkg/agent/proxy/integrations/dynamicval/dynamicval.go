@@ -124,6 +124,7 @@ type Kind string
 
 const (
 	KindNone              Kind = ""
+	KindID                Kind = "id"
 	KindUUID              Kind = "uuid"
 	KindULID              Kind = "ulid"
 	KindObjectID          Kind = "objectid"
@@ -224,6 +225,133 @@ type Options struct {
 	// KnownSet.IsAnswerDate). Consulted only by SameClockDistance, never by
 	// MatchValueVerdict.
 	IsKnownDate func(v string) bool
+
+	// IsInboundPair, when non-nil, reports whether (recVal, liveVal) is a
+	// directed (recorded, sent) pair from the open test's templatized inbound
+	// request (typically KnownSet.HasInboundPair). Matching inbound pairs are
+	// accepted before the known-value check so templatized request IDs pass
+	// while unrelated IDs stay refused.
+	IsInboundPair func(rec, live string) bool
+}
+
+// IsInboundPairMatch reports whether (rec, live) matches an inbound templatized
+// pair directly or as a composite value that becomes identical when its
+// aligned inbound pair token(s) are replaced (e.g. "order:<recUUID>" vs
+// "order:<sentUUID>" or "/api/orders/<recUUID>" vs "/api/orders/<sentUUID>").
+func (o Options) IsInboundPairMatch(rec, live string) bool {
+	if o.IsInboundPair == nil || rec == "" || live == "" || rec == live {
+		return false
+	}
+	if o.IsInboundPair(rec, live) {
+		return true
+	}
+	if len(rec) > MaxJWTLen || len(live) > MaxJWTLen {
+		return false
+	}
+	pLen := commonPrefixLen(rec, live)
+	sLen := commonSuffixLen(rec[pLen:], live[pLen:])
+	if pLen > 0 || sLen > 0 {
+		// Collect delimiter-aligned prefix boundaries <= pLen (closest first).
+		var pCands [10]int
+		pN := 0
+		addP := func(pos int) {
+			for i := 0; i < pN; i++ {
+				if pCands[i] == pos {
+					return
+				}
+			}
+			if pN < len(pCands) {
+				pCands[pN] = pos
+				pN++
+			}
+		}
+		if pLen == 0 || isInboundCompositeDelim(rec[pLen-1]) {
+			addP(pLen)
+		}
+		for i := pLen - 1; i >= 0 && pN < len(pCands)-1; i-- {
+			if isInboundCompositeDelim(rec[i]) {
+				addP(i + 1)
+			}
+		}
+		addP(0)
+
+		// Collect delimiter-aligned suffix lengths <= sLen (closest first).
+		var sCands [10]int
+		sN := 0
+		addS := func(sl int) {
+			for i := 0; i < sN; i++ {
+				if sCands[i] == sl {
+					return
+				}
+			}
+			if sN < len(sCands) {
+				sCands[sN] = sl
+				sN++
+			}
+		}
+		if sLen == 0 || isInboundCompositeDelim(rec[len(rec)-sLen]) {
+			addS(sLen)
+		}
+		for i := len(rec) - sLen; i < len(rec) && sN < len(sCands)-1; i++ {
+			if isInboundCompositeDelim(rec[i]) {
+				addS(len(rec) - i)
+			}
+		}
+		addS(0)
+
+		for pi := 0; pi < pN; pi++ {
+			p := pCands[pi]
+			for si := 0; si < sN; si++ {
+				s := sCands[si]
+				if p == 0 && s == 0 {
+					continue
+				}
+				if p+s >= len(rec) || p+s >= len(live) {
+					continue
+				}
+				if o.IsInboundPair(rec[p:len(rec)-s], live[p:len(live)-s]) {
+					return true
+				}
+			}
+		}
+	}
+	// Multi-occurrence composite values (e.g. "/orders/<id1>/copy/<id1>" vs
+	// "/orders/<id2>/copy/<id2>"): split on top-level structural delimiters and
+	// require equal delimiter structure with every differing piece paired.
+	for _, sep := range [4]byte{'/', ':', ';', '&'} {
+		if strings.IndexByte(rec, sep) < 0 || strings.IndexByte(live, sep) < 0 {
+			continue
+		}
+		rParts := strings.Split(rec, string(sep))
+		lParts := strings.Split(live, string(sep))
+		if len(rParts) < 2 || len(rParts) != len(lParts) {
+			continue
+		}
+		diffCount := 0
+		allPaired := true
+		for i := range rParts {
+			if rParts[i] == lParts[i] {
+				continue
+			}
+			diffCount++
+			if !o.IsInboundPair(rParts[i], lParts[i]) {
+				allPaired = false
+				break
+			}
+		}
+		if diffCount >= 2 && allPaired {
+			return true
+		}
+	}
+	return false
+}
+
+func isInboundCompositeDelim(c byte) bool {
+	switch c {
+	case ':', '/', '_', '-', '.', '=', ' ', '\t', '?', '&', ';', ',', '"', '\'', '{', '}', '[', ']', '(', ')', '<', '>', '|', '#', '@':
+		return true
+	}
+	return false
 }
 
 // correlationHeaders is the closed allowlist of standard request-ID,
@@ -369,6 +497,9 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
 		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
+	if opts.IsInboundPairMatch(recVal, liveVal) {
+		return KindID, true, ""
+	}
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if !rotated && isKnownPair(opts, recVal, liveVal) {
 		return KindNone, false, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
@@ -381,6 +512,13 @@ func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, str
 	}
 	if kind, ok := MatchIDOrToken(recVal, liveVal, opts); ok {
 		return kind, true, ""
+	}
+	if len(recVal) >= 2 && len(liveVal) >= 2 &&
+		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
+		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) {
+		if MatchTimestamp(recVal[1:], liveVal[1:], opts) {
+			return KindTimestamp, true, ""
+		}
 	}
 	if opts.RecordedAt.IsZero() && looksLikeTimestampPair(recVal, liveVal) {
 		return KindNone, false, "this recording has no time, record it again"
@@ -402,6 +540,9 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
 		return KindNone, false
+	}
+	if opts.IsInboundPairMatch(recVal, liveVal) {
+		return KindID, true
 	}
 	if opts.IndexIncomplete {
 		return KindNone, false
@@ -609,11 +750,14 @@ func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) 
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
 		return KindNone, false
 	}
-	if opts.IndexIncomplete {
-		return KindNone, false
-	}
 	hdrLower := strings.ToLower(strings.TrimSpace(headerName))
 	if hdrLower == "" {
+		return KindNone, false
+	}
+	if opts.IsInboundPairMatch(recVal, liveVal) {
+		return KindID, true
+	}
+	if opts.IndexIncomplete {
 		return KindNone, false
 	}
 
@@ -1473,8 +1617,44 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 		origNowLoc = now.Location()
 	}
 	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
-	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownRec(opts, sub) }) ||
-		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownLive(opts, sub) })
+	var recPairMatch, livePairMatch func(string) bool
+	if opts.IsInboundPair != nil {
+		recPairMatch = func(sub string) bool {
+			return hasInboundPairedTokenInText(sub, liveVal, true, opts.IsInboundPair)
+		}
+		livePairMatch = func(sub string) bool {
+			return hasInboundPairedTokenInText(sub, recVal, false, opts.IsInboundPair)
+		}
+	}
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownRec(opts, sub) }, recPairMatch) ||
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownLive(opts, sub) }, livePairMatch)
+}
+
+func hasInboundPairedTokenInText(sub, otherVal string, subIsRec bool, isPair func(rec, live string) bool) bool {
+	if isPair == nil || sub == "" || otherVal == "" {
+		return false
+	}
+	if subIsRec {
+		if isPair(sub, otherVal) {
+			return true
+		}
+	} else if isPair(otherVal, sub) {
+		return true
+	}
+	matched := false
+	extractKnownTokens(otherVal, false, func(tok string) {
+		if matched || tok == "" {
+			return
+		}
+		if subIsRec {
+			if isPair(sub, tok) {
+				matched = true
+			}
+		} else if isPair(tok, sub) {
+			matched = true
+		}
+	})
+	return matched
 }
 
 func containsBoundedDateToken(s, tok string, fold bool) bool {
@@ -1497,7 +1677,7 @@ func containsBoundedDateToken(s, tok string, fold bool) bool {
 	return false
 }
 
-func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, check func(string) bool) bool {
+func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, check func(string) bool, pairMatch func(string) bool) bool {
 	if diffLo >= diffHi {
 		return false
 	}
@@ -1540,6 +1720,9 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, 
 	}
 	differs := func(sub string) bool {
 		if len(sub) > MaxJWTLen || !check(sub) || strings.Contains(otherVal, sub) {
+			return false
+		}
+		if pairMatch != nil && pairMatch(sub) {
 			return false
 		}
 		// Do not refuse on a known piece when the other side carries the same
@@ -1612,7 +1795,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	for k, rv := range recKV {
 		lv, exists := liveKV[k]
 		if !exists {
-			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownRec(opts, sub) })) {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownRec(opts, sub) }, nil)) {
 				return true
 			}
 			continue
@@ -1626,7 +1809,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	}
 	for k, lv := range liveKV {
 		if _, exists := recKV[k]; !exists {
-			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownLive(opts, sub) })) {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownLive(opts, sub) }, nil)) {
 				return true
 			}
 		}
@@ -4717,6 +4900,12 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return VerdictDifferent, KindNone, ""
 	}
+	// (1a) Templatized inbound request pair (whole or composite): accepted
+	// before the known-value check so substituted request IDs pass while any
+	// unrelated ID in the same request stays refused.
+	if opts.IsInboundPairMatch(recVal, liveVal) {
+		return VerdictAppMinted, KindID, ""
+	}
 	// (1b) Pure reordering of a comma-separated list of short numbers carries
 	// the exact same multiset of IDs with nothing swapped in from elsewhere, so
 	// keep it VerdictUnclear before both whole-value and piece-by-piece known
@@ -4750,11 +4939,23 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	}
 	// (1d) Unified calendar-period rule and near-clock YYYYMMDD rule run
 	// BEFORE the known check (excluding non-calendar field names). Non-known
-	// both-today YYYYMMDD values pass through to Step (3) MatchTimestamp so
-	// they stay VerdictAppMinted like ISO dates today.
+	// both-today YYYYMMDD and current-hour YYYYMMDDHH values pass through to
+	// Step (3) MatchTimestamp so they stay VerdictAppMinted like ISO dates today.
 	if isCalendarPeriodClockPair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		if len(recVal) == 10 && len(liveVal) == 10 && !isKnownPair(opts, recVal, liveVal) {
+			origNowLoc := time.Local
+			now := opts.Now
+			if now.IsZero() {
+				now = time.Now().UTC()
+			} else {
+				origNowLoc = now.Location()
+			}
+			if isCompactDateHourCurrentConsistent(recVal, liveVal, opts.RecordedAt, now, origNowLoc) {
+				goto afterCompactDateCheck
+			}
 		}
 		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
 	}
@@ -4766,6 +4967,7 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 			return VerdictUnclear, KindNone, "compact calendar date within 400 days of clock"
 		}
 	}
+afterCompactDateCheck:
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation (passes through recognized matching below) and both-today
 	// plain dates (recorded and live are each TODAY of their own clock ->
@@ -4781,6 +4983,22 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 			}
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
+	}
+
+	// (2b) Equal leading signs ('-' on both or '+' on both) on numeric values:
+	// strip the equal sign and judge the unsigned pair through the normal judge
+	// (after checking Step 2 known status on the original signed values).
+	if depth < 4 && len(recVal) >= 2 && len(liveVal) >= 2 &&
+		(recVal[0] == '-' || recVal[0] == '+') && recVal[0] == liveVal[0] &&
+		isUnsignedNumber(recVal[1:]) && isUnsignedNumber(liveVal[1:]) {
+		v, k, msg := matchValueVerdictDepth(recVal[1:], liveVal[1:], opts, depth+1)
+		if v != VerdictAppMinted {
+			if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
+				(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+		}
+		return v, k, msg
 	}
 
 	// (3) Recognized dynamic class matching when the origin index is complete.
@@ -4862,6 +5080,28 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		}
 	}
 
+	// (6b) Numeric one-time / verification / trace codes (same length, 4 to 8
+	// digits, code-like field or key name without business qualifiers) and
+	// measured runtime numbers (duration, elapsed, latency, took, rtt, uptime,
+	// rss, with optional time-unit suffix) return VerdictUnclear after Step (2)
+	// known checks and Step (3b) repeated clear-count checks, before Step (7)
+	// plain-number refusal.
+	if len(recVal) == len(liveVal) && len(recVal) >= 4 && len(recVal) <= 8 &&
+		isAllDigits(recVal) && isAllDigits(liveVal) &&
+		isNumericCodeFieldName(opts.FieldName) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "numeric code value"
+	}
+	if isUnsignedNumber(recVal) && isUnsignedNumber(liveVal) &&
+		isMeasuredNumberFieldName(opts.FieldName) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "measured runtime value"
+	}
+
 	// (7) Plain numbers stay VerdictDifferent, except when one side is an
 	// unsigned ASCII digit string of length >= 7 paired with an equal-length
 	// hex ID containing at least one hex letter (a hex ID that drew only
@@ -4912,6 +5152,28 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	return VerdictUnclear, KindNone, "unrecognized changing value"
 }
 
+func isUnsignedNumber(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	digits := 0
+	dots := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+	return digits > 0
+}
+
 func isPlainNumber(s string) bool {
 	if len(s) == 0 || len(s) > 32 {
 		return false
@@ -4925,6 +5187,7 @@ func isPlainNumber(s string) bool {
 	if i >= len(s) {
 		return false
 	}
+	firstDigit := s[i]
 	digits := 0
 	dots := 0
 	for ; i < len(s); i++ {
@@ -4943,10 +5206,341 @@ func isPlainNumber(s string) bool {
 	if digits == 0 {
 		return false
 	}
-	if !hasSign && dots == 0 && digits >= 15 && digits <= 19 && s[0] != '0' {
+	if dots == 0 && digits >= 15 && digits <= 19 && firstDigit != '0' {
 		return false
 	}
-	return digits <= 14 || hasSign || dots == 1 || s[0] == '0'
+	return digits <= 14 || hasSign || dots == 1 || firstDigit == '0'
+}
+
+func isBusinessCodeQualifier(w string) bool {
+	switch w {
+	case "country", "currency", "product", "status", "error", "zip",
+		"postal", "area", "promo", "coupon", "discount":
+		return true
+	}
+	return false
+}
+
+func isNumericCodeWord(w string) bool {
+	switch w {
+	case "otp", "code", "pin", "passcode", "token",
+		"verification", "verify", "nonce", "stan", "trace":
+		return true
+	}
+	return false
+}
+
+func stripArraySubscripts(s string) string {
+	if strings.IndexByte(s, '[') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inBracket := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			inBracket = true
+		case ']':
+			inBracket = false
+		default:
+			if !inBracket {
+				b.WriteByte(s[i])
+			}
+		}
+	}
+	return b.String()
+}
+
+func isDelimitedKeyIDSegment(seg string) bool {
+	if seg == "" {
+		return true
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c == '@' || c == '+' || (c >= '0' && c <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
+// isNumericCodeFieldName reports whether fieldName (or the last non-ID label
+// of a delimited key such as "otp:+919800000001", "OTP:alice@example.com", or
+// "auth:pin:42") names a one-time / verification / trace code field, excluding
+// business qualifiers paired with "code" (e.g. country_code, postalCode,
+// order.status_code, country:code).
+func isNumericCodeFieldName(fieldName string) bool {
+	s := strings.TrimSpace(stripArraySubscripts(fieldName))
+	if s == "" {
+		return false
+	}
+	var leafSeg string
+	var prevSeg string
+	if strings.ContainsAny(s, ":/") {
+		rawSegs := strings.FieldsFunc(s, func(r rune) bool { return r == ':' || r == '/' })
+		kept := make([]string, 0, len(rawSegs))
+		for _, seg := range rawSegs {
+			seg = strings.TrimSpace(seg)
+			if seg == "" {
+				continue
+			}
+			kept = append(kept, seg)
+		}
+		for len(kept) > 0 && isDelimitedKeyIDSegment(kept[len(kept)-1]) {
+			kept = kept[:len(kept)-1]
+		}
+		if len(kept) == 0 {
+			return false
+		}
+		leafSeg = kept[len(kept)-1]
+		if len(kept) >= 2 {
+			prevSeg = kept[len(kept)-2]
+		}
+		if dot := strings.LastIndexByte(leafSeg, '.'); dot >= 0 && dot+1 < len(leafSeg) {
+			prevSeg = leafSeg[:dot]
+			leafSeg = leafSeg[dot+1:]
+		}
+	} else {
+		leafSeg = s
+		if dot := strings.LastIndexByte(s, '.'); dot >= 0 && dot+1 < len(s) {
+			prevSeg = s[:dot]
+			leafSeg = s[dot+1:]
+		}
+	}
+	leafWords := splitIdentifierWords(leafSeg)
+	if len(leafWords) == 0 {
+		return false
+	}
+	last := leafWords[len(leafWords)-1]
+	if !isNumericCodeWord(last) {
+		return false
+	}
+	if last == "token" && isStoredEntityTokenField(leafWords) {
+		return false
+	}
+	if last == "code" {
+		for _, w := range leafWords[:len(leafWords)-1] {
+			if isBusinessCodeQualifier(w) {
+				return false
+			}
+		}
+		if len(leafWords) == 1 && prevSeg != "" {
+			prevWords := splitIdentifierWords(prevSeg)
+			if len(prevWords) > 0 && isBusinessCodeQualifier(prevWords[len(prevWords)-1]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isMeasuredBaseWord(w string) bool {
+	switch w {
+	case "duration", "elapsed", "latency", "took", "rtt", "uptime", "rss":
+		return true
+	}
+	return false
+}
+
+func isMeasuredTimeUnitWord(w string) bool {
+	switch w {
+	case "ms", "millis", "ns", "nanos", "us", "micros":
+		return true
+	}
+	return false
+}
+
+// isMeasuredNumberFieldName reports whether fieldName ends with a runtime
+// measurement word (duration, elapsed, latency, took, rtt, uptime, rss) or a
+// time-unit suffix (_ms, Ms, Millis, _ns, Nanos, _us, Us, Micros) immediately
+// preceded by one of those measurement words.
+func isMeasuredNumberFieldName(fieldName string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	last := words[len(words)-1]
+	if isMeasuredBaseWord(last) {
+		return true
+	}
+	if len(words) >= 2 && isMeasuredTimeUnitWord(last) && isMeasuredBaseWord(words[len(words)-2]) {
+		return true
+	}
+	return false
+}
+
+func dateArrayInt(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case int32:
+		return int64(x), true
+	case int16:
+		return int64(x), true
+	case int8:
+		return int64(x), true
+	case uint:
+		if uint64(x) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(x), true
+	case uint64:
+		if x > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(x), true
+	case uint32:
+		return int64(x), true
+	case uint16:
+		return int64(x), true
+	case uint8:
+		return int64(x), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x < -1e15 || x > 1e15 {
+			return 0, false
+		}
+		return int64(x), true
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < -1e15 || f > 1e15 {
+			return 0, false
+		}
+		return int64(f), true
+	case json.Number:
+		n, err := strconv.ParseInt(x.String(), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func parseDateArrayParts(arr []any) (y, mo, d, h, mi, sec, nsec, n int, ok bool) {
+	n = len(arr)
+	if n < 3 || n > 7 {
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	var vals [7]int64
+	for i := 0; i < n; i++ {
+		v, valid := dateArrayInt(arr[i])
+		if !valid {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		vals[i] = v
+	}
+	if vals[0] < 1970 || vals[0] > 2100 || vals[1] < 1 || vals[1] > 12 {
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	y, mo = int(vals[0]), int(vals[1])
+	if vals[2] < 1 || vals[2] > int64(daysInCalendarMonth(y, mo)) {
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	d = int(vals[2])
+	if n >= 4 {
+		if vals[3] < 0 || vals[3] > 23 {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		h = int(vals[3])
+	}
+	if n >= 5 {
+		if vals[4] < 0 || vals[4] > 59 {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		mi = int(vals[4])
+	}
+	if n >= 6 {
+		if vals[5] < 0 || vals[5] > 59 {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		sec = int(vals[5])
+	}
+	if n >= 7 {
+		if vals[6] < 0 || vals[6] > 999999999 {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
+		}
+		nsec = int(vals[6])
+	}
+	return y, mo, d, h, mi, sec, nsec, n, true
+}
+
+func formatDatePartsISO(y, mo, d, h, mi, sec, nsec int, withTime bool) string {
+	var buf [29]byte
+	buf[0] = byte('0' + (y/1000)%10)
+	buf[1] = byte('0' + (y/100)%10)
+	buf[2] = byte('0' + (y/10)%10)
+	buf[3] = byte('0' + y%10)
+	buf[4] = '-'
+	buf[5] = byte('0' + mo/10)
+	buf[6] = byte('0' + mo%10)
+	buf[7] = '-'
+	buf[8] = byte('0' + d/10)
+	buf[9] = byte('0' + d%10)
+	if !withTime {
+		return string(buf[:10])
+	}
+	buf[10] = 'T'
+	buf[11] = byte('0' + h/10)
+	buf[12] = byte('0' + h%10)
+	buf[13] = ':'
+	buf[14] = byte('0' + mi/10)
+	buf[15] = byte('0' + mi%10)
+	buf[16] = ':'
+	buf[17] = byte('0' + sec/10)
+	buf[18] = byte('0' + sec%10)
+	buf[19] = '.'
+	v := nsec
+	for i := 28; i >= 20; i-- {
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[:])
+}
+
+// FormatDateArray formats a Jackson-style integer date/datetime array
+// ([Y, M, D] or [Y, M, D, h, m, s, ns], 3 to 7 valid Gregorian calendar
+// integers with year in 1970..2100 and missing trailing parts defaulted to 0)
+// as an ISO-8601 date ("2006-01-02") or naive ISO-8601 datetime
+// ("2006-01-02T15:04:05.000000000").
+func FormatDateArray(arr []any) (string, bool) {
+	y, mo, d, h, mi, sec, nsec, n, ok := parseDateArrayParts(arr)
+	if !ok {
+		return "", false
+	}
+	return formatDatePartsISO(y, mo, d, h, mi, sec, nsec, n >= 4), true
+}
+
+// MatchDateArrayVerdict compares two Jackson-style integer date/datetime arrays
+// (3 to 7 integers each, year in 1970..2100). When both sides are valid date
+// arrays, both are normalized to the same ISO format ("2006-01-02" when both
+// have length 3, or "2006-01-02T15:04:05.000000000" when either side has
+// length >= 4) and judged once via MatchFieldValueVerdict. Returns
+// matched=false when either side is not a valid date array.
+func MatchDateArrayVerdict(rec, live []any, opts Options) (Verdict, Kind, string, bool) {
+	ry, rmo, rd, rh, rmi, rsec, rnsec, rn, ok1 := parseDateArrayParts(rec)
+	if !ok1 {
+		return VerdictDifferent, KindNone, "", false
+	}
+	ly, lmo, ld, lh, lmi, lsec, lnsec, ln, ok2 := parseDateArrayParts(live)
+	if !ok2 {
+		return VerdictDifferent, KindNone, "", false
+	}
+	withTime := rn >= 4 || ln >= 4
+	recISO := formatDatePartsISO(ry, rmo, rd, rh, rmi, rsec, rnsec, withTime)
+	liveISO := formatDatePartsISO(ly, lmo, ld, lh, lmi, lsec, lnsec, withTime)
+	if recISO == liveISO {
+		return VerdictAppMinted, KindTimestamp, "", true
+	}
+	v, k, msg := MatchFieldValueVerdict(opts.FieldName, recISO, liveISO, opts)
+	return v, k, msg, true
 }
 
 // isHexIDDigitsOnlyPair reports whether one side is an unsigned ASCII digit
@@ -5691,11 +6285,12 @@ func classifyEphemeralContainerAddressPair(recVal, liveVal string) (ephemeralPai
 const (
 	dateMaskPlaceholder        = "\x00<DATE>\x00"
 	compactDateMaskPlaceholder = "\x00<CDATE>\x00"
+	compactDateHourPlaceholder = "\x00<CDH>\x00"
 	compactYMMaskPlaceholder   = "\x00<CYM>\x00"
 )
 
 func isPureDateMask(s string) bool {
-	return s == dateMaskPlaceholder || s == compactDateMaskPlaceholder || s == compactYMMaskPlaceholder
+	return s == dateMaskPlaceholder || s == compactDateMaskPlaceholder || s == compactDateHourPlaceholder || s == compactYMMaskPlaceholder
 }
 
 func isASCIIAlnumByte(c byte) bool {
@@ -5816,11 +6411,15 @@ func maskEmbeddedDates(s string, clock time.Time, includeTime, allowCompact bool
 				}
 			}
 		}
-		// Mask compact YYYYMMDD (within 400 days) and YYYYMM (within 24 months)
-		// near clock inside filenames/paths while leaving far-from-clock numeric
-		// IDs untouched.
+		// Mask compact YYYYMMDDHH (within 400 days), YYYYMMDD (within 400 days),
+		// and YYYYMM (within 24 months) near clock inside filenames/paths/keys
+		// while leaving far-from-clock numeric IDs untouched.
 		if matchedLen == 0 && allowCompact && !clock.IsZero() {
-			if i+8 <= len(s) && (i+8 == len(s) || !isASCIIAlnumByte(s[i+8])) &&
+			if i+10 <= len(s) && (i+10 == len(s) || !isASCIIAlnumByte(s[i+10])) &&
+				isCompactDateHourWithinWindow(s[i:i+10], clock, MaxRelativeTimeOffset) {
+				matchedLen = 10
+				placeholder = compactDateHourPlaceholder
+			} else if i+8 <= len(s) && (i+8 == len(s) || !isASCIIAlnumByte(s[i+8])) &&
 				isCompactDateWithinWindow(s[i:i+8], clock, MaxRelativeTimeOffset) {
 				matchedLen = 8
 				placeholder = compactDateMaskPlaceholder
@@ -6213,6 +6812,9 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			if rp == lp {
 				continue
 			}
+			if opts.IsInboundPairMatch(rp, lp) {
+				continue
+			}
 			knownR := len(rp) <= MaxJWTLen && isKnownRec(opts, rp)
 			knownL := !knownR && len(lp) <= MaxJWTLen && isKnownLive(opts, lp)
 			if !knownR && !knownL {
@@ -6325,6 +6927,18 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			continue
 		}
 		if isKnownRec(opts, tok) {
+			if opts.IsInboundPair != nil {
+				paired := false
+				for _, lt := range liveToks {
+					if opts.IsInboundPair(tok, lt) {
+						paired = true
+						break
+					}
+				}
+				if paired {
+					continue
+				}
+			}
 			if hasMaskedMatchInLive(tok) {
 				continue
 			}
@@ -6336,6 +6950,18 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			continue
 		}
 		if isKnownLive(opts, tok) {
+			if opts.IsInboundPair != nil {
+				paired := false
+				for _, rt := range recToks {
+					if opts.IsInboundPair(rt, tok) {
+						paired = true
+						break
+					}
+				}
+				if paired {
+					continue
+				}
+			}
 			if hasMaskedMatchInRec(tok) {
 				continue
 			}
@@ -6406,7 +7032,15 @@ func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isT
 		return false
 	case []any:
 		l, ok := lv.([]any)
-		if !ok || len(r) != len(l) {
+		if !ok {
+			return true
+		}
+		subOpts := opts
+		subOpts.FieldName = fieldName
+		if v, _, _, matched := MatchDateArrayVerdict(r, l, subOpts); matched {
+			return v == VerdictDifferent
+		}
+		if len(r) != len(l) {
 			return true
 		}
 		for i := range r {
