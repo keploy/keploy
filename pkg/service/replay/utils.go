@@ -2267,20 +2267,210 @@ type TestFailure struct {
 	MismatchReport *models.MockMismatchReport
 }
 
+const (
+	defaultMaxFailureEntries = 2048
+	defaultMaxFailureBytes   = 8 << 20 // 8 MiB
+	defaultMaxUnmadeEntries  = 2048
+	defaultMaxUnmadeBytes    = 8 << 20 // 8 MiB
+)
+
 type TestFailureStore struct {
-	mu          sync.Mutex
-	failures    []TestFailure
-	unmadeCalls map[[2]string][]TestFailure
+	mu                     sync.Mutex
+	failures               []TestFailure
+	failureBytes           int
+	droppedMappingFailures int
+	droppedUnmatchedCalls  int
+	maxFailureEntries      int
+	maxFailureBytes        int
+
+	unmadeCalls           map[[2]string][]TestFailure
+	unmadeDroppedByKey    map[[2]string]int
+	unmadeDroppedOverflow int
+	unmadeEntryCount      int
+	unmadeByteCount       int
+	maxUnmadeEntries      int
+	maxUnmadeBytes        int
 }
 
 func NewTestFailureStore() *TestFailureStore {
+	return NewBoundedTestFailureStore(
+		defaultMaxFailureEntries,
+		defaultMaxFailureBytes,
+		defaultMaxUnmadeEntries,
+		defaultMaxUnmadeBytes,
+	)
+}
+
+// NewBoundedTestFailureStore constructs a TestFailureStore with explicit entry
+// and byte bounds. Any non-positive bound falls back to its package default.
+func NewBoundedTestFailureStore(maxFailureEntries, maxFailureBytes, maxUnmadeEntries, maxUnmadeBytes int) *TestFailureStore {
+	if maxFailureEntries <= 0 {
+		maxFailureEntries = defaultMaxFailureEntries
+	}
+	if maxFailureBytes <= 0 {
+		maxFailureBytes = defaultMaxFailureBytes
+	}
+	if maxUnmadeEntries <= 0 {
+		maxUnmadeEntries = defaultMaxUnmadeEntries
+	}
+	if maxUnmadeBytes <= 0 {
+		maxUnmadeBytes = defaultMaxUnmadeBytes
+	}
 	return &TestFailureStore{
-		failures:    make([]TestFailure, 0),
-		unmadeCalls: make(map[[2]string][]TestFailure),
+		failures:          make([]TestFailure, 0),
+		maxFailureEntries: maxFailureEntries,
+		maxFailureBytes:   maxFailureBytes,
+		unmadeCalls:       make(map[[2]string][]TestFailure),
+		maxUnmadeEntries:  maxUnmadeEntries,
+		maxUnmadeBytes:    maxUnmadeBytes,
 	}
 }
 
+func (tfs *TestFailureStore) failureLimits() (entries, bytes int) {
+	entries = tfs.maxFailureEntries
+	if entries <= 0 {
+		entries = defaultMaxFailureEntries
+	}
+	bytes = tfs.maxFailureBytes
+	if bytes <= 0 {
+		bytes = defaultMaxFailureBytes
+	}
+	return entries, bytes
+}
+
+func (tfs *TestFailureStore) unmadeLimits() (entries, bytes int) {
+	entries = tfs.maxUnmadeEntries
+	if entries <= 0 {
+		entries = defaultMaxUnmadeEntries
+	}
+	bytes = tfs.maxUnmadeBytes
+	if bytes <= 0 {
+		bytes = defaultMaxUnmadeBytes
+	}
+	return entries, bytes
+}
+
+func estimateStringSliceBytes(ss []string) int {
+	n := len(ss) * 16
+	for _, s := range ss {
+		n += len(s)
+	}
+	return n
+}
+
+func estimateTestFailureBytes(f TestFailure) int {
+	n := 128 + len(f.TestSetID) + len(f.TestID) + len(f.FailureReason)
+	n += estimateStringSliceBytes(f.ExpectedMocks)
+	n += estimateStringSliceBytes(f.ActualMocks)
+	if r := f.MismatchReport; r != nil {
+		n += 256 +
+			len(r.Protocol) +
+			len(r.ActualSummary) +
+			len(r.PathTag) +
+			len(r.HostTag) +
+			len(r.Operation) +
+			len(r.Command) +
+			len(r.Destination) +
+			len(r.ClosestMock) +
+			len(r.Diff) +
+			len(r.NextSteps) +
+			len(r.MatchPhase) +
+			len(r.DestinationScope) +
+			len(r.ClosestMockReq) +
+			len(r.ReceivedReq) +
+			len(r.MissKind) +
+			len(r.Given) +
+			len(r.VariableWhy) +
+			len(r.BackgroundRule) +
+			len(r.Reason) +
+			len(r.WriteKind) +
+			len(r.RecordedIn) +
+			len(r.Earlier) +
+			len(r.TrailsOf)
+		for _, fd := range r.FieldDiffs {
+			n += 64 + len(fd.Path) + len(fd.Kind) + len(fd.Expected) + len(fd.Actual)
+		}
+		n += estimateStringSliceBytes(r.Differs)
+		for _, fr := range r.FieldReasons {
+			n += 32 + len(fr.Field) + len(fr.Why)
+		}
+		n += estimateStringSliceBytes(r.VariablePlaces)
+		n += estimateStringSliceBytes(r.BoundIn)
+		n += estimateStringSliceBytes(r.SkippedReads)
+		for _, bb := range r.BackgroundBound {
+			n += 96 + len(bb.Recording) + len(bb.Place) + len(bb.Variable) + len(bb.BoundMock) + len(bb.BoundPlace) + len(bb.BoundTest)
+		}
+		if r.Source != nil {
+			n += 64 + len(r.Source.Clock) + len(r.Source.Comm) + len(r.Source.Exe) + len(r.Source.Unnamed)
+		}
+		if r.Repeat != nil {
+			n += 64 + len(r.Repeat.Mock) + len(r.Repeat.Test)
+		}
+	}
+	return n
+}
+
+func (tfs *TestFailureStore) appendFailureLocked(f TestFailure, isUnmatched bool) {
+	maxEntries, maxBytes := tfs.failureLimits()
+	sz := estimateTestFailureBytes(f)
+	if len(tfs.failures) >= maxEntries || tfs.failureBytes+sz > maxBytes {
+		if isUnmatched {
+			tfs.droppedUnmatchedCalls++
+		} else {
+			tfs.droppedMappingFailures++
+		}
+		return
+	}
+	tfs.failures = append(tfs.failures, f)
+	tfs.failureBytes += sz
+}
+
+// DroppedFailures reports the total number of failures dropped from the
+// in-memory store because either the entry or byte limit was reached.
+func (tfs *TestFailureStore) DroppedFailures() int {
+	if tfs == nil {
+		return 0
+	}
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	return tfs.droppedMappingFailures + tfs.droppedUnmatchedCalls
+}
+
+// DroppedUnmatchedCalls reports the number of unmatched outgoing-call failures
+// dropped due to the store's entry or byte limit.
+func (tfs *TestFailureStore) DroppedUnmatchedCalls() int {
+	if tfs == nil {
+		return 0
+	}
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	return tfs.droppedUnmatchedCalls
+}
+
+func (tfs *TestFailureStore) droppedMappingCount() int {
+	if tfs == nil {
+		return 0
+	}
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	return tfs.droppedMappingFailures
+}
+
+// FailureBytes reports the estimated byte size currently retained in the
+// failures slice.
+func (tfs *TestFailureStore) FailureBytes() int {
+	if tfs == nil {
+		return 0
+	}
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	return tfs.failureBytes
+}
+
 func (tfs *TestFailureStore) AddFailure(testSetID, testID string, expectedMocks, actualMocks []string) {
+	if tfs == nil {
+		return
+	}
 	tfs.mu.Lock()
 	defer tfs.mu.Unlock()
 
@@ -2290,7 +2480,7 @@ func (tfs *TestFailureStore) AddFailure(testSetID, testID string, expectedMocks,
 		ExpectedMocks: expectedMocks,
 		ActualMocks:   actualMocks,
 	}
-	tfs.failures = append(tfs.failures, failure)
+	tfs.appendFailureLocked(failure, false)
 }
 
 // AddUnmatchedCallForTest records a mock-not-found error fetched via the
@@ -2298,6 +2488,9 @@ func (tfs *TestFailureStore) AddFailure(testSetID, testID string, expectedMocks,
 // HTTP agent transport whose error channel is nil) so it appears in the
 // end-of-run mock mismatch report alongside channel-sourced failures.
 func (tfs *TestFailureStore) AddUnmatchedCallForTest(testSetID string, testCaseID string, call models.UnmatchedCall) {
+	if tfs == nil {
+		return
+	}
 	tfs.mu.Lock()
 	defer tfs.mu.Unlock()
 
@@ -2356,7 +2549,7 @@ func (tfs *TestFailureStore) AddUnmatchedCallForTest(testSetID string, testCaseI
 			Repeat:                call.Repeat.Clone(),
 		},
 	}
-	tfs.failures = append(tfs.failures, failure)
+	tfs.appendFailureLocked(failure, true)
 }
 
 func (tfs *TestFailureStore) GetFailures() []TestFailure {
@@ -2636,7 +2829,8 @@ func formatOutgoingCallText(r *models.MockMismatchReport) (text string, emptySum
 // PrintMappingDiffs prints mapping-only divergence notes on w for rows that
 // have no outgoing-call MismatchReport.
 func (tfs *TestFailureStore) PrintMappingDiffs(w io.Writer, rows []TestFailure) {
-	if w == nil || len(rows) == 0 {
+	droppedMapping := tfs.droppedMappingCount()
+	if w == nil || (len(rows) == 0 && droppedMapping == 0) {
 		return
 	}
 	headerPrinted := false
@@ -2665,6 +2859,13 @@ func (tfs *TestFailureStore) PrintMappingDiffs(w io.Writer, rows []TestFailure) 
 		if len(extraMocks) > 0 {
 			_, _ = fmt.Fprintf(w, "  Unexpected mocks consumed: %s\n", strings.Join(extraMocks, ", "))
 		}
+	}
+	if droppedMapping > 0 {
+		if !headerPrinted {
+			_, _ = fmt.Fprintln(w, "\n=========================== MOCK MAPPING DIFFS ===========================")
+			headerPrinted = true
+		}
+		_, _ = fmt.Fprintf(w, "... (%d additional mapping failure(s) omitted due to in-memory store limit)\n", droppedMapping)
 	}
 	if headerPrinted {
 		_, _ = fmt.Fprintln(w)
@@ -2731,7 +2932,9 @@ func (tfs *TestFailureStore) PrintOutgoingDiffTable(w io.Writer, rows []TestFail
 		seen[key] = len(out)
 		out = append(out, row)
 	}
-	if len(out) == 0 {
+	droppedUnmatched := tfs.DroppedUnmatchedCalls()
+	droppedUnmade := tfs.DroppedUnmadeOutgoingCalls()
+	if len(out) == 0 && droppedUnmatched == 0 && droppedUnmade == 0 {
 		return
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -2744,12 +2947,20 @@ func (tfs *TestFailureStore) PrintOutgoingDiffTable(w io.Writer, rows []TestFail
 		return out[i].fields < out[j].fields
 	})
 	_, _ = fmt.Fprintln(w, "\n=========================== OUTGOING CALL DIFFS ===========================")
-	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TEST\tCALL\tCOUNT\tFIELDS")
-	for _, row := range out {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\tx%d\t%s\n", row.test, row.call, row.count, row.fields)
+	if len(out) > 0 {
+		tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "TEST\tCALL\tCOUNT\tFIELDS")
+		for _, row := range out {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\tx%d\t%s\n", row.test, row.call, row.count, row.fields)
+		}
+		_ = tw.Flush()
 	}
-	_ = tw.Flush()
+	if droppedUnmatched > 0 {
+		_, _ = fmt.Fprintf(w, "... (%d additional unmatched outgoing call(s) omitted due to in-memory store limit)\n", droppedUnmatched)
+	}
+	if droppedUnmade > 0 {
+		_, _ = fmt.Fprintf(w, "... (%d additional unmade outgoing call(s) omitted due to in-memory store limit)\n", droppedUnmade)
+	}
 	_, _ = fmt.Fprintln(w)
 }
 
@@ -2804,8 +3015,9 @@ func (tfs *TestFailureStore) PrintFailuresTable(w io.Writer) {
 	}
 	tfs.mu.Lock()
 	rows := append([]TestFailure(nil), tfs.failures...)
+	dropped := tfs.droppedMappingFailures + tfs.droppedUnmatchedCalls
 	tfs.mu.Unlock()
-	if len(rows) == 0 {
+	if len(rows) == 0 && dropped == 0 {
 		_, _ = fmt.Fprintln(w, "No test failures recorded.")
 		return
 	}
@@ -2870,7 +3082,8 @@ func failedMissDedupKey(callText string, r *models.MockMismatchReport) string {
 // deduplicating repeated identical (test, call, field values, hint) misses
 // within a test while preserving every distinct value or hint.
 func (tfs *TestFailureStore) PrintFailuresTableRows(w io.Writer, rows []TestFailure) {
-	if w == nil || len(rows) == 0 {
+	dropped := tfs.DroppedFailures()
+	if w == nil || (len(rows) == 0 && dropped == 0) {
 		return
 	}
 
@@ -2974,6 +3187,9 @@ func (tfs *TestFailureStore) PrintFailuresTableRows(w io.Writer, rows []TestFail
 				_, _ = fmt.Fprintln(w, models.RenderOutOfScopeDestinationCauses("  "))
 			}
 		}
+	}
+	if dropped > 0 {
+		_, _ = fmt.Fprintf(w, "\n... (%d additional failure(s) omitted due to in-memory store limit)\n", dropped)
 	}
 	_, _ = fmt.Fprintln(w)
 }

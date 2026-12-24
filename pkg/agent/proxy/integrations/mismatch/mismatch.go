@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
@@ -457,15 +458,45 @@ func (b *Builder) WithNextSteps(steps string) *Builder {
 	return b
 }
 
-// WithRenderedRequests attaches the FULL rendered requests for the CLI
+const (
+	// MaxRenderedRequestBytes caps each rendered request attached to a
+	// mismatch report so pathological bodies cannot bloat pending-error
+	// queues or failure stores across any protocol integration.
+	MaxRenderedRequestBytes = 4096
+	renderedTruncateSuffix  = "…(truncated)"
+)
+
+// truncateRenderedRequest enforces a rune-safe byte cap on s, appending an
+// ellipsis suffix when truncated without ever slicing inside a multi-byte
+// UTF-8 sequence.
+func truncateRenderedRequest(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	limit := maxBytes - len(renderedTruncateSuffix)
+	if limit <= 0 {
+		limit = maxBytes
+		for limit > 0 && !utf8.RuneStart(s[limit]) {
+			limit--
+		}
+		return s[:limit]
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + renderedTruncateSuffix
+}
+
+// WithRenderedRequests attaches the rendered requests for the CLI
 // side-by-side whole-mock diff: mockReq is the closest recorded mock's
 // request, receivedReq is the live request the app sent. Both must already be
 // human-rendered (one field per line, JSON pretty-printed, sensitive values
-// redacted) by the parser. FieldDiffs remain the machine-readable companion;
-// these drive the highlighted whole-request view.
+// redacted) by the parser. Each string is rune-safely capped at
+// MaxRenderedRequestBytes (4 KiB). FieldDiffs remain the machine-readable
+// companion; these drive the highlighted whole-request view.
 func (b *Builder) WithRenderedRequests(mockReq, receivedReq string) *Builder {
-	b.report.ClosestMockReq = mockReq
-	b.report.ReceivedReq = receivedReq
+	b.report.ClosestMockReq = truncateRenderedRequest(mockReq, MaxRenderedRequestBytes)
+	b.report.ReceivedReq = truncateRenderedRequest(receivedReq, MaxRenderedRequestBytes)
 	return b
 }
 
