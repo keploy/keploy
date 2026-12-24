@@ -35,6 +35,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -4639,6 +4640,13 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return VerdictDifferent, KindNone, ""
 	}
+	// (1b) Pure reordering of a comma-separated list of short numbers carries
+	// the exact same multiset of IDs with nothing swapped in from elsewhere, so
+	// keep it VerdictUnclear before both whole-value and piece-by-piece known
+	// checks.
+	if isCommaSeparatedShortNumbersPermutation(recVal, liveVal) {
+		return VerdictUnclear, KindNone, "reordered comma-separated number list"
+	}
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation which passes through recognized matching below.
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
@@ -4696,9 +4704,19 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
-	// (6) Any non-known date/time pair (including 10-digit or 13-digit epoch
-	// numbers within 400 days of their own clock regardless of field name)
-	// that did not fit MatchTimestamp returns VerdictUnclear.
+	// (6) Any non-known date, year-month, or timestamp pair (including
+	// 10-digit or 13-digit epoch numbers within 400 days of their own clock
+	// regardless of field name) that did not fit MatchTimestamp returns
+	// VerdictUnclear.
+	if isYearMonthPair(recVal, liveVal) {
+		if opts.RecordedAt.IsZero() {
+			return VerdictUnclear, KindNone, "recording has no request time"
+		}
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "unrecognized date or time value"
+	}
 	if isRecentEpoch10Or13Pair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -4717,19 +4735,22 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		}
 	}
 
-	// (7) Plain numbers stay VerdictDifferent.
-	if isPlainNumber(recVal) || isPlainNumber(liveVal) {
+	// (7) Plain numbers stay VerdictDifferent, except when one side is an
+	// unsigned ASCII digit string of length >= 7 paired with an equal-length
+	// hex ID containing at least one hex letter (a hex ID that drew only
+	// digits).
+	if (isPlainNumber(recVal) || isPlainNumber(liveVal)) && !isHexIDDigitsOnlyPair(recVal, liveVal) {
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
-	// (8) Plain words stay VerdictDifferent ONLY when BOTH sides are plain
-	// words (letters only, including camelCase/PascalCase, with optional
-	// space, '_' or '-' between words; zero digits on either side), dotted
-	// event names with equal part count and equal first part, or plain-word
-	// emails (letters only).
+	// (8) Plain words, dotted events, plain emails, and static non-app-made
+	// values (currency, cloud regions, versions, quarters, tenantA/B,
+	// delimited word-vs-number, short number lists) stay VerdictDifferent;
+	// numbered identifiers stay VerdictUnclear.
 	if (isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
 		isDottedEventPair(recVal, liveVal) ||
-		isStrictPlainWordEmailPair(recVal, liveVal) {
+		isStrictPlainWordEmailPair(recVal, liveVal) ||
+		isStaticEntityOrCodePair(recVal, liveVal) {
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
@@ -4799,6 +4820,31 @@ func isPlainNumber(s string) bool {
 		return false
 	}
 	return digits <= 14 || hasSign || dots == 1 || s[0] == '0'
+}
+
+// isHexIDDigitsOnlyPair reports whether one side is an unsigned ASCII digit
+// string of length >= 7 and the other side has the exact same length and is
+// valid ASCII hex containing at least one hex letter (a-f or A-F).
+func isHexIDDigitsOnlyPair(a, b string) bool {
+	if len(a) < 7 || len(a) != len(b) {
+		return false
+	}
+	isHexWithLetter := func(s string) bool {
+		hasLetter := false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= '0' && c <= '9' {
+				continue
+			}
+			if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+				hasLetter = true
+				continue
+			}
+			return false
+		}
+		return hasLetter
+	}
+	return (isAllDigits(a) && isHexWithLetter(b)) || (isAllDigits(b) && isHexWithLetter(a))
 }
 
 func isPlainAlphaWord(s string) bool {
@@ -4981,8 +5027,27 @@ func isStrictDelimitedAlphaPhrase(s string) bool {
 			return false
 		}
 	}
-	for _, p := range parts {
+	for i, p := range parts {
 		if !isPlainAlphaWord(p) {
+			return false
+		}
+		if i == len(parts)-1 && isK8sDaemonSetAlphaSuffix(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// isK8sDaemonSetAlphaSuffix reports whether s is a 5-byte lowercase
+// Kubernetes SafeEncodeString letter-only suffix (bcdfghjklmnpqrstvwxz),
+// excluding known short technical words such as "https".
+func isK8sDaemonSetAlphaSuffix(s string) bool {
+	if len(s) != 5 || isShortConnectorOrTechWord(s) {
+		return false
+	}
+	for i := 0; i < 5; i++ {
+		c := s[i]
+		if c < 'a' || c > 'z' || isWordVowel(c) {
 			return false
 		}
 	}
@@ -5034,14 +5099,428 @@ func splitKeyPieces(s string) []string {
 	})
 }
 
+func isASCIIDigitByte(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+func isShortDigits(s string, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isASCIIDigitByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllLowerASCII(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// isVersionToken matches API/schema version tokens such as "v1", "v2",
+// "v1beta1", "v1alpha2", "v2rc1" (2-digit cap so numbered IDs like "v1001"
+// or "user1" stay VerdictUnclear).
+func isVersionToken(s string) bool {
+	if len(s) < 2 || len(s) > 16 || (s[0] != 'v' && s[0] != 'V') {
+		return false
+	}
+	i := 1
+	for i < len(s) && isASCIIDigitByte(s[i]) {
+		i++
+	}
+	if i == 1 || i-1 > 2 {
+		return false
+	}
+	if i == len(s) {
+		return true
+	}
+	rest := strings.ToLower(s[i:])
+	for _, tag := range []string{"alpha", "beta", "rc"} {
+		if strings.HasPrefix(rest, tag) {
+			return isShortDigits(rest[len(tag):], 2)
+		}
+	}
+	return false
+}
+
+// isRegionTrailingSuffix accepts a 1-letter availability zone (e.g. "a", "b")
+// or a vowel-bearing lowercase env word (e.g. "prod", "stage", "dev") while
+// rejecting random vowel-less or pure-hex trailing tokens.
+func isRegionTrailingSuffix(s string) bool {
+	if len(s) == 1 {
+		return s[0] >= 'a' && s[0] <= 'z'
+	}
+	if len(s) < 2 || len(s) > 12 || !isAllLowerASCII(s) {
+		return false
+	}
+	return isStaticDelimitedWord(s)
+}
+
+// cloudRegionBase extracts the normalized cloud region core ("<geo>-<dir><num>"
+// or "<geo>-<dir>-<num>", e.g. "us-east1" or "us-east-1") without any
+// availability-zone letter or trailing suffix.
+func cloudRegionBase(s string) (string, bool) {
+	if len(s) < 7 || len(s) > 32 {
+		return "", false
+	}
+	low := strings.ToLower(s)
+	parts := strings.Split(low, "-")
+	if len(parts) < 2 || len(parts) > 4 {
+		return "", false
+	}
+	switch parts[0] {
+	case "us", "eu", "ap", "sa", "ca", "me", "af", "il", "cn",
+		"europe", "asia", "australia", "northamerica", "southamerica":
+	default:
+		return "", false
+	}
+	dir := parts[1]
+	// Strip optional trailing digit (e.g. "east1" -> "east" + "1").
+	dEnd := len(dir)
+	for dEnd > 0 && isASCIIDigitByte(dir[dEnd-1]) {
+		dEnd--
+	}
+	dirWord, dirNum := dir[:dEnd], dir[dEnd:]
+	switch dirWord {
+	case "east", "west", "north", "south", "central",
+		"northeast", "northwest", "southeast", "southwest":
+	default:
+		return "", false
+	}
+	if dirNum != "" {
+		if !isShortDigits(dirNum, 2) {
+			return "", false
+		}
+		base := parts[0] + "-" + dir
+		if len(parts) == 2 {
+			return base, true
+		}
+		// Optional trailing zone letter or env suffix (e.g. us-east1-b, us-east1-prod).
+		if len(parts) == 3 && isRegionTrailingSuffix(parts[2]) {
+			return base, true
+		}
+		return "", false
+	}
+	// Format "<geo>-<dir>-<num>" (e.g. us-east-1, ap-south-1, us-east-1a).
+	if len(parts) < 3 {
+		return "", false
+	}
+	numPart := parts[2]
+	if len(numPart) == 2 && isASCIIDigitByte(numPart[0]) && numPart[1] >= 'a' && numPart[1] <= 'z' {
+		if len(parts) == 3 {
+			return parts[0] + "-" + dirWord + "-" + numPart[:1], true
+		}
+		return "", false
+	}
+	if !isShortDigits(numPart, 2) {
+		return "", false
+	}
+	base := parts[0] + "-" + dirWord + "-" + numPart
+	if len(parts) == 3 || (len(parts) == 4 && isRegionTrailingSuffix(parts[3])) {
+		return base, true
+	}
+	return "", false
+}
+
+func isFiscalQuarter(s string) bool {
+	return len(s) == 6 && (s[0] == '1' || s[0] == '2') && isShortDigits(s[:4], 4) &&
+		(s[4] == 'Q' || s[4] == 'q') && s[5] >= '1' && s[5] <= '4'
+}
+
+func isCurrencyAmount(s string) bool {
+	if len(s) < 2 || len(s) > 24 {
+		return false
+	}
+	i := 0
+	for i < len(s) && i < 3 && s[i] >= 'A' && s[i] <= 'Z' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	rest := s[i:]
+	switch {
+	case strings.HasPrefix(rest, "$"):
+		rest = rest[1:]
+	case strings.HasPrefix(rest, "\u20ac"):
+		rest = rest[len("\u20ac"):]
+	case strings.HasPrefix(rest, "\u00a3"):
+		rest = rest[len("\u00a3"):]
+	case strings.HasPrefix(rest, "\u00a5"):
+		rest = rest[len("\u00a5"):]
+	case strings.HasPrefix(rest, "\u20b9"):
+		rest = rest[len("\u20b9"):]
+	default:
+		return false
+	}
+	return isPlainNumber(rest)
+}
+
+func isCommaSeparatedShortNumbers(s string) bool {
+	if len(s) < 3 || len(s) > 64 || !strings.ContainsRune(s, ',') {
+		return false
+	}
+	parts := strings.Split(s, ",")
+	if len(parts) < 2 || len(parts) > 16 {
+		return false
+	}
+	for _, p := range parts {
+		if !isShortDigits(p, 9) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCommaSeparatedShortNumbersPermutation(a, b string) bool {
+	if !isCommaSeparatedShortNumbers(a) || !isCommaSeparatedShortNumbers(b) {
+		return false
+	}
+	aParts := strings.Split(a, ",")
+	bParts := strings.Split(b, ",")
+	if len(aParts) != len(bParts) {
+		return false
+	}
+	slices.Sort(aParts)
+	slices.Sort(bParts)
+	return slices.Equal(aParts, bParts)
+}
+
+func isDifferentCommaSeparatedShortNumbersPair(a, b string) bool {
+	if !isCommaSeparatedShortNumbers(a) || !isCommaSeparatedShortNumbers(b) {
+		return false
+	}
+	return !isCommaSeparatedShortNumbersPermutation(a, b)
+}
+
+// isStaticDelimitedWord matches a real vowel-bearing ASCII word (2..24
+// letters, uniform lower/upper or TitleCase, consonant cluster <= 4) while
+// rejecting vowel-less random base36/nanoid strings (e.g. "xkmpqr", "xkpmr")
+// and pure-hex random strings >= 4 chars in either case (e.g. "abcdef",
+// "cafe", "ABCDEF", "CAFE").
+func isStaticDelimitedWord(s string) bool {
+	if len(s) < 2 || len(s) > 24 || !isPlainAlphaWord(s) {
+		return false
+	}
+	// Reject pure-hex strings of length >= 4 in either case (short hex IDs
+	// such as "req_123456" vs "req_abcdef", "REQ_123456" vs "REQ_ABCDEF",
+	// "job-4821" vs "job-cafe", or "JOB-4821" vs "JOB-CAFE").
+	if len(s) >= 4 {
+		allHexLetters := true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+				allHexLetters = false
+				break
+			}
+		}
+		if allHexLetters {
+			return false
+		}
+	}
+	hasVowel := false
+	consRun := 0
+	for i := 0; i < len(s); i++ {
+		if isWordVowel(s[i]) {
+			hasVowel = true
+			consRun = 0
+		} else {
+			consRun++
+			if consRun > 4 {
+				return false
+			}
+		}
+	}
+	return hasVowel
+}
+
+func startsWithUUID36(s string) bool {
+	if len(s) < 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if !isASCIIDigitByte(c) && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return len(s) == 36 || s[36] == '.' || s[36] == '/' || s[36] == '_' || s[36] == '-' || s[36] == ':'
+}
+
+// isWordWithSingleUpperSuffix matches short static tenant/plan/tier identifiers
+// consisting of a lowercase vowel word (3..16 letters) followed by a single
+// uppercase label (e.g. "tenantA"/"tenantB", "planA"/"planB", "acctA"/"custB").
+// Kept strictly outside isPascalOrCamelWord so random 21-22 char tokens in
+// MatchIDOrToken are unaffected.
+func isWordWithSingleUpperSuffix(s string) bool {
+	if len(s) < 4 || len(s) > 17 {
+		return false
+	}
+	last := s[len(s)-1]
+	if last < 'A' || last > 'Z' {
+		return false
+	}
+	stem := s[:len(s)-1]
+	if !isAllLowerASCII(stem) {
+		return false
+	}
+	for i := 0; i < len(stem); i++ {
+		if isWordVowel(stem[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPlainWordWithUUIDSuffixPair catches cross-tenant keys such as
+// "tenantA_<uuid>" vs "tenantB_<uuid>" or "tenantA_<uuid>.txt" vs
+// "tenantB_<uuid>.txt" where a differing plain-word prefix (including
+// tenantA/tenantB) sits immediately before a delimiter + UUID.
+func isPlainWordWithUUIDSuffixPair(a, b string) bool {
+	if len(a) < 38 || len(b) < 38 || len(a) > 128 || len(b) > 128 {
+		return false
+	}
+	if strings.ContainsAny(a, " \t\r\n") || strings.ContainsAny(b, " \t\r\n") {
+		return false
+	}
+	cutAtUUID := func(s string) (prefix string, sep byte, tail string, ok bool) {
+		for i := 1; i+37 <= len(s); i++ {
+			c := s[i]
+			if c != '_' && c != '-' && c != ':' && c != '/' {
+				continue
+			}
+			if startsWithUUID36(s[i+1:]) {
+				return s[:i], c, s[i+1+36:], true
+			}
+		}
+		return "", 0, "", false
+	}
+	rp, rSep, rTail, rok := cutAtUUID(a)
+	lp, lSep, lTail, lok := cutAtUUID(b)
+	if !rok || !lok || rSep != lSep || rTail != lTail || rp == lp {
+		return false
+	}
+	isWord := func(s string) bool {
+		return isStrictPlainWords(s) || isWordWithSingleUpperSuffix(s)
+	}
+	return isWord(rp) && isWord(lp)
+}
+
+// isDelimitedWordVsNumberPair matches hyphen/underscore delimited codes where
+// one position is a real vowel-bearing word against a short number while all
+// other positions are equal (e.g. "SKU-0119" vs "SKU-WRONG", "SKU-0000" vs
+// "SKU-DIFF", "SKU-0119" vs "SKU-BAD").
+//
+// Pairs differing in numbers ("order-1001" vs "order-1002", "acct_100" vs
+// "acct_200"), named-month dates ("31-Dec-2026" vs "01-Jan-2027"), prefixed
+// random hex/base36 IDs ("req_123456" vs "req_abcdef", "job-4821" vs
+// "job-cafe", "ord_049281" vs "ord_xkmpqr"), and multi-segment word diffs
+// ("happy-tiger-4821" vs "calm-fox-9103", "SKU-100-A" vs "SKU-200-B") stay
+// VerdictUnclear.
+func isDelimitedWordVsNumberPair(a, b string) bool {
+	if len(a) < 3 || len(b) < 3 || len(a) > 64 || len(b) > 64 {
+		return false
+	}
+	if strings.ContainsAny(a, " \t\r\n./:@?&=+;,{}[]\"'") || strings.ContainsAny(b, " \t\r\n./:@?&=+;,{}[]\"'") {
+		return false
+	}
+	if !strings.ContainsAny(a, "-_") || !strings.ContainsAny(b, "-_") {
+		return false
+	}
+	splitExact := func(s string) ([]string, []byte) {
+		var parts []string
+		var seps []byte
+		start := 0
+		for i := 0; i < len(s); i++ {
+			if s[i] == '-' || s[i] == '_' {
+				parts = append(parts, s[start:i])
+				seps = append(seps, s[i])
+				start = i + 1
+			}
+		}
+		parts = append(parts, s[start:])
+		return parts, seps
+	}
+	rParts, rSeps := splitExact(a)
+	lParts, lSeps := splitExact(b)
+	if len(rParts) < 2 || len(rParts) > 6 || len(rParts) != len(lParts) || len(rSeps) != len(lSeps) {
+		return false
+	}
+	for i := range rSeps {
+		if rSeps[i] != lSeps[i] {
+			return false
+		}
+	}
+	hasWordVsNum := false
+	for i := range rParts {
+		rp, lp := rParts[i], lParts[i]
+		if rp == lp {
+			if len(rp) == 0 {
+				return false
+			}
+			continue
+		}
+		rWord, lWord := isStaticDelimitedWord(rp), isStaticDelimitedWord(lp)
+		rNum, lNum := isShortDigits(rp, 9), isShortDigits(lp, 9)
+		if (rWord && lNum) || (lWord && rNum) {
+			if len(rp) == len(lp) && len(rp) >= 5 {
+				return false
+			}
+			hasWordVsNum = true
+			continue
+		}
+		return false
+	}
+	return hasWordVsNum
+}
+
+func isStaticEntityOrCodePair(recVal, liveVal string) bool {
+	if isWordWithSingleUpperSuffix(recVal) && isWordWithSingleUpperSuffix(liveVal) {
+		return true
+	}
+	if isCurrencyAmount(recVal) && isCurrencyAmount(liveVal) {
+		return true
+	}
+	if recRegion, ok1 := cloudRegionBase(recVal); ok1 {
+		if liveRegion, ok2 := cloudRegionBase(liveVal); ok2 && recRegion != liveRegion {
+			return true
+		}
+	}
+	if isVersionToken(recVal) && isVersionToken(liveVal) {
+		return true
+	}
+	if isFiscalQuarter(recVal) && isFiscalQuarter(liveVal) {
+		return true
+	}
+	if isDifferentCommaSeparatedShortNumbersPair(recVal, liveVal) {
+		return true
+	}
+	if isPlainWordWithUUIDSuffixPair(recVal, liveVal) {
+		return true
+	}
+	return isDelimitedWordVsNumberPair(recVal, liveVal)
+}
+
 func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil && opts.SeenClear == nil {
 		return false
 	}
 	// When both values split into the same number of delimited pieces, compare
 	// piece by piece so swapped known IDs (e.g. follow:A:B vs follow:B:A) are
-	// detected even when both token sets are equal. Use set comparison when
-	// piece counts differ or when differing pieces contain nested encodings.
+	// detected even when both token sets are equal.
 	recPieces := splitKeyPieces(recVal)
 	livePieces := splitKeyPieces(liveVal)
 	if len(recPieces) >= 2 && len(recPieces) == len(livePieces) {

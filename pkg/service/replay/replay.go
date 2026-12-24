@@ -4485,10 +4485,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				totalConsumedMocks.Set(m)
 			}
 			notePIIMaskedConsumed(answeredInGap)
+			r.exact.notePIIMaskedRelaxedOwned(name, answeredInGap)
 			consumptionUnread = appendOnce(consumptionUnread, name)
 			r.exact.noteShares(name, nil, err)
 			return
 		}
+		r.exact.notePIIMaskedRelaxedOwned(name, answeredInGap)
+		r.exact.notePIIMaskedRelaxed(name, early)
 		early = append(answeredInGap, early...)
 		for _, m := range early {
 			totalConsumedMocks.Set(m)
@@ -4579,6 +4582,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					totalConsumedMocks.Set(m)
 				}
 				notePIIMaskedConsumed(gap)
+				r.exact.notePIIMaskedRelaxedNamed(gap)
 			}
 			totalConsumedMocks = r.rewindConsumedForRetryCycle(totalConsumedMocks, baselineConsumedMocks, allConsumedAcrossCycles)
 			// Record's full round learns in the set's first cycle only. A
@@ -4847,8 +4851,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// its request is sent, so that a drain after the request (the
 			// transport-reset re-send gate, retryResetOnce) holds the request's
 			// consumption alone; it is the test case's, read with the rest.
+			if r.exact.isPIIMaskedRelaxed(testCase.Name) {
+				cutoff, unc := r.agentTime(time.Now().UTC())
+				r.setCalls.markPIIMaskedRelaxedFor(testCase.Name, cutoff.Add(-unc))
+			}
+			r.exact.clearPIIMaskedRelaxed(testCase.Name)
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, testCase.Name)
 			notePIIMaskedConsumed(answeredInGap)
+			r.exact.notePIIMaskedRelaxedOwned(testCase.Name, answeredInGap)
 
 			// Host and Port replacements are now handled inside SimulateHTTP/SimulateGRPC via config parameters.
 			// This ensures that replaceWith configuration takes precedence over global host/port overrides.
@@ -4896,6 +4906,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						totalConsumedMocks.Set(m)
 					}
 					notePIIMaskedConsumed(drainedConsumed)
+					r.exact.notePIIMaskedRelaxed(testCase.Name, drainedConsumed)
 					// No test's mapping reads this drain: its flagged mocks go
 					// to their owners by the release rule.
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
@@ -5013,6 +5024,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx)
 				if err == nil {
 					notePIIMaskedConsumed(consumedMocks)
+					r.exact.notePIIMaskedRelaxed(testCase.Name, consumedMocks)
 				}
 				if err == nil && exactEndErr != nil {
 					err = exactEndErr
@@ -5934,6 +5946,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				totalConsumedMocks.Set(m)
 			}
 			notePIIMaskedConsumed(gap)
+			r.exact.notePIIMaskedRelaxedNamed(gap)
 			firstCycleLearned = make(map[string]models.MockState, len(allConsumedAcrossCycles)+totalConsumedMocks.Len())
 			for k, v := range allConsumedAcrossCycles {
 				firstCycleLearned[k] = v
@@ -6140,8 +6153,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				return r.serveExactPool(runTestSetCtx, r.exact, nextExactTest(rest, nil, nil, refusedTests))
 			}
 			// Exact serving: as the main loop reads what the gap answered.
+			if r.exact.isPIIMaskedRelaxed(tc.Name) {
+				cutoff, unc := r.agentTime(time.Now().UTC())
+				r.setCalls.markPIIMaskedRelaxedFor(tc.Name, cutoff.Add(-unc))
+			}
+			r.exact.clearPIIMaskedRelaxed(tc.Name)
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, tc.Name)
 			notePIIMaskedConsumed(answeredInGap)
+			r.exact.notePIIMaskedRelaxedOwned(tc.Name, answeredInGap)
 
 			// Execute: SimulateRequest returns once response headers arrive;
 			// for streaming cases the body reader is drained later by
@@ -6179,6 +6198,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						totalConsumedMocks.Set(m)
 					}
 					notePIIMaskedConsumed(drainedConsumed)
+					r.exact.notePIIMaskedRelaxed(tc.Name, drainedConsumed)
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
 					if drainErr != nil && unreadDrain == "" {
 						unreadDrain = "what " + tc.Name + " consumed before its connection reset"
@@ -6233,6 +6253,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx)
 				if err == nil {
 					notePIIMaskedConsumed(consumedMocks)
+					r.exact.notePIIMaskedRelaxed(tc.Name, consumedMocks)
 				}
 				if err == nil && gapReadErr != nil {
 					err = gapReadErr
@@ -6496,6 +6517,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					mockNames = append(mockNames, m.Name)
 				}
 				notePIIMaskedConsumed(additionalMocks)
+				r.exact.notePIIMaskedRelaxed(tc.Name, additionalMocks)
 				noteConsumers(consumers, tc.Name, additionalMocks)
 				noteLearnedAfterEnd(learnedLate, tc.Name, additionalMocks)
 				r.exact.noteShares(tc.Name, additionalMocks, drainErr)
@@ -7179,6 +7201,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					allConsumedAcrossCycles[m.Name] = m
 				}
 				notePIIMaskedConsumed(read)
+				r.exact.notePIIMaskedRelaxedNamed(read)
 			})
 		}
 		stopDrained := false
@@ -7229,6 +7252,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						allConsumedAcrossCycles[m.Name] = m
 					}
 					notePIIMaskedConsumed(consumed)
+					r.exact.notePIIMaskedRelaxedNamed(consumed)
 				}
 				stopDrained = true
 			}
@@ -7502,6 +7526,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				allConsumedAcrossCycles[m.Name] = m
 			}
 			notePIIMaskedConsumed(late)
+			r.exact.notePIIMaskedRelaxedNamed(late)
 			carryAttr.keepWhateverTheVerdict(passingTotalConsumedMocks, "", late)
 			carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, late)
 		}

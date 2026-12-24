@@ -1415,6 +1415,12 @@ type MockState struct {
 	// per set iff at least one test was actually relaxed). Sticky-OR across
 	// multiple serves within one drain; never carried across drains.
 	PIIMaskedRelaxed bool `json:"piiMaskedRelaxed,omitempty"`
+	// PIIMaskedRelaxedTests names the open test case(s) whose strict matching
+	// was relaxed by serving this mock (from the exact serving view that read
+	// the call). Sticky-union across serves within one drain; cleared on
+	// persistent state so late-settling or undrained serves never relax another
+	// test. Empty when relaxed outside a named exact view or by an older agent.
+	PIIMaskedRelaxedTests []string `json:"piiMaskedRelaxedTests,omitempty"`
 	// DataPlane says the mock is a test mock (not Mock.IsProtocolPhase)
 	// though its Type says otherwise: a Generic exchange its recorder stated
 	// per-test keeps the type "config". Under the proven switch its
