@@ -1872,7 +1872,7 @@ func TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow(t *testing.T) {
 				return b.String()
 			}
 			recRed := makePerTest("redacted-120", "/redacted-items", buildRedacted(false, false, false), `{"ok":"red120"}`, 2*time.Second)
-			recRed.Noise = []string{"REDACTED_TOK"}
+			recRed.Noise = []string{"^REDACTED_TOK$"}
 			mmRed := stageTwoTests(t, []*models.Mock{recRed})
 			parserRed := httpint.New(zap.NewNop())
 
@@ -1946,7 +1946,7 @@ func TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow(t *testing.T) {
 			m := makePerTest(fmt.Sprintf("mask-%d", i), "/rpc", body, fmt.Sprintf(`{"op":%d}`, i), time.Duration(i)*time.Second)
 			m.Spec.ReqBodyNoise = map[string][]string{fmt.Sprintf("body.n%d", i): {}}
 			// Attach response-only m.Noise to verify strictMaskedPrint keeps indexing.
-			m.Noise = []string{"tok-secret"}
+			m.Noise = []string{"^tok-secret$"}
 			mocks = append(mocks, m)
 		}
 		mm := stageTwoTests(t, mocks)
