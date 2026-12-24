@@ -966,22 +966,43 @@ func parseMongoCommandJSON(raw string) (mongoOp, bool) {
 	if !ok || obj == nil || len(obj.fields) == 0 {
 		return mongoOp{}, false
 	}
-	cmd := obj.fields[0].key
-	if cmd == "" {
+	var op mongoOp
+	cmdIdx := -1
+	for i, f := range obj.fields {
+		if f.key == "$db" {
+			if val, ok := f.val.(string); ok {
+				op.db = val
+			}
+			continue
+		}
+		if strings.HasPrefix(f.key, "$") || f.key == "lsid" {
+			continue
+		}
+		if cmdIdx < 0 {
+			if f.key == "" {
+				return mongoOp{}, false
+			}
+			cmdIdx = i
+			op.command = f.key
+			if val, ok := f.val.(string); ok {
+				op.collection = val
+			}
+		}
+	}
+	if op.command == "" {
 		return mongoOp{}, false
 	}
-	op := mongoOp{command: cmd}
-	if val, ok := obj.fields[0].val.(string); ok {
-		op.collection = val
-	}
-	for _, f := range obj.fields[1:] {
+	for i, f := range obj.fields {
+		if i == cmdIdx {
+			continue
+		}
 		switch f.key {
 		case "$db":
 			if val, ok := f.val.(string); ok {
 				op.db = val
 			}
 		case "collection":
-			if strings.EqualFold(cmd, "getMore") && op.collection == "" {
+			if strings.EqualFold(op.command, "getMore") && op.collection == "" {
 				if val, ok := f.val.(string); ok {
 					op.collection = val
 				}

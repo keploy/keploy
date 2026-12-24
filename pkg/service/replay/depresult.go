@@ -25,6 +25,7 @@ type mockDisplayInfo struct {
 	protocol    string
 	target      string
 	destination string
+	callKey     string
 	// request is the mock's models.Mock.RequestFingerprint and recordedAt
 	// its request's time at record, for a mock whose payload is in memory.
 	request    string
@@ -106,6 +107,19 @@ func (i mockDisplayInfo) targetOf() string {
 		return i.onDisk.Target()
 	}
 	return i.target
+}
+
+// callKeyOf is the mock's canonical recorded-request call key
+// (models.MockCallKey), preferring any pre-resolved key (such as MySQL
+// prepared-statement execute resolution) before reading on-disk payloads.
+func (i mockDisplayInfo) callKeyOf() string {
+	if i.callKey != "" {
+		return i.callKey
+	}
+	if i.onDisk != nil {
+		return i.onDisk.CallKey()
+	}
+	return ""
 }
 
 // mockTargetFromSpec is models.MockTargetFromSpec: a human-meaningful

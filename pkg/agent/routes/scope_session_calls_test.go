@@ -66,10 +66,11 @@ func TestTheScopeTableHandsTheAgentTheDeclaredSessionCalls(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.True(t, models.SessionCallsDeclared(), "an unreadable declaration changed the agent's")
 
-	// With the switch off it is not read.
+	// With exact matching active by default, an empty declaration with the
+	// staging switch unset still replaces the prior session-call rules.
 	t.Setenv(provenswitch.Env, "")
 	require.Equal(t, http.StatusOK, post(table(nil)).Code)
-	require.True(t, models.SessionCallsDeclared(), "off the switch the table's declaration was installed")
+	require.False(t, models.SessionCallsDeclared(), "exact matching must install the empty declaration with the staging switch unset")
 }
 
 // orderSvc is poolSvc that notes, as each setter of the table is called,

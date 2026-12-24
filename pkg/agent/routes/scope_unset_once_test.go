@@ -60,3 +60,30 @@ func TestWithTheSwitchOffABackgroundTableInstallsItsOnceSeriesBeforeThePool(t *t
 		t.Fatalf("the agent installed %v; want the series and once series with the worker scope, before the pool", ps.order)
 	}
 }
+
+func TestWithTheSwitchOffABackgroundTableInstallsDeclaredSessionCalls(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	models.SetSessionCalls([]models.SessionCallRule{{Host: "idp.internal", Path: "/.well-known/jwks.json"}})
+	t.Cleanup(func() { models.SetSessionCalls(nil) })
+
+	ps, series, once, background := &poolSvc{}, map[string][]string{}, []string(nil), []string(nil)
+	svc := unsetBackgroundSvc{onceSvc{seriesSvc{workerSvc{ps}, &series, nil}, &once, nil}, &background}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Clear process-local rules before handling the request so the test
+		// proves the HTTP payload carried SessionCalls and the route installed them.
+		models.SetSessionCalls(nil)
+		(&Agent{logger: zap.NewNop(), svc: svc}).HandleScopeTable(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := agenthttp.New(zap.NewNop(), nil, &config.Config{Agent: config.Agent{AgentURI: srv.URL}})
+	if err := client.PushScopeTableWithBackground(context.Background(),
+		map[string][]string{".::TestAppCRUD": {"mock-0"}}, nil,
+		nil, nil, nil, nil, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	got := models.DeclaredSessionCallsToHandFor(true)
+	if got == nil || len(got.Rules) != 1 || got.Rules[0].Host != "idp.internal" {
+		t.Fatalf("agent declared session calls = %+v; want idp.internal rule installed with the staging switch unset", got)
+	}
+}

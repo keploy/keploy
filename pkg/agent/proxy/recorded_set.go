@@ -1,9 +1,23 @@
 package proxy
 
 import (
+	"sync/atomic"
+	"time"
+
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
+
+type inboundOriginState struct {
+	ks     *dynamicval.KnownSet
+	unread bool
+}
+
+type originIndexHooks struct {
+	inbound  atomic.Pointer[inboundOriginState]
+	appClock atomic.Pointer[func(time.Time) (time.Time, bool)]
+}
 
 // RangeRecordedSet implements integrations.RecordedSetRanger: the recordings
 // of kind its trees hold (per-test, session, startup), then those the agent
@@ -52,6 +66,122 @@ func (m *MockManager) RangeRecordedSet(kind models.Kind, visit func(name string,
 	return err == nil, err
 }
 
+// RangeAllRecordedSet implements integrations.AllRecordedSetRanger: visits
+// EVERY recording of the complete staged test set across all kinds (both
+// resident and on-disk mocks, each once by name), regardless of open test
+// windows or consumed state. Returns whole=false whenever no complete-set
+// source has been installed (e.g. an older proxy), the manager is closed, or
+// the source returns a load error.
+func (m *MockManager) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if m.closed.Load() {
+		return false, nil
+	}
+	m.swapMu.RLock()
+	m.exact.ofKind.mu.Lock()
+	src := m.exact.ofKind.allStaged
+	m.exact.ofKind.mu.Unlock()
+	m.swapMu.RUnlock()
+	if src == nil {
+		return false, nil
+	}
+	err := src(visit)
+	return err == nil, err
+}
+
+// SetInboundOrigin atomically installs the frozen inbound origin index for the
+// currently open test case (or marks the inbound request unread for fail-closed
+// behavior). Passing ks == nil && !unread clears the inbound origin state.
+func (m *MockManager) SetInboundOrigin(ks *dynamicval.KnownSet, unread bool) {
+	if m == nil {
+		return
+	}
+	if ks == nil && !unread {
+		m.exact.origin.inbound.Store(nil)
+		return
+	}
+	if ks != nil {
+		ks.Freeze()
+	}
+	m.exact.origin.inbound.Store(&inboundOriginState{ks: ks, unread: unread})
+}
+
+// MergeInboundOrigin merges additional inbound origin values into the open
+// test's inbound state (used by client tests that send multiple or streaming
+// ingress requests during a single open test). An unread flag stays sticky
+// until ClearInboundOrigin or SetInboundOrigin replaces it for the next test.
+func (m *MockManager) MergeInboundOrigin(ks *dynamicval.KnownSet, unread bool) {
+	if m == nil {
+		return
+	}
+	if unread {
+		m.exact.origin.inbound.Store(&inboundOriginState{ks: nil, unread: true})
+		return
+	}
+	if ks == nil {
+		return
+	}
+	for {
+		prev := m.exact.origin.inbound.Load()
+		if prev != nil && prev.unread {
+			return
+		}
+		merged := dynamicval.NewKnownSet()
+		if prev != nil && prev.ks != nil {
+			merged.MergeOutsideFrom(prev.ks)
+		}
+		merged.MergeOutsideFrom(ks)
+		merged.Freeze()
+		if m.exact.origin.inbound.CompareAndSwap(prev, &inboundOriginState{ks: merged, unread: false}) {
+			return
+		}
+	}
+}
+
+// ClearInboundOrigin clears the open test case's inbound origin state.
+func (m *MockManager) ClearInboundOrigin() {
+	if m == nil {
+		return
+	}
+	m.exact.origin.inbound.Store(nil)
+}
+
+// InboundOrigin implements integrations.InboundOriginProvider.
+func (m *MockManager) InboundOrigin() (*dynamicval.KnownSet, bool) {
+	if m == nil || m.closed.Load() {
+		return nil, true
+	}
+	st := m.exact.origin.inbound.Load()
+	if st == nil {
+		return nil, false
+	}
+	return st.ks, st.unread
+}
+
+// SetAppClock installs the application's clock reader on m (nil clears it so
+// callers fall back to host wall time).
+func (m *MockManager) SetAppClock(f func(time.Time) (time.Time, bool)) {
+	if m == nil {
+		return
+	}
+	if f == nil {
+		m.exact.origin.appClock.Store(nil)
+		return
+	}
+	m.exact.origin.appClock.Store(&f)
+}
+
+// AppClockNow implements integrations.AppClockProvider.
+func (m *MockManager) AppClockNow(real time.Time) (time.Time, bool) {
+	if m == nil {
+		return time.Time{}, false
+	}
+	fp := m.exact.origin.appClock.Load()
+	if fp == nil || *fp == nil {
+		return time.Time{}, false
+	}
+	return (*fp)(real)
+}
+
 // RangeRecordedSet is the manager's while the staging is still h's call's
 // after the range: the set the call was marked in. Once it moved, nothing is
 // visited and whole is false, so the call is never decided from the
@@ -78,6 +208,85 @@ func (h *heldScope) RangeRecordedSet(kind models.Kind, visit func(name string, l
 	return true, nil
 }
 
+// RangeAllRecordedSet forwards to MockManager while h's staging epoch has not
+// moved; returns whole=false (fail-closed) once the staging moves.
+func (h *heldScope) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if h.moved() {
+		return false, nil
+	}
+	whole, err := h.MockManager.RangeAllRecordedSet(func(name string, load func() (*models.Mock, error)) bool {
+		if h.moved() {
+			return false
+		}
+		return visit(name, load)
+	})
+	if !whole || h.moved() {
+		return false, err
+	}
+	return true, nil
+}
+
+// StagingEpoch returns h's pinned staging epoch while unchanged, 0 once
+// MockManager is closed, ElsewhereGeneration when reading in an earlier view,
+// or RestagedGeneration once the staging has moved.
+func (h *heldScope) StagingEpoch() uint64 {
+	if h == nil || h.MockManager == nil || h.closed.Load() {
+		return 0
+	}
+	if h.moved() {
+		return integrations.RestagedGeneration
+	}
+	if h.elsewhere() {
+		return h.elsewhereGen()
+	}
+	return h.g.at.Epoch
+}
+
+// RecordedSetGen delegates to the underlying MockManager WITHOUT checking
+// h.elsewhere(): a set-wide origin index built while the open test's view
+// ended stays valid for the whole staged set. Returns 0 once closed and
+// RestagedGeneration if the underlying staging actually moved.
+func (h *heldScope) RecordedSetGen() uint64 {
+	if h == nil || h.MockManager == nil || h.closed.Load() {
+		return 0
+	}
+	if h.moved() {
+		return integrations.RestagedGeneration
+	}
+	return h.MockManager.RecordedSetGen()
+}
+
+// RootMockMemDb exposes the underlying MockManager so cache invalidation
+// callbacks never retain a per-call heldScope pointer.
+func (h *heldScope) RootMockMemDb() integrations.MockMemDb {
+	if h == nil {
+		return nil
+	}
+	return h.MockManager
+}
+
+// InboundOrigin forwards to MockManager while h's staging has not moved,
+// failing closed (unread=true) once moved.
+func (h *heldScope) InboundOrigin() (*dynamicval.KnownSet, bool) {
+	if h.moved() {
+		return nil, true
+	}
+	return h.MockManager.InboundOrigin()
+}
+
+// AppClockNow forwards to MockManager.
+func (h *heldScope) AppClockNow(real time.Time) (time.Time, bool) {
+	return h.MockManager.AppClockNow(real)
+}
+
+// RootMockMemDb exposes the underlying store behind scopedMockDb.
+func (s *scopedMockDb) RootMockMemDb() integrations.MockMemDb {
+	if s == nil {
+		return nil
+	}
+	return s.MockMemDb
+}
+
 // RangeRecordedSet forwards the wrapped store's: a recording of the set is
 // what decides another's place in it, and the view's reads, not this, say
 // what answers the worker's calls.
@@ -85,8 +294,45 @@ func (s *scopedMockDb) RangeRecordedSet(kind models.Kind, visit func(name string
 	return integrations.RangeRecordedSet(s.MockMemDb, kind, visit)
 }
 
+func (s *scopedMockDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return integrations.RangeAllRecordedSet(s.MockMemDb, visit)
+}
+
+func (s *scopedMockDb) RecordedSetGen() uint64 {
+	if gen, ok := integrations.RecordedSetGenOf(s.MockMemDb); ok {
+		return gen
+	}
+	return 0
+}
+
+func (s *scopedMockDb) InboundOrigin() (*dynamicval.KnownSet, bool) {
+	return integrations.InboundOriginOf(s.MockMemDb)
+}
+
+func (s *scopedMockDb) AppClockNow(real time.Time) (time.Time, bool) {
+	if p, ok := s.MockMemDb.(integrations.AppClockProvider); ok {
+		return p.AppClockNow(real)
+	}
+	return time.Time{}, false
+}
+
 var (
-	_ integrations.RecordedSetRanger = (*MockManager)(nil)
-	_ integrations.RecordedSetRanger = (*heldScope)(nil)
-	_ integrations.RecordedSetRanger = (*scopedMockDb)(nil)
+	_ integrations.RecordedSetRanger     = (*MockManager)(nil)
+	_ integrations.RecordedSetRanger     = (*heldScope)(nil)
+	_ integrations.RecordedSetRanger     = (*scopedMockDb)(nil)
+	_ integrations.AllRecordedSetRanger  = (*MockManager)(nil)
+	_ integrations.AllRecordedSetRanger  = (*heldScope)(nil)
+	_ integrations.AllRecordedSetRanger  = (*scopedMockDb)(nil)
+	_ integrations.StagingEpochReader    = (*MockManager)(nil)
+	_ integrations.StagingEpochReader    = (*heldScope)(nil)
+	_ integrations.StagingEpochReader    = (*scopedMockDb)(nil)
+	_ integrations.RecordedSetGenReader  = (*MockManager)(nil)
+	_ integrations.RecordedSetGenReader  = (*heldScope)(nil)
+	_ integrations.RecordedSetGenReader  = (*scopedMockDb)(nil)
+	_ integrations.InboundOriginProvider = (*MockManager)(nil)
+	_ integrations.InboundOriginProvider = (*heldScope)(nil)
+	_ integrations.InboundOriginProvider = (*scopedMockDb)(nil)
+	_ integrations.AppClockProvider      = (*MockManager)(nil)
+	_ integrations.AppClockProvider      = (*heldScope)(nil)
+	_ integrations.AppClockProvider      = (*scopedMockDb)(nil)
 )

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -93,6 +94,13 @@ type scopedMockDb struct {
 	// it reuses it. A view serves one connection, whose requests are
 	// sequential.
 	lastScope string
+	// ownElsewhereGen is this view's fixed non-kept outside-pool generation
+	// (integrations.ElsewhereGeneration + seq*elsewhereStride), stamped once
+	// per view so repeated reads of the same view see the same value while
+	// distinct processes and parallel workers never collide. Stored as a plain
+	// uint64 (accessed via sync/atomic helpers) so shallow copies of
+	// scopedMockDb (e.g. HoldToRound) remain copy-safe and keep the view's gen.
+	ownElsewhereGen uint64
 }
 
 var _ integrations.AbsentNamesMatcher = (*scopedMockDb)(nil)
@@ -476,20 +484,34 @@ func (s *scopedMockDb) OutsideTestPool(kind models.Kind) (pool, ahead []*models.
 
 var _ integrations.OutsideTestPoolReader = (*scopedMockDb)(nil)
 
+func nextElsewhereGen() uint64 {
+	return integrations.ElsewhereGeneration + elsewhereGens.Add(1)*elsewhereStride
+}
+
+func (s *scopedMockDb) elsewhereGen() uint64 {
+	if g := atomic.LoadUint64(&s.ownElsewhereGen); g != 0 {
+		return g
+	}
+	fresh := nextElsewhereGen()
+	if atomic.CompareAndSwapUint64(&s.ownElsewhereGen, 0, fresh) {
+		return fresh
+	}
+	return atomic.LoadUint64(&s.ownElsewhereGen)
+}
+
 // OutsidePoolRevision forwards the wrapped store's outside-of-test pool
-// revision (integrations.OutsidePoolRevisionReader), adding this view's
-// scope-boundary version so worker scope transitions invalidate cached
-// outside-pool indexes without moving on individual consumes.
+// revision (integrations.OutsidePoolRevisionReader). When this view filters
+// recordings per process (s.live) or per parallel worker (s.src != nil) rather
+// than passing straight through under exact serving, it returns a fixed
+// per-view non-kept generation (ElsewhereGeneration + seq*elsewhereStride) so
+// repeated samples on one view match while distinct processes and parallel
+// workers never share or collide on a store-keyed outside index.
 func (s *scopedMockDb) OutsidePoolRevision(kind models.Kind) uint64 {
-	rev, ok := integrations.OutsidePoolRevision(s.MockMemDb, kind)
-	if !ok || !integrations.KeptGeneration(rev) {
-		return rev
+	if !s.passThrough() && (s.live || s.src != nil) {
+		return s.elsewhereGen()
 	}
-	v := s.viewVersion()
-	if s.live {
-		v += starts.Default.Version()
-	}
-	return rev + v
+	rev, _ := integrations.OutsidePoolRevision(s.MockMemDb, kind)
+	return rev
 }
 
 var _ integrations.OutsidePoolRevisionReader = (*scopedMockDb)(nil)
@@ -1621,6 +1643,9 @@ func (s *scopedMockDb) StagingEpoch() uint64 {
 	if p, ok := s.MockMemDb.(integrations.WindowPacer); ok {
 		return p.StagingEpoch()
 	}
+	if r, ok := s.MockMemDb.(integrations.StagingEpochReader); ok {
+		return r.StagingEpoch()
+	}
 	return 0
 }
 
@@ -2046,7 +2071,7 @@ func (p *Proxy) scopedFor(kpid uint32, mgr integrations.MockMemDb) integrations.
 		return mgr
 	}
 	if starts.Default.Active() {
-		return &scopedMockDb{MockMemDb: mgr, pid: kpid, live: true}
+		return &scopedMockDb{MockMemDb: mgr, pid: kpid, live: true, ownElsewhereGen: nextElsewhereGen()}
 	}
 	if kpid == 0 {
 		return mgr
@@ -2065,7 +2090,7 @@ func (p *Proxy) scopedFor(kpid uint32, mgr integrations.MockMemDb) integrations.
 	p.scopeSeq++
 	born := p.scopeSeq
 	p.workerScopeMu.Unlock()
-	return &scopedMockDb{MockMemDb: mgr, src: p, chain: chain, born: born}
+	return &scopedMockDb{MockMemDb: mgr, src: p, chain: chain, born: born, ownElsewhereGen: nextElsewhereGen()}
 }
 
 // WorkerViewForTest is the mock view a call from pid gets (scopedFor), for the

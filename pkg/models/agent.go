@@ -916,6 +916,13 @@ type MockFilterParams struct {
 	// explicit mappings.yaml exists (even with empty worker:/startup:) or
 	// under an exact plan, so explicit files are never overridden.
 	DeriveBackgroundFromWindows bool `json:"deriveBackgroundFromWindows,omitempty"`
+	// AppendDerivedBackground, when true alongside DeriveBackgroundFromWindows
+	// and non-empty BackgroundMocks (outside ExactStaging), tells the agent to
+	// keep the explicit BackgroundMocks entries and append capped outside-window
+	// derived background recordings (up to the derived entry/byte caps). Used
+	// for source: keploy-test mappings so hand/curated worker entries stay
+	// explicit while outside-window recordings stay bounded.
+	AppendDerivedBackground bool `json:"appendDerivedBackground,omitempty"`
 	// StartupMocks names, of BackgroundMocks, the set's plain startup:
 	// mocks (BackgroundRecording.Startup): made before the first test and
 	// covered by no declared rule. Under the proven switch alone: keploy
@@ -1010,6 +1017,13 @@ type MockFilterParams struct {
 	// agent) as a request it could not read, and refuses every value that
 	// changed in the test.
 	TestRequest *TestRequest `json:"testRequest,omitempty"`
+
+	// OpenTestRequest carries the open test case's inbound request (recorded
+	// and as sent) for exact-mode origin indexing whenever keploy test opens a
+	// test case outside the learning round (when TestRequest is nil). Older
+	// agents ignore this omitempty field cleanly without altering
+	// BeginsTestVariables or TestRequestReadHeader accounting.
+	OpenTestRequest *TestRequest `json:"openTestRequest,omitempty"`
 
 	// LearnEnded is set, in record's full round (the learn step's round,
 	// under the proven switch), on every filter of a test set's cycle after
@@ -1414,6 +1428,34 @@ const (
 	TolerateAbsentHeaderKeysAckV1     = "v1"
 )
 
+// ExactServingAckHeader is the response header by which an agent advertises on
+// /agent/health (and acknowledges on /agent/updatemockparams) that it runs
+// exact mock serving. Older agents (<= v3.13.23) omit this header; clients
+// probe /agent/health once per test set and run the entire set on the released
+// legacy path when it is absent.
+const (
+	ExactServingAckHeader = "X-Keploy-Exact-Serving"
+	ExactServingAckV1     = "exact"
+)
+
+// IsExactServingAck reports whether an X-Keploy-Exact-Serving header value
+// advertises exact mock serving.
+func IsExactServingAck(v string) bool {
+	return strings.TrimSpace(v) == ExactServingAckV1
+}
+
+// ErrExactServingAgentReplaced is returned when an agent that had previously
+// advertised exact serving responds to an exact-serving /updatemockparams
+// request without ExactServingAckHeader (indicating it was replaced mid-set
+// by an older agent).
+var ErrExactServingAgentReplaced = errors.New("keploy-agent was replaced mid-set by an older agent that does not advertise exact serving")
+
+// ErrExactServingAgentMismatch is returned when a test set fell back to the
+// released legacy path because /agent/health omitted ExactServingAckHeader,
+// but a later StoreMocks response from the same agent advertised exact serving
+// (e.g. a proxy stripped the header on /health or a newer agent answered).
+var ErrExactServingAgentMismatch = errors.New("keploy-agent advertised exact serving on StoreMocks after /agent/health omitted it; refusing to continue leniently")
+
 // ExcusedAbsentHeadersResp is the response body of
 // GET /agent/excusedabsentheaders.
 type ExcusedAbsentHeadersResp struct {
@@ -1442,6 +1484,12 @@ const (
 // does not send it, every agent released before it among them, is named as
 // one that did not say its version.
 const AgentVersionHeader = "X-Keploy-Agent-Version"
+
+// AgentClockHeader is the response header in which an agent stamps its own
+// wall-clock timestamp in Unix nanoseconds so a remote client can translate
+// local response-receipt timestamps onto the agent's clock without cross-host
+// clock skew.
+const AgentClockHeader = "X-Keploy-Agent-Clock-Ns"
 
 // UnmatchedCallsUnreadHeader is the /mockerrors response header in which an
 // agent says the list in the body is incomplete (ErrUnmatchedCallsUnread), with

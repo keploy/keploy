@@ -397,6 +397,28 @@ func (v *OnDiskView) Operation() string {
 	return v.d.display(v.skeleton(), MockOperation, "")
 }
 
+// CallKey is MockCallKey of the mock as recorded, reading its payload back on
+// demand without retaining it in memory.
+func (v *OnDiskView) CallKey() string {
+	return v.d.display(v.skeleton(), MockCallKey, "")
+}
+
+// MySQLPreparedStmtInfo returns MySQLPreparedStmtInfo of the mock as recorded,
+// reading its payload back on demand without retaining it in memory.
+func (v *OnDiskView) MySQLPreparedStmtInfo() (connID string, stmtID uint32, sqlText string, isPrepare, isExecute bool) {
+	if v == nil || v.d == nil || v.kind != MySQL {
+		return "", 0, "", false, false
+	}
+	read, err := v.d.src.LoadPayload(context.Background(), v.d.at)
+	if err != nil || read == nil {
+		return "", 0, "", false, false
+	}
+	c := *v.skeleton()
+	c.onDisk = nil
+	c.Spec = read.Spec
+	return MySQLPreparedStmtInfo(&c)
+}
+
 // RequestFingerprint is the mock's Mock.RequestFingerprint.
 func (v *OnDiskView) RequestFingerprint() string { return v.d.fingerprint }
 

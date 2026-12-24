@@ -34,14 +34,16 @@ import (
 func toSend(run *templates.Run, tc *models.TestCase) models.TestCase {
 	sent := *tc
 	sent.ExpectedRewrite = nil
-	switch tc.Kind {
-	case models.GRPC_EXPORT:
-		sent.GrpcReq = run.GRPCRequest(tc.GrpcReq)
-	default:
-		sent.HTTPReq = run.Request(tc.HTTPReq)
-		// Each value in a rendered URL is escaped for its place; the URL
-		// goes out as it stands (pkg.prepareHTTPRequest).
-		sent.HTTPReq.URLRendered = sent.HTTPReq.URL != tc.HTTPReq.URL
+	if run != nil {
+		switch tc.Kind {
+		case models.GRPC_EXPORT:
+			sent.GrpcReq = run.GRPCRequest(tc.GrpcReq)
+		default:
+			sent.HTTPReq = run.Request(tc.HTTPReq)
+			// Each value in a rendered URL is escaped for its place; the URL
+			// goes out as it stands (pkg.prepareHTTPRequest).
+			sent.HTTPReq.URLRendered = sent.HTTPReq.URL != tc.HTTPReq.URL
+		}
 	}
 	if tc.HTTPResp.Header != nil {
 		sent.HTTPResp.Header = make(map[string]string, len(tc.HTTPResp.Header))
@@ -748,7 +750,11 @@ func refusedUnsent(res models.TestResult) bool {
 // declared to use one is then asserted to send this run's value. None for a
 // set without templates, a test case that is not HTTP, or with the switch off.
 func requestVariables(run *templates.Run, tc *models.TestCase) []models.VariableBinding {
-	if !provenswitch.ExactMatching() || run == nil || run.Empty() || tc == nil || tc.Kind != models.HTTP {
+	return requestVariablesFor(run, tc, provenswitch.ExactMatching())
+}
+
+func requestVariablesFor(run *templates.Run, tc *models.TestCase, exactMatching bool) []models.VariableBinding {
+	if !exactMatching || run == nil || run.Empty() || tc == nil || tc.Kind != models.HTTP {
 		return nil
 	}
 	var out []models.VariableBinding
@@ -766,6 +772,7 @@ type testOpening struct {
 	testID                   string
 	vars                     []models.VariableBinding
 	request                  *models.TestRequest
+	openRequest              *models.TestRequest
 	absentPropagated         map[string]string
 	absentHopMinted          map[string]string
 	absentMintedKeys         []string
@@ -782,7 +789,8 @@ type testOpening struct {
 // OpeningAbsentPropagatedHeadersProvider) runs in both non-proven and proven
 // modes whenever tc is non-nil.
 func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.TestCase) testOpening {
-	o := testOpening{vars: requestVariables(run, tc)}
+	exact := r.exactMatchingForSet()
+	o := testOpening{vars: requestVariablesFor(run, tc, exact)}
 	if tc != nil {
 		o.testID = tc.Name
 		if prov, ok := r.hookImpl.(OpeningAbsentAgentHeadersProvider); ok {
@@ -814,13 +822,19 @@ func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.Te
 			}
 		}
 	}
-	if provenswitch.ExactMatching() && !r.learning() && tc != nil {
+	if exact && !r.learning() && tc != nil {
 		if prov, ok := r.hookImpl.(OpeningVariablesProvider); ok {
 			o.vars = mergeOpeningVariables(r.logger, testSetID, tc.Name, o.vars, prov.OpeningVariables(testSetID, tc.Name))
 		}
 	}
+	keployPath := ""
+	if r.config != nil {
+		keployPath = r.config.Path
+	}
 	if r.learning() {
-		o.request = testRequestOf(run, tc, r.config.Path)
+		o.request = testRequestOf(run, tc, keployPath)
+	} else if exact && tc != nil {
+		o.openRequest = testRequestOf(run, tc, keployPath)
 	}
 	return o
 }
@@ -929,7 +943,10 @@ func testRequestOf(run *templates.Run, tc *models.TestCase, keployPath string) *
 	case models.HTTP:
 		// As recorded: the text the recording held where each placeholder
 		// now is, not the placeholder (templates.Run.RecordedRequest).
-		rec, live := run.RecordedRequest(tc.HTTPReq), sent.HTTPReq
+		rec, live := tc.HTTPReq, sent.HTTPReq
+		if run != nil {
+			rec = run.RecordedRequest(tc.HTTPReq)
+		}
 		out.RawFormBody = rec.RawFormBody
 		add("url", rec.URL, live.URL)
 		headers("header.", rec.Header, live.Header)
@@ -978,7 +995,10 @@ func testRequestOf(run *templates.Run, tc *models.TestCase, keployPath string) *
 			add(name, r, l)
 		}
 	case models.GRPC_EXPORT:
-		rec, live := run.RecordedGRPCRequest(tc.GrpcReq), sent.GrpcReq
+		rec, live := tc.GrpcReq, sent.GrpcReq
+		if run != nil {
+			rec = run.RecordedGRPCRequest(tc.GrpcReq)
+		}
 		headers("header.", rec.Headers.PseudoHeaders, live.Headers.PseudoHeaders)
 		headers("header.", rec.Headers.OrdinaryHeaders, live.Headers.OrdinaryHeaders)
 		add("body", rec.Body.DecodedData, live.Body.DecodedData)
@@ -1070,7 +1090,7 @@ type variableReader interface {
 // test case that captured nothing only loses its report rows, said once per
 // set (warned).
 func (r *Replayer) testVariables(ctx context.Context, run *templates.Run, tc *models.TestCase, caps []templates.Capture, openingVars []models.VariableBinding, warned *bool) (bound []models.VariableBinding, fails []models.TemplateFailure, unjudged string) {
-	if !provenswitch.ExactMatching() || !r.instrument || tc == nil || tc.Kind != models.HTTP {
+	if !r.exactMatchingForSet() || !r.instrument || tc == nil || tc.Kind != models.HTTP {
 		return nil, nil, ""
 	}
 	err := errors.New("this keploy cannot read the variables its agent bound")

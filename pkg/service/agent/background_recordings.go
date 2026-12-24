@@ -57,8 +57,30 @@ func (a *Agent) seedBackgroundRecordings(params models.MockFilterParams, residen
 	var err error
 	if len(params.BackgroundMocks) > 0 {
 		recs, err = backgroundRecordingsOf(params.BackgroundMocks, params.StartupMocks, resident, disks...)
-	} else if params.DeriveBackgroundFromWindows && len(params.RecordedWindows) > 0 && !params.ExactStaging {
-		recs, err = derivedBackgroundRecordingsOf(params.RecordedWindows, resident, disks...)
+	}
+	if err == nil && params.DeriveBackgroundFromWindows && (len(params.BackgroundMocks) == 0 || params.AppendDerivedBackground) && len(params.RecordedWindows) > 0 && !params.ExactStaging {
+		derived, derr := derivedBackgroundRecordingsOf(params.RecordedWindows, resident, disks...)
+		if derr != nil {
+			err = derr
+		} else if len(recs) == 0 {
+			recs = derived
+		} else if len(derived) > 0 {
+			seen := make(map[string]struct{}, len(recs))
+			for _, rec := range recs {
+				if rec.Mock != nil && rec.Mock.Name != "" {
+					seen[rec.Mock.Name] = struct{}{}
+				}
+			}
+			for _, rec := range derived {
+				if rec.Mock != nil && rec.Mock.Name != "" {
+					if _, dup := seen[rec.Mock.Name]; dup {
+						continue
+					}
+					seen[rec.Mock.Name] = struct{}{}
+				}
+				recs = append(recs, rec)
+			}
+		}
 	}
 	if err != nil {
 		a.logger.Warn("could not read the test set's background recordings; every call that misses stays its test's miss",

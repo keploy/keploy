@@ -896,13 +896,38 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 			return err
 		}
 		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, false)
+		// Clear any prior test's inbound origin BEFORE swapping the view, then
+		// install the incoming test's request (TestRequest or OpenTestRequest)
+		// AFTER the swap so in-flight pool-view calls never observe the incoming
+		// test's inbound values and serveExactTest's own clear never wipes it.
+		// Prefer the worker-scoped ExactServer (es) when it implements
+		// InboundTestRequestSetter so concurrent workers never cross-contaminate.
+		inbSetter, _ := es.(coreAgent.InboundTestRequestSetter)
+		if inbSetter == nil {
+			inbSetter, _ = a.Proxy.(coreAgent.InboundTestRequestSetter)
+		}
+		if inbSetter != nil {
+			inbSetter.SetInboundTestRequest(nil)
+		}
+		var err error
 		if len(ex.Concurrent) > 0 {
-			return a.serveTestConcurrently(es, ex, owned, open)
+			err = a.serveTestConcurrently(es, ex, owned, open)
+		} else if open != nil {
+			err = a.openExactTest(es, ex.Test, owned, open.given)
+		} else {
+			err = es.ServeExactTest(ex.Test, owned)
 		}
-		if open != nil {
-			return a.openExactTest(es, ex.Test, owned, open.given)
+		if err != nil {
+			return err
 		}
-		return es.ServeExactTest(ex.Test, owned)
+		inbReq := params.TestRequest
+		if inbReq == nil {
+			inbReq = params.OpenTestRequest
+		}
+		if inbReq != nil && inbSetter != nil {
+			inbSetter.SetInboundTestRequest(inbReq)
+		}
+		return nil
 	default:
 		a.scopeMu.Lock()
 		// A pass of the set's run that ended passed the test cases it
@@ -1204,16 +1229,25 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 	reachable := reachableWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
 	has := len(a.testWorker) > 0
 	var reusable []string
+	var ruleReusable []string
 	if len(reachable) > 0 {
 		curated := make(map[string]bool)
+		rules := make(map[string]bool)
 		for _, e := range a.testWorker {
-			if models.IsCuratedBackgroundEntry(e) && e.Name != "" {
+			if e.Name == "" {
+				continue
+			}
+			if models.IsWorkerRuleEntry(e) {
+				rules[e.Name] = true
+			} else if models.IsCuratedBackgroundEntry(e) {
 				curated[e.Name] = true
 			}
 		}
-		if len(curated) > 0 {
+		if len(curated) > 0 || len(rules) > 0 {
 			for _, n := range reachable {
-				if curated[n] {
+				if rules[n] {
+					ruleReusable = append(ruleReusable, n)
+				} else if curated[n] {
 					reusable = append(reusable, n)
 				}
 			}
@@ -1226,6 +1260,11 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 			return errors.New("this keploy agent's proxy cannot serve a test set's worker scope, the calls no test case owns")
 		}
 		return nil
+	}
+	if len(ruleReusable) > 0 {
+		if rrs, ok := es.(coreAgent.ExactWorkerRuleReusableServer); ok {
+			return rrs.ServeExactWorkerReusableRules(reachable, reusable, ruleReusable)
+		}
 	}
 	if len(reusable) > 0 {
 		if rs, ok := es.(coreAgent.ExactWorkerReusableServer); ok {

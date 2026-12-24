@@ -597,6 +597,22 @@ func (db *TreeDb) update(oldKey interface{}, newKey interface{}, newObj interfac
 	return ok
 }
 
+// hasSame reports whether oldKey (or its idIndex entry) currently points to a
+// mock matching want in this tree, without mutating the tree.
+func (db *TreeDb) hasSame(oldKey models.TestModeInfo, want models.Mock) bool {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if cur, found := db.rbt.Get(oldKey); found && sameMock(cur, want) {
+		return true
+	}
+	if currentKey, exists := db.idIndex[oldKey.ID]; exists {
+		if cur, found := db.rbt.Get(currentKey); found && sameMock(cur, want) {
+			return true
+		}
+	}
+	return false
+}
+
 // updateReplacing is update, also returning the mock the update replaced: the
 // one the tree held, which is not always the caller's (the ID-index fallback
 // finds the caller's recording under a newer copy).

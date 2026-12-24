@@ -1,6 +1,11 @@
 package integrations
 
-import "go.keploy.io/server/v3/pkg/models"
+import (
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
+)
 
 // RecordedSetRanger is an optional MockMemDb capability: the staged test
 // set's recordings of a kind as recorded, whatever any read shows of them. A
@@ -28,4 +33,98 @@ func RangeRecordedSet(db MockMemDb, kind models.Kind, visit func(name string, lo
 		return r.RangeRecordedSet(kind, visit)
 	}
 	return false, nil
+}
+
+// AllRecordedSetRanger is an optional MockMemDb capability that enumerates the
+// COMPLETE staged test set across EVERY kind (both resident and on-disk mocks,
+// each once by name, whatever any test window or consume left in the trees).
+// whole is false whenever the store cannot guarantee a complete set (e.g. an
+// older proxy without full-set wiring, a moved staging epoch, or any load
+// error).
+type AllRecordedSetRanger interface {
+	RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error)
+}
+
+// RangeAllRecordedSet enumerates the complete staged test set across all kinds
+// when db implements AllRecordedSetRanger; whole is false otherwise.
+func RangeAllRecordedSet(db MockMemDb, visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error) {
+	if r, ok := db.(AllRecordedSetRanger); ok {
+		return r.RangeAllRecordedSet(visit)
+	}
+	return false, nil
+}
+
+// StagingEpochReader is an optional MockMemDb capability returning the current
+// set-staging epoch. Unlike StagingGeneration (which also moves on per-test
+// open/close views), StagingEpoch moves ONLY when a new set is staged or the
+// manager is reset/closed, allowing set-wide indexes to be built once per
+// staged set and reused across every test case in that set.
+//
+// Returns 0 when closed, RestagedGeneration when a held store's staging moved,
+// and ElsewhereGeneration for held views that must not be cached; callers check
+// KeptGeneration(epoch) before caching.
+type StagingEpochReader interface {
+	StagingEpoch() uint64
+}
+
+// StagingEpochOf returns db's set-staging epoch when implemented.
+func StagingEpochOf(db MockMemDb) (uint64, bool) {
+	if r, ok := db.(StagingEpochReader); ok {
+		return r.StagingEpoch(), true
+	}
+	return 0, false
+}
+
+// RecordedSetGenReader is an optional MockMemDb capability returning a
+// monotonic counter that advances ONLY when the staged set's recordings change
+// (new set staging, session reset, or close) — NOT when per-test scopes open
+// or close in keploy mock replay or when only an open test's view ends.
+//
+// Returns 0 when closed or not yet staged, and RestagedGeneration when a held
+// scope's underlying staging has moved.
+type RecordedSetGenReader interface {
+	RecordedSetGen() uint64
+}
+
+// RecordedSetGenOf returns db's recorded-set generation when implemented.
+func RecordedSetGenOf(db MockMemDb) (uint64, bool) {
+	if r, ok := db.(RecordedSetGenReader); ok {
+		return r.RecordedSetGen(), true
+	}
+	return 0, false
+}
+
+// InboundOriginProvider is an optional MockMemDb capability returning the
+// frozen origin index of the currently open test case's inbound request
+// (nil when no inbound request is known, e.g. mock replay without SDK).
+// unread is true when the open test's inbound request could not be read
+// (e.g. exceeded size limit) or the held staging moved, signaling fail-closed.
+type InboundOriginProvider interface {
+	InboundOrigin() (ks *dynamicval.KnownSet, unread bool)
+}
+
+// InboundOriginOf returns the open test's inbound origin index when db
+// implements InboundOriginProvider.
+func InboundOriginOf(db MockMemDb) (*dynamicval.KnownSet, bool) {
+	if p, ok := db.(InboundOriginProvider); ok {
+		return p.InboundOrigin()
+	}
+	return nil, false
+}
+
+// AppClockProvider is an optional MockMemDb capability that maps real host
+// time to the application's clock (e.g. frozen or offset clock under replay).
+type AppClockProvider interface {
+	AppClockNow(real time.Time) (time.Time, bool)
+}
+
+// AppClockNow returns the application's clock corresponding to real when db
+// supplies one, falling back to real when unavailable.
+func AppClockNow(db MockMemDb, real time.Time) time.Time {
+	if p, ok := db.(AppClockProvider); ok {
+		if appNow, ok := p.AppClockNow(real); ok && !appNow.IsZero() {
+			return appNow
+		}
+	}
+	return real
 }

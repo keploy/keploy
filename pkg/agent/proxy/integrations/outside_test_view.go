@@ -99,9 +99,30 @@ func OutsideTestPool(db MockMemDb, kind models.Kind) (pool, ahead []*models.Mock
 // outside-of-test candidate pool that advances ONLY when recordings are
 // staged/added, when the outside-test phase changes (app start -> between
 // tests, or a new pool view is installed), or when startup recordings are
-// restored — NEVER when an individual call consumes a recording. Parsers
-// cache their outside-of-test index by this revision and drop single consumed
-// slots locally instead of rebuilding the index after every call.
+// restored — NEVER when an individual call consumes a recording.
+//
+// Parsers caching their outside-of-test pool by OutsidePoolRevision(kind) must
+// follow the caching and door semantics:
+//   - Cache or use a store-shared outside-of-test index ONLY when
+//     rev != 0 && KeptGeneration(rev) is true. When rev == 0 or
+//     !KeptGeneration(rev) (for example RestagedGeneration or the per-view
+//     non-kept ElsewhereGeneration+ values returned by live per-process and
+//     parallel-worker views in `keploy mock replay`), read OutsideTestPool per
+//     call and keep nothing on the store.
+//   - After a delete door (DeleteFilteredMock, DeleteUnFilteredMock,
+//     DeleteStartupMock) or a message delivery, drop the consumed recording
+//     locally (MockSpent reports it).
+//   - After a keeping door (MarkMockAsUsed, UpdateUnFilteredMock), NEVER drop
+//     the recording locally: keeping doors remove nothing from the pool, only
+//     noting usage so subsequent store reads place unused recordings first and
+//     already-used recordings last (newest used first), repeating the last
+//     recorded answer once all copies have been used.
+//   - Order the cached list inside the parser itself (by record time or
+//     recording name), NEVER by position in the slice returned by
+//     OutsideTestPool.
+//
+// Passing kind == "" returns the global revision plus all per-kind revisions,
+// advancing whenever any kind's outside pool changes.
 type OutsidePoolRevisionReader interface {
 	OutsidePoolRevision(kind models.Kind) uint64
 }

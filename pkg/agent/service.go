@@ -1241,6 +1241,15 @@ type ExactWorkerReusableServer interface {
 	ServeExactWorkerReusable(names, reusable []string) error
 }
 
+// ExactWorkerRuleReusableServer extends ExactWorkerReusableServer to carry
+// user record.workerMocks rule entries (models.IsWorkerRuleEntry) separately
+// from curated-background entries: curated entries require the read-only
+// curation marker and non-delivery, whereas user worker-rule entries require
+// non-delivery only and still answer only exact matches.
+type ExactWorkerRuleReusableServer interface {
+	ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) error
+}
+
 // ExactBackgroundServer is implemented by a proxy that serves a test set's
 // background (its worker scope and its pool) by the background rules under
 // exact serving (models.RecordedWithS12Routing, replay.RegisterS12Serving):
@@ -1265,6 +1274,20 @@ type ExactBackgroundServer interface {
 // none).
 type RecordedOfKindSetter interface {
 	SetRecordedOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// RecordedAllSetter is implemented by a proxy whose origin index reads the
+// complete staged test set across all kinds (both resident and on-disk mocks,
+// each once by name, decoding on-disk mocks lazily via load; nil for none).
+type RecordedAllSetter interface {
+	SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// InboundTestRequestSetter is implemented by a proxy that records the open
+// test case's inbound request for exact-mode origin indexing (clearing it when
+// req is nil).
+type InboundTestRequestSetter interface {
+	SetInboundTestRequest(req *models.TestRequest)
 }
 
 // RecordingTimesSetter is implemented by a proxy whose teardown bound under

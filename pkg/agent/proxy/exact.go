@@ -186,6 +186,10 @@ type exactView struct {
 	// mocks (ServeExactWorkerReusable): each may answer any number of test
 	// windows in the staging without being spent on the first window's consume.
 	reusableWorker map[string]struct{}
+	// reusableWorkerRules is, of worker, the user record.workerMocks rule
+	// entries (ServeExactWorkerReusableRules): each non-delivery mock may
+	// answer any number of test windows in the staging on exact match only.
+	reusableWorkerRules map[string]struct{}
 	// poolKey is the key of that slice: its stateful cursors are its own.
 	// winStart and winEnd are, on a test view, the test's recorded window
 	// (the staging's recorded windows, by its name), where its sequences
@@ -471,9 +475,12 @@ type exactState struct {
 	// replay (v == nil) so every read door omits them until the next staging
 	// or session reset. unscopedSpentMu guards all writes/clears together with
 	// unscopedSpentN so reads can fast-path on unscopedSpentN == 0 without races.
-	unscopedSpentMu sync.RWMutex
-	unscopedSpent   map[string]struct{}
-	unscopedSpentN  atomic.Int64
+	unscopedSpentMu   sync.RWMutex
+	unscopedSpent     map[string]struct{}
+	unscopedSpentN    atomic.Int64
+	unscopedKeptUsed  map[string]uint64
+	unscopedKeptSeq   uint64
+	unscopedKeptUsedN atomic.Int64
 	// last is the latest test view while it is in force: its outcome is
 	// read after the test stops being served (ExactTestOutcome). Once
 	// another view replaces it, its outcome is kept by name (ended), and
@@ -529,6 +536,7 @@ type exactState struct {
 	kept    keptOverlay
 	claimed stagingNames
 	ofKind  recordedOfKindSource
+	origin  originIndexHooks
 	// follow is what a parser that follows a set reads of it (SetFollower).
 	follow setFollow
 	// begun is the mocks the tests begun in the current staging own
@@ -686,10 +694,11 @@ func (c *exactClaims) takenByOther(epoch uint64, name, test string) bool {
 // what ServeExactWorkerSkipped said of them: those that are a skipped test's
 // reads.
 type reachedWorker struct {
-	set          map[string]struct{}
-	order        map[string]int
-	skippedReads map[string]struct{}
-	reusable     map[string]struct{}
+	set           map[string]struct{}
+	order         map[string]int
+	skippedReads  map[string]struct{}
+	reusable      map[string]struct{}
+	reusableRules map[string]struct{}
 }
 
 // stagingNames is a set of mock names that belongs to one staging
@@ -835,6 +844,14 @@ type outsideState struct {
 	// The windows never read it (inTests is theirs).
 	between  sync.Map
 	betweenN atomic.Int64
+	// keptBetween holds the names of non-worker pool recordings answered through
+	// a keeping door (MarkMockAsUsed / UpdateUnFilteredMock) outside any test,
+	// and keptBetweenN counts them. Unlike between (which reorders
+	// GetSessionMocks/GetUnFilteredMocks/GetStartupMocks via gapOrder and bumps
+	// StagingGeneration), keptBetween orders OutsideTestPool only (outsidePoolOrder)
+	// so StagingGeneration stays flat across outside-test keeping uses.
+	keptBetween  sync.Map
+	keptBetweenN atomic.Int64
 	// trailUsed holds the names of answersOnce recordings (a trailing write
 	// with no series, or a once series' member) that answered a call in the
 	// staging, in a test's window or between tests, through any door: such a
@@ -1097,6 +1114,9 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			if _, was := st.between.LoadAndDelete(n); was {
 				st.betweenN.Add(-1)
 			}
+			if _, was := st.keptBetween.LoadAndDelete(n); was {
+				st.keptBetweenN.Add(-1)
+			}
 		}
 		st.spendMu.Unlock()
 	}
@@ -1309,19 +1329,23 @@ func (m *MockManager) restoreStartupOutsideLocked() {
 	}
 }
 
-// consumeOutsideKeeping settles a keeping-door consume (MarkMockAsUsed /
+// checkOutsideKeeping validates a keeping-door consume (MarkMockAsUsed /
 // UpdateUnFilteredMock) of a non-protocol-phase, non-delivery pool recording
-// outside any test: it never refuses for repeat use and never writes st.spent,
-// noting the name in st.between so gapOrder offers unused recordings first in
-// recorded order and repeats the last recorded answer once all have been used.
-func (m *MockManager) consumeOutsideKeeping(mk *models.Mock) (verdict exactVerdict, first bool) {
+// outside any test and returns a commit closure that records usage in
+// st.keptBetween (for OutsideTestPool ordering) once the tier accepts. When
+// advanceGapOrder is true (mutating or fallback UpdateUnFilteredMock), it also
+// records usage in st.between so GetSessionMocks advances through startup and
+// per-test recordings in recorded order and repeats the last answer. It fails
+// closed when outside state is absent or does not match mk's kind/timestamps.
+func (m *MockManager) checkOutsideKeeping(mk *models.Mock) (verdict exactVerdict, commit func(advanceGapOrder bool) bool) {
 	st := m.outsideNow()
 	if st == nil || mk == nil || mk.Name == "" {
-		return exactServed, false
+		return exactRefused, nil
 	}
 	staged := m.resolveOutsideStaged(st, mk)
-	if staged == nil {
-		return exactServed, false
+	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
+		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
+		return exactRefused, nil
 	}
 	series := m.exact.poolSeries.Load()
 	trails := m.exact.poolTrails.Load()
@@ -1330,20 +1354,31 @@ func (m *MockManager) consumeOutsideKeeping(mk *models.Mock) (verdict exactVerdi
 	st.spendMu.Lock()
 	if outsideSpent(st, series, trails, mk.Name, true, false) {
 		st.spendMu.Unlock()
-		return exactRefused, false
-	}
-	if once {
-		st.trailUsed.Store(mk.Name, true)
-	}
-	if deliv {
-		st.deliveryUsed.Store(mk.Name, true)
-	}
-	_, was := st.between.LoadOrStore(mk.Name, true)
-	if !was {
-		st.betweenN.Add(1)
+		return exactRefused, nil
 	}
 	st.spendMu.Unlock()
-	return exactServed, !was
+	name := mk.Name
+	return exactServed, func(advanceGapOrder bool) bool {
+		st.spendMu.Lock()
+		if once {
+			st.trailUsed.Store(name, true)
+		}
+		if deliv {
+			st.deliveryUsed.Store(name, true)
+		}
+		if _, was := st.keptBetween.LoadOrStore(name, true); !was {
+			st.keptBetweenN.Add(1)
+		}
+		firstBetween := false
+		if advanceGapOrder {
+			if _, was := st.between.LoadOrStore(name, true); !was {
+				st.betweenN.Add(1)
+				firstBetween = true
+			}
+		}
+		st.spendMu.Unlock()
+		return firstBetween
+	}
 }
 
 // consumeBetween settles a consume of mk, one of the worker scope's, whose
@@ -1419,22 +1454,47 @@ func (o *outsideAnswers) anyBetween(epoch uint64) bool {
 	return st != nil && st.epoch == epoch && st.betweenN.Load() > 0
 }
 
-// gapOrder is in as a read with no test open hands it out: when a call
-// between tests consumed one of the worker scope's recordings in in
-// (outsideState.between), those move after the rest, the latest placed
-// first (the worker scope's order, workerOrder, under the background rules;
-// recorded order otherwise), and the rest keep their order. A parser that
-// takes the first recording of a request it reads, and consumes it through
-// a door that evicts, so walks the request's recordings between tests by
-// placement, then answers on its last again, as HTTP's cursor saturates on
-// a request's last answer. in itself in a test's view and when nothing was
-// consumed between tests.
+func (o *outsideAnswers) consumedOutsidePool(name string, epoch uint64) bool {
+	st := o.cur.Load()
+	if st == nil || st.epoch != epoch {
+		return false
+	}
+	if st.betweenN.Load() > 0 {
+		if _, ok := st.between.Load(name); ok {
+			return true
+		}
+	}
+	if st.keptBetweenN.Load() > 0 {
+		if _, ok := st.keptBetween.Load(name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *outsideAnswers) anyOutsidePoolUsed(epoch uint64) bool {
+	st := o.cur.Load()
+	return st != nil && st.epoch == epoch && (st.betweenN.Load() > 0 || st.keptBetweenN.Load() > 0)
+}
+
 func (v *exactView) gapOrder(in []*models.Mock) []*models.Mock {
+	return v.orderUsedLast(in, false)
+}
+
+func (v *exactView) outsidePoolOrder(in []*models.Mock) []*models.Mock {
+	return v.orderUsedLast(in, true)
+}
+
+func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models.Mock {
 	if v.test != "" || v.outside == nil || len(in) < 2 {
 		return in
 	}
 	e := v.epoch.Load()
-	if !v.outside.anyBetween(e) {
+	if includeKept {
+		if !v.outside.anyOutsidePoolUsed(e) {
+			return in
+		}
+	} else if !v.outside.anyBetween(e) {
 		return in
 	}
 	type usedEntry struct {
@@ -1444,9 +1504,17 @@ func (v *exactView) gapOrder(in []*models.Mock) []*models.Mock {
 	var rest []*models.Mock
 	var used []usedEntry
 	for idx, mk := range in {
-		if mk != nil && v.outside.consumedBetween(mk.Name, e) {
-			used = append(used, usedEntry{mk: mk, origIdx: idx})
-			continue
+		if mk != nil {
+			var isUsed bool
+			if includeKept {
+				isUsed = v.outside.consumedOutsidePool(mk.Name, e)
+			} else {
+				isUsed = v.outside.consumedBetween(mk.Name, e)
+			}
+			if isUsed {
+				used = append(used, usedEntry{mk: mk, origIdx: idx})
+				continue
+			}
 		}
 		rest = append(rest, mk)
 	}
@@ -1487,10 +1555,11 @@ func (v *exactView) spendsInTests(mk *models.Mock, windowed bool) bool {
 	return windowed && v.isWorker(mk.Name) && !v.isReusableWorkerMock(mk) && !mk.IsProtocolPhase()
 }
 
-// reusableInTests reports whether a consume of mk settled in v is a read-only
-// non-delivery curated-background mock (ServeExactWorkerReusable) answering
-// inside a test window: it records consumption without spending mk for other
-// test windows or deleting it from its tier.
+// reusableInTests reports whether a consume of mk settled in v is an eligible
+// reusable worker recording (read-only curated-background or non-delivery
+// record.workerMocks via ServeExactWorkerReusableRules) answering inside a
+// test window: it records consumption without spending mk for other test
+// windows or deleting it from its tier.
 func (v *exactView) reusableInTests(mk *models.Mock, windowed bool) bool {
 	return windowed && v.isReusableWorkerMock(mk) && !mk.IsProtocolPhase()
 }
@@ -1575,6 +1644,7 @@ var (
 // (integrations.CallRound.MovedSince), a test's end or the next one's
 // begin, which no epoch tells.
 func (m *MockManager) MarkCallRound() integrations.CallRound {
+	markedAt := time.Now()
 	r := &m.exact.round
 	r.mu.Lock()
 	v := m.exact.view.Load()
@@ -1602,13 +1672,13 @@ func (m *MockManager) MarkCallRound() integrations.CallRound {
 		// (integrations.RoundSnapshot.SetUnstaged): the call the staging
 		// note describes, outside every test, its miss naming none made
 		// elsewhere.
-		return v.inVariableScope(integrations.NewCallRound(at.Epoch, nil).HoldingEvery().ReadAt(at).InStaging(true).InView(false, v.bg != nil).WithSequence(m.sequenceViewOf(v)).AfterReads(reads))
+		return v.inVariableScope(integrations.NewCallRound(at.Epoch, nil).HoldingEvery().ReadAt(at).InStaging(true).InView(false, v.bg != nil).WithSequence(m.sequenceViewOf(v)).AfterReads(reads).WithAt(markedAt))
 	}
 	held := v.holds
 	if ended != nil {
 		held = func(name string) bool { return v.holds(name) || ended.holds(name) }
 	}
-	c := v.inVariableScope(integrations.NewCallRound(at.Epoch, held).ReadAt(at).InStaging(v.staging).InView(v.test != "", v.bg != nil).WithSequence(m.sequenceViewOf(v)).AfterReads(reads))
+	c := v.inVariableScope(integrations.NewCallRound(at.Epoch, held).ReadAt(at).InStaging(v.staging).InView(v.test != "", v.bg != nil).WithSequence(m.sequenceViewOf(v)).AfterReads(reads).WithAt(markedAt))
 	if ahead {
 		// The tracker began a test whose view the store has not
 		// installed (integrations.RoundSnapshot.TrackerAhead): nothing
@@ -2409,6 +2479,9 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 	if m.exact.beforeInstall != nil {
 		m.exact.beforeInstall()
 	}
+	// Clear any prior test's inbound origin before installing the new test's
+	// view so direct test-to-test transitions never leak stale inbound state.
+	m.ClearInboundOrigin()
 	m.exact.follow.opened(m.stagingEpoch.Load(), test)
 	// A derived mock of test's own replaces in it the recording it was
 	// derived from: test is served the derived answer, never the source,
@@ -3013,6 +3086,7 @@ var _ integrations.PoolMembership = (*MockManager)(nil)
 // (one the replay could not open): it is no consume of the next test's, and is
 // not flagged as one (ServeExactTest).
 func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*models.Mock) {
+	m.ClearInboundOrigin()
 	m.enableTierNameIndexes()
 	// The pool served after a test's view: that test has ended, and the
 	// run's place reaches its end once the pool's view is in force.
@@ -3095,7 +3169,7 @@ func (m *MockManager) ServeExactWorker(names []string) {
 // misses as one more than the test recorded. A name of skipped that names
 // does not hold is no read of the worker scope.
 func (m *MockManager) ServeExactWorkerSkipped(names, skipped []string) {
-	m.setExactWorker(names, skipped, nil)
+	m.setExactWorker(names, skipped, nil, nil)
 }
 
 // ServeExactWorkerReusable is ServeExactWorker, with reusable those names of
@@ -3104,10 +3178,18 @@ func (m *MockManager) ServeExactWorkerSkipped(names, skipped []string) {
 // on the first window's consume. A name in reusable that names does not hold
 // is ignored.
 func (m *MockManager) ServeExactWorkerReusable(names, reusable []string) {
-	m.setExactWorker(names, nil, reusable)
+	m.setExactWorker(names, nil, reusable, nil)
 }
 
-func (m *MockManager) setExactWorker(names, skipped, reusable []string) {
+// ServeExactWorkerReusableRules is ServeExactWorkerReusable, with ruleReusable
+// those names of names marked by user record.workerMocks rules
+// (models.IsWorkerRuleEntry): each non-delivery mock may answer any number of
+// test windows in the staging on exact match only.
+func (m *MockManager) ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) {
+	m.setExactWorker(names, nil, curatedReusable, ruleReusable)
+}
+
+func (m *MockManager) setExactWorker(names, skipped, reusable, ruleReusable []string) {
 	m.enableTierNameIndexes()
 	set := make(map[string]struct{}, len(names))
 	order := make(map[string]int, len(names))
@@ -3132,7 +3214,13 @@ func (m *MockManager) setExactWorker(names, skipped, reusable []string) {
 			reus[n] = struct{}{}
 		}
 	}
-	m.exact.worker.Store(&reachedWorker{set: set, order: order, skippedReads: reads, reusable: reus})
+	rules := make(map[string]struct{}, len(ruleReusable))
+	for _, n := range ruleReusable {
+		if _, ok := set[n]; ok {
+			rules[n] = struct{}{}
+		}
+	}
+	m.exact.worker.Store(&reachedWorker{set: set, order: order, skippedReads: reads, reusable: reus, reusableRules: rules})
 }
 
 // installExact makes v the view, then tells every parser that keeps an index
@@ -3173,7 +3261,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	}
 	w := m.exact.worker.Load()
 	if w != nil {
-		v.worker, v.skippedReads, v.reusableWorker = w.set, w.skippedReads, w.reusable
+		v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules = w.set, w.skippedReads, w.reusable, w.reusableRules
 	}
 	// A test's view is never a staging's: a test opens once its set is staged.
 	v.staging = v.test == "" && m.exact.staging.Load()
@@ -3945,17 +4033,25 @@ func (v *exactView) isReusableWorker(name string) bool {
 	return ok
 }
 
-// isReusableWorkerMock reports whether mk is both named in reusableWorker
-// (ServeExactWorkerReusable) and safe to reuse across test windows: it must
-// carry the read-only curation marker (IsCuratedReadOnlyMock) and must not be
-// a broker message delivery (IsMessageDelivery). Curated entries lacking the
-// read-only marker or carrying a message delivery fail closed to one-shot
-// worker spending.
+// isReusableWorkerMock reports whether mk is safe to reuse across test windows:
+//   - a user worker-rule mock (reusableWorkerRules) must not be a broker
+//     message delivery (IsMessageDelivery);
+//   - a curated-background mock (reusableWorker) must carry the read-only
+//     curation marker (IsCuratedReadOnlyMock) and must not be a message
+//     delivery (CanServeCuratedAsSession).
+//
+// Any other mock fails closed to one-shot worker spending.
 func (v *exactView) isReusableWorkerMock(mk *models.Mock) bool {
-	if mk == nil || !v.isReusableWorker(mk.Name) {
+	if mk == nil || models.IsMessageDelivery(mk) {
 		return false
 	}
-	return models.CanServeCuratedAsSession(mk)
+	if _, ok := v.reusableWorkerRules[mk.Name]; ok {
+		return true
+	}
+	if v.isReusableWorker(mk.Name) {
+		return models.IsCuratedReadOnlyMock(mk)
+	}
+	return false
 }
 
 // spentOutside reports whether name, a data-plane recording, was spent for
@@ -4800,7 +4896,7 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		for _, mk := range m.treeValues(m.unfilteredTree(), kind) {
 			appendBoot(mk, false)
 		}
-		return v.gapOrder(pool), ahead, true
+		return v.outsidePoolOrder(pool), ahead, true
 	}
 
 	// Between tests after the first test has fired: return the pool
@@ -4837,7 +4933,7 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		}
 		pool = append(pool, mk)
 	}
-	return pool, ahead, true
+	return v.outsidePoolOrder(pool), ahead, true
 }
 
 // unscopedOutsidePool collects all unspent staged recordings of kind across
@@ -4892,7 +4988,52 @@ func (m *MockManager) unscopedOutsidePool(kind models.Kind) []*models.Mock {
 	for _, mk := range m.treeValues(m.unfilteredTree(), kind) {
 		appendMock(mk, false)
 	}
-	return pool
+	if len(pool) < 2 || m.exact.unscopedKeptUsedN.Load() == 0 {
+		return pool
+	}
+	return m.orderUnscopedUsedLast(pool)
+}
+
+func (m *MockManager) orderUnscopedUsedLast(in []*models.Mock) []*models.Mock {
+	type usedEntry struct {
+		mk      *models.Mock
+		usedSeq uint64
+		origIdx int
+	}
+	var rest []*models.Mock
+	var used []usedEntry
+	m.exact.unscopedSpentMu.RLock()
+	for idx, mk := range in {
+		if mk != nil && mk.Name != "" {
+			if seq, ok := m.exact.unscopedKeptUsed[mk.Name]; ok {
+				used = append(used, usedEntry{mk: mk, usedSeq: seq, origIdx: idx})
+				continue
+			}
+		}
+		rest = append(rest, mk)
+	}
+	m.exact.unscopedSpentMu.RUnlock()
+	if len(used) == 0 {
+		return in
+	}
+	sort.SliceStable(used, func(i, j int) bool {
+		a, b := used[i], used[j]
+		ta, tb := a.mk.Spec.ReqTimestampMock, b.mk.Spec.ReqTimestampMock
+		if !ta.Equal(tb) {
+			return ta.After(tb)
+		}
+		if a.mk.TestModeInfo.SortOrder != b.mk.TestModeInfo.SortOrder {
+			return a.mk.TestModeInfo.SortOrder > b.mk.TestModeInfo.SortOrder
+		}
+		if a.usedSeq != b.usedSeq {
+			return a.usedSeq > b.usedSeq
+		}
+		return a.origIdx > b.origIdx
+	})
+	for _, u := range used {
+		rest = append(rest, u.mk)
+	}
+	return rest
 }
 
 // isBootOffered reports whether OutsideTestPool explicitly offered name on
@@ -4981,10 +5122,14 @@ func (m *MockManager) consumeAt(mk *models.Mock, evicts bool, g *roundGuard, tie
 }
 
 func (m *MockManager) consumeAtOpt(mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, tier func() bool, observe func()) bool {
+	return m.consumeAtOptEpoch(mk, evicts, door, g, 0, tier, observe)
+}
+
+func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, tier func() bool, observe func()) bool {
 	m.rearmConsumeMu.RLock()
 	defer m.rearmConsumeMu.RUnlock()
 	if m.exactView() != nil {
-		return m.exactConsumeAtOpt(mk, evicts, door, g, tier, observe) != exactRefused
+		return m.exactConsumeAtOpt(mk, evicts, door, g, epochAtEntry, tier, observe) != exactRefused
 	}
 	if handled, ok := m.consumeUnsetBackground(mk, evicts, g, tier, observe); handled {
 		return ok
@@ -5023,17 +5168,22 @@ func (m *MockManager) consumeAtOpt(mk *models.Mock, evicts bool, door outsideRes
 // consume (exactConsumeIn settles those itself), so a delete tier, which
 // reads the staging under swapMu, runs only with exact serving off.
 func (m *MockManager) exactConsumeAt(mk *models.Mock, evicts bool, g *roundGuard, tier func() bool, observe func()) exactVerdict {
-	return m.exactConsumeAtOpt(mk, evicts, restoreDoorNone, g, tier, observe)
+	return m.exactConsumeAtOpt(mk, evicts, restoreDoorNone, g, 0, tier, observe)
 }
 
-func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, tier func() bool, observe func()) exactVerdict {
+func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, tier func() bool, observe func()) exactVerdict {
 	if f := m.exact.round.onConsume.Load(); f != nil && mk != nil {
 		(*f)(mk.Name)
 	}
+	attempts := 0
 	return settleInForce(m, exactRefused, func(v *exactView) (exactVerdict, <-chan struct{}) {
+		retried := attempts > 0
+		attempts++
 		openAtStop := mk != nil && mk.FaultOf() != nil && mk.FaultOf().OpenAtStop
-		outsideKeeping := v != nil && mk != nil && v.test == "" && !g.windowed(v) && !mk.IsProtocolPhase()
-		if v != nil && mk != nil && (openAtStop || evicts || outsideKeeping || (v.atAppStart && v.isBootOffered(mk.Name)) || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
+		sameEpochOutside := v != nil && v.test == "" && !g.windowed(v) && mk != nil && !mk.IsProtocolPhase() &&
+			((retried && (epochAtEntry == 0 || m.stagingEpoch.Load() == epochAtEntry)) ||
+				(epochAtEntry != 0 && m.stagingEpoch.Load() == epochAtEntry))
+		if v != nil && mk != nil && (openAtStop || evicts || sameEpochOutside || (v.atAppStart && v.isBootOffered(mk.Name)) || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
 			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.ExactMatching() && m.exact.learnEnded.Load()) {
 				// What a spend reads (consumeOutside), and the staged
 				// recording its take names (stagedRecording), before the
@@ -5055,24 +5205,54 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 			// lock past it would leave every consume, snapshot and boundary
 			// after it waiting for good, with no error.
 			defer m.exact.round.mu.Unlock()
-			verdict, wait, after := m.exactConsumeInOpt(v, mk, evicts, door, g)
+			if g == nil && epochAtEntry != 0 && m.stagingEpoch.Load() != epochAtEntry {
+				return exactRefused, nil, nil
+			}
+			var commitLocked func(advanceGapOrder bool) bool
+			verdict, wait, after := m.exactConsumeInOpt(v, mk, evicts, door, g, &commitLocked)
 			// One the view passes is its tier's to take, in this step: a
 			// tier that refuses it refuses the consume. For an outside-test
 			// keeping UpdateUnFilteredMock on a startup-only or filtered-only
 			// mock not present in m.unfiltered, record usage without refusing.
-			if wait == nil && verdict == exactPass && tier != nil && !tier() {
-				if v != nil && v.test == "" && !g.windowed(v) && door == restoreDoorUpdate && mk != nil && !mk.IsProtocolPhase() {
-					verdict = exactServed
+			advanceGapOrder := false
+			fallbackBumpGap := false
+			if wait == nil && verdict == exactPass && tier != nil {
+				genBefore := m.StagingGeneration()
+				if !tier() {
+					if v != nil && v.test == "" && !g.windowed(v) && door == restoreDoorUpdate && mk != nil && !mk.IsProtocolPhase() && !m.stalePooled(mk) && (v.isBootOffered(mk.Name) || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
+						verdict = exactServed
+						advanceGapOrder = true
+						fallbackBumpGap = true
+						prevAfter := after
+						after = func() {
+							if prevAfter != nil {
+								prevAfter()
+							}
+							m.noteExactSpent(mk)
+						}
+					} else {
+						verdict = exactRefused
+						commitLocked = nil
+						after = nil
+					}
+				} else if door == restoreDoorUpdate && m.StagingGeneration() != genBefore {
+					advanceGapOrder = true
+				}
+			}
+			// Commit outside keeping state (trailUsed, deliveryUsed, keptBetween,
+			// and st.between when UpdateUnFilteredMock mutated session order)
+			// atomically while round.mu is still held so concurrent callers cannot
+			// race past outsideSpent before the commit lands.
+			if wait == nil && verdict != exactRefused && commitLocked != nil {
+				firstBetween := commitLocked(advanceGapOrder)
+				if fallbackBumpGap && firstBetween {
 					prevAfter := after
 					after = func() {
-						m.noteExactSpent(mk)
 						if prevAfter != nil {
 							prevAfter()
 						}
+						m.bumpGapOrder(mk.Kind)
 					}
-				} else {
-					verdict = exactRefused
-					after = nil
 				}
 			}
 			// Told once the consume went through, in this step, still
@@ -5126,10 +5306,15 @@ func settleInForce[T any](m *MockManager, refused T, settle func(v *exactView) (
 // the consume tells the replay and the parsers' indexes, to run once the
 // round lock is let go.
 func (m *MockManager) exactConsumeIn(v *exactView, mk *models.Mock, evicts bool, g *roundGuard) (exactVerdict, <-chan struct{}, func()) {
-	return m.exactConsumeInOpt(v, mk, evicts, restoreDoorNone, g)
+	var commitLocked func(bool) bool
+	verdict, wait, after := m.exactConsumeInOpt(v, mk, evicts, restoreDoorNone, g, &commitLocked)
+	if commitLocked != nil {
+		commitLocked(false)
+	}
+	return verdict, wait, after
 }
 
-func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard) (exactVerdict, <-chan struct{}, func()) {
+func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, commitOut *func(bool) bool) (exactVerdict, <-chan struct{}, func()) {
 	if v == nil || mk == nil {
 		return exactPass, nil, nil
 	}
@@ -5271,12 +5456,18 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				v.mu.Unlock()
 				return exactRefused, wait, nil
 			}
-			verdict, first := m.consumeOutsideKeeping(mk)
+			verdict, commit := m.checkOutsideKeeping(mk)
 			v.mu.Unlock()
 			if verdict != exactServed {
 				return verdict, nil, nil
 			}
-			return exactPass, nil, func() { m.bumpBetween(mk.Kind, first) }
+			if commitOut != nil {
+				*commitOut = commit
+			} else if commit != nil {
+				commit(false)
+			}
+			// Keep StagingGeneration stable across outside-test keeping uses.
+			return exactPass, nil, func() { m.bumpConsumed(mk.Kind) }
 		}
 		return exactPass, nil, nil
 	}
@@ -5286,7 +5477,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 	// rules, in a test or between tests, through any door: the background is
 	// the set's, whoever's call it answers. Keeping doors (MarkMockAsUsed /
 	// UpdateUnFilteredMock) on ordinary recordings outside tests are handled
-	// above via consumeOutsideKeeping so they never refuse and repeat the last
+	// above via checkOutsideKeeping so they never refuse and repeat the last
 	// answer once all copies have been used. One of the worker scope's a test
 	// consumes is spent for the windows of the staging (consumeOutside's
 	// inTest). Which of the two a worker-scope consume is follows the view its
@@ -5407,6 +5598,10 @@ func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuar
 }
 
 func (m *MockManager) consumeValueAtOpt(mock models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, observe bool, tier func(models.Mock) bool) bool {
+	return m.consumeValueAtOptEpoch(mock, evicts, door, g, 0, observe, tier)
+}
+
+func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, observe bool, tier func(models.Mock) bool) bool {
 	m.rearmConsumeMu.RLock()
 	defer m.rearmConsumeMu.RUnlock()
 	if m.exactView() != nil {
@@ -5415,7 +5610,7 @@ func (m *MockManager) consumeValueAtOpt(mock models.Mock, evicts bool, door outs
 		if observe {
 			tell = func() { m.observeServedCopy(mk, g.flight()) }
 		}
-		return m.exactConsumeAtOpt(&mk, evicts, door, g, func() bool { return tier(mk) }, tell) != exactRefused
+		return m.exactConsumeAtOpt(&mk, evicts, door, g, epochAtEntry, func() bool { return tier(mk) }, tell) != exactRefused
 	}
 	// An open-at-stop hold mock is never evicted even when exact serving is off
 	// and a parser reaches it through a delete door: record usage as

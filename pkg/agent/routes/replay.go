@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,11 +24,12 @@ import (
 )
 
 func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
+	recvAt := time.Now()
 	w.Header().Set("Content-Type", "application/json")
 
 	var OutgoingReq models.OutgoingReq
 	if err := json.NewDecoder(r.Body).Decode(&OutgoingReq); err != nil {
-		respondAgent(w, r, http.StatusBadRequest, err)
+		respondAgentAt(w, r, http.StatusBadRequest, err, recvAt)
 		return
 	}
 
@@ -37,7 +39,7 @@ func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
 	ctx = models.WithEnvRewrites(ctx, OutgoingReq.EnvRewrites)
 	if err := a.svc.MockOutgoing(ctx, OutgoingReq.OutgoingOptions); err != nil {
 		utils.LogError(a.logger, err, "failed to mock outgoing")
-		respondAgent(w, r, http.StatusInternalServerError, err)
+		respondAgentAt(w, r, http.StatusInternalServerError, err, recvAt)
 		return
 	}
 	// The learn step reads keploy mock's tests as client tests (models.
@@ -47,7 +49,7 @@ func (a *Agent) MockOutgoing(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(models.ClientTestsReadHeader, models.ClientTestsRead)
 	}
 
-	respondAgent(w, r, http.StatusOK, nil)
+	respondAgentAt(w, r, http.StatusOK, nil, recvAt)
 }
 
 // clientTestsReader says whether the agent's learn step reads its tests as
@@ -67,9 +69,23 @@ type clientTestsReader interface {
 // failure with "HTTP 200 {\"isSuccess\":false}", defeating any status check a
 // client might make.
 func respondAgent(w http.ResponseWriter, r *http.Request, status int, err error) {
+	respondAgentAt(w, r, status, err, time.Time{})
+}
+
+// respondAgentAt writes an AgentResp and stamps models.AgentClockHeader with
+// "<recv_ns>,<send_ns>" when recvAt is provided (allowing an NTP 4-timestamp
+// clock-offset calculation that cancels server-side processing time), or
+// "<send_ns>" otherwise.
+func respondAgentAt(w http.ResponseWriter, r *http.Request, status int, err error, recvAt time.Time) {
 	// The agent names its version on every answer (models.AgentVersionHeader).
 	if utils.Version != "" {
 		w.Header().Set(models.AgentVersionHeader, utils.Version)
+	}
+	sendNs := time.Now().UnixNano()
+	if !recvAt.IsZero() {
+		w.Header().Set(models.AgentClockHeader, strconv.FormatInt(recvAt.UnixNano(), 10)+","+strconv.FormatInt(sendNs, 10))
+	} else {
+		w.Header().Set(models.AgentClockHeader, strconv.FormatInt(sendNs, 10))
 	}
 	resp := models.AgentResp{IsSuccess: err == nil}
 	if err != nil {
@@ -147,15 +163,19 @@ func headerSafe(s string) string {
 // agent.Service interface stays unchanged.
 func (a *Agent) BeginTestErrorCapture(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	ctx := r.Context()
+	if tok := r.Header.Get(models.CaptureWindowTokenHeader); tok != "" {
+		ctx = models.WithCaptureWindowToken(ctx, tok)
+	}
 	var err error
 	if c, ok := a.svc.(interface {
 		ContinueTestErrorCapture(context.Context) error
 	}); ok && r.URL.Query().Get("carry") == "1" {
-		err = c.ContinueTestErrorCapture(r.Context())
+		err = c.ContinueTestErrorCapture(ctx)
 	} else if b, ok := a.svc.(interface {
 		BeginTestErrorCapture(context.Context) error
 	}); ok {
-		err = b.BeginTestErrorCapture(r.Context())
+		err = b.BeginTestErrorCapture(ctx)
 	}
 	if err != nil {
 		respondAgent(w, r, http.StatusInternalServerError, err)
@@ -261,6 +281,9 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 	// client that predates it never reads): the client sends them only then.
 	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.ExactMatching() && s.ServesExactConcurrent() {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
+	}
+	if provenswitch.ExactMatching() {
+		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
 	}
 	w.WriteHeader(http.StatusOK)
 	_ = gob.NewEncoder(w).Encode(models.AgentResp{IsSuccess: true})
@@ -403,7 +426,10 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
 	w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
 	w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
-	respondAgent(w, r, http.StatusOK, nil)
+	if provenswitch.ExactMatching() && updateParamsReq.FilterParams.Exact != nil {
+		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
+	}
+	respondAgentAt(w, r, http.StatusOK, nil, start)
 }
 
 // mockWindowSayer says how the agent serves a call's window
