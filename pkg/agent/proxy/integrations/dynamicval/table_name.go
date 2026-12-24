@@ -121,6 +121,20 @@ func (m *TableNamePairMemory) Conflicts(recName, liveName string) bool {
 	return false
 }
 
+// IsPlainWordVsDynamicListPair reports whether one side of an unordered list
+// pair check is a plain word/word-phrase (e.g. "pending", "shipped",
+// "in_progress") while the other side is not (e.g. a UUID, token, timestamp,
+// hex ID, or number). A plain word must never pair with a dynamic ID/token/time
+// inside a bipartite list search.
+func IsPlainWordVsDynamicListPair(a, b string) bool {
+	if a == "" || b == "" || a == b {
+		return false
+	}
+	wordA := isPlainAlphaWord(a) || isWordPhrase(a)
+	wordB := isPlainAlphaWord(b) || isWordPhrase(b)
+	return wordA != wordB
+}
+
 // MatchTableNameVerdict is the shared SQL table/schema name and Redis key/field
 // classifier for exact serving:
 //   - identical names -> VerdictAppMinted;
@@ -154,8 +168,11 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 	if tablePairIsKnown(opts, recName, liveName) {
 		return VerdictDifferent, "known_value"
 	}
-	if matchRoundedTimeBucket(recName, liveName, opts) || MatchDelimitedRoundedTimeBucket(recName, liveName, opts, false) {
-		return VerdictAppMinted, "rounded_time_bucket"
+	if v, r := matchRoundedTimeBucketVerdict(recName, liveName, opts); v != VerdictDifferent {
+		return v, r
+	}
+	if v, r := matchDelimitedRoundedTimeBucketVerdict(recName, liveName, opts, false); v != VerdictDifferent {
+		return v, r
 	}
 	prefix, recMid, liveMid, suffix := trimTableDelimAffixes(recName, liveName, false)
 	if prefix == "" && suffix == "" {
@@ -167,15 +184,20 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 	if tablePairIsKnown(opts, recMid, liveMid) {
 		return VerdictDifferent, "known_value"
 	}
-	if matchRoundedTimeBucket(recMid, liveMid, opts) {
-		return VerdictAppMinted, "rounded_time_bucket"
+	if v, r := matchRoundedTimeBucketVerdict(recMid, liveMid, opts); v != VerdictDifferent {
+		return v, r
 	}
 
 	// Case 2a: whole differing rest is one app-made token on both sides
 	// (UUID, ULID, CUID, 21-char NanoID, or compact 10..19-char NanoID with
 	// '_' / '-'), guarded against differing plain word edges such as
 	// cart_<nanoid> vs room_<nanoid> (never applied to bare UUIDs like v6/v7).
-	if (IsUUID(recMid) && IsUUID(liveMid)) || !hasDifferingLowerWordEdge(recMid, liveMid) {
+	// Skip Case 2a for dot-qualified names or long '_'+'-' composites (e.g.
+	// sess_<uuid>_item_<uuid>, events_<uuid>_2020-01) so Case 2b mid inspects
+	// every '_'/'.' segment individually.
+	skipWholeToken := strings.ContainsRune(recMid, '.') || strings.ContainsRune(liveMid, '.') ||
+		isCompositeMidTable(recMid) || isCompositeMidTable(liveMid)
+	if !skipWholeToken && ((IsUUID(recMid) && IsUUID(liveMid)) || !hasDifferingLowerWordEdge(recMid, liveMid)) {
 		if mv, _, mr := MatchFieldValueVerdict("session_id", recMid, liveMid, opts); mv == VerdictAppMinted {
 			return VerdictAppMinted, mr
 		}
@@ -274,8 +296,8 @@ func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
 	if tablePairIsKnown(opts, rp, lp) {
 		return VerdictDifferent, "known_value"
 	}
-	if matchRoundedTimeBucket(rp, lp, opts) {
-		return VerdictAppMinted, "rounded_time_bucket"
+	if v, r := matchRoundedTimeBucketVerdict(rp, lp, opts); v != VerdictDifferent {
+		return v, r
 	}
 	if mv, _, mr := MatchFieldValueVerdict("session_id", rp, lp, opts); mv == VerdictAppMinted {
 		return VerdictAppMinted, mr
@@ -326,11 +348,16 @@ func isCompactNanoIDPair(a, b string) bool {
 	return tokensPairwiseIndependent(a, b)
 }
 
+func isCompositeMidTable(s string) bool {
+	return len(s) > 24 && strings.ContainsRune(s, '_') && strings.ContainsRune(s, '-')
+}
+
 func isCompactNanoID(s string) bool {
 	if len(s) < 10 || len(s) >= MinOpaqueTokenLen {
 		return false
 	}
-	if isVersionLike(s) || isWordPhrase(s) || isPlainAlphaWord(s) {
+	if isVersionLike(s) || isWordPhrase(s) || isPlainAlphaWord(s) ||
+		isNonRandomWordOrBusinessValue(s) || isHexWithAlphaAndDigit(s) {
 		return false
 	}
 	var hasLower, hasUpper, hasDigit bool
@@ -348,23 +375,171 @@ func isCompactNanoID(s string) bool {
 			return false
 		}
 	}
-	classes := 0
-	if hasLower {
-		classes++
-	}
-	if hasUpper {
-		classes++
-	}
-	if hasDigit {
-		classes++
-	}
-	if classes < 2 {
+	// Require both upper and lower case so plain lowercase/uppercase word+digit
+	// suffixes (customers1, orders2020, ORDER10001) and lowercase hex stay out
+	// while >99% of random 10..19-char NanoIDs (with or without digits) pass.
+	if !hasLower || !hasUpper {
 		return false
 	}
-	// Reject simple camelCase/TitleCase+digits identifiers (e.g. "tenantA1234")
-	// while keeping genuine random mixed-case/alphanumeric NanoIDs.
+	if shannonEntropy(s) < 2.3 || charClassTransitions(s) < 2 {
+		return false
+	}
+	if isWordWithEdgeDigits(s) {
+		return false
+	}
+	if strings.ContainsAny(s, "_-") && isAllStructuredWordPieces(s) {
+		return false
+	}
 	if !hasDigit && isCamelOrTitleIdentifier(s) {
 		return false
+	}
+	return true
+}
+
+func charClassTransitions(s string) int {
+	classOf := func(c byte) int {
+		switch {
+		case c >= 'a' && c <= 'z':
+			return 1
+		case c >= 'A' && c <= 'Z':
+			return 2
+		case c >= '0' && c <= '9':
+			return 3
+		default:
+			return 4
+		}
+	}
+	transitions := 0
+	prev := 0
+	for i := 0; i < len(s); i++ {
+		cl := classOf(s[i])
+		if i > 0 && cl != prev {
+			transitions++
+		}
+		prev = cl
+	}
+	return transitions
+}
+
+// isWordWithEdgeDigits reports whether s is a structured alpha identifier with
+// digits only at the end (e.g. "tenantA1234", "OrderV1", "Admin1", "User1001"),
+// only at the start (e.g. "2020Prod"), or a version-prefixed word ("v1Beta").
+func isWordWithEdgeDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	// Pattern 1: [A-Za-z]+[0-9]+
+	i := 0
+	for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')) {
+		i++
+	}
+	if i > 0 && i < len(s) {
+		j := i
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j == len(s) && isStructuredAlphaPiece(s[:i]) {
+			return true
+		}
+	}
+	// Pattern 2: [0-9]+[A-Za-z]+
+	i = 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(s) && isStructuredAlphaPiece(s[i:]) {
+		return true
+	}
+	// Pattern 3: [vV][0-9]+[A-Za-z]+ (e.g. "v1Beta", "v2Prod")
+	if len(s) >= 3 && (s[0] == 'v' || s[0] == 'V') && s[1] >= '0' && s[1] <= '9' {
+		k := 1
+		for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+			k++
+		}
+		if k < len(s) && isStructuredAlphaPiece(s[k:]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllStructuredWordPieces reports whether s split on '_'/'-' consists solely
+// of structured alpha words (e.g. "OrderItem_US", "EventRule_EU").
+func isAllStructuredWordPieces(s string) bool {
+	start := 0
+	pieces := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == '_' || s[i] == '-' {
+			if i > start {
+				pieces++
+				if !isStructuredAlphaPiece(s[start:i]) {
+					return false
+				}
+			}
+			start = i + 1
+		}
+	}
+	return pieces > 0
+}
+
+// isStructuredAlphaPiece reports whether p is a real identifier word in plain
+// lowercase (len>=2), short ALL-CAPS acronym (len 2..6), TitleCase (1 upper +
+// >=2 lower), or clean camelCase/PascalCase (initial >=2-letter word followed
+// by TitleCase words or a single trailing uppercase tag like "tenantA" /
+// "OrderV"). Random mixed-case chunks like "mzuqAUMMCSY", "qMzsu", "lE",
+// "rUOJpr", or single letters return false.
+func isStructuredAlphaPiece(p string) bool {
+	if len(p) < 2 {
+		return false
+	}
+	allLower, allUpper := true, true
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c >= 'a' && c <= 'z' {
+			allUpper = false
+		} else if c >= 'A' && c <= 'Z' {
+			allLower = false
+		} else {
+			return false
+		}
+	}
+	if allLower {
+		return true
+	}
+	if allUpper {
+		return len(p) <= 6
+	}
+	// Mixed-case identifier: walk word-by-word. First word must have >=2
+	// lowercase letters (after optional leading uppercase); every subsequent
+	// uppercase starts either a >=2-lowercase word or a final single-letter tag.
+	i := 0
+	if p[0] >= 'A' && p[0] <= 'Z' {
+		i = 1
+	}
+	firstLow := 0
+	for i < len(p) && p[i] >= 'a' && p[i] <= 'z' {
+		firstLow++
+		i++
+	}
+	if firstLow < 2 {
+		return false
+	}
+	for i < len(p) {
+		if p[i] < 'A' || p[i] > 'Z' {
+			return false
+		}
+		if i == len(p)-1 {
+			return true
+		}
+		i++
+		lowRun := 0
+		for i < len(p) && p[i] >= 'a' && p[i] <= 'z' {
+			lowRun++
+			i++
+		}
+		if lowRun < 2 {
+			return false
+		}
 	}
 	return true
 }
@@ -398,7 +573,7 @@ func isCamelOrTitleIdentifier(s string) bool {
 
 // isShortRandomTokenPair recognizes compact 6..9-char mixed-case+digit random
 // tokens (e.g. "aB3xY9z" vs "kM8pQ2w") as VerdictUnclear while refusing plain
-// words, versions, and simple word+digit suffixes like "shard123".
+// words, versions, and simple word+digit suffixes like "Admin1" / "OrderV1".
 func isShortRandomTokenPair(a, b string) bool {
 	if !isShortRandomToken(a) || !isShortRandomToken(b) {
 		return false
@@ -410,7 +585,8 @@ func isShortRandomToken(s string) bool {
 	if len(s) < 6 || len(s) > 9 {
 		return false
 	}
-	if isVersionLike(s) || isWordPhrase(s) || isPlainAlphaWord(s) {
+	if isVersionLike(s) || isWordPhrase(s) || isPlainAlphaWord(s) ||
+		isNonRandomWordOrBusinessValue(s) || isHexWithAlphaAndDigit(s) {
 		return false
 	}
 	var hasLower, hasUpper, hasDigit bool
@@ -428,15 +604,21 @@ func isShortRandomToken(s string) bool {
 			return false
 		}
 	}
-	return hasLower && hasUpper && hasDigit
+	if !hasLower || !hasUpper || !hasDigit {
+		return false
+	}
+	if shannonEntropy(s) < 2.2 || charClassTransitions(s) < 3 || isWordWithEdgeDigits(s) {
+		return false
+	}
+	return true
 }
 
-// hasDifferingLowerWordEdge reports whether a and b both begin with different
-// plain word segments delimited by the SAME separator ('_', '-', '.', ':', '/')
-// (e.g. "cart_<nanoid>" vs "room_<nanoid>", "a_<uuid>" vs "b_<uuid>",
-// "US_<nanoid>" vs "EU_<nanoid>", or shared-letter-prefix "tenantA"/"tenantB").
-// Checking only the leading segment with matching delimiter preserves random
-// 21-char NanoIDs that happen to end in "_f"/"-u" or mix '_' and '-'.
+// hasDifferingLowerWordEdge reports whether a and b both begin or end with
+// different plain word segments delimited by the SAME separator ('_', '-',
+// '.', ':', '/') (e.g. "cart_<nanoid>" vs "room_<nanoid>", "US_<nanoid>" vs
+// "EU_<nanoid>", "<uuid>_orders" vs "<uuid>_users", "<nanoid>.orders" vs
+// "<nanoid>.users"). Trailing segments require len>=2 (unless separated by '.')
+// so random 21-char NanoIDs that happen to end in "_f"/"-u" stay accepted.
 func hasDifferingLowerWordEdge(a, b string) bool {
 	isSep := func(c byte) bool {
 		return c == '_' || c == '-' || c == '.' || c == ':' || c == '/'
@@ -445,6 +627,14 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		for i := 0; i < len(s); i++ {
 			if isSep(s[i]) {
 				return s[:i], s[i], true
+			}
+		}
+		return "", 0, false
+	}
+	lastSeg := func(s string) (string, byte, bool) {
+		for i := len(s) - 1; i >= 0; i-- {
+			if isSep(s[i]) {
+				return s[i+1:], s[i], true
 			}
 		}
 		return "", 0, false
@@ -466,6 +656,11 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 	}
 	if fa, sepA, okA := firstSeg(a); okA {
 		if fb, sepB, okB := firstSeg(b); okB && sepA == sepB && isWordEdgePair(fa, fb) {
+			return true
+		}
+	}
+	if la, sepA, okA := lastSeg(a); okA {
+		if lb, sepB, okB := lastSeg(b); okB && sepA == sepB && (sepA == '.' || (len(la) >= 2 && len(lb) >= 2)) && isWordEdgePair(la, lb) {
 			return true
 		}
 	}
@@ -589,8 +784,13 @@ func equalByteSlice(a, b []byte) bool {
 
 // MatchDelimitedRoundedTimeBucket checks whether a and b share a non-empty
 // delimiter-bounded prefix and/or suffix whose remaining differing middle is a
-// valid rounded date/hour/minute/month/year bucket matching (RecordedAt, Now).
+// valid current rounded date/hour/minute/month/year bucket matching (RecordedAt, Now).
 func MatchDelimitedRoundedTimeBucket(a, b string, opts Options, isIdent bool) bool {
+	v, _ := matchDelimitedRoundedTimeBucketVerdict(a, b, opts, isIdent)
+	return v == VerdictAppMinted
+}
+
+func matchDelimitedRoundedTimeBucketVerdict(a, b string, opts Options, isIdent bool) (Verdict, string) {
 	maxPref := len(a)
 	if len(b) < maxPref {
 		maxPref = len(b)
@@ -602,6 +802,7 @@ func MatchDelimitedRoundedTimeBucket(a, b string, opts Options, isIdent bool) bo
 			prefBounds = append(prefBounds, i+1)
 		}
 	}
+	bestV, bestR := VerdictDifferent, ""
 	for pi := len(prefBounds) - 1; pi >= 0; pi-- {
 		p := prefBounds[pi]
 		aRest, bRest := a[p:], b[p:]
@@ -623,28 +824,36 @@ func MatchDelimitedRoundedTimeBucket(a, b string, opts Options, isIdent bool) bo
 			}
 			rMid := aRest[:len(aRest)-s]
 			lMid := bRest[:len(bRest)-s]
-			if matchRoundedTimeBucket(rMid, lMid, opts) {
-				return true
+			v, r := matchRoundedTimeBucketVerdict(rMid, lMid, opts)
+			if v == VerdictAppMinted {
+				return v, r
+			}
+			if v == VerdictUnclear && bestV == VerdictDifferent {
+				bestV, bestR = v, r
 			}
 		}
 	}
-	return false
+	return bestV, bestR
 }
 
-func matchRoundedTimeBucket(recMid, liveMid string, opts Options) bool {
+func utcCalendarDayNum(t time.Time) int {
+	return int(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400)
+}
+
+func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdict, string) {
 	if recMid == "" || liveMid == "" || recMid == liveMid || len(recMid) != len(liveMid) || len(recMid) > 32 {
-		return false
+		return VerdictDifferent, ""
 	}
 	if opts.IndexIncomplete || opts.RecordedAt.IsZero() {
-		return false
+		return VerdictDifferent, ""
 	}
 	if tablePairIsKnown(opts, recMid, liveMid) {
-		return false
+		return VerdictDifferent, ""
 	}
-	normRec := strings.ReplaceAll(recMid, "_", "-")
-	normLive := strings.ReplaceAll(liveMid, "_", "-")
+	normRec := strings.ReplaceAll(strings.ReplaceAll(recMid, "_", "-"), ".", "-")
+	normLive := strings.ReplaceAll(strings.ReplaceAll(liveMid, "_", "-"), ".", "-")
 	if MatchTimestamp(normRec, normLive, opts) {
-		return true
+		return VerdictAppMinted, "rounded_time_bucket"
 	}
 	now := opts.Now
 	if now.IsZero() {
@@ -686,12 +895,16 @@ func matchRoundedTimeBucket(recMid, liveMid string, opts Options) bool {
 				continue
 			}
 			if absDur(rt.Sub(opts.RecordedAt)) <= bl.window && absDur(lt.Sub(now)) <= bl.window {
-				return true
+				return VerdictAppMinted, "rounded_time_bucket"
 			}
 		}
-		return false
+		return VerdictDifferent, ""
 	}
-	for _, layout := range []string{"200601", "2006_01", "2006-01"} {
+	// Calendar day formats (including dot-separated 2026.12.24 and month-name
+	// 24-Dec-2026): current day -> VerdictAppMinted; same bounded relative day
+	// distance to own clock (up to 2 years ahead or behind) -> VerdictUnclear;
+	// another distance or older static date -> VerdictDifferent.
+	for _, layout := range []string{"2006-01-02", "2006_01_02", "2006.01.02", "20060102", "02-Jan-2006", "02_Jan_2006"} {
 		if len(recMid) != len(layout) || len(liveMid) != len(layout) {
 			continue
 		}
@@ -700,29 +913,78 @@ func matchRoundedTimeBucket(recMid, liveMid string, opts Options) bool {
 		if err1 != nil || err2 != nil {
 			continue
 		}
+		sameRelDay := false
 		for _, loc := range commonTableUTCOffsets {
 			recAt := opts.RecordedAt.In(loc)
 			liveAt := now.In(loc)
-			if rt.Year() == recAt.Year() && rt.Month() == recAt.Month() &&
-				lt.Year() == liveAt.Year() && lt.Month() == liveAt.Month() {
-				return true
+			recOff := utcCalendarDayNum(rt) - utcCalendarDayNum(recAt)
+			liveOff := utcCalendarDayNum(lt) - utcCalendarDayNum(liveAt)
+			if recOff == 0 && liveOff == 0 {
+				return VerdictAppMinted, "rounded_time_bucket"
+			}
+			if recOff == liveOff && recOff >= -732 && recOff <= 732 {
+				sameRelDay = true
 			}
 		}
-		return false
+		if sameRelDay {
+			return VerdictUnclear, "relative_date_bucket"
+		}
+		return VerdictDifferent, ""
+	}
+	// Month buckets (including dot-separated 2026.12 and month-name 2026_Dec /
+	// 2026-Dec): current month -> VerdictAppMinted; same bounded relative month
+	// distance to own clock (up to +/-24 months, e.g. last month's period or
+	// 2 years ahead) -> VerdictUnclear; another distance or older static month
+	// (e.g. 2020_01 vs 2020_02) -> VerdictDifferent.
+	for _, layout := range []string{"200601", "2006_01", "2006-01", "2006.01", "2006_Jan", "2006-Jan", "2006.Jan"} {
+		if len(recMid) != len(layout) || len(liveMid) != len(layout) {
+			continue
+		}
+		rt, err1 := time.ParseInLocation(layout, recMid, time.UTC)
+		lt, err2 := time.ParseInLocation(layout, liveMid, time.UTC)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		sameRelMonth := false
+		for _, loc := range commonTableUTCOffsets {
+			recAt := opts.RecordedAt.In(loc)
+			liveAt := now.In(loc)
+			recOff := (rt.Year()*12 + int(rt.Month())) - (recAt.Year()*12 + int(recAt.Month()))
+			liveOff := (lt.Year()*12 + int(lt.Month())) - (liveAt.Year()*12 + int(liveAt.Month()))
+			if recOff == 0 && liveOff == 0 {
+				return VerdictAppMinted, "rounded_time_bucket"
+			}
+			if recOff == liveOff && recOff >= -24 && recOff <= 24 {
+				sameRelMonth = true
+			}
+		}
+		if sameRelMonth {
+			return VerdictUnclear, "relative_month_bucket"
+		}
+		return VerdictDifferent, ""
 	}
 	if len(recMid) == 4 && len(liveMid) == 4 && isPlainASCIIDigits(recMid) && isPlainASCIIDigits(liveMid) {
 		rt, err1 := time.ParseInLocation("2006", recMid, time.UTC)
 		lt, err2 := time.ParseInLocation("2006", liveMid, time.UTC)
 		if err1 == nil && err2 == nil {
+			sameRelYear := false
 			for _, loc := range commonTableUTCOffsets {
-				if rt.Year() == opts.RecordedAt.In(loc).Year() && lt.Year() == now.In(loc).Year() {
-					return true
+				recOff := rt.Year() - opts.RecordedAt.In(loc).Year()
+				liveOff := lt.Year() - now.In(loc).Year()
+				if recOff == 0 && liveOff == 0 {
+					return VerdictAppMinted, "rounded_time_bucket"
+				}
+				if recOff == liveOff && recOff >= -2 && recOff <= 2 {
+					sameRelYear = true
 				}
 			}
+			if sameRelYear {
+				return VerdictUnclear, "relative_year_bucket"
+			}
 		}
-		return false
+		return VerdictDifferent, ""
 	}
-	return false
+	return VerdictDifferent, ""
 }
 
 func tablePairIsKnown(opts Options, recVal, liveVal string) bool {
@@ -784,6 +1046,8 @@ func isHexWithAlphaAndDigit(s string) bool {
 		return false
 	}
 	hasAlpha, hasDigit := false, false
+	var seen [128]bool
+	distinct := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
@@ -794,8 +1058,12 @@ func isHexWithAlphaAndDigit(s string) bool {
 		default:
 			return false
 		}
+		if !seen[c] {
+			seen[c] = true
+			distinct++
+		}
 	}
-	return hasAlpha && hasDigit
+	return hasAlpha && hasDigit && distinct >= 4
 }
 
 func absDur(d time.Duration) time.Duration {

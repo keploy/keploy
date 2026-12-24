@@ -909,6 +909,18 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 			t.Fatalf("5000-item reordered SQL IN list: want SERVED, got ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
 		}
 
+		// Reordered JSON array containing [uuid, "pending", time] vs
+		// [new uuid, "shipped", time]: plain word never pairs with id/time -> REFUSED.
+		mWordList := mkTestMySQLQueryMock(t, "json-word-id-list",
+			`INSERT INTO jobs (meta) VALUES ('["550e8400-e29b-41d4-a716-446655440001","pending","2026-11-30T23:00:00Z"]')`,
+			"ok-word-list", recAt, nil, nil)
+		mmWordList := makeExactTestMySQLManager(t, "tc-word-list", []*models.Mock{mWordList}, []*models.Mock{mWordList}, []*models.Mock{mWordList}, winStart, winEnd, recAt)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq(`INSERT INTO jobs (meta) VALUES ('["6ba7b810-9dad-41d1-80b4-00c04fd43002","shipped","2026-11-30T23:00:05Z"]')`),
+			mmWordList, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("JSON list [uuid,pending,time] vs [new uuid,shipped,time] must be REFUSED, got ok=%v err=%v", ok, err)
+		}
+
 		// >=8 hex table suffix with letters+digits (and same-length 8+ all-digit
 		// non-calendar draw, 1-in-22 random hex case) -> SERVED with 1 notice;
 		// pure letters (deadbeef), static calendar (20200101), short digits (1234) -> REFUSED.

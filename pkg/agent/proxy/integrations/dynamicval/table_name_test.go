@@ -22,7 +22,18 @@ func TestMatchTableNameVerdictAndPairMemory(t *testing.T) {
 		{"monthly_YYYY_MM", "events_2026_11", "events_2026_12", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
 		{"monthly_YYYYMM", "t_order_202611", "t_order_202612", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
 		{"monthly_YYYY-MM", "events_2026-11", "events_2026-12", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"monthly_YYYY_dot_MM", "events_2026.11", "events_2026.12", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"monthly_last_month_same_distance_unclear", "events_2026_10", "events_2026_11", Options{RecordedAt: nov30, Now: dec01}, VerdictUnclear},
+		{"monthly_two_years_ahead_same_distance_unclear", "events_2028_11", "events_2028_12", Options{RecordedAt: nov30, Now: dec01}, VerdictUnclear},
+		{"monthly_different_distance_refused", "events_2026_10", "events_2026_09", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"date_dots_current_app_minted", "logs_2026.11.30", "logs_2026.12.01", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"date_dots_two_years_ahead_unclear", "logs_2028.11.30", "logs_2028.12.01", Options{RecordedAt: nov30, Now: dec01}, VerdictUnclear},
+		{"date_dots_static_old_refused", "logs_2020.01.01", "logs_2020.01.02", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"date_month_name_current_app_minted", "backup_30-Nov-2026", "backup_01-Dec-2026", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"date_month_name_yesterday_same_distance_unclear", "backup_29-Nov-2026", "backup_30-Nov-2026", Options{RecordedAt: nov30, Now: dec01}, VerdictUnclear},
+		{"date_month_name_static_old_refused", "backup_01-Jan-2020", "backup_02-Jan-2020", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
 		{"yearly_YYYY", "archive_2026", "archive_2027", Options{RecordedAt: dec31, Now: jan01}, VerdictAppMinted},
+		{"yearly_last_year_same_distance_unclear", "archive_2025", "archive_2026", Options{RecordedAt: dec31, Now: jan01}, VerdictUnclear},
 		{"static_month_refused", "events_2020_01", "events_2020_02", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
 		{"static_yyyymm_refused", "events_202001", "events_202002", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
 		{"static_yyyymmdd_refused", "events_20200101", "events_20200102", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
@@ -36,7 +47,25 @@ func TestMatchTableNameVerdictAndPairMemory(t *testing.T) {
 		{"redis_prod_us_vs_eu_refused", "prod:us_X", "prod:eu_Y", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
 		{"redis_colon_uuid_and_month_served", "sess:550e8400-e29b-41d4-a716-446655440001:2026_11", "sess:6ba7b810-9dad-41d1-80b4-00c04fd43002:2026_12", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
 		{"redis_underscore_multi_dashed_uuids_served", "sess_550e8400-e29b-41d4-a716-446655440001_item_6ba7b810-9dad-41d1-80b4-00c04fd43002", "sess_7c9e6679-7425-40de-944b-e07fc1f90ae7_item_9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"redis_underscore_multi_dashed_uuids_middle_word_refused", "sess_550e8400-e29b-41d4-a716-446655440001_item_6ba7b810-9dad-41d1-80b4-00c04fd43002", "sess_7c9e6679-7425-40de-944b-e07fc1f90ae7_cart_9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
 		{"redis_underscore_uuid_and_yyyymm_dash_served", "events_550e8400-e29b-41d4-a716-446655440001_2026-11", "events_6ba7b810-9dad-41d1-80b4-00c04fd43002_2026-12", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"redis_underscore_uuid_and_static_yyyymm_refused", "events_550e8400-e29b-41d4-a716-446655440001_2020-01", "events_6ba7b810-9dad-41d1-80b4-00c04fd43002_2020-02", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"trailing_word_after_uuid_refused", "tmp_550e8400-e29b-41d4-a716-446655440001_orders", "tmp_6ba7b810-9dad-41d1-80b4-00c04fd43002_users", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"trailing_env_after_nanoid_refused", "tmp_V1StGXR8_Z5jdHi6B-myT_prod", "tmp_K8PqM2W9_4kcRt7N-xYzA_staging", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"qualified_nanoid_schema_diff_table_refused", "tmp_V1StGXR8_Z5jdHi6B-myT.orders", "tmp_K8PqM2W9_4kcRt7N-xYzA.users", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"word_digit_10char_refused", "customers1", "inventory2", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"static_year_10char_refused", "orders2020", "events2021", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"upper_word_digit_10char_refused", "ORDER10001", "EVENT20002", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"camel_digit_11char_refused", "tenantA1234", "regionB5678", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"pascal_region_12char_refused", "OrderItem_US", "EventRule_EU", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"low_entropy_10char_refused", "aaaaaaaaa1", "bbbbbbbbb2", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"hex_10char_stays_unclear_not_nanoid", "tmp_a1b2c3d4e5", "tmp_f607891234", Options{RecordedAt: nov30, Now: dec01}, VerdictUnclear},
+		{"hex_and_static_date_composite_refused", "events_a1b2c3d4_2020-01", "events_e5f60789_2020-02", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"short_version_title_refused", "OrderV1", "EventV2", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"short_v_prefix_refused", "v1Beta", "v2Prod", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"short_title_digit_refused", "Admin1", "Guest2", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"short_title_4digits_refused", "User1001", "Item2002", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
+		{"short_title_year_refused", "Order2020", "Event2021", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
 		{"short_random_token_bare_unclear", "aB3xY9z", "kM8pQ2w", Options{RecordedAt: nov30, Now: dec01}, VerdictUnclear},
 		{"short_random_token_prefixed_unclear", "tok:aB3xY9z", "tok:kM8pQ2w", Options{RecordedAt: nov30, Now: dec01}, VerdictUnclear},
 		{"nanoid_12_digitless_mixed_case", "cart_AbCdEfGh_IjK", "cart_XyZwVuTs-RqP", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
@@ -118,18 +147,23 @@ func TestMatchTableNameVerdictAndPairMemory(t *testing.T) {
 		return string(b)
 	}
 	refused21, refused12 := 0, 0
+	var sample12 []string
 	for i := 0; i < 2000; i++ {
 		if v, _ := MatchTableNameVerdict("cart_"+genNano(21), "cart_"+genNano(21), Options{RecordedAt: nov30, Now: dec01}); v == VerdictDifferent {
 			refused21++
 		}
-		if v, _ := MatchTableNameVerdict("cart_"+genNano(12), "cart_"+genNano(12), Options{RecordedAt: nov30, Now: dec01}); v == VerdictDifferent {
+		a12, b12 := genNano(12), genNano(12)
+		if v, r := MatchTableNameVerdict("cart_"+a12, "cart_"+b12, Options{RecordedAt: nov30, Now: dec01}); v == VerdictDifferent {
 			refused12++
+			if len(sample12) < 8 {
+				sample12 = append(sample12, a12+" vs "+b12+" ("+r+")")
+			}
 		}
 	}
 	if refused21 > 20 {
 		t.Fatalf("random 21-char NanoID false refusals = %d/2000, want <= 20", refused21)
 	}
 	if refused12 > 50 {
-		t.Fatalf("random 12-char NanoID false refusals = %d/2000, want <= 50", refused12)
+		t.Fatalf("random 12-char NanoID false refusals = %d/2000, want <= 50; samples=%v", refused12, sample12)
 	}
 }

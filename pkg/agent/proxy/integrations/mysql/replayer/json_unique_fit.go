@@ -211,12 +211,15 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 			sort.Strings(unmatchedB)
 			canceled := func() bool { return ctx != nil && ctx.Err() != nil }
 			outcomes, okMatch := matchBipartiteOutcomes(len(unmatchedA), len(unmatchedB), func(ri, lj int) mysqlBipartiteOutcome {
+				if dynamicval.IsPlainWordVsDynamicListPair(unmatchedA[ri], unmatchedB[lj]) {
+					return mysqlBipartiteOutcome{matched: false}
+				}
 				kv, kr := leafEval("json_key:"+key, unmatchedA[ri], unmatchedB[lj])
 				if kv == dynamicval.VerdictDifferent {
 					return mysqlBipartiteOutcome{matched: false}
 				}
 				vv, vr := sameJSONValueVerdict(ctx, av[unmatchedA[ri]], bv[unmatchedB[lj]], "", depth+1, allowUnorderedArrays, leafEval, orderedNodes)
-				if vv == dynamicval.VerdictDifferent {
+				if vv == dynamicval.VerdictDifferent || vr == "json_depth_limit" || vr == "json_node_limit" {
 					return mysqlBipartiteOutcome{matched: false}
 				}
 				anyU := kv == dynamicval.VerdictUnclear || vv == dynamicval.VerdictUnclear
@@ -525,9 +528,14 @@ func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth
 
 	canceled := func() bool { return ctx != nil && ctx.Err() != nil }
 	matchedEdges, ok := matchBipartiteOutcomes(len(remA), len(remB), func(ri, lj int) mysqlBipartiteOutcome {
+		if sa, okA := remA[ri].(string); okA {
+			if sb, okB := remB[lj].(string); okB && dynamicval.IsPlainWordVsDynamicListPair(sa, sb) {
+				return mysqlBipartiteOutcome{}
+			}
+		}
 		pairNodes := 0
 		v, r := sameJSONValueVerdict(ctx, remA[ri], remB[lj], key, depth, true, leafEval, &pairNodes)
-		if v == dynamicval.VerdictDifferent {
+		if v == dynamicval.VerdictDifferent || r == "json_depth_limit" || r == "json_node_limit" {
 			return mysqlBipartiteOutcome{}
 		}
 		return mysqlBipartiteOutcome{
@@ -1115,6 +1123,9 @@ func evalInListElemPair(ctx context.Context, path string, rv, lv any, isLiteral 
 			rx = unquoteSQLLiteral(rx)
 			lx = unquoteSQLLiteral(lx)
 		}
+		if dynamicval.IsPlainWordVsDynamicListPair(rx, lx) {
+			return dynamicval.VerdictDifferent, "plain_word_vs_dynamic_list"
+		}
 		return evaluateUTF8StringPair(ctx, path, rx, lx, false, false, leafEval)
 	case json.Number:
 		lx, ok := lv.(json.Number)
@@ -1234,7 +1245,7 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 			matchedEdges, ok := matchBipartiteOutcomes(len(remRec), len(remLive), func(ri, lj int) mysqlBipartiteOutcome {
 				p := makePath(grp[remRec[ri]])
 				ev, er := evalInListElemPair(ctx, p, recVals[remRec[ri]], liveVals[remLive[lj]], isLiteral, leafEval)
-				if ev == dynamicval.VerdictDifferent {
+				if ev == dynamicval.VerdictDifferent || er == "json_depth_limit" || er == "json_node_limit" {
 					return mysqlBipartiteOutcome{}
 				}
 				return mysqlBipartiteOutcome{
