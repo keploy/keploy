@@ -1780,16 +1780,68 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				break
 			}
 
-			tcResults, err := r.reportDB.GetTestCaseResults(ctx, testRunID, testSet)
-			if err != nil {
+			var (
+				failedTcIDs     []string
+				passedTcIDs     []string
+				mustPassDelete  []string
+				mustPassRefused []string
+				verdictErr      error
+			)
+			if !r.config.Test.MustPass {
+				if vr, ok := r.reportDB.(TestCaseVerdictIDsReader); ok {
+					failedTcIDs, passedTcIDs, verdictErr = vr.GetTestCaseVerdictIDs(ctx, testRunID, testSet)
+				} else if rr, ok := r.reportDB.(TestCaseResultRanger); ok {
+					verdictErr = rr.RangeTestCaseResults(ctx, testRunID, testSet, func(res *models.TestResult) error {
+						switch res.Status {
+						case models.TestStatusFailed:
+							failedTcIDs = append(failedTcIDs, res.TestCaseID)
+						case models.TestStatusPassed:
+							passedTcIDs = append(passedTcIDs, res.TestCaseID)
+						}
+						return nil
+					})
+				} else {
+					var tcResults []models.TestResult
+					tcResults, verdictErr = r.reportDB.GetTestCaseResults(ctx, testRunID, testSet)
+					if verdictErr == nil {
+						failedTcIDs = getFailedTCs(tcResults)
+						passedTcIDs = getPassedTCs(tcResults)
+					}
+				}
+			} else {
+				if rr, ok := r.reportDB.(TestCaseResultRanger); ok {
+					verdictErr = rr.RangeTestCaseResults(ctx, testRunID, testSet, func(res *models.TestResult) error {
+						switch res.Status {
+						case models.TestStatusFailed:
+							failedTcIDs = append(failedTcIDs, res.TestCaseID)
+							if refusedUnsent(*res) || notFoundUnsent(*res) {
+								mustPassRefused = append(mustPassRefused, res.TestCaseID)
+							} else {
+								mustPassDelete = append(mustPassDelete, res.TestCaseID)
+							}
+						case models.TestStatusPassed:
+							passedTcIDs = append(passedTcIDs, res.TestCaseID)
+						}
+						return nil
+					})
+				} else {
+					var tcResults []models.TestResult
+					tcResults, verdictErr = r.reportDB.GetTestCaseResults(ctx, testRunID, testSet)
+					if verdictErr == nil {
+						failedTcIDs = getFailedTCs(tcResults)
+						passedTcIDs = getPassedTCs(tcResults)
+						mustPassDelete, mustPassRefused = mustPassDeletions(tcResults)
+					}
+				}
+			}
+			if verdictErr != nil {
 				if r.saysResultsUnread(testSetStatus, testSet) {
-					utils.LogError(r.logger, err, "failed to get testcase results")
+					utils.LogError(r.logger, verdictErr, "failed to get testcase results")
 				}
 				break
 			}
-			failedTcIDs := getFailedTCs(tcResults)
 			r.failedTCsBySetID[testSet] = failedTcIDs
-			r.passedTCsBySetID[testSet] = getPassedTCs(tcResults)
+			r.passedTCsBySetID[testSet] = passedTcIDs
 
 			// checking for flakiness when --must-pass flag is not set
 			// else if --must-pass is set, delete the failed testcases and rerun
@@ -1858,7 +1910,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			// A test case refused when its set loaded, or selected and not
 			// on disk, was never sent, so there is nothing to remove it
 			// for: it is kept, and said.
-			failedTcIDs, refusedTcIDs := mustPassDeletions(tcResults)
+			failedTcIDs, refusedTcIDs := mustPassDelete, mustPassRefused
 			if len(refusedTcIDs) > 0 && !keptRefused {
 				keptRefused = true
 				r.logger.Warn("--must-pass keeps the test cases refused when their test set loaded, or selected and not in it: they were never sent, so they are not removed, and the set fails until they are mended",
@@ -2073,21 +2125,29 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				r.config.DisableMapping,
 				mocksFailTests,
 			)
-			if len(failedRows) > 0 {
+			droppedFailures := r.mockMismatchFailures.DroppedFailures()
+			if len(failedRows) > 0 || (len(failedTests) > 0 && droppedFailures > 0) {
 				msg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
 				if mocksFailTests {
 					msg = "Some testsets failed due to mock differences."
 				}
-				r.logger.Info(msg,
+				infoFields := []zap.Field{
 					zap.String("test_sets", joinSortedTestSets(failedRows)),
-					zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())))
+					zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())),
+				}
+				if droppedFailures > 0 {
+					infoFields = append(infoFields, zap.Int("omitted_failures", droppedFailures))
+				}
+				r.logger.Info(msg, infoFields...)
 				r.mockMismatchFailures.PrintFailuresTableRows(r.console, failedRows)
 			}
 			unmadeRows := filterUnmadeNotCoveredByDrifted(r.mockMismatchFailures.GetUnmadeOutgoingCalls(), tableUnmatched)
 			if len(unmadeRows) > 0 {
 				tableUnmatched = append(tableUnmatched, unmadeRows...)
 			}
-			if len(tableUnmatched) > 0 {
+			droppedUnmatched := r.mockMismatchFailures.DroppedUnmatchedCalls()
+			droppedUnmade := r.mockMismatchFailures.DroppedUnmadeOutgoingCalls()
+			if len(tableUnmatched) > 0 || droppedUnmatched > 0 || droppedUnmade > 0 {
 				warnMsg := outgoingDiffTableWarnMessage(tableUnmatched, passedTests, testRunResult, failedTestCount)
 				warnFields := []zap.Field{
 					zap.String("test_sets", joinSortedTestSets(tableUnmatched)),
@@ -2095,6 +2155,12 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 				}
 				if len(unmadeRows) > 0 {
 					warnFields = append(warnFields, zap.Strings("unmade_calls", unmadeCallDescriptions(unmadeRows)))
+				}
+				if droppedUnmatched > 0 {
+					warnFields = append(warnFields, zap.Int("omitted_unmatched_calls", droppedUnmatched))
+				}
+				if droppedUnmade > 0 {
+					warnFields = append(warnFields, zap.Int("omitted_unmade_calls", droppedUnmade))
 				}
 				r.logger.Warn(warnMsg, warnFields...)
 				r.printOutgoingDiffTable(tableUnmatched)
