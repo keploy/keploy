@@ -3038,6 +3038,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	selectedTests := matcherUtils.ArrayToMap(r.config.Test.SelectedTests[testSetID])
 	// Map mock name to Kind for DNS filtering (mappings may have empty Kind)
 	mockKindByName := make(map[string]models.Kind)
+	// piiMaskedAnswerServed tracks whether any test in this RunTestSet
+	// invocation relaxed strict matching after a PII-masked answer (local to
+	// this RunTestSet invocation; zero state kept on Replayer).
+	piiMaskedAnswerServed := false
+	notePIIMaskedConsumed := func(states []models.MockState) {
+		if piiMaskedAnswerServed {
+			return
+		}
+		for _, st := range states {
+			if st.PIIMaskedRelaxed {
+				piiMaskedAnswerServed = true
+				return
+			}
+		}
+	}
 	// reusableMockNames marks mocks excluded from the per-test
 	// consumed-vs-expected assertion: with KEPLOY_PROVEN unset, mocks whose
 	// recorder-derived tier is reusable across tests (session / connection /
@@ -4469,6 +4484,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			for _, m := range answeredInGap {
 				totalConsumedMocks.Set(m)
 			}
+			notePIIMaskedConsumed(answeredInGap)
 			consumptionUnread = appendOnce(consumptionUnread, name)
 			r.exact.noteShares(name, nil, err)
 			return
@@ -4477,6 +4493,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		for _, m := range early {
 			totalConsumedMocks.Set(m)
 		}
+		notePIIMaskedConsumed(early)
 		noteConsumers(consumers, name, early)
 		noteLearnedAfterEnd(learnedLate, name, early)
 		r.exact.noteShares(name, early, nil)
@@ -4561,6 +4578,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				for _, m := range gap {
 					totalConsumedMocks.Set(m)
 				}
+				notePIIMaskedConsumed(gap)
 			}
 			totalConsumedMocks = r.rewindConsumedForRetryCycle(totalConsumedMocks, baselineConsumedMocks, allConsumedAcrossCycles)
 			// Record's full round learns in the set's first cycle only. A
@@ -4830,6 +4848,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// transport-reset re-send gate, retryResetOnce) holds the request's
 			// consumption alone; it is the test case's, read with the rest.
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, testCase.Name)
+			notePIIMaskedConsumed(answeredInGap)
 
 			// Host and Port replacements are now handled inside SimulateHTTP/SimulateGRPC via config parameters.
 			// This ensures that replaceWith configuration takes precedence over global host/port overrides.
@@ -4876,6 +4895,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					for _, m := range drainedConsumed {
 						totalConsumedMocks.Set(m)
 					}
+					notePIIMaskedConsumed(drainedConsumed)
 					// No test's mapping reads this drain: its flagged mocks go
 					// to their owners by the release rule.
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
@@ -4991,6 +5011,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			var instrumentConsumedFetchErr error
 			if r.instrument {
 				consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx)
+				if err == nil {
+					notePIIMaskedConsumed(consumedMocks)
+				}
 				if err == nil && exactEndErr != nil {
 					err = exactEndErr
 				}
@@ -5002,6 +5025,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 				instrumentConsumedFetchErr = err
 				if err != nil {
+					notePIIMaskedConsumed(answeredInGap)
 					consumptionUnread = appendOnce(consumptionUnread, testCase.Name)
 					if resolvedStatus, ok := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), err); ok {
 						testSetStatus = resolvedStatus
@@ -5582,6 +5606,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						if fetched, fetchErr := r.hookImpl.GetConsumedMocks(runTestSetCtx); fetchErr == nil {
 							perTestConsumed = fetched
 							perTestConsumedKnown = true
+							notePIIMaskedConsumed(fetched)
 						} else {
 							// Mirror the instrument-mode skip: leaves
 							// perTestConsumedKnown false so downstream skips
@@ -5908,6 +5933,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			for _, m := range gap {
 				totalConsumedMocks.Set(m)
 			}
+			notePIIMaskedConsumed(gap)
 			firstCycleLearned = make(map[string]models.MockState, len(allConsumedAcrossCycles)+totalConsumedMocks.Len())
 			for k, v := range allConsumedAcrossCycles {
 				firstCycleLearned[k] = v
@@ -6115,6 +6141,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 			// Exact serving: as the main loop reads what the gap answered.
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, tc.Name)
+			notePIIMaskedConsumed(answeredInGap)
 
 			// Execute: SimulateRequest returns once response headers arrive;
 			// for streaming cases the body reader is drained later by
@@ -6151,6 +6178,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					for _, m := range drainedConsumed {
 						totalConsumedMocks.Set(m)
 					}
+					notePIIMaskedConsumed(drainedConsumed)
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
 					if drainErr != nil && unreadDrain == "" {
 						unreadDrain = "what " + tc.Name + " consumed before its connection reset"
@@ -6203,6 +6231,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			var streamConsumedErr error
 			if r.instrument {
 				consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx)
+				if err == nil {
+					notePIIMaskedConsumed(consumedMocks)
+				}
 				if err == nil && gapReadErr != nil {
 					err = gapReadErr
 				}
@@ -6210,6 +6241,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					consumedMocks = append(answeredInGap, consumedMocks...)
 				}
 				if err != nil {
+					notePIIMaskedConsumed(answeredInGap)
 					streamConsumedErr = err
 					noteConsumedFetchErr(err)
 					utils.LogError(r.logger, err, "failed to get consumed filtered mocks for streaming test")
@@ -6463,6 +6495,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					totalConsumedMocks.Set(m)
 					mockNames = append(mockNames, m.Name)
 				}
+				notePIIMaskedConsumed(additionalMocks)
 				noteConsumers(consumers, tc.Name, additionalMocks)
 				noteLearnedAfterEnd(learnedLate, tc.Name, additionalMocks)
 				r.exact.noteShares(tc.Name, additionalMocks, drainErr)
@@ -7145,6 +7178,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					totalConsumedMocks.Set(m)
 					allConsumedAcrossCycles[m.Name] = m
 				}
+				notePIIMaskedConsumed(read)
 			})
 		}
 		stopDrained := false
@@ -7194,6 +7228,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						totalConsumedMocks.Set(m)
 						allConsumedAcrossCycles[m.Name] = m
 					}
+					notePIIMaskedConsumed(consumed)
 				}
 				stopDrained = true
 			}
@@ -7467,6 +7502,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				totalConsumedMocks.Set(m)
 				allConsumedAcrossCycles[m.Name] = m
 			}
+			notePIIMaskedConsumed(late)
 			carryAttr.keepWhateverTheVerdict(passingTotalConsumedMocks, "", late)
 			carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, late)
 		}
@@ -7778,6 +7814,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 	if legacyNotice := r.exactLegacyWarning(); legacyNotice != "" {
 		captureWarnings = append(captureWarnings, legacyNotice)
+	}
+	if piiNotice := r.piiMaskedStrictNotice(piiMaskedAnswerServed); piiNotice != "" {
+		captureWarnings = append(captureWarnings, piiNotice)
+		r.logger.Info("test-set replay relaxed strict matching after a PII-masked answer",
+			zap.String("test-set", testSetID),
+			zap.String("notice", piiNotice))
 	}
 	// captureUnverifiedLog is captureUnverified as a log line carries it: a
 	// loss's hosts by their shape (models.CaptureLosses.NotJudgedLogText).

@@ -1179,6 +1179,15 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.poolNames.Store(nil)
 	m.exact.poolOwners.Store(nil)
 	m.exact.poolTests.Store(nil)
+	m.exact.piiMaskedServed.Store(false)
+	m.treesMu.Lock()
+	m.exact.piiMaskedFiltered.Store(nil)
+	m.exact.piiMaskedUnfiltered.Store(nil)
+	m.exact.piiMaskedStartup.Store(nil)
+	m.exact.piiMaskedReadThrough.Store(nil)
+	m.exact.piiMaskedCarry.Store(nil)
+	m.treesMu.Unlock()
+	m.clearAllWorkerPIIRelaxed()
 	if m.exact.view.Load() != nil {
 		m.installExact(&exactView{poolKey: models.PoolKeyNone, pool: map[string]struct{}{}})
 	}
@@ -1814,6 +1823,7 @@ func (m *MockManager) SetCurrentTestWindow(start, end time.Time) {
 	m.scopeOpen = false
 	m.noteWindowStartLocked(start)
 	m.windowMu.Unlock()
+	m.exact.piiMaskedServed.Store(false)
 	if !start.IsZero() && !start.Equal(models.BaseTime) {
 		m.bootPhase.Store(false)
 	}
@@ -2344,6 +2354,7 @@ func (m *MockManager) CloseActiveTestWindow() {
 	m.windowEnd = time.Time{}
 	m.scopeOpen = false
 	m.windowMu.Unlock()
+	m.exact.piiMaskedServed.Store(false)
 	m.openTestAbsent.Store(nil)
 	// Publish the empty per-test tier before filing carry-over mocks (matching
 	// SetMocksWithWindow) so no mock sits in both m.filtered and m.carry at
@@ -2544,6 +2555,7 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 	defer m.signalWindowChange()
 	m.swapMu.Lock()
 	defer m.swapMu.Unlock()
+	m.exact.piiMaskedServed.Store(false)
 	if !open {
 		served := m.scopeServed()
 		filtered, unfiltered = withoutScopeServed(filtered, served), withoutScopeServed(unfiltered, served)
@@ -2576,6 +2588,7 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 	// the zero-window staging below leaves alone.
 	m.bumpStagingEpoch()
 	m.carry.reset()
+	m.exact.piiMaskedCarry.Store(nil)
 	m.carryLastStart, m.carryLoadedTo = time.Time{}, time.Time{}
 	m.closedCarryOver = nil
 	// A zero window is no time window: the per-test tier takes filtered as
@@ -2940,6 +2953,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 			restoredKinds[k] = struct{}{}
 		}
 		m.unfilteredDeleted.Store(false)
+		if unfWin.lastSlideRemoved {
+			m.refreshUnfilteredPIIMaskedLocked()
+		}
 	}
 	for _, rt := range readThroughIn {
 		rt.mock.MarkPooled()
@@ -2965,6 +2981,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		// The carry-over tier and its lookahead bookkeeping belong to that
 		// snapshot too.
 		m.carry.reset()
+		m.exact.piiMaskedCarry.Store(nil)
 		m.carryLastStart, m.carryLoadedTo = time.Time{}, time.Time{}
 		m.closedCarryOver = nil
 		m.clearWindowReclaim()
@@ -3456,6 +3473,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
 		outgoingKinds[rt.mock.Kind] = struct{}{}
 	}
+	m.publishReadThroughPIIMaskedLocked()
 	m.treesMu.Unlock()
 	if !isInitialStaging {
 		m.lockRound()
@@ -3709,6 +3727,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	}
 	m.scopeOpen = scope
 	m.windowMu.Unlock()
+	m.exact.piiMaskedServed.Store(false)
 	// Counter reflects pre-filtering drops for THIS test; legacy
 	// match-time filtering in GetFilteredMocksInWindow will add zero
 	// now that the tree is pre-filtered, which keeps the semantic
@@ -5652,6 +5671,14 @@ type tierBuild struct {
 	inputs                         int
 	v3Names                        []string // filtered tier, for the DEBUG_TRACE line
 	v3Trace                        bool
+	piiMaskedNames                 map[string]struct{}
+}
+
+func (b *tierBuild) piiMaskedPtr() *map[string]struct{} {
+	if len(b.piiMaskedNames) == 0 {
+		return nil
+	}
+	return &b.piiMaskedNames
 }
 
 func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
@@ -5712,6 +5739,12 @@ func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
 		}
 		if b.v3Trace && mock.Kind == models.PostgresV3 {
 			b.v3Names = append(b.v3Names, mock.Name)
+		}
+		if mock.Name != "" && models.MockHasPIIMaskedValues(mock) {
+			if b.piiMaskedNames == nil {
+				b.piiMaskedNames = make(map[string]struct{})
+			}
+			b.piiMaskedNames[mock.Name] = struct{}{}
 		}
 		if !filtered {
 			// Untimed / half-timed mocks (Req.IsZero() || Res.IsZero()) always take
@@ -5777,6 +5810,118 @@ func (m *MockManager) publishStartupLocked(newStartup *TreeDb, newStartupKeys ma
 	m.startupKeys = newStartupKeys
 	m.startupNames.Store(&startupNames)
 	m.startupShared.Store(shared)
+	var piiStartup map[string]struct{}
+	for mk := range newStartupKeys {
+		if mk != nil && mk.Name != "" && models.MockHasPIIMaskedValues(mk) {
+			if piiStartup == nil {
+				piiStartup = make(map[string]struct{})
+			}
+			piiStartup[mk.Name] = struct{}{}
+		}
+	}
+	if len(piiStartup) > 0 {
+		m.exact.piiMaskedStartup.Store(&piiStartup)
+	} else {
+		m.exact.piiMaskedStartup.Store(nil)
+	}
+}
+
+// publishReadThroughPIIMaskedLocked publishes the current read-through tier's
+// PII-masked mock names atomically. Caller holds m.treesMu.Lock().
+func (m *MockManager) publishReadThroughPIIMaskedLocked() {
+	var piiRT map[string]struct{}
+	for name, mk := range m.readThrough.byName {
+		if name != "" && models.MockHasPIIMaskedValues(mk) {
+			if piiRT == nil {
+				piiRT = make(map[string]struct{})
+			}
+			piiRT[name] = struct{}{}
+		}
+	}
+	if len(piiRT) > 0 {
+		m.exact.piiMaskedReadThrough.Store(&piiRT)
+	} else {
+		m.exact.piiMaskedReadThrough.Store(nil)
+	}
+}
+
+// refreshUnfilteredPIIMaskedLocked rebuilds piiMaskedUnfiltered from the live
+// resident m.unfiltered tree after an incremental UnfilteredWindow slide so
+// both newly admitted and evicted PII-masked mocks are reflected accurately.
+// Holds m.treesMu.RLock across Store so concurrent EnsureCohort / AdmitServedMock /
+// PinKind writers (which hold m.treesMu.Lock) cannot suffer a lost update, and
+// fast-paths O(1) when piiMaskedUnfiltered is already nil (plain non-PII sets).
+func (m *MockManager) refreshUnfilteredPIIMaskedLocked() {
+	m.treesMu.RLock()
+	defer m.treesMu.RUnlock()
+	if m.exact.piiMaskedUnfiltered.Load() == nil {
+		return
+	}
+	var piiUnf map[string]struct{}
+	if m.unfiltered != nil {
+		m.unfiltered.rangeValues(func(v interface{}) bool {
+			if mk, ok := v.(*models.Mock); ok && mk != nil && mk.Name != "" && models.MockHasPIIMaskedValues(mk) {
+				if piiUnf == nil {
+					piiUnf = make(map[string]struct{})
+				}
+				piiUnf[mk.Name] = struct{}{}
+			}
+			return true
+		})
+	}
+	if len(piiUnf) > 0 {
+		m.exact.piiMaskedUnfiltered.Store(&piiUnf)
+	} else {
+		m.exact.piiMaskedUnfiltered.Store(nil)
+	}
+}
+
+func (m *MockManager) refreshCarryPIIMasked() {
+	var piiCarry map[string]struct{}
+	for _, mk := range m.carry.snapshot("") {
+		if mk != nil && mk.Name != "" && models.MockHasPIIMaskedValues(mk) {
+			if piiCarry == nil {
+				piiCarry = make(map[string]struct{})
+			}
+			piiCarry[mk.Name] = struct{}{}
+		}
+	}
+	if len(piiCarry) > 0 {
+		m.exact.piiMaskedCarry.Store(&piiCarry)
+	} else {
+		m.exact.piiMaskedCarry.Store(nil)
+	}
+}
+
+// addUnfilteredPIIMaskedLocked merges any PII-masked mock names from entries
+// admitted into m.unfiltered into piiMaskedUnfiltered via copy-on-write.
+// Allocates zero bytes when none of entries carry PII-masked values.
+// Caller holds m.treesMu.Lock().
+func (m *MockManager) addUnfilteredPIIMaskedLocked(entries []treeBatchEntry) {
+	var added []string
+	for _, e := range entries {
+		if e.mk != nil && e.mk.Name != "" && models.MockHasPIIMaskedValues(e.mk) {
+			added = append(added, e.mk.Name)
+		}
+	}
+	if len(added) == 0 {
+		return
+	}
+	prev := m.exact.piiMaskedUnfiltered.Load()
+	n := len(added)
+	if prev != nil {
+		n += len(*prev)
+	}
+	next := make(map[string]struct{}, n)
+	if prev != nil {
+		for k := range *prev {
+			next[k] = struct{}{}
+		}
+	}
+	for _, name := range added {
+		next[name] = struct{}{}
+	}
+	m.exact.piiMaskedUnfiltered.Store(&next)
 }
 
 func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
@@ -5795,6 +5940,7 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 		b.tree.enableNameIndex()
 	}
 	m.filtered, m.filteredByKind, m.statelessFiltered = b.tree, b.byKind, b.stateless
+	m.exact.piiMaskedFiltered.Store(b.piiMaskedPtr())
 	m.treesMu.Unlock()
 	if bump {
 		for k := range b.touched {
@@ -5869,6 +6015,7 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) map[models.Kind]
 	m.unfilteredUntimed = b.untimedNames
 	m.hasUnnamedUntimedTrue = b.hasUnnamedUntimedTrue
 	m.hasUnnamedUntimedFalse = b.hasUnnamedUntimedFalse
+	m.exact.piiMaskedUnfiltered.Store(b.piiMaskedPtr())
 	m.treesMu.Unlock()
 	m.unfilteredStaged.Store(true)
 	m.unfilteredDeleted.Store(false)
@@ -6257,14 +6404,14 @@ func (m *MockManager) UpdateUnFilteredMock(old *models.Mock, new *models.Mock) b
 // updateUnFilteredMock is UpdateUnFilteredMock, settled under exact serving
 // only while the store is at g's round when g is set (WithinRound).
 func (m *MockManager) updateUnFilteredMock(old *models.Mock, new *models.Mock, g *roundGuard) bool {
-	return m.updateUnFilteredMockWithTrack(old, new, g, m.exact.scopedSuite.Load())
+	return m.updateUnFilteredMockWithTrack(old, new, g, m.exact.scopedSuite.Load(), relaxModeDefault)
 }
 
-func (m *MockManager) updateUnFilteredMockTracked(old *models.Mock, new *models.Mock, outside, suiteScoped bool) bool {
-	return m.updateUnFilteredMockWithTrack(old, new, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()))
+func (m *MockManager) updateUnFilteredMockTracked(old *models.Mock, new *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return m.updateUnFilteredMockWithTrack(old, new, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
 }
 
-func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *models.Mock, g *roundGuard, trackUnscoped bool) bool {
+func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
 	if (old != nil && m.stalePooled(old)) || (new != nil && m.stalePooled(new)) {
 		return false
 	}
@@ -6276,13 +6423,15 @@ func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *model
 	}
 	// The copy the parser reports carries what it detected and what the
 	// learn step learned onto the recording; the exact view knows it by
-	// name, as it knows old.
+	// name, as it knows old. Preserve old's PII-masked check without touching
+	// swapMu or mutating tier name maps on the consume path.
 	served := new
 	if served == nil {
 		served = old
 	}
-	return m.consumeAtOptEpoch(served, false, restoreDoorUpdate, g, epochAtEntry,
-		func() bool { return m.updateUnFilteredTier(old, new, trackUnscoped) },
+	oldHasPII := models.MockHasPIIMaskedValues(old)
+	return m.consumeAtOptEpoch(served, false, restoreDoorUpdate, g, epochAtEntry, oldHasPII, mode,
+		func(piiRelaxed bool) bool { return m.updateUnFilteredTier(old, new, trackUnscoped, piiRelaxed) },
 		func() { m.observeServed(new, g.flight()) })
 }
 
@@ -6361,7 +6510,7 @@ func sameOutsideMockValue(old, new *models.Mock) bool {
 
 // updateUnFilteredTier files new over old in the session tier, and reports
 // whether it was consumed. It may run holding the round lock (consumeAt).
-func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, trackUnscoped bool) bool {
+func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, trackUnscoped, piiRelaxed bool) bool {
 	if old != nil && m.stalePooled(old) {
 		return false
 	}
@@ -6554,6 +6703,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 			Clocks:           clocksOf(new.Spec),
 			Binds:            bindsOf(new.Spec),
 			LearnedAfterEnd:  m.learnedAfterEnd(old, new),
+			PIIMaskedRelaxed: piiRelaxed,
 		}, old.TestModeInfo.StagedSet); err != nil {
 			if errors.Is(err, errPreviousSet) {
 				// The previous set's pool: not this set's consume.
@@ -6626,26 +6776,26 @@ func (m *MockManager) recordUnscopedSpent(mk *models.Mock, trackUnscoped bool) {
 // deleteFilteredMock is DeleteFilteredMock, settled under exact serving only
 // while the store is at g's round when g is set (WithinRound).
 func (m *MockManager) deleteFilteredMock(mock models.Mock, g *roundGuard) bool {
-	return m.deleteFilteredMockWithTrack(mock, g, m.exact.scopedSuite.Load())
+	return m.deleteFilteredMockWithTrack(mock, g, m.exact.scopedSuite.Load(), relaxModeDefault)
 }
 
-func (m *MockManager) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return m.deleteFilteredMockWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()))
+func (m *MockManager) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return m.deleteFilteredMockWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
 }
 
-func (m *MockManager) deleteFilteredMockWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool) bool {
-	return m.consumeValueAtOpt(mock, true, restoreDoorFiltered, g, true, func(mk models.Mock) bool {
-		return m.deleteFilteredTierWithTrack(mk, trackUnscoped)
+func (m *MockManager) deleteFilteredMockWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
+	return m.consumeValueAtOpt(mock, true, restoreDoorFiltered, g, true, mode, func(mk models.Mock, piiRelaxed bool) bool {
+		return m.deleteFilteredTierWithTrack(mk, trackUnscoped, piiRelaxed)
 	})
 }
 
 // deleteFilteredTier takes mock out of its tier, the per-test one first, and
 // reports whether it was consumed.
 func (m *MockManager) deleteFilteredTier(mock models.Mock) bool {
-	return m.deleteFilteredTierWithTrack(mock, m.exact.scopedSuite.Load())
+	return m.deleteFilteredTierWithTrack(mock, m.exact.scopedSuite.Load(), false)
 }
 
-func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscoped bool) bool {
+func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool) bool {
 	if m.stalePooled(&mock) {
 		return false
 	}
@@ -6701,6 +6851,7 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 			Binds:            bindsOf(mock.Spec),
 			LearnedAfterEnd:  m.learnedAfterEndAt(removed, &mock),
 			CarryOver:        bootDelivery,
+			PIIMaskedRelaxed: piiRelaxed,
 		}, mock.TestModeInfo.StagedSet); err != nil {
 			if errors.Is(err, errPreviousSet) {
 				consumed = false
@@ -6751,7 +6902,7 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 	// round lock, where re-entering consumeValueAt -> exactConsumeAt -> lockRound
 	// would self-deadlock on round.mu. The outer consumeValueAt already ran
 	// exact-view / background settlement and invokes observeServed once on return.
-	if mock.Name != "" && m.deleteStartupTierWithTrack(mock, trackUnscoped) {
+	if mock.Name != "" && m.deleteStartupTierWithTrack(mock, trackUnscoped, piiRelaxed) {
 		return true
 	}
 	// Last, the carry-over tier (models.CarryOverKind kinds only): a mock
@@ -6786,6 +6937,7 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 				Binds:            bindsOf(mock.Spec),
 				LearnedAfterEnd:  m.learnedAfterEnd(m.servedAs(mk), &mock),
 				CarryOver:        true,
+				PIIMaskedRelaxed: piiRelaxed,
 			}, mk.TestModeInfo.StagedSet); err != nil {
 				if errors.Is(err, errPreviousSet) {
 					m.bumpRevisionKind(mk.Kind)
@@ -6809,26 +6961,26 @@ func (m *MockManager) DeleteUnFilteredMock(mock models.Mock) bool {
 // deleteUnFilteredMock is DeleteUnFilteredMock, settled under exact serving
 // only while the store is at g's round when g is set (WithinRound).
 func (m *MockManager) deleteUnFilteredMock(mock models.Mock, g *roundGuard) bool {
-	return m.deleteUnFilteredMockWithTrack(mock, g, m.exact.scopedSuite.Load())
+	return m.deleteUnFilteredMockWithTrack(mock, g, m.exact.scopedSuite.Load(), relaxModeDefault)
 }
 
-func (m *MockManager) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return m.deleteUnFilteredMockWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()))
+func (m *MockManager) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return m.deleteUnFilteredMockWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
 }
 
-func (m *MockManager) deleteUnFilteredMockWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool) bool {
-	return m.consumeValueAt(mock, true, g, true, func(mk models.Mock) bool {
-		return m.deleteUnFilteredTierWithTrack(mk, trackUnscoped)
+func (m *MockManager) deleteUnFilteredMockWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
+	return m.consumeValueAt(mock, true, g, true, mode, func(mk models.Mock, piiRelaxed bool) bool {
+		return m.deleteUnFilteredTierWithTrack(mk, trackUnscoped, piiRelaxed)
 	})
 }
 
 // deleteUnFilteredTier takes mock out of the session tier, and reports
 // whether it was consumed.
 func (m *MockManager) deleteUnFilteredTier(mock models.Mock) bool {
-	return m.deleteUnFilteredTierWithTrack(mock, m.exact.scopedSuite.Load())
+	return m.deleteUnFilteredTierWithTrack(mock, m.exact.scopedSuite.Load(), false)
 }
 
-func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnscoped bool) bool {
+func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool) bool {
 	if m.stalePooled(&mock) {
 		return false
 	}
@@ -6881,6 +7033,7 @@ func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnsco
 			Clocks:           clocksOf(mock.Spec),
 			Binds:            bindsOf(mock.Spec),
 			LearnedAfterEnd:  m.learnedAfterEndAt(removed, &mock),
+			PIIMaskedRelaxed: piiRelaxed,
 		}, mock.TestModeInfo.StagedSet); err != nil {
 			if errors.Is(err, errPreviousSet) {
 				// The previous set's pool: not this set's consume. The
@@ -6942,30 +7095,30 @@ func (m *MockManager) DeleteStartupMock(mock models.Mock) bool {
 // exact serving only while the store is at g's round when g is set
 // (WithinRound).
 func (m *MockManager) deleteStartupMock(mock models.Mock, g *roundGuard, observe bool) bool {
-	return m.deleteStartupMockWithTrack(mock, g, observe, m.exact.scopedSuite.Load())
+	return m.deleteStartupMockWithTrack(mock, g, observe, m.exact.scopedSuite.Load(), relaxModeDefault)
 }
 
-func (m *MockManager) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return m.deleteStartupMockWithTrack(mock, nil, true, outside && (suiteScoped || m.exact.scopedSuite.Load()))
+func (m *MockManager) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return m.deleteStartupMockWithTrack(mock, nil, true, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
 }
 
-func (m *MockManager) deleteStartupMockWithTrack(mock models.Mock, g *roundGuard, observe, trackUnscoped bool) bool {
+func (m *MockManager) deleteStartupMockWithTrack(mock models.Mock, g *roundGuard, observe, trackUnscoped bool, mode unscopedRelaxMode) bool {
 	if mock.Name == "" {
 		// The observer is told of no unnamed mock.
 		return false
 	}
-	return m.consumeValueAtOpt(mock, true, restoreDoorStartup, g, observe, func(mk models.Mock) bool {
-		return m.deleteStartupTierWithTrack(mk, trackUnscoped)
+	return m.consumeValueAtOpt(mock, true, restoreDoorStartup, g, observe, mode, func(mk models.Mock, piiRelaxed bool) bool {
+		return m.deleteStartupTierWithTrack(mk, trackUnscoped, piiRelaxed)
 	})
 }
 
 // deleteStartupTier takes mock out of the startup tier, and reports whether
 // it was consumed.
 func (m *MockManager) deleteStartupTier(mock models.Mock) bool {
-	return m.deleteStartupTierWithTrack(mock, m.exact.scopedSuite.Load())
+	return m.deleteStartupTierWithTrack(mock, m.exact.scopedSuite.Load(), false)
 }
 
-func (m *MockManager) deleteStartupTierWithTrack(mock models.Mock, trackUnscoped bool) bool {
+func (m *MockManager) deleteStartupTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool) bool {
 	if m.stalePooled(&mock) {
 		return false
 	}
@@ -6973,13 +7126,13 @@ func (m *MockManager) deleteStartupTierWithTrack(mock models.Mock, trackUnscoped
 	// pod: record usage (Updated, ReadThrough=true) without deleting them from
 	// m.readThrough. observe=false because consumeValueAt already calls observeServed.
 	if m.isReadThroughMock(&mock) {
-		m.recordReadThroughHit(&mock, false)
+		m.recordReadThroughHit(&mock, false, piiRelaxed)
 		return true
 	}
 	m.treesMu.RLock()
 	tree := m.startup
 	m.treesMu.RUnlock()
-	if !m.deleteStartupMockFrom(tree, mock) {
+	if !m.deleteStartupMockFromRelaxed(tree, mock, piiRelaxed) {
 		return false
 	}
 	m.recordUnscopedSpent(&mock, trackUnscoped)
@@ -7010,6 +7163,10 @@ func (m *MockManager) stalePooledRead(mk *models.Mock, read func()) bool {
 // from it, and is judged by it (TreeDb.bootBuilt, the generation of the mock
 // it holds).
 func (m *MockManager) deleteStartupMockFrom(tree *TreeDb, mock models.Mock) bool {
+	return m.deleteStartupMockFromRelaxed(tree, mock, false)
+}
+
+func (m *MockManager) deleteStartupMockFromRelaxed(tree *TreeDb, mock models.Mock, piiRelaxed bool) bool {
 	if tree == nil {
 		return false
 	}
@@ -7092,6 +7249,7 @@ func (m *MockManager) deleteStartupMockFrom(tree *TreeDb, mock models.Mock) bool
 			Clocks:           clocksOf(mock.Spec),
 			Binds:            bindsOf(mock.Spec),
 			LearnedAfterEnd:  m.learnedAfterEnd(m.servedAs(mk), &mock),
+			PIIMaskedRelaxed: piiRelaxed,
 			// A registered kind's startup-band mock first consumed after a
 			// test fired (a startup push to a consumer created lazily, or
 			// held back by its permits) is consumed outside its own window,
@@ -7801,14 +7959,14 @@ func (m *MockManager) MarkMockAsUsed(mock models.Mock) bool {
 // markMockAsUsed is MarkMockAsUsed, settled under exact serving only while
 // the store is at g's round when g is set (WithinRound).
 func (m *MockManager) markMockAsUsed(mock models.Mock, g *roundGuard) bool {
-	return m.markMockAsUsedWithTrack(mock, g, m.exact.scopedSuite.Load())
+	return m.markMockAsUsedWithTrack(mock, g, m.exact.scopedSuite.Load(), relaxModeDefault)
 }
 
-func (m *MockManager) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return m.markMockAsUsedWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()))
+func (m *MockManager) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return m.markMockAsUsedWithTrack(mock, nil, outside && (suiteScoped || m.exact.scopedSuite.Load()), mode)
 }
 
-func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool) bool {
+func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
 	if mock.Name == "" {
 		// The observer is told of no unnamed mock.
 		return false
@@ -7825,8 +7983,8 @@ func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, t
 	} else if v := m.exactView(); v != nil && v.test == "" {
 		m.prepareOutside()
 	}
-	return m.consumeValueAtOptEpoch(mock, false, restoreDoorUsage, g, epochAtEntry, true, func(mk models.Mock) bool {
-		return m.markUsedTierWithTrack(mk, trackUnscoped, learnEndedAtEntry)
+	return m.consumeValueAtOptEpoch(mock, false, restoreDoorUsage, g, epochAtEntry, true, mode, func(mk models.Mock, piiRelaxed bool) bool {
+		return m.markUsedTierWithTrack(mk, trackUnscoped, learnEndedAtEntry, piiRelaxed)
 	})
 }
 
@@ -7835,10 +7993,10 @@ func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, t
 // never gets here, so a test's own mock, which the staging does not hold, is
 // never read against the staging.
 func (m *MockManager) markUsedTier(mock models.Mock) bool {
-	return m.markUsedTierWithTrack(mock, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load())
+	return m.markUsedTierWithTrack(mock, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), false)
 }
 
-func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, learnEndedAtEntry bool) bool {
+func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, learnEndedAtEntry, piiRelaxed bool) bool {
 	if mock.Name == "" {
 		return false
 	}
@@ -7885,7 +8043,8 @@ func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, lea
 		Binds:     bindsOf(mock.Spec),
 		// Learning the consume carries beyond what exact serving handed
 		// the parser out, once the set's learn step ended.
-		LearnedAfterEnd: learned,
+		LearnedAfterEnd:  learned,
+		PIIMaskedRelaxed: piiRelaxed,
 		// A registered kind's per-test mock consumed outside the current
 		// window (a server push delivered late) belongs to its own window.
 		CarryOver: m.consumedOutOfWindow(mock),
@@ -9121,6 +9280,7 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 		// sticky across multiple serves within the same drain, and never
 		// carried into a later drain's strict serves.
 		mock.ServedWithHeaderExcusal = mock.ServedWithHeaderExcusal || m.consumedList[idx].ServedWithHeaderExcusal
+		mock.PIIMaskedRelaxed = mock.PIIMaskedRelaxed || m.consumedList[idx].PIIMaskedRelaxed
 		// A consume of the open test's that the edge rule gave it stays said
 		// so (MockState.EdgeOwned) when a later state for it, recorded after
 		// a staging that no longer holds it, does not say it; a credit to
@@ -9140,6 +9300,7 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 	if m.consumedPersistent != nil {
 		persist := mock
 		persist.ServedWithHeaderExcusal = false
+		persist.PIIMaskedRelaxed = false
 		m.consumedPersistent[mock.Name] = persist
 	}
 	if served && m.servedCount != nil {
@@ -9668,6 +9829,7 @@ func (m *MockManager) fileCarryOver(oldPerTest *TreeDb, carryIn, newPerTest []*m
 			changed[mk.Kind] = struct{}{}
 		}
 		m.carry.reset()
+		m.exact.piiMaskedCarry.Store(nil)
 		m.carryLoadedTo = time.Time{}
 	}
 	sched := m.recordedWindows.Load()
@@ -9729,6 +9891,7 @@ func (m *MockManager) fileCarryOver(oldPerTest *TreeDb, carryIn, newPerTest []*m
 	}
 
 	res := m.carry.file(candidates, inTree)
+	m.refreshCarryPIIMasked()
 	for k := range res.kinds {
 		changed[k] = struct{}{}
 	}

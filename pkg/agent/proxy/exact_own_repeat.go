@@ -241,40 +241,40 @@ func (h *heldScope) DeleteFilteredMock(mock models.Mock) bool {
 	return !h.refuses(&mock) && h.settled(h.roundScope.DeleteFilteredMock(mock))
 }
 
-func (h *heldScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return !h.refuses(&mock) && h.settled(h.roundScope.deleteFilteredMockTracked(mock, outside, suiteScoped))
+func (h *heldScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return !h.refuses(&mock) && h.settled(h.roundScope.deleteFilteredMockTracked(mock, outside, suiteScoped, mode))
 }
 
 func (h *heldScope) DeleteUnFilteredMock(mock models.Mock) bool {
 	return !h.refuses(&mock) && h.settled(h.roundScope.DeleteUnFilteredMock(mock))
 }
 
-func (h *heldScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return !h.refuses(&mock) && h.settled(h.roundScope.deleteUnFilteredMockTracked(mock, outside, suiteScoped))
+func (h *heldScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return !h.refuses(&mock) && h.settled(h.roundScope.deleteUnFilteredMockTracked(mock, outside, suiteScoped, mode))
 }
 
 func (h *heldScope) DeleteStartupMock(mock models.Mock) bool {
 	return !h.refuses(&mock) && h.settled(h.roundScope.DeleteStartupMock(mock))
 }
 
-func (h *heldScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return !h.refuses(&mock) && h.settled(h.roundScope.deleteStartupMockTracked(mock, outside, suiteScoped))
+func (h *heldScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return !h.refuses(&mock) && h.settled(h.roundScope.deleteStartupMockTracked(mock, outside, suiteScoped, mode))
 }
 
 func (h *heldScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
 	return !h.refuses(old) && h.settled(h.roundScope.UpdateUnFilteredMock(old, new))
 }
 
-func (h *heldScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool) bool {
-	return !h.refuses(old) && h.settled(h.roundScope.updateUnFilteredMockTracked(old, new, outside, suiteScoped))
+func (h *heldScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return !h.refuses(old) && h.settled(h.roundScope.updateUnFilteredMockTracked(old, new, outside, suiteScoped, mode))
 }
 
 func (h *heldScope) MarkMockAsUsed(mock models.Mock) bool {
 	return !h.refuses(&mock) && h.settled(h.roundScope.MarkMockAsUsed(mock))
 }
 
-func (h *heldScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return !h.refuses(&mock) && h.settled(h.roundScope.markMockAsUsedTracked(mock, outside, suiteScoped))
+func (h *heldScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return !h.refuses(&mock) && h.settled(h.roundScope.markMockAsUsedTracked(mock, outside, suiteScoped, mode))
 }
 
 // settled is ok, a consume door's answer, after h took a refusal into its

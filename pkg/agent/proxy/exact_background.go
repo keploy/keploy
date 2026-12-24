@@ -469,7 +469,7 @@ func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact
 // false and staged in m.unfiltered) and non-background mocks return
 // handled=false so test-own and reusable calls continue through main's exact
 // legacy doors.
-func (m *MockManager) consumeUnsetBackground(mk *models.Mock, evicts bool, g *roundGuard, tier func() bool, observe func()) (handled, ok bool) {
+func (m *MockManager) consumeUnsetBackground(mk *models.Mock, evicts bool, g *roundGuard, piiRelaxed bool, tier func() bool, observe func()) (handled, ok bool) {
 	if mk == nil || mk.IsProtocolPhase() || mk.IsAsync() {
 		return false, false
 	}
@@ -521,7 +521,7 @@ func (m *MockManager) consumeUnsetBackground(mk *models.Mock, evicts bool, g *ro
 	if tier != nil {
 		_ = tier()
 	}
-	m.noteExactSpent(mk)
+	m.noteExactSpentRelaxed(mk, piiRelaxed)
 	m.bumpViewKind(mk.Kind)
 	m.bumpViewAll()
 	if observe != nil {
@@ -732,13 +732,18 @@ func (m *MockManager) spendByKindAt(mk *models.Mock, g *roundGuard) (spent bool,
 			return false, wait
 		}
 		ok, reusable, wait := m.spendByKindInWithReuse(v, mk, g)
+		target := relaxationTarget(v, g)
+		relaxed := ok && target != nil && m.isPIIMaskedAnswer(target, mk)
+		if relaxed {
+			target.piiMaskedServed.Store(true)
+		}
 		m.exact.round.mu.Unlock()
 		if ok {
 			why = ""
 			if reusable {
-				m.noteExactReusableUsed(mk)
+				m.noteExactReusableUsedRelaxed(mk, relaxed)
 			} else {
-				m.noteExactSpent(mk)
+				m.noteExactSpentRelaxed(mk, relaxed)
 			}
 		}
 		return ok, wait
