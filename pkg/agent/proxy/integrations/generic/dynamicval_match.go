@@ -1096,10 +1096,6 @@ func (s *dynamicMatchSession) matchDynamicValueMode(fieldName, recVal, liveVal s
 	}
 }
 
-func matchGenericDynamicPreparedWithArrays(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, totalWork *int) dynamicMatchResult {
-	return matchGenericDynamicPreparedWithArraysNoise(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, allowUnorderedArrays, nil, totalWork)
-}
-
 func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, totalWork *int) dynamicMatchResult {
 	if (ctx != nil && ctx.Err() != nil) || recPrep == nil || livePrep == nil || bytes.Equal(recPrep.raw, livePrep.raw) {
 		return dynamicMatchResult{}
@@ -1177,7 +1173,10 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 			usedExistingBinding: binSess.usedExistingBinding,
 		}
 	}
-	if matchAMQP091Frames(binSess, recPrep.raw, livePrep.raw) {
+	if handled, matched := matchAMQP091Frames(binSess, recPrep.raw, livePrep.raw); handled {
+		if !matched {
+			return dynamicMatchResult{}
+		}
 		return dynamicMatchResult{
 			matched:             true,
 			bindings:            binSess.bindings,
@@ -1287,6 +1286,58 @@ type amqp091FieldVal struct {
 	raw  []byte
 }
 
+func readAMQP091FieldVal(b []byte, pos int) (amqp091FieldVal, int, bool) {
+	if pos >= len(b) {
+		return amqp091FieldVal{}, pos, false
+	}
+	kind := b[pos]
+	pos++
+	var raw []byte
+	var ok bool
+	switch kind {
+	case 'S', 'F', 'x', 'A':
+		raw, pos, ok = readAMQPLongBytes(b, pos)
+		if !ok {
+			return amqp091FieldVal{}, pos, false
+		}
+	case 't', 'b', 'B':
+		if pos+1 > len(b) {
+			return amqp091FieldVal{}, pos, false
+		}
+		raw = b[pos : pos+1]
+		pos++
+	case 's', 'u', 'U':
+		if pos+2 > len(b) {
+			return amqp091FieldVal{}, pos, false
+		}
+		raw = b[pos : pos+2]
+		pos += 2
+	case 'I', 'i', 'f':
+		if pos+4 > len(b) {
+			return amqp091FieldVal{}, pos, false
+		}
+		raw = b[pos : pos+4]
+		pos += 4
+	case 'D':
+		if pos+5 > len(b) {
+			return amqp091FieldVal{}, pos, false
+		}
+		raw = b[pos : pos+5]
+		pos += 5
+	case 'l', 'L', 'T', 'd':
+		if pos+8 > len(b) {
+			return amqp091FieldVal{}, pos, false
+		}
+		raw = b[pos : pos+8]
+		pos += 8
+	case 'V':
+		raw = nil
+	default:
+		return amqp091FieldVal{}, pos, false
+	}
+	return amqp091FieldVal{kind: kind, raw: raw}, pos, true
+}
+
 func parseAMQP091FieldTable(b []byte) (map[string]amqp091FieldVal, bool) {
 	out := make(map[string]amqp091FieldVal)
 	pos := 0
@@ -1298,48 +1349,81 @@ func parseAMQP091FieldTable(b []byte) (map[string]amqp091FieldVal, bool) {
 		if _, dup := out[key]; dup {
 			return nil, false
 		}
-		kind := b[nextPos]
-		pos = nextPos + 1
-		var raw []byte
-		switch kind {
-		case 'S', 'F':
-			raw, pos, ok = readAMQPLongBytes(b, pos)
-			if !ok {
-				return nil, false
-			}
-		case 's':
-			var s string
-			s, pos, ok = readAMQPShortStr(b, pos)
-			if !ok {
-				return nil, false
-			}
-			raw = []byte(s)
-		case 't', 'b', 'B':
-			if pos+1 > len(b) {
-				return nil, false
-			}
-			raw = b[pos : pos+1]
-			pos++
-		case 'I', 'i', 'f':
-			if pos+4 > len(b) {
-				return nil, false
-			}
-			raw = b[pos : pos+4]
-			pos += 4
-		case 'l', 'T', 'd':
-			if pos+8 > len(b) {
-				return nil, false
-			}
-			raw = b[pos : pos+8]
-			pos += 8
-		case 'V':
-			raw = nil
-		default:
+		val, valEnd, ok := readAMQP091FieldVal(b, nextPos)
+		if !ok {
 			return nil, false
 		}
-		out[key] = amqp091FieldVal{kind: kind, raw: raw}
+		out[key] = val
+		pos = valEnd
 	}
 	return out, pos == len(b)
+}
+
+func parseAMQP091FieldArray(b []byte) ([]amqp091FieldVal, bool) {
+	var out []amqp091FieldVal
+	pos := 0
+	for pos < len(b) {
+		val, nextPos, ok := readAMQP091FieldVal(b, pos)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, val)
+		pos = nextPos
+	}
+	return out, pos == len(b)
+}
+
+func matchAMQP091FieldVal(sess *dynamicMatchSession, key string, rv, lv amqp091FieldVal, depth int) bool {
+	if rv.kind != lv.kind {
+		return false
+	}
+	if bytes.Equal(rv.raw, lv.raw) {
+		return true
+	}
+	switch rv.kind {
+	case 'S':
+		return matchTokenOrSegmented(sess, key, string(rv.raw), string(lv.raw))
+	case 'T':
+		rTS := strconv.FormatUint(binary.BigEndian.Uint64(rv.raw), 10)
+		lTS := strconv.FormatUint(binary.BigEndian.Uint64(lv.raw), 10)
+		return sess.matchDynamicValue(key, rTS, lTS)
+	case 'l', 'L':
+		rVal := binary.BigEndian.Uint64(rv.raw)
+		lVal := binary.BigEndian.Uint64(lv.raw)
+		if rVal > math.MaxInt64 || lVal > math.MaxInt64 {
+			return false
+		}
+		return sess.matchDynamicValueMode(key, strconv.FormatUint(rVal, 10), strconv.FormatUint(lVal, 10), false)
+	case 'F':
+		return matchAMQP091FieldTable(sess, rv.raw, lv.raw, depth+1)
+	case 'A':
+		return matchAMQP091FieldArray(sess, key, rv.raw, lv.raw, depth+1)
+	default:
+		return false
+	}
+}
+
+func matchAMQP091FieldArray(sess *dynamicMatchSession, key string, rArr, lArr []byte, depth int) bool {
+	if bytes.Equal(rArr, lArr) {
+		return true
+	}
+	if depth > 4 || !sess.consumeNode() {
+		return false
+	}
+	rVals, rOK := parseAMQP091FieldArray(rArr)
+	lVals, lOK := parseAMQP091FieldArray(lArr)
+	if !rOK || !lOK || len(rVals) != len(lVals) {
+		return false
+	}
+	for i := range rVals {
+		if !sess.consumeNode() {
+			return false
+		}
+		if !matchAMQP091FieldVal(sess, key, rVals[i], lVals[i], depth) {
+			return false
+		}
+	}
+	return true
 }
 
 func matchAMQP091FieldTable(sess *dynamicMatchSession, rTbl, lTbl []byte, depth int) bool {
@@ -1360,42 +1444,19 @@ func matchAMQP091FieldTable(sess *dynamicMatchSession, rTbl, lTbl []byte, depth 
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		rv := rMap[k]
-		lv, exists := lMap[k]
-		if !exists || rv.kind != lv.kind {
+		if !sess.consumeNode() {
 			return false
 		}
-		if bytes.Equal(rv.raw, lv.raw) {
-			continue
+		rv := rMap[k]
+		lv, exists := lMap[k]
+		if !exists {
+			return false
 		}
-		switch rv.kind {
-		case 'S', 's':
-			if !matchTokenOrSegmented(sess, k, string(rv.raw), string(lv.raw)) {
-				return false
-			}
-		case 'T':
-			rTS := strconv.FormatUint(binary.BigEndian.Uint64(rv.raw), 10)
-			lTS := strconv.FormatUint(binary.BigEndian.Uint64(lv.raw), 10)
-			if !sess.matchDynamicValue(k, rTS, lTS) {
-				return false
-			}
-		case 'l':
-			rVal := binary.BigEndian.Uint64(rv.raw)
-			lVal := binary.BigEndian.Uint64(lv.raw)
-			if rVal > math.MaxInt64 || lVal > math.MaxInt64 {
-				return false
-			}
-			if !sess.matchDynamicValueMode(k, strconv.FormatUint(rVal, 10), strconv.FormatUint(lVal, 10), false) {
-				return false
-			}
-		case 'F':
-			if !matchAMQP091FieldTable(sess, rv.raw, lv.raw, depth+1) {
-				return false
-			}
-		default:
+		if !matchAMQP091FieldVal(sess, k, rv, lv, depth) {
 			return false
 		}
 	}
+	sess.usedArrayReorder = true
 	return true
 }
 
@@ -1581,48 +1642,48 @@ func matchAMQP091Body(sess *dynamicMatchSession, recBody, liveBody []byte) bool 
 // expiration, message-id, 8-byte binary timestamp, field-table headers) and
 // variable-length content bodies are judged via dynamicval with body-size
 // verified against the actual Type-3 body length on each side.
-func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) bool {
+func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) (handled, matched bool) {
 	recFrames, rOK := parseAMQP091Frames(recRaw)
 	if !rOK {
-		return false
+		return false, false
 	}
 	liveFrames, lOK := parseAMQP091Frames(liveRaw)
 	if !lOK {
-		return false
+		return false, false
 	}
 	probe := sess.clone()
 	ri, li := 0, 0
 	for ri < len(recFrames) && li < len(liveFrames) {
 		if !probe.consumeNode() {
-			return false
+			return true, false
 		}
 		rf, lf := recFrames[ri], liveFrames[li]
 		if rf.frameType != lf.frameType || rf.channel != lf.channel {
-			return false
+			return true, false
 		}
 		switch rf.frameType {
 		case 1: // Method
 			if len(rf.payload) < 4 || len(lf.payload) < 4 || !bytes.Equal(rf.payload, lf.payload) {
-				return false
+				return true, false
 			}
 			ri++
 			li++
 		case 8: // Heartbeat
 			if !bytes.Equal(rf.payload, lf.payload) {
-				return false
+				return true, false
 			}
 			ri++
 			li++
 		case 2: // Content Header (+ following Type-3 Content Body frames)
 			if len(rf.payload) < 14 || len(lf.payload) < 14 {
-				return false
+				return true, false
 			}
 			rClassID := binary.BigEndian.Uint16(rf.payload[0:2])
 			lClassID := binary.BigEndian.Uint16(lf.payload[0:2])
 			rWeight := binary.BigEndian.Uint16(rf.payload[2:4])
 			lWeight := binary.BigEndian.Uint16(lf.payload[2:4])
 			if rClassID != lClassID || rWeight != 0 || lWeight != 0 {
-				return false
+				return true, false
 			}
 			rBodySize := binary.BigEndian.Uint64(rf.payload[4:12])
 			lBodySize := binary.BigEndian.Uint64(lf.payload[4:12])
@@ -1632,37 +1693,37 @@ func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) bool 
 			recBody, ri = collectAMQP091Body(recFrames, ri, rf.channel)
 			liveBody, li = collectAMQP091Body(liveFrames, li, lf.channel)
 			if uint64(len(recBody)) != rBodySize || uint64(len(liveBody)) != lBodySize {
-				return false
+				return true, false
 			}
 			if rClassID == 60 {
 				if !matchAMQP091BasicProperties(probe, rf.payload[12:], lf.payload[12:]) {
-					return false
+					return true, false
 				}
 			} else if !bytes.Equal(rf.payload[12:], lf.payload[12:]) {
-				return false
+				return true, false
 			}
 			if !matchAMQP091Body(probe, recBody, liveBody) {
-				return false
+				return true, false
 			}
 		case 3: // Standalone Content Body sequence
 			var recBody, liveBody []byte
 			recBody, ri = collectAMQP091Body(recFrames, ri, rf.channel)
 			liveBody, li = collectAMQP091Body(liveFrames, li, lf.channel)
 			if !matchAMQP091Body(probe, recBody, liveBody) {
-				return false
+				return true, false
 			}
 		default:
-			return false
+			return true, false
 		}
 	}
 	if ri != len(recFrames) || li != len(liveFrames) {
-		return false
+		return true, false
 	}
 	if !probe.usedDyn && !probe.anyUnclear {
-		return false
+		probe.usedArrayReorder = true
 	}
 	sess.adopt(probe)
-	return true
+	return true, true
 }
 
 func nextPrintableTextStep(b []byte, i int) (int, bool) {
@@ -2920,21 +2981,6 @@ func stripMatchingQuotes(a, b string) (string, string, bool) {
 	return a, b, true
 }
 
-func isShortProtocolVersionToken(s string) bool {
-	if len(s) < 2 || len(s) > 3 {
-		return false
-	}
-	if s[0] != 'v' && s[0] != 'V' {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 // matchTokenOrSegmented compares rv against lv directly via dynamicval, or when
 // they share a constant delimiter-bounded prefix/suffix (e.g. "session:<uuid>",
 // "/orders/<uuid>/status", "tok:<random>") compares only the differing segment.
@@ -2944,12 +2990,6 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 	}
 	if handled, matched := sess.matchInlineMaskedValue(fieldName, rv, lv); handled {
 		return matched
-	}
-	// Protocol/API version tokens (e.g. "v1" vs "v2" in "HELLO v1") are static
-	// protocol versions, never dynamic or UNCLEAR changing values; dynamicval
-	// currently treats mixed letter+digit tokens as VerdictUnclear.
-	if isShortProtocolVersionToken(rv) && isShortProtocolVersionToken(lv) {
-		return false
 	}
 	// Structure rule: JSON container vs plain text MUST refuse before any
 	// ';' or ':' splitting; JSON on both sides is compared structurally.

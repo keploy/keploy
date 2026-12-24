@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -3967,6 +3968,42 @@ type amqpTestHeaderEntry struct {
 	val  []byte
 }
 
+type amqpTestArrayItem struct {
+	kind byte
+	val  []byte
+}
+
+func appendAMQPTestFieldVal(dst []byte, kind byte, val []byte) []byte {
+	dst = append(dst, kind)
+	switch kind {
+	case 'S', 'F', 'x', 'A':
+		n := uint32(len(val))
+		dst = append(dst, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+		dst = append(dst, val...)
+	default:
+		dst = append(dst, val...)
+	}
+	return dst
+}
+
+func encodeAMQPTestFieldTable(entries []amqpTestHeaderEntry) []byte {
+	var tbl []byte
+	for _, h := range entries {
+		tbl = append(tbl, byte(len(h.key)))
+		tbl = append(tbl, h.key...)
+		tbl = appendAMQPTestFieldVal(tbl, h.kind, h.val)
+	}
+	return tbl
+}
+
+func encodeAMQPTestFieldArray(items []amqpTestArrayItem) []byte {
+	var arr []byte
+	for _, item := range items {
+		arr = appendAMQPTestFieldVal(arr, item.kind, item.val)
+	}
+	return arr
+}
+
 type amqpTestProps struct {
 	routingKey    string
 	contentType   string
@@ -3981,6 +4018,7 @@ type amqpTestProps struct {
 	messageID     string
 	hasTimestamp  bool
 	timestamp     uint64
+	appID         string
 	bodyChunkSize int
 }
 
@@ -4019,23 +4057,7 @@ func buildAMQPPublishWireWithProps(channel uint16, p amqpTestProps, body []byte)
 	}
 	if len(p.headers) > 0 {
 		flags |= 1 << 13
-		var tbl []byte
-		for _, h := range p.headers {
-			tbl = append(tbl, byte(len(h.key)))
-			tbl = append(tbl, h.key...)
-			tbl = append(tbl, h.kind)
-			switch h.kind {
-			case 'S':
-				n := uint32(len(h.val))
-				tbl = append(tbl, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
-				tbl = append(tbl, h.val...)
-			case 's':
-				tbl = append(tbl, byte(len(h.val)))
-				tbl = append(tbl, h.val...)
-			default:
-				tbl = append(tbl, h.val...)
-			}
-		}
+		tbl := encodeAMQPTestFieldTable(p.headers)
 		n := uint32(len(tbl))
 		propBytes = append(propBytes, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
 		propBytes = append(propBytes, tbl...)
@@ -4070,6 +4092,10 @@ func buildAMQPPublishWireWithProps(channel uint16, p amqpTestProps, body []byte)
 		propBytes = append(propBytes,
 			byte(ts>>56), byte(ts>>48), byte(ts>>40), byte(ts>>32),
 			byte(ts>>24), byte(ts>>16), byte(ts>>8), byte(ts))
+	}
+	if p.appID != "" {
+		flags |= 1 << 3
+		appendShort(p.appID)
 	}
 
 	bodyLen := uint64(len(body))
@@ -4325,6 +4351,337 @@ func TestGenericDynamicVal_AMQP091TimestampVarLenJSONSizeByteAndAdjacentUUIDProp
 		}
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveP2OK, body2)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-adj-2")) {
 			t.Fatalf("AMQP follow-up echoing adjacent correlation-id + reply-to UUIDs MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+}
+
+func TestGenericDynamicVal_AMQP091FieldTypesReorderingAndNoFallthrough(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+
+	const (
+		recCorr   = "550e8400-e29b-41d4-a716-446655440110"
+		liveCorr  = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb10"
+		recReply  = "550e8400-e29b-41d4-a716-446655440120"
+		liveReply = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb20"
+		recTask   = "550e8400-e29b-41d4-a716-446655440130"
+		liveTask  = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb30"
+		recRoot   = "550e8400-e29b-41d4-a716-446655440140"
+		liveRoot  = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb40"
+	)
+
+	be16 := func(v uint16) []byte {
+		b := make([]byte, 2)
+		binary.BigEndian.PutUint16(b, v)
+		return b
+	}
+	be32 := func(v uint32) []byte {
+		b := make([]byte, 4)
+		binary.BigEndian.PutUint32(b, v)
+		return b
+	}
+	be64 := func(v uint64) []byte {
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint64(b, v)
+		return b
+	}
+	decimalBytes := func(scale byte, val int32) []byte {
+		b := make([]byte, 5)
+		b[0] = scale
+		binary.BigEndian.PutUint32(b[1:], uint32(val))
+		return b
+	}
+
+	t.Run("field_table_types_s_u_U_L_D_x_A_and_celery_timelimit_serve_while_static_diffs_refuse", func(t *testing.T) {
+		body := []byte(`{"task":"orders.process","args":[42]}`)
+
+		mkXDeath := func(ts uint64, reason string, count uint64) []byte {
+			entry := encodeAMQPTestFieldTable([]amqpTestHeaderEntry{
+				{key: "reason", kind: 'S', val: []byte(reason)},
+				{key: "count", kind: 'l', val: be64(count)},
+				{key: "time", kind: 'T', val: be64(ts)},
+			})
+			return encodeAMQPTestFieldArray([]amqpTestArrayItem{
+				{kind: 'F', val: entry},
+			})
+		}
+		mkTimelimit := func(items ...amqpTestArrayItem) []byte {
+			return encodeAMQPTestFieldArray(items)
+		}
+
+		recHeaders := []amqpTestHeaderEntry{
+			{key: "x-retry", kind: 's', val: be16(1)},
+			{key: "x-code-hi", kind: 's', val: []byte{0x01, 0x41}}, // int16(321), high byte 0x01
+			{key: "x-port", kind: 'u', val: be16(300)},
+			{key: "x-offset", kind: 'U', val: be16(0xfffb)},
+			{key: "x-enqueued-ms", kind: 'L', val: be64(uint64(yesterday.UnixMilli()))},
+			{key: "x-seq", kind: 'L', val: be64(1)},
+			{key: "x-price", kind: 'D', val: decimalBytes(2, 1999)},
+			{key: "x-sig", kind: 'x', val: []byte{0xde, 0xad, 0xbe, 0xef}},
+			{key: "timelimit", kind: 'A', val: mkTimelimit(
+				amqpTestArrayItem{kind: 'V'},
+				amqpTestArrayItem{kind: 'I', val: be32(30)},
+			)},
+			{key: "x-death", kind: 'A', val: mkXDeath(uint64(yesterday.Unix()), "rejected", 1)},
+			{key: "id", kind: 'S', val: []byte(recTask)},
+			{key: "root_id", kind: 'S', val: []byte(recRoot)},
+		}
+
+		// Live publish reverses header wire order, rotates dynamic UUIDs & timestamps,
+		// and keeps every static scalar/array/decimal/bytes value equal.
+		mkLiveHeaders := func(override func([]amqpTestHeaderEntry)) []amqpTestHeaderEntry {
+			hdrs := []amqpTestHeaderEntry{
+				{key: "root_id", kind: 'S', val: []byte(liveRoot)},
+				{key: "id", kind: 'S', val: []byte(liveTask)},
+				{key: "x-death", kind: 'A', val: mkXDeath(uint64(now.Unix()), "rejected", 1)},
+				{key: "timelimit", kind: 'A', val: mkTimelimit(
+					amqpTestArrayItem{kind: 'V'},
+					amqpTestArrayItem{kind: 'I', val: be32(30)},
+				)},
+				{key: "x-sig", kind: 'x', val: []byte{0xde, 0xad, 0xbe, 0xef}},
+				{key: "x-price", kind: 'D', val: decimalBytes(2, 1999)},
+				{key: "x-seq", kind: 'L', val: be64(1)},
+				{key: "x-enqueued-ms", kind: 'L', val: be64(uint64(now.UnixMilli()))},
+				{key: "x-offset", kind: 'U', val: be16(0xfffb)},
+				{key: "x-port", kind: 'u', val: be16(300)},
+				{key: "x-code-hi", kind: 's', val: []byte{0x01, 0x41}},
+				{key: "x-retry", kind: 's', val: be16(1)},
+			}
+			if override != nil {
+				override(hdrs)
+			}
+			return hdrs
+		}
+
+		setHeader := func(hdrs []amqpTestHeaderEntry, key string, kind byte, val []byte) {
+			for i := range hdrs {
+				if hdrs[i].key == key {
+					hdrs[i].kind = kind
+					hdrs[i].val = val
+					return
+				}
+			}
+			t.Fatalf("missing test header %q", key)
+		}
+
+		recProps := amqpTestProps{
+			contentType:   "application/json",
+			headers:       recHeaders,
+			hasDelivery:   true,
+			deliveryMode:  2,
+			correlationID: recCorr,
+			replyTo:       recReply,
+		}
+		liveProps := func(hdrs []amqpTestHeaderEntry) amqpTestProps {
+			return amqpTestProps{
+				contentType:   "application/json",
+				headers:       hdrs,
+				hasDelivery:   true,
+				deliveryMode:  2,
+				correlationID: liveCorr,
+				replyTo:       liveReply,
+			}
+		}
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("amqp-ftypes", buildAMQPPublishWireWithProps(1, recProps, body), []byte("ack-ftypes"), models.LifetimePerTest, true, yesterday),
+		})
+
+		negCases := []struct {
+			name string
+			mod  func([]amqpTestHeaderEntry)
+		}{
+			{
+				name: "changed_int16_s",
+				mod:  func(h []amqpTestHeaderEntry) { setHeader(h, "x-retry", 's', be16(2)) },
+			},
+			{
+				name: "changed_int16_s_high_byte_0x01",
+				mod:  func(h []amqpTestHeaderEntry) { setHeader(h, "x-code-hi", 's', []byte{0x01, 0x42}) },
+			},
+			{
+				name: "changed_uint16_u",
+				mod:  func(h []amqpTestHeaderEntry) { setHeader(h, "x-port", 'u', be16(301)) },
+			},
+			{
+				name: "changed_int16_U",
+				mod:  func(h []amqpTestHeaderEntry) { setHeader(h, "x-offset", 'U', be16(0xfffa)) },
+			},
+			{
+				name: "changed_small_int64_L",
+				mod:  func(h []amqpTestHeaderEntry) { setHeader(h, "x-seq", 'L', be64(2)) },
+			},
+			{
+				name: "changed_decimal_D",
+				mod:  func(h []amqpTestHeaderEntry) { setHeader(h, "x-price", 'D', decimalBytes(2, 2000)) },
+			},
+			{
+				name: "changed_bytes_x",
+				mod:  func(h []amqpTestHeaderEntry) { setHeader(h, "x-sig", 'x', []byte{0xde, 0xad, 0xbe, 0xee}) },
+			},
+			{
+				name: "changed_array_element_A",
+				mod: func(h []amqpTestHeaderEntry) {
+					setHeader(h, "timelimit", 'A', mkTimelimit(
+						amqpTestArrayItem{kind: 'V'},
+						amqpTestArrayItem{kind: 'I', val: be32(60)},
+					))
+				},
+			},
+			{
+				name: "changed_array_length_A",
+				mod: func(h []amqpTestHeaderEntry) {
+					setHeader(h, "timelimit", 'A', mkTimelimit(
+						amqpTestArrayItem{kind: 'V'},
+						amqpTestArrayItem{kind: 'I', val: be32(30)},
+						amqpTestArrayItem{kind: 'I', val: be32(90)},
+					))
+				},
+			},
+			{
+				name: "changed_array_kind_A",
+				mod: func(h []amqpTestHeaderEntry) {
+					setHeader(h, "timelimit", 'A', mkTimelimit(
+						amqpTestArrayItem{kind: 'V'},
+						amqpTestArrayItem{kind: 'S', val: []byte("30")},
+					))
+				},
+			},
+			{
+				name: "changed_nested_x_death_reason",
+				mod: func(h []amqpTestHeaderEntry) {
+					setHeader(h, "x-death", 'A', mkXDeath(uint64(now.Unix()), "expired", 1))
+				},
+			},
+			{
+				name: "changed_nested_x_death_count",
+				mod: func(h []amqpTestHeaderEntry) {
+					setHeader(h, "x-death", 'A', mkXDeath(uint64(now.Unix()), "rejected", 2))
+				},
+			},
+		}
+
+		for _, tc := range negCases {
+			wire := buildAMQPPublishWireWithProps(1, liveProps(mkLiveHeaders(tc.mod)), body)
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{wire}, mm); err != nil || ok {
+				t.Fatalf("AMQP field-table negative control %s MUST refuse: ok=%v err=%v", tc.name, ok, err)
+			}
+		}
+
+		liveOK := buildAMQPPublishWireWithProps(1, liveProps(mkLiveHeaders(nil)), body)
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveOK}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-ftypes")) {
+			t.Fatalf("AMQP field-table with s/u/U/L/D/x/A + Celery timelimit + adjacent UUIDs MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("reordered_static_headers_rechunked_body_and_reordered_static_json_serve", func(t *testing.T) {
+		t.Run("swapped_static_headers_only", func(t *testing.T) {
+			staticBody := []byte(`{"orderId":"ord-static","status":"paid"}`)
+			recP := amqpTestProps{
+				contentType: "application/json",
+				headers: []amqpTestHeaderEntry{
+					{key: "x-tenant", kind: 'S', val: []byte("acme")},
+					{key: "x-source", kind: 'S', val: []byte("checkout")},
+					{key: "x-retry", kind: 's', val: be16(0)},
+				},
+			}
+			liveSwapped := amqpTestProps{
+				contentType: "application/json",
+				headers: []amqpTestHeaderEntry{
+					{key: "x-retry", kind: 's', val: be16(0)},
+					{key: "x-source", kind: 'S', val: []byte("checkout")},
+					{key: "x-tenant", kind: 'S', val: []byte("acme")},
+				},
+			}
+			liveBad := amqpTestProps{
+				contentType: "application/json",
+				headers: []amqpTestHeaderEntry{
+					{key: "x-retry", kind: 's', val: be16(0)},
+					{key: "x-source", kind: 'S', val: []byte("billing")},
+					{key: "x-tenant", kind: 'S', val: []byte("acme")},
+				},
+			}
+
+			mm := setupExactGenericMM(t, []*models.Mock{
+				mkGenericBinaryMock("amqp-reord-hdr", buildAMQPPublishWireWithProps(1, recP, staticBody), []byte("ack-reord-hdr"), models.LifetimePerTest, true, yesterday),
+			})
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveBad, staticBody)}, mm); err != nil || ok {
+				t.Fatalf("AMQP swapped headers with changed static value MUST refuse: ok=%v err=%v", ok, err)
+			}
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveSwapped, staticBody)}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-reord-hdr")) {
+				t.Fatalf("AMQP static body with swapped static headers MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+			}
+		})
+
+		t.Run("static_body_rechunked_across_two_type3_frames", func(t *testing.T) {
+			staticBody := []byte(`{"orderId":"ord-static","status":"shipped","warehouse":"us-east"}`)
+			recP := amqpTestProps{contentType: "application/json", hasDelivery: true, deliveryMode: 2}
+			liveChunked := recP
+			liveChunked.bodyChunkSize = 24
+			badBody := []byte(`{"orderId":"ord-static","status":"delayed","warehouse":"us-east"}`)
+
+			mm := setupExactGenericMM(t, []*models.Mock{
+				mkGenericBinaryMock("amqp-rechunk", buildAMQPPublishWireWithProps(1, recP, staticBody), []byte("ack-rechunk"), models.LifetimePerTest, true, yesterday),
+			})
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveChunked, badBody)}, mm); err != nil || ok {
+				t.Fatalf("AMQP rechunked body with changed static word MUST refuse: ok=%v err=%v", ok, err)
+			}
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveChunked, staticBody)}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-rechunk")) {
+				t.Fatalf("AMQP static body split across Type-3 frames MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+			}
+		})
+
+		t.Run("reordered_static_json_keys_and_array_in_body", func(t *testing.T) {
+			recBody := []byte(`{"b":2,"a":1,"tags":["alpha","beta"]}`)
+			liveBodyOK := []byte(`{"a":1,"b":2,"tags":["beta","alpha"]}`)
+			liveBodyBad := []byte(`{"a":1,"b":2,"tags":["gamma","alpha"]}`)
+			props := amqpTestProps{contentType: "application/json"}
+
+			mm := setupExactGenericMM(t, []*models.Mock{
+				mkGenericBinaryMock("amqp-reord-json", buildAMQPPublishWireWithProps(1, props, recBody), []byte("ack-reord-json"), models.LifetimePerTest, true, yesterday),
+			})
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, props, liveBodyBad)}, mm); err != nil || ok {
+				t.Fatalf("AMQP reordered JSON body with changed tag MUST refuse: ok=%v err=%v", ok, err)
+			}
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, props, liveBodyOK)}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-reord-json")) {
+				t.Fatalf("AMQP body with reordered static JSON keys and array MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+			}
+		})
+	})
+
+	t.Run("refused_valid_amqp_does_not_fall_through_to_binary_text_runs", func(t *testing.T) {
+		body := []byte(`{"status":"ok"}`)
+		recP := amqpTestProps{
+			routingKey:    "orders." + recTask,
+			contentType:   "application/json",
+			correlationID: recCorr,
+			appID:         "svc-" + recRoot,
+		}
+		badAppID := recP
+		badAppID.appID = "svc-" + liveRoot
+		badRoutingKey := recP
+		badRoutingKey.routingKey = "orders." + liveTask
+		goodCorrOnly := recP
+		goodCorrOnly.correlationID = liveCorr
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("amqp-nofall", buildAMQPPublishWireWithProps(1, recP, body), []byte("ack-nofall"), models.LifetimePerTest, true, yesterday),
+		})
+
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, badAppID, body)}, mm); err != nil || ok {
+			t.Fatalf("AMQP changed static app-id containing UUID MUST refuse without falling through to text runs: ok=%v err=%v", ok, err)
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, badRoutingKey, body)}, mm); err != nil || ok {
+			t.Fatalf("AMQP changed method routing_key containing UUID MUST refuse without falling through to text runs: ok=%v err=%v", ok, err)
+		}
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, goodCorrOnly, body)}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-nofall")) {
+			t.Fatalf("AMQP publish keeping static app-id and routing_key while rotating correlation-id MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 	})
 }
