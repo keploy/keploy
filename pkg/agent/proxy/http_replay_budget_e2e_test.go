@@ -877,9 +877,13 @@ func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 	defer cancel()
 
 	var (
-		peakInUse atomic.Int64
-		wg        sync.WaitGroup
+		peakInUse      atomic.Int64
+		wg             sync.WaitGroup
+		answersReadyWg sync.WaitGroup
 	)
+	answersReadyWg.Add(nWorkers)
+	startStream := make(chan struct{})
+
 	stopSample := make(chan struct{})
 	go func() {
 		for {
@@ -903,6 +907,15 @@ func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			markedReady := false
+			markReady := func() {
+				if !markedReady {
+					markedReady = true
+					answersReadyWg.Done()
+				}
+			}
+			defer markReady()
+
 			// Call 1: POST /worker/<idx>/convert (32 MiB request -> 32 MiB response).
 			c1, s1 := net.Pipe()
 			done1 := make(chan error, 1)
@@ -937,6 +950,19 @@ func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 			if resp1.StatusCode != 200 || resp1.ContentLength != int64(len(outBodies[idx])) {
 				_ = resp1.Body.Close()
 				t.Errorf("worker %d convert resp: status=%d contentLength=%d, want 200 %d", idx, resp1.StatusCode, resp1.ContentLength, len(outBodies[idx]))
+				_ = c1.Close()
+				<-done1
+				return
+			}
+
+			// Pause here while s1 is actively blocked mid-write streaming the
+			// 32 MiB answer over unbuffered net.Pipe() so the test verifies all
+			// 4 POST leases were released BEFORE response streaming completes.
+			markReady()
+			select {
+			case <-startStream:
+			case <-ctx.Done():
+				_ = resp1.Body.Close()
 				_ = c1.Close()
 				<-done1
 				return
@@ -992,11 +1018,37 @@ func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 			<-done2
 		}(i)
 	}
+
+	answersReady := make(chan struct{})
+	go func() {
+		answersReadyWg.Wait()
+		close(answersReady)
+	}()
+	select {
+	case <-answersReady:
+	case <-ctx.Done():
+		close(startStream)
+		wg.Wait()
+		close(stopSample)
+		t.Fatalf("timed out waiting for 4 convert responses to begin streaming: %v", ctx.Err())
+	}
+	if inUseMidWrite := budget.InUseBytes(); inUseMidWrite != 0 {
+		close(startStream)
+		wg.Wait()
+		close(stopSample)
+		t.Fatalf("InUseBytes while 4 x 32 MiB answers are paused mid-write = %d, want 0 (POST lease not released before response write)", inUseMidWrite)
+	}
+	close(startStream)
+
 	wg.Wait()
 	close(stopSample)
 
-	if peak := peakInUse.Load(); peak == 0 {
+	peak := peakInUse.Load()
+	if peak == 0 {
 		t.Fatal("peak InUseBytes = 0, expected non-zero budget accounting")
+	}
+	if peak > resolved.InFlightBytes {
+		t.Fatalf("peak InUseBytes = %d MiB, want <= %d MiB (over-budget stall fallback engaged)", peak>>20, resolved.InFlightBytes>>20)
 	}
 	if got := budget.InUseBytes(); got != 0 {
 		t.Fatalf("final InUseBytes = %d, want 0", got)

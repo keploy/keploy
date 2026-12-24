@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -800,6 +801,9 @@ func TestReplayBudgetPressureAwareParallelUnder75PctAndThrottleAbove(t *testing.
 	if got := b.InUseBytes(); got != 8*(42<<20) {
 		t.Fatalf("InUseBytes = %d, want %d", got, int64(8*(42<<20)))
 	}
+	if got := b.SoloGrants(); got != 0 {
+		t.Fatalf("SoloGrants below 75%% = %d, want 0", got)
+	}
 
 	// Cross 75% of container limit: tight budget and solo serialization engage.
 	fakeResident.Store(800 << 20)
@@ -864,6 +868,9 @@ func TestReplayBudgetUnboundedHostNeverThrottles(t *testing.T) {
 	}
 	if got := b.InUseBytes(); got != 8*(64<<20) {
 		t.Fatalf("InUseBytes = %d, want %d", got, int64(8*(64<<20)))
+	}
+	if got := b.SoloGrants(); got != 0 {
+		t.Fatalf("unbounded SoloGrants = %d, want 0", got)
 	}
 	for _, l := range leases {
 		l.Release()
@@ -976,5 +983,310 @@ func TestReplayBudgetReleaseSoloIfWithinBudget(t *testing.T) {
 	l1.Release()
 	if got := b.InUseBytes(); got != 0 {
 		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestDefaultResidentMemoryBytesPositiveAfterGC(t *testing.T) {
+	// Retain a small slice across GC so live heap is guaranteed non-zero.
+	keep := make([]byte, 2<<20)
+	for i := 0; i < len(keep); i += 4096 {
+		keep[i] = byte(i)
+	}
+	runtime.GC()
+	live, cycles := defaultResidentMemoryBytes()
+	runtime.KeepAlive(keep)
+	if cycles == 0 {
+		t.Fatalf("defaultResidentMemoryBytes cycles = %d after runtime.GC(), want > 0", cycles)
+	}
+	if live <= 0 {
+		t.Fatalf("defaultResidentMemoryBytes live = %d after runtime.GC(), want > 0", live)
+	}
+}
+
+func TestReplayBudgetExpectedResidentLiveMocksAndGCCycle(t *testing.T) {
+	t.Run("512MiB pod with 300MiB live mocks throttles once inUse+want reaches 84MiB", func(t *testing.T) {
+		const (
+			limit         = int64(64 << 20)
+			pressureLimit = int64(384 << 20) // 75% of 512 MiB pod
+		)
+		var (
+			live   atomic.Int64
+			cycles atomic.Uint64
+		)
+		live.Store(300 << 20) // 300 MiB loaded mocks
+		cycles.Store(5)
+
+		b := newReplayBudgetWithSampleProbe(limit, 4<<20, pressureLimit, func() (int64, uint64) {
+			return live.Load(), cycles.Load()
+		})
+
+		// First two 32 MiB requests fit under 384 MiB (300 + 32 = 332, 300 + 64 = 364).
+		l1, err := b.Acquire(context.Background(), 32<<20)
+		if err != nil {
+			t.Fatalf("l1 Acquire: %v", err)
+		}
+		defer l1.Release()
+		l2, err := b.Acquire(context.Background(), 32<<20)
+		if err != nil {
+			t.Fatalf("l2 Acquire: %v", err)
+		}
+		defer l2.Release()
+
+		// Third request of 20 MiB pushes 300 + 64 + 20 = 384 MiB >= pressureLimit:
+		// MUST throttle rather than undercounting via max(live, inUse).
+		shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		if _, err := b.Acquire(shortCtx, 20<<20); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Acquire pushing 300+64+20=384 MiB err = %v, want DeadlineExceeded", err)
+		}
+		if l1.TryGrow(20 << 20) {
+			t.Fatal("TryGrow pushing 300+64+20=384 MiB succeeded, want false")
+		}
+
+		// Shrinking l2 by 20 MiB frees headroom (300 + 44 + 20 = 364 < 384).
+		l2.Shrink(20 << 20)
+		if !l1.TryGrow(20 << 20) {
+			t.Fatal("TryGrow after Shrink failed even though 300+44+20 < 384 MiB")
+		}
+		l1.Release()
+		l2.Release()
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+
+	t.Run("mid-decode GC cycle advance does not double-count inUse", func(t *testing.T) {
+		const (
+			limit         = int64(128 << 20)
+			pressureLimit = int64(768 << 20) // 75% of 1 GiB pod
+		)
+		var (
+			live   atomic.Int64
+			cycles atomic.Uint64
+		)
+		live.Store(15 << 20) // 15 MiB baseline
+		cycles.Store(10)
+
+		b := newReplayBudgetWithSampleProbe(limit, 4<<20, pressureLimit, func() (int64, uint64) {
+			return live.Load(), cycles.Load()
+		})
+
+		// 6 streams reserve 50 MiB each -> inUse = 300 MiB (15 + 300 = 315 < 768).
+		leases := make([]*ReplayBudgetLease, 6)
+		for i := range leases {
+			l, err := b.Acquire(context.Background(), 50<<20)
+			if err != nil {
+				t.Fatalf("stream %d Acquire: %v", i, err)
+			}
+			leases[i] = l
+		}
+
+		// GC completes mid-decode and marks the 300 MiB in-flight buffers live:
+		// live jumps from 15 MiB to 315 MiB and gcCycles advances to 11.
+		live.Store(315 << 20)
+		cycles.Store(11)
+
+		// Growing by another 230 MiB (total inUse = 530 MiB, baseLive = 15 MiB,
+		// projected = 545 MiB < 768 MiB) must stay parallel without double-counting
+		// live (315) + inUse (300) + 230 = 845 >= 768.
+		if !leases[0].TryGrow(230 << 20) {
+			t.Fatal("TryGrow(230MiB) failed after mid-decode GC (double-counted inUse)")
+		}
+		if got := b.SoloGrants(); got != 0 {
+			t.Fatalf("SoloGrants = %d, want 0", got)
+		}
+
+		// Releasing leases clamps inUseAtGC back to 0.
+		for _, l := range leases {
+			l.Release()
+		}
+		b.mu.Lock()
+		gotInUseAtGC := b.inUseAtGC
+		b.mu.Unlock()
+		if gotInUseAtGC != 0 {
+			t.Fatalf("inUseAtGC after full release = %d, want 0", gotInUseAtGC)
+		}
+	})
+}
+
+func TestReplayBudgetGrowAndReleaseSoloRespect75PctCeiling(t *testing.T) {
+	const (
+		limit         = int64(128 << 20)
+		pressureLimit = int64(768 << 20) // 75% of 1 GiB pod
+	)
+	var fakeResident atomic.Int64
+	fakeResident.Store(800 << 20) // above 75% container ceiling
+
+	b := NewReplayBudgetWithPressure(limit, 4<<20, pressureLimit, func() int64 {
+		return fakeResident.Load()
+	})
+
+	// Two small-wire deferred leases (<= 64 KiB bypassed Acquire) try to grow
+	// while resident >= 75% AND inUse + delta (32 MiB) <= limit (128 MiB).
+	l1 := b.NewDeferredLease()
+	defer l1.Release()
+	l2 := b.NewDeferredLease()
+	defer l2.Release()
+
+	// TryGrow MUST return false above 75% even though 16 MiB <= 128 MiB limit.
+	if l1.TryGrow(16 << 20) {
+		t.Fatal("TryGrow bypassed 75% container ceiling via inUse+delta <= limit fallback")
+	}
+
+	// GrowOrAcquireSolo for l1 must acquire the solo token rather than growing
+	// in parallel above 75%.
+	if err := l1.GrowOrAcquireSolo(context.Background(), 16<<20); err != nil {
+		t.Fatalf("l1 GrowOrAcquireSolo: %v", err)
+	}
+	if !l1.SoloHeld() {
+		t.Fatal("l1 did not acquire solo token above 75% ceiling")
+	}
+	if got := b.SoloGrants(); got != 1 {
+		t.Fatalf("SoloGrants = %d, want 1", got)
+	}
+
+	// ReleaseSoloIfWithinBudget MUST keep the solo token while resident >= 75%,
+	// even though l1.Held() (16 MiB) <= limit (128 MiB).
+	l1.ReleaseSoloIfWithinBudget()
+	if !l1.SoloHeld() {
+		t.Fatal("ReleaseSoloIfWithinBudget dropped solo token while resident >= 75%")
+	}
+
+	// l2 attempting GrowOrAcquireSolo(16 MiB) MUST block because l1 still holds
+	// the solo token and resident >= 75% (even though 32 MiB <= 128 MiB limit).
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if err := l2.GrowOrAcquireSolo(shortCtx, 16<<20); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("l2 GrowOrAcquireSolo above 75%% err = %v, want DeadlineExceeded", err)
+	}
+
+	// Once resident drops below 75%, ReleaseSoloIfWithinBudget releases solo
+	// while keeping l1's reserved bytes, and l2 can grow in parallel.
+	fakeResident.Store(200 << 20)
+	l1.ReleaseSoloIfWithinBudget()
+	if l1.SoloHeld() {
+		t.Fatal("ReleaseSoloIfWithinBudget did not release solo once resident dropped below 75%")
+	}
+	if got := l1.Held(); got != 16<<20 {
+		t.Fatalf("l1.Held = %d, want 16 MiB", got)
+	}
+	if err := l2.GrowOrAcquireSolo(context.Background(), 16<<20); err != nil {
+		t.Fatalf("l2 GrowOrAcquireSolo after pressure cleared: %v", err)
+	}
+	if l2.SoloHeld() {
+		t.Fatal("l2 took solo token even though resident dropped below 75%")
+	}
+
+	l2.Release()
+	l1.Release()
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetTimerRechecksPressureHeadroomWhileActiveProgress(t *testing.T) {
+	const (
+		limit         = int64(64 << 20)
+		pressureLimit = int64(384 << 20)
+	)
+	var fakeResident atomic.Int64
+	fakeResident.Store(400 << 20) // above 75%
+
+	b := NewReplayBudgetWithPressure(limit, 4<<20, pressureLimit, func() int64 {
+		return fakeResident.Load()
+	})
+	b.stallTimeout = 30 * time.Millisecond
+
+	// Holder occupies the single turn above 75% and keeps marking progress so
+	// stall-timeout over-budget admission never fires.
+	holder, err := b.Acquire(context.Background(), 16<<20)
+	if err != nil {
+		t.Fatalf("holder Acquire: %v", err)
+	}
+	defer holder.Release()
+	if err := holder.AcquireSolo(context.Background()); err != nil {
+		t.Fatalf("holder AcquireSolo: %v", err)
+	}
+
+	stopProgress := make(chan struct{})
+	progressDone := make(chan struct{})
+	go func() {
+		defer close(progressDone)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopProgress:
+				return
+			case <-ticker.C:
+				holder.MarkProgress()
+			}
+		}
+	}()
+	defer func() {
+		close(stopProgress)
+		<-progressDone
+	}()
+
+	// Waiter 1 blocks on Acquire; Waiter 2 blocks on GrowOrAcquireSolo.
+	acqDone := make(chan *ReplayBudgetLease, 1)
+	acqErr := make(chan error, 1)
+	go func() {
+		l, aErr := b.Acquire(context.Background(), 16<<20)
+		if aErr != nil {
+			acqErr <- aErr
+			return
+		}
+		acqDone <- l
+	}()
+
+	growLease := b.NewDeferredLease()
+	defer growLease.Release()
+	growErr := make(chan error, 1)
+	go func() {
+		growErr <- growLease.GrowOrAcquireSolo(context.Background(), 16<<20)
+	}()
+
+	// Wait until both waiters are queued.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		b.mu.Lock()
+		nW, nS := len(b.waiters), len(b.soloWaiters)
+		b.mu.Unlock()
+		if nW == 1 && nS == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waiters did not enqueue: waiters=%d soloWaiters=%d", nW, nS)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Simulate GC reclaiming memory below 75% while holder stays active and
+	// keeps marking progress: both waiters must wake on timer.C re-check.
+	fakeResident.Store(100 << 20)
+
+	select {
+	case l := <-acqDone:
+		defer l.Release()
+	case err := <-acqErr:
+		t.Fatalf("Acquire failed: %v", err)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Acquire waiter did not wake after GC dropped resident below 75% while holder marked progress")
+	}
+
+	select {
+	case err := <-growErr:
+		if err != nil {
+			t.Fatalf("GrowOrAcquireSolo failed: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("GrowOrAcquireSolo waiter did not wake after GC dropped resident below 75% while holder marked progress")
+	}
+	if growLease.SoloHeld() {
+		t.Fatal("GrowOrAcquireSolo took solo token even though headroom opened via GC")
+	}
+	if !holder.SoloHeld() {
+		t.Fatal("holder unexpectedly lost solo token")
 	}
 }

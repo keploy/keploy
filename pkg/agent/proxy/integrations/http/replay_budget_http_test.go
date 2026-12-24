@@ -1447,7 +1447,6 @@ func TestDecompressLiveRequestBodyZstdNoDeclaredSizeUnderContentionAndPressure(t
 					return 100 << 20
 				})
 				var attempts atomic.Int64
-				var soloSeen atomic.Int64
 				h := &HTTP{Logger: zap.NewNop(), decompressAttempts: &attempts}
 
 				var wg sync.WaitGroup
@@ -1466,9 +1465,6 @@ func TestDecompressLiveRequestBodyZstdNoDeclaredSizeUnderContentionAndPressure(t
 							t.Errorf("stream %d decompress: %v", idx, err)
 							return
 						}
-						if lease.SoloHeld() {
-							soloSeen.Add(1)
-						}
 						if !bytes.Equal(out, plains[idx]) {
 							t.Errorf("stream %d decoded mismatch: got %d bytes, want %d", idx, len(out), len(plains[idx]))
 						}
@@ -1478,8 +1474,8 @@ func TestDecompressLiveRequestBodyZstdNoDeclaredSizeUnderContentionAndPressure(t
 				if got := attempts.Load(); got != n {
 					t.Fatalf("%s decoder starts = %d, want exact %d", enc, got, n)
 				}
-				if got := soloSeen.Load(); got != 0 {
-					t.Fatalf("%s took solo token %d times below 75%% container limit, want 0", enc, got)
+				if got := b.SoloGrants(); got != 0 {
+					t.Fatalf("%s granted solo token %d times below 75%% container limit, want 0", enc, got)
 				}
 				if got := b.InUseBytes(); got != 0 {
 					t.Fatalf("final InUseBytes = %d, want 0", got)

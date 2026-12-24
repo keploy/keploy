@@ -5,6 +5,7 @@ import (
 	"math"
 	"runtime/metrics"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,7 +33,9 @@ const (
 // bytes for container-pressure-aware admission.
 type ResidentMemoryProbe func() int64
 
-func defaultResidentMemoryBytes() int64 {
+type residentMemorySampleProbe func() (liveBytes int64, gcCycles uint64)
+
+func defaultResidentMemoryBytes() (int64, uint64) {
 	var s [6]metrics.Sample
 	s[0].Name = "/memory/classes/total:bytes"
 	s[1].Name = "/memory/classes/heap/released:bytes"
@@ -43,7 +46,7 @@ func defaultResidentMemoryBytes() int64 {
 	metrics.Read(s[:])
 	for i := range s {
 		if s[i].Value.Kind() != metrics.KindUint64 {
-			return 0
+			return 0, 0
 		}
 	}
 	total := s[0].Value.Uint64()
@@ -63,21 +66,21 @@ func defaultResidentMemoryBytes() int64 {
 	}
 	reclaimable := released
 	if free > math.MaxUint64-reclaimable {
-		return 0
+		return 0, cycles
 	}
 	reclaimable += free
 	if unmarked > math.MaxUint64-reclaimable {
-		return 0
+		return 0, cycles
 	}
 	reclaimable += unmarked
 	if total <= reclaimable {
-		return 0
+		return 0, cycles
 	}
 	used := total - reclaimable
 	if used > math.MaxInt64 {
-		return math.MaxInt64
+		return math.MaxInt64, cycles
 	}
-	return int64(used)
+	return int64(used), cycles
 }
 
 type budgetWaiter struct {
@@ -117,10 +120,13 @@ type ReplayBudget struct {
 	smallBypass    int64
 	spillThreshold int64
 	pressureLimit  int64 // 0 = strict byte budget; math.MaxInt64 = unbounded (no throttling); (0, MaxInt64) = container pressure ceiling
-	residentProbe  ResidentMemoryProbe
+	residentProbe  residentMemorySampleProbe
+	soloGrants     atomic.Int64
 
 	mu           sync.Mutex
 	inUse        int64
+	lastGCCycle  uint64
+	inUseAtGC    int64
 	waiters      []*budgetWaiter
 	soloCount    int
 	soloWaiters  []*soloWaiter
@@ -151,6 +157,16 @@ func NewReplayBudget(limitBytes, spillThresholdBytes int64) *ReplayBudget {
 // When probe is nil in container-pressure mode, a lock-free runtime/metrics
 // probe is used.
 func NewReplayBudgetWithPressure(limitBytes, spillThresholdBytes, pressureLimitBytes int64, probe ResidentMemoryProbe) *ReplayBudget {
+	var sampleProbe residentMemorySampleProbe
+	if probe != nil {
+		sampleProbe = func() (int64, uint64) {
+			return probe(), 0
+		}
+	}
+	return newReplayBudgetWithSampleProbe(limitBytes, spillThresholdBytes, pressureLimitBytes, sampleProbe)
+}
+
+func newReplayBudgetWithSampleProbe(limitBytes, spillThresholdBytes, pressureLimitBytes int64, probe residentMemorySampleProbe) *ReplayBudget {
 	if limitBytes <= 0 {
 		limitBytes = 128 << 20
 	}
@@ -163,6 +179,10 @@ func NewReplayBudgetWithPressure(limitBytes, spillThresholdBytes, pressureLimitB
 	if pressureLimitBytes > 0 && pressureLimitBytes < math.MaxInt64 && probe == nil {
 		probe = defaultResidentMemoryBytes
 	}
+	var initGCCycle uint64
+	if pressureLimitBytes > 0 && pressureLimitBytes < math.MaxInt64 && probe != nil {
+		_, initGCCycle = probe()
+	}
 	bypass := DefaultReplaySmallBypassBytes
 	if quarter := limitBytes / 4; quarter < bypass {
 		bypass = quarter
@@ -173,6 +193,7 @@ func NewReplayBudgetWithPressure(limitBytes, spillThresholdBytes, pressureLimitB
 		spillThreshold: spillThresholdBytes,
 		pressureLimit:  pressureLimitBytes,
 		residentProbe:  probe,
+		lastGCCycle:    initGCCycle,
 		lastProgress:   time.Now(),
 	}
 }
@@ -186,14 +207,59 @@ func (b *ReplayBudget) PressureLimitBytes() int64 {
 	return b.pressureLimit
 }
 
-func (b *ReplayBudget) expectedResidentBytesLocked(want int64) int64 {
-	var live int64
-	if b.residentProbe != nil {
-		live = b.residentProbe()
+// SoloGrants returns the total number of times the solo expansion token has
+// been granted on this budget.
+func (b *ReplayBudget) SoloGrants() int64 {
+	if b == nil {
+		return 0
 	}
-	projected := live
-	if b.inUse > projected {
-		projected = b.inUse
+	return b.soloGrants.Load()
+}
+
+func (b *ReplayBudget) grantSoloLocked(l *ReplayBudgetLease) {
+	b.soloCount++
+	l.soloHeld = true
+	b.soloGrants.Add(1)
+}
+
+func (b *ReplayBudget) releaseInUseLocked(delta int64) {
+	if delta <= 0 {
+		return
+	}
+	b.inUse -= delta
+	if b.inUse < 0 {
+		b.inUse = 0
+	}
+	if b.inUseAtGC > b.inUse {
+		b.inUseAtGC = b.inUse
+	}
+}
+
+func (b *ReplayBudget) expectedResidentBytesLocked(want int64) int64 {
+	var (
+		live     int64
+		gcCycles uint64
+	)
+	if b.residentProbe != nil {
+		live, gcCycles = b.residentProbe()
+	}
+	if live < 0 {
+		live = 0
+	}
+	if gcCycles > b.lastGCCycle {
+		b.lastGCCycle = gcCycles
+		b.inUseAtGC = b.inUse
+	}
+	baseLive := live - b.inUseAtGC
+	if baseLive < 0 {
+		baseLive = 0
+	}
+	projected := baseLive
+	if b.inUse > 0 {
+		if projected > math.MaxInt64-b.inUse {
+			return math.MaxInt64
+		}
+		projected += b.inUse
 	}
 	if want > 0 {
 		if projected > math.MaxInt64-want {
@@ -218,10 +284,7 @@ func (b *ReplayBudget) canAdmitAcquireLocked(want int64) bool {
 	if b.pressureLimit <= 0 {
 		return b.inUse+want <= b.limit
 	}
-	if b.pressureLimit == math.MaxInt64 {
-		return true
-	}
-	if b.expectedResidentBytesLocked(want) < b.pressureLimit {
+	if b.underPressureLimitLocked(want) {
 		return true
 	}
 	// Memory is at or above 75% of the container limit: still allow one active
@@ -233,13 +296,7 @@ func (b *ReplayBudget) canAdmitGrowLocked(delta int64) bool {
 	if b.pressureLimit <= 0 {
 		return b.inUse+delta <= b.limit
 	}
-	if b.pressureLimit == math.MaxInt64 {
-		return true
-	}
-	if b.expectedResidentBytesLocked(delta) < b.pressureLimit {
-		return true
-	}
-	return b.inUse+delta <= b.limit
+	return b.underPressureLimitLocked(delta)
 }
 
 func (b *ReplayBudget) effectiveStallTimeoutLocked() time.Duration {
@@ -376,7 +433,7 @@ func (b *ReplayBudget) acquireRaw(ctx context.Context, want int64) error {
 			case <-w.ready:
 				// Granted concurrently with cancellation: return the weight now
 				// and wake any waiters queued behind us.
-				b.inUse -= want
+				b.releaseInUseLocked(want)
 				b.lastProgress = time.Now()
 				b.notifySoloWaitersLocked()
 				b.notifyWaitersLocked()
@@ -388,6 +445,16 @@ func (b *ReplayBudget) acquireRaw(ctx context.Context, want int64) error {
 			return ctx.Err()
 		case <-timer.C:
 			b.mu.Lock()
+			select {
+			case <-w.ready:
+				b.mu.Unlock()
+				return nil
+			default:
+			}
+			// Re-check pressure/budget headroom: if GC reclaimed resident
+			// memory below the container pressure threshold while an active
+			// holder kept marking progress, wake eligible waiters now.
+			b.notifyWaitersLocked()
 			select {
 			case <-w.ready:
 				b.mu.Unlock()
@@ -488,8 +555,7 @@ func (b *ReplayBudget) notifySoloWaitersLocked() {
 			close(head.ready)
 			continue
 		}
-		b.soloCount++
-		head.lease.soloHeld = true
+		b.grantSoloLocked(head.lease)
 		head.grantedSolo = true
 		if head.wantGrow > 0 {
 			b.inUse += head.wantGrow
@@ -581,7 +647,7 @@ func (l *ReplayBudgetLease) AcquireInitial(ctx context.Context, bytes int64) err
 	}
 	b.mu.Lock()
 	if l.released {
-		b.inUse -= want
+		b.releaseInUseLocked(want)
 		b.lastProgress = time.Now()
 		b.notifySoloWaitersLocked()
 		b.notifyWaitersLocked()
@@ -639,8 +705,7 @@ func (l *ReplayBudgetLease) TryPromoteSolo() bool {
 	if b.inUse != l.held || b.soloCount > 0 || len(b.soloWaiters) > 0 {
 		return false
 	}
-	b.soloCount++
-	l.soloHeld = true
+	b.grantSoloLocked(l)
 	b.lastProgress = time.Now()
 	return true
 }
@@ -673,8 +738,7 @@ func (l *ReplayBudgetLease) AcquireSolo(ctx context.Context) error {
 		return err
 	}
 	if b.soloCount == 0 && len(b.soloWaiters) == 0 {
-		b.soloCount++
-		l.soloHeld = true
+		b.grantSoloLocked(l)
 		b.lastProgress = time.Now()
 		b.mu.Unlock()
 		return nil
@@ -746,8 +810,7 @@ func (l *ReplayBudgetLease) AcquireSolo(ctx context.Context) error {
 			// Stalled with no active holder progress for stallTimeout: admit
 			// over budget cleanly so cyclic app writers finish.
 			b.removeSoloWaiterLocked(w)
-			b.soloCount++
-			l.soloHeld = true
+			b.grantSoloLocked(l)
 			b.lastProgress = now
 			b.mu.Unlock()
 			return nil
@@ -794,8 +857,7 @@ func (l *ReplayBudgetLease) GrowOrAcquireSolo(ctx context.Context, delta int64) 
 		return err
 	}
 	if b.soloCount == 0 && len(b.soloWaiters) == 0 {
-		b.soloCount++
-		l.soloHeld = true
+		b.grantSoloLocked(l)
 		b.inUse += delta
 		l.held += delta
 		b.lastProgress = time.Now()
@@ -827,11 +889,11 @@ func (l *ReplayBudgetLease) GrowOrAcquireSolo(ctx context.Context, delta int64) 
 			case <-w.ready:
 				if !l.released {
 					if w.grantedByBytes {
-						b.inUse -= delta
+						b.releaseInUseLocked(delta)
 						l.held -= delta
 						b.lastProgress = time.Now()
 					} else if w.grantedSolo {
-						b.inUse -= delta
+						b.releaseInUseLocked(delta)
 						l.held -= delta
 						if l.soloHeld {
 							l.soloHeld = false
@@ -866,6 +928,20 @@ func (l *ReplayBudgetLease) GrowOrAcquireSolo(ctx context.Context, delta int64) 
 				b.mu.Unlock()
 				return context.Canceled
 			}
+			// Re-check pressure/budget headroom: if GC reclaimed resident
+			// memory below the container pressure threshold while an active
+			// holder kept marking progress, wake eligible growth waiters now.
+			b.notifySoloWaitersLocked()
+			select {
+			case <-w.ready:
+				released := l.released
+				b.mu.Unlock()
+				if released {
+					return context.Canceled
+				}
+				return nil
+			default:
+			}
 			now := time.Now()
 			if waitRem := stall - now.Sub(waitStart); waitRem > 0 {
 				b.mu.Unlock()
@@ -878,8 +954,7 @@ func (l *ReplayBudgetLease) GrowOrAcquireSolo(ctx context.Context, delta int64) 
 				continue
 			}
 			b.removeSoloWaiterLocked(w)
-			b.soloCount++
-			l.soloHeld = true
+			b.grantSoloLocked(l)
 			b.inUse += delta
 			l.held += delta
 			b.lastProgress = now
@@ -942,7 +1017,7 @@ func (l *ReplayBudgetLease) Shrink(delta int64) {
 			give = l.held
 		}
 		l.held -= give
-		b.inUse -= give
+		b.releaseInUseLocked(give)
 		b.lastProgress = time.Now()
 		b.notifySoloWaitersLocked()
 		b.notifyWaitersLocked()
@@ -971,7 +1046,7 @@ func (l *ReplayBudgetLease) Release() {
 		b.lastProgress = time.Now()
 	}
 	if give > 0 {
-		b.inUse -= give
+		b.releaseInUseLocked(give)
 	}
 	if releaseSolo {
 		b.soloCount--

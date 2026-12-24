@@ -78,6 +78,23 @@ func TestResolveReplayMemoryBudgetAllTiers(t *testing.T) {
 		}
 	})
 
+	t.Run("GOMEMLIMIT without container limit does not throttle", func(t *testing.T) {
+		goMem256 := func() int64 { return 256 << 20 }
+		got := resolveReplayMemoryBudgetWith(nil, noCgroup, noHost, goMem256)
+		if got.Limit.Source != "gomemlimit" || got.Limit.ContainerBytes != 0 {
+			t.Fatalf("got Limit=%+v, want source=gomemlimit ContainerBytes=0", got.Limit)
+		}
+		if got.Limit.EffectiveBytes != 256<<20 {
+			t.Fatalf("EffectiveBytes = %d MiB, want 256 MiB", got.Limit.EffectiveBytes>>20)
+		}
+		if got.InFlightBytes != 64<<20 {
+			t.Fatalf("InFlightBytes = %d MiB, want 64 MiB", got.InFlightBytes>>20)
+		}
+		if got.PressureLimitBytes != math.MaxInt64 {
+			t.Fatalf("GOMEMLIMIT with no container limit PressureLimitBytes = %d, want MaxInt64", got.PressureLimitBytes)
+		}
+	})
+
 	t.Run("provider hook overrides cgroup and host readers", func(t *testing.T) {
 		provider := func() (ReplayMemoryLimitInfo, bool) {
 			return ReplayMemoryLimitInfo{

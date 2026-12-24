@@ -256,19 +256,13 @@ func resolveReplayMemoryBudgetWith(
 	}
 	budgetSource := fmt.Sprintf("%s(%d%%)", limitInfo.Source, DefaultReplayInFlightPercent)
 
-	// Container-pressure threshold: 75% of the container limit when bounded
-	// (or 75% of an explicit user GOMEMLIMIT when no container cgroup exists).
-	// When no container limit is known (unbounded host or default-1GiB), set
-	// math.MaxInt64 so bodies decode and run in parallel as on main.
+	// Container-pressure threshold: 75% of the known container limit when
+	// bounded. When no container limit is known (unbounded host, default-1GiB,
+	// or GOMEMLIMIT without a container cgroup), set math.MaxInt64 so bodies
+	// decode and run in parallel as on main.
 	pressureLimit := int64(math.MaxInt64)
-	if limitInfo.Bounded {
-		base := limitInfo.ContainerBytes
-		if base <= 0 {
-			base = limitInfo.EffectiveBytes
-		}
-		if base > 0 {
-			pressureLimit = (base * DefaultReplayPressurePercent) / 100
-		}
+	if limitInfo.Bounded && limitInfo.ContainerBytes > 0 {
+		pressureLimit = (limitInfo.ContainerBytes * DefaultReplayPressurePercent) / 100
 	}
 
 	return ResolvedReplayBudget{
@@ -305,16 +299,17 @@ func applySoftMemoryLimitOnMock(logger *zap.Logger) {
 // such as matcher/learn. Existing tighter GOMEMLIMIT values are preserved
 // untouched, and targets below 128 MiB are skipped.
 func ApplyReplaySoftMemoryLimit(logger *zap.Logger) int64 {
-	target := applyReplaySoftMemoryLimitWith(
+	return applyReplaySoftMemoryLimitWith(
 		os.LookupEnv,
 		ResolveReplayMemoryBudget(logger),
-		debug.SetMemoryLimit,
+		func(n int64) int64 {
+			if n > 0 && n < math.MaxInt64 {
+				installedReplaySoftLimit.Store(n)
+			}
+			return debug.SetMemoryLimit(n)
+		},
 		logger,
 	)
-	if target > 0 {
-		installedReplaySoftLimit.Store(target)
-	}
-	return target
 }
 
 func applyReplaySoftMemoryLimitWith(
