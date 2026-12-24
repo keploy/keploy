@@ -65,6 +65,35 @@ func TestPacketJSONKeys(t *testing.T) {
 	assert.Equal(t, "packet-1", decoded.Packets[0].Header.Header.PacketID)
 }
 
+// TestPacketYAMLKeys pins the packet wire names in YAML. Recorded mocks hold the
+// part from packets down.
+func TestPacketYAMLKeys(t *testing.T) {
+	resp := Response{Payload: "SELECT 1;", PacketBundle: PacketBundle{Packets: []Packet{{
+		Header:  &PacketInfo{Header: &Header{PayloadLength: 42, PacketID: "packet-1"}, Type: "Q"},
+		Message: "SELECT 1",
+		Meta:    map[string]string{"statement": "simple"},
+	}}}}
+	const want = `packet_bundle:
+    packets:
+        - header:
+            header:
+                payload_length: 42
+                packet_id: packet-1
+            packet_type: Q
+          message: SELECT 1
+          meta:
+            statement: simple
+payload: SELECT 1;
+`
+	out, err := yaml.Marshal(resp)
+	require.NoError(t, err)
+	assert.Equal(t, want, string(out))
+
+	var decoded Response
+	require.NoError(t, yaml.Unmarshal([]byte(want), &decoded))
+	assert.Equal(t, resp, decoded)
+}
+
 // TestSpecYAMLRoundTrip pins the YAML names (message: nodes for the raw
 // frontend/backend messages) and that a marshal/unmarshal cycle is stable.
 func TestSpecYAMLRoundTrip(t *testing.T) {
