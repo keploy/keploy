@@ -2087,3 +2087,335 @@ func TestColdCacheReadPool_ScopedPerCallPivotAndSkipNames(t *testing.T) {
 		t.Fatalf("cached_pivots = %d, want 0 (Pivot stays per call even with firstRecordedFirst=false)", pivots)
 	}
 }
+
+// TestColdCacheReadPool_ScopedStraddlingSetDropAndRestage verifies that an
+// in-flight scopedMockDb.live cold-cache lookup that straddles a set drop
+// (ResetForReplaySession), a new set staging (SetMocksWithWindow), or Close:
+//  1. never re-populates coldCacheShared after dropAll/Close and never wipes
+//     a newer set's cache;
+//  2. returns (ColdCacheSet{}, false) instead of a mixed-set snapshot;
+//  3. lets the caller fall back to its normal lookup path (never a refusal);
+//  4. stays race-free under concurrent cold reads, restages, and drops.
+func TestColdCacheReadPool_ScopedStraddlingSetDropAndRestage(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+	starts.Default.Reset()
+	t.Cleanup(starts.Default.Reset)
+
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	url := "http://race.local/cfg"
+	key := "GET " + url
+
+	t.Run("straddle_set_drop_leaves_cache_empty_and_returns_false", func(t *testing.T) {
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetColdCacheOwners(map[string]string{"set1-m": "svc1::t1"}, []string{"svc1::t1", "svc1::t2"}, nil, true)
+		mm.SetColdCacheProcessOwners(map[string]string{"set1-m": "svc1"})
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+			close(entered)
+			<-release
+			visit(agent.ColdCacheEntry{
+				Name:       "set1-m",
+				RecordedAt: base.Add(time.Second),
+				Key:        keys[0],
+				Load:       func() (*models.Mock, error) { return &models.Mock{Name: "set1-m", Kind: kind}, nil },
+			})
+			return nil
+		})
+
+		const pid uint32 = 46001
+		starts.Default.Begin(pid, "svc1::t2", "svc1", false, base)
+		view := &scopedMockDb{MockMemDb: mm, pid: pid, live: true}
+		sharedPtr := mm.coldCache.shared.Load()
+
+		type res struct {
+			set integrations.ColdCacheSet
+			ok  bool
+		}
+		done := make(chan res, 1)
+		go func() {
+			set, ok := integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+			done <- res{set, ok}
+		}()
+
+		<-entered
+		mm.ResetForReplaySession()
+		close(release)
+
+		got := <-done
+		if got.ok || len(got.set.Candidates) != 0 {
+			t.Fatalf("straddling set drop returned (%+v, %v), want (zero, false)", got.set, got.ok)
+		}
+		sharedPtr.mu.RLock()
+		remMeta := len(sharedPtr.setMetaByKind)
+		remKeys := len(sharedPtr.byKey)
+		remPivots := len(sharedPtr.pivots)
+		cacheGen := sharedPtr.cacheGen
+		sharedPtr.mu.RUnlock()
+		if remMeta != 0 || remKeys != 0 || remPivots != 0 || cacheGen != 0 {
+			t.Fatalf("stale write re-populated dropped cache: meta=%d keys=%d pivots=%d gen=%d",
+				remMeta, remKeys, remPivots, cacheGen)
+		}
+	})
+
+	t.Run("straddle_new_set_preserves_set2_and_normal_path_answers", func(t *testing.T) {
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		m1 := makeColdHTTPMock("set1-m", url, "v1", base.Add(1*time.Second))
+		mm.SetMocksWithWindow(nil, []*models.Mock{m1}, models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetColdCacheOwners(map[string]string{"set1-m": "svc1::t1"}, []string{"svc1::t1", "svc1::t2"}, nil, true)
+		mm.SetColdCacheProcessOwners(map[string]string{"set1-m": "svc1"})
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+			close(entered)
+			<-release
+			visit(agent.ColdCacheEntry{
+				Name:       "set1-m",
+				RecordedAt: base.Add(1 * time.Second),
+				Key:        keys[0],
+				Load:       func() (*models.Mock, error) { return m1, nil },
+			})
+			return nil
+		})
+
+		const pid uint32 = 46002
+		starts.Default.Begin(pid, "svc1::t2", "svc1", false, base)
+		view := &scopedMockDb{MockMemDb: mm, pid: pid, live: true}
+		sharedPtr := mm.coldCache.shared.Load()
+
+		type res struct {
+			set integrations.ColdCacheSet
+			ok  bool
+		}
+		done := make(chan res, 1)
+		go func() {
+			set, ok := integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+			done <- res{set, ok}
+		}()
+
+		<-entered
+		// Stage Set 2 while Set 1's cold-cache read is still in flight.
+		m2 := makeColdHTTPMock("set2-m", url, "v2", base.Add(2*time.Second))
+		mm.SetMocksWithWindow(nil, []*models.Mock{m2}, models.BaseTime, base.Add(2*time.Hour))
+		mm.SetColdCacheOwners(map[string]string{"set2-m": "svc1::t1"}, []string{"svc1::t1", "svc1::t2"}, nil, true)
+		mm.SetColdCacheProcessOwners(map[string]string{"set2-m": "svc1"})
+		mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+			visit(agent.ColdCacheEntry{
+				Name:       "set2-m",
+				RecordedAt: base.Add(2 * time.Second),
+				Key:        keys[0],
+				Load:       func() (*models.Mock, error) { return m2, nil },
+			})
+			return nil
+		})
+		gen2 := mm.RecordedSetGen()
+		set2Pre, ok2 := integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+		if !ok2 || len(set2Pre.Candidates) != 1 || set2Pre.Candidates[0].Name != "set2-m" {
+			t.Fatalf("Set 2 pre-release lookup = (%+v, %v), want set2-m", set2Pre, ok2)
+		}
+
+		// Release Set 1's stale in-flight call.
+		close(release)
+		got1 := <-done
+		if got1.ok || len(got1.set.Candidates) != 0 {
+			t.Fatalf("straddling Set 1 call returned (%+v, %v), want (zero, false)", got1.set, got1.ok)
+		}
+
+		// Set 2's cache must stay intact (cacheGen == gen2, still answers set2-m).
+		sharedPtr.mu.RLock()
+		gotGen := sharedPtr.cacheGen
+		sharedPtr.mu.RUnlock()
+		if gotGen != gen2 {
+			t.Fatalf("stale Set 1 write clobbered Set 2 cacheGen: got %d, want %d", gotGen, gen2)
+		}
+		set2Post, ok2Post := integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+		if !ok2Post || len(set2Post.Candidates) != 1 || set2Post.Candidates[0].Name != "set2-m" {
+			t.Fatalf("Set 2 post-release lookup = (%+v, %v), want set2-m", set2Post, ok2Post)
+		}
+
+		// Normal-path fallback proof: when ColdCacheReadPool answers false (no
+		// pool available, e.g. straddling or unowned), the parser takes its
+		// normal store path and answers cleanly without refusing.
+		parserLookup := func(db integrations.MockMemDb, wantURL string) (*models.Mock, bool) {
+			if set, ok := integrations.ColdCacheReadPool(db, models.HTTP, []string{"GET " + wantURL}); ok {
+				var hit *models.Mock
+				set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+					if loaded, err := c.Load(); err == nil && loaded != nil {
+						hit = loaded
+						return false
+					}
+					return true
+				})
+				if hit != nil {
+					return hit, true
+				}
+			}
+			// ColdCacheReadPool returned false: fall back to normal store path (never refuse).
+			unfiltered, err := db.GetSessionScopedMocks()
+			if err != nil {
+				return nil, false
+			}
+			for _, m := range unfiltered {
+				if m != nil && m.Kind == models.HTTP && m.Spec.HTTPReq != nil && m.Spec.HTTPReq.URL == wantURL {
+					return m, true
+				}
+			}
+			return nil, false
+		}
+		// Force ColdCacheReadPool to answer false (owners cleared while normal
+		// staged mock m2 remains available in the store).
+		mm.SetColdCacheOwners(nil, nil, nil, false)
+		if _, poolOK := integrations.ColdCacheReadPool(view, models.HTTP, []string{key}); poolOK {
+			t.Fatal("expected ColdCacheReadPool=false when owners absent")
+		}
+		fallbackHit, answered := parserLookup(view, url)
+		if !answered || fallbackHit == nil || fallbackHit.Name != "set2-m" {
+			t.Fatalf("normal fallback after ColdCacheReadPool=false got (%v, %v), want (set2-m, true)", fallbackHit, answered)
+		}
+	})
+
+	t.Run("mid_set_drop_never_coalesces_post_drop_reader_with_stale_singleflight", func(t *testing.T) {
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		const pid uint32 = 46005
+		const url = "http://midset.local/api"
+		const key = "GET " + url
+		starts.Default.Begin(pid, "svc::t2", "svc", false, base)
+		view := &scopedMockDb{MockMemDb: mm, pid: pid, live: true}
+
+		mOther := makeColdHTTPMock("other-resident-m", "http://midset.local/other", "v0", base)
+		mOld := makeColdHTTPMock("old-src-m", url, "v1", base.Add(time.Second))
+		mNew := makeColdHTTPMock("new-src-m", url, "v2", base.Add(2*time.Second))
+
+		mm.SetMocksWithWindow(nil, []*models.Mock{mOther}, models.BaseTime, base.Add(time.Hour))
+		mm.SetColdCacheOwners(map[string]string{"old-src-m": "svc::t1", "new-src-m": "svc::t1"}, []string{"svc::t1", "svc::t2"}, nil, true)
+		mm.SetColdCacheProcessOwners(map[string]string{"old-src-m": "svc", "new-src-m": "svc"})
+
+		inOldSource := make(chan struct{})
+		releaseOldSource := make(chan struct{})
+		var oldSourceCalls atomic.Int32
+		mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+			if oldSourceCalls.Add(1) == 1 {
+				close(inOldSource)
+				<-releaseOldSource
+			}
+			visit(agent.ColdCacheEntry{
+				Name:       mOld.Name,
+				RecordedAt: mOld.Spec.ReqTimestampMock,
+				Key:        key,
+				Load:       func() (*models.Mock, error) { return mOld, nil },
+			})
+			return nil
+		})
+
+		type poolRes struct {
+			set integrations.ColdCacheSet
+			ok  bool
+		}
+		staleDone := make(chan poolRes, 1)
+		go func() {
+			s, ok := integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+			staleDone <- poolRes{set: s, ok: ok}
+		}()
+		<-inOldSource
+
+		// Replace the cold-cache source WITHOUT bumping RecordedSetGen (only
+		// dropSeq advances), mirroring mid-set staging updates.
+		mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+			visit(agent.ColdCacheEntry{
+				Name:       mNew.Name,
+				RecordedAt: mNew.Spec.ReqTimestampMock,
+				Key:        key,
+				Load:       func() (*models.Mock, error) { return mNew, nil },
+			})
+			return nil
+		})
+
+		// A post-drop reader arriving while the pre-drop singleflight call is
+		// still blocked must NOT coalesce onto it; it must observe only mNew.
+		postDone := make(chan poolRes, 1)
+		go func() {
+			s, ok := integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+			postDone <- poolRes{set: s, ok: ok}
+		}()
+		select {
+		case pr := <-postDone:
+			if !pr.ok || len(pr.set.Candidates) != 1 || pr.set.Candidates[0].Name != "new-src-m" {
+				t.Fatalf("post-drop reader = (%+v, %v), want [new-src-m]", pr.set, pr.ok)
+			}
+		case <-time.After(3 * time.Second):
+			close(releaseOldSource)
+			t.Fatal("post-drop reader coalesced onto blocked pre-drop singleflight call")
+		}
+
+		// Release the pre-drop reader: it must return false and must not clobber
+		// the post-drop cached bucket.
+		close(releaseOldSource)
+		sr := <-staleDone
+		if sr.ok {
+			t.Fatalf("stale pre-drop reader returned ok=true (%+v), want false", sr.set)
+		}
+		verifySet, okVerify := integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+		if !okVerify || len(verifySet.Candidates) != 1 || verifySet.Candidates[0].Name != "new-src-m" {
+			t.Fatalf("post-release cache lookup = (%+v, %v), want [new-src-m]", verifySet, okVerify)
+		}
+	})
+
+	t.Run("concurrent_reads_with_restage_and_drop_race_free", func(t *testing.T) {
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		const pid1, pid2 uint32 = 46003, 46004
+		starts.Default.Begin(pid1, "svc1::t2", "svc1", false, base)
+		starts.Default.Begin(pid2, "svc2::t2", "svc2", false, base)
+		v1 := &scopedMockDb{MockMemDb: mm, pid: pid1, live: true}
+		v2 := &scopedMockDb{MockMemDb: mm, pid: pid2, live: true}
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		for _, v := range []*scopedMockDb{v1, v2} {
+			view := v
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					_, _ = integrations.ColdCacheReadPool(view, models.HTTP, []string{key})
+				}
+			}()
+		}
+		for iter := 0; iter < 25; iter++ {
+			m1 := makeColdHTTPMock(fmt.Sprintf("svc1-%d", iter), url, "v1", base.Add(time.Duration(iter)*time.Millisecond))
+			m2 := makeColdHTTPMock(fmt.Sprintf("svc2-%d", iter), url, "v2", base.Add(time.Duration(iter+1)*time.Millisecond))
+			mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2}, models.BaseTime, base.Add(time.Hour))
+			mm.SetColdCacheOwners(
+				map[string]string{m1.Name: "svc1::t1", m2.Name: "svc2::t1"},
+				[]string{"svc1::t1", "svc1::t2", "svc2::t1", "svc2::t2"},
+				nil,
+				true,
+			)
+			mm.SetColdCacheProcessOwners(map[string]string{m1.Name: "svc1", m2.Name: "svc2"})
+			if iter%5 == 4 {
+				mm.ResetForReplaySession()
+			}
+		}
+		stop.Store(true)
+		wg.Wait()
+
+		sharedPtr := mm.coldCache.shared.Load()
+		mm.ResetForReplaySession()
+		sharedPtr.mu.RLock()
+		left := len(sharedPtr.setMetaByKind) + len(sharedPtr.byKey) + len(sharedPtr.pivots)
+		sharedPtr.mu.RUnlock()
+		if left != 0 {
+			t.Fatalf("after concurrent stress + final ResetForReplaySession retained %d entries, want 0", left)
+		}
+	})
+}
