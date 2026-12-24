@@ -74,6 +74,9 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 	if len(recVal) > maxTimestampLen || len(liveVal) > maxTimestampLen {
 		return false
 	}
+	if opts.IndexIncomplete {
+		return false
+	}
 	if opts.RecordedAt.IsZero() {
 		return false
 	}

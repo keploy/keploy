@@ -686,7 +686,7 @@ func decodeAWSChunked(raw []byte) ([]byte, bool) {
 		if chunkSize == 0 {
 			return out, true
 		}
-		if int64(len(rem)) < chunkSize+2 {
+		if chunkSize > int64(len(rem))-2 {
 			return nil, false
 		}
 		if rem[chunkSize] != '\r' || rem[chunkSize+1] != '\n' {

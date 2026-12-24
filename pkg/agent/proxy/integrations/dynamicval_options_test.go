@@ -747,6 +747,25 @@ func TestOriginIndex_FailClosedEveryDegradedState(t *testing.T) {
 		if _, ok := dynamicval.MatchValue(probe, liveProbe, opts); ok {
 			t.Fatalf("%s: MatchValue must return false when IndexIncomplete=true", label)
 		}
+		if _, ok := dynamicval.MatchURL(
+			"https://bucket.s3.amazonaws.com/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261224%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261224T100000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature="+strings.Repeat("a", 64),
+			"https://bucket.s3.amazonaws.com/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261224%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261224T100001Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature="+strings.Repeat("b", 64),
+			opts,
+		); ok {
+			t.Fatalf("%s: MatchURL must return false when IndexIncomplete=true", label)
+		}
+		if _, ok := dynamicval.MatchQuery("req_id="+probe, "req_id="+liveProbe, opts); ok {
+			t.Fatalf("%s: MatchQuery must return false when IndexIncomplete=true", label)
+		}
+		if dynamicval.MatchTimestamp("2026-12-24T10:00:00Z", "2026-12-24T10:00:01Z", opts) {
+			t.Fatalf("%s: MatchTimestamp must return false when IndexIncomplete=true", label)
+		}
+		if _, ok := dynamicval.MatchHeader("X-Request-Id", probe, liveProbe, opts); ok {
+			t.Fatalf("%s: MatchHeader must return false when IndexIncomplete=true", label)
+		}
+		if dynamicval.MatchCredentialHeader("Authorization", "Bearer a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6", "Bearer z9y8x7w6v5u4t3s2r1q0p9o8n7m6l5k4", opts) {
+			t.Fatalf("%s: MatchCredentialHeader must return false when IndexIncomplete=true", label)
+		}
 	}
 
 	// 1. nil db

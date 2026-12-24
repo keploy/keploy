@@ -587,6 +587,9 @@ func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) 
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
 		return KindNone, false
 	}
+	if opts.IndexIncomplete {
+		return KindNone, false
+	}
 	hdrLower := strings.ToLower(strings.TrimSpace(headerName))
 	if hdrLower == "" {
 		return KindNone, false
@@ -668,6 +671,9 @@ func MatchCredentialHeader(headerName, recVal, liveVal string, opts Options) boo
 		return false
 	}
 	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return false
+	}
+	if opts.IndexIncomplete {
 		return false
 	}
 	hdrLower := strings.ToLower(strings.TrimSpace(headerName))

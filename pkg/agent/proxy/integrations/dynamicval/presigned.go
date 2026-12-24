@@ -16,6 +16,9 @@ func MatchURL(recURL, liveURL string, opts Options) (Kind, bool) {
 	if len(recURL) > MaxJWTLen || len(liveURL) > MaxJWTLen {
 		return KindNone, false
 	}
+	if opts.IndexIncomplete {
+		return KindNone, false
+	}
 	if !hasHTTPURLScheme(recURL) || !hasHTTPURLScheme(liveURL) {
 		return KindNone, false
 	}
@@ -60,6 +63,9 @@ func MatchQuery(recQuery, liveQuery string, opts Options) (Kind, bool) {
 		return KindNone, false
 	}
 	if len(recQuery) > MaxJWTLen || len(liveQuery) > MaxJWTLen {
+		return KindNone, false
+	}
+	if opts.IndexIncomplete {
 		return KindNone, false
 	}
 	q1, err1 := url.ParseQuery(recQuery)

@@ -138,6 +138,7 @@ func (b *backgroundState) inPool(name string) bool {
 // mocks were being staged (exactMissStaging). It installs no view itself.
 func (m *MockManager) StageExactBackground(rules string) {
 	m.exact.staging.Store(true)
+	m.bumpRecordedSetGen()
 	if rules == models.RecordedWithS12Routing {
 		m.exact.bg.Store(&backgroundState{settling: true})
 		return
