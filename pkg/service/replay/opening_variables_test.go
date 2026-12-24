@@ -194,8 +194,7 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 		}
 	})
 
-	t.Run("KEPLOY_PROVEN=0", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
+	t.Run("default ExactMatching without KEPLOY_PROVEN", func(t *testing.T) {
 		prov := &openingProviderHooks{
 			provided: map[string][]models.VariableBinding{
 				"test-set-0/test-1": {declaredAuth},
@@ -203,18 +202,16 @@ func TestOpeningVariablesProviderMergesWithTemplateBindings(t *testing.T) {
 		}
 		r := &Replayer{config: &config.Config{}, logger: zap.NewNop(), hookImpl: prov}
 		open := r.openingOf(tmplRun, "test-set-0", tc)
-		if len(open.vars) != 0 {
-			t.Fatalf("switch off: openingOf().vars = %+v, want empty", open.vars)
+		if len(open.vars) != 2 {
+			t.Fatalf("default ExactMatching: openingOf().vars = %+v, want 2 bindings", open.vars)
 		}
 	})
 }
 
 func TestRunTestSet_OpeningVariablesProviderBothCallSites(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
+	t.Run("default ExactMatching", func(t *testing.T) {
 
-			tmpl := map[string]interface{}{"id": "u_rec_0001"}
+		tmpl := map[string]interface{}{"id": "u_rec_0001"}
 			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
 				mux.HandleFunc("/users/", func(w http.ResponseWriter, r *http.Request) {
 					a.record(r)
@@ -278,15 +275,6 @@ func TestRunTestSet_OpeningVariablesProviderBothCallSites(t *testing.T) {
 				t.Fatalf("got %d per-test filter updates, want 2 (normal + streaming)", len(sent))
 			}
 
-			if proven == "0" {
-				for i, vars := range sent {
-					if len(vars) != 0 {
-						t.Fatalf("switch off: test %d sent %+v, want empty", i, vars)
-					}
-				}
-				return
-			}
-
 			// Verify both call sites merged template + declared bindings (forced Sensitive=true).
 			wantNormal := []models.VariableBinding{
 				{Name: "id", Value: "u_rec_0001", Recorded: "u_rec_0001", Mock: "test case test-1", Place: "request", Given: true},
@@ -308,8 +296,7 @@ func TestRunTestSet_OpeningVariablesProviderBothCallSites(t *testing.T) {
 			if !reflect.DeepEqual(hooks.order, wantOrder) {
 				t.Fatalf("hook call order = %v, want %v", hooks.order, wantOrder)
 			}
-		})
-	}
+	})
 }
 
 func TestRunTestSet_SensitiveOpeningVariablesRedactedInReport(t *testing.T) {

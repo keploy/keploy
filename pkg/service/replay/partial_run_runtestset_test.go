@@ -1114,10 +1114,11 @@ func TestRunTestSetIncompleteRunDoesNotCreateMappings(t *testing.T) {
 		{name: "stopped early", failNth: 3},
 		{name: "a request got no answer", simErr: map[string]error{"test-4": timeout}},
 		{name: "a request was refused", simErr: map[string]error{"test-4": refused}},
-		// The app runner fails with an internal error during test-4's filter call,
+		// The app runner fails with an internal error during test-4's filter call
+		// (update #8 in exact serving: stage=1, t1=2, pool=3, t2=4, pool=5, t3=6, pool=7, t4=8),
 		// and test-4 still runs: every verdict and result is in, the set is
 		// INTERNAL_ERR.
-		{name: "keploy hit an internal error", stopAppNth: 5, stopErr: models.ErrInternal},
+		{name: "keploy hit an internal error", stopAppNth: 8, stopErr: models.ErrInternal},
 		{name: "every test answered", wantInserts: 1},
 		// Into a file that exists, only the startup backfill writes.
 		{name: "a request got no answer, file exists", simErr: map[string]error{"test-4": timeout},
@@ -1317,7 +1318,7 @@ func TestRunTestSetPruneRefusalNamesTheRule(t *testing.T) {
 			h.report.failInsertOf = map[string]error{"test-1": errors.New("report store is unwritable")}
 		}, "internal_error", ""},
 		{"an internal error with every result in", func(h *prRun) {
-			h.instr.stopAppAfterNUpdates, h.instr.stopErr = 5, models.ErrInternal
+			h.instr.stopAppAfterNUpdates, h.instr.stopErr = 8, models.ErrInternal
 		}, "internal_error", ""},
 		{"a short read", func(h *prRun) { h.report.dropOnRead = "test-4" }, "results_unreadable", ""},
 		{"requests a cancel ended", func(h *prRun) {

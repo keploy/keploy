@@ -747,16 +747,13 @@ func TestMockReplayUnsetOwnKeepsLegacyMatchingWhileBackgroundStaysExact(t *testi
 			}
 
 			// 1. Drifted own call (/items/9999 vs recorded /items/1001).
-			stOwn, bodyOwn := p.call(t, "/items/9999")
-			if mode.proven == "" {
-				require.Equal(t, 200, stOwn, "unset mode must keep legacy matching for a test's own call")
-				require.Equal(t, "own-item", bodyOwn)
-			} else {
-				require.NotEqual(t, 200, stOwn, "KEPLOY_PROVEN=1 must reject drifted own call")
-				stExact, bodyExact := p.call(t, "/items/1001")
-				require.Equal(t, 200, stExact)
-				require.Equal(t, "own-item", bodyExact)
-			}
+			// With ExactMatching on by default, both own and background calls
+			// enforce strict matching and reject drifted paths.
+			stOwn, _ := p.call(t, "/items/9999")
+			require.NotEqual(t, 200, stOwn, "strict matching must reject drifted own call in %s", mode.name)
+			stExact, bodyExact := p.call(t, "/items/1001")
+			require.Equal(t, 200, stExact)
+			require.Equal(t, "own-item", bodyExact)
 
 			// 2. Drifted call against @startup (/seed/9999 vs recorded /seed/1001) MUST FAIL CLOSED in BOTH modes.
 			stBadBG, _ := p.call(t, "/seed/9999")

@@ -86,9 +86,12 @@ func TestNonExactReplayClosesWindowOnSimulateReturnBeforeNextTestOpens(t *testin
 		t.Fatalf("status = %s; want PASSED", status)
 	}
 
+	// With ExactMatching on by default, exact serving returns to the pool
+	// ("stage") after each test's SimulateRequest instead of calling the
+	// non-exact CloseActiveTestWindow hook.
 	want := []string{
-		"begin", "stage", "simulate:test-1", "close:test-1", "errors:test-1",
-		"continue", "stage", "simulate:test-2", "close:test-2", "errors:test-2",
+		"begin", "stage", "simulate:test-1", "stage", "errors:test-1",
+		"continue", "stage", "simulate:test-2", "stage", "errors:test-2",
 	}
 	spy.mu.Lock()
 	got := slices.Clone(spy.events)

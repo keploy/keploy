@@ -272,28 +272,30 @@ func TestPushTestBeginsSendsEachClientTestsRequests(t *testing.T) {
 		t.Fatalf("pushed cases %+v", p.cases)
 	}
 
-	// A replay that does not learn (and one with the switch off, which
-	// cannot) sends none of them: no test that kept requests has a variable.
-	for _, plain := range []struct {
-		why    string
-		cfg    *config.Config
-		proven string
-	}{{"it does not learn", &config.Config{}, "1"}, {"the switch is off", learns, ""}} {
-		t.Setenv(provenswitch.Env, plain.proven)
-		p = &beginsPusher{}
-		counted := &countingTestDB{TestDB: db}
-		m = &mockService{config: plain.cfg, logger: zap.NewNop(), instrumentation: p, testDB: counted, mappingDB: kept}
-		if err := m.pushTestBegins(context.Background(), "rec"); err != nil {
-			t.Fatal(err)
-		}
-		if p.cases != nil || counted.reads != 0 || p.calls != 1 {
-			t.Fatalf("a replay with no variable bound at a request (%s) pushed %+v, reading its test cases %d times", plain.why, p.cases, counted.reads)
-		}
-	}
-	t.Setenv(provenswitch.Env, "1")
-
+	// A replay that does not learn sends none of them: no test that kept
+	// requests has a variable. With ExactMatching on by default, a learning
+	// replay sends them even without KEPLOY_PROVEN set.
 	p = &beginsPusher{}
 	counted := &countingTestDB{TestDB: db}
+	m = &mockService{config: &config.Config{}, logger: zap.NewNop(), instrumentation: p, testDB: counted, mappingDB: kept}
+	if err := m.pushTestBegins(context.Background(), "rec"); err != nil {
+		t.Fatal(err)
+	}
+	if p.cases != nil || counted.reads != 0 || p.calls != 1 {
+		t.Fatalf("a replay with no variable bound at a request (it does not learn) pushed %+v, reading its test cases %d times", p.cases, counted.reads)
+	}
+	p = &beginsPusher{}
+	counted = &countingTestDB{TestDB: db}
+	m = &mockService{config: learns, logger: zap.NewNop(), instrumentation: p, testDB: counted, mappingDB: kept}
+	if err := m.pushTestBegins(context.Background(), "rec"); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.cases) != 2 || counted.reads != 1 || p.calls != 1 {
+		t.Fatalf("a learning replay with ExactMatching default pushed %+v, reading its test cases %d times; want 2 tests and 1 read", p.cases, counted.reads)
+	}
+
+	p = &beginsPusher{}
+	counted = &countingTestDB{TestDB: db}
 	m = &mockService{config: learns, logger: zap.NewNop(), instrumentation: p, testDB: counted, mappingDB: setTableDB{mapping: &models.Mapping{
 		TestCases: []models.MappedTestCase{{ID: "pkg::TestNone"}},
 	}}}
