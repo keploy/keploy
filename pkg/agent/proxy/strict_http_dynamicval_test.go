@@ -2967,6 +2967,11 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		"/v1/qlist?tag=pending&tag="+liveUUID, "", "", nil)); st != http.StatusOK || b != `{"qlist":"ok"}` {
 		t.Fatalf("reordered multi-value query keeping plain word with new uuid must be served: status=%d body=%q", st, b)
 	}
+	// Single remaining unmatched multi-value query item: plain word vs UUID must refuse.
+	if st, _, _ := sendDynamicRawHTTP(t, h, mmA, makeRawReq(http.MethodGet, "api.local",
+		"/v1/qlist?tag="+recUUID+"&tag="+liveUUID, "", "", nil)); st == http.StatusOK {
+		t.Fatalf("multi-value query replacing plain word pending with UUID must be refused, got 200")
+	}
 
 	// (b) & (c) Dot dates (2026.12.24), month-name dates (24-Dec-2026), same
 	// clock distance (two years ahead and last month's period) served with one
@@ -3127,5 +3132,26 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/upload",
 		"multipart/form-data; boundary=b-photo", liveMP.String(), nil)); st != http.StatusOK || b != `{"up":"ok"}` {
 		t.Fatalf("multipart filename photo_17.png->photo_842.png must be served: status=%d body=%q", st, b)
+	}
+
+	// Token-bounded UNCLEAR echo: an unbounded occurrence preceding a bounded
+	// occurrence must preserve the entire prefix and replace only the bounded
+	// token; 127.evil.com must NOT be treated as a loopback IPv4 callback host.
+	const recTok = "tok_a1b2c3d4e5f6"
+	const liveTok = "tok_z9y8x7w6v5u4"
+	mBounded := makeDynHTTPMock("bounded-echo", http.MethodPost, "api.local", "/v1/bounded-echo", "application/json",
+		fmt.Sprintf(`{"k":%q}`, recTok), fmt.Sprintf(`{"keep":"x%s","echo":%q}`, recTok, recTok), recAt)
+	mLoopSpoof := makeDynHTTPMock("loopback-spoof", http.MethodPost, "api.local", "/v1/loop-spoof", "application/json",
+		`{"callbackUrl":"http://127.0.0.1:8080/cb"}`, `{"loop":true}`, recAt)
+	mmF := stageFilledDynamicMM(t, "tc-bounded-and-loopback", []*models.Mock{mBounded, mLoopSpoof}, recAt)
+
+	wantBounded := fmt.Sprintf(`{"keep":"x%s","echo":%q}`, recTok, liveTok)
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "api.local", "/v1/bounded-echo", "application/json",
+		fmt.Sprintf(`{"k":%q}`, liveTok), nil)); st != http.StatusOK || b != wantBounded {
+		t.Fatalf("token-bounded unclear echo must preserve prefix before unbounded hit: status=%d body=%q want %q", st, b, wantBounded)
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "api.local", "/v1/loop-spoof", "application/json",
+		`{"callbackUrl":"http://127.evil.com:8080/cb"}`, nil)); st == http.StatusOK {
+		t.Fatalf("127.evil.com must not match loopback IPv4 callback host, got 200")
 	}
 }

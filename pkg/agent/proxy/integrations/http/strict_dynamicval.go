@@ -1567,6 +1567,9 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 			s.addField(fieldPath, recRem[0])
 			return true
 		}
+		if isPlainWordForListPairing(recRem[0]) || isPlainWordForListPairing(liveRem[0]) {
+			return false
+		}
 		return s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
 	}
 	canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
@@ -1973,6 +1976,9 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 			return false
 		}
 		rh, lh := ru.Hostname(), lu.Hostname()
+		if isPrivateOrLoopbackIPv4(rh) != isPrivateOrLoopbackIPv4(lh) {
+			return false
+		}
 		if !samePortPrivateIPv4(ru.Host, lu.Host) &&
 			rh != lh &&
 			!(isPrivateOrLoopbackIPv4(rh) && isPrivateOrLoopbackIPv4(lh)) {
@@ -2054,7 +2060,23 @@ func samePortPrivateIPv4(hostA, hostB string) bool {
 }
 
 func isPrivateOrLoopbackIPv4(s string) bool {
-	return isPrivateIPv4Literal(s) || strings.HasPrefix(s, "127.")
+	if isPrivateIPv4Literal(s) {
+		return true
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 4 || parts[0] != "127" {
+		return false
+	}
+	for _, p := range parts[1:] {
+		if len(p) == 0 || len(p) > 3 || !isAllDigits(p) {
+			return false
+		}
+		v, err := strconv.Atoi(p)
+		if err != nil || v < 0 || v > 255 {
+			return false
+		}
+	}
+	return true
 }
 
 // hostLabelsDifferOnlyInPlainWords reports whether two different hostnames
@@ -3429,14 +3451,14 @@ func replaceTokenBounded(s, oldStr, newStr string) string {
 	}
 	var sb strings.Builder
 	pos := 0
-	changed := false
+	written := 0
 	for {
 		idx := strings.Index(s[pos:], oldStr)
 		if idx < 0 {
-			if !changed {
+			if written == 0 {
 				return s
 			}
-			sb.WriteString(s[pos:])
+			sb.WriteString(s[written:])
 			return sb.String()
 		}
 		start := pos + idx
@@ -3444,17 +3466,14 @@ func replaceTokenBounded(s, oldStr, newStr string) string {
 		leftOK := start == 0 || !isEchoWordByte(s[start-1])
 		rightOK := end == len(s) || !isEchoWordByte(s[end])
 		if leftOK && rightOK {
-			if !changed {
+			if written == 0 {
 				sb.Grow(len(s))
-				changed = true
 			}
-			sb.WriteString(s[pos:start])
+			sb.WriteString(s[written:start])
 			sb.WriteString(newStr)
+			written = end
 			pos = end
 		} else {
-			if changed {
-				sb.WriteString(s[pos : start+1])
-			}
 			pos = start + 1
 		}
 	}
@@ -3614,7 +3633,7 @@ func isPlainWordForListPairing(s string) bool {
 // (YYYY_MM, YYYY-MM, YYYY.MM, YYYYMM) or year (YYYY). Returns calMatched when
 // the recorded token matches recAt's month/year and the live token matches
 // now's current month/year, calSameDistance when both sides sit at the same
-// non-zero month/year distance from their own clock within ±3 years (e.g. last
+// non-zero month/year distance from their own clock within +/-3 years (e.g. last
 // month's period or two years ahead), calMismatch when both sides carry
 // same-format calendar month/year tokens that do not satisfy either rule, and
 // calNotCalendar otherwise.
