@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,6 +66,16 @@ func (s *mysqlLiveAnsweredState) clear() {
 	s.activeKey = mysqlMaskedTestKey{}
 	s.byLiveKey = nil
 	s.spentMockLiveKey = nil
+	s.mu.Unlock()
+}
+
+func (s *mysqlLiveAnsweredState) clearIf(key mysqlMaskedTestKey) {
+	s.mu.Lock()
+	if s.activeKey == key {
+		s.activeKey = mysqlMaskedTestKey{}
+		s.byLiveKey = nil
+		s.spentMockLiveKey = nil
+	}
 	s.mu.Unlock()
 }
 
@@ -194,7 +205,7 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 					st.clear()
 				})
 				if curKey, curOK := activeMaskedPairTestKey(mockDb); !curOK || curKey != testKey {
-					st.clear()
+					st.clearIf(testKey)
 				}
 			}
 		})
@@ -342,19 +353,44 @@ func wasMySQLMockTakenByOtherLive(mockDb integrations.MockMemDb, req mysql.Reque
 }
 
 // mysqlRecordedCallKey builds the canonical fingerprint of a recorded MySQL
-// mock's request using the same framing as mysqlLiveCallKey.
+// mock's request using the same framing as mysqlLiveCallKey (including recorded
+// database metadata when known).
 func mysqlRecordedCallKey(m *models.Mock) ([32]byte, bool) {
 	var zero [32]byte
 	if m == nil || len(m.Spec.MySQLRequests) == 0 {
 		return zero, false
 	}
-	return mysqlLiveCallKey(m.Spec.MySQLRequests[0], nil)
+	var dbName, userName string
+	if m.Spec.Metadata != nil {
+		if !strings.EqualFold(strings.TrimSpace(m.Spec.Metadata["databaseUnknown"]), "true") {
+			dbName = strings.ToLower(strings.TrimSpace(m.Spec.Metadata["database"]))
+		}
+		if u := strings.TrimSpace(m.Spec.Metadata["username"]); u != "" && !isMaskedLoginUser(u, m.Noise) {
+			userName = strings.ToLower(u)
+		}
+	}
+	return mysqlCommandKey(m.Spec.MySQLRequests[0], nil, dbName, userName)
 }
 
 // mysqlLiveCallKey builds a fixed-size collision-resistant fingerprint of the
-// LIVE MySQL command's semantic content (SQL identity, exact literal/parameter
-// values, read query attributes, schema, or send-long-data bytes).
+// LIVE MySQL command's semantic content, including connection database, login
+// user, command type, SQL identity, exact literal/parameter values, read query
+// attributes, schema, or send-long-data bytes. Two calls that differ in any of
+// these are never treated as repeats of each other.
 func mysqlLiveCallKey(req mysql.Request, decodeCtx *wire.DecodeContext) ([32]byte, bool) {
+	var dbName, userName string
+	if decodeCtx != nil {
+		if !decodeCtx.DatabaseUnknown {
+			dbName = strings.ToLower(strings.TrimSpace(decodeCtx.Database))
+		}
+		if !decodeCtx.UsernameUnknown {
+			userName = strings.ToLower(strings.TrimSpace(decodeCtx.Username))
+		}
+	}
+	return mysqlCommandKey(req, decodeCtx, dbName, userName)
+}
+
+func mysqlCommandKey(req mysql.Request, decodeCtx *wire.DecodeContext, dbName, userName string) ([32]byte, bool) {
 	var zero [32]byte
 	if req.Header == nil {
 		return zero, false
@@ -365,6 +401,8 @@ func mysqlLiveCallKey(req mysql.Request, decodeCtx *wire.DecodeContext) ([32]byt
 	}
 	h := sha256.New()
 	writeLiveStr(h, cmdType)
+	writeLiveStr(h, dbName)
+	writeLiveStr(h, userName)
 	switch cmdType {
 	case "COM_QUERY":
 		qp, ok := req.Message.(*mysql.QueryPacket)
