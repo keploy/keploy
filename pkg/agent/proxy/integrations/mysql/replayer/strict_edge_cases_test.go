@@ -909,22 +909,35 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 			t.Fatalf("5000-item reordered SQL IN list: want SERVED, got ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
 		}
 
-		// >=8 hex table suffix with letters+digits -> SERVED with 1 notice;
-		// pure letters (deadbeef), pure digits (12345678), short hex (a1b2) -> REFUSED.
+		// >=8 hex table suffix with letters+digits (and same-length 8+ all-digit
+		// non-calendar draw, 1-in-22 random hex case) -> SERVED with 1 notice;
+		// pure letters (deadbeef), static calendar (20200101), short digits (1234) -> REFUSED.
 		mHex := mkTestMySQLQueryMock(t, "tbl-hex", "INSERT INTO tmp_a1b2c3d4 (id) VALUES (1)", "ok-hex", recAt, nil, nil)
 		mmHex := makeExactTestMySQLManager(t, "tc-tbl-hex", []*models.Mock{mHex}, []*models.Mock{mHex}, []*models.Mock{mHex}, winStart, winEnd, recAt)
 		core, logs := observer.New(zapcore.InfoLevel)
 		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("INSERT INTO tmp_deadbeef (id) VALUES (1)"), mmHex, &wire.DecodeContext{}); err != nil || ok {
 			t.Fatalf("pure-letter hex table part must be REFUSED, got ok=%v err=%v", ok, err)
 		}
-		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("INSERT INTO tmp_12345678 (id) VALUES (1)"), mmHex, &wire.DecodeContext{}); err != nil || ok {
-			t.Fatalf("pure-digit table part must be REFUSED, got ok=%v err=%v", ok, err)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("INSERT INTO tmp_20200101 (id) VALUES (1)"), mmHex, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("static calendar table part against hex must be REFUSED, got ok=%v err=%v", ok, err)
+		}
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("INSERT INTO tmp_1234 (id) VALUES (1)"), mmHex, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("short pure-digit table part against hex must be REFUSED, got ok=%v err=%v", ok, err)
 		}
 		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("INSERT INTO tmp_e5f60789 (id) VALUES (1)"), mmHex, &wire.DecodeContext{}); err != nil || !ok {
 			t.Fatalf("8+ hex table part with letters+digits: want SERVED with notice, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 		if logs.Len() != 1 {
 			t.Fatalf("8+ hex table part notices = %d, want 1", logs.Len())
+		}
+		mHexDig := mkTestMySQLQueryMock(t, "tbl-hex-dig", "INSERT INTO tmp_a1b2c3d4 (id) VALUES (1)", "ok-hex-dig", recAt, nil, nil)
+		mmHexDig := makeExactTestMySQLManager(t, "tc-tbl-hex-dig", []*models.Mock{mHexDig}, []*models.Mock{mHexDig}, []*models.Mock{mHexDig}, winStart, winEnd, recAt)
+		coreDig, logsDig := observer.New(zapcore.InfoLevel)
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(coreDig), liveTestQueryReq("INSERT INTO tmp_49281736 (id) VALUES (1)"), mmHexDig, &wire.DecodeContext{}); err != nil || !ok {
+			t.Fatalf("same-length 8-hex all-digit draw: want SERVED with notice, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if logsDig.Len() != 1 {
+			t.Fatalf("same-length 8-hex all-digit notices = %d, want 1", logsDig.Len())
 		}
 
 		// 5+ digit plain-number temp tables -> UNCLEAR with 1 notice, <5 digits
