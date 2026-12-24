@@ -5975,6 +5975,69 @@ func (p *Proxy) ResetVariables() {
 	}
 }
 
+// Compile-time proof that *Proxy satisfies the agent's optional
+// ReplaySessionEnder capability.
+var _ agent.ReplaySessionEnder = (*Proxy)(nil)
+
+// EndReplaySession tears down the active replay session after the previous
+// application container has exited so a freshly restarted container in the same
+// pod cannot receive Pass-1 mocks, cached Pass-1 DNS answers, or Pass-1 worker
+// state before the client stages the next replay session.
+//
+// Connections arriving between EndReplaySession and the next Mock/Record call
+// observe getSession() == nil and are handled by serveWithoutSession (closed
+// immediately in MODE_TEST without dialing upstream). The next Mock call
+// allocates a fresh MockManager cleanly.
+func (p *Proxy) EndReplaySession() {
+	// Clear the active session FIRST so no newly arriving connection enters
+	// the Pass-1 session or invokes BeforeServing for Pass 1.
+	p.setSession(nil)
+	// Close and drop the previous MockManager (and every worker instance via
+	// endInstances) so zero Pass-1 mocks, variables, stateful cursors, or DNS
+	// mocks remain reachable.
+	p.setMockManager(nil)
+	if p.dnsCache != nil {
+		p.dnsCache.Purge()
+	}
+	if p.mysqlPorts != nil {
+		p.mysqlPorts.MarkSessionStale()
+	}
+	p.real.Store(nil)
+	p.envRewrites.Store(nil)
+	p.bgMissClassifier.Store(nil)
+	p.totalMissed.Store(0)
+	p.SeedRecordedDestinations(nil)
+	p.SeedRecordedHTTP1Destinations(nil)
+	if p.learnTracker != nil {
+		p.TakeClientCases("", nil)
+	}
+	if p.serveClock != nil {
+		p.serveClock.NewSet()
+	}
+	p.ClearAllWorkerScopes()
+	p.missCutPending.Store(false)
+	p.hasTestCaptureReader.Store(false)
+	if p.errDrainActive.Load() && p.errChannel != nil {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_, _ = p.flushOnEvents(flushCtx, &flushMarker{done: make(chan struct{})})
+		cancel()
+	}
+	p.captureMu.Lock()
+	p.nonExactClosedTest = ""
+	p.nonExactWindowClosing.Store(false)
+	if acc := p.activeTestErrors.Swap(nil); acc != nil {
+		_ = acc.drain()
+	}
+	_ = p.pendingMockErrors.drain()
+	p.pendingLost = false
+	p.missLoss.Store(nil)
+	p.setStaged.Store(0)
+	p.startsMu.Lock()
+	p.starts = nil
+	p.startsMu.Unlock()
+	p.captureMu.Unlock()
+}
+
 // StartVariables begins a test's variables with the values its test case's
 // request gave bound (variables.Table.Start). false when the proxy keeps no
 // mock manager to hold them. Satisfies the agent's optional VariableBinder
