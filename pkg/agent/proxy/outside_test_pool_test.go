@@ -1008,6 +1008,7 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 	}
 
 	const sequences = 1000
+	repeatHits := 0
 	for seq := 0; seq < sequences; seq++ {
 		relF, relU, relBy := makeFixtures()
 		exF, exU, exBy := makeFixtures()
@@ -1044,9 +1045,31 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 		// Phase 1: App start — random sequence of consumes across all 5 doors
 		// on per-test, startup, message-delivery, and LifetimeSession mocks.
 		bootCandidates := []string{"boot-pt", "boot-sess", "boot-deliv-diff", "t1-rec", "gap-once", "t2-rec", "t3-sess"}
-		bootSteps := 2 + rng.Intn(5)
+		bootSteps := 8 + rng.Intn(6)
 		deletedSession := map[string]bool{}
 		deletedFiltered := map[string]bool{}
+		usedByKeep := map[string]bool{}
+		// Tier + timestamp order of boot candidates returned by outsideTestPoolIn:
+		// startup/filtered in timestamp order, then unfiltered in timestamp order.
+		// Once every remaining candidate has been used via a keeping door, outsidePoolOrder
+		// repeats the latest-timestamp remaining candidate first.
+		poolOrder := []string{"boot-pt", "boot-deliv-diff", "t1-rec", "gap-once", "t2-rec", "boot-sess", "t3-sess"}
+		latestOrder := []string{"t3-sess", "t2-rec", "gap-once", "t1-rec", "boot-deliv-diff", "boot-sess", "boot-pt"}
+		nextExpected := func() (string, bool) {
+			for _, name := range poolOrder {
+				if deletedSession[name] || deletedFiltered[name] || usedByKeep[name] {
+					continue
+				}
+				return name, false
+			}
+			for _, name := range latestOrder {
+				if deletedSession[name] || deletedFiltered[name] {
+					continue
+				}
+				return name, true
+			}
+			return "", false
+		}
 		for step := 0; step < bootSteps; step++ {
 			exPool, exAhead, ok := integrations.OutsideTestPool(ex, models.GRPC_EXPORT)
 			if !ok || len(exAhead) != 0 {
@@ -1060,6 +1083,19 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 				rel.Close()
 				ex.Close()
 				t.Fatalf("seq=%d boot step=%d: exact OutsideTestPool=%v != released=%v", seq, step, gotEx, gotRel)
+			}
+			wantNext, repeated := nextExpected()
+			if repeated {
+				repeatHits++
+			}
+			gotNext := ""
+			if len(exPool) > 0 {
+				gotNext = exPool[0].Name
+			}
+			if gotNext != wantNext {
+				rel.Close()
+				ex.Close()
+				t.Fatalf("seq=%d boot step=%d: next answer exPool[0]=%q != expected %q (repeated=%v pool=%v)", seq, step, gotNext, wantNext, repeated, mockNamesOf(exPool))
 			}
 
 			pick := bootCandidates[rng.Intn(len(bootCandidates))]
@@ -1082,6 +1118,9 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 						relOK = exOK
 					} else {
 						relOK = rel.MarkMockAsUsed(*relBy[pick])
+						if exOK {
+							usedByKeep[pick] = true
+						}
 					}
 				case 1:
 					doorName = "UpdateUnFilteredMock"
@@ -1094,6 +1133,7 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 					}
 					if exOK {
 						exBy[pick] = exUpd
+						usedByKeep[pick] = true
 					}
 				default:
 					doorName = "DeleteUnFilteredMock"
@@ -1142,23 +1182,36 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 							relOK = exOK
 						} else {
 							relOK = rel.MarkMockAsUsed(*relBy[pick])
+							if exOK {
+								usedByKeep[pick] = true
+							}
 						}
 					default:
-						// UpdateUnFilteredMock operates on mocks present in unfiltered
-						// (tested on session mocks in the isSession branch above, and on
-						// per-test mocks when promoted or via MarkMockAsUsed here).
-						doorName = "MarkMockAsUsed"
-						exOK = ex.MarkMockAsUsed(*exBy[pick])
-						if deletedFiltered[pick] {
-							if exOK {
-								rel.Close()
-								ex.Close()
-								t.Fatalf("seq=%d boot step=%d pick=%s: exact MarkMockAsUsed accepted already-deleted per-test mock", seq, step, pick)
-							}
-							relOK = exOK
-						} else {
-							relOK = rel.MarkMockAsUsed(*relBy[pick])
+						// Call UpdateUnFilteredMock directly on the per-test recording.
+						// Intentional difference from released: released returns false
+						// for a mock absent from unfiltered, whereas exact accepts
+						// unspent staged mocks outside a test and refuses already-deleted ones.
+						doorName = "UpdateUnFilteredMock"
+						relUpd := relBy[pick].ShallowCopy()
+						exUpd := exBy[pick].ShallowCopy()
+						relOK = rel.UpdateUnFilteredMock(relBy[pick], relUpd)
+						exOK = ex.UpdateUnFilteredMock(exBy[pick], exUpd)
+						if relOK {
+							rel.Close()
+							ex.Close()
+							t.Fatalf("seq=%d boot step=%d pick=%s: released UpdateUnFilteredMock unexpectedly accepted per-test mock", seq, step, pick)
 						}
+						wantExOK := !deletedFiltered[pick]
+						if exOK != wantExOK {
+							rel.Close()
+							ex.Close()
+							t.Fatalf("seq=%d boot step=%d pick=%s: exact UpdateUnFilteredMock=%v; want %v", seq, step, pick, exOK, wantExOK)
+						}
+						if exOK {
+							exBy[pick] = exUpd
+							usedByKeep[pick] = true
+						}
+						relOK = exOK
 					}
 				}
 				if deleted {
@@ -1290,6 +1343,9 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 		rel.Close()
 		ex.Close()
 	}
+	if repeatHits == 0 {
+		t.Fatal("differential test never reached repeat-last-answer branch (latestOrder); increase bootSteps")
+	}
 }
 
 // TestOutsideTestPool_ConsumedPerTestMockNotReoffered_NextvalSequence verifies
@@ -1317,22 +1373,29 @@ func TestOutsideTestPool_ConsumedPerTestMockNotReoffered_NextvalSequence(t *test
 				mm.SetScopedSuite(true)
 				mm.SetMocksWithWindow([]*models.Mock{nextval1, nextval51, t1Rec}, nil, models.BaseTime, time.Now())
 
+				// unscopedOutsidePool orders unused recordings first and used
+				// recordings last (latest first), so picking the first matching
+				// recording yields [nextval-1, nextval-51, nextval-51, nextval-51]
+				// without any cursor or parser index.
 				want := []string{"nextval-1", "nextval-51", "nextval-51", "nextval-51"}
-				const seqKey = "SELECT nextval"
 				for call := 0; call < len(want); call++ {
 					pool, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
-					if !ok || len(pool) < 2 || pool[0].Name != "nextval-1" || pool[1].Name != "nextval-51" {
-						t.Fatalf("call %d pool=%v ok=%v; want fixed [nextval-1, nextval-51]", call, mockNamesOf(pool), ok)
+					if !ok || len(pool) < 2 {
+						t.Fatalf("call %d pool=%v ok=%v; want >=2 mocks", call, mockNamesOf(pool), ok)
 					}
-					group := pool[:2]
-					idx := mm.MockCursorIndex(seqKey, len(group))
-					if group[idx].Name != want[call] {
-						t.Fatalf("call %d cursor pick = %s; want %s", call, group[idx].Name, want[call])
+					var picked *models.Mock
+					for _, mk := range pool {
+						if mk.Name == "nextval-1" || mk.Name == "nextval-51" {
+							picked = mk
+							break
+						}
 					}
-					if !mm.MarkMockAsUsed(*group[idx]) {
-						t.Fatalf("call %d MarkMockAsUsed(%s) failed", call, group[idx].Name)
+					if picked == nil || picked.Name != want[call] {
+						t.Fatalf("call %d first matching nextval = %v (pool=%v); want %s", call, picked, mockNamesOf(pool), want[call])
 					}
-					mm.AdvanceMockCursor(seqKey, idx, len(group))
+					if !mm.MarkMockAsUsed(*picked) {
+						t.Fatalf("call %d MarkMockAsUsed(%s) failed", call, picked.Name)
+					}
 				}
 				return
 			}
@@ -1485,17 +1548,23 @@ func TestOutsidePoolRevision_StableAcross1000BootConsumesAndBumpsOnAddOrRestore(
 	}
 
 	// Per-kind isolation: bumping PostgresV3 revision (as UnfilteredWindow or
-	// kind-scoped startup restore does) MUST NOT advance HTTP's revision.
+	// kind-scoped startup restore does) MUST NOT advance HTTP's revision, while
+	// OutsidePoolRevision("") (global + all kinds) MUST advance.
 	httpRevBefore, _ := integrations.OutsidePoolRevision(mm, models.HTTP)
 	pgRevBefore, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
+	allRevBefore, _ := integrations.OutsidePoolRevision(mm, "")
 	mm.bumpOutsidePoolRevisionKind(models.PostgresV3)
 	httpRevAfter, _ := integrations.OutsidePoolRevision(mm, models.HTTP)
 	pgRevAfter, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
+	allRevAfter, _ := integrations.OutsidePoolRevision(mm, "")
 	if pgRevAfter <= pgRevBefore {
 		t.Fatalf("PostgresV3 OutsidePoolRevision did not bump: %d -> %d", pgRevBefore, pgRevAfter)
 	}
 	if httpRevAfter != httpRevBefore {
 		t.Fatalf("HTTP OutsidePoolRevision bumped on PostgresV3 kind event: %d -> %d; want unchanged", httpRevBefore, httpRevAfter)
+	}
+	if allRevAfter <= allRevBefore {
+		t.Fatalf("all-kind OutsidePoolRevision(\"\") did not bump on PostgresV3 kind event: %d -> %d", allRevBefore, allRevAfter)
 	}
 
 	afterPool, _, afterOK := integrations.OutsideTestPool(mm, models.PostgresV3)
@@ -1645,29 +1714,27 @@ func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testin
 				mm.SetMocksWithWindow(nil, []*models.Mock{r1, r2, r3}, models.BaseTime, time.Now())
 
 				rev0, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
-				want := []string{"boot-seq-1", "boot-seq-2", "boot-seq-3", "boot-seq-3"}
+				want := []string{"boot-seq-1", "boot-seq-2", "boot-seq-3", "boot-seq-3", "boot-seq-3"}
 				for step := 0; step < len(want); step++ {
 					pool, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
 					if !ok || len(pool) != 3 {
 						t.Fatalf("step %d pool=%v ok=%v; want 3 mocks", step, mockNamesOf(pool), ok)
 					}
-					idx := mm.MockCursorIndex("seq-key", len(pool))
-					if pool[idx].Name != want[step] {
-						t.Fatalf("step %d picked %s; want %s", step, pool[idx].Name, want[step])
+					if pool[0].Name != want[step] {
+						t.Fatalf("step %d pool[0]=%s (full=%v); want %s", step, pool[0].Name, mockNamesOf(pool), want[step])
 					}
 					if door == "MarkMockAsUsed" {
-						if !mm.MarkMockAsUsed(*pool[idx]) {
+						if !mm.MarkMockAsUsed(*pool[0]) {
 							t.Fatalf("step %d MarkMockAsUsed refused", step)
 						}
 					} else {
-						upd := pool[idx].ShallowCopy()
-						if !mm.UpdateUnFilteredMock(pool[idx], upd) {
+						upd := pool[0].ShallowCopy()
+						if !mm.UpdateUnFilteredMock(pool[0], upd) {
 							t.Fatalf("step %d UpdateUnFilteredMock refused", step)
 						}
 					}
-					mm.AdvanceMockCursor("seq-key", idx, len(pool))
-					if mm.MockSpent(pool[idx].Name) || mm.Spent(pool[idx]) {
-						t.Fatalf("step %d keeping door %s marked %s spent", step, door, pool[idx].Name)
+					if mm.MockSpent(pool[0].Name) || mm.Spent(pool[0]) {
+						t.Fatalf("step %d keeping door %s marked %s spent", step, door, pool[0].Name)
 					}
 					if revNow, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3); revNow != rev0 {
 						t.Fatalf("step %d keeping door %s bumped OutsidePoolRevision", step, door)
@@ -1677,8 +1744,9 @@ func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testin
 		}
 	})
 
-	t.Run("scopedMockDb_scope_boundaries_bump_OutsidePoolRevision", func(t *testing.T) {
+	t.Run("scopedMockDb_per_process_and_per_worker_return_ElsewhereGeneration", func(t *testing.T) {
 		r1 := outsidePoolMock("boot-live-1", models.PostgresV3, 100*time.Millisecond, models.LifetimePerTest)
+		r2 := outsidePoolMock("boot-live-2", models.PostgresV3, 150*time.Millisecond, models.LifetimePerTest)
 		t1 := outsidePoolMock("t1-owned", models.PostgresV3, 200*time.Millisecond, models.LifetimePerTest)
 
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -1686,15 +1754,26 @@ func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testin
 		mm.ResetForReplaySession()
 		mm.SetExactMatching(true)
 		mm.SetScopedSuite(true)
-		mm.SetMocksWithWindow([]*models.Mock{r1, t1}, nil, models.BaseTime, time.Now())
+		mm.SetMocksWithWindow([]*models.Mock{r1, r2, t1}, nil, models.BaseTime, time.Now())
 
-		// Allow-list scopedMockDb backed by Proxy.
+		// Allow-list scopedMockDb backed by Proxy (parallel test workers):
+		// must return distinct per-view non-kept values (>= ElsewhereGeneration)
+		// that stay identical across repeated reads of one view, while two
+		// parallel worker views receive distinct non-kept values.
 		p := &Proxy{}
 		p.SetMappedUniverse([]string{"t1-owned"})
 		scopedSrc := &scopedMockDb{MockMemDb: mm, src: p, chain: []uint32{4242}, born: p.scopeSeq}
+		scopedSrc2 := &scopedMockDb{MockMemDb: mm, src: p, chain: []uint32{4243}, born: p.scopeSeq}
 		revSrc0, ok := integrations.OutsidePoolRevision(scopedSrc, models.PostgresV3)
-		if !ok || revSrc0 == 0 {
-			t.Fatalf("scopedSrc initial rev=(%d, %v)", revSrc0, ok)
+		if !ok || revSrc0 < integrations.ElsewhereGeneration || integrations.KeptGeneration(revSrc0) {
+			t.Fatalf("scopedSrc rev=(%d, %v); want non-kept >= ElsewhereGeneration", revSrc0, ok)
+		}
+		if revSrcAgain, _ := integrations.OutsidePoolRevision(scopedSrc, models.PostgresV3); revSrcAgain != revSrc0 {
+			t.Fatalf("two reads of one scopedSrc view differed: %d vs %d", revSrc0, revSrcAgain)
+		}
+		revSrcOther, _ := integrations.OutsidePoolRevision(scopedSrc2, models.PostgresV3)
+		if integrations.KeptGeneration(revSrcOther) || revSrcOther == revSrc0 {
+			t.Fatalf("distinct worker views collided or kept: w1=%d w2=%d", revSrc0, revSrcOther)
 		}
 		// Keeping door never refuses outside test; delete door spends once.
 		if !scopedSrc.MarkMockAsUsed(*r1) || !scopedSrc.MarkMockAsUsed(*r1) {
@@ -1709,40 +1788,632 @@ func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testin
 		if !scopedSrc.MockSpent(r1.Name) {
 			t.Fatal("scopedSrc MockSpent must report true after delete outside test")
 		}
-		if revAfterConsume, _ := integrations.OutsidePoolRevision(scopedSrc, models.PostgresV3); revAfterConsume != revSrc0 {
-			t.Fatalf("scopedSrc rev changed on consume: %d -> %d", revSrc0, revAfterConsume)
-		}
 		p.SetWorkerScope(4242, []string{"t1-owned"})
-		revSrcInTest, _ := integrations.OutsidePoolRevision(scopedSrc, models.PostgresV3)
-		if revSrcInTest <= revSrc0 {
-			t.Fatalf("scopedSrc rev did not advance on worker scope begin: %d -> %d", revSrc0, revSrcInTest)
+		if revIn, _ := integrations.OutsidePoolRevision(scopedSrc, models.PostgresV3); revIn != revSrc0 || integrations.KeptGeneration(revIn) {
+			t.Fatalf("scopedSrc in-test rev=%d; want same non-kept %d", revIn, revSrc0)
 		}
 		p.ClearWorkerScope(4242)
-		revSrcAfterEnd, _ := integrations.OutsidePoolRevision(scopedSrc, models.PostgresV3)
-		if revSrcAfterEnd <= revSrcInTest {
-			t.Fatalf("scopedSrc rev did not advance on worker scope end: %d -> %d", revSrcInTest, revSrcAfterEnd)
+
+		// Live starts.Default scopedMockDb (per-process mock replay):
+		// bind two real process PIDs (svc1#1, svc2#1) through starts.Default
+		// and p.scopedFor on the same real MockManager, exercising BOTH call
+		// orders (svc1->svc2 and svc2->svc1). Each view must return a fixed
+		// per-view non-kept value (two reads of one view match; svc1 != svc2)
+		// and OutsideTestPool must return only each process's own boot mock.
+		tBoot := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		fp := &startsFakeProc{
+			parent:  map[uint32]uint32{100: 1, 101: 100, 102: 100},
+			birth:   map[uint32]time.Time{100: tBoot, 101: tBoot.Add(10 * time.Millisecond), 102: tBoot.Add(20 * time.Millisecond)},
+			program: map[uint32]string{100: "app.test", 101: "svc1", 102: "svc2"},
+		}
+		prevStarts := starts.Default
+		starts.Default = starts.New(fp, 0)
+		t.Cleanup(func() { starts.Default = prevStarts })
+		starts.Default.SetTable("/suite", map[string]models.SetTable{
+			"set-1": {
+				Boots: map[string][]string{
+					"svc1#1": {"boot-live-1"},
+					"svc2#1": {"boot-live-2"},
+				},
+				Tests: map[string][]models.Owned{"test-1": {{Name: "t1-owned"}}},
+			},
+		})
+		starts.Default.Begin(100, "set-1", "/suite/set-1", true, tBoot.Add(5*time.Millisecond))
+
+		// Use a fresh MockManager for the two-process live test so r1 is unspent.
+		mmLive := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmLive.Close)
+		mmLive.ResetForReplaySession()
+		mmLive.SetExactMatching(true)
+		mmLive.SetScopedSuite(true)
+		mmLive.SetMocksWithWindow([]*models.Mock{r1.ShallowCopy(), r2.ShallowCopy(), t1.ShallowCopy()}, nil, models.BaseTime, time.Now())
+
+		pLive := &Proxy{}
+		scopedSvc1 := pLive.scopedFor(101, mmLive)
+		scopedSvc2 := pLive.scopedFor(102, mmLive)
+		revSvc1A, ok1 := integrations.OutsidePoolRevision(scopedSvc1, models.PostgresV3)
+		revSvc1B, _ := integrations.OutsidePoolRevision(scopedSvc1, models.PostgresV3)
+		revSvc2A, ok2 := integrations.OutsidePoolRevision(scopedSvc2, models.PostgresV3)
+		revSvc2B, _ := integrations.OutsidePoolRevision(scopedSvc2, models.PostgresV3)
+		if !ok1 || !ok2 || integrations.KeptGeneration(revSvc1A) || integrations.KeptGeneration(revSvc2A) {
+			t.Fatalf("live scopedFor rev must be non-kept: svc1=(%d,%v) svc2=(%d,%v)", revSvc1A, ok1, revSvc2A, ok2)
+		}
+		if revSvc1A != revSvc1B || revSvc2A != revSvc2B {
+			t.Fatalf("two reads of one live view differed: svc1 %d vs %d, svc2 %d vs %d", revSvc1A, revSvc1B, revSvc2A, revSvc2B)
+		}
+		if revSvc1A == revSvc2A {
+			t.Fatalf("svc1 and svc2 returned identical non-kept rev %d; want distinct per view", revSvc1A)
+		}
+		for _, order := range [][]struct {
+			name string
+			db   integrations.MockMemDb
+			want string
+		}{
+			{{"svc1", scopedSvc1, "boot-live-1"}, {"svc2", scopedSvc2, "boot-live-2"}},
+			{{"svc2", scopedSvc2, "boot-live-2"}, {"svc1", scopedSvc1, "boot-live-1"}},
+		} {
+			for _, step := range order {
+				pool, _, okPool := integrations.OutsideTestPool(step.db, models.PostgresV3)
+				if !okPool || len(pool) != 1 || pool[0].Name != step.want {
+					t.Fatalf("%s OutsideTestPool = (ok=%v names=%v); want [%s]", step.name, okPool, mockNamesOf(pool), step.want)
+				}
+			}
 		}
 
-		// Live starts.Default scopedMockDb.
+		// When ExactServing is active (passThrough == true, normal keploy test),
+		// scopedMockDb passes through to mm's KeptGeneration revision directly.
+		mm.ServeExactPool(models.PoolKeyNone, []string{"boot-live-1", "boot-live-2"})
+		mmLive.ServeExactPool(models.PoolKeyNone, []string{"boot-live-1", "boot-live-2"})
+		wantExactRev, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
+		if !integrations.KeptGeneration(wantExactRev) {
+			t.Fatalf("mm exact rev=%d; want KeptGeneration", wantExactRev)
+		}
+		if got, _ := integrations.OutsidePoolRevision(scopedSrc, models.PostgresV3); got != wantExactRev {
+			t.Fatalf("passThrough scopedSrc rev=%d; want %d", got, wantExactRev)
+		}
+		wantLiveExactRev, _ := integrations.OutsidePoolRevision(mmLive, models.PostgresV3)
+		if got, _ := integrations.OutsidePoolRevision(scopedSvc1, models.PostgresV3); got != wantLiveExactRev {
+			t.Fatalf("passThrough scopedSvc1 rev=%d; want %d", got, wantLiveExactRev)
+		}
+	})
+
+	t.Run("scopedFor_ExactServing_1000_startup_calls_one_build", func(t *testing.T) {
+		const N = 1000
+		mocks := make([]*models.Mock, N)
+		names := make([]string, N)
+		for i := 0; i < N; i++ {
+			name := fmt.Sprintf("scoped-exact-boot-%04d", i)
+			names[i] = name
+			mocks[i] = outsidePoolMock(name, models.HTTP, time.Duration(i+1)*time.Microsecond, models.LifetimeSession)
+		}
+
 		starts.Default.Reset()
 		t.Cleanup(starts.Default.Reset)
 		starts.Default.SetTable("/suite", map[string]models.SetTable{
-			"set-1": {Tests: map[string][]models.Owned{"test-1": {{Name: "t1-owned"}}}},
+			"set-1": {Boots: map[string][]string{"svc1#1": names}},
 		})
-		scopedLive := &scopedMockDb{MockMemDb: mm, pid: 7777, live: true}
-		revLive0, ok := integrations.OutsidePoolRevision(scopedLive, models.PostgresV3)
-		if !ok || revLive0 == 0 {
-			t.Fatalf("scopedLive initial rev=(%d, %v)", revLive0, ok)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedStartupCutoff(exactT0.Add(time.Second))
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, time.Now())
+
+		// Exercise BOTH a pre-exact scopedFor view (which enters passThrough
+		// once ServeExactPool activates ExactServing) and a post-exact
+		// scopedFor view (opened after ExactServing is active).
+		p := &Proxy{}
+		preView := p.scopedFor(7777, mm)
+		if revPre, _ := integrations.OutsidePoolRevision(preView, models.HTTP); integrations.KeptGeneration(revPre) {
+			t.Fatalf("pre-exact live scopedFor rev=%d; want non-kept ElsewhereGeneration", revPre)
 		}
-		starts.Default.Begin(7777, "test-1", "/suite/set-1", false, time.Now())
-		revLiveIn, _ := integrations.OutsidePoolRevision(scopedLive, models.PostgresV3)
-		if revLiveIn <= revLive0 {
-			t.Fatalf("scopedLive rev did not advance on starts.Default.Begin: %d -> %d", revLive0, revLiveIn)
+
+		mm.ServeExactPool(models.PoolKeyNone, names)
+		postView := p.scopedFor(7777, mm)
+
+		for _, tc := range []struct {
+			name string
+			view integrations.MockMemDb
+		}{
+			{"pre_exact_scopedFor_passThrough", preView},
+			{"post_exact_scopedFor_direct", postView},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pool, _, ok := integrations.OutsideTestPool(tc.view, models.HTTP)
+				if !ok || len(pool) != N {
+					t.Fatalf("OutsideTestPool len=%d ok=%v; want %d, true", len(pool), ok, N)
+				}
+				rev0, ok := integrations.OutsidePoolRevision(tc.view, models.HTTP)
+				if !ok || rev0 == 0 || !integrations.KeptGeneration(rev0) {
+					t.Fatalf("OutsidePoolRevision = (%d, %v); want KeptGeneration", rev0, ok)
+				}
+				builds := 1
+				lastRev := rev0
+				for i := 0; i < N; i++ {
+					if !tc.view.MarkMockAsUsed(*pool[i]) {
+						t.Fatalf("call %d MarkMockAsUsed failed", i)
+					}
+					if r, _ := integrations.OutsidePoolRevision(tc.view, models.HTTP); r != lastRev {
+						builds++
+						lastRev = r
+					}
+				}
+				if builds != 1 {
+					t.Fatalf("%s rebuilt index %d times over %d startup calls (rev %d->%d); want 1", tc.name, builds, N, rev0, lastRev)
+				}
+			})
 		}
-		starts.Default.End(7777, "test-1", false, time.Now())
-		revLiveEnd, _ := integrations.OutsidePoolRevision(scopedLive, models.PostgresV3)
-		if revLiveEnd <= revLiveIn {
-			t.Fatalf("scopedLive rev did not advance on starts.Default.End: %d -> %d", revLiveIn, revLiveEnd)
+	})
+}
+
+// TestOutsideTestPool_StaleUpdateUnFilteredMockAcrossSetsRefused verifies that
+// a recording read during set 1 and passed to UpdateUnFilteredMock after set 2
+// is staged with the same mock name is refused (false) and does not mark set
+// 2's recording as used.
+func TestOutsideTestPool_StaleUpdateUnFilteredMockAcrossSetsRefused(t *testing.T) {
+	set1Mock := outsidePoolMock("shared-boot-1", models.HTTP, 100*time.Millisecond, models.LifetimeSession)
+	set2Mock := outsidePoolMock("shared-boot-1", models.HTTP, 500*time.Millisecond, models.LifetimeSession)
+	set2Other := outsidePoolMock("shared-boot-2", models.HTTP, 600*time.Millisecond, models.LifetimeSession)
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(exactT0.Add(time.Second))
+
+	// Stage set 1 and read shared-boot-1 outside a test.
+	mm.SetMocksWithWindow(nil, []*models.Mock{set1Mock}, models.BaseTime, time.Now())
+	mm.ServeExactPool(models.PoolKeyNone, []string{"shared-boot-1"})
+	pool1, _, ok := integrations.OutsideTestPool(mm, models.HTTP)
+	if !ok || len(pool1) != 1 {
+		t.Fatalf("set 1 pool = %v (ok=%v); want [shared-boot-1]", mockNamesOf(pool1), ok)
+	}
+	staleFromSet1 := pool1[0]
+
+	// Stage set 2 with the same name ("shared-boot-1") and install its pool view.
+	mm.SetMocksWithWindow(nil, []*models.Mock{set2Mock, set2Other}, models.BaseTime, time.Now())
+	mm.ServeExactPool(models.PoolKeyNone, []string{"shared-boot-1", "shared-boot-2"})
+
+	// UpdateUnFilteredMock with set 1's copy (even with StagedSet zeroed, Kind mismatch,
+	// or LifetimePerTest fallback) MUST be refused without flagging or mutating set 2.
+	if mm.UpdateUnFilteredMock(staleFromSet1, staleFromSet1.ShallowCopy()) {
+		t.Fatal("UpdateUnFilteredMock accepted stale mock from set 1 after set 2 staged the same name")
+	}
+	staleNoGen := staleFromSet1.ShallowCopy()
+	staleNoGen.TestModeInfo.StagedSet = 0
+	if mm.UpdateUnFilteredMock(staleNoGen, staleNoGen.ShallowCopy()) {
+		t.Fatal("UpdateUnFilteredMock accepted timestamp-stale mock from set 1 (StagedSet=0)")
+	}
+	stalePerTest := staleNoGen.ShallowCopy()
+	stalePerTest.TestModeInfo.Lifetime = models.LifetimePerTest
+	if mm.UpdateUnFilteredMock(stalePerTest, stalePerTest.ShallowCopy()) {
+		t.Fatal("UpdateUnFilteredMock accepted stale LifetimePerTest mock from set 1 (StagedSet=0)")
+	}
+	staleKind := set2Mock.ShallowCopy()
+	staleKind.TestModeInfo.StagedSet = 0
+	staleKind.Kind = models.GRPC_EXPORT
+	if mm.UpdateUnFilteredMock(staleKind, staleKind.ShallowCopy()) {
+		t.Fatal("UpdateUnFilteredMock accepted Kind-mismatched mock (equal timestamps)")
+	}
+	if consumed := mm.GetConsumedMocks(); len(consumed) != 0 {
+		t.Fatalf("refused stale updates flagged consumed mocks: %+v", consumed)
+	}
+	if hits := mm.SessionMockHitCounts()["shared-boot-1"]; hits != 0 {
+		t.Fatalf("refused stale updates counted %d session hits; want 0", hits)
+	}
+	// Set 2's shared-boot-1 must remain unused and first in recorded order.
+	pool2, _, ok := integrations.OutsideTestPool(mm, models.HTTP)
+	if !ok || len(pool2) != 2 || pool2[0].Name != "shared-boot-1" {
+		t.Fatalf("set 2 pool = %v (ok=%v); want [shared-boot-1 shared-boot-2]", mockNamesOf(pool2), ok)
+	}
+}
+
+// TestOutsideTestPool_KeepingUsesNeverMoveStagingGenerationOver1000Calls
+// verifies that 1,000 start-up keeping-door uses (MarkMockAsUsed and no-op
+// UpdateUnFilteredMock) never advance StagingGeneration,
+// StagingGenerationByKind, or OutsidePoolRevision, so a parser indexing the
+// outside pool builds its index exactly once. It also verifies that 1,000
+// SortOrder-bumping UpdateUnFilteredMock calls keep OutsidePoolRevision flat.
+func TestOutsideTestPool_KeepingUsesNeverMoveStagingGenerationOver1000Calls(t *testing.T) {
+	const N = 1000
+	mocks := make([]*models.Mock, N)
+	names := make([]string, N)
+	for i := 0; i < N; i++ {
+		name := fmt.Sprintf("boot-keep-%04d", i)
+		names[i] = name
+		mocks[i] = outsidePoolMock(name, models.HTTP, time.Duration(i+1)*time.Microsecond, models.LifetimeSession)
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SeedStartupCutoff(exactT0.Add(time.Second))
+	mm.SetMocksWithWindow(nil, mocks, models.BaseTime, time.Now())
+	mm.ServeExactPool(models.PoolKeyNone, names)
+
+	pool, _, ok := integrations.OutsideTestPool(mm, models.HTTP)
+	if !ok || len(pool) != N {
+		t.Fatalf("initial pool len=%d ok=%v; want %d, true", len(pool), ok, N)
+	}
+	stageGen0 := mm.StagingGeneration()
+	kindGen0 := mm.StagingGenerationByKind(models.HTTP)
+	outRev0, _ := integrations.OutsidePoolRevision(mm, models.HTTP)
+	rev0 := mm.Revision()
+	kindRev0 := mm.RevisionByKind(models.HTTP)
+	sessRev0 := mm.SessionRevisionByKind(models.HTTP)
+
+	indexBuilds := 1
+	lastStageGen, lastKindGen, lastOutRev := stageGen0, kindGen0, outRev0
+	for i := 0; i < N; i++ {
+		if i%2 == 0 {
+			if !mm.MarkMockAsUsed(*pool[i]) {
+				t.Fatalf("call %d MarkMockAsUsed failed", i)
+			}
+		} else {
+			upd := pool[i].ShallowCopy()
+			if !mm.UpdateUnFilteredMock(pool[i], upd) {
+				t.Fatalf("call %d UpdateUnFilteredMock failed", i)
+			}
+		}
+		sg := mm.StagingGeneration()
+		kg := mm.StagingGenerationByKind(models.HTTP)
+		or, _ := integrations.OutsidePoolRevision(mm, models.HTTP)
+		if sg != lastStageGen || kg != lastKindGen || or != lastOutRev {
+			indexBuilds++
+			lastStageGen, lastKindGen, lastOutRev = sg, kg, or
+		}
+	}
+	if indexBuilds != 1 {
+		t.Fatalf("parser index rebuilt %d times across %d keeping-door startup calls (stageGen %d->%d, kindGen %d->%d, outRev %d->%d); want 1",
+			indexBuilds, N, stageGen0, mm.StagingGeneration(), kindGen0, mm.StagingGenerationByKind(models.HTTP), outRev0, lastOutRev)
+	}
+	if mm.Revision() <= rev0 || mm.RevisionByKind(models.HTTP) <= kindRev0 || mm.SessionRevisionByKind(models.HTTP) <= sessRev0 {
+		t.Fatalf("revisions must still advance across keeping uses: rev %d->%d kindRev %d->%d sessRev %d->%d",
+			rev0, mm.Revision(), kindRev0, mm.RevisionByKind(models.HTTP), sessRev0, mm.SessionRevisionByKind(models.HTTP))
+	}
+
+	// SortOrder-bumping UpdateUnFilteredMock mutates GetSessionMocks order
+	// (so StagingGeneration moves in lockstep) while OutsidePoolRevision stays
+	// completely flat across 1,000 calls.
+	outRevSortBuilds := 1
+	lastOutRev = outRev0
+	for i := 0; i < N; i++ {
+		upd := pool[i].ShallowCopy()
+		upd.TestModeInfo.SortOrder += int64(i + 1)
+		if !mm.UpdateUnFilteredMock(pool[i], upd) {
+			t.Fatalf("sort-bump call %d UpdateUnFilteredMock failed", i)
+		}
+		pool[i] = upd
+		if or, _ := integrations.OutsidePoolRevision(mm, models.HTTP); or != lastOutRev {
+			outRevSortBuilds++
+			lastOutRev = or
+		}
+	}
+	if outRevSortBuilds != 1 {
+		t.Fatalf("OutsidePoolRevision rebuilt %d times across %d SortOrder-bumping UpdateUnFilteredMock calls; want 1", outRevSortBuilds, N)
+	}
+}
+
+// TestOutsideTestPool_GetSessionMocksUpdateUnFilteredMockAdvances12333 proves
+// that parsers reading GetSessionMocks() and calling UpdateUnFilteredMock with
+// bumped SortOrder (Generic, MySQL, HTTP ConsumeReuse) outside a test advance
+// through 3 recordings in recorded order and repeat the last answer
+// (m1, m2, m3, m3, m3 — never stuck on m1, m1, m1 and never wrapping to m1)
+// at app start (models.BaseTime, both LifetimeSession and LifetimePerTest) as
+// well as between tests, while keeping OutsidePoolRevision completely flat.
+func TestOutsideTestPool_GetSessionMocksUpdateUnFilteredMockAdvances12333(t *testing.T) {
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	mk := func(name string, off time.Duration, sortOrd int64, lt models.Lifetime) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GENERIC,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(off),
+				ResTimestampMock: t0.Add(off + time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:   lt,
+				IsFiltered: lt == models.LifetimePerTest,
+				SortOrder:  sortOrd,
+			},
+		}
+	}
+
+	for _, provenEnv := range []string{"", "1"} {
+		t.Run("KEPLOY_PROVEN="+provenEnv, func(t *testing.T) {
+			t.Setenv("KEPLOY_PROVEN", provenEnv)
+			cases := []struct {
+				name      string
+				lifetime  models.Lifetime
+				windowBeg time.Time
+				windowEnd time.Time
+			}{
+				{"app_start_BaseTime_LifetimeSession", models.LifetimeSession, models.BaseTime, t0.Add(time.Hour)},
+				{"app_start_BaseTime_LifetimePerTest", models.LifetimePerTest, models.BaseTime, t0.Add(time.Hour)},
+				{"between_tests_LifetimeSession", models.LifetimeSession, t0.Add(time.Second), t0.Add(time.Hour)},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					m1 := mk("sess-1", 1*time.Millisecond, 1, tc.lifetime)
+					m2 := mk("sess-2", 2*time.Millisecond, 2, tc.lifetime)
+					m3 := mk("sess-3", 3*time.Millisecond, 3, tc.lifetime)
+
+					mm := NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.ResetForReplaySession()
+					if tc.lifetime == models.LifetimePerTest {
+						mm.SetMocksWithWindow([]*models.Mock{m1, m2, m3}, nil, tc.windowBeg, tc.windowEnd)
+					} else {
+						mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2, m3}, tc.windowBeg, tc.windowEnd)
+					}
+					mm.ServeExactPool(models.PoolKeyNone, []string{"sess-1", "sess-2", "sess-3"})
+
+					out0, _ := integrations.OutsidePoolRevision(mm, models.GENERIC)
+					want := []string{"sess-1", "sess-2", "sess-3", "sess-3", "sess-3"}
+					var genAfter3 uint64
+					for i, w := range want {
+						mocks, err := mm.GetSessionMocks()
+						if err != nil || len(mocks) != 3 {
+							t.Fatalf("call %d GetSessionMocks = (%d, %v); want 3, nil", i+1, len(mocks), err)
+						}
+						got := mocks[0]
+						if got.Name != w {
+							t.Fatalf("call %d got %s (order=%s,%s,%s); want %s", i+1, got.Name, mocks[0].Name, mocks[1].Name, mocks[2].Name, w)
+						}
+						upd := *got
+						maxSort := mocks[0].TestModeInfo.SortOrder
+						for _, x := range mocks[1:] {
+							if x.TestModeInfo.SortOrder > maxSort {
+								maxSort = x.TestModeInfo.SortOrder
+							}
+						}
+						upd.TestModeInfo.SortOrder = maxSort + 1
+						if !mm.UpdateUnFilteredMock(got, &upd) {
+							t.Fatalf("call %d UpdateUnFilteredMock(%s) returned false", i+1, got.Name)
+						}
+						if outNow, _ := integrations.OutsidePoolRevision(mm, models.GENERIC); outNow != out0 {
+							t.Fatalf("call %d moved OutsidePoolRevision: %d->%d", i+1, out0, outNow)
+						}
+						if tc.lifetime == models.LifetimePerTest {
+							if i == 2 {
+								genAfter3 = mm.StagingGeneration()
+							} else if i > 2 && mm.StagingGeneration() != genAfter3 {
+								t.Fatalf("LifetimePerTest fallback call %d moved StagingGeneration after all mocks already in st.between: %d->%d", i+1, genAfter3, mm.StagingGeneration())
+							}
+						}
+					}
+					// OutsideTestPool also returns sess-3 first (repeat-last).
+					pool, _, ok := integrations.OutsideTestPool(mm, models.GENERIC)
+					if !ok || len(pool) != 3 || pool[0].Name != "sess-3" {
+						t.Fatalf("OutsideTestPool after 5 uses = (ok=%v len=%d first=%v); want ok=true len=3 first=sess-3", ok, len(pool), pool)
+					}
+				})
+			}
+		})
+	}
+}
+
+type startsFakeProc struct {
+	parent  map[uint32]uint32
+	birth   map[uint32]time.Time
+	program map[uint32]string
+}
+
+func (f *startsFakeProc) Parent(pid uint32) (uint32, bool)   { p, ok := f.parent[pid]; return p, ok }
+func (f *startsFakeProc) Birth(pid uint32) (time.Time, bool) { b, ok := f.birth[pid]; return b, ok }
+func (f *startsFakeProc) Program(pid uint32) string          { return f.program[pid] }
+
+type zeroRevOutsideWrap struct {
+	integrations.MockMemDb
+}
+
+func (z *zeroRevOutsideWrap) OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
+	return integrations.OutsideTestPool(z.MockMemDb, kind)
+}
+
+func (z *zeroRevOutsideWrap) OutsidePoolRevision(models.Kind) uint64 { return 0 }
+
+// TestOutsideTestPool_UnscopedUsedLastOrdering_AllDoorsAndScopedViews verifies
+// that unscopedOutsidePool orders unused recordings first (in recorded order)
+// and used recordings last (latest first) across all keeping doors, keeps all
+// delete doors and message deliveries single-use, clears on set reset/restage,
+// and delivers 1,2,3,3,3 independently on two scoped process views with both
+// non-kept revisions and revision 0.
+func TestOutsideTestPool_UnscopedUsedLastOrdering_AllDoorsAndScopedViews(t *testing.T) {
+	t.Run("keeping_doors_12333_and_reset_clears", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			door    string
+			equalTS bool
+		}{
+			{"MarkMockAsUsed_distinct_ts", "MarkMockAsUsed", false},
+			{"MarkMockAsUsed_equal_ts", "MarkMockAsUsed", true},
+			{"UpdateUnFilteredMock_noop_copy", "UpdateUnFilteredMock_noop", false},
+			{"UpdateUnFilteredMock_bump_sort", "UpdateUnFilteredMock_sort", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d1, d2, d3 := 100*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond
+				if tc.equalTS {
+					d2, d3 = d1, d1
+				}
+				m1 := outsidePoolMock("u-1", models.REDIS, d1, models.LifetimeSession)
+				m2 := outsidePoolMock("u-2", models.REDIS, d2, models.LifetimeSession)
+				m3 := outsidePoolMock("u-3", models.REDIS, d3, models.LifetimeSession)
+				m1.TestModeInfo.SortOrder = 1
+				m2.TestModeInfo.SortOrder = 2
+				m3.TestModeInfo.SortOrder = 3
+
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.SetExactMatching(true)
+				mm.SetScopedSuite(true)
+				mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2, m3}, models.BaseTime, time.Now())
+
+				want := []string{"u-1", "u-2", "u-3", "u-3", "u-3"}
+				run5 := func(round string) {
+					for i, w := range want {
+						pool, _, ok := integrations.OutsideTestPool(mm, models.REDIS)
+						if !ok || len(pool) != 3 {
+							t.Fatalf("%s step %d pool=(%v, %v); want len=3", round, i+1, mockNamesOf(pool), ok)
+						}
+						if pool[0].Name != w {
+							t.Fatalf("%s step %d pool[0]=%s (full=%v); want %s", round, i+1, pool[0].Name, mockNamesOf(pool), w)
+						}
+						switch tc.door {
+						case "MarkMockAsUsed":
+							if !mm.MarkMockAsUsed(*pool[0]) {
+								t.Fatalf("%s step %d MarkMockAsUsed(%s) returned false", round, i+1, pool[0].Name)
+							}
+						case "UpdateUnFilteredMock_noop":
+							if !mm.UpdateUnFilteredMock(pool[0], pool[0].ShallowCopy()) {
+								t.Fatalf("%s step %d UpdateUnFilteredMock(%s) returned false", round, i+1, pool[0].Name)
+							}
+						case "UpdateUnFilteredMock_sort":
+							upd := pool[0].ShallowCopy()
+							upd.TestModeInfo.SortOrder = int64(10 + i)
+							if !mm.UpdateUnFilteredMock(pool[0], upd) {
+								t.Fatalf("%s step %d UpdateUnFilteredMock(%s) returned false", round, i+1, pool[0].Name)
+							}
+						}
+					}
+				}
+				run5("set1")
+
+				// Next set / reset clears unscopedKeptUsed so 1,2,3,3,3 starts fresh.
+				mm.ResetForReplaySession()
+				mm.SetExactMatching(true)
+				mm.SetScopedSuite(true)
+				r1 := outsidePoolMock("u-1", models.REDIS, d1, models.LifetimeSession)
+				r2 := outsidePoolMock("u-2", models.REDIS, d2, models.LifetimeSession)
+				r3 := outsidePoolMock("u-3", models.REDIS, d3, models.LifetimeSession)
+				r1.TestModeInfo.SortOrder = 1
+				r2.TestModeInfo.SortOrder = 2
+				r3.TestModeInfo.SortOrder = 3
+				mm.SetMocksWithWindow(nil, []*models.Mock{r1, r2, r3}, models.BaseTime, time.Now())
+				run5("set2")
+			})
+		}
+	})
+
+	t.Run("delete_doors_and_message_delivery_stay_single_use", func(t *testing.T) {
+		for _, door := range []string{"DeleteFilteredMock", "DeleteUnFilteredMock", "DeleteStartupMock", "DeliveryMarkMockAsUsed"} {
+			t.Run(door, func(t *testing.T) {
+				m1 := outsidePoolMock("d-1", models.REDIS, 100*time.Millisecond, models.LifetimePerTest)
+				m2 := outsidePoolMock("d-2", models.REDIS, 200*time.Millisecond, models.LifetimePerTest)
+				m3 := outsidePoolMock("d-3", models.REDIS, 300*time.Millisecond, models.LifetimePerTest)
+				if door == "DeliveryMarkMockAsUsed" {
+					unreg := models.RegisterMessageDelivery(models.REDIS, func(m *models.Mock) bool {
+						return m != nil && (m.Name == "d-1" || m.Name == "d-2" || m.Name == "d-3")
+					})
+					t.Cleanup(unreg)
+				}
+				kind := m1.Kind
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.SetExactMatching(true)
+				mm.SetScopedSuite(true)
+				if door == "DeleteFilteredMock" {
+					mm.SetMocksWithWindow([]*models.Mock{m1, m2, m3}, nil, models.BaseTime, time.Now())
+				} else {
+					mm.SetMocksWithWindow(nil, []*models.Mock{m1, m2, m3}, models.BaseTime, time.Now())
+				}
+
+				for i, want := range []string{"d-1", "d-2", "d-3"} {
+					pool, _, ok := integrations.OutsideTestPool(mm, kind)
+					if !ok || len(pool) != 3-i || pool[0].Name != want {
+						t.Fatalf("step %d pool=(%v, %v); want len=%d first=%s", i+1, mockNamesOf(pool), ok, 3-i, want)
+					}
+					var consumed bool
+					switch door {
+					case "DeleteFilteredMock":
+						consumed = mm.DeleteFilteredMock(*pool[0])
+					case "DeleteUnFilteredMock":
+						consumed = mm.DeleteUnFilteredMock(*pool[0])
+					case "DeleteStartupMock":
+						consumed = mm.DeleteStartupMock(*pool[0])
+					case "DeliveryMarkMockAsUsed":
+						consumed = mm.MarkMockAsUsed(*pool[0])
+					}
+					if !consumed {
+						t.Fatalf("step %d %s(%s) returned false", i+1, door, pool[0].Name)
+					}
+				}
+				if pool, _, ok := integrations.OutsideTestPool(mm, kind); !ok || len(pool) != 0 {
+					t.Fatalf("after consuming all 3 via %s: pool=(%v, %v); want empty", door, mockNamesOf(pool), ok)
+				}
+			})
+		}
+	})
+
+	t.Run("two_scoped_views_non_kept_and_rev0_12333_independently", func(t *testing.T) {
+		t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		fp := &startsFakeProc{
+			parent:  map[uint32]uint32{100: 1, 101: 100, 102: 100},
+			birth:   map[uint32]time.Time{100: t0, 101: t0.Add(10 * time.Millisecond), 102: t0.Add(20 * time.Millisecond)},
+			program: map[uint32]string{100: "app.test", 101: "svc1", 102: "svc2"},
+		}
+		prev := starts.Default
+		starts.Default = starts.New(fp, 0)
+		t.Cleanup(func() { starts.Default = prev })
+		starts.Default.SetTable("/suite", map[string]models.SetTable{
+			"e2e/app": {
+				Boots: map[string][]string{
+					"svc1#1": {"s1-1", "s1-2", "s1-3"},
+					"svc2#1": {"s2-1", "s2-2", "s2-3"},
+				},
+			},
+		})
+		starts.Default.Begin(100, "e2e/app", "/suite/e2e/app", true, t0.Add(5*time.Millisecond))
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.SetExactMatching(true)
+		mm.SetScopedSuite(true)
+		mm.SetMocksWithWindow(nil, []*models.Mock{
+			outsidePoolMock("s1-1", models.REDIS, 100*time.Millisecond, models.LifetimeSession),
+			outsidePoolMock("s1-2", models.REDIS, 200*time.Millisecond, models.LifetimeSession),
+			outsidePoolMock("s1-3", models.REDIS, 300*time.Millisecond, models.LifetimeSession),
+			outsidePoolMock("s2-1", models.REDIS, 150*time.Millisecond, models.LifetimeSession),
+			outsidePoolMock("s2-2", models.REDIS, 250*time.Millisecond, models.LifetimeSession),
+			outsidePoolMock("s2-3", models.REDIS, 350*time.Millisecond, models.LifetimeSession),
+		}, models.BaseTime, time.Now())
+
+		p := &Proxy{}
+		v1 := p.scopedFor(101, mm)
+		v2 := &zeroRevOutsideWrap{MockMemDb: p.scopedFor(102, mm)}
+
+		rev1, _ := integrations.OutsidePoolRevision(v1, models.REDIS)
+		if rev1 < integrations.ElsewhereGeneration || integrations.KeptGeneration(rev1) {
+			t.Fatalf("v1 rev=%d; want non-kept >= ElsewhereGeneration", rev1)
+		}
+		if rev2, _ := integrations.OutsidePoolRevision(v2, models.REDIS); rev2 != 0 {
+			t.Fatalf("v2 rev=%d; want 0", rev2)
+		}
+
+		want1 := []string{"s1-1", "s1-2", "s1-3", "s1-3", "s1-3"}
+		want2 := []string{"s2-1", "s2-2", "s2-3", "s2-3", "s2-3"}
+		for i := 0; i < 5; i++ {
+			p1, _, ok1 := integrations.OutsideTestPool(v1, models.REDIS)
+			if !ok1 || len(p1) != 3 || p1[0].Name != want1[i] {
+				t.Fatalf("svc1 step %d pool=(%v, %v); want first=%s", i+1, mockNamesOf(p1), ok1, want1[i])
+			}
+			if !v1.MarkMockAsUsed(*p1[0]) {
+				t.Fatalf("svc1 step %d MarkMockAsUsed(%s) returned false", i+1, p1[0].Name)
+			}
+			p2, _, ok2 := integrations.OutsideTestPool(v2, models.REDIS)
+			if !ok2 || len(p2) != 3 || p2[0].Name != want2[i] {
+				t.Fatalf("svc2 step %d pool=(%v, %v); want first=%s", i+1, mockNamesOf(p2), ok2, want2[i])
+			}
+			if !v2.MarkMockAsUsed(*p2[0]) {
+				t.Fatalf("svc2 step %d MarkMockAsUsed(%s) returned false", i+1, p2[0].Name)
+			}
 		}
 	})
 }
