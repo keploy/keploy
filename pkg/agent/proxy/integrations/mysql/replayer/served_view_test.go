@@ -170,17 +170,17 @@ func longDataReq(id uint32, data string) mysql.Request {
 	}}
 }
 
-// With the proven switch off the command phase states nothing, and serves
-// as it did: the same answer, and the recording read as a serve no adapter
-// stated (which no learn step reads with the switch off).
+// Under default exact matching (provenswitch.ExactMatching always on), the
+// command phase states the recorded serve even when KEPLOY_PROVEN is unset or
+// 0, while returning the connection's next statement id.
 func TestAMySQLServeStatesNothingWithTheSwitchOff(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "0")
 	const query = "SELECT v FROM kv WHERE id = ?"
 	at := diffBase.Add(time.Millisecond)
 	served := diffPrepareMock("prep", "c1", query, 1, at)
 	r, resp := servedOn(t, learn.NewTracker(), []*models.Mock{served}, served, prepareReq(query), statementCtx(4241, query))
-	if r.AsRecorded() || r.Live() {
-		t.Fatalf("%s read as recorded %v, with a view %v; want nothing stated with the switch off", served.Name, r.AsRecorded(), r.Live())
+	if !r.AsRecorded() || r.Live() {
+		t.Fatalf("%s read as recorded %v, with a view %v; want recorded serve stated under default exact matching", served.Name, r.AsRecorded(), r.Live())
 	}
 	if ok, _ := resp.Message.(*mysql.StmtPrepareOkPacket); ok == nil || ok.StatementID != 4242 {
 		t.Fatalf("the PREPARE was answered with %+v; want this connection's next statement id, 4242", resp.Message)

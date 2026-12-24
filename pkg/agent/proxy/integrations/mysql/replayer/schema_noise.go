@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -1072,30 +1073,53 @@ func mysqlRequestDoc(bundle *mysql.PacketBundle, statementParams int, query stri
 // (CALL) or function (SELECT f()), a view, a trigger, or EXECUTE of a
 // statement prepared from a variable.
 func readsQueryAttributes(query string) bool {
-	for i := 0; i < len(query); i++ {
-		if query[i] >= utf8.RuneSelf {
-			// A rune outside ASCII may lower-case to an ASCII letter (the
-			// Kelvin sign to 'k'): read it as strings.ToLower does.
-			return strings.Contains(strings.ToLower(query), attributeFunction)
-		}
-	}
-	// ASCII: strings.ToLower lower-cases A-Z only. Compared in place, so the
-	// matcher, which asks for every candidate, allocates nothing.
 	n := len(attributeFunction)
-	for i := 0; i+n <= len(query); i++ {
-		j := 0
-		for ; j < n; j++ {
-			c := query[i+j]
+	if len(query) < n {
+		return false
+	}
+	// Stream rune-by-rune with zero heap allocations even on multi-MiB UTF-8
+	// queries: matches strings.Contains(strings.ToLower(query), attributeFunction)
+	// exactly, including non-ASCII runes whose unicode.ToLower is ASCII.
+	for i := 0; i < len(query); {
+		var r rune
+		var w int
+		if query[i] < utf8.RuneSelf {
+			c := query[i]
 			if 'A' <= c && c <= 'Z' {
 				c += 'a' - 'A'
 			}
-			if c != attributeFunction[j] {
-				break
+			r, w = rune(c), 1
+		} else {
+			r, w = utf8.DecodeRuneInString(query[i:])
+			r = unicode.ToLower(r)
+		}
+		if r == rune(attributeFunction[0]) {
+			pos := i + w
+			j := 1
+			for j < n && pos < len(query) {
+				var nr rune
+				var nw int
+				if query[pos] < utf8.RuneSelf {
+					c := query[pos]
+					if 'A' <= c && c <= 'Z' {
+						c += 'a' - 'A'
+					}
+					nr, nw = rune(c), 1
+				} else {
+					nr, nw = utf8.DecodeRuneInString(query[pos:])
+					nr = unicode.ToLower(nr)
+				}
+				if nr != rune(attributeFunction[j]) {
+					break
+				}
+				pos += nw
+				j++
+			}
+			if j == n {
+				return true
 			}
 		}
-		if j == n {
-			return true
-		}
+		i += w
 	}
 	return false
 }
