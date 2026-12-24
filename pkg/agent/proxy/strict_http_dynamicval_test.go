@@ -2936,9 +2936,9 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 // timestamp ([uuid, "pending", time] vs [new uuid, "shipped", time] refused),
 // (b) dot-separated dates (2026.12.24) and month-name dates (24-Dec-2026) work
 // across JSON values and path segments,
-// (c) dates and calendar-month names at the same distance to the own clock
-// (including two years ahead and last month's period) are served with one
-// notice, while an old date at a different distance is refused, and
+// (c) rolling dates at any distance (-5y/-7y/-18y, +2y, 24-month first-of-month,
+// last month period, and older dates) go straight to dynamicval and serve with
+// one notice, and
 // (d) hitting a comparison limit inside a pair check produces no pair.
 func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	core, logs := observer.New(zap.InfoLevel)
@@ -3100,6 +3100,12 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		`{"callbackUrl":"http://127.0.0.1:41234/cb"}`, `{"port":"ok"}`, recAt)
 	mCBIPToHost := makeDynHTTPMock("cb-ip-to-host", http.MethodPost, "api.local", "/v1/register-iphost", "application/json",
 		`{"callbackUrl":"http://10.0.1.5:8080/cb"}`, `{"iphost":"ok"}`, recAt)
+	mCBCGNAT := makeDynHTTPMock("cb-cgnat-ip", http.MethodPost, "api.local", "/v1/register-cgnat", "application/json",
+		`{"callbackUrl":"http://100.64.12.7:8080/cb"}`, `{"cgnat":"ok"}`, recAt)
+	mCBPubIP := makeDynHTTPMock("cb-public-ip", http.MethodPost, "api.local", "/v1/register-pubip", "application/json",
+		`{"callbackUrl":"http://203.0.113.10:8080/cb"}`, `{"pubip":"ok"}`, recAt)
+	mCBEC2Host := makeDynHTTPMock("cb-ec2-4label", http.MethodPost, "api.local", "/v1/register-ec2", "application/json",
+		`{"callbackUrl":"http://10.0.1.5:8080/cb"}`, `{"ec2":"ok"}`, recAt)
 	mCBDomain := makeDynHTTPMock("cb-host-domain", http.MethodPost, "api.local", "/v1/register-domain", "application/json",
 		`{"callbackUrl":"https://acme.example.com/cb"}`, `{"dom":"ok"}`, recAt)
 	mTxtDur := makeDynHTTPMock("text-frac-dur", http.MethodPost, "api.local", "/v1/ntfy", "text/plain",
@@ -3114,7 +3120,7 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		"multipart/form-data; boundary=b-photo", recMP.String(), `{"up":"ok"}`, recAt)
 
 	mmE := stageFilledDynamicMM(t, "tc-unclear-and-body-urls",
-		[]*models.Mock{mHook1, mHook2, mCBHost, mCBPort, mCBIPToHost, mCBDomain, mTxtDur, mPhoto}, recAt)
+		[]*models.Mock{mHook1, mHook2, mCBHost, mCBPort, mCBIPToHost, mCBCGNAT, mCBPubIP, mCBEC2Host, mCBDomain, mTxtDur, mPhoto}, recAt)
 
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/job-hook", "application/json",
 		`{"event":"done","took":"2ms"}`, nil)); st != http.StatusOK || b != `{"total":"12ms","ok":1}` {
@@ -3135,6 +3141,18 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-iphost", "application/json",
 		`{"callbackUrl":"http://worker-7d4b9f:8080/cb"}`, nil)); st != http.StatusOK || b != `{"iphost":"ok"}` {
 		t.Fatalf("private IP to pod hostname callback URL must be served with one notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-cgnat", "application/json",
+		`{"callbackUrl":"http://100.64.30.9:8080/cb"}`, nil)); st != http.StatusOK || b != `{"cgnat":"ok"}` {
+		t.Fatalf("CGNAT 100.64.x.x IPv4 callback URL must be served with one notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-pubip", "application/json",
+		`{"callbackUrl":"http://198.51.100.20:8080/cb"}`, nil)); st != http.StatusOK || b != `{"pubip":"ok"}` {
+		t.Fatalf("public IPv4 callback URL must be served with one notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-ec2", "application/json",
+		`{"callbackUrl":"http://ip-10-0-1-5.eu-west-1.compute.internal:8080/cb"}`, nil)); st != http.StatusOK || b != `{"ec2":"ok"}` {
+		t.Fatalf("IPv4 to 4-label EC2 hostname callback URL must be served with one notice: status=%d body=%q", st, b)
 	}
 	if st, _, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-domain", "application/json",
 		`{"callbackUrl":"https://evil.example.com/cb"}`, nil)); st == http.StatusOK {
@@ -3176,8 +3194,22 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	mAWSChunk := makeDynHTTPMock("aws-chunked-s3", http.MethodPut, "s3.local", "/bucket/doc.txt", "application/octet-stream",
 		"5;chunk-signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nhello\r\n0;chunk-signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n\r\n",
 		`{"put":"chunked"}`, recAt)
+	mAWSChunkJSON := makeDynHTTPMock("aws-chunked-json", http.MethodPut, "s3.local", "/bucket/config.json", "application/json",
+		"b;chunk-signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n{\"ok\":true}\r\n0;chunk-signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n\r\n",
+		`{"put":"chunked-json"}`, recAt)
+	var recMPJSON bytes.Buffer
+	recMPJW := multipart.NewWriter(&recMPJSON)
+	_ = recMPJW.SetBoundary("b-mpjson")
+	jh := make(textproto.MIMEHeader)
+	jh.Set("Content-Disposition", `form-data; name="meta"`)
+	jh.Set("Content-Type", "application/json")
+	jp, _ := recMPJW.CreatePart(jh)
+	_, _ = jp.Write([]byte(`{"a":1,"b":2}`))
+	_ = recMPJW.Close()
+	mReordMPJSON := makeDynHTTPMock("reord-mp-json", http.MethodPost, "api.local", "/v1/reord-mp",
+		"multipart/form-data; boundary=b-mpjson", recMPJSON.String(), `{"reord":"mp"}`, recAt)
 	mmF := stageFilledDynamicMM(t, "tc-echo-ndjson-reord-s3",
-		[]*models.Mock{mBounded, mESJSON, mESVnd, mReordStr, mReordXML, mOctetCSV, mAWSChunk}, recAt)
+		[]*models.Mock{mBounded, mESJSON, mESVnd, mReordStr, mReordXML, mOctetCSV, mAWSChunk, mAWSChunkJSON, mReordMPJSON}, recAt)
 
 	wantBounded := `{"file":"export-20261224T101500Z.csv","name":"export-20261225"}`
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "api.local", "/v1/bounded-echo", "application/json",
@@ -3207,5 +3239,22 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPut, "s3.local", "/bucket/doc.txt", "application/octet-stream",
 		"5;chunk-signature=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\r\nhello\r\n0;chunk-signature=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\r\n\r\n", nil)); st != http.StatusOK || b != `{"put":"chunked"}` {
 		t.Fatalf("aws-chunked upload with fresh chunk-signature and equal payload must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPut, "s3.local", "/bucket/config.json", "application/json",
+		"b;chunk-signature=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\r\n{\"ok\":true}\r\n0;chunk-signature=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\r\n\r\n", nil)); st != http.StatusOK || b != `{"put":"chunked-json"}` {
+		t.Fatalf("aws-chunked application/json upload with fresh chunk-signature must be served: status=%d body=%q", st, b)
+	}
+	var liveMPJSON bytes.Buffer
+	liveMPJW := multipart.NewWriter(&liveMPJSON)
+	_ = liveMPJW.SetBoundary("b-mpjson")
+	jhL := make(textproto.MIMEHeader)
+	jhL.Set("Content-Disposition", `form-data; name="meta"`)
+	jhL.Set("Content-Type", "application/json")
+	jpL, _ := liveMPJW.CreatePart(jhL)
+	_, _ = jpL.Write([]byte(`{"b":2,"a":1}`))
+	_ = liveMPJW.Close()
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "api.local", "/v1/reord-mp",
+		"multipart/form-data; boundary=b-mpjson", liveMPJSON.String(), nil)); st != http.StatusOK || b != `{"reord":"mp"}` {
+		t.Fatalf("equal-but-reordered multipart form-data JSON part must be served: status=%d body=%q", st, b)
 	}
 }

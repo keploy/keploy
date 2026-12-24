@@ -9,6 +9,7 @@ import (
 	"maps"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -1760,7 +1761,7 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 		rh, lh := ru.Hostname(), lu.Hostname()
 		if !samePortPrivateIPv4(ru.Host, lu.Host) &&
 			rh != lh &&
-			!(isPrivateOrLoopbackIPv4(rh) && isPrivateOrLoopbackIPv4(lh)) {
+			(!isPrivateOrLoopbackIPv4(rh) || !isPrivateOrLoopbackIPv4(lh)) {
 			if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+".host", rh, lh, opts); hv == dynamicval.VerdictDifferent {
 				return false
 			}
@@ -1864,6 +1865,9 @@ func isPrivateOrLoopbackIPv4(s string) bool {
 // container IDs and pod names remain unclear.
 func urlHostLabelsDifferentByDynamicVal(fieldPath, rh, lh string, opts dynamicval.Options) bool {
 	if rh == "" || lh == "" || rh == lh {
+		return false
+	}
+	if net.ParseIP(rh) != nil || net.ParseIP(lh) != nil {
 		return false
 	}
 	rl := strings.Split(strings.ToLower(rh), ".")
@@ -2050,10 +2054,19 @@ func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictK
 	if bytes.Equal(recBytes, liveBytes) {
 		return true
 	}
+	if rUn, rAWS := stripAWSChunked(recBytes); rAWS {
+		if lUn, lAWS := stripAWSChunked(liveBytes); lAWS {
+			if bytes.Equal(rUn, lUn) {
+				s.addField("body", "aws-chunked")
+				return true
+			}
+			recBytes, liveBytes = rUn, lUn
+		}
+	}
 	recCT := headerValue(r.Header, "Content-Type")
 	liveCT := input.header.Get("Content-Type")
 	mt := mediaTypeKey(recCT)
-	// For structured bodies (JSON, form-urlencoded, multipart), evaluate
+	// For structured bodies (JSON, form-urlencoded, multipart, NDJSON), evaluate
 	// structured fields strictly even when the total body exceeds 1 MiB so a
 	// changed business field alongside a large attachment or pad is never
 	// silently served as unclear (oversized individual multipart parts are
@@ -2064,7 +2077,7 @@ func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictK
 	if isMultipartMediaType(mt) {
 		return s.evalMultipartBody("body", recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
 	}
-	if isNDJSONMediaTypeOrLines(mt, recBytes, liveBytes) {
+	if strings.HasSuffix(mt, "ndjson") {
 		return s.evalNDJSONBody("body", recBytes, liveBytes, k, opts, bindings)
 	}
 	if mt == "application/json" || strings.HasSuffix(mt, "+json") ||
@@ -2080,6 +2093,9 @@ func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictK
 				s.addField("body", "reordered")
 			}
 			return true
+		}
+		if !rok && !lok && isNDJSONLines(recBytes, liveBytes) {
+			return s.evalNDJSONBody("body", recBytes, liveBytes, k, opts, bindings)
 		}
 		if rok != lok {
 			return false
@@ -2103,10 +2119,20 @@ func isNDJSONMediaTypeOrLines(mt string, recBytes, liveBytes []byte) bool {
 	if mt != "application/json" && !strings.HasSuffix(mt, "+json") {
 		return false
 	}
+	if !bytes.ContainsRune(recBytes, '\n') || !bytes.ContainsRune(liveBytes, '\n') {
+		return false
+	}
 	if _, rok := decodeJSONDoc(recBytes); rok {
 		return false
 	}
 	if _, lok := decodeJSONDoc(liveBytes); lok {
+		return false
+	}
+	return looksLikeNDJSON(recBytes) && looksLikeNDJSON(liveBytes)
+}
+
+func isNDJSONLines(recBytes, liveBytes []byte) bool {
+	if !bytes.ContainsRune(recBytes, '\n') || !bytes.ContainsRune(liveBytes, '\n') {
 		return false
 	}
 	return looksLikeNDJSON(recBytes) && looksLikeNDJSON(liveBytes)
@@ -2158,7 +2184,7 @@ func stripAWSChunked(b []byte) ([]byte, bool) {
 			sawChunk = true
 			break
 		}
-		if int64(len(rest)) < size+2 || rest[size] != '\r' || rest[size+1] != '\n' {
+		if int64(len(rest)) < 2 || size > int64(len(rest))-2 || rest[size] != '\r' || rest[size+1] != '\n' {
 			return b, false
 		}
 		out.Write(rest[:size])

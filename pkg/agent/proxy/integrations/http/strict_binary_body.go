@@ -14,8 +14,8 @@ import (
 // isBinaryMediaType reports whether mt is an explicitly binary wire format
 // (such as protobuf, PDF, archive, or raster/media bytes) whose payloads must
 // be treated as binary even when a particular payload happens to consist only
-// of valid UTF-8 bytes. Plain text under generic application/octet-stream stays
-// governed by UTF-8 byte validation so ASCII text diffs remain refused.
+// of valid UTF-8 bytes. Plain text under generic application/octet-stream is
+// routed to text comparison via dynamicval rather than blind binary matching.
 func isBinaryMediaType(mt string) bool {
 	switch mt {
 	case "application/x-protobuf", "application/protobuf", "application/proto",

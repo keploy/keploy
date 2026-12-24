@@ -124,7 +124,7 @@ func coldCacheCandidateAllowed(m *models.Mock) bool {
 	if m == nil {
 		return false
 	}
-	return !(hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0)
+	return !hasVariables(m) && !models.IsMessageDelivery(m) && !isOpenAtStop(m) && !isExpectContinueRefused(m) && !mockMadeWithPIIMasking(m) && len(m.Noise) == 0
 }
 
 func isColdCacheIdentityHeader(name string) bool {
