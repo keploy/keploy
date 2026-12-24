@@ -1259,50 +1259,19 @@ func compareGrpcMessage(
 
 		// Per-message only. Canonicalizing a whole stream would sort across
 		// message boundaries and let a reordered stream match.
-		//
-		// Noise first: a field named by its field-number path (body:
-		// ["8.2.1"]) is taken out of both sides, so a timestamp or a
-		// generated id can be denoised without proto files -- the only way an
-		// in-cluster replay, which has none, ever can.
-		//
-		// Then order, as the user configured it (ignoreOrdering, already
-		// resolved: the proven switch always keeps it): different fields
-		// compare in any order, a repeated field's elements in order unless
-		// order is ignored. A reorder alone is then said as one.
-		keepOrder := !ignoreOrdering
-		var invalid []string
-		if expectedDecodedData == actualDecodedData {
-			// The same text strips alike: once, one string for both.
-			expectedDecodedData, invalid = protobuf.StripNoise(expectedDecodedData, bodyNoise)
-			actualDecodedData = expectedDecodedData
-		} else {
-			expectedDecodedData, invalid = protobuf.StripNoise(expectedDecodedData, bodyNoise)
-			actualDecodedData, _ = protobuf.StripNoise(actualDecodedData, bodyNoise)
-		}
+		c := protobuf.Compare(expectedDecodedData, actualDecodedData, bodyNoise, ignoreOrdering, ord)
 		if warnOnce == nil {
 			warnOnce = firstInvalidNoiseWarning
 		}
-		if len(invalid) > 0 && msgIdx == 0 && warnOnce("invalid-noise\x00"+strings.Join(invalid, "\x00")) {
+		if len(c.InvalidNoise) > 0 && msgIdx == 0 && warnOnce("invalid-noise\x00"+strings.Join(c.InvalidNoise, "\x00")) {
 			logger.Warn("these gRPC body noise entries have a pattern that does not compile, so they ignore nothing; fix the pattern",
-				zap.Strings("noise", invalid))
+				zap.Strings("noise", c.InvalidNoise))
 		}
-		var expCanon, actCanon string
-		if expectedDecodedData == actualDecodedData {
-			// Equal texts canonicalize to equal texts (CanonicalizePair
-			// is a function of its two inputs): once, and the row's two
-			// sides share the one string, so a passing message holds one
-			// canonical copy, not two.
-			expCanon = protobuf.CanonicalizeSame(expectedDecodedData, keepOrder, ord)
-			actCanon = expCanon
-		} else {
-			expCanon, actCanon = protobuf.CanonicalizePair(expectedDecodedData, actualDecodedData, keepOrder, ord)
-		}
-		decodedDataNormal = expCanon == actCanon
-		if !decodedDataNormal && keepOrder && protobuf.CanonicalizeTopLevelBlocks(expectedDecodedData) == protobuf.CanonicalizeTopLevelBlocks(actualDecodedData) {
+		decodedDataNormal = c.Equal
+		if c.Reordered {
 			decodedMessage = reorderedRepeatedMessage
 		}
-		expectedDecodedData = expCanon
-		actualDecodedData = actCanon
+		expectedDecodedData, actualDecodedData = c.Expected, c.Actual
 	}
 
 	if !decodedDataNormal {

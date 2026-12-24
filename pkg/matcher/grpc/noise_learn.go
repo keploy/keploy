@@ -98,7 +98,7 @@ func NoiseFieldPaths(r models.Result, ignoreOrdering bool) (paths []string, skip
 	}
 	guarded := map[string]string{} // learned path -> the guarded field
 	for _, p := range learned {
-		if g := guardingEntry(p, row.NoiseGuards); g != "" {
+		if g := protobuf.GuardingEntry(p, row.NoiseGuards); g != "" {
 			guarded[p] = g
 		}
 	}
@@ -147,25 +147,6 @@ func decodeJSON(s string) (any, bool) {
 		return nil, false
 	}
 	return v, true
-}
-
-// guardingEntry is the field-number path of the field a pattern noise entry
-// holds (BodyResult.NoiseGuards) that guards the field at path: the field
-// itself, one it lies in, or one inside it. "" if none. An entry learned at
-// path would excuse any value there, so it would overrule the pattern
-// whichever way round the two nest.
-func guardingEntry(path string, held map[string]models.NoiseGuard) string {
-	guards := make([]string, 0, len(held))
-	for g := range held {
-		if g == path || strings.HasPrefix(path, g+".") || strings.HasPrefix(g, path+".") {
-			guards = append(guards, g)
-		}
-	}
-	if len(guards) == 0 {
-		return ""
-	}
-	sort.Strings(guards)
-	return guards[0]
 }
 
 // FieldValuesAt are the values of the field at a field-number path ("5.9")
