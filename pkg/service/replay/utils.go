@@ -2309,6 +2309,7 @@ func (tfs *TestFailureStore) AddUnmatchedCallForTest(testSetID string, testCaseI
 		FailureReason: models.ErrMockNotFound,
 		MismatchReport: &models.MockMismatchReport{
 			At:            call.At,
+			ArrivalAt:     call.ArrivalAt,
 			Protocol:      call.Protocol,
 			ActualSummary: call.ActualSummary,
 			PathTag:       call.PathTag,

@@ -1313,6 +1313,55 @@ func TestOriginIndex_RealStore_Point2_TimeOrder_CreateListUse_AndStreamOverlap(t
 				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
 			},
 		},
+		// Unary gRPC long poll (1 answer message, no AdditionalMessages) open T+0s..T+30s:
+		// must NOT count as a stream; a send at T+6s stays VerdictAppMinted.
+		{
+			Name: "grpc-unary-pull", Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(30 * time.Second),
+				GRPCReq:          &models.GrpcReq{Body: models.GrpcLengthPrefixedMessage{DecodedData: "pull_req"}},
+				GRPCResp:         &models.GrpcResp{Body: models.GrpcLengthPrefixedMessage{DecodedData: "1a2b3c4d-5e6f-4789-a012-3b4c5d6e7f88"}},
+			},
+		},
+		{
+			Name: "http-worker-send-unary-grpc", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(6 * time.Second),
+				ResTimestampMock: t0.Add(6*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://worker.local/ack", Body: `{"id":"1a2b3c4d-5e6f-4789-a012-3b4c5d6e7f88"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+		// Multi-message gRPC server stream (AdditionalMessages non-empty) open T+0s..T+30s:
+		// counts as a real stream; an overlapping call at T+6s downgrades to VerdictUnclear.
+		{
+			Name: "grpc-multi-stream", Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(30 * time.Second),
+				GRPCReq:          &models.GrpcReq{Body: models.GrpcLengthPrefixedMessage{DecodedData: "subscribe"}},
+				GRPCResp: &models.GrpcResp{
+					Body: models.GrpcLengthPrefixedMessage{DecodedData: "2b3c4d5e-6f7a-4890-b123-4c5d6e7f8a99"},
+					AdditionalMessages: []models.GrpcLengthPrefixedMessage{
+						{DecodedData: "second_stream_msg"},
+					},
+				},
+			},
+		},
+		{
+			Name: "http-worker-send-stream-grpc", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(6 * time.Second),
+				ResTimestampMock: t0.Add(6*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://worker.local/stream", Body: `{"id":"2b3c4d5e-6f7a-4890-b123-4c5d6e7f8a99"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
 	}
 
 	mm, _, cleanup := roundTripYAMLToDiskMocksAndManager(t, mocks)
@@ -1364,6 +1413,20 @@ func TestOriginIndex_RealStore_Point2_TimeOrder_CreateListUse_AndStreamOverlap(t
 		if v, k, reason := dynamicval.MatchFieldValueVerdict("MessageId", sentID, u1Live, optsPoll); v != dynamicval.VerdictAppMinted || k != dynamicval.KindUUID {
 			t.Fatalf("real-store long-poll send %d got (%s, %s, %q), want (app_minted, uuid)", i+1, v, k, reason)
 		}
+	}
+
+	// Unary gRPC pull (1 answer message) ends AFTER the send at T+6s -> VerdictAppMinted.
+	optsUnaryGRPC := baseOpts
+	optsUnaryGRPC.RecordedAt = t0.Add(6 * time.Second)
+	if v, k, reason := dynamicval.MatchFieldValueVerdict("id", "1a2b3c4d-5e6f-4789-a012-3b4c5d6e7f88", u1Live, optsUnaryGRPC); v != dynamicval.VerdictAppMinted || k != dynamicval.KindUUID {
+		t.Fatalf("real-store unary gRPC pull send got (%s, %s, %q), want (app_minted, uuid)", v, k, reason)
+	}
+
+	// Multi-message gRPC server stream overlaps T+6s -> VerdictUnclear.
+	optsStreamGRPC := baseOpts
+	optsStreamGRPC.RecordedAt = t0.Add(6 * time.Second)
+	if v, k, reason := dynamicval.MatchFieldValueVerdict("id", "2b3c4d5e-6f7a-4890-b123-4c5d6e7f8a99", u1Live, optsStreamGRPC); v != dynamicval.VerdictUnclear || k != dynamicval.KindNone {
+		t.Fatalf("real-store multi-message gRPC stream overlap got (%s, %s, %q), want (unclear, none)", v, k, reason)
 	}
 }
 

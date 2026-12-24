@@ -158,7 +158,9 @@ func TestOutsideTestPool_RealHTTPParser_PollsAndScopedMockReplay(t *testing.T) {
 			}
 		}
 
-		// Scoped mock replay (no exact view): fixed pool + MockCursorIndex -> a, b, c, c, ...
+		// Scoped mock replay (no exact view): unscopedOutsidePool orders unused
+		// first and used last (latest first), so pool[0] advances a, b, c, c, ...
+		// directly without any cursor or parser index.
 		mmScoped := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mmScoped.Close)
 		mmScoped.ResetForReplaySession()
@@ -173,14 +175,12 @@ func TestOutsideTestPool_RealHTTPParser_PollsAndScopedMockReplay(t *testing.T) {
 			if !ok || len(pool) != 3 {
 				t.Fatalf("scoped redis poll %d: pool len=%d ok=%v; want 3, true", i+1, len(pool), ok)
 			}
-			idx := mmScoped.MockCursorIndex("GET flags:checkout", len(pool))
-			if got := pool[idx].Spec.Metadata["val"]; got != wantVal {
-				t.Fatalf("scoped redis poll %d: got %q; want %q", i+1, got, wantVal)
+			if got := pool[0].Spec.Metadata["val"]; got != wantVal {
+				t.Fatalf("scoped redis poll %d: got %q (pool=%v); want %q", i+1, got, mockNamesOf(pool), wantVal)
 			}
-			if !mmScoped.MarkMockAsUsed(*pool[idx]) {
+			if !mmScoped.MarkMockAsUsed(*pool[0]) {
 				t.Fatalf("scoped redis poll %d: MarkMockAsUsed refused", i+1)
 			}
-			mmScoped.AdvanceMockCursor("GET flags:checkout", idx, len(pool))
 		}
 	})
 }

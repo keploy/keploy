@@ -511,6 +511,12 @@ func (a *Agent) Health(w http.ResponseWriter, r *http.Request) {
 	// --proven flag; the CLI refuses an agent whose switch is not its own
 	// (provenswitch.CheckAgent).
 	w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
+	if utils.Version != "" {
+		w.Header().Set(models.AgentVersionHeader, utils.Version)
+	}
+	if provenswitch.ExactMatching() {
+		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
+	}
 	if _, ok := a.svc.(stagedStoreMocksService); ok {
 		w.Header().Set(models.StoreMocksProtocolHeader, models.StoreMocksProtocolBatchedV1)
 	}
@@ -1053,6 +1059,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		mockDropped := syncmgr.Get().WasMockDroppedForTC(t.AgentName())
 
 		if hasPressure || hasOrphan || mockDropped {
+			if hasPressure {
+				syncmgr.Get().NoteSuppressedUnderPressureForTC(t.AgentName())
+			}
 			syncmgr.Get().NoteLeftOut(spanFrom, spanTo)
 			tcsSuppressedSoFar++
 			// A stop cut's span is recorded before its orphan span

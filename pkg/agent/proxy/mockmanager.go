@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -187,6 +188,7 @@ type MockManager struct {
 	// loads or kind-scoped startup restores so another kind's index is not
 	// rebuilt unnecessarily.
 	outsidePoolRev       uint64
+	outsidePoolSwapping  atomic.Int32
 	outsidePoolRevByKind map[models.Kind]*uint64
 
 	// NEW: per-kind revisions; stagedByKind is revByKind less the moves a
@@ -487,6 +489,14 @@ type MockManager struct {
 	// call mid-set being able to deactivate a live test's window. Written
 	// under swapMu.
 	boundaryPending bool
+	// epochBoundaryPending tracks whether ResetForReplaySession has run and
+	// no staging (SetMocksWithWindow, SetScopeMocksWithReplaced, or direct
+	// SetFilteredMocks/SetUnFilteredMocks) has bumped StagingEpoch yet. Kept
+	// separate from boundaryPending so direct tier setters clear previous-set
+	// outsideState without prematurely clearing windowed-staging boundary
+	// state (RearmAppStart, CanRetainUnfiltered, ArmSetFence, parked seeds).
+	// Written under swapMu.
+	epochBoundaryPending bool
 
 	// setFence marks that the reset before the next set boundary started a
 	// test set (ArmSetFence), not a re-registration of the current one: the
@@ -1254,6 +1264,7 @@ func (m *MockManager) ResetForReplaySession() {
 
 	m.swapMu.Lock()
 	m.boundaryPending = true
+	m.epochBoundaryPending = true
 	// A parked cutoff belongs to the set that seeded it and must never outlive
 	// it. UpdateMockParams can abort between SeedStartupCutoff and
 	// SetMocksWithWindow (the "no mocks stored for client ID" bail and the
@@ -1462,6 +1473,23 @@ func (m *MockManager) clearUnscopedSpent() {
 	m.exact.unscopedSpentMu.Lock()
 	m.exact.unscopedSpent = nil
 	m.exact.unscopedSpentN.Store(0)
+	m.exact.unscopedKeptUsed = nil
+	m.exact.unscopedKeptSeq = 0
+	m.exact.unscopedKeptUsedN.Store(0)
+	m.exact.unscopedSpentMu.Unlock()
+}
+
+func (m *MockManager) markUnscopedKeptUsed(name string) {
+	if name == "" {
+		return
+	}
+	m.exact.unscopedSpentMu.Lock()
+	if m.exact.unscopedKeptUsed == nil {
+		m.exact.unscopedKeptUsed = make(map[string]uint64)
+	}
+	m.exact.unscopedKeptSeq++
+	m.exact.unscopedKeptUsed[name] = m.exact.unscopedKeptSeq
+	m.exact.unscopedKeptUsedN.Store(int64(len(m.exact.unscopedKeptUsed)))
 	m.exact.unscopedSpentMu.Unlock()
 }
 
@@ -1546,9 +1574,18 @@ func (m *MockManager) bumpOutsidePoolRevisionKind(kind models.Kind) {
 // recordings of kind (or all kinds) are staged/added, restored, or an
 // outside-test view phase changes — never on individual call consumes.
 func (m *MockManager) OutsidePoolRevision(kind models.Kind) uint64 {
+	if m.outsidePoolSwapping.Load() > 0 {
+		return integrations.RestagedGeneration
+	}
 	base := atomic.LoadUint64(&m.outsidePoolRev) + 1
 	if kind == "" {
-		return base
+		m.revMu.RLock()
+		var sum uint64
+		for _, ptr := range m.outsidePoolRevByKind {
+			sum += atomic.LoadUint64(ptr)
+		}
+		m.revMu.RUnlock()
+		return base + sum
 	}
 	m.revMu.RLock()
 	ptr := m.outsidePoolRevByKind[kind]
@@ -2550,6 +2587,7 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 	m.scopeOwnedMu.Unlock()
 	// The epoch and carry-over bookkeeping a BaseTime staging resets, which
 	// the zero-window staging below leaves alone.
+	m.epochBoundaryPending = false
 	m.bumpStagingEpoch()
 	m.carry.reset()
 	m.carryLastStart, m.carryLoadedTo = time.Time{}, time.Time{}
@@ -2934,6 +2972,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		}
 		// Every staging call starts a new epoch, boundary or not: whatever a
 		// consumer built from the previous staging snapshot is stale now.
+		m.epochBoundaryPending = false
 		m.bumpStagingEpoch()
 		if !m.inScopeClose {
 			m.bumpRecordedSetGen()
@@ -5566,13 +5605,26 @@ func (m *MockManager) getUnFilteredMocksByKindIn(v *exactView, kind models.Kind)
 
 // ---------- setters (populate both legacy + per-kind) ----------
 
+// maybeInitStagingEpochLocked advances StagingEpoch only when a direct tier
+// setter (SetFilteredMocks / SetUnFilteredMocks) initializes a cold manager or
+// crosses a pending ResetForReplaySession epoch boundary. Mid-epoch tier swaps
+// keep StagingEpoch unchanged so exact outside-pool and worker spend state
+// survives, and m.boundaryPending stays untouched for windowed-staging callers.
+// Caller holds m.swapMu.
+func (m *MockManager) maybeInitStagingEpochLocked() {
+	if (m.stagingEpoch.Load() == 0 && m.exact.view.Load() == nil && m.exact.outside.cur.Load() == nil) || m.epochBoundaryPending {
+		m.epochBoundaryPending = false
+		m.bumpStagingEpoch()
+	}
+}
+
 func (m *MockManager) SetFilteredMocks(mocks []*models.Mock) {
 	m.swapMu.Lock()
 	defer m.swapMu.Unlock()
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
-	m.bumpStagingEpoch()
+	m.maybeInitStagingEpochLocked()
 	m.bumpRecordedSetGen()
 	m.stampSet(mocks)
 	m.publishFiltered(m.buildTier(mocks, true), true)
@@ -5805,7 +5857,7 @@ func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
-	m.bumpStagingEpoch()
+	m.maybeInitStagingEpochLocked()
 	m.bumpRecordedSetGen()
 	m.stampSet(mocks)
 	m.publishUnfiltered(m.buildTier(mocks, false), true)
@@ -6241,12 +6293,14 @@ func (m *MockManager) updateUnFilteredMockTracked(old *models.Mock, new *models.
 }
 
 func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *models.Mock, g *roundGuard, trackUnscoped bool) bool {
-	if provenswitch.ExactMatching() {
-		if m.exact.learnEnded.Load() {
-			m.prepareOutside()
-		} else if v := m.exactView(); v != nil && v.test == "" {
-			m.prepareOutside()
-		}
+	if (old != nil && m.stalePooled(old)) || (new != nil && m.stalePooled(new)) {
+		return false
+	}
+	epochAtEntry := m.stagingEpoch.Load()
+	if m.exact.learnEnded.Load() && provenswitch.ExactMatching() {
+		m.prepareOutside()
+	} else if v := m.exactView(); v != nil && v.test == "" {
+		m.prepareOutside()
 	}
 	// The copy the parser reports carries what it detected and what the
 	// learn step learned onto the recording; the exact view knows it by
@@ -6255,9 +6309,82 @@ func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *model
 	if served == nil {
 		served = old
 	}
-	return m.consumeAtOpt(served, false, restoreDoorUpdate, g,
+	return m.consumeAtOptEpoch(served, false, restoreDoorUpdate, g, epochAtEntry,
 		func() bool { return m.updateUnFilteredTier(old, new, trackUnscoped) },
 		func() { m.observeServed(new, g.flight()) })
+}
+
+// sameOutsideMockValue reports whether new carries the exact same mock content,
+// metadata, and TestModeInfo (including SortOrder) as old. When true under an
+// outside-test exact view, a no-op keeping-door UpdateUnFilteredMock does not
+// mutate the unfiltered tree, keeping StagingGeneration and SharedGeneration
+// both accurate and flat. Callers that bump SortOrder to reorder session mocks
+// take the mutating path (advancing GetSessionMocks order and StagingGeneration
+// while keeping OutsidePoolRevision flat).
+func sameSliceHeader[T any](a, b []T) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+func sameReqBodyNoise(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !slices.Equal(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameOutsideMockValue(old, new *models.Mock) bool {
+	if old == nil || new == nil {
+		return false
+	}
+	if old == new {
+		return true
+	}
+	if old.Version != new.Version || old.Name != new.Name || old.Kind != new.Kind ||
+		old.ConnectionID != new.ConnectionID || old.Start != new.Start ||
+		old.StartRef != new.StartRef ||
+		old.Origin != new.Origin || old.Spec.Created != new.Spec.Created {
+		return false
+	}
+	if !old.Spec.ReqTimestampMock.Equal(new.Spec.ReqTimestampMock) ||
+		!old.Spec.ResTimestampMock.Equal(new.Spec.ResTimestampMock) {
+		return false
+	}
+	if old.TestModeInfo != new.TestModeInfo {
+		return false
+	}
+	if !sameSliceHeader(old.Noise, new.Noise) ||
+		!maps.Equal(old.Spec.Metadata, new.Spec.Metadata) ||
+		!sameReqBodyNoise(old.Spec.ReqBodyNoise, new.Spec.ReqBodyNoise) ||
+		!maps.Equal(old.Spec.Clocks, new.Spec.Clocks) ||
+		(len(old.Spec.Variables) != len(new.Spec.Variables) || (len(old.Spec.Variables) > 0 && !reflect.DeepEqual(old.Spec.Variables, new.Spec.Variables))) {
+		return false
+	}
+	if old.Spec.HTTPReq != new.Spec.HTTPReq || old.Spec.HTTPResp != new.Spec.HTTPResp ||
+		old.Spec.HTTP2Req != new.Spec.HTTP2Req || old.Spec.HTTP2Resp != new.Spec.HTTP2Resp ||
+		old.Spec.GRPCReq != new.Spec.GRPCReq || old.Spec.GRPCResp != new.Spec.GRPCResp ||
+		old.Spec.DNSReq != new.Spec.DNSReq || old.Spec.DNSResp != new.Spec.DNSResp ||
+		old.Spec.PostgresV3 != new.Spec.PostgresV3 ||
+		old.Spec.ConnFailure != new.Spec.ConnFailure ||
+		old.Spec.Fault != new.Spec.Fault ||
+		old.Spec.Authored != new.Spec.Authored ||
+		old.Spec.Async != new.Spec.Async {
+		return false
+	}
+	return sameSliceHeader(old.Spec.GenericRequests, new.Spec.GenericRequests) &&
+		sameSliceHeader(old.Spec.GenericResponses, new.Spec.GenericResponses) &&
+		sameSliceHeader(old.Spec.MongoRequests, new.Spec.MongoRequests) &&
+		sameSliceHeader(old.Spec.MongoResponses, new.Spec.MongoResponses) &&
+		sameSliceHeader(old.Spec.PostgresRequestsV2, new.Spec.PostgresRequestsV2) &&
+		sameSliceHeader(old.Spec.PostgresResponsesV2, new.Spec.PostgresResponsesV2) &&
+		sameSliceHeader(old.Spec.MySQLRequests, new.Spec.MySQLRequests) &&
+		sameSliceHeader(old.Spec.MySQLResponses, new.Spec.MySQLResponses) &&
+		sameSliceHeader(old.Spec.Correlations, new.Spec.Correlations)
 }
 
 // updateUnFilteredTier files new over old in the session tier, and reports
@@ -6265,6 +6392,47 @@ func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *model
 func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, trackUnscoped bool) bool {
 	if old != nil && m.stalePooled(old) {
 		return false
+	}
+	// Under an outside-test exact view, a no-op keeping-door
+	// UpdateUnFilteredMock whose content, metadata, and TestModeInfo (including
+	// SortOrder) did not change does not mutate the unfiltered tree: verify old
+	// is present, record usage, and bump SessionRevision/Consumed only so
+	// StagingGeneration and SharedGeneration remain both consistent and flat.
+	if v := m.exactView(); v != nil && v.test == "" && new != nil && !new.IsProtocolPhase() && sameOutsideMockValue(old, new) {
+		m.treesMu.RLock()
+		globalTree := m.unfiltered
+		m.treesMu.RUnlock()
+		if globalTree != nil && globalTree.hasSame(old.TestModeInfo, *old) {
+			if err := m.flagMockAsUsed(models.MockState{
+				Name:             new.Name,
+				Kind:             new.Kind,
+				Usage:            models.Updated,
+				IsFiltered:       new.TestModeInfo.IsFiltered,
+				SortOrder:        new.TestModeInfo.SortOrder,
+				Type:             new.Spec.Metadata["type"],
+				DataPlane:        dataPlaneTyped(new),
+				Lifetime:         new.TestModeInfo.Lifetime,
+				ReqTimestampMock: models.FormatMockTimestamp(new.Spec.ReqTimestampMock),
+				ResTimestampMock: models.FormatMockTimestamp(new.Spec.ResTimestampMock),
+				AnswerPlaced:     models.IsAnswerPlaced(new),
+				ReqBodyNoise:     reqBodyNoiseOf(new.Spec),
+				Variables:        variablesOf(new.Spec),
+				Clocks:           clocksOf(new.Spec),
+				Binds:            bindsOf(new.Spec),
+				LearnedAfterEnd:  m.learnedAfterEnd(old, new),
+			}, old.TestModeInfo.StagedSet); err != nil {
+				if errors.Is(err, errPreviousSet) {
+					return false
+				}
+				if m.logger != nil {
+					m.logger.Error("failed to flag mock as used", zap.Error(err))
+				}
+			}
+			m.noteKeptAnswer(new)
+			m.bumpSessionKind(new.Kind)
+			m.bumpConsumed(new.Kind)
+			return true
+		}
 	}
 	claimUnscoped := false
 	if trackUnscoped && new != nil && new.Name != "" && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() &&
@@ -6431,6 +6599,15 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	// view may hide (noteKeptAnswer).
 	if updatedGlobal {
 		m.noteKeptAnswer(new)
+		if trackUnscoped && !claimUnscoped && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() {
+			usedName := ""
+			if new != nil && new.Name != "" {
+				usedName = new.Name
+			} else if old != nil {
+				usedName = old.Name
+			}
+			m.markUnscopedKeptUsed(usedName)
+		}
 		if w := m.activeUnfilteredWindow(); w != nil {
 			w.NoteUpdate(old, new)
 		}
@@ -7669,15 +7846,15 @@ func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, t
 	// lock takes, and the tier may run holding it. Outside a test window
 	// (v.test == ""), prepareOutside also seeds the outside state for boot
 	// consumption/restoration without building it on in-test reusable calls.
-	if provenswitch.ExactMatching() {
-		if m.exact.learnEnded.Load() {
-			m.prepareOutside()
-		} else if v := m.exactView(); v != nil && v.test == "" {
-			m.prepareOutside()
-		}
+	learnEndedAtEntry := m.exact.learnEnded.Load()
+	epochAtEntry := m.stagingEpoch.Load()
+	if learnEndedAtEntry && provenswitch.ExactMatching() {
+		m.prepareOutside()
+	} else if v := m.exactView(); v != nil && v.test == "" {
+		m.prepareOutside()
 	}
-	return m.consumeValueAtOpt(mock, false, restoreDoorUsage, g, true, func(mk models.Mock) bool {
-		return m.markUsedTierWithTrack(mk, trackUnscoped)
+	return m.consumeValueAtOptEpoch(mock, false, restoreDoorUsage, g, epochAtEntry, true, func(mk models.Mock) bool {
+		return m.markUsedTierWithTrack(mk, trackUnscoped, learnEndedAtEntry)
 	})
 }
 
@@ -7686,14 +7863,17 @@ func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, t
 // never gets here, so a test's own mock, which the staging does not hold, is
 // never read against the staging.
 func (m *MockManager) markUsedTier(mock models.Mock) bool {
-	return m.markUsedTierWithTrack(mock, m.exact.scopedSuite.Load())
+	return m.markUsedTierWithTrack(mock, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load())
 }
 
-func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped bool) bool {
+func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, learnEndedAtEntry bool) bool {
 	if mock.Name == "" {
 		return false
 	}
 	if m.stalePooled(&mock) {
+		return false
+	}
+	if !learnEndedAtEntry && provenswitch.ExactMatching() && m.exact.learnEnded.Load() {
 		return false
 	}
 	learned, ok := m.learnedAfterEndPrepared(&mock)
@@ -7754,6 +7934,9 @@ func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped bool
 		m.noteAnswered(mock)
 	} else {
 		m.noteKeptAnswer(&mock)
+	}
+	if trackUnscoped && !claimUnscoped && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() {
+		m.markUnscopedKeptUsed(mock.Name)
 	}
 	return true
 }

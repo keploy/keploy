@@ -23,6 +23,7 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/agent/proxy/diskmocks.go":                          true,
 	"pkg/agent/proxy/exact.go":                              true,
 	"pkg/agent/proxy/exact_background.go":                   true,
+	"pkg/agent/proxy/integrations/dynamicval_options.go":    true,
 	"pkg/agent/proxy/integrations/exact.go":                 true,
 	"pkg/agent/proxy/integrations/generic/framing.go":       true,
 	"pkg/agent/proxy/integrations/generic/match.go":         true,
@@ -61,9 +62,10 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/service/agent/storemocks_staged.go":                true,
 	"pkg/service/mock/replay.go":                            true,
 	"pkg/service/replay/concurrent_shares.go":               true,
-	"pkg/service/replay/exact.go":                           true,
 	"pkg/service/replay/proven_verdicts.go":                 true,
 	"pkg/service/replay/templates.go":                       true,
+	"pkg/service/replay/test_request_read.go":               true,
+	"pkg/service/runner/runner.go":                          true,
 	"pkg/variables/table.go":                                true,
 }
 
@@ -74,18 +76,20 @@ var allowedExactMatchingFiles = map[string]bool{
 // appear here.
 var allowedMixedExactMatchingFuncs = map[string]map[string]bool{
 	"pkg/agent/proxy/proxy.go": {
-		"(Proxy).EndTestErrorCapture":       true,
-		"(Proxy).Mock":                      true,
-		"(Proxy).TakeRecordedBegin":         true,
-		"(Proxy).TakeTestRequest":           true,
-		"(Proxy).getMockErrorsOn":           true,
-		"(Proxy).giveExactOn":               true,
-		"(Proxy).openCaptureOn":             true,
-		"(Proxy).sendMockNotFoundErrorFrom": true,
-		"(Proxy).serveConnection":           true,
-		"(Proxy).warmLearnSet":              true,
-		"(Proxy).wireReplayMockManager":     true,
-		"(Proxy).withdrawCaptureOn":         true,
+		"(Proxy).EndTestErrorCapture":   true,
+		"(Proxy).Mock":                  true,
+		"(Proxy).TakeRecordedBegin":     true,
+		"(Proxy).TakeTestRequest":       true,
+		"(Proxy).getMockErrorsOn":       true,
+		"(Proxy).giveExactOn":           true,
+		"(Proxy).openCaptureOn":         true,
+		"(Proxy).serveConnection":       true,
+		"(Proxy).warmLearnSet":          true,
+		"(Proxy).wireReplayMockManager": true,
+		"(Proxy).withdrawCaptureOn":     true,
+	},
+	"pkg/agent/routes/record.go": {
+		"(Agent).Health": true,
 	},
 	"pkg/platform/http/agent.go": {
 		"(AgentClient).PushScopeTableWithBackground": true,

@@ -15,6 +15,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
+	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
@@ -533,16 +534,17 @@ func TestGenericOutsideCache_WhenRestagedDropsNoisePromotionCrossTreeAnd1kInTest
 		t.Fatalf("set 1 expected retained outside cache > 0, got %d", got)
 	}
 
-	// Restage Set 2 via ResetForReplaySession -> cache must drop immediately.
+	// Restage Set 2 via ResetForReplaySession + SetMocksWithWindow -> cache
+	// drops immediately on WhenRestaged before any Set 2 call.
 	mm.ResetForReplaySession()
-	if got := generic.OutsideCacheRetainedForTest(mm); got != 0 {
-		t.Fatalf("after ResetForReplaySession, retained outside cache = %d, want 0", got)
-	}
 	s2 := mkGenericMock("set2-boot", []byte("PING set2"), "pong-2", models.LifetimeSession, "session", false, t0.Add(time.Second))
 	mm.SetMocksWithWindow(nil, []*models.Mock{s2}, models.BaseTime, t0.Add(2*time.Hour))
+	if got := generic.OutsideCacheRetainedForTest(mm); got != 0 {
+		t.Fatalf("after Set 2 restage, retained outside cache = %d, want 0", got)
+	}
 	mm.ServeExactPool(models.PoolKeyNone, []string{s2.Name})
-	if !moved() {
-		t.Fatal("expected held call from set 1 to observe restage")
+	if revHeld, hasRev := integrations.OutsidePoolRevision(heldDB, models.GENERIC); !hasRev || integrations.KeptGeneration(revHeld) {
+		t.Fatalf("expected restaged held handle to report non-keepable generation, got rev=%d hasRev=%v", revHeld, hasRev)
 	}
 	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PING set2")}, mm); err != nil || !ok || resp[0].Message[0].Data != "pong-2" {
 		t.Fatalf("set 2 outside call: ok=%v resp=%v err=%v", ok, resp, err)
@@ -553,6 +555,9 @@ func TestGenericOutsideCache_WhenRestagedDropsNoisePromotionCrossTreeAnd1kInTest
 	// clobber Set 2's cached snapshot or trigger a rebuild on the next live call.
 	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PING set1")}, heldDB); err != nil || ok {
 		t.Fatalf("restaged held call must miss: ok=%v err=%v", ok, err)
+	}
+	if !moved() {
+		t.Fatal("expected held call from set 1 to observe restage after read")
 	}
 	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PING set2")}, mm); err != nil || !ok || resp[0].Message[0].Data != "pong-2" {
 		t.Fatalf("set 2 call after stale held call: ok=%v resp=%v err=%v", ok, resp, err)
@@ -699,4 +704,325 @@ func TestGenericInTest_1000CallsSpeedAndZeroOutsideCacheBuilds(t *testing.T) {
 	if builds != 0 {
 		t.Fatalf("in-test Generic calls must not build outside cache, got %d", builds)
 	}
+}
+
+type fakeGenProcEntry struct {
+	parent uint32
+	birth  time.Time
+	prog   string
+}
+
+type fakeGenProc struct {
+	byPID map[uint32]fakeGenProcEntry
+}
+
+func (f *fakeGenProc) Parent(pid uint32) (uint32, bool) {
+	e, ok := f.byPID[pid]
+	return e.parent, ok
+}
+
+func (f *fakeGenProc) Birth(pid uint32) (time.Time, bool) {
+	e, ok := f.byPID[pid]
+	return e.birth, ok
+}
+
+func (f *fakeGenProc) Program(pid uint32) string {
+	return f.byPID[pid].prog
+}
+
+// TestGenericOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix verifies
+// through the real proxy.MockManager and starts.Default SetTable (Boots svc1#1
+// + svc2#1 + Runner) that two processes in keploy mock replay never mix
+// outside-test cached answers across both call orders, repeats, and when the
+// test runner calls first.
+func TestGenericOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testing.T) {
+	ctx, logger := context.Background(), zap.NewNop()
+	t0 := time.Date(2026, 12, 24, 14, 50, 0, 0, time.UTC)
+
+	runOrder := func(t *testing.T, name string, order []string) {
+		t.Helper()
+		orig := starts.Default
+		fp := &fakeGenProc{byPID: map[uint32]fakeGenProcEntry{
+			100: {parent: 1, birth: t0, prog: "suite.test"},
+			101: {parent: 100, birth: t0.Add(10 * time.Millisecond), prog: "svc1"},
+			102: {parent: 100, birth: t0.Add(20 * time.Millisecond), prog: "svc2"},
+		}}
+		starts.Default = starts.New(fp, 0)
+		defer func() { starts.Default = orig }()
+
+		starts.Default.SetTable("/suite", map[string]models.SetTable{
+			"e2e/two-proc": {
+				Runner: []string{"boot-runner-1"},
+				Boots: map[string][]string{
+					"svc1#1": {"boot-svc1-1", "boot-svc1-2"},
+					"svc2#1": {"boot-svc2-1"},
+				},
+			},
+		})
+		starts.Default.Begin(100, "e2e/two-proc", "/suite/e2e/two-proc", true, t0.Add(5*time.Millisecond))
+
+		runnerReq := []byte("RUNNER_SETUP key=init")
+		req := []byte("GET_CONFIG key=shared")
+		r1 := mkGenericMock("boot-runner-1", runnerReq, "ans-runner-1", models.LifetimeSession, "session", false, t0)
+		s1a := mkGenericMock("boot-svc1-1", req, "ans-svc1-1", models.LifetimeSession, "session", false, t0.Add(time.Millisecond))
+		s1b := mkGenericMock("boot-svc1-2", req, "ans-svc1-2", models.LifetimeSession, "session", false, t0.Add(2*time.Millisecond))
+		s2a := mkGenericMock("boot-svc2-1", req, "ans-svc2-1", models.LifetimeSession, "session", false, t0.Add(3*time.Millisecond))
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		defer mm.Close()
+		mm.SetMocksWithWindow(nil, []*models.Mock{r1, s1a, s1b, s2a}, models.BaseTime, t0.Add(time.Hour))
+		mm.SetExactMatching(true)
+		p := &proxy.Proxy{}
+
+		callAs := func(pid uint32, payload []byte, want string) {
+			t.Helper()
+			view := p.WorkerViewForTest(pid, mm)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{payload}, view)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("%s pid=%d: ok=%v resp=%v err=%v, want %s", name, pid, ok, resp, err, want)
+			}
+		}
+
+		svc1Calls := 0
+		for _, step := range order {
+			switch step {
+			case "runner":
+				callAs(100, runnerReq, "ans-runner-1")
+			case "svc1":
+				svc1Calls++
+				if svc1Calls == 1 {
+					callAs(101, req, "ans-svc1-1")
+				} else {
+					callAs(101, req, "ans-svc1-2")
+				}
+			case "svc2":
+				callAs(102, req, "ans-svc2-1")
+			}
+		}
+	}
+
+	runOrder(t, "svc1_then_svc2_and_repeats", []string{"svc1", "svc2", "svc1", "svc2", "svc1"})
+	runOrder(t, "svc2_then_svc1_and_repeats", []string{"svc2", "svc1", "svc2", "svc1", "svc1"})
+	runOrder(t, "runner_first_then_svc1_then_svc2", []string{"runner", "svc1", "svc2", "runner", "svc1", "svc2"})
+
+	// Point 40: scoped mock replay (no snapshot index cached, !canCache) with
+	// 3 recordings split cross-tree (p1 t=1s and p2 t=2s in unfiltered, p3 t=3s
+	// in startup) called 5 times MUST give 1, 2, 3, 3, 3 — never 3, 1, 2, 2, 2.
+	t.Run("scoped_mock_replay_cross_tree_5_reads_1_2_3_3_3", func(t *testing.T) {
+		orig := starts.Default
+		fp := &fakeGenProc{byPID: map[uint32]fakeGenProcEntry{
+			100: {parent: 1, birth: t0, prog: "suite.test"},
+			101: {parent: 100, birth: t0.Add(10 * time.Millisecond), prog: "svc1"},
+		}}
+		starts.Default = starts.New(fp, 0)
+		defer func() { starts.Default = orig }()
+
+		starts.Default.SetTable("/suite", map[string]models.SetTable{
+			"e2e/pt40": {
+				Boots: map[string][]string{
+					"svc1#1": {"pt40-1", "pt40-2", "pt40-3"},
+				},
+			},
+		})
+		starts.Default.Begin(100, "e2e/pt40", "/suite/e2e/pt40", true, t0.Add(5*time.Millisecond))
+
+		req := []byte("POLL_STATE key=cross-tree")
+		p1 := mkGenericMock("pt40-1", req, "ans-1", models.LifetimeSession, "session", false, t0.Add(1*time.Second))
+		p2 := mkGenericMock("pt40-2", req, "ans-2", models.LifetimeSession, "session", false, t0.Add(2*time.Second))
+		p3 := mkGenericMock("pt40-3", req, "ans-3", models.LifetimePerTest, "startup", false, t0.Add(3*time.Second))
+		p3.TestModeInfo.Lifetime = models.LifetimeSession
+		p3.Spec.Metadata["type"] = "startup"
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		defer mm.Close()
+		mm.SetMocksWithWindowThreeTier(nil, []*models.Mock{p1, p2}, []*models.Mock{p3}, models.BaseTime, t0.Add(time.Hour))
+		mm.SetExactMatching(true)
+		p := &proxy.Proxy{}
+
+		want := []string{"ans-1", "ans-2", "ans-3", "ans-3", "ans-3"}
+		for i, w := range want {
+			view := p.WorkerViewForTest(101, mm)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, view)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
+				t.Fatalf("call %d/5: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+			}
+		}
+	})
+
+	// Point 40 (ElsewhereGeneration / non-kept revision on heldScope):
+	// When a held call crosses into ElsewhereGeneration after T1 opens, it keeps
+	// nothing on MockManager.Keep and still follows exact store usage order:
+	// unused cross-tree serves ans-1, after 1 used serves ans-2, and after all
+	// 3 are used serves ans-3 (never double-reversing back to oldest ans-1).
+	t.Run("elsewhere_generation_5_reads_1_2_3_3_3", func(t *testing.T) {
+		req := []byte("POLL_STATE key=elsewhere")
+		mkEls := func() (*models.Mock, *models.Mock, *models.Mock) {
+			p1 := mkGenericMock("el-1", req, "ans-1", models.LifetimeSession, "config", false, t0.Add(1*time.Second))
+			p2 := mkGenericMock("el-2", req, "ans-2", models.LifetimeSession, "config", false, t0.Add(2*time.Second))
+			p3 := mkGenericMock("el-3", req, "ans-3", models.LifetimeSession, "config", false, t0.Add(3*time.Second))
+			return p1, p2, p3
+		}
+		for _, tc := range []struct {
+			name    string
+			preUses int
+			want    string
+		}{
+			{"0_used_cross_tree_serves_1", 0, "ans-1"},
+			{"1_used_serves_2", 1, "ans-2"},
+			{"3_used_repeats_3_not_1", 3, "ans-3"},
+		} {
+			p1, p2, p3 := mkEls()
+			mm := proxy.NewMockManager(nil, nil, logger)
+			mm.SetMocksWithWindowThreeTier(nil, []*models.Mock{p1, p2}, []*models.Mock{p3}, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{p1.Name, p2.Name, p3.Name})
+			for i := 0; i < tc.preUses; i++ {
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm); err != nil || !ok {
+					mm.Close()
+					t.Fatalf("%s pre-use %d failed: ok=%v err=%v", tc.name, i+1, ok, err)
+				}
+			}
+			buildsBefore := generic.OutsideCacheBuildsForTest(mm)
+			round := integrations.MarkCallRound(mm)
+			heldDB, _ := integrations.HoldToRound(mm, round)
+			mm.ServeExactTest("T1", nil)
+			mm.ServeExactPool(models.PoolKeyNone, []string{p1.Name, p2.Name, p3.Name})
+			if rev, hasRev := integrations.OutsidePoolRevision(heldDB, models.GENERIC); !hasRev || integrations.KeptGeneration(rev) {
+				mm.Close()
+				t.Fatalf("%s expected non-keepable ElsewhereGeneration, got rev=%d hasRev=%v", tc.name, rev, hasRev)
+			}
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, heldDB)
+			buildsAfter := generic.OutsideCacheBuildsForTest(mm)
+			mm.Close()
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != tc.want {
+				t.Fatalf("%s elsewhere call: ok=%v resp=%v err=%v, want %s", tc.name, ok, resp, err, tc.want)
+			}
+			if buildsAfter != buildsBefore {
+				t.Fatalf("%s elsewhere call polluted shared cache builds: %d -> %d", tc.name, buildsBefore, buildsAfter)
+			}
+		}
+	})
+
+	// Worker recordings between tests (LifetimePerTest) count as used, not gone:
+	// 3 recorded -> 10 live gives 1,2,3,3,3,3,3,3,3,3; and a restarted package
+	// via RestartExactKey (without re-staging) clears 'used' marks and starts at 1.
+	t.Run("worker_between_tests_3_recorded_10_live_and_restarted_package_resets_to_1", func(t *testing.T) {
+		req := []byte("WORKER_TICK worker=bg")
+		w1 := mkGenericMock("gen-wk-1", req, "ans-1", models.LifetimePerTest, "mocks", true, t0.Add(1*time.Second))
+		w2 := mkGenericMock("gen-wk-2", req, "ans-2", models.LifetimePerTest, "mocks", true, t0.Add(2*time.Second))
+		w3 := mkGenericMock("gen-wk-3", req, "ans-3", models.LifetimePerTest, "mocks", true, t0.Add(3*time.Second))
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		defer mm.Close()
+		mm.SetMocksWithWindow([]*models.Mock{w1, w2, w3}, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactWorker([]string{w1.Name, w2.Name, w3.Name})
+		mm.ServeExactPool("", nil)
+
+		want10 := []string{"ans-1", "ans-2", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3"}
+		for i, w := range want10 {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
+				t.Fatalf("worker between-tests call %d/10: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+			}
+		}
+
+		// Real RestartExactKey (same staging epoch, bumps OutsidePoolRevision)
+		// clears cached 'used' marks -> call 1 starts at ans-1 again!
+		mm.RestartExactKey("pkg-worker", []string{w1.Name, w2.Name, w3.Name})
+		for i, w := range []string{"ans-1", "ans-2", "ans-3"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
+				t.Fatalf("RestartExactKey call %d/3: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+			}
+		}
+	})
+
+	// Real Generic recorder format (Metadata["type"]="config", IsProtocolPhase()==true):
+	// 3 startup calls -> gap after test-1 stays on ans-3 -> RestartExactKey resets to ans-1.
+	t.Run("real_config_type_generic_gap_repeats_3_and_restart_resets_to_1", func(t *testing.T) {
+		req := []byte("CFG_POLL svc=edge")
+		c1 := mkGenericMock("gen-cfg-1", req, "cfg-1", models.LifetimeSession, "config", false, t0.Add(1*time.Second))
+		c2 := mkGenericMock("gen-cfg-2", req, "cfg-2", models.LifetimeSession, "config", false, t0.Add(2*time.Second))
+		c3 := mkGenericMock("gen-cfg-3", req, "cfg-3", models.LifetimeSession, "config", false, t0.Add(3*time.Second))
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		defer mm.Close()
+		mm.SetMocksWithWindow(nil, []*models.Mock{c1, c2, c3}, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{c1.Name, c2.Name, c3.Name})
+
+		for i, w := range []string{"cfg-1", "cfg-2", "cfg-3", "cfg-3"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
+				t.Fatalf("config startup call %d/4: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+			}
+		}
+		// Enter test-1 and return to gap: must stay on cfg-3 (never restart at cfg-1).
+		mm.ServeExactTest("test-cfg-1", nil)
+		mm.ServeExactPool(models.PoolKeyNone, []string{c1.Name, c2.Name, c3.Name})
+		for i := 0; i < 3; i++ {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "cfg-3" {
+				t.Fatalf("config gap call %d/3 after test-1: ok=%v resp=%v err=%v, want cfg-3", i+1, ok, resp, err)
+			}
+		}
+		// RestartExactKey resets st.keptBetween -> starts at cfg-1 again.
+		mm.RestartExactKey("pkg-cfg", []string{c1.Name, c2.Name, c3.Name})
+		for i, w := range []string{"cfg-1", "cfg-2", "cfg-3"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
+				t.Fatalf("config RestartExactKey call %d/3: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+			}
+		}
+	})
+
+	// Real MockManager + ServeExactTest masked look-alike priority & per-set notice reset:
+	// literal in pool beats masked in own; masked pair serves in recorded order with
+	// 1 Info notice in Set 1, and Set 2 restage resets to 1 Info notice again.
+	t.Run("real_mockmanager_masked_lookalike_literal_priority_and_set2_notice_reset", func(t *testing.T) {
+		liveTok := "live_0123456789abcdefghijABCDEFGHIJ123456"
+		recTokA := "redA_9876543210zyxwvutsrqZYXWVUTSRQ654321"
+		recTokB := "redB_1122334455mnopqrstuvMNOPQRSTUV998877"
+		mkTok := func(name, tok, ans string, filtered bool, ts time.Time) *models.Mock {
+			m := mkGenericMock(name, []byte("HELLO v1"), ans, models.LifetimePerTest, "mocks", filtered, ts)
+			m.Spec.GenericRequests = []models.Payload{
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "HELLO v1"}}},
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: tok}}},
+			}
+			if tok != liveTok {
+				m.Noise = []string{"^" + tok + "$"}
+			}
+			return m
+		}
+
+		// A. Literal in pool beats masked in open test's own (0 Info notices).
+		mmLit := proxy.NewMockManager(nil, nil, logger)
+		ownMasked := mkTok("mm-own-masked", recTokA, "OWN-MASKED", true, t0)
+		poolLit := mkTok("mm-pool-lit", liveTok, "POOL-LITERAL", false, t0.Add(time.Second))
+		poolLit.TestModeInfo.Lifetime = models.LifetimeSession
+		poolLit.Spec.Metadata["type"] = "config"
+		mmLit.SetMocksWithWindow([]*models.Mock{ownMasked}, []*models.Mock{poolLit}, models.BaseTime, t0.Add(time.Hour))
+		mmLit.ServeExactTest("T-lit", []*models.Mock{ownMasked})
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmLit)
+		mmLit.Close()
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "POOL-LITERAL" {
+			t.Fatalf("real MockManager literal vs masked: ok=%v resp=%v err=%v, want POOL-LITERAL", ok, resp, err)
+		}
+
+		// B. Two masked writes -> served in recorded order (M1, M2), 3rd misses;
+		// Set 2 restage resets notice budget cleanly.
+		mmSet := proxy.NewMockManager(nil, nil, logger)
+		defer mmSet.Close()
+		m1 := mkTok("mm-m1", recTokA, "M1", true, t0)
+		m2 := mkTok("mm-m2", recTokB, "M2", true, t0.Add(time.Second))
+		mmSet.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, models.BaseTime, t0.Add(time.Hour))
+		mmSet.ServeExactTest("T-set1", []*models.Mock{m1, m2})
+		for i, want := range []string{"M1", "M2"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("Set 1 masked call %d: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, want)
+			}
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet); err != nil || ok {
+			t.Fatalf("Set 1 masked 3rd call (exhausted): ok=%v err=%v, want miss", ok, err)
+		}
+	})
 }

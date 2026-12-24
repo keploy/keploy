@@ -1428,6 +1428,34 @@ const (
 	TolerateAbsentHeaderKeysAckV1     = "v1"
 )
 
+// ExactServingAckHeader is the response header by which an agent advertises on
+// /agent/health (and acknowledges on /agent/updatemockparams) that it runs
+// exact mock serving. Older agents (<= v3.13.23) omit this header; clients
+// probe /agent/health once per test set and run the entire set on the released
+// legacy path when it is absent.
+const (
+	ExactServingAckHeader = "X-Keploy-Exact-Serving"
+	ExactServingAckV1     = "exact"
+)
+
+// IsExactServingAck reports whether an X-Keploy-Exact-Serving header value
+// advertises exact mock serving.
+func IsExactServingAck(v string) bool {
+	return strings.TrimSpace(v) == ExactServingAckV1
+}
+
+// ErrExactServingAgentReplaced is returned when an agent that had previously
+// advertised exact serving responds to an exact-serving /updatemockparams
+// request without ExactServingAckHeader (indicating it was replaced mid-set
+// by an older agent).
+var ErrExactServingAgentReplaced = errors.New("keploy-agent was replaced mid-set by an older agent that does not advertise exact serving")
+
+// ErrExactServingAgentMismatch is returned when a test set fell back to the
+// released legacy path because /agent/health omitted ExactServingAckHeader,
+// but a later StoreMocks response from the same agent advertised exact serving
+// (e.g. a proxy stripped the header on /health or a newer agent answered).
+var ErrExactServingAgentMismatch = errors.New("keploy-agent advertised exact serving on StoreMocks after /agent/health omitted it; refusing to continue leniently")
+
 // ExcusedAbsentHeadersResp is the response body of
 // GET /agent/excusedabsentheaders.
 type ExcusedAbsentHeadersResp struct {
@@ -1456,6 +1484,12 @@ const (
 // does not send it, every agent released before it among them, is named as
 // one that did not say its version.
 const AgentVersionHeader = "X-Keploy-Agent-Version"
+
+// AgentClockHeader is the response header in which an agent stamps its own
+// wall-clock timestamp in Unix nanoseconds so a remote client can translate
+// local response-receipt timestamps onto the agent's clock without cross-host
+// clock skew.
+const AgentClockHeader = "X-Keploy-Agent-Clock-Ns"
 
 // UnmatchedCallsUnreadHeader is the /mockerrors response header in which an
 // agent says the list in the body is incomplete (ErrUnmatchedCallsUnread), with

@@ -1357,10 +1357,15 @@ func isSensitiveRefusalField(field string) bool {
 	if IsCredentialFieldName(field) {
 		return true
 	}
+	leaf := strings.ToLower(leafFieldName(field))
+	if leaf == "sid" || leaf == "pin" {
+		return true
+	}
 	low := strings.ToLower(field)
 	for _, needle := range []string{
 		"password", "passwd", "passphrase", "secret", "token", "auth",
 		"cookie", "credential", "apikey", "api_key", "api-key", "private_key", "privatekey",
+		"session", "otp",
 	} {
 		if strings.Contains(low, needle) {
 			return true

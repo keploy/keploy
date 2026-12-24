@@ -25,6 +25,7 @@ import (
 func TestTheSetsOutsideTestMissesFailNothingInEitherMode(t *testing.T) {
 	dns := models.UnmatchedCall{Protocol: "DNS", ActualSummary: "A db.example.", BeforeSet: true}
 	call := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /config", BeforeSet: true}
+	lateInTest := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "POST /charge", Late: true, MadeIn: "test-1"}
 	answered := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /ok", BeforeSet: true, Answer: "by_kind"}
 	lateDNS := models.UnmatchedCall{Protocol: "DNS", ActualSummary: "A late.example."}
 	lateCall := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /late"}
@@ -32,7 +33,7 @@ func TestTheSetsOutsideTestMissesFailNothingInEitherMode(t *testing.T) {
 	lateAnswered := models.UnmatchedCall{Protocol: "HTTP", ActualSummary: "GET /late-ok", Answer: "by_kind"}
 
 	var s setCalls
-	if rest := s.take([]models.UnmatchedCall{dns, call, answered}); len(rest) != 0 {
+	if rest := s.take([]models.UnmatchedCall{dns, call, lateInTest, answered}); len(rest) != 0 {
 		t.Fatalf("the first test's read kept %+v as its own", rest)
 	}
 	s.keepAfter([]models.UnmatchedCall{lateDNS, lateCall, lateBackground, lateAnswered})
@@ -44,13 +45,13 @@ func TestTheSetsOutsideTestMissesFailNothingInEitherMode(t *testing.T) {
 		}
 		return out
 	}
-	if got, want := names(s.outside(false)), "A db.example.;GET /config;A late.example.;GET /late;GET /tick;"; got != want {
+	if got, want := names(s.outside(false)), "A db.example.;GET /config;POST /charge;A late.example.;GET /late;GET /tick;"; got != want {
 		t.Errorf("switch off: outside = %s, want %s", got, want)
 	}
-	if got, want := names(s.outside(true)), "A db.example.;A late.example.;GET /tick;"; got != want {
-		t.Errorf("switch on: outside = %s, want %s", got, want)
+	if got, want := names(s.outside(true)), "A db.example.;GET /config;A late.example.;GET /late;GET /tick;"; got != want {
+		t.Errorf("strict mode: outside = %s, want %s", got, want)
 	}
-	if got, want := names(s.failing()), "GET /config;"; got != want {
+	if got, want := names(s.failing()), "POST /charge;"; got != want {
 		t.Errorf("failing = %s, want %s", got, want)
 	}
 	s.reset()

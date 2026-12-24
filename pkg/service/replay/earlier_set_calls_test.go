@@ -158,6 +158,7 @@ func (h *earlierSetCallRecorder) all() []earlierSetCallTold {
 // fails the run, with the set it was made in and the set whose read returned
 // it, and of no other call.
 func TestEarlierSetCallsFailOnlyTheRunTheyWereReadIn(t *testing.T) {
+	provenOn(t, true)
 	core, logs := observer.New(zap.ErrorLevel)
 	rec := &earlierSetCallRecorder{}
 	r := &Replayer{logger: zap.New(core), hookImpl: rec}
@@ -344,6 +345,7 @@ func TestStart_AnEarlierSetsTestsLateCallFailsTheRunWithEverySetPassed(t *testin
 // the run fails with it, naming the set the agent counts back to and no test.
 // A count past the sets the run began names none.
 func TestAnEarlierSetsCallOfNoTestFailsTheRunNamingTheSetItWasMadeIn(t *testing.T) {
+	provenOn(t, true)
 	core, logs := observer.New(zap.ErrorLevel)
 	r := &Replayer{logger: zap.New(core)}
 	for _, set := range []string{"test-set-a", "test-set-b", "test-set-c"} {
@@ -568,6 +570,7 @@ func TestPlaceByTimePlacesACallAmongOneAttemptsTests(t *testing.T) {
 // the documented form, after and before naming that set's tests, and the
 // run's failure says where each was made.
 func TestAnEarlierSetsCallOfNoTestIsPlacedByTheAttemptThatMadeIt(t *testing.T) {
+	provenOn(t, true)
 	core, logs := observer.New(zap.ErrorLevel)
 	r := &Replayer{logger: zap.New(core)}
 	at0 := time.Date(2026, 11, 11, 6, 0, 0, 0, time.UTC)

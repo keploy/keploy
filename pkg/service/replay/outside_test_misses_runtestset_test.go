@@ -366,11 +366,9 @@ func TestRunTestSet_ASwitchOffSetEndReadWhoseBudgetRunsOutIsSaidAtWarn(t *testin
 }
 
 // A set whose application looked a name up and fetched its configuration as
-// it started, neither answered by a mock: with the switch off neither fails
-// anything, so the set passes and both are named outside every test, in its
-// report and its misses file; under the switch the fetch counts against a
-// test and fails the set (UnclaimedCalls), and only the lookup is named
-// outside every test. A call is in one list, never both.
+// it started, neither answered by a mock: neither fails a set whose tests
+// passed on their own calls, and both are named outside every test in its
+// report and its misses file (and never in UnclaimedCalls).
 func TestRunTestSet_AStartupFetchIsNamedOutsideEveryTestOnlyWhereItFailsNothing(t *testing.T) {
 	for _, proven := range []bool{false, true} {
 		t.Run(fmt.Sprintf("proven=%v", proven), func(t *testing.T) {
@@ -391,17 +389,11 @@ func TestRunTestSet_AStartupFetchIsNamedOutsideEveryTestOnlyWhereItFailsNothing(
 					t.Fatalf("test %s is %s with %+v; a start-up call is no test's", r.TestCaseID, r.Status, r.FailureInfo.UnmatchedCalls)
 				}
 			}
+			if status != models.TestSetStatusPassed || len(rep.UnclaimedCalls) != 0 {
+				t.Fatalf("status %s, unclaimed %+v; startup calls outside every test must not fail the set", status, rep.UnclaimedCalls)
+			}
 			wantShaped := "DNS A {}.{}.{}. @before_first_test;HTTP GET /{}/{} @before_first_test;"
 			wantWhole := "DNS A orders-db.staging.internal. ;HTTP GET /v1/config 10.20.30.40:8080;"
-			if proven {
-				if status != models.TestSetStatusFailed || len(rep.UnclaimedCalls) != 1 || rep.UnclaimedCalls[0].ActualSummary != "GET /v1/config" {
-					t.Fatalf("status %s, unclaimed %+v; under the switch the fetch fails the set", status, rep.UnclaimedCalls)
-				}
-				wantShaped = "DNS A {}.{}.{}. @before_first_test;"
-				wantWhole = "DNS A orders-db.staging.internal. ;"
-			} else if status != models.TestSetStatusPassed || len(rep.UnclaimedCalls) != 0 {
-				t.Fatalf("status %s, unclaimed %+v; with the switch off a start-up call fails nothing", status, rep.UnclaimedCalls)
-			}
 			if got := calledShaped(rep.OutsideTestMisses); got != wantShaped {
 				t.Fatalf("the report names %s outside every test, want %s", got, wantShaped)
 			}

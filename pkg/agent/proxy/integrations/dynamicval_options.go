@@ -455,16 +455,20 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 
 // isStreamingAnswerMock reports whether m represents a true streaming answer
 // that can deliver tokens incrementally before its response closes
-// (text/event-stream, ndjson, stream+json, HTTP StreamBody, gRPC, Kafka).
-// Single-piece answers (including HTTP long polls and SQS ReceiveMessage)
-// return false because they cannot have delivered a token before ending.
+// (text/event-stream, ndjson, stream+json, HTTP StreamBody, multi-message gRPC
+// stream, Kafka). Single-piece answers (including HTTP long polls, SQS
+// ReceiveMessage, and unary gRPC calls with 1 answer message) return false
+// because they cannot have delivered a token before ending.
 func isStreamingAnswerMock(m *models.Mock) bool {
 	if m == nil {
 		return false
 	}
 	switch m.Kind {
-	case models.GRPC_EXPORT, models.KAFKA:
+	case models.KAFKA:
 		return true
+	case models.GRPC_EXPORT:
+		return m.Spec.GRPCResp != nil &&
+			(len(m.Spec.GRPCResp.AdditionalMessages) > 0 || m.Spec.GRPCResp.OmittedMessages > 0)
 	}
 	if m.Spec.HTTPResp != nil {
 		if len(m.Spec.HTTPResp.StreamBody) > 0 {

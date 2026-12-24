@@ -1491,7 +1491,7 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, check func
 		return hi > diffLo && lo < diffHi
 	}
 	differs := func(sub string) bool {
-		return len(sub) <= MaxJWTLen && !strings.Contains(otherVal, sub) && check(sub)
+		return len(sub) <= MaxJWTLen && check(sub) && !strings.Contains(otherVal, sub)
 	}
 	for a := 0; a < n; a++ {
 		idx := delims[a]
@@ -4723,9 +4723,12 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	}
 
 	// (8) Plain words stay VerdictDifferent ONLY when BOTH sides are plain
-	// words (letters only, with optional space, '_' or '-' between words;
-	// zero digits on either side) or plain-word emails (letters only).
+	// words (letters only, including camelCase/PascalCase, with optional
+	// space, '_' or '-' between words; zero digits on either side), dotted
+	// event names with equal part count and equal first part, or plain-word
+	// emails (letters only).
 	if (isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
+		isDottedEventPair(recVal, liveVal) ||
 		isStrictPlainWordEmailPair(recVal, liveVal) {
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
@@ -4823,7 +4826,7 @@ func isPlainAlphaWord(s string) bool {
 		}
 	}
 	if !hasNonASCII {
-		return allLower || allUpper || titleCase
+		return allLower || allUpper || titleCase || isPascalOrCamelWord(s)
 	}
 	if !utf8.ValidString(s) {
 		return false
@@ -4850,28 +4853,37 @@ func isPlainAlphaWord(s string) bool {
 	return idx > 0 && (allLower || allUpper || titleCase)
 }
 
+func parseRecentEpoch10Or13(s string) (time.Time, int, bool) {
+	intPart, fracPart, hasDot := strings.Cut(s, ".")
+	if hasDot {
+		if len(fracPart) == 0 || len(fracPart) > 9 || !isAllDigits(fracPart) {
+			return time.Time{}, 0, false
+		}
+	}
+	if len(intPart) != 10 && len(intPart) != 13 {
+		return time.Time{}, 0, false
+	}
+	if !isAllDigits(intPart) {
+		return time.Time{}, 0, false
+	}
+	num, err := strconv.ParseInt(intPart, 10, 64)
+	if err != nil {
+		return time.Time{}, 0, false
+	}
+	if len(intPart) == 10 {
+		return time.Unix(num, 0).UTC(), 10, true
+	}
+	return time.UnixMilli(num).UTC(), 13, true
+}
+
 func isRecentEpoch10Or13Pair(recVal, liveVal string, opts Options) bool {
-	if len(recVal) != len(liveVal) || (len(recVal) != 10 && len(recVal) != 13) {
-		return false
-	}
-	if !isAllDigits(recVal) || !isAllDigits(liveVal) {
-		return false
-	}
 	if opts.RecordedAt.IsZero() {
 		return false
 	}
-	rNum, err1 := strconv.ParseInt(recVal, 10, 64)
-	lNum, err2 := strconv.ParseInt(liveVal, 10, 64)
-	if err1 != nil || err2 != nil {
+	rTime, rKind, ok1 := parseRecentEpoch10Or13(recVal)
+	lTime, lKind, ok2 := parseRecentEpoch10Or13(liveVal)
+	if !ok1 || !ok2 || rKind != lKind {
 		return false
-	}
-	var rTime, lTime time.Time
-	if len(recVal) == 10 {
-		rTime = time.Unix(rNum, 0).UTC()
-		lTime = time.Unix(lNum, 0).UTC()
-	} else {
-		rTime = time.UnixMilli(rNum).UTC()
-		lTime = time.UnixMilli(lNum).UTC()
 	}
 	now := opts.Now
 	if now.IsZero() {
@@ -4880,6 +4892,28 @@ func isRecentEpoch10Or13Pair(recVal, liveVal string, opts Options) bool {
 	const maxWindow = 400 * 24 * time.Hour
 	return !exceedsDuration(rTime.Sub(opts.RecordedAt), maxWindow) &&
 		!exceedsDuration(lTime.Sub(now), maxWindow)
+}
+
+func isDottedEventPair(recVal, liveVal string) bool {
+	if !strings.ContainsRune(recVal, '.') || !strings.ContainsRune(liveVal, '.') {
+		return false
+	}
+	rParts := strings.Split(recVal, ".")
+	lParts := strings.Split(liveVal, ".")
+	if len(rParts) < 2 || len(rParts) != len(lParts) {
+		return false
+	}
+	if rParts[0] != lParts[0] {
+		return false
+	}
+	for i := range rParts {
+		rp, lp := rParts[i], lParts[i]
+		if (!isPlainAlphaWord(rp) && !isStrictDelimitedAlphaPhrase(rp)) ||
+			(!isPlainAlphaWord(lp) && !isStrictDelimitedAlphaPhrase(lp)) {
+			return false
+		}
+	}
+	return true
 }
 
 // isStrictPlainWords reports whether s consists strictly of plain alphabetic
@@ -4990,9 +5024,39 @@ func isStrictPlainWordEmailPair(recVal, liveVal string) bool {
 	return isPlainEmail(recVal) && isPlainEmail(liveVal)
 }
 
+func splitKeyPieces(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		switch r {
+		case ':', '/', ';', ',', '|', ' ', '\t', '\r', '\n':
+			return true
+		}
+		return false
+	})
+}
+
 func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil && opts.SeenClear == nil {
 		return false
+	}
+	// When both values split into the same number of delimited pieces, compare
+	// piece by piece so swapped known IDs (e.g. follow:A:B vs follow:B:A) are
+	// detected even when both token sets are equal. Use set comparison when
+	// piece counts differ or when differing pieces contain nested encodings.
+	recPieces := splitKeyPieces(recVal)
+	livePieces := splitKeyPieces(liveVal)
+	if len(recPieces) >= 2 && len(recPieces) == len(livePieces) {
+		for i := range recPieces {
+			rp, lp := recPieces[i], livePieces[i]
+			if rp == lp {
+				continue
+			}
+			if len(rp) <= MaxJWTLen && isKnownRec(opts, rp) {
+				return true
+			}
+			if len(lp) <= MaxJWTLen && isKnownLive(opts, lp) {
+				return true
+			}
+		}
 	}
 	// Compare like with like: extract token sets from BOTH sides with the exact
 	// same extractKnownTokens function (which decodes percent-encoding, base64

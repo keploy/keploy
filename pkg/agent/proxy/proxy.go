@@ -2601,9 +2601,6 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Each staging stages the tracker's running set, though the set
 		// may have begun before m was made (Mock).
 		m.SetTrackerSetAt(p.learnTracker.SetAt)
-		if clk := p.appClockWithZone(); clk != nil {
-			m.SetAppClock(clk)
-		}
 		// Each serve is filed as the open test's own or the start-up's, or
 		// as neither (a worker: scope's, the background's), as m's view in
 		// force says: a call checked against the test's own recording is
@@ -2626,6 +2623,16 @@ func (p *Proxy) setMockManager(m *MockManager) {
 	}
 	p.sessionMu.Lock()
 	prev := p.mockManager
+	if m != nil {
+		// Propagate any pre-manager app clock and zone regardless of
+		// provenswitch.On(). Holding sessionMu linearizes with
+		// Proxy.SetAppClock (which stores appClockFn before reading
+		// p.mockManager under sessionMu.RLock), so a concurrent
+		// SetAppClock cannot be missed by a newly installed manager.
+		if clk := p.appClockWithZone(); clk != nil {
+			m.SetAppClock(clk)
+		}
+	}
 	p.mockManager = m
 	p.sessionMu.Unlock()
 	// A new session: no test worker is served on until the agent serves it
@@ -6526,6 +6533,9 @@ func (p *Proxy) appClockWithZone() func(time.Time) (time.Time, bool) {
 }
 
 func (p *Proxy) SetAppClock(f func(real time.Time) (time.Time, bool)) {
+	if p == nil {
+		return
+	}
 	p.learnTracker.SetAppClock(f)
 	if f == nil {
 		p.appClockFn.Store(nil)
@@ -7765,19 +7775,28 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			closedAfter = p.nonExactClosedTest
 			p.nonExactClosedTest = ""
 		}
+		exactStaged := w != &p.missWindow
+		if !exactStaged {
+			if m := p.getMockManager(); m != nil {
+				exactStaged = m.ExactServing()
+			} else {
+				exactStaged = closedAfter == ""
+			}
+		}
 		for _, err := range between {
-			// Under the proven switch a miss made between two tests, with no
-			// test's view serving, is the set's (betweenTestsMiss), and so is
-			// one made in the test whose read came before, which keploy
-			// decided after that read (lateInTestMiss): the test this window
-			// opens for begins only after it, and made neither. In non-exact
-			// mode after CloseActiveTestWindow closed the previous test's
-			// window, any miss that landed in the gap before this test opened
-			// is cut-off post-response tail contamination (betweenTestsMiss or
-			// lateInTestMiss) and is never blamed on this test. An earlier
-			// set's test's call (earlierSetMiss) or a late startup call
-			// (beforeSetMiss / markedBeforeFirstTest) keeps its own wrap: a
-			// read unwraps one alone.
+			// When the current set is staged with exact serving, a miss made
+			// between two tests (with no test's view serving) is the set's
+			// (betweenTestsMiss), and one made in the test whose read came
+			// before, decided after that read, is lateInTestMiss: the test this
+			// window opens for begins only after it, and made neither. When the
+			// set was NOT staged with exact serving (e.g. an older CLI talking
+			// to a new agent) and CloseActiveTestWindow closed the previous
+			// test's window, any non-carry-over miss that landed in the gap
+			// before this test opened is cut-off post-response tail
+			// contamination (betweenTestsMiss or lateInTestMiss) and is never
+			// blamed on this test. An earlier set's test's call (earlierSetMiss)
+			// or a late startup call (beforeSetMiss / markedBeforeFirstTest)
+			// keeps its own wrap: a read unwraps one alone.
 			_, isBefore := err.(beforeSetMiss)
 			_, isEarlier := err.(earlierSetMiss)
 			carryOver, isCarryOver := err.(carryOverMiss)
@@ -7785,17 +7804,17 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
-			case provenswitch.ExactMatching() && madeOutsideEveryTest(err):
+			case madeOutsideEveryTest(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = betweenTestsMiss{err}
-			case provenswitch.ExactMatching() && madeInATestView(err):
+			case exactStaged && madeInATestView(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = lateInTestMiss{err}
-			case !provenswitch.ExactMatching() && closedAfter != "":
+			case !exactStaged && closedAfter != "":
 				if isCarryOver {
 					err = carryOver.error
 				} else if madeInATestView(err) {
@@ -8134,6 +8153,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 				errs = append(errs, models.UnmatchedCall{
 					Instance:      parserErr.Instance,
 					At:            parserErr.MismatchReport.At,
+					ArrivalAt:     parserErr.MismatchReport.ArrivalAt,
 					Protocol:      parserErr.MismatchReport.Protocol,
 					ActualSummary: parserErr.MismatchReport.ActualSummary,
 					Operation:     parserErr.MismatchReport.Operation,
@@ -8255,13 +8275,26 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		// keploy test's read of a test's end (models.TestEndRead): a miss
 		// whose mark names another test was made in that one, and keploy
 		// decided it only after that test's end was read. It is the set's
-		// too, never the reading test's. An earlier set's test's call
-		// (earlierSetMiss) is no call of this set's.
+		// too, never the reading test's. Likewise, on a set-end read
+		// (models.SetEndRead), a non-held miss stamped under a test's view
+		// (Marked.Test != "" or MissInTest/MissExtraCall) is tagged Late so
+		// the replayer can classify it by the time the call was made against
+		// when that test's response was received. An earlier set's test's
+		// call (earlierSetMiss) is no call of this set's.
 		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.ExactMatching() || p.nonExactWindowClosing.Load())
+		setEndLate := !isBefore && !isEarlier && !isBetween && models.SetEndRead(ctx) && (provenswitch.ExactMatching() || p.nonExactWindowClosing.Load())
 		for i := first; i < len(errs); i++ {
-			if isLate || (madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) {
+			if isLate ||
+				(madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) ||
+				(setEndLate && errs[i].Answer == "" && !errs[i].Held && !errs[i].BeforeSet && !errs[i].Between && (errs[i].Marked.Test != "" || errs[i].Kind == models.MissInTest || errs[i].Kind == models.MissExtraCall)) {
 				errs[i].Late = true
-				errs[i].MadeIn = errs[i].Marked.Test
+				if errs[i].MadeIn == "" {
+					if errs[i].TrailsOf != "" {
+						errs[i].MadeIn = errs[i].TrailsOf
+					} else {
+						errs[i].MadeIn = errs[i].Marked.Test
+					}
+				}
 			}
 		}
 	}
@@ -8689,7 +8722,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
-		} else if !provenswitch.ExactMatching() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
+		} else if !m.ExactServing() && !madeOutsideEveryTest(proxyErr) && m.isCarryOverCandidate(proxyErr.MismatchReport) {
 			toSend = carryOverMiss{proxyErr}
 		}
 	}

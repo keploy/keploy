@@ -2529,23 +2529,67 @@ func TestPlainWordsStrictBothSides_RowsADAndOneMillionShortCodes(t *testing.T) {
 		})
 	}
 
-	// Both sides plain words (letters with space, '_' or '-') stay VerdictDifferent.
+	// Both sides plain words (letters with space, '_' or '-', including mixed-case
+	// camelCase/PascalCase words and phrases) stay VerdictDifferent.
 	for _, pair := range [][2]string{
 		{"pending", "shipped"},
 		{"IN_PROGRESS", "COMPLETED"},
 		{"credit-card", "bank-transfer"},
 		{"Alice Smith", "Bob Jones"},
 		{"alice@example.com", "bob@example.com"},
+		{"InProgress", "Completed"},
+		{"OrderPlaced", "OrderCancelled"},
+		{"readOnly", "readWrite"},
+		{"PaymentSucceeded", "PaymentFailed"},
+		{"OnHold", "InProgress"},
+		{"GetUser", "GetOrder"},
+		{"superAdmin", "viewer"},
+		{"Status InProgress now", "Status Completed now"},
+		{"order.created", "order.cancelled"},
+		{"payment.OrderPlaced", "payment.OrderCancelled"},
 	} {
-		v, _, _ := MatchFieldValueVerdict("status", pair[0], pair[1], opts)
+		ksWord := NewKnownSet()
+		ksWord.AddAnswer("acme")
+		ksWord.AddRequest(pair[0])
+		ksWord.Freeze()
+		wordOpts := Options{
+			RecordedAt:           t0,
+			Now:                  now,
+			IsKnownValue:         ksWord.FromOutside,
+			IsKnownRecordedValue: ksWord.InRecordedSet,
+		}
+		v, _, _ := MatchFieldValueVerdict("status", pair[0], pair[1], wordOpts)
 		require.Equal(t, VerdictDifferent, v, "both-plain-words (%q vs %q) must stay VerdictDifferent", pair[0], pair[1])
 	}
 
-	// 1,000,000 random 6-char & 8-char codes: at most 3.0% VerdictDifferent.
+	// Dotted non-event pairs (different first part, different part counts, or
+	// digits in segments, such as host names and file names) stay VerdictUnclear.
+	for _, pair := range [][2]string{
+		{"hostA.example.com", "hostB.example.com"},
+		{"report.pdf", "invoice.png"},
+		{"order.v1.created", "order.v2.created"},
+		{"order.created", "order.created.retry"},
+	} {
+		ksDot := NewKnownSet()
+		ksDot.AddAnswer("acme")
+		ksDot.AddRequest(pair[0])
+		ksDot.Freeze()
+		dotOpts := Options{
+			RecordedAt:           t0,
+			Now:                  now,
+			IsKnownValue:         ksDot.FromOutside,
+			IsKnownRecordedValue: ksDot.InRecordedSet,
+		}
+		v, _, _ := MatchFieldValueVerdict("target", pair[0], pair[1], dotOpts)
+		require.Equal(t, VerdictUnclear, v, "non-event dotted pair (%q vs %q) must stay VerdictUnclear", pair[0], pair[1])
+	}
+
+	// 1,000,000 random 6-char & 8-char codes (including letters-only mixed case): at most 3.0% VerdictDifferent.
 	rng := rand.New(rand.NewSource(20261224))
 	const total = 1_000_000
 	const base36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 	const upper32 = "0123456789ABCDEFGHJKLMNPQRSTVWXY"
+	const mixedAlpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	gen := func(alphabet string, n int) string {
 		var b [8]byte
 		for i := 0; i < n; i++ {
@@ -2557,16 +2601,18 @@ func TestPlainWordsStrictBothSides_RowsADAndOneMillionShortCodes(t *testing.T) {
 		name     string
 		alphabet string
 		length   int
+		pairs    int
 	}{
-		{"base36_len6", base36, 6},
-		{"base36_len8", base36, 8},
-		{"upper32_len6", upper32, 6},
-		{"upper32_len8", upper32, 8},
+		{"base36_len6", base36, 6, total / 4},
+		{"base36_len8", base36, 8, total / 4},
+		{"upper32_len6", upper32, 6, total / 4},
+		{"upper32_len8", upper32, 8, total / 4},
+		{"mixed_alpha_len6", mixedAlpha, 6, total / 4},
+		{"mixed_alpha_len8", mixedAlpha, 8, total / 4},
 	} {
 		t.Run("one_million_"+cfg.name, func(t *testing.T) {
 			diffCount := 0
-			const perSet = total / 4
-			for i := 0; i < perSet; i++ {
+			for i := 0; i < cfg.pairs; i++ {
 				r := gen(cfg.alphabet, cfg.length)
 				l := gen(cfg.alphabet, cfg.length)
 				if r == l {
@@ -2576,10 +2622,10 @@ func TestPlainWordsStrictBothSides_RowsADAndOneMillionShortCodes(t *testing.T) {
 					diffCount++
 				}
 			}
-			pct := float64(diffCount) * 100.0 / float64(perSet)
-			t.Logf("CODES_1M_ROW kind=%s pairs=%d different=%d pct=%.3f%%", cfg.name, perSet, diffCount, pct)
+			pct := float64(diffCount) * 100.0 / float64(cfg.pairs)
+			t.Logf("CODES_1M_ROW kind=%s pairs=%d different=%d pct=%.3f%%", cfg.name, cfg.pairs, diffCount, pct)
 			if pct > 3.0 {
-				t.Fatalf("%s different rate %.3f%% exceeds 3.0%% cap (%d/%d)", cfg.name, pct, diffCount, perSet)
+				t.Fatalf("%s different rate %.3f%% exceeds 3.0%% cap (%d/%d)", cfg.name, pct, diffCount, cfg.pairs)
 			}
 		})
 	}
@@ -2607,16 +2653,42 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 		IsKnownRecordedValue: ks.InRecordedSet,
 	}
 
-	// 13-digit & 10-digit epoch within 400 days -> VerdictUnclear regardless of field name.
+	// 13-digit & 10-digit epoch (including fractional seconds like 1766620799.999999)
+	// within 400 days -> VerdictUnclear regardless of field name.
+	recEndSecFrac := recEndSec + ".999999"
+	liveEndSecFrac := liveEndSec + ".999999"
 	for _, field := range []string{"lte", "gte", "from", "to", ""} {
 		vMs, _, _ := MatchFieldValueVerdict(field, recEndMs, liveEndMs, opts)
 		require.Equal(t, VerdictUnclear, vMs, "13-digit epoch ms in field %q must return VerdictUnclear", field)
 		vSec, _, _ := MatchFieldValueVerdict(field, recEndSec, liveEndSec, opts)
 		require.Equal(t, VerdictUnclear, vSec, "10-digit epoch sec in field %q must return VerdictUnclear", field)
+		vFrac, _, _ := MatchFieldValueVerdict(field, recEndSecFrac, liveEndSecFrac, opts)
+		require.Equal(t, VerdictUnclear, vFrac, "fractional epoch sec in field %q must return VerdictUnclear", field)
 	}
-	// Out-of-400-day 10-digit plain number stays VerdictDifferent.
+	// Out-of-400-day 10-digit plain number (int or fractional) stays VerdictDifferent.
 	vOldNum, _, _ := MatchFieldValueVerdict("account_no", "1000000001", "1000000002", opts)
 	require.Equal(t, VerdictDifferent, vOldNum)
+	vOldFrac, _, _ := MatchFieldValueVerdict("account_no", "1000000001.5", "1000000002.5", opts)
+	require.Equal(t, VerdictDifferent, vOldFrac)
+
+	// Swapped known IDs inside a single delimited key (follow:A:B vs follow:B:A)
+	// must be caught by piece-by-piece comparison -> VerdictDifferent.
+	ksSwap := NewKnownSet()
+	ksSwap.AddAnswer("usr_alpha_991122")
+	ksSwap.AddAnswer("usr_beta_334455")
+	ksSwap.AddRequest("follow:usr_alpha_991122:usr_beta_334455")
+	ksSwap.Freeze()
+	swapOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksSwap.FromOutside,
+		IsKnownRecordedValue: ksSwap.InRecordedSet,
+	}
+	vSwap, _, _ := MatchFieldValueVerdict("key", "follow:usr_alpha_991122:usr_beta_334455", "follow:usr_beta_334455:usr_alpha_991122", swapOpts)
+	require.Equal(t, VerdictDifferent, vSwap, "swapped known IDs follow:A:B vs follow:B:A must return VerdictDifferent")
+	// Same key prefix with one known ID unchanged and one fresh unknown ID stays VerdictUnclear.
+	vSwapFresh, _, _ := MatchFieldValueVerdict("key", "follow:usr_alpha_991122:req_fresh_aaa111", "follow:usr_alpha_991122:req_fresh_bbb222", swapOpts)
+	require.Equal(t, VerdictUnclear, vSwapFresh, "unchanged known ID + fresh unknown ID must stay VerdictUnclear")
 
 	// Base64 of 16 bytes & raw non-printable 16-byte string probe KnownSet UUID text.
 	buyerHex := "1122334455664777888899aabbccddee"
@@ -2716,10 +2788,10 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 	require.Equal(t, VerdictAppMinted, vUUIDRepeat, "fresh UUID with RecClearCount>1 must stay VerdictAppMinted")
 	require.Equal(t, KindUUID, kUUIDRepeat)
 
-	// Small 4: Refusal messages for credential/token fields never leak raw values.
+	// Small 4: Refusal messages for credential/token/session/otp/pin fields never leak raw values.
 	secretA := "sk_live_SUPER_SECRET_KEY_AAAA11112222"
 	secretB := "sk_live_OTHER_SECRET_KEY_BBBB33334444"
-	for _, field := range []string{"api_key", "authorization", "access_token", "password", "client_secret"} {
+	for _, field := range []string{"api_key", "authorization", "access_token", "password", "client_secret", "session_id", "sid", "otp", "pin"} {
 		msg1 := RefusalMessageWithValues(field, secretA, secretB)
 		require.Contains(t, msg1, field)
 		require.NotContains(t, msg1, secretA)

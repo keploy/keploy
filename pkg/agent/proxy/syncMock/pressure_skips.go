@@ -99,6 +99,66 @@ func (m *SyncMockManager) NotRecordedUnderPressure() PressureSkips {
 	return out
 }
 
+// NoteSuppressedUnderPressure counts a captured test case left out on the
+// recording stream because memory pressure overlapped its capture window
+// (routes/record.go). Separate from NoteNotRecordedUnderPressure so callers
+// that already counted the request as seen do not double-count ingressSeen.
+// Nil-safe.
+func (m *SyncMockManager) NoteSuppressedUnderPressure() {
+	if m == nil {
+		return
+	}
+	m.suppressedUnderPressure.Add(1)
+}
+
+// SuppressedUnderPressure returns the cumulative count of captured test cases
+// suppressed on the recording stream due to overlapping memory pressure.
+// Nil-safe.
+func (m *SyncMockManager) SuppressedUnderPressure() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.suppressedUnderPressure.Load()
+}
+
+// NoteSuppressedUnderPressureForTC atomically counts at most one
+// memory-pressure suppression for test case name within the current
+// revokeEpoch (FIFO-bounded at maxDroppedTCNames under droppedMu). Both
+// ResolveKeptIfOpen (window give-up) and HandleIncoming (stream suppression)
+// call this single gate regardless of arrival order so a handed-on test case
+// is counted once whether HandleIncoming or ResolveKeptIfOpen runs first.
+// An empty name always increments. Nil-safe.
+func (m *SyncMockManager) NoteSuppressedUnderPressureForTC(name string) bool {
+	if m == nil {
+		return false
+	}
+	if name == "" {
+		m.suppressedUnderPressure.Add(1)
+		return true
+	}
+	m.droppedMu.Lock()
+	defer m.droppedMu.Unlock()
+	epoch := m.revokeEpoch.Load()
+	if m.pressureCountedTCNames == nil {
+		m.pressureCountedTCNames = make(map[string]uint64)
+	}
+	if e, ok := m.pressureCountedTCNames[name]; ok && e == epoch {
+		return false
+	}
+	m.pressureCountedTCNames[name] = epoch
+	m.pressureCountedTCOrder = append(m.pressureCountedTCOrder, droppedName{name: name, epoch: epoch})
+	if len(m.pressureCountedTCOrder) > maxDroppedTCNames {
+		if old := m.pressureCountedTCOrder[0]; m.pressureCountedTCNames[old.name] == old.epoch {
+			delete(m.pressureCountedTCNames, old.name)
+		}
+		k := copy(m.pressureCountedTCOrder, m.pressureCountedTCOrder[1:])
+		m.pressureCountedTCOrder[k] = droppedName{}
+		m.pressureCountedTCOrder = m.pressureCountedTCOrder[:k]
+	}
+	m.suppressedUnderPressure.Add(1)
+	return true
+}
+
 // Since returns what was counted after before was read, before being an
 // earlier read of the same manager.
 func (p PressureSkips) Since(before PressureSkips) PressureSkips {

@@ -506,6 +506,10 @@ type MockMismatchReport struct {
 	// view is installed, later pool views between tests leave it false even
 	// before that test's GetMockErrors read runs. Never written to a report.
 	MarkedBeforeFirstTest bool `json:"-" yaml:"-"`
+	// ArrivalAt reports that At was stamped at call arrival via StampMark
+	// (from MarkCallRound / RoundSnapshot / RoundMeta), rather than at miss
+	// decision time.
+	ArrivalAt bool `json:"arrival_at,omitempty" bson:"arrivalat,omitempty" yaml:"arrival_at,omitempty"`
 	// Repeat says the call is identical to a recording an earlier test of
 	// the set made, which already answered that test's call at this replay
 	// (RepeatNote); nil otherwise. ClosestMock is then that recording, but

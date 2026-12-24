@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	Utils "go.keploy.io/server/v3/pkg/agent/hooks/conn"
 	"go.keploy.io/server/v3/pkg/agent/memoryguard"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 	"golang.org/x/net/http2"
 )
 
@@ -204,4 +206,91 @@ func TestRecordIncoming_AnH2CRequestEndingInTrailersKeepsItsBody(t *testing.T) {
 	require.Equal(t, `{"chunk":1}`, tc.HTTPReq.Body)
 	_, inHeaders := tc.HTTPReq.Header["X-Checksum"]
 	require.False(t, inHeaders, "the request's trailer was kept as a header: %v", tc.HTTPReq.Header)
+}
+
+func TestRecordIncoming_FilteredH2CProbeDoesNotCountUnderPressure(t *testing.T) {
+	restore := memoryguard.SetRecordingPausedForTest(true)
+	t.Cleanup(restore)
+
+	loadOpts := func() models.IncomingOptions {
+		return models.IncomingOptions{
+			Filters: []models.Filter{{
+				Headers: map[string]string{"User-Agent": "kube-probe"},
+			}},
+		}
+	}
+
+	g1 := startGRPCIngressWith(t, nil, loadOpts)
+	handler := func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}
+	probeReq, err := http.NewRequest(http.MethodGet, "http://vault.local:8200/healthz", nil)
+	require.NoError(t, err)
+	probeReq.Header.Set("User-Agent", "kube-probe/1.28")
+	require.Equal(t, "ok", h2cThrough(t, g1, handler, probeReq))
+	g1.noneRecorded(t)
+	require.Equal(t, uint64(0), g1.m.NotRecordedUnderPressure().Total,
+		"filtered kube-probe h2c request while paused must not increment NotRecordedUnderPressure")
+
+	g2 := startGRPCIngressWith(t, nil, loadOpts)
+	bizReq, err := http.NewRequest(http.MethodGet, "http://vault.local:8200/v1/orders", nil)
+	require.NoError(t, err)
+	require.Equal(t, "ok", h2cThrough(t, g2, handler, bizReq))
+	g2.noneRecorded(t)
+	require.Equal(t, uint64(1), g2.m.NotRecordedUnderPressure().Total,
+		"non-filtered h2c request while paused must increment NotRecordedUnderPressure")
+}
+
+func TestRecordIncoming_UnpausedFilteredH2CReachesCaptureHook(t *testing.T) {
+	origHook := Utils.CaptureHook
+	t.Cleanup(func() { Utils.CaptureHook = origHook })
+
+	called := make(chan string, 4)
+	Utils.CaptureHook = func(ctx context.Context, logger *zap.Logger, tcCh chan *models.TestCase, req *http.Request, resp *http.Response, reqTime, resTime time.Time, opts models.IncomingOptions, synchronous, mapping bool, appPort uint16) {
+		if req != nil && req.URL != nil {
+			called <- req.URL.Path
+		}
+		origHook(ctx, logger, tcCh, req, resp, reqTime, resTime, opts, synchronous, mapping, appPort)
+	}
+
+	loadOpts := func() models.IncomingOptions {
+		return models.IncomingOptions{
+			Filters: []models.Filter{{
+				Headers: map[string]string{"User-Agent": "kube-probe"},
+			}},
+		}
+	}
+	handler := func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}
+
+	gUnpaused := startGRPCIngressWith(t, nil, loadOpts)
+	probeReq, err := http.NewRequest(http.MethodGet, "http://vault.local:8200/healthz", nil)
+	require.NoError(t, err)
+	probeReq.Header.Set("User-Agent", "kube-probe/1.28")
+	require.Equal(t, "ok", h2cThrough(t, gUnpaused, handler, probeReq))
+	select {
+	case gotPath := <-called:
+		require.Equal(t, "/healthz", gotPath)
+	case <-time.After(5 * time.Second):
+		t.Fatal("unpaused filtered h2c request did not reach Utils.CaptureHook")
+	}
+	gUnpaused.noneRecorded(t)
+	require.Equal(t, uint64(0), gUnpaused.m.NotRecordedUnderPressure().Total)
+
+	restore := memoryguard.SetRecordingPausedForTest(true)
+	t.Cleanup(restore)
+
+	gPaused := startGRPCIngressWith(t, nil, loadOpts)
+	pausedProbe, err := http.NewRequest(http.MethodGet, "http://vault.local:8200/healthz", nil)
+	require.NoError(t, err)
+	pausedProbe.Header.Set("User-Agent", "kube-probe/1.28")
+	require.Equal(t, "ok", h2cThrough(t, gPaused, handler, pausedProbe))
+	gPaused.noneRecorded(t)
+	select {
+	case gotPath := <-called:
+		t.Fatalf("paused filtered h2c request unexpectedly reached Utils.CaptureHook (%s)", gotPath)
+	default:
+	}
+	require.Equal(t, uint64(0), gPaused.m.NotRecordedUnderPressure().Total)
 }

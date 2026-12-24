@@ -286,10 +286,10 @@ func reportPairing(ctx context.Context, input *req, x *models.Mock, a integratio
 	// models.MockMismatchReport.LogPathTag) would differ from theirs.
 	r.PathTag = models.URLPathTag(ctx, input.method, input.url)
 	r.ClosestMockReq = renderMockRequest(x.Spec.HTTPReq, x.Noise)
+	integrations.StampMark(r, call)
 	if repeat {
 		r.Repeat = models.NewRepeatNote(a.Mock.Name, a.AnsweredAt, a.Mock.Spec.ReqTimestampMock, r.At)
 	}
-	integrations.StampMark(r, call)
 	models.ReportAnswer(ctx, r)
 	if t := learn.TrackerFrom(ctx); t != nil {
 		// In this connection's request (integrations.InFlightOf), as a

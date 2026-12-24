@@ -105,7 +105,15 @@ type OutsideCallsLogger interface {
 // loaded) notes it before writing it.
 func (r *Replayer) noteSetEnd(rep *models.TestReport) {
 	r.setEnd = &models.SetEnd{Status: models.TestSetStatus(rep.Status), Why: rep.FailureReason, OutsideOnly: rep.OutsideOnly}
-	r.setEndCalls = rep.UnclaimedCalls
+	r.setEndCalls = append([]models.UnmatchedCall(nil), rep.UnclaimedCalls...)
+	// Preserve unpaired NotOwned outside-of-test calls for SetCallsHook so
+	// keploy record's worker-scope baking still sees calls recorded inside
+	// another test that fired outside every test, without failing the set.
+	for _, c := range r.setCalls.outside(provenswitch.On()) {
+		if c.NotOwned && c.ClosestMock != "" && c.CountsAgainstTest() {
+			r.setEndCalls = append(r.setEndCalls, c)
+		}
+	}
 	r.setEndAnswers = rep.SetAnswers
 }
 
