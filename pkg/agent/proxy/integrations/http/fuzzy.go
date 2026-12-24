@@ -62,15 +62,19 @@ var heavyTurns = sync.OnceValue(func() chan struct{} {
 // and must be called once the match is over. A lighter call takes no turn and
 // is not watched: it runs to its end, past its client if that one left.
 func admit(ctx context.Context, client net.Conn, weight int64) (_ context.Context, end func(), err error) {
+	return admitMatch(ctx, client, weight, weight)
+}
+
+func admitMatch(ctx context.Context, client net.Conn, reqBodyBytes, weight int64) (_ context.Context, end func(), err error) {
 	if weight <= heavyCallBytes {
 		return ctx, func() {}, nil
 	}
 	ctx, stop := watchClient(ctx, client)
 	var lease *integrations.ReplayBudgetLease
-	if b := integrations.ReplayBudgetFrom(ctx); b != nil {
+	if b := integrations.ReplayBudgetFrom(ctx); b != nil && reqBodyBytes > b.SmallBypassBytes() {
 		if active := integrations.ActiveReplayLeaseFrom(ctx); active == nil || active.Held() == 0 {
 			var aErr error
-			lease, aErr = b.Acquire(ctx, weight)
+			lease, aErr = b.Acquire(ctx, reqBodyBytes)
 			if aErr != nil {
 				stop()
 				return ctx, nil, aErr
@@ -410,7 +414,8 @@ func (b *shingleBag) similarity(body string) float64 {
 // the call is heavy (admit), for a caller with no client to watch.
 func (h *HTTP) PerformFuzzyMatch(tcsMocks []*models.Mock, reqBuff []byte) (bool, *models.Mock) {
 	// A context that never ends takes a turn with no error.
-	ctx, end, _ := admit(context.Background(), nil, int64(len(reqBuff))+recordedBytes(tcsMocks, ""))
+	reqBytes := int64(len(reqBuff))
+	ctx, end, _ := admitMatch(context.Background(), nil, reqBytes, reqBytes+recordedBytes(tcsMocks, ""))
 	defer end()
 	ok, m, _ := h.performFuzzyMatch(ctx, tcsMocks, reqBuff)
 	return ok, m

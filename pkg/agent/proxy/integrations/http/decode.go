@@ -123,80 +123,77 @@ func (h *HTTP) decompressLiveRequestBody(
 		}
 	}
 
-	runDecode := func(solo bool) ([]byte, int64, error) {
-		slack := preReserved
-		var extraHeld int64
-		reserve := func(n int64) bool {
-			if n == 0 {
-				return true
-			}
-			if n < 0 {
-				rel := -n
-				if extraHeld > 0 {
-					fromExtra := rel
-					if fromExtra > extraHeld {
-						fromExtra = extraHeld
-					}
-					extraHeld -= fromExtra
-					l.Shrink(fromExtra)
-					rel -= fromExtra
+	solo := l.SoloHeld()
+	slack := preReserved
+	var extraHeld int64
+	var soloErr error
+	reserve := func(n int64) bool {
+		if n == 0 {
+			return true
+		}
+		if n < 0 {
+			rel := -n
+			if extraHeld > 0 {
+				fromExtra := rel
+				if fromExtra > extraHeld {
+					fromExtra = extraHeld
 				}
-				slack += rel
-				return true
+				extraHeld -= fromExtra
+				l.Shrink(fromExtra)
+				rel -= fromExtra
 			}
-			if slack >= n {
-				slack -= n
-				return true
-			}
-			need := n - slack
-			if solo {
-				slack = 0
-				l.GrowSolo(need)
-				extraHeld += need
-				return true
-			}
-			if l.TryGrow(need) {
-				slack = 0
-				extraHeld += need
-				return true
-			}
-			if l.TryPromoteSolo() {
-				solo = true
-				slack = 0
-				l.GrowSolo(need)
-				extraHeld += need
-				return true
-			}
+			slack += rel
+			return true
+		}
+		if slack >= n {
+			slack -= n
+			return true
+		}
+		need := n - slack
+		if solo {
+			slack = 0
+			l.GrowSolo(need)
+			extraHeld += need
+			return true
+		}
+		if l.TryGrow(need) {
+			slack = 0
+			extraHeld += need
+			return true
+		}
+		if l.TryPromoteSolo() {
+			solo = true
+			slack = 0
+			l.GrowSolo(need)
+			extraHeld += need
+			return true
+		}
+		// Serialize in-place on the solo expansion token rather than aborting
+		// with ErrDecodeRefused and restarting decompression from byte 0.
+		// Because Acquire never acquires solo and a solo holder never blocks
+		// on Acquire, this wait is acyclic.
+		waitCtx, stopWatch := watchClientForBudget(ctx, client, 0)
+		sErr := l.AcquireSolo(waitCtx)
+		stopWatch()
+		if sErr != nil {
+			soloErr = sErr
 			return false
 		}
-		out, err := pkg.DecompressQuietReserving(h.Logger, enc, raw, pkg.MaxDecompressedSize, reserve)
-		return out, slack, err
+		solo = true
+		slack = 0
+		l.GrowSolo(need)
+		extraHeld += need
+		return true
 	}
 
-	decoded, unused, err := runDecode(l.SoloHeld())
-	if !errors.Is(err, pkg.ErrDecodeRefused) {
-		// Release freed decoder state (on success) or the full pre-reserved
-		// bytes (on error) so only live payload bytes remain charged on l.
-		releaseUnused(unused)
-		return decoded, err
-	}
-
-	// DecompressQuietReserving has already freed its partial buffer and
-	// returned every reservation from the first attempt. Serialize via the
-	// solo expansion token so this valid request completes alone without
-	// AB-BA deadlock or spurious refusal.
-	waitCtx, stopWatch := watchClientForBudget(ctx, client, 0)
-	sErr := l.AcquireSolo(waitCtx)
-	stopWatch()
-	if sErr != nil {
-		releaseUnused(preReserved)
+	decoded, err := pkg.DecompressQuietReserving(h.Logger, enc, raw, pkg.MaxDecompressedSize, reserve)
+	releaseUnused(slack)
+	if soloErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, errClientGone
 	}
-	decoded, unused, err = runDecode(true)
-	releaseUnused(unused)
 	return decoded, err
 }
 
@@ -399,6 +396,7 @@ func (h *HTTP) serveOneRequest(
 		}
 		return httpTurnResult{err: err}
 	}
+	activeLease.MarkProgress()
 	// An HTTP/1.1 client may send its next request before the answer
 	// to this one has come (pipelining), as often as not in the same
 	// write, so reqBuf can run past this request's end. The request
@@ -453,6 +451,8 @@ func (h *HTTP) serveOneRequest(
 	// Only port-only rules reach the kernel, so the proxy applies the
 	// rest, here in keploy test as the recorder does in keploy record.
 	if dstCfg != nil && utils.IsPassThrough(h.Logger, request, dstCfg.Port, opts) {
+		activeLease.Release()
+		activeLease = nil
 		h.Logger.Debug("a bypassRule names this call; passing it through to its server", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 		ended, perr := passOneCallThrough(ctx, h.Logger, clientConn, dstCfg, reqBuf, request.Method)
 		if perr != nil {
@@ -486,6 +486,7 @@ func (h *HTTP) serveOneRequest(
 		utils.LogError(h.Logger, err, "failed to read from request body", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 		return httpTurnResult{err: err}
 	}
+	activeLease.MarkProgress()
 
 	input := &req{
 		method:  request.Method,
@@ -614,9 +615,13 @@ func (h *HTTP) serveOneRequest(
 			}
 		}
 		if recorded := h.findPassThroughMock(mockDb, input, ptHost, ptPort, rule.QueryKeys); recorded != nil {
+			activeLease.Release()
+			activeLease = nil
 			served = "recorded"
 			_, isWriteErr, werr = h.writeMockResponseBefore(ctx, clientConn, recorded, logPassthrough)
 		} else {
+			activeLease.Release()
+			activeLease = nil
 			logPassthrough(http.StatusOK, 0)
 			_, werr = clientConn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
 			isWriteErr = werr != nil
@@ -704,6 +709,8 @@ func (h *HTTP) serveOneRequest(
 				}
 				logAsyncDecision(streamPresent, decision)
 				if handled && recorded != nil {
+					activeLease.Release()
+					activeLease = nil
 					if fault := h.answerFault(ctx, recorded); fault != nil {
 						over, ferr := h.serveFault(ctx, mockDb, clientConn, recorded, fault)
 						if ferr != nil {
@@ -1315,6 +1322,8 @@ func (h *HTTP) serveOneRequest(
 		// 11651: get-quote-1's GET /fx filed under get-rates-1, and
 		// get-quote-1's difference learned as noise).
 		reported := models.ReportMockMismatch(ctx, missErr)
+		activeLease.Release()
+		activeLease = nil
 		if _, err := clientConn.Write([]byte(noMock)); err != nil {
 			h.Logger.Debug("failed to write 502 response to client", zap.Error(err), zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 		}
@@ -1356,6 +1365,10 @@ func (h *HTTP) serveOneRequest(
 	// A mock whose call ended in a fault gets the fault, as the
 	// upstream gave it (serveFault), not its head as a whole answer.
 	if fault := h.answerFault(ctx, stub); fault != nil {
+		// Release the replay byte lease before writing any answer bytes or
+		// entering a fault hold so another call from the app can proceed.
+		activeLease.Release()
+		activeLease = nil
 		over, ferr := h.serveFault(ctx, mockDb, clientConn, stub, fault)
 		if ferr != nil {
 			if ctx.Err() != nil {
@@ -1380,7 +1393,14 @@ func (h *HTTP) serveOneRequest(
 	same := func(twins []*models.Mock) bool {
 		return h.answeredMatch(reqCtx, input, db, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseDetection(), opts.NoiseStrict(), !opts.DisableMockCorrelation)(twins)
 	}
-	if held, err := h.heldAnswerOf(stub, request, mockDb, repeat, same); err != nil {
+	held, err := h.heldAnswerOf(stub, request, mockDb, repeat, same)
+	// Matching (and held-answer twin checking) is complete: release the replay
+	// byte lease BEFORE entering writeHeld or writing the first answer byte so
+	// an app streaming this answer into another outgoing call (or waiting on a
+	// held answer while issuing a sibling call) never deadlocks on the budget.
+	activeLease.Release()
+	activeLease = nil
+	if err != nil {
 		wireTee.finish(false)
 		utils.LogError(h.Logger, err, "failed to serialize matched mock response", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 		return httpTurnResult{err: err}

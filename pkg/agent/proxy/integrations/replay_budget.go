@@ -3,6 +3,7 @@ package integrations
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 const (
@@ -15,12 +16,23 @@ const (
 	// (4 MiB), exposed on ReplayBudget so parsers share one consistent knob.
 	DefaultReplaySpillThresholdBytes int64 = 4 << 20
 
+	// DefaultReplayStallTimeout is how long a waiter waits without any active
+	// lease holder making progress before being admitted over budget so
+	// application-mediated dependencies (such as io.MultiWriter across two
+	// concurrent uploads) cannot deadlock.
+	DefaultReplayStallTimeout = 1 * time.Second
+
 	defaultChunkedInitReserveCap int64 = 16 << 20
 	minChunkedInitReserveBytes   int64 = 4 << 20
 )
 
 type budgetWaiter struct {
 	want  int64
+	ready chan struct{}
+}
+
+type soloWaiter struct {
+	lease *ReplayBudgetLease
 	ready chan struct{}
 }
 
@@ -34,19 +46,27 @@ type budgetWaiter struct {
 //   - Incremental growth after initial admission (unknown-length chunked bodies
 //     or compressed payload inflation) uses non-blocking TryGrow first and falls
 //     back to serialized AcquireSolo + GrowSolo when contended. Because Acquire
-//     never acquires soloCh and a solo holder never blocks on Acquire, the
-//     wait-for graph is acyclic and AB-BA deadlocks cannot occur.
+//     never acquires the solo slot and a solo holder never blocks on Acquire,
+//     the internal wait-for graph is acyclic.
+//   - Application-mediated cycles (such as an app fanning one stream via
+//     io.MultiWriter into two concurrent uploads) are broken by admitting a
+//     waiter over budget once it has waited at least stallTimeout (default 1s)
+//     and no active lease holder has made progress for at least stallTimeout.
+//     Over-budget leases remain fully accounted so InUseBytes returns to 0 on
+//     Release.
 //   - Every lease Release is idempotent and panic-safe when deferred.
 type ReplayBudget struct {
 	limit          int64
 	smallBypass    int64
 	spillThreshold int64
 
-	mu      sync.Mutex
-	inUse   int64
-	waiters []*budgetWaiter
-
-	soloCh chan struct{}
+	mu           sync.Mutex
+	inUse        int64
+	waiters      []*budgetWaiter
+	soloCount    int
+	soloWaiters  []*soloWaiter
+	lastProgress time.Time
+	stallTimeout time.Duration // internal test-only override; 0 uses DefaultReplayStallTimeout
 }
 
 // NewReplayBudget returns a ReplayBudget with the given in-flight byte limit
@@ -67,8 +87,26 @@ func NewReplayBudget(limitBytes, spillThresholdBytes int64) *ReplayBudget {
 		limit:          limitBytes,
 		smallBypass:    bypass,
 		spillThreshold: spillThresholdBytes,
-		soloCh:         make(chan struct{}, 1),
+		lastProgress:   time.Now(),
 	}
+}
+
+func (b *ReplayBudget) effectiveStallTimeoutLocked() time.Duration {
+	if b.stallTimeout > 0 {
+		return b.stallTimeout
+	}
+	return DefaultReplayStallTimeout
+}
+
+// MarkProgress records forward progress by an active lease holder so waiters
+// do not trigger no-progress over-budget admission while transfers are moving.
+func (b *ReplayBudget) MarkProgress() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.lastProgress = time.Now()
+	b.mu.Unlock()
 }
 
 // LimitBytes returns the configured in-flight byte ceiling.
@@ -160,6 +198,7 @@ func (b *ReplayBudget) acquireRaw(ctx context.Context, want int64) error {
 	b.mu.Lock()
 	if len(b.waiters) == 0 && b.inUse+want <= b.limit {
 		b.inUse += want
+		b.lastProgress = time.Now()
 		b.mu.Unlock()
 		return nil
 	}
@@ -169,32 +208,82 @@ func (b *ReplayBudget) acquireRaw(ctx context.Context, want int64) error {
 	}
 	w := &budgetWaiter{want: want, ready: make(chan struct{})}
 	b.waiters = append(b.waiters, w)
+	waitStart := time.Now()
+	stall := b.effectiveStallTimeoutLocked()
 	b.mu.Unlock()
 
-	select {
-	case <-w.ready:
-		return nil
-	case <-ctx.Done():
-		b.mu.Lock()
+	timer := time.NewTimer(stall)
+	defer timer.Stop()
+
+	for {
 		select {
 		case <-w.ready:
-			// Granted concurrently with cancellation: return the weight now
-			// and wake any waiters queued behind us.
-			b.inUse -= want
-			b.notifyWaitersLocked()
-		default:
-			for i, cur := range b.waiters {
-				if cur == w {
-					copy(b.waiters[i:], b.waiters[i+1:])
-					b.waiters[len(b.waiters)-1] = nil
-					b.waiters = b.waiters[:len(b.waiters)-1]
-					break
-				}
+			return nil
+		case <-ctx.Done():
+			b.mu.Lock()
+			select {
+			case <-w.ready:
+				// Granted concurrently with cancellation: return the weight now
+				// and wake any waiters queued behind us.
+				b.inUse -= want
+				b.lastProgress = time.Now()
+				b.notifyWaitersLocked()
+			default:
+				b.removeWaiterLocked(w)
+				b.notifyWaitersLocked()
 			}
-			b.notifyWaitersLocked()
+			b.mu.Unlock()
+			return ctx.Err()
+		case <-timer.C:
+			b.mu.Lock()
+			select {
+			case <-w.ready:
+				b.mu.Unlock()
+				return nil
+			default:
+			}
+			now := time.Now()
+			if waitRem := stall - now.Sub(waitStart); waitRem > 0 {
+				b.mu.Unlock()
+				timer.Reset(waitRem)
+				continue
+			}
+			if progRem := stall - now.Sub(b.lastProgress); progRem > 0 {
+				b.mu.Unlock()
+				timer.Reset(progRem)
+				continue
+			}
+			// No active holder made progress for stallTimeout while this waiter
+			// waited at least stallTimeout: admit over budget cleanly to break
+			// application-mediated cycles.
+			b.removeWaiterLocked(w)
+			b.inUse += want
+			b.lastProgress = now
+			b.mu.Unlock()
+			return nil
 		}
-		b.mu.Unlock()
-		return ctx.Err()
+	}
+}
+
+func (b *ReplayBudget) removeWaiterLocked(w *budgetWaiter) {
+	for i, cur := range b.waiters {
+		if cur == w {
+			copy(b.waiters[i:], b.waiters[i+1:])
+			b.waiters[len(b.waiters)-1] = nil
+			b.waiters = b.waiters[:len(b.waiters)-1]
+			break
+		}
+	}
+}
+
+func (b *ReplayBudget) removeSoloWaiterLocked(w *soloWaiter) {
+	for i, cur := range b.soloWaiters {
+		if cur == w {
+			copy(b.soloWaiters[i:], b.soloWaiters[i+1:])
+			b.soloWaiters[len(b.soloWaiters)-1] = nil
+			b.soloWaiters = b.soloWaiters[:len(b.soloWaiters)-1]
+			break
+		}
 	}
 }
 
@@ -205,12 +294,32 @@ func (b *ReplayBudget) notifyWaitersLocked() {
 			break
 		}
 		b.inUse += head.want
+		b.lastProgress = time.Now()
 		b.waiters[0] = nil
 		b.waiters = b.waiters[1:]
 		close(head.ready)
 	}
 	if len(b.waiters) == 0 {
 		b.waiters = b.waiters[:0]
+	}
+}
+
+func (b *ReplayBudget) notifySoloWaitersLocked() {
+	for b.soloCount == 0 && len(b.soloWaiters) > 0 {
+		head := b.soloWaiters[0]
+		b.soloWaiters[0] = nil
+		b.soloWaiters = b.soloWaiters[1:]
+		if head.lease.released {
+			close(head.ready)
+			continue
+		}
+		b.soloCount++
+		head.lease.soloHeld = true
+		b.lastProgress = time.Now()
+		close(head.ready)
+	}
+	if len(b.soloWaiters) == 0 {
+		b.soloWaiters = b.soloWaiters[:0]
 	}
 }
 
@@ -255,6 +364,21 @@ func (l *ReplayBudgetLease) SoloHeld() bool {
 	return s
 }
 
+// MarkProgress records forward progress on this lease when it is an active
+// non-zero holder so waiters do not trigger stall over-budget admission while
+// active transfers are advancing.
+func (l *ReplayBudgetLease) MarkProgress() {
+	if l == nil || l.budget == nil {
+		return
+	}
+	b := l.budget
+	b.mu.Lock()
+	if !l.released && (l.held > 0 || l.soloHeld) {
+		b.lastProgress = time.Now()
+	}
+	b.mu.Unlock()
+}
+
 // AcquireInitial performs initial FIFO admission into a deferred 0-byte lease
 // (no-op if the lease already holds bytes or bytes <= SmallBypassBytes).
 func (l *ReplayBudgetLease) AcquireInitial(ctx context.Context, bytes int64) error {
@@ -278,11 +402,13 @@ func (l *ReplayBudgetLease) AcquireInitial(ctx context.Context, bytes int64) err
 	b.mu.Lock()
 	if l.released {
 		b.inUse -= want
+		b.lastProgress = time.Now()
 		b.notifyWaitersLocked()
 		b.mu.Unlock()
 		return context.Canceled
 	}
 	l.held += want
+	b.lastProgress = time.Now()
 	b.mu.Unlock()
 	return nil
 }
@@ -302,6 +428,7 @@ func (l *ReplayBudgetLease) TryGrow(delta int64) bool {
 	if b.inUse+delta <= b.limit {
 		b.inUse += delta
 		l.held += delta
+		b.lastProgress = time.Now()
 		b.mu.Unlock()
 		return true
 	}
@@ -320,41 +447,34 @@ func (l *ReplayBudgetLease) TryPromoteSolo() bool {
 	}
 	b := l.budget
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if l.released {
-		b.mu.Unlock()
 		return false
 	}
 	if l.soloHeld {
-		b.mu.Unlock()
 		return true
 	}
-	soleHolder := b.inUse == l.held
-	b.mu.Unlock()
-	if !soleHolder {
+	if b.inUse != l.held || b.soloCount > 0 || len(b.soloWaiters) > 0 {
 		return false
 	}
-	select {
-	case b.soloCh <- struct{}{}:
-		b.mu.Lock()
-		if l.released || b.inUse != l.held {
-			b.mu.Unlock()
-			<-b.soloCh
-			return false
-		}
-		l.soloHeld = true
-		b.mu.Unlock()
-		return true
-	default:
-		return false
-	}
+	b.soloCount++
+	l.soloHeld = true
+	b.lastProgress = time.Now()
+	return true
 }
 
-// AcquireSolo acquires the single serialized expansion token (respecting
-// ctx.Done()) so an already-admitted turn whose size exceeds free budget can
-// complete alone without AB-BA deadlock or spurious refusal.
+// AcquireSolo acquires the serialized expansion token (respecting ctx.Done())
+// so an already-admitted turn whose size exceeds free budget can complete
+// without AB-BA deadlock or spurious refusal. If no active holder makes
+// progress for stallTimeout while this waiter waits at least stallTimeout,
+// the waiter is admitted over budget cleanly to break application-mediated
+// cycles (such as io.MultiWriter across two concurrent chunked uploads).
 func (l *ReplayBudgetLease) AcquireSolo(ctx context.Context) error {
 	if l == nil || l.budget == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	b := l.budget
 	b.mu.Lock()
@@ -366,27 +486,90 @@ func (l *ReplayBudgetLease) AcquireSolo(ctx context.Context) error {
 		b.mu.Unlock()
 		return nil
 	}
-	b.mu.Unlock()
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
+		b.mu.Unlock()
 		return err
 	}
-	select {
-	case b.soloCh <- struct{}{}:
-		b.mu.Lock()
-		if l.released {
-			b.mu.Unlock()
-			<-b.soloCh
-			return context.Canceled
-		}
+	if b.soloCount == 0 && len(b.soloWaiters) == 0 {
+		b.soloCount++
 		l.soloHeld = true
+		b.lastProgress = time.Now()
 		b.mu.Unlock()
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	}
+	w := &soloWaiter{lease: l, ready: make(chan struct{})}
+	b.soloWaiters = append(b.soloWaiters, w)
+	waitStart := time.Now()
+	stall := b.effectiveStallTimeoutLocked()
+	b.mu.Unlock()
+
+	timer := time.NewTimer(stall)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-w.ready:
+			b.mu.Lock()
+			released := l.released
+			b.mu.Unlock()
+			if released {
+				return context.Canceled
+			}
+			return nil
+		case <-ctx.Done():
+			b.mu.Lock()
+			select {
+			case <-w.ready:
+				if l.soloHeld {
+					l.soloHeld = false
+					b.soloCount--
+					b.lastProgress = time.Now()
+					b.notifySoloWaitersLocked()
+				}
+			default:
+				b.removeSoloWaiterLocked(w)
+				b.notifySoloWaitersLocked()
+			}
+			b.mu.Unlock()
+			return ctx.Err()
+		case <-timer.C:
+			b.mu.Lock()
+			select {
+			case <-w.ready:
+				released := l.released
+				b.mu.Unlock()
+				if released {
+					return context.Canceled
+				}
+				return nil
+			default:
+			}
+			if l.released {
+				b.removeSoloWaiterLocked(w)
+				b.notifySoloWaitersLocked()
+				b.mu.Unlock()
+				return context.Canceled
+			}
+			now := time.Now()
+			if waitRem := stall - now.Sub(waitStart); waitRem > 0 {
+				b.mu.Unlock()
+				timer.Reset(waitRem)
+				continue
+			}
+			if progRem := stall - now.Sub(b.lastProgress); progRem > 0 {
+				b.mu.Unlock()
+				timer.Reset(progRem)
+				continue
+			}
+			// Stalled with no active holder progress for stallTimeout: admit
+			// over budget cleanly so cyclic app writers finish.
+			b.removeSoloWaiterLocked(w)
+			b.soloCount++
+			l.soloHeld = true
+			b.lastProgress = now
+			b.mu.Unlock()
+			return nil
+		}
 	}
 }
 
@@ -401,6 +584,7 @@ func (l *ReplayBudgetLease) GrowSolo(delta int64) {
 	if !l.released {
 		b.inUse += delta
 		l.held += delta
+		b.lastProgress = time.Now()
 	}
 	b.mu.Unlock()
 }
@@ -420,6 +604,7 @@ func (l *ReplayBudgetLease) Shrink(delta int64) {
 		}
 		l.held -= give
 		b.inUse -= give
+		b.lastProgress = time.Now()
 		b.notifyWaitersLocked()
 	}
 	b.mu.Unlock()
@@ -442,14 +627,18 @@ func (l *ReplayBudgetLease) Release() {
 	l.held = 0
 	releaseSolo := l.soloHeld
 	l.soloHeld = false
+	if give > 0 || releaseSolo {
+		b.lastProgress = time.Now()
+	}
 	if give > 0 {
 		b.inUse -= give
 		b.notifyWaitersLocked()
 	}
-	b.mu.Unlock()
 	if releaseSolo {
-		<-b.soloCh
+		b.soloCount--
+		b.notifySoloWaitersLocked()
 	}
+	b.mu.Unlock()
 }
 
 type replayBudgetCtxKey struct{}

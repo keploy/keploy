@@ -11,10 +11,12 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/andybalholm/brotli"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
@@ -1012,4 +1014,337 @@ func TestDecodeHTTPCloseWritePrefixReaderLargeHeadersUnderBudgetContention(t *te
 			t.Fatalf("final InUseBytes = %d, want 0", got)
 		}
 	})
+}
+
+func TestAdmitSmallBulkNeverBlockedByLargeRecordedPool(t *testing.T) {
+	// Proven switch off: laxPasses calls admitMatch with
+	// weight = len(liveBody) + recordedBytes(pool). ReplayBudget must charge
+	// ONLY the live request body bytes, never recordings already in memory.
+	t.Setenv("KEPLOY_PROVEN", "")
+
+	const (
+		nConns       = 8
+		budgetBytes  = int64(2 << 20) // 2 MiB budget, held 100% full
+		recordedEach = 1 << 20        // 12 x 1 MiB = 12 MiB of recorded POST bodies
+		nRecorded    = 12
+	)
+	b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+	holder, err := b.Acquire(context.Background(), budgetBytes)
+	if err != nil {
+		t.Fatalf("holder Acquire: %v", err)
+	}
+	defer holder.Release()
+
+	mocks := make([]*models.Mock, 0, nRecorded+nConns)
+	// Large recorded POST bodies already sitting in memory.
+	pad := strings.Repeat("p", recordedEach-64)
+	for i := 0; i < nRecorded; i++ {
+		body := fmt.Sprintf(`{"recorded_bulk":%d,"pad":"%s"}`, i, pad)
+		mocks = append(mocks, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("large-rec-%d", i),
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": models.HTTPClient},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("POST"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        fmt.Sprintf("http://es/_bulk/batch-%d", i),
+					Header: map[string]string{
+						"Host":           "es",
+						"Content-Type":   "application/x-ndjson",
+						"Content-Length": fmt.Sprintf("%d", len(body)),
+					},
+					Body: body,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Length": "11"},
+					Body:       `{"ok":true}`,
+				},
+			},
+		})
+	}
+	// Small (< 64 KiB) _bulk mocks whose timestamps will drift in live calls.
+	smallPad := strings.Repeat("b", 16<<10)
+	for i := 0; i < nConns; i++ {
+		recBody := fmt.Sprintf(`{"index":{"_id":"doc-%d"},"ts":"2025-01-01T00:00:00Z","data":"%s"}`, i, smallPad)
+		mocks = append(mocks, &models.Mock{
+			Version: models.GetVersion(),
+			Name:    fmt.Sprintf("small-bulk-%d", i),
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": models.HTTPClient},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("POST"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        fmt.Sprintf("http://es/_bulk/conn-%d", i),
+					Header: map[string]string{
+						"Host":           "es",
+						"Content-Type":   "application/json",
+						"Content-Length": fmt.Sprintf("%d", len(recBody)),
+					},
+					Body: recBody,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Length": "11"},
+					Body:       `{"ok":true}`,
+				},
+			},
+		})
+	}
+
+	db := &mockMemDb{updateUnFilteredReturn: true, mocks: mocks}
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < nConns; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			client, server := net.Pipe()
+			done := make(chan error, 1)
+			go func() {
+				done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "es:9200"}, db, models.OutgoingOptions{})
+			}()
+
+			// Drifted timestamp -> enters laxPasses + admitMatch against 12+ MiB pool.
+			liveBody := fmt.Sprintf(`{"index":{"_id":"doc-%d"},"ts":"2026-12-25T01:02:03Z","data":"%s"}`, idx, smallPad)
+			raw := fmt.Sprintf("POST /_bulk/conn-%d HTTP/1.1\r\nHost: es\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+				idx, len(liveBody), liveBody)
+			if _, werr := client.Write([]byte(raw)); werr != nil {
+				t.Errorf("conn %d write: %v", idx, werr)
+				_ = client.Close()
+				<-done
+				return
+			}
+			resp, rerr := http.ReadResponse(bufio.NewReader(client), nil)
+			if rerr != nil {
+				t.Errorf("conn %d read resp: %v", idx, rerr)
+				_ = client.Close()
+				<-done
+				return
+			}
+			respBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != 200 || string(respBody) != `{"ok":true}` {
+				t.Errorf("conn %d: status=%d body=%q, want 200 {\"ok\":true}", idx, resp.StatusCode, string(respBody))
+			}
+			_ = client.Close()
+			<-done
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	// Must complete well below the 1s stall timeout, proving ZERO blocking on
+	// the full ReplayBudget despite 12+ MiB of recorded POST bodies in memory.
+	if elapsed >= 800*time.Millisecond {
+		t.Fatalf("8 small _bulk requests took %v while ReplayBudget was full (should not block on recorded bytes)", elapsed)
+	}
+	if got := b.InUseBytes(); got != budgetBytes {
+		t.Fatalf("InUseBytes = %d, want %d (only holder; recordings must never be charged)", got, budgetBytes)
+	}
+}
+
+func TestDecodeHTTPReleasesLeaseBeforeWriteHeld(t *testing.T) {
+	registerStandIn(t)
+
+	const (
+		bodyBytes   = 256 << 10
+		budgetBytes = 256 << 10 // exact fit for 1 call at a time
+	)
+	b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+
+	body1 := `{"call":"held","pad":"` + strings.Repeat("a", bodyBytes-32) + `"}`
+	body2 := `{"call":"free","pad":"` + strings.Repeat("b", bodyBytes-32) + `"}`
+
+	m1 := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "held-call-1",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": models.HTTPClient},
+			HTTPReq: &models.HTTPReq{
+				Method:     models.Method("POST"),
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				URL:        "http://upstream/held",
+				Header: map[string]string{
+					"Host":           "upstream",
+					"Content-Type":   "application/json",
+					"Content-Length": fmt.Sprintf("%d", len(body1)),
+				},
+				Body: body1,
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"Content-Length": "11"},
+				Body:       `{"held": 1}`,
+				Marks: &models.HTTPAnswerMarks{
+					Head:   releaseAt(25),
+					Writes: []models.HTTPAnswerWrite{{Offset: 11, TS: releaseAt(25)}},
+				},
+			},
+			ReqTimestampMock: releaseAt(5),
+			ResTimestampMock: releaseAt(25),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime: models.LifetimePerTest,
+		},
+	}
+	m2 := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "unheld-call-2",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": models.HTTPClient},
+			HTTPReq: &models.HTTPReq{
+				Method:     models.Method("POST"),
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				URL:        "http://upstream/unheld",
+				Header: map[string]string{
+					"Host":           "upstream",
+					"Content-Type":   "application/json",
+					"Content-Length": fmt.Sprintf("%d", len(body2)),
+				},
+				Body: body2,
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"Content-Length": "11"},
+				Body:       `{"free": 2}`,
+			},
+		},
+	}
+
+	db := newPlacedDb(m1, m2)
+	ctx, cancel := context.WithTimeout(
+		integrations.WithRequestHolder(integrations.WithReplayBudget(context.Background(), b), &idleCount{}),
+		10*time.Second,
+	)
+	defer cancel()
+
+	// Call 1 enters writeHeld waiting for the run's place to reach releaseAt(5).
+	c1, s1 := net.Pipe()
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- newHTTP().MockOutgoing(ctx, s1, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+	}()
+
+	raw1 := fmt.Sprintf("POST /held HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body1), body1)
+	if _, err := c1.Write([]byte(raw1)); err != nil {
+		t.Fatalf("call 1 write: %v", err)
+	}
+	db.waitHeld(t)
+
+	// While Call 1 is actively held in writeHeld, its lease MUST ALREADY be released.
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("InUseBytes while Call 1 is in writeHeld = %d, want 0", got)
+	}
+
+	// Call 2 needs the full 256 KiB budget and must complete immediately
+	// (well under the 1s stall timeout) with zero hang.
+	call2Start := time.Now()
+	c2, s2 := net.Pipe()
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- newHTTP().MockOutgoing(ctx, s2, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+	}()
+	raw2 := fmt.Sprintf("POST /unheld HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body2), body2)
+	if _, err := c2.Write([]byte(raw2)); err != nil {
+		t.Fatalf("call 2 write: %v", err)
+	}
+	resp2, err := http.ReadResponse(bufio.NewReader(c2), nil)
+	if err != nil {
+		t.Fatalf("call 2 read response: %v", err)
+	}
+	resp2Body, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != 200 || string(resp2Body) != `{"free": 2}` {
+		t.Fatalf("call 2: status=%d body=%q, want 200 {\"free\": 2}", resp2.StatusCode, string(resp2Body))
+	}
+	if elapsed := time.Since(call2Start); elapsed >= 700*time.Millisecond {
+		t.Fatalf("call 2 took %v while call 1 was held (lease was not released before writeHeld)", elapsed)
+	}
+	_ = c2.Close()
+	<-done2
+
+	// Now advance the run's place so Call 1's held answer is released cleanly.
+	db.move(func(p *models.RunPlace) { p.SetEnd = true })
+	resp1, err := http.ReadResponse(bufio.NewReader(c1), nil)
+	if err != nil {
+		t.Fatalf("call 1 read response: %v", err)
+	}
+	resp1Body, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != 200 || string(resp1Body) != `{"held": 1}` {
+		t.Fatalf("call 1: status=%d body=%q, want 200 {\"held\": 1}", resp1.StatusCode, string(resp1Body))
+	}
+	_ = c1.Close()
+	<-done1
+
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestDecompressLiveRequestBodyBrotliInPlaceUnderContention(t *testing.T) {
+	// 12 MiB budget forces contention on concurrent brotli decoder state (~10 MiB each),
+	// exercising in-place solo serialization without abort/restart double-decode.
+	b := integrations.NewReplayBudget(12<<20, 4<<20)
+	h := &HTTP{Logger: zap.NewNop()}
+
+	const n = 4
+	plains := make([][]byte, n)
+	wires := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		var buf bytes.Buffer
+		for j := 0; buf.Len() < 512<<10; j++ {
+			fmt.Fprintf(&buf, `{"stream":%d,"row":%d,"val":"%08x"}`+"\n", i, j, (i+1)*2654435761^j)
+		}
+		plains[i] = buf.Bytes()
+		var comp bytes.Buffer
+		bw := brotli.NewWriterLevel(&comp, brotli.BestSpeed)
+		if _, err := bw.Write(plains[i]); err != nil {
+			t.Fatal(err)
+		}
+		if err := bw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wires[i] = comp.Bytes()
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			lease, err := b.Acquire(context.Background(), int64(len(wires[idx])))
+			if err != nil {
+				t.Errorf("stream %d Acquire: %v", idx, err)
+				return
+			}
+			defer lease.Release()
+			out, err := h.decompressLiveRequestBody(context.Background(), nil, b, &lease, "br", wires[idx])
+			if err != nil {
+				t.Errorf("stream %d decompress: %v", idx, err)
+				return
+			}
+			if !bytes.Equal(out, plains[idx]) {
+				t.Errorf("stream %d decoded mismatch: got %d bytes, want %d", idx, len(out), len(plains[idx]))
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
 }

@@ -104,25 +104,20 @@ func FormatMiB(bytes int64) string {
 }
 
 // ResolveMockMemoryBudget resolves the mock residency budget B as 30% of
-// the effective memory limit using the same 5-tier limit precedence as
-// ResolveReplayMemoryBudget:
-//  1. Explicit KEPLOY_REPLAY_MEMORY_LIMIT override
-//  2. Registered SetReplayMemoryLimitProvider hook
-//  3. Runtime GOMEMLIMIT clamped by derived container cgroup limit
+// the effective memory limit:
+//  1. Registered SetReplayMemoryLimitProvider hook
+//  2. Runtime GOMEMLIMIT clamped by derived container cgroup limit
 //     (KEPLOY_MEMORY_LIMIT_BYTES, cgroup v2 memory.max, or cgroup v1
 //     memory.limit_in_bytes)
-//  4. Native host physical RAM (/proc/meminfo MemTotal)
-//  5. 1 GiB fallback (-> 512 MiB effective)
+//  3. 1 GiB fallback (-> 512 MiB effective, 153.6 MiB budget)
 //
 // Optional KEPLOY_MOCK_RESIDENT_BUDGET overrides B (bytes or percentage).
 // Logs B and its source once at INFO via logger when non-nil.
 func ResolveMockMemoryBudget(logger *zap.Logger) MockMemoryBudget {
 	b := resolveMockMemoryBudgetFull(
 		os.Getenv(EnvMockResidentBudget),
-		os.Getenv(EnvReplayMemoryLimit),
 		currentReplayLimitProvider(),
 		memoryguard.ReadContainerMemoryLimit,
-		memoryguard.ReadHostMemoryBytes,
 		func() int64 { return debug.SetMemoryLimit(-1) },
 		logger,
 	)
@@ -151,15 +146,13 @@ func resolveMockMemoryBudgetWith(
 	goMemLimit func() int64,
 	logger *zap.Logger,
 ) MockMemoryBudget {
-	return resolveMockMemoryBudgetFull(envVal, "", nil, cgroupReader, nil, goMemLimit, logger)
+	return resolveMockMemoryBudgetFull(envVal, nil, cgroupReader, goMemLimit, logger)
 }
 
 func resolveMockMemoryBudgetFull(
 	envVal string,
-	envReplayLimitRaw string,
 	provider ReplayMemoryLimitProvider,
 	cgroupReader func() (int64, string, bool),
-	hostReader func() (int64, bool),
 	goMemLimit func() int64,
 	logger *zap.Logger,
 ) MockMemoryBudget {
@@ -167,21 +160,8 @@ func resolveMockMemoryBudgetFull(
 	var effLimit int64
 	var limitSource string
 
-	// 1. Explicit KEPLOY_REPLAY_MEMORY_LIMIT override.
-	if raw := strings.TrimSpace(envReplayLimitRaw); raw != "" {
-		if parsed, err := parseBudgetBytes(raw); err == nil && parsed > 0 {
-			effLimit = parsed
-			containerBytes = parsed
-			limitSource = fmt.Sprintf("env-replay-limit(%s)", raw)
-		} else if logger != nil {
-			logger.Warn("ignoring invalid KEPLOY_REPLAY_MEMORY_LIMIT value",
-				zap.String("value", raw),
-			)
-		}
-	}
-
-	// 2. Registered external limit provider (e.g. unified cgroup/capture budget).
-	if effLimit <= 0 && provider != nil {
+	// 1. Registered external limit provider (e.g. unified cgroup/capture budget).
+	if provider != nil {
 		if info, ok := provider(); ok && info.EffectiveBytes > 0 {
 			effLimit = info.EffectiveBytes
 			containerBytes = info.ContainerBytes
@@ -192,7 +172,7 @@ func resolveMockMemoryBudgetFull(
 		}
 	}
 
-	// 3. Runtime GOMEMLIMIT and container cgroup limit.
+	// 2. Runtime GOMEMLIMIT and container cgroup limit.
 	if effLimit <= 0 {
 		var cgroupSource string
 		if cgroupReader != nil {
@@ -226,16 +206,7 @@ func resolveMockMemoryBudgetFull(
 		}
 	}
 
-	// 4. Native host physical RAM (/proc/meminfo MemTotal).
-	if effLimit <= 0 && hostReader != nil {
-		if hostBytes, ok := hostReader(); ok && hostBytes > 0 {
-			containerBytes = hostBytes
-			effLimit = deriveEffectiveGoMemLimit(hostBytes)
-			limitSource = "host-meminfo"
-		}
-	}
-
-	// 5. Fallback when no limit or host RAM can be read (e.g. non-Linux host).
+	// 3. Fallback when no container limit or GOMEMLIMIT is configured.
 	if effLimit <= 0 {
 		containerBytes = DefaultMockMemoryLimitBytes
 		effLimit = deriveEffectiveGoMemLimit(DefaultMockMemoryLimitBytes)

@@ -5,7 +5,6 @@ import (
 	"math"
 	"os"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,25 +15,12 @@ import (
 )
 
 const (
-	// EnvReplayMemoryLimit overrides the replay process memory limit basis
-	// (e.g. "512MiB", "2GiB", "536870912").
-	EnvReplayMemoryLimit = "KEPLOY_REPLAY_MEMORY_LIMIT"
-
-	// EnvReplayInFlightBudget overrides the in-flight payload byte budget
-	// across all replay connections with an explicit byte size (e.g. "64MiB")
-	// or a percentage of the effective replay memory limit (e.g. "25%").
-	EnvReplayInFlightBudget = "KEPLOY_REPLAY_INFLIGHT_BUDGET"
-
-	// EnvReplaySpillThreshold overrides the payload spill threshold T in bytes
-	// (default 4 MiB, floor 64 KiB).
-	EnvReplaySpillThreshold = "KEPLOY_REPLAY_SPILL_THRESHOLD"
-
 	// DefaultReplayInFlightMaxBytes caps the default in-flight payload budget
 	// at 128 MiB: min(128 MiB, 25% of the effective replay memory limit).
 	DefaultReplayInFlightMaxBytes int64 = 128 << 20
 
 	// DefaultReplayInFlightMinBytes floors the computed in-flight byte budget
-	// at 4 MiB unless overridden explicitly via EnvReplayInFlightBudget.
+	// at 4 MiB.
 	DefaultReplayInFlightMinBytes int64 = 4 << 20
 
 	// DefaultReplayInFlightPercent is the default share (25%) of the effective
@@ -45,9 +31,8 @@ const (
 	// (4 MiB).
 	DefaultReplaySpillThresholdBytes int64 = integrations.DefaultReplaySpillThresholdBytes
 
-	minReplaySpillThresholdBytes int64 = 64 << 10
-	replaySoftLimitPercent             = 90
-	minReplaySoftLimitBytes      int64 = 128 << 20
+	replaySoftLimitPercent        = 90
+	minReplaySoftLimitBytes int64 = 128 << 20
 )
 
 // ReplayMemoryLimitInfo describes the real process memory limit and its source.
@@ -78,14 +63,12 @@ var (
 // ResolveMockMemoryBudget call, because Proxy lazily caches its ReplayBudget
 // via sync.Once.
 //
-// Unified limit precedence shared by ResolveReplayMemoryBudget and
-// ResolveMockMemoryBudget:
-//  1. Explicit KEPLOY_REPLAY_MEMORY_LIMIT environment override.
-//  2. Registered ReplayMemoryLimitProvider hook.
-//  3. Runtime GOMEMLIMIT and container cgroup limit (KEPLOY_MEMORY_LIMIT_BYTES
+// Limit precedence for ResolveReplayMemoryBudget:
+//  1. Registered ReplayMemoryLimitProvider hook.
+//  2. Runtime GOMEMLIMIT and container cgroup limit (KEPLOY_MEMORY_LIMIT_BYTES
 //     or lowest finite ancestor cgroup limit).
-//  4. Native host physical RAM (/proc/meminfo MemTotal).
-//  5. Fallback default-1GiB when none of the above can be read.
+//  3. Native host physical RAM (/proc/meminfo MemTotal).
+//  4. Fallback default-1GiB when none of the above can be read.
 func SetReplayMemoryLimitProvider(fn ReplayMemoryLimitProvider) (restore func()) {
 	replayLimitProviderMu.Lock()
 	prev := replayLimitProvider
@@ -118,18 +101,13 @@ type ResolvedReplayBudget struct {
 var replayBudgetLogOnce sync.Once
 
 // ResolveReplayMemoryBudget derives one replay memory budget from the real
-// container/host limit, optional enterprise provider hook, GOMEMLIMIT, and
-// environment overrides.
+// container/host limit, optional enterprise provider hook, and GOMEMLIMIT.
 func ResolveReplayMemoryBudget(logger *zap.Logger) ResolvedReplayBudget {
 	b := resolveReplayMemoryBudgetWith(
-		os.Getenv(EnvReplayMemoryLimit),
-		os.Getenv(EnvReplayInFlightBudget),
-		os.Getenv(EnvReplaySpillThreshold),
 		currentReplayLimitProvider(),
 		memoryguard.ReadContainerMemoryLimit,
 		memoryguard.ReadHostMemoryBytes,
 		func() int64 { return debug.SetMemoryLimit(-1) },
-		logger,
 	)
 	if logger != nil {
 		replayBudgetLogOnce.Do(func() {
@@ -175,32 +153,15 @@ func effectiveReplayLimit(goMemLimit, containerLimit int64) int64 {
 }
 
 func resolveReplayMemoryBudgetWith(
-	envLimitRaw, envInFlightRaw, envSpillRaw string,
 	provider ReplayMemoryLimitProvider,
 	cgroupReader func() (int64, string, bool),
 	hostReader func() (int64, bool),
 	goMemReader func() int64,
-	logger *zap.Logger,
 ) ResolvedReplayBudget {
 	var limitInfo ReplayMemoryLimitInfo
 
-	// 1. Explicit KEPLOY_REPLAY_MEMORY_LIMIT override.
-	if raw := strings.TrimSpace(envLimitRaw); raw != "" {
-		if parsed, err := parseBudgetBytes(raw); err == nil && parsed > 0 {
-			limitInfo = ReplayMemoryLimitInfo{
-				EffectiveBytes: parsed,
-				Source:         fmt.Sprintf("env-replay-limit(%s)", raw),
-				Bounded:        true,
-			}
-		} else if logger != nil {
-			logger.Warn("ignoring invalid KEPLOY_REPLAY_MEMORY_LIMIT value",
-				zap.String("value", raw),
-			)
-		}
-	}
-
-	// 2. Registered external limit provider (e.g. unified cgroup/capture budget).
-	if limitInfo.EffectiveBytes <= 0 && provider != nil {
+	// 1. Registered external limit provider (e.g. unified cgroup/capture budget).
+	if provider != nil {
 		if info, ok := provider(); ok && info.EffectiveBytes > 0 {
 			if info.Source == "" {
 				info.Source = "provider"
@@ -209,7 +170,7 @@ func resolveReplayMemoryBudgetWith(
 		}
 	}
 
-	// 3. Runtime GOMEMLIMIT and container cgroup limit.
+	// 2. Runtime GOMEMLIMIT and container cgroup limit.
 	if limitInfo.EffectiveBytes <= 0 {
 		var containerBytes int64
 		var cgroupSource string
@@ -239,7 +200,7 @@ func resolveReplayMemoryBudgetWith(
 		}
 	}
 
-	// 4. Native host physical RAM (/proc/meminfo MemTotal).
+	// 3. Native host physical RAM (/proc/meminfo MemTotal).
 	if limitInfo.EffectiveBytes <= 0 && hostReader != nil {
 		if hostBytes, ok := hostReader(); ok && hostBytes > 0 {
 			limitInfo = ReplayMemoryLimitInfo{
@@ -250,7 +211,7 @@ func resolveReplayMemoryBudgetWith(
 		}
 	}
 
-	// 5. Fallback when no limit or host RAM can be read (e.g. non-Linux host).
+	// 4. Fallback when no limit or host RAM can be read (e.g. non-Linux host).
 	if limitInfo.EffectiveBytes <= 0 {
 		limitInfo = ReplayMemoryLimitInfo{
 			EffectiveBytes: effectiveReplayLimit(0, DefaultMockMemoryLimitBytes),
@@ -261,7 +222,7 @@ func resolveReplayMemoryBudgetWith(
 	}
 
 	// In-flight payload byte budget B = min(128 MiB, 25% of effective limit),
-	// floored at 4 MiB unless explicitly overridden.
+	// floored at 4 MiB.
 	inFlight := (limitInfo.EffectiveBytes * DefaultReplayInFlightPercent) / 100
 	if inFlight > DefaultReplayInFlightMaxBytes {
 		inFlight = DefaultReplayInFlightMaxBytes
@@ -271,50 +232,10 @@ func resolveReplayMemoryBudgetWith(
 	}
 	budgetSource := fmt.Sprintf("%s(%d%%)", limitInfo.Source, DefaultReplayInFlightPercent)
 
-	if raw := strings.TrimSpace(envInFlightRaw); raw != "" {
-		if strings.HasSuffix(raw, "%") {
-			pctStr := strings.TrimSpace(strings.TrimSuffix(raw, "%"))
-			pct, err := strconv.ParseFloat(pctStr, 64)
-			if err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) && pct > 0 && pct <= 100 {
-				computed := int64(math.Floor(float64(limitInfo.EffectiveBytes) * pct / 100.0))
-				if computed > 0 {
-					inFlight = computed
-					budgetSource = fmt.Sprintf("env-inflight-percent(%s of %s)", raw, limitInfo.Source)
-				}
-			} else if logger != nil {
-				logger.Warn("ignoring invalid KEPLOY_REPLAY_INFLIGHT_BUDGET percentage",
-					zap.String("value", raw),
-					zap.Int64("fallbackBytes", inFlight),
-				)
-			}
-		} else if parsed, err := parseBudgetBytes(raw); err == nil && parsed > 0 {
-			inFlight = parsed
-			budgetSource = fmt.Sprintf("env-inflight-bytes(%s)", raw)
-		} else if logger != nil {
-			logger.Warn("ignoring invalid KEPLOY_REPLAY_INFLIGHT_BUDGET value",
-				zap.String("value", raw),
-				zap.Int64("fallbackBytes", inFlight),
-			)
-		}
-	}
-
-	// Spill threshold T (default 4 MiB, floor 64 KiB).
-	spill := DefaultReplaySpillThresholdBytes
-	if raw := strings.TrimSpace(envSpillRaw); raw != "" {
-		if parsed, err := parseBudgetBytes(raw); err == nil && parsed >= minReplaySpillThresholdBytes {
-			spill = parsed
-		} else if logger != nil {
-			logger.Warn("ignoring invalid KEPLOY_REPLAY_SPILL_THRESHOLD value",
-				zap.String("value", raw),
-				zap.Int64("fallbackBytes", spill),
-			)
-		}
-	}
-
 	return ResolvedReplayBudget{
 		Limit:               limitInfo,
 		InFlightBytes:       inFlight,
-		SpillThresholdBytes: spill,
+		SpillThresholdBytes: DefaultReplaySpillThresholdBytes,
 		Source:              budgetSource,
 	}
 }
@@ -334,11 +255,15 @@ func applySoftMemoryLimitOnMock(logger *zap.Logger) {
 	})
 }
 
-// ApplyReplaySoftMemoryLimit installs Go's GOMEMLIMIT at 90% of the resolved
-// replay memory limit as a safety net when GOMEMLIMIT is unset (and not
-// explicitly disabled via GOMEMLIMIT=off). Existing tighter GOMEMLIMIT values
-// are preserved untouched, and limits below 128 MiB are skipped to avoid GC
-// thrashing.
+// ApplyReplaySoftMemoryLimit installs Go's GOMEMLIMIT at 90% of the container
+// cgroup memory limit as a safety net when running inside a memory-bounded
+// container with GOMEMLIMIT unset (and not explicitly disabled via
+// GOMEMLIMIT=off). Unbounded hosts are left untouched so host-level defaults
+// (such as ResolveMockMemoryBudget's 1 GiB default) are never inflated, and
+// using 90% of the container cgroup limit (rather than 90% of the smaller
+// effective heap curve) avoids GC thrashing or shrinking downstream budgets
+// such as matcher/learn. Existing tighter GOMEMLIMIT values are preserved
+// untouched, and targets below 128 MiB are skipped.
 func ApplyReplaySoftMemoryLimit(logger *zap.Logger) int64 {
 	return applyReplaySoftMemoryLimitWith(
 		os.LookupEnv,
@@ -359,14 +284,14 @@ func applyReplaySoftMemoryLimitWith(
 			return 0
 		}
 	}
-	if setMemLimit == nil || resolved.Limit.EffectiveBytes <= 0 {
+	if setMemLimit == nil || !resolved.Limit.Bounded || resolved.Limit.ContainerBytes <= 0 {
 		return 0
 	}
 	// Do not install a synthetic soft limit from the unreadable fallback.
 	if resolved.Limit.Source == "default-1GiB" {
 		return 0
 	}
-	target := (resolved.Limit.EffectiveBytes * replaySoftLimitPercent) / 100
+	target := (resolved.Limit.ContainerBytes * replaySoftLimitPercent) / 100
 	if target < minReplaySoftLimitBytes {
 		return 0
 	}
@@ -379,7 +304,7 @@ func applyReplaySoftMemoryLimitWith(
 		logger.Info("installed replay Go soft memory limit safety net",
 			zap.Int64("softLimitBytes", target),
 			zap.String("softLimit", FormatMiB(target)),
-			zap.Int64("effectiveLimitBytes", resolved.Limit.EffectiveBytes),
+			zap.Int64("containerLimitBytes", resolved.Limit.ContainerBytes),
 			zap.String("limitSource", resolved.Limit.Source),
 		)
 	}

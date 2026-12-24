@@ -627,3 +627,138 @@ func TestReplayBudgetContextHelpers(t *testing.T) {
 		t.Fatal("ActiveReplayLeaseFrom did not round-trip lease")
 	}
 }
+
+func TestReplayBudgetStallOverBudgetAdmissionAcquire(t *testing.T) {
+	const limit = int64(4 << 20)
+	b := NewReplayBudget(limit, 4<<20)
+	b.stallTimeout = 120 * time.Millisecond
+
+	holder, err := b.Acquire(context.Background(), limit)
+	if err != nil {
+		t.Fatalf("holder Acquire: %v", err)
+	}
+
+	admitted := make(chan *ReplayBudgetLease, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		l, aErr := b.Acquire(context.Background(), limit)
+		if aErr != nil {
+			errCh <- aErr
+			return
+		}
+		admitted <- l
+	}()
+
+	// While holder keeps making forward progress, the waiter must NOT be
+	// admitted over budget even past stallTimeout.
+	for i := 0; i < 6; i++ {
+		time.Sleep(35 * time.Millisecond)
+		holder.MarkProgress()
+		select {
+		case l := <-admitted:
+			l.Release()
+			holder.Release()
+			t.Fatal("waiter was admitted over budget while holder was still making progress")
+		case aErr := <-errCh:
+			holder.Release()
+			t.Fatalf("waiter failed unexpectedly: %v", aErr)
+		default:
+		}
+	}
+
+	// Stop progress: waiter must be admitted over budget after stallTimeout.
+	var waiterLease *ReplayBudgetLease
+	select {
+	case waiterLease = <-admitted:
+	case aErr := <-errCh:
+		holder.Release()
+		t.Fatalf("waiter failed: %v", aErr)
+	case <-time.After(2 * time.Second):
+		holder.Release()
+		t.Fatal("waiter was not admitted over budget after holder stalled")
+	}
+
+	if got := b.InUseBytes(); got != 2*limit {
+		t.Fatalf("InUseBytes during over-budget admission = %d, want %d", got, 2*limit)
+	}
+	waiterLease.Release()
+	holder.Release()
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetStallOverBudgetAdmissionAcquireSolo(t *testing.T) {
+	const limit = int64(4 << 20)
+	b := NewReplayBudget(limit, 4<<20)
+	b.stallTimeout = 120 * time.Millisecond
+
+	h1, err := b.Acquire(context.Background(), 2<<20)
+	if err != nil {
+		t.Fatalf("h1 Acquire: %v", err)
+	}
+	h2, err := b.Acquire(context.Background(), 2<<20)
+	if err != nil {
+		t.Fatalf("h2 Acquire: %v", err)
+	}
+
+	if err := h1.AcquireSolo(context.Background()); err != nil {
+		t.Fatalf("h1 AcquireSolo: %v", err)
+	}
+
+	h2SoloDone := make(chan error, 1)
+	go func() {
+		h2SoloDone <- h2.AcquireSolo(context.Background())
+	}()
+
+	// Active progress by h1 keeps h2 waiting on solo.
+	for i := 0; i < 6; i++ {
+		time.Sleep(35 * time.Millisecond)
+		h1.MarkProgress()
+		select {
+		case sErr := <-h2SoloDone:
+			h1.Release()
+			h2.Release()
+			t.Fatalf("h2 AcquireSolo returned early while h1 was making progress (err=%v)", sErr)
+		default:
+		}
+	}
+
+	// Once h1 stops making progress, h2 must be admitted over budget.
+	select {
+	case sErr := <-h2SoloDone:
+		if sErr != nil {
+			h1.Release()
+			h2.Release()
+			t.Fatalf("h2 AcquireSolo failed: %v", sErr)
+		}
+	case <-time.After(2 * time.Second):
+		h1.Release()
+		h2.Release()
+		t.Fatal("h2 AcquireSolo did not break stall after stallTimeout")
+	}
+
+	if !h2.SoloHeld() {
+		t.Fatal("h2.SoloHeld() = false after over-budget solo admission")
+	}
+	h1.GrowSolo(2 << 20)
+	h2.GrowSolo(2 << 20)
+	if got := b.InUseBytes(); got != 8<<20 {
+		t.Fatalf("InUseBytes = %d, want 8 MiB", got)
+	}
+
+	h1.Release()
+	h2.Release()
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+
+	// Verify solo slot is completely healthy after both over-budget holders released.
+	probe := b.NewDeferredLease()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := probe.AcquireSolo(ctx); err != nil {
+		t.Fatalf("probe AcquireSolo failed after release: %v", err)
+	}
+	probe.Release()
+}

@@ -89,7 +89,7 @@ func (h *HTTP) handleChunkedRequestsWithLease(ctx context.Context, finalReq *[]b
 		//Get the length of the body in the request.
 		contentLength -= len(*finalReq) - bodyStart
 		if contentLength > 0 {
-			err := h.contentLengthRequest(ctx, finalReq, clientConn, destConn, contentLength)
+			err := h.contentLengthRequestWithLease(ctx, finalReq, clientConn, destConn, contentLength, lease)
 			if err != nil {
 				return err
 			}
@@ -104,6 +104,10 @@ func (h *HTTP) handleChunkedRequestsWithLease(ctx context.Context, finalReq *[]b
 
 // Handled chunked requests when content-length is given.
 func (h *HTTP) contentLengthRequest(ctx context.Context, finalReq *[]byte, clientConn, destConn net.Conn, contentLength int) error {
+	return h.contentLengthRequestWithLease(ctx, finalReq, clientConn, destConn, contentLength, nil)
+}
+
+func (h *HTTP) contentLengthRequestWithLease(ctx context.Context, finalReq *[]byte, clientConn, destConn net.Conn, contentLength int, lease *integrations.ReplayBudgetLease) error {
 	// Use a larger buffer (e.g., 32KB) for better performance than 1KB
 	buf := make([]byte, 32*1024)
 	// The deadlines below bound each body read; the connection outlives this
@@ -143,6 +147,7 @@ func (h *HTTP) contentLengthRequest(ctx context.Context, finalReq *[]byte, clien
 			// Append to final request
 			*finalReq = append(*finalReq, chunk...)
 			contentLength -= n
+			lease.MarkProgress()
 
 			h.Logger.Debug("Read chunk", zap.Int("chunkSize", n), zap.Int("remaining", contentLength))
 
@@ -309,6 +314,7 @@ func (h *HTTP) chunkedRequestWithLease(ctx context.Context, finalReq *[]byte, cl
 		// them on a timeout lost chunks and the terminator).
 		if len(piece) > 0 {
 			*finalReq = append(*finalReq, piece...)
+			lease.MarkProgress()
 			// destConn is nil in case of test mode.
 			if destConn != nil {
 				if _, werr := destConn.Write(piece); werr != nil {

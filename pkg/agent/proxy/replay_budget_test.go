@@ -5,7 +5,6 @@ import (
 	"math"
 	"net"
 	"runtime/debug"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,10 +13,9 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 )
 
-func TestResolveReplayMemoryBudgetAllTiersAndOverrides(t *testing.T) {
+func TestResolveReplayMemoryBudgetAllTiers(t *testing.T) {
 	noCgroup := func() (int64, string, bool) { return 0, "", false }
 	noHost := func() (int64, bool) { return 0, false }
 	noGoMem := func() int64 { return math.MaxInt64 }
@@ -45,7 +43,7 @@ func TestResolveReplayMemoryBudgetAllTiersAndOverrides(t *testing.T) {
 				if tc.goMemMB > 0 {
 					gm = func() int64 { return tc.goMemMB << 20 }
 				}
-				got := resolveReplayMemoryBudgetWith("", "", "", nil, cg, noHost, gm, nil)
+				got := resolveReplayMemoryBudgetWith(nil, cg, noHost, gm)
 				if got.Limit.EffectiveBytes != tc.wantEffMB<<20 {
 					t.Fatalf("EffectiveBytes = %d MiB, want %d MiB", got.Limit.EffectiveBytes>>20, tc.wantEffMB)
 				}
@@ -59,11 +57,11 @@ func TestResolveReplayMemoryBudgetAllTiersAndOverrides(t *testing.T) {
 		}
 	})
 
-	t.Run("native host uses real host RAM instead of synthetic 1GiB default", func(t *testing.T) {
+	t.Run("native host caps in-flight budget at 128MiB and stays unbounded", func(t *testing.T) {
 		host16G := func() (int64, bool) { return 16 << 30, true }
-		got := resolveReplayMemoryBudgetWith("", "", "", nil, noCgroup, host16G, noGoMem, nil)
-		if got.Limit.Source != "host-meminfo" {
-			t.Fatalf("Source = %q, want host-meminfo", got.Limit.Source)
+		got := resolveReplayMemoryBudgetWith(nil, noCgroup, host16G, noGoMem)
+		if got.Limit.Source != "host-meminfo" || got.Limit.Bounded {
+			t.Fatalf("got Limit=%+v, want source=host-meminfo Bounded=false", got.Limit)
 		}
 		if got.Limit.EffectiveBytes != 16<<30 {
 			t.Fatalf("EffectiveBytes = %d, want 16GiB", got.Limit.EffectiveBytes)
@@ -83,46 +81,28 @@ func TestResolveReplayMemoryBudgetAllTiersAndOverrides(t *testing.T) {
 			}, true
 		}
 		host16G := func() (int64, bool) { return 16 << 30, true }
-		got := resolveReplayMemoryBudgetWith("", "", "", provider, noCgroup, host16G, noGoMem, nil)
+		got := resolveReplayMemoryBudgetWith(provider, noCgroup, host16G, noGoMem)
 		if got.Limit.Source != "enterprise-unified" || got.InFlightBytes != 64<<20 {
 			t.Fatalf("provider got %+v, want source=enterprise-unified B=64MiB", got)
 		}
 	})
 
-	t.Run("env overrides and spill threshold boundaries", func(t *testing.T) {
-		got := resolveReplayMemoryBudgetWith("256MiB", "10%", "8MiB", nil, noCgroup, noHost, noGoMem, nil)
-		if got.Limit.EffectiveBytes != 256<<20 {
-			t.Fatalf("EffectiveBytes = %d, want 256MiB", got.Limit.EffectiveBytes)
+	t.Run("fallback default-1GiB gives 128MiB in-flight budget", func(t *testing.T) {
+		got := resolveReplayMemoryBudgetWith(nil, noCgroup, noHost, noGoMem)
+		if got.Limit.Source != "default-1GiB" || got.Limit.Bounded {
+			t.Fatalf("fallback got %+v, want source=default-1GiB Bounded=false", got)
 		}
-		wantPct := int64(math.Floor(float64(256<<20) * 0.10))
-		if got.InFlightBytes != wantPct {
-			t.Fatalf("InFlightBytes = %d, want %d", got.InFlightBytes, wantPct)
-		}
-		if got.SpillThresholdBytes != 8<<20 {
-			t.Fatalf("SpillThresholdBytes = %d, want 8MiB", got.SpillThresholdBytes)
-		}
-
-		// Spill threshold at exact floor (64 KiB) accepted; one byte below rejected with warn.
-		atFloor := resolveReplayMemoryBudgetWith("", "", "64KiB", nil, noCgroup, noHost, noGoMem, nil)
-		if atFloor.SpillThresholdBytes != 64<<10 {
-			t.Fatalf("64KiB spill got %d, want 65536", atFloor.SpillThresholdBytes)
-		}
-		core, logs := observer.New(zap.WarnLevel)
-		logger := zap.New(core)
-		belowFloor := resolveReplayMemoryBudgetWith("bad", "200%", "65535", nil, noCgroup, noHost, noGoMem, logger)
-		if belowFloor.SpillThresholdBytes != DefaultReplaySpillThresholdBytes {
-			t.Fatalf("below-floor spill got %d, want default 4MiB", belowFloor.SpillThresholdBytes)
-		}
-		if logs.Len() != 3 {
-			t.Fatalf("expected 3 warning logs for 3 invalid env knobs, got %d", logs.Len())
+		if got.InFlightBytes != DefaultReplayInFlightMaxBytes {
+			t.Fatalf("InFlightBytes = %d, want 128MiB", got.InFlightBytes)
 		}
 	})
 }
 
 func TestApplyReplaySoftMemoryLimitSafetyNet(t *testing.T) {
-	resolved512 := ResolvedReplayBudget{
+	resolved1GiBPod := ResolvedReplayBudget{
 		Limit: ReplayMemoryLimitInfo{
 			EffectiveBytes: 512 << 20,
+			ContainerBytes: 1024 << 20,
 			Source:         "cgroup-v2",
 			Bounded:        true,
 		},
@@ -132,7 +112,7 @@ func TestApplyReplaySoftMemoryLimitSafetyNet(t *testing.T) {
 		var setCalled bool
 		got := applyReplaySoftMemoryLimitWith(
 			func(k string) (string, bool) { return "off", k == "GOMEMLIMIT" },
-			resolved512,
+			resolved1GiBPod,
 			func(n int64) int64 {
 				if n > 0 {
 					setCalled = true
@@ -146,11 +126,11 @@ func TestApplyReplaySoftMemoryLimitSafetyNet(t *testing.T) {
 		}
 	})
 
-	t.Run("installs 90 percent when unset", func(t *testing.T) {
+	t.Run("installs 90 percent of container cgroup limit when unset", func(t *testing.T) {
 		var installed int64
 		got := applyReplaySoftMemoryLimitWith(
 			func(string) (string, bool) { return "", false },
-			resolved512,
+			resolved1GiBPod,
 			func(n int64) int64 {
 				if n > 0 {
 					installed = n
@@ -159,7 +139,8 @@ func TestApplyReplaySoftMemoryLimitSafetyNet(t *testing.T) {
 			},
 			nil,
 		)
-		want := (int64(512<<20) * 90) / 100
+		// 90% of 1024 MiB container limit (~921.6 MiB), NOT 90% of 512 MiB effective (460.8 MiB).
+		want := (int64(1024<<20) * 90) / 100
 		if got != want || installed != want {
 			t.Fatalf("got=%d installed=%d, want %d", got, installed, want)
 		}
@@ -169,12 +150,12 @@ func TestApplyReplaySoftMemoryLimitSafetyNet(t *testing.T) {
 		var setCalled bool
 		got := applyReplaySoftMemoryLimitWith(
 			func(string) (string, bool) { return "", false },
-			resolved512,
+			resolved1GiBPod,
 			func(n int64) int64 {
 				if n > 0 {
 					setCalled = true
 				}
-				return 300 << 20
+				return 688 << 20
 			},
 			nil,
 		)
@@ -183,12 +164,39 @@ func TestApplyReplaySoftMemoryLimitSafetyNet(t *testing.T) {
 		}
 	})
 
-	t.Run("skips sub-128MiB target and default-1GiB fallback", func(t *testing.T) {
-		tiny := ResolvedReplayBudget{Limit: ReplayMemoryLimitInfo{EffectiveBytes: 128 << 20, Source: "cgroup-v2"}}
+	t.Run("skips unbounded host, sub-128MiB target, and default-1GiB fallback", func(t *testing.T) {
+		unboundedHost := ResolvedReplayBudget{
+			Limit: ReplayMemoryLimitInfo{
+				EffectiveBytes: 16 << 30,
+				ContainerBytes: 0,
+				Source:         "host-meminfo",
+				Bounded:        false,
+			},
+		}
+		if got := applyReplaySoftMemoryLimitWith(nil, unboundedHost, func(int64) int64 { return math.MaxInt64 }, nil); got != 0 {
+			t.Fatalf("unbounded host installed %d, want 0", got)
+		}
+
+		tiny := ResolvedReplayBudget{
+			Limit: ReplayMemoryLimitInfo{
+				EffectiveBytes: 64 << 20,
+				ContainerBytes: 128 << 20,
+				Source:         "cgroup-v2",
+				Bounded:        true,
+			},
+		}
 		if got := applyReplaySoftMemoryLimitWith(nil, tiny, func(int64) int64 { return math.MaxInt64 }, nil); got != 0 {
 			t.Fatalf("sub-128MiB target installed %d, want 0", got)
 		}
-		fallback := ResolvedReplayBudget{Limit: ReplayMemoryLimitInfo{EffectiveBytes: 512 << 20, Source: "default-1GiB"}}
+
+		fallback := ResolvedReplayBudget{
+			Limit: ReplayMemoryLimitInfo{
+				EffectiveBytes: 512 << 20,
+				ContainerBytes: 1024 << 20,
+				Source:         "default-1GiB",
+				Bounded:        false,
+			},
+		}
 		if got := applyReplaySoftMemoryLimitWith(nil, fallback, func(int64) int64 { return math.MaxInt64 }, nil); got != 0 {
 			t.Fatalf("default-1GiB fallback installed %d, want 0", got)
 		}
@@ -197,10 +205,8 @@ func TestApplyReplaySoftMemoryLimitSafetyNet(t *testing.T) {
 
 func TestResolveMockMemoryBudgetUnifiedPrecedence(t *testing.T) {
 	noCgroup := func() (int64, string, bool) { return 0, "", false }
-	noHost := func() (int64, bool) { return 0, false }
 	noGoMem := func() int64 { return math.MaxInt64 }
 	cg1200 := func() (int64, string, bool) { return 1200 << 20, "cgroup-v2", true }
-	host16G := func() (int64, bool) { return 16 << 30, true }
 	provider := func() (ReplayMemoryLimitInfo, bool) {
 		return ReplayMemoryLimitInfo{
 			EffectiveBytes: 1000 << 20,
@@ -210,41 +216,44 @@ func TestResolveMockMemoryBudgetUnifiedPrecedence(t *testing.T) {
 		}, true
 	}
 
-	t.Run("KEPLOY_REPLAY_MEMORY_LIMIT overrides provider, cgroup, GOMEMLIMIT, and host", func(t *testing.T) {
-		got := resolveMockMemoryBudgetFull("", "512MiB", provider, cg1200, host16G, func() int64 { return 688 << 20 }, nil)
-		wantB := (int64(512<<20) * DefaultMockResidencyPercent) / 100
-		if got.LimitBytes != 512<<20 || got.BudgetBytes != wantB || !strings.HasPrefix(got.Source, "env-replay-limit(512MiB)") {
-			t.Fatalf("got %+v, want eff=512MiB B=%d source=env-replay-limit(512MiB)...", got, wantB)
-		}
-	})
-
-	t.Run("registered provider overrides cgroup, GOMEMLIMIT, and host", func(t *testing.T) {
-		got := resolveMockMemoryBudgetFull("", "", provider, cg1200, host16G, func() int64 { return 688 << 20 }, nil)
+	t.Run("registered provider overrides cgroup and GOMEMLIMIT", func(t *testing.T) {
+		got := resolveMockMemoryBudgetFull("", provider, cg1200, func() int64 { return 688 << 20 }, nil)
 		wantB := (int64(1000<<20) * DefaultMockResidencyPercent) / 100
 		if got.LimitBytes != 1000<<20 || got.ContainerBytes != 2000<<20 || got.BudgetBytes != wantB || got.Source != "enterprise-unified(30%)" {
 			t.Fatalf("got %+v, want eff=1000MiB container=2000MiB B=%d source=enterprise-unified(30%%)", got, wantB)
 		}
 	})
 
-	t.Run("cgroup overrides host RAM when no env override or provider", func(t *testing.T) {
-		got := resolveMockMemoryBudgetFull("", "", nil, cg1200, host16G, noGoMem, nil)
+	t.Run("cgroup tier applies when no provider", func(t *testing.T) {
+		got := resolveMockMemoryBudgetFull("", nil, cg1200, noGoMem, nil)
 		if got.LimitBytes != 688<<20 || got.Source != "cgroup-v2(30%)" {
 			t.Fatalf("got %+v, want eff=688MiB source=cgroup-v2(30%%)", got)
 		}
 	})
 
-	t.Run("host RAM overrides default-1GiB fallback on native hosts", func(t *testing.T) {
-		got := resolveMockMemoryBudgetFull("", "", nil, noCgroup, host16G, noGoMem, nil)
-		wantEff := deriveEffectiveGoMemLimit(16 << 30)
-		if got.LimitBytes != wantEff || got.Source != "host-meminfo(30%)" {
-			t.Fatalf("got %+v, want eff=%d source=host-meminfo(30%%)", got, wantEff)
+	t.Run("unbounded host keeps main 1GiB default (153.6 MiB budget)", func(t *testing.T) {
+		got := resolveMockMemoryBudgetFull("", nil, noCgroup, noGoMem, nil)
+		wantEff := deriveEffectiveGoMemLimit(DefaultMockMemoryLimitBytes) // 512 MiB
+		wantB := (wantEff * DefaultMockResidencyPercent) / 100            // 153.6 MiB
+		if got.LimitBytes != wantEff || got.BudgetBytes != wantB || got.Source != "default-1GiB(30%)" {
+			t.Fatalf("got %+v, want eff=%d B=%d source=default-1GiB(30%%)", got, wantEff, wantB)
 		}
 	})
 
-	t.Run("live ResolveMockMemoryBudget honors KEPLOY_REPLAY_MEMORY_LIMIT and SetReplayMemoryLimitProvider", func(t *testing.T) {
+	t.Run("1GiB pod with 90pct container GOMEMLIMIT keeps exact 153.6 MiB mock budget", func(t *testing.T) {
+		cg1GiB := func() (int64, string, bool) { return 1024 << 20, "cgroup-v2", true }
+		softLimit := (int64(1024<<20) * replaySoftLimitPercent) / 100 // 921.6 MiB
+		got := resolveMockMemoryBudgetFull("", nil, cg1GiB, func() int64 { return softLimit }, nil)
+		wantEff := deriveEffectiveGoMemLimit(1024 << 20) // 512 MiB
+		wantB := (wantEff * DefaultMockResidencyPercent) / 100
+		if got.LimitBytes != wantEff || got.BudgetBytes != wantB || got.Source != "cgroup-v2(30%)" {
+			t.Fatalf("got %+v, want eff=%d B=%d source=cgroup-v2(30%%)", got, wantEff, wantB)
+		}
+	})
+
+	t.Run("live ResolveMockMemoryBudget honors SetReplayMemoryLimitProvider", func(t *testing.T) {
 		t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", "1200000000")
 		t.Setenv(EnvMockResidentBudget, "")
-		t.Setenv(EnvReplayMemoryLimit, "")
 		restore := SetReplayMemoryLimitProvider(func() (ReplayMemoryLimitInfo, bool) {
 			return ReplayMemoryLimitInfo{
 				EffectiveBytes: 800 << 20,
@@ -258,21 +267,6 @@ func TestResolveMockMemoryBudgetUnifiedPrecedence(t *testing.T) {
 		bProv := ResolveMockMemoryBudget(nil)
 		if bProv.LimitBytes != 800<<20 || bProv.Source != "provider-live(30%)" {
 			t.Fatalf("live provider got %+v, want eff=800MiB source=provider-live(30%%)", bProv)
-		}
-
-		t.Setenv(EnvReplayMemoryLimit, "400MiB")
-		bEnv := ResolveMockMemoryBudget(nil)
-		if bEnv.LimitBytes != 400<<20 || !strings.HasPrefix(bEnv.Source, "env-replay-limit(400MiB)") {
-			t.Fatalf("live KEPLOY_REPLAY_MEMORY_LIMIT got %+v, want eff=400MiB", bEnv)
-		}
-	})
-
-	t.Run("invalid KEPLOY_REPLAY_MEMORY_LIMIT logs warning and falls through", func(t *testing.T) {
-		core, logs := observer.New(zap.WarnLevel)
-		logger := zap.New(core)
-		got := resolveMockMemoryBudgetFull("", "not-a-limit", provider, noCgroup, noHost, noGoMem, logger)
-		if got.LimitBytes != 1000<<20 || logs.Len() != 1 {
-			t.Fatalf("got %+v logs=%d, want provider fallback and 1 warn", got, logs.Len())
 		}
 	})
 }

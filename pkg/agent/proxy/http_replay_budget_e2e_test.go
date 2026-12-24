@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -586,5 +587,345 @@ func TestDeclaredDecompressedSize(t *testing.T) {
 	br := compressBody(t, "br", plain)
 	if got := pkg.DeclaredDecompressedSize("br", br, pkg.MaxDecompressedSize); got != 0 {
 		t.Fatalf("br DeclaredDecompressedSize = %d, want 0", got)
+	}
+}
+
+// TestHTTPReplayBudgetOneCallFeedsAnotherNoDeadlock verifies that when an app
+// POSTs a 70 MiB body to a converter and streams the 70 MiB response body
+// directly into a second S3 PUT with Content-Length under a 128 MiB budget,
+// releasing the first call's replay byte lease after matching and before
+// writing its first answer byte lets the second call proceed immediately with
+// zero hang and zero stall wait.
+func TestHTTPReplayBudgetOneCallFeedsAnotherNoDeadlock(t *testing.T) {
+	const (
+		payloadBytes = 70 << 20  // 70 MiB (70 + 70 = 140 MiB > 128 MiB)
+		budgetBytes  = 128 << 20 // shipped 128 MiB budget
+	)
+	base := time.Now().Add(-time.Minute)
+
+	// Build deterministic 70 MiB input and converted output bodies.
+	inBody := jsonPayloadOfSize("convert-in", payloadBytes)
+	outBody := jsonPayloadOfSize("convert-out", payloadBytes)
+
+	mConvert := makeHTTPReplayMock("convert", "/convert", inBody, outBody, "", 0, base)
+	mPut := makeHTTPReplayMock("s3-put", "/s3/object", outBody, `{"etag":"ok"}`, "", 0, base.Add(time.Millisecond))
+	mPut.Spec.HTTPReq.Method = models.Method("PUT")
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	mm.SetMocksWithWindow([]*models.Mock{mConvert, mPut}, nil, base.Add(-time.Second), base.Add(10*time.Second))
+
+	budget := integrations.NewReplayBudget(budgetBytes, 4<<20)
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), budget), 30*time.Second)
+	defer cancel()
+
+	// Conn 1: POST /convert (70 MiB request -> 70 MiB response) over backpressured net.Pipe.
+	c1, s1 := net.Pipe()
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s1, &models.ConditionalDstCfg{Addr: "converter:80"}, mm, models.OutgoingOptions{})
+	}()
+
+	// Write POST /convert in a goroutine because net.Pipe is unbuffered and
+	// the server won't start writing the answer until the full request arrives.
+	req1Head := fmt.Sprintf("POST /convert HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(inBody))
+	write1Err := make(chan error, 1)
+	go func() {
+		if _, err := io.WriteString(c1, req1Head); err != nil {
+			write1Err <- err
+			return
+		}
+		_, err := io.WriteString(c1, inBody)
+		write1Err <- err
+	}()
+	if err := <-write1Err; err != nil {
+		t.Fatalf("write POST /convert: %v", err)
+	}
+
+	// Read ONLY the response headers of POST /convert; the 70 MiB response body
+	// is still blocked in writeMockResponseBefore on s1.
+	br1 := bufio.NewReader(c1)
+	resp1, err := http.ReadResponse(br1, nil)
+	if err != nil {
+		t.Fatalf("read /convert response head: %v", err)
+	}
+	defer func() { _ = resp1.Body.Close() }()
+	if resp1.StatusCode != 200 || resp1.ContentLength != int64(len(outBody)) {
+		t.Fatalf("/convert response: status=%d contentLength=%d, want 200 %d", resp1.StatusCode, resp1.ContentLength, len(outBody))
+	}
+
+	// Lease MUST ALREADY be released before the first answer byte was written!
+	if got := budget.InUseBytes(); got != 0 {
+		t.Fatalf("InUseBytes after reading /convert response head = %d, want 0 (lease held during answer write)", got)
+	}
+
+	// Now open Conn 2 (PUT /s3/object with Content-Length: 70 MiB) and stream
+	// resp1.Body directly into Conn 2 while Conn 1 is still writing its answer.
+	c2, s2 := net.Pipe()
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s2, &models.ConditionalDstCfg{Addr: "s3:80"}, mm, models.OutgoingOptions{})
+	}()
+
+	req2Head := fmt.Sprintf("PUT /s3/object HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(outBody))
+	if _, err := io.WriteString(c2, req2Head); err != nil {
+		t.Fatalf("write PUT head: %v", err)
+	}
+	if _, err := io.Copy(c2, resp1.Body); err != nil {
+		t.Fatalf("stream /convert answer into PUT /s3/object: %v", err)
+	}
+
+	resp2, err := http.ReadResponse(bufio.NewReader(c2), nil)
+	if err != nil {
+		t.Fatalf("read PUT /s3/object response: %v", err)
+	}
+	resp2Body, err := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if err != nil {
+		t.Fatalf("read PUT response body: %v", err)
+	}
+	if resp2.StatusCode != 200 || string(resp2Body) != `{"etag":"ok"}` {
+		t.Fatalf("PUT /s3/object: status=%d body=%q, want 200 {\"etag\":\"ok\"}", resp2.StatusCode, string(resp2Body))
+	}
+
+	_ = c1.Close()
+	_ = c2.Close()
+	<-done1
+	<-done2
+	if got := budget.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+// TestHTTPReplayBudgetMultiWriterTwoChunkedUploads verifies that when an app
+// feeds one stream through io.MultiWriter into two concurrent uploads whose
+// combined size exceeds the replay budget (both chunked AcquireSolo and
+// Content-Length Acquire paths), the 1-second no-progress over-budget admission
+// breaks the cycle cleanly and InUseBytes returns to 0.
+func TestHTTPReplayBudgetMultiWriterTwoChunkedUploads(t *testing.T) {
+	const (
+		budgetBytes = 10 << 20 // 10 MiB -> ChunkedInitReserveBytes = 4 MiB
+		uploadBytes = 6 << 20  // 6 MiB each -> 12 MiB combined (> 10 MiB)
+	)
+
+	for _, chunked := range []bool{true, false} {
+		mode := "chunked_acquire_solo"
+		if !chunked {
+			mode = "content_length_acquire"
+		}
+		t.Run(mode, func(t *testing.T) {
+			base := time.Now().Add(-time.Minute)
+			body := jsonPayloadOfSize("multiwriter-"+mode, uploadBytes)
+			m1 := makeHTTPReplayMock("mw-1", "/upload/a", body, `{"dst":"a"}`, "", 0, base)
+			m2 := makeHTTPReplayMock("mw-2", "/upload/b", body, `{"dst":"b"}`, "", 0, base.Add(time.Millisecond))
+			if chunked {
+				delete(m1.Spec.HTTPReq.Header, "Content-Length")
+				delete(m2.Spec.HTTPReq.Header, "Content-Length")
+			}
+
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			mm.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, base.Add(-time.Second), base.Add(10*time.Second))
+
+			// Use the real shipped 1-second stall timeout (no test override).
+			budget := integrations.NewReplayBudget(budgetBytes, 4<<20)
+			ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), budget), 15*time.Second)
+			defer cancel()
+
+			c1, s1 := net.Pipe()
+			c2, s2 := net.Pipe()
+			done1 := make(chan error, 1)
+			done2 := make(chan error, 1)
+			go func() {
+				done1 <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s1, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+			}()
+			go func() {
+				done2 <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s2, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+			}()
+
+			if chunked {
+				if _, err := io.WriteString(c1, "POST /upload/a HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"); err != nil {
+					t.Fatalf("write head 1: %v", err)
+				}
+				if _, err := io.WriteString(c2, "POST /upload/b HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"); err != nil {
+					t.Fatalf("write head 2: %v", err)
+				}
+				mw := io.MultiWriter(c1, c2)
+				const step = 64 << 10
+				for off := 0; off < len(body); off += step {
+					end := off + step
+					if end > len(body) {
+						end = len(body)
+					}
+					frame := fmt.Sprintf("%x\r\n%s\r\n", end-off, body[off:end])
+					if _, err := io.WriteString(mw, frame); err != nil {
+						t.Fatalf("MultiWriter chunk write at %d: %v", off, err)
+					}
+				}
+				if _, err := io.WriteString(mw, "0\r\n\r\n"); err != nil {
+					t.Fatalf("MultiWriter terminator: %v", err)
+				}
+			} else {
+				if _, err := fmt.Fprintf(c1, "POST /upload/a HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(body)); err != nil {
+					t.Fatalf("write head 1: %v", err)
+				}
+				if _, err := fmt.Fprintf(c2, "POST /upload/b HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", len(body)); err != nil {
+					t.Fatalf("write head 2: %v", err)
+				}
+				mw := io.MultiWriter(c1, c2)
+				const step = 64 << 10
+				for off := 0; off < len(body); off += step {
+					end := off + step
+					if end > len(body) {
+						end = len(body)
+					}
+					if _, err := io.WriteString(mw, body[off:end]); err != nil {
+						t.Fatalf("MultiWriter body write at %d: %v", off, err)
+					}
+				}
+			}
+
+			resp1, err := http.ReadResponse(bufio.NewReader(c1), nil)
+			if err != nil {
+				t.Fatalf("read resp1: %v", err)
+			}
+			b1, _ := io.ReadAll(resp1.Body)
+			_ = resp1.Body.Close()
+			if resp1.StatusCode != 200 || string(b1) != `{"dst":"a"}` {
+				t.Fatalf("resp1: status=%d body=%q", resp1.StatusCode, string(b1))
+			}
+
+			resp2, err := http.ReadResponse(bufio.NewReader(c2), nil)
+			if err != nil {
+				t.Fatalf("read resp2: %v", err)
+			}
+			b2, _ := io.ReadAll(resp2.Body)
+			_ = resp2.Body.Close()
+			if resp2.StatusCode != 200 || string(b2) != `{"dst":"b"}` {
+				t.Fatalf("resp2: status=%d body=%q", resp2.StatusCode, string(b2))
+			}
+
+			_ = c1.Close()
+			_ = c2.Close()
+			<-done1
+			<-done2
+
+			if got := budget.InUseBytes(); got != 0 {
+				t.Fatalf("%s: final InUseBytes = %d, want 0", mode, got)
+			}
+		})
+	}
+}
+
+// TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod verifies that a 512 MiB pod
+// resolves a 64 MiB in-flight budget and that 4 concurrent workers each
+// sending a 32 MiB request finish cleanly with zero hang and InUseBytes == 0.
+func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
+	resolved := resolveReplayMemoryBudgetWith(
+		nil,
+		func() (int64, string, bool) { return 512 << 20, "cgroup-v2", true },
+		func() (int64, bool) { return 0, false },
+		func() int64 { return math.MaxInt64 },
+	)
+	if resolved.InFlightBytes != 64<<20 {
+		t.Fatalf("512 MiB pod InFlightBytes = %d MiB, want 64 MiB", resolved.InFlightBytes>>20)
+	}
+
+	const (
+		nWorkers  = 4
+		bodyBytes = 32 << 20 // 32 MiB per worker
+	)
+	base := time.Now().Add(-time.Minute)
+	mocks := make([]*models.Mock, nWorkers)
+	bodies := make([]string, nWorkers)
+	for i := 0; i < nWorkers; i++ {
+		bodies[i] = jsonPayloadOfSize(fmt.Sprintf("worker-%d", i), bodyBytes)
+		mocks[i] = makeHTTPReplayMock(
+			fmt.Sprintf("worker-mock-%d", i),
+			fmt.Sprintf("/worker/%d", i),
+			bodies[i],
+			fmt.Sprintf(`{"worker":%d}`, i),
+			"",
+			0,
+			base.Add(time.Duration(i)*time.Millisecond),
+		)
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	mm.SetMocksWithWindow(mocks, nil, base.Add(-time.Second), base.Add(10*time.Second))
+
+	budget := integrations.NewReplayBudget(resolved.InFlightBytes, resolved.SpillThresholdBytes)
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), budget), 30*time.Second)
+	defer cancel()
+
+	var (
+		peakInUse atomic.Int64
+		wg        sync.WaitGroup
+	)
+	stopSample := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stopSample:
+				return
+			default:
+				cur := budget.InUseBytes()
+				for {
+					prev := peakInUse.Load()
+					if cur <= prev || peakInUse.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	for i := 0; i < nWorkers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c, s := net.Pipe()
+			done := make(chan error, 1)
+			go func() {
+				done <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+			}()
+
+			head := fmt.Sprintf("POST /worker/%d HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", idx, len(bodies[idx]))
+			if _, err := io.WriteString(c, head); err != nil {
+				t.Errorf("worker %d write head: %v", idx, err)
+				_ = c.Close()
+				<-done
+				return
+			}
+			if _, err := io.WriteString(c, bodies[idx]); err != nil {
+				t.Errorf("worker %d write body: %v", idx, err)
+				_ = c.Close()
+				<-done
+				return
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+			if err != nil {
+				t.Errorf("worker %d read resp: %v", idx, err)
+				_ = c.Close()
+				<-done
+				return
+			}
+			respBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			want := fmt.Sprintf(`{"worker":%d}`, idx)
+			if resp.StatusCode != 200 || string(respBody) != want {
+				t.Errorf("worker %d: status=%d body=%q, want 200 %q", idx, resp.StatusCode, string(respBody), want)
+			}
+			_ = c.Close()
+			<-done
+		}(i)
+	}
+	wg.Wait()
+	close(stopSample)
+
+	if peak := peakInUse.Load(); peak == 0 {
+		t.Fatal("peak InUseBytes = 0, expected non-zero budget accounting")
+	}
+	if got := budget.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
 	}
 }
