@@ -557,3 +557,51 @@ func TestColdCacheReadPool_ProxyWorkersNoticesAndPerSetCacheDropped(t *testing.T
 		}
 	}
 }
+
+// TestColdCacheReadPool_RepeatedReadOnSetWithoutBackgroundRouting verifies
+// that an ordinary set recorded without background routing (no
+// ServeExactBackground call) still answers a repeated read inside a test via
+// ColdCacheReadPool from the set's startup recording after the test spends its
+// own copy, without mutating or consuming the startup recording.
+func TestColdCacheReadPool_RepeatedReadOnSetWithoutBackgroundRouting(t *testing.T) {
+	startupSettings := coldCacheMock("boot-settings-find", models.Mongo, 100*time.Millisecond)
+	test1Settings := coldCacheMock("t1-settings-find", models.Mongo, 1100*time.Millisecond)
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.ArmSetFence()
+	mm.SetMocksWithWindow([]*models.Mock{startupSettings, test1Settings}, nil, models.BaseTime, time.Now())
+	mm.SetColdCacheOwners(map[string]string{
+		"t1-settings-find": "test-1",
+	}, []string{"test-1"})
+
+	// Open test-1 with NO ServeExactBackground installed.
+	mm.ServeExactTest("test-1", []*models.Mock{test1Settings})
+
+	// First read spends test-1's own copy.
+	pt, _ := mm.GetFilteredMocksByKind(models.Mongo)
+	if len(pt) != 1 || pt[0].Name != "t1-settings-find" || !mm.DeleteFilteredMock(*pt[0]) {
+		t.Fatalf("first read did not consume test-1 own recording: pt=%v", pt)
+	}
+
+	// Second read misses test-1's own slice and falls back to ColdCacheReadPool:
+	// must pick startupSettings (owner ""), never t1-settings-find (own test),
+	// and leave startupSettings unconsumed.
+	set, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+	if !ok {
+		t.Fatal("ColdCacheReadPool returned ok=false inside open test without background routing")
+	}
+	win, ok := set.PickWinner(func(m *models.Mock) bool {
+		return m.Name == "boot-settings-find" || m.Name == "t1-settings-find"
+	})
+	if !ok || win.Mock == nil || win.Mock.Name != "boot-settings-find" {
+		t.Fatalf("PickWinner = (%+v, %v); want boot-settings-find", win, ok)
+	}
+	if win.OwnerTest != "" {
+		t.Fatalf("startup winner OwnerTest = %q; want empty", win.OwnerTest)
+	}
+	if mm.MockSpent("boot-settings-find") {
+		t.Fatal("ColdCacheReadPool must not spend startup recording")
+	}
+}
