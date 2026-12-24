@@ -157,6 +157,14 @@ type TestCaseVerdictIDsReader interface {
 	GetTestCaseVerdictIDs(ctx context.Context, testRunID string, testSetID string) (failedIDs []string, passedIDs []string, err error)
 }
 
+// TestCaseMustPassVerdictsReader is an optional ReportDB capability that
+// returns the post-hook failed, passed, deletable, and unsent test case IDs
+// for --must-pass without reading spilled payloads or materializing full
+// TestResult rows.
+type TestCaseMustPassVerdictsReader interface {
+	GetTestCaseMustPassVerdicts(ctx context.Context, testRunID string, testSetID string) (failedIDs []string, passedIDs []string, deletableIDs []string, unsentIDs []string, err error)
+}
+
 type TestSetConfig interface {
 	Read(ctx context.Context, testSetID string) (*models.TestSet, error)
 	// ReadForUpdate reports a config.yaml that did not parse instead of

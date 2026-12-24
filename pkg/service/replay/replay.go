@@ -1809,7 +1809,9 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 					}
 				}
 			} else {
-				if rr, ok := r.reportDB.(TestCaseResultRanger); ok {
+				if mpr, ok := r.reportDB.(TestCaseMustPassVerdictsReader); ok {
+					failedTcIDs, passedTcIDs, mustPassDelete, mustPassRefused, verdictErr = mpr.GetTestCaseMustPassVerdicts(ctx, testRunID, testSet)
+				} else if rr, ok := r.reportDB.(TestCaseResultRanger); ok {
 					verdictErr = rr.RangeTestCaseResults(ctx, testRunID, testSet, func(res *models.TestResult) error {
 						switch res.Status {
 						case models.TestStatusFailed:
@@ -2105,78 +2107,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		// non-payload failed-test mock block uses neutral wording pointing to
 		// each test's response diff.
 		if !verifiedNothing {
-			failedTests := make(map[[2]string]bool)
-			for setID, ids := range r.failedTCsBySetID {
-				for _, id := range ids {
-					failedTests[[2]string{setID, id}] = true
-				}
-			}
-			passedTests := make(map[[2]string]bool)
-			for setID, ids := range r.passedTCsBySetID {
-				for _, id := range ids {
-					passedTests[[2]string{setID, id}] = true
-				}
-			}
-			mocksFailTests := r.mocksCanFailTests()
-			failedRows, tableUnmatched, mappingOnly := partitionRunMismatches(
-				r.mockMismatchFailures.GetFailures(),
-				failedTests,
-				testRunResult,
-				r.config.DisableMapping,
-				mocksFailTests,
-			)
-			droppedFailures := r.mockMismatchFailures.DroppedFailures()
-			if len(failedRows) > 0 || (len(failedTests) > 0 && droppedFailures > 0) {
-				msg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
-				if mocksFailTests {
-					msg = "Some testsets failed due to mock differences."
-				}
-				infoFields := []zap.Field{
-					zap.String("test_sets", joinSortedTestSets(failedRows)),
-					zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())),
-				}
-				if droppedFailures > 0 {
-					infoFields = append(infoFields, zap.Int("omitted_failures", droppedFailures))
-				}
-				r.logger.Info(msg, infoFields...)
-				r.mockMismatchFailures.PrintFailuresTableRows(r.console, failedRows)
-			}
-			unmadeRows := filterUnmadeNotCoveredByDrifted(r.mockMismatchFailures.GetUnmadeOutgoingCalls(), tableUnmatched)
-			if len(unmadeRows) > 0 {
-				tableUnmatched = append(tableUnmatched, unmadeRows...)
-			}
-			droppedUnmatched := r.mockMismatchFailures.DroppedUnmatchedCalls()
-			droppedUnmade := r.mockMismatchFailures.DroppedUnmadeOutgoingCalls()
-			if len(tableUnmatched) > 0 || droppedUnmatched > 0 || droppedUnmade > 0 {
-				warnMsg := outgoingDiffTableWarnMessage(tableUnmatched, passedTests, testRunResult, failedTestCount)
-				warnFields := []zap.Field{
-					zap.String("test_sets", joinSortedTestSets(tableUnmatched)),
-					zap.String("next_step", "Review the outgoing call diffs table below. Add drifting dynamic fields as noise (test.globalNoise), or re-record the test-set with 'keploy record' if the request structure changed."),
-				}
-				if len(unmadeRows) > 0 {
-					warnFields = append(warnFields, zap.Strings("unmade_calls", unmadeCallDescriptions(unmadeRows)))
-				}
-				if droppedUnmatched > 0 {
-					warnFields = append(warnFields, zap.Int("omitted_unmatched_calls", droppedUnmatched))
-				}
-				if droppedUnmade > 0 {
-					warnFields = append(warnFields, zap.Int("omitted_unmade_calls", droppedUnmade))
-				}
-				r.logger.Warn(warnMsg, warnFields...)
-				r.printOutgoingDiffTable(tableUnmatched)
-			}
-			if len(mappingOnly) > 0 {
-				if len(tableUnmatched) == 0 {
-					mapMsg := "Tests passed, but some recorded mock mappings diverged."
-					if !testRunResult {
-						mapMsg = "Some recorded mock mappings diverged."
-					}
-					r.logger.Warn(mapMsg,
-						zap.String("test_sets", joinSortedTestSets(mappingOnly)),
-						zap.String("next_step", "Review the mock mapping differences below, or re-record the test-set with 'keploy record' if the outgoing calls changed."))
-				}
-				r.mockMismatchFailures.PrintMappingDiffs(r.console, mappingOnly)
-			}
+			r.emitRunMismatches(testRunResult, failedTestCount)
 		}
 		coverageData := models.TestCoverage{}
 		var err error
@@ -2228,6 +2159,93 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 		utils.SetExitCodeOnce(errCode)
 	}
 	return runErr
+}
+
+// emitRunMismatches prints the end-of-run mock mismatch tables and mapping
+// divergence notes, including omission footers whenever failures were dropped
+// due to the in-memory store limits.
+func (r *Replayer) emitRunMismatches(testRunResult bool, failedTestCount int) {
+	failedTests := make(map[[2]string]bool)
+	for setID, ids := range r.failedTCsBySetID {
+		for _, id := range ids {
+			failedTests[[2]string{setID, id}] = true
+		}
+	}
+	passedTests := make(map[[2]string]bool)
+	for setID, ids := range r.passedTCsBySetID {
+		for _, id := range ids {
+			passedTests[[2]string{setID, id}] = true
+		}
+	}
+	mocksFailTests := r.mocksCanFailTests()
+	failedRows, tableUnmatched, mappingOnly := partitionRunMismatches(
+		r.mockMismatchFailures.GetFailures(),
+		failedTests,
+		testRunResult,
+		r.config.DisableMapping,
+		mocksFailTests,
+	)
+	droppedFailures := r.mockMismatchFailures.DroppedFailures()
+	if len(failedRows) > 0 || (len(failedTests) > 0 && droppedFailures > 0) {
+		msg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
+		if mocksFailTests {
+			msg = "Some testsets failed due to mock differences."
+		}
+		infoFields := []zap.Field{
+			zap.String("test_sets", joinSortedTestSets(failedRows)),
+			zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())),
+		}
+		if droppedFailures > 0 {
+			infoFields = append(infoFields, zap.Int("omitted_failures", droppedFailures))
+		}
+		r.logger.Info(msg, infoFields...)
+		r.mockMismatchFailures.PrintFailuresTableRows(r.console, failedRows)
+	}
+	unmadeRows := filterUnmadeNotCoveredByDrifted(r.mockMismatchFailures.GetUnmadeOutgoingCalls(), tableUnmatched)
+	if len(unmadeRows) > 0 {
+		tableUnmatched = append(tableUnmatched, unmadeRows...)
+	}
+	droppedUnmatched := r.mockMismatchFailures.DroppedUnmatchedCalls()
+	droppedUnmade := r.mockMismatchFailures.DroppedUnmadeOutgoingCalls()
+	if len(tableUnmatched) > 0 || droppedUnmatched > 0 || droppedUnmade > 0 {
+		warnMsg := outgoingDiffTableWarnMessage(tableUnmatched, passedTests, testRunResult, failedTestCount)
+		warnFields := []zap.Field{
+			zap.String("test_sets", joinSortedTestSets(tableUnmatched)),
+			zap.String("next_step", "Review the outgoing call diffs table below. Add drifting dynamic fields as noise (test.globalNoise), or re-record the test-set with 'keploy record' if the request structure changed."),
+		}
+		if len(unmadeRows) > 0 {
+			warnFields = append(warnFields, zap.Strings("unmade_calls", unmadeCallDescriptions(unmadeRows)))
+		}
+		if droppedUnmatched > 0 {
+			warnFields = append(warnFields, zap.Int("omitted_unmatched_calls", droppedUnmatched))
+		}
+		if droppedUnmade > 0 {
+			warnFields = append(warnFields, zap.Int("omitted_unmade_calls", droppedUnmade))
+		}
+		r.logger.Warn(warnMsg, warnFields...)
+		r.printOutgoingDiffTable(tableUnmatched)
+	}
+	droppedMapping := 0
+	if !r.config.DisableMapping {
+		droppedMapping = r.mockMismatchFailures.DroppedMappingCount()
+	}
+	if len(mappingOnly) > 0 || droppedMapping > 0 {
+		if len(tableUnmatched) == 0 {
+			mapMsg := "Tests passed, but some recorded mock mappings diverged."
+			if !testRunResult {
+				mapMsg = "Some recorded mock mappings diverged."
+			}
+			mapFields := []zap.Field{
+				zap.String("test_sets", joinSortedTestSets(mappingOnly)),
+				zap.String("next_step", "Review the mock mapping differences below, or re-record the test-set with 'keploy record' if the outgoing calls changed."),
+			}
+			if droppedMapping > 0 {
+				mapFields = append(mapFields, zap.Int("omitted_mapping_failures", droppedMapping))
+			}
+			r.logger.Warn(mapMsg, mapFields...)
+		}
+		r.mockMismatchFailures.PrintMappingDiffs(r.console, mappingOnly)
+	}
 }
 
 // replayRunOutcome decides how a replay run reports itself: the process exit

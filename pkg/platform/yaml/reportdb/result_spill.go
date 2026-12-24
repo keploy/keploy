@@ -102,6 +102,25 @@ func (h *spillHandle) release() error {
 type verdictEntry struct {
 	testCaseID string
 	status     models.TestStatus
+	unsent     bool
+}
+
+// isUnsentTestResult reports whether r was never sent to the application
+// (either every template failure was a load-time refusal, or the selected test
+// case was not on disk) so --must-pass keeps it rather than deleting it.
+func isUnsentTestResult(r *models.TestResult) bool {
+	if r.FailureInfo.NotFound != "" {
+		return true
+	}
+	if len(r.TemplateFailures) == 0 {
+		return false
+	}
+	for _, f := range r.TemplateFailures {
+		if !f.Refused {
+			return false
+		}
+	}
+	return true
 }
 
 // Non-nil empty slice/map and zero-struct pointer masks preserved across gob
@@ -117,6 +136,7 @@ const (
 	maskGrpcResOrdinary
 	maskNoise
 	maskHeadersResult
+	maskTrailerResult
 	maskBodyResult
 	maskDepResult
 	maskMockMismatchesPtr
@@ -131,6 +151,8 @@ type spilledRecord struct {
 	NonNilMask     uint32
 	EmptyHdrExpIdx []int
 	EmptyHdrActIdx []int
+	EmptyTrlExpIdx []int
+	EmptyTrlActIdx []int
 	EmptyDepMeta   []int
 }
 
@@ -163,6 +185,9 @@ func makeSpilledRecord(r models.TestResult) spilledRecord {
 	if r.Result.HeadersResult != nil && len(r.Result.HeadersResult) == 0 {
 		mask |= maskHeadersResult
 	}
+	if r.Result.TrailerResult != nil && len(r.Result.TrailerResult) == 0 {
+		mask |= maskTrailerResult
+	}
 	if r.Result.BodyResult != nil && len(r.Result.BodyResult) == 0 {
 		mask |= maskBodyResult
 	}
@@ -185,13 +210,21 @@ func makeSpilledRecord(r models.TestResult) spilledRecord {
 		mask |= maskFailureMockMismatchPtr
 	}
 
-	var emptyExp, emptyAct, emptyDep []int
+	var emptyExp, emptyAct, emptyTrlExp, emptyTrlAct, emptyDep []int
 	for i := range r.Result.HeadersResult {
 		if r.Result.HeadersResult[i].Expected.Value != nil && len(r.Result.HeadersResult[i].Expected.Value) == 0 {
 			emptyExp = append(emptyExp, i)
 		}
 		if r.Result.HeadersResult[i].Actual.Value != nil && len(r.Result.HeadersResult[i].Actual.Value) == 0 {
 			emptyAct = append(emptyAct, i)
+		}
+	}
+	for i := range r.Result.TrailerResult {
+		if r.Result.TrailerResult[i].Expected.Value != nil && len(r.Result.TrailerResult[i].Expected.Value) == 0 {
+			emptyTrlExp = append(emptyTrlExp, i)
+		}
+		if r.Result.TrailerResult[i].Actual.Value != nil && len(r.Result.TrailerResult[i].Actual.Value) == 0 {
+			emptyTrlAct = append(emptyTrlAct, i)
 		}
 	}
 	for i := range r.Result.DepResult {
@@ -205,6 +238,8 @@ func makeSpilledRecord(r models.TestResult) spilledRecord {
 		NonNilMask:     mask,
 		EmptyHdrExpIdx: emptyExp,
 		EmptyHdrActIdx: emptyAct,
+		EmptyTrlExpIdx: emptyTrlExp,
+		EmptyTrlActIdx: emptyTrlAct,
 		EmptyDepMeta:   emptyDep,
 	}
 }
@@ -239,6 +274,9 @@ func (rec *spilledRecord) restoreNonNil() {
 	if m&maskHeadersResult != 0 && r.Result.HeadersResult == nil {
 		r.Result.HeadersResult = []models.HeaderResult{}
 	}
+	if m&maskTrailerResult != 0 && r.Result.TrailerResult == nil {
+		r.Result.TrailerResult = []models.HeaderResult{}
+	}
 	if m&maskBodyResult != 0 && r.Result.BodyResult == nil {
 		r.Result.BodyResult = []models.BodyResult{}
 	}
@@ -270,6 +308,16 @@ func (rec *spilledRecord) restoreNonNil() {
 			r.Result.HeadersResult[idx].Actual.Value = []string{}
 		}
 	}
+	for _, idx := range rec.EmptyTrlExpIdx {
+		if idx >= 0 && idx < len(r.Result.TrailerResult) && r.Result.TrailerResult[idx].Expected.Value == nil {
+			r.Result.TrailerResult[idx].Expected.Value = []string{}
+		}
+	}
+	for _, idx := range rec.EmptyTrlActIdx {
+		if idx >= 0 && idx < len(r.Result.TrailerResult) && r.Result.TrailerResult[idx].Actual.Value == nil {
+			r.Result.TrailerResult[idx].Actual.Value = []string{}
+		}
+	}
 	for _, idx := range rec.EmptyDepMeta {
 		if idx >= 0 && idx < len(r.Result.DepResult) && r.Result.DepResult[idx].Meta == nil {
 			r.Result.DepResult[idx].Meta = []models.DepMetaResult{}
@@ -282,17 +330,18 @@ func (rec *spilledRecord) restoreNonNil() {
 // threshold, at which point they transition to an unlinked temp file in
 // os.TempDir(). All methods require the caller to hold TestReport.m.
 type resultBucket struct {
-	mem           []models.TestResult
-	estBytes      int64
-	count         int
-	handle        *spillHandle
-	encBuf        bytes.Buffer
-	enc           *gob.Encoder
-	spillBytes    int64
-	spilledCount  int
-	spillDisabled bool
-	warnedSpill   bool
-	verdicts      []verdictEntry
+	mem            []models.TestResult
+	estBytes       int64
+	count          int
+	handle         *spillHandle
+	encBuf         bytes.Buffer
+	enc            *gob.Encoder
+	spillBytes     int64
+	spilledCount   int
+	spillDisabled  bool
+	warnedSpill    bool
+	verdicts       []verdictEntry
+	verdictsSynced bool
 }
 
 func (b *resultBucket) spilled() bool {
@@ -308,7 +357,11 @@ func (b *resultBucket) append(r *models.TestResult, threshold int64, logger *zap
 	// Already spilled: encode directly to the temp file without accumulating
 	// in memory (falling back to b.mem on a disk write error).
 	if b.handle != nil {
-		b.verdicts = append(b.verdicts, verdictEntry{testCaseID: row.TestCaseID, status: row.Status})
+		b.verdicts = append(b.verdicts, verdictEntry{
+			testCaseID: row.TestCaseID,
+			status:     row.Status,
+			unsent:     isUnsentTestResult(&row),
+		})
 		if b.spillDisabled {
 			b.mem = append(b.mem, row)
 			return
@@ -327,6 +380,13 @@ func (b *resultBucket) append(r *models.TestResult, threshold int64, logger *zap
 	// Below threshold or spilling disabled: keep in memory.
 	if threshold < 0 || b.spillDisabled || b.estBytes <= threshold {
 		b.mem = append(b.mem, row)
+		if b.verdictsSynced {
+			b.verdicts = append(b.verdicts, verdictEntry{
+				testCaseID: row.TestCaseID,
+				status:     row.Status,
+				unsent:     isUnsentTestResult(&row),
+			})
+		}
 		return
 	}
 
@@ -338,6 +398,13 @@ func (b *resultBucket) append(r *models.TestResult, threshold int64, logger *zap
 			logger.Warn("failed to open temporary spill file for test results; keeping rows in memory", zap.Error(err))
 		}
 		b.mem = append(b.mem, row)
+		if b.verdictsSynced {
+			b.verdicts = append(b.verdicts, verdictEntry{
+				testCaseID: row.TestCaseID,
+				status:     row.Status,
+				unsent:     isUnsentTestResult(&row),
+			})
+		}
 	}
 }
 
@@ -352,12 +419,20 @@ func (b *resultBucket) transitionToSpill(next models.TestResult, logger *zap.Log
 	b.spillBytes = 0
 	b.spilledCount = 0
 
-	// Snapshot lightweight verdict IDs before releasing the in-memory slice.
+	// Snapshot lightweight verdict entries before releasing the in-memory slice.
 	verdicts := make([]verdictEntry, 0, len(b.mem)+1)
 	for i := range b.mem {
-		verdicts = append(verdicts, verdictEntry{testCaseID: b.mem[i].TestCaseID, status: b.mem[i].Status})
+		verdicts = append(verdicts, verdictEntry{
+			testCaseID: b.mem[i].TestCaseID,
+			status:     b.mem[i].Status,
+			unsent:     isUnsentTestResult(&b.mem[i]),
+		})
 	}
-	verdicts = append(verdicts, verdictEntry{testCaseID: next.TestCaseID, status: next.Status})
+	verdicts = append(verdicts, verdictEntry{
+		testCaseID: next.TestCaseID,
+		status:     next.Status,
+		unsent:     isUnsentTestResult(&next),
+	})
 
 	for i := range b.mem {
 		if err := b.writeSpillRow(b.mem[i]); err != nil {
@@ -421,10 +496,46 @@ func writeAllAt(f *os.File, p []byte, off int64) error {
 	return nil
 }
 
+type verdictReconciler struct {
+	verdicts []verdictEntry
+	idx      int
+	byID     map[string][]models.TestStatus
+}
+
+func (vr *verdictReconciler) apply(row *models.TestResult) {
+	if len(vr.verdicts) == 0 {
+		return
+	}
+	if vr.byID == nil {
+		if vr.idx < len(vr.verdicts) && vr.verdicts[vr.idx].testCaseID == row.TestCaseID {
+			row.Status = vr.verdicts[vr.idx].status
+			vr.idx++
+			return
+		}
+		// Order or length diverged from insertion order; index remaining
+		// synced verdicts by TestCaseID while preserving per-ID order.
+		vr.byID = make(map[string][]models.TestStatus, len(vr.verdicts)-vr.idx)
+		for _, v := range vr.verdicts[vr.idx:] {
+			vr.byID[v.testCaseID] = append(vr.byID[v.testCaseID], v.status)
+		}
+	}
+	if q := vr.byID[row.TestCaseID]; len(q) > 0 {
+		row.Status = q[0]
+		vr.byID[row.TestCaseID] = q[1:]
+	}
+}
+
+func applyVerdictsToRows(rows []models.TestResult, verdicts []verdictEntry) {
+	vr := verdictReconciler{verdicts: verdicts}
+	for i := range rows {
+		vr.apply(&rows[i])
+	}
+}
+
 func (b *resultBucket) verdictIDs() (failedIDs, passedIDs []string) {
-	if b.handle == nil {
-		failedIDs = make([]string, 0)
-		passedIDs = make([]string, 0)
+	failedIDs = make([]string, 0)
+	passedIDs = make([]string, 0)
+	if b.handle == nil && !b.verdictsSynced {
 		for i := range b.mem {
 			switch b.mem[i].Status {
 			case models.TestStatusFailed:
@@ -435,8 +546,6 @@ func (b *resultBucket) verdictIDs() (failedIDs, passedIDs []string) {
 		}
 		return failedIDs, passedIDs
 	}
-	failedIDs = make([]string, 0)
-	passedIDs = make([]string, 0)
 	for _, v := range b.verdicts {
 		switch v.status {
 		case models.TestStatusFailed:
@@ -448,18 +557,57 @@ func (b *resultBucket) verdictIDs() (failedIDs, passedIDs []string) {
 	return failedIDs, passedIDs
 }
 
-func (b *resultBucket) updateVerdictsFromResults(results []models.TestResult) {
-	if b.handle == nil {
-		return
+func (b *resultBucket) mustPassVerdicts() (failedIDs, passedIDs, deletableIDs, unsentIDs []string) {
+	failedIDs = make([]string, 0)
+	passedIDs = make([]string, 0)
+	deletableIDs = make([]string, 0)
+	unsentIDs = make([]string, 0)
+	if b.handle == nil && !b.verdictsSynced {
+		for i := range b.mem {
+			switch b.mem[i].Status {
+			case models.TestStatusFailed:
+				failedIDs = append(failedIDs, b.mem[i].TestCaseID)
+				if isUnsentTestResult(&b.mem[i]) {
+					unsentIDs = append(unsentIDs, b.mem[i].TestCaseID)
+				} else {
+					deletableIDs = append(deletableIDs, b.mem[i].TestCaseID)
+				}
+			case models.TestStatusPassed:
+				passedIDs = append(passedIDs, b.mem[i].TestCaseID)
+			}
+		}
+		return failedIDs, passedIDs, deletableIDs, unsentIDs
 	}
+	for _, v := range b.verdicts {
+		switch v.status {
+		case models.TestStatusFailed:
+			failedIDs = append(failedIDs, v.testCaseID)
+			if v.unsent {
+				unsentIDs = append(unsentIDs, v.testCaseID)
+			} else {
+				deletableIDs = append(deletableIDs, v.testCaseID)
+			}
+		case models.TestStatusPassed:
+			passedIDs = append(passedIDs, v.testCaseID)
+		}
+	}
+	return failedIDs, passedIDs, deletableIDs, unsentIDs
+}
+
+func (b *resultBucket) updateVerdictsFromResults(results []models.TestResult) {
 	verdicts := make([]verdictEntry, len(results))
 	for i := range results {
 		verdicts[i] = verdictEntry{
 			testCaseID: results[i].TestCaseID,
 			status:     results[i].Status,
+			unsent:     isUnsentTestResult(&results[i]),
 		}
 	}
 	b.verdicts = verdicts
+	b.verdictsSynced = true
+	if b.handle == nil {
+		applyVerdictsToRows(b.mem, verdicts)
+	}
 }
 
 func (b *resultBucket) close() error {
@@ -472,6 +620,7 @@ func (b *resultBucket) close() error {
 	b.encBuf = bytes.Buffer{}
 	b.mem = nil
 	b.verdicts = nil
+	b.verdictsSynced = false
 	b.count = 0
 	b.spilledCount = 0
 	b.spillBytes = 0
@@ -487,6 +636,7 @@ type bucketSnapshot struct {
 	spilledCount int
 	mem          []models.TestResult
 	totalCount   int
+	verdicts     []verdictEntry
 }
 
 func (b *resultBucket) snapshot() *bucketSnapshot {
@@ -503,6 +653,10 @@ func (b *resultBucket) snapshot() *bucketSnapshot {
 		snap.mem = make([]models.TestResult, len(b.mem))
 		copy(snap.mem, b.mem)
 	}
+	if b.verdictsSynced && len(b.verdicts) > 0 {
+		snap.verdicts = make([]verdictEntry, len(b.verdicts))
+		copy(snap.verdicts, b.verdicts)
+	}
 	return snap
 }
 
@@ -515,12 +669,14 @@ func (s *bucketSnapshot) release() {
 		s.handle = nil
 	}
 	s.mem = nil
+	s.verdicts = nil
 }
 
 func (s *bucketSnapshot) rangeRows(ctx context.Context, fn func(*models.TestResult) error) error {
 	if s == nil {
 		return nil
 	}
+	vr := verdictReconciler{verdicts: s.verdicts}
 	if s.handle != nil && s.spilledCount > 0 && s.spillBytes > 0 {
 		sr := io.NewSectionReader(s.handle.f, 0, s.spillBytes)
 		dec := gob.NewDecoder(bufio.NewReaderSize(sr, readBufferSize))
@@ -533,6 +689,7 @@ func (s *bucketSnapshot) rangeRows(ctx context.Context, fn func(*models.TestResu
 				return fmt.Errorf("%s failed to decode spilled test result: %w", utils.Emoji, err)
 			}
 			rec.restoreNonNil()
+			vr.apply(&rec.Result)
 			if err := fn(&rec.Result); err != nil {
 				if errors.Is(err, ErrStopIteration) {
 					return nil
@@ -546,6 +703,7 @@ func (s *bucketSnapshot) rangeRows(ctx context.Context, fn func(*models.TestResu
 			return err
 		}
 		row := s.mem[i]
+		vr.apply(&row)
 		if err := fn(&row); err != nil {
 			if errors.Is(err, ErrStopIteration) {
 				return nil
@@ -598,6 +756,25 @@ func (fe *TestReport) GetTestCaseVerdictIDs(_ context.Context, testRunID string,
 	}
 	failedIDs, passedIDs = bucket.verdictIDs()
 	return failedIDs, passedIDs, nil
+}
+
+// GetTestCaseMustPassVerdicts returns the post-hook failed, passed, deletable,
+// and unsent test case IDs for (testRunID, testSetID) without reading spilled
+// payloads or materializing full TestResult rows.
+func (fe *TestReport) GetTestCaseMustPassVerdicts(_ context.Context, testRunID string, testSetID string) (failedIDs []string, passedIDs []string, deletableIDs []string, unsentIDs []string, err error) {
+	fe.m.Lock()
+	defer fe.m.Unlock()
+
+	testRun, ok := fe.tests[testRunID]
+	if !ok {
+		return nil, nil, nil, nil, fmt.Errorf("%s found no test results for test report with id: %s", utils.Emoji, testRunID)
+	}
+	bucket, ok := testRun[testSetID]
+	if !ok {
+		return nil, nil, nil, nil, fmt.Errorf("%s found no test results for test set with id: %s", utils.Emoji, testSetID)
+	}
+	failedIDs, passedIDs, deletableIDs, unsentIDs = bucket.mustPassVerdicts()
+	return failedIDs, passedIDs, deletableIDs, unsentIDs, nil
 }
 
 // IsTestSetSpilled reports whether (testRunID, testSetID)'s stored results
@@ -873,6 +1050,16 @@ func estimateTestResultBytes(r *models.TestResult) int64 {
 			n += 16 + int64(len(v))
 		}
 		for _, v := range hr.Actual.Value {
+			n += 16 + int64(len(v))
+		}
+	}
+	for i := range r.Result.TrailerResult {
+		tr := &r.Result.TrailerResult[i]
+		n += 64 + int64(len(tr.Expected.Key)+len(tr.Actual.Key))
+		for _, v := range tr.Expected.Value {
+			n += 16 + int64(len(v))
+		}
+		for _, v := range tr.Actual.Value {
 			n += 16 + int64(len(v))
 		}
 	}

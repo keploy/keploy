@@ -22,6 +22,14 @@ func TestWithRenderedRequestsRuneSafe4KiBCap(t *testing.T) {
 	})
 
 	t.Run("oversized_ascii_capped_to_4KiB", func(t *testing.T) {
+		if renderedTruncateSuffix != "...(truncated)" {
+			t.Fatalf("renderedTruncateSuffix = %q, want %q", renderedTruncateSuffix, "...(truncated)")
+		}
+		for i := 0; i < len(renderedTruncateSuffix); i++ {
+			if renderedTruncateSuffix[i] >= 0x80 {
+				t.Fatalf("renderedTruncateSuffix contains non-ASCII byte 0x%02x at %d", renderedTruncateSuffix[i], i)
+			}
+		}
 		bigMock := strings.Repeat("M", 64<<10)
 		bigLive := strings.Repeat("L", MaxRenderedRequestBytes+1)
 		rep := NewReport(ProtocolMongo, "find users").
@@ -34,8 +42,8 @@ func TestWithRenderedRequestsRuneSafe4KiBCap(t *testing.T) {
 			if len(got) > MaxRenderedRequestBytes {
 				t.Fatalf("%s len = %d, exceeds %d", name, len(got), MaxRenderedRequestBytes)
 			}
-			if !strings.HasSuffix(got, renderedTruncateSuffix) {
-				t.Fatalf("%s missing truncation suffix: %q", name, got[max(0, len(got)-32):])
+			if !strings.HasSuffix(got, "...(truncated)") {
+				t.Fatalf("%s missing ASCII truncation suffix: %q", name, got[max(0, len(got)-32):])
 			}
 			if !utf8.ValidString(got) {
 				t.Fatalf("%s is not valid UTF-8", name)

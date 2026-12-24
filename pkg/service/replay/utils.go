@@ -2447,7 +2447,9 @@ func (tfs *TestFailureStore) DroppedUnmatchedCalls() int {
 	return tfs.droppedUnmatchedCalls
 }
 
-func (tfs *TestFailureStore) droppedMappingCount() int {
+// DroppedMappingCount reports the number of mapping-only failures dropped due
+// to the store's entry or byte limit.
+func (tfs *TestFailureStore) DroppedMappingCount() int {
 	if tfs == nil {
 		return 0
 	}
@@ -2493,6 +2495,14 @@ func (tfs *TestFailureStore) AddUnmatchedCallForTest(testSetID string, testCaseI
 	}
 	tfs.mu.Lock()
 	defer tfs.mu.Unlock()
+
+	maxEntries, maxBytes := tfs.failureLimits()
+	minSz := 128 + len(testSetID) + len(testCaseID) + len(models.ErrMockNotFound) +
+		256 + len(call.ClosestMockReq) + len(call.ReceivedReq) + len(call.Diff)
+	if len(tfs.failures) >= maxEntries || tfs.failureBytes+minSz > maxBytes {
+		tfs.droppedUnmatchedCalls++
+		return
+	}
 
 	failure := TestFailure{
 		TestSetID:     testSetID,
@@ -2829,7 +2839,7 @@ func formatOutgoingCallText(r *models.MockMismatchReport) (text string, emptySum
 // PrintMappingDiffs prints mapping-only divergence notes on w for rows that
 // have no outgoing-call MismatchReport.
 func (tfs *TestFailureStore) PrintMappingDiffs(w io.Writer, rows []TestFailure) {
-	droppedMapping := tfs.droppedMappingCount()
+	droppedMapping := tfs.DroppedMappingCount()
 	if w == nil || (len(rows) == 0 && droppedMapping == 0) {
 		return
 	}

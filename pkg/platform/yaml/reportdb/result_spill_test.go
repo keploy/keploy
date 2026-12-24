@@ -98,6 +98,18 @@ func buildRichSpillResults() []models.TestResult {
 					Expected: models.Header{Key: "X-Custom", Value: []string{}},
 					Actual:   models.Header{Key: "X-Custom", Value: []string{"v"}},
 				}},
+				TrailerResult: []models.HeaderResult{
+					{
+						Normal:   false,
+						Expected: models.Header{Key: "Grpc-Status", Value: []string{}},
+						Actual:   models.Header{Key: "Grpc-Status", Value: []string{"0"}},
+					},
+					{
+						Normal:   false,
+						Expected: models.Header{Key: "X-Trailer-Act", Value: []string{"1"}},
+						Actual:   models.Header{Key: "X-Trailer-Act", Value: []string{}},
+					},
+				},
 				BodyResult: []models.BodyResult{{
 					Normal:   false,
 					Type:     models.Plain,
@@ -594,5 +606,302 @@ func TestResultSpillBoundedHeap2624x16KiB(t *testing.T) {
 		if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
 			t.Fatalf("TMPDIR after ClearTestCaseResults: entries=%d err=%v", len(entries), err)
 		}
+	}
+}
+
+// TestResultSpillTrailerResultNonNilEmptyRoundTrip verifies that spilling
+// preserves non-nil empty Result.TrailerResult and
+// Result.TrailerResult[i].{Expected,Actual}.Value slices across gob round-trip.
+func TestResultSpillTrailerResultNonNilEmptyRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("TMPDIR", t.TempDir())
+
+	db := New(zap.NewNop(), filepath.Join(t.TempDir(), "keploy", "reports"))
+	db.SpillThresholdBytes = 1024
+	defer func() { _ = db.Close() }()
+
+	pad := strings.Repeat("t", 4096)
+	rows := []models.TestResult{
+		{
+			Kind:       models.GRPC_EXPORT,
+			Name:       "set-trailer",
+			Status:     models.TestStatusFailed,
+			TestCaseID: "test-1",
+			Req:        models.HTTPReq{Body: pad},
+			Result: models.Result{
+				TrailerResult: []models.HeaderResult{
+					{
+						Normal:   false,
+						Expected: models.Header{Key: "x-exp-empty", Value: []string{}},
+						Actual:   models.Header{Key: "x-exp-empty", Value: []string{"live"}},
+					},
+					{
+						Normal:   false,
+						Expected: models.Header{Key: "x-act-empty", Value: []string{"rec"}},
+						Actual:   models.Header{Key: "x-act-empty", Value: []string{}},
+					},
+					{
+						Normal:   true,
+						Expected: models.Header{Key: "x-both-nil", Value: nil},
+						Actual:   models.Header{Key: "x-both-nil", Value: nil},
+					},
+				},
+			},
+		},
+		{
+			Kind:       models.GRPC_EXPORT,
+			Name:       "set-trailer",
+			Status:     models.TestStatusPassed,
+			TestCaseID: "test-2",
+			Req:        models.HTTPReq{Body: pad},
+			Result: models.Result{
+				TrailerResult: []models.HeaderResult{},
+			},
+		},
+	}
+
+	for i := range rows {
+		if err := db.InsertTestCaseResult(ctx, "run-tr", "set-trailer", &rows[i]); err != nil {
+			t.Fatalf("InsertTestCaseResult(%d): %v", i, err)
+		}
+	}
+	if !db.IsTestSetSpilled("run-tr", "set-trailer") {
+		t.Fatal("expected test set to spill")
+	}
+
+	checkRows := func(label string, got []models.TestResult) {
+		t.Helper()
+		if len(got) != 2 {
+			t.Fatalf("%s: len=%d, want 2", label, len(got))
+		}
+		tr := got[0].Result.TrailerResult
+		if len(tr) != 3 {
+			t.Fatalf("%s: row 0 len(TrailerResult)=%d, want 3", label, len(tr))
+		}
+		if tr[0].Expected.Value == nil || len(tr[0].Expected.Value) != 0 {
+			t.Fatalf("%s: row 0 TrailerResult[0].Expected.Value = %#v, want non-nil empty []string{}", label, tr[0].Expected.Value)
+		}
+		if tr[1].Actual.Value == nil || len(tr[1].Actual.Value) != 0 {
+			t.Fatalf("%s: row 0 TrailerResult[1].Actual.Value = %#v, want non-nil empty []string{}", label, tr[1].Actual.Value)
+		}
+		if tr[2].Expected.Value != nil || tr[2].Actual.Value != nil {
+			t.Fatalf("%s: row 0 TrailerResult[2] nil slices became non-nil: exp=%#v act=%#v", label, tr[2].Expected.Value, tr[2].Actual.Value)
+		}
+		if got[1].Result.TrailerResult == nil || len(got[1].Result.TrailerResult) != 0 {
+			t.Fatalf("%s: row 1 TrailerResult = %#v, want non-nil empty []models.HeaderResult{}", label, got[1].Result.TrailerResult)
+		}
+	}
+
+	gotAll, err := db.GetTestCaseResults(ctx, "run-tr", "set-trailer")
+	if err != nil {
+		t.Fatalf("GetTestCaseResults: %v", err)
+	}
+	checkRows("GetTestCaseResults", gotAll)
+
+	var ranged []models.TestResult
+	if err := db.RangeTestCaseResults(ctx, "run-tr", "set-trailer", func(r *models.TestResult) error {
+		ranged = append(ranged, *r)
+		return nil
+	}); err != nil {
+		t.Fatalf("RangeTestCaseResults: %v", err)
+	}
+	checkRows("RangeTestCaseResults", ranged)
+}
+
+// TestResultSpillPostHookVerdictReconciliation verifies that after InsertReport
+// persists post-hook status flips (FAILED->PASSED, FAILED->IGNORED,
+// PASSED->FAILED, and unsent refused/not-found rows), RangeTestCaseResults,
+// GetTestCaseResults, GetTestCaseVerdictIDs, and GetTestCaseMustPassVerdicts
+// all return the synced post-hook verdicts and match the non-spilled in-memory
+// path identically (including when InsertReport reorders rows).
+func TestResultSpillPostHookVerdictReconciliation(t *testing.T) {
+	ctx := context.Background()
+
+	type snapshot struct {
+		rangedStatuses []models.TestStatus
+		fullStatuses   []models.TestStatus
+		verdictFailed  []string
+		verdictPassed  []string
+		mpFailed       []string
+		mpPassed       []string
+		mpDeletable    []string
+		mpUnsent       []string
+	}
+
+	runCase := func(t *testing.T, spilled bool, reorder bool) snapshot {
+		t.Helper()
+		t.Setenv("TMPDIR", t.TempDir())
+		db := New(zap.NewNop(), filepath.Join(t.TempDir(), "keploy", "reports"))
+		if spilled {
+			db.SpillThresholdBytes = 1024
+		} else {
+			db.SpillThresholdBytes = -1
+		}
+		defer func() { _ = db.Close() }()
+
+		pad := strings.Repeat("p", 2048)
+		preHook := []models.TestResult{
+			{
+				Kind:       models.HTTP,
+				TestCaseID: "test-1", // FAILED -> PASSED (rescued)
+				Status:     models.TestStatusFailed,
+				Req:        models.HTTPReq{Body: pad},
+			},
+			{
+				Kind:       models.HTTP,
+				TestCaseID: "test-2", // FAILED -> IGNORED (quarantined)
+				Status:     models.TestStatusFailed,
+				Req:        models.HTTPReq{Body: pad},
+			},
+			{
+				Kind:       models.HTTP,
+				TestCaseID: "test-3", // PASSED -> FAILED (flipped)
+				Status:     models.TestStatusPassed,
+				Req:        models.HTTPReq{Body: pad},
+			},
+			{
+				Kind:             models.HTTP,
+				TestCaseID:       "test-4", // FAILED (refused unsent) -> stays FAILED
+				Status:           models.TestStatusFailed,
+				Req:              models.HTTPReq{Body: pad},
+				TemplateFailures: []models.TemplateFailure{{Where: "header X-Id", Refused: true}},
+			},
+			{
+				Kind:        models.HTTP,
+				TestCaseID:  "test-5", // FAILED (not-found unsent) -> stays FAILED
+				Status:      models.TestStatusFailed,
+				Req:         models.HTTPReq{Body: pad},
+				FailureInfo: models.FailureInfo{NotFound: "not on disk"},
+			},
+			{
+				Kind:             models.HTTP,
+				TestCaseID:       "test-6", // FAILED (refused unsent) -> IGNORED
+				Status:           models.TestStatusFailed,
+				Req:              models.HTTPReq{Body: pad},
+				TemplateFailures: []models.TemplateFailure{{Where: "header X-Id-2", Refused: true}},
+			},
+		}
+		for i := range preHook {
+			if err := db.InsertTestCaseResult(ctx, "run-1", "set-0", &preHook[i]); err != nil {
+				t.Fatalf("InsertTestCaseResult(%d): %v", i, err)
+			}
+		}
+		if db.IsTestSetSpilled("run-1", "set-0") != spilled {
+			t.Fatalf("IsTestSetSpilled = %v, want %v", db.IsTestSetSpilled("run-1", "set-0"), spilled)
+		}
+
+		// Simulate BeforeTestResult mutating the post-hook TestResult slice.
+		postHook, err := db.GetTestCaseResults(ctx, "run-1", "set-0")
+		if err != nil {
+			t.Fatalf("pre-hook GetTestCaseResults: %v", err)
+		}
+		// Copy so the in-memory arm also proves reconciliation works even when
+		// the report slice does not alias bucket.mem.
+		postHookCopy := append([]models.TestResult(nil), postHook...)
+		postHookCopy[0].Status = models.TestStatusPassed  // test-1: FAILED -> PASSED
+		postHookCopy[1].Status = models.TestStatusIgnored // test-2: FAILED -> IGNORED
+		postHookCopy[2].Status = models.TestStatusFailed  // test-3: PASSED -> FAILED
+		postHookCopy[5].Status = models.TestStatusIgnored // test-6: FAILED -> IGNORED
+		if reorder {
+			// Reverse order to exercise ID-keyed reconciliation fallback.
+			for i, j := 0, len(postHookCopy)-1; i < j; i, j = i+1, j-1 {
+				postHookCopy[i], postHookCopy[j] = postHookCopy[j], postHookCopy[i]
+			}
+		}
+
+		rep := &models.TestReport{
+			Version: models.GetVersion(),
+			TestSet: "set-0",
+			Status:  string(models.TestSetStatusFailed),
+			Total:   len(postHookCopy),
+			Tests:   postHookCopy,
+		}
+		if err := db.InsertReport(ctx, "run-1", "set-0", rep); err != nil {
+			t.Fatalf("InsertReport: %v", err)
+		}
+
+		var snap snapshot
+		if err := db.RangeTestCaseResults(ctx, "run-1", "set-0", func(r *models.TestResult) error {
+			snap.rangedStatuses = append(snap.rangedStatuses, r.Status)
+			return nil
+		}); err != nil {
+			t.Fatalf("RangeTestCaseResults: %v", err)
+		}
+		full, err := db.GetTestCaseResults(ctx, "run-1", "set-0")
+		if err != nil {
+			t.Fatalf("post-hook GetTestCaseResults: %v", err)
+		}
+		for i := range full {
+			snap.fullStatuses = append(snap.fullStatuses, full[i].Status)
+		}
+		snap.verdictFailed, snap.verdictPassed, err = db.GetTestCaseVerdictIDs(ctx, "run-1", "set-0")
+		if err != nil {
+			t.Fatalf("GetTestCaseVerdictIDs: %v", err)
+		}
+		snap.mpFailed, snap.mpPassed, snap.mpDeletable, snap.mpUnsent, err = db.GetTestCaseMustPassVerdicts(ctx, "run-1", "set-0")
+		if err != nil {
+			t.Fatalf("GetTestCaseMustPassVerdicts: %v", err)
+		}
+		return snap
+	}
+
+	for _, reorder := range []bool{false, true} {
+		name := "in_order"
+		if reorder {
+			name = "reordered"
+		}
+		t.Run(name, func(t *testing.T) {
+			memSnap := runCase(t, false, reorder)
+			spilledSnap := runCase(t, true, reorder)
+
+			wantStatuses := []models.TestStatus{
+				models.TestStatusPassed,
+				models.TestStatusIgnored,
+				models.TestStatusFailed,
+				models.TestStatusFailed,
+				models.TestStatusFailed,
+				models.TestStatusIgnored,
+			}
+			for label, got := range map[string][]models.TestStatus{
+				"mem.Range":     memSnap.rangedStatuses,
+				"mem.Get":       memSnap.fullStatuses,
+				"spilled.Range": spilledSnap.rangedStatuses,
+				"spilled.Get":   spilledSnap.fullStatuses,
+			} {
+				if len(got) != len(wantStatuses) {
+					t.Fatalf("%s len=%d, want %d", label, len(got), len(wantStatuses))
+				}
+				for i := range wantStatuses {
+					if got[i] != wantStatuses[i] {
+						t.Fatalf("%s[%d] = %q, want %q", label, i, got[i], wantStatuses[i])
+					}
+				}
+			}
+
+			join := func(ss []string) string { return strings.Join(ss, ",") }
+			if join(spilledSnap.verdictFailed) != join(memSnap.verdictFailed) ||
+				join(spilledSnap.verdictPassed) != join(memSnap.verdictPassed) ||
+				join(spilledSnap.mpFailed) != join(memSnap.mpFailed) ||
+				join(spilledSnap.mpPassed) != join(memSnap.mpPassed) ||
+				join(spilledSnap.mpDeletable) != join(memSnap.mpDeletable) ||
+				join(spilledSnap.mpUnsent) != join(memSnap.mpUnsent) {
+				t.Fatalf("spilled verdicts differ from in-memory:\nspilled=%+v\nmem=%+v", spilledSnap, memSnap)
+			}
+
+			wantDeletable := "test-3"
+			if join(spilledSnap.mpDeletable) != wantDeletable {
+				t.Fatalf("mpDeletable = %v, want [%s]", spilledSnap.mpDeletable, wantDeletable)
+			}
+			wantUnsent := "test-4,test-5"
+			if reorder {
+				wantUnsent = "test-5,test-4"
+			}
+			if join(spilledSnap.mpUnsent) != wantUnsent {
+				t.Fatalf("mpUnsent = %v, want [%s]", spilledSnap.mpUnsent, wantUnsent)
+			}
+			if join(spilledSnap.mpPassed) != "test-1" {
+				t.Fatalf("mpPassed = %v, want [test-1]", spilledSnap.mpPassed)
+			}
+		})
 	}
 }

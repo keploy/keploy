@@ -7,8 +7,10 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 // TestMismatchBuilderToFailureStoreMissStorm drives the real
@@ -223,4 +225,125 @@ func TestUnmadeCallsBoundedAndDeterministic(t *testing.T) {
 	if store.DroppedUnmadeOutgoingCalls() != beforeDrop {
 		t.Fatalf("prune altered dropped count: got %d want %d", store.DroppedUnmadeOutgoingCalls(), beforeDrop)
 	}
+}
+
+// TestEmitRunMismatchesPrintsDroppedMappingFooterWhenUnmatchedSaturated
+// verifies that when unmatched calls saturate tfs.failures so all subsequent
+// mapping failures are dropped (leaving mappingOnly empty while
+// DroppedMappingCount() > 0), emitRunMismatches still invokes PrintMappingDiffs
+// and prints the mapping omission footer unless --disable-mapping is set.
+func TestEmitRunMismatchesPrintsDroppedMappingFooterWhenUnmatchedSaturated(t *testing.T) {
+	t.Run("emits_mapping_omission_footer", func(t *testing.T) {
+		store := NewBoundedTestFailureStore(2, 1<<20, 10, 1<<20)
+		for i := 0; i < 2; i++ {
+			store.AddUnmatchedCallForTest("set-0", fmt.Sprintf("test-%d", i), models.UnmatchedCall{
+				Protocol:      "HTTP",
+				ActualSummary: fmt.Sprintf("GET /item/%d", i),
+				MatchPhase:    models.MatchPhaseBody,
+			})
+		}
+		for i := 0; i < 3; i++ {
+			store.AddFailure("set-0", fmt.Sprintf("map-test-%d", i), []string{"mock-a"}, []string{"mock-b"})
+		}
+		if got := store.DroppedMappingCount(); got != 3 {
+			t.Fatalf("DroppedMappingCount = %d, want 3", got)
+		}
+
+		var console bytes.Buffer
+		r := &Replayer{
+			logger:               zap.NewNop(),
+			config:               &config.Config{},
+			console:              &console,
+			mockMismatchFailures: store,
+			passedTCsBySetID:     map[string][]string{"set-0": {"test-0", "test-1"}},
+			failedTCsBySetID:     map[string][]string{},
+		}
+		r.emitRunMismatches(true, 0)
+
+		out := console.String()
+		want := "(3 additional mapping failure(s) omitted due to in-memory store limit)"
+		if !strings.Contains(out, "MOCK MAPPING DIFFS") || !strings.Contains(out, want) {
+			t.Fatalf("expected MOCK MAPPING DIFFS omission footer %q in console output, got:\n%s", want, out)
+		}
+	})
+
+	t.Run("suppressed_when_disable_mapping", func(t *testing.T) {
+		store := NewBoundedTestFailureStore(1, 1<<20, 10, 1<<20)
+		store.AddUnmatchedCallForTest("set-0", "test-0", models.UnmatchedCall{
+			Protocol:      "HTTP",
+			ActualSummary: "GET /item/0",
+			MatchPhase:    models.MatchPhaseBody,
+		})
+		store.AddFailure("set-0", "map-test-0", []string{"mock-a"}, []string{"mock-b"})
+
+		var console bytes.Buffer
+		r := &Replayer{
+			logger:               zap.NewNop(),
+			config:               &config.Config{DisableMapping: true},
+			console:              &console,
+			mockMismatchFailures: store,
+			passedTCsBySetID:     map[string][]string{"set-0": {"test-0"}},
+			failedTCsBySetID:     map[string][]string{},
+		}
+		r.emitRunMismatches(true, 0)
+
+		if strings.Contains(console.String(), "MOCK MAPPING DIFFS") {
+			t.Fatalf("expected MOCK MAPPING DIFFS suppressed under DisableMapping, got:\n%s", console.String())
+		}
+	})
+}
+
+// TestAddUnmatchedCallForTestZeroAllocWhenSaturated verifies that once
+// TestFailureStore reaches its entry or byte limit, AddUnmatchedCallForTest
+// increments DroppedUnmatchedCalls without allocating MockMismatchReport or
+// cloning slices.
+func TestAddUnmatchedCallForTestZeroAllocWhenSaturated(t *testing.T) {
+	sampleCall := models.UnmatchedCall{
+		Protocol:       "HTTP",
+		ActualSummary:  "POST /orders",
+		ClosestMockReq: strings.Repeat("a", 4096),
+		ReceivedReq:    strings.Repeat("b", 4096),
+		BoundIn:        []string{"test-1", "test-2"},
+		BackgroundBound: []models.BackgroundBinding{{
+			Recording: "mock-1",
+			Place:     "header",
+			Variable:  "token",
+		}},
+		Repeat: &models.RepeatNote{Mock: "mock-1", Test: "test-0"},
+	}
+
+	t.Run("entry_cap_saturated", func(t *testing.T) {
+		store := NewBoundedTestFailureStore(2, 1<<20, 10, 1<<20)
+		store.AddUnmatchedCallForTest("set-0", "test-1", sampleCall)
+		store.AddUnmatchedCallForTest("set-0", "test-2", sampleCall)
+
+		allocs := testing.AllocsPerRun(20, func() {
+			store.AddUnmatchedCallForTest("set-0", "test-overflow", sampleCall)
+		})
+		if allocs != 0 {
+			t.Fatalf("entry-saturated AddUnmatchedCallForTest allocated %.1f allocs/op, want 0", allocs)
+		}
+		if store.DroppedUnmatchedCalls() == 0 {
+			t.Fatal("expected DroppedUnmatchedCalls > 0")
+		}
+	})
+
+	t.Run("byte_cap_saturated", func(t *testing.T) {
+		// Allow 1000 entries, byte budget allows only 1 sampleCall (~8.5 KiB).
+		store := NewBoundedTestFailureStore(1000, 10000, 10, 1<<20)
+		store.AddUnmatchedCallForTest("set-0", "test-1", sampleCall)
+		if len(store.GetFailures()) != 1 {
+			t.Fatalf("expected 1 retained failure, got %d", len(store.GetFailures()))
+		}
+
+		allocs := testing.AllocsPerRun(20, func() {
+			store.AddUnmatchedCallForTest("set-0", "test-overflow", sampleCall)
+		})
+		if allocs != 0 {
+			t.Fatalf("byte-saturated AddUnmatchedCallForTest allocated %.1f allocs/op, want 0", allocs)
+		}
+		if store.DroppedUnmatchedCalls() == 0 {
+			t.Fatal("expected DroppedUnmatchedCalls > 0")
+		}
+	})
 }

@@ -463,7 +463,7 @@ const (
 	// mismatch report so pathological bodies cannot bloat pending-error
 	// queues or failure stores across any protocol integration.
 	MaxRenderedRequestBytes = 4096
-	renderedTruncateSuffix  = "…(truncated)"
+	renderedTruncateSuffix  = "...(truncated)"
 )
 
 // truncateRenderedRequest enforces a rune-safe byte cap on s, appending an
