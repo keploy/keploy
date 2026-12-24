@@ -1,0 +1,561 @@
+package replay
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/config"
+	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
+	httpInt "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
+)
+
+// realExactHTTPInstr wires Replayer.RunTestSet directly to a real
+// proxy.MockManager and real HTTP strict parser (integrations/http.MockOutgoing)
+// so every test executes actual ExactServing views and actual strict HTTP
+// matching with zero mocked matcher logic.
+type realExactHTTPInstr struct {
+	*prInstr
+	mm        *proxyPkg.MockManager
+	serves    bool
+	stored    bool
+	allByName map[string]*models.Mock
+	poolNames []string
+
+	mu            sync.Mutex
+	sentConcByTC  map[string][]string
+	sentOwnedByTC map[string][]string
+}
+
+func newRealExactHTTPInstr(base *prInstr, serves bool) *realExactHTTPInstr {
+	return &realExactHTTPInstr{
+		prInstr:       base,
+		mm:            proxyPkg.NewMockManager(nil, nil, zap.NewNop()),
+		serves:        serves,
+		allByName:     make(map[string]*models.Mock),
+		sentConcByTC:  make(map[string][]string),
+		sentOwnedByTC: make(map[string][]string),
+	}
+}
+
+func (a *realExactHTTPInstr) ServesConcurrent() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.serves && a.stored
+}
+
+func (a *realExactHTTPInstr) StoreMocks(ctx context.Context, filtered, unfiltered []*models.Mock) error {
+	if err := a.prInstr.StoreMocks(ctx, filtered, unfiltered); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.allByName = make(map[string]*models.Mock, len(filtered)+len(unfiltered))
+	for _, list := range [][]*models.Mock{filtered, unfiltered} {
+		for _, m := range list {
+			if m != nil && m.Name != "" {
+				a.allByName[m.Name] = m
+			}
+		}
+	}
+	a.stored = true
+	a.mu.Unlock()
+	a.mm.SetFilteredMocks(filtered)
+	a.mm.SetUnFilteredMocks(unfiltered)
+	return nil
+}
+
+func (a *realExactHTTPInstr) lookupMocks(names []string) []*models.Mock {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]*models.Mock, 0, len(names))
+	for _, n := range names {
+		if m, ok := a.allByName[n]; ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (a *realExactHTTPInstr) UpdateMockParams(ctx context.Context, p models.MockFilterParams) error {
+	if ex := p.Exact; ex != nil {
+		switch {
+		case ex.Stage:
+			a.mu.Lock()
+			a.poolNames = append([]string(nil), ex.Pool...)
+			a.mu.Unlock()
+			a.mm.ServeExactPool(models.PoolKeyNone, append([]string(nil), ex.Pool...))
+		case ex.Test != "":
+			a.mu.Lock()
+			a.sentOwnedByTC[ex.Test] = append([]string(nil), ex.Owned...)
+			a.sentConcByTC[ex.Test] = append([]string(nil), ex.Concurrent...)
+			a.mu.Unlock()
+			owned := a.lookupMocks(ex.Owned)
+			cands := a.lookupMocks(ex.Concurrent)
+			if len(cands) > 0 {
+				a.mm.ServeExactTestConcurrent(ex.Test, owned, cands)
+			} else {
+				a.mm.ServeExactTest(ex.Test, owned)
+			}
+		default:
+			a.mu.Lock()
+			pool := append([]string(nil), a.poolNames...)
+			a.mu.Unlock()
+			a.mm.ServeExactPool(models.PoolKeyNone, pool)
+		}
+	}
+	return a.prInstr.UpdateMockParams(ctx, p)
+}
+
+func (a *realExactHTTPInstr) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+	return a.mm.GetConsumedMocks(), nil
+}
+
+// callUpstreamThroughStrictHTTP sends a real HTTP/1.1 request through the real
+// integrations/http.MockOutgoing parser against a.mm and returns the response
+// status and body (or error on refusal/miss).
+func (a *realExactHTTPInstr) callUpstreamThroughStrictHTTP(ctx context.Context, host, path string) (int, string, error) {
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+
+	dst := &models.ConditionalDstCfg{Addr: host, Port: 18082}
+	errCh := make(chan error, 1)
+	go func() {
+		defer func() { _ = serverConn.Close() }()
+		errCh <- httpInt.New(zap.NewNop()).MockOutgoing(ctx, serverConn, dst, a.mm, models.OutgoingOptions{})
+	}()
+
+	_ = clientConn.SetDeadline(time.Now().Add(5 * time.Second))
+	rawReq := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Go-http-client/1.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n", path, host)
+	if _, err := io.WriteString(clientConn, rawReq); err != nil {
+		return 0, "", err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
+	if err != nil {
+		<-errCh
+		return 0, "", err
+	}
+	bodyBytes, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = clientConn.Close()
+	<-errCh
+	if readErr != nil {
+		return resp.StatusCode, "", readErr
+	}
+	return resp.StatusCode, string(bodyBytes), nil
+}
+
+func recordedHTTPMock(name, host, path, body string, reqAt time.Time) *models.Mock {
+	m := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.HTTP,
+		Name:    name,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":      "HTTP_CLIENT",
+				"operation": "GET",
+				"name":      "Http",
+				"destAddr":  host,
+				"lifetime":  "perTest",
+			},
+			HTTPReq: &models.HTTPReq{
+				Method:     models.Method("GET"),
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				URL:        path,
+				Header: map[string]string{
+					"Host":            host,
+					"User-Agent":      "Go-http-client/1.1",
+					"Accept-Encoding": "gzip",
+					"Connection":      "close",
+				},
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Header: map[string]string{
+					"Content-Type":   "application/json",
+					"Content-Length": fmt.Sprintf("%d", len(body)),
+				},
+				Body: body,
+			},
+			ReqTimestampMock: reqAt,
+			ResTimestampMock: reqAt.Add(2 * time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:        models.LifetimePerTest,
+			LifetimeDerived: true,
+		},
+	}
+	return m
+}
+
+func recordedHTTPTestCase(name, addr, path, body string, reqAt, respAt time.Time) *models.TestCase {
+	return &models.TestCase{
+		Version: models.GetVersion(),
+		Kind:    models.HTTP,
+		Name:    name,
+		HTTPReq: models.HTTPReq{
+			Method:     models.Method("GET"),
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			URL:        "http://" + addr + path,
+			Header: map[string]string{
+				"Host": addr,
+			},
+			Timestamp: reqAt,
+		},
+		HTTPResp: models.HTTPResp{
+			StatusCode: 200,
+			Header: map[string]string{
+				"Content-Type": "application/json",
+			},
+			Body:      body,
+			Timestamp: respAt,
+		},
+		Noise: map[string][]string{
+			"header.Date":           {},
+			"header.Content-Length": {},
+		},
+	}
+}
+
+type omittedRunOpts struct {
+	provenEnv      string
+	servesConc     bool
+	recordedWith   []string
+	mappingTests   []models.MappedTestCase
+	itemUpstream   string // outbound path live app calls for /http/item/1 ("" = no outbound call)
+	orderUpstream  string // outbound path live app calls for /http/order/2
+	extraMocks     []*models.Mock
+	selectedTests  []string
+	verifyAfterRun func(t *testing.T, instr *realExactHTTPInstr)
+}
+
+func runOmittedCandidateScenario(t *testing.T, opts omittedRunOpts) (*tmplHarness, *realExactHTTPInstr) {
+	t.Helper()
+	t.Setenv(provenswitch.Env, opts.provenEnv)
+
+	const upstreamHost = "127.0.0.1:18082"
+	var instr *realExactHTTPInstr
+	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+		mux.HandleFunc("/http/item/1", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			if opts.itemUpstream == "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"ok":true}`)
+				return
+			}
+			code, body, err := instr.callUpstreamThroughStrictHTTP(r.Context(), upstreamHost, opts.itemUpstream)
+			if err != nil || code != http.StatusOK {
+				http.Error(w, fmt.Sprintf("upstream miss: code=%d err=%v", code, err), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"item":%s}`, body))
+		})
+		mux.HandleFunc("/http/order/2", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			code, body, err := instr.callUpstreamThroughStrictHTTP(r.Context(), upstreamHost, opts.orderUpstream)
+			if err != nil || code != http.StatusOK {
+				http.Error(w, fmt.Sprintf("upstream miss: code=%d err=%v", code, err), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"order":%s}`, body))
+		})
+	})
+
+	baseAt := time.Date(2026, 12, 24, 1, 58, 29, 130_000_000, time.UTC)
+	itemBody := `{"item":{"id":"1","kind":"item"}}`
+	if opts.itemUpstream == "" {
+		itemBody = `{"ok":true}`
+	}
+	tc1 := recordedHTTPTestCase("get-http-item-by-id-1", app.addr, "/http/item/1", itemBody, baseAt, baseAt.Add(10*time.Millisecond))
+	tc2 := recordedHTTPTestCase("get-http-order-by-id-1", app.addr, "/http/order/2", `{"order":{"id":"2","kind":"order"}}`, baseAt.Add(800*time.Millisecond), baseAt.Add(810*time.Millisecond))
+	cases := []*models.TestCase{tc1, tc2}
+
+	// Real v3.13.23 --static-dedup shape: mock-0 recorded inside test 1's window
+	// but unmapped; mock-2 recorded inside test 2's window and mapped.
+	mock0 := recordedHTTPMock("mock-0", upstreamHost, "/upstream/item/1", `{"id":"1","kind":"item"}`, baseAt.Add(2*time.Millisecond))
+	mock2 := recordedHTTPMock("mock-2", upstreamHost, "/upstream/order/2", `{"id":"2","kind":"order"}`, baseAt.Add(802*time.Millisecond))
+	filtered := []*models.Mock{mock0, mock2}
+	filtered = append(filtered, opts.extraMocks...)
+
+	mappingTests := opts.mappingTests
+	if mappingTests == nil {
+		// Default: test 1 OMITTED from mappings.yaml, test 2 MAPPED (exact v3.13.23 shape).
+		mappingTests = []models.MappedTestCase{
+			{
+				ID: "get-http-order-by-id-1",
+				Mocks: []models.MockEntry{
+					{
+						Name:             "mock-2",
+						Kind:             string(models.HTTP),
+						Timestamp:        mock2.Spec.ReqTimestampMock.Unix(),
+						ReqTimestampMock: models.FormatMockTimestamp(mock2.Spec.ReqTimestampMock),
+						ResTimestampMock: models.FormatMockTimestamp(mock2.Spec.ResTimestampMock),
+					},
+				},
+			},
+		}
+	}
+
+	h := newTmplHarness(t, &tmplConf{}, cases, func(c *config.Config) {
+		if len(opts.selectedTests) > 0 {
+			c.Test.SelectedTests = map[string][]string{"test-set-0": opts.selectedTests}
+		}
+	})
+	h.r.mockDB = &prMockDB{filtered: filtered}
+	h.r.mappingDB = &shMappingDB{
+		prMappingDB: &prMappingDB{},
+		mapping: &models.Mapping{
+			TestSetID:    "test-set-0",
+			TestCases:    mappingTests,
+			RecordedWith: opts.recordedWith,
+		},
+	}
+
+	instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), opts.servesConc)
+	instr.cases = cases
+	h.r.instrumentation = instr
+	h.r.hookImpl = &seenHooks{TestHooks: newHooks(prLogger(), h.r.config, instr, false)}
+	h.run(t)
+	if opts.verifyAfterRun != nil {
+		opts.verifyAfterRun(t, instr)
+	}
+	return h, instr
+}
+
+// Row 1: Old v3.13.23 --static-dedup recording with test 1 omitted from
+// mappings.yaml replays GREEN under strict matching (both KEPLOY_PROVEN unset
+// and =1), while test 2 continues to use its mapped mock.
+func TestRunTestSet_OmittedTest1OldStaticDedupPassesStrict(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			h, instr := runOmittedCandidateScenario(t, omittedRunOpts{
+				provenEnv:     proven,
+				servesConc:    true,
+				itemUpstream:  "/upstream/item/1",
+				orderUpstream: "/upstream/order/2",
+			})
+			assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusPassed,
+				"omitted test 1 must be answered via non-required Concurrent candidate")
+			assertStatus(t, h, "get-http-order-by-id-1", models.TestStatusPassed,
+				"mapped test 2 must stay green")
+			if got := instr.sentConcByTC["get-http-item-by-id-1"]; len(got) != 1 || got[0] != "mock-0" {
+				t.Fatalf("omitted test 1 Concurrent candidates = %v, want [mock-0]", got)
+			}
+			if got := instr.sentOwnedByTC["get-http-item-by-id-1"]; len(got) != 0 {
+				t.Fatalf("omitted test 1 Owned = %v, want empty (candidate must never be required)", got)
+			}
+		})
+	}
+}
+
+// Row 2: Same omitted-test-1 recording, but the live app sends ONE really
+// different value (/upstream/item/999 instead of /upstream/item/1). Strict
+// matching must REFUSE the candidate and turn test 1 RED.
+func TestRunTestSet_OmittedTest1DifferentValueFailsStrict(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			h, _ := runOmittedCandidateScenario(t, omittedRunOpts{
+				provenEnv:     proven,
+				servesConc:    true,
+				itemUpstream:  "/upstream/item/999",
+				orderUpstream: "/upstream/order/2",
+			})
+			assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusFailed,
+				"omitted test 1 making a call with a different value must be refused by strict matching")
+			assertStatus(t, h, "get-http-order-by-id-1", models.TestStatusPassed,
+				"mapped test 2 must stay green")
+		})
+	}
+}
+
+// Row 3: Recording without omitted tests (including an explicit empty entry
+// for test 1 in mappings.yaml) is completely unchanged: zero Concurrent
+// candidates are attached, so an unexpected call in test 1 is still refused.
+func TestRunTestSet_NoOmittedTestsExplicitEmptyStaysStrictlyUnchanged(t *testing.T) {
+	for _, proven := range []string{"", "1"} {
+		t.Run("proven="+proven, func(t *testing.T) {
+			explicitEmpty := []models.MappedTestCase{
+				{ID: "get-http-item-by-id-1", Mocks: []models.MockEntry{}},
+				{ID: "get-http-order-by-id-1", Mocks: []models.MockEntry{{Name: "mock-2", Kind: string(models.HTTP)}}},
+			}
+			h, instr := runOmittedCandidateScenario(t, omittedRunOpts{
+				provenEnv:     proven,
+				servesConc:    true,
+				mappingTests:  explicitEmpty,
+				itemUpstream:  "/upstream/item/1",
+				orderUpstream: "/upstream/order/2",
+			})
+			assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusFailed,
+				"explicit empty mapping entry must NOT receive unmapped candidates")
+			if got := instr.sentConcByTC["get-http-item-by-id-1"]; len(got) != 0 {
+				t.Fatalf("explicit empty test received Concurrent candidates %v, want none", got)
+			}
+			assertStatus(t, h, "get-http-order-by-id-1", models.TestStatusPassed,
+				"mapped test 2 must stay green")
+		})
+	}
+}
+
+// Row 4: Omitted test 1 legitimately made NO outgoing call while an unmapped
+// background/start-up call fell inside its window. Because candidates are never
+// required and never removed from exactPlan.pool, test 1 stays GREEN AND the
+// unmapped mock remains servable from the pool outside the test.
+func TestRunTestSet_OmittedZeroCallTestPassesAndLeavesMockInPool(t *testing.T) {
+	h, _ := runOmittedCandidateScenario(t, omittedRunOpts{
+		provenEnv:     "",
+		servesConc:    true,
+		itemUpstream:  "", // test 1 makes zero outgoing calls
+		orderUpstream: "/upstream/order/2",
+		verifyAfterRun: func(t *testing.T, instr *realExactHTTPInstr) {
+			t.Helper()
+			// Outside any test (pool view restored after test 2), mock-0 must
+			// still be in the pool and answer a background call.
+			code, body, err := instr.callUpstreamThroughStrictHTTP(context.Background(), "127.0.0.1:18082", "/upstream/item/1")
+			if err != nil || code != http.StatusOK || !strings.Contains(body, `"id":"1"`) {
+				t.Fatalf("pool call for unconsumed mock-0 failed: code=%d body=%q err=%v", code, body, err)
+			}
+		},
+	})
+	assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusPassed,
+		"omitted zero-call test must not fail when an unmapped background call fell in its window")
+	assertStatus(t, h, "get-http-order-by-id-1", models.TestStatusPassed,
+		"mapped test 2 must stay green")
+}
+
+// Row 5: Guard rails — recordedWith s12-routing skipped, non-concurrent agent
+// skipped, non-data-plane / idle / out-of-window mocks excluded, selected-test
+// subset still loads unmapped candidates, and overlapping omitted tests consume
+// each candidate at most once.
+func TestRunTestSet_OmittedTestCandidateGuardsAndOverlap(t *testing.T) {
+	t.Run("s12_routing_recording_is_not_repaired", func(t *testing.T) {
+		h, instr := runOmittedCandidateScenario(t, omittedRunOpts{
+			provenEnv:     "",
+			servesConc:    true,
+			recordedWith:  []string{models.RecordedWithS12Routing},
+			itemUpstream:  "/upstream/item/1",
+			orderUpstream: "/upstream/order/2",
+		})
+		assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusFailed,
+			"s12-routing sets must not receive omitted-test candidates")
+		if got := instr.sentConcByTC["get-http-item-by-id-1"]; len(got) != 0 {
+			t.Fatalf("s12-routing test got candidates %v, want none", got)
+		}
+	})
+
+	t.Run("agent_without_concurrent_header_gets_no_concurrent_field", func(t *testing.T) {
+		h, instr := runOmittedCandidateScenario(t, omittedRunOpts{
+			provenEnv:     "",
+			servesConc:    false,
+			itemUpstream:  "/upstream/item/1",
+			orderUpstream: "/upstream/order/2",
+		})
+		assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusFailed,
+			"agent without ExactConcurrentHeader must not receive ex.Concurrent")
+		if got := instr.sentConcByTC["get-http-item-by-id-1"]; len(got) != 0 {
+			t.Fatalf("non-concurrent agent received %v, want none", got)
+		}
+	})
+
+	t.Run("excluded_and_out_of_window_mocks_never_offered", func(t *testing.T) {
+		baseAt := time.Date(2026, 12, 24, 1, 58, 29, 130_000_000, time.UTC)
+		dnsMock := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.DNS,
+			Name:    "dns-in-window",
+			Spec: models.MockSpec{
+				ReqTimestampMock: baseAt.Add(3 * time.Millisecond),
+				ResTimestampMock: baseAt.Add(4 * time.Millisecond),
+			},
+		}
+		outOfWindow := recordedHTTPMock("mock-after-window", "127.0.0.1:18082", "/upstream/item/1", `{"id":"1"}`, baseAt.Add(400*time.Millisecond))
+		h, instr := runOmittedCandidateScenario(t, omittedRunOpts{
+			provenEnv:     "",
+			servesConc:    true,
+			itemUpstream:  "/upstream/item/1",
+			orderUpstream: "/upstream/order/2",
+			extraMocks:    []*models.Mock{dnsMock, outOfWindow},
+		})
+		assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusPassed, "in-window data-plane mock-0 answers")
+		if got := instr.sentConcByTC["get-http-item-by-id-1"]; len(got) != 1 || got[0] != "mock-0" {
+			t.Fatalf("candidates = %v, want ONLY [mock-0] (DNS and out-of-window excluded)", got)
+		}
+	})
+
+	t.Run("selected_subset_only_omitted_test1_passes", func(t *testing.T) {
+		h, _ := runOmittedCandidateScenario(t, omittedRunOpts{
+			provenEnv:     "",
+			servesConc:    true,
+			itemUpstream:  "/upstream/item/1",
+			orderUpstream: "/upstream/order/2",
+			selectedTests: []string{"get-http-item-by-id-1"},
+		})
+		assertStatus(t, h, "get-http-item-by-id-1", models.TestStatusPassed,
+			"selected omitted test 1 must still load and serve unmapped mock-0")
+	})
+
+	t.Run("overlapping_omitted_tests_consume_candidate_once", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		const upstreamHost = "127.0.0.1:18082"
+		var instr *realExactHTTPInstr
+		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+			mux.HandleFunc("/http/overlap", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				code, body, err := instr.callUpstreamThroughStrictHTTP(r.Context(), upstreamHost, "/upstream/once")
+				if err != nil || code != http.StatusOK {
+					http.Error(w, fmt.Sprintf("miss: code=%d err=%v", code, err), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, body)
+			})
+			mux.HandleFunc("/http/mapped", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"ok":true}`)
+			})
+		})
+		baseAt := time.Date(2026, 12, 24, 1, 58, 29, 130_000_000, time.UTC)
+		tcA := recordedHTTPTestCase("omitted-a", app.addr, "/http/overlap", `{"once":1}`, baseAt, baseAt.Add(20*time.Millisecond))
+		tcB := recordedHTTPTestCase("omitted-b", app.addr, "/http/overlap", `{"once":1}`, baseAt.Add(5*time.Millisecond), baseAt.Add(25*time.Millisecond))
+		tcC := recordedHTTPTestCase("mapped-c", app.addr, "/http/mapped", `{"ok":true}`, baseAt.Add(100*time.Millisecond), baseAt.Add(110*time.Millisecond))
+		cases := []*models.TestCase{tcA, tcB, tcC}
+		mockOnce := recordedHTTPMock("mock-once", upstreamHost, "/upstream/once", `{"once":1}`, baseAt.Add(10*time.Millisecond))
+
+		h := newTmplHarness(t, &tmplConf{}, cases, nil)
+		h.r.mockDB = &prMockDB{filtered: []*models.Mock{mockOnce}}
+		h.r.mappingDB = &shMappingDB{
+			prMappingDB: &prMappingDB{},
+			mapping: &models.Mapping{
+				TestSetID: "test-set-0",
+				TestCases: []models.MappedTestCase{{ID: "mapped-c", Mocks: []models.MockEntry{}}},
+			},
+		}
+		instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+		instr.cases = cases
+		h.r.instrumentation = instr
+		h.r.hookImpl = &seenHooks{TestHooks: newHooks(prLogger(), h.r.config, instr, false)}
+		h.run(t)
+
+		assertStatus(t, h, "omitted-a", models.TestStatusPassed, "first overlapping omitted test consumes candidate")
+		assertStatus(t, h, "omitted-b", models.TestStatusFailed, "second overlapping omitted test cannot double-consume same candidate")
+		assertStatus(t, h, "mapped-c", models.TestStatusPassed, "mapped test stays green")
+	})
+}

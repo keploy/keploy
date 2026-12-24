@@ -391,13 +391,33 @@ func (p *exactPlan) shareConcurrent(mappings map[string][]models.MockEntry) map[
 	return narrowed
 }
 
-// concurrentServing is what test name is served of the shares: its
-// candidates, in recorded order; none when the plan does not share.
+// concurrentServing is what test name is served as non-required concurrent
+// candidates: its concurrency-group shares (when sharing) plus any unmapped
+// in-window candidates for a test omitted from mappings.yaml, in recorded
+// order and deduplicated.
 func (p *exactPlan) concurrentServing(name string) []string {
-	if p == nil || p.share == nil || !p.share.sharing {
+	if p == nil {
 		return nil
 	}
-	return append([]string(nil), p.share.cands[name]...)
+	var out []string
+	if p.share != nil && p.share.sharing {
+		out = append(out, p.share.cands[name]...)
+	}
+	if cands := p.omittedCands[name]; len(cands) > 0 {
+		if len(out) == 0 {
+			return append([]string(nil), cands...)
+		}
+		seen := make(map[string]bool, len(out))
+		for _, n := range out {
+			seen[n] = true
+		}
+		for _, n := range cands {
+			if !seen[n] {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
 }
 
 // noteRun notes that test name was opened again: its run number, which

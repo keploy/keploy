@@ -3083,10 +3083,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// an owner this run runs (returnStaleMoves).
 		var s12Background bool
 		var returnedMoves map[string]string
+		var recordedWith []string
 		if r.exactServing() {
 			// Under the proven switch the mapping decides what each test
 			// case owns, and a mapping that cannot be read refuses the set.
-			var recordedWith []string
 			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
 				return nil, nil, err
 			}
@@ -3222,6 +3222,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// or an agent that does not say it serves them, keeps the
 			// recorded ownership whole.
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
+			r.planOmittedTestCandidates(testSetID, testCases, expectedTestMockMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
 			r.exact.background = s12Background
 			r.exact.returned = returnedMoves
 			r.exact.stopsDerived = fromWindows

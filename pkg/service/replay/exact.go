@@ -126,6 +126,11 @@ type exactPlan struct {
 	// share is the set's shares (concurrent_shares.go): nil for a set whose
 	// mapping states no concurrency.
 	share *sharePlan
+	// omittedCands holds non-required unmapped in-window candidate recordings
+	// for test cases omitted from a keploy-record mappings.yaml
+	// (omitted_test_candidates.go). Served via models.ExactServing.Concurrent
+	// without removing them from pool or making them required.
+	omittedCands map[string][]string
 	// background says background serving serves the set (s12Serves): its
 	// staging says so to the agent, and its end does not require its worker
 	// scope answered (unansweredWorker).
