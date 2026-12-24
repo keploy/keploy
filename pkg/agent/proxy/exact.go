@@ -567,9 +567,10 @@ type exactState struct {
 	// the revisions move; onClosedWait as a reader starts to wait on a closed
 	// view (closedWait). A test drives the steps' interleaving with them,
 	// never with sleeps.
-	beforeInstall func()
-	beforeBump    func(prev *exactView)
-	onClosedWait  func()
+	beforeInstall    func()
+	beforeBump       func(prev *exactView)
+	onMidOutsideSwap func()
+	onClosedWait     func()
 
 	// installMu orders the installs of tests' views (serveExactTest): each
 	// reads the learn tracker's open test, stamps its view (stampTest) and
@@ -3300,7 +3301,22 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	if v.test != "" {
 		m.openTestCursors(v.gen)
 	}
+	if v.test == "" {
+		// Bracket the view swap with a non-cacheable seqlock
+		// (outsidePoolSwapping -> RestagedGeneration) and pre/post bumps so no
+		// concurrent reader can cache a torn view/revision pair in the swap
+		// window or reuse the previous gap's revision once v is visible.
+		m.outsidePoolSwapping.Add(1)
+		m.bumpOutsidePoolRevision()
+		if m.exact.onMidOutsideSwap != nil {
+			m.exact.onMidOutsideSwap()
+		}
+	}
 	prev := m.exact.view.Swap(v)
+	if v.test == "" {
+		m.bumpOutsidePoolRevision()
+		m.outsidePoolSwapping.Add(-1)
+	}
 	var stoodIn []*models.Mock
 	var ends []func()
 	if prev != nil {
@@ -3338,9 +3354,6 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		m.bumpViewKind(k)
 	}
 	m.bumpViewAll()
-	if v.test == "" {
-		m.bumpOutsidePoolRevision()
-	}
 	m.signalWindowChange()
 	// Only now, with v in force and the revisions moved, do the consumes
 	// and spends that found prev closed go on, against v.
