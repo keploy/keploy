@@ -297,7 +297,7 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 			ext = len(body)
 		}
 		prefix := body[:ext]
-		if strings.Contains(prefix, "-----BEGIN ") && !strings.Contains(prefix, "-----END ") {
+		if strings.LastIndex(prefix, "-----BEGIN ") > strings.LastIndex(prefix, "-----END ") {
 			return valueRedacted
 		}
 		return truncateValue(scrubSecretsInText(prefix), cut)
@@ -317,7 +317,7 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 	if strings.Contains(ct, "x-www-form-urlencoded") {
 		return redactQuery(body, places.values, places.field)
 	}
-	if strings.Contains(ct, "multipart/form-data") {
+	if strings.Contains(ct, "multipart/") {
 		if out, ok := places.redactMultipart(body, contentType); ok {
 			return out
 		}

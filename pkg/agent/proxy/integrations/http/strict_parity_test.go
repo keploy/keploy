@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1701,6 +1702,7 @@ func TestHTTPDiff1000_StreamJSONDiffsMaskedVsDOM(t *testing.T) {
 		return b.String()
 	}
 
+	streamedCount := 0
 	for iter := 0; iter < 1000; iter++ {
 		rec := buildObj(rng.Intn(4) == 0, rng.Intn(6) == 0)
 		live := rec
@@ -1725,6 +1727,7 @@ func TestHTTPDiff1000_StreamJSONDiffsMaskedVsDOM(t *testing.T) {
 		if !streamed {
 			continue
 		}
+		streamedCount++
 		// Reference DOM jsonDiffsTracked
 		rv, rOK := decodeJSONDoc([]byte(rec))
 		lv, lOK := decodeJSONDoc([]byte(live))
@@ -1758,6 +1761,9 @@ func TestHTTPDiff1000_StreamJSONDiffsMaskedVsDOM(t *testing.T) {
 				}
 			}
 		}
+	}
+	if streamedCount < 500 {
+		t.Fatalf("streamJSONDiffsMasked streamed only %d/1000 iterations, want >= 500", streamedCount)
 	}
 }
 
@@ -1901,26 +1907,62 @@ func TestHTTPStrict_LegacyRecordingsAndEdgeGuards(t *testing.T) {
 	if s, r, e := h.strictIndexed(context.Background(), postCall("application/json", `{"id":8,"f8":"live","extra":1}`), db9, db9, n, nil, nil, nil, false); e != nil || r || s != nil {
 		t.Fatalf("mask9 overflow 1-byte extra field got (%v, %v, %v), want refusal", s, r, e)
 	}
+
+	// 3. multipart/related must fail closed across all print helpers including learnPlainPrint.
+	mpRel := postItem("mp-rel", "multipart/related; boundary=abc", "--abc\r\nContent-Type: application/json\r\n\r\n{\"a\":1}\r\n--abc--\r\n", 0)
+	ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+	if _, ok := learnPlainPrint(mpRel, recordedParts(mpRel), ln); ok {
+		t.Fatal("learnPlainPrint must fail closed for multipart/related")
+	}
+	if _, ok := plainPrint(mpRel); ok {
+		t.Fatal("plainPrint must fail closed for multipart/related")
+	}
+
+	// 4. Multi-PEM >256 KiB opaque body: an earlier complete BEGIN/END CERTIFICATE
+	// must NOT hide a second cut-straddling BEGIN PRIVATE KEY block.
+	secretKeyPayload := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCSECRETKEYDATA"
+	multiPEM := "-----BEGIN CERTIFICATE-----\nCERTBODY\n-----END CERTIFICATE-----\n" +
+		strings.Repeat("x", 6500) +
+		"-----BEGIN PRIVATE KEY-----\n" +
+		secretKeyPayload +
+		strings.Repeat("A", 300<<10) +
+		"\n-----END PRIVATE KEY-----\n"
+	redacted := redactBody(multiPEM, "text/plain", redactedPlaces{})
+	if redacted != valueRedacted || strings.Contains(redacted, secretKeyPayload) {
+		t.Fatalf("multi-PEM cut-straddling private key leaked or was not redacted: len=%d prefix=%q", len(redacted), redacted[:min(len(redacted), 80)])
+	}
 }
 
 // TestHTTP_GiveUpAndScaleBench prints exact-HEAD timing and allocation metrics
-// for give-up points (16/64 MiB learned body.ts, 16 MiB 65 arrays orderMiss)
-// and 2k-pool rows when BENCH_HTTP_OPT_AB=1 is set.
+// across N=5 samples (median/min/max spread) for give-up points and 2k-pool
+// rows when BENCH_HTTP_OPT_AB=1 is set.
 func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 	if os.Getenv("BENCH_HTTP_OPT_AB") == "" {
 		t.Skip("set BENCH_HTTP_OPT_AB=1 to run scale/give-up measurements")
 	}
 	measure := func(name string, fn func()) {
-		runtime.GC()
-		var m0, m1 runtime.MemStats
-		runtime.ReadMemStats(&m0)
-		start := time.Now()
-		fn()
-		dur := time.Since(start)
-		runtime.ReadMemStats(&m1)
-		allocMB := float64(m1.TotalAlloc-m0.TotalAlloc) / (1 << 20)
-		heapMB := float64(int64(m1.HeapInuse)-int64(m0.HeapInuse)) / (1 << 20)
-		fmt.Printf("HTTP_OPT_BENCH|case=%s|ms=%.2f|alloc_mb=%.2f|heap_delta_mb=%.2f\n", name, float64(dur.Microseconds())/1000.0, allocMB, heapMB)
+		const runs = 5
+		ms := make([]float64, runs)
+		allocs := make([]float64, runs)
+		var lastHeap float64
+		for i := 0; i < runs; i++ {
+			runtime.GC()
+			var m0, m1 runtime.MemStats
+			runtime.ReadMemStats(&m0)
+			start := time.Now()
+			fn()
+			dur := time.Since(start)
+			runtime.ReadMemStats(&m1)
+			ms[i] = float64(dur.Microseconds()) / 1000.0
+			allocs[i] = float64(m1.TotalAlloc-m0.TotalAlloc) / (1 << 20)
+			lastHeap = float64(int64(m1.HeapInuse)-int64(m0.HeapInuse)) / (1 << 20)
+		}
+		sortedMS := append([]float64(nil), ms...)
+		sortedAlloc := append([]float64(nil), allocs...)
+		sort.Float64s(sortedMS)
+		sort.Float64s(sortedAlloc)
+		fmt.Printf("HTTP_OPT_BENCH|case=%s|n=%d|med_ms=%.2f|min_ms=%.2f|max_ms=%.2f|med_alloc_mb=%.2f|heap_delta_mb=%.2f\n",
+			name, runs, sortedMS[runs/2], sortedMS[0], sortedMS[runs-1], sortedAlloc[runs/2], lastHeap)
 	}
 
 	// 1. 16 MiB JSON with learned body.ts + changed value (strict + learn).
@@ -1980,10 +2022,10 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 			mocks[i] = postItem(fmt.Sprintf("p-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"kind":"plain"}`, i), time.Duration(i)*time.Millisecond)
 		}
 		h := newHTTP()
-		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		in := postCall("application/json", `{"id":1999,"kind":"plain"}`)
 		measure("2k_plain_cold", func() {
+			db := newViewDb(mocks, nil)
 			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 			if err != nil || retry || served == nil || served.Name != "p-1999" {
 				t.Fatalf("2k_plain_cold got served=%v retry=%v err=%v", served, retry, err)
@@ -2000,10 +2042,10 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 			mocks[i] = mk
 		}
 		h := newHTTP()
-		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		in := postCall("application/json", `{"id":999999,"ts":"live"}`)
 		measure("2k_reqbodynoise_1B_flip", func() {
+			db := newViewDb(mocks, nil)
 			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 			if err != nil || retry || served != nil {
 				t.Fatalf("2k_reqbodynoise_1B_flip got served=%v retry=%v err=%v", served, retry, err)
@@ -2019,10 +2061,10 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 			mocks[i] = postItem(fmt.Sprintf("k64-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"pad":"%s"}`, i, pad), time.Duration(i)*time.Millisecond)
 		}
 		h := newHTTP()
-		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		in := postCall("application/json", fmt.Sprintf(`{"id":1999,"pad":"%s"}`, pad))
 		measure("2k_64K_cold_last", func() {
+			db := newViewDb(mocks, nil)
 			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 			if err != nil || retry || served == nil || served.Name != "k64-1999" {
 				t.Fatalf("2k_64K_cold_last got served=%v retry=%v err=%v", served, retry, err)
@@ -2039,9 +2081,9 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 			mocks[i] = postItem(fmt.Sprintf("bulk-%d", i), "application/json", bodies[i], time.Duration(i)*time.Millisecond)
 		}
 		h := newHTTP()
-		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		measure("bulk100k_6call_strictIndexed", func() {
+			db := newViewDb(mocks, nil)
 			for i, b := range bodies {
 				in := postCall("application/json", b)
 				served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
@@ -2081,10 +2123,10 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 			mocks[i] = mk
 		}
 		h := newHTTP()
-		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		in := postCall("application/json", `{"id":8,"f8":"live"}`)
 		measure("9masks_overflow_rest", func() {
+			db := newViewDb(mocks, nil)
 			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 			if err != nil || retry || served == nil || served.Name != "m9-8" {
 				t.Fatalf("9masks_overflow_rest got (%v, %v, %v)", served, retry, err)
@@ -2100,11 +2142,11 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 			mocks[i] = postItem(fmt.Sprintf("nest-%d-%04d", poolN, i), "application/json", body, time.Duration(i)*time.Millisecond)
 		}
 		h := newHTTP()
-		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		liveBody := fmt.Sprintf(`{"operationName":"GetOrders","variables":{"tenant":"acme","shard":%d},"filter":{"status":"open","region":"us-east"}}`, poolN-1)
 		in := postCall("application/json", liveBody)
 		measure(fmt.Sprintf("nested_%d_lookalikes", poolN), func() {
+			db := newViewDb(mocks, nil)
 			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 			if err != nil || retry || served == nil || served.Name != fmt.Sprintf("nest-%d-%04d", poolN, poolN-1) {
 				t.Fatalf("nested_%d_lookalikes got (%v, %v, %v)", poolN, served, retry, err)

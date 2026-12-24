@@ -29,8 +29,7 @@ func learnPlainPrint(m *models.Mock, rp httpParts, n learnNoise) (uint64, bool) 
 	if len(m.Spec.ReqBodyNoise) > 0 {
 		return 0, false
 	}
-	switch rp.mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	if rp.mediaType == "application/x-www-form-urlencoded" || strings.HasPrefix(rp.mediaType, "multipart/") {
 		return 0, false
 	}
 	return learnPartsPrint(rp, n)

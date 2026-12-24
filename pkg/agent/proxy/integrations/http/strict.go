@@ -402,12 +402,18 @@ func strictFitsAndNear(ctx context.Context, input *req, live destination, pool [
 		if !candidate {
 			continue
 		}
+		if len(fits) > 0 {
+			if strictFitsMock(ctx, input, live, m, n) {
+				fits = append(fits, m)
+			}
+			continue
+		}
 		d := strictDiff(ctx, input, live, m, n)
 		if len(d) == 0 {
 			fits = append(fits, m)
 			continue
 		}
-		if len(fits) == 0 && candidate && routeMatches(d) {
+		if candidate && routeMatches(d) {
 			c := nearest{mock: m, diffs: d, route: true}
 			if c.closerThan(near) {
 				near = c

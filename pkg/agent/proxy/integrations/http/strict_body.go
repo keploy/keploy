@@ -1279,7 +1279,7 @@ func singleElemDiffCannotReorder(recArr, liveArr []byte) bool {
 	if diffCount == 0 {
 		return true
 	}
-	const maxElemBytes = 64 << 10
+	const maxElemBytes = 512 << 10
 	if len(recDiff) > maxElemBytes || len(liveDiff) > maxElemBytes {
 		return false
 	}
