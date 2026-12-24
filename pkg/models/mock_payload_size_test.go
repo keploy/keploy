@@ -379,3 +379,35 @@ func TestEstimateMockPayloadBytes_NoDoubleCountingMySQLPostgresV2MongoCompressed
 			"%s: MongoOpCompressed must not charge UncompressedSize (got %d)", tc.name, est)
 	}
 }
+
+func TestEstimateMockPayloadBytes_PostgresV3ScalarCellSizing(t *testing.T) {
+	// 1,000 rows x 4 scalar cells (int64, int32, float64, bool) = 4,000 cells.
+	// Each cell charges 16 B (PostgresV3Cell interface header) + 8 B (scalar) = 24 B,
+	// avoiding the 48 B/cell over-count from the generic fallback.
+	rows := make([]PostgresV3Cells, 1000)
+	for i := range rows {
+		rows[i] = PostgresV3Cells{
+			{Value: int64(i)},
+			{Value: int32(i)},
+			{Value: float64(i) * 1.5},
+			{Value: i%2 == 0},
+		}
+	}
+	m := &Mock{
+		Kind: PostgresV3,
+		Spec: MockSpec{
+			PostgresV3: &PostgresV3Spec{
+				Type: PostgresV3TypeQuery,
+				Query: &PostgresV3QuerySpec{
+					SQLNormalized: "SELECT a, b, c, d FROM nums",
+					Response:      &PostgresV3Response{Rows: rows},
+				},
+			},
+		},
+	}
+	est := EstimateMockPayloadBytes(m)
+	// 4,000 * 24 B = 96,000 B + 1,000 * 24 B row headers = 120,000 B + ~350 B overhead.
+	// Old 48 B/cell estimate would be ~216,350 B.
+	require.GreaterOrEqual(t, est, int64(115_000), "scalar PostgresV3 cells must still be counted")
+	require.Less(t, est, int64(130_000), "scalar PostgresV3 cells must charge ~24 B/cell, not 48 B/cell (got %d)", est)
+}

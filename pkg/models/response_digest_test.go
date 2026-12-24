@@ -230,4 +230,38 @@ func TestRecordedResponseBytes(t *testing.T) {
 			t.Fatalf("spilled Mongo RecordedResponseBytes = (%d, %v), want (4096, true)", n, ok)
 		}
 	})
+
+	t.Run("SetSpilledSize records O(1) size with hasDigest=false and unknown size for negative", func(t *testing.T) {
+		m := &Mock{Kind: HTTP}
+		m.SetSpilledSize(func() (*HTTPResp, []MongoResponse, error) {
+			return &HTTPResp{StatusCode: 200, Body: "hello world"}, nil, nil
+		}, 11)
+		if !m.HasSpilledResponse() {
+			t.Fatal("expected HasSpilledResponse=true")
+		}
+		if n, ok := RecordedResponseBytes(m); !ok || n != 11 {
+			t.Fatalf("RecordedResponseBytes = (%d, %v), want (11, true)", n, ok)
+		}
+		if _, _, ok := m.ResponseDigest(); ok {
+			t.Fatal("SetSpilledSize must leave ResponseDigest ok=false")
+		}
+		cp := m.ShallowCopy()
+		if err := cp.HydrateResponse(); err != nil {
+			t.Fatalf("HydrateResponse: %v", err)
+		}
+		if n, ok := RecordedResponseBytes(cp); !ok || n != 11 {
+			t.Fatalf("post-hydrate RecordedResponseBytes = (%d, %v), want (11, true)", n, ok)
+		}
+
+		mongoSpilled := &Mock{Kind: Mongo}
+		mongoSpilled.SetSpilledSize(func() (*HTTPResp, []MongoResponse, error) {
+			return nil, []MongoResponse{{}}, nil
+		}, -1)
+		if _, ok := RecordedResponseBytes(mongoSpilled); ok {
+			t.Fatal("SetSpilledSize with size < 0 must report RecordedResponseBytes known=false")
+		}
+		if _, _, ok := mongoSpilled.ResponseDigest(); ok {
+			t.Fatal("SetSpilledSize with size < 0 must report ResponseDigest ok=false")
+		}
+	})
 }

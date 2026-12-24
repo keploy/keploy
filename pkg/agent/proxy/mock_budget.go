@@ -44,12 +44,32 @@ const (
 	// mock residency fail-safe shrinks caches/windows to protect against OOM.
 	failSafeGoMemLimitPercent = 85
 
-	// hardResidentContainerCapPercent caps explicit GOMEMLIMIT relative to the
-	// container memory limit when computing the monotonic hard HTTP 507 ceiling,
-	// so an over-high GOMEMLIMIT never exceeds the container's real headroom
-	// while a properly configured GOMEMLIMIT (e.g. 460 MiB in a 512 MiB pod)
-	// is honored without a cliff.
+	// hardResidentContainerCapPercent is the fraction of the container memory
+	// limit used as the hard HTTP 507 resident-mock ceiling whenever a
+	// container limit is known. Decoupled from soft GOMEMLIMIT so k8s-proxy's
+	// min(70%, limit - 512 MiB) GOMEMLIMIT cliff at 576..768 MiB never lowers
+	// the ceiling and workloads that fit inside the container are not refused.
 	hardResidentContainerCapPercent = 90
+
+	// hardResidentGoMemPercent is the fraction of explicit GOMEMLIMIT used as
+	// the hard HTTP 507 resident-mock ceiling when no container limit is known.
+	hardResidentGoMemPercent = 95
+
+	// laxSpillContainerWithGoMemPercent is the fraction of the container limit
+	// at which lax-mode lazy response spilling starts when GOMEMLIMIT is set
+	// (50% = 256 MiB at 512 MiB, 1,200 MiB at 2,400 MiB), so sets that main
+	// safely holds in RAM under GOMEMLIMIT pay zero disk I/O cost.
+	laxSpillContainerWithGoMemPercent = 50
+
+	// laxSpillContainerNoGoMemPercent is the fraction of the container limit at
+	// which lax-mode lazy response spilling starts when GOMEMLIMIT is unset
+	// (35% = 179.2 MiB at 512 MiB), spilling before GOGC=100's 2x heap growth
+	// can OOM-kill the container.
+	laxSpillContainerNoGoMemPercent = 35
+
+	// laxSpillGoMemOnlyPercent is the fraction of explicit GOMEMLIMIT at which
+	// lax-mode lazy response spilling starts when no container limit is known.
+	laxSpillGoMemOnlyPercent = 55
 )
 
 // MockWindowDisabled reports whether KEPLOY_MOCK_WINDOW is explicitly set to
@@ -73,13 +93,14 @@ type MockMemoryBudget struct {
 	Source           string
 	IndexBudgetBytes int64
 	// Bounded is true when BudgetBytes was derived from a real memory limit
-	// (cgroup/container limit, explicit GOMEMLIMIT, or KEPLOY_MOCK_RESIDENT_BUDGET).
-	// False when no limit was detected and the synthetic default-1GiB fallback
-	// was used for cache sizing: hard HTTP 507 rejection must never fire on an
-	// unbounded host where main succeeds.
+	// (cgroup/container limit or explicit GOMEMLIMIT). False when no real limit
+	// was detected (including when only KEPLOY_MOCK_RESIDENT_BUDGET is set on an
+	// unbounded host): hard HTTP 507 rejection must never fire on an unbounded
+	// host where main succeeds.
 	Bounded bool
 	// FromEnv is true when KEPLOY_MOCK_RESIDENT_BUDGET explicitly configured
-	// BudgetBytes (bytes or percentage).
+	// BudgetBytes (bytes or percentage) for cache/window sizing and lax spill
+	// thresholds. It never sets or lowers HardLimitBytes.
 	FromEnv bool
 }
 
@@ -92,45 +113,37 @@ func scalePercent(v int64, pct int64) int64 {
 	return (v/100)*pct + ((v%100)*pct)/100
 }
 
-// deriveHardResidentLimit computes a smooth, monotonically non-decreasing hard
-// HTTP 507 resident ceiling from raw (goMemBytes, containerBytes), decoupled
-// from deriveEffectiveGoMemLimit's (containerLimit - 512 MiB) cache-sizing
-// cliff at 513..1706 MiB:
-//   - when both goMemBytes and containerBytes are set:
-//     85% of min(goMemBytes, 90% of containerBytes);
-//   - when only goMemBytes is set: 85% of goMemBytes;
-//   - when only containerBytes is set: 85% of (70% of containerBytes).
+// deriveHardResidentLimit computes a smooth, strictly monotonic hard HTTP 507
+// resident ceiling from raw (goMemBytes, containerBytes), decoupled from soft
+// GOMEMLIMIT whenever containerBytes is known:
+//   - when containerBytes > 0: 90% of containerBytes (immune to k8s-proxy's
+//     GOMEMLIMIT = min(70%, limit - 512 MiB) cliff at 576..768 MiB);
+//   - when containerBytes == 0 && goMemBytes > 0: 95% of goMemBytes;
+//   - otherwise: 0 (unbounded).
 //
-// Increasing containerBytes (e.g. 512 -> 513 -> 600 -> 768 -> 1024 -> 1536 ->
-// 2400 MiB) never lowers the returned ceiling.
+// Increasing containerBytes (e.g. 512 -> 513 -> 575 -> 576 -> 600 -> 768 ->
+// 1024 -> 1536 -> 2400 MiB) strictly increases the returned ceiling regardless
+// of how GOMEMLIMIT is set.
 func deriveHardResidentLimit(goMemBytes, containerBytes int64) int64 {
-	var base int64
-	switch {
-	case goMemBytes > 0 && containerBytes > 0:
-		base = goMemBytes
-		if capBytes := scalePercent(containerBytes, hardResidentContainerCapPercent); capBytes > 0 && capBytes < base {
-			base = capBytes
-		}
-	case goMemBytes > 0:
-		base = goMemBytes
-	case containerBytes > 0:
-		base = scalePercent(containerBytes, replayGoMemLimitPercent)
-	default:
-		return 0
+	if containerBytes > 0 {
+		return scalePercent(containerBytes, hardResidentContainerCapPercent)
 	}
-	return scalePercent(base, failSafeGoMemLimitPercent)
+	if goMemBytes > 0 {
+		return scalePercent(goMemBytes, hardResidentGoMemPercent)
+	}
+	return 0
 }
 
 // HardResidentBudgetBytes returns the enforced HTTP 507 resident-mock ceiling:
-//   - 0 (unbounded) on unlimited hosts (!Bounded);
-//   - BudgetBytes verbatim when KEPLOY_MOCK_RESIDENT_BUDGET was explicitly set;
-//   - otherwise the monotonic OOM-imminent ceiling derived from real limits.
+//   - 0 (unbounded) on unlimited hosts (!Bounded), even if
+//     KEPLOY_MOCK_RESIDENT_BUDGET is set (which sizes caches/windows and lax
+//     spill thresholds only, keeping its original meaning);
+//   - otherwise the monotonic OOM-imminent ceiling derived from real container
+//     or GOMEMLIMIT limits (90% of container limit when known, else 95% of
+//     explicit GOMEMLIMIT).
 func (b MockMemoryBudget) HardResidentBudgetBytes() int64 {
 	if !b.Bounded {
 		return 0
-	}
-	if b.FromEnv || strings.HasPrefix(b.Source, "env-bytes") || strings.HasPrefix(b.Source, "env-percent") {
-		return b.BudgetBytes
 	}
 	if b.HardLimitBytes > 0 {
 		return b.HardLimitBytes
@@ -139,9 +152,41 @@ func (b MockMemoryBudget) HardResidentBudgetBytes() int64 {
 		return deriveHardResidentLimit(b.GoMemLimitBytes, b.ContainerBytes)
 	}
 	if b.LimitBytes > 0 {
-		return scalePercent(b.LimitBytes, failSafeGoMemLimitPercent)
+		return scalePercent(b.LimitBytes, hardResidentGoMemPercent)
 	}
-	return b.BudgetBytes
+	return 0
+}
+
+// LaxSpillTriggerBytes returns the resident-response byte threshold at which
+// lax mode (StrictMockWindow=false) lazily opens DiskMocks and spills HTTP and
+// Mongo responses to disk:
+//   - when KEPLOY_MOCK_RESIDENT_BUDGET is explicitly set (FromEnv): BudgetBytes/2;
+//   - when unbounded (!Bounded): 0 (never lazily spills on unlimited hosts);
+//   - when a container memory limit is known: 50% of ContainerBytes if
+//     GOMEMLIMIT is set (avoiding disk I/O for sets main safely holds in RAM
+//     and staying immune to k8s-proxy's GOMEMLIMIT cliff), or 35% of
+//     ContainerBytes if GOMEMLIMIT is unset (spilling before GOGC=100 OOM);
+//   - when only explicit GOMEMLIMIT is set: 55% of GoMemLimitBytes.
+func (b MockMemoryBudget) LaxSpillTriggerBytes() int64 {
+	if b.FromEnv {
+		return b.BudgetBytes / 2
+	}
+	if !b.Bounded {
+		return 0
+	}
+	if b.ContainerBytes > 0 {
+		if b.GoMemLimitBytes > 0 {
+			return scalePercent(b.ContainerBytes, laxSpillContainerWithGoMemPercent)
+		}
+		return scalePercent(b.ContainerBytes, laxSpillContainerNoGoMemPercent)
+	}
+	if b.GoMemLimitBytes > 0 {
+		return scalePercent(b.GoMemLimitBytes, laxSpillGoMemOnlyPercent)
+	}
+	if b.LimitBytes > 0 {
+		return scalePercent(b.LimitBytes, laxSpillGoMemOnlyPercent)
+	}
+	return 0
 }
 
 // WindowBudgetBytes returns the decoded-mock residency budget remaining after
@@ -276,7 +321,6 @@ func resolveMockMemoryBudgetWith(
 				if computed > 0 {
 					budgetBytes = computed
 					source = fmt.Sprintf("env-percent(%s of %s)", raw, limitSource)
-					bounded = true
 					fromEnv = true
 				}
 			} else if logger != nil {
@@ -289,7 +333,6 @@ func resolveMockMemoryBudgetWith(
 		} else if parsed, err := parseBudgetBytes(raw); err == nil && parsed > 0 {
 			budgetBytes = parsed
 			source = fmt.Sprintf("env-bytes(%s)", raw)
-			bounded = true
 			fromEnv = true
 		} else if logger != nil {
 			logger.Warn("ignoring invalid KEPLOY_MOCK_RESIDENT_BUDGET value",
@@ -306,11 +349,7 @@ func resolveMockMemoryBudgetWith(
 
 	var hardLimitBytes int64
 	if bounded {
-		if fromEnv {
-			hardLimitBytes = budgetBytes
-		} else {
-			hardLimitBytes = deriveHardResidentLimit(goMemBytes, rawContainerBytes)
-		}
+		hardLimitBytes = deriveHardResidentLimit(goMemBytes, rawContainerBytes)
 	}
 
 	return MockMemoryBudget{

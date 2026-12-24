@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,7 +97,8 @@ func TestStoreMocksStream_UnwritableTmpOverBudgetFailsFast(t *testing.T) {
 	notADir := filepath.Join(t.TempDir(), "not-a-dir")
 	require.NoError(t, os.WriteFile(notADir, []byte("file"), 0o644))
 	t.Setenv("TMPDIR", notADir)
-	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "32MiB")
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(32<<20))
+	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
 
 	t.Run("HTTP corpus fails fast", func(t *testing.T) {
 		a := strictAgent(true)
@@ -313,6 +315,7 @@ func TestStoreMocks_LaxModeUnwritableTmp115PctBudgetFailsFast(t *testing.T) {
 	writableDir := filepath.Join(baseTmp, "writable")
 	require.NoError(t, os.MkdirAll(writableDir, 0o755))
 	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(1<<20))
 	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "1MiB")
 
 	base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
@@ -431,6 +434,7 @@ func TestStoreMocks_LaxModeUnfilteredNonSpillableAfterLazySpillFailFailsFast(t *
 	require.NoError(t, os.WriteFile(notADir, []byte("file"), 0o644))
 	t.Setenv("TMPDIR", notADir)
 	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(1<<20))
 	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "1MiB")
 
 	base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
@@ -509,7 +513,8 @@ func TestStoreMocks_LargeMongoRequestsUnwritableTmpFailsFast(t *testing.T) {
 	notADir := filepath.Join(t.TempDir(), "not-a-dir")
 	require.NoError(t, os.WriteFile(notADir, []byte("file"), 0o644))
 	t.Setenv("TMPDIR", notADir)
-	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "8MiB")
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(8<<20))
+	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
 
 	base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	bigInsert := `{"insert":"items","documents":[{"blob":"` + strings.Repeat("M", 256*1024) + `"}]}`
@@ -785,6 +790,7 @@ func TestStoreMocks_HealthyTmpNonSpillableAndLargeRequestsOverBudgetFailsFast(t 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
+			t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(2<<20))
 			t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "2MiB")
 
 			t.Run("StoreMocksBatch", func(t *testing.T) {
@@ -953,25 +959,25 @@ func TestStoreMocks_UnlimitedHostNever507s(t *testing.T) {
 	require.Greater(t, resident, int64(160<<20))
 
 	// Bounded host without an explicit KEPLOY_MOCK_RESIDENT_BUDGET override
-	// decouples the hard HTTP 507 ceiling (85% of effective GOMEMLIMIT) from
-	// the 30% cache-sizing budget used to trigger lazy spilling, so a workload
-	// at 40-60% of GOMEMLIMIT passes just like main while OOM-imminent corpora
-	// (>85% of GOMEMLIMIT) still fail fast with HTTP 507.
+	// decouples the hard HTTP 507 ceiling (95% of effective GOMEMLIMIT when no
+	// container limit is set) from the 30% cache-sizing budget used to trigger
+	// lazy spilling, so workloads below 95% pass just like main while
+	// OOM-imminent corpora (>95%) still fail fast with HTTP 507.
 	bounded := proxyPkg.MockMemoryBudget{
 		BudgetBytes: 3 << 20,
 		LimitBytes:  10 << 20,
-		Source:      "cgroup-v2(30%)",
+		Source:      "gomemlimit(30%)",
 		Bounded:     true,
 	}
-	wantOOMCeiling := (int64(10<<20) * 85) / 100
+	wantOOMCeiling := (int64(10<<20) * 95) / 100
 	require.Equal(t, wantOOMCeiling, hardResidentBudgetBytes(bounded))
-	// 5 MiB of non-spillable MySQL mocks (> 3 MiB 30% cache budget, < 8.5 MiB 85% ceiling)
+	// 5 MiB of non-spillable MySQL mocks (> 3 MiB 30% cache budget, < 9.5 MiB 95% ceiling)
 	// MUST pass (no regression vs main).
 	var resMid int64
 	for i := 0; i < 80; i++ {
 		require.NoError(t, checkResidentMockBudget(&resMid, hardResidentBudgetBytes(bounded), big, nil))
 	}
-	// Exceeding the 85% OOM ceiling MUST fail fast with ErrStoreMocksSpillBudgetExceeded.
+	// Exceeding the 95% OOM ceiling MUST fail fast with ErrStoreMocksSpillBudgetExceeded.
 	var resBounded int64
 	var bErr error
 	for i := 0; i < 200; i++ {
@@ -981,17 +987,29 @@ func TestStoreMocks_UnlimitedHostNever507s(t *testing.T) {
 		}
 	}
 	require.ErrorIs(t, bErr, ErrStoreMocksSpillBudgetExceeded)
-	require.Contains(t, bErr.Error(), proxyPkg.EnvMockResidentBudget)
+	require.Contains(t, bErr.Error(), "container")
 
-	// Explicit KEPLOY_MOCK_RESIDENT_BUDGET (env-bytes / env-percent) honors
-	// BudgetBytes verbatim as the hard ceiling.
-	explicit := proxyPkg.MockMemoryBudget{
+	// Explicit KEPLOY_MOCK_RESIDENT_BUDGET keeps its old cache-only meaning:
+	// it never imposes a hard 507 ceiling on an unbounded host and never lowers
+	// the container ceiling on a bounded host.
+	explicitUnbounded := proxyPkg.MockMemoryBudget{
 		BudgetBytes: 2 << 20,
 		LimitBytes:  10 << 20,
-		Source:      "env-bytes",
-		Bounded:     true,
+		Source:      "env-bytes(2MiB)",
+		Bounded:     false,
+		FromEnv:     true,
 	}
-	require.Equal(t, int64(2<<20), hardResidentBudgetBytes(explicit))
+	require.Equal(t, int64(0), hardResidentBudgetBytes(explicitUnbounded))
+	explicitBounded := proxyPkg.MockMemoryBudget{
+		BudgetBytes:    2 << 20,
+		LimitBytes:     10 << 20,
+		ContainerBytes: 10 << 20,
+		HardLimitBytes: 9 << 20,
+		Source:         "env-bytes(2MiB)",
+		Bounded:        true,
+		FromEnv:        true,
+	}
+	require.Equal(t, int64(9<<20), hardResidentBudgetBytes(explicitBounded))
 }
 
 func TestLoadPerTestMocks_EmptyDiskMocksSkipsDedupAndPreservesDuplicates(t *testing.T) {
@@ -1051,8 +1069,11 @@ func TestLoadPerTestMocks_EmptyDiskMocksSkipsDedupAndPreservesDuplicates(t *test
 func TestStoreMocks_LaxMidStreamENOSPC_NoResponseLossAndNoSpurious507(t *testing.T) {
 	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
 	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
-	// Pin GOMEMLIMIT = 16 MiB -> BudgetBytes = 4.8 MiB (lazy trigger = 2.4 MiB),
-	// hardResidentBudgetBytes = 13.6 MiB, DiskMocks mem cap = 4 MiB.
+	// Pin container limit = 16 MiB (90% hard ceiling = 14.4 MiB) and
+	// GOMEMLIMIT = 16 MiB -> BudgetBytes = 3.36 MiB (lazy trigger = 1.68 MiB),
+	// DiskMocks mem cap = 4 MiB. Setting KEPLOY_MEMORY_LIMIT_BYTES keeps this
+	// deterministic even inside a host cgroup with a larger MemoryMax.
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(16<<20))
 	prevLimit := debug.SetMemoryLimit(16 << 20)
 	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
 
@@ -1126,44 +1147,45 @@ func TestStoreMocks_LaxMidStreamENOSPC_NoResponseLossAndNoSpurious507(t *testing
 		require.Equal(t, total, spilledCnt+residentCnt)
 	}
 
-	// 120 * 64 KiB = 7.5 MiB total: first ~4 MiB spills into d.mem, next ~512 KiB
-	// writes durably to d.f, then ENOSPC hits; remaining ~3 MiB fits comfortably
-	// under hardResidentBudgetBytes (13.6 MiB) -> MUST succeed with zero loss.
+	// 160 * 64 KiB = 10 MiB total (> 8 MiB 50% lax trigger): first ~4 MiB spills
+	// into d.mem, next ~1 MiB batch flushes durably to d.f, then ENOSPC hits on
+	// the second 1 MiB batch; remaining ~5 MiB fits comfortably under
+	// hardResidentBudgetBytes (14.4 MiB = 90% of 16 MiB) -> MUST succeed with zero loss.
 	t.Run("StoreMocksStream fits under hard ceiling after ENOSPC", func(t *testing.T) {
 		t.Setenv("TMPDIR", t.TempDir())
-		written := installENOSPCHook(t, 512<<10)
+		written := installENOSPCHook(t, 1536<<10)
 		a := strictAgent(false)
-		mocks := buildMocks(120)
+		mocks := buildMocks(160)
 		raw := encodeStreamBody(t, mocks, nil)
 		dec := gob.NewDecoder(bytes.NewReader(raw))
 		var hdr models.MockStreamHeader
 		require.NoError(t, dec.Decode(&hdr))
 		require.NoError(t, a.StoreMocksStream(context.Background(), hdr, dec))
 		require.Greater(t, written.Load(), int64(0), "test must have exercised real disk writes before ENOSPC")
-		verifyAllMocksIntact(t, a, 120)
+		verifyAllMocksIntact(t, a, 160)
 	})
 
 	t.Run("StoreMocksBatch+Commit fits under hard ceiling after ENOSPC", func(t *testing.T) {
 		t.Setenv("TMPDIR", t.TempDir())
-		written := installENOSPCHook(t, 512<<10)
+		written := installENOSPCHook(t, 1536<<10)
 		a := strictAgent(false)
-		mocks := buildMocks(120)
+		mocks := buildMocks(160)
 		id, err := a.BeginStoreMocks(context.Background(), models.StoreMocksBeginReq{FilteredCount: len(mocks)})
 		require.NoError(t, err)
 		_, err = a.StoreMocksBatch(context.Background(), id, 0, models.MockBatchHeader{Seq: 0, Count: len(mocks)}, encodeBatchMocks(t, mocks))
 		require.NoError(t, err)
 		require.NoError(t, a.CommitStoreMocks(context.Background(), id))
 		require.Greater(t, written.Load(), int64(0))
-		verifyAllMocksIntact(t, a, 120)
+		verifyAllMocksIntact(t, a, 160)
 	})
 
-	// 320 * 64 KiB = 20 MiB total: after ~4.5 MiB spills before ENOSPC,
-	// remaining ~15.5 MiB exceeds hardResidentBudgetBytes (13.6 MiB) -> 507.
+	// 352 * 64 KiB = 22 MiB total: after ~5 MiB spills before ENOSPC,
+	// remaining ~17 MiB exceeds hardResidentBudgetBytes (14.4 MiB) -> 507.
 	t.Run("StoreMocksStream over hard ceiling after ENOSPC returns 507", func(t *testing.T) {
 		t.Setenv("TMPDIR", t.TempDir())
-		installENOSPCHook(t, 512<<10)
+		installENOSPCHook(t, 1536<<10)
 		a := strictAgent(false)
-		mocks := buildMocks(320)
+		mocks := buildMocks(352)
 		raw := encodeStreamBody(t, mocks, nil)
 		dec := gob.NewDecoder(bytes.NewReader(raw))
 		var hdr models.MockStreamHeader
@@ -1243,9 +1265,10 @@ func TestStoreMocks_Rejected507DoesNotMutateRecordedContainerKeyTally(t *testing
 	containerkey.Default.SetRecorded(&seed)
 	require.True(t, containerkey.Default.RecordedAmbiguous(mA1), "precondition: seeded tally marks key ambiguous")
 
-	// Reject a StoreMocks call that exceeds KEPLOY_MOCK_RESIDENT_BUDGET; it must
+	// Reject a StoreMocks call that exceeds the container ceiling; it must
 	// NOT clobber containerkey.Default with the rejected request's tally.
-	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "128KiB")
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(128<<10))
+	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
 	a := strictAgent(false)
 	big := make([]*models.Mock, 8)
 	for i := range big {

@@ -1858,6 +1858,9 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			return failStream(err)
 		}
 	}
+	if err := a.flushPendingSpills(&ingest); err != nil {
+		return failStream(err)
+	}
 	disk = ingest.disk
 	unfilteredDisk = ingest.unfilteredDisk
 	if unfilteredDisk != nil {

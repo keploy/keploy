@@ -74,8 +74,9 @@ func TestResolveMockMemoryBudgetPrecedenceAndDoubling(t *testing.T) {
 			t.Fatalf("env-bytes got %+v", bBytes)
 		}
 		bPlain := resolveMockMemoryBudgetWith("104857600", noCgroup, noGoMem, nil)
-		if bPlain.BudgetBytes != 104857600 || !bPlain.Bounded {
-			t.Fatalf("env plain bytes got %d bounded=%v, want 104857600 true", bPlain.BudgetBytes, bPlain.Bounded)
+		if bPlain.BudgetBytes != 104857600 || !bPlain.FromEnv || bPlain.Bounded || bPlain.HardResidentBudgetBytes() != 0 {
+			t.Fatalf("env plain bytes got budget=%d fromEnv=%v bounded=%v hard=%d, want 104857600 true false 0",
+				bPlain.BudgetBytes, bPlain.FromEnv, bPlain.Bounded, bPlain.HardResidentBudgetBytes())
 		}
 		bPct := resolveMockMemoryBudgetWith("40%", noCgroup, func() int64 { return 1000 << 20 }, nil)
 		if bPct.BudgetBytes != 400<<20 || !strings.HasPrefix(bPct.Source, "env-percent(40%") {
@@ -199,10 +200,26 @@ func TestResolveMockMemoryBudgetEnvMemoryLimitAndFormatMiB(t *testing.T) {
 }
 
 func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
-	sizesMiB := []int64{512, 513, 600, 768, 1024, 1536, 2400}
+	sizesMiB := []int64{512, 513, 575, 576, 600, 768, 1024, 1536, 2400}
 	noGoMem := func() int64 { return math.MaxInt64 }
 
-	t.Run("cgroup only without GOMEMLIMIT is strictly monotonic with no 513MiB cliff", func(t *testing.T) {
+	// k8sProxyGoMemLimit mirrors k8s-proxy's replay GOMEMLIMIT derivation:
+	// unset below 576 MiB (where limit - 512 MiB < 64 MiB), limit - 512 MiB for
+	// 576..1706 MiB, and 70% of limit for >= 1707 MiB.
+	k8sProxyGoMemLimit := func(mib int64) int64 {
+		lim := mib << 20
+		if mib <= 575 {
+			return math.MaxInt64
+		}
+		minus512 := lim - (512 << 20)
+		pct70 := scalePercent(lim, 70)
+		if minus512 < pct70 {
+			return minus512
+		}
+		return pct70
+	}
+
+	t.Run("cgroup only without GOMEMLIMIT is strictly monotonic at 90% container", func(t *testing.T) {
 		var prev int64
 		for _, mib := range sizesMiB {
 			lim := mib << 20
@@ -213,7 +230,7 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 				nil,
 			)
 			hard := b.HardResidentBudgetBytes()
-			want := scalePercent(scalePercent(lim, 70), 85)
+			want := scalePercent(lim, 90)
 			if hard != want {
 				t.Fatalf("%dMiB (no GOMEMLIMIT): HardResidentBudgetBytes=%d (%s), want %d (%s)",
 					mib, hard, FormatMiB(hard), want, FormatMiB(want))
@@ -225,9 +242,8 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 		}
 	})
 
-	t.Run("cgroup with explicit GOMEMLIMIT=460MiB is monotonic and never drops at 513-768MiB", func(t *testing.T) {
+	t.Run("cgroup with constant GOMEMLIMIT=460MiB is decoupled and strictly monotonic at 90% container", func(t *testing.T) {
 		goMem := int64(460) << 20
-		want := scalePercent(goMem, 85) // 391.0 MiB at every container size >= 512 MiB
 		var prev int64
 		for _, mib := range sizesMiB {
 			lim := mib << 20
@@ -238,54 +254,111 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 				nil,
 			)
 			hard := b.HardResidentBudgetBytes()
+			want := scalePercent(lim, 90)
 			if hard != want {
 				t.Fatalf("%dMiB (GOMEMLIMIT=460MiB): HardResidentBudgetBytes=%d (%s), want %d (%s)",
 					mib, hard, FormatMiB(hard), want, FormatMiB(want))
 			}
-			if prev > 0 && hard < prev {
-				t.Fatalf("hard resident ceiling dropped from %d to %d at %dMiB", prev, hard, mib)
+			if prev > 0 && hard <= prev {
+				t.Fatalf("hard resident ceiling dropped/stalled from %d to %d at %dMiB", prev, hard, mib)
 			}
 			prev = hard
 		}
 	})
 
-	t.Run("cgroup with over-high GOMEMLIMIT=1000MiB caps smoothly at 90% container and stays monotonic", func(t *testing.T) {
-		goMem := int64(1000) << 20
+	t.Run("cgroup with k8s-proxy derived GOMEMLIMIT has zero drop at 576MiB or 768MiB", func(t *testing.T) {
 		var prev int64
 		for _, mib := range sizesMiB {
 			lim := mib << 20
+			gm := k8sProxyGoMemLimit(mib)
 			b := resolveMockMemoryBudgetWith(
 				"",
 				func() (int64, string, bool) { return lim, "cgroup-v2", true },
-				func() int64 { return goMem },
+				func() int64 { return gm },
 				nil,
 			)
 			hard := b.HardResidentBudgetBytes()
-			base := goMem
-			if cap90 := scalePercent(lim, 90); cap90 < base {
-				base = cap90
-			}
-			want := scalePercent(base, 85)
+			want := scalePercent(lim, 90)
 			if hard != want {
-				t.Fatalf("%dMiB (GOMEMLIMIT=1000MiB): HardResidentBudgetBytes=%d (%s), want %d (%s)",
-					mib, hard, FormatMiB(hard), want, FormatMiB(want))
+				t.Fatalf("%dMiB (k8s-proxy GOMEMLIMIT=%d): HardResidentBudgetBytes=%d (%s), want %d (%s)",
+					mib, gm, hard, FormatMiB(hard), want, FormatMiB(want))
 			}
-			if prev > 0 && hard < prev {
-				t.Fatalf("hard resident ceiling dropped from %d to %d at %dMiB", prev, hard, mib)
+			if prev > 0 && hard <= prev {
+				t.Fatalf("hard resident ceiling dropped/stalled from %d to %d at %dMiB (GOMEMLIMIT=%d)", prev, hard, mib, gm)
 			}
 			prev = hard
 		}
 	})
 
-	t.Run("unbounded host returns 0 and explicit env override returns BudgetBytes verbatim", func(t *testing.T) {
+	t.Run("explicit GOMEMLIMIT without container limit uses 95% of GOMEMLIMIT", func(t *testing.T) {
+		noCgroup := func() (int64, string, bool) { return 0, "", false }
+		goMem := int64(400) << 20
+		b := resolveMockMemoryBudgetWith("", noCgroup, func() int64 { return goMem }, nil)
+		want := scalePercent(goMem, 95)
+		if got := b.HardResidentBudgetBytes(); got != want {
+			t.Fatalf("GOMEMLIMIT-only HardResidentBudgetBytes=%d (%s), want %d (%s)",
+				got, FormatMiB(got), want, FormatMiB(want))
+		}
+	})
+
+	t.Run("unbounded host returns 0 and KEPLOY_MOCK_RESIDENT_BUDGET keeps old cache-only meaning", func(t *testing.T) {
 		noCgroup := func() (int64, string, bool) { return 0, "", false }
 		unbounded := resolveMockMemoryBudgetWith("", noCgroup, noGoMem, nil)
 		if unbounded.Bounded || unbounded.HardResidentBudgetBytes() != 0 {
 			t.Fatalf("unbounded host got bounded=%v hard=%d, want false 0", unbounded.Bounded, unbounded.HardResidentBudgetBytes())
 		}
-		envBytes := resolveMockMemoryBudgetWith("128MiB", func() (int64, string, bool) { return 513 << 20, "cgroup-v2", true }, noGoMem, nil)
-		if !envBytes.FromEnv || envBytes.HardResidentBudgetBytes() != 128<<20 {
-			t.Fatalf("env-bytes got fromEnv=%v hard=%d, want true %d", envBytes.FromEnv, envBytes.HardResidentBudgetBytes(), int64(128<<20))
+		// Setting KEPLOY_MOCK_RESIDENT_BUDGET on an unbounded host sizes caches
+		// only; it must NOT turn Bounded=true or impose a 507 refusal ceiling.
+		envUnbounded := resolveMockMemoryBudgetWith("128MiB", noCgroup, noGoMem, nil)
+		if !envUnbounded.FromEnv || envUnbounded.Bounded || envUnbounded.BudgetBytes != 128<<20 || envUnbounded.HardResidentBudgetBytes() != 0 {
+			t.Fatalf("env-bytes unbounded got fromEnv=%v bounded=%v budget=%d hard=%d, want true false %d 0",
+				envUnbounded.FromEnv, envUnbounded.Bounded, envUnbounded.BudgetBytes, envUnbounded.HardResidentBudgetBytes(), int64(128<<20))
+		}
+		// Setting KEPLOY_MOCK_RESIDENT_BUDGET inside a bounded container sizes
+		// BudgetBytes (caches/spill threshold) without lowering the container
+		// hard 507 ceiling (90% of container limit).
+		lim512 := int64(512) << 20
+		envBounded := resolveMockMemoryBudgetWith("128MiB", func() (int64, string, bool) { return lim512, "cgroup-v2", true }, noGoMem, nil)
+		wantHard := scalePercent(lim512, 90)
+		if !envBounded.FromEnv || !envBounded.Bounded || envBounded.BudgetBytes != 128<<20 || envBounded.HardResidentBudgetBytes() != wantHard {
+			t.Fatalf("env-bytes bounded got fromEnv=%v bounded=%v budget=%d hard=%d, want true true %d %d",
+				envBounded.FromEnv, envBounded.Bounded, envBounded.BudgetBytes, envBounded.HardResidentBudgetBytes(), int64(128<<20), wantHard)
+		}
+		if got := envBounded.LaxSpillTriggerBytes(); got != 64<<20 {
+			t.Fatalf("env-bytes LaxSpillTriggerBytes=%d, want 64MiB", got)
+		}
+	})
+
+	t.Run("LaxSpillTriggerBytes is strictly monotonic across k8s-proxy container sizes", func(t *testing.T) {
+		var prev int64
+		for _, mib := range sizesMiB {
+			lim := mib << 20
+			gm := k8sProxyGoMemLimit(mib)
+			b := resolveMockMemoryBudgetWith(
+				"",
+				func() (int64, string, bool) { return lim, "cgroup-v2", true },
+				func() int64 { return gm },
+				nil,
+			)
+			trig := b.LaxSpillTriggerBytes()
+			wantPct := int64(35)
+			if gm != math.MaxInt64 {
+				wantPct = 50
+			}
+			want := scalePercent(lim, wantPct)
+			if trig != want {
+				t.Fatalf("%dMiB (k8s-proxy GOMEMLIMIT=%d): LaxSpillTriggerBytes=%d (%s), want %d (%s)",
+					mib, gm, trig, FormatMiB(trig), want, FormatMiB(want))
+			}
+			if prev > 0 && trig <= prev {
+				t.Fatalf("LaxSpillTriggerBytes dropped/stalled from %d to %d at %dMiB", prev, trig, mib)
+			}
+			prev = trig
+		}
+		// Unbounded host without env override never triggers lax spilling.
+		unbounded := resolveMockMemoryBudgetWith("", func() (int64, string, bool) { return 0, "", false }, noGoMem, nil)
+		if got := unbounded.LaxSpillTriggerBytes(); got != 0 {
+			t.Fatalf("unbounded LaxSpillTriggerBytes=%d, want 0", got)
 		}
 	})
 }

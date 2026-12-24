@@ -44,6 +44,8 @@ func estimateAnyValueBytes(v any, depth int) int64 {
 		return 32
 	}
 	switch x := v.(type) {
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return 8
 	case string:
 		return int64(16 + len(x))
 	case PostgresV3SafeString:

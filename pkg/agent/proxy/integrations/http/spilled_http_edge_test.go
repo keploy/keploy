@@ -47,6 +47,42 @@ func TestAmbiguousRedactedURLFits_SpilledMocksWithDifferentBodiesStillAmbiguous(
 	mA2 := makeSpilled("m-a2", "http://svc/users/carol", bodyA)
 	require.False(t, ambiguousRedactedURLFits(nil, []*models.Mock{mA, mA2}, nil, 1),
 		"spilled HTTP mocks with identical answers should not be treated as ambiguous")
+
+	// SetSpilledSize (no eager SHA-256): different lengths fast-reject without
+	// invoking the hydrator; equal lengths lazily hydrate and compare accurately.
+	hydrates := 0
+	makeSizeOnly := func(name, url, body string) *models.Mock {
+		resp := &models.HTTPResp{
+			StatusCode: 200,
+			Body:       body,
+			Header:     map[string]string{"Content-Type": "text/plain"},
+		}
+		m := &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "GET", URL: url},
+			},
+		}
+		m.SetSpilledSize(func() (*models.HTTPResp, []models.MongoResponse, error) {
+			hydrates++
+			cp := *resp
+			return &cp, nil, nil
+		}, int64(len(body)))
+		return m
+	}
+
+	sShort := makeSizeOnly("s-short", "http://svc/users/1", strings.Repeat("S", 16*1024))
+	sLong := makeSizeOnly("s-long", "http://svc/users/2", strings.Repeat("L", 20*1024))
+	require.True(t, ambiguousRedactedURLFits(nil, []*models.Mock{sShort, sLong}, nil, 1))
+	require.Equal(t, 0, hydrates, "different recorded byte lengths must fast-reject without hydrating")
+
+	sSameLenDiff := makeSizeOnly("s-diff", "http://svc/users/3", strings.Repeat("D", 16*1024))
+	require.True(t, ambiguousRedactedURLFits(nil, []*models.Mock{sShort, sSameLenDiff}, nil, 1))
+	require.Equal(t, 2, hydrates, "equal-length digestless spilled mocks must lazily hydrate to detect difference")
+
+	sSameLenEq := makeSizeOnly("s-eq", "http://svc/users/4", strings.Repeat("S", 16*1024))
+	require.False(t, ambiguousRedactedURLFits(nil, []*models.Mock{sShort, sSameLenEq}, nil, 1))
 }
 
 func TestExpectContinueRefused_HydratedSpilledMockClosesConnection(t *testing.T) {

@@ -369,7 +369,7 @@ func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)
 		return
 	}
 	if fn == nil {
-		if m.spilled == nil || !m.spilled.hasMeta {
+		if m.spilled == nil || (!m.spilled.hasSize && !m.spilled.hasDigest) {
 			m.spilled = nil
 			return
 		}
@@ -379,10 +379,33 @@ func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)
 		return
 	}
 	next := &spilledResp{hydrate: fn}
-	if m.spilled != nil && m.spilled.hasMeta {
+	if m.spilled != nil && (m.spilled.hasSize || m.spilled.hasDigest) {
 		next.bytes = m.spilled.bytes
 		next.digest = m.spilled.digest
-		next.hasMeta = true
+		next.hasSize = m.spilled.hasSize
+		next.hasDigest = m.spilled.hasDigest
+	}
+	m.spilled = next
+}
+
+// SetSpilledSize installs the lazy response hydrator together with the O(1)
+// recorded response body byte length (when size >= 0) without computing an
+// eager SHA-256 digest (hasDigest remains false). Passing size < 0 records the
+// hydrator with unknown byte length (e.g. structured Mongo responses).
+func (m *Mock) SetSpilledSize(fn func() (*HTTPResp, []MongoResponse, error), size int64) {
+	if m == nil {
+		return
+	}
+	if fn == nil && size < 0 {
+		m.spilled = nil
+		return
+	}
+	next := &spilledResp{
+		hydrate: fn,
+	}
+	if size >= 0 {
+		next.bytes = size
+		next.hasSize = true
 	}
 	m.spilled = next
 }
@@ -434,11 +457,12 @@ func (m *Mock) HydrateResponse() error {
 	if mongoResp != nil {
 		m.Spec.MongoResponses = mongoResp
 	}
-	if s := m.spilled; s != nil && s.hasMeta {
+	if s := m.spilled; s != nil && (s.hasSize || s.hasDigest) {
 		m.spilled = &spilledResp{
-			bytes:   s.bytes,
-			digest:  s.digest,
-			hasMeta: true,
+			bytes:     s.bytes,
+			digest:    s.digest,
+			hasSize:   s.hasSize,
+			hasDigest: s.hasDigest,
 		}
 	} else {
 		m.spilled = nil

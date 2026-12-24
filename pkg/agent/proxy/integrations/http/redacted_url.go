@@ -543,16 +543,22 @@ func ambiguousRedactedURLFits(input *req, fits []*models.Mock, urlNoise []*regex
 
 // sameMockHTTPRespAnswer compares two candidate mocks' HTTP responses,
 // handling mocks whose HTTPResp was spilled in place (Spec.HTTPResp == nil).
-// Uses precomputed response digests to reject clearly different responses
-// without disk hydration, and hydrates lazily only when digests match.
+// Fast-rejects on O(1) recorded response byte-length mismatch, compares
+// precomputed digests when both mocks carry one, and falls back to lazy
+// hydration otherwise.
 func sameMockHTTPRespAnswer(a, b *models.Mock) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	if a.HasSpilledResponse() || b.HasSpilledResponse() {
-		aSize, aDigest := models.ResponsePayloadDigest(a)
-		bSize, bDigest := models.ResponsePayloadDigest(b)
-		if aSize != bSize || aDigest != bDigest {
+		aBytes, aBytesOK := models.RecordedResponseBytes(a)
+		bBytes, bBytesOK := models.RecordedResponseBytes(b)
+		if aBytesOK && bBytesOK && aBytes != bBytes {
+			return false
+		}
+		aSize, aDigest, aOK := a.ResponseDigest()
+		bSize, bDigest, bOK := b.ResponseDigest()
+		if aOK && bOK && (aSize != bSize || aDigest != bDigest) {
 			return false
 		}
 		ha, errA := withResponse(a)

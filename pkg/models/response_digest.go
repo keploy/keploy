@@ -12,10 +12,11 @@ import (
 // pointer safely without races, while keeping Mock within its 640-byte size
 // class (replacing the 8-byte hydrator func field with an 8-byte pointer).
 type spilledResp struct {
-	hydrate func() (*HTTPResp, []MongoResponse, error)
-	bytes   int64
-	digest  [32]byte
-	hasMeta bool
+	hydrate   func() (*HTTPResp, []MongoResponse, error)
+	bytes     int64
+	digest    [32]byte
+	hasSize   bool
+	hasDigest bool
 }
 
 // SetSpilled installs the lazy response hydrator together with the
@@ -26,10 +27,11 @@ func (m *Mock) SetSpilled(fn func() (*HTTPResp, []MongoResponse, error), size in
 		return
 	}
 	m.spilled = &spilledResp{
-		hydrate: fn,
-		bytes:   size,
-		digest:  digest,
-		hasMeta: true,
+		hydrate:   fn,
+		bytes:     size,
+		digest:    digest,
+		hasSize:   true,
+		hasDigest: true,
 	}
 }
 
@@ -41,9 +43,10 @@ func (m *Mock) SetResponseDigest(size int64, digest [32]byte) {
 		return
 	}
 	next := &spilledResp{
-		bytes:   size,
-		digest:  digest,
-		hasMeta: true,
+		bytes:     size,
+		digest:    digest,
+		hasSize:   true,
+		hasDigest: true,
 	}
 	if m.spilled != nil {
 		next.hydrate = m.spilled.hydrate
@@ -55,7 +58,7 @@ func (m *Mock) SetResponseDigest(size int64, digest [32]byte) {
 // and SHA-256 digest attached before disk spill, if present, without hydrating
 // or hashing on the serve path. Pre-computed metadata survives HydrateResponse.
 func (m *Mock) ResponseDigest() (int64, [32]byte, bool) {
-	if m == nil || m.spilled == nil || !m.spilled.hasMeta {
+	if m == nil || m.spilled == nil || !m.spilled.hasDigest {
 		return 0, [32]byte{}, false
 	}
 	return m.spilled.bytes, m.spilled.digest, true
@@ -70,8 +73,11 @@ func RecordedResponseBytes(m *Mock) (int64, bool) {
 	if m == nil {
 		return 0, false
 	}
-	if m.spilled != nil && m.spilled.hasMeta {
+	if m.spilled != nil && m.spilled.hasSize {
 		return m.spilled.bytes, true
+	}
+	if m.spilled != nil && m.spilled.hydrate != nil {
+		return 0, false
 	}
 	switch {
 	case m.Spec.HTTPResp != nil:
@@ -172,7 +178,7 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 	if m == nil {
 		return 0, sha256.Sum256(nil)
 	}
-	if m.spilled != nil && m.spilled.hasMeta {
+	if m.spilled != nil && m.spilled.hasDigest {
 		return m.spilled.bytes, m.spilled.digest
 	}
 

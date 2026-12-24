@@ -1,8 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/gob"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"slices"
@@ -12,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -117,11 +121,16 @@ type DiskMocks struct {
 	// (residentBudgetBytes); the first records up to it stay there, in mem by
 	// offset, and once one does not fit, it and every record after it go to
 	// the file, at their offset less memEnd.
-	budget     int64
-	mem        map[int64][]byte
-	memEnd     int64
-	fileBuf    []byte // buffered disk writes flushed in chunks or before read-back
-	fileBufOff int64  // file offset corresponding to fileBuf[0]
+	budget              int64
+	mem                 map[int64][]byte
+	memEnd              int64
+	fileBuf             []byte // buffered disk writes flushed in chunks or before read-back
+	fileBufOff          int64  // file offset corresponding to fileBuf[0]
+	pendingSpills       []pendingSpill
+	pendingStartOff     int64 // d.offset before the first un-flushed pendingSpill in fileBuf
+	pageCacheSoftCap    int64 // optional Linux page-cache soft cap (bytes); 0 disables eviction hints
+	pageCacheSyncedOff  int64 // last file offset submitted to async writeback (Linux)
+	pageCacheEvictedOff int64 // last file offset evicted from page cache (Linux)
 
 	// records decodes what the store reads, with decoders that live as long
 	// as it does (gobRecords).
@@ -235,6 +244,20 @@ type diskEntry struct {
 // more than it saves.
 const responseSpillMinBytes = 8 * 1024
 
+// spillWriteBufSize batches deferred in-place response spills into 1 MiB
+// WriteAt calls while keeping pending mocks intact in RAM until the write
+// succeeds (durable on ENOSPC).
+const spillWriteBufSize = 1 << 20
+
+// largeSpillStreamThreshold is the minimum estimated response payload size at
+// which SpillResponseInPlace / SpillResponseDeferred streams directly to d.f
+// instead of buffering through gobRecords.encBuf.
+const largeSpillStreamThreshold = 4 << 20
+
+// largeCopyChunkBytes bounds the scratch buffer used to stream large string
+// bodies directly to d.f without allocating a full-body byte copy.
+const largeCopyChunkBytes = 1 << 20
+
 // residentBudgetBytes is how many bytes of encoded records a store keeps in
 // memory before it writes the rest to its file.
 const residentBudgetBytes = 64 << 20
@@ -244,6 +267,46 @@ const residentBudgetBytes = 64 << 20
 type spilledResponse struct {
 	HTTP  *models.HTTPResp
 	Mongo []models.MongoResponse
+}
+
+type pendingSpill struct {
+	mock        *models.Mock
+	off         int64
+	length      int
+	respSize    int64
+	isDelivery  bool
+	isSplitHTTP bool
+	split       splitHTTPBlob
+}
+
+type splitHTTPBlob struct {
+	metaOff    int64
+	metaLen    int
+	bodyOff    int64
+	bodyLen    int
+	bodyRawOff int64
+	bodyRawLen int
+	binaryOff  int64
+	binaryLen  int
+	inMem      bool
+}
+
+type fileAtWriter struct {
+	d       *DiskMocks
+	fileOff int64
+	written int64
+}
+
+func (w *fileAtWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := w.d.writeBytesAtFileLocked(p, w.fileOff+w.written)
+	w.written += int64(n)
+	if err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 // NewDiskMocks creates the store over a fresh temp file, keeping up to
@@ -355,58 +418,668 @@ func isLegacyExpectContinueRefusalCandidate(m *models.Mock) bool {
 	return false
 }
 
-// SpillResponseInPlace writes m's HTTP or Mongo response payload to d's backing
-// store, clears m.Spec.HTTPResp / m.Spec.MongoResponses, and installs a lazy
-// hydrator plus pre-computed response digest on m via Mock.SetSpilled. Matching
-// and filter routing see the exact same mock metadata/request/lifetime while
-// response bodies stay off the Go heap until served. Returns (false, nil) when
-// m is ineligible or its encoded Mongo response is below responseSpillMinBytes.
+func inPlaceRespSize(m *models.Mock) int64 {
+	if n, ok := models.RecordedResponseBytes(m); ok {
+		return n
+	}
+	return -1
+}
+
+func estimatedSpillPayloadBytes(m *models.Mock) int64 {
+	if m == nil {
+		return 0
+	}
+	switch m.Kind {
+	case models.HTTP:
+		return int64(models.HTTPResponsePayloadBytes(m.Spec.HTTPResp))
+	case models.Mongo:
+		var n int64
+		for i := range m.Spec.MongoResponses {
+			switch v := m.Spec.MongoResponses[i].Message.(type) {
+			case *models.MongoOpMessage:
+				if v != nil {
+					for _, sec := range v.Sections {
+						n += int64(len(sec))
+					}
+				}
+			case models.MongoOpMessage:
+				for _, sec := range v.Sections {
+					n += int64(len(sec))
+				}
+			case *models.MongoOpReply:
+				if v != nil {
+					for _, doc := range v.Documents {
+						n += int64(len(doc))
+					}
+				}
+			case models.MongoOpReply:
+				for _, doc := range v.Documents {
+					n += int64(len(doc))
+				}
+			case *models.MongoOpCompressed:
+				if v != nil {
+					n += int64(len(v.CompressedData))
+				}
+			case models.MongoOpCompressed:
+				n += int64(len(v.CompressedData))
+			case *models.MongoOpUnknown:
+				if v != nil {
+					n += int64(len(v.Data))
+				}
+			case models.MongoOpUnknown:
+				n += int64(len(v.Data))
+			}
+		}
+		return n
+	}
+	return 0
+}
+
+func (d *DiskMocks) commitSpilledMock(m *models.Mock, off int64, length int, respSize int64, isDelivery bool) {
+	if isDelivery {
+		m.MarkMessageDelivery()
+	}
+	if m.StoredSize() < int64(length) {
+		m.SetStoredSize(int64(length))
+	}
+	m.SetSpilledSize(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		return d.loadResponse(off, length)
+	}, respSize)
+	m.Spec.HTTPResp = nil
+	m.Spec.MongoResponses = nil
+}
+
+func (d *DiskMocks) commitStandaloneSpilledMock(m *models.Mock, off int64, length int, respSize int64, isDelivery bool) {
+	if isDelivery {
+		m.MarkMessageDelivery()
+	}
+	if m.StoredSize() < int64(length) {
+		m.SetStoredSize(int64(length))
+	}
+	m.SetSpilledSize(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		return d.loadStandaloneResponse(off, length)
+	}, respSize)
+	m.Spec.HTTPResp = nil
+	m.Spec.MongoResponses = nil
+}
+
+func (d *DiskMocks) commitSplitHTTPSpilledMock(m *models.Mock, sb splitHTTPBlob, totalLen int64, respSize int64, isDelivery bool) {
+	if isDelivery {
+		m.MarkMessageDelivery()
+	}
+	if m.StoredSize() < totalLen {
+		m.SetStoredSize(totalLen)
+	}
+	m.SetSpilledSize(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		return d.loadSplitHTTPResponse(sb)
+	}, respSize)
+	m.Spec.HTTPResp = nil
+	m.Spec.MongoResponses = nil
+}
+
+func (d *DiskMocks) writeBytesAtFileLocked(b []byte, fileOff int64) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	written := 0
+	for written < len(b) {
+		end := written + largeCopyChunkBytes
+		if end > len(b) {
+			end = len(b)
+		}
+		nw, err := d.writeAtFileLocked(b[written:end], fileOff+int64(written))
+		if nw > 0 {
+			d.noteFileWrittenLocked(fileOff+int64(written), int64(nw))
+		}
+		if err != nil {
+			return written + nw, err
+		}
+		if nw != end-written {
+			return written + nw, io.ErrShortWrite
+		}
+		written += nw
+	}
+	return written, nil
+}
+
+func (d *DiskMocks) writeStringAtFileLocked(s string, fileOff int64) (int, error) {
+	if len(s) == 0 {
+		return 0, nil
+	}
+	chunkSize := largeCopyChunkBytes
+	if len(s) < chunkSize {
+		chunkSize = len(s)
+	}
+	buf := make([]byte, chunkSize)
+	written := 0
+	for written < len(s) {
+		n := copy(buf, s[written:])
+		nw, err := d.writeAtFileLocked(buf[:n], fileOff+int64(written))
+		if nw > 0 {
+			d.noteFileWrittenLocked(fileOff+int64(written), int64(nw))
+		}
+		if err != nil {
+			return written + nw, err
+		}
+		if nw != n {
+			return written + nw, io.ErrShortWrite
+		}
+		written += nw
+	}
+	return written, nil
+}
+
+// spillSplitHTTPResponseLocked writes an HTTP response whose Body, BodyRaw, or
+// Binary is non-empty by gob-encoding only the small HTTPResp metadata and
+// writing the raw payload bytes directly (avoiding gob-encoding/decoding large
+// bodies and avoiding any second encode of the body during gob type lessons).
+// When deferToBuf is true and the record fits in spillWriteBufSize on d.f, it
+// appends into d.fileBuf and queues a pendingSpill without clearing m until
+// WriteAt succeeds. Caller holds d.mu.
+func (d *DiskMocks) spillSplitHTTPResponseLocked(m *models.Mock, isDelivery bool, respSize int64, deferToBuf bool) (queued bool, committed []*models.Mock, err error) {
+	meta := *m.Spec.HTTPResp
+	body, bodyRaw, binary := meta.Body, meta.BodyRaw, meta.Binary
+	meta.Body, meta.BodyRaw, meta.Binary = "", nil, ""
+	rawBytes := int64(len(body)) + int64(len(bodyRaw)) + int64(len(binary))
+
+	storeLesson := func(b []byte) (int64, int, error) {
+		if len(d.pendingSpills) > 0 {
+			flushed, fErr := d.flushPendingSpillsLocked()
+			if fErr != nil {
+				return 0, 0, fErr
+			}
+			committed = append(committed, flushed...)
+		}
+		return d.writeDurableLocked(b)
+	}
+
+	sr := spilledResponse{HTTP: &meta}
+	metaBlob, encErr := d.records.encodeBorrowedLocked(&sr, true, d.offset, storeLesson)
+	if encErr != nil {
+		if d.records.enc == nil && d.offset < d.records.freshFrom {
+			d.records.freshFrom = d.offset
+		}
+		d.records.releaseOversizedEncBufLocked()
+		return false, committed, fmt.Errorf("disk mocks: encode response meta %q: %w", m.Name, encErr)
+	}
+	defer d.records.releaseOversizedEncBufLocked()
+
+	metaLen := len(metaBlob)
+	totalLen := int64(metaLen) + rawBytes
+
+	// Case 1: Fits in the store's in-memory cache (for <= largeSpillStreamThreshold):
+	// store one contiguous slice [meta | body | bodyRaw | binary] and commit immediately.
+	// Only write into d.mem while d.offset == d.memEnd (nothing has been written
+	// to d.f yet) so d.memEnd never advances past disk-resident records.
+	if len(d.pendingSpills) == 0 && d.offset == d.memEnd && totalLen <= largeSpillStreamThreshold && d.offset+totalLen <= d.budget {
+		baseOff := d.offset
+		buf := make([]byte, int(totalLen))
+		pos := copy(buf, metaBlob)
+		bodyOff := baseOff + int64(pos)
+		pos += copy(buf[pos:], body)
+		bodyRawOff := baseOff + int64(pos)
+		pos += copy(buf[pos:], bodyRaw)
+		binaryOff := baseOff + int64(pos)
+		copy(buf[pos:], binary)
+		if d.mem == nil {
+			d.mem = make(map[int64][]byte)
+		}
+		d.mem[baseOff] = buf
+		d.offset += totalLen
+		d.memEnd = d.offset
+		d.inPlaceSpilled++
+		sb := splitHTTPBlob{
+			metaOff:    baseOff,
+			metaLen:    metaLen,
+			bodyOff:    bodyOff,
+			bodyLen:    len(body),
+			bodyRawOff: bodyRawOff,
+			bodyRawLen: len(bodyRaw),
+			binaryOff:  binaryOff,
+			binaryLen:  len(binary),
+			inMem:      true,
+		}
+		d.commitSplitHTTPSpilledMock(m, sb, totalLen, respSize, isDelivery)
+		committed = append(committed, m)
+		return false, committed, nil
+	}
+
+	// Flush any non-pending fileBuf bytes (e.g. from prior Add calls) before
+	// writing or starting a new pendingSpills batch.
+	if len(d.pendingSpills) == 0 && len(d.fileBuf) > 0 {
+		if fErr := d.flushFileBufLocked(); fErr != nil {
+			return false, committed, fmt.Errorf("disk mocks: flush buffer before %q: %w", m.Name, fErr)
+		}
+	}
+
+	// Case 2: Deferred batching into d.fileBuf for < spillWriteBufSize responses.
+	if deferToBuf && totalLen < spillWriteBufSize {
+		if len(d.pendingSpills) > 0 && len(d.fileBuf)+int(totalLen) > spillWriteBufSize {
+			flushed, fErr := d.flushPendingSpillsLocked()
+			if fErr != nil {
+				return false, committed, fmt.Errorf("disk mocks: flush pending spills before %q: %w", m.Name, fErr)
+			}
+			committed = append(committed, flushed...)
+		}
+		if len(d.pendingSpills) == 0 {
+			d.fileBufOff = d.offset - d.memEnd
+			d.pendingStartOff = d.offset
+		}
+		baseOff := d.offset
+		cur := int64(metaLen)
+		d.fileBuf = append(d.fileBuf, metaBlob...)
+		bodyOff := baseOff + cur
+		if len(body) > 0 {
+			d.fileBuf = append(d.fileBuf, body...)
+			cur += int64(len(body))
+		}
+		bodyRawOff := baseOff + cur
+		if len(bodyRaw) > 0 {
+			d.fileBuf = append(d.fileBuf, bodyRaw...)
+			cur += int64(len(bodyRaw))
+		}
+		binaryOff := baseOff + cur
+		if len(binary) > 0 {
+			d.fileBuf = append(d.fileBuf, binary...)
+			cur += int64(len(binary))
+		}
+		d.offset += cur
+		sb := splitHTTPBlob{
+			metaOff:    baseOff,
+			metaLen:    metaLen,
+			bodyOff:    bodyOff,
+			bodyLen:    len(body),
+			bodyRawOff: bodyRawOff,
+			bodyRawLen: len(bodyRaw),
+			binaryOff:  binaryOff,
+			binaryLen:  len(binary),
+		}
+		d.pendingSpills = append(d.pendingSpills, pendingSpill{
+			mock:        m,
+			off:         baseOff,
+			length:      int(cur),
+			respSize:    respSize,
+			isDelivery:  isDelivery,
+			isSplitHTTP: true,
+			split:       sb,
+		})
+		if len(d.fileBuf) >= spillWriteBufSize {
+			flushed, fErr := d.flushPendingSpillsLocked()
+			if fErr != nil {
+				return false, committed, fmt.Errorf("disk mocks: flush pending spills after %q: %w", m.Name, fErr)
+			}
+			committed = append(committed, flushed...)
+			return false, committed, nil
+		}
+		return true, committed, nil
+	}
+
+	// Case 3: Direct durable write / streaming to d.f (large responses or
+	// synchronous SpillResponseInPlace). Flush any pending batch first.
+	if len(d.pendingSpills) > 0 {
+		flushed, fErr := d.flushPendingSpillsLocked()
+		if fErr != nil {
+			return false, committed, fmt.Errorf("disk mocks: flush pending spills before %q: %w", m.Name, fErr)
+		}
+		committed = append(committed, flushed...)
+	}
+	baseOff := d.offset
+	fileOff := baseOff - d.memEnd
+	if _, err := d.writeBytesAtFileLocked(metaBlob, fileOff); err != nil {
+		return false, committed, fmt.Errorf("disk mocks: write response meta %q: %w", m.Name, err)
+	}
+	cur := int64(metaLen)
+	bodyOff := baseOff + cur
+	if len(body) > 0 {
+		if _, err := d.writeStringAtFileLocked(body, fileOff+cur); err != nil {
+			return false, committed, fmt.Errorf("disk mocks: write response body %q: %w", m.Name, err)
+		}
+		cur += int64(len(body))
+	}
+	bodyRawOff := baseOff + cur
+	if len(bodyRaw) > 0 {
+		if _, err := d.writeBytesAtFileLocked(bodyRaw, fileOff+cur); err != nil {
+			return false, committed, fmt.Errorf("disk mocks: write response raw body %q: %w", m.Name, err)
+		}
+		cur += int64(len(bodyRaw))
+	}
+	binaryOff := baseOff + cur
+	if len(binary) > 0 {
+		if _, err := d.writeStringAtFileLocked(binary, fileOff+cur); err != nil {
+			return false, committed, fmt.Errorf("disk mocks: write response binary %q: %w", m.Name, err)
+		}
+		cur += int64(len(binary))
+	}
+	sb := splitHTTPBlob{
+		metaOff:    baseOff,
+		metaLen:    metaLen,
+		bodyOff:    bodyOff,
+		bodyLen:    len(body),
+		bodyRawOff: bodyRawOff,
+		bodyRawLen: len(bodyRaw),
+		binaryOff:  binaryOff,
+		binaryLen:  len(binary),
+	}
+	d.offset += cur
+	d.inPlaceSpilled++
+	d.commitSplitHTTPSpilledMock(m, sb, cur, respSize, isDelivery)
+	committed = append(committed, m)
+	return false, committed, nil
+}
+
+// spillLargeResponseToFileLocked writes a large (>= largeSpillStreamThreshold)
+// non-split response (Mongo or StreamBody HTTP) directly to d.f without
+// inflating gobRecords.encBuf or retaining a large gob encoder buffer. Caller
+// holds d.mu with d.pendingSpills empty and d.offset + estSize > d.budget. On
+// error, d.offset and m's response remain completely untouched.
+func (d *DiskMocks) spillLargeResponseToFileLocked(m *models.Mock, isDelivery bool, respSize int64) error {
+	if err := d.flushFileBufLocked(); err != nil {
+		return err
+	}
+
+	// Stream with a one-shot standalone gob.Encoder straight to d.f so
+	// d.records.enc and d.records.encBuf never retain a multi-MB buffer and
+	// large responses are never encoded twice.
+	baseOff := d.offset
+	fw := fileAtWriter{d: d, fileOff: baseOff - d.memEnd}
+	sr := spilledResponse{HTTP: m.Spec.HTTPResp, Mongo: m.Spec.MongoResponses}
+	if err := gob.NewEncoder(&fw).Encode(&sr); err != nil {
+		return fmt.Errorf("disk mocks: stream response %q: %w", m.Name, err)
+	}
+	if fw.written > int64(math.MaxInt) {
+		return fmt.Errorf("disk mocks: response %q exceeds max record size", m.Name)
+	}
+	d.offset += fw.written
+	d.inPlaceSpilled++
+	d.commitStandaloneSpilledMock(m, baseOff, int(fw.written), respSize, isDelivery)
+	return nil
+}
+
+func hasSplitHTTPPayload(m *models.Mock) bool {
+	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPResp == nil {
+		return false
+	}
+	return len(m.Spec.HTTPResp.Body) > 0 || len(m.Spec.HTTPResp.BodyRaw) > 0 || len(m.Spec.HTTPResp.Binary) > 0
+}
+
+// SpillResponseInPlace writes m's HTTP or Mongo response payload synchronously
+// to d's backing store, clears m.Spec.HTTPResp / m.Spec.MongoResponses, and
+// installs a lazy hydrator plus O(1) recorded byte size on m via
+// Mock.SetSpilledSize (skipping eager SHA-256). Matching and filter routing see
+// the exact same mock metadata/request/lifetime while response bodies stay off
+// the Go heap until served. Returns (false, nil) when m is ineligible or its
+// encoded Mongo response is below responseSpillMinBytes.
 func (d *DiskMocks) SpillResponseInPlace(m *models.Mock) (bool, error) {
 	if d == nil || !EligibleForInPlaceResponseSpill(m) {
 		return false, nil
 	}
 	isDelivery := models.IsMessageDelivery(m)
-	size, digest := models.ResponsePayloadDigest(m)
+	respSize := inPlaceRespSize(m)
+	estSize := estimatedSpillPayloadBytes(m)
 
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.closed {
-		d.mu.Unlock()
 		return false, fmt.Errorf("disk mocks: store closed")
 	}
+	if len(d.pendingSpills) > 0 {
+		if _, err := d.flushPendingSpillsLocked(); err != nil {
+			return false, fmt.Errorf("disk mocks: flush pending spills before %q: %w", m.Name, err)
+		}
+	}
+	if hasSplitHTTPPayload(m) {
+		if _, _, err := d.spillSplitHTTPResponseLocked(m, isDelivery, respSize, false); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if estSize >= largeSpillStreamThreshold && (d.offset >= d.budget || estSize > d.budget-d.offset) {
+		if err := d.spillLargeResponseToFileLocked(m, isDelivery, respSize); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
 	sr := spilledResponse{HTTP: m.Spec.HTTPResp, Mongo: m.Spec.MongoResponses}
 	// Use writeDurableLocked for both gob type lessons and the response blob so
 	// every byte is verified in d.mem or written to d.f before clearing
 	// m.Spec.HTTPResp / m.Spec.MongoResponses. On mid-stream ENOSPC, no bytes
 	// are stranded in d.fileBuf and the mock retains its original response.
-	respBlob, err := d.records.encodeLocked(&sr, true, d.offset, d.writeDurableLocked)
+	respBlob, err := d.records.encodeBorrowedLocked(&sr, true, d.offset, d.writeDurableLocked)
 	if err != nil {
-		d.mu.Unlock()
+		d.records.releaseOversizedEncBufLocked()
 		return false, fmt.Errorf("disk mocks: encode response %q: %w", m.Name, err)
 	}
 	if m.Kind == models.Mongo && len(respBlob) < responseSpillMinBytes {
-		d.mu.Unlock()
+		d.records.releaseOversizedEncBufLocked()
 		return false, nil
 	}
 	off, n, err := d.writeDurableLocked(respBlob)
+	d.records.releaseOversizedEncBufLocked()
 	if err != nil {
-		d.mu.Unlock()
 		return false, fmt.Errorf("disk mocks: write response %q: %w", m.Name, err)
 	}
 	d.inPlaceSpilled++
-	d.mu.Unlock()
-
-	if isDelivery {
-		m.MarkMessageDelivery()
-	}
-	if m.StoredSize() < int64(n) {
-		m.SetStoredSize(int64(n))
-	}
-	m.SetSpilled(func() (*models.HTTPResp, []models.MongoResponse, error) {
-		return d.loadResponse(off, n)
-	}, size, digest)
-	m.Spec.HTTPResp = nil
-	m.Spec.MongoResponses = nil
+	d.commitSpilledMock(m, off, n, respSize, isDelivery)
 	return true, nil
+}
+
+// SpillResponseDeferred encodes m's HTTP or Mongo response into a 1 MiB write
+// buffer while keeping m.Spec.HTTPResp / m.Spec.MongoResponses intact in memory
+// until ONE batched WriteAt succeeds (or commits immediately when the record
+// fits in d.mem or exceeds spillWriteBufSize / largeSpillStreamThreshold).
+// Returns:
+//   - queued: true when m is buffered in pendingSpills awaiting FlushPendingSpills
+//   - committed: every mock durably written and cleared during this call
+//   - err: write/encode error; on failure, d.offset and d.fileBuf are rewound
+//     and all un-flushed pending mocks plus m retain their responses intact.
+func (d *DiskMocks) SpillResponseDeferred(m *models.Mock) (queued bool, committed []*models.Mock, err error) {
+	if d == nil || !EligibleForInPlaceResponseSpill(m) {
+		return false, nil, nil
+	}
+	isDelivery := models.IsMessageDelivery(m)
+	respSize := inPlaceRespSize(m)
+	estSize := estimatedSpillPayloadBytes(m)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return false, nil, fmt.Errorf("disk mocks: store closed")
+	}
+
+	if hasSplitHTTPPayload(m) {
+		return d.spillSplitHTTPResponseLocked(m, isDelivery, respSize, true)
+	}
+
+	// Large non-split responses (>= 4 MiB) destined for d.f flush any pending
+	// batch first and stream directly to d.f without touching gobRecords.encBuf.
+	if estSize >= largeSpillStreamThreshold && (d.offset >= d.budget || estSize > d.budget-d.offset) {
+		if len(d.pendingSpills) > 0 {
+			flushed, fErr := d.flushPendingSpillsLocked()
+			if fErr != nil {
+				return false, nil, fmt.Errorf("disk mocks: flush pending spills before %q: %w", m.Name, fErr)
+			}
+			committed = append(committed, flushed...)
+		}
+		if sErr := d.spillLargeResponseToFileLocked(m, isDelivery, respSize); sErr != nil {
+			return false, committed, sErr
+		}
+		committed = append(committed, m)
+		return false, committed, nil
+	}
+
+	storeLesson := func(b []byte) (int64, int, error) {
+		if len(d.pendingSpills) > 0 {
+			flushed, fErr := d.flushPendingSpillsLocked()
+			if fErr != nil {
+				return 0, 0, fErr
+			}
+			committed = append(committed, flushed...)
+		}
+		return d.writeDurableLocked(b)
+	}
+
+	sr := spilledResponse{HTTP: m.Spec.HTTPResp, Mongo: m.Spec.MongoResponses}
+	respBlob, encErr := d.records.encodeBorrowedLocked(&sr, true, d.offset, storeLesson)
+	if encErr != nil {
+		if d.records.enc == nil && d.offset < d.records.freshFrom {
+			d.records.freshFrom = d.offset
+		}
+		d.records.releaseOversizedEncBufLocked()
+		return false, committed, fmt.Errorf("disk mocks: encode response %q: %w", m.Name, encErr)
+	}
+	if m.Kind == models.Mongo && len(respBlob) < responseSpillMinBytes {
+		d.records.releaseOversizedEncBufLocked()
+		return false, committed, nil
+	}
+
+	// Fits in the store's in-memory cache: store an owned clone and commit immediately.
+	if len(d.pendingSpills) == 0 && d.offset == d.memEnd && d.offset+int64(len(respBlob)) <= d.budget {
+		off := d.offset
+		if d.mem == nil {
+			d.mem = make(map[int64][]byte)
+		}
+		d.mem[off] = bytes.Clone(respBlob)
+		n := len(respBlob)
+		d.offset += int64(n)
+		d.memEnd = d.offset
+		d.inPlaceSpilled++
+		d.records.releaseOversizedEncBufLocked()
+		d.commitSpilledMock(m, off, n, respSize, isDelivery)
+		committed = append(committed, m)
+		return false, committed, nil
+	}
+
+	// Flush any non-pending fileBuf bytes (e.g. from prior Add calls) before
+	// starting a new pendingSpills batch so fileBuf belongs exclusively to
+	// pendingSpills and can be rewound cleanly on ENOSPC.
+	if len(d.pendingSpills) == 0 && len(d.fileBuf) > 0 {
+		if fErr := d.flushFileBufLocked(); fErr != nil {
+			d.records.releaseOversizedEncBufLocked()
+			return false, committed, fmt.Errorf("disk mocks: flush buffer before %q: %w", m.Name, fErr)
+		}
+	}
+
+	// If adding respBlob would overflow the 1 MiB batch buffer, flush existing
+	// pending spills first in one batched WriteAt.
+	if len(d.pendingSpills) > 0 && len(d.fileBuf)+len(respBlob) > spillWriteBufSize {
+		flushed, fErr := d.flushPendingSpillsLocked()
+		if fErr != nil {
+			d.records.releaseOversizedEncBufLocked()
+			return false, committed, fmt.Errorf("disk mocks: flush pending spills before %q: %w", m.Name, fErr)
+		}
+		committed = append(committed, flushed...)
+	}
+
+	// A single record >= 1 MiB writes directly to d.f without copying into fileBuf.
+	if len(respBlob) >= spillWriteBufSize {
+		off := d.offset
+		fileOff := off - d.memEnd
+		n, wErr := d.writeBytesAtFileLocked(respBlob, fileOff)
+		d.records.releaseOversizedEncBufLocked()
+		if wErr != nil {
+			return false, committed, fmt.Errorf("disk mocks: write response %q: %w", m.Name, wErr)
+		}
+		d.offset += int64(n)
+		d.inPlaceSpilled++
+		d.commitSpilledMock(m, off, n, respSize, isDelivery)
+		committed = append(committed, m)
+		return false, committed, nil
+	}
+
+	// Buffer into d.fileBuf while leaving m.Spec.HTTPResp / MongoResponses intact.
+	if len(d.pendingSpills) == 0 {
+		d.fileBufOff = d.offset - d.memEnd
+		d.pendingStartOff = d.offset
+	}
+	off := d.offset
+	n := len(respBlob)
+	d.fileBuf = append(d.fileBuf, respBlob...)
+	d.offset += int64(n)
+	d.pendingSpills = append(d.pendingSpills, pendingSpill{
+		mock:       m,
+		off:        off,
+		length:     n,
+		respSize:   respSize,
+		isDelivery: isDelivery,
+	})
+	d.records.releaseOversizedEncBufLocked()
+
+	if len(d.fileBuf) >= spillWriteBufSize {
+		flushed, fErr := d.flushPendingSpillsLocked()
+		if fErr != nil {
+			return false, committed, fmt.Errorf("disk mocks: flush pending spills after %q: %w", m.Name, fErr)
+		}
+		committed = append(committed, flushed...)
+		return false, committed, nil
+	}
+	return true, committed, nil
+}
+
+// HasPendingSpills reports whether deferred response spills are buffered in
+// d.fileBuf awaiting FlushPendingSpills.
+func (d *DiskMocks) HasPendingSpills() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.pendingSpills) > 0
+}
+
+// FlushPendingSpills writes all buffered deferred response spills to d.f in one
+// batched WriteAt and, only after the write succeeds, installs lazy hydrators
+// and clears each mock's in-memory response payload. On write error (e.g.
+// ENOSPC), rewinds d.offset and d.fileBuf and leaves every pending mock intact.
+func (d *DiskMocks) FlushPendingSpills() ([]*models.Mock, error) {
+	if d == nil {
+		return nil, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, fmt.Errorf("disk mocks: store closed")
+	}
+	return d.flushPendingSpillsLocked()
+}
+
+// flushPendingSpillsLocked commits or cleanly rolls back d.pendingSpills.
+// Caller holds d.mu.
+func (d *DiskMocks) flushPendingSpillsLocked() ([]*models.Mock, error) {
+	if len(d.pendingSpills) == 0 {
+		return nil, nil
+	}
+	n, err := d.writeAtFileLocked(d.fileBuf, d.fileBufOff)
+	if err != nil || n != len(d.fileBuf) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		d.offset = d.pendingStartOff
+		if d.records.enc == nil && d.offset < d.records.freshFrom {
+			d.records.freshFrom = d.offset
+		}
+		d.fileBuf = d.fileBuf[:0]
+		d.pendingSpills = d.pendingSpills[:0]
+		return nil, err
+	}
+	d.noteFileWrittenLocked(d.fileBufOff, int64(n))
+	d.fileBuf = d.fileBuf[:0]
+
+	pending := d.pendingSpills
+	d.pendingSpills = nil
+	d.inPlaceSpilled += len(pending)
+
+	committed := make([]*models.Mock, 0, len(pending))
+	for i := range pending {
+		p := pending[i]
+		if p.isSplitHTTP {
+			d.commitSplitHTTPSpilledMock(p.mock, p.split, int64(p.length), p.respSize, p.isDelivery)
+		} else {
+			d.commitSpilledMock(p.mock, p.off, p.length, p.respSize, p.isDelivery)
+		}
+		committed = append(committed, p.mock)
+	}
+	return committed, nil
 }
 
 // Add stores a mock and indexes it; caller drops its resident ref after.
@@ -656,12 +1329,21 @@ func (d *DiskMocks) writeAtFileLocked(b []byte, fileOff int64) (int, error) {
 
 // flushFileBufLocked writes any buffered disk bytes to d.f. Caller holds d.mu.
 func (d *DiskMocks) flushFileBufLocked() error {
+	if len(d.pendingSpills) > 0 {
+		_, err := d.flushPendingSpillsLocked()
+		return err
+	}
 	if len(d.fileBuf) == 0 {
 		return nil
 	}
-	if _, err := d.writeAtFileLocked(d.fileBuf, d.fileBufOff); err != nil {
+	n, err := d.writeAtFileLocked(d.fileBuf, d.fileBufOff)
+	if err != nil {
 		return err
 	}
+	if n != len(d.fileBuf) {
+		return io.ErrShortWrite
+	}
+	d.noteFileWrittenLocked(d.fileBufOff, int64(n))
 	d.fileBuf = d.fileBuf[:0]
 	return nil
 }
@@ -671,11 +1353,11 @@ func (d *DiskMocks) flushFileBufLocked() error {
 // bytes buffered in d.fileBuf. Caller holds mu.
 func (d *DiskMocks) writeDurableLocked(b []byte) (int64, int, error) {
 	off := d.offset
-	if off+int64(len(b)) <= d.budget {
+	if len(d.pendingSpills) == 0 && off == d.memEnd && off+int64(len(b)) <= d.budget {
 		if d.mem == nil {
 			d.mem = make(map[int64][]byte)
 		}
-		d.mem[off] = b
+		d.mem[off] = bytes.Clone(b)
 		d.offset += int64(len(b))
 		d.memEnd = d.offset
 		return off, len(b), nil
@@ -683,8 +1365,9 @@ func (d *DiskMocks) writeDurableLocked(b []byte) (int64, int, error) {
 	if err := d.flushFileBufLocked(); err != nil {
 		return 0, 0, err
 	}
+	off = d.offset
 	fileOff := off - d.memEnd
-	n, err := d.writeAtFileLocked(b, fileOff)
+	n, err := d.writeBytesAtFileLocked(b, fileOff)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -708,8 +1391,13 @@ func (d *DiskMocks) Flush() error {
 // offset only grows. The store keeps b, which nothing may change after.
 // Caller holds mu.
 func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
+	if len(d.pendingSpills) > 0 {
+		if _, err := d.flushPendingSpillsLocked(); err != nil {
+			return 0, 0, err
+		}
+	}
 	off := d.offset
-	if off+int64(len(b)) <= d.budget {
+	if off == d.memEnd && off+int64(len(b)) <= d.budget {
 		if d.mem == nil {
 			d.mem = make(map[int64][]byte)
 		}
@@ -727,7 +1415,7 @@ func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 			return 0, 0, err
 		}
 		if len(b) >= diskWriteBufSize {
-			n, err := d.writeAtFileLocked(b, fileOff)
+			n, err := d.writeBytesAtFileLocked(b, fileOff)
 			if err != nil {
 				return 0, 0, err
 			}
@@ -739,6 +1427,39 @@ func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 	d.fileBuf = append(d.fileBuf, b...)
 	d.offset += int64(len(b))
 	return off, len(b), nil
+}
+
+func (d *DiskMocks) readFileBytes(off int64, length int) ([]byte, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("disk mocks: store closed")
+	}
+	fileOff := off - d.memEnd
+	if fileOff < 0 {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("disk mocks: file read offset %d precedes memEnd %d", off, d.memEnd)
+	}
+	if len(d.fileBuf) > 0 && fileOff+int64(length) > d.fileBufOff {
+		if len(d.pendingSpills) > 0 {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("disk mocks: read at %d overlaps uncommitted pending spills", off)
+		}
+		if err := d.flushFileBufLocked(); err != nil {
+			d.mu.Unlock()
+			return nil, err
+		}
+	}
+	f := d.f
+	d.mu.Unlock()
+	buf := make([]byte, length)
+	if _, err := f.ReadAt(buf, fileOff); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }
 
 // bytesAt returns the n bytes stored at off: the record itself while it is
@@ -758,13 +1479,18 @@ func (d *DiskMocks) bytesAt(off int64, n int) ([]byte, error) {
 		}
 		return b, nil
 	}
-	if len(d.fileBuf) > 0 {
+	fileOff := off - d.memEnd
+	if len(d.fileBuf) > 0 && fileOff+int64(n) > d.fileBufOff {
+		if len(d.pendingSpills) > 0 {
+			d.mu.Unlock()
+			return nil, fmt.Errorf("disk mocks: read at %d overlaps uncommitted pending spills", off)
+		}
 		if err := d.flushFileBufLocked(); err != nil {
 			d.mu.Unlock()
 			return nil, err
 		}
 	}
-	f, fileOff := d.f, off-d.memEnd
+	f := d.f
 	d.mu.Unlock()
 	buf := make([]byte, n)
 	if _, err := f.ReadAt(buf, fileOff); err != nil {
@@ -927,6 +1653,95 @@ func (d *DiskMocks) loadResponse(off int64, length int) (*models.HTTPResp, []mod
 		return nil, nil, fmt.Errorf("disk mocks: decode response at %d: %w", off, err)
 	}
 	return sr.HTTP, sr.Mongo, nil
+}
+
+// loadStandaloneResponse reads and decodes a large response written as a
+// standalone gob stream directly to d.f.
+func (d *DiskMocks) loadStandaloneResponse(off int64, length int) (*models.HTTPResp, []models.MongoResponse, error) {
+	buf, err := d.bytesAt(off, length)
+	if err != nil {
+		return nil, nil, fmt.Errorf("disk mocks: read standalone response at %d: %w", off, err)
+	}
+	d.records.built.Add(1)
+	var sr spilledResponse
+	if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&sr); err != nil {
+		return nil, nil, fmt.Errorf("disk mocks: decode standalone response at %d: %w", off, err)
+	}
+	return sr.HTTP, sr.Mongo, nil
+}
+
+// loadSplitHTTPResponse reconstructs an HTTP response whose metadata was
+// gob-encoded separately from its raw Body / BodyRaw / Binary bytes.
+func (d *DiskMocks) loadSplitHTTPResponse(sb splitHTTPBlob) (*models.HTTPResp, []models.MongoResponse, error) {
+	totalLen := int64(sb.metaLen) + int64(sb.bodyLen) + int64(sb.bodyRawLen) + int64(sb.binaryLen)
+	if sb.inMem || totalLen <= largeSpillStreamThreshold {
+		buf, err := d.bytesAt(sb.metaOff, int(totalLen))
+		if err != nil {
+			return nil, nil, fmt.Errorf("disk mocks: read split HTTP response at %d: %w", sb.metaOff, err)
+		}
+		sr, err := decodeRecord[spilledResponse](d, sb.metaOff, buf[:sb.metaLen])
+		if err != nil {
+			return nil, nil, fmt.Errorf("disk mocks: decode response meta at %d: %w", sb.metaOff, err)
+		}
+		resp := sr.HTTP
+		if resp == nil {
+			return nil, nil, fmt.Errorf("disk mocks: split HTTP response meta at %d had nil HTTPResp", sb.metaOff)
+		}
+		pos := sb.metaLen
+		if sb.bodyLen > 0 {
+			b := buf[pos : pos+sb.bodyLen]
+			resp.Body = unsafe.String(unsafe.SliceData(b), len(b))
+			pos += sb.bodyLen
+		}
+		if sb.bodyRawLen > 0 {
+			b := buf[pos : pos+sb.bodyRawLen : pos+sb.bodyRawLen]
+			if sb.inMem {
+				b = bytes.Clone(b)
+			}
+			resp.BodyRaw = models.BinaryBytes(b)
+			pos += sb.bodyRawLen
+		}
+		if sb.binaryLen > 0 {
+			b := buf[pos : pos+sb.binaryLen]
+			resp.Binary = unsafe.String(unsafe.SliceData(b), len(b))
+		}
+		return resp, nil, nil
+	}
+
+	metaBuf, err := d.bytesAt(sb.metaOff, sb.metaLen)
+	if err != nil {
+		return nil, nil, fmt.Errorf("disk mocks: read response meta at %d: %w", sb.metaOff, err)
+	}
+	sr, err := decodeRecord[spilledResponse](d, sb.metaOff, metaBuf)
+	if err != nil {
+		return nil, nil, fmt.Errorf("disk mocks: decode response meta at %d: %w", sb.metaOff, err)
+	}
+	resp := sr.HTTP
+	if resp == nil {
+		return nil, nil, fmt.Errorf("disk mocks: split HTTP response meta at %d had nil HTTPResp", sb.metaOff)
+	}
+	if sb.bodyLen > 0 {
+		b, err := d.readFileBytes(sb.bodyOff, sb.bodyLen)
+		if err != nil {
+			return nil, nil, fmt.Errorf("disk mocks: read response body at %d: %w", sb.bodyOff, err)
+		}
+		resp.Body = unsafe.String(unsafe.SliceData(b), len(b))
+	}
+	if sb.bodyRawLen > 0 {
+		b, err := d.readFileBytes(sb.bodyRawOff, sb.bodyRawLen)
+		if err != nil {
+			return nil, nil, fmt.Errorf("disk mocks: read response raw body at %d: %w", sb.bodyRawOff, err)
+		}
+		resp.BodyRaw = models.BinaryBytes(b)
+	}
+	if sb.binaryLen > 0 {
+		b, err := d.readFileBytes(sb.binaryOff, sb.binaryLen)
+		if err != nil {
+			return nil, nil, fmt.Errorf("disk mocks: read response binary at %d: %w", sb.binaryOff, err)
+		}
+		resp.Binary = unsafe.String(unsafe.SliceData(b), len(b))
+	}
+	return resp, nil, nil
 }
 
 // LoadWindow returns mocks placed in [start,end] (inclusive, matching
@@ -1247,6 +2062,21 @@ func (d *DiskMocks) SetStartupCacheBudget(budget int64) {
 	d.mu.Lock()
 	d.startupCacheBudget = budget
 	d.beforeCache = beforeBandCache{}
+	d.mu.Unlock()
+}
+
+// SetPageCacheSoftCap sets an optional Linux page-cache soft cap (in bytes)
+// above which DiskMocks initiates non-blocking writeback and lagging eviction
+// of older file pages. A non-positive value disables eviction hints.
+func (d *DiskMocks) SetPageCacheSoftCap(capBytes int64) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if capBytes < 0 {
+		capBytes = 0
+	}
+	d.pageCacheSoftCap = capBytes
 	d.mu.Unlock()
 }
 
@@ -2749,6 +3579,7 @@ func (d *DiskMocks) Close() error {
 	d.closed = true
 	d.mem = nil
 	d.fileBuf = nil
+	d.pendingSpills = nil
 	d.beforeCache = beforeBandCache{}
 	if d.compact != nil {
 		d.compact.close()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,28 +15,26 @@ import (
 	"go.uber.org/zap"
 )
 
-// TestStoreMocks_SpillAt30PercentAndRefuseOnlyAt85Percent pins the split
-// between the 30% lazy in-place spill threshold (BudgetBytes, whose lax
-// trigger fires at BudgetBytes/2 = 15% of GOMEMLIMIT) and the 85% hard
-// resident refusal ceiling (hardResidentBudgetBytes, whose half-threshold
-// would be 42.5% of GOMEMLIMIT) when bounded by GOMEMLIMIT (no explicit
-// KEPLOY_MOCK_RESIDENT_BUDGET override):
-//  1. A spillable HTTP corpus at ~19% of GOMEMLIMIT (strictly inside (15%, 25%))
-//     spills in-place to disk early and succeeds; if the spill threshold were
-//     wrongly raised to 50% (half-trigger 25%) or 85% (half-trigger 42.5%),
-//     it would stay below the trigger and fail to spill.
-//  2. A spillable HTTP corpus above 85% (>100% of GOMEMLIMIT) still succeeds
-//     because early 30% spilling keeps resident bytes far below 85%.
-//  3. A non-spillable lax corpus above 30% and below 85% succeeds (never
-//     refused at 30%), while exceeding 85% returns ErrStoreMocksSpillBudgetExceeded.
-func TestStoreMocks_SpillAt30PercentAndRefuseOnlyAt85Percent(t *testing.T) {
-	// Ensure no env override shadows the GOMEMLIMIT-derived 30% / 85% split.
+// TestStoreMocks_SpillThresholdAndContainerCeiling pins the split between the
+// lax-mode lazy response spill threshold (LaxSpillTriggerBytes: 50% of
+// container limit when GOMEMLIMIT is set, 35% when GOMEMLIMIT is unset) and
+// the 90% hard container resident refusal ceiling (hardResidentBudgetBytes):
+//  1. With GOMEMLIMIT set on a 4 MiB container (50% = 2.0 MiB lax trigger), a
+//     1.5 MiB (37.5%) spillable HTTP corpus stays resident (zero disk I/O),
+//     while a 2.5 MiB (62.5%) corpus spills cleanly to disk.
+//  2. With GOMEMLIMIT unset on a 4 MiB container (35% = 1.4 MiB lax trigger),
+//     a 1.6 MiB (40%) spillable HTTP corpus spills early before GOGC=100 OOM.
+//  3. A spillable HTTP corpus above 100% of container limit (4.5 MiB) still
+//     succeeds because spilling keeps resident bytes far below 90%.
+//  4. A non-spillable lax corpus below 90% (~85%) succeeds, while exceeding
+//     90% (3.60 MiB) returns ErrStoreMocksSpillBudgetExceeded.
+func TestStoreMocks_SpillThresholdAndContainerCeiling(t *testing.T) {
 	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
-	// Temporarily pin GOMEMLIMIT to 4 MiB:
-	//   30% lazy spill threshold  ~= 1.2 MiB (lax half-trigger ~= 0.6 MiB = 15%)
-	//   85% hard resident ceiling ~= 3.4 MiB (half-trigger would be 1.7 MiB = 42.5%)
-	const memLimit = 4 << 20
-	prevLimit := debug.SetMemoryLimit(memLimit)
+	// Pin container limit to 4 MiB via KEPLOY_MEMORY_LIMIT_BYTES so this test
+	// is deterministic even inside a larger host cgroup.
+	const containerLimit = 4 << 20
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(containerLimit))
+	prevLimit := debug.SetMemoryLimit(containerLimit)
 	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
 
 	ctx := context.Background()
@@ -54,75 +53,72 @@ func TestStoreMocks_SpillAt30PercentAndRefuseOnlyAt85Percent(t *testing.T) {
 		return a
 	}
 
-	// Case 1: Spillable HTTP corpus (~768 KiB + overhead ~= 18.9% of GOMEMLIMIT,
-	// strictly inside (15%, 25%)) MUST spill early via BudgetBytes/2 (15% = 0.6 MiB)
-	// and succeed (whereas a 50% threshold waits until 25% = 1.0 MiB and an 85%
-	// threshold waits until 42.5% = 1.7 MiB).
-	t.Run("spillable-http-at-19-percent-spills-early", func(t *testing.T) {
+	makeHTTPMock := func(prefix, body string) func(int) *models.Mock {
+		return func(i int) *models.Mock {
+			ts := base.Add(time.Duration(i) * time.Second)
+			return &models.Mock{
+				Version: "api.keploy.io/v1beta1",
+				Name:    fmt.Sprintf("%s-%02d", prefix, i),
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+					HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://svc/%s/%d", prefix, i)},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
+				},
+			}
+		}
+	}
+
+	// Case 1a: With GOMEMLIMIT set (50% trigger = 2.0 MiB), 1.5 MiB stays in RAM
+	// with zero disk I/O, while 2.5 MiB spills cleanly to disk.
+	t.Run("with-gomemlimit-below-50-stays-resident-above-50-spills", func(t *testing.T) {
+		body := strings.Repeat("h", 128<<10) // 128 KiB each
+		aLow := makeLaxAgent(t)
+		streamMocksViaPipe(t, aLow, 12, 0, makeHTTPMock("http-low", body), nil) // 1.5 MiB < 2.0 MiB
+		stLow := loadStorage(t, aLow)
+		if stLow.diskMocks != nil && stLow.diskMocks.SpilledResponses() > 0 {
+			t.Fatalf("expected 1.5 MiB (<50%% container with GOMEMLIMIT) to stay resident without disk I/O, got spilled=%d",
+				stLow.diskMocks.SpilledResponses())
+		}
+
+		aHigh := makeLaxAgent(t)
+		streamMocksViaPipe(t, aHigh, 20, 0, makeHTTPMock("http-mid", body), nil) // 2.5 MiB > 2.0 MiB
+		stHigh := loadStorage(t, aHigh)
+		if stHigh.diskMocks == nil || stHigh.diskMocks.SpilledResponses() == 0 {
+			t.Fatalf("expected 2.5 MiB (>50%% container trigger 2.0 MiB) to spill in-place, got disk=%v", stHigh.diskMocks)
+		}
+	})
+
+	// Case 1b: With GOMEMLIMIT unset (35% trigger = 1.4 MiB), 1.6 MiB spills early.
+	t.Run("without-gomemlimit-above-35-spills-early", func(t *testing.T) {
+		saved := debug.SetMemoryLimit(1<<63 - 1)
+		t.Cleanup(func() { debug.SetMemoryLimit(saved) })
+		body := strings.Repeat("u", 128<<10) // 128 KiB x 13 = 1.625 MiB > 1.4 MiB
 		a := makeLaxAgent(t)
-		body := strings.Repeat("h", 128<<10) // 128 KiB each x 6 = 768 KiB (~18.9% with overhead)
-		streamMocksViaPipe(t, a, 6, 0,
-			func(i int) *models.Mock {
-				ts := base.Add(time.Duration(i) * time.Second)
-				return &models.Mock{
-					Version: "api.keploy.io/v1beta1",
-					Name:    fmt.Sprintf("http-mid-%02d", i),
-					Kind:    models.HTTP,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
-						ReqTimestampMock: ts,
-						ResTimestampMock: ts.Add(time.Millisecond),
-						HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://svc/mid/%d", i)},
-						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
-					},
-				}
-			},
-			nil,
-		)
+		streamMocksViaPipe(t, a, 13, 0, makeHTTPMock("http-nogomem", body), nil)
 		st := loadStorage(t, a)
 		if st.diskMocks == nil || st.diskMocks.SpilledResponses() == 0 {
-			t.Fatalf("expected early in-place response spill above 15%% half-budget trigger (1.0 MiB > 0.6 MiB), got disk=%v spilled=%d",
-				st.diskMocks, func() int {
-					if st.diskMocks == nil {
-						return 0
-					}
-					return st.diskMocks.SpilledResponses()
-				}())
+			t.Fatalf("expected 1.625 MiB (>35%% container trigger 1.4 MiB without GOMEMLIMIT) to spill early, got disk=%v", st.diskMocks)
 		}
 	})
 
-	// Case 2: Spillable HTTP corpus (~4.5 MiB: >85% AND >100% of GOMEMLIMIT)
-	// MUST still succeed because 30% spilling keeps resident bytes tiny.
-	t.Run("spillable-http-above-85-passes", func(t *testing.T) {
+	// Case 2: Spillable HTTP corpus (~4.5 MiB > 100% of container limit) MUST
+	// still succeed because spilling keeps resident bytes tiny.
+	t.Run("spillable-http-above-container-limit-passes", func(t *testing.T) {
 		a := makeLaxAgent(t)
 		body := strings.Repeat("b", 128<<10) // 128 KiB each x 36 = 4.5 MiB
-		streamMocksViaPipe(t, a, 36, 0,
-			func(i int) *models.Mock {
-				ts := base.Add(time.Duration(i) * time.Second)
-				return &models.Mock{
-					Version: "api.keploy.io/v1beta1",
-					Name:    fmt.Sprintf("http-big-%02d", i),
-					Kind:    models.HTTP,
-					Spec: models.MockSpec{
-						Metadata:         map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
-						ReqTimestampMock: ts,
-						ResTimestampMock: ts.Add(time.Millisecond),
-						HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: fmt.Sprintf("http://svc/big/%d", i)},
-						HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
-					},
-				}
-			},
-			nil,
-		)
+		streamMocksViaPipe(t, a, 36, 0, makeHTTPMock("http-big", body), nil)
 		st := loadStorage(t, a)
 		if st.diskMocks == nil || st.diskMocks.SpilledResponses() < 30 {
-			t.Fatalf("expected >85%% spillable corpus to spill and succeed, got disk=%v spilled=%d", st.diskMocks, st.diskMocks.SpilledResponses())
+			t.Fatalf("expected >100%% spillable corpus to spill and succeed, got disk=%v spilled=%d", st.diskMocks, st.diskMocks.SpilledResponses())
 		}
 	})
 
-	// Case 3: Non-spillable Generic corpus (~2.0 MiB: >30% and <85%) MUST NOT
-	// be refused at 30%; exceeding 85% (~4.0 MiB) MUST return 507 budget error.
-	t.Run("non-spillable-between-30-and-85-passes-above-85-refused", func(t *testing.T) {
+	// Case 3: Non-spillable Generic corpus below 90% (~85%) passes; exceeding
+	// 90% (3.60 MiB) returns ErrStoreMocksSpillBudgetExceeded.
+	t.Run("non-spillable-below-90-passes-above-90-refused", func(t *testing.T) {
 		payload := strings.Repeat("g", 128<<10) // 128 KiB each
 		makeGeneric := func(i int) *models.Mock {
 			ts := base.Add(time.Duration(i) * time.Second)
@@ -140,27 +136,27 @@ func TestStoreMocks_SpillAt30PercentAndRefuseOnlyAt85Percent(t *testing.T) {
 			}
 		}
 
-		// 16 x 128 KiB = 2.0 MiB (> 30% = 1.2 MiB, < 85% = 3.4 MiB) -> PASS.
+		// 27 x 128 KiB + overhead ~= 3.40 MiB (~85% of 4 MiB, < 90% = 3.6 MiB) -> PASS.
 		aMid := makeLaxAgent(t)
 		var midMocks []*models.Mock
-		for i := 0; i < 16; i++ {
+		for i := 0; i < 27; i++ {
 			midMocks = append(midMocks, makeGeneric(i))
 		}
 		hMid, decMid := readHeaderAndDecoder(t, encodeStreamBody(t, midMocks, nil))
 		if err := aMid.StoreMocksStream(ctx, hMid, decMid); err != nil {
-			t.Fatalf("non-spillable corpus at ~50%% GOMEMLIMIT (between 30%% and 85%%) must pass, got: %v", err)
+			t.Fatalf("non-spillable corpus at ~85%% container limit (between 30%% and 90%%) must pass, got: %v", err)
 		}
 
-		// 32 x 128 KiB = 4.0 MiB (> 85% = 3.4 MiB) -> ErrStoreMocksSpillBudgetExceeded.
+		// 30 x 128 KiB + overhead ~= 3.78 MiB (> 90% = 3.6 MiB) -> ErrStoreMocksSpillBudgetExceeded.
 		aHigh := makeLaxAgent(t)
 		var highMocks []*models.Mock
-		for i := 0; i < 32; i++ {
+		for i := 0; i < 30; i++ {
 			highMocks = append(highMocks, makeGeneric(i))
 		}
 		hHigh, decHigh := readHeaderAndDecoder(t, encodeStreamBody(t, highMocks, nil))
 		err := aHigh.StoreMocksStream(ctx, hHigh, decHigh)
 		if !errors.Is(err, ErrStoreMocksSpillBudgetExceeded) {
-			t.Fatalf("non-spillable lax corpus above 85%% GOMEMLIMIT: err = %v, want ErrStoreMocksSpillBudgetExceeded", err)
+			t.Fatalf("non-spillable lax corpus above 90%% container limit: err = %v, want ErrStoreMocksSpillBudgetExceeded", err)
 		}
 	})
 }
