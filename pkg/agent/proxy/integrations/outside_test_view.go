@@ -46,13 +46,15 @@ func OutsideTestPool(db MockMemDb, kind models.Kind) (pool, ahead []*models.Mock
 }
 
 // OutsideTestView reports whether db is currently serving NO test's view
-// (before the first test, between tests, or after the last test).
+// (before the first test, between tests, after the last test, or in a scoped
+// SDK mock-replay suite outside any open test scope where OutsideTestPool
+// returns ok=true).
 //
 // All parsers share this single predicate so outside-of-test fallback
 // selection never fires while an open test's view is being served (sv.Test != ""),
 // never fires when the call belongs to an opening test (TrackerAhead == true),
 // never flips mid-call on a held scope (OutsideTestViewer), and never fires on
-// a non-exact store.
+// an unscoped/non-exact store.
 func OutsideTestView(db MockMemDb) bool {
 	if db == nil {
 		return false
@@ -66,5 +68,9 @@ func OutsideTestView(db MockMemDb) bool {
 		}
 	}
 	sv, exact := SequenceViewOf(db)
-	return exact && sv.Test == ""
+	if exact {
+		return sv.Test == ""
+	}
+	_, _, ok := OutsideTestPool(db, "")
+	return ok
 }

@@ -549,7 +549,7 @@ func (h *HTTP) openAtStopHTTPMocks(mockDb integrations.MockMemDb) []*models.Mock
 // open-at-stop mock strictly outranks epochMock on at least one non-noise
 // header, query parameter, or body. Identical answered twins keep winning
 // (returns false).
-func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, mockDb integrations.MockMemDb, headerNoise map[string][]string) bool {
+func (h *HTTP) openAtStopOutranksAsyncEpoch(ctx context.Context, input *req, epochMock *models.Mock, mockDb integrations.MockMemDb, headerNoise map[string][]string) bool {
 	if input == nil || input.url == nil || epochMock == nil || epochMock.Spec.HTTPReq == nil || !h.hasOpenAtStopHTTPMocks(mockDb) {
 		return false
 	}
@@ -562,7 +562,7 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 		cands := make([]*models.Mock, 0, len(openMocks)+1)
 		cands = append(cands, openMocks...)
 		cands = append(cands, epochMock)
-		return shouldHoldOpenAtStopRearmFor(input, cands, headerNoise, exactMatchingFor(mockDb))
+		return shouldHoldOpenAtStopRearmFor(input, cands, headerNoise, exactMatchingForCtx(ctx, mockDb))
 	}
 	liveQ := input.url.Query()
 	for _, op := range openMocks {
@@ -898,12 +898,24 @@ func exactMatchingForCtx(ctx context.Context, db integrations.MockMemDb) bool {
 	return exactMatchingFor(db)
 }
 
+// isHTTPOutsideTest reports whether db is outside every open test: either
+// integrations.OutsideTestView(db) is true or the store's OutsideTestPool
+// explicitly returns ok=true for models.HTTP (such as keploy mock replay on a
+// scoped SDK suite outside any open test scope).
+func isHTTPOutsideTest(db integrations.MockMemDb) bool {
+	if integrations.OutsideTestView(db) {
+		return true
+	}
+	_, _, ok := integrations.OutsideTestPool(db, models.HTTP)
+	return ok
+}
+
 // exactMatchingFor reports whether strict exact matching governs this call.
-// Calls outside every open test (integrations.OutsideTestView(db) == true)
-// run the released selection itself (laxPasses + SchemaMatch) rather than
-// strict exact matching.
+// Calls outside every open test (isHTTPOutsideTest(db) == true) run the
+// released selection itself (laxPasses + SchemaMatch) rather than strict exact
+// matching.
 func exactMatchingFor(db integrations.MockMemDb) bool {
-	return (provenswitch.ExactMatching() || integrations.ExactMatching(db)) && !integrations.OutsideTestView(db)
+	return (provenswitch.ExactMatching() || integrations.ExactMatching(db)) && !isHTTPOutsideTest(db)
 }
 
 // strictHeaderNoiseFrom strips released-only flaky header noise (headers that
@@ -1034,7 +1046,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	exactMatch := exactMatchingForCtx(ctx, mockDb)
 	outsideTest, hasOTPin := outsideTestPinned(ctx)
 	if !hasOTPin {
-		outsideTest = !exactMatch && integrations.OutsideTestView(mockDb)
+		outsideTest = !exactMatch && isHTTPOutsideTest(mockDb)
 		ctx = withOutsideTest(ctx, outsideTest)
 	}
 	if _, hasPin := exactMatchingPinned(ctx); !hasPin {

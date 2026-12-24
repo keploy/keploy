@@ -1553,10 +1553,12 @@ func (h *heldScope) TrackerAhead() bool {
 // OutsideTestView implements integrations.OutsideTestViewer using the
 // immutable heldIn view and trackerAhead flag captured once at HoldToRound, so
 // a mid-call test open/close (settled(false) clearing h.g.readIn) never flips
-// the call's outside-of-test decision.
+// the call's outside-of-test decision. When heldIn is nil (no exact view, e.g.
+// keploy mock replay), return (false, false) so OutsideTestView falls through
+// to ask OutsideTestPool.
 func (h *heldScope) OutsideTestView() (bool, bool) {
 	if h.heldIn == nil {
-		return false, true
+		return false, false
 	}
 	return !h.trackerAhead && h.heldIn.test == "", true
 }

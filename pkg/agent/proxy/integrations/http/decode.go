@@ -431,7 +431,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// hold instead of receiving an answered epoch. Identical
 					// answered twins still win.
 					deferToOpenAtStop := false
-					if curMock, hasStream := h.asyncEngine.CurrentEpochMock(lane); hasStream && curMock != nil && h.openAtStopOutranksAsyncEpoch(input, curMock, mockDb, headerNoise) {
+					if curMock, hasStream := h.asyncEngine.CurrentEpochMock(lane); hasStream && curMock != nil && h.openAtStopOutranksAsyncEpoch(reqCtx, input, curMock, mockDb, headerNoise) {
 						deferToOpenAtStop = true
 						logAsyncDecision(true, "fallthrough_open_at_stop")
 					}
@@ -640,7 +640,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// matcher as before. Outside every test (OutsideTestView), the
 				// released selection itself runs.
 				proven := provenswitch.ExactMatching()
-				outsideForCall := integrations.OutsideTestView(mockDb)
+				outsideForCall := isHTTPOutsideTest(mockDb)
 				exactForCall = (proven || integrations.ExactMatching(mockDb)) && !outsideForCall
 				if proven {
 					// The request's first read of the round, before any
@@ -651,7 +651,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// replay stages another set, the request finds nothing
 					// to be answered with, and misses saying so.
 					db, restaged = integrations.HoldToRound(mockDb, call)
-					outsideForCall = integrations.OutsideTestView(db)
+					outsideForCall = isHTTPOutsideTest(db)
 					exactForCall = (proven || integrations.ExactMatching(db)) && !outsideForCall
 				}
 				reqCtx = withExactMatching(withOutsideTest(reqCtx, outsideForCall), exactForCall)
@@ -1367,7 +1367,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 		db, _ = integrations.HoldToRound(mockDb, call)
 	}
 
-	outsideForCall := integrations.OutsideTestView(db)
+	outsideForCall := isHTTPOutsideTest(db)
 	exactForCall := (provenswitch.ExactMatching() || integrations.ExactMatching(db)) && !outsideForCall
 	reqCtx = withExactMatching(withOutsideTest(reqCtx, outsideForCall), exactForCall)
 	noise := requestNoiseForMode(h.Logger, opts, exactForCall)

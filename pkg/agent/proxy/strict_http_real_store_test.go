@@ -312,3 +312,188 @@ func TestStrictHTTP_S6_RealMockManagerServeExactTest(t *testing.T) {
 		}
 	})
 }
+
+// scopedSDKOutsidePoolStore wraps a real *MockManager with the OutsideTestPool
+// contract for scoped SDK mock-replay suites (returning ok=true when
+// ExactMatching is armed with no open scope, ok=false inside an open test scope
+// or when unscoped).
+type scopedSDKOutsidePoolStore struct {
+	*MockManager
+	scopedSuite bool
+}
+
+func (s *scopedSDKOutsidePoolStore) OutsideTestPool(kind models.Kind) ([]*models.Mock, []*models.Mock, bool) {
+	if !s.scopedSuite || !s.ExactMatchingArmed() || s.scopeIsOpen() {
+		return nil, nil, false
+	}
+	f, _ := s.GetFilteredMocks()
+	u, _ := s.GetUnFilteredMocks()
+	pool := make([]*models.Mock, 0, len(f)+len(u))
+	for _, m := range f {
+		if m != nil && (kind == "" || m.Kind == kind) {
+			pool = append(pool, m)
+		}
+	}
+	for _, m := range u {
+		if m != nil && (kind == "" || m.Kind == kind) {
+			pool = append(pool, m)
+		}
+	}
+	return pool, nil, true
+}
+
+func (s *scopedSDKOutsidePoolStore) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	held, moved := s.MockManager.HoldToRound(call)
+	return &heldOutsidePoolWrap{MockMemDb: held, parent: s}, moved
+}
+
+type heldOutsidePoolWrap struct {
+	integrations.MockMemDb
+	parent *scopedSDKOutsidePoolStore
+}
+
+func (w *heldOutsidePoolWrap) OutsideTestPool(kind models.Kind) ([]*models.Mock, []*models.Mock, bool) {
+	if t, ok := w.MockMemDb.(integrations.TrackerAheadTeller); ok && t.TrackerAhead() {
+		return nil, nil, false
+	}
+	return w.parent.OutsideTestPool(kind)
+}
+
+func (w *heldOutsidePoolWrap) OutsideTestView() (bool, bool) {
+	if v, ok := w.MockMemDb.(integrations.OutsideTestViewer); ok {
+		return v.OutsideTestView()
+	}
+	return false, false
+}
+
+func (w *heldOutsidePoolWrap) TrackerAhead() bool {
+	if t, ok := w.MockMemDb.(integrations.TrackerAheadTeller); ok {
+		return t.TrackerAhead()
+	}
+	return false
+}
+
+func (w *heldOutsidePoolWrap) ExactMatchingArmed() bool {
+	return w.parent.ExactMatchingArmed()
+}
+
+func (w *heldOutsidePoolWrap) LoginHeaderPairs() *models.LoginHeaderPairs {
+	if lp, ok := w.MockMemDb.(integrations.LoginHeaderPairStore); ok {
+		return lp.LoginHeaderPairs()
+	}
+	return w.parent.LoginHeaderPairs()
+}
+
+func TestStrictHTTP_S19_RealMockManagerMockReplayOutsideTestPool(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	t0 := time.Date(2026, 12, 24, 10, 5, 0, 0, time.UTC)
+
+	t.Run("scoped_sdk_mock_replay_outside_scope_served_inside_scope_refused", func(t *testing.T) {
+		bootRec := makeRealStoreHTTPMock(
+			"mock-consul-reg",
+			http.MethodPut,
+			"consul.local",
+			"/v1/agent/service/register",
+			map[string]string{"Content-Type": "application/json"},
+			`{"ID":"svc-11111111-1111-4111-8111-111111111111","Name":"orders"}`,
+			`{"registered":true}`,
+			t0,
+		)
+		inTestRec := makeRealStoreHTTPMock(
+			"mock-in-test-post",
+			http.MethodPost,
+			"orders.local",
+			"/v1/orders",
+			map[string]string{"Content-Type": "application/json"},
+			`{"id":"22222222-2222-4222-8222-222222222222","item":"book"}`,
+			`{"order":"ok"}`,
+			t0.Add(time.Second),
+		)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow([]*models.Mock{bootRec, inTestRec}, nil, models.BaseTime, t0.Add(time.Hour))
+
+		store := &scopedSDKOutsidePoolStore{MockManager: mm, scopedSuite: true}
+		parser := httpint.New(zap.NewNop())
+
+		// Outside any test scope on a scoped SDK mock-replay suite:
+		// OutsideTestPool returns ok=true so a startup registration with a new
+		// instance ID is answered by released selection.
+		stBoot, bodyBoot := sendRealStoreHTTP(t, parser, store, http.MethodPut, "consul.local", "/v1/agent/service/register",
+			map[string]string{"Content-Type": "application/json"},
+			`{"ID":"svc-99999999-9999-4999-8999-999999999999","Name":"orders"}`)
+		if stBoot != http.StatusOK || bodyBoot != `{"registered":true}` {
+			t.Fatalf("scoped mock replay outside scope got (%d, %q), want (200, registered=true)", stBoot, bodyBoot)
+		}
+
+		// Inside an open test scope: OutsideTestPool returns ok=false, so a
+		// changed body is refused strictly (502).
+		mm.SetScopeMocks([]*models.Mock{inTestRec}, nil, true)
+		stIn, _ := sendRealStoreHTTP(t, parser, store, http.MethodPost, "orders.local", "/v1/orders",
+			map[string]string{"Content-Type": "application/json"},
+			`{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","item":"book"}`)
+		if stIn != http.StatusBadGateway {
+			t.Fatalf("scoped mock replay inside open scope with changed body got %d, want 502", stIn)
+		}
+		// Exact body inside the open test scope succeeds.
+		stInExact, bodyInExact := sendRealStoreHTTP(t, parser, store, http.MethodPost, "orders.local", "/v1/orders",
+			map[string]string{"Content-Type": "application/json"},
+			`{"id":"22222222-2222-4222-8222-222222222222","item":"book"}`)
+		if stInExact != http.StatusOK || bodyInExact != `{"order":"ok"}` {
+			t.Fatalf("scoped mock replay inside open scope exact call got (%d, %q), want (200, order=ok)", stInExact, bodyInExact)
+		}
+		mm.SetScopeMocks(nil, nil, false)
+	})
+
+	t.Run("unscoped_mock_replay_without_sdk_stays_strict", func(t *testing.T) {
+		rec := makeRealStoreHTTPMock(
+			"mock-unscoped-post",
+			http.MethodPost,
+			"orders.local",
+			"/v1/orders",
+			map[string]string{"Content-Type": "application/json"},
+			`{"id":"old-id","item":"book"}`,
+			`{"ok":true}`,
+			t0,
+		)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow([]*models.Mock{rec}, nil, models.BaseTime, t0.Add(time.Hour))
+
+		parser := httpint.New(zap.NewNop())
+		stDiff, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "orders.local", "/v1/orders",
+			map[string]string{"Content-Type": "application/json"},
+			`{"id":"new-id","item":"book"}`)
+		if stDiff != http.StatusBadGateway {
+			t.Fatalf("unscoped mock replay changed body got %d, want 502", stDiff)
+		}
+		stExact, bodyExact := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "orders.local", "/v1/orders",
+			map[string]string{"Content-Type": "application/json"},
+			`{"id":"old-id","item":"book"}`)
+		if stExact != http.StatusOK || bodyExact != `{"ok":true}` {
+			t.Fatalf("unscoped mock replay exact body got (%d, %q), want (200, ok=true)", stExact, bodyExact)
+		}
+	})
+
+	t.Run("tracker_ahead_never_treated_as_outside_test", func(t *testing.T) {
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.SetExactMatching(true)
+		store := &scopedSDKOutsidePoolStore{MockManager: mm, scopedSuite: true}
+		held, _ := store.HoldToRound(mm.MarkCallRound().WithTrackerAhead(true))
+		if integrations.OutsideTestView(held) {
+			t.Fatal("OutsideTestView must be false when call was marked with TrackerAhead=true")
+		}
+		if _, _, ok := integrations.OutsideTestPool(held, models.HTTP); ok {
+			t.Fatal("OutsideTestPool must return ok=false when call was marked with TrackerAhead=true")
+		}
+	})
+}
