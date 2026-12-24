@@ -992,14 +992,17 @@ func TestColdCacheReadPool_Scale100k50KB(t *testing.T) {
 		baseStart := time.Now()
 		for i := 0; i < coldReads; i++ {
 			rk := fmt.Sprintf("GET key:%04d", i%coldKeys)
+			_, rel := integrations.HoldToRound(mm.ServingFor(nil), integrations.MarkCallRound(mm))
 			var loaded *models.Mock
 			var loadErr error
 			if err := disk.RangeKeys(models.REDIS, []string{rk}, func(_ string, load func() (*models.Mock, error)) bool {
 				loaded, loadErr = load()
 				return false
 			}); err != nil {
+				rel()
 				t.Fatalf("round %d baseline RangeKeys(%d): %v", round, i, err)
 			}
+			rel()
 			if loadErr != nil || loaded == nil || len(loaded.Spec.GenericResponses[0].Message[0].Data) != 50*1024 {
 				t.Fatalf("round %d baseline decode(%d): err=%v", round, i, loadErr)
 			}
@@ -1033,9 +1036,10 @@ func TestColdCacheReadPool_Scale100k50KB(t *testing.T) {
 		poolStart := time.Now()
 		for i := 0; i < coldReads; i++ {
 			rk := fmt.Sprintf("GET key:%04d", i%coldKeys)
-			held, _ := integrations.HoldToRound(mm.ServingFor(nil), integrations.MarkCallRound(mm))
+			held, rel := integrations.HoldToRound(mm.ServingFor(nil), integrations.MarkCallRound(mm))
 			set, ok := integrations.ColdCacheReadPool(held, models.REDIS, []string{rk})
 			if !ok || len(set.Candidates) == 0 {
+				rel()
 				t.Fatalf("round %d ColdCacheReadPool(%d): ok=%v len=%d", round, i, ok, len(set.Candidates))
 			}
 			var loaded *models.Mock
@@ -1044,6 +1048,7 @@ func TestColdCacheReadPool_Scale100k50KB(t *testing.T) {
 				loaded, loadErr = c.Load()
 				return false
 			})
+			rel()
 			if loadErr != nil || loaded == nil || len(loaded.Spec.GenericResponses[0].Message[0].Data) != 50*1024 {
 				t.Fatalf("round %d pool decode(%d): err=%v", round, i, loadErr)
 			}
