@@ -210,7 +210,10 @@ func (h *heldScope) MockSpent(name string) bool {
 		return true
 	}
 	v := h.readView()
-	return v != nil && v.spentNow(name)
+	if v == nil {
+		return h.MockManager.MockSpent(name)
+	}
+	return v.spentNow(name)
 }
 
 // The consume doors refuse what h hides, the call's decision asked first for
@@ -221,20 +224,40 @@ func (h *heldScope) DeleteFilteredMock(mock models.Mock) bool {
 	return !h.refuses(&mock) && h.settled(h.roundScope.DeleteFilteredMock(mock))
 }
 
+func (h *heldScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return !h.refuses(&mock) && h.settled(h.roundScope.deleteFilteredMockTracked(mock, outside, suiteScoped))
+}
+
 func (h *heldScope) DeleteUnFilteredMock(mock models.Mock) bool {
 	return !h.refuses(&mock) && h.settled(h.roundScope.DeleteUnFilteredMock(mock))
+}
+
+func (h *heldScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return !h.refuses(&mock) && h.settled(h.roundScope.deleteUnFilteredMockTracked(mock, outside, suiteScoped))
 }
 
 func (h *heldScope) DeleteStartupMock(mock models.Mock) bool {
 	return !h.refuses(&mock) && h.settled(h.roundScope.DeleteStartupMock(mock))
 }
 
+func (h *heldScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return !h.refuses(&mock) && h.settled(h.roundScope.deleteStartupMockTracked(mock, outside, suiteScoped))
+}
+
 func (h *heldScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
 	return !h.refuses(old) && h.settled(h.roundScope.UpdateUnFilteredMock(old, new))
 }
 
+func (h *heldScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool) bool {
+	return !h.refuses(old) && h.settled(h.roundScope.updateUnFilteredMockTracked(old, new, outside, suiteScoped))
+}
+
 func (h *heldScope) MarkMockAsUsed(mock models.Mock) bool {
 	return !h.refuses(&mock) && h.settled(h.roundScope.MarkMockAsUsed(mock))
+}
+
+func (h *heldScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return !h.refuses(&mock) && h.settled(h.roundScope.markMockAsUsedTracked(mock, outside, suiteScoped))
 }
 
 // settled is ok, a consume door's answer, after h took a refusal into its

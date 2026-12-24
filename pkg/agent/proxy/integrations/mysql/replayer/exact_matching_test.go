@@ -115,17 +115,33 @@ func TestExactMatchingWithoutExactViewRefusesDifferentStatementAndPreventsDouble
 		m.TestModeInfo.Lifetime = models.LifetimePerTest
 		m.TestModeInfo.IsFiltered = true
 
-		db := &exactMatchingOnlyMySQLDb{
+		// First consume succeeds through DeleteFilteredMock on an armed store
+		// without an exact view; once deleted, a second consume fails closed
+		// without calling MarkMockAsUsed (which would double-serve it).
+		first := &exactMatchingOnlyMySQLDb{
+			fakeMockDb:    &fakeMockDb{},
+			exactMatching: true,
+			deleteReturns: true,
+			updateReturns: false,
+		}
+		if ok := updateMock(context.Background(), logger, m, first, nil); !ok {
+			t.Fatal("first consume on armed store must succeed through DeleteFilteredMock")
+		}
+		if first.markUsedCalled != 0 {
+			t.Fatalf("first consume called MarkMockAsUsed %d times; want 0", first.markUsedCalled)
+		}
+
+		second := &exactMatchingOnlyMySQLDb{
 			fakeMockDb:    &fakeMockDb{},
 			exactMatching: true,
 			deleteReturns: false,
 			updateReturns: false,
 		}
-		if ok := updateMock(context.Background(), logger, m, db, nil); ok {
-			t.Fatal("updateMock must return false when DeleteFilteredMock and UpdateUnFilteredMock fail without an exact view")
+		if ok := updateMock(context.Background(), logger, m, second, nil); ok {
+			t.Fatal("second consume must fail closed when DeleteFilteredMock and UpdateUnFilteredMock fail without an exact view")
 		}
-		if db.markUsedCalled != 0 {
-			t.Fatalf("MarkMockAsUsed called %d times; want 0 when ExactServing is false", db.markUsedCalled)
+		if second.markUsedCalled != 0 {
+			t.Fatalf("MarkMockAsUsed called %d times; want 0 when ExactServing is false", second.markUsedCalled)
 		}
 	})
 

@@ -1162,20 +1162,40 @@ func (s *roundScope) DeleteFilteredMock(mock models.Mock) bool {
 	return s.deleteFilteredMock(mock, &s.g)
 }
 
+func (s *roundScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.deleteFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+}
+
 func (s *roundScope) DeleteUnFilteredMock(mock models.Mock) bool {
 	return s.deleteUnFilteredMock(mock, &s.g)
+}
+
+func (s *roundScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.deleteUnFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
 }
 
 func (s *roundScope) DeleteStartupMock(mock models.Mock) bool {
 	return s.deleteStartupMock(mock, &s.g, true)
 }
 
+func (s *roundScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.deleteStartupMockWithTrack(mock, &s.g, true, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+}
+
 func (s *roundScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
 	return s.updateUnFilteredMock(old, new, &s.g)
 }
 
+func (s *roundScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.updateUnFilteredMockWithTrack(old, new, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+}
+
 func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
 	return s.markMockAsUsed(mock, &s.g)
+}
+
+func (s *roundScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.markMockAsUsedWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
 }
 
 var (
@@ -1658,6 +1678,63 @@ func (h *heldScope) GetStartupMocksByKind(kind models.Kind) ([]*models.Mock, err
 func (h *heldScope) GetStagedStartupMocksByKind(kind models.Kind) ([]*models.Mock, error) {
 	return h.held(h.MockManager.GetStagedStartupMocksByKind(kind))
 }
+
+// OutsideTestPool implements integrations.OutsideTestPoolReader on the view
+// h's call was read in (readView), preserving one rule for the call's whole
+// life even if a test opens mid-call, and delegating armed non-view
+// mock-replay stores (v == nil) cleanly.
+func (h *heldScope) OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
+	v := h.readView()
+	if v != nil && v.test != "" {
+		return nil, nil, false
+	}
+	if v == nil && h.g.at.Epoch == 0 {
+		return h.outsideTestPoolIn(nil, kind)
+	}
+	if h.moved() || h.viewGone() {
+		return nil, nil, v != nil
+	}
+	pool, ahead, ok = h.outsideTestPoolIn(v, kind)
+	if !ok {
+		return nil, nil, false
+	}
+	if h.moved() || h.viewGone() {
+		return nil, nil, v != nil
+	}
+	return h.unhidden(pool), h.unhidden(ahead), true
+}
+
+// outsideTestPoolUnscoped implements the unexported unscoped mock-replay
+// lookup on heldScope, preserving moved()/viewGone()/unhidden() guards when
+// wrapped inside scopedMockDb (e.g. HoldToRound over scopedMockDb).
+func (h *heldScope) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) ([]*models.Mock, bool) {
+	if h.g.at.Epoch != 0 && (h.moved() || h.viewGone()) {
+		return nil, false
+	}
+	raw, ok := h.MockManager.outsideTestPoolUnscoped(kind, suiteScoped)
+	if !ok {
+		return nil, false
+	}
+	if h.g.at.Epoch != 0 && (h.moved() || h.viewGone()) {
+		return nil, false
+	}
+	return h.unhidden(raw), true
+}
+
+var _ integrations.OutsideTestPoolReader = (*heldScope)(nil)
+
+// OutsidePoolRevision implements integrations.OutsidePoolRevisionReader on
+// the held scope: returns integrations.RestagedGeneration once the held
+// staging has moved, and an integrations.ElsewhereGeneration-range value once
+// the held view has been replaced (via h.generation).
+func (h *heldScope) OutsidePoolRevision(kind models.Kind) uint64 {
+	if h.g.at.Epoch == 0 {
+		return h.MockManager.OutsidePoolRevision(kind)
+	}
+	return h.generation(h.MockManager.OutsidePoolRevision(kind))
+}
+
+var _ integrations.OutsidePoolRevisionReader = (*heldScope)(nil)
 
 func (h *heldScope) StagedStartupGeneration() uint64 {
 	return h.generation(h.MockManager.StagedStartupGeneration())

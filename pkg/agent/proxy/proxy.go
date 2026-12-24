@@ -2623,6 +2623,14 @@ func (p *Proxy) setMockManager(m *MockManager) {
 	// A new session: no test worker is served on until the agent serves it
 	// again, and nothing staged on prev is m's.
 	p.endInstances()
+	if m != nil {
+		p.workerScopeMu.Lock()
+		hasScoped := len(p.mappedUniverse) > 0 || len(p.workerScope) > 0
+		p.workerScopeMu.Unlock()
+		if hasScoped {
+			m.SetScopedSuite(true)
+		}
+	}
 	if prev != nil {
 		prev.Close()
 	}

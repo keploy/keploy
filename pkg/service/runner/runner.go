@@ -584,6 +584,8 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 	// startup-init traffic (HikariCP pool warm-up, driver handshakes)
 	// that lands before the first per-test RunTest narrows the
 	// window. Matches replay.go:1047 / 1156.
+	// Keep ExactMatching off during setupTestSet's startup-init warm-up window
+	// (no test is open yet; sendPerTestParams arms ExactMatching once tests run).
 	initialParams := models.MockFilterParams{
 		AfterTime:          models.BaseTime,
 		BeforeTime:         time.Now(),
@@ -591,6 +593,7 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		UseMappingBased:    useMappingBased,
 		TotalConsumedMocks: map[string]models.MockState{},
 		StrictMockWindow:   r.strictMockWindow(),
+		ExactMatching:      false,
 	}
 	if err := r.instrumentation.UpdateMockParams(gCtx, initialParams); err != nil {
 		return nil, fmt.Errorf("failed to set initial mock filter params: %w", err)
@@ -821,6 +824,7 @@ func (r *Runner) sendPerTestParams(ctx context.Context, setup *testSetSetup, exp
 		MockMapping:        expected,
 		TotalConsumedMocks: setup.snapshotConsumed(r.agentReadsConsumedPerTestOnly()),
 		StrictMockWindow:   r.strictMockWindow(),
+		ExactMatching:      provenswitch.ExactMatching(),
 	}
 	return r.instrumentation.UpdateMockParams(ctx, params)
 }

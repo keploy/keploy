@@ -2541,6 +2541,7 @@ func (d *DiskMocks) IndexBytes() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	aux := d.byKeyBytes +
+		d.kindCacheBytes +
 		int64(len(d.kindOf))*64 +
 		int64(len(d.phase))*48 +
 		int64(len(d.clockOf))*48
