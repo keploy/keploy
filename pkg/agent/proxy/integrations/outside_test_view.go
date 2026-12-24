@@ -23,6 +23,38 @@ type OutsideTestPoolReader interface {
 	OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool)
 }
 
+// IsOutsideTestReader is implemented by MockMemDb stores that can report
+// whether the current call is outside any open test without constructing the
+// outside-of-test candidate pool.
+type IsOutsideTestReader interface {
+	IsOutsideTest() bool
+}
+
+// IsOutsideTest reports whether db is currently outside any open test (the
+// exact same condition as OutsideTestPool(db, kind)'s ok result) without
+// allocating or building the candidate pool:
+//   - true under exact serving while no test is open (sv.Test == ""), OR
+//   - true under keploy mock replay on a scoped SDK suite while no test scope
+//     is open.
+//   - false when db is nil, inside an open test/scope, not armed for exact
+//     matching, or running an unscoped suite without the SDK.
+//
+// When a custom MockMemDb implements OutsideTestPoolReader without
+// IsOutsideTestReader, IsOutsideTest falls back to OutsideTestPool(db, "").
+func IsOutsideTest(db MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if r, has := db.(IsOutsideTestReader); has {
+		return r.IsOutsideTest()
+	}
+	if r, has := db.(OutsideTestPoolReader); has {
+		_, _, ok := r.OutsideTestPool("")
+		return ok
+	}
+	return false
+}
+
 // OutsideTestPool returns the candidate pool and next-test in-flight ("ahead")
 // recordings visible while db is outside any open test:
 //   - Under exact serving (exact view with sv.Test == "", i.e. OutsideTestView(db)), OR

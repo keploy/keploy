@@ -1726,6 +1726,45 @@ func (h *heldScope) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) 
 
 var _ integrations.OutsideTestPoolReader = (*heldScope)(nil)
 
+// IsOutsideTest implements integrations.IsOutsideTestReader on the view h's
+// call was read in (readView), matching heldScope.OutsideTestPool's ok result
+// with zero allocations. For v != nil with v.test == "", OutsideTestPool
+// returns ok=true whether or not the staging moved, so IsOutsideTest returns
+// true directly without mutating h.g.restaged.
+func (h *heldScope) IsOutsideTest() bool {
+	v := h.readView()
+	if v != nil {
+		return v.test == ""
+	}
+	if h.g.at.Epoch == 0 {
+		return h.isOutsideTestIn(nil)
+	}
+	if h.moved() || h.viewGone() {
+		return false
+	}
+	if !h.isOutsideTestIn(nil) {
+		return false
+	}
+	return !h.moved() && !h.viewGone()
+}
+
+// isOutsideTestUnscoped implements the unexported zero-allocation unscoped
+// mock-replay check on heldScope, matching outsideTestPoolUnscoped's ok result.
+func (h *heldScope) isOutsideTestUnscoped(suiteScoped bool) bool {
+	if h.g.at.Epoch != 0 && (h.moved() || h.viewGone()) {
+		return false
+	}
+	if !h.MockManager.isOutsideTestUnscoped(suiteScoped) {
+		return false
+	}
+	if h.g.at.Epoch != 0 && (h.moved() || h.viewGone()) {
+		return false
+	}
+	return true
+}
+
+var _ integrations.IsOutsideTestReader = (*heldScope)(nil)
+
 // OutsidePoolRevision implements integrations.OutsidePoolRevisionReader on
 // the held scope: returns integrations.RestagedGeneration once the held
 // staging has moved, and an integrations.ElsewhereGeneration-range value once
