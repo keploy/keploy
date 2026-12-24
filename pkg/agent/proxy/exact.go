@@ -466,10 +466,14 @@ type exactState struct {
 	// Suites with the SDK get OutsideTestPool (released outside-test handling)
 	// when no scope is open; suites without the SDK stay exact.
 	scopedSuite atomic.Bool
-	// unscopedSpent tracks LifetimePerTest mocks consumed via MarkMockAsUsed
-	// in unscoped/scoped mock replay (v == nil) so unscopedOutsidePool omits
-	// them until the next staging or session reset.
-	unscopedSpent sync.Map
+	// unscopedSpent tracks single-use recordings (delete doors and message
+	// deliveries) consumed outside any open scope in unscoped/scoped mock
+	// replay (v == nil) so every read door omits them until the next staging
+	// or session reset. unscopedSpentMu guards all writes/clears together with
+	// unscopedSpentN so reads can fast-path on unscopedSpentN == 0 without races.
+	unscopedSpentMu sync.RWMutex
+	unscopedSpent   map[string]struct{}
+	unscopedSpentN  atomic.Int64
 	// last is the latest test view while it is in force: its outcome is
 	// read after the test stops being served (ExactTestOutcome). Once
 	// another view replaces it, its outcome is kept by name (ended), and
@@ -1144,6 +1148,7 @@ const (
 	restoreDoorFiltered
 	restoreDoorStartup
 	restoreDoorUsage
+	restoreDoorUpdate
 )
 
 func (m *MockManager) consumeOutside(mk *models.Mock, inTest bool) exactVerdict {
@@ -1294,10 +1299,51 @@ func (m *MockManager) restoreStartupOutsideLocked() {
 		return
 	}
 	m.restoreLocked(restored)
+	if len(kinds) == 0 {
+		m.bumpOutsidePoolRevision()
+		return
+	}
 	for k := range kinds {
 		m.bumpViewKind(k)
+		m.bumpOutsidePoolRevisionKind(k)
 	}
-	m.bumpOutsidePoolRevision()
+}
+
+// consumeOutsideKeeping settles a keeping-door consume (MarkMockAsUsed /
+// UpdateUnFilteredMock) of a non-protocol-phase, non-delivery pool recording
+// outside any test: it never refuses for repeat use and never writes st.spent,
+// noting the name in st.between so gapOrder offers unused recordings first in
+// recorded order and repeats the last recorded answer once all have been used.
+func (m *MockManager) consumeOutsideKeeping(mk *models.Mock) (verdict exactVerdict, first bool) {
+	st := m.outsideNow()
+	if st == nil || mk == nil || mk.Name == "" {
+		return exactServed, false
+	}
+	staged := m.resolveOutsideStaged(st, mk)
+	if staged == nil {
+		return exactServed, false
+	}
+	series := m.exact.poolSeries.Load()
+	trails := m.exact.poolTrails.Load()
+	once := answersOnceIn(trails, series, mk.Name)
+	deliv := !series.has(mk.Name) && (models.IsMessageDelivery(staged) || models.IsMessageDelivery(mk))
+	st.spendMu.Lock()
+	if outsideSpent(st, series, trails, mk.Name, true, false) {
+		st.spendMu.Unlock()
+		return exactRefused, false
+	}
+	if once {
+		st.trailUsed.Store(mk.Name, true)
+	}
+	if deliv {
+		st.deliveryUsed.Store(mk.Name, true)
+	}
+	_, was := st.between.LoadOrStore(mk.Name, true)
+	if !was {
+		st.betweenN.Add(1)
+	}
+	st.spendMu.Unlock()
+	return exactServed, !was
 }
 
 // consumeBetween settles a consume of mk, one of the worker scope's, whose
@@ -1391,10 +1437,15 @@ func (v *exactView) gapOrder(in []*models.Mock) []*models.Mock {
 	if !v.outside.anyBetween(e) {
 		return in
 	}
-	var rest, used []*models.Mock
-	for _, mk := range in {
-		if mk != nil && v.isWorker(mk.Name) && v.outside.consumedBetween(mk.Name, e) {
-			used = append(used, mk)
+	type usedEntry struct {
+		mk      *models.Mock
+		origIdx int
+	}
+	var rest []*models.Mock
+	var used []usedEntry
+	for idx, mk := range in {
+		if mk != nil && v.outside.consumedBetween(mk.Name, e) {
+			used = append(used, usedEntry{mk: mk, origIdx: idx})
 			continue
 		}
 		rest = append(rest, mk)
@@ -1403,12 +1454,27 @@ func (v *exactView) gapOrder(in []*models.Mock) []*models.Mock {
 		return in
 	}
 	sort.SliceStable(used, func(i, j int) bool {
+		a, b := used[i], used[j]
 		if v.workerOrder != nil {
-			return v.workerOrder[used[i].Name] > v.workerOrder[used[j].Name]
+			oa, okA := v.workerOrder[a.mk.Name]
+			ob, okB := v.workerOrder[b.mk.Name]
+			if okA && okB && oa != ob {
+				return oa > ob
+			}
 		}
-		return used[i].Spec.ReqTimestampMock.After(used[j].Spec.ReqTimestampMock)
+		ta, tb := a.mk.Spec.ReqTimestampMock, b.mk.Spec.ReqTimestampMock
+		if !ta.Equal(tb) {
+			return ta.After(tb)
+		}
+		if a.mk.TestModeInfo.SortOrder != b.mk.TestModeInfo.SortOrder {
+			return a.mk.TestModeInfo.SortOrder > b.mk.TestModeInfo.SortOrder
+		}
+		return a.origIdx > b.origIdx
 	})
-	return append(rest, used...)
+	for _, u := range used {
+		rest = append(rest, u.mk)
+	}
+	return rest
 }
 
 // spendsInTests reports whether a consume of mk settled in v spends it for
@@ -4784,10 +4850,8 @@ func (m *MockManager) unscopedOutsidePool(kind models.Kind) []*models.Mock {
 		if m.bootConsumed(mk) {
 			return
 		}
-		if mk.Name != "" {
-			if _, spent := m.exact.unscopedSpent.Load(mk.Name); spent {
-				return
-			}
+		if mk.Name != "" && m.isUnscopedSpent(mk.Name) {
+			return
 		}
 		pool = append(pool, mk)
 	}
@@ -4942,8 +5006,8 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 	}
 	return settleInForce(m, exactRefused, func(v *exactView) (exactVerdict, <-chan struct{}) {
 		openAtStop := mk != nil && mk.FaultOf() != nil && mk.FaultOf().OpenAtStop
-		outsidePerTestUsage := v != nil && mk != nil && v.test == "" && !g.windowed(v) && !mk.IsProtocolPhase() && mk.TestModeInfo.Lifetime == models.LifetimePerTest
-		if v != nil && mk != nil && (openAtStop || evicts || outsidePerTestUsage || (v.atAppStart && v.isBootOffered(mk.Name)) || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
+		outsideKeeping := v != nil && mk != nil && v.test == "" && !g.windowed(v) && !mk.IsProtocolPhase()
+		if v != nil && mk != nil && (openAtStop || evicts || outsideKeeping || (v.atAppStart && v.isBootOffered(mk.Name)) || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
 			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.ExactMatching() && m.exact.learnEnded.Load()) {
 				// What a spend reads (consumeOutside), and the staged
 				// recording its take names (stagedRecording), before the
@@ -4967,9 +5031,23 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 			defer m.exact.round.mu.Unlock()
 			verdict, wait, after := m.exactConsumeInOpt(v, mk, evicts, door, g)
 			// One the view passes is its tier's to take, in this step: a
-			// tier that refuses it refuses the consume.
+			// tier that refuses it refuses the consume. For an outside-test
+			// keeping UpdateUnFilteredMock on a startup-only or filtered-only
+			// mock not present in m.unfiltered, record usage without refusing.
 			if wait == nil && verdict == exactPass && tier != nil && !tier() {
-				verdict = exactRefused
+				if v != nil && v.test == "" && !g.windowed(v) && door == restoreDoorUpdate && mk != nil && !mk.IsProtocolPhase() {
+					verdict = exactServed
+					prevAfter := after
+					after = func() {
+						m.noteExactSpent(mk)
+						if prevAfter != nil {
+							prevAfter()
+						}
+					}
+				} else {
+					verdict = exactRefused
+					after = nil
+				}
 			}
 			// Told once the consume went through, in this step, still
 			// holding the round lock: never of one refused. One that found
@@ -5160,19 +5238,31 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 	}
 	worker := v.spendsInTests(mk, windowed)
 	bootDelivery := v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk)
-	outsidePerTestUsage := v.test == "" && !windowed && !mk.IsProtocolPhase() && mk.TestModeInfo.Lifetime == models.LifetimePerTest
-	if !evicts && !worker && !v.spendsAsPool(mk) && !bootDelivery && !outsidePerTestUsage {
+	if !evicts && !worker && !v.spendsAsPool(mk) && !bootDelivery {
+		if v.test == "" && !windowed && !mk.IsProtocolPhase() {
+			v.mu.Lock()
+			if wait := v.closedWait(); wait != nil {
+				v.mu.Unlock()
+				return exactRefused, wait, nil
+			}
+			verdict, first := m.consumeOutsideKeeping(mk)
+			v.mu.Unlock()
+			if verdict != exactServed {
+				return verdict, nil, nil
+			}
+			return exactPass, nil, func() { m.bumpBetween(mk.Kind, first) }
+		}
 		return exactPass, nil, nil
 	}
 	// A data-plane recording consumed through a delete door with no test
 	// open is spent for the staging: it answers at most one request in the
-	// set. So is one of the pool's under the background rules, in a test or
-	// between tests, through any door: the background is the set's, whoever's
-	// call it answers. A per-test-lifetime recording consumed outside any test
-	// through any door (including MarkMockAsUsed / UpdateUnFilteredMock) is
-	// likewise marked spent so OutsideTestPool stops offering it until the
-	// next staging restores startup-band recordings. One of the worker scope's
-	// a test consumes is spent for the windows of the staging (consumeOutside's
+	// set. So is a message delivery, or one of the pool's under the background
+	// rules, in a test or between tests, through any door: the background is
+	// the set's, whoever's call it answers. Keeping doors (MarkMockAsUsed /
+	// UpdateUnFilteredMock) on ordinary recordings outside tests are handled
+	// above via consumeOutsideKeeping so they never refuse and repeat the last
+	// answer once all copies have been used. One of the worker scope's a test
+	// consumes is spent for the windows of the staging (consumeOutside's
 	// inTest). Which of the two a worker-scope consume is follows the view its
 	// call was read in (windowed), not the one in force as it settles: a call
 	// read between tests whose commit lands after the next test opened is still

@@ -126,17 +126,21 @@ func TestOutsideTestPool_AppStartExposesAllSetRecordingsAndAllowsConsume(t *test
 	t.Run("UpdateUnFilteredMock_and_MarkMockAsUsed_on_bootOffered_filtered_mocks", func(t *testing.T) {
 		boot := outsidePoolMock("boot-gen", models.GENERIC, 100*time.Millisecond, models.LifetimePerTest)
 		t3Generic := outsidePoolMock("test3-gen", models.GENERIC, 3*time.Second, models.LifetimePerTest)
-		t3Redis := outsidePoolMock("test3-redis", models.REDIS, 3*time.Second, models.LifetimePerTest)
+		t3Redis1 := outsidePoolMock("test3-redis-1", models.REDIS, 3*time.Second, models.LifetimePerTest)
+		t3Redis2 := outsidePoolMock("test3-redis-2", models.REDIS, 3100*time.Millisecond, models.LifetimePerTest)
+		t3Redis3 := outsidePoolMock("test3-redis-3", models.REDIS, 3200*time.Millisecond, models.LifetimePerTest)
 
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
 		mm.ResetForReplaySession()
 		mm.ArmSetFence()
 		mm.SeedStartupCutoff(exactT0.Add(time.Second))
-		mm.SetMocksWithWindow([]*models.Mock{boot, t3Generic, t3Redis}, nil, models.BaseTime, time.Now())
+		mm.SetMocksWithWindow([]*models.Mock{boot, t3Generic, t3Redis1, t3Redis2, t3Redis3}, nil, models.BaseTime, time.Now())
 		mm.ServeExactPool(models.PoolKeyNone, []string{"boot-gen"})
 
-		// Generic consumes filtered bootOffered mocks via UpdateUnFilteredMock (evicts=false).
+		// Keeping door UpdateUnFilteredMock never refuses and never removes
+		// non-delivery recordings outside a test; used recordings stay in the
+		// pool after unused ones so extra polls repeat the last answer.
 		genPool, _, ok := integrations.OutsideTestPool(mm, models.GENERIC)
 		if !ok || !outsidePoolHasName(genPool, "test3-gen") {
 			t.Fatalf("app-start generic pool = %v (ok=%v); want test3-gen", mockNamesOf(genPool), ok)
@@ -146,35 +150,39 @@ func TestOutsideTestPool_AppStartExposesAllSetRecordingsAndAllowsConsume(t *test
 		if !mm.UpdateUnFilteredMock(t3Generic, updated) {
 			t.Fatal("app-start: UpdateUnFilteredMock refused bootOffered filtered generic mock")
 		}
-		if mm.UpdateUnFilteredMock(t3Generic, updated) {
-			t.Fatal("app-start: UpdateUnFilteredMock served bootOffered generic mock twice at app start")
+		if !mm.UpdateUnFilteredMock(updated, updated.ShallowCopy()) {
+			t.Fatal("app-start: repeat UpdateUnFilteredMock outside a test must not refuse")
 		}
 		genAfter, _, _ := integrations.OutsideTestPool(mm, models.GENERIC)
-		if outsidePoolHasName(genAfter, "test3-gen") {
-			t.Fatalf("app-start: spent test3-gen still returned in app-start pool: %v", mockNamesOf(genAfter))
+		if !outsidePoolHasName(genAfter, "test3-gen") {
+			t.Fatalf("app-start: keeping-door test3-gen disappeared from app-start pool: %v", mockNamesOf(genAfter))
 		}
 
-		// Redis/Mongo/HTTP consume filtered bootOffered mocks via MarkMockAsUsed (evicts=false).
-		redisPool, _, ok := integrations.OutsideTestPool(mm, models.REDIS)
-		if !ok || !outsidePoolHasName(redisPool, "test3-redis") {
-			t.Fatalf("app-start redis pool = %v (ok=%v); want test3-redis", mockNamesOf(redisPool), ok)
+		// Keeping door MarkMockAsUsed walks 3 recorded polls in recorded order
+		// and then repeats the last answer across 10 total polls (1, 2, 3, 3, ...).
+		wantSeq := []string{
+			"test3-redis-1", "test3-redis-2", "test3-redis-3",
+			"test3-redis-3", "test3-redis-3", "test3-redis-3",
+			"test3-redis-3", "test3-redis-3", "test3-redis-3", "test3-redis-3",
 		}
-		if !mm.MarkMockAsUsed(*t3Redis) {
-			t.Fatal("app-start: MarkMockAsUsed refused bootOffered filtered redis mock")
-		}
-		if mm.MarkMockAsUsed(*t3Redis) {
-			t.Fatal("app-start: MarkMockAsUsed served bootOffered LifetimePerTest redis mock twice at app start")
-		}
-		redisAfter, _, _ := integrations.OutsideTestPool(mm, models.REDIS)
-		if outsidePoolHasName(redisAfter, "test3-redis") {
-			t.Fatalf("app-start: spent test3-redis still returned in app-start pool: %v", mockNamesOf(redisAfter))
+		for poll := 0; poll < len(wantSeq); poll++ {
+			redisPool, _, ok := integrations.OutsideTestPool(mm, models.REDIS)
+			if !ok || len(redisPool) != 3 {
+				t.Fatalf("poll %d: redis pool = %v (ok=%v); want 3 mocks", poll, mockNamesOf(redisPool), ok)
+			}
+			if redisPool[0].Name != wantSeq[poll] {
+				t.Fatalf("poll %d: first candidate = %s (pool=%v); want %s", poll, redisPool[0].Name, mockNamesOf(redisPool), wantSeq[poll])
+			}
+			if !mm.MarkMockAsUsed(*redisPool[0]) {
+				t.Fatalf("poll %d: MarkMockAsUsed(%s) refused outside a test", poll, redisPool[0].Name)
+			}
 		}
 
 		// test-3 still receives its own fresh copies when test-3 opens.
-		mm.ServeExactTest("test-3", []*models.Mock{t3Generic, t3Redis})
+		mm.ServeExactTest("test-3", []*models.Mock{t3Generic, t3Redis1})
 		ptGen, _ := mm.GetFilteredMocksByKind(models.GENERIC)
 		ptRed, _ := mm.GetFilteredMocksByKind(models.REDIS)
-		if len(ptGen) != 1 || ptGen[0].Name != "test3-gen" || len(ptRed) != 1 || ptRed[0].Name != "test3-redis" {
+		if len(ptGen) != 1 || ptGen[0].Name != "test3-gen" || len(ptRed) != 1 || ptRed[0].Name != "test3-redis-1" {
 			t.Fatalf("test-3 lost its own copies: gen=%v redis=%v", mockNamesOf(ptGen), mockNamesOf(ptRed))
 		}
 	})
@@ -510,35 +518,34 @@ func TestOutsideTestPool_StartupRestoredAtNextStaging(t *testing.T) {
 			t.Fatalf("post-test-1 DeleteFilteredMock with zero cutoff must stay spent across test-2: pool=%v", mockNamesOf(noCutoffPool))
 		}
 
-		// Case (d): restoreDoorUsage (MarkMockAsUsed / UpdateUnFilteredMock) at
-		// zero-cutoff boot (non-background-routed set): pre-cutoff startup mock is
-		// restored after test-1 once cutoff arrives, while post-cutoff mock is
-		// dropped and NOT resurrected; meanwhile under background routing
-		// (spendsAsPool), a background-pool mock consumed via MarkMockAsUsed
-		// stays spent across test-1.
+		// Case (d): keeping door MarkMockAsUsed at zero-cutoff boot (non-
+		// background-routed set) never removes recordings from OutsideTestPool:
+		// unused recordings stay first and used recordings repeat in reverse
+		// recorded order (latest first), while under background routing
+		// (spendsAsPool, Case (e)) a background-pool mock still spends once.
 		mmUsage := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mmUsage.Close)
 		mmUsage.ResetForReplaySession()
 		mmUsage.ArmSetFence()
 		mmUsage.SetMocksWithWindow([]*models.Mock{bootEarly, gapLate, t1Rec}, nil, models.BaseTime, time.Now())
 		mmUsage.ServeExactPool(models.PoolKeyNone, []string{"boot-early", "gap-late"})
-		if !mmUsage.MarkMockAsUsed(*bootEarly) || !mmUsage.MarkMockAsUsed(*gapLate) {
-			t.Fatal("precondition: MarkMockAsUsed at boot failed")
+		if !mmUsage.MarkMockAsUsed(*bootEarly) || !mmUsage.MarkMockAsUsed(*bootEarly) {
+			t.Fatal("precondition: keeping-door MarkMockAsUsed at boot must never refuse")
 		}
-		// Immediately after MarkMockAsUsed at boot, OutsideTestPool must NOT re-offer either used LifetimePerTest mock.
 		midPool, _, ok := integrations.OutsideTestPool(mmUsage, models.GRPC_EXPORT)
-		if !ok || outsidePoolHasName(midPool, "boot-early") || outsidePoolHasName(midPool, "gap-late") {
-			t.Fatalf("used LifetimePerTest mocks must be omitted immediately after MarkMockAsUsed: pool=%v", mockNamesOf(midPool))
+		if !ok || !outsidePoolHasName(midPool, "boot-early") || !outsidePoolHasName(midPool, "gap-late") {
+			t.Fatalf("keeping-door mocks must stay in OutsideTestPool: pool=%v", mockNamesOf(midPool))
+		}
+		// Unused gap-late must precede used boot-early.
+		if midPool[0].Name != "gap-late" {
+			t.Fatalf("unused mock must precede used mock in OutsideTestPool: pool=%v", mockNamesOf(midPool))
 		}
 		mmUsage.SeedStartupCutoff(exactT0.Add(time.Second))
 		mmUsage.ServeExactTest("test-1", []*models.Mock{t1Rec})
 		mmUsage.ServeExactPool(models.PoolKeyNone, []string{"boot-early", "gap-late"})
 		usagePool, _, ok := integrations.OutsideTestPool(mmUsage, models.GRPC_EXPORT)
-		if !ok || !outsidePoolHasName(usagePool, "boot-early") {
-			t.Fatalf("pre-cutoff boot-early consumed via MarkMockAsUsed at zero-cutoff boot must be restored: pool=%v", mockNamesOf(usagePool))
-		}
-		if outsidePoolHasName(usagePool, "gap-late") {
-			t.Fatalf("post-cutoff gap-late consumed via MarkMockAsUsed at zero-cutoff boot must NOT be resurrected: pool=%v", mockNamesOf(usagePool))
+		if !ok || !outsidePoolHasName(usagePool, "boot-early") || !outsidePoolHasName(usagePool, "gap-late") {
+			t.Fatalf("keeping-door pool mocks must remain available in gap: pool=%v", mockNamesOf(usagePool))
 		}
 
 		// Case (e): background-routed pool mock consumed at boot (both with
@@ -1097,38 +1104,71 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 					}
 				}
 			} else {
-				switch rng.Intn(3) {
-				case 0:
-					if pick == "boot-pt" {
-						doorName = "DeleteStartupMock"
-						relOK = rel.DeleteStartupMock(*relBy[pick])
-						exOK = ex.DeleteStartupMock(*exBy[pick])
-					} else {
+				var deleted bool
+				if pick == "boot-deliv-diff" {
+					// Message deliveries stay single-use on delete doors in both modes.
+					doorName = "DeleteFilteredMock"
+					relOK = rel.DeleteFilteredMock(*relBy[pick])
+					exOK = ex.DeleteFilteredMock(*exBy[pick])
+					deleted = exOK
+				} else {
+					switch rng.Intn(4) {
+					case 0:
+						if pick == "boot-pt" {
+							doorName = "DeleteStartupMock"
+							relOK = rel.DeleteStartupMock(*relBy[pick])
+							exOK = ex.DeleteStartupMock(*exBy[pick])
+						} else {
+							doorName = "DeleteFilteredMock"
+							relOK = rel.DeleteFilteredMock(*relBy[pick])
+							exOK = ex.DeleteFilteredMock(*exBy[pick])
+						}
+						deleted = exOK
+					case 1:
 						doorName = "DeleteFilteredMock"
 						relOK = rel.DeleteFilteredMock(*relBy[pick])
 						exOK = ex.DeleteFilteredMock(*exBy[pick])
+						deleted = exOK
+					case 2:
+						doorName = "MarkMockAsUsed"
+						exOK = ex.MarkMockAsUsed(*exBy[pick])
+						if deletedFiltered[pick] {
+							// Once deleted by a delete door, exact refuses stale MarkMockAsUsed.
+							if exOK {
+								rel.Close()
+								ex.Close()
+								t.Fatalf("seq=%d boot step=%d pick=%s: exact MarkMockAsUsed accepted already-deleted per-test mock", seq, step, pick)
+							}
+							relOK = exOK
+						} else {
+							relOK = rel.MarkMockAsUsed(*relBy[pick])
+						}
+					default:
+						// UpdateUnFilteredMock operates on mocks present in unfiltered
+						// (tested on session mocks in the isSession branch above, and on
+						// per-test mocks when promoted or via MarkMockAsUsed here).
+						doorName = "MarkMockAsUsed"
+						exOK = ex.MarkMockAsUsed(*exBy[pick])
+						if deletedFiltered[pick] {
+							if exOK {
+								rel.Close()
+								ex.Close()
+								t.Fatalf("seq=%d boot step=%d pick=%s: exact MarkMockAsUsed accepted already-deleted per-test mock", seq, step, pick)
+							}
+							relOK = exOK
+						} else {
+							relOK = rel.MarkMockAsUsed(*relBy[pick])
+						}
 					}
-				case 1:
-					doorName = "DeleteFilteredMock"
-					relOK = rel.DeleteFilteredMock(*relBy[pick])
-					exOK = ex.DeleteFilteredMock(*exBy[pick])
-				default:
-					// MarkMockAsUsed on boot-offered LifetimePerTest mocks spends in exact mode
-					// only once (unlike non-exact markUsedTier which leaves filtered un-evicted);
-					// exercise MarkMockAsUsed on boot-pt / boot-sess parity cleanly via DeleteFilteredMock
-					// when comparing against released tree deletion.
-					doorName = "DeleteFilteredMock"
-					relOK = rel.DeleteFilteredMock(*relBy[pick])
-					exOK = ex.DeleteFilteredMock(*exBy[pick])
+				}
+				if deleted {
+					deletedFiltered[pick] = true
 				}
 			}
 			if relOK != exOK {
 				rel.Close()
 				ex.Close()
 				t.Fatalf("seq=%d boot step=%d pick=%s door=%s: exact consume=%v != released=%v", seq, step, pick, doorName, exOK, relOK)
-			}
-			if !isSession && exOK {
-				deletedFiltered[pick] = true
 			}
 		}
 
@@ -1254,9 +1294,13 @@ func TestOutsideTestPool_Differential1000RandomSequencesAgainstReleased(t *testi
 
 // TestOutsideTestPool_ConsumedPerTestMockNotReoffered_NextvalSequence verifies
 // with the real MockManager that a repeated startup sequence (such as
-// "SELECT nextval" recorded with [1, 51]) answers [1, 51] — never [1, 1] —
-// through BOTH MarkMockAsUsed and DeleteFilteredMock, and restores at the next
-// staging boundary, matching released store semantics for every parser.
+// "SELECT nextval" recorded with [1, 51]) answers:
+//   - MarkMockAsUsed (keeping door): [1, 51, 51, 51] — unused first in
+//     recorded order, then repeating the last answer without refusing.
+//   - DeleteFilteredMock (delete door): [1, 51] single-use, then restored at
+//     the next staging boundary.
+//   - ScopedMockReplay_MarkMockAsUsed: keeping door preserves the group in
+//     recorded order so the released cursor walks [1, 51, 51, 51].
 func TestOutsideTestPool_ConsumedPerTestMockNotReoffered_NextvalSequence(t *testing.T) {
 	for _, door := range []string{"MarkMockAsUsed", "DeleteFilteredMock", "ScopedMockReplay_MarkMockAsUsed"} {
 		t.Run(door, func(t *testing.T) {
@@ -1273,16 +1317,22 @@ func TestOutsideTestPool_ConsumedPerTestMockNotReoffered_NextvalSequence(t *test
 				mm.SetScopedSuite(true)
 				mm.SetMocksWithWindow([]*models.Mock{nextval1, nextval51, t1Rec}, nil, models.BaseTime, time.Now())
 
-				pool1, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
-				if !ok || len(pool1) < 2 || pool1[0].Name != "nextval-1" {
-					t.Fatalf("call 1 pool=%v ok=%v; want nextval-1 first", mockNamesOf(pool1), ok)
-				}
-				if !mm.MarkMockAsUsed(*pool1[0]) {
-					t.Fatal("call 1 MarkMockAsUsed failed")
-				}
-				pool2, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
-				if !ok || outsidePoolHasName(pool2, "nextval-1") || !outsidePoolHasName(pool2, "nextval-51") {
-					t.Fatalf("call 2 pool=%v ok=%v; want nextval-1 gone and nextval-51 remaining", mockNamesOf(pool2), ok)
+				want := []string{"nextval-1", "nextval-51", "nextval-51", "nextval-51"}
+				const seqKey = "SELECT nextval"
+				for call := 0; call < len(want); call++ {
+					pool, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
+					if !ok || len(pool) < 2 || pool[0].Name != "nextval-1" || pool[1].Name != "nextval-51" {
+						t.Fatalf("call %d pool=%v ok=%v; want fixed [nextval-1, nextval-51]", call, mockNamesOf(pool), ok)
+					}
+					group := pool[:2]
+					idx := mm.MockCursorIndex(seqKey, len(group))
+					if group[idx].Name != want[call] {
+						t.Fatalf("call %d cursor pick = %s; want %s", call, group[idx].Name, want[call])
+					}
+					if !mm.MarkMockAsUsed(*group[idx]) {
+						t.Fatalf("call %d MarkMockAsUsed(%s) failed", call, group[idx].Name)
+					}
+					mm.AdvanceMockCursor(seqKey, idx, len(group))
 				}
 				return
 			}
@@ -1297,47 +1347,60 @@ func TestOutsideTestPool_ConsumedPerTestMockNotReoffered_NextvalSequence(t *test
 				t.Fatalf("OutsidePoolRevision = (%d, %v); want non-zero, true", rev0, hasRev)
 			}
 
-			// Call 1 sees nextval-1 and nextval-51 in recorded order and consumes nextval-1.
+			if door == "MarkMockAsUsed" {
+				// Keeping door: unused matching recordings first in recorded order,
+				// then repeats the last matching answer [1, 51, 51, 51] while
+				// unrelated unused mocks (t1-rec) remain untouched.
+				want := []string{"nextval-1", "nextval-51", "nextval-51", "nextval-51"}
+				for call := 0; call < len(want); call++ {
+					pool, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
+					if !ok || len(pool) < 2 {
+						t.Fatalf("call %d pool=%v ok=%v; want >=2 mocks", call, mockNamesOf(pool), ok)
+					}
+					var picked *models.Mock
+					for _, mk := range pool {
+						if mk.Name == "nextval-1" || mk.Name == "nextval-51" {
+							picked = mk
+							break
+						}
+					}
+					if picked == nil || picked.Name != want[call] {
+						t.Fatalf("call %d first matching nextval = %v (pool=%v); want %s", call, picked, mockNamesOf(pool), want[call])
+					}
+					if !mm.MarkMockAsUsed(*picked) {
+						t.Fatalf("call %d MarkMockAsUsed(%s) refused", call, picked.Name)
+					}
+					if revNow, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3); revNow != rev0 {
+						t.Fatalf("call %d OutsidePoolRevision bumped on keeping consume (%d -> %d)", call, rev0, revNow)
+					}
+				}
+				return
+			}
+
+			// Delete door: single-use [1, 51] then restored at next staging boundary.
 			pool1, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
 			if !ok || len(pool1) < 2 || pool1[0].Name != "nextval-1" || pool1[1].Name != "nextval-51" {
 				t.Fatalf("call 1 pool=%v ok=%v; want nextval-1 then nextval-51 first", mockNamesOf(pool1), ok)
 			}
-			var consumed1 bool
-			if door == "MarkMockAsUsed" {
-				consumed1 = mm.MarkMockAsUsed(*pool1[0])
-			} else {
-				consumed1 = mm.DeleteFilteredMock(*pool1[0])
+			if !mm.DeleteFilteredMock(*pool1[0]) {
+				t.Fatal("call 1 DeleteFilteredMock failed")
 			}
-			if !consumed1 {
-				t.Fatalf("call 1 %s failed", door)
-			}
-
-			// Revision must NOT advance on consume.
-			revAfter1, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
-			if revAfter1 != rev0 {
+			if revAfter1, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3); revAfter1 != rev0 {
 				t.Fatalf("OutsidePoolRevision bumped on consume (%d -> %d); must stay constant", rev0, revAfter1)
 			}
-
-			// Call 2 sees nextval-51 first — nextval-1 is NOT re-offered ([1, 51], never [1, 1]).
 			pool2, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
 			if !ok || outsidePoolHasName(pool2, "nextval-1") || len(pool2) < 1 || pool2[0].Name != "nextval-51" {
-				t.Fatalf("call 2 pool=%v ok=%v; want nextval-1 gone and nextval-51 first (must not re-offer nextval-1)", mockNamesOf(pool2), ok)
+				t.Fatalf("call 2 pool=%v ok=%v; want nextval-1 gone and nextval-51 first", mockNamesOf(pool2), ok)
 			}
-			var consumed2 bool
-			if door == "MarkMockAsUsed" {
-				consumed2 = mm.MarkMockAsUsed(*pool2[0])
-			} else {
-				consumed2 = mm.DeleteFilteredMock(*pool2[0])
-			}
-			if !consumed2 {
-				t.Fatalf("call 2 %s failed", door)
+			if !mm.DeleteFilteredMock(*pool2[0]) {
+				t.Fatal("call 2 DeleteFilteredMock failed")
 			}
 			pool3, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
 			if !ok || outsidePoolHasName(pool3, "nextval-1") || outsidePoolHasName(pool3, "nextval-51") {
 				t.Fatalf("call 3 pool=%v ok=%v; want both nextval recordings spent", mockNamesOf(pool3), ok)
 			}
 
-			// Next staging boundary restores startup-band [nextval-1, nextval-51] AND bumps revision.
+			// Next staging boundary restores startup-band [nextval-1, nextval-51] AND bumps PostgresV3 revision.
 			mm.ServeExactTest("test-1", []*models.Mock{t1Rec})
 			mm.ServeExactPool(models.PoolKeyNone, []string{"nextval-1", "nextval-51"})
 			revAfterRestore, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
@@ -1406,17 +1469,11 @@ func TestOutsidePoolRevision_StableAcross1000BootConsumesAndBumpsOnAddOrRestore(
 	}
 	rebuilds := 0
 	for i := 0; i < N; i++ {
-		if i%2 == 0 {
-			if !mm.DeleteFilteredMock(*pool[i]) {
-				t.Fatalf("row %d DeleteFilteredMock failed", i)
-			}
-		} else {
-			if !mm.MarkMockAsUsed(*pool[i]) {
-				t.Fatalf("row %d MarkMockAsUsed failed", i)
-			}
+		if !mm.DeleteFilteredMock(*pool[i]) {
+			t.Fatalf("row %d DeleteFilteredMock failed", i)
 		}
 		if !mm.MockSpent(pool[i].Name) {
-			t.Fatalf("row %d (%s) not reported spent immediately after consume", i, pool[i].Name)
+			t.Fatalf("row %d (%s) not reported spent immediately after delete", i, pool[i].Name)
 		}
 		curRev, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
 		if curRev != revBoot {
@@ -1427,14 +1484,36 @@ func TestOutsidePoolRevision_StableAcross1000BootConsumesAndBumpsOnAddOrRestore(
 		t.Fatalf("OutsidePoolRevision changed %d times across %d boot consumes; want 0", rebuilds, N)
 	}
 
+	// Per-kind isolation: bumping PostgresV3 revision (as UnfilteredWindow or
+	// kind-scoped startup restore does) MUST NOT advance HTTP's revision.
+	httpRevBefore, _ := integrations.OutsidePoolRevision(mm, models.HTTP)
+	pgRevBefore, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
+	mm.bumpOutsidePoolRevisionKind(models.PostgresV3)
+	httpRevAfter, _ := integrations.OutsidePoolRevision(mm, models.HTTP)
+	pgRevAfter, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
+	if pgRevAfter <= pgRevBefore {
+		t.Fatalf("PostgresV3 OutsidePoolRevision did not bump: %d -> %d", pgRevBefore, pgRevAfter)
+	}
+	if httpRevAfter != httpRevBefore {
+		t.Fatalf("HTTP OutsidePoolRevision bumped on PostgresV3 kind event: %d -> %d; want unchanged", httpRevBefore, httpRevAfter)
+	}
+
 	afterPool, _, afterOK := integrations.OutsideTestPool(mm, models.PostgresV3)
 	if !afterOK || len(afterPool) != 1 || afterPool[0].Name != "t1-rec" {
 		t.Fatalf("boot pool after 1,000 consumes has len=%d ok=%v; want only [t1-rec]", len(afterPool), afterOK)
 	}
 
-	// Transitioning to test-1 (restoring 1,000 startup rows) MUST bump revision.
+	// Verify O(restored) lastStagingSpend index: restoring 1,000 startup rows
+	// emits exact TakeRestored entries pointing at each TakeSpent index without
+	// scanning the take log.
 	mm.ServeExactTest("test-1", []*models.Mock{t1Rec})
 	mm.ServeExactPool(models.PoolKeyNone, names)
+	mm.exact.round.mu.Lock()
+	remSpend := len(mm.exact.round.log.lastStagingSpend)
+	mm.exact.round.mu.Unlock()
+	if remSpend != 0 {
+		t.Fatalf("lastStagingSpend still has %d entries after restoring all %d startup takes; want 0", remSpend, N)
+	}
 	revAfterTest1, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
 	if revAfterTest1 <= revBoot {
 		t.Fatalf("OutsidePoolRevision after restore = %d; want > %d", revAfterTest1, revBoot)
@@ -1453,21 +1532,29 @@ func TestOutsidePoolRevision_StableAcross1000BootConsumesAndBumpsOnAddOrRestore(
 }
 
 // TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision verifies:
-//   - In scoped mock replay (no exact view), both MarkMockAsUsed and
-//     UpdateUnFilteredMock atomically spend a LifetimePerTest recording at most
-//     once (second call returns false, MockSpent immediately reports true, and
-//     the next OutsideTestPool read omits it -> [1, 51]).
+//   - In scoped mock replay (no exact view), the three delete doors and
+//     message deliveries are single-use (second call refused, MockSpent and
+//     Spent report true, and every read door omits the spent recording).
+//   - The two keeping doors (MarkMockAsUsed, UpdateUnFilteredMock) on ordinary
+//     recordings never refuse and never set unscopedSpent, leaving the pool in
+//     recorded order for the released cursor.
 //   - Worker scope transitions on scopedMockDb (both worker-allow src and live
 //     starts.Default registry) advance OutsidePoolRevision while individual
 //     consumes do not.
 func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testing.T) {
-	t.Run("bare_and_scoped_all_consume_doors", func(t *testing.T) {
-		for _, door := range []string{"MarkMockAsUsed", "UpdateUnFilteredMock", "DeleteFilteredMock", "DeleteStartupMock", "DeleteUnFilteredMock"} {
+	t.Run("delete_doors_and_delivery_single_use_hidden_from_all_reads", func(t *testing.T) {
+		for _, door := range []string{"DeleteFilteredMock", "DeleteStartupMock", "DeleteUnFilteredMock", "Delivery_MarkMockAsUsed"} {
 			t.Run(door, func(t *testing.T) {
 				r1 := outsidePoolMock("boot-seq-1", models.PostgresV3, 100*time.Millisecond, models.LifetimePerTest)
 				r2 := outsidePoolMock("boot-seq-51", models.PostgresV3, 200*time.Millisecond, models.LifetimePerTest)
 				r1.Spec.Metadata["nextval"] = "1"
 				r2.Spec.Metadata["nextval"] = "51"
+				if door == "Delivery_MarkMockAsUsed" {
+					unreg := models.RegisterMessageDelivery(models.PostgresV3, func(m *models.Mock) bool {
+						return m != nil && (m.Name == "boot-seq-1" || m.Name == "boot-seq-51")
+					})
+					t.Cleanup(unreg)
+				}
 
 				mm := NewMockManager(nil, nil, zap.NewNop())
 				t.Cleanup(mm.Close)
@@ -1496,10 +1583,6 @@ func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testin
 
 				consume := func(mk *models.Mock) bool {
 					switch door {
-					case "UpdateUnFilteredMock":
-						upd := mk.ShallowCopy()
-						upd.TestModeInfo.IsFiltered = false
-						return mm.UpdateUnFilteredMock(mk, upd)
 					case "DeleteFilteredMock":
 						return mm.DeleteFilteredMock(*mk)
 					case "DeleteStartupMock":
@@ -1513,30 +1596,82 @@ func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testin
 				if !consume(pool1[0]) {
 					t.Fatalf("first %s on %s failed", door, pool1[0].Name)
 				}
-				// Concurrent / cached-revision duplicate attempt MUST fail closed.
 				if consume(pool1[0]) {
 					t.Fatalf("second %s on already-spent %s succeeded; must refuse", door, pool1[0].Name)
 				}
-				if !mm.MockSpent(pool1[0].Name) {
-					t.Fatalf("MockSpent(%s) = false after %s; want true", pool1[0].Name, door)
+				if !mm.MockSpent(pool1[0].Name) || !mm.Spent(pool1[0]) {
+					t.Fatalf("MockSpent/Spent(%s) = (%v, %v); want (true, true)", pool1[0].Name, mm.MockSpent(pool1[0].Name), mm.Spent(pool1[0]))
 				}
-				// heldScope with v==nil must also report MockSpent == true.
+				// Every read door must omit what the door refused.
+				sessAll, _ := mm.GetSessionMocks()
+				if outsidePoolHasName(sessAll, pool1[0].Name) {
+					t.Fatalf("GetSessionMocks still offered refused mock %s: %v", pool1[0].Name, mockNamesOf(sessAll))
+				}
+				unfByKind, _ := mm.GetUnFilteredMocksByKind(models.PostgresV3)
+				if outsidePoolHasName(unfByKind, pool1[0].Name) {
+					t.Fatalf("GetUnFilteredMocksByKind still offered refused mock %s: %v", pool1[0].Name, mockNamesOf(unfByKind))
+				}
 				heldCall := mm.MarkCallRound()
 				heldView, _ := mm.HoldToRound(heldCall)
 				if sg, okSG := heldView.(integrations.StagingGenerations); !okSG || !sg.MockSpent(pool1[0].Name) {
 					t.Fatalf("heldScope.MockSpent(%s) = (ok=%v); want true after %s with v==nil", pool1[0].Name, okSG, door)
 				}
-				// OutsidePoolRevision MUST stay stable across consumes.
 				if rev1, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3); rev1 != rev0 {
 					t.Fatalf("OutsidePoolRevision changed on %s: %d -> %d", door, rev0, rev1)
 				}
-				// Next read sees only the second recording (51).
 				pool2, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
 				if !ok || len(pool2) != 1 || pool2[0].Spec.Metadata["nextval"] != "51" {
 					t.Fatalf("second pool = %v (ok=%v); want only [boot-seq-51]", mockNamesOf(pool2), ok)
 				}
 				if !consume(pool2[0]) || consume(pool2[0]) {
 					t.Fatalf("second recording %s must succeed once and refuse repeat", door)
+				}
+			})
+		}
+	})
+
+	t.Run("keeping_doors_never_refuse_and_preserve_group_for_cursor", func(t *testing.T) {
+		for _, door := range []string{"MarkMockAsUsed", "UpdateUnFilteredMock"} {
+			t.Run(door, func(t *testing.T) {
+				r1 := outsidePoolMock("boot-seq-1", models.PostgresV3, 100*time.Millisecond, models.LifetimePerTest)
+				r2 := outsidePoolMock("boot-seq-2", models.PostgresV3, 200*time.Millisecond, models.LifetimePerTest)
+				r3 := outsidePoolMock("boot-seq-3", models.PostgresV3, 300*time.Millisecond, models.LifetimePerTest)
+
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.SetExactMatching(true)
+				mm.SetScopedSuite(true)
+				mm.SetMocksWithWindow(nil, []*models.Mock{r1, r2, r3}, models.BaseTime, time.Now())
+
+				rev0, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3)
+				want := []string{"boot-seq-1", "boot-seq-2", "boot-seq-3", "boot-seq-3"}
+				for step := 0; step < len(want); step++ {
+					pool, _, ok := integrations.OutsideTestPool(mm, models.PostgresV3)
+					if !ok || len(pool) != 3 {
+						t.Fatalf("step %d pool=%v ok=%v; want 3 mocks", step, mockNamesOf(pool), ok)
+					}
+					idx := mm.MockCursorIndex("seq-key", len(pool))
+					if pool[idx].Name != want[step] {
+						t.Fatalf("step %d picked %s; want %s", step, pool[idx].Name, want[step])
+					}
+					if door == "MarkMockAsUsed" {
+						if !mm.MarkMockAsUsed(*pool[idx]) {
+							t.Fatalf("step %d MarkMockAsUsed refused", step)
+						}
+					} else {
+						upd := pool[idx].ShallowCopy()
+						if !mm.UpdateUnFilteredMock(pool[idx], upd) {
+							t.Fatalf("step %d UpdateUnFilteredMock refused", step)
+						}
+					}
+					mm.AdvanceMockCursor("seq-key", idx, len(pool))
+					if mm.MockSpent(pool[idx].Name) || mm.Spent(pool[idx]) {
+						t.Fatalf("step %d keeping door %s marked %s spent", step, door, pool[idx].Name)
+					}
+					if revNow, _ := integrations.OutsidePoolRevision(mm, models.PostgresV3); revNow != rev0 {
+						t.Fatalf("step %d keeping door %s bumped OutsidePoolRevision", step, door)
+					}
 				}
 			})
 		}
@@ -1561,14 +1696,18 @@ func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testin
 		if !ok || revSrc0 == 0 {
 			t.Fatalf("scopedSrc initial rev=(%d, %v)", revSrc0, ok)
 		}
-		if !scopedSrc.MarkMockAsUsed(*r1) {
-			t.Fatal("scopedSrc MarkMockAsUsed outside test failed")
+		// Keeping door never refuses outside test; delete door spends once.
+		if !scopedSrc.MarkMockAsUsed(*r1) || !scopedSrc.MarkMockAsUsed(*r1) {
+			t.Fatal("scopedSrc keeping MarkMockAsUsed outside test must not refuse")
 		}
-		if scopedSrc.MarkMockAsUsed(*r1) {
-			t.Fatal("scopedSrc repeat MarkMockAsUsed outside test must refuse")
+		if !scopedSrc.DeleteFilteredMock(*r1) {
+			t.Fatal("scopedSrc DeleteFilteredMock outside test failed")
+		}
+		if scopedSrc.DeleteFilteredMock(*r1) {
+			t.Fatal("scopedSrc repeat DeleteFilteredMock outside test must refuse")
 		}
 		if !scopedSrc.MockSpent(r1.Name) {
-			t.Fatal("scopedSrc MockSpent must report true outside test")
+			t.Fatal("scopedSrc MockSpent must report true after delete outside test")
 		}
 		if revAfterConsume, _ := integrations.OutsidePoolRevision(scopedSrc, models.PostgresV3); revAfterConsume != revSrc0 {
 			t.Fatalf("scopedSrc rev changed on consume: %d -> %d", revSrc0, revAfterConsume)

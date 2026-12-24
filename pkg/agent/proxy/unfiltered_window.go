@@ -1496,7 +1496,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		// Bump ONLY the affected kind's revision — NEVER stagingEpoch!
 		m.bumpRevisionKind(kind)
 		m.bumpSessionKind(kind)
-		m.bumpOutsidePoolRevision()
+		m.bumpOutsidePoolRevisionKind(kind)
 	}
 	return nil
 }
@@ -1710,7 +1710,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 	m.bumpRevisionKind(mk.Kind)
 	m.bumpSessionKind(mk.Kind)
-	m.bumpOutsidePoolRevision()
+	m.bumpOutsidePoolRevisionKind(mk.Kind)
 	return nil
 }
 
@@ -1829,7 +1829,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		m.bumpRevisionKind(kind)
 		m.bumpSessionKind(kind)
-		m.bumpOutsidePoolRevision()
+		m.bumpOutsidePoolRevisionKind(kind)
 	}
 	return nil
 }

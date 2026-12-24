@@ -159,6 +159,10 @@ type roundLog struct {
 	// voided holds the names of TakeVoided entries in takes as a copy-on-write
 	// immutable map so RoundMeta can share it in O(1) with zero copies.
 	voided map[string]struct{}
+	// lastStagingSpend maps mock name -> index in takes of its latest
+	// non-ForView TakeSpent entry not yet restored, so restoreLocked costs
+	// O(len(names)) instead of scanning all takes.
+	lastStagingSpend map[string]int
 }
 
 // lockRound takes the round lock for a change (onWait first).
@@ -294,6 +298,9 @@ func (m *MockManager) takeLocked(t integrations.Take) int {
 	switch t.How {
 	case integrations.TakeRestored:
 		delete(l.taken, t.Mock.Name)
+		if at, ok := l.lastStagingSpend[t.Mock.Name]; ok && at == t.Of {
+			delete(l.lastStagingSpend, t.Mock.Name)
+		}
 	case integrations.TakeVoided:
 		if _, exists := l.voided[t.Mock.Name]; !exists {
 			next := make(map[string]struct{}, len(l.voided)+1)
@@ -314,6 +321,12 @@ func (m *MockManager) takeLocked(t integrations.Take) int {
 		}
 		l.taken[t.Mock.Name] = true
 		m.noteTakenLocked(t.Mock.Name)
+		if t.How == integrations.TakeSpent && !t.ForView {
+			if l.lastStagingSpend == nil {
+				l.lastStagingSpend = map[string]int{}
+			}
+			l.lastStagingSpend[t.Mock.Name] = i
+		}
 		switch {
 		case t.Ahead:
 			if l.ahead == nil {
@@ -424,32 +437,18 @@ func (m *MockManager) settleAheadLocked(r *roundState, answered []aheadAnswer, i
 func (m *MockManager) restoreLocked(names []string) {
 	r := &m.exact.round
 	l := m.logLocked()
-	want := make(map[string]bool, len(names))
-	for _, n := range names {
-		want[n] = true
-	}
-	// The last spend for the staging of each name, not given back since.
-	last := map[string]int{}
-	for i, t := range l.takes {
-		if t.Mock == nil || !want[t.Mock.Name] {
-			continue
-		}
-		switch {
-		case t.How == integrations.TakeSpent && !t.ForView:
-			last[t.Mock.Name] = i
-		case t.How == integrations.TakeRestored:
-			if at, ok := last[t.Mock.Name]; ok && at == t.Of {
-				delete(last, t.Mock.Name)
-			}
-		}
-	}
 	r.bump("a test process claimed its key again: what it spent answers again")
 	test := ""
 	if v := m.exact.view.Load(); v != nil {
 		test = v.test
 	}
+	seen := make(map[string]struct{}, len(names))
 	for _, n := range names {
-		if i, ok := last[n]; ok {
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		if i, ok := l.lastStagingSpend[n]; ok && i >= 0 && i < len(l.takes) {
 			m.takeLocked(integrations.Take{Mock: l.takes[i].Mock, How: integrations.TakeRestored, Gen: r.gen, Test: test, Of: i})
 		}
 	}

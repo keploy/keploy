@@ -1194,6 +1194,9 @@ func (s *scopedMockDb) StagingGenerationByKind(kind models.Kind) uint64 {
 // reports false there.
 func (s *scopedMockDb) MockSpent(name string) bool {
 	if !s.passThrough() {
+		if h, ok := s.MockMemDb.(interface{ hasAnyUnscopedSpent() bool }); ok && !h.hasAnyUnscopedSpent() {
+			return false
+		}
 		outside, _ := s.outsideUnscopedStatus()
 		if !outside {
 			return false

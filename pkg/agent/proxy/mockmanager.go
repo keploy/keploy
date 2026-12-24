@@ -182,9 +182,12 @@ type MockManager struct {
 	stored uint64
 	// outsidePoolRev advances ONLY when recordings are staged/added, when
 	// startup recordings are restored, or when an outside-test view phase
-	// changes — NEVER on individual call consumes (Delete*/MarkMockAsUsed/
-	// UpdateUnFilteredMock).
-	outsidePoolRev uint64
+	// changes — NEVER on individual call consumes. outsidePoolRevByKind
+	// (guarded by revMu) tracks single-kind changes such as unfiltered window
+	// loads or kind-scoped startup restores so another kind's index is not
+	// rebuilt unnecessarily.
+	outsidePoolRev       uint64
+	outsidePoolRevByKind map[models.Kind]*uint64
 
 	// NEW: per-kind revisions; stagedByKind is revByKind less the moves a
 	// consume under exact serving makes (StagingGenerationByKind), and
@@ -1128,7 +1131,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.round.bound = nil
 	m.startPassLocked()
 	m.exact.round.mu.Unlock()
-	m.exact.unscopedSpent.Clear()
+	m.clearUnscopedSpent()
 	m.bumpOutsidePoolRevision()
 	// Nor any of its worker scope (models.Mapping.Worker), or its recording
 	// source: names are unique only within a set, and the next set names its
@@ -1325,8 +1328,24 @@ func (m *MockManager) GetStatelessMocksWithErr(kind models.Kind, key string) (fi
 	// consumed outside every test, until the next staging.
 	if v := m.exactView(); v != nil {
 		filtered, unfiltered = v.withLearned(v.unspent(filtered)), v.withLearned(v.unspent(unfiltered))
+	} else if m.hasAnyUnscopedSpent() {
+		filtered = m.filterUnscopedHidden(filtered)
+		unfiltered = m.filterUnscopedHidden(unfiltered)
 	}
 	return filtered, unfiltered, nil
+}
+
+func (m *MockManager) filterUnscopedHidden(in []*models.Mock) []*models.Mock {
+	if len(in) == 0 || !m.hasAnyUnscopedSpent() {
+		return in
+	}
+	out := make([]*models.Mock, 0, len(in))
+	for _, mk := range in {
+		if !m.unscopedHidden(mk) {
+			out = append(out, mk)
+		}
+	}
+	return out
 }
 
 func (m *MockManager) statelessMocksWithErr(kind models.Kind, key string) (filtered, unfiltered []*models.Mock, err error) {
@@ -1420,16 +1439,105 @@ func (m *MockManager) bumpViewAll() {
 	atomic.AddUint64(&m.rev, 1)
 }
 
+func (m *MockManager) clearUnscopedSpent() {
+	m.exact.unscopedSpentMu.Lock()
+	m.exact.unscopedSpent = nil
+	m.exact.unscopedSpentN.Store(0)
+	m.exact.unscopedSpentMu.Unlock()
+}
+
+func (m *MockManager) hasAnyUnscopedSpent() bool {
+	return m.exact.unscopedSpentN.Load() > 0
+}
+
+func (m *MockManager) isUnscopedSpent(name string) bool {
+	if name == "" || m.exact.unscopedSpentN.Load() == 0 {
+		return false
+	}
+	m.exact.unscopedSpentMu.RLock()
+	_, spent := m.exact.unscopedSpent[name]
+	m.exact.unscopedSpentMu.RUnlock()
+	return spent
+}
+
+func (m *MockManager) markUnscopedSpent(name string) (already bool) {
+	if name == "" {
+		return false
+	}
+	m.exact.unscopedSpentMu.Lock()
+	if _, exists := m.exact.unscopedSpent[name]; exists {
+		m.exact.unscopedSpentMu.Unlock()
+		return true
+	}
+	if m.exact.unscopedSpent == nil {
+		m.exact.unscopedSpent = make(map[string]struct{})
+	}
+	m.exact.unscopedSpent[name] = struct{}{}
+	m.exact.unscopedSpentN.Store(int64(len(m.exact.unscopedSpent)))
+	m.exact.unscopedSpentMu.Unlock()
+	return false
+}
+
+func (m *MockManager) unmarkUnscopedSpent(name string) {
+	if name == "" {
+		return
+	}
+	m.exact.unscopedSpentMu.Lock()
+	if _, exists := m.exact.unscopedSpent[name]; exists {
+		delete(m.exact.unscopedSpent, name)
+		m.exact.unscopedSpentN.Store(int64(len(m.exact.unscopedSpent)))
+	}
+	m.exact.unscopedSpentMu.Unlock()
+}
+
+func (m *MockManager) unscopedHidden(mk *models.Mock) bool {
+	if mk == nil || mk.Name == "" || m.exact.unscopedSpentN.Load() == 0 {
+		return false
+	}
+	if m.exactView() != nil || !m.exact.matching.Load() || m.scopeIsOpen() {
+		return false
+	}
+	return m.isUnscopedSpent(mk.Name)
+}
+
 func (m *MockManager) bumpOutsidePoolRevision() {
 	atomic.AddUint64(&m.outsidePoolRev, 1)
 }
 
+func (m *MockManager) bumpOutsidePoolRevisionKind(kind models.Kind) {
+	if kind == "" {
+		m.bumpOutsidePoolRevision()
+		return
+	}
+	m.revMu.Lock()
+	if m.outsidePoolRevByKind == nil {
+		m.outsidePoolRevByKind = make(map[models.Kind]*uint64)
+	}
+	ptr := m.outsidePoolRevByKind[kind]
+	if ptr == nil {
+		ptr = new(uint64)
+		m.outsidePoolRevByKind[kind] = ptr
+	}
+	m.revMu.Unlock()
+	atomic.AddUint64(ptr, 1)
+}
+
 // OutsidePoolRevision implements integrations.OutsidePoolRevisionReader:
-// returns a monotonic non-zero revision that advances only when recordings are
-// staged/added, restored, or an outside-test view phase changes — never on
-// individual call consumes.
-func (m *MockManager) OutsidePoolRevision(_ models.Kind) uint64 {
-	return atomic.LoadUint64(&m.outsidePoolRev) + 1
+// returns a monotonic non-zero revision for kind that advances only when
+// recordings of kind (or all kinds) are staged/added, restored, or an
+// outside-test view phase changes — never on individual call consumes.
+func (m *MockManager) OutsidePoolRevision(kind models.Kind) uint64 {
+	base := atomic.LoadUint64(&m.outsidePoolRev) + 1
+	if kind == "" {
+		return base
+	}
+	m.revMu.RLock()
+	ptr := m.outsidePoolRevByKind[kind]
+	m.revMu.RUnlock()
+	if ptr == nil {
+		return base
+	}
+	return base + atomic.LoadUint64(ptr)
 }
 
 var _ integrations.OutsidePoolRevisionReader = (*MockManager)(nil)
@@ -1585,8 +1693,7 @@ func (m *MockManager) MockSpent(name string) bool {
 	v := m.exactView()
 	if v == nil {
 		if name != "" && m.exact.matching.Load() && !m.scopeIsOpen() {
-			_, spent := m.exact.unscopedSpent.Load(name)
-			return spent
+			return m.isUnscopedSpent(name)
 		}
 		return false
 	}
@@ -1636,7 +1743,7 @@ func (m *MockManager) getFilteredMocksIn(v *exactView) ([]*models.Mock, error) {
 	}
 	results := make([]*models.Mock, 0, 64)
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && !m.unscopedHidden(mock) {
 			results = append(results, mock)
 		}
 		return true
@@ -1874,7 +1981,7 @@ func (m *MockManager) getFilteredMocksInWindowAt(v *exactView) ([]*models.Mock, 
 	}
 	all := make([]*models.Mock, 0, 64)
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && !m.unscopedHidden(mock) {
 			all = append(all, mock)
 		}
 		return true
@@ -2233,7 +2340,7 @@ func (m *MockManager) CloseActiveTestWindow() {
 		m.bumpRevisionKind(k)
 	}
 	m.bumpRevisionAll()
-	m.exact.unscopedSpent.Clear()
+	m.clearUnscopedSpent()
 	m.bumpOutsidePoolRevision()
 	m.letDerivedGo()
 	signaled = wasActive
@@ -3440,7 +3547,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.bumpSessionKind(k)
 	}
 	m.bumpRevisionAll()
-	m.exact.unscopedSpent.Clear()
+	m.clearUnscopedSpent()
 	m.bumpOutsidePoolRevision()
 	// What the parsers built of the trees this staging replaced goes with
 	// them (WhenRestaged), once every generation moved. A store into the
@@ -3587,7 +3694,7 @@ func (m *MockManager) getUnFilteredMocksIn(v *exactView) ([]*models.Mock, error)
 	}
 	results := make([]*models.Mock, 0, 128)
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && !m.unscopedHidden(mock) {
 			results = append(results, mock)
 		}
 		return true
@@ -3820,10 +3927,14 @@ func (m *MockManager) Spend(names ...string) {
 }
 
 // Spent reports whether mk is a per-test recording a test kept for its
-// repeats and is over with (Spend).
+// repeats and is over with (Spend), or a single-use recording spent outside
+// any open test scope in mock replay.
 func (m *MockManager) Spent(mk *models.Mock) bool {
 	if mk == nil {
 		return false
+	}
+	if m.unscopedHidden(mk) {
+		return true
 	}
 	m.spentMu.RLock()
 	defer m.spentMu.RUnlock()
@@ -4474,7 +4585,7 @@ func (m *MockManager) getStartupMocksIn(v *exactView) ([]*models.Mock, error) {
 	}
 	results := make([]*models.Mock, 0, 32)
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && tree.serves(mock) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && tree.serves(mock) && !m.unscopedHidden(mock) {
 			results = append(results, mock)
 		}
 		return true
@@ -4513,7 +4624,7 @@ func (m *MockManager) getStartupMocksByKindIn(v *exactView, kind models.Kind) ([
 	}
 	results := make([]*models.Mock, 0, 16)
 	tree.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil && mock.Kind == kind && tree.serves(mock) {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && mock.Kind == kind && tree.serves(mock) && !m.unscopedHidden(mock) {
 			results = append(results, mock)
 		}
 		return true
@@ -5393,7 +5504,7 @@ func (m *MockManager) getFilteredMocksByKindIn(v *exactView, kind models.Kind) (
 	}
 	results := make([]*models.Mock, 0, 64)
 	flt.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && !m.unscopedHidden(mock) {
 			results = append(results, mock)
 		}
 		return true
@@ -5420,7 +5531,7 @@ func (m *MockManager) getUnFilteredMocksByKindIn(v *exactView, kind models.Kind)
 	}
 	results := make([]*models.Mock, 0, 128)
 	unf.rangeValues(func(v interface{}) bool {
-		if mock, ok := v.(*models.Mock); ok && mock != nil {
+		if mock, ok := v.(*models.Mock); ok && mock != nil && !m.unscopedHidden(mock) {
 			results = append(results, mock)
 		}
 		return true
@@ -5639,7 +5750,7 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 			m.bumpRevisionKind(k)
 		}
 		m.bumpRevisionAll()
-		m.exact.unscopedSpent.Clear()
+		m.clearUnscopedSpent()
 		m.bumpOutsidePoolRevision()
 	}
 	// DEBUG_TRACE: prove what landed in m.filtered after the swap +
@@ -5713,7 +5824,7 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) map[models.Kind]
 			m.bumpRevisionKind(k)
 			m.bumpSessionKind(k)
 		}
-		m.exact.unscopedSpent.Clear()
+		m.clearUnscopedSpent()
 		m.bumpRevisionAll()
 		m.bumpOutsidePoolRevision()
 	}
@@ -6115,7 +6226,7 @@ func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *model
 	if served == nil {
 		served = old
 	}
-	return m.consumeAtOpt(served, false, restoreDoorUsage, g,
+	return m.consumeAtOpt(served, false, restoreDoorUpdate, g,
 		func() bool { return m.updateUnFilteredTier(old, new, trackUnscoped) },
 		func() { m.observeServed(new, g.flight()) })
 }
@@ -6128,8 +6239,8 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	}
 	claimUnscoped := false
 	if trackUnscoped && new != nil && new.Name != "" && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() &&
-		!new.IsProtocolPhase() && new.TestModeInfo.Lifetime == models.LifetimePerTest {
-		if _, already := m.exact.unscopedSpent.LoadOrStore(new.Name, struct{}{}); already {
+		!new.IsProtocolPhase() && models.IsMessageDelivery(new) {
+		if m.markUnscopedSpent(new.Name) {
 			return false
 		}
 		claimUnscoped = true
@@ -6285,7 +6396,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	}
 
 	if !updatedGlobal && claimUnscoped {
-		m.exact.unscopedSpent.Delete(new.Name)
+		m.unmarkUnscopedSpent(new.Name)
 	}
 	// One of the pool's, of any lifetime, answered a call, which a test's
 	// view may hide (noteKeptAnswer).
@@ -6330,7 +6441,7 @@ func (m *MockManager) DeleteFilteredMock(mock models.Mock) bool {
 func (m *MockManager) recordUnscopedSpent(mk *models.Mock, trackUnscoped bool) {
 	if trackUnscoped && mk != nil && mk.Name != "" && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() &&
 		!mk.IsProtocolPhase() && mk.TestModeInfo.Lifetime == models.LifetimePerTest {
-		m.exact.unscopedSpent.Store(mk.Name, struct{}{})
+		m.markUnscopedSpent(mk.Name)
 	}
 }
 
@@ -7545,8 +7656,8 @@ func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped bool
 	}
 	claimUnscoped := false
 	if trackUnscoped && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() &&
-		!mock.IsProtocolPhase() && mock.TestModeInfo.Lifetime == models.LifetimePerTest {
-		if _, already := m.exact.unscopedSpent.LoadOrStore(mock.Name, struct{}{}); already {
+		!mock.IsProtocolPhase() && models.IsMessageDelivery(&mock) {
+		if m.markUnscopedSpent(mock.Name) {
 			return false
 		}
 		claimUnscoped = true
@@ -7582,7 +7693,7 @@ func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped bool
 		CarryOver: m.consumedOutOfWindow(mock),
 	}, mock.TestModeInfo.StagedSet); err != nil {
 		if claimUnscoped {
-			m.exact.unscopedSpent.Delete(mock.Name)
+			m.unmarkUnscopedSpent(mock.Name)
 		}
 		if m.logger != nil {
 			m.logger.Error("failed to flag mock as used", zap.Error(err))
