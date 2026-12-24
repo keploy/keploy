@@ -425,8 +425,21 @@ func TestIsDocumentMarker(t *testing.T) {
 		"-- \n":       false,
 		"\n":          false,
 	} {
-		if got := isDocumentMarker(line); got != want {
-			t.Errorf("isDocumentMarker(%q) = %v, want %v", line, got, want)
+		if got := isDocumentMarkerBytes([]byte(line)); got != want {
+			t.Errorf("isDocumentMarkerBytes(%q) = %v, want %v", line, got, want)
 		}
+	}
+}
+
+func TestTrimSpaceAndCommentWhitespace(t *testing.T) {
+	trimmed, lead := trimSpaceBytesWithLead([]byte("\v\f  {\"k\":1}\v\f\n"))
+	if string(trimmed) != `{"k":1}` || lead != 4 {
+		t.Fatalf("trimSpaceBytesWithLead = (%q, %d), want ({\"k\":1}, 4)", trimmed, lead)
+	}
+	if !startsWithHashAfterSpace([]byte("\v\f # comment\n")) {
+		t.Fatalf("startsWithHashAfterSpace did not skip \\v/\\f")
+	}
+	if startsWithHashAfterSpace([]byte("\v\f version: v1\n")) {
+		t.Fatalf("startsWithHashAfterSpace falsely matched non-comment")
 	}
 }

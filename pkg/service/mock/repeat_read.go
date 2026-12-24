@@ -1,6 +1,9 @@
 package mock
 
 import (
+	"context"
+	"fmt"
+	"sort"
 	"sync"
 
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
@@ -60,15 +63,18 @@ func RegisterRepeatReadNamer(n RepeatReadNamer) (unregister func()) {
 
 // namedRepeatReads is the repeated reads the registered namer names for set's
 // tests (table: each test's own recordings the agent holds, by name), under
-// noise, each
-// keeping only reads of at least two of its test's own recordings; nil when
-// no namer is registered or it names none.
-func namedRepeatReads(set string, noise httpint.RepeatReadNoise, table map[string][]string, loaded []*models.Mock) map[string][]models.RepeatRead {
+// noise, each keeping only reads of at least two of its test's own recordings;
+// nil when no namer is registered or it names none. When mocks have payloads
+// on disk (IndexTestSetMocks), HTTP mocks are read back one test at a time and
+// dropped before moving to the next test so peak memory stays bounded; any
+// read-back error is returned so the caller refuses rather than proceeding
+// with missing repeat-read metadata.
+func namedRepeatReads(ctx context.Context, set string, noise httpint.RepeatReadNoise, table map[string][]string, loaded []*models.Mock) (map[string][]models.RepeatRead, error) {
 	repeatReadNamer.mu.RLock()
 	reg := repeatReadNamer.reg
 	repeatReadNamer.mu.RUnlock()
 	if reg == nil {
-		return nil
+		return nil, nil
 	}
 	byName := make(map[string]*models.Mock, len(loaded))
 	for _, mk := range loaded {
@@ -77,30 +83,91 @@ func namedRepeatReads(set string, noise httpint.RepeatReadNoise, table map[strin
 		}
 	}
 	owned := make(map[string][]*models.Mock, len(table))
+	hasOnDiskHTTP := false
 	for test, names := range table {
+		httpCount := 0
+		testOnDiskHTTP := false
 		for _, n := range names {
 			if mk, ok := byName[n]; ok {
 				owned[test] = append(owned[test], mk)
+				if mk.Kind == models.HTTP {
+					httpCount++
+					if mk.PayloadOnDisk() {
+						testOnDiskHTTP = true
+					}
+				}
 			}
 		}
+		if httpCount >= 2 && testOnDiskHTTP {
+			hasOnDiskHTTP = true
+		}
 	}
+
 	var out map[string][]models.RepeatRead
-	for test, reads := range (*reg)(set, noise, owned) {
-		own := make(map[string]bool, len(owned[test]))
-		for _, mk := range owned[test] {
-			own[mk.Name] = true
-		}
-		for _, r := range reads {
-			if r.Name == "" || len(r.Mocks) < 2 || !allOwn(r.Mocks, own) {
-				continue
+	collect := func(res map[string][]models.RepeatRead, scope map[string][]*models.Mock) {
+		for test, reads := range res {
+			own := make(map[string]bool, len(scope[test]))
+			for _, mk := range scope[test] {
+				own[mk.Name] = true
 			}
-			if out == nil {
-				out = map[string][]models.RepeatRead{}
+			for _, r := range reads {
+				if r.Name == "" || len(r.Mocks) < 2 || !allOwn(r.Mocks, own) {
+					continue
+				}
+				if out == nil {
+					out = map[string][]models.RepeatRead{}
+				}
+				out[test] = append(out[test], models.RepeatRead{Name: r.Name, Mocks: append([]string(nil), r.Mocks...)})
 			}
-			out[test] = append(out[test], models.RepeatRead{Name: r.Name, Mocks: append([]string(nil), r.Mocks...)})
 		}
 	}
-	return out
+
+	if !hasOnDiskHTTP {
+		collect((*reg)(set, noise, owned), owned)
+		return out, nil
+	}
+
+	// Stream one test at a time when HTTP payloads are on disk so hydrated
+	// bodies from earlier tests are eligible for GC before later tests load.
+	tests := make([]string, 0, len(owned))
+	for test := range owned {
+		tests = append(tests, test)
+	}
+	sort.Strings(tests)
+
+	for _, test := range tests {
+		mks := owned[test]
+		httpCount := 0
+		var onDiskIdx []int
+		var onDiskHTTP []*models.Mock
+		for i, mk := range mks {
+			if mk.Kind == models.HTTP {
+				httpCount++
+				if mk.PayloadOnDisk() {
+					onDiskIdx = append(onDiskIdx, i)
+					onDiskHTTP = append(onDiskHTTP, mk)
+				}
+			}
+		}
+		batch := mks
+		if httpCount >= 2 && len(onDiskHTTP) > 0 {
+			resolved, _, err := models.WithPayloads(ctx, onDiskHTTP)
+			if err != nil {
+				return nil, fmt.Errorf("read back HTTP mocks for test %q: %w", test, err)
+			}
+			if len(resolved) != len(onDiskHTTP) {
+				return nil, fmt.Errorf("read back HTTP mocks for test %q: got %d of %d mocks", test, len(resolved), len(onDiskHTTP))
+			}
+			batch = make([]*models.Mock, len(mks))
+			copy(batch, mks)
+			for j, idx := range onDiskIdx {
+				batch[idx] = resolved[j]
+			}
+		}
+		single := map[string][]*models.Mock{test: batch}
+		collect((*reg)(set, noise, single), single)
+	}
+	return out, nil
 }
 
 // allOwn reports whether every name is one own holds.

@@ -179,11 +179,19 @@ func (s *payloadSource) decodeDoc(data []byte, at models.PayloadAt) (*models.Moc
 		}
 		mocks, err = decodeMocksJSON([]*yaml.NetworkTrafficDocJSON{&doc}, zap.NewNop(), false)
 	} else {
-		var doc yaml.NetworkTrafficDoc
-		if err := yamlLib.Unmarshal(data, &doc); err != nil {
-			return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, err)
+		var handled bool
+		mocks, _, _, handled, err = decodeYAMLDocInPlace(data, zap.NewNop(), false)
+		if !handled {
+			if fastDoc, ok := decodeYAMLDocToNetworkTrafficDoc(data); ok {
+				mocks, err = decodeMocks([]*yaml.NetworkTrafficDoc{fastDoc}, zap.NewNop(), false)
+			} else {
+				var doc yaml.NetworkTrafficDoc
+				if uerr := yamlLib.Unmarshal(data, &doc); uerr != nil {
+					return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, uerr)
+				}
+				mocks, err = decodeMocks([]*yaml.NetworkTrafficDoc{&doc}, zap.NewNop(), false)
+			}
 		}
-		mocks, err = decodeMocks([]*yaml.NetworkTrafficDoc{&doc}, zap.NewNop(), false)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, err)

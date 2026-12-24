@@ -10,7 +10,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/safeyaml"
-	"go.keploy.io/server/v3/pkg/platform/yaml/reportdb/internal/yamlstream"
+	"go.keploy.io/server/v3/pkg/platform/yaml/internal/yamlstream"
 	"go.keploy.io/server/v3/utils"
 	yamlLib "gopkg.in/yaml.v3"
 )

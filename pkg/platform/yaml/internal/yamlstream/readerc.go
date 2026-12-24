@@ -168,6 +168,40 @@ func yaml_parser_update_buffer(parser *yaml_parser_t, length int) bool {
 			// Decode the next character.
 			switch parser.encoding {
 			case yaml_UTF8_ENCODING:
+				// Fast path: bulk-copy runs of allowed ASCII bytes (printable
+				// ASCII, HT, LF, CR) directly into parser.buffer. Any control
+				// character or multi-byte UTF-8 sequence stops the run and
+				// falls through to the byte-by-byte validator below so error
+				// messages and offsets match libyaml exactly.
+				if avail := len(parser.buffer) - buffer_len - 4; avail > 0 {
+					raw := parser.raw_buffer
+					rp := parser.raw_buffer_pos
+					rawEnd := len(raw)
+					if rawEnd-rp > avail {
+						rawEnd = rp + avail
+					}
+					start := rp
+					for rp < rawEnd {
+						b := raw[rp]
+						if (b >= 0x20 && b <= 0x7E) || b == '\n' || b == '\t' || b == '\r' {
+							rp++
+						} else {
+							break
+						}
+					}
+					if n := rp - start; n > 0 {
+						copy(parser.buffer[buffer_len:buffer_len+n], raw[start:rp])
+						buffer_len += n
+						parser.raw_buffer_pos = rp
+						parser.offset += n
+						parser.unread += n
+						if rp == len(raw) || len(parser.buffer)-buffer_len <= 4 {
+							break inner
+						}
+						raw_unread = len(raw) - rp
+					}
+				}
+
 				// Decode a UTF-8 character.  Check RFC 3629
 				// (http://www.ietf.org/rfc/rfc3629.txt) for more details.
 				//

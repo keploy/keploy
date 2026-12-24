@@ -51,6 +51,16 @@ func yaml_reader_read_handler(parser *yaml_parser_t, buffer []byte) (n int, err 
 	return parser.input_reader.Read(buffer)
 }
 
+// Byte-slice read handler.
+func yaml_bytes_read_handler(parser *yaml_parser_t, buffer []byte) (n int, err error) {
+	if parser.input_pos >= len(parser.input_bytes) {
+		return 0, io.EOF
+	}
+	n = copy(buffer, parser.input_bytes[parser.input_pos:])
+	parser.input_pos += n
+	return n, nil
+}
+
 // Set a file input.
 func yaml_parser_set_input_reader(parser *yaml_parser_t, r io.Reader) {
 	if parser.read_handler != nil {
@@ -58,6 +68,65 @@ func yaml_parser_set_input_reader(parser *yaml_parser_t, r io.Reader) {
 	}
 	parser.read_handler = yaml_reader_read_handler
 	parser.input_reader = r
+}
+
+// Reset the parser to read from an in-memory byte slice, reusing internal
+// buffers when their capacities are modest.
+func yaml_parser_reset_bytes(parser *yaml_parser_t, data []byte) {
+	rawBuf := parser.raw_buffer
+	if cap(rawBuf) < input_raw_buffer_size || cap(rawBuf) > 64<<10 {
+		rawBuf = make([]byte, 0, input_raw_buffer_size)
+	} else {
+		rawBuf = rawBuf[:0]
+	}
+	buf := parser.buffer
+	if cap(buf) < input_buffer_size || cap(buf) > 64<<10 {
+		buf = make([]byte, 0, input_buffer_size)
+	} else {
+		buf = buf[:0]
+	}
+	tokens := parser.tokens
+	if cap(tokens) > 256 {
+		tokens = nil
+	} else if cap(tokens) > 0 {
+		clear(tokens[:cap(tokens)])
+		tokens = tokens[:0]
+	}
+	indents := parser.indents
+	if cap(indents) > 64 {
+		indents = nil
+	} else {
+		indents = indents[:0]
+	}
+	simpleKeys := parser.simple_keys
+	if cap(simpleKeys) > 64 {
+		simpleKeys = nil
+	} else {
+		simpleKeys = simpleKeys[:0]
+	}
+	states := parser.states
+	if cap(states) > 128 {
+		states = nil
+	} else {
+		states = states[:0]
+	}
+	marks := parser.marks
+	if cap(marks) > 128 {
+		marks = nil
+	} else {
+		marks = marks[:0]
+	}
+	*parser = yaml_parser_t{
+		read_handler: yaml_bytes_read_handler,
+		input_bytes:  data,
+		raw_buffer:   rawBuf,
+		buffer:       buf,
+		tokens:       tokens,
+		indents:      indents,
+		simple_keys:  simpleKeys,
+		states:       states,
+		marks:        marks,
+	}
 }
 
 // Free any memory allocated for an event object.

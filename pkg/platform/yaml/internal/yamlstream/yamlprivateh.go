@@ -24,7 +24,7 @@ package yamlstream
 
 const (
 	// The size of the input raw buffer.
-	input_raw_buffer_size = 512
+	input_raw_buffer_size = 8192
 
 	// The size of the input buffer.
 	// It should be possible to decode the whole raw buffer.

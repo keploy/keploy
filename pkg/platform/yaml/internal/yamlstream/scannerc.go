@@ -2333,7 +2333,39 @@ func yaml_parser_scan_block_scalar(parser *yaml_parser_t, token *yaml_token_t, l
 
 		// Consume the current line.
 		for !is_breakz(parser.buffer, parser.buffer_pos) {
-			s = read(parser, s)
+			// Fast path: bulk-copy ASCII non-break bytes already decoded in
+			// parser.buffer (1 byte == 1 rune == 1 column, no line break).
+			pos := parser.buffer_pos
+			buf := parser.buffer
+			limit := pos + parser.unread
+			if limit > len(buf) {
+				limit = len(buf)
+			}
+			end := pos
+			nonBlank := false
+			for end < limit {
+				b := buf[end]
+				if b < 0x80 && b != 0 && b != '\n' && b != '\r' {
+					if b != ' ' && b != '\t' {
+						nonBlank = true
+					}
+					end++
+				} else {
+					break
+				}
+			}
+			if n := end - pos; n > 0 {
+				s = append(s, buf[pos:end]...)
+				parser.buffer_pos = end
+				parser.unread -= n
+				parser.mark.index += n
+				parser.mark.column += n
+				if nonBlank {
+					parser.newlines = 0
+				}
+			} else {
+				s = read(parser, s)
+			}
 			if !checkScalarLimit(parser, start_mark, len(s)) {
 				return false
 			}
@@ -2608,7 +2640,44 @@ func yaml_parser_scan_flow_scalar(parser *yaml_parser_t, token *yaml_token_t, si
 				}
 			} else {
 				// It is a non-escaped non-blank character.
-				s = read(parser, s)
+				// Fast path: bulk-copy contiguous ASCII bytes that are neither
+				// blank/break/NUL nor the active quote/escape character.
+				pos := parser.buffer_pos
+				buf := parser.buffer
+				limit := pos + parser.unread
+				if limit > len(buf) {
+					limit = len(buf)
+				}
+				end := pos
+				if single {
+					for end < limit {
+						b := buf[end]
+						if b > ' ' && b < 0x80 && b != '\'' {
+							end++
+						} else {
+							break
+						}
+					}
+				} else {
+					for end < limit {
+						b := buf[end]
+						if b > ' ' && b < 0x80 && b != '"' && b != '\\' {
+							end++
+						} else {
+							break
+						}
+					}
+				}
+				if n := end - pos; n > 0 {
+					s = append(s, buf[pos:end]...)
+					parser.buffer_pos = end
+					parser.unread -= n
+					parser.mark.index += n
+					parser.mark.column += n
+					parser.newlines = 0
+				} else {
+					s = read(parser, s)
+				}
 			}
 			if !checkScalarLimit(parser, start_mark, len(s)) {
 				return false
@@ -2774,8 +2843,44 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 				}
 			}
 
-			// Copy the character.
-			s = read(parser, s)
+			// Copy the character (fast path for contiguous ASCII non-blank,
+			// non-indicator runs).
+			pos := parser.buffer_pos
+			buf := parser.buffer
+			limit := pos + parser.unread
+			if limit > len(buf) {
+				limit = len(buf)
+			}
+			end := pos
+			if parser.flow_level > 0 {
+				for end < limit {
+					b := buf[end]
+					if b > ' ' && b < 0x80 && b != ':' && b != ',' && b != '?' && b != '[' && b != ']' && b != '{' && b != '}' {
+						end++
+					} else {
+						break
+					}
+				}
+			} else {
+				for end < limit {
+					b := buf[end]
+					if b > ' ' && b < 0x80 && b != ':' {
+						end++
+					} else {
+						break
+					}
+				}
+			}
+			if n := end - pos; n > 0 {
+				s = append(s, buf[pos:end]...)
+				parser.buffer_pos = end
+				parser.unread -= n
+				parser.mark.index += n
+				parser.mark.column += n
+				parser.newlines = 0
+			} else {
+				s = read(parser, s)
+			}
 			if !checkScalarLimit(parser, start_mark, len(s)) {
 				return false
 			}
