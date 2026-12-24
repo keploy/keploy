@@ -191,7 +191,7 @@ func CountStatementKeysForTest(f func()) (int, map[string]int) {
 			}
 		}
 	)
-	for _, ix := range []*integrations.MockIndex{preparedIndex, queryIndex, executeIndex} {
+	for _, ix := range []*integrations.MockIndex{preparedIndex, queryIndex, executeIndex, executeParamIndex} {
 		keys := ix.Keys
 		ix.Keys = counts(keys)
 		defer func() { ix.Keys = keys }()
