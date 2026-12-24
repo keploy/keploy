@@ -1,6 +1,8 @@
 package dynamicval
 
 import (
+	"encoding/base64"
+	"fmt"
 	"math/rand"
 	"testing"
 	"time"
@@ -56,6 +58,13 @@ func TestMatchTableNameVerdictAndPairMemory(t *testing.T) {
 		{"redis_nanoid_12_with_underscore", "cart_V1_tGXR8Z5jd", "cart_K8PqM2W9_4kc", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
 		{"redis_nanoid_12_stripped_rest", "V1_tGXR8Z5jd", "K8PqM2W9_4kc", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
 		{"redis_nanoid_21_with_underscore_dash", "cart_V1StGXR8_Z5jdHi6B-myT", "cart_K8PqM2W9_4kcRt7N-xYzA", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"redis_session_32_underscore_and_dash", "sess:aB3_cD4-eF5gH6iJ7kL8mN9pQ0rS1tUv", "sess:xY9-zW8_vU7tS6rQ5pN4mL3kJ2hG1fEd", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"redis_session_32_incomplete_index_unclear", "sess:aB3_cD4-eF5gH6iJ7kL8mN9pQ0rS1tUv", "sess:xY9-zW8_vU7tS6rQ5pN4mL3kJ2hG1fEd", Options{RecordedAt: nov30, Now: dec01, IndexIncomplete: true}, VerdictUnclear},
+		{"redis_flask_43_underscore_and_dash", "sess:aB3_cD4-eF5gH6_iJ7kL8-mN9pQ0rS1tUvW2xY3zA4b", "sess:xY9-zW8_vU7tS6-rQ5pN4_mL3kJ2hG1fEdC0bA9zY8x", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"redis_flask_43_incomplete_index_unclear", "sess:aB3_cD4-eF5gH6_iJ7kL8-mN9pQ0rS1tUvW2xY3zA4b", "sess:xY9-zW8_vU7tS6-rQ5pN4_mL3kJ2hG1fEdC0bA9zY8x", Options{RecordedAt: nov30, Now: dec01, IndexIncomplete: true}, VerdictUnclear},
+		{"redis_cart_43_middle_segment_with_underscore_dash", "cart:aB3_cD4-eF5gH6_iJ7kL8-mN9pQ0rS1tUvW2xY3zA4b:items", "cart:xY9-zW8_vU7tS6-rQ5pN4_mL3kJ2hG1fEdC0bA9zY8x:items", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"redis_session_32_unequal_underscore_counts_never_refused", "sess:aB3_cD4_eF5-gH6iJ7kL8mN9pQ0rS1tU", "sess:xY9-zW8_vU7tS6rQ5pN4mL3kJ2hG1fEd", Options{RecordedAt: nov30, Now: dec01}, VerdictAppMinted},
+		{"redis_lowercase_base36_unequal_underscore_unclear", "room-a8f3_k2m9q1", "room-p9m2k6x4w1", Options{RecordedAt: nov30, Now: dec01}, VerdictUnclear},
 		{"redis_app_cart_vs_room_refused", "app_cart_X", "app_room_Y", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
 		{"redis_app_cart_nanoid_vs_room_refused", "app_cart_V1StGXR8_Z5jdHi6B-myT", "app_room_K8PqM2W9_4kcRt7N-xYzA", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
 		{"cross_tenant_single_letter_uuid_refused", "tmp_orders_tenant_a_550e8400e29b41d4a716446655440000", "tmp_orders_tenant_b_6ba7b8109dad41d180b400c04fd430c8", Options{RecordedAt: nov30, Now: dec01}, VerdictDifferent},
@@ -167,7 +176,9 @@ func TestMatchTableNameVerdictAndPairMemory(t *testing.T) {
 		t.Fatal("cleared memory must not match")
 	}
 
-	// Random 2,000-pair NanoID(21) and NanoID(12) acceptance rate check.
+	// Random 2,000-pair NanoID and base64url acceptance check across
+	// 21, 32, 43, and 64 characters, bare as well as "sess:ID" and "cart:ID:items",
+	// plus 12-char compact NanoIDs.
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 	rng := rand.New(rand.NewSource(42))
 	genNano := func(n int) string {
@@ -177,12 +188,64 @@ func TestMatchTableNameVerdictAndPairMemory(t *testing.T) {
 		}
 		return string(b)
 	}
-	refused21, refused12 := 0, 0
+	genB64URL := func(n int) string {
+		rawLen := (n*3 + 3) / 4
+		raw := make([]byte, rawLen)
+		for i := range raw {
+			raw[i] = byte(rng.Intn(256))
+		}
+		return base64.RawURLEncoding.EncodeToString(raw)[:n]
+	}
+	for _, kind := range []struct {
+		name string
+		gen  func(int) string
+	}{
+		{"nanoid", genNano},
+		{"base64url", genB64URL},
+	} {
+		for _, length := range []int{21, 32, 43, 64} {
+			for _, shape := range []struct {
+				name   string
+				prefix string
+				suffix string
+			}{
+				{"bare", "", ""},
+				{"sess", "sess:", ""},
+				{"cart_items", "cart:", ":items"},
+			} {
+				t.Run(fmt.Sprintf("%s_%d_%s", kind.name, length, shape.name), func(t *testing.T) {
+					refused := 0
+					refusedIncomplete := 0
+					var samples []string
+					for i := 0; i < 2000; i++ {
+						a := shape.prefix + kind.gen(length) + shape.suffix
+						b := shape.prefix + kind.gen(length) + shape.suffix
+						if v, r := MatchTableNameVerdict(a, b, Options{RecordedAt: nov30, Now: dec01}); v == VerdictDifferent {
+							refused++
+							if len(samples) < 6 {
+								samples = append(samples, a+" vs "+b+" ("+r+")")
+							}
+						}
+						if i < 200 {
+							if v, r := MatchTableNameVerdict(a, b, Options{RecordedAt: nov30, Now: dec01, IndexIncomplete: true}); v == VerdictDifferent {
+								refusedIncomplete++
+								if len(samples) < 6 {
+									samples = append(samples, "[inc] "+a+" vs "+b+" ("+r+")")
+								}
+							}
+						}
+					}
+					if refused != 0 || refusedIncomplete != 0 {
+						t.Fatalf("%s len=%d shape=%s false refusals = %d/2000 (incomplete=%d/200), want 0; samples=%v",
+							kind.name, length, shape.name, refused, refusedIncomplete, samples)
+					}
+				})
+			}
+		}
+	}
+	refused12 := 0
 	var sample12 []string
 	for i := 0; i < 2000; i++ {
-		if v, _ := MatchTableNameVerdict("cart_"+genNano(21), "cart_"+genNano(21), Options{RecordedAt: nov30, Now: dec01}); v == VerdictDifferent {
-			refused21++
-		}
 		a12, b12 := genNano(12), genNano(12)
 		if v, r := MatchTableNameVerdict("cart_"+a12, "cart_"+b12, Options{RecordedAt: nov30, Now: dec01}); v == VerdictDifferent {
 			refused12++
@@ -190,9 +253,6 @@ func TestMatchTableNameVerdictAndPairMemory(t *testing.T) {
 				sample12 = append(sample12, a12+" vs "+b12+" ("+r+")")
 			}
 		}
-	}
-	if refused21 > 20 {
-		t.Fatalf("random 21-char NanoID false refusals = %d/2000, want <= 20", refused21)
 	}
 	if refused12 > 50 {
 		t.Fatalf("random 12-char NanoID false refusals = %d/2000, want <= 50; samples=%v", refused12, sample12)

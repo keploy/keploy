@@ -128,10 +128,20 @@ func failTestsWithMissesForPlanWithCtx(ctx context.Context, plan *exactPlan, res
 		}
 		return len(consumers[name]) > 0
 	}
+	// Track the last result row index per TestCaseID so historical earlier
+	// RetryPassing cycle rows are never retroactively flipped once a later
+	// cycle row exists for the same test.
+	lastIdx := make(map[string]int, len(results))
+	for i := range results {
+		lastIdx[results[i].TestCaseID] = i
+	}
 	var failed []string
 	for i := range results {
 		r := &results[i]
 		if r.Status != models.TestStatusPassed && r.Status != models.TestStatusObsolete {
+			continue
+		}
+		if !provenswitch.On() && lastIdx[r.TestCaseID] != i {
 			continue
 		}
 		var fail bool
@@ -151,7 +161,8 @@ func failTestsWithMissesForPlanWithCtx(ctx context.Context, plan *exactPlan, res
 
 // recordedValueMismatchCountForTest evaluates the counterpart rule for one
 // test at its end using the single shared gate:
-//  1. the test ran alone (not concurrent by mapping groups or recorded windows),
+//  1. the test ran alone (not concurrent by mapping groups or recorded windows)
+//     and did not consume a PII-masked answer (plan.isPIIMaskedRelaxed),
 //  2. the closest recording is owned by this test, not a worker/background
 //     recording, and still free (did not answer another call of this test),
 //  3. exactly one such free owned recording of the same call is left,
@@ -237,7 +248,7 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 	if ctx.Err() != nil {
 		return 0
 	}
-	if plan.isConcurrentTest(testName) {
+	if plan.isConcurrentTest(testName) || plan.isPIIMaskedRelaxed(testName) {
 		return 0
 	}
 	cacheKey := func(name, key string) {

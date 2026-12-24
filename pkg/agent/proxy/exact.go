@@ -1786,6 +1786,45 @@ func relaxationTarget(v *exactView, g *roundGuard) *exactView {
 	return target
 }
 
+func piiRelaxedTestName(relaxed bool, target *exactView) string {
+	if !relaxed || target == nil {
+		return ""
+	}
+	return target.test
+}
+
+func piiRelaxedTestIf(relaxed bool, test string) string {
+	if !relaxed {
+		return ""
+	}
+	return test
+}
+
+func piiRelaxedTestsOf(test string) []string {
+	if test == "" {
+		return nil
+	}
+	return []string{test}
+}
+
+func unionTestNames(existing, added []string) []string {
+	if len(added) == 0 {
+		return existing
+	}
+	out := make([]string, len(existing), len(existing)+len(added))
+	copy(out, existing)
+	for _, name := range added {
+		if name == "" || slices.Contains(out, name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // isOutsideTestForPIIRelax is the single funnel deciding whether an unscoped
 // consume (exactView == nil, relaxModeDefault) occurs outside any open test.
 // It returns true both for suite-scoped outside-test calls AND for windowed
@@ -2828,7 +2867,8 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 	// no consume of this test's, and is not flagged as one.
 	for _, a := range answered {
 		if v.carried[a.owned.Name] {
-			m.noteExactServedRelaxed(a.owned, a.served, carriedPII[a.owned.Name])
+			carried := carriedPII[a.owned.Name]
+			m.noteExactServedRelaxed(a.owned, a.served, carried, piiRelaxedTestIf(carried, test))
 		} else if m.logger != nil {
 			m.logger.Debug("a call answered in the gap as the next test's is not this test's, which opened instead",
 				zap.String("mock", a.owned.Name), zap.String("test", test))
@@ -5374,14 +5414,14 @@ func (m *MockManager) exactConsume(mk *models.Mock, evicts bool) exactVerdict {
 // alone decides, and with g nothing is settled, since no round is read
 // without it.
 func (m *MockManager) consumeAt(mk *models.Mock, evicts bool, g *roundGuard, tier func() bool, observe func()) bool {
-	var wrapped func(bool) bool
+	var wrapped func(bool, string) bool
 	if tier != nil {
-		wrapped = func(bool) bool { return tier() }
+		wrapped = func(bool, string) bool { return tier() }
 	}
 	return m.consumeAtOptEpoch(mk, evicts, restoreDoorNone, g, 0, false, relaxModeDefault, wrapped, observe)
 }
 
-func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, forcePII bool, mode unscopedRelaxMode, tier func(bool) bool, observe func()) bool {
+func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, forcePII bool, mode unscopedRelaxMode, tier func(bool, string) bool, observe func()) bool {
 	m.rearmConsumeMu.RLock()
 	defer m.rearmConsumeMu.RUnlock()
 	if m.exactView() != nil {
@@ -5402,7 +5442,7 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 	}
 	var rawTier func() bool
 	if tier != nil {
-		rawTier = func() bool { return tier(relaxed) }
+		rawTier = func() bool { return tier(relaxed, "") }
 	}
 	if handled, ok := m.consumeUnsetBackground(mk, evicts, g, relaxed, rawTier, observe); handled {
 		if ok && flipManager {
@@ -5414,7 +5454,7 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 		g.refuse("exact serving is off")
 		return false
 	}
-	if !tier(relaxed) {
+	if !tier(relaxed, "") {
 		return false
 	}
 	if flipManager {
@@ -5446,11 +5486,11 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 // and MarkMockAsUsed's tiers run here: a view never passes a delete door's
 // consume (exactConsumeIn settles those itself), so a delete tier, which
 // reads the staging under swapMu, runs only with exact serving off.
-func (m *MockManager) exactConsumeAt(mk *models.Mock, evicts bool, g *roundGuard, tier func(bool) bool, observe func()) exactVerdict {
+func (m *MockManager) exactConsumeAt(mk *models.Mock, evicts bool, g *roundGuard, tier func(bool, string) bool, observe func()) exactVerdict {
 	return m.exactConsumeAtOpt(mk, evicts, restoreDoorNone, g, 0, false, tier, observe)
 }
 
-func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, forcePII bool, tier func(bool) bool, observe func()) exactVerdict {
+func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, forcePII bool, tier func(bool, string) bool, observe func()) exactVerdict {
 	if f := m.exact.round.onConsume.Load(); f != nil && mk != nil {
 		(*f)(mk.Name)
 	}
@@ -5499,7 +5539,7 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 				genBefore := m.StagingGeneration()
 				target := relaxationTarget(v, g)
 				passRelaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
-				if !tier(passRelaxed) {
+				if !tier(passRelaxed, piiRelaxedTestName(passRelaxed, target)) {
 					if v != nil && v.test == "" && !g.windowed(v) && door == restoreDoorUpdate && mk != nil && !mk.IsProtocolPhase() && !m.stalePooled(mk) && (v.isBootOffered(mk.Name) || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
 						verdict = exactServed
 						advanceGapOrder = true
@@ -5617,7 +5657,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		}
 		target := relaxationTarget(v, g)
 		relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
-		if !m.markUsedTierWithTrack(*mk, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), relaxed) {
+		if !m.markUsedTierWithTrack(*mk, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), relaxed, piiRelaxedTestName(relaxed, target)) {
 			return exactRefused, nil, nil
 		}
 		if relaxed {
@@ -5668,8 +5708,9 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			if ownedRelax {
 				v.piiMaskedServed.Store(true)
 			}
+			ownedTest := piiRelaxedTestIf(ownedRelax, v.test)
 			return exactServed, nil, func() {
-				m.noteExactServedRelaxed(owned, mk, ownedRelax)
+				m.noteExactServedRelaxed(owned, mk, ownedRelax, ownedTest)
 			}
 		}
 	}
@@ -5689,7 +5730,8 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		if relaxed {
 			target.piiMaskedServed.Store(true)
 		}
-		return exactServed, nil, func() { m.recordReadThroughHit(mk, false, relaxed) }
+		rtTest := piiRelaxedTestName(relaxed, target)
+		return exactServed, nil, func() { m.recordReadThroughHit(mk, false, relaxed, rtTest) }
 	}
 	windowed := g.windowed(v)
 	if !v.showsTo(mk, windowed) && !(!windowed && m.bootStagedVisible(v, mk)) {
@@ -5752,7 +5794,8 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		if relaxed {
 			target.piiMaskedServed.Store(true)
 		}
-		return exactServed, nil, func() { m.noteExactReusableUsedRelaxed(mk, relaxed) }
+		reusableTest := piiRelaxedTestName(relaxed, target)
+		return exactServed, nil, func() { m.noteExactReusableUsedRelaxed(mk, relaxed, reusableTest) }
 	}
 	worker := v.spendsInTests(mk, windowed)
 	bootDelivery := v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk)
@@ -5853,8 +5896,9 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		if relaxed {
 			target.piiMaskedServed.Store(true)
 		}
+		bgTest := piiRelaxedTestName(relaxed, target)
 		return verdict, nil, func() {
-			m.noteExactSpentRelaxed(mk, relaxed)
+			m.noteExactSpentRelaxed(mk, relaxed, bgTest)
 			if skipped {
 				m.noteSkippedReadSpent(mk)
 				return
@@ -5878,7 +5922,8 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 	if relaxed {
 		target.piiMaskedServed.Store(true)
 	}
-	return exactServed, nil, func() { m.noteExactSpentRelaxed(mk, relaxed) }
+	spentTest := piiRelaxedTestName(relaxed, target)
+	return exactServed, nil, func() { m.noteExactSpentRelaxed(mk, relaxed, spentTest) }
 }
 
 // closedWait is, with v.mu held, nil while v is open, else a channel that is
@@ -5926,15 +5971,15 @@ func (m *MockManager) waitReplaced(wait <-chan struct{}) {
 // tells the served observer of a copy of its own when observe is set. Its copy
 // is made only under exact serving: a door taking the mock's address would
 // move every consume's mock to the heap, switch on or off.
-func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuard, observe bool, mode unscopedRelaxMode, tier func(models.Mock, bool) bool) bool {
+func (m *MockManager) consumeValueAt(mock models.Mock, evicts bool, g *roundGuard, observe bool, mode unscopedRelaxMode, tier func(models.Mock, bool, string) bool) bool {
 	return m.consumeValueAtOpt(mock, evicts, restoreDoorNone, g, observe, mode, tier)
 }
 
-func (m *MockManager) consumeValueAtOpt(mock models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, observe bool, mode unscopedRelaxMode, tier func(models.Mock, bool) bool) bool {
+func (m *MockManager) consumeValueAtOpt(mock models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, observe bool, mode unscopedRelaxMode, tier func(models.Mock, bool, string) bool) bool {
 	return m.consumeValueAtOptEpoch(mock, evicts, door, g, 0, observe, mode, tier)
 }
 
-func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, observe bool, mode unscopedRelaxMode, tier func(models.Mock, bool) bool) bool {
+func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, epochAtEntry uint64, observe bool, mode unscopedRelaxMode, tier func(models.Mock, bool, string) bool) bool {
 	m.rearmConsumeMu.RLock()
 	defer m.rearmConsumeMu.RUnlock()
 	if m.exactView() != nil {
@@ -5943,15 +5988,15 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 		if observe {
 			tell = func() { m.observeServedCopy(mk, g.flight()) }
 		}
-		return m.exactConsumeAtOpt(&mk, evicts, door, g, epochAtEntry, false, func(piiRelaxed bool) bool { return tier(mk, piiRelaxed) }, tell) != exactRefused
+		return m.exactConsumeAtOpt(&mk, evicts, door, g, epochAtEntry, false, func(piiRelaxed bool, piiTest string) bool { return tier(mk, piiRelaxed, piiTest) }, tell) != exactRefused
 	}
 	// An open-at-stop hold mock is never evicted even when exact serving is off
 	// and a parser reaches it through a delete door: record usage as
 	// MarkMockAsUsed does and keep it in its tier.
 	if evicts && mock.FaultOf() != nil && mock.FaultOf().OpenAtStop {
 		evicts = false
-		tier = func(mk models.Mock, piiRelaxed bool) bool {
-			return m.markUsedTierWithTrack(mk, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), piiRelaxed)
+		tier = func(mk models.Mock, piiRelaxed bool, piiTest string) bool {
+			return m.markUsedTierWithTrack(mk, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), piiRelaxed, piiTest)
 		}
 	}
 	var tell func()
@@ -5971,7 +6016,7 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 			}
 		}
 	}
-	if handled, ok := m.consumeUnsetBackground(&mock, evicts, g, relaxed, func() bool { return tier(mock, relaxed) }, tell); handled {
+	if handled, ok := m.consumeUnsetBackground(&mock, evicts, g, relaxed, func() bool { return tier(mock, relaxed, "") }, tell); handled {
 		if ok && flipManager {
 			m.exact.piiMaskedServed.Store(true)
 		}
@@ -5981,7 +6026,7 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 		g.refuse("exact serving is off")
 		return false
 	}
-	if !tier(mock, relaxed) {
+	if !tier(mock, relaxed, "") {
 		return false
 	}
 	if flipManager {
@@ -6008,11 +6053,11 @@ func dataPlaneTyped(mk *models.Mock) bool {
 // changes, or for a data-plane recording consumed outside every test, until
 // the next staging.
 func (m *MockManager) noteExactSpent(mk *models.Mock) {
-	m.noteExactSpentRelaxed(mk, false)
+	m.noteExactSpentRelaxed(mk, false, "")
 }
 
-func (m *MockManager) noteExactSpentRelaxed(mk *models.Mock, piiRelaxed bool) {
-	m.noteExactReusableUsedRelaxed(mk, piiRelaxed)
+func (m *MockManager) noteExactSpentRelaxed(mk *models.Mock, piiRelaxed bool, piiTest string) {
+	m.noteExactReusableUsedRelaxed(mk, piiRelaxed, piiTest)
 	m.bumpConsumed(mk.Kind)
 }
 
@@ -6020,28 +6065,29 @@ func (m *MockManager) noteExactSpentRelaxed(mk *models.Mock, piiRelaxed bool) {
 // mock in MockStates without bumping the kind's consumed revision, because the
 // mock stays in the view (no parser index rebuild or re-decode is needed).
 func (m *MockManager) noteExactReusableUsed(mk *models.Mock) {
-	m.noteExactReusableUsedRelaxed(mk, false)
+	m.noteExactReusableUsedRelaxed(mk, false, "")
 }
 
-func (m *MockManager) noteExactReusableUsedRelaxed(mk *models.Mock, piiRelaxed bool) {
+func (m *MockManager) noteExactReusableUsedRelaxed(mk *models.Mock, piiRelaxed bool, piiTest string) {
 	if err := m.flagMockAsUsed(models.MockState{
-		Name:             mk.Name,
-		Kind:             mk.Kind,
-		Usage:            models.Updated,
-		IsFiltered:       mk.TestModeInfo.IsFiltered,
-		SortOrder:        mk.TestModeInfo.SortOrder,
-		Type:             mk.Spec.Metadata["type"],
-		DataPlane:        dataPlaneTyped(mk),
-		Lifetime:         mk.TestModeInfo.Lifetime,
-		ReqTimestampMock: models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
-		ResTimestampMock: models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
-		AnswerPlaced:     models.IsAnswerPlaced(mk),
-		ReqBodyNoise:     reqBodyNoiseOf(mk.Spec),
-		Variables:        variablesOf(mk.Spec),
-		Clocks:           clocksOf(mk.Spec),
-		Binds:            bindsOf(mk.Spec),
-		LearnedAfterEnd:  m.learnedAfterEndNamed(mk),
-		PIIMaskedRelaxed: piiRelaxed,
+		Name:                  mk.Name,
+		Kind:                  mk.Kind,
+		Usage:                 models.Updated,
+		IsFiltered:            mk.TestModeInfo.IsFiltered,
+		SortOrder:             mk.TestModeInfo.SortOrder,
+		Type:                  mk.Spec.Metadata["type"],
+		DataPlane:             dataPlaneTyped(mk),
+		Lifetime:              mk.TestModeInfo.Lifetime,
+		ReqTimestampMock:      models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
+		ResTimestampMock:      models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
+		AnswerPlaced:          models.IsAnswerPlaced(mk),
+		ReqBodyNoise:          reqBodyNoiseOf(mk.Spec),
+		Variables:             variablesOf(mk.Spec),
+		Clocks:                clocksOf(mk.Spec),
+		Binds:                 bindsOf(mk.Spec),
+		LearnedAfterEnd:       m.learnedAfterEndNamed(mk),
+		PIIMaskedRelaxed:      piiRelaxed,
+		PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
 	}, 0); err != nil && m.logger != nil {
 		m.logger.Error("failed to flag mock as used", zap.Error(err))
 	}
@@ -6054,10 +6100,10 @@ func (m *MockManager) noteExactReusableUsedRelaxed(mk *models.Mock, piiRelaxed b
 // learned onto it (its variables and the binds it carries onto earlier
 // calls), as the other doors' states do.
 func (m *MockManager) noteExactServed(owned, served *models.Mock) {
-	m.noteExactServedRelaxed(owned, served, false)
+	m.noteExactServedRelaxed(owned, served, false, "")
 }
 
-func (m *MockManager) noteExactServedRelaxed(owned, served *models.Mock, piiRelaxed bool) {
+func (m *MockManager) noteExactServedRelaxed(owned, served *models.Mock, piiRelaxed bool, piiTest string) {
 	state := exactUsedState(owned)
 	state.ReqBodyNoise = reqBodyNoiseOf(served.Spec)
 	state.Variables = variablesOf(served.Spec)
@@ -6065,6 +6111,7 @@ func (m *MockManager) noteExactServedRelaxed(owned, served *models.Mock, piiRela
 	state.Binds = bindsOf(served.Spec)
 	state.LearnedAfterEnd = m.learnedAfterEnd(m.servedAs(owned), served)
 	state.PIIMaskedRelaxed = piiRelaxed
+	state.PIIMaskedRelaxedTests = piiRelaxedTestsOf(piiTest)
 	if err := m.flagMockAsUsed(state, 0); err != nil && m.logger != nil {
 		m.logger.Error("failed to flag mock as used", zap.Error(err))
 	}

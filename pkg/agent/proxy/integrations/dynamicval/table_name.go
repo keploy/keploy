@@ -189,20 +189,30 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 	}
 
 	// Case 2a: whole differing rest is one app-made token on both sides
-	// (UUID, ULID, CUID, 21-char NanoID, or compact 10..19-char NanoID with
-	// '_' / '-'), guarded against differing plain word edges such as
-	// cart_<nanoid> vs room_<nanoid> (never applied to bare UUIDs like v6/v7).
-	// Skip Case 2a for dot-qualified names or long '_'+'-' composites (e.g.
-	// sess_<uuid>_item_<uuid>, events_<uuid>_2020-01) so Case 2b mid inspects
-	// every '_'/'.' segment individually.
-	skipWholeToken := strings.ContainsRune(recMid, '.') || strings.ContainsRune(liveMid, '.') ||
+	// (UUID, ULID, CUID, 21/32/43/64-char NanoID/base64url, or compact
+	// 10..19-char NanoID with '_' / '-'), guarded against differing plain word
+	// edges such as cart_<nanoid> vs room_<nanoid> (never applied to bare
+	// UUIDs like v6/v7, and not applied to ':'/'/'-delimited opaque tokens
+	// like sess:<id> or cart:<id>:items whose namespace is already separated).
+	// Skip Case 2a for dot/colon/slash-qualified names or true composite '_'
+	// names carrying a UUID or calendar segment (e.g. sess_<uuid>_item_<uuid>,
+	// events_<uuid>_2020-01) so Case 2b inspects every segment individually.
+	skipWholeToken := strings.ContainsAny(recMid, ".:/") || strings.ContainsAny(liveMid, ".:/") ||
 		isCompositeMidTable(recMid) || isCompositeMidTable(liveMid)
-	if !skipWholeToken && ((IsUUID(recMid) && IsUUID(liveMid)) || !hasDifferingLowerWordEdge(recMid, liveMid)) {
+	coarseDelimOpaque := len(prefix) > 0 && isCoarseTableDelim(prefix[len(prefix)-1]) &&
+		len(recMid) >= MinOpaqueTokenLen && len(liveMid) >= MinOpaqueTokenLen
+	if !skipWholeToken && ((IsUUID(recMid) && IsUUID(liveMid)) || coarseDelimOpaque || !hasDifferingLowerWordEdge(recMid, liveMid)) {
 		if mv, _, mr := MatchFieldValueVerdict("session_id", recMid, liveMid, opts); mv == VerdictAppMinted {
 			return VerdictAppMinted, mr
+		} else if !opts.IndexIncomplete && isCompactNanoIDPair(recMid, liveMid) {
+			return VerdictAppMinted, "nanoid"
+		} else if mv == VerdictUnclear && !isLetterMarkedCalendarLike(recMid) && !isLetterMarkedCalendarLike(liveMid) &&
+			((isNamedRandomOpaqueToken(recMid) && isNamedRandomOpaqueToken(liveMid) && tokensPairwiseIndependent(recMid, liveMid)) ||
+				isUnclearRandomTablePartPair(recMid, liveMid)) {
+			return VerdictUnclear, mr
 		}
 		if isCompactNanoIDPair(recMid, liveMid) {
-			return VerdictAppMinted, "nanoid"
+			return VerdictUnclear, "incomplete_origin_index"
 		}
 		if isShortRandomTokenPair(recMid, liveMid) {
 			return VerdictUnclear, "table_name_short_random_token"
@@ -353,13 +363,10 @@ func isCompactNanoIDPair(a, b string) bool {
 }
 
 func isCompositeMidTable(s string) bool {
-	if len(s) > 24 && strings.ContainsRune(s, '_') && strings.ContainsRune(s, '-') {
-		return true
-	}
 	if strings.ContainsRune(s, '_') {
 		segs := strings.Split(s, "_")
 		for i, seg := range segs {
-			if isHyphenCalendarSegment(seg) || isNumericCalendarStamp(seg) {
+			if IsUUID(seg) || isHyphenCalendarSegment(seg) || isNumericCalendarStamp(seg) {
 				return true
 			}
 			// Catch underscore-only static YYYY_MM / YYYY_MM_DD trailing/embedded segments
@@ -729,13 +736,13 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 	isSep := func(c byte) bool {
 		return c == '_' || c == '-' || c == '.' || c == ':' || c == '/'
 	}
-	firstSeg := func(s string) (string, byte, bool) {
+	firstSeg := func(s string) (string, byte, string, bool) {
 		for i := 0; i < len(s); i++ {
 			if isSep(s[i]) {
-				return s[:i], s[i], true
+				return s[:i], s[i], s[i+1:], true
 			}
 		}
-		return "", 0, false
+		return "", 0, "", false
 	}
 	lastSeg := func(s string) (string, byte, bool) {
 		for i := len(s) - 1; i >= 0; i-- {
@@ -749,7 +756,8 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		if x == "" || y == "" || x == y {
 			return false
 		}
-		if isPlainLowerOrTitleWord(x) && isPlainLowerOrTitleWord(y) {
+		cx, cy := wordEdgeCaseStyle(x), wordEdgeCaseStyle(y)
+		if cx != 0 && cx == cy {
 			return true
 		}
 		// Shared-prefix named entity edge (e.g. "tenantA" vs "tenantB",
@@ -760,22 +768,45 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		}
 		return false
 	}
-	if fa, sepA, okA := firstSeg(a); okA {
-		if fb, sepB, okB := firstSeg(b); okB && sepA == sepB && isWordEdgePair(fa, fb) {
-			return true
+	if fa, sepA, restA, okA := firstSeg(a); okA {
+		if fb, sepB, restB, okB := firstSeg(b); okB && sepA == sepB && isWordEdgePair(fa, fb) {
+			switch {
+			case sepA == '.':
+				return true
+			case sepA == '-':
+				if wordEdgeCaseStyle(fa) == 1 && len(fa) >= 3 && len(fb) >= 3 {
+					return true
+				}
+			case len(fa) >= 2 && len(fb) >= 2:
+				return true
+			case sepA == '_' && (IsUUID(restA) || IsUUIDNoDash(restA) || isHexDigestLen(restA)) &&
+				(IsUUID(restB) || IsUUIDNoDash(restB) || isHexDigestLen(restB)):
+				return true
+			}
 		}
 	}
 	if la, sepA, okA := lastSeg(a); okA {
-		if lb, sepB, okB := lastSeg(b); okB && sepA == sepB && (sepA == '.' || (len(la) >= 2 && len(lb) >= 2)) && isWordEdgePair(la, lb) {
-			return true
+		if lb, sepB, okB := lastSeg(b); okB && sepA == sepB && isWordEdgePair(la, lb) {
+			switch {
+			case sepA == '.':
+				return true
+			case sepA == '-':
+				if wordEdgeCaseStyle(la) == 1 && len(la) >= 3 && len(lb) >= 3 {
+					return true
+				}
+			case wordEdgeCaseStyle(la) == 1 && len(la) >= 3 && len(lb) >= 3:
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func isPlainLowerOrTitleWord(s string) bool {
+// wordEdgeCaseStyle classifies a pure-ASCII word edge as:
+// 1 = all-lowercase, 2 = all-uppercase (len>=2), 3 = TitleCase (len>=3), 0 = none.
+func wordEdgeCaseStyle(s string) int {
 	if len(s) == 0 {
-		return false
+		return 0
 	}
 	allLower, allUpper := true, true
 	for i := 0; i < len(s); i++ {
@@ -786,18 +817,21 @@ func isPlainLowerOrTitleWord(s string) bool {
 			allUpper = false
 		}
 	}
-	if allLower || (allUpper && len(s) >= 2) {
-		return true
+	if allLower {
+		return 1
+	}
+	if allUpper && len(s) >= 2 {
+		return 2
 	}
 	if len(s) >= 3 && s[0] >= 'A' && s[0] <= 'Z' {
 		for i := 1; i < len(s); i++ {
 			if s[i] < 'a' || s[i] > 'z' {
-				return false
+				return 0
 			}
 		}
-		return true
+		return 3
 	}
-	return false
+	return 0
 }
 
 func commonASCIIAlphaPrefixLen(a, b string) int {
