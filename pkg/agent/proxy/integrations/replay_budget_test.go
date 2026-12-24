@@ -1,0 +1,629 @@
+package integrations
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestReplayBudgetSmallBypassAndBoundaries(t *testing.T) {
+	const limit = int64(1 << 20) // 1 MiB -> smallBypass = 64 KiB
+	b := NewReplayBudget(limit, 4<<20)
+	if got := b.SmallBypassBytes(); got != DefaultReplaySmallBypassBytes {
+		t.Fatalf("SmallBypassBytes = %d, want %d", got, DefaultReplaySmallBypassBytes)
+	}
+	if got := b.SpillThresholdBytes(); got != 4<<20 {
+		t.Fatalf("SpillThresholdBytes = %d, want %d", got, int64(4<<20))
+	}
+
+	// Fill the entire budget so any non-bypass acquire must wait.
+	holder, err := b.Acquire(context.Background(), limit)
+	if err != nil {
+		t.Fatalf("Acquire(limit): %v", err)
+	}
+	defer holder.Release()
+	if got := b.InUseBytes(); got != limit {
+		t.Fatalf("InUseBytes = %d, want %d", got, limit)
+	}
+
+	// Just at smallBypass (64 KiB): bypasses without blocking.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	lAt, err := b.Acquire(ctx, b.SmallBypassBytes())
+	if err != nil {
+		t.Fatalf("Acquire(smallBypass) blocked unexpectedly: %v", err)
+	}
+	if lAt.Held() != 0 {
+		t.Fatalf("Acquire(smallBypass).Held = %d, want 0", lAt.Held())
+	}
+	lAt.Release()
+
+	// One byte above smallBypass (64 KiB + 1): must wait on the semaphore.
+	if _, err := b.Acquire(ctx, b.SmallBypassBytes()+1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Acquire(smallBypass+1) err = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestReplayBudgetConcurrencyBoundAndFIFO(t *testing.T) {
+	const (
+		limit = int64(4 << 20) // 4 MiB
+		reqSz = int64(2 << 20) // 2 MiB -> at most 2 concurrent
+		n     = 16
+	)
+	b := NewReplayBudget(limit, 4<<20)
+
+	var (
+		active    atomic.Int64
+		maxActive atomic.Int64
+		peakInUse atomic.Int64
+		wg        sync.WaitGroup
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			l, err := b.Acquire(context.Background(), reqSz)
+			if err != nil {
+				t.Errorf("Acquire failed: %v", err)
+				return
+			}
+			defer l.Release()
+
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			inUse := b.InUseBytes()
+			for {
+				prev := peakInUse.Load()
+				if inUse <= prev || peakInUse.CompareAndSwap(prev, inUse) {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+			active.Add(-1)
+		}()
+	}
+	wg.Wait()
+
+	if got := maxActive.Load(); got > 2 {
+		t.Fatalf("max concurrent admitted = %d, want <= 2", got)
+	}
+	if got := peakInUse.Load(); got > limit {
+		t.Fatalf("peak InUseBytes = %d, want <= %d", got, limit)
+	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetOversizedRunsAloneWithoutDeadlock(t *testing.T) {
+	const limit = int64(4 << 20) // 4 MiB
+	b := NewReplayBudget(limit, 4<<20)
+
+	// Start two normal holders filling half the budget each.
+	h1, err := b.Acquire(context.Background(), 2<<20)
+	if err != nil {
+		t.Fatalf("h1 Acquire: %v", err)
+	}
+	h2, err := b.Acquire(context.Background(), 2<<20)
+	if err != nil {
+		t.Fatalf("h2 Acquire: %v", err)
+	}
+
+	var activeNormal atomic.Int64
+	activeNormal.Store(2)
+
+	// An oversized 10 MiB request (> 4 MiB limit) waits until both holders exit
+	// and then runs strictly alone.
+	oversizedDone := make(chan error, 1)
+	oversizedRunning := make(chan struct{})
+	oversizedRelease := make(chan struct{})
+	go func() {
+		l, aErr := b.Acquire(context.Background(), 10<<20)
+		if aErr != nil {
+			oversizedDone <- aErr
+			return
+		}
+		defer l.Release()
+		if activeNormal.Load() != 0 {
+			oversizedDone <- errors.New("oversized request ran while normal holders were active")
+			return
+		}
+		if l.Held() != limit {
+			oversizedDone <- errors.New("oversized request did not clamp held bytes to limit")
+			return
+		}
+		close(oversizedRunning)
+		<-oversizedRelease
+		oversizedDone <- nil
+	}()
+
+	// Wait until the oversized waiter is deterministically queued as FIFO head
+	// before spawning the waiter behind it.
+	waitForWaiters := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			b.mu.Lock()
+			n := len(b.waiters)
+			b.mu.Unlock()
+			if n == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %d queued waiters (got %d)", want, n)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitForWaiters(1)
+
+	// Queue another normal request behind the oversized one (FIFO).
+	behindAcquired := make(chan struct{})
+	behindDone := make(chan struct{})
+	go func() {
+		defer close(behindDone)
+		l, aErr := b.Acquire(context.Background(), 1<<20)
+		if aErr != nil {
+			t.Errorf("behind Acquire: %v", aErr)
+			return
+		}
+		close(behindAcquired)
+		l.Release()
+	}()
+	waitForWaiters(2)
+
+	// Release the two initial holders.
+	activeNormal.Add(-1)
+	h1.Release()
+	activeNormal.Add(-1)
+	h2.Release()
+
+	select {
+	case <-oversizedRunning:
+	case <-time.After(5 * time.Second):
+		t.Fatal("oversized request did not run after holders released")
+	}
+
+	// While oversized runs, the queued request behind it must NOT enter.
+	select {
+	case <-behindAcquired:
+		t.Fatal("queued request ran concurrently with oversized request")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(oversizedRelease)
+	if err := <-oversizedDone; err != nil {
+		t.Fatalf("oversized request failed: %v", err)
+	}
+	select {
+	case <-behindDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued request behind oversized did not complete")
+	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetContextCancelUnblocksWaiterBehind(t *testing.T) {
+	const limit = int64(4 << 20)
+	b := NewReplayBudget(limit, 4<<20)
+
+	// Hold 2 MiB; 2 MiB remains free.
+	h, err := b.Acquire(context.Background(), 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+
+	// Head waiter asks for 3 MiB (cannot fit while h holds 2 MiB).
+	cctx, cancel := context.WithCancel(context.Background())
+	headErr := make(chan error, 1)
+	go func() {
+		_, aErr := b.Acquire(cctx, 3<<20)
+		headErr <- aErr
+	}()
+
+	// Wait until head is queued.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		b.mu.Lock()
+		n := len(b.waiters)
+		b.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("head waiter did not enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Tail waiter asks for 1 MiB (fits in remaining 2 MiB, blocked only by FIFO head).
+	tailDone := make(chan error, 1)
+	go func() {
+		l, aErr := b.Acquire(context.Background(), 1<<20)
+		if aErr != nil {
+			tailDone <- aErr
+			return
+		}
+		l.Release()
+		tailDone <- nil
+	}()
+
+	// Cancel head waiter: tail must immediately proceed without releasing h.
+	cancel()
+	if err := <-headErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("head err = %v, want context.Canceled", err)
+	}
+	select {
+	case err := <-tailDone:
+		if err != nil {
+			t.Fatalf("tail err = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("tail waiter stayed blocked after head waiter was cancelled")
+	}
+}
+
+func TestReplayBudgetConcurrentSoloUpgradersNoDeadlock(t *testing.T) {
+	const (
+		limit = int64(4 << 20) // 4 MiB
+		n     = 16
+	)
+	b := NewReplayBudget(limit, 4<<20)
+
+	var (
+		soloActive    atomic.Int64
+		maxSoloActive atomic.Int64
+		wg            sync.WaitGroup
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			l, err := b.Acquire(ctx, 1<<20) // 4 concurrent holders fill 4 MiB
+			if err != nil {
+				t.Errorf("Acquire: %v", err)
+				return
+			}
+			defer l.Release()
+
+			// Every holder attempts to grow by another 4 MiB.
+			if !l.TryGrow(4 << 20) {
+				if err := l.AcquireSolo(ctx); err != nil {
+					t.Errorf("AcquireSolo: %v", err)
+					return
+				}
+				cur := soloActive.Add(1)
+				for {
+					prev := maxSoloActive.Load()
+					if cur <= prev || maxSoloActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				l.GrowSolo(4 << 20)
+				time.Sleep(2 * time.Millisecond)
+				soloActive.Add(-1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := maxSoloActive.Load(); got > 1 {
+		t.Fatalf("max concurrent solo upgraders = %d, want <= 1", got)
+	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetPanicSafeAndShrink(t *testing.T) {
+	b := NewReplayBudget(2<<20, 4<<20)
+	func() {
+		defer func() { _ = recover() }()
+		l, err := b.Acquire(context.Background(), 2<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Release()
+		if err := l.AcquireSolo(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		l.Shrink(512 << 10)
+		if got := l.Held(); got != (2<<20)-(512<<10) {
+			t.Fatalf("Held after Shrink = %d, want %d", got, (2<<20)-(512<<10))
+		}
+		l.Shrink(100 << 20) // clamping past held must not go negative
+		if got := l.Held(); got != 0 {
+			t.Fatalf("Held after over-Shrink = %d, want 0", got)
+		}
+		panic("simulated handler panic")
+	}()
+
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("InUseBytes after panic = %d, want 0", got)
+	}
+	// Solo token must also have been released on panic.
+	l2 := b.NewDeferredLease()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := l2.AcquireSolo(ctx); err != nil {
+		t.Fatalf("AcquireSolo after panic failed: %v", err)
+	}
+	l2.Release()
+	l2.Release() // idempotent double release
+}
+
+func TestReplayBudgetTryPromoteSolo(t *testing.T) {
+	b := NewReplayBudget(2<<20, 4<<20)
+	l1, err := b.Acquire(context.Background(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l1.Release()
+
+	// Sole active holder promotes non-blockingly.
+	if !l1.TryPromoteSolo() {
+		t.Fatal("TryPromoteSolo failed for sole active holder")
+	}
+	if !l1.SoloHeld() {
+		t.Fatal("SoloHeld = false after TryPromoteSolo")
+	}
+	l1.Release()
+
+	// When two holders are active concurrently, neither can promote via TryPromoteSolo.
+	a, err := b.Acquire(context.Background(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Release()
+	c, err := b.Acquire(context.Background(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Release()
+	if a.TryPromoteSolo() || c.TryPromoteSolo() {
+		t.Fatal("TryPromoteSolo must return false while another holder is active")
+	}
+}
+
+func TestReplayBudgetTryPromoteSoloRechecksUnderContention(t *testing.T) {
+	const limit = int64(4 << 20)
+	b := NewReplayBudget(limit, 4<<20)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 50; iter++ {
+				l, err := b.Acquire(context.Background(), 1<<20)
+				if err != nil {
+					t.Errorf("Acquire: %v", err)
+					return
+				}
+				if l.TryPromoteSolo() {
+					// Immediately after promotion, soloCh must be held by l.
+					if !l.SoloHeld() {
+						t.Errorf("TryPromoteSolo returned true but SoloHeld is false")
+					}
+					l.GrowSolo(1 << 20)
+				}
+				l.Release()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+	// Verify soloCh was never leaked by acquiring and releasing it cleanly.
+	probe := b.NewDeferredLease()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := probe.AcquireSolo(ctx); err != nil {
+		t.Fatalf("AcquireSolo after contention failed (soloCh leaked): %v", err)
+	}
+	probe.Release()
+}
+
+func TestReplayBudgetFiftyConcurrentWaitersContentionAndCancellation(t *testing.T) {
+	const (
+		limit        = int64(4 << 20) // 4 MiB
+		totalWaiters = 50
+	)
+	b := NewReplayBudget(limit, 4<<20)
+
+	// Hold the full 4 MiB budget so all 50 waiters enqueue deterministically.
+	initial, err := b.Acquire(context.Background(), limit)
+	if err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+
+	// Spread 15 cancellable waiters across head, middle, and tail of the FIFO
+	// queue while 35 waiters run to completion with varied weights including
+	// oversized (> limit) solo payloads.
+	cancelIndices := map[int]bool{
+		0: true, 1: true, 2: true, 7: true, 12: true,
+		18: true, 23: true, 25: true, 29: true, 34: true,
+		38: true, 42: true, 45: true, 48: true, 49: true,
+	}
+	cancels := make([]context.CancelFunc, 0, len(cancelIndices))
+
+	var (
+		activeHolders atomic.Int64
+		peakInUse     atomic.Int64
+		succeeded     atomic.Int64
+		canceled      atomic.Int64
+		wg            sync.WaitGroup
+	)
+
+	// Spawn all 50 waiters concurrently while initial holds the full 4 MiB
+	// budget, then wait until all 50 are queued before cancelling or releasing.
+	for i := 0; i < totalWaiters; i++ {
+		wCtx := context.Background()
+		if cancelIndices[i] {
+			var c context.CancelFunc
+			wCtx, c = context.WithCancel(context.Background())
+			cancels = append(cancels, c)
+		}
+
+		var want int64
+		switch {
+		case i == 10 || i == 30:
+			want = 6 << 20 // oversized > 4 MiB: must run strictly solo
+		case i%3 == 0:
+			want = 2 << 20
+		default:
+			want = 1 << 20
+		}
+
+		wg.Add(1)
+		go func(idx int, ctx context.Context, bytes int64, expectCancel bool) {
+			defer wg.Done()
+			l, aErr := b.Acquire(ctx, bytes)
+			if aErr != nil {
+				if expectCancel && errors.Is(aErr, context.Canceled) {
+					canceled.Add(1)
+					return
+				}
+				t.Errorf("waiter %d (want=%d, expectCancel=%v): unexpected Acquire err=%v", idx, bytes, expectCancel, aErr)
+				return
+			}
+			defer l.Release()
+
+			curHolders := activeHolders.Add(1)
+			inUse := b.InUseBytes()
+			for {
+				prev := peakInUse.Load()
+				if inUse <= prev || peakInUse.CompareAndSwap(prev, inUse) {
+					break
+				}
+			}
+			if bytes > limit {
+				if curHolders != 1 {
+					t.Errorf("oversized waiter %d ran concurrently with %d holders, want 1", idx, curHolders)
+				}
+				if l.Held() != limit {
+					t.Errorf("oversized waiter %d Held=%d, want %d", idx, l.Held(), limit)
+				}
+			}
+			time.Sleep(time.Millisecond)
+			activeHolders.Add(-1)
+			succeeded.Add(1)
+		}(i, wCtx, want, cancelIndices[i])
+	}
+
+	// Wait until all 50 waiters are queued.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b.mu.Lock()
+		queued := len(b.waiters)
+		b.mu.Unlock()
+		if queued == totalWaiters {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d queued waiters, got %d", totalWaiters, queued)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Cancel all 15 chosen waiters while initial still holds the full 4 MiB
+	// budget and wait for them to leave b.waiters before releasing initial, so
+	// every cancelled waiter deterministically returns context.Canceled and all
+	// 35 remaining waiters deterministically succeed.
+	for _, fn := range cancels {
+		fn()
+	}
+	wantRemaining := totalWaiters - len(cancelIndices)
+	cancelDeadline := time.Now().Add(5 * time.Second)
+	for {
+		b.mu.Lock()
+		queued := len(b.waiters)
+		b.mu.Unlock()
+		if queued == wantRemaining {
+			break
+		}
+		if time.Now().After(cancelDeadline) {
+			t.Fatalf("timed out waiting for cancelled waiters to dequeue: got %d queued, want %d", queued, wantRemaining)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	initial.Release()
+
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("50-waiter concurrency test deadlocked or timed out")
+	}
+
+	if got := canceled.Load(); got != int64(len(cancelIndices)) {
+		t.Fatalf("canceled waiters = %d, want %d", got, len(cancelIndices))
+	}
+	wantOK := int64(totalWaiters - len(cancelIndices))
+	if got := succeeded.Load(); got != wantOK {
+		t.Fatalf("succeeded waiters = %d, want %d", got, wantOK)
+	}
+	if got := peakInUse.Load(); got > limit {
+		t.Fatalf("peak InUseBytes = %d, want <= %d", got, limit)
+	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0 (leaked bytes)", got)
+	}
+	b.mu.Lock()
+	remainingWaiters := len(b.waiters)
+	b.mu.Unlock()
+	if remainingWaiters != 0 {
+		t.Fatalf("remaining queued waiters = %d, want 0 (leaked waiters)", remainingWaiters)
+	}
+
+	// Clean post-contention acquire/release proves the semaphore is completely healthy.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	fresh, err := b.Acquire(ctx, limit)
+	if err != nil {
+		t.Fatalf("post-contention Acquire(limit) failed: %v", err)
+	}
+	fresh.Release()
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("InUseBytes after fresh Release = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetContextHelpers(t *testing.T) {
+	if ReplayBudgetFrom(context.Background()) != nil {
+		t.Fatal("ReplayBudgetFrom(Background) != nil")
+	}
+	if ActiveReplayLeaseFrom(context.Background()) != nil {
+		t.Fatal("ActiveReplayLeaseFrom(Background) != nil")
+	}
+	b := NewReplayBudget(8<<20, 4<<20)
+	ctx := WithReplayBudget(context.Background(), b)
+	if ReplayBudgetFrom(ctx) != b {
+		t.Fatal("ReplayBudgetFrom did not round-trip budget")
+	}
+	l := b.NewDeferredLease()
+	ctx = WithActiveReplayLease(ctx, l)
+	if ActiveReplayLeaseFrom(ctx) != l {
+		t.Fatal("ActiveReplayLeaseFrom did not round-trip lease")
+	}
+}

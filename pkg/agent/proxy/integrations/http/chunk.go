@@ -9,6 +9,7 @@ import (
 	"net"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
@@ -66,6 +67,10 @@ func (h *HTTP) readRequestHead(ctx context.Context, finalReq *[]byte, clientConn
 }
 
 func (h *HTTP) HandleChunkedRequests(ctx context.Context, finalReq *[]byte, clientConn, destConn net.Conn) error {
+	return h.handleChunkedRequestsWithLease(ctx, finalReq, clientConn, destConn, nil)
+}
+
+func (h *HTTP) handleChunkedRequestsWithLease(ctx context.Context, finalReq *[]byte, clientConn, destConn net.Conn, lease *integrations.ReplayBudgetLease) error {
 	head, bodyStart, err := h.readRequestHead(ctx, finalReq, clientConn, destConn)
 	if err != nil {
 		return err
@@ -90,7 +95,7 @@ func (h *HTTP) HandleChunkedRequests(ctx context.Context, finalReq *[]byte, clie
 			}
 		}
 	} else if chunked {
-		if err := h.chunkedRequest(ctx, finalReq, clientConn, destConn); err != nil {
+		if err := h.chunkedRequestWithLease(ctx, finalReq, clientConn, destConn, bodyStart, lease); err != nil {
 			return err
 		}
 	}
@@ -193,10 +198,76 @@ func (h *HTTP) contentLengthRequest(ctx context.Context, finalReq *[]byte, clien
 // reads, which is how Java's HttpURLConnection sends a chunked-streaming
 // upload, and left replay waiting for bytes the app would never send.
 func (h *HTTP) chunkedRequest(ctx context.Context, finalReq *[]byte, clientConn, destConn net.Conn) error {
+	return h.chunkedRequestWithLease(ctx, finalReq, clientConn, destConn, 0, nil)
+}
+
+func (h *HTTP) chunkedRequestWithLease(ctx context.Context, finalReq *[]byte, clientConn, destConn net.Conn, bodyStart int, lease *integrations.ReplayBudgetLease) error {
 	var body chunkedBody
 	// The read deadline below bounds each read so a cancelled ctx is noticed;
 	// the connection outlives this request, so leave none behind.
 	defer func() { _ = clientConn.SetReadDeadline(time.Time{}) }()
+	const chunkedGrowStep int64 = 1 << 20
+	chargeReplayBody := func(done bool) error {
+		if destConn != nil || lease == nil || lease.Budget() == nil {
+			return nil
+		}
+		b := lease.Budget()
+		bodyBytes := int64(len(*finalReq) - bodyStart)
+		if bodyBytes <= b.SmallBypassBytes() {
+			return nil
+		}
+		minRemaining := int64(1)
+		if done {
+			minRemaining = 0
+		}
+		held := lease.Held()
+		if held == 0 {
+			initWant := bodyBytes
+			if !done {
+				if slab := b.ChunkedInitReserveBytes(); slab > initWant {
+					initWant = slab
+				}
+			}
+			waitCtx, stopWatch := watchClientForBudget(ctx, clientConn, minRemaining)
+			err := lease.AcquireInitial(waitCtx, initWant)
+			stopWatch()
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return io.EOF
+			}
+			return nil
+		}
+		if bodyBytes <= held {
+			if done && held > bodyBytes {
+				lease.Shrink(held - bodyBytes)
+			}
+			return nil
+		}
+		delta := bodyBytes - held
+		if !done && delta < chunkedGrowStep {
+			delta = chunkedGrowStep
+		}
+		if lease.SoloHeld() {
+			lease.GrowSolo(delta)
+			return nil
+		}
+		if lease.TryGrow(delta) {
+			return nil
+		}
+		waitCtx, stopWatch := watchClientForBudget(ctx, clientConn, minRemaining)
+		err := lease.AcquireSolo(waitCtx)
+		stopWatch()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return io.EOF
+		}
+		lease.GrowSolo(delta)
+		return nil
+	}
 	complete := func() (bool, error) {
 		if destConn == nil {
 			// Replay: nothing is relayed, and a body that cannot be framed
@@ -216,6 +287,9 @@ func (h *HTTP) chunkedRequest(ctx context.Context, finalReq *[]byte, clientConn,
 		done, err := complete()
 		if err != nil {
 			utils.LogError(h.Logger, err, "failed to frame the chunked request body")
+			return err
+		}
+		if err := chargeReplayBody(done); err != nil {
 			return err
 		}
 		if done {
@@ -251,6 +325,9 @@ func (h *HTTP) chunkedRequest(ctx context.Context, finalReq *[]byte, clientConn,
 				continue
 			}
 			if done, ferr := complete(); ferr == nil && done {
+				if cerr := chargeReplayBody(true); cerr != nil {
+					return cerr
+				}
 				return nil // the last bytes arrived together with the client closing
 			}
 			if errors.Is(err, io.EOF) {

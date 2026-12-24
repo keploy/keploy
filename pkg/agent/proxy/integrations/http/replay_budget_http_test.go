@@ -1,0 +1,1015 @@
+package http
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
+	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+func TestAdmitRespectsReplayBudgetWithoutReentrantDeadlock(t *testing.T) {
+	b := integrations.NewReplayBudget(2<<20, 4<<20)
+
+	// Fill the entire 2 MiB budget.
+	holder, err := b.Acquire(context.Background(), 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+
+	// Without an active request lease in ctx, admit() for > heavyCallBytes must
+	// wait on ReplayBudget and time out cleanly on ctx deadline.
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 80*time.Millisecond)
+	defer cancel()
+	if _, _, err := admit(ctx, nil, heavyCallBytes+1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("admit without active lease: err=%v, want context.DeadlineExceeded", err)
+	}
+
+	// With an active non-zero request lease already held (as decodeHTTP sets
+	// after pre-buffer admission), admit() MUST NOT re-acquire ReplayBudget
+	// (no nested AB-BA deadlock).
+	ctxWithLease := integrations.WithActiveReplayLease(integrations.WithReplayBudget(context.Background(), b), holder)
+	_, end, err := admit(ctxWithLease, nil, heavyCallBytes+1)
+	if err != nil {
+		t.Fatalf("admit with active lease failed unexpectedly: %v", err)
+	}
+	end()
+}
+
+func TestDecodeHTTPWaitsForBudgetBeforeSending100Continue(t *testing.T) {
+	const (
+		bodyBytes   = 256 << 10
+		budgetBytes = 256 << 10
+	)
+	b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+	holder, err := b.Acquire(context.Background(), budgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := `{"msg":"` + strings.Repeat("x", bodyBytes-10) + `"}`
+	rec := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "continue-mock",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": models.HTTPClient},
+			HTTPReq: &models.HTTPReq{
+				Method:     models.Method("POST"),
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				URL:        "http://upstream/upload",
+				Header: map[string]string{
+					"Host":           "upstream",
+					"Content-Type":   "application/json",
+					"Content-Length": fmt.Sprintf("%d", len(body)),
+				},
+				Body: body,
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"Content-Length": "2"},
+				Body:       "ok",
+			},
+		},
+	}
+	db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}}
+
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+	}()
+
+	// Send ONLY the headers with Expect: 100-continue while the budget is full.
+	hdr := fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n", len(body))
+	if _, err := client.Write([]byte(hdr)); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+
+	// While budget is held, 100 Continue MUST NOT be sent.
+	readCh := make(chan string, 1)
+	go func() {
+		br := bufio.NewReader(client)
+		line, rerr := br.ReadString('\n')
+		if rerr != nil {
+			readCh <- "ERR:" + rerr.Error()
+			return
+		}
+		// Consume blank line after 100 Continue status line.
+		_, _ = br.ReadString('\n')
+		readCh <- line
+	}()
+
+	select {
+	case got := <-readCh:
+		t.Fatalf("received %q before replay byte budget was released", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Release budget: 100 Continue must arrive immediately, then body is accepted.
+	holder.Release()
+	select {
+	case got := <-readCh:
+		if !strings.Contains(got, "100 Continue") {
+			t.Fatalf("expected 100 Continue, got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not receive 100 Continue after budget release")
+	}
+
+	if _, err := client.Write([]byte(body)); err != nil {
+		t.Fatalf("write body: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatalf("read final response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	_ = client.Close()
+	<-done
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestDecodeHTTPClientDisconnectWhileWaitingForBudget(t *testing.T) {
+	const budgetBytes = 256 << 10
+	b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+	holder, err := b.Acquire(context.Background(), budgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+
+	// Use real loopback TCP sockets so PeerGone detects FIN cleanly.
+	client, server := tcpPair(t)
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "upstream:80"}, &mockMemDb{}, models.OutgoingOptions{})
+	}()
+
+	// Send headers declaring a 256 KiB body, then close client before sending body.
+	hdr := fmt.Sprintf("POST /drop HTTP/1.1\r\nHost: upstream\r\nContent-Length: %d\r\n\r\n", budgetBytes)
+	if _, err := client.Write([]byte(hdr)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	_ = client.Close()
+
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("expected nil/EOF on client disconnect while waiting for budget, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("decodeHTTP did not unblock when client disconnected while waiting for budget")
+	}
+	if got := b.InUseBytes(); got != budgetBytes {
+		t.Fatalf("InUseBytes = %d, want %d (only holder)", got, budgetBytes)
+	}
+}
+
+func TestDecompressLiveRequestBodyCorruptAndOversizedReleaseBudget(t *testing.T) {
+	b := integrations.NewReplayBudget(512<<10, 4<<20)
+	h := &HTTP{Logger: zap.NewNop()}
+
+	t.Run("corrupt gzip returns decode error and leaks zero budget", func(t *testing.T) {
+		var lease *integrations.ReplayBudgetLease
+		_, err := h.decompressLiveRequestBody(context.Background(), nil, b, &lease, "gzip", []byte("not-a-gzip-stream"))
+		if err == nil || errors.Is(err, pkg.ErrDecompressedTooLarge) || errors.Is(err, pkg.ErrDecodeRefused) {
+			t.Fatalf("corrupt gzip err = %v, want standard decode error", err)
+		}
+		lease.Release()
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("InUseBytes after corrupt gzip = %d, want 0", got)
+		}
+	})
+
+	t.Run("valid gzip round-trips via reserving path and releases budget", func(t *testing.T) {
+		plain := bytes.Repeat([]byte("keploy-replay-"), 40000) // ~560 KiB (> 512 KiB budget)
+		var gz bytes.Buffer
+		gw := gzip.NewWriter(&gz)
+		if _, err := gw.Write(plain); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var lease *integrations.ReplayBudgetLease
+		out, err := h.decompressLiveRequestBody(context.Background(), nil, b, &lease, "gzip", gz.Bytes())
+		if err != nil {
+			t.Fatalf("valid gzip > budget failed: %v", err)
+		}
+		if !bytes.Equal(out, plain) {
+			t.Fatalf("decoded bytes mismatch: got %d, want %d", len(out), len(plain))
+		}
+		if lease.Held() == 0 {
+			t.Fatal("expected non-zero lease held before Release")
+		}
+		lease.Release()
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("InUseBytes after Release = %d, want 0", got)
+		}
+	})
+
+	t.Run("medium-entropy wire above smallBypass still honors DeclaredDecompressedSize", func(t *testing.T) {
+		// Build ~512 KiB of medium-entropy JSON so the gzip wire body exceeds
+		// DefaultReplaySmallBypassBytes (64 KiB) while inflating > budget.
+		var rawJSON bytes.Buffer
+		rawJSON.WriteString(`{"items":[`)
+		var x uint64 = 0x123456789abcdef1
+		for i := 0; rawJSON.Len() < 512<<10; i++ {
+			if i > 0 {
+				rawJSON.WriteByte(',')
+			}
+			x ^= x << 13
+			x ^= x >> 7
+			x ^= x << 17
+			fmt.Fprintf(&rawJSON, `{"i":%d,"k":"%016x"}`, i, x)
+		}
+		rawJSON.WriteString(`]}`)
+		plain := rawJSON.Bytes()
+
+		var gz bytes.Buffer
+		gw, err := gzip.NewWriterLevel(&gz, gzip.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gw.Write(plain); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wire := gz.Bytes()
+		if int64(len(wire)) <= integrations.DefaultReplaySmallBypassBytes {
+			t.Fatalf("test fixture wire size = %d, want > %d", len(wire), integrations.DefaultReplaySmallBypassBytes)
+		}
+
+		// Simulate decodeHTTP having already acquired wire bytes (l.Held() > 0).
+		lease, err := b.Acquire(context.Background(), int64(len(wire)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lease.Held() != int64(len(wire)) {
+			t.Fatalf("wire Held = %d, want %d", lease.Held(), len(wire))
+		}
+
+		out, err := h.decompressLiveRequestBody(context.Background(), nil, b, &lease, "gzip", wire)
+		if err != nil {
+			t.Fatalf("decompressLiveRequestBody with wire > smallBypass failed: %v", err)
+		}
+		if !bytes.Equal(out, plain) {
+			t.Fatalf("decoded mismatch: got %d, want %d", len(out), len(plain))
+		}
+		// Lease must hold wire bytes plus the decoded buffer capacity (decoder state shrunk back).
+		wantHeld := int64(len(wire)) + int64(cap(out))
+		if got := lease.Held(); got != wantHeld {
+			t.Fatalf("Held after decode = %d, want %d (wire + cap(out))", got, wantHeld)
+		}
+		lease.Release()
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("InUseBytes after Release = %d, want 0", got)
+		}
+	})
+}
+
+type memAnswerSpill struct {
+	buf bytes.Buffer
+}
+
+func (s *memAnswerSpill) Write(p []byte) (int, error) { return s.buf.Write(p) }
+func (s *memAnswerSpill) ReadAt(p []byte, off int64) (int, error) {
+	b := s.buf.Bytes()
+	if off >= int64(len(b)) {
+		return 0, io.EOF
+	}
+	n := copy(p, b[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+func (s *memAnswerSpill) Size() int64  { return int64(s.buf.Len()) }
+func (s *memAnswerSpill) Close() error { return nil }
+
+func TestAnswerBytesRespectsReplayBudgetSpillThreshold(t *testing.T) {
+	body := strings.Repeat(`{"field":"value","n":123456},`, 4000) // ~116 KiB
+	stub := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "spill-threshold-mock",
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{
+				Method:     models.Method("GET"),
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				URL:        "http://upstream/large",
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Header: map[string]string{
+					"Content-Type":     "application/json",
+					"Content-Encoding": "gzip",
+				},
+				Body: body,
+			},
+		},
+	}
+
+	h := &HTTP{Logger: zap.NewNop()}
+
+	run := func(spillThreshold int64) (opened int64, wire []byte) {
+		var opens atomic.Int64
+		ctx := supervisor.WithBodySpillOpener(context.Background(), func() (supervisor.BodySpill, error) {
+			opens.Add(1)
+			return &memAnswerSpill{}, nil
+		})
+		ctx = integrations.WithReplayBudget(ctx, integrations.NewReplayBudget(8<<20, spillThreshold))
+		var out bytes.Buffer
+		if _, err := h.writeMockResponse(ctx, &out, stub); err != nil {
+			t.Fatalf("writeMockResponse(spill=%d): %v", spillThreshold, err)
+		}
+		return opens.Load(), out.Bytes()
+	}
+
+	opensLow, wireLow := run(64 << 10)
+	if opensLow != 1 {
+		t.Fatalf("with SpillThresholdBytes=64KiB on %d-byte body: spill opens=%d, want 1", len(body), opensLow)
+	}
+	opensHigh, wireHigh := run(256 << 10)
+	if opensHigh != 0 {
+		t.Fatalf("with SpillThresholdBytes=256KiB on %d-byte body: spill opens=%d, want 0", len(body), opensHigh)
+	}
+	if !bytes.Equal(wireLow, wireHigh) {
+		t.Fatalf("spilled wire bytes (%d) differ from in-memory wire bytes (%d)", len(wireLow), len(wireHigh))
+	}
+}
+
+func TestChunkedSingleReadBodyChargesReplayBudget(t *testing.T) {
+	const (
+		bodyBytes   = 128 << 10
+		budgetBytes = 256 << 10
+	)
+	b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+	holder, err := b.Acquire(context.Background(), budgetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := strings.Repeat("c", bodyBytes)
+	fullChunked := fmt.Sprintf("POST /chunked HTTP/1.1\r\nHost: upstream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(payload), payload)
+	reqBuf := []byte(fullChunked)
+
+	// Pass the already-complete chunked request so complete() returns done==true
+	// on the very first iteration; it must still wait on and charge the budget.
+	lease := b.NewDeferredLease()
+	defer lease.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = server.Close() }()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- newHTTP().handleChunkedRequestsWithLease(ctx, &reqBuf, server, nil, lease)
+	}()
+
+	select {
+	case err := <-doneCh:
+		t.Fatalf("completed chunked request bypassed full budget (err=%v)", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	holder.Release()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("handleChunkedRequestsWithLease failed after release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleChunkedRequestsWithLease did not complete after holder release")
+	}
+	if lease.Held() == 0 {
+		t.Fatal("completed chunked request left lease.Held() == 0")
+	}
+	lease.Release()
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("InUseBytes after release = %d, want 0", got)
+	}
+}
+
+func TestDecodeHTTPCloseWriteHalfCloseUnderBudgetContention(t *testing.T) {
+	// Speed up peer polling so CloseWrite tests exercise multiple poll ticks
+	// deterministically without slowing down the suite.
+	origPoll := clientPollEvery
+	clientPollEvery = 15 * time.Millisecond
+	t.Cleanup(func() { clientPollEvery = origPoll })
+
+	const (
+		bodyBytes   = 128 << 10
+		budgetBytes = 128 << 10
+	)
+
+	makeRec := func(path, body, enc string, chunked bool) *models.Mock {
+		hdr := map[string]string{
+			"Host":         "upstream",
+			"Content-Type": "application/json",
+		}
+		if enc != "" {
+			hdr["Content-Encoding"] = enc
+		}
+		if !chunked {
+			hdr["Content-Length"] = fmt.Sprintf("%d", len(body))
+		}
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    "halfclose-" + path,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": models.HTTPClient},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("POST"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://upstream" + path,
+					Header:     hdr,
+					Body:       body,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Length": "11"},
+					Body:       `{"ok":true}`,
+				},
+			},
+		}
+	}
+
+	t.Run("content_length_half_close_succeeds", func(t *testing.T) {
+		b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+		holder, err := b.Acquire(context.Background(), budgetBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body := `{"msg":"` + strings.Repeat("h", bodyBytes-10) + `"}`
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{makeRec("/half-cl", body, "", false)}}
+
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+		}()
+
+		raw := fmt.Sprintf("POST /half-cl HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		if _, err := client.Write([]byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold the budget across several clientPollEvery ticks while the
+		// server socket is in CLOSE_WAIT.
+		time.Sleep(100 * time.Millisecond)
+		holder.Release()
+
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatalf("half-closed Content-Length client failed to read response: %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || string(respBody) != `{"ok":true}` {
+			t.Fatalf("got status=%d body=%q, want 200 {\"ok\":true}", resp.StatusCode, string(respBody))
+		}
+		_ = client.Close()
+		<-done
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+
+	t.Run("chunked_half_close_succeeds", func(t *testing.T) {
+		b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+		holder, err := b.Acquire(context.Background(), budgetBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body := `{"msg":"` + strings.Repeat("k", bodyBytes-10) + `"}`
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{makeRec("/half-ch", body, "", true)}}
+
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+		}()
+
+		var raw bytes.Buffer
+		raw.WriteString("POST /half-ch HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+		for off := 0; off < len(body); off += 32 << 10 {
+			end := off + (32 << 10)
+			if end > len(body) {
+				end = len(body)
+			}
+			fmt.Fprintf(&raw, "%x\r\n%s\r\n", end-off, body[off:end])
+		}
+		raw.WriteString("0\r\n\r\n")
+		if _, err := client.Write(raw.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		holder.Release()
+
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatalf("half-closed chunked client failed to read response: %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || string(respBody) != `{"ok":true}` {
+			t.Fatalf("got status=%d body=%q, want 200 {\"ok\":true}", resp.StatusCode, string(respBody))
+		}
+		_ = client.Close()
+		<-done
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+
+	t.Run("gzip_half_close_succeeds", func(t *testing.T) {
+		b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+		holder, err := b.Acquire(context.Background(), budgetBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body := `{"msg":"` + strings.Repeat("z", bodyBytes-10) + `"}`
+		var gz bytes.Buffer
+		gw := gzip.NewWriter(&gz)
+		if _, err := gw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rec := makeRec("/half-gz", body, "gzip", false)
+		rec.Spec.HTTPReq.Header["Content-Length"] = fmt.Sprintf("%d", gz.Len())
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}}
+
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+		}()
+
+		var raw bytes.Buffer
+		fmt.Fprintf(&raw, "POST /half-gz HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", gz.Len())
+		raw.Write(gz.Bytes())
+		if _, err := client.Write(raw.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		holder.Release()
+
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatalf("half-closed gzip client failed to read response: %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || string(respBody) != `{"ok":true}` {
+			t.Fatalf("got status=%d body=%q, want 200 {\"ok\":true}", resp.StatusCode, string(respBody))
+		}
+		_ = client.Close()
+		<-done
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+
+	t.Run("peer_reset_after_full_body_unblocks_waiter", func(t *testing.T) {
+		b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+		holder, err := b.Acquire(context.Background(), budgetBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Release()
+
+		body := `{"msg":"` + strings.Repeat("r", bodyBytes-10) + `"}`
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: "upstream:80"}, &mockMemDb{}, models.OutgoingOptions{})
+		}()
+
+		raw := fmt.Sprintf("POST /rst HTTP/1.1\r\nHost: upstream\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		if _, err := client.Write([]byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Millisecond)
+		// Send TCP RST (SO_LINGER=0 + Close): waiter must abort immediately.
+		_ = client.(*net.TCPConn).SetLinger(0)
+		_ = client.Close()
+
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, io.EOF) {
+				t.Fatalf("expected nil/EOF on peer reset, got %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("decodeHTTP did not unblock on peer reset while waiting for budget")
+		}
+		if got := b.InUseBytes(); got != budgetBytes {
+			t.Fatalf("InUseBytes = %d, want %d", got, budgetBytes)
+		}
+	})
+}
+
+func TestDecodeHTTPCloseWritePrefixReaderLargeHeadersUnderBudgetContention(t *testing.T) {
+	origPoll := clientPollEvery
+	clientPollEvery = 10 * time.Millisecond
+	t.Cleanup(func() { clientPollEvery = origPoll })
+
+	const (
+		budgetBytes = int64(2 << 20)
+		bodyBytes   = 96 << 10 // > 64 KiB small bypass
+	)
+
+	largeHeaderVal := strings.Repeat("x", 5<<10) // > 4 KiB bufio peek buffer
+
+	makeRec := func(path, body string, chunked bool) *models.Mock {
+		hdr := map[string]string{
+			"Host":           "upstream",
+			"Content-Type":   "application/json",
+			"X-Large-Header": largeHeaderVal,
+		}
+		if !chunked {
+			hdr["Content-Length"] = fmt.Sprintf("%d", len(body))
+		}
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    "prefix-halfclose-" + path,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": models.HTTPClient},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method("POST"),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://upstream" + path,
+					Header:     hdr,
+					Body:       body,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Length": "11"},
+					Body:       `{"ok":true}`,
+				},
+			},
+		}
+	}
+
+	t.Run("large_headers_prefix_reader_half_close_succeeds", func(t *testing.T) {
+		b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+		holder, err := b.Acquire(context.Background(), budgetBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body := `{"msg":"` + strings.Repeat("p", bodyBytes-10) + `"}`
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{makeRec("/prefix-cl", body, false)}}
+
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+		defer cancel()
+
+		raw := fmt.Sprintf("POST /prefix-cl HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nX-Large-Header: %s\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", largeHeaderVal, len(body), body)
+		writeDone := make(chan error, 1)
+		go func() {
+			if _, wErr := client.Write([]byte(raw)); wErr != nil {
+				writeDone <- wErr
+				return
+			}
+			writeDone <- client.(*net.TCPConn).CloseWrite()
+		}()
+
+		// Replicate Proxy.serveConnection's header-read path for > 4 KiB headers:
+		// bufio.Reader.Peek(5) -> ReadInitialBuf -> ReadHTTPHeadersUntilEndWithPrefix
+		// -> PrefixReader holding > ReadChunkSize (32 KiB) so MockOutgoing's
+		// ReadInitialBuf leaves trailing body bytes buffered in userspace.
+		br := bufio.NewReader(server)
+		if _, err := br.Peek(5); err != nil {
+			t.Fatalf("Peek(5): %v", err)
+		}
+		inner := &pUtil.Conn{Conn: server, Reader: br, Logger: zap.NewNop()}
+		initBuf, err := pUtil.ReadInitialBuf(ctx, zap.NewNop(), inner)
+		if err != nil {
+			t.Fatalf("ReadInitialBuf: %v", err)
+		}
+		if !pUtil.HasCompleteHTTPHeaders(initBuf) {
+			initBuf, err = pUtil.ReadHTTPHeadersUntilEndWithPrefix(ctx, zap.NewNop(), inner, initBuf)
+			if err != nil {
+				t.Fatalf("ReadHTTPHeadersUntilEndWithPrefix: %v", err)
+			}
+		}
+		// Ensure initBuf exceeds ReadChunkSize (32 KiB) so trailing body bytes
+		// deterministically remain in PrefixReader when watchClientForBudget runs.
+		const wantPrefixMin = pUtil.ReadChunkSize + (4 << 10)
+		for len(initBuf) < wantPrefixMin {
+			more := make([]byte, wantPrefixMin-len(initBuf))
+			n, rErr := inner.Read(more)
+			if n > 0 {
+				initBuf = append(initBuf, more[:n]...)
+			}
+			if rErr != nil {
+				t.Fatalf("reading prefix fill: %v", rErr)
+			}
+		}
+		pr := pUtil.NewPrefixReader(initBuf, inner)
+		wrapped := &pUtil.Conn{Conn: inner, Reader: pr, Logger: zap.NewNop()}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, wrapped, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+		}()
+
+		if err := <-writeDone; err != nil {
+			t.Fatalf("client write/CloseWrite: %v", err)
+		}
+
+		// Hold the budget across several clientPollEvery ticks while the socket
+		// is in CLOSE_WAIT and trailing body bytes sit in PrefixReader.
+		time.Sleep(100 * time.Millisecond)
+		holder.Release()
+
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatalf("half-closed PrefixReader client failed to read response: %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || string(respBody) != `{"ok":true}` {
+			t.Fatalf("got status=%d body=%q, want 200 {\"ok\":true}", resp.StatusCode, string(respBody))
+		}
+		_ = client.Close()
+		<-done
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+
+	t.Run("large_headers_prefix_reader_truncated_half_close_cancels", func(t *testing.T) {
+		b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+		holder, err := b.Acquire(context.Background(), budgetBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Release()
+
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+		defer cancel()
+
+		// Declare 96 KiB body, write only 50 KiB, then CloseWrite().
+		truncBody := strings.Repeat("t", 50<<10)
+		raw := fmt.Sprintf("POST /prefix-trunc HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nX-Large-Header: %s\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", largeHeaderVal, bodyBytes, truncBody)
+		writeDone := make(chan error, 1)
+		go func() {
+			if _, wErr := client.Write([]byte(raw)); wErr != nil {
+				writeDone <- wErr
+				return
+			}
+			writeDone <- client.(*net.TCPConn).CloseWrite()
+		}()
+
+		br := bufio.NewReader(server)
+		if _, err := br.Peek(5); err != nil {
+			t.Fatalf("Peek(5): %v", err)
+		}
+		inner := &pUtil.Conn{Conn: server, Reader: br, Logger: zap.NewNop()}
+		initBuf, err := pUtil.ReadInitialBuf(ctx, zap.NewNop(), inner)
+		if err != nil {
+			t.Fatalf("ReadInitialBuf: %v", err)
+		}
+		if !pUtil.HasCompleteHTTPHeaders(initBuf) {
+			initBuf, err = pUtil.ReadHTTPHeadersUntilEndWithPrefix(ctx, zap.NewNop(), inner, initBuf)
+			if err != nil {
+				t.Fatalf("ReadHTTPHeadersUntilEndWithPrefix: %v", err)
+			}
+		}
+		const wantPrefixMin = pUtil.ReadChunkSize + (4 << 10)
+		for len(initBuf) < wantPrefixMin {
+			more := make([]byte, wantPrefixMin-len(initBuf))
+			n, rErr := inner.Read(more)
+			if n > 0 {
+				initBuf = append(initBuf, more[:n]...)
+			}
+			if rErr != nil {
+				t.Fatalf("reading prefix fill: %v", rErr)
+			}
+		}
+		wrapped := &pUtil.Conn{Conn: inner, Reader: pUtil.NewPrefixReader(initBuf, inner), Logger: zap.NewNop()}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, wrapped, &models.ConditionalDstCfg{Addr: "upstream:80"}, &mockMemDb{}, models.OutgoingOptions{})
+		}()
+
+		if err := <-writeDone; err != nil {
+			t.Fatalf("client write/CloseWrite: %v", err)
+		}
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, io.EOF) {
+				t.Fatalf("expected nil/EOF on truncated CloseWrite, got %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("decodeHTTP did not unblock on truncated CloseWrite through PrefixReader")
+		}
+		_ = client.Close()
+		if got := b.InUseBytes(); got != budgetBytes {
+			t.Fatalf("InUseBytes = %d, want %d", got, budgetBytes)
+		}
+	})
+
+	t.Run("chunked_prefix_reader_buffered_terminator_half_close_succeeds", func(t *testing.T) {
+		b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+		holder, err := b.Acquire(context.Background(), budgetBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body := `{"msg":"` + strings.Repeat("c", bodyBytes-10) + `"}`
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{makeRec("/prefix-ch", body, true)}}
+
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+		defer cancel()
+
+		var raw bytes.Buffer
+		fmt.Fprintf(&raw, "POST /prefix-ch HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nX-Large-Header: %s\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", largeHeaderVal)
+		for off := 0; off < len(body); off += 24 << 10 {
+			end := off + (24 << 10)
+			if end > len(body) {
+				end = len(body)
+			}
+			fmt.Fprintf(&raw, "%x\r\n%s\r\n", end-off, body[off:end])
+		}
+		raw.WriteString("0\r\n\r\n")
+		wireBytes := raw.Bytes()
+
+		writeDone := make(chan error, 1)
+		go func() {
+			if _, wErr := client.Write(wireBytes); wErr != nil {
+				writeDone <- wErr
+				return
+			}
+			writeDone <- client.(*net.TCPConn).CloseWrite()
+		}()
+
+		// Drain the entire chunked request from the kernel into PrefixReader so
+		// SIOCINQ == 0 while the remaining chunks + terminator sit in userspace.
+		fullPrefix, err := io.ReadAll(server)
+		if err != nil {
+			t.Fatalf("draining server into PrefixReader: %v", err)
+		}
+		if err := <-writeDone; err != nil {
+			t.Fatalf("client write/CloseWrite: %v", err)
+		}
+		wrapped := &pUtil.Conn{Conn: server, Reader: pUtil.NewPrefixReader(fullPrefix, server), Logger: zap.NewNop()}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, wrapped, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+		}()
+
+		time.Sleep(100 * time.Millisecond)
+		holder.Release()
+
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatalf("half-closed chunked PrefixReader client failed to read response: %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || string(respBody) != `{"ok":true}` {
+			t.Fatalf("got status=%d body=%q, want 200 {\"ok\":true}", resp.StatusCode, string(respBody))
+		}
+		_ = client.Close()
+		<-done
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+
+	t.Run("opaque_reader_half_close_succeeds", func(t *testing.T) {
+		b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+		holder, err := b.Acquire(context.Background(), budgetBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body := `{"msg":"` + strings.Repeat("o", bodyBytes-10) + `"}`
+		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{makeRec("/opaque-cl", body, false)}}
+
+		client, server := tcpPair(t)
+		ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+		defer cancel()
+
+		raw := fmt.Sprintf("POST /opaque-cl HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nX-Large-Header: %s\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", largeHeaderVal, len(body), body)
+		writeDone := make(chan error, 1)
+		go func() {
+			if _, wErr := client.Write([]byte(raw)); wErr != nil {
+				writeDone <- wErr
+				return
+			}
+			writeDone <- client.(*net.TCPConn).CloseWrite()
+		}()
+
+		// Drain everything into an opaque io.MultiReader (does not implement
+		// Buffered() int) so SIOCINQ == 0; watchClientForBudget must treat it
+		// conservatively like TLS and not falsely abort.
+		allReq, err := io.ReadAll(server)
+		if err != nil {
+			t.Fatalf("draining server into MultiReader: %v", err)
+		}
+		if err := <-writeDone; err != nil {
+			t.Fatalf("client write/CloseWrite: %v", err)
+		}
+		wrapped := &pUtil.Conn{Conn: server, Reader: io.MultiReader(bytes.NewReader(allReq), server), Logger: zap.NewNop()}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- newHTTP().MockOutgoing(ctx, wrapped, &models.ConditionalDstCfg{Addr: "upstream:80"}, db, models.OutgoingOptions{})
+		}()
+
+		time.Sleep(100 * time.Millisecond)
+		holder.Release()
+
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatalf("half-closed opaque-reader client failed to read response: %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || string(respBody) != `{"ok":true}` {
+			t.Fatalf("got status=%d body=%q, want 200 {\"ok\":true}", resp.StatusCode, string(respBody))
+		}
+		_ = client.Close()
+		<-done
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+}

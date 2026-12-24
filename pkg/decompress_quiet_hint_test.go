@@ -1,0 +1,216 @@
+package pkg
+
+import (
+	"bytes"
+	"compress/gzip"
+	"fmt"
+	"sync/atomic"
+	"testing"
+
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
+	"go.uber.org/zap"
+)
+
+func makeMediumEntropyJSON(size int) []byte {
+	var buf bytes.Buffer
+	buf.Grow(size + 128)
+	buf.WriteString(`{"records":[`)
+	var x uint64 = 0x9e3779b97f4a7c15
+	for i := 0; buf.Len() < size-32; i++ {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		fmt.Fprintf(&buf, `{"id":%d,"tok":"%016x","val":"item-%d-%08x"}`, i, x, i, uint32(x))
+	}
+	buf.WriteString(`]}`)
+	return buf.Bytes()
+}
+
+func TestDecompressQuietReservingUsesDeclaredSizeHintWithoutDoubling(t *testing.T) {
+	plain := makeMediumEntropyJSON(1 << 20) // ~1 MiB medium-entropy JSON
+
+	var gzBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.Write(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gzWire := gzBuf.Bytes()
+
+	zw, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zsWire := zw.EncodeAll(plain, nil)
+	_ = zw.Close()
+
+	for _, tc := range []struct {
+		name string
+		enc  string
+		wire []byte
+	}{
+		{"gzip", "gzip", gzWire},
+		{"zstd_with_fcs", "zstd", zsWire},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hint := DeclaredDecompressedSize(tc.enc, tc.wire, MaxDecompressedSize)
+			if hint != int64(len(plain)) {
+				t.Fatalf("DeclaredDecompressedSize = %d, want %d", hint, len(plain))
+			}
+			est := EstimatedDecompressReserveBytes(tc.enc, tc.wire, MaxDecompressedSize)
+			if est <= hint {
+				t.Fatalf("EstimatedDecompressReserveBytes = %d, want > %d", est, hint)
+			}
+
+			var cur, peak, posCalls atomic.Int64
+			reserve := func(n int64) bool {
+				if n > 0 {
+					posCalls.Add(1)
+				}
+				v := cur.Add(n)
+				for {
+					p := peak.Load()
+					if v <= p || peak.CompareAndSwap(p, v) {
+						break
+					}
+				}
+				return v <= est
+			}
+
+			out, err := DecompressQuietReserving(zap.NewNop(), tc.enc, tc.wire, MaxDecompressedSize, reserve)
+			if err != nil {
+				t.Fatalf("DecompressQuietReserving failed under exact estimate %d: %v", est, err)
+			}
+			if !bytes.Equal(out, plain) {
+				t.Fatalf("decoded mismatch: len=%d want %d", len(out), len(plain))
+			}
+			if got := posCalls.Load(); got != 2 {
+				t.Fatalf("positive reserve calls = %d, want 2 (decoder state + single hinted buffer, no doubling)", got)
+			}
+			if got := peak.Load(); got != est {
+				t.Fatalf("peak reserved = %d, want exact estimate %d", got, est)
+			}
+			wantCap := wholePages(int64(len(plain)) + 1)
+			if int64(cap(out)) != wantCap {
+				t.Fatalf("output cap = %d, want %d (single allocation)", cap(out), wantCap)
+			}
+			if cur.Load() != int64(cap(out)) {
+				t.Fatalf("residual reserved = %d, want cap(out)=%d", cur.Load(), cap(out))
+			}
+		})
+	}
+
+	t.Run("streaming zstd without FCS and brotli report 0 hint and decode cleanly", func(t *testing.T) {
+		// Streaming zstd frame: flushing mid-stream omits FrameContentSize (HasFCS == false).
+		var streamZs bytes.Buffer
+		szw, err := zstd.NewWriter(&streamZs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		half := len(plain) / 2
+		if _, err := szw.Write(plain[:half]); err != nil {
+			t.Fatal(err)
+		}
+		if err := szw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := szw.Write(plain[half:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := szw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		streamWire := streamZs.Bytes()
+		if got := DeclaredDecompressedSize("zstd", streamWire, MaxDecompressedSize); got != 0 {
+			t.Fatalf("streaming zstd DeclaredDecompressedSize = %d, want 0", got)
+		}
+		if got := EstimatedDecompressReserveBytes("zstd", streamWire, MaxDecompressedSize); got != 0 {
+			t.Fatalf("streaming zstd EstimatedDecompressReserveBytes = %d, want 0", got)
+		}
+
+		var brBuf bytes.Buffer
+		bw := brotli.NewWriterLevel(&brBuf, brotli.BestSpeed)
+		if _, err := bw.Write(plain); err != nil {
+			t.Fatal(err)
+		}
+		if err := bw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		brWire := brBuf.Bytes()
+		if got := DeclaredDecompressedSize("br", brWire, MaxDecompressedSize); got != 0 {
+			t.Fatalf("brotli DeclaredDecompressedSize = %d, want 0", got)
+		}
+
+		for _, tc := range []struct {
+			enc  string
+			wire []byte
+		}{
+			{"zstd", streamWire},
+			{"br", brWire},
+		} {
+			var cur atomic.Int64
+			out, err := DecompressQuietReserving(zap.NewNop(), tc.enc, tc.wire, MaxDecompressedSize, func(n int64) bool {
+				cur.Add(n)
+				return true
+			})
+			if err != nil {
+				t.Fatalf("%s decode failed: %v", tc.enc, err)
+			}
+			if !bytes.Equal(out, plain) {
+				t.Fatalf("%s decoded bytes mismatch", tc.enc)
+			}
+			if cur.Load() != int64(cap(out)) {
+				t.Fatalf("%s residual reserved = %d, want %d", tc.enc, cur.Load(), cap(out))
+			}
+		}
+	})
+
+	t.Run("small hint below 64 KiB matches readAllReservedHint floor", func(t *testing.T) {
+		smallPlain := makeMediumEntropyJSON(10 << 10) // ~10 KiB (< 64 KiB floor)
+		var smallGz bytes.Buffer
+		sgw, err := gzip.NewWriterLevel(&smallGz, gzip.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sgw.Write(smallPlain); err != nil {
+			t.Fatal(err)
+		}
+		if err := sgw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		smallWire := smallGz.Bytes()
+
+		for _, limit := range []int64{MaxDecompressedSize, 16 << 10} {
+			est := EstimatedDecompressReserveBytes("gzip", smallWire, limit)
+			var cur, peak atomic.Int64
+			out, err := DecompressQuietReserving(zap.NewNop(), "gzip", smallWire, limit, func(n int64) bool {
+				v := cur.Add(n)
+				for {
+					p := peak.Load()
+					if v <= p || peak.CompareAndSwap(p, v) {
+						break
+					}
+				}
+				return v <= est
+			})
+			if err != nil {
+				t.Fatalf("limit=%d DecompressQuietReserving failed under exact estimate %d: %v", limit, est, err)
+			}
+			if !bytes.Equal(out, smallPlain) {
+				t.Fatalf("limit=%d decoded bytes mismatch", limit)
+			}
+			if got := peak.Load(); got != est {
+				t.Fatalf("limit=%d peak reserved = %d, want exact estimate %d", limit, got, est)
+			}
+		}
+	})
+}

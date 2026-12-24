@@ -24,22 +24,33 @@ const (
 // false where it cannot be asked: no socket under conn (conn, then each
 // NetConn, as WatchPeerEnd looks), or one already closed.
 func PeerGone(conn net.Conn) (gone, known bool) {
+	gone, _, known = PeerClosedState(conn)
+	return gone, known
+}
+
+// PeerClosedState reports the peer's close state for the TCP socket under conn
+// in a single TCP_CONNECTION_INFO query: gone is true on FIN or reset,
+// halfClosed is true specifically in CLOSE_WAIT, and known is false when the
+// socket cannot be queried.
+func PeerClosedState(conn net.Conn) (gone, halfClosed, known bool) {
 	_, rc, ok := socketOf(conn)
 	if !ok {
-		return false, false
+		return false, false, false
 	}
 	var info *unix.TCPConnectionInfo
 	var err error
 	if cerr := rc.Control(func(fd uintptr) {
 		info, err = unix.GetsockoptTCPConnectionInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_CONNECTION_INFO)
 	}); cerr != nil || err != nil {
-		return false, false
+		return false, false, false
 	}
 	switch info.State {
-	case tcpsCloseWait, tcpsLastAck, tcpsClosing, tcpsClosed:
-		return true, true
+	case tcpsCloseWait:
+		return true, true, true
+	case tcpsLastAck, tcpsClosing, tcpsClosed:
+		return true, false, true
 	}
-	return false, true
+	return false, false, true
 }
 
 // finOnly reports whether the TCP socket fd has received its peer's FIN and

@@ -174,6 +174,11 @@ type Proxy struct {
 	// every Mock() call so prior session rewrites never leak.
 	envRewrites atomic.Pointer[[]models.EnvRewrite]
 
+	// replayBudget bounds concurrent in-flight payload bytes across all replay
+	// connections, lazily initialized from ResolveReplayMemoryBudget.
+	replayBudgetOnce sync.Once
+	replayBudget     *integrations.ReplayBudget
+
 	IP4               string
 	IP6               string
 	Port              uint32
@@ -1829,6 +1834,7 @@ func (p *Proxy) mockMySQLOutgoing(parserCtx context.Context, srcConn net.Conn, d
 	reportCtx = models.WithMockMismatchReporter(reportCtx, func(err error) {
 		p.sendMockNotFoundErrorFrom(parserCtx, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, mysqlDst)
 	})
+	reportCtx = integrations.WithReplayBudget(reportCtx, p.getReplayBudget())
 	err := mysqlMocker.MockOutgoing(reportCtx, srcConn, mysqlDst, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
 	p.countParserPanic(parserCtx, err, integrations.MYSQL, dstAddr)
 	if errors.Is(err, util.ErrParserPanicked) {
@@ -4840,6 +4846,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			if rw := p.envRewrites.Load(); rw != nil && len(*rw) > 0 {
 				testCtx = models.WithEnvRewrites(testCtx, *rw)
 			}
+			testCtx = integrations.WithReplayBudget(testCtx, p.getReplayBudget())
 			err := matchedParser.MockOutgoing(testCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
 			p.countParserPanic(testCtx, err, parserType, dstAddr)
 			if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) && !isNetworkClosedErr(err) {
@@ -4951,7 +4958,8 @@ func (p *Proxy) mockGenericOutgoing(
 		err := errors.New("no generic parser is registered to mock this connection")
 		return p.mockFailedFrom(parserCtx, logger, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, dstCfg)
 	}
-	err := genericParser.MockOutgoing(parserCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
+	genericCtx := integrations.WithReplayBudget(parserCtx, p.getReplayBudget())
+	err := genericParser.MockOutgoing(genericCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
 	p.countParserPanic(parserCtx, err, integrations.GENERIC, dstCfg.Addr)
 	if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) && !isNetworkClosedErr(err) {
 		// Send specific error type to error channel for external monitoring
@@ -5304,7 +5312,19 @@ func (p *Proxy) Record(ctx context.Context, mocks chan<- *models.Mock, opts mode
 	return nil
 }
 
+func (p *Proxy) getReplayBudget() *integrations.ReplayBudget {
+	p.replayBudgetOnce.Do(func() {
+		resolved := ResolveReplayMemoryBudget(p.logger)
+		p.replayBudget = integrations.NewReplayBudget(resolved.InFlightBytes, resolved.SpillThresholdBytes)
+	})
+	return p.replayBudget
+}
+
 func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
+	// Resolve the shared replay byte budget and install the GOMEMLIMIT safety
+	// net once in production before serving mocks.
+	_ = p.getReplayBudget()
+	applySoftMemoryLimitOnMock(p.logger)
 	// The ports the stored set's recording reached, seeded with its on-disk
 	// store (SeedRecordedDestinations), stay: keploy mock replay publishes
 	// the store after its Mock, keploy test may before.
