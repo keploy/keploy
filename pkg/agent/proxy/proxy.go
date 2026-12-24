@@ -6623,7 +6623,10 @@ func (p *Proxy) ServeExactWorkerReusable(names, reusable []string) error {
 // StageExactBackground implements agent.ExactBackgroundServer
 // (exact_background.go).
 func (p *Proxy) StageExactBackground(rules string) error {
-	return p.stageOn("bgRules", func(m *MockManager) { m.StageExactBackground(rules) })
+	return p.stageOn("bgRules", func(m *MockManager) {
+		m.StageExactBackground(rules)
+		m.bumpRecordedSetGen()
+	})
 }
 
 // ServeExactBackground implements agent.ExactBackgroundServer

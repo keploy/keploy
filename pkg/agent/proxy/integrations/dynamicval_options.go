@@ -1,6 +1,7 @@
 package integrations
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -39,31 +40,51 @@ type DynamicValObservedChangingProvider interface {
 
 type dynamicValCacheSlot struct{}
 
+type originBuildResult struct {
+	known         *dynamicval.KnownSet
+	skippedBodies []string
+	incomplete    bool
+}
+
 type originBuildFlight struct {
-	done  chan struct{}
-	known *dynamicval.KnownSet
-	whole bool
+	done chan struct{}
+	res  originBuildResult
+}
+
+// originIndexKey returns the set-change counter used to key the origin index
+// cache: RecordedSetGenOf(db) when non-zero (so keploy mock replay per-test
+// scopes and test-view changes do not trigger rebuilds), falling back to
+// StagingEpochOf(db) for stores that do not implement RecordedSetGenReader or
+// have not bumped RecordedSetGen yet.
+func originIndexKey(db MockMemDb) (uint64, bool) {
+	if gen, ok := RecordedSetGenOf(db); ok && gen != 0 {
+		return gen, true
+	}
+	return StagingEpochOf(db)
 }
 
 // dynamicValSetCache caches the frozen hash-only origin index once per staged
-// set (keyed by StagingEpochOf(db)), with single-flight deduplication across
-// concurrent goroutines and per-build WhenRestaged invalidation so every
-// restaging (2nd, 3rd, 4th, ...) drops the previous index cleanly.
+// set (keyed by originIndexKey(db)), with single-flight deduplication across
+// concurrent goroutines, caching of incomplete/failed builds to avoid repeated
+// rescans, and per-build WhenRestaged invalidation so every restaging drops
+// the previous index cleanly.
 type dynamicValSetCache struct {
-	mu       sync.Mutex
-	epoch    uint64
-	built    bool
-	known    *dynamicval.KnownSet
-	inFlight map[uint64]*originBuildFlight
+	mu            sync.Mutex
+	epoch         uint64
+	built         bool
+	known         *dynamicval.KnownSet
+	skippedBodies []string
+	incomplete    bool
+	inFlight      map[uint64]*originBuildFlight
 }
 
-// invalidateIfStale clears the cached KnownSet whenever db's live staging epoch
-// has moved, closed (0), or become uncacheable. Returns true if the cache was
+// invalidateIfStale clears the cached KnownSet whenever db's live set key has
+// moved, closed (0), or become uncacheable. Returns true if the cache was
 // cleared (or is not currently built), and false if the cache is still valid
-// for db's current epoch (e.g. a mid-epoch window slide that called
-// letDerivedGo without advancing stagingEpoch).
+// for db's current set key (e.g. a mid-set window slide or mock-replay scope
+// transition that called letDerivedGo without changing RecordedSetGen).
 func (c *dynamicValSetCache) invalidateIfStale(db MockMemDb) bool {
-	cur, ok := StagingEpochOf(db)
+	cur, ok := originIndexKey(db)
 	c.mu.Lock()
 	if !c.built {
 		c.mu.Unlock()
@@ -72,6 +93,8 @@ func (c *dynamicValSetCache) invalidateIfStale(db MockMemDb) bool {
 	if !ok || cur == 0 || !KeptGeneration(cur) || cur != c.epoch {
 		c.built = false
 		c.known = nil
+		c.skippedBodies = nil
+		c.incomplete = false
 		c.mu.Unlock()
 		return true
 	}
@@ -100,11 +123,12 @@ func unwrapRootMockMemDb(db MockMemDb) MockMemDb {
 }
 
 // armWhenRestaged registers a WhenRestaged callback that releases the cached
-// KnownSet when the staging epoch advances or closes, and re-arms itself if a
-// mid-epoch letDerivedGo (e.g. per-test window slide) consumed the callback
-// while the staging epoch stayed valid. Unwraps per-call wrappers (heldScope)
-// to the underlying store so callbacks never retain per-call scopes, and guards
-// against synchronous re-entrant re-arm inside WhenRestaged.
+// KnownSet when the set key advances or closes, and re-arms itself if a
+// mid-set letDerivedGo (e.g. per-test window slide or mock-replay scope
+// open/close) consumed the callback while the set key stayed valid. Unwraps
+// per-call wrappers (heldScope) to the underlying store so callbacks never
+// retain per-call scopes, and guards against synchronous re-entrant re-arm
+// inside WhenRestaged.
 func (c *dynamicValSetCache) armWhenRestaged(db MockMemDb) {
 	target := unwrapRootMockMemDb(db)
 	var inArm atomic.Bool
@@ -119,18 +143,27 @@ func (c *dynamicValSetCache) armWhenRestaged(db MockMemDb) {
 }
 
 func (c *dynamicValSetCache) getOrBuild(db MockMemDb) (*dynamicval.KnownSet, bool) {
-	epoch, hasEpoch := StagingEpochOf(db)
+	res := c.getOrBuildResult(db)
+	return res.known, res.known != nil && !res.incomplete
+}
+
+func (c *dynamicValSetCache) getOrBuildResult(db MockMemDb) originBuildResult {
+	epoch, hasEpoch := originIndexKey(db)
 	if !hasEpoch || epoch == 0 || !KeptGeneration(epoch) {
-		// Uncacheable epoch (closed, moved heldScope, or elsewhere view):
-		// fail closed rather than caching a partial/stale index.
-		return nil, false
+		// Uncacheable key (closed, moved heldScope, or elsewhere view):
+		// report incomplete rather than caching a partial/stale index.
+		return originBuildResult{incomplete: true}
 	}
 
 	c.mu.Lock()
 	if c.built && c.epoch == epoch {
-		ks := c.known
+		res := originBuildResult{
+			known:         c.known,
+			skippedBodies: c.skippedBodies,
+			incomplete:    c.incomplete,
+		}
 		c.mu.Unlock()
-		return ks, ks != nil
+		return res
 	}
 	if c.inFlight == nil {
 		c.inFlight = make(map[uint64]*originBuildFlight)
@@ -138,86 +171,97 @@ func (c *dynamicValSetCache) getOrBuild(db MockMemDb) (*dynamicval.KnownSet, boo
 	if f, waiting := c.inFlight[epoch]; waiting {
 		c.mu.Unlock()
 		<-f.done
-		return f.known, f.whole
+		return f.res
 	}
 	f := &originBuildFlight{done: make(chan struct{})}
 	c.inFlight[epoch] = f
 	c.mu.Unlock()
 
-	ks, whole := buildOriginIndex(db)
-	epochAfter, okAfter := StagingEpochOf(db)
-	if !whole || !okAfter || epochAfter != epoch || !KeptGeneration(epochAfter) {
-		ks = nil
-		whole = false
+	completed := false
+	defer func() {
+		if !completed {
+			c.mu.Lock()
+			f.res = originBuildResult{incomplete: true}
+			delete(c.inFlight, epoch)
+			close(f.done)
+			c.mu.Unlock()
+		}
+	}()
+
+	res := buildOriginIndex(db)
+	epochAfter, okAfter := originIndexKey(db)
+	staleKey := !okAfter || epochAfter != epoch || !KeptGeneration(epochAfter)
+	if staleKey {
+		res = originBuildResult{incomplete: true}
 	}
 
 	stored := false
 	c.mu.Lock()
-	f.known = ks
-	f.whole = whole
+	f.res = res
 	delete(c.inFlight, epoch)
-	// Store ONLY if epoch is strictly greater than c.epoch (valid epochs start
+	// Store ONLY if epoch is strictly greater than c.epoch (valid keys start
 	// at 1 and increase monotonically) so a lagging build can never regress
-	// c.epoch backwards even after a newer epoch was already invalidated.
-	if whole && ks != nil && epoch > c.epoch {
+	// c.epoch backwards even after a newer key was already invalidated.
+	// Cache BOTH successful and incomplete/failed builds so subsequent calls
+	// on the same set key never re-scan a failing set.
+	if !staleKey && epoch > c.epoch {
 		c.epoch = epoch
 		c.built = true
-		c.known = ks
+		c.known = res.known
+		c.skippedBodies = res.skippedBodies
+		c.incomplete = res.incomplete
 		stored = true
 	}
 	close(f.done)
+	completed = true
 	c.mu.Unlock()
 
 	if stored {
 		// Re-register WhenRestaged on EVERY stored build (never sync.Once)
 		// because MockManager.letDerivedGo clears registered callbacks on each
-		// restaging. armWhenRestaged uses the epoch-agnostic invalidateIfStale
-		// check and re-arms across mid-epoch window slides so subsequent
-		// restagings and Close() always release the cached KnownSet.
+		// restaging. armWhenRestaged uses invalidateIfStale and re-arms across
+		// mid-set window slides and scope transitions so subsequent set
+		// changes and Close() always release the cached KnownSet.
 		c.armWhenRestaged(db)
 	}
-	return ks, whole
+	return res
 }
 
-func alwaysKnownValue(string) bool { return true }
+func dynamicValOriginState(db MockMemDb) (res originBuildResult, inboundIdx *dynamicval.KnownSet, unread bool, okExact bool) {
+	if db == nil || !ExactMatching(db) {
+		return originBuildResult{incomplete: true}, nil, false, false
+	}
+	inbound, isUnread := InboundOriginOf(db)
+	if v, ok := Keep(db, dynamicValCacheSlot{}, func() any { return &dynamicValSetCache{} }); ok {
+		if cache, ok := v.(*dynamicValSetCache); ok && cache != nil {
+			return cache.getOrBuildResult(db), inbound, isUnread, true
+		}
+	}
+	// Store does not implement ParserKeep: build once without caching.
+	return buildOriginIndex(db), inbound, isUnread, true
+}
 
 // DynamicValOriginIndex returns the frozen set-wide origin index and the open
 // test's inbound origin index for db, along with whether a complete exact-mode
-// index is available (in either exact serving or armed mock-replay exact
-// matching). When complete is false, callers must fail closed.
+// index with zero skipped bodies is available (in either exact serving or
+// armed mock-replay exact matching).
 func DynamicValOriginIndex(db MockMemDb) (setIdx *dynamicval.KnownSet, inboundIdx *dynamicval.KnownSet, complete bool) {
-	if db == nil || !ExactMatching(db) {
+	res, inbound, unread, okExact := dynamicValOriginState(db)
+	if !okExact || unread || res.incomplete || res.known == nil {
 		return nil, nil, false
 	}
-	inbound, unread := InboundOriginOf(db)
-	if unread {
-		return nil, nil, false
-	}
-	if v, ok := Keep(db, dynamicValCacheSlot{}, func() any { return &dynamicValSetCache{} }); ok {
-		if cache, ok := v.(*dynamicValSetCache); ok && cache != nil {
-			ks, whole := cache.getOrBuild(db)
-			if !whole || ks == nil {
-				return nil, nil, false
-			}
-			return ks, inbound, true
-		}
-	}
-	// Store does not implement ParserKeep: build once without caching, still
-	// requiring a complete exact-mode set.
-	ks, whole := buildOriginIndex(db)
-	if !whole || ks == nil {
-		return nil, nil, false
-	}
-	return ks, inbound, true
+	return res.known, inbound, len(res.skippedBodies) == 0
 }
 
 // DynamicValOptions builds dynamicval.Options for a single parser match call
 // from db and the candidate recording's recordedAt timestamp.
 //
-// In exact mode with a complete staged set index:
-//   - IsKnownValue(v) returns true iff v came from outside (any recorded
-//     ANSWER or the open test's INBOUND request). Values seen only in outgoing
-//     requests return false ("made by the app").
+// In exact mode with a built set index (even if individual unreadable bodies
+// were skipped and reported in opts.SkippedBodies):
+//   - IsKnownValue(v) returns true iff v came from outside (an earlier
+//     recorded ANSWER or the open test's INBOUND request). Values seen only in
+//     outgoing requests — or only listed by a LATER answer — return false
+//     ("made by the app").
 //   - IsKnownRecordedValue(v) returns true iff v appeared anywhere in the
 //     recorded set (any recorded request or answer, count >= 1).
 //   - Now is read from the application's clock (and zone) at call arrival,
@@ -225,18 +269,19 @@ func DynamicValOriginIndex(db MockMemDb) (setIdx *dynamicval.KnownSet, inboundId
 //   - IsObservedChanging is populated ONLY when db explicitly implements
 //     DynamicValObservedChangingProvider (no cross-call guessing).
 //
-// Fail-closed: when no complete index is available (nil db, store not in exact
-// mode, older proxy without SetRecordedAll, moved staging, unread inbound
-// request, or disk load error), both IsKnownValue and IsKnownRecordedValue
-// return true so dynamicval refuses every diff and today's guards stay.
+// When no set index can be built (nil db, store not in exact mode, older proxy
+// without SetRecordedAll, moved staging, unread inbound request, or disk load
+// error), opts.IndexIncomplete is set to true (retaining any available partial
+// index rather than replacing with an always-known stub) so MatchValue refuses
+// and MatchValueVerdict returns VerdictUnclear for unknown tokens while still
+// rejecting plain words, plain numbers, and known values.
 func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 	opts := dynamicval.Options{
 		RecordedAt: recordedAt,
 		Now:        AppClockNow(db, time.Now()),
 	}
 	if db == nil {
-		opts.IsKnownValue = alwaysKnownValue
-		opts.IsKnownRecordedValue = alwaysKnownValue
+		opts.IndexIncomplete = true
 		return opts
 	}
 
@@ -250,10 +295,26 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		return opts
 	}
 
-	setIdx, inboundIdx, complete := DynamicValOriginIndex(db)
-	if !complete || setIdx == nil {
-		opts.IsKnownValue = alwaysKnownValue
-		opts.IsKnownRecordedValue = alwaysKnownValue
+	res, inboundIdx, unread, okExact := dynamicValOriginState(db)
+	if len(res.skippedBodies) > 0 {
+		opts.SkippedBodies = res.skippedBodies
+	}
+	if !okExact || res.incomplete || res.known == nil {
+		opts.IndexIncomplete = true
+		if !unread && inboundIdx != nil {
+			opts.IsKnownValue = inboundIdx.FromOutside
+		}
+		return opts
+	}
+
+	setIdx := res.known
+	if unread {
+		// Inbound test request could not be read: keep the set-wide index for
+		// known-value refusal while marking IndexIncomplete so unknown tokens
+		// return VerdictUnclear instead of VerdictAppMinted.
+		opts.IndexIncomplete = true
+		opts.IsKnownValue = setIdx.FromOutside
+		opts.IsKnownRecordedValue = setIdx.InRecordedSet
 		return opts
 	}
 
@@ -277,13 +338,57 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 	return opts
 }
 
-func buildOriginIndex(db MockMemDb) (*dynamicval.KnownSet, bool) {
+const (
+	untimedOriginOrderBase int64 = -(1 << 60)
+	maxSkippedBodyNames          = 32
+	maxScratchKnownSetLen        = 16384
+)
+
+func mockOriginOrders(m *models.Mock, seq int64) (reqOrder, respOrder int64) {
+	if m != nil {
+		reqTS := m.Spec.ReqTimestampMock
+		resTS := m.Spec.ResTimestampMock
+		if reqTS.IsZero() && m.Spec.HTTPReq != nil {
+			reqTS = m.Spec.HTTPReq.Timestamp
+		}
+		if reqTS.IsZero() && m.Spec.GRPCReq != nil {
+			reqTS = m.Spec.GRPCReq.Timestamp
+		}
+		if resTS.IsZero() && m.Spec.HTTPResp != nil {
+			resTS = m.Spec.HTTPResp.Timestamp
+		}
+		if resTS.IsZero() && m.Spec.GRPCResp != nil {
+			resTS = m.Spec.GRPCResp.Timestamp
+		}
+		if !reqTS.IsZero() {
+			reqOrder = reqTS.UnixNano()
+			if !resTS.IsZero() && resTS.UnixNano() >= reqOrder {
+				respOrder = resTS.UnixNano()
+			} else {
+				respOrder = reqOrder
+			}
+			return reqOrder, respOrder
+		}
+		if !resTS.IsZero() {
+			ts := resTS.UnixNano()
+			return ts, ts
+		}
+	}
+	ord := untimedOriginOrderBase + seq
+	return ord, ord
+}
+
+func buildOriginIndex(db MockMemDb) originBuildResult {
 	ks := dynamicval.NewKnownSet()
 	reqScratch := dynamicval.NewKnownSet()
 	respScratch := dynamicval.NewKnownSet()
-	var loadErr error
-	incomplete := false
-	whole, err := RangeAllRecordedSet(db, func(_ string, load func() (*models.Mock, error)) bool {
+	var (
+		loadErr         error
+		seq             int64
+		skippedBodies   []string
+		skippedOverflow int
+	)
+	whole, err := RangeAllRecordedSet(db, func(visitName string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
 		if lerr != nil {
 			loadErr = lerr
@@ -303,39 +408,70 @@ func buildOriginIndex(db MockMemDb) (*dynamicval.KnownSet, bool) {
 				}
 				m = cp
 			}
-			reqScratch.Reset()
-			respScratch.Reset()
-			if !indexMockOriginSplit(reqScratch, respScratch, m) {
-				incomplete = true
-				return false
+			seq++
+			reqOrd, respOrd := mockOriginOrders(m, seq)
+			if bodySkipped := indexMockOriginSplit(reqScratch, respScratch, m); bodySkipped {
+				name := m.Name
+				if name == "" {
+					name = visitName
+				}
+				if name == "" {
+					name = "(unnamed)"
+				}
+				if len(skippedBodies) < maxSkippedBodyNames {
+					skippedBodies = append(skippedBodies, name)
+				} else {
+					skippedOverflow++
+				}
 			}
-			ks.MergeMockOrigin(reqScratch, respScratch)
+			ks.MergeMockOriginAt(reqScratch, respScratch, reqOrd, respOrd)
+			if reqScratch.Len() > maxScratchKnownSetLen {
+				reqScratch = dynamicval.NewKnownSet()
+			} else {
+				reqScratch.Reset()
+			}
+			if respScratch.Len() > maxScratchKnownSetLen {
+				respScratch = dynamicval.NewKnownSet()
+			} else {
+				respScratch.Reset()
+			}
 		}
 		return true
 	})
-	if err != nil || loadErr != nil || !whole || incomplete {
-		return nil, false
+	if err != nil || loadErr != nil || !whole {
+		return originBuildResult{incomplete: true}
 	}
 	ks.Freeze()
-	return ks, true
+	if skippedOverflow > 0 {
+		skippedBodies = append(skippedBodies, fmt.Sprintf("... (+%d more)", skippedOverflow))
+	}
+	return originBuildResult{
+		known:         ks,
+		skippedBodies: skippedBodies,
+		incomplete:    false,
+	}
 }
 
-func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) bool {
+// indexMockOriginSplit indexes a single mock's request and response fields
+// into reqKS and respKS. Returns true iff at least one body on m could not be
+// decoded (skipped body, offloaded BodyRef, or unsupported Content-Encoding);
+// all remaining readable fields on m and on all other mocks are still indexed.
+func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) (bodySkipped bool) {
 	if m == nil {
-		return true
+		return false
 	}
 	spec := &m.Spec
 
 	// 1. HTTP/1.x
 	if req := spec.HTTPReq; req != nil {
-		if !indexHTTPRequest(reqKS, req) {
-			return false
+		if indexHTTPRequest(reqKS, req) {
+			bodySkipped = true
 		}
 	}
 	if resp := spec.HTTPResp; resp != nil {
 		epKey := httpEndpointKey(spec.HTTPReq)
-		if !indexHTTPResponse(respKS, epKey, resp) {
-			return false
+		if indexHTTPResponse(respKS, epKey, resp) {
+			bodySkipped = true
 		}
 	}
 
@@ -354,7 +490,9 @@ func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) bo
 	}
 	if resp := spec.GRPCResp; resp != nil {
 		epKey := grpcEndpointKey(spec.GRPCReq)
-		indexGRPCResponse(respKS, epKey, resp)
+		if indexGRPCResponse(respKS, epKey, resp) {
+			bodySkipped = true
+		}
 	}
 
 	// 4. Generic / Redis / Kafka / Aerospike / Pulsar / Couchbase / Memcached / HBase / ZooKeeper
@@ -423,7 +561,7 @@ func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) bo
 			respKS.AddAnswerTokensFromText(ex)
 		}
 	}
-	return true
+	return bodySkipped
 }
 
 func isTimeResponseHeader(name string) bool {
@@ -434,13 +572,11 @@ func isTimeResponseHeader(name string) bool {
 	return false
 }
 
-func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) bool {
-	// If the recorded request body was offloaded to assets (BodyRef) or stored
-	// compressed/undecoded, we cannot inspect all request tokens safely; fail
-	// closed rather than claiming complete == true.
-	if req.BodyRef.Path != "" || (req.BodyUndecoded && isNonIdentityContentEncoding(req.Header)) {
-		return false
-	}
+// indexHTTPRequest indexes req into ks and returns bodySkipped == true iff the
+// request body itself could not be decoded (offloaded BodyRef or unsupported
+// Content-Encoding); URL, query params, headers, and form fields are always
+// indexed.
+func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) (bodySkipped bool) {
 	ks.AddRequestTokensFromText(req.URL)
 	for _, v := range req.URLParams {
 		ks.AddRequestScalar(v)
@@ -461,16 +597,34 @@ func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) bool {
 			}
 		}
 	}
+	if req.Binary != "" {
+		indexMaybeBase64(ks, req.Binary, false)
+	}
+	if req.BodyRef.Path != "" {
+		return true
+	}
+	if req.BodyUndecoded && isNonIdentityContentEncoding(req.Header) {
+		if isAWSChunkedOnly(req.Header) {
+			raw := req.BodyRaw
+			if len(raw) == 0 && req.Body != "" {
+				raw = []byte(req.Body)
+			}
+			if decoded, ok := decodeAWSChunked(raw); ok {
+				if len(decoded) > 0 {
+					ks.AddRequestTokensFromText(string(decoded))
+				}
+				return false
+			}
+		}
+		return true
+	}
 	if req.Body != "" {
 		ks.AddRequestTokensFromText(req.Body)
 	}
 	if len(req.BodyRaw) > 0 {
 		ks.AddRequestTokensFromText(string(req.BodyRaw))
 	}
-	if req.Binary != "" {
-		indexMaybeBase64(ks, req.Binary, false)
-	}
-	return true
+	return false
 }
 
 func isNonIdentityContentEncoding(headers map[string]string) bool {
@@ -485,13 +639,70 @@ func isNonIdentityContentEncoding(headers map[string]string) bool {
 	return false
 }
 
-func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp) bool {
-	// If the recorded response body was skipped or stored compressed/undecoded,
-	// we cannot inspect its external values safely; fail closed rather than
-	// claiming complete == true and missing external IDs.
-	if resp.BodySkipped || (resp.BodyUndecoded && isNonIdentityContentEncoding(resp.Header)) {
-		return false
+func isAWSChunkedOnly(headers map[string]string) bool {
+	found := false
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			enc := strings.ToLower(strings.TrimSpace(v))
+			if enc == "" || enc == "identity" {
+				continue
+			}
+			if enc != "aws-chunked" {
+				return false
+			}
+			found = true
+		}
 	}
+	return found
+}
+
+// decodeAWSChunked strips AWS SigV4 aws-chunked payload framing
+// ("<hex>[;chunk-signature=...]\r\n<payload>\r\n...0[;...]\r\n[trailers]")
+// and returns the concatenated plain payload bytes.
+func decodeAWSChunked(raw []byte) ([]byte, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	rem := raw
+	var out []byte
+	for len(rem) > 0 {
+		eol := bytes.Index(rem, []byte("\r\n"))
+		if eol <= 0 {
+			return nil, false
+		}
+		sizeLine := rem[:eol]
+		if semi := bytes.IndexByte(sizeLine, ';'); semi >= 0 {
+			sizeLine = sizeLine[:semi]
+		}
+		sizeStr := strings.TrimSpace(string(sizeLine))
+		if sizeStr == "" {
+			return nil, false
+		}
+		chunkSize, err := strconv.ParseInt(sizeStr, 16, 64)
+		if err != nil || chunkSize < 0 {
+			return nil, false
+		}
+		rem = rem[eol+2:]
+		if chunkSize == 0 {
+			return out, true
+		}
+		if int64(len(rem)) < chunkSize+2 {
+			return nil, false
+		}
+		if rem[chunkSize] != '\r' || rem[chunkSize+1] != '\n' {
+			return nil, false
+		}
+		out = append(out, rem[:chunkSize]...)
+		rem = rem[chunkSize+2:]
+	}
+	return nil, false
+}
+
+// indexHTTPResponse indexes resp into ks and returns bodySkipped == true iff
+// the response body itself was skipped or stored with an unsupported
+// Content-Encoding; response headers, stream chunks, and binary payloads are
+// always indexed.
+func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp) (bodySkipped bool) {
 	for k, v := range resp.Header {
 		if isTimeResponseHeader(k) {
 			continue
@@ -499,15 +710,6 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 		ks.AddAnswerScalar(v)
 		ks.AddAnswerTokensFromText(v)
 		indexResponseHeaderToken(ks, epKey, k, v)
-	}
-	if resp.Body != "" {
-		ks.AddAnswerTokensFromText(resp.Body)
-		indexTokenAnswerJSON(ks, epKey, resp.Body)
-	}
-	if len(resp.BodyRaw) > 0 {
-		bodyStr := string(resp.BodyRaw)
-		ks.AddAnswerTokensFromText(bodyStr)
-		indexTokenAnswerJSON(ks, epKey, bodyStr)
 	}
 	for _, chunk := range resp.StreamBody {
 		for _, field := range chunk.Data {
@@ -521,7 +723,36 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 	if resp.Binary != "" {
 		indexMaybeBase64(ks, resp.Binary, true)
 	}
-	return true
+	if resp.BodySkipped {
+		return true
+	}
+	if resp.BodyUndecoded && isNonIdentityContentEncoding(resp.Header) {
+		if isAWSChunkedOnly(resp.Header) {
+			raw := resp.BodyRaw
+			if len(raw) == 0 && resp.Body != "" {
+				raw = []byte(resp.Body)
+			}
+			if decoded, ok := decodeAWSChunked(raw); ok {
+				if len(decoded) > 0 {
+					bodyStr := string(decoded)
+					ks.AddAnswerTokensFromText(bodyStr)
+					indexTokenAnswerJSON(ks, epKey, bodyStr)
+				}
+				return false
+			}
+		}
+		return true
+	}
+	if resp.Body != "" {
+		ks.AddAnswerTokensFromText(resp.Body)
+		indexTokenAnswerJSON(ks, epKey, resp.Body)
+	}
+	if len(resp.BodyRaw) > 0 {
+		bodyStr := string(resp.BodyRaw)
+		ks.AddAnswerTokensFromText(bodyStr)
+		indexTokenAnswerJSON(ks, epKey, bodyStr)
+	}
+	return false
 }
 
 func indexHTTP2Request(ks *dynamicval.KnownSet, req *models.HTTP2Req) {
@@ -580,7 +811,7 @@ func indexGRPCRequest(ks *dynamicval.KnownSet, req *models.GrpcReq) {
 	}
 }
 
-func indexGRPCResponse(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcResp) {
+func indexGRPCResponse(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcResp) (bodySkipped bool) {
 	for k, v := range resp.Headers.PseudoHeaders {
 		if isTimeResponseHeader(k) {
 			continue
@@ -623,6 +854,7 @@ func indexGRPCResponse(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcR
 			indexTokenAnswerJSON(ks, epKey, d)
 		}
 	}
+	return resp.BodySkipped || resp.OmittedMessages > 0
 }
 
 func indexGenericPayload(ks *dynamicval.KnownSet, p *models.Payload, isAnswer bool) {
@@ -676,9 +908,16 @@ func indexMongoMessage(ks *dynamicval.KnownSet, msg interface{}, isAnswer bool) 
 	if msg == nil {
 		return
 	}
-	addText := ks.AddRequestTokensFromText
-	if isAnswer {
-		addText = ks.AddAnswerTokensFromText
+	addText := func(s string) {
+		if s == "" {
+			return
+		}
+		if isAnswer {
+			ks.AddAnswerTokensFromText(s)
+		} else {
+			ks.AddRequestTokensFromText(s)
+		}
+		indexMongoBinaryUUIDs(ks, s, isAnswer)
 	}
 	switch v := msg.(type) {
 	case *models.MongoOpMessage:
@@ -926,11 +1165,19 @@ func indexAnyDecoded(ks *dynamicval.KnownSet, v interface{}, isAnswer bool, dept
 		return
 	case string:
 		addScalar(x)
+		indexMongoBinaryUUIDs(ks, x, isAnswer)
 		return
 	case []byte:
+		if len(x) == 16 {
+			indexBinaryUUID16(ks, x, 4, isAnswer)
+		}
 		if len(x) > 0 {
 			addScalar(string(x))
 		}
+		return
+	case [16]byte:
+		indexBinaryUUID16(ks, x[:], 4, isAnswer)
+		addScalar(string(x[:]))
 		return
 	case int:
 		addScalar(strconv.Itoa(x))
@@ -963,7 +1210,9 @@ func indexAnyDecoded(ks *dynamicval.KnownSet, v interface{}, isAnswer bool, dept
 		addScalar(x.String())
 		return
 	case map[string]interface{}:
-		for _, mv := range x {
+		indexMongoBinaryMap(ks, x, isAnswer)
+		for mk, mv := range x {
+			addScalar(mk)
 			indexAnyDecoded(ks, mv, isAnswer, depth+1)
 		}
 		return
@@ -990,9 +1239,33 @@ func indexAnyDecoded(ks *dynamicval.KnownSet, v interface{}, isAnswer bool, dept
 	case reflect.String:
 		addScalar(rv.String())
 	case reflect.Slice, reflect.Array:
-		if rv.Type().Elem().Kind() == reflect.Uint8 && rv.Kind() == reflect.Slice {
-			if bs := rv.Bytes(); len(bs) > 0 {
-				addScalar(string(bs))
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			if rv.Kind() == reflect.Slice {
+				bs := rv.Bytes()
+				if len(bs) == 16 {
+					indexBinaryUUID16(ks, bs, 4, isAnswer)
+				}
+				if len(bs) > 0 {
+					addScalar(string(bs))
+				}
+				return
+			}
+			n := rv.Len()
+			if n == 16 {
+				var buf [16]byte
+				for i := 0; i < 16; i++ {
+					buf[i] = byte(rv.Index(i).Uint())
+				}
+				indexBinaryUUID16(ks, buf[:], 4, isAnswer)
+				addScalar(string(buf[:]))
+				return
+			}
+			if n > 0 && n <= 65536 {
+				buf := make([]byte, n)
+				for i := 0; i < n; i++ {
+					buf[i] = byte(rv.Index(i).Uint())
+				}
+				addScalar(string(buf))
 			}
 			return
 		}
@@ -1003,11 +1276,21 @@ func indexAnyDecoded(ks *dynamicval.KnownSet, v interface{}, isAnswer bool, dept
 	case reflect.Map:
 		iter := rv.MapRange()
 		for iter.Next() {
+			indexAnyDecoded(ks, iter.Key().Interface(), isAnswer, depth+1)
 			indexAnyDecoded(ks, iter.Value().Interface(), isAnswer, depth+1)
 		}
 	case reflect.Struct:
 		if rv.Type() == reflect.TypeOf(time.Time{}) {
 			return
+		}
+		// Detect BSON Binary structs (Subtype byte/uint8 == 3|4, Data []byte len 16).
+		if subField := rv.FieldByName("Subtype"); subField.IsValid() && subField.Kind() == reflect.Uint8 {
+			if dataField := rv.FieldByName("Data"); dataField.IsValid() && dataField.Kind() == reflect.Slice && dataField.Type().Elem().Kind() == reflect.Uint8 {
+				sub := byte(subField.Uint())
+				if (sub == 3 || sub == 4) && dataField.Len() == 16 {
+					indexBinaryUUID16(ks, dataField.Bytes(), sub, isAnswer)
+				}
+			}
 		}
 		nf := rv.NumField()
 		for i := 0; i < nf; i++ {
@@ -1018,6 +1301,202 @@ func indexAnyDecoded(ks *dynamicval.KnownSet, v interface{}, isAnswer bool, dept
 			indexAnyDecoded(ks, f.Interface(), isAnswer, depth+1)
 		}
 	}
+}
+
+func formatUUID16(b []byte) string {
+	const hexDigits = "0123456789abcdef"
+	var buf [36]byte
+	dst := 0
+	for i := 0; i < 16; i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			buf[dst] = '-'
+			dst++
+		}
+		buf[dst] = hexDigits[b[i]>>4]
+		buf[dst+1] = hexDigits[b[i]&0x0f]
+		dst += 2
+	}
+	return string(buf[:])
+}
+
+func indexBinaryUUID16(ks *dynamicval.KnownSet, raw []byte, subType byte, isAnswer bool) {
+	if len(raw) != 16 {
+		return
+	}
+	addUUID := ks.AddRequest
+	if isAnswer {
+		addUUID = ks.AddAnswer
+	}
+	// Standard RFC 4122 big-endian order (subtype 04, Python/Node/Go legacy 03,
+	// MySQL BINARY(16), Postgres uuid / uuid[]).
+	addUUID(formatUUID16(raw))
+	if subType == 3 {
+		// C#/.NET legacy UUID (CSUUID): swap bytes [0..3], [4..5], [6..7].
+		var cs [16]byte
+		cs[0], cs[1], cs[2], cs[3] = raw[3], raw[2], raw[1], raw[0]
+		cs[4], cs[5] = raw[5], raw[4]
+		cs[6], cs[7] = raw[7], raw[6]
+		copy(cs[8:], raw[8:])
+		addUUID(formatUUID16(cs[:]))
+
+		// Java legacy UUID (JUUID): reverse MSB [0..7] and LSB [8..15].
+		var jv [16]byte
+		for i := 0; i < 8; i++ {
+			jv[i] = raw[7-i]
+			jv[8+i] = raw[15-i]
+		}
+		addUUID(formatUUID16(jv[:]))
+	}
+}
+
+func decodeBase64Exact16(s string) ([]byte, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) < 20 || len(s) > 32 {
+		return nil, false
+	}
+	dec, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		dec, err = base64.RawStdEncoding.DecodeString(s)
+	}
+	if err != nil {
+		dec, err = base64.RawURLEncoding.DecodeString(s)
+	}
+	if err != nil || len(dec) != 16 {
+		return nil, false
+	}
+	return dec, true
+}
+
+func parseMongoUUIDSubType(s string) (byte, bool) {
+	v, err := strconv.ParseUint(strings.TrimSpace(s), 16, 8)
+	if err != nil || (v != 3 && v != 4) {
+		return 0, false
+	}
+	return byte(v), true
+}
+
+func indexMongoBinaryMap(ks *dynamicval.KnownSet, m map[string]interface{}, isAnswer bool) {
+	rawBin, ok := m["$binary"]
+	if !ok {
+		return
+	}
+	switch v := rawBin.(type) {
+	case map[string]interface{}:
+		b64, _ := v["base64"].(string)
+		subStr, _ := v["subType"].(string)
+		if subStr == "" {
+			subStr, _ = v["subtype"].(string)
+		}
+		if sub, okSub := parseMongoUUIDSubType(subStr); okSub {
+			if raw, okDec := decodeBase64Exact16(b64); okDec {
+				indexBinaryUUID16(ks, raw, sub, isAnswer)
+			}
+		}
+	case string:
+		subStr, _ := m["$type"].(string)
+		if sub, okSub := parseMongoUUIDSubType(subStr); okSub {
+			if raw, okDec := decodeBase64Exact16(v); okDec {
+				indexBinaryUUID16(ks, raw, sub, isAnswer)
+			}
+		}
+	}
+}
+
+// indexMongoBinaryUUIDs scans MongoDB Extended JSON text for $binary objects
+// with subtype 03 (legacy byte-swapped UUID) or 04 (standard RFC 4122 UUID)
+// in both canonical v2 ({"$binary":{"base64":"...","subType":"04"}}) and
+// legacy v1 ({"$binary":"...","$type":"04"}) forms and indexes their canonical
+// UUID text form.
+func indexMongoBinaryUUIDs(ks *dynamicval.KnownSet, text string, isAnswer bool) {
+	if !strings.Contains(text, "$binary") {
+		return
+	}
+	const needle = `"$binary"`
+	pos := 0
+	for pos < len(text) {
+		idx := strings.Index(text[pos:], needle)
+		if idx < 0 {
+			return
+		}
+		keyPos := pos + idx
+		afterKey := keyPos + len(needle)
+		if b64Val, subType, ok := parseMongoBinaryAt(text, keyPos, afterKey); ok {
+			if raw, okDec := decodeBase64Exact16(b64Val); okDec {
+				indexBinaryUUID16(ks, raw, subType, isAnswer)
+			}
+		}
+		pos = afterKey
+	}
+}
+
+func parseMongoBinaryAt(text string, keyPos, afterKey int) (string, byte, bool) {
+	end := afterKey + 220
+	if end > len(text) {
+		end = len(text)
+	}
+	w := text[afterKey:end]
+	i := 0
+	for i < len(w) && (w[i] == ' ' || w[i] == '\t' || w[i] == '\r' || w[i] == '\n') {
+		i++
+	}
+	if i >= len(w) || w[i] != ':' {
+		return "", 0, false
+	}
+	i++
+	for i < len(w) && (w[i] == ' ' || w[i] == '\t' || w[i] == '\r' || w[i] == '\n') {
+		i++
+	}
+	if i >= len(w) {
+		return "", 0, false
+	}
+	// Extended JSON v2: {"$binary":{"base64":"...","subType":"04"}}
+	if w[i] == '{' {
+		closeIdx := strings.IndexByte(w[i:], '}')
+		if closeIdx < 0 {
+			return "", 0, false
+		}
+		var parsed struct {
+			Base64  string `json:"base64"`
+			SubType string `json:"subType"`
+		}
+		if err := json.Unmarshal([]byte(w[i:i+closeIdx+1]), &parsed); err != nil {
+			return "", 0, false
+		}
+		sub, ok := parseMongoUUIDSubType(parsed.SubType)
+		if !ok {
+			return "", 0, false
+		}
+		return parsed.Base64, sub, true
+	}
+	// Extended JSON v1: {"$binary":"<b64>","$type":"04"} (either key order).
+	if w[i] == '"' {
+		openObj := -1
+		lookBack := keyPos - 80
+		if lookBack < 0 {
+			lookBack = 0
+		}
+		if rel := strings.LastIndexByte(text[lookBack:keyPos], '{'); rel >= 0 {
+			openObj = lookBack + rel
+		}
+		closeRel := strings.IndexByte(w[i:], '}')
+		if openObj < 0 || closeRel < 0 {
+			return "", 0, false
+		}
+		obj := text[openObj : afterKey+i+closeRel+1]
+		var parsed struct {
+			Binary string `json:"$binary"`
+			Type   string `json:"$type"`
+		}
+		if err := json.Unmarshal([]byte(obj), &parsed); err != nil {
+			return "", 0, false
+		}
+		sub, ok := parseMongoUUIDSubType(parsed.Type)
+		if !ok {
+			return "", 0, false
+		}
+		return parsed.Binary, sub, true
+	}
+	return "", 0, false
 }
 
 func httpEndpointKey(req *models.HTTPReq) string {

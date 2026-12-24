@@ -75,6 +75,25 @@ func StagingEpochOf(db MockMemDb) (uint64, bool) {
 	return 0, false
 }
 
+// RecordedSetGenReader is an optional MockMemDb capability returning a
+// monotonic counter that advances ONLY when the staged set's recordings change
+// (new set staging, session reset, or close) — NOT when per-test scopes open
+// or close in keploy mock replay or when only an open test's view ends.
+//
+// Returns 0 when closed or not yet staged, and RestagedGeneration when a held
+// scope's underlying staging has moved.
+type RecordedSetGenReader interface {
+	RecordedSetGen() uint64
+}
+
+// RecordedSetGenOf returns db's recorded-set generation when implemented.
+func RecordedSetGenOf(db MockMemDb) (uint64, bool) {
+	if r, ok := db.(RecordedSetGenReader); ok {
+		return r.RecordedSetGen(), true
+	}
+	return 0, false
+}
+
 // InboundOriginProvider is an optional MockMemDb capability returning the
 // frozen origin index of the currently open test case's inbound request
 // (nil when no inbound request is known, e.g. mock replay without SDK).

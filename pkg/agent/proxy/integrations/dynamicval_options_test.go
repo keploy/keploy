@@ -730,50 +730,55 @@ func TestOriginIndex_MultiRestaging3rd4th5thAndSingleFlight(t *testing.T) {
 	}
 }
 
-// TestOriginIndex_FailClosedEveryDegradedState proves every failure mode fails
-// closed (IsKnownValue and IsKnownRecordedValue return true, never caching a
-// partial/broken index).
+// TestOriginIndex_FailClosedEveryDegradedState proves every failure mode marks
+// opts.IndexIncomplete = true (so MatchValue refuses while MatchValueVerdict
+// can return VerdictUnclear for unknown tokens and VerdictDifferent for plain
+// words, numbers, and known values).
 func TestOriginIndex_FailClosedEveryDegradedState(t *testing.T) {
 	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-	probe := "99999999-e29b-41d4-a716-446655449999"
+	probe := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c51"
+	liveProbe := "f1e4a8c3-6d29-4b5e-a07c-8e3f2b19d460"
 
-	assertFailClosed := func(t *testing.T, label string, opts dynamicval.Options) {
+	assertIncomplete := func(t *testing.T, label string, opts dynamicval.Options) {
 		t.Helper()
-		if !opts.IsKnownValue(probe) || !opts.IsKnownRecordedValue(probe) {
-			t.Fatalf("%s: expected fail-closed (both true), got known=%v recorded=%v", label, opts.IsKnownValue(probe), opts.IsKnownRecordedValue(probe))
+		if !opts.IndexIncomplete {
+			t.Fatalf("%s: expected opts.IndexIncomplete=true", label)
+		}
+		if _, ok := dynamicval.MatchValue(probe, liveProbe, opts); ok {
+			t.Fatalf("%s: MatchValue must return false when IndexIncomplete=true", label)
 		}
 	}
 
 	// 1. nil db
-	assertFailClosed(t, "nil db", DynamicValOptions(nil, recAt))
+	assertIncomplete(t, "nil db", DynamicValOptions(nil, recAt))
 
 	// 2. Store not in exact mode
 	dbNotExact := newExactOriginDB()
 	dbNotExact.exact = false
-	assertFailClosed(t, "ExactServing==false", DynamicValOptions(dbNotExact, recAt))
+	assertIncomplete(t, "ExactServing==false", DynamicValOptions(dbNotExact, recAt))
 
 	// 3. Old proxy / whole == false
 	dbIncomplete := newExactOriginDB()
 	dbIncomplete.whole = false
-	assertFailClosed(t, "whole==false", DynamicValOptions(dbIncomplete, recAt))
+	assertIncomplete(t, "whole==false", DynamicValOptions(dbIncomplete, recAt))
 
 	// 4. Load error mid-range
 	dbLoadErr := newExactOriginDB(&models.Mock{Name: "m1", Kind: models.HTTP})
 	dbLoadErr.loadErrAt = 1
-	assertFailClosed(t, "load error", DynamicValOptions(dbLoadErr, recAt))
+	assertIncomplete(t, "load error", DynamicValOptions(dbLoadErr, recAt))
 
 	// 5. RestagedGeneration / ElsewhereGeneration
 	dbRestaged := newExactOriginDB()
 	dbRestaged.epoch = RestagedGeneration
-	assertFailClosed(t, "RestagedGeneration", DynamicValOptions(dbRestaged, recAt))
+	assertIncomplete(t, "RestagedGeneration", DynamicValOptions(dbRestaged, recAt))
 	dbElsewhere := newExactOriginDB()
 	dbElsewhere.epoch = ElsewhereGeneration
-	assertFailClosed(t, "ElsewhereGeneration", DynamicValOptions(dbElsewhere, recAt))
+	assertIncomplete(t, "ElsewhereGeneration", DynamicValOptions(dbElsewhere, recAt))
 
 	// 6. Unread inbound request (>16 MiB or moved heldScope)
 	dbUnread := newExactOriginDB()
 	dbUnread.inboundUnread = true
-	assertFailClosed(t, "unread inbound", DynamicValOptions(dbUnread, recAt))
+	assertIncomplete(t, "unread inbound", DynamicValOptions(dbUnread, recAt))
 }
 
 // TestOriginIndex_InboundAndAppClockAndProviders verifies inbound request
@@ -1121,8 +1126,12 @@ func TestOriginIndex_SpilledResponseHydrationAndFailClosed(t *testing.T) {
 		return nil, nil, errors.New("spilled blob corrupted")
 	}, 16384, [32]byte{})
 	dbErr := newExactOriginDB(mErr)
-	if !DynamicValOptions(dbErr, recAt).IsKnownValue("brand-new-unseen-777777") {
-		t.Fatal("hydration failure must fail closed")
+	optsErr := DynamicValOptions(dbErr, recAt)
+	if !optsErr.IndexIncomplete {
+		t.Fatal("hydration failure must set IndexIncomplete=true")
+	}
+	if _, _, complete := DynamicValOriginIndex(dbErr); complete {
+		t.Fatal("hydration failure must return complete=false")
 	}
 }
 
@@ -1612,28 +1621,53 @@ func TestOriginIndex_SameMockEchoAndCompressedResponseFailClosed(t *testing.T) {
 		}
 	}
 
-	// Compressed undecoded HTTP response MUST fail closed (complete == false).
-	dbGzip := newExactOriginDB(&models.Mock{
-		Name: "http-gzip-undecoded", Kind: models.HTTP,
+	// Compressed undecoded HTTP response skips ONLY that body (does NOT disable
+	// the whole set's index): DynamicValOriginIndex reports complete=false while
+	// still returning the built setIdx, and DynamicValOptions keeps indexing
+	// remaining mocks + reports the skipped mock in opts.SkippedBodies.
+	otherUUID := "66aa77bb-88cc-4dde-8ff0-112233445566"
+	otherMock := &models.Mock{
+		Name: "http-healthy-peer", Kind: models.HTTP,
 		Spec: models.MockSpec{
-			HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://svc/compressed"},
-			HTTPResp: &models.HTTPResp{
-				StatusCode:    200,
-				Header:        map[string]string{"Content-Encoding": "gzip"},
-				BodyRaw:       []byte{0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02},
-				BodyUndecoded: true,
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/healthy"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"peer_id":"` + otherUUID + `"}`},
+		},
+	}
+	dbGzip := newExactOriginDB(
+		&models.Mock{
+			Name: "http-gzip-undecoded", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://svc/compressed"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode:    200,
+					Header:        map[string]string{"Content-Encoding": "gzip"},
+					BodyRaw:       []byte{0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02},
+					BodyUndecoded: true,
+				},
 			},
 		},
-	})
-	if _, _, complete := DynamicValOriginIndex(dbGzip); complete {
-		t.Fatal("compressed BodyUndecoded HTTP response must fail closed (complete=false)")
+		otherMock,
+	)
+	if setIdx, _, complete := DynamicValOriginIndex(dbGzip); complete || setIdx == nil {
+		t.Fatalf("compressed BodyUndecoded HTTP response must return setIdx!=nil and complete=false, got setIdx=%v complete=%v", setIdx != nil, complete)
 	}
-	if !DynamicValOptions(dbGzip, recAt).IsKnownValue(liveOrderUUID) {
-		t.Fatal("compressed BodyUndecoded HTTP response must fail closed on IsKnownValue")
+	gzipOpts := DynamicValOptions(dbGzip, recAt)
+	if gzipOpts.IndexIncomplete {
+		t.Fatal("single unreadable body must NOT set IndexIncomplete=true for the whole set")
+	}
+	if len(gzipOpts.SkippedBodies) != 1 || gzipOpts.SkippedBodies[0] != "http-gzip-undecoded" {
+		t.Fatalf("expected SkippedBodies=[http-gzip-undecoded], got %v", gzipOpts.SkippedBodies)
+	}
+	if !gzipOpts.IsKnownValue(otherUUID) {
+		t.Fatalf("healthy peer mock UUID %s must stay indexed when another mock has a gzip body", otherUUID)
+	}
+	if gzipOpts.IsKnownValue(liveOrderUUID) {
+		t.Fatal("unseen UUID must NOT be marked known just because another mock's body was gzip-skipped")
 	}
 
 	// BodySkipped HTTP response, BodyRef HTTP request, and compressed
-	// BodyUndecoded HTTP request must all fail closed (complete == false).
+	// BodyUndecoded HTTP request all leave out ONLY that single body, report it
+	// in SkippedBodies, and return complete=false from DynamicValOriginIndex.
 	for _, tc := range []struct {
 		name string
 		mock *models.Mock
@@ -1674,9 +1708,19 @@ func TestOriginIndex_SameMockEchoAndCompressedResponseFailClosed(t *testing.T) {
 			},
 		},
 	} {
-		dbFail := newExactOriginDB(tc.mock)
-		if _, _, complete := DynamicValOriginIndex(dbFail); complete {
-			t.Fatalf("%s must fail closed (complete=false)", tc.name)
+		dbSkip := newExactOriginDB(tc.mock, otherMock)
+		if setIdx, _, complete := DynamicValOriginIndex(dbSkip); complete || setIdx == nil {
+			t.Fatalf("%s must return setIdx!=nil and complete=false, got setIdx=%v complete=%v", tc.name, setIdx != nil, complete)
+		}
+		o := DynamicValOptions(dbSkip, recAt)
+		if o.IndexIncomplete {
+			t.Fatalf("%s must NOT mark IndexIncomplete=true for the whole set", tc.name)
+		}
+		if len(o.SkippedBodies) != 1 || o.SkippedBodies[0] != tc.mock.Name {
+			t.Fatalf("%s: expected SkippedBodies=[%s], got %v", tc.name, tc.mock.Name, o.SkippedBodies)
+		}
+		if !o.IsKnownValue(otherUUID) {
+			t.Fatalf("%s: healthy peer mock UUID must stay indexed", tc.name)
 		}
 	}
 
@@ -1696,5 +1740,647 @@ func TestOriginIndex_SameMockEchoAndCompressedResponseFailClosed(t *testing.T) {
 	})
 	if !DynamicValOptions(dbStream, recAt).IsKnownValue(streamUUID) {
 		t.Fatalf("StreamBody chunk UUID %s must be indexed as FromOutside=true", streamUUID)
+	}
+}
+
+// TestOriginIndex_TimeOrder_PostThenGetAndGetThenPost_HTTP_SQL_Mongo verifies
+// Point 2 across HTTP, SQL (PostgresV3 & MySQL), and MongoDB:
+//   - Test 1 POST/INSERT/insertOne mints U1 at t=1; Test 2 GET/SELECT/find
+//     returns a list containing U1 at t=2 -> FromOutside(U1)==false while
+//     InRecordedSet(U1)==true (even when visited out of timestamp order!).
+//   - Reverse order: GET/SELECT/find returns U2 at t=1; POST/INSERT/insertOne
+//     sends U2 at t=2 -> FromOutside(U2)==true!
+func TestOriginIndex_TimeOrder_PostThenGetAndGetThenPost_HTTP_SQL_Mongo(t *testing.T) {
+	t1 := time.Date(2026, 12, 23, 10, 0, 1, 0, time.UTC)
+	t2 := time.Date(2026, 12, 23, 10, 0, 5, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	u1 := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c01"
+	u1Live := "f1e4a8c3-6d29-4b5e-a07c-8e3f2b19d460"
+	u2 := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d02"
+	u2Live := "4c9a1e72-8f3b-4d61-92e5-3a7c0f8b6d19"
+
+	cases := []struct {
+		name  string
+		mocks []*models.Mock
+	}{
+		{
+			name: "HTTP (POST t1 -> GET list t2, and GET t1 -> POST t2, visited out of order)",
+			mocks: []*models.Mock{
+				// Visited FIRST even though recorded LATER (t2): GET /orders lists U1, POST /pay sends U2.
+				{
+					Name: "http-t2-get-list", Kind: models.HTTP,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t2, ResTimestampMock: t2.Add(5 * time.Millisecond),
+						HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/orders"},
+						HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"orders":[{"id":"` + u1 + `"}]}`},
+					},
+				},
+				{
+					Name: "http-t2-post-u2", Kind: models.HTTP,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t2, ResTimestampMock: t2.Add(5 * time.Millisecond),
+						HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://svc/pay", Body: `{"acct":"` + u2 + `"}`},
+						HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+					},
+				},
+				// Recorded EARLIER (t1): POST /orders mints U1; GET /accounts returns U2.
+				{
+					Name: "http-t1-post-u1", Kind: models.HTTP,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t1, ResTimestampMock: t1.Add(5 * time.Millisecond),
+						HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://svc/orders", Body: `{"id":"` + u1 + `"}`},
+						HTTPResp: &models.HTTPResp{StatusCode: 201, Body: `{"id":"` + u1 + `"}`},
+					},
+				},
+				{
+					Name: "http-t1-get-u2", Kind: models.HTTP,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t1, ResTimestampMock: t1.Add(5 * time.Millisecond),
+						HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/accounts"},
+						HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"acct":"` + u2 + `"}`},
+					},
+				},
+			},
+		},
+		{
+			name: "SQL PostgresV3 (INSERT t1 -> SELECT list t2, and SELECT t1 -> INSERT t2)",
+			mocks: []*models.Mock{
+				{
+					Name: "pg-t2-select-list", Kind: models.PostgresV3,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t2, ResTimestampMock: t2.Add(2 * time.Millisecond),
+						PostgresV3: &models.PostgresV3Spec{
+							Query: &models.PostgresV3QuerySpec{
+								SQLNormalized: "SELECT id FROM orders",
+								Response: &models.PostgresV3Response{
+									Rows: []models.PostgresV3Cells{{{Value: u1}}},
+								},
+							},
+						},
+					},
+				},
+				{
+					Name: "pg-t2-insert-u2", Kind: models.PostgresV3,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t2, ResTimestampMock: t2.Add(2 * time.Millisecond),
+						PostgresV3: &models.PostgresV3Spec{
+							Query: &models.PostgresV3QuerySpec{
+								SQLNormalized: "INSERT INTO audit (acct_id) VALUES ($1)",
+								BindValues:    models.PostgresV3Cells{{Value: u2}},
+								Response:      &models.PostgresV3Response{CommandComplete: "INSERT 0 1"},
+							},
+						},
+					},
+				},
+				{
+					Name: "pg-t1-insert-u1", Kind: models.PostgresV3,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t1, ResTimestampMock: t1.Add(2 * time.Millisecond),
+						PostgresV3: &models.PostgresV3Spec{
+							Query: &models.PostgresV3QuerySpec{
+								SQLNormalized: "INSERT INTO orders (id) VALUES ($1)",
+								BindValues:    models.PostgresV3Cells{{Value: u1}},
+								Response:      &models.PostgresV3Response{CommandComplete: "INSERT 0 1"},
+							},
+						},
+					},
+				},
+				{
+					Name: "pg-t1-select-u2", Kind: models.PostgresV3,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t1, ResTimestampMock: t1.Add(2 * time.Millisecond),
+						PostgresV3: &models.PostgresV3Spec{
+							Query: &models.PostgresV3QuerySpec{
+								SQLNormalized: "SELECT id FROM accounts LIMIT 1",
+								Response: &models.PostgresV3Response{
+									Rows: []models.PostgresV3Cells{{{Value: u2}}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "SQL MySQL (INSERT t1 -> SELECT list t2, and SELECT t1 -> INSERT t2)",
+			mocks: []*models.Mock{
+				{
+					Name: "mysql-t1-insert-u1", Kind: models.MySQL,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t1, ResTimestampMock: t1.Add(2 * time.Millisecond),
+						MySQLRequests: []mysql.Request{{
+							PacketBundle: mysql.PacketBundle{
+								Message: &mysql.QueryPacket{Query: "INSERT INTO orders (id) VALUES ('" + u1 + "')"},
+							},
+						}},
+						MySQLResponses: []mysql.Response{{
+							PacketBundle: mysql.PacketBundle{Message: &mysql.OKPacket{AffectedRows: 1}},
+						}},
+					},
+				},
+				{
+					Name: "mysql-t1-select-u2", Kind: models.MySQL,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t1, ResTimestampMock: t1.Add(2 * time.Millisecond),
+						MySQLRequests: []mysql.Request{{
+							PacketBundle: mysql.PacketBundle{
+								Message: &mysql.QueryPacket{Query: "SELECT id FROM accounts"},
+							},
+						}},
+						MySQLResponses: []mysql.Response{{
+							PacketBundle: mysql.PacketBundle{
+								Message: &mysql.TextResultSet{
+									Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Value: u2}}}},
+								},
+							},
+						}},
+					},
+				},
+				{
+					Name: "mysql-t2-select-list", Kind: models.MySQL,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t2, ResTimestampMock: t2.Add(2 * time.Millisecond),
+						MySQLRequests: []mysql.Request{{
+							PacketBundle: mysql.PacketBundle{
+								Message: &mysql.QueryPacket{Query: "SELECT id FROM orders"},
+							},
+						}},
+						MySQLResponses: []mysql.Response{{
+							PacketBundle: mysql.PacketBundle{
+								Message: &mysql.TextResultSet{
+									Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Value: u1}}}},
+								},
+							},
+						}},
+					},
+				},
+				{
+					Name: "mysql-t2-insert-u2", Kind: models.MySQL,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t2, ResTimestampMock: t2.Add(2 * time.Millisecond),
+						MySQLRequests: []mysql.Request{{
+							PacketBundle: mysql.PacketBundle{
+								Message: &mysql.QueryPacket{Query: "INSERT INTO audit (acct_id) VALUES ('" + u2 + "')"},
+							},
+						}},
+						MySQLResponses: []mysql.Response{{
+							PacketBundle: mysql.PacketBundle{Message: &mysql.OKPacket{AffectedRows: 1}},
+						}},
+					},
+				},
+			},
+		},
+		{
+			name: "MongoDB (insertOne t1 -> find list t2, and find t1 -> insertOne t2)",
+			mocks: []*models.Mock{
+				{
+					Name: "mongo-t2-find-list", Kind: models.Mongo,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t2, ResTimestampMock: t2.Add(2 * time.Millisecond),
+						MongoRequests: []models.MongoRequest{{
+							Message: &models.MongoOpMessage{Sections: []string{`{"find":"orders","$db":"app"}`}},
+						}},
+						MongoResponses: []models.MongoResponse{{
+							Message: &models.MongoOpMessage{Sections: []string{`{"cursor":{"firstBatch":[{"order_id":"` + u1 + `"}]},"ok":1}`}},
+						}},
+					},
+				},
+				{
+					Name: "mongo-t2-insert-u2", Kind: models.Mongo,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t2, ResTimestampMock: t2.Add(2 * time.Millisecond),
+						MongoRequests: []models.MongoRequest{{
+							Message: &models.MongoOpMessage{Sections: []string{`{"insert":"audit","documents":[{"acct":"` + u2 + `"}],"$db":"app"}`}},
+						}},
+						MongoResponses: []models.MongoResponse{{
+							Message: &models.MongoOpMessage{Sections: []string{`{"n":1,"ok":1}`}},
+						}},
+					},
+				},
+				{
+					Name: "mongo-t1-insert-u1", Kind: models.Mongo,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t1, ResTimestampMock: t1.Add(2 * time.Millisecond),
+						MongoRequests: []models.MongoRequest{{
+							Message: &models.MongoOpMessage{Sections: []string{`{"insert":"orders","documents":[{"order_id":"` + u1 + `"}],"$db":"app"}`}},
+						}},
+						MongoResponses: []models.MongoResponse{{
+							Message: &models.MongoOpMessage{Sections: []string{`{"n":1,"ok":1}`}},
+						}},
+					},
+				},
+				{
+					Name: "mongo-t1-find-u2", Kind: models.Mongo,
+					Spec: models.MockSpec{
+						ReqTimestampMock: t1, ResTimestampMock: t1.Add(2 * time.Millisecond),
+						MongoRequests: []models.MongoRequest{{
+							Message: &models.MongoOpMessage{Sections: []string{`{"find":"accounts","$db":"app"}`}},
+						}},
+						MongoResponses: []models.MongoResponse{{
+							Message: &models.MongoOpMessage{Sections: []string{`{"cursor":{"firstBatch":[{"acct":"` + u2 + `"}]},"ok":1}`}},
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newExactOriginDB(tc.mocks...)
+			db.appClock = func(time.Time) (time.Time, bool) { return now, true }
+			opts := DynamicValOptions(db, t1)
+			if opts.IndexIncomplete {
+				t.Fatal("expected complete origin index")
+			}
+			if opts.IsKnownValue(u1) {
+				t.Fatalf("U1 minted at t1 then listed at t2 must have FromOutside=false")
+			}
+			if !opts.IsKnownRecordedValue(u1) {
+				t.Fatalf("U1 must still have InRecordedSet=true")
+			}
+			if _, ok := dynamicval.MatchValue(u1, u1Live, opts); !ok {
+				t.Fatalf("MatchValue refused app-minted U1 -> U1'")
+			}
+			if !opts.IsKnownValue(u2) {
+				t.Fatalf("U2 returned at t1 before request at t2 must have FromOutside=true")
+			}
+			if _, ok := dynamicval.MatchValue(u2, u2Live, opts); ok {
+				t.Fatalf("MatchValue allowed changing outside-origin U2 -> U2'")
+			}
+		})
+	}
+}
+
+// TestOriginIndex_Point3_AWSChunked_SingleBodySkip_AndFailedBuildCached proves:
+//  1. Content-Encoding: aws-chunked S3 upload body is decoded and indexed cleanly.
+//  2. One deflate or gRPC BodySkipped body leaves out ONLY that body while
+//     remaining mocks stay indexed and opts.SkippedBodies names the skipped mock.
+//  3. A failed build (storage load error) is cached per set key so subsequent
+//     calls do 0 rebuilds.
+func TestOriginIndex_Point3_AWSChunked_SingleBodySkip_AndFailedBuildCached(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	// 1. aws-chunked S3 streaming upload (chunk headers + signatures + trailing checksum).
+	s3ReqUUID := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c77"
+	s3RespUUID := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d88"
+	part1 := `{"upload_id":"` + s3ReqUUID + `",`
+	part2 := `"bucket":"assets"}`
+	awsChunkedBody := fmt.Sprintf("%x;chunk-signature=deadbeef01\r\n%s\r\n%x;chunk-signature=deadbeef02\r\n%s\r\n0;chunk-signature=deadbeef03\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n",
+		len(part1), part1, len(part2), part2)
+
+	dbAWS := newExactOriginDB(&models.Mock{
+		Name: "s3-put-chunked", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{
+				Method:        "PUT",
+				URL:           "https://s3.us-east-1.amazonaws.com/assets/doc.json",
+				Header:        map[string]string{"Content-Encoding": "aws-chunked"},
+				BodyRaw:       []byte(awsChunkedBody),
+				BodyUndecoded: true,
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Body:       `{"etag_ref":"` + s3RespUUID + `"}`,
+			},
+		},
+	})
+	if setIdx, _, complete := DynamicValOriginIndex(dbAWS); !complete || setIdx == nil {
+		t.Fatalf("aws-chunked upload must build a complete index, got complete=%v setIdx=%v", complete, setIdx != nil)
+	}
+	awsOpts := DynamicValOptions(dbAWS, recAt)
+	if awsOpts.IndexIncomplete || len(awsOpts.SkippedBodies) != 0 {
+		t.Fatalf("aws-chunked must not report incomplete or skipped bodies: incomplete=%v skipped=%v", awsOpts.IndexIncomplete, awsOpts.SkippedBodies)
+	}
+	if !awsOpts.IsKnownRecordedValue(s3ReqUUID) {
+		t.Fatalf("UUID %s inside aws-chunked upload body missed in InRecordedSet", s3ReqUUID)
+	}
+	if awsOpts.IsKnownValue(s3ReqUUID) {
+		t.Fatalf("request-only UUID %s inside aws-chunked body must have FromOutside=false", s3ReqUUID)
+	}
+	if !awsOpts.IsKnownValue(s3RespUUID) {
+		t.Fatalf("response UUID %s missed in FromOutside", s3RespUUID)
+	}
+
+	// 2. Single deflate body + single gRPC BodySkipped body leave out ONLY those
+	// bodies while another mock's UUID still matches and SkippedBodies names both.
+	goodAnsUUID := "c5a0e43a-7b2d-4e5c-a13f-4f8a1c2d6e99"
+	goodReqUUID := "d6b1f54b-6c1e-4d4d-b24a-5a9b2d3e7f99"
+	liveGoodReq := "2f7c9a64-1e8b-4a35-9d12-6e4b8c0f3a75"
+	dbPartial := newExactOriginDB(
+		&models.Mock{
+			Name: "nr-deflate-post", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method:        "POST",
+					URL:           "https://collector.newrelic.com/ingest",
+					Header:        map[string]string{"Content-Encoding": "deflate"},
+					BodyRaw:       []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01},
+					BodyUndecoded: true,
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 202, Body: `{"accepted":true}`},
+			},
+		},
+		&models.Mock{
+			Name: "grpc-huge-stream", Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				GRPCReq:  &models.GrpcReq{Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/svc.Files/Download"}}},
+				GRPCResp: &models.GrpcResp{BodySkipped: true, BodySize: 5 << 20},
+			},
+		},
+		&models.Mock{
+			Name: "orders-create", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://svc/orders", Body: `{"client_id":"` + goodReqUUID + `"}`},
+				HTTPResp: &models.HTTPResp{StatusCode: 201, Body: `{"server_id":"` + goodAnsUUID + `"}`},
+			},
+		},
+	)
+	partialOpts := DynamicValOptions(dbPartial, recAt)
+	if partialOpts.IndexIncomplete {
+		t.Fatal("single skipped bodies must NOT mark IndexIncomplete=true")
+	}
+	if len(partialOpts.SkippedBodies) != 2 || partialOpts.SkippedBodies[0] != "nr-deflate-post" || partialOpts.SkippedBodies[1] != "grpc-huge-stream" {
+		t.Fatalf("unexpected SkippedBodies: %v", partialOpts.SkippedBodies)
+	}
+	if !partialOpts.IsKnownValue(goodAnsUUID) {
+		t.Fatal("healthy mock answer UUID lost when peer mocks had skipped bodies")
+	}
+	if _, ok := dynamicval.MatchValue(goodReqUUID, liveGoodReq, partialOpts); !ok {
+		t.Fatal("healthy mock app-minted UUID refused when peer mocks had skipped bodies")
+	}
+
+	// 3. Failed build is cached per set key so 2nd & 3rd calls do 0 rebuilds.
+	dbFail := newExactOriginDB(&models.Mock{Name: "broken-disk-mock", Kind: models.HTTP})
+	dbFail.loadErrAt = 1
+	for i := 0; i < 5; i++ {
+		o := DynamicValOptions(dbFail, recAt)
+		if !o.IndexIncomplete {
+			t.Fatalf("call %d: expected IndexIncomplete=true on load error", i+1)
+		}
+	}
+	if got := dbFail.rangeCalls.Load(); got != 1 {
+		t.Fatalf("failed build was NOT cached: rangeCalls=%d, want 1", got)
+	}
+	// Restaging to a healthy set invalidates the cached failure and succeeds.
+	dbFail.loadErrAt = 0
+	dbFail.restage(&models.Mock{
+		Name: "recovered-mock", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/ok"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + goodAnsUUID + `"}`},
+		},
+	})
+	recOpts := DynamicValOptions(dbFail, recAt)
+	if recOpts.IndexIncomplete || !recOpts.IsKnownValue(goodAnsUUID) {
+		t.Fatalf("restage after cached failure did not rebuild cleanly: incomplete=%v known=%v", recOpts.IndexIncomplete, recOpts.IsKnownValue(goodAnsUUID))
+	}
+	if got := dbFail.rangeCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 total rangeCalls (1 cached fail + 1 healthy restage), got %d", got)
+	}
+}
+
+// TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys
+// verifies every Point 6 origin-indexing case end to end.
+func TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	uuidA := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c11"
+	uuidB := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d22"
+	uuidC := "c5a0e43a-7b2d-4e5c-a13f-4f8a1c2d6e33"
+	uuidBuyer := "11223344-5566-4777-8888-99aabbccddee"
+	uuidSeller := "22334455-6677-4888-9999-aabbccddeeff"
+	uuidPGArray := "33445566-7788-4999-aaaa-bbccddeeff00"
+	uuidMongo04 := "44556677-8899-4aaa-bbbb-ccddeeff0011"
+	uuidMongo03CS := "55667788-99aa-4bbb-8ccc-ddeeff001122"
+	uuidMongo03JV := "66778899-aabb-4ccc-9ddd-eeff00112233"
+	uuidJDK := "778899aa-bbcc-4ddd-aeee-ff0011223344"
+	uuidMapKey := "8899aabb-ccdd-4eee-bfff-001122334455"
+
+	buyerBytes := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x77, 0x88, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	sellerArr := [16]byte{0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x48, 0x88, 0x99, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	pgArrElem := [16]byte{0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x49, 0x99, 0xaa, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00}
+
+	// Mongo subtype 04 (RFC 4122 big-endian).
+	mongo04Raw := []byte{0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x4a, 0xaa, 0xbb, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11}
+	mongo04B64 := base64.StdEncoding.EncodeToString(mongo04Raw)
+	// Mongo subtype 03 C# byte-swapped (bytes [0..3], [4..5], [6..7] reversed).
+	mongo03CSRaw := []byte{0x88, 0x77, 0x66, 0x55, 0xaa, 0x99, 0xbb, 0x4b, 0x8c, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22}
+	mongo03CSB64 := base64.StdEncoding.EncodeToString(mongo03CSRaw)
+	// Mongo subtype 03 Java byte-swapped (MSB [0..7] reversed, LSB [8..15] reversed).
+	mongo03JVRaw := []byte{0xcc, 0x4c, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x33, 0x22, 0x11, 0x00, 0xff, 0xee, 0xdd, 0x9d}
+	mongo03JVB64 := base64.StdEncoding.EncodeToString(mongo03JVRaw)
+
+	// Inbound JWT (sub=UUID-A, tenant_id=UUID-B) + Pub/Sub push base64 JSON (order_id=UUID-C).
+	jwtHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	jwtPay := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"` + uuidA + `","tenant_id":"` + uuidB + `"}`))
+	pubsubB64 := base64.StdEncoding.EncodeToString([]byte(`{"order_id":"` + uuidC + `"}`))
+	inb := dynamicval.NewKnownSet()
+	inb.AddInboundTokensFromText("Bearer " + jwtHdr + "." + jwtPay + ".sig123456")
+	inb.AddInboundTokensFromText(`{"message":{"data":"` + pubsubB64 + `"}}`)
+	inb.Freeze()
+
+	db := newExactOriginDB(
+		// MySQL BINARY(16) buyer ([]byte len 16) & seller ([16]byte).
+		&models.Mock{
+			Name: "mysql-binary16", Kind: models.MySQL,
+			Spec: models.MockSpec{
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "SELECT buyer_id, seller_id FROM trades"}},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.BinaryProtocolResultSet{
+							Rows: []*mysql.BinaryRow{{
+								Values: []mysql.ColumnEntry{
+									{Name: "buyer_id", Value: buyerBytes},
+									{Name: "seller_id", Value: sellerArr},
+								},
+							}},
+						},
+					},
+				}},
+			},
+		},
+		// Postgres uuid[] ([][16]byte) + map key UUID.
+		&models.Mock{
+			Name: "pg-uuid-array-and-mapkey", Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "SELECT ids, meta FROM docs",
+						Response: &models.PostgresV3Response{
+							Rows: []models.PostgresV3Cells{
+								{
+									{Value: [][16]byte{pgArrElem}},
+									{Value: map[string]interface{}{uuidMapKey: "active"}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		// Mongo $binary subtype 04 (v2) + subtype 03 C# (v2) + subtype 03 Java (v1 $type).
+		&models.Mock{
+			Name: "mongo-binary-uuids", Kind: models.Mongo,
+			Spec: models.MockSpec{
+				MongoRequests: []models.MongoRequest{{
+					Message: &models.MongoOpMessage{Sections: []string{`{"find":"wallets","$db":"app"}`}},
+				}},
+				MongoResponses: []models.MongoResponse{{
+					Message: &models.MongoOpMessage{
+						Sections: []string{
+							`{ SectionSingle msg: {"cursor":{"firstBatch":[` +
+								`{"id4":{"$binary":{"base64":"` + mongo04B64 + `","subType":"04"}}},` +
+								`{"id3cs":{"$binary":{"base64":"` + mongo03CSB64 + `","subType":"03"}}},` +
+								`{"id3jv":{"$binary":"` + mongo03JVB64 + `","$type":"03"}}` +
+								`]},"ok":1} }`,
+						},
+					},
+				}},
+			},
+		},
+		// Redis / Generic binary frame carrying JDK-serialised length-prefixed $<uuid>.
+		&models.Mock{
+			Name: "redis-jdk-uuid", Kind: models.REDIS,
+			Spec: models.MockSpec{
+				GenericResponses: []models.Payload{{
+					Message: []models.OutputBinary{{
+						Type: "binary",
+						Data: base64.StdEncoding.EncodeToString([]byte("\xac\xed\x00\x05t\x00$" + uuidJDK)),
+					}},
+				}},
+			},
+		},
+	)
+	db.inbound = inb
+
+	opts := DynamicValOptions(db, recAt)
+	if opts.IndexIncomplete {
+		t.Fatal("expected complete origin index")
+	}
+
+	mustBeOutside := []struct {
+		label, val string
+	}{
+		{"inbound JWT sub", uuidA},
+		{"inbound JWT tenant_id", uuidB},
+		{"Pub/Sub base64 JSON order_id", uuidC},
+		{"MySQL BINARY(16) []byte buyer", uuidBuyer},
+		{"MySQL BINARY(16) [16]byte seller", uuidSeller},
+		{"Postgres uuid[] [][16]byte", uuidPGArray},
+		{"Mongo $binary subtype 04", uuidMongo04},
+		{"Mongo $binary subtype 03 C# byte-swapped", uuidMongo03CS},
+		{"Mongo $binary subtype 03 Java byte-swapped (v1 $type)", uuidMongo03JV},
+		{"JDK length-prefixed $<uuid>", uuidJDK},
+		{"map key UUID", uuidMapKey},
+	}
+	for _, item := range mustBeOutside {
+		if !opts.IsKnownValue(item.val) {
+			t.Fatalf("%s (%s) missed in FromOutside", item.label, item.val)
+		}
+	}
+
+	// Swaps must all be refused by MatchValue.
+	if _, ok := dynamicval.MatchValue(uuidB, uuidA, opts); ok {
+		t.Fatal("swapping inbound JWT tenant_id for sub must be refused")
+	}
+	if _, ok := dynamicval.MatchValue(uuidBuyer, uuidSeller, opts); ok {
+		t.Fatal("swapping MySQL BINARY(16) buyer for seller must be refused")
+	}
+	if _, ok := dynamicval.MatchValue(uuidMongo04, uuidMongo03CS, opts); ok {
+		t.Fatal("swapping Mongo $binary subtype 04 for subtype 03 UUID must be refused")
+	}
+}
+
+type panickingOriginDB struct {
+	*stubOriginDB
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *panickingOriginDB) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	close(p.started)
+	<-p.release
+	panic("simulated decoder panic")
+}
+
+// TestOriginIndex_Point7_PanicRecovery_AndScratchShrink proves:
+//  1. A panic inside buildOriginIndex cleans up inFlight and wakes concurrent
+//     waiters with IndexIncomplete=true (never deadlocking on <-f.done).
+//  2. A huge mock exceeding maxScratchKnownSetLen (16384) shrinks scratch sets
+//     so subsequent small mocks don't retain the huge backing map.
+func TestOriginIndex_Point7_PanicRecovery_AndScratchShrink(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	// 1. Panic recovery wakes waiting goroutine cleanly.
+	pdb := &panickingOriginDB{
+		stubOriginDB: newExactOriginDB(),
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	var panicked atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			if recover() != nil {
+				panicked.Store(true)
+			}
+		}()
+		_ = DynamicValOptions(pdb, recAt)
+	}()
+	<-pdb.started
+	waiterDone := make(chan dynamicval.Options, 1)
+	go func() {
+		waiterDone <- DynamicValOptions(pdb, recAt)
+	}()
+	// Let waiter enter c.inFlight wait, then release panic.
+	time.Sleep(10 * time.Millisecond)
+	close(pdb.release)
+	wg.Wait()
+	if !panicked.Load() {
+		t.Fatal("expected build goroutine to observe panic")
+	}
+	waiterOpts := <-waiterDone
+	if !waiterOpts.IndexIncomplete {
+		t.Fatal("waiter woken from panicked build must receive IndexIncomplete=true")
+	}
+
+	// 2. Giant mock (> 16384 distinct hashes) followed by a small mock builds cleanly.
+	var giant strings.Builder
+	giant.Grow(20000 * 14)
+	giant.WriteByte('[')
+	for i := 0; i < 20000; i++ {
+		if i > 0 {
+			giant.WriteByte(',')
+		}
+		fmt.Fprintf(&giant, `"tok_%07d"`, i)
+	}
+	giant.WriteByte(']')
+	smallUUID := "550e8400-e29b-41d4-a716-446655449876"
+	dbShrink := newExactOriginDB(
+		&models.Mock{
+			Name: "giant-20k-tokens", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/giant"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: giant.String()},
+			},
+		},
+		&models.Mock{
+			Name: "small-after-giant", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/small"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + smallUUID + `"}`},
+			},
+		},
+	)
+	optsShrink := DynamicValOptions(dbShrink, recAt)
+	if optsShrink.IndexIncomplete || !optsShrink.IsKnownValue(smallUUID) || !optsShrink.IsKnownValue("tok_0019999") {
+		t.Fatalf("scratch shrink test failed: incomplete=%v small=%v giantTail=%v",
+			optsShrink.IndexIncomplete, optsShrink.IsKnownValue(smallUUID), optsShrink.IsKnownValue("tok_0019999"))
 	}
 }

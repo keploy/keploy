@@ -2,7 +2,10 @@ package proxy
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,10 +69,10 @@ func TestOriginIndex_MockManagerDiskMocksHeldAndScoped(t *testing.T) {
 	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 	defer mm.Close()
 
-	// Without SetRecordedAll (simulating an old proxy), DynamicValOptions fails closed.
+	// Without SetRecordedAll (simulating an old proxy), DynamicValOptions marks IndexIncomplete.
 	mm.ServeExactPool(models.PoolKeyNone, nil)
-	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue("unseen-xyz-999999") {
-		t.Fatal("without SetRecordedAll, DynamicValOptions must fail closed")
+	if !integrations.DynamicValOptions(mm, recAt).IndexIncomplete {
+		t.Fatal("without SetRecordedAll, DynamicValOptions must report IndexIncomplete=true")
 	}
 
 	// Install complete-set source via DiskMocks.RangeAll and stage once.
@@ -148,14 +151,18 @@ func TestOriginIndex_MockManagerDiskMocksHeldAndScoped(t *testing.T) {
 		t.Fatalf("origin index rebuilt across consume/test transitions: builds=%d, want 1", builds)
 	}
 
-	// Unread inbound fails closed.
+	// Unread inbound marks IndexIncomplete while retaining set-wide known values.
 	p.SetInboundTestRequest(&models.TestRequest{Test: "test-3", Unread: "body > 16 MiB"})
-	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue("brand-new-unseen-999999") {
-		t.Fatal("unread inbound request must fail closed")
+	unreadOpts := integrations.DynamicValOptions(mm, recAt)
+	if !unreadOpts.IndexIncomplete {
+		t.Fatal("unread inbound request must mark IndexIncomplete=true")
+	}
+	if !unreadOpts.IsKnownValue(ansHTTP) {
+		t.Fatal("unread inbound request must still preserve set-wide known answer values")
 	}
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 
-	// heldScope pinned to current epoch works, then fails closed after restage.
+	// heldScope pinned to current epoch works, then marks IndexIncomplete after restage.
 	held, restaged := mm.HoldToRound(integrations.NewCallRound(mm.stagingEpoch.Load(), nil))
 	if restaged() {
 		t.Fatal("fresh heldScope unexpectedly marked restaged")
@@ -163,10 +170,10 @@ func TestOriginIndex_MockManagerDiskMocksHeldAndScoped(t *testing.T) {
 	if !integrations.DynamicValOptions(held, recAt).IsKnownValue(ansHTTP) {
 		t.Fatal("active heldScope missed origin value")
 	}
-	// Trigger a restage -> heldScope must now fail closed!
+	// Trigger a restage -> heldScope must now report IndexIncomplete=true!
 	mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
-	if !integrations.DynamicValOptions(held, recAt).IsKnownValue("brand-new-unseen-888888") {
-		t.Fatal("restaged heldScope must fail closed")
+	if !integrations.DynamicValOptions(held, recAt).IndexIncomplete {
+		t.Fatal("restaged heldScope must report IndexIncomplete=true")
 	}
 
 	// Proxy.SetAppClock set BEFORE setMockManager propagates to the new MockManager.
@@ -179,10 +186,10 @@ func TestOriginIndex_MockManagerDiskMocksHeldAndScoped(t *testing.T) {
 		t.Fatalf("pre-manager Proxy.SetAppClock failed to propagate: got %v (%s), want %v (IST)", got, got.Location(), frozenNow)
 	}
 
-	// Closing MockManager invalidates the index and fails closed.
+	// Closing MockManager invalidates the index and reports IndexIncomplete=true.
 	mm.Close()
-	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue("brand-new-unseen-777777") {
-		t.Fatal("closed MockManager must fail closed")
+	if !integrations.DynamicValOptions(mm, recAt).IndexIncomplete {
+		t.Fatal("closed MockManager must report IndexIncomplete=true")
 	}
 }
 
@@ -567,17 +574,17 @@ func TestOriginIndex_MockManagerCloseAndMidEpochWindowSlideRearm(t *testing.T) {
 	if ep, ok := integrations.StagingEpochOf(held); !ok || ep != 0 {
 		t.Fatalf("closed heldScope must return StagingEpoch()==0, got %d (ok=%v)", ep, ok)
 	}
-	// After Close, DynamicValOptions fails closed (IsKnownValue == true for all).
-	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue("never-seen-token-999") {
-		t.Fatal("closed MockManager must fail closed")
+	// After Close, DynamicValOptions reports IndexIncomplete=true.
+	if !integrations.DynamicValOptions(mm, recAt).IndexIncomplete {
+		t.Fatal("closed MockManager must report IndexIncomplete=true")
 	}
-	if !integrations.DynamicValOptions(held, recAt).IsKnownValue("never-seen-token-999") {
-		t.Fatal("closed heldScope must fail closed")
+	if !integrations.DynamicValOptions(held, recAt).IndexIncomplete {
+		t.Fatal("closed heldScope must report IndexIncomplete=true")
 	}
 
 	// Cold-cache regression: warm DynamicValOptions FIRST through HoldToRound
 	// (heldScope, never mm first), then call mm.Close() — must NOT recurse
-	// into stack overflow and must fail closed afterwards.
+	// into stack overflow and must report IndexIncomplete=true afterwards.
 	mmCold := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 	mmCold.SetRecordedAll(src)
 	mmCold.SetMocksWithWindow(current, nil, models.BaseTime, time.Now())
@@ -590,8 +597,8 @@ func TestOriginIndex_MockManagerCloseAndMidEpochWindowSlideRearm(t *testing.T) {
 	if ep, ok := integrations.StagingEpochOf(heldCold); !ok || ep != 0 {
 		t.Fatalf("closed cold heldScope must return StagingEpoch()==0, got %d (ok=%v)", ep, ok)
 	}
-	if !integrations.DynamicValOptions(heldCold, recAt).IsKnownValue("never-seen-token-999") {
-		t.Fatal("closed cold heldScope must fail closed")
+	if !integrations.DynamicValOptions(heldCold, recAt).IndexIncomplete {
+		t.Fatal("closed cold heldScope must report IndexIncomplete=true")
 	}
 
 	// Non-windowed SetFilteredMocks must bump StagingEpoch from 0 so exact
@@ -734,9 +741,9 @@ func TestOriginIndex_MockReplayExactMatchingArmedCoversMySQLTimeAndUUID(t *testi
 	mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
 	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 
-	// Before SetExactMatching(true): neither ExactServing nor ExactMatchingArmed -> fail closed.
-	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue(recClientUUID) {
-		t.Fatal("disarmed store without ExactServing must fail closed")
+	// Before SetExactMatching(true): neither ExactServing nor ExactMatchingArmed -> IndexIncomplete.
+	if !integrations.DynamicValOptions(mm, recAt).IndexIncomplete {
+		t.Fatal("disarmed store without ExactServing must report IndexIncomplete=true")
 	}
 
 	// Arm mock-replay exact matching (ExactServing stays false!).
@@ -762,9 +769,351 @@ func TestOriginIndex_MockReplayExactMatchingArmedCoversMySQLTimeAndUUID(t *testi
 		t.Fatal("mock replay: MatchValue allowed changing DB-returned SELECT UUID")
 	}
 
-	// Disarming fails closed again.
+	// Disarming reports IndexIncomplete again.
 	mm.SetExactMatching(false)
-	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue(recClientUUID) {
-		t.Fatal("disarmed store after SetExactMatching(false) must fail closed")
+	if !integrations.DynamicValOptions(mm, recAt).IndexIncomplete {
+		t.Fatal("disarmed store after SetExactMatching(false) must report IndexIncomplete=true")
+	}
+}
+
+// TestOriginIndex_MockReplay3ScopesBuildsOnce proves Point 5:
+// In keploy mock replay, opening and closing 3 test scopes via
+// SetScopeMocksWithReplaced moves StagingEpoch on every begin and end, but
+// RecordedSetGen stays unchanged so the set-wide origin index is built ONCE
+// (builds == 1). ResetForReplaySession clears recordedAll, bumps RecordedSetGen,
+// and releases the cached origin index.
+func TestOriginIndex_MockReplay3ScopesBuildsOnce(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	ans1 := "550e8400-e29b-41d4-a716-446655443001"
+	ans2 := "550e8400-e29b-41d4-a716-446655443002"
+	ans3 := "550e8400-e29b-41d4-a716-446655443003"
+	req1 := "660e8400-e29b-41d4-a716-446655443001"
+
+	mk := func(name, reqID, ansID string) *models.Mock {
+		return &models.Mock{
+			Name: name, Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://svc/" + name, Body: `{"r":"` + reqID + `"}`},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"a":"` + ansID + `"}`},
+			},
+		}
+	}
+	allMocks := []*models.Mock{
+		mk("scope-1", req1, ans1),
+		mk("scope-2", req1, ans2),
+		mk("scope-3", req1, ans3),
+	}
+
+	var builds atomic.Int64
+	src := func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		builds.Add(1)
+		for _, m := range allMocks {
+			m := m
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	}
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
+	mm.SetRecordedAll(src)
+	mm.SetMocksWithWindow(allMocks, nil, models.BaseTime, time.Now())
+	mm.SetExactMatching(true)
+
+	initialGen := mm.RecordedSetGen()
+	if initialGen == 0 {
+		t.Fatal("initial SetMocksWithWindow(BaseTime) must bump RecordedSetGen > 0")
+	}
+
+	// Warm index before scope 1.
+	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue(ans1) {
+		t.Fatal("pre-scope lookup missed ans1")
+	}
+
+	// Open & close 3 mock-replay scopes: StagingEpoch advances on every begin/end,
+	// RecordedSetGen MUST NOT move, and builds MUST remain 1.
+	startEpoch := mm.StagingEpoch()
+	for i, m := range allMocks {
+		mm.SetScopeMocksWithReplaced([]*models.Mock{m.DeepCopy()}, nil, true, nil)
+		optsOpen := integrations.DynamicValOptions(mm, recAt)
+		if optsOpen.IndexIncomplete || !optsOpen.IsKnownValue(ans1) || !optsOpen.IsKnownValue(ans2) || !optsOpen.IsKnownValue(ans3) {
+			t.Fatalf("scope %d open: lost set-wide answer values", i+1)
+		}
+		if optsOpen.IsKnownValue(req1) || !optsOpen.IsKnownRecordedValue(req1) {
+			t.Fatalf("scope %d open: wrong req1 classification", i+1)
+		}
+
+		mm.SetScopeMocksWithReplaced(allMocks, nil, false, nil)
+		optsClosed := integrations.DynamicValOptions(mm, recAt)
+		if optsClosed.IndexIncomplete || !optsClosed.IsKnownValue(ans3) {
+			t.Fatalf("scope %d close: lost set-wide answer values", i+1)
+		}
+	}
+	if mm.StagingEpoch() <= startEpoch {
+		t.Fatalf("expected StagingEpoch to advance across 3 scopes: start=%d end=%d", startEpoch, mm.StagingEpoch())
+	}
+	if mm.RecordedSetGen() != initialGen {
+		t.Fatalf("RecordedSetGen moved across mock-replay scopes: start=%d end=%d", initialGen, mm.RecordedSetGen())
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("origin index rebuilt across 3 mock-replay scopes: builds=%d, want 1", got)
+	}
+
+	// ResetForReplaySession clears recordedAll, bumps RecordedSetGen, and releases
+	// the cached origin index immediately.
+	mm.ResetForReplaySession()
+	if mm.RecordedSetGen() <= initialGen {
+		t.Fatalf("ResetForReplaySession did not bump RecordedSetGen: got %d, prev %d", mm.RecordedSetGen(), initialGen)
+	}
+	if !integrations.DynamicValOptions(mm, recAt).IndexIncomplete {
+		t.Fatal("after ResetForReplaySession (recordedAll cleared), DynamicValOptions must report IndexIncomplete=true")
+	}
+}
+
+// TestOriginIndex_HeldScopeViewEndKeepsFinishedBuild verifies Point 7:
+// when a call is held via HoldToRound and the open test's view ends (moving
+// heldScope into elsewhere() while the underlying set's RecordedSetGen has NOT
+// changed), heldScope.RecordedSetGen() keeps returning the set's generation so
+// a finished set-wide origin index build is NOT thrown away.
+func TestOriginIndex_HeldScopeViewEndKeepsFinishedBuild(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	ansVal := "550e8400-e29b-41d4-a716-446655447901"
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var builds atomic.Int64
+
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		if builds.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		mk := &models.Mock{
+			Name: "m-view-end", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/v"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + ansVal + `"}`},
+			},
+		}
+		visit(mk.Name, func() (*models.Mock, error) { return mk, nil })
+		return nil
+	})
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
+	mm.ServeExactTest("test-1", nil)
+
+	held, _ := mm.HoldToRound(integrations.MarkCallRound(mm))
+	done := make(chan dynamicval.Options, 1)
+	go func() {
+		done <- integrations.DynamicValOptions(held, recAt)
+	}()
+	<-started
+	// End test-1's view while the origin index build is still running (same set,
+	// no restaging!): held.elsewhere() becomes true, but RecordedSetGen stays constant.
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	close(release)
+
+	opts := <-done
+	if opts.IndexIncomplete || !opts.IsKnownValue(ansVal) {
+		t.Fatalf("finished build was thrown away when only the test view ended: incomplete=%v known=%v",
+			opts.IndexIncomplete, opts.IsKnownValue(ansVal))
+	}
+	// A subsequent lookup on mm MUST reuse the cached build (builds == 1).
+	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue(ansVal) {
+		t.Fatal("subsequent lookup on mm missed ansVal")
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("expected finished build to be cached and reused (builds=1), got %d", got)
+	}
+}
+
+// TestOriginIndex_DiskMocks20kRealistic2KB_SpeedAndPeakMemory benchmarks the
+// real DiskMocks path with 20,000 recordings each having realistic ~2 KB JSON
+// request and response bodies, comparing baseline DiskMocks reads (v3.8.9 path)
+// against DynamicValOriginIndex build + 100 lookups and logging DISK_20K_2KB_ROW.
+func TestOriginIndex_DiskMocks20kRealistic2KB_SpeedAndPeakMemory(t *testing.T) {
+	const total = 20_000
+	baseTime := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	dm, err := NewDiskMocks(zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	defer func() { _ = dm.Close() }()
+
+	// Realistic ~2 KB e-commerce order JSON template with repeated schema keys
+	// and per-recording unique UUIDs + timestamps.
+	const itemsPad = `[{"sku":"SKU-ALPHA-001","name":"Wireless Ergonomic Mechanical Keyboard","qty":2,"unit_price_cents":12999,"category":"peripherals","warehouse":"us-east-1a"},{"sku":"SKU-BETA-002","name":"UltraWide 34 Inch Curved Monitor","qty":1,"unit_price_cents":54900,"category":"displays","warehouse":"us-east-1b"},{"sku":"SKU-GAMMA-003","name":"USB-C Thunderbolt 4 Docking Station","qty":1,"unit_price_cents":24950,"category":"accessories","warehouse":"us-west-2a"},{"sku":"SKU-DELTA-004","name":"Noise Cancelling Studio Headphones","qty":3,"unit_price_cents":19900,"category":"audio","warehouse":"eu-west-1a"},{"sku":"SKU-EPSILON-005","name":"Adjustable Aluminum Laptop Stand","qty":2,"unit_price_cents":5900,"category":"furniture","warehouse":"us-east-1a"},{"sku":"SKU-ZETA-006","name":"Braided USB-C 240W Charging Cable 2m","qty":4,"unit_price_cents":1999,"category":"cables","warehouse":"us-east-1a"}]`
+	const metaPad = `{"shipping_address":{"line1":"742 Evergreen Terrace Suite 400","city":"Springfield","state":"IL","postal_code":"62704","country":"US"},"billing_address":{"line1":"742 Evergreen Terrace Suite 400","city":"Springfield","state":"IL","postal_code":"62704","country":"US"},"payment_method":{"type":"card","brand":"visa","last4":"4242","exp_month":12,"exp_year":2029},"currency":"USD","subtotal_cents":160344,"tax_cents":12827,"shipping_cents":0,"total_cents":173171,"channel":"web","locale":"en-US","notes":"leave package at front reception desk during business hours"}`
+
+	for i := 0; i < total; i++ {
+		ts := baseTime.Add(time.Duration(i) * time.Millisecond)
+		reqUUID := fmt.Sprintf("660e8400-e29b-41d4-a716-%012d", i)
+		ansUUID := fmt.Sprintf("550e8400-e29b-41d4-a716-%012d", i)
+		traceUUID := fmt.Sprintf("770e8400-e29b-41d4-a716-%012d", i)
+		reqBody := fmt.Sprintf(`{"client_order_id":"%s","trace_id":"%s","customer_tier":"enterprise","items":%s,"meta":%s}`, reqUUID, traceUUID, itemsPad, metaPad)
+		respBody := fmt.Sprintf(`{"server_order_id":"%s","status":"confirmed","fulfillment_center":"us-east-1","items":%s,"meta":%s}`, ansUUID, itemsPad, metaPad)
+		mk := &models.Mock{
+			Name: fmt.Sprintf("disk-order-%05d", i),
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(500 * time.Microsecond),
+				HTTPReq: &models.HTTPReq{
+					Method: "POST",
+					URL:    "https://orders.internal/v1/orders",
+					Header: map[string]string{"Content-Type": "application/json", "X-Request-Id": traceUUID},
+					Body:   reqBody,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 201,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       respBody,
+				},
+			},
+		}
+		if err := dm.Add(mk); err != nil {
+			t.Fatalf("dm.Add(%d): %v", i, err)
+		}
+	}
+	dm.Finalize()
+
+	samplePeak := func(fn func()) (dur time.Duration, peakAlloc, peakInuse, afterAlloc uint64) {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		peakAlloc = ms.HeapAlloc
+		peakInuse = ms.HeapInuse
+
+		stop := make(chan struct{})
+		sampled := make(chan struct{})
+		go func() {
+			defer close(sampled)
+			var cur runtime.MemStats
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					runtime.ReadMemStats(&cur)
+					if cur.HeapAlloc > peakAlloc {
+						peakAlloc = cur.HeapAlloc
+					}
+					if cur.HeapInuse > peakInuse {
+						peakInuse = cur.HeapInuse
+					}
+				}
+			}
+		}()
+
+		start := time.Now()
+		fn()
+		dur = time.Since(start)
+		close(stop)
+		<-sampled
+
+		runtime.ReadMemStats(&ms)
+		if ms.HeapAlloc > peakAlloc {
+			peakAlloc = ms.HeapAlloc
+		}
+		if ms.HeapInuse > peakInuse {
+			peakInuse = ms.HeapInuse
+		}
+		runtime.GC()
+		runtime.GC()
+		runtime.ReadMemStats(&ms)
+		afterAlloc = ms.HeapAlloc
+		return dur, peakAlloc, peakInuse, afterAlloc
+	}
+
+	// 1. Baseline (simulating v3.8.9): stream/decode all 20,000 recordings from DiskMocks.
+	var baseCount int
+	baseDur, basePeakAlloc, basePeakInuse, baseAfterAlloc := samplePeak(func() {
+		if err := dm.RangeAll(func(_ string, load func() (*models.Mock, error)) bool {
+			m, lerr := load()
+			if lerr != nil {
+				t.Errorf("baseline load: %v", lerr)
+				return false
+			}
+			if m != nil && m.HasSpilledResponse() {
+				cp := m.ShallowCopy()
+				if herr := cp.HydrateResponse(); herr != nil {
+					t.Errorf("baseline hydrate: %v", herr)
+					return false
+				}
+			}
+			baseCount++
+			return true
+		}); err != nil {
+			t.Errorf("baseline RangeAll: %v", err)
+		}
+	})
+	if baseCount != total {
+		t.Fatalf("baseline read %d mocks, want %d", baseCount, total)
+	}
+
+	// 2. Origin index build + 100 lookups through real MockManager + DiskMocks.
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mm.Close()
+	mm.SetRecordedAll(dm.RangeAll)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+
+	var setIdx *dynamicval.KnownSet
+	originDur, originPeakAlloc, originPeakInuse, retainedAlloc := samplePeak(func() {
+		var complete bool
+		setIdx, _, complete = integrations.DynamicValOriginIndex(mm)
+		if !complete || setIdx == nil {
+			t.Errorf("DynamicValOriginIndex failed: complete=%v setIdx=%v", complete, setIdx != nil)
+			return
+		}
+		// 100 lookups across first, middle, and last recordings.
+		for k := 0; k < 100; k++ {
+			idx := (k * (total - 1)) / 99
+			ansUUID := fmt.Sprintf("550e8400-e29b-41d4-a716-%012d", idx)
+			reqUUID := fmt.Sprintf("660e8400-e29b-41d4-a716-%012d", idx)
+			if !setIdx.FromOutside(ansUUID) {
+				t.Errorf("lookup %d: missed ansUUID %s", k, ansUUID)
+			}
+			if setIdx.FromOutside(reqUUID) {
+				t.Errorf("lookup %d: reqUUID %s wrongly marked FromOutside", k, reqUUID)
+			}
+			if !setIdx.InRecordedSet(reqUUID) {
+				t.Errorf("lookup %d: missed reqUUID %s in InRecordedSet", k, reqUUID)
+			}
+		}
+	})
+
+	if setIdx == nil {
+		t.Fatal("DynamicValOriginIndex returned nil setIdx")
+	}
+	outsideHashes, recordedHashes := setIdx.HashCount()
+	toMiB := func(b uint64) float64 { return float64(b) / (1 << 20) }
+	peakAllocRatio := float64(originPeakAlloc) / float64(max(basePeakAlloc, 1))
+	peakInuseRatio := float64(originPeakInuse) / float64(max(basePeakInuse, 1))
+	var indexRetained uint64
+	if retainedAlloc > baseAfterAlloc {
+		indexRetained = retainedAlloc - baseAfterAlloc
+	}
+	t.Logf("DISK_20K_2KB_ROW mocks=%d base_wall=%v origin_wall=%v base_peak_alloc=%.2fMiB origin_peak_alloc=%.2fMiB alloc_ratio=%.2fx base_peak_inuse=%.2fMiB origin_peak_inuse=%.2fMiB inuse_ratio=%.2fx index_retained=%.2fMiB outside_hashes=%d recorded_hashes=%d",
+		total, baseDur, originDur,
+		toMiB(basePeakAlloc), toMiB(originPeakAlloc), peakAllocRatio,
+		toMiB(basePeakInuse), toMiB(originPeakInuse), peakInuseRatio,
+		toMiB(indexRetained), outsideHashes, recordedHashes)
+
+	// Verify per-set cache drops old entry when the set ends (ResetForReplaySession).
+	genBeforeReset := mm.RecordedSetGen()
+	mm.ResetForReplaySession()
+	if mm.RecordedSetGen() == genBeforeReset {
+		t.Fatalf("ResetForReplaySession did not bump RecordedSetGen (%d)", genBeforeReset)
+	}
+	if droppedIdx, _, droppedOK := integrations.DynamicValOriginIndex(mm); droppedIdx != nil || droppedOK {
+		t.Fatalf("ResetForReplaySession did not drop cached origin index (idx=%v ok=%v)", droppedIdx != nil, droppedOK)
 	}
 }

@@ -242,6 +242,20 @@ func (h *heldScope) StagingEpoch() uint64 {
 	return h.g.at.Epoch
 }
 
+// RecordedSetGen delegates to the underlying MockManager WITHOUT checking
+// h.elsewhere(): a set-wide origin index built while the open test's view
+// ended stays valid for the whole staged set. Returns 0 once closed and
+// RestagedGeneration if the underlying staging actually moved.
+func (h *heldScope) RecordedSetGen() uint64 {
+	if h == nil || h.MockManager == nil || h.closed.Load() {
+		return 0
+	}
+	if h.moved() {
+		return integrations.RestagedGeneration
+	}
+	return h.MockManager.RecordedSetGen()
+}
+
 // RootMockMemDb exposes the underlying MockManager so cache invalidation
 // callbacks never retain a per-call heldScope pointer.
 func (h *heldScope) RootMockMemDb() integrations.MockMemDb {
@@ -284,6 +298,13 @@ func (s *scopedMockDb) RangeAllRecordedSet(visit func(name string, load func() (
 	return integrations.RangeAllRecordedSet(s.MockMemDb, visit)
 }
 
+func (s *scopedMockDb) RecordedSetGen() uint64 {
+	if gen, ok := integrations.RecordedSetGenOf(s.MockMemDb); ok {
+		return gen
+	}
+	return 0
+}
+
 func (s *scopedMockDb) InboundOrigin() (*dynamicval.KnownSet, bool) {
 	return integrations.InboundOriginOf(s.MockMemDb)
 }
@@ -305,6 +326,9 @@ var (
 	_ integrations.StagingEpochReader    = (*MockManager)(nil)
 	_ integrations.StagingEpochReader    = (*heldScope)(nil)
 	_ integrations.StagingEpochReader    = (*scopedMockDb)(nil)
+	_ integrations.RecordedSetGenReader  = (*MockManager)(nil)
+	_ integrations.RecordedSetGenReader  = (*heldScope)(nil)
+	_ integrations.RecordedSetGenReader  = (*scopedMockDb)(nil)
 	_ integrations.InboundOriginProvider = (*MockManager)(nil)
 	_ integrations.InboundOriginProvider = (*heldScope)(nil)
 	_ integrations.InboundOriginProvider = (*scopedMockDb)(nil)

@@ -1,6 +1,9 @@
 package dynamicval
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"slices"
@@ -48,6 +51,9 @@ type KnownSet struct {
 	flags          map[uint64]uint8
 	firstMockHash  map[uint64]uint64
 	tokenEndpoints map[uint64]uint64
+	firstReqOrder  map[uint64]int64
+	firstRespOrder map[uint64]int64
+	mergeSeq       int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
 	frozen        atomic.Bool
@@ -75,18 +81,16 @@ func (s *KnownSet) Reset() {
 	clear(s.flags)
 	clear(s.firstMockHash)
 	clear(s.tokenEndpoints)
+	clear(s.firstReqOrder)
+	clear(s.firstRespOrder)
+	s.mergeSeq = 0
 	s.mu.Unlock()
 }
 
 // MergeMockOrigin merges a single mock's request hashes (reqSet) and response
-// hashes (respSet) into s. Every value in reqSet or respSet is marked
-// InRecordedSet (originBitRecorded). A value in respSet is marked FromOutside
-// (originBitOutside) and keeps its token-endpoint origin ONLY when it did NOT
-// already appear in that same mock's own request (reqSet): a dependency
-// echoing an app-minted UUID, X-Request-Id, Idempotency-Key, or INSERT
-// RETURNING value back in the same call does not flip that value to outside
-// origin. If another mock's response (where it was not in that mock's request)
-// or the inbound test request introduced it, FromOutside stays true.
+// hashes (respSet) into s using a monotonically increasing fallback order.
+// Callers with recording timestamps should use MergeMockOriginAt so time order
+// is enforced chronologically regardless of iteration order.
 func (s *KnownSet) MergeMockOrigin(reqSet, respSet *KnownSet) {
 	if s == nil || s.frozen.Load() {
 		return
@@ -96,6 +100,36 @@ func (s *KnownSet) MergeMockOrigin(reqSet, respSet *KnownSet) {
 	if s.frozen.Load() {
 		return
 	}
+	s.mergeSeq++
+	s.mergeMockOriginLocked(reqSet, respSet, s.mergeSeq, s.mergeSeq)
+}
+
+// MergeMockOriginAt merges a single mock's request hashes (reqSet) and
+// response hashes (respSet) into s at the given chronological order values
+// (typically reqTimestamp.UnixNano() / resTimestamp.UnixNano(), or a monotonic
+// fallback sequence when timestamps are absent).
+//
+// Every value in reqSet or respSet is marked InRecordedSet (originBitRecorded)
+// and updates firstReqOrder[h] (for reqSet). A value in respSet updates
+// firstRespOrder[h] and its token-endpoint origin ONLY when it did NOT already
+// appear in that same mock's own request (reqSet). At Freeze (and on mutable
+// reads), a merged value counts as FromOutside ONLY when an answer brought it
+// strictly BEFORE the first outgoing request that carried it (or no outgoing
+// request ever carried it). Explicitly added inbound/outside values always
+// count as FromOutside.
+func (s *KnownSet) MergeMockOriginAt(reqSet, respSet *KnownSet, reqOrder, respOrder int64) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frozen.Load() {
+		return
+	}
+	s.mergeMockOriginLocked(reqSet, respSet, reqOrder, respOrder)
+}
+
+func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, respOrder int64) {
 	if s.flags == nil {
 		s.flags = make(map[uint64]uint8)
 	}
@@ -103,17 +137,33 @@ func (s *KnownSet) MergeMockOrigin(reqSet, respSet *KnownSet) {
 	if reqSet != nil {
 		reqSet.mu.RLock()
 		reqFlags = reqSet.flags
+		if len(reqFlags) > 0 && s.firstReqOrder == nil {
+			s.firstReqOrder = make(map[uint64]int64, len(reqFlags))
+		}
 		for h := range reqFlags {
 			s.flags[h] |= originBitRecorded
+			if prev, exists := s.firstReqOrder[h]; !exists || reqOrder < prev {
+				s.firstReqOrder[h] = reqOrder
+			}
 		}
 	}
 	if respSet != nil {
 		respSet.mu.RLock()
 		for h, f := range respSet.flags {
+			s.flags[h] |= originBitRecorded
 			if _, echoed := reqFlags[h]; echoed {
-				s.flags[h] |= originBitRecorded
-			} else {
-				s.flags[h] |= f
+				continue
+			}
+			if f&originBitLegacyShared != 0 {
+				s.flags[h] |= originBitLegacyShared
+			}
+			if f&originBitOutside != 0 {
+				if s.firstRespOrder == nil {
+					s.firstRespOrder = make(map[uint64]int64, len(respSet.flags))
+				}
+				if prev, exists := s.firstRespOrder[h]; !exists || respOrder < prev {
+					s.firstRespOrder[h] = respOrder
+				}
 			}
 		}
 		if len(respSet.tokenEndpoints) > 0 {
@@ -138,6 +188,18 @@ func (s *KnownSet) MergeMockOrigin(reqSet, respSet *KnownSet) {
 	}
 }
 
+func (s *KnownSet) isHashOutsideMutableLocked(h uint64) bool {
+	if s.flags[h]&originBitOutside != 0 {
+		return true
+	}
+	respOrd, hasResp := s.firstRespOrder[h]
+	if !hasResp {
+		return false
+	}
+	reqOrd, hasReq := s.firstReqOrder[h]
+	return !hasReq || respOrd < reqOrd
+}
+
 // Freeze compacts the KnownSet into sorted, pointer-free []uint64 slices and
 // releases the build-time maps. Once frozen, all read methods are lock-free
 // and safe for concurrent use without synchronization.
@@ -150,9 +212,15 @@ func (s *KnownSet) Freeze() {
 	if s.frozen.Load() {
 		return
 	}
-	var outside, recorded, shared []uint64
+	outsideCap := len(s.firstRespOrder)
+	if outsideCap == 0 && len(s.flags) > 0 {
+		outsideCap = len(s.flags)
+	}
+	outside := make([]uint64, 0, outsideCap)
+	recorded := make([]uint64, 0, len(s.flags))
+	var shared []uint64
 	for h, f := range s.flags {
-		if f&originBitOutside != 0 {
+		if s.isHashOutsideMutableLocked(h) {
 			outside = append(outside, h)
 		}
 		if f&originBitRecorded != 0 {
@@ -162,12 +230,6 @@ func (s *KnownSet) Freeze() {
 			shared = append(shared, h)
 		}
 	}
-	slices.Sort(outside)
-	slices.Sort(recorded)
-	slices.Sort(shared)
-	s.outsideHashes = outside
-	s.recordHashes = recorded
-	s.sharedHashes = shared
 
 	if len(s.tokenEndpoints) > 0 {
 		type kv struct{ k, v uint64 }
@@ -192,9 +254,19 @@ func (s *KnownSet) Freeze() {
 		}
 	}
 
+	// Release mutable build maps before sorting so peak memory stays lean.
 	s.flags = nil
 	s.firstMockHash = nil
 	s.tokenEndpoints = nil
+	s.firstReqOrder = nil
+	s.firstRespOrder = nil
+
+	slices.Sort(outside)
+	slices.Sort(recorded)
+	slices.Sort(shared)
+	s.outsideHashes = outside
+	s.recordHashes = recorded
+	s.sharedHashes = shared
 	s.frozen.Store(true)
 }
 
@@ -212,8 +284,8 @@ func (s *KnownSet) HashCount() (outside, recorded int) {
 	if s.frozen.Load() {
 		return len(s.outsideHashes), len(s.recordHashes)
 	}
-	for _, f := range s.flags {
-		if f&originBitOutside != 0 {
+	for h, f := range s.flags {
+		if s.isHashOutsideMutableLocked(h) {
 			outside++
 		}
 		if f&originBitRecorded != 0 {
@@ -317,8 +389,8 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			src = other.outsideHashes
 		} else {
 			src = make([]uint64, 0, len(other.flags))
-			for h, f := range other.flags {
-				if f&originBitOutside != 0 {
+			for h := range other.flags {
+				if other.isHashOutsideMutableLocked(h) {
 					src = append(src, h)
 				}
 			}
@@ -363,6 +435,10 @@ func (s *KnownSet) AddTokenAnswer(endpointKey, token string) {
 	}
 	if !okE {
 		return
+	}
+	// Reserve 0 exclusively as the "multiple/ambiguous endpoints" sentinel.
+	if eh == 0 {
+		eh = 1
 	}
 	if s.tokenEndpoints == nil {
 		s.tokenEndpoints = make(map[uint64]uint64)
@@ -499,10 +575,10 @@ func (s *KnownSet) FromOutside(v string) bool {
 		}
 		return hasCanon && containsSortedUint64(s.outsideHashes, canonical)
 	}
-	if s.flags[h]&originBitOutside != 0 {
+	if s.isHashOutsideMutableLocked(h) {
 		return true
 	}
-	return hasCanon && s.flags[canonical]&originBitOutside != 0
+	return hasCanon && s.isHashOutsideMutableLocked(canonical)
 }
 
 // InRecordedSet reports whether v (or its canonical dashless UUID form)
@@ -586,18 +662,20 @@ func (s *KnownSet) FromTokenAnswer(v string) bool {
 }
 
 // SameTokenAnswerOrigin reports whether recVal came from a recorded token
-// answer and liveVal either came from a recorded token answer of the exact
-// same endpoint or is a freshly issued token not recorded elsewhere.
+// answer with a single unambiguous endpoint and liveVal either came from a
+// recorded token answer of that exact same endpoint or is a freshly issued
+// token not recorded elsewhere. Endpoint hash 0 means "no single origin"
+// (seen at two or more endpoints) and always returns false.
 func (s *KnownSet) SameTokenAnswerOrigin(recVal, liveVal string) bool {
 	if s == nil {
 		return false
 	}
 	recEP, ok := s.tokenEndpointOf(recVal)
-	if !ok {
+	if !ok || recEP == 0 {
 		return false
 	}
 	if liveEP, okLive := s.tokenEndpointOf(liveVal); okLive {
-		return liveEP == recEP
+		return liveEP != 0 && liveEP == recEP
 	}
 	// If liveVal appeared anywhere else in the recorded set (e.g., another
 	// tenant's static key or another token endpoint's token), refuse.
@@ -839,11 +917,24 @@ func isJSONEscapeSplit(text string, pos int) (int, bool) {
 	return 1, true
 }
 
+const (
+	// maxDecodePayloadBytes bounds 1-level JWT payload and base64 JSON decoding
+	// inside extractKnownTokensDepth so huge binary blobs are never expanded.
+	maxDecodePayloadBytes = 64 * 1024
+	maxDecodeInputBytes   = (maxDecodePayloadBytes/3 + 2) * 4
+)
+
 // extractKnownTokens splits text on structural delimiters (with NO 64 KiB cap)
-// and emits full tokens plus embedded segments split by '/', ':', '_', '-', '.'
-// so UUIDs, ObjectIDs, ULIDs, KSUIDs, hex IDs, percent-encoded tokens, and
-// nested JSON-in-JSON payloads are captured in one streaming pass.
+// and emits full tokens plus embedded segments split by '/', ':', '_', '-', '.',
+// embedded 8-4-4-4-12 UUIDs at any byte offset, and 1-level decoded JWT /
+// base64 JSON payloads so UUIDs, ObjectIDs, ULIDs, KSUIDs, hex IDs,
+// percent-encoded tokens, JWT claims, Pub/Sub push payloads, and nested
+// JSON-in-JSON payloads are captured in one streaming pass.
 func extractKnownTokens(text string, skipTimestamps bool, emit func(tok string)) {
+	extractKnownTokensDepth(text, skipTimestamps, 0, emit)
+}
+
+func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit func(tok string)) {
 	i := 0
 	n := len(text)
 	for i < n {
@@ -879,24 +970,160 @@ func extractKnownTokens(text string, skipTimestamps bool, emit func(tok string))
 			}
 			continue
 		}
-		emitSingleToken(tok, skipTimestamps, emit)
+		emitSingleTokenDepth(tok, skipTimestamps, depth, emit)
 		if strings.IndexByte(tok, '%') >= 0 {
 			if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok {
-				emitSingleToken(decoded, skipTimestamps, emit)
+				emitSingleTokenDepth(decoded, skipTimestamps, depth, emit)
 			}
 		}
 	}
 }
 
-func emitSingleToken(tok string, skipTimestamps bool, emit func(tok string)) {
-	if len(tok) < 6 || len(tok) > MaxJWTLen {
+func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(tok string)) {
+	if len(tok) < 6 {
 		return
 	}
-	if skipTimestamps && isTimestampOrDateToken(tok) {
+	if len(tok) <= MaxJWTLen {
+		if skipTimestamps && isTimestampOrDateToken(tok) {
+			return
+		}
+		emit(tok)
+		emitEmbeddedSegments(tok, skipTimestamps, emit)
+		// MySQL / SQL 0x<32-hex> binary UUID literal.
+		if len(tok) == 34 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') && isAllASCIIHex(tok[2:]) {
+			emit(tok[2:])
+		}
+	}
+	if len(tok) > 36 {
+		scanEmbeddedUUIDs(tok, emit)
+	}
+	if depth == 0 && len(tok) <= maxDecodeInputBytes {
+		decodeJWTOrBase64JSON(tok, skipTimestamps, emit)
+	}
+}
+
+func isAllASCIIHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isASCIIHexByte(s[i]) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// scanEmbeddedUUIDs finds any 36-byte 8-4-4-4-12 UUID at any byte offset
+// inside s (e.g. length-prefixed protobuf/msgpack/Avro/JDK strings such as
+// "$a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c51" where 0x24 == '$').
+func scanEmbeddedUUIDs(s string, emit func(tok string)) {
+	n := len(s)
+	if n < 36 {
 		return
 	}
-	emit(tok)
-	emitEmbeddedSegments(tok, skipTimestamps, emit)
+	for pos := 8; pos+28 <= n; {
+		idx := strings.IndexByte(s[pos:n-27], '-')
+		if idx < 0 {
+			return
+		}
+		dash1 := pos + idx
+		start := dash1 - 8
+		if s[start+13] == '-' && s[start+18] == '-' && s[start+23] == '-' {
+			cand := s[start : start+36]
+			if _, valid := hashDashedUUIDCanonical(cand); valid {
+				emit(cand)
+				pos = start + 36 + 8
+				continue
+			}
+		}
+		pos = dash1 + 1
+	}
+}
+
+// decodeJWTOrBase64JSON performs a single depth-1 decode of either a JWT
+// middle payload segment (a.b.c) or a base64/base64url token that decodes to
+// a JSON object or array (capped at maxDecodePayloadBytes), and indexes tokens
+// inside the decoded JSON text.
+func decodeJWTOrBase64JSON(tok string, skipTimestamps bool, emit func(tok string)) {
+	// 1. JWT: header.payload.signature (exactly 2 dots).
+	if dot1 := strings.IndexByte(tok, '.'); dot1 >= 4 {
+		rest := tok[dot1+1:]
+		if dot2 := strings.IndexByte(rest, '.'); dot2 >= 4 && strings.IndexByte(rest[dot2+1:], '.') < 0 {
+			payload := rest[:dot2]
+			if dec, ok := decodeBase64SegmentBounded(payload); ok && looksLikeJSONObjectOrArray(dec) && json.Valid(dec) {
+				extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit)
+			}
+			return
+		}
+		// Any other dot-containing token is not a raw base64 JSON payload.
+		return
+	}
+
+	// 2. Base64 / Base64URL JSON object ('{' -> 'e') or array ('[' -> 'W'),
+	// or leading JSON whitespace (' ' -> 'I', '\t'/'\n' -> 'C', '\r' -> 'D').
+	if len(tok) < 8 {
+		return
+	}
+	switch tok[0] {
+	case 'e', 'W', 'I', 'C', 'D':
+	default:
+		return
+	}
+	if dec, ok := decodeBase64SegmentBounded(tok); ok && looksLikeJSONObjectOrArray(dec) && json.Valid(dec) {
+		extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit)
+	}
+}
+
+func decodeBase64SegmentBounded(s string) ([]byte, bool) {
+	if len(s) < 4 || len(s) > maxDecodeInputBytes {
+		return nil, false
+	}
+	hasStd := false
+	hasURL := false
+	hasPad := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+		case c == '+' || c == '/':
+			hasStd = true
+		case c == '-' || c == '_':
+			hasURL = true
+		case c == '=':
+			hasPad = true
+		default:
+			return nil, false
+		}
+	}
+	if hasStd && hasURL {
+		return nil, false
+	}
+	var enc *base64.Encoding
+	switch {
+	case hasStd && hasPad:
+		enc = base64.StdEncoding
+	case hasStd:
+		enc = base64.RawStdEncoding
+	case hasPad:
+		enc = base64.URLEncoding
+	default:
+		enc = base64.RawURLEncoding
+	}
+	if enc.DecodedLen(len(s)) > maxDecodePayloadBytes+3 {
+		return nil, false
+	}
+	dec, err := enc.DecodeString(s)
+	if err != nil || len(dec) == 0 || len(dec) > maxDecodePayloadBytes {
+		return nil, false
+	}
+	return dec, true
+}
+
+func looksLikeJSONObjectOrArray(b []byte) bool {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) < 2 {
+		return false
+	}
+	return (trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') ||
+		(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')
 }
 
 func isTimestampOrDateToken(tok string) bool {

@@ -57,8 +57,13 @@ var commonUTCOffsets = func() []*time.Location {
 // 1) at most MaxRelativeTimeOffset (400 days) from their clock anchor
 // (overflow-safe: never negates math.MinInt64),
 // 2) the same sign relative to their clock anchor, except inside the 2 s
-// dead zone around zero when BOTH offsets are within ±2 s, and
-// 3) the same distance from the clock within DefaultOffsetTolerance (10 s).
+// dead zone around zero when BOTH offsets are within ±2 s (or liveOffset is
+// in [0, 2 s] when recOffset < 0), and
+// 3) for recOffset >= 0 (present/future times such as expiry/TTLs), the same
+// distance from the clock within DefaultOffsetTolerance (10 s); for
+// recOffset < 0 (time captured before a slow recorded call finished), any
+// liveOffset in [recOffset - tol, +tol] (replay is faster than recording,
+// never slower).
 // - Bare numeric epochs (10/13/16/19 digits) keep a 5-minute proximity guard
 // when |now - recordedAt| < 1 minute for unnamed/non-time fields, lifted
 // when opts.FieldName names a time/expiry field.
@@ -184,18 +189,33 @@ func matchParsedTimestamps(recTime, liveTime time.Time, fmtKind tsFormat, recAt,
 	// Rule 5: same sign relative to the clock anchor, with a 2-second dead
 	// zone around zero when BOTH offsets are within ±2 s (handles rounded
 	// second epochs like Math.round(Date.now()/1000) across the half-second
-	// boundary while keeping -4s vs +4s refused).
+	// boundary while keeping -4s vs +4s refused). When recOffset < 0 (time
+	// taken before a slow recorded call), also allow liveOffset in [0, 2 s]
+	// for clock rounding at replay time.
 	if !withinDuration(recOffset, signDeadZone) || !withinDuration(liveOffset, signDeadZone) {
 		if !sameOffsetSign(recOffset, liveOffset) {
-			return false
+			if !(recOffset < 0 && liveOffset >= 0 && liveOffset <= signDeadZone) {
+				return false
+			}
 		}
 	}
 
-	// Rule 5: same distance from the clock within tolerance (10 s). Because
-	// recOffset and liveOffset are bounded to ±400 days, liveOffset-recOffset
-	// cannot overflow int64.
-	if exceedsDuration(liveOffset-recOffset, tol) {
-		return false
+	// When recOffset < 0 (recorded timestamp was captured
+	// before a slow recorded call finished, e.g. LiteLLM startTime 25 s before
+	// INSERT), replay is faster than the recording (mocked calls take ms), so
+	// accept any liveOffset in [recOffset - tol, +tol] (never slower than
+	// recording beyond tol). For recOffset >= 0 (future times / expiry / TTLs),
+	// keep strict |liveOffset - recOffset| <= tol (10 s) so a changed lifetime
+	// stays refused. Because recOffset and liveOffset are bounded to ±400 days,
+	// liveOffset-recOffset and recOffset-tol cannot overflow int64.
+	if recOffset < 0 {
+		if liveOffset < recOffset-tol || liveOffset > tol {
+			return false
+		}
+	} else {
+		if exceedsDuration(liveOffset-recOffset, tol) {
+			return false
+		}
 	}
 
 	// Numeric epoch short-replay guard: when replay runs within
@@ -642,6 +662,29 @@ func checkEmbeddedIDTimestamps(kind Kind, recVal, liveVal string, opts Options) 
 	}
 	return withinDuration(recT.Sub(opts.RecordedAt), idCreationWindow) &&
 		withinDuration(liveT.Sub(now), idCreationWindow)
+}
+
+// isObjectIDNearClockOnEitherSide reports whether at least one side of a
+// 24-hex pair has an embedded 32-bit Unix timestamp within idCreationWindow of
+// its clock anchor (RecordedAt for recVal, Now for liveVal). Returns false
+// when opts.RecordedAt is zero.
+func isObjectIDNearClockOnEitherSide(recVal, liveVal string, opts Options) bool {
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	recT, has1, valid1 := extractEmbeddedIDTime(KindObjectID, recVal)
+	liveT, has2, valid2 := extractEmbeddedIDTime(KindObjectID, liveVal)
+	if has1 && valid1 && withinDuration(recT.Sub(opts.RecordedAt), idCreationWindow) {
+		return true
+	}
+	if has2 && valid2 && withinDuration(liveT.Sub(now), idCreationWindow) {
+		return true
+	}
+	return false
 }
 
 func extractEmbeddedIDTime(kind Kind, s string) (t time.Time, hasTime bool, valid bool) {

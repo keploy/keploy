@@ -1440,3 +1440,383 @@ func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 		require.False(t, ok, "low-entropy 16-hex counter must be refused on X-Request-Id")
 	})
 }
+
+// TestPoint1_MatchValueVerdictAndObjectIDFallthrough covers Point 1:
+//   - Third verdict VerdictUnclear via MatchValueVerdict / MatchFieldValueVerdict
+//   - Legacy MatchValue / MatchFieldValue returning ok=true ONLY for VerdictAppMinted
+//   - 24-hex ObjectID fallthrough when neither side is near the clock
+//   - Password hashes, session keys, cuid, nanoid, Rails Active Storage, Hibernate
+//     uuid.hex, MyBatis-Plus 19-digit snowflake, Sidekiq jid & AES-GCM nonce,
+//     embedded tokens/codes/links in mail/SMS/pod IDs, missing RecordedAt,
+//     IndexIncomplete=true
+//   - Strict negative assertions: plain words, plain numbers, different sentences,
+//     IBANs, distinct paths, and known values ALL stay VerdictDifferent.
+func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	baseOpts := Options{RecordedAt: recAt, Now: now}
+
+	// Build two realistic ASP.NET Core Identity v3 PasswordHash blobs (61 bytes,
+	// prefix 0x01 0x00 0x00 0x00 -> Base64 "AQAAAA...").
+	makeASPNetHash := func(seed byte) string {
+		buf := make([]byte, 61)
+		buf[0] = 0x01 // format marker v3
+		buf[4] = 0x01 // PRF HMACSHA256
+		buf[8] = 0x27
+		buf[9] = 0x10 // 10000 iterations
+		buf[12] = 0x10
+		for i := 13; i < len(buf); i++ {
+			buf[i] = byte((int(seed)*31 + i*17) & 0xff)
+		}
+		return base64.StdEncoding.EncodeToString(buf)
+	}
+	aspnetHash1 := makeASPNetHash(1)
+	aspnetHash2 := makeASPNetHash(9)
+	require.True(t, strings.HasPrefix(aspnetHash1, "AQAAAA"))
+	require.True(t, strings.HasPrefix(aspnetHash2, "AQAAAA"))
+
+	t.Run("24_hex_objectid_fallthrough_nonce_vs_jid_vs_fresh_vs_half_stale", func(t *testing.T) {
+		// Random 24-hex whose first 8 hex bytes are NOT near 2026-12-23/24.
+		hex24Rec := "a1b2c3d4e5f60718293a4b5c"
+		hex24Live := "9f8e7d6c5b4a3210fedcba98"
+
+		// AES-GCM 12-byte hex nonce in "nonce" field: falls through ObjectID
+		// clock check to plain HexID -> VerdictAppMinted (and MatchFieldValue ok=true)!
+		v, k, reason := MatchFieldValueVerdict("nonce", hex24Rec, hex24Live, baseOpts)
+		require.Equal(t, VerdictAppMinted, v, "24-hex AES-GCM nonce must be VerdictAppMinted (reason=%q)", reason)
+		require.Equal(t, KindHexID, k)
+		require.Empty(t, reason)
+		mk, ok := MatchFieldValue("nonce", hex24Rec, hex24Live, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindHexID, mk)
+
+		// Wrapped 24-hex non-clock nonce in "nonce" field also passes as KindPrefixedID.
+		v, k, _ = MatchFieldValueVerdict("nonce", "iv_"+hex24Rec, "iv_"+hex24Live, baseOpts)
+		require.Equal(t, VerdictAppMinted, v)
+		require.Equal(t, KindPrefixedID, k)
+
+		// Sidekiq 24-hex jid in "jid" field: legacy MatchFieldValue stays false,
+		// MatchFieldValueVerdict returns VerdictUnclear.
+		_, ok = MatchFieldValue("jid", hex24Rec, hex24Live, baseOpts)
+		require.False(t, ok, "legacy MatchFieldValue must stay false for jid")
+		v, k, reason = MatchFieldValueVerdict("jid", hex24Rec, hex24Live, baseOpts)
+		require.Equal(t, VerdictUnclear, v)
+		require.Equal(t, KindNone, k)
+		require.NotEmpty(t, reason)
+
+		// Fresh Mongo ObjectIDs near RecordedAt/Now still return VerdictAppMinted + KindObjectID.
+		freshRec := makeTestObjectID(recAt, "bcf86cd799439011")
+		freshLive := makeTestObjectID(now, "d4e5f60718293a4b")
+		v, k, _ = MatchFieldValueVerdict("_id", freshRec, freshLive, baseOpts)
+		require.Equal(t, VerdictAppMinted, v)
+		require.Equal(t, KindObjectID, k)
+
+		// Half-fresh / half-stale ObjectID (one near clock, one old) MUST stay VerdictDifferent!
+		v, k, _ = MatchFieldValueVerdict("nonce", freshRec, "507f1f77bcf86cd799439011", baseOpts)
+		require.Equal(t, VerdictDifferent, v)
+		require.Equal(t, KindNone, k)
+		_, ok = MatchFieldValue("nonce", freshRec, "507f1f77bcf86cd799439011", baseOpts)
+		require.False(t, ok)
+	})
+
+	t.Run("verdict_unclear_framework_values_and_embedded_text", func(t *testing.T) {
+		unclearCases := []struct {
+			name  string
+			field string
+			rec   string
+			live  string
+			opts  Options
+		}{
+			{
+				name:  "bcrypt_encrypted_password",
+				field: "encrypted_password",
+				rec:   "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy",
+				live:  "$2a$10$9xK2mP7vN4qT8wB1cF5hJ3zQ2wE4rT6yU8iO0pA1sD2fG3hJ4kL5m",
+				opts:  baseOpts,
+			},
+			{
+				name:  "django_pbkdf2_sha256",
+				field: "password",
+				rec:   "pbkdf2_sha256$720000$aBcDeFgHiJkL$9kP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6yU8iO0pA1sD0=",
+				live:  "pbkdf2_sha256$720000$xYzWvUtSrQpO$8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7zV9jP1qB2tE0=",
+				opts:  baseOpts,
+			},
+			{
+				name:  "argon2id_password_hash",
+				field: "password_hash",
+				rec:   "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+				live:  "$argon2id$v=19$m=65536,t=3,p=4$b3RoZXJzYWx0$X9fQ2LmB7tRw3ZpNc8VdYhJ4sGuEaKqT",
+				opts:  baseOpts,
+			},
+			{
+				name:  "aspnet_identity_password_hash",
+				field: "PasswordHash",
+				rec:   aspnetHash1,
+				live:  aspnetHash2,
+				opts:  baseOpts,
+			},
+			{
+				name:  "django_session_key",
+				field: "session_key",
+				rec:   "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f",
+				live:  "9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k",
+				opts:  baseOpts,
+			},
+			{
+				name:  "laravel_session_id",
+				field: "id",
+				rec:   "K9mP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6yU8iO0pA",
+				live:  "L8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7zV9jP1qB",
+				opts:  baseOpts,
+			},
+			{
+				name:  "prisma_cuid_in_id",
+				field: "id",
+				rec:   "clx9k2m4p000008l5a1b2c3d4",
+				live:  "clx9k2m4p000108l5e6f7g8h9",
+				opts:  baseOpts,
+			},
+			{
+				name:  "nanoid_in_id",
+				field: "id",
+				rec:   "V1StGXR8_Z5jdHi6B-myT",
+				live:  "K8PqM2W9_A4kcFj7C-nzR",
+				opts:  baseOpts,
+			},
+			{
+				name:  "rails_active_storage_key",
+				field: "key",
+				rec:   "a1b2c3d4e5f6g7h8i9j0k1l2m3n4",
+				live:  "z9y8x7w6v5u4t3s2r1q0p9o8n7m6",
+				opts:  baseOpts,
+			},
+			{
+				name:  "mybatis_plus_19digit_snowflake_in_id",
+				field: "id",
+				rec:   "1738921048192045056",
+				live:  "1738921048192049999",
+				opts:  baseOpts,
+			},
+			{
+				name:  "hibernate_uuid_hex_in_id",
+				field: "id",
+				rec:   "402881e59a3c2b1f019b4a2c1d3e0000",
+				live:  "402881e59a3c2f07019b4a300a9c0000",
+				opts:  baseOpts,
+			},
+			{
+				name:  "payu_hash_over_changing_value",
+				field: "hash",
+				rec:   "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+				live:  "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+				opts:  baseOpts,
+			},
+			{
+				name:  "password_reset_link_in_mail_body",
+				field: "body",
+				rec:   "Click https://app.example.com/reset?token=abc123def to reset",
+				live:  "Click https://app.example.com/reset?token=xyz987uvw to reset",
+				opts:  baseOpts,
+			},
+			{
+				name:  "otp_code_in_sms_text",
+				field: "message",
+				rec:   "Your code is 482910",
+				live:  "Your code is 739104",
+				opts:  baseOpts,
+			},
+			{
+				name:  "generated_pod_worker_id",
+				field: "worker",
+				rec:   "gen1234@pod-abc",
+				live:  "gen5678@pod-xyz",
+				opts:  baseOpts,
+			},
+			{
+				name:  "json_job_payload_with_new_jid",
+				field: "payload",
+				rec:   `{"job":"send_email","jid":"a1b2c3d4e5f60718293a4b5c","user":"alice"}`,
+				live:  `{"job":"send_email","jid":"9f8e7d6c5b4a3210fedcba98","user":"alice"}`,
+				opts:  baseOpts,
+			},
+			{
+				name:  "missing_recorded_at_timestamp",
+				field: "created_at",
+				rec:   "2026-12-23T10:00:05Z",
+				live:  "2026-12-24T02:00:05Z",
+				opts:  Options{Now: now},
+			},
+			{
+				name:  "index_incomplete_unknown_token",
+				field: "custom_ref",
+				rec:   "tok_abc123def",
+				live:  "tok_xyz987uvw",
+				opts:  Options{RecordedAt: recAt, Now: now, IndexIncomplete: true},
+			},
+		}
+
+		for _, tc := range unclearCases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Legacy MatchFieldValue MUST remain false (ok=true ONLY for VerdictAppMinted).
+				_, ok := MatchFieldValue(tc.field, tc.rec, tc.live, tc.opts)
+				require.False(t, ok, "legacy MatchFieldValue must stay false for %s", tc.name)
+
+				v, k, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, tc.opts)
+				require.Equal(t, VerdictUnclear, v, "expected VerdictUnclear for %s (got %s, reason=%q)", tc.name, v, reason)
+				require.Equal(t, KindNone, k)
+				require.NotEmpty(t, reason)
+				// Reason must be non-secret (never echo password hashes or tokens).
+				require.NotContains(t, reason, tc.rec)
+				require.NotContains(t, reason, tc.live)
+			})
+		}
+
+		// Verify exact reasons for missing RecordedAt and IndexIncomplete.
+		v, _, reason := MatchFieldValueVerdict("created_at", "2026-12-23T10:00:05Z", "2026-12-24T02:00:05Z", Options{Now: now})
+		require.Equal(t, VerdictUnclear, v)
+		require.Equal(t, "recording has no request time", reason)
+
+		v, _, reason = MatchFieldValueVerdict("custom_ref", "tok_abc123def", "tok_xyz987uvw", Options{RecordedAt: recAt, Now: now, IndexIncomplete: true})
+		require.Equal(t, VerdictUnclear, v)
+		require.Equal(t, "origin index is incomplete", reason)
+	})
+
+	t.Run("plain_words_numbers_sentences_ibans_paths_and_known_values_stay_different", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddAnswer("9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k")
+		ks.AddInbound("xyz987uvw")
+		ks.AddInbound("739104")
+		knownOpts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.ContainsSharedOrInbound,
+			IsKnownRecordedValue: ks.ContainsAny,
+		}
+		incompleteOpts := Options{
+			RecordedAt:      recAt,
+			Now:             now,
+			IndexIncomplete: true,
+		}
+
+		diffCases := []struct {
+			name  string
+			field string
+			rec   string
+			live  string
+			opts  Options
+		}{
+			{"currency_words", "currency", "USD", "EUR", baseOpts},
+			{"currency_words_incomplete", "currency", "USD", "EUR", incompleteOpts},
+			{"status_words", "status", "paid", "refunded", baseOpts},
+			{"status_words_incomplete", "status", "paid", "refunded", incompleteOpts},
+			{"booleans", "enabled", "true", "false", baseOpts},
+			{"enums", "state", "active", "inactive", baseOpts},
+			{"human_names", "name", "Alice", "Bob", baseOpts},
+			{"short_human_ids", "order_id", "order-1", "order-2", baseOpts},
+			{"plain_integers", "amount", "100", "250", baseOpts},
+			{"plain_integers_incomplete", "amount", "100", "250", incompleteOpts},
+			{"plain_decimals", "rate", "3.14", "2.71", baseOpts},
+			{"plain_signed_int", "delta", "-1", "5", baseOpts},
+			{"http_status_codes", "status", "200", "404", baseOpts},
+			{"distinct_url_paths", "path", "orgs/acme/invoices/10042", "orgs/glob/receipts/20089", baseOpts},
+			{"distinct_url_paths_incomplete", "path", "orgs/acme/invoices/10042", "orgs/glob/receipts/20089", incompleteOpts},
+			{"valid_ibans", "iban", "DE89370400440532013000", "DE75512108001245126199", baseOpts},
+			{"different_sentences", "message", "Welcome to Acme", "Account suspended", baseOpts},
+			{"different_sentences_incomplete", "message", "Welcome to Acme", "Account suspended", incompleteOpts},
+			{"different_names_in_greeting", "message", "Hello Alice", "Hello Bob", baseOpts},
+			{"different_emails", "email", "alice@example.com", "bob@example.com", baseOpts},
+			{"different_user_in_json_job", "payload", `{"job":"send_email","user":"alice"}`, `{"job":"send_email","user":"bob"}`, baseOpts},
+			{"known_session_key", "session_key", "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f", "9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k", knownOpts},
+			{"known_embedded_reset_token", "body", "Click https://app.example.com/reset?token=abc123def to reset", "Click https://app.example.com/reset?token=xyz987uvw to reset", knownOpts},
+			{"known_embedded_otp_code", "message", "Your code is 482910", "Your code is 739104", knownOpts},
+			{"seen_clear_blocks_unclear", "session_key", "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f", "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d", Options{RecordedAt: recAt, Now: now, SeenClear: func(v string) bool { return v == "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d" }}},
+			{"rec_clear_count_gt1_blocks_unclear", "session_key", "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f", "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d", Options{RecordedAt: recAt, Now: now, RecClearCount: func(string) int { return 2 }}},
+			{"equal_values", "id", "same-value", "same-value", baseOpts},
+			{"empty_value", "id", "", "abc123def456", baseOpts},
+			{"oversized_value", "blob", strings.Repeat("a1", MaxJWTLen), strings.Repeat("b2", MaxJWTLen), baseOpts},
+		}
+
+		for _, tc := range diffCases {
+			t.Run(tc.name, func(t *testing.T) {
+				v, k, _ := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, tc.opts)
+				require.Equal(t, VerdictDifferent, v, "expected VerdictDifferent for %s (%q vs %q)", tc.name, tc.rec, tc.live)
+				require.Equal(t, KindNone, k)
+			})
+		}
+	})
+
+	t.Run("recognized_classes_and_credential_rotation_return_app_minted", func(t *testing.T) {
+		v, k, reason := MatchFieldValueVerdict("id", "550e8400-e29b-41d4-a716-446655440000", "661f9511-f3ac-42e5-b827-557766551111", baseOpts)
+		require.Equal(t, VerdictAppMinted, v)
+		require.Equal(t, KindUUID, k)
+		require.Empty(t, reason)
+
+		ks := NewKnownSet()
+		ks.AddAnswer("tok_rot_9f2K7pQxV3nB6mL1")
+		ks.AddAnswer("tok_rot_4tR8mWzL0cY5hJ2d")
+		rotOpts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.ContainsSharedOrInbound,
+			IsKnownRecordedValue: ks.ContainsAny,
+			IsCredentialRotation: func(r, l string) bool {
+				return r == "tok_rot_9f2K7pQxV3nB6mL1" && l == "tok_rot_4tR8mWzL0cY5hJ2d"
+			},
+		}
+		v, k, reason = MatchFieldValueVerdict("access_token", "tok_rot_9f2K7pQxV3nB6mL1", "tok_rot_4tR8mWzL0cY5hJ2d", rotOpts)
+		require.Equal(t, VerdictAppMinted, v)
+		require.NotEqual(t, KindNone, k)
+		require.Empty(t, reason)
+	})
+}
+
+// TestPoint4_SlowRecordedCallTimestamps covers Point 4:
+// A timestamp captured before a slow recorded call finished (negative recOffset,
+// e.g. LiteLLM startTime 25s before INSERT) accepts any liveOffset in
+// [recOffset - tol, +tol] (replay faster than recording, never slower), while
+// future offsets (expiry/TTLs) keep strict ±10s tolerance.
+func TestPoint4_SlowRecordedCallTimestamps(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	opts := Options{RecordedAt: recAt, Now: now}
+
+	// LiteLLM startTime: recorded at -25s before INSERT.
+	recMinus25s := recAt.Add(-25 * time.Second).Format(time.RFC3339)
+
+	// -25s -> 0s (mocked dependency finished instantly): ACCEPTED (VerdictAppMinted).
+	live0s := now.Format(time.RFC3339)
+	require.True(t, MatchTimestamp(recMinus25s, live0s, opts))
+	v, k, reason := MatchFieldValueVerdict("startTime", recMinus25s, live0s, opts)
+	require.Equal(t, VerdictAppMinted, v)
+	require.Equal(t, KindTimestamp, k)
+	require.Empty(t, reason)
+
+	// -25s -> -10s (replay faster than recording): ACCEPTED (VerdictAppMinted).
+	liveMinus10s := now.Add(-10 * time.Second).Format(time.RFC3339)
+	require.True(t, MatchTimestamp(recMinus25s, liveMinus10s, opts))
+	v, k, _ = MatchFieldValueVerdict("startTime", recMinus25s, liveMinus10s, opts)
+	require.Equal(t, VerdictAppMinted, v)
+	require.Equal(t, KindTimestamp, k)
+
+	// -25s -> -40s (replay slower than recording beyond 10s tol): REFUSED (VerdictDifferent).
+	liveMinus40s := now.Add(-40 * time.Second).Format(time.RFC3339)
+	require.False(t, MatchTimestamp(recMinus25s, liveMinus40s, opts))
+	v, k, _ = MatchFieldValueVerdict("startTime", recMinus25s, liveMinus40s, opts)
+	require.Equal(t, VerdictDifferent, v)
+	require.Equal(t, KindNone, k)
+
+	// Future expiry +3600s -> +7200s (changed TTL): REFUSED (VerdictDifferent).
+	recPlus1h := recAt.Add(3600 * time.Second).Format(time.RFC3339)
+	livePlus2h := now.Add(7200 * time.Second).Format(time.RFC3339)
+	require.False(t, MatchTimestamp(recPlus1h, livePlus2h, opts))
+	v, k, _ = MatchFieldValueVerdict("expires_at", recPlus1h, livePlus2h, opts)
+	require.Equal(t, VerdictDifferent, v)
+	require.Equal(t, KindNone, k)
+
+	// Future expiry +3600s -> +3605s (within 10s tol): ACCEPTED (VerdictAppMinted).
+	livePlus1h5s := now.Add(3605 * time.Second).Format(time.RFC3339)
+	require.True(t, MatchTimestamp(recPlus1h, livePlus1h5s, opts))
+	v, k, _ = MatchFieldValueVerdict("expires_at", recPlus1h, livePlus1h5s, opts)
+	require.Equal(t, VerdictAppMinted, v)
+	require.Equal(t, KindTimestamp, k)
+}
