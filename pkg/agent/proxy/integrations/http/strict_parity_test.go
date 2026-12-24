@@ -1217,6 +1217,10 @@ func TestIndexSingleflight_ParallelFirstCallsBuildOnce(t *testing.T) {
 		if _, _, ok := g.sharedOf(wCtx, db, db, "", func() error { return nil }, func(learnIndexKey) int { return 99 }); ok {
 			t.Fatal("canceled waiter unexpectedly succeeded while builder held pending slot")
 		}
+		close(release)
+		builderDone.Wait()
+	})
+
 	t.Run("builder_cancel_hands_off_to_waiter", func(t *testing.T) {
 		db := newViewDb([]*models.Mock{postItem("m-1", "application/json", `{"a":1}`, 0)}, nil)
 		var g genIndexes[int]
