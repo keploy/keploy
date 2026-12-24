@@ -1598,18 +1598,18 @@ func TestMySQLOutsideCache_WhenRestagedDropsInTestIsolationCrossTreeAnd1kInTest(
 	s2.Spec.MySQLResponses[0].Payload = "resp-set2"
 	mm.SetMocksWithWindow(nil, []*models.Mock{s2}, models.BaseTime, t0.Add(2*time.Hour))
 	mm.ServeExactPool(models.PoolKeyNone, []string{s2.Name})
-	if !moved() {
-		t.Fatal("expected held call from set 1 to observe restage")
-	}
 	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set2'"), mm, dctx); err != nil || !ok || resp.Payload != "resp-set2" {
 		t.Fatalf("set 2 outside call: ok=%v resp=%v err=%v", ok, resp, err)
 	}
 	buildsBeforeHeld := replayer.OutsideCacheBuildsForTest(mm)
 
-	// Stale held handle from Set 1 (RestagedGeneration) misses and must NOT
-	// clobber Set 2's cached snapshot or trigger a rebuild on the next live call.
+	// Stale held handle from Set 1 (RestagedGeneration) misses, observes restage,
+	// and must NOT clobber Set 2's cached snapshot or trigger a rebuild on the next live call.
 	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set1'"), heldDB, dctx); err != nil || ok {
 		t.Fatalf("restaged held call must miss: ok=%v err=%v", ok, err)
+	}
+	if !moved() {
+		t.Fatal("expected held call from set 1 to observe restage")
 	}
 	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set2'"), mm, dctx); err != nil || !ok || resp.Payload != "resp-set2" {
 		t.Fatalf("set 2 call after stale held call: ok=%v resp=%v err=%v", ok, resp, err)

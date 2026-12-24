@@ -33,8 +33,7 @@ func TestACommandOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t 
 				at = diffBase.Add(-500 * time.Microsecond)
 				// Under S6 read/write split, repeated READs consult the start-up
 				// pool while repeated WRITEs hide the pool; verify write hiding.
-				prep = diffMock("prep-write", "c1", []mysql.Request{prepareReq("INSERT INTO kv (id) VALUES (?)")}, diffBase.Add(-time.Second), models.LifetimeSession, "config")
-				prep.Spec.MySQLResponses[0].Message = &mysql.StmtPrepareOkPacket{StatementID: 7, NumParams: 1}
+				prep = diffPrepareMock("prep-c1", "c1", "INSERT INTO kv (id) VALUES (?)", 7, diffBase.Add(-time.Millisecond))
 			}
 			// other is the background's only recording of the statement,
 			// with other parameters: it answers no EXECUTE id=1.

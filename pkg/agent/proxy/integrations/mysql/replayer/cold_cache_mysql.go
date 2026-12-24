@@ -12,6 +12,21 @@ import (
 	"go.uber.org/zap"
 )
 
+func init() {
+	models.RegisterRequestKeys(models.MySQL, mysqlColdCacheRequestKeysOfMock)
+}
+
+// mysqlColdCacheRequestKeysOfMock registers the request keys under which
+// DiskMocks.RangeKeys indexes MySQL recordings for request-keyed
+// ColdCacheReadPool lookups (matching mysqlColdCacheRequestKeys).
+func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
+	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 {
+		return nil
+	}
+	keys, _ := mysqlColdCacheRequestKeys(m.Spec.MySQLRequests[0], nil)
+	return keys
+}
+
 // mysqlColdCacheRequestKeys builds request keys and a non-secret call shape
 // for integrations.ColdCacheReadPool from a live read-only MySQL command.
 func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext) (keys []string, callShape string) {
@@ -59,6 +74,17 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 //     live connection without that exact recorded user is refused.
 func mysqlColdCacheIdentityMatches(decodeCtx *wire.DecodeContext, cand *models.Mock) bool {
 	if cand == nil {
+		return false
+	}
+	// Reject candidate recordings taken inside an unknown database or open
+	// transaction (recorded in Metadata by the MySQL recorder).
+	if strings.EqualFold(strings.TrimSpace(cand.Spec.Metadata["databaseUnknown"]), "true") ||
+		strings.EqualFold(strings.TrimSpace(cand.Spec.Metadata["inTx"]), "true") {
+		return false
+	}
+	// S22 Rule 3: never cross-serve a recording carrying secret/regex or body
+	// noise masks across tests (prevents masked auth/tenant confusion).
+	if len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0 {
 		return false
 	}
 	liveDB := ""
@@ -204,7 +230,9 @@ func matchMySQLColdCacheSet(
 		return nil, false
 	}
 
-	gate := newStrictGate(noiseEngine, logger, req.Header.Type, &req.PacketBundle, liveStatementParams, liveStmtQuery, userBodyNoise)
+	// S22 cold-cache READ requires exact unmasked equality: do not pass user
+	// body noise that could excuse tenant/auth predicates across tests.
+	gate := newStrictGate(nil, logger, req.Header.Type, &req.PacketBundle, liveStatementParams, liveStmtQuery, nil)
 
 	var (
 		matchedResp *mysql.Response

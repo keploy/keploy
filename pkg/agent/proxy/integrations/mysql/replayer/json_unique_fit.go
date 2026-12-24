@@ -14,6 +14,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -633,9 +634,28 @@ func evaluateBinaryBytesPair(path string, rb, lb []byte, allowJSON, allowUnorder
 	return evaluateUTF8StringPair(path, string(rb), string(lb), allowJSON, allowUnorderedArrays, leafEval)
 }
 
+// isASCIIAlphaOnly reports whether s is a non-empty pure ASCII letter word.
+func isASCIIAlphaOnly(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
 func evaluateUTF8StringPair(path, rs, ls string, allowJSON, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
 	if rs == ls {
 		return dynamicval.VerdictAppMinted, ""
+	}
+	// Pure ASCII letter words differing ONLY in case (e.g. 'acme' vs 'acmE')
+	// are distinct business words, never app-minted random values or unclear.
+	if strings.EqualFold(rs, ls) && isASCIIAlphaOnly(rs) && isASCIIAlphaOnly(ls) {
+		return dynamicval.VerdictDifferent, "case_diff"
 	}
 	// Check base64-encoded 16-byte RFC 4122 dynamic UUIDs (as MySQL
 	// prepared-statement decoding stores non-ASCII BINARY(16) parameters).
@@ -824,6 +844,7 @@ func mysqlCandidatesDifferOnlyInAppMinted(g *strictGate, a, b *models.Mock, left
 	pairOpts := baseOpts
 	pairOpts.IsKnownRecordedValue = nil
 	pairGate := newStrictGate(g.engine, g.logger, g.requestType, &b.Spec.MySQLRequests[0].PacketBundle, g.liveParams, g.liveQuery, g.userBodyNoise)
+	pairGate.queries = g.queries
 	pairVerdicts := make(map[*models.Mock]gateVerdict, 1)
 	eval := newMySQLDynamicValVerdictEvaluator(pairOpts, a, names, attrNames)
 	fit, v, _, _ := pairGate.allowsExcusedDriftVerdict(a, &pairVerdicts, leftOut, true, true, eval)
@@ -885,6 +906,12 @@ func pickExcusedMySQLMock(
 		return mysqlExcusedPick{}
 	}
 
+	// Skip Tier 3 dynamicval excuse during active learn / noise-detection rounds
+	// so auto-replay learning observes real differences instead of masking them.
+	if (gate.engine != nil && gate.engine.DetectionEnabled()) || learn.TrackerFrom(ctx) != nil {
+		return mysqlExcusedPick{}
+	}
+
 	// Tier 3 (dynamicval three-way Verdict): build baseOpts ONCE per call on
 	// the held store so Now and origin index are pinned across all candidates.
 	baseOpts := newMySQLDynamicValBaseOpts(logger, mockDb)
@@ -937,7 +964,12 @@ func pickExcusedMySQLMock(
 			case dynamicval.VerdictAppMinted:
 				appFits = append(appFits, m)
 			case dynamicval.VerdictUnclear:
-				unclearFits = append(unclearFits, unclearFit{m: m, path: uPath, reason: uReason})
+				// S15: a recording with regex/secret noise (m.Noise) must keep
+				// all non-masked fields exact or proven VerdictAppMinted; never
+				// excuse a non-masked diff on a masked recording via VerdictUnclear.
+				if len(m.Noise) == 0 {
+					unclearFits = append(unclearFits, unclearFit{m: m, path: uPath, reason: uReason})
+				}
 			}
 		}
 
@@ -1088,6 +1120,23 @@ func sameRecordedMySQLRequest(a, b *models.Mock) bool {
 	ra, rb := a.Spec.MySQLRequests[0], b.Spec.MySQLRequests[0]
 	if ra.Header == nil || rb.Header == nil || ra.Header.Type != rb.Header.Type {
 		return false
+	}
+	if ra.Header.Type == comStmtExecute {
+		eaPkt, aOK := ra.Message.(*mysql.StmtExecutePacket)
+		ebPkt, bOK := rb.Message.(*mysql.StmtExecutePacket)
+		if !aOK || !bOK || eaPkt == nil || ebPkt == nil {
+			return false
+		}
+		if ra.StoredQuery() != rb.StoredQuery() {
+			return false
+		}
+		// Compare normalized execute packet ignoring per-connection StatementID.
+		ca, cb := *eaPkt, *ebPkt
+		ca.StatementID = 0
+		cb.StatementID = 0
+		ba, ea := json.Marshal(ca)
+		bb, eb := json.Marshal(cb)
+		return ea == nil && eb == nil && bytes.Equal(ba, bb)
 	}
 	ba, ea := json.Marshal(ra.Message)
 	bb, eb := json.Marshal(rb.Message)

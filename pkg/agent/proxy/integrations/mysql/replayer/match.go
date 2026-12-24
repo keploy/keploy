@@ -589,13 +589,14 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		miss.places = miss.places.or(everyPlace)
 		miss.fieldDiffs = miss.places.fieldDiffs(miss.fieldDiffs, "")
 	}
-	if !ok && err == nil && !hidden && !restaged() && unheld == "" &&
-		(miss == nil || (miss.matchPhase != models.MatchPhaseStrict && miss.strictRejected == 0)) {
+	if !ok && err == nil && !restaged() && unheld == "" {
 		if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise, restaged); hit {
 			return ccResp, true, nil, nil
 		}
-		if rtResp, hit := tryReadThrough(logger, req, decodeCtx, held); hit {
-			return rtResp, true, nil, nil
+		if !hidden && (miss == nil || (miss.matchPhase != models.MatchPhaseStrict && miss.strictRejected == 0)) {
+			if rtResp, hit := tryReadThrough(logger, req, decodeCtx, held); hit {
+				return rtResp, true, nil, nil
+			}
 		}
 	}
 	if miss != nil {

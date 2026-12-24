@@ -3,7 +3,6 @@ package replayer_test
 import (
 	"context"
 	"encoding/base64"
-	"fmt"
 	"strconv"
 	"testing"
 	"time"
@@ -12,6 +11,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
@@ -433,5 +433,30 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 	if keyCalls > 2 {
 		t.Fatalf("expected session index keyed at most once across 1,000 calls (zero rebuilds on consume), got %d key computations", keyCalls)
 	}
-	_ = fmt.Sprintf("verified %d calls (keyCalls=%d)", n, keyCalls)
+	// 5. Learn-round skip: while an active learn.Tracker is on ctx, Tier 3
+	// dynamicval must be skipped (refuse fresh UUID so learning sees the diff);
+	// once SetLearnEnded(true) is set, Tier 3 dynamicval resumes and serves it.
+	t.Run("learn_round_skips_dynamicval_until_learn_ended", func(t *testing.T) {
+		recUUID := "550e8400-e29b-41d4-a716-446655440111"
+		liveUUID := "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+		recMock := roundTripMySQLMockYAML(t, mkMySQLExecMock("learn-exec-1", "INSERT INTO audits (req_id, label) VALUES (?, ?)", []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: recUUID},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "login"},
+		}, 1, t0))
+		mm := makeFilledExactMySQLManager(t, "tc-learn", []*models.Mock{recMock}, []*models.Mock{recMock}, t0.Add(-time.Second), t0.Add(time.Minute))
+
+		liveReq, dctx := mkMySQLExecLive(1, "INSERT INTO audits (req_id, label) VALUES (?, ?)", []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: liveUUID},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "login"},
+		})
+		tr := learn.NewTracker()
+		learnCtx := learn.WithTracker(context.Background(), tr)
+		if _, ok, _, _ := replayer.MatchCommandForTest(learnCtx, zap.NewNop(), liveReq, mm, dctx, nil, false); ok {
+			t.Fatal("active learn round must skip Tier 3 dynamicval excuse")
+		}
+		tr.SetLearnEnded(true)
+		if resp, ok, miss, err := replayer.MatchCommandForTest(learnCtx, zap.NewNop(), liveReq, mm, dctx, nil, false); err != nil || !ok || resp == nil {
+			t.Fatalf("after SetLearnEnded(true), fresh UUID must be served by dynamicval: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
 }

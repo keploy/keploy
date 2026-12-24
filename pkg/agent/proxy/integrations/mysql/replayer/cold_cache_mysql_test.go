@@ -197,6 +197,39 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			t.Fatal("mid-Load restage must fail closed without serving across sets")
 		}
 	})
+
+	t.Run("rule6_request_keys_registered_and_candidate_metadata_isolation", func(t *testing.T) {
+		// models.RequestKeys(models.MySQL) must be registered and match mysqlColdCacheRequestKeys.
+		regKeys := models.RequestKeys(mBefore)
+		liveKeys, _ := mysqlColdCacheRequestKeys(liveRead, &wire.DecodeContext{Database: "tenant_a"})
+		if len(regKeys) == 0 || len(liveKeys) == 0 || regKeys[0] != liveKeys[0] {
+			t.Fatalf("models.RequestKeys(mBefore)=%v vs liveKeys=%v; must match for DiskMocks.RangeKeys", regKeys, liveKeys)
+		}
+
+		// Candidate taken with databaseUnknown=true, inTx=true, or m.Noise must be refused.
+		mkBadCand := func(name string, mutate func(*models.Mock)) integrations.ColdCacheSet {
+			m := mkQueryMock(name, readSQL, "tenant_a", "", "bad", base.Add(2*time.Second))
+			mutate(m)
+			return integrations.ColdCacheSet{
+				Candidates: []integrations.ColdCacheCandidate{mkCand(m, "test-1", 0)},
+				OpenTest:   "test-2",
+				Pivot:      1,
+			}
+		}
+		for _, tc := range []struct {
+			name   string
+			mutate func(*models.Mock)
+		}{
+			{"cand_databaseUnknown", func(m *models.Mock) { m.Spec.Metadata["databaseUnknown"] = "true" }},
+			{"cand_inTx", func(m *models.Mock) { m.Spec.Metadata["inTx"] = "true" }},
+			{"cand_masked_noise", func(m *models.Mock) { m.Noise = []string{"^secret$"} }},
+			{"cand_req_body_noise", func(m *models.Mock) { m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}} }},
+		} {
+			if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{Database: "tenant_a"}, nil, nil, mkBadCand(tc.name, tc.mutate), readSQL, nil); ok {
+				t.Fatalf("%s must be refused by cold-cache READ isolation", tc.name)
+			}
+		}
+	})
 }
 
 func TestBinaryUUID16AndUnorderedJSONHelpers(t *testing.T) {

@@ -157,7 +157,7 @@ func (s *mysqlOutsideSnapshot) buildQueryBuckets() mysqlBucketIndex {
 			if !ok || qp == nil {
 				continue
 			}
-			k := fastSQLStatementIdentity(qp.Query)
+			k := queryIndexKey(fastSQLStatementIdentity(qp.Query))
 			if i > 0 && k == prevKey {
 				continue
 			}
@@ -279,7 +279,7 @@ func (s *mysqlOutsideSnapshot) lookup(kind mysqlOutsideIdxKind, key string, _ *m
 	switch kind {
 	case mysqlOutsideIdxQuery:
 		s.ensureQuery()
-		return s.byQuery.lookup(key)
+		return s.byQuery.lookup(queryIndexKey(key))
 	case mysqlOutsideIdxPrepared:
 		s.ensurePrepared()
 		return s.byPrep.lookup(key)
@@ -473,7 +473,10 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.MySQL)
 	ownerKey, ownerOK := mysqlOutsideOwnerKey(db)
-	canCache := hasRev && integrations.KeptGeneration(rev) && ownerOK
+	// Per-process views in `keploy mock replay` (!ExactServing) and non-kept
+	// generations (rev == 0 or !KeptGeneration(rev)) MUST read OutsideTestPool
+	// per call rather than sharing a root-store snapshot across processes.
+	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServing(db) && ownerOK
 	if canCache {
 		if kept, ok := integrations.Keep(db, mysqlOutsideCacheSlot{}, func() any {
 			return &mysqlOutsideCache{}
@@ -515,7 +518,7 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 			epoch := mysqlOutsideNoticeEpoch(db)
 			cache.mu.Lock()
 			delete(cache.inFlight, buildKey)
-			if postHasRev && postRev == rev && integrations.KeptGeneration(postRev) {
+			if postHasRev && postRev == rev && postRev != 0 && integrations.KeptGeneration(postRev) {
 				if epoch != cache.stagingEpoch {
 					cache.used = nil
 					cache.stagingEpoch = epoch
