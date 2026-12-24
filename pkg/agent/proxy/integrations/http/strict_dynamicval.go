@@ -1538,7 +1538,7 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 				continue
 			}
 		}
-		if k != nil && urlNoiseClassMismatch(k.noise.url, recSegs[i], liveSegs[i]) {
+		if k != nil && urlNoiseClassMismatch(k.n.url, recSegs[i], liveSegs[i]) {
 			return false
 		}
 		if !s.evalDynamicSegment("path", recSegs[i], liveSegs[i], opts, bindings) {
