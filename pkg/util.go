@@ -4432,6 +4432,49 @@ type AgentVersionReader interface {
 	AgentVersion() string
 }
 
+// ExactServingProber is an optional extension of the instrumentation the CLI /
+// k8s-proxy talks to the agent through: probes /agent/health once per test set
+// (when /agent/health was not already read by AgentHealthTickerWithAnswer) to
+// report whether the connected agent advertises models.ExactServingAckHeader.
+// A clean HTTP 200 response without the header (e.g. an older v3.13.23 agent
+// during rolling upgrades) returns (false, nil) so the replayer runs the set
+// on the released legacy path; transport errors, timeouts, or non-200 replies
+// return a non-nil error so the caller fails closed after brief retries.
+type ExactServingProber interface {
+	SupportsExactServing(ctx context.Context) (bool, error)
+}
+
+// StartupHealthReader is an optional extension of the instrumentation client
+// that returns (and clears, consume-once) the HTTP headers captured from the
+// startup /agent/health readiness probe (waitForAgent), so Set 1 of native or
+// docker-run replays reuses that answer without a second /agent/health call.
+type StartupHealthReader interface {
+	TakeStartupHealth() http.Header
+}
+
+// ExactStoreAckReader is an optional extension of the instrumentation client
+// that reports whether the agent's last StoreMocks response advertised
+// models.ExactServingAckHeader (used to catch an agent that omitted the header
+// on an earlier health check but is actually a new strict-capable agent).
+type ExactStoreAckReader interface {
+	AgentStoreMocksExactAck() bool
+}
+
+// ConcurrentServingReader is an optional extension of the instrumentation a
+// replay talks to the agent through: whether the agent's last StoreMocks
+// answer advertised concurrent/omitted-test candidate serving
+// (models.ExactConcurrentHeader).
+type ConcurrentServingReader interface {
+	ServesConcurrent() bool
+}
+
+// TestVariablesReader is an optional extension of the instrumentation a replay
+// talks to the agent through: reads back the variable bindings recorded by the
+// agent for the active test case.
+type TestVariablesReader interface {
+	TestVariables(ctx context.Context) ([]models.VariableBinding, error)
+}
+
 // AgentVersionOf is the keploy version instr's agent named in its last answer
 // (AgentVersionReader): "" where it named none, or instr cannot say.
 func AgentVersionOf(instr any) string {

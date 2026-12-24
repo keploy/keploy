@@ -266,6 +266,9 @@ func (a *Agent) StoreMocks(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.ExactMatching() && s.ServesExactConcurrent() {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
 	}
+	if provenswitch.ExactMatching() {
+		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
+	}
 	w.WriteHeader(http.StatusOK)
 	_ = gob.NewEncoder(w).Encode(models.AgentResp{IsSuccess: true})
 }
@@ -407,6 +410,9 @@ func (a *Agent) UpdateMockParams(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(models.AbsentPropagatedHeadersAckHeader, models.AbsentPropagatedHeadersAckApplied)
 	w.Header().Set(models.AbsentHeaderNamesAckHeader, models.AbsentHeaderNamesAckV1)
 	w.Header().Set(models.TolerateAbsentHeaderKeysAckHeader, models.TolerateAbsentHeaderKeysAckV1)
+	if provenswitch.ExactMatching() && updateParamsReq.FilterParams.Exact != nil {
+		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
+	}
 	respondAgent(w, r, http.StatusOK, nil)
 }
 

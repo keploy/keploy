@@ -536,7 +536,7 @@ func (p *exactPlan) unansweredWorkerOf(consumed map[string]models.MockState, sto
 // exactServing reports whether this replay serves each test case exactly
 // its own mocks: under the proven switch, with an agent to serve them.
 func (r *Replayer) exactServing() bool {
-	return provenswitch.ExactMatching() && r.instrument && !r.noAgent
+	return r.exactMatchingForSet() && r.instrument && !r.noAgent
 }
 
 // provenMappings reads what each test case of testSetID owns, under the

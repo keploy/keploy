@@ -7765,19 +7765,28 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			closedAfter = p.nonExactClosedTest
 			p.nonExactClosedTest = ""
 		}
+		exactStaged := w != &p.missWindow
+		if !exactStaged {
+			if m := p.getMockManager(); m != nil {
+				exactStaged = m.ExactServing()
+			} else {
+				exactStaged = closedAfter == ""
+			}
+		}
 		for _, err := range between {
-			// Under the proven switch a miss made between two tests, with no
-			// test's view serving, is the set's (betweenTestsMiss), and so is
-			// one made in the test whose read came before, which keploy
-			// decided after that read (lateInTestMiss): the test this window
-			// opens for begins only after it, and made neither. In non-exact
-			// mode after CloseActiveTestWindow closed the previous test's
-			// window, any miss that landed in the gap before this test opened
-			// is cut-off post-response tail contamination (betweenTestsMiss or
-			// lateInTestMiss) and is never blamed on this test. An earlier
-			// set's test's call (earlierSetMiss) or a late startup call
-			// (beforeSetMiss / markedBeforeFirstTest) keeps its own wrap: a
-			// read unwraps one alone.
+			// When the current set is staged with exact serving, a miss made
+			// between two tests (with no test's view serving) is the set's
+			// (betweenTestsMiss), and one made in the test whose read came
+			// before, decided after that read, is lateInTestMiss: the test this
+			// window opens for begins only after it, and made neither. When the
+			// set was NOT staged with exact serving (e.g. an older CLI talking
+			// to a new agent) and CloseActiveTestWindow closed the previous
+			// test's window, any non-carry-over miss that landed in the gap
+			// before this test opened is cut-off post-response tail
+			// contamination (betweenTestsMiss or lateInTestMiss) and is never
+			// blamed on this test. An earlier set's test's call (earlierSetMiss)
+			// or a late startup call (beforeSetMiss / markedBeforeFirstTest)
+			// keeps its own wrap: a read unwraps one alone.
 			_, isBefore := err.(beforeSetMiss)
 			_, isEarlier := err.(earlierSetMiss)
 			carryOver, isCarryOver := err.(carryOverMiss)
@@ -7785,17 +7794,17 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 			case isBefore, isEarlier:
 			case w.markedBeforeFirstTest(err):
 				err = asBeforeSet(err)
-			case provenswitch.ExactMatching() && madeOutsideEveryTest(err):
+			case madeOutsideEveryTest(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = betweenTestsMiss{err}
-			case provenswitch.ExactMatching() && madeInATestView(err):
+			case exactStaged && madeInATestView(err):
 				if isCarryOver {
 					err = carryOver.error
 				}
 				err = lateInTestMiss{err}
-			case closedAfter != "":
+			case !exactStaged && closedAfter != "":
 				if isCarryOver {
 					err = carryOver.error
 				} else if madeInATestView(err) {
@@ -8689,7 +8698,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
-		} else if m.exactView() == nil && m.isCarryOverCandidate(proxyErr.MismatchReport) {
+		} else if !m.ExactServing() && !madeOutsideEveryTest(proxyErr) && m.isCarryOverCandidate(proxyErr.MismatchReport) {
 			toSend = carryOverMiss{proxyErr}
 		}
 	}
