@@ -699,6 +699,38 @@ func TestColdCacheReadPool_TwoProcessesNoCrossShareAndRevGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("non_kept_elsewhere_scoped_never_caches", func(t *testing.T) {
+		starts.Default.Reset()
+		t.Cleanup(starts.Default.Reset)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetColdCacheOwners(map[string]string{"m1": "test-1"}, []string{"test-1", "test-2", "test-3"}, nil, false)
+		mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+			visit(agent.ColdCacheEntry{Name: "m1", RecordedAt: base, Key: keys[0], Load: func() (*models.Mock, error) { return &models.Mock{Name: "m1"}, nil }})
+			return nil
+		})
+		mm.ServeExactTest("test-2", nil)
+		call := mm.MarkCallRound()
+		held, _ := mm.HoldToRound(call)
+		mm.ServeExactTest("test-3", nil)
+
+		sr, ok := held.(scopedColdCacheReader)
+		if !ok {
+			t.Fatalf("held %T does not implement scopedColdCacheReader", held)
+		}
+		set, ok := sr.coldCachePoolScoped(models.HTTP, []string{key}, "test-2", "", nil)
+		if !ok || set.Rev != 0 || len(set.Candidates) != 1 || set.Candidates[0].Name != "m1" {
+			t.Fatalf("scoped held elsewhere: got (Rev=%d, len=%d, ok=%v), want (0, 1, true)", set.Rev, len(set.Candidates), ok)
+		}
+		if mm.coldCacheCachedKeyCount() != 0 || mm.coldCacheIndexBuilds() != 0 {
+			t.Fatalf("scoped held elsewhere populated cache: keys=%d builds=%d, want 0, 0",
+				mm.coldCacheCachedKeyCount(), mm.coldCacheIndexBuilds())
+		}
+	})
+
 	for _, order := range [][]string{{"svc1#1", "svc2#1"}, {"svc2#1", "svc1#1"}} {
 		t.Run("scoped_mockdb_two_workers_"+order[0]+"_then_"+order[1], func(t *testing.T) {
 			mm := NewMockManager(nil, nil, zap.NewNop())
@@ -763,8 +795,14 @@ func TestColdCacheReadPool_TwoProcessesNoCrossShareAndRevGuards(t *testing.T) {
 					t.Fatalf("scoped %s winner = %q, want %q", proc, got.Name, want)
 				}
 			}
-			if mm.coldCacheCachedKeyCount() != 0 {
-				t.Fatalf("scoped rev=0 populated shared cache: %d", mm.coldCacheCachedKeyCount())
+			if builds := mm.coldCacheIndexBuilds(); builds != 1 {
+				t.Fatalf("scoped two workers indexBuilds = %d, want 1", builds)
+			}
+			if keys := mm.coldCacheCachedKeyCount(); keys != 2 {
+				t.Fatalf("scoped two workers cachedKeys = %d, want 2 (one per process)", keys)
+			}
+			if pivots := mm.coldCacheCachedPivotCount(); pivots != 0 {
+				t.Fatalf("scoped two workers cachedPivots = %d, want 0 (Pivot stays per call)", pivots)
 			}
 		})
 	}
@@ -1261,8 +1299,14 @@ func TestColdCacheReadPool_TwoProcessesFailClosedAllPaths(t *testing.T) {
 					t.Fatalf("live %s: candidates = %v, want %v", proc, names, want)
 				}
 			}
-			if mm.coldCacheCachedKeyCount() != 0 {
-				t.Fatalf("live scopedMockDb populated shared cache: %d", mm.coldCacheCachedKeyCount())
+			if builds := mm.coldCacheIndexBuilds(); builds != 1 {
+				t.Fatalf("live scopedMockDb indexBuilds = %d, want 1", builds)
+			}
+			if keys := mm.coldCacheCachedKeyCount(); keys != 2 {
+				t.Fatalf("live scopedMockDb cachedKeys = %d, want 2 (one per process)", keys)
+			}
+			if pivots := mm.coldCacheCachedPivotCount(); pivots != 0 {
+				t.Fatalf("live scopedMockDb cachedPivots = %d, want 0 (Pivot stays per call)", pivots)
 			}
 		})
 
@@ -1702,5 +1746,344 @@ func TestColdCacheReadPool_RealWrapperChainKeepsIndexOn(t *testing.T) {
 	}
 	if keys := mm.coldCacheCachedKeyCount(); keys != 1 {
 		t.Fatalf("cachedKeys across real wrapper chain = %d, want 1", keys)
+	}
+}
+
+// TestColdCacheReadPool_ScopedMockDbLive20kTwoPids proves that multi-process
+// scopedMockDb.live cold reads over 20,000 resident recordings reuse the
+// store's own RecordedSetGen index (index_builds == 1, process-keyed buckets,
+// Rev == 0 handed to the parser, Pivot and SkipNames per call) and answer
+// 1,000 cold reads across two pids within 1.10x of v3.13.23's resident lookup.
+func TestColdCacheReadPool_ScopedMockDbLive20kTwoPids(t *testing.T) {
+	// Disable exactViewVerify so both arms measure real production lookup time
+	// rather than verify-mode full-tree RBT scans.
+	prevVerify := exactViewVerify.Swap(false)
+	t.Cleanup(func() { exactViewVerify.Store(prevVerify) })
+
+	starts.Default.Reset()
+	t.Cleanup(starts.Default.Reset)
+
+	t.Cleanup(models.RegisterRequestKeys(models.REDIS, func(m *models.Mock) []string {
+		if m == nil {
+			return nil
+		}
+		if k := m.Spec.Metadata["redis_key"]; k != "" {
+			return []string{k}
+		}
+		return nil
+	}))
+
+	const (
+		totalMocks   = 20_000
+		coldReads    = 1_000
+		distinctKeys = 500
+		coldKeys     = 100
+		testsPerProc = 100
+		rounds       = 3
+	)
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	resident := make([]*models.Mock, 0, totalMocks)
+	owners := make(map[string]string, totalMocks)
+	procOwners := make(map[string]string, totalMocks)
+	order := make([]string, 0, testsPerProc*2)
+	windows := make([]models.TestWindow, 0, testsPerProc*2)
+	for _, proc := range []string{"svc1", "svc2"} {
+		for ti := 0; ti < testsPerProc; ti++ {
+			id := fmt.Sprintf("%s::t%04d", proc, ti)
+			order = append(order, id)
+			start := base.Add(time.Duration(len(windows)*100) * time.Millisecond)
+			windows = append(windows, models.TestWindow{TestCase: id, Start: start, End: start.Add(99 * time.Millisecond)})
+		}
+	}
+	for i := 0; i < totalMocks; i++ {
+		proc := "svc1"
+		if i%2 == 1 {
+			proc = "svc2"
+		}
+		name := fmt.Sprintf("%s-mock-%05d", proc, i)
+		rk := fmt.Sprintf("GET key:%04d", (i/2)%distinctKeys)
+		// Assign owners across tests 0..98 (coprime to distinctKeys=500) so
+		// open test t0099 exercises cold-cache reads across every queried key.
+		owner := fmt.Sprintf("%s::t%04d", proc, (i/2)%(testsPerProc-1))
+		owners[name] = owner
+		procOwners[name] = proc
+		resident = append(resident, makeColdRedisMock(name, rk, "val-"+name, base.Add(time.Duration(i)*time.Millisecond)))
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SeedRecordedWindows(windows)
+	mm.SetMocksWithWindow(nil, resident, models.BaseTime, base.Add(24*time.Hour))
+	mm.SetExactMatching(true)
+	mm.SetColdCacheOwners(owners, order, nil, true)
+	mm.SetColdCacheProcessOwners(procOwners)
+
+	const pid1, pid2 uint32 = 44001, 44002
+	starts.Default.Begin(pid1, "svc1::t0099", "svc1", false, base)
+	starts.Default.Begin(pid2, "svc2::t0099", "svc2", false, base)
+	s1 := &scopedMockDb{MockMemDb: mm, pid: pid1, live: true}
+	s2 := &scopedMockDb{MockMemDb: mm, pid: pid2, live: true}
+
+	// Build baseline v3.13.23-style key index on the same 20,000 resident mocks.
+	ix := &integrations.MockIndex{Keys: models.RequestKeys}
+
+	baseWalls := make([]time.Duration, 0, rounds)
+	poolWalls := make([]time.Duration, 0, rounds)
+
+	for round := 0; round < rounds; round++ {
+		// Arm 1: v3.13.23-equivalent resident keyed lookup + process filter.
+		baseStart := time.Now()
+		for i := 0; i < coldReads; i++ {
+			rk := fmt.Sprintf("GET key:%04d", (i/2)%coldKeys)
+			wantPrefix := "svc1-"
+			if i%2 == 1 {
+				wantPrefix = "svc2-"
+			}
+			cands := mm.unfiltered.keyedValues(ix, []string{rk}, models.REDIS)
+			var picked *models.Mock
+			for _, m := range cands {
+				if m != nil && strings.HasPrefix(m.Name, wantPrefix) {
+					picked = m
+					break
+				}
+			}
+			if picked == nil || !strings.HasPrefix(picked.Name, wantPrefix) {
+				t.Fatalf("round %d baseline(%d): picked=%v want prefix %s", round, i, picked, wantPrefix)
+			}
+		}
+		baseWall := time.Since(baseStart)
+		baseWalls = append(baseWalls, baseWall)
+
+		// Arm 2: ColdCacheReadPool through scopedMockDb.live across two pids.
+		poolStart := time.Now()
+		for i := 0; i < coldReads; i++ {
+			rk := fmt.Sprintf("GET key:%04d", (i/2)%coldKeys)
+			view := s1
+			wantPrefix := "svc1-"
+			if i%2 == 1 {
+				view = s2
+				wantPrefix = "svc2-"
+			}
+			set, ok := integrations.ColdCacheReadPool(view, models.REDIS, []string{rk})
+			if !ok || set.Rev != 0 || len(set.Candidates) == 0 {
+				t.Fatalf("round %d scoped live(%d): ok=%v rev=%d len=%d", round, i, ok, set.Rev, len(set.Candidates))
+			}
+			var loaded *models.Mock
+			var loadErr error
+			set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+				if !strings.HasPrefix(c.Name, wantPrefix) {
+					t.Fatalf("round %d scoped live(%d): cross-process candidate %q for %s", round, i, c.Name, wantPrefix)
+				}
+				loaded, loadErr = c.Load()
+				return false
+			})
+			if loadErr != nil || loaded == nil || !strings.HasPrefix(loaded.Name, wantPrefix) {
+				t.Fatalf("round %d scoped live load(%d): err=%v loaded=%v", round, i, loadErr, loaded)
+			}
+		}
+		poolWall := time.Since(poolStart)
+		poolWalls = append(poolWalls, poolWall)
+
+		t.Logf("SCOPED_LIVE_20K_ROUND round=%d base_wall_ms=%.2f pool_wall_ms=%.2f index_builds=%d cached_keys=%d cached_pivots=%d",
+			round+1,
+			float64(baseWall.Microseconds())/1000.0,
+			float64(poolWall.Microseconds())/1000.0,
+			mm.coldCacheIndexBuilds(),
+			mm.coldCacheCachedKeyCount(),
+			mm.coldCacheCachedPivotCount(),
+		)
+	}
+
+	slices.Sort(baseWalls)
+	slices.Sort(poolWalls)
+	medBaseWall := baseWalls[rounds/2]
+	medPoolWall := poolWalls[rounds/2]
+	wallRatio := float64(medPoolWall) / float64(medBaseWall)
+
+	t.Logf("SCOPED_LIVE_20K median_base_wall_ms=%.2f median_pool_wall_ms=%.2f wall_ratio=%.3fx index_builds=%d cached_keys=%d cached_pivots=%d",
+		float64(medBaseWall.Microseconds())/1000.0,
+		float64(medPoolWall.Microseconds())/1000.0,
+		wallRatio,
+		mm.coldCacheIndexBuilds(),
+		mm.coldCacheCachedKeyCount(),
+		mm.coldCacheCachedPivotCount(),
+	)
+
+	if builds := mm.coldCacheIndexBuilds(); builds != 1 {
+		t.Fatalf("index_builds = %d, want 1", builds)
+	}
+	if keys := mm.coldCacheCachedKeyCount(); keys != coldKeys*2 {
+		t.Fatalf("cached_keys = %d, want %d (both pids sharing all %d keys)", keys, coldKeys*2, coldKeys)
+	}
+	if pivots := mm.coldCacheCachedPivotCount(); pivots != 0 {
+		t.Fatalf("cached_pivots = %d, want 0 (Pivot stays per call)", pivots)
+	}
+	mm.treesMu.RLock()
+	unfiltered := mm.unfiltered
+	mm.treesMu.RUnlock()
+	unfiltered.mu.RLock()
+	nameIndexed := unfiltered.trackByName
+	unfiltered.mu.RUnlock()
+	if !nameIndexed {
+		t.Fatalf("resident unfiltered tree did not arm trackByName for O(1) Load()")
+	}
+	if wallRatio > 1.10 {
+		t.Fatalf("median wall ratio = %.3fx (> 1.10x limit)", wallRatio)
+	}
+
+	mm.ResetForReplaySession()
+	if mm.coldCacheCachedKeyCount() != 0 {
+		t.Fatalf("after ResetForReplaySession cachedKeys = %d, want 0", mm.coldCacheCachedKeyCount())
+	}
+}
+
+// TestColdCacheReadPool_FindResidentByNameAndKind verifies that resident
+// cold-cache Load() resolves duplicate mock names with different Kinds through
+// TreeDb.byNameDup under a single RLock and falls back cleanly on unindexed
+// trees.
+func TestColdCacheReadPool_FindResidentByNameAndKind(t *testing.T) {
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	t.Run("duplicate_name_distinct_kind_in_indexed_tree", func(t *testing.T) {
+		httpMock := makeColdHTTPMock("dup-m", "http://dup.local/x", "http-body", base.Add(1*time.Second))
+		redisMock := makeColdRedisMock("dup-m", "GET dup", "redis-val", base.Add(2*time.Second))
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow(nil, []*models.Mock{httpMock, redisMock}, models.BaseTime, base.Add(time.Hour))
+		mm.enableTierNameIndexes()
+
+		gotHTTP, err := mm.findResidentMockByName(models.HTTP, "dup-m")
+		if err != nil || gotHTTP != httpMock {
+			t.Fatalf("findResidentMockByName(HTTP, dup-m) = (%v, %v), want %p", gotHTTP, err, httpMock)
+		}
+		gotRedis, err := mm.findResidentMockByName(models.REDIS, "dup-m")
+		if err != nil || gotRedis != redisMock {
+			t.Fatalf("findResidentMockByName(REDIS, dup-m) = (%v, %v), want %p", gotRedis, err, redisMock)
+		}
+		gotMissing, err := mm.findResidentMockByName(models.Postgres, "dup-m")
+		if err != nil || gotMissing != nil {
+			t.Fatalf("findResidentMockByName(Postgres, dup-m) = (%v, %v), want nil", gotMissing, err)
+		}
+	})
+
+	t.Run("unindexed_tree_fallback", func(t *testing.T) {
+		redisMock := makeColdRedisMock("unidx-m", "GET k", "val", base.Add(time.Second))
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow(nil, []*models.Mock{redisMock}, models.BaseTime, base.Add(time.Hour))
+
+		got, err := mm.findResidentMockByName(models.REDIS, "unidx-m")
+		if err != nil || got != redisMock {
+			t.Fatalf("unindexed findResidentMockByName = (%v, %v), want %p", got, err, redisMock)
+		}
+	})
+}
+
+// TestColdCacheReadPool_ScopedPerCallPivotAndSkipNames proves that with
+// firstRecordedFirst=false (nearest-earlier pivot mode), scopedMockDb callers
+// reuse the store's RecordedSetGen set metadata and process-keyed bucket while
+// computing Pivot and SkipNames per call (cached_pivots == 0, Rev == 0).
+func TestColdCacheReadPool_ScopedPerCallPivotAndSkipNames(t *testing.T) {
+	registerTestColdHTTPKeys(t)
+	starts.Default.Reset()
+	t.Cleanup(starts.Default.Reset)
+
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	url := "http://pivot.local/cfg"
+	key := "GET " + url
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Hour))
+	mm.SetExactMatching(true)
+	mm.SetColdCacheOwners(
+		map[string]string{
+			"m-t1": "svc1::t1",
+			"m-t3": "svc1::t3",
+			"m-t5": "svc1::t5",
+		},
+		[]string{"svc1::t1", "svc1::t2", "svc1::t3", "svc1::t4", "svc1::t5"},
+		nil,
+		false, // nearest-earlier pivot mode
+	)
+	mm.SetColdCacheProcessOwners(map[string]string{
+		"m-t1": "svc1",
+		"m-t3": "svc1",
+		"m-t5": "svc1",
+	})
+	mm.SetColdCacheSource(func(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+		for idx, name := range []string{"m-t1", "m-t3", "m-t5"} {
+			n := name
+			visit(agent.ColdCacheEntry{
+				Name:       n,
+				RecordedAt: base.Add(time.Duration(idx+1) * time.Second),
+				Key:        keys[0],
+				Load:       func() (*models.Mock, error) { return &models.Mock{Name: n, Kind: kind}, nil },
+			})
+		}
+		return nil
+	})
+
+	const pidA, pidB uint32 = 45001, 45002
+	starts.Default.Begin(pidA, "svc1::t2", "svc1", false, base)
+	starts.Default.Begin(pidB, "svc1::t4", "svc1", false, base)
+	viewA := &scopedMockDb{MockMemDb: mm, pid: pidA, live: true}
+	viewB := &scopedMockDb{MockMemDb: mm, pid: pidB, live: true}
+
+	setA, ok := integrations.ColdCacheReadPool(viewA, models.HTTP, []string{key})
+	if !ok || setA.Rev != 0 || setA.Pivot != 1 {
+		t.Fatalf("viewA (t2): got (ok=%v rev=%d pivot=%d), want (true, 0, 1)", ok, setA.Rev, setA.Pivot)
+	}
+	var winA string
+	setA.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+		winA = c.Name
+		return false
+	})
+	if winA != "m-t1" {
+		t.Fatalf("viewA winner = %q, want m-t1", winA)
+	}
+
+	setB, ok := integrations.ColdCacheReadPool(viewB, models.HTTP, []string{key})
+	if !ok || setB.Rev != 0 || setB.Pivot != 2 {
+		t.Fatalf("viewB (t4): got (ok=%v rev=%d pivot=%d), want (true, 0, 2)", ok, setB.Rev, setB.Pivot)
+	}
+	var winB string
+	setB.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+		winB = c.Name
+		return false
+	})
+	if winB != "m-t3" {
+		t.Fatalf("viewB winner = %q, want m-t3", winB)
+	}
+
+	// Verify per-call SkipNames isolation through src.allow on the same key.
+	p := New(zap.NewNop(), nil, &config.Config{})
+	p.SetMappedUniverse([]string{"m-t1", "m-t3", "m-t5"})
+	const pidC uint32 = 45003
+	p.SetWorkerScope(pidC, []string{"m-t3"})
+	viewC := &scopedMockDb{MockMemDb: mm, src: p, chain: []uint32{pidC}}
+	setC, ok := integrations.ColdCacheReadPool(viewC, models.HTTP, []string{key})
+	if !ok || setC.Rev != 0 {
+		t.Fatalf("viewC: got (ok=%v rev=%d), want (true, 0)", ok, setC.Rev)
+	}
+	var winC string
+	setC.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+		winC = c.Name
+		return false
+	})
+	if winC != "m-t1" {
+		t.Fatalf("viewC (skipping m-t3) winner = %q, want m-t1", winC)
+	}
+
+	if builds := mm.coldCacheIndexBuilds(); builds != 1 {
+		t.Fatalf("index_builds = %d, want 1", builds)
+	}
+	if keys := mm.coldCacheCachedKeyCount(); keys != 1 {
+		t.Fatalf("cached_keys = %d, want 1 (same processKey bucket reused)", keys)
+	}
+	if pivots := mm.coldCacheCachedPivotCount(); pivots != 0 {
+		t.Fatalf("cached_pivots = %d, want 0 (Pivot stays per call even with firstRecordedFirst=false)", pivots)
 	}
 }
