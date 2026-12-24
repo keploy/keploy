@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -88,6 +89,17 @@ func TestColdCacheReadHelper_TwoUsersTwoHostsAndWriteGuard(t *testing.T) {
 	if coldCacheCredentialHeadersEqual(maskedRec, aliceLive) {
 		t.Fatalf("redacted credential must never match live bearer token in cold cache")
 	}
+	for _, hdr := range []string{"X-User", "X-Forwarded-User", "X-Remote-User", "X-Tenant"} {
+		recHdr := map[string]string{hdr: "alice"}
+		liveSame := http.Header{hdr: {"alice"}}
+		liveDiff := http.Header{hdr: {"bob"}}
+		if !coldCacheCredentialHeadersEqual(recHdr, liveSame) {
+			t.Fatalf("identical %s must match in cold cache", hdr)
+		}
+		if coldCacheCredentialHeadersEqual(recHdr, liveDiff) {
+			t.Fatalf("different %s must never match in cold cache", hdr)
+		}
+	}
 
 	// Verify tryColdCacheRead refuses POST writes before consulting pool.
 	h := &HTTP{Logger: zap.NewNop()}
@@ -116,6 +128,29 @@ func TestColdCacheReadHelper_TwoUsersTwoHostsAndWriteGuard(t *testing.T) {
 	}
 	if got, ok := h.tryColdCacheRead(context.Background(), getReq, nil, db, nil, nil, nil, nil, &learnMiss{moved: true}, nil); ok || got != nil {
 		t.Fatalf("moved round must not use cold cache")
+	}
+	if coldCacheMissAllowsLookup(&learnMiss{closest: &models.Mock{}, res: learn.Result{Reason: models.MissUnmockedCall}}) {
+		t.Fatalf("lmiss with closest route candidate must not allow cold-cache lookup")
+	}
+	if coldCacheMissAllowsLookup(&learnMiss{res: learn.Result{Reason: models.MissRequestChanged}}) {
+		t.Fatalf("lmiss with non-unmocked reason must not allow cold-cache lookup")
+	}
+	if !coldCacheMissAllowsLookup(&learnMiss{res: learn.Result{Reason: models.MissUnmockedCall}}) {
+		t.Fatalf("clean unmocked lmiss must allow cold-cache lookup")
+	}
+	mPlain := makeMock("m-plain", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`)
+	if !coldCacheCandidateAllowed(mPlain) {
+		t.Fatalf("clean unmasked mock must be eligible for cold-cache read")
+	}
+	mPII := makeMock("m-pii", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`)
+	mPII.Spec.Metadata = map[string]string{piiFieldsMetadataKey: "resp.body.email"}
+	if coldCacheCandidateAllowed(mPII) {
+		t.Fatalf("PII-masked mock must not be eligible for cold-cache read")
+	}
+	mNoisy := makeMock("m-noisy", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`)
+	mNoisy.Noise = []string{"header.authorization"}
+	if coldCacheCandidateAllowed(mNoisy) {
+		t.Fatalf("noisy mock must not be eligible for cold-cache read")
 	}
 
 	// When ColdCacheReadPool is enabled on the backing store, verify Alice/Bob,

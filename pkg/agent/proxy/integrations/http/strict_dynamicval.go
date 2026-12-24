@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -52,6 +53,7 @@ type dynamicMatchCandidate struct {
 type dynamicEchoPair struct {
 	recorded string
 	live     string
+	noBind   bool
 }
 
 type dynamicValBindingSlot struct{}
@@ -191,7 +193,7 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 		b.liveToRec = make(map[string]string, len(pairs))
 	}
 	for _, p := range pairs {
-		if p.recorded == "" || p.live == "" || p.recorded == p.live {
+		if p.noBind || p.recorded == "" || p.live == "" || p.recorded == p.live {
 			continue
 		}
 		if len(b.recToLive) >= maxDynamicBindings {
@@ -308,6 +310,12 @@ func (h *HTTP) strictDynamicValServe(
 		if len(diffs) == 0 {
 			continue
 		}
+		if !hasCached && near != nil && routeMatches(diffs) {
+			c := nearest{mock: m, diffs: diffs, route: true}
+			if c.closerThan(*near) {
+				*near = c
+			}
+		}
 		// If a recording matched every non-clock field and was rejected solely
 		// for a declared clock-rule violation, refuse the call rather than
 		// letting a different recording bypass the clock check via unclear
@@ -321,12 +329,6 @@ func (h *HTTP) strictDynamicValServe(
 		}
 		if onlyClockDiffs {
 			return nil, nil, false, nil
-		}
-		if !hasCached && near != nil && routeMatches(diffs) {
-			c := nearest{mock: m, diffs: diffs, route: true}
-			if c.closerThan(*near) {
-				*near = c
-			}
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
@@ -1021,6 +1023,7 @@ func shouldEchoDynamicKind(fieldPath string, kind dynamicval.Kind) bool {
 type dynamicEvalState struct {
 	ctx              context.Context
 	allowUnclear     bool
+	inPairProbe      bool
 	redactedNoise    []string
 	piiMaskSlotsLeft int
 	inNestedText     bool
@@ -1037,6 +1040,14 @@ type dynamicEvalState struct {
 }
 
 func (s *dynamicEvalState) addPair(recVal, liveVal string) {
+	s.addPairWithBind(recVal, liveVal, true)
+}
+
+func (s *dynamicEvalState) addEchoOnlyPair(recVal, liveVal string) {
+	s.addPairWithBind(recVal, liveVal, false)
+}
+
+func (s *dynamicEvalState) addPairWithBind(recVal, liveVal string, bind bool) {
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return
 	}
@@ -1046,7 +1057,14 @@ func (s *dynamicEvalState) addPair(recVal, liveVal string) {
 	key := recVal + "\x00" + liveVal
 	if !s.seenPair[key] {
 		s.seenPair[key] = true
-		s.pairs = append(s.pairs, dynamicEchoPair{recorded: recVal, live: liveVal})
+		s.pairs = append(s.pairs, dynamicEchoPair{recorded: recVal, live: liveVal, noBind: !bind})
+	} else if bind {
+		for i := range s.pairs {
+			if s.pairs[i].recorded == recVal && s.pairs[i].live == liveVal {
+				s.pairs[i].noBind = false
+				break
+			}
+		}
 	}
 }
 
@@ -1088,6 +1106,34 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
 		return s.evalURLValue(fieldPath, recVal, liveVal, opts, bindings)
 	}
+	// Inside an unordered list/key pair probe, hitting dynamicval's value
+	// length cap means the pair check could not complete -> no pair.
+	if s.inPairProbe && (len(recVal) > dynamicval.MaxJWTLen || len(liveVal) > dynamicval.MaxJWTLen) {
+		return false
+	}
+	switch evalCalendarDatePair(recVal, liveVal, opts) {
+	case calMatched:
+		if isKnownCalendarName(recVal, liveVal, opts) {
+			return false
+		}
+		if opts.IndexIncomplete || (opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(recVal, opts.RecordedAt)) {
+			if !s.allowUnclear {
+				return false
+			}
+			s.noteUnclear(fieldPath, "calendar date value")
+		}
+		s.addField(fieldPath, recVal)
+		return true
+	case calSameDistance:
+		if !s.allowUnclear || isKnownCalendarName(recVal, liveVal, opts) {
+			return false
+		}
+		s.noteUnclear(fieldPath, "date with same distance to clock")
+		s.addField(fieldPath, recVal)
+		return true
+	case calMismatch:
+		return false
+	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
 	case dynamicval.VerdictAppMinted:
@@ -1103,18 +1149,24 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		trimmedRec, trimmedLive := strings.TrimSpace(recVal), strings.TrimSpace(liveVal)
 		recLooksJSON := strings.HasPrefix(trimmedRec, "{") || strings.HasPrefix(trimmedRec, "[")
 		liveLooksJSON := strings.HasPrefix(trimmedLive, "{") || strings.HasPrefix(trimmedLive, "[")
-		if s.nestedJSONDepth < 4 && (recLooksJSON || liveLooksJSON) {
-			rv, rok := decodeJSONDoc([]byte(trimmedRec))
-			lv, lok := decodeJSONDoc([]byte(trimmedLive))
-			if rok != lok {
+		if recLooksJSON || liveLooksJSON {
+			if s.nestedJSONDepth < 4 {
+				rv, rok := decodeJSONDoc([]byte(trimmedRec))
+				lv, lok := decodeJSONDoc([]byte(trimmedLive))
+				if rok != lok {
+					return false
+				}
+				if rok && lok {
+					s.nestedJSONDepth++
+					matchedAny := false
+					ok := s.evalJSONValues(fieldPath, "", false, rv, lv, nil, opts, bindings, &matchedAny)
+					s.nestedJSONDepth--
+					return ok && matchedAny
+				}
+			} else if s.inPairProbe {
+				// Hitting the nested-JSON depth cap inside a pair check means
+				// the elements were not fully compared -> no pair.
 				return false
-			}
-			if rok && lok {
-				s.nestedJSONDepth++
-				matchedAny := false
-				ok := s.evalJSONValues(fieldPath, "", false, rv, lv, nil, opts, bindings, &matchedAny)
-				s.nestedJSONDepth--
-				return ok && matchedAny
 			}
 		}
 		// Structure rule 2: redacted placeholder on the differing field itself
@@ -1126,23 +1178,32 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		// validates each embedded URL structure (scheme/host/query params)
 		// via evalTokenizedText -> evalURLValue.
 		if !s.inNestedText &&
-			len(recVal) <= maxDynamicTextBytes && len(liveVal) <= maxDynamicTextBytes &&
 			(strings.Contains(recVal, "http://") || strings.Contains(recVal, "https://")) &&
 			(strings.Contains(liveVal, "http://") || strings.Contains(liveVal, "https://")) &&
 			strings.ContainsAny(recVal, " \t\r\n<>\"'") && strings.ContainsAny(liveVal, " \t\r\n<>\"'") {
-			s.inNestedText = true
-			ok := s.evalTokenizedText(fieldPath, recVal, liveVal, opts, bindings)
-			s.inNestedText = false
-			return ok
+			if len(recVal) > maxDynamicTextBytes || len(liveVal) > maxDynamicTextBytes {
+				if s.inPairProbe {
+					return false
+				}
+			} else {
+				s.inNestedText = true
+				ok := s.evalTokenizedText(fieldPath, recVal, liveVal, opts, bindings)
+				s.inNestedText = false
+				return ok
+			}
 		}
 		// Trust dynamicval's VerdictUnclear directly (no custom post-dynamicval
-		// value filter): serve with one per-set notice.
+		// value filter): serve with one per-set notice. Never record UNCLEAR
+		// pairs into per-test bindings so look-alike calls (e.g. "1ms"->"2ms"
+		// then "1ms"->"3ms") never conflict; only long (>=12-byte) non-secret
+		// unclear tokens may echo on whole-token boundaries.
 		s.noteUnclear(fieldPath, reason)
-		if !dynamicval.IsCredentialFieldName(fieldPath) &&
+		if len(recVal) >= 12 &&
+			!dynamicval.IsCredentialFieldName(fieldPath) &&
 			!isTimestampLikeString(recVal) &&
 			!isJWTLike(recVal) &&
 			!isPHCPasswordHash(recVal) {
-			s.addPair(recVal, liveVal)
+			s.addEchoOnlyPair(recVal, liveVal)
 		}
 		s.addField(fieldPath, recVal)
 		return true
@@ -1516,9 +1577,13 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 		if sameURLNoiseClass(urlNoise, recRem[ri], liveRem[lj]) {
 			return dynMatchOutcome{matched: true, liveIdx: lj, dynDiffs: 1}
 		}
+		if isPlainWordForListPairing(recRem[ri]) || isPlainWordForListPairing(liveRem[lj]) {
+			return dynMatchOutcome{}
+		}
 		probe := &dynamicEvalState{
 			ctx:             s.ctx,
 			allowUnclear:    s.allowUnclear,
+			inPairProbe:     true,
 			redactedNoise:   s.redactedNoise,
 			inNestedText:    s.inNestedText,
 			nestedJSONDepth: s.nestedJSONDepth,
@@ -1614,7 +1679,7 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 		if k != nil && urlNoiseClassMismatch(k.n.url, recSegs[i], liveSegs[i]) {
 			return false
 		}
-		if !s.evalDynamicSegment("path", recSegs[i], liveSegs[i], opts, bindings) {
+		if !s.evalDynamicSegmentCore("path", recSegs[i], liveSegs[i], opts, bindings, k != nil) {
 			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 && !hasDifferingFileExtension(recSegs[i], liveSegs[i]) {
 				s.piiMaskSlotsLeft--
 				s.noteUnclear("path", "PII-masked path segment differs")
@@ -1634,6 +1699,14 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 // with matching extension or prefix (/s3/<uuid>.txt, /sessions/sess:<token>,
 // /logs/2026-12-24.json).
 func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	return s.evalDynamicSegmentCore(fieldPath, recSeg, liveSeg, opts, bindings, false)
+}
+
+func (s *dynamicEvalState) evalDynamicNameSegment(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	return s.evalDynamicSegmentCore(fieldPath, recSeg, liveSeg, opts, bindings, true)
+}
+
+func (s *dynamicEvalState) evalDynamicSegmentCore(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot, strictNameDigits bool) bool {
 	if bound, conflict := bindings.lookup(recSeg, liveSeg); conflict {
 		return false
 	} else if bound {
@@ -1671,6 +1744,36 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 		}
 		s.addField(fieldPath, recSeg)
 		return true
+	case calSameDistance:
+		if !s.allowUnclear || isKnownCalendarName(recSeg, liveSeg, opts) {
+			return false
+		}
+		s.noteUnclear(fieldPath, "calendar period with same distance to clock")
+		s.addField(fieldPath, recSeg)
+		return true
+	case calMismatch:
+		return false
+	}
+	switch evalCalendarDatePair(recSeg, liveSeg, opts) {
+	case calMatched:
+		if isKnownCalendarName(recSeg, liveSeg, opts) {
+			return false
+		}
+		if opts.IndexIncomplete || (opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(recSeg, opts.RecordedAt)) {
+			if !s.allowUnclear {
+				return false
+			}
+			s.noteUnclear(fieldPath, "calendar date segment")
+		}
+		s.addField(fieldPath, recSeg)
+		return true
+	case calSameDistance:
+		if !s.allowUnclear || isKnownCalendarName(recSeg, liveSeg, opts) {
+			return false
+		}
+		s.noteUnclear(fieldPath, "date with same distance to clock")
+		s.addField(fieldPath, recSeg)
+		return true
 	case calMismatch:
 		return false
 	}
@@ -1703,6 +1806,29 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			if _, conflict := bindings.lookup(recCore, liveCore); conflict {
 				return false
 			}
+			switch evalCalendarDatePair(recCore, liveCore, opts) {
+			case calMatched:
+				if isKnownCalendarName(recCore, liveCore, opts) || isKnownCalendarName(recSeg, liveSeg, opts) {
+					return false
+				}
+				s.addField(fieldPath, recSeg)
+				return true
+			case calSameDistance:
+				if strictNameDigits {
+					// Prefixed path/key names with a non-today full date (e.g.
+					// logs_2026-11-15 -> logs_2026-12-15) must not match as a
+					// calendar month/date shift; fall through to name checks.
+					break
+				}
+				if !s.allowUnclear || isKnownCalendarName(recCore, liveCore, opts) || isKnownCalendarName(recSeg, liveSeg, opts) {
+					return false
+				}
+				s.noteUnclear(fieldPath, "date with same distance to clock")
+				s.addField(fieldPath, recSeg)
+				return true
+			case calMismatch:
+				return false
+			}
 			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
 			if coreVerdict == dynamicval.VerdictAppMinted {
 				pairsBefore := len(s.pairs)
@@ -1715,11 +1841,11 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 				return true
 			}
 		}
-		if fullReason != "unrecognized date or time value" &&
+		if strictNameDigits &&
+			fullReason != "unrecognized date or time value" &&
 			fullReason != "recording has no request time" &&
 			fullReason != "unrecognized epoch timestamp value" &&
 			!isTimestampLikeString(recSeg) && !isTimestampLikeString(liveSeg) &&
-			(!stripped || (!isTimestampLikeString(recCore) && !isTimestampLikeString(liveCore))) &&
 			differOnlyInShortDigits(recSeg, liveSeg) {
 			return false
 		}
@@ -1732,8 +1858,9 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 // digit runs (fewer than 5 digits on both sides), such as "tenant_17" vs
 // "tenant_42" or "events_2020_01" vs "events_2020_02". Plain numbers of 5+
 // digits in a name (such as "batch_12345" vs "batch_67890"), strings with
-// whitespace, embedded ISO dates/clock times, or duration units ("42ms"/"87ms")
-// return false so they remain unclear and are served with one notice.
+// whitespace/clock colons, standalone plain calendar dates (e.g.
+// "24-Dec-2026"), or duration units ("42ms"/"87ms") return false so they
+// remain unclear and are served with one notice.
 func differOnlyInShortDigits(a, b string) bool {
 	if a == "" || b == "" || a == b {
 		return false
@@ -1741,7 +1868,7 @@ func differOnlyInShortDigits(a, b string) bool {
 	if strings.ContainsAny(a, " \t\r\n:") || strings.ContainsAny(b, " \t\r\n:") {
 		return false
 	}
-	if hasEmbeddedISODate(a) || hasEmbeddedISODate(b) || isDurationLiteral(a) || isDurationLiteral(b) {
+	if isPlainCalendarDate(a) || isPlainCalendarDate(b) || isDurationLiteral(a) || isDurationLiteral(b) {
 		return false
 	}
 	ia, ib := 0, 0
@@ -1809,16 +1936,6 @@ func differOnlyInShortDigits(a, b string) bool {
 	return diffRuns == 1 && letterCount == 1 && ((a[0] >= 'a' && a[0] <= 'z') || (a[0] >= 'A' && a[0] <= 'Z'))
 }
 
-func hasEmbeddedISODate(s string) bool {
-	for i := 0; i+10 <= len(s); i++ {
-		if s[i+4] == '-' && s[i+7] == '-' &&
-			isAllASCIIDigits(s[i:i+4]) && isAllASCIIDigits(s[i+5:i+7]) && isAllASCIIDigits(s[i+8:i+10]) {
-			return true
-		}
-	}
-	return false
-}
-
 func isDurationLiteral(s string) bool {
 	i := 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
@@ -1848,14 +1965,25 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 	}
 	matchedAny := false
 	if ru.Host != lu.Host {
-		// Allow private RFC1918 pod IP callback host rotation on the same port
-		// (e.g. http://10.0.1.5:8080/cb -> http://10.0.2.9:8080/cb) as unclear,
-		// while strictly refusing different domain names and any URL/host that
-		// came from an earlier server answer (Rule 1 known-value guard).
-		if !samePortPrivateIPv4(ru.Host, lu.Host) || !s.allowUnclear || isKnownCallbackURL(recURL, liveURL, ru.Host, lu.Host, opts) {
+		if !s.allowUnclear || isKnownCallbackURL(recURL, liveURL, ru.Host, lu.Host, opts) {
 			return false
 		}
-		s.noteUnclear(fieldPath+".host", "private pod IP callback host differs")
+		// Ask dynamicval on the whole URL first so known/embedded refusals apply.
+		if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recURL, liveURL, opts); v == dynamicval.VerdictDifferent {
+			return false
+		}
+		rh, lh := ru.Hostname(), lu.Hostname()
+		if !samePortPrivateIPv4(ru.Host, lu.Host) &&
+			rh != lh &&
+			!(isPrivateOrLoopbackIPv4(rh) && isPrivateOrLoopbackIPv4(lh)) {
+			if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+".host", rh, lh, opts); hv == dynamicval.VerdictDifferent {
+				return false
+			}
+			if hostLabelsDifferOnlyInPlainWords(rh, lh) {
+				return false
+			}
+		}
+		s.noteUnclear(fieldPath+".host", "body URL host differs")
 		s.addField(fieldPath+".host", ru.Host)
 		matchedAny = true
 	}
@@ -1923,6 +2051,46 @@ func samePortPrivateIPv4(hostA, hostB string) bool {
 	ipA, portA := splitHostPort(hostA)
 	ipB, portB := splitHostPort(hostB)
 	return portA == portB && isPrivateIPv4Literal(ipA) && isPrivateIPv4Literal(ipB)
+}
+
+func isPrivateOrLoopbackIPv4(s string) bool {
+	return isPrivateIPv4Literal(s) || strings.HasPrefix(s, "127.")
+}
+
+// hostLabelsDifferOnlyInPlainWords reports whether two different hostnames
+// consist only of plain alphabetic domain labels (e.g. acme.example.com vs
+// evil.example.com) rather than dynamic container IDs or pod names containing
+// hex/digits.
+func hostLabelsDifferOnlyInPlainWords(rh, lh string) bool {
+	if rh == "" || lh == "" || rh == lh {
+		return false
+	}
+	rl := strings.Split(strings.ToLower(rh), ".")
+	ll := strings.Split(strings.ToLower(lh), ".")
+	if len(rl) != len(ll) {
+		for _, p := range rl {
+			if !isPlainWordForListPairing(p) {
+				return false
+			}
+		}
+		for _, p := range ll {
+			if !isPlainWordForListPairing(p) {
+				return false
+			}
+		}
+		return true
+	}
+	sawDiff := false
+	for i := range rl {
+		if rl[i] == ll[i] {
+			continue
+		}
+		sawDiff = true
+		if !isPlainWordForListPairing(rl[i]) || !isPlainWordForListPairing(ll[i]) {
+			return false
+		}
+	}
+	return sawDiff
 }
 
 func isKnownCallbackURL(recURL, liveURL, recHost, liveHost string, opts dynamicval.Options) bool {
@@ -2137,6 +2305,9 @@ func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictK
 		}
 	}
 	if len(recBytes) > maxDynamicBodyBytes || len(liveBytes) > maxDynamicBodyBytes {
+		if s.inPairProbe {
+			return false
+		}
 		s.noteUnclear("body", "request body exceeds dynamic comparison size limit")
 		s.addField("body", "oversized")
 		return true
@@ -2410,6 +2581,9 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
 		matchedEdges, ok := matchBipartiteOutcomes(len(unmatchedRec), len(unmatchedLive), func(ri, lj int) dynMatchOutcome {
 			rk, lk := unmatchedRec[ri], unmatchedLive[lj]
+			if isPlainWordForListPairing(rk) || isPlainWordForListPairing(lk) {
+				return dynMatchOutcome{}
+			}
 			childRisk := rk
 			if risk != "" {
 				childRisk = risk + "." + rk
@@ -2417,11 +2591,12 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			probe := &dynamicEvalState{
 				ctx:             s.ctx,
 				allowUnclear:    s.allowUnclear,
+				inPairProbe:     true,
 				redactedNoise:   s.redactedNoise,
 				inNestedText:    s.inNestedText,
 				nestedJSONDepth: s.nestedJSONDepth,
 			}
-			if !probe.evalDynamicSegment(exact+".<key>", rk, lk, opts, bindings) {
+			if !probe.evalDynamicNameSegment(exact+".<key>", rk, lk, opts, bindings) {
 				return dynMatchOutcome{}
 			}
 			probeMatched := false
@@ -2445,7 +2620,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			if risk != "" {
 				childRisk = risk + "." + rk
 			}
-			if !s.evalDynamicSegment(exact+".<key>", rk, lk, opts, bindings) {
+			if !s.evalDynamicNameSegment(exact+".<key>", rk, lk, opts, bindings) {
 				return false
 			}
 			*matchedAny = true
@@ -2472,6 +2647,12 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 
 		inOrderOK := true
 		for i := range rv {
+			if rs, okR := rv[i].(string); okR {
+				if ls, okL := lv[i].(string); okL && rs != ls && isPlainWordForListPairing(rs) != isPlainWordForListPairing(ls) {
+					inOrderOK = false
+					break
+				}
+			}
 			if !s.evalJSONValues(exact+"["+strconv.Itoa(i)+"]", elemRisk, learned, rv[i], lv[i], k, opts, bindings, matchedAny) {
 				inOrderOK = false
 				break
@@ -2560,9 +2741,17 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
 		matchedEdges, ok := matchBipartiteOutcomes(len(unRec), len(unLive), func(ri, lj int) dynMatchOutcome {
 			rIdx, lIdx := unRec[ri], unLive[lj]
+			if rs, okR := rv[rIdx].(string); okR {
+				if ls, okL := lv[lIdx].(string); okL && rs != ls {
+					if isPlainWordForListPairing(rs) || isPlainWordForListPairing(ls) {
+						return dynMatchOutcome{}
+					}
+				}
+			}
 			probe := &dynamicEvalState{
 				ctx:             s.ctx,
 				allowUnclear:    s.allowUnclear,
+				inPairProbe:     true,
 				redactedNoise:   s.redactedNoise,
 				inNestedText:    s.inNestedText,
 				nestedJSONDepth: s.nestedJSONDepth,
@@ -2813,6 +3002,9 @@ func (s *dynamicEvalState) evalMultipartBody(
 			matchedAny = true
 		}
 		if rp.oversized || lp.oversized {
+			if s.inPairProbe {
+				return false
+			}
 			s.noteUnclear(partPath, "multipart part exceeds dynamic comparison size limit")
 			s.addField(partPath, "oversized_part")
 			matchedAny = true
@@ -2858,7 +3050,7 @@ func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes 
 		return true
 	}
 	if len(recBytes) > maxDynamicTextBytes || len(liveBytes) > maxDynamicTextBytes {
-		if !s.allowUnclear {
+		if !s.allowUnclear || s.inPairProbe {
 			return false
 		}
 		s.noteUnclear(prefix, "text request body exceeds dynamic comparison size limit")
@@ -3107,18 +3299,35 @@ func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamic
 	sort.SliceStable(sortedPairs, func(i, j int) bool {
 		return len(sortedPairs[i].recorded) > len(sortedPairs[j].recorded)
 	})
-	oldNew := make([]string, 0, len(sortedPairs)*2)
+	var exactOldNew []string
+	var boundedPairs []dynamicEchoPair
 	for _, p := range sortedPairs {
-		oldNew = append(oldNew, p.recorded, p.live)
+		if p.noBind {
+			boundedPairs = append(boundedPairs, p)
+		} else {
+			exactOldNew = append(exactOldNew, p.recorded, p.live)
+		}
 	}
-	replacer := strings.NewReplacer(oldNew...)
+	var exactReplacer *strings.Replacer
+	if len(exactOldNew) > 0 {
+		exactReplacer = strings.NewReplacer(exactOldNew...)
+	}
+	replaceAll := func(s string) string {
+		if exactReplacer != nil {
+			s = exactReplacer.Replace(s)
+		}
+		for _, p := range boundedPairs {
+			s = replaceTokenBounded(s, p.recorded, p.live)
+		}
+		return s
+	}
 
-	newBody := replacer.Replace(resp.Body)
+	newBody := replaceAll(resp.Body)
 	var newHeader map[string]string
 	var newLineLengths models.HeaderLineLengths
 	changedHeaders := make(map[string]bool)
 	for hk, hv := range resp.Header {
-		replaced, updatedLens := replaceHeaderPreservingLineLengths(hv, resp.HeaderLineLengths[hk], replacer)
+		replaced, updatedLens := replaceHeaderPreservingLineLengthsFn(hv, resp.HeaderLineLengths[hk], replaceAll)
 		if replaced != hv {
 			if newHeader == nil {
 				newHeader = maps.Clone(resp.Header)
@@ -3135,6 +3344,19 @@ func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamic
 	}
 	echoed := 0
 	for _, p := range sortedPairs {
+		if p.noBind {
+			if replaceTokenBounded(resp.Body, p.recorded, p.live) != resp.Body {
+				echoed++
+				continue
+			}
+			for _, hv := range resp.Header {
+				if replaceTokenBounded(hv, p.recorded, p.live) != hv {
+					echoed++
+					break
+				}
+			}
+			continue
+		}
 		if strings.Contains(resp.Body, p.recorded) {
 			echoed++
 			continue
@@ -3197,18 +3419,59 @@ func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamic
 	return out, echoed
 }
 
-func replaceHeaderPreservingLineLengths(val string, lengths []int, replacer *strings.Replacer) (string, []int) {
+func isEchoWordByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func replaceTokenBounded(s, oldStr, newStr string) string {
+	if oldStr == "" || !strings.Contains(s, oldStr) {
+		return s
+	}
+	var sb strings.Builder
+	pos := 0
+	changed := false
+	for {
+		idx := strings.Index(s[pos:], oldStr)
+		if idx < 0 {
+			if !changed {
+				return s
+			}
+			sb.WriteString(s[pos:])
+			return sb.String()
+		}
+		start := pos + idx
+		end := start + len(oldStr)
+		leftOK := start == 0 || !isEchoWordByte(s[start-1])
+		rightOK := end == len(s) || !isEchoWordByte(s[end])
+		if leftOK && rightOK {
+			if !changed {
+				sb.Grow(len(s))
+				changed = true
+			}
+			sb.WriteString(s[pos:start])
+			sb.WriteString(newStr)
+			pos = end
+		} else {
+			if changed {
+				sb.WriteString(s[pos : start+1])
+			}
+			pos = start + 1
+		}
+	}
+}
+
+func replaceHeaderPreservingLineLengthsFn(val string, lengths []int, replaceFn func(string) string) (string, []int) {
 	if len(lengths) < 2 {
-		return replacer.Replace(val), nil
+		return replaceFn(val), nil
 	}
 	lines, ok := splitRecordedHeaderLines(val, lengths)
 	if !ok {
-		return replacer.Replace(val), nil
+		return replaceFn(val), nil
 	}
 	newLens := make([]int, len(lines))
 	changed := false
 	for i, line := range lines {
-		rep := replacer.Replace(line)
+		rep := replaceFn(line)
 		if rep != line {
 			changed = true
 		}
@@ -3277,24 +3540,96 @@ type calendarMatchResult uint8
 const (
 	calNotCalendar calendarMatchResult = iota
 	calMatched
+	calSameDistance
 	calMismatch
 )
 
+// isPlainWordForListPairing reports whether s is a plain word or short
+// delimiter-separated plain-word label (e.g. "pending", "shipped", "Active",
+// "IN_PROGRESS", "in-progress") with zero digits, so an unordered list search
+// never pairs a plain status/label word with an ID, token, or timestamp.
+func isPlainWordForListPairing(s string) bool {
+	if len(s) == 0 || len(s) > 48 {
+		return false
+	}
+	words := 0
+	inWord := false
+	wordStart := 0
+	checkToken := func(tok string) bool {
+		if len(tok) == 0 {
+			return false
+		}
+		allLower, allUpper, titleCase := true, true, true
+		idx := 0
+		for _, r := range tok {
+			if !unicode.IsLetter(r) {
+				return false
+			}
+			if unicode.IsUpper(r) {
+				allLower = false
+				if idx > 0 {
+					titleCase = false
+				}
+			} else if unicode.IsLower(r) {
+				allUpper = false
+				if idx == 0 {
+					titleCase = false
+				}
+			} else {
+				return false
+			}
+			idx++
+		}
+		return idx > 0 && (allLower || allUpper || titleCase)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '_' || c == '-' {
+			if !inWord {
+				return false
+			}
+			if !checkToken(s[wordStart:i]) {
+				return false
+			}
+			words++
+			if words > 4 {
+				return false
+			}
+			inWord = false
+			continue
+		}
+		if !inWord {
+			inWord = true
+			wordStart = i
+		}
+	}
+	if !inWord || !checkToken(s[wordStart:]) {
+		return false
+	}
+	return true
+}
+
 // evalCalendarMonthOrYearName checks whether recName and liveName are
 // identical except for a delimiter-bounded (or whole-segment) calendar month
-// (YYYY_MM, YYYY-MM, YYYYMM) or year (YYYY). Returns calMatched when the
-// recorded token matches recAt's month/year and the live token matches now's
-// current month/year, calMismatch when both sides carry same-format calendar
-// month/year tokens that do not match (recAt, now), and calNotCalendar
-// otherwise.
+// (YYYY_MM, YYYY-MM, YYYY.MM, YYYYMM) or year (YYYY). Returns calMatched when
+// the recorded token matches recAt's month/year and the live token matches
+// now's current month/year, calSameDistance when both sides sit at the same
+// non-zero month/year distance from their own clock within ±3 years (e.g. last
+// month's period or two years ahead), calMismatch when both sides carry
+// same-format calendar month/year tokens that do not satisfy either rule, and
+// calNotCalendar otherwise.
 func evalCalendarMonthOrYearName(recName, liveName string, recAt, now time.Time) calendarMatchResult {
 	if recAt.IsZero() || now.IsZero() || recName == "" || liveName == "" || recName == liveName {
 		return calNotCalendar
 	}
 	sawMismatch := false
-	if r := evalCalendarMonthOrYearPair(recName, liveName, recAt, now); r == calMatched {
+	sawSameDistance := false
+	switch evalCalendarMonthOrYearPair(recName, liveName, recAt, now) {
+	case calMatched:
 		return calMatched
-	} else if r == calMismatch {
+	case calSameDistance:
+		sawSameDistance = true
+	case calMismatch:
 		sawMismatch = true
 	}
 	minLen := len(recName)
@@ -3320,9 +3655,10 @@ func evalCalendarMonthOrYearName(recName, liveName string, recAt, now time.Time)
 			if s+q >= len(recName) || s+q >= len(liveName) {
 				continue
 			}
-			// Never slice across a '-' or '_' delimiter immediately adjacent to
-			// ASCII digits on either side (which would split a full YYYY-MM-DD
-			// or YYYY_MM_DD date token into a partial YYYY-MM or YYYY slice).
+			// Never slice across a '-', '_', or '.' delimiter immediately
+			// adjacent to ASCII digits on either side (which would split a
+			// full YYYY-MM-DD, YYYY_MM_DD, or YYYY.MM.DD date token into a
+			// partial YYYY-MM or YYYY slice).
 			if isDateTokenSplit(recName, s, q) || isDateTokenSplit(liveName, s, q) {
 				continue
 			}
@@ -3334,10 +3670,15 @@ func evalCalendarMonthOrYearName(recName, liveName string, recAt, now time.Time)
 			switch evalCalendarMonthOrYearPair(rc, lc, recAt, now) {
 			case calMatched:
 				return calMatched
+			case calSameDistance:
+				sawSameDistance = true
 			case calMismatch:
 				sawMismatch = true
 			}
 		}
+	}
+	if sawSameDistance {
+		return calSameDistance
 	}
 	if sawMismatch {
 		return calMismatch
@@ -3401,7 +3742,7 @@ func isCalendarMonthToken(s string) bool {
 		t, err := time.Parse("200601", s)
 		return err == nil && t.Year() >= 2000 && t.Year() <= 2100
 	case 7:
-		if s[4] != '_' && s[4] != '-' {
+		if s[4] != '_' && s[4] != '-' && s[4] != '.' {
 			return false
 		}
 		if !isAllASCIIDigits(s[:4]) || !isAllASCIIDigits(s[5:]) {
@@ -3418,11 +3759,11 @@ func isCalendarMonthToken(s string) bool {
 func isDateTokenSplit(name string, s, q int) bool {
 	if s >= 2 {
 		d := name[s-1]
-		if (d == '-' || d == '_') && name[s-2] >= '0' && name[s-2] <= '9' {
+		if (d == '-' || d == '_' || d == '.') && name[s-2] >= '0' && name[s-2] <= '9' {
 			// Only treat the preceding token as part of a full date (e.g.
-			// 2026-12-24 -> do not slice 12-24 or 24) when it is a pure
-			// standalone 2- or 4-digit run bounded by start or a delimiter, NOT
-			// a letter-prefixed identifier like "v2_2020_01".
+			// 2026-12-24 or 2026.12.24 -> do not slice 12-24 or 24) when it is
+			// a pure standalone 2- or 4-digit run bounded by start or a
+			// delimiter, NOT a letter-prefixed identifier like "v2_2020_01".
 			p := s - 2
 			for p > 0 && name[p-1] >= '0' && name[p-1] <= '9' {
 				p--
@@ -3436,7 +3777,7 @@ func isDateTokenSplit(name string, s, q int) bool {
 	if q >= 2 {
 		pos := len(name) - q
 		d := name[pos]
-		if (d == '-' || d == '_') && name[pos+1] >= '0' && name[pos+1] <= '9' {
+		if (d == '-' || d == '_' || d == '.') && name[pos+1] >= '0' && name[pos+1] <= '9' {
 			p := pos + 1
 			for p < len(name) && name[p] >= '0' && name[p] <= '9' {
 				p++
@@ -3455,6 +3796,9 @@ func evalCalendarMonthOrYearPair(recCore, liveCore string, recAt, now time.Time)
 		return calNotCalendar
 	}
 	var layout string
+	var recY, liveY int
+	var recM, liveM int
+	isYearOnly := false
 	switch len(recCore) {
 	case 4:
 		if !isAllASCIIDigits(recCore) || !isAllASCIIDigits(liveCore) {
@@ -3466,6 +3810,8 @@ func evalCalendarMonthOrYearPair(recCore, liveCore string, recAt, now time.Time)
 			return calNotCalendar
 		}
 		layout = "2006"
+		recY, liveY = ry, ly
+		isYearOnly = true
 	case 6:
 		if !isAllASCIIDigits(recCore) || !isAllASCIIDigits(liveCore) {
 			return calNotCalendar
@@ -3476,6 +3822,8 @@ func evalCalendarMonthOrYearPair(recCore, liveCore string, recAt, now time.Time)
 			return calNotCalendar
 		}
 		layout = "200601"
+		recY, recM = rt.Year(), int(rt.Month())
+		liveY, liveM = lt.Year(), int(lt.Month())
 	case 7:
 		if recCore[4] != liveCore[4] {
 			return calNotCalendar
@@ -3485,6 +3833,8 @@ func evalCalendarMonthOrYearPair(recCore, liveCore string, recAt, now time.Time)
 			layout = "2006_01"
 		case '-':
 			layout = "2006-01"
+		case '.':
+			layout = "2006.01"
 		default:
 			return calNotCalendar
 		}
@@ -3493,6 +3843,8 @@ func evalCalendarMonthOrYearPair(recCore, liveCore string, recAt, now time.Time)
 		if err1 != nil || err2 != nil || rt.Year() < 2000 || rt.Year() > 2100 || lt.Year() < 2000 || lt.Year() > 2100 {
 			return calNotCalendar
 		}
+		recY, recM = rt.Year(), int(rt.Month())
+		liveY, liveM = lt.Year(), int(lt.Month())
 	default:
 		return calNotCalendar
 	}
@@ -3508,7 +3860,157 @@ func evalCalendarMonthOrYearPair(recCore, liveCore string, recAt, now time.Time)
 			return calMatched
 		}
 	}
+	for _, loc := range locs {
+		ra := recAt.In(loc)
+		na := now.In(loc)
+		if isYearOnly {
+			recOff := recY - ra.Year()
+			liveOff := liveY - na.Year()
+			if recOff == liveOff && recOff >= -3 && recOff <= 3 {
+				return calSameDistance
+			}
+		} else {
+			recOff := (recY*12 + recM) - (ra.Year()*12 + int(ra.Month()))
+			liveOff := (liveY*12 + liveM) - (na.Year()*12 + int(na.Month()))
+			if recOff == liveOff && recOff >= -36 && recOff <= 36 {
+				return calSameDistance
+			}
+		}
+	}
 	return calMismatch
+}
+
+func parsePlainCalendarDate(s string) (time.Time, string, bool) {
+	if len(s) < 8 || len(s) > 12 {
+		return time.Time{}, "", false
+	}
+	var layout string
+	switch {
+	case len(s) == 10 && s[4] == '-' && s[7] == '-':
+		layout = "2006-01-02"
+	case len(s) == 10 && s[4] == '.' && s[7] == '.':
+		layout = "2006.01.02"
+	case len(s) == 10 && s[2] == '/' && s[5] == '/':
+		layout = "02/01/2006"
+	case len(s) == 8 && isAllASCIIDigits(s):
+		layout = "20060102"
+	case len(s) == 11 && s[2] == '-' && s[6] == '-':
+		layout = "02-Jan-2006"
+	case len(s) == 10 && s[1] == '-' && s[5] == '-':
+		layout = "2-Jan-2006"
+	default:
+		return time.Time{}, "", false
+	}
+	t, err := time.Parse(layout, s)
+	if err != nil || t.Year() < 1970 || t.Year() > 2100 {
+		return time.Time{}, "", false
+	}
+	if layout == "20060102" && t.Year() < 2000 {
+		return time.Time{}, "", false
+	}
+	return t, layout, true
+}
+
+func isPlainCalendarDate(s string) bool {
+	_, _, ok := parsePlainCalendarDate(s)
+	return ok
+}
+
+func utcCalendarDayNum(y int, m time.Month, d int) int {
+	return int(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400)
+}
+
+func sameCalendarYearOffset(recDate, recAnchor, liveDate, liveAnchor time.Time) bool {
+	ry := recDate.Year() - recAnchor.Year()
+	ly := liveDate.Year() - liveAnchor.Year()
+	if ry != ly || ry == 0 || ry < -4 || ry > 4 {
+		return false
+	}
+	return recDate.Month() == recAnchor.Month() && recDate.Day() == recAnchor.Day() &&
+		liveDate.Month() == liveAnchor.Month() && liveDate.Day() == liveAnchor.Day()
+}
+
+// evalCalendarDatePair evaluates same-format plain calendar dates (including
+// dot-separated "2026.12.24" and month-name "24-Dec-2026") and old RFC3339
+// timestamps against (opts.RecordedAt, opts.Now). Returns calMatched for
+// extended date formats matching today on both sides, calSameDistance when
+// both dates sit at the same non-zero distance from their own clock (e.g.
+// two years ahead), calMismatch when an old date (>400 days in the past) has
+// a different distance on the two sides, and calNotCalendar otherwise.
+func evalCalendarDatePair(recVal, liveVal string, opts dynamicval.Options) calendarMatchResult {
+	if opts.RecordedAt.IsZero() || recVal == "" || liveVal == "" || recVal == liveVal {
+		return calNotCalendar
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rt, rLayout, rok := parsePlainCalendarDate(recVal)
+	lt, lLayout, lok := parsePlainCalendarDate(liveVal)
+	if rok && lok && rLayout == lLayout {
+		locs := []*time.Location{time.UTC}
+		if opts.RecordedAt.Location() != nil && opts.RecordedAt.Location() != time.UTC {
+			locs = append(locs, opts.RecordedAt.Location())
+		}
+		if now.Location() != nil && now.Location() != time.UTC && now.Location() != opts.RecordedAt.Location() {
+			locs = append(locs, now.Location())
+		}
+		extLayout := rLayout == "2006.01.02" || rLayout == "02-Jan-2006" || rLayout == "2-Jan-2006"
+		sameDist := false
+		allOldDiff := true
+		for _, loc := range locs {
+			ra := opts.RecordedAt.In(loc)
+			na := now.In(loc)
+			recDays := utcCalendarDayNum(rt.Year(), rt.Month(), rt.Day()) - utcCalendarDayNum(ra.Year(), ra.Month(), ra.Day())
+			liveDays := utcCalendarDayNum(lt.Year(), lt.Month(), lt.Day()) - utcCalendarDayNum(na.Year(), na.Month(), na.Day())
+			if recDays == 0 && liveDays == 0 {
+				if extLayout {
+					return calMatched
+				}
+				return calNotCalendar
+			}
+			if (recDays == liveDays || sameCalendarYearOffset(rt, ra, lt, na)) && recDays >= -4*366 && recDays <= 4*366 {
+				sameDist = true
+				allOldDiff = false
+				continue
+			}
+			if recDays >= -400 && liveDays >= -400 {
+				allOldDiff = false
+			}
+		}
+		if sameDist {
+			return calSameDistance
+		}
+		if allOldDiff {
+			return calMismatch
+		}
+		return calNotCalendar
+	}
+	// Old RFC3339 timestamps (>400 days in the past) with a different distance
+	// to the clock on the two sides are refused; same-distance future
+	// timestamps (e.g. 2 years ahead) return calSameDistance so they are
+	// served with one notice.
+	if len(recVal) >= 20 && len(recVal) <= 35 && len(liveVal) >= 20 && len(liveVal) <= 35 &&
+		strings.Contains(recVal, "T") && strings.Contains(liveVal, "T") {
+		rts, rerr := time.Parse(time.RFC3339Nano, recVal)
+		lts, lerr := time.Parse(time.RFC3339Nano, liveVal)
+		if rerr == nil && lerr == nil {
+			recOff := rts.Sub(opts.RecordedAt)
+			liveOff := lts.Sub(now)
+			diff := liveOff - recOff
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= 10*time.Second && recOff >= -4*366*24*time.Hour && recOff <= 4*366*24*time.Hour &&
+				(recOff > 400*24*time.Hour || recOff < -400*24*time.Hour) {
+				return calSameDistance
+			}
+			if (recOff < -400*24*time.Hour || liveOff < -400*24*time.Hour) && diff > 24*time.Hour {
+				return calMismatch
+			}
+		}
+	}
+	return calNotCalendar
 }
 
 func isAllASCIIDigits(s string) bool {

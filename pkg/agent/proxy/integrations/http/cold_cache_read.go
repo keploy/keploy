@@ -46,7 +46,7 @@ func (h *HTTP) tryColdCacheRead(
 	if diag != nil && (diag.answered != nil || diag.variable != nil) {
 		return nil, false
 	}
-	if lmiss != nil && (lmiss.moved || lmiss.answered != nil || lmiss.closest != nil || lmiss.res.Reason != models.MissUnmockedCall) {
+	if !coldCacheMissAllowsLookup(lmiss) {
 		return nil, false
 	}
 	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
@@ -74,7 +74,7 @@ func (h *HTTP) tryColdCacheRead(
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
 			return true
 		}
-		if hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0 {
+		if !coldCacheCandidateAllowed(m) {
 			return true
 		}
 		if !sameDestination(liveDest, recordedDestination(m)) {
@@ -113,12 +113,28 @@ func (h *HTTP) tryColdCacheRead(
 	return winner, true
 }
 
+func coldCacheMissAllowsLookup(lmiss *learnMiss) bool {
+	if lmiss == nil {
+		return true
+	}
+	return !lmiss.moved && lmiss.answered == nil && lmiss.closest == nil && lmiss.res.Reason == models.MissUnmockedCall
+}
+
+func coldCacheCandidateAllowed(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	return !(hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0)
+}
+
 func isColdCacheIdentityHeader(name string) bool {
 	if dynamicval.IsCredentialHeader(name) || models.IsRequestLoginHeader(name) {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "cookie", "x-session-id", "x-session-token", "x-user-id", "x-tenant-id", "x-account-id", "x-org-id":
+	case "cookie", "x-session-id", "x-session-token", "x-user-id", "x-user",
+		"x-forwarded-user", "x-remote-user", "x-tenant-id", "x-tenant",
+		"x-account-id", "x-org-id":
 		return true
 	}
 	return false
