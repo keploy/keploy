@@ -685,10 +685,27 @@ func matchCredentialTokenPairWithRotation(recVal, liveVal string, opts Options, 
 
 func stripSharedDelimPrefixSuffix(a, b string) (string, string) {
 	lcp := commonPrefixLen(a, b)
-	for lcp > 0 && !isWrapperDelim(a[lcp-1]) {
-		lcp--
+	delimLCP := lcp
+	for delimLCP > 0 && !isWrapperDelim(a[delimLCP-1]) {
+		delimLCP--
 	}
-	ra, rb := a[lcp:], b[lcp:]
+	if delimLCP == 0 && lcp >= 2 && lcp <= 8 {
+		// Allow stripping a short pure-letter static prefix (e.g. "sess" in
+		// "sess9f2K7pQxV3" vs "sess4tR8mWzL0c") when both remaining tails are
+		// >= 8 chars with mixed classes.
+		allAlpha := true
+		for i := 0; i < lcp; i++ {
+			c := a[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+				allAlpha = false
+				break
+			}
+		}
+		if allAlpha && len(a)-lcp >= 8 && len(b)-lcp >= 8 && hasMixedTokenCharset(a[lcp:]) && hasMixedTokenCharset(b[lcp:]) {
+			delimLCP = lcp
+		}
+	}
+	ra, rb := a[delimLCP:], b[delimLCP:]
 	lcs := commonSuffixLen(ra, rb)
 	for lcs > 0 && !isWrapperDelim(ra[len(ra)-lcs]) {
 		lcs--
@@ -2874,18 +2891,36 @@ func isPrintableASCIIText(b []byte) bool {
 		return false
 	}
 	letters := 0
+	maxConsecLetters := 0
+	curLetters := 0
 	hasKVDelim := false
 	for _, c := range b {
-		if c < 0x20 || c > 0x7e {
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		isTextPunct := c == ' ' || c == '_' || c == '-' || c == '.' || c == ',' ||
+			c == ':' || c == '=' || c == '/' || c == '&' || c == '?' ||
+			c == ';' || c == '@' || c == '+' || c == '\'' || c == '"' ||
+			c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+		if !isLetter && !isDigit && !isTextPunct {
 			return false
 		}
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+		if isLetter {
 			letters++
-		} else if c == '=' || c == ':' {
-			hasKVDelim = true
+			curLetters++
+			if curLetters > maxConsecLetters {
+				maxConsecLetters = curLetters
+			}
+		} else {
+			curLetters = 0
+			if c == '=' || c == ':' {
+				hasKVDelim = true
+			}
 		}
 	}
-	return letters*2 >= len(b) || (letters >= 1 && hasKVDelim)
+	if hasKVDelim && maxConsecLetters >= 2 {
+		return true
+	}
+	return maxConsecLetters >= 4 && letters*2 >= len(b)
 }
 
 func matchShortBase64JSONOrText(recVal, liveVal string, opts Options, rotated bool) (handled bool, matched bool) {
@@ -2924,7 +2959,37 @@ func tryDecodeBase64Segment(seg string) ([]byte, bool) {
 func matchPrefixedBase64JSONOrText(recVal, liveVal string, opts Options, rotated bool) (handled bool, matched bool) {
 	splitPrefix := func(s string) (pfx, rest string, ok bool) {
 		idx := strings.IndexAny(s, "_-")
-		if idx <= 0 || idx > 16 || idx+8 > len(s) {
+		if idx <= 0 || idx > 12 || idx+8 > len(s) {
+			return "", "", false
+		}
+		// Require a clean uniform-case word/version prefix (e.g. "tok_",
+		// "sess_", "v1_", "AUTH-") rather than random mixed-case Base64URL
+		// bytes that happen to contain '-' or '_'.
+		stem := s[:idx]
+		allLower, allUpper := true, true
+		letters, digits := 0, 0
+		for i := 0; i < len(stem); i++ {
+			c := stem[i]
+			switch {
+			case c >= 'a' && c <= 'z':
+				if digits > 0 {
+					return "", "", false
+				}
+				allUpper = false
+				letters++
+			case c >= 'A' && c <= 'Z':
+				if digits > 0 {
+					return "", "", false
+				}
+				allLower = false
+				letters++
+			case c >= '0' && c <= '9':
+				digits++
+			default:
+				return "", "", false
+			}
+		}
+		if letters == 0 || digits > 2 || (!allLower && !allUpper) {
 			return "", "", false
 		}
 		return s[:idx+1], s[idx+1:], true
@@ -2977,22 +3042,37 @@ func matchDotSegmentedBase64(recVal, liveVal string, opts Options, rotated bool)
 	}
 	rParts := strings.Split(rWork, sep)
 	lParts := strings.Split(lWork, sep)
-	hasJSONOrText := false
-	for _, p := range rParts {
-		if dec, ok := tryDecodeBase64Segment(p); ok && (isJSONPayload(dec) || (len(dec) >= 6 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
-			hasJSONOrText = true
-			break
-		}
+	isRailsLike := func(parts []string) bool {
+		return len(parts) == 2 && isHexToken(parts[1], 32, 128)
 	}
-	if !hasJSONOrText {
-		for _, p := range lParts {
-			if dec, ok := tryDecodeBase64Segment(p); ok && (isJSONPayload(dec) || (len(dec) >= 6 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
-				hasJSONOrText = true
-				break
+	hasJSON := false
+	hasText := false
+	checkParts := func(parts []string) {
+		for _, p := range parts {
+			dec, ok := tryDecodeBase64Segment(p)
+			if !ok {
+				continue
+			}
+			if isJSONPayload(dec) {
+				hasJSON = true
+			} else if (len(dec) >= 6 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec)) {
+				hasText = true
 			}
 		}
 	}
-	if !hasJSONOrText {
+	checkParts(rParts)
+	checkParts(lParts)
+	// For "--" (Rails MessageVerifier), avoid false hits on random Base64URL
+	// tokens that happen to contain "--" on one side and decode to a few
+	// coincidental ASCII bytes: require JSON, or both sides having "--", or a
+	// hex HMAC signature segment on the "--"-bearing side.
+	if sep == "--" && !hasJSON {
+		bothHave := len(rParts) == 2 && len(lParts) == 2
+		if !hasText || (!bothHave && !isRailsLike(rParts) && !isRailsLike(lParts)) {
+			return false, false
+		}
+	}
+	if !hasJSON && !hasText {
 		return false, false
 	}
 	if rExpress != lExpress || len(rParts) != len(lParts) {
@@ -3559,16 +3639,15 @@ func isShortCorrelationID(hdrLower, recVal, liveVal string, opts Options) bool {
 	if isAnyStructuredOrDigest(recVal) || isAnyStructuredOrDigest(liveVal) {
 		return false
 	}
-	if isVersionLike(recVal) || isVersionLike(liveVal) || isNonRandomWordOrBusinessValue(recVal) || isNonRandomWordOrBusinessValue(liveVal) {
+	if isVersionLike(recVal) || isVersionLike(liveVal) {
 		return false
-	}
-	if handled, ok := matchShortBase64JSONOrText(recVal, liveVal, opts, false); handled {
-		return ok
 	}
 
 	// Allow 8..32-hex request/correlation IDs (e.g. uuid[:8] "a1b2c3d4" vs
 	// "3f3a9f33") with NO entropy floor — only refusing all-zero, all-same,
-	// and small counting counters (|a - b| <= 100).
+	// and small counting counters (|a - b| <= 100). Check before
+	// isNonRandomWordOrBusinessValue so random 8-hex IDs starting with 3+
+	// hex letters (e.g. "ddc22690") are not misclassified as word+digits.
 	if len(recVal) == len(liveVal) && isHexToken(recVal, 8, 32) && isHexToken(liveVal, 8, 32) {
 		if !isNonZeroHexToken(recVal, 8, 32) || !isNonZeroHexToken(liveVal, 8, 32) {
 			return false
@@ -3594,6 +3673,12 @@ func isShortCorrelationID(hdrLower, recVal, liveVal string, opts Options) bool {
 			return false
 		}
 		return true
+	}
+	if isNonRandomWordOrBusinessValue(recVal) || isNonRandomWordOrBusinessValue(liveVal) {
+		return false
+	}
+	if handled, ok := matchShortBase64JSONOrText(recVal, liveVal, opts, false); handled {
+		return ok
 	}
 
 	if len(recVal) >= MinOpaqueTokenLen && len(liveVal) >= MinOpaqueTokenLen {
