@@ -2601,9 +2601,6 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Each staging stages the tracker's running set, though the set
 		// may have begun before m was made (Mock).
 		m.SetTrackerSetAt(p.learnTracker.SetAt)
-		if clk := p.appClockWithZone(); clk != nil {
-			m.SetAppClock(clk)
-		}
 		// Each serve is filed as the open test's own or the start-up's, or
 		// as neither (a worker: scope's, the background's), as m's view in
 		// force says: a call checked against the test's own recording is
@@ -2626,6 +2623,16 @@ func (p *Proxy) setMockManager(m *MockManager) {
 	}
 	p.sessionMu.Lock()
 	prev := p.mockManager
+	if m != nil {
+		// Propagate any pre-manager app clock and zone regardless of
+		// provenswitch.On(). Holding sessionMu linearizes with
+		// Proxy.SetAppClock (which stores appClockFn before reading
+		// p.mockManager under sessionMu.RLock), so a concurrent
+		// SetAppClock cannot be missed by a newly installed manager.
+		if clk := p.appClockWithZone(); clk != nil {
+			m.SetAppClock(clk)
+		}
+	}
 	p.mockManager = m
 	p.sessionMu.Unlock()
 	// A new session: no test worker is served on until the agent serves it
@@ -6526,6 +6533,9 @@ func (p *Proxy) appClockWithZone() func(time.Time) (time.Time, bool) {
 }
 
 func (p *Proxy) SetAppClock(f func(real time.Time) (time.Time, bool)) {
+	if p == nil {
+		return
+	}
 	p.learnTracker.SetAppClock(f)
 	if f == nil {
 		p.appClockFn.Store(nil)
