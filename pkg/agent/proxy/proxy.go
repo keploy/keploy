@@ -6218,7 +6218,6 @@ func (p *Proxy) learnBoundary(step func(*learn.Tracker)) {
 func (p *Proxy) TakeTestRequest(req *models.TestRequest) {
 	if provenswitch.ExactMatching() {
 		p.learnTracker.GiveRequest(req)
-		p.SetInboundTestRequest(req)
 	}
 }
 
@@ -6242,6 +6241,38 @@ func (p *Proxy) forEachMockManager(fn func(*MockManager)) {
 	}
 }
 
+func applyInboundTestRequest(m *MockManager, req *models.TestRequest) {
+	if m == nil {
+		return
+	}
+	if req == nil {
+		m.ClearInboundOrigin()
+		return
+	}
+	if req.Unread != "" {
+		m.SetInboundOrigin(nil, true)
+		return
+	}
+	ks := buildInboundTestRequestKnownSet(req)
+	m.SetInboundOrigin(ks, false)
+}
+
+func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownSet {
+	ks := dynamicval.NewKnownSet()
+	for _, part := range req.Parts {
+		if part.Recorded != "" {
+			ks.AddInbound(part.Recorded)
+			ks.AddInboundTokensFromText(part.Recorded)
+		}
+		if part.Sent != "" && part.Sent != part.Recorded {
+			ks.AddInbound(part.Sent)
+			ks.AddInboundTokensFromText(part.Sent)
+		}
+	}
+	ks.Freeze()
+	return ks
+}
+
 // SetInboundTestRequest implements agent.InboundTestRequestSetter: builds a
 // frozen hash-only origin index from req (both Recorded and Sent parts) and
 // installs it atomically on the active MockManager(s), including ServeInstance
@@ -6259,18 +6290,7 @@ func (p *Proxy) SetInboundTestRequest(req *models.TestRequest) {
 		p.forEachMockManager(func(m *MockManager) { m.SetInboundOrigin(nil, true) })
 		return
 	}
-	ks := dynamicval.NewKnownSet()
-	for _, part := range req.Parts {
-		if part.Recorded != "" {
-			ks.AddInbound(part.Recorded)
-			ks.AddInboundTokensFromText(part.Recorded)
-		}
-		if part.Sent != "" && part.Sent != part.Recorded {
-			ks.AddInbound(part.Sent)
-			ks.AddInboundTokensFromText(part.Sent)
-		}
-	}
-	ks.Freeze()
+	ks := buildInboundTestRequestKnownSet(req)
 	p.forEachMockManager(func(m *MockManager) { m.SetInboundOrigin(ks, false) })
 }
 

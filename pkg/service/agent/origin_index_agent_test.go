@@ -218,26 +218,26 @@ func TestAgentOriginIndex_ResidentAndOnDiskCompleteSet(t *testing.T) {
 		}
 	})
 
-	// 4. Unnamed mocks at the same byte offset (0) in BOTH diskMocks
+	// 4. Unnamed mocks at the EXACT same byte offset in BOTH diskMocks
 	// (filtered) AND unfilteredDisk must both be indexed without colliding.
 	t.Run("cross-disk unnamed offset collision avoided", func(t *testing.T) {
 		filtAns := "550e8400-e29b-41d4-a716-446655442011"
 		unfiltAns := "550e8400-e29b-41d4-a716-446655442012"
 
+		// Identical field shapes/lengths so both DiskMocks instances assign
+		// the exact same synthetic "__disk_<off>" key to their first entry.
 		mkFilt := &models.Mock{
 			Version: models.GetVersion(), Name: "", Kind: models.HTTP,
 			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, IsFiltered: true},
 			Spec: models.MockSpec{
-				Metadata: map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest},
 				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/f"},
 				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"a":"` + filtAns + `"}`},
 			},
 		}
 		mkUnfilt := &models.Mock{
 			Version: models.GetVersion(), Name: "", Kind: models.HTTP,
-			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeConnection, IsFiltered: false},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, IsFiltered: true},
 			Spec: models.MockSpec{
-				Metadata: map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimeConnection},
 				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/u"},
 				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"a":"` + unfiltAns + `"}`},
 			},
@@ -261,6 +261,19 @@ func TestAgentOriginIndex_ResidentAndOnDiskCompleteSet(t *testing.T) {
 			t.Fatalf("dmUnfilt.Add: %v", err)
 		}
 
+		var fNames, uNames []string
+		_ = dmFilt.RangeAll(func(name string, _ func() (*models.Mock, error)) bool {
+			fNames = append(fNames, name)
+			return true
+		})
+		_ = dmUnfilt.RangeAll(func(name string, _ func() (*models.Mock, error)) bool {
+			uNames = append(uNames, name)
+			return true
+		})
+		if len(fNames) != 1 || len(uNames) != 1 || fNames[0] != uNames[0] || !strings.HasPrefix(fNames[0], "__disk_") {
+			t.Fatalf("precondition failed: disks must emit identical __disk_<off> keys: filt=%v unfilt=%v", fNames, uNames)
+		}
+
 		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 		defer mm.Close()
 		p := &originWiringProxy{mm: mm}
@@ -271,18 +284,55 @@ func TestAgentOriginIndex_ResidentAndOnDiskCompleteSet(t *testing.T) {
 			diskMocks:      dmFilt,
 			unfilteredDisk: dmUnfilt,
 		})
-		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
-			AfterTime: models.BaseTime, BeforeTime: time.Now(),
-			Exact: &models.ExactServing{Stage: true},
-		}); err != nil {
-			t.Fatalf("stage: %v", err)
-		}
+		// Wire SetRecordedAll directly with empty resident trees (mirroring
+		// per-test disk residency) so both unnamed mocks come ONLY from
+		// allRecordedForOriginIndex and any __disk_<off> collision is fatal.
+		mm.SetRecordedAll(a.allRecordedForOriginIndex())
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+
 		opts := integrations.DynamicValOptions(mm, recAt)
+		if opts.IsKnownValue("never-seen-token-999") {
+			t.Fatal("origin index unexpectedly failed closed")
+		}
 		if !opts.IsKnownValue(filtAns) {
 			t.Fatalf("filtered unnamed mock answer %s missed", filtAns)
 		}
 		if !opts.IsKnownValue(unfiltAns) {
-			t.Fatalf("unfiltered unnamed mock answer %s collided with filtered __disk_0", unfiltAns)
+			t.Fatalf("unfiltered unnamed mock answer %s collided with filtered %s", unfiltAns, fNames[0])
+		}
+	})
+
+	// 5. OpenTestCase error path must NOT leak the rejected test's inbound
+	// origin onto Proxy.
+	t.Run("OpenTestCase error does not leak inbound origin", func(t *testing.T) {
+		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetRecordedAll(func(func(string, func() (*models.Mock, error)) bool) error { return nil })
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+
+		p := &originWiringProxy{mm: mm}
+		a := New(zap.NewNop(), nil, p, nil, nil, &config.Config{})
+		leakedID := "550e8400-e29b-41d4-a716-446655442099"
+		err := a.OpenTestCase(ctx, models.MockFilterParams{
+			Exact: &models.ExactServing{
+				Test:  "missing-owned-test",
+				Owned: []string{"does-not-exist"},
+			},
+			TestRequest: &models.TestRequest{
+				Test:  "missing-owned-test",
+				Parts: []models.TestRequestPart{{Recorded: leakedID, Sent: leakedID}},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected OpenTestCase error for missing owned mock")
+		}
+		if p.inbound != nil {
+			t.Fatalf("OpenTestCase error leaked inbound TestRequest onto Proxy: %+v", p.inbound)
+		}
+		if integrations.DynamicValOptions(mm, recAt).IsKnownValue(leakedID) {
+			t.Fatalf("OpenTestCase error leaked inbound ID %s into MockManager", leakedID)
 		}
 	})
 }

@@ -900,8 +900,14 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// install the incoming test's request (TestRequest or OpenTestRequest)
 		// AFTER the swap so in-flight pool-view calls never observe the incoming
 		// test's inbound values and serveExactTest's own clear never wipes it.
-		if is, ok := a.Proxy.(coreAgent.InboundTestRequestSetter); ok {
-			is.SetInboundTestRequest(nil)
+		// Prefer the worker-scoped ExactServer (es) when it implements
+		// InboundTestRequestSetter so concurrent workers never cross-contaminate.
+		inbSetter, _ := es.(coreAgent.InboundTestRequestSetter)
+		if inbSetter == nil {
+			inbSetter, _ = a.Proxy.(coreAgent.InboundTestRequestSetter)
+		}
+		if inbSetter != nil {
+			inbSetter.SetInboundTestRequest(nil)
 		}
 		var err error
 		if len(ex.Concurrent) > 0 {
@@ -918,10 +924,8 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if inbReq == nil {
 			inbReq = params.OpenTestRequest
 		}
-		if inbReq != nil {
-			if is, ok := a.Proxy.(coreAgent.InboundTestRequestSetter); ok {
-				is.SetInboundTestRequest(inbReq)
-			}
+		if inbReq != nil && inbSetter != nil {
+			inbSetter.SetInboundTestRequest(inbReq)
 		}
 		return nil
 	default:

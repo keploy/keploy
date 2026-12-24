@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
@@ -624,13 +625,39 @@ func TestOriginIndex_MockManagerCloseAndMidEpochWindowSlideRearm(t *testing.T) {
 		t.Fatalf("ServeInstance(1): %v", err)
 	}
 	defer func() { _ = p.StopServingInstance(1) }()
-	wm := p.instanceManager(1)
+	es2, err := p.ServeInstance(2)
+	if err != nil {
+		t.Fatalf("ServeInstance(2): %v", err)
+	}
+	defer func() { _ = p.StopServingInstance(2) }()
+	wm1 := p.instanceManager(1)
+	wm2 := p.instanceManager(2)
 	inbVal := "550e8400-e29b-41d4-a716-446655449988"
+	inbValW2 := "550e8400-e29b-41d4-a716-446655449977"
 	p.SetInboundTestRequest(&models.TestRequest{
 		Parts: []models.TestRequestPart{{Recorded: inbVal, Sent: inbVal}},
 	})
-	if !integrations.DynamicValOptions(wm, recAt).IsKnownValue(inbVal) {
-		t.Fatal("ServeInstance worker missed inbound value propagated via Proxy.SetInboundTestRequest")
+	if !integrations.DynamicValOptions(wm1, recAt).IsKnownValue(inbVal) {
+		t.Fatal("ServeInstance worker 1 missed inbound value propagated via Proxy.SetInboundTestRequest")
+	}
+	// Worker-scoped InboundTestRequestSetter on instanceExact(2) must update
+	// ONLY worker 2 without wiping or contaminating worker 1's inbound origin.
+	setter2, ok := es2.(agent.InboundTestRequestSetter)
+	if !ok {
+		t.Fatal("ServeInstance ExactServer must implement agent.InboundTestRequestSetter")
+	}
+	setter2.SetInboundTestRequest(&models.TestRequest{
+		Parts: []models.TestRequestPart{{Recorded: inbValW2, Sent: inbValW2}},
+	})
+	optsW1 := integrations.DynamicValOptions(wm1, recAt)
+	optsW2 := integrations.DynamicValOptions(wm2, recAt)
+	if !optsW1.IsKnownValue(inbVal) || optsW1.IsKnownValue(inbValW2) {
+		t.Fatalf("worker 2 inbound update contaminated worker 1: w1_has_inb1=%v w1_has_inb2=%v",
+			optsW1.IsKnownValue(inbVal), optsW1.IsKnownValue(inbValW2))
+	}
+	if !optsW2.IsKnownValue(inbValW2) || optsW2.IsKnownValue(inbVal) {
+		t.Fatalf("worker 2 inbound update did not isolate worker 2: w2_has_inb2=%v w2_has_inb1=%v",
+			optsW2.IsKnownValue(inbValW2), optsW2.IsKnownValue(inbVal))
 	}
 	// Direct ServeExactTest transition must clear stale inbound origin.
 	runMgr.ServeExactTest("test-2", nil)

@@ -2803,29 +2803,92 @@ func isPascalOrCamelWord(s string) bool {
 	}
 	// Every segment must be a valid word/acronym/connector, at most 2 segments
 	// may carry trailing digits, and at least one segment must be a multi-letter
-	// word with a vowel (not just acronyms).
+	// word with a vowel (not just acronyms). At most one unlisted 3-4 letter
+	// acronym segment (ALL-CAPS e.g. "SGD"/"TCP" or TitleCase e.g. "Rdp"/"Vnc")
+	// is allowed structurally when accompanied by real multi-letter vowel words
+	// totaling >= 11 chars with at least one >= 7-char word and no >3-consonant
+	// gibberish in any other segment.
 	hasSubstantiveWord := false
+	vowelWordChars := 0
+	maxVowelWordLen := 0
+	hasHeavyConsCluster := false
+	acronymSegs := 0
 	digitSegs := 0
 	for idx, seg := range segs {
-		if !isValidCamelSegment(seg, idx == 0) {
-			return false
-		}
 		if seg[len(seg)-1] >= '0' && seg[len(seg)-1] <= '9' {
 			digitSegs++
 			if digitSegs > 2 {
 				return false
 			}
 		}
-		if len(seg) >= 4 {
-			for i := 0; i < len(seg); i++ {
-				if isWordVowel(seg[i]) {
-					hasSubstantiveWord = true
-					break
+		if isValidCamelSegment(seg, idx == 0) {
+			wordLen, maxCons, hasV := camelSegmentWordStats(seg)
+			if hasV && wordLen >= 3 {
+				vowelWordChars += wordLen
+				if wordLen > maxVowelWordLen {
+					maxVowelWordLen = wordLen
 				}
+				if wordLen >= 4 {
+					hasSubstantiveWord = true
+				}
+			}
+			if maxCons > 3 {
+				hasHeavyConsCluster = true
+			}
+			continue
+		}
+		if isStructuralCamelAcronym(seg) && acronymSegs == 0 {
+			acronymSegs++
+			continue
+		}
+		return false
+	}
+	if acronymSegs > 0 && (hasHeavyConsCluster || vowelWordChars < 11 || maxVowelWordLen < 7) {
+		return false
+	}
+	return hasSubstantiveWord
+}
+
+func isStructuralCamelAcronym(seg string) bool {
+	if len(seg) < 3 || len(seg) > 4 {
+		return false
+	}
+	if seg[0] < 'A' || seg[0] > 'Z' {
+		return false
+	}
+	allUpper := true
+	allLowerTail := true
+	for i := 1; i < len(seg); i++ {
+		if seg[i] < 'A' || seg[i] > 'Z' {
+			allUpper = false
+		}
+		if seg[i] < 'a' || seg[i] > 'z' {
+			allLowerTail = false
+		}
+	}
+	return allUpper || allLowerTail
+}
+
+func camelSegmentWordStats(seg string) (letterLen, maxCons int, hasVowel bool) {
+	end := len(seg)
+	for end > 0 && seg[end-1] >= '0' && seg[end-1] <= '9' {
+		end--
+	}
+	letters := seg[:end]
+	curCons := 0
+	for i := 0; i < len(letters); i++ {
+		c := toLowerASCII(letters[i])
+		if isWordVowel(c) {
+			hasVowel = true
+			curCons = 0
+		} else {
+			curCons++
+			if curCons > maxCons {
+				maxCons = curCons
 			}
 		}
 	}
-	return hasSubstantiveWord
+	return len(letters), maxCons, hasVowel
 }
 
 // IsBase64Token reports whether s is a standard or URL-safe Base64 token

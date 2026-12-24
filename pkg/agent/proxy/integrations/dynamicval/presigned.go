@@ -351,8 +351,9 @@ func matchAuthVolatileParam(key, rv, lv string, opts Options) bool {
 	default:
 		// Nonce / signature / mac / response / cnonce: require genuine
 		// random/cryptographic token shape (percent-unescaping OAuth 1.0
-		// percent-encoded Base64 signatures) so plain words, entity IDs
-		// ("user1"/"user2"), and Base64-encoded JSON/text never slip through.
+		// percent-encoded Base64 signatures) so plain words, entity IDs,
+		// sequential/low-entropy hex counters, and Base64-encoded JSON/text
+		// of ANY length never slip through.
 		ur := unescapeIfPercentEncoded(rv)
 		ul := unescapeIfPercentEncoded(lv)
 		if !isAuthParamCharset(rv) || !isAuthParamCharset(lv) {
@@ -364,11 +365,59 @@ func matchAuthVolatileParam(key, rv, lv string, opts Options) bool {
 		if handled, ok := matchShortBase64JSONOrText(ur, ul, opts, false); handled && !ok {
 			return false
 		}
-		if isHexToken(ur, 8, 128) && isHexToken(ul, 8, 128) {
-			return !isCreditCardPANShape(ur) && !isCreditCardPANShape(ul)
+		if _, handled, ok := matchBase64OrURLTokenRaw(ur, ul, opts, false); handled {
+			return ok && tokensPairwiseIndependent(ur, ul)
 		}
-		return isCredentialTokenShape(ur) && isCredentialTokenShape(ul)
+		if isHexToken(ur, 8, 128) && isHexToken(ul, 8, 128) {
+			if isCreditCardPANShape(ur) || isCreditCardPANShape(ul) {
+				return false
+			}
+			minDistinct := 4
+			if len(ur) < 12 {
+				minDistinct = 3
+			}
+			return hasEnoughHexDistinct(ur, minDistinct) && hasEnoughHexDistinct(ul, minDistinct) &&
+				tokensPairwiseIndependent(ur, ul)
+		}
+		if (key == "nonce" || key == "oauth_nonce" || key == "cnonce") &&
+			isShortAuthNonce(ur) && isShortAuthNonce(ul) && tokensPairwiseIndependent(ur, ul) {
+			return true
+		}
+		return isCredentialTokenShape(ur) && isCredentialTokenShape(ul) && tokensPairwiseIndependent(ur, ul)
 	}
+}
+
+// isShortAuthNonce validates 6-7 char alphanumeric nonces emitted by standard
+// Hawk/OAuth clients (e.g. @hapi/hawk's 6-char "j4h3g2") while refusing plain
+// words, sequential/repeated digits, and low-transition identifiers.
+func isShortAuthNonce(s string) bool {
+	if len(s) < 6 || len(s) > 7 {
+		return false
+	}
+	var digits, alphas, transitions int
+	prevKind := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		kind := 0
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+			kind = 1
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			alphas++
+			kind = 2
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+		if kind != 0 {
+			if prevKind != 0 && prevKind != kind {
+				transitions++
+			}
+			prevKind = kind
+		}
+	}
+	return digits >= 2 && alphas >= 2 && transitions >= 2 && !isAllSameChar(s)
 }
 
 func isAuthParamCharset(s string) bool {

@@ -1631,4 +1631,70 @@ func TestOriginIndex_SameMockEchoAndCompressedResponseFailClosed(t *testing.T) {
 	if !DynamicValOptions(dbGzip, recAt).IsKnownValue(liveOrderUUID) {
 		t.Fatal("compressed BodyUndecoded HTTP response must fail closed on IsKnownValue")
 	}
+
+	// BodySkipped HTTP response, BodyRef HTTP request, and compressed
+	// BodyUndecoded HTTP request must all fail closed (complete == false).
+	for _, tc := range []struct {
+		name string
+		mock *models.Mock
+	}{
+		{
+			name: "resp.BodySkipped",
+			mock: &models.Mock{
+				Name: "http-body-skipped", Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/huge"},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, BodySkipped: true, BodySize: 2 << 20},
+				},
+			},
+		},
+		{
+			name: "req.BodyRef",
+			mock: &models.Mock{
+				Name: "http-req-bodyref", Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://svc/upload", BodyRef: models.BodyRef{Path: "assets/req-1.bin", Size: 2 << 20}},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+		},
+		{
+			name: "req.BodyUndecoded+gzip",
+			mock: &models.Mock{
+				Name: "http-req-gzip", Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "POST", URL: "http://svc/gzip",
+						Header:        map[string]string{"Content-Encoding": "gzip"},
+						BodyRaw:       []byte{0x1f, 0x8b, 0x08, 0x00},
+						BodyUndecoded: true,
+					},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+		},
+	} {
+		dbFail := newExactOriginDB(tc.mock)
+		if _, _, complete := DynamicValOriginIndex(dbFail); complete {
+			t.Fatalf("%s must fail closed (complete=false)", tc.name)
+		}
+	}
+
+	// StreamBody HTTP response chunks must be indexed as FromOutside == true.
+	streamUUID := "77aa88bb-99cc-4dde-8ff0-112233445566"
+	dbStream := newExactOriginDB(&models.Mock{
+		Name: "http-stream-resp", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://svc/events"},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				StreamBody: []models.HTTPStreamChunk{{
+					Data: []models.HTTPStreamDataField{{Key: "data", Value: `{"event_id":"` + streamUUID + `"}`}},
+				}},
+			},
+		},
+	})
+	if !DynamicValOptions(dbStream, recAt).IsKnownValue(streamUUID) {
+		t.Fatalf("StreamBody chunk UUID %s must be indexed as FromOutside=true", streamUUID)
+	}
 }

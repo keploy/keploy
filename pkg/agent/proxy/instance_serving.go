@@ -373,6 +373,19 @@ func (s instanceExact) GiveExactTest(test string, b models.VariableBinding) erro
 	return s.p.giveExactOn(m, test, b)
 }
 
+// SetInboundTestRequest implements agent.InboundTestRequestSetter scoped
+// strictly to this worker instance's MockManager so concurrent workers never
+// wipe or overwrite another worker's inbound origin.
+func (s instanceExact) SetInboundTestRequest(req *models.TestRequest) {
+	m, err := s.mgr()
+	if err != nil {
+		return
+	}
+	applyInboundTestRequest(m, req)
+}
+
+var _ agent.InboundTestRequestSetter = instanceExact{}
+
 func (s instanceExact) ServeExactPool(key string, names []string) error {
 	m, err := s.mgr()
 	if err != nil {

@@ -1295,6 +1295,9 @@ func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 			{"Order100PaymentPending", "Cart200RefundCompleted"},
 			{"PayUSDInvoicePending1", "RefundEURCreditDone2"},
 			{"SendSMSVerifyCodeOk1", "BlockMMSAlertItemNo2"},
+			{"PaySGDInvoicePending1", "RefundHKDInvoiceDone2"},
+			{"OpenTCPConnectionOk1", "CloseUDPConnectionNo2"},
+			{"RdpSessionAuthorized", "VncSessionRestricted"},
 			{"JwtAdmin1", "SqlGuest2"},
 			{"OrderId1", "InvoiceNo2"},
 		}
@@ -1348,6 +1351,38 @@ func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 			`Digest username="alice", realm="api", nonce="9z8y7x6w", uri="/v1", qop=auth, nc=guest, cnonce="22222222", response="2c26b46b68ffc68f"`,
 			baseOpts)
 		require.False(t, ok, "Digest non-hex nc must be refused")
+		_, ok = MatchHeader("Authorization",
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="host", signature="eyJ1c2VyIjoiYWxpY2UifQ=="`,
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="host", signature="eyJ1c2VyIjoiYm9iIn0="`,
+			baseOpts)
+		require.False(t, ok, "Signature >=16B Base64-JSON must be refused")
+		_, ok = MatchHeader("Authorization",
+			`Digest username="alice", realm="api", nonce="00000001", uri="/v1", response="9f86d081884c7d65"`,
+			`Digest username="alice", realm="api", nonce="00000002", uri="/v1", response="2c26b46b68ffc68f"`,
+			baseOpts)
+		require.False(t, ok, "Digest sequential low-entropy nonce must be refused")
+		_, ok = MatchHeader("Authorization",
+			`Digest username="alice", realm="api", nonce="11111111", uri="/v1", response="9f86d081884c7d65"`,
+			`Digest username="alice", realm="api", nonce="22222222", uri="/v1", response="2c26b46b68ffc68f"`,
+			baseOpts)
+		require.False(t, ok, "Digest repeated-digit nonce must be refused")
+		_, ok = MatchHeader("Authorization",
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="host", signature="100000000001"`,
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="host", signature="100000000002"`,
+			baseOpts)
+		require.False(t, ok, "Signature sequential numeric counter must be refused")
+		// Standard Hawk 6-char alphanumeric nonces (e.g. @hapi/hawk "j4h3g2") must pass;
+		// plain-word nonces stay refused.
+		_, ok = MatchHeader("Authorization",
+			`Hawk id="dh37fgj492je", ts="1798020000", nonce="j4h3g2", mac="9kP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6y="`,
+			`Hawk id="dh37fgj492je", ts="1798077600", nonce="k9p2m7", mac="8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7z="`,
+			baseOpts)
+		require.True(t, ok, "standard Hawk 6-char alphanumeric nonce must pass")
+		_, ok = MatchHeader("Authorization",
+			`Hawk id="dh37fgj492je", ts="1798020000", nonce="admin1", mac="9kP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6y="`,
+			`Hawk id="dh37fgj492je", ts="1798077600", nonce="guest2", mac="8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7z="`,
+			baseOpts)
+		require.False(t, ok, "Hawk plain-word nonce (admin1 vs guest2) must be refused")
 		// Elastic APM traceparent correlation header must match valid W3C traceparents.
 		_, ok = MatchHeader("elastic-apm-traceparent",
 			"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",

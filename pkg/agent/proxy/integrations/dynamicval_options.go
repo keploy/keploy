@@ -328,7 +328,9 @@ func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) bo
 
 	// 1. HTTP/1.x
 	if req := spec.HTTPReq; req != nil {
-		indexHTTPRequest(reqKS, req)
+		if !indexHTTPRequest(reqKS, req) {
+			return false
+		}
 	}
 	if resp := spec.HTTPResp; resp != nil {
 		epKey := httpEndpointKey(spec.HTTPReq)
@@ -432,7 +434,13 @@ func isTimeResponseHeader(name string) bool {
 	return false
 }
 
-func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) {
+func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) bool {
+	// If the recorded request body was offloaded to assets (BodyRef) or stored
+	// compressed/undecoded, we cannot inspect all request tokens safely; fail
+	// closed rather than claiming complete == true.
+	if req.BodyRef.Path != "" || (req.BodyUndecoded && isNonIdentityContentEncoding(req.Header)) {
+		return false
+	}
 	ks.AddRequestTokensFromText(req.URL)
 	for _, v := range req.URLParams {
 		ks.AddRequestScalar(v)
@@ -462,6 +470,7 @@ func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) {
 	if req.Binary != "" {
 		indexMaybeBase64(ks, req.Binary, false)
 	}
+	return true
 }
 
 func isNonIdentityContentEncoding(headers map[string]string) bool {
@@ -477,10 +486,10 @@ func isNonIdentityContentEncoding(headers map[string]string) bool {
 }
 
 func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp) bool {
-	// If the recorded response body was stored compressed/undecoded, we cannot
-	// inspect its external values safely; fail closed rather than claiming
-	// complete == true and missing external IDs.
-	if resp.BodyUndecoded && isNonIdentityContentEncoding(resp.Header) {
+	// If the recorded response body was skipped or stored compressed/undecoded,
+	// we cannot inspect its external values safely; fail closed rather than
+	// claiming complete == true and missing external IDs.
+	if resp.BodySkipped || (resp.BodyUndecoded && isNonIdentityContentEncoding(resp.Header)) {
 		return false
 	}
 	for k, v := range resp.Header {
@@ -499,6 +508,15 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 		bodyStr := string(resp.BodyRaw)
 		ks.AddAnswerTokensFromText(bodyStr)
 		indexTokenAnswerJSON(ks, epKey, bodyStr)
+	}
+	for _, chunk := range resp.StreamBody {
+		for _, field := range chunk.Data {
+			if field.Value != "" {
+				ks.AddAnswerScalar(field.Value)
+				ks.AddAnswerTokensFromText(field.Value)
+				indexTokenAnswerJSON(ks, epKey, field.Value)
+			}
+		}
 	}
 	if resp.Binary != "" {
 		indexMaybeBase64(ks, resp.Binary, true)
