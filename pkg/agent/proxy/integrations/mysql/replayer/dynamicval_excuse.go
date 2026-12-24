@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -261,7 +262,7 @@ func MySQLDynamicNoticeCount(mockDb integrations.MockMemDb) int {
 // and emits at most one per-set notice if the origin index is incomplete or
 // skipped unreadable bodies.
 func newMySQLDynamicValBaseOpts(logger *zap.Logger, mockDb integrations.MockMemDb) dynamicval.Options {
-	opts := integrations.DynamicValOptions(mockDb, zeroTime)
+	opts := integrations.DynamicValOptions(mockDb, time.Time{})
 	if opts.IndexIncomplete || len(opts.SkippedBodies) > 0 {
 		noticeMySQLDynamicOriginOnce(logger, mockDb, opts)
 	}

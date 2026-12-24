@@ -30,7 +30,7 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 	winStart, winEnd := recAt.Add(-time.Minute), recAt.Add(time.Minute)
 	nextWinStart, nextWinEnd := recAt.Add(5*time.Minute), recAt.Add(7*time.Minute)
 
-	mkQuery := func(name, sqlText string, okRows uint64, at time.Time, lifetime models.MockLifetime, filtered bool) *models.Mock {
+	mkQuery := func(name, sqlText string, okRows uint64, at time.Time, lifetime models.Lifetime, filtered bool) *models.Mock {
 		m := &models.Mock{
 			Version: models.GetVersion(),
 			Kind:    models.MySQL,
@@ -86,21 +86,21 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 		t1Read := mkQuery("t1-read-tz", qReadSetting, 20, recAt, models.LifetimePerTest, true)
 		t1Write := mkQuery("t1-write-audit", qWriteAudit, 21, recAt.Add(time.Second), models.LifetimePerTest, true)
 		t1OrderDyn := roundTripMySQLMockYAML(t, mkMySQLExecMock("t1-order-dyn", qInsertOrder, []mysql.Parameter{
-			{Type: mysql.FieldTypeVarString, Value: "550e8400-e29b-41d4-a716-446655440000"},
-			{Type: mysql.FieldTypeVarString, Value: recAt.Format("2006-01-02 15:04:05")},
-			{Type: mysql.FieldTypeVarString, Value: "book"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "550e8400-e29b-41d4-a716-446655440000"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: recAt.Format("2006-01-02 15:04:05")},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "book"},
 		}, 30, recAt.Add(2*time.Second)))
 		t1OrderBiz := roundTripMySQLMockYAML(t, mkMySQLExecMock("t1-order-biz", qInsertOrder, []mysql.Parameter{
-			{Type: mysql.FieldTypeVarString, Value: "order-fixed-1"},
-			{Type: mysql.FieldTypeVarString, Value: "2026-12-01 10:00:00"},
-			{Type: mysql.FieldTypeVarString, Value: "laptop"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "order-fixed-1"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-01 10:00:00"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "laptop"},
 		}, 31, recAt.Add(3*time.Second)))
 		t1PrefsJSON := roundTripMySQLMockYAML(t, mkMySQLExecMock("t1-prefs-json", qUpdatePrefs, []mysql.Parameter{
-			{Type: mysql.FieldTypeVarString, Value: `{"a":1,"b":2}`},
-			{Type: mysql.FieldTypeLong, Value: int32(5)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: `{"a":1,"b":2}`},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(5)},
 		}, 40, recAt.Add(4*time.Second)))
 		t1LostUnique := mkLostExec("t1-lost-unique", []mysql.Parameter{
-			{Type: mysql.FieldTypeVarString, Value: "sku-8"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "sku-8"},
 		}, 50, recAt.Add(5*time.Second))
 
 		ownMocks = []*models.Mock{t1Read, t1Write, t1OrderDyn, t1OrderBiz, t1PrefsJSON, t1LostUnique}
@@ -119,7 +119,6 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 		startupMocks, ownMocks, _, allMocks := buildCorpus()
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
-		mm.SetStrictMockWindow(true)
 		mm.SetMocksWithWindow(ownMocks, startupMocks, winStart, winEnd)
 		mm.SeedRecordedWindows([]models.TestWindow{
 			{TestCase: "tc-1", Start: winStart, End: winEnd},
@@ -213,9 +212,9 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 			inTest: true,
 			makeReq: func() (mysql.Request, *wire.DecodeContext) {
 				return mkMySQLExecLive(1, qInsertOrder, []mysql.Parameter{
-					{Type: mysql.FieldTypeVarString, Value: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
-					{Type: mysql.FieldTypeVarString, Value: now.Format("2006-01-02 15:04:05")},
-					{Type: mysql.FieldTypeVarString, Value: "book"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: now.Format("2006-01-02 15:04:05")},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "book"},
 				})
 			},
 		},
@@ -224,9 +223,9 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 			inTest: true,
 			makeReq: func() (mysql.Request, *wire.DecodeContext) {
 				return mkMySQLExecLive(1, qInsertOrder, []mysql.Parameter{
-					{Type: mysql.FieldTypeVarString, Value: "order-fixed-1"},
-					{Type: mysql.FieldTypeVarString, Value: "2026-12-01 10:00:00"},
-					{Type: mysql.FieldTypeVarString, Value: "phone"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "order-fixed-1"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-01 10:00:00"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "phone"},
 				})
 			},
 			wantDiffReason: "S20/bar(b): real business parameter change ('laptop' -> 'phone') is refused under strict default (released served by FIFO)",
@@ -236,8 +235,8 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 			inTest: true,
 			makeReq: func() (mysql.Request, *wire.DecodeContext) {
 				return mkMySQLExecLive(2, qUpdatePrefs, []mysql.Parameter{
-					{Type: mysql.FieldTypeVarString, Value: `{"b":2,"a":1}`},
-					{Type: mysql.FieldTypeLong, Value: int32(5)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: `{"b":2,"a":1}`},
+					{Type: uint16(mysql.FieldTypeLong), Value: int32(5)},
 				})
 			},
 		},
@@ -246,7 +245,7 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 			inTest: true,
 			makeReq: func() (mysql.Request, *wire.DecodeContext) {
 				return mkMySQLExecLive(3, qLostSelect, []mysql.Parameter{
-					{Type: mysql.FieldTypeVarString, Value: "sku-8"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "sku-8"},
 				})
 			},
 		},

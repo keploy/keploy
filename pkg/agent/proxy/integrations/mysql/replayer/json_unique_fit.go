@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -36,8 +35,6 @@ const (
 	// unordered JSON array matching.
 	maxUnorderedJSONWork = 4096
 )
-
-var zeroTime time.Time
 
 type mysqlValueKind uint8
 
@@ -788,7 +785,7 @@ func mysqlCandidatesDifferOnlyInAppMinted(g *strictGate, a, b *models.Mock, left
 	if a == nil || b == nil || len(a.Spec.MySQLRequests) != 1 || len(b.Spec.MySQLRequests) != 1 {
 		return false
 	}
-	pairGate := newStrictGate(g.engine, g.logger, g.reqType, &b.Spec.MySQLRequests[0].PacketBundle, g.liveStatementParams, g.liveStmtQuery, g.userBodyNoise)
+	pairGate := newStrictGate(g.engine, g.logger, g.requestType, &b.Spec.MySQLRequests[0].PacketBundle, g.liveParams, g.liveQuery, g.userBodyNoise)
 	pairVerdicts := make(map[*models.Mock]gateVerdict, 1)
 	eval := newMySQLDynamicValVerdictEvaluator(baseOpts, a, names, attrNames)
 	fit, v, _, _ := pairGate.allowsExcusedDriftVerdict(a, &pairVerdicts, leftOut, true, true, eval)

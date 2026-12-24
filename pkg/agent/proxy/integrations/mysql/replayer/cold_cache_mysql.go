@@ -262,7 +262,7 @@ func matchMySQLColdCacheSet(
 			if recQuery == "" {
 				return true
 			}
-			exact, _, _ := matchStmtExecutePacketQueryAware(logger, rec.PacketBundle, req.PacketBundle, recQuery, &liveExecObj, liveStatementParams, nil)
+			exact, _, _ := matchStmtExecuteLive(logger, rec.PacketBundle, req.PacketBundle, recQuery, liveExecObj, liveStatementParams, m.Name, nil)
 			if !exact {
 				return true
 			}

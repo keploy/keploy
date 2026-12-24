@@ -36,8 +36,8 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 					Message: &mysql.QueryPacket{Query: sqlText},
 				}}},
 				MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
-					Header:  &mysql.PacketInfo{Type: "TextResultSet"},
-					Payload: rowVal,
+					Header:  &mysql.PacketInfo{Type: "OK"},
+					Message: &mysql.OKPacket{Info: rowVal},
 				}}},
 				ReqTimestampMock: at,
 			},
@@ -82,13 +82,13 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 		}
 		dctx := &wire.DecodeContext{Database: "tenant_a"}
 		resp, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctx, nil, nil, set, readSQL, nil)
-		if !ok || resp == nil || resp.Payload != "rate-t1-nearest-before" {
+		if !ok || resp == nil || resp.Message.(*mysql.OKPacket).Info != "rate-t1-nearest-before" {
 			t.Fatalf("expected nearest-before candidate (rate-t1-nearest-before), got ok=%v resp=%+v", ok, resp)
 		}
 
 		// Repeat read must succeed again without consumption (Rule 2).
 		resp2, ok2 := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctx, nil, nil, set, readSQL, nil)
-		if !ok2 || resp2 == nil || resp2.Payload != "rate-t1-nearest-before" {
+		if !ok2 || resp2 == nil || resp2.Message.(*mysql.OKPacket).Info != "rate-t1-nearest-before" {
 			t.Fatalf("cold-cache read must be non-consuming on repeat, got ok=%v resp=%+v", ok2, resp2)
 		}
 
@@ -150,7 +150,7 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 		if resp, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{
 			Database: "tenant_a",
 			Bound:    &models.Mock{Spec: models.MockSpec{Metadata: map[string]string{"user": "alice"}}},
-		}, nil, nil, setAlice, readSQL, nil); !ok || resp.Payload != "rate-alice" {
+		}, nil, nil, setAlice, readSQL, nil); !ok || resp.Message.(*mysql.OKPacket).Info != "rate-alice" {
 			t.Fatalf("same-user alice cold-cache read failed: ok=%v resp=%+v", ok, resp)
 		}
 	})
