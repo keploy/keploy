@@ -625,7 +625,7 @@ func TestMySQL_RealColdCacheStoreTwoUsersTwoDBs(t *testing.T) {
 	hsAliceA := mkHandshake("hs-alice-dba", "conn-alice-a", "alice", "db_a", base.Add(time.Second))
 	hsBobA := mkHandshake("hs-bob-dba", "conn-bob-a", "bob", "db_a", base.Add(2*time.Second))
 
-	// Recorded in test-1 on conn-alice-a (NO Metadata["user"] — matches real recorder!).
+	// Recorded in test-1 on conn-alice-a (NO Metadata["user"], matching real recorder).
 	mReadAliceA := mkTestMySQLQueryMock(t, "t1-read-alice-dba", readSQL, "rate-alice-dba", base.Add(12*time.Second),
 		map[string]string{"connID": "conn-alice-a", "database": "db_a", "inTx": "true"}, nil)
 	mWriteAliceA := mkTestMySQLQueryMock(t, "t1-write-alice-dba", writeSQL, "write-alice-dba", base.Add(13*time.Second),

@@ -127,7 +127,7 @@ func scanMySQLConnUsers(mockDb integrations.MockMemDb) (map[string]string, map[s
 	if mocks, err := mockDb.GetPerTestMocksInWindow(); err == nil {
 		scan(mocks)
 	}
-	if mocks, err := mockDb.GetSessionMocks(); err == nil {
+	if mocks, err := mockDb.GetSessionMocks(); err == nil { //nolint:staticcheck // Wave-2 union needed to see HandshakeResponse41 without GetStartupMocks
 		scan(mocks)
 	}
 	return users, changed

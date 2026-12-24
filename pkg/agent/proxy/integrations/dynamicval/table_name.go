@@ -101,6 +101,26 @@ func (m *TableNamePairMemory) Matches(recName, liveName string) bool {
 	return false
 }
 
+// Conflicts reports whether recName is already bound to a different live name
+// or liveName is already bound to a different recorded name in this session.
+func (m *TableNamePairMemory) Conflicts(recName, liveName string) bool {
+	if m == nil || recName == "" || liveName == "" || recName == liveName {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.recToLive) == 0 {
+		return false
+	}
+	if mappedLive, ok := m.recToLive[recName]; ok && mappedLive != liveName {
+		return true
+	}
+	if mappedRec, ok := m.liveToRec[liveName]; ok && mappedRec != recName {
+		return true
+	}
+	return false
+}
+
 // MatchTableNameVerdict is the shared SQL table/schema name and Redis key/field
 // classifier for exact serving:
 //   - identical names -> VerdictAppMinted;
@@ -162,14 +182,45 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 		if isCompactNanoIDPair(recMid, liveMid) {
 			return VerdictAppMinted, "nanoid"
 		}
+		if isShortRandomTokenPair(recMid, liveMid) {
+			return VerdictUnclear, "table_name_short_random_token"
+		}
 	}
 
 	// Case 2b (coarse): when either side has ':' or '/', split at ':' / '/'
 	// first so dashed UUIDs or YYYY_MM segments stay intact inside their
 	// namespace segment.
-	if depth < 2 && (strings.ContainsAny(recMid, ":/") || strings.ContainsAny(liveMid, ":/")) {
+	if depth < 3 && (strings.ContainsAny(recMid, ":/") || strings.ContainsAny(liveMid, ":/")) {
 		recSegs, recDelims := splitByDelims(recMid, isCoarseTableDelim)
 		liveSegs, liveDelims := splitByDelims(liveMid, isCoarseTableDelim)
+		if len(recSegs) != len(liveSegs) || !equalByteSlice(recDelims, liveDelims) {
+			return VerdictDifferent, "table_name_segment_diff"
+		}
+		overall := VerdictAppMinted
+		reason := ""
+		for i := range recSegs {
+			if recSegs[i] == liveSegs[i] {
+				continue
+			}
+			v, r := matchTableNameVerdictDepth(recSegs[i], liveSegs[i], opts, depth+1)
+			if v == VerdictDifferent {
+				return VerdictDifferent, r
+			}
+			if v == VerdictUnclear && overall != VerdictUnclear {
+				overall = VerdictUnclear
+				reason = r
+			}
+		}
+		return overall, reason
+	}
+
+	// Case 2b (mid): when either side mixes '_' or '.' with '-', split at
+	// '_' / '.' first so dashed UUIDs (sess_<u1>_item_<u2>) and YYYY-MM
+	// segments (events_<u1>_2026-11) stay intact instead of shattering on '-'.
+	if depth < 3 && (strings.ContainsAny(recMid, "_.") || strings.ContainsAny(liveMid, "_.")) &&
+		(strings.ContainsRune(recMid, '-') || strings.ContainsRune(liveMid, '-')) {
+		recSegs, recDelims := splitByDelims(recMid, isMidTableDelim)
+		liveSegs, liveDelims := splitByDelims(liveMid, isMidTableDelim)
 		if len(recSegs) != len(liveSegs) || !equalByteSlice(recDelims, liveDelims) {
 			return VerdictDifferent, "table_name_segment_diff"
 		}
@@ -232,6 +283,9 @@ func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
 	if isCompactNanoIDPair(rp, lp) {
 		return VerdictAppMinted, "nanoid"
 	}
+	if isShortRandomTokenPair(rp, lp) {
+		return VerdictUnclear, "table_name_short_random_token"
+	}
 	recNum := isPlainASCIIDigits(rp)
 	liveNum := isPlainASCIIDigits(lp)
 	if recNum || liveNum {
@@ -244,6 +298,14 @@ func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
 			}
 			return VerdictUnclear, "table_name_numeric_temp_id"
 		}
+		// An 8+ char random hex token draws only digits 0-9 in ~2.3% of draws
+		// (~1 in 22 pairs); when the other side is a same-length mixed hex
+		// token and the digits are not a calendar stamp, keep it UNCLEAR.
+		if len(rp) == len(lp) && len(rp) >= 8 &&
+			((recNum && !isNumericCalendarStamp(rp) && isHexWithAlphaAndDigit(lp)) ||
+				(liveNum && !isNumericCalendarStamp(lp) && isHexWithAlphaAndDigit(rp))) {
+			return VerdictUnclear, "table_name_hex_part"
+		}
 		return VerdictDifferent, "table_name_segment_diff"
 	}
 	if isHexWithAlphaAndDigit(rp) && isHexWithAlphaAndDigit(lp) {
@@ -253,9 +315,10 @@ func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
 }
 
 // isCompactNanoIDPair recognizes shorter NanoIDs (10..19 chars of
-// [A-Za-z0-9_-], e.g. nanoid(12) like "V1_tGXR8Z5jd" vs "K8PqM2W9_4kc") that
-// sit below MinOpaqueTokenLen (20) by requiring all three character classes
-// (upper + lower + digit), non-word-phrase shape, and pairwise independence.
+// [A-Za-z0-9_-], e.g. nanoid(12) like "V1_tGXR8Z5jd" vs "K8PqM2W9_4kc" or
+// digit-less mixed-case random NanoIDs) below MinOpaqueTokenLen (20) by
+// requiring >=2 character classes (matching isNamedRandomOpaqueToken),
+// non-plain-word / non-word-phrase shape, and pairwise independence.
 func isCompactNanoIDPair(a, b string) bool {
 	if !isCompactNanoID(a) || !isCompactNanoID(b) {
 		return false
@@ -267,7 +330,87 @@ func isCompactNanoID(s string) bool {
 	if len(s) < 10 || len(s) >= MinOpaqueTokenLen {
 		return false
 	}
-	if isVersionLike(s) || isWordPhrase(s) {
+	if isVersionLike(s) || isWordPhrase(s) || isPlainAlphaWord(s) {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c == '_' || c == '-':
+		default:
+			return false
+		}
+	}
+	classes := 0
+	if hasLower {
+		classes++
+	}
+	if hasUpper {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	if classes < 2 {
+		return false
+	}
+	// Reject simple camelCase/TitleCase+digits identifiers (e.g. "tenantA1234")
+	// while keeping genuine random mixed-case/alphanumeric NanoIDs.
+	if !hasDigit && isCamelOrTitleIdentifier(s) {
+		return false
+	}
+	return true
+}
+
+// isCamelOrTitleIdentifier reports whether an ASCII-letter-only string has
+// simple TitleCase or single-boundary camelCase shape (e.g. "OrderStatus")
+// rather than random mixed case.
+func isCamelOrTitleIdentifier(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	upperCount := 0
+	transitions := 0
+	prevUpper := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+		isUp := c >= 'A' && c <= 'Z'
+		if isUp {
+			upperCount++
+		}
+		if i > 0 && isUp != prevUpper {
+			transitions++
+		}
+		prevUpper = isUp
+	}
+	return transitions <= 2 || upperCount <= 1
+}
+
+// isShortRandomTokenPair recognizes compact 6..9-char mixed-case+digit random
+// tokens (e.g. "aB3xY9z" vs "kM8pQ2w") as VerdictUnclear while refusing plain
+// words, versions, and simple word+digit suffixes like "shard123".
+func isShortRandomTokenPair(a, b string) bool {
+	if !isShortRandomToken(a) || !isShortRandomToken(b) {
+		return false
+	}
+	return tokensPairwiseIndependent(a, b)
+}
+
+func isShortRandomToken(s string) bool {
+	if len(s) < 6 || len(s) > 9 {
+		return false
+	}
+	if isVersionLike(s) || isWordPhrase(s) || isPlainAlphaWord(s) {
 		return false
 	}
 	var hasLower, hasUpper, hasDigit bool
@@ -288,31 +431,23 @@ func isCompactNanoID(s string) bool {
 	return hasLower && hasUpper && hasDigit
 }
 
-// hasDifferingLowerWordEdge reports whether a and b both begin (or both end)
-// with different plain word segments (all-lowercase len>=1 such as "a"/"b",
-// "cart"/"room", "us"/"eu", TitleCase len>=3, or shared-prefix camelCase like
-// "tenantA"/"tenantB") delimited by '_', '-', '.', ':', or '/'. Such pairs
-// represent different named entities and must be judged part-by-part rather
-// than as one whole opaque token.
+// hasDifferingLowerWordEdge reports whether a and b both begin with different
+// plain word segments delimited by the SAME separator ('_', '-', '.', ':', '/')
+// (e.g. "cart_<nanoid>" vs "room_<nanoid>", "a_<uuid>" vs "b_<uuid>",
+// "US_<nanoid>" vs "EU_<nanoid>", or shared-letter-prefix "tenantA"/"tenantB").
+// Checking only the leading segment with matching delimiter preserves random
+// 21-char NanoIDs that happen to end in "_f"/"-u" or mix '_' and '-'.
 func hasDifferingLowerWordEdge(a, b string) bool {
 	isSep := func(c byte) bool {
 		return c == '_' || c == '-' || c == '.' || c == ':' || c == '/'
 	}
-	firstSeg := func(s string) (string, bool) {
+	firstSeg := func(s string) (string, byte, bool) {
 		for i := 0; i < len(s); i++ {
 			if isSep(s[i]) {
-				return s[:i], true
+				return s[:i], s[i], true
 			}
 		}
-		return "", false
-	}
-	lastSeg := func(s string) (string, bool) {
-		for i := len(s) - 1; i >= 0; i-- {
-			if isSep(s[i]) {
-				return s[i+1:], true
-			}
-		}
-		return "", false
+		return "", 0, false
 	}
 	isWordEdgePair := func(x, y string) bool {
 		if x == "" || y == "" || x == y {
@@ -329,13 +464,8 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		}
 		return false
 	}
-	if fa, okA := firstSeg(a); okA {
-		if fb, okB := firstSeg(b); okB && isWordEdgePair(fa, fb) {
-			return true
-		}
-	}
-	if la, okA := lastSeg(a); okA {
-		if lb, okB := lastSeg(b); okB && isWordEdgePair(la, lb) {
+	if fa, sepA, okA := firstSeg(a); okA {
+		if fb, sepB, okB := firstSeg(b); okB && sepA == sepB && isWordEdgePair(fa, fb) {
 			return true
 		}
 	}
@@ -420,6 +550,10 @@ func isNumericCalendarStamp(s string) bool {
 
 func isCoarseTableDelim(c byte) bool {
 	return c == ':' || c == '/'
+}
+
+func isMidTableDelim(c byte) bool {
+	return c == '_' || c == '.'
 }
 
 func isFineTableDelim(c byte) bool {
