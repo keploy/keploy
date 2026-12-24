@@ -510,7 +510,12 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// test's own recordings answer never asks.
 	var own []*models.Mock
 	held := db
-	isWrite := mysqlCommandIsWrite(req, decodeCtx)
+	// Hide start-up/background copies on the primary pass whenever the open
+	// test owns a matching recording so the test's own last spent recording
+	// always answers a repeated plain READ before any start-up copy. If no
+	// spent own recording answers below, plain READs retry with the real
+	// isWrite=false so an equal start-up copy still answers (while worker
+	// recordings stay hidden).
 	db = integrations.OwnRepeatCall(db, call, true, func() bool {
 		own = ownCommands.Of(held, commandType(req.PacketBundle))
 		return len(ownRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 1)) > 0
@@ -592,15 +597,17 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		miss.fieldDiffs = miss.places.fieldDiffs(miss.fieldDiffs, "")
 	}
 	if !ok && err == nil && !restaged() && unheld == "" {
-		// Repeated plain READ inside an open test (never a WRITE, never
-		// inside a transaction): answer with this test's own last
-		// ALREADY-SPENT matching recording (a1,a2,a3,a3 and a1,a1 before
-		// start-up boot) before consulting cold-cache or read-through.
-		// ownRepeats runs the full strict matcher against this test's own
-		// recordings, so unrecorded keys still miss strictly even when
-		// another unused recording of the same SQL shape rejected the call.
-		if !isWrite && integrations.ExactServing(held) && !integrations.IsOutsideTest(held) &&
-			(decodeCtx == nil || !decodeCtx.InTx) {
+		// Compute read/write classification lazily only on miss so normal
+		// hits pay zero SQL-parsing cost.
+		isWrite := mysqlCommandIsWrite(req, decodeCtx)
+		// Repeated plain READ inside an open test (never a WRITE or locking
+		// SELECT FOR UPDATE / FOR SHARE, allowed inside a transaction such as
+		// autocommit=0 SQLAlchemy / Spring @Transactional): answer with this
+		// test's own last ALREADY-SPENT matching recording (a1,a2,a3,a3 and
+		// a1,a1 before start-up boot) before consulting cold-cache or
+		// read-through. ownRepeats runs the full strict matcher against this
+		// test's own recordings, so unrecorded keys still miss strictly.
+		if !isWrite && integrations.ExactServing(held) && !integrations.IsOutsideTest(held) {
 			if sg, hasSG := held.(integrations.StagingGenerations); hasSG {
 				if own == nil {
 					own = ownCommands.Of(held, commandType(req.PacketBundle))
@@ -612,6 +619,20 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 							return &r.Spec.MySQLResponses[0], true, nil, nil
 						}
 					}
+				}
+			}
+			// No spent own recording answered: allow an equal start-up copy
+			// to answer a plain READ (passing the real isWrite=false to
+			// OwnRepeatCall so worker-scope recordings stay hidden).
+			if hidden {
+				startupDb := integrations.OwnRepeatCall(held, call, isWrite, func() bool { return true })
+				startupOpts := opts
+				startupOpts.refused = nil
+				startupOpts.hasInitOutsideSnap = false
+				startupOpts.outsideSnap = nil
+				startupOpts.outsideCache = nil
+				if sResp, sOK, _, sErr := matchCommandWith(ctx, logger, req, startupDb, decodeCtx, noiseEngine, userBodyNoise, startupOpts); sErr == nil && sOK {
+					return sResp, true, nil, nil
 				}
 			}
 		}
@@ -1921,6 +1942,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		maskedExecPoolCands  []maskedExecCand
 		closeExactMatch      bool
 		initDbExactMatch     bool
+		initDbKnownPair      bool
+		initDbUnclearReason  string
+		initDbRecSchema      string
+		initDbLiveSchema     string
+		initDbOptsReady      bool
+		initDbOpts           dynamicval.Options
+		initDbTableMem       *dynamicval.TableNamePairMemory
 		bestPartialMock      *models.Mock // closest non-exact match for diff reporting
 		bestPartialQuery     string       // query of the closest partial match
 
@@ -2730,16 +2758,55 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 
 				case sCOM_INIT_DB:
 					exactSchema := false
+					initExcused := false
+					initUnclearReason := ""
+					initRecSchema := ""
+					initLiveSchema := ""
+					initKnown := false
 					if expInit, _ := mockReq.Message.(*mysql.InitDBPacket); expInit != nil {
 						if actInit, _ := req.Message.(*mysql.InitDBPacket); actInit != nil {
 							exactSchema = expInit.Schema == actInit.Schema
+							if !exactSchema && sameStatementOnly && !isAhead(mock) {
+								if !initDbOptsReady {
+									initDbOpts = newMySQLDynamicValBaseOpts(logger, mockDb)
+									initDbTableMem = getMySQLTablePairMemory(mockDb)
+									initDbOptsReady = true
+								}
+								initOpts := initDbOpts
+								initOpts.RecordedAt = mock.Spec.ReqTimestampMock
+								iv, ir := evaluateMySQLCompoundOrIdentPair(ctx, "schema", expInit.Schema, actInit.Schema, initOpts, true)
+								if iv == dynamicval.VerdictAppMinted {
+									initExcused = true
+									initRecSchema, initLiveSchema = expInit.Schema, actInit.Schema
+								} else if iv == dynamicval.VerdictUnclear {
+									initExcused = true
+									initUnclearReason = ir
+									initRecSchema, initLiveSchema = expInit.Schema, actInit.Schema
+								}
+								if initExcused && initDbTableMem.HasAny() && initDbTableMem.Matches(expInit.Schema, actInit.Schema) {
+									initKnown = true
+								}
+							}
 						}
 					}
-					if (isAhead(mock) || sameStatementOnly) && !exactSchema {
+					if isAhead(mock) && !exactSchema {
 						continue
 					}
-					if c := matchInitDbPacket(ctx, logger, mockReq.PacketBundle, req.PacketBundle); c > maxMatchedCount {
-						maxMatchedCount, matchedResp, matchedMock, initDbExactMatch = c, &mock.Spec.MySQLResponses[0], mock, exactSchema
+					if sameStatementOnly && !exactSchema && !initExcused {
+						continue
+					}
+					c := matchInitDbPacket(ctx, logger, mockReq.PacketBundle, req.PacketBundle)
+					if exactSchema {
+						if !initDbExactMatch || c > maxMatchedCount {
+							maxMatchedCount, matchedResp, matchedMock, initDbExactMatch = c, &mock.Spec.MySQLResponses[0], mock, true
+							initDbKnownPair, initDbUnclearReason, initDbRecSchema, initDbLiveSchema = false, "", "", ""
+						}
+					} else if !initDbExactMatch && ((initKnown && !initDbKnownPair) || (initKnown == initDbKnownPair && c > maxMatchedCount)) {
+						maxMatchedCount, matchedResp, matchedMock = c, &mock.Spec.MySQLResponses[0], mock
+						initDbKnownPair = initKnown
+						initDbUnclearReason = initUnclearReason
+						initDbRecSchema = initRecSchema
+						initDbLiveSchema = initLiveSchema
 					}
 				case sCOM_STATS:
 					if c := matchStatisticsPacket(ctx, logger, mockReq.PacketBundle, req.PacketBundle); c > maxMatchedCount {
@@ -2888,6 +2955,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		matchedQueryUsedMask, matchedExecUsedMask = false, false
 		maskedExecOwnCands, maskedExecPoolCands = nil, nil
 		closeExactMatch, initDbExactMatch = false, false
+		initDbKnownPair, initDbUnclearReason, initDbRecSchema, initDbLiveSchema = false, "", "", ""
 		bestPartialMock, bestPartialQuery = nil, ""
 		nearestMock, nearestQuery, nearestPrefix = nil, "", 0
 		fallbacks.reset()
@@ -3291,7 +3359,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// candidate is rejected that way the command is a real mismatch
 			// instead of a silent pass. Detection diffs the consumed chunk and
 			// learns the drift, so a later strict replay tolerates it.
-			var sldMock, sldMockWindow, sldClosest *models.Mock
+			var sldExact, sldExactWindow, sldFallback, sldFallbackWindow, sldClosest *models.Mock
+			var sldFallbackNotice, sldFallbackWinNotice bool
+			var sldFallbackReason, sldFallbackWinReason string
 			var sldDynBaseOpts *dynamicval.Options
 			for idx, mock := range pool {
 				if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
@@ -3310,35 +3380,61 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				if !isSLD {
 					continue
 				}
-				if isAhead(mock) && !sldExactBytes(mock, &req.PacketBundle) {
+				exactBytes := sldExactBytes(mock, &req.PacketBundle)
+				if isAhead(mock) && !exactBytes {
 					continue
 				}
 				if sldClosest == nil {
 					sldClosest = mock
 				}
-				if !gate.allows(mock) {
-					continue
-				}
-				if sameStatementOnly && !sldExactBytes(mock, &req.PacketBundle) {
-					if sldDynBaseOpts == nil {
-						o := newMySQLDynamicValBaseOpts(logger, mockDb)
-						sldDynBaseOpts = &o
-					}
-					if !sldAllowsExact(ctx, logger, mockDb, mock, &req.PacketBundle, gate, sldDynBaseOpts) {
+				if exactBytes || !sameStatementOnly {
+					if !gate.allows(mock) {
 						continue
 					}
+					if windowActive && mockInCurrentWindow(mock) {
+						if sldExactWindow == nil {
+							sldExactWindow = mock
+						}
+					} else if sldExact == nil {
+						sldExact = mock
+					}
+					continue
+				}
+				if sldDynBaseOpts == nil {
+					o := newMySQLDynamicValBaseOpts(logger, mockDb)
+					sldDynBaseOpts = &o
+				}
+				allowed, needsNotice, reason := sldAllowsExact(ctx, mock, &req.PacketBundle, gate, sldDynBaseOpts)
+				if !allowed {
+					continue
 				}
 				if windowActive && mockInCurrentWindow(mock) {
-					if sldMockWindow == nil {
-						sldMockWindow = mock
+					if sldFallbackWindow == nil {
+						sldFallbackWindow = mock
+						sldFallbackWinNotice = needsNotice
+						sldFallbackWinReason = reason
 					}
-				} else if sldMock == nil {
-					sldMock = mock
+				} else if sldFallback == nil {
+					sldFallback = mock
+					sldFallbackNotice = needsNotice
+					sldFallbackReason = reason
 				}
 			}
-			chosen := sldMockWindow
+			chosen := sldExactWindow
+			chosenNotice, chosenReason := false, ""
 			if chosen == nil {
-				chosen = sldMock
+				chosen = sldExact
+			}
+			if chosen == nil {
+				chosen = sldFallbackWindow
+				chosenNotice, chosenReason = sldFallbackWinNotice, sldFallbackWinReason
+			}
+			if chosen == nil {
+				chosen = sldFallback
+				chosenNotice, chosenReason = sldFallbackNotice, sldFallbackReason
+			}
+			if chosen != nil && chosenNotice {
+				noticeMySQLUnclearOnce(logger, mockDb, "body.data", chosenReason, "COM_STMT_SEND_LONG_DATA")
 			}
 			if chosen == nil && sldClosest != nil {
 				// Recorded SLD mocks exist but strict rejected every one:
@@ -3765,8 +3861,36 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 	}
 
+	if matchedMock != nil && req.Header.Type == sCOM_INIT_DB && !initDbExactMatch && opts.probed == nil {
+		if initDbTableMem != nil && initDbRecSchema != "" && initDbLiveSchema != "" {
+			initDbTableMem.Record(initDbRecSchema, initDbLiveSchema)
+		}
+		if initDbUnclearReason != "" {
+			noticeMySQLUnclearOnce(logger, mockDb, "body.schema", initDbUnclearReason, "COM_INIT_DB")
+		}
+	}
 	if matchedMock != nil && len(matchedMock.Noise) > 0 && opts.probed == nil {
 		recordMySQLMaskedPairs(mockDb, req, matchedMock, liveExec, liveStatementParams, statementQuery)
+	}
+	if matchedMock != nil && sameStatementOnly && decodeCtx != nil && !decodeCtx.DatabaseUnknown && opts.probed == nil {
+		if !strings.EqualFold(strings.TrimSpace(matchedMock.Spec.Metadata["databaseUnknown"]), "true") {
+			if recDB := strings.TrimSpace(matchedMock.Spec.Metadata["database"]); recDB != "" {
+				if liveDB := strings.TrimSpace(decodeCtx.Database); liveDB != "" && !strings.EqualFold(recDB, liveDB) {
+					var qShape string
+					switch req.Header.Type {
+					case sCOM_QUERY:
+						if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+							qShape = sqlLogShape(qp.Query)
+						}
+					case sCOM_STMT_EXEC:
+						qShape = sqlLogShape(liveStmtQuery)
+					default:
+						qShape = req.Header.Type
+					}
+					noticeMySQLSchemaDiffOnce(logger, mockDb, recDB, liveDB, qShape)
+				}
+			}
+		}
 	}
 
 	if tally, ok := mockDb.(integrations.OwnershipTally); ok && windowActive && !exactServing && opts.probed == nil {

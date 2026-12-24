@@ -66,10 +66,11 @@ func sqlIsReadOnly(sqlText string) (readOnly bool) {
 	if trimmed == "" {
 		return false
 	}
-	// Fast-path keyword check: anything not starting with SELECT, SHOW, or '('
-	// (parenthesized SELECT/UNION) is immediately treated as a write.
+	// Fast-path keyword check: anything not starting with SELECT, SHOW, WITH,
+	// or '(' (parenthesized SELECT/UNION) is immediately treated as a write.
 	if !hasLeadingKeywordFold(trimmed, "SELECT") &&
 		!hasLeadingKeywordFold(trimmed, "SHOW") &&
+		!hasLeadingKeywordFold(trimmed, "WITH") &&
 		trimmed[0] != '(' {
 		return false
 	}
@@ -92,9 +93,9 @@ func sqlIsReadOnly(sqlText string) (readOnly bool) {
 	case *sqlparser.Show:
 		return true
 	case *sqlparser.Select:
-		return st.Lock == sqlparser.NoLock && !selectWritesOutfile(trimmed)
+		return st.Lock == sqlparser.NoLock && !selectHasLockOrOutfileClause(trimmed)
 	case *sqlparser.Union:
-		return st.Lock == sqlparser.NoLock && !selectWritesOutfile(trimmed)
+		return st.Lock == sqlparser.NoLock && !selectHasLockOrOutfileClause(trimmed)
 	default:
 		return false
 	}
@@ -156,8 +157,42 @@ func hasLeadingKeywordFold(s, kw string) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == '/'
 }
 
-func selectWritesOutfile(s string) bool {
-	up := strings.ToUpper(s)
+// stripSQLQuotedLiterals blanks single- and double-quoted SQL string literals
+// so keyword checks (INTO OUTFILE / FOR UPDATE / FOR SHARE) never false-fire on
+// ordinary string data such as SELECT 'FOR UPDATE'.
+func stripSQLQuotedLiterals(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func selectHasLockOrOutfileClause(s string) bool {
+	up := strings.ToUpper(stripSQLQuotedLiterals(s))
 	return strings.Contains(up, "INTO OUTFILE") ||
 		strings.Contains(up, "INTO DUMPFILE") ||
 		strings.Contains(up, "FOR UPDATE") ||

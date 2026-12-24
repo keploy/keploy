@@ -368,3 +368,102 @@ func recordMySQLMaskedPairs(mockDb integrations.MockMemDb, req mysql.Request, ma
 		})
 	}
 }
+
+// extractMaskedCandidatePairs extracts (recordedPlaceholder <-> liveValue)
+// pairs from a candidate mock carrying mock.Noise for scoring known masked
+// pairs during excused/UNCLEAR candidate selection.
+func extractMaskedCandidatePairs(req mysql.Request, cand *models.Mock, liveSQL string, gate *strictGate) []mysqlMaskedPair {
+	if cand == nil || len(cand.Noise) == 0 || req.Header == nil {
+		return nil
+	}
+	switch req.Header.Type {
+	case comQuery:
+		qp, _ := req.Message.(*mysql.QueryPacket)
+		if qp == nil {
+			return nil
+		}
+		liveID := sqlStatementIdentity(qp.Query)
+		for i := range cand.Spec.MySQLRequests {
+			recQP, _ := cand.Spec.MySQLRequests[i].Message.(*mysql.QueryPacket)
+			if recQP == nil {
+				continue
+			}
+			if p := extractMaskedQueryPairs(sqlStatementIdentity(recQP.Query), liveID, cand.Noise); len(p) > 0 {
+				return p
+			}
+		}
+	case comStmtExecute:
+		actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
+		if actMsg == nil {
+			return nil
+		}
+		liveExec := newLiveExecStatement(liveSQL)
+		liveParams := len(actMsg.Parameters)
+		if gate != nil && gate.liveParams >= 0 {
+			liveParams = gate.liveParams
+		}
+		for i := range cand.Spec.MySQLRequests {
+			mr := &cand.Spec.MySQLRequests[i]
+			expMsg, _ := mr.Message.(*mysql.StmtExecutePacket)
+			if expMsg == nil {
+				continue
+			}
+			expQuery := ""
+			if gate != nil {
+				expQuery = gate.queries[cand]
+			}
+			if expQuery == "" {
+				expQuery = mr.StoredQuery()
+			}
+			if p := extractMaskedExecPairs(expMsg, actMsg, expQuery, liveExec, liveParams, cand.Noise); len(p) > 0 {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
+// queryHasEmptyMaskedLiteral reports whether any recorded SQL literal matched
+// by noise corresponds to an empty (or whitespace-only) live SQL literal.
+// This ensures COM_QUERY candidates with empty live masked values are refused
+// even when another column in the same statement carries a dynamic/UNCLEAR value.
+func queryHasEmptyMaskedLiteral(recSQL, liveSQL string, noise []string) bool {
+	if len(noise) == 0 {
+		return false
+	}
+	nc := util.NewNoiseChecker(noise)
+	if nc == nil {
+		return false
+	}
+	recLits, recOK := readSQLLiterals(recSQL)
+	liveLits, liveOK := readSQLLiterals(liveSQL)
+	if recOK && liveOK && len(recLits.parsed) == len(liveLits.parsed) {
+		for i, rl := range recLits.parsed {
+			if rl != "" && nc.IsNoisy(rl) && !maskedMySQLParamMatch(rl, liveLits.parsed[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	if recSQL != "" && nc.IsNoisy(recSQL) && !maskedMySQLParamMatch(recSQL, liveSQL) {
+		return true
+	}
+	return false
+}
+
+// isLiteralMaskedCandidate reports whether cand matches every masked field
+// literally (either cand has no Noise rules at all, or every masked field's
+// recorded value literally equals the live value). Literal matches take
+// priority ahead of known masked pairs and recorded order.
+func isLiteralMaskedCandidate(req mysql.Request, cand *models.Mock, liveSQL string, gate *strictGate) bool {
+	if cand == nil || len(cand.Noise) == 0 {
+		return true
+	}
+	pairs := extractMaskedCandidatePairs(req, cand, liveSQL, gate)
+	for _, p := range pairs {
+		if p.rec != p.live {
+			return false
+		}
+	}
+	return true
+}

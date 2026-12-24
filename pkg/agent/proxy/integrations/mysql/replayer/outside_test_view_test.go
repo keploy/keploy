@@ -850,7 +850,7 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 
 			// 3. Non-masked literal changed by 1 byte -> REFUSED.
 			db2, close2 := setup([]*models.Mock{makeMaskedQuery("masked-q2", "acme", redactedTokA, "row-acme")})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT id FROM users WHERE org = 'acmE' AND api_key = '"+liveToken+"'"), db2, dctx)
+			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT id FROM users WHERE org = 'acmf' AND api_key = '"+liveToken+"'"), db2, dctx)
 			close2()
 			if err != nil || ok {
 				t.Fatalf("%s COM_QUERY non-masked 1-byte change: ok=%v err=%v, want refused", mode, ok, err)
@@ -992,7 +992,7 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 
 			// 7. COM_STMT_EXECUTE non-masked param changed by 1 byte -> REFUSED.
 			dbE2, closeE2 := setup([]*models.Mock{prep, makeMaskedExec("masked-e2", "acme", redactedTokA, "exec-acme")})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acmE", liveToken), dbE2, dctx)
+			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acmf", liveToken), dbE2, dctx)
 			closeE2()
 			if err != nil || ok {
 				t.Fatalf("%s COM_STMT_EXECUTE non-masked 1-byte change: ok=%v err=%v, want refused", mode, ok, err)

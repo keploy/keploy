@@ -29,19 +29,45 @@ type sqlFieldNames struct {
 // fieldPath and returns a three-way dynamicval.Verdict and a non-secret reason.
 type mysqlLeafEvaluator func(fieldPath, recVal, liveVal string) (dynamicval.Verdict, string)
 
+// sqlFieldNamesCache caches pure SQL-text -> sqlFieldNames AST walks (bounded
+// at 256 entries, <=4 KiB SQL only) so repeated prepared statements avoid
+// re-parsing the same SQL template on every dynamic call.
+var (
+	sqlFieldNamesCacheMu sync.RWMutex
+	sqlFieldNamesCache   = make(map[string]sqlFieldNames, 64)
+)
+
 // extractSQLValueFieldNames parses sql and maps positional '?' parameters and
 // inline literals (in the same AST walk order as computeQueryShape) to their
 // enclosing SQL column name when unambiguous (INSERT column list, UPDATE SET,
 // or binary/IN/BETWEEN comparison). Unknown positions stay empty string. It
 // also records positional index groups belonging to SQL IN / NOT IN value lists
-// (length 2..maxUnorderedListLen) for order-insensitive list matching.
+// (length >= 2) for O(N) exact canonical-key stripping and order-insensitive
+// list matching.
 func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	if sqlText == "" {
 		return res
 	}
+	if len(sqlText) <= 4096 {
+		sqlFieldNamesCacheMu.RLock()
+		cached, ok := sqlFieldNamesCache[sqlText]
+		sqlFieldNamesCacheMu.RUnlock()
+		if ok {
+			return cached
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			res = sqlFieldNames{}
+			return
+		}
+		if len(sqlText) <= 4096 {
+			sqlFieldNamesCacheMu.Lock()
+			if len(sqlFieldNamesCache) >= 256 {
+				sqlFieldNamesCache = make(map[string]sqlFieldNames, 64)
+			}
+			sqlFieldNamesCache[sqlText] = res
+			sqlFieldNamesCacheMu.Unlock()
 		}
 	}()
 	p := getReadOnlyParser()
@@ -100,7 +126,7 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 				bindExpr(n.Left, cn.Name.String())
 			}
 			if (n.Operator == sqlparser.InOp || n.Operator == sqlparser.NotInOp) && n.Right != nil {
-				if vt, ok := n.Right.(sqlparser.ValTuple); ok && len(vt) >= 2 && len(vt) <= maxUnorderedListLen {
+				if vt, ok := n.Right.(sqlparser.ValTuple); ok && len(vt) >= 2 {
 					allSimple := true
 					for _, elem := range vt {
 						switch elem.(type) {
@@ -238,29 +264,43 @@ type mysqlDynamicNoticeSlot struct{}
 const maxMySQLNoticeKeysPerSet = 64
 
 type mysqlDynamicNoticeState struct {
-	mu   sync.Mutex
-	seen map[string]struct{}
+	mu               sync.Mutex
+	seen             map[string]struct{}
+	overflowNotified bool
 }
 
-func (s *mysqlDynamicNoticeState) markOnce(key string) bool {
+type mysqlNoticeMark uint8
+
+const (
+	mysqlNoticeSkip mysqlNoticeMark = iota
+	mysqlNoticeEmit
+	mysqlNoticeOverflow
+)
+
+func (s *mysqlDynamicNoticeState) markOnce(key string) mysqlNoticeMark {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seen == nil {
 		s.seen = make(map[string]struct{}, 8)
 	}
 	if _, ok := s.seen[key]; ok {
-		return false
+		return mysqlNoticeSkip
 	}
 	if len(s.seen) >= maxMySQLNoticeKeysPerSet {
-		return false
+		if s.overflowNotified {
+			return mysqlNoticeSkip
+		}
+		s.overflowNotified = true
+		return mysqlNoticeOverflow
 	}
 	s.seen[key] = struct{}{}
-	return true
+	return mysqlNoticeEmit
 }
 
 func (s *mysqlDynamicNoticeState) clear() {
 	s.mu.Lock()
 	s.seen = nil
+	s.overflowNotified = false
 	s.mu.Unlock()
 }
 
@@ -271,7 +311,7 @@ func (s *mysqlDynamicNoticeState) count() int {
 	return n
 }
 
-func markMySQLDynamicNoticeOnce(mockDb integrations.MockMemDb, key string) bool {
+func markMySQLDynamicNoticeOnce(logger *zap.Logger, mockDb integrations.MockMemDb, key string) bool {
 	if mockDb == nil {
 		return true
 	}
@@ -285,13 +325,23 @@ func markMySQLDynamicNoticeOnce(mockDb integrations.MockMemDb, key string) bool 
 	if !ok || st == nil {
 		return true
 	}
-	first := st.markOnce(key)
-	if first {
+	mark := st.markOnce(key)
+	if mark == mysqlNoticeEmit {
 		integrations.WhenRestaged(mockDb, mysqlDynamicNoticeSlot{}, func() {
 			st.clear()
 		})
+		return true
 	}
-	return first
+	if mark == mysqlNoticeOverflow {
+		integrations.WhenRestaged(mockDb, mysqlDynamicNoticeSlot{}, func() {
+			st.clear()
+		})
+		if logger != nil {
+			logger.Info("mysql replay notice: more than 64 distinct MySQL replay notice shapes in this test set (and more)",
+				zap.Int("limit", maxMySQLNoticeKeysPerSet))
+		}
+	}
+	return false
 }
 
 // MySQLDynamicNoticeCount returns how many per-set dynamicval/unclear notices
@@ -338,7 +388,7 @@ func noticeMySQLDynamicOriginOnce(logger *zap.Logger, mockDb integrations.MockMe
 	if !opts.IndexIncomplete {
 		key = "origin:skipped"
 	}
-	if !markMySQLDynamicNoticeOnce(mockDb, key) {
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
 		return
 	}
 	logger.Info("mysql replay notice: origin index incomplete or skipped unreadable bodies (unknown dynamic values require unique fit; reported once per test set)",
@@ -351,7 +401,7 @@ func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, f
 		return
 	}
 	key := "unclear:" + fieldPath + ":" + reason
-	if !markMySQLDynamicNoticeOnce(mockDb, key) {
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
 		return
 	}
 	logger.Info("mysql replay notice: served unique MySQL recording for unclear changing value (reported once per test set)",
@@ -365,10 +415,24 @@ func noticeMySQLDynamicLookAlikeOnce(logger *zap.Logger, mockDb integrations.Moc
 		return
 	}
 	key := "lookalike:" + sqlShape
-	if !markMySQLDynamicNoticeOnce(mockDb, key) {
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
 		return
 	}
 	logger.Info("mysql replay notice: served look-alike MySQL recordings in recorded order (reported once per test set)",
+		zap.String("statement", sqlShape))
+}
+
+func noticeMySQLSchemaDiffOnce(logger *zap.Logger, mockDb integrations.MockMemDb, recDB, liveDB, sqlShape string) {
+	if logger == nil {
+		return
+	}
+	key := "schema:" + strings.ToLower(recDB) + "->" + strings.ToLower(liveDB)
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
+		return
+	}
+	logger.Info("mysql replay notice: served MySQL recording whose recorded schema differs from live connection schema (reported once per test set)",
+		zap.String("recordedSchema", recDB),
+		zap.String("liveSchema", liveDB),
 		zap.String("statement", sqlShape))
 }
 
@@ -390,30 +454,6 @@ func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval
 	}
 }
 
-// mysqlCommonUTCOffsets lists standard IANA UTC offsets (-12..+14h) so
-// rounded date/minute/hour table and key buckets emitted in an app's local
-// timezone match symmetrically against UTC RecordedAt/Now under one offset.
-var mysqlCommonUTCOffsets = func() []*time.Location {
-	mins := []int{
-		-12 * 60, -11 * 60, -10 * 60, -(9*60 + 30), -9 * 60, -8 * 60, -7 * 60,
-		-6 * 60, -5 * 60, -4 * 60, -(3*60 + 30), -3 * 60, -2 * 60, -1 * 60,
-		0,
-		1 * 60, 2 * 60, 3 * 60, 3*60 + 30, 4 * 60, 4*60 + 30,
-		5 * 60, 5*60 + 30, 5*60 + 45, 6 * 60, 6*60 + 30, 7 * 60,
-		8 * 60, 8*60 + 45, 9 * 60, 9*60 + 30, 10 * 60, 10*60 + 30,
-		11 * 60, 12 * 60, 12*60 + 45, 13 * 60, 13*60 + 45, 14 * 60,
-	}
-	locs := make([]*time.Location, 0, len(mins))
-	for _, m := range mins {
-		if m == 0 {
-			locs = append(locs, time.UTC)
-			continue
-		}
-		locs = append(locs, time.FixedZone("", m*60))
-	}
-	return locs
-}()
-
 func mysqlPairIsKnown(opts dynamicval.Options, recVal, liveVal string) bool {
 	if opts.IsKnownValue != nil && (opts.IsKnownValue(recVal) || opts.IsKnownValue(liveVal)) {
 		return true
@@ -422,177 +462,6 @@ func mysqlPairIsKnown(opts dynamicval.Options, recVal, liveVal string) bool {
 		return true
 	}
 	return false
-}
-
-func mysqlAbsDuration(d time.Duration) time.Duration {
-	if d < 0 {
-		return -d
-	}
-	return d
-}
-
-// matchMySQLRoundedTimeBucket reports whether recMid and liveMid parse as the
-// same rounded date, hour, or minute bucket format anchored to opts.RecordedAt
-// and opts.Now under one consistent UTC offset (e.g. daily_counter_20261223 ->
-// daily_counter_20261224, rate_limit_20261223_1430 -> rate_limit_20261224_1545).
-func matchMySQLRoundedTimeBucket(recMid, liveMid string, opts dynamicval.Options) bool {
-	if recMid == "" || liveMid == "" || recMid == liveMid || len(recMid) != len(liveMid) || len(recMid) > 32 {
-		return false
-	}
-	if opts.IndexIncomplete || opts.RecordedAt.IsZero() {
-		return false
-	}
-	if mysqlPairIsKnown(opts, recMid, liveMid) {
-		return false
-	}
-	// Plain date variants (YYYYMMDD, YYYY-MM-DD, YYYY_MM_DD): delegate to
-	// dynamicval.MatchTimestamp which enforces "today" under one UTC offset.
-	normRec := strings.ReplaceAll(recMid, "_", "-")
-	normLive := strings.ReplaceAll(liveMid, "_", "-")
-	if dynamicval.MatchTimestamp(normRec, normLive, opts) {
-		return true
-	}
-
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	type bucketLayout struct {
-		layout string
-		window time.Duration
-	}
-	layouts := []bucketLayout{
-		{"20060102_1504", time.Hour},
-		{"200601021504", time.Hour},
-		{"2006-01-02:1504", time.Hour},
-		{"2006-01-02_1504", time.Hour},
-		{"2006-01-02_15-04", time.Hour},
-		{"2006_01_02_15_04", time.Hour},
-		{"2006-01-02T15:04", time.Hour},
-		{"2006-01-02:15:04", time.Hour},
-		{"20060102_15", 2 * time.Hour},
-		{"2006010215", 2 * time.Hour},
-		{"2006-01-02:15", 2 * time.Hour},
-		{"2006-01-02_15", 2 * time.Hour},
-		{"2006_01_02_15", 2 * time.Hour},
-	}
-	for _, bl := range layouts {
-		if len(recMid) != len(bl.layout) {
-			continue
-		}
-		if _, err := time.ParseInLocation(bl.layout, recMid, time.UTC); err != nil {
-			continue
-		}
-		if _, err := time.ParseInLocation(bl.layout, liveMid, time.UTC); err != nil {
-			continue
-		}
-		for _, loc := range mysqlCommonUTCOffsets {
-			rt, err1 := time.ParseInLocation(bl.layout, recMid, loc)
-			lt, err2 := time.ParseInLocation(bl.layout, liveMid, loc)
-			if err1 != nil || err2 != nil {
-				continue
-			}
-			if mysqlAbsDuration(rt.Sub(opts.RecordedAt)) <= bl.window &&
-				mysqlAbsDuration(lt.Sub(now)) <= bl.window {
-				return true
-			}
-		}
-		return false
-	}
-	return false
-}
-
-// matchMySQLDelimitedRoundedTimeBucket checks whether a and b share a
-// non-empty delimiter-bounded prefix and/or suffix whose remaining differing
-// middle is a valid rounded date/hour/minute bucket matching (RecordedAt, Now).
-// Checks every shared delimiter boundary (longest to shortest) so multi-part
-// buckets like "2026-12-23" or "2026-12-23:1430" are tested whole rather than
-// truncated at an inner '-' or ':'.
-func matchMySQLDelimitedRoundedTimeBucket(a, b string, opts dynamicval.Options, isIdent bool) bool {
-	maxPref := len(a)
-	if len(b) < maxPref {
-		maxPref = len(b)
-	}
-	prefBounds := make([]int, 0, 8)
-	prefBounds = append(prefBounds, 0)
-	for i := 0; i < maxPref && a[i] == b[i]; i++ {
-		if isMySQLCompoundDelim(a[i], isIdent) {
-			prefBounds = append(prefBounds, i+1)
-		}
-	}
-	for pi := len(prefBounds) - 1; pi >= 0; pi-- {
-		p := prefBounds[pi]
-		aRest, bRest := a[p:], b[p:]
-		maxSuf := len(aRest)
-		if len(bRest) < maxSuf {
-			maxSuf = len(bRest)
-		}
-		sufBounds := make([]int, 0, 8)
-		sufBounds = append(sufBounds, 0)
-		for i := 0; i < maxSuf && aRest[len(aRest)-1-i] == bRest[len(bRest)-1-i]; i++ {
-			if isMySQLCompoundDelim(aRest[len(aRest)-1-i], isIdent) {
-				sufBounds = append(sufBounds, i+1)
-			}
-		}
-		for si := 0; si < len(sufBounds); si++ {
-			s := sufBounds[si]
-			if p == 0 && s == 0 {
-				continue
-			}
-			rMid := aRest[:len(aRest)-s]
-			lMid := bRest[:len(bRest)-s]
-			if matchMySQLRoundedTimeBucket(rMid, lMid, opts) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isMySQLCompoundDelim(c byte, isIdent bool) bool {
-	if c == '_' || c == '-' || c == '.' {
-		return true
-	}
-	return !isIdent && (c == ':' || c == '/')
-}
-
-func isASCIIPlainNumberToken(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// trimCommonDelimAffixes strips the longest shared delimiter-bounded prefix
-// and suffix from a and b, returning (prefix, recMid, liveMid, suffix).
-func trimCommonDelimAffixes(a, b string, isIdent bool) (prefix, recMid, liveMid, suffix string) {
-	maxPref := len(a)
-	if len(b) < maxPref {
-		maxPref = len(b)
-	}
-	prefEnd := 0
-	for i := 0; i < maxPref && a[i] == b[i]; i++ {
-		if isMySQLCompoundDelim(a[i], isIdent) {
-			prefEnd = i + 1
-		}
-	}
-	aRest, bRest := a[prefEnd:], b[prefEnd:]
-	maxSuf := len(aRest)
-	if len(bRest) < maxSuf {
-		maxSuf = len(bRest)
-	}
-	sufLen := 0
-	for i := 0; i < maxSuf && aRest[len(aRest)-1-i] == bRest[len(bRest)-1-i]; i++ {
-		if isMySQLCompoundDelim(aRest[len(aRest)-1-i], isIdent) {
-			sufLen = i + 1
-		}
-	}
-	return a[:prefEnd], aRest[:len(aRest)-sufLen], bRest[:len(bRest)-sufLen], aRest[len(aRest)-sufLen:]
 }
 
 // evaluateMySQLCompoundOrIdentPair classifies a differing SQL identifier or
@@ -636,34 +505,15 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 		}
 	}
 
+	// SQL table/identifier names delegate directly to the shared dynamicval
+	// helper (shared with PostgreSQL so both SQL parsers apply identical rules).
+	if isIdent {
+		return dynamicval.MatchTableNameVerdict(recVal, liveVal, opts)
+	}
+
 	v, _, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, opts)
 	if v == dynamicval.VerdictAppMinted || v == dynamicval.VerdictDifferent {
 		return v, reason
-	}
-
-	// SQL table/identifier names (structural SQL AST rule): NEVER fall back
-	// to VerdictUnclear. Only rounded date/hour/minute table buckets or a
-	// single differing VerdictAppMinted segment (e.g. tmp_work_<uuid>) pass.
-	if isIdent {
-		if matchMySQLDelimitedRoundedTimeBucket(recVal, liveVal, opts, true) {
-			return dynamicval.VerdictAppMinted, ""
-		}
-		prefix, recMid, liveMid, suffix := trimCommonDelimAffixes(recVal, liveVal, true)
-		if (prefix == "" && suffix == "") || recMid == "" || liveMid == "" {
-			return dynamicval.VerdictDifferent, "table_name_diff"
-		}
-		if mysqlPairIsKnown(opts, recMid, liveMid) {
-			return dynamicval.VerdictDifferent, "known_value"
-		}
-		if strings.ContainsAny(recMid, "_-.") || strings.ContainsAny(liveMid, "_-.") ||
-			isASCIIPlainNumberToken(recMid) || isASCIIPlainNumberToken(liveMid) {
-			return dynamicval.VerdictDifferent, "table_name_segment_diff"
-		}
-		mv, _, mr := dynamicval.MatchFieldValueVerdict(fieldName, recMid, liveMid, opts)
-		if mv == dynamicval.VerdictAppMinted {
-			return dynamicval.VerdictAppMinted, mr
-		}
-		return dynamicval.VerdictDifferent, "table_name_diff"
 	}
 
 	// Ordinary values where dynamicval returned VerdictUnclear: upgrade ONLY
@@ -671,10 +521,86 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 	// "counter:tenantA:2026-12-23" -> "counter:tenantA:2026-12-24") to
 	// VerdictAppMinted; NEVER override dynamicval's VerdictUnclear into a
 	// refusal.
-	if matchMySQLDelimitedRoundedTimeBucket(recVal, liveVal, opts, false) {
+	if dynamicval.MatchDelimitedRoundedTimeBucket(recVal, liveVal, opts, false) {
 		return dynamicval.VerdictAppMinted, ""
 	}
 	return v, reason
+}
+
+type mysqlTablePairSlot struct{}
+
+type mysqlScopedTablePairState struct {
+	mu     sync.Mutex
+	byKey  map[mysqlMaskedTestKey]*dynamicval.TableNamePairMemory
+	shared *dynamicval.TableNamePairMemory
+}
+
+func (s *mysqlScopedTablePairState) clear() {
+	s.mu.Lock()
+	for _, mem := range s.byKey {
+		mem.Clear()
+	}
+	s.byKey = nil
+	if s.shared != nil {
+		s.shared.Clear()
+		s.shared = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *mysqlScopedTablePairState) forKey(key mysqlMaskedTestKey, hasKey bool) (*dynamicval.TableNamePairMemory, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !hasKey {
+		if s.shared == nil {
+			s.shared = &dynamicval.TableNamePairMemory{}
+			return s.shared, true
+		}
+		return s.shared, false
+	}
+	if s.byKey == nil {
+		s.byKey = make(map[mysqlMaskedTestKey]*dynamicval.TableNamePairMemory, 4)
+	}
+	if mem, ok := s.byKey[key]; ok {
+		return mem, false
+	}
+	if len(s.byKey) >= 64 {
+		// Evict all older entries when bounded map fills so memory stays bounded.
+		s.byKey = make(map[mysqlMaskedTestKey]*dynamicval.TableNamePairMemory, 4)
+	}
+	mem := &dynamicval.TableNamePairMemory{}
+	s.byKey[key] = mem
+	return mem, true
+}
+
+func getMySQLTablePairMemory(mockDb integrations.MockMemDb) *dynamicval.TableNamePairMemory {
+	if mockDb == nil {
+		return nil
+	}
+	key, hasKey := activeMaskedPairTestKey(mockDb)
+	if !hasKey {
+		rev, hasRev := integrations.OutsidePoolRevision(mockDb, models.MySQL)
+		if !hasRev || rev == 0 || !integrations.KeptGeneration(rev) {
+			return nil
+		}
+	}
+	v, ok := integrations.Keep(mockDb, mysqlTablePairSlot{}, func() any {
+		return &mysqlScopedTablePairState{}
+	})
+	if !ok {
+		return nil
+	}
+	st, _ := v.(*mysqlScopedTablePairState)
+	if st == nil {
+		return nil
+	}
+	mem, created := st.forKey(key, hasKey)
+	if created {
+		integrations.WhenRestaged(mockDb, mysqlTablePairSlot{}, func() {
+			st.clear()
+		})
+	}
+	return mem
 }
 
 func containsASCIIFold(s, sub string) bool {

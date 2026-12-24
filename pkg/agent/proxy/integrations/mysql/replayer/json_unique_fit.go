@@ -50,7 +50,8 @@ const (
 	// maxUniqueFitCandidates bounds the number of eligible drifted candidates
 	// evaluated per tier for JSON key-order or dynamicval matching.
 	maxUniqueFitCandidates = 512
-	// maxUnorderedListLen bounds O(N log N) exact multiset matching for
+	// maxUnorderedListLen bounds the remaining unmatched differing elements
+	// entering bipartite matching after O(N) exact canonical-key stripping on
 	// reordered JSON arrays and SQL IN (...) lists.
 	maxUnorderedListLen = 4096
 	// maxBipartitePairChecks covers 64 * 64 = 4,096 pairwise checks while
@@ -446,18 +447,16 @@ func mysqlBipartiteEdgeBetter(a, b mysqlBipartiteOutcome) bool {
 }
 
 // sameJSONArrayUnordered checks whether two equal-length JSON arrays match as
-// multisets. Exact elements are stripped first in O(N) via canonical keys so
-// large reordered arrays (up to maxUnorderedListLen=4096) with zero or few
-// differing items run in O(N). Remaining differing items are matched via the
-// shared matchBipartiteOutcomes helper (4,096 pair checks / 16,384 DFS steps,
-// immediate zero-partner refusal, and ctx cancellation).
+// multisets. Exact elements are stripped first in O(N) via canonical keys with
+// no length limit (matching SQL IN-list stripping) so large reordered arrays of
+// plain values (e.g. 5,000 IDs) are served in O(N). Only the remaining
+// differing elements enter the shared matchBipartiteOutcomes helper (bounded by
+// maxUnorderedListLen, 4,096 pair checks / 16,384 DFS steps, immediate
+// zero-partner refusal, and ctx cancellation).
 func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth int, leafEval mysqlLeafEvaluator, orderedNodes *int) (dynamicval.Verdict, string) {
 	n := len(av)
 	if n != len(bv) {
 		return dynamicval.VerdictDifferent, "json_array_mismatch"
-	}
-	if n > maxUnorderedListLen {
-		return dynamicval.VerdictDifferent, "json_array_over_limit"
 	}
 
 	ka := make([]string, n)
@@ -519,6 +518,9 @@ func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth
 			}
 		}
 		remA, remB = unA, unB
+	}
+	if len(remA) > maxUnorderedListLen {
+		return dynamicval.VerdictDifferent, "json_array_over_limit"
 	}
 
 	canceled := func() bool { return ctx != nil && ctx.Err() != nil }
@@ -1128,8 +1130,8 @@ func evalInListElemPair(ctx context.Context, path string, rv, lv any, isLiteral 
 
 // excusedInListDriftPaths returns the set of drift paths in vDrift that belong
 // to a SQL IN / NOT IN tuple whose recorded and live elements match as a
-// multiset (exact O(N) canonical-key stripping up to maxUnorderedListLen, then
-// shared matchBipartiteOutcomes on ONLY the remaining unmatched tail when
+// multiset (exact O(N) canonical-key stripping with no length cap, then shared
+// matchBipartiteOutcomes on ONLY the remaining unmatched tail when
 // leafEval != nil). Any item with zero matching partners is refused
 // immediately, and a used-up budget never turns "different" into a match.
 func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, recMap, liveMap map[string]any, inGroups *sqlFieldNames, leafEval mysqlLeafEvaluator) (map[string]struct{}, dynamicval.Verdict, string, string) {
@@ -1200,8 +1202,8 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 			if !valid {
 				continue
 			}
-			// O(N) exact canonical-key stripping first (supports large IN lists
-			// up to maxUnorderedListLen without hitting quadratic caps).
+			// O(N) exact canonical-key stripping first (no length cap; only
+			// remaining unmatched differing elements enter bipartite matching).
 			liveBuckets := make(map[string][]int, n)
 			for j, lk := range liveKeys {
 				liveBuckets[lk] = append(liveBuckets[lk], j)
@@ -1574,9 +1576,39 @@ func pickExcusedMySQLMock(
 		}
 		return fnames
 	}
+	queryOrPrepareSQL := func(m *models.Mock) string {
+		if m == nil {
+			return ""
+		}
+		for i := range m.Spec.MySQLRequests {
+			switch pkt := m.Spec.MySQLRequests[i].Message.(type) {
+			case *mysql.QueryPacket:
+				if pkt != nil && pkt.Query != "" {
+					return pkt.Query
+				}
+			case *mysql.StmtPreparePacket:
+				if pkt != nil && pkt.Query != "" {
+					return pkt.Query
+				}
+			}
+		}
+		return ""
+	}
+	isComQuery := req.Header != nil && req.Header.Type == comQuery
+	isComQueryOrPrepare := req.Header != nil && (req.Header.Type == comQuery || req.Header.Type == comStmtPrepare)
+	rejectEmptyMaskedQuery := func(m *models.Mock) bool {
+		if !isComQuery || m == nil || len(m.Noise) == 0 {
+			return false
+		}
+		recSQL := queryOrPrepareSQL(m)
+		return recSQL != "" && queryHasEmptyMaskedLiteral(sqlStatementIdentity(recSQL), sqlText, m.Noise)
+	}
 	mayHaveInList := hasSQLInKeyword(sqlText)
 	if mayHaveJSON {
 		if first, _ := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, false, func(m *models.Mock) bool {
+			if rejectEmptyMaskedQuery(m) {
+				return false
+			}
 			fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, false, nil, nil)
 			return fit && v == dynamicval.VerdictAppMinted
 		}); first != nil {
@@ -1593,6 +1625,9 @@ func pickExcusedMySQLMock(
 		}
 		if mayHaveJSON || inPtr != nil {
 			if first, lookAlike := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, true, func(m *models.Mock) bool {
+				if rejectEmptyMaskedQuery(m) {
+					return false
+				}
 				fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, mayHaveJSON, true, inPtr, nil)
 				return fit && v == dynamicval.VerdictAppMinted
 			}); first != nil {
@@ -1619,11 +1654,66 @@ func pickExcusedMySQLMock(
 	attrNames := extractLiveAttrNames(req)
 
 	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
+		var bestLitKnownApp *models.Mock
+		bestLitKnownAppScore := 0
+		var firstLitApp *models.Mock
+		var bestKnownAppMinted *models.Mock
+		bestKnownAppMatches := 0
 		var firstAppMinted *models.Mock
+		appMintedCount := 0
+
+		var bestLitKnownUnclear *models.Mock
+		bestLitKnownUnclearScore := 0
+		bestLitKnownUnclearPath, bestLitKnownUnclearReason := "", ""
+		var firstLitUnclear *models.Mock
+		firstLitUnclearPath, firstLitUnclearReason := "", ""
+		var bestKnownUnclear *models.Mock
+		bestKnownUnclearMatches := 0
+		bestKnownUnclearPath, bestKnownUnclearReason := "", ""
 		var firstUnclear *models.Mock
 		unclearPath, unclearReason := "", ""
+
 		hitCap := false
 		evaluated := 0
+		maskedKey, hasMaskedKey := activeMaskedPairTestKey(mockDb)
+		var maskedState *mysqlMaskedPairState
+		if hasMaskedKey {
+			maskedState = getMySQLMaskedPairState(mockDb)
+		}
+		tablePairMem := getMySQLTablePairMemory(mockDb)
+		scoreTablePairs := func(m *models.Mock) (score int, hasDiffTable bool) {
+			if !isComQueryOrPrepare || m == nil || sqlText == "" {
+				return 0, false
+			}
+			recSQL := queryOrPrepareSQL(m)
+			if recSQL == "" || recSQL == sqlText {
+				return 0, false
+			}
+			tps, ok := extractSQLDifferingTablePairs(recSQL, sqlText)
+			if !ok || len(tps) == 0 {
+				return 0, false
+			}
+			hasDiffTable = true
+			if tablePairMem.HasAny() {
+				for _, tp := range tps {
+					if tablePairMem.Matches(tp[0], tp[1]) {
+						score++
+					}
+				}
+			}
+			return score, hasDiffTable
+		}
+		scoreKnownPair := func(m *models.Mock) (score int, hasDiffTable bool) {
+			if hasMaskedKey && maskedState != nil && m != nil && len(m.Noise) > 0 {
+				matches, conflicts := maskedState.score(maskedKey, extractMaskedCandidatePairs(req, m, sqlText, gate))
+				if matches > 0 && conflicts == 0 {
+					score += matches
+				}
+			}
+			ts, diffTbl := scoreTablePairs(m)
+			score += ts
+			return score, diffTbl
+		}
 
 		seenPtr := make(map[*models.Mock]struct{}, min(len(cands), 32))
 		seenName := make(map[string]struct{}, min(len(cands), 32))
@@ -1648,10 +1738,16 @@ func pickExcusedMySQLMock(
 				continue
 			}
 			if evaluated >= maxUniqueFitCandidates {
-				if firstAppMinted != nil || firstUnclear != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
+				if firstLitApp != nil || firstAppMinted != nil || firstLitUnclear != nil || firstUnclear != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
 					hitCap = true
 					break
 				}
+			}
+			// Refuse COM_QUERY candidates whose masked recorded literal is
+			// matched against an empty live literal, even when another column
+			// is dynamic or UNCLEAR.
+			if rejectEmptyMaskedQuery(m) {
+				continue
 			}
 			evaluated++
 			eval := newMySQLDynamicValVerdictEvaluator(ctx, baseOpts, m, fn, attrNames)
@@ -1659,36 +1755,121 @@ func pickExcusedMySQLMock(
 			if !fit {
 				continue
 			}
+			litMatch := isLiteralMaskedCandidate(req, m, sqlText, gate)
+			km, diffTbl := scoreKnownPair(m)
 			switch v {
 			case dynamicval.VerdictAppMinted:
-				if firstAppMinted == nil {
-					firstAppMinted = m
+				appMintedCount++
+				if litMatch {
+					if km > bestLitKnownAppScore {
+						bestLitKnownApp = m
+						bestLitKnownAppScore = km
+					}
+					if firstLitApp == nil {
+						firstLitApp = m
+					} else if len(m.Noise) == 0 && len(firstLitApp.Noise) == 0 && (!tablePairMem.HasAny() || !diffTbl) {
+						// Found >= 2 literal unmasked same-table VerdictAppMinted
+						// fits: stop scanning in O(1) and serve the earliest
+						// unused recording in order.
+						return mysqlExcusedPick{
+							mock:      firstLitApp,
+							verdict:   dynamicval.VerdictAppMinted,
+							lookAlike: true,
+						}, true
+					}
 				} else {
-					// Found >= 2 VerdictAppMinted fits: stop scanning in O(1)
-					// and serve the earliest unused recording in recorded order.
-					return mysqlExcusedPick{
-						mock:      firstAppMinted,
-						verdict:   dynamicval.VerdictAppMinted,
-						lookAlike: true,
-					}, true
+					if km > bestKnownAppMatches {
+						bestKnownAppMinted = m
+						bestKnownAppMatches = km
+					}
+					if firstAppMinted == nil {
+						firstAppMinted = m
+					}
 				}
 			case dynamicval.VerdictUnclear:
-				// A recording with regex/secret noise (m.Noise) must keep all
-				// non-masked fields exact or proven VerdictAppMinted; never
-				// excuse a non-masked diff on a masked recording via VerdictUnclear.
-				if len(m.Noise) == 0 && firstUnclear == nil {
-					firstUnclear = m
-					unclearPath = uPath
-					unclearReason = uReason
+				if litMatch {
+					if km > bestLitKnownUnclearScore {
+						bestLitKnownUnclear = m
+						bestLitKnownUnclearScore = km
+						bestLitKnownUnclearPath = uPath
+						bestLitKnownUnclearReason = uReason
+					}
+					if firstLitUnclear == nil {
+						firstLitUnclear = m
+						firstLitUnclearPath = uPath
+						firstLitUnclearReason = uReason
+					}
+				} else {
+					if km > bestKnownUnclearMatches {
+						bestKnownUnclear = m
+						bestKnownUnclearMatches = km
+						bestKnownUnclearPath = uPath
+						bestKnownUnclearReason = uReason
+					}
+					if firstUnclear == nil {
+						firstUnclear = m
+						unclearPath = uPath
+						unclearReason = uReason
+					}
 				}
 			}
 		}
 
+		// Priority: literal match first, then known pair, then recorded order.
+		appLookAlike := hitCap || appMintedCount >= 2
+		if bestLitKnownApp != nil {
+			return mysqlExcusedPick{
+				mock:      bestLitKnownApp,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if firstLitApp != nil {
+			return mysqlExcusedPick{
+				mock:      firstLitApp,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if bestKnownAppMinted != nil {
+			return mysqlExcusedPick{
+				mock:      bestKnownAppMinted,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
 		if firstAppMinted != nil {
 			return mysqlExcusedPick{
 				mock:      firstAppMinted,
 				verdict:   dynamicval.VerdictAppMinted,
-				lookAlike: hitCap,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if bestLitKnownUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          bestLitKnownUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   bestLitKnownUnclearPath,
+				unclearReason: bestLitKnownUnclearReason,
+			}, true
+		}
+		if firstLitUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          firstLitUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   firstLitUnclearPath,
+				unclearReason: firstLitUnclearReason,
+			}, true
+		}
+		if bestKnownUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          bestKnownUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   bestKnownUnclearPath,
+				unclearReason: bestKnownUnclearReason,
 			}, true
 		}
 		if firstUnclear != nil {
@@ -1708,6 +1889,15 @@ func pickExcusedMySQLMock(
 		pick, _ = evalTier(false)
 	}
 	if pick.mock != nil {
+		if mem := getMySQLTablePairMemory(mockDb); mem != nil && sqlText != "" && isComQueryOrPrepare {
+			if recSQL := queryOrPrepareSQL(pick.mock); recSQL != "" && recSQL != sqlText {
+				if tps, ok := extractSQLDifferingTablePairs(recSQL, sqlText); ok {
+					for _, tp := range tps {
+						mem.Record(tp[0], tp[1])
+					}
+				}
+			}
+		}
 		shape := sqlLogShape(sqlText)
 		if pick.verdict == dynamicval.VerdictUnclear {
 			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
@@ -1742,11 +1932,50 @@ func pickExcusedMySQLExecDynamicTableMock(
 	attrNames := extractLiveAttrNames(req)
 
 	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
+		var bestLitKnownApp *models.Mock
+		bestLitKnownAppScore := 0
+		var firstLitApp *models.Mock
+		var bestKnownAppMinted *models.Mock
+		bestKnownAppMatches := 0
 		var firstAppMinted *models.Mock
+		appMintedCount := 0
+
+		var bestLitKnownUnclear *models.Mock
+		bestLitKnownUnclearScore := 0
+		bestLitKnownUnclearPath, bestLitKnownUnclearReason := "", ""
+		var firstLitUnclear *models.Mock
+		firstLitUnclearPath, firstLitUnclearReason := "", ""
+		var bestKnownUnclear *models.Mock
+		bestKnownUnclearMatches := 0
+		bestKnownUnclearPath, bestKnownUnclearReason := "", ""
 		var firstUnclear *models.Mock
 		unclearPath, unclearReason := "", ""
+
 		hitCap := false
 		evaluated := 0
+		maskedKey, hasMaskedKey := activeMaskedPairTestKey(mockDb)
+		var maskedState *mysqlMaskedPairState
+		if hasMaskedKey {
+			maskedState = getMySQLMaskedPairState(mockDb)
+		}
+		tablePairMem := getMySQLTablePairMemory(mockDb)
+		scoreKnownPair := func(m *models.Mock, tps [][2]string) int {
+			score := 0
+			if hasMaskedKey && maskedState != nil && m != nil && len(m.Noise) > 0 {
+				matches, conflicts := maskedState.score(maskedKey, extractMaskedCandidatePairs(req, m, liveSQL, gate))
+				if matches > 0 && conflicts == 0 {
+					score += matches
+				}
+			}
+			if tablePairMem.HasAny() {
+				for _, tp := range tps {
+					if tablePairMem.Matches(tp[0], tp[1]) {
+						score++
+					}
+				}
+			}
+			return score
+		}
 
 		seenPtr := make(map[*models.Mock]struct{}, min(len(cands), 32))
 		seenName := make(map[string]struct{}, min(len(cands), 32))
@@ -1771,7 +2000,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 				continue
 			}
 			if evaluated >= maxUniqueFitCandidates {
-				if firstAppMinted != nil || firstUnclear != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
+				if firstLitApp != nil || firstAppMinted != nil || firstLitUnclear != nil || firstUnclear != nil || !wantOwn || evaluated >= maxUniqueFitCandidates*8 {
 					hitCap = true
 					break
 				}
@@ -1810,31 +2039,117 @@ func pickExcusedMySQLExecDynamicTableMock(
 				uPath = "body.query.template"
 				uReason = tableUnclearReason
 			}
+			litMatch := isLiteralMaskedCandidate(req, m, liveSQL, gate)
+			km := scoreKnownPair(m, tablePairs)
 			switch overall {
 			case dynamicval.VerdictAppMinted:
-				if firstAppMinted == nil {
-					firstAppMinted = m
+				appMintedCount++
+				if litMatch {
+					if km > bestLitKnownAppScore {
+						bestLitKnownApp = m
+						bestLitKnownAppScore = km
+					}
+					if firstLitApp == nil {
+						firstLitApp = m
+					} else if len(m.Noise) == 0 && len(firstLitApp.Noise) == 0 && !tablePairMem.HasAny() {
+						return mysqlExcusedPick{
+							mock:      firstLitApp,
+							verdict:   dynamicval.VerdictAppMinted,
+							lookAlike: true,
+						}, true
+					}
 				} else {
-					return mysqlExcusedPick{
-						mock:      firstAppMinted,
-						verdict:   dynamicval.VerdictAppMinted,
-						lookAlike: true,
-					}, true
+					if km > bestKnownAppMatches {
+						bestKnownAppMinted = m
+						bestKnownAppMatches = km
+					}
+					if firstAppMinted == nil {
+						firstAppMinted = m
+					}
 				}
 			case dynamicval.VerdictUnclear:
-				if len(m.Noise) == 0 && firstUnclear == nil {
-					firstUnclear = m
-					unclearPath = uPath
-					unclearReason = uReason
+				if litMatch {
+					if km > bestLitKnownUnclearScore {
+						bestLitKnownUnclear = m
+						bestLitKnownUnclearScore = km
+						bestLitKnownUnclearPath = uPath
+						bestLitKnownUnclearReason = uReason
+					}
+					if firstLitUnclear == nil {
+						firstLitUnclear = m
+						firstLitUnclearPath = uPath
+						firstLitUnclearReason = uReason
+					}
+				} else {
+					if km > bestKnownUnclearMatches {
+						bestKnownUnclear = m
+						bestKnownUnclearMatches = km
+						bestKnownUnclearPath = uPath
+						bestKnownUnclearReason = uReason
+					}
+					if firstUnclear == nil {
+						firstUnclear = m
+						unclearPath = uPath
+						unclearReason = uReason
+					}
 				}
 			}
 		}
 
+		appLookAlike := hitCap || appMintedCount >= 2
+		if bestLitKnownApp != nil {
+			return mysqlExcusedPick{
+				mock:      bestLitKnownApp,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if firstLitApp != nil {
+			return mysqlExcusedPick{
+				mock:      firstLitApp,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if bestKnownAppMinted != nil {
+			return mysqlExcusedPick{
+				mock:      bestKnownAppMinted,
+				verdict:   dynamicval.VerdictAppMinted,
+				lookAlike: appLookAlike,
+			}, true
+		}
 		if firstAppMinted != nil {
 			return mysqlExcusedPick{
 				mock:      firstAppMinted,
 				verdict:   dynamicval.VerdictAppMinted,
-				lookAlike: hitCap,
+				lookAlike: appLookAlike,
+			}, true
+		}
+		if bestLitKnownUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          bestLitKnownUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   bestLitKnownUnclearPath,
+				unclearReason: bestLitKnownUnclearReason,
+			}, true
+		}
+		if firstLitUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          firstLitUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   firstLitUnclearPath,
+				unclearReason: firstLitUnclearReason,
+			}, true
+		}
+		if bestKnownUnclear != nil {
+			return mysqlExcusedPick{
+				mock:          bestKnownUnclear,
+				verdict:       dynamicval.VerdictUnclear,
+				lookAlike:     hitCap,
+				unclearPath:   bestKnownUnclearPath,
+				unclearReason: bestKnownUnclearReason,
 			}, true
 		}
 		if firstUnclear != nil {
@@ -1854,6 +2169,15 @@ func pickExcusedMySQLExecDynamicTableMock(
 		pick, _ = evalTier(false)
 	}
 	if pick.mock != nil {
+		if mem := getMySQLTablePairMemory(mockDb); mem != nil {
+			if recSQL := gate.queries[pick.mock]; recSQL != "" {
+				if tps, ok := extractSQLDifferingTablePairs(recSQL, liveSQL); ok {
+					for _, tp := range tps {
+						mem.Record(tp[0], tp[1])
+					}
+				}
+			}
+		}
 		shape := sqlLogShape(liveSQL)
 		if pick.verdict == dynamicval.VerdictUnclear {
 			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)

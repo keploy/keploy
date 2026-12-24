@@ -127,21 +127,23 @@ func TestMySQLOwnRepeat_MultiKeyQueryAndExecute(t *testing.T) {
 		}
 	})
 
-	t.Run("write_and_intx_select_stay_refused_in_multi_key_test", func(t *testing.T) {
+	t.Run("write_and_locking_select_refused_while_plain_intx_select_repeats", func(t *testing.T) {
 		const (
-			updA = "UPDATE kv SET v = 'x' WHERE k = 'a'"
-			updB = "UPDATE kv SET v = 'y' WHERE k = 'b'"
-			selA = "SELECT v FROM kv WHERE k = 'a'"
-			selB = "SELECT v FROM kv WHERE k = 'b'"
+			updA   = "UPDATE kv SET v = 'x' WHERE k = 'a'"
+			updB   = "UPDATE kv SET v = 'y' WHERE k = 'b'"
+			selA   = "SELECT v FROM kv WHERE k = 'a'"
+			selB   = "SELECT v FROM kv WHERE k = 'b'"
+			forUpd = "SELECT v FROM kv WHERE k = 'a' FOR UPDATE"
 		)
 		w1 := mkQueryMock("t1-upd-a", updA, "upd-a", t0.Add(time.Millisecond), models.LifetimePerTest)
 		w2 := mkQueryMock("t1-upd-b", updB, "upd-b", t0.Add(2*time.Millisecond), models.LifetimePerTest)
 		s1 := mkQueryMock("t1-sel-a", selA, "sel-a", t0.Add(3*time.Millisecond), models.LifetimePerTest)
 		s2 := mkQueryMock("t1-sel-b", selB, "sel-b", t0.Add(4*time.Millisecond), models.LifetimePerTest)
+		l1 := mkQueryMock("t1-lock-a", forUpd, "lock-a", t0.Add(5*time.Millisecond), models.LifetimePerTest)
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		defer mm.Close()
-		all := []*models.Mock{w1, w2, s1, s2}
+		all := []*models.Mock{w1, w2, s1, s2, l1}
 		mm.SetMocksWithWindow(nil, all, models.BaseTime, t0.Add(time.Hour))
 		mm.ServeExactTest("T1", all)
 
@@ -156,13 +158,22 @@ func TestMySQLOwnRepeat_MultiKeyQueryAndExecute(t *testing.T) {
 			t.Fatalf("repeated WRITE updA must be refused, got ok=%v err=%v", ok, err)
 		}
 
-		// Repeated SELECT inside a transaction (InTx=true) must be refused.
+		// Repeated SELECT FOR UPDATE inside a transaction stays refused.
 		dctxTx := &wire.DecodeContext{InTx: true}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(forUpd), mm, dctxTx); err != nil || !ok || resp.Payload != "lock-a" {
+			t.Fatalf("first FOR UPDATE: ok=%v resp=%v miss=%s err=%v", ok, resp, miss, err)
+		}
+		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(forUpd), mm, dctxTx); err != nil || ok {
+			t.Fatalf("repeated SELECT FOR UPDATE must be refused, got ok=%v err=%v", ok, err)
+		}
+
+		// Plain SELECT inside a transaction (e.g. autocommit=0 SQLAlchemy /
+		// Spring @Transactional) follows the same repeat rule as outside.
 		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(selA), mm, dctxTx); err != nil || !ok || resp.Payload != "sel-a" {
 			t.Fatalf("first in-tx selA: ok=%v resp=%v miss=%s err=%v", ok, resp, miss, err)
 		}
-		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(selA), mm, dctxTx); err != nil || ok {
-			t.Fatalf("repeated in-tx SELECT must be refused, got ok=%v err=%v", ok, err)
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(selA), mm, dctxTx); err != nil || !ok || resp.Payload != "sel-a" {
+			t.Fatalf("repeated plain in-tx SELECT must answer own last recording, got ok=%v resp=%v miss=%s err=%v", ok, resp, miss, err)
 		}
 	})
 }

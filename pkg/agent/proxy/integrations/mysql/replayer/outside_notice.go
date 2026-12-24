@@ -708,22 +708,25 @@ func sldExactBytes(mock *models.Mock, live *mysql.PacketBundle) bool {
 
 // sldAllowsExact verifies that a recorded COM_STMT_SEND_LONG_DATA candidate
 // matches live's ParameterID and Data under exact serving:
-//   - exact ParameterID + bytes match passes immediately;
+//   - exact ParameterID + bytes match passes immediately (no notice);
 //   - differing ParameterID is always refused;
-//   - differing Data passes only when learned/configured body noise excuses it
-//     (gate.allowsDrift) or when both chunks are valid UTF-8 and dynamicval
-//     returns VerdictAppMinted or VerdictUnclear (emitting one per-set notice
-//     on VerdictUnclear). Plain-word/number/known-value or binary diffs refuse.
-func sldAllowsExact(ctx context.Context, logger *zap.Logger, mockDb integrations.MockMemDb, mock *models.Mock, live *mysql.PacketBundle, gate *strictGate, baseOpts *dynamicval.Options) bool {
+//   - learned/configured body noise excuses drift (no notice);
+//   - binary payload (!utf8.Valid on either side, including a UTF-8 chunk split
+//     mid-character) is treated as UNCLEAR (served in recorded order with one
+//     per-set notice, matching S24 and EXECUTE BLOB handling);
+//   - valid UTF-8 diffs delegate to dynamicval: VerdictAppMinted serves without
+//     notice, VerdictUnclear serves with one notice, VerdictDifferent (plain
+//     words/numbers/known values) is refused.
+func sldAllowsExact(ctx context.Context, mock *models.Mock, live *mysql.PacketBundle, gate *strictGate, baseOpts *dynamicval.Options) (allowed bool, needsNotice bool, reason string) {
 	if sldExactBytes(mock, live) {
-		return true
+		return true, false, ""
 	}
 	if mock == nil || live == nil {
-		return false
+		return false, false, ""
 	}
 	actSLD, ok := live.Message.(*mysql.StmtSendLongDataPacket)
 	if !ok || actSLD == nil {
-		return false
+		return false, false, ""
 	}
 	var expSLD *mysql.StmtSendLongDataPacket
 	for _, mr := range mock.Spec.MySQLRequests {
@@ -733,27 +736,26 @@ func sldAllowsExact(ctx context.Context, logger *zap.Logger, mockDb integrations
 		}
 	}
 	if expSLD == nil || expSLD.ParameterID != actSLD.ParameterID {
-		return false
+		return false, false, ""
 	}
 	if gate != nil && gate.allowsDrift(mock) {
-		return true
+		return true, false, ""
 	}
 	if !utf8.Valid(expSLD.Data) || !utf8.Valid(actSLD.Data) {
-		return false
+		return true, true, "binary_long_data"
 	}
 	if baseOpts != nil {
 		opts := *baseOpts
 		opts.RecordedAt = mock.Spec.ReqTimestampMock
-		v, reason := evaluateMySQLCompoundOrIdentPair(ctx, "data", string(expSLD.Data), string(actSLD.Data), opts, false)
+		v, r := evaluateMySQLCompoundOrIdentPair(ctx, "data", string(expSLD.Data), string(actSLD.Data), opts, false)
 		if v == dynamicval.VerdictAppMinted {
-			return true
+			return true, false, ""
 		}
 		if v == dynamicval.VerdictUnclear {
-			noticeMySQLUnclearOnce(logger, mockDb, "body.data", reason, "COM_STMT_SEND_LONG_DATA")
-			return true
+			return true, true, r
 		}
 	}
-	return false
+	return false, false, ""
 }
 
 type mysqlOutsideNoticeSlot struct{}

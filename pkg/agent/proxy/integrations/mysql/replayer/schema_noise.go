@@ -443,6 +443,72 @@ func (g *strictGate) recordedReading(mock *models.Mock) (bundle *mysql.PacketBun
 	return bundle, recordedStatementParams(bundle, live, q, g.liveQuery, g.liveParams), "", true
 }
 
+// mysqlZeroNoiseQuickExecParamMismatch reports whether a COM_STMT_EXECUTE
+// recording is guaranteed to differ from g.live on at least one own bound
+// parameter value with zero noise rules configured, avoiding JSON marshaling
+// and noise-index evaluation across hundreds of non-matching candidates.
+func (g *strictGate) mysqlZeroNoiseQuickExecParamMismatch(mock *models.Mock) bool {
+	if g.closestMock == "" || mock == nil ||
+		len(mock.Noise) > 0 || len(mock.Spec.ReqBodyNoise) > 0 ||
+		len(g.userBodyNoise) > 0 || len(mock.Spec.Clocks) > 0 || len(mock.Spec.Variables) > 0 ||
+		g.comparesLegacy(mock) || g.live == nil || len(mock.Spec.MySQLRequests) != 1 {
+		return false
+	}
+	liveEP, lOK := g.live.Message.(*mysql.StmtExecutePacket)
+	recEP, rOK := mock.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
+	if !lOK || liveEP == nil || !rOK || recEP == nil {
+		return false
+	}
+	recBundle := &mock.Spec.MySQLRequests[0].PacketBundle
+	recQ := recBundle.StoredQuery()
+	if recQ == "" {
+		recQ = g.queries[mock]
+	}
+	if readsQueryAttributes(g.liveQuery) || readsQueryAttributes(recQ) {
+		return false
+	}
+	expCount := recordedStatementParams(recBundle, liveEP, recQ, g.liveQuery, g.liveParams)
+	expParams := recEP.Parameters
+	if expCount >= 0 && expCount < len(expParams) {
+		expParams = expParams[:expCount]
+	}
+	actParams := executeOwnParameters(liveEP, g.liveParams)
+	if len(expParams) != len(actParams) {
+		return true
+	}
+	for i := range expParams {
+		ev, av := expParams[i].Value, actParams[i].Value
+		switch e := ev.(type) {
+		case string:
+			a, ok := av.(string)
+			if ok && e != a {
+				return true
+			}
+		case int64:
+			a, ok := av.(int64)
+			if ok && e != a {
+				return true
+			}
+		case int:
+			a, ok := av.(int)
+			if ok && e != a {
+				return true
+			}
+		case uint64:
+			a, ok := av.(uint64)
+			if ok && e != a {
+				return true
+			}
+		case bool:
+			a, ok := av.(bool)
+			if ok && e != a {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // allows reports whether the candidate mock survives strict enforcement,
 // recording rejection diagnostics for the mismatch report when it doesn't.
 func (g *strictGate) allows(mock *models.Mock) bool {
@@ -467,6 +533,11 @@ func (g *strictGate) allowsDrift(mock *models.Mock) bool {
 		return g.allows(mock)
 	}
 	if !g.hasLiveBody() {
+		return false
+	}
+	if g.compared == nil && g.mysqlZeroNoiseQuickExecParamMismatch(mock) {
+		g.rejected++
+		g.exactRejected++
 		return false
 	}
 	if g.compare(g.strictEngine(), &g.driftVerdicts, mock) {
@@ -804,10 +875,18 @@ func computeQueryShape(sql string) (shape *queryShape) {
 		return true
 	}, nil)
 
+	rendered := strings.Clone(sqlparser.String(out))
+	// Vitess prints "AST node missing for <Type> type" for statements it can
+	// parse into a placeholder node (such as LOAD DATA) without formatting
+	// their clauses/literals. Fall back to raw text comparison so differing
+	// LOAD DATA filenames/options are never collapsed into an equal template.
+	if strings.Contains(rendered, "AST node missing") {
+		return &queryShape{}
+	}
 	return &queryShape{
 		// The rendering's buffer may be up to twice its length: a copy
 		// holds what the cache counts (queryShape.bytes).
-		template: strings.Clone(sqlparser.String(out)),
+		template: rendered,
 		literals: literals,
 		comments: strings.TrimSpace(strings.Join(comments, " ")),
 		ok:       true,
