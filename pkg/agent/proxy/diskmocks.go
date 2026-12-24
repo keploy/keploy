@@ -81,11 +81,11 @@ type DiskMocks struct {
 	// store reads it now.
 	id      uint64
 	loadGen atomic.Uint64
-	// keeper keeps the recordings RangeRecordedBefore decodes
-	// (SetRecordingKeeper); nil: each is decoded at each read.
+	// keeper keeps the recordings RangeRecordedBefore, RangeKeys, and
+	// RangeKind decode (SetRecordingKeeper); nil: each is decoded at each read.
 	keeper atomic.Pointer[RecordingKeeper]
-	// recordedReads counts the records RangeRecordedBefore decoded, for
-	// the rows.
+	// recordedReads counts the records decoded through recordedAt
+	// (RangeRecordedBefore, RangeKeys, RangeKind) and StreamRecorded.
 	recordedReads atomic.Int64
 
 	// byKey names, by kind and request key (models.RequestKeys), every mock
@@ -137,6 +137,14 @@ type DiskMocks struct {
 	loadAllCalls       atomic.Int64
 	diskLoads          atomic.Int64
 	totalRecordBytes   atomic.Int64
+
+	// kindCache holds sorted (name, diskEntry) lists per models.Kind for
+	// RangeKind so repeated pairing/miss lookups on large stores do not
+	// rescan and re-sort all entries on every call (bounded by
+	// maxKindCacheBytes; cleared on Add, ShrinkCaches, and Close).
+	kindCache      map[models.Kind][]kindCandidate
+	kindCacheBytes int64
+	kindCacheGen   uint64
 
 	// compact, when non-nil (enabled by SetIndexBudget before Add), replaces
 	// d.entries, d.byName, and the PROVEN auxiliary maps (byKind/kindOf/phase/
@@ -193,6 +201,15 @@ type spilledRespMeta struct {
 // matching recordedAt). A 3,581-mock startup band including a 14.69 MB request
 // and 7.85 MB getMore fits under 128 MiB; entries past the cap decode on demand.
 const defaultStartupBandCacheBytes int64 = 128 << 20
+
+// maxKindCacheBytes caps the per-kind sorted entry metadata cached by
+// RangeKind across all kinds in a DiskMocks store.
+const maxKindCacheBytes int64 = 16 << 20
+
+type kindCandidate struct {
+	name string
+	e    diskEntry
+}
 
 type beforeBandCache struct {
 	valid      bool
@@ -488,19 +505,23 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	// port the recording reached (reachedPortKey), for the loopback rules
 	// keploy mock replay reads (recordedPorts.seed): its staging reads only
 	// what was recorded before the set's first test.
-	keys := []string{destinationKey(m)}
-	if provenswitch.ExactMatching() {
-		keys = append(keys, reachedPortKey(m))
-	}
-	for _, k := range keys {
-		if k == "" {
-			continue
-		}
+	if k := destinationKey(m); k != "" {
 		if first, ok := d.destinations[k]; !ok || e.reqTsNano < first.reqTsNano {
 			if d.destinations == nil {
 				d.destinations = make(map[string]diskEntry)
 			}
 			d.destinations[k] = e
+		}
+	}
+	if provenswitch.ExactMatching() {
+		var rpBuf [32]byte
+		if rp := appendReachedPortKey(rpBuf[:0], m); len(rp) > 0 {
+			if first, ok := d.destinations[string(rp)]; !ok || e.reqTsNano < first.reqTsNano {
+				if d.destinations == nil {
+					d.destinations = make(map[string]diskEntry)
+				}
+				d.destinations[string(rp)] = e
+			}
 		}
 	}
 	if k := http1DestinationKey(m); k != "" {
@@ -522,6 +543,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	d.finalize = false
 	d.beforeCache = beforeBandCache{}
+	d.kindCache = nil
+	d.kindCacheBytes = 0
+	d.kindCacheGen++
 	return nil
 }
 
@@ -1134,22 +1158,35 @@ func (d *DiskMocks) RangeRecordedBefore(t time.Time, visit func(m *models.Mock) 
 	}
 	cut := t.UnixNano()
 	var sel []diskEntry
+	alreadySorted := false
 	if d.compact != nil {
 		var err error
-		sel, err = d.compact.entriesReqBefore(cut)
+		sel, alreadySorted, err = d.compact.entriesReqBefore(cut)
 		d.mu.Unlock()
 		if err != nil {
 			return err
 		}
 	} else {
-		for _, e := range d.entries {
-			if e.reqTsNano <= cut {
-				sel = append(sel, e)
+		if d.finalize && len(d.placed) == 0 {
+			n := sort.Search(len(d.entries), func(i int) bool {
+				return d.entries[i].reqTsNano > cut
+			})
+			if n > 0 {
+				sel = append([]diskEntry(nil), d.entries[:n]...)
+			}
+			alreadySorted = true
+		} else {
+			for _, e := range d.entries {
+				if e.reqTsNano <= cut {
+					sel = append(sel, e)
+				}
 			}
 		}
 		d.mu.Unlock()
 	}
-	sortRecorded(sel, entryRequest)
+	if !alreadySorted {
+		sortRecorded(sel, entryRequest)
+	}
 	keep := d.keeper.Load()
 	for _, e := range sel {
 		m, err := d.recordedAt(e, keep)
@@ -1247,10 +1284,10 @@ func (d *DiskMocks) StreamRecorded(visit func(m *models.Mock) bool) error {
 // recording of its own, as decode does.
 type RecordingKeeper func(key string, size int64, decode func() (*models.Mock, error)) (*models.Mock, error)
 
-// SetRecordingKeeper has k keep the recordings RangeRecordedBefore decodes,
-// so the learn step's calls, each of which reads every recording of the set
-// made before it, decode one once for the set where k has room, and at
-// each read where it has none, as with no keeper (nil).
+// SetRecordingKeeper has k keep the recordings RangeRecordedBefore, RangeKeys,
+// and RangeKind decode, so repeated learn/pairing/diagnosis reads decode each
+// mock once for the set where k has room, and at each read where it has none,
+// as with no keeper (nil).
 func (d *DiskMocks) SetRecordingKeeper(k RecordingKeeper) {
 	if k == nil {
 		d.keeper.Store(nil)
@@ -1259,8 +1296,8 @@ func (d *DiskMocks) SetRecordingKeeper(k RecordingKeeper) {
 	d.keeper.Store(&k)
 }
 
-// RecordedReads is how many records RangeRecordedBefore has decoded, for
-// the rows.
+// RecordedReads is how many records recordedAt (RangeRecordedBefore,
+// RangeKeys, RangeKind) and StreamRecorded have decoded from storage.
 func (d *DiskMocks) RecordedReads() int64 { return d.recordedReads.Load() }
 
 // diskStores numbers the agent's stores (DiskMocks.id).
@@ -1270,9 +1307,9 @@ var diskStores atomic.Uint64
 // record's: its struct, its spec's and the maps and slices they hold.
 const decodedOverhead = 1 << 10
 
-// recordedAt is e's recording as RangeRecordedBefore hands it: kept by
-// keep where one is set (nil: decoded now). Its key names the store, how
-// its onLoad was set when it was read, and e's record.
+// recordedAt is e's recording as RangeRecordedBefore, RangeKeys, and RangeKind
+// hand it: kept by keep where one is set (nil: decoded now). Its key names the
+// store, how its onLoad was set when it was read, and e's record.
 func (d *DiskMocks) recordedAt(e diskEntry, keep *RecordingKeeper) (*models.Mock, error) {
 	decode := func() (*models.Mock, error) {
 		d.recordedReads.Add(1)
@@ -1465,9 +1502,10 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 	}
 	d.mu.Unlock()
 	slices.SortFunc(cs, func(a, b candidate) int { return recordedFirst(a.e, b.e, entryRequest) })
+	keep := d.keeper.Load()
 	for _, c := range cs {
 		e := c.e
-		if !visit(c.name, func() (*models.Mock, error) { return d.readAt(e) }) {
+		if !visit(c.name, func() (*models.Mock, error) { return d.recordedAt(e, keep) }) {
 			return nil
 		}
 	}
@@ -1494,10 +1532,6 @@ func diskListsKind(kind models.Kind) bool {
 // (MockManager.PairingCandidates's source), and a parser of the staged set
 // as recorded (MockManager.RangeRecordedSet).
 func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
-	type candidate struct {
-		name string
-		e    diskEntry
-	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -1509,13 +1543,23 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 			return err
 		}
 	}
-	var cs []candidate
+	if cached, ok := d.kindCache[kind]; ok {
+		d.mu.Unlock()
+		keep := d.keeper.Load()
+		for _, c := range cached {
+			e := c.e
+			if !visit(c.name, func() (*models.Mock, error) { return d.recordedAt(e, keep) }) {
+				return nil
+			}
+		}
+		return nil
+	}
+	cacheGen := d.kindCacheGen
+	var cs []kindCandidate
 	if d.compact != nil {
 		if wantKindID, ok := d.compact.kindIDOf(kind); ok && d.compact.kindCounts[kind] > 0 {
-			err := d.compact.rangeNamesWithMeta(func(name string, ce compactEntry, de diskEntry) bool {
-				if ce.kindID == wantKindID && ce.flags&compactFlagListedKind != 0 {
-					cs = append(cs, candidate{name: name, e: de})
-				}
+			err := d.compact.rangeKindWithMeta(wantKindID, func(name string, _ compactEntry, de diskEntry) bool {
+				cs = append(cs, kindCandidate{name: name, e: de})
 				return true
 			})
 			if err != nil {
@@ -1525,7 +1569,7 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 		}
 	} else {
 		names := d.byKind[kind]
-		cs = make([]candidate, 0, len(names))
+		cs = make([]kindCandidate, 0, len(names))
 		seen := make(map[string]bool, len(names))
 		for _, name := range names {
 			if seen[name] || d.kindOf[name] != kind {
@@ -1538,15 +1582,33 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 				return err
 			}
 			if ok {
-				cs = append(cs, candidate{name: name, e: e})
+				cs = append(cs, kindCandidate{name: name, e: e})
 			}
 		}
 	}
 	d.mu.Unlock()
-	slices.SortFunc(cs, func(a, b candidate) int { return recordedFirst(a.e, b.e, entryRequest) })
+	slices.SortFunc(cs, func(a, b kindCandidate) int { return recordedFirst(a.e, b.e, entryRequest) })
+	var estBytes int64
+	for _, c := range cs {
+		estBytes += int64(len(c.name)) + 96
+	}
+	if estBytes <= maxKindCacheBytes {
+		d.mu.Lock()
+		if !d.closed && d.kindCacheGen == cacheGen && d.kindCacheBytes+estBytes <= maxKindCacheBytes {
+			if d.kindCache == nil {
+				d.kindCache = make(map[models.Kind][]kindCandidate, 4)
+			}
+			if _, exists := d.kindCache[kind]; !exists {
+				d.kindCache[kind] = cs
+				d.kindCacheBytes += estBytes
+			}
+		}
+		d.mu.Unlock()
+	}
+	keep := d.keeper.Load()
 	for _, c := range cs {
 		e := c.e
-		if !visit(c.name, func() (*models.Mock, error) { return d.readAt(e) }) {
+		if !visit(c.name, func() (*models.Mock, error) { return d.recordedAt(e, keep) }) {
 			return nil
 		}
 	}
@@ -2545,6 +2607,9 @@ func (d *DiskMocks) ShrinkCaches() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.beforeCache = beforeBandCache{}
+	d.kindCache = nil
+	d.kindCacheBytes = 0
+	d.kindCacheGen++
 	if d.compact != nil {
 		d.compact.shrinkCache()
 	}
@@ -2598,6 +2663,9 @@ func (d *DiskMocks) Close() error {
 	d.mem = nil
 	d.fileBuf = nil
 	d.beforeCache = beforeBandCache{}
+	d.kindCache = nil
+	d.kindCacheBytes = 0
+	d.kindCacheGen++
 	if d.compact != nil {
 		d.compact.close()
 	}
