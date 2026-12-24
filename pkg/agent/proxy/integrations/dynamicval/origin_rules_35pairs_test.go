@@ -1,0 +1,1341 @@
+package dynamicval
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"math/rand"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.keploy.io/server/v3/pkg/models"
+)
+
+// ── Time-bearing ID test builders ──────────────────────────────────────────
+
+func makeTestObjectID(t time.Time, tail16Hex string) string {
+	return fmt.Sprintf("%08x%s", uint32(t.UTC().Unix()), tail16Hex)
+}
+
+func makeTestUUIDv7(t time.Time, randA uint16, randB uint64) string {
+	ms := uint64(t.UTC().UnixMilli())
+	var b [16]byte
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	b[6] = 0x70 | byte((randA>>8)&0x0f)
+	b[7] = byte(randA)
+	b[8] = 0x80 | byte((randB>>56)&0x3f)
+	b[9] = byte(randB >> 48)
+	b[10] = byte(randB >> 40)
+	b[11] = byte(randB >> 32)
+	b[12] = byte(randB >> 24)
+	b[13] = byte(randB >> 16)
+	b[14] = byte(randB >> 8)
+	b[15] = byte(randB)
+	h := hex.EncodeToString(b[:])
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
+func makeTestUUIDv6(t time.Time, clockSeq uint16, node6 [6]byte) string {
+	const gregorianToUnixTicks uint64 = 122192928000000000
+	ticks := uint64(t.UTC().Unix())*1e7 + uint64(t.UTC().Nanosecond())/100 + gregorianToUnixTicks
+	hi := uint32(ticks >> 28)
+	mid := uint16((ticks >> 12) & 0xffff)
+	lo := uint16(ticks & 0x0fff)
+	var b [16]byte
+	binary.BigEndian.PutUint32(b[0:4], hi)
+	binary.BigEndian.PutUint16(b[4:6], mid)
+	binary.BigEndian.PutUint16(b[6:8], 0x6000|lo)
+	binary.BigEndian.PutUint16(b[8:10], 0x8000|(clockSeq&0x3fff))
+	copy(b[10:16], node6[:])
+	h := hex.EncodeToString(b[:])
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
+func makeTestULID(t time.Time, rand16Crockford string) string {
+	const alpha = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	ms := uint64(t.UTC().UnixMilli())
+	var out [26]byte
+	for i := 9; i >= 0; i-- {
+		out[i] = alpha[ms&31]
+		ms >>= 5
+	}
+	copy(out[10:], rand16Crockford[:16])
+	return string(out[:])
+}
+
+func makeTestKSUID(t time.Time, seed uint64) string {
+	const ksuidEpoch int64 = 1400000000
+	const alpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	var buf [20]byte
+	binary.BigEndian.PutUint32(buf[0:4], uint32(t.UTC().Unix()-ksuidEpoch))
+	rng := rand.New(rand.NewSource(int64(seed)))
+	for i := 4; i < 20; i++ {
+		buf[i] = byte(rng.Intn(256))
+	}
+	var out [27]byte
+	tmp := buf
+	for i := 26; i >= 0; i-- {
+		var rem uint32
+		for j := 0; j < len(tmp); j++ {
+			cur := (rem << 8) | uint32(tmp[j])
+			tmp[j] = byte(cur / 62)
+			rem = cur % 62
+		}
+		out[i] = alpha[rem]
+	}
+	return string(out[:])
+}
+
+// ── All 35 Permanent Review Pairs (Origin Rules + Type Rules) ──────────────
+
+func TestAll35OriginAndTypeReviewPairs(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	baseOpts := Options{RecordedAt: recAt, Now: now}
+
+	// Pair 01: Escaped Mongo extended JSON (\"<oid>\") must NOT keep trailing backslash.
+	t.Run("pair01_mongo_escaped_oid_and_uuid_known", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddAnswerTokensFromText(`{ SectionSingle msg: {\"_id\":{\"$oid\":\"65a1b2c3d4e5f60718293a4b\"},\"acct\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\"} }`)
+		require.True(t, ks.ContainsAny("65a1b2c3d4e5f60718293a4b"))
+		require.True(t, ks.ContainsAny("7c9e6679-7425-40de-944b-e07fc1f90ae7"))
+		opts := Options{RecordedAt: recAt, Now: now, IsKnownValue: ks.ContainsSharedOrInbound, IsKnownRecordedValue: ks.ContainsAny}
+		_, ok := MatchFieldValue("customer_id", makeTestObjectID(recAt, "bcf86cd799439011"), "65a1b2c3d4e5f60718293a4b", opts)
+		require.False(t, ok)
+		_, ok = MatchFieldValue("account_id", "550e8400-e29b-41d4-a716-446655440000", "7c9e6679-7425-40de-944b-e07fc1f90ae7", opts)
+		require.False(t, ok)
+	})
+
+	// Pair 02: Value from open test's inbound request refused on recorded side.
+	t.Run("pair02_inbound_request_uuid_refused", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInboundTokensFromText("GET /accounts/3f2504e0-4f89-41d3-9a0c-0305e82c3301")
+		opts := Options{RecordedAt: recAt, Now: now, FieldName: "account", IsKnownValue: ks.ContainsSharedOrInbound, IsKnownRecordedValue: ks.ContainsAny}
+		_, ok := MatchValue("3f2504e0-4f89-41d3-9a0c-0305e82c3301", "9b2d7c14-5e0a-4f3b-8c61-d27a90e4b5f8", opts)
+		require.False(t, ok)
+	})
+
+	// Pair 03: Value past 64 KiB (at byte 80,000 of 100 KB body) AND dashed-vs-dashless UUID found.
+	t.Run("pair03_past_64KiB_and_dashed_vs_dashless_uuid", func(t *testing.T) {
+		ks := NewKnownSet()
+		body := strings.Repeat("x", 80000) + ` "7c9e6679-7425-40de-944b-e07fc1f90ae7" ` + strings.Repeat("y", 20000)
+		ks.AddAnswerTokensFromText(body)
+		require.True(t, ks.ContainsAny("7c9e6679-7425-40de-944b-e07fc1f90ae7"))
+		require.True(t, ks.ContainsAny("7c9e6679742540de944be07fc1f90ae7"))
+		opts := Options{RecordedAt: recAt, Now: now, IsKnownValue: ks.ContainsSharedOrInbound, IsKnownRecordedValue: ks.ContainsAny}
+		_, ok := MatchFieldValue("customer_id", "f47ac10b-58cc-4372-a567-0e02b2c3d479", "7c9e6679-7425-40de-944b-e07fc1f90ae7", opts)
+		require.False(t, ok)
+		_, ok = MatchFieldValue("customer_id", "f47ac10b58cc4372a5670e02b2c3d479", "7c9e6679742540de944be07fc1f90ae7", opts)
+		require.False(t, ok)
+	})
+
+	// Pair 04: Two tenants' API keys recorded in same set cannot be swapped.
+	t.Run("pair04_cross_tenant_api_key_swap_refused", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddOutgoingRequest("sk_9f2K7pQxV3nB6mL1")
+		ks.AddOutgoingRequest("sk_4tR8mWzL0cY5hJ2d")
+		opts := Options{RecordedAt: recAt, Now: now, IsKnownValue: ks.ContainsSharedOrInbound, IsKnownRecordedValue: ks.ContainsAny}
+		_, ok := MatchHeader("X-Api-Key", "sk_9f2K7pQxV3nB6mL1", "sk_4tR8mWzL0cY5hJ2d", opts)
+		require.False(t, ok)
+	})
+
+	// Pair 05–07: German, Belgian, and UAE IBANs refused in every field (even trace_id),
+	// and bare 16..32 hex refused in unnamed/generic fields.
+	t.Run("pair05_07_ibans_and_bare_hex_refused", func(t *testing.T) {
+		ibans := [][2]string{
+			{"DE89370400440532013000", "DE75512108001245126199"},
+			{"BE68539007547034", "BE71096123456769"},
+			{"AE070331234567890123456", "AE460090000000123456789"},
+		}
+		for _, pair := range ibans {
+			for _, field := range []string{"", "iban", "customer_id", "trace_id"} {
+				_, ok := MatchFieldValue(field, pair[0], pair[1], baseOpts)
+				require.False(t, ok, "IBAN %s vs %s must be refused in field %q", pair[0], pair[1], field)
+			}
+		}
+		// Bare 16-32 hex in unnamed or business field is exact.
+		_, ok := MatchValue("00f067aa0ba902b7", "99a1bb22cc33dd44", baseOpts)
+		require.False(t, ok)
+		_, ok = MatchFieldValue("customer_id", "4bf92f3577b34da6a3ce929d0e0e4736", "9a8b7c6d5e4f3021a9b8c7d6e5f40123", baseOpts)
+		require.False(t, ok)
+	})
+
+	// Pair 08–10: Bare MD5, dashless UUID v3/v5, and 16-hex build tag refused.
+	t.Run("pair08_10_md5_dashless_v3v5_and_build_tag_refused", func(t *testing.T) {
+		// Bare MD5 in "md5" field AND unnamed field.
+		_, ok := MatchFieldValue("md5", "5d41402abc4b2a76b9719d911017c592", "7d793037a0760186574b0282f2f435e7", baseOpts)
+		require.False(t, ok)
+		_, ok = MatchValue("5d41402abc4b2a76b9719d911017c592", "7d793037a0760186574b0282f2f435e7", baseOpts)
+		require.False(t, ok)
+		for _, field := range []string{"hash", "checksum", "digest", "fingerprint", "etag", "commit", "sha256"} {
+			_, ok = MatchFieldValue(field, "5d41402abc4b2a76b9719d911017c592", "7d793037a0760186574b0282f2f435e7", Options{RecordedAt: recAt, Now: now, ObservedChanging: true})
+			require.False(t, ok, "digest field %q must refuse hex", field)
+		}
+		// Dashless UUID v5 (and v3) refused EVERYWHERE, even in trace_id/token.
+		for _, field := range []string{"", "id", "trace_id", "token"} {
+			_, ok = MatchFieldValue(field, "c0ef600ce730593da90df87c85d74403", "42e62c2b917a5703a63a4636dfee9728", baseOpts)
+			require.False(t, ok, "dashless UUID v5 must be refused in field %q", field)
+			_, ok = MatchFieldValue(field, "a6edc9062f9f3fb2a373efac406f0ef2", "b7f2d1183a0e3cd19482fabc517e1fa3", baseOpts)
+			require.False(t, ok, "dashless UUID v3 must be refused in field %q", field)
+		}
+		// 16-char build tag refused in unnamed/image field.
+		_, ok = MatchFieldValue("image", "myapp:5f2b8c9d1e3a4b6c", "myapp:8a1c4e7f2b9d0e3a", baseOpts)
+		require.False(t, ok)
+		_, ok = MatchValue("myapp:5f2b8c9d1e3a4b6c", "myapp:8a1c4e7f2b9d0e3a", baseOpts)
+		require.False(t, ok)
+	})
+
+	// Pair 11–12: Base64 of JSON with another user/role or last_id refused;
+	// Base64 of readable text refused; Base64 of JSON with only volatile claims passes.
+	t.Run("pair11_12_base64_json_and_text_refused", func(t *testing.T) {
+		aliceJSON := base64.StdEncoding.EncodeToString([]byte(`{"user":"alice@bank.example","role":"viewer","tenant":"acme-retail"}`))
+		bobJSON := base64.StdEncoding.EncodeToString([]byte(`{"user":"bob@bank.example","role":"admin","tenant":"globex-ops"}`))
+		for _, field := range []string{"token", "state", "page_token"} {
+			_, ok := MatchFieldValue(field, aliceJSON, bobJSON, baseOpts)
+			require.False(t, ok, "Base64 JSON with different user/role must be refused in %q", field)
+		}
+		page1 := base64.StdEncoding.EncodeToString([]byte(`{"last_id":5012,"sort":"created_at"}`))
+		page2 := base64.StdEncoding.EncodeToString([]byte(`{"last_id":9988,"sort":"created_at"}`))
+		_, ok := MatchFieldValue("token", page1, page2, baseOpts)
+		require.False(t, ok)
+		_, ok = MatchFieldValue("page_token", page1, page2, baseOpts)
+		require.False(t, ok)
+		// Base64 of readable plain text refused.
+		txt1 := base64.StdEncoding.EncodeToString([]byte("tenant=acme;user=alice;role=viewer"))
+		txt2 := base64.StdEncoding.EncodeToString([]byte("tenant=globex;user=bob;role=admin"))
+		_, ok = MatchFieldValue("token", txt1, txt2, baseOpts)
+		require.False(t, ok)
+		// Base64 of JSON where identity matches and only volatile claim changes -> accepted.
+		same1 := base64.StdEncoding.EncodeToString([]byte(`{"user":"alice@bank.example","role":"viewer","iat":1798020000,"nonce":"n1"}`))
+		same2 := base64.StdEncoding.EncodeToString([]byte(`{"user":"alice@bank.example","role":"viewer","iat":1798077600,"nonce":"n2"}`))
+		k, ok := MatchFieldValue("token", same1, same2, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindBase64Token, k)
+	})
+
+	// Pair 13–15: Digest, SharedKey, OAuth 1.0, Signature, and unknown parameterized schemes.
+	t.Run("pair13_15_auth_schemes_identity_locked", func(t *testing.T) {
+		// Digest different user/uri -> refused; same user/realm/uri rotating nonce/response -> pass.
+		_, ok := MatchHeader("Authorization",
+			`Digest username="alice", realm="bank", nonce="n1", uri="/accounts", response="r1"`,
+			`Digest username="bob", realm="bank", nonce="n2", uri="/transfer", response="r2"`, baseOpts)
+		require.False(t, ok)
+		k, ok := MatchHeader("Authorization",
+			`Digest username="alice", realm="bank", nonce="n1", uri="/accounts", response="r1"`,
+			`Digest username="alice", realm="bank", nonce="n2", uri="/accounts", response="r2"`, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+
+		// SharedKey different account -> refused; same account rotating sig -> pass.
+		_, ok = MatchHeader("Authorization", "SharedKey accountA:9kP2xR7vN4qT8wB1cF5hJQ==", "SharedKey accountB:8nQ3yS6wM5rU9xC2dG6jKA==", baseOpts)
+		require.False(t, ok)
+		k, ok = MatchHeader("Authorization", "SharedKey accountA:9kP2xR7vN4qT8wB1cF5hJQ==", "SharedKey accountA:8nQ3yS6wM5rU9xC2dG6jKA==", baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+
+		// OAuth 1.0 different consumer key -> refused; same consumer/token rotating nonce/ts/sig -> pass.
+		_, ok = MatchHeader("Authorization",
+			`OAuth oauth_consumer_key="appA", oauth_nonce="n1", oauth_timestamp="1798020000", oauth_signature="sig1"`,
+			`OAuth oauth_consumer_key="appB", oauth_nonce="n2", oauth_timestamp="1798077600", oauth_signature="sig2"`, baseOpts)
+		require.False(t, ok)
+		k, ok = MatchHeader("Authorization",
+			`OAuth oauth_consumer_key="appA", oauth_nonce="n1", oauth_timestamp="1798020000", oauth_signature="sig1"`,
+			`OAuth oauth_consumer_key="appA", oauth_nonce="n2", oauth_timestamp="1798077600", oauth_signature="sig2"`, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+
+		// HTTP Signature different keyId -> refused; same keyId rotating signature -> pass.
+		_, ok = MatchHeader("Authorization",
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="sig1"`,
+			`Signature keyId="key-2", algorithm="rsa-sha256", headers="(request-target) host date", signature="sig2"`, baseOpts)
+		require.False(t, ok)
+		k, ok = MatchHeader("Authorization",
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="sig1"`,
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="sig2"`, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+
+		// Unknown parameterized scheme -> refused.
+		_, ok = MatchHeader("Authorization", `CustomScheme user="alice", sig="aaa"`, `CustomScheme user="bob", sig="bbb"`, baseOpts)
+		require.False(t, ok)
+	})
+
+	// Pair 16–17: Plain words in cookies (state=CA vs NY) and credential headers (viewer vs admin) refused.
+	t.Run("pair16_17_plain_words_in_cookie_and_cred_headers_refused", func(t *testing.T) {
+		_, ok := MatchHeader("Cookie", "state=CA", "state=NY", baseOpts)
+		require.False(t, ok)
+		_, ok = MatchHeader("X-Auth-Token", "viewer", "admin", baseOpts)
+		require.False(t, ok)
+		_, ok = MatchHeader("Authorization", "Bearer viewer", "Bearer admin", baseOpts)
+		require.False(t, ok)
+		// Random token in Cookie state passes.
+		k, ok := MatchHeader("Cookie", "state=kX9fQ2LmB7tRw3Zp", "state=dBjftJeZ4CVPmB92", baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+	})
+
+	// Pair 18: Two orders in one set do NOT make order_id changing.
+	t.Run("pair18_order_id_snowflake_refused_without_same_call_observation", func(t *testing.T) {
+		_, ok := MatchFieldValue("order_id", "1871234567890123456", "1869990000111122233", baseOpts)
+		require.False(t, ok)
+	})
+
+	// Pair 19: Old entity ObjectIDs (2012 vs 2024) refused when RecordedAt/Now are in 2026;
+	// fresh ObjectIDs/ULIDs/UUIDv7 minted near RecordedAt/Now pass; UUID v4 unaffected.
+	t.Run("pair19_old_entity_objectids_refused_fresh_pass", func(t *testing.T) {
+		_, ok := MatchFieldValue("tenant_id", "507f1f77bcf86cd799439011", "65a1b2c3d4e5f60718293a4b", baseOpts)
+		require.False(t, ok, "2012 vs 2024 ObjectIDs must be refused for a 2026 recording")
+		k, ok := MatchFieldValue("tenant_id", makeTestObjectID(recAt, "bcf86cd799439011"), makeTestObjectID(now, "d4e5f60718293a4b"), baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindObjectID, k)
+		// Random UUID v4 has no embedded timestamp -> unaffected.
+		k, ok = MatchFieldValue("request_id", "550e8400-e29b-41d4-a716-446655440000", "661f9511-f3ac-42e5-b827-557766551111", baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindUUID, k)
+	})
+
+	// Pair 20–21: order.state business text & stored payment_token/card_token/device_token/customer_token refused.
+	t.Run("pair20_21_order_state_and_stored_payment_tokens_refused", func(t *testing.T) {
+		_, ok := MatchFieldValue("order.state", "awaiting_payment_step2", "refund_blocked_by_risk1", baseOpts)
+		require.False(t, ok)
+		_, ok = MatchFieldValue("state", "awaiting_payment_step2", "refund_blocked_by_risk1", baseOpts)
+		require.False(t, ok)
+		for _, f := range []string{"payment_token", "card_token", "device_token", "customer_token", "stripe.payment_token"} {
+			_, ok = MatchFieldValue(f, "tok_1N3T00LkdIwHu7ixt44h1F8k", "tok_1PqR8xLkdIwHu7ixZ9aB2cD4", baseOpts)
+			require.False(t, ok, "stored entity token field %q must be refused", f)
+		}
+		// OAuth state with genuine random token passes.
+		k, ok := MatchFieldValue("oauth.state", "K9mP2xR7vN4qT8wB1cF5hJ3z", "L8nQ3yS6wM5rU9xC2dG6jK4a", baseOpts)
+		require.True(t, ok)
+		require.NotEqual(t, KindNone, k)
+	})
+
+	// Pair 22: Booking date 1 day wrong refused when inbound request carried it.
+	t.Run("pair22_inbound_booking_date_refused", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddInboundTokensFromText(`{"booking":"2027-01-10T14:00:00Z"}`)
+		opts := Options{
+			RecordedAt:           time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC),
+			Now:                  time.Date(2026, 12, 24, 2, 0, 5, 0, time.UTC),
+			IsKnownValue:         ks.ContainsSharedOrInbound,
+			IsKnownRecordedValue: ks.ContainsAny,
+		}
+		_, ok := MatchFieldValue("booking", "2027-01-10T14:00:00Z", "2027-01-11T14:00:00Z", opts)
+		require.False(t, ok)
+	})
+
+	// Pair 23: App-minted ID sent in two outgoing calls is NOT refused on recorded side.
+	t.Run("pair23_app_minted_id_sent_in_two_outgoing_calls_passes", func(t *testing.T) {
+		ks := NewKnownSet()
+		// Both POST /orders and POST /payments sent this app-minted order_id, never in an answer or inbound request.
+		ks.AddOutgoingRequestTokensFromText(`POST /orders {"order_id":"7c9e6679-7425-40de-944b-e07fc1f90ae7"}`)
+		ks.AddOutgoingRequestTokensFromText(`POST /payments {"order_id":"7c9e6679-7425-40de-944b-e07fc1f90ae7"}`)
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.ContainsSharedOrInbound,
+			IsKnownRecordedValue: ks.ContainsAny,
+		}
+		// Freshly minted live UUID passes!
+		k, ok := MatchFieldValue("order_id", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "3f2504e0-4f89-41d3-9a0c-0305e82c3301", opts)
+		require.True(t, ok)
+		require.Equal(t, KindUUID, k)
+		// Swapping another recorded outgoing UUID on the live side is STILL refused!
+		ks.AddOutgoingRequest("9b2d7c14-5e0a-4f3b-8c61-d27a90e4b5f8")
+		_, ok = MatchFieldValue("order_id", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "9b2d7c14-5e0a-4f3b-8c61-d27a90e4b5f8", opts)
+		require.False(t, ok)
+	})
+
+	// Pair 24: Credential rotation from answers of the same token call passes.
+	t.Run("pair24_credential_rotation_same_token_call_passes", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddAnswer("tok_A1b2C3d4E5f6G7h8I9j0")
+		ks.AddAnswer("tok_Z9y8X7w6V5u4T3s2R1q0")
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.ContainsSharedOrInbound,
+			IsKnownRecordedValue: ks.ContainsAny,
+			IsCredentialRotation: func(r, l string) bool {
+				return r == "tok_Z9y8X7w6V5u4T3s2R1q0" && l == "tok_A1b2C3d4E5f6G7h8I9j0"
+			},
+		}
+		k, ok := MatchHeader("Authorization", "Bearer tok_Z9y8X7w6V5u4T3s2R1q0", "Bearer tok_A1b2C3d4E5f6G7h8I9j0", opts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+		// Without IsCredentialRotation (e.g. different tenant), still refused!
+		optsNoRot := opts
+		optsNoRot.IsCredentialRotation = nil
+		_, ok = MatchHeader("Authorization", "Bearer tok_Z9y8X7w6V5u4T3s2R1q0", "Bearer tok_A1b2C3d4E5f6G7h8I9j0", optsNoRot)
+		require.False(t, ok)
+	})
+
+	// Pair 25–27: Base64URL RFC 7636 example, 40/64-hex in token/signature fields,
+	// 8-hex x-request-id, and <epoch_ms>-<random> x-request-id.
+	t.Run("pair25_27_base64url_hex_tokens_and_request_ids", func(t *testing.T) {
+		for _, field := range []string{"nonce", "Idempotency-Key", "X-CSRF-Token"} {
+			k, ok := MatchFieldValue(field, "kX9-fQ2_LmB7tRw3ZpNc8VdYhJ4sGuEaKqT6-MxWo5i", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", baseOpts)
+			require.True(t, ok, "RFC 7636 Base64URL must pass in %q", field)
+			require.NotEqual(t, KindNone, k)
+		}
+		// 40-hex & 64-hex random tokens in named token/nonce/signature/hmac fields pass.
+		for _, field := range []string{"token", "nonce", "signature", "hmac", "idempotency_key"} {
+			k, ok := MatchFieldValue(field, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae", baseOpts)
+			require.True(t, ok, "64-hex token must pass in %q", field)
+			require.Equal(t, KindHexID, k)
+		}
+		// 8-hex x-request-id (uuid[:8]) passes.
+		k, ok := MatchHeader("x-request-id", "a1b2c3d4", "3f3a9f33", baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCorrelationHeader, k)
+		// <epoch_ms>-<random> 5 minutes later passes.
+		fiveMinOpts := Options{RecordedAt: time.UnixMilli(1798020000123).UTC(), Now: time.UnixMilli(1798020300456).UTC()}
+		k, ok = MatchHeader("x-request-id", "1798020000123-k3j5h2g9x1q", "1798020300456-p8w2m6n4z7r", fiveMinOpts)
+		require.True(t, ok)
+		require.NotEqual(t, KindNone, k)
+	})
+
+	// Pair 28: Presigned URLs (AWS SigV4, GCS V4 512-hex, Azure SAS).
+	t.Run("pair28_presigned_urls_aws_gcs_azure", func(t *testing.T) {
+		awsRec := "https://bucket.s3.us-east-1.amazonaws.com/key.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261223%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261223T100000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+		awsLive := "https://bucket.s3.us-east-1.amazonaws.com/key.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261224%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261224T020000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+		k, ok := MatchValue(awsRec, awsLive, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+		// Standalone query params also pass.
+		_, ok = MatchFieldValue("X-Amz-Signature", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae", baseOpts)
+		require.True(t, ok)
+		_, ok = MatchFieldValue("X-Amz-Credential", "AKIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request", "AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request", baseOpts)
+		require.True(t, ok)
+		// Wrong region or service in SigV4 URL -> refused!
+		awsBadRegion := strings.Replace(awsLive, "us-east-1%2Fs3", "eu-west-1%2Fs3", 1)
+		_, ok = MatchValue(awsRec, awsBadRegion, baseOpts)
+		require.False(t, ok)
+
+		// GCS V4 with 512-hex X-Goog-Signature.
+		gcsSig1 := strings.Repeat("9f86d081884c7d65", 32)
+		gcsSig2 := strings.Repeat("2c26b46b68ffc68f", 32)
+		gcsRec := "https://storage.googleapis.com/my-bucket/obj?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%40proj.iam.gserviceaccount.com%2F20261223%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261223T100000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=" + gcsSig1
+		gcsLive := "https://storage.googleapis.com/my-bucket/obj?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%40proj.iam.gserviceaccount.com%2F20261224%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261224T020000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=" + gcsSig2
+		k, ok = MatchValue(gcsRec, gcsLive, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+
+		// Azure SAS presigned URL: st/se/sig rotate; permission (sp) change refused.
+		azRec := "https://acct.blob.core.windows.net/c/blob?sv=2022-11-02&sp=r&sr=b&st=2026-12-23T10:00:00Z&se=2026-12-23T11:00:00Z&sig=9kP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6yU8iO0pA1sD0%3D"
+		azLive := "https://acct.blob.core.windows.net/c/blob?sv=2022-11-02&sp=r&sr=b&st=2026-12-24T02:00:00Z&se=2026-12-24T03:00:00Z&sig=8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7zV9jP1qB2tE0%3D"
+		k, ok = MatchValue(azRec, azLive, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+		azPermEscalated := strings.Replace(azLive, "sp=r", "sp=rw", 1)
+		_, ok = MatchValue(azRec, azPermEscalated, baseOpts)
+		require.False(t, ok)
+	})
+
+	// Pair 29: Clock 2-second dead zone for rounded epoch seconds (+0.3s vs -0.2s passes, -4s vs +4s refused).
+	t.Run("pair29_clock_2s_dead_zone", func(t *testing.T) {
+		rAt := time.Unix(1798020005, 700*int64(time.Millisecond)).UTC()
+		lAt := time.Unix(1798077605, 200*int64(time.Millisecond)).UTC()
+		require.True(t, MatchTimestamp("1798020006", "1798077605", Options{RecordedAt: rAt, Now: lAt}))
+		// -4s vs +4s still refused.
+		require.False(t, MatchTimestamp("2026-12-23T09:59:56Z", "2026-12-24T02:00:04Z", baseOpts))
+	})
+
+	// Pair 30: Usual 'now' texts (SQL+UTC, Ruby local, Java Date.toString, yyyyMMddHHmmss, no-seconds ISO, fractional ms, compact/DMY dates).
+	t.Run("pair30_usual_now_texts", func(t *testing.T) {
+		pairs := [][2]string{
+			{"2026-12-23 10:00:00 UTC", "2026-12-24 02:00:00 UTC"},
+			{"2026-12-23 15:30:00 +0530", "2026-12-24 07:30:00 +0530"},
+			{"Wed Dec 23 10:00:00 UTC 2026", "Thu Dec 24 02:00:00 UTC 2026"},
+			{"Wed Dec 23 10:00:00 2026", "Thu Dec 24 02:00:00 2026"},
+			{"Wed Dec 23 15:30:00 +0530 2026", "Thu Dec 24 07:30:00 +0530 2026"},
+			{"20261223100000", "20261224020000"},
+			{"20261223100000.123", "20261224020000.456"},
+			{"2026-12-23T10:00Z", "2026-12-24T02:00Z"},
+			{"1798020000123.456", "1798077600654.321"},
+			{"20261223", "20261224"},
+			{"23/12/2026", "24/12/2026"},
+		}
+		for _, p := range pairs {
+			require.True(t, MatchTimestamp(p[0], p[1], baseOpts), "expected %q vs %q to match", p[0], p[1])
+		}
+	})
+
+	// Pair 31: App's moved/frozen clock AND IST app running under UTC agent pod.
+	t.Run("pair31_app_moved_clock_and_ist_on_utc_pod", func(t *testing.T) {
+		movedRecAt := time.Date(2026, 12, 23, 10, 0, 5, 125e6, time.UTC)
+		movedAppNow := time.Date(2026, 12, 23, 10, 0, 5, 460e6, time.UTC)
+		require.True(t, MatchTimestamp("2026-12-23T10:00:05.123Z", "2026-12-23T10:00:05.456Z", Options{RecordedAt: movedRecAt, Now: movedAppNow}))
+
+		// IST app (+05:30) running on UTC pod at 20:00Z (01:30 IST next day).
+		istOpts := Options{
+			RecordedAt: time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC),
+			Now:        time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC),
+		}
+		require.True(t, MatchTimestamp("2026-12-24", "2026-12-26", istOpts))
+		// Off-by-one-day bug still refused.
+		require.False(t, MatchTimestamp("2026-12-24", "2026-12-25", istOpts))
+	})
+
+	// Pair 32: Entra ID (uti, aio, rh), Keycloak (session_state), Cognito (origin_jti, event_id) JWTs.
+	t.Run("pair32_entra_keycloak_cognito_jwts", func(t *testing.T) {
+		entra1 := makeTestJWT(t, map[string]any{"sub": "svc", "iss": "https://sts.windows.net/t/", "oid": "o1", "tid": "t1", "iat": 1798020000, "exp": 1798023600, "uti": "aB3dE6fG9hJ2kL5mN8pQAA", "aio": "k2BgYFh1", "rh": "0.AV0A1"}, 64)
+		entra2 := makeTestJWT(t, map[string]any{"sub": "svc", "iss": "https://sts.windows.net/t/", "oid": "o1", "tid": "t1", "iat": 1798077600, "exp": 1798081200, "uti": "zY9xW8vU7tS6rQ5pO4nMBB", "aio": "m9ChZGi2", "rh": "0.AV0A2"}, 64)
+		_, ok := MatchHeader("Authorization", "Bearer "+entra1, "Bearer "+entra2, baseOpts)
+		require.True(t, ok)
+
+		kc1 := makeTestJWT(t, map[string]any{"sub": "u1", "iss": "https://kc.local/realms/r", "iat": 1000, "session_state": "s-111"}, 64)
+		kc2 := makeTestJWT(t, map[string]any{"sub": "u1", "iss": "https://kc.local/realms/r", "iat": 2000, "session_state": "s-222"}, 64)
+		_, ok = MatchHeader("Authorization", "Bearer "+kc1, "Bearer "+kc2, baseOpts)
+		require.True(t, ok)
+
+		cog1 := makeTestJWT(t, map[string]any{"sub": "u1", "iss": "https://cognito-idp.us-east-1.amazonaws.com/pool", "iat": 1000, "origin_jti": "oj1", "event_id": "ev1"}, 64)
+		cog2 := makeTestJWT(t, map[string]any{"sub": "u1", "iss": "https://cognito-idp.us-east-1.amazonaws.com/pool", "iat": 2000, "origin_jti": "oj2", "event_id": "ev2"}, 64)
+		_, ok = MatchHeader("Authorization", "Bearer "+cog1, "Bearer "+cog2, baseOpts)
+		require.True(t, ok)
+	})
+
+	// Pair 33: Epoch expiry on 30s replay passes on time field; zero RecordedAt gives explicit reason.
+	t.Run("pair33_epoch_expiry_within_1min_and_zero_recorded_at_reason", func(t *testing.T) {
+		shortOpts := Options{RecordedAt: time.Unix(1798020000, 0).UTC(), Now: time.Unix(1798020030, 0).UTC(), FieldName: "expires"}
+		require.True(t, MatchTimestamp("1798023600", "1798023630", shortOpts))
+		// Unnamed field on 30s replay still blocks distant 10-digit numeric IDs.
+		shortUnnamed := Options{RecordedAt: time.Unix(1798020000, 0).UTC(), Now: time.Unix(1798020030, 0).UTC()}
+		require.False(t, MatchTimestamp("1798023600", "1798023630", shortUnnamed))
+
+		// zero RecordedAt on timestamp pair returns exact diagnostic.
+		_, ok, reason := MatchValueWithReason("Wed, 23 Dec 2026 10:00:00 GMT", "Thu, 24 Dec 2026 02:00:00 GMT", Options{FieldName: "Date"})
+		require.False(t, ok)
+		require.Equal(t, "this recording has no time, record it again", reason)
+	})
+
+	// Pair 34: UUID v6 on same host AND Hibernate 32-hex pass.
+	t.Run("pair34_uuid_v6_and_hibernate_32hex", func(t *testing.T) {
+		// UUID v6 pair with identical 12-hex node (0242ac120002).
+		k, ok := MatchValue("1f0e1a2b-3c4d-6e5f-9a3b-0242ac120002", "1f0e2b3c-5d6e-6f70-b1c4-0242ac120002", Options{})
+		require.True(t, ok)
+		require.Equal(t, KindUUID, k)
+		// Same-host UUID v6 with embedded timestamps matching RecordedAt/Now.
+		node := [6]byte{0x02, 0x42, 0xac, 0x12, 0x00, 0x02}
+		v6Rec := makeTestUUIDv6(recAt, 0x1a2b, node)
+		v6Live := makeTestUUIDv6(now, 0x2b3c, node)
+		k, ok = MatchValue(v6Rec, v6Live, baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindUUID, k)
+		// Hibernate uuid.hex sharing 17 of 32 chars passes in ID field.
+		k, ok = MatchFieldValue("request_id", "402881e59a3c2b1f019b4a2c1d3e0000", "402881e59a3c2f07019b4a300a9c0000", baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindHexID, k)
+	})
+
+	// Pair 35: 16 MiB O(1) zero-copy guard, 292-year int64 overflow refusal, both values in refusal text.
+	t.Run("pair35_16MiB_guard_292yr_overflow_and_refusal_values", func(t *testing.T) {
+		// >292 years apart must NEVER overflow int64 absDuration!
+		require.False(t, MatchTimestamp("0001-01-01T05:30:00Z", "1600-02-03T04:05:06Z", baseOpts))
+		require.True(t, exceedsDuration(time.Duration(math.MinInt64), MaxRelativeTimeOffset))
+
+		// MatchValueWithReason includes field AND both recorded & live values.
+		_, ok, reason := MatchValueWithReason("order-v1", "order-v2", Options{FieldName: "order_code"})
+		require.False(t, ok)
+		require.Contains(t, reason, "order_code")
+		require.Contains(t, reason, "order-v1")
+		require.Contains(t, reason, "order-v2")
+
+		// 16 MiB field pair rejected immediately with < 16 KiB allocated (NOT 930 MiB!).
+		bigA := "A" + strings.Repeat("x", 16<<20)
+		bigB := "B" + strings.Repeat("y", 16<<20)
+		ks := NewKnownSet()
+		ks.AddInbound("something")
+		bigOpts := Options{RecordedAt: recAt, Now: now, FieldName: "payload", IsKnownValue: ks.ContainsSharedOrInbound, IsKnownRecordedValue: ks.ContainsAny}
+		runtime.GC()
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		start := time.Now()
+		_, ok, _ = MatchValueWithReason(bigA, bigB, bigOpts)
+		dur := time.Since(start)
+		runtime.ReadMemStats(&m1)
+		require.False(t, ok)
+		require.Less(t, dur, 20*time.Millisecond)
+		require.Less(t, m1.TotalAlloc-m0.TotalAlloc, uint64(64*1024), "16 MiB refusal must not copy payload")
+	})
+
+	// Concurrent KnownSet Add* + Contains* under -race.
+	t.Run("knownset_concurrent_race_safe", func(t *testing.T) {
+		ks := NewKnownSet()
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 200; i++ {
+					v := fmt.Sprintf("550e8400-e29b-41d4-a716-%06x%06x", id, i)
+					ks.AddInbound(v)
+					ks.AddAnswer(v)
+					ks.AddOutgoingRequest(v)
+					_ = ks.ContainsAny(v)
+					_ = ks.ContainsSharedOrInbound(v)
+					_ = ks.Len()
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+}
+
+// ── models.FlakyHeaders Alignment Test ────────────────────────────────
+
+func TestFlakyHeadersAlignment(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	opts := Options{RecordedAt: recAt, Now: now}
+
+	// Every header in models.FlakyHeaders / ProvenOnlyFlakyHeaders that is
+	// intentionally NOT matched dynamically by MatchHeader is named here with
+	// its reason so nothing can drift silently.
+	intentionallyExcluded := map[string]string{
+		"x-amz-content-sha256":          "payload hash — must be exact or verified against body hash",
+		"x-ms-content-sha256":           "payload hash — must be exact or verified against body hash",
+		"x-goog-request-params":         "routing parameters carrying resource/entity IDs — must be exact",
+		"x-amz-signedheaders":           "signing config header list — exact",
+		"x-amz-expires":                 "presigned expiry duration config — exact",
+		"x-amz-user-agent":              "SDK version metadata — handled by presence-excused noise",
+		"x-goog-api-client":             "SDK version metadata — handled by presence-excused noise",
+		"x-ms-return-client-request-id": "boolean echo control flag — exact",
+		"x-b3-sampled":                  "1-bit sampling flag — not a per-run random ID",
+		"x-b3-flags":                    "1-bit debug flag — not a per-run random ID",
+		"x-datadog-sampling-priority":   "small integer sampling flag — not a per-run random ID",
+		"x-datadog-origin":              "origin service label — not a per-run random ID",
+	}
+
+	allFlaky := append(append([]string(nil), models.FlakyHeaders...), models.ProvenOnlyFlakyHeaders...)
+	for _, h := range allFlaky {
+		low := strings.ToLower(strings.TrimSpace(h))
+		if reason, excluded := intentionallyExcluded[low]; excluded {
+			require.NotEmpty(t, reason)
+			require.False(t, dateHeaders[low] || correlationHeaders[low] || credentialHeaders[low],
+				"excluded header %q should not be in MatchHeader allowlists", low)
+			continue
+		}
+		covered := dateHeaders[low] || correlationHeaders[low] || credentialHeaders[low]
+		require.True(t, covered, "models.FlakyHeaders entry %q must be covered by MatchHeader or listed in intentionallyExcluded", low)
+	}
+
+	// Spot-check newly added FlakyHeaders end-to-end through MatchHeader.
+	flakyCases := []struct{ hdr, rec, live string }{
+		{"amz-sdk-invocation-id", "550e8400-e29b-41d4-a716-446655440000", "661f9511-f3ac-42e5-b827-557766551111"},
+		{"amz-sdk-request", "attempt=1; max=3", "attempt=2; max=3"},
+		{"amz-sdk-retry", "0/0/500", "1/25/495"},
+		{"baggage", "sentry-trace_id=4bf92f3577b34da6a3ce929d0e0e4736,sentry-env=prod", "sentry-trace_id=9a8b7c6d5e4f3021a9b8c7d6e5f40123,sentry-env=prod"},
+		{"x-datadog-tags", "_dd.p.tid=65a1b2c3d4e5f607,_dd.p.dm=-0", "_dd.p.tid=76b2c3d4e5f60718,_dd.p.dm=-0"},
+		{"x-ms-client-request-id", "550e8400-e29b-41d4-a716-446655440000", "661f9511-f3ac-42e5-b827-557766551111"},
+		{"x-ms-date", "Wed, 23 Dec 2026 10:00:00 GMT", "Thu, 24 Dec 2026 02:00:00 GMT"},
+		{"request-id", "a1b2c3d4", "3f3a9f33"},
+		{"stripe-signature", "t=1798020000,v1=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "t=1798077600,v1=2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"},
+		{"x-hub-signature-256", "sha256=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "sha256=2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"},
+		{"x-hub-signature", "sha1=4539a186be225441c7d92501c2216713d1f08225", "sha1=a8ef25c7e31234567890abcdef1234567890abcd"},
+		{"x-slack-request-timestamp", "1798020000", "1798077600"},
+		{"x-slack-signature", "v0=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "v0=2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"},
+		{"x-twilio-signature", "9kP2xR7vN4qT8wB1cF5hJ3zQ2wE=", "8nQ3yS6wM5rU9xC2dG6jK4aR3xF="},
+		{"x-shopify-hmac-sha256", "9kP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6yU8iO0pA1sD0=", "8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7zV9jP1qB2tE0="},
+		{"webhook-timestamp", "1798020000", "1798077600"},
+		{"webhook-signature", "v1,9kP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6yU8iO0pA1sD0=", "v1,8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7zV9jP1qB2tE0="},
+		{"webhook-id", "msg_550e8400-e29b-41d4-a716-446655440000", "msg_661f9511-f3ac-42e5-b827-557766551111"},
+		{"x-amz-credential", "AKIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request", "AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request"},
+		{"x-amz-signature", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"},
+	}
+	for _, tc := range flakyCases {
+		t.Run(tc.hdr, func(t *testing.T) {
+			k, ok := MatchHeader(tc.hdr, tc.rec, tc.live, opts)
+			require.True(t, ok, "header %s (%q vs %q) must pass", tc.hdr, tc.rec, tc.live)
+			require.NotEqual(t, KindNone, k)
+		})
+	}
+}
+
+// ── 1,000,000 Random Pairs Per Type Check ─────
+
+func TestRandomOneMillionPairsPerType(t *testing.T) {
+	const N = 1_000_000
+	if testing.Short() {
+		t.Skip("skipping 1,000,000-pair random check under -short")
+	}
+
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	baseOpts := Options{RecordedAt: recAt, Now: now}
+	tokenOpts := Options{RecordedAt: recAt, Now: now, FieldName: "nonce"}
+	sigOpts := Options{RecordedAt: recAt, Now: now, FieldName: "signature"}
+
+	runType := func(name string, maxRefused int, fn func(rng *rand.Rand) (bool, string)) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var seed int64 = 122401
+			for i := 0; i < len(name); i++ {
+				seed = seed*31 + int64(name[i])
+			}
+			rng := rand.New(rand.NewSource(seed))
+			refused := 0
+			var samples []string
+			for i := 0; i < N; i++ {
+				ok, sample := fn(rng)
+				if !ok {
+					refused++
+					if len(samples) < 3 {
+						samples = append(samples, sample)
+					}
+				}
+			}
+			t.Logf("RANDOM_1M_ROW type=%s pairs=%d refused=%d refused_share=%.6f%% samples=%v", name, N, refused, float64(refused)*100/float64(N), samples)
+			require.LessOrEqual(t, refused, maxRefused, "type %s refused %d / %d pairs (max allowed %d, samples=%v)", name, refused, N, maxRefused, samples)
+		})
+	}
+
+	const hexChars = "0123456789abcdef"
+	const b64URLChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+	genUUIDv4 := func(rng *rand.Rand) string {
+		var b [16]byte
+		binary.LittleEndian.PutUint64(b[0:8], rng.Uint64())
+		binary.LittleEndian.PutUint64(b[8:16], rng.Uint64())
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		var out [36]byte
+		hex.Encode(out[0:8], b[0:4])
+		out[8] = '-'
+		hex.Encode(out[9:13], b[4:6])
+		out[13] = '-'
+		hex.Encode(out[14:18], b[6:8])
+		out[18] = '-'
+		hex.Encode(out[19:23], b[8:10])
+		out[23] = '-'
+		hex.Encode(out[24:36], b[10:16])
+		return string(out[:])
+	}
+
+	genRandomBytesB64URL := func(rng *rand.Rand, nBytes int) string {
+		buf := make([]byte, nBytes)
+		for i := 0; i < nBytes; i += 8 {
+			v := rng.Uint64()
+			for j := 0; j < 8 && i+j < nBytes; j++ {
+				buf[i+j] = byte(v >> (8 * j))
+			}
+		}
+		return base64.RawURLEncoding.EncodeToString(buf)
+	}
+
+	genHex := func(rng *rand.Rand, nChars int) string {
+		buf := make([]byte, nChars)
+		for i := 0; i < nChars; i += 16 {
+			v := rng.Uint64()
+			for j := 0; j < 16 && i+j < nChars; j++ {
+				buf[i+j] = hexChars[(v>>(4*j))&0xf]
+			}
+		}
+		return string(buf)
+	}
+
+	runType("uuid_v4", 10, func(rng *rand.Rand) (bool, string) {
+		a, b := genUUIDv4(rng), genUUIDv4(rng)
+		_, ok := MatchValue(a, b, baseOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("uuid_v7", 10, func(rng *rand.Rand) (bool, string) {
+		a := makeTestUUIDv7(recAt, uint16(rng.Uint32()), rng.Uint64())
+		b := makeTestUUIDv7(now, uint16(rng.Uint32()), rng.Uint64())
+		_, ok := MatchValue(a, b, baseOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("uuid_v6_same_host", 10, func(rng *rand.Rand) (bool, string) {
+		node := [6]byte{0x02, 0x42, 0xac, 0x12, 0x00, 0x02}
+		a := makeTestUUIDv6(recAt.Add(time.Duration(rng.Intn(1000))*time.Millisecond), uint16(rng.Uint32()), node)
+		b := makeTestUUIDv6(now.Add(time.Duration(rng.Intn(1000))*time.Millisecond), uint16(rng.Uint32()), node)
+		_, ok := MatchValue(a, b, baseOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("ulid", 10, func(rng *rand.Rand) (bool, string) {
+		var r1, r2 [16]byte
+		for i := 0; i < 16; i++ {
+			r1[i] = crockford[rng.Intn(32)]
+			r2[i] = crockford[rng.Intn(32)]
+		}
+		a := makeTestULID(recAt, string(r1[:]))
+		b := makeTestULID(now, string(r2[:]))
+		_, ok := MatchValue(a, b, baseOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("objectid", 20, func(rng *rand.Rand) (bool, string) {
+		a := makeTestObjectID(recAt, genHex(rng, 16))
+		b := makeTestObjectID(now, genHex(rng, 16))
+		_, ok := MatchValue(a, b, baseOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	// ~3/1,000,000 random 16-byte draws decode to valid printable UTF-8 text
+	// (including multi-byte Unicode printable runes) and are intentionally
+	// refused by the Base64-of-text guard.
+	runType("base64url_16B", 10, func(rng *rand.Rand) (bool, string) {
+		a, b := genRandomBytesB64URL(rng, 16), genRandomBytesB64URL(rng, 16)
+		_, ok := MatchValue(a, b, tokenOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("base64url_32B", 0, func(rng *rand.Rand) (bool, string) {
+		a, b := genRandomBytesB64URL(rng, 32), genRandomBytesB64URL(rng, 32)
+		_, ok := MatchValue(a, b, tokenOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("base64url_64B", 0, func(rng *rand.Rand) (bool, string) {
+		a, b := genRandomBytesB64URL(rng, 64), genRandomBytesB64URL(rng, 64)
+		_, ok := MatchValue(a, b, tokenOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	// 21-char NanoIDs with 0 digits, 0 '-'/'_', and PascalCase/camelCase word
+	// shape (~0.002% of random draws) are refused by the English-word guard.
+	runType("nanoid_21", 25, func(rng *rand.Rand) (bool, string) {
+		var a, b [21]byte
+		for i := 0; i < 21; i++ {
+			a[i] = b64URLChars[rng.Intn(64)]
+			b[i] = b64URLChars[rng.Intn(64)]
+		}
+		as, bs := string(a[:]), string(b[:])
+		_, ok := MatchValue(as, bs, tokenOpts)
+		if !ok {
+			return false, as + "|" + bs
+		}
+		return true, ""
+	})
+
+	runType("hex_40_token_field", 0, func(rng *rand.Rand) (bool, string) {
+		a, b := genHex(rng, 40), genHex(rng, 40)
+		_, ok := MatchValue(a, b, tokenOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("hex_64_signature_field", 0, func(rng *rand.Rand) (bool, string) {
+		a, b := genHex(rng, 64), genHex(rng, 64)
+		_, ok := MatchValue(a, b, sigOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("hex_8_x_request_id", 10, func(rng *rand.Rand) (bool, string) {
+		a, b := genHex(rng, 8), genHex(rng, 8)
+		if a == b {
+			return true, ""
+		}
+		_, ok := MatchHeader("x-request-id", a, b, baseOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("rounded_epoch_sec_2s_dead_zone", 0, func(rng *rand.Rand) (bool, string) {
+		recFracMs := rng.Intn(1000)
+		liveFracMs := rng.Intn(1000)
+		rAt := time.Unix(1798020005, int64(recFracMs)*int64(time.Millisecond)).UTC()
+		lAt := time.Unix(1798077605, int64(liveFracMs)*int64(time.Millisecond)).UTC()
+		rSec := int64(math.Round(float64(rAt.UnixMilli()) / 1000.0))
+		lSec := int64(math.Round(float64(lAt.UnixMilli()) / 1000.0))
+		rs, ls := fmt.Sprintf("%d", rSec), fmt.Sprintf("%d", lSec)
+		if !MatchTimestamp(rs, ls, Options{RecordedAt: rAt, Now: lAt}) {
+			return false, rs + "|" + ls
+		}
+		return true, ""
+	})
+
+	makeUUIDv1 := func(t time.Time, clockSeq uint16, node [6]byte) string {
+		const gregorianToUnixTicks uint64 = 122192928000000000
+		ticks := gregorianToUnixTicks + uint64(t.Unix())*1e7 + uint64(t.Nanosecond()/100)
+		timeLow := uint32(ticks & 0xffffffff)
+		timeMid := uint16((ticks >> 32) & 0xffff)
+		timeHi := uint16((ticks>>48)&0x0fff) | 0x1000
+		cs := (clockSeq & 0x3fff) | 0x8000
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%02x%02x%02x%02x%02x%02x",
+			timeLow, timeMid, timeHi, cs, node[0], node[1], node[2], node[3], node[4], node[5])
+	}
+	runType("uuid_v1", 10, func(rng *rand.Rand) (bool, string) {
+		var n1, n2 [6]byte
+		v1, v2 := rng.Uint64(), rng.Uint64()
+		for i := 0; i < 6; i++ {
+			n1[i] = byte(v1 >> (8 * i))
+			n2[i] = byte(v2 >> (8 * i))
+		}
+		a := makeUUIDv1(recAt.Add(time.Duration(rng.Intn(1000))*time.Millisecond), uint16(rng.Uint32()), n1)
+		b := makeUUIDv1(now.Add(time.Duration(rng.Intn(1000))*time.Millisecond), uint16(rng.Uint32()), n2)
+		_, ok := MatchValue(a, b, baseOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	runType("ksuid", 10, func(rng *rand.Rand) (bool, string) {
+		a := makeTestKSUID(recAt.Add(time.Duration(rng.Intn(10))*time.Second), rng.Uint64())
+		b := makeTestKSUID(now.Add(time.Duration(rng.Intn(10))*time.Second), rng.Uint64())
+		_, ok := MatchValue(a, b, baseOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	spanOpts := Options{RecordedAt: recAt, Now: now, FieldName: "span_id"}
+	// ~0.108% (2*(10/16)^16 ≈ 1084/1M) of random 16-hex pairs contain an
+	// all-digit 16-char string (indistinguishable from a 16-digit card/account
+	// number) and ~31/1M land on a valid Mod-97 Belgian IBAN ("be" + 2 digits +
+	// 12 hex digits); both are refused intentionally.
+	runType("hex_16_span_id", 1300, func(rng *rand.Rand) (bool, string) {
+		a, b := genHex(rng, 16), genHex(rng, 16)
+		_, ok := MatchValue(a, b, spanOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+
+	traceOpts := Options{RecordedAt: recAt, Now: now, FieldName: "trace_id"}
+	// ~1/1024 of random 32-hex pairs land on BOTH sides having nibble[12] in {3,5}
+	// and nibble[16] in {8,9,a,b} (dashless UUID v3/v5 pair), refused intentionally.
+	runType("hex_32_trace_id", 1200, func(rng *rand.Rand) (bool, string) {
+		a, b := genHex(rng, 32), genHex(rng, 32)
+		_, ok := MatchValue(a, b, traceOpts)
+		if !ok {
+			return false, a + "|" + b
+		}
+		return true, ""
+	})
+}
+
+func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	baseOpts := Options{RecordedAt: recAt, Now: now}
+
+	t.Run("aws_sigv4_exact_key_date_sig_and_no_fallthrough", func(t *testing.T) {
+		sigA := "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+		sigB := "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+		// Static AKIA key change MUST be refused even when not in KnownSet.
+		_, ok := MatchHeader("Authorization",
+			"AWS4-HMAC-SHA256 Credential=AKIAACCOUNT_A0000001/20261223/us-east-1/s3/aws4_request, SignedHeaders=host, Signature="+sigA,
+			"AWS4-HMAC-SHA256 Credential=AKIAACCOUNT_B0000002/20261224/us-east-1/s3/aws4_request, SignedHeaders=host, Signature="+sigB,
+			baseOpts)
+		require.False(t, ok, "different static AKIA access key in SigV4 must be refused")
+
+		// Non-hex signature words MUST be refused.
+		_, ok = MatchHeader("Authorization",
+			"AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=admin",
+			"AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=viewer",
+			baseOpts)
+		require.False(t, ok, "non-hex SigV4 signature must be refused")
+
+		// Unknown comma-separated parameter MUST be refused.
+		_, ok = MatchHeader("Authorization",
+			"AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request, SignedHeaders=host, Extra=foo, Signature="+sigA,
+			"AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request, SignedHeaders=host, Extra=bar, Signature="+sigB,
+			baseOpts)
+		require.False(t, ok, "unknown SigV4 parameter must be refused")
+
+		// Valid same AKIA + advancing signing date + fresh 64-hex sig PASSES.
+		k, ok := MatchHeader("Authorization",
+			"AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request, SignedHeaders=host, Signature="+sigA,
+			"AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request, SignedHeaders=host, Signature="+sigB,
+			baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+
+		// Standalone X-Amz-Credential MUST NOT fall through to wrapped opaque token on swapped AKIA or region!
+		_, ok = MatchHeader("X-Amz-Credential",
+			"AKIA1F9K2M7P4Q8R3T6W/20261223/us-east-1/s3/aws4_request",
+			"AKIA9X4C7V2B5N8M1L3J/20261223/us-east-1/s3/aws4_request",
+			baseOpts)
+		require.False(t, ok, "standalone X-Amz-Credential header must refuse swapped AKIA")
+		_, ok = MatchFieldValue("X-Amz-Credential",
+			"AKIA1F9K2M7P4Q8R3T6W/20261223/us-east-1/s3/aws4_request",
+			"AKIA9X4C7V2B5N8M1L3J/20261223/us-east-1/s3/aws4_request",
+			baseOpts)
+		require.False(t, ok, "standalone X-Amz-Credential field must refuse swapped AKIA")
+
+		// Zero RecordedAt refuses date-advancing X-Amz-Credential consistently with MatchTimestamp.
+		_, ok = MatchFieldValue("X-Amz-Credential",
+			"AKIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request",
+			"AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request",
+			Options{})
+		require.False(t, ok, "zero RecordedAt must refuse date-advancing X-Amz-Credential")
+	})
+
+	t.Run("signed_dot_b64_and_short_b64_refused", func(t *testing.T) {
+		// 2-part signed <base64url_json>.<sig> with differing user/role MUST be refused in BOTH token fields and cookies!
+		recSigned := "eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoidmlld2VyIiwidGVuYW50IjoiYWNtZSJ9.kX9fQ2LmB7tRw3Zp"
+		liveSigned := "eyJ1c2VyIjoiYm9iIiwicm9sZSI6ImFkbWluIiwidGVuYW50IjoiZ2xvYmV4In0.dBjftJeZ4CVPmB92"
+		_, ok := MatchFieldValue("token", recSigned, liveSigned, baseOpts)
+		require.False(t, ok, "2-part signed base64url JSON with differing user/role must be refused in token field")
+		_, ok = MatchHeader("Cookie", "session="+recSigned, "session="+liveSigned, baseOpts)
+		require.False(t, ok, "2-part signed base64url JSON with differing user/role must be refused in Cookie")
+
+		// Short Base64 (len 8..15) of plain words or JSON MUST be refused in credential headers & cookies!
+		_, ok = MatchHeader("X-Auth-Token", "YWRtaW4=", "dmlld2Vy", baseOpts)
+		require.False(t, ok, "short base64 words admin vs viewer must be refused")
+		_, ok = MatchHeader("Cookie", "state=eyJ1IjoiYSJ9", "state=eyJ1IjoiYiJ9", baseOpts)
+		require.False(t, ok, "short base64 JSON {u:a} vs {u:b} must be refused")
+	})
+
+	t.Run("colon_auth_schemes_and_digest_qop_and_basic_empty_pass", func(t *testing.T) {
+		// AWS S3 v2 & custom HMAC <account>:<sig> schemes MUST keep account exact!
+		_, ok := MatchHeader("Authorization", "AWS AKIA_TENANT_A:9kP2xR7vN4qT8wB1cF5hJQ==", "AWS AKIA_TENANT_B:8nQ3yS6wM5rU9xC2dG6jKA==", baseOpts)
+		require.False(t, ok)
+		_, ok = MatchHeader("Authorization", "HMAC acctA:9kP2xR7vN4qT8wB1cF5hJQ==", "HMAC acctB:8nQ3yS6wM5rU9xC2dG6jKA==", baseOpts)
+		require.False(t, ok)
+		k, ok := MatchHeader("Authorization", "AWS AKIA_TENANT_A:9kP2xR7vN4qT8wB1cF5hJQ==", "AWS AKIA_TENANT_A:8nQ3yS6wM5rU9xC2dG6jKA==", baseOpts)
+		require.True(t, ok)
+		require.Equal(t, KindCredentialHeader, k)
+
+		// Digest qop downgrade (auth-int -> auth) MUST be refused.
+		_, ok = MatchHeader("Authorization",
+			`Digest username="alice", realm="api", nonce="a1b2c3d4e5f6", uri="/v1", qop=auth-int, nc=00000001, cnonce="11111111", response="9f86d081884c7d659a2feaa0c55ad015"`,
+			`Digest username="alice", realm="api", nonce="9z8y7x6w5v4u", uri="/v1", qop=auth, nc=00000001, cnonce="22222222", response="2c26b46b68ffc68ff99b453c1d304134"`,
+			baseOpts)
+		require.False(t, ok, "Digest qop downgrade must be refused")
+
+		// Basic auth with empty password on one side MUST be refused.
+		emptyPass := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"))
+		nonEmptyPass := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:secret2"))
+		_, ok = MatchHeader("Authorization", emptyPass, nonEmptyPass, baseOpts)
+		require.False(t, ok, "Basic auth empty password must be refused")
+	})
+
+	t.Run("uppercase_words_camel_words_payment_token_cookie_and_iban_v3v5", func(t *testing.T) {
+		_, ok := MatchFieldValue("state", "AWAITING_PAYMENT_STEP2", "REFUND_BLOCKED_BY_RISK1", baseOpts)
+		require.False(t, ok, "uppercase snake_case state words must be refused")
+		_, ok = MatchHeader("Cookie", "state=AWAITING_PAYMENT_STEP2", "state=REFUND_BLOCKED_BY_RISK1", baseOpts)
+		require.False(t, ok)
+		_, ok = MatchHeader("X-Auth-Token", "AdminUser1", "GuestView2", baseOpts)
+		require.False(t, ok, "CamelCase+digit words must be refused in X-Auth-Token")
+		_, ok = MatchHeader("X-Auth-Token", "role_admin_v1", "user_guest_v2", baseOpts)
+		require.False(t, ok, "word_word_v1 must be refused in X-Auth-Token")
+		_, ok = MatchHeader("Cookie", "payment_token=tok_1N3T00LkdIwHu7ixt44h1F8k", "payment_token=tok_1PqR8xLkdIwHu7ixZ9aB2cD4", baseOpts)
+		require.False(t, ok, "stored payment_token cookie must be refused")
+		_, ok = MatchHeader("Cookie", "state=DE89370400440532013000", "state=DE75512108001245126199", baseOpts)
+		require.False(t, ok, "IBAN in Cookie must be refused")
+		_, ok = MatchValue("De89370400440532013000", "De75512108001245126199", Options{RecordedAt: recAt, Now: now, FieldName: "token"})
+		require.False(t, ok, "title-case country IBAN must be refused")
+		// Dashless v5 vs dashless v3 MUST be refused even in trace_id.
+		v5NoDash := "886313e13b8a53729b900c9aee199e5d"
+		v3NoDash := "a3bb189e8bf938889912ace4e6543002"
+		_, ok = MatchFieldValue("trace_id", v5NoDash, v3NoDash, baseOpts)
+		require.False(t, ok, "dashless UUID v5 vs v3 must be refused")
+		_, ok = MatchHeader("Cookie", "token="+v5NoDash, "token="+v3NoDash, baseOpts)
+		require.False(t, ok, "dashless UUID v5 vs v3 in Cookie must be refused")
+	})
+
+	t.Run("credential_rotation_in_body_and_auth_header", func(t *testing.T) {
+		ks := NewKnownSet()
+		ks.AddAnswer("tok_rot_9f2K7pQxV3nB6mL1")
+		ks.AddAnswer("tok_rot_4tR8mWzL0cY5hJ2d")
+		ks.AddAnswer("Bearer tok_rot_9f2K7pQxV3nB6mL1")
+		rotOpts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.ContainsSharedOrInbound,
+			IsKnownRecordedValue: ks.ContainsAny,
+			IsCredentialRotation: func(a, b string) bool {
+				return (a == "tok_rot_9f2K7pQxV3nB6mL1" && b == "tok_rot_4tR8mWzL0cY5hJ2d")
+			},
+		}
+		k, ok := MatchFieldValue("access_token", "tok_rot_9f2K7pQxV3nB6mL1", "tok_rot_4tR8mWzL0cY5hJ2d", rotOpts)
+		require.True(t, ok, "credential rotation must work in JSON body/query access_token field")
+		require.NotEqual(t, KindNone, k)
+		k, ok = MatchHeader("Authorization", "Bearer tok_rot_9f2K7pQxV3nB6mL1", "Bearer tok_rot_4tR8mWzL0cY5hJ2d", rotOpts)
+		require.True(t, ok, "credential rotation must work when full Bearer header is in KnownSet and callback checks bare token")
+		require.Equal(t, KindCredentialHeader, k)
+	})
+
+	t.Run("pre1970_uuid_v1_java_nosec_iso_and_baggage_amz_sdk_request", func(t *testing.T) {
+		// Pre-1970 UUID v1 (gregorian ticks < 1970) MUST be refused.
+		pre1970A := "12345678-1234-1100-8a1b-2c3d4e5f6a7b"
+		pre1970B := "87654321-4321-1100-9b2c-3d4e5f6a7b8c"
+		_, ok := MatchValue(pre1970A, pre1970B, baseOpts)
+		require.False(t, ok, "pre-1970 UUID v1 must be refused")
+
+		// Java OffsetDateTime/LocalDateTime :00 omitted vs non-zero seconds MUST pass!
+		require.True(t, MatchTimestamp("2026-12-23T10:00Z", "2026-12-24T02:00:05Z", baseOpts))
+		require.True(t, MatchTimestamp("2026-12-23T10:00", "2026-12-24T02:00:05", baseOpts))
+
+		// baggage business diff MUST be refused; tracing baggage diff PASSES.
+		_, ok = MatchHeader("baggage", "tenant=acme,sentry-trace_id=4bf92f3577b34da6a3ce929d0e0e4736", "tenant=globex,sentry-trace_id=9a8b7c6d5e4f3021a9b8c7d6e5f40123", baseOpts)
+		require.False(t, ok, "business baggage diff must be refused")
+		_, ok = MatchHeader("amz-sdk-request", "attempt=1; tenant=acme", "attempt=2; tenant=globex", baseOpts)
+		require.False(t, ok, "unknown amz-sdk-request key must be refused")
+
+		// Exact MaxJWTLen (16 KiB) boundary give-up stays fast and bounded.
+		atCapA := strings.Repeat("a", MaxJWTLen)
+		atCapB := strings.Repeat("b", MaxJWTLen)
+		overCapA := strings.Repeat("a", MaxJWTLen+1)
+		overCapB := strings.Repeat("b", MaxJWTLen+1)
+		start := time.Now()
+		_, ok = MatchValue(atCapA, atCapB, Options{RecordedAt: recAt, Now: now, FieldName: "token"})
+		require.False(t, ok)
+		_, ok = MatchValue(overCapA, overCapB, Options{RecordedAt: recAt, Now: now, FieldName: "token"})
+		require.False(t, ok)
+		require.Less(t, time.Since(start), 25*time.Millisecond, "MaxJWTLen boundary check must stay fast")
+	})
+
+	t.Run("listmonk_two_inserts_client_uuids_no_learned_noise", func(t *testing.T) {
+		// Two recorded INSERT INTO subscribers(uuid,name,email) rows with
+		// app-minted client UUIDs (present in outgoing requests only, never
+		// in inbound requests or answers, and with zero learned noise).
+		// At replay, a fresh client UUID v4 MUST be accepted while swapping
+		// the other recorded subscriber's UUID MUST be refused.
+		ks := NewKnownSet()
+		recUUID1 := "550e8400-e29b-41d4-a716-446655440001"
+		recUUID2 := "661f9511-f3ac-42e5-b827-557766550002"
+		liveFresh := "772a0622-04bd-43f6-a938-668877660003"
+		ks.AddOutgoingRequest(recUUID1)
+		ks.AddOutgoingRequest(recUUID2)
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			FieldName:            "uuid",
+			IsKnownValue:         ks.ContainsSharedOrInbound,
+			IsKnownRecordedValue: ks.ContainsAny,
+		}
+		k, ok := MatchValue(recUUID1, liveFresh, opts)
+		require.True(t, ok, "fresh app-minted client UUID in INSERT with no learned noise must pass")
+		require.Equal(t, KindUUID, k)
+		_, ok = MatchValue(recUUID1, recUUID2, opts)
+		require.False(t, ok, "swapping another recorded subscriber's UUID must be refused")
+	})
+
+	t.Run("r2_adversarial_bypasses_and_rotation_propagation", func(t *testing.T) {
+		// 1. Plain PascalCase >=20 chars, TitleCase phrases, 3+-digit phrases,
+		// and word+digit entity IDs MUST be refused across fields and headers.
+		wordPairs := [][2]string{
+			{"CustomerOrderPending", "ShipmentInvoiceReady"},
+			{"CustomerAccountSubscription", "MerchantBillingCancellation"},
+			{"Order_Payment_Pending", "Refund_Blocked_Review"},
+			{"Order-Payment-Pending", "Refund-Blocked-Review"},
+			{"AWAITING_PAYMENT_2026", "REFUND_BLOCKED_2027"},
+			{"AWAITING_PAYMENT_STEP_1", "REFUND_BLOCKED_BY_RISK_2"},
+			{"ORDER_1001_CONFIRMED", "INVOICE_2002_SHIPPED"},
+			{"Order_Pending_V1", "Refund_Failed_V2"},
+			{"AwaitingPaymentStep1", "RefundBlockedByRisk2"},
+			{"AwaitingPaymentStep01", "RefundBlockedByRisk02"},
+			{"Admin123", "Guest456"},
+			{"OrderV20", "GuestV30"},
+			{"OrderItemV12", "GuestRoleV34"},
+			{"AdminUser101", "GuestUser202"},
+			{"Customer1001", "Merchant2002"},
+			{"order-v12", "guest-v34"},
+			{"user_1001", "user_1002"},
+			{"ORD-100042", "ORD-100043"},
+			{"role_admin_100", "role_guest_200"},
+		}
+		for _, p := range wordPairs {
+			_, ok := MatchValue(p[0], p[1], Options{RecordedAt: recAt, Now: now, FieldName: "token"})
+			require.False(t, ok, "token field must refuse business word pair %q vs %q", p[0], p[1])
+			_, ok = MatchValue(p[0], p[1], Options{RecordedAt: recAt, Now: now, FieldName: "state"})
+			require.False(t, ok, "state field must refuse business word pair %q vs %q", p[0], p[1])
+			_, ok = MatchHeader("X-Auth-Token", p[0], p[1], baseOpts)
+			require.False(t, ok, "X-Auth-Token must refuse business word pair %q vs %q", p[0], p[1])
+			_, ok = MatchHeader("Authorization", "Bearer "+p[0], "Bearer "+p[1], baseOpts)
+			require.False(t, ok, "Bearer must refuse business word pair %q vs %q", p[0], p[1])
+			_, ok = MatchHeader("Cookie", "state="+p[0], "state="+p[1], baseOpts)
+			require.False(t, ok, "Cookie state must refuse business word pair %q vs %q", p[0], p[1])
+		}
+
+		// 2. Rails '--', Express 's%3A', URL-encoded '%3D', prefixed tok_eyJ...,
+		// and short ASCII KV Base64 payloads MUST be refused.
+		_, ok := MatchHeader("Cookie",
+			"session=eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoidmlld2VyIn0=--9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+			"session=eyJ1c2VyIjoiYm9iIiwicm9sZSI6ImFkbWluIn0=--2c26b46b68ffc68ff99b453c1d30413413422d70",
+			baseOpts)
+		require.False(t, ok, "Rails '--' signed cookie with changed JSON claims must be refused")
+		_, ok = MatchHeader("Cookie",
+			"session=s%3AeyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoidmlld2VyIn0.kX9fQ2LmB7tRw3Zp",
+			"session=s%3AeyJ1c2VyIjoiYm9iIiwicm9sZSI6ImFkbWluIn0.dBjftJeZ4CVPmB92",
+			baseOpts)
+		require.False(t, ok, "Express s%3A signed cookie with changed JSON claims must be refused")
+		_, ok = MatchHeader("Cookie",
+			"session=eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoidmlld2VyIn0%3D.kX9fQ2LmB7tRw3Zp",
+			"session=eyJ1c2VyIjoiYm9iIiwicm9sZSI6ImFkbWluIn0%3D.dBjftJeZ4CVPmB92",
+			baseOpts)
+		require.False(t, ok, "percent-encoded %3D Base64-JSON cookie must be refused")
+		_, ok = MatchValue(
+			"tok_eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoidmlld2VyIiwidGVuYW50IjoiYWNtZS1jb3JwIn0",
+			"tok_eyJ1c2VyIjoiYm9iIiwicm9sZSI6ImFkbWluIiwidGVuYW50IjoiZ2xvYmV4LWluYyJ9",
+			Options{RecordedAt: recAt, Now: now, FieldName: "token"})
+		require.False(t, ok, "prefixed tok_<base64url_json> with changed claims must be refused")
+		_, ok = MatchHeader("X-Auth-Token", "aWQ9MTAwNDI=", "aWQ9MjAwOTk=", baseOpts)
+		require.False(t, ok, "short Base64 ASCII KV (id=10042 vs id=20099) must be refused")
+
+		// 3. Short correlation headers must not fall through for Base64 words or CamelCase+digits.
+		_, ok = MatchHeader("X-CSRF-Token", "YWRtaW4=", "dmlld2Vy", baseOpts)
+		require.False(t, ok, "X-CSRF-Token must refuse short Base64 words")
+		_, ok = MatchHeader("Idempotency-Key", "AdminUser1", "GuestView2", baseOpts)
+		require.False(t, ok, "Idempotency-Key must refuse CamelCase+digit words")
+
+		// 4. Stored entity *_token cookies & fields refused; credit cards & dashed UUID v3/v5 refused in credentials.
+		for _, ck := range []string{"order_token", "cart_token", "booking_token", "invoice_token", "coupon_token"} {
+			_, ok = MatchHeader("Cookie", ck+"=kX9fQ2LmB7tRw3Zp8aBcDeFg", ck+"=dBjftJeZ4CVPmB92mNpQrStU", baseOpts)
+			require.False(t, ok, "stored entity cookie %s must be refused", ck)
+		}
+		_, ok = MatchHeader("X-Auth-Token", "4532015112830366", "5425233430109903", baseOpts)
+		require.False(t, ok, "16-digit credit card PAN must be refused in X-Auth-Token")
+		_, ok = MatchHeader("X-Auth-Token", "4532-0151-1283-0366", "5425-2334-3010-9903", baseOpts)
+		require.False(t, ok, "dashed credit card PAN must be refused in X-Auth-Token")
+		_, ok = MatchHeader("X-Auth-Token", "a6edc906-2f9f-5fb2-a373-efac406f0ef2", "b7f2d118-3a0e-5cd1-9482-fabc517e1fa3", baseOpts)
+		require.False(t, ok, "dashed UUID v5 must be refused in X-Auth-Token")
+		_, ok = MatchHeader("Authorization", "Bearer 550e8400-e29b-41d4-a716-446655440001", "Bearer 550e8400-e29b-41d4-a716-446655440002", baseOpts)
+		require.False(t, ok, "counting dashed UUID v4 must be refused in Bearer")
+
+		// 5. IsCredentialRotation propagation across MatchIDOrToken step 2, matchAuthorizationHeader, and X-Amz-Credential.
+		ks := NewKnownSet()
+		ks.AddAnswer("550e8400-e29b-41d4-a716-446655440001")
+		ks.AddAnswer("tok_rot_9a8b7c6d5e4f3a2b1c0d")
+		ks.AddAnswer("ASIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request")
+		rotOpts := Options{
+			RecordedAt:   recAt,
+			Now:          now,
+			FieldName:    "access_token",
+			IsKnownValue: ks.Contains,
+			IsCredentialRotation: func(r, l string) bool {
+				return (r == "tok_550e8400-e29b-41d4-a716-446655440001" && l == "tok_772a0622-04bd-43f6-a938-668877660003") ||
+					(r == "Bearer tok_rot_9a8b7c6d5e4f3a2b1c0d" && l == "Bearer tok_rot_1f2e3d4c5b6a79808182") ||
+					(r == "ASIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request" && l == "ASIAJ23456789EXAMPLE/20261224/us-east-1/s3/aws4_request")
+			},
+		}
+		_, ok = MatchValue("tok_550e8400-e29b-41d4-a716-446655440001", "tok_772a0622-04bd-43f6-a938-668877660003", rotOpts)
+		require.True(t, ok, "rotated prefixed structured ID in access_token must pass")
+		_, ok = MatchHeader("Authorization", "Bearer tok_rot_9a8b7c6d5e4f3a2b1c0d", "Bearer tok_rot_1f2e3d4c5b6a79808182", rotOpts)
+		require.True(t, ok, "full-header IsCredentialRotation must propagate into matchCredentialTokenPair")
+		_, ok = MatchHeader("X-Amz-Credential", "ASIAIOSFODNN7EXAMPLE/20261223/us-east-1/s3/aws4_request", "ASIAJ23456789EXAMPLE/20261224/us-east-1/s3/aws4_request", rotOpts)
+		require.True(t, ok, "rotated X-Amz-Credential header must pass")
+
+		// 6. Stripe unknown params, Datadog non-_dd tags, Base64 HMAC text, ASIA shape, non-UTC midnight, colon DoS bound.
+		sig64 := strings.Repeat("a", 64)
+		_, ok = MatchHeader("Stripe-Signature", "t=1798020000,v1="+sig64+",tenant=acme", "t=1798020000,v1="+sig64+",tenant=globex", baseOpts)
+		require.False(t, ok, "Stripe-Signature unknown param must be refused")
+		_, ok = MatchHeader("X-Datadog-Tags", "_dd.p.tid=65a1b2c3d4e5f601,tenant=acme", "_dd.p.tid=76b2c3d4e5f60102,tenant=globex", baseOpts)
+		require.False(t, ok, "X-Datadog-Tags business tag diff must be refused")
+		_, ok = MatchHeader("X-Twilio-Signature", "eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoidmlld2VyIn0=", "eyJ1c2VyIjoiYm9iIiwicm9sZSI6ImFkbWluIn0=", baseOpts)
+		require.False(t, ok, "X-Twilio-Signature Base64-JSON must be refused")
+		_, ok = MatchHeader("X-Amz-Credential", "ASIA_TENANT_A/20261223/us-east-1/s3/aws4_request", "ASIA_TENANT_B/20261224/us-east-1/s3/aws4_request", baseOpts)
+		require.False(t, ok, "malformed ASIA key must be refused without IsCredentialRotation")
+		istRecAt := time.Date(2026, 12, 23, 11, 0, 0, 0, time.UTC) // 16:30+05:30 Dec 23 (NOT Dec 24)
+		istNow := time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
+		require.False(t, MatchTimestamp("2026-12-24T00:00:00+05:30", "2026-12-25T00:00:00+05:30", Options{RecordedAt: istRecAt, Now: istNow}), "explicit non-UTC midnight must not fall back to unrelated UTC offsets")
+		colonBombA := strings.Repeat("a:", 4000) + "x"
+		colonBombB := strings.Repeat("a:", 4000) + "y"
+		start := time.Now()
+		_, ok = MatchHeader("X-Api-Key", colonBombA, colonBombB, baseOpts)
+		require.False(t, ok)
+		require.Less(t, time.Since(start), 25*time.Millisecond, "colon-heavy input must stay O(N)")
+
+		// 7. R2-C-B1: CamelCase business identifiers with 2-letter connectors,
+		// tech acronyms, 5-consonant clusters, or mid-word digits MUST be refused.
+		camelBusinessPairs := [][2]string{
+			{"StrengthsCheckPending", "LengthsCheckCompleted"},
+			{"JwtTokenAdministrator", "SqlQueryUnprivileged"},
+			{"HttpStatusUnauthorized", "RpcMethodForbiddenErr"},
+			{"OrderIdPendingCheck1", "InvoiceNoApprovedOk2"},
+			{"UserIsAdminAccount01", "ItemByGuestProfile02"},
+			{"PayToMerchantAccount", "SendByCustomerWallet"},
+			{"OrderV2PaymentPending", "CartV3RefundCompleted"},
+			{"OAuth2AccessGranted1", "ApiKey2AccessDenied9"},
+			{"JwtAdmin1", "SqlGuest2"},
+			{"OrderId1", "InvoiceNo2"},
+		}
+		for _, p := range camelBusinessPairs {
+			_, ok = MatchValue(p[0], p[1], Options{RecordedAt: recAt, Now: now, FieldName: "token"})
+			require.False(t, ok, "token field must refuse CamelCase business pair %q vs %q", p[0], p[1])
+			_, ok = MatchHeader("X-Auth-Token", p[0], p[1], baseOpts)
+			require.False(t, ok, "X-Auth-Token must refuse CamelCase business pair %q vs %q", p[0], p[1])
+			_, ok = MatchHeader("Authorization", "Bearer "+p[0], "Bearer "+p[1], baseOpts)
+			require.False(t, ok, "Bearer must refuse CamelCase business pair %q vs %q", p[0], p[1])
+			_, ok = MatchHeader("Cookie", "session="+p[0], "session="+p[1], baseOpts)
+			require.False(t, ok, "Cookie session must refuse CamelCase business pair %q vs %q", p[0], p[1])
+			_, ok = MatchHeader("Idempotency-Key", p[0], p[1], baseOpts)
+			require.False(t, ok, "Idempotency-Key must refuse CamelCase business pair %q vs %q", p[0], p[1])
+		}
+
+		// 8. R2-C-B2 + R1-N1: Rails 2-part plain-text cookie with Base64 signature,
+		// 3-part '--' encrypted/signed Base64-JSON cookie, and 4-5 byte prefixed Base64 text.
+		_, ok = MatchHeader("Cookie",
+			"session=dXNlcl9pZD0x--a2V5MTIzNDU2Nzg5MA==",
+			"session=dXNlcl9pZD0y--b3RoZXI5ODc2NTQzMjE=",
+			baseOpts)
+		require.False(t, ok, "Rails 2-part Base64 text cookie with Base64 sig must be refused")
+		_, ok = MatchHeader("Cookie",
+			"session=eyJ1c2VyIjoiYWxpY2UifQ==--MTIzNDU2Nzg5MDEy--YWJjZGVmZ2hpamts",
+			"session=eyJ1c2VyIjoiYm9iIn0=--OTg3NjU0MzIxMDk4--enp6enp6enp6enp6",
+			baseOpts)
+		require.False(t, ok, "Rails 3-part '--' Base64-JSON cookie must be refused")
+		_, ok = MatchValue("tok_YWRtaW4=", "tok_Z3Vlc3Q=", Options{RecordedAt: recAt, Now: now, FieldName: "token"})
+		require.False(t, ok, "5-byte prefixed Base64 text (tok_admin vs tok_guest) must be refused")
+		_, ok = MatchHeader("X-Auth-Token", "tok_dXNlcg==", "tok_cm9vdA==", baseOpts)
+		require.False(t, ok, "4-byte prefixed Base64 text (tok_user vs tok_root) must be refused")
+
+		// 9. R2-C-B4: Short 4-5 char known delimited prefix (acct1 vs acct2) and
+		// PAN / low-entropy numeric IDs on X-Request-Id MUST be refused.
+		ksAcct := NewKnownSet()
+		ksAcct.AddAnswer("acct1")
+		_, ok = MatchValue("acct1_9f2K7pQxV3", "acct2_4tR8mWzL0c", Options{
+			RecordedAt:   recAt,
+			Now:          now,
+			FieldName:    "token",
+			IsKnownValue: ksAcct.Contains,
+		})
+		require.False(t, ok, "short known tenant prefix (acct1_) must block opaque token match")
+		_, ok = MatchHeader("X-Request-Id", "4111111111111111", "5500000000000004", baseOpts)
+		require.False(t, ok, "16-digit credit card PAN must be refused on X-Request-Id")
+		_, ok = MatchHeader("X-Request-Id", "0000000000000100", "0000000000000200", baseOpts)
+		require.False(t, ok, "low-entropy 16-hex counter must be refused on X-Request-Id")
+	})
+}

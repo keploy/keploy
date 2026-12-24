@@ -1,0 +1,451 @@
+package dynamicval
+
+import (
+	"net/url"
+	"strings"
+)
+
+// MatchURL reports whether two distinct URLs (e.g. AWS SigV4, GCS V4, or Azure
+// SAS presigned URLs) point to the exact same scheme, user, host, path, and
+// fragment and differ only in safe per-run dynamic or presigned query
+// parameters.
+func MatchURL(recURL, liveURL string, opts Options) (Kind, bool) {
+	if recURL == "" || liveURL == "" || recURL == liveURL {
+		return KindNone, false
+	}
+	if len(recURL) > MaxJWTLen || len(liveURL) > MaxJWTLen {
+		return KindNone, false
+	}
+	if !hasHTTPURLScheme(recURL) || !hasHTTPURLScheme(liveURL) {
+		return KindNone, false
+	}
+	if isKnownPair(opts, recURL, liveURL) {
+		return KindNone, false
+	}
+	u1, err1 := url.Parse(recURL)
+	u2, err2 := url.Parse(liveURL)
+	if err1 != nil || err2 != nil {
+		return KindNone, false
+	}
+	if !strings.EqualFold(u1.Scheme, u2.Scheme) ||
+		u1.Opaque != u2.Opaque ||
+		u1.Host != u2.Host ||
+		u1.Path != u2.Path ||
+		u1.RawPath != u2.RawPath ||
+		u1.Fragment != u2.Fragment {
+		return KindNone, false
+	}
+	if (u1.User == nil) != (u2.User == nil) {
+		return KindNone, false
+	}
+	if u1.User != nil && u1.User.String() != u2.User.String() {
+		return KindNone, false
+	}
+	if u1.RawQuery == u2.RawQuery {
+		return KindNone, false
+	}
+	return MatchQuery(u1.RawQuery, u2.RawQuery, opts)
+}
+
+func hasHTTPURLScheme(s string) bool {
+	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")
+}
+
+// MatchQuery reports whether two distinct URL query strings have the exact same
+// parameter keys and differ only in recognized presigned URL parameters (AWS
+// SigV4, GCS V4, Azure SAS) or per-parameter dynamic values matching
+// MatchFieldValue.
+func MatchQuery(recQuery, liveQuery string, opts Options) (Kind, bool) {
+	if recQuery == "" || liveQuery == "" || recQuery == liveQuery {
+		return KindNone, false
+	}
+	if len(recQuery) > MaxJWTLen || len(liveQuery) > MaxJWTLen {
+		return KindNone, false
+	}
+	q1, err1 := url.ParseQuery(recQuery)
+	q2, err2 := url.ParseQuery(liveQuery)
+	if err1 != nil || err2 != nil || len(q1) == 0 || len(q1) != len(q2) {
+		return KindNone, false
+	}
+	isAWS := hasQueryKeyFold(q1, "x-amz-signature") && (hasQueryKeyFold(q1, "x-amz-credential") || hasQueryKeyFold(q1, "x-amz-date"))
+	isGCS := hasQueryKeyFold(q1, "x-goog-signature") && (hasQueryKeyFold(q1, "x-goog-credential") || hasQueryKeyFold(q1, "x-goog-date"))
+	isAzureSAS := hasQueryKeyFold(q1, "sig") && (hasQueryKeyFold(q1, "se") || hasQueryKeyFold(q1, "st") || hasQueryKeyFold(q1, "sv") || hasQueryKeyFold(q1, "sp"))
+
+	changed := false
+	for k, rvList := range q1 {
+		lvList, exists := q2[k]
+		if !exists || len(rvList) != len(lvList) {
+			return KindNone, false
+		}
+		for i := range rvList {
+			rv, lv := rvList[i], lvList[i]
+			if rv == lv {
+				continue
+			}
+			if !matchQueryParam(k, rv, lv, isAWS, isGCS, isAzureSAS, opts) {
+				return KindNone, false
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return KindNone, false
+	}
+	if isAWS || isGCS || isAzureSAS {
+		return KindCredentialHeader, true
+	}
+	return KindOpaqueToken, true
+}
+
+func hasQueryKeyFold(q url.Values, lowerKey string) bool {
+	for k := range q {
+		if strings.ToLower(k) == lowerKey {
+			return true
+		}
+	}
+	return false
+}
+
+func matchQueryParam(key, rv, lv string, isAWS, isGCS, isAzureSAS bool, opts Options) bool {
+	if rv == "" || lv == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(key))
+	if isAWS {
+		switch low {
+		case "x-amz-signature":
+			return !isKnownPair(opts, rv, lv) && len(rv) == len(lv) && isHexToken(rv, 64, 128) && isHexToken(lv, 64, 128) && diffHexPositions(rv, lv) >= 6
+		case "x-amz-credential":
+			return matchSigV4CredentialParam(rv, lv, opts)
+		case "x-amz-date":
+			return MatchTimestamp(rv, lv, opts)
+		case "x-amz-security-token":
+			return matchCredentialTokenPair(rv, lv, opts)
+		case "x-amz-signedheaders", "x-amz-algorithm", "x-amz-expires":
+			return false
+		}
+	}
+	if isGCS {
+		switch low {
+		case "x-goog-signature":
+			return !isKnownPair(opts, rv, lv) && len(rv) == len(lv) && isHexToken(rv, 64, 1024) && isHexToken(lv, 64, 1024) && diffHexPositions(rv, lv) >= 6
+		case "x-goog-credential":
+			return matchGCSCredentialParam(rv, lv, opts)
+		case "x-goog-date":
+			return MatchTimestamp(rv, lv, opts)
+		case "x-goog-signedheaders", "x-goog-algorithm", "x-goog-expires":
+			return false
+		}
+	}
+	if isAzureSAS {
+		switch low {
+		case "sig":
+			return matchCredentialTokenPair(rv, lv, opts)
+		case "st", "se":
+			return MatchTimestamp(rv, lv, opts)
+		case "sv", "ss", "srt", "sp", "sr", "spr", "sip", "si", "ske", "sks", "skt", "skv", "skoid", "sktid",
+			"rscc", "rscd", "rsce", "rscl", "rsct":
+			return false
+		}
+	}
+	pOpts := opts
+	pOpts.FieldName = key
+	_, ok := MatchValue(rv, lv, pOpts)
+	return ok
+}
+
+// matchSigV4CredentialParam validates AWS SigV4 credential scopes of the form
+// "<accessKey>/<YYYYMMDD>/<region>/<service>/aws4_request": region, service,
+// and access key stay exact (access key may rotate only via credential
+// rotation), while the YYYYMMDD signing date may advance with the clock.
+func matchSigV4CredentialParam(recVal, liveVal string, opts Options) bool {
+	return matchScopedCredentialParam(recVal, liveVal, "aws4_request", opts)
+}
+
+// matchGCSCredentialParam validates GCS V4 credential scopes of the form
+// "<serviceAccountEmail>/<YYYYMMDD>/<region>/<service>/goog4_request".
+func matchGCSCredentialParam(recVal, liveVal string, opts Options) bool {
+	return matchScopedCredentialParam(recVal, liveVal, "goog4_request", opts)
+}
+
+func matchScopedCredentialParam(recVal, liveVal, terminator string, opts Options) bool {
+	if !isCredentialRotationAllowed(opts, recVal, liveVal) && isKnownPair(opts, recVal, liveVal) {
+		return false
+	}
+	rSegs := strings.Split(strings.TrimSpace(recVal), "/")
+	lSegs := strings.Split(strings.TrimSpace(liveVal), "/")
+	if len(rSegs) != 5 || len(lSegs) != 5 {
+		return false
+	}
+	if rSegs[4] != terminator || lSegs[4] != terminator {
+		return false
+	}
+	// Region and service MUST match identically.
+	if rSegs[2] != lSegs[2] || rSegs[3] != lSegs[3] {
+		return false
+	}
+	// Access key / service account MUST match unless explicitly rotated from
+	// the same token call (or non-known STS temporary key ASIA...).
+	if rSegs[0] != lSegs[0] {
+		if terminator != "aws4_request" {
+			return false
+		}
+		if !isCredentialRotationAllowed(opts, rSegs[0], lSegs[0]) {
+			if !isAWSTempSTSKey(rSegs[0]) || !isAWSTempSTSKey(lSegs[0]) {
+				return false
+			}
+			if isKnownPair(opts, rSegs[0], lSegs[0]) {
+				return false
+			}
+		}
+	}
+	// Validate YYYYMMDD signing date segment.
+	rDate, lDate := rSegs[1], lSegs[1]
+	if plainDateKind(rDate) != plainDateCompact || plainDateKind(lDate) != plainDateCompact {
+		return false
+	}
+	if rDate == lDate {
+		// Date didn't change, so accessKey must have rotated validly above.
+		return rSegs[0] != lSegs[0]
+	}
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	return MatchTimestamp(rDate, lDate, opts)
+}
+
+// ── Parameterized Authorization schemes ──────────────────────────────
+
+// parseAuthParams parses comma-separated key=value (optionally quoted) auth
+// header parameters (Digest, OAuth 1.0, HTTP Signature, Hawk). Returns ok=false
+// on malformed syntax or duplicate conflicting keys.
+func parseAuthParams(cred string) (map[string]string, bool) {
+	params := make(map[string]string)
+	s := strings.TrimSpace(cred)
+	if s == "" {
+		return nil, false
+	}
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == ',') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		kStart := i
+		for i < len(s) && s[i] != '=' && s[i] != ',' {
+			i++
+		}
+		if i >= len(s) || s[i] != '=' {
+			return nil, false
+		}
+		key := strings.ToLower(strings.TrimSpace(s[kStart:i]))
+		if key == "" {
+			return nil, false
+		}
+		i++ // skip '='
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			return nil, false
+		}
+		var val string
+		if s[i] == '"' {
+			i++ // skip opening quote
+			var b strings.Builder
+			closed := false
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					b.WriteByte(s[i+1])
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				b.WriteByte(s[i])
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			val = b.String()
+		} else {
+			vStart := i
+			for i < len(s) && s[i] != ',' {
+				i++
+			}
+			val = strings.TrimSpace(s[vStart:i])
+		}
+		if prev, dup := params[key]; dup && prev != val {
+			return nil, false
+		}
+		params[key] = val
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i < len(s) {
+			if s[i] != ',' {
+				return nil, false
+			}
+			i++
+		}
+	}
+	return params, len(params) > 0
+}
+
+func matchParameterizedAuth(recCred, liveCred string, requiredExact, allowedVolatile map[string]bool, mustHave []string, opts Options) bool {
+	recP, ok1 := parseAuthParams(recCred)
+	liveP, ok2 := parseAuthParams(liveCred)
+	if !ok1 || !ok2 {
+		return false
+	}
+	for _, reqKey := range mustHave {
+		if recP[reqKey] == "" || liveP[reqKey] == "" {
+			return false
+		}
+	}
+	// Exact same parameter keys required so a missing/added identity parameter
+	// (e.g. username, realm, uri, keyId) can never slip through.
+	if len(recP) != len(liveP) {
+		return false
+	}
+	changed := false
+	for k, rv := range recP {
+		lv, exists := liveP[k]
+		if !exists {
+			return false
+		}
+		if rv == lv {
+			continue
+		}
+		if requiredExact[k] || !allowedVolatile[k] {
+			return false
+		}
+		if rv == "" || lv == "" {
+			return false
+		}
+		if !isCredentialRotationAllowed(opts, rv, lv) && (isKnownPair(opts, rv, lv) || hasKnownWrappedSegment(opts, rv, lv)) {
+			return false
+		}
+		changed = true
+	}
+	return changed
+}
+
+func matchDigestAuth(recCred, liveCred string, opts Options) bool {
+	exact := map[string]bool{
+		"username":  true,
+		"realm":     true,
+		"uri":       true,
+		"algorithm": true,
+		"opaque":    true,
+		"domain":    true,
+		"userhash":  true,
+		"qop":       true,
+	}
+	volatile := map[string]bool{
+		"nonce":    true,
+		"cnonce":   true,
+		"nc":       true,
+		"response": true,
+	}
+	return matchParameterizedAuth(recCred, liveCred, exact, volatile, []string{"username", "response"}, opts)
+}
+
+func isAWSTempSTSKey(s string) bool {
+	if len(s) != 20 || !strings.HasPrefix(s, "ASIA") {
+		return false
+	}
+	for i := 4; i < len(s); i++ {
+		c := s[i]
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func matchSharedKeyAuthWithRotation(recCred, liveCred string, opts Options, parentRotated bool) bool {
+	rTrim := strings.TrimSpace(recCred)
+	lTrim := strings.TrimSpace(liveCred)
+	// Use LastIndexByte so colon-heavy inputs (e.g. "a:a:a:...") run in O(N)
+	// without recursive stack frames, while requiring the entire prefix before
+	// the signature separator to match identically.
+	rIdx := strings.LastIndexByte(rTrim, ':')
+	lIdx := strings.LastIndexByte(lTrim, ':')
+	if rIdx <= 0 || lIdx <= 0 || rIdx == len(rTrim)-1 || lIdx == len(lTrim)-1 {
+		return false
+	}
+	rAcct, rSig := rTrim[:rIdx], rTrim[rIdx+1:]
+	lAcct, lSig := lTrim[:lIdx], lTrim[lIdx+1:]
+	if rAcct != lAcct {
+		return false
+	}
+	if rSig == lSig {
+		return false
+	}
+	return matchCredentialTokenPairWithRotation(rSig, lSig, opts, parentRotated)
+}
+
+func matchOAuth1Auth(recCred, liveCred string, opts Options) bool {
+	exact := map[string]bool{
+		"oauth_consumer_key":     true,
+		"oauth_token":            true,
+		"oauth_signature_method": true,
+		"oauth_version":          true,
+		"realm":                  true,
+		"oauth_callback":         true,
+		"oauth_verifier":         true,
+	}
+	volatile := map[string]bool{
+		"oauth_nonce":     true,
+		"oauth_timestamp": true,
+		"oauth_signature": true,
+	}
+	return matchParameterizedAuth(recCred, liveCred, exact, volatile, []string{"oauth_consumer_key", "oauth_signature"}, opts)
+}
+
+func matchSignatureAuth(recCred, liveCred string, opts Options) bool {
+	exact := map[string]bool{
+		"keyid":     true,
+		"algorithm": true,
+		"headers":   true,
+	}
+	volatile := map[string]bool{
+		"signature": true,
+		"created":   true,
+		"expires":   true,
+		"nonce":     true,
+	}
+	return matchParameterizedAuth(recCred, liveCred, exact, volatile, []string{"keyid", "signature"}, opts)
+}
+
+func matchHawkAuth(recCred, liveCred string, opts Options) bool {
+	exact := map[string]bool{
+		"id":   true,
+		"hash": true,
+		"ext":  true,
+		"app":  true,
+		"dlg":  true,
+	}
+	volatile := map[string]bool{
+		"ts":    true,
+		"nonce": true,
+		"mac":   true,
+	}
+	return matchParameterizedAuth(recCred, liveCred, exact, volatile, []string{"id", "mac"}, opts)
+}
+
+func looksLikeParameterizedAuth(cred string) bool {
+	if !strings.ContainsRune(cred, '=') {
+		return false
+	}
+	// Trailing base64 padding ("...==" or "...=") is NOT a parameterized scheme.
+	trimmed := strings.TrimRight(cred, "=")
+	return strings.ContainsRune(trimmed, '=')
+}
