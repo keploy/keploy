@@ -831,6 +831,15 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		if err := a.stageMocks(ctx, staging, append(append([]string(nil), ex.Pool...), entryNames(ex.Worker)...), nil); err != nil {
 			return fmt.Errorf("stage the test set's mocks: %w", err)
 		}
+		if cs, ok := a.Proxy.(coreAgent.ColdCacheOwnerSetter); ok {
+			order := ex.OwnerOrder
+			if len(order) == 0 {
+				order = ex.Order
+			}
+			if err := cs.SetColdCacheOwners(ex.Owners, order); err != nil {
+				return fmt.Errorf("set cold-cache mock owners: %w", err)
+			}
+		}
 		// A test's own are staged only as it opens: what reads them before
 		// reads the on-disk store.
 		if err := a.readUnstagedFromDisk(); err != nil {

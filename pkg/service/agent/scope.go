@@ -618,6 +618,7 @@ func (a *Agent) MockStats(_ context.Context) (models.MockStats, error) {
 	loaded := a.loadedMocks
 	a.scopeMu.Unlock()
 	stats := a.withMockActivity(models.MockStats{Loaded: loaded})
+	stats = a.withColdCacheReads(stats)
 	return a.withSeriesRepeats(stats)
 }
 

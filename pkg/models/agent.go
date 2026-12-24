@@ -749,6 +749,21 @@ type MockStats struct {
 	// tests the series' last-placed recording answered past the series'
 	// recorded count. A series with none is left out.
 	SeriesRepeats map[string]int64 `json:"seriesRepeats,omitempty"`
+	// ColdCacheReads lists the deduplicated per-set notices emitted when a
+	// READ without an equal recording in its own test was answered from another
+	// test's or start-up's recording without consuming it.
+	ColdCacheReads []ColdCacheReadNotice `json:"coldCacheReads,omitempty"`
+}
+
+// ColdCacheReadNotice is one deduplicated per-set report notice emitted when a
+// cold-cache READ was answered from another test's or start-up's recording
+// without consuming it.
+type ColdCacheReadNotice struct {
+	Kind      Kind   `json:"kind" yaml:"kind"`
+	CallShape string `json:"call_shape" yaml:"call_shape"`
+	OwnerTest string `json:"owner_test,omitempty" yaml:"owner_test,omitempty"`
+	Message   string `json:"message" yaml:"message"`
+	Count     int    `json:"count" yaml:"count"`
 }
 
 type SetMocksReq struct {
@@ -1211,6 +1226,14 @@ type ExactServing struct {
 	// (replay.RegisterS12Serving); empty for today's. An agent that predates
 	// it ignores it, and serves by today's rules: never looser.
 	Background string `json:"background,omitempty"`
+	// Owners maps mock name -> owning test ID on the staging call so the
+	// store can label and order cross-test cold-cache READ recordings per set.
+	// Additive and ignored by older agents.
+	Owners map[string]string `json:"owners,omitempty"`
+	// OwnerOrder lists all test IDs of the set in recorded order for
+	// cold-cache nearest-before/nearest-after ordering, independent of Order
+	// (which is populated only when placed worker-scope mocks exist).
+	OwnerOrder []string `json:"ownerOrder,omitempty"`
 }
 
 // ExactConcurrentHeader is the /storemocks response header in which an agent

@@ -60,6 +60,10 @@ import (
 //	                         (fileCarryOver, under SetMocksWithWindow;
 //	                          carry.mu is a LEAF, also taken bare by
 //	                          DeleteFilteredMock and the carry-over readers)
+//	exact.coldCache.mu       (LEAF — never acquire swapMu/treesMu/windowMu
+//	                          from under it; may be taken bare or under
+//	                          swapMu/instances.stageMu)
+//	exact.coldCache.noticesMu (LEAF — independent of coldCache.mu)
 //
 // Any new code path that acquires more than one of these MUST take them
 // in the declared order. Readers of {mock pool, test window} as an
@@ -1132,6 +1136,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.startPassLocked()
 	m.exact.round.mu.Unlock()
 	m.clearUnscopedSpent()
+	m.exact.coldCache.reset()
 	m.bumpOutsidePoolRevision()
 	// Nor any of its worker scope (models.Mapping.Worker), or its recording
 	// source: names are unique only within a set, and the next set names its
@@ -2341,6 +2346,7 @@ func (m *MockManager) CloseActiveTestWindow() {
 	}
 	m.bumpRevisionAll()
 	m.clearUnscopedSpent()
+	m.exact.coldCache.invalidateCache()
 	m.bumpOutsidePoolRevision()
 	m.letDerivedGo()
 	signaled = wasActive
@@ -3548,6 +3554,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	}
 	m.bumpRevisionAll()
 	m.clearUnscopedSpent()
+	m.exact.coldCache.invalidateCache()
 	m.bumpOutsidePoolRevision()
 	// What the parsers built of the trees this staging replaced goes with
 	// them (WhenRestaged), once every generation moved. A store into the
@@ -5751,6 +5758,7 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 		}
 		m.bumpRevisionAll()
 		m.clearUnscopedSpent()
+		m.exact.coldCache.invalidateCache()
 		m.bumpOutsidePoolRevision()
 	}
 	// DEBUG_TRACE: prove what landed in m.filtered after the swap +
@@ -5826,6 +5834,7 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) map[models.Kind]
 		}
 		m.clearUnscopedSpent()
 		m.bumpRevisionAll()
+		m.exact.coldCache.invalidateCache()
 		m.bumpOutsidePoolRevision()
 	}
 	return b.touched

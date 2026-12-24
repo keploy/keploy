@@ -375,6 +375,21 @@ func (r *Registry) Scope(pid uint32) string {
 	return fmt.Sprintf("w%d", a.w.pid)
 }
 
+// OpenTest reports whether a call from pid is currently inside an open test
+// frame (err == nil && a.f != nil) and returns that test's recorded name
+// (a.f.place). Returns ("", false) outside any test (including suite setup,
+// between tests after End, and teardown) or when the call is refused as
+// unattributed (two or more concurrent open tests).
+func (r *Registry) OpenTest(pid uint32) (name string, open bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, err := r.attribute(pid)
+	if err != nil || a.f == nil {
+		return "", false
+	}
+	return a.f.place, true
+}
+
 // OutsideTest reports whether a call from pid is outside every open test frame
 // (a.f == nil && err == nil), and whether the suite is an SDK-scoped suite
 // (pid belongs to a registered suite/worker a.w != nil, or a replay scope table
