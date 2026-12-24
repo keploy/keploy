@@ -84,9 +84,9 @@ func TestRunTestSet_ATestCaseSendsTheAgentTheVariablesItsRequestCarries(t *testi
 	if len(sent[0]) != 0 {
 		t.Fatalf("the create's request carries no variable, sent %+v", sent[0])
 	}
-			want := models.VariableBinding{Name: "id", Value: "u_live_0002", Recorded: "u_rec_0001", Mock: "test case test-2", Place: "request", Given: true}
-			// Every field, the clock reads (VariableBinding.Clock) too: none
-			// for a value the test case's request gave.
+	want := models.VariableBinding{Name: "id", Value: "u_live_0002", Recorded: "u_rec_0001", Mock: "test case test-2", Place: "request", Given: true}
+	// Every field, the clock reads (VariableBinding.Clock) too: none
+	// for a value the test case's request gave.
 	if len(sent[1]) != 1 || !reflect.DeepEqual(sent[1][0], want) {
 		t.Fatalf("the read-back sent %+v, want [%+v]", sent[1], want)
 	}

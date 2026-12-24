@@ -2603,13 +2603,18 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Where no test's view is in force m says it cannot tell, and a
 		// call's span then carries its test's begin as LiveSpan's does.
 		p.learnTracker.SetServeOwnerOf(m.ServeOwnerOf)
-	} else if provenswitch.On() {
-		// No manager serves: the tracker keeps no hold on the one it drops.
-		p.learnTracker.SetServeOwnerOf(nil)
-	} else if m != nil {
-		// With the switch off every serve is noted to the serve clock
-		// alone: a call's span for the background check.
-		m.SetServeClock(p.serveClock)
+	} else {
+		// No manager serves under the proven switch: clear any prior
+		// replay owner callback so a recording session never retains a
+		// reference to an outgoing replay manager.
+		if p.learnTracker != nil {
+			p.learnTracker.SetServeOwnerOf(nil)
+		}
+		if m != nil {
+			// With the switch off every serve is noted to the serve clock
+			// alone: a call's span for the background check.
+			m.SetServeClock(p.serveClock)
+		}
 	}
 	p.sessionMu.Lock()
 	prev := p.mockManager
@@ -2621,6 +2626,23 @@ func (p *Proxy) setMockManager(m *MockManager) {
 	if prev != nil {
 		prev.Close()
 	}
+}
+
+// wireReplayMockManager installs the replay-only learn tracker observers on m
+// when exact matching is active, clearing the non-exact serve clock. Called
+// exclusively by Proxy.Mock (both on fresh managers and managers reused after
+// a prior Record session) so Proxy.Record never runs ExactMatching or wires
+// learn tracker observers.
+func (p *Proxy) wireReplayMockManager(m *MockManager) {
+	if !provenswitch.ExactMatching() || m == nil || p.learnTracker == nil {
+		return
+	}
+	m.SetServeClock(nil)
+	m.SetServedObserver(p.learnTracker.ServedMock)
+	m.SetServedInObserver(p.learnTracker.ServedMockIn)
+	m.SetOpenTestEpoch(p.learnTracker.OpenEpoch)
+	m.SetTrackerSetAt(p.learnTracker.SetAt)
+	p.learnTracker.SetServeOwnerOf(m.ServeOwnerOf)
 }
 
 func (p *Proxy) InitIntegrations(_ context.Context) error {
@@ -5214,9 +5236,14 @@ func (p *Proxy) loadUpstreamTLSTrustAnchors() {
 
 func (p *Proxy) Record(ctx context.Context, mocks chan<- *models.Mock, opts models.OutgoingOptions) error {
 	// A recording replays nothing: no port is recorded, whatever a replay's
-	// store seeded before it.
+	// store seeded before it, and no client-test binds or tracker cases from
+	// an earlier replay session carry over into record mode.
 	recorded.forget()
 	p.serverFirstSaid.reset()
+	p.caseBinds.set("", nil)
+	if p.learnTracker != nil {
+		p.learnTracker.SetCases(nil)
+	}
 	p.startContainerKeys(ctx)
 	// Reconcile the two mock-noise spellings on receipt. This is the process
 	// boundary: opts arrives over the agent API from a client that may predate
@@ -5437,6 +5464,7 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	// Whether this session's client reads its sets' ends, on the run's
 	// manager alone: no set's end read asks a test worker's (AtSetEnd).
 	p.getMockManager().SetReadsSetEnds(opts.ReadsSetEnds)
+	p.wireReplayMockManager(p.getMockManager())
 	if provenswitch.ExactMatching() {
 		// A new test set, as for the learn step above: its variables begin
 		// with none bound, the previous set's run's neither (its mocks

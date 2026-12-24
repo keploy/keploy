@@ -18,59 +18,60 @@ import (
 // non-test file (including every record-side file) fails
 // TestExactMatchingAllowlist with file:line and instructions.
 var allowedExactMatchingFiles = map[string]bool{
-	"pkg/agent/proxy/app_start.go":                         true,
-	"pkg/agent/proxy/background_hook.go":                   true,
-	"pkg/agent/proxy/diskmocks.go":                         true,
-	"pkg/agent/proxy/exact.go":                             true,
-	"pkg/agent/proxy/exact_background.go":                  true,
-	"pkg/agent/proxy/integrations/exact.go":                true,
-	"pkg/agent/proxy/integrations/generic/framing.go":      true,
-	"pkg/agent/proxy/integrations/generic/match.go":        true,
-	"pkg/agent/proxy/integrations/http/async.go":           true,
-	"pkg/agent/proxy/integrations/http/decode.go":          true,
-	"pkg/agent/proxy/integrations/http/exact_keyed.go":     true,
-	"pkg/agent/proxy/integrations/http/extra_call.go":      true,
-	"pkg/agent/proxy/integrations/http/lax_keyed.go":       true,
-	"pkg/agent/proxy/integrations/http/learn_export.go":    true,
-	"pkg/agent/proxy/integrations/http/match.go":           true,
-	"pkg/agent/proxy/integrations/http/not_owned.go":       true,
-	"pkg/agent/proxy/integrations/http/repeat_call.go":     true,
-	"pkg/agent/proxy/integrations/http/strict_compare.go":  true,
-	"pkg/agent/proxy/integrations/http/variables.go":       true,
+	"pkg/agent/proxy/app_start.go":                          true,
+	"pkg/agent/proxy/background_hook.go":                    true,
+	"pkg/agent/proxy/diskmocks.go":                          true,
+	"pkg/agent/proxy/exact.go":                              true,
+	"pkg/agent/proxy/exact_background.go":                   true,
+	"pkg/agent/proxy/integrations/exact.go":                 true,
+	"pkg/agent/proxy/integrations/generic/framing.go":       true,
+	"pkg/agent/proxy/integrations/generic/match.go":         true,
+	"pkg/agent/proxy/integrations/http/async.go":            true,
+	"pkg/agent/proxy/integrations/http/decode.go":           true,
+	"pkg/agent/proxy/integrations/http/exact_keyed.go":      true,
+	"pkg/agent/proxy/integrations/http/extra_call.go":       true,
+	"pkg/agent/proxy/integrations/http/lax_keyed.go":        true,
+	"pkg/agent/proxy/integrations/http/learn_export.go":     true,
+	"pkg/agent/proxy/integrations/http/match.go":            true,
+	"pkg/agent/proxy/integrations/http/not_owned.go":        true,
+	"pkg/agent/proxy/integrations/http/repeat_call.go":      true,
+	"pkg/agent/proxy/integrations/http/strict_compare.go":   true,
+	"pkg/agent/proxy/integrations/http/variables.go":        true,
 	"pkg/agent/proxy/integrations/http/variables_export.go": true,
-	"pkg/agent/proxy/integrations/mocknoise/mocknoise.go":  true,
-	"pkg/agent/proxy/integrations/mysql/replayer/match.go": true,
-	"pkg/agent/proxy/integrations/own_repeat.go":           true,
-	"pkg/agent/proxy/integrations/served_view.go":          true,
-	"pkg/agent/proxy/kept_learning.go":                     true,
-	"pkg/agent/proxy/mockmanager.go":                       true,
-	"pkg/agent/proxy/recorded_destinations.go":             true,
-	"pkg/agent/proxy/scoped_mockdb.go":                     true,
-	"pkg/agent/routes/replay.go":                           true,
-	"pkg/agent/routes/scope.go":                            true,
-	"pkg/agent/routes/storemocks_batched.go":               true,
-	"pkg/matcher/learn/classify.go":                        true,
-	"pkg/matcher/learn/follows.go":                         true,
-	"pkg/matcher/learn/reader_instant.go":                  true,
-	"pkg/matcher/learn/tracker.go":                         true,
-	"pkg/matcher/utils.go":                                 true,
-	"pkg/models/agent.go":                                  true,
-	"pkg/service/agent/background_recordings.go":           true,
-	"pkg/service/agent/exact_proven.go":                    true,
-	"pkg/service/agent/scope_stage.go":                     true,
-	"pkg/service/agent/storemocks_staged.go":               true,
-	"pkg/service/mock/replay.go":                           true,
-	"pkg/service/replay/concurrent_shares.go":              true,
-	"pkg/service/replay/exact.go":                          true,
-	"pkg/service/replay/proven_verdicts.go":                true,
-	"pkg/service/replay/templates.go":                      true,
-	"pkg/variables/table.go":                               true,
+	"pkg/agent/proxy/integrations/mocknoise/mocknoise.go":   true,
+	"pkg/agent/proxy/integrations/mysql/replayer/match.go":  true,
+	"pkg/agent/proxy/integrations/own_repeat.go":            true,
+	"pkg/agent/proxy/integrations/served_view.go":           true,
+	"pkg/agent/proxy/kept_learning.go":                      true,
+	"pkg/agent/proxy/mockmanager.go":                        true,
+	"pkg/agent/proxy/recorded_destinations.go":              true,
+	"pkg/agent/proxy/scoped_mockdb.go":                      true,
+	"pkg/agent/routes/replay.go":                            true,
+	"pkg/agent/routes/scope.go":                             true,
+	"pkg/agent/routes/storemocks_batched.go":                true,
+	"pkg/matcher/learn/classify.go":                         true,
+	"pkg/matcher/learn/follows.go":                          true,
+	"pkg/matcher/learn/reader_instant.go":                   true,
+	"pkg/matcher/learn/tracker.go":                          true,
+	"pkg/matcher/utils.go":                                  true,
+	"pkg/models/agent.go":                                   true,
+	"pkg/service/agent/background_recordings.go":            true,
+	"pkg/service/agent/exact_proven.go":                     true,
+	"pkg/service/agent/scope_stage.go":                      true,
+	"pkg/service/agent/storemocks_staged.go":                true,
+	"pkg/service/mock/replay.go":                            true,
+	"pkg/service/replay/concurrent_shares.go":               true,
+	"pkg/service/replay/exact.go":                           true,
+	"pkg/service/replay/proven_verdicts.go":                 true,
+	"pkg/service/replay/templates.go":                       true,
+	"pkg/variables/table.go":                                true,
 }
 
 // allowedMixedExactMatchingFuncs lists the exact FuncDecls permitted to
 // reference ExactMatching or ExactMatchingArmed inside files that contain both
 // record and replay code. Record-side functions (such as setMockManager,
-// WantsIncoming, TakeIncoming, TakeComing, Record) must never appear here.
+// WantsIncoming, TakeIncoming, TakeComing, TakeClientCases, Record) must never
+// appear here.
 var allowedMixedExactMatchingFuncs = map[string]map[string]bool{
 	"pkg/agent/proxy/proxy.go": {
 		"(Proxy).EndTestErrorCapture":       true,
@@ -83,13 +84,13 @@ var allowedMixedExactMatchingFuncs = map[string]map[string]bool{
 		"(Proxy).sendMockNotFoundErrorFrom": true,
 		"(Proxy).serveConnection":           true,
 		"(Proxy).warmLearnSet":              true,
+		"(Proxy).wireReplayMockManager":     true,
 		"(Proxy).withdrawCaptureOn":         true,
 	},
 	"pkg/service/agent/agent.go": {
 		"(Agent).BeginTestErrorCapture":    true,
 		"(Agent).ContinueTestErrorCapture": true,
 		"(Agent).OpenTestCase":             true,
-		"(Agent).ReadsClientTests":         true,
 		"(Agent).ReadsTestRequest":         true,
 		"(Agent).StoreMocks":               true,
 		"(Agent).StoreMocksStream":         true,
@@ -164,6 +165,19 @@ func scanFileExactRefs(fset *token.FileSet, relPath string, f *ast.File) []exact
 					funcName: fname,
 					ident:    d.Name.Name,
 					line:     fset.Position(d.Name.Pos()).Line,
+				})
+			}
+			if d.Type != nil {
+				ast.Inspect(d.Type, func(n ast.Node) bool {
+					if id, ok := n.(*ast.Ident); ok && isGuardedIdent(id.Name) {
+						refs = append(refs, exactRef{
+							relPath:  relPath,
+							funcName: fname,
+							ident:    id.Name,
+							line:     fset.Position(id.Pos()).Line,
+						})
+					}
+					return true
 				})
 			}
 			if d.Body == nil {
@@ -394,6 +408,7 @@ func TestExactMatchingAllowlistCatchesViolations(t *testing.T) {
 import "go.keploy.io/server/v3/pkg/provenswitch"
 func badRecord() bool { return provenswitch.ExactMatching() }
 func badArmed(m interface{ ExactMatchingArmed() bool }) bool { return m.ExactMatchingArmed() }
+func badSigOnly(m interface{ ExactMatchingArmed() bool })
 `
 	for _, relPath := range []string{
 		"pkg/service/record/record.go",
@@ -405,11 +420,11 @@ func badArmed(m interface{ ExactMatchingArmed() bool }) bool { return m.ExactMat
 			t.Fatalf("parse %s: %v", relPath, err)
 		}
 		refs := scanFileExactRefs(fset, relPath, f)
-		if len(refs) != 2 {
-			t.Fatalf("%s: expected 2 guarded refs (ExactMatching + ExactMatchingArmed), got %d: %+v", relPath, len(refs), refs)
+		if len(refs) != 4 {
+			t.Fatalf("%s: expected 4 guarded refs (ExactMatching + signature + body + sig-only ExactMatchingArmed), got %d: %+v", relPath, len(refs), refs)
 		}
-		if viols := checkFileRefs(relPath, refs); len(viols) != 2 {
-			t.Fatalf("%s: expected 2 allowlist violations, got %d: %v", relPath, len(viols), viols)
+		if viols := checkFileRefs(relPath, refs); len(viols) != 4 {
+			t.Fatalf("%s: expected 4 allowlist violations, got %d: %v", relPath, len(viols), viols)
 		}
 	}
 

@@ -2908,7 +2908,7 @@ type opening struct{ given []models.VariableBinding }
 // with (models.ClientTestsReadHeader).
 func (a *Agent) ReadsClientTests() bool {
 	c, ok := a.Proxy.(coreAgent.ClientTestsReader)
-	return ok && provenswitch.ExactMatching() && c.ClientTests()
+	return ok && provenswitch.On() && c.ClientTests()
 }
 
 // ReadsTestRequest reports whether OpenTestCase hands the learn step the
