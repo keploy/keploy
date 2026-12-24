@@ -9323,14 +9323,18 @@ func resolveOnDiskMySQLPreparedCallKeysCtx(ctx context.Context, plan *exactPlan,
 			} else {
 				byID[rec.StmtID] = rec.SQLText
 			}
-		} else if rec.IsExecute && rec.StmtID != 0 && lookup[names[i]].callKey == "" {
+		} else if rec.IsExecute && rec.StmtID != 0 && rec.CallKey == "" && lookup[names[i]].callKey == "" {
 			execIndices = append(execIndices, i)
 		}
-		if plan != nil && (!rec.IsExecute || rec.StmtID == 0) {
+		if plan != nil {
 			if plan.callKeyCache == nil {
 				plan.callKeyCache = make(map[string]string, len(names))
 			}
-			plan.callKeyCache[names[i]] = rec.CallKey
+			if !rec.IsExecute || rec.StmtID == 0 || rec.CallKey != "" {
+				plan.callKeyCache[names[i]] = rec.CallKey
+			} else if lookup[names[i]].callKey != "" {
+				plan.callKeyCache[names[i]] = lookup[names[i]].callKey
+			}
 		}
 	}
 	for _, idx := range execIndices {

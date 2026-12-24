@@ -334,7 +334,10 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 		// recorded request (closestKey == ""), keep as report notice, never red.
 		closestKey, err := closestKeyOf(c.ClosestMock)
 		if err != nil {
-			return 0
+			if ctx != nil && ctx.Err() != nil {
+				return 0
+			}
+			continue
 		}
 		if closestKey == "" {
 			continue
@@ -388,6 +391,7 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 			uncachedNames = append(uncachedNames, mn)
 			uncachedViews = append(uncachedViews, info.onDisk)
 		}
+		siblingErr := false
 		for start := 0; freeSameCall <= 1 && start < len(uncachedNames); start += onDiskKeyBatchSize {
 			end := start + onDiskKeyBatchSize
 			if end > len(uncachedNames) {
@@ -395,7 +399,11 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 			}
 			results, err := models.LoadOnDiskCallKeysBatch(ctx, uncachedViews[start:end])
 			if err != nil {
-				return 0
+				if ctx != nil && ctx.Err() != nil {
+					return 0
+				}
+				siblingErr = true
+				break
 			}
 			for j, res := range results {
 				mn := uncachedNames[start+j]
@@ -403,7 +411,11 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 				if res.NeedsMySQLPrepared {
 					if !plan.onDiskMySQLPreparedResolved {
 						if err := resolveMySQLPreparedOnce(); err != nil {
-							return 0
+							if ctx != nil && ctx.Err() != nil {
+								return 0
+							}
+							siblingErr = true
+							break
 						}
 					}
 					k = plan.callKeyCache[mn]
@@ -418,8 +430,11 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 					}
 				}
 			}
+			if siblingErr {
+				break
+			}
 		}
-		if freeSameCall != 1 {
+		if siblingErr || freeSameCall != 1 {
 			continue
 		}
 		n++

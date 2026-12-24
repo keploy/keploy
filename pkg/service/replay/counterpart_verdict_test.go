@@ -3810,4 +3810,144 @@ func TestCounterpartGate_OnDiskPhaseFirstCachingBatchCtxAndSpeed(t *testing.T) {
 			t.Fatalf("MySQL prepared pass not chunked at 64: batchCalls=%d maxBatchLen=%d (want >=3, <=64)", src.batchCalls, src.maxBatchLen)
 		}
 	})
+
+	t.Run("mysql_metadata_sql_execute_preserved_without_prepare_and_with_two_siblings", func(t *testing.T) {
+		// Unkeyed COM_STMT_EXECUTE triggers resolveOnDiskMySQLPreparedCallKeysCtx;
+		// two metadata-SQL COM_STMT_EXECUTE siblings have no matching PREPARE
+		// and must keep their metadata-derived CallKey instead of being wiped
+		// to "" (which would drop a sole counterpart to notice or turn a
+		// 2-sibling pair into a false failure).
+		execNoMeta := &models.Mock{
+			Name: "e-nometa",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"connID": "c9"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: 9}},
+				}},
+			},
+		}
+		mkMetaExec := func(name string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"connID": "c9",
+						"query":  "SELECT id FROM accounts WHERE id = ?",
+					},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: 7}},
+					}},
+				},
+			}
+		}
+		eMeta1 := mkMetaExec("e-meta-1")
+		eMeta2 := mkMetaExec("e-meta-2")
+
+		byName := map[string]*models.Mock{
+			execNoMeta.Name: execNoMeta.ShallowCopy(),
+			eMeta1.Name:     eMeta1.ShallowCopy(),
+			eMeta2.Name:     eMeta2.ShallowCopy(),
+		}
+		src := &batchCountingPayloadSource{byName: byName}
+		for _, m := range []*models.Mock{execNoMeta, eMeta1, eMeta2} {
+			m.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name})
+		}
+		lookup := newMockLookup([]*models.Mock{execNoMeta, eMeta1, eMeta2}, nil)
+		plan := &exactPlan{
+			owned:    map[string][]string{"t-meta": {execNoMeta.Name, eMeta1.Name, eMeta2.Name}},
+			ownedSet: map[string]map[string]bool{"t-meta": {execNoMeta.Name: true, eMeta1.Name: true, eMeta2.Name: true}},
+		}
+		// Trigger on-disk MySQL prepared resolution via the unkeyed execute first.
+		missNoMeta := []models.UnmatchedCall{{
+			Protocol:    "MySQL",
+			ClosestMock: execNoMeta.Name,
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.params[0]", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"}},
+		}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-meta", missNoMeta, nil, lookup); got != 0 {
+			t.Fatalf("unresolvable execute without prepare got %d; want 0", got)
+		}
+		// Both metadata-SQL siblings are free: must stay notice (0), never false red.
+		missMeta := []models.UnmatchedCall{{
+			Protocol:    "MySQL",
+			ClosestMock: eMeta1.Name,
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.params[0]", Kind: models.DiffKindValueChanged, Expected: "10", Actual: "20"}},
+		}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-meta", missMeta, nil, lookup); got != 0 {
+			t.Fatalf("two free metadata-SQL execute siblings got %d; want 0 (notice)", got)
+		}
+		// Once eMeta2 is consumed, sole free metadata-SQL execute must stay red (1),
+		// proving its cached key was not wiped to "".
+		consumed := map[string]bool{eMeta2.Name: true}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-meta", missMeta, consumed, lookup); got != 1 {
+			t.Fatalf("sole free metadata-SQL execute after sibling consumed got %d; want 1", got)
+		}
+	})
+
+	t.Run("non_ctx_read_error_on_second_call_preserves_first_proven_mismatch", func(t *testing.T) {
+		goodA := &models.Mock{
+			Name: "http-good-a",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: models.MethodPost, URL: "http://svc/orders", Body: `{"sku":"A"}`},
+			},
+		}
+		mysqlGood := &models.Mock{
+			Name: "mysql-good-b",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "UPDATE pay SET amt = 10"}},
+				}},
+			},
+		}
+		mysqlBad := &models.Mock{
+			Name: "mysql-corrupt-sib",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "UPDATE pay SET amt = 20"}},
+				}},
+			},
+		}
+		src := &failingOnDiskSource{
+			byName: map[string]*models.Mock{
+				goodA.Name:     goodA.ShallowCopy(),
+				mysqlGood.Name: mysqlGood.ShallowCopy(),
+			},
+			failName: mysqlBad.Name,
+			failErr:  errors.New("disk read failed"),
+		}
+		for _, m := range []*models.Mock{goodA, mysqlGood, mysqlBad} {
+			m.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name})
+		}
+		lookup := newMockLookup([]*models.Mock{goodA, mysqlGood, mysqlBad}, nil)
+		plan := &exactPlan{
+			owned:    map[string][]string{"t-two": {goodA.Name, mysqlGood.Name, mysqlBad.Name}},
+			ownedSet: map[string]map[string]bool{"t-two": {goodA.Name: true, mysqlGood.Name: true, mysqlBad.Name: true}},
+		}
+		calls := []models.UnmatchedCall{
+			{
+				Protocol:    "HTTP",
+				ClosestMock: goodA.Name,
+				MatchPhase:  models.MatchPhaseBody,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "body.sku", Kind: models.DiffKindValueChanged, Expected: "A", Actual: "B"}},
+			},
+			{
+				Protocol:    "MySQL",
+				ClosestMock: mysqlGood.Name,
+				MatchPhase:  models.MatchPhaseBody,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.query", Kind: models.DiffKindValueChanged, Expected: "10", Actual: "20"}},
+			},
+		}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-two", calls, nil, lookup); got != 1 {
+			t.Fatalf("non-ctx read error on second call discarded first proven mismatch: got %d; want 1", got)
+		}
+		if _, cached := plan.callKeyCache[mysqlBad.Name]; cached {
+			t.Fatalf("unreadable mock %q was cached in callKeyCache", mysqlBad.Name)
+		}
+	})
 }
