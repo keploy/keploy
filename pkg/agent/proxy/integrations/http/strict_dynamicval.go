@@ -918,19 +918,20 @@ func shouldEchoDynamicKind(fieldPath string, kind dynamicval.Kind) bool {
 }
 
 type dynamicEvalState struct {
-	ctx             context.Context
-	allowUnclear    bool
-	redactedNoise   []string
-	inNestedText    bool
-	nestedJSONDepth int
-	fields          []string
-	recVals         []string
-	pairs           []dynamicEchoPair
-	seenPair        map[string]bool
-	boundHits       int
-	anyUnclear      bool
-	unclearField    string
-	unclearReason   string
+	ctx              context.Context
+	allowUnclear     bool
+	redactedNoise    []string
+	piiMaskSlotsLeft int
+	inNestedText     bool
+	nestedJSONDepth  int
+	fields           []string
+	recVals          []string
+	pairs            []dynamicEchoPair
+	seenPair         map[string]bool
+	boundHits        int
+	anyUnclear       bool
+	unclearField     string
+	unclearReason    string
 }
 
 func (s *dynamicEvalState) addPair(recVal, liveVal string) {
@@ -1059,7 +1060,11 @@ func evalCandidateDynamicDiffs(
 	opts dynamicval.Options,
 	bindings dynamicBindingSnapshot,
 ) (dynamicMatchCandidate, bool) {
-	st := dynamicEvalState{ctx: ctx, allowUnclear: true, redactedNoise: m.Noise}
+	piiSlots := 0
+	if mockMadeWithPIIMasking(m) {
+		piiSlots = 1
+	}
+	st := dynamicEvalState{ctx: ctx, allowUnclear: true, redactedNoise: m.Noise, piiMaskSlotsLeft: piiSlots}
 	var queryDiffs []strictField
 	var bodyDiffs []strictField
 	needRawBodyEval := false
@@ -1296,6 +1301,13 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			return false
 		}
 		if !s.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
+			qKey := strings.TrimPrefix(f.diff.Path, "query.")
+			if s.piiMaskSlotsLeft > 0 && !hasSigParam && f.diff.Expected != "" && f.diff.Actual != "" && len(liveQuery[qKey]) == 1 {
+				s.piiMaskSlotsLeft--
+				s.noteUnclear(f.diff.Path, "PII-masked query parameter differs")
+				s.addField(f.diff.Path, f.diff.Expected)
+				continue
+			}
 			return false
 		}
 	}
@@ -1340,6 +1352,13 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 			}
 		}
 		if !s.evalDynamicSegment("path", recSegs[i], liveSegs[i], opts, bindings) {
+			if k != nil && s.piiMaskSlotsLeft > 0 && !hasDifferingFileExtension(recSegs[i], liveSegs[i]) {
+				s.piiMaskSlotsLeft--
+				s.noteUnclear("path", "PII-masked path segment differs")
+				s.addField("path", recSegs[i])
+				matchedAny = true
+				continue
+			}
 			return false
 		}
 		matchedAny = true
@@ -1368,6 +1387,17 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 	}
 	if hasDifferingFileExtension(recSeg, liveSeg) {
 		return false
+	}
+	// Accept a calendar month (YYYY_MM, YYYY-MM, YYYYMM) or year (YYYY) embedded
+	// in a path segment or JSON object key only when the recorded token equals
+	// the recording's own month/year and the live token equals the current
+	// month/year, and neither side came from an earlier server answer.
+	if matchCalendarMonthOrYearName(recSeg, liveSeg, opts.RecordedAt, opts.Now) {
+		if isKnownCalendarName(recSeg, liveSeg, opts) {
+			return false
+		}
+		s.addField(fieldPath, recSeg)
+		return true
 	}
 	// Always ask dynamicval about the FULL segment first so Rule 1 known-value
 	// and earlier-answer refusals apply to prefixed non-UUID tokens and plain
@@ -2755,4 +2785,141 @@ func cloneHeaderLineLengths(src models.HeaderLineLengths) models.HeaderLineLengt
 		out[k] = slices.Clone(v)
 	}
 	return out
+}
+
+func isKnownCalendarName(recName, liveName string, opts dynamicval.Options) bool {
+	if opts.IsKnownValue != nil && (opts.IsKnownValue(recName) || opts.IsKnownValue(liveName)) {
+		return true
+	}
+	if opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(recName, opts.RecordedAt) {
+		return true
+	}
+	return false
+}
+
+func isCalendarDelim(b byte) bool {
+	return b == '_' || b == '-' || b == '.' || b == '/' || b == ':'
+}
+
+// matchCalendarMonthOrYearName reports whether recName and liveName are
+// identical except for a delimiter-bounded (or whole-segment) calendar month
+// (YYYY_MM, YYYY-MM, YYYYMM) or year (YYYY) where the recorded token matches
+// recAt's month/year and the live token matches now's current month/year.
+func matchCalendarMonthOrYearName(recName, liveName string, recAt, now time.Time) bool {
+	if recAt.IsZero() || now.IsZero() || recName == "" || liveName == "" || recName == liveName {
+		return false
+	}
+	if isCalendarMonthOrYearPair(recName, liveName, recAt, now) {
+		return true
+	}
+	minLen := len(recName)
+	if len(liveName) < minLen {
+		minLen = len(liveName)
+	}
+	// Collect candidate prefix boundaries (0 or immediately after a delimiter)
+	// where recName[:p] == liveName[:p].
+	var starts []int
+	starts = append(starts, 0)
+	for i := 0; i < minLen && recName[i] == liveName[i]; i++ {
+		if isCalendarDelim(recName[i]) {
+			starts = append(starts, i+1)
+		}
+	}
+	// Collect candidate suffix lengths (0 or starting at a delimiter) where
+	// recName[len-q:] == liveName[len-q:].
+	var ends []int
+	ends = append(ends, 0)
+	for q := 1; q <= minLen && recName[len(recName)-q] == liveName[len(liveName)-q]; q++ {
+		if isCalendarDelim(recName[len(recName)-q]) {
+			ends = append(ends, q)
+		}
+	}
+	for _, s := range starts {
+		for _, q := range ends {
+			if s+q >= len(recName) || s+q >= len(liveName) {
+				continue
+			}
+			rc := recName[s : len(recName)-q]
+			lc := liveName[s : len(liveName)-q]
+			if rc != lc && isCalendarMonthOrYearPair(rc, lc, recAt, now) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCalendarMonthOrYearPair(recCore, liveCore string, recAt, now time.Time) bool {
+	if len(recCore) != len(liveCore) {
+		return false
+	}
+	var layout string
+	switch len(recCore) {
+	case 4:
+		if !isAllASCIIDigits(recCore) || !isAllASCIIDigits(liveCore) {
+			return false
+		}
+		ry, _ := strconv.Atoi(recCore)
+		ly, _ := strconv.Atoi(liveCore)
+		if ry < 2000 || ry > 2100 || ly < 2000 || ly > 2100 {
+			return false
+		}
+		layout = "2006"
+	case 6:
+		if !isAllASCIIDigits(recCore) || !isAllASCIIDigits(liveCore) {
+			return false
+		}
+		if _, err := time.Parse("200601", recCore); err != nil {
+			return false
+		}
+		if _, err := time.Parse("200601", liveCore); err != nil {
+			return false
+		}
+		layout = "200601"
+	case 7:
+		if recCore[4] != liveCore[4] {
+			return false
+		}
+		switch recCore[4] {
+		case '_':
+			layout = "2006_01"
+		case '-':
+			layout = "2006-01"
+		default:
+			return false
+		}
+		if _, err := time.Parse(layout, recCore); err != nil {
+			return false
+		}
+		if _, err := time.Parse(layout, liveCore); err != nil {
+			return false
+		}
+	default:
+		return false
+	}
+	locs := []*time.Location{time.UTC}
+	if recAt.Location() != nil && recAt.Location() != time.UTC {
+		locs = append(locs, recAt.Location())
+	}
+	if now.Location() != nil && now.Location() != time.UTC && now.Location() != recAt.Location() {
+		locs = append(locs, now.Location())
+	}
+	for _, loc := range locs {
+		if recCore == recAt.In(loc).Format(layout) && liveCore == now.In(loc).Format(layout) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

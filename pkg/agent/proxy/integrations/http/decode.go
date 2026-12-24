@@ -831,6 +831,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
 					}
 				}
+				if !ok && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
+					if cc, hit := h.tryColdCacheRead(reqCtx, input, request, db, headerNoise, bodyNoise, urlNoise, diag, lmiss, restaged); hit {
+						stub, ok, diag, lmiss, repeat = cc, true, nil, nil, true
+					}
+				}
 				// Last-resort fallback for calls recorded as still waiting for
 				// their answer (its first byte, or the rest after its head)
 				// when the recording stopped (Fault.OpenAtStop). Excluded from every primary pass so an

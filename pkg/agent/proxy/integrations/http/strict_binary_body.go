@@ -12,14 +12,24 @@ import (
 )
 
 // isBinaryMediaType reports whether mt is an explicitly binary wire format
-// (such as protobuf over HTTP) whose payloads must be treated as binary even
-// when a particular message happens to consist of valid UTF-8 bytes.
+// (such as protobuf, PDF, archive, opaque octet-stream, or raster/media bytes)
+// whose payloads must be treated as binary even when a particular payload
+// happens to consist only of valid UTF-8 bytes.
 func isBinaryMediaType(mt string) bool {
 	switch mt {
-	case "application/x-protobuf", "application/protobuf", "application/proto", "application/vnd.google.protobuf", "application/grpc", "application/grpc+proto", "application/grpc-web":
+	case "application/x-protobuf", "application/protobuf", "application/proto",
+		"application/vnd.google.protobuf", "application/grpc", "application/grpc+proto", "application/grpc-web",
+		"application/pdf", "application/zip", "application/x-zip-compressed",
+		"application/gzip", "application/x-gzip", "application/octet-stream":
 		return true
 	}
-	return strings.HasSuffix(mt, "+protobuf") || strings.HasSuffix(mt, "+proto")
+	if strings.HasSuffix(mt, "+protobuf") || strings.HasSuffix(mt, "+proto") {
+		return true
+	}
+	if strings.HasPrefix(mt, "image/") && mt != "image/svg+xml" {
+		return true
+	}
+	return strings.HasPrefix(mt, "audio/") || strings.HasPrefix(mt, "video/")
 }
 
 // isBinaryBody reports whether body with lowercased media type mt is treated

@@ -2329,6 +2329,21 @@ func TestStrictHTTP_DynamicVal_EverydayDynamicShapes(t *testing.T) {
 				t.Fatalf("repeated read call %d: status=%d body=%q, want %q", i+1, st, b, want)
 			}
 		}
+
+		// Consume-once GET recording with an app-made ID: call 1 consumes it,
+		// call 2 repeats through the dynamic repeat-read fallback with echoed ID.
+		mOnce := makeDynHTTPMock("job-get-once", http.MethodGet, "api.local", "/v1/once-jobs/"+recU1+"?tenant=alpha", "", "",
+			fmt.Sprintf(`{"id":%q,"once":true}`, recU1), recAt)
+		mOnce.Spec.Metadata[models.MetadataLifetimeKey] = "per-test"
+		mOnce.TestModeInfo.Consume = models.ConsumeOnce
+		mmOnce := stageFilledDynamicMM(t, "tc-shapes-g-once", []*models.Mock{mOnce}, recAt)
+		for i := 0; i < 2; i++ {
+			st, b, _ := sendDynamicRawHTTP(t, h, mmOnce, makeRawReq(http.MethodGet, "api.local", "/v1/once-jobs/"+liveU1+"?tenant=alpha", "", "", nil))
+			want := fmt.Sprintf(`{"id":%q,"once":true}`, liveU1)
+			if st != http.StatusOK || b != want {
+				t.Fatalf("consume-once dynamic repeat call %d: status=%d body=%q, want %q", i+1, st, b, want)
+			}
+		}
 	})
 
 	t.Run("h_same_test_opened_twice_with_other_new_ids", func(t *testing.T) {
@@ -2372,5 +2387,285 @@ func TestStrictHTTP_DynamicVal_EverydayDynamicShapes(t *testing.T) {
 		// Open the SAME test name twice with completely different live UUIDs.
 		runOnce(liveU1)
 		runOnce(liveU2)
+	})
+}
+
+func sendKeepAliveRawHTTP(t *testing.T, h integrations.Integrations, mm integrations.MockMemDb, raws [][]byte) []struct {
+	status int
+	body   string
+} {
+	t.Helper()
+	app, agent := net.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.MockOutgoing(ctx, agent, &models.ConditionalDstCfg{}, mm, models.OutgoingOptions{})
+		_ = agent.Close()
+	}()
+	br := bufio.NewReader(app)
+	out := make([]struct {
+		status int
+		body   string
+	}, 0, len(raws))
+	for i, raw := range raws {
+		if _, err := app.Write(raw); err != nil {
+			_ = app.Close()
+			t.Fatalf("keep-alive write %d: %v (mockOutgoing: %v)", i+1, err, <-done)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			_ = app.Close()
+			t.Fatalf("keep-alive read %d: %v (mockOutgoing: %v)", i+1, err, <-done)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		out = append(out, struct {
+			status int
+			body   string
+		}{status: resp.StatusCode, body: string(b)})
+	}
+	_ = app.Close()
+	<-done
+	return out
+}
+
+func TestStrictHTTP_CombinationsCalendarBinarySessionAndColdCache(t *testing.T) {
+	t0 := time.Now().UTC().Truncate(time.Second)
+	recAt := t0.Add(-5 * time.Minute)
+
+	t.Run("masked_plus_unclear_served_and_third_diff_refused", func(t *testing.T) {
+		// Case 1: Secret-redacted JSON value + unclear cuid -> served with one
+		// notice; changing a third business field is refused.
+		core1, logs1 := observer.New(zap.InfoLevel)
+		h1 := httpint.New(zap.New(core1))
+		mSecret := makeDynHTTPMock("secret-plus-cuid", http.MethodPost, "api.local", "/v1/masked-combo", "application/json",
+			`{"api_key":"[REDACTED]","trace_id":"cjld2cjxh0000qzrmn831i7rn","sku":"book"}`,
+			`{"ok":"secret-combo"}`, recAt)
+		mSecret.Noise = map[string][]string{"[REDACTED]": {}}
+		mm1 := stageFilledDynamicMM(t, "tc-combo-secret-unclear", []*models.Mock{mSecret}, recAt)
+
+		if st, _, _ := sendDynamicRawHTTP(t, h1, mm1, makeRawReq(http.MethodPost, "api.local", "/v1/masked-combo", "application/json",
+			`{"api_key":"sk-live-secret-999","trace_id":"cjld2cjxh0001qzrmn831i9zz","sku":"pen"}`, nil)); st == http.StatusOK {
+			t.Fatalf("secret-redacted + unclear + different sku must be refused, got 200")
+		}
+		st1, b1, _ := sendDynamicRawHTTP(t, h1, mm1, makeRawReq(http.MethodPost, "api.local", "/v1/masked-combo", "application/json",
+			`{"api_key":"sk-live-secret-999","trace_id":"cjld2cjxh0001qzrmn831i9zz","sku":"book"}`, nil))
+		if st1 != http.StatusOK || b1 != `{"ok":"secret-combo"}` {
+			t.Fatalf("secret-redacted + unclear cuid: status=%d body=%q, want 200", st1, b1)
+		}
+		if n := len(logs1.FilterMessage("HTTP replay notice: served recording with an unclear dynamic request value (reported once per set; values omitted)").All()); n != 1 {
+			t.Fatalf("secret-redacted + unclear notices=%d, want 1", n)
+		}
+
+		// Case 2: PII-masked URL path segment (keployPII) + unclear cuid in
+		// JSON body -> served; changing a third field (sku) or a second path
+		// segment is refused.
+		core2, logs2 := observer.New(zap.InfoLevel)
+		h2 := httpint.New(zap.New(core2))
+		mPII := makeDynHTTPMock("pii-plus-cuid", http.MethodPost, "api.local", "/users/masked_alice/orders", "application/json",
+			`{"trace_id":"cjld2cjxh0000qzrmn831i7rn","sku":"book"}`,
+			`{"ok":"pii-combo"}`, recAt)
+		mPII.Spec.Metadata["keployPII"] = "v1:hash"
+		mm2 := stageFilledDynamicMM(t, "tc-combo-pii-unclear", []*models.Mock{mPII}, recAt)
+
+		if st, _, _ := sendDynamicRawHTTP(t, h2, mm2, makeRawReq(http.MethodPost, "api.local", "/users/real_bob/orders", "application/json",
+			`{"trace_id":"cjld2cjxh0001qzrmn831i9zz","sku":"pen"}`, nil)); st == http.StatusOK {
+			t.Fatalf("PII-masked path + unclear + different sku must be refused, got 200")
+		}
+		if st, _, _ := sendDynamicRawHTTP(t, h2, mm2, makeRawReq(http.MethodPost, "api.local", "/accounts/real_bob/orders", "application/json",
+			`{"trace_id":"cjld2cjxh0001qzrmn831i9zz","sku":"book"}`, nil)); st == http.StatusOK {
+			t.Fatalf("PII-masked path with TWO differing static segments must be refused, got 200")
+		}
+		st2, b2, _ := sendDynamicRawHTTP(t, h2, mm2, makeRawReq(http.MethodPost, "api.local", "/users/real_bob/orders", "application/json",
+			`{"trace_id":"cjld2cjxh0001qzrmn831i9zz","sku":"book"}`, nil))
+		if st2 != http.StatusOK || b2 != `{"ok":"pii-combo"}` {
+			t.Fatalf("PII-masked path + unclear cuid: status=%d body=%q, want 200", st2, b2)
+		}
+		if n := len(logs2.FilterMessage("HTTP replay notice: served recording with an unclear dynamic request value (reported once per set; values omitted)").All()); n != 1 {
+			t.Fatalf("PII-masked + unclear notices=%d, want 1", n)
+		}
+	})
+
+	t.Run("binary_pdf_zip_protobuf_image_and_chunked_served_with_one_notice", func(t *testing.T) {
+		cases := []struct {
+			name string
+			ct   string
+			rec  string
+			live string
+		}{
+			{
+				name: "ascii_pdf",
+				ct:   "application/pdf",
+				rec:  "%PDF-1.4\n1 0 obj\n<< /CreationDate (D:20261224100000Z) >>\nendobj\n%%EOF\n",
+				live: "%PDF-1.4\n1 0 obj\n<< /CreationDate (D:20261224193000Z) >>\nendobj\n%%EOF\n",
+			},
+			{
+				name: "zip_archive",
+				ct:   "application/zip",
+				rec:  "PK\x03\x04\x14\x00\x00\x00\x08\x00\xab\xcd\xef\xffrec-zip",
+				live: "PK\x03\x04\x14\x00\x00\x00\x08\x00\x12\x34\x56\xfelive-zip",
+			},
+			{
+				name: "protobuf_wire",
+				ct:   "application/x-protobuf",
+				rec:  "\x0a\x05alpha\x10\x01",
+				live: "\x0a\x04beta\x10\x02",
+			},
+			{
+				name: "png_image",
+				ct:   "image/png",
+				rec:  "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe01",
+				live: "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xfe\xff02",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				core, logs := observer.New(zap.InfoLevel)
+				h := httpint.New(zap.New(core))
+				m1 := makeDynHTTPMock("bin-"+tc.name+"-1", http.MethodPut, "files.local", "/upload/"+tc.name, tc.ct, tc.rec, `{"uploaded":1}`, recAt)
+				m2 := makeDynHTTPMock("bin-"+tc.name+"-2", http.MethodPut, "files.local", "/upload/"+tc.name, tc.ct, tc.rec, `{"uploaded":2}`, recAt.Add(time.Second))
+				mm := stageFilledDynamicMM(t, "tc-bin-"+tc.name, []*models.Mock{m1, m2}, recAt)
+
+				if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "files.local", "/upload/other", tc.ct, tc.live, nil)); st == http.StatusOK {
+					t.Fatalf("%s with wrong path must be refused, got 200", tc.name)
+				}
+				st1, b1, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "files.local", "/upload/"+tc.name, tc.ct, tc.live, nil))
+				st2, b2, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "files.local", "/upload/"+tc.name, tc.ct, tc.live, nil))
+				if st1 != http.StatusOK || b1 != `{"uploaded":1}` || st2 != http.StatusOK || b2 != `{"uploaded":2}` {
+					t.Fatalf("%s binary calls: (%d %q), (%d %q)", tc.name, st1, b1, st2, b2)
+				}
+				if n := len(logs.FilterMessage("binary body differs, not compared").All()); n != 1 {
+					t.Fatalf("%s binary notices=%d, want 1", tc.name, n)
+				}
+			})
+		}
+
+		// Chunked binary upload (Transfer-Encoding: chunked across multiple chunks).
+		coreC, logsC := observer.New(zap.InfoLevel)
+		hC := httpint.New(zap.New(coreC))
+		mChunk := makeDynHTTPMock("bin-chunked-pdf", http.MethodPost, "files.local", "/upload/chunked", "application/pdf",
+			"%PDF-1.4\n%\xe2\xe3\xcf\xd3\nrecorded-chunk-payload\n%%EOF\n", `{"chunked":true}`, recAt)
+		delete(mChunk.Spec.HTTPReq.Header, "Content-Length")
+		mmC := stageFilledDynamicMM(t, "tc-bin-chunked", []*models.Mock{mChunk}, recAt)
+
+		buildChunked := func(urlPath string, chunks []string) []byte {
+			var buf bytes.Buffer
+			buf.WriteString("POST " + urlPath + " HTTP/1.1\r\n")
+			buf.WriteString("Host: files.local\r\n")
+			buf.WriteString("User-Agent: Go-http-client/1.1\r\n")
+			buf.WriteString("Content-Type: application/pdf\r\n")
+			buf.WriteString("Transfer-Encoding: chunked\r\n\r\n")
+			for _, ch := range chunks {
+				fmt.Fprintf(&buf, "%x\r\n%s\r\n", len(ch), ch)
+			}
+			buf.WriteString("0\r\n\r\n")
+			return buf.Bytes()
+		}
+		if st, _, _ := sendDynamicRawHTTP(t, hC, mmC, buildChunked("/upload/wrong", []string{"%PDF-1.4\n", "%\xe2\xe3\xcf\xd3\n", "live-body\n%%EOF\n"})); st == http.StatusOK {
+			t.Fatalf("chunked binary with wrong path must be refused, got 200")
+		}
+		stC, bC, _ := sendDynamicRawHTTP(t, hC, mmC, buildChunked("/upload/chunked", []string{"%PDF-1.4\n", "%\xe2\xe3\xcf\xd3\n", "live-chunk-payload\n%%EOF\n"}))
+		if stC != http.StatusOK || bC != `{"chunked":true}` {
+			t.Fatalf("chunked binary upload: status=%d body=%q, want 200", stC, bC)
+		}
+		if n := len(logsC.FilterMessage("binary body differs, not compared").All()); n != 1 {
+			t.Fatalf("chunked binary notices=%d, want 1", n)
+		}
+	})
+
+	t.Run("calendar_month_and_year_in_path_and_json_key_names", func(t *testing.T) {
+		anchorMid := time.Date(t0.Year(), t0.Month(), 15, 10, 0, 0, 0, time.UTC)
+		recPrevMonth := anchorMid.AddDate(0, -1, 0)
+		wrongMonth := anchorMid.AddDate(0, -4, 0)
+		recMonthTok := recPrevMonth.Format("2006_01")
+		curMonthTok := t0.Format("2006_01")
+		wrongMonthTok := wrongMonth.Format("2006_01")
+
+		coreM, logsM := observer.New(zap.InfoLevel)
+		hM := httpint.New(zap.New(coreM))
+		mMonthPath := makeDynHTTPMock("month-path", http.MethodGet, "analytics.local", "/v1/events_"+recMonthTok+"/summary", "", "", `{"partition":"month"}`, recPrevMonth)
+		mMonthKey := makeDynHTTPMock("month-key", http.MethodPost, "analytics.local", "/v1/partitions", "application/json",
+			fmt.Sprintf(`{"events_%s":{"count":5}}`, recMonthTok), `{"partition":"json-key"}`, recPrevMonth)
+		mmM := stageFilledDynamicMM(t, "tc-cal-month", []*models.Mock{mMonthPath, mMonthKey}, recPrevMonth)
+
+		// Wrong live month -> refused.
+		if st, _, _ := sendDynamicRawHTTP(t, hM, mmM, makeRawReq(http.MethodGet, "analytics.local", "/v1/events_"+wrongMonthTok+"/summary", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("wrong live month events_%s must be refused, got 200", wrongMonthTok)
+		}
+		// Matching recorded month -> current month in URL path -> served as app-minted (zero unclear notices).
+		stMP, bMP, _ := sendDynamicRawHTTP(t, hM, mmM, makeRawReq(http.MethodGet, "analytics.local", "/v1/events_"+curMonthTok+"/summary", "", "", nil))
+		if stMP != http.StatusOK || bMP != `{"partition":"month"}` {
+			t.Fatalf("current month path events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, stMP, bMP)
+		}
+		// Matching recorded month -> current month in JSON object key -> served as app-minted.
+		stMK, bMK, _ := sendDynamicRawHTTP(t, hM, mmM, makeRawReq(http.MethodPost, "analytics.local", "/v1/partitions", "application/json",
+			fmt.Sprintf(`{"events_%s":{"count":5}}`, curMonthTok), nil))
+		if stMK != http.StatusOK || bMK != `{"partition":"json-key"}` {
+			t.Fatalf("current month JSON key events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, stMK, bMK)
+		}
+		if n := len(logsM.FilterMessage("HTTP replay notice: served recording with an unclear dynamic request value (reported once per set; values omitted)").All()); n != 0 {
+			t.Fatalf("calendar month names should classify as app-minted, not unclear (got %d unclear notices)", n)
+		}
+
+		// Year in path segment: prevYear -> current year accepted; wrong year or JSON value year refused.
+		recPrevYear := anchorMid.AddDate(-1, 0, 0)
+		recYearTok := recPrevYear.Format("2006")
+		curYearTok := t0.Format("2006")
+		wrongYearTok := t0.AddDate(3, 0, 0).Format("2006")
+
+		hY := httpint.New(zap.NewNop())
+		mYearPath := makeDynHTTPMock("year-path", http.MethodGet, "analytics.local", "/reports/"+recYearTok+"/annual", "", "", `{"annual":true}`, recPrevYear)
+		mYearVal := makeDynHTTPMock("year-json-val", http.MethodPost, "analytics.local", "/reports/filter", "application/json",
+			fmt.Sprintf(`{"fiscal_year":"%s"}`, recYearTok), `{"filtered":true}`, recPrevYear)
+		mmY := stageFilledDynamicMM(t, "tc-cal-year", []*models.Mock{mYearPath, mYearVal}, recPrevYear)
+
+		if st, _, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodGet, "analytics.local", "/reports/"+wrongYearTok+"/annual", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("wrong live year /reports/%s/annual must be refused, got 200", wrongYearTok)
+		}
+		if st, _, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodPost, "analytics.local", "/reports/filter", "application/json",
+			fmt.Sprintf(`{"fiscal_year":"%s"}`, curYearTok), nil)); st == http.StatusOK {
+			t.Fatalf("changing year in JSON business value must be refused, got 200")
+		}
+		stY, bY, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodGet, "analytics.local", "/reports/"+curYearTok+"/annual", "", "", nil))
+		if stY != http.StatusOK || bY != `{"annual":true}` {
+			t.Fatalf("current year path /reports/%s -> /reports/%s: status=%d body=%q", recYearTok, curYearTok, stY, bY)
+		}
+	})
+
+	t.Run("repeated_read_inside_persistent_session_connection_matches_outside", func(t *testing.T) {
+		sessionHdr := map[string]string{"Cookie": "sid=sess-alpha-1", "Connection": "keep-alive"}
+		makePair := func(testID string) *MockManager {
+			m1 := makeDynHTTPMock("sess-get-1", http.MethodGet, "app.local", "/v1/profile", "", "", `{"step":1}`, recAt)
+			m2 := makeDynHTTPMock("sess-get-2", http.MethodGet, "app.local", "/v1/profile", "", "", `{"step":2}`, recAt.Add(time.Second))
+			m1.Spec.HTTPReq.Header["Cookie"] = "sid=sess-alpha-1"
+			m2.Spec.HTTPReq.Header["Cookie"] = "sid=sess-alpha-1"
+			return stageFilledDynamicMM(t, testID, []*models.Mock{m1, m2}, recAt)
+		}
+
+		// Separate connections (outside persistent session).
+		hSep := httpint.New(zap.NewNop())
+		mmSep := makePair("tc-sess-sep")
+		raw := makeRawReq(http.MethodGet, "app.local", "/v1/profile", "", "", sessionHdr)
+		sepResults := make([]struct {
+			status int
+			body   string
+		}, 3)
+		for i := 0; i < 3; i++ {
+			st, b, _ := sendDynamicRawHTTP(t, hSep, mmSep, raw)
+			sepResults[i].status, sepResults[i].body = st, b
+		}
+
+		// Single persistent keep-alive connection (inside session).
+		hKA := httpint.New(zap.NewNop())
+		mmKA := makePair("tc-sess-ka")
+		kaResults := sendKeepAliveRawHTTP(t, hKA, mmKA, [][]byte{raw, raw, raw})
+
+		for i := 0; i < 3; i++ {
+			if kaResults[i].status != sepResults[i].status || kaResults[i].body != sepResults[i].body {
+				t.Fatalf("repeated READ call %d mismatch: keep-alive=(%d %q) vs separate=(%d %q)",
+					i+1, kaResults[i].status, kaResults[i].body, sepResults[i].status, sepResults[i].body)
+			}
+		}
 	})
 }
