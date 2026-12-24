@@ -211,12 +211,12 @@ func querySigOf(sig string) string {
 // learns MySQL noise there: the drifted recording is never served, so
 // detect-on-serve never sees it, and the proven switch's learn round does
 // not cover MySQL.
-const exactDriftNextSteps = "Each recording of this statement was made with other parameters (the listed fields), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, mark the listed field as noise, written as listed, in keploy.yml, under test.globalNoise.global.requestBody: {\"body.parameters.0.value\": []}. Or, for one recording, add it to the noise.req list of the recording's document in mocks.yaml. Otherwise the call changed since it was recorded: re-record the test."
+const exactDriftNextSteps = "Each recording of this statement was made with other parameters (the listed fields), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, first narrow noise to this recording by adding the listed field to the noise.req list of the recording's document in mocks.yaml (or use a value pattern such as a UUID regex). To ignore it globally, add it in keploy.yml, under test.globalNoise.global.requestBody: {\"body.parameters.0.value\": []} (note: global noise applies to every statement in every set). Otherwise the call changed since it was recorded: re-record the test."
 
 // exactLiteralNextSteps is the same, for a COM_QUERY whose inline literals,
 // or the query attributes its statement reads, drifted
 // (strictGate.allowsLiterals).
-const exactLiteralNextSteps = "Each recording of this statement was made with other inline literals or query attributes (the listed fields; literals by position), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, mark the listed field as noise, written as listed, in keploy.yml, under test.globalNoise.global.requestBody: {\"body.query.literals.0\": []}. Or, for one recording, add it to the noise.req list of the recording's document in mocks.yaml. Otherwise the call changed since it was recorded: re-record the test."
+const exactLiteralNextSteps = "Each recording of this statement was made with other inline literals or query attributes (the listed fields; literals by position), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, first narrow noise to this recording by adding the listed field to the noise.req list of the recording's document in mocks.yaml (or use a value pattern such as a UUID regex). To ignore it globally, add it in keploy.yml, under test.globalNoise.global.requestBody: {\"body.query.literals.0\": []} (note: global noise applies to every statement in every set). Otherwise the call changed since it was recorded: re-record the test."
 
 // sameQueryStructure reports whether two statements parse to the same tree
 // shape (getQueryStructure: identifier-blind). Neither parsing is no.
@@ -597,9 +597,6 @@ const restagedCommandNote = "keploy replay staged a test set again while it deci
 
 // matchCommandWith is matchCommand with test options.
 func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *schemanoise.Engine, userBodyNoise map[string][]string, opts matchOptions) (*mysql.Response, bool, *mockMiss, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return nil, false, nil, ctx.Err()
-	}
 	// Precompute string constants once (avoid frequent map lookups)
 	var (
 		sCOM_QUIT       = mysql.CommandStatusToString(mysql.COM_QUIT)
@@ -616,9 +613,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		sCOM_STMT_SLD   = mysql.CommandStatusToString(mysql.COM_STMT_SEND_LONG_DATA)
 	)
 
-	// Fast path: QUIT may have no mock
+	// Fast path: QUIT always ends the connection cleanly (even if ctx was
+	// canceled during shutdown).
 	if req.Header.Type == sCOM_QUIT {
 		return nil, false, nil, io.EOF
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, nil, ctx.Err()
 	}
 
 	// Hold the in-flight window guard from before EnsureWindowCohort /
@@ -1205,7 +1206,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				if act, _ := req.Message.(*mysql.StmtExecutePacket); act != nil && !liveExec.readsAttributes && len(userBodyNoise) == 0 {
 					if pk, ok := executeParamKey(stmtFold, executeOwnParameters(act, liveExecParams)); ok {
 						execParamKey = pk
-						execParamSkipKey = keyExecuteParamSkip + stmtFold
+						execParamSkipKey = executeParamSkipKey(stmtFold)
 						execFallbackKey = execKey
 					}
 				}
@@ -1759,6 +1760,15 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		paramsOnlyResp       *mysql.Response
 		paramsOnlyMock       *models.Mock
 
+		// lostExactOwn*: under exact matching, an older recording whose
+		// statement is lost (expectedQuery == "") is treated as unknown, not
+		// different: if no recording of the live statement fits and exactly
+		// one of the open test's own lost-statement recordings has equal
+		// parameters, it answers with one per-set notice; if two fit, refuse.
+		lostExactOwnResp  *mysql.Response
+		lostExactOwnMock  *models.Mock
+		lostExactOwnCount int
+
 		// COM_QUERY in-window preference (parity with the COM_STMT_EXECUTE
 		// branch from #4235). A parameterless statement (Spring
 		// JdbcTemplate without bind args → COM_QUERY, not a prepared
@@ -2275,12 +2285,19 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						inWindow := testsOwn(mock)
 						switch {
 						case expectedQuery == "" && sameStatementOnly && liveStmtQuery != "":
-							// Under exact serving a recording whose
-							// statement is lost does not answer a command
-							// whose statement is known: equal parameters
-							// do not make it the same statement
-							// (sameStatementOnly). It is the nearest for
-							// the miss report.
+							// Older recording whose statement was lost: treat
+							// as unknown rather than different. Track the open
+							// test's own exact-parameter matches so a unique
+							// fit can answer if no known-statement recording
+							// fits (while >=2 fits stay refused as ambiguous).
+							if inWindow {
+								if lostExactOwnMock == nil {
+									lostExactOwnResp, lostExactOwnMock = &mock.Spec.MySQLResponses[0], mock
+									lostExactOwnCount = 1
+								} else if mock != lostExactOwnMock && (mock.Name == "" || mock.Name != lostExactOwnMock.Name) {
+									lostExactOwnCount++
+								}
+							}
 							if bestPartialMock == nil {
 								bestPartialMock, bestPartialQuery = mock, ""
 							}
@@ -2513,6 +2530,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		defExecRespTest, defExecMockTest = nil, nil
 		paramsOnlyRespWindow, paramsOnlyMockWindow = nil, nil
 		paramsOnlyResp, paramsOnlyMock = nil, nil
+		lostExactOwnResp, lostExactOwnMock, lostExactOwnCount = nil, nil, 0
 		queryExactResp, queryExactMock = nil, nil
 		unknownStatements = nil
 		mysqlCandidates = 0
@@ -2663,6 +2681,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			matchedResp, matchedMock = chosenResp, chosenMock
 		} else if matchedMock = fallbacks.scorePick(); matchedMock != nil {
 			matchedResp = recordedResponse(matchedMock)
+		} else if sameStatementOnly && lostExactOwnCount == 1 && lostExactOwnMock != nil {
+			matchedResp, matchedMock = lostExactOwnResp, lostExactOwnMock
+			noticeLostStatementOnce(logger, mockDb, lostExactOwnMock.Name, liveStmtQuery)
 		} else {
 			// A miss: its report reads the gate's diagnostics as the walk
 			// gave them.
@@ -2685,7 +2706,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// mock answers at all is the miss below, which names them too.)
 	var lost []*models.Mock
 	if req.Header.Type == sCOM_STMT_EXEC && !stmtMatched && len(unknownStatements) > 0 &&
-		(matchedMock == nil || (!mockInCurrentWindow(matchedMock) && matchedMock != defExecMock && matchedMock != defExecMockTest)) {
+		(matchedMock == nil || (!mockInCurrentWindow(matchedMock) && matchedMock != defExecMock && matchedMock != defExecMockTest && matchedMock != lostExactOwnMock)) {
 		var err error
 		if lost, err = lostStatements(unknownStatements); err != nil {
 			return nil, false, nil, err
@@ -4727,39 +4748,6 @@ func equalPayloadLength(expected, actual mysql.PacketBundle) int {
 	return 0
 }
 
-// maskSQLLiterals returns the statement with every inline literal VALUE replaced
-// by a type-tagged placeholder, leaving keywords, identifiers and punctuation
-// exactly as they were.
-//
-//	SELECT id FROM customers WHERE id = 'a3f...'   ->  SELECT id FROM customers WHERE id = ?s
-//	SELECT id FROM customers WHERE id = 'b71...'   ->  SELECT id FROM customers WHERE id = ?s
-//
-// This is the last-resort tier for a client that inlines its literals instead of
-// binding them: the same statement re-issued with a freshly generated id is the
-// same statement, and refusing to serve it tears the connection down.
-//
-// It is emphatically NOT a general similarity measure, and the two things it
-// keeps are what make it safe:
-//
-//   - IDENTIFIERS survive, so "SHOW FULL FIELDS FROM `invoices`" can never be
-//     answered by "... FROM `couriers`". This is the failure that byte-length
-//     scoring used to cause. Double-quoted tokens count as identifiers here
-//     precisely to keep this true under ANSI_QUOTES — see the case below.
-//   - The literal's TYPE survives (?s vs ?n), so "x = 1" and "x = '1'" stay
-//     distinct — MySQL does not treat them alike.
-//
-// What it does NOT preserve is WHICH rows the statement selects: "LIMIT 10" and
-// "LIMIT 20", "OFFSET 0" and "OFFSET 200", "status = 'active'" and
-// "status = 'deleted'" all mask alike. That is inherent to the tier — its whole
-// purpose is to serve a statement whose literal drifted — but it means a
-// paginated read can be answered with a different page's rows when the exact
-// recording is absent. It is why this tier is last, never definitive, and
-// scored below every tier that identifies a statement outright.
-//
-// It is computed lexically, with no SQL parser, deliberately: a parser renders
-// statements it does not model to a constant string, which would make unrelated
-// statements compare equal. Anything this scanner is unsure of is copied
-// verbatim, so ambiguity fails toward "no match" rather than a false one.
 // isDMLIdentity reports whether a statement identity is a DML statement
 // (INSERT, REPLACE, UPDATE, DELETE) with exact parity to vitess
 // sqlparser.IsDML, avoiding per-candidate strings.ToLower allocations on the
@@ -4874,6 +4862,39 @@ func maskedLiteralsEqual(sql, targetMasked string) bool {
 	return pos == len(targetMasked)
 }
 
+// maskSQLLiterals returns the statement with every inline literal VALUE replaced
+// by a type-tagged placeholder, leaving keywords, identifiers and punctuation
+// exactly as they were.
+//
+//	SELECT id FROM customers WHERE id = 'a3f...'   ->  SELECT id FROM customers WHERE id = ?s
+//	SELECT id FROM customers WHERE id = 'b71...'   ->  SELECT id FROM customers WHERE id = ?s
+//
+// This is the last-resort tier for a client that inlines its literals instead of
+// binding them: the same statement re-issued with a freshly generated id is the
+// same statement, and refusing to serve it tears the connection down.
+//
+// It is emphatically NOT a general similarity measure, and the two things it
+// keeps are what make it safe:
+//
+//   - IDENTIFIERS survive, so "SHOW FULL FIELDS FROM `invoices`" can never be
+//     answered by "... FROM `couriers`". This is the failure that byte-length
+//     scoring used to cause. Double-quoted tokens count as identifiers here
+//     precisely to keep this true under ANSI_QUOTES — see the case below.
+//   - The literal's TYPE survives (?s vs ?n), so "x = 1" and "x = '1'" stay
+//     distinct — MySQL does not treat them alike.
+//
+// What it does NOT preserve is WHICH rows the statement selects: "LIMIT 10" and
+// "LIMIT 20", "OFFSET 0" and "OFFSET 200", "status = 'active'" and
+// "status = 'deleted'" all mask alike. That is inherent to the tier — its whole
+// purpose is to serve a statement whose literal drifted — but it means a
+// paginated read can be answered with a different page's rows when the exact
+// recording is absent. It is why this tier is last, never definitive, and
+// scored below every tier that identifies a statement outright.
+//
+// It is computed lexically, with no SQL parser, deliberately: a parser renders
+// statements it does not model to a constant string, which would make unrelated
+// statements compare equal. Anything this scanner is unsure of is copied
+// verbatim, so ambiguity fails toward "no match" rather than a false one.
 func maskSQLLiterals(sql string) string {
 	var b strings.Builder
 	b.Grow(len(sql))
@@ -5364,4 +5385,45 @@ func (ev *prepEvidenceIndex) findLost(ctx context.Context, unknown []*models.Moc
 		}
 	}
 	return out, nil
+}
+
+type lostStmtNoticeSlot struct{}
+
+type mysqlPerSetNoticeState struct {
+	noticed atomic.Bool
+}
+
+// noticeLostStatementOnce logs at most one Warn per test set when exact
+// matching answers a COM_STMT_EXECUTE from a unique older recording whose
+// prepared statement SQL was lost, and logs later serves at Debug.
+func noticeLostStatementOnce(logger *zap.Logger, mockDb integrations.MockMemDb, mockName, liveQuery string) {
+	if logger == nil {
+		return
+	}
+	first := true
+	if v, ok := integrations.Keep(mockDb, lostStmtNoticeSlot{}, func() any {
+		return &mysqlPerSetNoticeState{}
+	}); ok {
+		if st, ok := v.(*mysqlPerSetNoticeState); ok {
+			if st.noticed.CompareAndSwap(false, true) {
+				integrations.WhenRestaged(mockDb, lostStmtNoticeSlot{}, func() {
+					st.noticed.Store(false)
+				})
+				first = true
+			} else {
+				first = false
+			}
+		}
+	}
+	fields := []zap.Field{
+		zap.String("mockName", mockName),
+		zap.String("statement", sqlLogShape(liveQuery)),
+	}
+	if first {
+		logger.Warn("mysql replay notice: served older recording whose prepared statement SQL was lost (unique exact-parameter fit in open test; reported once per test set)", fields...)
+		return
+	}
+	if ce := logger.Check(zap.DebugLevel, "mysql replay: served older recording whose prepared statement SQL was lost"); ce != nil {
+		ce.Write(fields...)
+	}
 }

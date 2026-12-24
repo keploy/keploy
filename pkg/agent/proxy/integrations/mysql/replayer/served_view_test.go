@@ -173,7 +173,7 @@ func longDataReq(id uint32, data string) mysql.Request {
 // Under default exact matching (provenswitch.ExactMatching always on), the
 // command phase states the recorded serve even when KEPLOY_PROVEN is unset or
 // 0, while returning the connection's next statement id.
-func TestAMySQLServeStatesNothingWithTheSwitchOff(t *testing.T) {
+func TestAMySQLServeStatesUnderDefaultExact(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "0")
 	const query = "SELECT v FROM kv WHERE id = ?"
 	at := diffBase.Add(time.Millisecond)
