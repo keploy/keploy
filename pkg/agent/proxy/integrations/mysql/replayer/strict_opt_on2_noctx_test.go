@@ -127,9 +127,9 @@ func TestStrictOpt_ExecuteParamKeyCrossTypeAndSkipSentinel(t *testing.T) {
 		t.Fatalf("string vs numeric param keys must stay distinct")
 	}
 	noisyMock := &models.Mock{
-		Kind: models.MySQL,
+		Kind:  models.MySQL,
+		Noise: []string{"body.parameters.0"},
 		Spec: models.MockSpec{
-			ReqBodyNoise: map[string][]string{"body.parameters.0": {}},
 			MySQLRequests: []mysql.Request{{
 				PacketBundle: mysql.PacketBundle{
 					Header:  &mysql.PacketInfo{Type: comStmtExecute},
@@ -140,7 +140,7 @@ func TestStrictOpt_ExecuteParamKeyCrossTypeAndSkipSentinel(t *testing.T) {
 		},
 	}
 	keys := executeParamKeys(noisyMock)
-	wantSkip := keyExecuteParamSkip + foldKey("SELECT v FROM t WHERE id = ?")
+	wantSkip := executeParamSkipKey(foldKey("SELECT v FROM t WHERE id = ?"))
 	if len(keys) != 1 || keys[0] != wantSkip {
 		t.Fatalf("noisy mock executeParamKeys = %v, want [%q]", keys, wantSkip)
 	}
@@ -168,11 +168,13 @@ func TestStrictOpt_ExecuteParamKeyCrossTypeAndSkipSentinel(t *testing.T) {
 		t.Fatalf("double-rounding int64 mock executeParamKeys = %v, want [%q]", got, wantSkip)
 	}
 
-	// Clocks and Variables must also set the skip sentinel.
+	// Runtime learned ReqBodyNoise / Clocks must keep the exact same hashed
+	// index key so mutating learned noise does not trigger index rebuilds.
 	clockMock := &models.Mock{
 		Kind: models.MySQL,
 		Spec: models.MockSpec{
-			Clocks: map[string]models.ClockOffset{"body.parameters.0.value": {}},
+			ReqBodyNoise: map[string][]string{"body.parameters.0": {}},
+			Clocks:       map[string]models.ClockOffset{"body.parameters.0.value": {}},
 			MySQLRequests: []mysql.Request{{
 				PacketBundle: mysql.PacketBundle{
 					Header:  &mysql.PacketInfo{Type: comStmtExecute},
@@ -182,8 +184,12 @@ func TestStrictOpt_ExecuteParamKeyCrossTypeAndSkipSentinel(t *testing.T) {
 			}},
 		},
 	}
-	if got := executeParamKeys(clockMock); len(got) != 1 || got[0] != wantSkip {
-		t.Fatalf("clock mock executeParamKeys = %v, want [%q]", got, wantSkip)
+	wantExactKey, _ := executeParamKey(foldKey("SELECT v FROM t WHERE id = ?"), []mysql.Parameter{{Value: "x"}})
+	if got := executeParamKeys(clockMock); len(got) != 1 || got[0] != wantExactKey {
+		t.Fatalf("learned-noise mock executeParamKeys = %v, want [%q]", got, wantExactKey)
+	}
+	if len(wantExactKey) > 64 {
+		t.Fatalf("executeParamKey len = %d, want compact 128-bit hashed key <= 64 bytes", len(wantExactKey))
 	}
 }
 
@@ -308,7 +314,7 @@ func TestStrictOpt_ExecuteParamKeysSkipsUnnamedTrailingQueryAttributeAndLegacy(t
 				},
 			}
 			keys := executeParamKeys(m)
-			wantSkip := keyExecuteParamSkip + foldKey(sqlStatementIdentity(tc.sql))
+			wantSkip := executeParamSkipKey(foldKey(sqlStatementIdentity(tc.sql)))
 			if len(keys) != 1 || keys[0] != wantSkip {
 				t.Fatalf("executeParamKeys(%q) = %v, want [%q]", tc.sql, keys, wantSkip)
 			}
@@ -336,7 +342,7 @@ func TestStrictOpt_ExecuteParamKeysSkipsUnnamedTrailingQueryAttributeAndLegacy(t
 			}},
 		},
 	}
-	wantLegacySkip := keyExecuteParamSkip + foldKey(sqlStatementIdentity(legacySQL))
+	wantLegacySkip := executeParamSkipKey(foldKey(sqlStatementIdentity(legacySQL)))
 	if keys := executeParamKeys(legacyMock); len(keys) != 1 || keys[0] != wantLegacySkip {
 		t.Fatalf("executeParamKeys(legacyRecorded) = %v, want [%q]", keys, wantLegacySkip)
 	}

@@ -1,6 +1,8 @@
 package replayer
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
 	"slices"
 	"strconv"
@@ -395,24 +397,35 @@ func execParamsHash(params []mysql.Parameter) (uint64, bool) {
 	return h, true
 }
 
+func stmtFoldHash128(stmtFold string) string {
+	sum := sha256.Sum256([]byte(stmtFold))
+	return hex.EncodeToString(sum[:16])
+}
+
+func executeParamSkipKey(stmtFold string) string {
+	return keyExecuteParamSkip + stmtFoldHash128(stmtFold)
+}
+
 func executeParamKey(stmtFold string, params []mysql.Parameter) (string, bool) {
 	h, ok := execParamsHash(params)
 	if !ok {
 		return "", false
 	}
-	return keyExecuteParam + stmtFold + "\x00" + strconv.FormatUint(h, 16), true
+	return keyExecuteParam + stmtFoldHash128(stmtFold) + "\x00" + strconv.FormatUint(h, 16), true
 }
 
 // executeParamKeys is executeParamIndex's Keys: files each non-noisy,
-// non-legacy COM_STMT_EXECUTE with a stored query under its (statement,
-// parameter-hash) bucket, or under keyExecuteParamSkip+stmtFold when any
-// noise, legacy format, query attribute (named or unnamed), or custom value
-// requires scanning executeIndex in full.
+// non-legacy COM_STMT_EXECUTE with a stored query under its (statement-hash,
+// parameter-hash) bucket, or under executeParamSkipKey(stmtFold) when m.Noise,
+// legacy format, query attribute (named or unnamed), or custom value requires
+// scanning executeIndex in full. Learned ReqBodyNoise, Clocks, and Variables
+// never alter exact parameter equality and are omitted from the key so runtime
+// noise updates do not trigger index rebuilds.
 func executeParamKeys(m *models.Mock) []string {
 	if m == nil || m.Kind != models.MySQL {
 		return nil
 	}
-	hasNoise := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.Variables) > 0
+	hasNoise := len(m.Noise) > 0
 	var keys []string
 	for i := range m.Spec.MySQLRequests {
 		r := &m.Spec.MySQLRequests[i]
@@ -431,13 +444,13 @@ func executeParamKeys(m *models.Mock) []string {
 		stmtFold := foldKey(stmtID)
 		if hasNoise || legacyRecorded(ep) || readsQueryAttributes(q) ||
 			(ep.NewParamsBindFlag == 1 && (executeAttributesFrom(ep, -1) != len(ep.Parameters) || len(ep.Parameters) > countSQLPlaceholders(stmtID))) {
-			keys = appendKey(keys, keyExecuteParamSkip+stmtFold)
+			keys = appendKey(keys, executeParamSkipKey(stmtFold))
 			continue
 		}
 		if k, ok := executeParamKey(stmtFold, ep.Parameters); ok {
 			keys = appendKey(keys, k)
 		} else {
-			keys = appendKey(keys, keyExecuteParamSkip+stmtFold)
+			keys = appendKey(keys, executeParamSkipKey(stmtFold))
 		}
 	}
 	return keys

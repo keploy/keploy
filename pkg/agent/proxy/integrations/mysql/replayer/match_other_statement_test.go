@@ -156,8 +156,12 @@ func TestAnExecuteOfAStatementNoRecordingRanIsAMiss(t *testing.T) {
 	t.Run("a recording whose statement is lost", func(t *testing.T) {
 		runOtherStatementCases(t, []*models.Mock{lost}, []*models.Mock{lost}, []otherStatementCase{
 			{name: "other parameters", stmts: stmts(otherQuery), req: executeReq(2, "5"), notExact: "exec-lost-8"},
-			{name: "its parameters", stmts: stmts(otherQuery), req: executeReq(2, "8"), notExact: "exec-lost-8", nearest: "exec-lost-8"},
+			{name: "its parameters", stmts: stmts(otherQuery), req: executeReq(2, "8"), exact: "exec-lost-8", notExact: "exec-lost-8"},
 			{name: "its parameters, the command's statement unknown too", stmts: stmts(otherQuery), req: executeReq(3, "8"), exact: "exec-lost-8", notExact: "exec-lost-8"},
+		})
+		lostDup := diffMock("exec-lost-8-dup", "c1", []mysql.Request{executeReq(1, "8")}, diffBase.Add(4*time.Millisecond), models.LifetimePerTest, "mocks")
+		runOtherStatementCases(t, []*models.Mock{lost, lostDup}, []*models.Mock{lost, lostDup}, []otherStatementCase{
+			{name: "two lost recordings fit (ambiguous refused)", stmts: stmts(otherQuery), req: executeReq(2, "8"), notExact: "exec-lost-8", nearest: "exec-lost-8"},
 		})
 	})
 	// A parameter that differs is noise: configured, or learned on the
@@ -209,14 +213,15 @@ func TestAnExecuteWithOtherParametersSaysWhichDrifted(t *testing.T) {
 // auto-replay will.
 func checkHowToMarkNoise(t *testing.T, miss, example string) {
 	t.Helper()
+	singleRec := "adding the listed field to the noise.req list of the recording's document in mocks.yaml"
 	configured := "in keploy.yml, under test.globalNoise.global.requestBody: {"
-	for _, want := range []string{configured, example + `": []}`, "add it to the noise.req list of the recording's document in mocks.yaml", "re-record the test"} {
+	for _, want := range []string{singleRec, configured, example + `": []}`, "applies to every statement", "re-record the test"} {
 		if !strings.Contains(miss, want) {
 			t.Errorf("the miss (%s) does not say %q", miss, want)
 		}
 	}
-	if i, j := strings.Index(miss, configured), strings.Index(miss, "mocks.yaml"); i < 0 || j < i {
-		t.Errorf("the miss (%s) does not name configured noise in keploy.yml before the recording's mocks.yaml", miss)
+	if i, j := strings.Index(miss, singleRec), strings.Index(miss, configured); i < 0 || j < i {
+		t.Errorf("the miss (%s) does not name single-recording noise.req in mocks.yaml before global keploy.yml noise", miss)
 	}
 	if strings.Contains(miss, "auto-replay") {
 		t.Errorf("the miss (%s) says an auto-replay learns the field: nothing learns MySQL noise under exact serving", miss)

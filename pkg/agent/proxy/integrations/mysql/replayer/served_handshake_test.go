@@ -389,7 +389,7 @@ func TestAMySQLHandshakeOverTLSStatesTheViewItGave(t *testing.T) {
 // Under default exact matching (provenswitch.ExactMatching always on), the
 // connection phase states the handshake's live view even when KEPLOY_PROVEN is
 // unset or 0, over TLS as well.
-func TestAMySQLHandshakeStatesNothingWithTheSwitchOff(t *testing.T) {
+func TestAMySQLHandshakeStatesUnderDefaultExact(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "0")
 	for _, overTLS := range []bool{false, true} {
 		served := recordedLogin(t, replayer.HandshakeMockForTest(), withPid("6801"))
