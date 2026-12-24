@@ -3913,13 +3913,12 @@ func TestCounterpartGate_OnDiskPhaseFirstCachingBatchCtxAndSpeed(t *testing.T) {
 				}},
 			},
 		}
-		src := &failingOnDiskSource{
+		src := &batchCountingPayloadSource{
 			byName: map[string]*models.Mock{
 				goodA.Name:     goodA.ShallowCopy(),
 				mysqlGood.Name: mysqlGood.ShallowCopy(),
 			},
 			failName: mysqlBad.Name,
-			failErr:  errors.New("disk read failed"),
 		}
 		for _, m := range []*models.Mock{goodA, mysqlGood, mysqlBad} {
 			m.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name})
