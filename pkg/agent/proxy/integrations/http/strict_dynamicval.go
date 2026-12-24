@@ -308,6 +308,20 @@ func (h *HTTP) strictDynamicValServe(
 		if len(diffs) == 0 {
 			continue
 		}
+		// If a recording matched every non-clock field and was rejected solely
+		// for a declared clock-rule violation, refuse the call rather than
+		// letting a different recording bypass the clock check via unclear
+		// matching.
+		onlyClockDiffs := true
+		for _, f := range diffs {
+			if !f.clock {
+				onlyClockDiffs = false
+				break
+			}
+		}
+		if onlyClockDiffs {
+			return nil, nil, false, nil
+		}
 		if !hasCached && near != nil && routeMatches(diffs) {
 			c := nearest{mock: m, diffs: diffs, route: true}
 			if c.closerThan(*near) {
@@ -602,6 +616,20 @@ func (h *HTTP) strictDynamicRepeatRead(
 		diffs := strictDiff(ctx, input, live, m, n)
 		if len(diffs) == 0 {
 			continue
+		}
+		// If a recording matched every non-clock field and was rejected solely
+		// for a declared clock-rule violation, refuse the call rather than
+		// letting a different recording bypass the clock check via unclear
+		// matching.
+		onlyClockDiffs := true
+		for _, f := range diffs {
+			if !f.clock {
+				onlyClockDiffs = false
+				break
+			}
+		}
+		if onlyClockDiffs {
+			return nil, nil, false, nil
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
@@ -1107,17 +1135,6 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.inNestedText = false
 			return ok
 		}
-		// Refuse identical-skeleton names/tokens differing only in 1-2 short
-		// ASCII digit runs (under 5 digits, e.g. tenant_17/tenant_42,
-		// events_2020_01/events_2020_02, c1/c2, n1/n2) while keeping 5+ digit
-		// names/tokens and date/time values unclear (served with one notice).
-		if reason != "unrecognized date or time value" &&
-			reason != "recording has no request time" &&
-			reason != "unrecognized epoch timestamp value" &&
-			!isTimestampLikeString(recVal) && !isTimestampLikeString(liveVal) &&
-			differOnlyInShortDigits(recVal, liveVal) {
-			return false
-		}
 		// Trust dynamicval's VerdictUnclear directly (no custom post-dynamicval
 		// value filter): serve with one per-set notice.
 		s.noteUnclear(fieldPath, reason)
@@ -1485,12 +1502,19 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 		if urlNoiseClassMismatch(urlNoise, recRem[0], liveRem[0]) {
 			return false
 		}
+		if sameURLNoiseClass(urlNoise, recRem[0], liveRem[0]) {
+			s.addField(fieldPath, recRem[0])
+			return true
+		}
 		return s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
 	}
 	canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
 	matchedEdges, ok := matchBipartiteOutcomes(len(recRem), len(liveRem), func(ri, lj int) dynMatchOutcome {
 		if urlNoiseClassMismatch(urlNoise, recRem[ri], liveRem[lj]) {
 			return dynMatchOutcome{}
+		}
+		if sameURLNoiseClass(urlNoise, recRem[ri], liveRem[lj]) {
+			return dynMatchOutcome{matched: true, liveIdx: lj, dynDiffs: 1}
 		}
 		probe := &dynamicEvalState{
 			ctx:             s.ctx,
@@ -1515,11 +1539,27 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 	}
 	for ri := range recRem {
 		lj := matchedEdges[ri].liveIdx
+		if sameURLNoiseClass(urlNoise, recRem[ri], liveRem[lj]) {
+			s.addField(fieldPath, recRem[ri])
+			continue
+		}
 		if !s.evalValuePair(fieldPath, recRem[ri], liveRem[lj], opts, bindings) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameURLNoiseClass(urlNoise []*regexp.Regexp, recVal, liveVal string) bool {
+	if len(urlNoise) == 0 || recVal == liveVal {
+		return false
+	}
+	for _, re := range urlNoise {
+		if re != nil && re.MatchString(recVal) && re.MatchString(liveVal) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *dynamicEvalState) evalPathSegments(ctx context.Context, recPath, livePath string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -1566,7 +1606,7 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 		if _, envOK := envrewrite.MatchValue(ctx, recSegs[i], liveSegs[i]); envOK {
 			continue
 		}
-		if k != nil && segIdx >= 0 && segIdx < len(recURLPath.segs) && segIdx < len(liveURLPath.segs) {
+		if k != nil && len(k.clocks) == 0 && segIdx >= 0 && segIdx < len(recURLPath.segs) && segIdx < len(liveURLPath.segs) {
 			if k.segmentMayDiffer(segIdx, recURLPath, liveURLPath, read) {
 				continue
 			}
@@ -1687,14 +1727,21 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 	return s.evalValuePair(fieldPath, recSeg, liveSeg, opts, bindings)
 }
 
-// differOnlyInShortDigits reports whether two non-equal names share the exact
-// same non-digit skeleton and differ only in one or two short ASCII digit runs
-// (fewer than 5 digits on both sides), such as "tenant_17" vs "tenant_42" or
-// "events_2020_01" vs "events_2020_02". Plain numbers of 5+ digits in a name
-// (such as "batch_12345" vs "batch_67890") return false so they remain unclear
-// and are served with one notice.
+// differOnlyInShortDigits reports whether two non-equal identifier names share
+// the exact same non-digit skeleton and differ only in one or two short ASCII
+// digit runs (fewer than 5 digits on both sides), such as "tenant_17" vs
+// "tenant_42" or "events_2020_01" vs "events_2020_02". Plain numbers of 5+
+// digits in a name (such as "batch_12345" vs "batch_67890"), strings with
+// whitespace, embedded ISO dates/clock times, or duration units ("42ms"/"87ms")
+// return false so they remain unclear and are served with one notice.
 func differOnlyInShortDigits(a, b string) bool {
 	if a == "" || b == "" || a == b {
+		return false
+	}
+	if strings.ContainsAny(a, " \t\r\n:") || strings.ContainsAny(b, " \t\r\n:") {
+		return false
+	}
+	if hasEmbeddedISODate(a) || hasEmbeddedISODate(b) || isDurationLiteral(a) || isDurationLiteral(b) {
 		return false
 	}
 	ia, ib := 0, 0
@@ -1760,6 +1807,31 @@ func differOnlyInShortDigits(a, b string) bool {
 	// Single-letter version prefix (e.g. "v1" vs "v2"): allow only a single
 	// leading ASCII letter followed by one differing short digit run.
 	return diffRuns == 1 && letterCount == 1 && ((a[0] >= 'a' && a[0] <= 'z') || (a[0] >= 'A' && a[0] <= 'Z'))
+}
+
+func hasEmbeddedISODate(s string) bool {
+	for i := 0; i+10 <= len(s); i++ {
+		if s[i+4] == '-' && s[i+7] == '-' &&
+			isAllASCIIDigits(s[i:i+4]) && isAllASCIIDigits(s[i+5:i+7]) && isAllASCIIDigits(s[i+8:i+10]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDurationLiteral(s string) bool {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 || i == len(s) {
+		return false
+	}
+	switch s[i:] {
+	case "ns", "us", "ms", "s", "m", "h":
+		return true
+	}
+	return false
 }
 
 func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -2014,22 +2086,6 @@ func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore stri
 		}
 	}
 	return r, l, changed
-}
-
-func isAlnumASCII(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isDigit := c >= '0' && c <= '9'
-		isLower := c >= 'a' && c <= 'z'
-		isUpper := c >= 'A' && c <= 'Z'
-		if !isDigit && !isLower && !isUpper {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -3288,14 +3344,35 @@ func evalCalendarMonthOrYearName(recName, liveName string, recAt, now time.Time)
 	}
 	// If both names end with a delimiter-bounded calendar month token
 	// (e.g. "v2_2020_01" vs "events_2020_02", or "orders_2026_11" vs
-	// "users_2026_12") with DIFFERENT prefixes, treat as a calendar table/name
-	// mismatch so one named partition never answers another.
+	// "users_2026_12") with DIFFERENT static/short-digit prefixes, treat as a
+	// calendar table/name mismatch so one named partition never answers another,
+	// while dynamic prefixes (e.g. "<uuid>_2026_12" or "batch_12345_2026_12")
+	// fall through to dynamicval.
 	if rp, rt, rok := splitTrailingCalendarMonth(recName); rok {
 		if lp, lt, lok := splitTrailingCalendarMonth(liveName); lok && rp != lp && rt != "" && lt != "" {
-			return calMismatch
+			if isStaticCalendarPrefixDiff(rp, lp) {
+				return calMismatch
+			}
 		}
 	}
 	return calNotCalendar
+}
+
+func isStaticCalendarPrefixDiff(rp, lp string) bool {
+	if rp == "" || lp == "" || rp == lp {
+		return false
+	}
+	if v, _, _ := dynamicval.MatchValueVerdict(rp, lp, dynamicval.Options{}); v == dynamicval.VerdictDifferent {
+		return true
+	}
+	if differOnlyInShortDigits(rp, lp) {
+		return true
+	}
+	// Static short version prefix vs static word prefix (e.g. "v2" vs "events").
+	isShortVer := func(s string) bool {
+		return len(s) >= 2 && len(s) <= 4 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && isAllASCIIDigits(s[1:])
+	}
+	return (isShortVer(rp) && isLabelWord(lp)) || (isShortVer(lp) && isLabelWord(rp))
 }
 
 func splitTrailingCalendarMonth(name string) (prefix, token string, ok bool) {

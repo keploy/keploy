@@ -561,6 +561,10 @@ func TestHTTPWindowBackstop_GiantCohortEdgeCases_ZeroResident_HasVar_ExactView_C
 			unlimMM.SetMocksWithWindow(nil, buildPool(), models.BaseTime, base.Add(2*time.Hour))
 
 			winMM, _ := buildGiant(t, buildPool(), base.Add(4150*time.Millisecond), base.Add(4200*time.Millisecond), 128<<10)
+			if proven == "1" {
+				unlimMM.SetExactMatching(true)
+				winMM.SetExactMatching(true)
+			}
 			ctx := context.Background()
 
 			// Calls #0..#5 must match Unlimited 1-to-1 (cnt-00000..cnt-00005, never skipping cnt-00001!).

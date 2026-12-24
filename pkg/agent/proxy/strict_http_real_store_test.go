@@ -173,11 +173,12 @@ func TestStrictHTTP_RealMockManagerServeExactTest(t *testing.T) {
 		if s2 != http.StatusOK || b2 != `{"feature":true}` {
 			t.Fatalf("call 2 sequential repeat got (%d, %q), want (200, feature=true)", s2, b2)
 		}
-		// Third identical call with a refreshed login token must also answer.
+		// Third call with a different login token must NOT cross-serve the first
+		// user's consumed response (prevents cross-user repeat-GET leakage).
 		s3, b3 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "cfg.local", "/config",
-			map[string]string{"Authorization": "Bearer live-tok-refreshed"}, "")
-		if s3 != http.StatusOK || b3 != `{"feature":true}` {
-			t.Fatalf("call 3 refreshed-token repeat got (%d, %q), want (200, feature=true)", s3, b3)
+			map[string]string{"Authorization": "Bearer live-tok-other-user"}, "")
+		if s3 == http.StatusOK {
+			t.Fatalf("call 3 different-token repeat must be refused, got (200, %q)", b3)
 		}
 	})
 

@@ -2891,4 +2891,29 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmArr, makeRawReq(http.MethodPost, "api.local", "/v1/arr70", "application/json", buildLargeArr(true, false, lArrA, lArrB), nil)); st != http.StatusOK || b != `{"arr70":true}` {
 		t.Fatalf("70-item array with 68 equal + 2 swapped dynamic items must be served: status=%d body=%q", st, b)
 	}
+
+	// 5. Dynamic prefixes before a trailing calendar month (<uuid>_2026_12 and
+	// batch_12345_2026_12) and JSON values with embedded timestamps or durations
+	// ("export_2026-12-24T10:00:00Z.csv", "42ms") MUST be served (no false
+	// refusal from calendar prefix or short-digit name checks).
+	mUUIDCal := makeDynHTTPMock("uuid-cal-prefix", http.MethodGet, "api.local", "/v1/jobs/"+rArrA+"_"+curMonthTok, "", "", `{"job":"uuid-cal"}`, recAt)
+	mBatchCal := makeDynHTTPMock("batch-cal-prefix", http.MethodGet, "api.local", "/v1/batch-jobs/batch_12345_"+curMonthTok, "", "", `{"job":"batch-cal"}`, recAt)
+	mAffixTS := makeDynHTTPMock("affix-ts-and-dur", http.MethodPost, "api.local", "/v1/metrics", "application/json",
+		`{"filename":"export_2026-12-24T10:00:00Z.csv","latency":"42ms","sku":"book"}`, `{"metrics":true}`, recAt)
+	mmDynCal := stageFilledDynamicMM(t, "tc-dyn-cal-and-values", []*models.Mock{mUUIDCal, mBatchCal, mAffixTS}, recAt)
+
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmDynCal, makeRawReq(http.MethodGet, "api.local", "/v1/jobs/"+lArrA+"_"+curMonthTok, "", "", nil)); st != http.StatusOK || b != `{"job":"uuid-cal"}` {
+		t.Fatalf("UUID prefix before calendar month must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmDynCal, makeRawReq(http.MethodGet, "api.local", "/v1/batch-jobs/batch_67890_"+curMonthTok, "", "", nil)); st != http.StatusOK || b != `{"job":"batch-cal"}` {
+		t.Fatalf("5+ digit prefix before calendar month must be served: status=%d body=%q", st, b)
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mmDynCal, makeRawReq(http.MethodPost, "api.local", "/v1/metrics", "application/json",
+		`{"filename":"export_2026-12-24T10:05:00Z.csv","latency":"87ms","sku":"pen"}`, nil)); st == http.StatusOK {
+		t.Fatalf("metrics with changed business sku must be refused, got 200")
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmDynCal, makeRawReq(http.MethodPost, "api.local", "/v1/metrics", "application/json",
+		`{"filename":"export_2026-12-24T10:05:00Z.csv","latency":"87ms","sku":"book"}`, nil)); st != http.StatusOK || b != `{"metrics":true}` {
+		t.Fatalf("affixed timestamp filename and duration value must be served: status=%d body=%q", st, b)
+	}
 }

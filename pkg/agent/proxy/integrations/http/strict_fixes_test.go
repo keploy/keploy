@@ -2043,9 +2043,8 @@ func TestStrictHTTP_MockReplayExactMatchingArmed(t *testing.T) {
 		}
 	})
 
-	// (c) Released CLI (SetExactMatching(false) in default mode): ExactMatchingArmed=false must relax to released selection.
+	// (c) Released CLI (SetExactMatching(false)): ExactMatchingArmed=false must relax to released selection in every mode.
 	t.Run("released_cli_disarmed", func(t *testing.T) {
-		t.Setenv(provenswitch.Env, "")
 		disarmedDb := &exactMatchingMockReplayDb{
 			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}},
 			armed:     false,
