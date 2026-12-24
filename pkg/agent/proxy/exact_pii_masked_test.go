@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -1662,5 +1664,189 @@ func TestPIIMaskedCarryOverTierMetadataStrippedRelaxes(t *testing.T) {
 	}
 	if !flagged {
 		t.Fatal("metadata-stripped carry-over PII mock consume must stamp PIIMaskedRelaxed=true")
+	}
+}
+
+// TestPIIMaskedRelaxedTestsAttributionRealMockManager verifies per-test
+// MockState.PIIMaskedRelaxedTests attribution across real MockManager doors in
+// both KEPLOY_PROVEN="" and KEPLOY_PROVEN=1 modes:
+//   - updateUnFilteredTier no-op outside fast path for late-settling heldScope
+//   - unionTestNames dedup/empty filtering and sticky union within one drain
+//   - consumedPersistent clearing PIIMaskedRelaxedTests across drains
+//   - MatchReadThrough + heldScope.MatchReadThrough + carried-ahead ServeExactTest
+func TestPIIMaskedRelaxedTestsAttributionRealMockManager(t *testing.T) {
+	for _, provenVal := range []string{"", "1"} {
+		modeName := "KEPLOY_PROVEN=0"
+		if provenVal == "1" {
+			modeName = "KEPLOY_PROVEN=1"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, provenVal)
+
+			t.Run("unionTestNames_dedup_and_empty_filtering", func(t *testing.T) {
+				if got := unionTestNames(nil, []string{"", "test-1", "test-1", "", "test-2"}); !slices.Equal(got, []string{"test-1", "test-2"}) {
+					t.Fatalf("unionTestNames(nil, ...) = %v; want [test-1 test-2]", got)
+				}
+				if got := unionTestNames(nil, []string{"", ""}); got != nil {
+					t.Fatalf("unionTestNames(nil, empty) = %v; want nil", got)
+				}
+				if got := unionTestNames([]string{"test-1"}, []string{"", "test-1", "test-2"}); !slices.Equal(got, []string{"test-1", "test-2"}) {
+					t.Fatalf("unionTestNames([test-1], ...) = %v; want [test-1 test-2]", got)
+				}
+			})
+
+			t.Run("updateUnFilteredTier_noop_outside_fast_path_preserves_late_heldScope_test", func(t *testing.T) {
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				poolPII := piiTestMock("mock-pool-noop", map[string]string{
+					models.PIIMetadataKey:       "v1:deadbeef",
+					models.PIIFieldsMetadataKey: "body.email",
+				}, false)
+				mm.SetUnFilteredMocks([]*models.Mock{poolPII})
+				mm.ServeExactPool("set-1", []string{poolPII.Name})
+				mm.ServeExactWorkerReusableRules([]string{poolPII.Name}, nil, []string{poolPII.Name})
+				mm.ServeExactTest("test-1", nil)
+				held, _ := mm.HoldToRound(mm.MarkCallRound())
+				// Read under test-1 so held captures test-1's view.
+				unfiltered, err := held.GetSessionScopedMocks()
+				if err != nil || len(unfiltered) != 1 {
+					t.Fatalf("GetSessionScopedMocks len=%d err=%v; want 1", len(unfiltered), err)
+				}
+				// Switch to between-tests pool view before late-settling UpdateUnFilteredMock(old, old).
+				mm.ServeExactPool("set-1", []string{poolPII.Name})
+				sameCopy := *unfiltered[0]
+				if !held.UpdateUnFilteredMock(unfiltered[0], &sameCopy) {
+					t.Fatal("expected late-settling no-op UpdateUnFilteredMock to succeed")
+				}
+				var got *models.MockState
+				for _, st := range mm.GetConsumedMocks() {
+					if st.Name == poolPII.Name {
+						stCopy := st
+						got = &stCopy
+						break
+					}
+				}
+				if got == nil || !got.PIIMaskedRelaxed || !slices.Equal(got.PIIMaskedRelaxedTests, []string{"test-1"}) {
+					t.Fatalf("no-op outside fast path state = %+v; want PIIMaskedRelaxed=true PIIMaskedRelaxedTests=[test-1]", got)
+				}
+			})
+
+			t.Run("sticky_union_within_drain_and_consumedPersistent_clear_across_drains", func(t *testing.T) {
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				poolPII := piiTestMock("mock-pool-shared", map[string]string{
+					models.PIIMetadataKey:       "v1:deadbeef",
+					models.PIIFieldsMetadataKey: "body.email",
+				}, false)
+				poolPII.TestModeInfo.Lifetime = models.LifetimeSession
+				poolPII.TestModeInfo.LifetimeDerived = true
+				plainSameName := piiTestMock("mock-pool-shared", nil, false)
+				plainSameName.TestModeInfo.Lifetime = models.LifetimeSession
+				plainSameName.TestModeInfo.LifetimeDerived = true
+				mm.SetUnFilteredMocks([]*models.Mock{poolPII})
+				mm.ServeExactPool("set-1", []string{poolPII.Name})
+				mm.ServeExactWorkerReusableRules([]string{poolPII.Name}, nil, []string{poolPII.Name})
+
+				// Drain 1: test-1 and test-2 both consume the PII pool mock via UpdateUnFilteredMock before drain.
+				mm.ServeExactTest("test-1", nil)
+				u1, err := mm.GetSessionScopedMocks()
+				if err != nil || len(u1) != 1 {
+					t.Fatalf("test-1 GetSessionScopedMocks failed (len=%d err=%v)", len(u1), err)
+				}
+				u1Next := *u1[0]
+				u1Next.TestModeInfo.SortOrder++
+				if !mm.UpdateUnFilteredMock(u1[0], &u1Next) {
+					t.Fatal("test-1 UpdateUnFilteredMock failed")
+				}
+				mm.ServeExactTest("test-2", nil)
+				u2, err := mm.GetSessionScopedMocks()
+				if err != nil || len(u2) != 1 {
+					t.Fatalf("test-2 GetSessionScopedMocks failed (len=%d err=%v)", len(u2), err)
+				}
+				u2Next := *u2[0]
+				u2Next.TestModeInfo.SortOrder++
+				if !mm.UpdateUnFilteredMock(u2[0], &u2Next) {
+					t.Fatal("test-2 UpdateUnFilteredMock failed")
+				}
+				drained1 := mm.GetConsumedMocks()
+				var st1 *models.MockState
+				for i := range drained1 {
+					if drained1[i].Name == poolPII.Name {
+						st1 = &drained1[i]
+					}
+				}
+				if st1 == nil || !st1.PIIMaskedRelaxed || !slices.Equal(st1.PIIMaskedRelaxedTests, []string{"test-1", "test-2"}) {
+					t.Fatalf("drain 1 state = %+v; want PIIMaskedRelaxed=true PIIMaskedRelaxedTests=[test-1 test-2]", st1)
+				}
+				if pers, ok := mm.GetPersistentConsumed()[poolPII.Name]; !ok || pers.PIIMaskedRelaxed || len(pers.PIIMaskedRelaxedTests) != 0 {
+					t.Fatalf("consumedPersistent state = %+v (ok=%v); want PIIMaskedRelaxed=false PIIMaskedRelaxedTests=nil", pers, ok)
+				}
+
+				// Drain 2: test-3 consumes an unmasked mock sharing the same name after
+				// drain 1 -> consumedPersistent must NOT leak test-1/test-2 into drain 2.
+				mm.SetUnFilteredMocks([]*models.Mock{plainSameName})
+				mm.ServeExactPool("set-1", []string{plainSameName.Name})
+				mm.ServeExactWorkerReusableRules([]string{plainSameName.Name}, nil, []string{plainSameName.Name})
+				mm.ServeExactTest("test-3", nil)
+				if !mm.MarkMockAsUsed(*plainSameName) {
+					t.Fatal("test-3 MarkMockAsUsed failed")
+				}
+				drained2 := mm.GetConsumedMocks()
+				var st2 *models.MockState
+				for i := range drained2 {
+					if drained2[i].Name == plainSameName.Name {
+						st2 = &drained2[i]
+					}
+				}
+				if st2 == nil || st2.PIIMaskedRelaxed || len(st2.PIIMaskedRelaxedTests) != 0 {
+					t.Fatalf("drain 2 state = %+v; want PIIMaskedRelaxed=false PIIMaskedRelaxedTests=nil", st2)
+				}
+			})
+
+			t.Run("MatchReadThrough_and_carried_ahead_stamp_test_name", func(t *testing.T) {
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				rtPII := piiTestMock("mock-rt-pii", map[string]string{
+					models.PIIMetadataKey:       "v1:deadbeef",
+					models.PIIFieldsMetadataKey: "body.ssn",
+				}, true)
+				if !models.MarkReadThrough(rtPII) {
+					t.Fatal("MarkReadThrough failed for rtPII")
+				}
+				aheadPII := piiTestMock("mock-ahead-pii", map[string]string{
+					models.PIIMetadataKey:       "v1:deadbeef",
+					models.PIIFieldsMetadataKey: "body.ssn",
+				}, true)
+				t0 := rtPII.Spec.ReqTimestampMock
+				mm.SetMocksWithWindow([]*models.Mock{rtPII, aheadPII}, nil, t0.Add(-time.Minute), t0.Add(time.Minute))
+				mm.ServeExactPool("set-1", nil)
+
+				// MatchReadThrough under test-1 via heldScope (late-settling read-through).
+				mm.ServeExactTest("test-1", nil)
+				heldRT, _ := mm.HoldToRound(mm.MarkCallRound())
+				matched, ok := integrations.MatchReadThrough(heldRT, rtPII)
+				if !ok || matched == nil {
+					t.Fatalf("heldScope.MatchReadThrough ok=%v matched=%v; want match", ok, matched)
+				}
+
+				// Carried-ahead serve during between-tests pool view for test-2.
+				mm.ServeExactPool("set-1", nil, aheadPII)
+				if !mm.DeleteFilteredMock(*aheadPII) {
+					t.Fatal("carried-ahead DeleteFilteredMock failed")
+				}
+				mm.ServeExactTest("test-2", []*models.Mock{aheadPII})
+
+				byName := map[string]models.MockState{}
+				for _, st := range mm.GetConsumedMocks() {
+					byName[st.Name] = st
+				}
+				if st := byName[rtPII.Name]; !st.PIIMaskedRelaxed || !slices.Equal(st.PIIMaskedRelaxedTests, []string{"test-1"}) {
+					t.Fatalf("MatchReadThrough state = %+v; want PIIMaskedRelaxedTests=[test-1]", st)
+				}
+				if st := byName[aheadPII.Name]; !st.PIIMaskedRelaxed || !slices.Equal(st.PIIMaskedRelaxedTests, []string{"test-2"}) {
+					t.Fatalf("carried-ahead state = %+v; want PIIMaskedRelaxedTests=[test-2]", st)
+				}
+			})
+		})
 	}
 }

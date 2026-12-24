@@ -522,7 +522,7 @@ func (m *MockManager) consumeUnsetBackground(mk *models.Mock, evicts bool, g *ro
 	if tier != nil {
 		_ = tier()
 	}
-	m.noteExactSpentRelaxed(mk, piiRelaxed)
+	m.noteExactSpentRelaxed(mk, piiRelaxed, "")
 	m.bumpViewKind(mk.Kind)
 	m.bumpViewAll()
 	if observe != nil {
@@ -738,13 +738,14 @@ func (m *MockManager) spendByKindAt(mk *models.Mock, g *roundGuard) (spent bool,
 		if relaxed {
 			target.piiMaskedServed.Store(true)
 		}
+		piiTest := piiRelaxedTestName(relaxed, target)
 		m.exact.round.mu.Unlock()
 		if ok {
 			why = ""
 			if reusable {
-				m.noteExactReusableUsedRelaxed(mk, relaxed)
+				m.noteExactReusableUsedRelaxed(mk, relaxed, piiTest)
 			} else {
-				m.noteExactSpentRelaxed(mk, relaxed)
+				m.noteExactSpentRelaxed(mk, relaxed, piiTest)
 			}
 		}
 		return ok, wait

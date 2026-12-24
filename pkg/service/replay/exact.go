@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/pkg"
@@ -61,6 +62,12 @@ type exactPlan struct {
 	// mappings.yaml carries no explicit concurrency groups, e.g. agent-streamed
 	// cluster recordings).
 	windowOverlap map[string]bool
+	// piiRelaxed tracks which tests in this set were served an answer carrying
+	// PII-masked values (MockState.PIIMaskedRelaxed). Once a test receives a
+	// masked answer, the counterpart verdict does not turn later calls of that
+	// test red; those calls stay listed in the report.
+	piiRelaxedMu sync.RWMutex
+	piiRelaxed   map[string]bool
 	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeysCtx
 	// has already run once for this test set so missed tests never re-scan
 	// on-disk MySQL payloads repeatedly.
@@ -179,6 +186,129 @@ func (p *exactPlan) isOwnedByTest(test, mockName string) bool {
 		return set[mockName]
 	}
 	return slices.Contains(p.owned[test], mockName)
+}
+
+func (p *exactPlan) markPIIMaskedRelaxedTests(tests []string) {
+	if p == nil || len(tests) == 0 {
+		return
+	}
+	p.piiRelaxedMu.Lock()
+	if p.piiRelaxed == nil {
+		p.piiRelaxed = make(map[string]bool)
+	}
+	for _, name := range tests {
+		if name != "" {
+			p.piiRelaxed[name] = true
+		}
+	}
+	p.piiRelaxedMu.Unlock()
+}
+
+// isOwnedExclusivelyByOtherTest reports whether mockName is owned by a test
+// other than test (and not by test itself) in this plan's mapping.
+func (p *exactPlan) isOwnedExclusivelyByOtherTest(test, mockName string) bool {
+	if p == nil || mockName == "" || p.isOwnedByTest(test, mockName) {
+		return false
+	}
+	if len(p.ownedSet) > 0 {
+		for other, set := range p.ownedSet {
+			if other != test && set[mockName] {
+				return true
+			}
+		}
+		return false
+	}
+	for other, names := range p.owned {
+		if other != test && slices.Contains(names, mockName) {
+			return true
+		}
+	}
+	return false
+}
+
+// notePIIMaskedRelaxed records which test(s) consumed an answer carrying
+// PII-masked values (MockState.PIIMaskedRelaxed), so the counterpart gate keeps
+// only those tests green and lists any later changed call instead of turning
+// them red. When MockState.PIIMaskedRelaxedTests is populated (exact serving),
+// only those named tests are credited so late-settling or undrained serves from
+// an earlier test never relax another test.
+func (p *exactPlan) notePIIMaskedRelaxed(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if !st.PIIMaskedRelaxed {
+			continue
+		}
+		if len(st.PIIMaskedRelaxedTests) > 0 {
+			p.markPIIMaskedRelaxedTests(st.PIIMaskedRelaxedTests)
+			continue
+		}
+		if test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
+			p.markPIIMaskedRelaxedTests([]string{test})
+		}
+	}
+}
+
+// notePIIMaskedRelaxedNamed records PII-masked relaxation solely for tests
+// explicitly named in MockState.PIIMaskedRelaxedTests (used on gap, worker, and
+// set-end drains so late-settling serves still credit their originating test
+// without ever relaxing an unrelated test).
+func (p *exactPlan) notePIIMaskedRelaxedNamed(states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if st.PIIMaskedRelaxed && len(st.PIIMaskedRelaxedTests) > 0 {
+			p.markPIIMaskedRelaxedTests(st.PIIMaskedRelaxedTests)
+		}
+	}
+}
+
+// notePIIMaskedRelaxedOwned records PII-masked relaxation for test from a
+// pre-test gap drain (answeredInGap): when MockState.PIIMaskedRelaxedTests is
+// populated, only those named tests are credited; otherwise (older agent) only
+// mocks owned by test are accepted so a previous test's trailing masked serve
+// never relaxes the next test.
+func (p *exactPlan) notePIIMaskedRelaxedOwned(test string, states []models.MockState) {
+	if p == nil {
+		return
+	}
+	for _, st := range states {
+		if !st.PIIMaskedRelaxed {
+			continue
+		}
+		if len(st.PIIMaskedRelaxedTests) > 0 {
+			p.markPIIMaskedRelaxedTests(st.PIIMaskedRelaxedTests)
+			continue
+		}
+		if test != "" && p.isOwnedByTest(test, st.Name) {
+			p.markPIIMaskedRelaxedTests([]string{test})
+		}
+	}
+}
+
+// clearPIIMaskedRelaxed clears test's recorded PII-masked relaxation before a
+// fresh test run or retry cycle so each cycle is judged on its own serves.
+func (p *exactPlan) clearPIIMaskedRelaxed(test string) {
+	if p == nil || test == "" {
+		return
+	}
+	p.piiRelaxedMu.Lock()
+	delete(p.piiRelaxed, test)
+	p.piiRelaxedMu.Unlock()
+}
+
+// isPIIMaskedRelaxed reports whether test consumed a PII-masked answer that
+// relaxed strict matching for its remaining calls.
+func (p *exactPlan) isPIIMaskedRelaxed(test string) bool {
+	if p == nil || test == "" {
+		return false
+	}
+	p.piiRelaxedMu.RLock()
+	ok := p.piiRelaxed[test]
+	p.piiRelaxedMu.RUnlock()
+	return ok
 }
 
 // noteWindowOverlaps detects, once per set, tests that overlapped in recorded
