@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -739,6 +740,31 @@ type PostmanRequest struct {
 	Header []map[string]interface{} `json:"header"`
 	Body   PostmanRequestBody       `json:"body"`
 	URL    interface{}              `json:"url"`
+}
+
+// UnmarshalJSON decodes a Postman request object or its URL-string shorthand for GET.
+func (r *PostmanRequest) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		var rawURL string
+		if err := json.Unmarshal(data, &rawURL); err != nil {
+			return err
+		}
+		if strings.TrimSpace(rawURL) == "" {
+			return errors.New("postman request URL string is empty")
+		}
+		*r = PostmanRequest{Method: http.MethodGet, URL: rawURL}
+		return nil
+	}
+
+	type requestObject PostmanRequest
+	if err := json.Unmarshal(data, (*requestObject)(r)); err != nil {
+		return err
+	}
+	// Postman treats a request without a method as GET.
+	if r.Method == "" {
+		r.Method = http.MethodGet
+	}
+	return nil
 }
 
 type PostmanRequestBody struct {
