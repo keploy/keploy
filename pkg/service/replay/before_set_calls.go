@@ -432,6 +432,19 @@ func (s *setCalls) failing() []models.UnmatchedCall {
 	return dataPlaneCalls(fail)
 }
 
+// hasLate reports whether any Late (non-Held) call has already been recorded
+// for this set.
+func (s *setCalls) hasLate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.calls {
+		if c.Late && !c.Held {
+			return true
+		}
+	}
+	return false
+}
+
 // failingBeforeResponseForPlan returns Late (non-Held) calls whose ArrivalAt
 // is true and strictly before their owner's response minus clock uncertainty,
 // AND that pass the set's exact-plan counterpart gate (same rule as in-test
