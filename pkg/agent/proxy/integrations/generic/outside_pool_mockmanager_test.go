@@ -499,3 +499,204 @@ func TestGenericOutsideTestPool_Startup1000Calls100kRecordings(t *testing.T) {
 		t.Fatalf("generic outside cache builds = %d, want 1", builds)
 	}
 }
+
+// TestGenericOutsideCache_WhenRestagedDropsNoisePromotionCrossTreeAnd1kInTest
+// verifies on the real proxy.MockManager:
+//  1. Per-set outside caches drop immediately on every restage and Close()
+//     via WhenRestaged (OutsideCacheRetainedForTest == 0 before any next call).
+//  2. Restaged held calls (RestagedGeneration) bypass the shared cache and
+//     never clobber the active set's cached snapshot.
+//  3. Multi-piece and single-piece mock.Noise obfuscated recordings still match
+//     outside a test on the real MockManager.
+//  4. Filtered mocks promoted to unfiltered (IsFiltered: true -> false) enter
+//     the 0.4 unfiltered similarity tier for subsequent outside calls.
+//  5. Cross-tree timestamp inversion (startup ts=5s, unfiltered ts=1s) serves
+//     earliest unused u1 first without false seedUsed skipping.
+func TestGenericOutsideCache_WhenRestagedDropsNoisePromotionCrossTreeAnd1kInTest(t *testing.T) {
+	ctx, logger := context.Background(), zap.NewNop()
+	t0 := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+
+	// 1 + 2: WhenRestaged drops per-set cache across 3 sets + Close(), and a
+	// restaged held call never clobbers the live set's cache.
+	mm := proxy.NewMockManager(nil, nil, logger)
+	s1 := mkGenericMock("set1-boot", []byte("PING set1"), "pong-1", models.LifetimeSession, "session", false, t0)
+	mm.SetMocksWithWindow(nil, []*models.Mock{s1}, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{s1.Name})
+
+	heldRound := integrations.MarkCallRound(mm)
+	heldDB, moved := mm.HoldToRound(heldRound)
+
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PING set1")}, mm); err != nil || !ok || resp[0].Message[0].Data != "pong-1" {
+		t.Fatalf("set 1 outside call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := generic.OutsideCacheRetainedForTest(mm); got == 0 {
+		t.Fatalf("set 1 expected retained outside cache > 0, got %d", got)
+	}
+
+	// Restage Set 2 via ResetForReplaySession -> cache must drop immediately.
+	mm.ResetForReplaySession()
+	if got := generic.OutsideCacheRetainedForTest(mm); got != 0 {
+		t.Fatalf("after ResetForReplaySession, retained outside cache = %d, want 0", got)
+	}
+	s2 := mkGenericMock("set2-boot", []byte("PING set2"), "pong-2", models.LifetimeSession, "session", false, t0.Add(time.Second))
+	mm.SetMocksWithWindow(nil, []*models.Mock{s2}, models.BaseTime, t0.Add(2*time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{s2.Name})
+	if !moved() {
+		t.Fatal("expected held call from set 1 to observe restage")
+	}
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PING set2")}, mm); err != nil || !ok || resp[0].Message[0].Data != "pong-2" {
+		t.Fatalf("set 2 outside call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	buildsBeforeHeld := generic.OutsideCacheBuildsForTest(mm)
+
+	// Stale held handle from Set 1 (RestagedGeneration) misses and must NOT
+	// clobber Set 2's cached snapshot or trigger a rebuild on the next live call.
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PING set1")}, heldDB); err != nil || ok {
+		t.Fatalf("restaged held call must miss: ok=%v err=%v", ok, err)
+	}
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PING set2")}, mm); err != nil || !ok || resp[0].Message[0].Data != "pong-2" {
+		t.Fatalf("set 2 call after stale held call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if buildsAfter := generic.OutsideCacheBuildsForTest(mm); buildsAfter != buildsBeforeHeld {
+		t.Fatalf("stale held call clobbered live cache: builds %d -> %d", buildsBeforeHeld, buildsAfter)
+	}
+
+	// Restage Set 3 directly via SetMocksWithWindow -> cache drops immediately.
+	s3 := mkGenericMock("set3-boot", []byte("PING set3"), "pong-3", models.LifetimeSession, "session", false, t0.Add(2*time.Second))
+	mm.SetMocksWithWindow(nil, []*models.Mock{s3}, models.BaseTime, t0.Add(3*time.Hour))
+	if got := generic.OutsideCacheRetainedForTest(mm); got != 0 {
+		t.Fatalf("after SetMocksWithWindow restage, retained outside cache = %d, want 0", got)
+	}
+	mm.ServeExactPool(models.PoolKeyNone, []string{s3.Name})
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("PING set3")}, mm); err != nil || !ok || resp[0].Message[0].Data != "pong-3" {
+		t.Fatalf("set 3 outside call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	mm.Close()
+	if got := generic.OutsideCacheRetainedForTest(mm); got != 0 {
+		t.Fatalf("after Close(), retained outside cache = %d, want 0", got)
+	}
+
+	// 3: mock.Noise obfuscated recordings outside a test (multi-piece & split).
+	mmNoise := proxy.NewMockManager(nil, nil, logger)
+	defer mmNoise.Close()
+	noisyMulti := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.GENERIC,
+		Name:    "noisy-multi-piece",
+		Noise:   []string{`^\[REDACTED\]$`},
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "config"},
+			ReqTimestampMock: t0,
+			ResTimestampMock: t0.Add(time.Millisecond),
+			GenericRequests: []models.Payload{
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "AUTH "}}},
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "[REDACTED]"}}},
+			},
+			GenericResponses: []models.Payload{
+				{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "auth-ok"}}},
+			},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+	noisySplit := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.GENERIC,
+		Name:    "noisy-split-live",
+		Noise:   []string{`^SECRET[0-9]+$`},
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "config"},
+			ReqTimestampMock: t0.Add(2 * time.Millisecond),
+			ResTimestampMock: t0.Add(3 * time.Millisecond),
+			GenericRequests: []models.Payload{
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "TOKEN "}}},
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "SECRET1234"}}},
+			},
+			GenericResponses: []models.Payload{
+				{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "tok-ok"}}},
+			},
+		},
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeSession},
+	}
+	mmNoise.SetMocksWithWindow(nil, []*models.Mock{noisyMulti, noisySplit}, models.BaseTime, t0.Add(time.Hour))
+	mmNoise.ServeExactPool(models.PoolKeyNone, []string{noisyMulti.Name, noisySplit.Name})
+
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("AUTH "), []byte("live-secret-99")}, mmNoise); err != nil || !ok || resp[0].Message[0].Data != "auth-ok" {
+		t.Fatalf("outside 2-piece noisy mock: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("TOKEN LIVE999999")}, mmNoise); err != nil || !ok || resp[0].Message[0].Data != "tok-ok" {
+		t.Fatalf("outside split-frame noisy mock: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+
+	// 4: Filtered mock promoted (IsFiltered: true -> false) moves from 0.9 to
+	// 0.4 unfiltered similarity tier for subsequent outside calls.
+	mmPromo := proxy.NewMockManager(nil, nil, logger)
+	defer mmPromo.Close()
+	promo := mkGenericMock("promo-filt", []byte("CMD tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"), "promo-resp", models.LifetimeSession, "session", true, t0)
+	mmPromo.SetMocksWithWindow([]*models.Mock{promo}, nil, models.BaseTime, t0.Add(time.Hour))
+	mmPromo.ServeExactPool(models.PoolKeyNone, []string{promo.Name})
+
+	// Before promotion, a ~0.67 Jaccard drifted call fails the 0.9 filtered tier.
+	drifted := []byte("CMD tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 diffA diffB")
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{drifted}, mmPromo); err != nil || ok {
+		t.Fatalf("unpromoted filtered mock must reject 0.67-similarity call: ok=%v err=%v", ok, err)
+	}
+	// Exact call serves from filtered tier and promotes IsFiltered: true -> false.
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("CMD tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10")}, mmPromo); err != nil || !ok || resp[0].Message[0].Data != "promo-resp" {
+		t.Fatalf("exact filtered call for promotion: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	// After promotion, the same 0.67-similarity call is served in the 0.4 tier.
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{drifted}, mmPromo); err != nil || !ok || resp[0].Message[0].Data != "promo-resp" {
+		t.Fatalf("promoted mock must answer 0.67-similarity call in 0.4 tier: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+
+	// 5: Cross-tree timestamp inversion (startup ts=5s, unfiltered ts=1s) must
+	// serve earliest unused u1 first, then s1Cross, then repeat s1Cross.
+	mmCross := proxy.NewMockManager(nil, nil, logger)
+	defer mmCross.Close()
+	u1 := mkGenericMock("cross-u1", []byte("POLL cross-tree"), "resp-u1", models.LifetimeSession, "session", false, t0.Add(time.Second))
+	s1Cross := mkGenericMock("cross-s1", []byte("POLL cross-tree"), "resp-s1", models.LifetimeSession, "session", false, t0.Add(5*time.Second))
+	mmCross.SetMocksWithWindowThreeTier(nil, []*models.Mock{u1}, []*models.Mock{s1Cross}, models.BaseTime, t0.Add(time.Hour))
+	mmCross.ServeExactPool(models.PoolKeyNone, []string{u1.Name, s1Cross.Name})
+
+	for i, want := range []string{"resp-u1", "resp-s1", "resp-s1"} {
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("POLL cross-tree")}, mmCross)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+			t.Fatalf("cross-tree call %d: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, want)
+		}
+	}
+}
+
+// TestGenericInTest_1000CallsSpeedAndZeroOutsideCacheBuilds verifies 1,000
+// consuming in-test Generic calls on the real proxy.MockManager never build or
+// retain an outside-pool cache and logs timing for A/B comparison.
+func TestGenericInTest_1000CallsSpeedAndZeroOutsideCacheBuilds(t *testing.T) {
+	ctx, logger := context.Background(), zap.NewNop()
+	t0 := time.Date(2026, 12, 24, 13, 30, 0, 0, time.UTC)
+	const n = 1000
+	mocks := make([]*models.Mock, n)
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("gen-intest-%04d", i)
+		req := fmt.Sprintf("RPC_CALL id=%04d tenant=acme", i)
+		mocks[i] = mkGenericMock(name, []byte(req), fmt.Sprintf("ok-%04d", i), models.LifetimePerTest, "per-test", true, t0.Add(time.Duration(i)*time.Millisecond))
+	}
+	mm := proxy.NewMockManager(nil, nil, logger)
+	defer mm.Close()
+	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactTest("T-1000", mocks)
+
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		req := []byte(fmt.Sprintf("RPC_CALL id=%04d tenant=acme", i))
+		want := fmt.Sprintf("ok-%04d", i)
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+			t.Fatalf("in-test call %d: ok=%v resp=%v err=%v, want %s", i, ok, resp, err, want)
+		}
+	}
+	elapsed := time.Since(start)
+	builds := generic.OutsideCacheBuildsForTest(mm)
+	t.Logf("GENERIC_INTEST_1000 elapsed=%v outsideBuilds=%d", elapsed, builds)
+	if builds != 0 {
+		t.Fatalf("in-test Generic calls must not build outside cache, got %d", builds)
+	}
+}

@@ -31,11 +31,19 @@ func TestACommandOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t 
 			at := s0.Add(7 * time.Millisecond)
 			if scope == "pool" {
 				at = diffBase.Add(-500 * time.Microsecond)
+				// Under S6 read/write split, repeated READs consult the start-up
+				// pool while repeated WRITEs hide the pool; verify write hiding.
+				prep = diffMock("prep-write", "c1", []mysql.Request{prepareReq("INSERT INTO kv (id) VALUES (?)")}, diffBase.Add(-time.Second), models.LifetimeSession, "config")
+				prep.Spec.MySQLResponses[0].Message = &mysql.StmtPrepareOkPacket{StatementID: 7, NumParams: 1}
 			}
 			// other is the background's only recording of the statement,
 			// with other parameters: it answers no EXECUTE id=1.
 			other := diffMock(scope+"-exec-2", "c1", []mysql.Request{executeReq(7, "2")}, at, models.LifetimePerTest, "mocks")
 			own := diffMock("t1-exec-1", "c1", []mysql.Request{executeReq(7, "1")}, s1.Add(time.Millisecond), models.LifetimePerTest, "mocks")
+			if scope == "pool" {
+				other.Spec.MySQLRequests[0].SetStoredQuery("INSERT INTO kv (id) VALUES (?)")
+				own.Spec.MySQLRequests[0].SetStoredQuery("INSERT INTO kv (id) VALUES (?)")
+			}
 			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 			defer mm.Close()
 			mm.SetMocksWithWindow(nil, []*models.Mock{prep, other, own}, models.BaseTime, time.Now().Add(time.Hour))
@@ -51,6 +59,9 @@ func TestACommandOneMoreThanTheTestRecordedIsDiagnosedWithTheBackgroundHidden(t 
 				t.Fatal("precondition: test T1 is not served exactly")
 			}
 			ctx, dctx := betweenTestsConn()
+			if scope == "pool" {
+				dctx.StmtIDToQuery[7] = "INSERT INTO kv (id) VALUES (?)"
+			}
 
 			if got := matchPayload(t, ctx, executeReq(7, "1"), mm, dctx); got != own.Name {
 				t.Fatalf("T1's EXECUTE id=1 was answered with %s; want its own %s", got, own.Name)

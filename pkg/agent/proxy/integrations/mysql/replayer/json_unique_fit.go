@@ -571,11 +571,17 @@ func lookupRawExecuteParam(bundle *mysql.PacketBundle, idx int) (mysql.Parameter
 	return ep.Parameters[idx], true
 }
 
-// evaluateBinaryBytesPair compares two raw binary byte slices. Non-UTF-8
-// binary BLOBs are NEVER silently ignored or passed raw to dynamicval: only a
-// pair of 16-byte RFC 4122 dynamic UUIDs (v1/v4/v6/v7, e.g. MySQL BINARY(16))
-// is formatted to canonical UUID strings for dynamicval origin + class check.
-// Valid UTF-8 byte slices (e.g. MYSQL_TYPE_JSON sent as []byte) follow normal
+// unquoteSQLLiteral strips surrounding SQL single quotes (and unescapes doubled
+// quotes) from body.query.literals.* tokens so dynamicval classifies plain
+// words and plain numbers accurately as VerdictDifferent rather than seeing
+// SQL quotes as punctuation.
+func unquoteSQLLiteral(s string) string {
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
+	}
+	return s
+}
+
 // normalizeEpochNumberPair converts a pair of decimal/scientific-notation JSON
 // numbers (e.g. "1.7980998000005e+12" from encoding/json float64 marshaling)
 // into integer 10-digit (epoch sec) or 13-digit (epoch ms) strings ONLY when
@@ -606,7 +612,11 @@ func normalizeEpochNumberPair(recNum, liveNum string) (string, string) {
 	return recNum, liveNum
 }
 
-// evaluateBinaryBytesPair evaluates raw binary bytes for RFC 4122 BINARY(16)
+// evaluateBinaryBytesPair compares two raw binary byte slices. Non-UTF-8
+// binary BLOBs are NEVER silently ignored or passed raw to dynamicval: only a
+// pair of 16-byte RFC 4122 dynamic UUIDs (v1/v4/v6/v7, e.g. MySQL BINARY(16))
+// is formatted to canonical UUID strings for dynamicval origin + class check.
+// Valid UTF-8 byte slices (e.g. MYSQL_TYPE_JSON sent as []byte) follow normal
 // JSON / dynamicval evaluation.
 func evaluateBinaryBytesPair(path string, rb, lb []byte, allowJSON, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
 	if bytes.Equal(rb, lb) {
@@ -757,6 +767,10 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 				ls, lStr := lv.(string)
 				if !lStr {
 					return false, dynamicval.VerdictDifferent, "", ""
+				}
+				if strings.HasPrefix(path, "body.query.literals.") {
+					rs = unquoteSQLLiteral(rs)
+					ls = unquoteSQLLiteral(ls)
 				}
 				fv, fr = evaluateUTF8StringPair(path, rs, ls, allowJSON, allowUnorderedArrays, leafEval)
 			} else if rn, rNum := rv.(json.Number); rNum {

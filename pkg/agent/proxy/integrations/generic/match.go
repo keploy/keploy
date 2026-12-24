@@ -151,14 +151,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 
-				// 2. Filtered exact O(1) lookup, then rare unkeyed exact, then
-				// binary fuzzy fallback.
-				matched := pickOutsideGenericExact(snap.filteredByKey[reqKey], reqBuff, refused, cache)
+				// 2. Filtered exact O(1) lookup, then rare/noisy unkeyed exact,
+				// then binary fuzzy fallback (skipping mocks already promoted
+				// to unfiltered via UpdateUnFilteredMock).
+				sentReq := newSentRequest(reqBuff)
+				matched := pickOutsideGenericExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 1)
 				if matched == nil && len(snap.unkeyedFiltered) > 0 {
-					matched = pickOutsideGenericExact(snap.unkeyedFiltered, reqBuff, refused, cache)
+					matched = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 1)
 				}
 				if matched == nil && len(snap.filtered) > 0 {
-					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache)
+					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache, 1)
 					if idx := findBinaryMatch(ordered, reqBuff, 0.9); idx != -1 {
 						matched = ordered[idx]
 					}
@@ -177,6 +179,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						continue
 					}
 					cache.markUsed(matched.Name)
+					cache.markPromoted(matched.Name)
 					stateServed(ctx, matched, reqBuff)
 					if outside && !isExactOrMaskedMatch(matched, reqBuff) {
 						noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
@@ -185,16 +188,31 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					return true, responseMock, nil
 				}
 
-				// 3. Unfiltered exact O(1) lookup, then rare unkeyed exact, then
-				// binary fuzzy fallback.
-				matched = pickOutsideGenericExact(snap.unfilteredByKey[reqKey], reqBuff, refused, cache)
-				if matched == nil && len(snap.unkeyedUnfiltered) > 0 {
-					matched = pickOutsideGenericExact(snap.unkeyedUnfiltered, reqBuff, refused, cache)
+				// 3. Unfiltered exact O(1) lookup (including filtered mocks
+				// promoted to IsFiltered=false), then rare/noisy unkeyed exact,
+				// then binary fuzzy fallback at threshold 0.4.
+				matched = pickOutsideGenericExact(snap.unfilteredByKey[reqKey], sentReq, refused, cache, 0)
+				if matched == nil && len(snap.filteredByKey[reqKey]) > 0 {
+					matched = pickOutsideGenericExact(snap.filteredByKey[reqKey], sentReq, refused, cache, 2)
 				}
-				if matched == nil && len(snap.unfiltered) > 0 {
-					ordered := orderOutsideGenericCandidates(snap.unfiltered, refused, cache)
-					if idx := findBinaryMatch(ordered, reqBuff, 0.4); idx != -1 {
-						matched = ordered[idx]
+				if matched == nil && len(snap.unkeyedUnfiltered) > 0 {
+					matched = pickOutsideGenericExact(snap.unkeyedUnfiltered, sentReq, refused, cache, 0)
+				}
+				if matched == nil && len(snap.unkeyedFiltered) > 0 {
+					matched = pickOutsideGenericExact(snap.unkeyedFiltered, sentReq, refused, cache, 2)
+				}
+				if matched == nil && (len(snap.unfiltered) > 0 || len(snap.filtered) > 0) {
+					ordered := orderOutsideGenericCandidates(snap.unfiltered, refused, cache, 0)
+					if len(snap.filtered) > 0 {
+						promoted := orderOutsideGenericCandidates(snap.filtered, refused, cache, 2)
+						if len(promoted) > 0 {
+							ordered = append(ordered, promoted...)
+						}
+					}
+					if len(ordered) > 0 {
+						if idx := findBinaryMatch(ordered, reqBuff, 0.4); idx != -1 {
+							matched = ordered[idx]
+						}
 					}
 				}
 				if matched != nil {

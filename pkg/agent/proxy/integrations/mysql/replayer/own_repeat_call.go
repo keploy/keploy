@@ -4,6 +4,7 @@ import (
 	"strings"
 	"sync"
 
+	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"vitess.io/vitess/go/vt/sqlparser"

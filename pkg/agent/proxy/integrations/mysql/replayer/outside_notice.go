@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -51,15 +53,12 @@ type mysqlOutsideSnapshot struct {
 
 	queryOnce sync.Once
 	byQuery   mysqlBucketIndex
-	querySeed []string
 
 	prepOnce sync.Once
 	byPrep   mysqlBucketIndex
-	prepSeed []string
 
 	execOnce    sync.Once
 	byExec      mysqlBucketIndex
-	execSeed    []string
 	unnamedExec bool
 }
 
@@ -77,47 +76,35 @@ func mysqlOutsideOrderLess(a, b *models.Mock) bool {
 	return a.Name < b.Name
 }
 
-// normalizeMySQLOutsideBucket detects any descending suffix placed by the
-// store's gapOrder (used recordings newest-first) within the same tier and
-// returns a copy sorted in ascending recorded order alongside the names
-// detected as already used.
-func normalizeMySQLOutsideBucket(orig []*models.Mock) ([]*models.Mock, []string) {
+// sortMySQLOutsideBucket returns a copy of orig sorted in ascending recorded
+// order (ReqTimestampMock, SortOrder, Name) without guessing used state across
+// store trees.
+func sortMySQLOutsideBucket(orig []*models.Mock) []*models.Mock {
 	if len(orig) <= 1 {
-		return orig, nil
-	}
-	var seedUsed []string
-	for i := 1; i < len(orig); i++ {
-		if orig[i] == nil || orig[i-1] == nil {
-			continue
-		}
-		// Never treat a tier boundary (e.g. filtered per-test mock before
-		// unfiltered session mock) as a gapOrder used-mock inversion.
-		if orig[i].TestModeInfo.IsFiltered != orig[i-1].TestModeInfo.IsFiltered {
-			continue
-		}
-		if mysqlOutsideOrderLess(orig[i], orig[i-1]) {
-			start := i
-			if i == 1 {
-				start = 0
-			}
-			seedUsed = make([]string, 0, len(orig)-start)
-			for j := start; j < len(orig); j++ {
-				if orig[j] != nil && orig[j].Name != "" && orig[j].TestModeInfo.IsFiltered == orig[i].TestModeInfo.IsFiltered {
-					seedUsed = append(seedUsed, orig[j].Name)
-				}
-			}
-			break
-		}
+		return orig
 	}
 	sorted := make([]*models.Mock, len(orig))
 	copy(sorted, orig)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		return mysqlOutsideOrderLess(sorted[i], sorted[j])
 	})
-	return sorted, seedUsed
+	return sorted
 }
 
-func buildMySQLOutsideSnapshot(pool, ahead []*models.Mock) (*mysqlOutsideSnapshot, []string) {
+// fastSQLStatementIdentity matches sqlStatementIdentity(q) identically while
+// skipping the shared LRU mutex and comment scanner when q is ASCII-trimmed
+// and contains no comment introducer ('/', '-', '#').
+func fastSQLStatementIdentity(q string) string {
+	if q == "" {
+		return ""
+	}
+	if q[0] > ' ' && q[0] < 0x80 && q[len(q)-1] > ' ' && q[len(q)-1] < 0x80 && !strings.ContainsAny(q, "/-#") {
+		return q
+	}
+	return sqlStatementIdentity(q)
+}
+
+func buildMySQLOutsideSnapshot(pool, ahead []*models.Mock) *mysqlOutsideSnapshot {
 	snap := &mysqlOutsideSnapshot{}
 	if len(ahead) > 0 {
 		snap.ahead = make([]*models.Mock, 0, len(ahead))
@@ -135,7 +122,7 @@ func buildMySQLOutsideSnapshot(pool, ahead []*models.Mock) (*mysqlOutsideSnapsho
 	if len(pool) > 0 {
 		snap.rawPool = pool
 	}
-	return snap, nil
+	return snap
 }
 
 func (s *mysqlOutsideSnapshot) sortedPool() []*models.Mock {
@@ -152,7 +139,56 @@ func (s *mysqlOutsideSnapshot) sortedPool() []*models.Mock {
 	return s.pool
 }
 
-func (s *mysqlOutsideSnapshot) buildBuckets(keyFn func(*models.Mock) []string) (mysqlBucketIndex, []string) {
+func (s *mysqlOutsideSnapshot) buildQueryBuckets() mysqlBucketIndex {
+	idx := mysqlBucketIndex{
+		single: make(map[string]*models.Mock, len(s.rawPool)),
+	}
+	for _, m := range s.rawPool {
+		if m == nil || m.Kind != models.MySQL {
+			continue
+		}
+		var prevKey string
+		for i := range m.Spec.MySQLRequests {
+			r := &m.Spec.MySQLRequests[i]
+			if r.Header == nil || r.Header.Type != comQuery {
+				continue
+			}
+			qp, ok := r.Message.(*mysql.QueryPacket)
+			if !ok || qp == nil {
+				continue
+			}
+			k := fastSQLStatementIdentity(qp.Query)
+			if i > 0 && k == prevKey {
+				continue
+			}
+			prevKey = k
+			if idx.multi != nil {
+				if b, isMulti := idx.multi[k]; isMulti {
+					idx.multi[k] = append(b, m)
+					continue
+				}
+			}
+			if first, exists := idx.single[k]; exists {
+				if first == m {
+					continue
+				}
+				if idx.multi == nil {
+					idx.multi = make(map[string][]*models.Mock)
+				}
+				delete(idx.single, k)
+				idx.multi[k] = []*models.Mock{first, m}
+			} else {
+				idx.single[k] = m
+			}
+		}
+	}
+	for k, b := range idx.multi {
+		idx.multi[k] = sortMySQLOutsideBucket(b)
+	}
+	return idx
+}
+
+func (s *mysqlOutsideSnapshot) buildBuckets(keyFn func(*models.Mock) []string) mysqlBucketIndex {
 	idx := mysqlBucketIndex{
 		single: make(map[string]*models.Mock, len(s.rawPool)),
 	}
@@ -178,36 +214,31 @@ func (s *mysqlOutsideSnapshot) buildBuckets(keyFn func(*models.Mock) []string) (
 			}
 		}
 	}
-	var seedUsed []string
 	for k, b := range idx.multi {
-		sorted, su := normalizeMySQLOutsideBucket(b)
-		idx.multi[k] = sorted
-		seedUsed = append(seedUsed, su...)
+		idx.multi[k] = sortMySQLOutsideBucket(b)
 	}
-	return idx, seedUsed
+	return idx
 }
 
-func (s *mysqlOutsideSnapshot) ensureQuery(cache *mysqlOutsideCache) {
+func (s *mysqlOutsideSnapshot) ensureQuery() {
 	if s == nil {
 		return
 	}
 	s.queryOnce.Do(func() {
-		s.byQuery, s.querySeed = s.buildBuckets(queryIndex.Keys)
-		cache.mergeSeedUsed(s.querySeed)
+		s.byQuery = s.buildQueryBuckets()
 	})
 }
 
-func (s *mysqlOutsideSnapshot) ensurePrepared(cache *mysqlOutsideCache) {
+func (s *mysqlOutsideSnapshot) ensurePrepared() {
 	if s == nil {
 		return
 	}
 	s.prepOnce.Do(func() {
-		s.byPrep, s.prepSeed = s.buildBuckets(preparedIndex.Keys)
-		cache.mergeSeedUsed(s.prepSeed)
+		s.byPrep = s.buildBuckets(preparedIndex.Keys)
 	})
 }
 
-func (s *mysqlOutsideSnapshot) ensureExecute(cache *mysqlOutsideCache) {
+func (s *mysqlOutsideSnapshot) ensureExecute() {
 	if s == nil {
 		return
 	}
@@ -219,17 +250,16 @@ func (s *mysqlOutsideSnapshot) ensureExecute(cache *mysqlOutsideCache) {
 			}
 		}
 		if !s.unnamedExec {
-			s.byExec, s.execSeed = s.buildBuckets(executeIndex.Keys)
-			cache.mergeSeedUsed(s.execSeed)
+			s.byExec = s.buildBuckets(executeIndex.Keys)
 		}
 	})
 }
 
-func (s *mysqlOutsideSnapshot) hasUnnamedExec(cache *mysqlOutsideCache) bool {
+func (s *mysqlOutsideSnapshot) hasUnnamedExec(_ *mysqlOutsideCache) bool {
 	if s == nil {
 		return false
 	}
-	s.ensureExecute(cache)
+	s.ensureExecute()
 	return s.unnamedExec
 }
 
@@ -242,65 +272,95 @@ func (idx mysqlBucketIndex) lookup(key string) (*models.Mock, []*models.Mock) {
 	return idx.single[key], nil
 }
 
-func (s *mysqlOutsideSnapshot) lookup(kind mysqlOutsideIdxKind, key string, cache *mysqlOutsideCache) (*models.Mock, []*models.Mock) {
+func (s *mysqlOutsideSnapshot) lookup(kind mysqlOutsideIdxKind, key string, _ *mysqlOutsideCache) (*models.Mock, []*models.Mock) {
 	if s == nil || key == "" {
 		return nil, nil
 	}
 	switch kind {
 	case mysqlOutsideIdxQuery:
-		s.ensureQuery(cache)
+		s.ensureQuery()
 		return s.byQuery.lookup(key)
 	case mysqlOutsideIdxPrepared:
-		s.ensurePrepared(cache)
+		s.ensurePrepared()
 		return s.byPrep.lookup(key)
 	case mysqlOutsideIdxExecute:
-		s.ensureExecute(cache)
+		s.ensureExecute()
 		return s.byExec.lookup(key)
 	default:
 		return nil, nil
 	}
 }
 
+const maxMySQLOutsideOwnerEntries = 64
+
+type mysqlOutsideOwnerEntry struct {
+	hasRev  bool
+	rev     uint64
+	outside bool
+	snap    *mysqlOutsideSnapshot
+}
+
+type mysqlOutsideBuildKey struct {
+	owner any
+	rev   uint64
+}
+
+type mysqlOutsideBuildCall struct {
+	done    chan struct{}
+	snap    *mysqlOutsideSnapshot
+	outside bool
+}
+
 type mysqlOutsideCache struct {
 	mu           sync.Mutex
-	hasRev       bool
-	rev          uint64
-	outside      bool
+	armed        bool
 	stagingEpoch uint64
-	snap         *mysqlOutsideSnapshot
+	byOwner      map[any]*mysqlOutsideOwnerEntry
+	inFlight     map[mysqlOutsideBuildKey]*mysqlOutsideBuildCall
 	used         map[string]struct{}
 	deleted      map[string]struct{}
+	hasMarks     atomic.Bool
 	builds       int64
 }
 
-func (c *mysqlOutsideCache) mergeSeedUsed(names []string) {
-	if c == nil || len(names) == 0 {
+func (c *mysqlOutsideCache) dropAll() {
+	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	if c.used == nil {
-		c.used = make(map[string]struct{}, len(names))
-	}
-	for _, name := range names {
-		if name != "" {
-			c.used[name] = struct{}{}
-		}
-	}
+	c.armed = false
+	c.stagingEpoch = 0
+	c.byOwner = nil
+	c.used = nil
+	c.deleted = nil
+	c.hasMarks.Store(false)
 	c.mu.Unlock()
 }
 
-func (c *mysqlOutsideCache) isUsed(name string) bool {
-	if c == nil || name == "" {
-		return false
+func (c *mysqlOutsideCache) armWhenRestaged(db integrations.MockMemDb) {
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(db, mysqlOutsideCacheSlot{}, func() {
+		c.dropAll()
+		if !inArm.Load() {
+			return
+		}
+	})
+	inArm.Store(false)
+}
+
+func (c *mysqlOutsideCache) retainedCount() int {
+	if c == nil {
+		return 0
 	}
 	c.mu.Lock()
-	_, ok := c.used[name]
+	n := len(c.byOwner) + len(c.used) + len(c.deleted)
 	c.mu.Unlock()
-	return ok
+	return n
 }
 
 func (c *mysqlOutsideCache) isDeleted(name string) bool {
-	if c == nil || name == "" {
+	if c == nil || name == "" || !c.hasMarks.Load() {
 		return false
 	}
 	c.mu.Lock()
@@ -318,6 +378,7 @@ func (c *mysqlOutsideCache) markUsed(name string) {
 		c.used = make(map[string]struct{})
 	}
 	c.used[name] = struct{}{}
+	c.hasMarks.Store(true)
 	c.mu.Unlock()
 }
 
@@ -330,6 +391,7 @@ func (c *mysqlOutsideCache) markDeleted(name string) {
 		c.deleted = make(map[string]struct{})
 	}
 	c.deleted[name] = struct{}{}
+	c.hasMarks.Store(true)
 	c.mu.Unlock()
 }
 
@@ -343,25 +405,56 @@ func (c *mysqlOutsideCache) buildCount() int64 {
 	return n
 }
 
+func mysqlOutsideOwnerKey(db integrations.MockMemDb) (any, bool) {
+	if integrations.ExactServing(db) {
+		return nil, true
+	}
+	if db == nil {
+		return nil, false
+	}
+	if t := reflect.TypeOf(db); t != nil && t.Comparable() {
+		return db, true
+	}
+	return nil, false
+}
+
 // yieldOrdered yields a sorted-ascending bucket with unused recordings first
 // (in ascending recorded order) and already-used recordings last (in
 // descending recorded order, newest first), skipping delete-door-spent slots.
+// Acquires c.mu at most once per call (zero locks when no marks exist).
 func (c *mysqlOutsideCache) yieldOrdered(sorted []*models.Mock, yield func(*models.Mock) bool) bool {
 	if len(sorted) == 0 {
 		return true
 	}
+	if c == nil || !c.hasMarks.Load() {
+		for _, m := range sorted {
+			if m == nil {
+				continue
+			}
+			if !yield(m) {
+				return false
+			}
+		}
+		return true
+	}
+	var unused []*models.Mock
 	var used []*models.Mock
+	c.mu.Lock()
 	for _, m := range sorted {
 		if m == nil {
 			continue
 		}
-		if c.isDeleted(m.Name) {
+		if _, del := c.deleted[m.Name]; del {
 			continue
 		}
-		if c.isUsed(m.Name) {
+		if _, u := c.used[m.Name]; u {
 			used = append(used, m)
 			continue
 		}
+		unused = append(unused, m)
+	}
+	c.mu.Unlock()
+	for _, m := range unused {
 		if !yield(m) {
 			return false
 		}
@@ -379,77 +472,89 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 		return nil, false, nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.MySQL)
-	var cache *mysqlOutsideCache
-	if hasRev {
+	ownerKey, ownerOK := mysqlOutsideOwnerKey(db)
+	canCache := hasRev && integrations.KeptGeneration(rev) && ownerOK
+	if canCache {
 		if kept, ok := integrations.Keep(db, mysqlOutsideCacheSlot{}, func() any {
 			return &mysqlOutsideCache{}
 		}); ok {
-			cache = kept.(*mysqlOutsideCache)
+			cache := kept.(*mysqlOutsideCache)
+			buildKey := mysqlOutsideBuildKey{owner: ownerKey, rev: rev}
 			cache.mu.Lock()
-			if cache.hasRev && cache.rev == rev {
-				snap, outside := cache.snap, cache.outside
+			if e := cache.byOwner[ownerKey]; e != nil && e.hasRev && e.rev == rev {
+				snap, outside := e.snap, e.outside
 				cache.mu.Unlock()
 				return snap, outside, cache
 			}
+			if inflight := cache.inFlight[buildKey]; inflight != nil {
+				cache.mu.Unlock()
+				<-inflight.done
+				return inflight.snap, inflight.outside, cache
+			}
+			call := &mysqlOutsideBuildCall{done: make(chan struct{})}
+			if cache.inFlight == nil {
+				cache.inFlight = make(map[mysqlOutsideBuildKey]*mysqlOutsideBuildCall)
+			}
+			cache.inFlight[buildKey] = call
+			needArm := !cache.armed
+			if needArm {
+				cache.armed = true
+			}
 			cache.mu.Unlock()
+
+			if needArm {
+				cache.armWhenRestaged(db)
+			}
+
+			pool, ahead, ok := integrations.OutsideTestPool(db, models.MySQL)
+			var snap *mysqlOutsideSnapshot
+			if ok {
+				snap = buildMySQLOutsideSnapshot(pool, ahead)
+			}
+			postRev, postHasRev := integrations.OutsidePoolRevision(db, models.MySQL)
+			epoch := mysqlOutsideNoticeEpoch(db)
+			cache.mu.Lock()
+			delete(cache.inFlight, buildKey)
+			if postHasRev && postRev == rev && integrations.KeptGeneration(postRev) {
+				if epoch != cache.stagingEpoch {
+					cache.used = nil
+					cache.stagingEpoch = epoch
+				}
+				if cache.byOwner == nil {
+					cache.byOwner = make(map[any]*mysqlOutsideOwnerEntry)
+				} else if len(cache.byOwner) >= maxMySQLOutsideOwnerEntries {
+					if _, exists := cache.byOwner[ownerKey]; !exists {
+						cache.byOwner = make(map[any]*mysqlOutsideOwnerEntry)
+					}
+				}
+				prev := cache.byOwner[ownerKey]
+				if prev == nil || !prev.hasRev || prev.rev != rev {
+					cache.deleted = nil
+				}
+				cache.hasMarks.Store(len(cache.used) > 0 || len(cache.deleted) > 0)
+				cache.byOwner[ownerKey] = &mysqlOutsideOwnerEntry{
+					hasRev:  true,
+					rev:     rev,
+					outside: ok,
+					snap:    snap,
+				}
+				if ok {
+					cache.builds++
+				}
+			}
+			cache.mu.Unlock()
+			call.snap = snap
+			call.outside = ok
+			close(call.done)
+			return snap, ok, cache
 		}
 	}
 	pool, ahead, ok := integrations.OutsideTestPool(db, models.MySQL)
 	var snap *mysqlOutsideSnapshot
-	var seedUsed []string
 	if ok {
-		snap, seedUsed = buildMySQLOutsideSnapshot(pool, ahead)
+		snap = buildMySQLOutsideSnapshot(pool, ahead)
 	}
-	if cache != nil {
-		epoch := mysqlOutsideNoticeEpoch(db)
-		cache.mu.Lock()
-		if epoch != cache.stagingEpoch {
-			cache.used = nil
-			cache.stagingEpoch = epoch
-		}
-		if !cache.hasRev || cache.rev != rev {
-			cache.deleted = nil
-		}
-		if len(seedUsed) > 0 {
-			if cache.used == nil {
-				cache.used = make(map[string]struct{}, len(seedUsed))
-			}
-			for _, name := range seedUsed {
-				cache.used[name] = struct{}{}
-			}
-		}
-		cache.rev = rev
-		cache.hasRev = true
-		cache.outside = ok
-		cache.snap = snap
-		if ok {
-			cache.builds++
-		}
-		cache.mu.Unlock()
-	}
-	return snap, ok, cache
-}
-
-func noteMySQLOutsideUsed(db integrations.MockMemDb, name string) {
-	if name == "" {
-		return
-	}
-	if kept, ok := integrations.Keep(db, mysqlOutsideCacheSlot{}, func() any {
-		return &mysqlOutsideCache{}
-	}); ok {
-		kept.(*mysqlOutsideCache).markUsed(name)
-	}
-}
-
-func noteMySQLOutsideDeleted(db integrations.MockMemDb, name string) {
-	if name == "" {
-		return
-	}
-	if kept, ok := integrations.Keep(db, mysqlOutsideCacheSlot{}, func() any {
-		return &mysqlOutsideCache{}
-	}); ok {
-		kept.(*mysqlOutsideCache).markDeleted(name)
-	}
+	return snap, ok, nil
 }
 
 func mysqlOutsideCacheBuilds(db integrations.MockMemDb) int64 {
@@ -457,6 +562,15 @@ func mysqlOutsideCacheBuilds(db integrations.MockMemDb) int64 {
 		return &mysqlOutsideCache{}
 	}); ok {
 		return kept.(*mysqlOutsideCache).buildCount()
+	}
+	return 0
+}
+
+func mysqlOutsideCacheRetained(db integrations.MockMemDb) int {
+	if kept, ok := integrations.Keep(db, mysqlOutsideCacheSlot{}, func() any {
+		return &mysqlOutsideCache{}
+	}); ok {
+		return kept.(*mysqlOutsideCache).retainedCount()
 	}
 	return 0
 }

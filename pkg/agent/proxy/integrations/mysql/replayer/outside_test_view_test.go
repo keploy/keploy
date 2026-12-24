@@ -224,15 +224,27 @@ func TestMySQLOutsideTestView_Differential1000Sequences(t *testing.T) {
 			t.Logf("in-test mysql diff probe[%d]: released=matched exactInTest=refused (reason: drifted SQL literal or bind param)", i)
 		}
 	}
-	// Probes 3 & 4 are exact matches, probe 9 is unmatchable in both; the other 7 are drifted.
-	if diffs != 7 {
-		t.Fatalf("in-test mysql diffs = %d, want 7 drifted probes refused", diffs)
+	// Probes 3 & 4 are exact matches, probe 9 is unmatchable in both; probes
+	// 0, 1, 2, 6, 7, 8 differ only in unique dynamic/unclear IDs (excused under
+	// S20); probe 5 differs in a plain-word business key ('unknown_key') and
+	// MUST be refused, plus an explicit business-value drift on INSERT/EXECUTE
+	// MUST be refused.
+	if diffs != 1 {
+		t.Fatalf("in-test mysql diffs = %d, want 1 business-diff probe refused (probes 0-2,6-8 excused by S20 unique dynamic/unclear ID)", diffs)
+	}
+	for _, bizProbe := range []mysql.Request{
+		queryReq("INSERT INTO roles (id, name) VALUES ('11111111-1111-1111-1111-111111111111', 'superadmin')"),
+		liveExec("t-1", "superadmin"),
+	} {
+		if _, extOK, _, _ := replayer.MatchForTest(ctx, logger, bizProbe, extIn, extCtx); extOK {
+			t.Fatal("in-test business-value drift must be refused under strict matching")
+		}
 	}
 }
 
 // TestMySQLOutsideTestView_InTestStillRefusesDrift verifies that inside an
-// open test (ServeExactTest("T1", ...)), drifted COM_QUERY literals and
-// drifted COM_STMT_EXECUTE parameters remain refused.
+// open test (ServeExactTest("T1", ...)), drifted business COM_QUERY literals
+// and drifted COM_STMT_EXECUTE parameters remain refused.
 func TestMySQLOutsideTestView_InTestStillRefusesDrift(t *testing.T) {
 	t0 := diffBase.Add(time.Second)
 	ins := makeRoleInsertMock("ins-admin", "11111111-1111-1111-1111-111111111111", "admin", t0, 0x0002)
@@ -243,7 +255,7 @@ func TestMySQLOutsideTestView_InTestStillRefusesDrift(t *testing.T) {
 
 	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
 	dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
-	_, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('99999999-0000-0000-0000-000000000000', 'admin')"), mm, dctx)
+	_, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('11111111-1111-1111-1111-111111111111', 'superadmin')"), mm, dctx)
 	if err != nil || ok {
 		t.Fatalf("in-test drifted COM_QUERY: ok=%v err=%v, want miss", ok, err)
 	}
@@ -485,7 +497,7 @@ func (d *midCloseMySQLDb) MarkMockAsUsed(m models.Mock) bool {
 func TestMySQLOutsideTestView_MidMatchCloseStaysStrict(t *testing.T) {
 	t0 := diffBase.Add(time.Second)
 	mExact := makeRoleInsertMock("ins-exact", "11111111-1111-1111-1111-111111111111", "admin", t0, 0x0002)
-	mDrift := makeRoleInsertMock("ins-drift", "22222222-2222-2222-2222-222222222222", "admin", t0.Add(time.Millisecond), 0x0002)
+	mDrift := makeRoleInsertMock("ins-drift", "11111111-1111-1111-1111-111111111111", "superadmin", t0.Add(time.Millisecond), 0x0002)
 
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
@@ -967,9 +979,9 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 		t.Fatalf("scoped mock replay startup: ok=%v resp=%v miss=%s err=%v, want ok-boot-mig", ok, resp, miss, err)
 	}
 
-	// Open a test scope: drifted call is now refused.
+	// Open a test scope: drifted business call is now refused.
 	mm.SetScopeMocks([]*models.Mock{t1Mock}, []*models.Mock{boot}, true)
-	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('99999999-9999-9999-9999-999999999999', 'admin')"), mm, dctx); err != nil || ok {
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('11111111-1111-1111-1111-111111111111', 'superadmin')"), mm, dctx); err != nil || ok {
 		t.Fatalf("scoped mock replay inside open scope: ok=%v err=%v, want refused", ok, err)
 	}
 
@@ -980,13 +992,13 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 		t.Fatalf("scoped mock replay after scope close: ok=%v resp=%v miss=%s err=%v, want ok-boot-mig", ok, resp, miss, err)
 	}
 
-	// 3: Unscoped mock replay (no SDK) -> stays strict even before any test.
+	// 3: Unscoped mock replay (no SDK) -> stays strict on business drift even before any test.
 	mmUnscoped := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mmUnscoped.Close()
-	boot2 := makeRoleInsertMock("boot-mig-2", "2026-01-01T00:00:00Z", "001", t0, 0x0002)
+	boot2 := makeRoleInsertMock("boot-mig-2", "2026-01-01T00:00:00Z", "alpha", t0, 0x0002)
 	mmUnscoped.SetMocksWithWindow(nil, []*models.Mock{boot2}, models.BaseTime, time.Now().Add(time.Hour))
 	mmUnscoped.SetExactMatching(true)
-	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:00:00Z', '001')"), mmUnscoped, dctx); err != nil || ok {
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-01-01T00:00:00Z', 'beta')"), mmUnscoped, dctx); err != nil || ok {
 		t.Fatalf("unscoped mock replay: ok=%v err=%v, want refused", ok, err)
 	}
 }
@@ -1541,5 +1553,171 @@ func TestMySQLOutsideTestPool_Startup1000Calls100kRecordings(t *testing.T) {
 	t.Logf("MYSQL_STARTUP_1000x100000 elapsed=%v builds=%d", elapsed, builds)
 	if builds != 1 {
 		t.Fatalf("mysql outside cache builds = %d, want 1", builds)
+	}
+}
+
+// TestMySQLOutsideCache_WhenRestagedDropsInTestIsolationCrossTreeAnd1kInTest
+// verifies on the real proxy.MockManager:
+//  1. Per-set outside caches drop immediately on every restage and Close()
+//     via WhenRestaged (MySQLOutsideCacheRetainedForTest == 0 before next call).
+//  2. Restaged held calls (RestagedGeneration) bypass the shared cache and
+//     never clobber the active set's cached snapshot.
+//  3. In-test updateMock never pollutes mysqlOutsideCache.used, so serving a
+//     reusable config recording inside Test 1 preserves gap order (cfg-1 first).
+//  4. Cross-tree timestamp inversion (startup ts=5s, unfiltered ts=1s) serves
+//     earliest unused u1 first without false seedUsed skipping.
+func TestMySQLOutsideCache_WhenRestagedDropsInTestIsolationCrossTreeAnd1kInTest(t *testing.T) {
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	t0 := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+	dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
+
+	// 1 + 2: WhenRestaged drops per-set cache across 3 sets + Close(), and a
+	// restaged held call never clobbers the live set's cache.
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	s1 := diffMock("set1-boot", "c1", []mysql.Request{queryReq("SELECT 'set1'")}, t0, models.LifetimeSession, "config")
+	s1.Spec.MySQLResponses[0].Payload = "resp-set1"
+	mm.SetMocksWithWindow(nil, []*models.Mock{s1}, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{s1.Name})
+
+	heldRound := integrations.MarkCallRound(mm)
+	heldDB, moved := mm.HoldToRound(heldRound)
+
+	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set1'"), mm, dctx); err != nil || !ok || resp.Payload != "resp-set1" {
+		t.Fatalf("set 1 outside call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := replayer.MySQLOutsideCacheRetainedForTest(mm); got == 0 {
+		t.Fatalf("set 1 expected retained outside cache > 0, got %d", got)
+	}
+
+	// Restage Set 2 via ResetForReplaySession -> cache drops immediately.
+	mm.ResetForReplaySession()
+	if got := replayer.MySQLOutsideCacheRetainedForTest(mm); got != 0 {
+		t.Fatalf("after ResetForReplaySession, retained outside cache = %d, want 0", got)
+	}
+	s2 := diffMock("set2-boot", "c1", []mysql.Request{queryReq("SELECT 'set2'")}, t0.Add(time.Second), models.LifetimeSession, "config")
+	s2.Spec.MySQLResponses[0].Payload = "resp-set2"
+	mm.SetMocksWithWindow(nil, []*models.Mock{s2}, models.BaseTime, t0.Add(2*time.Hour))
+	mm.ServeExactPool(models.PoolKeyNone, []string{s2.Name})
+	if !moved() {
+		t.Fatal("expected held call from set 1 to observe restage")
+	}
+	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set2'"), mm, dctx); err != nil || !ok || resp.Payload != "resp-set2" {
+		t.Fatalf("set 2 outside call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	buildsBeforeHeld := replayer.OutsideCacheBuildsForTest(mm)
+
+	// Stale held handle from Set 1 (RestagedGeneration) misses and must NOT
+	// clobber Set 2's cached snapshot or trigger a rebuild on the next live call.
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set1'"), heldDB, dctx); err != nil || ok {
+		t.Fatalf("restaged held call must miss: ok=%v err=%v", ok, err)
+	}
+	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set2'"), mm, dctx); err != nil || !ok || resp.Payload != "resp-set2" {
+		t.Fatalf("set 2 call after stale held call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if buildsAfter := replayer.OutsideCacheBuildsForTest(mm); buildsAfter != buildsBeforeHeld {
+		t.Fatalf("stale held call clobbered live cache: builds %d -> %d", buildsBeforeHeld, buildsAfter)
+	}
+
+	// Restage Set 3 directly via SetMocksWithWindow -> cache drops immediately.
+	s3 := diffMock("set3-boot", "c1", []mysql.Request{queryReq("SELECT 'set3'")}, t0.Add(2*time.Second), models.LifetimeSession, "config")
+	s3.Spec.MySQLResponses[0].Payload = "resp-set3"
+	mm.SetMocksWithWindow(nil, []*models.Mock{s3}, models.BaseTime, t0.Add(3*time.Hour))
+	if got := replayer.MySQLOutsideCacheRetainedForTest(mm); got != 0 {
+		t.Fatalf("after SetMocksWithWindow restage, retained outside cache = %d, want 0", got)
+	}
+	mm.ServeExactPool(models.PoolKeyNone, []string{s3.Name})
+	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set3'"), mm, dctx); err != nil || !ok || resp.Payload != "resp-set3" {
+		t.Fatalf("set 3 outside call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	mm.Close()
+	if got := replayer.MySQLOutsideCacheRetainedForTest(mm); got != 0 {
+		t.Fatalf("after Close(), retained outside cache = %d, want 0", got)
+	}
+
+	// 3: In-test updateMock must NOT mark cfg-1 used in mysqlOutsideCache, so
+	// returning to the gap serves cfg-1 first (not cfg-2).
+	mmIso := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mmIso.Close()
+	cfg1 := diffMock("cfg-1", "c1", []mysql.Request{queryReq("SELECT val FROM cfg")}, t0.Add(time.Second), models.LifetimeSession, "config")
+	cfg1.Spec.MySQLResponses[0].Payload = "val-cfg-1"
+	cfg2 := diffMock("cfg-2", "c1", []mysql.Request{queryReq("SELECT val FROM cfg")}, t0.Add(2*time.Second), models.LifetimeSession, "config")
+	cfg2.Spec.MySQLResponses[0].Payload = "val-cfg-2"
+	mmIso.SetMocksWithWindow(nil, []*models.Mock{cfg1, cfg2}, models.BaseTime, t0.Add(time.Hour))
+
+	// Serve cfg-1 inside Test 1.
+	mmIso.ServeExactTest("T1", nil)
+	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT val FROM cfg"), mmIso, dctx); err != nil || !ok || resp.Payload != "val-cfg-1" {
+		t.Fatalf("in-test cfg call: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if builds := replayer.OutsideCacheBuildsForTest(mmIso); builds != 0 {
+		t.Fatalf("in-test call must not build outside cache, got %d", builds)
+	}
+	if retained := replayer.MySQLOutsideCacheRetainedForTest(mmIso); retained != 0 {
+		t.Fatalf("in-test updateMock polluted outside cache retained=%d, want 0", retained)
+	}
+	// Now enter the gap: cfg-1 MUST still be served first, then cfg-2, then cfg-2.
+	mmIso.ServeExactPool(models.PoolKeyNone, []string{cfg1.Name, cfg2.Name})
+	for i, want := range []string{"val-cfg-1", "val-cfg-2", "val-cfg-2"} {
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT val FROM cfg"), mmIso, dctx)
+		if err != nil || !ok || resp.Payload != want {
+			t.Fatalf("gap call %d after in-test serve: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, want)
+		}
+	}
+
+	// 4: Cross-tree timestamp inversion (startup ts=5s, unfiltered ts=1s) must
+	// serve earliest unused u1 first, then s1, then repeat s1.
+	mmCross := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mmCross.Close()
+	u1 := diffMock("mysql-cross-u1", "c1", []mysql.Request{queryReq("SELECT 'cross'")}, t0.Add(time.Second), models.LifetimeSession, "config")
+	u1.Spec.MySQLResponses[0].Payload = "resp-u1"
+	s1Cross := diffMock("mysql-cross-s1", "c1", []mysql.Request{queryReq("SELECT 'cross'")}, t0.Add(5*time.Second), models.LifetimeSession, "config")
+	s1Cross.Spec.MySQLResponses[0].Payload = "resp-s1"
+	mmCross.SetMocksWithWindowThreeTier(nil, []*models.Mock{u1}, []*models.Mock{s1Cross}, models.BaseTime, t0.Add(time.Hour))
+	mmCross.ServeExactPool(models.PoolKeyNone, []string{u1.Name, s1Cross.Name})
+
+	for i, want := range []string{"resp-u1", "resp-s1", "resp-s1"} {
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'cross'"), mmCross, dctx)
+		if err != nil || !ok || resp.Payload != want {
+			t.Fatalf("mysql cross-tree call %d: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, want)
+		}
+	}
+}
+
+// TestMySQLInTest_1000CallsSpeedAndZeroOutsideCacheBuilds verifies 1,000
+// consuming in-test MySQL COM_QUERY calls on the real proxy.MockManager never
+// build or pollute the outside-pool cache and logs timing for A/B comparison.
+func TestMySQLInTest_1000CallsSpeedAndZeroOutsideCacheBuilds(t *testing.T) {
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+	t0 := time.Date(2026, 12, 24, 13, 30, 0, 0, time.UTC)
+	const n = 1000
+	mocks := make([]*models.Mock, n)
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("mysql-intest-%04d", i)
+		q := fmt.Sprintf("SELECT val FROM orders_%04d WHERE id = %d", i, i)
+		m := diffMock(name, "c1", []mysql.Request{queryReq(q)}, t0.Add(time.Duration(i)*time.Millisecond), models.LifetimePerTest, "per-test")
+		m.Spec.MySQLResponses[0].Payload = fmt.Sprintf("ok-%04d", i)
+		mocks[i] = m
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(time.Hour))
+	mm.ServeExactTest("T-mysql-1000", mocks)
+
+	dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		q := fmt.Sprintf("SELECT val FROM orders_%04d WHERE id = %d", i, i)
+		want := fmt.Sprintf("ok-%04d", i)
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(q), mm, dctx)
+		if err != nil || !ok || resp.Payload != want {
+			t.Fatalf("in-test mysql call %d: ok=%v resp=%v err=%v, want %s", i, ok, resp, err, want)
+		}
+	}
+	elapsed := time.Since(start)
+	builds := replayer.OutsideCacheBuildsForTest(mm)
+	retained := replayer.MySQLOutsideCacheRetainedForTest(mm)
+	t.Logf("MYSQL_INTEST_1000 elapsed=%v outsideBuilds=%d outsideRetained=%d", elapsed, builds, retained)
+	if builds != 0 || retained != 0 {
+		t.Fatalf("in-test MySQL calls must not touch outside cache: builds=%d retained=%d", builds, retained)
 	}
 }

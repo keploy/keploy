@@ -259,14 +259,14 @@ func TestExactMySQL_DynamicVal_ExecuteAndQuery_AndRefusalOfDifferentValue(t *tes
 	})
 
 	t.Run("ambiguous_two_dynamicval_fits_refused", func(t *testing.T) {
-		const sqlText = "INSERT INTO orders (id, item) VALUES (?, ?)"
+		const sqlText = "INSERT INTO orders (id, hash_sig) VALUES (?, ?)"
 		m1 := mkExecMock("ord-amb-1", sqlText, []mysql.Parameter{
-			{Type: uint16(mysql.FieldTypeString), Value: "6f1c1d2e-3b4a-4c5d-8e6f-1a2b3c4d5e6f"},
-			{Type: uint16(mysql.FieldTypeString), Value: "book"},
+			{Type: uint16(mysql.FieldTypeString), Value: "order-fixed"},
+			{Type: uint16(mysql.FieldTypeString), Value: "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"},
 		}, 1)
 		m2 := mkExecMock("ord-amb-2", sqlText, []mysql.Parameter{
-			{Type: uint16(mysql.FieldTypeString), Value: "11111111-2222-4333-8444-555555555555"},
-			{Type: uint16(mysql.FieldTypeString), Value: "book"},
+			{Type: uint16(mysql.FieldTypeString), Value: "order-fixed"},
+			{Type: uint16(mysql.FieldTypeString), Value: "$2b$10$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW"},
 		}, 2)
 		mm := newExactMM(t, []*models.Mock{m1, m2})
 		dctx := &wire.DecodeContext{
@@ -274,11 +274,11 @@ func TestExactMySQL_DynamicVal_ExecuteAndQuery_AndRefusalOfDifferentValue(t *tes
 			StmtIDToQuery:      map[uint32]string{1: sqlText},
 		}
 		live := mkLiveExec(sqlText, []mysql.Parameter{
-			{Type: uint16(mysql.FieldTypeString), Value: "a93e4b2c-7d8e-4f1a-9b2c-3d4e5f6a7b8c"},
-			{Type: uint16(mysql.FieldTypeString), Value: "book"},
+			{Type: uint16(mysql.FieldTypeString), Value: "order-fixed"},
+			{Type: uint16(mysql.FieldTypeString), Value: "$2b$10$7EqJtq98hPqEX7fNZaFWoOhi5E4kM5xG8Y8p8Y8p8Y8p8Y8p8Y8pK"},
 		})
 		if _, ok, _, _ := replayer.MatchForTest(context.Background(), zap.NewNop(), live, mm, dctx); ok {
-			t.Fatal("ambiguous two-fit dynamicval EXECUTE must be refused")
+			t.Fatal("ambiguous two-fit VerdictUnclear EXECUTE must be refused")
 		}
 	})
 }

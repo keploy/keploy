@@ -1323,7 +1323,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			outsideScanKey, outsideIdxKind = keyClose, mysqlOutsideIdxPrepared
 		case sCOM_QUERY:
 			if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && !readsLegacy(qp) {
-				outsideScanKey, outsideIdxKind = keyQuery+liveStatement, mysqlOutsideIdxQuery
+				outsideScanKey, outsideIdxKind = liveStatement, mysqlOutsideIdxQuery
 			}
 		case sCOM_STMT_EXEC:
 			if liveExec.identity != "" && !outsideSnap.hasUnnamedExec(outsideCache) {
@@ -3283,7 +3283,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 				// The server answers no SEND_LONG_DATA: F gave the
 				// application nothing back (stateServed).
-				if updateMock(ctx, logger, chosen, mockDb, detected) {
+				var oc *mysqlOutsideCache
+				if useOutsidePool {
+					oc = outsideCache
+				}
+				if updateMockWithOutside(ctx, logger, chosen, mockDb, detected, oc) {
 					stateServed(ctx, chosen, &req.PacketBundle, nil)
 					if outside && !sldExactBytes(chosen, &req.PacketBundle) && opts.probed == nil {
 						noteMySQLOutsideServe(logger, mockDb, chosen.Name)
@@ -3564,7 +3568,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if len(mysqlWinKeys) > 0 {
 			_ = integrations.AdmitWindowMock(mockDb, matchedMock)
 		}
-		if okk := updateMock(ctx, logger, matchedMock, mockDb, detectedNoise); !okk {
+		var oc *mysqlOutsideCache
+		if useOutsidePool {
+			oc = outsideCache
+		}
+		if okk := updateMockWithOutside(ctx, logger, matchedMock, mockDb, detectedNoise, oc); !okk {
 			logger.Debug("failed to update the matched mock")
 			return nil, false, nil, &refusedConsume{mock: matchedMock}
 		}
@@ -4766,6 +4774,10 @@ func matchResetConnectionPacket(_ context.Context, _ *zap.Logger, expected, actu
 // request (integrations.ServingIn), so a request aloft on another connection
 // that reads no recording leaves this one's serve in its order.
 func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string) bool {
+	return updateMockWithOutside(ctx, logger, matchedMock, mockDb, detectedNoise, nil)
+}
+
+func updateMockWithOutside(ctx context.Context, logger *zap.Logger, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string, outsideCache *mysqlOutsideCache) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
@@ -4810,8 +4822,8 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 			logger.Debug("failed to update matched session/connection mock",
 				zap.String("mock", updatedMock.Name),
 				zap.Stringer("lifetime", lifetime))
-		} else {
-			noteMySQLOutsideUsed(mockDb, matchedMock.Name)
+		} else if outsideCache != nil {
+			outsideCache.markUsed(matchedMock.Name)
 		}
 		return updated
 	}
@@ -4842,11 +4854,15 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 		answeredNote(mockDb).add(mockDb, placesOf(matchedMock))
 	}
 	if mockDb.DeleteFilteredMock(deleteMock) {
-		noteMySQLOutsideDeleted(mockDb, matchedMock.Name)
+		if outsideCache != nil {
+			outsideCache.markDeleted(matchedMock.Name)
+		}
 		return true
 	}
 	if mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock) || usedOrRefused() {
-		noteMySQLOutsideUsed(mockDb, matchedMock.Name)
+		if outsideCache != nil {
+			outsideCache.markUsed(matchedMock.Name)
+		}
 		return true
 	}
 	logger.Debug("failed to delete or update matched per-test mock",

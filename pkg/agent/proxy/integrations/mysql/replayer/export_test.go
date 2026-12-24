@@ -431,3 +431,10 @@ func MatchBoundForTest(ctx context.Context, logger *zap.Logger, req mysql.Reques
 	}
 	return resp, ok, missText, err
 }
+
+// MySQLOutsideCacheRetainedForTest reports how many cached outside-pool
+// snapshots are currently retained on db so tests can assert WhenRestaged
+// drops per-set caches immediately on restage and Close().
+func MySQLOutsideCacheRetainedForTest(db integrations.MockMemDb) int {
+	return mysqlOutsideCacheRetained(db)
+}

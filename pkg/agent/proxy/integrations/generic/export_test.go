@@ -19,3 +19,10 @@ func FuzzyMatchForTest(ctx context.Context, logger *zap.Logger, reqBuff [][]byte
 func OutsideCacheBuildsForTest(db integrations.MockMemDb) int64 {
 	return genericOutsideCacheBuilds(db)
 }
+
+// OutsideCacheRetainedForTest returns the number of retained cache entries
+// (snapshots + used/deleted/promoted markers) held in the per-set outside
+// cache so tests can verify WhenRestaged drops the cache on restage and Close.
+func OutsideCacheRetainedForTest(db integrations.MockMemDb) int {
+	return genericOutsideCacheRetained(db)
+}
