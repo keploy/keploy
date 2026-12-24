@@ -333,6 +333,10 @@ type strictKnown struct {
 	// mockMeta carries the candidate mock's Spec.Metadata for deterministic
 	// outgoing header excusal checks (nil when absent).
 	mockMeta map[string]string
+	// allowBinaryDiff, when true, accepts non-UTF-8 binary bodies (and non-UTF-8
+	// binary multipart parts with equal part metadata/media type) without
+	// comparing their bytes. Text (valid UTF-8) stays strictly compared.
+	allowBinaryDiff bool
 	// recRawPath and liveRawPath preserve raw percent-encoded path boundaries
 	// (such as %2F) for redacted segment verification when URL redaction is active.
 	recRawPath  string
@@ -666,6 +670,10 @@ func strictHeadDiff(ctx context.Context, input *req, live destination, m *models
 // checked against bgSpans (learn.CallSpansOf, bounded by the set's begin,
 // never by a serve) instead of learn.ClockSpanOf.
 func strictDiffWith(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, but map[string]bool, bgSpans []learn.Span) []strictField {
+	return strictDiffCore(ctx, input, live, m, n, but, bgSpans, false)
+}
+
+func strictDiffCore(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, but map[string]bool, bgSpans []learn.Span, allowBinaryDiff bool) []strictField {
 	r := m.Spec.HTTPReq
 	if r == nil {
 		return []strictField{field(models.MockFieldDiff{Path: "method", Kind: models.DiffKindMissingInMock, Actual: input.method})}
@@ -673,6 +681,7 @@ func strictDiffWith(ctx context.Context, input *req, live destination, m *models
 	strictDiffs.Add(1)
 	k := newStrictKnown(m, n, but)
 	k.envCtx = ctx
+	k.allowBinaryDiff = allowBinaryDiff
 	var out []strictField
 	if string(r.Method) != input.method {
 		out = append(out, field(valueDiff("method", string(r.Method), input.method)))
@@ -1964,6 +1973,9 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 		if bytes.Equal(r.BodyRaw, input.body) {
 			return nil
 		}
+		if k.allowBinaryDiff && isBinaryBytes(r.BodyRaw) && isBinaryBytes(input.body) {
+			return nil
+		}
 		return []strictField{bodyChanged()}
 	}
 	rec, live := recordedBody(r), input.body
@@ -1994,6 +2006,9 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 	}
 	if keys, ok := envrewrite.MatchValue(k.envCtx, string(rec), string(live)); ok {
 		track.addSub(keys)
+		return nil
+	}
+	if k.allowBinaryDiff && isBinaryBytes(rec) && isBinaryBytes(live) {
 		return nil
 	}
 	return []strictField{bodyChanged()}
@@ -2179,8 +2194,8 @@ func isMultipartMediaType(mt string) bool {
 // formPart is one part of a multipart body (multipart/form-data or
 // multipart/related).
 type formPart struct {
-	name, file, mediaType string
-	data                  []byte
+	name, file, mediaType, partMediaType string
+	data                                 []byte
 }
 
 // multipartDiffs compares two multipart bodies part by part, each read by its
@@ -2201,6 +2216,9 @@ func (k strictKnown) multipartDiffs(recCT, rec, liveCT string, live []byte) []st
 			return append(out, bodyChanged())
 		}
 		if bytes.Equal(rp[i].data, lp[i].data) {
+			continue
+		}
+		if k.allowBinaryDiff && rp[i].partMediaType == lp[i].partMediaType && isBinaryBytes(rp[i].data) && isBinaryBytes(lp[i].data) {
 			continue
 		}
 		if rp[i].file == "" && (k.n.body.Covers(rp[i].name, "", false) || !k.guards(rp[i].name) && (k.learnedAt(path, "") || k.redacted(string(rp[i].data)))) {
@@ -2290,11 +2308,12 @@ func multipartParts(ct string, body []byte) ([]formPart, bool) {
 			return nil, false
 		}
 		name := multipartPartName(related, p, len(out))
+		rawPartMT := mediaTypeKey(p.Header.Get("Content-Type"))
 		partMT := ""
 		if related {
-			partMT = mediaTypeKey(p.Header.Get("Content-Type"))
+			partMT = rawPartMT
 		}
-		out = append(out, formPart{name: name, file: p.FileName(), mediaType: partMT, data: data})
+		out = append(out, formPart{name: name, file: p.FileName(), mediaType: partMT, partMediaType: rawPartMT, data: data})
 	}
 }
 

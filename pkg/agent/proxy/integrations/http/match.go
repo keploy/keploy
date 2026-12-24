@@ -1680,6 +1680,8 @@ func (h *HTTP) matchGiantStrict(
 		bestTier      []*models.Mock
 		loginCands    []*models.Mock
 		hasLoginDiff  bool
+		binaryCands   []*models.Mock
+		wantBinary    = !provenswitch.On() && inputMayBeBinary(input)
 		bestNear      nearest
 		streamErr     error
 	)
@@ -1744,6 +1746,21 @@ func (h *HTTP) matchGiantStrict(
 				}
 				hasLoginDiff = true
 				loginCands = append(loginCands, fits...)
+				if firstFit == nil && len(binaryCands) > 0 {
+					sv, ans, rt, bErr := h.strictServeFitsWith(ctx, input, live, binaryCands, own, mockDb, strict, statefulMocks, true)
+					if bErr != nil {
+						return false, nil, nil, false, bErr
+					}
+					if ans != nil {
+						return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: ans}, false, nil
+					}
+					if rt {
+						return false, nil, nil, true, nil
+					}
+					if sv != nil {
+						return true, sv, nil, false, nil
+					}
+				}
 				if firstFit == nil {
 					firstFit = fits[0]
 				}
@@ -1764,6 +1781,14 @@ func (h *HTTP) matchGiantStrict(
 		}
 		if firstFit != nil {
 			return true
+		}
+		if wantBinary {
+			bf, bErr := strictBinaryFits(ctx, input, live, ch, strict)
+			if bErr != nil {
+				streamErr = bErr
+				return false
+			}
+			binaryCands = append(binaryCands, bf...)
 		}
 		near, nErr := strictClosest(ctx, input, live, ch, strict, h.verifying())
 		if nErr != nil {
@@ -1813,6 +1838,21 @@ func (h *HTTP) matchGiantStrict(
 		// Even on exact-value giant fit, reserve the exact login header so a
 		// later renewed user cannot steal this exact-matched recording.
 		_, rollbackLogin, _ = h.rankLoginHeaderFits(input, live, []*models.Mock{firstFit}, mockDb, strict)
+	}
+	if firstFit == nil && len(binaryCands) > 0 {
+		sv, ans, rt, bErr := h.strictServeFitsWith(ctx, input, live, binaryCands, own, mockDb, strict, statefulMocks, true)
+		if bErr != nil {
+			return false, nil, nil, false, bErr
+		}
+		if ans != nil {
+			return false, nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: ans}, false, nil
+		}
+		if rt {
+			return false, nil, nil, true, nil
+		}
+		if sv != nil {
+			return true, sv, nil, false, nil
+		}
 	}
 	if firstFit == nil {
 		phase := models.MatchPhaseStrict

@@ -226,6 +226,14 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 	if err != nil {
 		return nil, nil, false, err
 	}
+	binaryFallback := false
+	if len(fits) == 0 && !provenswitch.On() && inputMayBeBinary(input) {
+		fits, err = strictBinaryFits(ctx, input, live, pool, n)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		binaryFallback = len(fits) > 0
+	}
 	if len(fits) == 0 {
 		// A miss: find the closest recording in pool, matching strictCompare's
 		// order and tie-breaking without comparing recordings that cannot beat
@@ -260,7 +268,7 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 		}
 		return nil, diag, false, nil
 	}
-	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, ownedBy(ctx), mockDb, n, statefulMocks)
+	served, answered, retry, err := h.strictServeFitsWith(ctx, input, live, fits, ownedBy(ctx), mockDb, n, statefulMocks, binaryFallback)
 	if answered != nil {
 		return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 	}
@@ -274,6 +282,10 @@ func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool [
 // has answered); retry is true when another connection took the recording
 // first.
 func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	return h.strictServeFitsWith(ctx, input, live, fits, own, mockDb, n, statefulMocks, false)
+}
+
+func (h *HTTP) strictServeFitsWith(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool, binaryFallback bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
 	fits, minRedactedSlots := preferFewerRedactedURLFits(input, fits, n.url)
 	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
 	if ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
@@ -332,6 +344,9 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 		if !walkAll && !sameLoginHeaderValues(m, chosenRef, n) {
 			return false
 		}
+		if binaryFallback {
+			return len(strictDiffBinary(ctx, input, live, m, n)) == 0
+		}
 		return len(strictDiff(ctx, input, live, m, n)) == 0
 	}
 	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
@@ -378,6 +393,9 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	}
 	if emitLoginNotice != nil {
 		emitLoginNotice()
+	}
+	if binaryFallback {
+		h.emitBinaryBodyNoticeOnce(mockDb, input, served)
 	}
 	return served, nil, false, nil
 }

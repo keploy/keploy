@@ -88,6 +88,9 @@ type HTTP struct {
 	// implement integrations.LoginHeaderPairStore (when it does, the per-set
 	// flag lives on models.LoginHeaderPairs and resets on ResetForReplaySession).
 	outsideFallbackOnce atomic.Bool
+	// binaryBodyNoticeOnce is the fallback once-per-set notice flag used only
+	// when mockDb does not implement integrations.ParserKeep.
+	binaryBodyNoticeOnce atomic.Bool
 	// verify is the exact view's verify mode of this handler's own reads
 	// (verifying): nil follows the process's (integrations.ExactViewVerify),
 	// what every handler the proxy makes does; a row gives a handler its
