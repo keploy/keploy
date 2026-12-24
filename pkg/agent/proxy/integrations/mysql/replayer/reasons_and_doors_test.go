@@ -1080,16 +1080,16 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		}
 
 		// Mixed databaseUnknown=true + database=shop recordings (pooled conn + new conn):
-		// Per Points 21b/21e, same known database (shop) serves first in recorded order,
-		// then Unknown (databaseUnknown=true) still pairs and serves (never refused):
-		// [unknown, shop, shop] -> shop-1, shop-2, unknown, unknown; dated write [unknown, shop] -> shop, unknown, REFUSED.
+		// Per Points 21b/21e, Unknown is not a second value and keeps recorded order
+		// alongside same known (matching v3.13.23): [unknown, shop, shop] -> 1, 2, 3, 3;
+		// dated write [unknown, shop] -> 1, 2, REFUSED.
 		unkMeta := map[string]string{"databaseUnknown": "true"}
 		shopMeta := map[string]string{"database": "shop"}
 		mu1 := mkTestMySQLQueryMock(t, "p20-unk-q1", fmt.Sprintf("SELECT status FROM jobs WHERE id = '%s'", u), "uq-1", base.Add(1*time.Second), unkMeta, nil)
 		mu2 := mkTestMySQLQueryMock(t, "p20-unk-q2", fmt.Sprintf("SELECT status FROM jobs WHERE id = '%s'", u), "uq-2", base.Add(2*time.Second), shopMeta, nil)
 		mu3 := mkTestMySQLQueryMock(t, "p20-unk-q3", fmt.Sprintf("SELECT status FROM jobs WHERE id = '%s'", u), "uq-3", base.Add(3*time.Second), shopMeta, nil)
 		mmUnkQ := makeExactTestMySQLManager(t, "p20-unk-q", []*models.Mock{mu1, mu2, mu3}, nil, []*models.Mock{mu1, mu2, mu3}, winStart, winEnd, base.Add(time.Minute))
-		for i, want := range []string{"uq-2", "uq-3", "uq-1", "uq-1"} {
+		for i, want := range []string{"uq-1", "uq-2", "uq-3", "uq-3"} {
 			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveVA, mmUnkQ, dctx)
 			if err != nil || !ok || okInfo(r) != want {
 				t.Fatalf("mixed [unknown,shop,shop] query poll %d = (%q, ok=%v, miss=%s, err=%v), want %q", i+1, okInfo(r), ok, miss, err, want)
@@ -1102,7 +1102,7 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		eu3 := mkTestMySQLExecMock(t, "p20-unk-e3", execJobSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: u}}, "ue-3", base.Add(3*time.Second), nil)
 		eu3.Spec.Metadata["database"] = "shop"
 		mmUnkE := makeExactTestMySQLManager(t, "p20-unk-e", []*models.Mock{eu1, eu2, eu3}, nil, []*models.Mock{eu1, eu2, eu3}, winStart, winEnd, base.Add(time.Minute))
-		for i, want := range []string{"ue-2", "ue-3", "ue-1", "ue-1"} {
+		for i, want := range []string{"ue-1", "ue-2", "ue-3", "ue-3"} {
 			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveVAE, mmUnkE, execJobCtx)
 			if err != nil || !ok || okInfo(r) != want {
 				t.Fatalf("mixed [unknown,shop,shop] exec poll %d = (%q, ok=%v, miss=%s, err=%v), want %q", i+1, okInfo(r), ok, miss, err, want)
@@ -1117,8 +1117,8 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		ruw1, okuw1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveUnkW, mmUnkW, dctx)
 		ruw2, okuw2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveUnkW, mmUnkW, dctx)
 		_, okuw3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveUnkW, mmUnkW, dctx)
-		if !okuw1 || okInfo(ruw1) != "uw-2" || !okuw2 || okInfo(ruw2) != "uw-1" || okuw3 {
-			t.Fatalf("mixed [unknown,shop] dated write = (%q/%v, %q/%v, ok3=%v), want (uw-2, uw-1, false)", okInfo(ruw1), okuw1, okInfo(ruw2), okuw2, okuw3)
+		if !okuw1 || okInfo(ruw1) != "uw-1" || !okuw2 || okInfo(ruw2) != "uw-2" || okuw3 {
+			t.Fatalf("mixed [unknown,shop] dated write = (%q/%v, %q/%v, ok3=%v), want (uw-1, uw-2, false)", okInfo(ruw1), okuw1, okInfo(ruw2), okuw2, okuw3)
 		}
 
 		// (b) recorded u,w,u = 1,2,3; live v,x,v = 1,2,3 (read AND write).
@@ -1428,8 +1428,133 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		if erre2 != nil || !oke2 || okInfo(re2) != "exec-app-only" {
 			t.Fatalf("EXECUTE [app_user] only live root = (%q, %v, %v), want (exec-app-only, true, nil)", okInfo(re2), oke2, erre2)
 		}
-		if logsE.Len() == 0 {
-			t.Fatalf("EXECUTE [app_user] only live root emitted 0 notices, want user-diff notice")
+		foundExecNotice := false
+		for _, ent := range logsE.All() {
+			ctxMap := ent.ContextMap()
+			if ctxMap["place"] == "connection.user" && ctxMap["recorded_user"] == "app_user" && ctxMap["live_user"] == "root" {
+				foundExecNotice = true
+			}
+		}
+		if !foundExecNotice {
+			t.Fatalf("EXECUTE [app_user] only live root missing user-diff notice; entries=%v", logsE.All())
+		}
+		// 2nd repeat of the same EXECUTE in the same test must NOT emit a duplicate user-diff notice.
+		re2Repeat, oke2Repeat, _, erre2Repeat := replayer.MatchForTest(ctx, zap.New(coreE), liveExec, mmExecOnly, execRootCtx)
+		if erre2Repeat != nil || !oke2Repeat || okInfo(re2Repeat) != "exec-app-only" || logsE.Len() != 1 {
+			t.Fatalf("EXECUTE repeat = (%q, %v, %v, notices=%d), want (exec-app-only, true, nil, 1)", okInfo(re2Repeat), oke2Repeat, erre2Repeat, logsE.Len())
+		}
+
+		// 7) known_A -> unknown -> known_B pairing guard: pairing through unknown
+		//    must NOT erase known_A and steal known_B's recording.
+		uTwin := "11111111-1111-4111-8111-111111111111"
+		vTwin := "99999999-9999-4999-8999-999999999999"
+		tAlice := mkTestMySQLQueryMock(t, "p21e-k-u-k-1", fmt.Sprintf("SELECT v FROM t WHERE id = '%s'", uTwin), "alice-1", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "alice"}, nil)
+		tUnk := mkTestMySQLQueryMock(t, "p21e-k-u-k-2", fmt.Sprintf("SELECT v FROM t WHERE id = '%s'", uTwin), "unk-2", base.Add(2*time.Second), map[string]string{"database": "shop"}, nil)
+		tBob := mkTestMySQLQueryMock(t, "p21e-k-u-k-3", fmt.Sprintf("SELECT v FROM t WHERE id = '%s'", uTwin), "bob-3", base.Add(3*time.Second), map[string]string{"database": "shop", "user": "bob"}, nil)
+		mmKUK := makeExactTestMySQLManager(t, "p21e-kuk", []*models.Mock{tAlice, tUnk, tBob}, nil, []*models.Mock{tAlice, tUnk, tBob}, winStart, winEnd, base.Add(time.Minute))
+		liveKUK := liveQueryReq(fmt.Sprintf("SELECT v FROM t WHERE id = '%s'", vTwin))
+		aliceCtx := &wire.DecodeContext{Database: "shop", Username: "alice"}
+		bobCtx := &wire.DecodeContext{Database: "shop", Username: "bob"}
+		k1, okk1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveKUK, mmKUK, aliceCtx)
+		k2, okk2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveKUK, mmKUK, aliceCtx)
+		k3, okk3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveKUK, mmKUK, aliceCtx)
+		k4, okk4, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveKUK, mmKUK, bobCtx)
+		if !okk1 || okInfo(k1) != "alice-1" || !okk2 || okInfo(k2) != "unk-2" || !okk3 || okInfo(k3) != "unk-2" || !okk4 || okInfo(k4) != "bob-3" {
+			t.Fatalf("known_A->unknown->known_B = (%q/%v, %q/%v, %q/%v, %q/%v), want (alice-1, unk-2, unk-2, bob-3)",
+				okInfo(k1), okk1, okInfo(k2), okk2, okInfo(k3), okk3, okInfo(k4), okk4)
+		}
+
+		// 8) Own recording with different login (app_user) MUST still beat an unowned startup recording with root.
+		mOwnApp := mkTestMySQLQueryMock(t, "p21e-own-app", "SELECT role FROM users WHERE id = 7", "own-app-ans", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		mStartRoot := mkTestMySQLStartupQueryMock(t, "p21e-start-root", "SELECT role FROM users WHERE id = 7", "startup-root-ans", base.Add(-1*time.Minute))
+		mStartRoot.Spec.Metadata["database"] = "shop"
+		mStartRoot.Spec.Metadata["user"] = "root"
+		mmOwnBeatsStartup := makeExactTestMySQLManager(t, "p21e-own-vs-startup", []*models.Mock{mOwnApp}, []*models.Mock{mStartRoot}, []*models.Mock{mOwnApp}, winStart, winEnd, base.Add(time.Minute))
+		robs, okobs, _, errobs := replayer.MatchForTest(ctx, zap.NewNop(), liveQ, mmOwnBeatsStartup, rootCtx)
+		if errobs != nil || !okobs || okInfo(robs) != "own-app-ans" {
+			t.Fatalf("own [app_user] vs startup [root] = (%q, %v, %v), want (own-app-ans, true, nil)", okInfo(robs), okobs, errobs)
+		}
+
+		// 9) COM_STMT_PREPARE: recorded [app_user, root], live root -> root wins first (stmt_id=22).
+		pApp := roundTripMySQLMockYAML(t, &models.Mock{
+			Version: models.GetVersion(), Kind: models.MySQL, Name: "p21e-prep-app",
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"database": "shop", "user": "app_user"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_PREPARE"},
+						Message: &mysql.StmtPreparePacket{Query: prepSQL},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "COM_STMT_PREPARE_OK"},
+						Message: &mysql.StmtPrepareOkPacket{StatementID: 11, NumColumns: 11, NumParams: 1},
+					},
+				}},
+				ReqTimestampMock: base.Add(1 * time.Second),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		})
+		pRoot := roundTripMySQLMockYAML(t, &models.Mock{
+			Version: models.GetVersion(), Kind: models.MySQL, Name: "p21e-prep-root",
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"database": "shop", "user": "root"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_PREPARE"},
+						Message: &mysql.StmtPreparePacket{Query: prepSQL},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "COM_STMT_PREPARE_OK"},
+						Message: &mysql.StmtPrepareOkPacket{StatementID: 22, NumColumns: 22, NumParams: 1},
+					},
+				}},
+				ReqTimestampMock: base.Add(2 * time.Second),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		})
+		mmPrep := makeExactTestMySQLManager(t, "p21e-prep-order", []*models.Mock{pApp, pRoot}, nil, []*models.Mock{pApp, pRoot}, winStart, winEnd, base.Add(time.Minute))
+		livePrep := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_PREPARE"},
+				Message: &mysql.StmtPreparePacket{Query: prepSQL},
+			},
+		}
+		prepCtx := &wire.DecodeContext{Database: "shop", Username: "root", NextStmtID: 100, StmtIDToQuery: map[uint32]string{}, PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}}
+		rp, okp, _, errp := replayer.MatchForTest(ctx, zap.NewNop(), livePrep, mmPrep, prepCtx)
+		if errp != nil || !okp || rp == nil {
+			t.Fatalf("PREPARE [app_user,root] live root = (%v, %v, %v), want ok", rp, okp, errp)
+		}
+		prepOk, _ := rp.Message.(*mysql.StmtPrepareOkPacket)
+		if prepOk == nil || prepOk.NumColumns != 22 {
+			t.Fatalf("PREPARE [app_user,root] live root returned %+v, want NumColumns=22 (root)", prepOk)
+		}
+
+		// 10) Large single-test CI different-login fast path: 2,000 distinct queries
+		//     all recorded under app_user, replayed under root -> O(N), zero refusal, 1 notice.
+		const bulkN = 2000
+		bulkMocks := make([]*models.Mock, bulkN)
+		for i := 0; i < bulkN; i++ {
+			bulkMocks[i] = mkTestMySQLQueryMock(t, fmt.Sprintf("p21e-bulk-%d", i), fmt.Sprintf("SELECT val FROM items WHERE id = %d", i), fmt.Sprintf("b-%d", i), base.Add(time.Duration(i+1)*time.Millisecond), map[string]string{"database": "shop", "user": "app_user"}, nil)
+		}
+		mmBulk := makeExactTestMySQLManager(t, "p21e-bulk-diff-user", bulkMocks, nil, bulkMocks, winStart, winEnd, base.Add(time.Minute))
+		coreB, logsB := observer.New(zap.InfoLevel)
+		loggerB := zap.New(coreB)
+		tStart := time.Now()
+		for i := 0; i < bulkN; i++ {
+			rb, okb, _, errb := replayer.MatchForTest(ctx, loggerB, liveQueryReq(fmt.Sprintf("SELECT val FROM items WHERE id = %d", i)), mmBulk, rootCtx)
+			if errb != nil || !okb || okInfo(rb) != fmt.Sprintf("b-%d", i) {
+				t.Fatalf("bulk diff-user query %d = (%q, %v, %v)", i, okInfo(rb), okb, errb)
+			}
+		}
+		if elapsed := time.Since(tStart); elapsed > 10*time.Second {
+			t.Fatalf("bulk 2000 diff-user queries took %v (>10s, possible O(N^2) regression)", elapsed)
+		}
+		if logsB.Len() != 1 {
+			t.Fatalf("bulk 2000 diff-user queries emitted %d notices, want 1", logsB.Len())
 		}
 	})
 }

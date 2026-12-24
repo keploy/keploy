@@ -2243,7 +2243,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if gapsKnown {
 		decidedGapRank = 0
 	}
-	betterWaiting := func(curMock *models.Mock, curOnBound, curTxOk bool, curRank int, candOnBound, candTxOk bool, candRank int) bool {
+	betterWaiting := func(curMock *models.Mock, curOnBound, curTxOk bool, curRank, curAuthRank int, candOnBound, candTxOk bool, candRank, candAuthRank int) bool {
 		if curMock == nil {
 			return true
 		}
@@ -2253,7 +2253,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if candTxOk != curTxOk {
 			return candTxOk
 		}
-		return candRank < curRank
+		if candRank != curRank {
+			return candRank < curRank
+		}
+		return candAuthRank < curAuthRank
 	}
 	// commitReclaim commits the reclaim of the best candidate whose path the
 	// store takes (integrations.WindowReclaim.CommitWindowReclaim), trying
@@ -2263,9 +2266,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	commitReclaim := func(cands []reclaimCand) *models.Mock {
 		slices.SortStableFunc(cands, func(a, b reclaimCand) int {
 			switch {
-			case betterWaiting(b.mock, b.onBound, b.txOk, b.rank, a.onBound, a.txOk, a.rank):
+			case betterWaiting(b.mock, b.onBound, b.txOk, b.rank, 0, a.onBound, a.txOk, a.rank, 0):
 				return -1
-			case betterWaiting(a.mock, a.onBound, a.txOk, a.rank, b.onBound, b.txOk, b.rank):
+			case betterWaiting(a.mock, a.onBound, a.txOk, a.rank, 0, b.onBound, b.txOk, b.rank, 0):
 				return 1
 			}
 			return 0
@@ -2304,6 +2307,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			queryWaitingOnBound, execWaitingOnBound     bool
 			queryWaitingTxOk, execWaitingTxOk           bool
 			queryWaitingRank, execWaitingRank           int
+			queryWaitingAuthRank, execWaitingAuthRank   int
 			queryAuthFallbackResp, execAuthFallbackResp *mysql.Response
 			queryAuthFallbackMock, execAuthFallbackMock *models.Mock
 			queryAuthFallbackRank, execAuthFallbackRank int
@@ -2455,7 +2459,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								if sameStatementOnly {
 									authRank = mysqlOwnAuthRank(mockDb, mock, decodeCtx)
 								}
-								if authRank == 0 {
+								if authRank == 0 || (exactServing && !mysqlTestCanHaveZeroAuth(mockDb, decodeCtx)) {
 									matchedResp, matchedMock, queryMatched = &mock.Spec.MySQLResponses[0], mock, true
 								} else if queryAuthFallbackMock == nil || authRank < queryAuthFallbackRank {
 									queryAuthFallbackResp, queryAuthFallbackMock, queryAuthFallbackRank = &mock.Spec.MySQLResponses[0], mock, authRank
@@ -2464,9 +2468,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								if windowReclaim != nil && !exactServing && windowActive && candTxOk && isConsumablePerTestMock(mock) {
 									exactWindowMatches = append(exactWindowMatches, mock)
 								}
-								if betterWaiting(queryWaitingMock, queryWaitingOnBound, queryWaitingTxOk, queryWaitingRank, candOnBound, candTxOk, candRank) {
+								candAuthRank := 0
+								if sameStatementOnly {
+									candAuthRank = mysqlOwnAuthRank(mockDb, mock, decodeCtx)
+								}
+								if betterWaiting(queryWaitingMock, queryWaitingOnBound, queryWaitingTxOk, queryWaitingRank, queryWaitingAuthRank, candOnBound, candTxOk, candRank, candAuthRank) {
 									queryWaitingResp, queryWaitingMock = &mock.Spec.MySQLResponses[0], mock
-									queryWaitingOnBound, queryWaitingTxOk, queryWaitingRank = candOnBound, candTxOk, candRank
+									queryWaitingOnBound, queryWaitingTxOk, queryWaitingRank, queryWaitingAuthRank = candOnBound, candTxOk, candRank, candAuthRank
 								}
 							}
 						}
@@ -2591,13 +2599,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							continue
 						}
 						if sameStatementOnly && testsOwn(mock) {
-							if authRank := mysqlOwnAuthRank(mockDb, mock, decodeCtx); authRank > 0 {
+							if authRank := mysqlOwnAuthRank(mockDb, mock, decodeCtx); authRank > 0 && (!exactServing || mysqlTestCanHaveZeroAuth(mockDb, decodeCtx)) {
 								if queryAuthFallbackMock == nil || authRank < queryAuthFallbackRank {
 									queryAuthFallbackResp, queryAuthFallbackMock, queryAuthFallbackRank = &mock.Spec.MySQLResponses[0], mock, authRank
 								}
 								continue
 							}
-						} else if sameStatementOnly && queryAuthFallbackMock != nil {
+						} else if exactServing && queryAuthFallbackMock != nil {
 							matchedResp, matchedMock, queryMatched = queryAuthFallbackResp, queryAuthFallbackMock, true
 							break
 						}
@@ -2801,7 +2809,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								if sameStatementOnly {
 									authRank = mysqlOwnAuthRank(mockDb, mock, decodeCtx)
 								}
-								if authRank == 0 {
+								if authRank == 0 || (exactServing && !mysqlTestCanHaveZeroAuth(mockDb, decodeCtx)) {
 									matchedResp, matchedMock, stmtMatched = &mock.Spec.MySQLResponses[0], mock, true
 								} else if execAuthFallbackMock == nil || authRank < execAuthFallbackRank {
 									execAuthFallbackResp, execAuthFallbackMock, execAuthFallbackRank = &mock.Spec.MySQLResponses[0], mock, authRank
@@ -2810,9 +2818,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								if windowReclaim != nil && !exactServing && windowActive && candTxOk && isConsumablePerTestMock(mock) {
 									exactWindowMatches = append(exactWindowMatches, mock)
 								}
-								if betterWaiting(execWaitingMock, execWaitingOnBound, execWaitingTxOk, execWaitingRank, candOnBound, candTxOk, candRank) {
+								candAuthRank := 0
+								if sameStatementOnly {
+									candAuthRank = mysqlOwnAuthRank(mockDb, mock, decodeCtx)
+								}
+								if betterWaiting(execWaitingMock, execWaitingOnBound, execWaitingTxOk, execWaitingRank, execWaitingAuthRank, candOnBound, candTxOk, candRank, candAuthRank) {
 									execWaitingResp, execWaitingMock = &mock.Spec.MySQLResponses[0], mock
-									execWaitingOnBound, execWaitingTxOk, execWaitingRank = candOnBound, candTxOk, candRank
+									execWaitingOnBound, execWaitingTxOk, execWaitingRank, execWaitingAuthRank = candOnBound, candTxOk, candRank, candAuthRank
 								}
 							}
 						case recordedInATestsWindow(mock):
@@ -2943,6 +2955,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if c := matchResetConnectionPacket(ctx, logger, mockReq.PacketBundle, req.PacketBundle); c > maxMatchedCount {
 						maxMatchedCount, matchedResp, matchedMock = c, &mock.Spec.MySQLResponses[0], mock
 					}
+				}
+				if queryMatched || stmtMatched {
+					break
 				}
 			}
 			if queryMatched || stmtMatched || closeSettled || execDecided || queryUnowned {
@@ -3126,7 +3141,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					liveSQL = sqlStatementIdentity(qp.Query)
 				}
 			}
-			matchedResp, matchedMock = pickMaskedQueryCand(mockDb, cands, matchedResp, matchedMock, liveSQL)
+			matchedResp, matchedMock = pickMaskedQueryCand(mockDb, orderSliceByOwnAuth(mockDb, cands, func(c maskedQueryCand) *models.Mock { return c.mock }, decodeCtx), matchedResp, matchedMock, liveSQL)
 		}
 	}
 	// Excused-drift matching for COM_QUERY inline literals & read attributes:
@@ -3292,7 +3307,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// known pair from this test and otherwise serve first unused in
 			// recorded order with one per-set notice.
 			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
-			chosenResp, chosenMock = pickMaskedExecCand(mockDb, maskedExecOwnCands, actMsg, liveExec, liveStatementParams)
+			chosenResp, chosenMock = pickMaskedExecCand(mockDb, orderSliceByOwnAuth(mockDb, maskedExecOwnCands, func(c maskedExecCand) *models.Mock { return c.mock }, decodeCtx), actMsg, liveExec, liveStatementParams)
 			inWindow = chosenMock != nil
 			matchedExecUsedMask = chosenMock != nil
 		}

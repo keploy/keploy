@@ -54,11 +54,17 @@ type mysqlLiveAnsweredEntry struct {
 // restaging clears both maps so state never leaks across tests, reruns, or
 // stores; late callers from an older view number are ignored without wiping
 // the newer open test.
+type mysqlAuthCheckKey struct {
+	db   string
+	user string
+}
+
 type mysqlLiveAnsweredState struct {
 	mu               sync.Mutex
 	activeKey        mysqlMaskedTestKey
 	byLiveKey        map[[32]byte]mysqlLiveAnsweredEntry
 	spentMockLiveKey map[string][32]byte
+	authZeroKnown    map[mysqlAuthCheckKey]bool
 	inFlight         map[liveInFlightKey]map[*liveConsumeEntry]struct{}
 	inFlightByLive   map[liveKeyWaitKey]map[*liveConsumeEntry]struct{}
 }
@@ -68,6 +74,7 @@ func (s *mysqlLiveAnsweredState) clear() {
 	s.activeKey = mysqlMaskedTestKey{}
 	s.byLiveKey = nil
 	s.spentMockLiveKey = nil
+	s.authZeroKnown = nil
 	s.mu.Unlock()
 }
 
@@ -77,6 +84,7 @@ func (s *mysqlLiveAnsweredState) clearIf(key mysqlMaskedTestKey) {
 		s.activeKey = mysqlMaskedTestKey{}
 		s.byLiveKey = nil
 		s.spentMockLiveKey = nil
+		s.authZeroKnown = nil
 	}
 	s.mu.Unlock()
 }
@@ -95,6 +103,7 @@ func (s *mysqlLiveAnsweredState) resetIfTestChangedLocked(key mysqlMaskedTestKey
 	s.activeKey = key
 	s.byLiveKey = nil
 	s.spentMockLiveKey = nil
+	s.authZeroKnown = nil
 	return true, false
 }
 
@@ -189,12 +198,21 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 					if st.spentMockLiveKey == nil {
 						st.spentMockLiveKey = make(map[string][32]byte)
 					}
-					if _, exists := st.byLiveKey[liveKey]; exists || len(st.byLiveKey) < maxLiveAnsweredPerTest {
+					if prev, exists := st.byLiveKey[liveKey]; exists || len(st.byLiveKey) < maxLiveAnsweredPerTest {
+						keepDB, keepUser := recDB, recUser
+						if exists && prev.hasRec && hasRec && prev.recKey == recKey {
+							if keepDB == "" {
+								keepDB = prev.recDB
+							}
+							if keepUser == "" {
+								keepUser = prev.recUser
+							}
+						}
 						st.byLiveKey[liveKey] = mysqlLiveAnsweredEntry{
 							resp:    resp,
 							recKey:  recKey,
-							recDB:   recDB,
-							recUser: recUser,
+							recDB:   keepDB,
+							recUser: keepUser,
 							hasRec:  hasRec,
 						}
 					}
@@ -293,6 +311,7 @@ func lookupMySQLLiveAnsweredEntry(mockDb integrations.MockMemDb, req mysql.Reque
 			st.activeKey = mysqlMaskedTestKey{}
 			st.byLiveKey = nil
 			st.spentMockLiveKey = nil
+			st.authZeroKnown = nil
 		}
 		return mysqlLiveAnsweredEntry{}, false
 	}
@@ -313,19 +332,9 @@ func hasMySQLLiveAnswered(mockDb integrations.MockMemDb, req mysql.Request, deco
 // findPairedUnusedOwnMock returns the first unused own candidate in recorded
 // order whose recorded request fingerprint equals entry.recKey and whose
 // recorded database/user does not contradict entry (an unknown, absent, or
-// masked database/user fits any). When a drifted live value y already paired
-// with recorded x, and the test recorded x more than once (even across a
-// mid-stream connection with databaseUnknown=true and a newer connection with
-// database=shop), the remaining unused x recordings are served in recorded
-// order before Door (b) treats y as a repeat.
-// findPairedUnusedOwnMock returns the best unused own candidate in recorded
-// order whose recorded request fingerprint equals entry.recKey and whose
-// recorded database/user does not contradict entry (an unknown, absent, or
-// masked database/user fits any; same known db/user ranks ahead of unknown,
-// while two known different values never pair — Points 20 and 21b).
+// masked database/user fits any in recorded order, while two known different
+// values never pair — Points 20 and 21b).
 func findPairedUnusedOwnMock(mockDb integrations.MockMemDb, cands []*models.Mock, testsOwn func(*models.Mock) bool, entry mysqlLiveAnsweredEntry) *models.Mock {
-	var fallback *models.Mock
-	bestRank := 4
 	resolveUser := entry.recUser != ""
 	for _, cand := range cands {
 		if cand == nil || len(cand.Spec.MySQLResponses) == 0 {
@@ -342,23 +351,10 @@ func findPairedUnusedOwnMock(mockDb integrations.MockMemDb, cands []*models.Mock
 			if entry.recUser != "" && candUser != "" && entry.recUser != candUser {
 				continue
 			}
-			rank := 0
-			if entry.recUser != "" && candUser == "" {
-				rank += 2
-			}
-			if entry.recDB != "" && candDB == "" {
-				rank++
-			}
-			if rank == 0 {
-				return cand
-			}
-			if rank < bestRank {
-				bestRank = rank
-				fallback = cand
-			}
+			return cand
 		}
 	}
-	return fallback
+	return nil
 }
 
 // wasMySQLMockTakenByOtherLive reports whether own mockName was already
@@ -446,9 +442,10 @@ func mysqlLiveDBAndUser(decodeCtx *wire.DecodeContext) (liveDB, liveUser string)
 }
 
 // mysqlOwnAuthRank ranks a test's own recording by login user and database
-// affinity against the live connection (Point 21e): 0 is same known login and
-// db (or live field unknown), followed by Unknown, then different known
-// login/db; it never refuses.
+// affinity against the live connection (Points 21b and 21e): 0 is same known
+// login/db OR unknown/absent/masked (preserving recorded order across mid-stream
+// pooled connections and fresh connections, matching v3.13.23), while only a
+// known DIFFERENT login or database ranks later (1..3); it never refuses.
 func mysqlOwnAuthRank(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) int {
 	if m == nil || decodeCtx == nil {
 		return 0
@@ -459,35 +456,91 @@ func mysqlOwnAuthRank(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *
 	}
 	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
 	userRank := 0
-	if liveUser != "" {
-		switch {
-		case recUser == liveUser:
-			userRank = 0
-		case recUser == "":
-			userRank = 1
-		default:
-			userRank = 2
-		}
+	if liveUser != "" && recUser != "" && recUser != liveUser {
+		userRank = 1
 	}
 	dbRank := 0
-	if liveDB != "" {
-		switch {
-		case recDB == liveDB:
-			dbRank = 0
-		case recDB == "":
-			dbRank = 1
-		default:
-			dbRank = 2
-		}
+	if liveDB != "" && recDB != "" && recDB != liveDB {
+		dbRank = 1
 	}
-	return userRank*3 + dbRank
+	return userRank*2 + dbRank
 }
 
-// orderMySQLCandsByOwnAuth stably orders candidates by mysqlOwnAuthRank
-// (same known login/db first, then Unknown, then different known login/db,
-// preserving recorded order within each rank). Returns cands unchanged with
-// zero allocations when live auth is empty or ranks are already non-decreasing.
-func orderMySQLCandsByOwnAuth(mockDb integrations.MockMemDb, cands []*models.Mock, decodeCtx *wire.DecodeContext) []*models.Mock {
+// mysqlTestCanHaveZeroAuth reports whether the open test owns at least one
+// MySQL recording with mysqlOwnAuthRank == 0 for the live connection's
+// (database, username). It is consulted ONLY after a command hits a recording
+// with authRank > 0 and is cached per (active test, db, user), keeping CI runs
+// where every query uses one different login O(N) instead of O(N^2).
+func mysqlTestCanHaveZeroAuth(mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext) bool {
+	if mockDb == nil || decodeCtx == nil {
+		return true
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	if liveDB == "" && liveUser == "" {
+		return true
+	}
+	testKey, ok := activeMaskedPairTestKey(mockDb)
+	if !ok {
+		return true
+	}
+	st := getMySQLLiveAnsweredState(mockDb)
+	if st == nil {
+		return true
+	}
+	ck := mysqlAuthCheckKey{db: liveDB, user: liveUser}
+	st.mu.Lock()
+	if st.activeKey == testKey {
+		if v, cached := st.authZeroKnown[ck]; cached {
+			st.mu.Unlock()
+			return v
+		}
+	}
+	st.mu.Unlock()
+
+	ownMocks, err := mockDb.GetPerTestMocksInWindow()
+	if err != nil {
+		return true
+	}
+	hasZero := false
+	for _, m := range ownMocks {
+		if m == nil || m.Kind != models.MySQL || skippedAtCommandPhase(m) {
+			continue
+		}
+		if mysqlOwnAuthRank(mockDb, m, decodeCtx) == 0 {
+			hasZero = true
+			break
+		}
+	}
+
+	var armRestage bool
+	st.mu.Lock()
+	var stale bool
+	armRestage, stale = st.resetIfTestChangedLocked(testKey)
+	if !stale {
+		if st.authZeroKnown == nil {
+			st.authZeroKnown = make(map[mysqlAuthCheckKey]bool)
+		}
+		if len(st.authZeroKnown) < 32 {
+			st.authZeroKnown[ck] = hasZero
+		}
+	}
+	st.mu.Unlock()
+	if armRestage {
+		integrations.WhenRestaged(mockDb, mysqlLiveAnsweredSlot{}, func() {
+			st.clear()
+		})
+		if curKey, curOK := activeMaskedPairTestKey(mockDb); !curOK || curKey != testKey {
+			st.clearIf(testKey)
+		}
+	}
+	return hasZero
+}
+
+// orderSliceByOwnAuth stably orders candidates by mysqlOwnAuthRank (same known
+// or unknown login/db first, then different known login/db, preserving recorded
+// order within each rank). Returns cands unchanged with zero allocations when
+// live auth is empty or ranks are already non-decreasing.
+func orderSliceByOwnAuth[T any](mockDb integrations.MockMemDb, cands []T, mockOf func(T) *models.Mock, decodeCtx *wire.DecodeContext) []T {
 	if len(cands) <= 1 || decodeCtx == nil {
 		return cands
 	}
@@ -497,8 +550,8 @@ func orderMySQLCandsByOwnAuth(mockDb integrations.MockMemDb, cands []*models.Moc
 	}
 	prev := -1
 	inOrder := true
-	for _, m := range cands {
-		r := mysqlOwnAuthRank(mockDb, m, decodeCtx)
+	for _, c := range cands {
+		r := mysqlOwnAuthRank(mockDb, mockOf(c), decodeCtx)
 		if r < prev {
 			inOrder = false
 			break
@@ -508,16 +561,20 @@ func orderMySQLCandsByOwnAuth(mockDb integrations.MockMemDb, cands []*models.Moc
 	if inOrder {
 		return cands
 	}
-	var buckets [9][]*models.Mock
-	for _, m := range cands {
-		r := mysqlOwnAuthRank(mockDb, m, decodeCtx)
-		buckets[r] = append(buckets[r], m)
+	var buckets [4][]T
+	for _, c := range cands {
+		r := mysqlOwnAuthRank(mockDb, mockOf(c), decodeCtx)
+		buckets[r] = append(buckets[r], c)
 	}
-	out := make([]*models.Mock, 0, len(cands))
+	out := make([]T, 0, len(cands))
 	for i := range buckets {
 		out = append(out, buckets[i]...)
 	}
 	return out
+}
+
+func orderMySQLCandsByOwnAuth(mockDb integrations.MockMemDb, cands []*models.Mock, decodeCtx *wire.DecodeContext) []*models.Mock {
+	return orderSliceByOwnAuth(mockDb, cands, func(m *models.Mock) *models.Mock { return m }, decodeCtx)
 }
 
 // mysqlRecordedCallKey builds the canonical fingerprint of a recorded MySQL
