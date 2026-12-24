@@ -16,10 +16,12 @@ import (
 // (sweepURL): the series one request, w another.
 func seriesSweep(t *testing.T) *MockManager {
 	t.Helper()
+	w := httpCall("w", 3*time.Second, "/poll")
+	w.Spec.HTTPReq.Method = models.Method("POST")
 	mks := []*models.Mock{
 		httpCall("s1", time.Second, sweepURL),
 		httpCall("s2", 2*time.Second, sweepURL),
-		httpCall("w", 3*time.Second, "/poll"),
+		w,
 	}
 	mm := stagedManager(t, nil, mks)
 	mm.ServeExactWorker([]string{"s1", "s2", "w"})
