@@ -196,7 +196,7 @@ func recordedValueMismatchCountWith(plan *exactPlan, testName string, calls []mo
 		return k
 	}
 	for _, c := range dataPlaneCalls(calls) {
-		if c.ClosestMock == "" || c.ClosestOnAnotherRoute || c.NotOwned || c.Concurrent != nil {
+		if c.ClosestMock == "" || c.ClosestOnAnotherRoute || c.NotOwned || c.Earlier != "" || c.Concurrent != nil {
 			continue
 		}
 		if c.Kind == models.MissOutsideTest || c.Kind == models.MissExtraCall || c.Repeat != nil {

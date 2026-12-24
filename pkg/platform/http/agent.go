@@ -151,6 +151,15 @@ type AgentClient struct {
 	// "" where it named none, and until one is answered.
 	agentVersion atomic.Pointer[string]
 
+	// clockMu guards clockOffset / clockBestRTT / clockSynced, tracking
+	// (agentClock - clientClock) from models.AgentClockHeader so a remote
+	// client can translate local response-receipt timestamps onto the agent's
+	// clock without cross-host skew.
+	clockMu      sync.Mutex
+	clockOffset  time.Duration
+	clockBestRTT time.Duration
+	clockSynced  bool
+
 	// concurrentServing holds what the agent's last /storemocks answer said
 	// of serving a test the recordings it shares with the tests that ran
 	// beside it (models.ExactConcurrentHeader). Each StoreMocks clears it
@@ -394,6 +403,74 @@ func (a *AgentClient) AgentVersion() string {
 func (a *AgentClient) noteAgentVersion(h http.Header) {
 	v := h.Get(models.AgentVersionHeader)
 	a.agentVersion.Store(&v)
+}
+
+// noteAgentClock updates the client's estimated (agentClock - clientClock)
+// offset from the agent's X-Keploy-Agent-Clock-Ns header. When the agent
+// supplies "<recv_ns>,<send_ns>", it uses the NTP 4-timestamp formula
+// ((t_recv - reqStart) + (t_send - reqEnd)) / 2 so server-side handler work
+// cancels identically to zero. High-RTT samples never overwrite a tighter
+// calibration.
+func (a *AgentClient) noteAgentClock(h http.Header, reqStart, reqEnd time.Time) {
+	if h == nil {
+		return
+	}
+	raw := strings.TrimSpace(h.Get(models.AgentClockHeader))
+	if raw == "" {
+		return
+	}
+	totalRTT := reqEnd.Sub(reqStart)
+	if totalRTT < 0 {
+		totalRTT = 0
+	}
+	var sample time.Duration
+	var netRTT time.Duration
+	if recvStr, sendStr, ok := strings.Cut(raw, ","); ok {
+		recvNs, err1 := strconv.ParseInt(strings.TrimSpace(recvStr), 10, 64)
+		sendNs, err2 := strconv.ParseInt(strings.TrimSpace(sendStr), 10, 64)
+		if err1 != nil || err2 != nil || recvNs <= 0 || sendNs <= 0 {
+			return
+		}
+		tRecv := time.Unix(0, recvNs)
+		tSend := time.Unix(0, sendNs)
+		serverWork := tSend.Sub(tRecv)
+		if serverWork < 0 || serverWork > totalRTT {
+			return
+		}
+		netRTT = totalRTT - serverWork
+		sample = (tRecv.Sub(reqStart) + tSend.Sub(reqEnd)) / 2
+	} else {
+		ns, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || ns <= 0 {
+			return
+		}
+		netRTT = totalRTT
+		sample = time.Unix(0, ns).Sub(reqStart.Add(totalRTT / 2))
+	}
+
+	a.clockMu.Lock()
+	defer a.clockMu.Unlock()
+	diff := sample - a.clockOffset
+	if diff < 0 {
+		diff = -diff
+	}
+	if !a.clockSynced || netRTT <= a.clockBestRTT || (diff > 500*time.Millisecond && netRTT <= 25*time.Millisecond) {
+		a.clockOffset = sample
+		a.clockBestRTT = netRTT
+		a.clockSynced = true
+	}
+}
+
+// AgentClockOffset returns the measured (agentClock - clientClock) offset and
+// its uncertainty (half the best round-trip time) derived from the agent's
+// X-Keploy-Agent-Clock-Ns header without rounding small offsets to zero.
+func (a *AgentClient) AgentClockOffset() (offset, uncertainty time.Duration, ok bool) {
+	a.clockMu.Lock()
+	defer a.clockMu.Unlock()
+	if !a.clockSynced {
+		return 0, 0, false
+	}
+	return a.clockOffset, a.clockBestRTT / 2, true
 }
 
 // SendTestCaseFilter sends params, a filter that opens a test case and
@@ -1455,7 +1532,9 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 	req.Header.Set("Content-Type", "application/json")
 
 	// Make the HTTP request
+	reqStart := time.Now()
 	res, err := doAgent(&a.client, req)
+	reqEnd := time.Now()
 	if err != nil {
 		return fmt.Errorf("failed to send request for mockOutgoing: %s", err.Error())
 	}
@@ -1480,6 +1559,7 @@ func (a *AgentClient) MockOutgoing(ctx context.Context, opts models.OutgoingOpti
 	}
 	a.clientTestsRead.Store(res.Header.Get(models.ClientTestsReadHeader) == models.ClientTestsRead)
 	a.noteAgentVersion(res.Header)
+	a.noteAgentClock(res.Header, reqStart, reqEnd)
 	return nil
 }
 
@@ -2414,7 +2494,9 @@ func (a *AgentClient) sendMockParams(ctx context.Context, params models.MockFilt
 	}
 	req.Header.Set("Content-Type", "application/json")
 
+	reqStart := time.Now()
 	res, err := doAgent(&a.client, req)
+	reqEnd := time.Now()
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to send request for updatemockparams: %s", err.Error())
 	}
@@ -2443,6 +2525,7 @@ func (a *AgentClient) sendMockParams(ctx context.Context, params models.MockFilt
 	}
 	a.consumedPerTest.Store(res.Header.Get(models.ConsumedScopeHeader) == models.ConsumedScopePerTest)
 	a.noteAgentVersion(res.Header)
+	a.noteAgentClock(res.Header, reqStart, reqEnd)
 	a.mockWindows.note(res.Header.Get(models.MockWindowHeader))
 	if ex := params.Exact; ex != nil && ex.Stage {
 		rules := res.Header.Get(models.BackgroundRulesHeader)

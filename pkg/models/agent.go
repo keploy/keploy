@@ -1457,6 +1457,12 @@ const (
 // one that did not say its version.
 const AgentVersionHeader = "X-Keploy-Agent-Version"
 
+// AgentClockHeader is the response header in which an agent stamps its own
+// wall-clock timestamp in Unix nanoseconds so a remote client can translate
+// local response-receipt timestamps onto the agent's clock without cross-host
+// clock skew.
+const AgentClockHeader = "X-Keploy-Agent-Clock-Ns"
+
 // UnmatchedCallsUnreadHeader is the /mockerrors response header in which an
 // agent says the list in the body is incomplete (ErrUnmatchedCallsUnread), with
 // why. The body is still the list that was read, so a client that does not know

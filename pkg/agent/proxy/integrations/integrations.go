@@ -865,7 +865,21 @@ type CallRound struct {
 	// read was made in (InVariableScope), scoped whether the store keeps one.
 	scope  uint64
 	scoped bool
+	// at is when the call was marked at arrival (WithAt), so misses carry
+	// the time the call was made rather than when the miss was decided.
+	at time.Time
 }
+
+// WithAt records the instant the call was marked at arrival so a miss report
+// carries the time of the call rather than the time of the decision.
+func (c CallRound) WithAt(at time.Time) CallRound {
+	c.at = at
+	return c
+}
+
+// At is the instant the call was marked (WithAt), or the zero time when none
+// was recorded.
+func (c CallRound) At() time.Time { return c.at }
 
 // InVariableScope is c, of a read made in a view served while the variable
 // scope numbered scope was in force (variables.Table.InScope): a test's
@@ -1168,6 +1182,13 @@ func StampMark(r *models.MockMismatchReport, call CallRound) {
 	r.MarkedTest = call.Test()
 	r.MarkReads = call.Reads()
 	r.MarkedBeforeFirstTest = call.BeforeFirstTest()
+	// Always prefer the call-arrival timestamp from CallRound over the
+	// decision-time timestamp pre-populated by mismatch.NewReport or parsers,
+	// and mark ArrivalAt so replay classification only trusts proven arrival times.
+	if !call.At().IsZero() {
+		r.At = call.At()
+		r.ArrivalAt = true
+	}
 }
 
 // MarkCallRound is mockDb's CallRound now (StagedFinder.MarkCallRound): the

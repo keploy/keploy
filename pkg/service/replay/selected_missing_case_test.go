@@ -326,8 +326,10 @@ func TestAPartialRunWithASelectedCaseNotOnDiskStaysAPartialRun(t *testing.T) {
 			h.cases[0].Real = []string{"db:5432"}
 			h.replayer.instrumentation = &realInstr{prInstr: h.instr}
 		}, models.TestSetStatusFailed, partialRunReason, true, 1, 1},
-		{"a call after the last test no mock answered", all, true, 0, func(h *prRun) {
-			h.instr.mockErrorsFor = misses(nil, nil, afterLast)
+		{"a late in-test call no mock answered", all, true, 0, func(h *prRun) {
+			h.instr.mockErrorsFor = misses(nil, func() ([]models.UnmatchedCall, error) {
+				return []models.UnmatchedCall{{Protocol: "HTTP", ActualSummary: "POST /charge", Kind: models.MissInTest, Late: true, MadeIn: "test-1"}}, nil
+			})
 		}, models.TestSetStatusFailed, partialRunReason, true, 1, 1},
 		// The pool test-3 is served over is refused: the set is not
 		// judged, and stays so.

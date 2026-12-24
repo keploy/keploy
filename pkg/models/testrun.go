@@ -712,8 +712,11 @@ type UnmatchedCall struct {
 	// VariableWhy mirrors MockMismatchReport.VariableWhy: why the variable
 	// pass refused the call as ClosestMock's, by names, never a value.
 	VariableWhy string `json:"variable_why,omitempty" yaml:"variable_why,omitempty"`
-	// At is when the call missed, so a client can tell which test made it.
+	// At is when the call arrived (when ArrivalAt is true) or when it missed.
 	At time.Time `json:"at,omitzero" yaml:"at,omitempty"`
+	// ArrivalAt reports that At was stamped at call arrival (from MarkCallRound /
+	// RoundSnapshot / RoundMeta) rather than at miss decision time.
+	ArrivalAt bool `json:"arrival_at,omitempty" bson:"arrivalat,omitempty" yaml:"arrival_at,omitempty"`
 	// Kind is where the call was made, under the proven switch (MissInTest,
 	// MissExtraCall, MissOutsideTest); empty without it. Recorded is, for an
 	// extra call, how many times the test recorded that call.

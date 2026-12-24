@@ -47,7 +47,17 @@ type earlierSetCalls struct {
 	// the run sent each of its tests' requests and read their answers
 	// (noteSpan): what an earlier set's call of no test is placed by.
 	spans []map[string]testSpan
+	// plans holds each set attempt's exact plan, consumed mocks, and display
+	// lookup (noteSetPlan) so default-mode earlier-set verdicts apply the same
+	// plan-backed counterpart gate as in-test and late calls.
+	plans []earlierSetPlan
 	calls []earlierSetCall
+}
+
+type earlierSetPlan struct {
+	plan     *exactPlan
+	consumed map[string]models.MockState
+	lookup   map[string]mockDisplayInfo
 }
 
 // testSpan is when the run sent a test's request (began) and read the
@@ -56,13 +66,16 @@ type earlierSetCalls struct {
 // made while no test's view served falls outside every test's span.
 type testSpan struct {
 	began, ended time.Time
+	unc          time.Duration
 }
 
 // earlierSetCall is a call of an earlier set, with the set it was made in
-// ("" when the run began no such set).
+// ("" when the run began no such set) and the attempt index into spans (-1
+// when no earlier set was recorded).
 type earlierSetCall struct {
-	set  string
-	call models.UnmatchedCall
+	set        string
+	attemptIdx int
+	call       models.UnmatchedCall
 }
 
 // begin notes that the run now reads set's calls, at the set's staging
@@ -77,8 +90,28 @@ func (e *earlierSetCalls) begin(set string) {
 	e.mu.Lock()
 	e.sets = append(e.sets, set)
 	e.spans = append(e.spans, map[string]testSpan{})
+	e.plans = append(e.plans, earlierSetPlan{})
 	e.running = set
 	e.mu.Unlock()
+}
+
+// noteSetPlan records the exact plan, consumed mocks, and display lookup for
+// the set attempt begun last. When a set had no plan or its consumed mocks
+// could not be read cleanly, callers leave the entry empty so default-mode
+// earlier-set calls from that set stay notice-only.
+func (e *earlierSetCalls) noteSetPlan(set string, plan *exactPlan, consumed map[string]models.MockState, lookup map[string]mockDisplayInfo) {
+	if plan == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if i := len(e.sets) - 1; i >= 0 && e.sets[i] == set {
+		e.plans[i] = earlierSetPlan{
+			plan:     plan,
+			consumed: maps.Clone(consumed),
+			lookup:   maps.Clone(lookup),
+		}
+	}
 }
 
 // noteSpan keeps span as test's in the attempt of set the run began last: a
@@ -130,7 +163,7 @@ func (e *earlierSetCalls) take(read []models.UnmatchedCall) (rest []models.Unmat
 			}
 			c.MadeAfter, c.MadeBefore = placeByTime(c.At, spans)
 		}
-		taken = append(taken, earlierSetCall{set: set, call: c})
+		taken = append(taken, earlierSetCall{set: set, attemptIdx: i, call: c})
 	}
 	if len(taken) == 0 {
 		return read, nil
@@ -159,6 +192,7 @@ func (r *Replayer) takeEarlierSetCalls(read []models.UnmatchedCall) []models.Unm
 	readIn := r.earlierSetCalls.reading()
 	h, telling := r.hookImpl.(EarlierSetCallHook)
 	sayer, saying := r.hookImpl.(OutsideCallsLogger)
+	proven := provenswitch.On()
 	for _, c := range taken {
 		if !c.call.CountsAgainstTest() {
 			continue
@@ -172,15 +206,24 @@ func (r *Replayer) takeEarlierSetCalls(read []models.UnmatchedCall) []models.Unm
 			c.call = r.withSetRecordings(ctx, c.set, []models.UnmatchedCall{c.call})[0]
 			cancel()
 		}
+		fails := r.earlierSetCalls.callFails(c, proven)
 		said := false
 		if saying {
 			said = sayer.LogOutsideCalls(c.set, []models.UnmatchedCall{c.call}, r.recordAgainCommand(c.set))
 		}
 		if !said {
 			sayEarlierSetCall(r.console, c)
-			r.logger.Error("test run failed: an earlier test set made a call that no mock answered, which keploy decided only after that set had ended; it is charged to no test and no set, so it fails the run ("+provenswitch.Env+"=1)",
-				append(r.outsideFields(c.set, c.call.EarlierSetTest, c.call),
-					zap.String("read-in-test-set", readIn))...)
+			fields := append(r.outsideFields(c.set, c.call.EarlierSetTest, c.call),
+				zap.String("read-in-test-set", readIn))
+			if fails {
+				msg := "test run failed: an earlier test set made a call that no mock answered, which keploy decided only after that set had ended; it is charged to no test and no set, so it fails the run"
+				if proven {
+					msg += " (" + provenswitch.Env + "=1)"
+				}
+				r.logger.Error(msg, fields...)
+			} else {
+				r.logger.Info("an earlier test set made a call that no mock answered, which keploy decided only after that set had ended; listed without failing the run", fields...)
+			}
 		}
 		if telling {
 			h.EarlierSetCall(c.set, readIn, c.call)
@@ -196,15 +239,58 @@ func (e *earlierSetCalls) reading() string {
 	return e.running
 }
 
-// failing is the calls of earlier sets that fail the run
-// (models.UnmatchedCall.CountsAgainstTest), each made in one of that set's
-// tests or while no test's view named one, in the order they were read.
+// callFailsLocked reports whether an earlier-set call fails the run. Under the
+// proven switch every data-plane earlier-set call fails the run. In default
+// mode it follows the same rule as late calls: only a call with a proven
+// ArrivalAt strictly before its test's response minus clock uncertainty whose
+// recorded counterpart differed in a real value fails the run; everything else
+// is listed without failing.
+func (e *earlierSetCalls) callFailsLocked(c earlierSetCall, proven bool) bool {
+	if !c.call.CountsAgainstTest() {
+		return false
+	}
+	if proven {
+		return true
+	}
+	if !c.call.ArrivalAt || c.call.At.IsZero() || c.call.EarlierSetTest == "" {
+		return false
+	}
+	if c.attemptIdx < 0 || c.attemptIdx >= len(e.spans) || c.attemptIdx >= len(e.plans) {
+		return false
+	}
+	ep := e.plans[c.attemptIdx]
+	if ep.plan == nil {
+		return false
+	}
+	eval := c.call
+	if eval.Kind == models.MissOutsideTest && eval.EarlierSetTest != "" && eval.Recorded == 0 {
+		eval.Kind = models.MissInTest
+	}
+	if recordedValueMismatchCountForTest(ep.plan, c.call.EarlierSetTest, []models.UnmatchedCall{eval}, ep.consumed, ep.lookup) == 0 {
+		return false
+	}
+	span, ok := e.spans[c.attemptIdx][c.call.EarlierSetTest]
+	if !ok || span.ended.IsZero() {
+		return false
+	}
+	return c.call.At.Before(span.ended.Add(-span.unc))
+}
+
+func (e *earlierSetCalls) callFails(c earlierSetCall, proven bool) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.callFailsLocked(c, proven)
+}
+
+// failing is the calls of earlier sets that fail the run, in the order they
+// were read.
 func (e *earlierSetCalls) failing() []earlierSetCall {
+	proven := provenswitch.On()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var out []earlierSetCall
 	for _, c := range e.calls {
-		if c.call.CountsAgainstTest() {
+		if e.callFailsLocked(c, proven) {
 			out = append(out, c)
 		}
 	}
@@ -215,7 +301,7 @@ func (e *earlierSetCalls) failing() []earlierSetCall {
 // run.
 func (e *earlierSetCalls) reset() {
 	e.mu.Lock()
-	e.sets, e.running, e.spans, e.calls = nil, "", nil, nil
+	e.sets, e.running, e.spans, e.plans, e.calls = nil, "", nil, nil, nil
 	e.mu.Unlock()
 }
 
@@ -308,9 +394,11 @@ func sayEarlierSetCall(w io.Writer, c earlierSetCall) {
 // set's attempt (earlierSetCalls.noteSpan), the latest send's for a request
 // sent again.
 func (r *Replayer) simulate(ctx context.Context, tc *models.TestCase, testSetID string) (interface{}, error) {
-	began := time.Now()
+	beganLocal := time.Now()
 	resp, err := r.hookImpl.SimulateRequest(ctx, tc, testSetID)
-	r.earlierSetCalls.noteSpan(testSetID, tc.Name, testSpan{began: began, ended: time.Now()})
+	began, _ := r.agentTime(beganLocal)
+	ended, unc := r.agentTime(time.Now())
+	r.earlierSetCalls.noteSpan(testSetID, tc.Name, testSpan{began: began, ended: ended, unc: unc})
 	return resp, err
 }
 
@@ -322,7 +410,11 @@ func (r *Replayer) passesEarlierSetCalls(pass bool) bool {
 	if len(late) == 0 {
 		return pass
 	}
-	r.logger.Error("test run failed: "+earlierSetCallsWhy(late)+" ("+provenswitch.Env+"=1)",
+	msg := "test run failed: " + earlierSetCallsWhy(late)
+	if provenswitch.On() {
+		msg += " (" + provenswitch.Env + "=1)"
+	}
+	r.logger.Error(msg,
 		zap.String("next_step", "each call is the set's it was made in, and the test's, where one is named: fix the application, or re-record that test (that set, for a call of no test) if the change is intended"))
 	return false
 }

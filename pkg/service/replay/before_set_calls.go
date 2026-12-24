@@ -9,48 +9,38 @@ import (
 	"sync"
 	"time"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
 
-// The calls a test set's application made before its first test that no mock
-// answered (F2, under the proven switch). A call made while no test is open is
-// a pool call (design v14 §5). Before the set's first test the application is
-// starting, and none of its calls is a test's: the agent dropped the misses
-// made then with a warning, so a set whose application made, as it started, a
-// call no mock answers (a write it makes at boot that changed since the
-// recording) passed. The agent now hands them to the set's first test's read
-// marked as the set's (models.UnmatchedCall.BeforeSet, an outside_test miss);
-// the replay keeps them out of that test's verdict and fails the set with
-// them at its end, naming each, as it does a call made after the set's last
-// test (unclaimed_calls.go).
+// Calls a test set's application makes outside every test — before its first
+// test (BeforeSet), between two tests (Between), after its last test, held by
+// a parser across test windows (Held), or started AFTER a test's response was
+// received — are reported as notices in TestReport.OutsideTestMisses with ONE
+// Info summary line (matching v3.13.23) and never fail a set whose tests
+// passed on their own calls.
 //
-// A call a parser held past its own window for a later test's recording that
-// none answered (models.UnmatchedCall.Held) is the set's too: its miss is
-// filed at the set's end read, or at its connection's end, which may fall in
-// any test's window. Whichever read takes it, it fails the set, named as
-// held, and charges no test: the test open when its connection ended did not
-// make it.
-//
-// A call the application made between two tests of the set, while no test's
-// window was open and no test's view served (models.UnmatchedCall.Between),
-// is the set's too: the next test's read carries it, and it was that test's
-// failure, though the test framework opens each test and that test did not
-// make it. It fails the set, outside every test, named with the tests it was
-// made between, and charges no test. So is a call the application made in a
-// test that keploy decided only after that test's end was read
-// (models.UnmatchedCall.Late): a later test's read takes it, though that test
-// did not make it. It fails the set, outside every test, named under the test
-// it was made in (MadeIn), and charges no test. A miss of the set's background
-// (models.UnmatchedCall.Background: the same request as a background
-// recording) counts against no set (dataPlaneCalls).
+// Calls made INSIDE a test BEFORE that test's response was received that
+// keploy decided only after that test's end was read (models.UnmatchedCall.Late,
+// including TrailsOf calls carrying an earlier test's bound variable) stay red
+// in setCalls.failing() and fail the set, named under the test they were made
+// in (MadeIn). Classification follows the time the call was made relative to
+// when the test's response was received, not which window decided the miss.
+// A miss of the set's background (models.UnmatchedCall.Background) counts
+// against no set.
 
-// setCalls are the calls of the set RunTestSet is running that no mock
-// answered and that are the set's, no test's (setsCall): a read hands them
-// over with a test's own, and they are kept here, out of that test's verdict,
-// for the set's end to fail the set with. Reset as each set begins.
+// setCalls holds the set-level calls of the set RunTestSet is running:
+// before-response Late in-test misses fail the set via failing(), while
+// outside-of-test, post-response, and Held misses are reported via outside()
+// in TestReport.OutsideTestMisses. Reset as each set begins.
+type respTiming struct {
+	at          time.Time
+	uncertainty time.Duration
+}
+
 type setCalls struct {
 	mu    sync.Mutex
 	calls []models.UnmatchedCall
@@ -62,6 +52,18 @@ type setCalls struct {
 	// the set's end read): the test a call made between two tests was made
 	// after.
 	last string
+	// respAt records the instant keploy received each test's response (in agent
+	// clock) along with the clock-offset uncertainty (half the best RTT), keyed
+	// by test name. Calls with ArrivalAt proven strictly before respAt - unc
+	// are before-response; calls after or inside the uncertainty window are
+	// notice-only.
+	respAt map[string]respTiming
+	// claimedIdx records indices in calls that RunTestSet claimed as
+	// before-response Late recorded-value mismatches into TestReport.UnclaimedCalls
+	// under default exact matching (!provenswitch.On()), so outside(false) omits
+	// ONLY those exact calls while keeping every other late call (including calls
+	// kept green by the exact plan gate).
+	claimedIdx map[int]bool
 }
 
 // setsCall reports whether c is the set's, no test's: made before the set's
@@ -81,11 +83,146 @@ func trailsAnotherTest(c models.UnmatchedCall, test string) bool {
 	return c.TrailsOf != "" && c.TrailsOf != test
 }
 
-// reset forgets the previous set's calls.
+// agentTime translates a local wall-clock instant onto the agent's clock using
+// the measured AgentClockOffset and returns its uncertainty (half the best
+// round-trip time), or returns (local, 0) when running against an in-process
+// harness or an agent that does not send X-Keploy-Agent-Clock-Ns.
+func (r *Replayer) agentTime(local time.Time) (time.Time, time.Duration) {
+	if r == nil || r.instrumentation == nil || local.IsZero() {
+		return local, 0
+	}
+	if cr, ok := r.instrumentation.(pkg.AgentClockOffsetReader); ok {
+		if off, unc, synced := cr.AgentClockOffset(); synced {
+			if unc < 0 {
+				unc = 0
+			}
+			return local.Add(off), unc
+		}
+	}
+	return local, 0
+}
+
+// reset forgets the previous set's calls and response timestamps.
 func (s *setCalls) reset() {
 	s.mu.Lock()
-	s.calls, s.after, s.last = nil, nil, ""
+	s.calls, s.after, s.last, s.respAt, s.claimedIdx = nil, nil, "", nil, nil
 	s.mu.Unlock()
+}
+
+// clearResponseReceived removes any recorded response timestamp for test before
+// a new execution (such as a retry cycle) starts so a previous cycle's
+// timestamp can never excuse a call made during a retried run.
+func (s *setCalls) clearResponseReceived(test string) {
+	if test == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.respAt, test)
+	s.mu.Unlock()
+}
+
+// noteResponseReceived records the instant keploy received test's response (and
+// optional clock uncertainty) so calls can be classified by whether they were
+// proven made before response receipt minus clock uncertainty.
+func (s *setCalls) noteResponseReceived(test string, at time.Time, unc ...time.Duration) {
+	if test == "" || at.IsZero() {
+		return
+	}
+	var u time.Duration
+	if len(unc) > 0 && unc[0] > 0 {
+		u = unc[0]
+	}
+	s.mu.Lock()
+	if s.respAt == nil {
+		s.respAt = make(map[string]respTiming)
+	}
+	s.respAt[test] = respTiming{at: at, uncertainty: u}
+	s.mu.Unlock()
+}
+
+// provenAfterResponseLocked reports whether call c has a proven call-arrival
+// timestamp (c.ArrivalAt) strictly after test's response plus clock
+// uncertainty. Requiring At > respAt + uncertainty ensures that even over a
+// remote link with non-zero RTT uncertainty, a synchronous in-test call made
+// before the response is never reclassified as a post-response notice.
+// When ArrivalAt is false or either timestamp is zero, it returns false.
+func (s *setCalls) provenAfterResponseLocked(c models.UnmatchedCall, test string) bool {
+	if !c.ArrivalAt || test == "" || c.At.IsZero() || s.respAt == nil {
+		return false
+	}
+	rt, ok := s.respAt[test]
+	if !ok || rt.at.IsZero() {
+		return false
+	}
+	if rt.uncertainty > 0 {
+		return c.At.After(rt.at.Add(rt.uncertainty))
+	}
+	return c.At.After(rt.at)
+}
+
+// lateCallOwner returns the test that owns a late or trailing call.
+func lateCallOwner(c models.UnmatchedCall) string {
+	if c.MadeIn != "" {
+		return c.MadeIn
+	}
+	if c.TrailsOf != "" {
+		return c.TrailsOf
+	}
+	return c.Marked.Test
+}
+
+// provenBeforeResponseLocked reports whether call c has a proven call-arrival
+// timestamp (c.ArrivalAt) strictly before its owner's response minus clock
+// uncertainty. Anything missing ArrivalAt, missing a response timestamp, tied
+// at respAt, or inside the clock uncertainty window returns false (unclear ->
+// listed as a notice, never fails the set in default mode).
+func (s *setCalls) provenBeforeResponseLocked(c models.UnmatchedCall) bool {
+	if !c.ArrivalAt || c.At.IsZero() || s.respAt == nil {
+		return false
+	}
+	owner := lateCallOwner(c)
+	if owner == "" {
+		return false
+	}
+	rt, ok := s.respAt[owner]
+	if !ok || rt.at.IsZero() {
+		return false
+	}
+	return c.At.Before(rt.at.Add(-rt.uncertainty))
+}
+
+// callOwner returns the single canonical test that owns a late or trailing
+// call c: TrailsOf (when trailing another test than the reading test) always
+// takes precedence over MadeIn and Marked.Test so a trailing call of test-1
+// marked under test-2's view is never misattributed to test-2.
+func callOwner(c models.UnmatchedCall, test, last string) string {
+	if trailsAnotherTest(c, test) {
+		return c.TrailsOf
+	}
+	if c.MadeIn != "" {
+		return c.MadeIn
+	}
+	if c.Marked.Test != "" {
+		return c.Marked.Test
+	}
+	if c.TrailsOf != "" {
+		return c.TrailsOf
+	}
+	return last
+}
+
+// splitKeptOutside separates calls taken by setCalls into before-response Late
+// in-test failures (counted under during_tests in keptInside) and true
+// outside-of-test notices (counted under outside_tests).
+func splitKeptOutside(calls []models.UnmatchedCall) (inTest, outside []models.UnmatchedCall) {
+	for _, c := range calls {
+		if c.Late && !c.Held {
+			inTest = append(inTest, c)
+		} else {
+			outside = append(outside, c)
+		}
+	}
+	return inTest, outside
 }
 
 // keepAfter keeps calls, those the set's end read returned as made after its
@@ -97,26 +234,39 @@ func (s *setCalls) keepAfter(calls []models.UnmatchedCall) {
 	s.after = append(s.after, calls...)
 }
 
-// outside is the set's calls that no mock answered and that fail nothing
-// (TestReport.OutsideTestMisses), in the order they were read, those made
-// after its last test (keepAfter) last. With the proven switch off (proven
-// false) none fails the set, so each is one: those the set's first test's
-// read handed over (made as its application started,
-// models.UnmatchedCall.BeforeSet), and those its end read returned. With it
-// on, only those that count against no test (a DNS lookup, a background
-// call): failing and the set's end read (unclaimedCalls) fail the set with
-// the others.
+// outside is the set's calls outside every test that no mock answered and that
+// fail nothing (TestReport.OutsideTestMisses): calls made before the first
+// test (BeforeSet), between two tests (Between), after the last test
+// (keepAfter), held by a parser for a later test (Held, matching v3.13.23),
+// calls made after a test's response was received, and any non-data-plane call
+// (DNS, background). Only before-response Late in-test calls that fail the set
+// via failing() are excluded.
 func (s *setCalls) outside(proven bool) []models.UnmatchedCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []models.UnmatchedCall
-	for _, read := range [][]models.UnmatchedCall{s.calls, s.after} {
-		for _, c := range read {
-			if c.Answer != "" || (proven && c.CountsAgainstTest()) {
+	for i, c := range s.calls {
+		if c.Answer != "" {
+			continue
+		}
+		if c.Late && !c.Held {
+			if proven && c.CountsAgainstTest() {
 				continue
 			}
-			out = append(out, c)
+			if !proven && s.claimedIdx[i] {
+				continue
+			}
 		}
+		out = append(out, c)
+	}
+	for _, c := range s.after {
+		if c.Answer != "" {
+			continue
+		}
+		if c.Late && !c.Held && proven && c.CountsAgainstTest() {
+			continue
+		}
+		out = append(out, c)
 	}
 	return out
 }
@@ -139,7 +289,11 @@ func (s *setCalls) takeOf(read []models.UnmatchedCall, test string) []models.Unm
 }
 
 // takeOfSplit is takeOf returning both the test's own calls (rest) and the
-// outside-test calls taken into s (taken).
+// outside-test calls taken into s (taken). Calls are classified by when they
+// were made relative to when the test's response was received, not by which
+// window decided their miss:
+//   - made BEFORE the test's response was received -> stays in-test / Late (red)
+//   - made AFTER the test's response was received -> notice-only outside-test
 func (s *setCalls) takeOfSplit(read []models.UnmatchedCall, test string) (rest, taken []models.UnmatchedCall) {
 	return s.takeOfSplitAt(read, test, time.Time{})
 }
@@ -152,11 +306,22 @@ func (s *setCalls) takeOfSplitAt(read []models.UnmatchedCall, test string, answe
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range read {
+		if c.BeforeSet || c.Held {
+			s.calls = append(s.calls, c)
+			taken = append(taken, c)
+			continue
+		}
+
 		// An unflagged MissOutsideTest arriving during a test's end read
-		// (test != "") was made outside every test: either right after test's
-		// own answer (when At >= answeredAt), or before test (between s.last
-		// and test, or before the first test when s.last == "").
-		if test != "" && !setsCall(c) && !trailsAnotherTest(c, test) && c.Kind == models.MissOutsideTest {
+		// (test != "") was made outside every test: keep as a notice without
+		// asking the clock. Either right after test's own answer
+		// (At >= answeredAt), between s.last and test, or before the first test.
+		if c.Answer == "" && !c.Between && !c.Late && !trailsAnotherTest(c, test) && c.Kind == models.MissOutsideTest {
+			if test == "" {
+				c.Between = false
+				rest = append(rest, c)
+				continue
+			}
 			if !answeredAt.IsZero() && !c.At.IsZero() && !c.At.Before(answeredAt) {
 				c.Between = true
 				c.MadeAfter, c.MadeBefore = test, ""
@@ -170,13 +335,65 @@ func (s *setCalls) takeOfSplitAt(read []models.UnmatchedCall, test string, answe
 			taken = append(taken, c)
 			continue
 		}
-		if setsCall(c) || trailsAnotherTest(c, test) {
-			if trailsAnotherTest(c, test) {
-				if !c.BeforeSet && !c.Held && !c.Between {
-					c.Late = true
+
+		// A miss arriving at the set-end read (test == "") stamped under a
+		// test's view (MissInTest / MissExtraCall / Marked.Test, never an
+		// answered report): made before that test's response was received ->
+		// Late (fails the set); proven after its response -> after-last-test notice.
+		if test == "" && c.Answer == "" && !c.Between && !c.Late &&
+			(c.Kind == models.MissInTest || c.Kind == models.MissExtraCall || c.Marked.Test != "") {
+			owner := callOwner(c, test, s.last)
+			if s.provenAfterResponseLocked(c, owner) {
+				c.Kind = models.MissOutsideTest
+				c.TrailsOf = ""
+				rest = append(rest, c)
+				continue
+			}
+			c.Late = true
+			c.MadeIn = owner
+		}
+
+		// A miss arriving in test's own read (not already tagged Between/Late/
+		// TrailsOf, and never an answered report) that has a proven call-arrival
+		// timestamp strictly after test's response plus clock uncertainty is a
+		// post-response notice, never charged to test.
+		if test != "" && c.Answer == "" && !c.Between && !c.Late && !trailsAnotherTest(c, test) {
+			if s.provenAfterResponseLocked(c, test) {
+				c.Between = true
+				c.Late = false
+				c.TrailsOf = ""
+				c.Kind = models.MissOutsideTest
+				c.MadeAfter = test
+				s.calls = append(s.calls, c)
+				taken = append(taken, c)
+				continue
+			}
+		}
+
+		if setsCall(c) || (c.Answer == "" && trailsAnotherTest(c, test)) {
+			if c.Answer == "" && (c.Late || (trailsAnotherTest(c, test) && (!c.Between || c.ArrivalAt))) {
+				owner := callOwner(c, test, s.last)
+				if s.provenAfterResponseLocked(c, owner) {
+					c.Late = false
+					c.TrailsOf = ""
+					c.Kind = models.MissOutsideTest
+					if test == "" {
+						c.Between = false
+						rest = append(rest, c)
+						continue
+					}
+					c.Between = true
+					c.MadeAfter = owner
+					c.MadeBefore = test
+					s.calls = append(s.calls, c)
+					taken = append(taken, c)
+					continue
 				}
-				if c.MadeIn == "" {
-					c.MadeIn = c.TrailsOf
+				c.Between = false
+				c.Late = true
+				c.MadeIn = owner
+				if c.Kind == models.MissOutsideTest && c.Recorded == 0 {
+					c.Kind = models.MissInTest
 				}
 				if c.MadeAfter == "" {
 					c.MadeAfter = s.last
@@ -184,13 +401,8 @@ func (s *setCalls) takeOfSplitAt(read []models.UnmatchedCall, test string, answe
 				if c.MadeBefore == "" {
 					c.MadeBefore = test
 				}
-			} else {
-				if c.Between || c.Late {
-					c.MadeAfter, c.MadeBefore = s.last, test
-				}
-				if c.Late && c.MadeIn == "" {
-					c.MadeIn = s.last
-				}
+			} else if c.Between {
+				c.MadeAfter, c.MadeBefore = s.last, test
 			}
 			s.calls = append(s.calls, c)
 			taken = append(taken, c)
@@ -199,18 +411,61 @@ func (s *setCalls) takeOfSplitAt(read []models.UnmatchedCall, test string, answe
 		rest = append(rest, c)
 	}
 	s.last = test
-	if len(rest) == len(read) {
-		return read, nil
-	}
 	return rest, taken
 }
 
-// failing is the set's calls that count against it (dataPlaneCalls), in the
-// order they were read.
+// failing is the set's calls that still fail it: before-response Late in-test
+// calls (made inside a test before its response was received and decided after
+// its end), data-plane only. Calls made outside every test (BeforeSet,
+// Between, after-last-test), post-response calls, and Held calls (matching
+// v3.13.23) are reported as notices in TestReport.OutsideTestMisses without
+// failing a set whose tests passed on their own calls.
 func (s *setCalls) failing() []models.UnmatchedCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return dataPlaneCalls(s.calls)
+	var fail []models.UnmatchedCall
+	for _, c := range s.calls {
+		if c.Late && !c.Held {
+			fail = append(fail, c)
+		}
+	}
+	return dataPlaneCalls(fail)
+}
+
+// failingBeforeResponseForPlan returns Late (non-Held) calls whose ArrivalAt
+// is true and strictly before their owner's response minus clock uncertainty,
+// AND that pass the set's exact-plan counterpart gate (same rule as in-test
+// verdicts: owned by the test, not a worker mock, unconsumed, unique free
+// same-call counterpart, non-concurrent test). When plan is nil, nothing is
+// returned (unclear -> notice only). When claim is true, the returned calls'
+// indices are marked claimed so outside(false) omits ONLY those exact calls.
+func (s *setCalls) failingBeforeResponseForPlan(plan *exactPlan, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo, claim bool) []models.UnmatchedCall {
+	if plan == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var fail []models.UnmatchedCall
+	for i, c := range s.calls {
+		if !c.Late || c.Held || !s.provenBeforeResponseLocked(c) {
+			continue
+		}
+		owner := lateCallOwner(c)
+		if owner == "" {
+			continue
+		}
+		if recordedValueMismatchCountForTest(plan, owner, []models.UnmatchedCall{c}, totalConsumed, lookup) == 0 {
+			continue
+		}
+		fail = append(fail, c)
+		if claim {
+			if s.claimedIdx == nil {
+				s.claimedIdx = make(map[int]bool)
+			}
+			s.claimedIdx[i] = true
+		}
+	}
+	return fail
 }
 
 // answers is the set's calls that were answered (models.UnmatchedCall.Answer,
@@ -233,10 +488,10 @@ func setCallsWhy(calls []models.UnmatchedCall) string {
 		switch {
 		case c.Held:
 			held = append(held, describeUnclaimed(c))
-		case c.Between:
-			between = append(between, describeUnclaimed(c)+" ("+betweenWhere(c)+")")
 		case c.Late:
 			late = append(late, describeUnclaimed(c)+" ("+lateWhere(c)+")")
+		case c.Between:
+			between = append(between, describeUnclaimed(c)+" ("+betweenWhere(c)+")")
 		default:
 			before = append(before, describeUnclaimed(c))
 		}
@@ -466,9 +721,13 @@ func (r *Replayer) logSetCalls(testSetID string, calls []models.UnmatchedCall) {
 			continue
 		}
 		if c.OutsideEveryTest() {
-			msg := "test-set failed: the application made a call between two tests that no mock answered; it is outside every test, so it fails the set and no test (" + provenswitch.Env + "=1)"
-			if !c.Between {
-				msg = "test-set failed: the application made a call in a test that no mock answered, and keploy decided it only after that test ended; it is charged to no test, so it fails the set and no test (" + provenswitch.Env + "=1)"
+			suffix := ""
+			if provenswitch.On() {
+				suffix = " (" + provenswitch.Env + "=1)"
+			}
+			msg := "test-set failed: the application made a call between two tests that no mock answered; it is outside every test, so it fails the set and no test" + suffix
+			if c.Late || !c.Between {
+				msg = "test-set failed: the application made a call in a test that no mock answered, and keploy decided it only after that test ended; it is charged to no test, so it fails the set and no test" + suffix
 			}
 			r.logger.Error(msg, r.outsideFields(testSetID, c.MadeIn, c)...)
 			continue

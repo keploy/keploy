@@ -244,6 +244,7 @@ type roundHeader struct {
 	staging    bool
 	learn      LearnRead
 	scope      roundScopeParts
+	markedAt   time.Time
 }
 
 func (h roundHeader) setUnstaged() bool {
@@ -292,7 +293,7 @@ func (h roundHeader) exactBackground() bool {
 // and ended-view name sets.
 func (h roundHeader) callRound(holds func(string) bool) CallRound {
 	if h.setUnstaged() {
-		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(true).InView(false, h.background).InStoreView(h.scope.view).AfterReads(h.reads)
+		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(true).InView(false, h.background).InStoreView(h.scope.view).AfterReads(h.reads).WithAt(h.markedAt)
 	}
 	// A test's view with a worker scope shows it the worker scope, as the
 	// store's MarkCallRound says (its sequence view's Worker).
@@ -300,9 +301,9 @@ func (h roundHeader) callRound(holds func(string) bool) CallRound {
 	if h.trackerAhead() {
 		// Its mark names no test (OfTest): the call is the pool's or the
 		// tracker's test's, never the test whose view is in force.
-		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).InStoreView(h.scope.view).AfterReads(h.reads)
+		return NewCallRound(h.at.Epoch, nil).HoldingEvery().ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).InStoreView(h.scope.view).AfterReads(h.reads).WithAt(h.markedAt)
 	}
-	return NewCallRound(h.at.Epoch, holds).ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).OfTest(h.test).InStoreView(h.scope.view).AfterReads(h.reads).WithBeforeFirstTest(h.phase == RoundStartUp && !h.fired && h.test == "")
+	return NewCallRound(h.at.Epoch, holds).ReadAt(h.at).InStaging(h.staging).InView(h.test != "", h.background).InWorkerView(worker).OfTest(h.test).InStoreView(h.scope.view).AfterReads(h.reads).WithBeforeFirstTest(h.phase == RoundStartUp && !h.fired && h.test == "").WithAt(h.markedAt)
 }
 
 func (h roundHeader) inBackground(name string, owned bool) bool {
@@ -529,6 +530,9 @@ type RoundSnapshot struct {
 	// OnDiskErr is what the store's read of the names it keeps on disk
 	// returned: the candidates it did not read are in neither list.
 	OnDiskErr error
+	// MarkedAt is the wall-clock instant this snapshot was read on the agent,
+	// propagated onto CallRound.At() so misses carry call-arrival time.
+	MarkedAt time.Time
 
 	roundScopeParts
 	owners    map[string]RoundOwner
@@ -543,7 +547,7 @@ func (s RoundSnapshot) header() roundHeader {
 	return roundHeader{
 		at: s.At, reads: s.Reads, test: s.Test, fired: s.Fired, phase: s.Phase,
 		ended: s.Ended, background: s.Background, staging: s.Staging,
-		learn: s.Learn, scope: s.roundScopeParts,
+		learn: s.Learn, scope: s.roundScopeParts, markedAt: s.MarkedAt,
 	}
 }
 
@@ -1128,6 +1132,9 @@ type RoundMeta struct {
 	SharedGen  SharedGen
 	HasShared  bool
 	StagingGen uint64
+	// MarkedAt is the wall-clock instant this metadata snapshot was read on
+	// the agent, propagated onto CallRound.At() so misses carry call-arrival time.
+	MarkedAt time.Time
 
 	roundScopeParts
 	ownedIndex map[string]int
@@ -1142,7 +1149,7 @@ func (m RoundMeta) header() roundHeader {
 	return roundHeader{
 		at: m.At, reads: m.Reads, test: m.Test, fired: m.Fired, phase: m.Phase,
 		ended: m.Ended, background: m.Background, staging: m.Staging,
-		learn: m.Learn, scope: m.roundScopeParts,
+		learn: m.Learn, scope: m.roundScopeParts, markedAt: m.MarkedAt,
 	}
 }
 
