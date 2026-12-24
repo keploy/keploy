@@ -253,6 +253,25 @@ func TestIdentity_BasicDigestOAuth1SignedSchemesOpaqueAndUnknown(t *testing.T) {
 	if strings.Contains(hm1, "acct-1") {
 		t.Fatalf("HMAC-SHA256 id must be hashed: %q", hm1)
 	}
+	// Colon-separated HMAC scheme (e.g. APIAuth-HMAC-SHA256 id:sig) keeps account only.
+	hmc1, khmc1 := Identity("APIAuth-HMAC-SHA256 acctA:sigOne==")
+	hmc2, khmc2 := Identity("APIAuth-HMAC-SHA256 acctA:sigTwo==")
+	hmcOther, _ := Identity("APIAuth-HMAC-SHA256 acctB:sigOne==")
+	if khmc1 != KindSharedKey || khmc2 != KindSharedKey || hmc1 != hmc2 || hmc1 == hmcOther {
+		t.Fatalf("HMAC colon scheme mismatch: %q(%q) %q(%q) other=%q", hmc1, khmc1, hmc2, khmc2, hmcOther)
+	}
+	// Signing date inside HMAC Credential (YYYYMMDD or YYYY-MM-DD) is stripped across days.
+	tc1, ktc1 := Identity("TC3-HMAC-SHA256 Credential=id1/2026-12-24/cvm/tc3_request, SignedHeaders=host, Signature=aaa111")
+	tc2, ktc2 := Identity("TC3-HMAC-SHA256 Credential=id1/2026-12-25/cvm/tc3_request, SignedHeaders=host, Signature=bbb222")
+	tcOther, _ := Identity("TC3-HMAC-SHA256 Credential=id2/2026-12-24/cvm/tc3_request, SignedHeaders=host, Signature=aaa111")
+	if ktc1 != KindSharedKey || ktc2 != KindSharedKey || tc1 != tc2 || tc1 == tcOther {
+		t.Fatalf("TC3-HMAC-SHA256 date strip mismatch: %q(%q) %q(%q) other=%q", tc1, ktc1, tc2, ktc2, tcOther)
+	}
+	volc1, kvolc1 := Identity("HMAC-SHA256 Credential=AK1/20261224/cn-north-1/s3/request&Signature=aaa111")
+	volc2, kvolc2 := Identity("HMAC-SHA256 Credential=AK1/20261225/cn-north-1/s3/request&Signature=bbb222")
+	if kvolc1 != KindSharedKey || kvolc2 != KindSharedKey || volc1 != volc2 {
+		t.Fatalf("HMAC-SHA256 compact date strip mismatch: %q(%q) %q(%q)", volc1, kvolc1, volc2, kvolc2)
+	}
 
 	// HTTP Signature (keyId) and Hawk (id) drop per-call signatures/nonces/ts.
 	hs1, khs1 := Identity(`Signature keyId="rsa-key-1",algorithm="rsa-sha256",signature="abc=="`)

@@ -518,8 +518,18 @@ func ExtractSignedAuthIdentity(scheme, cred string) (canonical string, matchedSc
 		return lowerScheme + ":" + strings.TrimSpace(acct), true, true
 
 	case strings.Contains(lowerScheme, "hmac"):
+		// Colon-separated HMAC schemes (e.g. "APIAuth-HMAC-SHA256 id:sig" or
+		// "HMAC acct:sig") carry account:signature rather than key=value params.
+		if !looksLikeParameterizedAuth(cred) && strings.ContainsRune(cred, ':') {
+			acct, _, splitOK := splitColonAccountSig(cred)
+			if !splitOK || strings.TrimSpace(acct) == "" {
+				return "", true, false
+			}
+			return lowerScheme + ":" + strings.TrimSpace(acct), true, true
+		}
 		// Supports both '&'-separated (e.g. Credential=..&SignedHeaders=..&Signature=..)
-		// and ','-separated forms, stripping signature/date/timestamp/expires/signedheaders.
+		// and ','-separated forms, stripping signature/date/timestamp/expires/signedheaders
+		// and dropping plain date segments inside Credential (e.g. AK/20261224/region/...).
 		sep := "&"
 		if !strings.ContainsRune(cred, '&') && strings.ContainsRune(cred, ',') {
 			sep = ","
@@ -544,6 +554,11 @@ func ExtractSignedAuthIdentity(scheme, cred string) (canonical string, matchedSc
 					seenSig = true
 				}
 				continue
+			case "credential":
+				v = stripPlainDateSegments(v)
+				if v != "" {
+					kept = append(kept, k+"="+v)
+				}
 			default:
 				if v != "" {
 					kept = append(kept, k+"="+v)
@@ -588,6 +603,24 @@ func ExtractSignedAuthIdentity(scheme, cred string) (canonical string, matchedSc
 		}
 	}
 	return "", false, false
+}
+
+// stripPlainDateSegments drops '/'-separated plain date components (YYYYMMDD or
+// YYYY-MM-DD) inside a Credential scope so callers keep one identity across days.
+func stripPlainDateSegments(cred string) string {
+	if !strings.ContainsRune(cred, '/') {
+		return cred
+	}
+	segs := strings.Split(cred, "/")
+	out := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		dk := plainDateKind(seg)
+		if dk == plainDateCompact || dk == plainDateISO {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return strings.Join(out, "/")
 }
 
 func matchOAuth1Auth(recCred, liveCred string, opts Options) bool {
