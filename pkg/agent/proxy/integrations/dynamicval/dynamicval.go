@@ -4996,33 +4996,39 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	}
 	// Compare like with like: extract token sets from BOTH sides with the exact
 	// same extractKnownTokens function (which decodes percent-encoding, base64
-	// JSON, and JWT payloads identically on both sides). An embedded value
-	// counts as known-and-different ONLY when it appears on one side, is absent
-	// from the other side's extracted token set, and is known in the index.
-	recToks := make(map[string]struct{}, 16)
+	// JSON, and JWT payloads identically on both sides). Preserve original-case
+	// token text for callKnownFn (base64 16B UUID probes are case-sensitive)
+	// while comparing set membership case-insensitively.
+	recToks := make(map[string]string, 16)
 	extractKnownTokens(recVal, false, func(tok string) {
 		if tok == "" || tok == recVal {
 			return
 		}
-		recToks[strings.ToLower(tok)] = struct{}{}
+		key := strings.ToLower(tok)
+		if _, exists := recToks[key]; !exists {
+			recToks[key] = tok
+		}
 	})
-	liveToks := make(map[string]struct{}, 16)
+	liveToks := make(map[string]string, 16)
 	extractKnownTokens(liveVal, false, func(tok string) {
 		if tok == "" || tok == liveVal {
 			return
 		}
-		liveToks[strings.ToLower(tok)] = struct{}{}
+		key := strings.ToLower(tok)
+		if _, exists := liveToks[key]; !exists {
+			liveToks[key] = tok
+		}
 	})
-	for tok := range recToks {
-		if _, same := liveToks[tok]; same {
+	for key, tok := range recToks {
+		if _, same := liveToks[key]; same {
 			continue
 		}
 		if isKnownRec(opts, tok) {
 			return true
 		}
 	}
-	for tok := range liveToks {
-		if _, same := recToks[tok]; same {
+	for key, tok := range liveToks {
+		if _, same := recToks[key]; same {
 			continue
 		}
 		if isKnownLive(opts, tok) {
@@ -5030,6 +5036,39 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 		}
 	}
 	return false
+}
+
+func tokenizeJSONScalarsForLimit(s string) map[string]string {
+	out := make(map[string]string, 16)
+	// Keep ALL non-empty tokens (>= 1 byte) split on JSON structural delimiters
+	// so short numbers (100/250), booleans (true/false), and short words
+	// (USD/EUR/alice/bob) are never dropped at the recursion/key cap.
+	fields := strings.FieldsFunc(s, func(r rune) bool {
+		switch r {
+		case '{', '}', '[', ']', ':', ',', '"', ' ', '\t', '\r', '\n':
+			return true
+		}
+		return false
+	})
+	for _, tok := range fields {
+		if tok == "" {
+			continue
+		}
+		key := strings.ToLower(tok)
+		if _, exists := out[key]; !exists {
+			out[key] = tok
+		}
+	}
+	extractKnownTokens(s, false, func(tok string) {
+		if tok == "" {
+			return
+		}
+		key := strings.ToLower(tok)
+		if _, exists := out[key]; !exists {
+			out[key] = tok
+		}
+	})
+	return out
 }
 
 func jsonLimitCompareAsText(rv, lv any, opts Options) bool {
@@ -5042,31 +5081,19 @@ func jsonLimitCompareAsText(rv, lv any, opts Options) bool {
 	if rs == ls {
 		return false
 	}
-	// At the recursion/key limit, compare extracted scalar tokens symmetrically
-	// so real plain-word, plain-number, or known differences still return true.
-	rToks := make(map[string]struct{}, 16)
-	extractKnownTokens(rs, false, func(tok string) {
-		if tok != "" {
-			rToks[tok] = struct{}{}
-		}
-	})
-	lToks := make(map[string]struct{}, 16)
-	extractKnownTokens(ls, false, func(tok string) {
-		if tok != "" {
-			lToks[tok] = struct{}{}
-		}
-	})
+	rToks := tokenizeJSONScalarsForLimit(rs)
+	lToks := tokenizeJSONScalarsForLimit(ls)
 	var rDiff, lDiff []string
-	for tok := range rToks {
-		if _, same := lToks[tok]; !same {
+	for key, tok := range rToks {
+		if _, same := lToks[key]; !same {
 			if isKnownRec(opts, tok) {
 				return true
 			}
 			rDiff = append(rDiff, tok)
 		}
 	}
-	for tok := range lToks {
-		if _, same := rToks[tok]; !same {
+	for key, tok := range lToks {
+		if _, same := rToks[key]; !same {
 			if isKnownLive(opts, tok) {
 				return true
 			}
@@ -5074,12 +5101,12 @@ func jsonLimitCompareAsText(rv, lv any, opts Options) bool {
 		}
 	}
 	for _, rt := range rDiff {
-		if isPlainNumber(rt) {
+		if isPlainNumber(rt) || rt == "true" || rt == "false" {
 			return true
 		}
 	}
 	for _, lt := range lDiff {
-		if isPlainNumber(lt) {
+		if isPlainNumber(lt) || lt == "true" || lt == "false" {
 			return true
 		}
 	}

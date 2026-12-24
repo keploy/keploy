@@ -1674,9 +1674,24 @@ func TestOriginIndex_RealStore_FilledIndex_SixCasesUnnamedJWTAndPercent40(t *tes
 		`<a href="https://app.acme.test/reset/rst_3nV8wL4cZ9?email=bob%40example.com">Reset</a>` +
 		`<a href="https://app.acme.test/reset/rst_3nV8wL4cZ9?email=bob%40example.com">Again</a></body></html>`
 
+	recNanoID := "V1StGXR8_Z5jdHi6B-myT"
+	liveNanoID := "aB3dEfGhIjKlMnOpQrStU"
+
+	recJSONText := `{"tenant":"acme","event":"order.created","order_id":"ord_9fK2mP7x"}`
+	liveJSONText := `{"tenant":"acme","event":"order.created","order_id":"ord_3nV8wL4c"}`
+	liveJSONTextSwapped := `{"tenant":"globex","event":"order.created","order_id":"ord_3nV8wL4c"}`
+
+	recOrdPrefixed := "ORD-1766554800123"
+	liveOrdPrefixed := "ORD-1766641200987"
+	recShortCode := "K7X9P2"
+	liveShortCode := "M4R8Q1"
+
 	recB64 := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh1 + `","tenant":"acme"}`))
 	liveB64 := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh2 + `","tenant":"acme"}`))
 	liveB64Swapped := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh2 + `","tenant":"globex"}`))
+
+	recJWTNewSub := makeJWT(`{"sub":"`+uFresh1+`","tenant":"acme","iat":1735000000,"exp":1735003600}`, sig1)
+	liveJWTNewSub := makeJWT(`{"sub":"`+uFresh2+`","tenant":"acme","iat":1735000100,"exp":1735003700}`, sig2)
 
 	recJWT := makeJWT(`{"sub":"`+uSubKnown+`","tenant":"acme","iat":1735000000,"exp":1735003600}`, sig1)
 	liveJWT := makeJWT(`{"sub":"`+uSubKnown+`","tenant":"acme","iat":1735000100,"exp":1735003700}`, sig2)
@@ -1702,8 +1717,16 @@ func TestOriginIndex_RealStore_FilledIndex_SixCasesUnnamedJWTAndPercent40(t *tes
 				HTTPReq: &models.HTTPReq{
 					Method: "POST",
 					URL:    "http://mail.svc/dispatch",
-					Header: map[string]string{"X-Event-Data": recB64, "X-Session": recJWT},
-					Body:   recMail,
+					Header: map[string]string{
+						"X-Nano-Id":    recNanoID,
+						"X-Order-Ref":  recOrdPrefixed,
+						"X-Invite":     recShortCode,
+						"X-Json-Text":  recJSONText,
+						"X-Event-Data": recB64,
+						"X-New-Token":  recJWTNewSub,
+						"X-Session":    recJWT,
+					},
+					Body: recMail,
 				},
 				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
 			},
@@ -1717,18 +1740,28 @@ func TestOriginIndex_RealStore_FilledIndex_SixCasesUnnamedJWTAndPercent40(t *tes
 		t.Fatal("real-store filled index unexpectedly incomplete")
 	}
 
-	if v, _, reason := dynamicval.MatchFieldValueVerdict("html", recMail, liveMail, opts); v != dynamicval.VerdictUnclear {
-		t.Fatalf("real-store mail HTML with repeated %%40 links got %s (%q), want unclear", v, reason)
-	}
-	if v, _, reason := dynamicval.MatchFieldValueVerdict("data", recB64, liveB64, opts); v != dynamicval.VerdictUnclear {
-		t.Fatalf("real-store base64 JSON with known tenant + fresh orderId got %s (%q), want unclear", v, reason)
-	}
-	if v, _, reason := dynamicval.MatchFieldValueVerdict("", recJWT, liveJWT, opts); v != dynamicval.VerdictUnclear {
-		t.Fatalf("real-store unnamed JWT with unchanged known sub got %s (%q), want unclear", v, reason)
+	for _, tc := range []struct {
+		name, field, rec, live string
+	}{
+		{"1_nanoid_21", "id", recNanoID, liveNanoID},
+		{"2_mail_html_over_16kib_repeated_percent40", "html", recMail, liveMail},
+		{"3_nested_json_text", "payload", recJSONText, liveJSONText},
+		{"4_ord_epoch_ms", "order_ref", recOrdPrefixed, liveOrdPrefixed},
+		{"5_short_invite_code", "invite_code", recShortCode, liveShortCode},
+		{"6a_base64_json", "data", recB64, liveB64},
+		{"6b_jwt_new_sub", "token", recJWTNewSub, liveJWTNewSub},
+		{"unnamed_jwt_unchanged_known_sub", "", recJWT, liveJWT},
+	} {
+		if v, _, reason := dynamicval.MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts); v != dynamicval.VerdictUnclear {
+			t.Fatalf("real-store filled index %s got %s (%q), want unclear", tc.name, v, reason)
+		}
 	}
 
 	if v, _, _ := dynamicval.MatchFieldValueVerdict("html", recMail, liveMailSwapped, opts); v != dynamicval.VerdictDifferent {
 		t.Fatalf("real-store mail HTML with swapped %%40 email got %s, want different", v)
+	}
+	if v, _, _ := dynamicval.MatchFieldValueVerdict("payload", recJSONText, liveJSONTextSwapped, opts); v != dynamicval.VerdictDifferent {
+		t.Fatalf("real-store nested JSON text with swapped tenant got %s, want different", v)
 	}
 	if v, _, _ := dynamicval.MatchFieldValueVerdict("data", recB64, liveB64Swapped, opts); v != dynamicval.VerdictDifferent {
 		t.Fatalf("real-store base64 JSON with swapped tenant got %s, want different", v)
