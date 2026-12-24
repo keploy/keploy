@@ -2074,17 +2074,42 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 		largePlainBodyBoolBytes   = 1 << 20
 		largePlainBodyStreamBytes = 32 << 10
 	)
-	plainBody := len(k.learned) == 0 && len(k.but) == 0 && len(k.clocks) == 0 && len(k.declared) == 0 &&
+	streamEligible := len(k.but) == 0 && len(k.clocks) == 0 && len(k.declared) == 0 &&
 		k.n.body.Empty() && k.values == nil && !envrewrite.Active(k.envCtx)
-	if plainBody {
-		if k.boolOnly && (len(rec) >= largePlainBodyBoolBytes || len(live) >= largePlainBodyBoolBytes) {
-			if rSum, rOK := bodyPrint(rec, nil); rOK {
-				if lSum, lOK := bodyPrint(live, nil); lOK && rSum != lSum {
+	if streamEligible && (len(rec) >= largePlainBodyStreamBytes || len(live) >= largePlainBodyStreamBytes) {
+		var (
+			mask   *bodyNoiseMask
+			maskOK = true
+		)
+		if len(k.learned) > 0 {
+			mask, maskOK = parseBodyNoiseMask(k.learned, false, nil)
+		}
+		if maskOK {
+			if k.boolOnly && (len(rec) >= largePlainBodyBoolBytes || len(live) >= largePlainBodyBoolBytes) {
+				var (
+					rSum, lSum uint64
+					rOK, lOK   bool
+				)
+				if mask == nil {
+					rSum, rOK = bodyPrint(rec, nil)
+					if rOK {
+						lSum, lOK = bodyPrint(live, nil)
+					}
+				} else {
+					rSum, rOK = streamBodyPrintMasked(rec, mask)
+					if rOK {
+						lSum, lOK = streamBodyPrintMasked(live, mask)
+					}
+				}
+				if rOK && lOK && rSum != lSum {
 					return []strictField{bodyChanged()}
 				}
 			}
-		} else if len(rec) >= largePlainBodyStreamBytes || len(live) >= largePlainBodyStreamBytes {
-			if diffs, ok := streamPlainJSONDiffs(rec, live, k.bodyDiffLimit); ok {
+			limit := k.bodyDiffLimit
+			if k.boolOnly && (limit == 0 || limit > 1) {
+				limit = 1
+			}
+			if diffs, ok := streamJSONDiffsMasked(rec, live, mask, limit); ok {
 				return diffs
 			}
 		}

@@ -795,7 +795,7 @@ func (p redactedPlaces) redactMultipartBounded(body, contentType string, limit i
 				// Scan remaining bytes of very large parts in overlapping chunks
 				// so a secret crossing a chunk boundary is still caught.
 				const chunkSize = 64 << 10
-				const overlap = 1024
+				const overlap = 8 << 10
 				tail := data[len(data)-overlap:]
 				buf := make([]byte, overlap+chunkSize)
 				copy(buf, tail)

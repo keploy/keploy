@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/learn"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
@@ -1215,7 +1217,476 @@ func TestIndexSingleflight_ParallelFirstCallsBuildOnce(t *testing.T) {
 		if _, _, ok := g.sharedOf(wCtx, db, db, "", func() error { return nil }, func(learnIndexKey) int { return 99 }); ok {
 			t.Fatal("canceled waiter unexpectedly succeeded while builder held pending slot")
 		}
-		close(release)
-		builderDone.Wait()
+	t.Run("builder_cancel_hands_off_to_waiter", func(t *testing.T) {
+		db := newViewDb([]*models.Mock{postItem("m-1", "application/json", `{"a":1}`, 0)}, nil)
+		var g genIndexes[int]
+		b1Started := make(chan struct{})
+		b1Ctx, b1Cancel := context.WithCancel(context.Background())
+		var builds atomic.Int64
+		var b1Done sync.WaitGroup
+		b1Done.Add(1)
+		go func() {
+			defer b1Done.Done()
+			_, _, _ = g.sharedOf(b1Ctx, db, db, "", func() error {
+				close(b1Started)
+				<-b1Ctx.Done()
+				return b1Ctx.Err()
+			}, func(learnIndexKey) int {
+				return int(builds.Add(1))
+			})
+		}()
+		<-b1Started
+		wRes := make(chan int, 1)
+		go func() {
+			ix, _, ok := g.sharedOf(context.Background(), db, db, "", func() error {
+				return nil
+			}, func(learnIndexKey) int {
+				return int(builds.Add(1))
+			})
+			if ok {
+				wRes <- ix
+			} else {
+				wRes <- -1
+			}
+		}()
+		// Cancel the builder so the waiting caller takes over and builds once.
+		b1Cancel()
+		b1Done.Wait()
+		select {
+		case got := <-wRes:
+			if got != 1 {
+				t.Fatalf("handoff waiter got ix=%d, want 1", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter hung after builder cancellation")
+		}
+		if got := builds.Load(); got != 1 {
+			t.Fatalf("builds=%d after canceled builder handoff, want 1", got)
+		}
 	})
+
+	t.Run("stale_builder_does_not_clobber_newer_key", func(t *testing.T) {
+		type atomicGenViewDb struct {
+			*viewDb
+			g atomic.Uint64
+		}
+		db := &atomicGenViewDb{viewDb: newViewDb([]*models.Mock{postItem("m-1", "application/json", `{"a":1}`, 0)}, nil)}
+		db.g.Store(1)
+		sample := func(integrations.MockMemDb) (learnIndexKey, bool) {
+			v := db.g.Load()
+			return learnIndexKey{gen: v, shared: integrations.SharedGen{View: v, Store: v}}, true
+		}
+		var g genIndexes[int]
+		k1Started := make(chan struct{})
+		k1Release := make(chan struct{})
+		var k1Done sync.WaitGroup
+		k1Done.Add(1)
+		go func() {
+			defer k1Done.Done()
+			_, _, _ = g.keyed(context.Background(), db, db, "", true, sample, func() error {
+				close(k1Started)
+				<-k1Release
+				return nil
+			}, func(learnIndexKey) int { return 111 })
+		}()
+		<-k1Started
+		// Advance generation while k1 is still building, and build k2 fast.
+		db.g.Store(2)
+		ix2, key2, ok := g.keyed(context.Background(), db, db, "", true, sample, func() error { return nil }, func(learnIndexKey) int { return 222 })
+		if !ok || ix2 != 222 {
+			t.Fatalf("k2 keyed = (%d, %v), want (222, true)", ix2, ok)
+		}
+		close(k1Release)
+		k1Done.Wait()
+		// k2 must still be cached intact (neither overwritten by k1 nor evicted).
+		g.mu.Lock()
+		cachedHas, cachedKey, cachedVal := g.has, g.key, g.last
+		g.mu.Unlock()
+		if !cachedHas || cachedKey != key2 || cachedVal != 222 {
+			t.Fatalf("stale k1 clobbered cache: has=%v key=%+v val=%d, want key=%+v val=222", cachedHas, cachedKey, cachedVal, key2)
+		}
+	})
+}
+
+func buildLargeJSONWithTS(targetBytes int, ts string, tailVal string) string {
+	var b strings.Builder
+	b.Grow(targetBytes + 256)
+	b.WriteString(`{"ts":"`)
+	b.WriteString(ts)
+	b.WriteString(`","items":[`)
+	row := `{"id":"item-000001","name":"alpha-beta-gamma","count":42,"ok":true}`
+	first := true
+	for b.Len()+len(row)+128 < targetBytes {
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
+		b.WriteString(row)
+	}
+	b.WriteString(`],"tail":"`)
+	b.WriteString(tailVal)
+	b.WriteString(`"}`)
+	return b.String()
+}
+
+func buildLargeJSONNestedArrays(numArrays int, targetBytes int, mutateArrayIdx int, reorderArrayIdx int) string {
+	var b strings.Builder
+	b.Grow(targetBytes + 256)
+	b.WriteByte('{')
+	padSize := targetBytes / max(numArrays, 1)
+	if padSize < 32 {
+		padSize = 32
+	}
+	pad := strings.Repeat("x", padSize/2)
+	for i := 0; i < numArrays; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		a0 := fmt.Sprintf(`{"id":"arr-%04d-a","pad":"%s"}`, i, pad)
+		a1 := fmt.Sprintf(`{"id":"arr-%04d-b","pad":"%s"}`, i, pad)
+		if i == mutateArrayIdx {
+			a1 = fmt.Sprintf(`{"id":"arr-%04d-c","pad":"%s"}`, i, pad)
+		}
+		b.WriteString(fmt.Sprintf(`"g%04d":[`, i))
+		if i == reorderArrayIdx {
+			b.WriteString(a1)
+			b.WriteByte(',')
+			b.WriteString(a0)
+		} else {
+			b.WriteString(a0)
+			b.WriteByte(',')
+			b.WriteString(a1)
+		}
+		b.WriteByte(']')
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// TestStreamJSONDiffsMasked_LargeBodyWithLearnedNoise verifies that large JSON
+// bodies with learned ReqBodyNoise (e.g. body.ts) whose value changes stream
+// cleanly on both strict comparison and exactGroupFromEntriesFast without full
+// DOM allocation, while preserving exactness on unmasked fields and type changes.
+func TestStreamJSONDiffsMasked_LargeBodyWithLearnedNoise(t *testing.T) {
+	const size = 2 << 20
+	recBody := buildLargeJSONWithTS(size, "2026-12-24T01:00:00Z", "same")
+	liveMatch := buildLargeJSONWithTS(size, "2026-12-24T02:00:00Z", "same")
+	liveMut := buildLargeJSONWithTS(size, "2026-12-24T02:00:00Z", "diff")
+	liveTypeFlip := strings.Replace(liveMatch, `"ts":"2026-12-24T02:00:00Z"`, `"ts":123456789`, 1)
+
+	m := postItem("learned-ts-1", "application/json", recBody, 0)
+	m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"2026-12-24T01:00:00Z"}}
+	n := newHTTP().newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+
+	t.Run("strict_matches_changed_learned_ts_and_refuses_1byte_tail", func(t *testing.T) {
+		inMatch := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveMatch)}
+		if !strictFitsMock(context.Background(), inMatch, destination{}, m, n) {
+			t.Fatal("expected strictFitsMock to match when only learned body.ts changed")
+		}
+		if diffs := strictDiff(context.Background(), inMatch, destination{}, m, n); len(diffs) != 0 {
+			t.Fatalf("expected 0 strictDiff diffs when only learned body.ts changed, got %d", len(diffs))
+		}
+		inMut := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveMut)}
+		if strictFitsMock(context.Background(), inMut, destination{}, m, n) {
+			t.Fatal("expected strictFitsMock to refuse 1-byte change in unmasked body.tail")
+		}
+		diffs := strictDiff(context.Background(), inMut, destination{}, m, n)
+		if len(diffs) != 1 || diffs[0].diff.Path != "body.tail" {
+			t.Fatalf("got diffs=%+v, want single diff on body.tail", diffs)
+		}
+		inType := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveTypeFlip)}
+		if strictFitsMock(context.Background(), inType, destination{}, m, n) {
+			t.Fatal("expected strictFitsMock to refuse type change on learned body.ts")
+		}
+		tDiffs := strictDiff(context.Background(), inType, destination{}, m, n)
+		if len(tDiffs) != 1 || tDiffs[0].diff.Kind != models.DiffKindTypeChanged || tDiffs[0].diff.Path != "body.ts" {
+			t.Fatalf("type change on learned body.ts: got %+v, want DiffKindTypeChanged on body.ts", tDiffs)
+		}
+	})
+
+	t.Run("learn_exactGroupFromEntriesFast_streams_without_DOM", func(t *testing.T) {
+		h := newHTTP()
+		ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+		inMatch := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveMatch)}
+		live := liveParts(context.Background(), inMatch)
+		shapeCalled := false
+		liveShapeFn := func() learn.Shape {
+			shapeCalled = true
+			return ln.shape(live, sameDest)
+		}
+		entries := []learnEntry{{m: m, perTest: true, masked: ln.maskedPath("/item")}}
+		reads := scopeReads{
+			sieve:    newLearnSieve(live, ln),
+			owner:    func(string) bool { return true },
+			answered: func(string) bool { return false },
+			open:     true,
+		}
+		group, _, err := exactGroupFromEntriesFast(context.Background(), reads, entries, live, liveShapeFn, ln,
+			func() (uint64, bool) { return 0, false }, nil, false)
+		if err != nil {
+			t.Fatalf("exactGroupFromEntriesFast err: %v", err)
+		}
+		if len(group) != 1 || group[0] != m {
+			t.Fatalf("exactGroupFromEntriesFast got %d matches, want 1", len(group))
+		}
+		if shapeCalled {
+			t.Fatal("exactGroupFromEntriesFast materialized full live DOM shape instead of streaming")
+		}
+	})
+}
+
+// TestStrictCompare_BoolOnlyLargeEqualPrintReorderedKeysStreams verifies that
+// >= 1 MiB JSON bodies with equal prints and different bytes (reordered keys)
+// stream cleanly under boolOnly instead of falling into full DOM decode.
+func TestStrictCompare_BoolOnlyLargeEqualPrintReorderedKeysStreams(t *testing.T) {
+	pad := strings.Repeat("a", (1<<20)+1024)
+	rec := `{"a":"` + pad + `","b":1}`
+	liveSame := `{"b":1,"a":"` + pad + `"}`
+	liveDiff := `{"b":2,"a":"` + pad + `"}`
+	m := postItem("reordered-1m", "application/json", rec, 0)
+	n := newHTTP().newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+
+	inSame := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveSame)}
+	if !strictFitsMock(context.Background(), inSame, destination{}, m, n) {
+		t.Fatal("expected >=1MiB reordered-key JSON to match under strictFitsMock")
+	}
+	inDiff := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveDiff)}
+	if strictFitsMock(context.Background(), inDiff, destination{}, m, n) {
+		t.Fatal("expected >=1MiB reordered-key JSON with changed value to be refused")
+	}
+}
+
+// TestOrderMiss_ByteBounded65NestedArrays verifies that > 64 nested arrays
+// stay on the byte-bounded streaming path for non-reorder 1-byte misses,
+// still report MissUnstableOrder when an array is actually reordered, and
+// respect context cancellation.
+func TestOrderMiss_ByteBounded65NestedArrays(t *testing.T) {
+	const numArrs = 80
+	const bodySize = 256 << 10
+	recBody := buildLargeJSONNestedArrays(numArrs, bodySize, -1, -1)
+	liveMut := buildLargeJSONNestedArrays(numArrs, bodySize, 70, -1)
+	liveReord := buildLargeJSONNestedArrays(numArrs, bodySize, -1, 70)
+
+	m := postItem("arr80-1", "application/json", recBody, 0)
+	h := newHTTP()
+	db := newViewDb([]*models.Mock{m}, nil)
+	ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+
+	inMut := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveMut)}
+	skip, err := h.streamCanSkipOrderMiss(context.Background(), db, liveParts(context.Background(), inMut), ln)
+	if err != nil || !skip {
+		t.Fatalf("80 nested arrays with 1-byte non-reorder diff: streamCanSkipOrderMiss=(%v, %v), want (true, nil)", skip, err)
+	}
+	if miss := h.orderMiss(context.Background(), inMut, db, ln); miss != nil {
+		t.Fatalf("80 nested arrays non-reorder diff wrongly produced orderMiss: %+v", miss.res)
+	}
+
+	inReord := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveReord)}
+	skipR, errR := h.streamCanSkipOrderMiss(context.Background(), db, liveParts(context.Background(), inReord), ln)
+	if errR != nil || skipR {
+		t.Fatalf("80 nested arrays with reordered array #70: streamCanSkipOrderMiss=(%v, %v), want (false, nil)", skipR, errR)
+	}
+	missR := h.orderMiss(context.Background(), inReord, db, ln)
+	if missR == nil || missR.res.Reason != models.MissUnstableOrder {
+		t.Fatalf("80 nested arrays reordered array #70: got %+v, want MissUnstableOrder", missR)
+	}
+
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, cErr := streamJSONArraysCtx(cCtx, []byte(liveMut)); !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("canceled ctx in streamJSONArraysCtx: err=%v, want context.Canceled", cErr)
+	}
+}
+
+// TestStreamPlainJSONDiffs_DuplicateKeysAndRootScalars verifies duplicate-key
+// early-stop validity (isValidJSONAllowDup) and root scalar edge parity.
+func TestStreamPlainJSONDiffs_DuplicateKeysAndRootScalars(t *testing.T) {
+	rec := []byte(`{"a":1,"a":2,"b":3,"c":4}`)
+	live := []byte(`{"a":1,"a":9,"b":8,"c":4}`)
+	diffs, ok := streamPlainJSONDiffs(rec, live, 1)
+	if !ok || len(diffs) != 1 || diffs[0].diff.Path != "body.a" {
+		t.Fatalf("duplicate-key stopAt=1: ok=%v diffs=%+v, want ok=true single diff on body.a", ok, diffs)
+	}
+	// Root scalars: -0 == 0, >53-bit integers differ, {} vs [] type diff.
+	if d, ok := streamPlainJSONDiffs([]byte(`-0`), []byte(`0`), 0); !ok || len(d) != 0 {
+		t.Fatalf("-0 vs 0: ok=%v diffs=%+v", ok, d)
+	}
+	if d, ok := streamPlainJSONDiffs([]byte(`9007199254740993`), []byte(`9007199254740992`), 0); !ok || len(d) != 1 {
+		t.Fatalf(">53-bit int diff: ok=%v diffs=%+v", ok, d)
+	}
+	if d, ok := streamPlainJSONDiffs([]byte(`{}`), []byte(`[]`), 0); !ok || len(d) != 1 || d[0].diff.Kind != models.DiffKindTypeChanged {
+		t.Fatalf("{} vs []: ok=%v diffs=%+v", ok, d)
+	}
+}
+
+// TestRedactLargeBody_OversizedKeyAndFormSecret verifies that oversized JSON
+// keys are truncated and large form-urlencoded values past 8 KiB are tested
+// whole for secrets before truncation.
+func TestRedactLargeBody_OversizedKeyAndFormSecret(t *testing.T) {
+	bigKey := strings.Repeat("k", 300<<10)
+	jsonBody := `{"` + bigKey + `":"ok"}`
+	outJSON := redactBody(jsonBody, "application/json", redactedPlaces{})
+	if len(outJSON) > maxRenderBodyLen*2 {
+		t.Fatalf("redactBody oversized JSON key bloated output to %d bytes", len(outJSON))
+	}
+
+	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + strings.Repeat("a", 120) + "." + strings.Repeat("b", 43)
+	formBody := "first=" + strings.Repeat("z", 300<<10) + "&tok=" + jwt
+	outForm := redactBody(formBody, "application/x-www-form-urlencoded", redactedPlaces{})
+	if strings.Contains(outForm, "eyJhbGciOi") {
+		t.Fatalf("redactBody(>256KiB form) leaked JWT: %q", outForm[:min(len(outForm), 200)])
+	}
+	formSingleSecret := "blob=" + strings.Repeat("z", 300<<10) + jwt
+	outSingle := redactBody(formSingleSecret, "application/x-www-form-urlencoded", redactedPlaces{})
+	if strings.Contains(outSingle, "eyJhbGciOi") || !strings.Contains(outSingle, valueRedacted) {
+		t.Fatalf("redactBody(>256KiB single form field with late JWT) failed to redact: %q", outSingle[:min(len(outSingle), 200)])
+	}
+}
+
+// TestHTTP_GiveUpAndScaleBench prints exact-HEAD timing and allocation metrics
+// for give-up points (16/64 MiB learned body.ts, 16 MiB 65 arrays orderMiss)
+// and 2k-pool rows when BENCH_HTTP_OPT_AB=1 is set.
+func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
+	if os.Getenv("BENCH_HTTP_OPT_AB") == "" {
+		t.Skip("set BENCH_HTTP_OPT_AB=1 to run scale/give-up measurements")
+	}
+	measure := func(name string, fn func()) {
+		runtime.GC()
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		start := time.Now()
+		fn()
+		dur := time.Since(start)
+		runtime.ReadMemStats(&m1)
+		allocMB := float64(m1.TotalAlloc-m0.TotalAlloc) / (1 << 20)
+		heapMB := float64(int64(m1.HeapInuse)-int64(m0.HeapInuse)) / (1 << 20)
+		fmt.Printf("HTTP_OPT_BENCH|case=%s|ms=%.2f|alloc_mb=%.2f|heap_delta_mb=%.2f\n", name, float64(dur.Microseconds())/1000.0, allocMB, heapMB)
+	}
+
+	// 1. 16 MiB JSON with learned body.ts + changed value (strict + learn).
+	{
+		rec := buildLargeJSONWithTS(16<<20, "2026-12-24T01:00:00Z", "ok")
+		live := buildLargeJSONWithTS(16<<20, "2026-12-24T02:00:00Z", "ok")
+		m := postItem("m16-ts", "application/json", rec, 0)
+		m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"2026-12-24T01:00:00Z"}}
+		h := newHTTP()
+		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+		in := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(live)}
+		measure("16MiB_learned_body_ts_strict", func() {
+			if !strictFitsMock(context.Background(), in, destination{}, m, n) {
+				t.Fatal("16MiB learned body.ts failed to match")
+			}
+		})
+	}
+
+	// 2. 64 MiB JSON with learned body.ts + changed value (strict).
+	{
+		rec := buildLargeJSONWithTS(64<<20, "2026-12-24T01:00:00Z", "ok")
+		live := buildLargeJSONWithTS(64<<20, "2026-12-24T02:00:00Z", "ok")
+		m := postItem("m64-ts", "application/json", rec, 0)
+		m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"2026-12-24T01:00:00Z"}}
+		h := newHTTP()
+		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+		in := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(live)}
+		measure("64MiB_learned_body_ts_strict", func() {
+			if !strictFitsMock(context.Background(), in, destination{}, m, n) {
+				t.Fatal("64MiB learned body.ts failed to match")
+			}
+		})
+	}
+
+	// 3. 16 MiB refused JSON with 65 nested arrays (orderMiss).
+	{
+		rec := buildLargeJSONNestedArrays(65, 16<<20, -1, -1)
+		live := buildLargeJSONNestedArrays(65, 16<<20, 60, -1)
+		m := postItem("m16-65arr", "application/json", rec, 0)
+		h := newHTTP()
+		db := newViewDb([]*models.Mock{m}, nil)
+		ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+		in := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(live)}
+		measure("16MiB_65arrays_refused_orderMiss", func() {
+			if miss := h.orderMiss(context.Background(), in, db, ln); miss != nil {
+				t.Fatalf("unexpected orderMiss: %+v", miss.res)
+			}
+		})
+	}
+
+	// 4. 2k plain cold (2000 recordings on one path, cold match on last).
+	{
+		mocks := make([]*models.Mock, 2000)
+		for i := range mocks {
+			mocks[i] = postItem(fmt.Sprintf("p-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"kind":"plain"}`, i), i)
+		}
+		h := newHTTP()
+		db := newViewDb(mocks, nil)
+		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+		in := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(`{"id":1999,"kind":"plain"}`)}
+		measure("2k_plain_cold", func() {
+			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
+			if err != nil || retry || served == nil || served.Name != "p-1999" {
+				t.Fatalf("2k_plain_cold got served=%v retry=%v err=%v", served, retry, err)
+			}
+		})
+	}
+
+	// 5. 2k ReqBodyNoise 1B flip (refused).
+	{
+		mocks := make([]*models.Mock, 2000)
+		for i := range mocks {
+			mk := postItem(fmt.Sprintf("n-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"ts":"t%d"}`, i, i), i)
+			mk.Spec.ReqBodyNoise = map[string][]string{"body.ts": {fmt.Sprintf("t%d", i)}}
+			mocks[i] = mk
+		}
+		h := newHTTP()
+		db := newViewDb(mocks, nil)
+		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+		in := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(`{"id":999999,"ts":"live"}`)}
+		measure("2k_reqbodynoise_1B_flip", func() {
+			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
+			if err != nil || retry || served != nil {
+				t.Fatalf("2k_reqbodynoise_1B_flip got served=%v retry=%v err=%v", served, retry, err)
+			}
+		})
+	}
+
+	// 6. 2k x 64K cold last.
+	{
+		pad := strings.Repeat("p", 64<<10)
+		mocks := make([]*models.Mock, 2000)
+		for i := range mocks {
+			mocks[i] = postItem(fmt.Sprintf("k64-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"pad":"%s"}`, i, pad), i)
+		}
+		h := newHTTP()
+		db := newViewDb(mocks, nil)
+		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+		in := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(fmt.Sprintf(`{"id":1999,"pad":"%s"}`, pad))}
+		measure("2k_64K_cold_last", func() {
+			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
+			if err != nil || retry || served == nil || served.Name != "k64-1999" {
+				t.Fatalf("2k_64K_cold_last got served=%v retry=%v err=%v", served, retry, err)
+			}
+		})
+	}
+
+	// 7. bulk100k_6call memory check (6 x 5.6 MB 100k-record JSON arrays).
+	{
+		bodies := make([]string, 6)
+		mocks := make([]*models.Mock, 6)
+		for i := range bodies {
+			bodies[i] = buildLargeJSONWithTS(5600<<10, fmt.Sprintf("batch-%d", i), fmt.Sprintf("end-%d", i))
+			mocks[i] = postItem(fmt.Sprintf("bulk-%d", i), "application/json", bodies[i], i)
+		}
+		h := newHTTP()
+		db := newViewDb(mocks, nil)
+		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+		measure("bulk100k_6call_strictIndexed", func() {
+			for i, b := range bodies {
+				in := &req{method: "POST", url: mustURL("/item"), header: http.Header{"Content-Type": {"application/json"}}, body: []byte(b)}
+				served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
+				if err != nil || retry || served == nil || served.Name != fmt.Sprintf("bulk-%d", i) {
+					t.Fatalf("bulk100k_6call call %d: served=%v retry=%v err=%v", i, served, retry, err)
+				}
+			}
+		})
+	}
 }

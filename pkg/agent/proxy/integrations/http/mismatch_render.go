@@ -276,11 +276,7 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 	const maxFullRedactBodyBytes = 256 << 10
 	if len(body) > maxFullRedactBodyBytes {
 		if strings.Contains(ct, "x-www-form-urlencoded") {
-			prefix := truncateValue(body, maxRenderBodyLen*2)
-			if cut := strings.LastIndexByte(prefix, '&'); cut > 0 {
-				prefix = prefix[:cut]
-			}
-			return redactQuery(prefix, places.values, places.field)
+			return redactLargeFormPreview(body, places, maxRenderBodyLen)
 		}
 		if strings.Contains(ct, "multipart/form-data") {
 			if out, ok := places.redactMultipartBounded(body, contentType, maxRenderBodyLen); ok {
@@ -433,7 +429,11 @@ func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (stri
 				top.expectKey = false
 				key := tok.String()
 				top.redactValue = isSensitiveHeader(key)
-				writeQuoted(key)
+				if len(key) > limit {
+					writeQuoted(truncateValue(key, limit))
+				} else {
+					writeQuoted(key)
+				}
 				out.WriteString(": ")
 				continue
 			}
@@ -492,4 +492,58 @@ func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (stri
 		}
 	}
 	return out.String(), true
+}
+
+// redactLargeFormPreview streams &-delimited form pairs up to limit+64 bytes,
+// testing each pair's full unescaped value for noise/secrets before any
+// truncation so a secret crossing the preview cut is never emitted raw.
+func redactLargeFormPreview(body string, places redactedPlaces, limit int) string {
+	var out strings.Builder
+	target := limit + 64
+	out.Grow(target)
+	rest := body
+	first := true
+	for len(rest) > 0 && out.Len() < target {
+		var pair string
+		if idx := strings.IndexByte(rest, '&'); idx >= 0 {
+			pair = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			pair = rest
+			rest = ""
+		}
+		if pair == "" {
+			continue
+		}
+		rawKey, rawVal, hasEq := strings.Cut(pair, "=")
+		key, kErr := url.QueryUnescape(rawKey)
+		if kErr != nil {
+			key = rawKey
+		}
+		val, vErr := url.QueryUnescape(rawVal)
+		if vErr != nil {
+			val = rawVal
+		}
+		if !first {
+			out.WriteByte('&')
+		}
+		first = false
+		encKey := rawKey
+		if len(encKey) > limit {
+			encKey = truncateValue(encKey, limit)
+		}
+		out.WriteString(encKey)
+		if !hasEq {
+			continue
+		}
+		out.WriteByte('=')
+		if isSensitiveHeader(key) || (places.field != nil && places.field(key)) || places.noisy(val) || looksLikeSecretValue(val) || !utf8.ValidString(val) {
+			out.WriteString(valueRedacted)
+		} else if len(rawVal) > limit {
+			out.WriteString(truncateValue(rawVal, limit))
+		} else {
+			out.WriteString(rawVal)
+		}
+	}
+	return out.String()
 }

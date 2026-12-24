@@ -174,6 +174,9 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
 		c.mu.Lock()
 		c.ownedKey, c.hasOwned, c.ownedHasLearned, c.ownedHasNoise = oKey, true, oLearned, oNoise
 		c.mu.Unlock()
+		if curView, _, curOK := sr.OwnedRecordings(); !curOK || curView != ownView {
+			c.release(base)
+		}
 	}
 	if !sharedHit {
 		integrations.WhenRestaged(base, c, func() { c.release(base) })
@@ -351,10 +354,18 @@ func (x *genIndexes[T]) keyed(ctx context.Context, base, db integrations.MockMem
 		)
 		func() {
 			defer func() {
+				stillCurrent := false
+				if built {
+					if again, ok := sample(db); ok && again.gen == key.gen && again.shared == key.shared {
+						stillCurrent = true
+					}
+				}
 				x.mu.Lock()
 				if built {
 					p.ix, p.ok = ix, true
-					x.last, x.key, x.has = ix, key, true
+					if stillCurrent && (!x.has || x.key == key) {
+						x.last, x.key, x.has = ix, key, true
+					}
 				}
 				if x.pending[key] == p {
 					delete(x.pending, key)
@@ -385,11 +396,23 @@ func (x *genIndexes[T]) keyed(ctx context.Context, base, db integrations.MockMem
 		if again, ok := sample(db); !ok || again.gen != key.gen || again.shared != key.shared {
 			// base let its recordings go between the read and the keep: its
 			// release ran before this index was kept (the store moves its
-			// generation before it runs them).
-			x.release(base)
+			// generation before it runs them). Only evict our own key so a
+			// newer generation's cached index is never clobbered.
+			x.releaseKey(key)
 		}
 		return ix, key, true
 	}
+}
+
+// releaseKey drops x.last only if it still holds key, never evicting a newer
+// generation's index cached concurrently.
+func (x *genIndexes[T]) releaseKey(key learnIndexKey) {
+	var none T
+	x.mu.Lock()
+	if x.has && x.key == key {
+		x.last, x.key, x.has = none, learnIndexKey{}, false
+	}
+	x.mu.Unlock()
 }
 
 // release lets go of what x keeps of store: its index, and the key of its
@@ -1003,6 +1026,35 @@ func exactGroupFromEntriesFast(
 							}
 						}
 					}
+				}
+			}
+		}
+		// Fast path 3: on large JSON bodies (>= 32 KiB) with simple dotted
+		// ReqBodyNoise (e.g. body.ts), no user body noise, no clocks, no
+		// obfuscation noise, no declared sources, and same media type, stream
+		// the JSON body comparison without building multi-GB DOM shapes.
+		const largeLearnStreamBytes = 32 << 10
+		if n.hold == nil && n.body.Empty() && len(e.m.Noise) == 0 && len(e.m.Spec.Clocks) == 0 &&
+			!declaresSources && rp.mediaType == live.mediaType &&
+			rp.mediaType != "application/x-www-form-urlencoded" &&
+			rp.mediaType != "multipart/form-data" &&
+			rp.header["content-encoding"] == "" && live.header["content-encoding"] == "" &&
+			!hasGzipMagic(rp.body) && !hasGzipMagic(live.body) &&
+			(len(rp.body) >= largeLearnStreamBytes || len(live.body) >= largeLearnStreamBytes) {
+			if mask, ok := parseBodyNoiseMask(e.m.Spec.ReqBodyNoise, false, nil); ok {
+				if diffs, streamed := streamJSONDiffsMasked(rp.body, live.body, mask, 1); streamed {
+					if len(diffs) == 0 {
+						lh := getLiveHead()
+						rh := n.shapeHead(rp, d)
+						if diff := learn.Compare(lh, rh, n.known(e.m)); diff.Structural == "" && len(diff.Drift) == 0 && len(diff.Reordered) == 0 {
+							if own {
+								ownGroup = append(ownGroup, e.m)
+							} else {
+								poolGroup = append(poolGroup, e.m)
+							}
+						}
+					}
+					continue
 				}
 			}
 		}

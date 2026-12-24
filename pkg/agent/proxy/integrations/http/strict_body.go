@@ -997,9 +997,14 @@ func streamHashMaskedValue(dec *jsontext.Decoder, body []byte, depth int, mask *
 	return finishObjHash(count, sumAdd, sumXor), spOK
 }
 
-// maxOrderMissArrays bounds the per-document array summary table built by
-// streamJSONArrays before failing closed to the full DOM comparison.
-const maxOrderMissArrays = 64
+// maxOrderMissTableBytes caps the per-document array summary table built by
+// streamJSONArraysCtx (~80 bytes per map entry -> ~52k arrays within 4 MiB)
+// before failing closed to the full DOM comparison.
+const (
+	maxOrderMissTableBytes = 4 << 20
+	orderMissEntryBytes    = 80
+	maxOrderMissArrays     = maxOrderMissTableBytes / orderMissEntryBytes
+)
 
 type arraySummary struct {
 	count int
@@ -1019,11 +1024,20 @@ type arraySummary struct {
 // false. Any same-length array with a differing ordered hash fails closed to
 // the full DOM comparison so drifted-element reorders and partial swaps never
 // drop MissUnstableOrder. Invalid JSON, duplicate object keys, depth >
-// bodyPrintMaxDepth, path hash collisions, or > maxOrderMissArrays arrays fail
-// closed by returning (nil, false).
+// bodyPrintMaxDepth, path hash collisions, or tables exceeding
+// maxOrderMissTableBytes fail closed by returning (nil, false).
 func streamJSONArrays(body []byte) (map[uint64]arraySummary, bool) {
+	arrs, ok, _ := streamJSONArraysCtx(context.Background(), body)
+	return arrs, ok
+}
+
+// streamJSONArraysCtx is streamJSONArrays with cooperative ctx cancellation.
+func streamJSONArraysCtx(ctx context.Context, body []byte) (map[uint64]arraySummary, bool, error) {
 	if len(body) == 0 {
-		return nil, false
+		return nil, false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, ctx.Err()
 	}
 	dec := jsontext.NewDecoder(
 		bytes.NewBuffer(body),
@@ -1031,24 +1045,34 @@ func streamJSONArrays(body []byte) (map[uint64]arraySummary, bool) {
 		jsontext.AllowDuplicateNames(true),
 	)
 	out := make(map[uint64]arraySummary, 4)
-	_, st := streamHashArraysValue(dec, body, 0, fnv64aConst('R'), out)
+	var steps int
+	_, st, err := streamHashArraysValue(ctx, dec, body, 0, fnv64aConst('R'), out, &steps)
+	if err != nil {
+		return nil, false, err
+	}
 	if st != spOK {
-		return nil, false
+		return nil, false, nil
 	}
 	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return nil, false
+		return nil, false, nil
 	}
-	return out, true
+	return out, true, nil
 }
 
-func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHash uint64, out map[uint64]arraySummary) (uint64, streamPrintStatus) {
+func streamHashArraysValue(ctx context.Context, dec *jsontext.Decoder, body []byte, depth int, pathHash uint64, out map[uint64]arraySummary, steps *int) (uint64, streamPrintStatus, error) {
+	*steps++
+	if ctx != nil && (*steps&1023) == 0 {
+		if err := ctx.Err(); err != nil {
+			return 0, spReject, err
+		}
+	}
 	switch dec.PeekKind() {
 	case '{':
 		if depth+1 > bodyPrintMaxDepth {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
 		if _, err := dec.ReadToken(); err != nil {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
 		var seenSmall [bodyPrintSmallObjKeys]uint64
 		var seenSet map[uint64]struct{}
@@ -1056,11 +1080,11 @@ func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHa
 		count := 0
 		for dec.PeekKind() != '}' {
 			if dec.PeekKind() != '"' {
-				return 0, spInvalidJSON
+				return 0, spInvalidJSON, nil
 			}
 			kb, ks, isB, ok := readJSONStringZeroCopy(dec, body)
 			if !ok {
-				return 0, spInvalidJSON
+				return 0, spInvalidJSON, nil
 			}
 			var kh uint64
 			if isB {
@@ -1070,7 +1094,7 @@ func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHa
 			}
 			if count < bodyPrintSmallObjKeys {
 				if slices.Contains(seenSmall[:count], kh) {
-					return 0, spReject
+					return 0, spReject, nil
 				}
 				seenSmall[count] = kh
 			} else {
@@ -1081,31 +1105,31 @@ func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHa
 					}
 				}
 				if _, dup := seenSet[kh]; dup {
-					return 0, spReject
+					return 0, spReject, nil
 				}
 				seenSet[kh] = struct{}{}
 			}
 			childPath := mix64(pathHash ^ bits.RotateLeft64(kh, 13))
-			vh, vst := streamHashArraysValue(dec, body, depth+1, childPath, out)
-			if vst != spOK {
-				return 0, vst
+			vh, vst, err := streamHashArraysValue(ctx, dec, body, depth+1, childPath, out, steps)
+			if err != nil || vst != spOK {
+				return 0, vst, err
 			}
 			sumAdd += mix64(kh ^ bits.RotateLeft64(vh, 17))
 			sumXor ^= mix64(kh + vh)
 			count++
 		}
 		if _, err := dec.ReadToken(); err != nil {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
-		return finishObjHash(count, sumAdd, sumXor), spOK
+		return finishObjHash(count, sumAdd, sumXor), spOK, nil
 
 	case '[':
 		if depth+1 > bodyPrintMaxDepth {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
 		arrStart := int(dec.InputOffset())
 		if _, err := dec.ReadToken(); err != nil {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
 		h := fnv.New64a()
 		_, _ = h.Write([]byte{'['})
@@ -1114,9 +1138,9 @@ func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHa
 		count := 0
 		for dec.PeekKind() != ']' {
 			elemPath := mix64(pathHash ^ (uint64(count+1) * 0x9e3779b97f4a7c15))
-			eh, est := streamHashArraysValue(dec, body, depth+1, elemPath, out)
-			if est != spOK {
-				return 0, est
+			eh, est, err := streamHashArraysValue(ctx, dec, body, depth+1, elemPath, out, steps)
+			if err != nil || est != spOK {
+				return 0, est, err
 			}
 			binary.LittleEndian.PutUint64(buf[:], eh)
 			_, _ = h.Write(buf[:])
@@ -1124,7 +1148,7 @@ func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHa
 			count++
 		}
 		if _, err := dec.ReadToken(); err != nil {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
 		arrEnd := int(dec.InputOffset())
 		binary.LittleEndian.PutUint64(buf[:], uint64(count))
@@ -1132,7 +1156,7 @@ func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHa
 		ord1 := h.Sum64()
 		if count >= 2 {
 			if _, dup := out[pathHash]; dup || len(out) >= maxOrderMissArrays {
-				return 0, spReject
+				return 0, spReject, nil
 			}
 			out[pathHash] = arraySummary{
 				count: count,
@@ -1142,48 +1166,48 @@ func streamHashArraysValue(dec *jsontext.Decoder, body []byte, depth int, pathHa
 				end:   arrEnd,
 			}
 		}
-		return ord1, spOK
+		return ord1, spOK, nil
 
 	case '"':
 		sb, ss, isB, ok := readJSONStringZeroCopy(dec, body)
 		if !ok {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
 		if isB {
-			return fnv64aBytes('s', sb), spOK
+			return fnv64aBytes('s', sb), spOK, nil
 		}
-		return fnv64aString('s', ss), spOK
+		return fnv64aString('s', ss), spOK, nil
 
 	case '0':
 		tok, err := dec.ReadToken()
 		if err != nil || tok.Kind() != '0' {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
 		// Hash the exact number token text so >53-bit integers (e.g. snowflake
 		// IDs) never collide under float64 rounding; formatting differences
 		// (1 vs 1.0) safely fail closed to the DOM comparison.
-		return fnv64aString('n', tok.String()), spOK
+		return fnv64aString('n', tok.String()), spOK, nil
 
 	case 't':
 		if _, err := dec.ReadToken(); err != nil {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
-		return fnv64aConst('t'), spOK
+		return fnv64aConst('t'), spOK, nil
 
 	case 'f':
 		if _, err := dec.ReadToken(); err != nil {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
-		return fnv64aConst('f'), spOK
+		return fnv64aConst('f'), spOK, nil
 
 	case 'n':
 		if _, err := dec.ReadToken(); err != nil {
-			return 0, spInvalidJSON
+			return 0, spInvalidJSON, nil
 		}
-		return fnv64aConst('z'), spOK
+		return fnv64aConst('z'), spOK, nil
 
 	default:
-		return 0, spInvalidJSON
+		return 0, spInvalidJSON, nil
 	}
 }
 
@@ -1394,6 +1418,17 @@ func jsonKindOfToken(k jsontext.Kind) string {
 // stopAt differences have been found, provided both documents are valid JSON
 // (so truncated/corrupt JSON still falls back to bodyChanged()).
 func streamPlainJSONDiffs(rec, live []byte, stopAt int) ([]strictField, bool) {
+	return streamJSONDiffsMasked(rec, live, nil, stopAt)
+}
+
+// streamJSONDiffsMasked compares two JSON documents without materializing
+// full DOM trees, excusing same-kind scalar differences at exact simple dotted
+// paths in mask (e.g. learned ReqBodyNoise body.ts). Any non-scalar at a
+// masked path, type mismatch at a masked path, missing/added masked field,
+// dotted/bracketed object key along a masked prefix, or invalid JSON fails
+// closed by returning (nil, false) so the caller falls back to full DOM
+// comparison.
+func streamJSONDiffsMasked(rec, live []byte, mask *bodyNoiseMask, stopAt int) ([]strictField, bool) {
 	if len(bytes.TrimSpace(rec)) == 0 || len(bytes.TrimSpace(live)) == 0 {
 		return nil, false
 	}
@@ -1428,26 +1463,37 @@ func streamPlainJSONDiffs(rec, live []byte, stopAt int) ([]strictField, bool) {
 		rec, live,
 		jsonByteSpan{start: rStart, end: rEnd},
 		jsonByteSpan{start: lStart, end: lEnd},
-		"", "body", stopAt, 0, true, &out, &stoppedEarly,
+		"", "body", mask, stopAt, 0, true, &out, &stoppedEarly,
 	)
 	if !ok {
 		return nil, false
 	}
 	if stoppedEarly {
-		// Confirm both full documents are valid JSON before trusting an early
-		// stop: invalid JSON on either side would yield a single bodyChanged()
-		// diff under decodeJSONDoc, which could beat stopAt >= 2.
-		if !jsontext.Value(rec).IsValid() || !jsontext.Value(live).IsValid() {
+		// Confirm both full documents are valid JSON (allowing duplicate keys
+		// to match encoding/json) before trusting an early stop: invalid JSON
+		// on either side would yield a single bodyChanged() diff under
+		// decodeJSONDoc, which could beat stopAt >= 2.
+		if !isValidJSONAllowDup(rec) || !isValidJSONAllowDup(live) {
 			return nil, false
 		}
 	}
 	return out, true
 }
 
+func isValidJSONAllowDup(b []byte) bool {
+	dec := jsontext.NewDecoder(bytes.NewBuffer(b), jsontext.AllowDuplicateNames(true))
+	if err := dec.SkipValue(); err != nil {
+		return false
+	}
+	_, err := dec.ReadToken()
+	return errors.Is(err, io.EOF)
+}
+
 func streamDiffJSONSpan(
 	rec, live []byte,
 	rSpan, lSpan jsonByteSpan,
 	risk, shape string,
+	mask *bodyNoiseMask,
 	stopAt, depth int,
 	isRoot bool,
 	out *[]strictField,
@@ -1463,8 +1509,8 @@ func streamDiffJSONSpan(
 	if !isRoot && bytes.Equal(rBytes, lBytes) {
 		return true
 	}
-	rDec := jsontext.NewDecoder(bytes.NewReader(rBytes), jsontext.AllowDuplicateNames(true))
-	lDec := jsontext.NewDecoder(bytes.NewReader(lBytes), jsontext.AllowDuplicateNames(true))
+	rDec := jsontext.NewDecoder(bytes.NewBuffer(rBytes), jsontext.AllowDuplicateNames(true))
+	lDec := jsontext.NewDecoder(bytes.NewBuffer(lBytes), jsontext.AllowDuplicateNames(true))
 	rk := rDec.PeekKind()
 	lk := lDec.PeekKind()
 	if rk == 0 || lk == 0 {
@@ -1474,9 +1520,16 @@ func streamDiffJSONSpan(
 	if risk != "" {
 		name = "body." + risk
 	}
+	maskedExact := false
+	if mask != nil {
+		_, maskedExact = mask.exact[name]
+	}
 	rKind := jsonKindOfToken(rk)
 	lKind := jsonKindOfToken(lk)
 	if rKind != lKind {
+		if maskedExact {
+			return false
+		}
 		// Validate syntax of both spans before reporting a type change so
 		// malformed JSON still falls back to decodeJSONDoc -> bodyChanged().
 		if err := rDec.SkipValue(); err != nil {
@@ -1499,6 +1552,10 @@ func streamDiffJSONSpan(
 
 	switch rk {
 	case '{':
+		if maskedExact {
+			// Non-scalar at a masked leaf path: fail closed to full DOM.
+			return false
+		}
 		rEntries, ok := scanJSONObjectSpans(rDec, rBytes, rSpan.start)
 		if !ok {
 			return false
@@ -1524,6 +1581,13 @@ func streamDiffJSONSpan(
 				keys = append(keys, k)
 			}
 		}
+		if mask != nil {
+			for _, k := range keys {
+				if strings.ContainsAny(k, ".[") {
+					return false
+				}
+			}
+		}
 		slices.Sort(keys)
 		for _, key := range keys {
 			if stopAt > 0 && len(*out) >= stopAt {
@@ -1534,23 +1598,46 @@ func streamDiffJSONSpan(
 			if risk != "" {
 				childRisk = risk + "." + key
 			}
+			childName := "body." + childRisk
 			childShape := shape + "." + shapeKey(key)
+			var childMask *bodyNoiseMask
+			if mask != nil {
+				if _, isEx := mask.exact[childName]; isEx {
+					childMask = mask
+				} else if _, isPfx := mask.prefixes[childName]; isPfx {
+					childMask = mask
+				}
+			}
 			rs, inRec := rEntries[key]
 			ls, inLive := lEntries[key]
 			switch {
 			case inRec && inLive:
-				if !streamDiffJSONSpan(rec, live, rs, ls, childRisk, childShape, stopAt, depth+1, false, out, stoppedEarly) {
+				if !streamDiffJSONSpan(rec, live, rs, ls, childRisk, childShape, childMask, stopAt, depth+1, false, out, stoppedEarly) {
 					return false
 				}
 			case !inLive:
-				*out = append(*out, shaped("body."+childRisk, childShape, models.DiffKindMissingInLive, "", ""))
+				if childMask != nil {
+					return false
+				}
+				*out = append(*out, shaped(childName, childShape, models.DiffKindMissingInLive, "", ""))
 			default:
-				*out = append(*out, shaped("body."+childRisk, childShape, models.DiffKindMissingInMock, "", ""))
+				if childMask != nil {
+					return false
+				}
+				*out = append(*out, shaped(childName, childShape, models.DiffKindMissingInMock, "", ""))
 			}
 		}
 		return true
 
 	case '[':
+		if maskedExact {
+			return false
+		}
+		if mask != nil {
+			if _, isPfx := mask.prefixes[name]; isPfx {
+				return false
+			}
+		}
 		if _, err := rDec.ReadToken(); err != nil {
 			return false
 		}
@@ -1614,7 +1701,7 @@ func streamDiffJSONSpan(
 				*stoppedEarly = true
 				return true
 			}
-			if !streamDiffJSONSpan(rec, live, p.r, p.l, elemRisk, elemShape, stopAt, depth+1, false, out, stoppedEarly) {
+			if !streamDiffJSONSpan(rec, live, p.r, p.l, elemRisk, elemShape, nil, stopAt, depth+1, false, out, stoppedEarly) {
 				return false
 			}
 		}
@@ -1626,7 +1713,6 @@ func streamDiffJSONSpan(
 		if rErr != nil || lErr != nil || rt.Kind() != '"' || lt.Kind() != '"' {
 			return false
 		}
-		rs, ls := rt.String(), lt.String()
 		if isRoot {
 			if _, err := rDec.ReadToken(); !errors.Is(err, io.EOF) {
 				return false
@@ -1635,6 +1721,10 @@ func streamDiffJSONSpan(
 				return false
 			}
 		}
+		if maskedExact {
+			return true
+		}
+		rs, ls := rt.String(), lt.String()
 		if rs == ls {
 			return true
 		}
@@ -1658,6 +1748,9 @@ func streamDiffJSONSpan(
 			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
 				return false
 			}
+		}
+		if maskedExact {
+			return true
 		}
 		rs := string(bytes.TrimSpace(rBytes))
 		ls := string(bytes.TrimSpace(lBytes))
@@ -1685,6 +1778,9 @@ func streamDiffJSONSpan(
 			if _, err := lDec.ReadToken(); !errors.Is(err, io.EOF) {
 				return false
 			}
+		}
+		if maskedExact {
+			return true
 		}
 		if rb == lb {
 			return true

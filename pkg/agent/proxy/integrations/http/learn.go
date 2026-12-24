@@ -1756,6 +1756,9 @@ func givenEarlier(paired *models.Mock, set, served, given []*models.Mock, earlie
 // names that call. nil otherwise: the matcher's own report stands. It learns
 // nothing and serves nothing.
 func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise) *learnMiss {
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	live := liveParts(ctx, input)
 	// On large plain bodies (>= 64 KiB) with no JSON array syntax ('['),
 	// ArrayReordered cannot fire on any JSON body path (MissUnstableOrder
@@ -1769,13 +1772,40 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 		if bytes.IndexByte(live.body, '[') < 0 {
 			return nil
 		}
-		if n.body.Empty() && h.streamCanSkipOrderMiss(mockDb, live, n) {
-			return nil
+		if n.body.Empty() {
+			skip, err := h.streamCanSkipOrderMiss(ctx, mockDb, live, n)
+			if err != nil || skip {
+				return nil
+			}
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	var endTurn func()
+	if int64(len(live.body)) >= largeOrderMissBytes {
+		weight := int64(len(live.body)) * 2
+		if weight < heavyCallBytes+1 {
+			weight = heavyCallBytes + 1
+		}
+		turn, end, aErr := admit(ctx, input.client, weight)
+		if aErr != nil {
+			return nil
+		}
+		defer end()
+		endTurn = end
+		_ = endTurn
+		ctx = turn
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	liveShape := n.shape(live, sameDest)
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	sc, err := h.learnScope(mockDb, nil, live, liveShape, n, true)
-	if err != nil {
+	if err != nil || (ctx != nil && ctx.Err() != nil) {
 		return nil
 	}
 	res := learn.Pair(liveShape, sc.cands)
@@ -1790,69 +1820,83 @@ func hasGzipMagic(b []byte) bool {
 }
 
 // streamCanSkipOrderMiss reports whether every candidate mock sharing live's
-// (method, path-segment count) can be proved in O(depth) streaming memory to
-// have no reordered JSON array relative to live (so reorderedArrays is
-// guaranteed empty). Any noisy/clocked/compressed/unparseable candidate fails
-// closed and returns false so the full DOM orderMiss runs.
-func (h *HTTP) streamCanSkipOrderMiss(mockDb integrations.MockMemDb, live httpParts, n learnNoise) bool {
-	liveArrs, ok := streamJSONArrays(live.body)
+// (method, path-segment count) can be proved in O(depth) + bounded-table
+// streaming memory to have no reordered JSON array relative to live (so
+// reorderedArrays is guaranteed empty). Any noisy/clocked/compressed/
+// unparseable candidate or summary table exceeding maxOrderMissTableBytes
+// fails closed and returns (false, nil) so the admitted DOM orderMiss runs.
+func (h *HTTP) streamCanSkipOrderMiss(ctx context.Context, mockDb integrations.MockMemDb, live httpParts, n learnNoise) (bool, error) {
+	liveArrs, ok, err := streamJSONArraysCtx(ctx, live.body)
+	if err != nil {
+		return false, err
+	}
 	if !ok {
-		return false
+		return false, nil
 	}
 	if len(liveArrs) == 0 {
-		return true
+		return true, nil
 	}
 	perTest, err := mockDb.GetPerTestMocksInWindow()
 	if err != nil {
-		return false
+		return false, nil
 	}
 	// Match h.learnReads session scope 1-for-1 so mocks surfaced through
 	// GetSessionMocks are never overlooked by the fast skip.
 	//nolint:staticcheck // must match h.learnReads session scope
 	session, err := mockDb.GetSessionMocks()
 	if err != nil {
-		return false
+		return false, nil
 	}
 	liveSegs := segmentCount(n.maskedPath(live.path))
-	checkMock := func(m *models.Mock) bool {
+	checkMock := func(m *models.Mock) (bool, error) {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
-			return true
+			return true, nil
 		}
 		rp := recordedParts(m)
 		if rp.method != live.method || segmentCount(n.maskedPath(rp.path)) != liveSegs {
-			return true
+			return true, nil
 		}
 		if len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Noise) > 0 ||
 			rp.header["content-encoding"] != "" ||
 			hasGzipMagic(rp.body) {
-			return false
+			return false, nil
 		}
 		if bytes.IndexByte(rp.body, '[') < 0 {
-			return true
+			return true, nil
 		}
-		recArrs, recOK := streamJSONArrays(rp.body)
+		recArrs, recOK, sErr := streamJSONArraysCtx(ctx, rp.body)
+		if sErr != nil {
+			return false, sErr
+		}
 		if !recOK {
-			return false
+			return false, nil
 		}
 		for pathHash, la := range liveArrs {
 			if ra, exists := recArrs[pathHash]; exists &&
 				ra.count == la.count &&
 				(ra.ord1 != la.ord1 || ra.ord2 != la.ord2) {
 				if !singleElemDiffCannotReorder(rp.body[ra.start:ra.end], live.body[la.start:la.end]) {
-					return false
+					return false, nil
 				}
 			}
 		}
-		return true
+		return true, nil
 	}
 	for _, list := range [][]*models.Mock{perTest, session} {
 		for _, m := range list {
-			if !checkMock(m) {
-				return false
+			canSkip, cErr := checkMock(m)
+			if cErr != nil {
+				return false, cErr
+			}
+			if !canSkip {
+				return false, nil
 			}
 		}
 	}
-	return true
+	return true, nil
 }
 
 // learnMatch decides a request of record's full round (opts.Learn, under the

@@ -112,10 +112,18 @@ func (x *ownedIndexes[T]) of(ctx context.Context, base integrations.MockMemDb, s
 		)
 		func() {
 			defer func() {
+				stillCurrent := false
+				if built {
+					if curView, _, curOK := sr.OwnedRecordings(); curOK && curView == view {
+						stillCurrent = true
+					}
+				}
 				x.mu.Lock()
 				if built {
 					p.ix, p.ok = ix, true
-					x.last, x.key, x.has = ix, key, true
+					if stillCurrent && (!x.has || x.key == key) {
+						x.last, x.key, x.has = ix, key, true
+					}
 				}
 				if x.pending[key] == p {
 					delete(x.pending, key)
@@ -133,10 +141,21 @@ func (x *ownedIndexes[T]) of(ctx context.Context, base integrations.MockMemDb, s
 			return none, 0, nil, false
 		}
 		if curView, _, curOK := sr.OwnedRecordings(); !curOK || curView != view {
-			x.release(base)
+			x.releaseKey(key)
 		}
 		return ix, view, owned, true
 	}
+}
+
+// releaseKey drops x.last only if it still holds key, never evicting a newer
+// view's index cached concurrently.
+func (x *ownedIndexes[T]) releaseKey(key ownedIndexKey) {
+	var none T
+	x.mu.Lock()
+	if x.has && x.key == key {
+		x.last, x.key, x.has = none, ownedIndexKey{}, false
+	}
+	x.mu.Unlock()
 }
 
 // release lets go of what x keeps of store.
