@@ -84,16 +84,17 @@ func TestOriginIndex_MockManagerDiskMocksHeldAndScoped(t *testing.T) {
 	frozenNow := time.Date(2026, 12, 24, 15, 30, 0, 0, ist)
 	mm.SetAppClock(func(time.Time) (time.Time, bool) { return frozenNow, true })
 
-	// Open test-1 with inbound request via Proxy.SetInboundTestRequest path.
+	// Open test-1 and install inbound request via Proxy.SetInboundTestRequest
+	// after the view swap (matching Agent's post-swap install order).
 	p := &Proxy{logger: zap.NewNop()}
 	p.setMockManager(mm)
+	mm.ServeExactTest("test-1", []*models.Mock{mHTTP})
 	p.SetInboundTestRequest(&models.TestRequest{
 		Test: "test-1",
 		Parts: []models.TestRequestPart{
 			{Name: "body", Recorded: `{"customer":"` + inboundT1 + `"}`, Sent: `{"customer":"` + inboundT1 + `"}`},
 		},
 	})
-	mm.ServeExactTest("test-1", []*models.Mock{mHTTP})
 
 	// Test 1 lookups: both HTTP and on-disk Aerospike answers + test-1 inbound are FromOutside.
 	opts1 := integrations.DynamicValOptions(mm, recAt)
@@ -132,11 +133,11 @@ func TestOriginIndex_MockManagerDiskMocksHeldAndScoped(t *testing.T) {
 	if integrations.DynamicValOptions(mm, recAt).IsKnownValue(inboundT1) {
 		t.Fatal("test-1 inbound leaked after ServeExactPool")
 	}
+	mm.ServeExactTest("test-2", nil)
 	p.SetInboundTestRequest(&models.TestRequest{
 		Test:  "test-2",
 		Parts: []models.TestRequestPart{{Name: "url", Recorded: "/u/" + inboundT2, Sent: "/u/" + inboundT2}},
 	})
-	mm.ServeExactTest("test-2", nil)
 	opts2 := integrations.DynamicValOptions(mm, recAt)
 	if opts2.IsKnownValue(inboundT1) || !opts2.IsKnownValue(inboundT2) || !opts2.IsKnownValue(ansAero) {
 		t.Fatalf("test-2 inbound isolation failed: t1=%v t2=%v aero=%v",
@@ -457,7 +458,7 @@ func TestOriginIndex_DiskMocksUnnamedEntriesNotCollapsed(t *testing.T) {
 				t.Fatalf("%s: superseded named duplicate %s leaked into RangeAll!", tc.name, dupOld)
 			}
 
-			// R1-C-B3: verify RangeTimes stays consistent between non-compact and
+			// Verify RangeTimes stays consistent between non-compact and
 			// compact modes when unnamed mocks are present (non-compact keeps
 			// d.byName[""] in sync with compact's last-write-wins key behavior).
 			var timesCount int
@@ -474,12 +475,13 @@ func TestOriginIndex_DiskMocksUnnamedEntriesNotCollapsed(t *testing.T) {
 	}
 }
 
-// TestOriginIndex_MockManagerCloseAndMidEpochWindowSlideRearm covers R1-C-B1:
+// TestOriginIndex_MockManagerCloseAndMidEpochWindowSlideRearm verifies:
 //  1. A mid-epoch SetMocksWithWindow (non-BaseTime) fires letDerivedGo without
 //     advancing StagingEpoch; the WhenRestaged callback MUST re-arm itself so
 //     a subsequent BaseTime restage still invalidates the cached KnownSet.
-//  2. MockManager.Close() causes StagingEpoch() to return 0 AND releases the
-//     cached KnownSet via WhenRestaged without deadlock or recursion.
+//  2. MockManager.Close() causes StagingEpoch() (on both MockManager and
+//     HoldToRound's heldScope) to return 0 AND releases the cached KnownSet
+//     via WhenRestaged without deadlock or stack overflow.
 func TestOriginIndex_MockManagerCloseAndMidEpochWindowSlideRearm(t *testing.T) {
 	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	ans1 := "550e8400-e29b-41d4-a716-446655449101"
@@ -547,15 +549,93 @@ func TestOriginIndex_MockManagerCloseAndMidEpochWindowSlideRearm(t *testing.T) {
 		t.Fatalf("expected 2 build calls after BaseTime restage, got %d", buildCalls)
 	}
 
-	// Close() must set StagingEpoch() == 0 and release the cached KnownSet
-	// cleanly (no deadlock, no recursion).
+	// Also build through HoldToRound (heldScope — the real parser path) before
+	// Close() to guarantee heldScope.StagingEpoch() returns 0 on Close() and
+	// armWhenRestaged never recurses into stack overflow.
+	held, _ := integrations.HoldToRound(mm, integrations.MarkCallRound(mm))
+	if !integrations.DynamicValOptions(held, recAt).IsKnownValue(ans2) {
+		t.Fatal("heldScope epoch 2 missed ans2")
+	}
+
+	// Close() must set StagingEpoch() == 0 on both MockManager and heldScope
+	// and release the cached KnownSet cleanly (no deadlock, no stack overflow).
 	mm.Close()
 	if ep := mm.StagingEpoch(); ep != 0 {
 		t.Fatalf("closed MockManager must return StagingEpoch()==0, got %d", ep)
 	}
+	if ep, ok := integrations.StagingEpochOf(held); !ok || ep != 0 {
+		t.Fatalf("closed heldScope must return StagingEpoch()==0, got %d (ok=%v)", ep, ok)
+	}
 	// After Close, DynamicValOptions fails closed (IsKnownValue == true for all).
 	if !integrations.DynamicValOptions(mm, recAt).IsKnownValue("never-seen-token-999") {
 		t.Fatal("closed MockManager must fail closed")
+	}
+	if !integrations.DynamicValOptions(held, recAt).IsKnownValue("never-seen-token-999") {
+		t.Fatal("closed heldScope must fail closed")
+	}
+
+	// Cold-cache regression: warm DynamicValOptions FIRST through HoldToRound
+	// (heldScope, never mm first), then call mm.Close() — must NOT recurse
+	// into stack overflow and must fail closed afterwards.
+	mmCold := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	mmCold.SetRecordedAll(src)
+	mmCold.SetMocksWithWindow(current, nil, models.BaseTime, time.Now())
+	mmCold.ServeExactPool(models.PoolKeyNone, nil)
+	heldCold, _ := integrations.HoldToRound(mmCold, integrations.MarkCallRound(mmCold))
+	if !integrations.DynamicValOptions(heldCold, recAt).IsKnownValue(ans2) {
+		t.Fatal("cold heldScope missed ans2")
+	}
+	mmCold.Close()
+	if ep, ok := integrations.StagingEpochOf(heldCold); !ok || ep != 0 {
+		t.Fatalf("closed cold heldScope must return StagingEpoch()==0, got %d (ok=%v)", ep, ok)
+	}
+	if !integrations.DynamicValOptions(heldCold, recAt).IsKnownValue("never-seen-token-999") {
+		t.Fatal("closed cold heldScope must fail closed")
+	}
+
+	// Non-windowed SetFilteredMocks must bump StagingEpoch from 0 so exact
+	// mock-replay sessions staged via SetMocks do not stay fail-closed.
+	mmPlain := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer mmPlain.Close()
+	mmPlain.SetRecordedAll(src)
+	mmPlain.SetFilteredMocks(current)
+	mmPlain.SetExactMatching(true)
+	if mmPlain.StagingEpoch() == 0 {
+		t.Fatal("SetFilteredMocks left StagingEpoch() == 0")
+	}
+	if !integrations.DynamicValOptions(mmPlain, recAt).IsKnownValue(ans2) {
+		t.Fatal("SetFilteredMocks exact session missed ans2")
+	}
+
+	// Multi-worker ServeInstance inbound propagation & direct ServeExactTest
+	// inbound isolation (no stale inbound leak across test-to-test transitions).
+	p := New(zap.NewNop(), nil, &config.Config{})
+	runMgr := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	defer runMgr.Close()
+	p.setMockManager(runMgr)
+	if err := p.SetRecordedAll(src); err != nil {
+		t.Fatalf("SetRecordedAll: %v", err)
+	}
+	if err := p.SetMocksWithWindow(context.Background(), current, nil, models.BaseTime, time.Now()); err != nil {
+		t.Fatalf("SetMocksWithWindow: %v", err)
+	}
+	runMgr.ServeExactPool(models.PoolKeyNone, nil)
+	if _, err := p.ServeInstance(1); err != nil {
+		t.Fatalf("ServeInstance(1): %v", err)
+	}
+	defer func() { _ = p.StopServingInstance(1) }()
+	wm := p.instanceManager(1)
+	inbVal := "550e8400-e29b-41d4-a716-446655449988"
+	p.SetInboundTestRequest(&models.TestRequest{
+		Parts: []models.TestRequestPart{{Recorded: inbVal, Sent: inbVal}},
+	})
+	if !integrations.DynamicValOptions(wm, recAt).IsKnownValue(inbVal) {
+		t.Fatal("ServeInstance worker missed inbound value propagated via Proxy.SetInboundTestRequest")
+	}
+	// Direct ServeExactTest transition must clear stale inbound origin.
+	runMgr.ServeExactTest("test-2", nil)
+	if integrations.DynamicValOptions(runMgr, recAt).IsKnownValue(inbVal) {
+		t.Fatal("direct ServeExactTest leaked prior test's inbound origin")
 	}
 }
 

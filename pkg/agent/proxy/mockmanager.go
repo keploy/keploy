@@ -5401,6 +5401,7 @@ func (m *MockManager) SetFilteredMocks(mocks []*models.Mock) {
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
+	m.bumpStagingEpoch()
 	m.stampSet(mocks)
 	m.publishFiltered(m.buildTier(mocks, true), true)
 }
@@ -5630,6 +5631,7 @@ func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
+	m.bumpStagingEpoch()
 	m.stampSet(mocks)
 	m.publishUnfiltered(m.buildTier(mocks, false), true)
 }

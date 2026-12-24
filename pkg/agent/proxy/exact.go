@@ -2176,6 +2176,9 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 	if m.exact.beforeInstall != nil {
 		m.exact.beforeInstall()
 	}
+	// Clear any prior test's inbound origin before installing the new test's
+	// view so direct test-to-test transitions never leak stale inbound state.
+	m.ClearInboundOrigin()
 	m.exact.follow.opened(m.stagingEpoch.Load(), test)
 	// A derived mock of test's own replaces in it the recording it was
 	// derived from: test is served the derived answer, never the source,

@@ -206,6 +206,9 @@ var correlationHeaders = map[string]bool{
 	"webhook-signature":      true,
 	"x-amz-signature":        true,
 	"x-amz-credential":       true,
+
+	// Elastic APM distributed trace header.
+	"elastic-apm-traceparent": true,
 }
 
 // credentialHeaders is the closed allowlist of credential headers.
@@ -2690,11 +2693,16 @@ func isShortConnectorOrTechWord(low string) bool {
 		"up", "go", "do", "my", "me", "us", "we", "it", "he", "be", "db", "ip",
 		"os", "vm", "io", "ui", "ux", "qa", "ci", "cd", "pr", "mr", "pk", "fk",
 		"tx", "tz", "v1", "v2", "v3", "v4", "v5", "s3",
-		"jwt", "http", "https", "rpc", "grpc", "sql", "ssl", "tls", "dns",
-		"xml", "csv", "css", "pdf", "ssh", "sso", "mfa", "url", "uri", "cdn",
+		"jwt", "http", "https", "html", "rpc", "grpc", "sql", "ssl", "tls", "mtls", "dns",
+		"xml", "json", "csv", "css", "pdf", "ssh", "sso", "mfa", "otp", "url", "uri", "cdn",
 		"sdk", "cli", "api", "aws", "gcp", "kms", "sts", "iam", "arn", "sqs",
 		"sns", "ecs", "eks", "rds", "vpc", "acl", "ttl", "qps", "rps", "cpu",
-		"ram", "k8s", "csrf", "xsrf", "hmac", "sha", "md5", "oauth", "oidc":
+		"ram", "k8s", "csrf", "xsrf", "hmac", "sha", "md5", "oauth", "oidc",
+		"saml", "ldap", "ntlm", "smtp", "sftp", "ftps", "imap", "mqtt", "amqp",
+		"snmp", "bgp", "dhcp", "hsm", "pki", "crm", "erp", "rbac", "abac",
+		"gdpr", "pii", "iban", "sepa", "ach", "sku", "pan", "cvv", "pin",
+		"sms", "mms", "usd", "eur", "gbp", "jpy", "inr", "aud", "cad", "chf", "cny",
+		"utc", "gmt", "pst", "est", "ist", "cet":
 		return true
 	}
 	return false
@@ -2704,12 +2712,12 @@ func isValidCamelSegment(seg string, isFirst bool) bool {
 	if len(seg) == 0 {
 		return false
 	}
-	// Strip at most 2 trailing digits (e.g. "V2", "OAuth2", "Key2", "Ok2").
+	// Strip at most 4 trailing digits (e.g. "V2", "OAuth2", "Key2", "Order2026").
 	letterEnd := len(seg)
 	for letterEnd > 0 && seg[letterEnd-1] >= '0' && seg[letterEnd-1] <= '9' {
 		letterEnd--
 	}
-	if len(seg)-letterEnd > 2 || letterEnd == 0 {
+	if len(seg)-letterEnd > 4 || letterEnd == 0 {
 		return false
 	}
 	letters := seg[:letterEnd]
@@ -3196,14 +3204,14 @@ func matchDotSegmentedBase64(recVal, liveVal string, opts Options, rotated bool)
 	lParts := strings.Split(lWork, sep)
 	hasJSONOrText := false
 	for _, p := range rParts {
-		if dec, ok := tryDecodeBase64Segment(p); ok && (isJSONPayload(dec) || (len(dec) >= 6 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
+		if dec, ok := tryDecodeBase64Segment(p); ok && (isJSONPayload(dec) || (len(dec) >= 4 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
 			hasJSONOrText = true
 			break
 		}
 	}
 	if !hasJSONOrText {
 		for _, p := range lParts {
-			if dec, ok := tryDecodeBase64Segment(p); ok && (isJSONPayload(dec) || (len(dec) >= 6 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
+			if dec, ok := tryDecodeBase64Segment(p); ok && (isJSONPayload(dec) || (len(dec) >= 4 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
 				hasJSONOrText = true
 				break
 			}
@@ -3231,8 +3239,8 @@ func matchDotSegmentedBase64(recVal, liveVal string, opts Options, rotated bool)
 			}
 			continue
 		}
-		if (rOk && ((len(rDec) >= 6 && isPrintableASCIIText(rDec)) || (len(rDec) >= 8 && isPrintableUTF8Text(rDec)))) ||
-			(lOk && ((len(lDec) >= 6 && isPrintableASCIIText(lDec)) || (len(lDec) >= 8 && isPrintableUTF8Text(lDec)))) {
+		if (rOk && ((len(rDec) >= 4 && isPrintableASCIIText(rDec)) || (len(rDec) >= 8 && isPrintableUTF8Text(rDec)))) ||
+			(lOk && ((len(lDec) >= 4 && isPrintableASCIIText(lDec)) || (len(lDec) >= 8 && isPrintableUTF8Text(lDec)))) {
 			return true, false
 		}
 		// Non-JSON signature segment must be non-known random token shape.
@@ -3639,7 +3647,7 @@ func isVersionLike(s string) bool {
 
 func hasDedicatedCorrelationValidator(hdrLower string) bool {
 	switch hdrLower {
-	case "traceparent", "x-amzn-trace-id", "b3",
+	case "traceparent", "elastic-apm-traceparent", "x-amzn-trace-id", "b3",
 		"x-b3-traceid", "x-b3-spanid", "x-b3-parentspanid",
 		"sentry-trace", "x-datadog-trace-id", "x-datadog-parent-id",
 		"x-datadog-tags", "x-cloud-trace-context", "uber-trace-id",
@@ -3656,7 +3664,7 @@ func hasDedicatedCorrelationValidator(hdrLower string) bool {
 
 func isCorrelationTraceValue(hdrLower, recVal, liveVal string, opts Options) bool {
 	switch hdrLower {
-	case "traceparent":
+	case "traceparent", "elastic-apm-traceparent":
 		return isW3CTraceparent(recVal) && isW3CTraceparent(liveVal)
 	case "x-amzn-trace-id":
 		return isAmznTraceID(recVal) && isAmznTraceID(liveVal)
@@ -3872,20 +3880,30 @@ func isShortAlnumID(s string) bool {
 	if len(s) < 8 || len(s) > 32 {
 		return false
 	}
-	var hasDigit, hasAlpha bool
+	var digits, alphas, transitions int
+	prevKind := 0 // 1=digit, 2=alpha
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		kind := 0
 		switch {
 		case c >= '0' && c <= '9':
-			hasDigit = true
+			digits++
+			kind = 1
 		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
-			hasAlpha = true
+			alphas++
+			kind = 2
 		case c == '-' || c == '_' || c == '.' || c == '+' || c == '/' || c == '=':
 		default:
 			return false
 		}
+		if kind != 0 {
+			if prevKind != 0 && prevKind != kind {
+				transitions++
+			}
+			prevKind = kind
+		}
 	}
-	return hasDigit && hasAlpha && !isAllSameChar(s)
+	return digits >= 2 && alphas >= 2 && transitions >= 3 && !isAllSameChar(s)
 }
 
 func isAmzSDKRequest(s string) bool {

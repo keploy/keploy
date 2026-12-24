@@ -6222,24 +6222,41 @@ func (p *Proxy) TakeTestRequest(req *models.TestRequest) {
 	}
 }
 
+func (p *Proxy) forEachMockManager(fn func(*MockManager)) {
+	if p == nil || fn == nil {
+		return
+	}
+	if m := p.getMockManager(); m != nil {
+		fn(m)
+	}
+	p.instances.mu.RLock()
+	var workers []*MockManager
+	for _, wm := range p.instances.mgrs {
+		if wm != nil {
+			workers = append(workers, wm)
+		}
+	}
+	p.instances.mu.RUnlock()
+	for _, wm := range workers {
+		fn(wm)
+	}
+}
+
 // SetInboundTestRequest implements agent.InboundTestRequestSetter: builds a
 // frozen hash-only origin index from req (both Recorded and Sent parts) and
-// installs it atomically on the active MockManager(s). A nil req clears the
-// inbound origin state; a non-empty req.Unread marks it unread (fail-closed).
+// installs it atomically on the active MockManager(s), including ServeInstance
+// worker managers. A nil req clears the inbound origin state; a non-empty
+// req.Unread marks it unread (fail-closed).
 func (p *Proxy) SetInboundTestRequest(req *models.TestRequest) {
 	if p == nil {
 		return
 	}
-	m := p.getMockManager()
-	if m == nil {
-		return
-	}
 	if req == nil {
-		m.ClearInboundOrigin()
+		p.forEachMockManager(func(m *MockManager) { m.ClearInboundOrigin() })
 		return
 	}
 	if req.Unread != "" {
-		m.SetInboundOrigin(nil, true)
+		p.forEachMockManager(func(m *MockManager) { m.SetInboundOrigin(nil, true) })
 		return
 	}
 	ks := dynamicval.NewKnownSet()
@@ -6254,19 +6271,15 @@ func (p *Proxy) SetInboundTestRequest(req *models.TestRequest) {
 		}
 	}
 	ks.Freeze()
-	m.SetInboundOrigin(ks, false)
+	p.forEachMockManager(func(m *MockManager) { m.SetInboundOrigin(ks, false) })
 }
 
 func (p *Proxy) mergeInboundHTTPRequest(req *models.HTTPReq, unread string) {
 	if p == nil {
 		return
 	}
-	m := p.getMockManager()
-	if m == nil {
-		return
-	}
 	if unread != "" {
-		m.MergeInboundOrigin(nil, true)
+		p.forEachMockManager(func(m *MockManager) { m.MergeInboundOrigin(nil, true) })
 		return
 	}
 	if req == nil {
@@ -6299,7 +6312,7 @@ func (p *Proxy) mergeInboundHTTPRequest(req *models.HTTPReq, unread string) {
 	if len(req.BodyRaw) > 0 {
 		ks.AddInboundTokensFromText(string(req.BodyRaw))
 	}
-	m.MergeInboundOrigin(ks, false)
+	p.forEachMockManager(func(m *MockManager) { m.MergeInboundOrigin(ks, false) })
 }
 
 var _ agent.InboundTestRequestSetter = (*Proxy)(nil)

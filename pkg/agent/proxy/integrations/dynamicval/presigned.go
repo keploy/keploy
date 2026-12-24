@@ -332,9 +332,58 @@ func matchParameterizedAuth(recCred, liveCred string, requiredExact, allowedVola
 		if !isCredentialRotationAllowed(opts, rv, lv) && (isKnownPair(opts, rv, lv) || hasKnownWrappedSegment(opts, rv, lv)) {
 			return false
 		}
+		if !matchAuthVolatileParam(k, rv, lv, opts) {
+			return false
+		}
 		changed = true
 	}
 	return changed
+}
+
+func matchAuthVolatileParam(key, rv, lv string, opts Options) bool {
+	switch key {
+	case "oauth_timestamp", "created", "expires", "ts":
+		tsOpts := opts
+		tsOpts.FieldName = key
+		return MatchTimestamp(rv, lv, tsOpts)
+	case "nc":
+		return isHexToken(rv, 8, 8) && isHexToken(lv, 8, 8)
+	default:
+		// Nonce / signature / mac / response / cnonce: require genuine
+		// random/cryptographic token shape (percent-unescaping OAuth 1.0
+		// percent-encoded Base64 signatures) so plain words, entity IDs
+		// ("user1"/"user2"), and Base64-encoded JSON/text never slip through.
+		ur := unescapeIfPercentEncoded(rv)
+		ul := unescapeIfPercentEncoded(lv)
+		if !isAuthParamCharset(rv) || !isAuthParamCharset(lv) {
+			return false
+		}
+		if isNonRandomWordOrBusinessValue(ur) || isNonRandomWordOrBusinessValue(ul) {
+			return false
+		}
+		if handled, ok := matchShortBase64JSONOrText(ur, ul, opts, false); handled && !ok {
+			return false
+		}
+		if isHexToken(ur, 8, 128) && isHexToken(ul, 8, 128) {
+			return !isCreditCardPANShape(ur) && !isCreditCardPANShape(ul)
+		}
+		return isCredentialTokenShape(ur) && isCredentialTokenShape(ul)
+	}
+}
+
+func isAuthParamCharset(s string) bool {
+	if len(s) == 0 || len(s) > MaxJWTLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '=' || c == '-' || c == '_' || c == '.' || c == '%'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func matchDigestAuth(recCred, liveCred string, opts Options) bool {

@@ -218,7 +218,7 @@ func TestAgentOriginIndex_ResidentAndOnDiskCompleteSet(t *testing.T) {
 		}
 	})
 
-	// 4. R1-C-B2: Unnamed mocks at the same byte offset (0) in BOTH diskMocks
+	// 4. Unnamed mocks at the same byte offset (0) in BOTH diskMocks
 	// (filtered) AND unfilteredDisk must both be indexed without colliding.
 	t.Run("cross-disk unnamed offset collision avoided", func(t *testing.T) {
 		filtAns := "550e8400-e29b-41d4-a716-446655442011"
@@ -243,24 +243,34 @@ func TestAgentOriginIndex_ResidentAndOnDiskCompleteSet(t *testing.T) {
 			},
 		}
 
+		dmFilt, err := proxyPkg.NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks(filtered): %v", err)
+		}
+		defer func() { _ = dmFilt.Close() }()
+		if err := dmFilt.Add(mkFilt); err != nil {
+			t.Fatalf("dmFilt.Add: %v", err)
+		}
+
+		dmUnfilt, err := proxyPkg.NewDiskMocks(zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewDiskMocks(unfiltered): %v", err)
+		}
+		defer func() { _ = dmUnfilt.Close() }()
+		if err := dmUnfilt.Add(mkUnfilt); err != nil {
+			t.Fatalf("dmUnfilt.Add: %v", err)
+		}
+
 		mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
 		defer mm.Close()
 		p := &originWiringProxy{mm: mm}
 		cfg := &config.Config{}
 		cfg.Test.StrictMockWindow = true
 		a := New(zap.NewNop(), nil, p, nil, nil, cfg)
-
-		var buf bytes.Buffer
-		enc := gob.NewEncoder(&buf)
-		if err := enc.Encode(mkFilt); err != nil {
-			t.Fatalf("encode filtered: %v", err)
-		}
-		if err := enc.Encode(mkUnfilt); err != nil {
-			t.Fatalf("encode unfiltered: %v", err)
-		}
-		if err := a.StoreMocksStream(ctx, models.MockStreamHeader{FilteredCount: 1, UnfilteredCount: 1}, gob.NewDecoder(&buf)); err != nil {
-			t.Fatalf("StoreMocksStream: %v", err)
-		}
+		a.clientMocks.Store(uint64(0), &ClientMockStorage{
+			diskMocks:      dmFilt,
+			unfilteredDisk: dmUnfilt,
+		})
 		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
 			AfterTime: models.BaseTime, BeforeTime: time.Now(),
 			Exact: &models.ExactServing{Stage: true},

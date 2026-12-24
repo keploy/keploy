@@ -65,6 +65,79 @@ func NewKnownSet() *KnownSet {
 	}
 }
 
+// Reset clears a mutable KnownSet for reuse across mocks without reallocating
+// its backing maps. No-op on nil or frozen sets.
+func (s *KnownSet) Reset() {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	s.mu.Lock()
+	clear(s.flags)
+	clear(s.firstMockHash)
+	clear(s.tokenEndpoints)
+	s.mu.Unlock()
+}
+
+// MergeMockOrigin merges a single mock's request hashes (reqSet) and response
+// hashes (respSet) into s. Every value in reqSet or respSet is marked
+// InRecordedSet (originBitRecorded). A value in respSet is marked FromOutside
+// (originBitOutside) and keeps its token-endpoint origin ONLY when it did NOT
+// already appear in that same mock's own request (reqSet): a dependency
+// echoing an app-minted UUID, X-Request-Id, Idempotency-Key, or INSERT
+// RETURNING value back in the same call does not flip that value to outside
+// origin. If another mock's response (where it was not in that mock's request)
+// or the inbound test request introduced it, FromOutside stays true.
+func (s *KnownSet) MergeMockOrigin(reqSet, respSet *KnownSet) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frozen.Load() {
+		return
+	}
+	if s.flags == nil {
+		s.flags = make(map[uint64]uint8)
+	}
+	var reqFlags map[uint64]uint8
+	if reqSet != nil {
+		reqSet.mu.RLock()
+		reqFlags = reqSet.flags
+		for h := range reqFlags {
+			s.flags[h] |= originBitRecorded
+		}
+	}
+	if respSet != nil {
+		respSet.mu.RLock()
+		for h, f := range respSet.flags {
+			if _, echoed := reqFlags[h]; echoed {
+				s.flags[h] |= originBitRecorded
+			} else {
+				s.flags[h] |= f
+			}
+		}
+		if len(respSet.tokenEndpoints) > 0 {
+			if s.tokenEndpoints == nil {
+				s.tokenEndpoints = make(map[uint64]uint64, len(respSet.tokenEndpoints))
+			}
+			for tokH, epH := range respSet.tokenEndpoints {
+				if _, echoed := reqFlags[tokH]; echoed {
+					continue
+				}
+				if prev, exists := s.tokenEndpoints[tokH]; !exists {
+					s.tokenEndpoints[tokH] = epH
+				} else if prev != epH {
+					s.tokenEndpoints[tokH] = 0
+				}
+			}
+		}
+		respSet.mu.RUnlock()
+	}
+	if reqSet != nil {
+		reqSet.mu.RUnlock()
+	}
+}
+
 // Freeze compacts the KnownSet into sorted, pointer-free []uint64 slices and
 // releases the build-time maps. Once frozen, all read methods are lock-free
 // and safe for concurrent use without synchronization.

@@ -896,18 +896,34 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 			return err
 		}
 		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, false)
-		if params.TestRequest == nil && params.OpenTestRequest != nil {
+		// Clear any prior test's inbound origin BEFORE swapping the view, then
+		// install the incoming test's request (TestRequest or OpenTestRequest)
+		// AFTER the swap so in-flight pool-view calls never observe the incoming
+		// test's inbound values and serveExactTest's own clear never wipes it.
+		if is, ok := a.Proxy.(coreAgent.InboundTestRequestSetter); ok {
+			is.SetInboundTestRequest(nil)
+		}
+		var err error
+		if len(ex.Concurrent) > 0 {
+			err = a.serveTestConcurrently(es, ex, owned, open)
+		} else if open != nil {
+			err = a.openExactTest(es, ex.Test, owned, open.given)
+		} else {
+			err = es.ServeExactTest(ex.Test, owned)
+		}
+		if err != nil {
+			return err
+		}
+		inbReq := params.TestRequest
+		if inbReq == nil {
+			inbReq = params.OpenTestRequest
+		}
+		if inbReq != nil {
 			if is, ok := a.Proxy.(coreAgent.InboundTestRequestSetter); ok {
-				is.SetInboundTestRequest(params.OpenTestRequest)
+				is.SetInboundTestRequest(inbReq)
 			}
 		}
-		if len(ex.Concurrent) > 0 {
-			return a.serveTestConcurrently(es, ex, owned, open)
-		}
-		if open != nil {
-			return a.openExactTest(es, ex.Test, owned, open.given)
-		}
-		return es.ServeExactTest(ex.Test, owned)
+		return nil
 	default:
 		a.scopeMu.Lock()
 		// A pass of the set's run that ended passed the test cases it

@@ -226,10 +226,13 @@ func (h *heldScope) RangeAllRecordedSet(visit func(name string, load func() (*mo
 	return true, nil
 }
 
-// StagingEpoch returns h's pinned staging epoch while unchanged,
-// ElsewhereGeneration when reading in an earlier view, or RestagedGeneration
-// once the staging has moved.
+// StagingEpoch returns h's pinned staging epoch while unchanged, 0 once
+// MockManager is closed, ElsewhereGeneration when reading in an earlier view,
+// or RestagedGeneration once the staging has moved.
 func (h *heldScope) StagingEpoch() uint64 {
+	if h == nil || h.MockManager == nil || h.closed.Load() {
+		return 0
+	}
 	if h.moved() {
 		return integrations.RestagedGeneration
 	}
@@ -237,6 +240,15 @@ func (h *heldScope) StagingEpoch() uint64 {
 		return h.elsewhereGen()
 	}
 	return h.g.at.Epoch
+}
+
+// RootMockMemDb exposes the underlying MockManager so cache invalidation
+// callbacks never retain a per-call heldScope pointer.
+func (h *heldScope) RootMockMemDb() integrations.MockMemDb {
+	if h == nil {
+		return nil
+	}
+	return h.MockManager
 }
 
 // InboundOrigin forwards to MockManager while h's staging has not moved,
@@ -251,6 +263,14 @@ func (h *heldScope) InboundOrigin() (*dynamicval.KnownSet, bool) {
 // AppClockNow forwards to MockManager.
 func (h *heldScope) AppClockNow(real time.Time) (time.Time, bool) {
 	return h.MockManager.AppClockNow(real)
+}
+
+// RootMockMemDb exposes the underlying store behind scopedMockDb.
+func (s *scopedMockDb) RootMockMemDb() integrations.MockMemDb {
+	if s == nil {
+		return nil
+	}
+	return s.MockMemDb
 }
 
 // RangeRecordedSet forwards the wrapped store's: a recording of the set is

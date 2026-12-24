@@ -228,12 +228,12 @@ func TestAll35OriginAndTypeReviewPairs(t *testing.T) {
 	t.Run("pair13_15_auth_schemes_identity_locked", func(t *testing.T) {
 		// Digest different user/uri -> refused; same user/realm/uri rotating nonce/response -> pass.
 		_, ok := MatchHeader("Authorization",
-			`Digest username="alice", realm="bank", nonce="n1", uri="/accounts", response="r1"`,
-			`Digest username="bob", realm="bank", nonce="n2", uri="/transfer", response="r2"`, baseOpts)
+			`Digest username="alice", realm="bank", nonce="a1b2c3d4e5f60718", uri="/accounts", response="9f86d081884c7d659a2feaa0c55ad015"`,
+			`Digest username="bob", realm="bank", nonce="9e8d7c6b5a4f3210", uri="/transfer", response="2c26b46b68ffc68ff99b453c1d304134"`, baseOpts)
 		require.False(t, ok)
 		k, ok := MatchHeader("Authorization",
-			`Digest username="alice", realm="bank", nonce="n1", uri="/accounts", response="r1"`,
-			`Digest username="alice", realm="bank", nonce="n2", uri="/accounts", response="r2"`, baseOpts)
+			`Digest username="alice", realm="bank", nonce="a1b2c3d4e5f60718", uri="/accounts", response="9f86d081884c7d659a2feaa0c55ad015"`,
+			`Digest username="alice", realm="bank", nonce="9e8d7c6b5a4f3210", uri="/accounts", response="2c26b46b68ffc68ff99b453c1d304134"`, baseOpts)
 		require.True(t, ok)
 		require.Equal(t, KindCredentialHeader, k)
 
@@ -246,23 +246,23 @@ func TestAll35OriginAndTypeReviewPairs(t *testing.T) {
 
 		// OAuth 1.0 different consumer key -> refused; same consumer/token rotating nonce/ts/sig -> pass.
 		_, ok = MatchHeader("Authorization",
-			`OAuth oauth_consumer_key="appA", oauth_nonce="n1", oauth_timestamp="1798020000", oauth_signature="sig1"`,
-			`OAuth oauth_consumer_key="appB", oauth_nonce="n2", oauth_timestamp="1798077600", oauth_signature="sig2"`, baseOpts)
+			`OAuth oauth_consumer_key="appA", oauth_nonce="9kP2xR7vN4qT8wB1", oauth_timestamp="1798020000", oauth_signature="9kP2xR7vN4qT8wB1cF5hJ3zQ2wE%3D"`,
+			`OAuth oauth_consumer_key="appB", oauth_nonce="8nQ3yS6wM5rU9xC2", oauth_timestamp="1798077600", oauth_signature="8nQ3yS6wM5rU9xC2dG6jK4aR3xF%3D"`, baseOpts)
 		require.False(t, ok)
 		k, ok = MatchHeader("Authorization",
-			`OAuth oauth_consumer_key="appA", oauth_nonce="n1", oauth_timestamp="1798020000", oauth_signature="sig1"`,
-			`OAuth oauth_consumer_key="appA", oauth_nonce="n2", oauth_timestamp="1798077600", oauth_signature="sig2"`, baseOpts)
+			`OAuth oauth_consumer_key="appA", oauth_nonce="9kP2xR7vN4qT8wB1", oauth_timestamp="1798020000", oauth_signature="9kP2xR7vN4qT8wB1cF5hJ3zQ2wE%3D"`,
+			`OAuth oauth_consumer_key="appA", oauth_nonce="8nQ3yS6wM5rU9xC2", oauth_timestamp="1798077600", oauth_signature="8nQ3yS6wM5rU9xC2dG6jK4aR3xF%3D"`, baseOpts)
 		require.True(t, ok)
 		require.Equal(t, KindCredentialHeader, k)
 
 		// HTTP Signature different keyId -> refused; same keyId rotating signature -> pass.
 		_, ok = MatchHeader("Authorization",
-			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="sig1"`,
-			`Signature keyId="key-2", algorithm="rsa-sha256", headers="(request-target) host date", signature="sig2"`, baseOpts)
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="9kP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6y="`,
+			`Signature keyId="key-2", algorithm="rsa-sha256", headers="(request-target) host date", signature="8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7z="`, baseOpts)
 		require.False(t, ok)
 		k, ok = MatchHeader("Authorization",
-			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="sig1"`,
-			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="sig2"`, baseOpts)
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="9kP2xR7vN4qT8wB1cF5hJ3zQ2wE4rT6y="`,
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="(request-target) host date", signature="8nQ3yS6wM5rU9xC2dG6jK4aR3xF5sU7z="`, baseOpts)
 		require.True(t, ok)
 		require.Equal(t, KindCredentialHeader, k)
 
@@ -1278,8 +1278,9 @@ func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 		require.False(t, ok)
 		require.Less(t, time.Since(start), 25*time.Millisecond, "colon-heavy input must stay O(N)")
 
-		// 7. R2-C-B1: CamelCase business identifiers with 2-letter connectors,
-		// tech acronyms, 5-consonant clusters, or mid-word digits MUST be refused.
+		// 7. CamelCase business identifiers with 2-letter connectors,
+		// tech acronyms, 5-consonant clusters, unlisted consonant acronyms,
+		// or mid-word digits/years MUST be refused.
 		camelBusinessPairs := [][2]string{
 			{"StrengthsCheckPending", "LengthsCheckCompleted"},
 			{"JwtTokenAdministrator", "SqlQueryUnprivileged"},
@@ -1289,6 +1290,11 @@ func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 			{"PayToMerchantAccount", "SendByCustomerWallet"},
 			{"OrderV2PaymentPending", "CartV3RefundCompleted"},
 			{"OAuth2AccessGranted1", "ApiKey2AccessDenied9"},
+			{"MtlsClientAuthorized", "SmtpServerRestricted"},
+			{"Order2026PaymentPending", "Invoice2027RefundDenied"},
+			{"Order100PaymentPending", "Cart200RefundCompleted"},
+			{"PayUSDInvoicePending1", "RefundEURCreditDone2"},
+			{"SendSMSVerifyCodeOk1", "BlockMMSAlertItemNo2"},
 			{"JwtAdmin1", "SqlGuest2"},
 			{"OrderId1", "InvoiceNo2"},
 		}
@@ -1303,10 +1309,55 @@ func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 			require.False(t, ok, "Cookie session must refuse CamelCase business pair %q vs %q", p[0], p[1])
 			_, ok = MatchHeader("Idempotency-Key", p[0], p[1], baseOpts)
 			require.False(t, ok, "Idempotency-Key must refuse CamelCase business pair %q vs %q", p[0], p[1])
+			_, ok = MatchHeader("X-Request-Id", p[0], p[1], baseOpts)
+			require.False(t, ok, "X-Request-Id must refuse CamelCase business pair %q vs %q", p[0], p[1])
 		}
+		// Short alnum words with low digit/alpha transition count on correlation headers MUST be refused.
+		for _, p := range [][2]string{
+			{"PlanTierA1", "UserRoleB2"},
+			{"RegionEu1", "ZoneAp22"},
+			{"OrderUk1", "InvoiceJp2"},
+			{"USD100Ok", "EUR200No"},
+		} {
+			_, ok = MatchHeader("X-Request-Id", p[0], p[1], baseOpts)
+			require.False(t, ok, "X-Request-Id must refuse low-transition word pair %q vs %q", p[0], p[1])
+		}
+		// Parameterized auth headers MUST validate timestamps and reject plain-word nonces/signatures.
+		_, ok = MatchHeader("Authorization",
+			`OAuth oauth_consumer_key="appA", oauth_nonce="n1", oauth_timestamp="admin", oauth_signature="sig1"`,
+			`OAuth oauth_consumer_key="appA", oauth_nonce="n2", oauth_timestamp="guest", oauth_signature="sig2"`,
+			baseOpts)
+		require.False(t, ok, "OAuth non-timestamp oauth_timestamp must be refused")
+		_, ok = MatchHeader("Authorization",
+			`OAuth oauth_consumer_key="appA", oauth_nonce="n1", oauth_timestamp="1700000000", oauth_signature="sig1"`,
+			`OAuth oauth_consumer_key="appA", oauth_nonce="n2", oauth_timestamp="9999999999", oauth_signature="sig2"`,
+			baseOpts)
+		require.False(t, ok, "OAuth out-of-window oauth_timestamp must be refused")
+		_, ok = MatchHeader("Authorization",
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="host", signature="admin"`,
+			`Signature keyId="key-1", algorithm="rsa-sha256", headers="host", signature="guest"`,
+			baseOpts)
+		require.False(t, ok, "Signature plain-word signature must be refused")
+		_, ok = MatchHeader("Authorization",
+			`Hawk id="k1", ts="1700000000", nonce="n1", mac="m1"`,
+			`Hawk id="k1", ts="9999999999", nonce="n2", mac="m2"`,
+			baseOpts)
+		require.False(t, ok, "Hawk out-of-window ts must be refused")
+		_, ok = MatchHeader("Authorization",
+			`Digest username="alice", realm="api", nonce="a1b2c3d4", uri="/v1", qop=auth, nc=admin, cnonce="11111111", response="9f86d081884c7d65"`,
+			`Digest username="alice", realm="api", nonce="9z8y7x6w", uri="/v1", qop=auth, nc=guest, cnonce="22222222", response="2c26b46b68ffc68f"`,
+			baseOpts)
+		require.False(t, ok, "Digest non-hex nc must be refused")
+		// Elastic APM traceparent correlation header must match valid W3C traceparents.
+		_, ok = MatchHeader("elastic-apm-traceparent",
+			"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+			"00-9a8b7c6d5e4f3021a9b8c7d6e5f40123-11a178bb1cb013c8-01",
+			baseOpts)
+		require.True(t, ok, "elastic-apm-traceparent must match valid traceparent")
 
-		// 8. R2-C-B2 + R1-N1: Rails 2-part plain-text cookie with Base64 signature,
-		// 3-part '--' encrypted/signed Base64-JSON cookie, and 4-5 byte prefixed Base64 text.
+		// 8. Rails 2-part plain-text cookie with Base64 signature, 3-part '--'
+		// encrypted/signed Base64-JSON cookie, and 4-5 byte Base64 ASCII words
+		// (prefixed, dot-segmented, Rails '--', Express s%3A) MUST be refused.
 		_, ok = MatchHeader("Cookie",
 			"session=dXNlcl9pZD0x--a2V5MTIzNDU2Nzg5MA==",
 			"session=dXNlcl9pZD0y--b3RoZXI5ODc2NTQzMjE=",
@@ -1317,12 +1368,27 @@ func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 			"session=eyJ1c2VyIjoiYm9iIn0=--OTg3NjU0MzIxMDk4--enp6enp6enp6enp6",
 			baseOpts)
 		require.False(t, ok, "Rails 3-part '--' Base64-JSON cookie must be refused")
+		_, ok = MatchHeader("Cookie",
+			"session=YWRtaW4=--9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+			"session=Z3Vlc3Q=--2c26b46b68ffc68ff99b453c1d30413413422d70",
+			baseOpts)
+		require.False(t, ok, "Rails 5-byte Base64 word cookie (admin vs guest) must be refused")
+		_, ok = MatchHeader("X-Auth-Token",
+			"YWRtaW4=.kX9fQ2LmB7tRw3Zp8aBc",
+			"Z3Vlc3Q=.dBjftJeZ4CVPmB92mNpQ",
+			baseOpts)
+		require.False(t, ok, "dot-segmented 5-byte Base64 word token must be refused")
+		_, ok = MatchHeader("Cookie",
+			"session=s%3AdXNlcg%3D%3D.kX9fQ2LmB7tRw3Zp8aBc",
+			"session=s%3Acm9vdA%3D%3D.dBjftJeZ4CVPmB92mNpQ",
+			baseOpts)
+		require.False(t, ok, "Express s%3A 4-byte Base64 word cookie (user vs root) must be refused")
 		_, ok = MatchValue("tok_YWRtaW4=", "tok_Z3Vlc3Q=", Options{RecordedAt: recAt, Now: now, FieldName: "token"})
 		require.False(t, ok, "5-byte prefixed Base64 text (tok_admin vs tok_guest) must be refused")
 		_, ok = MatchHeader("X-Auth-Token", "tok_dXNlcg==", "tok_cm9vdA==", baseOpts)
 		require.False(t, ok, "4-byte prefixed Base64 text (tok_user vs tok_root) must be refused")
 
-		// 9. R2-C-B4: Short 4-5 char known delimited prefix (acct1 vs acct2) and
+		// 9. Short 4-5 char known delimited prefix (acct1 vs acct2) and
 		// PAN / low-entropy numeric IDs on X-Request-Id MUST be refused.
 		ksAcct := NewKnownSet()
 		ksAcct.AddAnswer("acct1")

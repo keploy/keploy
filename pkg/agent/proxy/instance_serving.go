@@ -254,6 +254,9 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	if run.exactView() != nil {
 		wm.ServeExactPool(models.PoolKeyNone, nil)
 	}
+	if inb, unread := run.InboundOrigin(); inb != nil || unread {
+		wm.SetInboundOrigin(inb, unread)
+	}
 	s.mu.Lock()
 	if s.mgrs == nil {
 		s.mgrs = make(map[uint32]*MockManager)

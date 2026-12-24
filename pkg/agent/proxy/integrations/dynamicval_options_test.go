@@ -1376,7 +1376,7 @@ func TestOriginIndex_CacheEpochRegressionAndRestageRace(t *testing.T) {
 		t.Fatalf("lagging epoch-1 build regressed cache backwards: epoch=%d built=%v (want epoch=2 built=false)", gotEpoch, gotBuilt)
 	}
 
-	// 3. R1-C-B1: A mid-epoch window slide (letDerivedGo without bumping epoch)
+	// 3. A mid-epoch window slide (letDerivedGo without bumping epoch)
 	// MUST keep the cached KnownSet alive AND re-arm WhenRestaged so that a
 	// subsequent BaseTime restage immediately releases c.known without waiting
 	// for another DynamicValOptions lookup.
@@ -1403,8 +1403,7 @@ func TestOriginIndex_CacheEpochRegressionAndRestageRace(t *testing.T) {
 	c3.mu.Unlock()
 }
 
-// TestOriginIndex_CredentialRotationRefusesInboundAndAllowsBareSetCookie covers
-// R2-C-B3:
+// TestOriginIndex_CredentialRotationRefusesInboundAndAllowsBareSetCookie verifies:
 //  1. IsCredentialRotation refuses when the live credential originated from the
 //     inbound test request (prevents replaying a different user's inbound token
 //     as if it were a fresh token-endpoint rotation).
@@ -1479,5 +1478,157 @@ func TestOriginIndex_CredentialRotationRefusesInboundAndAllowsBareSetCookie(t *t
 	}
 	if _, ok := dynamicval.MatchHeader("Cookie", "session="+tokRec, "session="+tokSameEP, optsWithInbound); ok {
 		t.Fatal("Cookie header match must refuse live token originating from inbound request")
+	}
+}
+
+// TestOriginIndex_SameMockEchoAndCompressedResponseFailClosed verifies:
+//  1. A dependency echoing an app-minted UUID, X-Request-Id, Idempotency-Key,
+//     or Postgres INSERT ... RETURNING value back in THAT SAME mock's response
+//     does NOT stamp FromOutside=true (so Request #1 and subsequent requests
+//     pass while DB-minted SELECT/RETURNING columns stay FromOutside=true).
+//  2. A value introduced from outside by an earlier mock's response stays
+//     FromOutside=true even if a later mock echoes it in both request and
+//     response.
+//  3. A recorded HTTP response with BodyUndecoded=true and non-identity
+//     Content-Encoding fails closed (complete=false).
+func TestOriginIndex_SameMockEchoAndCompressedResponseFailClosed(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	appOrderUUID := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c11"
+	appReqID := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d22"
+	appIdemKey := "c5a0e43a-7b2d-4e5c-a13f-4f8a1c2d6e33"
+	pgClientUUID := "d6b1f54b-6c1e-4d4d-b24a-5a9b2d3e7f44"
+	pgServerRowID := "e7c2a65c-5d0f-4c3e-835b-6bac3e4f8a55"
+	dbSelectUUID := "f8d3b76d-4e90-4b2f-946c-7cbd4f5a9b66"
+
+	liveOrderUUID := "1a4f7c2b-9e3d-4b8a-8c5f-2e7a9b0c4d11"
+	liveReqID := "2b5e8d3c-af4e-4c9b-9d6a-3f8b0c1d5e22"
+	liveIdemKey := "3c6f9e4d-b05f-4dac-ae7b-409c1d2e6f33"
+	livePGUUID := "4d7a0f5e-c16a-4ebd-bf8c-51ad2e3f7044"
+	liveSwapUUID := "5e8b106f-d27b-4fce-809d-62be3f408155"
+
+	db := newExactOriginDB(
+		// Mock 1: HTTP POST echoing app-minted order UUID + X-Request-Id + Idempotency-Key.
+		&models.Mock{
+			Name: "http-post-echo", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "POST", URL: "http://svc/orders",
+					Header: map[string]string{
+						"X-Request-Id":    appReqID,
+						"Idempotency-Key": appIdemKey,
+					},
+					Body: `{"id":"` + appOrderUUID + `","item":"widget"}`,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 201,
+					Header: map[string]string{
+						"X-Request-Id":    appReqID,
+						"Idempotency-Key": appIdemKey,
+					},
+					Body: `{"id":"` + appOrderUUID + `","status":"created"}`,
+				},
+			},
+		},
+		// Mock 2: Postgres INSERT ... RETURNING id, uuid (echoes client uuid, mints server row id).
+		&models.Mock{
+			Name: "pg-insert-returning", Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "INSERT INTO lists (uuid, name) VALUES ($1, $2) RETURNING id, uuid",
+						BindValues:    models.PostgresV3Cells{{Value: pgClientUUID}, {Value: "news"}},
+						Response: &models.PostgresV3Response{
+							Rows: []models.PostgresV3Cells{
+								{{Value: pgServerRowID}, {Value: pgClientUUID}},
+							},
+						},
+					},
+				},
+			},
+		},
+		// Mock 3: DB SELECT introducing dbSelectUUID from outside.
+		&models.Mock{
+			Name: "pg-select-outside", Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "SELECT id FROM accounts WHERE id = 1",
+						Response: &models.PostgresV3Response{
+							Rows: []models.PostgresV3Cells{{{Value: dbSelectUUID}}},
+						},
+					},
+				},
+			},
+		},
+		// Mock 4: Later HTTP call echoing dbSelectUUID in BOTH request and response.
+		&models.Mock{
+			Name: "http-echo-outside", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://svc/audit", Body: `{"acct":"` + dbSelectUUID + `"}`},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"acct":"` + dbSelectUUID + `"}`},
+			},
+		},
+	)
+	db.appClock = func(time.Time) (time.Time, bool) { return now, true }
+
+	opts := DynamicValOptions(db, recAt)
+	// Echoed app-minted values MUST NOT be marked FromOutside -> allowed to change.
+	for _, tc := range []struct {
+		name, rec, live string
+		hdr             string
+	}{
+		{"POST->201 echoed UUID", appOrderUUID, liveOrderUUID, ""},
+		{"echoed X-Request-Id", appReqID, liveReqID, "X-Request-Id"},
+		{"echoed Idempotency-Key", appIdemKey, liveIdemKey, "Idempotency-Key"},
+		{"PG INSERT RETURNING client UUID", pgClientUUID, livePGUUID, ""},
+	} {
+		if opts.IsKnownValue(tc.rec) {
+			t.Fatalf("%s: echoed app-minted %s wrongly marked FromOutside=true", tc.name, tc.rec)
+		}
+		if !opts.IsKnownRecordedValue(tc.rec) {
+			t.Fatalf("%s: %s missing from InRecordedSet", tc.name, tc.rec)
+		}
+		var ok bool
+		if tc.hdr != "" {
+			_, ok = dynamicval.MatchHeader(tc.hdr, tc.rec, tc.live, opts)
+		} else {
+			_, ok = dynamicval.MatchValue(tc.rec, tc.live, opts)
+		}
+		if !ok {
+			t.Fatalf("%s: fresh live value refused on echoed app-minted value", tc.name)
+		}
+	}
+
+	// Server-minted RETURNING id and earlier DB SELECT UUID (even when later
+	// echoed) MUST stay FromOutside=true and refuse changes.
+	for _, outsideVal := range []string{pgServerRowID, dbSelectUUID} {
+		if !opts.IsKnownValue(outsideVal) {
+			t.Fatalf("external server value %s lost FromOutside=true", outsideVal)
+		}
+		if _, ok := dynamicval.MatchValue(outsideVal, liveSwapUUID, opts); ok {
+			t.Fatalf("external server value %s allowed to swap!", outsideVal)
+		}
+	}
+
+	// Compressed undecoded HTTP response MUST fail closed (complete == false).
+	dbGzip := newExactOriginDB(&models.Mock{
+		Name: "http-gzip-undecoded", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://svc/compressed"},
+			HTTPResp: &models.HTTPResp{
+				StatusCode:    200,
+				Header:        map[string]string{"Content-Encoding": "gzip"},
+				BodyRaw:       []byte{0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02},
+				BodyUndecoded: true,
+			},
+		},
+	})
+	if _, _, complete := DynamicValOriginIndex(dbGzip); complete {
+		t.Fatal("compressed BodyUndecoded HTTP response must fail closed (complete=false)")
+	}
+	if !DynamicValOptions(dbGzip, recAt).IsKnownValue(liveOrderUUID) {
+		t.Fatal("compressed BodyUndecoded HTTP response must fail closed on IsKnownValue")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -68,7 +69,7 @@ func (c *dynamicValSetCache) invalidateIfStale(db MockMemDb) bool {
 		c.mu.Unlock()
 		return true
 	}
-	if !ok || !KeptGeneration(cur) || cur != c.epoch {
+	if !ok || cur == 0 || !KeptGeneration(cur) || cur != c.epoch {
 		c.built = false
 		c.known = nil
 		c.mu.Unlock()
@@ -78,22 +79,48 @@ func (c *dynamicValSetCache) invalidateIfStale(db MockMemDb) bool {
 	return false
 }
 
+type rootMockMemDbUnwrapper interface {
+	RootMockMemDb() MockMemDb
+}
+
+func unwrapRootMockMemDb(db MockMemDb) MockMemDb {
+	cur := db
+	for i := 0; i < 8 && cur != nil; i++ {
+		u, ok := cur.(rootMockMemDbUnwrapper)
+		if !ok {
+			break
+		}
+		next := u.RootMockMemDb()
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
 // armWhenRestaged registers a WhenRestaged callback that releases the cached
 // KnownSet when the staging epoch advances or closes, and re-arms itself if a
 // mid-epoch letDerivedGo (e.g. per-test window slide) consumed the callback
-// while the staging epoch stayed valid.
+// while the staging epoch stayed valid. Unwraps per-call wrappers (heldScope)
+// to the underlying store so callbacks never retain per-call scopes, and guards
+// against synchronous re-entrant re-arm inside WhenRestaged.
 func (c *dynamicValSetCache) armWhenRestaged(db MockMemDb) {
-	WhenRestaged(db, dynamicValCacheSlot{}, func() {
-		if !c.invalidateIfStale(db) {
-			c.armWhenRestaged(db)
+	target := unwrapRootMockMemDb(db)
+	var inArm atomic.Bool
+	inArm.Store(true)
+	WhenRestaged(target, dynamicValCacheSlot{}, func() {
+		if !c.invalidateIfStale(target) && !inArm.Load() {
+			c.armWhenRestaged(target)
 		}
 	})
-	c.invalidateIfStale(db)
+	inArm.Store(false)
+	c.invalidateIfStale(target)
 }
 
 func (c *dynamicValSetCache) getOrBuild(db MockMemDb) (*dynamicval.KnownSet, bool) {
 	epoch, hasEpoch := StagingEpochOf(db)
-	if !hasEpoch || !KeptGeneration(epoch) {
+	if !hasEpoch || epoch == 0 || !KeptGeneration(epoch) {
 		// Uncacheable epoch (closed, moved heldScope, or elsewhere view):
 		// fail closed rather than caching a partial/stale index.
 		return nil, false
@@ -252,7 +279,10 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 
 func buildOriginIndex(db MockMemDb) (*dynamicval.KnownSet, bool) {
 	ks := dynamicval.NewKnownSet()
+	reqScratch := dynamicval.NewKnownSet()
+	respScratch := dynamicval.NewKnownSet()
 	var loadErr error
+	incomplete := false
 	whole, err := RangeAllRecordedSet(db, func(_ string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
 		if lerr != nil {
@@ -264,7 +294,7 @@ func buildOriginIndex(db MockMemDb) (*dynamicval.KnownSet, bool) {
 			// Spec.HTTPResp / Spec.MongoResponses until HydrateResponse runs.
 			// Hydrate a ShallowCopy so shared resident mocks are never mutated
 			// and the hydrated response body is immediately GC-eligible after
-			// indexMockOrigin returns.
+			// indexMockOriginSplit returns.
 			if m.HasSpilledResponse() {
 				cp := m.ShallowCopy()
 				if herr := cp.HydrateResponse(); herr != nil {
@@ -273,116 +303,125 @@ func buildOriginIndex(db MockMemDb) (*dynamicval.KnownSet, bool) {
 				}
 				m = cp
 			}
-			indexMockOrigin(ks, m)
+			reqScratch.Reset()
+			respScratch.Reset()
+			if !indexMockOriginSplit(reqScratch, respScratch, m) {
+				incomplete = true
+				return false
+			}
+			ks.MergeMockOrigin(reqScratch, respScratch)
 		}
 		return true
 	})
-	if err != nil || loadErr != nil || !whole {
+	if err != nil || loadErr != nil || !whole || incomplete {
 		return nil, false
 	}
 	ks.Freeze()
 	return ks, true
 }
 
-func indexMockOrigin(ks *dynamicval.KnownSet, m *models.Mock) {
+func indexMockOriginSplit(reqKS, respKS *dynamicval.KnownSet, m *models.Mock) bool {
 	if m == nil {
-		return
+		return true
 	}
 	spec := &m.Spec
 
 	// 1. HTTP/1.x
 	if req := spec.HTTPReq; req != nil {
-		indexHTTPRequest(ks, req)
+		indexHTTPRequest(reqKS, req)
 	}
 	if resp := spec.HTTPResp; resp != nil {
 		epKey := httpEndpointKey(spec.HTTPReq)
-		indexHTTPResponse(ks, epKey, resp)
+		if !indexHTTPResponse(respKS, epKey, resp) {
+			return false
+		}
 	}
 
 	// 2. HTTP/2
 	if req := spec.HTTP2Req; req != nil {
-		indexHTTP2Request(ks, req)
+		indexHTTP2Request(reqKS, req)
 	}
 	if resp := spec.HTTP2Resp; resp != nil {
 		epKey := http2EndpointKey(spec.HTTP2Req)
-		indexHTTP2Response(ks, epKey, resp)
+		indexHTTP2Response(respKS, epKey, resp)
 	}
 
 	// 3. gRPC
 	if req := spec.GRPCReq; req != nil {
-		indexGRPCRequest(ks, req)
+		indexGRPCRequest(reqKS, req)
 	}
 	if resp := spec.GRPCResp; resp != nil {
 		epKey := grpcEndpointKey(spec.GRPCReq)
-		indexGRPCResponse(ks, epKey, resp)
+		indexGRPCResponse(respKS, epKey, resp)
 	}
 
 	// 4. Generic / Redis / Kafka / Aerospike / Pulsar / Couchbase / Memcached / HBase / ZooKeeper
 	for i := range spec.GenericRequests {
-		indexGenericPayload(ks, &spec.GenericRequests[i], false)
+		indexGenericPayload(reqKS, &spec.GenericRequests[i], false)
 	}
 	for i := range spec.GenericResponses {
-		indexGenericPayload(ks, &spec.GenericResponses[i], true)
+		indexGenericPayload(respKS, &spec.GenericResponses[i], true)
 	}
 
 	// 5. MongoDB (direct decoded wire structures — no json.Marshal escaping)
 	for i := range spec.MongoRequests {
-		indexMongoMessage(ks, spec.MongoRequests[i].Message, false)
+		indexMongoMessage(reqKS, spec.MongoRequests[i].Message, false)
 	}
 	for i := range spec.MongoResponses {
-		indexMongoMessage(ks, spec.MongoResponses[i].Message, true)
+		indexMongoMessage(respKS, spec.MongoResponses[i].Message, true)
 	}
 
 	// 6. MySQL (direct decoded packet structures — no json.Marshal escaping)
 	for i := range spec.MySQLRequests {
-		indexMySQLMessage(ks, spec.MySQLRequests[i].Message, false)
+		indexMySQLMessage(reqKS, spec.MySQLRequests[i].Message, false)
 	}
 	for i := range spec.MySQLResponses {
 		if spec.MySQLResponses[i].Payload != "" {
-			indexMaybeBase64(ks, spec.MySQLResponses[i].Payload, true)
+			indexMaybeBase64(respKS, spec.MySQLResponses[i].Payload, true)
 		}
-		indexMySQLMessage(ks, spec.MySQLResponses[i].Message, true)
+		indexMySQLMessage(respKS, spec.MySQLResponses[i].Message, true)
 	}
 
 	// 7. Postgres V1/V2 (direct decoded packet structures — no json.Marshal escaping)
 	for i := range spec.PostgresRequestsV2 {
 		for j := range spec.PostgresRequestsV2[i].Packets {
-			indexAnyDecoded(ks, spec.PostgresRequestsV2[i].Packets[j].Message, false, 0)
+			indexAnyDecoded(reqKS, spec.PostgresRequestsV2[i].Packets[j].Message, false, 0)
 		}
 	}
 	for i := range spec.PostgresResponsesV2 {
 		if spec.PostgresResponsesV2[i].Payload != "" {
-			indexMaybeBase64(ks, spec.PostgresResponsesV2[i].Payload, true)
+			indexMaybeBase64(respKS, spec.PostgresResponsesV2[i].Payload, true)
 		}
 		for j := range spec.PostgresResponsesV2[i].Packets {
-			indexAnyDecoded(ks, spec.PostgresResponsesV2[i].Packets[j].Message, true, 0)
+			indexAnyDecoded(respKS, spec.PostgresResponsesV2[i].Packets[j].Message, true, 0)
 		}
 	}
 
 	// 8. Postgres V3 (separated request SQL/binds/literals vs response rows/data/catalog/session)
 	if pg3 := spec.PostgresV3; pg3 != nil {
-		indexPostgresV3(ks, pg3)
+		indexPostgresV3(reqKS, respKS, pg3)
 	}
 
 	// 9. DNS
 	if req := spec.DNSReq; req != nil && req.Name != "" {
-		ks.AddRequestScalar(req.Name)
-		ks.AddRequestTokensFromText(req.Name)
+		reqKS.AddRequestScalar(req.Name)
+		reqKS.AddRequestTokensFromText(req.Name)
 	}
 	if resp := spec.DNSResp; resp != nil {
 		for _, a := range resp.Answers {
-			ks.AddAnswerScalar(a)
-			ks.AddAnswerTokensFromText(a)
+			respKS.AddAnswerScalar(a)
+			respKS.AddAnswerTokensFromText(a)
 		}
 		for _, ns := range resp.Ns {
-			ks.AddAnswerScalar(ns)
-			ks.AddAnswerTokensFromText(ns)
+			respKS.AddAnswerScalar(ns)
+			respKS.AddAnswerTokensFromText(ns)
 		}
 		for _, ex := range resp.Extra {
-			ks.AddAnswerScalar(ex)
-			ks.AddAnswerTokensFromText(ex)
+			respKS.AddAnswerScalar(ex)
+			respKS.AddAnswerTokensFromText(ex)
 		}
 	}
+	return true
 }
 
 func isTimeResponseHeader(name string) bool {
@@ -425,7 +464,25 @@ func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) {
 	}
 }
 
-func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp) {
+func isNonIdentityContentEncoding(headers map[string]string) bool {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			enc := strings.ToLower(strings.TrimSpace(v))
+			if enc != "" && enc != "identity" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp) bool {
+	// If the recorded response body was stored compressed/undecoded, we cannot
+	// inspect its external values safely; fail closed rather than claiming
+	// complete == true and missing external IDs.
+	if resp.BodyUndecoded && isNonIdentityContentEncoding(resp.Header) {
+		return false
+	}
 	for k, v := range resp.Header {
 		if isTimeResponseHeader(k) {
 			continue
@@ -446,6 +503,7 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 	if resp.Binary != "" {
 		indexMaybeBase64(ks, resp.Binary, true)
 	}
+	return true
 }
 
 func indexHTTP2Request(ks *dynamicval.KnownSet, req *models.HTTP2Req) {
@@ -766,36 +824,36 @@ func indexMySQLValue(ks *dynamicval.KnownSet, val interface{}, isAnswer bool) {
 	indexAnyDecoded(ks, val, isAnswer, 0)
 }
 
-func indexPostgresV3(ks *dynamicval.KnownSet, pg3 *models.PostgresV3Spec) {
+func indexPostgresV3(reqKS, respKS *dynamicval.KnownSet, pg3 *models.PostgresV3Spec) {
 	if pg3 == nil {
 		return
 	}
 	if q := pg3.Query; q != nil {
 		if q.SQLNormalized != "" {
-			ks.AddRequestTokensFromText(q.SQLNormalized)
+			reqKS.AddRequestTokensFromText(q.SQLNormalized)
 		}
 		for _, cell := range q.BindValues {
-			indexAnyDecoded(ks, cell.Value, false, 0)
+			indexAnyDecoded(reqKS, cell.Value, false, 0)
 		}
 		for _, cell := range q.Literals {
-			indexAnyDecoded(ks, cell.Value, false, 0)
+			indexAnyDecoded(reqKS, cell.Value, false, 0)
 		}
 		if resp := q.Response; resp != nil {
 			for _, row := range resp.Rows {
 				for _, cell := range row {
-					indexAnyDecoded(ks, cell.Value, true, 0)
+					indexAnyDecoded(respKS, cell.Value, true, 0)
 				}
 			}
 			if resp.CommandComplete != "" {
-				ks.AddAnswerTokensFromText(resp.CommandComplete)
+				respKS.AddAnswerTokensFromText(resp.CommandComplete)
 			}
 			if resp.Error != nil {
-				indexAnyDecoded(ks, resp.Error, true, 0)
+				indexAnyDecoded(respKS, resp.Error, true, 0)
 			}
 			if resp.CopyOut != nil {
 				for _, chunk := range resp.CopyOut.Data {
 					if len(chunk) > 0 {
-						ks.AddAnswerTokensFromText(string(chunk))
+						respKS.AddAnswerTokensFromText(string(chunk))
 					}
 				}
 			}
@@ -804,7 +862,7 @@ func indexPostgresV3(ks *dynamicval.KnownSet, pg3 *models.PostgresV3Spec) {
 	if d := pg3.Data; d != nil {
 		for _, row := range d.Rows {
 			for _, cell := range row {
-				indexAnyDecoded(ks, cell.Value, true, 0)
+				indexAnyDecoded(respKS, cell.Value, true, 0)
 			}
 		}
 	}
@@ -812,15 +870,15 @@ func indexPostgresV3(ks *dynamicval.KnownSet, pg3 *models.PostgresV3Spec) {
 		for _, mt := range c.MigrationState {
 			for _, row := range mt.Rows {
 				for _, cell := range row {
-					indexAnyDecoded(ks, cell.Value, true, 0)
+					indexAnyDecoded(respKS, cell.Value, true, 0)
 				}
 			}
 		}
 	}
 	if s := pg3.Session; s != nil {
 		for _, v := range s.ParameterStatus {
-			ks.AddAnswerScalar(v)
-			ks.AddAnswerTokensFromText(v)
+			respKS.AddAnswerScalar(v)
+			respKS.AddAnswerTokensFromText(v)
 		}
 	}
 }
