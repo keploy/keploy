@@ -1633,6 +1633,13 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 				opts:  baseOpts,
 			},
 			{
+				name:  "generated_at_compound_right_side_digits",
+				field: "worker",
+				rec:   "worker_alpha@pid12345",
+				live:  "worker_beta@pid67890",
+				opts:  baseOpts,
+			},
+			{
 				name:  "json_job_payload_with_new_jid",
 				field: "payload",
 				rec:   `{"job":"send_email","jid":"a1b2c3d4e5f60718293a4b5c","user":"alice"}`,
@@ -1725,6 +1732,7 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 			{"different_sentences_incomplete", "message", "Welcome to Acme", "Account suspended", incompleteOpts},
 			{"different_names_in_greeting", "message", "Hello Alice", "Hello Bob", baseOpts},
 			{"different_emails", "email", "alice@example.com", "bob@example.com", baseOpts},
+			{"at_compound_plain_word_right_side", "worker", "user_aaa@node123", "user_b99@node_zzz", baseOpts},
 			{"different_user_in_json_job", "payload", `{"job":"send_email","user":"alice"}`, `{"job":"send_email","user":"bob"}`, baseOpts},
 			{"known_session_key", "session_key", "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f", "9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k", knownOpts},
 			{"known_embedded_reset_token", "body", "Click https://app.example.com/reset?token=abc123def to reset", "Click https://app.example.com/reset?token=xyz987uvw to reset", knownOpts},
