@@ -174,7 +174,7 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
 		c.mu.Lock()
 		c.ownedKey, c.hasOwned, c.ownedHasLearned, c.ownedHasNoise = oKey, true, oLearned, oNoise
 		c.mu.Unlock()
-		if curView, _, curOK := sr.OwnedRecordings(); !curOK || curView != ownView {
+		if curView, _, curOK := sr.OwnedRecordings(); !curOK || curView != view {
 			c.release(base)
 		}
 	}
