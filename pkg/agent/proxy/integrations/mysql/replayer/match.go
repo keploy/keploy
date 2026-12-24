@@ -494,12 +494,13 @@ type matchOptions struct {
 	// exactOnly suppresses app-made / Unclear look-alike excusal paths so
 	// ownExactRepeats finds only exact equal own recordings.
 	exactOnly bool
-	// checkSpentExactOwn implements Door (b) ahead of Door (d) look-alikes:
-	// when no unused exact own or equal start-up recording answered, check
-	// whether this test already spent an EXACTLY equal own recording. For a
-	// plain read it returns the last spent exact answer; for a write it returns
-	// (nil, true, true) so the call is refused without consuming a look-alike.
-	checkSpentExactOwn func() (resp *mysql.Response, found bool, isWrite bool)
+	// checkSpentExactOwn runs Door (a-paired) then Door (b) inside
+	// matchCommandWith before Door (d) look-alikes. If this live call already
+	// paired with recorded request x and an unused own recording of x remains
+	// in cands, it returns pairedMock to consume; otherwise on a repeat it
+	// returns (nil, resp, true, false) for reads or (nil, nil, true, true) for
+	// writes.
+	checkSpentExactOwn func(cands []*models.Mock, testsOwn func(*models.Mock) bool) (pairedMock *models.Mock, resp *mysql.Response, found bool, isWrite bool)
 }
 
 // matchCommand matches one live command-phase request against the mock pool.
@@ -559,16 +560,26 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	if outside && !useOutsidePool && call.Read() {
 		isAheadFn = call.Held
 	}
-	var checkSpentExactFn func() (*mysql.Response, bool, bool)
+	var checkSpentExactFn func(cands []*models.Mock, testsOwn func(*models.Mock) bool) (*models.Mock, *mysql.Response, bool, bool)
 	if integrations.ExactServing(held) && !integrations.IsOutsideTest(held) {
-		checkSpentExactFn = func() (*mysql.Response, bool, bool) {
-			if resp, seen := lookupMySQLLiveAnswered(held, req, decodeCtx); seen && resp != nil {
-				if mysqlCommandIsWrite(req, decodeCtx) {
-					return nil, true, true
-				}
-				return resp, true, false
+		checkSpentExactFn = func(cands []*models.Mock, testsOwn func(*models.Mock) bool) (*models.Mock, *mysql.Response, bool, bool) {
+			entry, seen := lookupMySQLLiveAnsweredEntry(held, req, decodeCtx)
+			if !seen || entry.resp == nil {
+				return nil, nil, false, false
 			}
-			return nil, false, false
+			// If this drifted live call already paired with recorded request x,
+			// and another unused own recording of that SAME recorded x remains,
+			// serve the unused paired recording in recorded order (Door a)
+			// before treating the call as a repeat (Door b).
+			if entry.hasRec {
+				if paired := findPairedUnusedOwnMock(cands, testsOwn, entry.recKey); paired != nil {
+					return paired, nil, false, false
+				}
+			}
+			if mysqlCommandIsWrite(req, decodeCtx) {
+				return nil, nil, true, true
+			}
+			return nil, entry.resp, true, false
 		}
 	}
 	opts := matchOptions{
@@ -708,6 +719,9 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		// One command more than the open test recorded: its own recordings
 		// of it answered, and the background was hidden from it.
 		if !miss.restaged && hidden {
+			if own == nil {
+				own = ownCommands.Of(held, commandType(req.PacketBundle))
+			}
 			miss.extraCall = len(ownRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 0))
 		}
 	}
@@ -3073,34 +3087,42 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && sameStatementOnly && !opts.exactOnly && len(queryLiteralCands) > 0 {
 		writeRepeatRefused := false
 		if opts.probed == nil && opts.checkSpentExactOwn != nil {
-			if spentResp, found, isWrite := opts.checkSpentExactOwn(); found {
+			if pairedMock, spentResp, found, isWrite := opts.checkSpentExactOwn(queryLiteralCands, testsOwn); pairedMock != nil {
+				matchedResp, matchedMock, queryMatched = &pairedMock.Spec.MySQLResponses[0], pairedMock, true
+			} else if found {
 				if !isWrite && spentResp != nil {
 					return spentResp, true, nil, nil
 				}
 				writeRepeatRefused = true
 			}
 		}
-		qp, _ := req.Message.(*mysql.QueryPacket)
-		var sqlText string
-		if qp != nil {
-			sqlText = qp.Query
-		}
-		if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, queryLiteralCands, testsOwn, sqlText, req, writeRepeatRefused); pick.mock != nil {
-			matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+		if matchedMock == nil {
+			qp, _ := req.Message.(*mysql.QueryPacket)
+			var sqlText string
+			if qp != nil {
+				sqlText = qp.Query
+			}
+			if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, queryLiteralCands, testsOwn, sqlText, req, writeRepeatRefused); pick.mock != nil {
+				matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+			}
 		}
 	}
 	if req.Header.Type == sCOM_STMT_PREP && !queryMatched && matchedMock == nil && sameStatementOnly && !opts.exactOnly && len(prepDynTableCands) > 0 {
 		writeRepeatRefused := false
 		if opts.probed == nil && opts.checkSpentExactOwn != nil {
-			if spentResp, found, isWrite := opts.checkSpentExactOwn(); found {
+			if pairedMock, spentResp, found, isWrite := opts.checkSpentExactOwn(prepDynTableCands, testsOwn); pairedMock != nil {
+				matchedResp, matchedMock, queryMatched = &pairedMock.Spec.MySQLResponses[0], pairedMock, true
+			} else if found {
 				if !isWrite && spentResp != nil {
 					return bindPreparedStmtResponse(logger, debugOn, req, spentResp, decodeCtx), true, nil, nil
 				}
 				writeRepeatRefused = true
 			}
 		}
-		if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, nil, prepDynTableCands, testsOwn, liveStatement, req, writeRepeatRefused); pick.mock != nil {
-			matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+		if matchedMock == nil {
+			if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.literalVerdicts, nil, prepDynTableCands, testsOwn, liveStatement, req, writeRepeatRefused); pick.mock != nil {
+				matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+			}
 		}
 	}
 	// Drifted DML reclaim: if a transactional/DML COM_QUERY (e.g. INSERT with a
@@ -3266,18 +3288,6 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					matchedResp, matchedMock = lostExactOwnResp, lostExactOwnMock
 					noticeLostStatementOnce(logger, mockDb, lostExactOwnMock.Name, liveStmtQuery)
 				} else {
-					// Door (b) (answered exact LIVE own call) runs BEFORE Door (d)
-					// look-alikes so d1,d1,d2 returns 1,1,2 for reads and
-					// 1,refused,2 for writes without stealing an unused look-alike.
-					writeRepeatRefused := false
-					if opts.probed == nil && opts.checkSpentExactOwn != nil {
-						if spentResp, found, isWrite := opts.checkSpentExactOwn(); found {
-							if !isWrite && spentResp != nil {
-								return spentResp, true, nil, nil
-							}
-							writeRepeatRefused = true
-						}
-					}
 					var execDriftCands []*models.Mock
 					for i := range fallbacks.list {
 						e := &fallbacks.list[i]
@@ -3285,7 +3295,26 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							execDriftCands = append(execDriftCands, e.mock)
 						}
 					}
-					if len(execDriftCands) > 0 {
+					execPairedCands := execDriftCands
+					if len(execDynTableCands) > 0 {
+						execPairedCands = append(append([]*models.Mock(nil), execDriftCands...), execDynTableCands...)
+					}
+					// Door (a-paired) then Door (b) (answered exact LIVE own call)
+					// runs BEFORE Door (d) look-alikes so recorded x,x -> y,y serves
+					// 1,2 while d1,d1,d2 returns 1,1,2 for reads and 1,refused,2 for
+					// writes without stealing an unused look-alike.
+					writeRepeatRefused := false
+					if opts.probed == nil && opts.checkSpentExactOwn != nil {
+						if pairedMock, spentResp, found, isWrite := opts.checkSpentExactOwn(execPairedCands, testsOwn); pairedMock != nil {
+							matchedResp, matchedMock = recordedResponse(pairedMock), pairedMock
+						} else if found {
+							if !isWrite && spentResp != nil {
+								return spentResp, true, nil, nil
+							}
+							writeRepeatRefused = true
+						}
+					}
+					if matchedMock == nil && len(execDriftCands) > 0 {
 						if pick := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, execDriftCands, testsOwn, liveStmtQuery, req, writeRepeatRefused); pick.mock != nil {
 							matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
 						}
@@ -3878,7 +3907,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 		var liveGuard func(bool)
 		if opts.probed == nil && exactServing && !outside && matchedMock != nil && testsOwn(matchedMock) && matchedResp != nil {
-			liveGuard = beginMySQLLiveConsume(mockDb, req, decodeCtx, matchedMock.Name, matchedResp)
+			liveGuard = beginMySQLLiveConsume(mockDb, req, decodeCtx, matchedMock, matchedResp)
 		}
 		if okk := updateMockWithOutside(ctx, logger, matchedMock, mockDb, detectedNoise, oc, isAhead(matchedMock)); !okk {
 			if liveGuard != nil {

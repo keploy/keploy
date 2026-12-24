@@ -826,8 +826,11 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		mmRE := makeExactTestMySQLManager(t, "p18-read-e", []*models.Mock{re1, re2}, nil, []*models.Mock{re1, re2}, winStart, winEnd, dayDp1)
 		eg1, eok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: dp1}}), mmRE, p18Ctx)
 		eg2, eok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: d0}}), mmRE, p18Ctx)
-		if !eok1 || okInfo(eg1) != "eans-1" || !eok2 || okInfo(eg2) != "eans-2" {
-			t.Fatalf("point18 read exec [D+1,D] = (%q/%v, %q/%v), want (eans-1, eans-2)", okInfo(eg1), eok1, okInfo(eg2), eok2)
+		eg3, eok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: dp1}}), mmRE, p18Ctx)
+		eg4, eok4, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: d0}}), mmRE, p18Ctx)
+		if !eok1 || okInfo(eg1) != "eans-1" || !eok2 || okInfo(eg2) != "eans-2" || !eok3 || okInfo(eg3) != "eans-1" || !eok4 || okInfo(eg4) != "eans-2" {
+			t.Fatalf("point18 read exec [D+1,D,D+1,D] = (%q/%v, %q/%v, %q/%v, %q/%v), want (eans-1, eans-2, eans-1, eans-2)",
+				okInfo(eg1), eok1, okInfo(eg2), eok2, okInfo(eg3), eok3, okInfo(eg4), eok4)
 		}
 
 		// 2. Write (COM_QUERY + COM_STMT_EXECUTE): recorded [D->1, D-1->2], called [D+1, D] on D+1 -> 1, 2;
@@ -877,6 +880,107 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		mmRst.ServeExactTest("p18-restage", []*models.Mock{rst2})
 		if r2, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", dp1)), mmRst, p18Ctx); !ok || okInfo(r2) != "rst-2" {
 			t.Fatalf("post-restage write same live value = (%q/%v), want (rst-2, true)", okInfo(r2), ok)
+		}
+	})
+
+	t.Run("point18_twice_recorded_drifted_call_serves_both_then_repeats", func(t *testing.T) {
+		// Recorded x, x -> (1, 2); replayed y, y, y:
+		//   Reads  -> 1, 2, 2 (both app-made UUID and Unclear date, query & EXECUTE).
+		//   Writes -> 1, 2, REFUSED (both app-made UUID and Unclear date, query & EXECUTE).
+		recUUID := "550e8400-e29b-41d4-a716-446655440001"
+		liveUUID := "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+		recDay := base.AddDate(0, 0, -1).Format("2006-01-02")
+		liveDay := base.Format("2006-01-02")
+		dayDp1 := base.AddDate(0, 0, 1)
+
+		selUUIDSQL := "SELECT state FROM orders WHERE id = ?"
+		updDaySQL := "UPDATE daily_stats SET hits = hits + 1 WHERE day = ?"
+		selDaySQL := "SELECT hits FROM daily_stats WHERE day = ?"
+		insUUIDSQL := "INSERT INTO audit_events (id, kind) VALUES (?, 'created')"
+		pCtx := &wire.DecodeContext{
+			Database: "shop",
+			StmtIDToQuery: map[uint32]string{
+				1: selUUIDSQL,
+				2: updDaySQL,
+				3: selDaySQL,
+				4: insUUIDSQL,
+			},
+		}
+
+		// 1. Query read with app-made UUID (Spring Data JPA read-insert-read): 1, 2, 2.
+		qr1 := mkTestMySQLQueryMock(t, "twice-qr-1", fmt.Sprintf("SELECT state FROM orders WHERE id = '%s'", recUUID), "not-found", base.Add(time.Second), nil, nil)
+		qr2 := mkTestMySQLQueryMock(t, "twice-qr-2", fmt.Sprintf("SELECT state FROM orders WHERE id = '%s'", recUUID), "found-row", base.Add(2*time.Second), nil, nil)
+		mmQR := makeExactTestMySQLManager(t, "twice-qr", []*models.Mock{qr1, qr2}, nil, []*models.Mock{qr1, qr2}, winStart, winEnd, base.Add(time.Minute))
+		liveQR := liveQueryReq(fmt.Sprintf("SELECT state FROM orders WHERE id = '%s'", liveUUID))
+		a1, ok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQR, mmQR, pCtx)
+		a2, ok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQR, mmQR, pCtx)
+		a3, ok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQR, mmQR, pCtx)
+		if !ok1 || okInfo(a1) != "not-found" || !ok2 || okInfo(a2) != "found-row" || !ok3 || okInfo(a3) != "found-row" {
+			t.Fatalf("twice query read UUID [y,y,y] = (%q/%v, %q/%v, %q/%v), want (not-found, found-row, found-row)",
+				okInfo(a1), ok1, okInfo(a2), ok2, okInfo(a3), ok3)
+		}
+
+		// 2. Query write with Unclear date (UPDATE daily_stats twice, replayed a day later): 1, 2, REFUSED.
+		qw1 := mkTestMySQLQueryMock(t, "twice-qw-1", fmt.Sprintf("UPDATE daily_stats SET hits = hits + 1 WHERE day = '%s'", recDay), "upd-1", base.Add(time.Second), nil, nil)
+		qw2 := mkTestMySQLQueryMock(t, "twice-qw-2", fmt.Sprintf("UPDATE daily_stats SET hits = hits + 1 WHERE day = '%s'", recDay), "upd-2", base.Add(2*time.Second), nil, nil)
+		mmQW := makeExactTestMySQLManager(t, "twice-qw", []*models.Mock{qw1, qw2}, nil, []*models.Mock{qw1, qw2}, winStart, winEnd, dayDp1)
+		liveQW := liveQueryReq(fmt.Sprintf("UPDATE daily_stats SET hits = hits + 1 WHERE day = '%s'", liveDay))
+		w1, wok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQW, mmQW, pCtx)
+		w2, wok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQW, mmQW, pCtx)
+		_, wok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQW, mmQW, pCtx)
+		if !wok1 || okInfo(w1) != "upd-1" || !wok2 || okInfo(w2) != "upd-2" || wok3 {
+			t.Fatalf("twice query write Unclear date [y,y,y] = (%q/%v, %q/%v, ok3=%v), want (upd-1, upd-2, false)",
+				okInfo(w1), wok1, okInfo(w2), wok2, wok3)
+		}
+
+		// 3. EXECUTE read with app-made UUID AND Unclear date: 1, 2, 2.
+		er1 := mkTestMySQLExecMock(t, "twice-er-1", selUUIDSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recUUID}}, "er-1", base.Add(time.Second), nil)
+		er2 := mkTestMySQLExecMock(t, "twice-er-2", selUUIDSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recUUID}}, "er-2", base.Add(2*time.Second), nil)
+		mmER := makeExactTestMySQLManager(t, "twice-er", []*models.Mock{er1, er2}, nil, []*models.Mock{er1, er2}, winStart, winEnd, base.Add(time.Minute))
+		liveER := liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: liveUUID}})
+		ea1, eok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveER, mmER, pCtx)
+		ea2, eok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveER, mmER, pCtx)
+		ea3, eok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveER, mmER, pCtx)
+		if !eok1 || okInfo(ea1) != "er-1" || !eok2 || okInfo(ea2) != "er-2" || !eok3 || okInfo(ea3) != "er-2" {
+			t.Fatalf("twice exec read UUID [y,y,y] = (%q/%v, %q/%v, %q/%v), want (er-1, er-2, er-2)",
+				okInfo(ea1), eok1, okInfo(ea2), eok2, okInfo(ea3), eok3)
+		}
+
+		ed1 := mkTestMySQLExecMock(t, "twice-ed-1", selDaySQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recDay}}, "ed-1", base.Add(time.Second), nil)
+		ed2 := mkTestMySQLExecMock(t, "twice-ed-2", selDaySQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recDay}}, "ed-2", base.Add(2*time.Second), nil)
+		mmED := makeExactTestMySQLManager(t, "twice-ed", []*models.Mock{ed1, ed2}, nil, []*models.Mock{ed1, ed2}, winStart, winEnd, dayDp1)
+		liveED := liveExecReq(3, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: liveDay}})
+		da1, dok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveED, mmED, pCtx)
+		da2, dok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveED, mmED, pCtx)
+		da3, dok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveED, mmED, pCtx)
+		if !dok1 || okInfo(da1) != "ed-1" || !dok2 || okInfo(da2) != "ed-2" || !dok3 || okInfo(da3) != "ed-2" {
+			t.Fatalf("twice exec read Unclear date [y,y,y] = (%q/%v, %q/%v, %q/%v), want (ed-1, ed-2, ed-2)",
+				okInfo(da1), dok1, okInfo(da2), dok2, okInfo(da3), dok3)
+		}
+
+		// 4. EXECUTE write with Unclear date AND app-made UUID: 1, 2, REFUSED.
+		ew1 := mkTestMySQLExecMock(t, "twice-ew-1", updDaySQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recDay}}, "ew-1", base.Add(time.Second), nil)
+		ew2 := mkTestMySQLExecMock(t, "twice-ew-2", updDaySQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recDay}}, "ew-2", base.Add(2*time.Second), nil)
+		mmEW := makeExactTestMySQLManager(t, "twice-ew", []*models.Mock{ew1, ew2}, nil, []*models.Mock{ew1, ew2}, winStart, winEnd, dayDp1)
+		liveEW := liveExecReq(2, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: liveDay}})
+		ewr1, ewok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveEW, mmEW, pCtx)
+		ewr2, ewok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveEW, mmEW, pCtx)
+		_, ewok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveEW, mmEW, pCtx)
+		if !ewok1 || okInfo(ewr1) != "ew-1" || !ewok2 || okInfo(ewr2) != "ew-2" || ewok3 {
+			t.Fatalf("twice exec write Unclear date [y,y,y] = (%q/%v, %q/%v, ok3=%v), want (ew-1, ew-2, false)",
+				okInfo(ewr1), ewok1, okInfo(ewr2), ewok2, ewok3)
+		}
+
+		eu1 := mkTestMySQLExecMock(t, "twice-eu-1", insUUIDSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recUUID}}, "eu-1", base.Add(time.Second), nil)
+		eu2 := mkTestMySQLExecMock(t, "twice-eu-2", insUUIDSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: recUUID}}, "eu-2", base.Add(2*time.Second), nil)
+		mmEU := makeExactTestMySQLManager(t, "twice-eu", []*models.Mock{eu1, eu2}, nil, []*models.Mock{eu1, eu2}, winStart, winEnd, base.Add(time.Minute))
+		liveEU := liveExecReq(4, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: liveUUID}})
+		eur1, euok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveEU, mmEU, pCtx)
+		eur2, euok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveEU, mmEU, pCtx)
+		_, euok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveEU, mmEU, pCtx)
+		if !euok1 || okInfo(eur1) != "eu-1" || !euok2 || okInfo(eur2) != "eu-2" || euok3 {
+			t.Fatalf("twice exec write UUID [y,y,y] = (%q/%v, %q/%v, ok3=%v), want (eu-1, eu-2, false)",
+				okInfo(eur1), euok1, okInfo(eur2), euok2, euok3)
 		}
 	})
 }

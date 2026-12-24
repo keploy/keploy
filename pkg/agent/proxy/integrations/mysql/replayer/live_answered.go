@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
+	"io"
 	"math"
 	"sort"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
@@ -27,21 +29,35 @@ type liveInFlightKey struct {
 	mockName string
 }
 
+type liveKeyWaitKey struct {
+	testKey mysqlMaskedTestKey
+	liveKey [32]byte
+}
+
 type liveConsumeEntry struct {
 	done chan struct{}
 }
 
+type mysqlLiveAnsweredEntry struct {
+	resp   *mysql.Response
+	recKey [32]byte
+	hasRec bool
+}
+
 // mysqlLiveAnsweredState tracks, for the currently active open test on one
 // store, the last answer given to each exact LIVE request by one of the test's
-// own recordings and which LIVE request consumed each own mock name.
-// Switching tests or restaging clears both maps so state never leaks across
-// tests, reruns, or stores.
+// own recordings (along with the recorded request key it paired with) and which
+// LIVE request consumed each own mock name. Switching to a newer test or
+// restaging clears both maps so state never leaks across tests, reruns, or
+// stores; late callers from an older view number are ignored without wiping
+// the newer open test.
 type mysqlLiveAnsweredState struct {
 	mu               sync.Mutex
 	activeKey        mysqlMaskedTestKey
-	byLiveKey        map[[32]byte]*mysql.Response
+	byLiveKey        map[[32]byte]mysqlLiveAnsweredEntry
 	spentMockLiveKey map[string][32]byte
 	inFlight         map[liveInFlightKey]map[*liveConsumeEntry]struct{}
+	inFlightByLive   map[liveKeyWaitKey]map[*liveConsumeEntry]struct{}
 }
 
 func (s *mysqlLiveAnsweredState) clear() {
@@ -52,14 +68,21 @@ func (s *mysqlLiveAnsweredState) clear() {
 	s.mu.Unlock()
 }
 
-func (s *mysqlLiveAnsweredState) resetIfTestChangedLocked(key mysqlMaskedTestKey) bool {
+func isStaleTestKey(active, incoming mysqlMaskedTestKey) bool {
+	return active.view != 0 && incoming.view != 0 && incoming.view < active.view
+}
+
+func (s *mysqlLiveAnsweredState) resetIfTestChangedLocked(key mysqlMaskedTestKey) (armRestage bool, stale bool) {
 	if s.activeKey == key {
-		return false
+		return false, false
+	}
+	if isStaleTestKey(s.activeKey, key) {
+		return false, true
 	}
 	s.activeKey = key
 	s.byLiveKey = nil
 	s.spentMockLiveKey = nil
-	return true
+	return true, false
 }
 
 func getMySQLLiveAnsweredState(mockDb integrations.MockMemDb) *mysqlLiveAnsweredState {
@@ -78,11 +101,11 @@ func getMySQLLiveAnsweredState(mockDb integrations.MockMemDb) *mysqlLiveAnswered
 
 // beginMySQLLiveConsume registers an in-flight consume of an own mock for the
 // given LIVE request. Call the returned finish callback immediately after the
-// store consume returns: finish(true) files the response under the LIVE request
-// key and records which LIVE key took mockName; finish(false) only releases
-// waiters. The callback is idempotent.
-func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, mockName string, resp *mysql.Response) func(consumed bool) {
-	if mockDb == nil || mockName == "" || resp == nil {
+// store consume returns: finish(true) files the response and paired recorded
+// request key under the LIVE request key and records which LIVE key took
+// mock.Name; finish(false) only releases waiters. The callback is idempotent.
+func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext, mock *models.Mock, resp *mysql.Response) func(consumed bool) {
+	if mockDb == nil || mock == nil || mock.Name == "" || resp == nil {
 		return nil
 	}
 	testKey, ok := activeMaskedPairTestKey(mockDb)
@@ -97,8 +120,12 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 	if st == nil {
 		return nil
 	}
+	recKey, hasRec := mysqlRecordedCallKey(mock)
+	mockName := mock.Name
 	entry := &liveConsumeEntry{done: make(chan struct{})}
 	ifKey := liveInFlightKey{testKey: testKey, mockName: mockName}
+	lkKey := liveKeyWaitKey{testKey: testKey, liveKey: liveKey}
+
 	st.mu.Lock()
 	if st.inFlight == nil {
 		st.inFlight = make(map[liveInFlightKey]map[*liveConsumeEntry]struct{})
@@ -109,6 +136,16 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 		st.inFlight[ifKey] = set
 	}
 	set[entry] = struct{}{}
+
+	if st.inFlightByLive == nil {
+		st.inFlightByLive = make(map[liveKeyWaitKey]map[*liveConsumeEntry]struct{})
+	}
+	lset := st.inFlightByLive[lkKey]
+	if lset == nil {
+		lset = make(map[*liveConsumeEntry]struct{})
+		st.inFlightByLive[lkKey] = lset
+	}
+	lset[entry] = struct{}{}
 	st.mu.Unlock()
 
 	var once sync.Once
@@ -122,19 +159,32 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 					delete(st.inFlight, ifKey)
 				}
 			}
+			if lset := st.inFlightByLive[lkKey]; lset != nil {
+				delete(lset, entry)
+				if len(lset) == 0 {
+					delete(st.inFlightByLive, lkKey)
+				}
+			}
 			if consumed {
-				armRestage = st.resetIfTestChangedLocked(testKey)
-				if st.byLiveKey == nil {
-					st.byLiveKey = make(map[[32]byte]*mysql.Response)
-				}
-				if st.spentMockLiveKey == nil {
-					st.spentMockLiveKey = make(map[string][32]byte)
-				}
-				if _, exists := st.byLiveKey[liveKey]; exists || len(st.byLiveKey) < maxLiveAnsweredPerTest {
-					st.byLiveKey[liveKey] = resp
-				}
-				if len(st.spentMockLiveKey) < maxLiveAnsweredPerTest {
-					st.spentMockLiveKey[mockName] = liveKey
+				var stale bool
+				armRestage, stale = st.resetIfTestChangedLocked(testKey)
+				if !stale {
+					if st.byLiveKey == nil {
+						st.byLiveKey = make(map[[32]byte]mysqlLiveAnsweredEntry)
+					}
+					if st.spentMockLiveKey == nil {
+						st.spentMockLiveKey = make(map[string][32]byte)
+					}
+					if _, exists := st.byLiveKey[liveKey]; exists || len(st.byLiveKey) < maxLiveAnsweredPerTest {
+						st.byLiveKey[liveKey] = mysqlLiveAnsweredEntry{
+							resp:   resp,
+							recKey: recKey,
+							hasRec: hasRec,
+						}
+					}
+					if len(st.spentMockLiveKey) < maxLiveAnsweredPerTest {
+						st.spentMockLiveKey[mockName] = liveKey
+					}
 				}
 			}
 			st.mu.Unlock()
@@ -182,38 +232,86 @@ func waitMySQLLiveConsume(mockDb integrations.MockMemDb, mockName string) {
 	}
 }
 
-// lookupMySQLLiveAnswered returns the last answer given to this exact LIVE
-// request by an own recording in the currently open test (O(1) hash lookup).
-func lookupMySQLLiveAnswered(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) (*mysql.Response, bool) {
+func (s *mysqlLiveAnsweredState) waitInFlightLive(testKey mysqlMaskedTestKey, liveKey [32]byte) {
+	lkKey := liveKeyWaitKey{testKey: testKey, liveKey: liveKey}
+	s.mu.Lock()
+	set := s.inFlightByLive[lkKey]
+	var waitChs []chan struct{}
+	if len(set) > 0 {
+		waitChs = make([]chan struct{}, 0, len(set))
+		for e := range set {
+			waitChs = append(waitChs, e.done)
+		}
+	}
+	s.mu.Unlock()
+	for _, ch := range waitChs {
+		<-ch
+	}
+}
+
+// lookupMySQLLiveAnsweredEntry returns the last answer (and paired recorded
+// request key) given to this exact LIVE request by an own recording in the
+// currently open test. Any concurrent in-flight consume for the same LIVE key
+// is awaited first so parallel calls never slip through the consume-to-file gap.
+func lookupMySQLLiveAnsweredEntry(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) (mysqlLiveAnsweredEntry, bool) {
 	testKey, ok := activeMaskedPairTestKey(mockDb)
 	if !ok {
-		return nil, false
+		return mysqlLiveAnsweredEntry{}, false
 	}
 	liveKey, ok := mysqlLiveCallKey(req, decodeCtx)
 	if !ok {
-		return nil, false
+		return mysqlLiveAnsweredEntry{}, false
 	}
 	st := getMySQLLiveAnsweredState(mockDb)
 	if st == nil {
-		return nil, false
+		return mysqlLiveAnsweredEntry{}, false
 	}
+	st.waitInFlightLive(testKey, liveKey)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.activeKey != testKey {
+		if isStaleTestKey(st.activeKey, testKey) {
+			return mysqlLiveAnsweredEntry{}, false
+		}
 		if st.activeKey != (mysqlMaskedTestKey{}) {
 			st.activeKey = mysqlMaskedTestKey{}
 			st.byLiveKey = nil
 			st.spentMockLiveKey = nil
 		}
-		return nil, false
+		return mysqlLiveAnsweredEntry{}, false
 	}
-	resp, found := st.byLiveKey[liveKey]
-	return resp, found && resp != nil
+	entry, found := st.byLiveKey[liveKey]
+	return entry, found && entry.resp != nil
+}
+
+func lookupMySQLLiveAnswered(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) (*mysql.Response, bool) {
+	entry, ok := lookupMySQLLiveAnsweredEntry(mockDb, req, decodeCtx)
+	return entry.resp, ok
 }
 
 func hasMySQLLiveAnswered(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) bool {
-	_, ok := lookupMySQLLiveAnswered(mockDb, req, decodeCtx)
+	_, ok := lookupMySQLLiveAnsweredEntry(mockDb, req, decodeCtx)
 	return ok
+}
+
+// findPairedUnusedOwnMock returns the first unused own candidate in recorded
+// order whose recorded request fingerprint equals recKey. When a drifted live
+// value y already paired with recorded x, and the test recorded x more than
+// once, the remaining unused x recordings are served in recorded order before
+// Door (b) treats y as a repeat.
+func findPairedUnusedOwnMock(cands []*models.Mock, testsOwn func(*models.Mock) bool, recKey [32]byte) *models.Mock {
+	for _, cand := range cands {
+		if cand == nil || len(cand.Spec.MySQLResponses) == 0 {
+			continue
+		}
+		if testsOwn != nil && !testsOwn(cand) {
+			continue
+		}
+		if candKey, ok := mysqlRecordedCallKey(cand); ok && candKey == recKey {
+			return cand
+		}
+	}
+	return nil
 }
 
 // wasMySQLMockTakenByOtherLive reports whether own mockName was already
@@ -241,6 +339,16 @@ func wasMySQLMockTakenByOtherLive(mockDb integrations.MockMemDb, req mysql.Reque
 	}
 	takenKey, taken := st.spentMockLiveKey[mockName]
 	return taken && takenKey != liveKey
+}
+
+// mysqlRecordedCallKey builds the canonical fingerprint of a recorded MySQL
+// mock's request using the same framing as mysqlLiveCallKey.
+func mysqlRecordedCallKey(m *models.Mock) ([32]byte, bool) {
+	var zero [32]byte
+	if m == nil || len(m.Spec.MySQLRequests) == 0 {
+		return zero, false
+	}
+	return mysqlLiveCallKey(m.Spec.MySQLRequests[0], nil)
 }
 
 // mysqlLiveCallKey builds a fixed-size collision-resistant fingerprint of the
@@ -332,7 +440,7 @@ func writeLiveUint64(h hash.Hash, v uint64) {
 
 func writeLiveStr(h hash.Hash, s string) {
 	writeLiveUint64(h, uint64(len(s)))
-	_, _ = h.Write([]byte(s))
+	_, _ = io.WriteString(h, s)
 }
 
 func writeLiveBytes(h hash.Hash, b []byte) {
