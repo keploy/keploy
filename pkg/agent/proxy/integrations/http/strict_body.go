@@ -1715,7 +1715,9 @@ func streamDiffJSONSpan(
 			}
 		}
 		if rLen != lLen {
-			*out = append(*out, shaped(name, shape, models.DiffKindValueChanged, strconv.Itoa(rLen)+" elements", strconv.Itoa(lLen)+" elements"))
+			f := shaped(name, shape, models.DiffKindValueChanged, strconv.Itoa(rLen)+" elements", strconv.Itoa(lLen)+" elements")
+			f.arrayCount = true
+			*out = append(*out, f)
 			return true
 		}
 		elemRisk, elemShape := risk+"[]", shape+"[]"

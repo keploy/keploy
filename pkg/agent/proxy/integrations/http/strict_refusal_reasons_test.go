@@ -165,13 +165,17 @@ func TestRefusalsHaveAReason(t *testing.T) {
 			recCS := map[string]string{"X-Amz-Copy-Source": "bucket/tmp/" + uRec + ".pdf?versionId=" + hRec}
 			liveCS := map[string]string{"X-Amz-Copy-Source": "bucket/tmp/" + uLive + ".pdf?versionId=" + hLive}
 			m, in, diffs = mkPair(nethttp.MethodPut, "/bucket/final/"+uRec+".pdf", "application/pdf", "%PDF-1.4\x00"+hRec, "/bucket/final/"+uLive+".pdf", "application/pdf", "%PDF-1.4\x00"+hLive, recCS, liveCS)
-		case 10: // Signed S3 download URL to fresh file name in JSON body
+		case 10: // Signed S3 download URL to fresh file name in JSON body with varying signing-time distance
 			sigRec := fmt.Sprintf("%032x%032x", rng.Uint64(), rng.Uint64())
 			sigLive := fmt.Sprintf("%032x%032x", rng.Uint64(), rng.Uint64())
+			liveSignAt := nowAt.Add(-time.Duration(i%45) * time.Minute)
+			if i%2 == 0 {
+				liveSignAt = liveSignAt.Truncate(time.Hour)
+			}
 			recURL := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
 				uRec, recAt.Format("20060102"), recAt.Format("20060102T150405Z"), sigRec)
 			liveURL := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
-				uLive, nowAt.Format("20060102"), nowAt.Format("20060102T150405Z"), sigLive)
+				uLive, liveSignAt.Format("20060102"), liveSignAt.Format("20060102T150405Z"), sigLive)
 			recB, _ := json.Marshal(map[string]string{"download_url": recURL})
 			liveB, _ := json.Marshal(map[string]string{"download_url": liveURL})
 			m, in, diffs = mkPair(nethttp.MethodPost, "/v1/notify", "application/json", string(recB), "/v1/notify", "application/json", string(liveB), nil, nil)
@@ -326,9 +330,9 @@ func TestRefusalsHaveAReason(t *testing.T) {
 			wantReason dynRefusalReason
 			wantPlace  string
 		} {
-			m, in, diffs := mkPair(nethttp.MethodGet, "/v1/orders", "", "", "/v1/orders", "", "", nil, nil)
+			m, in, _ := mkPair(nethttp.MethodGet, "/v1/orders", "", "", "/v1/orders", "", "", nil, nil)
 			in.method = nethttp.MethodPost
-			diffs = strictDiff(ctx, in, liveDestination(ctx, in), m, n)
+			diffs := strictDiff(ctx, in, liveDestination(ctx, in), m, n)
 			return struct {
 				name       string
 				m          *models.Mock

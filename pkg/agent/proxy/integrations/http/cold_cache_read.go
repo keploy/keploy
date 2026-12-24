@@ -21,8 +21,10 @@ import (
 //     never retained, never mutated, and never passed to claim/delete/update;
 //     any c.Load() error stops immediately without falling through.
 //   - Strict login/tenant/host isolation: same destination host and literal
-//     equality on every credential/session/tenant header (even if marked as
-//     noise or masked) are required so two users or hosts never cross-serve.
+//     equality on every unmasked credential/session/tenant header so two users
+//     or hosts never cross-serve; secret-masked login headers match only when
+//     request path/query/body stay unredacted, no unmasked other-user login
+//     conflicts, and no second masked candidate carries a different answer.
 //   - Never masks an exhausted stateful walk, variable mismatch, or moved round.
 func (h *HTTP) tryColdCacheRead(
 	ctx context.Context,
@@ -61,6 +63,7 @@ func (h *HTTP) tryColdCacheRead(
 	var winnerCand integrations.ColdCacheCandidate
 	var maskedWinner *models.Mock
 	var maskedWinnerCand integrations.ColdCacheCandidate
+	maskedAmbiguous := false
 	unmaskedOtherLogin := false
 	loadFailed := false
 
@@ -94,11 +97,16 @@ func (h *HTTP) tryColdCacheRead(
 			}
 			return true
 		}
-		if maskedWinner == nil && coldCacheMaskedLoginCandidateAllowed(m, n) &&
+		if !maskedAmbiguous && coldCacheMaskedLoginCandidateAllowed(m, n) &&
 			coldCacheCredentialHeadersMaskedMatch(m, m.Spec.HTTPReq.Header, input.header, n) &&
 			strictFitsMock(ctx, input, liveDest, m, n) {
-			maskedWinner = m.ShallowCopy()
-			maskedWinnerCand = c
+			if maskedWinner == nil {
+				maskedWinner = m.ShallowCopy()
+				maskedWinnerCand = c
+			} else if maskedWinner.Spec.HTTPResp.StatusCode != m.Spec.HTTPResp.StatusCode ||
+				maskedWinner.Spec.HTTPResp.Body != m.Spec.HTTPResp.Body {
+				maskedAmbiguous = true
+			}
 		}
 		return true
 	})
@@ -106,7 +114,7 @@ func (h *HTTP) tryColdCacheRead(
 	if loadFailed {
 		return nil, false
 	}
-	if winner == nil && maskedWinner != nil && !unmaskedOtherLogin {
+	if winner == nil && maskedWinner != nil && !maskedAmbiguous && !unmaskedOtherLogin {
 		winner = maskedWinner
 		winnerCand = maskedWinnerCand
 	}
@@ -143,13 +151,23 @@ func coldCacheCandidateAllowed(m *models.Mock) bool {
 	if m == nil {
 		return false
 	}
-	return !hasVariables(m) && !models.IsMessageDelivery(m) && !isOpenAtStop(m) && !isExpectContinueRefused(m) && !mockMadeWithPIIMasking(m) && len(m.Noise) == 0
+	if hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0 {
+		return false
+	}
+	if m.Spec.HTTPReq != nil {
+		for hk, hv := range m.Spec.HTTPReq.Header {
+			if isColdCacheIdentityHeader(hk) && strings.Contains(hv, "[REDACTED]") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // coldCacheMaskedLoginCandidateAllowed reports whether m is eligible for a
 // cold-cache read when secret masking masked a login/credential header (for
-// example Authorization: Bearer [REDACTED]) while leaving the request URL path,
-// query, and body unredacted.
+// example Authorization: Bearer [REDACTED] or an obfuscated secret pattern in
+// m.Noise) while leaving the request URL path, query, and body unredacted.
 func coldCacheMaskedLoginCandidateAllowed(m *models.Mock, n strictNoise) bool {
 	if m == nil || m.Spec.HTTPReq == nil {
 		return false
@@ -162,11 +180,11 @@ func coldCacheMaskedLoginCandidateAllowed(m *models.Mock, n strictNoise) bool {
 		return false
 	}
 	k := newStrictKnown(m, n, nil)
-	if len(m.Noise) > 0 && (pathHasRedactedSegment(m) || k.redacted(r.Body)) {
+	if len(m.Noise) > 0 && (pathHasRedactedSegment(m) || (k.values != nil && (k.values.IsNoisyWithin(r.URL) || k.values.IsNoisyWithin(r.Body)))) {
 		return false
 	}
 	for hk, hv := range r.Header {
-		if isColdCacheIdentityHeader(hk) && (strings.Contains(hv, "[REDACTED]") || k.redacted(hv)) {
+		if isColdCacheIdentityHeader(hk) && (strings.Contains(hv, "[REDACTED]") || k.redacted(hv) || (k.values != nil && k.values.IsNoisyWithin(hv))) {
 			return true
 		}
 	}
@@ -202,7 +220,7 @@ func coldCacheCredentialHeadersMaskedMatch(m *models.Mock, rec map[string]string
 		if rv == lv {
 			continue
 		}
-		if strings.Contains(rv, "[REDACTED]") || k.redacted(rv) {
+		if strings.Contains(rv, "[REDACTED]") || k.redacted(rv) || (k.values != nil && k.values.IsNoisyWithin(rv)) {
 			if lv == "" {
 				return false
 			}

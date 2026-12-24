@@ -66,11 +66,26 @@ type dynamicValBindingSlot struct{}
 // on test change and on WhenRestaged so state never bleeds across tests, sets,
 // or processes in scoped mock replay.
 type dynamicValTestBindings struct {
-	mu        sync.RWMutex
-	testStamp uint64
-	recToLive map[string]string
-	liveToRec map[string]string
-	hooked    bool
+	mu             sync.RWMutex
+	testStamp      uint64
+	recToLive      map[string]string
+	liveToRec      map[string]string
+	lookalikeMocks map[string]struct{}
+	liveAnswers    map[string]*models.Mock
+	hooked         bool
+}
+
+const maxLiveAnswerEntriesPerTest = 4096
+
+func liveCallRepeatKey(input *req, live destination) string {
+	if input == nil {
+		return ""
+	}
+	u := ""
+	if input.url != nil {
+		u = input.url.RequestURI()
+	}
+	return input.method + "\x00" + live.host + "\x00" + u + "\x00" + string(input.body)
 }
 
 type dynamicBindingSnapshot struct {
@@ -142,6 +157,8 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 			st.testStamp = 0
 			st.recToLive = nil
 			st.liveToRec = nil
+			st.lookalikeMocks = nil
+			st.liveAnswers = nil
 			st.hooked = false
 			st.mu.Unlock()
 		})
@@ -169,10 +186,73 @@ func (b *dynamicValTestBindings) snapshot(testStamp uint64) dynamicBindingSnapsh
 			b.testStamp = testStamp
 			b.recToLive = nil
 			b.liveToRec = nil
+			b.lookalikeMocks = nil
+			b.liveAnswers = nil
 		}
 		b.mu.Unlock()
 	}
 	return dynamicBindingSnapshot{store: b, testStamp: testStamp}
+}
+
+func (b *dynamicValTestBindings) recordLookalikeAnswer(testStamp uint64, mockName, liveKey string, answered *models.Mock) {
+	if b == nil || testStamp == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if testStamp < b.testStamp {
+		return
+	}
+	if testStamp > b.testStamp {
+		b.testStamp = testStamp
+		b.recToLive = nil
+		b.liveToRec = nil
+		b.lookalikeMocks = nil
+		b.liveAnswers = nil
+	}
+	if mockName != "" {
+		if b.lookalikeMocks == nil {
+			b.lookalikeMocks = make(map[string]struct{}, 8)
+		}
+		b.lookalikeMocks[mockName] = struct{}{}
+	}
+	if liveKey != "" && answered != nil {
+		if b.liveAnswers == nil {
+			b.liveAnswers = make(map[string]*models.Mock, 8)
+		}
+		if _, exists := b.liveAnswers[liveKey]; exists || len(b.liveAnswers) < maxLiveAnswerEntriesPerTest {
+			b.liveAnswers[liveKey] = answered.ShallowCopy()
+		}
+	}
+}
+
+func (b *dynamicValTestBindings) wasLookalikeClaim(testStamp uint64, mockName string) bool {
+	if b == nil || testStamp == 0 || mockName == "" {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.testStamp != testStamp || len(b.lookalikeMocks) == 0 {
+		return false
+	}
+	_, ok := b.lookalikeMocks[mockName]
+	return ok
+}
+
+func (b *dynamicValTestBindings) lookupLiveAnswer(testStamp uint64, liveKey string) (*models.Mock, bool) {
+	if b == nil || testStamp == 0 || liveKey == "" {
+		return nil, false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.testStamp != testStamp || len(b.liveAnswers) == 0 {
+		return nil, false
+	}
+	m, ok := b.liveAnswers[liveKey]
+	if !ok || m == nil {
+		return nil, false
+	}
+	return m.ShallowCopy(), true
 }
 
 func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPair) {
@@ -188,6 +268,8 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 		b.testStamp = testStamp
 		b.recToLive = nil
 		b.liveToRec = nil
+		b.lookalikeMocks = nil
+		b.liveAnswers = nil
 	}
 	if b.recToLive == nil {
 		b.recToLive = make(map[string]string, len(pairs))
@@ -561,6 +643,9 @@ func (h *HTTP) strictDynamicValServeMode(
 	echoed := 0
 	if len(cand.pairs) > 0 {
 		served, echoed = applyDynamicEchoes(h.Logger, served, cand.pairs)
+	}
+	if served != nil {
+		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, liveCallRepeatKey(input, live), served)
 	}
 
 	if h.Logger != nil && pairsTracker != nil {
@@ -1564,24 +1649,102 @@ func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url
 			return handled, true
 		}
 	}
-	return nil, s.refuse(refuseDynamicValDifferent, fieldPath)
-}
-
-func isPresignedQueryParamPath(fieldPath string) bool {
-	switch strings.ToLower(fieldPath) {
-	case "query.x-amz-signature",
-		"query.x-amz-date",
-		"query.x-amz-credential",
-		"query.x-amz-security-token",
-		"query.x-goog-signature",
-		"query.x-goog-date",
-		"query.x-goog-credential",
-		"query.sig",
-		"query.se",
-		"query.st":
-		return true
+	// When MatchQuery declines (for example an Azure SAS expiry or hour-rounded
+	// X-Amz-Date at another distance from the clock), judge each changed signing
+	// parameter individually: fixed policy parameters (X-Amz-Expires, sv, sp,
+	// region/service/access-key) still refuse, while variable signing times and
+	// signatures go through dynamicval.MatchFieldValueVerdict so Unclear times
+	// are served with one notice instead of refused by clock distance.
+	if len(recSign) != len(liveSign) {
+		return nil, s.refuse(refuseMissingOrExtraKey, fieldPath)
 	}
-	return strings.HasPrefix(strings.ToLower(fieldPath), "query.x-amz-credential.")
+	signKeys := make([]string, 0, len(recSign))
+	for k := range recSign {
+		signKeys = append(signKeys, k)
+	}
+	sort.Strings(signKeys)
+	sawUnclear := false
+	unclearWhy := ""
+	for _, k := range signKeys {
+		rvList := recSign[k]
+		lvList, exists := liveSign[k]
+		if !exists {
+			return nil, s.refuse(refuseMissingOrExtraKey, fieldPath+"."+k)
+		}
+		if len(rvList) != len(lvList) {
+			return nil, s.refuse(refuseItemCount, fieldPath+"."+k)
+		}
+		lk := strings.ToLower(k)
+		for i := range rvList {
+			rv, lv := rvList[i], lvList[i]
+			if rv == lv {
+				continue
+			}
+			switch lk {
+			case "x-amz-date", "x-goog-date", "st", "se":
+				v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts)
+				if v == dynamicval.VerdictDifferent {
+					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
+				if v == dynamicval.VerdictUnclear {
+					sawUnclear = true
+					if unclearWhy == "" {
+						unclearWhy = reason
+					}
+				}
+			case "x-amz-credential", "x-goog-credential":
+				rParts := strings.Split(rv, "/")
+				lParts := strings.Split(lv, "/")
+				if len(rParts) != len(lParts) || len(rParts) < 2 {
+					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
+				for pi := range rParts {
+					if rParts[pi] == lParts[pi] {
+						continue
+					}
+					if pi != 1 {
+						return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+					}
+					v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k+".date", rParts[pi], lParts[pi], opts)
+					if v == dynamicval.VerdictDifferent {
+						return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+					}
+					if v == dynamicval.VerdictUnclear {
+						sawUnclear = true
+						if unclearWhy == "" {
+							unclearWhy = reason
+						}
+					}
+				}
+			case "x-amz-signature", "x-amz-security-token", "x-goog-signature", "sig":
+				v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts)
+				if v == dynamicval.VerdictDifferent {
+					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+				}
+				if v == dynamicval.VerdictUnclear {
+					sawUnclear = true
+					if unclearWhy == "" {
+						unclearWhy = reason
+					}
+				}
+			default:
+				// Fixed signing policy parameters (X-Amz-Expires, X-Amz-Algorithm,
+				// X-Amz-SignedHeaders, Azure sv/sp/sr/etc.) stay strict.
+				return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
+			}
+		}
+	}
+	if sawUnclear {
+		if !s.allowUnclear {
+			return nil, false
+		}
+		if unclearWhy == "" {
+			unclearWhy = "presigned query timestamp distance unclear"
+		}
+		s.noteUnclear(fieldPath, unclearWhy)
+	}
+	s.addField(fieldPath, "presigned")
+	return handled, true
 }
 
 func (s *dynamicEvalState) evalQueryDiffs(
@@ -1620,7 +1783,9 @@ func (s *dynamicEvalState) evalQueryDiffs(
 	for _, f := range queryDiffs {
 		lp := strings.ToLower(f.diff.Path)
 		qKey := strings.TrimPrefix(f.diff.Path, "query.")
-		if len(handledSigning) > 0 && (handledSigning[strings.ToLower(qKey)] || isPresignedQueryParamPath(lp)) {
+		if len(handledSigning) > 0 && (handledSigning[strings.ToLower(qKey)] ||
+			(handledSigning["x-amz-credential"] && strings.HasPrefix(lp, "query.x-amz-credential.")) ||
+			(handledSigning["x-goog-credential"] && strings.HasPrefix(lp, "query.x-goog-credential."))) {
 			s.addField(f.diff.Path, f.diff.Expected)
 			continue
 		}
@@ -2583,7 +2748,7 @@ func (s *dynamicEvalState) evalEmbeddedHTTPPart(prefix string, recBytes, liveByt
 			return s.refuse(refuseMeaningHeader, prefix+".header."+name)
 		case !sameHeaderValue(name, rv, lvs):
 			if name == "x-amz-copy-source" {
-				if !s.evalCopySourceHeader(context.Background(), rv, strings.Join(lvs, ","), opts, bindings) {
+				if !s.evalCopySourceHeader(s.ctx, rv, strings.Join(lvs, ","), opts, bindings) {
 					return false
 				}
 			} else {

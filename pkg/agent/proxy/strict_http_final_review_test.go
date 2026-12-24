@@ -584,6 +584,133 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "auth.local", "/v1/profile", "", "", map[string]string{"Authorization": "Bearer live-secret-token-b"})); st != http.StatusOK || b != `{"profile":"ok"}` {
 			t.Fatalf("secret-masked read from another test must be served: status=%d body=%q", st, b)
 		}
+
+		// Real enterprise secret masking (m.Noise anchored pattern without keployPII):
+		// two tests with two different live bearer tokens must both get the startup
+		// read, cross-test cold-cache read, and repeat GET cleanly.
+		mEntStart := makeDynHTTPMock("ent-startup-masked", http.MethodGet, "ent.local", "/v1/cfg", "", "", `{"ent":"cfg"}`, recAt.Add(-time.Minute))
+		mEntStart.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_abc"
+		mEntStart.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		mEntStart.TestModeInfo.Lifetime = models.LifetimeSession
+		mEntStart.TestModeInfo.IsFiltered = false
+		mEntStart.Noise = []string{`^REDACTED_abc$`}
+
+		mEntOther := makeDynHTTPMock("ent-other-masked", http.MethodGet, "ent.local", "/v1/account", "", "", `{"ent":"acct"}`, recAt.Add(3*time.Second))
+		mEntOther.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_abc"
+		mEntOther.Noise = []string{`^REDACTED_abc$`}
+
+		// Two-user masked-login conflict: test-1 Alice and test-2 Bob both recorded
+		// GET /v1/me with Bearer [REDACTED] and DIFFERENT bodies -> test-3 must
+		// refuse (never serve Bob's data to Alice).
+		mMeAlice := makeDynHTTPMock("me-alice-masked", http.MethodGet, "ent.local", "/v1/me", "", "", `{"user":"alice"}`, recAt.Add(4*time.Second))
+		mMeAlice.Spec.HTTPReq.Header["Authorization"] = "Bearer [REDACTED]"
+		mMeBob := makeDynHTTPMock("me-bob-masked", http.MethodGet, "ent.local", "/v1/me", "", "", `{"user":"bob"}`, recAt.Add(11*time.Second))
+		mMeBob.Spec.HTTPReq.Header["Authorization"] = "Bearer [REDACTED]"
+
+		mEntOwn1 := makeDynHTTPMock("ent-own-1", http.MethodGet, "ent.local", "/v1/health", "", "", `{"p":1}`, recAt.Add(16*time.Second))
+		mEntOwn2 := makeDynHTTPMock("ent-own-2", http.MethodGet, "ent.local", "/v1/ready", "", "", `{"p":2}`, recAt.Add(25*time.Second))
+
+		disk2, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget 2: %v", err)
+		}
+		t.Cleanup(func() { _ = disk2.Close() })
+		for _, m := range []*models.Mock{mEntStart, mEntOther, mMeAlice, mMeBob, mEntOwn1, mEntOwn2} {
+			if err := disk2.Add(m); err != nil {
+				t.Fatalf("disk2.Add(%s): %v", m.Name, err)
+			}
+		}
+		disk2.Finalize()
+
+		mm2 := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm2.Close)
+		mm2.ResetForReplaySession()
+		mm2.ArmSetFence()
+		mm2.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-ent-1", Start: recAt, End: recAt.Add(8 * time.Second)},
+			{TestCase: "tc-ent-2", Start: recAt.Add(10 * time.Second), End: recAt.Add(14 * time.Second)},
+			{TestCase: "tc-ent-3", Start: recAt.Add(15 * time.Second), End: recAt.Add(20 * time.Second)},
+			{TestCase: "tc-ent-4", Start: recAt.Add(22 * time.Second), End: recAt.Add(30 * time.Second)},
+		})
+		mm2.SetColdCacheSource(disk2.RangeKeysMeta)
+		mm2.SetColdCacheOwners(map[string]string{
+			mEntOther.Name: "tc-ent-1",
+			mMeAlice.Name:  "tc-ent-1",
+			mMeBob.Name:    "tc-ent-2",
+			mEntOwn1.Name:  "tc-ent-3",
+			mEntOwn2.Name:  "tc-ent-4",
+		}, []string{"tc-ent-1", "tc-ent-2", "tc-ent-3", "tc-ent-4"}, nil, false)
+		mm2.SetMocksWithWindow([]*models.Mock{mEntOwn1, mEntOwn2}, []*models.Mock{mEntStart}, models.BaseTime, recAt.Add(time.Hour))
+		mm2.ServeExactWorker([]string{mEntStart.Name})
+
+		// Test 3 with live-tok-1: startup read + repeat + cross-test cold-cache read served; ambiguous /v1/me refused.
+		mm2.ServeExactTest("tc-ent-3", []*models.Mock{mEntOwn1})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/cfg", "", "", map[string]string{"Authorization": "Bearer live-tok-1"})); st != http.StatusOK || b != `{"ent":"cfg"}` {
+			t.Fatalf("enterprise secret-masked startup read test 3: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/account", "", "", map[string]string{"Authorization": "Bearer live-tok-1"})); st != http.StatusOK || b != `{"ent":"acct"}` {
+			t.Fatalf("enterprise secret-masked cold-cache read test 3: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/me", "", "", map[string]string{"Authorization": "Bearer live-tok-1"})); st == http.StatusOK {
+			t.Fatalf("ambiguous two-user masked cold-cache /v1/me must be refused, got 200 body=%q", b)
+		}
+		// Test 4 with a different live-tok-2: startup read + repeat GET must NOT be blocked by test 3's token!
+		mm2.ServeExactTest("tc-ent-4", []*models.Mock{mEntOwn2})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/cfg", "", "", map[string]string{"Authorization": "Bearer live-tok-2"})); st != http.StatusOK || b != `{"ent":"cfg"}` {
+			t.Fatalf("enterprise secret-masked startup read test 4 (different live token): status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/cfg", "", "", map[string]string{"Authorization": "Bearer live-tok-2"})); st != http.StatusOK || b != `{"ent":"cfg"}` {
+			t.Fatalf("enterprise secret-masked startup repeat GET test 4: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("lookalike_claim_filed_under_live_call_not_recorded_read_and_write", func(t *testing.T) {
+		recDay := time.Now().UTC().Truncate(time.Second).AddDate(0, 0, -1)
+		D := recDay.Format("2006-01-02")
+		Dm1 := recDay.AddDate(0, 0, -1).Format("2006-01-02")
+		Dp1 := recDay.AddDate(0, 0, +1).Format("2006-01-02")
+
+		// Read: recorded [D->1, D-1->2], called [D+1, D] -> must return 1, 2 (and repeating D+1 gets 1).
+		mG1 := makeDynHTTPMock("day-get-1", http.MethodGet, "fx.local", "/r?d="+D, "", "", `{"day":1}`, recDay)
+		mG2 := makeDynHTTPMock("day-get-2", http.MethodGet, "fx.local", "/r?d="+Dm1, "", "", `{"day":2}`, recDay.Add(time.Millisecond))
+		mmG := stageFilledDynamicMM(t, "tc-live-repeat-get", []*models.Mock{mG1, mG2}, recDay)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmG, makeRawReq(http.MethodGet, "fx.local", "/r?d="+Dp1, "", "", nil)); st != http.StatusOK || b != `{"day":1}` {
+			t.Fatalf("GET D+1: status=%d body=%q, want 200 day:1", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmG, makeRawReq(http.MethodGet, "fx.local", "/r?d="+D, "", "", nil)); st != http.StatusOK || b != `{"day":2}` {
+			t.Fatalf("GET D (must not repeat m1 taken by D+1): status=%d body=%q, want 200 day:2", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmG, makeRawReq(http.MethodGet, "fx.local", "/r?d="+Dp1, "", "", nil)); st != http.StatusOK || b != `{"day":1}` {
+			t.Fatalf("GET D+1 repeat (same live call): status=%d body=%q, want 200 day:1", st, b)
+		}
+
+		// Write: recorded [D->1, D-1->2], called [D+1, D] -> must return 1, 2.
+		mP1 := makeDynHTTPMock("day-post-1", http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+D+`"}`, `{"day":1}`, recDay)
+		mP2 := makeDynHTTPMock("day-post-2", http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+Dm1+`"}`, `{"day":2}`, recDay.Add(time.Millisecond))
+		mmP := stageFilledDynamicMM(t, "tc-live-repeat-post", []*models.Mock{mP1, mP2}, recDay)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmP, makeRawReq(http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+Dp1+`"}`, nil)); st != http.StatusOK || b != `{"day":1}` {
+			t.Fatalf("POST D+1: status=%d body=%q, want 200 day:1", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmP, makeRawReq(http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+D+`"}`, nil)); st != http.StatusOK || b != `{"day":2}` {
+			t.Fatalf("POST D (must claim unused m2, not refuse as repeat of m1): status=%d body=%q, want 200 day:2", st, b)
+		}
+
+		// Write repeat of SAME live call D+1 must refuse while m2 stays unspent for D.
+		mR1 := makeDynHTTPMock("day-post-rep-1", http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+D+`"}`, `{"day":1}`, recDay)
+		mR2 := makeDynHTTPMock("day-post-rep-2", http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+Dm1+`"}`, `{"day":2}`, recDay.Add(time.Millisecond))
+		mmR := stageFilledDynamicMM(t, "tc-live-repeat-post-same", []*models.Mock{mR1, mR2}, recDay)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmR, makeRawReq(http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+Dp1+`"}`, nil)); st != http.StatusOK || b != `{"day":1}` {
+			t.Fatalf("POST D+1 #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmR, makeRawReq(http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+Dp1+`"}`, nil)); st == http.StatusOK {
+			t.Fatalf("POST D+1 #2 (same live call) must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmR, makeRawReq(http.MethodPost, "fx.local", "/q", "application/json", `{"d":"`+D+`"}`, nil)); st != http.StatusOK || b != `{"day":2}` {
+			t.Fatalf("POST D after refused D+1 repeat must still claim m2: status=%d body=%q", st, b)
+		}
 	})
 
 	t.Run("three_simultaneous_parallel_get_d1_d1_d2", func(t *testing.T) {
@@ -630,8 +757,8 @@ func TestStrictHTTP_SignedBodyURLReorderedQueryEmbeddedHeadersAndEnvCopySource(t
 	const (
 		recUUID  = "11111111-1111-4111-8111-111111111111"
 		liveUUID = "22222222-2222-4222-8222-222222222222"
-		recSig   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		liveSig  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		recSig   = "3f8a1c429c2d4b7e8a516d4e2f90a1b24c6d8e0f1a2b3c4d5e6f7a8b9c0d1e2f"
+		liveSig  = "7e4c9b182a9b4d1f9c835b7a1e30c4d56e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b"
 	)
 
 	nowAt := time.Now().UTC().Truncate(time.Second)
@@ -755,6 +882,47 @@ func TestStrictHTTP_SignedBodyURLReorderedQueryEmbeddedHeadersAndEnvCopySource(t
 	<-done2
 	if err == nil && resp2.StatusCode == http.StatusOK {
 		t.Fatalf("piiSuppressed fallback must respect SchemaNoiseStrict=true and not run dynamicval, got 200")
+	}
+
+	// 7. Signed body URLs with signing times at another distance from the clock
+	// (Azure SAS se 20 minutes off, hour-rounded S3 X-Amz-Date) must be served
+	// with a notice, while changed X-Amz-Expires stays refused.
+	sasRecExp := recAt.Add(15 * time.Minute).Format(time.RFC3339)
+	sasLiveExp := nowAt.Add(35 * time.Minute).Format(time.RFC3339)
+	recSAS := fmt.Sprintf("https://acct.blob.core.windows.net/exports/%s.csv?sv=2022-11-02&sp=r&se=%s&sig=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%%3D", recUUID, sasRecExp)
+	liveSAS := fmt.Sprintf("https://acct.blob.core.windows.net/exports/%s.csv?sv=2022-11-02&sp=r&se=%s&sig=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB%%3D", liveUUID, sasLiveExp)
+	mSASDrift := makeDynHTTPMock("sas-se-20m", http.MethodPost, "hooks.local", "/v1/sas-link", "application/json",
+		fmt.Sprintf(`{"url":%q}`, recSAS), `{"sas":"ok"}`, recAt.Add(8*time.Second))
+
+	hourRec := recAt.Truncate(time.Hour)
+	hourLive := nowAt.Add(-40 * time.Minute).Truncate(time.Hour)
+	recS3Hr := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+		recUUID, hourRec.Format("20060102"), hourRec.Format("20060102T150405Z"), recSig)
+	liveS3Hr := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+		liveUUID, hourLive.Format("20060102"), hourLive.Format("20060102T150405Z"), liveSig)
+	badS3HrExp := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+		liveUUID, hourLive.Format("20060102"), hourLive.Format("20060102T150405Z"), liveSig)
+	mS3Hr := makeDynHTTPMock("s3-hour-rounded", http.MethodPost, "hooks.local", "/v1/s3-hour", "application/json",
+		fmt.Sprintf(`{"url":%q}`, recS3Hr), `{"s3":"hour"}`, recAt.Add(9*time.Second))
+
+	// 8. Large (>= 32 KiB) streaming plain JSON body with array length mismatch
+	// must be refused (arrayCount flag propagated in streamDiffJSONSpan).
+	pad35k := string(bytes.Repeat([]byte("a"), 36000))
+	mBigArr := makeDynHTTPMock("big-json-arr-count", http.MethodPost, "hooks.local", "/v1/big-arr", "application/json",
+		fmt.Sprintf(`{"pad":%q,"items":[1,2]}`, pad35k), `{"big":"ok"}`, recAt.Add(10*time.Second))
+
+	mmExtra := stageFilledDynamicMM(t, "tc-signed-drift-and-big-arr", []*models.Mock{mSASDrift, mS3Hr, mBigArr}, recAt)
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmExtra, makeRawReq(http.MethodPost, "hooks.local", "/v1/sas-link", "application/json", fmt.Sprintf(`{"url":%q}`, liveSAS), nil)); st != http.StatusOK || b != `{"sas":"ok"}` {
+		t.Fatalf("Azure SAS URL with se 20m off must be served with notice: status=%d body=%q", st, b)
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mmExtra, makeRawReq(http.MethodPost, "hooks.local", "/v1/s3-hour", "application/json", fmt.Sprintf(`{"url":%q}`, badS3HrExp), nil)); st == http.StatusOK {
+		t.Fatalf("hour-rounded S3 URL with changed X-Amz-Expires must stay refused")
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmExtra, makeRawReq(http.MethodPost, "hooks.local", "/v1/s3-hour", "application/json", fmt.Sprintf(`{"url":%q}`, liveS3Hr), nil)); st != http.StatusOK || b != `{"s3":"hour"}` {
+		t.Fatalf("hour-rounded S3 X-Amz-Date URL must be served with notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmExtra, makeRawReq(http.MethodPost, "hooks.local", "/v1/big-arr", "application/json", fmt.Sprintf(`{"pad":%q,"items":[1,2,3]}`, pad35k), nil)); st == http.StatusOK {
+		t.Fatalf("large (>=32 KiB) JSON body with different array length must be refused, got 200 body=%q", b)
 	}
 
 	_ = logs.Len()

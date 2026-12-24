@@ -133,10 +133,15 @@ func headerRankCandidateFor(live destination, liveH map[string]string, m *models
 		return c
 	}
 	recHdr := m.Spec.HTTPReq.Header
-	hasExemptMeta := len(m.Spec.Variables) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0
+	hasExemptMeta := len(m.Spec.Variables) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || mockMadeWithPIIMasking(m)
 	var k strictKnown
-	if hasExemptMeta {
-		k = newStrictKnown(m, n, nil)
+	var kInit bool
+	ensureKnown := func() strictKnown {
+		if !kInit {
+			k = newStrictKnown(m, n, nil)
+			kInit = true
+		}
+		return k
 	}
 	matchedLiveKeys := 0
 	for hk, rv := range recHdr {
@@ -151,8 +156,8 @@ func headerRankCandidateFor(live destination, liveH map[string]string, m *models
 		matchedLiveKeys++
 		if models.IsRequestLoginHeader(lk) {
 			exempt := len(n.headerPats[lk]) > 0
-			if !exempt && hasExemptMeta {
-				exempt = isLoginHeaderExempt(m, k, lk, rv, n)
+			if !exempt && (hasExemptMeta || lk == "authorization" || strings.Contains(rv, "[REDACTED]")) {
+				exempt = isLoginHeaderExempt(m, ensureKnown(), lk, rv, n)
 			}
 			if !exempt {
 				if rv == lv {
