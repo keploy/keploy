@@ -197,7 +197,7 @@ func matchParsedTimestamps(recTime, liveTime time.Time, fmtKind tsFormat, recAt,
 	// for clock rounding at replay time.
 	if !withinDuration(recOffset, signDeadZone) || !withinDuration(liveOffset, signDeadZone) {
 		if !sameOffsetSign(recOffset, liveOffset) {
-			if !(recOffset < 0 && liveOffset >= 0 && liveOffset <= signDeadZone) {
+			if recOffset >= 0 || liveOffset < 0 || liveOffset > signDeadZone {
 				return false
 			}
 		}

@@ -448,9 +448,9 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 			return KindNone, false
 		}
 		if !checkEmbeddedIDTimestamps(innerKind, recMid, liveMid, opts) {
-			if !(innerKind == KindObjectID && !isObjectIDNearClockOnEitherSide(recMid, liveMid, opts) &&
-				allowsHexIDByContext(opts) && isHexIDPairAllowed(recMid, liveMid) &&
-				commonPrefixLen(recMid, liveMid)+commonSuffixLen(recMid, liveMid) < len(recMid)/2) {
+			if innerKind != KindObjectID || isObjectIDNearClockOnEitherSide(recMid, liveMid, opts) ||
+				!allowsHexIDByContext(opts) || !isHexIDPairAllowed(recMid, liveMid) ||
+				commonPrefixLen(recMid, liveMid)+commonSuffixLen(recMid, liveMid) >= len(recMid)/2 {
 				return KindNone, false
 			}
 		}
@@ -4558,7 +4558,7 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	//   (except 15-19 digit snowflakes in non-time fields, which numerically
 	//   overlap unix nano).
 	if !opts.IndexIncomplete && !opts.RecordedAt.IsZero() && looksLikeTimestampPair(recVal, liveVal) {
-		if !(isUnsignedSnowflakeLike(recVal) && isUnsignedSnowflakeLike(liveVal) && !isTimeFieldName(opts.FieldName)) {
+		if !isUnsignedSnowflakeLike(recVal) || !isUnsignedSnowflakeLike(liveVal) || isTimeFieldName(opts.FieldName) {
 			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
 	}
