@@ -34,6 +34,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -4647,6 +4648,16 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if isCommaSeparatedShortNumbersPermutation(recVal, liveVal) {
 		return VerdictUnclear, KindNone, "reordered comma-separated number list"
 	}
+	// (1c) Ephemeral container/pod addresses (private RFC1918/CGNAT/ULA IPs or
+	// Kubernetes pod hostnames, optionally with :port, or URLs whose only
+	// difference is that host[:port]) stay VerdictUnclear even if seen in an
+	// earlier DNS or Consul response.
+	if isEphemeralContainerAddressPair(recVal, liveVal) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "ephemeral container or pod address"
+	}
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation which passes through recognized matching below.
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
@@ -5239,13 +5250,234 @@ func cloudRegionBase(s string) (string, bool) {
 }
 
 func isFiscalQuarter(s string) bool {
-	_, _, _, _, ok := parseYearQuarter(s)
-	return ok
+	return len(s) == 6 && (s[0] == '1' || s[0] == '2') && isShortDigits(s[:4], 4) &&
+		(s[4] == 'Q' || s[4] == 'q') && s[5] >= '1' && s[5] <= '4'
 }
 
-func isISOWeekToken(s string) bool {
-	_, _, _, _, ok := parseYearISOWeek(s)
-	return ok
+type ephemeralAddrKind uint8
+
+const (
+	ephemeralAddrNone ephemeralAddrKind = iota
+	ephemeralAddrIP
+	ephemeralAddrPodName
+	ephemeralAddrPodDNS
+)
+
+func isValidTCPPortStr(p string) bool {
+	if len(p) == 0 || len(p) > 5 || p[0] == '0' {
+		return false
+	}
+	v := 0
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		v = v*10 + int(c-'0')
+	}
+	return v >= 1 && v <= 65535
+}
+
+func splitOptionalHostPort(s string) (host string, hasPort bool, ok bool) {
+	if s == "" || len(s) > 255 || strings.ContainsAny(s, " \t\r\n/@?#\\") {
+		return "", false, false
+	}
+	if s[0] == '[' {
+		end := strings.IndexByte(s, ']')
+		if end < 2 {
+			return "", false, false
+		}
+		host = s[1:end]
+		rest := s[end+1:]
+		if rest == "" {
+			return host, false, true
+		}
+		if rest[0] != ':' || !isValidTCPPortStr(rest[1:]) {
+			return "", false, false
+		}
+		return host, true, true
+	}
+	if strings.Count(s, ":") == 1 {
+		idx := strings.IndexByte(s, ':')
+		if idx == 0 || !isValidTCPPortStr(s[idx+1:]) {
+			return "", false, false
+		}
+		return s[:idx], true, true
+	}
+	return s, false, true
+}
+
+func isPrivateContainerAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		b := addr.As4()
+		return b[0] == 10 ||
+			(b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+			(b[0] == 192 && b[1] == 168) ||
+			(b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+	}
+	if addr.Is6() {
+		b := addr.As16()
+		return b[0] == 0xfd
+	}
+	return false
+}
+
+func isLowerDNSLabel(s string) bool {
+	if len(s) == 0 || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerAlnum(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasLowerAndDigit(s string) bool {
+	hasLetter, hasDigit := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			hasLetter = true
+		} else if c >= '0' && c <= '9' {
+			hasDigit = true
+		} else {
+			return false
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+func parseEphemeralContainerHostPort(s string) (kind ephemeralAddrKind, group string, hasPort bool, ok bool) {
+	host, hp, valid := splitOptionalHostPort(s)
+	if !valid {
+		return ephemeralAddrNone, "", false, false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isPrivateContainerAddr(addr) {
+			return ephemeralAddrIP, "", hp, true
+		}
+		return ephemeralAddrNone, "", false, false
+	}
+	h := strings.ToLower(host)
+	// Form A: *.pod.cluster.local (e.g. 10-244-1-15.default.pod.cluster.local).
+	const podClusterSuffix = ".pod.cluster.local"
+	if strings.HasSuffix(h, podClusterSuffix) && len(h) > len(podClusterSuffix) {
+		labels := strings.Split(h, ".")
+		for _, lbl := range labels {
+			if !isLowerDNSLabel(lbl) {
+				return ephemeralAddrNone, "", false, false
+			}
+		}
+		dot := strings.IndexByte(h, '.')
+		return ephemeralAddrPodDNS, h[dot+1:], hp, true
+	}
+	// Form B: Kubernetes Deployment/ReplicaSet pod hostname
+	// <name>-<hash>-<5char> (bare or under .cluster.local).
+	label0 := h
+	domain := ""
+	if dot := strings.IndexByte(h, '.'); dot >= 0 {
+		if !strings.HasSuffix(h, ".cluster.local") {
+			return ephemeralAddrNone, "", false, false
+		}
+		label0 = h[:dot]
+		domain = h[dot+1:]
+		for _, lbl := range strings.Split(domain, ".") {
+			if !isLowerDNSLabel(lbl) {
+				return ephemeralAddrNone, "", false, false
+			}
+		}
+	}
+	if !isLowerDNSLabel(label0) {
+		return ephemeralAddrNone, "", false, false
+	}
+	idx2 := strings.LastIndexByte(label0, '-')
+	if idx2 <= 0 {
+		return ephemeralAddrNone, "", false, false
+	}
+	tail := label0[idx2+1:]
+	if len(tail) != 5 || !isLowerAlnum(tail) {
+		return ephemeralAddrNone, "", false, false
+	}
+	rest := label0[:idx2]
+	idx1 := strings.LastIndexByte(rest, '-')
+	if idx1 <= 0 {
+		return ephemeralAddrNone, "", false, false
+	}
+	mid := rest[idx1+1:]
+	if len(mid) < 5 || len(mid) > 10 || !hasLowerAndDigit(mid) {
+		return ephemeralAddrNone, "", false, false
+	}
+	name := rest[:idx1]
+	if !isLowerDNSLabel(name) {
+		return ephemeralAddrNone, "", false, false
+	}
+	return ephemeralAddrPodName, name + "|" + domain, hp, true
+}
+
+func isEphemeralContainerAddressToken(s string) bool {
+	if _, _, _, ok := parseEphemeralContainerHostPort(s); ok {
+		return true
+	}
+	if strings.Contains(s, "://") && len(s) <= 2048 {
+		if u, err := url.Parse(s); err == nil && u.Scheme != "" && u.Host != "" {
+			if _, _, _, ok := parseEphemeralContainerHostPort(u.Host); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isEphemeralContainerAddressPair(recVal, liveVal string) bool {
+	if rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(recVal); ok1 {
+		if lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(liveVal); ok2 {
+			return rk == lk && rg == lg && rPort == lPort
+		}
+		return false
+	}
+	if !strings.Contains(recVal, "://") || !strings.Contains(liveVal, "://") {
+		return false
+	}
+	if len(recVal) > 2048 || len(liveVal) > 2048 {
+		return false
+	}
+	ru, err1 := url.Parse(recVal)
+	lu, err2 := url.Parse(liveVal)
+	if err1 != nil || err2 != nil || ru.Scheme == "" || lu.Scheme == "" || ru.Host == "" || lu.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ru.Scheme, lu.Scheme) ||
+		ru.User.String() != lu.User.String() ||
+		ru.Path != lu.Path ||
+		ru.RawPath != lu.RawPath ||
+		ru.RawQuery != lu.RawQuery ||
+		ru.Fragment != lu.Fragment ||
+		ru.Host == lu.Host {
+		return false
+	}
+	rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(ru.Host)
+	lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(lu.Host)
+	return ok1 && ok2 && rk == lk && rg == lg && rPort == lPort
 }
 
 func isCurrencyAmount(s string) bool {
@@ -5516,9 +5748,6 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 	if isFiscalQuarter(recVal) && isFiscalQuarter(liveVal) {
 		return true
 	}
-	if isISOWeekToken(recVal) && isISOWeekToken(liveVal) {
-		return true
-	}
 	if isDifferentCommaSeparatedShortNumbersPair(recVal, liveVal) {
 		return true
 	}
@@ -5595,94 +5824,6 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	return false
 }
 
-func tokenizeJSONScalarsForLimit(s string) map[string]string {
-	out := make(map[string]string, 16)
-	// Keep ALL non-empty tokens (>= 1 byte) split on JSON structural delimiters
-	// so short numbers (100/250), booleans (true/false), and short words
-	// (USD/EUR/alice/bob) are never dropped at the recursion/key cap.
-	fields := strings.FieldsFunc(s, func(r rune) bool {
-		switch r {
-		case '{', '}', '[', ']', ':', ',', '"', ' ', '\t', '\r', '\n':
-			return true
-		}
-		return false
-	})
-	for _, tok := range fields {
-		if tok == "" {
-			continue
-		}
-		key := strings.ToLower(tok)
-		if _, exists := out[key]; !exists {
-			out[key] = tok
-		}
-	}
-	extractKnownTokens(s, false, func(tok string) {
-		if tok == "" {
-			return
-		}
-		key := strings.ToLower(tok)
-		if _, exists := out[key]; !exists {
-			out[key] = tok
-		}
-	})
-	return out
-}
-
-func jsonLimitCompareAsText(rv, lv any, opts Options) bool {
-	rb, err1 := json.Marshal(rv)
-	lb, err2 := json.Marshal(lv)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	rs, ls := string(rb), string(lb)
-	if rs == ls {
-		return false
-	}
-	rToks := tokenizeJSONScalarsForLimit(rs)
-	lToks := tokenizeJSONScalarsForLimit(ls)
-	var rDiff, lDiff []string
-	for key, tok := range rToks {
-		if _, same := lToks[key]; !same {
-			if isKnownRec(opts, tok) {
-				return true
-			}
-			rDiff = append(rDiff, tok)
-		}
-	}
-	for key, tok := range lToks {
-		if _, same := rToks[key]; !same {
-			if isKnownLive(opts, tok) {
-				return true
-			}
-			lDiff = append(lDiff, tok)
-		}
-	}
-	for _, rt := range rDiff {
-		if isPlainNumber(rt) || rt == "true" || rt == "false" {
-			return true
-		}
-	}
-	for _, lt := range lDiff {
-		if isPlainNumber(lt) || lt == "true" || lt == "false" {
-			return true
-		}
-	}
-	rHasWord, lHasWord := false, false
-	for _, rt := range rDiff {
-		if isStrictPlainWords(rt) {
-			rHasWord = true
-			break
-		}
-	}
-	for _, lt := range lDiff {
-		if isStrictPlainWords(lt) {
-			lHasWord = true
-			break
-		}
-	}
-	return rHasWord && lHasWord
-}
-
 func jsonTextHasDifferentLeaf(recVal, liveVal string, opts Options, isTokenClaims, skipVolatileKnown bool, depth int) bool {
 	var recAny, liveAny any
 	rDec := json.NewDecoder(strings.NewReader(recVal))
@@ -5700,7 +5841,7 @@ func jsonTextHasDifferentLeaf(recVal, liveVal string, opts Options, isTokenClaim
 
 func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isTokenClaims, skipVolatileKnown bool, depth int) bool {
 	if depth > 32 {
-		return jsonLimitCompareAsText(rv, lv, opts)
+		return false
 	}
 	switch r := rv.(type) {
 	case map[string]any:
@@ -5709,7 +5850,7 @@ func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isT
 			return true
 		}
 		if len(r) > 4096 || len(l) > 4096 {
-			return jsonLimitCompareAsText(rv, lv, opts)
+			return false
 		}
 		for k, rChild := range r {
 			lChild, exists := l[k]

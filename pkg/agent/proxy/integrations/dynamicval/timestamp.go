@@ -364,28 +364,84 @@ func isNonCompactPlainDate(s string) bool {
 	return dk != plainDateNone && dk != plainDateCompact
 }
 
-// isAdditionalNumericDate recognizes slash/dash/dot numeric calendar dates not
-// in plainDateKind (US MM/DD/YYYY, DD-MM-YYYY, MM-DD-YYYY, YYYY/MM/DD,
-// MM.DD.YYYY) so recorded KnownSet skips them without changing MatchTimestamp.
+func daysInCalendarMonth(y, m int) int {
+	switch m {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (y%4 == 0 && y%100 != 0) || y%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 0
+	}
+}
+
+func isValidCalendarYMD(y, m, d int) bool {
+	return y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= daysInCalendarMonth(y, m)
+}
+
+func parseSmallASCIIInt(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 4 {
+		return 0, false
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int(c-'0')
+	}
+	return v, true
+}
+
+// isAdditionalNumericDate recognizes slash/dash/dot numeric calendar dates
+// (padded or unpadded, e.g. 1/2/2027, 12/25/2026, 25-12-2026, 2026/12/25,
+// 1.2.2027) with strict calendar bounds so recorded KnownSet skips them
+// without changing MatchTimestamp.
 func isAdditionalNumericDate(s string) bool {
-	if len(s) != 10 {
+	if len(s) < 8 || len(s) > 10 {
 		return false
 	}
-	check := func(layout string) bool {
-		t, err := time.Parse(layout, s)
-		return err == nil && t.Year() >= 1900 && t.Year() <= 2150
+	var sep byte
+	idx1, idx2 := -1, -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '/' || c == '-' || c == '.' {
+			if idx1 < 0 {
+				sep = c
+				idx1 = i
+			} else if idx2 < 0 {
+				if c != sep {
+					return false
+				}
+				idx2 = i
+			} else {
+				return false
+			}
+		} else if c < '0' || c > '9' {
+			return false
+		}
 	}
-	if s[2] == '/' && s[5] == '/' {
-		return check("01/02/2006")
+	if idx1 <= 0 || idx2 <= idx1+1 || idx2 >= len(s)-1 {
+		return false
 	}
-	if s[2] == '-' && s[5] == '-' {
-		return check("02-01-2006") || check("01-02-2006")
+	p0, p1, p2 := s[:idx1], s[idx1+1:idx2], s[idx2+1:]
+	n0, ok0 := parseSmallASCIIInt(p0)
+	n1, ok1 := parseSmallASCIIInt(p1)
+	n2, ok2 := parseSmallASCIIInt(p2)
+	if !ok0 || !ok1 || !ok2 {
+		return false
 	}
-	if s[4] == '/' && s[7] == '/' {
-		return check("2006/01/02")
+	if len(p0) == 4 && (len(p1) == 1 || len(p1) == 2) && (len(p2) == 1 || len(p2) == 2) {
+		return isValidCalendarYMD(n0, n1, n2)
 	}
-	if s[2] == '.' && s[5] == '.' {
-		return check("01.02.2006")
+	if (len(p0) == 1 || len(p0) == 2) && (len(p1) == 1 || len(p1) == 2) && len(p2) == 4 {
+		return isValidCalendarYMD(n2, n0, n1) || isValidCalendarYMD(n2, n1, n0)
 	}
 	return false
 }
@@ -453,6 +509,18 @@ func parseCompactYearMonth(s string) (year, month int, ok bool) {
 		return 0, 0, false
 	}
 	return y, m, true
+}
+
+func parseCompactYearWeek(s string) (year, week int, ok bool) {
+	if len(s) != 6 || !isAllDigits(s) {
+		return 0, 0, false
+	}
+	y, err1 := strconv.Atoi(s[:4])
+	w, err2 := strconv.Atoi(s[4:])
+	if err1 != nil || err2 != nil || y < 1900 || y > 2150 || w < 1 || w > 53 {
+		return 0, 0, false
+	}
+	return y, w, true
 }
 
 func parseYearQuarter(s string) (year, quarter int, sep, qChar byte, ok bool) {
@@ -538,6 +606,27 @@ const (
 	bareCalendarUnitWeek
 )
 
+func isCalendarIndexSuffix(w string) bool {
+	switch w {
+	case "num", "number", "no", "idx", "index":
+		return true
+	}
+	return false
+}
+
+func isCalendarShortUnitPrefix(w string) bool {
+	switch w {
+	case "date", "cal", "calendar", "birth", "dob", "exp", "expiry", "expiration",
+		"start", "end", "from", "to", "begin", "due", "bill", "billing", "invoice",
+		"report", "period", "fiscal", "tax", "pay", "payment", "issue", "issued",
+		"valid", "effective", "created", "updated", "event", "order", "ship",
+		"delivery", "run", "current", "target", "next", "prev", "previous", "last",
+		"local", "utc", "iso", "card", "month", "day", "year":
+		return true
+	}
+	return false
+}
+
 func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
 	leaf := leafFieldName(fieldName)
 	if leaf == "" {
@@ -547,32 +636,50 @@ func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
 	if len(words) == 0 {
 		return bareCalendarUnitNone
 	}
-	for i := 0; i+2 < len(words); i++ {
-		if words[i+1] == "of" {
-			switch {
-			case words[i] == "day" && words[i+2] == "month":
-				return bareCalendarUnitDay
-			case words[i] == "day" && (words[i+2] == "week" || words[i+2] == "year"):
-				return bareCalendarUnitNone
-			case words[i] == "month" && words[i+2] == "year":
-				return bareCalendarUnitMonth
-			case words[i] == "week" && words[i+2] == "year":
-				return bareCalendarUnitWeek
-			}
+	// Reject weekday compounds ("week_day", "weekDay", "week-day", "weekday").
+	for i, w := range words {
+		if w == "weekday" || w == "weekdays" {
+			return bareCalendarUnitNone
+		}
+		if w == "week" && i+1 < len(words) && words[i+1] == "day" {
+			return bareCalendarUnitNone
 		}
 	}
-	unit := bareCalendarUnitNone
-	for _, w := range words {
-		switch w {
-		case "month", "months", "mm":
-			unit = bareCalendarUnitMonth
-		case "day", "days", "dd", "mday":
-			unit = bareCalendarUnitDay
-		case "week", "weeks", "ww":
-			unit = bareCalendarUnitWeek
+	n := len(words)
+	effLen := n
+	if effLen >= 2 && isCalendarIndexSuffix(words[effLen-1]) {
+		effLen--
+	}
+	if effLen >= 3 && words[effLen-2] == "of" {
+		switch {
+		case words[effLen-3] == "day" && words[effLen-1] == "month":
+			return bareCalendarUnitDay
+		case words[effLen-3] == "day" && (words[effLen-1] == "week" || words[effLen-1] == "year"):
+			return bareCalendarUnitNone
+		case words[effLen-3] == "month" && words[effLen-1] == "year":
+			return bareCalendarUnitMonth
+		case words[effLen-3] == "week" && words[effLen-1] == "year":
+			return bareCalendarUnitWeek
 		}
 	}
-	return unit
+	last := words[effLen-1]
+	switch last {
+	case "month":
+		return bareCalendarUnitMonth
+	case "day", "mday":
+		return bareCalendarUnitDay
+	case "week":
+		return bareCalendarUnitWeek
+	case "mm":
+		if effLen == n && (n == 1 || isCalendarShortUnitPrefix(words[n-2])) {
+			return bareCalendarUnitMonth
+		}
+	case "dd":
+		if effLen == n && (n == 1 || isCalendarShortUnitPrefix(words[n-2])) {
+			return bareCalendarUnitDay
+		}
+	}
+	return bareCalendarUnitNone
 }
 
 func shiftYearMonth(y, m, delta int) (int, int) {
@@ -590,33 +697,35 @@ func calendarYearWeek(t time.Time) (int, int) {
 	return t.Year(), (t.YearDay()+int(jan1.Weekday())-1)/7 + 1
 }
 
-func clockToleranceSamples(t time.Time) [3]time.Time {
-	u := t.UTC()
-	return [3]time.Time{u.Add(-24 * time.Hour), u, u.Add(24 * time.Hour)}
-}
-
 // isCalendarPeriodClockPair reports whether recVal and liveVal are the same
-// calendar period format (4-digit year, compact YYYYMM, quarter YYYYQ#/YYYY-Q#,
-// week YYYYW##/YYYY-W##, or bare month/day/week under an explicit field name)
-// and match the SAME offset (-1, 0, or +1) relative to opts.RecordedAt (±1 day
-// timezone tolerance) and now (±1 day timezone tolerance).
+// calendar period format (4-digit year, compact YYYYMM, compact YYYYWW,
+// quarter YYYYQ#/YYYY-Q#, week YYYYW##/YYYY-W##, or bare month/day/week under
+// an explicit field name) and match the SAME offset (-1, 0, or +1) relative to
+// opts.RecordedAt and now under one consistent timezone (or their declared
+// locations when different).
 func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 	if opts.RecordedAt.IsZero() {
 		return false
 	}
+	origNowLoc := time.Local
 	now := opts.Now
 	if now.IsZero() {
-		now = time.Now()
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
 	}
-	recSamples := clockToleranceSamples(opts.RecordedAt)
-	liveSamples := clockToleranceSamples(now)
+	locs := candidateTimezonesWithOffsets(opts.RecordedAt.Location(), origNowLoc)
+	checkDifferentDeclared := opts.RecordedAt.Location() != now.Location()
 	deltas := [3]int{0, -1, 1}
 
-	matchAnySample := func(samples [3]time.Time, pred func(time.Time) bool) bool {
-		for _, s := range samples {
-			if pred(s) {
+	matchConsistentClock := func(pred func(recT, liveT time.Time) bool) bool {
+		for _, loc := range locs {
+			if pred(opts.RecordedAt.In(loc), now.In(loc)) {
 				return true
 			}
+		}
+		if checkDifferentDeclared && pred(opts.RecordedAt, now) {
+			return true
 		}
 		return false
 	}
@@ -624,30 +733,56 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 	// 1. 4-digit year ("2026" vs "2027").
 	if ry, ok1 := parseCalendarYear(recVal); ok1 {
 		if ly, ok2 := parseCalendarYear(liveVal); ok2 {
-			for _, d := range deltas {
-				if matchAnySample(recSamples, func(t time.Time) bool { return t.Year()+d == ry }) &&
-					matchAnySample(liveSamples, func(t time.Time) bool { return t.Year()+d == ly }) {
-					return true
+			return matchConsistentClock(func(recT, liveT time.Time) bool {
+				for _, d := range deltas {
+					if recT.Year()+d == ry && liveT.Year()+d == ly {
+						return true
+					}
 				}
-			}
+				return false
+			})
 		}
 		return false
 	}
 
-	// 2. Compact year-month ("202612" vs "202701").
+	// 2. Compact year-month ("202612" vs "202701") and 6-digit MySQL YEARWEEK
+	//    ("202652" vs "202701"). Check YYYYMM first, then fall through to
+	//    YYYYWW so cross-year pairs like "202701" vs "202652" match both ways.
 	if ry, rm, ok1 := parseCompactYearMonth(recVal); ok1 {
 		if ly, lm, ok2 := parseCompactYearMonth(liveVal); ok2 {
-			for _, d := range deltas {
-				if matchAnySample(recSamples, func(t time.Time) bool {
-					sy, sm := shiftYearMonth(t.Year(), int(t.Month()), d)
-					return sy == ry && sm == rm
-				}) && matchAnySample(liveSamples, func(t time.Time) bool {
-					sy, sm := shiftYearMonth(t.Year(), int(t.Month()), d)
-					return sy == ly && sm == lm
-				}) {
-					return true
+			if matchConsistentClock(func(recT, liveT time.Time) bool {
+				for _, d := range deltas {
+					rsy, rsm := shiftYearMonth(recT.Year(), int(recT.Month()), d)
+					lsy, lsm := shiftYearMonth(liveT.Year(), int(liveT.Month()), d)
+					if rsy == ry && rsm == rm && lsy == ly && lsm == lm {
+						return true
+					}
 				}
+				return false
+			}) {
+				return true
 			}
+		}
+	}
+	if ry, rw, ok1 := parseCompactYearWeek(recVal); ok1 {
+		if ly, lw, ok2 := parseCompactYearWeek(liveVal); ok2 {
+			return matchConsistentClock(func(recT, liveT time.Time) bool {
+				for _, d := range deltas {
+					rShifted := recT.AddDate(0, 0, d*7)
+					lShifted := liveT.AddDate(0, 0, d*7)
+					riY, riW := rShifted.ISOWeek()
+					liY, liW := lShifted.ISOWeek()
+					if riY == ry && riW == rw && liY == ly && liW == lw {
+						return true
+					}
+					rcY, rcW := calendarYearWeek(rShifted)
+					lcY, lcW := calendarYearWeek(lShifted)
+					if rcY == ry && rcW == rw && lcY == ly && lcW == lw {
+						return true
+					}
+				}
+				return false
+			})
 		}
 		return false
 	}
@@ -655,17 +790,16 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 	// 3. Quarter ("2026Q4" vs "2027Q1", "2026-Q4" vs "2027-Q1", etc.).
 	if ry, rq, rSep, rQ, ok1 := parseYearQuarter(recVal); ok1 {
 		if ly, lq, lSep, lQ, ok2 := parseYearQuarter(liveVal); ok2 && rSep == lSep && rQ == lQ {
-			for _, d := range deltas {
-				if matchAnySample(recSamples, func(t time.Time) bool {
-					sy, sq := shiftYearQuarter(t.Year(), (int(t.Month())-1)/3+1, d)
-					return sy == ry && sq == rq
-				}) && matchAnySample(liveSamples, func(t time.Time) bool {
-					sy, sq := shiftYearQuarter(t.Year(), (int(t.Month())-1)/3+1, d)
-					return sy == ly && sq == lq
-				}) {
-					return true
+			return matchConsistentClock(func(recT, liveT time.Time) bool {
+				for _, d := range deltas {
+					rsy, rsq := shiftYearQuarter(recT.Year(), (int(recT.Month())-1)/3+1, d)
+					lsy, lsq := shiftYearQuarter(liveT.Year(), (int(liveT.Month())-1)/3+1, d)
+					if rsy == ry && rsq == rq && lsy == ly && lsq == lq {
+						return true
+					}
 				}
-			}
+				return false
+			})
 		}
 		return false
 	}
@@ -673,27 +807,23 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 	// 4. Week ("2026W52" vs "2027W01", "2026-W52" vs "2027-W01", etc.).
 	if ry, rw, rSep, rW, ok1 := parseYearISOWeek(recVal); ok1 {
 		if ly, lw, lSep, lW, ok2 := parseYearISOWeek(liveVal); ok2 && rSep == lSep && rW == lW {
-			for _, d := range deltas {
-				shift := time.Duration(d) * 7 * 24 * time.Hour
-				if matchAnySample(recSamples, func(t time.Time) bool {
-					sy, sw := t.Add(shift).ISOWeek()
-					return sy == ry && sw == rw
-				}) && matchAnySample(liveSamples, func(t time.Time) bool {
-					sy, sw := t.Add(shift).ISOWeek()
-					return sy == ly && sw == lw
-				}) {
-					return true
+			return matchConsistentClock(func(recT, liveT time.Time) bool {
+				for _, d := range deltas {
+					rShifted := recT.AddDate(0, 0, d*7)
+					lShifted := liveT.AddDate(0, 0, d*7)
+					riY, riW := rShifted.ISOWeek()
+					liY, liW := lShifted.ISOWeek()
+					if riY == ry && riW == rw && liY == ly && liW == lw {
+						return true
+					}
+					rcY, rcW := calendarYearWeek(rShifted)
+					lcY, lcW := calendarYearWeek(lShifted)
+					if rcY == ry && rcW == rw && lcY == ly && lcW == lw {
+						return true
+					}
 				}
-				if matchAnySample(recSamples, func(t time.Time) bool {
-					sy, sw := calendarYearWeek(t.Add(shift))
-					return sy == ry && sw == rw
-				}) && matchAnySample(liveSamples, func(t time.Time) bool {
-					sy, sw := calendarYearWeek(t.Add(shift))
-					return sy == ly && sw == lw
-				}) {
-					return true
-				}
-			}
+				return false
+			})
 		}
 		return false
 	}
@@ -706,57 +836,53 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 		if !ok1 || !ok2 {
 			return false
 		}
-		for _, d := range deltas {
-			if matchAnySample(recSamples, func(t time.Time) bool {
-				_, sm := shiftYearMonth(t.Year(), int(t.Month()), d)
-				return sm == rm
-			}) && matchAnySample(liveSamples, func(t time.Time) bool {
-				_, sm := shiftYearMonth(t.Year(), int(t.Month()), d)
-				return sm == lm
-			}) {
-				return true
+		return matchConsistentClock(func(recT, liveT time.Time) bool {
+			for _, d := range deltas {
+				_, rsm := shiftYearMonth(recT.Year(), int(recT.Month()), d)
+				_, lsm := shiftYearMonth(liveT.Year(), int(liveT.Month()), d)
+				if rsm == rm && lsm == lm {
+					return true
+				}
 			}
-		}
+			return false
+		})
 	case bareCalendarUnitDay:
 		rd, ok1 := parseBareCalendarInt(recVal, 1, 31)
 		ld, ok2 := parseBareCalendarInt(liveVal, 1, 31)
 		if !ok1 || !ok2 {
 			return false
 		}
-		for _, d := range deltas {
-			shift := time.Duration(d) * 24 * time.Hour
-			if matchAnySample(recSamples, func(t time.Time) bool { return t.Add(shift).Day() == rd }) &&
-				matchAnySample(liveSamples, func(t time.Time) bool { return t.Add(shift).Day() == ld }) {
-				return true
+		return matchConsistentClock(func(recT, liveT time.Time) bool {
+			for _, d := range deltas {
+				if recT.AddDate(0, 0, d).Day() == rd && liveT.AddDate(0, 0, d).Day() == ld {
+					return true
+				}
 			}
-		}
+			return false
+		})
 	case bareCalendarUnitWeek:
 		rw, ok1 := parseBareCalendarInt(recVal, 1, 53)
 		lw, ok2 := parseBareCalendarInt(liveVal, 1, 53)
 		if !ok1 || !ok2 {
 			return false
 		}
-		for _, d := range deltas {
-			shift := time.Duration(d) * 7 * 24 * time.Hour
-			if matchAnySample(recSamples, func(t time.Time) bool {
-				_, sw := t.Add(shift).ISOWeek()
-				return sw == rw
-			}) && matchAnySample(liveSamples, func(t time.Time) bool {
-				_, sw := t.Add(shift).ISOWeek()
-				return sw == lw
-			}) {
-				return true
+		return matchConsistentClock(func(recT, liveT time.Time) bool {
+			for _, d := range deltas {
+				rShifted := recT.AddDate(0, 0, d*7)
+				lShifted := liveT.AddDate(0, 0, d*7)
+				_, riW := rShifted.ISOWeek()
+				_, liW := lShifted.ISOWeek()
+				if riW == rw && liW == lw {
+					return true
+				}
+				_, rcW := calendarYearWeek(rShifted)
+				_, lcW := calendarYearWeek(lShifted)
+				if rcW == rw && lcW == lw {
+					return true
+				}
 			}
-			if matchAnySample(recSamples, func(t time.Time) bool {
-				_, sw := calendarYearWeek(t.Add(shift))
-				return sw == rw
-			}) && matchAnySample(liveSamples, func(t time.Time) bool {
-				_, sw := calendarYearWeek(t.Add(shift))
-				return sw == lw
-			}) {
-				return true
-			}
-		}
+			return false
+		})
 	}
 	return false
 }

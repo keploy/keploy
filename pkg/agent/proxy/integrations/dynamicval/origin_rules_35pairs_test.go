@@ -2732,9 +2732,10 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 	})
 	require.Equal(t, 0, oversizedCalls, "callKnownFn must never pass >MaxJWTLen strings to IsKnownValue")
 
-	// Small 2: Deep JSON (10 levels AND >32 limit at 35 levels) and wide JSON
-	// (300 keys AND >4096 limit at 4100 keys) catch short numeric/word/bool diffs
-	// while keeping fresh UUIDs at depth 35 VerdictUnclear with filled index.
+	// Small 2: Deep JSON (10 levels) and wide JSON (300 keys) catch short
+	// numeric/word/bool diffs, while exceeding the 32-depth or 4,096-key cap
+	// returns VerdictUnclear (never text refusal) unless a difference is
+	// already proven before the limit.
 	wrapDepth := func(levels int, inner string) string {
 		s := inner
 		for i := 0; i < levels; i++ {
@@ -2746,10 +2747,10 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 	require.Equal(t, VerdictDifferent, vDeep10, "10-level deep JSON amount 100->250 must return VerdictDifferent")
 
 	vDeep35Num, _, _ := MatchFieldValueVerdict("event", wrapDepth(35, `{"amount":100}`), wrapDepth(35, `{"amount":250}`), opts)
-	require.Equal(t, VerdictDifferent, vDeep35Num, "35-level (>32 limit) JSON amount 100->250 must return VerdictDifferent")
+	require.Equal(t, VerdictUnclear, vDeep35Num, "35-level (>32 limit) JSON diff beyond limit must return VerdictUnclear")
 
 	vDeep35Word, _, _ := MatchFieldValueVerdict("event", wrapDepth(35, `{"currency":"USD"}`), wrapDepth(35, `{"currency":"EUR"}`), opts)
-	require.Equal(t, VerdictDifferent, vDeep35Word, "35-level (>32 limit) JSON currency USD->EUR must return VerdictDifferent")
+	require.Equal(t, VerdictUnclear, vDeep35Word, "35-level (>32 limit) JSON word diff beyond limit must return VerdictUnclear")
 
 	deepUUIDRec := wrapDepth(35, `{"req_id":"3a7c9e1b-5d2f-4a88-9c1e-6f2a8b4d0e11"}`)
 	deepUUIDLive := wrapDepth(35, `{"req_id":"8b4d0e2c-6e3a-4b99-a2d3-7a3b9c5e1f22"}`)
@@ -2761,7 +2762,13 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 	vDeep35UUID, _, _ := MatchFieldValueVerdict("event", deepUUIDRec, deepUUIDLive, optsDeep)
 	require.Equal(t, VerdictUnclear, vDeep35UUID, "35-level (>32 limit) JSON with fresh UUIDs must return VerdictUnclear with filled index")
 
-	buildWide := func(nKeys int, amount string) string {
+	// Proven difference before the 32-depth cap still returns VerdictDifferent.
+	deepSiblingRec := fmt.Sprintf(`{"amount":100,"deep":%s}`, wrapDepth(35, `{"req_id":"3a7c9e1b-5d2f-4a88-9c1e-6f2a8b4d0e11"}`))
+	deepSiblingLive := fmt.Sprintf(`{"amount":250,"deep":%s}`, wrapDepth(35, `{"req_id":"8b4d0e2c-6e3a-4b99-a2d3-7a3b9c5e1f22"}`))
+	vDeepSiblingDiff, _, _ := MatchFieldValueVerdict("event", deepSiblingRec, deepSiblingLive, opts)
+	require.Equal(t, VerdictDifferent, vDeepSiblingDiff, "proven diff before 32-depth limit must stay VerdictDifferent")
+
+	buildWide := func(nKeys int, extra string) string {
 		var sb strings.Builder
 		sb.WriteByte('{')
 		for i := 0; i < nKeys; i++ {
@@ -2770,14 +2777,38 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 			}
 			fmt.Fprintf(&sb, `"k%d":"v%d"`, i, i)
 		}
-		fmt.Fprintf(&sb, `,"amount":%s}`, amount)
+		if extra != "" {
+			sb.WriteByte(',')
+			sb.WriteString(extra)
+		}
+		sb.WriteByte('}')
 		return sb.String()
 	}
-	vWide300, _, _ := MatchFieldValueVerdict("event", buildWide(300, "100"), buildWide(300, "250"), opts)
+	vWide300, _, _ := MatchFieldValueVerdict("event", buildWide(300, `"amount":100`), buildWide(300, `"amount":250`), opts)
 	require.Equal(t, VerdictDifferent, vWide300, "300-key JSON amount 100->250 must return VerdictDifferent")
 
-	vWide4100, _, _ := MatchFieldValueVerdict("event", buildWide(4100, "100"), buildWide(4100, "250"), opts)
-	require.Equal(t, VerdictDifferent, vWide4100, "4100-key (>4096 limit) JSON amount 100->250 must return VerdictDifferent")
+	vWide4100, _, _ := MatchFieldValueVerdict("event", buildWide(4100, `"amount":100`), buildWide(4100, `"amount":250`), opts)
+	require.Equal(t, VerdictUnclear, vWide4100, "4100-key (>4096 limit) JSON diff beyond limit must return VerdictUnclear")
+
+	vWide4100Epoch, _, _ := MatchFieldValueVerdict("event", buildWide(4100, `"ts":1798020000`), buildWide(4100, `"ts":1798120800`), opts)
+	require.Equal(t, VerdictUnclear, vWide4100Epoch, "4100-key (>4096 limit) JSON with fresh epoch must return VerdictUnclear")
+
+	vWide4100UUID, _, _ := MatchFieldValueVerdict("event", buildWide(4100, `"req_id":"3a7c9e1b-5d2f-4a88-9c1e-6f2a8b4d0e11"`), buildWide(4100, `"req_id":"8b4d0e2c-6e3a-4b99-a2d3-7a3b9c5e1f22"`), opts)
+	require.Equal(t, VerdictUnclear, vWide4100UUID, "4100-key (>4096 limit) JSON with fresh UUID must return VerdictUnclear")
+
+	// Equal JSON over the 4,096-key and 32-depth limits: identical strings stay
+	// equal (jsonTextHasDifferentLeaf reports false, no refusal on reordered/whitespace equal JSON).
+	wideSame := buildWide(4100, `"amount":100`)
+	require.False(t, jsonTextHasDifferentLeaf(wideSame, wideSame, opts, false, false, 0), "equal 4100-key JSON has no different leaf")
+	require.False(t, jsonTextHasDifferentLeaf(deepUUIDRec, deepUUIDRec, opts, false, false, 0), "equal 35-depth JSON has no different leaf")
+	vWideSameReformatted, _, _ := MatchFieldValueVerdict("event", wideSame, " "+wideSame, opts)
+	require.Equal(t, VerdictUnclear, vWideSameReformatted, "equal content over 4096-key limit with whitespace diff must not refuse")
+
+	// Proven difference before the 4,096-key cap still returns VerdictDifferent.
+	wideSiblingRec := fmt.Sprintf(`{"amount":100,"wide":%s}`, buildWide(4100, `"req_id":"3a7c9e1b-5d2f-4a88-9c1e-6f2a8b4d0e11"`))
+	wideSiblingLive := fmt.Sprintf(`{"amount":250,"wide":%s}`, buildWide(4100, `"req_id":"8b4d0e2c-6e3a-4b99-a2d3-7a3b9c5e1f22"`))
+	vWideSiblingDiff, _, _ := MatchFieldValueVerdict("event", wideSiblingRec, wideSiblingLive, opts)
+	require.Equal(t, VerdictDifferent, vWideSiblingDiff, "proven diff before 4096-key limit must stay VerdictDifferent")
 
 	// Small 3: RecClearCount > 1 on a freshly minted UUID stays VerdictAppMinted.
 	vUUIDRepeat, kUUIDRepeat, _ := MatchFieldValueVerdict("id",
@@ -3261,11 +3292,13 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 		"2026-12-24", "2026-12-25",
 		"24/12/2026", "25/12/2026",
 		"12/24/2026", "12/25/2026",
+		"1/2/2027", "12/2/2026", "2/12/2026",
 		"24-12-2026", "25-12-2026",
-		"12-25-2026",
-		"2026/12/24", "2026/12/25",
-		"2026.12.24", "2026.12.25",
-		"24.12.2026", "25.12.2026",
+		"12-25-2026", "1-2-2027",
+		"2026/12/24", "2026/12/25", "2027/1/2",
+		"2026.12.24", "2026.12.25", "2027.1.2",
+		"24.12.2026", "25.12.2026", "1.2.2027",
+		"1/2/2027 10:00:00",
 		"24-Dec-2026", "25-Dec-2026",
 		"2026-Dec-24", "2026-Dec-25",
 		"2026-11", "2026-12",
@@ -3292,9 +3325,18 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 		ksRecorded.AddRecorded("mock-other", val)
 		ksRecorded.AddRecordedTokensFromText("mock-other", `{"v":"`+val+`"}`)
 	}
-	// Compact 8-digit numbers and normal strings remain indexed.
-	ansRec.AddAnswerScalar("20261225")
-	ansRec.AddAnswerScalar("order-static-9999")
+	// Compact 8-digit numbers, invalid calendar dates, and normal strings remain indexed.
+	mustStayIndexed := []string{
+		"20261225",
+		"order-static-9999",
+		"99/99/2026",
+		"13/25/2026",
+		"02/30/2026",
+		"02/29/2026",
+	}
+	for _, val := range mustStayIndexed {
+		ansRec.AddAnswerScalar(val)
+	}
 	ksRecorded.MergeMockOriginAtStream(reqRec, ansRec, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
 	for _, phase := range []string{"mutable", "frozen"} {
 		if phase == "frozen" {
@@ -3304,22 +3346,23 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 			require.False(t, ksRecorded.FromOutside(val), "%s: %q must never enter recorded FromOutside", phase, val)
 			require.False(t, ksRecorded.InRecordedSet(val), "%s: %q must never enter recorded InRecordedSet", phase, val)
 		}
-		require.True(t, ksRecorded.FromOutside("20261225"), "%s: compact 8-digit numeric ID must stay indexed", phase)
-		require.True(t, ksRecorded.InRecordedSet("20261225"), "%s: compact 8-digit numeric ID must stay indexed", phase)
-		require.True(t, ksRecorded.FromOutside("order-static-9999"), "%s: normal string must stay indexed", phase)
-		require.True(t, ksRecorded.InRecordedSet("order-static-9999"), "%s: normal string must stay indexed", phase)
+		for _, val := range mustStayIndexed {
+			require.True(t, ksRecorded.FromOutside(val), "%s: %q must stay indexed in FromOutside", phase, val)
+			require.True(t, ksRecorded.InRecordedSet(val), "%s: %q must stay indexed in InRecordedSet", phase, val)
+		}
 	}
 
-	// AddInbound still indexes slash/dash non-ISO dates (open test inbound origin).
+	// AddInbound still indexes padded and unpadded slash/dash non-ISO dates.
 	ksInboundDates := NewKnownSet()
-	for _, val := range []string{"12/25/2026", "25-12-2026", "2026/12/25"} {
+	inboundDates := []string{"12/25/2026", "1/2/2027", "25-12-2026", "2026/12/25", "1.2.2027"}
+	for _, val := range inboundDates {
 		ksInboundDates.AddInbound(val)
 	}
 	for _, phase := range []string{"mutable", "frozen"} {
 		if phase == "frozen" {
 			ksInboundDates.Freeze()
 		}
-		for _, val := range []string{"12/25/2026", "25-12-2026", "2026/12/25"} {
+		for _, val := range inboundDates {
 			require.True(t, ksInboundDates.FromOutside(val), "%s: AddInbound must still index %q", phase, val)
 		}
 	}
@@ -3330,21 +3373,23 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 	// is not treated as known.
 	ksCross := NewKnownSet()
 	otherAns := NewKnownSet()
-	otherAns.AddAnswerTokensFromText(`{"months":["2026-11","2026-12","2026/11","2026/12"],"dot":"2026.12.25","named":"25-Dec-2026","us":"12/25/2026","dmyDash":"25-12-2026","ymdSlash":"2026/12/25","month":"December","year":"2027"}`)
+	otherAns.AddAnswerTokensFromText(`{"months":["2026-11","2026-12","2026/11","2026/12"],"dot":"2026.12.25","named":"25-Dec-2026","us":"12/25/2026","usUnpadded":"1/2/2027","dmyDash":"25-12-2026","ymdSlash":"2026/12/25","month":"December","year":"2027"}`)
 	otherAns.AddAnswerScalar("2026-12")
 	otherAns.AddAnswerScalar("2026.12.25")
 	otherAns.AddAnswerScalar("25-Dec-2026")
 	otherAns.AddAnswerScalar("2026/12")
 	otherAns.AddAnswerScalar("12/25/2026")
+	otherAns.AddAnswerScalar("1/2/2027")
 	otherAns.AddAnswerScalar("25-12-2026")
 	otherAns.AddAnswerScalar("2026/12/25")
 	otherReq := NewKnownSet()
-	otherReq.AddRequestTokensFromText(`{"period":"2026-12","slash":"2026/12","dot":"2026.12.25","named":"25-Dec-2026","us":"12/25/2026","dmyDash":"25-12-2026","ymdSlash":"2026/12/25"}`)
+	otherReq.AddRequestTokensFromText(`{"period":"2026-12","slash":"2026/12","dot":"2026.12.25","named":"25-Dec-2026","us":"12/25/2026","usUnpadded":"1/2/2027","dmyDash":"25-12-2026","ymdSlash":"2026/12/25"}`)
 	otherReq.AddRequestScalar("2026-12")
 	otherReq.AddRequestScalar("2026.12.25")
 	otherReq.AddRequestScalar("25-Dec-2026")
 	otherReq.AddRequestScalar("2026/12")
 	otherReq.AddRequestScalar("12/25/2026")
+	otherReq.AddRequestScalar("1/2/2027")
 	otherReq.AddRequestScalar("25-12-2026")
 	otherReq.AddRequestScalar("2026/12/25")
 	ksCross.MergeMockOriginAtStream(otherReq, otherAns, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
@@ -3373,6 +3418,7 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 	day2 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	for _, pair := range [][2]string{
 		{"12/24/2026", "12/25/2026"},
+		{"12/24/2026", "1/2/2027"},
 		{"24-12-2026", "25-12-2026"},
 		{"2026/12/24", "2026/12/25"},
 	} {
@@ -3466,10 +3512,12 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 			{"year_last", "fiscal_year", "2025", "2026", VerdictUnclear},
 			{"year_next", "target_year", "2027", "2028", VerdictUnclear},
 
-			// Compact and delimited year-months: current, last (-1), next (+1).
+			// Compact and delimited year-months + MySQL YEARWEEK: current, last (-1), next (+1).
 			{"compact_ym_current", "period", "202612", "202701", VerdictUnclear},
 			{"compact_ym_last", "period", "202611", "202612", VerdictUnclear},
 			{"compact_ym_next", "period", "202701", "202702", VerdictUnclear},
+			{"mysql_yearweek_current", "yearweek", "202652", "202701", VerdictUnclear},
+			{"mysql_yearweek_last", "yearweek", "202651", "202652", VerdictUnclear},
 			{"dash_ym_current", "period", "2026-12", "2027-01", VerdictUnclear},
 			{"slash_ym_current", "period", "2026/12", "2027/01", VerdictUnclear},
 			{"dot_ym_current", "period", "2026.12", "2027.01", VerdictUnclear},
@@ -3484,8 +3532,14 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 			{"quarter_last", "quarter", "2026Q3", "2026Q4", VerdictUnclear},
 			{"quarter_next", "quarter", "2027Q1", "2027Q2", VerdictUnclear},
 			{"quarter_next_dash", "quarter", "2027-Q1", "2027-Q2", VerdictUnclear},
+			// Separated quarters and week tokens stay VerdictUnclear (never newly refused).
+			{"quarter_dash_last_year_run_c", "quarter", "2025-Q4", "2026-Q1", VerdictUnclear},
+			{"quarter_dash_non_matching", "quarter", "2026-Q1", "2027-Q1", VerdictUnclear},
+			{"quarter_mismatched_sep", "quarter", "2026Q4", "2027-Q1", VerdictUnclear},
+			{"mixed_quarter_vs_week", "period", "2026Q4", "2027W01", VerdictUnclear},
+			{"mixed_quarter_dash_vs_week_dash", "period", "2026-Q4", "2027-W01", VerdictUnclear},
 
-			// Weeks: ISO and calendar year-turn, dash/slash/underscore, lowercase, last (-1), next (+1).
+			// Weeks: ISO and calendar year-turn, dash/slash/underscore, lowercase, last (-1), next (+1), and non-clock weeks.
 			{"week_compact_w52_w01", "week", "2026W52", "2027W01", VerdictUnclear},
 			{"week_dash_w52_w01", "week", "2026-W52", "2027-W01", VerdictUnclear},
 			{"week_slash_w52_w01", "week", "2026/W52", "2027/W01", VerdictUnclear},
@@ -3495,20 +3549,32 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 			{"week_dash_iso_w52_w53", "week", "2026-W52", "2026-W53", VerdictUnclear},
 			{"week_last_w51_w52", "week", "2026W51", "2026W52", VerdictUnclear},
 			{"week_next_w53_w01", "week", "2026W53", "2027W01", VerdictUnclear},
+			{"week_non_clock_w10", "week", "2026W10", "2027W01", VerdictUnclear},
+			{"week_dash_non_clock_w10", "week", "2026-W10", "2027-W01", VerdictUnclear},
+			{"week_mismatched_offset_unclear", "week", "2026W51", "2027W01", VerdictUnclear},
+			{"week_mismatched_sep_unclear", "week", "2026W52", "2027-W01", VerdictUnclear},
 
 			// Bare month under explicit month/mm field names.
 			{"bare_month_unpadded", "month", "12", "1", VerdictUnclear},
 			{"bare_month_padded", "month", "12", "01", VerdictUnclear},
 			{"bare_month_mm", "mm", "12", "1", VerdictUnclear},
+			{"bare_month_birth_mm", "birth_mm", "12", "1", VerdictUnclear},
+			{"bare_month_exp_mm", "exp_mm", "12", "01", VerdictUnclear},
+			{"bare_month_start_mm", "start_mm", "12", "1", VerdictUnclear},
 			{"bare_month_billing_month", "billing_month", "12", "1", VerdictUnclear},
 			{"bare_month_camel", "billingMonth", "12", "01", VerdictUnclear},
+			{"bare_month_number", "monthNumber", "12", "1", VerdictUnclear},
+			{"bare_month_of_year", "month_of_year", "12", "1", VerdictUnclear},
 			{"bare_month_last", "month", "11", "12", VerdictUnclear},
 			{"bare_month_next", "mm", "1", "2", VerdictUnclear},
 
 			// Bare day under explicit day/dd field names.
 			{"bare_day_unpadded", "day", "24", "2", VerdictUnclear},
 			{"bare_day_padded", "dd", "24", "02", VerdictUnclear},
+			{"bare_day_date_dd", "date_dd", "24", "2", VerdictUnclear},
+			{"bare_day_end_dd", "end_dd", "24", "02", VerdictUnclear},
 			{"bare_day_due_day", "due_day", "24", "2", VerdictUnclear},
+			{"bare_day_due_dash", "due-day", "24", "2", VerdictUnclear},
 			{"bare_day_of_month", "day_of_month", "24", "2", VerdictUnclear},
 			{"bare_day_yesterday", "day", "23", "1", VerdictUnclear},
 			{"bare_day_tomorrow", "dd", "25", "3", VerdictUnclear},
@@ -3517,6 +3583,8 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 			{"bare_week_unpadded", "week", "52", "1", VerdictUnclear},
 			{"bare_week_padded", "iso_week", "52", "01", VerdictUnclear},
 			{"bare_week_iso_52_53", "isoWeek", "52", "53", VerdictUnclear},
+			{"bare_week_num", "weekNum", "52", "1", VerdictUnclear},
+			{"bare_week_of_year", "week_of_year", "52", "1", VerdictUnclear},
 			{"bare_week_last", "week", "51", "52", VerdictUnclear},
 			{"bare_week_next", "iso_week", "53", "1", VerdictUnclear},
 
@@ -3526,15 +3594,11 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 			{"neg_plain_numbers", "count", "100", "200", VerdictDifferent},
 			{"neg_compact_ym_mismatched_offset", "period", "202611", "202701", VerdictDifferent},
 			{"neg_compact_ym_stale", "period", "202601", "202701", VerdictDifferent},
+			{"neg_mysql_yearweek_stale", "yearweek", "202610", "202701", VerdictDifferent},
+			{"neg_mysql_yearweek_mismatched_offset", "yearweek", "202651", "202701", VerdictDifferent},
 			{"neg_quarter_wrong", "quarter", "2026Q1", "2027Q1", VerdictDifferent},
-			{"neg_quarter_dash_wrong", "quarter", "2026-Q1", "2027-Q1", VerdictDifferent},
 			{"neg_quarter_mismatched_offset", "quarter", "2026Q3", "2027Q1", VerdictDifferent},
-			{"neg_quarter_mismatched_sep", "quarter", "2026Q4", "2027-Q1", VerdictDifferent},
 			{"neg_quarter_mismatched_case", "quarter", "2026Q4", "2027q1", VerdictDifferent},
-			{"neg_week_wrong", "week", "2026W10", "2027W01", VerdictDifferent},
-			{"neg_week_dash_wrong", "week", "2026-W10", "2027-W01", VerdictDifferent},
-			{"neg_week_mismatched_offset", "week", "2026W51", "2027W01", VerdictDifferent},
-			{"neg_week_mismatched_sep", "week", "2026W52", "2027-W01", VerdictDifferent},
 			{"neg_bare_month_count", "count", "12", "1", VerdictDifferent},
 			{"neg_bare_month_page", "page", "12", "1", VerdictDifferent},
 			{"neg_bare_month_status_code", "status_code", "12", "1", VerdictDifferent},
@@ -3542,39 +3606,101 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 			{"neg_bare_month_empty_field", "", "12", "1", VerdictDifferent},
 			{"neg_bare_month_command", "command", "12", "1", VerdictDifferent},
 			{"neg_bare_month_summary", "summary", "12", "1", VerdictDifferent},
+			{"neg_bare_month_term_months", "term_months", "12", "1", VerdictDifferent},
+			{"neg_bare_month_months_plural", "months", "12", "1", VerdictDifferent},
+			{"neg_bare_month_total", "month_total", "12", "1", VerdictDifferent},
+			{"neg_bare_month_limit", "month_limit", "12", "1", VerdictDifferent},
+			{"neg_bare_month_width_mm", "width_mm", "12", "1", VerdictDifferent},
+			{"neg_bare_month_rain_mm", "rain_mm", "12", "1", VerdictDifferent},
+			{"neg_bare_month_height_mm", "height_mm", "12", "1", VerdictDifferent},
+			{"neg_bare_month_size_mm", "size_mm", "12", "1", VerdictDifferent},
+			{"neg_bare_month_monthly_total", "monthly_total", "12", "1", VerdictDifferent},
 			{"neg_bare_day_address", "address", "24", "2", VerdictDifferent},
 			{"neg_bare_day_middle", "middle", "24", "2", VerdictDifferent},
 			{"neg_bare_day_padding", "padding", "24", "2", VerdictDifferent},
 			{"neg_bare_day_odd", "odd", "24", "2", VerdictDifferent},
 			{"neg_bare_day_of_week", "day_of_week", "24", "2", VerdictDifferent},
+			{"neg_bare_day_trial_days", "trial_days", "24", "2", VerdictDifferent},
+			{"neg_bare_day_days_plural", "days", "24", "2", VerdictDifferent},
+			{"neg_bare_day_rate", "day_rate", "24", "2", VerdictDifferent},
+			{"neg_bare_day_count", "day_count", "24", "2", VerdictDifferent},
+			{"neg_bare_day_week_day", "week_day", "24", "2", VerdictDifferent},
+			{"neg_bare_day_weekDay", "weekDay", "24", "2", VerdictDifferent},
+			{"neg_bare_day_weekday", "weekday", "24", "2", VerdictDifferent},
+			{"neg_bare_day_addr_dd", "addr_dd", "24", "2", VerdictDifferent},
+			{"neg_bare_day_daily_limit", "daily_limit", "24", "2", VerdictDifferent},
+			{"neg_bare_day_weekday_count", "weekday_count", "24", "2", VerdictDifferent},
 			{"neg_bare_week_count", "count", "52", "1", VerdictDifferent},
+			{"neg_bare_week_plural", "weeks", "52", "1", VerdictDifferent},
+			{"neg_bare_week_ww", "ww", "52", "1", VerdictDifferent},
+			{"neg_bare_week_price", "week_price", "52", "1", VerdictDifferent},
 			{"neg_bare_month_wrong_offset", "month", "11", "1", VerdictDifferent},
 			{"neg_bare_month_stale", "month", "6", "1", VerdictDifferent},
 			{"neg_bare_day_stale", "day", "10", "2", VerdictDifferent},
+			{"neg_bare_day_opposite_offset", "day", "23", "3", VerdictDifferent},
+			{"neg_bare_day_two_day_stale", "day", "22", "2", VerdictDifferent},
 			{"neg_bare_week_stale", "week", "10", "1", VerdictDifferent},
 		}
 		runRowsBothWays(t, dec24, jan2, rows)
 
-		// Same-day clock must keep year/month/quarter turnover as VerdictDifferent.
+		// Weekly report Run A (4 weeks ago), Run B (Python %Y-W%W), and d1/d2
+		// week sequence stay VerdictUnclear (both ways).
+		dec31 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+		jan4 := time.Date(2027, 1, 4, 10, 0, 0, 0, time.UTC)
+		jan5 := time.Date(2027, 1, 5, 10, 0, 0, 0, time.UTC)
+		runRowsBothWays(t, dec24, dec31, []periodRow{
+			{"run_a_four_weeks_ago", "week", "2026-W48", "2026-W49", VerdictUnclear},
+			{"d1_d2_week_sequence", "week", "2026-W51", "2026-W53", VerdictUnclear},
+		})
+		runRowsBothWays(t, dec24, jan5, []periodRow{
+			{"run_b_python_strftime_w", "week", "2026-W51", "2027-W01", VerdictUnclear},
+		})
+		runRowsBothWays(t, dec24, jan4, []periodRow{
+			{"mysql_yearweek_iso_turn", "yearweek", "202652", "202701", VerdictUnclear},
+		})
+
+		// Same-day clocks MUST keep year/month/quarter/day turnover as VerdictDifferent.
 		runRowsBothWays(t, dec24, dec24.Add(time.Hour), []periodRow{
 			{"same_day_year", "year", "2026", "2027", VerdictDifferent},
 			{"same_day_compact_ym", "period", "202612", "202701", VerdictDifferent},
 			{"same_day_quarter", "quarter", "2026Q4", "2027Q1", VerdictDifferent},
 			{"same_day_bare_month", "month", "12", "1", VerdictDifferent},
 		})
+		dec24Noon := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+		runRowsBothWays(t, dec24Noon, dec24Noon.Add(time.Minute), []periodRow{
+			{"same_day_day_24_25", "day", "24", "25", VerdictDifferent},
+			{"same_day_day_23_25", "day", "23", "25", VerdictDifferent},
+		})
+		dec31Early := time.Date(2026, 12, 31, 1, 0, 0, 0, time.UTC)
+		runRowsBothWays(t, dec31Early, dec31Early.Add(time.Minute), []periodRow{
+			{"same_day_dec31_year", "year", "2026", "2027", VerdictDifferent},
+			{"same_day_dec31_compact_ym", "period", "202612", "202701", VerdictDifferent},
+			{"same_day_dec31_mysql_yw", "yearweek", "202653", "202701", VerdictDifferent},
+			{"same_day_dec31_quarter", "quarter", "2026Q4", "2027Q1", VerdictDifferent},
+			{"same_day_dec31_month", "month", "12", "1", VerdictDifferent},
+		})
 
-		// Missing RecordedAt refuses all clock-gated period tokens.
+		// Missing RecordedAt refuses plain numbers and compact quarters, while
+		// weeks and separated quarters stay VerdictUnclear (Run D).
 		for _, tc := range []struct{ field, rec, live string }{
 			{"year", "2026", "2027"},
 			{"period", "202612", "202701"},
+			{"yearweek", "202652", "202701"},
 			{"quarter", "2026Q4", "2027Q1"},
-			{"quarter", "2026-Q4", "2027-Q1"},
-			{"week", "2026W52", "2027W01"},
 			{"month", "12", "1"},
 			{"day", "24", "2"},
+			{"week", "52", "1"},
 		} {
 			v, _, r := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, Options{Now: jan2})
 			require.Equal(t, VerdictDifferent, v, "zero RecordedAt (%q vs %q, field=%q) got %s (%q)", tc.rec, tc.live, tc.field, v, r)
+		}
+		for _, tc := range []struct{ field, rec, live string }{
+			{"quarter", "2026-Q4", "2027-Q1"},
+			{"week", "2026W52", "2027W01"},
+			{"week", "2026-W52", "2027-W01"},
+		} {
+			v, _, r := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, Options{Now: jan2})
+			require.Equal(t, VerdictUnclear, v, "zero RecordedAt Run D (%q vs %q, field=%q) got %s (%q)", tc.rec, tc.live, tc.field, v, r)
 		}
 
 		// Open test's inbound request values stay VerdictDifferent even on year turn.
@@ -3648,6 +3774,7 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 				runRowsBothWays(t, tc.recAt, tc.nowAt, []periodRow{
 					{"year", "year", "2026", "2027", VerdictUnclear},
 					{"compact_ym", "period", "202612", "202701", VerdictUnclear},
+					{"mysql_yearweek", "yearweek", "202653", "202701", VerdictUnclear},
 					{"dash_ym", "period", "2026-12", "2027-01", VerdictUnclear},
 					{"quarter", "quarter", "2026Q4", "2027Q1", VerdictUnclear},
 					{"quarter_dash", "quarter", "2026-Q4", "2027-Q1", VerdictUnclear},
@@ -3660,7 +3787,7 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 					{"bare_week", "iso_week", "53", "1", VerdictUnclear},
 					{"neg_year_2025_2027", "year", "2025", "2027", VerdictDifferent},
 					{"neg_quarter_q1", "quarter", "2026Q1", "2027Q1", VerdictDifferent},
-					{"neg_week_w10", "week", "2026W10", "2027W01", VerdictDifferent},
+					{"week_non_clock_w10_unclear", "week", "2026W10", "2027W01", VerdictUnclear},
 					{"neg_bare_month_command", "command", "12", "1", VerdictDifferent},
 					{"neg_bare_day_address", "address", "31", tc.liveDay, VerdictDifferent},
 				})
@@ -3711,4 +3838,159 @@ func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
 			{"leap_neg_month_command", "command", "2", "3", VerdictDifferent},
 		})
 	})
+}
+
+func TestDynamicVal_EmbeddedDelimitedDateKnownSet(t *testing.T) {
+	day1 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	buildRollingOpts := func(recFrom, recTo string, rAt, nAt time.Time) Options {
+		ks := NewKnownSet()
+		ans := NewKnownSet()
+		ans.AddAnswerTokensFromText(`{"tenant":"acme","backup":"backup_2026-12-24.tar.gz","url":"https://api.example.com/reports/2026-12-24/users/550e8400-e29b-41d4-a716-446655440000"}`)
+		ans.AddAnswerScalar("backup_2026-12-24.tar.gz")
+		ans.AddAnswerScalar("ord-20261224")
+		req := NewKnownSet()
+		body := fmt.Sprintf(`{"from":%q,"to":%q}`, recFrom, recTo)
+		req.AddRequestTokensFromText(body)
+		req.AddRequestScalar(recFrom)
+		req.AddRequestScalar(recTo)
+		ks.MergeMockOriginAtStream(nil, ans, rAt.Add(-2*time.Second).UnixNano(), rAt.Add(-time.Second).UnixNano(), false)
+		ks.MergeMockOriginAtStream(req, nil, rAt.UnixNano(), rAt.Add(5*time.Millisecond).UnixNano(), false)
+		ks.AddRecorded("mock-other", recFrom)
+		ks.AddRecorded("mock-other", recTo)
+		ks.AddRecordedTokensFromText("mock-other", body)
+		ks.Freeze()
+		return Options{
+			RecordedAt:           rAt,
+			Now:                  nAt,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+			WasAnsweredBefore:    ks.AnsweredBefore,
+		}
+	}
+
+	// Rolling daily names in one request: recorded {"from":"report-2026-12-23","to":"report-2026-12-24"}
+	// replayed one day later as {"from":"report-2026-12-24","to":"report-2026-12-25"} -> BOTH return VerdictUnclear (both ways).
+	fwdOpts := buildRollingOpts("report-2026-12-23", "report-2026-12-24", day1, day2)
+	vFromFwd, _, rFromFwd := MatchFieldValueVerdict("from", "report-2026-12-23", "report-2026-12-24", fwdOpts)
+	require.Equal(t, VerdictUnclear, vFromFwd, "rolling from forward got %s (%q)", vFromFwd, rFromFwd)
+	vToFwd, _, rToFwd := MatchFieldValueVerdict("to", "report-2026-12-24", "report-2026-12-25", fwdOpts)
+	require.Equal(t, VerdictUnclear, vToFwd, "rolling to forward got %s (%q)", vToFwd, rToFwd)
+
+	revOpts := buildRollingOpts("report-2026-12-24", "report-2026-12-25", day2, day1)
+	vFromRev, _, rFromRev := MatchFieldValueVerdict("from", "report-2026-12-24", "report-2026-12-23", revOpts)
+	require.Equal(t, VerdictUnclear, vFromRev, "rolling from reverse got %s (%q)", vFromRev, rFromRev)
+	vToRev, _, rToRev := MatchFieldValueVerdict("to", "report-2026-12-25", "report-2026-12-24", revOpts)
+	require.Equal(t, VerdictUnclear, vToRev, "rolling to reverse got %s (%q)", vToRev, rToRev)
+
+	// Embedded date with underscore and dot suffix (backup_2026-12-24.tar.gz) -> VerdictUnclear both ways.
+	vBakFwd, _, rBakFwd := MatchFieldValueVerdict("file", "backup_2026-12-23.tar.gz", "backup_2026-12-24.tar.gz", fwdOpts)
+	require.Equal(t, VerdictUnclear, vBakFwd, "backup forward got %s (%q)", vBakFwd, rBakFwd)
+	vBakRev, _, rBakRev := MatchFieldValueVerdict("file", "backup_2026-12-24.tar.gz", "backup_2026-12-23.tar.gz", revOpts)
+	require.Equal(t, VerdictUnclear, vBakRev, "backup reverse got %s (%q)", vBakRev, rBakRev)
+
+	// Compact 8-digit ID without date delimiters (ord-20261224) stays indexed -> VerdictDifferent.
+	vCompact, _, rCompact := MatchFieldValueVerdict("order_id", "ord-20261223", "ord-20261224", fwdOpts)
+	require.Equal(t, VerdictDifferent, vCompact, "compact ord-20261224 must stay indexed and return VerdictDifferent, got %s (%q)", vCompact, rCompact)
+
+	// Embedded UUID inside a dated URL is still indexed in KnownSet -> VerdictDifferent.
+	vUUID, _, rUUID := MatchFieldValueVerdict("user_id", "550e8400-e29b-41d4-a716-446655440000", "661f9511-f3ac-42e5-b827-557766551111", fwdOpts)
+	require.Equal(t, VerdictDifferent, vUUID, "UUID inside dated URL must remain indexed and return VerdictDifferent, got %s (%q)", vUUID, rUUID)
+
+	// AddInbound still indexes rolling date-embedded names -> VerdictDifferent.
+	ksIn := NewKnownSet()
+	ksIn.AddInbound("report-2026-12-24")
+	ksIn.Freeze()
+	inOpts := Options{RecordedAt: day1, Now: day2, IsKnownValue: ksIn.FromOutside, IsKnownRecordedValue: ksIn.InRecordedSet}
+	vIn, _, rIn := MatchFieldValueVerdict("from", "report-2026-12-23", "report-2026-12-24", inOpts)
+	require.Equal(t, VerdictDifferent, vIn, "inbound report-2026-12-24 must stay VerdictDifferent, got %s (%q)", vIn, rIn)
+}
+
+func TestDynamicVal_EphemeralContainerAddressKnownFromDNS(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	// Direct IsKnownValue + WasAnsweredBefore returning true for both sides.
+	alwaysKnownOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         func(string) bool { return true },
+		IsKnownRecordedValue: func(string) bool { return true },
+		WasAnsweredBefore:    func(string, time.Time) bool { return true },
+	}
+
+	unclearRows := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"private_ip_10", "host", "10.244.1.15", "10.244.2.27"},
+		{"private_ip_10_port", "addr", "10.244.1.15:8080", "10.244.2.27:8080"},
+		{"private_ip_172_port", "addr", "172.18.0.5:9090", "172.18.0.12:9090"},
+		{"private_ip_192_168_port", "addr", "192.168.1.10:8080", "192.168.1.42:8080"},
+		{"private_ip_cgnat_port", "addr", "100.64.1.5:8080", "100.64.2.9:8080"},
+		{"private_ipv6_ula_port", "addr", "[fd00::1]:8080", "[fd00::2]:8080"},
+		{"callback_url_private_ip", "callback_url", "http://10.244.1.15:8080/cb", "http://10.244.2.27:8080/cb"},
+		{"callback_url_hook_ip", "webhook", "http://10.244.1.15:8080/hook", "http://10.244.2.27:8080/hook"},
+		{"k8s_pod_hostname_worker", "peer", "worker-7f9b8c-abc12:9000", "worker-7f9b8c-xyz98:9000"},
+		{"k8s_pod_hostname_app", "peer", "app-7f9b8c-abc12:8080", "app-9a1b2c-xyz98:8080"},
+		{"k8s_pod_dns_cluster_local", "peer", "10-244-1-15.default.pod.cluster.local:8080", "10-244-2-27.default.pod.cluster.local:8080"},
+		{"callback_url_pod_dns", "callback_url", "http://10-244-1-15.default.pod.cluster.local:8080/hook", "http://10-244-2-27.default.pod.cluster.local:8080/hook"},
+	}
+	for _, tc := range unclearRows {
+		vFwd, kFwd, rFwd := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, alwaysKnownOpts)
+		require.Equal(t, VerdictUnclear, vFwd, "%s forward (%q vs %q) got %s (%q)", tc.name, tc.rec, tc.live, vFwd, rFwd)
+		require.Equal(t, KindNone, kFwd)
+
+		vRev, kRev, rRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, alwaysKnownOpts)
+		require.Equal(t, VerdictUnclear, vRev, "%s reverse (%q vs %q) got %s (%q)", tc.name, tc.live, tc.rec, vRev, rRev)
+		require.Equal(t, KindNone, kRev)
+	}
+
+	// Recorded KnownSet skips ephemeral pod/container addresses from DNS/Consul
+	// answers so callers querying KnownSet directly (e.g. callback URL checks)
+	// do not refuse them, while static hosts and IDs stay indexed.
+	ksDNS := NewKnownSet()
+	ansDNS := NewKnownSet()
+	ansDNS.AddAnswerTokensFromText(`{"service":"worker","address":"10.244.1.15","endpoint":"10.244.1.15:8080","pod":"worker-7f9b8c-abc12:9000","dns":"10-244-1-15.default.pod.cluster.local:8080","public":"api-a.example.com","user":"user_123"}`)
+	ansDNS.AddAnswerScalar("10.244.1.15")
+	ansDNS.AddAnswerScalar("10.244.1.15:8080")
+	ansDNS.AddAnswerScalar("worker-7f9b8c-abc12:9000")
+	ansDNS.AddAnswerScalar("api-a.example.com")
+	ansDNS.AddAnswerScalar("user_123")
+	ksDNS.MergeMockOriginAtStream(nil, ansDNS, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
+	ksDNS.Freeze()
+	for _, ep := range []string{"10.244.1.15", "10.244.1.15:8080", "worker-7f9b8c-abc12:9000", "10-244-1-15.default.pod.cluster.local:8080"} {
+		require.False(t, ksDNS.FromOutside(ep), "recorded DNS answer %q must not poison FromOutside", ep)
+	}
+	require.True(t, ksDNS.FromOutside("api-a.example.com"), "public static host must stay indexed")
+	require.True(t, ksDNS.FromOutside("user_123"), "static server ID must stay indexed")
+
+	// Negative controls: static public hosts, public IPs, different service pod
+	// prefixes, differing URL paths, and known server IDs MUST stay VerdictDifferent.
+	diffRows := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"static_public_hosts", "host", "api-a.example.com", "api-b.example.com"},
+		{"static_vendor_hosts", "host", "api.stripe.com", "api.paypal.com"},
+		{"static_vendor_urls", "callback_url", "http://api.stripe.com/cb", "http://api.paypal.com/cb"},
+		{"public_ips", "host", "8.8.8.8", "1.1.1.1"},
+		{"private_vs_public_ip", "host", "10.244.1.15", "8.8.8.8"},
+		{"mixed_ip_vs_pod", "peer", "10.244.1.15:8080", "worker-7f9b8c-abc12:8080"},
+		{"different_service_pod_prefix", "peer", "payment-7f9b8c-abc12:8080", "billing-7f9b8c-xyz98:8080"},
+		{"url_with_different_path_id", "callback_url", "http://10.244.1.15:8080/users/user_123", "http://10.244.2.27:8080/users/user_456"},
+		{"known_server_ids", "user_id", "user_123", "user_456"},
+	}
+	for _, tc := range diffRows {
+		vFwd, _, rFwd := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, alwaysKnownOpts)
+		require.Equal(t, VerdictDifferent, vFwd, "%s forward (%q vs %q) got %s (%q)", tc.name, tc.rec, tc.live, vFwd, rFwd)
+
+		vRev, _, rRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, alwaysKnownOpts)
+		require.Equal(t, VerdictDifferent, vRev, "%s reverse (%q vs %q) got %s (%q)", tc.name, tc.live, tc.rec, vRev, rRev)
+	}
 }

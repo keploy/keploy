@@ -1117,7 +1117,9 @@ func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(
 		if skipTimestamps && isTimestampOrDateToken(tok) {
 			return
 		}
-		emit(tok)
+		if !skipTimestamps || (!containsEmbeddedDelimitedDate(tok) && !isEphemeralContainerAddressToken(tok)) {
+			emit(tok)
+		}
 		emitEmbeddedSegments(tok, skipTimestamps, emit)
 		// MySQL / SQL 0x<32-hex> binary UUID literal.
 		if len(tok) == 34 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') && isAllASCIIHex(tok[2:]) {
@@ -1302,18 +1304,57 @@ func isTimestampOrDateToken(tok string) bool {
 	return fmtKind != tsFormatNone && fmtKind != tsFormatUnixNano
 }
 
+func isASCIIAlnumByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// containsEmbeddedDelimitedDate reports whether s contains a 10-byte delimited
+// calendar date (YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD, DD-MM-YYYY, MM-DD-YYYY,
+// DD/MM/YYYY, MM/DD/YYYY, DD.MM.YYYY, or MM.DD.YYYY) bounded by string ends or
+// non-alphanumeric delimiters (e.g. report-2026-12-23, backup_2026-12-24.tar.gz).
+// Compact 8-digit IDs without separators are never matched.
+func containsEmbeddedDelimitedDate(s string) bool {
+	if len(s) < 10 || len(s) > 2048 {
+		return false
+	}
+	for i := 0; i+10 <= len(s); i++ {
+		if !isASCIIDigitByte(s[i]) {
+			continue
+		}
+		if i > 0 && isASCIIAlnumByte(s[i-1]) {
+			continue
+		}
+		if i+10 < len(s) && isASCIIAlnumByte(s[i+10]) {
+			if s[i+10] != 'T' || !isFollowedByTimeOfDay(" "+s[i+11:], 0) {
+				continue
+			}
+		}
+		sub := s[i : i+10]
+		if (sub[4] == '-' && sub[7] == '-') ||
+			(sub[4] == '/' && sub[7] == '/') ||
+			(sub[4] == '.' && sub[7] == '.') ||
+			(sub[2] == '-' && sub[5] == '-') ||
+			(sub[2] == '/' && sub[5] == '/') ||
+			(sub[2] == '.' && sub[5] == '.') {
+			if isAdditionalNumericDate(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isTimestampOrDateScalar(s string) bool {
-	if isTimestampOrDateToken(s) {
+	if isTimestampOrDateToken(s) || containsEmbeddedDelimitedDate(s) || isEphemeralContainerAddressToken(s) {
 		return true
 	}
 	// Space-separated SQL/Python datetimes ("2026-12-23 10:00:00",
-	// "2026.12.23 10:00:00", "23-Dec-2026 10:00:00", "12/25/2026 10:00:00",
-	// "25-12-2026 10:00:00", "2026/12/25 10:00:00", etc.).
-	if len(s) >= 19 && isKnownSetSkippedDate(s[:10]) && (s[10] == ' ' || s[10] == 'T') && isFollowedByTimeOfDay(" "+s[11:], 0) {
-		return true
-	}
-	if len(s) >= 20 && isNonCompactPlainDate(s[:11]) && (s[11] == ' ' || s[11] == 'T') && isFollowedByTimeOfDay(" "+s[12:], 0) {
-		return true
+	// "2026.12.23 10:00:00", "23-Dec-2026 10:00:00", "1/2/2027 10:00:00",
+	// "12/25/2026 10:00:00", "25-12-2026 10:00:00", "2026/12/25 10:00:00").
+	for idx := 8; idx <= 11 && idx+9 <= len(s); idx++ {
+		if (s[idx] == ' ' || s[idx] == 'T') && isKnownSetSkippedDate(s[:idx]) && isFollowedByTimeOfDay(" "+s[idx+1:], 0) {
+			return true
+		}
 	}
 	// Standard HTTP date headers (RFC1123 / RFC1123Z / RFC850 / ANSIC).
 	if len(s) >= 24 && len(s) <= 40 {
@@ -1333,7 +1374,7 @@ func emitEmbeddedSegments(tok string, skipTimestamps bool, emit func(tok string)
 			if i == len(tok) || tok[i] == '/' {
 				seg := tok[start:i]
 				if len(seg) >= 6 {
-					if !skipTimestamps || !isTimestampOrDateToken(seg) {
+					if !skipTimestamps || (!isTimestampOrDateToken(seg) && !containsEmbeddedDelimitedDate(seg) && !isEphemeralContainerAddressToken(seg)) {
 						emit(seg)
 					}
 					emitPrefixSuffixInner(seg, skipTimestamps, emit)
