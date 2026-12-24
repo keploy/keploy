@@ -1059,6 +1059,9 @@ func (a *Agent) HandleIncoming(w http.ResponseWriter, r *http.Request) {
 		mockDropped := syncmgr.Get().WasMockDroppedForTC(t.AgentName())
 
 		if hasPressure || hasOrphan || mockDropped {
+			if hasPressure {
+				syncmgr.Get().NoteSuppressedUnderPressureForTC(t.AgentName())
+			}
 			syncmgr.Get().NoteLeftOut(spanFrom, spanTo)
 			tcsSuppressedSoFar++
 			// A stop cut's span is recorded before its orphan span

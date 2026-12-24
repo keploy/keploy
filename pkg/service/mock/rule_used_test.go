@@ -173,7 +173,9 @@ func TestRuleUsedNamesRecordMovesAndIsSilentWithoutSeries(t *testing.T) {
 	agent.mu.Lock()
 	reads := agent.mockStatsReads
 	agent.mu.Unlock()
-	require.Zero(t, reads, "a set with no series never asks the agent for their repeats")
+	// MockStats is now read once at epilogue to surface ColdCacheNotices even
+	// on sets without background series; RULE USED / RULES lines stay absent.
+	require.Equal(t, 1, reads, "a set with no series reads mock stats once for cold-cache notices and emits no series lines")
 }
 
 // K-RU7: under docker compose the agent's account carries no repeat count:

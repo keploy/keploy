@@ -202,6 +202,12 @@ func CountStatementKeysForTest(f func()) (int, map[string]int) {
 	return calls, filed
 }
 
+// OutsideCacheBuildsForTest returns the number of outside-pool index builds
+// performed for db so tests can assert revision-keyed caching.
+func OutsideCacheBuildsForTest(db integrations.MockMemDb) int64 {
+	return mysqlOutsideCacheBuilds(db)
+}
+
 // CountUnnamedExecKeysForTest runs f and returns how many times a mock's
 // unnamedExecIndex keys were computed meanwhile, by the store's indexes or by
 // an exact view's index of the mocks it owns. f must not run matches on other
@@ -424,4 +430,11 @@ func MatchBoundForTest(ctx context.Context, logger *zap.Logger, req mysql.Reques
 		missText = fmt.Sprintf("%+v", *miss)
 	}
 	return resp, ok, missText, err
+}
+
+// MySQLOutsideCacheRetainedForTest reports how many cached outside-pool
+// snapshots are currently retained on db so tests can assert WhenRestaged
+// drops per-set caches immediately on restage and Close().
+func MySQLOutsideCacheRetainedForTest(db integrations.MockMemDb) int {
+	return mysqlOutsideCacheRetained(db)
 }

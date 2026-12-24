@@ -507,6 +507,20 @@ func extractReadThrough(in []*models.Mock, out *[]readThroughStaged, memo *readT
 //     RemoveUnusedMocks keeps it while mappings.yaml and per-test dependency
 //     assertions never claim ownership of it.
 func (m *MockManager) MatchReadThrough(live *models.Mock) (*models.Mock, bool) {
+	if m == nil {
+		return nil, false
+	}
+	return m.matchReadThroughIn(live, m.exactView(), relaxModeDefault)
+}
+
+func (m *MockManager) matchReadThroughTracked(live *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) (*models.Mock, bool) {
+	if m == nil {
+		return nil, false
+	}
+	return m.matchReadThroughIn(live, m.exactView(), mode)
+}
+
+func (m *MockManager) matchReadThroughIn(live *models.Mock, v *exactView, mode unscopedRelaxMode) (*models.Mock, bool) {
 	if m == nil || live == nil {
 		return nil, false
 	}
@@ -528,7 +542,26 @@ func (m *MockManager) MatchReadThrough(live *models.Mock) (*models.Mock, bool) {
 		}
 		return nil, false
 	}
-	m.recordReadThroughHit(mk, true)
+	relaxed := false
+	piiTest := ""
+	if v != nil {
+		if v.test != "" && m.isPIIMaskedAnswer(v, mk) {
+			relaxed = true
+			piiTest = v.test
+			v.piiMaskedServed.Store(true)
+		}
+	} else if m.exact.matching.Load() && mode != relaxModeOutside && m.isPIIMaskedAnswer(nil, mk) {
+		switch mode {
+		case relaxModeWorker:
+			relaxed = true
+		case relaxModeDefault:
+			if !m.isOutsideTestForPIIRelax() {
+				relaxed = true
+				m.exact.piiMaskedServed.Store(true)
+			}
+		}
+	}
+	m.recordReadThroughHit(mk, true, relaxed, piiTest)
 	return served, true
 }
 
@@ -559,22 +592,24 @@ func (m *MockManager) isReadThroughMockName(name string) bool {
 // evicting it from the tier. observe must be false when called inside a
 // consume path (exactConsumeIn / deleteStartupTier) whose caller already
 // invokes observeServed, preventing double observation.
-func (m *MockManager) recordReadThroughHit(mk *models.Mock, observe bool) {
+func (m *MockManager) recordReadThroughHit(mk *models.Mock, observe, piiRelaxed bool, piiTest string) {
 	if mk == nil || mk.Name == "" {
 		return
 	}
 	_ = m.flagMockAsUsed(models.MockState{
-		Name:             mk.Name,
-		Kind:             mk.Kind,
-		Usage:            models.Updated,
-		IsFiltered:       false,
-		SortOrder:        mk.TestModeInfo.SortOrder,
-		Type:             mk.Spec.Metadata["type"],
-		DataPlane:        dataPlaneTyped(mk),
-		ReadThrough:      true,
-		Lifetime:         mk.TestModeInfo.Lifetime,
-		ReqTimestampMock: models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
-		ResTimestampMock: models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
+		Name:                  mk.Name,
+		Kind:                  mk.Kind,
+		Usage:                 models.Updated,
+		IsFiltered:            false,
+		SortOrder:             mk.TestModeInfo.SortOrder,
+		Type:                  mk.Spec.Metadata["type"],
+		DataPlane:             dataPlaneTyped(mk),
+		ReadThrough:           true,
+		Lifetime:              mk.TestModeInfo.Lifetime,
+		ReqTimestampMock:      models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
+		ResTimestampMock:      models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
+		PIIMaskedRelaxed:      piiRelaxed,
+		PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
 	}, mk.TestModeInfo.StagedSet)
 	if observe {
 		m.observeServed(mk, nil)
@@ -582,8 +617,21 @@ func (m *MockManager) recordReadThroughHit(mk *models.Mock, observe bool) {
 }
 
 func (h *heldScope) MatchReadThrough(live *models.Mock) (*models.Mock, bool) {
-	if h.moved() {
+	if h.g.at.Epoch != 0 && h.moved() {
 		return nil, false
 	}
+	if v := h.readView(); v != nil {
+		return h.matchReadThroughIn(live, v, relaxModeDefault)
+	}
 	return h.MockManager.MatchReadThrough(live)
+}
+
+func (h *heldScope) matchReadThroughTracked(live *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) (*models.Mock, bool) {
+	if h.g.at.Epoch != 0 && h.moved() {
+		return nil, false
+	}
+	if v := h.readView(); v != nil {
+		return h.matchReadThroughIn(live, v, mode)
+	}
+	return h.MockManager.matchReadThroughTracked(live, outside, suiteScoped, mode)
 }

@@ -50,8 +50,9 @@ var commonUTCOffsets = func() []*time.Location {
 // MatchTimestamp reports whether recVal and liveVal parse as the SAME
 // timestamp format and satisfy Rule 5:
 // - Size guard (<= maxTimestampLen) and Rule 1 known-value check.
-// - Plain dates ("2006-01-02", "20060102", "02/01/2006") AND date-times at
-// exact midnight (00:00:00) count as dates and pass ONLY as "today" on both
+// - Plain dates ("2006-01-02", "20060102", "02/01/2006", "2006.01.02",
+// "02.01.2006", "02-Jan-2006", "2006-Jan-02") AND date-times at exact
+// midnight (00:00:00) count as dates and pass ONLY as "today" on both
 // sides under one consistent timezone / UTC offset (-12..+14h).
 // - Otherwise, both timestamps must have:
 // 1) at most MaxRelativeTimeOffset (400 days) from their clock anchor
@@ -92,8 +93,9 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 		origNowLoc = now.Location()
 	}
 
-	// Plain dates ("2006-01-02", "20060102", "02/01/2006"): must share the same
-	// format and both equal "today" in ONE consistent timezone or UTC offset.
+	// Plain dates (ISO, compact, slash DMY, dot YMD/DMY, and named-month
+	// DMY/YMD): must share the same format and both equal "today" in ONE
+	// consistent timezone or UTC offset.
 	recDK := plainDateKind(recVal)
 	liveDK := plainDateKind(liveVal)
 	if recDK != plainDateNone || liveDK != plainDateNone {
@@ -282,10 +284,14 @@ func candidateTimezonesWithOffsets(recLoc, nowLoc *time.Location) []*time.Locati
 type plainDateFmt uint8
 
 const (
-	plainDateNone    plainDateFmt = iota
-	plainDateISO                  // 2006-01-02
-	plainDateCompact              // 20060102
-	plainDateDMY                  // 02/01/2006
+	plainDateNone     plainDateFmt = iota
+	plainDateISO                   // 2006-01-02
+	plainDateCompact               // 20060102
+	plainDateDMY                   // 02/01/2006
+	plainDateDotYMD                // 2006.01.02
+	plainDateDotDMY                // 02.01.2006
+	plainDateNamedDMY              // 02-Jan-2006
+	plainDateNamedYMD              // 2006-Jan-02
 )
 
 func (f plainDateFmt) layout() string {
@@ -296,6 +302,14 @@ func (f plainDateFmt) layout() string {
 		return "20060102"
 	case plainDateDMY:
 		return "02/01/2006"
+	case plainDateDotYMD:
+		return "2006.01.02"
+	case plainDateDotDMY:
+		return "02.01.2006"
+	case plainDateNamedDMY:
+		return "02-Jan-2006"
+	case plainDateNamedYMD:
+		return "2006-Jan-02"
 	default:
 		return ""
 	}
@@ -303,6 +317,17 @@ func (f plainDateFmt) layout() string {
 
 func plainDateKind(s string) plainDateFmt {
 	switch len(s) {
+	case 11:
+		if s[2] == '-' && s[6] == '-' {
+			if _, err := time.Parse("02-Jan-2006", s); err == nil {
+				return plainDateNamedDMY
+			}
+		}
+		if s[4] == '-' && s[8] == '-' {
+			if _, err := time.Parse("2006-Jan-02", s); err == nil {
+				return plainDateNamedYMD
+			}
+		}
 	case 10:
 		if s[4] == '-' && s[7] == '-' {
 			if _, err := time.Parse("2006-01-02", s); err == nil {
@@ -312,6 +337,16 @@ func plainDateKind(s string) plainDateFmt {
 		if s[2] == '/' && s[5] == '/' {
 			if _, err := time.Parse("02/01/2006", s); err == nil {
 				return plainDateDMY
+			}
+		}
+		if s[4] == '.' && s[7] == '.' {
+			if _, err := time.Parse("2006.01.02", s); err == nil {
+				return plainDateDotYMD
+			}
+		}
+		if s[2] == '.' && s[5] == '.' {
+			if _, err := time.Parse("02.01.2006", s); err == nil {
+				return plainDateDotDMY
 			}
 		}
 	case 8:
@@ -324,8 +359,9 @@ func plainDateKind(s string) plainDateFmt {
 	return plainDateNone
 }
 
-func isPlainDate(s string) bool {
-	return plainDateKind(s) == plainDateISO
+func isNonCompactPlainDate(s string) bool {
+	dk := plainDateKind(s)
+	return dk != plainDateNone && dk != plainDateCompact
 }
 
 func isPlainDateTodayConsistent(recDate, liveDate string, kind plainDateFmt, recAt, now time.Time, extraLoc *time.Location) bool {
@@ -334,11 +370,36 @@ func isPlainDateTodayConsistent(recDate, liveDate string, kind plainDateFmt, rec
 		return false
 	}
 	for _, loc := range candidateTimezonesWithOffsets(recAt.Location(), extraLoc) {
-		if recDate == recAt.In(loc).Format(layout) && liveDate == now.In(loc).Format(layout) {
+		if strings.EqualFold(recDate, recAt.In(loc).Format(layout)) && strings.EqualFold(liveDate, now.In(loc).Format(layout)) {
 			return true
 		}
 	}
 	return false
+}
+
+func parseYearMonth(s string) (year, month int, sep byte, ok bool) {
+	if len(s) != 7 {
+		return 0, 0, 0, false
+	}
+	sep = s[4]
+	if sep != '-' && sep != '.' && sep != '/' {
+		return 0, 0, 0, false
+	}
+	if !isAllDigits(s[:4]) || !isAllDigits(s[5:]) {
+		return 0, 0, 0, false
+	}
+	y, err1 := strconv.Atoi(s[:4])
+	m, err2 := strconv.Atoi(s[5:])
+	if err1 != nil || err2 != nil || y < 1900 || y > 2150 || m < 1 || m > 12 {
+		return 0, 0, 0, false
+	}
+	return y, m, sep, true
+}
+
+func isYearMonthPair(recVal, liveVal string) bool {
+	_, _, rSep, ok1 := parseYearMonth(recVal)
+	_, _, lSep, ok2 := parseYearMonth(liveVal)
+	return ok1 && ok2 && rSep == lSep
 }
 
 // isTimeFieldName reports whether fieldName explicitly denotes a timestamp or

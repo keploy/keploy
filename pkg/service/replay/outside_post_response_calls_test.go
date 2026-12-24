@@ -3,6 +3,7 @@ package replay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -1433,4 +1434,212 @@ func TestEarlierSetCallsDefaultModeFollowsLateCallRule(t *testing.T) {
 			t.Fatalf("unexpected KEPLOY_PROVEN tag in default mode earlier-set log: %q", e.Message)
 		}
 	}
+}
+
+// TestEarlierSetCallsRetainsAtMostOnePlanAcrossFiveSets verifies that
+// earlierSetCalls keeps plans/consumed/lookup only for the set that ended
+// last (so memory does not grow with the number of sets), does not clone the
+// lookup map, preserves a failing verdict evaluated while the immediately
+// preceding set's plan was live, and treats calls from older sets whose plan
+// was already evicted as notices.
+func TestEarlierSetCallsRetainsAtMostOnePlanAcrossFiveSets(t *testing.T) {
+	core, _ := observer.New(zap.InfoLevel)
+	r := &Replayer{logger: zap.New(core)}
+	t0 := time.Now()
+	diff := []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged}}
+
+	lookups := make([]map[string]mockDisplayInfo, 5)
+	for i := 0; i < 5; i++ {
+		setName := fmt.Sprintf("test-set-%d", i)
+		mockName := fmt.Sprintf("m-%d", i)
+		plan := &exactPlan{owned: map[string][]string{"test-1": {mockName}}}
+		lookups[i] = map[string]mockDisplayInfo{
+			mockName: {protocol: "HTTP", summary: "POST /pay", target: "pay:8080", callKey: "http|pay:8080|POST|/pay"},
+		}
+		r.earlierSetCalls.begin(setName)
+		// During test-set-1, take a genuine failing call from test-set-0
+		// while test-set-0 is still the set that ended last.
+		if i == 1 {
+			r.takeEarlierSetCalls([]models.UnmatchedCall{{
+				Protocol: "HTTP", ActualSummary: "POST /pay", ClosestMock: "m-0",
+				Kind: models.MissOutsideTest, MatchPhase: models.MatchPhaseBody,
+				Differs: []string{"body.amount"}, FieldDiffs: diff,
+				EarlierSet: 1, EarlierSetTest: "test-1",
+				At: t0.Add(-500 * time.Millisecond), ArrivalAt: true,
+			}})
+		}
+		// During test-set-3, take a stale call from test-set-1 (EarlierSet=2):
+		// test-set-1's plan was already released -> must stay notice-only.
+		if i == 3 {
+			r.takeEarlierSetCalls([]models.UnmatchedCall{{
+				Protocol: "HTTP", ActualSummary: "POST /pay", ClosestMock: "m-1",
+				Kind: models.MissOutsideTest, MatchPhase: models.MatchPhaseBody,
+				Differs: []string{"body.amount"}, FieldDiffs: diff,
+				EarlierSet: 2, EarlierSetTest: "test-1",
+				At: t0.Add(-500 * time.Millisecond), ArrivalAt: true,
+			}})
+		}
+		r.earlierSetCalls.noteSpan(setName, "test-1", testSpan{began: t0.Add(-time.Second), ended: t0, unc: 20 * time.Millisecond})
+		r.earlierSetCalls.noteSetPlan(setName, plan, map[string]models.MockState{}, lookups[i])
+	}
+
+	// After 5 sets, at most ONE plan (test-set-4) is held in memory.
+	heldPlans := 0
+	for idx, ep := range r.earlierSetCalls.plans {
+		if ep.plan != nil || ep.consumed != nil || ep.lookup != nil {
+			heldPlans++
+			if idx != 4 {
+				t.Fatalf("plans[%d] still held after 5 sets, want only plans[4]", idx)
+			}
+		}
+	}
+	if heldPlans != 1 {
+		t.Fatalf("heldPlans = %d after 5 sets, want 1", heldPlans)
+	}
+	// Verify lookup is referenced directly (not cloned): mutating lookups[4]
+	// is visible through plans[4].lookup.
+	lookups[4]["probe"] = mockDisplayInfo{summary: "direct-ref"}
+	if _, ok := r.earlierSetCalls.plans[4].lookup["probe"]; !ok {
+		t.Fatal("noteSetPlan cloned lookup map; want direct reference without cloning")
+	}
+
+	// The genuine failing call from test-set-0 (taken during test-set-1) must
+	// still fail at run end, while the older test-set-1 call (EarlierSet=2)
+	// taken during test-set-3 stays notice-only.
+	failing := r.earlierSetCalls.failing()
+	if len(failing) != 1 || failing[0].set != "test-set-0" {
+		t.Fatalf("failing() = %+v, want exactly 1 failure from test-set-0", failing)
+	}
+
+	// Verify begin() itself evicts plans[k-1] when intermediate set k ends
+	// without calling noteSetPlan (e.g. old recording with r.exact == nil or
+	// consumed-fetch error), so an EarlierSet=2 call from set k-1 stays notice.
+	t.Run("begin_evicts_older_plan_when_intermediate_set_has_no_plan", func(t *testing.T) {
+		core2, _ := observer.New(zap.InfoLevel)
+		r2 := &Replayer{logger: zap.New(core2)}
+		plan0 := &exactPlan{owned: map[string][]string{"test-1": {"m-0"}}}
+		lookup0 := map[string]mockDisplayInfo{
+			"m-0": {protocol: "HTTP", summary: "POST /pay", target: "pay:8080", callKey: "http|pay:8080|POST|/pay"},
+		}
+		r2.earlierSetCalls.begin("test-set-0")
+		r2.earlierSetCalls.noteSpan("test-set-0", "test-1", testSpan{began: t0.Add(-time.Second), ended: t0, unc: 20 * time.Millisecond})
+		r2.earlierSetCalls.noteSetPlan("test-set-0", plan0, map[string]models.MockState{}, lookup0)
+
+		// test-set-1 begins and ends WITHOUT calling noteSetPlan.
+		r2.earlierSetCalls.begin("test-set-1")
+
+		// test-set-2 begins: begin() must evict plans[0] immediately.
+		r2.earlierSetCalls.begin("test-set-2")
+		ep0 := r2.earlierSetCalls.plans[0]
+		if ep0.plan != nil || ep0.consumed != nil || ep0.lookup != nil {
+			t.Fatalf("plans[0] was not evicted by begin(test-set-2) after plan-less test-set-1: %+v", ep0)
+		}
+		r2.takeEarlierSetCalls([]models.UnmatchedCall{{
+			Protocol: "HTTP", ActualSummary: "POST /pay", ClosestMock: "m-0",
+			Kind: models.MissOutsideTest, MatchPhase: models.MatchPhaseBody,
+			Differs: []string{"body.amount"}, FieldDiffs: diff,
+			EarlierSet: 2, EarlierSetTest: "test-1",
+			At: t0.Add(-500 * time.Millisecond), ArrivalAt: true,
+		}})
+		if failing2 := r2.earlierSetCalls.failing(); len(failing2) != 0 {
+			t.Fatalf("EarlierSet=2 call after plan-less intermediate set failed default run: %+v", failing2)
+		}
+	})
+}
+
+// TestLateFailReportCarriesAppLogsOrExplainsAbsence verifies that a set turned
+// FAILED only by a late call (in default mode) carries pre-stop app logs across
+// container stop when a Late call was already queued before stop, explains that
+// the app was stopped before the set-end read found the late call when the late
+// call arrives only at the set-end read, and emits a neutral unavailable notice
+// when logs were empty before stop.
+func TestLateFailReportCarriesAppLogsOrExplainsAbsence(t *testing.T) {
+	valDiff := []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged}}
+	beforeResp := time.Now().Add(-time.Second)
+	lateCall := func() ([]models.UnmatchedCall, error) {
+		return []models.UnmatchedCall{{
+			Protocol:      "HTTP",
+			ActualSummary: "POST /charge",
+			Destination:   "pay:8080",
+			ClosestMock:   "mock-charge-1",
+			MatchPhase:    models.MatchPhaseBody,
+			Differs:       []string{"body.amount"},
+			FieldDiffs:    valDiff,
+			Kind:          models.MissInTest,
+			Marked:        models.MissMark{Known: true, Test: "test-1"},
+			Late:          true,
+			MadeIn:        "test-1",
+			At:            beforeResp,
+			ArrivalAt:     true,
+		}}, nil
+	}
+
+	t.Run("hasLate_distinguishes_late_from_held_and_outside", func(t *testing.T) {
+		var sc setCalls
+		if sc.hasLate() {
+			t.Fatal("empty setCalls.hasLate() = true, want false")
+		}
+		_, _ = sc.takeOfSplit([]models.UnmatchedCall{
+			{Protocol: "HTTP", ActualSummary: "GET /bg", Kind: models.MissOutsideTest},
+			{Protocol: "HTTP", ActualSummary: "POST /held", Kind: models.MissInTest, Late: true, Held: true, MadeIn: "test-1"},
+		}, "test-2")
+		if sc.hasLate() {
+			t.Fatal("held/outside-only setCalls.hasLate() = true, want false")
+		}
+		_, _ = sc.takeOfSplit([]models.UnmatchedCall{
+			{Protocol: "HTTP", ActualSummary: "POST /late", Kind: models.MissInTest, Late: true, MadeIn: "test-1"},
+		}, "test-2")
+		if !sc.hasLate() {
+			t.Fatal("setCalls with Late call: hasLate() = false, want true")
+		}
+	})
+
+	t.Run("pre_stop_late_call_preserves_app_logs_across_container_stop", func(t *testing.T) {
+		h := newPartialRunHarness(t, 2, 0)
+		h.instr.recentAppLogs = "ERROR payment worker: charge rejected\n"
+		h.replayer.instrumentation = &stoppedAppLogs{prInstr: h.instr}
+		seedOwnedHTTPMock(h, "test-1", "mock-charge-1", "http://pay:8080/charge")
+		// Late call arrives during test-2's read (BEFORE stopBeforeSetEndRead).
+		// stoppedAppLogs drops logs after stop, so the report can only carry
+		// them if replay.go captured appLogsBeforeStop when hasLate() was true.
+		h.instr.mockErrorsFor = misses(nil, lateCall)
+		if status := h.run(t); status != models.TestSetStatusFailed {
+			t.Fatalf("status = %s, want FAILED", status)
+		}
+		if h.report.report.AppLogs != "ERROR payment worker: charge rejected\n" {
+			t.Fatalf("AppLogs = %q, want pre-stop app logs preserved across container stop", h.report.report.AppLogs)
+		}
+	})
+
+	t.Run("set_end_read_late_call_notes_stopped_container_when_logs_gone", func(t *testing.T) {
+		h := newPartialRunHarness(t, 2, 0)
+		h.instr.recentAppLogs = "ERROR payment worker: charge rejected\n"
+		h.replayer.instrumentation = &stoppedAppLogs{prInstr: h.instr}
+		seedOwnedHTTPMock(h, "test-1", "mock-charge-1", "http://pay:8080/charge")
+		// Late call arrives ONLY in the set-end read (AFTER stopBeforeSetEndRead).
+		// Container is already gone when set-end read discovers the late call.
+		h.instr.mockErrorsFor = misses(nil, nil, lateCall)
+		if status := h.run(t); status != models.TestSetStatusFailed {
+			t.Fatalf("status = %s, want FAILED", status)
+		}
+		want := "application logs unavailable: the application was stopped before the set-end read found this late call"
+		if h.report.report.AppLogs != want {
+			t.Fatalf("AppLogs = %q, want %q", h.report.report.AppLogs, want)
+		}
+	})
+
+	t.Run("pre_stop_late_call_with_empty_logs_uses_neutral_unavailable_note", func(t *testing.T) {
+		h := newPartialRunHarness(t, 2, 0)
+		h.replayer.instrumentation = &stoppedAppLogs{prInstr: h.instr}
+		seedOwnedHTTPMock(h, "test-1", "mock-charge-1", "http://pay:8080/charge")
+		// Late call arrives before stop, but the app produced no logs.
+		h.instr.mockErrorsFor = misses(nil, lateCall)
+		if status := h.run(t); status != models.TestSetStatusFailed {
+			t.Fatalf("status = %s, want FAILED", status)
+		}
+		want := "application logs unavailable: no recent application logs were captured"
+		if h.report.report.AppLogs != want {
+			t.Fatalf("AppLogs = %q, want %q", h.report.report.AppLogs, want)
+		}
+	})
 }

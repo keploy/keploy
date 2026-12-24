@@ -155,6 +155,9 @@ type UnfilteredWindow struct {
 	keyLookupCount        atomic.Int64
 	boundaryShrinkCount   atomic.Int64
 	evictionDeferredCount atomic.Int64
+	// lastSlideRemoved reports whether the most recent slideForTest evicted or
+	// dropped any entry from m.unfiltered (read under MockManager.swapMu).
+	lastSlideRemoved bool
 }
 
 // NewUnfilteredWindow creates a Pass-2 unfiltered window backed by store with
@@ -1253,6 +1256,11 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 		}
 		kt.insertBatchIncremental(entries)
 	}
+	if len(evictKeysGlobal) > 0 || len(dropKeysGlobal) > 0 {
+		w.lastSlideRemoved = true
+	} else {
+		w.lastSlideRemoved = false
+	}
 	// Update DNS statelessUnfiltered map incrementally.
 	if len(evictDNSNames) > 0 || len(restoreDNSOld) > 0 {
 		if km := m.statelessUnfiltered[models.DNS]; km != nil {
@@ -1489,6 +1497,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			rt.mock.MarkPooled()
 			m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
 		}
+		m.publishReadThroughPIIMaskedLocked()
 		m.treesMu.Unlock()
 	}
 	if len(newEntries) > 0 {
@@ -2504,6 +2513,12 @@ func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFu
 		}
 		td.insert(mock.TestModeInfo, mock)
 		b.touched[k] = struct{}{}
+		if mock.Name != "" && models.MockHasPIIMaskedValues(mock) {
+			if b.piiMaskedNames == nil {
+				b.piiMaskedNames = make(map[string]struct{})
+			}
+			b.piiMaskedNames[mock.Name] = struct{}{}
+		}
 		if k == models.DNS {
 			if b.stateless[k] == nil {
 				b.stateless[k] = make(map[string][]*models.Mock)

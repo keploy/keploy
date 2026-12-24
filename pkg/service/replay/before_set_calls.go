@@ -64,6 +64,16 @@ type setCalls struct {
 	// ONLY those exact calls while keeping every other late call (including calls
 	// kept green by the exact plan gate).
 	claimedIdx map[int]bool
+	// piiRelaxedIdx records indices in calls whose owning test was already
+	// PII-masked relaxed before a subsequent retry cycle cleared that test's
+	// current-cycle relaxation, so a later unmasked retry cycle cannot
+	// retroactively turn an earlier cycle's relaxed late call red.
+	piiRelaxedIdx map[int]bool
+	// piiRelaxedBefore records the agent-clock cutoff when a PII-relaxed test
+	// cleared its relaxation for a fresh retry cycle, so late calls of that
+	// earlier cycle that arrive after the cycle boundary (At < cutoff) are also
+	// preserved as relaxed without excusing any call made in the new cycle.
+	piiRelaxedBefore map[string]time.Time
 }
 
 // setsCall reports whether c is the set's, no test's: made before the set's
@@ -105,7 +115,34 @@ func (r *Replayer) agentTime(local time.Time) (time.Time, time.Duration) {
 // reset forgets the previous set's calls and response timestamps.
 func (s *setCalls) reset() {
 	s.mu.Lock()
-	s.calls, s.after, s.last, s.respAt, s.claimedIdx = nil, nil, "", nil, nil
+	s.calls, s.after, s.last, s.respAt, s.claimedIdx, s.piiRelaxedIdx, s.piiRelaxedBefore = nil, nil, "", nil, nil, nil, nil
+	s.mu.Unlock()
+}
+
+// markPIIMaskedRelaxedFor preserves PII-masked relaxation on any already-filed
+// late calls owned by test (and any prior-cycle call proven made before cutoff)
+// before a subsequent retry cycle clears test's current-cycle relaxation.
+func (s *setCalls) markPIIMaskedRelaxedFor(test string, cutoff time.Time) {
+	if test == "" {
+		return
+	}
+	s.mu.Lock()
+	for i, c := range s.calls {
+		if lateCallOwner(c) == test {
+			if s.piiRelaxedIdx == nil {
+				s.piiRelaxedIdx = make(map[int]bool)
+			}
+			s.piiRelaxedIdx[i] = true
+		}
+	}
+	if !cutoff.IsZero() {
+		if s.piiRelaxedBefore == nil {
+			s.piiRelaxedBefore = make(map[string]time.Time)
+		}
+		if prev := s.piiRelaxedBefore[test]; prev.IsZero() || cutoff.After(prev) {
+			s.piiRelaxedBefore[test] = cutoff
+		}
+	}
 	s.mu.Unlock()
 }
 
@@ -432,6 +469,19 @@ func (s *setCalls) failing() []models.UnmatchedCall {
 	return dataPlaneCalls(fail)
 }
 
+// hasLate reports whether any Late (non-Held) call has already been recorded
+// for this set.
+func (s *setCalls) hasLate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.calls {
+		if c.Late && !c.Held {
+			return true
+		}
+	}
+	return false
+}
+
 // failingBeforeResponseForPlan returns Late (non-Held) calls whose ArrivalAt
 // is true and strictly before their owner's response minus clock uncertainty,
 // AND that pass the set's exact-plan counterpart gate (same rule as in-test
@@ -447,11 +497,14 @@ func (s *setCalls) failingBeforeResponseForPlan(plan *exactPlan, totalConsumed m
 	defer s.mu.Unlock()
 	var fail []models.UnmatchedCall
 	for i, c := range s.calls {
-		if !c.Late || c.Held || !s.provenBeforeResponseLocked(c) {
+		if !c.Late || c.Held || s.piiRelaxedIdx[i] || !s.provenBeforeResponseLocked(c) {
 			continue
 		}
 		owner := lateCallOwner(c)
 		if owner == "" {
+			continue
+		}
+		if cutoff := s.piiRelaxedBefore[owner]; !cutoff.IsZero() && c.ArrivalAt && c.At.Before(cutoff) {
 			continue
 		}
 		if recordedValueMismatchCountForTest(plan, owner, []models.UnmatchedCall{c}, totalConsumed, lookup) == 0 {

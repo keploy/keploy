@@ -3038,6 +3038,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	selectedTests := matcherUtils.ArrayToMap(r.config.Test.SelectedTests[testSetID])
 	// Map mock name to Kind for DNS filtering (mappings may have empty Kind)
 	mockKindByName := make(map[string]models.Kind)
+	// piiMaskedAnswerServed tracks whether any test in this RunTestSet
+	// invocation relaxed strict matching after a PII-masked answer (local to
+	// this RunTestSet invocation; zero state kept on Replayer).
+	piiMaskedAnswerServed := false
+	notePIIMaskedConsumed := func(states []models.MockState) {
+		if piiMaskedAnswerServed {
+			return
+		}
+		for _, st := range states {
+			if st.PIIMaskedRelaxed {
+				piiMaskedAnswerServed = true
+				return
+			}
+		}
+	}
 	// reusableMockNames marks mocks excluded from the per-test
 	// consumed-vs-expected assertion: with KEPLOY_PROVEN unset, mocks whose
 	// recorder-derived tier is reusable across tests (session / connection /
@@ -3737,7 +3752,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return models.TestSetStatusFailed, err
 		}
 		r.beforeFirstTestSet(ctx, testRunID)
-		isMappingEnabled := !r.config.DisableMapping || r.exactServing()
+		isMappingEnabled := !r.config.DisableMapping
 
 		if !isMappingEnabled {
 			r.logger.Debug("Mapping-based mock filtering strategy is disabled, using timestamp-based mock filtering strategy")
@@ -4469,14 +4484,19 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			for _, m := range answeredInGap {
 				totalConsumedMocks.Set(m)
 			}
+			notePIIMaskedConsumed(answeredInGap)
+			r.exact.notePIIMaskedRelaxedOwned(name, answeredInGap)
 			consumptionUnread = appendOnce(consumptionUnread, name)
 			r.exact.noteShares(name, nil, err)
 			return
 		}
+		r.exact.notePIIMaskedRelaxedOwned(name, answeredInGap)
+		r.exact.notePIIMaskedRelaxed(name, early)
 		early = append(answeredInGap, early...)
 		for _, m := range early {
 			totalConsumedMocks.Set(m)
 		}
+		notePIIMaskedConsumed(early)
 		noteConsumers(consumers, name, early)
 		noteLearnedAfterEnd(learnedLate, name, early)
 		r.exact.noteShares(name, early, nil)
@@ -4561,6 +4581,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				for _, m := range gap {
 					totalConsumedMocks.Set(m)
 				}
+				notePIIMaskedConsumed(gap)
+				r.exact.notePIIMaskedRelaxedNamed(gap)
 			}
 			totalConsumedMocks = r.rewindConsumedForRetryCycle(totalConsumedMocks, baselineConsumedMocks, allConsumedAcrossCycles)
 			// Record's full round learns in the set's first cycle only. A
@@ -4829,7 +4851,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// its request is sent, so that a drain after the request (the
 			// transport-reset re-send gate, retryResetOnce) holds the request's
 			// consumption alone; it is the test case's, read with the rest.
+			if r.exact.isPIIMaskedRelaxed(testCase.Name) {
+				cutoff, unc := r.agentTime(time.Now().UTC())
+				r.setCalls.markPIIMaskedRelaxedFor(testCase.Name, cutoff.Add(-unc))
+			}
+			r.exact.clearPIIMaskedRelaxed(testCase.Name)
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, testCase.Name)
+			notePIIMaskedConsumed(answeredInGap)
+			r.exact.notePIIMaskedRelaxedOwned(testCase.Name, answeredInGap)
 
 			// Host and Port replacements are now handled inside SimulateHTTP/SimulateGRPC via config parameters.
 			// This ensures that replaceWith configuration takes precedence over global host/port overrides.
@@ -4876,6 +4905,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					for _, m := range drainedConsumed {
 						totalConsumedMocks.Set(m)
 					}
+					notePIIMaskedConsumed(drainedConsumed)
+					r.exact.notePIIMaskedRelaxed(testCase.Name, drainedConsumed)
 					// No test's mapping reads this drain: its flagged mocks go
 					// to their owners by the release rule.
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
@@ -4991,6 +5022,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			var instrumentConsumedFetchErr error
 			if r.instrument {
 				consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx)
+				if err == nil {
+					notePIIMaskedConsumed(consumedMocks)
+					r.exact.notePIIMaskedRelaxed(testCase.Name, consumedMocks)
+				}
 				if err == nil && exactEndErr != nil {
 					err = exactEndErr
 				}
@@ -5002,6 +5037,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 				instrumentConsumedFetchErr = err
 				if err != nil {
+					notePIIMaskedConsumed(answeredInGap)
 					consumptionUnread = appendOnce(consumptionUnread, testCase.Name)
 					if resolvedStatus, ok := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), err); ok {
 						testSetStatus = resolvedStatus
@@ -5188,7 +5224,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if provenswitch.On() {
 				earlyMissed = missed
 			} else if r.exactMatchingForSet() && r.exact != nil && !anyConsumedFetchErr {
-				earlyMissed = recordedValueMismatchCountForTest(r.exact, testCase.Name, read.calls, totalConsumedMocks.Map(), mockLookup)
+				earlyMissed = recordedValueMismatchCountForTestCtx(runTestSetCtx, r.exact, testCase.Name, read.calls, totalConsumedMocks.Map(), mockLookup)
 			}
 			attachMisses := func(res *models.TestResult) {
 				r.attachReadMockErrors(read, testSetID, testCase.Name, res)
@@ -5582,6 +5618,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						if fetched, fetchErr := r.hookImpl.GetConsumedMocks(runTestSetCtx); fetchErr == nil {
 							perTestConsumed = fetched
 							perTestConsumedKnown = true
+							notePIIMaskedConsumed(fetched)
 						} else {
 							// Mirror the instrument-mode skip: leaves
 							// perTestConsumedKnown false so downstream skips
@@ -5908,6 +5945,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			for _, m := range gap {
 				totalConsumedMocks.Set(m)
 			}
+			notePIIMaskedConsumed(gap)
+			r.exact.notePIIMaskedRelaxedNamed(gap)
 			firstCycleLearned = make(map[string]models.MockState, len(allConsumedAcrossCycles)+totalConsumedMocks.Len())
 			for k, v := range allConsumedAcrossCycles {
 				firstCycleLearned[k] = v
@@ -6114,7 +6153,14 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				return r.serveExactPool(runTestSetCtx, r.exact, nextExactTest(rest, nil, nil, refusedTests))
 			}
 			// Exact serving: as the main loop reads what the gap answered.
+			if r.exact.isPIIMaskedRelaxed(tc.Name) {
+				cutoff, unc := r.agentTime(time.Now().UTC())
+				r.setCalls.markPIIMaskedRelaxedFor(tc.Name, cutoff.Add(-unc))
+			}
+			r.exact.clearPIIMaskedRelaxed(tc.Name)
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, tc.Name)
+			notePIIMaskedConsumed(answeredInGap)
+			r.exact.notePIIMaskedRelaxedOwned(tc.Name, answeredInGap)
 
 			// Execute: SimulateRequest returns once response headers arrive;
 			// for streaming cases the body reader is drained later by
@@ -6151,6 +6197,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					for _, m := range drainedConsumed {
 						totalConsumedMocks.Set(m)
 					}
+					notePIIMaskedConsumed(drainedConsumed)
+					r.exact.notePIIMaskedRelaxed(tc.Name, drainedConsumed)
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
 					if drainErr != nil && unreadDrain == "" {
 						unreadDrain = "what " + tc.Name + " consumed before its connection reset"
@@ -6203,6 +6251,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			var streamConsumedErr error
 			if r.instrument {
 				consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx)
+				if err == nil {
+					notePIIMaskedConsumed(consumedMocks)
+					r.exact.notePIIMaskedRelaxed(tc.Name, consumedMocks)
+				}
 				if err == nil && gapReadErr != nil {
 					err = gapReadErr
 				}
@@ -6210,6 +6262,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					consumedMocks = append(answeredInGap, consumedMocks...)
 				}
 				if err != nil {
+					notePIIMaskedConsumed(answeredInGap)
 					streamConsumedErr = err
 					noteConsumedFetchErr(err)
 					utils.LogError(r.logger, err, "failed to get consumed filtered mocks for streaming test")
@@ -6463,6 +6516,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					totalConsumedMocks.Set(m)
 					mockNames = append(mockNames, m.Name)
 				}
+				notePIIMaskedConsumed(additionalMocks)
+				r.exact.notePIIMaskedRelaxed(tc.Name, additionalMocks)
 				noteConsumers(consumers, tc.Name, additionalMocks)
 				noteLearnedAfterEnd(learnedLate, tc.Name, additionalMocks)
 				r.exact.noteShares(tc.Name, additionalMocks, drainErr)
@@ -6529,7 +6584,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if provenswitch.On() {
 				streamMissed = streamCallsMissed
 			} else if r.exactMatchingForSet() && r.exact != nil && !anyConsumedFetchErr && streamConsumedErr == nil {
-				streamMissed = recordedValueMismatchCountForTest(r.exact, tc.Name, streamRead.calls, totalConsumedMocks.Map(), mockLookup)
+				streamMissed = recordedValueMismatchCountForTestCtx(runTestSetCtx, r.exact, tc.Name, streamRead.calls, totalConsumedMocks.Map(), mockLookup)
 			}
 			if streamMissed > 0 && !mockSetMismatch {
 				msg := "calls this streaming test made got no recorded answer; failing it; the report lists each under unmatched_calls"
@@ -6982,7 +7037,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// failed each already (earlyMissed, streamMissed); this finds one only if a
 	// path wrote a result without that verdict.
 	if provenswitch.On() || !anyConsumedFetchErr {
-		if missed := failTestsWithMissesForPlanWith(r.exact, testCaseResults, consumers, totalConsumedMocks.Map(), mockLookup, r.exactMatchingForSet()); len(missed) > 0 {
+		if missed := failTestsWithMissesForPlanWithCtx(runTestSetCtx, r.exact, testCaseResults, consumers, totalConsumedMocks.Map(), mockLookup, r.exactMatchingForSet()); len(missed) > 0 {
 			// Persist flipped rows back to reportDB so Start()'s GetTestCaseResults
 			// read, failedTCsBySetID/passedTCsBySetID, flakiness checks, and
 			// --must-pass all observe the post-loop FAILED verdicts.
@@ -7145,6 +7200,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					totalConsumedMocks.Set(m)
 					allConsumedAcrossCycles[m.Name] = m
 				}
+				notePIIMaskedConsumed(read)
+				r.exact.notePIIMaskedRelaxedNamed(read)
 			})
 		}
 		stopDrained := false
@@ -7194,6 +7251,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						totalConsumedMocks.Set(m)
 						allConsumedAcrossCycles[m.Name] = m
 					}
+					notePIIMaskedConsumed(consumed)
+					r.exact.notePIIMaskedRelaxedNamed(consumed)
 				}
 				stopDrained = true
 			}
@@ -7356,7 +7415,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					failedBySetCalls = true
 				}
 			}
-			_ = calls
 			if _, stopped := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), nil); unclaimedErr != nil && runTestSetCtx.Err() != nil && (stopped || stoppedByUser()) {
 				r.logger.Debug("the read of the set's end was cut short by the set's stop; the stop is its status",
 					zap.String("test-set", testSetID), zap.Error(unclaimedErr))
@@ -7467,6 +7525,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				totalConsumedMocks.Set(m)
 				allConsumedAcrossCycles[m.Name] = m
 			}
+			notePIIMaskedConsumed(late)
+			r.exact.notePIIMaskedRelaxedNamed(late)
 			carryAttr.keepWhateverTheVerdict(passingTotalConsumedMocks, "", late)
 			carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, late)
 		}
@@ -7779,6 +7839,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	if legacyNotice := r.exactLegacyWarning(); legacyNotice != "" {
 		captureWarnings = append(captureWarnings, legacyNotice)
 	}
+	if piiNotice := r.piiMaskedStrictNotice(piiMaskedAnswerServed); piiNotice != "" {
+		captureWarnings = append(captureWarnings, piiNotice)
+		r.logger.Info("test-set replay relaxed strict matching after a PII-masked answer",
+			zap.String("test-set", testSetID),
+			zap.String("notice", piiNotice))
+	}
 	// captureUnverifiedLog is captureUnverified as a log line carries it: a
 	// loss's hosts by their shape (models.CaptureLosses.NotJudgedLogText).
 	captureUnverifiedLog := captureUnverified
@@ -8010,16 +8076,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	// Capture recent app logs before stopBeforeSetEndRead stops the container
-	// only when logs will be included or failing recorded-value late calls are
-	// already queued.
+	// when logs will be included or setCalls already holds a Late call.
+	stoppedBeforeLate := false
 	if !provenswitch.On() && captureOpened && stopForRead != nil {
+		hadLateBeforeStop := r.setCalls.hasLate()
 		if appLogs == "" && appLogsBeforeStop == "" && !composeHalted &&
-			(shouldIncludeAppLogs(testSetStatus) || (r.exact != nil && !anyConsumedFetchErr && len(r.setCalls.failingBeforeResponseForPlan(r.exact, totalConsumedMocks.Map(), mockLookup, false)) > 0)) {
+			(shouldIncludeAppLogs(testSetStatus) || hadLateBeforeStop) {
 			logCtx, cancelLogs := context.WithTimeout(context.WithoutCancel(runTestSetCtx), 10*time.Second)
 			appLogsBeforeStop = r.instrumentation.GetRecentAppLogs(logCtx)
 			cancelLogs()
 		}
 		r.stopBeforeSetEndRead(stopForRead)
+		stoppedBeforeLate = !hadLateBeforeStop
 		if !composeHalted {
 			readCtx, cancelRead := context.WithTimeout(ctx, setEndDrainBudget)
 			if r.readAfterLastTest(readCtx, testSetID) {
@@ -8089,8 +8157,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 	// A set not judged only for a stale mapping is no application's fault:
 	// its report carries no application logs. Evaluated after default-strict
-	// lateFail so a set flipped PASSED -> FAILED keeps its app logs.
-	if !shouldIncludeAppLogs(testSetStatus) || (staleOnly != "" && notJudged == staleOnly) {
+	// lateFail so a set flipped PASSED -> FAILED keeps its app logs (or notes
+	// that none were available when the container was already stopped before
+	// the set-end read found the late call).
+	includeLogs := shouldIncludeAppLogs(testSetStatus) || (failedBySetCalls && lateFailCount > 0)
+	if !includeLogs || (staleOnly != "" && notJudged == staleOnly) {
 		appLogs = ""
 	} else if appLogs == "" {
 		if appLogsBeforeStop != "" {
@@ -8099,6 +8170,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			logCtx, cancel := context.WithTimeout(context.WithoutCancel(runTestSetCtx), 10*time.Second)
 			defer cancel()
 			appLogs = r.instrumentation.GetRecentAppLogs(logCtx)
+			if appLogs == "" && failedBySetCalls && lateFailCount > 0 {
+				if stoppedBeforeLate {
+					appLogs = "application logs unavailable: the application was stopped before the set-end read found this late call"
+				} else {
+					appLogs = "application logs unavailable: no recent application logs were captured"
+				}
+			}
 		}
 	}
 	// The status is final here, and no error of keploy's that leaves the set
@@ -8347,6 +8425,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		r.logger.Warn(msg, fields...)
 	}
+	var coldStats models.MockStats
+	var coldStatsErr error
+	var coldStatsRead bool
+	if r.instrument && !r.noAgent && r.instrumentation != nil {
+		coldStats, coldStatsErr = r.probeMockStats(runTestSetCtx)
+		coldStatsRead = true
+		if coldStatsErr == nil {
+			for _, n := range coldStats.ColdCacheNotices {
+				r.logger.Info("cold-cache read answered from another recording",
+					zap.String("testSetID", testSetID),
+					zap.String("kind", string(n.Kind)),
+					zap.String("call", n.CallShape),
+					zap.String("origin", n.Message),
+					zap.String("recording", n.MockName))
+			}
+		}
+	}
 	var preservedFromFile []string
 	if prune {
 		var preserveErr error
@@ -8358,7 +8453,35 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				zap.Error(preserveErr))
 		}
 	}
+	if prune && coldStatsRead {
+		switch {
+		case coldStatsErr != nil:
+			prune = false
+			r.logger.Warn("skipping --remove-unused-mocks: could not read cold-cache served recording names from the agent",
+				zap.String("testSetID", testSetID),
+				zap.Error(coldStatsErr))
+		case coldStats.ColdCacheError != "":
+			prune = false
+			r.logger.Warn("skipping --remove-unused-mocks: agent could not read cold-cache served recording names from its proxy",
+				zap.String("testSetID", testSetID),
+				zap.String("coldCacheError", coldStats.ColdCacheError))
+		case !coldStats.ColdCacheCounted && r.exactMatchingForSet():
+			prune = false
+			r.logger.Warn("skipping --remove-unused-mocks: agent did not report cold-cache served recording names",
+				zap.String("testSetID", testSetID))
+		}
+	}
 	if prune {
+		// Keep every recording that answered a cold-cache READ in this set
+		// (unbounded by any notice cap, never counted as consumed).
+		for _, name := range coldStats.ColdCacheServed {
+			if name == "" {
+				continue
+			}
+			if _, exists := passingTotalConsumedMocks[name]; !exists {
+				passingTotalConsumedMocks[name] = models.MockState{Name: name}
+			}
+		}
 		// Keep the set's background recordings (worker:, startup:), consumed or
 		// not: no test owns one, so no test's consumption keeps it, and the next
 		// run reads a call's miss against it. Also preserve every worker: and
@@ -9262,14 +9385,38 @@ func resolveMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo, groups ...[
 	}
 }
 
-// resolveOnDiskMySQLPreparedCallKeys lazily resolves call keys for on-disk
+// resolveOnDiskMySQLPreparedCallKeysCtx lazily resolves call keys for on-disk
 // MySQL COM_STMT_EXECUTE mocks (which carry StatementID + connID without
-// repeating SQL text) only when a MySQL miss actually needs a call key,
-// keeping the zero-miss path at zero disk reads. Reused (connID, stmtID)
-// pairs with distinct SQL fail closed to "".
-func resolveOnDiskMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo) {
+// repeating SQL text) using LoadPayloadBatch and the run's ctx so cancellation
+// stops disk reads promptly and all MySQL mocks in a file are read with one
+// open/stat/close. Reused (connID, stmtID) pairs with distinct SQL fail closed
+// to "". Every decoded on-disk MySQL mock's call key is cached on plan so no
+// MySQL recording is decoded twice in the set.
+func resolveOnDiskMySQLPreparedCallKeysCtx(ctx context.Context, plan *exactPlan, lookup map[string]mockDisplayInfo) error {
 	if len(lookup) == 0 {
-		return
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var names []string
+	var views []*models.OnDiskView
+	for name, info := range lookup {
+		if info.protocol != string(models.MySQL) || info.onDisk == nil {
+			continue
+		}
+		names = append(names, name)
+		views = append(views, info.onDisk)
+	}
+	if len(views) == 0 {
+		return nil
+	}
+	infos, err := models.LoadOnDiskMySQLPreparedInfoBatch(ctx, views)
+	if err != nil {
+		return err
 	}
 	type stmtRef struct {
 		connID string
@@ -9279,54 +9426,67 @@ func resolveOnDiskMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo) {
 	var ambigConn map[stmtRef]bool
 	var byID map[uint32]string
 	var ambigID map[uint32]bool
-	var execNames []string
-	var execRefs []stmtRef
-	for name, info := range lookup {
-		if info.protocol != string(models.MySQL) || info.onDisk == nil {
-			continue
-		}
-		connID, stmtID, sqlText, isPrep, isExec := info.onDisk.MySQLPreparedStmtInfo()
-		if isPrep && stmtID != 0 && sqlText != "" {
+	var execIndices []int
+	for i, rec := range infos {
+		if rec.IsPrepare && rec.StmtID != 0 && rec.SQLText != "" {
 			if byConn == nil {
 				byConn = make(map[stmtRef]string)
 				ambigConn = make(map[stmtRef]bool)
 				byID = make(map[uint32]string)
 				ambigID = make(map[uint32]bool)
 			}
-			ref := stmtRef{connID: connID, stmtID: stmtID}
-			if prev, exists := byConn[ref]; exists && prev != sqlText {
+			ref := stmtRef{connID: rec.ConnID, stmtID: rec.StmtID}
+			if prev, exists := byConn[ref]; exists && prev != rec.SQLText {
 				ambigConn[ref] = true
 			} else {
-				byConn[ref] = sqlText
+				byConn[ref] = rec.SQLText
 			}
-			if prev, exists := byID[stmtID]; exists && prev != sqlText {
-				ambigID[stmtID] = true
+			if prev, exists := byID[rec.StmtID]; exists && prev != rec.SQLText {
+				ambigID[rec.StmtID] = true
 			} else {
-				byID[stmtID] = sqlText
+				byID[rec.StmtID] = rec.SQLText
 			}
-		} else if isExec && stmtID != 0 && info.callKey == "" {
-			execNames = append(execNames, name)
-			execRefs = append(execRefs, stmtRef{connID: connID, stmtID: stmtID})
+		} else if rec.IsExecute && rec.StmtID != 0 && rec.CallKey == "" && lookup[names[i]].callKey == "" {
+			execIndices = append(execIndices, i)
+		}
+		if plan != nil {
+			if plan.callKeyCache == nil {
+				plan.callKeyCache = make(map[string]string, len(names))
+			}
+			if !rec.IsExecute || rec.StmtID == 0 || rec.CallKey != "" {
+				plan.callKeyCache[names[i]] = rec.CallKey
+			} else if lookup[names[i]].callKey != "" {
+				plan.callKeyCache[names[i]] = lookup[names[i]].callKey
+			}
 		}
 	}
-	if len(byConn) == 0 || len(execNames) == 0 {
-		return
-	}
-	for i, name := range execNames {
-		ref := execRefs[i]
+	for _, idx := range execIndices {
+		name := names[idx]
+		rec := infos[idx]
+		ref := stmtRef{connID: rec.ConnID, stmtID: rec.StmtID}
 		var sqlText string
-		if !ambigConn[ref] {
-			sqlText = byConn[ref]
+		if len(byConn) > 0 {
+			if !ambigConn[ref] {
+				sqlText = byConn[ref]
+			}
+			if sqlText == "" && ref.connID == "" && !ambigConn[ref] && !ambigID[ref.stmtID] {
+				sqlText = byID[ref.stmtID]
+			}
 		}
-		if sqlText == "" && ref.connID == "" && !ambigConn[ref] && !ambigID[ref.stmtID] {
-			sqlText = byID[ref.stmtID]
+		key := models.MySQLStmtExecuteKey(sqlText)
+		if plan != nil {
+			if plan.callKeyCache == nil {
+				plan.callKeyCache = make(map[string]string, len(names))
+			}
+			plan.callKeyCache[name] = key
 		}
-		if key := models.MySQLStmtExecuteKey(sqlText); key != "" {
+		if key != "" {
 			info := lookup[name]
 			info.callKey = key
 			lookup[name] = info
 		}
 	}
+	return nil
 }
 
 // addMockDisplayInfo adds each mock's display info to the lookup, keyed by
@@ -9947,7 +10107,14 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 	// BaseTime) stages the set once, and the agent then serves its pool
 	// (exact.go).
 	if r.exact != nil && afterTime.Equal(models.BaseTime) && len(expectedMockMapping) == 0 {
-		params.Exact = &models.ExactServing{Stage: true, Pool: append([]string(nil), r.exact.pool...), Worker: r.exact.staged(), Order: r.exact.stagedOrder()}
+		params.Exact = &models.ExactServing{
+			Stage:      true,
+			Pool:       append([]string(nil), r.exact.pool...),
+			Worker:     r.exact.staged(),
+			Order:      r.exact.stagedOrder(),
+			Owners:     r.exact.stagedOwners(),
+			OwnerOrder: append([]string(nil), r.exact.order...),
+		}
 		if r.exact.background {
 			params.Exact.Background = models.RecordedWithS12Routing
 		}

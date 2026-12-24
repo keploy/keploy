@@ -40,6 +40,9 @@ const (
 	// 1=Session, 2=Connection) at zero extra byte cost per entry.
 	compactFlagLifetimeShift       = 6
 	compactFlagLifetimeMask  uint8 = 0x3 << compactFlagLifetimeShift
+	// Bit 7 of compactEntry.protoFlags marks recordings excluded from
+	// ColdCacheReadPool (protocol-phase, undelivered, message delivery, async).
+	compactProtoFlagColdExcluded uint8 = 1 << 7
 )
 
 func (e compactEntry) origLifetime() models.Lifetime {
@@ -277,6 +280,7 @@ func (c *compactDiskIndex) toDiskEntry(ce compactEntry) diskEntry {
 		respLen:         int(ce.respLen),
 		respMeta:        meta,
 		messageDelivery: ce.flags&compactFlagDelivery != 0,
+		coldExcluded:    ce.protoFlags&compactProtoFlagColdExcluded != 0 || ce.flags&(compactFlagDelivery|compactFlagProtocolPhase) != 0,
 	}
 }
 
@@ -357,6 +361,10 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry, meta compactAddMeta)
 		name = name[:65535]
 	}
 	addSeq := uint32(c.totalCount)
+	protoFlags := meta.protoFlags &^ compactProtoFlagColdExcluded
+	if e.coldExcluded {
+		protoFlags |= compactProtoFlagColdExcluded
+	}
 	ce := compactEntry{
 		reqTsNano:   e.reqTsNano,
 		resTsNano:   e.resTsNano,
@@ -370,7 +378,7 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry, meta compactAddMeta)
 		nameLen:     uint16(len(name)),
 		clockID:     meta.clockID,
 		flags:       flags,
-		protoFlags:  meta.protoFlags,
+		protoFlags:  protoFlags,
 	}
 	c.kindCounts[m.Kind]++
 	c.totalCount++

@@ -412,6 +412,30 @@ func (db *TreeDb) findByName(name string) *models.Mock {
 	return mk
 }
 
+// findByNameAndKind returns a live *models.Mock in db matching (name, kind)
+// and whether db's incremental name index was enabled, under a single RLock.
+// It inspects both byName and byNameDup so duplicate mock names with distinct
+// kinds never silently miss, and avoids split-lock races with enableNameIndex.
+func (db *TreeDb) findByNameAndKind(name string, kind models.Kind) (*models.Mock, bool) {
+	if db == nil || name == "" {
+		return nil, false
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if !db.trackByName {
+		return nil, false
+	}
+	if mk := db.byName[name]; mk != nil && (kind == "" || mk.Kind == kind) {
+		return mk, true
+	}
+	for _, dup := range db.byNameDup[name] {
+		if dup != nil && (kind == "" || dup.Kind == kind) {
+			return dup, true
+		}
+	}
+	return nil, true
+}
+
 // snapshotKeyedEntries returns all live (TestModeInfo, *models.Mock) pairs in
 // strict tree order for two-pointer merge walks with off-heap entries.
 func (db *TreeDb) snapshotKeyedEntries() []treeBatchEntry {

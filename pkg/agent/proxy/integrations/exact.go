@@ -36,10 +36,23 @@ type ExactMatchingReader interface {
 	ExactMatchingArmed() bool
 }
 
+// ExactMatchingSuppressedReader is an optional MockMemDb capability: a store
+// that has relaxed exact request matching for the current test (once a test
+// has been served an answer carrying PII-masked values, its later calls are
+// decided as in v3.13.23 while exact-view scoping and consume semantics stay
+// intact).
+type ExactMatchingSuppressedReader interface {
+	ExactMatchingSuppressed() bool
+}
+
 // ExactMatching reports whether db enforces exact request matching now, either
 // because an exact view is armed (ExactServing) or because exact matching was
-// explicitly armed on the store (ExactMatchingReader).
+// explicitly armed on the store (ExactMatchingReader), unless the store has
+// suppressed exact matching for the current test (ExactMatchingSuppressedReader).
 func ExactMatching(db MockMemDb) bool {
+	if sup, ok := db.(ExactMatchingSuppressedReader); ok && sup.ExactMatchingSuppressed() {
+		return false
+	}
 	if ExactServing(db) {
 		return true
 	}

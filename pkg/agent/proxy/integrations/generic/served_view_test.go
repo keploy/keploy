@@ -290,8 +290,8 @@ func TestEveryGenericServeStatesTheViewItGave(t *testing.T) {
 		{"a later exchange sent as recorded, a fresh value", true, []string{lookup + "1\r\n"}, false, []string{lookup + "1\r\n"}, false, fresh, true, ""},
 		{"a request sent in other pieces than recorded, a fresh value", false, []string{lookup, "1\r\n"}, false, []string{lookup + "1\r\n"}, false, fresh, true, ""},
 		{"a later exchange sent in other pieces than recorded, a fresh value", true, []string{lookup, "1\r\n"}, false, []string{lookup + "1\r\n"}, false, fresh, true, ""},
-		{"a binary request like the recording", false, []string{bin + "1\r\n"}, false, []string{bin + "4242\r\n"}, true, "", false, ""},
-		{"a request other than its obfuscated recorded piece", false, []string{lookup + "1\r\n"}, true, []string{lookup + "4242\r\n"}, true, "", false, ""},
+		{"a binary request like the recording", false, []string{bin + "1\r\n"}, false, []string{bin + "4242\r\n"}, false, fresh, false, ""},
+		{"a request other than its obfuscated recorded piece", false, []string{lookup + "1\r\n"}, true, []string{lookup + "4242\r\n"}, false, fresh, false, ""},
 		{"a later binary exchange like the recording", true, []string{bin + "1\r\n"}, false, []string{bin + "4242\r\n"}, true, "", false, ""},
 		{"a later exchange other than its obfuscated recorded piece", true, []string{lookup + "1\r\n"}, true, []string{lookup + "4242\r\n"}, true, "", false, ""},
 	} {

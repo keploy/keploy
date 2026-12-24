@@ -335,7 +335,14 @@ func keptDisplay(s string) (kept string, long bool) {
 // back (its file was rewritten once its set ran) has its kind's own, as a mock
 // that carries nothing identifying does.
 func (d *payloadOnDisk) display(m *Mock, of func(*Mock) string, unknown string) string {
-	read, err := d.src.LoadPayload(context.Background(), d.at)
+	return d.displayCtx(context.Background(), m, of, unknown)
+}
+
+func (d *payloadOnDisk) displayCtx(ctx context.Context, m *Mock, of func(*Mock) string, unknown string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	read, err := d.src.LoadPayload(ctx, d.at)
 	if err != nil {
 		return unknown
 	}
@@ -403,13 +410,300 @@ func (v *OnDiskView) CallKey() string {
 	return v.d.display(v.skeleton(), MockCallKey, "")
 }
 
+// OnDiskCallKeyResult holds the canonical call key computed from one on-disk
+// mock payload without retaining the payload in memory. NeedsMySQLPrepared is
+// true when the mock is a MySQL COM_STMT_EXECUTE packet whose SQL text must be
+// resolved from the set's COM_STMT_PREPARE recordings.
+type OnDiskCallKeyResult struct {
+	Key                string
+	NeedsMySQLPrepared bool
+}
+
+// CallKeyContext computes MockCallKey of the mock using ctx so cancellation
+// stops disk reads promptly. It also reports whether a MySQL COM_STMT_EXECUTE
+// recording requires prepared-statement resolution without a second disk read.
+func (v *OnDiskView) CallKeyContext(ctx context.Context) (OnDiskCallKeyResult, error) {
+	if v == nil || v.d == nil {
+		return OnDiskCallKeyResult{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return OnDiskCallKeyResult{}, err
+	}
+	read, err := v.d.src.LoadPayload(ctx, v.d.at)
+	if err != nil {
+		if ctx.Err() != nil {
+			return OnDiskCallKeyResult{}, ctx.Err()
+		}
+		return OnDiskCallKeyResult{}, err
+	}
+	if read == nil {
+		return OnDiskCallKeyResult{}, fmt.Errorf("on-disk payload missing for %q", v.d.at.Name)
+	}
+	c := *v.skeleton()
+	c.onDisk = nil
+	c.Spec = read.Spec
+	return onDiskCallKeyFromDecoded(&c), nil
+}
+
+func onDiskCallKeyFromDecoded(c *Mock) OnDiskCallKeyResult {
+	key := MockCallKey(c)
+	if key != "" {
+		return OnDiskCallKeyResult{Key: key}
+	}
+	if c.Kind == MySQL {
+		_, stmtID, _, _, isExec := MySQLPreparedStmtInfo(c)
+		if isExec && stmtID != 0 {
+			return OnDiskCallKeyResult{NeedsMySQLPrepared: true}
+		}
+	}
+	return OnDiskCallKeyResult{}
+}
+
+// onDiskBatchChunk bounds how many full on-disk mock payloads are decoded into
+// memory at once inside LoadOnDiskCallKeysBatch and
+// LoadOnDiskMySQLPreparedInfoBatch so large sets never materialize all payloads
+// simultaneously.
+const onDiskBatchChunk = 64
+
+// LoadOnDiskCallKeysBatch decodes a batch of on-disk views grouped by their
+// PayloadSource in bounded chunks via BatchPayloadSource.LoadPayloadBatch when
+// available, honoring ctx cancellation and returning an error if any payload
+// cannot be read (so callers fail closed to notice rather than false red).
+// Decoded payloads are discarded immediately after computing each call key.
+func LoadOnDiskCallKeysBatch(ctx context.Context, views []*OnDiskView) ([]OnDiskCallKeyResult, error) {
+	out := make([]OnDiskCallKeyResult, len(views))
+	if len(views) == 0 {
+		return out, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type srcGroup struct {
+		src     PayloadSource
+		indices []int
+		ats     []PayloadAt
+	}
+	var groups []srcGroup
+	for i, v := range views {
+		if v == nil || v.d == nil {
+			continue
+		}
+		gi := -1
+		for k := range groups {
+			if groups[k].src == v.d.src {
+				gi = k
+				break
+			}
+		}
+		if gi < 0 {
+			groups = append(groups, srcGroup{src: v.d.src})
+			gi = len(groups) - 1
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].ats = append(groups[gi].ats, v.d.at)
+	}
+	for _, g := range groups {
+		for start := 0; start < len(g.ats); start += onDiskBatchChunk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := start + onDiskBatchChunk
+			if end > len(g.ats) {
+				end = len(g.ats)
+			}
+			chunkAts := g.ats[start:end]
+			chunkIdx := g.indices[start:end]
+			var loaded []*Mock
+			var batchOK bool
+			if batcher, ok := g.src.(BatchPayloadSource); ok {
+				var err error
+				loaded, err = batcher.LoadPayloadBatch(ctx, chunkAts)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if errors.Is(err, ErrPayloadFileReplaced) {
+						return nil, err
+					}
+				} else if len(loaded) == len(chunkAts) {
+					batchOK = true
+				}
+			}
+			if !batchOK {
+				loaded = make([]*Mock, len(chunkAts))
+				for j, at := range chunkAts {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					read, err := g.src.LoadPayload(ctx, at)
+					if err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, err
+					}
+					if read == nil {
+						return nil, fmt.Errorf("on-disk payload missing for %q", at.Name)
+					}
+					loaded[j] = read
+				}
+			}
+			for j, idx := range chunkIdx {
+				if loaded[j] == nil {
+					return nil, fmt.Errorf("on-disk payload missing for %q", chunkAts[j].Name)
+				}
+				c := *views[idx].skeleton()
+				c.onDisk = nil
+				c.Spec = loaded[j].Spec
+				out[idx] = onDiskCallKeyFromDecoded(&c)
+				loaded[j] = nil
+			}
+		}
+	}
+	return out, nil
+}
+
+// OnDiskMySQLPreparedInfo holds the prepared-statement metadata and direct call
+// key extracted from one on-disk MySQL mock without retaining its payload.
+type OnDiskMySQLPreparedInfo struct {
+	CallKey   string
+	ConnID    string
+	StmtID    uint32
+	SQLText   string
+	IsPrepare bool
+	IsExecute bool
+}
+
+// LoadOnDiskMySQLPreparedInfoBatch reads on-disk MySQL mock views in bounded
+// chunks via BatchPayloadSource.LoadPayloadBatch when supported, honoring ctx
+// cancellation, returning an error on unreadable payloads (fail closed), and
+// discarding each payload immediately after extraction.
+func LoadOnDiskMySQLPreparedInfoBatch(ctx context.Context, views []*OnDiskView) ([]OnDiskMySQLPreparedInfo, error) {
+	out := make([]OnDiskMySQLPreparedInfo, len(views))
+	if len(views) == 0 {
+		return out, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type srcGroup struct {
+		src     PayloadSource
+		indices []int
+		ats     []PayloadAt
+	}
+	var groups []srcGroup
+	for i, v := range views {
+		if v == nil || v.d == nil || v.kind != MySQL {
+			continue
+		}
+		gi := -1
+		for k := range groups {
+			if groups[k].src == v.d.src {
+				gi = k
+				break
+			}
+		}
+		if gi < 0 {
+			groups = append(groups, srcGroup{src: v.d.src})
+			gi = len(groups) - 1
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		groups[gi].ats = append(groups[gi].ats, v.d.at)
+	}
+	for _, g := range groups {
+		for start := 0; start < len(g.ats); start += onDiskBatchChunk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := start + onDiskBatchChunk
+			if end > len(g.ats) {
+				end = len(g.ats)
+			}
+			chunkAts := g.ats[start:end]
+			chunkIdx := g.indices[start:end]
+			var loaded []*Mock
+			var batchOK bool
+			if batcher, ok := g.src.(BatchPayloadSource); ok {
+				var err error
+				loaded, err = batcher.LoadPayloadBatch(ctx, chunkAts)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if errors.Is(err, ErrPayloadFileReplaced) {
+						return nil, err
+					}
+				} else if len(loaded) == len(chunkAts) {
+					batchOK = true
+				}
+			}
+			if !batchOK {
+				loaded = make([]*Mock, len(chunkAts))
+				for j, at := range chunkAts {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					read, err := g.src.LoadPayload(ctx, at)
+					if err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, err
+					}
+					if read == nil {
+						return nil, fmt.Errorf("on-disk payload missing for %q", at.Name)
+					}
+					loaded[j] = read
+				}
+			}
+			for j, idx := range chunkIdx {
+				if loaded[j] == nil {
+					return nil, fmt.Errorf("on-disk payload missing for %q", chunkAts[j].Name)
+				}
+				c := *views[idx].skeleton()
+				c.onDisk = nil
+				c.Spec = loaded[j].Spec
+				connID, stmtID, sqlText, isPrep, isExec := MySQLPreparedStmtInfo(&c)
+				out[idx] = OnDiskMySQLPreparedInfo{
+					CallKey:   MockCallKey(&c),
+					ConnID:    connID,
+					StmtID:    stmtID,
+					SQLText:   sqlText,
+					IsPrepare: isPrep,
+					IsExecute: isExec,
+				}
+				loaded[j] = nil
+			}
+		}
+	}
+	return out, nil
+}
+
 // MySQLPreparedStmtInfo returns MySQLPreparedStmtInfo of the mock as recorded,
 // reading its payload back on demand without retaining it in memory.
 func (v *OnDiskView) MySQLPreparedStmtInfo() (connID string, stmtID uint32, sqlText string, isPrepare, isExecute bool) {
+	return v.MySQLPreparedStmtInfoContext(context.Background())
+}
+
+// MySQLPreparedStmtInfoContext returns MySQLPreparedStmtInfo of the mock as
+// recorded using ctx so cancellation stops disk reads promptly.
+func (v *OnDiskView) MySQLPreparedStmtInfoContext(ctx context.Context) (connID string, stmtID uint32, sqlText string, isPrepare, isExecute bool) {
 	if v == nil || v.d == nil || v.kind != MySQL {
 		return "", 0, "", false, false
 	}
-	read, err := v.d.src.LoadPayload(context.Background(), v.d.at)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	read, err := v.d.src.LoadPayload(ctx, v.d.at)
 	if err != nil || read == nil {
 		return "", 0, "", false, false
 	}

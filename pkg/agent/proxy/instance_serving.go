@@ -250,6 +250,10 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	for _, st := range s.staged {
 		st.apply(wm)
 	}
+	// Bind run's shared cold-cache store and recordedSetGen AFTER replaying
+	// s.staged so replaying "session" / "mocksWindow" onto a late-joining
+	// worker never wipes run's live cold-cache index, keep set, or notices.
+	wm.shareColdCache(run)
 	if run.exact.scopedSuite.Load() {
 		wm.SetScopedSuite(true)
 	}
@@ -313,6 +317,33 @@ func (p *Proxy) setScopedSuiteOnManagers(on bool) {
 	s.mu.RLock()
 	for _, wm := range s.mgrs {
 		wm.SetScopedSuite(on)
+	}
+	s.mu.RUnlock()
+}
+
+func (p *Proxy) clearWorkerPIIRelaxedOnManagers(scope string) {
+	if scope == "" {
+		return
+	}
+	if m := p.getMockManager(); m != nil {
+		m.clearWorkerPIIRelaxed(scope)
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.clearWorkerPIIRelaxed(scope)
+	}
+	s.mu.RUnlock()
+}
+
+func (p *Proxy) clearAllWorkerPIIRelaxedOnManagers() {
+	if m := p.getMockManager(); m != nil {
+		m.clearAllWorkerPIIRelaxed()
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.clearAllWorkerPIIRelaxed()
 	}
 	s.mu.RUnlock()
 }
