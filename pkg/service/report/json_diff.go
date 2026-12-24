@@ -20,8 +20,10 @@ func GenerateTableDiff(expected, actual string) (string, error) {
 
 	aMap := map[string]string{}
 	bMap := map[string]string{}
-	flattenToMap(exp, "", aMap)
-	flattenToMap(act, "", bMap)
+	aFilled := map[string]string{}
+	bFilled := map[string]string{}
+	flattenToMap(exp, "", aMap, aFilled)
+	flattenToMap(act, "", bMap, bFilled)
 
 	keysSet := map[string]struct{}{}
 	for k := range aMap {
@@ -46,6 +48,11 @@ func GenerateTableDiff(expected, actual string) (string, error) {
 
 		// Only report on differences
 		if aok && bok && av == bv {
+			continue
+		}
+		// An empty container that the other side filled, or the reverse: the
+		// rows of the elements it gained or lost say so.
+		if aok && !bok && bFilled[k] == av || !aok && bok && aFilled[k] == bv {
 			continue
 		}
 
@@ -94,9 +101,16 @@ func parseJSONLoose(s string) (any, error) {
 }
 
 // flattenToMap recursively flattens a JSON-like structure into a map of path -> value strings.
-func flattenToMap(v any, base string, out map[string]string) {
+// An empty container is a value of its own, "{}" or "[]". A container that holds
+// something has no value; filled gets its path and what it would be if empty.
+func flattenToMap(v any, base string, out, filled map[string]string) {
 	switch x := v.(type) {
 	case map[string]any:
+		if len(x) == 0 {
+			putEmpty(out, base, "{}")
+			return
+		}
+		filled[pathWithDollar(base)] = "{}"
 		keys := make([]string, 0, len(x))
 		for k := range x {
 			keys = append(keys, k)
@@ -107,16 +121,21 @@ func flattenToMap(v any, base string, out map[string]string) {
 			if base != "" {
 				next = base + "." + k
 			}
-			flattenToMap(x[k], next, out)
+			flattenToMap(x[k], next, out, filled)
 		}
 	case []any:
+		if len(x) == 0 {
+			putEmpty(out, base, "[]")
+			return
+		}
+		filled[pathWithDollar(base)] = "[]"
 		for i, it := range x {
 			next := fmt.Sprintf("%s[%d]", base, i)
 			if base == "" {
 				// Handle root-level arrays
 				next = fmt.Sprintf("$[%d]", i)
 			}
-			flattenToMap(it, next, out)
+			flattenToMap(it, next, out, filled)
 		}
 	default:
 		js, err := json.Marshal(x)
@@ -124,6 +143,16 @@ func flattenToMap(v any, base string, out map[string]string) {
 			js = []byte(fmt.Sprintf("%v", x))
 		}
 		out[pathWithDollar(base)] = string(js)
+	}
+}
+
+// putEmpty records an empty container, unless its path has a value already: the
+// key "a.b" has the path of a "b" inside "a", and an empty container there must
+// not hide a change to that value.
+func putEmpty(out map[string]string, base, container string) {
+	path := pathWithDollar(base)
+	if _, taken := out[path]; !taken {
+		out[path] = container
 	}
 }
 
