@@ -812,11 +812,25 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 	t.Run("load_data_raw_text_and_schema_diff_notice", func(t *testing.T) {
 		mLoad := mkTestMySQLQueryMock(t, "load-a", "LOAD DATA INFILE 'a.csv' INTO TABLE items", "load-ok", recAt, map[string]string{"database": "tenant_a"}, nil)
 		mm := makeExactTestMySQLManager(t, "tc-load", []*models.Mock{mLoad}, []*models.Mock{mLoad}, []*models.Mock{mLoad}, winStart, winEnd, recAt)
-		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq("LOAD DATA INFILE 'b.csv' INTO TABLE items"), mm, &wire.DecodeContext{Database: "tenant_a"}); err != nil || ok {
-			t.Fatalf("LOAD DATA a.csv vs b.csv must be REFUSED, got ok=%v err=%v", ok, err)
+		// Different table name -> structural mismatch -> REFUSED.
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq("LOAD DATA INFILE 'a.csv' INTO TABLE users"), mm, &wire.DecodeContext{Database: "tenant_a"}); err != nil || ok {
+			t.Fatalf("LOAD DATA different table must be REFUSED, got ok=%v err=%v", ok, err)
 		}
+		// File name goes to value judge (dynamicval): a.csv vs b.csv is UNCLEAR
+		// -> served with 1 notice (never refused by a parser-local rule).
+		coreFile, logsFile := observer.New(zapcore.InfoLevel)
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(coreFile), liveTestQueryReq("LOAD DATA INFILE 'b.csv' INTO TABLE items"), mm, &wire.DecodeContext{Database: "tenant_a"}); err != nil || !ok {
+			t.Fatalf("LOAD DATA a.csv vs b.csv: want SERVED with 1 notice via value judge, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if logsFile.Len() != 1 {
+			t.Fatalf("LOAD DATA a.csv vs b.csv notices = %d, want 1", logsFile.Len())
+		}
+
+		// Schema-diff notice on exact LOAD DATA text must NOT log schema values.
+		mLoadS := mkTestMySQLQueryMock(t, "load-s", "LOAD DATA INFILE 'a.csv' INTO TABLE items", "load-s-ok", recAt, map[string]string{"database": "tenant_a"}, nil)
+		mmS := makeExactTestMySQLManager(t, "tc-load-s", []*models.Mock{mLoadS}, []*models.Mock{mLoadS}, []*models.Mock{mLoadS}, winStart, winEnd, recAt)
 		core, logs := observer.New(zapcore.InfoLevel)
-		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("LOAD DATA INFILE 'a.csv' INTO TABLE items"), mm, &wire.DecodeContext{Database: "tenant_b"}); err != nil || !ok {
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(core), liveTestQueryReq("LOAD DATA INFILE 'a.csv' INTO TABLE items"), mmS, &wire.DecodeContext{Database: "tenant_b"}); err != nil || !ok {
 			t.Fatalf("LOAD DATA exact text with differing schema: want SERVED with notice, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 		if logs.Len() != 1 || !strings.Contains(logs.All()[0].Message, "schema") {
@@ -850,6 +864,57 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 			liveTestQueryReq("LOAD DATA FROM S3 's3://bucket/import_6ba7b810-9dad-41d1-80b4-00c04fd43002.csv' INTO TABLE items"),
 			mmS3, &wire.DecodeContext{}); err != nil || !ok || okInfo(resp) != "load-s3-ok" {
 			t.Fatalf("LOAD DATA FROM S3 with new UUID filename: want SERVED, got ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		// LOAD DATA FROM S3 with date folders (YYYY/MM/DD, YYYY/MM/DD/HH, dt=YYYY-MM-DD,
+		// and date folder + UUID filename) all go through the value judge -> SERVED.
+		nov30 := time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC)
+		dec01 := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+		for _, tc := range []struct {
+			name     string
+			recPath  string
+			livePath string
+		}{
+			{"date_folder_fixed", "s3://bucket/exports/2026/11/30/orders.csv", "s3://bucket/exports/2026/12/01/orders.csv"},
+			{"date_folder_uuid", "s3://bucket/exports/2026/11/30/import_550e8400-e29b-41d4-a716-446655440001.csv", "s3://bucket/exports/2026/12/01/import_6ba7b810-9dad-41d1-80b4-00c04fd43002.csv"},
+			{"date_folder_hour", "s3://bucket/exports/2026/11/30/23/orders.csv", "s3://bucket/exports/2026/12/01/01/orders.csv"},
+			{"hive_dt", "s3://bucket/exports/dt=2026-11-30/orders.csv", "s3://bucket/exports/dt=2026-12-01/orders.csv"},
+		} {
+			mDate := mkTestMySQLQueryMock(t, "load-date-"+tc.name,
+				"LOAD DATA FROM S3 '"+tc.recPath+"' INTO TABLE items",
+				"load-date-ok-"+tc.name, nov30, nil, nil)
+			mmDate := makeExactTestMySQLManager(t, "tc-load-date-"+tc.name, []*models.Mock{mDate}, []*models.Mock{mDate}, []*models.Mock{mDate}, nov30.Add(-time.Minute), nov30.Add(time.Hour), dec01)
+			resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+				liveTestQueryReq("LOAD DATA FROM S3 '"+tc.livePath+"' INTO TABLE items"),
+				mmDate, &wire.DecodeContext{})
+			if err != nil || !ok {
+				t.Fatalf("LOAD DATA S3 %s: got ok=%v info=%q err=%v miss=%s, want SERVED", tc.name, ok, okInfo(resp), err, miss)
+			}
+		}
+
+		// Traced XA statement with changing traceparent comment -> SERVED;
+		// plain numeric decimal literal in raw SQL (VALUES ROW) -> REFUSED;
+		// line comment with apostrophe before different verb -> REFUSED.
+		mTracedXA := mkTestMySQLQueryMock(t, "xa-traced",
+			"/*traceparent='00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01'*/ XA START 0x6162636465663031, 0x7172737475763032, 1",
+			"xa-traced-ok", recAt, nil, nil)
+		mmTracedXA := makeExactTestMySQLManager(t, "tc-xa-traced", []*models.Mock{mTracedXA}, []*models.Mock{mTracedXA}, []*models.Mock{mTracedXA}, winStart, winEnd, recAt)
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq("/*traceparent='00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-2222222222222222-01'*/ XA START 0x3938373635343332, 0x4142434445463930, 1"),
+			mmTracedXA, &wire.DecodeContext{}); err != nil || !ok || okInfo(resp) != "xa-traced-ok" {
+			t.Fatalf("traced XA START with new traceparent & hex xid: want SERVED, got ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		mRawDec := mkTestMySQLQueryMock(t, "raw-dec", "VALUES ROW(10000.00)", "raw-dec-ok", recAt, nil, nil)
+		mmRawDec := makeExactTestMySQLManager(t, "tc-raw-dec", []*models.Mock{mRawDec}, []*models.Mock{mRawDec}, []*models.Mock{mRawDec}, winStart, winEnd, recAt)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq("VALUES ROW(20000.00)"), mmRawDec, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("raw SQL decimal literal 10000.00 vs 20000.00 must be REFUSED, got ok=%v err=%v", ok, err)
+		}
+		mLineCmt := mkTestMySQLQueryMock(t, "raw-line-cmt", "-- don't\nXA START 0x6162636465663031", "raw-cmt-ok", recAt, nil, nil)
+		mmLineCmt := makeExactTestMySQLManager(t, "tc-raw-cmt", []*models.Mock{mLineCmt}, []*models.Mock{mLineCmt}, []*models.Mock{mLineCmt}, winStart, winEnd, recAt)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq("-- don't\nXA ROLLBACK 0x3938373635343332"), mmLineCmt, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("line comment with apostrophe before XA ROLLBACK must be REFUSED, got ok=%v err=%v", ok, err)
 		}
 
 		// XA START / END / PREPARE / COMMIT with new hex xids -> SERVED (with at most notice),
@@ -976,6 +1041,16 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 			liveTestQueryReq(`INSERT INTO jobs (meta) VALUES ('["6ba7b810-9dad-41d1-80b4-00c04fd43002","shipped","2026-11-30T23:00:05Z"]')`),
 			mmWordList, &wire.DecodeContext{}); err != nil || ok {
 			t.Fatalf("JSON list [uuid,pending,time] vs [new uuid,shipped,time] must be REFUSED, got ok=%v err=%v", ok, err)
+		}
+		// Decision Point 3: one unequal item left on each side after stripping
+		// equal items is judged like a single value by dynamicval (served with 1 notice).
+		mOneLeft := mkTestMySQLQueryMock(t, "json-one-left",
+			`INSERT INTO jobs (meta) VALUES ('["ok","label"]')`, "ok-one-left", recAt, nil, nil)
+		mmOneLeft := makeExactTestMySQLManager(t, "tc-one-left", []*models.Mock{mOneLeft}, []*models.Mock{mOneLeft}, []*models.Mock{mOneLeft}, winStart, winEnd, recAt)
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq(`INSERT INTO jobs (meta) VALUES ('["ok","6ba7b810-9dad-41d1-80b4-00c04fd43002"]')`),
+			mmOneLeft, &wire.DecodeContext{}); err != nil || !ok {
+			t.Fatalf("JSON list with 1 unequal item left (word vs uuid): want SERVED via dynamicval, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 
 		// Point 54(d): depth limit inside a bipartite JSON array pair check

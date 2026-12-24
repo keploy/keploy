@@ -216,6 +216,26 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 			sort.Strings(unmatchedA)
 			sort.Strings(unmatchedB)
 			canceled := func() bool { return ctx != nil && ctx.Err() != nil }
+			if len(unmatchedA) == 1 {
+				// One unequal key left on each side: judge directly like a single value.
+				kv, kr := leafEval("json_key:"+key, unmatchedA[0], unmatchedB[0])
+				if kv == dynamicval.VerdictDifferent {
+					return dynamicval.VerdictDifferent, "json_missing_key"
+				}
+				vv, vr := sameJSONValueVerdict(ctx, av[unmatchedA[0]], bv[unmatchedB[0]], "", depth+1, allowUnorderedArrays, leafEval, orderedNodes)
+				if vv == dynamicval.VerdictDifferent || vr == "json_depth_limit" || vr == "json_node_limit" {
+					return dynamicval.VerdictDifferent, "json_missing_key"
+				}
+				if kv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = kr
+				}
+				if vv == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = vr
+				}
+				return overall, unclearReason
+			}
 			outcomes, okMatch := matchBipartiteOutcomes(len(unmatchedA), len(unmatchedB), func(ri, lj int) mysqlBipartiteOutcome {
 				if dynamicval.IsPlainWordVsDynamicListPair(unmatchedA[ri], unmatchedB[lj]) {
 					return mysqlBipartiteOutcome{matched: false}
@@ -537,6 +557,16 @@ func sameJSONArrayUnordered(ctx context.Context, av, bv []any, key string, depth
 		return dynamicval.VerdictDifferent, "json_array_over_limit"
 	}
 
+	if len(remA) == 1 {
+		// One unequal element left on each side: judge directly like a single value
+		// so dynamicval decides (never refused by an extra word-vs-id rule).
+		pairNodes := 0
+		v, r := sameJSONValueVerdict(ctx, remA[0], remB[0], key, depth, true, leafEval, &pairNodes)
+		if v == dynamicval.VerdictDifferent || r == "json_depth_limit" || r == "json_node_limit" {
+			return dynamicval.VerdictDifferent, "json_array_multiset_mismatch"
+		}
+		return v, r
+	}
 	canceled := func() bool { return ctx != nil && ctx.Err() != nil }
 	matchedEdges, ok := matchBipartiteOutcomes(len(remA), len(remB), func(ri, lj int) mysqlBipartiteOutcome {
 		if sa, okA := remA[ri].(string); okA {
@@ -1137,9 +1167,6 @@ func evalInListElemPair(ctx context.Context, path string, rv, lv any, isLiteral 
 			rx = unquoteSQLLiteral(rx)
 			lx = unquoteSQLLiteral(lx)
 		}
-		if dynamicval.IsPlainWordVsDynamicListPair(rx, lx) {
-			return dynamicval.VerdictDifferent, "plain_word_vs_dynamic_list"
-		}
 		return evaluateUTF8StringPair(ctx, path, rx, lx, false, false, leafEval)
 	case json.Number:
 		lx, ok := lv.(json.Number)
@@ -1256,9 +1283,39 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 					remLive = append(remLive, j)
 				}
 			}
+			if len(remRec) == 1 {
+				// One unequal item left on each side: judge directly like a single value.
+				p := makePath(grp[remRec[0]])
+				ev, er := evalInListElemPair(ctx, p, recVals[remRec[0]], liveVals[remLive[0]], isLiteral, leafEval)
+				if ev == dynamicval.VerdictDifferent || er == "json_depth_limit" || er == "json_node_limit" {
+					continue
+				}
+				markGroup(grp, makePath)
+				if ev == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = p
+					unclearReason = er
+					if unclearReason == "" {
+						unclearReason = "in_list_unclear"
+					}
+				}
+				continue
+			}
 			matchedEdges, ok := matchBipartiteOutcomes(len(remRec), len(remLive), func(ri, lj int) mysqlBipartiteOutcome {
+				rv, lv := recVals[remRec[ri]], liveVals[remLive[lj]]
+				if rs, okR := rv.(string); okR {
+					if ls, okL := lv.(string); okL {
+						if isLiteral {
+							rs = unquoteSQLLiteral(rs)
+							ls = unquoteSQLLiteral(ls)
+						}
+						if dynamicval.IsPlainWordVsDynamicListPair(rs, ls) {
+							return mysqlBipartiteOutcome{}
+						}
+					}
+				}
 				p := makePath(grp[remRec[ri]])
-				ev, er := evalInListElemPair(ctx, p, recVals[remRec[ri]], liveVals[remLive[lj]], isLiteral, leafEval)
+				ev, er := evalInListElemPair(ctx, p, rv, lv, isLiteral, leafEval)
 				if ev == dynamicval.VerdictDifferent || er == "json_depth_limit" || er == "json_node_limit" {
 					return mysqlBipartiteOutcome{}
 				}
@@ -2341,17 +2398,25 @@ func pickFirstOrderedExcusedMock(ctx context.Context, cands []*models.Mock, test
 	return checkTier(false)
 }
 
+type rawSQLLitKind uint8
+
+const (
+	rawLitString rawSQLLitKind = iota
+	rawLitHex
+	rawLitNum
+)
+
 type rawSQLLiteral struct {
-	val   string
-	isHex bool
+	val  string
+	kind rawSQLLitKind
 }
 
 // maskAndExtractRawSQLLiterals scans SQL that Vitess could not split into a
 // structured queryShape (such as XA START/END/PREPARE/COMMIT or LOAD DATA),
 // replacing unambiguous single-quoted string literals (?s), 0x/X'...' hex
 // literals (?x), and numeric literals (?n) with placeholders while keeping all
-// keywords, backquoted/double-quoted identifiers, table names, and clauses
-// verbatim. Any mismatch outside literals causes masked equality to fail.
+// keywords, backquoted/double-quoted identifiers, comments, unterminated
+// quotes, table names, and clauses verbatim.
 func maskAndExtractRawSQLLiterals(sql string) (string, []rawSQLLiteral) {
 	var b strings.Builder
 	b.Grow(len(sql))
@@ -2379,14 +2444,34 @@ func maskAndExtractRawSQLLiterals(sql string) (string, []rawSQLLiteral) {
 			}
 			b.WriteString(sql[i:])
 			i = len(sql)
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-' && (i+2 == len(sql) || sql[i+2] == ' ' || sql[i+2] == '\t' || sql[i+2] == '\n' || sql[i+2] == '\r'):
+			nl := strings.IndexByte(sql[i:], '\n')
+			if nl < 0 {
+				b.WriteString(sql[i:])
+				i = len(sql)
+			} else {
+				b.WriteString(sql[i : i+nl+1])
+				i += nl + 1
+			}
+		case c == '#':
+			nl := strings.IndexByte(sql[i:], '\n')
+			if nl < 0 {
+				b.WriteString(sql[i:])
+				i = len(sql)
+			} else {
+				b.WriteString(sql[i : i+nl+1])
+				i += nl + 1
+			}
 		case (c == 'x' || c == 'X') && i+1 < len(sql) && sql[i+1] == '\'' && (i == 0 || !isIdentByte(sql[i-1])):
 			j := scanQuoted(sql, i+1, '\'')
-			inner := ""
-			if j >= i+3 && sql[j-1] == '\'' {
-				inner = sql[i+2 : j-1]
+			if j < i+3 || sql[j-1] != '\'' {
+				// Unterminated hex quote: copy verbatim so different tails never collapse.
+				b.WriteString(sql[i:j])
+				i = j
+				continue
 			}
 			b.WriteString("?x")
-			lits = append(lits, rawSQLLiteral{val: inner, isHex: true})
+			lits = append(lits, rawSQLLiteral{val: sql[i+2 : j-1], kind: rawLitHex})
 			i = j
 		case c == '0' && i+2 < len(sql) && (sql[i+1] == 'x' || sql[i+1] == 'X') && isHexByte(sql[i+2]) && (i == 0 || !isIdentByte(sql[i-1])):
 			j := i + 2
@@ -2399,12 +2484,18 @@ func maskAndExtractRawSQLLiterals(sql string) (string, []rawSQLLiteral) {
 				continue
 			}
 			b.WriteString("?x")
-			lits = append(lits, rawSQLLiteral{val: sql[i+2 : j], isHex: true})
+			lits = append(lits, rawSQLLiteral{val: sql[i+2 : j], kind: rawLitHex})
 			i = j
 		case c == '\'':
 			j := scanQuoted(sql, i, '\'')
+			if j < i+2 || sql[j-1] != '\'' {
+				// Unterminated string quote: copy verbatim.
+				b.WriteString(sql[i:j])
+				i = j
+				continue
+			}
 			b.WriteString("?s")
-			lits = append(lits, rawSQLLiteral{val: unquoteSQLLiteral(sql[i:j])})
+			lits = append(lits, rawSQLLiteral{val: unquoteSQLLiteral(sql[i:j]), kind: rawLitString})
 			i = j
 		case isNumericLiteralStart(sql, i):
 			j := scanNumericLiteral(sql, i)
@@ -2414,7 +2505,7 @@ func maskAndExtractRawSQLLiterals(sql string) (string, []rawSQLLiteral) {
 				continue
 			}
 			b.WriteString("?n")
-			lits = append(lits, rawSQLLiteral{val: sql[i:j]})
+			lits = append(lits, rawSQLLiteral{val: sql[i:j], kind: rawLitNum})
 			i = j
 		default:
 			b.WriteByte(c)
@@ -2425,17 +2516,26 @@ func maskAndExtractRawSQLLiterals(sql string) (string, []rawSQLLiteral) {
 }
 
 // evaluateRawSQLQueryDrift compares two unparsed raw SQL strings (e.g. XA
-// statements or LOAD DATA) by requiring identical SQL structure outside
-// literals and judging every differing literal through dynamicval.
+// statements or LOAD DATA) by stripping non-executable trace comments via
+// sqlStatementIdentity, requiring identical SQL structure outside literals,
+// and judging every differing literal through dynamicval.
 func evaluateRawSQLQueryDrift(ctx context.Context, recSQL, liveSQL string, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
-	if recSQL == liveSQL {
+	recNorm := sqlStatementIdentity(recSQL)
+	liveNorm := sqlStatementIdentity(liveSQL)
+	if recNorm == "" {
+		recNorm = recSQL
+	}
+	if liveNorm == "" {
+		liveNorm = liveSQL
+	}
+	if recNorm == liveNorm {
 		return dynamicval.VerdictAppMinted, ""
 	}
-	if leafEval == nil || recSQL == "" || liveSQL == "" {
+	if leafEval == nil || recNorm == "" || liveNorm == "" {
 		return dynamicval.VerdictDifferent, "raw_sql_diff"
 	}
-	recMasked, recLits := maskAndExtractRawSQLLiterals(recSQL)
-	liveMasked, liveLits := maskAndExtractRawSQLLiterals(liveSQL)
+	recMasked, recLits := maskAndExtractRawSQLLiterals(recNorm)
+	liveMasked, liveLits := maskAndExtractRawSQLLiterals(liveNorm)
 	if recMasked != liveMasked || len(recLits) != len(liveLits) || len(recLits) == 0 {
 		return dynamicval.VerdictDifferent, "raw_sql_structure_diff"
 	}
@@ -2446,25 +2546,28 @@ func evaluateRawSQLQueryDrift(ctx context.Context, recSQL, liveSQL string, leafE
 		if rl.val == ll.val {
 			continue
 		}
+		if rl.kind != ll.kind {
+			return dynamicval.VerdictDifferent, "raw_sql_literal_kind_diff"
+		}
 		if ctx != nil && ctx.Err() != nil {
 			return dynamicval.VerdictDifferent, "canceled"
 		}
 		litPath := "body.query.literals." + strconv.Itoa(i)
 		var v dynamicval.Verdict
 		var r string
-		switch {
-		case rl.isHex && ll.isHex:
-			// Delegate hex XA xids (0x... / X'...') to the shared dynamicval
-			// hex/token judge via a fixed prefix so >=8-hex xids are UNCLEAR
-			// at worst while short/static hex stays refused.
-			v, r = leafEval("body.query.template", "xid_"+rl.val, "xid_"+ll.val)
-		case !rl.isHex && !ll.isHex && (strings.ContainsAny(rl.val, "/.") || strings.ContainsAny(ll.val, "/.")):
-			// File/S3 paths (e.g. LOAD DATA INFILE '/tmp/import_<uuid>.csv',
-			// 's3://bucket/<uuid>.csv', 'a.csv' vs 'b.csv'): judge via shared
-			// delimiter-aware dynamicval.MatchTableNameVerdict so UUID file
-			// names serve while 'a.csv' vs 'b.csv' stays refused.
-			v, r = leafEval("body.query.template", rl.val, ll.val)
+		switch rl.kind {
+		case rawLitHex:
+			// Delegate hex XA xids (0x... / X'...') to the value judge first,
+			// falling back to the shared hex/token judge so >=8-hex xids are
+			// UNCLEAR at worst while short/static hex stays refused.
+			v, r = leafEval(litPath, rl.val, ll.val)
+			if v == dynamicval.VerdictDifferent {
+				v, r = leafEval("body.query.template", "xid_"+rl.val, "xid_"+ll.val)
+			}
 		default:
+			// Paths, URLs, file names (LOAD DATA INFILE / FROM S3 including
+			// date folders and dt=...), and numeric literals all go to the
+			// shared value judge (dynamicval), never to the table-name judge.
 			v, r = leafEval(litPath, rl.val, ll.val)
 		}
 		if v == dynamicval.VerdictDifferent {

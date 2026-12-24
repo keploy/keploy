@@ -301,11 +301,13 @@ func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
 	}
 	if mv, _, mr := MatchFieldValueVerdict("session_id", rp, lp, opts); mv == VerdictAppMinted {
 		return VerdictAppMinted, mr
-	} else if mv == VerdictUnclear && isUnclearRandomTablePartPair(rp, lp) {
+	} else if !opts.IndexIncomplete && isCompactNanoIDPair(rp, lp) {
+		return VerdictAppMinted, "nanoid"
+	} else if mv == VerdictUnclear && !isLetterMarkedCalendarLike(rp) && !isLetterMarkedCalendarLike(lp) && isUnclearRandomTablePartPair(rp, lp) {
 		return VerdictUnclear, mr
 	}
 	if isCompactNanoIDPair(rp, lp) {
-		return VerdictAppMinted, "nanoid"
+		return VerdictUnclear, "incomplete_origin_index"
 	}
 	if isShortRandomTokenPair(rp, lp) {
 		return VerdictUnclear, "table_name_short_random_token"
@@ -354,17 +356,40 @@ func isCompositeMidTable(s string) bool {
 	if len(s) > 24 && strings.ContainsRune(s, '_') && strings.ContainsRune(s, '-') {
 		return true
 	}
-	if strings.ContainsRune(s, '_') && strings.ContainsRune(s, '-') {
-		start := 0
-		for i := 0; i <= len(s); i++ {
-			if i == len(s) || s[i] == '_' {
-				seg := s[start:i]
-				if isHyphenCalendarSegment(seg) {
-					return true
-				}
-				start = i + 1
+	if strings.ContainsRune(s, '_') {
+		segs := strings.Split(s, "_")
+		for i, seg := range segs {
+			if isHyphenCalendarSegment(seg) || isNumericCalendarStamp(seg) {
+				return true
+			}
+			// Catch underscore-only static YYYY_MM / YYYY_MM_DD trailing/embedded segments
+			// (e.g. "V1StGXR8_2020_01").
+			if len(seg) == 4 && isPlainASCIIDigits(seg) && seg >= "1970" && seg <= "2100" &&
+				i+1 < len(segs) && len(segs[i+1]) == 2 && isPlainASCIIDigits(segs[i+1]) &&
+				segs[i+1] >= "01" && segs[i+1] <= "12" {
+				return true
 			}
 		}
+	}
+	return false
+}
+
+func isLetterMarkedCalendarLike(s string) bool {
+	if _, _, ok := parseISOWeekBucket(s); ok {
+		return true
+	}
+	if len(s) >= 5 && (s[0] == 'p' || s[0] == 'P') && s[1] >= '0' && s[1] <= '9' {
+		if isNumericCalendarStamp(s[1:]) {
+			return true
+		}
+	}
+	if len(s) == 8 && (s[0] == 'y' || s[0] == 'Y') && (s[5] == 'm' || s[5] == 'M') &&
+		isPlainASCIIDigits(s[1:5]) && isPlainASCIIDigits(s[6:8]) {
+		return true
+	}
+	if len(s) == 11 && (s[0] == 'y' || s[0] == 'Y') && (s[5] == 'm' || s[5] == 'M') && (s[8] == 'd' || s[8] == 'D') &&
+		isPlainASCIIDigits(s[1:5]) && isPlainASCIIDigits(s[6:8]) && isPlainASCIIDigits(s[9:11]) {
+		return true
 	}
 	return false
 }
@@ -595,7 +620,9 @@ func isStructuredAlphaPiece(p string) bool {
 		if p[i] < 'A' || p[i] > 'Z' {
 			return false
 		}
-		if i == len(p)-1 {
+		// Allow a final 1- or 2-letter ALL-CAPS tail tag/acronym (e.g.
+		// "tenantA", "OrderV", "UserID", "ItemNO").
+		if i == len(p)-1 || (i == len(p)-2 && p[i+1] >= 'A' && p[i+1] <= 'Z') {
 			return true
 		}
 		i++
@@ -1069,6 +1096,7 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 		{"2006-01-02:15", 2 * time.Hour},
 		{"2006-01-02_15", 2 * time.Hour},
 		{"2006_01_02_15", 2 * time.Hour},
+		{"2006/01/02/15", 2 * time.Hour},
 	}
 	for _, bl := range layouts {
 		if len(recNorm) != len(bl.layout) || len(liveNorm) != len(bl.layout) {
@@ -1099,7 +1127,7 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 	//   - same bounded relative day/month/week distance to own clock (up to 2
 	//     years ahead or behind) -> VerdictUnclear;
 	//   - another distance or older static date -> VerdictDifferent.
-	for _, layout := range []string{"2006-01-02", "2006_01_02", "2006.01.02", "20060102", "02-Jan-2006", "02_Jan_2006"} {
+	for _, layout := range []string{"2006-01-02", "2006_01_02", "2006.01.02", "2006/01/02", "20060102", "02-Jan-2006", "02_Jan_2006"} {
 		if len(recNorm) != len(layout) || len(liveNorm) != len(layout) {
 			continue
 		}
@@ -1163,7 +1191,7 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 	// distance to own clock (up to +/-24 months, e.g. last/next month's period
 	// or 2 years ahead) -> VerdictUnclear; another distance or older static
 	// month (e.g. 2020_01 vs 2020_02, p2020_01 vs p2020_02) -> VerdictDifferent.
-	for _, layout := range []string{"200601", "2006_01", "2006-01", "2006.01", "2006_Jan", "2006-Jan", "2006.Jan"} {
+	for _, layout := range []string{"200601", "2006_01", "2006-01", "2006.01", "2006/01", "2006_Jan", "2006-Jan", "2006.Jan"} {
 		if len(recNorm) != len(layout) || len(liveNorm) != len(layout) {
 			continue
 		}
