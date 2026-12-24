@@ -3378,7 +3378,7 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 	require.False(t, ksSynth.FromOutside("20261225"), "SetRecordedAt + MergeMockOrigin must exclude near-clock answer compact date")
 	require.True(t, ksSynth.FromOutside("19991231"), "far-from-clock answer number must stay indexed after MergeMockOrigin")
 
-	// Test Monday 2027-01-04 recording with week-0 answer "202700" (R1 B4).
+	// Test Monday 2027-01-04 recording with week-0 answer "202700".
 	monJan4 := time.Date(2027, 1, 4, 10, 0, 0, 0, time.UTC)
 	ksWeek0 := NewKnownSet()
 	ansWeek0 := NewKnownSet()
@@ -4390,7 +4390,7 @@ func TestDynamicVal_UnifiedCalendarRulesWholeRequests(t *testing.T) {
 		{"noncal_count_year", "count", "2026", "2027", dec24, jan2},
 		{"noncal_rate_year", "rate", "2026", "2027", dec24, jan2},
 		{"noncal_qty_year", "qty", "2026", "2027", dec24, jan2},
-		// Previous-month-end overflow regression (R1 B3): Dec 31 vs Feb 28 when
+		// Previous-month-end overflow regression: Dec 31 vs Feb 28 when
 		// recT is unambiguously in December (prev end = 30) and liveT is
 		// unambiguously in March (prev end = 28) across all UTC offsets.
 		{"bare_day_prev_month_mismatch", "day", "31", "28", time.Date(2026, 12, 31, 8, 0, 0, 0, time.UTC), time.Date(2027, 3, 1, 15, 0, 0, 0, time.UTC)},
@@ -4418,13 +4418,13 @@ func TestDynamicVal_UnifiedCalendarRulesWholeRequests(t *testing.T) {
 		require.Equal(t, KindTimestamp, kDay)
 	}
 
-	// Previous-month-end regression (R1 B3): Feb 28 -> Apr 30 on 2027-03-31 -> 2027-05-31.
+	// Previous-month-end regression: Feb 28 -> Apr 30 on 2027-03-31 -> 2027-05-31.
 	mar31 := time.Date(2027, 3, 31, 10, 0, 0, 0, time.UTC)
 	may31 := time.Date(2027, 5, 31, 10, 0, 0, 0, time.UTC)
 	vPrevMonthEnd, _, rPrevMonthEnd := MatchFieldValueVerdict("day", "28", "30", Options{RecordedAt: mar31, Now: may31})
 	require.Equal(t, VerdictUnclear, vPrevMonthEnd, "prev month-end 28 -> 30 on Mar 31 -> May 31 got %s (%q)", vPrevMonthEnd, rPrevMonthEnd)
 
-	// US MM/DD/YYYY padded inbound today when day <= 12 (R1 B1).
+	// US MM/DD/YYYY padded inbound today when day <= 12.
 	jan4 := time.Date(2027, 1, 4, 10, 0, 0, 0, time.UTC)
 	ksUSIn := NewKnownSet()
 	ksUSIn.AddInbound("01/04/2027")
@@ -4437,7 +4437,7 @@ func TestDynamicVal_UnifiedCalendarRulesWholeRequests(t *testing.T) {
 	})
 	require.Equal(t, VerdictUnclear, vUSIn, "US padded inbound today 01/02/2027 -> 01/04/2027 got %s (%q)", vUSIn, rUSIn)
 
-	// Dated folder + UUID with non-today inbound date stays VerdictDifferent (R1 F1).
+	// Dated folder + UUID with non-today inbound date stays VerdictDifferent.
 	ksNonTodayIn := NewKnownSet()
 	ksNonTodayIn.AddInbound("2026-11-24")
 	ksNonTodayIn.Freeze()
