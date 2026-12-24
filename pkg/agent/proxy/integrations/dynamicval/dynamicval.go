@@ -4650,13 +4650,21 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	}
 	// (1c) Ephemeral container/pod addresses (private RFC1918/CGNAT/ULA IPs or
 	// Kubernetes pod hostnames, optionally with :port, or URLs whose only
-	// difference is that host[:port]) stay VerdictUnclear even if seen in an
-	// earlier DNS or Consul response.
+	// difference is that host[:port]) and identical templates differing only in
+	// embedded delimited calendar dates (e.g. report-2026-12-23 vs
+	// report-2026-12-24) stay VerdictUnclear even if seen in earlier recorded
+	// answers or requests.
 	if isEphemeralContainerAddressPair(recVal, liveVal) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
 		return VerdictUnclear, KindNone, "ephemeral container or pod address"
+	}
+	if isSameTemplateWithDifferentDatesPair(recVal, liveVal) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "same template with different embedded dates"
 	}
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation which passes through recognized matching below.
@@ -5332,42 +5340,72 @@ func isLowerDNSLabel(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 			return false
 		}
 	}
 	return true
 }
 
-func isLowerAlnum(s string) bool {
-	if len(s) == 0 {
+func hasUpperASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+// isK8sSafeEncodeByte reports whether c belongs to Kubernetes's SafeEncodeString
+// alphabet ("bcdfghjklmnpqrstvwxz2456789" - no vowels a/e/i/o/u/y, no 0/1/3).
+func isK8sSafeEncodeByte(c byte) bool {
+	switch c {
+	case 'b', 'c', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'm',
+		'n', 'p', 'q', 'r', 's', 't', 'v', 'w', 'x', 'z',
+		'2', '4', '5', '6', '7', '8', '9':
+		return true
+	default:
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			return false
-		}
-	}
-	return true
 }
 
-func hasLowerAndDigit(s string) bool {
+func isK8sSafeEncodeTail(s string) bool {
+	if len(s) != 5 {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !isK8sSafeEncodeByte(c) {
+			return false
+		}
+		if c >= 'a' && c <= 'z' {
+			hasLetter = true
+		}
+	}
+	return hasLetter
+}
+
+func isK8sSafeEncodeHash(s string) bool {
+	if len(s) < 6 || len(s) > 10 {
+		return false
+	}
 	hasLetter, hasDigit := false, false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if !isK8sSafeEncodeByte(c) {
+			return false
+		}
 		if c >= 'a' && c <= 'z' {
 			hasLetter = true
-		} else if c >= '0' && c <= '9' {
-			hasDigit = true
 		} else {
-			return false
+			hasDigit = true
 		}
 	}
 	return hasLetter && hasDigit
 }
 
-func parseEphemeralContainerHostPort(s string) (kind ephemeralAddrKind, group string, hasPort bool, ok bool) {
+func parseEphemeralContainerHostPort(s string, inURL bool) (kind ephemeralAddrKind, group string, hasPort bool, ok bool) {
 	host, hp, valid := splitOptionalHostPort(s)
 	if !valid {
 		return ephemeralAddrNone, "", false, false
@@ -5393,6 +5431,10 @@ func parseEphemeralContainerHostPort(s string) (kind ephemeralAddrKind, group st
 	}
 	// Form B: Kubernetes Deployment/ReplicaSet pod hostname
 	// <name>-<hash>-<5char> (bare or under .cluster.local).
+	// Bare pod names are strictly lowercase RFC 1123 labels.
+	if !inURL && hasUpperASCII(host) {
+		return ephemeralAddrNone, "", false, false
+	}
 	label0 := h
 	domain := ""
 	if dot := strings.IndexByte(h, '.'); dot >= 0 {
@@ -5415,7 +5457,7 @@ func parseEphemeralContainerHostPort(s string) (kind ephemeralAddrKind, group st
 		return ephemeralAddrNone, "", false, false
 	}
 	tail := label0[idx2+1:]
-	if len(tail) != 5 || !isLowerAlnum(tail) {
+	if !isK8sSafeEncodeTail(tail) {
 		return ephemeralAddrNone, "", false, false
 	}
 	rest := label0[:idx2]
@@ -5424,7 +5466,7 @@ func parseEphemeralContainerHostPort(s string) (kind ephemeralAddrKind, group st
 		return ephemeralAddrNone, "", false, false
 	}
 	mid := rest[idx1+1:]
-	if len(mid) < 5 || len(mid) > 10 || !hasLowerAndDigit(mid) {
+	if !isK8sSafeEncodeHash(mid) {
 		return ephemeralAddrNone, "", false, false
 	}
 	name := rest[:idx1]
@@ -5435,12 +5477,12 @@ func parseEphemeralContainerHostPort(s string) (kind ephemeralAddrKind, group st
 }
 
 func isEphemeralContainerAddressToken(s string) bool {
-	if _, _, _, ok := parseEphemeralContainerHostPort(s); ok {
+	if _, _, _, ok := parseEphemeralContainerHostPort(s, false); ok {
 		return true
 	}
 	if strings.Contains(s, "://") && len(s) <= 2048 {
 		if u, err := url.Parse(s); err == nil && u.Scheme != "" && u.Host != "" {
-			if _, _, _, ok := parseEphemeralContainerHostPort(u.Host); ok {
+			if _, _, _, ok := parseEphemeralContainerHostPort(u.Host, true); ok {
 				return true
 			}
 		}
@@ -5449,8 +5491,8 @@ func isEphemeralContainerAddressToken(s string) bool {
 }
 
 func isEphemeralContainerAddressPair(recVal, liveVal string) bool {
-	if rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(recVal); ok1 {
-		if lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(liveVal); ok2 {
+	if rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(recVal, false); ok1 {
+		if lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(liveVal, false); ok2 {
 			return rk == lk && rg == lg && rPort == lPort
 		}
 		return false
@@ -5475,9 +5517,93 @@ func isEphemeralContainerAddressPair(recVal, liveVal string) bool {
 		ru.Host == lu.Host {
 		return false
 	}
-	rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(ru.Host)
-	lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(lu.Host)
+	rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(ru.Host, true)
+	lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(lu.Host, true)
 	return ok1 && ok2 && rk == lk && rg == lg && rPort == lPort
+}
+
+const dateMaskPlaceholder = "\x00<DATE>\x00"
+
+func isASCIIAlnumByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isEmbeddedDelimitedDateAt(s string, i, candLen int) bool {
+	end := i + candLen
+	if end > len(s) {
+		return false
+	}
+	if end < len(s) && isASCIIAlnumByte(s[end]) {
+		return false
+	}
+	sub := s[i:end]
+	if candLen == 11 {
+		if (sub[2] == '-' && sub[6] == '-') || (sub[4] == '-' && sub[8] == '-') {
+			return isNonCompactPlainDate(sub)
+		}
+		return false
+	}
+	return isAdditionalNumericDate(sub)
+}
+
+func maskEmbeddedDelimitedDates(s string) (string, int) {
+	if len(s) < 8 || len(s) > 2048 || strings.IndexByte(s, 0) >= 0 {
+		return "", 0
+	}
+	var b strings.Builder
+	count := 0
+	last := 0
+	for i := 0; i+8 <= len(s); {
+		if !isASCIIDigitByte(s[i]) || (i > 0 && isASCIIAlnumByte(s[i-1])) {
+			i++
+			continue
+		}
+		matchedLen := 0
+		for _, candLen := range [4]int{11, 10, 9, 8} {
+			if isEmbeddedDelimitedDateAt(s, i, candLen) {
+				matchedLen = candLen
+				break
+			}
+		}
+		if matchedLen > 0 {
+			if count == 0 {
+				b.Grow(len(s))
+			}
+			b.WriteString(s[last:i])
+			b.WriteString(dateMaskPlaceholder)
+			count++
+			i += matchedLen
+			last = i
+			continue
+		}
+		i++
+	}
+	if count == 0 {
+		return "", 0
+	}
+	b.WriteString(s[last:])
+	return b.String(), count
+}
+
+// isSameTemplateWithDifferentDatesPair reports whether recVal and liveVal are
+// non-date-scalar strings that each contain at least one bounded delimited
+// calendar date, are byte-identical after masking those dates, and differ only
+// in the replaced date values (e.g. report-2026-12-23 vs report-2026-12-24).
+// Different templates sharing a date (e.g. acme_2026-12-24.csv vs
+// globex_2026-12-24.csv) return false so KnownSet checks still refuse them.
+func isSameTemplateWithDifferentDatesPair(recVal, liveVal string) bool {
+	if recVal == liveVal || len(recVal) < 9 || len(liveVal) < 9 || len(recVal) > 2048 || len(liveVal) > 2048 {
+		return false
+	}
+	if isTimestampOrDateScalar(recVal) || isTimestampOrDateScalar(liveVal) {
+		return false
+	}
+	recMasked, recCount := maskEmbeddedDelimitedDates(recVal)
+	if recCount == 0 || recMasked == dateMaskPlaceholder {
+		return false
+	}
+	liveMasked, liveCount := maskEmbeddedDelimitedDates(liveVal)
+	return liveCount == recCount && recMasked == liveMasked
 }
 
 func isCurrencyAmount(s string) bool {

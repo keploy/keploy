@@ -714,12 +714,18 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 	} else {
 		origNowLoc = now.Location()
 	}
-	locs := candidateTimezonesWithOffsets(opts.RecordedAt.Location(), origNowLoc)
+	var locs []*time.Location
+	getZones := func() []*time.Location {
+		if locs == nil {
+			locs = candidateTimezonesWithOffsets(opts.RecordedAt.Location(), origNowLoc)
+		}
+		return locs
+	}
 	checkDifferentDeclared := opts.RecordedAt.Location() != now.Location()
 	deltas := [3]int{0, -1, 1}
 
 	matchConsistentClock := func(pred func(recT, liveT time.Time) bool) bool {
-		for _, loc := range locs {
+		for _, loc := range getZones() {
 			if pred(opts.RecordedAt.In(loc), now.In(loc)) {
 				return true
 			}

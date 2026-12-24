@@ -3844,10 +3844,12 @@ func TestDynamicVal_EmbeddedDelimitedDateKnownSet(t *testing.T) {
 	day1 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	day2 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 
-	buildRollingOpts := func(recFrom, recTo string, rAt, nAt time.Time) Options {
+	buildRollingOpts := func(recFrom, recTo string, rAt, nAt time.Time) (Options, *KnownSet) {
 		ks := NewKnownSet()
 		ans := NewKnownSet()
-		ans.AddAnswerTokensFromText(`{"tenant":"acme","backup":"backup_2026-12-24.tar.gz","url":"https://api.example.com/reports/2026-12-24/users/550e8400-e29b-41d4-a716-446655440000"}`)
+		ans.AddAnswerTokensFromText(`{"tenant":"acme","files":["acme_2026-12-24.csv","globex_2026-12-24.csv"],"backup":"backup_2026-12-24.tar.gz","url":"https://api.example.com/reports/2026-12-24/users/550e8400-e29b-41d4-a716-446655440000"}`)
+		ans.AddAnswerScalar("acme_2026-12-24.csv")
+		ans.AddAnswerScalar("globex_2026-12-24.csv")
 		ans.AddAnswerScalar("backup_2026-12-24.tar.gz")
 		ans.AddAnswerScalar("ord-20261224")
 		req := NewKnownSet()
@@ -3867,24 +3869,36 @@ func TestDynamicVal_EmbeddedDelimitedDateKnownSet(t *testing.T) {
 			IsKnownValue:         ks.FromOutside,
 			IsKnownRecordedValue: ks.InRecordedSet,
 			WasAnsweredBefore:    ks.AnsweredBefore,
-		}
+		}, ks
 	}
+
+	// Recorded dated filenames stay indexed in KnownSet so different-template
+	// swaps (acme_2026-12-24.csv vs globex_2026-12-24.csv) are still refused.
+	fwdOpts, ksFwd := buildRollingOpts("report-2026-12-23", "report-2026-12-24", day1, day2)
+	require.True(t, ksFwd.FromOutside("acme_2026-12-24.csv"), "dated filename must stay indexed in KnownSet")
+	require.True(t, ksFwd.FromOutside("globex_2026-12-24.csv"), "dated filename must stay indexed in KnownSet")
+	require.True(t, ksFwd.InRecordedSet("report-2026-12-24"), "dated request value must stay indexed in KnownSet")
 
 	// Rolling daily names in one request: recorded {"from":"report-2026-12-23","to":"report-2026-12-24"}
 	// replayed one day later as {"from":"report-2026-12-24","to":"report-2026-12-25"} -> BOTH return VerdictUnclear (both ways).
-	fwdOpts := buildRollingOpts("report-2026-12-23", "report-2026-12-24", day1, day2)
 	vFromFwd, _, rFromFwd := MatchFieldValueVerdict("from", "report-2026-12-23", "report-2026-12-24", fwdOpts)
 	require.Equal(t, VerdictUnclear, vFromFwd, "rolling from forward got %s (%q)", vFromFwd, rFromFwd)
 	vToFwd, _, rToFwd := MatchFieldValueVerdict("to", "report-2026-12-24", "report-2026-12-25", fwdOpts)
 	require.Equal(t, VerdictUnclear, vToFwd, "rolling to forward got %s (%q)", vToFwd, rToFwd)
 
-	revOpts := buildRollingOpts("report-2026-12-24", "report-2026-12-25", day2, day1)
+	revOpts, _ := buildRollingOpts("report-2026-12-24", "report-2026-12-25", day2, day1)
 	vFromRev, _, rFromRev := MatchFieldValueVerdict("from", "report-2026-12-24", "report-2026-12-23", revOpts)
 	require.Equal(t, VerdictUnclear, vFromRev, "rolling from reverse got %s (%q)", vFromRev, rFromRev)
 	vToRev, _, rToRev := MatchFieldValueVerdict("to", "report-2026-12-25", "report-2026-12-24", revOpts)
 	require.Equal(t, VerdictUnclear, vToRev, "rolling to reverse got %s (%q)", vToRev, rToRev)
 
-	// Embedded date with underscore and dot suffix (backup_2026-12-24.tar.gz) -> VerdictUnclear both ways.
+	// Different tenant prefix with same date (acme_2026-12-24.csv vs globex_2026-12-24.csv) -> VerdictDifferent both ways!
+	vTenantFwd, _, rTenantFwd := MatchFieldValueVerdict("file", "acme_2026-12-24.csv", "globex_2026-12-24.csv", fwdOpts)
+	require.Equal(t, VerdictDifferent, vTenantFwd, "different tenant dated file forward must stay VerdictDifferent, got %s (%q)", vTenantFwd, rTenantFwd)
+	vTenantRev, _, rTenantRev := MatchFieldValueVerdict("file", "globex_2026-12-24.csv", "acme_2026-12-24.csv", fwdOpts)
+	require.Equal(t, VerdictDifferent, vTenantRev, "different tenant dated file reverse must stay VerdictDifferent, got %s (%q)", vTenantRev, rTenantRev)
+
+	// Embedded date with underscore and dot suffix (backup_2026-12-23.tar.gz vs backup_2026-12-24.tar.gz) -> VerdictUnclear both ways.
 	vBakFwd, _, rBakFwd := MatchFieldValueVerdict("file", "backup_2026-12-23.tar.gz", "backup_2026-12-24.tar.gz", fwdOpts)
 	require.Equal(t, VerdictUnclear, vBakFwd, "backup forward got %s (%q)", vBakFwd, rBakFwd)
 	vBakRev, _, rBakRev := MatchFieldValueVerdict("file", "backup_2026-12-24.tar.gz", "backup_2026-12-23.tar.gz", revOpts)
@@ -3898,13 +3912,13 @@ func TestDynamicVal_EmbeddedDelimitedDateKnownSet(t *testing.T) {
 	vUUID, _, rUUID := MatchFieldValueVerdict("user_id", "550e8400-e29b-41d4-a716-446655440000", "661f9511-f3ac-42e5-b827-557766551111", fwdOpts)
 	require.Equal(t, VerdictDifferent, vUUID, "UUID inside dated URL must remain indexed and return VerdictDifferent, got %s (%q)", vUUID, rUUID)
 
-	// AddInbound still indexes rolling date-embedded names -> VerdictDifferent.
+	// Bare inbound date is NOT masked as a template -> VerdictDifferent.
 	ksIn := NewKnownSet()
-	ksIn.AddInbound("report-2026-12-24")
+	ksIn.AddInbound("2026-12-24")
 	ksIn.Freeze()
 	inOpts := Options{RecordedAt: day1, Now: day2, IsKnownValue: ksIn.FromOutside, IsKnownRecordedValue: ksIn.InRecordedSet}
-	vIn, _, rIn := MatchFieldValueVerdict("from", "report-2026-12-23", "report-2026-12-24", inOpts)
-	require.Equal(t, VerdictDifferent, vIn, "inbound report-2026-12-24 must stay VerdictDifferent, got %s (%q)", vIn, rIn)
+	vIn, _, rIn := MatchFieldValueVerdict("date", "2026-12-23", "2026-12-24", inOpts)
+	require.Equal(t, VerdictDifferent, vIn, "bare inbound date must stay VerdictDifferent, got %s (%q)", vIn, rIn)
 }
 
 func TestDynamicVal_EphemeralContainerAddressKnownFromDNS(t *testing.T) {
@@ -3934,8 +3948,9 @@ func TestDynamicVal_EphemeralContainerAddressKnownFromDNS(t *testing.T) {
 		{"private_ipv6_ula_port", "addr", "[fd00::1]:8080", "[fd00::2]:8080"},
 		{"callback_url_private_ip", "callback_url", "http://10.244.1.15:8080/cb", "http://10.244.2.27:8080/cb"},
 		{"callback_url_hook_ip", "webhook", "http://10.244.1.15:8080/hook", "http://10.244.2.27:8080/hook"},
-		{"k8s_pod_hostname_worker", "peer", "worker-7f9b8c-abc12:9000", "worker-7f9b8c-xyz98:9000"},
-		{"k8s_pod_hostname_app", "peer", "app-7f9b8c-abc12:8080", "app-9a1b2c-xyz98:8080"},
+		{"k8s_pod_hostname_worker", "peer", "worker-7f9b8c-bcdfg:9000", "worker-7f9b8c-klmnp:9000"},
+		{"k8s_pod_hostname_api_bare", "peer", "api-7b9c8d6f54-x2k9m", "api-7b9c8d6f54-p4n7q"},
+		{"k8s_pod_hostname_app", "peer", "app-7f9b8c-bcdfg:8080", "app-9f4b2c-klmnp:8080"},
 		{"k8s_pod_dns_cluster_local", "peer", "10-244-1-15.default.pod.cluster.local:8080", "10-244-2-27.default.pod.cluster.local:8080"},
 		{"callback_url_pod_dns", "callback_url", "http://10-244-1-15.default.pod.cluster.local:8080/hook", "http://10-244-2-27.default.pod.cluster.local:8080/hook"},
 	}
@@ -3954,22 +3969,23 @@ func TestDynamicVal_EphemeralContainerAddressKnownFromDNS(t *testing.T) {
 	// do not refuse them, while static hosts and IDs stay indexed.
 	ksDNS := NewKnownSet()
 	ansDNS := NewKnownSet()
-	ansDNS.AddAnswerTokensFromText(`{"service":"worker","address":"10.244.1.15","endpoint":"10.244.1.15:8080","pod":"worker-7f9b8c-abc12:9000","dns":"10-244-1-15.default.pod.cluster.local:8080","public":"api-a.example.com","user":"user_123"}`)
+	ansDNS.AddAnswerTokensFromText(`{"service":"worker","address":"10.244.1.15","endpoint":"10.244.1.15:8080","pod":"worker-7f9b8c-bcdfg:9000","dns":"10-244-1-15.default.pod.cluster.local:8080","public":"api-a.example.com","user":"user_123"}`)
 	ansDNS.AddAnswerScalar("10.244.1.15")
 	ansDNS.AddAnswerScalar("10.244.1.15:8080")
-	ansDNS.AddAnswerScalar("worker-7f9b8c-abc12:9000")
+	ansDNS.AddAnswerScalar("worker-7f9b8c-bcdfg:9000")
 	ansDNS.AddAnswerScalar("api-a.example.com")
 	ansDNS.AddAnswerScalar("user_123")
 	ksDNS.MergeMockOriginAtStream(nil, ansDNS, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
 	ksDNS.Freeze()
-	for _, ep := range []string{"10.244.1.15", "10.244.1.15:8080", "worker-7f9b8c-abc12:9000", "10-244-1-15.default.pod.cluster.local:8080"} {
+	for _, ep := range []string{"10.244.1.15", "10.244.1.15:8080", "worker-7f9b8c-bcdfg:9000", "10-244-1-15.default.pod.cluster.local:8080"} {
 		require.False(t, ksDNS.FromOutside(ep), "recorded DNS answer %q must not poison FromOutside", ep)
 	}
 	require.True(t, ksDNS.FromOutside("api-a.example.com"), "public static host must stay indexed")
 	require.True(t, ksDNS.FromOutside("user_123"), "static server ID must stay indexed")
 
 	// Negative controls: static public hosts, public IPs, different service pod
-	// prefixes, differing URL paths, and known server IDs MUST stay VerdictDifferent.
+	// prefixes, differing URL paths, product SKUs/order codes, and known server
+	// IDs MUST stay VerdictDifferent.
 	diffRows := []struct {
 		name  string
 		field string
@@ -3981,9 +3997,14 @@ func TestDynamicVal_EphemeralContainerAddressKnownFromDNS(t *testing.T) {
 		{"static_vendor_urls", "callback_url", "http://api.stripe.com/cb", "http://api.paypal.com/cb"},
 		{"public_ips", "host", "8.8.8.8", "1.1.1.1"},
 		{"private_vs_public_ip", "host", "10.244.1.15", "8.8.8.8"},
-		{"mixed_ip_vs_pod", "peer", "10.244.1.15:8080", "worker-7f9b8c-abc12:8080"},
-		{"different_service_pod_prefix", "peer", "payment-7f9b8c-abc12:8080", "billing-7f9b8c-xyz98:8080"},
+		{"mixed_ip_vs_pod", "peer", "10.244.1.15:8080", "worker-7f9b8c-bcdfg:8080"},
+		{"different_service_pod_prefix", "peer", "payment-7f9b8c-bcdfg:8080", "billing-7f9b8c-klmnp:8080"},
 		{"url_with_different_path_id", "callback_url", "http://10.244.1.15:8080/users/user_123", "http://10.244.2.27:8080/users/user_456"},
+		{"sku_cap_size", "sku", "cap-blk01-small", "cap-blk01-large"},
+		{"sku_iphone_color", "sku", "iphone-15pro-black", "iphone-15pro-white"},
+		{"order_code_upper_digits", "order_id", "ORD-2026Q1-00001", "ORD-2026Q2-00002"},
+		{"order_code_upper_safe_alphabet", "order_id", "ORD-7F9B8C-BCDFG", "ORD-7F9B8C-KLMNP"},
+		{"all_digit_tail_not_pod", "code", "worker-7f9b8c-24567", "worker-7f9b8c-78942"},
 		{"known_server_ids", "user_id", "user_123", "user_456"},
 	}
 	for _, tc := range diffRows {
