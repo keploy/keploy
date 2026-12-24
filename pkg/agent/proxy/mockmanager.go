@@ -103,6 +103,11 @@ type MockManager struct {
 	// (roundState.stagedSet).
 	trackerSetAt atomic.Pointer[func() uint64]
 
+	// loginPairs holds the set-scoped bijective pairing table for explicit
+	// login headers (models.LoginHeaders), shared across HTTP/1.1, HTTP/2,
+	// and gRPC and reset on ResetForReplaySession.
+	loginPairs atomic.Pointer[models.LoginHeaderPairs]
+
 	// legacy "all" trees (kept for compatibility with existing callers)
 	filtered   *TreeDb
 	unfiltered *TreeDb
@@ -951,6 +956,7 @@ func NewMockManager(filtered, unfiltered *TreeDb, logger *zap.Logger) *MockManag
 	}
 	mm.setGen.Store(1)
 	mm.answered.fence(1)
+	mm.loginPairs.Store(models.NewLoginHeaderPairs())
 	// The test variables keep what each ended test's scope bound, for the
 	// background calls the application makes for that test after it ended
 	// (variables.Table.EndedOf). The scope the next test's calls in flight
@@ -1118,6 +1124,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.lockRound()
 	m.exact.fired.Store(false)
 	m.exact.last.Store(nil)
+	m.loginPairs.Store(models.NewLoginHeaderPairs())
 	m.exact.ended.Store(nil)
 	m.exact.round.bound = nil
 	m.startPassLocked()
@@ -8899,6 +8906,21 @@ func (m *MockManager) TolerateAbsentHeaderKeys() bool {
 }
 
 var _ integrations.Pass1AbsentTolerator = (*MockManager)(nil)
+
+// LoginHeaderPairs implements integrations.LoginHeaderPairStore, returning the
+// set-scoped models.LoginHeaderPairs table shared across HTTP/1.1, HTTP/2, and gRPC.
+func (m *MockManager) LoginHeaderPairs() *models.LoginHeaderPairs {
+	if p := m.loginPairs.Load(); p != nil {
+		return p
+	}
+	fresh := models.NewLoginHeaderPairs()
+	if m.loginPairs.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return m.loginPairs.Load()
+}
+
+var _ integrations.LoginHeaderPairStore = (*MockManager)(nil)
 
 // AbsentVerdict implements integrations.AbsentVerdictMatcher.
 // Pure read: never mutates MockState and enforces models.IsProtectedHeader
