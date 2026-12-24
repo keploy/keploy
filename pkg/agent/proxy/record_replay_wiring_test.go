@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -14,6 +15,7 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 	t.Run("fresh_agent_replay_set1_wires_tracker_without_proven_env", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
 		p := startedDrainProxy(t, 10)
+		p.nsswitchData = []byte("preseeded-by-test")
 		p.learnTracker = learn.NewTracker()
 		p.serveClock = learn.NewServeClock()
 
@@ -33,15 +35,15 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 		if got := mm.serveClock.Load(); got != nil {
 			t.Fatalf("replay manager must clear serveClock when ExactMatching is active, got %p", got)
 		}
-		if mm.trackerSetAt == nil || mm.servedObs == nil || mm.openTestEpoch == nil {
-			t.Fatalf("replay manager missing learnTracker observers: trackerSetAt=%v servedObs=%v openTestEpoch=%v",
-				mm.trackerSetAt != nil, mm.servedObs != nil, mm.openTestEpoch != nil)
+		if mm.trackerSetAt.Load() == nil || mm.servedObserver.Load() == nil || mm.servedInObserver.Load() == nil || mm.openTestEpoch.Load() == nil {
+			t.Fatalf("replay manager missing learnTracker observers: trackerSetAt=%v servedObserver=%v servedInObserver=%v openTestEpoch=%v",
+				mm.trackerSetAt.Load() != nil, mm.servedObserver.Load() != nil, mm.servedInObserver.Load() != nil, mm.openTestEpoch.Load() != nil)
 		}
 
 		// Initial BaseTime staging followed by test-1 capture + ServeExactTest
 		// must NOT see SetUnstaged on Set 1.
 		m1 := exactMock("m1", 0, models.LifetimePerTest)
-		mm.SetMocksWithWindow(models.BaseTime, time.Now(), []*models.Mock{m1}, nil)
+		mm.SetMocksWithWindow([]*models.Mock{m1}, nil, models.BaseTime, time.Now())
 		p.BeginTestErrorCapture()
 		mm.ServeExactTest("test-1", []*models.Mock{m1})
 
@@ -50,7 +52,7 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 			t.Fatalf("Set 1 MarkCallRound: InTest=%v Staging=%v Test=%q; want InTest=true Staging=false Test=test-1",
 				call.InTest(), call.Staging(), call.Test())
 		}
-		snap, ok := mm.RoundSnapshot()
+		snap, ok := mm.RoundSnapshot(integrations.RoundQuery{Tracker: p.learnTracker})
 		if !ok || snap.SetUnstaged() {
 			t.Fatalf("Set 1 RoundSnapshot: ok=%v SetUnstaged=%v phase=%v boundary=%q",
 				ok, snap.SetUnstaged(), snap.Phase, snap.Boundary)
@@ -60,6 +62,7 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 	t.Run("record_then_mock_reuse_wires_replay_and_record_stays_clean", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
 		p := startedDrainProxy(t, 10)
+		p.nsswitchData = []byte("preseeded-by-test")
 		p.learnTracker = learn.NewTracker()
 		p.serveClock = learn.NewServeClock()
 
@@ -78,7 +81,7 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 		if got := recMM.serveClock.Load(); got != p.serveClock {
 			t.Fatalf("record manager serveClock=%p, want %p", got, p.serveClock)
 		}
-		if recMM.trackerSetAt != nil || recMM.servedObs != nil || recMM.openTestEpoch != nil {
+		if recMM.trackerSetAt.Load() != nil || recMM.servedObserver.Load() != nil || recMM.servedInObserver.Load() != nil || recMM.openTestEpoch.Load() != nil {
 			t.Fatal("record manager must not have learnTracker observers wired")
 		}
 		if p.WantsIncoming() {
@@ -101,11 +104,11 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 		if replayMM.serveClock.Load() != nil {
 			t.Fatal("reused replay manager must clear serveClock")
 		}
-		if replayMM.trackerSetAt == nil || replayMM.servedObs == nil || replayMM.openTestEpoch == nil {
+		if replayMM.trackerSetAt.Load() == nil || replayMM.servedObserver.Load() == nil || replayMM.servedInObserver.Load() == nil || replayMM.openTestEpoch.Load() == nil {
 			t.Fatal("reused replay manager must have learnTracker observers wired")
 		}
 		m1 := exactMock("m1", 0, models.LifetimePerTest)
-		replayMM.SetMocksWithWindow(models.BaseTime, time.Now(), []*models.Mock{m1}, nil)
+		replayMM.SetMocksWithWindow([]*models.Mock{m1}, nil, models.BaseTime, time.Now())
 		p.BeginTestErrorCapture()
 		replayMM.ServeExactTest("test-1", []*models.Mock{m1})
 		call := replayMM.MarkCallRound()
@@ -135,7 +138,7 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 		if recMM2.serveClock.Load() != p.serveClock {
 			t.Fatal("second Record must restore serveClock")
 		}
-		if recMM2.trackerSetAt != nil || recMM2.servedObs != nil {
+		if recMM2.trackerSetAt.Load() != nil || recMM2.servedObserver.Load() != nil || recMM2.servedInObserver.Load() != nil {
 			t.Fatal("second Record must not retain replay observers")
 		}
 		if p.WantsIncoming() || p.caseBinds.wants() || p.learnTracker.WantsIncoming() {
