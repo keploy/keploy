@@ -66,6 +66,20 @@ type UnfilteredWindowStats struct {
 // chunks via StreamOffHeapCohort, and only the served member is admitted.
 const giantCohortThreshold = 4096
 
+// defaultEagerBandCapBytes bounds eager BaseTime and timestamp-mode window
+// prefetching so large key-indexed session pools (e.g. 100k same-timestamp
+// session mocks) do not eagerly decode tens of megabytes of uncalled mocks
+// before any request arrives. On-demand EnsureCohort / StreamOffHeapCohort
+// loads the exact key cohort when called.
+const defaultEagerBandCapBytes int64 = 4 << 20
+
+// streamingByteDeferMinCount is the minimum cohort size before a
+// streaming-capable kind (integrations.WindowKindStreaming) defers an
+// over-budget cohort in EnsureCohort to transient StreamOffHeapCohort instead
+// of overrunning budgetBytes. Small cohorts (<= 64 mocks) are always admitted
+// directly into the resident cache.
+const streamingByteDeferMinCount = 64
+
 // UnfilteredWindow manages bounded Pass-2 resident staging over a finalized
 // DiskMocks store ordered by (reqTsNano, off).
 //
@@ -567,7 +581,22 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 			pinnedBytes += estimateDecodedMockBytes(im.Mock)
 		}
 	}
-	bandLo, bandHi := w.computeBandLocked(floorLo, floorHi, pinnedBytes, w.budgetBytes)
+	eagerBudget := w.budgetBytes
+	if floorLo == floorHi || !applyMapping {
+		if eagerBudget > defaultEagerBandCapBytes {
+			eagerBudget = defaultEagerBandCapBytes
+		}
+	}
+	if !applyMapping && floorHi > floorLo {
+		avg := w.estimateAvgMockBytes()
+		rem := eagerBudget - pinnedBytes
+		if rem <= 0 {
+			floorHi = floorLo
+		} else if maxFloor := int(rem / avg); floorHi-floorLo > maxFloor {
+			floorHi = floorLo + maxFloor
+		}
+	}
+	bandLo, bandHi := w.computeBandLocked(floorLo, floorHi, pinnedBytes, eagerBudget)
 	w.floorLo, w.floorHi = floorLo, floorHi
 	w.bandLo, w.bandHi = bandLo, bandHi
 	w.mu.Unlock()
@@ -726,7 +755,22 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	}
 	protectedBytes += int64(len(missingMappedNames)) * w.estimateAvgMockBytes()
 
-	newBandLo, newBandHi := w.computeBandLocked(newFloorLo, newFloorHi, protectedBytes, targetBudget)
+	bandBudget := targetBudget
+	if !applyMapping {
+		if bandBudget > defaultEagerBandCapBytes {
+			bandBudget = defaultEagerBandCapBytes
+		}
+		if newFloorHi > newFloorLo {
+			avg := w.estimateAvgMockBytes()
+			rem := bandBudget - protectedBytes
+			if rem <= 0 {
+				newFloorHi = newFloorLo
+			} else if maxFloor := int(rem / avg); newFloorHi-newFloorLo > maxFloor {
+				newFloorHi = newFloorLo + maxFloor
+			}
+		}
+	}
+	newBandLo, newBandHi := w.computeBandLocked(newFloorLo, newFloorHi, protectedBytes, bandBudget)
 
 	prevApplyMapping := w.applyMapping
 	prevTsStart := w.tsStart
@@ -1326,7 +1370,17 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	// first: small/normal cohorts (<= giantCohortThreshold) are admitted into
 	// resident trees and marked complete even when a sibling coarse key (e.g. QM
 	// over an 800k-row table) is a giant cohort deferred for transient streaming
-	// via StreamOffHeapCohort.
+	// via StreamOffHeapCohort. For streaming-capable kinds, cohorts above
+	// streamingByteDeferMinCount that would push residentBytes past budgetBytes
+	// also defer to StreamOffHeapCohort so repeated large-cohort admissions
+	// within one test stay within budget.
+	w.mu.Lock()
+	projectedBytes := w.residentBytes
+	budgetBytes := w.budgetBytes
+	w.mu.Unlock()
+	avgMockBytes := w.estimateAvgMockBytes()
+	streamingKind := integrations.WindowKindStreaming(kind)
+
 	var unionIdxs []uint32
 	var admittedComposite []string
 	var deferredGiant []string
@@ -1344,12 +1398,18 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			deferredGiant = append(deferredGiant, missingComposite[i])
 			continue
 		}
+		estCohortBytes := int64(sum.TotalCount) * avgMockBytes
+		if streamingKind && sum.TotalCount > streamingByteDeferMinCount && budgetBytes > 0 && projectedBytes+estCohortBytes > budgetBytes {
+			deferredGiant = append(deferredGiant, missingComposite[i])
+			continue
+		}
 		idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
 		if err != nil {
 			return err
 		}
 		unionIdxs = append(unionIdxs, idxs...)
 		admittedComposite = append(admittedComposite, missingComposite[i])
+		projectedBytes += estCohortBytes
 	}
 	if len(deferredGiant) > 0 {
 		w.mu.Lock()

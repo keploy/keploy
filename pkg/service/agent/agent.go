@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -3447,23 +3448,26 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		storage.metrics.logAboveBudgetOnce(a.logger, storage)
 	}
 
-	// Pass-2 bounded unfiltered windowing: engages on Pass-2 mapping sessions
-	// (params.UseMappingBased) for BaseTime, mapped, and unmapped timestamp-mode
-	// tests alike when unfilteredDisk's estimated decoded footprint exceeds the
-	// resolved residency budget B and KEPLOY_MOCK_WINDOW=off is not set.
-	// Keeping the window engaged on unmapped Pass-2 tests avoids decoding the
-	// entire pool via unfDisk.LoadAll() while UnfilteredWindow applies
-	// FilterConfigMocksTierAwareNoDeepCopy's exact IsFiltered stamping and
-	// filtered-first ordering across resident and admitted mocks.
-	var winBudgetBytes int64
+	// Bounded unfiltered windowing: engages for both Pass-1 (timestamp /
+	// unmapped) and Pass-2 (mapping-based) sessions across BaseTime, mapped,
+	// and unmapped tests whenever unfilteredDisk's estimated decoded footprint
+	// exceeds the residency budget and KEPLOY_MOCK_WINDOW=off is not set.
+	// Avoiding unfDisk.LoadAll() keeps large session/legacy pools (e.g. 100k
+	// mocks) at constant resident memory while UnfilteredWindow applies exact
+	// IsFiltered stamping and key-indexed lazy cohort loading.
+	const defaultUnfilteredWindowBudgetCap int64 = 32 << 20
+	var winBudget proxyPkg.MockMemoryBudget
 	if storage.metrics != nil && storage.metrics.budget.BudgetBytes > 0 {
-		winBudgetBytes = storage.metrics.budget.BudgetBytes
+		winBudget = storage.metrics.budget
 	} else {
-		winBudgetBytes = proxyPkg.ResolveMockMemoryBudget(a.logger).BudgetBytes
+		winBudget = proxyPkg.ResolveMockMemoryBudget(a.logger)
+	}
+	winBudgetBytes := winBudget.BudgetBytes
+	if !strings.HasPrefix(winBudget.Source, "env-") && winBudgetBytes > defaultUnfilteredWindowBudgetCap {
+		winBudgetBytes = defaultUnfilteredWindowBudgetCap
 	}
 	ws, hasWinSetter := a.Proxy.(unfilteredWindowSetter)
-	usePass2Window := hasWinSetter &&
-		params.UseMappingBased &&
+	useUnfilteredWindow := hasWinSetter &&
 		unfDisk != nil &&
 		len(residentUnfiltered) == 0 &&
 		len(promotedToSession) == 0 &&
@@ -3475,20 +3479,20 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	var unfilteredMocks []*models.Mock
 	var stagedSnap stagedUnfilteredState
 
-	if usePass2Window {
+	if useUnfilteredWindow {
 		unfLoadGen := unfDisk.LoadGen()
 		win := a.getPass2Window(storageID, keptGen, unfLoadGen)
 		if win == nil {
 			var wErr error
 			win, wErr = proxyPkg.NewUnfilteredWindow(unfDisk, winBudgetBytes, nil, a.logger)
 			if wErr != nil {
-				utils.LogError(a.logger, wErr, "failed to initialize Pass-2 unfiltered mock window")
+				utils.LogError(a.logger, wErr, "failed to initialize unfiltered mock window")
 				return nil, nil, stageRetainPlan{}, wErr
 			}
 			win.SetReplaced(replaced)
 			win.SetTimestampStrict(agentStrict)
 			if err := ws.SetUnfilteredWindow(win); err != nil {
-				utils.LogError(a.logger, err, "failed to install Pass-2 unfiltered mock window on proxy")
+				utils.LogError(a.logger, err, "failed to install unfiltered mock window on proxy")
 				return nil, nil, stageRetainPlan{}, err
 			}
 			a.setPass2Window(storageID, keptGen, unfLoadGen, win)
@@ -3496,7 +3500,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 			win.SetReplaced(replaced)
 			win.SetTimestampStrict(agentStrict)
 		}
-		if !params.AfterTime.Equal(models.BaseTime) {
+		if !params.AfterTime.Equal(models.BaseTime) && allowRetainUnf {
 			retainUnfiltered = true
 			_, hasMappingProxy := a.Proxy.(coreAgent.MappingUnfilteredRetainingWindowedProxy)
 			retainMappingUnfiltered = mapped && hasMappingProxy

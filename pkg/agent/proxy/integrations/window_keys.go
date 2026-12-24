@@ -14,9 +14,10 @@ import (
 type WindowKeyExtractor func(m *models.Mock) (windowKeys []string, pinned bool, protoFlags uint8)
 
 var (
-	windowKeyMu         sync.RWMutex
-	windowKeyExtractors = map[models.Kind]WindowKeyExtractor{}
-	windowIngestHooks   = map[models.Kind]func() WindowIngestAccumulator{}
+	windowKeyMu          sync.RWMutex
+	windowKeyExtractors  = map[models.Kind]WindowKeyExtractor{}
+	windowIngestHooks    = map[models.Kind]func() WindowIngestAccumulator{}
+	windowStreamingKinds = map[models.Kind]bool{}
 )
 
 // WindowIngestAccumulator aggregates immutable per-kind metadata across ALL
@@ -80,6 +81,25 @@ func NewWindowIngestAccumulators() map[models.Kind]WindowIngestAccumulator {
 func WindowKindEvictable(kind models.Kind) bool {
 	windowKeyMu.RLock()
 	_, ok := windowKeyExtractors[kind]
+	windowKeyMu.RUnlock()
+	return ok
+}
+
+// RegisterWindowStreamingKind declares that the matcher for kind consumes
+// HasDeferredGiantCohort + StreamWindowOffHeapCohort + AdmitWindowMock, so
+// UnfilteredWindow may transiently stream large cohorts that would exceed the
+// resident byte budget instead of materializing every member onto the heap.
+func RegisterWindowStreamingKind(kind models.Kind) {
+	windowKeyMu.Lock()
+	windowStreamingKinds[kind] = true
+	windowKeyMu.Unlock()
+}
+
+// WindowKindStreaming reports whether kind has registered transient off-heap
+// cohort streaming support.
+func WindowKindStreaming(kind models.Kind) bool {
+	windowKeyMu.RLock()
+	ok := windowStreamingKinds[kind]
 	windowKeyMu.RUnlock()
 	return ok
 }

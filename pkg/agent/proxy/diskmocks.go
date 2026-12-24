@@ -782,6 +782,22 @@ func (d *DiskMocks) loadResponse(off int64, length int) (*models.HTTPResp, []mod
 // SetMocksWithWindow): their request timestamp, or their answer's for a mock
 // placed at its answer (models.PlaceOf).
 func (d *DiskMocks) LoadWindow(start, end time.Time) ([]*models.Mock, error) {
+	sel, err := d.windowEntries(start, end)
+	if err != nil {
+		return nil, err
+	}
+	return d.decodeAll(sel)
+}
+
+func estimateEntryDecodedBytes(recordLen int) int64 {
+	byRatio := (int64(recordLen) * 9) / 2
+	if byRatio > 3072 {
+		return byRatio
+	}
+	return 3072
+}
+
+func (d *DiskMocks) windowEntries(start, end time.Time) ([]diskEntry, error) {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -812,23 +828,154 @@ func (d *DiskMocks) LoadWindow(start, end time.Time) ([]*models.Mock, error) {
 			zap.Time("start", start), zap.Time("end", end))
 		hi = lo
 	}
-	var sel []diskEntry
 	if d.compact != nil {
-		var err error
-		sel, err = d.compact.entriesInPlaceRange(lo, hi)
+		sel, err := d.compact.entriesInPlaceRange(lo, hi)
 		d.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		return d.decodeAll(sel)
+		return sel, err
 	}
 	i := sort.Search(len(d.entries), func(k int) bool { return d.entries[k].placeTsNano >= lo })
-	sel = make([]diskEntry, 0)
+	sel := make([]diskEntry, 0)
 	for ; i < len(d.entries) && d.entries[i].placeTsNano <= hi; i++ {
 		sel = append(sel, d.entries[i])
 	}
 	d.mu.Unlock()
-	return d.decodeAll(sel)
+	return sel, nil
+}
+
+// RangeWindow streams mocks placed in [start,end] (inclusive, matching
+// LoadWindow) in bounded chunks of chunkSize so large per-test windows can be
+// inspected or matched without materializing every mock on the heap at once.
+// Iteration stops early when visit returns false.
+func (d *DiskMocks) RangeWindow(start, end time.Time, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if visit == nil {
+		return nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 512
+	}
+	sel, err := d.windowEntries(start, end)
+	if err != nil {
+		return err
+	}
+	for off := 0; off < len(sel); off += chunkSize {
+		hi := off + chunkSize
+		if hi > len(sel) {
+			hi = len(sel)
+		}
+		chunk, err := d.decodeAll(sel[off:hi])
+		if err != nil {
+			return err
+		}
+		if !visit(chunk) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// LoadWindowKeyed decodes only the mocks placed in [start,end] (inclusive)
+// whose kind and request keys match (kind, keys) using the compact key index
+// when available, falling back to bounded chunked scanning when unindexed.
+// When maxDecodedBytes > 0, decoding stops once the estimated decoded size
+// would exceed maxDecodedBytes (always returning at least the first matching
+// mock if one exists, and reporting truncated=true so callers can fall back).
+func (d *DiskMocks) LoadWindowKeyed(start, end time.Time, kind models.Kind, keys []string, maxDecodedBytes int64) (mocks []*models.Mock, truncated bool, err error) {
+	if len(keys) == 0 {
+		return nil, false, nil
+	}
+	lo := start.UnixNano()
+	hi := end.UnixNano()
+	if hi < lo {
+		hi = lo
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, false, fmt.Errorf("disk mocks: store closed")
+	}
+	if !d.finalize {
+		if fErr := d.finalizeLocked(); fErr != nil {
+			d.mu.Unlock()
+			return nil, false, fErr
+		}
+	}
+	useCompact := d.compact != nil && d.compact.keyIndex != nil
+	d.mu.Unlock()
+
+	if useCompact {
+		idxs, kErr := d.LookupRequestKeyGlobalIdxs(kind, keys)
+		if kErr != nil {
+			return nil, false, kErr
+		}
+		var sel []diskEntry
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			return nil, false, fmt.Errorf("disk mocks: store closed")
+		}
+		for _, g := range idxs {
+			ent, lErr := d.compact.entryAt(int(g))
+			if lErr != nil {
+				d.mu.Unlock()
+				return nil, false, lErr
+			}
+			if ent.placeTsNano >= lo && ent.placeTsNano <= hi {
+				sel = append(sel, ent)
+			}
+		}
+		d.mu.Unlock()
+		var estBytes int64
+		for _, ent := range sel {
+			recEst := estimateEntryDecodedBytes(ent.length)
+			if maxDecodedBytes > 0 && len(mocks) > 0 && estBytes+recEst > maxDecodedBytes {
+				return mocks, true, nil
+			}
+			batch, dErr := d.decodeAll([]diskEntry{ent})
+			if dErr != nil {
+				return nil, false, dErr
+			}
+			mocks = append(mocks, batch...)
+			estBytes += recEst
+		}
+		return mocks, false, nil
+	}
+
+	wantKeys := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if k != "" {
+			wantKeys[k] = struct{}{}
+		}
+	}
+	var estBytes int64
+	rErr := d.RangeWindow(start, end, 256, func(chunk []*models.Mock) bool {
+		for _, mk := range chunk {
+			if mk == nil || mk.Kind != kind {
+				continue
+			}
+			matched := false
+			for _, rk := range models.RequestKeys(mk) {
+				if _, ok := wantKeys[rk]; ok {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			recEst := estimateDecodedMockBytes(mk)
+			if maxDecodedBytes > 0 && len(mocks) > 0 && estBytes+recEst > maxDecodedBytes {
+				truncated = true
+				return false
+			}
+			mocks = append(mocks, mk)
+			estBytes += recEst
+		}
+		return true
+	})
+	if rErr != nil {
+		return nil, false, rErr
+	}
+	return mocks, truncated, nil
 }
 
 // LoadInFlight returns the mocks in flight at at that were sent after from:

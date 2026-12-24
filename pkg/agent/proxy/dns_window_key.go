@@ -11,6 +11,7 @@ import (
 
 func init() {
 	integrations.RegisterWindowKeyExtractor(models.DNS, extractDNSWindowKeys)
+	integrations.RegisterWindowStreamingKind(models.DNS)
 }
 
 func extractDNSWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, protoFlags uint8) {

@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"sort"
+	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/envrewrite"
@@ -16,6 +17,7 @@ const (
 
 func init() {
 	integrations.RegisterWindowKeyExtractor(models.HTTP, extractHTTPWindowKeys)
+	integrations.RegisterWindowStreamingKind(models.HTTP)
 }
 
 func httpWindowExactKey(method, path string) string {
@@ -35,11 +37,13 @@ func httpWindowKeysFor(method, path string) []string {
 	return []string{exact, coarse}
 }
 
-// extractHTTPWindowKeys classifies an HTTP/1 mock for Pass-2 unfiltered disk
+// extractHTTPWindowKeys classifies an HTTP/1 mock for bounded unfiltered disk
 // windowing. Mocks carrying variables, learned URL places, OpenAtStop
-// faults, Expect: 100-continue refusals, type:config (including recordOne
-// passthrough mocks), unparseable URLs, or registered models.RegisterWindowPin
+// faults, Expect: 100-continue refusals, recordOne passthrough mocks, CORS
+// OPTIONS preflights, unparseable URLs, or registered models.RegisterWindowPin
 // predicates (such as enterprise SQS mocks) stay permanently pinned resident.
+// Regular type:config / session / legacy HTTP mocks with normal method+URL are
+// key-indexed and lazily admitted on demand.
 //
 // All other HTTP/1 mocks are indexed under BOTH exact pathKey(method, path)
 // and coarse idKey(method, path) from lax_keyed.go (grouping dynamic ID
@@ -49,7 +53,7 @@ func extractHTTPWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, pr
 	if m == nil || m.Spec.HTTPReq == nil {
 		return nil, true, 0
 	}
-	if m.Spec.Metadata["type"] == "config" {
+	if m.Spec.Metadata["passthrough"] != "" || strings.EqualFold(string(m.Spec.HTTPReq.Method), "OPTIONS") {
 		return nil, true, 0
 	}
 	if hasVariables(m) || learnsURL(m) || isOpenAtStop(m) || isExpectContinueRefused(m) {

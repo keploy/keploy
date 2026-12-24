@@ -23,6 +23,7 @@ const (
 
 func init() {
 	integrations.RegisterWindowKeyExtractor(models.MySQL, extractMySQLWindowKeys)
+	integrations.RegisterWindowStreamingKind(models.MySQL)
 	integrations.RegisterWindowIngestAccumulator(models.MySQL, func() integrations.WindowIngestAccumulator {
 		return &mysqlPoolPlacesAccumulator{}
 	})
