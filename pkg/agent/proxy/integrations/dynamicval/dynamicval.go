@@ -3797,6 +3797,7 @@ var jwtVolatileClaims = map[string]bool{
 	"nbf":           true,
 	"jti":           true,
 	"auth_time":     true,
+	"rat":           true,
 	"nonce":         true,
 	"sid":           true,
 	"updated_at":    true,

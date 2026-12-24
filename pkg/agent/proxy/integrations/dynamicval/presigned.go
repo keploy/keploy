@@ -2,6 +2,7 @@ package dynamicval
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -474,19 +475,24 @@ func isAWSTempSTSKey(s string) bool {
 	return true
 }
 
-func matchSharedKeyAuthWithRotation(recCred, liveCred string, opts Options, parentRotated bool) bool {
-	rTrim := strings.TrimSpace(recCred)
-	lTrim := strings.TrimSpace(liveCred)
+func splitColonAccountSig(cred string) (acct, sig string, ok bool) {
+	trimmed := strings.TrimSpace(cred)
 	// Use LastIndexByte so colon-heavy inputs (e.g. "a:a:a:...") run in O(N)
 	// without recursive stack frames, while requiring the entire prefix before
 	// the signature separator to match identically.
-	rIdx := strings.LastIndexByte(rTrim, ':')
-	lIdx := strings.LastIndexByte(lTrim, ':')
-	if rIdx <= 0 || lIdx <= 0 || rIdx == len(rTrim)-1 || lIdx == len(lTrim)-1 {
+	idx := strings.LastIndexByte(trimmed, ':')
+	if idx <= 0 || idx == len(trimmed)-1 {
+		return "", "", false
+	}
+	return trimmed[:idx], trimmed[idx+1:], true
+}
+
+func matchSharedKeyAuthWithRotation(recCred, liveCred string, opts Options, parentRotated bool) bool {
+	rAcct, rSig, ok1 := splitColonAccountSig(recCred)
+	lAcct, lSig, ok2 := splitColonAccountSig(liveCred)
+	if !ok1 || !ok2 {
 		return false
 	}
-	rAcct, rSig := rTrim[:rIdx], rTrim[rIdx+1:]
-	lAcct, lSig := lTrim[:lIdx], lTrim[lIdx+1:]
 	if rAcct != lAcct {
 		return false
 	}
@@ -494,6 +500,94 @@ func matchSharedKeyAuthWithRotation(recCred, liveCred string, opts Options, pare
 		return false
 	}
 	return matchCredentialTokenPairWithRotation(rSig, lSig, opts, parentRotated)
+}
+
+// ExtractSignedAuthIdentity returns the stable caller identity part for
+// non-SigV4 signed HTTP Authorization schemes handled by this package
+// (SharedKey, SharedKeyLite, AWS v2, HMAC-SHA256, HTTP Signature, and Hawk),
+// stripping per-call signatures, timestamps, and nonces so authid shares one
+// definition with the dynamicval judge.
+func ExtractSignedAuthIdentity(scheme, cred string) (canonical string, matchedScheme bool, ok bool) {
+	lowerScheme := strings.ToLower(strings.TrimSpace(scheme))
+	switch {
+	case lowerScheme == "sharedkey" || lowerScheme == "sharedkeylite" || lowerScheme == "aws" || lowerScheme == "oss":
+		acct, _, splitOK := splitColonAccountSig(cred)
+		if !splitOK || strings.TrimSpace(acct) == "" {
+			return "", true, false
+		}
+		return lowerScheme + ":" + strings.TrimSpace(acct), true, true
+
+	case strings.Contains(lowerScheme, "hmac"):
+		// Supports both '&'-separated (e.g. Credential=..&SignedHeaders=..&Signature=..)
+		// and ','-separated forms, stripping signature/date/timestamp/expires/signedheaders.
+		sep := "&"
+		if !strings.ContainsRune(cred, '&') && strings.ContainsRune(cred, ',') {
+			sep = ","
+		}
+		parts := strings.Split(cred, sep)
+		kept := make([]string, 0, len(parts))
+		seenSig := false
+		for _, part := range parts {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			eq := strings.IndexByte(p, '=')
+			if eq <= 0 {
+				return "", true, false
+			}
+			k := strings.ToLower(strings.TrimSpace(p[:eq]))
+			v := strings.Trim(strings.TrimSpace(p[eq+1:]), `"`)
+			switch k {
+			case "signature", "sig", "date", "timestamp", "expires", "signedheaders", "nonce":
+				if k == "signature" || k == "sig" {
+					seenSig = true
+				}
+				continue
+			default:
+				if v != "" {
+					kept = append(kept, k+"="+v)
+				}
+			}
+		}
+		if !seenSig || len(kept) == 0 {
+			return "", true, false
+		}
+		slices.Sort(kept)
+		return lowerScheme + ":" + strings.Join(kept, "&"), true, true
+
+	case lowerScheme == "signature":
+		params, pOK := parseAuthParams(cred)
+		if !pOK {
+			return "", true, false
+		}
+		keyID := strings.TrimSpace(params["keyid"])
+		if keyID == "" {
+			return "", true, false
+		}
+		return "signature:keyid=" + keyID, true, true
+
+	case lowerScheme == "hawk":
+		params, pOK := parseAuthParams(cred)
+		if !pOK {
+			return "", true, false
+		}
+		id := strings.TrimSpace(params["id"])
+		if id == "" {
+			return "", true, false
+		}
+		return "hawk:id=" + id, true, true
+
+	default:
+		if !looksLikeParameterizedAuth(cred) && strings.ContainsRune(cred, ':') {
+			acct, _, splitOK := splitColonAccountSig(cred)
+			if !splitOK || strings.TrimSpace(acct) == "" {
+				return "", true, false
+			}
+			return lowerScheme + ":" + strings.TrimSpace(acct), true, true
+		}
+	}
+	return "", false, false
 }
 
 func matchOAuth1Auth(recCred, liveCred string, opts Options) bool {

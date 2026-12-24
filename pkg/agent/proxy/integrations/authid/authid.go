@@ -5,7 +5,8 @@
 // repeated calls from the same caller match their next unused recording while
 // distinct callers stay isolated. Masked or unreadable values return
 // KindUnknown so callers never mistake a masked token for a second user.
-// Returned ids never contain raw bearer tokens, API keys, or Basic credentials.
+// Every returned identity string is a fixed-size SHA-256 hash of the canonical
+// identity parts and never contains readable secrets or credentials.
 package authid
 
 import (
@@ -39,6 +40,16 @@ const (
 	KindUnknown   Kind = "unknown"
 )
 
+// IdentityWithMask extracts caller identity when the caller's masking hook
+// knows whether the value was masked. When masked is true it always returns
+// ("", KindUnknown); otherwise it delegates to Identity.
+func IdentityWithMask(headerValue string, masked bool) (id string, kind Kind) {
+	if masked {
+		return "", KindUnknown
+	}
+	return Identity(headerValue)
+}
+
 // IdentityRecorded extracts caller identity from a recorded header value,
 // treating any value matched by the recording's obfuscation noise patterns
 // (legacy secret masking in Mock.Noise) as KindUnknown.
@@ -47,10 +58,8 @@ func IdentityRecorded(headerValue string, noise *util.NoiseChecker) (id string, 
 	if val == "" {
 		return "", KindUnknown
 	}
-	if noise != nil && (noise.IsNoisy(val) || noise.IsNoisyWithin(val)) {
-		return "", KindUnknown
-	}
-	return Identity(val)
+	masked := noise != nil && (noise.IsNoisy(val) || noise.IsNoisyWithin(val))
+	return IdentityWithMask(val, masked)
 }
 
 // IdentityFromURLRecorded extracts AWS SigV4 caller identity from a recorded
@@ -66,27 +75,25 @@ func IdentityFromURLRecorded(rawURL string, noise *util.NoiseChecker) (id string
 	return IdentityFromURL(val)
 }
 
-// Identity extracts a stable caller identity string and scheme kind from an
+// Identity extracts a stable hashed caller identity and scheme kind from an
 // Authorization header value or AWS SigV4 presigned URL/query string.
 //
 // Rules:
-//   - AWS SigV4 (header or presigned URL): access key id + region + service;
-//     never date, signature, signed headers, or session token.
+//   - AWS SigV4 (header or presigned URL): hash of access key id + region +
+//     service; never date, signature, signed headers, or session token.
 //   - JWT (bare or with Bearer/JWT/Token/Bot/ApiKey/Api-Key scheme, including
-//     alg=none): when sub is present, iss, aud, sub, and tenant claims (tid,
-//     org_id, tenant, tenant_id, tenantId, orgId, organization_id); when sub is
-//     absent, all claims outside dynamicval.IsJWTVolatileClaim so apps using
-//     user_name, nameid, unique_name, or userId keep users apart. Never iat,
-//     exp, nbf, jti, nonce, or signature.
-//   - Basic: SHA-256 of username (or of password when username is empty, e.g.
-//     Azure DevOps ":<PAT>"); never raw secrets.
-//   - Digest: username and realm (never nonce, nc, cnonce, or response).
-//   - OAuth 1: consumer key, token, and realm (never nonce, timestamp, or
-//     signature).
-//   - SharedKey / SharedKeyLite / AWS v2: scheme + account prefix before ':'.
-//   - Signature (HTTP Signature): keyId only; Hawk: id only.
+//     alg=none): hash of all claims outside dynamicval.IsJWTVolatileClaim,
+//     with or without sub, matching the dynamicval judge. Never iat, exp, nbf,
+//     jti, nonce, rat, auth_time, or signature.
+//   - Basic: hash of username (or of password when username is empty, e.g.
+//     Azure DevOps ":<PAT>").
+//   - Digest: hash of username and realm (never nonce, nc, cnonce, response).
+//   - OAuth 1: hash of consumer key, token, and realm (never nonce, timestamp,
+//     or signature).
+//   - SharedKey / SharedKeyLite / AWS v2 / HMAC-SHA256 / Signature / Hawk:
+//     delegated to dynamicval.ExtractSignedAuthIdentity and hashed.
 //   - Masked or unreadable values: ("", KindUnknown).
-//   - Any other scheme or fixed token: ("opaque:sha256:<hex>", KindOpaque).
+//   - Any other scheme or fixed token: hashed whole trimmed text (KindOpaque).
 func Identity(headerValue string) (id string, kind Kind) {
 	val := strings.TrimSpace(headerValue)
 	if val == "" {
@@ -101,7 +108,7 @@ func Identity(headerValue string) (id string, kind Kind) {
 		if IsMasked(auth.Scope.KeyID) || IsMasked(auth.Scope.Region) || IsMasked(auth.Scope.Service) {
 			return "", KindUnknown
 		}
-		return formatSigV4(auth.Scope), KindSigV4
+		return formatHashed(KindSigV4, auth.Scope.KeyID+"/"+auth.Scope.Region+"/"+auth.Scope.Service), KindSigV4
 	}
 	if hasPrefixFold(val, "AWS4-") {
 		// Unreadable or partially redacted AWS SigV4 header.
@@ -124,12 +131,6 @@ func Identity(headerValue string) (id string, kind Kind) {
 			return parseDigest(rest)
 		case "oauth":
 			return parseOAuth1(rest)
-		case "sharedkey", "sharedkeylite", "aws":
-			return parseColonAccountScheme(scheme, rest)
-		case "signature":
-			return parseHTTPSignature(rest)
-		case "hawk":
-			return parseHawk(rest)
 		case "bearer", "jwt", "token", "bot", "apikey", "api-key":
 			if rest == "" {
 				return "", KindUnknown
@@ -137,9 +138,16 @@ func Identity(headerValue string) (id string, kind Kind) {
 			if id, kind, handled := parseJWT(rest); handled {
 				return id, kind
 			}
-			return formatOpaque(val), KindOpaque
+			return formatHashed(KindOpaque, val), KindOpaque
 		default:
-			return formatOpaque(val), KindOpaque
+			if canonical, matched, ok := dynamicval.ExtractSignedAuthIdentity(scheme, rest); matched {
+				if !ok || IsMasked(canonical) {
+					return "", KindUnknown
+				}
+				k := kindForSignedScheme(scheme)
+				return formatHashed(k, canonical), k
+			}
+			return formatHashed(KindOpaque, val), KindOpaque
 		}
 	}
 
@@ -148,7 +156,18 @@ func Identity(headerValue string) (id string, kind Kind) {
 		return id, kind
 	}
 
-	return formatOpaque(val), KindOpaque
+	return formatHashed(KindOpaque, val), KindOpaque
+}
+
+func kindForSignedScheme(scheme string) Kind {
+	switch scheme {
+	case "signature":
+		return KindSignature
+	case "hawk":
+		return KindHawk
+	default:
+		return KindSharedKey
+	}
 }
 
 // IdentityFromURL extracts AWS SigV4 caller identity from a presigned URL or
@@ -199,12 +218,13 @@ func IdentityFromQuery(q url.Values) (id string, kind Kind) {
 	if IsMasked(scope.KeyID) || IsMasked(scope.Region) || IsMasked(scope.Service) {
 		return "", KindUnknown
 	}
-	return formatSigV4(scope), KindSigV4
+	return formatHashed(KindSigV4, scope.KeyID+"/"+scope.Region+"/"+scope.Service), KindSigV4
 }
 
 // IsMasked reports whether s contains a literal secret-masking or redaction
-// marker. For persisted legacy obfuscation, pass the recording's NoiseChecker
-// to IdentityRecorded.
+// marker. For format-preserving or legacy masking, pass the masking hook's
+// decision to IdentityWithMask or the recording's NoiseChecker to
+// IdentityRecorded.
 func IsMasked(s string) bool {
 	if s == "" {
 		return false
@@ -239,17 +259,9 @@ func isMaskDelimiter(c byte) bool {
 	return false
 }
 
-func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
-}
-
-func formatOpaque(val string) string {
-	return "opaque:sha256:" + sha256Hex(val)
-}
-
-func formatSigV4(scope sigv4.Scope) string {
-	return "sigv4:" + scope.KeyID + "/" + scope.Region + "/" + scope.Service
+func formatHashed(kind Kind, canonical string) string {
+	sum := sha256.Sum256([]byte(string(kind) + "\x00" + canonical))
+	return string(kind) + ":" + hex.EncodeToString(sum[:])
 }
 
 func parseBasic(encoded string) (string, Kind) {
@@ -272,12 +284,12 @@ func parseBasic(encoded string) (string, Kind) {
 		if pass == "" || IsMasked(pass) {
 			return "", KindUnknown
 		}
-		return "basic:pass:sha256:" + sha256Hex(pass), KindBasic
+		return formatHashed(KindBasic, "pass:"+pass), KindBasic
 	}
 	if IsMasked(user) {
 		return "", KindUnknown
 	}
-	return "basic:sha256:" + sha256Hex(user), KindBasic
+	return formatHashed(KindBasic, "user:"+user), KindBasic
 }
 
 func parseDigest(rest string) (string, Kind) {
@@ -295,7 +307,7 @@ func parseDigest(rest string) (string, Kind) {
 	if user == "" || IsMasked(user) || IsMasked(realm) {
 		return "", KindUnknown
 	}
-	return fmt.Sprintf("digest:user=%q,realm=%q", user, realm), KindDigest
+	return formatHashed(KindDigest, fmt.Sprintf("user=%q,realm=%q", user, realm)), KindDigest
 }
 
 func parseOAuth1(rest string) (string, Kind) {
@@ -309,54 +321,7 @@ func parseOAuth1(rest string) (string, Kind) {
 	if consumerKey == "" || IsMasked(consumerKey) || IsMasked(token) || IsMasked(realm) {
 		return "", KindUnknown
 	}
-	return fmt.Sprintf("oauth1:key=%q,token=%q,realm=%q", consumerKey, token, realm), KindOAuth1
-}
-
-func parseColonAccountScheme(scheme, rest string) (string, Kind) {
-	lastColon := strings.LastIndexByte(rest, ':')
-	if lastColon <= 0 || lastColon == len(rest)-1 {
-		return "", KindUnknown
-	}
-	acct := strings.TrimSpace(rest[:lastColon])
-	if acct == "" || IsMasked(acct) {
-		return "", KindUnknown
-	}
-	return scheme + ":" + acct, KindSharedKey
-}
-
-func parseHTTPSignature(rest string) (string, Kind) {
-	params, ok := parseAuthParams(rest)
-	if !ok {
-		return "", KindUnknown
-	}
-	keyID := params["keyid"]
-	if keyID == "" || IsMasked(keyID) {
-		return "", KindUnknown
-	}
-	return fmt.Sprintf("signature:keyid=%q", keyID), KindSignature
-}
-
-func parseHawk(rest string) (string, Kind) {
-	params, ok := parseAuthParams(rest)
-	if !ok {
-		return "", KindUnknown
-	}
-	hawkID := params["id"]
-	if hawkID == "" || IsMasked(hawkID) {
-		return "", KindUnknown
-	}
-	return fmt.Sprintf("hawk:id=%q", hawkID), KindHawk
-}
-
-// jwtSubTenantClaims are the tenant claim names preserved alongside sub.
-var jwtSubTenantClaims = []string{
-	"tid",
-	"org_id",
-	"tenant",
-	"tenant_id",
-	"tenantId",
-	"orgId",
-	"organization_id",
+	return formatHashed(KindOAuth1, fmt.Sprintf("key=%q,token=%q,realm=%q", consumerKey, token, realm)), KindOAuth1
 }
 
 // parseJWT extracts stable identity claims from a 3-segment JWS/JWT.
@@ -432,34 +397,17 @@ func parseJWT(tok string) (id string, kind Kind, handled bool) {
 		return true, false
 	}
 
-	hasSub, masked := addClaim("sub")
-	if masked {
-		return "", KindUnknown, true
-	}
-	if hasSub {
-		if _, masked := addClaim("iss"); masked {
+	// One rule with and without sub: retain all claims outside
+	// dynamicval.IsJWTVolatileClaim so constant-sub tokens with userId,
+	// Django user_id, Node userId, Spring user_name, .NET nameid, and custom
+	// tenant claims keep distinct users apart while rotating temporal/nonce
+	// claims match.
+	for k := range claims {
+		if dynamicval.IsJWTVolatileClaim(k) {
+			continue
+		}
+		if _, masked := addClaim(k); masked {
 			return "", KindUnknown, true
-		}
-		if _, masked := addClaim("aud"); masked {
-			return "", KindUnknown, true
-		}
-		for _, tenantKey := range jwtSubTenantClaims {
-			if _, masked := addClaim(tenantKey); masked {
-				return "", KindUnknown, true
-			}
-		}
-	} else {
-		// Without sub, retain all non-volatile claims (using the shared
-		// dynamicval volatile list) so Spring user_name, .NET nameid /
-		// unique_name, Node userId, client_id, azp, and custom tenant claims
-		// keep distinct users apart.
-		for k := range claims {
-			if dynamicval.IsJWTVolatileClaim(k) {
-				continue
-			}
-			if _, masked := addClaim(k); masked {
-				return "", KindUnknown, true
-			}
 		}
 	}
 
@@ -470,7 +418,7 @@ func parseJWT(tok string) (id string, kind Kind, handled bool) {
 	if err != nil {
 		return "", KindUnknown, true
 	}
-	return "jwt:" + string(canon), KindJWT, true
+	return formatHashed(KindJWT, string(canon)), KindJWT, true
 }
 
 func claimContainsMasked(v any) bool {

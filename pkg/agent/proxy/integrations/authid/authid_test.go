@@ -33,8 +33,8 @@ func TestIdentity_SigV4HeaderAndPresigned(t *testing.T) {
 	if id1 != id2 {
 		t.Fatalf("same SigV4 key/region/service with different date/signed headers/sig must match: %q != %q", id1, id2)
 	}
-	if id1 != "sigv4:AKIAIOSFODNN7EXAMPLE/us-east-1/s3" {
-		t.Fatalf("unexpected SigV4 id: %q", id1)
+	if !strings.HasPrefix(id1, "sigv4:") || strings.Contains(id1, "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("SigV4 id must be hashed and not expose raw key id: %q", id1)
 	}
 
 	idOtherKey, _ := Identity(otherKey)
@@ -116,23 +116,40 @@ func TestIdentity_JWTClaimsWithoutSubAndAlgNone(t *testing.T) {
 		t.Fatalf(".NET JWT without sub must isolate users: %q vs %q", da, db)
 	}
 
-	nodeAlice1 := "Bearer " + makeTestJWT("HS256", `{"iss":"app","userId":"42","iat":100}`, "sig-nd-1-1234567890")
-	nodeAlice2 := "Bearer " + makeTestJWT("HS256", `{"iss":"app","userId":"42","iat":200}`, "sig-nd-2-1234567890")
-	nodeBob := "Bearer " + makeTestJWT("HS256", `{"iss":"app","userId":"99","iat":100}`, "sig-nd-3-1234567890")
+	nodeAlice1 := "Bearer " + makeTestJWT("HS256", `{"iss":"app","userId":"42","iat":100,"rat":100}`, "sig-nd-1-1234567890")
+	nodeAlice2 := "Bearer " + makeTestJWT("HS256", `{"iss":"app","userId":"42","iat":200,"rat":200}`, "sig-nd-2-1234567890")
+	nodeBob := "Bearer " + makeTestJWT("HS256", `{"iss":"app","userId":"99","iat":100,"rat":100}`, "sig-nd-3-1234567890")
 	na1, _ := Identity(nodeAlice1)
 	na2, _ := Identity(nodeAlice2)
 	nb, _ := Identity(nodeBob)
 	if na1 != na2 || na1 == nb {
 		t.Fatalf("Node JWT without sub mismatch: a1=%q a2=%q bob=%q", na1, na2, nb)
 	}
+	if strings.Contains(na1, "userId") || !strings.HasPrefix(na1, "jwt:") || len(na1) != len("jwt:")+64 {
+		t.Fatalf("JWT id must be hashed and not expose claims: %q", na1)
+	}
 
-	// Sub present ignores azp changes.
-	subWithAzp1 := "Bearer " + makeTestJWT("HS256", `{"sub":"alice","azp":"web","iat":1}`, "sig-azp-1-1234567890")
-	subWithAzp2 := "Bearer " + makeTestJWT("HS256", `{"sub":"alice","azp":"cli","iat":2}`, "sig-azp-2-1234567890")
-	z1, _ := Identity(subWithAzp1)
-	z2, _ := Identity(subWithAzp2)
-	if z1 != z2 {
-		t.Fatalf("with sub present, azp must not split identity: %q != %q", z1, z2)
+	// Django simplejwt ({user_id, iat, exp}) without sub keeps users apart.
+	djU1 := "Bearer " + makeTestJWT("HS256", `{"user_id":101,"iat":100,"exp":400}`, "sig-dj-1-1234567890")
+	djU2 := "Bearer " + makeTestJWT("HS256", `{"user_id":101,"iat":200,"exp":500}`, "sig-dj-2-1234567890")
+	djSvc := "Bearer " + makeTestJWT("HS256", `{"user_id":999,"iat":100,"exp":400}`, "sig-dj-3-1234567890")
+	idDJ1, kDJ1 := Identity(djU1)
+	idDJ2, kDJ2 := Identity(djU2)
+	idDJSvc, _ := Identity(djSvc)
+	if kDJ1 != KindJWT || kDJ2 != KindJWT || idDJ1 != idDJ2 || idDJ1 == idDJSvc {
+		t.Fatalf("Django simplejwt mismatch: %q(%q) %q(%q) svc=%q", idDJ1, kDJ1, idDJ2, kDJ2, idDJSvc)
+	}
+
+	// Constant sub ("auth") with distinct userId claims must stay apart, while
+	// two tokens for the same (sub, userId) with rotating temporal claims match.
+	constSubA1 := "Bearer " + makeTestJWT("HS256", `{"sub":"auth","userId":101,"iat":1,"exp":100,"jti":"a1","rat":1}`, "sig-cs-1-1234567890")
+	constSubA2 := "Bearer " + makeTestJWT("HS256", `{"sub":"auth","userId":101,"iat":2,"exp":200,"jti":"a2","rat":2}`, "sig-cs-2-1234567890")
+	constSubB := "Bearer " + makeTestJWT("HS256", `{"sub":"auth","userId":202,"iat":1,"exp":100,"jti":"b1","rat":1}`, "sig-cs-3-1234567890")
+	csA1, kCSA1 := Identity(constSubA1)
+	csA2, kCSA2 := Identity(constSubA2)
+	csB, kCSB := Identity(constSubB)
+	if kCSA1 != KindJWT || kCSA2 != KindJWT || kCSB != KindJWT || csA1 != csA2 || csA1 == csB {
+		t.Fatalf("constant-sub + userId JWT mismatch: a1=%q a2=%q b=%q", csA1, csA2, csB)
 	}
 
 	// alg:none (Firebase Auth emulator) with empty signature reads claims normally.
@@ -202,18 +219,39 @@ func TestIdentity_BasicDigestOAuth1SignedSchemesOpaqueAndUnknown(t *testing.T) {
 		t.Fatalf("OAuth1 identity mismatch: %q(%q) %q(%q) other=%q", idO1, kO1, idO2, kO2, idOOther)
 	}
 
-	// SharedKey / SharedKeyLite / AWS S3 v2: account prefix before last ':', drops per-call signature.
+	// SharedKey / SharedKeyLite / AWS S3 v2 / custom colon schemes (OSS):
+	// account prefix before last ':', drops per-call signature.
 	sk1, ksk1 := Identity("SharedKey myacct:sigOneBase64==")
 	sk2, ksk2 := Identity("SharedKey myacct:sigTwoBase64==")
 	skOther, _ := Identity("SharedKey otheracct:sigOneBase64==")
 	if ksk1 != KindSharedKey || ksk2 != KindSharedKey || sk1 != sk2 || sk1 == skOther {
 		t.Fatalf("SharedKey mismatch: %q(%q) %q(%q) other=%q", sk1, ksk1, sk2, ksk2, skOther)
 	}
+	skl1, kskl1 := Identity("SharedKeyLite myacct:sigOne==")
+	skl2, kskl2 := Identity("SharedKeyLite myacct:sigTwo==")
+	if kskl1 != KindSharedKey || kskl2 != KindSharedKey || skl1 != skl2 || skl1 == sk1 {
+		t.Fatalf("SharedKeyLite mismatch: %q(%q) %q(%q)", skl1, kskl1, skl2, kskl2)
+	}
+	oss1, koss1 := Identity("OSS ak-alice:sigOne==")
+	oss2, koss2 := Identity("OSS ak-alice:sigTwo==")
+	ossOther, _ := Identity("OSS ak-bob:sigOne==")
+	if koss1 != KindSharedKey || koss2 != KindSharedKey || oss1 != oss2 || oss1 == ossOther {
+		t.Fatalf("OSS colon scheme mismatch: %q(%q) %q(%q) other=%q", oss1, koss1, oss2, koss2, ossOther)
+	}
 	aws1, kaws1 := Identity("AWS AKIA1111:hmacOne=")
 	aws2, kaws2 := Identity("AWS AKIA1111:hmacTwo=")
 	awsOther, _ := Identity("AWS AKIA2222:hmacOne=")
 	if kaws1 != KindSharedKey || kaws2 != KindSharedKey || aws1 != aws2 || aws1 == awsOther {
 		t.Fatalf("AWS v2 mismatch: %q(%q) %q(%q) other=%q", aws1, kaws1, aws2, kaws2, awsOther)
+	}
+	hm1, khm1 := Identity("HMAC-SHA256 Credential=acct-1&SignedHeaders=x-ms-date;host&Date=20261224&Signature=sigOne==")
+	hm2, khm2 := Identity("HMAC-SHA256 Credential=acct-1&SignedHeaders=x-ms-date;host&Date=20261225&Signature=sigTwo==")
+	hmOther, _ := Identity("HMAC-SHA256 Credential=acct-2&SignedHeaders=x-ms-date;host&Date=20261224&Signature=sigOne==")
+	if khm1 != KindSharedKey || khm2 != KindSharedKey || hm1 != hm2 || hm1 == hmOther {
+		t.Fatalf("HMAC-SHA256 mismatch: %q(%q) %q(%q) other=%q", hm1, khm1, hm2, khm2, hmOther)
+	}
+	if strings.Contains(hm1, "acct-1") {
+		t.Fatalf("HMAC-SHA256 id must be hashed: %q", hm1)
 	}
 
 	// HTTP Signature (keyId) and Hawk (id) drop per-call signatures/nonces/ts.
@@ -304,6 +342,11 @@ func TestIdentityRecorded_LegacyObfuscationReturnsUnknown(t *testing.T) {
 				t.Fatalf("IdentityRecorded(%q) = (%q, %q), want (\"\", KindUnknown)", tc.value, id, k)
 			}
 		})
+	}
+
+	// Explicit caller masking hook (e.g. format-preserving or encrypt masking).
+	if id, k := IdentityWithMask("Bearer "+makeTestJWT("HS256", `{"sub":"alice","iat":1}`, "sig-1234567890"), true); k != KindUnknown || id != "" {
+		t.Fatalf("IdentityWithMask(..., true) = (%q, %q), want (\"\", KindUnknown)", id, k)
 	}
 }
 
