@@ -508,6 +508,11 @@ func (a *Agent) readUnstagedFromDisk() error {
 			return fmt.Errorf("set the test set's recordings of a kind: %w", err)
 		}
 	}
+	if cs, ok := a.Proxy.(coreAgent.ColdCacheSourceSetter); ok {
+		if err := cs.SetColdCacheSource(a.coldCacheSource()); err != nil {
+			return fmt.Errorf("set the test set's cold-cache source: %w", err)
+		}
+	}
 	if rt, ok := a.Proxy.(coreAgent.RecordingTimesSetter); ok {
 		if err := rt.SetRecordingTimes(a.diskRecordingTimes()); err != nil {
 			return fmt.Errorf("set the test set's recording times: %w", err)
@@ -835,6 +840,21 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		// reads the on-disk store.
 		if err := a.readUnstagedFromDisk(); err != nil {
 			return err
+		}
+		if os, ok := a.Proxy.(coreAgent.ColdCacheOwnersSetter); ok {
+			order := ex.OwnerOrder
+			if len(order) == 0 {
+				order = ex.Order
+			}
+			var workers []string
+			if n := len(ex.Worker) + len(params.WorkerRuleMocks); n > 0 {
+				workers = make([]string, 0, n)
+				workers = append(workers, entryNames(ex.Worker)...)
+				workers = append(workers, params.WorkerRuleMocks...)
+			}
+			if err := os.SetColdCacheOwners(ex.Owners, order, workers, false); err != nil {
+				return fmt.Errorf("set cold-cache owners: %w", err)
+			}
 		}
 		// The learn step reads the set's recordings now, in the background,
 		// not on its first call's answer path (record's full round alone).

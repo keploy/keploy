@@ -375,6 +375,52 @@ func (r *Registry) Scope(pid uint32) string {
 	return fmt.Sprintf("w%d", a.w.pid)
 }
 
+// ColdCacheScope returns the open test ID (frame place), the process/set key,
+// and the open test's owned recording names for pid, or ok=false when pid is
+// outside any open test frame or unattributed.
+func (r *Registry) ColdCacheScope(pid uint32) (openTest, processKey string, ownNames map[string]struct{}, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, err := r.attribute(pid)
+	if err != nil || a.w == nil || a.f == nil {
+		return "", "", nil, false
+	}
+	openTest = a.f.place
+	if r.sets != nil {
+		processKey = r.setOf(a.w.dir)
+		if st, has := r.sets[processKey]; has {
+			if list := st.Tests[a.f.place]; len(list) > 0 {
+				ownNames = make(map[string]struct{}, len(list))
+				for _, o := range list {
+					if o.Name != "" {
+						ownNames[o.Name] = struct{}{}
+					}
+				}
+			}
+		}
+	} else {
+		processKey = a.w.dir
+	}
+	return openTest, processKey, ownNames, true
+}
+
+// SetKeys returns the non-empty registered set/process keys installed via
+// SetTable, or nil when none are present.
+func (r *Registry) SetKeys() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sets) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(r.sets))
+	for k := range r.sets {
+		if k != "" && k != models.PoolKeyNone {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
 // OutsideTest reports whether a call from pid is outside every open test frame
 // (a.f == nil && err == nil), and whether the suite is an SDK-scoped suite
 // (pid belongs to a registered suite/worker a.w != nil, or a replay scope table

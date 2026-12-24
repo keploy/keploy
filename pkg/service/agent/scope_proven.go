@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -20,6 +21,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/realdeps"
+	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
@@ -878,7 +880,366 @@ func (a *Agent) SetScopePool(ctx context.Context, pool map[string][]string) erro
 			return err
 		}
 	}
+	a.pushMockReplayColdCacheOwners()
 	return a.applyPool(ctx)
+}
+
+// pushMockReplayColdCacheOwners installs recording ownership, test order, and
+// worker-scope exclusions on the proxy for keploy mock replay with
+// firstRecordedFirst=true so ColdCacheReadPool matches released ordering and
+// never rebuilds across test scope opens/closes.
+func (a *Agent) pushMockReplayColdCacheOwners() {
+	os, ok := a.Proxy.(coreAgent.ColdCacheOwnersSetter)
+	if !ok {
+		return
+	}
+	a.provenMu.Lock()
+	orderStarts := maps.Clone(a.proven.order.starts)
+	pool := make(map[string][]string, len(a.proven.pool))
+	for k, names := range a.proven.pool {
+		pool[k] = slices.Clone(names)
+	}
+	var workers []string
+	if len(a.proven.worker) > 0 {
+		seenW := make(map[string]struct{})
+		for _, ws := range a.proven.worker {
+			for _, w := range ws {
+				if w != "" {
+					if _, dup := seenW[w]; !dup {
+						seenW[w] = struct{}{}
+						workers = append(workers, w)
+					}
+				}
+			}
+		}
+	}
+	a.provenMu.Unlock()
+
+	a.scopeMu.Lock()
+	table := maps.Clone(a.scopeTable)
+	a.scopeMu.Unlock()
+
+	if ps, ok := a.Proxy.(coreAgent.ColdCacheProcessOwnersSetter); ok {
+		procOwners := coldCacheProcessOwners(table, pool, starts.Default.SetKeys())
+		if err := ps.SetColdCacheProcessOwners(procOwners); err != nil {
+			a.logger.Debug("could not install mock-replay cold-cache process owners", zap.Error(err))
+		}
+	}
+
+	if len(table) == 0 {
+		if err := os.SetColdCacheOwners(nil, nil, workers, true); err != nil {
+			a.logger.Debug("could not clear mock-replay cold-cache owners", zap.Error(err))
+		}
+		return
+	}
+	order := make([]string, 0, len(table))
+	for id := range table {
+		if id != "" {
+			order = append(order, id)
+		}
+	}
+	sort.Slice(order, func(i, j int) bool {
+		ti, tj := orderStarts[order[i]], orderStarts[order[j]]
+		if !ti.IsZero() && !tj.IsZero() && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		if ti.IsZero() != tj.IsZero() {
+			return !ti.IsZero()
+		}
+		return order[i] < order[j]
+	})
+	owners := make(map[string]string)
+	for _, id := range order {
+		for _, name := range table[id] {
+			if name == "" {
+				continue
+			}
+			if _, exists := owners[name]; !exists {
+				owners[name] = id
+			}
+		}
+	}
+	if err := os.SetColdCacheOwners(owners, order, workers, true); err != nil {
+		a.logger.Debug("could not install mock-replay cold-cache owners", zap.Error(err))
+	}
+}
+
+// SetScopeSets installs cold-cache recording ownership and per-set process
+// isolation on the proxy from a per-start SetTable (HandleScopeTable with
+// req.Sets != nil).
+func (a *Agent) SetScopeSets(_ context.Context, sets map[string]models.SetTable) error {
+	a.scopeMu.Lock()
+	a.scopeTable = nil
+	a.scopeMu.Unlock()
+	a.provenMu.Lock()
+	a.proven.pool = nil
+	a.provenMu.Unlock()
+
+	ownerSetter, hasOwners := a.Proxy.(coreAgent.ColdCacheOwnersSetter)
+	ps, hasProc := a.Proxy.(coreAgent.ColdCacheProcessOwnersSetter)
+	if !hasOwners && !hasProc {
+		return nil
+	}
+
+	setKeys := make([]string, 0, len(sets))
+	for k := range sets {
+		setKeys = append(setKeys, k)
+	}
+	sort.Slice(setKeys, func(i, j int) bool {
+		si, sj := sets[setKeys[i]].Start, sets[setKeys[j]].Start
+		if !si.IsZero() && !sj.IsZero() && !si.Equal(sj) {
+			return si.Before(sj)
+		}
+		if si.IsZero() != sj.IsZero() {
+			return !si.IsZero()
+		}
+		return setKeys[i] < setKeys[j]
+	})
+
+	owners := make(map[string]string)
+	var order []string
+	seenTest := make(map[string]struct{})
+	procOwners := make(map[string]string)
+	assignProc := func(name, setKey string) {
+		if name == "" {
+			return
+		}
+		key := setKey
+		if key == models.PoolKeyNone {
+			key = ""
+		}
+		if prev, ok := procOwners[name]; ok && prev != key {
+			procOwners[name] = ""
+			return
+		}
+		procOwners[name] = key
+	}
+
+	for _, setKey := range setKeys {
+		st := sets[setKey]
+		bootKeys := make([]string, 0, len(st.Boots))
+		for bk := range st.Boots {
+			bootKeys = append(bootKeys, bk)
+		}
+		sort.Strings(bootKeys)
+		for _, bk := range bootKeys {
+			for _, name := range st.Boots[bk] {
+				if name == "" {
+					continue
+				}
+				assignProc(name, setKey)
+				if _, exists := owners[name]; !exists {
+					owners[name] = ""
+				}
+			}
+		}
+		for _, name := range st.Runner {
+			if name == "" {
+				continue
+			}
+			assignProc(name, setKey)
+			if _, exists := owners[name]; !exists {
+				owners[name] = ""
+			}
+		}
+		testIDs := make([]string, 0, len(st.Tests))
+		for id := range st.Tests {
+			if id != "" {
+				testIDs = append(testIDs, id)
+			}
+		}
+		sort.Strings(testIDs)
+		for _, id := range testIDs {
+			if _, dup := seenTest[id]; !dup {
+				seenTest[id] = struct{}{}
+				order = append(order, id)
+			}
+			for _, owned := range st.Tests[id] {
+				if owned.Name == "" {
+					continue
+				}
+				assignProc(owned.Name, setKey)
+				if prev, exists := owners[owned.Name]; !exists || prev == "" {
+					owners[owned.Name] = id
+				}
+			}
+		}
+	}
+
+	var procMap map[string]string
+	for _, v := range procOwners {
+		if v != "" {
+			procMap = procOwners
+			break
+		}
+	}
+	if hasProc {
+		if err := ps.SetColdCacheProcessOwners(procMap); err != nil {
+			a.logger.Debug("could not install set-table cold-cache process owners", zap.Error(err))
+		}
+	}
+	if hasOwners {
+		if len(owners) == 0 {
+			owners = nil
+		}
+		if err := ownerSetter.SetColdCacheOwners(owners, order, nil, true); err != nil {
+			a.logger.Debug("could not install set-table cold-cache owners", zap.Error(err))
+		}
+	}
+	return nil
+}
+
+// isRelativeSubpath reports whether p is a non-empty relative path (not
+// PoolKeyNone, not absolute, and not escaping above ".").
+func isRelativeSubpath(p string) bool {
+	if p == "" || p == models.PoolKeyNone || strings.HasPrefix(p, "/") {
+		return false
+	}
+	clean := pathpkg.Clean(p)
+	return clean != ".." && !strings.HasPrefix(clean, "../")
+}
+
+// isFilePathTestID reports whether a TestIDPath looks like a relative test
+// file path (contains "/" or ".") rather than a bare process claim key.
+func isFilePathTestID(p string) bool {
+	return strings.Contains(p, "/") || strings.Contains(p, ".")
+}
+
+// topLevelProcessDir returns the top-level directory segment for a relative
+// file path (e.g. "svc2/a_test.go" -> "svc2", "svc2/sub/b_test.go" -> "svc2",
+// "root_test.go" -> "."), or p itself for a bare process key.
+func topLevelProcessDir(p string) string {
+	if !isRelativeSubpath(p) {
+		return p
+	}
+	clean := pathpkg.Clean(p)
+	if seg, _, hasSlash := strings.Cut(clean, "/"); hasSlash {
+		return seg
+	}
+	if strings.Contains(clean, ".") {
+		return "."
+	}
+	return clean
+}
+
+// coldCacheProcessOwners computes per-recording process ownership for
+// ColdCacheReadPool isolation across processes, covering BOTH test-owned
+// recordings in table and unowned per-process pool/startup recordings in pool.
+// When pool or setKeys provide explicit directory/process keys, test IDs match
+// via exact match, longest non-root directory prefix, root "." for any
+// relative path, or the top-level process directory for an unpooled sibling
+// process (so multi-file unpooled processes share internally while staying
+// isolated from pooled processes). When no pool/set keys exist, file-path test
+// IDs belong to the single test process so multi-file suites share cold-cache
+// READs across files, while bare process claim keys ("svc1::TestA" vs
+// "svc2::TestB") remain isolated per process. A recording referenced by two
+// distinct process keys maps to "" (shared).
+func coldCacheProcessOwners(table, pool map[string][]string, setKeys []string) map[string]string {
+	dirKeys := make(map[string]bool, len(pool)+len(setKeys))
+	for k := range pool {
+		if k != "" && k != models.PoolKeyNone {
+			dirKeys[k] = true
+		}
+	}
+	for _, k := range setKeys {
+		if k != "" && k != models.PoolKeyNone {
+			dirKeys[k] = true
+		}
+	}
+
+	matchDirKey := func(p string) string {
+		if p == "" || p == models.PoolKeyNone {
+			return ""
+		}
+		if len(dirKeys) == 0 {
+			if isFilePathTestID(p) {
+				return ""
+			}
+			return p
+		}
+		if dirKeys[p] {
+			return p
+		}
+		clean := p
+		if !strings.HasPrefix(p, "/") {
+			clean = pathpkg.Clean(p)
+		}
+		if dirKeys[clean] {
+			return clean
+		}
+		best := ""
+		for k := range dirKeys {
+			if k == "." {
+				continue
+			}
+			if strings.HasPrefix(clean, k+"/") && len(k) > len(best) {
+				best = k
+			}
+		}
+		if best != "" {
+			return best
+		}
+		if dirKeys["."] && isRelativeSubpath(p) {
+			return "."
+		}
+		return topLevelProcessDir(p)
+	}
+
+	out := make(map[string]string)
+	assign := func(name, key string) {
+		if name == "" {
+			return
+		}
+		if key == models.PoolKeyNone {
+			key = ""
+		}
+		if prev, ok := out[name]; ok && prev != key {
+			out[name] = ""
+			return
+		}
+		out[name] = key
+	}
+	for k, names := range pool {
+		key := k
+		if key == models.PoolKeyNone {
+			key = ""
+		}
+		for _, n := range names {
+			assign(n, key)
+		}
+	}
+	for id, names := range table {
+		key := matchDirKey(models.TestIDPath(id))
+		for _, n := range names {
+			assign(n, key)
+		}
+	}
+	for _, v := range out {
+		if v != "" {
+			return out
+		}
+	}
+	return nil
+}
+
+// withColdCacheStats populates stats.ColdCacheCounted, ColdCacheError,
+// ColdCacheServed, and ColdCacheNotices from a proxy implementing
+// coreAgent.ColdCacheStatsReader.
+func (a *Agent) withColdCacheStats(stats models.MockStats) models.MockStats {
+	r, ok := a.Proxy.(coreAgent.ColdCacheStatsReader)
+	if !ok {
+		return stats
+	}
+	served, notices, err := r.ColdCacheStats()
+	if err != nil {
+		a.logger.Warn("could not read cold-cache stats from proxy", zap.Error(err))
+		stats.ColdCacheError = err.Error()
+		return stats
+	}
+	stats.ColdCacheCounted = true
+	stats.ColdCacheServed = served
+	stats.ColdCacheNotices = notices
+	return stats
 }
 
 // withSeriesRepeats is stats with, from a proxy that serves declared rules'
@@ -1038,6 +1399,7 @@ func (a *Agent) SetScopeWorker(ctx context.Context, worker map[string][]string) 
 		a.proven.staged = false
 	}
 	a.provenMu.Unlock()
+	a.pushMockReplayColdCacheOwners()
 	return nil
 }
 
@@ -1205,6 +1567,7 @@ func (a *Agent) SetRecordedWindows(_ context.Context, ws []models.TestWindow) er
 	if seeder, ok := a.Proxy.(coreAgent.RecordedWindowsSeeder); ok {
 		seeder.SeedRecordedWindows(slices.Clone(ws))
 	}
+	a.pushMockReplayColdCacheOwners()
 	return nil
 }
 

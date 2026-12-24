@@ -81,6 +81,9 @@ type finalWindowReader interface {
 type scopeTableSetter interface {
 	SetScopeTable(ctx context.Context, table map[string][]string) error
 }
+type scopeSetsSetter interface {
+	SetScopeSets(ctx context.Context, sets map[string]models.SetTable) error
+}
 type mockStatsReader interface {
 	MockStats(ctx context.Context) (models.MockStats, error)
 }
@@ -263,6 +266,16 @@ func (a *Agent) HandleScopeTable(w http.ResponseWriter, r *http.Request) {
 				a.logger.Debug("could not anchor the clock at the first recorded suite start", zap.Error(err))
 			}
 		}
+		if s, ok := a.svc.(scopeSetsSetter); ok {
+			if err := s.SetScopeSets(r.Context(), req.Sets); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+	} else if starts.Default.Active() {
+		// Switching from a per-start SetTable to a legacy per-test table clears
+		// the stale start table before SetScopeTable/SetScopePool run.
+		starts.Default.SetTable("", nil)
 	}
 	if provenswitch.ExactMatching() && req.Sets == nil && req.SessionCalls != nil {
 		// The session calls the client declares, before anything of the

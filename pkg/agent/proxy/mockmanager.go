@@ -292,6 +292,7 @@ type MockManager struct {
 	// without enabling exactView.
 	scopeOwnedMu  sync.Mutex
 	scopeOwned    []*models.Mock
+	scopeOpenTest string
 	scopeOwnedGen uint64
 	// scopeReplaced names recordings replaced by the open test's derived mocks
 	// under SetScopeMocks (KEPLOY_PROVEN unset), so unset-mode background
@@ -692,6 +693,11 @@ type MockManager struct {
 	// (such as dynamicval's origin index) so they build once per recorded set.
 	recordedSetGen atomic.Uint64
 
+	// sharedRecordedSetGen, when non-nil on a test worker manager created via
+	// Proxy.ServeInstance, points at the run manager's recordedSetGen so run
+	// and all worker managers always observe the exact same set generation.
+	sharedRecordedSetGen atomic.Pointer[atomic.Uint64]
+
 	// inScopeClose is true while SetScopeMocksWithReplaced(!open) is restoring
 	// the between-tests pool via setMocksWithWindowLocked(BaseTime), so
 	// recordedSetGen stays unchanged across scope close. Guarded by swapMu.
@@ -898,6 +904,9 @@ type MockManager struct {
 	// lock that recorded consumes (recordConsumes) is left: where a drain
 	// can come between two. Nil outside tests.
 	consumeRecorded func()
+	// coldCache holds the request-keyed cold-cache READ metadata index, owner
+	// configuration, and unbounded prune keep-set / notices for the current set.
+	coldCache coldCacheState
 }
 
 type startupRemovedEntry struct {
@@ -981,6 +990,7 @@ func NewMockManager(filtered, unfiltered *TreeDb, logger *zap.Logger) *MockManag
 	}
 	mm.setGen.Store(1)
 	mm.answered.fence(1)
+	mm.coldCache.init()
 	// The test variables keep what each ended test's scope bound, for the
 	// background calls the application makes for that test after it ended
 	// (variables.Table.EndedOf). The scope the next test's calls in flight
@@ -1033,6 +1043,14 @@ func (m *MockManager) Close() {
 		m.signalRunPlace()
 		// A parser's data built from this manager's reads goes with it.
 		m.letDerivedGo()
+		// Drop cold-cache metadata caches, sources, and stats on Close.
+		m.scopeOwnedMu.Lock()
+		m.scopeOwned = nil
+		m.scopeReplaced = nil
+		m.scopeOpenTest = ""
+		m.scopeOwnedGen++
+		m.scopeOwnedMu.Unlock()
+		m.closeColdCache()
 	})
 }
 
@@ -1173,6 +1191,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.ofKind.allStaged = nil
 	m.exact.ofKind.mu.Unlock()
 	m.bumpRecordedSetGen()
+	m.resetColdCache()
 	m.letDerivedGo()
 	m.unfilteredWin.Store(nil)
 	// Nor its scope table's pool names (SetPoolNames), owners
@@ -1269,6 +1288,8 @@ func (m *MockManager) ResetForReplaySession() {
 	m.scopeOwnedMu.Lock()
 	m.scopeOwned = nil
 	m.scopeReplaced = nil
+	m.scopeOpenTest = ""
+	m.scopeOwnedGen++
 	m.scopeOwnedMu.Unlock()
 
 	m.swapMu.Lock()
@@ -2557,6 +2578,19 @@ func (m *MockManager) SetScopeMocks(filtered, unfiltered []*models.Mock, open bo
 	m.SetScopeMocksWithReplaced(filtered, unfiltered, open, replaced)
 }
 
+// SetScopeOpenTest records the active test ID for a stageScope open/close
+// cycle so tests with zero own recordings still preserve their identity for
+// cold-cache lookups.
+func (m *MockManager) SetScopeOpenTest(test string) {
+	if m == nil {
+		return
+	}
+	m.scopeOwnedMu.Lock()
+	m.scopeOpenTest = test
+	m.scopeOwnedGen++
+	m.scopeOwnedMu.Unlock()
+}
+
 // SetScopeMocksWithReplaced stages the scope mocks like SetScopeMocks, using
 // replaced as the exact set of sources the open test's own derived mocks
 // replace (so carry-over mocks belonging to other tests never leak replacements
@@ -2579,6 +2613,8 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 		m.scopeOwnedMu.Lock()
 		m.scopeOwned = nil
 		m.scopeReplaced = nil
+		m.scopeOpenTest = ""
+		m.scopeOwnedGen++
 		m.scopeOwnedMu.Unlock()
 		m.ClearInboundOrigin()
 		return
@@ -2992,6 +3028,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.bumpStagingEpoch()
 		if !m.inScopeClose {
 			m.bumpRecordedSetGen()
+			m.invalidateColdCacheIndex(setBoundary || fenced)
 		}
 		// The carry-over tier and its lookahead bookkeeping belong to that
 		// snapshot too.
@@ -7440,12 +7477,16 @@ func (m *MockManager) SeedRecordedWindows(ws []models.TestWindow) {
 		tw = models.NewWindowSchedule(ws)
 	}
 	m.swapMu.Lock()
+	midSet := !m.boundaryPending
 	if m.boundaryPending {
 		m.testWindowsSeeded = tw
 	} else {
 		m.testWindows.Store(tw)
 	}
 	m.swapMu.Unlock()
+	if midSet {
+		m.invalidateColdCacheIndex(false)
+	}
 	if len(ws) == 0 {
 		return
 	}
@@ -7737,10 +7778,16 @@ func (m *MockManager) RecordedSetGen() uint64 {
 	if m == nil || m.closed.Load() {
 		return 0
 	}
+	if g := m.sharedRecordedSetGen.Load(); g != nil {
+		return g.Load()
+	}
 	return m.recordedSetGen.Load()
 }
 
 func (m *MockManager) bumpRecordedSetGen() {
+	if m.sharedRecordedSetGen.Load() != nil {
+		return
+	}
 	m.recordedSetGen.Add(1)
 }
 

@@ -2367,4 +2367,58 @@ func (s *scopedMockDb) Keep(slot any, mk func() any) (any, bool) {
 	return integrations.Keep(s.MockMemDb, slot, mk)
 }
 
-var _ integrations.ParserKeep = (*scopedMockDb)(nil)
+// ColdCacheReadPool implements integrations.ColdCacheReadPoolReader on
+// scopedMockDb.
+func (s *scopedMockDb) ColdCacheReadPool(kind models.Kind, keys []string) (integrations.ColdCacheSet, bool) {
+	if s == nil || s.MockMemDb == nil || len(keys) == 0 || integrations.IsColdCacheDisallowedKind(kind) {
+		return integrations.ColdCacheSet{}, false
+	}
+	if s.passThrough() {
+		return integrations.ColdCacheReadPool(s.MockMemDb, kind, keys)
+	}
+	if !s.ExactMatchingArmed() {
+		return integrations.ColdCacheSet{}, false
+	}
+	if s.live {
+		openTest, processKey, ownNames, ok := starts.Default.ColdCacheScope(s.pid)
+		if !ok {
+			return integrations.ColdCacheSet{}, false
+		}
+		if sr, ok := s.MockMemDb.(scopedColdCacheReader); ok {
+			return sr.coldCachePoolScoped(kind, keys, openTest, processKey, ownNames)
+		}
+		return integrations.ColdCacheReadPool(s.MockMemDb, kind, keys)
+	}
+	if s.src != nil {
+		v := s.current()
+		if v.refused != "" {
+			return integrations.ColdCacheSet{}, false
+		}
+		if v.allow != nil {
+			if sr, ok := s.MockMemDb.(scopedColdCacheReader); ok {
+				return sr.coldCachePoolScoped(kind, keys, v.scope, "", v.allow)
+			}
+		}
+	}
+	return integrations.ColdCacheReadPool(s.MockMemDb, kind, keys)
+}
+
+// RecordColdCacheRead implements integrations.ColdCacheReadRecorder on
+// scopedMockDb.
+func (s *scopedMockDb) RecordColdCacheRead(kind models.Kind, callShape, ownerTest, mockName string) bool {
+	if s == nil || s.MockMemDb == nil {
+		return false
+	}
+	if !s.passThrough() && !s.live && s.src != nil {
+		if v := s.current(); v.refused != "" {
+			return false
+		}
+	}
+	return integrations.RecordColdCacheRead(s.MockMemDb, kind, callShape, ownerTest, mockName)
+}
+
+var (
+	_ integrations.ParserKeep              = (*scopedMockDb)(nil)
+	_ integrations.ColdCacheReadPoolReader = (*scopedMockDb)(nil)
+	_ integrations.ColdCacheReadRecorder   = (*scopedMockDb)(nil)
+)

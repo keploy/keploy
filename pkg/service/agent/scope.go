@@ -199,7 +199,7 @@ func (a *Agent) beginScopeAt(ctx context.Context, name string, pid int, at time.
 		}
 		stage := func() error { return a.UpdateMockParams(ctx, params) }
 		if asScope {
-			stage = func() error { return a.stageScope(ctx, names, true) }
+			stage = func() error { return a.stageScopeForTest(ctx, name, names, true) }
 		}
 		if err := stage(); err != nil {
 			return a.refuseBegin(ctx, name, pid, at, took, err)
@@ -600,6 +600,7 @@ func (a *Agent) SetScopeTable(_ context.Context, table map[string][]string) erro
 		}
 	}
 	a.SetMappedUniverse(universe)
+	a.pushMockReplayColdCacheOwners()
 	return nil
 }
 
@@ -618,6 +619,7 @@ func (a *Agent) MockStats(_ context.Context) (models.MockStats, error) {
 	loaded := a.loadedMocks
 	a.scopeMu.Unlock()
 	stats := a.withMockActivity(models.MockStats{Loaded: loaded})
+	stats = a.withColdCacheStats(stats)
 	return a.withSeriesRepeats(stats)
 }
 
