@@ -530,7 +530,7 @@ func TestTheWindowsMarkTheWorkerCallsAfterTheLastTest(t *testing.T) {
 	if want := map[string]bool{"w-between": false, "w-held": true, "w-late": true, "w-unread": true}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("marked %v; want %v", got, want)
 	}
-	said := logs.FilterMessageSnippet("matched each test case to the dependency calls recorded during its window").All()
+	said := logs.FilterMessageSnippet("owns the calls recorded inside its own window").All()
 	if len(said) != 1 || said[0].ContextMap()["workerMocksAfterTheLastTest"] != int64(3) {
 		t.Fatalf("said %v; want one line counting 3 worker calls after the last test", said)
 	}

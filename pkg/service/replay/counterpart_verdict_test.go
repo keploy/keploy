@@ -3,6 +3,7 @@ package replay
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"reflect"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -891,7 +893,14 @@ func TestFailTestsWithMisses_RecordedCounterpartRule(t *testing.T) {
 		cappedDiffers = append(cappedDiffers, p)
 	}
 	cappedDiffers = append(cappedDiffers, "body.docs.msgs.0.q.cutoff")
-	if hasRecordedValueMismatch([]models.UnmatchedCall{{
+	planCapped := &exactPlan{
+		owned:    map[string][]string{"tc-capped": {"mock-mongo-capped"}},
+		ownedSet: map[string]map[string]bool{"tc-capped": {"mock-mongo-capped": true}},
+	}
+	lookupCapped := map[string]mockDisplayInfo{
+		"mock-mongo-capped": {protocol: "Mongo", callKey: "mongo|update on companies"},
+	}
+	if recordedValueMismatchCountForTest(planCapped, "tc-capped", []models.UnmatchedCall{{
 		Protocol:      "Mongo",
 		ActualSummary: "OP_MSG update companies",
 		ClosestMock:   "mock-mongo-capped",
@@ -899,7 +908,7 @@ func TestFailTestsWithMisses_RecordedCounterpartRule(t *testing.T) {
 		FieldDiffs:    cappedDiffs,
 		Differs:       cappedDiffers,
 		Kind:          models.MissInTest,
-	}}) {
+	}}, nil, lookupCapped) > 0 {
 		t.Fatal("truncated 25-entry FieldDiffs list is unclear and must stay a notice without failing")
 	}
 
@@ -931,10 +940,34 @@ func TestFailTestsWithMisses_RecordedCounterpartRule(t *testing.T) {
 		t.Fatalf("set-end unclaimedCalls MissOutsideTest must stay in rest; got %+v", restEnd)
 	}
 
-	if gotCount := recordedValueMismatchCount([]models.UnmatchedCall{httpBodyValueDiff, mongoDifferentFilterValues, mysqlInlineLiteralDiff}); gotCount != 2 {
-		t.Fatalf("recordedValueMismatchCount = %d; want 2", gotCount)
+	countPlan := &exactPlan{
+		owned: map[string][]string{
+			"tc-count": {httpBodyValueDiff.ClosestMock, mongoDifferentFilterValues.ClosestMock, mysqlInlineLiteralDiff.ClosestMock},
+		},
+		ownedSet: map[string]map[string]bool{
+			"tc-count": {
+				httpBodyValueDiff.ClosestMock:          true,
+				mongoDifferentFilterValues.ClosestMock: true,
+				mysqlInlineLiteralDiff.ClosestMock:     true,
+			},
+		},
+	}
+	countLookup := map[string]mockDisplayInfo{
+		httpBodyValueDiff.ClosestMock:          {protocol: "HTTP", callKey: "http|POST /orders"},
+		mongoDifferentFilterValues.ClosestMock: {protocol: "Mongo", callKey: "mongo|update on companies"},
+		mysqlInlineLiteralDiff.ClosestMock:     {protocol: "MySQL", callKey: "mysql|INSERT INTO invoices (amount) VALUES (?)"},
+	}
+	if gotCount := recordedValueMismatchCountForTest(countPlan, "tc-count", []models.UnmatchedCall{httpBodyValueDiff, mongoDifferentFilterValues, mysqlInlineLiteralDiff}, nil, countLookup); gotCount != 2 {
+		t.Fatalf("recordedValueMismatchCountForTest = %d; want 2", gotCount)
 	}
 
+	// Build a real exactPlan and lookup covering every table row so the table
+	// runs through production's failTestsWithMissesForPlan.
+	tablePlan := &exactPlan{
+		owned:    make(map[string][]string, len(cases)),
+		ownedSet: make(map[string]map[string]bool, len(cases)),
+	}
+	tableLookup := make(map[string]mockDisplayInfo, len(cases))
 	results := make([]models.TestResult, len(cases))
 	var wantFailedIDs []string
 	for i, tc := range cases {
@@ -943,14 +976,22 @@ func TestFailTestsWithMisses_RecordedCounterpartRule(t *testing.T) {
 			Status:      models.TestStatusPassed,
 			FailureInfo: models.FailureInfo{UnmatchedCalls: []models.UnmatchedCall{tc.call}},
 		}
+		if tc.call.ClosestMock != "" {
+			tablePlan.owned[tc.id] = []string{tc.call.ClosestMock}
+			tablePlan.ownedSet[tc.id] = map[string]bool{tc.call.ClosestMock: true}
+			tableLookup[tc.call.ClosestMock] = mockDisplayInfo{
+				protocol: tc.call.Protocol,
+				callKey:  fmt.Sprintf("%s|%s", strings.ToLower(tc.call.Protocol), tc.id),
+			}
+		}
 		if tc.wantFail {
 			wantFailedIDs = append(wantFailedIDs, tc.id)
 		}
 	}
 
-	got := failTestsWithMisses(results)
+	got := failTestsWithMissesForPlan(tablePlan, results, nil, nil, tableLookup)
 	if !reflect.DeepEqual(got, wantFailedIDs) {
-		t.Fatalf("failTestsWithMisses = %v; want %v", got, wantFailedIDs)
+		t.Fatalf("failTestsWithMissesForPlan = %v; want %v", got, wantFailedIDs)
 	}
 	for i, tc := range cases {
 		wantStatus := models.TestStatusPassed
@@ -973,6 +1014,15 @@ func TestFailTestsWithMisses_RecordedCounterpartRule(t *testing.T) {
 //  3. Even if a row is written PASSED in the store and flipped by
 //     failTestsWithMisses after the loop, header counts still equal Tests rows
 //     from the single tallyFromVerdicts source of truth.
+func httpPostAt(name string, ms int, url string) *models.Mock {
+	m := httpAt(name, ms)
+	m.Spec.HTTPReq = &models.HTTPReq{
+		Method: models.Method("POST"),
+		URL:    url,
+	}
+	return m
+}
+
 func TestRunTestSet_ReportHeaderMatchesRowsOnCounterpartDecision(t *testing.T) {
 	filterDiffMiss := func() ([]models.UnmatchedCall, error) {
 		return []models.UnmatchedCall{{
@@ -1006,7 +1056,7 @@ func TestRunTestSet_ReportHeaderMatchesRowsOnCounterpartDecision(t *testing.T) {
 		h := newPartialRunHarness(t, 3, 0)
 		pinWindows(h)
 		h.mocks.filtered = []*models.Mock{
-			httpAt("mock-order-1", 3010),
+			httpPostAt("mock-order-1", 3010, "http://orders.svc:8080/orders"),
 			{Name: "mock-company", Kind: models.Mongo},
 		}
 		mappingFile(t, h, map[string][]models.MockEntry{
@@ -1067,7 +1117,7 @@ func TestRunTestSet_ReportHeaderMatchesRowsOnCounterpartDecision(t *testing.T) {
 	t.Run("post_loop_flip_in_failTestsWithMisses_still_syncs_header", func(t *testing.T) {
 		h := newPartialRunHarness(t, 2, 0)
 		pinWindows(h)
-		h.mocks.filtered = []*models.Mock{httpAt("mock-order-1", 2010)}
+		h.mocks.filtered = []*models.Mock{httpPostAt("mock-order-1", 2010, "http://orders.svc:8080/orders")}
 		mappingFile(t, h, map[string][]models.MockEntry{
 			"test-2": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
 		})
@@ -1142,7 +1192,7 @@ func TestRunTestSet_ReportHeaderMatchesRowsOnCounterpartDecision(t *testing.T) {
 	t.Run("streaming_test_real_value_diff_fails_with_matching_header", func(t *testing.T) {
 		h := newPartialRunHarness(t, 2, 0)
 		pinWindows(h)
-		h.mocks.filtered = []*models.Mock{httpAt("mock-order-1", 2010)}
+		h.mocks.filtered = []*models.Mock{httpPostAt("mock-order-1", 2010, "http://orders.svc:8080/orders")}
 		mappingFile(t, h, map[string][]models.MockEntry{
 			"test-2": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
 		})
@@ -1199,7 +1249,7 @@ func TestStart_CounterpartFailureCLIRoutingAndRetryReset(t *testing.T) {
 		h.cases[0].Name = "tc-value-diff"
 		h.cases[0].HTTPResp.StatusCode = 200
 		h.cases[0].HTTPResp.Body = `{"ok":true}`
-		h.mocks.filtered = []*models.Mock{httpAt("mock-order-1", 1010)}
+		h.mocks.filtered = []*models.Mock{httpPostAt("mock-order-1", 1010, "http://orders.svc:8080/orders")}
 		mappingFile(t, h, map[string][]models.MockEntry{
 			"tc-value-diff": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
 		})
@@ -1263,7 +1313,7 @@ func TestStart_CounterpartFailureCLIRoutingAndRetryReset(t *testing.T) {
 		h.cases[0].Name = "tc-flaky-reset"
 		h.cases[0].HTTPResp.StatusCode = 200
 		h.cases[0].HTTPResp.Body = `{"ok":true}`
-		h.mocks.filtered = []*models.Mock{httpAt("mock-order-1", 1010)}
+		h.mocks.filtered = []*models.Mock{httpPostAt("mock-order-1", 1010, "http://orders.svc:8080/orders")}
 		mappingFile(t, h, map[string][]models.MockEntry{
 			"tc-flaky-reset": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
 		})
@@ -1522,11 +1572,22 @@ func TestCounterpartGate_OwnFreeSingleAndAlone(t *testing.T) {
 	t.Run("single_free_owned_insert_changed_value_alone_fails", func(t *testing.T) {
 		h := newPartialRunHarness(t, 1, 0)
 		pinWindows(h)
+		// Real MySQL v2 recorder shape: requestOperation + destAddr + MySQLRequests (no invented "operation").
 		insMock := &models.Mock{
 			Name: "ins-invoice-1",
 			Kind: models.MySQL,
 			Spec: models.MockSpec{
-				Metadata:         map[string]string{"operation": "INSERT INTO invoices"},
+				Metadata: map[string]string{
+					"type":              "mocks",
+					"requestOperation":  "COM_QUERY",
+					"responseOperation": "OK",
+					"destAddr":          "db:3306",
+				},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.QueryPacket{Query: "INSERT INTO invoices(amount) VALUES (100)"},
+					},
+				}},
 				ReqTimestampMock: time.Unix(1010, 0),
 			},
 		}
@@ -1633,10 +1694,51 @@ func TestCounterpartGate_GRPCMetadataHostHTTPOpHeadersAndPostAnswer(t *testing.T
 			want: false,
 		},
 	}
+	grpcLookup := map[string]mockDisplayInfo{}
+	addMockDisplayInfo(grpcLookup, []*models.Mock{
+		{
+			Name: "m-grpc",
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				GRPCReq: &models.GrpcReq{
+					Headers: models.GrpcHeaders{
+						PseudoHeaders: map[string]string{":method": "POST", ":path": "/orders.v1.Orders/Create"},
+					},
+				},
+			},
+		},
+		{
+			Name: "m-ddb",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "https://dynamodb.us-east-1.amazonaws.com/",
+					Header: map[string]string{"X-Amz-Target": "DynamoDB_20120810.PutItem"},
+				},
+			},
+		},
+		{
+			Name: "m-soap",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "https://erp.internal/soap",
+					Header: map[string]string{"SOAPAction": `"CreateOrder"`},
+				},
+			},
+		},
+	})
 	for _, tc := range grpcCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := hasRecordedValueMismatch([]models.UnmatchedCall{tc.call}); got != tc.want {
-				t.Fatalf("hasRecordedValueMismatch(%s) = %v; want %v", tc.name, got, tc.want)
+			p := &exactPlan{
+				owned:    map[string][]string{"tc": {tc.call.ClosestMock}},
+				ownedSet: map[string]map[string]bool{"tc": {tc.call.ClosestMock: true}},
+			}
+			got := recordedValueMismatchCountForTest(p, "tc", []models.UnmatchedCall{tc.call}, nil, grpcLookup) > 0
+			if got != tc.want {
+				t.Fatalf("recordedValueMismatchCountForTest(%s) = %v; want %v", tc.name, got, tc.want)
 			}
 		})
 	}
@@ -1720,8 +1822,8 @@ type k8sProxyShapeInstr struct {
 func TestCounterpartGate_K8sProxyWrapper_BetweenTestMissKeepsTest2Passed(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
 	pinWindows(h)
-	m1 := httpAt("mock-1", 1010)
-	m2 := httpAt("mock-2", 2010)
+	m1 := httpPostAt("mock-1", 1010, "http://orders.svc:8080/orders")
+	m2 := httpPostAt("mock-2", 2010, "http://orders.svc:8080/poll")
 	h.mocks.filtered = []*models.Mock{m1, m2}
 	mappingFile(t, h, map[string][]models.MockEntry{
 		"test-1": {{Name: "mock-1", Kind: string(models.HTTP)}},
@@ -1780,7 +1882,7 @@ func (f *failingConsumedHooks) GetConsumedMocks(context.Context) ([]models.MockS
 func TestCounterpartGate_ConsumedFetchErrorNeverFailsTest(t *testing.T) {
 	h := newPartialRunHarness(t, 1, 0)
 	pinWindows(h)
-	m1 := httpAt("mock-1", 1010)
+	m1 := httpPostAt("mock-1", 1010, "http://orders.svc:8080/orders")
 	h.mocks.filtered = []*models.Mock{m1}
 	mappingFile(t, h, map[string][]models.MockEntry{
 		"test-1": {{Name: "mock-1", Kind: string(models.HTTP)}},
@@ -1801,6 +1903,8 @@ func TestCounterpartGate_ConsumedFetchErrorNeverFailsTest(t *testing.T) {
 		TestHooks: h.replayer.hookImpl,
 		err:       fmt.Errorf("agent consumed fetch failed"),
 	}
+	core, logs := observer.New(zapcore.WarnLevel)
+	h.replayer.logger = zap.New(core)
 
 	status := h.run(t)
 	if status != models.TestSetStatusPassed {
@@ -1809,4 +1913,1129 @@ func TestCounterpartGate_ConsumedFetchErrorNeverFailsTest(t *testing.T) {
 	if r := resultOf(t, h, "test-1"); r.Status != models.TestStatusPassed {
 		t.Fatalf("GetConsumedMocks error turned test-1 red: status=%s; want PASSED", r.Status)
 	}
+	warnCount := 0
+	for _, entry := range logs.All() {
+		if strings.Contains(entry.Message, "Could not read answered recordings") {
+			warnCount++
+		}
+	}
+	if warnCount != 1 {
+		t.Fatalf("expected exactly 1 set-level warning on GetConsumedMocks error; got %d", warnCount)
+	}
+}
+
+// TestCounterpartGate_RecordedCallKeyPerProtocolAndOldMongo verifies that
+// counterpartDisplayKey builds its key from the actual recorded request across
+// MySQL (real requestOperation + destAddr + MySQLRequests, incl. prepared),
+// PostgresV3, gRPC, HTTP/2, MongoDB (including legacy pre-14-Nov-2026
+// whole-message operation metadata), Redis, Kafka, SQS, and Pulsar — and
+// treats recordings with no extractable call key as a report notice (never red).
+func TestCounterpartGate_RecordedCallKeyPerProtocolAndOldMongo(t *testing.T) {
+	realDiffCall := func(proto, closest string) []models.UnmatchedCall {
+		return []models.UnmatchedCall{{
+			Protocol:    proto,
+			ClosestMock: closest,
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
+			Kind:        models.MissInTest,
+		}}
+	}
+
+	eval := func(t *testing.T, proto, closest string, mocks []*models.Mock) int {
+		t.Helper()
+		lookup := map[string]mockDisplayInfo{}
+		addMockDisplayInfo(lookup, mocks)
+		owned := make([]string, 0, len(mocks))
+		ownedSet := make(map[string]bool, len(mocks))
+		for _, m := range mocks {
+			owned = append(owned, m.Name)
+			ownedSet[m.Name] = true
+		}
+		plan := &exactPlan{
+			owned:    map[string][]string{"test-1": owned},
+			ownedSet: map[string]map[string]bool{"test-1": ownedSet},
+		}
+		return recordedValueMismatchCountForTest(plan, "test-1", realDiffCall(proto, closest), nil, lookup)
+	}
+
+	mysqlMock := func(name, sql string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":              "mocks",
+					"requestOperation":  "COM_QUERY",
+					"responseOperation": "OK",
+					"destAddr":          "db:3306",
+				},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: sql}},
+				}},
+			},
+		}
+	}
+	mysqlPrepExec := func(name, sql string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":             "mocks",
+					"requestOperation": "COM_STMT_EXECUTE",
+					"destAddr":         "db:3306",
+					"query":            sql,
+				},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: 1}},
+				}},
+			},
+		}
+	}
+	pgMock := func(name, sqlNorm, hash string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Type: models.PostgresV3TypeQuery,
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: sqlNorm,
+						SQLAstHash:    hash,
+					},
+				},
+			},
+		}
+	}
+	grpcMock := func(name, path string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				GRPCReq: &models.GrpcReq{
+					Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":method": "POST", ":path": path}},
+				},
+			},
+		}
+	}
+	h2Mock := func(name, method, rawURL string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP2,
+			Spec: models.MockSpec{
+				HTTP2Req: &models.HTTP2Req{Method: models.Method(method), URL: rawURL, Authority: "api.svc"},
+			},
+		}
+	}
+	oldMongoMock := func(name, wholeOp string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", "operation": wholeOp},
+			},
+		}
+	}
+	redisMock := func(name, respWire string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.REDIS,
+			Spec: models.MockSpec{
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: "utf-8", Data: respWire}},
+				}},
+			},
+		}
+	}
+	kafkaMock := func(name, api, topic string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.KAFKA,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"kafka_api_name": api, "topic": topic},
+			},
+		}
+	}
+	sqsMock := func(name, action, queueURL string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "https://sqs.us-east-1.amazonaws.com/",
+					Header: map[string]string{"X-Amz-Target": "AmazonSQS." + action},
+					Body:   fmt.Sprintf(`{"QueueUrl":%q,"MessageBody":"hello"}`, queueURL),
+				},
+			},
+		}
+	}
+	pulsarMock := func(name, cmd, topic string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.Kind("Pulsar"),
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"commandType": cmd, "topic": topic},
+			},
+		}
+	}
+
+	t.Run("mysql_changed_insert_with_other_table_free_turns_red_and_two_similar_stay_notice", func(t *testing.T) {
+		if got := eval(t, "MySQL", "m1", []*models.Mock{
+			mysqlMock("m1", "INSERT INTO audit_log(amount) VALUES (100)"),
+			mysqlMock("m2", "UPDATE audit_stats SET total = 1"),
+		}); got != 1 {
+			t.Fatalf("MySQL different tables: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "MySQL", "m1", []*models.Mock{
+			mysqlMock("m1", "INSERT INTO audit_log(amount) VALUES (100)"),
+			mysqlMock("m2", "INSERT INTO audit_log(amount) VALUES (200)"),
+		}); got != 0 {
+			t.Fatalf("MySQL two similar inserts: got %d; want 0 (notice)", got)
+		}
+		if got := eval(t, "MySQL", "m1", []*models.Mock{
+			mysqlPrepExec("m1", "INSERT INTO audit_log(amount) VALUES (?)"),
+			mysqlPrepExec("m2", "UPDATE audit_stats SET total = ?"),
+		}); got != 1 {
+			t.Fatalf("MySQL prepared different tables: got %d; want 1 (red)", got)
+		}
+		// Missing SQL (bare COM_QUERY + destAddr only) -> no key -> notice, never red.
+		bare := &models.Mock{Name: "m-bare", Kind: models.MySQL, Spec: models.MockSpec{Metadata: map[string]string{"requestOperation": "COM_QUERY", "destAddr": "db:3306"}}}
+		if got := eval(t, "MySQL", "m-bare", []*models.Mock{bare}); got != 0 {
+			t.Fatalf("MySQL bare COM_QUERY with no SQL must stay notice (0); got %d", got)
+		}
+	})
+
+	t.Run("postgres_v3_different_table_red_two_similar_notice", func(t *testing.T) {
+		if got := eval(t, "PostgresV3", "p1", []*models.Mock{
+			pgMock("p1", "INSERT INTO invoices (amount) VALUES ($1)", "h1"),
+			pgMock("p2", "UPDATE totals SET amount = $1", "h2"),
+		}); got != 1 {
+			t.Fatalf("PostgresV3 different tables: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "PostgresV3", "p1", []*models.Mock{
+			pgMock("p1", "INSERT INTO invoices (amount) VALUES ($1)", "h1"),
+			pgMock("p2", "INSERT INTO invoices (amount) VALUES ($1)", "h1"),
+		}); got != 0 {
+			t.Fatalf("PostgresV3 two similar inserts: got %d; want 0 (notice)", got)
+		}
+	})
+
+	t.Run("grpc_different_method_red_two_similar_notice", func(t *testing.T) {
+		if got := eval(t, "gRPC", "g1", []*models.Mock{
+			grpcMock("g1", "/orders.v1.OrderService/Create"),
+			grpcMock("g2", "/billing.v1.BillingService/Charge"),
+		}); got != 1 {
+			t.Fatalf("gRPC different methods: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "gRPC", "g1", []*models.Mock{
+			grpcMock("g1", "/orders.v1.OrderService/Create"),
+			grpcMock("g2", "/orders.v1.OrderService/Create"),
+		}); got != 0 {
+			t.Fatalf("gRPC two similar methods: got %d; want 0 (notice)", got)
+		}
+	})
+
+	t.Run("http2_different_path_red_two_similar_notice", func(t *testing.T) {
+		if got := eval(t, "HTTP2", "h1", []*models.Mock{
+			h2Mock("h1", "POST", "https://api.svc/orders"),
+			h2Mock("h2", "POST", "https://api.svc/audit"),
+		}); got != 1 {
+			t.Fatalf("HTTP/2 different paths: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "HTTP2", "h1", []*models.Mock{
+			h2Mock("h1", "POST", "https://api.svc/orders"),
+			h2Mock("h2", "POST", "https://api.svc/orders"),
+		}); got != 0 {
+			t.Fatalf("HTTP/2 two similar paths: got %d; want 0 (notice)", got)
+		}
+	})
+
+	t.Run("old_mongo_whole_message_two_inserts_stay_notice_and_different_collection_red", func(t *testing.T) {
+		if got := eval(t, "Mongo", "mg1", []*models.Mock{
+			oldMongoMock("mg1", `OP_MSG { "insert": "events", "documents": [{"duration_ms": 12}] }`),
+			oldMongoMock("mg2", `OP_MSG { "insert": "events", "documents": [{"duration_ms": 48}] }`),
+		}); got != 0 {
+			t.Fatalf("old MongoDB two inserts into same collection must stay notice (0); got %d", got)
+		}
+		if got := eval(t, "Mongo", "mg1", []*models.Mock{
+			oldMongoMock("mg1", `OP_MSG { "insert": "events", "documents": [{"amount": 100}] }`),
+			oldMongoMock("mg2", `OP_MSG { "update": "audit_stats", "updates": [{"q": {}, "u": {"$inc": {"n": 1}}}] }`),
+		}); got != 1 {
+			t.Fatalf("old MongoDB different collections: got %d; want 1 (red)", got)
+		}
+	})
+
+	t.Run("redis_kafka_sqs_pulsar_and_unkeyable_fallback", func(t *testing.T) {
+		if got := eval(t, "REDIS", "r1", []*models.Mock{
+			redisMock("r1", "*3\r\n$3\r\nSET\r\n$9\r\nkey:alpha\r\n$1\r\n1\r\n"),
+			redisMock("r2", "*3\r\n$3\r\nSET\r\n$8\r\nkey:beta\r\n$1\r\n2\r\n"),
+		}); got != 1 {
+			t.Fatalf("Redis different keys: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "REDIS", "r1", []*models.Mock{
+			redisMock("r1", "*3\r\n$3\r\nSET\r\n$9\r\nkey:alpha\r\n$1\r\n1\r\n"),
+			redisMock("r2", "*3\r\n$3\r\nSET\r\n$9\r\nkey:alpha\r\n$1\r\n2\r\n"),
+		}); got != 0 {
+			t.Fatalf("Redis two similar keys: got %d; want 0 (notice)", got)
+		}
+		if got := eval(t, "KAFKA", "k1", []*models.Mock{
+			kafkaMock("k1", "Produce", "orders"),
+			kafkaMock("k2", "Produce", "audit"),
+		}); got != 1 {
+			t.Fatalf("Kafka different topics: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "KAFKA", "k1", []*models.Mock{
+			kafkaMock("k1", "Produce", "orders"),
+			kafkaMock("k2", "Produce", "orders"),
+		}); got != 0 {
+			t.Fatalf("Kafka two similar topics: got %d; want 0 (notice)", got)
+		}
+		if got := eval(t, "HTTP", "s1", []*models.Mock{
+			sqsMock("s1", "SendMessage", "https://sqs.us-east-1.amazonaws.com/123/orders-q"),
+			sqsMock("s2", "SendMessage", "https://sqs.us-east-1.amazonaws.com/123/audit-q"),
+		}); got != 1 {
+			t.Fatalf("SQS different queues: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "HTTP", "s1", []*models.Mock{
+			sqsMock("s1", "SendMessage", "https://sqs.us-east-1.amazonaws.com/123/orders-q"),
+			sqsMock("s2", "SendMessage", "https://sqs.us-east-1.amazonaws.com/123/orders-q"),
+		}); got != 0 {
+			t.Fatalf("SQS two similar queues: got %d; want 0 (notice)", got)
+		}
+		if got := eval(t, "PULSAR", "pu1", []*models.Mock{
+			pulsarMock("pu1", "SEND", "persistent://t/ns/orders"),
+			pulsarMock("pu2", "SEND", "persistent://t/ns/audit"),
+		}); got != 1 {
+			t.Fatalf("Pulsar different topics: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "PULSAR", "pu1", []*models.Mock{
+			pulsarMock("pu1", "SEND", "persistent://t/ns/orders"),
+			pulsarMock("pu2", "SEND", "persistent://t/ns/orders"),
+		}); got != 0 {
+			t.Fatalf("Pulsar two similar topics: got %d; want 0 (notice)", got)
+		}
+		// Unkeyable recording (empty spec) even as the ONLY owned recording -> notice (0), never red.
+		unkeyable := &models.Mock{Name: "u1", Kind: models.GENERIC}
+		if got := eval(t, "Generic", "u1", []*models.Mock{unkeyable}); got != 0 {
+			t.Fatalf("unkeyable recording must stay notice (0), never red; got %d", got)
+		}
+	})
+
+	t.Run("real_recorder_shapes_mongo_binary_redis_kafka_pg_quoted_http1_op_sqs_query_ondisk", func(t *testing.T) {
+		// Real MongoOpMessage ({ SectionSingle msg: ... }, kind-1 + kind-0 two-section),
+		// real legacy OpMsg.String(), WireOperation JSON, and MongoOpQuery.
+		realMongoMsg := func(name string, sections []string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.Mongo,
+				Spec: models.MockSpec{
+					MongoRequests: []models.MongoRequest{{
+						Message: &models.MongoOpMessage{Sections: sections},
+					}},
+				},
+			}
+		}
+		if got := eval(t, "MongoDB", "m1", []*models.Mock{
+			realMongoMsg("m1", []string{
+				`{ SectionSingle identifier: documents , msgs: [ {"id":1} ] }`,
+				`{ SectionSingle msg: {"insert":"orders","ordered":true,"$db":"app"} }`,
+			}),
+			realMongoMsg("m2", []string{
+				`{ SectionSingle msg: {"insert":"audit_log","ordered":true,"$db":"app"} }`,
+			}),
+		}); got != 1 {
+			t.Fatalf("real MongoOpMessage different collections: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "MongoDB", "m1", []*models.Mock{
+			realMongoMsg("m1", []string{`{ SectionSingle msg: {"insert":"orders","ordered":true,"$db":"app"} }`}),
+			realMongoMsg("m2", []string{`{ SectionSingle msg: {"insert":"orders","ordered":true,"$db":"app"} }`}),
+		}); got != 0 {
+			t.Fatalf("real MongoOpMessage two similar inserts: got %d; want 0 (notice)", got)
+		}
+		legacyOpMsg := func(name, op string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.Mongo,
+				Spec: models.MockSpec{Metadata: map[string]string{"operation": op}},
+			}
+		}
+		if got := eval(t, "MongoDB", "l1", []*models.Mock{
+			legacyOpMsg("l1", `{ OpMsg flags: 0, sections: [{ SectionSingle msg: {"insert":"orders","ordered":true,"$db":"app"} }], checksum: 0 }`),
+			legacyOpMsg("l2", `{ OpMsg flags: 0, sections: [{ SectionSingle msg: {"insert":"audit_log","ordered":true,"$db":"app"} }], checksum: 0 }`),
+		}); got != 1 {
+			t.Fatalf("legacy OpMsg.String() different collections: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "MongoDB", "w1", []*models.Mock{
+			legacyOpMsg("w1", `{"flag_bits":0,"sections":["{ SectionSingle msg: {\"insert\":\"orders\",\"$db\":\"app\"} }"],"checksum":0}`),
+			legacyOpMsg("w2", `{"flag_bits":0,"sections":["{ SectionSingle msg: {\"insert\":\"audit_log\",\"$db\":\"app\"} }"],"checksum":0}`),
+		}); got != 1 {
+			t.Fatalf("WireOperation JSON different collections: got %d; want 1 (red)", got)
+		}
+		mongoOpQuery := func(name, fullColl string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.Mongo,
+				Spec: models.MockSpec{
+					MongoRequests: []models.MongoRequest{{
+						Message: &models.MongoOpQuery{FullCollectionName: fullColl},
+					}},
+				},
+			}
+		}
+		if got := eval(t, "MongoDB", "q1", []*models.Mock{
+			mongoOpQuery("q1", "app.orders"),
+			mongoOpQuery("q2", "app.audit_log"),
+		}); got != 1 {
+			t.Fatalf("MongoOpQuery different collections in same DB: got %d; want 1 (red)", got)
+		}
+
+		// Real Redis binary base64 (Type: "binary") two similar SETs -> notice (0), NEVER false red;
+		// malformed integer-overflow RESP frame must not panic and must return notice (0).
+		redisBinary := func(name, key, val string) *models.Mock {
+			resp := fmt.Sprintf("*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(key), key, len(val), val)
+			return &models.Mock{
+				Name: name,
+				Kind: models.REDIS,
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{
+							Type: "binary",
+							Data: base64.StdEncoding.EncodeToString([]byte(resp)),
+						}},
+					}},
+				},
+			}
+		}
+		if got := eval(t, "Redis", "rb1", []*models.Mock{
+			redisBinary("rb1", "key:alpha", "\xff\xfevalue-1"),
+			redisBinary("rb2", "key:alpha", "\xff\xfevalue-2"),
+		}); got != 0 {
+			t.Fatalf("Redis Type=binary two similar SETs must stay notice (0), never false red; got %d", got)
+		}
+		if got := eval(t, "Redis", "rb1", []*models.Mock{
+			redisBinary("rb1", "key:alpha", "\xff\xfevalue-1"),
+			redisBinary("rb2", "key:beta", "\xff\xfevalue-2"),
+		}); got != 1 {
+			t.Fatalf("Redis Type=binary different keys: got %d; want 1 (red)", got)
+		}
+		overflowRESP := &models.Mock{
+			Name: "rb-overflow",
+			Kind: models.REDIS,
+			Spec: models.MockSpec{
+				GenericRequests: []models.Payload{{
+					Message: []models.OutputBinary{{Type: "utf-8", Data: "*1\r\n$9223372036854775807\r\n"}},
+				}},
+			},
+		}
+		if got := eval(t, "Redis", "rb-overflow", []*models.Mock{overflowRESP}); got != 0 {
+			t.Fatalf("malformed overflow RESP must not panic and must stay notice (0); got %d", got)
+		}
+
+		// Real Kafka GenericRequests JSON frame without Metadata["topic"] and real Pulsar GenericRequests JSON.
+		realKafka := func(name, apiName, topic string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.KAFKA,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"kafka_api_name": apiName},
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{
+							Type: "utf-8",
+							Data: fmt.Sprintf(`{"header":{"apiKey":0,"apiVersion":10},"apiKeyName":%q,"body":{"topics":[{"topic":%q}]}}`, apiName, topic),
+						}},
+					}},
+				},
+			}
+		}
+		if got := eval(t, "KAFKA", "rk1", []*models.Mock{
+			realKafka("rk1", "Produce", "order-events"),
+			realKafka("rk2", "Produce", "audit-events"),
+		}); got != 1 {
+			t.Fatalf("real Kafka GenericRequests different topics: got %d; want 1 (red)", got)
+		}
+		if got := eval(t, "KAFKA", "rk1", []*models.Mock{
+			realKafka("rk1", "Produce", "order-events"),
+			realKafka("rk2", "Produce", "order-events"),
+		}); got != 0 {
+			t.Fatalf("real Kafka GenericRequests same topic: got %d; want 0 (notice)", got)
+		}
+		realPulsar := func(name, cmdType, topic string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.Kind("Pulsar"),
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"commandType": cmdType},
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{
+							Type: "utf-8",
+							Data: fmt.Sprintf(`{"commandType":%q,"body":{"topic":%q}}`, cmdType, topic),
+						}},
+					}},
+				},
+			}
+		}
+		if got := eval(t, "Pulsar", "rp1", []*models.Mock{
+			realPulsar("rp1", "SEND", "persistent://t/ns/orders"),
+			realPulsar("rp2", "SEND", "persistent://t/ns/audit"),
+		}); got != 1 {
+			t.Fatalf("real Pulsar GenericRequests different topics: got %d; want 1 (red)", got)
+		}
+
+		// PostgresV3 double-quoted ORM table names ("invoices" vs "audit_log") via SQLAstHash,
+		// MySQL leading + inline /* ... */ comments stripped, and real COM_STMT_PREPARE + COM_STMT_EXECUTE
+		// resolved by StatementID without invented Metadata["query"].
+		pgQuoted := func(name, sqlNorm, astHash string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.PostgresV3,
+				Spec: models.MockSpec{
+					PostgresV3: &models.PostgresV3Spec{
+						Type: models.PostgresV3TypeQuery,
+						Query: &models.PostgresV3QuerySpec{
+							SQLNormalized: sqlNorm,
+							SQLAstHash:    astHash,
+						},
+					},
+				},
+			}
+		}
+		if got := eval(t, "PostgresV3", "pq1", []*models.Mock{
+			pgQuoted("pq1", `INSERT INTO "invoices" ("amount") VALUES ($1)`, "ast-invoices-insert"),
+			pgQuoted("pq2", `INSERT INTO "audit_log" ("amount") VALUES ($1)`, "ast-audit-insert"),
+		}); got != 1 {
+			t.Fatalf("PostgresV3 double-quoted ORM different tables: got %d; want 1 (red)", got)
+		}
+		mysqlComment := func(name, q string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.QueryPacket{Query: q},
+						},
+					}},
+				},
+			}
+		}
+		if got := eval(t, "MySQL", "mc1", []*models.Mock{
+			mysqlComment("mc1", "/* traceparent=00-abc */ INSERT /* tag=1 */ INTO orders (amount) VALUES (100)"),
+			mysqlComment("mc2", "/* traceparent=00-def */ INSERT /* tag=2 */ INTO audit_log (msg) VALUES ('x')"),
+		}); got != 1 {
+			t.Fatalf("MySQL leading+inline block comment different tables: got %d; want 1 (red)", got)
+		}
+		// Real MySQL prepared statement execute mocks carry only StatementID + connID
+		// (no Metadata["query"]); buildMockLookup resolves them from COM_STMT_PREPARE.
+		prepOrders := &models.Mock{
+			Name: "prep-orders",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"connID": "c1", "requestOperation": "COM_STMT_PREPARE"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPreparePacket{Query: "INSERT INTO orders (amount) VALUES (?)"}},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPrepareOkPacket{StatementID: 7}},
+				}},
+			},
+		}
+		prepAudit := &models.Mock{
+			Name: "prep-audit",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"connID": "c1", "requestOperation": "COM_STMT_PREPARE"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPreparePacket{Query: "INSERT INTO audit_log (msg) VALUES (?)"}},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPrepareOkPacket{StatementID: 8}},
+				}},
+			},
+		}
+		execOrders := &models.Mock{
+			Name: "exec-orders",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"connID": "c1", "requestOperation": "COM_STMT_EXECUTE"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: 7}},
+				}},
+			},
+		}
+		execAudit := &models.Mock{
+			Name: "exec-audit",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"connID": "c1", "requestOperation": "COM_STMT_EXECUTE"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: 8}},
+				}},
+			},
+		}
+		prepLookup := newMockLookup([]*models.Mock{execOrders, execAudit}, []*models.Mock{prepOrders, prepAudit})
+		prepPlan := &exactPlan{
+			owned:    map[string][]string{"test-1": {"exec-orders", "exec-audit"}},
+			ownedSet: map[string]map[string]bool{"test-1": {"exec-orders": true, "exec-audit": true}},
+		}
+		if got := recordedValueMismatchCountForTest(prepPlan, "test-1", []models.UnmatchedCall{{
+			Protocol:    "MySQL",
+			ClosestMock: "exec-orders",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "param.0", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
+			Kind:        models.MissInTest,
+		}}, nil, prepLookup); got != 1 {
+			t.Fatalf("real MySQL COM_STMT_EXECUTE resolved via COM_STMT_PREPARE different tables: got %d; want 1 (red)", got)
+		}
+
+		// HTTP/1.1 X-Amz-Target (DynamoDB) and SQS Query form-body with path QueueUrl.
+		dynamoHTTP := func(name, target string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("POST"),
+						URL:    "https://dynamodb.us-east-1.amazonaws.com/",
+						Header: map[string]string{"X-Amz-Target": target},
+					},
+				},
+			}
+		}
+		if got := eval(t, "HTTP", "d1", []*models.Mock{
+			dynamoHTTP("d1", "DynamoDB_20120810.PutItem"),
+			dynamoHTTP("d2", "DynamoDB_20120810.UpdateItem"),
+		}); got != 1 {
+			t.Fatalf("HTTP/1.1 DynamoDB different X-Amz-Target: got %d; want 1 (red)", got)
+		}
+		sqsQueryForm := func(name, action string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("POST"),
+						URL:    "https://sqs.us-east-1.amazonaws.com/123456789012/orders-q",
+						Body:   "Action=" + action + "&MessageBody=hello",
+					},
+				},
+			}
+		}
+		if got := eval(t, "HTTP", "sq1", []*models.Mock{
+			sqsQueryForm("sq1", "SendMessage"),
+			sqsQueryForm("sq2", "DeleteMessage"),
+		}); got != 1 {
+			t.Fatalf("SQS Query form-body different Actions on same queue URL: got %d; want 1 (red)", got)
+		}
+
+		// OnDiskView.CallKey(): zero disk reads when test has 0 refused calls,
+		// exact key computed on demand when test has a refused call.
+		onDiskMock := &models.Mock{
+			Name: "disk-1",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: models.Method("POST"), URL: "http://orders.svc/orders"},
+			},
+		}
+		src := &countingPayloadSource{mock: onDiskMock.ShallowCopy()}
+		onDiskMock.LeavePayloadOnDisk(src, models.PayloadAt{})
+		view := onDiskMock.OnDiskView()
+		lookup := map[string]mockDisplayInfo{"disk-1": {onDisk: view}}
+		plan := &exactPlan{
+			owned:    map[string][]string{"test-1": {"disk-1"}},
+			ownedSet: map[string]map[string]bool{"test-1": {"disk-1": true}},
+		}
+		if got := recordedValueMismatchCountForTest(plan, "test-1", nil, nil, lookup); got != 0 || src.loads != 0 {
+			t.Fatalf("0 refused calls must perform 0 disk loads; got count=%d loads=%d", got, src.loads)
+		}
+		if got := recordedValueMismatchCountForTest(plan, "test-1", []models.UnmatchedCall{{
+			Protocol:    "HTTP",
+			ClosestMock: "disk-1",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"}},
+			Kind:        models.MissInTest,
+		}}, nil, lookup); got != 1 || src.loads == 0 {
+			t.Fatalf("on-demand OnDiskView.CallKey() failed: got count=%d loads=%d; want 1, >0", got, src.loads)
+		}
+	})
+}
+
+type countingPayloadSource struct {
+	mock  *models.Mock
+	loads int
+	mut   models.PayloadMutator
+}
+
+func (c *countingPayloadSource) LoadPayload(context.Context, models.PayloadAt) (*models.Mock, error) {
+	c.loads++
+	return c.mock.ShallowCopy(), nil
+}
+
+func (c *countingPayloadSource) SetPayloadMutator(m models.PayloadMutator) { c.mut = m }
+func (c *countingPayloadSource) PayloadMutator() models.PayloadMutator     { return c.mut }
+
+// TestCounterpartGate_Scale5000Tests100kRecordings10kWorkers verifies that
+// noteWindowOverlaps (with O(1) workerSet + sorted binary search) and 5,000
+// test-end counterpart evaluations with 0 refused calls (zero consumed-map
+// copy) scale linearly on 5,000 tests, 100,000 recordings, and 10,000 workers.
+func TestCounterpartGate_Scale5000Tests100kRecordings10kWorkers(t *testing.T) {
+	const (
+		numTests   = 5000
+		numMocks   = 100000
+		numWorkers = 10000
+	)
+	base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	plan := &exactPlan{
+		owned:     make(map[string][]string, numTests),
+		ownedSet:  make(map[string]map[string]bool, numTests),
+		worker:    make([]models.MockEntry, numWorkers),
+		workerSet: make(map[string]struct{}, numWorkers),
+	}
+	for i := 0; i < numWorkers; i++ {
+		name := fmt.Sprintf("worker-%05d", i)
+		plan.worker[i] = models.MockEntry{Name: name}
+		plan.workerSet[name] = struct{}{}
+	}
+	testCases := make([]*models.TestCase, numTests)
+	results := make([]models.TestResult, numTests)
+	for i := 0; i < numTests; i++ {
+		tName := fmt.Sprintf("test-%05d", i)
+		start := base.Add(time.Duration(i*10) * time.Millisecond)
+		testCases[i] = &models.TestCase{
+			Name:     tName,
+			Kind:     models.HTTP,
+			HTTPReq:  models.HTTPReq{Timestamp: start},
+			HTTPResp: models.HTTPResp{Timestamp: start.Add(5 * time.Millisecond)},
+		}
+		results[i] = models.TestResult{TestCaseID: tName, Status: models.TestStatusPassed}
+	}
+	stored := make([]*models.Mock, numMocks)
+	totalConsumed := make(map[string]models.MockState, numMocks/2)
+	for i := 0; i < numMocks; i++ {
+		var name string
+		if i < numWorkers {
+			name = fmt.Sprintf("worker-%05d", i)
+		} else {
+			name = fmt.Sprintf("mock-%06d", i)
+			tIdx := i % numTests
+			tName := testCases[tIdx].Name
+			plan.owned[tName] = append(plan.owned[tName], name)
+			if plan.ownedSet[tName] == nil {
+				plan.ownedSet[tName] = map[string]bool{}
+			}
+			plan.ownedSet[tName][name] = true
+			if i%2 == 0 {
+				totalConsumed[name] = models.MockState{Name: name}
+			}
+		}
+		tIdx := i % numTests
+		stored[i] = &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: testCases[tIdx].HTTPReq.Timestamp.Add(time.Millisecond),
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    fmt.Sprintf("http://orders.svc:8080/orders/%d", i%50),
+				},
+			},
+		}
+	}
+
+	startLookup := time.Now()
+	lookup := newMockLookup(stored, nil)
+	lookupDur := time.Since(startLookup)
+
+	startOverlaps := time.Now()
+	plan.noteWindowOverlaps(testCases, stored)
+	overlapDur := time.Since(startOverlaps)
+
+	startVerdicts := time.Now()
+	for i := 0; i < numTests; i++ {
+		if got := recordedValueMismatchCountForTest(plan, testCases[i].Name, nil, totalConsumed, lookup); got != 0 {
+			t.Fatalf("empty calls returned %d; want 0", got)
+		}
+	}
+	if failed := failTestsWithMissesForPlan(plan, results, nil, totalConsumed, lookup); len(failed) != 0 {
+		t.Fatalf("failTestsWithMissesForPlan failed %d tests with 0 misses; want 0", len(failed))
+	}
+	verdictDur := time.Since(startVerdicts)
+	t.Logf("scale 5,000 tests / 100,000 recordings / 10,000 workers: buildMockLookup=%v noteWindowOverlaps=%v verdicts=%v", lookupDur, overlapDur, verdictDur)
+}
+
+func TestCounterpartGate_SQLNormalizerAndOnDiskMySQLPreparedStmts(t *testing.T) {
+	t.Run("mysql_escaped_literals_and_booleans_stay_same_key_no_false_red", func(t *testing.T) {
+		m1 := &models.Mock{
+			Name: "mysql-esc-1",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.QueryPacket{Query: `INSERT INTO events(payload, flag, delta, note) VALUES ('{\"a\":\"b\"}', true, -1, NULL)`},
+					},
+				}},
+			},
+		}
+		m2 := &models.Mock{
+			Name: "mysql-esc-2",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.QueryPacket{Query: `INSERT INTO events(payload, flag, delta, note) VALUES ('don\'t', false, 1, 'plain')`},
+					},
+				}},
+			},
+		}
+		k1, k2 := models.MockCallKey(m1), models.MockCallKey(m2)
+		if k1 == "" || k1 != k2 {
+			t.Fatalf("escaped/boolean/signed MySQL literals split keys: k1=%q k2=%q", k1, k2)
+		}
+		plan := &exactPlan{
+			owned:    map[string][]string{"t-esc": {"mysql-esc-1", "mysql-esc-2"}},
+			ownedSet: map[string]map[string]bool{"t-esc": {"mysql-esc-1": true, "mysql-esc-2": true}},
+		}
+		lookup := newMockLookup([]*models.Mock{m1, m2}, nil)
+		miss := models.UnmatchedCall{
+			Protocol:    "MySQL",
+			ClosestMock: "mysql-esc-1",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "sql.values[0]", Kind: models.DiffKindValueChanged, Expected: "a", Actual: "b"}},
+		}
+		if got := recordedValueMismatchCountForTest(plan, "t-esc", []models.UnmatchedCall{miss}, nil, lookup); got != 0 {
+			t.Fatalf("two free identical MySQL inserts with escaped literal turned red (%d); want 0 (notice)", got)
+		}
+	})
+
+	t.Run("mysql_inline_comments_hints_and_pg_quoted_tables_distinct_turn_red", func(t *testing.T) {
+		cases := []struct {
+			name string
+			a, b *models.Mock
+		}{
+			{
+				name: "mysql_inline_dash_comment",
+				a: &models.Mock{Name: "a", Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Message: &mysql.QueryPacket{Query: "INSERT -- order\nINTO invoices(amount) VALUES (100)"},
+				}}}}},
+				b: &models.Mock{Name: "b", Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Message: &mysql.QueryPacket{Query: "INSERT -- audit\nINTO audit_log(msg) VALUES ('x')"},
+				}}}}},
+			},
+			{
+				name: "mysql_optimizer_hint",
+				a: &models.Mock{Name: "a", Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Message: &mysql.QueryPacket{Query: "INSERT /*+ MAX_EXECUTION_TIME(5000) */ INTO invoices(amount) VALUES (100)"},
+				}}}}},
+				b: &models.Mock{Name: "b", Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Message: &mysql.QueryPacket{Query: "INSERT /*+ MAX_EXECUTION_TIME(5000) */ INTO audit_log(amount) VALUES (100)"},
+				}}}}},
+			},
+			{
+				name: "mysql_leading_hash_comment",
+				a: &models.Mock{Name: "a", Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Message: &mysql.QueryPacket{Query: "# billing\nINSERT INTO invoices(amount) VALUES (100)"},
+				}}}}},
+				b: &models.Mock{Name: "b", Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Message: &mysql.QueryPacket{Query: "# audit\nINSERT INTO audit_log(amount) VALUES (100)"},
+				}}}}},
+			},
+			{
+				name: "postgres_v3_quoted_identifiers_without_ast_hash",
+				a: &models.Mock{Name: "a", Kind: models.PostgresV3, Spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{SQLNormalized: `INSERT INTO "invoices" ("amount") VALUES ($1)`},
+				}}},
+				b: &models.Mock{Name: "b", Kind: models.PostgresV3, Spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{SQLNormalized: `INSERT INTO "audit_log" ("event") VALUES ($1)`},
+				}}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ka, kb := models.MockCallKey(tc.a), models.MockCallKey(tc.b)
+				if ka == "" || kb == "" || ka == kb {
+					t.Fatalf("keys must be non-empty and distinct: ka=%q kb=%q", ka, kb)
+				}
+				plan := &exactPlan{
+					owned:    map[string][]string{"t": {"a", "b"}},
+					ownedSet: map[string]map[string]bool{"t": {"a": true, "b": true}},
+				}
+				lookup := newMockLookup([]*models.Mock{tc.a, tc.b}, nil)
+				miss := models.UnmatchedCall{
+					Protocol:    string(tc.a.Kind),
+					ClosestMock: "a",
+					MatchPhase:  models.MatchPhaseBody,
+					FieldDiffs:  []models.MockFieldDiff{{Path: "sql.params[0]", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "999"}},
+				}
+				if got := recordedValueMismatchCountForTest(plan, "t", []models.UnmatchedCall{miss}, nil, lookup); got != 1 {
+					t.Fatalf("got %d; want 1 (red)", got)
+				}
+			})
+		}
+	})
+
+	t.Run("ondisk_mysql_prepared_execute_resolves_lazily_and_reused_stmtid_fails_closed", func(t *testing.T) {
+		mkPrep := func(name, connID string, stmtID uint32, q string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"connID": connID},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.StmtPreparePacket{Query: q},
+						},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.StmtPrepareOkPacket{StatementID: stmtID},
+						},
+					}},
+				},
+			}
+		}
+		mkExec := func(name, connID string, stmtID uint32) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"connID": connID},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.StmtExecutePacket{StatementID: stmtID},
+						},
+					}},
+				},
+			}
+		}
+
+		// 1. Disk-backed (LeavePayloadOnDisk) pre-#4810 COM_STMT_EXECUTE:
+		// 0 misses => 0 disk loads; 1 miss => resolves via on-disk prepare => RED.
+		prepDisk := mkPrep("prep-disk", "c1", 7, "INSERT INTO invoices(amount) VALUES (?)")
+		execDisk := mkExec("exec-disk", "c1", 7)
+		otherDisk := mkPrep("prep-other", "c1", 8, "INSERT INTO audit_log(msg) VALUES (?)")
+		execOtherDisk := mkExec("exec-other", "c1", 8)
+		srcs := []*countingPayloadSource{}
+		for _, m := range []*models.Mock{prepDisk, execDisk, otherDisk, execOtherDisk} {
+			s := &countingPayloadSource{mock: m.ShallowCopy()}
+			srcs = append(srcs, s)
+			m.LeavePayloadOnDisk(s, models.PayloadAt{})
+		}
+		totalLoads := func() int {
+			sum := 0
+			for _, s := range srcs {
+				sum += s.loads
+			}
+			return sum
+		}
+		lookup := newMockLookup([]*models.Mock{execDisk, execOtherDisk}, []*models.Mock{prepDisk, otherDisk})
+		if n := totalLoads(); n != 0 {
+			t.Fatalf("newMockLookup loaded %d on-disk MySQL payloads on 0-miss build; want 0", n)
+		}
+		plan := &exactPlan{
+			owned:    map[string][]string{"t-disk": {"exec-disk", "exec-other"}},
+			ownedSet: map[string]map[string]bool{"t-disk": {"exec-disk": true, "exec-other": true}},
+		}
+		if got := recordedValueMismatchCountForTest(plan, "t-disk", nil, nil, lookup); got != 0 || totalLoads() != 0 {
+			t.Fatalf("0-miss verdict loaded %d on-disk payloads (got=%d); want 0, 0", totalLoads(), got)
+		}
+		miss := models.UnmatchedCall{
+			Protocol:    "MySQL",
+			ClosestMock: "exec-disk",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.params[0]", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "250"}},
+		}
+		if got := recordedValueMismatchCountForTest(plan, "t-disk", []models.UnmatchedCall{miss}, nil, lookup); got != 1 {
+			t.Fatalf("on-disk MySQL COM_STMT_EXECUTE mismatch = %d; want 1 (red)", got)
+		}
+
+		// 2. StatementID reuse on the same connID (in-memory & on-disk): fails closed to "".
+		prepReuse1 := mkPrep("prep-r1", "c2", 1, "INSERT INTO invoices(amount) VALUES (?)")
+		prepReuse2 := mkPrep("prep-r2", "c2", 1, "INSERT INTO audit_log(msg) VALUES (?)")
+		execReuse := mkExec("exec-reuse", "c2", 1)
+		lookupReuse := newMockLookup([]*models.Mock{execReuse}, []*models.Mock{prepReuse1, prepReuse2})
+		if gotKey := lookupReuse["exec-reuse"].callKeyOf(); gotKey != "" {
+			t.Fatalf("reused (connID, StatementID) resolved to %q; want empty (fail-closed)", gotKey)
+		}
+	})
+
+	t.Run("mongo_db_http_host_http2_op_and_pulsar_metadata_variants", func(t *testing.T) {
+		mDB1 := &models.Mock{Kind: models.Mongo, Spec: models.MockSpec{MongoRequests: []models.MongoRequest{{
+			Message: &models.MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"$db":"db1","insert":"orders","documents":[{"x":1}]} }`}},
+		}}}}
+		mDB2 := &models.Mock{Kind: models.Mongo, Spec: models.MockSpec{MongoRequests: []models.MongoRequest{{
+			Message: &models.MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"$db":"db2","insert":"orders","documents":[{"x":1}]} }`}},
+		}}}}
+		if k1, k2 := models.MockCallKey(mDB1), models.MockCallKey(mDB2); k1 == "" || k2 == "" || k1 == k2 {
+			t.Fatalf("Mongo $db separation failed: k1=%q k2=%q", k1, k2)
+		}
+		hA := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "POST", URL: "http://api-a.internal/v1/orders"}}}
+		hB := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "POST", URL: "http://api-b.internal/v1/orders"}}}
+		if kA, kB := models.MockCallKey(hA), models.MockCallKey(hB); kA == "" || kB == "" || kA == kB {
+			t.Fatalf("HTTP host separation failed: kA=%q kB=%q", kA, kB)
+		}
+		h2A := &models.Mock{Kind: models.HTTP2, Spec: models.MockSpec{HTTP2Req: &models.HTTP2Req{Method: "POST", Authority: "api.internal", URL: "/graphql", Body: `{"operationName":"CreateOrder","query":"mutation CreateOrder { ok }"}`}}}
+		h2B := &models.Mock{Kind: models.HTTP2, Spec: models.MockSpec{HTTP2Req: &models.HTTP2Req{Method: "POST", Authority: "api.internal", URL: "/graphql", Body: `{"operationName":"DeleteOrder","query":"mutation DeleteOrder { ok }"}`}}}
+		if k2A, k2B := models.MockCallKey(h2A), models.MockCallKey(h2B); k2A == "" || k2B == "" || k2A == k2B {
+			t.Fatalf("HTTP/2 GraphQL op label failed: k2A=%q k2B=%q", k2A, k2B)
+		}
+		pMeta := &models.Mock{Kind: models.Kind("Pulsar"), Spec: models.MockSpec{Metadata: map[string]string{"operation": "SEND persistent://public/default/orders"}}}
+		pCmdAndOp := &models.Mock{Kind: models.Kind("Pulsar"), Spec: models.MockSpec{Metadata: map[string]string{"commandType": "SEND", "operation": "SEND persistent://public/default/orders"}}}
+		pWS := &models.Mock{Kind: models.Kind("Pulsar"), Spec: models.MockSpec{GenericRequests: []models.Payload{{
+			Message: []models.OutputBinary{{Type: "string", Data: "  \n{\"commandType\":\"SEND\",\"topic\":\"persistent://public/default/orders\"}"}},
+		}}}}
+		if kp1, kp2, kp3 := models.MockCallKey(pMeta), models.MockCallKey(pWS), models.MockCallKey(pCmdAndOp); kp1 == "" || kp1 != kp2 || kp1 != kp3 {
+			t.Fatalf("Pulsar metadata/whitespace JSON failed: kp1=%q kp2=%q kp3=%q", kp1, kp2, kp3)
+		}
+		// Path-only //fees/state must not invent host "fees".
+		hPathOnly := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", URL: "//fees/state", Header: map[string]string{"Host": "api.internal"}}}}
+		hNormal := &models.Mock{Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://api.internal/fees/state"}}}
+		if kP, kN := models.MockCallKey(hPathOnly), models.MockCallKey(hNormal); kP == "" || !strings.Contains(kP, "api.internal") || strings.Contains(kP, "|fees|") || kN == "" {
+			t.Fatalf("path-only URL host misparsed: kPathOnly=%q kNormal=%q", kP, kN)
+		}
+		// Postgres standard '...' literal backslash, E'...' escape string,
+		// BETWEEN -5 AND 10 signed literal after keyword, and linear-time
+		// multiline bulk INSERT.
+		pgPath1 := &models.Mock{Kind: models.PostgresV3, Spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{Query: &models.PostgresV3QuerySpec{SQLNormalized: `INSERT INTO files(path) VALUES ('C:\data\')`}}}}
+		pgPath2 := &models.Mock{Kind: models.PostgresV3, Spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{Query: &models.PostgresV3QuerySpec{SQLNormalized: `INSERT INTO files(path) VALUES ('C:\other')`}}}}
+		pgEsc := &models.Mock{Kind: models.PostgresV3, Spec: models.MockSpec{PostgresV3: &models.PostgresV3Spec{Query: &models.PostgresV3QuerySpec{SQLNormalized: `INSERT INTO files(path) VALUES (E'don\'t')`}}}}
+		if k1, k2, k3 := models.MockCallKey(pgPath1), models.MockCallKey(pgPath2), models.MockCallKey(pgEsc); k1 == "" || k1 != k2 || k1 != k3 {
+			t.Fatalf("Postgres string literal key mismatch: k1=%q k2=%q k3=%q", k1, k2, k3)
+		}
+		sqlNeg := &models.Mock{Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "SELECT id FROM t WHERE score BETWEEN -5 AND 10"}}}}}}
+		sqlPos := &models.Mock{Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "SELECT id FROM t WHERE score BETWEEN 5 AND 10"}}}}}}
+		if kn, kp := models.MockCallKey(sqlNeg), models.MockCallKey(sqlPos); kn == "" || kn != kp {
+			t.Fatalf("signed literal after SQL keyword mismatch: neg=%q pos=%q", kn, kp)
+		}
+		var bulk strings.Builder
+		bulk.WriteString("INSERT INTO items(a, b) VALUES\n")
+		for i := 0; i < 4000; i++ {
+			if i > 0 {
+				bulk.WriteString("\n , ")
+			}
+			bulk.WriteString("(1 , 'val' )")
+		}
+		tBulk := time.Now()
+		bulkKey := models.MockCallKey(&models.Mock{Kind: models.MySQL, Spec: models.MockSpec{MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: bulk.String()}}}}}})
+		if bulkKey == "" || time.Since(tBulk) > 2*time.Second {
+			t.Fatalf("bulk multiline SQL normalization slow or empty: len=%d elapsed=%v", len(bulkKey), time.Since(tBulk))
+		}
+	})
+
+	t.Run("ondisk_mysql_non_exec_no_scan_and_reused_stmtid_scans_at_most_once_per_set", func(t *testing.T) {
+		mkPrep := func(name, connID string, stmtID uint32, sqlText string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"connID": connID},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPreparePacket{Query: sqlText}},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPrepareOkPacket{StatementID: stmtID}},
+					}},
+				},
+			}
+		}
+		mkExec := func(name, connID string, stmtID uint32) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"connID": connID},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: stmtID}},
+					}},
+				},
+			}
+		}
+		mkPing := func(name string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.PingPacket{}},
+					}},
+				},
+			}
+		}
+
+		// 1. Free COM_PING on a missed test must NOT trigger a full-set scan.
+		ping := mkPing("ping-1")
+		prepOther := mkPrep("prep-bg", "c1", 9, "SELECT 1")
+		pingSrc := &countingPayloadSource{mock: ping.ShallowCopy()}
+		bgSrc := &countingPayloadSource{mock: prepOther.ShallowCopy()}
+		ping.LeavePayloadOnDisk(pingSrc, models.PayloadAt{})
+		prepOther.LeavePayloadOnDisk(bgSrc, models.PayloadAt{})
+		lookupPing := newMockLookup([]*models.Mock{ping}, []*models.Mock{prepOther})
+		planPing := &exactPlan{
+			owned:    map[string][]string{"t1": {"ping-1"}},
+			ownedSet: map[string]map[string]bool{"t1": {"ping-1": true}},
+		}
+		missPing := models.UnmatchedCall{
+			Protocol:    "MySQL",
+			ClosestMock: "ping-1",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.cmd", Kind: models.DiffKindValueChanged, Expected: "ping", Actual: "quit"}},
+		}
+		if got := recordedValueMismatchCountForTest(planPing, "t1", []models.UnmatchedCall{missPing}, nil, lookupPing); got != 0 {
+			t.Fatalf("COM_PING mismatch = %d; want 0", got)
+		}
+		if bgSrc.loads != 0 {
+			t.Fatalf("COM_PING triggered full-set scan: unrelated mock loaded %d times; want 0", bgSrc.loads)
+		}
+
+		// 2. Reused (connID, StatementID) across TWO missed tests scans at most ONCE per set.
+		p1 := mkPrep("p-r1", "c2", 1, "INSERT INTO a(v) VALUES (?)")
+		p2 := mkPrep("p-r2", "c2", 1, "INSERT INTO b(v) VALUES (?)")
+		e1 := mkExec("e-r1", "c2", 1)
+		e2 := mkExec("e-r2", "c2", 1)
+		var srcs []*countingPayloadSource
+		for _, m := range []*models.Mock{p1, p2, e1, e2} {
+			s := &countingPayloadSource{mock: m.ShallowCopy()}
+			srcs = append(srcs, s)
+			m.LeavePayloadOnDisk(s, models.PayloadAt{})
+		}
+		lookupReuse := newMockLookup([]*models.Mock{e1, e2}, []*models.Mock{p1, p2})
+		planReuse := &exactPlan{
+			owned:    map[string][]string{"t1": {"e-r1"}, "t2": {"e-r2"}},
+			ownedSet: map[string]map[string]bool{"t1": {"e-r1": true}, "t2": {"e-r2": true}},
+		}
+		miss1 := models.UnmatchedCall{Protocol: "MySQL", ClosestMock: "e-r1", MatchPhase: models.MatchPhaseBody, FieldDiffs: []models.MockFieldDiff{{Path: "p", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"}}}
+		miss2 := models.UnmatchedCall{Protocol: "MySQL", ClosestMock: "e-r2", MatchPhase: models.MatchPhaseBody, FieldDiffs: []models.MockFieldDiff{{Path: "p", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"}}}
+		_ = recordedValueMismatchCountForTest(planReuse, "t1", []models.UnmatchedCall{miss1}, nil, lookupReuse)
+		loadsAfterT1 := srcs[0].loads + srcs[1].loads
+		_ = recordedValueMismatchCountForTest(planReuse, "t2", []models.UnmatchedCall{miss2}, nil, lookupReuse)
+		loadsAfterT2 := srcs[0].loads + srcs[1].loads
+		if loadsAfterT2 != loadsAfterT1 {
+			t.Fatalf("second missed test re-scanned on-disk MySQL set: loads %d -> %d; want flat", loadsAfterT1, loadsAfterT2)
+		}
+
+		// 3. Distinct non-empty connIDs must NOT cross-pollinate via byID.
+		pC1 := mkPrep("p-c1", "conn-1", 42, "INSERT INTO invoices(v) VALUES (?)")
+		eC2 := mkExec("e-c2", "conn-2", 42)
+		lookupCross := newMockLookup([]*models.Mock{eC2}, []*models.Mock{pC1})
+		if k := lookupCross["e-c2"].callKeyOf(); k != "" {
+			t.Fatalf("distinct connID fell back to another connection's prepare: got %q; want empty", k)
+		}
+	})
+
+	t.Run("noteWindowOverlaps_preserves_boundary_stamp_for_later_window", func(t *testing.T) {
+		t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		m1 := &models.Mock{Name: "m1", Kind: models.HTTP, Spec: models.MockSpec{ReqTimestampMock: t0.Add(10 * time.Second)}}
+		cases := []*models.TestCase{
+			{Name: "T1", Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: t0}, HTTPResp: models.HTTPResp{Timestamp: t0.Add(10 * time.Second)}},
+			{Name: "T2", Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: t0.Add(5 * time.Second)}, HTTPResp: models.HTTPResp{Timestamp: t0.Add(10 * time.Second)}},
+			{Name: "T3", Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: t0.Add(10 * time.Second)}, HTTPResp: models.HTTPResp{Timestamp: t0.Add(20 * time.Second)}},
+		}
+		plan := &exactPlan{
+			owned: map[string][]string{"T1": {"m1"}},
+		}
+		plan.noteWindowOverlaps(cases, []*models.Mock{m1})
+		if !plan.windowOverlap["T3"] {
+			t.Fatalf("T3 was not marked overlapping despite T1's stamp at boundary t0+10s: windowOverlap=%v", plan.windowOverlap)
+		}
+	})
 }

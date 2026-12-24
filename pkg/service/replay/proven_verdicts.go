@@ -2,7 +2,6 @@ package replay
 
 import (
 	"fmt"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -99,38 +98,9 @@ func testMocksUnknown(armed bool, owned int, fetchErr error) bool {
 
 // failTestsWithMisses fails, under the proven switch, every test that would
 // otherwise pass or be demoted while one of its calls got no recorded answer,
-// and names them. DNS lookups and connections that sent nothing are left out
-// (dataPlaneMisses): resolution order is not deterministic and a DNS miss is
-// protocol-phase, and a connection that sent nothing made no call. Run over a
-// set's results before the BeforeTestResult hook, so the hook sees the
-// verdicts it is to act on.
-// failTestsWithMisses is the unit-level verdict helper without a replay plan.
-// Production RunTestSet calls failTestsWithMissesForPlan, which requires an
-// exact plan in default mode so ownership, consumption, uniqueness, and
-// concurrency gates can never be bypassed.
+// and names them. Production RunTestSet calls failTestsWithMissesForPlan.
 func failTestsWithMisses(results []models.TestResult) []string {
-	if !provenswitch.On() && !provenswitch.ExactMatching() {
-		return nil
-	}
-	var failed []string
-	for i := range results {
-		r := &results[i]
-		if r.Status != models.TestStatusPassed && r.Status != models.TestStatusObsolete {
-			continue
-		}
-		var fail bool
-		if provenswitch.On() {
-			fail = dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0
-		} else {
-			fail = recordedValueMismatchCount(r.FailureInfo.UnmatchedCalls) > 0
-		}
-		if fail {
-			r.Status = models.TestStatusFailed
-			missCategory(r)
-			failed = append(failed, r.TestCaseID)
-		}
-	}
-	return failed
+	return failTestsWithMissesForPlan(nil, results, nil, nil, nil)
 }
 
 func failTestsWithMissesForPlan(plan *exactPlan, results []models.TestResult, consumers map[string][]string, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) []string {
@@ -140,19 +110,14 @@ func failTestsWithMissesForPlan(plan *exactPlan, results []models.TestResult, co
 	if !provenswitch.On() && plan == nil {
 		return nil
 	}
-	var allConsumed map[string]bool
-	if !provenswitch.On() && (len(consumers) > 0 || len(totalConsumed) > 0) {
-		allConsumed = make(map[string]bool, len(consumers)+len(totalConsumed))
-		for mockName, tests := range consumers {
-			if mockName != "" && len(tests) > 0 {
-				allConsumed[mockName] = true
-			}
+	consumed := func(name string) bool {
+		if name == "" {
+			return false
 		}
-		for mockName := range totalConsumed {
-			if mockName != "" {
-				allConsumed[mockName] = true
-			}
+		if _, ok := totalConsumed[name]; ok {
+			return true
 		}
+		return len(consumers[name]) > 0
 	}
 	var failed []string
 	for i := range results {
@@ -163,8 +128,8 @@ func failTestsWithMissesForPlan(plan *exactPlan, results []models.TestResult, co
 		var fail bool
 		if provenswitch.On() {
 			fail = dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0
-		} else {
-			fail = recordedValueMismatchCountWithSet(plan, r.TestCaseID, r.FailureInfo.UnmatchedCalls, allConsumed, lookup, true) > 0
+		} else if len(r.FailureInfo.UnmatchedCalls) > 0 {
+			fail = recordedValueMismatchCountWith(plan, r.TestCaseID, r.FailureInfo.UnmatchedCalls, consumed, lookup) > 0
 		}
 		if fail {
 			r.Status = models.TestStatusFailed
@@ -173,12 +138,6 @@ func failTestsWithMissesForPlan(plan *exactPlan, results []models.TestResult, co
 		}
 	}
 	return failed
-}
-
-// hasRecordedValueMismatch reports whether calls contains a data-plane miss
-// refused because a recorded counterpart differed in a real value.
-func hasRecordedValueMismatch(calls []models.UnmatchedCall) bool {
-	return recordedValueMismatchCount(calls) > 0
 }
 
 // recordedValueMismatchCountForTest evaluates the counterpart rule for one
@@ -189,62 +148,53 @@ func hasRecordedValueMismatch(calls []models.UnmatchedCall) bool {
 //  3. exactly one such free owned recording of the same call is left,
 //  4. an unexcused non-changing value differs on that counterpart.
 func recordedValueMismatchCountForTest(plan *exactPlan, testName string, calls []models.UnmatchedCall, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) int {
-	if plan == nil {
+	if plan == nil || len(calls) == 0 {
 		return 0
 	}
-	var consumedSet map[string]bool
-	if len(totalConsumed) > 0 {
-		consumedSet = make(map[string]bool, len(totalConsumed))
-		for name := range totalConsumed {
-			if name != "" {
-				consumedSet[name] = true
-			}
+	consumed := func(name string) bool {
+		if name == "" {
+			return false
 		}
+		_, ok := totalConsumed[name]
+		return ok
 	}
-	return recordedValueMismatchCountWithSet(plan, testName, calls, consumedSet, lookup, true)
+	return recordedValueMismatchCountWith(plan, testName, calls, consumed, lookup)
 }
 
-func recordedValueMismatchCount(calls []models.UnmatchedCall) int {
-	return recordedValueMismatchCountWithSet(nil, "", calls, nil, nil, false)
-}
-
-// counterpartDisplayKey normalizes a stored mock's call shape (method + path /
-// statement / command + key) so condition 1(b) counts only free owned
-// recordings of the SAME call.
+// counterpartDisplayKey returns the canonical recorded-request call key for
+// mock name from lookup (built via models.MockCallKey). Returns "" when no key
+// can be built from the recorded request (unclear -> report notice, never red).
 func counterpartDisplayKey(name string, lookup map[string]mockDisplayInfo) string {
 	info, ok := lookup[name]
 	if !ok {
 		return ""
 	}
-	proto := strings.ToLower(strings.TrimSpace(info.protocol))
-	sum := strings.TrimSpace(info.summaryOf())
-	if strings.Contains(proto, "http") {
-		if sp := strings.IndexByte(sum, ' '); sp > 0 {
-			method := strings.ToUpper(strings.TrimSpace(sum[:sp]))
-			rawURL := strings.TrimSpace(sum[sp+1:])
-			if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
-				rawURL = u.Path
-			} else if q := strings.IndexByte(rawURL, '?'); q >= 0 {
-				rawURL = rawURL[:q]
-			}
-			sum = method + " " + rawURL
-		}
-	}
-	tgt := strings.ToLower(strings.TrimSpace(info.targetOf()))
-	if sum == "" && tgt == "" {
-		return proto
-	}
-	return proto + "|" + sum + "|" + tgt
+	return info.callKeyOf()
 }
 
-func recordedValueMismatchCountWithSet(plan *exactPlan, testName string, calls []models.UnmatchedCall, consumedSet map[string]bool, lookup map[string]mockDisplayInfo, requirePlan bool) int {
-	if requirePlan && plan == nil {
+func recordedValueMismatchCountWith(plan *exactPlan, testName string, calls []models.UnmatchedCall, isConsumed func(string) bool, lookup map[string]mockDisplayInfo) int {
+	if plan == nil || len(calls) == 0 {
 		return 0
 	}
-	if plan != nil && plan.isConcurrentTest(testName) {
+	if plan.isConcurrentTest(testName) {
 		return 0
 	}
 	n := 0
+	keyFor := func(name string) string {
+		k := counterpartDisplayKey(name, lookup)
+		if k == "" && !plan.onDiskMySQLPreparedResolved {
+			if info, ok := lookup[name]; ok && info.protocol == string(models.MySQL) && info.onDisk != nil {
+				_, stmtID, _, _, isExec := info.onDisk.MySQLPreparedStmtInfo()
+				if !isExec || stmtID == 0 {
+					return ""
+				}
+				plan.onDiskMySQLPreparedResolved = true
+				resolveOnDiskMySQLPreparedCallKeys(lookup)
+				k = counterpartDisplayKey(name, lookup)
+			}
+		}
+		return k
+	}
 	for _, c := range dataPlaneCalls(calls) {
 		if c.ClosestMock == "" || c.ClosestOnAnotherRoute || c.NotOwned || c.Concurrent != nil {
 			continue
@@ -255,39 +205,32 @@ func recordedValueMismatchCountWithSet(plan *exactPlan, testName string, calls [
 		if c.DestinationScope == models.DestinationScopeNotInComparedSet {
 			continue
 		}
-		if plan != nil {
-			// Condition (a): closest recording must be this test's own, not a
-			// worker/background recording, and still free (unconsumed by any test).
-			if !plan.isOwnedByTest(testName, c.ClosestMock) || plan.isWorker(c.ClosestMock) || consumedSet[c.ClosestMock] {
+		// Condition (a): closest recording must be this test's own, not a
+		// worker/background recording, and still free (unconsumed by any test).
+		if !plan.isOwnedByTest(testName, c.ClosestMock) || plan.isWorker(c.ClosestMock) || isConsumed(c.ClosestMock) {
+			continue
+		}
+		// Condition (b): exactly one free owned recording of the same call is
+		// left for this test. When no canonical call key can be built from the
+		// recorded request (closestKey == ""), keep as report notice, never red.
+		closestKey := keyFor(c.ClosestMock)
+		if closestKey == "" {
+			continue
+		}
+		freeSameCall := 0
+		for _, mn := range plan.owned[testName] {
+			if mn == "" || plan.isWorker(mn) || isConsumed(mn) {
 				continue
 			}
-			// Condition (b): exactly one free owned recording of the same call
-			// is left for this test. When lookup metadata is unavailable for
-			// c.ClosestMock (closestKey == ""), fail closed unless this test
-			// has only one free non-worker owned recording in total.
-			closestKey := counterpartDisplayKey(c.ClosestMock, lookup)
-			freeSameCall := 0
-			for _, mn := range plan.owned[testName] {
-				if mn == "" || plan.isWorker(mn) || consumedSet[mn] {
-					continue
-				}
-				if closestKey == "" {
-					freeSameCall++
-					if freeSameCall > 1 {
-						break
-					}
-					continue
-				}
-				if counterpartDisplayKey(mn, lookup) == closestKey {
-					freeSameCall++
-					if freeSameCall > 1 {
-						break
-					}
+			if keyFor(mn) == closestKey {
+				freeSameCall++
+				if freeSameCall > 1 {
+					break
 				}
 			}
-			if freeSameCall != 1 {
-				continue
-			}
+		}
+		if freeSameCall != 1 {
+			continue
 		}
 		switch c.MatchPhase {
 		case models.MatchPhaseVariable:

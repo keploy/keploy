@@ -2881,8 +2881,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	consumers := map[string][]string{}
 	// anyConsumedFetchErr records whether any GetConsumedMocks read failed
 	// during this set: in default mode, unreadable consumption must never turn
-	// a test red either in-loop or in the post-loop pass.
+	// a test red either in-loop or in the post-loop pass. Warn once per set.
 	anyConsumedFetchErr := false
+	noteConsumedFetchErr := func(err error) {
+		if !anyConsumedFetchErr {
+			anyConsumedFetchErr = true
+			if !provenswitch.On() && provenswitch.ExactMatching() && r.logger != nil {
+				r.logger.Warn("Could not read answered recordings for this test set; strict counterpart failure checks are skipped for the rest of the set and unmatched calls are kept as report notices",
+					zap.String("testSetID", testSetID),
+					zap.Error(err))
+			}
+		}
+	}
 	// learnedLate are, by test, the mocks it consumed that a parser learned
 	// on after the set's learn step ended (noteLearnedAfterEnd).
 	learnedLate := map[string][]string{}
@@ -4058,6 +4068,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx) // Getting mocks consumed during initial setup
 		if err != nil {
 			unreadDrain = "what the application consumed before the first test"
+			noteConsumedFetchErr(err)
 			if resolvedStatus, ok := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), err); ok {
 				testSetStatus = resolvedStatus
 				exitLoop = true
@@ -4779,8 +4790,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// No test's mapping reads this drain: its flagged mocks go
 					// to their owners by the release rule.
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
-					if drainErr != nil && unreadDrain == "" {
-						unreadDrain = "what " + testCase.Name + " consumed before its connection reset"
+					if drainErr != nil {
+						noteConsumedFetchErr(drainErr)
+						if unreadDrain == "" {
+							unreadDrain = "what " + testCase.Name + " consumed before its connection reset"
+						}
 					}
 				}
 			}
@@ -4896,7 +4910,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// MockMapping) and the next iteration's filter params
 					// don't attribute the previous test's data to this one.
 					consumedMocks = nil
-					anyConsumedFetchErr = true
+					noteConsumedFetchErr(err)
 				}
 				logConsumedMocksDebug(r.logger, "consumed mocks after test case simulation", consumedMocks,
 					zap.String("testSetID", testSetID),
@@ -6058,6 +6072,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 				if err != nil {
 					streamConsumedErr = err
+					noteConsumedFetchErr(err)
 					utils.LogError(r.logger, err, "failed to get consumed filtered mocks for streaming test")
 					r.exact.noteShares(tc.Name, nil, err)
 				} else {
@@ -6285,7 +6300,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if streamConsumedErr == nil {
 						streamConsumedErr = drainErr
 					}
-					anyConsumedFetchErr = true
+					noteConsumedFetchErr(drainErr)
 					utils.LogError(r.logger, drainErr, "failed to get consumed filtered mocks for streaming test")
 				}
 				for _, m := range additionalMocks {
@@ -8973,7 +8988,150 @@ func newMockLookup(perTest, session []*models.Mock) map[string]mockDisplayInfo {
 	lookup := make(map[string]mockDisplayInfo, len(perTest)+len(session))
 	addMockDisplayInfo(lookup, perTest)
 	addMockDisplayInfo(lookup, session)
+	resolveMySQLPreparedCallKeys(lookup, perTest, session)
 	return lookup
+}
+
+// resolveMySQLPreparedCallKeys resolves call keys for real in-memory MySQL
+// COM_STMT_EXECUTE recordings (which carry StatementID + connID without
+// repeating the SQL text) using the set's COM_STMT_PREPARE recordings.
+// If the same (connID, stmtID) is prepared with two different SQL strings
+// (StatementID reuse after COM_STMT_CLOSE), it is marked ambiguous and left
+// empty (fail-closed) so it can never cause a false red or false green.
+func resolveMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo, groups ...[]*models.Mock) {
+	type stmtRef struct {
+		connID string
+		stmtID uint32
+	}
+	var byConn map[stmtRef]string
+	var ambigConn map[stmtRef]bool
+	var byID map[uint32]string
+	var ambigID map[uint32]bool
+	for _, list := range groups {
+		for _, m := range list {
+			if m == nil || m.Kind != models.MySQL || m.PayloadOnDisk() {
+				continue
+			}
+			connID, stmtID, sqlText, isPrep, _ := models.MySQLPreparedStmtInfo(m)
+			if !isPrep || stmtID == 0 || sqlText == "" {
+				continue
+			}
+			if byConn == nil {
+				byConn = make(map[stmtRef]string)
+				ambigConn = make(map[stmtRef]bool)
+				byID = make(map[uint32]string)
+				ambigID = make(map[uint32]bool)
+			}
+			ref := stmtRef{connID: connID, stmtID: stmtID}
+			if prev, exists := byConn[ref]; exists && prev != sqlText {
+				ambigConn[ref] = true
+			} else {
+				byConn[ref] = sqlText
+			}
+			if prev, exists := byID[stmtID]; exists && prev != sqlText {
+				ambigID[stmtID] = true
+			} else {
+				byID[stmtID] = sqlText
+			}
+		}
+	}
+	if len(byConn) == 0 {
+		return
+	}
+	for _, list := range groups {
+		for _, m := range list {
+			if m == nil || m.Kind != models.MySQL || m.PayloadOnDisk() {
+				continue
+			}
+			info, ok := lookup[m.Name]
+			if !ok || info.callKey != "" {
+				continue
+			}
+			connID, stmtID, _, _, isExec := models.MySQLPreparedStmtInfo(m)
+			if !isExec || stmtID == 0 {
+				continue
+			}
+			ref := stmtRef{connID: connID, stmtID: stmtID}
+			var sqlText string
+			if !ambigConn[ref] {
+				sqlText = byConn[ref]
+			}
+			if sqlText == "" && ref.connID == "" && !ambigConn[ref] && !ambigID[stmtID] {
+				sqlText = byID[stmtID]
+			}
+			if key := models.MySQLStmtExecuteKey(sqlText); key != "" {
+				info.callKey = key
+				lookup[m.Name] = info
+			}
+		}
+	}
+}
+
+// resolveOnDiskMySQLPreparedCallKeys lazily resolves call keys for on-disk
+// MySQL COM_STMT_EXECUTE mocks (which carry StatementID + connID without
+// repeating SQL text) only when a MySQL miss actually needs a call key,
+// keeping the zero-miss path at zero disk reads. Reused (connID, stmtID)
+// pairs with distinct SQL fail closed to "".
+func resolveOnDiskMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo) {
+	if len(lookup) == 0 {
+		return
+	}
+	type stmtRef struct {
+		connID string
+		stmtID uint32
+	}
+	var byConn map[stmtRef]string
+	var ambigConn map[stmtRef]bool
+	var byID map[uint32]string
+	var ambigID map[uint32]bool
+	var execNames []string
+	var execRefs []stmtRef
+	for name, info := range lookup {
+		if info.protocol != string(models.MySQL) || info.onDisk == nil {
+			continue
+		}
+		connID, stmtID, sqlText, isPrep, isExec := info.onDisk.MySQLPreparedStmtInfo()
+		if isPrep && stmtID != 0 && sqlText != "" {
+			if byConn == nil {
+				byConn = make(map[stmtRef]string)
+				ambigConn = make(map[stmtRef]bool)
+				byID = make(map[uint32]string)
+				ambigID = make(map[uint32]bool)
+			}
+			ref := stmtRef{connID: connID, stmtID: stmtID}
+			if prev, exists := byConn[ref]; exists && prev != sqlText {
+				ambigConn[ref] = true
+			} else {
+				byConn[ref] = sqlText
+			}
+			if prev, exists := byID[stmtID]; exists && prev != sqlText {
+				ambigID[stmtID] = true
+			} else {
+				byID[stmtID] = sqlText
+			}
+		} else if isExec && stmtID != 0 && info.callKey == "" {
+			execNames = append(execNames, name)
+			execRefs = append(execRefs, stmtRef{connID: connID, stmtID: stmtID})
+		}
+	}
+	if len(byConn) == 0 || len(execNames) == 0 {
+		return
+	}
+	for i, name := range execNames {
+		ref := execRefs[i]
+		var sqlText string
+		if !ambigConn[ref] {
+			sqlText = byConn[ref]
+		}
+		if sqlText == "" && ref.connID == "" && !ambigConn[ref] && !ambigID[ref.stmtID] {
+			sqlText = byID[ref.stmtID]
+		}
+		if key := models.MySQLStmtExecuteKey(sqlText); key != "" {
+			info := lookup[name]
+			info.callKey = key
+			lookup[name] = info
+		}
+	}
 }
 
 // addMockDisplayInfo adds each mock's display info to the lookup, keyed by
@@ -8996,6 +9154,7 @@ func addMockDisplayInfo(lookup map[string]mockDisplayInfo, mocks []*models.Mock)
 				recordedAt: mock.Spec.ReqTimestampMock,
 				lifetime:   mock.TestModeInfo.Lifetime,
 			}
+			info.callKey = models.MockCallKey(mock)
 		}
 		info.destination = mockDestinationHost(mock)
 		info.carryOver, info.place = models.IsCarryOver(mock), models.PlaceOf(mock)

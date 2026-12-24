@@ -61,12 +61,19 @@ type exactPlan struct {
 	// mappings.yaml carries no explicit concurrency groups, e.g. agent-streamed
 	// cluster recordings).
 	windowOverlap map[string]bool
-	pool          []string
+	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeys
+	// has already run once for this test set so missed tests never re-scan
+	// on-disk MySQL payloads repeatedly.
+	onDiskMySQLPreparedResolved bool
+	pool                        []string
 	// worker is the set's worker scope (models.Mapping.Worker): the mocks of
 	// it the agent holds, in recorded order, each with its place. The
 	// staging call hands it to the agent, which serves each from its place
 	// on.
-	worker []models.MockEntry
+	// worker names the worker-scope mocks of the set; workerSet indexes their
+	// names for O(1) lookup by isWorker.
+	worker    []models.MockEntry
+	workerSet map[string]struct{}
 	// idle names the worker-scope mocks whose recorded answer their parser
 	// declares idle (models.IsIdleAnswer): the set's end does not require
 	// them answered (D4).
@@ -218,18 +225,25 @@ func (p *exactPlan) noteWindowOverlaps(testCases []*models.TestCase, stored ...[
 		}
 		return wins[i].name < wins[j].name
 	})
+	// Single linear pass over sorted windows: O(T) even when all T tests overlap.
+	// Strict Before(maxEnd) treats exact boundary-touching sequential tests
+	// (end == next.start) as non-overlapping.
+	var maxEnd time.Time
+	var maxEndName string
 	for i := 0; i < len(wins); i++ {
-		for j := i + 1; j < len(wins); j++ {
-			if wins[j].start.After(wins[i].end) {
-				break
-			}
+		if i > 0 && wins[i].start.Before(maxEnd) {
+			mark(maxEndName)
 			mark(wins[i].name)
-			mark(wins[j].name)
+		}
+		if i == 0 || wins[i].end.After(maxEnd) {
+			maxEnd = wins[i].end
+			maxEndName = wins[i].name
 		}
 	}
 
 	// 2. Owned data-plane recording falling inside another test's window
-	// (deterministic across multiple owners; marks both sides).
+	// (deterministic across multiple owners; marks both sides). Sort stamps
+	// once and binary-search each test window (O(R log R + T log R)).
 	if len(p.owned) == 0 || len(wins) == 0 {
 		return
 	}
@@ -245,7 +259,7 @@ func (p *exactPlan) noteWindowOverlaps(testCases []*models.TestCase, stored ...[
 		owners []string
 		at     time.Time
 	}
-	var stamps []ownedStamp
+	stamps := make([]ownedStamp, 0, len(ownersOf))
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk == nil || mk.Name == "" || mk.OutsideTestScopes() || p.isWorker(mk.Name) {
@@ -262,16 +276,41 @@ func (p *exactPlan) noteWindowOverlaps(testCases []*models.TestCase, stored ...[
 			stamps = append(stamps, ownedStamp{owners: owners, at: ts})
 		}
 	}
+	sort.Slice(stamps, func(i, j int) bool {
+		return stamps[i].at.Before(stamps[j].at)
+	})
+	// Disjoint-set next pointer over stamps so each stamp whose owners are all
+	// already marked is skipped in O(1), preventing O(T*R) scans when many
+	// windows overlap simultaneously.
+	nextStamp := make([]int, len(stamps)+1)
+	for i := range nextStamp {
+		nextStamp[i] = i
+	}
+	var findNext func(int) int
+	findNext = func(i int) int {
+		for nextStamp[i] != i {
+			nextStamp[i] = nextStamp[nextStamp[i]]
+			i = nextStamp[i]
+		}
+		return i
+	}
 	for _, w := range wins {
-		for _, st := range stamps {
-			if st.at.Before(w.start) || st.at.After(w.end) {
-				continue
-			}
-			for _, owner := range st.owners {
+		idx := sort.Search(len(stamps), func(i int) bool {
+			return !stamps[i].at.Before(w.start)
+		})
+		for j := findNext(idx); j < len(stamps) && !stamps[j].at.After(w.end); j = findNext(j + 1) {
+			allMarked := true
+			for _, owner := range stamps[j].owners {
 				if owner != w.name {
 					mark(w.name)
 					mark(owner)
 				}
+				if !p.windowOverlap[owner] {
+					allMarked = false
+				}
+			}
+			if allMarked && p.windowOverlap[w.name] && stamps[j].at.Before(w.end) {
+				nextStamp[j] = findNext(j + 1)
 			}
 		}
 	}
@@ -384,17 +423,21 @@ func (p *exactPlan) staged() []models.MockEntry {
 	return out
 }
 
-// isWorker reports whether name is one of the set's worker-scope mocks.
+// isWorker reports whether name is one of the set's worker-scope mocks in O(1).
 func (p *exactPlan) isWorker(name string) bool {
-	if p == nil {
+	if p == nil || len(p.worker) == 0 {
 		return false
 	}
-	for _, e := range p.worker {
-		if e.Name == name {
-			return true
+	if p.workerSet == nil {
+		p.workerSet = make(map[string]struct{}, len(p.worker))
+		for _, e := range p.worker {
+			if e.Name != "" {
+				p.workerSet[e.Name] = struct{}{}
+			}
 		}
 	}
-	return false
+	_, ok := p.workerSet[name]
+	return ok
 }
 
 // takeWorker moves, of the mocks consumed before the set's first test that
@@ -1062,6 +1105,12 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		}
 		mapped[e.Name] = true
 		p.worker = append(p.worker, e)
+		if p.workerSet == nil {
+			p.workerSet = make(map[string]struct{})
+		}
+		if e.Name != "" {
+			p.workerSet[e.Name] = struct{}{}
+		}
 		if idle[e.Name] {
 			if p.idle == nil {
 				p.idle = map[string]bool{}
@@ -1431,7 +1480,7 @@ func (r *Replayer) noteIgnored(setting, why string) {
 // noteOwnsNothing says once per set that no test case of testSetID owns a
 // test mock: every call a test case makes to a dependency misses.
 func (r *Replayer) noteOwnsNothing(testSetID string) {
-	if !provenswitch.On() || r.exact == nil || r.exact.ownsTestMocks {
+	if r.exact == nil || r.exact.ownsTestMocks {
 		return
 	}
 	if !provenswitch.On() {

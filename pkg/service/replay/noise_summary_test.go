@@ -620,13 +620,11 @@ func TestMixedRunResponseFailureAndPassingOutgoingDiffs(t *testing.T) {
 			MatchPhase:    models.MatchPhaseBody,
 			FieldDiffs:    []models.MockFieldDiff{{Path: "body.timestamp", Expected: "2026-11-24T17:30:00+05:30", Actual: "2026-11-24T12:00:00Z"}},
 		}
-		// Omit ClosestMock (same as passDiff above) so this passing test's
-		// outgoing diff stays a non-failing notice rather than a recorded-
-		// counterpart value mismatch failure.
 		passPayloadDiff := models.UnmatchedCall{
 			Protocol:      "Pulsar",
 			ActualSummary: "SEND persistent://tenant/ns/audit",
 			Destination:   "broker:6650",
+			ClosestMock:   "mock-pulsar-send-2",
 			MatchPhase:    models.MatchPhaseBody,
 			FieldDiffs:    []models.MockFieldDiff{{Path: "body.id", Expected: "1", Actual: "2"}},
 		}
