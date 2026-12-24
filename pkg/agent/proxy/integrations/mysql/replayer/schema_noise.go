@@ -508,8 +508,7 @@ func mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL string) bool {
 	if strings.Contains(recSQL, "/*") || strings.Contains(liveSQL, "/*") ||
 		strings.Contains(recSQL, "--") || strings.Contains(liveSQL, "--") ||
 		strings.Contains(recSQL, "//") || strings.Contains(liveSQL, "//") ||
-		strings.ContainsRune(recSQL, '#') || strings.ContainsRune(liveSQL, '#') ||
-		strings.ContainsRune(recSQL, '\\') || strings.ContainsRune(liveSQL, '\\') {
+		strings.ContainsAny(recSQL, "#\\\"`") || strings.ContainsAny(liveSQL, "#\\\"`") {
 		return false
 	}
 	n := len(recSQL)
@@ -532,11 +531,15 @@ func mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL string) bool {
 	}
 	rc, lc := recSQL[i], liveSQL[i]
 	if rc >= '0' && rc <= '9' && lc >= '0' && lc <= '9' {
-		if i == 0 {
+		j := i - 1
+		for j >= 0 && recSQL[j] >= '0' && recSQL[j] <= '9' {
+			j--
+		}
+		if j < 0 {
 			return true
 		}
-		prev := recSQL[i-1]
-		if prev == ' ' || prev == '\t' || prev == '=' || prev == ',' || prev == '(' || (prev >= '0' && prev <= '9') {
+		prev := recSQL[j]
+		if prev == ' ' || prev == '\t' || prev == '=' || prev == ',' || prev == '(' {
 			return true
 		}
 	}

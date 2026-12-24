@@ -444,3 +444,10 @@ func WithLearnRoundForTest(ctx context.Context, active bool) context.Context {
 func MySQLOutsideCacheRetainedForTest(db integrations.MockMemDb) int {
 	return mysqlOutsideCacheRetained(db)
 }
+
+// MySQLZeroNoiseQuickLiteralMismatchForTest exposes
+// mysqlZeroNoiseQuickLiteralMismatch for unit testing its quote/escape/comment
+// bail-out guards directly.
+func MySQLZeroNoiseQuickLiteralMismatchForTest(recSQL, liveSQL string) bool {
+	return mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL)
+}

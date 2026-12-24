@@ -464,4 +464,68 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 			t.Fatalf("normal replay with learn.Tracker attached (opts.Learn=false) must still serve fresh UUID via dynamicval: ok=%v err=%v miss=%s", ok, err, miss)
 		}
 	})
+
+	// 6. Zero-noise literal fast-reject guard: double-quoted strings, backtick
+	// identifiers, escapes/comments, and identifier-digit runs must bail out
+	// (return false) while plain single-quoted / numeric literal diffs fire
+	// (return true); end-to-end COM_QUERY with double-quoted apostrophe + fresh
+	// UUID literal is served via Tier 3 dynamicval.
+	t.Run("literal_fast_reject_guards_double_quote_and_backtick", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			recSQL  string
+			liveSQL string
+			want    bool
+		}{
+			{"double_quoted_apostrophe", `SELECT "it's" FROM items`, `SELECT "it's" from items`, false},
+			{"backtick_apostrophe", "SELECT `it's` FROM items", "SELECT `it's` from items", false},
+			{"backslash_escape", `SELECT 'O\'Brien' FROM items`, `SELECT 'O''Brien' FROM items`, false},
+			{"double_slash_comment", `SELECT 1 // note a`, `SELECT 1 // note b`, false},
+			{"ident_digit_suffix", `SELECT col12 FROM items`, `SELECT col13 FROM items`, false},
+			{"plain_string_literal_diff", `SELECT id FROM items WHERE k = 'aaa'`, `SELECT id FROM items WHERE k = 'bbb'`, true},
+			{"plain_numeric_literal_diff", `SELECT id FROM items WHERE id = 10`, `SELECT id FROM items WHERE id = 11`, true},
+		} {
+			if got := replayer.MySQLZeroNoiseQuickLiteralMismatchForTest(tc.recSQL, tc.liveSQL); got != tc.want {
+				t.Fatalf("%s: mysqlZeroNoiseQuickLiteralMismatch = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+
+		// Real MockManager end-to-end COM_QUERY with double-quoted apostrophe + fresh UUID literal.
+		mkQueryMock := func(name, sqlText string, okRows uint64, at time.Time) *models.Mock {
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.MySQL,
+				Name:    name,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+					MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Command: 0x03, Query: sqlText},
+					}}},
+					MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: okRows}}}},
+					ReqTimestampMock: at,
+					ResTimestampMock: at.Add(time.Millisecond),
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			return m
+		}
+		recSQL := `SELECT "it's", id FROM items WHERE req_id = '550e8400-e29b-41d4-a716-446655440111'`
+		liveSQL := `SELECT "it's", id FROM items WHERE req_id = '6ba7b810-9dad-41d1-80b4-00c04fd430c8'`
+		target := roundTripMySQLMockYAML(t, mkQueryMock("q-target-dquote-uuid", recSQL, 7, t0))
+		mmQ := makeFilledExactMySQLManager(t, "tc-quote-dquote", []*models.Mock{target}, []*models.Mock{target}, t0.Add(-time.Second), t0.Add(time.Minute))
+		liveReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(liveSQL) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: liveSQL},
+		}}
+		resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), liveReq, mmQ, &wire.DecodeContext{}, nil, false)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("double_quoted_apostrophe_uuid falsely rejected: ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		okPkt, _ := resp.Message.(*mysql.OKPacket)
+		if okPkt == nil || okPkt.AffectedRows != 7 {
+			t.Fatalf("double_quoted_apostrophe_uuid got AffectedRows=%v, want 7", okPkt)
+		}
+	})
 }
