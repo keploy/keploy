@@ -373,13 +373,15 @@ func extractVariableTypes(obj map[string]interface{}) map[string]map[string]inte
 // {type: array, items: ...} schema whose item schema is folded over every
 // element. A scalar root is described by its own type.
 func SchemaForBody(body interface{}, objectProps map[string]map[string]interface{}) models.Schema {
-	// Empty recorded bodies decode to an empty map; nil represents JSON null.
 	arr, ok := body.([]interface{})
 	if !ok {
 		// An object root keeps the properties the caller already extracted.
 		if _, isObject := body.(map[string]interface{}); isObject {
 			return models.Schema{Type: "object", Properties: objectProps}
 		}
+		// A JSON null, which decodes to nil, is described here too: a nullable
+		// string, as infer.go describes it. An empty body decodes to an empty
+		// object instead, so it never gets here.
 		// A scalar root - 5, "ok", true - was previously described as an
 		// object, producing a schema its own example violates and aborting
 		// generation the same way the array shapes above did. JSON allows any
