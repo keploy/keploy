@@ -238,29 +238,43 @@ type mysqlDynamicNoticeSlot struct{}
 const maxMySQLNoticeKeysPerSet = 64
 
 type mysqlDynamicNoticeState struct {
-	mu   sync.Mutex
-	seen map[string]struct{}
+	mu               sync.Mutex
+	seen             map[string]struct{}
+	overflowNotified bool
 }
 
-func (s *mysqlDynamicNoticeState) markOnce(key string) bool {
+type mysqlNoticeMark uint8
+
+const (
+	mysqlNoticeSkip mysqlNoticeMark = iota
+	mysqlNoticeEmit
+	mysqlNoticeOverflow
+)
+
+func (s *mysqlDynamicNoticeState) markOnce(key string) mysqlNoticeMark {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seen == nil {
 		s.seen = make(map[string]struct{}, 8)
 	}
 	if _, ok := s.seen[key]; ok {
-		return false
+		return mysqlNoticeSkip
 	}
 	if len(s.seen) >= maxMySQLNoticeKeysPerSet {
-		return false
+		if s.overflowNotified {
+			return mysqlNoticeSkip
+		}
+		s.overflowNotified = true
+		return mysqlNoticeOverflow
 	}
 	s.seen[key] = struct{}{}
-	return true
+	return mysqlNoticeEmit
 }
 
 func (s *mysqlDynamicNoticeState) clear() {
 	s.mu.Lock()
 	s.seen = nil
+	s.overflowNotified = false
 	s.mu.Unlock()
 }
 
@@ -271,7 +285,7 @@ func (s *mysqlDynamicNoticeState) count() int {
 	return n
 }
 
-func markMySQLDynamicNoticeOnce(mockDb integrations.MockMemDb, key string) bool {
+func markMySQLDynamicNoticeOnce(logger *zap.Logger, mockDb integrations.MockMemDb, key string) bool {
 	if mockDb == nil {
 		return true
 	}
@@ -285,13 +299,23 @@ func markMySQLDynamicNoticeOnce(mockDb integrations.MockMemDb, key string) bool 
 	if !ok || st == nil {
 		return true
 	}
-	first := st.markOnce(key)
-	if first {
+	mark := st.markOnce(key)
+	if mark == mysqlNoticeEmit {
 		integrations.WhenRestaged(mockDb, mysqlDynamicNoticeSlot{}, func() {
 			st.clear()
 		})
+		return true
 	}
-	return first
+	if mark == mysqlNoticeOverflow {
+		integrations.WhenRestaged(mockDb, mysqlDynamicNoticeSlot{}, func() {
+			st.clear()
+		})
+		if logger != nil {
+			logger.Info("mysql replay notice: more than 64 distinct MySQL replay notice shapes in this test set (and more)",
+				zap.Int("limit", maxMySQLNoticeKeysPerSet))
+		}
+	}
+	return false
 }
 
 // MySQLDynamicNoticeCount returns how many per-set dynamicval/unclear notices
@@ -338,7 +362,7 @@ func noticeMySQLDynamicOriginOnce(logger *zap.Logger, mockDb integrations.MockMe
 	if !opts.IndexIncomplete {
 		key = "origin:skipped"
 	}
-	if !markMySQLDynamicNoticeOnce(mockDb, key) {
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
 		return
 	}
 	logger.Info("mysql replay notice: origin index incomplete or skipped unreadable bodies (unknown dynamic values require unique fit; reported once per test set)",
@@ -351,7 +375,7 @@ func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, f
 		return
 	}
 	key := "unclear:" + fieldPath + ":" + reason
-	if !markMySQLDynamicNoticeOnce(mockDb, key) {
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
 		return
 	}
 	logger.Info("mysql replay notice: served unique MySQL recording for unclear changing value (reported once per test set)",
@@ -365,10 +389,24 @@ func noticeMySQLDynamicLookAlikeOnce(logger *zap.Logger, mockDb integrations.Moc
 		return
 	}
 	key := "lookalike:" + sqlShape
-	if !markMySQLDynamicNoticeOnce(mockDb, key) {
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
 		return
 	}
 	logger.Info("mysql replay notice: served look-alike MySQL recordings in recorded order (reported once per test set)",
+		zap.String("statement", sqlShape))
+}
+
+func noticeMySQLSchemaDiffOnce(logger *zap.Logger, mockDb integrations.MockMemDb, recDB, liveDB, sqlShape string) {
+	if logger == nil {
+		return
+	}
+	key := "schema:" + strings.ToLower(recDB) + "->" + strings.ToLower(liveDB)
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
+		return
+	}
+	logger.Info("mysql replay notice: served MySQL recording whose recorded schema differs from live connection schema (reported once per test set)",
+		zap.String("recordedSchema", recDB),
+		zap.String("liveSchema", liveDB),
 		zap.String("statement", sqlShape))
 }
 
@@ -499,6 +537,46 @@ func matchMySQLRoundedTimeBucket(recMid, liveMid string, opts dynamicval.Options
 		}
 		return false
 	}
+
+	// Year-month buckets (YYYYMM, YYYY_MM, YYYY-MM): app-made ONLY when recMid
+	// is the recording's month and liveMid is the live app clock's current month
+	// (e.g. events_2026_11 recorded 30 Nov -> events_2026_12 replayed 1 Dec).
+	// Historical/static months (2020_01 vs 2020_02) stay refused.
+	for _, layout := range []string{"200601", "2006_01", "2006-01"} {
+		if len(recMid) != len(layout) || len(liveMid) != len(layout) {
+			continue
+		}
+		rt, err1 := time.ParseInLocation(layout, recMid, time.UTC)
+		lt, err2 := time.ParseInLocation(layout, liveMid, time.UTC)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		for _, loc := range mysqlCommonUTCOffsets {
+			recAt := opts.RecordedAt.In(loc)
+			liveAt := now.In(loc)
+			if rt.Year() == recAt.Year() && rt.Month() == recAt.Month() &&
+				lt.Year() == liveAt.Year() && lt.Month() == liveAt.Month() {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Plain 4-digit year part (YYYY): app-made ONLY when recMid is the
+	// recording's year and liveMid is the live app clock's current year (e.g.
+	// archive_2026 recorded 31 Dec -> archive_2027 replayed 1 Jan).
+	if len(recMid) == 4 && len(liveMid) == 4 && isASCIIPlainNumberToken(recMid) && isASCIIPlainNumberToken(liveMid) {
+		rt, err1 := time.ParseInLocation("2006", recMid, time.UTC)
+		lt, err2 := time.ParseInLocation("2006", liveMid, time.UTC)
+		if err1 == nil && err2 == nil {
+			for _, loc := range mysqlCommonUTCOffsets {
+				if rt.Year() == opts.RecordedAt.In(loc).Year() && lt.Year() == now.In(loc).Year() {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	return false
 }
 
@@ -566,6 +644,29 @@ func isASCIIPlainNumberToken(s string) bool {
 		}
 	}
 	return true
+}
+
+// isMySQLHexWithAlphaAndDigit reports whether s is a hex token of at least 8
+// characters containing at least one ASCII hex letter (a-f/A-F) and at least
+// one ASCII digit (0-9). Used for dynamic table/schema suffix parts such as
+// tmp_a1b2c3d4 while refusing plain words, short tokens, and plain numbers.
+func isMySQLHexWithAlphaAndDigit(s string) bool {
+	if len(s) < 8 {
+		return false
+	}
+	hasAlpha, hasDigit := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			hasAlpha = true
+		default:
+			return false
+		}
+	}
+	return hasAlpha && hasDigit
 }
 
 // trimCommonDelimAffixes strips the longest shared delimiter-bounded prefix
@@ -662,6 +763,9 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 		mv, _, mr := dynamicval.MatchFieldValueVerdict(fieldName, recMid, liveMid, opts)
 		if mv == dynamicval.VerdictAppMinted {
 			return dynamicval.VerdictAppMinted, mr
+		}
+		if isMySQLHexWithAlphaAndDigit(recMid) && isMySQLHexWithAlphaAndDigit(liveMid) {
+			return dynamicval.VerdictUnclear, "table_name_hex_part"
 		}
 		return dynamicval.VerdictDifferent, "table_name_diff"
 	}

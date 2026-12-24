@@ -2820,11 +2820,15 @@ func TestMySQL_RealMockManager_Point50EveryContentFieldCompared(t *testing.T) {
 			t.Fatalf("COM_STMT_SEND_LONG_DATA exact match: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 
-		// Binary BLOB diff -> REFUSED.
+		// Binary BLOB diff -> UNCLEAR, SERVED with one notice (not refused, matching S24 and EXECUTE BLOB).
 		mBin := mkSLD("p50-sld-bin", 0, []byte{0xff, 0xfe, 0x01, 0x02})
 		mmBin := makeFilledExactMySQLManager(t, "tc-p50-sld-bin", []*models.Mock{mBin}, []*models.Mock{mBin}, winStart, winEnd)
-		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte{0xff, 0xfe, 0x01, 0x99}), mmBin, &wire.DecodeContext{}); err != nil || ok {
-			t.Fatalf("COM_STMT_SEND_LONG_DATA binary diff: want REFUSED, got ok=%v err=%v", ok, err)
+		binCore, binLogs := observer.New(zapcore.InfoLevel)
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.New(binCore), liveSLD(0, []byte{0xff, 0xfe, 0x01, 0x99}), mmBin, &wire.DecodeContext{}); err != nil || !ok {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA binary diff: want SERVED with notice, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if binLogs.Len() == 0 {
+			t.Fatal("COM_STMT_SEND_LONG_DATA binary diff: expected one unclear notice")
 		}
 
 		// JSON chunk with app-made UUID -> SERVED; changed status -> REFUSED.

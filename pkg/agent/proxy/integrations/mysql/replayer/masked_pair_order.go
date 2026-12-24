@@ -368,3 +368,54 @@ func recordMySQLMaskedPairs(mockDb integrations.MockMemDb, req mysql.Request, ma
 		})
 	}
 }
+
+// extractMaskedCandidatePairs extracts (recordedPlaceholder <-> liveValue)
+// pairs from a candidate mock carrying mock.Noise for scoring known masked
+// pairs during excused/UNCLEAR candidate selection.
+func extractMaskedCandidatePairs(req mysql.Request, cand *models.Mock, liveSQL string, gate *strictGate) []mysqlMaskedPair {
+	if cand == nil || len(cand.Noise) == 0 || req.Header == nil {
+		return nil
+	}
+	switch req.Header.Type {
+	case comQuery:
+		qp, _ := req.Message.(*mysql.QueryPacket)
+		if qp == nil {
+			return nil
+		}
+		liveID := sqlStatementIdentity(qp.Query)
+		for i := range cand.Spec.MySQLRequests {
+			recQP, _ := cand.Spec.MySQLRequests[i].Message.(*mysql.QueryPacket)
+			if recQP == nil {
+				continue
+			}
+			if p := extractMaskedQueryPairs(sqlStatementIdentity(recQP.Query), liveID, cand.Noise); len(p) > 0 {
+				return p
+			}
+		}
+	case comStmtExecute:
+		actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
+		if actMsg == nil {
+			return nil
+		}
+		liveExec := newLiveExecStatement(liveSQL)
+		liveParams := len(actMsg.Parameters)
+		for i := range cand.Spec.MySQLRequests {
+			mr := &cand.Spec.MySQLRequests[i]
+			expMsg, _ := mr.Message.(*mysql.StmtExecutePacket)
+			if expMsg == nil {
+				continue
+			}
+			expQuery := ""
+			if gate != nil {
+				expQuery = gate.queries[cand]
+			}
+			if expQuery == "" {
+				expQuery = mr.StoredQuery()
+			}
+			if p := extractMaskedExecPairs(expMsg, actMsg, expQuery, liveExec, liveParams, cand.Noise); len(p) > 0 {
+				return p
+			}
+		}
+	}
+	return nil
+}

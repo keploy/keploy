@@ -804,10 +804,18 @@ func computeQueryShape(sql string) (shape *queryShape) {
 		return true
 	}, nil)
 
+	rendered := strings.Clone(sqlparser.String(out))
+	// Vitess prints "AST node missing for <Type> type" for statements it can
+	// parse into a placeholder node (such as LOAD DATA) without formatting
+	// their clauses/literals. Fall back to raw text comparison so differing
+	// LOAD DATA filenames/options are never collapsed into an equal template.
+	if strings.Contains(rendered, "AST node missing") {
+		return &queryShape{}
+	}
 	return &queryShape{
 		// The rendering's buffer may be up to twice its length: a copy
 		// holds what the cache counts (queryShape.bytes).
-		template: strings.Clone(sqlparser.String(out)),
+		template: rendered,
 		literals: literals,
 		comments: strings.TrimSpace(strings.Join(comments, " ")),
 		ok:       true,

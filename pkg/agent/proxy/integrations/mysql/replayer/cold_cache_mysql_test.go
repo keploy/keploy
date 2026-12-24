@@ -92,10 +92,11 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			t.Fatalf("cold-cache read must be non-consuming on repeat, got ok=%v resp=%+v", ok2, resp2)
 		}
 
-		// In-transaction read must be refused.
+		// Plain READ inside a transaction (e.g. autocommit=0 SQLAlchemy /
+		// Spring @Transactional) is eligible for cold-cache fallback.
 		dctxTx := &wire.DecodeContext{Database: "tenant_a", InTx: true}
-		if _, okTx := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctxTx, nil, nil, set, readSQL, nil); okTx {
-			t.Fatal("in-transaction read must never use cold-cache fallback")
+		if respTx, okTx := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctxTx, nil, nil, set, readSQL, nil); !okTx || respTx == nil || respTx.Message.(*mysql.OKPacket).Info != "rate-t1-nearest-before" {
+			t.Fatalf("plain in-transaction read should use cold-cache fallback, got ok=%v resp=%+v", okTx, respTx)
 		}
 
 		// Write (UPDATE) and locking read (SELECT ... FOR UPDATE) must be refused (Rule 1).
@@ -206,7 +207,7 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			t.Fatalf("models.RequestKeys(mBefore)=%v vs liveKeys=%v; must match for DiskMocks.RangeKeys", regKeys, liveKeys)
 		}
 
-		// Candidate taken with databaseUnknown=true, inTx=true, or m.Noise must be refused.
+		// Candidate taken with databaseUnknown=true or m.Noise must be refused.
 		mkBadCand := func(name string, mutate func(*models.Mock)) integrations.ColdCacheSet {
 			m := mkQueryMock(name, readSQL, "tenant_a", "", "bad", base.Add(2*time.Second))
 			mutate(m)
@@ -221,7 +222,6 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			mutate func(*models.Mock)
 		}{
 			{"cand_databaseUnknown", func(m *models.Mock) { m.Spec.Metadata["databaseUnknown"] = "true" }},
-			{"cand_inTx", func(m *models.Mock) { m.Spec.Metadata["inTx"] = "true" }},
 			{"cand_masked_noise", func(m *models.Mock) { m.Noise = []string{"^secret$"} }},
 			{"cand_req_body_noise", func(m *models.Mock) { m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}} }},
 		} {

@@ -3,6 +3,7 @@ package replayer
 import (
 	"context"
 	"strings"
+	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
@@ -66,20 +67,121 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 	}
 }
 
+type mysqlConnUserSlot struct{}
+
+type mysqlConnUserIndex struct {
+	mu      sync.Mutex
+	built   bool
+	users   map[string]string // connID -> authenticated HandshakeResponse41.Username ("" if ambiguous/changed)
+	changed map[string]bool
+}
+
+func (idx *mysqlConnUserIndex) clear() {
+	idx.mu.Lock()
+	idx.built = false
+	idx.users = nil
+	idx.changed = nil
+	idx.mu.Unlock()
+}
+
+func (idx *mysqlConnUserIndex) userForConn(mockDb integrations.MockMemDb, connID string) string {
+	if mockDb == nil || connID == "" {
+		return ""
+	}
+	idx.mu.Lock()
+	if !idx.built {
+		users := make(map[string]string)
+		changed := make(map[string]bool)
+		scan := func(mocks []*models.Mock) {
+			for _, m := range mocks {
+				if m == nil || m.Kind != models.MySQL {
+					continue
+				}
+				cid := strings.TrimSpace(m.Spec.Metadata["connID"])
+				if cid == "" {
+					continue
+				}
+				for _, mr := range m.Spec.MySQLRequests {
+					switch pkt := mr.Message.(type) {
+					case *mysql.HandshakeResponse41Packet:
+						if pkt != nil {
+							if u := strings.TrimSpace(pkt.Username); u != "" {
+								if prev, exists := users[cid]; exists && prev != u {
+									changed[cid] = true
+								} else {
+									users[cid] = u
+								}
+							}
+						}
+					case *mysql.ChangeUserPacket, mysql.ChangeUserPacket:
+						changed[cid] = true
+					}
+				}
+			}
+		}
+		if mocks, err := mockDb.GetFilteredMocks(); err == nil {
+			scan(mocks)
+		}
+		if mocks, err := mockDb.GetUnFilteredMocks(); err == nil {
+			scan(mocks)
+		}
+		idx.users = users
+		idx.changed = changed
+		idx.built = true
+	}
+	if idx.changed[connID] {
+		idx.mu.Unlock()
+		return ""
+	}
+	u := idx.users[connID]
+	idx.mu.Unlock()
+	return u
+}
+
+func recordedLoginUserForMock(mockDb integrations.MockMemDb, cand *models.Mock) string {
+	if cand == nil {
+		return ""
+	}
+	if u := strings.TrimSpace(cand.Spec.Metadata["user"]); u != "" {
+		return u
+	}
+	if u := strings.TrimSpace(cand.Spec.Metadata["username"]); u != "" {
+		return u
+	}
+	cid := strings.TrimSpace(cand.Spec.Metadata["connID"])
+	if cid == "" || mockDb == nil {
+		return ""
+	}
+	v, ok := integrations.Keep(mockDb, mysqlConnUserSlot{}, func() any {
+		return &mysqlConnUserIndex{}
+	})
+	if !ok {
+		return ""
+	}
+	idx, ok := v.(*mysqlConnUserIndex)
+	if !ok || idx == nil {
+		return ""
+	}
+	integrations.WhenRestaged(mockDb, mysqlConnUserSlot{}, func() { idx.clear() })
+	return idx.userForConn(mockDb, cid)
+}
+
 // mysqlColdCacheIdentityMatches enforces strict tenant/database/user isolation
 // for cold-cache READ fallback (Contract Rule 3):
-//   - If decodeCtx reports DatabaseUnknown, fail closed.
+//   - If decodeCtx reports DatabaseUnknown or UsernameUnknown, fail closed.
 //   - If either side names a database, both must match case-insensitively.
-//   - If candidate metadata names a database user ("user" or "username"), a
-//     live connection without that exact recorded user is refused.
-func mysqlColdCacheIdentityMatches(decodeCtx *wire.DecodeContext, cand *models.Mock) bool {
+//   - Login user comes from the connection's HandshakeResponse41 (mapped via
+//     connID for recorded candidates, falling back to Metadata user/username
+//     when present); if either side names a user, both must match exactly.
+func mysqlColdCacheIdentityMatches(mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, cand *models.Mock) bool {
 	if cand == nil {
 		return false
 	}
-	// Reject candidate recordings taken inside an unknown database or open
-	// transaction (recorded in Metadata by the MySQL recorder).
-	if strings.EqualFold(strings.TrimSpace(cand.Spec.Metadata["databaseUnknown"]), "true") ||
-		strings.EqualFold(strings.TrimSpace(cand.Spec.Metadata["inTx"]), "true") {
+	// Reject candidate recordings taken inside an unknown database. Plain READs
+	// recorded inside a transaction (e.g. autocommit=0 SQLAlchemy / Spring
+	// @Transactional) are allowed because tryMySQLColdCacheRead already
+	// excludes every WRITE and locking SELECT (FOR UPDATE / FOR SHARE).
+	if strings.EqualFold(strings.TrimSpace(cand.Spec.Metadata["databaseUnknown"]), "true") {
 		return false
 	}
 	// Never cross-serve a recording carrying secret/regex or body noise masks
@@ -88,11 +190,13 @@ func mysqlColdCacheIdentityMatches(decodeCtx *wire.DecodeContext, cand *models.M
 		return false
 	}
 	liveDB := ""
+	liveUser := ""
 	if decodeCtx != nil {
-		if decodeCtx.DatabaseUnknown {
+		if decodeCtx.DatabaseUnknown || decodeCtx.UsernameUnknown {
 			return false
 		}
 		liveDB = strings.TrimSpace(decodeCtx.Database)
+		liveUser = strings.TrimSpace(decodeCtx.Username)
 	}
 	candDB := strings.TrimSpace(cand.Spec.Metadata["database"])
 	if candDB != "" || liveDB != "" {
@@ -108,22 +212,12 @@ func mysqlColdCacheIdentityMatches(decodeCtx *wire.DecodeContext, cand *models.M
 	if candPort != "" && livePort != "" && candPort != livePort {
 		return false
 	}
-	candUser := strings.TrimSpace(cand.Spec.Metadata["user"])
-	if candUser == "" {
-		candUser = strings.TrimSpace(cand.Spec.Metadata["username"])
+	candUser := recordedLoginUserForMock(mockDb, cand)
+	if liveUser == "" && decodeCtx != nil && decodeCtx.Bound != nil {
+		liveUser = recordedLoginUserForMock(mockDb, decodeCtx.Bound)
 	}
-	if candUser != "" {
-		// DecodeContext does not carry a separate verified MySQL user field;
-		// fail closed whenever a candidate is scoped to a specific user unless
-		// live connection metadata explicitly proves the same user.
-		liveUser := ""
-		if decodeCtx != nil && decodeCtx.Bound != nil {
-			liveUser = strings.TrimSpace(decodeCtx.Bound.Spec.Metadata["user"])
-			if liveUser == "" {
-				liveUser = strings.TrimSpace(decodeCtx.Bound.Spec.Metadata["username"])
-			}
-		}
-		if liveUser == "" || liveUser != candUser {
+	if candUser != "" || liveUser != "" {
+		if liveUser == "" || candUser == "" || liveUser != candUser {
 			return false
 		}
 	}
@@ -133,9 +227,10 @@ func mysqlColdCacheIdentityMatches(decodeCtx *wire.DecodeContext, cand *models.M
 // tryMySQLColdCacheRead attempts an exact-match, non-consuming cold-cache READ
 // fallback via integrations.ColdCacheReadPool strictly AFTER primary matching
 // and OwnRepeat checks. Enforces all four mandatory parser contract rules:
-//  1. READ-only: strictly gated on !mysqlCommandIsWrite and !InTx.
+//  1. READ-only: strictly gated on !mysqlCommandIsWrite (plain READs inside a
+//     transaction / autocommit=0 are allowed; writes and FOR UPDATE/SHARE never).
 //  2. Non-consuming & no mock retention across calls.
-//  3. Database/user/tenant isolation (fail closed on mismatch or unknown DB).
+//  3. Database/user/tenant isolation (fail closed on mismatch or unknown DB/user).
 //  4. Records hits via integrations.RecordColdCacheRead (notice + prune keep).
 func tryMySQLColdCacheRead(
 	ctx context.Context,
@@ -153,7 +248,7 @@ func tryMySQLColdCacheRead(
 	if restaged != nil && restaged() {
 		return nil, false
 	}
-	if decodeCtx != nil && (decodeCtx.InTx || decodeCtx.DatabaseUnknown) {
+	if decodeCtx != nil && (decodeCtx.DatabaseUnknown || decodeCtx.UsernameUnknown) {
 		return nil, false
 	}
 	if mysqlCommandIsWrite(req, decodeCtx) {
@@ -187,7 +282,7 @@ func matchMySQLColdCacheSet(
 	callShape string,
 	restaged func() bool,
 ) (*mysql.Response, bool) {
-	if decodeCtx != nil && (decodeCtx.InTx || decodeCtx.DatabaseUnknown) {
+	if decodeCtx != nil && (decodeCtx.DatabaseUnknown || decodeCtx.UsernameUnknown) {
 		return nil, false
 	}
 	if mysqlCommandIsWrite(req, decodeCtx) {
@@ -261,7 +356,7 @@ func matchMySQLColdCacheSet(
 		if skippedAtCommandPhase(m) {
 			return true
 		}
-		if !mysqlColdCacheIdentityMatches(decodeCtx, m) {
+		if !mysqlColdCacheIdentityMatches(mockDb, decodeCtx, m) {
 			return true
 		}
 		rec := m.Spec.MySQLRequests[0]
