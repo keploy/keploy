@@ -49,6 +49,9 @@ heavy_pkgs=(
   "go.keploy.io/server/v3/pkg/service/mock"
   "go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
   "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+  "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
+  "go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+  "go.keploy.io/server/v3/pkg/agent/proxy/incoming"
   "go.keploy.io/server/v3/pkg/platform/yaml/mapdb"
 )
 
