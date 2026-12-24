@@ -299,6 +299,12 @@ type TestResult struct {
 	// and, when active, the instant the application's clock was frozen to.
 	// Absent when not recorded.
 	ClockFreeze *ClockFreezeInfo `json:"clock_freeze,omitempty" yaml:"clock_freeze,omitempty"`
+	// Bodies, when not nil, says where a replay that keeps result bodies off
+	// the heap while their set runs (replay.LazyRun.SpillResultBodies) put
+	// this result's: its Req, Res and gRPC bodies and its body rows'
+	// Expected and Actual are empty until RestoreBodies puts them back. A
+	// ReportDB writes a result after RestoreBodies. Never stored.
+	Bodies *SpilledBodies `json:"-" yaml:"-" bson:"-"`
 }
 
 // AppliedTransform records one declarative replay transform applied during a
@@ -1509,9 +1515,10 @@ const (
 	// TestResult.TemplateFailures, say which files or which mock, and why.
 	TestSetRefused FailureCategory = "TEST_SET_REFUSED"
 	// TestCaseRefused means a replay hook (BeforeTestCaseRun) refused this
-	// single test case before sending it (models.TestCaseRefusal), leaving
-	// the rest of the test set to run. TestResult.TemplateFailures names the
-	// test case and why.
+	// single test case before sending it (models.TestCaseRefusal), or keploy
+	// could not read it again when its test set reached it (its file was
+	// removed or changed while the set ran), leaving the rest of the test
+	// set to run. TestResult.TemplateFailures names the test case and why.
 	TestCaseRefused FailureCategory = "TEST_CASE_REFUSED"
 	// TestCaseNotFound means the run selected the test case by name and its
 	// test set holds none of that name: it failed unsent, and

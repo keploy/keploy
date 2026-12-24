@@ -220,7 +220,11 @@ func writeReportStreamYAML(ctx context.Context, w io.Writer, withVersionComment 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			itemWrap.Tests[0] = sanitizeTestForYAML(tests[i])
+			item, rerr := withBodies(tests[i])
+			if rerr != nil {
+				return rerr
+			}
+			itemWrap.Tests[0] = sanitizeTestForYAML(item)
 			one, merr := yamlLib.Marshal(&itemWrap)
 			if merr != nil {
 				return fmt.Errorf("%s failed to marshal report document. error: %s", utils.Emoji, merr.Error())
@@ -294,7 +298,11 @@ func writeReportStreamJSON(ctx context.Context, w io.Writer, head *models.TestRe
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		item := sanitizeTestForYAML(tests[i])
+		item, rerr := withBodies(tests[i])
+		if rerr != nil {
+			return rerr
+		}
+		item = sanitizeTestForYAML(item)
 		buf.Reset()
 		buf.WriteString("    ")
 		if merr := enc.Encode(&item); merr != nil {
@@ -338,6 +346,17 @@ func sanitizeHeadForYAML(report *models.TestReport) {
 	// never written, so the report is the same, whatever pid the process had.
 	report.UnclaimedCalls, _ = models.PersistedCalls(report.UnclaimedCalls)
 	report.SetAnswers, _ = models.PersistedCalls(report.SetAnswers)
+}
+
+// withBodies is tc with the bodies a replay kept off the heap while its set
+// ran put back (models.TestResult.RestoreBodies), for this one item's write:
+// the report holds every result whole, as one kept whole in memory writes.
+// tc itself, which the caller holds, gets none back.
+func withBodies(tc models.TestResult) (models.TestResult, error) {
+	if err := tc.RestoreBodies(); err != nil {
+		return tc, fmt.Errorf("%s failed to write the report: %w", utils.Emoji, err)
+	}
+	return tc, nil
 }
 
 func sanitizeTestForYAML(tc models.TestResult) models.TestResult {

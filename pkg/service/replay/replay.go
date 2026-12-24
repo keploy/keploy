@@ -956,6 +956,11 @@ type Replayer struct {
 	// absentExcused tracks per-set absent header reasons and excused
 	// test-response headers for TestReport.ExcusedAbsentHeaders.
 	absentExcused absentExcusedState
+	// lazyRun is how RunTestSet holds each set (SetLazyRun).
+	lazyRun LazyRun
+	// spill keeps the bodies of the running set's results in a file
+	// (LazyRun.SpillResultBodies); nil keeps them in memory.
+	spill *models.ResultBodySpill
 	// wholeSetIdx indexes the current test set's full mock lookup and test
 	// ownership so miss next steps and failure blame lines can name the
 	// recording test/mock across the whole set (whole_set_lookup.go).
@@ -1078,6 +1083,8 @@ func (r *Replayer) SetTestHooks(testHooks TestHooks) {
 		return
 	}
 	r.hookImpl = testHooks
+	// The spill was vouched for with the hooks there were (LazyRun).
+	r.lazyRun.SpillResultBodies = false
 }
 
 func (r *Replayer) GetTestHooks() TestHooks {
@@ -1092,6 +1099,8 @@ func (r *Replayer) SetReportDB(reportDB ReportDB) {
 		return
 	}
 	r.reportDB = reportDB
+	// The spill was vouched for with the ReportDB there was (LazyRun).
+	r.lazyRun.SpillResultBodies = false
 }
 
 // GetReportDB returns the report store currently installed on the replayer.
@@ -2445,6 +2454,37 @@ func (r *Replayer) failUnsentTest(ctx context.Context, testRunID, testSetID stri
 	return nil
 }
 
+// failUnreadTest fails, unsent, a test case keploy could not send as the set
+// loaded it (lazyCases.read): its file was removed or changed after the set
+// loaded (errTestCaseChanged, errBodiesChanged), or keploy could not read it
+// (errTestCaseUnread), each said as what it is. The set goes on with its other test cases. tc is its
+// index entry: the result holds its request without the body, and no
+// comparison, as a refused test case's does (refusedResult, filed under
+// TEST_CASE_REFUSED with the reason).
+func (r *Replayer) failUnreadTest(ctx context.Context, testRunID, testSetID string, tc *models.TestCase, why error) error {
+	msg, next := "failed the test without sending it: its file changed after the test set loaded",
+		"leave the test set's files as they are while keploy test runs it, then run keploy test again"
+	if errors.Is(why, errTestCaseUnread) {
+		msg, next = "failed the test without sending it: keploy could not read its file",
+			"check the file's permissions, the disk and the open-file limit (ulimit -n), then run keploy test again"
+	}
+	utils.LogError(r.logger, why, msg,
+		zap.String("testset", testSetID),
+		zap.String("testcase", tc.Name),
+		zap.String("next_step", next))
+	failures := []models.TemplateFailure{{
+		Where:   "test case " + tc.Name,
+		Why:     why.Error(),
+		Refused: true,
+	}}
+	res := r.refusedResult(testSetID, tc, failures, models.TestCaseRefused)
+	if err := r.insertTestCaseResult(ctx, testRunID, testSetID, res); err != nil {
+		utils.LogError(r.logger, err, "failed to insert test case result for a test that was not sent")
+		return err
+	}
+	return nil
+}
+
 // beforeFirstTestSet runs the BeforeTestRun hook ahead of the run's first test
 // set, and of that one only.
 func (r *Replayer) beforeFirstTestSet(ctx context.Context, testRunID string) {
@@ -2584,6 +2624,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// this hook (k8s-proxy's in-Pod driver) settles and retires cases from it.
 	settledVerdicts := make(map[string]settledVerdict)
 	reported := make(map[string]bool)
+	// indexByName is each entry of the set's index by its name, for what the
+	// run keeps of a test case it read whole (recordVerdict); nil when the
+	// set is read whole (setCasesOf, below).
+	var indexByName map[string]*models.TestCase
 	// reportVerdict hands one case's verdict to the reporter and remembers it
 	// was sent, so the drain below does not send it twice.
 	//
@@ -2610,7 +2654,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if tc == nil || res == nil || tc.Name == "" {
 			return
 		}
-		settledVerdicts[tc.Name] = settledVerdict{tc: tc, result: res}
+		// Kept until the set ends: the index entry of a test case read
+		// whole (indexByName), never its bodies. Reported live, below,
+		// whole, as it was sent.
+		// Not kept when the set keeps its results' bodies in a file
+		// (r.spill): that run reports each verdict below, as it settles
+		// (no RetryPassing), so the drain has none to send.
+		if r.spill == nil {
+			settledVerdicts[tc.Name] = settledVerdict{tc: indexed(indexByName, tc), result: res}
+		}
 		// REPORTED AS IT SETTLES, in test order, on a live context.
 		//
 		// Collecting every verdict and draining them from the defer meant the
@@ -2694,14 +2746,35 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 	}()
 
-	testCases, err := r.testDB.GetTestCases(runTestSetCtx, testSetID)
+	// testCases are the set's test cases in recorded order. When the TestDB
+	// can (setCasesOf), they are its index, without bodies, and lazy reads
+	// each whole when the run sends it, so the set holds one test case's
+	// bodies at a time, not every one's.
+	testCases, lazy, err := r.setCasesOf(runTestSetCtx, testSetID)
 	if err != nil {
 		return models.TestSetStatusFailed, fmt.Errorf("failed to get test cases: %w", err)
+	}
+	// The bodies of the set's results, kept in a file while the set runs
+	// (LazyRun.SpillResultBodies), until its report is written; nil keeps
+	// each result whole in memory.
+	spill := r.resultSpillOf(testSetID)
+	r.spill = spill
+	defer func() {
+		r.spill = nil
+		if err := spill.Close(); err != nil {
+			r.logger.Debug("failed to remove the file a test set's result bodies were kept in", zap.String("testset", testSetID), zap.Error(err))
+		}
+	}()
+	if lazy != nil {
+		indexByName = make(map[string]*models.TestCase, len(testCases))
+		for _, tc := range testCases {
+			indexByName[tc.Name] = tc
+		}
 	}
 	// A set a killed keploy templatize left half-written is refused, never
 	// read as written; a set whose files cannot be read is an error, as one
 	// whose test cases cannot be read is.
-	if refused, err := r.refuseInterruptedSet(runTestSetCtx, testRunID, testSetID, testCases, startTime); refused || err != nil {
+	if refused, err := r.refuseInterruptedSet(runTestSetCtx, testRunID, testSetID, testCases, lazy, startTime); refused || err != nil {
 		return models.TestSetStatusFailed, err
 	}
 
@@ -2827,13 +2900,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	tmplRun := templates.NewRun(r.logger, conf.Template, conf.Secret)
 	// Placeholders a test case cannot run with are refused now, before any
 	// is sent, and each such test case fails with the reason.
-	tmplCheck := tmplRun.Check(testCases, templates.CheckOptions{
+	// Each test case is read whole as the check reaches it (lazy).
+	tmplCheck := tmplRun.CheckSeq(lazy.checkOrder(runTestSetCtx, testCases), templates.CheckOptions{
 		IgnoreOrdering: r.responseIgnoreOrdering(),
 		Streaming:      pkg.IsHTTPStreamingTestCase,
 	})
 	r.refuseUntiedArrayUses(testSetID, &tmplCheck, testCases)
 	refusedTests := tmplCheck.Refused
 	r.logTemplateCheck(testSetID, tmplCheck, testCases)
+	// A test case the check could not read whole is refused (lazy): sent
+	// unchecked, it would run against a check that never saw it.
+	lazy.refuseUnread(&tmplCheck)
 
 	if conf.PreScript != "" {
 		// The script by its program (AppCommand), whole at DEBUG: it is a
@@ -3458,7 +3535,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 		filteredMocks, unfilteredMocks, err := loadMocksForAgent()
 		if refusal := mockRefusal(ctx, err); refusal != nil {
-			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
+			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, lazy, notFoundRows, refusal, startTime)
 		}
 		if err != nil {
 			return models.TestSetStatusFailed, err
@@ -3584,7 +3661,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if err := r.ensureAgentHoldsStoredMocks(ctx, testRunID, testSetID, outgoingOpts, filteredMocks, unfilteredMocks,
 			totalConsumedMocks, useMappingBased, testCases); err != nil {
 			if refusal := mockRefusal(ctx, err); refusal != nil {
-				return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
+				return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, lazy, notFoundRows, refusal, startTime)
 			}
 			return models.TestSetStatusFailed, err
 		}
@@ -3605,7 +3682,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 		filteredMocks, unfilteredMocks, err := loadMocksForAgent()
 		if refusal := mockRefusal(ctx, err); refusal != nil {
-			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
+			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, lazy, notFoundRows, refusal, startTime)
 		}
 		if err != nil {
 			return models.TestSetStatusFailed, err
@@ -4382,7 +4459,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		for _, st := range streamingTests {
 			deferred = append(deferred, st.testCase)
 		}
-		lastStream = r.lastSentOf(deferred, refusedTests)
+		lastStream = r.lastSentOf(deferred, refusedTests, lazy.readable(runTestSetCtx))
 	}
 	itr := 1
 	if r.config.RetryPassing {
@@ -4470,7 +4547,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// on its own last.
 		var lastInPass *models.TestCase
 		if r.noLaterSetRuns && lastStream == nil {
-			lastInPass = r.lastSentOf(testsToRun, refusedTests)
+			lastInPass = r.lastSentOf(testsToRun, refusedTests, lazy.readable(runTestSetCtx))
 		}
 
 		// Labelled so the two type-assertion failure paths inside
@@ -4551,11 +4628,50 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				r.serveExactAhead(runTestSetCtx, r.exact, testCase.Name)
 			}
 
+			// The test case whole, read now when testsToRun are the set's
+			// index (lazy), and dropped with this iteration: every step from
+			// the hook to the result reads it. indexCase, its index entry,
+			// is what outlives the iteration (tmplPass, nextTestsToRun,
+			// recordVerdict's kept verdict). A test case whose file changed
+			// since the set loaded fails alone, unsent.
+			indexCase := testCase
+			if lazy != nil {
+				whole, err := lazy.read(runTestSetCtx, indexCase)
+				if err != nil {
+					if runTestSetCtx.Err() != nil {
+						// The run was stopped under the read: not this
+						// test case's failure.
+						exitLoop = true
+						break
+					}
+					currentFailures++
+					testSetStatus = models.TestSetStatusFailed
+					// Refused when the set loaded: that is its verdict,
+					// whatever its file holds now (lazyCases.refusedAtLoad).
+					if why := lazy.refusedAtLoad(indexCase.Name, refusedTests); len(why) > 0 {
+						if loopErr = r.failRefusedTest(runTestSetCtx, testRunID, testSetID, indexCase, why); loopErr != nil {
+							break
+						}
+						continue
+					}
+					if loopErr = r.failUnreadTest(runTestSetCtx, testRunID, testSetID, indexCase, err); loopErr != nil {
+						break
+					}
+					continue
+				}
+				shareIndexMaps(indexCase, whole)
+				testCase = whole
+			}
+
 			// Run pre-test mutation hook once per test case (not on retries) to
 			// avoid compounding side effects from in-place mutations.
 			if replay == 0 {
 				if mutator, ok := r.hookImpl.(TestCaseMutator); ok {
-					if err := mutator.BeforeTestCaseRun(runTestSetCtx, testCase, testSetID); err != nil {
+					err := mutator.BeforeTestCaseRun(runTestSetCtx, testCase, testSetID)
+					// What the hook changed is the index entry's too, as
+					// a set read whole keeps it (keepOnIndex).
+					lazy.keepOnIndex(indexCase, testCase)
+					if err != nil {
 						if refusal := testCaseRefusal(runTestSetCtx, err); refusal != nil {
 							currentFailures++
 							testSetStatus = models.TestSetStatusFailed
@@ -4572,7 +4688,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// replace the request URL's BasePath/origin if provided — gated on
 			// replay==0 to prevent the prefix from being joined on again on retries.
 			if replay == 0 {
-				if err := r.applyBasePath(ctx, testCase); err != nil {
+				err := r.applyBasePath(ctx, testCase)
+				lazy.keepOnIndex(indexCase, testCase)
+				if err != nil {
 					currentFailures++
 					testSetStatus = models.TestSetStatusFailed
 					if loopErr = r.failUnsentTest(runTestSetCtx, testRunID, testSetID, testCase, err); loopErr != nil {
@@ -5053,7 +5171,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				// variable place the answer does not satisfy fails the test
 				// case whatever the comparison says.
 				resolved := r.resolveExpected(tmplRun, &tmplCheck, &sent, httpResp, testSetID)
-				tmplPass.captured(testCase, resolved.captures)
+				tmplPass.captured(indexCase, resolved.captures)
 				captured = reportCaptures(resolved.captures)
 				templateFailures = reportFailures(resolved.failures)
 				var varFailures []models.TemplateFailure
@@ -5264,7 +5382,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			switch testStatus {
 			case models.TestStatusPassed:
 				currentSuccess++
-				nextTestsToRun = append(nextTestsToRun, testCase)
+				nextTestsToRun = append(nextTestsToRun, indexCase)
 				for _, m := range consumedMocks {
 					passingTotalConsumedMocks[m.Name] = m
 				}
@@ -5575,7 +5693,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if testStatus == models.TestStatusObsolete {
 						testCaseResult.FailureInfo.MappingStale = mappingStaleReason
 					}
-					finalTestCaseResults.put(testCase.Name, testCaseResult)
+					// Held until the pass ends: without its bodies when
+					// they are kept in a file (r.spill).
+					finalTestCaseResults.put(testCase.Name, r.spilled(testCaseResult))
 					recordVerdict(testCase, testCaseResult)
 				} else {
 					utils.LogError(r.logger, nil, "test case result is nil")
@@ -5612,6 +5732,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				time.Sleep(time.Second)
 			}
 		}
+		// The pass's last test case, read whole by lastSentOf, is let go if
+		// the pass did not reach it (lazy).
+		lazy.dropKept(lastInPass)
 		tmplPass.finish()
 		// Every test this cycle meant to run must have produced a verdict. Short
 		// of that, the loop broke out early — a failed result insert, an abort
@@ -5658,6 +5781,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			internalFailure = fmt.Errorf("failed to insert final test case result: %w", err)
 			testSetStatus = models.TestSetStatusInternalErr
 		}
+	}
+	// Written, so held only by the store from here, when the set keeps
+	// results without their bodies (r.spill): the pass's rows would otherwise
+	// be held twice until the set ends.
+	if r.spill != nil {
+		finalTestCaseResults = newJudgedRows()
 	}
 
 	if loopErr != nil {
@@ -5767,6 +5896,37 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// flight (the pass's first, or after one that did not open).
 			if len(refusedTests[tc.Name]) == 0 {
 				r.serveExactAhead(runTestSetCtx, r.exact, tc.Name)
+			}
+
+			// The test case whole (lazy), as the main loop reads it.
+			if lazy != nil {
+				whole, err := lazy.read(runTestSetCtx, tc)
+				if err != nil {
+					if runTestSetCtx.Err() != nil {
+						// The run was stopped under the read: not this
+						// test case's failure.
+						exitLoop = true
+						break
+					}
+					failure++
+					testSetStatus = models.TestSetStatusFailed
+					// Refused when the set loaded: that is its verdict,
+					// whatever its file holds now (lazyCases.refusedAtLoad).
+					if why := lazy.refusedAtLoad(tc.Name, refusedTests); len(why) > 0 {
+						if loopErr = r.failRefusedTest(runTestSetCtx, testRunID, testSetID, tc, why); loopErr != nil {
+							break
+						}
+						continue
+					}
+					if loopErr = r.failUnreadTest(runTestSetCtx, testRunID, testSetID, tc, err); loopErr != nil {
+						break
+					}
+					continue
+				}
+				// A set read whole sends a copy of its kept test case here
+				// (newStreamingTest), which shares only its maps with it.
+				shareIndexMaps(indexByName[tc.Name], whole)
+				tc = whole
 			}
 
 			// Run pre-test mutation before computing the mock window so that
@@ -6550,6 +6710,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				break
 			}
 		}
+		lazy.dropKept(lastStream)
 		// The streaming pass took up every test case it meant to: the run
 		// has passed every test case of the set, those it skipped after the
 		// last one it ran among them.
