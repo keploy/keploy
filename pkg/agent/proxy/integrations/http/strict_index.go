@@ -533,10 +533,11 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			sameRecordedHTTPPlainRequest(firstFit, m) {
 			continue
 		}
-		// On a large single-entry bucket where raw bytes differ, skip full
-		// JSON DOM decoding when streaming body prints already prove the
-		// bodies cannot match (no noise/clocks/redaction/envrewrite).
-		if !envActive && len(input.body) >= largeStreamPruneBytes && m.Spec.HTTPReq != nil && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
+		// On a large body or multi-entry same-route bucket where raw bytes
+		// differ, skip full JSON DOM decoding when cached canonical streaming
+		// body prints already prove the bodies cannot match (no noise, clocks,
+		// redaction, or envrewrite).
+		if !envActive && (len(input.body) >= largeStreamPruneBytes || len(cands) > 16) && len(input.body) > 0 && m.Spec.HTTPReq != nil && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
 			if bSum, ok := livePrintFn(); ok {
 				if rSum, rOK := plainPrint(m); rOK && rSum != bSum {
 					continue
@@ -581,6 +582,13 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			noFitsGen = look.gen
 		}
 		return outCtx, nil, false, noFitsGen, nil
+	}
+	if n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
+		// Under --mock-noise-detection, a previously learned reusable session mock
+		// for another user or host can satisfy strictFitsMock while the live
+		// caller's own unlearned recording needs noise detection. Fall through to
+		// strictServeKnown so same-host / exact-login noise-detect fits outrank it.
+		return outCtx, nil, false, 0, nil
 	}
 	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, db, n, statefulMocks)
 	if answered != nil {

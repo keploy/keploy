@@ -153,21 +153,21 @@ func TestStrictHTTP_RealMockManager_MultipartAllSubtypes(t *testing.T) {
 				"--" + boundary + "--\r\n"
 			return ct, body
 		}
-		recCT, recBody := mkBatch("batch_rec_001", "item-rec-1", "item-rec-2", "rec-tok-1", "/storage/v1/b/b1/o/k1", "Standup")
+		recCT, recBody := mkBatch("batch_rec_001", "item-rec-1", "item-rec-2", "rec-tok-1", "/storage/v1/b/b1/o/alpha", "Standup")
 		m1 := makeExactHTTPMock("gbatch-1", http.MethodPost, "www.googleapis.com", "/batch/calendar/v3", recCT, recBody, `{"ok":1}`, t0)
 		m2 := makeExactHTTPMock("gbatch-2", http.MethodPost, "www.googleapis.com", "/batch/calendar/v3", recCT, recBody, `{"ok":2}`, t0.Add(time.Second))
 		mm := stageExactTestMM(t, "t-batch", []*models.Mock{m1, m2}, t0)
 		h := httpint.New(zap.NewNop())
 
 		// Rotated boundary, rotated Content-IDs, rotated inner Authorization/X-Request-Id -> SERVED.
-		liveCT, liveBody := mkBatch("batch_live_999", "item-live-a", "item-live-b", "live-tok-9", "/storage/v1/b/b1/o/k1", "Standup")
+		liveCT, liveBody := mkBatch("batch_live_999", "item-live-a", "item-live-b", "live-tok-9", "/storage/v1/b/b1/o/alpha", "Standup")
 		status, body := sendRawHTTPWithBody(t, h, mm, makeRawHTTPRequest(http.MethodPost, "www.googleapis.com", "/batch/calendar/v3", liveCT, liveBody))
 		if status != http.StatusOK || body != `{"ok":1}` {
 			t.Fatalf("multipart/mixed batch with rotated boundary/Content-ID failed: status=%d body=%q", status, body)
 		}
 
 		// Changed inner request path in part[1] -> REFUSED naming body.part[1].path.
-		badCT, badBody := mkBatch("batch_live_888", "item-live-c", "item-live-d", "live-tok-9", "/storage/v1/b/b1/o/OTHER", "Standup")
+		badCT, badBody := mkBatch("batch_live_888", "item-live-c", "item-live-d", "live-tok-9", "/storage/v1/b/b1/o/other", "Standup")
 		var rep *models.MockMismatchReport
 		status, _, rep = sendRawHTTPWithReport(t, h, mm, makeRawHTTPRequest(http.MethodPost, "www.googleapis.com", "/batch/calendar/v3", badCT, badBody))
 		if status == http.StatusOK {
@@ -783,6 +783,7 @@ func TestStrictHTTP_RealMockManager_IndexNotRebuiltOnConsumeAndContentCompared(t
 	})
 
 	t.Run("outside_test_used_recording_never_answers_again_and_zero_strict_index_rebuilds", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
 		m1 := makeRealStoreHTTPMock("ot-1", http.MethodPost, "boot.local", "/v1/init", map[string]string{"Content-Type": "application/json"}, `{"step":1}`, `{"seq":1}`, t0)
 		m2 := makeRealStoreHTTPMock("ot-2", http.MethodPost, "boot.local", "/v1/init", map[string]string{"Content-Type": "application/json"}, `{"step":1}`, `{"seq":51}`, t0.Add(time.Millisecond))
 		mm := NewMockManager(nil, nil, zap.NewNop())
@@ -945,6 +946,7 @@ func TestStrictHTTP_RealMockManager_TwoHostsHostRule(t *testing.T) {
 	})
 
 	t.Run("outside_test_two_hosts_same_host_first", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
 		mA := makeRealStoreHTTPMock("ot-a", http.MethodGet, "alpha.local", "/v1/health", nil, "", `{"host":"alpha"}`, t0)
 		mA.TestModeInfo.Lifetime = models.LifetimeSession
 		mA.TestModeInfo.IsFiltered = false

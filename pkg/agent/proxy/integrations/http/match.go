@@ -902,7 +902,7 @@ func exactMatchingForCtx(ctx context.Context, db integrations.MockMemDb) bool {
 // using h.outsidePoolIx to avoid uncached full-pool scans on scoped mock
 // replay stores when no exact SequenceView is active.
 func (h *HTTP) isHTTPOutsideTestWithCache(db, base integrations.MockMemDb) bool {
-	if db == nil {
+	if provenswitch.On() || db == nil {
 		return false
 	}
 	if t, ok := db.(integrations.TrackerAheadTeller); ok && t.TrackerAhead() {
@@ -934,6 +934,9 @@ func (h *HTTP) exactMatchingForCtxWithCache(ctx context.Context, db, base integr
 // explicitly returns ok=true for models.HTTP (such as keploy mock replay on a
 // scoped SDK suite outside any open test scope).
 func isHTTPOutsideTest(db integrations.MockMemDb) bool {
+	if provenswitch.On() {
+		return false
+	}
 	if integrations.OutsideTestView(db) {
 		return true
 	}
@@ -1190,6 +1193,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	if exactMatch {
 		autoURLDynamic = false
 		strict = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		strict.noiseStrict = schemaNoiseStrict
+		if schemaNoiseDetection && !schemaNoiseStrict {
+			strict.noiseEngine = noiseEngine
+			strict.userBodyNoiseRaw = userBodyNoise
+		}
 	}
 
 	// reread: a claim through the strict pass's index failed (another call
@@ -1386,6 +1394,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				compared = ownDiag.pool
 			}
 			bgStrict := h.newStrictNoiseFor(bctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+			bgStrict.noiseStrict = schemaNoiseStrict
+			if schemaNoiseDetection && !schemaNoiseStrict {
+				bgStrict.noiseEngine = noiseEngine
+				bgStrict.userBodyNoiseRaw = userBodyNoise
+			}
 			bgCtx := bctx
 			if refusedOnly {
 				orderPool := bgAll
@@ -1773,7 +1786,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					knownNoFits = true
 				}
 			}
-			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits)
+			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, !fallbackOnly)
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
 			}

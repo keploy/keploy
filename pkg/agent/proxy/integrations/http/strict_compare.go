@@ -16,6 +16,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/matcher"
@@ -101,6 +102,16 @@ type strictNoise struct {
 	// missing recorded headers so outside-test exactness checks detect calls
 	// that succeeded only via released-only flaky header noise.
 	strictMissingOnly bool
+	// noiseEngine enables --mock-noise-detection inside strict matching when
+	// non-nil, detection is ON, and --mock-noise-strict is OFF.
+	noiseEngine *mocknoise.Engine
+	// userBodyNoiseRaw carries the raw keploy.yml request-body noise map for
+	// noiseEngine.Detect when --mock-noise-detection is enabled.
+	userBodyNoiseRaw map[string][]string
+	// noiseStrict is true when the caller explicitly enabled
+	// --mock-noise-strict (or legacy --schema-noise-strict) to require every
+	// dynamic body change to already exist in prior ReqBodyNoise.
+	noiseStrict bool
 }
 
 // guardsPlace reports whether keploy.yml's entry with patterns names the

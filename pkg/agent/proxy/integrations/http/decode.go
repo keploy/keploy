@@ -616,7 +616,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// inside a test or while tracker was ahead, and its view did
 				// not move or restage), fall back to the released selection
 				// itself with released flaky header noise.
-				if !ok && err == nil && (lmiss == nil || !lmiss.moved) && !restaged() && !integrations.CallViewMoved(db) && !call.InTest() && !call.TrackerAhead() && integrations.OutsideTestView(db) {
+				if !provenswitch.On() && !ok && err == nil && (lmiss == nil || !lmiss.moved) && !restaged() && !integrations.CallViewMoved(db) && !call.InTest() && !call.TrackerAhead() && integrations.OutsideTestView(db) {
 					exactForCall = false
 					reqCtx = withExactMatching(withOutsideTest(reqCtx, true), false)
 					noise = requestNoiseForMode(h.Logger, opts, false)
@@ -702,14 +702,14 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 				}
 				if !ok && err == nil {
-					// Under the switch the learn step of record's full round
-					// is the one request-noise learner, and what it learned is
-					// always followed (design v14 §7.2 step 10; U18): no other
-					// replay learns noise, and a learned correlation is never
-					// switched off.
+					// Under the switch a learned correlation is never switched
+					// off; --mock-noise-detection (and legacy
+					// --schema-noise-detection) is honored by strict matching
+					// for self-generated dynamic fields while still refusing
+					// changed business values.
 					detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
 					if exactForCall {
-						detect, correlate = false, true
+						correlate = true
 					}
 					// With the switch off a call served the recording of
 					// another call (a path that differs at an id segment,
@@ -733,7 +733,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					// miss is diagnosed as one call more than the test
 					// recorded, never against the background.
 					if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
-						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
+						ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 					}
 				}
 			}
@@ -813,6 +813,13 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 					}
 				}
+				if !ok && !provenswitch.On() && !opts.NoiseStrict() && reqCtx.Err() == nil &&
+					(input.method == http.MethodGet || input.method == http.MethodHead) {
+					repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+					if dynStub := h.strictDynamicRepeatRead(reqCtx, input, db, repeatNoise); dynStub != nil {
+						stub, ok, diag, lmiss, repeat = dynStub, true, nil, nil, true
+					}
+				}
 				// Deduplicated session read-through exact fallback: runs
 				// strictly AFTER primary matching, OwnRepeat, extra-call
 				// diagnosis, and AnswerRepeatRead miss, and never masks an
@@ -835,7 +842,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if !ok && (lmiss == nil || !lmiss.moved) && h.hasOpenAtStopHTTPMocks(db) {
 					detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
 					if exactForCall {
-						detect, correlate = false, true
+						correlate = true
 					}
 					openCtx := context.WithValue(reqCtx, openAtStopOnlyKey{}, true)
 					oOK, oStub, _, oErr := h.matchOf(openCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
@@ -1398,7 +1405,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 
 	detect, correlate := opts.NoiseDetection(), !opts.DisableMockCorrelation
 	if exactForCall {
-		detect, correlate = false, true
+		correlate = true
 	}
 	refusedCtx := context.WithValue(reqCtx, expectContinueRefusedOnlyKey{}, true)
 	var refusedHow servedAs

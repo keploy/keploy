@@ -221,19 +221,31 @@ func sameDestinationMocks(live destination, mocks []*models.Mock) []*models.Mock
 // connection took the recording first; comparedPool is the set the miss
 // report says was compared.
 func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
-	return h.strictServeKnown(ctx, input, pool, comparedPool, mockDb, n, statefulMocks, false)
+	return h.strictServeKnown(ctx, input, pool, comparedPool, mockDb, n, statefulMocks, false, false)
 }
 
-func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks, knownNoFits bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
+func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks, knownNoFits, allowDynamic bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
 	live := liveDestination(ctx, input)
 	var (
-		fits []*models.Mock
-		near nearest
+		fits        []*models.Mock
+		near        nearest
+		cachedDiffs map[*models.Mock][]strictField
 	)
 	if !knownNoFits || h.verifying() {
-		fits, near, err = strictFitsAndNear(ctx, input, live, pool, n, h.verifying())
+		fits, near, cachedDiffs, err = strictFitsAndNear(ctx, input, live, pool, n, h.verifying(), allowDynamic)
 		if err != nil {
 			return nil, nil, false, err
+		}
+	}
+	if len(fits) > 0 && n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
+		if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
+			return nil, nil, false, ndErr
+		} else if better := betterNoiseDetectCandidatesForWeakStrictFits(fits, ndFits, input, live, n); len(better) > 0 {
+			served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, better, ownedBy(ctx), mockDb, n, statefulMocks)
+			if answered != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+			}
+			return served, nil, retry, err
 		}
 	}
 	if len(fits) == 0 {
@@ -263,6 +275,29 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 			}
 			return served, nil, retry, err
+		}
+		if n.noiseEngine != nil {
+			if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
+				return nil, nil, false, ndErr
+			} else if len(ndFits) > 0 {
+				served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, ndFits, ownedBy(ctx), mockDb, n, statefulMocks)
+				if answered != nil {
+					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+				}
+				return served, nil, retry, err
+			}
+		}
+		if allowDynamic && !n.noiseStrict {
+			served, answered, retry, err := h.strictDynamicValServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, &near, cachedDiffs)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if answered != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+			}
+			if served != nil || retry {
+				return served, nil, retry, nil
+			}
 		}
 		// A miss: if strictFitsAndNear already found a route-matching nearest
 		// recording, reuse it instead of running strictDiff a second time over
@@ -920,15 +955,16 @@ func strictFits(ctx context.Context, input *req, live destination, pool []*model
 // route-matching recording (strictClosest pass 1) when len(fits) == 0,
 // avoiding a duplicate strictDiff pass over route-matching candidates on a
 // miss.
-func strictFitsAndNear(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) ([]*models.Mock, nearest, error) {
+func strictFitsAndNear(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify, keepDiffs bool) ([]*models.Mock, nearest, map[*models.Mock][]strictField, error) {
 	sieve := newStrictSieve(input, n)
 	hasEnvRewrites := envrewrite.Active(ctx)
 	strictVisits.Add(int64(len(pool)))
 	var fits []*models.Mock
 	var near nearest
+	var cachedDiffs map[*models.Mock][]strictField
 	for _, m := range pool {
 		if ctx.Err() != nil {
-			return nil, nearest{}, ctx.Err()
+			return nil, nearest{}, nil, ctx.Err()
 		}
 		sieveMayBe := sieve.mayBe(m)
 		candidate := sieveMayBe
@@ -947,7 +983,14 @@ func strictFitsAndNear(ctx context.Context, input *req, live destination, pool [
 		d := strictDiff(ctx, input, live, m, n)
 		if len(d) == 0 {
 			fits = append(fits, m)
+			cachedDiffs = nil
 			continue
+		}
+		if keepDiffs && len(fits) == 0 {
+			if cachedDiffs == nil {
+				cachedDiffs = make(map[*models.Mock][]strictField, 8)
+			}
+			cachedDiffs[m] = d
 		}
 		if candidate && routeMatches(d) {
 			c := nearest{mock: m, diffs: d, route: true}
@@ -959,7 +1002,7 @@ func strictFitsAndNear(ctx context.Context, input *req, live destination, pool [
 	if verify {
 		all, wantNear, err := strictCompare(ctx, input, live, pool, n)
 		if err != nil {
-			return nil, nearest{}, err
+			return nil, nearest{}, nil, err
 		}
 		if !slices.Equal(all, fits) {
 			panic(fmt.Sprintf("exact view verify: strict fits of %s %s: sieved %v, compared %v", input.method, sieve.path, strictNames(fits), strictNames(all)))
@@ -978,7 +1021,7 @@ func strictFitsAndNear(ctx context.Context, input *req, live destination, pool [
 			}
 		}
 	}
-	return fits, near, nil
+	return fits, near, cachedDiffs, nil
 }
 
 // strictNames are the names of mocks, for a verify mode's panic.

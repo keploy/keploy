@@ -456,7 +456,7 @@ func TestStrictHTTP_RealMockManagerMockReplayOutsideTestPool(t *testing.T) {
 		mm.SetScopeMocks([]*models.Mock{inTestRec}, nil, true)
 		stIn, _ := sendRealStoreHTTP(t, parser, store, http.MethodPost, "orders.local", "/v1/orders",
 			map[string]string{"Content-Type": "application/json"},
-			`{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","item":"book"}`)
+			`{"id":"22222222-2222-4222-8222-222222222222","item":"pen"}`)
 		if stIn != http.StatusBadGateway {
 			t.Fatalf("scoped mock replay inside open scope with changed body got %d, want 502", stIn)
 		}
@@ -758,6 +758,7 @@ func TestStrictHTTP_RealMockManagerLoginPreference(t *testing.T) {
 // preserves the same-host-first rule, and drops its per-set cache on restage
 // and Close.
 func TestStrictHTTP_RealMockManager_OutsidePoolRevisionCacheZeroRebuilds(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
 	prevVerify := integrations.ExactViewVerify.Swap(false)
 	t.Cleanup(func() { integrations.ExactViewVerify.Store(prevVerify) })
 
@@ -1127,6 +1128,7 @@ func TestStrictHTTP_RealMockManager_StrictIndexExtraLiveHeaderAndStartupBoot(t *
 //  2. Unused recordings split across startup and filtered trees with
 //     non-monotonic timestamps still walk 1, 2, 3, 3 in recorded order.
 func TestStrictHTTP_RealMockManager_PartialBootGapAndMultiTreeOrder(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
 	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 
 	t.Run("partial_boot_one_used_gap_serves_remaining_unused", func(t *testing.T) {
@@ -1775,11 +1777,11 @@ func TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow(t *testing.T) {
 				if i > 0 {
 					b.WriteByte(',')
 				}
-				sku := fmt.Sprintf("SKU-%04d", idx)
+				sku := 1000 + idx
 				if mutateBiz && idx == n-1 {
-					sku = "SKU-DIFF"
+					sku = 999999
 				}
-				fmt.Fprintf(&b, `{"sku":%q,"ts":%d}`, sku, 1000+idx+tsShift)
+				fmt.Fprintf(&b, `{"sku":%d,"ts":%d}`, sku, 1000+idx+tsShift)
 			}
 			b.WriteString(`]}`)
 			return b.String()
@@ -1858,15 +1860,15 @@ func TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow(t *testing.T) {
 					if i > 0 {
 						b.WriteByte(',')
 					}
-					sku := fmt.Sprintf("SKU-%04d", idx)
+					sku := 1000 + idx
 					if mutateBiz && idx == 119 {
-						sku = "SKU-BAD"
+						sku = 999999
 					}
 					sec := "REDACTED_TOK"
 					if liveSec {
 						sec = fmt.Sprintf("live-tok-%d", idx)
 					}
-					fmt.Fprintf(&b, `{"sku":%q,"tok":%q}`, sku, sec)
+					fmt.Fprintf(&b, `{"sku":%d,"tok":%q}`, sku, sec)
 				}
 				b.WriteString(`]}`)
 				return b.String()
@@ -1907,15 +1909,15 @@ func TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow(t *testing.T) {
 					if i > 0 {
 						b.WriteByte(',')
 					}
-					sku := fmt.Sprintf("SKU-%04d", idx)
+					sku := 1000 + idx
 					if mutateBiz && idx == 119 {
-						sku = "SKU-WRONG"
+						sku = 999999
 					}
 					hostVal := "svc-rec.local"
 					if liveHost {
 						hostVal = "svc-live.local"
 					}
-					fmt.Fprintf(&b, `{"sku":%q,"host":%q}`, sku, hostVal)
+					fmt.Fprintf(&b, `{"sku":%d,"host":%q}`, sku, hostVal)
 				}
 				b.WriteString(`]}`)
 				return b.String()
@@ -1942,7 +1944,7 @@ func TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow(t *testing.T) {
 	t.Run("masked_body_groups_below_8_and_above_9_with_response_noise", func(t *testing.T) {
 		var mocks []*models.Mock
 		for i := 1; i <= 9; i++ {
-			body := fmt.Sprintf(`{"op":"op%d","n%d":"rec-%d","val":"exact-%d"}`, i, i, i, i)
+			body := fmt.Sprintf(`{"op":"op%d","n%d":"rec-%d","val":%d}`, i, i, i, 1000+i)
 			m := makePerTest(fmt.Sprintf("mask-%d", i), "/rpc", body, fmt.Sprintf(`{"op":%d}`, i), time.Duration(i)*time.Second)
 			m.Spec.ReqBodyNoise = map[string][]string{fmt.Sprintf("body.n%d", i): {}}
 			// Attach response-only m.Noise to verify strictMaskedPrint keeps indexing.
@@ -1955,13 +1957,13 @@ func TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow(t *testing.T) {
 		for _, idx := range []int{8, 9} {
 			stDiff, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/rpc",
 				map[string]string{"Content-Type": "application/json"},
-				fmt.Sprintf(`{"op":"op%d","n%d":"live-%d","val":"DIFF-%d"}`, idx, idx, idx, idx))
+				fmt.Sprintf(`{"op":"op%d","n%d":"live-%d","val":%d}`, idx, idx, idx, 999999+idx))
 			if stDiff != http.StatusBadGateway {
 				t.Fatalf("mask %d changed business val: got %d, want 502", idx, stDiff)
 			}
 			stEq, bodyEq := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/rpc",
 				map[string]string{"Content-Type": "application/json"},
-				fmt.Sprintf(`{"op":"op%d","n%d":"live-%d","val":"exact-%d"}`, idx, idx, idx, idx))
+				fmt.Sprintf(`{"op":"op%d","n%d":"live-%d","val":%d}`, idx, idx, idx, 1000+idx))
 			want := fmt.Sprintf(`{"op":%d}`, idx)
 			if stEq != http.StatusOK || bodyEq != want {
 				t.Fatalf("mask %d equal with noisy field: got (%d, %q), want (200, %q)", idx, stEq, bodyEq, want)
