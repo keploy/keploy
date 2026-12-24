@@ -310,7 +310,7 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 		if orderedOK && orderedOverall == dynamicval.VerdictAppMinted {
 			return dynamicval.VerdictAppMinted, ""
 		}
-		if checkAllPos && posDiffCount == 1 {
+		if checkAllPos && posDiffCount == 1 && orderedUnclear != "json_node_limit" && orderedUnclear != "json_depth_limit" {
 			return dynamicval.VerdictDifferent, "json_array_order_mismatch"
 		}
 		if !allowUnorderedArrays || len(av) <= 1 {
@@ -384,8 +384,8 @@ type mysqlBipartiteEdge struct {
 // most once, immediately refusing any partnerless element on either side, and
 // running Kuhn augmenting-path DFS under two separate deterministic budgets
 // (maxBipartitePairChecks=4,096 pair checks; maxBipartiteDFSSteps=16,384 search
-// steps) and cancellation checks. Never turns budget exhaustion or mismatch
-// into a match.
+// steps) and cancellation checks. Limit exhaustion is reported via limitHit so
+// callers treat exhausted limits as VerdictUnclear rather than refusing.
 func matchBipartiteOutcomes(
 	nR, nL int,
 	pairFn func(ri, lj int) mysqlBipartiteOutcome,
@@ -1130,6 +1130,14 @@ func evaluateUTF8StringPair(ctx context.Context, path, rs, ls string, allowJSON,
 
 // hasSQLInKeyword performs a cheap case-insensitive check for an IN (...)
 // clause so statements without IN never parse SQL during Tier 2.
+func hasSQLValuesKeyword(sqlText string) bool {
+	if len(sqlText) < 12 {
+		return false
+	}
+	upper := strings.ToUpper(sqlText)
+	return strings.Contains(upper, "VALUES")
+}
+
 func hasSQLInKeyword(sqlText string) bool {
 	if len(sqlText) < 6 {
 		return false
@@ -1222,9 +1230,10 @@ func evalInListElemPair(ctx context.Context, path string, rv, lv any, isLiteral 
 // excusedInListDriftPaths returns the set of drift paths in vDrift that belong
 // to a SQL IN / NOT IN tuple whose recorded and live elements match as a
 // multiset (exact O(N) canonical-key stripping with no length cap, then shared
-// matchBipartiteOutcomes on ONLY the remaining unmatched tail when
+// matchBipartiteOutcomesWithLimit on ONLY the remaining unmatched tail when
 // leafEval != nil). Any item with zero matching partners is refused
-// immediately, and a used-up budget never turns "different" into a match.
+// immediately; exhausted work/size limits return VerdictUnclear unless a
+// single positional mismatch is proven before the limit.
 func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, recMap, liveMap map[string]any, inGroups *sqlFieldNames, leafEval mysqlLeafEvaluator) (map[string]struct{}, dynamicval.Verdict, string, string) {
 	if inGroups == nil || len(vDrift) == 0 {
 		return nil, dynamicval.VerdictAppMinted, "", ""
@@ -1322,7 +1331,35 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 					remLive = append(remLive, j)
 				}
 			}
+			singleOrderedInDiff := func() bool {
+				posDiffs := 0
+				for i := range grp {
+					if canceled() {
+						return false
+					}
+					rk, ok1 := canonicalInListElemKey(recVals[i], isLiteral)
+					lk, ok2 := canonicalInListElemKey(liveVals[i], isLiteral)
+					if ok1 && ok2 && rk == lk {
+						continue
+					}
+					p := makePath(grp[i])
+					ev, er := evalInListElemPair(ctx, p, recVals[i], liveVals[i], isLiteral, leafEval)
+					if ev == dynamicval.VerdictUnclear && (er == "json_node_limit" || er == "json_depth_limit") {
+						return false
+					}
+					if ev == dynamicval.VerdictDifferent {
+						posDiffs++
+						if posDiffs >= 2 {
+							return false
+						}
+					}
+				}
+				return posDiffs == 1
+			}
 			if len(remRec) > maxUnorderedListLen {
+				if singleOrderedInDiff() {
+					continue
+				}
 				markGroup(grp, makePath)
 				if overall != dynamicval.VerdictUnclear {
 					overall = dynamicval.VerdictUnclear
@@ -1375,6 +1412,9 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 				}
 			}, canceled)
 			if limitHit {
+				if singleOrderedInDiff() {
+					continue
+				}
 				markGroup(grp, makePath)
 				if overall != dynamicval.VerdictUnclear {
 					overall = dynamicval.VerdictUnclear
@@ -1521,15 +1561,6 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 					remLive = append(remLive, j)
 				}
 			}
-			if len(remRec) > maxUnorderedListLen {
-				markAllRows()
-				if overall != dynamicval.VerdictUnclear {
-					overall = dynamicval.VerdictUnclear
-					unclearPath = makePath(rows[remRec[0]][0])
-					unclearReason = "unordered_limit_exceeded"
-				}
-				continue
-			}
 			evalRowPair := func(ri, lj int) (dynamicval.Verdict, string, int) {
 				rowVerdict := dynamicval.VerdictAppMinted
 				rowReason := ""
@@ -1553,6 +1584,40 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 					}
 				}
 				return rowVerdict, rowReason, diffs
+			}
+			singleOrderedRowDiff := func() bool {
+				posDiffs := 0
+				for ri := range rows {
+					if canceled() {
+						return false
+					}
+					rv, rr, diffs := evalRowPair(ri, ri)
+					if diffs == 0 {
+						continue
+					}
+					if rv == dynamicval.VerdictUnclear && (rr == "json_node_limit" || rr == "json_depth_limit") {
+						return false
+					}
+					if rv == dynamicval.VerdictDifferent {
+						posDiffs++
+						if posDiffs >= 2 {
+							return false
+						}
+					}
+				}
+				return posDiffs == 1
+			}
+			if len(remRec) > maxUnorderedListLen {
+				if singleOrderedRowDiff() {
+					continue
+				}
+				markAllRows()
+				if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearPath = makePath(rows[remRec[0]][0])
+					unclearReason = "unordered_limit_exceeded"
+				}
+				continue
 			}
 			if len(remRec) == 1 {
 				rv, rr, _ := evalRowPair(remRec[0], remLive[0])
@@ -1583,6 +1648,9 @@ func excusedInListDriftPaths(ctx context.Context, vDrift map[string][]string, re
 				}
 			}, canceled)
 			if limitHit {
+				if singleOrderedRowDiff() {
+					continue
+				}
 				markAllRows()
 				if overall != dynamicval.VerdictUnclear {
 					overall = dynamicval.VerdictUnclear
@@ -1887,20 +1955,22 @@ func mysqlRequestMayHaveJSON(req mysql.Request, sqlText string) bool {
 	}
 }
 
-// pickExcusedMySQLMock selects the earliest unused fitting candidate from cands
-// (first testsOwn(m)==true, then the rest if none of the open test's own fit)
-// in recorded order across tiered precedence:
+// pickExcusedMySQLMockWithOpts selects the earliest unused fitting candidate
+// from cands (first testsOwn(m)==true, then the rest if none of the open
+// test's own fit) in recorded order across tiered precedence:
 //   - Tier 2A: pure JSON key-order equivalence (strict array order).
-//   - Tier 2B: pure JSON unordered-array and/or SQL IN (...) list-order
-//     equivalence (1 per-set notice).
-//   - Tier 3A (VerdictAppMinted): dynamicval + JSON + IN-list -- stops scanning
-//     as soon as the first two unused fitting recordings are seen (O(1) on
-//     look-alike pools), with 1 per-set notice only when >=2 candidates fit or
-//     scanning stopped at the candidate evaluation cap with a fit.
+//   - Tier 2B: pure JSON unordered-array, SQL IN (...) list-order, and
+//     multi-row INSERT VALUES row-order equivalence (1 per-set notice).
+//   - Tier 3A (VerdictAppMinted): dynamicval + JSON + IN-list + INSERT rows.
 //   - Tier 3B (VerdictUnclear, only when 0 Tier 3A fits): first unused fitting
 //     recording in recorded order with 1 per-set notice; distinct business
 //     fields (VerdictDifferent) are always refused.
-func pickExcusedMySQLMock(
+//
+// When appMadeOrOrderOnly is true (a repeated equal write checking for an
+// unused own recording before refusing), only testsOwn(m) candidates differing
+// solely by order (Tier 2A/2B) or VerdictAppMinted (Tier 3A) may answer, with
+// one per-set notice; VerdictUnclear and non-own recordings are never served.
+func pickExcusedMySQLMockWithOpts(
 	ctx context.Context,
 	logger *zap.Logger,
 	mockDb integrations.MockMemDb,
@@ -1911,9 +1981,22 @@ func pickExcusedMySQLMock(
 	testsOwn func(*models.Mock) bool,
 	sqlText string,
 	req mysql.Request,
+	appMadeOrOrderOnly bool,
 ) mysqlExcusedPick {
 	if len(cands) == 0 || gate == nil {
 		return mysqlExcusedPick{}
+	}
+	if appMadeOrOrderOnly && testsOwn != nil {
+		ownOnly := make([]*models.Mock, 0, len(cands))
+		for _, m := range cands {
+			if m != nil && testsOwn(m) {
+				ownOnly = append(ownOnly, m)
+			}
+		}
+		if len(ownOnly) == 0 {
+			return mysqlExcusedPick{}
+		}
+		cands = ownOnly
 	}
 
 	// Tier 2A & 2B: pure JSON equivalence (key-order, then unordered arrays)
@@ -1958,6 +2041,7 @@ func pickExcusedMySQLMock(
 		return recSQL != "" && queryHasEmptyMaskedLiteral(sqlStatementIdentity(recSQL), sqlText, m.Noise)
 	}
 	mayHaveInList := hasSQLInKeyword(sqlText)
+	mayHaveRowGroups := hasSQLValuesKeyword(sqlText)
 	if mayHaveJSON {
 		if first, _ := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, false, func(m *models.Mock) bool {
 			if rejectEmptyMaskedQuery(m) {
@@ -1966,14 +2050,17 @@ func pickExcusedMySQLMock(
 			fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, true, false, nil, nil)
 			return fit && v == dynamicval.VerdictAppMinted
 		}); first != nil {
-			return mysqlExcusedPick{mock: first, verdict: dynamicval.VerdictAppMinted}
+			if appMadeOrOrderOnly {
+				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, sqlLogShape(sqlText))
+			}
+			return mysqlExcusedPick{mock: first, verdict: dynamicval.VerdictAppMinted, lookAlike: appMadeOrOrderOnly}
 		}
 	}
-	if mayHaveJSON || mayHaveInList {
+	if mayHaveJSON || mayHaveInList || mayHaveRowGroups {
 		var inPtr *sqlFieldNames
-		if mayHaveInList {
+		if mayHaveInList || mayHaveRowGroups {
 			fn := getFNames()
-			if len(fn.paramInGroups) > 0 || len(fn.litInGroups) > 0 {
+			if len(fn.paramInGroups) > 0 || len(fn.litInGroups) > 0 || len(fn.paramRowGroups) > 0 || len(fn.litRowGroups) > 0 {
 				inPtr = &fn
 			}
 		}
@@ -1985,10 +2072,10 @@ func pickExcusedMySQLMock(
 				fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, mayHaveJSON, true, inPtr, nil)
 				return fit && v == dynamicval.VerdictAppMinted
 			}); first != nil {
-				if lookAlike {
+				if lookAlike || appMadeOrOrderOnly {
 					noticeMySQLDynamicLookAlikeOnce(logger, mockDb, sqlLogShape(sqlText))
 				}
-				return mysqlExcusedPick{mock: first, verdict: dynamicval.VerdictAppMinted, lookAlike: lookAlike}
+				return mysqlExcusedPick{mock: first, verdict: dynamicval.VerdictAppMinted, lookAlike: lookAlike || appMadeOrOrderOnly}
 			}
 		}
 	}
@@ -2271,8 +2358,11 @@ func pickExcusedMySQLMock(
 	}
 
 	pick, decided := evalTier(true)
-	if !decided && testsOwn != nil {
+	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
 		pick, _ = evalTier(false)
+	}
+	if appMadeOrOrderOnly && pick.verdict != dynamicval.VerdictAppMinted {
+		return mysqlExcusedPick{}
 	}
 	if pick.mock != nil {
 		if mem := getMySQLTablePairMemory(mockDb); mem != nil && sqlText != "" && isComQueryOrPrepare {
@@ -2297,7 +2387,7 @@ func pickExcusedMySQLMock(
 		shape := sqlLogShape(sqlText)
 		if pick.verdict == dynamicval.VerdictUnclear {
 			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
-		} else if pick.lookAlike {
+		} else if pick.lookAlike || appMadeOrOrderOnly {
 			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 		}
 	}

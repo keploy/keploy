@@ -98,12 +98,53 @@ func prefilterExactOwnCandidates(req mysql.Request, own []*models.Mock) []*model
 		if !ok || act == nil {
 			return own
 		}
+		actHasAttrOrLegacy := len(act.LegacyParameters) > 0
+		if !actHasAttrOrLegacy {
+			for i := range act.Parameters {
+				if act.Parameters[i].Name != "" {
+					actHasAttrOrLegacy = true
+					break
+				}
+			}
+		}
 		for _, mk := range own {
 			if mk == nil || len(mk.Spec.MySQLRequests) == 0 {
 				continue
 			}
 			exp, ok := mk.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
-			if !ok || exp == nil || len(exp.Parameters) != len(act.Parameters) {
+			if !ok || exp == nil {
+				continue
+			}
+			// Never drop candidates when query attributes (e.g. traceparent) or
+			// legacy parameter layouts may be present: let the full exact-only
+			// matcher inspect statement parameters accurately.
+			if actHasAttrOrLegacy || len(exp.LegacyParameters) > 0 || len(exp.Parameters) != len(act.Parameters) {
+				if actHasAttrOrLegacy || len(exp.LegacyParameters) > 0 {
+					out = append(out, mk)
+					continue
+				}
+				// Different parameter count with possible trailing query attributes on exp.
+				expHasNamed := false
+				for i := range exp.Parameters {
+					if exp.Parameters[i].Name != "" {
+						expHasNamed = true
+						break
+					}
+				}
+				if expHasNamed {
+					out = append(out, mk)
+				}
+				continue
+			}
+			expHasNamed := false
+			for i := range exp.Parameters {
+				if exp.Parameters[i].Name != "" {
+					expHasNamed = true
+					break
+				}
+			}
+			if expHasNamed {
+				out = append(out, mk)
 				continue
 			}
 			match := true
@@ -122,12 +163,44 @@ func prefilterExactOwnCandidates(req mysql.Request, own []*models.Mock) []*model
 					if e, ok := ev.(int64); ok && a != e {
 						match = false
 					}
+				case int32:
+					if e, ok := ev.(int32); ok && a != e {
+						match = false
+					}
+				case int16:
+					if e, ok := ev.(int16); ok && a != e {
+						match = false
+					}
+				case int8:
+					if e, ok := ev.(int8); ok && a != e {
+						match = false
+					}
 				case uint64:
 					if e, ok := ev.(uint64); ok && a != e {
 						match = false
 					}
+				case uint32:
+					if e, ok := ev.(uint32); ok && a != e {
+						match = false
+					}
+				case uint16:
+					if e, ok := ev.(uint16); ok && a != e {
+						match = false
+					}
+				case uint8:
+					if e, ok := ev.(uint8); ok && a != e {
+						match = false
+					}
 				case float64:
 					if e, ok := ev.(float64); ok && a != e {
+						match = false
+					}
+				case float32:
+					if e, ok := ev.(float32); ok && a != e {
+						match = false
+					}
+				case bool:
+					if e, ok := ev.(bool); ok && a != e {
 						match = false
 					}
 				case int:

@@ -44,6 +44,12 @@ func mysqlCommandIsWrite(req mysql.Request, decodeCtx *wire.DecodeContext) bool 
 			return true
 		}
 		sqlText = qp.Query
+	case comStmtPrepare:
+		sp, ok := req.Message.(*mysql.StmtPreparePacket)
+		if !ok || sp == nil {
+			return true
+		}
+		sqlText = sp.Query
 	case comStmtExecute:
 		ep, ok := req.Message.(*mysql.StmtExecutePacket)
 		if !ok || ep == nil {

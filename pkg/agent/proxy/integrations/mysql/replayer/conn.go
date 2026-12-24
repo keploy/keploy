@@ -344,6 +344,7 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 	// 0 lets in, for the dialled server; 1 refuses, for it; 2 lets in,
 	// another server; 3 refuses, another server; 4 unservable.
 	var best [5]*pick
+	var bestMasked [5]*pick
 	for i, m := range candidates {
 		// Only a mock that opens with the greeting can answer the client
 		// from here on: what follows reads the server's next packet at
@@ -356,7 +357,7 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 			if !hr41At(m, idx) {
 				continue
 			}
-			err := matchHanshakeResponse41(ctx, logger, m.Spec.MySQLRequests[idx].PacketBundle, *pkt)
+			usedMaskedUser, err := matchHanshakeResponse41WithNoise(ctx, logger, m.Spec.MySQLRequests[idx].PacketBundle, *pkt, m.Noise)
 			if err != nil {
 				if closest == "" {
 					closest = err.Error()
@@ -376,7 +377,11 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 					rank += 2
 				}
 			}
-			if best[rank] == nil {
+			if usedMaskedUser {
+				if bestMasked[rank] == nil {
+					bestMasked[rank] = &pick{i, idx}
+				}
+			} else if best[rank] == nil {
 				best[rank] = &pick{i, idx}
 			}
 			break
@@ -390,6 +395,14 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 		if p != nil {
 			selected = p
 			break
+		}
+	}
+	if selected == nil {
+		for _, p := range bestMasked {
+			if p != nil {
+				selected = p
+				break
+			}
 		}
 	}
 	selectedIdx, hrIdx := -1, -1

@@ -8,6 +8,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -67,6 +68,25 @@ func mysqlColdCacheRequestKeys(req mysql.Request, decodeCtx *wire.DecodeContext)
 	}
 }
 
+// isMaskedLoginUser reports whether a recorded login username was replaced by
+// secret masking (redaction placeholder or matching the recording's noise
+// patterns). A masked login user is not a literal value to compare.
+func isMaskedLoginUser(u string, noise []string) bool {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return false
+	}
+	if u == "[REDACTED]" || u == "***" {
+		return true
+	}
+	if len(noise) > 0 {
+		if nc := util.NewNoiseChecker(noise); nc != nil && nc.IsNoisy(u) {
+			return true
+		}
+	}
+	return false
+}
+
 type mysqlConnUserSlot struct{}
 
 type mysqlConnUserIndex struct {
@@ -74,6 +94,7 @@ type mysqlConnUserIndex struct {
 	built   bool
 	rev     uint64
 	users   map[string]string // connID -> authenticated HandshakeResponse41.Username
+	masked  map[string]bool   // connID -> HandshakeResponse41.Username was masked by secret masking
 	changed map[string]bool   // connID -> COM_CHANGE_USER or conflicting users seen (fail closed)
 }
 
@@ -82,13 +103,30 @@ func (idx *mysqlConnUserIndex) clear() {
 	idx.built = false
 	idx.rev = 0
 	idx.users = nil
+	idx.masked = nil
 	idx.changed = nil
 	idx.mu.Unlock()
 }
 
-func scanMySQLConnUsers(mockDb integrations.MockMemDb) (map[string]string, map[string]bool) {
+func scanMySQLConnUsers(mockDb integrations.MockMemDb) (map[string]string, map[string]bool, map[string]bool) {
 	users := make(map[string]string)
+	masked := make(map[string]bool)
 	changed := make(map[string]bool)
+	recordUser := func(cid, u string, noise []string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		if isMaskedLoginUser(u, noise) {
+			masked[cid] = true
+			return
+		}
+		if prev, exists := users[cid]; exists && prev != u {
+			changed[cid] = true
+		} else {
+			users[cid] = u
+		}
+	}
 	scan := func(mocks []*models.Mock) {
 		for _, m := range mocks {
 			if m == nil || m.Kind != models.MySQL {
@@ -102,22 +140,10 @@ func scanMySQLConnUsers(mockDb integrations.MockMemDb) (map[string]string, map[s
 				switch pkt := mr.Message.(type) {
 				case *mysql.HandshakeResponse41Packet:
 					if pkt != nil {
-						if u := strings.TrimSpace(pkt.Username); u != "" {
-							if prev, exists := users[cid]; exists && prev != u {
-								changed[cid] = true
-							} else {
-								users[cid] = u
-							}
-						}
+						recordUser(cid, pkt.Username, m.Noise)
 					}
 				case mysql.HandshakeResponse41Packet:
-					if u := strings.TrimSpace(pkt.Username); u != "" {
-						if prev, exists := users[cid]; exists && prev != u {
-							changed[cid] = true
-						} else {
-							users[cid] = u
-						}
-					}
+					recordUser(cid, pkt.Username, m.Noise)
 				case *mysql.ChangeUserPacket, mysql.ChangeUserPacket:
 					changed[cid] = true
 				}
@@ -130,66 +156,74 @@ func scanMySQLConnUsers(mockDb integrations.MockMemDb) (map[string]string, map[s
 	if mocks, err := mockDb.GetSessionMocks(); err == nil { //nolint:staticcheck // Wave-2 union needed to see HandshakeResponse41 without GetStartupMocks
 		scan(mocks)
 	}
-	return users, changed
+	return users, masked, changed
 }
 
-func recordedLoginUserForMock(mockDb integrations.MockMemDb, cand *models.Mock) (string, bool) {
+func recordedLoginUserForMock(mockDb integrations.MockMemDb, cand *models.Mock) (string, bool, bool) {
 	if cand == nil {
-		return "", false
+		return "", false, false
 	}
 	if u := strings.TrimSpace(cand.Spec.Metadata["user"]); u != "" {
-		return u, false
+		if isMaskedLoginUser(u, cand.Noise) {
+			return "", true, false
+		}
+		return u, false, false
 	}
 	if u := strings.TrimSpace(cand.Spec.Metadata["username"]); u != "" {
-		return u, false
+		if isMaskedLoginUser(u, cand.Noise) {
+			return "", true, false
+		}
+		return u, false, false
 	}
 	cid := strings.TrimSpace(cand.Spec.Metadata["connID"])
 	if cid == "" || mockDb == nil {
-		return "", false
+		return "", false, false
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(mockDb, models.MySQL)
 	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev)
 	if !canCache {
 		// Multi-process scoped views (KeptGeneration == false) or non-revisioned
 		// stores never share a kept connID->user map across processes.
-		users, changed := scanMySQLConnUsers(mockDb)
+		users, masked, changed := scanMySQLConnUsers(mockDb)
 		if changed[cid] {
-			return "", true
+			return "", false, true
 		}
-		return users[cid], false
+		return users[cid], masked[cid], false
 	}
 	v, ok := integrations.Keep(mockDb, mysqlConnUserSlot{}, func() any {
 		return &mysqlConnUserIndex{}
 	})
 	if !ok {
-		users, changed := scanMySQLConnUsers(mockDb)
+		users, masked, changed := scanMySQLConnUsers(mockDb)
 		if changed[cid] {
-			return "", true
+			return "", false, true
 		}
-		return users[cid], false
+		return users[cid], masked[cid], false
 	}
 	idx, ok := v.(*mysqlConnUserIndex)
 	if !ok || idx == nil {
-		return "", false
+		return "", false, false
 	}
 	idx.mu.Lock()
 	if idx.built && idx.rev == rev {
 		ambig := idx.changed[cid]
 		u := idx.users[cid]
+		m := idx.masked[cid]
 		idx.mu.Unlock()
 		if ambig {
-			return "", true
+			return "", false, true
 		}
-		return u, false
+		return u, m, false
 	}
 	idx.mu.Unlock()
 
 	// Scan store outside idx.mu to avoid holding the index lock over store calls.
-	users, changed := scanMySQLConnUsers(mockDb)
+	users, masked, changed := scanMySQLConnUsers(mockDb)
 	postRev, postHasRev := integrations.OutsidePoolRevision(mockDb, models.MySQL)
 	if postHasRev && postRev == rev && integrations.KeptGeneration(postRev) {
 		idx.mu.Lock()
 		idx.users = users
+		idx.masked = masked
 		idx.changed = changed
 		idx.rev = postRev
 		idx.built = true
@@ -201,9 +235,9 @@ func recordedLoginUserForMock(mockDb integrations.MockMemDb, cand *models.Mock) 
 		}
 	}
 	if changed[cid] {
-		return "", true
+		return "", false, true
 	}
-	return users[cid], false
+	return users[cid], masked[cid], false
 }
 
 // mysqlColdCacheIdentityMatches enforces strict tenant/database/user isolation
@@ -252,18 +286,22 @@ func mysqlColdCacheIdentityMatches(mockDb integrations.MockMemDb, decodeCtx *wir
 	if candPort != "" && livePort != "" && candPort != livePort {
 		return false
 	}
-	candUser, candAmbig := recordedLoginUserForMock(mockDb, cand)
+	candUser, candMasked, candAmbig := recordedLoginUserForMock(mockDb, cand)
 	if candAmbig {
 		return false
 	}
+	liveMasked := isMaskedLoginUser(liveUser, nil)
 	if liveUser == "" && decodeCtx != nil && decodeCtx.Bound != nil {
-		boundUser, boundAmbig := recordedLoginUserForMock(mockDb, decodeCtx.Bound)
+		boundUser, boundMasked, boundAmbig := recordedLoginUserForMock(mockDb, decodeCtx.Bound)
 		if boundAmbig {
 			return false
 		}
 		liveUser = boundUser
+		liveMasked = liveMasked || boundMasked
 	}
-	if candUser != "" || liveUser != "" {
+	// A login user masked by secret masking on either side is not a literal
+	// value to compare: never refuse when a single masked login fits.
+	if !candMasked && !liveMasked && (candUser != "" || liveUser != "") {
 		if liveUser == "" || candUser == "" || liveUser != candUser {
 			return false
 		}

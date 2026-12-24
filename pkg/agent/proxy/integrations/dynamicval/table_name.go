@@ -783,7 +783,7 @@ func isShortRandomToken(s string) bool {
 
 // hasDifferingLowerWordEdge reports whether a and b both begin or end with
 // different static segments delimited by the SAME separator ('_', '-', '.',
-// ':', '/') — matching-case words (e.g. "cart_<nanoid>" vs "room_<nanoid>",
+// ':', '/') -- matching-case words (e.g. "cart_<nanoid>" vs "room_<nanoid>",
 // "US_<nanoid>" vs "EU_<nanoid>", "a_<nanoid>" vs "b_<nanoid>",
 // "<nanoid>_prod" vs "<nanoid>_staging"), shared-prefix entities ("tenantA" vs
 // "tenantB"), or (for non-standard-length tokens) versions ("v1" vs "v2") and
@@ -860,10 +860,19 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		}
 		return true
 	}
+	hasASCIIVowel := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			switch s[i] | 0x20 {
+			case 'a', 'e', 'i', 'o', 'u', 'y':
+				return true
+			}
+		}
+		return false
+	}
 	if fa, sepA, restA, okA := firstSeg(a); okA {
 		if fb, sepB, restB, okB := firstSeg(b); okB && sepA == sepB {
 			if stdOpaque && sepA != '.' {
-				if isWordEdgePair(fa, fb) && ((wordEdgeCaseStyle(fa) == 1 && len(fa) >= 4 && len(fb) >= 4) ||
+				if isWordEdgePair(fa, fb) && ((wordEdgeCaseStyle(fa) != 0 && len(fa) >= 4 && len(fb) >= 4 && hasASCIIVowel(fa) && hasASCIIVowel(fb)) ||
 					(isStructuredIDRest(restA) && isStructuredIDRest(restB))) {
 					return true
 				}
@@ -875,13 +884,14 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 	if la, sepA, restA, okA := lastSeg(a); okA {
 		if lb, sepB, restB, okB := lastSeg(b); okB && sepA == sepB {
 			if stdOpaque && sepA != '.' {
-				if isWordEdgePair(la, lb) && ((wordEdgeCaseStyle(la) == 1 && len(la) >= 4 && len(lb) >= 4) ||
+				if isWordEdgePair(la, lb) && ((wordEdgeCaseStyle(la) != 0 && len(la) >= 4 && len(lb) >= 4 && hasASCIIVowel(la) && hasASCIIVowel(lb)) ||
 					(isStructuredIDRest(restA) && isStructuredIDRest(restB))) {
 					return true
 				}
-			} else if sepA == '.' || (len(la) >= 2 && len(lb) >= 2 && isWordEdgePair(la, lb)) ||
-				(isShortVersionPiece(la) && isShortVersionPiece(lb)) ||
-				(isPlainASCIIDigits(la) && isPlainASCIIDigits(lb) && len(la) < 5 && len(lb) < 5 && la != lb) {
+			} else if (sepA == '.' && isStaticEdgePair(la, lb)) ||
+				(len(la) >= 2 && len(lb) >= 2 && isWordEdgePair(la, lb)) ||
+				(la != lb && isShortVersionPiece(la) && isShortVersionPiece(lb)) ||
+				(la != lb && isPlainASCIIDigits(la) && isPlainASCIIDigits(lb) && len(la) < 5 && len(lb) < 5) {
 				return true
 			}
 		}

@@ -715,8 +715,8 @@ func sldExactBytes(mock *models.Mock, live *mysql.PacketBundle) bool {
 //     mid-character) is treated as UNCLEAR (served in recorded order with one
 //     per-set notice, matching S24 and EXECUTE BLOB handling);
 //   - valid UTF-8 diffs delegate to dynamicval: VerdictAppMinted serves without
-//     notice, VerdictUnclear serves with one notice, VerdictDifferent (plain
-//     words/numbers/known values) is refused.
+//     notice, and any other differing cut chunk is treated as UNCLEAR (served
+//     with one per-set notice) rather than refusing on a partial chunk.
 func sldAllowsExact(ctx context.Context, mock *models.Mock, live *mysql.PacketBundle, gate *strictGate, baseOpts *dynamicval.Options) (allowed bool, needsNotice bool, reason string) {
 	if sldExactBytes(mock, live) {
 		return true, false, ""
@@ -755,8 +755,9 @@ func sldAllowsExact(ctx context.Context, mock *models.Mock, live *mysql.PacketBu
 			return true, true, r
 		}
 	}
-	// A cut COM_STMT_SEND_LONG_DATA chunk never refuses on its own
-	// (the full reassembled parameter is judged strictly at COM_STMT_EXECUTE).
+	// A cut COM_STMT_SEND_LONG_DATA chunk never refuses on its own: serve
+	// with one per-set notice as Unclear (same-ParameterID chunk boundaries
+	// may split values across packets).
 	return true, true, "long_data_chunk_unclear"
 }
 
