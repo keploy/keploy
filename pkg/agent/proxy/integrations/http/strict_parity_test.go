@@ -1420,8 +1420,7 @@ func TestStreamJSONDiffsMasked_LargeBodyWithLearnedNoise(t *testing.T) {
 		}
 		entries := []learnEntry{{m: m, perTest: true, masked: ln.maskedPath("/item")}}
 		reads := scopeReads{
-			sieve:    newLearnSieve(live, ln),
-			owner:    func(string) bool { return true },
+			sieve:    ln.learnSieveOf(live),
 			answered: func(string) bool { return false },
 			open:     true,
 		}
@@ -1619,7 +1618,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 	{
 		mocks := make([]*models.Mock, 2000)
 		for i := range mocks {
-			mocks[i] = postItem(fmt.Sprintf("p-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"kind":"plain"}`, i), i)
+			mocks[i] = postItem(fmt.Sprintf("p-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"kind":"plain"}`, i), time.Duration(i)*time.Millisecond)
 		}
 		h := newHTTP()
 		db := newViewDb(mocks, nil)
@@ -1637,7 +1636,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 	{
 		mocks := make([]*models.Mock, 2000)
 		for i := range mocks {
-			mk := postItem(fmt.Sprintf("n-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"ts":"t%d"}`, i, i), i)
+			mk := postItem(fmt.Sprintf("n-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"ts":"t%d"}`, i, i), time.Duration(i)*time.Millisecond)
 			mk.Spec.ReqBodyNoise = map[string][]string{"body.ts": {fmt.Sprintf("t%d", i)}}
 			mocks[i] = mk
 		}
@@ -1658,7 +1657,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		pad := strings.Repeat("p", 64<<10)
 		mocks := make([]*models.Mock, 2000)
 		for i := range mocks {
-			mocks[i] = postItem(fmt.Sprintf("k64-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"pad":"%s"}`, i, pad), i)
+			mocks[i] = postItem(fmt.Sprintf("k64-%04d", i), "application/json", fmt.Sprintf(`{"id":%d,"pad":"%s"}`, i, pad), time.Duration(i)*time.Millisecond)
 		}
 		h := newHTTP()
 		db := newViewDb(mocks, nil)
@@ -1678,7 +1677,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		mocks := make([]*models.Mock, 6)
 		for i := range bodies {
 			bodies[i] = buildLargeJSONWithTS(5600<<10, fmt.Sprintf("batch-%d", i), fmt.Sprintf("end-%d", i))
-			mocks[i] = postItem(fmt.Sprintf("bulk-%d", i), "application/json", bodies[i], i)
+			mocks[i] = postItem(fmt.Sprintf("bulk-%d", i), "application/json", bodies[i], time.Duration(i)*time.Millisecond)
 		}
 		h := newHTTP()
 		db := newViewDb(mocks, nil)
