@@ -204,10 +204,10 @@ func TestNoteSuppressedUnderPressureForTC_BoundedMapGrowth(t *testing.T) {
 			t.Fatalf("expected unique name %d to count", i)
 		}
 	}
-	m.mu.Lock()
+	m.droppedMu.Lock()
 	mapLen := len(m.pressureCountedTCNames)
 	orderLen := len(m.pressureCountedTCOrder)
-	m.mu.Unlock()
+	m.droppedMu.Unlock()
 	if mapLen > maxDroppedTCNames || orderLen > maxDroppedTCNames {
 		t.Fatalf("pressureCountedTC map/order grew past bound: map=%d order=%d cap=%d", mapLen, orderLen, maxDroppedTCNames)
 	}

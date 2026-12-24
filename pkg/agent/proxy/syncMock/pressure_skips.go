@@ -152,6 +152,7 @@ func (m *SyncMockManager) NoteSuppressedUnderPressureForTC(name string) bool {
 			delete(m.pressureCountedTCNames, old.name)
 		}
 		k := copy(m.pressureCountedTCOrder, m.pressureCountedTCOrder[1:])
+		m.pressureCountedTCOrder[k] = droppedName{}
 		m.pressureCountedTCOrder = m.pressureCountedTCOrder[:k]
 	}
 	m.suppressedUnderPressure.Add(1)

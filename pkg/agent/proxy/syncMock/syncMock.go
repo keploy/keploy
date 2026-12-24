@@ -6101,7 +6101,7 @@ func (w *Window) Keep() bool {
 }
 
 func (w *Window) isGivenUp() bool {
-	if w == nil {
+	if w == nil || w.m == nil {
 		return false
 	}
 	w.m.mu.Lock()
@@ -6115,7 +6115,7 @@ func (w *Window) isGivenUp() bool {
 // suppression slot atomically on w.m so a concurrent stream drop cannot
 // double-count the same test case. Caller must not hold w.m.mu.
 func (w *Window) reportLossOnce(testName string) {
-	if w == nil {
+	if w == nil || w.m == nil {
 		return
 	}
 	w.lostOnce.Do(func() {
