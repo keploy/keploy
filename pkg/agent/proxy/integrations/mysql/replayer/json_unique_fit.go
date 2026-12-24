@@ -908,8 +908,14 @@ func pickExcusedMySQLMock(
 	}
 
 	// Tier 2A & 2B: pure JSON equivalence (key-order, then unordered arrays).
-	// Skip when COM_QUERY contains no JSON container characters ('{' or '[').
+	// Skip when COM_QUERY contains neither JSON container characters ('{' or '[')
+	// nor query-attribute parameters (which may carry JSON payloads).
 	mayHaveJSON := req.Header == nil || req.Header.Type != comQuery || strings.ContainsAny(sqlText, "{[")
+	if !mayHaveJSON {
+		if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && len(qp.Parameters) > 0 {
+			mayHaveJSON = true
+		}
+	}
 	if mayHaveJSON {
 		if unique, n := pickUniqueExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
 			fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, false, nil)

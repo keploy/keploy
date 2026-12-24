@@ -507,7 +507,9 @@ func mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL string) bool {
 	}
 	if strings.Contains(recSQL, "/*") || strings.Contains(liveSQL, "/*") ||
 		strings.Contains(recSQL, "--") || strings.Contains(liveSQL, "--") ||
-		strings.ContainsRune(recSQL, '#') || strings.ContainsRune(liveSQL, '#') {
+		strings.Contains(recSQL, "//") || strings.Contains(liveSQL, "//") ||
+		strings.ContainsRune(recSQL, '#') || strings.ContainsRune(liveSQL, '#') ||
+		strings.ContainsRune(recSQL, '\\') || strings.ContainsRune(liveSQL, '\\') {
 		return false
 	}
 	n := len(recSQL)
@@ -517,12 +519,7 @@ func mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL string) bool {
 	inQuote := false
 	i := 0
 	for i < n && recSQL[i] == liveSQL[i] {
-		c := recSQL[i]
-		if c == '\\' && inQuote && i+1 < n && recSQL[i+1] == liveSQL[i+1] {
-			i += 2
-			continue
-		}
-		if c == '\'' {
+		if recSQL[i] == '\'' {
 			inQuote = !inQuote
 		}
 		i++

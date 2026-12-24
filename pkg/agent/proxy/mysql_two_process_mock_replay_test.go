@@ -144,8 +144,39 @@ func mysqlWireQueryMock(name, sqlText, info string, at time.Time) *models.Mock {
 //   - Same SQL query returning different answers per process,
 //   - Repeated call on the same process,
 //   - Test runner calling first before either service.
+type mysqlNonKeptRevView struct {
+	integrations.MockMemDb
+	rev uint64
+}
+
+func (v *mysqlNonKeptRevView) OutsidePoolRevision(models.Kind) uint64 { return v.rev }
+
+func (v *mysqlNonKeptRevView) OutsideTestPool(kind models.Kind) ([]*models.Mock, []*models.Mock, bool) {
+	return integrations.OutsideTestPool(v.MockMemDb, kind)
+}
+
+func (v *mysqlNonKeptRevView) IsOutsideTest() bool { return integrations.IsOutsideTest(v.MockMemDb) }
+
+func (v *mysqlNonKeptRevView) ExactServing() bool { return integrations.ExactServing(v.MockMemDb) }
+
+func (v *mysqlNonKeptRevView) ExactMatchingArmed() bool {
+	return integrations.ExactMatching(v.MockMemDb)
+}
+
+func (v *mysqlNonKeptRevView) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	held, moved := integrations.HoldToRound(v.MockMemDb, call)
+	return &mysqlNonKeptRevView{MockMemDb: held, rev: v.rev}, moved
+}
+
+func (v *mysqlNonKeptRevView) MarkCallRound() integrations.CallRound {
+	return integrations.MarkCallRound(v.MockMemDb)
+}
+
 func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
-	const sharedSQL = "SELECT val FROM boot_cfg WHERE k = 'service'"
+	const (
+		sharedSQL = "SELECT val FROM boot_cfg WHERE k = 'service'"
+		runnerSQL = "SELECT val FROM boot_cfg WHERE k = 'runner'"
+	)
 	base := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
 
 	runQuery := func(t *testing.T, db integrations.MockMemDb, connID string, queries []string) []string {
@@ -205,7 +236,7 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 		return infos
 	}
 
-	for _, order := range []string{"svc1_then_svc2", "svc2_then_svc1", "runner_then_svc1_then_svc2"} {
+	for _, order := range []string{"svc1_then_svc2", "svc2_then_svc1", "runner_then_svc1_then_svc2", "distinct_non_kept_revs_both_orders"} {
 		t.Run(order, func(t *testing.T) {
 			fake := &mysqlTwoProcFake{
 				parent:  map[uint32]uint32{},
@@ -238,7 +269,7 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 			mm := NewMockManager(nil, nil, zap.NewNop())
 			defer mm.Close()
 			hs := mysqlWireHandshakeMock("hs-shared", base)
-			mRunner := mysqlWireQueryMock("boot-runner", sharedSQL, "resp-runner", base.Add(time.Millisecond))
+			mRunner := mysqlWireQueryMock("boot-runner", runnerSQL, "resp-runner", base.Add(time.Millisecond))
 			mSvc1 := mysqlWireQueryMock("boot-svc1", sharedSQL, "resp-svc1", base.Add(2*time.Millisecond))
 			mSvc2 := mysqlWireQueryMock("boot-svc2", sharedSQL, "resp-svc2", base.Add(3*time.Millisecond))
 			mm.SetMocksWithWindow(nil, []*models.Mock{hs, mRunner, mSvc1, mSvc2}, models.BaseTime, base.Add(time.Hour))
@@ -248,9 +279,9 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 			svc1DB := &scopedMockDb{MockMemDb: mm, pid: svc1PID, live: true}
 			svc2DB := &scopedMockDb{MockMemDb: mm, pid: svc2PID, live: true}
 
-			assertGot := func(label string, db integrations.MockMemDb, want string) {
+			assertGot := func(label string, db integrations.MockMemDb, query, want string) {
 				// Run 2 identical calls (initial + repeat) to verify keeping-door repeat stays isolated per process.
-				got := runQuery(t, db, label, []string{sharedSQL, sharedSQL})
+				got := runQuery(t, db, label, []string{query, query})
 				for i, g := range got {
 					if !strings.Contains(g, want) {
 						t.Fatalf("%s (%s) call %d got %q, want %q", order, label, i+1, g, want)
@@ -260,15 +291,24 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 
 			switch order {
 			case "svc1_then_svc2":
-				assertGot("svc1", svc1DB, "resp-svc1")
-				assertGot("svc2", svc2DB, "resp-svc2")
+				assertGot("svc1", svc1DB, sharedSQL, "resp-svc1")
+				assertGot("svc2", svc2DB, sharedSQL, "resp-svc2")
 			case "svc2_then_svc1":
-				assertGot("svc2", svc2DB, "resp-svc2")
-				assertGot("svc1", svc1DB, "resp-svc1")
+				assertGot("svc2", svc2DB, sharedSQL, "resp-svc2")
+				assertGot("svc1", svc1DB, sharedSQL, "resp-svc1")
 			case "runner_then_svc1_then_svc2":
-				assertGot("runner", runnerDB, "resp-runner")
-				assertGot("svc1", svc1DB, "resp-svc1")
-				assertGot("svc2", svc2DB, "resp-svc2")
+				assertGot("runner", runnerDB, runnerSQL, "resp-runner")
+				assertGot("svc1", svc1DB, sharedSQL, "resp-svc1")
+				assertGot("svc2", svc2DB, sharedSQL, "resp-svc2")
+			case "distinct_non_kept_revs_both_orders":
+				// INBOX 15:23 store contract: distinct non-kept ElsewhereGeneration
+				// values per view must also bypass caching and stay isolated.
+				nk1 := &mysqlNonKeptRevView{MockMemDb: svc1DB, rev: integrations.ElsewhereGeneration + 100}
+				nk2 := &mysqlNonKeptRevView{MockMemDb: svc2DB, rev: integrations.ElsewhereGeneration + 200}
+				assertGot("nk-svc1", nk1, sharedSQL, "resp-svc1")
+				assertGot("nk-svc2", nk2, sharedSQL, "resp-svc2")
+				assertGot("nk-svc2-again", nk2, sharedSQL, "resp-svc2")
+				assertGot("nk-svc1-again", nk1, sharedSQL, "resp-svc1")
 			}
 		})
 	}
