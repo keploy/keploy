@@ -113,18 +113,21 @@ type KnownSet struct {
 	firstReqOrder  map[uint64]int64
 	firstRespOrder map[uint64]respTimeSpan
 	compactCal     map[uint64]compactCalToken
+	answerDates    map[uint64]struct{}
+	reqDates       map[uint64]struct{}
 	recordedAt     time.Time
 	mergeSeq       int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
-	frozen         atomic.Bool
-	outsideHashes  []uint64
-	recordHashes   []uint64
-	sharedHashes   []uint64
-	tokenKeys      []uint64
-	tokenVals      []uint64
-	respStartKeys  []uint64
-	respStartNanos []int64
+	frozen           atomic.Bool
+	outsideHashes    []uint64
+	recordHashes     []uint64
+	sharedHashes     []uint64
+	answerDateHashes []uint64
+	tokenKeys        []uint64
+	tokenVals        []uint64
+	respStartKeys    []uint64
+	respStartNanos   []int64
 }
 
 // NewKnownSet returns an empty mutable KnownSet.
@@ -154,6 +157,17 @@ func (s *KnownSet) SetRecordedAt(t time.Time) {
 				delete(s.firstReqOrder, h)
 				delete(s.firstRespOrder, h)
 				if f, ok := s.flags[h]; ok {
+					if f&originBitOutside != 0 && f&originBitInbound == 0 {
+						if s.answerDates == nil {
+							s.answerDates = make(map[uint64]struct{})
+						}
+						s.answerDates[h] = struct{}{}
+					} else if f&originBitRecorded != 0 && f&originBitOutside == 0 {
+						if s.reqDates == nil {
+							s.reqDates = make(map[uint64]struct{})
+						}
+						s.reqDates[h] = struct{}{}
+					}
 					if f&originBitInbound != 0 {
 						s.flags[h] = originBitOutside | originBitInbound
 					} else {
@@ -179,6 +193,8 @@ func (s *KnownSet) Reset() {
 	clear(s.firstReqOrder)
 	clear(s.firstRespOrder)
 	clear(s.compactCal)
+	clear(s.answerDates)
+	clear(s.reqDates)
 	s.recordedAt = time.Time{}
 	s.mergeSeq = 0
 	s.mu.Unlock()
@@ -268,8 +284,10 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 		}
 	}
 	var reqFlags map[uint64]uint8
+	var reqDates map[uint64]struct{}
 	if reqSet != nil {
 		reqFlags = reqSet.flags
+		reqDates = reqSet.reqDates
 		if len(reqFlags) > 0 && s.firstReqOrder == nil {
 			s.firstReqOrder = make(map[uint64]int64, len(reqFlags))
 		}
@@ -277,6 +295,10 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 			if reqSet.compactCal != nil {
 				if ct, ok := reqSet.compactCal[h]; ok {
 					if !recClock.IsZero() && isCompactCalNearClock(ct.str(), recClock) {
+						if s.reqDates == nil {
+							s.reqDates = make(map[uint64]struct{})
+						}
+						s.reqDates[h] = struct{}{}
 						continue
 					}
 					if recClock.IsZero() {
@@ -292,12 +314,30 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 				s.firstReqOrder[h] = reqOrder
 			}
 		}
+		if len(reqDates) > 0 {
+			if s.reqDates == nil {
+				s.reqDates = make(map[uint64]struct{}, len(reqDates))
+			}
+			for h := range reqDates {
+				s.reqDates[h] = struct{}{}
+			}
+		}
 	}
 	if respSet != nil {
 		for h, f := range respSet.flags {
 			if respSet.compactCal != nil {
 				if ct, ok := respSet.compactCal[h]; ok {
 					if !recClock.IsZero() && isCompactCalNearClock(ct.str(), recClock) {
+						if f&originBitOutside != 0 {
+							_, echoedFlag := reqFlags[h]
+							_, echoedDate := reqDates[h]
+							if !echoedFlag && !echoedDate {
+								if s.answerDates == nil {
+									s.answerDates = make(map[uint64]struct{})
+								}
+								s.answerDates[h] = struct{}{}
+							}
+						}
 						continue
 					}
 					if recClock.IsZero() {
@@ -354,6 +394,20 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 				} else if prev != epH {
 					s.tokenEndpoints[tokH] = 0
 				}
+			}
+		}
+		if len(respSet.answerDates) > 0 {
+			for h := range respSet.answerDates {
+				if _, echoedFlag := reqFlags[h]; echoedFlag {
+					continue
+				}
+				if _, echoedDate := reqDates[h]; echoedDate {
+					continue
+				}
+				if s.answerDates == nil {
+					s.answerDates = make(map[uint64]struct{}, len(respSet.answerDates))
+				}
+				s.answerDates[h] = struct{}{}
 			}
 		}
 	}
@@ -455,6 +509,14 @@ func (s *KnownSet) Freeze() {
 		}
 	}
 
+	var answerDates []uint64
+	if len(s.answerDates) > 0 {
+		answerDates = make([]uint64, 0, len(s.answerDates))
+		for h := range s.answerDates {
+			answerDates = append(answerDates, h)
+		}
+	}
+
 	// Release mutable build maps before sorting so peak memory stays lean.
 	s.flags = nil
 	s.firstMockHash = nil
@@ -462,14 +524,18 @@ func (s *KnownSet) Freeze() {
 	s.firstReqOrder = nil
 	s.firstRespOrder = nil
 	s.compactCal = nil
+	s.answerDates = nil
+	s.reqDates = nil
 	s.recordedAt = time.Time{}
 
 	slices.Sort(outside)
 	slices.Sort(recorded)
 	slices.Sort(shared)
+	slices.Sort(answerDates)
 	s.outsideHashes = outside
 	s.recordHashes = recorded
 	s.sharedHashes = shared
+	s.answerDateHashes = answerDates
 	s.frozen.Store(true)
 }
 
@@ -529,12 +595,77 @@ func (s *KnownSet) AddInbound(v string) {
 	s.addBit(v, originBitOutside|originBitInbound)
 }
 
+func (s *KnownSet) addAnswerDate(v string) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	h, _, _, ok := hashKnownValue(v)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.answerDates == nil {
+			s.answerDates = make(map[uint64]struct{})
+		}
+		s.answerDates[h] = struct{}{}
+	}
+	s.mu.Unlock()
+}
+
+func (s *KnownSet) addRequestDate(v string) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	h, _, _, ok := hashKnownValue(v)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.reqDates == nil {
+			s.reqDates = make(map[uint64]struct{})
+		}
+		s.reqDates[h] = struct{}{}
+	}
+	s.mu.Unlock()
+}
+
+func (s *KnownSet) addRawMarkerBit(key string, bit uint8) {
+	if s == nil || s.frozen.Load() || key == "" {
+		return
+	}
+	h := hashStringASCIIFold(key)
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.flags == nil {
+			s.flags = make(map[uint64]uint8)
+		}
+		s.flags[h] |= bit
+	}
+	s.mu.Unlock()
+}
+
 func (s *KnownSet) addRecordedBit(v string, bit uint8) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
-	if isTimestampOrDateScalar(trimmed) {
+	if isDateOrTimestampOnlyScalar(trimmed) {
+		if bit&originBitOutside != 0 {
+			s.addAnswerDate(trimmed)
+		} else if bit&originBitRecorded != 0 {
+			s.addRequestDate(trimmed)
+		}
+		return
+	}
+	if isEphemeralContainerAddressToken(trimmed) {
+		if pk, bk, ok := ephemeralPodDeploymentKeys(trimmed); ok {
+			s.addRawMarkerBit(pk, bit)
+			if bk != "" {
+				s.addRawMarkerBit(bk, bit)
+			}
+		}
 		return
 	}
 	h, canonical, hasCanon, ok := hashKnownValue(trimmed)
@@ -545,6 +676,17 @@ func (s *KnownSet) addRecordedBit(v string, bit uint8) {
 	s.mu.Lock()
 	if !s.frozen.Load() {
 		if isCompactCal && !s.recordedAt.IsZero() && isCompactCalNearClock(trimmed, s.recordedAt) {
+			if bit&originBitOutside != 0 {
+				if s.answerDates == nil {
+					s.answerDates = make(map[uint64]struct{})
+				}
+				s.answerDates[h] = struct{}{}
+			} else if bit&originBitRecorded != 0 {
+				if s.reqDates == nil {
+					s.reqDates = make(map[uint64]struct{})
+				}
+				s.reqDates[h] = struct{}{}
+			}
 			s.mu.Unlock()
 			return
 		}
@@ -593,12 +735,14 @@ func (s *KnownSet) AddOutgoingRequest(v string) {
 // decoded SQL/Mongo cell) in FromOutside and InRecordedSet, skipping short
 // scalars (< 6 bytes), over-long values, and recording timestamps/dates so
 // response Date headers and SQL date columns never poison timestamp matching.
+// Skipped dates are recorded in answerDates for SameClockDistance, and skipped
+// pod hostnames record their Deployment prefix marker.
 func (s *KnownSet) AddAnswerScalar(v string) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
-	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen || isTimestampOrDateScalar(trimmed) {
+	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen {
 		return
 	}
 	s.AddAnswer(trimmed)
@@ -611,7 +755,7 @@ func (s *KnownSet) AddRequestScalar(v string) {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
-	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen || isTimestampOrDateScalar(trimmed) {
+	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen {
 		return
 	}
 	s.AddRequest(trimmed)
@@ -702,7 +846,43 @@ func (s *KnownSet) AddRecorded(mockName, v string) {
 		return
 	}
 	trimmed := trimASCIIWhitespace(v)
-	if isTimestampOrDateScalar(trimmed) {
+	if isDateOrTimestampOnlyScalar(trimmed) {
+		return
+	}
+	if isEphemeralContainerAddressToken(trimmed) {
+		if pk, bk, ok := ephemeralPodDeploymentKeys(trimmed); ok {
+			var mh uint64
+			if mockName != "" {
+				mh = hashStringASCIIFold(mockName)
+			}
+			s.mu.Lock()
+			if !s.frozen.Load() {
+				if s.flags == nil {
+					s.flags = make(map[uint64]uint8)
+				}
+				recordMarker := func(key string) {
+					th := hashStringASCIIFold(key)
+					s.flags[th] |= originBitRecorded
+					if mockName == "" {
+						s.flags[th] |= originBitLegacyShared
+						return
+					}
+					if s.firstMockHash == nil {
+						s.firstMockHash = make(map[uint64]uint64)
+					}
+					if prev, seen := s.firstMockHash[th]; !seen {
+						s.firstMockHash[th] = mh
+					} else if prev != mh {
+						s.flags[th] |= originBitLegacyShared
+					}
+				}
+				recordMarker(pk)
+				if bk != "" {
+					recordMarker(bk)
+				}
+			}
+			s.mu.Unlock()
+		}
 		return
 	}
 	h, canonical, hasCanon, ok := hashKnownValue(trimmed)
@@ -771,13 +951,16 @@ func (s *KnownSet) AddInboundTokensFromText(text string) {
 
 // AddAnswerTokensFromText extracts tokens from recorded answer text (response
 // bodies, headers, DB rows, broker messages) with no size cap and marks them
-// in both FromOutside and InRecordedSet.
+// in both FromOutside and InRecordedSet. Skipped calendar dates and timestamps
+// are recorded separately in answerDates for SameClockDistance only.
 func (s *KnownSet) AddAnswerTokensFromText(text string) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
-	extractKnownTokens(text, true, func(tok string) {
+	extractKnownTokensWithSkippedDates(text, true, func(tok string) {
 		s.AddAnswer(tok)
+	}, func(dateTok string) {
+		s.addAnswerDate(dateTok)
 	})
 }
 
@@ -787,8 +970,10 @@ func (s *KnownSet) AddRequestTokensFromText(text string) {
 	if s == nil || s.frozen.Load() || text == "" {
 		return
 	}
-	extractKnownTokens(text, true, func(tok string) {
+	extractKnownTokensWithSkippedDates(text, true, func(tok string) {
 		s.AddRequest(tok)
+	}, func(dateTok string) {
+		s.addRequestDate(dateTok)
 	})
 }
 
@@ -855,6 +1040,29 @@ func (s *KnownSet) AnsweredBefore(v string, at time.Time) bool {
 		}
 	}
 	return false
+}
+
+// IsAnswerDate reports whether v is a calendar date, period, or timestamp seen
+// in a non-echoed recorded answer. Consulted only by SameClockDistance, never
+// by MatchValueVerdict.
+func (s *KnownSet) IsAnswerDate(v string) bool {
+	if s == nil {
+		return false
+	}
+	h, _, _, ok := hashKnownValue(v)
+	if !ok {
+		return false
+	}
+	if s.frozen.Load() {
+		return containsSortedUint64(s.answerDateHashes, h)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return containsSortedUint64(s.answerDateHashes, h)
+	}
+	_, exists := s.answerDates[h]
+	return exists
 }
 
 // FromOutside reports whether v (or its canonical dashless UUID form) appeared
@@ -1170,11 +1378,10 @@ func isTokenSplitByte(c byte) bool {
 	return false
 }
 
-// isFollowedByTimeOfDay reports whether text[pos:] begins with " HH:MM:SS"
-// (e.g. a SQL/Python space-separated datetime "2026-12-23 10:00:00"), so we
-// do NOT split the date prefix off as a standalone known plain date that would
-// poison same-day "today" matching across multiple recorded mocks.
-func isFollowedByTimeOfDay(text string, pos int) bool {
+// isFollowedByTimeOfDayWithSeconds reports whether text[pos:] begins with
+// " HH:MM:SS" (e.g. a SQL/Python space-separated datetime
+// "2026-12-23 10:00:00").
+func isFollowedByTimeOfDayWithSeconds(text string, pos int) bool {
 	if pos+9 > len(text) || text[pos] != ' ' {
 		return false
 	}
@@ -1187,6 +1394,17 @@ func isFollowedByTimeOfDay(text string, pos int) bool {
 		t[5] == ':' &&
 		t[6] >= '0' && t[6] <= '9' &&
 		t[7] >= '0' && t[7] <= '9'
+}
+
+// isFollowedByTimeOfDay reports whether text[pos:] begins with " HH:MM" or
+// " HH:MM:SS" (e.g. "2026-12-23 10:00:00" or "2026-12-25 09:00"), so we do
+// NOT split the date prefix off as a standalone known plain date that would
+// poison same-day "today" matching across multiple recorded mocks.
+func isFollowedByTimeOfDay(text string, pos int) bool {
+	if pos >= len(text) || text[pos] != ' ' {
+		return false
+	}
+	return isFollowedByTimeOfDayWithSeconds(text, pos) || timeOfDaySuffixLen(text[pos+1:]) > 0
 }
 
 func trimASCIIWhitespace(v string) string {
@@ -1237,10 +1455,14 @@ const (
 // percent-encoded tokens, JWT claims, Pub/Sub push payloads, and nested
 // JSON-in-JSON payloads are captured in one streaming pass.
 func extractKnownTokens(text string, skipTimestamps bool, emit func(tok string)) {
-	extractKnownTokensDepth(text, skipTimestamps, 0, emit)
+	extractKnownTokensDepth(text, skipTimestamps, 0, emit, nil)
 }
 
-func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit func(tok string)) {
+func extractKnownTokensWithSkippedDates(text string, skipTimestamps bool, emit func(tok string), emitSkippedDate func(tok string)) {
+	extractKnownTokensDepth(text, skipTimestamps, 0, emit, emitSkippedDate)
+}
+
+func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string)) {
 	i := 0
 	n := len(text)
 	for i < n {
@@ -1271,30 +1493,39 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 			for i < n && !isTokenSplitByte(text[i]) && text[i] != '\\' {
 				i++
 			}
+			full := text[start:i]
 			if !skipTimestamps {
-				emit(text[start:i])
+				emit(full)
+			} else if emitSkippedDate != nil {
+				emitSkippedDate(full)
 			}
 			continue
 		}
-		emitSingleTokenDepth(tok, skipTimestamps, depth, emit)
+		emitSingleTokenDepth(tok, skipTimestamps, depth, emit, emitSkippedDate)
 		if strings.IndexByte(tok, '%') >= 0 {
 			if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok {
-				emitSingleTokenDepth(decoded, skipTimestamps, depth, emit)
+				emitSingleTokenDepth(decoded, skipTimestamps, depth, emit, emitSkippedDate)
 			}
 		}
 	}
 }
 
-func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(tok string)) {
+func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string)) {
 	if len(tok) < 6 {
+		if skipTimestamps && emitSkippedDate != nil && len(tok) >= 3 && (isBareCalendarYear(tok) || isEnglishMonthName(tok)) {
+			emitSkippedDate(tok)
+		}
 		return
 	}
 	if len(tok) <= MaxJWTLen {
 		if skipTimestamps && isTimestampOrDateToken(tok) {
+			if emitSkippedDate != nil {
+				emitSkippedDate(tok)
+			}
 			return
 		}
 		emit(tok)
-		emitEmbeddedSegments(tok, skipTimestamps, emit)
+		emitEmbeddedSegments(tok, skipTimestamps, emit, emitSkippedDate)
 		// MySQL / SQL 0x<32-hex> binary UUID literal.
 		if len(tok) == 34 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') && isAllASCIIHex(tok[2:]) {
 			emit(tok[2:])
@@ -1304,7 +1535,7 @@ func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(
 		scanEmbeddedUUIDs(tok, emit)
 	}
 	if depth == 0 && len(tok) <= maxDecodeInputBytes {
-		decodeJWTOrBase64JSON(tok, skipTimestamps, emit)
+		decodeJWTOrBase64JSON(tok, skipTimestamps, emit, emitSkippedDate)
 	}
 }
 
@@ -1348,14 +1579,14 @@ func scanEmbeddedUUIDs(s string, emit func(tok string)) {
 // middle payload segment (a.b.c) or a base64/base64url token that decodes to
 // a JSON object or array (capped at maxDecodePayloadBytes), and indexes tokens
 // inside the decoded JSON text.
-func decodeJWTOrBase64JSON(tok string, skipTimestamps bool, emit func(tok string)) {
+func decodeJWTOrBase64JSON(tok string, skipTimestamps bool, emit func(tok string), emitSkippedDate func(tok string)) {
 	// 1. JWT: header.payload.signature (exactly 2 dots).
 	if dot1 := strings.IndexByte(tok, '.'); dot1 >= 4 {
 		rest := tok[dot1+1:]
 		if dot2 := strings.IndexByte(rest, '.'); dot2 >= 4 && strings.IndexByte(rest[dot2+1:], '.') < 0 {
 			payload := rest[:dot2]
 			if dec, ok := decodeBase64SegmentBounded(payload); ok && looksLikeJSONObjectOrArray(dec) && json.Valid(dec) {
-				extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit)
+				extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit, emitSkippedDate)
 			}
 			return
 		}
@@ -1374,7 +1605,7 @@ func decodeJWTOrBase64JSON(tok string, skipTimestamps bool, emit func(tok string
 		return
 	}
 	if dec, ok := decodeBase64SegmentBounded(tok); ok && looksLikeJSONObjectOrArray(dec) && json.Valid(dec) {
-		extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit)
+		extractKnownTokensDepth(string(dec), skipTimestamps, 1, emit, emitSkippedDate)
 	}
 }
 
@@ -1478,15 +1709,15 @@ func isTimestampOrDateToken(tok string) bool {
 	return fmtKind != tsFormatNone && fmtKind != tsFormatUnixNano
 }
 
-func isDateOrTimestampOnlyScalar(s string) bool {
+func isTemplateExcludedDateScalar(s string) bool {
 	if isTimestampOrDateToken(s) {
 		return true
 	}
-	// Space-separated SQL/Python datetimes ("2026-12-23 10:00:00",
+	// Space-separated SQL/Python datetimes with seconds ("2026-12-23 10:00:00",
 	// "2026.12.23 10:00:00", "23-Dec-2026 10:00:00", "1/2/2027 10:00:00",
 	// "12/25/2026 10:00:00", "25-12-2026 10:00:00", "2026/12/25 10:00:00").
 	for idx := 8; idx <= 11 && idx+9 <= len(s); idx++ {
-		if (s[idx] == ' ' || s[idx] == 'T') && isKnownSetSkippedDate(s[:idx]) && isFollowedByTimeOfDay(" "+s[idx+1:], 0) {
+		if (s[idx] == ' ' || s[idx] == 'T') && isKnownSetSkippedDate(s[:idx]) && isFollowedByTimeOfDayWithSeconds(" "+s[idx+1:], 0) {
 			return true
 		}
 	}
@@ -1501,11 +1732,20 @@ func isDateOrTimestampOnlyScalar(s string) bool {
 	return false
 }
 
-func isTimestampOrDateScalar(s string) bool {
-	return isDateOrTimestampOnlyScalar(s) || isEphemeralContainerAddressToken(s)
+func isDateOrTimestampOnlyScalar(s string) bool {
+	if isTemplateExcludedDateScalar(s) {
+		return true
+	}
+	// Space/T-separated date + HH:MM without seconds (e.g. "2026-12-25 09:00").
+	for idx := 8; idx <= 11 && idx+6 <= len(s); idx++ {
+		if (s[idx] == ' ' || s[idx] == 'T') && isKnownSetSkippedDate(s[:idx]) && timeOfDaySuffixLen(s[idx+1:]) == len(s)-(idx+1) {
+			return true
+		}
+	}
+	return false
 }
 
-func emitEmbeddedSegments(tok string, skipTimestamps bool, emit func(tok string)) {
+func emitEmbeddedSegments(tok string, skipTimestamps bool, emit func(tok string), emitSkippedDate func(tok string)) {
 	if strings.IndexByte(tok, '/') >= 0 {
 		start := 0
 		for i := 0; i <= len(tok); i++ {
@@ -1514,6 +1754,8 @@ func emitEmbeddedSegments(tok string, skipTimestamps bool, emit func(tok string)
 				if len(seg) >= 6 {
 					if !skipTimestamps || !isTimestampOrDateToken(seg) {
 						emit(seg)
+					} else if emitSkippedDate != nil {
+						emitSkippedDate(seg)
 					}
 					emitPrefixSuffixInner(seg, skipTimestamps, emit)
 				}

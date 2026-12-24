@@ -501,6 +501,149 @@ var additionalNumericDateLayouts = [9]string{
 	"2006.1.2",
 }
 
+type calendarYMD struct {
+	y int
+	m time.Month
+	d int
+}
+
+type calendarYMDPair struct {
+	rec  calendarYMD
+	live calendarYMD
+}
+
+// collectConsistentClockDayPairs returns the deduplicated set of
+// (recDay, liveDay) calendar dates observed across UTC, recAt's zone,
+// extraLoc, and all commonUTCOffsets (at most a handful of distinct pairs).
+func collectConsistentClockDayPairs(recAt, now time.Time, extraLoc *time.Location) []calendarYMDPair {
+	if recAt.IsZero() || now.IsZero() {
+		return nil
+	}
+	var pairs [8]calendarYMDPair
+	n := 0
+	add := func(recT, liveT time.Time) {
+		p := calendarYMDPair{
+			rec:  calendarYMD{recT.Year(), recT.Month(), recT.Day()},
+			live: calendarYMD{liveT.Year(), liveT.Month(), liveT.Day()},
+		}
+		for i := 0; i < n; i++ {
+			if pairs[i] == p {
+				return
+			}
+		}
+		if n < len(pairs) {
+			pairs[n] = p
+			n++
+		}
+	}
+	add(recAt.UTC(), now.UTC())
+	recLoc := recAt.Location()
+	if recLoc != nil && recLoc != time.UTC {
+		add(recAt.In(recLoc), now.In(recLoc))
+	}
+	if extraLoc != nil && extraLoc != time.UTC && extraLoc != recLoc {
+		add(recAt.In(extraLoc), now.In(extraLoc))
+	}
+	for _, loc := range commonUTCOffsets {
+		if loc == time.UTC {
+			continue
+		}
+		add(recAt.In(loc), now.In(loc))
+	}
+	if recLoc != now.Location() {
+		add(recAt, now)
+	}
+	out := make([]calendarYMDPair, n)
+	copy(out, pairs[:n])
+	return out
+}
+
+type todayDatePairKey struct {
+	rec  string
+	live string
+}
+
+type todayDatePairCache struct {
+	ready     bool
+	recAt     time.Time
+	now       time.Time
+	extraLoc  *time.Location
+	fieldName string
+	pairs     map[todayDatePairKey]struct{}
+	recToLive map[string][]string
+}
+
+var plainDateTodayLayouts = [6]string{
+	"2006-01-02",
+	"02/01/2006",
+	"2006.01.02",
+	"02.01.2006",
+	"02-Jan-2006",
+	"2006-Jan-02",
+}
+
+func (c *todayDatePairCache) init() {
+	c.ready = true
+	dayPairs := collectConsistentClockDayPairs(c.recAt, c.now, c.extraLoc)
+	if len(dayPairs) == 0 {
+		return
+	}
+	allowCompact := !isNonCalendarFieldName(c.fieldName)
+	c.pairs = make(map[todayDatePairKey]struct{}, len(dayPairs)*16)
+	c.recToLive = make(map[string][]string, len(dayPairs)*16)
+	addPair := func(rs, ls string) {
+		k := todayDatePairKey{rec: rs, live: ls}
+		if _, dup := c.pairs[k]; dup {
+			return
+		}
+		c.pairs[k] = struct{}{}
+		c.recToLive[rs] = append(c.recToLive[rs], ls)
+	}
+	for _, dp := range dayPairs {
+		rt := time.Date(dp.rec.y, dp.rec.m, dp.rec.d, 0, 0, 0, 0, time.UTC)
+		lt := time.Date(dp.live.y, dp.live.m, dp.live.d, 0, 0, 0, 0, time.UTC)
+		for _, layout := range plainDateTodayLayouts {
+			addPair(strings.ToLower(rt.Format(layout)), strings.ToLower(lt.Format(layout)))
+		}
+		if allowCompact {
+			addPair(rt.Format("20060102"), lt.Format("20060102"))
+		}
+		for _, layout := range additionalNumericDateLayouts {
+			addPair(rt.Format(layout), lt.Format(layout))
+		}
+	}
+}
+
+func (c *todayDatePairCache) matchPair(recVal, liveVal string) bool {
+	if c.recAt.IsZero() || c.now.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > 11 || len(liveVal) > 11 {
+		return false
+	}
+	if !c.ready {
+		c.init()
+	}
+	if len(c.pairs) == 0 {
+		return false
+	}
+	_, ok := c.pairs[todayDatePairKey{rec: strings.ToLower(recVal), live: strings.ToLower(liveVal)}]
+	return ok
+}
+
+func (c *todayDatePairCache) matchEmbedded(sub, otherVal string) bool {
+	if c.recAt.IsZero() || c.now.IsZero() || len(sub) < 8 || len(sub) > 11 {
+		return false
+	}
+	if !c.ready {
+		c.init()
+	}
+	lives := c.recToLive[strings.ToLower(sub)]
+	for _, lv := range lives {
+		if containsBoundedDateToken(otherVal, lv, true) {
+			return true
+		}
+	}
+	return false
+}
+
 // isBothTodayPlainDatePair reports whether recVal and liveVal share a valid
 // plain calendar date format and equal today of opts.RecordedAt and now under
 // one consistent timezone. Compact YYYYMMDD dates are excluded for non-calendar
@@ -516,27 +659,44 @@ func isBothTodayPlainDatePair(recVal, liveVal string, opts Options) bool {
 	} else {
 		origNowLoc = now.Location()
 	}
+	dayPairs := collectConsistentClockDayPairs(opts.RecordedAt, now, origNowLoc)
+	if len(dayPairs) == 0 {
+		return false
+	}
 	recDK := plainDateKind(recVal)
 	liveDK := plainDateKind(liveVal)
 	if recDK != plainDateNone && recDK == liveDK {
 		if recDK == plainDateCompact && isNonCalendarFieldName(opts.FieldName) {
 			return false
 		}
-		if isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc) {
-			return true
+		if layout := recDK.layout(); layout != "" {
+			for _, dp := range dayPairs {
+				rt := time.Date(dp.rec.y, dp.rec.m, dp.rec.d, 0, 0, 0, 0, time.UTC)
+				lt := time.Date(dp.live.y, dp.live.m, dp.live.d, 0, 0, 0, 0, time.UTC)
+				if strings.EqualFold(recVal, rt.Format(layout)) && strings.EqualFold(liveVal, lt.Format(layout)) {
+					return true
+				}
+			}
+		}
+		// Only 02/01/2006 (plainDateDMY) overlaps with additionalNumericDateLayouts
+		// (US 01/02/2006 when day <= 12).
+		if recDK != plainDateDMY {
+			return false
 		}
 	}
 	if !isAdditionalNumericDate(recVal) || !isAdditionalNumericDate(liveVal) {
 		return false
 	}
-	return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+	for _, dp := range dayPairs {
+		rt := time.Date(dp.rec.y, dp.rec.m, dp.rec.d, 0, 0, 0, 0, time.UTC)
+		lt := time.Date(dp.live.y, dp.live.m, dp.live.d, 0, 0, 0, 0, time.UTC)
 		for _, layout := range additionalNumericDateLayouts {
-			if recVal == recT.Format(layout) && liveVal == liveT.Format(layout) {
+			if recVal == rt.Format(layout) && liveVal == lt.Format(layout) {
 				return true
 			}
 		}
-		return false
-	})
+	}
+	return false
 }
 
 func parseCompactCalendarDate(s string) (time.Time, bool) {
@@ -868,7 +1028,7 @@ func parseEnglishMonthName(s string) (int, monthNameStyle, monthCaseStyle, bool)
 
 func isCalendarUnitWord(w string) bool {
 	switch w {
-	case "year", "quarter", "qtr", "month", "mm", "week", "day", "dd", "mday":
+	case "year", "quarter", "qtr", "month", "mm", "week", "day", "dd", "mday", "date", "period":
 		return true
 	}
 	return false
@@ -876,11 +1036,12 @@ func isCalendarUnitWord(w string) bool {
 
 // isNonCalendarFieldName reports whether fieldName denotes a price, cost,
 // amount, total, limit, max, min, count, rate, qty, "per" before a calendar
-// unit, or an identifier ending in id, no, or number, where new calendar period
+// unit, or an identifier ending in id, no, or number, where calendar period
 // and compact-date rules do not apply. A calendar unit directly before
-// "no"/"number" (e.g. monthNumber, week_no) or as the last word after
-// "min"/"max" (e.g. maxYear, minMonth) remains a calendar field unless another
-// disqualifier applies.
+// "id"/"no"/"number" (e.g. month_id, period_id, monthNumber, week_no) or as
+// the last word after a metric qualifier (e.g. maxYear, minMonth, rate_month,
+// price_month, cost_month) remains a calendar field unless another
+// disqualifier such as "per" before a calendar unit applies.
 func isNonCalendarFieldName(fieldName string) bool {
 	leaf := leafFieldName(fieldName)
 	if leaf == "" {
@@ -892,18 +1053,14 @@ func isNonCalendarFieldName(fieldName string) bool {
 	}
 	last := words[len(words)-1]
 	switch last {
-	case "id":
-		return true
-	case "no", "number":
+	case "id", "no", "number":
 		if len(words) < 2 || !isCalendarUnitWord(words[len(words)-2]) {
 			return true
 		}
 	}
 	for i, w := range words {
 		switch w {
-		case "price", "cost", "amount", "total", "limit", "count", "rate", "qty":
-			return true
-		case "max", "min":
+		case "price", "cost", "amount", "total", "limit", "count", "rate", "qty", "max", "min":
 			if !isCalendarUnitWord(last) {
 				return true
 			}
@@ -1554,23 +1711,9 @@ func sameCalendarDayDistanceInClock(recDate, liveDate, recT, liveT time.Time, ma
 }
 
 func sameCalendarDayDistance(recDate, liveDate, recAt, now time.Time, extraLoc *time.Location, maxDays int) bool {
-	checkLoc := func(recT, liveT time.Time) bool {
+	return matchConsistentClock(recAt, now, extraLoc, func(recT, liveT time.Time) bool {
 		return sameCalendarDayDistanceInClock(recDate, liveDate, recT, liveT, maxDays)
-	}
-	if checkLoc(recAt.UTC(), now.UTC()) {
-		return true
-	}
-	recLoc := recAt.Location()
-	if recLoc != nil && recLoc != time.UTC && checkLoc(recAt.In(recLoc), now.In(recLoc)) {
-		return true
-	}
-	if extraLoc != nil && extraLoc != time.UTC && extraLoc != recLoc && checkLoc(recAt.In(extraLoc), now.In(extraLoc)) {
-		return true
-	}
-	if recLoc != now.Location() && checkLoc(recAt, now) {
-		return true
-	}
-	return false
+	})
 }
 
 func isISODateTimeFormat(f tsFormat) bool {
@@ -1586,8 +1729,10 @@ func isISODateTimeFormat(f tsFormat) bool {
 // ISO/slash/dot/named date, or ISO/SQL date-time cut to the calendar day) that
 // stand the exact same distance (or both first/last period of their clock's
 // year/month) from opts.RecordedAt and replay now under one consistent
-// timezone, when the clock moved by at least one period/day, opts.FieldName is
-// not a non-calendar field, and live is not known in this test.
+// timezone, when the clock moved by at least one period/day and live is not
+// known in this test. Non-calendar field-name exclusions apply only to
+// calendar-period and compact YYYYMMDD forms, never to ISO/slash/dot/named
+// dates or ISO/SQL date-times.
 func SameClockDistance(recorded, live string, opts Options) bool {
 	if recorded == "" || live == "" || recorded == live {
 		return false
@@ -1598,10 +1743,8 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 	if opts.RecordedAt.IsZero() {
 		return false
 	}
-	if isNonCalendarFieldName(opts.FieldName) {
-		return false
-	}
 	if (opts.IsKnownValue != nil && opts.IsKnownValue(live)) ||
+		(opts.IsKnownDate != nil && opts.IsKnownDate(live)) ||
 		(opts.WasAnsweredBefore != nil && opts.WasAnsweredBefore(live, opts.RecordedAt)) {
 		return false
 	}
@@ -1626,6 +1769,9 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 	recDK := plainDateKind(recorded)
 	liveDK := plainDateKind(live)
 	if recDK != plainDateNone && recDK == liveDK {
+		if recDK == plainDateCompact && isNonCalendarFieldName(opts.FieldName) {
+			return false
+		}
 		layout := recDK.layout()
 		if recDate, err1 := time.Parse(layout, recorded); err1 == nil {
 			if liveDate, err2 := time.Parse(layout, live); err2 == nil {
