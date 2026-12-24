@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -1176,6 +1177,18 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 			usedExistingBinding: binSess.usedExistingBinding,
 		}
 	}
+	if matchAMQP091Frames(binSess, recPrep.raw, livePrep.raw) {
+		return dynamicMatchResult{
+			matched:             true,
+			bindings:            binSess.bindings,
+			usedDyn:             binSess.usedDyn,
+			usedExistingBinding: binSess.usedExistingBinding,
+			usedArrayReorder:    binSess.usedArrayReorder,
+			anyUnclear:          binSess.anyUnclear,
+			unclearField:        binSess.unclearField,
+			unclearReason:       binSess.unclearReason,
+		}
+	}
 	if matchBinaryFramedTextRuns(binSess, recPrep.raw, livePrep.raw) {
 		return dynamicMatchResult{
 			matched:             true,
@@ -1201,6 +1214,456 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 }
 
 const minGenericBinaryTextRunBytes = 8
+
+type amqp091Frame struct {
+	frameType byte
+	channel   uint16
+	payload   []byte
+}
+
+func parseAMQP091Frames(b []byte) ([]amqp091Frame, bool) {
+	if len(b) < 8 || len(b) > maxGenericDynamicValBytes {
+		return nil, false
+	}
+	var frames []amqp091Frame
+	pos := 0
+	for pos < len(b) {
+		if len(b)-pos < 8 {
+			return nil, false
+		}
+		ft := b[pos]
+		if ft != 1 && ft != 2 && ft != 3 && ft != 8 {
+			return nil, false
+		}
+		ch := binary.BigEndian.Uint16(b[pos+1 : pos+3])
+		szU32 := binary.BigEndian.Uint32(b[pos+3 : pos+7])
+		if szU32 > uint32(len(b)-pos-8) {
+			return nil, false
+		}
+		sz := int(szU32)
+		if ft == 8 && sz != 0 {
+			return nil, false
+		}
+		if b[pos+7+sz] != 0xce {
+			return nil, false
+		}
+		frames = append(frames, amqp091Frame{
+			frameType: ft,
+			channel:   ch,
+			payload:   b[pos+7 : pos+7+sz],
+		})
+		pos += 8 + sz
+	}
+	return frames, len(frames) > 0
+}
+
+func readAMQPShortStr(b []byte, pos int) (string, int, bool) {
+	if pos >= len(b) {
+		return "", pos, false
+	}
+	n := int(b[pos])
+	pos++
+	if pos+n > len(b) {
+		return "", pos, false
+	}
+	return string(b[pos : pos+n]), pos + n, true
+}
+
+func readAMQPLongBytes(b []byte, pos int) ([]byte, int, bool) {
+	if pos+4 > len(b) {
+		return nil, pos, false
+	}
+	nU32 := binary.BigEndian.Uint32(b[pos : pos+4])
+	pos += 4
+	if nU32 > uint32(len(b)-pos) {
+		return nil, pos, false
+	}
+	n := int(nU32)
+	return b[pos : pos+n], pos + n, true
+}
+
+type amqp091FieldVal struct {
+	kind byte
+	raw  []byte
+}
+
+func parseAMQP091FieldTable(b []byte) (map[string]amqp091FieldVal, bool) {
+	out := make(map[string]amqp091FieldVal)
+	pos := 0
+	for pos < len(b) {
+		key, nextPos, ok := readAMQPShortStr(b, pos)
+		if !ok || nextPos >= len(b) {
+			return nil, false
+		}
+		if _, dup := out[key]; dup {
+			return nil, false
+		}
+		kind := b[nextPos]
+		pos = nextPos + 1
+		var raw []byte
+		switch kind {
+		case 'S', 'F':
+			raw, pos, ok = readAMQPLongBytes(b, pos)
+			if !ok {
+				return nil, false
+			}
+		case 's':
+			var s string
+			s, pos, ok = readAMQPShortStr(b, pos)
+			if !ok {
+				return nil, false
+			}
+			raw = []byte(s)
+		case 't', 'b', 'B':
+			if pos+1 > len(b) {
+				return nil, false
+			}
+			raw = b[pos : pos+1]
+			pos++
+		case 'I', 'i', 'f':
+			if pos+4 > len(b) {
+				return nil, false
+			}
+			raw = b[pos : pos+4]
+			pos += 4
+		case 'l', 'T', 'd':
+			if pos+8 > len(b) {
+				return nil, false
+			}
+			raw = b[pos : pos+8]
+			pos += 8
+		case 'V':
+			raw = nil
+		default:
+			return nil, false
+		}
+		out[key] = amqp091FieldVal{kind: kind, raw: raw}
+	}
+	return out, pos == len(b)
+}
+
+func matchAMQP091FieldTable(sess *dynamicMatchSession, rTbl, lTbl []byte, depth int) bool {
+	if bytes.Equal(rTbl, lTbl) {
+		return true
+	}
+	if depth > 4 || !sess.consumeNode() {
+		return false
+	}
+	rMap, rOK := parseAMQP091FieldTable(rTbl)
+	lMap, lOK := parseAMQP091FieldTable(lTbl)
+	if !rOK || !lOK || len(rMap) != len(lMap) {
+		return false
+	}
+	keys := make([]string, 0, len(rMap))
+	for k := range rMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		rv := rMap[k]
+		lv, exists := lMap[k]
+		if !exists || rv.kind != lv.kind {
+			return false
+		}
+		if bytes.Equal(rv.raw, lv.raw) {
+			continue
+		}
+		switch rv.kind {
+		case 'S', 's':
+			if !matchTokenOrSegmented(sess, k, string(rv.raw), string(lv.raw)) {
+				return false
+			}
+		case 'T':
+			rTS := strconv.FormatUint(binary.BigEndian.Uint64(rv.raw), 10)
+			lTS := strconv.FormatUint(binary.BigEndian.Uint64(lv.raw), 10)
+			if !sess.matchDynamicValue(k, rTS, lTS) {
+				return false
+			}
+		case 'l':
+			rVal := binary.BigEndian.Uint64(rv.raw)
+			lVal := binary.BigEndian.Uint64(lv.raw)
+			if rVal > math.MaxInt64 || lVal > math.MaxInt64 {
+				return false
+			}
+			if !sess.matchDynamicValueMode(k, strconv.FormatUint(rVal, 10), strconv.FormatUint(lVal, 10), false) {
+				return false
+			}
+		case 'F':
+			if !matchAMQP091FieldTable(sess, rv.raw, lv.raw, depth+1) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func matchAMQP091BasicProperties(sess *dynamicMatchSession, rProps, lProps []byte) bool {
+	if len(rProps) < 2 || len(lProps) < 2 {
+		return false
+	}
+	rFlags := binary.BigEndian.Uint16(rProps[:2])
+	lFlags := binary.BigEndian.Uint16(lProps[:2])
+	if rFlags != lFlags {
+		return false
+	}
+	if bytes.Equal(rProps, lProps) {
+		return true
+	}
+	// Continuation flag (bit 0) or reserved bit 1: fall back to exact bytes
+	// (already known unequal above).
+	if rFlags&0x0003 != 0 {
+		return false
+	}
+	rPos, lPos := 2, 2
+	matchExactShort := func() bool {
+		rs, rNext, rOK := readAMQPShortStr(rProps, rPos)
+		ls, lNext, lOK := readAMQPShortStr(lProps, lPos)
+		if !rOK || !lOK || rs != ls {
+			return false
+		}
+		rPos, lPos = rNext, lNext
+		return true
+	}
+	matchDynamicShort := func(fieldName string) bool {
+		rs, rNext, rOK := readAMQPShortStr(rProps, rPos)
+		ls, lNext, lOK := readAMQPShortStr(lProps, lPos)
+		if !rOK || !lOK {
+			return false
+		}
+		rPos, lPos = rNext, lNext
+		if rs == ls {
+			return true
+		}
+		return matchTokenOrSegmented(sess, fieldName, rs, ls)
+	}
+	matchExactOctet := func() bool {
+		if rPos >= len(rProps) || lPos >= len(lProps) || rProps[rPos] != lProps[lPos] {
+			return false
+		}
+		rPos++
+		lPos++
+		return true
+	}
+
+	// AMQP 0-9-1 Basic properties in exact wire bit order (bits 15 down to 2).
+	if rFlags&(1<<15) != 0 && !matchExactShort() { // content-type
+		return false
+	}
+	if rFlags&(1<<14) != 0 && !matchExactShort() { // content-encoding
+		return false
+	}
+	if rFlags&(1<<13) != 0 { // headers (field-table)
+		rTbl, rNext, rOK := readAMQPLongBytes(rProps, rPos)
+		lTbl, lNext, lOK := readAMQPLongBytes(lProps, lPos)
+		if !rOK || !lOK || !matchAMQP091FieldTable(sess, rTbl, lTbl, 0) {
+			return false
+		}
+		rPos, lPos = rNext, lNext
+	}
+	if rFlags&(1<<12) != 0 && !matchExactOctet() { // delivery-mode
+		return false
+	}
+	if rFlags&(1<<11) != 0 && !matchExactOctet() { // priority
+		return false
+	}
+	if rFlags&(1<<10) != 0 && !matchDynamicShort("correlation_id") { // correlation-id
+		return false
+	}
+	if rFlags&(1<<9) != 0 && !matchDynamicShort("reply_to") { // reply-to
+		return false
+	}
+	if rFlags&(1<<8) != 0 && !matchDynamicShort("expiration") { // expiration
+		return false
+	}
+	if rFlags&(1<<7) != 0 && !matchDynamicShort("message_id") { // message-id
+		return false
+	}
+	if rFlags&(1<<6) != 0 { // timestamp (8-byte BE uint64 epoch seconds)
+		if rPos+8 > len(rProps) || lPos+8 > len(lProps) {
+			return false
+		}
+		rTS := binary.BigEndian.Uint64(rProps[rPos : rPos+8])
+		lTS := binary.BigEndian.Uint64(lProps[lPos : lPos+8])
+		rPos += 8
+		lPos += 8
+		if rTS != lTS {
+			if !sess.matchDynamicValue("timestamp", strconv.FormatUint(rTS, 10), strconv.FormatUint(lTS, 10)) {
+				return false
+			}
+		}
+	}
+	if rFlags&(1<<5) != 0 && !matchExactShort() { // type
+		return false
+	}
+	if rFlags&(1<<4) != 0 && !matchExactShort() { // user-id
+		return false
+	}
+	if rFlags&(1<<3) != 0 && !matchExactShort() { // app-id
+		return false
+	}
+	if rFlags&(1<<2) != 0 && !matchExactShort() { // cluster-id
+		return false
+	}
+	return rPos == len(rProps) && lPos == len(lProps)
+}
+
+func collectAMQP091Body(frames []amqp091Frame, start int, channel uint16) ([]byte, int) {
+	end := start
+	total := 0
+	for end < len(frames) && frames[end].frameType == 3 && frames[end].channel == channel {
+		total += len(frames[end].payload)
+		end++
+	}
+	if end == start {
+		return nil, start
+	}
+	if end == start+1 {
+		return frames[start].payload, end
+	}
+	out := make([]byte, 0, total)
+	for i := start; i < end; i++ {
+		out = append(out, frames[i].payload...)
+	}
+	return out, end
+}
+
+func matchAMQP091Body(sess *dynamicMatchSession, recBody, liveBody []byte) bool {
+	if bytes.Equal(recBody, liveBody) {
+		return true
+	}
+	if len(recBody) > maxGenericDynamicValBytes || len(liveBody) > maxGenericDynamicValBytes {
+		return false
+	}
+	recPrep := prepareGenericPayload(recBody, false)
+	livePrep := prepareGenericPayload(liveBody, false)
+	if recPrep.isUTF8 && livePrep.isUTF8 {
+		if recPrep.isJSON && livePrep.isJSON {
+			return matchJSONNodes(sess, "", recPrep.jsonVal, livePrep.jsonVal, 0)
+		}
+		if matchStructuredLinesPrepared(sess, recPrep.getLines(), livePrep.getLines()) {
+			return true
+		}
+		if !recPrep.isJSON && !livePrep.isJSON && matchBinaryObjectPayload(recBody, liveBody, true) {
+			sess.usedDyn = true
+			sess.anyUnclear = true
+			if sess.unclearReason == "" {
+				sess.unclearField = "binary_body"
+				sess.unclearReason = "binary_object_diff"
+			}
+			return true
+		}
+		return false
+	}
+	if matchBinaryUUIDSegments(sess, recBody, liveBody) {
+		return true
+	}
+	if matchBinaryFramedTextRuns(sess, recBody, liveBody) {
+		return true
+	}
+	if matchBinaryObjectPayload(recBody, liveBody, false) {
+		sess.usedDyn = true
+		sess.anyUnclear = true
+		if sess.unclearReason == "" {
+			sess.unclearField = "binary_body"
+			sess.unclearReason = "binary_object_diff"
+		}
+		return true
+	}
+	return false
+}
+
+// matchAMQP091Frames parses and compares AMQP 0-9-1 wire frame sequences
+// (method, content header, content body, heartbeat ending in 0xCE). Method
+// frames, channel numbers, property flags, delivery-mode, priority, and static
+// properties must match strictly; dynamic properties (correlation-id, reply-to,
+// expiration, message-id, 8-byte binary timestamp, field-table headers) and
+// variable-length content bodies are judged via dynamicval with body-size
+// verified against the actual Type-3 body length on each side.
+func matchAMQP091Frames(sess *dynamicMatchSession, recRaw, liveRaw []byte) bool {
+	recFrames, rOK := parseAMQP091Frames(recRaw)
+	if !rOK {
+		return false
+	}
+	liveFrames, lOK := parseAMQP091Frames(liveRaw)
+	if !lOK {
+		return false
+	}
+	probe := sess.clone()
+	ri, li := 0, 0
+	for ri < len(recFrames) && li < len(liveFrames) {
+		if !probe.consumeNode() {
+			return false
+		}
+		rf, lf := recFrames[ri], liveFrames[li]
+		if rf.frameType != lf.frameType || rf.channel != lf.channel {
+			return false
+		}
+		switch rf.frameType {
+		case 1: // Method
+			if len(rf.payload) < 4 || len(lf.payload) < 4 || !bytes.Equal(rf.payload, lf.payload) {
+				return false
+			}
+			ri++
+			li++
+		case 8: // Heartbeat
+			if !bytes.Equal(rf.payload, lf.payload) {
+				return false
+			}
+			ri++
+			li++
+		case 2: // Content Header (+ following Type-3 Content Body frames)
+			if len(rf.payload) < 14 || len(lf.payload) < 14 {
+				return false
+			}
+			rClassID := binary.BigEndian.Uint16(rf.payload[0:2])
+			lClassID := binary.BigEndian.Uint16(lf.payload[0:2])
+			rWeight := binary.BigEndian.Uint16(rf.payload[2:4])
+			lWeight := binary.BigEndian.Uint16(lf.payload[2:4])
+			if rClassID != lClassID || rWeight != 0 || lWeight != 0 {
+				return false
+			}
+			rBodySize := binary.BigEndian.Uint64(rf.payload[4:12])
+			lBodySize := binary.BigEndian.Uint64(lf.payload[4:12])
+			ri++
+			li++
+			var recBody, liveBody []byte
+			recBody, ri = collectAMQP091Body(recFrames, ri, rf.channel)
+			liveBody, li = collectAMQP091Body(liveFrames, li, lf.channel)
+			if uint64(len(recBody)) != rBodySize || uint64(len(liveBody)) != lBodySize {
+				return false
+			}
+			if rClassID == 60 {
+				if !matchAMQP091BasicProperties(probe, rf.payload[12:], lf.payload[12:]) {
+					return false
+				}
+			} else if !bytes.Equal(rf.payload[12:], lf.payload[12:]) {
+				return false
+			}
+			if !matchAMQP091Body(probe, recBody, liveBody) {
+				return false
+			}
+		case 3: // Standalone Content Body sequence
+			var recBody, liveBody []byte
+			recBody, ri = collectAMQP091Body(recFrames, ri, rf.channel)
+			liveBody, li = collectAMQP091Body(liveFrames, li, lf.channel)
+			if !matchAMQP091Body(probe, recBody, liveBody) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if ri != len(recFrames) || li != len(liveFrames) {
+		return false
+	}
+	if !probe.usedDyn && !probe.anyUnclear {
+		return false
+	}
+	sess.adopt(probe)
+	return true
+}
 
 func nextPrintableTextStep(b []byte, i int) (int, bool) {
 	c := b[i]
@@ -1295,50 +1758,44 @@ func extractSharedFramedJSONRun(recRun, liveRun []byte) ([]byte, []byte, bool) {
 	if n != len(liveRun) || n < 2 {
 		return nil, nil, false
 	}
-	start := -1
 	limit := maxFramePad
 	if limit > n-2 {
 		limit = n - 2
 	}
-	for i := 0; i <= limit; i++ {
-		if recRun[i] != liveRun[i] {
+	for start := 0; start <= limit; start++ {
+		if recRun[start] != liveRun[start] {
 			return nil, nil, false
 		}
-		if recRun[i] == '{' || recRun[i] == '[' {
-			start = i
-			break
+		if recRun[start] != '{' && recRun[start] != '[' {
+			continue
+		}
+		wantClose := byte('}')
+		if recRun[start] == '[' {
+			wantClose = ']'
+		}
+		endLimit := n - 1 - maxFramePad
+		if endLimit < start+1 {
+			endLimit = start + 1
+		}
+		for i := n - 1; i >= endLimit; i-- {
+			if recRun[i] != liveRun[i] {
+				break
+			}
+			if recRun[i] != wantClose {
+				continue
+			}
+			end := i + 1
+			if start == 0 && end == n {
+				continue
+			}
+			recSub := recRun[start:end]
+			liveSub := liveRun[start:end]
+			if json.Valid(recSub) && json.Valid(liveSub) {
+				return recSub, liveSub, true
+			}
 		}
 	}
-	if start < 0 {
-		return nil, nil, false
-	}
-	wantClose := byte('}')
-	if recRun[start] == '[' {
-		wantClose = ']'
-	}
-	end := -1
-	endLimit := n - 1 - maxFramePad
-	if endLimit < start+1 {
-		endLimit = start + 1
-	}
-	for i := n - 1; i >= endLimit; i-- {
-		if recRun[i] != liveRun[i] {
-			return nil, nil, false
-		}
-		if recRun[i] == wantClose {
-			end = i + 1
-			break
-		}
-	}
-	if end < 0 || (start == 0 && end == n) {
-		return nil, nil, false
-	}
-	recSub := recRun[start:end]
-	liveSub := liveRun[start:end]
-	if !json.Valid(recSub) || !json.Valid(liveSub) {
-		return nil, nil, false
-	}
-	return recSub, liveSub, true
+	return nil, nil, false
 }
 
 func matchBinaryTextRun(sess *dynamicMatchSession, recRun, liveRun []byte) bool {
@@ -1358,11 +1815,12 @@ func matchBinaryTextRun(sess *dynamicMatchSession, recRun, liveRun []byte) bool 
 		}
 		return false
 	}
+	prevUnclear := sess.anyUnclear
 	if matchStructuredLinesPrepared(sess, recPrep.getLines(), livePrep.getLines()) {
 		// Non-JSON text inside a binary wire frame (e.g. raw RPC with binary
 		// framing prefix) requires proven VerdictAppMinted (never VerdictUnclear
 		// on a 1-byte mutation like "book" -> "booK").
-		return !sess.anyUnclear
+		return sess.anyUnclear == prevUnclear
 	}
 	if !bytes.ContainsAny(recRun, " \t\r\n") && !bytes.ContainsAny(liveRun, " \t\r\n") {
 		if sess.matchDynamicValueMode("", string(recRun), string(liveRun), false) {
@@ -1517,6 +1975,17 @@ func matchJSONBytes(sess *dynamicMatchSession, recRaw, liveRaw []byte) bool {
 	return matchJSONNodes(sess, "", recCompiled, liveCompiled, 0)
 }
 
+func singularArrayFieldName(fieldName string) string {
+	if len(fieldName) > 2 && (fieldName[len(fieldName)-1] == 's' || fieldName[len(fieldName)-1] == 'S') &&
+		!dynamicval.IsOpaqueTokenFieldName(fieldName) && !dynamicval.IsCredentialFieldName(fieldName) {
+		cand := fieldName[:len(fieldName)-1]
+		if dynamicval.IsOpaqueTokenFieldName(cand) || dynamicval.IsCredentialFieldName(cand) {
+			return cand
+		}
+	}
+	return fieldName
+}
+
 func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal any, depth int) bool {
 	if sess.ctx != nil && sess.ctx.Err() != nil {
 		return false
@@ -1589,29 +2058,38 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 		if !ok || len(rv) != len(lv) {
 			return false
 		}
+		if len(rv) == 0 {
+			return true
+		}
+		elemField := singularArrayFieldName(fieldName)
+		if len(rv) == 1 {
+			return matchJSONNodes(sess, elemField, rv[0], lv[0], depth+1)
+		}
 		ordered := sess.clone()
 		orderedOK := true
 		for i := range rv {
-			if rs, rOK := rv[i].(string); rOK {
-				if ls, lOK := lv[i].(string); lOK && rs != ls && plainWordCannotPairWithDynamic(rs, ls) {
-					orderedOK = false
-					break
-				}
-			}
-			if !matchJSONNodes(ordered, fieldName, rv[i], lv[i], depth+1) {
+			if !matchJSONNodes(ordered, elemField, rv[i], lv[i], depth+1) {
 				orderedOK = false
 				break
 			}
 		}
-		if orderedOK {
+		if orderedOK && ordered.anyUnclear == sess.anyUnclear {
 			sess.adopt(ordered)
 			return true
 		}
-		if sess.allowUnorderedArrays && len(rv) >= 2 {
-			if matchUnorderedJSONArray(sess, fieldName, rv, lv, depth+1) {
-				sess.usedArrayReorder = true
+		if sess.allowUnorderedArrays {
+			if matchUnorderedJSONArray(sess, elemField, rv, lv, depth+1) {
 				return true
 			}
+			if orderedOK && len(rv) > maxGenericDynamicArrayOrder {
+				sess.adopt(ordered)
+				return true
+			}
+			return false
+		}
+		if orderedOK {
+			sess.adopt(ordered)
+			return true
 		}
 		return false
 	case *compiledJSONObj:
@@ -1696,206 +2174,246 @@ func bipartiteEdgeBetter(a, b genericBipartiteOutcome) bool {
 // matchBipartiteOutcomes computes a complete 1-to-1 matching between nR
 // recorded and nL live elements (nR == nL) by evaluating each (ri, lj) pair at
 // most once under maxBipartitePairChecks, immediately refusing any partnerless
-// element on either side, and running 1-pass greedy + bounded Kuhn DFS under
-// maxBipartiteDFSSteps with cancellation checks. Never turns a budget
-// exhaustion or mismatch into a match.
+// element on either side, locking a maximum-cardinality matching of proven
+// (non-unclear) pairs first, and only matching remaining unmatched elements
+// with unclear edges under maxBipartiteDFSSteps and cancellation checks.
+// Never turns a budget exhaustion or mismatch into a match.
 func matchBipartiteOutcomes(
 	nR, nL int,
 	pairFn func(ri, lj int) genericBipartiteOutcome,
 	canceled func() bool,
-) ([]genericBipartiteOutcome, bool) {
+) ([]genericBipartiteOutcome, bool, bool) {
 	if nR != nL || nR <= 0 {
-		return nil, false
+		return nil, false, false
 	}
-	adj := make([][]genericBipartiteEdge, nR)
+	provenAdj := make([][]genericBipartiteEdge, nR)
+	allAdj := make([][]genericBipartiteEdge, nR)
 	liveHasEdge := make([]bool, nL)
 	pairChecks := 0
+	sortEdges := func(edges []genericBipartiteEdge) {
+		for a := 1; a < len(edges); a++ {
+			cur := edges[a]
+			b := a - 1
+			for b >= 0 && bipartiteEdgeBetter(cur.out, edges[b].out) {
+				edges[b+1] = edges[b]
+				b--
+			}
+			edges[b+1] = cur
+		}
+	}
 	for ri := 0; ri < nR; ri++ {
 		if canceled != nil && canceled() {
-			return nil, false
+			return nil, false, false
 		}
 		for lj := 0; lj < nL; lj++ {
 			pairChecks++
 			if pairChecks > maxBipartitePairChecks || (canceled != nil && canceled()) {
-				return nil, false
+				return nil, false, false
 			}
 			sub := pairFn(ri, lj)
 			if !sub.matched {
 				continue
 			}
 			sub.lIdx = lj
-			adj[ri] = append(adj[ri], genericBipartiteEdge{lIdx: lj, out: sub})
+			edge := genericBipartiteEdge{lIdx: lj, out: sub}
+			allAdj[ri] = append(allAdj[ri], edge)
+			if !sub.anyUnclear {
+				provenAdj[ri] = append(provenAdj[ri], edge)
+			}
 			liveHasEdge[lj] = true
 		}
-		if len(adj[ri]) == 0 {
-			return nil, false
+		if len(allAdj[ri]) == 0 {
+			return nil, false, false
 		}
-		// Prefer remembered pairs, then confirmed app-made, then fewer diffs.
-		for a := 1; a < len(adj[ri]); a++ {
-			cur := adj[ri][a]
-			b := a - 1
-			for b >= 0 && bipartiteEdgeBetter(cur.out, adj[ri][b].out) {
-				adj[ri][b+1] = adj[ri][b]
-				b--
-			}
-			adj[ri][b+1] = cur
-		}
+		sortEdges(provenAdj[ri])
+		sortEdges(allAdj[ri])
 	}
 	for lj := 0; lj < nL; lj++ {
 		if !liveHasEdge[lj] {
-			return nil, false
+			return nil, false, false
 		}
 	}
 	if canceled != nil && canceled() {
-		return nil, false
+		return nil, false, false
 	}
 
-	matchL := make([]int, nL)
-	for lj := range matchL {
-		matchL[lj] = -1
+	// Stage 1: maximum-cardinality matching using only proven (non-unclear)
+	// pairs so proven dynamic IDs/timestamps pair with each other before any
+	// unclear edges are considered on the remaining unmatched elements.
+	provenMatchL := make([]int, nL)
+	for lj := range provenMatchL {
+		provenMatchL[lj] = -1
 	}
-	matchedR := make([]bool, nR)
+	provenMatchedR := make([]bool, nR)
 	matchEdge := make([]genericBipartiteOutcome, nR)
-
-	// Initial 1-pass greedy matching over free neighbors collapses all-alike
-	// dense cohorts (K_{n,n}) to O(n) with zero DFS augmentations while
-	// leaving any stranded items for bounded Kuhn augmenting-path DFS below.
 	for ri := 0; ri < nR; ri++ {
-		for _, e := range adj[ri] {
-			if matchL[e.lIdx] < 0 {
-				matchL[e.lIdx] = ri
-				matchedR[ri] = true
+		for _, e := range provenAdj[ri] {
+			if provenMatchL[e.lIdx] < 0 {
+				provenMatchL[e.lIdx] = ri
+				provenMatchedR[ri] = true
 				matchEdge[ri] = e.out
 				break
 			}
 		}
 	}
-
 	visited := make([]int, nL)
 	visitGen := 0
 	dfsSteps := 0
-	var dfs func(ri int) bool
-	dfs = func(ri int) bool {
+	budgetFailed := false
+	var provenDFS func(ri int) bool
+	provenDFS = func(ri int) bool {
 		if canceled != nil && canceled() {
+			budgetFailed = true
 			return false
 		}
-		for _, e := range adj[ri] {
+		for _, e := range provenAdj[ri] {
 			dfsSteps++
 			if dfsSteps > maxBipartiteDFSSteps || (canceled != nil && canceled()) {
+				budgetFailed = true
 				return false
 			}
 			if visited[e.lIdx] == visitGen {
 				continue
 			}
 			visited[e.lIdx] = visitGen
-			if matchL[e.lIdx] < 0 || dfs(matchL[e.lIdx]) {
-				matchL[e.lIdx] = ri
+			if provenMatchL[e.lIdx] < 0 || provenDFS(provenMatchL[e.lIdx]) {
+				provenMatchL[e.lIdx] = ri
 				matchEdge[ri] = e.out
+				return true
+			}
+			if budgetFailed {
+				return false
+			}
+		}
+		return false
+	}
+	for ri := 0; ri < nR; ri++ {
+		if provenMatchedR[ri] || len(provenAdj[ri]) == 0 {
+			continue
+		}
+		visitGen++
+		if provenDFS(ri) {
+			provenMatchedR[ri] = true
+		} else if budgetFailed {
+			return nil, false, false
+		}
+	}
+
+	var remR, remL []int
+	remLPos := make([]int, nL)
+	for lj := 0; lj < nL; lj++ {
+		if provenMatchL[lj] < 0 {
+			remLPos[lj] = len(remL)
+			remL = append(remL, lj)
+		} else {
+			remLPos[lj] = -1
+		}
+	}
+	ambiguous := false
+	for ri := 0; ri < nR; ri++ {
+		if provenMatchedR[ri] {
+			if len(provenAdj[ri]) > 1 {
+				ambiguous = true
+			}
+		} else {
+			remR = append(remR, ri)
+		}
+	}
+	if len(remR) == 0 {
+		return matchEdge, ambiguous, true
+	}
+	k := len(remR)
+	if k != len(remL) {
+		return nil, false, false
+	}
+
+	// Stage 2: match the remaining unmatched elements using edges restricted
+	// to remR x remL (admitting unclear edges only after proven pairs are locked).
+	remAdj := make([][]genericBipartiteEdge, k)
+	remLiveHasEdge := make([]bool, k)
+	for a, ri := range remR {
+		for _, e := range allAdj[ri] {
+			b := remLPos[e.lIdx]
+			if b < 0 {
+				continue
+			}
+			remAdj[a] = append(remAdj[a], genericBipartiteEdge{lIdx: b, out: e.out})
+			remLiveHasEdge[b] = true
+		}
+		if len(remAdj[a]) == 0 {
+			return nil, false, false
+		}
+		if len(remAdj[a]) > 1 {
+			ambiguous = true
+		}
+	}
+	for b := 0; b < k; b++ {
+		if !remLiveHasEdge[b] {
+			return nil, false, false
+		}
+	}
+	remMatchL := make([]int, k)
+	for b := range remMatchL {
+		remMatchL[b] = -1
+	}
+	remMatchedR := make([]bool, k)
+	remMatchEdge := make([]genericBipartiteOutcome, k)
+	for a := 0; a < k; a++ {
+		for _, e := range remAdj[a] {
+			if remMatchL[e.lIdx] < 0 {
+				remMatchL[e.lIdx] = a
+				remMatchedR[a] = true
+				remMatchEdge[a] = e.out
+				break
+			}
+		}
+	}
+	remVisited := make([]int, k)
+	remVisitGen := 0
+	var remDFS func(a int) bool
+	remDFS = func(a int) bool {
+		if canceled != nil && canceled() {
+			return false
+		}
+		for _, e := range remAdj[a] {
+			dfsSteps++
+			if dfsSteps > maxBipartiteDFSSteps || (canceled != nil && canceled()) {
+				return false
+			}
+			if remVisited[e.lIdx] == remVisitGen {
+				continue
+			}
+			remVisited[e.lIdx] = remVisitGen
+			if remMatchL[e.lIdx] < 0 || remDFS(remMatchL[e.lIdx]) {
+				remMatchL[e.lIdx] = a
+				remMatchEdge[a] = e.out
 				return true
 			}
 		}
 		return false
 	}
-
-	for ri := 0; ri < nR; ri++ {
-		if matchedR[ri] {
+	for a := 0; a < k; a++ {
+		if remMatchedR[a] {
 			continue
 		}
-		visitGen++
-		if !dfs(ri) {
-			return nil, false
+		remVisitGen++
+		if !remDFS(a) {
+			return nil, false, false
 		}
 	}
-	return matchEdge, true
-}
-
-func isPlainWordSegment(s string) bool {
-	if len(s) == 0 {
-		return false
+	for a, ri := range remR {
+		matchEdge[ri] = remMatchEdge[a]
 	}
-	allLower, allUpper, titleCase := true, true, true
-	transitions := 0
-	prevUpper := false
-	for idx, r := range s {
-		if !unicode.IsLetter(r) {
-			return false
-		}
-		isUpper := unicode.IsUpper(r)
-		if isUpper {
-			allLower = false
-			if idx > 0 {
-				titleCase = false
-			}
-		} else {
-			allUpper = false
-			if idx == 0 {
-				titleCase = false
-			}
-		}
-		if idx > 0 && isUpper != prevUpper {
-			transitions++
-		}
-		prevUpper = isUpper
-	}
-	return allLower || allUpper || titleCase || (len(s) <= 32 && transitions <= 2)
-}
-
-func isPlainWordForListPairing(s string) bool {
-	if len(s) == 0 || len(s) > 64 || !utf8.ValidString(s) {
-		return false
-	}
-	segStart := 0
-	segCount := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '_' || s[i] == '-' || s[i] == ' ' {
-			if !isPlainWordSegment(s[segStart:i]) {
-				return false
-			}
-			segCount++
-			segStart = i + 1
-		}
-	}
-	if !isPlainWordSegment(s[segStart:]) {
-		return false
-	}
-	return segCount >= 0
-}
-
-func looksLikeIDTokenOrTimestamp(s string) bool {
-	if len(s) < 8 {
-		return false
-	}
-	hasDigit := false
-	for i := 0; i < len(s); i++ {
-		if s[i] >= '0' && s[i] <= '9' {
-			hasDigit = true
-			break
-		}
-	}
-	if hasDigit {
-		return true
-	}
-	if strings.HasPrefix(s, "eyJ") && strings.Count(s, ".") == 2 {
-		return true
-	}
-	return len(s) >= 20 && !isPlainWordForListPairing(s)
-}
-
-// plainWordCannotPairWithDynamic reports whether one string is a plain
-// alphabetic word (e.g. "pending") and the other is an ID, token, or
-// timestamp, which must never cross-pair in list or dynamic-key matching.
-func plainWordCannotPairWithDynamic(a, b string) bool {
-	return (isPlainWordForListPairing(a) && looksLikeIDTokenOrTimestamp(b)) ||
-		(isPlainWordForListPairing(b) && looksLikeIDTokenOrTimestamp(a))
+	return matchEdge, ambiguous, true
 }
 
 // matchUnorderedJSONArray matches two JSON arrays whose elements appear in a
 // different order, including when elements ALSO carry newly minted dynamic
 // values (UUIDs, timestamps, tokens) in the same call. Exact-value elements are
 // paired first in O(N) via canonicalJSONNodeKey, then each remaining pair is
-// compared once and matched via matchBipartiteOutcomes (separate pair-check
-// and DFS budgets, immediate partnerless refusal on both sides, ctx check,
-// never serving over-limit arrays unconditionally).
+// compared once and matched via proven-first matchBipartiteOutcomes (separate
+// pair-check and DFS budgets, immediate partnerless refusal on both sides, ctx
+// check, never serving over-limit arrays unconditionally).
 func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv []any, depth int) bool {
 	if (sess.ctx != nil && sess.ctx.Err() != nil) || depth > maxGenericDynamicJSONDepth {
 		return false
@@ -1903,6 +2421,7 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 	n := len(rv)
 	recMatched := make([]bool, n)
 	liveUsed := make([]bool, n)
+	reordered := false
 
 	// Pass 1: pair exact-value equal elements in O(N) without size cap so large
 	// reordered static arrays (e.g. >64 items) match cleanly without false refusal.
@@ -1918,6 +2437,9 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 			liveByCanon[k] = js[1:]
 			recMatched[i] = true
 			liveUsed[j] = true
+			if i != j {
+				reordered = true
+			}
 		}
 	}
 
@@ -1932,10 +2454,24 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 	}
 	m := len(remRec)
 	if m == 0 {
+		if reordered {
+			sess.usedArrayReorder = true
+		}
 		return true
 	}
 	if m != len(remLive) || m > maxGenericDynamicArrayOrder {
 		return false
+	}
+	if m == 1 {
+		work := sess.clone()
+		if !matchJSONNodes(work, fieldName, rv[remRec[0]], lv[remLive[0]], depth) {
+			return false
+		}
+		if reordered || remRec[0] != remLive[0] {
+			work.usedArrayReorder = true
+		}
+		sess.adopt(work)
+		return true
 	}
 
 	work := sess.clone()
@@ -1943,13 +2479,7 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 		return (work.ctx != nil && work.ctx.Err() != nil) ||
 			(work.budget != nil && *work.budget > maxGenericDynamicJSONNodes)
 	}
-	pairCounts := make([]int, m)
-	matchEdges, ok := matchBipartiteOutcomes(m, m, func(u, v int) genericBipartiteOutcome {
-		if rs, rOK := rv[remRec[u]].(string); rOK {
-			if ls, lOK := lv[remLive[v]].(string); lOK && plainWordCannotPairWithDynamic(rs, ls) {
-				return genericBipartiteOutcome{}
-			}
-		}
+	matchEdges, ambiguous, ok := matchBipartiteOutcomes(m, m, func(u, v int) genericBipartiteOutcome {
 		probe := work.clone()
 		prevDyn := probe.dynCount
 		prevUnclear := probe.anyUnclear
@@ -1957,7 +2487,6 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 		if !matchJSONNodes(probe, fieldName, rv[remRec[u]], lv[remLive[v]], depth) || canceled() {
 			return genericBipartiteOutcome{}
 		}
-		pairCounts[u]++
 		remHits := 0
 		if probe.usedExistingBinding && !prevExisting {
 			remHits = 1
@@ -1976,20 +2505,9 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 	// Re-apply matched pairs in recorded order onto work (verifying bijective
 	// echo consistency across all matched elements). If any element had >1
 	// indistinguishable partner, avoid persisting ambiguous element bindings.
-	ambiguous := false
-	for u := 0; u < m; u++ {
-		if pairCounts[u] > 1 {
-			ambiguous = true
-		}
-	}
 	beforeBindingsLen := len(work.bindings)
 	applyMatched := func(target *dynamicMatchSession, order []int) bool {
 		for u := 0; u < m; u++ {
-			if rs, rOK := rv[remRec[u]].(string); rOK {
-				if ls, lOK := lv[remLive[order[u]]].(string); lOK && plainWordCannotPairWithDynamic(rs, ls) {
-					return false
-				}
-			}
 			if !matchJSONNodes(target, fieldName, rv[remRec[u]], lv[remLive[order[u]]], depth) {
 				return false
 			}
@@ -2009,6 +2527,7 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 		altOrder := []int{1 - order[0], 1 - order[1]}
 		if applyMatched(alt, altOrder) {
 			work = alt
+			order = altOrder
 			applied = true
 			ambiguous = false
 		}
@@ -2016,8 +2535,16 @@ func matchUnorderedJSONArray(sess *dynamicMatchSession, fieldName string, rv, lv
 	if !applied {
 		return false
 	}
+	for u := 0; u < m; u++ {
+		if remRec[u] != remLive[order[u]] {
+			reordered = true
+			break
+		}
+	}
 	if ambiguous {
 		work.bindings = work.bindings[:beforeBindingsLen]
+		work.usedArrayReorder = true
+	} else if reordered {
 		work.usedArrayReorder = true
 	}
 	sess.adopt(work)
@@ -2030,9 +2557,6 @@ func matchDynamicObjectKeys(sess *dynamicMatchSession, rv, lv map[string]any, re
 	}
 	if len(recOnly) == 1 {
 		rk, lk := recOnly[0], liveOnly[0]
-		if plainWordCannotPairWithDynamic(rk, lk) {
-			return false
-		}
 		if !matchTokenOrSegmented(sess, "", rk, lk) {
 			return false
 		}
@@ -2046,16 +2570,12 @@ func matchDynamicObjectKeys(sess *dynamicMatchSession, rv, lv map[string]any, re
 	}
 
 	work := sess.clone()
-	pairCounts := make([]int, m)
 	canceled := func() bool {
 		return (work.ctx != nil && work.ctx.Err() != nil) ||
 			(work.budget != nil && *work.budget > maxGenericDynamicJSONNodes)
 	}
-	matchEdges, ok := matchBipartiteOutcomes(m, m, func(u, v int) genericBipartiteOutcome {
+	matchEdges, ambiguous, ok := matchBipartiteOutcomes(m, m, func(u, v int) genericBipartiteOutcome {
 		rk, lk := recOnly[u], liveOnly[v]
-		if plainWordCannotPairWithDynamic(rk, lk) {
-			return genericBipartiteOutcome{}
-		}
 		probe := work.clone()
 		if !probe.consumeNode() {
 			return genericBipartiteOutcome{}
@@ -2065,7 +2585,6 @@ func matchDynamicObjectKeys(sess *dynamicMatchSession, rv, lv map[string]any, re
 		if !matchTokenOrSegmented(probe, "", rk, lk) || !matchJSONNodes(probe, rk, rv[rk], lv[lk], depth+1) || canceled() {
 			return genericBipartiteOutcome{}
 		}
-		pairCounts[u]++
 		remHits := 0
 		if probe.usedExistingBinding && !work.usedExistingBinding {
 			remHits = 1
@@ -2079,12 +2598,6 @@ func matchDynamicObjectKeys(sess *dynamicMatchSession, rv, lv map[string]any, re
 	}, canceled)
 	if !ok {
 		return false
-	}
-	ambiguous := false
-	for u := 0; u < m; u++ {
-		if pairCounts[u] > 1 {
-			ambiguous = true
-		}
 	}
 	beforeBindingsLen := len(work.bindings)
 	for u := 0; u < m; u++ {
@@ -2988,8 +3501,7 @@ func matchSlashPathSegments(sess *dynamicMatchSession, fieldName, rPath, lPath s
 			if rSegs[i] != lSegs[i] || rSegs[i+1] != lSegs[i+1] {
 				rYM := rSegs[i] + "-" + rSegs[i+1]
 				lYM := lSegs[i] + "-" + lSegs[i+1]
-				matched, _ := matchYearOrYearMonthSuffix(sess, rYM, lYM)
-				if !matched {
+				if !matchYearOrYearMonthSuffix(sess, fieldName, rYM, lYM) {
 					return false
 				}
 				i++
@@ -3062,11 +3574,10 @@ func splitDelimitedCalendarOrNumericSuffix(s string) (prefix, suf string, isCal 
 // matchDelimitedNameDateOrMinuteSuffixStatus handles app-made date,
 // year-month, year, or minute suffixes in underscored, hyphenated, or dotted
 // names (e.g. "events_20261223", "events_2026_11" -> "events_2026_12",
-// "events_2026" -> "events_2027", "rl_user1_29967240") while explicitly
-// refusing historical year/month pairs (e.g. "events_2020_01" vs
-// "events_2020_02"), short numeric name suffixes ("tenant_17" vs "tenant_42"),
-// and mismatched static name prefixes ("archive_2025" or "batch_12345" vs
-// "events_2020_02").
+// "events_2026" -> "events_2027", "rl_user1_29967240"). It refuses ONLY when
+// dynamicval itself classifies the differing name prefixes as VerdictDifferent;
+// all other non-matches return (false, false) so dynamicval remains the sole
+// value refusal judge.
 func matchDelimitedNameDateOrMinuteSuffixStatus(sess *dynamicMatchSession, fieldName, rv, lv string) (matched, refused bool) {
 	if !startsLikeNameOrPath(rv) || !startsLikeNameOrPath(lv) {
 		return false, false
@@ -3082,7 +3593,7 @@ func matchDelimitedNameDateOrMinuteSuffixStatus(sess *dynamicMatchSession, field
 			if rPre != lPre {
 				rBase, lBase := rPre[:len(rPre)-1], lPre[:len(lPre)-1]
 				if rBase == lBase {
-					return false, true
+					return false, false
 				}
 				preVerdict, _, _ := dynamicval.MatchFieldValueVerdict(fieldName, rBase, lBase, sess.opts)
 				if preVerdict == dynamicval.VerdictDifferent {
@@ -3091,7 +3602,7 @@ func matchDelimitedNameDateOrMinuteSuffixStatus(sess *dynamicMatchSession, field
 				if preVerdict == dynamicval.VerdictAppMinted && rPre[len(rPre)-1] == lPre[len(lPre)-1] && (rCal || lCal) {
 					probe := sess.clone()
 					if !probe.matchDynamicValueMode(fieldName, rBase, lBase, false) {
-						return false, true
+						return false, false
 					}
 					if rSuf == lSuf {
 						sess.adopt(probe)
@@ -3102,15 +3613,13 @@ func matchDelimitedNameDateOrMinuteSuffixStatus(sess *dynamicMatchSession, field
 							sess.adopt(probe)
 							return true, false
 						}
-						return false, true
+						return false, false
 					}
-					if ymMatched, ymRefused := matchYearOrYearMonthSuffix(probe, rSuf, lSuf); ymMatched || ymRefused {
-						if ymMatched {
-							sess.adopt(probe)
-						}
-						return ymMatched, ymRefused
+					if matchYearOrYearMonthSuffix(probe, fieldName, rSuf, lSuf) {
+						sess.adopt(probe)
+						return true, false
 					}
-					return false, true
+					return false, false
 				}
 				return false, false
 			}
@@ -3119,12 +3628,12 @@ func matchDelimitedNameDateOrMinuteSuffixStatus(sess *dynamicMatchSession, field
 					if matchCalendarDatePair(sess, fieldName, rSuf, lSuf) {
 						return true, false
 					}
-					return false, true
+					return false, false
 				}
-				if ymMatched, ymRefused := matchYearOrYearMonthSuffix(sess, rSuf, lSuf); ymMatched || ymRefused {
-					return ymMatched, ymRefused
+				if matchYearOrYearMonthSuffix(sess, fieldName, rSuf, lSuf) {
+					return true, false
 				}
-				return false, true
+				return false, false
 			}
 		}
 	}
@@ -3146,38 +3655,10 @@ func matchDelimitedNameDateOrMinuteSuffixStatus(sess *dynamicMatchSession, field
 				return true, false
 			}
 		}
-		if ymMatched, ymRefused := matchYearOrYearMonthSuffix(sess, rSuf, lSuf); ymMatched || ymRefused {
-			return ymMatched, ymRefused
-		}
-		if matchRoundedMinuteBucket(sess, fieldName, rSuf, lSuf) {
+		if matchYearOrYearMonthSuffix(sess, fieldName, rSuf, lSuf) {
 			return true, false
 		}
-		if isAllASCIIDigits(rSuf) && isAllASCIIDigits(lSuf) {
-			// Short numeric suffixes (1..4 digits, e.g. tenant_17 vs tenant_42,
-			// shard_1 vs shard_2) are distinct static identifiers and MUST refuse.
-			if len(rSuf) <= 4 || len(lSuf) <= 4 {
-				return false, true
-			}
-			// Plain numbers of 5+ digits in a shared-prefix name (e.g. temp
-			// table/batch suffix batch_12345 vs batch_67890) follow session-pair
-			// priority and otherwise serve as UNCLEAR with one Info notice.
-			if sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(rSuf) || sess.opts.IsKnownValue(lSuf)) {
-				return false, true
-			}
-			if sess.opts.WasAnsweredBefore != nil && sess.opts.WasAnsweredBefore(rSuf, sess.opts.RecordedAt) {
-				return false, true
-			}
-			if decided, boundOK := sess.checkExistingBinding(rSuf, lSuf); decided {
-				return boundOK, !boundOK
-			}
-			sess.usedDyn = true
-			sess.dynCount++
-			sess.anyUnclear = true
-			sess.unclearCount++
-			if sess.unclearReason == "" {
-				sess.unclearField = fieldName
-				sess.unclearReason = "long_numeric_name_suffix"
-			}
+		if matchRoundedMinuteBucket(sess, fieldName, rSuf, lSuf) {
 			return true, false
 		}
 	}
@@ -3298,147 +3779,59 @@ func matchCalendarDatePair(sess *dynamicMatchSession, fieldName, rDateStr, lDate
 	if !rok || !lok || rSep != lSep {
 		return false
 	}
-	rISO := rt.Format("2006-01-02")
-	lISO := lt.Format("2006-01-02")
-	if sess.matchDynamicValueMode(fieldName, rISO, lISO, false) {
-		return true
-	}
-	if sess.opts.IndexIncomplete || sess.opts.RecordedAt.IsZero() {
-		return false
-	}
-	if sess.opts.IsKnownValue != nil &&
-		(sess.opts.IsKnownValue(rDateStr) || sess.opts.IsKnownValue(lDateStr) ||
-			sess.opts.IsKnownValue(rISO) || sess.opts.IsKnownValue(lISO)) {
-		return false
-	}
-	if sess.opts.WasAnsweredBefore != nil &&
-		(sess.opts.WasAnsweredBefore(rDateStr, sess.opts.RecordedAt) ||
-			sess.opts.WasAnsweredBefore(rISO, sess.opts.RecordedAt)) {
-		return false
-	}
-	now := sess.opts.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-	checkLoc := func(loc *time.Location) bool {
-		recBase := time.Date(sess.opts.RecordedAt.In(loc).Year(), sess.opts.RecordedAt.In(loc).Month(), sess.opts.RecordedAt.In(loc).Day(), 0, 0, 0, 0, time.UTC)
-		liveBase := time.Date(now.In(loc).Year(), now.In(loc).Month(), now.In(loc).Day(), 0, 0, 0, 0, time.UTC)
-		recDelta := int(rt.Sub(recBase) / (24 * time.Hour))
-		liveDelta := int(lt.Sub(liveBase) / (24 * time.Hour))
-		diff := liveDelta - recDelta
-		if diff < -1 || diff > 1 {
-			return false
-		}
-		return recDelta >= -400 && recDelta <= 5*366 && liveDelta >= -400 && liveDelta <= 5*366
-	}
-	if checkLoc(time.UTC) || checkLoc(time.Local) {
-		sess.usedDyn = true
-		sess.dynCount++
-		sess.anyUnclear = true
-		sess.unclearCount++
-		if sess.unclearReason == "" {
-			sess.unclearField = fieldName
-			sess.unclearReason = "relative_calendar_offset"
-		}
-		return true
-	}
-	return false
+	return sess.matchDynamicValue(fieldName, rt.Format("2006-01-02"), lt.Format("2006-01-02"))
 }
 
-func sameRelativeMonthDistance(recAt, now time.Time, ry, rm, ly, lm int) bool {
-	check := func(loc *time.Location) bool {
-		rt := recAt.In(loc)
-		nt := now.In(loc)
-		recDelta := (ry*12 + rm) - (rt.Year()*12 + int(rt.Month()))
-		liveDelta := (ly*12 + lm) - (nt.Year()*12 + int(nt.Month()))
-		return recDelta == liveDelta && recDelta >= -13 && recDelta <= 60
-	}
-	return check(time.UTC) || check(time.Local)
+func formatYearMonthISO(y, m int) string {
+	var buf [7]byte
+	buf[0] = byte('0' + (y/1000)%10)
+	buf[1] = byte('0' + (y/100)%10)
+	buf[2] = byte('0' + (y/10)%10)
+	buf[3] = byte('0' + y%10)
+	buf[4] = '-'
+	buf[5] = byte('0' + (m/10)%10)
+	buf[6] = byte('0' + m%10)
+	return string(buf[:])
 }
 
-func sameRelativeYearDistance(recAt, now time.Time, rYear, lYear int) bool {
-	check := func(loc *time.Location) bool {
-		recDelta := rYear - recAt.In(loc).Year()
-		liveDelta := lYear - now.In(loc).Year()
-		return recDelta == liveDelta && recDelta >= -1 && recDelta <= 5
-	}
-	return check(time.UTC) || check(time.Local)
-}
-
-func matchYearOrYearMonthSuffix(sess *dynamicMatchSession, rSuf, lSuf string) (matched, refused bool) {
+func matchYearOrYearMonthSuffix(sess *dynamicMatchSession, fieldName, rSuf, lSuf string) bool {
 	if rSuf == lSuf {
-		return false, false
+		return false
 	}
 	ry, rm, rSep, rYM := parseYearMonthToken(rSuf)
 	ly, lm, lSep, lYM := parseYearMonthToken(lSuf)
-	if rYM && lYM {
-		if rSep != lSep || sess.opts.IndexIncomplete || sess.opts.RecordedAt.IsZero() {
-			return false, true
-		}
-		if sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(rSuf) || sess.opts.IsKnownValue(lSuf)) {
-			return false, true
-		}
-		if sess.opts.WasAnsweredBefore != nil && sess.opts.WasAnsweredBefore(rSuf, sess.opts.RecordedAt) {
-			return false, true
-		}
+	if rYM && lYM && rSep == lSep {
 		now := sess.opts.Now
 		if now.IsZero() {
 			now = time.Now()
 		}
-		if matchesClockYearMonth(sess.opts.RecordedAt, ry, rm) && matchesClockYearMonth(now, ly, lm) {
+		if !sess.opts.IndexIncomplete && !sess.opts.RecordedAt.IsZero() &&
+			(sess.opts.IsKnownValue == nil || (!sess.opts.IsKnownValue(rSuf) && !sess.opts.IsKnownValue(lSuf))) &&
+			(sess.opts.WasAnsweredBefore == nil || !sess.opts.WasAnsweredBefore(rSuf, sess.opts.RecordedAt)) &&
+			matchesClockYearMonth(sess.opts.RecordedAt, ry, rm) && matchesClockYearMonth(now, ly, lm) {
 			sess.usedDyn = true
 			sess.dynCount++
-			return true, false
+			return true
 		}
-		if sameRelativeMonthDistance(sess.opts.RecordedAt, now, ry, rm, ly, lm) {
-			sess.usedDyn = true
-			sess.dynCount++
-			sess.anyUnclear = true
-			sess.unclearCount++
-			if sess.unclearReason == "" {
-				sess.unclearReason = "relative_calendar_offset"
-			}
-			return true, false
-		}
-		return false, true
+		return sess.matchDynamicValue(fieldName, formatYearMonthISO(ry, rm), formatYearMonthISO(ly, lm))
 	}
 	rYear, rYOK := parsePlainYearToken(rSuf)
 	lYear, lYOK := parsePlainYearToken(lSuf)
-	if (rYM || rYOK) && (lYM || lYOK) {
-		if !(rYOK && lYOK) {
-			return false, true
-		}
-		if sess.opts.IndexIncomplete || sess.opts.RecordedAt.IsZero() {
-			return false, true
-		}
-		if sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(rSuf) || sess.opts.IsKnownValue(lSuf)) {
-			return false, true
-		}
-		if sess.opts.WasAnsweredBefore != nil && sess.opts.WasAnsweredBefore(rSuf, sess.opts.RecordedAt) {
-			return false, true
-		}
+	if rYOK && lYOK {
 		now := sess.opts.Now
 		if now.IsZero() {
 			now = time.Now()
 		}
-		if matchesClockYear(sess.opts.RecordedAt, rYear) && matchesClockYear(now, lYear) {
+		if !sess.opts.IndexIncomplete && !sess.opts.RecordedAt.IsZero() &&
+			(sess.opts.IsKnownValue == nil || (!sess.opts.IsKnownValue(rSuf) && !sess.opts.IsKnownValue(lSuf))) &&
+			(sess.opts.WasAnsweredBefore == nil || !sess.opts.WasAnsweredBefore(rSuf, sess.opts.RecordedAt)) &&
+			matchesClockYear(sess.opts.RecordedAt, rYear) && matchesClockYear(now, lYear) {
 			sess.usedDyn = true
 			sess.dynCount++
-			return true, false
+			return true
 		}
-		if sameRelativeYearDistance(sess.opts.RecordedAt, now, rYear, lYear) {
-			sess.usedDyn = true
-			sess.dynCount++
-			sess.anyUnclear = true
-			sess.unclearCount++
-			if sess.unclearReason == "" {
-				sess.unclearReason = "relative_calendar_offset"
-			}
-			return true, false
-		}
-		return false, true
 	}
-	return false, false
+	return false
 }
 
 type genericBinaryObjectSpec struct {

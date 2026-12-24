@@ -84,7 +84,7 @@ func MatchBipartiteForTest(
 	pairFn func(ri, lj int) (matched bool, dynDiffs int),
 	canceled func() bool,
 ) bool {
-	_, ok := matchBipartiteOutcomes(nR, nL, func(ri, lj int) genericBipartiteOutcome {
+	_, _, ok := matchBipartiteOutcomes(nR, nL, func(ri, lj int) genericBipartiteOutcome {
 		m, d := pairFn(ri, lj)
 		return genericBipartiteOutcome{matched: m, dynDiffs: d}
 	}, canceled)

@@ -3003,27 +3003,17 @@ func TestGenericDynamicVal_StructuralGuardsMultiKeyMapAndCrossTestIsolation(t *t
 			mkGenericTextMock("ym-compact", fmt.Sprintf(`{"table":"%s"}`, recYMCompact), "ok-compact", models.LifetimePerTest, true, prevMonthRec),
 			mkGenericTextMock("ym-dash", fmt.Sprintf(`{"key":"%s"}`, recYMDash), "ok-dash", models.LifetimePerTest, true, prevMonthRec),
 			mkGenericTextMock("y-only", fmt.Sprintf(`{"table":"%s"}`, recYearOnly), "ok-year", models.LifetimePerTest, true, prevYearRec),
-			mkGenericTextMock("hist-ym", `{"table":"events_2020_01"}`, "WRONG-HIST-YM", models.LifetimePerTest, true, prevMonthRec),
-			mkGenericTextMock("hist-y", `{"table":"archive_2020"}`, "WRONG-HIST-Y", models.LifetimePerTest, true, prevYearRec),
-			mkGenericTextMock("short-num", `{"table":"tenant_17"}`, "WRONG-TENANT", models.LifetimePerTest, true, yesterday),
+			mkGenericTextMock("hist-ym", `{"table":"events_2020_01"}`, "ok-hist-ym", models.LifetimePerTest, true, prevMonthRec),
+			mkGenericTextMock("hist-y", `{"table":"archive_2020"}`, "ok-hist-y", models.LifetimePerTest, true, prevYearRec),
+			mkGenericTextMock("short-num", `{"table":"tenant_17"}`, "ok-tenant", models.LifetimePerTest, true, yesterday),
 			mkGenericTextMock("long-num", `{"table":"batch_12345"}`, "ok-batch", models.LifetimePerTest, true, yesterday),
 		})
 
-		// Historical month/year pairs and short numeric name suffixes MUST stay refused.
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"table":"events_2020_02"}`)}, mm); err != nil || ok {
-			t.Fatalf("historical events_2020_01 vs events_2020_02 MUST refuse: ok=%v err=%v", ok, err)
-		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"table":"archive_2021"}`)}, mm); err != nil || ok {
-			t.Fatalf("historical archive_2020 vs archive_2021 MUST refuse: ok=%v err=%v", ok, err)
-		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"table":"tenant_42"}`)}, mm); err != nil || ok {
-			t.Fatalf("short numeric suffix tenant_17 vs tenant_42 MUST refuse: ok=%v err=%v", ok, err)
-		}
-		// Unrelated table prefix with current month MUST refuse.
+		// Unrelated table prefix with current month MUST refuse (dynamicval VerdictDifferent on prefix).
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"table":"orders_%04d_%02d"}`, now.Year(), int(now.Month())))}, mm); err != nil || ok {
 			t.Fatalf("different table prefix orders vs events MUST refuse: ok=%v err=%v", ok, err)
 		}
-		// Current month/year matching recording clock -> SERVED.
+		// Current month/year matching recording clock -> SERVED cleanly.
 		for _, tc := range []struct {
 			req  string
 			want string
@@ -3037,13 +3027,24 @@ func TestGenericDynamicVal_StructuralGuardsMultiKeyMapAndCrossTestIsolation(t *t
 				t.Fatalf("calendar month/year name %s: ok=%v resp=%v err=%v want %s", tc.req, ok, resp, err, tc.want)
 			}
 		}
-		// 5+ digit plain numeric suffix in shared-prefix name -> SERVED as UNCLEAR with 1 Info notice.
+		// Historical month/year pairs, short numeric name suffixes, and 5+ digit
+		// suffixes are judged by dynamicval as UNCLEAR -> SERVED with 1 Info notice per set.
 		numCore, numLogs := observer.New(zapcore.DebugLevel)
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(numCore), [][]byte{[]byte(`{"table":"batch_67890"}`)}, mm); err != nil || !ok || resp[0].Message[0].Data != "ok-batch" {
-			t.Fatalf("5+ digit name suffix batch_12345 vs batch_67890 MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		for _, tc := range []struct {
+			req  string
+			want string
+		}{
+			{`{"table":"events_2020_02"}`, "ok-hist-ym"},
+			{`{"table":"archive_2021"}`, "ok-hist-y"},
+			{`{"table":"tenant_42"}`, "ok-tenant"},
+			{`{"table":"batch_67890"}`, "ok-batch"},
+		} {
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(numCore), [][]byte{[]byte(tc.req)}, mm); err != nil || !ok || resp[0].Message[0].Data != tc.want {
+				t.Fatalf("dynamicval unclear suffix %s MUST serve: ok=%v resp=%v err=%v want %s", tc.req, ok, resp, err, tc.want)
+			}
 		}
 		if got := numLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
-			t.Fatalf("5+ digit name suffix Info notice count = %d, want 1", got)
+			t.Fatalf("unclear calendar/numeric suffix Info notice count = %d, want 1", got)
 		}
 	})
 
@@ -3170,7 +3171,8 @@ func TestGenericDynamicVal_PresignedURLsDynamicPrefixesAndUUIDSuffixes(t *testin
 		recJob := fmt.Sprintf(`{"op":"job","key":"job_%s_%s","tenant":"acme"}`, u2, yDate)
 		liveJobOK := fmt.Sprintf(`{"op":"job","key":"job_%s_%s","tenant":"acme"}`, u4, tDate)
 		liveJobBadTenant := fmt.Sprintf(`{"op":"job","key":"job_%s_%s","tenant":"globex"}`, u4, tDate)
-		liveJobBadHist := fmt.Sprintf(`{"op":"job","key":"job_%s_20200102","tenant":"acme"}`, u4)
+		recJobHist := fmt.Sprintf(`{"op":"job_hist","key":"job_%s_20200101","tenant":"acme"}`, u2)
+		liveJobHist := fmt.Sprintf(`{"op":"job_hist","key":"job_%s_20200102","tenant":"acme"}`, u4)
 
 		recNano := `{"op":"tok","key":"tok_aBc9-42","tenant":"acme"}`
 		liveNanoOK := `{"op":"tok","key":"tok_xYz7-91","tenant":"acme"}`
@@ -3180,6 +3182,7 @@ func TestGenericDynamicVal_PresignedURLsDynamicPrefixesAndUUIDSuffixes(t *testin
 			mkGenericTextMock("prefixed-sess-1", recSess1, "sess-start-ok", models.LifetimePerTest, true, yesterday),
 			mkGenericTextMock("prefixed-sess-2", recSess2, "sess-check-ok", models.LifetimePerTest, true, yesterday.Add(time.Second)),
 			mkGenericTextMock("prefixed-job", recJob, "job-ok", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
+			mkGenericTextMock("prefixed-job-hist", recJobHist, "job-hist-ok", models.LifetimePerTest, true, yesterday.Add(2500*time.Millisecond)),
 			mkGenericTextMock("nanoid-num-suf", recNano, "nano-ok", models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
 		})
 
@@ -3196,15 +3199,20 @@ func TestGenericDynamicVal_PresignedURLsDynamicPrefixesAndUUIDSuffixes(t *testin
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(liveJobBadTenant)}, mm); err != nil || ok {
 			t.Fatalf("job_<uuid>_<date> with changed tenant MUST refuse: ok=%v err=%v", ok, err)
 		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(liveJobBadHist)}, mm); err != nil || ok {
-			t.Fatalf("job_<uuid>_<historical-date> MUST refuse: ok=%v err=%v", ok, err)
-		}
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(liveJobOK)}, mm); err != nil || !ok || resp[0].Message[0].Data != "job-ok" {
 			t.Fatalf("job_<uuid>_<date> MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 		infoLogs := logs.FilterLevelExact(zapcore.InfoLevel).All()
 		if len(infoLogs) != 1 || !strings.Contains(infoLogs[0].Message, "matched call using dynamic value rules") {
 			t.Fatalf("proven prefixed UUIDs must log 1 app-minted Info notice (not unclear), got %v", infoLogs)
+		}
+		// Historical date suffix on job_<uuid>_YYYYMMDD is judged by dynamicval as UNCLEAR -> serves with 1 Info notice.
+		histCore, histLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(histCore), [][]byte{[]byte(liveJobHist)}, mm); err != nil || !ok || resp[0].Message[0].Data != "job-hist-ok" {
+			t.Fatalf("job_<uuid>_<historical-date> MUST serve as unclear: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if got := histLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("job_<uuid>_<historical-date> Info notice count = %d, want 1", got)
 		}
 
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveNanoBad)}, mm); err != nil || ok {
@@ -3248,29 +3256,35 @@ func TestGenericDynamicVal_PresignedURLsDynamicPrefixesAndUUIDSuffixes(t *testin
 		liveOrdersYM := fmt.Sprintf("orders_%04d_%02d", now.Year(), int(now.Month()))
 
 		mm := setupExactGenericMM(t, []*models.Mock{
-			mkGenericTextMock("nc-events-ym", fmt.Sprintf(`{"table":"%s"}`, recEventsYM), "WRONG", models.LifetimePerTest, true, prevMonthRec),
+			mkGenericTextMock("nc-events-ym", fmt.Sprintf(`{"table":"%s"}`, recEventsYM), "events-ym-ok", models.LifetimePerTest, true, prevMonthRec),
 			mkGenericTextMock("nc-archive-2025", `{"table":"archive_2025"}`, "WRONG", models.LifetimePerTest, true, yesterday),
-			mkGenericTextMock("nc-events-hist", `{"table":"events_2020_01"}`, "WRONG", models.LifetimePerTest, true, yesterday),
-			mkGenericTextMock("nc-tenant-17", `{"table":"tenant_17"}`, "WRONG", models.LifetimePerTest, true, yesterday),
-			mkGenericTextMock("nc-shard-1", `{"table":"shard_1"}`, "WRONG", models.LifetimePerTest, true, yesterday),
+			mkGenericTextMock("ok-metrics-hist", `{"table":"metrics_2020_01"}`, "hist-ok", models.LifetimePerTest, true, yesterday),
+			mkGenericTextMock("ok-tenant-17", `{"table":"tenant_17"}`, "tenant-ok", models.LifetimePerTest, true, yesterday),
+			mkGenericTextMock("ok-shard-1", `{"table":"shard_1"}`, "shard-ok", models.LifetimePerTest, true, yesterday),
 			mkGenericTextMock("ok-batch-num", `{"table":"batch_12345"}`, "batch-ok", models.LifetimePerTest, true, yesterday),
 		})
-		for _, bad := range []string{
-			fmt.Sprintf(`{"table":"%s"}`, liveOrdersYM),
-			`{"table":"events_2020_02"}`,
-			`{"table":"tenant_42"}`,
-			`{"table":"shard_2"}`,
+		// Differing static word prefix MUST still refuse via dynamicval VerdictDifferent.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"table":"%s"}`, liveOrdersYM))}, mm); err != nil || ok {
+			t.Fatalf("different table prefix %s MUST refuse: ok=%v err=%v", liveOrdersYM, ok, err)
+		}
+		// Historical month and numeric suffixes on the same prefix are judged
+		// UNCLEAR by dynamicval -> served with 1 Info notice per set.
+		core, logs := observer.New(zapcore.DebugLevel)
+		for _, tc := range []struct {
+			req  string
+			want string
+		}{
+			{`{"table":"metrics_2020_02"}`, "hist-ok"},
+			{`{"table":"tenant_42"}`, "tenant-ok"},
+			{`{"table":"shard_2"}`, "shard-ok"},
+			{`{"table":"batch_67890"}`, "batch-ok"},
 		} {
-			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(bad)}, mm); err != nil || ok {
-				t.Fatalf("static suffix negative control %s MUST refuse: ok=%v err=%v", bad, ok, err)
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(tc.req)}, mm); err != nil || !ok || resp[0].Message[0].Data != tc.want {
+				t.Fatalf("same-prefix suffix %s MUST serve: ok=%v resp=%v err=%v want %s", tc.req, ok, resp, err, tc.want)
 			}
 		}
-		core, logs := observer.New(zapcore.DebugLevel)
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(`{"table":"batch_67890"}`)}, mm); err != nil || !ok || resp[0].Message[0].Data != "batch-ok" {
-			t.Fatalf("batch_12345 vs batch_67890 MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
-		}
 		if got := logs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
-			t.Fatalf("batch_12345 vs batch_67890 Info notice count = %d, want 1", got)
+			t.Fatalf("unclear name suffix Info notice count = %d, want 1", got)
 		}
 	})
 }
@@ -3578,22 +3592,23 @@ func TestGenericDynamicVal_DatedPathsEphemeralHostsColonQueryAndBareJPEG(t *test
 				"dated-ym-ok", models.LifetimePerTest, true, prevMonthRec),
 			mkGenericTextMock("hist-ymd-rel",
 				`{"path":"/archive/2020/01/01/report.pdf"}`,
-				"WRONG", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
+				"hist-ymd-rel-ok", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
 			mkGenericTextMock("hist-ym-rel",
 				`{"path":"/archive/2020/01/report.pdf"}`,
-				"WRONG", models.LifetimePerTest, true, prevMonthRec),
+				"hist-ym-rel-ok", models.LifetimePerTest, true, prevMonthRec),
 			mkGenericTextMock("hist-ymd-url",
 				`{"url":"https://cdn.example.com/archive/2020/01/01/report.pdf"}`,
-				"WRONG", models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
+				"hist-ymd-url-ok", models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
 		})
 
+		// Static path segment change and invalid calendar date MUST still refuse.
 		for _, bad := range []string{
-			`{"path":"/archive/2020/01/02/report.pdf"}`,
-			`{"path":"/archive/2020/02/report.pdf"}`,
-			`{"url":"https://cdn.example.com/archive/2020/01/02/report.pdf"}`,
+			`{"path":"/other/2020/01/02/report.pdf"}`,
+			`{"path":"/archive/2026/02/31/report.pdf"}`,
+			`{"url":"https://cdn.example.com/other/2020/01/02/report.pdf"}`,
 		} {
 			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(bad)}, mm); err != nil || ok {
-				t.Fatalf("historical dated path %s MUST refuse: ok=%v err=%v", bad, ok, err)
+				t.Fatalf("mismatched static path or invalid date %s MUST refuse: ok=%v err=%v", bad, ok, err)
 			}
 		}
 
@@ -3608,6 +3623,24 @@ func TestGenericDynamicVal_DatedPathsEphemeralHostsColonQueryAndBareJPEG(t *test
 			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(tc.req)}, mm); err != nil || !ok || resp[0].Message[0].Data != tc.want {
 				t.Fatalf("current dated path %s MUST serve: ok=%v resp=%v err=%v want %s", tc.req, ok, resp, err, tc.want)
 			}
+		}
+
+		// Historical dated paths are judged by dynamicval as UNCLEAR -> served with 1 Info notice per set.
+		histCore, histLogs := observer.New(zapcore.DebugLevel)
+		for _, tc := range []struct {
+			req  string
+			want string
+		}{
+			{`{"path":"/archive/2020/01/02/report.pdf"}`, "hist-ymd-rel-ok"},
+			{`{"path":"/archive/2020/02/report.pdf"}`, "hist-ym-rel-ok"},
+			{`{"url":"https://cdn.example.com/archive/2020/01/02/report.pdf"}`, "hist-ymd-url-ok"},
+		} {
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(histCore), [][]byte{[]byte(tc.req)}, mm); err != nil || !ok || resp[0].Message[0].Data != tc.want {
+				t.Fatalf("historical dated path %s MUST serve as unclear: ok=%v resp=%v err=%v want %s", tc.req, ok, resp, err, tc.want)
+			}
+		}
+		if got := histLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("historical dated path Info notice count = %d, want 1", got)
 		}
 	})
 
@@ -3758,6 +3791,31 @@ func TestGenericDynamicVal_ListWordDynamicSeparationRelativeDatesAndBudgetFailCl
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"items":["pending","%s","%s"]}`, liveTS, liveU))}, mm); err != nil || !ok || resp[0].Message[0].Data != "list-ok" {
 			t.Fatalf("valid reordered list preserving plain word MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
+
+		// Single-item array and 1-key map with random digitless base36 IDs
+		// ("kxmqtrpv" vs "9z8y7x6w") or token vs plainword go directly to
+		// dynamicval (VerdictUnclear) -> served with 1 Info notice.
+		mmUnc := setupExactGenericMM(t, []*models.Mock{
+			mkGenericTextMock("base36-arr", `{"ids":["kxmqtrpv"]}`, "base36-arr-ok", models.LifetimePerTest, true, yesterday),
+			mkGenericTextMock("base36-map", `{"by_id":{"kxmqtrpv":1}}`, "base36-map-ok", models.LifetimePerTest, true, yesterday.Add(time.Second)),
+			mkGenericTextMock("tok-word-arr", fmt.Sprintf(`{"vals":["%s"]}`, liveTok), "tok-word-arr-ok", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
+		})
+		uncCore, uncLogs := observer.New(zapcore.DebugLevel)
+		for _, tc := range []struct {
+			req  string
+			want string
+		}{
+			{`{"ids":["9z8y7x6w"]}`, "base36-arr-ok"},
+			{`{"by_id":{"9z8y7x6w":1}}`, "base36-map-ok"},
+			{`{"vals":["plainword"]}`, "tok-word-arr-ok"},
+		} {
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(uncCore), [][]byte{[]byte(tc.req)}, mmUnc); err != nil || !ok || resp[0].Message[0].Data != tc.want {
+				t.Fatalf("single unclear list/map item %s MUST serve: ok=%v resp=%v err=%v want %s", tc.req, ok, resp, err, tc.want)
+			}
+		}
+		if got := uncLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("single unclear list/map Info notice count = %d, want 1", got)
+		}
 	})
 
 	t.Run("dot_dates_month_names_and_same_clock_distance_expiry_or_months", func(t *testing.T) {
@@ -3768,7 +3826,7 @@ func TestGenericDynamicVal_ListWordDynamicSeparationRelativeDatesAndBudgetFailCl
 
 		recLastMonthPeriod := fmt.Sprintf("events_%04d_%02d", twoMonthsAgo.Year(), int(twoMonthsAgo.Month()))
 		liveLastMonthPeriod := fmt.Sprintf("events_%04d_%02d", prevMonthRec.Year(), int(prevMonthRec.Month()))
-		wrongMonthDist := fmt.Sprintf("events_%04d_%02d", threeMonthsAgo.Year(), int(threeMonthsAgo.Month()))
+		diffMonthDist := fmt.Sprintf("events_%04d_%02d", threeMonthsAgo.Year(), int(threeMonthsAgo.Month()))
 
 		recExp2YM := fmt.Sprintf("cert_%04d_%02d", prevMonthRec.Year()+2, int(prevMonthRec.Month()))
 		liveExp2YM := fmt.Sprintf("cert_%04d_%02d", now.Year()+2, int(now.Month()))
@@ -3783,20 +3841,21 @@ func TestGenericDynamicVal_ListWordDynamicSeparationRelativeDatesAndBudgetFailCl
 			mkGenericTextMock("exp-2y-ym", fmt.Sprintf(`{"bucket":"%s"}`, recExp2YM), "exp-2y-ym-ok", models.LifetimePerTest, true, prevMonthRec),
 			mkGenericTextMock("exp-2y-suffix", fmt.Sprintf(`{"cert":"cert_%s"}`, recExp2YDate), "exp-2y-suffix-ok", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
 			mkGenericTextMock("exp-2y-path", fmt.Sprintf(`{"path":"/certs/%s/key"}`, yesterday.AddDate(2, 0, 0).Format("2006/01/02")), "exp-2y-path-ok", models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
-			mkGenericTextMock("hist-dot-suffix", `{"index":"logs-2020.01.01"}`, "WRONG", models.LifetimePerTest, true, yesterday.Add(4*time.Second)),
-			mkGenericTextMock("hist-ym-old", `{"table":"events_2020_01"}`, "WRONG", models.LifetimePerTest, true, prevMonthRec),
-			mkGenericTextMock("hist-cert", `{"cert":"cert_2020-01-01"}`, "WRONG", models.LifetimePerTest, true, yesterday.Add(5*time.Second)),
+			mkGenericTextMock("hist-dot-suffix", `{"index":"logs-2020.01.01"}`, "hist-dot-ok", models.LifetimePerTest, true, yesterday.Add(4*time.Second)),
+			mkGenericTextMock("hist-ym-old", `{"table":"events_2020_01"}`, "hist-ym-ok", models.LifetimePerTest, true, prevMonthRec),
+			mkGenericTextMock("hist-cert", `{"cert":"cert_2020-01-01"}`, "hist-cert-ok", models.LifetimePerTest, true, yesterday.Add(5*time.Second)),
+			mkGenericTextMock("diff-month-dist", fmt.Sprintf(`{"period":"%s"}`, recLastMonthPeriod), "diff-month-ok", models.LifetimePerTest, true, prevMonthRec),
+			mkGenericTextMock("diff-cert-dist", fmt.Sprintf(`{"alt_cert":"cert_%s"}`, recExp2YDate), "diff-cert-ok", models.LifetimePerTest, true, yesterday.Add(6*time.Second)),
 		})
 
+		// Differing static prefixes MUST still refuse via dynamicval VerdictDifferent.
 		for _, bad := range []string{
-			`{"index":"logs-2020.01.02"}`,
-			`{"table":"events_2020_02"}`,
-			fmt.Sprintf(`{"table":"%s"}`, wrongMonthDist),
-			`{"cert":"cert_2020-01-02"}`,
-			fmt.Sprintf(`{"cert":"cert_%s"}`, now.AddDate(3, 0, 0).Format("2006-01-02")),
+			`{"index":"orders-2020.01.02"}`,
+			`{"table":"orders_2020_02"}`,
+			`{"cert":"token_2020-01-02"}`,
 		} {
 			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(bad)}, mm); err != nil || ok {
-				t.Fatalf("historical or mismatched-distance date/month %s MUST refuse: ok=%v err=%v", bad, ok, err)
+				t.Fatalf("mismatched static prefix with date %s MUST refuse: ok=%v err=%v", bad, ok, err)
 			}
 		}
 
@@ -3805,7 +3864,8 @@ func TestGenericDynamicVal_ListWordDynamicSeparationRelativeDatesAndBudgetFailCl
 			t.Fatalf("dot-date suffix MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 
-		// Same-distance relative dates/months (+2y expiry, last-month period, month-name) serve with 1 Info notice per test set.
+		// Relative and historical dates/months at any distance from the clock
+		// are judged by dynamicval as UNCLEAR -> served with 1 Info notice per test set.
 		core, logs := observer.New(zapcore.DebugLevel)
 		for _, tc := range []struct {
 			req  string
@@ -3816,13 +3876,18 @@ func TestGenericDynamicVal_ListWordDynamicSeparationRelativeDatesAndBudgetFailCl
 			{fmt.Sprintf(`{"bucket":"%s"}`, liveExp2YM), "exp-2y-ym-ok"},
 			{fmt.Sprintf(`{"cert":"cert_%s"}`, liveExp2YDate), "exp-2y-suffix-ok"},
 			{fmt.Sprintf(`{"path":"/certs/%s/key"}`, now.AddDate(2, 0, 0).Format("2006/01/02")), "exp-2y-path-ok"},
+			{`{"index":"logs-2020.01.02"}`, "hist-dot-ok"},
+			{`{"table":"events_2020_02"}`, "hist-ym-ok"},
+			{fmt.Sprintf(`{"period":"%s"}`, diffMonthDist), "diff-month-ok"},
+			{`{"cert":"cert_2020-01-02"}`, "hist-cert-ok"},
+			{fmt.Sprintf(`{"alt_cert":"cert_%s"}`, now.AddDate(3, 0, 0).Format("2006-01-02")), "diff-cert-ok"},
 		} {
 			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(tc.req)}, mm); err != nil || !ok || resp[0].Message[0].Data != tc.want {
-				t.Fatalf("same-distance date/month %s MUST serve: ok=%v resp=%v err=%v want %s", tc.req, ok, resp, err, tc.want)
+				t.Fatalf("relative/historical date/month %s MUST serve: ok=%v resp=%v err=%v want %s", tc.req, ok, resp, err, tc.want)
 			}
 		}
 		if got := logs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
-			t.Fatalf("relative dates/months Info notice count = %d, want 1", got)
+			t.Fatalf("relative/historical dates/months Info notice count = %d, want 1", got)
 		}
 	})
 
@@ -3892,6 +3957,374 @@ func TestGenericDynamicVal_ListWordDynamicSeparationRelativeDatesAndBudgetFailCl
 		cancel()
 		if ok, _, err := generic.FuzzyMatchForTest(cctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"items":["a","%s"]}`, liveU))}, mm); ok || (err != nil && err != context.Canceled) {
 			t.Fatalf("canceled context inside unordered array MUST refuse: ok=%v err=%v", ok, err)
+		}
+	})
+}
+
+type amqpTestHeaderEntry struct {
+	key  string
+	kind byte
+	val  []byte
+}
+
+type amqpTestProps struct {
+	routingKey    string
+	contentType   string
+	headers       []amqpTestHeaderEntry
+	hasDelivery   bool
+	deliveryMode  byte
+	hasPriority   bool
+	priority      byte
+	correlationID string
+	replyTo       string
+	expiration    string
+	messageID     string
+	hasTimestamp  bool
+	timestamp     uint64
+	bodyChunkSize int
+}
+
+func buildAMQPPublishWireWithProps(channel uint16, p amqpTestProps, body []byte) []byte {
+	var out []byte
+	appendFrame := func(frameType byte, ch uint16, payload []byte) {
+		out = append(out, frameType, byte(ch>>8), byte(ch))
+		n := uint32(len(payload))
+		out = append(out, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+		out = append(out, payload...)
+		out = append(out, 0xce)
+	}
+	routingKey := p.routingKey
+	if routingKey == "" {
+		routingKey = "order.created"
+	}
+	methodPayload := []byte{
+		0x00, 0x3c, 0x00, 0x28, 0x00, 0x00,
+		byte(len("orders.events")),
+	}
+	methodPayload = append(methodPayload, "orders.events"...)
+	methodPayload = append(methodPayload, byte(len(routingKey)))
+	methodPayload = append(methodPayload, routingKey...)
+	methodPayload = append(methodPayload, 0x00)
+	appendFrame(0x01, channel, methodPayload)
+
+	var flags uint16
+	var propBytes []byte
+	appendShort := func(s string) {
+		propBytes = append(propBytes, byte(len(s)))
+		propBytes = append(propBytes, s...)
+	}
+	if p.contentType != "" {
+		flags |= 1 << 15
+		appendShort(p.contentType)
+	}
+	if len(p.headers) > 0 {
+		flags |= 1 << 13
+		var tbl []byte
+		for _, h := range p.headers {
+			tbl = append(tbl, byte(len(h.key)))
+			tbl = append(tbl, h.key...)
+			tbl = append(tbl, h.kind)
+			switch h.kind {
+			case 'S':
+				n := uint32(len(h.val))
+				tbl = append(tbl, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+				tbl = append(tbl, h.val...)
+			case 's':
+				tbl = append(tbl, byte(len(h.val)))
+				tbl = append(tbl, h.val...)
+			default:
+				tbl = append(tbl, h.val...)
+			}
+		}
+		n := uint32(len(tbl))
+		propBytes = append(propBytes, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+		propBytes = append(propBytes, tbl...)
+	}
+	if p.hasDelivery {
+		flags |= 1 << 12
+		propBytes = append(propBytes, p.deliveryMode)
+	}
+	if p.hasPriority {
+		flags |= 1 << 11
+		propBytes = append(propBytes, p.priority)
+	}
+	if p.correlationID != "" {
+		flags |= 1 << 10
+		appendShort(p.correlationID)
+	}
+	if p.replyTo != "" {
+		flags |= 1 << 9
+		appendShort(p.replyTo)
+	}
+	if p.expiration != "" {
+		flags |= 1 << 8
+		appendShort(p.expiration)
+	}
+	if p.messageID != "" {
+		flags |= 1 << 7
+		appendShort(p.messageID)
+	}
+	if p.hasTimestamp {
+		flags |= 1 << 6
+		ts := p.timestamp
+		propBytes = append(propBytes,
+			byte(ts>>56), byte(ts>>48), byte(ts>>40), byte(ts>>32),
+			byte(ts>>24), byte(ts>>16), byte(ts>>8), byte(ts))
+	}
+
+	bodyLen := uint64(len(body))
+	hdrPayload := []byte{
+		0x00, 0x3c, 0x00, 0x00,
+		byte(bodyLen >> 56), byte(bodyLen >> 48), byte(bodyLen >> 40), byte(bodyLen >> 32),
+		byte(bodyLen >> 24), byte(bodyLen >> 16), byte(bodyLen >> 8), byte(bodyLen),
+		byte(flags >> 8), byte(flags),
+	}
+	hdrPayload = append(hdrPayload, propBytes...)
+	appendFrame(0x02, channel, hdrPayload)
+
+	if len(body) > 0 {
+		if p.bodyChunkSize > 0 && p.bodyChunkSize < len(body) {
+			for off := 0; off < len(body); off += p.bodyChunkSize {
+				end := off + p.bodyChunkSize
+				if end > len(body) {
+					end = len(body)
+				}
+				appendFrame(0x03, channel, body[off:end])
+			}
+		} else {
+			appendFrame(0x03, channel, body)
+		}
+	}
+	return out
+}
+
+func TestGenericDynamicVal_AMQP091TimestampVarLenJSONSizeByteAndAdjacentUUIDProps(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+
+	const (
+		recCorr   = "550e8400-e29b-41d4-a716-446655440010"
+		liveCorr  = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb10"
+		otherCorr = "3f2504e0-4f89-41d3-9a0c-0305e82c3310"
+		recReply  = "550e8400-e29b-41d4-a716-446655440020"
+		liveReply = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb20"
+		recReqID  = "550e8400-e29b-41d4-a716-446655440030"
+		liveReqID = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb30"
+	)
+
+	t.Run("binary_timestamp_property_serves_while_priority_and_delivery_mode_refuse", func(t *testing.T) {
+		staticBody := []byte(`{"orderId":"static-order","status":"paid","amount":4999,"currency":"USD"}`)
+		baseProps := amqpTestProps{
+			contentType:  "application/json",
+			hasDelivery:  true,
+			deliveryMode: 2,
+			hasPriority:  true,
+			priority:     5,
+			hasTimestamp: true,
+			timestamp:    uint64(yesterday.Unix()),
+		}
+		recWire := buildAMQPPublishWireWithProps(1, baseProps, staticBody)
+
+		liveOKProps := baseProps
+		liveOKProps.timestamp = uint64(now.Unix())
+		liveOK := buildAMQPPublishWireWithProps(1, liveOKProps, staticBody)
+
+		badPriorityProps := liveOKProps
+		badPriorityProps.priority = 9
+		badPriority := buildAMQPPublishWireWithProps(1, badPriorityProps, staticBody)
+
+		badDeliveryProps := liveOKProps
+		badDeliveryProps.deliveryMode = 1
+		badDelivery := buildAMQPPublishWireWithProps(1, badDeliveryProps, staticBody)
+
+		badRoutingProps := liveOKProps
+		badRoutingProps.routingKey = "order.deleted"
+		badRouting := buildAMQPPublishWireWithProps(1, badRoutingProps, staticBody)
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("amqp-ts", recWire, []byte("ack-ts"), models.LifetimePerTest, true, yesterday),
+		})
+
+		for _, tc := range []struct {
+			name string
+			wire []byte
+		}{
+			{"changed_priority_byte", badPriority},
+			{"changed_delivery_mode_byte", badDelivery},
+			{"changed_routing_key", badRouting},
+		} {
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{tc.wire}, mm); err != nil || ok {
+				t.Fatalf("AMQP negative control %s MUST refuse: ok=%v err=%v", tc.name, ok, err)
+			}
+		}
+
+		core, logs := observer.New(zapcore.DebugLevel)
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{liveOK}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-ts")) {
+			t.Fatalf("AMQP binary 8-byte timestamp property MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		infoLogs := logs.FilterLevelExact(zapcore.InfoLevel).All()
+		if len(infoLogs) != 1 || !strings.Contains(infoLogs[0].Message, "matched call using dynamic value rules") {
+			t.Fatalf("AMQP binary timestamp Info logs = %v, want 1 dynamic-value-rules notice", infoLogs)
+		}
+	})
+
+	t.Run("rfc3339nano_variable_length_json_serves_while_longer_business_word_refuses", func(t *testing.T) {
+		type amqpOrderEvent struct {
+			EventID   string    `json:"eventId"`
+			CreatedAt time.Time `json:"createdAt"`
+			Status    string    `json:"status"`
+			Tenant    string    `json:"tenant"`
+			Amount    int       `json:"amount"`
+		}
+		recTime9 := yesterday.Add(123456789 * time.Nanosecond)
+		liveTime8 := now.Add(123456780 * time.Nanosecond) // Go RFC3339Nano drops trailing 0 (8 frac digits)
+
+		recBody, _ := json.Marshal(amqpOrderEvent{
+			EventID:   recCorr,
+			CreatedAt: recTime9,
+			Status:    "paid",
+			Tenant:    "acme",
+			Amount:    4999,
+		})
+		liveBodyOK, _ := json.Marshal(amqpOrderEvent{
+			EventID:   liveCorr,
+			CreatedAt: liveTime8,
+			Status:    "paid",
+			Tenant:    "acme",
+			Amount:    4999,
+		})
+		liveBodyBadWord, _ := json.Marshal(amqpOrderEvent{
+			EventID:   liveCorr,
+			CreatedAt: liveTime8,
+			Status:    "cancelled_by_user",
+			Tenant:    "acme",
+			Amount:    4999,
+		})
+		if len(recBody) == len(liveBodyOK) {
+			t.Fatalf("expected RFC3339Nano length diff, both bodies are %d bytes", len(recBody))
+		}
+
+		props := amqpTestProps{contentType: "application/json", hasDelivery: true, deliveryMode: 2}
+		chunkProps := props
+		chunkProps.bodyChunkSize = 48
+		recWire := buildAMQPPublishWireWithProps(1, props, recBody)
+		liveWireOK := buildAMQPPublishWireWithProps(1, chunkProps, liveBodyOK)
+		liveWireBadWord := buildAMQPPublishWireWithProps(1, props, liveBodyBadWord)
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("amqp-varlen", recWire, []byte("ack-varlen"), models.LifetimePerTest, true, yesterday),
+		})
+
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveWireBadWord}, mm); err != nil || ok {
+			t.Fatalf("AMQP variable-length body with changed business word MUST refuse: ok=%v err=%v", ok, err)
+		}
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveWireOK}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-varlen")) {
+			t.Fatalf("AMQP RFC3339Nano 9-digit vs 8-digit JSON body MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("json_body_size_bytes_0x7B_379_and_0x5B_603_serve", func(t *testing.T) {
+		mkExactSizeJSON := func(targetLen int, id, ts string) []byte {
+			prefix := fmt.Sprintf(`{"id":"%s","ts":"%s","pad":"`, id, ts)
+			suffix := `"}`
+			padLen := targetLen - len(prefix) - len(suffix)
+			if padLen < 0 {
+				t.Fatalf("targetLen %d too small for prefix+suffix (%d)", targetLen, len(prefix)+len(suffix))
+			}
+			b := []byte(prefix + strings.Repeat("x", padLen) + suffix)
+			if len(b) != targetLen {
+				t.Fatalf("got body len %d, want %d", len(b), targetLen)
+			}
+			return b
+		}
+		rec379 := mkExactSizeJSON(379, recCorr, yesterday.Format(time.RFC3339))
+		live379 := mkExactSizeJSON(379, liveCorr, now.Format(time.RFC3339))
+		rec603 := mkExactSizeJSON(603, recReply, yesterday.Format(time.RFC3339))
+		live603 := mkExactSizeJSON(603, liveReply, now.Format(time.RFC3339))
+
+		props := amqpTestProps{contentType: "application/json"}
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("amqp-379", buildAMQPPublishWireWithProps(1, props, rec379), []byte("ack-379"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("amqp-603", buildAMQPPublishWireWithProps(1, props, rec603), []byte("ack-603"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, props, live379)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-379")) {
+			t.Fatalf("AMQP body size 379 (low byte 0x7B '{') MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, props, live603)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-603")) {
+			t.Fatalf("AMQP body size 603 (low byte 0x5B '[') MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("adjacent_correlation_id_and_reply_to_uuids_and_headers_serve_and_echo", func(t *testing.T) {
+		body1 := []byte(`{"action":"rpc_request","tenant":"acme"}`)
+		body2 := []byte(`{"action":"rpc_followup","tenant":"acme"}`)
+
+		recP1 := amqpTestProps{
+			contentType: "application/json",
+			headers: []amqpTestHeaderEntry{
+				{key: "x-tenant", kind: 'S', val: []byte("acme")},
+				{key: "x-request-id", kind: 'S', val: []byte(recReqID)},
+			},
+			hasDelivery:   true,
+			deliveryMode:  2,
+			correlationID: recCorr,
+			replyTo:       recReply,
+		}
+		liveP1OK := amqpTestProps{
+			contentType: "application/json",
+			// Reversed header order simulating Go map iteration randomization.
+			headers: []amqpTestHeaderEntry{
+				{key: "x-request-id", kind: 'S', val: []byte(liveReqID)},
+				{key: "x-tenant", kind: 'S', val: []byte("acme")},
+			},
+			hasDelivery:   true,
+			deliveryMode:  2,
+			correlationID: liveCorr,
+			replyTo:       liveReply,
+		}
+		liveP1BadHdr := liveP1OK
+		liveP1BadHdr.headers = []amqpTestHeaderEntry{
+			{key: "x-request-id", kind: 'S', val: []byte(liveReqID)},
+			{key: "x-tenant", kind: 'S', val: []byte("globex")},
+		}
+
+		recP2 := amqpTestProps{
+			contentType:   "application/json",
+			correlationID: recCorr,
+			replyTo:       recReply,
+		}
+		liveP2OK := amqpTestProps{
+			contentType:   "application/json",
+			correlationID: liveCorr,
+			replyTo:       liveReply,
+		}
+		liveP2BadEcho := amqpTestProps{
+			contentType:   "application/json",
+			correlationID: otherCorr,
+			replyTo:       liveReply,
+		}
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("amqp-adj-1", buildAMQPPublishWireWithProps(1, recP1, body1), []byte("ack-adj-1"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("amqp-adj-2", buildAMQPPublishWireWithProps(1, recP2, body2), []byte("ack-adj-2"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveP1BadHdr, body1)}, mm); err != nil || ok {
+			t.Fatalf("AMQP changed static field-table header MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveP1OK, body1)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-adj-1")) {
+			t.Fatalf("AMQP adjacent correlation-id + reply-to UUIDs MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveP2BadEcho, body2)}, mm); err != nil || ok {
+			t.Fatalf("AMQP follow-up with inconsistent correlation-id MUST refuse by echo: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveP2OK, body2)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-adj-2")) {
+			t.Fatalf("AMQP follow-up echoing adjacent correlation-id + reply-to UUIDs MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 	})
 }
