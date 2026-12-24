@@ -3797,6 +3797,7 @@ var jwtVolatileClaims = map[string]bool{
 	"nbf":           true,
 	"jti":           true,
 	"auth_time":     true,
+	"rat":           true,
 	"nonce":         true,
 	"sid":           true,
 	"updated_at":    true,
@@ -3809,6 +3810,12 @@ var jwtVolatileClaims = map[string]bool{
 	"session_state": true,
 	"origin_jti":    true,
 	"event_id":      true,
+}
+
+// IsJWTVolatileClaim reports whether claimName is in the closed set of
+// per-call temporal, nonce, or session JWT claims permitted to rotate.
+func IsJWTVolatileClaim(claimName string) bool {
+	return jwtVolatileClaims[claimName]
 }
 
 func matchJWTAllowRotation(recJWT, liveJWT string, opts Options, rotated bool) bool {
