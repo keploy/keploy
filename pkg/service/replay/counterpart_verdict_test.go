@@ -3892,7 +3892,7 @@ func TestCounterpartGate_OnDiskPhaseFirstCachingBatchCtxAndSpeed(t *testing.T) {
 			Name: "http-good-a",
 			Kind: models.HTTP,
 			Spec: models.MockSpec{
-				HTTPReq: &models.HTTPReq{Method: models.MethodPost, URL: "http://svc/orders", Body: `{"sku":"A"}`},
+				HTTPReq: &models.HTTPReq{Method: models.Method("POST"), URL: "http://svc/orders", Body: `{"sku":"A"}`},
 			},
 		}
 		mysqlGood := &models.Mock{
