@@ -207,6 +207,9 @@ func (a *Agent) StoreMocksCommit(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.svc.(interface{ ServesExactConcurrent() bool }); ok && provenswitch.ExactMatching() && s.ServesExactConcurrent() {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
 	}
+	if provenswitch.ExactMatching() {
+		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
+	}
 	respondAgent(w, r, http.StatusOK, nil)
 }
 

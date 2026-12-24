@@ -3,14 +3,17 @@ package replay
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 )
@@ -733,6 +736,179 @@ func byName(m map[string][]string) map[string]bool {
 		out[k] = true
 	}
 	return out
+}
+
+// exactMatchingForSet returns the single per-test-set exact-matching decision.
+// Before resolveExactServingForSet runs (e.g. direct unit tests), it falls back
+// to provenswitch.ExactMatching(). Once resolved at RunTestSet start, every
+// replay exact-matching decision reads this value so an older agent (<= v3.13.23)
+// runs the entire set on the released legacy path.
+func (r *Replayer) exactMatchingForSet() bool {
+	if r == nil {
+		return provenswitch.ExactMatching()
+	}
+	r.exactForSetMu.Lock()
+	state := r.exactForSetState
+	r.exactForSetMu.Unlock()
+	switch state {
+	case 1:
+		return true
+	case -1:
+		return false
+	default:
+		return provenswitch.ExactMatching()
+	}
+}
+
+// exactProbeMaxAttempts and exactProbeRetryDelay control brief retries when
+// probing GET /agent/health for X-Keploy-Exact-Serving fails with a transport
+// error, timeout, or non-200 status. Only an HTTP 200 answer without the header
+// is treated as an older agent; persistent probe errors stop the set as not
+// judged rather than silently turning strict matching off on a new agent.
+var (
+	exactProbeMaxAttempts = 3
+	exactProbeRetryDelay  = 150 * time.Millisecond
+)
+
+// resetExactForSet clears the per-test-set exact-matching decision at the
+// entry of RunTestSet so no state from a previous set can linger before
+// resolveExactServingForSet runs for the new set.
+func (r *Replayer) resetExactForSet() {
+	if r == nil {
+		return
+	}
+	r.exactForSetMu.Lock()
+	r.exactForSetState = 0
+	r.exactForSetLegacyWarning = ""
+	r.exactForSetMu.Unlock()
+}
+
+// exactLegacyWarning returns the test-report warning recorded when this test
+// set fell back to the released legacy path because an older agent answered
+// HTTP 200 on /agent/health without X-Keploy-Exact-Serving.
+func (r *Replayer) exactLegacyWarning() string {
+	if r == nil {
+		return ""
+	}
+	r.exactForSetMu.Lock()
+	w := r.exactForSetLegacyWarning
+	r.exactForSetMu.Unlock()
+	return w
+}
+
+// resolveExactServingForSet decides once at the start of a test set whether
+// this set runs exact matching or the released legacy path.
+//
+//   - Only an HTTP 200 /agent/health answer WITHOUT X-Keploy-Exact-Serving is
+//     treated as an older agent (exactForSetState = -1), logged at WARN and
+//     recorded into TestReport.CaptureWarnings.
+//   - A transport error, timeout, or non-200 status is retried briefly and
+//     then returned as an error so the caller stops the set as not judged
+//     (INTERNAL_ERR), never silently turning strict matching off on a new agent.
+//   - When instrumentation does not implement pkg.ExactServingProber and no
+//     health header is available, exact serving is assumed with an INFO log.
+func (r *Replayer) resolveExactServingForSet(ctx context.Context, testSetID string, healthHdr http.Header) error {
+	if r == nil {
+		return nil
+	}
+	if !provenswitch.ExactMatching() || r.noAgent {
+		r.exactForSetMu.Lock()
+		r.exactForSetState = -1
+		r.exactForSetLegacyWarning = ""
+		r.exactForSetMu.Unlock()
+		return nil
+	}
+	if healthHdr == nil {
+		if sr, ok := r.instrumentation.(pkg.StartupHealthReader); ok {
+			healthHdr = sr.TakeStartupHealth()
+		}
+	}
+	var supported bool
+	var probeErr error
+	var agentVer string
+	if healthHdr != nil {
+		supported = models.IsExactServingAck(healthHdr.Get(models.ExactServingAckHeader))
+		agentVer = strings.TrimSpace(healthHdr.Get(models.AgentVersionHeader))
+	} else {
+		prober, ok := r.instrumentation.(pkg.ExactServingProber)
+		if !ok {
+			r.exactForSetMu.Lock()
+			r.exactForSetState = 1
+			r.exactForSetLegacyWarning = ""
+			r.exactForSetMu.Unlock()
+			if r.logger != nil {
+				r.logger.Info("instrumentation does not expose exact-serving health probe; assuming exact serving for this test set",
+					zap.String("test_set", testSetID))
+			}
+			return nil
+		}
+		attempts := exactProbeMaxAttempts
+		if attempts < 1 {
+			attempts = 1
+		}
+		for attempt := 1; attempt <= attempts; attempt++ {
+			supported, probeErr = prober.SupportsExactServing(ctx)
+			if probeErr == nil {
+				agentVer = strings.TrimSpace(pkg.AgentVersionOf(r.instrumentation))
+				break
+			}
+			if attempt == attempts || ctx.Err() != nil {
+				break
+			}
+			if exactProbeRetryDelay > 0 {
+				timer := time.NewTimer(exactProbeRetryDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					probeErr = ctx.Err()
+				case <-timer.C:
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
+		}
+		if probeErr != nil {
+			agentURI := ""
+			if r.config != nil {
+				agentURI = pkg.ShownAgentURI(r.config.AgentURI())
+			}
+			if r.logger != nil {
+				r.logger.Error("agent exact-serving health probe failed; stopping test set as not judged instead of falling back leniently",
+					zap.String("test_set", testSetID),
+					zap.String("agent_uri", agentURI),
+					zap.Int("attempts", attempts),
+					zap.Error(probeErr))
+			}
+			return fmt.Errorf("agent exact-serving health probe failed for test set %q after %d attempts: %w", testSetID, attempts, probeErr)
+		}
+	}
+	if supported {
+		r.exactForSetMu.Lock()
+		r.exactForSetState = 1
+		r.exactForSetLegacyWarning = ""
+		r.exactForSetMu.Unlock()
+		return nil
+	}
+	agentURI := ""
+	if r.config != nil {
+		agentURI = pkg.ShownAgentURI(r.config.AgentURI())
+	}
+	if agentVer == "" {
+		agentVer = "unknown"
+	}
+	warnMsg := fmt.Sprintf("agent (version %s) did not advertise %s; test set %q ran on the released legacy path without strict matching", agentVer, models.ExactServingAckHeader, testSetID)
+	r.exactForSetMu.Lock()
+	r.exactForSetState = -1
+	r.exactForSetLegacyWarning = warnMsg
+	r.exactForSetMu.Unlock()
+	if r.logger != nil {
+		r.logger.Warn("agent did not advertise exact serving; running this test set on the released legacy path",
+			zap.String("test_set", testSetID),
+			zap.String("agent_uri", agentURI),
+			zap.String("agent_version", agentVer))
+	}
+	return nil
 }
 
 // sortedTests are set's tests, sorted.

@@ -61,9 +61,9 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/service/agent/storemocks_staged.go":                true,
 	"pkg/service/mock/replay.go":                            true,
 	"pkg/service/replay/concurrent_shares.go":               true,
-	"pkg/service/replay/exact.go":                           true,
 	"pkg/service/replay/proven_verdicts.go":                 true,
 	"pkg/service/replay/templates.go":                       true,
+	"pkg/service/replay/test_request_read.go":               true,
 	"pkg/variables/table.go":                                true,
 }
 
@@ -86,6 +86,9 @@ var allowedMixedExactMatchingFuncs = map[string]map[string]bool{
 		"(Proxy).warmLearnSet":              true,
 		"(Proxy).wireReplayMockManager":     true,
 		"(Proxy).withdrawCaptureOn":         true,
+	},
+	"pkg/agent/routes/record.go": {
+		"(Agent).Health": true,
 	},
 	"pkg/platform/http/agent.go": {
 		"(AgentClient).PushScopeTableWithBackground": true,

@@ -578,6 +578,7 @@ func (a *AgentClient) commitStoreMocks(ctx context.Context, stagingID string, ex
 
 		respInstance := res.Header.Get(models.AgentInstanceHeader)
 		exactConcurrent := res.Header.Get(models.ExactConcurrentHeader) == models.ExactConcurrentServes
+		exactServingAck := models.IsExactServingAck(res.Header.Get(models.ExactServingAckHeader))
 		respBody, readErr := io.ReadAll(io.LimitReader(res.Body, maxStoreMocksFailBody+1))
 		_ = res.Body.Close()
 		cancel()
@@ -608,6 +609,7 @@ func (a *AgentClient) commitStoreMocks(ctx context.Context, stagingID string, ex
 				}
 				return false, "", retries, fmt.Errorf("storemocks commit failed with status %d and no message", res.StatusCode)
 			}
+			a.storeMocksExactAck.Store(exactServingAck)
 			return exactConcurrent, "", retries, nil
 		}
 

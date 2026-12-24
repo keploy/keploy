@@ -104,7 +104,11 @@ func failTestsWithMisses(results []models.TestResult) []string {
 }
 
 func failTestsWithMissesForPlan(plan *exactPlan, results []models.TestResult, consumers map[string][]string, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) []string {
-	if !provenswitch.On() && !provenswitch.ExactMatching() {
+	return failTestsWithMissesForPlanWith(plan, results, consumers, totalConsumed, lookup, provenswitch.ExactMatching())
+}
+
+func failTestsWithMissesForPlanWith(plan *exactPlan, results []models.TestResult, consumers map[string][]string, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo, exactMatching bool) []string {
+	if !provenswitch.On() && !exactMatching {
 		return nil
 	}
 	if !provenswitch.On() && plan == nil {
