@@ -204,13 +204,16 @@ func watchClientForBudget(ctx context.Context, client net.Conn, minRemainingBody
 	if client == nil {
 		return ctx, cancel
 	}
-	// Snapshot userspace-buffered bytes synchronously before starting the
-	// watcher goroutine: nothing reads client while waiting on the budget, and
-	// reading *bufio.Reader / *pUtil.PrefixReader here prevents any data race
-	// when stop() returns and the caller immediately resumes reading.
+	// Snapshot userspace-buffered bytes and poll interval synchronously before
+	// starting the watcher goroutine: nothing reads client while waiting on the
+	// budget, and waiting on done inside stop ensures the watcher goroutine has
+	// exited before the caller resumes reading or test cleanup runs.
 	userBuffered, opaqueBuffered := userspaceBufferedBytes(client)
+	pollEvery := clientPollEvery
+	done := make(chan struct{})
 	go func() {
-		tick := time.NewTicker(clientPollEvery)
+		defer close(done)
+		tick := time.NewTicker(pollEvery)
 		defer tick.Stop()
 		for {
 			select {
@@ -234,7 +237,10 @@ func watchClientForBudget(ctx context.Context, client net.Conn, minRemainingBody
 			}
 		}
 	}()
-	return ctx, cancel
+	return ctx, func() {
+		cancel()
+		<-done
+	}
 }
 
 // recordedBytes sums the body lengths of mocks of method, or of every mock

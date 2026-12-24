@@ -242,10 +242,6 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 		var lastAsyncDecision string
 		for {
 			turn := h.serveOneRequest(ctx, reqBuf, clientConn, client, dstCfg, mockDb, opts, budget, &chain, &lastAsyncDecision)
-			// Release this turn's request buffer before blocking on the next
-			// keep-alive request; serveOneRequest has already released its
-			// ReplayBudgetLease via defer on every exit path.
-			reqBuf = nil
 			if !turn.keepAlive {
 				if turn.err != nil {
 					errCh <- turn.err
