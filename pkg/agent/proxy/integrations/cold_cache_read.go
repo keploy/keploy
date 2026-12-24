@@ -16,14 +16,16 @@ type ColdCacheCandidate struct {
 // Candidates is ordered once per staged set in recorded order (start-up first,
 // then tests in recorded order) and is never mutated for a given Rev, so
 // parsers build their lookup index once per test set (keyed by Rev) and reuse
-// it across every test case in the set.
+// it across every test case in the set. Callers MUST treat Candidates and
+// SkipNames as read-only and MUST NOT consume or mutate any returned mock.
 type ColdCacheSet struct {
 	// Candidates holds every non-protocol-phase recording of kind in the
 	// staged set (start-up + all tests), immutable for a given Rev.
 	Candidates []ColdCacheCandidate
 	// Rev is a monotonic non-zero revision that advances only when recordings
 	// are staged or added — never on consumes, cold-cache reads, or test
-	// open/close transitions.
+	// open/close transitions. A zero Rev indicates an uncacheable transient
+	// snapshot under concurrent restaging that callers must not index-cache.
 	Rev uint64
 	// OpenTest is the currently open test ID; candidates with
 	// OwnerTest == OpenTest are skipped because own-test matching already ran.
@@ -36,7 +38,8 @@ type ColdCacheSet struct {
 	Pivot int
 	// SkipNames optionally lists recording names to skip (in addition to
 	// OwnerTest == OpenTest) without mutating Candidates or shifting indices,
-	// preserving per-set Rev stability across worker scopes.
+	// preserving per-set Rev stability across worker scopes. Callers MUST
+	// treat SkipNames as read-only and never mutate it.
 	SkipNames map[string]struct{}
 }
 
@@ -142,6 +145,15 @@ type ColdCacheReadPoolReader interface {
 // ColdCacheReadPool returns the set's cold-cache READ pool for kind while an
 // open test is served under exact matching. Returns (ColdCacheSet{}, false)
 // outside a test (where OutsideTestPool applies) or when exact matching is off.
+//
+// WRITE-safety and non-consumption contract:
+//   - Parsers MUST gate ColdCacheReadPool strictly on READ / idempotent live
+//     calls — NEVER consult it for mutating / WRITE calls (writes must miss
+//     cleanly rather than replay another test's mutation).
+//   - Parsers MUST NOT consume, delete, or mark spent any recording returned
+//     in ColdCacheSet.Candidates (never pass a cold-cache winner to
+//     DeleteFilteredMock, DeleteUnFilteredMock, UpdateUnFilteredMock, or
+//     MarkMockAsUsed), so the owning test still finds its own recording intact.
 func ColdCacheReadPool(db MockMemDb, kind models.Kind) (ColdCacheSet, bool) {
 	if db == nil {
 		return ColdCacheSet{}, false

@@ -9265,6 +9265,9 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 					}
 				}
 			}
+			if len(owners) == 0 {
+				owners = nil
+			}
 		}
 		params.Exact = &models.ExactServing{
 			Stage:      true,
@@ -9353,7 +9356,7 @@ func (r *Replayer) coldCacheReadNotices(ctx context.Context, testSetID string) [
 			if n.OwnerTest == "" {
 				msg = "answered from a start-up recording"
 			} else {
-				msg = fmt.Sprintf("answered from the recording of %s", n.OwnerTest)
+				msg = fmt.Sprintf("answered from the recording of test %s", n.OwnerTest)
 			}
 		}
 		line := fmt.Sprintf("cold-cache read (%s %s): %s", n.Kind, n.CallShape, msg)

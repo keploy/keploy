@@ -455,3 +455,74 @@ func TestParentOfReadsTheHostsProcessTable(t *testing.T) {
 		t.Fatalf("a pid no process holds has the parent %d", ppid)
 	}
 }
+
+func TestOpenTestOwned(t *testing.T) {
+	f := newFake()
+	r := New(f, time.Second)
+	f.spawn(10, 1, at(0), "/tmp/worker")
+	f.spawn(20, 10, at(1), "/tmp/app")
+	f.spawn(11, 1, at(0), "/tmp/worker2")
+
+	r.SetTable("/suite", map[string]models.SetTable{
+		"set-1": {
+			Tests: map[string][]models.Owned{
+				"test-1": {{Name: "m-1"}, {Name: "m-2"}},
+				"test-2": {},
+			},
+		},
+	})
+
+	// Before Begin: not open.
+	if name, owned, open := r.OpenTestOwned(20); open || name != "" || owned != nil {
+		t.Fatalf("before Begin: got (%q, %v, %v); want (\"\", nil, false)", name, owned, open)
+	}
+
+	// Suite frame only: not inside a test.
+	r.Begin(10, "suite", "/suite/set-1", true, at(1))
+	if name, owned, open := r.OpenTestOwned(20); open || name != "" || owned != nil {
+		t.Fatalf("suite frame: got (%q, %v, %v); want (\"\", nil, false)", name, owned, open)
+	}
+
+	// Open test-1: returns test name + fresh snapshot of owned names.
+	r.Begin(10, "test-1", "/suite/set-1", false, at(2))
+	name, owned, open := r.OpenTestOwned(20)
+	if !open || name != "test-1" {
+		t.Fatalf("inside test-1: got (%q, %v, %v); want (test-1, ..., true)", name, owned, open)
+	}
+	if len(owned) != 2 {
+		t.Fatalf("owned len=%d (%v); want 2", len(owned), owned)
+	}
+	if _, ok1 := owned["m-1"]; !ok1 {
+		t.Fatalf("missing m-1 in owned: %v", owned)
+	}
+	if _, ok2 := owned["m-2"]; !ok2 {
+		t.Fatalf("missing m-2 in owned: %v", owned)
+	}
+	// Mutating returned snapshot must not affect subsequent calls.
+	delete(owned, "m-1")
+	owned["injected"] = struct{}{}
+	_, ownedAgain, openAgain := r.OpenTestOwned(20)
+	if !openAgain || len(ownedAgain) != 2 {
+		t.Fatalf("mutation leaked into registry: %v", ownedAgain)
+	}
+	if _, ok := ownedAgain["m-1"]; !ok {
+		t.Fatalf("m-1 missing after caller mutated previous snapshot")
+	}
+
+	// Two concurrent open tests + unattributed pid -> fails closed.
+	r.Begin(11, "test-2", "/suite/set-1", false, at(3))
+	if _, _, openUnattr := r.OpenTestOwned(999); openUnattr {
+		t.Fatal("unattributed pid with 2 open tests must return open=false")
+	}
+	// Zero-mock test-2 returns open=true with nil owned map.
+	name2, owned2, open2 := r.OpenTestOwned(11)
+	if !open2 || name2 != "test-2" || owned2 != nil {
+		t.Fatalf("zero-mock test-2: got (%q, %v, %v); want (test-2, nil, true)", name2, owned2, open2)
+	}
+
+	r.End(11, "test-2", false, at(4))
+	r.End(10, "test-1", false, at(5))
+	if _, _, openAfter := r.OpenTestOwned(20); openAfter {
+		t.Fatal("after End: OpenTestOwned must return open=false")
+	}
+}

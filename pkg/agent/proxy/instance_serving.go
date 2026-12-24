@@ -65,6 +65,11 @@ type instanceServing struct {
 	// within the current replay session so MockActivity().Consumed stays
 	// monotonic across worker exits until the session resets.
 	retiredServed int
+	// retiredColdCacheNotices preserves deduplicated per-set cold-cache READ
+	// notices from test workers stopped before end-of-set /mock/stats reads,
+	// bounded by maxColdCacheNoticeKeys. Guarded by mu.
+	retiredColdCacheNotices      map[coldCacheNoticeKey]models.ColdCacheReadNotice
+	retiredColdCacheDistinctKeys int
 }
 
 // stage applies a staging of kind key to the run's manager m and every
@@ -185,6 +190,7 @@ func (p *Proxy) endInstances() {
 	s.mu.Lock()
 	mgrs := s.mgrs
 	s.mgrs, s.misses, s.on, s.retiredServed = nil, nil, false, 0
+	s.retiredColdCacheNotices, s.retiredColdCacheDistinctKeys = nil, 0
 	s.mu.Unlock()
 	s.stageMu.Unlock()
 	for _, wm := range mgrs {
@@ -296,6 +302,12 @@ func (p *Proxy) StopServingInstance(inst uint32) error {
 	wm := s.mgrs[inst]
 	if wm != nil {
 		s.retiredServed += wm.TotalServed()
+		if notices := wm.ColdCacheReadNotices(); len(notices) > 0 {
+			if s.retiredColdCacheNotices == nil {
+				s.retiredColdCacheNotices = make(map[coldCacheNoticeKey]models.ColdCacheReadNotice, len(notices))
+			}
+			mergeColdCacheNotices(s.retiredColdCacheNotices, &s.retiredColdCacheDistinctKeys, notices)
+		}
 	}
 	delete(s.mgrs, inst)
 	delete(s.misses, inst)
@@ -334,39 +346,59 @@ func (p *Proxy) SetColdCacheOwners(ownerByMock map[string]string, testOrder []st
 	if m := p.getMockManager(); m != nil {
 		m.SetColdCacheOwners(ownerByMock, testOrder)
 	}
-	s.mu.RLock()
+	s.mu.Lock()
+	s.retiredColdCacheNotices = nil
+	s.retiredColdCacheDistinctKeys = 0
+	mgrs := make([]*MockManager, 0, len(s.mgrs))
 	for _, wm := range s.mgrs {
+		mgrs = append(mgrs, wm)
+	}
+	s.mu.Unlock()
+	for _, wm := range mgrs {
 		wm.SetColdCacheOwners(ownerByMock, testOrder)
 	}
-	s.mu.RUnlock()
 	return nil
 }
 
 // ColdCacheReadNotices implements agent.ColdCacheNoticeReader, aggregating and
-// deduplicating per-set cold-cache READ notices across the run manager and all
-// active worker managers.
+// deduplicating per-set cold-cache READ notices across the run manager,
+// retired worker managers, and all active worker managers in deterministic
+// ascending worker-ID order.
 func (p *Proxy) ColdCacheReadNotices() ([]models.ColdCacheReadNotice, error) {
 	merged := make(map[coldCacheNoticeKey]models.ColdCacheReadNotice)
-	addAll := func(list []models.ColdCacheReadNotice) {
-		for _, n := range list {
-			k := coldCacheNoticeKey{kind: n.Kind, shape: n.CallShape}
-			if cur, ok := merged[k]; ok {
-				cur.Count += n.Count
-				merged[k] = cur
-			} else {
-				merged[k] = n
-			}
-		}
-	}
+	distinct := 0
 	if m := p.getMockManager(); m != nil {
-		addAll(m.ColdCacheReadNotices())
+		mergeColdCacheNotices(merged, &distinct, m.ColdCacheReadNotices())
 	}
 	s := &p.instances
 	s.mu.RLock()
-	for _, wm := range s.mgrs {
-		addAll(wm.ColdCacheReadNotices())
+	var retired []models.ColdCacheReadNotice
+	if len(s.retiredColdCacheNotices) > 0 {
+		retired = make([]models.ColdCacheReadNotice, 0, len(s.retiredColdCacheNotices))
+		for _, n := range s.retiredColdCacheNotices {
+			retired = append(retired, n)
+		}
+	}
+	ids := make([]uint32, 0, len(s.mgrs))
+	for id := range s.mgrs {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	workerNotices := make([][]models.ColdCacheReadNotice, 0, len(ids))
+	for _, id := range ids {
+		if list := s.mgrs[id].ColdCacheReadNotices(); len(list) > 0 {
+			workerNotices = append(workerNotices, list)
+		}
 	}
 	s.mu.RUnlock()
+
+	if len(retired) > 0 {
+		sortColdCacheNotices(retired)
+		mergeColdCacheNotices(merged, &distinct, retired)
+	}
+	for _, list := range workerNotices {
+		mergeColdCacheNotices(merged, &distinct, list)
+	}
 	if len(merged) == 0 {
 		return nil, nil
 	}
@@ -374,12 +406,7 @@ func (p *Proxy) ColdCacheReadNotices() ([]models.ColdCacheReadNotice, error) {
 	for _, n := range merged {
 		out = append(out, n)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Kind != out[j].Kind {
-			return out[i].Kind < out[j].Kind
-		}
-		return out[i].CallShape < out[j].CallShape
-	})
+	sortColdCacheNotices(out)
 	return out, nil
 }
 

@@ -5457,6 +5457,8 @@ func (p *Proxy) Mock(ctx context.Context, opts models.OutgoingOptions) error {
 	} else {
 		p.instances.mu.Lock()
 		p.instances.retiredServed = 0
+		p.instances.retiredColdCacheNotices = nil
+		p.instances.retiredColdCacheDistinctKeys = 0
 		p.instances.mu.Unlock()
 		// Every test worker's manager starts the session as the run's does.
 		p.stage(mm, "session", func(m *MockManager) {

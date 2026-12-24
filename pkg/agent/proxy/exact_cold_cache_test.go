@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -592,16 +594,726 @@ func TestColdCacheReadPool_RepeatedReadOnSetWithoutBackgroundRouting(t *testing.
 	if !ok {
 		t.Fatal("ColdCacheReadPool returned ok=false inside open test without background routing")
 	}
-	win, ok := set.PickWinner(func(m *models.Mock) bool {
-		return m.Name == "boot-settings-find" || m.Name == "t1-settings-find"
-	})
-	if !ok || win.Mock == nil || win.Mock.Name != "boot-settings-find" {
-		t.Fatalf("PickWinner = (%+v, %v); want boot-settings-find", win, ok)
+	var matching []int
+	for _, c := range set.Candidates {
+		if c.Mock != nil && (c.Mock.Name == "boot-settings-find" || c.Mock.Name == "t1-settings-find") {
+			matching = append(matching, c.Index)
+		}
 	}
-	if win.OwnerTest != "" {
-		t.Fatalf("startup winner OwnerTest = %q; want empty", win.OwnerTest)
+	winIdx := set.PickWinner(matching)
+	if winIdx < 0 || set.Candidates[winIdx].Mock == nil || set.Candidates[winIdx].Mock.Name != "boot-settings-find" {
+		t.Fatalf("PickWinner = %d (%+v); want boot-settings-find", winIdx, set.Candidates)
+	}
+	if set.Candidates[winIdx].OwnerTest != "" {
+		t.Fatalf("startup winner OwnerTest = %q; want empty", set.Candidates[winIdx].OwnerTest)
 	}
 	if mm.MockSpent("boot-settings-find") {
 		t.Fatal("ColdCacheReadPool must not spend startup recording")
 	}
+}
+
+// TestColdCacheReadPool_ConcurrentRestageNoStaleRevPoisoning verifies that
+// concurrent restaging or SetColdCacheOwners while coldCacheSetFor builds
+// candidates retries cleanly and never stamps stale candidates with a newer
+// Rev (or poisons byKind under bounded-retry exhaustion).
+func TestColdCacheReadPool_ConcurrentRestageNoStaleRevPoisoning(t *testing.T) {
+	t.Run("deterministic_single_race_retries_to_fresh_rev", func(t *testing.T) {
+		set1Mock := coldCacheMock("set1-mongo", models.Mongo, 100*time.Millisecond)
+		set2Mock := coldCacheMock("set2-mongo", models.Mongo, 200*time.Millisecond)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow([]*models.Mock{set1Mock}, nil, models.BaseTime, time.Now())
+		mm.SetColdCacheOwners(map[string]string{"set1-mongo": "test-1"}, []string{"test-1", "test-2"})
+		mm.ServeExactTest("test-2", nil)
+
+		var hookFired atomic.Int32
+		mm.exact.coldCache.mu.Lock()
+		mm.exact.coldCache.onBuild = func() {
+			if hookFired.Add(1) == 1 {
+				// Simulate a concurrent restage + owner update mid-build.
+				mm.SetMocksWithWindow([]*models.Mock{set2Mock}, nil, models.BaseTime, time.Now())
+				mm.SetColdCacheOwners(map[string]string{"set2-mongo": "test-1"}, []string{"test-1", "test-2"})
+			}
+		}
+		mm.exact.coldCache.mu.Unlock()
+
+		set, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+		if !ok {
+			t.Fatal("expected ok=true after bounded retry")
+		}
+		if hookFired.Load() != 2 {
+			t.Fatalf("expected 2 build attempts (1 raced + 1 clean retry), got %d", hookFired.Load())
+		}
+		if set.Rev == 0 {
+			t.Fatal("expected non-zero Rev after clean retry")
+		}
+		if len(set.Candidates) != 1 || set.Candidates[0].Mock.Name != "set2-mongo" {
+			t.Fatalf("stale candidates returned after concurrent restage: %+v; want [set2-mongo]", set.Candidates)
+		}
+		// Cache must hold set2-mongo at set.Rev (never set1-mongo).
+		setAgain, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+		if !ok || setAgain.Rev != set.Rev || len(setAgain.Candidates) != 1 || setAgain.Candidates[0].Mock.Name != "set2-mongo" {
+			t.Fatalf("cached snapshot poisoned: rev=%d want=%d cands=%+v", setAgain.Rev, set.Rev, setAgain.Candidates)
+		}
+	})
+
+	t.Run("bounded_retry_exhaustion_returns_uncached_rev_zero", func(t *testing.T) {
+		m1 := coldCacheMock("m1", models.Mongo, 100*time.Millisecond)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow([]*models.Mock{m1}, nil, models.BaseTime, time.Now())
+		mm.ServeExactTest("test-1", nil)
+
+		var calls atomic.Int32
+		mm.exact.coldCache.mu.Lock()
+		mm.exact.coldCache.onBuild = func() {
+			calls.Add(1)
+			mm.exact.coldCache.invalidateCache()
+		}
+		mm.exact.coldCache.mu.Unlock()
+
+		set, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+		if !ok {
+			t.Fatal("expected ok=true on bounded retry exhaustion")
+		}
+		if calls.Load() != maxColdCacheBuildAttempts {
+			t.Fatalf("build attempts=%d; want %d", calls.Load(), maxColdCacheBuildAttempts)
+		}
+		if set.Rev != 0 {
+			t.Fatalf("exhausted build must return Rev=0 so callers never cache stale candidates; got Rev=%d", set.Rev)
+		}
+		mm.exact.coldCache.mu.Lock()
+		cached := len(mm.exact.coldCache.byKind)
+		mm.exact.coldCache.onBuild = nil
+		mm.exact.coldCache.mu.Unlock()
+		if cached != 0 {
+			t.Fatalf("exhausted build must not poison byKind cache, got len=%d", cached)
+		}
+	})
+
+	t.Run("concurrent_restage_and_readers_under_race", func(t *testing.T) {
+		setAMocks := []*models.Mock{
+			coldCacheMock("setA-boot", models.Mongo, 100*time.Millisecond),
+			coldCacheMock("setA-t1", models.Mongo, 1100*time.Millisecond),
+		}
+		setBMocks := []*models.Mock{
+			coldCacheMock("setB-boot", models.Mongo, 100*time.Millisecond),
+			coldCacheMock("setB-t1", models.Mongo, 1100*time.Millisecond),
+		}
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow(setAMocks, nil, models.BaseTime, time.Now())
+		mm.SetColdCacheOwners(map[string]string{"setA-t1": "test-1"}, []string{"test-1", "test-2"})
+		mm.ServeExactTest("test-2", nil)
+
+		var (
+			stop   atomic.Bool
+			wg     sync.WaitGroup
+			revMu  sync.Mutex
+			byRev  = make(map[uint64]string)
+			errMsg atomic.Value
+		)
+		recordErr := func(msg string) {
+			errMsg.CompareAndSwap(nil, msg)
+		}
+
+		for r := 0; r < 6; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					set, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+					if !ok || set.Rev == 0 {
+						continue
+					}
+					var names []string
+					hasA, hasB := false, false
+					for _, c := range set.Candidates {
+						n := c.Mock.Name
+						names = append(names, n+":"+c.OwnerTest)
+						if strings.HasPrefix(n, "setA-") {
+							hasA = true
+						}
+						if strings.HasPrefix(n, "setB-") {
+							hasB = true
+						}
+					}
+					if hasA && hasB {
+						recordErr(fmt.Sprintf("torn snapshot with Rev=%d mixed setA and setB: %v", set.Rev, names))
+						return
+					}
+					sig := strings.Join(names, ",")
+					revMu.Lock()
+					if prev, exists := byRev[set.Rev]; exists && prev != sig {
+						revMu.Unlock()
+						recordErr(fmt.Sprintf("Rev=%d aliased two different snapshots: %q vs %q", set.Rev, prev, sig))
+						return
+					}
+					byRev[set.Rev] = sig
+					revMu.Unlock()
+				}
+			}()
+		}
+
+		for i := 0; i < 40; i++ {
+			if i%2 == 0 {
+				mm.SetMocksWithWindow(setBMocks, nil, models.BaseTime, time.Now())
+				mm.SetColdCacheOwners(map[string]string{"setB-t1": "test-1"}, []string{"test-1", "test-2"})
+			} else {
+				mm.SetMocksWithWindow(setAMocks, nil, models.BaseTime, time.Now())
+				mm.SetColdCacheOwners(map[string]string{"setA-t1": "test-1"}, []string{"test-1", "test-2"})
+			}
+			mm.ServeExactTest("test-2", nil)
+		}
+		stop.Store(true)
+		wg.Wait()
+		if v := errMsg.Load(); v != nil {
+			t.Fatal(v.(string))
+		}
+	})
+}
+
+// TestColdCacheReadPool_PerSetCachesDroppedOnResetAndSetOwners verifies that
+// per-set caches (ownedByTest, testStart, byKind, notices) are completely
+// dropped on ResetForReplaySession, SetColdCacheOwners (retry cycle & new-set
+// staging without reset), and full BaseTime restaging.
+func TestColdCacheReadPool_PerSetCachesDroppedOnResetAndSetOwners(t *testing.T) {
+	t.Run("retry_cycle_setOwners_drops_ownedByTest_and_testStart", func(t *testing.T) {
+		cycle1Mock := coldCacheMock("shared-m1", models.Mongo, 5000*time.Millisecond)
+		cycle1Mock.Spec.Metadata["cycle"] = "1"
+		cycle2Mock := coldCacheMock("shared-m1", models.Mongo, 1000*time.Millisecond)
+		cycle2Mock.Spec.Metadata["cycle"] = "2"
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow([]*models.Mock{cycle1Mock}, nil, models.BaseTime, time.Now())
+		mm.SetColdCacheOwners(map[string]string{"shared-m1": "test-1"}, []string{"test-1", "test-2"})
+		mm.ServeExactTest("test-1", []*models.Mock{cycle1Mock})
+		if _, ok := integrations.ColdCacheReadPool(mm, models.Mongo); !ok {
+			t.Fatal("cycle 1 ColdCacheReadPool returned false")
+		}
+		mm.RecordColdCacheRead(models.Mongo, "find on users", "test-1")
+
+		// Calling SetColdCacheOwners alone (before any BaseTime restage) must
+		// drop ownedByTest, testStart, byKind, and notices.
+		mm.SetColdCacheOwners(map[string]string{"shared-m1": "test-1"}, []string{"test-1", "test-2"})
+		mm.exact.coldCache.mu.Lock()
+		ownedAlone := len(mm.exact.coldCache.ownedByTest)
+		startAlone := len(mm.exact.coldCache.testStart)
+		byKindAlone := len(mm.exact.coldCache.byKind)
+		mm.exact.coldCache.mu.Unlock()
+		if ownedAlone != 0 || startAlone != 0 || byKindAlone != 0 {
+			t.Fatalf("SetColdCacheOwners alone left stale maps: ownedByTest=%d testStart=%d byKind=%d", ownedAlone, startAlone, byKindAlone)
+		}
+
+		// Cycle 2 restage WITHOUT ResetForReplaySession: update on-disk / staged mock + SetColdCacheOwners.
+		mm.SetMocksWithWindow([]*models.Mock{cycle2Mock}, nil, models.BaseTime, time.Now())
+		mm.SetColdCacheOwners(map[string]string{"shared-m1": "test-1"}, []string{"test-1", "test-2"})
+
+		mm.exact.coldCache.mu.Lock()
+		ownedLen := len(mm.exact.coldCache.ownedByTest)
+		startLen := len(mm.exact.coldCache.testStart)
+		byKindLen := len(mm.exact.coldCache.byKind)
+		mm.exact.coldCache.mu.Unlock()
+		if ownedLen != 0 || startLen != 0 || byKindLen != 0 {
+			t.Fatalf("SetColdCacheOwners left stale maps: ownedByTest=%d testStart=%d byKind=%d", ownedLen, startLen, byKindLen)
+		}
+		if len(mm.ColdCacheReadNotices()) != 0 {
+			t.Fatalf("SetColdCacheOwners failed to clear notices: %+v", mm.ColdCacheReadNotices())
+		}
+
+		mm.ServeExactTest("test-2", nil)
+		set2, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+		if !ok || len(set2.Candidates) != 1 {
+			t.Fatalf("cycle 2 ColdCacheReadPool = (ok=%v len=%d); want (true, 1)", ok, len(set2.Candidates))
+		}
+		if got := set2.Candidates[0].Mock.Spec.Metadata["cycle"]; got != "2" {
+			t.Fatalf("cycle 1 pointer shadowed cycle 2 mock: cycle=%q; want \"2\"", got)
+		}
+	})
+
+	t.Run("new_set_without_reset_has_no_cross_set_leak_or_corrupt_pivot", func(t *testing.T) {
+		set1T1 := coldCacheMock("set1-only", models.Mongo, 10*time.Second)
+		set2T1 := coldCacheMock("set2-t1", models.Mongo, 1*time.Second)
+		set2T2 := coldCacheMock("set2-t2", models.Mongo, 2*time.Second)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow([]*models.Mock{set1T1}, nil, models.BaseTime, time.Now())
+		mm.ServeExactTest("test-1", []*models.Mock{set1T1})
+		if _, ok := integrations.ColdCacheReadPool(mm, models.Mongo); !ok {
+			t.Fatal("set 1 ColdCacheReadPool returned false")
+		}
+
+		// Restage Set 2 via full BaseTime SetMocksWithWindow WITHOUT ResetForReplaySession
+		// and WITHOUT SetColdCacheOwners: BaseTime restage alone must drop ownedByTest & testStart.
+		mm.SetMocksWithWindow([]*models.Mock{set2T1, set2T2}, nil, models.BaseTime, time.Now())
+		mm.exact.coldCache.mu.Lock()
+		ownedAfterBase := len(mm.exact.coldCache.ownedByTest)
+		startAfterBase := len(mm.exact.coldCache.testStart)
+		mm.exact.coldCache.mu.Unlock()
+		if ownedAfterBase != 0 || startAfterBase != 0 {
+			t.Fatalf("BaseTime restage left ownedByTest=%d testStart=%d; want 0, 0", ownedAfterBase, startAfterBase)
+		}
+
+		mm.SetColdCacheOwners(map[string]string{"set2-t1": "test-1", "set2-t2": "test-2"}, nil)
+		mm.ServeExactTest("test-1", []*models.Mock{set2T1})
+		set, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+		if !ok {
+			t.Fatal("set 2 ColdCacheReadPool returned false")
+		}
+		for _, c := range set.Candidates {
+			if c.Mock.Name == "set1-only" {
+				t.Fatalf("set 1 mock leaked into set 2 Candidates: %+v", set.Candidates)
+			}
+		}
+		// test-1 at T=1s must have Pivot=0 so set2-t2 (T=2s) is AFTER test-1 (not corrupted by set1's T=10s).
+		if set.Pivot != 0 {
+			t.Fatalf("set 2 test-1 Pivot=%d; want 0 (set1 testStart leaked)", set.Pivot)
+		}
+	})
+
+	t.Run("reset_for_replay_session_drops_all_per_set_caches", func(t *testing.T) {
+		m1 := coldCacheMock("m1", models.Mongo, 100*time.Millisecond)
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow([]*models.Mock{m1}, nil, models.BaseTime, time.Now())
+		mm.SetColdCacheOwners(map[string]string{"m1": "test-1"}, []string{"test-1"})
+		mm.ServeExactTest("test-1", []*models.Mock{m1})
+		_, _ = integrations.ColdCacheReadPool(mm, models.Mongo)
+		mm.RecordColdCacheRead(models.Mongo, "find on x", "test-1")
+
+		mm.ResetForReplaySession()
+
+		mm.exact.coldCache.mu.Lock()
+		okEmpty := mm.exact.coldCache.ownerByMock == nil &&
+			mm.exact.coldCache.testOrder == nil &&
+			mm.exact.coldCache.testOrderIdx == nil &&
+			mm.exact.coldCache.testStart == nil &&
+			mm.exact.coldCache.ownedByTest == nil &&
+			mm.exact.coldCache.byKind == nil &&
+			mm.exact.coldCache.cacheRev == 0
+		mm.exact.coldCache.mu.Unlock()
+		if !okEmpty {
+			t.Fatal("ResetForReplaySession did not drop all per-set coldCache state")
+		}
+		mm.exact.coldCache.noticesMu.Lock()
+		nEmpty := mm.exact.coldCache.notices == nil && mm.exact.coldCache.distinctNotices == 0
+		mm.exact.coldCache.noticesMu.Unlock()
+		if !nEmpty {
+			t.Fatal("ResetForReplaySession did not drop coldCache notices")
+		}
+	})
+}
+
+// TestColdCacheReadPool_SetScopeMocksExcludesOwnSpentMocks verifies that
+// in global-scope SetScopeMocks mode (v == nil && scopeIsOpen()), own-test
+// mocks in m.scopeOwned are excluded via SkipNames even after consumption.
+func TestColdCacheReadPool_SetScopeMocksExcludesOwnSpentMocks(t *testing.T) {
+	bootRec := coldCacheMock("boot-cfg", models.Mongo, 100*time.Millisecond)
+	ownRec := coldCacheMock("own-t1", models.Mongo, 1100*time.Millisecond)
+	otherRec := coldCacheMock("other-t2", models.Mongo, 2100*time.Millisecond)
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+	mm.SetExactMatching(true)
+	// Also keep ownRec in the on-disk recorded set so even after DeleteFilteredMock
+	// removes it from m.filtered, it remains in Candidates and MUST be skipped via SkipNames.
+	mm.SetRecordedOfKind(func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		if kind != models.Mongo {
+			return nil
+		}
+		for _, mk := range []*models.Mock{bootRec, ownRec, otherRec} {
+			m := mk
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				break
+			}
+		}
+		return nil
+	})
+	mm.SetScopeMocks([]*models.Mock{ownRec}, []*models.Mock{bootRec, otherRec}, true)
+
+	setBefore, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+	if !ok {
+		t.Fatal("expected ColdCacheReadPool ok=true while SetScopeMocks is open")
+	}
+	if _, skipped := setBefore.SkipNames["own-t1"]; !skipped {
+		t.Fatalf("expected SkipNames to contain own-t1, got %v", setBefore.SkipNames)
+	}
+	revBefore := setBefore.Rev
+
+	// Spend ownRec; an extra READ must NOT resurrect own-t1 via ColdCacheReadPool.
+	if !mm.DeleteFilteredMock(*ownRec) {
+		t.Fatal("failed to consume own-t1")
+	}
+	setAfter, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+	if !ok {
+		t.Fatal("expected ColdCacheReadPool ok=true after spending own mock")
+	}
+	if setAfter.Rev != revBefore {
+		t.Fatalf("Rev mutated on consume: %d -> %d", revBefore, setAfter.Rev)
+	}
+	var visited []string
+	ownIdx := -1
+	for _, c := range setAfter.Candidates {
+		if c.Mock.Name == "own-t1" {
+			ownIdx = c.Index
+		}
+	}
+	setAfter.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+		visited = append(visited, c.Mock.Name)
+		return true
+	})
+	for _, n := range visited {
+		if n == "own-t1" {
+			t.Fatalf("spent own-test mock own-t1 leaked in SetScopeMocks mode: visited=%v", visited)
+		}
+	}
+	if ownIdx >= 0 {
+		if win := setAfter.PickWinner([]int{ownIdx}); win != -1 {
+			t.Fatalf("PickWinner resurrected spent own-t1 (idx=%d): got %d", ownIdx, win)
+		}
+	}
+	if len(visited) != 2 {
+		t.Fatalf("expected boot-cfg and other-t2 to remain eligible, got %v", visited)
+	}
+
+	// Closing global scope must fail closed.
+	mm.SetScopeMocks(nil, []*models.Mock{bootRec, otherRec}, false)
+	if _, ok := integrations.ColdCacheReadPool(mm, models.Mongo); ok {
+		t.Fatal("ColdCacheReadPool must return ok=false after SetScopeMocks(open=false)")
+	}
+}
+
+// TestColdCacheReadPool_NoticeCardinalityCapAndOverflow verifies that
+// RecordColdCacheRead caps distinct (kind, callShape) keys at
+// maxColdCacheNoticeKeys, keeps incrementing existing keys, and folds overflow
+// keys into one per-kind summary entry.
+func TestColdCacheReadPool_NoticeCardinalityCapAndOverflow(t *testing.T) {
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.ResetForReplaySession()
+
+	for i := 0; i < maxColdCacheNoticeKeys; i++ {
+		shape := fmt.Sprintf("find on coll_%04d", i)
+		if !mm.RecordColdCacheRead(models.Mongo, shape, "test-1") {
+			t.Fatalf("key %d within cap must return first=true", i)
+		}
+	}
+	// Existing key still increments its count without tripping overflow.
+	if mm.RecordColdCacheRead(models.Mongo, "find on coll_0000", "test-1") {
+		t.Fatal("existing key must return first=false")
+	}
+	if mm.RecordColdCacheRead(models.Mongo, "find on coll_0000", "test-1") {
+		t.Fatal("existing key second repeat must return first=false")
+	}
+	// Overflow keys for Mongo (50) and Postgres (10) fold into per-kind summary entries.
+	for i := 0; i < 50; i++ {
+		if mm.RecordColdCacheRead(models.Mongo, fmt.Sprintf("overflow_mongo_%d", i), "test-2") {
+			t.Fatalf("overflow mongo key %d must return first=false", i)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if mm.RecordColdCacheRead(models.Postgres, fmt.Sprintf("overflow_pg_%d", i), "test-3") {
+			t.Fatalf("overflow postgres key %d must return first=false", i)
+		}
+	}
+
+	notices := mm.ColdCacheReadNotices()
+	if len(notices) != maxColdCacheNoticeKeys+2 {
+		t.Fatalf("notices len=%d; want %d (cap + 2 per-kind overflow summaries)", len(notices), maxColdCacheNoticeKeys+2)
+	}
+	var coll0Count, mongoOverflow, pgOverflow int
+	for _, n := range notices {
+		switch {
+		case n.Kind == models.Mongo && n.CallShape == "find on coll_0000":
+			coll0Count = n.Count
+		case n.Kind == models.Mongo && n.CallShape == coldCacheNoticeOverflowShape:
+			mongoOverflow = n.Count
+		case n.Kind == models.Postgres && n.CallShape == coldCacheNoticeOverflowShape:
+			pgOverflow = n.Count
+		}
+	}
+	if coll0Count != 3 {
+		t.Fatalf("existing key coll_0000 Count=%d; want 3", coll0Count)
+	}
+	if mongoOverflow != 50 {
+		t.Fatalf("Mongo overflow Count=%d; want 50", mongoOverflow)
+	}
+	if pgOverflow != 10 {
+		t.Fatalf("Postgres overflow Count=%d; want 10", pgOverflow)
+	}
+
+	// SetColdCacheOwners must reset both notices and the distinct cap counter.
+	mm.SetColdCacheOwners(nil, nil)
+	if !mm.RecordColdCacheRead(models.Mongo, "fresh_after_reset", "test-1") {
+		t.Fatal("expected cap counter to reset after SetColdCacheOwners")
+	}
+}
+
+// TestColdCacheReadPool_RetiredWorkerNoticesPreservedAndSorted verifies that
+// StopServingInstance preserves a retired worker's ColdCacheReadNotices in
+// Proxy.ColdCacheReadNotices(), merges workers in deterministic sorted ID
+// order, and clears retired notices on SetColdCacheOwners / endInstances.
+func TestColdCacheReadPool_RetiredWorkerNoticesPreservedAndSorted(t *testing.T) {
+	p := &Proxy{logger: zap.NewNop()}
+	run := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(run.Close)
+	p.mockManager = run
+	run.ResetForReplaySession()
+
+	// Start workers in non-sorted order: 103, 101, 102.
+	for _, id := range []uint32{103, 101, 102} {
+		if _, err := p.ServeInstance(id); err != nil {
+			t.Fatalf("ServeInstance(%d): %v", id, err)
+		}
+	}
+	t.Cleanup(p.endInstances)
+
+	p.instances.mu.RLock()
+	wm101 := p.instances.mgrs[101]
+	wm102 := p.instances.mgrs[102]
+	wm103 := p.instances.mgrs[103]
+	p.instances.mu.RUnlock()
+
+	run.RecordColdCacheRead(models.Mongo, "find on run_only", "test-run")
+	wm101.RecordColdCacheRead(models.Mongo, "find on retired_101", "test-101")
+	wm101.RecordColdCacheRead(models.Mongo, "find on shared_active", "test-101")
+	wm102.RecordColdCacheRead(models.Mongo, "find on shared_workers", "test-102")
+	wm103.RecordColdCacheRead(models.Mongo, "find on shared_workers", "test-103")
+	wm103.RecordColdCacheRead(models.Mongo, "find on retired_103", "test-103")
+
+	// Retire worker 101 BEFORE reading Proxy.ColdCacheReadNotices.
+	if err := p.StopServingInstance(101); err != nil {
+		t.Fatalf("StopServingInstance(101): %v", err)
+	}
+
+	// Query repeatedly to verify deterministic worker-ID merge order (102 before 103).
+	for iter := 0; iter < 20; iter++ {
+		notices, err := p.ColdCacheReadNotices()
+		if err != nil {
+			t.Fatalf("ColdCacheReadNotices iter %d: %v", iter, err)
+		}
+		byShape := make(map[string]models.ColdCacheReadNotice, len(notices))
+		for _, n := range notices {
+			byShape[n.CallShape] = n
+		}
+		if len(byShape) != 5 {
+			t.Fatalf("iter %d: got %d notices (%+v); want 5", iter, len(byShape), notices)
+		}
+		if byShape["find on retired_101"].Count != 1 || byShape["find on retired_101"].OwnerTest != "test-101" {
+			t.Fatalf("retired worker 101 notice lost: %+v", byShape["find on retired_101"])
+		}
+		if byShape["find on shared_workers"].Count != 2 || byShape["find on shared_workers"].OwnerTest != "test-102" {
+			t.Fatalf("iter %d: non-deterministic active worker merge: %+v; want OwnerTest=test-102 Count=2", iter, byShape["find on shared_workers"])
+		}
+	}
+
+	// Retire worker 103 as well and verify its notice stays preserved too.
+	if err := p.StopServingInstance(103); err != nil {
+		t.Fatalf("StopServingInstance(103): %v", err)
+	}
+	noticesAfter103, err := p.ColdCacheReadNotices()
+	if err != nil {
+		t.Fatalf("ColdCacheReadNotices after 103 retired: %v", err)
+	}
+	found103 := false
+	for _, n := range noticesAfter103 {
+		if n.CallShape == "find on retired_103" && n.Count == 1 {
+			found103 = true
+		}
+	}
+	if !found103 {
+		t.Fatalf("retired worker 103 notice lost after StopServingInstance: %+v", noticesAfter103)
+	}
+
+	// SetColdCacheOwners must clear retired + active notices.
+	if err := p.SetColdCacheOwners(nil, nil); err != nil {
+		t.Fatalf("SetColdCacheOwners: %v", err)
+	}
+	if cleared, err := p.ColdCacheReadNotices(); err != nil || len(cleared) != 0 {
+		t.Fatalf("SetColdCacheOwners did not clear retired notices: err=%v notices=%+v", err, cleared)
+	}
+
+	// Verify endInstances also clears retired notices.
+	wm102.RecordColdCacheRead(models.Mongo, "find on wm102_late", "test-102")
+	if err := p.StopServingInstance(102); err != nil {
+		t.Fatalf("StopServingInstance(102): %v", err)
+	}
+	if got, _ := p.ColdCacheReadNotices(); len(got) != 1 {
+		t.Fatalf("expected 1 retired notice from 102, got %+v", got)
+	}
+	p.endInstances()
+	if got, _ := p.ColdCacheReadNotices(); len(got) != 0 {
+		t.Fatalf("endInstances did not clear retired notices: %+v", got)
+	}
+}
+
+// TestColdCacheReadPool_OpenTestOwnedNonAliasedSkipNamesUnnamedAndRoundScope
+// verifies atomic OpenTestOwned snapshots, non-aliased SkipNames across all
+// read paths, OwnerTest retention for unnamed mocks, and roundScope
+// (ServingFor) forwarding.
+func TestColdCacheReadPool_OpenTestOwnedNonAliasedSkipNamesUnnamedAndRoundScope(t *testing.T) {
+	t.Run("non_aliased_skip_names_across_worker_allow_live_and_scope", func(t *testing.T) {
+		bootRec := coldCacheMock("boot-1", models.Mongo, 100*time.Millisecond)
+		t1Rec := coldCacheMock("t1-rec", models.Mongo, 1100*time.Millisecond)
+		t2Rec := coldCacheMock("t2-rec", models.Mongo, 2100*time.Millisecond)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.SetExactMatching(true)
+		mm.SetScopedSuite(true)
+		mm.SetMocksWithWindow([]*models.Mock{bootRec, t1Rec, t2Rec}, nil, models.BaseTime, time.Now())
+
+		// Worker-allow SkipNames must not alias p.workerScope[pid].allow.
+		p := &Proxy{}
+		p.SetMappedUniverse([]string{"t1-rec", "t2-rec"})
+		p.SetWorkerScope(6001, []string{"t1-rec"})
+		scopedSrc := &scopedMockDb{MockMemDb: mm, src: p, chain: []uint32{6001}, born: p.scopeSeq}
+		s1, ok := integrations.ColdCacheReadPool(scopedSrc, models.Mongo)
+		if !ok {
+			t.Fatal("scopedSrc ColdCacheReadPool returned false")
+		}
+		delete(s1.SkipNames, "t1-rec")
+		s1.SkipNames["boot-1"] = struct{}{}
+
+		s2, ok := integrations.ColdCacheReadPool(scopedSrc, models.Mongo)
+		if !ok {
+			t.Fatal("scopedSrc second ColdCacheReadPool returned false")
+		}
+		if _, hasT1 := s2.SkipNames["t1-rec"]; !hasT1 {
+			t.Fatalf("mutating returned SkipNames corrupted Proxy.workerScope.allow: %v", s2.SkipNames)
+		}
+		if _, hasBoot := s2.SkipNames["boot-1"]; hasBoot {
+			t.Fatalf("mutating returned SkipNames injected boot-1 into Proxy.workerScope.allow: %v", s2.SkipNames)
+		}
+
+		// Live OpenTestOwned SkipNames must not alias starts.Default.
+		starts.Default.Reset()
+		t.Cleanup(starts.Default.Reset)
+		starts.Default.SetTable("/suite", map[string]models.SetTable{
+			"set-1": {Tests: map[string][]models.Owned{
+				"test-1": {{Name: "t1-rec"}},
+			}},
+		})
+		starts.Default.Begin(6002, "test-1", "/suite/set-1", false, time.Now())
+		scopedLive := &scopedMockDb{MockMemDb: mm, pid: 6002, live: true}
+		l1, ok := integrations.ColdCacheReadPool(scopedLive, models.Mongo)
+		if !ok {
+			t.Fatal("scopedLive ColdCacheReadPool returned false")
+		}
+		delete(l1.SkipNames, "t1-rec")
+		l2, ok := integrations.ColdCacheReadPool(scopedLive, models.Mongo)
+		if !ok {
+			t.Fatal("scopedLive second ColdCacheReadPool returned false")
+		}
+		if _, hasT1 := l2.SkipNames["t1-rec"]; !hasT1 {
+			t.Fatalf("mutating live SkipNames corrupted starts.Default: %v", l2.SkipNames)
+		}
+		starts.Default.End(6002, "test-1", false, time.Now())
+
+		// SetScopeMocks SkipNames must not alias m.scopeOwned.
+		mm.SetScopeMocks([]*models.Mock{t1Rec}, []*models.Mock{bootRec, t2Rec}, true)
+		g1, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+		if !ok {
+			t.Fatal("SetScopeMocks ColdCacheReadPool returned false")
+		}
+		delete(g1.SkipNames, "t1-rec")
+		g2, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+		if !ok {
+			t.Fatal("SetScopeMocks second ColdCacheReadPool returned false")
+		}
+		if _, hasT1 := g2.SkipNames["t1-rec"]; !hasT1 {
+			t.Fatalf("mutating SetScopeMocks SkipNames corrupted m.scopeOwned: %v", g2.SkipNames)
+		}
+	})
+
+	t.Run("unnamed_mocks_preserve_owner_test", func(t *testing.T) {
+		unnamedT1 := coldCacheMock("", models.Mongo, 1100*time.Millisecond)
+		unnamedT1.Spec.Metadata["tag"] = "from-t1"
+		unnamedT2 := coldCacheMock("", models.Mongo, 2100*time.Millisecond)
+		unnamedT2.Spec.Metadata["tag"] = "from-t2"
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
+
+		// Open test-1 with unnamed mock, populate cache, then open test-2 with another unnamed mock.
+		mm.ServeExactTest("test-1", []*models.Mock{unnamedT1})
+		if _, ok := integrations.ColdCacheReadPool(mm, models.Mongo); !ok {
+			t.Fatal("test-1 ColdCacheReadPool returned false")
+		}
+		mm.ServeExactTest("test-2", []*models.Mock{unnamedT2})
+		set2, ok := integrations.ColdCacheReadPool(mm, models.Mongo)
+		if !ok {
+			t.Fatal("test-2 ColdCacheReadPool returned false")
+		}
+		var visited []string
+		set2.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
+			visited = append(visited, c.Mock.Spec.Metadata["tag"]+":"+c.OwnerTest)
+			return true
+		})
+		if fmt.Sprint(visited) != "[from-t1:test-1]" {
+			t.Fatalf("unnamed mocks in test-2 visited=%v; want [from-t1:test-1] (own unnamed mock skipped, prior unnamed preserves OwnerTest)", visited)
+		}
+	})
+
+	t.Run("roundScope_ServingFor_forwarding", func(t *testing.T) {
+		bootRec := coldCacheMock("boot-1", models.Mongo, 100*time.Millisecond)
+		t1Rec := coldCacheMock("t1-rec", models.Mongo, 1100*time.Millisecond)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow([]*models.Mock{bootRec, t1Rec}, nil, models.BaseTime, time.Now())
+		mm.SetColdCacheOwners(map[string]string{"t1-rec": "test-1"}, []string{"test-1"})
+		mm.ServeExactTest("test-1", []*models.Mock{t1Rec})
+
+		rs := mm.ServingFor(nil)
+		setRS, ok := integrations.ColdCacheReadPool(rs, models.Mongo)
+		if !ok || setRS.OpenTest != "test-1" || setRS.Rev == 0 {
+			t.Fatalf("roundScope ColdCacheReadPool = (ok=%v open=%q rev=%d); want (true, test-1, >0)", ok, setRS.OpenTest, setRS.Rev)
+		}
+		if !integrations.RecordColdCacheRead(rs, models.Mongo, "find via roundScope", "") {
+			t.Fatal("roundScope RecordColdCacheRead first call must return true")
+		}
+
+		// heldScope.ServingFor and scopedMockDb.ServingFor must also forward cleanly.
+		call := mm.MarkCallRound()
+		held, _ := mm.HoldToRound(call)
+		heldServing := held.(integrations.ServeTeller).ServingFor(nil)
+		setHS, ok := integrations.ColdCacheReadPool(heldServing, models.Mongo)
+		if !ok || setHS.Rev != setRS.Rev {
+			t.Fatalf("heldScope.ServingFor ColdCacheReadPool = (ok=%v rev=%d); want (true, %d)", ok, setHS.Rev, setRS.Rev)
+		}
+
+		scoped := &scopedMockDb{MockMemDb: mm}
+		scopedServing := scoped.ServingFor(nil)
+		setSS, ok := integrations.ColdCacheReadPool(scopedServing, models.Mongo)
+		if !ok || setSS.Rev != setRS.Rev {
+			t.Fatalf("scopedMockDb.ServingFor ColdCacheReadPool = (ok=%v rev=%d); want (true, %d)", ok, setSS.Rev, setRS.Rev)
+		}
+		if notices := mm.ColdCacheReadNotices(); len(notices) != 1 || notices[0].CallShape != "find via roundScope" {
+			t.Fatalf("roundScope notice not recorded on MockManager: %+v", notices)
+		}
+	})
 }

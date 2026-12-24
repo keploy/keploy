@@ -390,6 +390,43 @@ func (r *Registry) OpenTest(pid uint32) (name string, open bool) {
 	return a.f.place, true
 }
 
+// OpenTestOwned atomically reports whether a call from pid is currently inside
+// an open test frame and returns that test's recorded name along with a fresh
+// snapshot set of mock names owned by that open test in the replay table (nil
+// when no table/set is installed or the open test owns zero mocks). It holds
+// r.mu and attributes pid once, avoiding per-candidate lock/proc walks and
+// TOCTOU between OpenTest and Owns.
+func (r *Registry) OpenTestOwned(pid uint32) (name string, owned map[string]struct{}, open bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, err := r.attribute(pid)
+	if err != nil || a.f == nil {
+		return "", nil, false
+	}
+	name = a.f.place
+	if r.sets == nil || a.w == nil {
+		return name, nil, true
+	}
+	st, ok := r.sets[r.setOf(a.w.dir)]
+	if !ok {
+		return name, nil, true
+	}
+	list := st.Tests[name]
+	if len(list) == 0 {
+		return name, nil, true
+	}
+	owned = make(map[string]struct{}, len(list))
+	for _, o := range list {
+		if o.Name != "" {
+			owned[o.Name] = struct{}{}
+		}
+	}
+	if len(owned) == 0 {
+		return name, nil, true
+	}
+	return name, owned, true
+}
+
 // OutsideTest reports whether a call from pid is outside every open test frame
 // (a.f == nil && err == nil), and whether the suite is an SDK-scoped suite
 // (pid belongs to a registered suite/worker a.w != nil, or a replay scope table

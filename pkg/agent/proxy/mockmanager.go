@@ -3554,7 +3554,11 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	}
 	m.bumpRevisionAll()
 	m.clearUnscopedSpent()
-	m.exact.coldCache.invalidateCache()
+	if start.Equal(models.BaseTime) && !scope && !retainUnfiltered && !retainStartup {
+		m.exact.coldCache.invalidateForRestage()
+	} else {
+		m.exact.coldCache.invalidateCache()
+	}
 	m.bumpOutsidePoolRevision()
 	// What the parsers built of the trees this staging replaced goes with
 	// them (WhenRestaged), once every generation moved. A store into the

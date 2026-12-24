@@ -2467,7 +2467,7 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 		v.scope, v.scoped = scope, true
 		m.exact.installMu.Lock()
 		defer m.exact.installMu.Unlock()
-		m.exact.coldCache.noteTestOpened(test, owned)
+		m.exact.coldCache.noteTestOpened(test, owned, m.hasRecordedOfKind())
 		// One step with the swap, holding the round lock: no snapshot sees
 		// the claims of a retried test released, what its earlier view
 		// answered given back, its mocks begun, or its carried answers,
