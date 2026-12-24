@@ -629,7 +629,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 			}
 		}
 		if onlyClockDiffs {
-			return nil, nil, false, nil
+			return nil
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
