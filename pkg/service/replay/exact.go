@@ -408,6 +408,47 @@ func (p *exactPlan) stagedOrder() []string {
 	return nil
 }
 
+// stagedOwners returns the recording-name -> owning-test-ID map for the
+// staging call (ExactServing.Owners), iterating tests in p.order first for
+// determinism. Returns nil when no test owns any mock.
+func (p *exactPlan) stagedOwners() map[string]string {
+	if p == nil || len(p.owned) == 0 {
+		return nil
+	}
+	var owners map[string]string
+	addTest := func(testID string) {
+		for _, name := range p.owned[testID] {
+			if name == "" {
+				continue
+			}
+			if owners == nil {
+				owners = make(map[string]string)
+			}
+			if _, exists := owners[name]; !exists {
+				owners[name] = testID
+			}
+		}
+	}
+	seen := make(map[string]bool, len(p.order))
+	for _, t := range p.order {
+		seen[t] = true
+		addTest(t)
+	}
+	if len(seen) < len(p.owned) {
+		extra := make([]string, 0, len(p.owned))
+		for t := range p.owned {
+			if !seen[t] {
+				extra = append(extra, t)
+			}
+		}
+		sort.Strings(extra)
+		for _, t := range extra {
+			addTest(t)
+		}
+	}
+	return owners
+}
+
 // staged is the worker scope the agent stages: the entries of the mocks it
 // holds, in order.
 func (p *exactPlan) staged() []models.MockEntry {

@@ -480,7 +480,7 @@ func (f *prInstr) UpdateMockParams(ctx context.Context, params models.MockFilter
 	return nil
 }
 func (f *prInstr) GetMockStats(context.Context) (models.MockStats, error) {
-	return models.MockStats{}, nil
+	return models.MockStats{ColdCacheCounted: true}, nil
 }
 func (f *prInstr) GetRecentAppLogs(context.Context) string              { return f.recentAppLogs }
 func (f *prInstr) MakeAgentReadyForDockerCompose(context.Context) error { return nil }

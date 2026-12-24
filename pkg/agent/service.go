@@ -1574,6 +1574,50 @@ type SeriesRepeatReader interface {
 	SeriesRepeats() (map[string]int64, error)
 }
 
+// ColdCacheEntry is lightweight per-key metadata for one recording read from
+// disk or resident storage without decoding its body. Load decodes this single
+// recording on demand and must not retain the decoded body in the store.
+type ColdCacheEntry struct {
+	Name         string
+	RecordedAt   time.Time
+	Key          string
+	ColdExcluded bool
+	Load         func() (*models.Mock, error)
+}
+
+// ColdCacheSource visits recordings of kind indexed under any of keys
+// (models.RequestKeys) without decoding bodies; Load decodes a single
+// recording on demand.
+type ColdCacheSource func(kind models.Kind, keys []string, visit func(ColdCacheEntry) bool) error
+
+// ColdCacheSourceSetter wires the set's key-indexed cold-cache metadata source
+// onto the proxy (nil clears it).
+type ColdCacheSourceSetter interface {
+	SetColdCacheSource(src ColdCacheSource) error
+}
+
+// ColdCacheOwnersSetter installs the set's recording-to-test ownership map,
+// test order, worker-scope recording names (excluded from cold-cache reads),
+// and ordering mode (firstRecordedFirst=true for keploy mock replay, false for
+// keploy test).
+type ColdCacheOwnersSetter interface {
+	SetColdCacheOwners(owners map[string]string, order []string, workers []string, firstRecordedFirst bool) error
+}
+
+// ColdCacheProcessOwnersSetter installs per-recording process ownership
+// (covering both test-owned and per-process pool/startup recordings) so
+// ColdCacheReadPool isolates processes without cross-process leakage.
+type ColdCacheProcessOwnersSetter interface {
+	SetColdCacheProcessOwners(owners map[string]string) error
+}
+
+// ColdCacheStatsReader reads the unbounded set of recording names that
+// answered cold-cache READs (for --remove-unused-mocks) and the deduplicated
+// notices for the current set.
+type ColdCacheStatsReader interface {
+	ColdCacheStats() (served []string, notices []models.ColdCacheNotice, err error)
+}
+
 // MockActivityReader is implemented by a proxy that reports a non-draining
 // live snapshot of outbound mock activity for /agent/mock/stats: total mocks
 // served (consumed), total mock misses observed (missed), and outbound calls
@@ -1665,6 +1709,13 @@ type ScopeStager interface {
 // before any other test's carry-over mocks are appended to filtered).
 type ScopeReplacedStager interface {
 	SetScopeMocksWithReplaced(ctx context.Context, filtered, unFiltered []*models.Mock, open bool, replaced map[string]struct{}) error
+}
+
+// ScopeOpenTestSetter is an optional Proxy capability that records the active
+// test ID for a stageScope open/close cycle so tests with zero own recordings
+// preserve their identity for cold-cache lookups.
+type ScopeOpenTestSetter interface {
+	SetScopeOpenTest(test string)
 }
 
 type WindowedProxy interface {

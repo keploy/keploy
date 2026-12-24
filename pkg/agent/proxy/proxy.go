@@ -5915,9 +5915,17 @@ func (p *Proxy) SetScopeMocksWithReplaced(_ context.Context, filtered, unFiltere
 	return nil
 }
 
+// SetScopeOpenTest implements agent.ScopeOpenTestSetter.
+func (p *Proxy) SetScopeOpenTest(test string) {
+	if m := p.getMockManager(); m != nil {
+		m.SetScopeOpenTest(test)
+	}
+}
+
 var (
 	_ agent.ScopeStager                      = (*Proxy)(nil)
 	_ agent.ScopeReplacedStager              = (*Proxy)(nil)
+	_ agent.ScopeOpenTestSetter              = (*Proxy)(nil)
 	_ agent.UnfilteredRetainingWindowedProxy = (*Proxy)(nil)
 	_ agent.StartupRetainingWindowedProxy    = (*Proxy)(nil)
 )
@@ -6229,6 +6237,38 @@ func (p *Proxy) SeriesRepeats() (map[string]int64, error) {
 	}
 	return m.SeriesRepeats(), nil
 }
+
+// SetColdCacheSource implements agent.ColdCacheSourceSetter.
+func (p *Proxy) SetColdCacheSource(src agent.ColdCacheSource) error {
+	return p.stageOn("coldCacheSource", func(m *MockManager) { m.SetColdCacheSource(src) })
+}
+
+// SetColdCacheOwners implements agent.ColdCacheOwnersSetter.
+func (p *Proxy) SetColdCacheOwners(owners map[string]string, order []string, workers []string, firstRecordedFirst bool) error {
+	return p.stageOn("coldCacheOwners", func(m *MockManager) { m.SetColdCacheOwners(owners, order, workers, firstRecordedFirst) })
+}
+
+// SetColdCacheProcessOwners implements agent.ColdCacheProcessOwnersSetter.
+func (p *Proxy) SetColdCacheProcessOwners(owners map[string]string) error {
+	return p.stageOn("coldCacheProcessOwners", func(m *MockManager) { m.SetColdCacheProcessOwners(owners) })
+}
+
+// ColdCacheStats implements agent.ColdCacheStatsReader.
+func (p *Proxy) ColdCacheStats() ([]string, []models.ColdCacheNotice, error) {
+	m := p.getMockManager()
+	if m == nil {
+		return nil, nil, errNoMockManager
+	}
+	served, notices := m.ColdCacheStats()
+	return served, notices, nil
+}
+
+var (
+	_ agent.ColdCacheSourceSetter        = (*Proxy)(nil)
+	_ agent.ColdCacheOwnersSetter        = (*Proxy)(nil)
+	_ agent.ColdCacheProcessOwnersSetter = (*Proxy)(nil)
+	_ agent.ColdCacheStatsReader         = (*Proxy)(nil)
+)
 
 // learnBoundary runs step (the learn tracker's Begin, End or NewSet) on the
 // proxy's learn tracker through the mock manager it holds

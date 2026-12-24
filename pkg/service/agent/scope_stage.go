@@ -54,6 +54,10 @@ import (
 // sentinel, which opens no window: the pool a begin always staged, and for a
 // test recorded with no call, the reusable tier only.
 func (a *Agent) stageScope(ctx context.Context, names []string, open bool) error {
+	return a.stageScopeForTest(ctx, "", names, open)
+}
+
+func (a *Agent) stageScopeForTest(ctx context.Context, testName string, names []string, open bool) error {
 	params := models.MockFilterParams{
 		AfterTime:     models.BaseTime,
 		BeforeTime:    time.Now(),
@@ -71,6 +75,14 @@ func (a *Agent) stageScope(ctx context.Context, names []string, open bool) error
 	filtered, unfiltered, err := a.mocksForParams(ctx, params)
 	if err != nil {
 		return err
+	}
+	ots, hasOTS := a.Proxy.(coreAgent.ScopeOpenTestSetter)
+	if hasOTS {
+		if open {
+			ots.SetScopeOpenTest(testName)
+		} else {
+			ots.SetScopeOpenTest("")
+		}
 	}
 	var stageErr error
 	if rs, ok := a.Proxy.(coreAgent.ScopeReplacedStager); ok {
@@ -95,6 +107,9 @@ func (a *Agent) stageScope(ctx context.Context, names []string, open bool) error
 		stageErr = stager.SetScopeMocks(ctx, filtered, unfiltered, open)
 	}
 	if stageErr != nil {
+		if open && hasOTS {
+			ots.SetScopeOpenTest("")
+		}
 		utils.LogError(a.logger, stageErr, "failed to stage the mocks of a test on the proxy")
 		return stageErr
 	}

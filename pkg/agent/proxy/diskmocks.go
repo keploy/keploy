@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -243,6 +244,9 @@ type diskEntry struct {
 	// messageDelivery records models.IsMessageDelivery(m) before a large HTTP
 	// response is elided to disk, so readAt restores it via MarkMessageDelivery.
 	messageDelivery bool
+	// coldExcluded records whether m must never be offered by ColdCacheReadPool
+	// (protocol-phase, undelivered, message delivery, or async recordings).
+	coldExcluded bool
 }
 
 // responseSpillMinBytes: only answers at least this big are kept apart from
@@ -343,9 +347,11 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	// because models.ReadThroughKey fails closed on spilled responses.
 	spill := EligibleForResponseSpill(m) || (m != nil && !m.IsReadThrough() && ((m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes) || (m.Kind == models.Mongo && len(m.Spec.MongoResponses) > 0)))
 
-	// Capture IsMessageDelivery and response body digest BEFORE taking d.mu so
-	// hashing large bodies (e.g. 88 MB) never stalls concurrent DiskMocks readers.
+	// Capture IsMessageDelivery, cold-cache exclusion flags, and response body
+	// digest BEFORE taking d.mu so hashing large bodies (e.g. 88 MB) never
+	// stalls concurrent DiskMocks readers.
 	isDelivery := models.IsMessageDelivery(m)
+	coldExcluded := m.IsProtocolPhase() || m.IsUndelivered() || isDelivery || m.IsAsync() || m.TestModeInfo.IsAsyncLane
 	var spillMeta *spilledRespMeta
 	if spill {
 		var meta spilledRespMeta
@@ -397,7 +403,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	e := diskEntry{reqTsNano: placeNano(m.Spec.ReqTimestampMock), resTsNano: placeNano(m.Spec.ResTimestampMock),
 		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen,
-		respMeta: spillMeta, messageDelivery: isDelivery}
+		respMeta: spillMeta, messageDelivery: isDelivery, coldExcluded: coldExcluded}
 	d.totalRecordBytes.Add(int64(n))
 	if m.TestModeInfo.SortOrder > d.maxPreSetSortOrder {
 		d.maxPreSetSortOrder = m.TestModeInfo.SortOrder
@@ -1514,6 +1520,145 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 		}
 	}
 	return nil
+}
+
+// RangeKeysMeta visits lightweight metadata for each cold-cache-eligible
+// on-disk mock of kind indexed under any of keys (models.RequestKeys), in
+// key-index order (callers sort as needed), without decoding any mock body.
+// Excluded recordings (protocol-phase, undelivered, message deliveries, async
+// lanes) are skipped before visit. Each entry's Load decodes that single
+// recording directly via readAt without caching decoded bodies in memory.
+func (d *DiskMocks) RangeKeysMeta(kind models.Kind, keys []string, visit func(agent.ColdCacheEntry) bool) error {
+	type candidate struct {
+		name string
+		key  string
+		e    diskEntry
+	}
+	var cs []candidate
+	var seen map[string]bool
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact != nil && !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return err
+		}
+	}
+	if d.compact != nil {
+		wantKindID, hasKind := d.compact.kindIDOf(kind)
+		if hasKind && d.compact.keyIndex != nil {
+			hasDup := d.compact.hasDupNames()
+			needSeen := len(keys) > 1 || hasDup
+			if needSeen {
+				seen = map[string]bool{}
+			}
+			for _, k := range keys {
+				if k == "" {
+					continue
+				}
+				idxs, err := d.compact.keyIndex.lookupGlobalIdxs(diskKey(kind, k), false)
+				if err != nil {
+					d.mu.Unlock()
+					return err
+				}
+				if cs == nil && len(idxs) > 0 {
+					cs = make([]candidate, 0, len(idxs))
+				}
+				if !needSeen && len(idxs) > 1 {
+					needSeen = true
+					seen = make(map[string]bool, len(idxs))
+				}
+				for _, gIdx := range idxs {
+					name, ce, de, err := d.compact.entryWithNameAt(int(gIdx))
+					if err != nil {
+						d.mu.Unlock()
+						return err
+					}
+					if ce.kindID != wantKindID {
+						continue
+					}
+					if needSeen {
+						if seen[name] {
+							continue
+						}
+						seen[name] = true
+					}
+					if hasDup {
+						latest, ok, err := d.findByNameLocked(name)
+						if err != nil {
+							d.mu.Unlock()
+							return err
+						}
+						if !ok {
+							continue
+						}
+						de = latest
+					}
+					if de.coldExcluded {
+						continue
+					}
+					cs = append(cs, candidate{name: name, key: k, e: de})
+				}
+			}
+		}
+	} else {
+		seen = map[string]bool{}
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			for _, name := range d.byKey[diskKey(kind, k)] {
+				if seen[name] {
+					continue
+				}
+				seen[name] = true
+				if d.kindOf != nil {
+					if k2, ok := d.kindOf[name]; ok && k2 != kind {
+						continue
+					}
+				}
+				e, ok, err := d.findByNameLocked(name)
+				if err != nil {
+					d.mu.Unlock()
+					return err
+				}
+				if ok && !e.coldExcluded {
+					cs = append(cs, candidate{name: name, key: k, e: e})
+				}
+			}
+		}
+	}
+	d.mu.Unlock()
+	for _, c := range cs {
+		ref := diskColdEntryRef{d: d, e: c.e}
+		var recAt time.Time
+		if c.e.reqTsNano != 0 {
+			recAt = time.Unix(0, c.e.reqTsNano).UTC()
+		}
+		entry := agent.ColdCacheEntry{
+			Name:         c.name,
+			RecordedAt:   recAt,
+			Key:          c.key,
+			ColdExcluded: false,
+			Load:         ref.load,
+		}
+		if !visit(entry) {
+			return nil
+		}
+	}
+	return nil
+}
+
+type diskColdEntryRef struct {
+	d *DiskMocks
+	e diskEntry
+}
+
+func (r *diskColdEntryRef) load() (*models.Mock, error) {
+	return r.d.readAt(r.e)
 }
 
 // diskListsKind reports whether the on-disk store lists kind's mocks by kind

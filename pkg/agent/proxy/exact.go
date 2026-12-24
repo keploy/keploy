@@ -353,6 +353,10 @@ type exactView struct {
 	// made of each tree, MockIndex and key, at the version of the tree's
 	// key index it made it at. Under shownMu.
 	walked map[shownAt]*verifyWalk
+	// coldSkipOnce / coldSkipNames lazily caches the set of recording names
+	// owned by this test view for ColdCacheSet.SkipNames (once per view).
+	coldSkipOnce  sync.Once
+	coldSkipNames map[string]struct{}
 	// stamp is the learn tracker's open test (learn.Tracker.OpenEpoch) as
 	// the test's view was installed (exactState.stampTest), set before the
 	// view is published and never changed: 0 for a pool view, with no
@@ -2488,7 +2492,8 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 	// whether the source is staged for every test or shared with test.
 	replaced := models.ReplacedBy(owned)
 	owned, cands = models.WithoutReplaced(owned, replaced), models.WithoutReplaced(cands, replaced)
-	v := &exactView{test: test, gen: m.exact.gen.Add(1), index: make(map[string]int, len(owned)+len(cands)), sourcesReplaced: replaced}
+	poolKey := m.resolveTestPoolKey(test)
+	v := &exactView{test: test, poolKey: poolKey, gen: m.exact.gen.Add(1), index: make(map[string]int, len(owned)+len(cands)), sourcesReplaced: replaced}
 	if w, ok := m.testWindows.Load().Of(test); ok {
 		v.winStart, v.winEnd = w.Start, w.End
 	}
@@ -2740,6 +2745,7 @@ func (m *MockManager) SetPoolOwners(owners map[string]string) {
 		}
 	}
 	m.exact.poolOwners.Store(&cp)
+	m.setColdPoolOwners(cp)
 }
 
 // SetPoolTests installs, of the replay's scope table, the mocks each test

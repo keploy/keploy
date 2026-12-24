@@ -139,6 +139,7 @@ func (b *backgroundState) inPool(name string) bool {
 func (m *MockManager) StageExactBackground(rules string) {
 	m.exact.staging.Store(true)
 	m.bumpRecordedSetGen()
+	m.invalidateColdCacheIndex(false)
 	if rules == models.RecordedWithS12Routing {
 		m.exact.bg.Store(&backgroundState{settling: true})
 		return

@@ -250,6 +250,10 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	for _, st := range s.staged {
 		st.apply(wm)
 	}
+	// Bind run's shared cold-cache store and recordedSetGen AFTER replaying
+	// s.staged so replaying "session" / "mocksWindow" onto a late-joining
+	// worker never wipes run's live cold-cache index, keep set, or notices.
+	wm.shareColdCache(run)
 	if run.exact.scopedSuite.Load() {
 		wm.SetScopedSuite(true)
 	}

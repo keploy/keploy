@@ -8347,6 +8347,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		r.logger.Warn(msg, fields...)
 	}
+	var coldStats models.MockStats
+	var coldStatsErr error
+	var coldStatsRead bool
+	if r.instrument && !r.noAgent && r.instrumentation != nil {
+		coldStats, coldStatsErr = r.probeMockStats(runTestSetCtx)
+		coldStatsRead = true
+		if coldStatsErr == nil {
+			for _, n := range coldStats.ColdCacheNotices {
+				r.logger.Info("cold-cache read answered from another recording",
+					zap.String("testSetID", testSetID),
+					zap.String("kind", string(n.Kind)),
+					zap.String("call", n.CallShape),
+					zap.String("origin", n.Message),
+					zap.String("recording", n.MockName))
+			}
+		}
+	}
 	var preservedFromFile []string
 	if prune {
 		var preserveErr error
@@ -8358,7 +8375,35 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				zap.Error(preserveErr))
 		}
 	}
+	if prune && coldStatsRead {
+		switch {
+		case coldStatsErr != nil:
+			prune = false
+			r.logger.Warn("skipping --remove-unused-mocks: could not read cold-cache served recording names from the agent",
+				zap.String("testSetID", testSetID),
+				zap.Error(coldStatsErr))
+		case coldStats.ColdCacheError != "":
+			prune = false
+			r.logger.Warn("skipping --remove-unused-mocks: agent could not read cold-cache served recording names from its proxy",
+				zap.String("testSetID", testSetID),
+				zap.String("coldCacheError", coldStats.ColdCacheError))
+		case !coldStats.ColdCacheCounted && r.exactMatchingForSet():
+			prune = false
+			r.logger.Warn("skipping --remove-unused-mocks: agent did not report cold-cache served recording names",
+				zap.String("testSetID", testSetID))
+		}
+	}
 	if prune {
+		// Keep every recording that answered a cold-cache READ in this set
+		// (unbounded by any notice cap, never counted as consumed).
+		for _, name := range coldStats.ColdCacheServed {
+			if name == "" {
+				continue
+			}
+			if _, exists := passingTotalConsumedMocks[name]; !exists {
+				passingTotalConsumedMocks[name] = models.MockState{Name: name}
+			}
+		}
 		// Keep the set's background recordings (worker:, startup:), consumed or
 		// not: no test owns one, so no test's consumption keeps it, and the next
 		// run reads a call's miss against it. Also preserve every worker: and
@@ -9947,7 +9992,14 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 	// BaseTime) stages the set once, and the agent then serves its pool
 	// (exact.go).
 	if r.exact != nil && afterTime.Equal(models.BaseTime) && len(expectedMockMapping) == 0 {
-		params.Exact = &models.ExactServing{Stage: true, Pool: append([]string(nil), r.exact.pool...), Worker: r.exact.staged(), Order: r.exact.stagedOrder()}
+		params.Exact = &models.ExactServing{
+			Stage:      true,
+			Pool:       append([]string(nil), r.exact.pool...),
+			Worker:     r.exact.staged(),
+			Order:      r.exact.stagedOrder(),
+			Owners:     r.exact.stagedOwners(),
+			OwnerOrder: append([]string(nil), r.exact.order...),
+		}
 		if r.exact.background {
 			params.Exact.Background = models.RecordedWithS12Routing
 		}
