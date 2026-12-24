@@ -6,6 +6,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -55,8 +56,9 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 			}
 			filtered = append(filtered, a)
 		}
-		answered = filtered
-		if len(answered) == 0 {
+		if len(filtered) > 0 {
+			answered = filtered
+		} else if provenswitch.On() {
 			return 0, time.Time{}, nil
 		}
 	}
@@ -105,8 +107,9 @@ func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integratio
 			}
 			filtered = append(filtered, a)
 		}
-		reads = filtered
-		if len(reads) == 0 {
+		if len(filtered) > 0 {
+			reads = filtered
+		} else if provenswitch.On() {
 			return nil
 		}
 	}
@@ -145,14 +148,8 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 		return false
 	}
 	mocks := make([]*models.Mock, 0, len(at))
-	livePairs := integrations.LoginHeaderPairsFor(db)
-	liveDest := liveDestination(ctx, input)
 	for _, p := range at {
-		m := owned[p]
-		if livePairs != nil && isLoginHeaderTakenByOther(input, liveDest, m, livePairs, n) {
-			continue
-		}
-		mocks = append(mocks, m)
+		mocks = append(mocks, owned[p])
 	}
 	if len(mocks) == 0 {
 		return false

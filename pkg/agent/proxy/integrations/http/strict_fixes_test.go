@@ -21,6 +21,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"gopkg.in/yaml.v3"
@@ -1163,6 +1164,7 @@ func (d *consumedAndSkippedDb) LoginHeaderPairs() *models.LoginHeaderPairs {
 // extraCallOf (preventing AnswerRepeatRead cross-user leaks), skippedReadsOf,
 // or once-chain chainNext.
 func TestStrictHTTP_LoginHeaders_ExtraCallAndRepeatReadIsolation(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
 	t0 := time.Date(2026, 12, 24, 7, 0, 0, 0, time.UTC)
 	alice1 := makeHTTPUnitMock("alice-me-1", nethttp.MethodGet, "http://api.local/v1/me",
 		map[string]string{"Host": "api.local", "Authorization": "Bearer rec-alice"}, "", models.LifetimePerTest, t0)

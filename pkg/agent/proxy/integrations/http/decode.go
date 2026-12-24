@@ -773,6 +773,27 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
 					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
 				}
+				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil {
+					// In default strict mode (KEPLOY_PROVEN unset), an identical
+					// repeat of a call the open test already answered is answered
+					// again with its last matching recording (exact equality only,
+					// never a message delivery such as SQS ReceiveMessage or Kafka
+					// fetch). Exact view marks own mocks ConsumeReuse, so this path
+					// handles repeats after the test's own recording is consumed.
+					repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+					liveDest := liveDestination(reqCtx, input)
+					for i := len(extraMatched) - 1; i >= 0; i-- {
+						cand := extraMatched[i]
+						if cand == nil || !cand.StatesLifetime() || models.IsMessageDelivery(cand) {
+							continue
+						}
+						if !hasVariables(cand) && len(strictDiff(reqCtx, input, liveDest, cand, repeatNoise)) != 0 {
+							continue
+						}
+						stub, ok, diag, lmiss, repeat = cand, true, nil, nil, true
+						break
+					}
+				}
 				// Deduplicated session read-through exact fallback: runs
 				// strictly AFTER primary matching, OwnRepeat, extra-call
 				// diagnosis, and AnswerRepeatRead miss, and never masks an
