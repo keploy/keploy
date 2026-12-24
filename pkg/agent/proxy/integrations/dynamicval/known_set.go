@@ -1350,9 +1350,28 @@ func previewValue(v string) string {
 
 // RefusalMessageWithValues formats a standardized refusal diagnostic naming
 // field and bounded previews of both recorded and live values.
+func isSensitiveRefusalField(field string) bool {
+	if field == "" {
+		return false
+	}
+	if IsCredentialFieldName(field) {
+		return true
+	}
+	low := strings.ToLower(field)
+	for _, needle := range []string{
+		"password", "passwd", "passphrase", "secret", "token", "auth",
+		"cookie", "credential", "apikey", "api_key", "api-key", "private_key", "privatekey",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func RefusalMessageWithValues(field, recVal, liveVal string) string {
 	field = strings.TrimSpace(field)
-	if IsCredentialFieldName(field) {
+	if isSensitiveRefusalField(field) {
 		return fmt.Sprintf("field %q changed and does not match any safe per-run dynamic class; if it intentionally changes on every run, add %q under noise in keploy.yml", field, field)
 	}
 	rv := previewValue(recVal)
@@ -1365,7 +1384,7 @@ func RefusalMessageWithValues(field, recVal, liveVal string) string {
 
 func knownRefusalMessageWithValues(field, recVal, liveVal string) string {
 	field = strings.TrimSpace(field)
-	if IsCredentialFieldName(field) {
+	if isSensitiveRefusalField(field) {
 		return fmt.Sprintf("field %q matches a known value from the recorded set or inbound request and is treated as exact; if it intentionally changes on every run, add %q under noise in keploy.yml", field, field)
 	}
 	rv := previewValue(recVal)

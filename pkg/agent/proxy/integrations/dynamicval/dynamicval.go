@@ -1534,7 +1534,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	for k, rv := range recKV {
 		lv, exists := liveKV[k]
 		if !exists {
-			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, 0, len(rv), func(sub string) bool { return isKnownRec(opts, sub) })) {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), func(sub string) bool { return isKnownRec(opts, sub) })) {
 				return true
 			}
 			continue
@@ -1548,7 +1548,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	}
 	for k, lv := range liveKV {
 		if _, exists := recKV[k]; !exists {
-			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, 0, len(lv), func(sub string) bool { return isKnownLive(opts, sub) })) {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), func(sub string) bool { return isKnownLive(opts, sub) })) {
 				return true
 			}
 		}
@@ -5212,6 +5212,13 @@ func jwtPairHasDifferentClaim(recVal, liveVal string, opts Options, rotated bool
 	recHdr, okH1 := decodeJWTHeader(recVal)
 	liveHdr, okH2 := decodeJWTHeader(liveVal)
 	if okH1 && okH2 {
+		// Any JWT header algorithm change (e.g. HS256 -> none or RS256 -> HS256)
+		// is always a real difference.
+		if rAlg, _ := recHdr["alg"].(string); rAlg != "" {
+			if lAlg, _ := liveHdr["alg"].(string); lAlg != rAlg {
+				return true
+			}
+		}
 		if jsonValuesHaveDifferentLeaf(recHdr, liveHdr, opts.FieldName, opts, false, false, depth) {
 			return true
 		}
