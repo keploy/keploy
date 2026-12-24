@@ -522,7 +522,7 @@ func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) 
 
 	// Allow-listed correlation / tracing / SDK / webhook-signature headers.
 	if correlationHeaders[hdrLower] {
-		if !(hdrLower == "x-amz-credential" && isCredentialRotationAllowed(opts, recVal, liveVal)) && isKnownPair(opts, recVal, liveVal) {
+		if (hdrLower != "x-amz-credential" || !isCredentialRotationAllowed(opts, recVal, liveVal)) && isKnownPair(opts, recVal, liveVal) {
 			return KindNone, false
 		}
 		if hasDedicatedCorrelationValidator(hdrLower) {
@@ -1714,7 +1714,7 @@ func isWordPhrase(s string) bool {
 		c := s[i]
 		if c == '_' || c == '-' || c == '.' {
 			sepCount++
-		} else if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+		} else if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 			return false
 		}
 	}
@@ -1764,7 +1764,7 @@ func isWordPhrase(s string) bool {
 				return false
 			}
 		}
-		if !(allLower || allUpper || titleCase) {
+		if !allLower && !allUpper && !titleCase {
 			return false
 		}
 		if letters == 1 && digits >= 1 && digits <= 3 && (p[0] == 'v' || p[0] == 'V' || p[0] == 's' || p[0] == 'S') {

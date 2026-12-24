@@ -370,10 +370,6 @@ func isAWSTempSTSKey(s string) bool {
 	return true
 }
 
-func matchSharedKeyAuth(recCred, liveCred string, opts Options) bool {
-	return matchSharedKeyAuthWithRotation(recCred, liveCred, opts, false)
-}
-
 func matchSharedKeyAuthWithRotation(recCred, liveCred string, opts Options, parentRotated bool) bool {
 	rTrim := strings.TrimSpace(recCred)
 	lTrim := strings.TrimSpace(liveCred)
