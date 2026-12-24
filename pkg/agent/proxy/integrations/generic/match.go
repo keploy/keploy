@@ -35,25 +35,223 @@ import (
 // byte for byte, a buffer the obfuscator redacted included (findExactMatch).
 // The closest recording is never served for an exchange that changed, at
 // either similarity: that is a miss, which the replay reports as
-// keploy/unmocked_call. Exact serving is read at each attempt, as it begins
-// and ends with tests. Without it the match is as before.
+// keploy/unmocked_call. Calls outside every test (OutsideTestView) run the
+// released selection itself (exact = false), decided once at call entry so a
+// mid-match view close never reclassifies an in-test call.
+// consumeGenericMock settles a matched Generic mock against the store.
+// Outside-test pools (OutsideTestPool) can return mocks stored in m.filtered
+// (LifetimePerTest) or m.startup, which UpdateUnFilteredMock alone cannot
+// consume. Mirrors MySQL's updateMock: try UpdateUnFilteredMock first, then
+// DeleteFilteredMock / DeleteStartupMock for single-shot mocks, or
+// MarkMockAsUsed for reusable startup mocks under ExactMatching (and under
+// ExactServing as fallback) so a valid match neither misses nor spins.
+func consumeGenericMock(serving, mockDb integrations.MockMemDb, matched, updated *models.Mock, useOutsidePool, isAheadCall bool) bool {
+	if serving.UpdateUnFilteredMock(matched, updated) {
+		return true
+	}
+	if !useOutsidePool {
+		return false
+	}
+	if !isAheadCall {
+		// Outside-test pool recordings residing in m.filtered or m.startup
+		// (where UpdateUnFilteredMock cannot find them) use the keeping door
+		// MarkMockAsUsed so unused recordings answer first in recorded order
+		// and the last answer repeats once all are used.
+		if serving.MarkMockAsUsed(*matched) {
+			return true
+		}
+	}
+	if matched.TestModeInfo.IsFiltered || matched.TestModeInfo.Lifetime == models.LifetimePerTest {
+		if serving.DeleteFilteredMock(*matched) {
+			return true
+		}
+		if serving.DeleteStartupMock(*matched) {
+			return true
+		}
+	}
+	if integrations.ExactServing(mockDb) {
+		return serving.MarkMockAsUsed(*matched)
+	}
+	return false
+}
+
+func genericRefusedKey(m *models.Mock) any {
+	if m != nil && m.Name != "" {
+		return "name:" + m.Name
+	}
+	return m
+}
+
 func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockDb integrations.MockMemDb) (bool, []models.Payload, error) {
+	return fuzzyMatchWithMode(ctx, logger, reqBuff, mockDb, resolveGenericCallMode(mockDb))
+}
+
+func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockDb integrations.MockMemDb, mode genericCallMode) (bool, []models.Payload, error) {
 	serving := integrations.ServingIn(ctx, mockDb)
+	// Decide once at call entry before any retry loop so a mid-match view
+	// close never switches an in-test call onto the released path.
+	call := integrations.MarkCallRound(mockDb)
+	outside, useOutsidePool, exact := mode.outside, mode.useOutsidePool, mode.exact
+	isAhead := func(m *models.Mock) bool {
+		return outside && !useOutsidePool && m != nil && call.Read() && call.Held(m.Name)
+	}
+	refused := make(map[any]struct{})
+	attempt := 0
+	reqKey := sentKey(reqBuff)
 	for {
 		select {
 		case <-ctx.Done():
 			return false, nil, ctx.Err()
 		default:
-			mocks, err := mockDb.GetSessionMocks()
+			if useOutsidePool {
+				snap := mode.outsideSnap
+				cache := mode.outsideCache
+				if attempt > 0 || snap == nil {
+					snap, _, cache = getGenericOutsideSnapshot(mockDb)
+				}
+				attempt++
+				if snap == nil {
+					return false, nil, nil
+				}
+
+				// 1. Ahead recordings (next-test owned): literal byte-for-byte
+				// exact match only, single-use via delete door.
+				if bucket := snap.aheadByKey[reqKey]; len(bucket) > 0 {
+					var activeAhead []*models.Mock
+					for _, am := range bucket {
+						if am == nil {
+							continue
+						}
+						if _, skip := refused[genericRefusedKey(am)]; skip {
+							continue
+						}
+						if cache.isDeleted(am.Name) {
+							continue
+						}
+						activeAhead = append(activeAhead, am)
+					}
+					if idx := findLiteralExactMatch(activeAhead, reqBuff); idx != -1 {
+						if err := ctx.Err(); err != nil {
+							return false, nil, err
+						}
+						matched := activeAhead[idx]
+						responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+						copy(responseMock, matched.Spec.GenericResponses)
+						updatedMock := *matched
+						updatedMock.TestModeInfo.IsFiltered = false
+						updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+						if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, true) {
+							refused[genericRefusedKey(matched)] = struct{}{}
+							continue
+						}
+						cache.markDeleted(matched.Name)
+						stateServed(ctx, matched, reqBuff)
+						logger.Debug("Ahead mock matched identically for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
+						return true, responseMock, nil
+					}
+				}
+
+				// 2. Filtered exact O(1) lookup, then rare unkeyed exact, then
+				// binary fuzzy fallback.
+				matched := pickOutsideGenericExact(snap.filteredByKey[reqKey], reqBuff, refused, cache)
+				if matched == nil && len(snap.unkeyedFiltered) > 0 {
+					matched = pickOutsideGenericExact(snap.unkeyedFiltered, reqBuff, refused, cache)
+				}
+				if matched == nil && len(snap.filtered) > 0 {
+					ordered := orderOutsideGenericCandidates(snap.filtered, refused, cache)
+					if idx := findBinaryMatch(ordered, reqBuff, 0.9); idx != -1 {
+						matched = ordered[idx]
+					}
+				}
+				if matched != nil {
+					if err := ctx.Err(); err != nil {
+						return false, nil, err
+					}
+					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+					copy(responseMock, matched.Spec.GenericResponses)
+					updatedMock := *matched
+					updatedMock.TestModeInfo.IsFiltered = false
+					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
+						refused[genericRefusedKey(matched)] = struct{}{}
+						continue
+					}
+					cache.markUsed(matched.Name)
+					stateServed(ctx, matched, reqBuff)
+					if outside && !isExactOrMaskedMatch(matched, reqBuff) {
+						noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
+					}
+					logger.Debug("Filtered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
+					return true, responseMock, nil
+				}
+
+				// 3. Unfiltered exact O(1) lookup, then rare unkeyed exact, then
+				// binary fuzzy fallback.
+				matched = pickOutsideGenericExact(snap.unfilteredByKey[reqKey], reqBuff, refused, cache)
+				if matched == nil && len(snap.unkeyedUnfiltered) > 0 {
+					matched = pickOutsideGenericExact(snap.unkeyedUnfiltered, reqBuff, refused, cache)
+				}
+				if matched == nil && len(snap.unfiltered) > 0 {
+					ordered := orderOutsideGenericCandidates(snap.unfiltered, refused, cache)
+					if idx := findBinaryMatch(ordered, reqBuff, 0.4); idx != -1 {
+						matched = ordered[idx]
+					}
+				}
+				if matched != nil {
+					if err := ctx.Err(); err != nil {
+						return false, nil, err
+					}
+					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+					copy(responseMock, matched.Spec.GenericResponses)
+					updatedMock := *matched
+					updatedMock.TestModeInfo.IsFiltered = false
+					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, true, false) {
+						refused[genericRefusedKey(matched)] = struct{}{}
+						continue
+					}
+					cache.markUsed(matched.Name)
+					stateServed(ctx, matched, reqBuff)
+					if outside && !isExactOrMaskedMatch(matched, reqBuff) {
+						noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
+					}
+					logger.Debug("Unfiltered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
+					return true, responseMock, nil
+				}
+				return false, nil, nil
+			}
+
+			var mocks []*models.Mock
+			var aheadMocks []*models.Mock
+			var err error
+			mocks, err = mockDb.GetSessionMocks() //nolint:staticcheck // union of startup+session for non-pool fallback
 			if err != nil {
 				return false, nil, fmt.Errorf("error while getting session mocks: %w", err)
 			}
+			attempt++
 
 			var filteredMocks []*models.Mock
 			var unfilteredMocks []*models.Mock
+			var activeAhead []*models.Mock
+			for _, am := range aheadMocks {
+				if am == nil || am.Kind != "Generic" {
+					continue
+				}
+				if _, skip := refused[genericRefusedKey(am)]; skip {
+					continue
+				}
+				activeAhead = append(activeAhead, am)
+			}
 
 			for _, mock := range mocks {
-				if mock.Kind != "Generic" {
+				if mock == nil || mock.Kind != "Generic" {
+					continue
+				}
+				if _, skip := refused[genericRefusedKey(mock)]; skip {
+					continue
+				}
+				if isAhead(mock) {
+					activeAhead = append(activeAhead, mock)
 					continue
 				}
 				if mock.TestModeInfo.IsFiltered {
@@ -71,8 +269,37 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 				logger.Debug("Unfiltered Mocks", zap.String(fmt.Sprintf("Mock[%d]", i), mock.Name), zap.Int64("sortOrder", mock.TestModeInfo.SortOrder))
 			}
 
-			exact := integrations.ExactMatching(mockDb)
-			index := findExactMatch(filteredMocks, reqBuff, exact)
+			// Outside a test, a next-test ahead recording answers ONLY a
+			// literal byte-for-byte identical call (never masked-piece Pass 2);
+			// non-exact calls ignore it and fall through to the pool without
+			// consuming it.
+			if len(activeAhead) > 0 {
+				if index := findLiteralExactMatch(activeAhead, reqBuff); index != -1 {
+					if err := ctx.Err(); err != nil {
+						return false, nil, err
+					}
+					matched := activeAhead[index]
+					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+					copy(responseMock, matched.Spec.GenericResponses)
+					updatedMock := *matched
+					updatedMock.TestModeInfo.IsFiltered = false
+					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, true) {
+						refused[genericRefusedKey(matched)] = struct{}{}
+						continue
+					}
+					stateServed(ctx, matched, reqBuff)
+					logger.Debug("Ahead mock matched identically for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
+					return true, responseMock, nil
+				}
+			}
+
+			index, filteredAmbiguous := findExactMatchOutcome(filteredMocks, reqBuff, exact)
+			if exact && filteredAmbiguous {
+				// Ambiguous masked match in filteredMocks must refuse rather
+				// than falling through to unfilteredMocks.
+				return false, nil, nil
+			}
 
 			if index == -1 && !exact {
 				index = findBinaryMatch(filteredMocks, reqBuff, 0.9)
@@ -82,38 +309,54 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 			// updateMock — filteredMocks[index] / unfilteredMocks[index]
 			// are pointers into the shared mock pool, so we mutate a
 			// fresh copy rather than the pool pointer and pass the copy
-			// to UpdateUnFilteredMock.
+			// to consumeGenericMock.
 			if index != -1 {
-				responseMock := make([]models.Payload, len(filteredMocks[index].Spec.GenericResponses))
-				copy(responseMock, filteredMocks[index].Spec.GenericResponses)
-				updatedMock := *filteredMocks[index]
+				if err := ctx.Err(); err != nil {
+					return false, nil, err
+				}
+				matched := filteredMocks[index]
+				responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+				copy(responseMock, matched.Spec.GenericResponses)
+				updatedMock := *matched
 				updatedMock.TestModeInfo.IsFiltered = false
 				updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
-				isUpdated := serving.UpdateUnFilteredMock(filteredMocks[index], &updatedMock)
+				isUpdated := consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false)
 				if !isUpdated {
+					refused[genericRefusedKey(matched)] = struct{}{}
 					continue
 				}
-				stateServed(ctx, filteredMocks[index], reqBuff)
+				stateServed(ctx, matched, reqBuff)
+				if outside && !isExactOrMaskedMatch(matched, reqBuff) {
+					noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
+				}
 				logger.Debug("Filtered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 				return true, responseMock, nil
 			}
 
-			index = findExactMatch(unfilteredMocks, reqBuff, exact)
+			index, _ = findExactMatchOutcome(unfilteredMocks, reqBuff, exact)
 
 			if index == -1 && !exact {
 				index = findBinaryMatch(unfilteredMocks, reqBuff, 0.4)
 			}
 			if index != -1 {
-				responseMock := make([]models.Payload, len(unfilteredMocks[index].Spec.GenericResponses))
-				copy(responseMock, unfilteredMocks[index].Spec.GenericResponses)
-				updatedMock := *unfilteredMocks[index]
+				if err := ctx.Err(); err != nil {
+					return false, nil, err
+				}
+				matched := unfilteredMocks[index]
+				responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+				copy(responseMock, matched.Spec.GenericResponses)
+				updatedMock := *matched
 				updatedMock.TestModeInfo.IsFiltered = false
 				updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
-				isUpdated := serving.UpdateUnFilteredMock(unfilteredMocks[index], &updatedMock)
+				isUpdated := consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false)
 				if !isUpdated {
+					refused[genericRefusedKey(matched)] = struct{}{}
 					continue
 				}
-				stateServed(ctx, unfilteredMocks[index], reqBuff)
+				stateServed(ctx, matched, reqBuff)
+				if outside && !isExactOrMaskedMatch(matched, reqBuff) {
+					noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
+				}
 				logger.Debug("Unfiltered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 				return true, responseMock, nil
 			}
@@ -200,6 +443,10 @@ func sameRequests(a, b []models.Payload) bool {
 // the one it recorded. They are only compared, never served. The caller
 // passes none for an extra call.
 func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb integrations.MockMemDb, answered []*models.Mock) *models.MockMismatchReport {
+	return buildGenericMismatchReportWithMode(ctx, reqBuffs, mockDb, answered, resolveGenericCallMode(mockDb))
+}
+
+func buildGenericMismatchReportWithMode(ctx context.Context, reqBuffs [][]byte, mockDb integrations.MockMemDb, answered []*models.Mock, mode genericCallMode) *models.MockMismatchReport {
 	summary := fmt.Sprintf("opaque TCP exchange (%d request buffer(s), first %d bytes)", len(reqBuffs), func() int {
 		if len(reqBuffs) == 0 {
 			return 0
@@ -207,13 +454,30 @@ func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb i
 		return len(reqBuffs[0])
 	}())
 
-	mocks, err := mockDb.GetSessionMocks()
-	if err != nil || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return mismatch.NewReport(mismatch.ProtocolGeneric, summary).Build()
+	}
+	var mocks []*models.Mock
+	if mode.useOutsidePool {
+		snap := mode.outsideSnap
+		if snap == nil {
+			snap, _, _ = getGenericOutsideSnapshot(mockDb)
+		}
+		if snap != nil {
+			mocks = make([]*models.Mock, 0, len(snap.ahead)+len(snap.pool))
+			mocks = append(mocks, snap.ahead...)
+			mocks = append(mocks, snap.pool...)
+		}
+	} else {
+		var err error
+		mocks, err = mockDb.GetSessionMocks() //nolint:staticcheck // union of startup+session for mismatch report
+		if err != nil {
+			return mismatch.NewReport(mismatch.ProtocolGeneric, summary).Build()
+		}
 	}
 	var genericMocks []*models.Mock
 	for _, m := range mocks {
-		if m.Kind == "Generic" {
+		if m != nil && m.Kind == "Generic" {
 			genericMocks = append(genericMocks, m)
 		}
 	}
@@ -252,7 +516,7 @@ func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb i
 		// Under exact serving no similarity serves (fuzzyMatch): the
 		// thresholds would tell a near-miss it should have been answered.
 		served := "thresholds: 0.9 per-test, 0.4 session"
-		if integrations.ExactMatching(mockDb) {
+		if mode.exact {
 			served = "exact serving answers only an identical exchange"
 		}
 		b = b.WithClosest(genericMocks[bestIdx].Name, nil).
@@ -372,30 +636,79 @@ func fuzzyCheck(encoded, reqBuf []byte) float64 {
 // reqBuffs' bytes cut where its own pieces end (cutLikeRecorded).
 //
 // Without exact serving a recorded piece that matches the mock's Noise is
-// skipped, so any live piece matches it. For Generic, Noise lists the
-// obfuscator's redactions (keploy writes none): a piece recorded wholly as a
-// redaction is one whose secret was taken out. Under exact serving (exact,
-// the proven switch) that is no excuse: the piece is compared as recorded,
-// as every other one is, so a request that does not send those bytes misses
-// (keploy/unmocked_call). Otherwise a one-piece recording of a redacted
-// token would answer any one-piece request to its destination, and an
-// exchange whose token piece changed would be served the recorded answer.
-// keploy has no way to redact a live piece as the recording was, so under
-// exact serving such a recording fails closed: the same token misses too.
-// Under exact serving the pieces are compared as bytes (isRecordedBytes),
-// never as the text the recording stores them in.
-func findExactMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, exact bool) int {
+// skipped, so any live piece matches it. Under exact matching, every piece
+// that is not masked is compared byte for byte; a masked recorded piece
+// (listed in mock.Noise) is accepted only when the live piece has the same
+// byte length and character-class/separator shape AND exactly one recording
+// in tcsMocks fits (zero or ambiguous >= 2 fits refuse). Literal byte-for-byte
+// matches take priority over masked matches.
+// findLiteralExactMatch returns the index of the first mock whose recorded
+// request matches reqBuffs byte for byte literally (never running Pass 2
+// masked matching). Used for next-test ahead recordings outside a test so a
+// non-exact background call can never steal an ahead recording via mock.Noise.
+func findLiteralExactMatch(tcsMocks []*models.Mock, reqBuffs [][]byte) int {
 	req := newSentRequest(reqBuffs)
 	for idx, mock := range tcsMocks {
-		var nc *util.NoiseChecker
-		if !exact {
-			nc = util.NewNoiseChecker(mock.Noise)
-		}
-		if req.isRecorded(mock.Spec.GenericRequests, nc, exact) {
+		if req.isRecorded(mock.Spec.GenericRequests, nil, true) {
 			return idx
 		}
 	}
 	return -1
+}
+
+func findExactMatch(tcsMocks []*models.Mock, reqBuffs [][]byte, exact bool) int {
+	idx, _ := findExactMatchOutcome(tcsMocks, reqBuffs, exact)
+	return idx
+}
+
+func findExactMatchOutcome(tcsMocks []*models.Mock, reqBuffs [][]byte, exact bool) (int, bool) {
+	req := newSentRequest(reqBuffs)
+	if !exact {
+		for idx, mock := range tcsMocks {
+			nc := util.NewNoiseChecker(mock.Noise)
+			if req.isRecorded(mock.Spec.GenericRequests, nc, false) {
+				return idx, false
+			}
+		}
+		return -1, false
+	}
+
+	// Pass 1: literal byte-for-byte match across all pieces.
+	hasNoise := false
+	for idx, mock := range tcsMocks {
+		if len(mock.Noise) > 0 {
+			hasNoise = true
+		}
+		if req.isRecorded(mock.Spec.GenericRequests, nil, true) {
+			return idx, false
+		}
+	}
+	if !hasNoise {
+		return -1, false
+	}
+
+	// Pass 2: masked-piece match — non-masked pieces must match byte for byte,
+	// masked pieces must match by length and shape, and exactly one recording
+	// must fit.
+	fitIdx := -1
+	fitCount := 0
+	for idx, mock := range tcsMocks {
+		if len(mock.Noise) == 0 {
+			continue
+		}
+		nc := util.NewNoiseChecker(mock.Noise)
+		if req.isRecordedMasked(mock.Spec.GenericRequests, nc) {
+			fitIdx = idx
+			fitCount++
+			if fitCount > 1 {
+				return -1, true
+			}
+		}
+	}
+	if fitCount == 1 {
+		return fitIdx, false
+	}
+	return -1, false
 }
 
 // isRecorded reports whether the request is recorded's bytes, in its own

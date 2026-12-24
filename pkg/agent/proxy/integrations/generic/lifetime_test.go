@@ -201,16 +201,18 @@ func TestAMissOnAnExchangeTheTestDoesNotOwnIsNamed(t *testing.T) {
 			t.Errorf("%q: %q, want %q", req, got, want)
 		}
 	}
-	// An exchange whose token buffer the obfuscator redacted is named only
-	// for its recorded bytes, as the pool matches it: not even the token the
-	// recording redacted is named (fail-closed), so neither is another.
+	// Under exact matching, a unique redacted recording matches a live token
+	// of the same length and shape (not a wrong-length command).
 	tok := staged("mock-token", "", models.MetadataLifetimePerTest)
 	tok.Spec.GenericRequests[0].Message[0].Data = redactedToken
 	tok.Noise = []string{"^" + redactedToken + "$"}
 	withTok := store
 	withTok.staged = []*models.Mock{tok}
-	if got, _ := notOwnedExchange([][]byte{[]byte(recordedToken)}, withTok, withTok.MarkCallRound()); got != "" {
-		t.Errorf("the token the recording redacted, not its recorded bytes, is named %q", got)
+	if got, _ := notOwnedExchange([][]byte{[]byte("DELETE ALL ROWS")}, withTok, withTok.MarkCallRound()); got != "" {
+		t.Errorf("wrong-length command against redacted recording is named %q", got)
+	}
+	if got, _ := notOwnedExchange([][]byte{[]byte(recordedToken)}, withTok, withTok.MarkCallRound()); got != "mock-token" {
+		t.Errorf("the token the recording redacted: %q, want mock-token", got)
 	}
 	if got, _ := notOwnedExchange([][]byte{[]byte(redactedToken)}, withTok, withTok.MarkCallRound()); got != "mock-token" {
 		t.Errorf("the redacted exchange's own bytes: %q, want mock-token", got)
