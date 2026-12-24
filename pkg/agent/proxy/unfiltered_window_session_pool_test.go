@@ -93,6 +93,23 @@ func TestUnfilteredWindow_Pass1SameTimestampBurstBoundedAndKeyed(t *testing.T) {
 		}
 		foundEqual := false
 		foundWrong := false
+		// Scan resident cohort first (just as real parsers do), then stream any
+		// deferred off-heap remainder so neither band is missed.
+		res, err := mm.GetUnFilteredMocksByKind(testStreamingWindowKind)
+		if err != nil {
+			endCall()
+			t.Fatalf("GetUnFilteredMocksByKind: %v", err)
+		}
+		for _, mk := range res {
+			if mk.Spec.Metadata["wkey"] == fmt.Sprintf("key-%02d", targetK) {
+				if mk.Spec.Metadata["val"] == wantVal {
+					foundEqual = true
+				}
+				if mk.Spec.Metadata["val"] == wrongVal {
+					foundWrong = true
+				}
+			}
+		}
 		if mm.HasDeferredGiantCohort(testStreamingWindowKind, lookupKey) {
 			if err := mm.StreamWindowOffHeapCohort(testStreamingWindowKind, []string{lookupKey}, 64, func(chunk []*models.Mock) bool {
 				for _, mk := range chunk {
@@ -107,22 +124,6 @@ func TestUnfilteredWindow_Pass1SameTimestampBurstBoundedAndKeyed(t *testing.T) {
 			}); err != nil {
 				endCall()
 				t.Fatalf("StreamWindowOffHeapCohort(%s): %v", lookupKey, err)
-			}
-		} else {
-			res, err := mm.GetUnFilteredMocksByKind(testStreamingWindowKind)
-			if err != nil {
-				endCall()
-				t.Fatalf("GetUnFilteredMocksByKind: %v", err)
-			}
-			for _, mk := range res {
-				if mk.Spec.Metadata["wkey"] == fmt.Sprintf("key-%02d", targetK) {
-					if mk.Spec.Metadata["val"] == wantVal {
-						foundEqual = true
-					}
-					if mk.Spec.Metadata["val"] == wrongVal {
-						foundWrong = true
-					}
-				}
 			}
 		}
 		endCall()
@@ -193,12 +194,26 @@ func TestUnfilteredWindow_StreamingByteBudgetDeferralBoundary(t *testing.T) {
 	if !mm.HasDeferredGiantCohort(testStreamingWindowKind, "swk\x00above") {
 		t.Fatalf("over-budget streaming cohort of %d mocks should defer to StreamOffHeapCohort", streamingByteDeferMinCount+1)
 	}
-	seenEqual := 0
+	seenNames := make(map[string]struct{}, streamingByteDeferMinCount+1)
 	seenDifferent := 0
+	resAbove, err := mm.GetUnFilteredMocksByKind(testStreamingWindowKind)
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocksByKind(above): %v", err)
+	}
+	for _, mk := range resAbove {
+		if mk.Spec.Metadata["wkey"] == "above" {
+			seenNames[mk.Name] = struct{}{}
+		}
+	}
+	streamedCount := 0
 	if err := mm.StreamWindowOffHeapCohort(testStreamingWindowKind, []string{"swk\x00above"}, 16, func(chunk []*models.Mock) bool {
 		for _, mk := range chunk {
 			if mk.Spec.Metadata["wkey"] == "above" {
-				seenEqual++
+				if _, dup := seenNames[mk.Name]; dup {
+					t.Errorf("StreamWindowOffHeapCohort returned already-resident mock %s", mk.Name)
+				}
+				seenNames[mk.Name] = struct{}{}
+				streamedCount++
 			} else {
 				seenDifferent++
 			}
@@ -207,8 +222,9 @@ func TestUnfilteredWindow_StreamingByteBudgetDeferralBoundary(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StreamWindowOffHeapCohort(above): %v", err)
 	}
-	if seenEqual != streamingByteDeferMinCount+1 || seenDifferent != 0 {
-		t.Fatalf("streamed above cohort: equal=%d different=%d, want %d and 0", seenEqual, seenDifferent, streamingByteDeferMinCount+1)
+	if streamedCount == 0 || len(seenNames) != streamingByteDeferMinCount+1 || seenDifferent != 0 {
+		t.Fatalf("above cohort (resident+streamed): unique=%d streamed=%d different=%d, want %d (>0 streamed) and 0",
+			len(seenNames), streamedCount, seenDifferent, streamingByteDeferMinCount+1)
 	}
 }
 
@@ -254,13 +270,27 @@ func TestUnfilteredWindow_ScopedMockDbTwoProcesses(t *testing.T) {
 				end()
 				t.Fatalf("EnsureWindowCohort(%s): %v", view.wantOwner, err)
 			}
-			got := 0
+			seen := make(map[string]struct{}, 40)
+			resProc, err := view.GetUnFilteredMocksByKind(testStreamingWindowKind)
+			if err != nil {
+				end()
+				t.Fatalf("GetUnFilteredMocksByKind(%s): %v", view.wantOwner, err)
+			}
+			for _, mk := range view.FilterWindowChunk(resProc) {
+				if mk.Spec.Metadata["owner"] != view.wantOwner {
+					t.Errorf("process %s leaked resident mock %s owned by %s", view.wantOwner, mk.Name, mk.Spec.Metadata["owner"])
+				}
+				seen[mk.Name] = struct{}{}
+			}
 			if err := integrations.StreamWindowOffHeapCohort(view, testStreamingWindowKind, []string{"swk\x00shared"}, 16, func(chunk []*models.Mock) bool {
 				for _, mk := range chunk {
 					if mk.Spec.Metadata["owner"] != view.wantOwner {
 						t.Errorf("process %s leaked mock %s owned by %s", view.wantOwner, mk.Name, mk.Spec.Metadata["owner"])
 					}
-					got++
+					if _, dup := seen[mk.Name]; dup {
+						t.Errorf("process %s saw duplicate mock %s across resident and stream", view.wantOwner, mk.Name)
+					}
+					seen[mk.Name] = struct{}{}
 				}
 				return true
 			}); err != nil {
@@ -268,8 +298,8 @@ func TestUnfilteredWindow_ScopedMockDbTwoProcesses(t *testing.T) {
 				t.Fatalf("StreamWindowOffHeapCohort(%s): %v", view.wantOwner, err)
 			}
 			end()
-			if got != 40 {
-				t.Fatalf("process %s saw %d mocks, want 40", view.wantOwner, got)
+			if len(seen) != 40 {
+				t.Fatalf("process %s saw %d mocks, want 40", view.wantOwner, len(seen))
 			}
 		}
 	}
@@ -293,6 +323,12 @@ func (s *testProcScopedDb) FilterWindowChunk(chunk []*models.Mock) []*models.Moc
 }
 
 func TestDiskMocks_RangeWindowAndLoadWindowKeyed(t *testing.T) {
+	t.Cleanup(models.RegisterRequestKeys(models.HTTP, func(m *models.Mock) []string {
+		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPReq.URL == "" {
+			return nil
+		}
+		return []string{m.Spec.HTTPReq.URL}
+	}))
 	base := time.Date(2026, 7, 1, 13, 0, 0, 0, time.UTC)
 	for _, compact := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compact=%v", compact), func(t *testing.T) {

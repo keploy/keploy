@@ -203,8 +203,8 @@ func TestPass2Window_Pass1Untouched_Pass2WindowedEndToEnd(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("BaseTime UpdateMockParams: %v", err)
 		}
-		if !useMapping && p.mm.ActiveUnfilteredWindow() != nil {
-			t.Fatalf("Pass 1 BaseTime staging must never activate unfiltered window")
+		if p.mm.ActiveUnfilteredWindow() == nil {
+			t.Fatalf("BaseTime staging must activate bounded unfiltered window (useMapping=%v)", useMapping)
 		}
 		for tc := 0; tc < 10; tc++ {
 			ts := base.Add(time.Duration(tc*100) * time.Second)
@@ -227,9 +227,10 @@ func TestPass2Window_Pass1Untouched_Pass2WindowedEndToEnd(t *testing.T) {
 		return st.unfilteredDisk.LoadAllCalls(), w != nil, res
 	}
 
-	p1LoadAll, p1Win, _ := runPass(false)
-	if p1Win || p1LoadAll != 1 {
-		t.Fatalf("Pass 1 must stay untouched (no window, LoadAll==1): winActive=%v loadAll=%d", p1Win, p1LoadAll)
+	p1LoadAll, p1Win, p1Res := runPass(false)
+	if !p1Win || p1LoadAll != 0 || p1Res >= unfCnt {
+		t.Fatalf("Pass 1 must activate bounded window (LoadAll==0, res < %d): winActive=%v loadAll=%d res=%d",
+			unfCnt, p1Win, p1LoadAll, p1Res)
 	}
 
 	p2LoadAll, p2Win, p2Res := runPass(true)
