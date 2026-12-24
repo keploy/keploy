@@ -76,6 +76,14 @@ type BackgroundHider interface {
 	RefusesAnswer(mk *models.Mock) bool
 }
 
+// CallBackgroundHider is an optional capability of a store HoldToRound
+// returned for one call that distinguishes repeated reads (which may be
+// answered by an equal start-up pool recording) from repeated writes (which
+// never answer from either start-up or worker background).
+type CallBackgroundHider interface {
+	HideBackgroundForCall(isWrite bool, owns func() bool) MockMemDb
+}
+
 // BackgroundMember is an optional capability of a store (and of a
 // RoundSnapshot): whether a recording, by name, is one of the background's
 // that the view in force holds as no test's own: the pool's or the worker
@@ -155,7 +163,26 @@ func OwnsStartup(db MockMemDb, call CallRound, name string) bool {
 // test's own, so they are never in the owned list and stay readable to the
 // call either way.
 func OwnRepeatRead(db MockMemDb, call CallRound, owns func() bool) MockMemDb {
+	return OwnRepeatCall(db, call, true, owns)
+}
+
+// OwnRepeatCall is OwnRepeatRead parameterized by whether the incoming call is
+// a write (isWrite == true) or a read (isWrite == false):
+//   - For writes (isWrite == true, or opaque/unknown protocols): hides both
+//     start-up (pool) and worker-scope background recordings on repeats, so a
+//     repeated write is never answered by a start-up or worker recording.
+//   - For reads (isWrite == false): allows an equal start-up (pool) recording
+//     to answer a repeated read in a test while keeping worker-scope
+//     recordings hidden; if no equal start-up recording answers and the call
+//     misses, OwnRepeat(db) still reports true for extra-call diagnosis.
+func OwnRepeatCall(db MockMemDb, call CallRound, isWrite bool, owns func() bool) MockMemDb {
 	if (!provenswitch.ExactMatching() && !S12Background(db)) || !ShowsBackgroundIn(call, db) {
+		return db
+	}
+	if ch, ok := db.(CallBackgroundHider); ok {
+		return ch.HideBackgroundForCall(isWrite, owns)
+	}
+	if !isWrite {
 		return db
 	}
 	h, ok := db.(BackgroundHider)

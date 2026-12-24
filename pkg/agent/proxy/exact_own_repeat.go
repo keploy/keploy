@@ -35,6 +35,17 @@ import (
 // first.
 func (h *heldScope) HideBackgroundWhen(owns func() bool) integrations.MockMemDb {
 	h.owns = owns
+	h.allowStartupRepeat = false
+	return h
+}
+
+// HideBackgroundForCall implements integrations.CallBackgroundHider: hides
+// both start-up pool and worker background on repeated writes (isWrite == true),
+// and hides only worker background on repeated reads (isWrite == false) so an
+// equal start-up pool recording can answer a repeated read.
+func (h *heldScope) HideBackgroundForCall(isWrite bool, owns func() bool) integrations.MockMemDb {
+	h.owns = owns
+	h.allowStartupRepeat = !isWrite
 	return h
 }
 
@@ -49,7 +60,10 @@ func (h *heldScope) HidesBackground() bool {
 	return h.hideBg
 }
 
-var _ integrations.BackgroundHider = (*heldScope)(nil)
+var (
+	_ integrations.BackgroundHider     = (*heldScope)(nil)
+	_ integrations.CallBackgroundHider = (*heldScope)(nil)
+)
 
 // RefusesAnswer implements integrations.BackgroundHider: refuses.
 func (h *heldScope) RefusesAnswer(mk *models.Mock) bool {
@@ -165,6 +179,9 @@ func (v *exactView) owns(name string) bool {
 func (h *heldScope) background(name string) bool {
 	v := h.readView()
 	if v == nil || v.test == "" || !v.bg.has(name) && !v.isWorker(name) || v.isSkippedRead(name) {
+		return false
+	}
+	if h.allowStartupRepeat && !v.bg.inWorker(name) && !v.isWorker(name) {
 		return false
 	}
 	_, own := v.index[name]
