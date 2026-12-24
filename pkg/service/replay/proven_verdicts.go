@@ -2,6 +2,7 @@ package replay
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,7 +31,7 @@ func (r *Replayer) assertTestMocks() bool {
 // fail a test in this run (strict / proven / assert-dependencies /
 // schema-noise-strict mode). In default mode response-only failures keep
 // neutral response-diff wording unless a test actually failed with
-// models.CallUnmatched (see anyCallUnmatchedFailure in replay.go).
+// models.CallUnmatched (see callUnmatchedBySetID in replay.go).
 func (r *Replayer) mocksCanFailTests() bool {
 	return provenswitch.On() || r.config.Test.AssertDependencies || r.config.Test.NoiseStrict()
 }
@@ -103,6 +104,10 @@ func testMocksUnknown(armed bool, owned int, fetchErr error) bool {
 // protocol-phase, and a connection that sent nothing made no call. Run over a
 // set's results before the BeforeTestResult hook, so the hook sees the
 // verdicts it is to act on.
+// failTestsWithMisses is the unit-level verdict helper without a replay plan.
+// Production RunTestSet calls failTestsWithMissesForPlan, which requires an
+// exact plan in default mode so ownership, consumption, uniqueness, and
+// concurrency gates can never be bypassed.
 func failTestsWithMisses(results []models.TestResult) []string {
 	if !provenswitch.On() && !provenswitch.ExactMatching() {
 		return nil
@@ -117,7 +122,49 @@ func failTestsWithMisses(results []models.TestResult) []string {
 		if provenswitch.On() {
 			fail = dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0
 		} else {
-			fail = hasRecordedValueMismatch(r.FailureInfo.UnmatchedCalls)
+			fail = recordedValueMismatchCount(r.FailureInfo.UnmatchedCalls) > 0
+		}
+		if fail {
+			r.Status = models.TestStatusFailed
+			missCategory(r)
+			failed = append(failed, r.TestCaseID)
+		}
+	}
+	return failed
+}
+
+func failTestsWithMissesForPlan(plan *exactPlan, results []models.TestResult, consumers map[string][]string, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) []string {
+	if !provenswitch.On() && !provenswitch.ExactMatching() {
+		return nil
+	}
+	if !provenswitch.On() && plan == nil {
+		return nil
+	}
+	var allConsumed map[string]bool
+	if !provenswitch.On() && (len(consumers) > 0 || len(totalConsumed) > 0) {
+		allConsumed = make(map[string]bool, len(consumers)+len(totalConsumed))
+		for mockName, tests := range consumers {
+			if mockName != "" && len(tests) > 0 {
+				allConsumed[mockName] = true
+			}
+		}
+		for mockName := range totalConsumed {
+			if mockName != "" {
+				allConsumed[mockName] = true
+			}
+		}
+	}
+	var failed []string
+	for i := range results {
+		r := &results[i]
+		if r.Status != models.TestStatusPassed && r.Status != models.TestStatusObsolete {
+			continue
+		}
+		var fail bool
+		if provenswitch.On() {
+			fail = dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0
+		} else {
+			fail = recordedValueMismatchCountWithSet(plan, r.TestCaseID, r.FailureInfo.UnmatchedCalls, allConsumed, lookup, true) > 0
 		}
 		if fail {
 			r.Status = models.TestStatusFailed
@@ -134,24 +181,69 @@ func hasRecordedValueMismatch(calls []models.UnmatchedCall) bool {
 	return recordedValueMismatchCount(calls) > 0
 }
 
-// recordedValueMismatchCount counts data-plane misses where a call has a
-// single, unambiguous recorded counterpart and an unexcused value differs in
-// it.
-//
-// Everything unclear stays as a report notice without failing a response-
-// matched test:
-//   - no counterpart (empty ClosestMock, ClosestOnAnotherRoute, NotOwned,
-//     no_mocks / no_schema_candidates / no_request, out-of-scope destination),
-//   - ambiguous/shared counterpart (Concurrent != nil),
-//   - extra/repeated/outside-test calls (MissExtraCall, MissOutsideTest,
-//     Repeat != nil, MatchPhaseExhausted),
-//   - protocol/decode error (MatchPhaseProtoError),
-//   - truncated diff list (len(FieldDiffs) >= 25 report cap),
-//   - empty field-diff evidence (no FieldDiffs and no Differs on non-variable
-//     phases), or
-//   - query/filter/key part asking for a different entity (not merely a
-//     changing clock/timestamp or tracked variable).
+// recordedValueMismatchCountForTest evaluates the counterpart rule for one
+// test at its end using the single shared gate:
+//  1. the test ran alone (not concurrent by mapping groups or recorded windows),
+//  2. the closest recording is owned by this test, not a worker/background
+//     recording, and still free (did not answer another call of this test),
+//  3. exactly one such free owned recording of the same call is left,
+//  4. an unexcused non-changing value differs on that counterpart.
+func recordedValueMismatchCountForTest(plan *exactPlan, testName string, calls []models.UnmatchedCall, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) int {
+	if plan == nil {
+		return 0
+	}
+	var consumedSet map[string]bool
+	if len(totalConsumed) > 0 {
+		consumedSet = make(map[string]bool, len(totalConsumed))
+		for name := range totalConsumed {
+			if name != "" {
+				consumedSet[name] = true
+			}
+		}
+	}
+	return recordedValueMismatchCountWithSet(plan, testName, calls, consumedSet, lookup, true)
+}
+
 func recordedValueMismatchCount(calls []models.UnmatchedCall) int {
+	return recordedValueMismatchCountWithSet(nil, "", calls, nil, nil, false)
+}
+
+// counterpartDisplayKey normalizes a stored mock's call shape (method + path /
+// statement / command + key) so condition 1(b) counts only free owned
+// recordings of the SAME call.
+func counterpartDisplayKey(name string, lookup map[string]mockDisplayInfo) string {
+	info, ok := lookup[name]
+	if !ok {
+		return ""
+	}
+	proto := strings.ToLower(strings.TrimSpace(info.protocol))
+	sum := strings.TrimSpace(info.summaryOf())
+	if strings.Contains(proto, "http") {
+		if sp := strings.IndexByte(sum, ' '); sp > 0 {
+			method := strings.ToUpper(strings.TrimSpace(sum[:sp]))
+			rawURL := strings.TrimSpace(sum[sp+1:])
+			if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
+				rawURL = u.Path
+			} else if q := strings.IndexByte(rawURL, '?'); q >= 0 {
+				rawURL = rawURL[:q]
+			}
+			sum = method + " " + rawURL
+		}
+	}
+	tgt := strings.ToLower(strings.TrimSpace(info.targetOf()))
+	if sum == "" && tgt == "" {
+		return proto
+	}
+	return proto + "|" + sum + "|" + tgt
+}
+
+func recordedValueMismatchCountWithSet(plan *exactPlan, testName string, calls []models.UnmatchedCall, consumedSet map[string]bool, lookup map[string]mockDisplayInfo, requirePlan bool) int {
+	if requirePlan && plan == nil {
+		return 0
+	}
+	if plan != nil && plan.isConcurrentTest(testName) {
+		return 0
+	}
 	n := 0
 	for _, c := range dataPlaneCalls(calls) {
 		if c.ClosestMock == "" || c.ClosestOnAnotherRoute || c.NotOwned || c.Concurrent != nil {
@@ -162,6 +254,40 @@ func recordedValueMismatchCount(calls []models.UnmatchedCall) int {
 		}
 		if c.DestinationScope == models.DestinationScopeNotInComparedSet {
 			continue
+		}
+		if plan != nil {
+			// Condition (a): closest recording must be this test's own, not a
+			// worker/background recording, and still free (unconsumed by any test).
+			if !plan.isOwnedByTest(testName, c.ClosestMock) || plan.isWorker(c.ClosestMock) || consumedSet[c.ClosestMock] {
+				continue
+			}
+			// Condition (b): exactly one free owned recording of the same call
+			// is left for this test. When lookup metadata is unavailable for
+			// c.ClosestMock (closestKey == ""), fail closed unless this test
+			// has only one free non-worker owned recording in total.
+			closestKey := counterpartDisplayKey(c.ClosestMock, lookup)
+			freeSameCall := 0
+			for _, mn := range plan.owned[testName] {
+				if mn == "" || plan.isWorker(mn) || consumedSet[mn] {
+					continue
+				}
+				if closestKey == "" {
+					freeSameCall++
+					if freeSameCall > 1 {
+						break
+					}
+					continue
+				}
+				if counterpartDisplayKey(mn, lookup) == closestKey {
+					freeSameCall++
+					if freeSameCall > 1 {
+						break
+					}
+				}
+			}
+			if freeSameCall != 1 {
+				continue
+			}
 		}
 		switch c.MatchPhase {
 		case models.MatchPhaseVariable:
@@ -217,7 +343,9 @@ func hasUnexcusedCounterpartValueDiff(c models.UnmatchedCall) bool {
 	}
 	mongoInsert := isMongoInsertCall(c)
 	sqlRead := isSQLReadQueryCall(c)
-	isHTTP := strings.Contains(strings.ToLower(strings.TrimSpace(c.Protocol)), "http")
+	protoLower := strings.ToLower(strings.TrimSpace(c.Protocol))
+	isHTTP := strings.Contains(protoLower, "http")
+	isGRPC := strings.Contains(protoLower, "grpc")
 	// Separate exact/unwrapped/bracket-collapsed keys from lossy "{}"-holed
 	// models.FieldShape keys so concrete sibling keys (e.g. query.org_1 vs
 	// query.ts_1) never collide through a shared "{}" hole.
@@ -266,6 +394,15 @@ func hasUnexcusedCounterpartValueDiff(c models.UnmatchedCall) bool {
 			return true
 		}
 		if isHTTP && isHTTPHeaderDiffPath(norm) {
+			// A differing operation-selecting header (X-Amz-Target, SOAPAction,
+			// etc.) on the same path is another call/operation, not a changed
+			// body on the same counterpart -> stay a notice.
+			if isHTTPOperationHeaderDiffPath(norm) {
+				return false
+			}
+			return true
+		}
+		if isGRPC && (isHTTPHeaderDiffPath(norm) || strings.HasPrefix(norm, "metadata.") || strings.HasPrefix(norm, "metadata[") || norm == "metadata") {
 			return true
 		}
 		isQuery := isQueryPartPath(c.Protocol, norm)
@@ -348,6 +485,26 @@ func hasUnexcusedCounterpartValueDiff(c models.UnmatchedCall) bool {
 func isHTTPHeaderDiffPath(normPath string) bool {
 	return normPath == "header" || strings.HasPrefix(normPath, "header.") || strings.HasPrefix(normPath, "header[") ||
 		normPath == "headers" || strings.HasPrefix(normPath, "headers.") || strings.HasPrefix(normPath, "headers[")
+}
+
+// isHTTPOperationHeaderDiffPath reports whether a normalized header diff path
+// names one of the operation-selecting headers (X-Amz-Target, SOAPAction,
+// X-HTTP-Method-Override, Range, Content-Range, X-Amz-Copy-Source): a
+// difference there means another operation on the same HTTP path, not a
+// changed body on the same counterpart.
+func isHTTPOperationHeaderDiffPath(normPath string) bool {
+	segs := splitDiffSegments(normPath)
+	if len(segs) < 2 {
+		return false
+	}
+	if segs[0] != "header" && segs[0] != "headers" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(segs[1])) {
+	case "x-amz-target", "soapaction", "x-http-method-override", "range", "content-range", "x-amz-copy-source":
+		return true
+	}
+	return false
 }
 
 func isMongoTargetPath(normPath string) bool {
@@ -524,7 +681,7 @@ func isQueryPartPath(protocol, normPath string) bool {
 		return isSQLQueryPartPath(normPath)
 	}
 	if isGRPC {
-		return normPath == "method" || normPath == "path"
+		return normPath == "method" || normPath == "path" || normPath == "host"
 	}
 
 	// Unknown or other protocol (e.g. Pulsar, Kafka, SQS, Generic): accept

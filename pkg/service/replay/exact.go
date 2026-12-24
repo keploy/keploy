@@ -55,7 +55,13 @@ type exactPlan struct {
 	// filter the plan sends says so (models.MockFilterParams.LearnEnded).
 	learnEnded bool
 	owned      map[string][]string
-	pool       []string
+	ownedSet   map[string]map[string]bool
+	// windowOverlap marks tests whose recorded window contains a recording
+	// owned by another test (computed once per set from recorded windows when
+	// mappings.yaml carries no explicit concurrency groups, e.g. agent-streamed
+	// cluster recordings).
+	windowOverlap map[string]bool
+	pool          []string
 	// worker is the set's worker scope (models.Mapping.Worker): the mocks of
 	// it the agent holds, in recorded order, each with its place. The
 	// staging call hands it to the agent, which serves each from its place
@@ -151,6 +157,124 @@ type exactPlan struct {
 	// not stop, whose end says which went unjudged (unjudgedAtStop).
 	// stopsDerived only picks what a failure says of them (stopsDerivedWhy).
 	stopsDerived bool
+}
+
+// isOwnedByTest reports whether test owns mockName in this plan's mapping.
+func (p *exactPlan) isOwnedByTest(test, mockName string) bool {
+	if p == nil || test == "" || mockName == "" {
+		return false
+	}
+	if set := p.ownedSet[test]; set != nil {
+		return set[mockName]
+	}
+	return slices.Contains(p.owned[test], mockName)
+}
+
+// noteWindowOverlaps detects, once per set, tests that overlapped in recorded
+// time — either directly by pairwise recorded-window overlap across testCases
+// or because one test's recorded window contains a data-plane recording owned
+// by another test. Both sides of every overlap are marked symmetrically. This
+// covers mappings.yaml files without explicit concurrency groups (such as
+// agent-streamed cluster recordings) so tests recorded side by side stay
+// notices rather than turning red.
+func (p *exactPlan) noteWindowOverlaps(testCases []*models.TestCase, stored ...[]*models.Mock) {
+	if p == nil || len(testCases) < 2 {
+		return
+	}
+	mark := func(name string) {
+		if name == "" {
+			return
+		}
+		if p.windowOverlap == nil {
+			p.windowOverlap = make(map[string]bool)
+		}
+		p.windowOverlap[name] = true
+	}
+
+	// 1. Direct pairwise recorded-window overlap across all test cases
+	// (covers 0-mock and asymmetric overlapping tests symmetrically).
+	type tcWin struct {
+		name  string
+		start time.Time
+		end   time.Time
+	}
+	wins := make([]tcWin, 0, len(testCases))
+	for _, tc := range testCases {
+		if tc == nil || tc.Name == "" {
+			continue
+		}
+		w := models.RecordedWindow(tc)
+		if w.Start.IsZero() || w.End.IsZero() || w.End.Before(w.Start) {
+			continue
+		}
+		wins = append(wins, tcWin{name: tc.Name, start: w.Start, end: w.End})
+	}
+	sort.Slice(wins, func(i, j int) bool {
+		if !wins[i].start.Equal(wins[j].start) {
+			return wins[i].start.Before(wins[j].start)
+		}
+		if !wins[i].end.Equal(wins[j].end) {
+			return wins[i].end.Before(wins[j].end)
+		}
+		return wins[i].name < wins[j].name
+	})
+	for i := 0; i < len(wins); i++ {
+		for j := i + 1; j < len(wins); j++ {
+			if wins[j].start.After(wins[i].end) {
+				break
+			}
+			mark(wins[i].name)
+			mark(wins[j].name)
+		}
+	}
+
+	// 2. Owned data-plane recording falling inside another test's window
+	// (deterministic across multiple owners; marks both sides).
+	if len(p.owned) == 0 || len(wins) == 0 {
+		return
+	}
+	ownersOf := make(map[string][]string, len(p.owned)*2)
+	for test, names := range p.owned {
+		for _, n := range names {
+			if n != "" {
+				ownersOf[n] = append(ownersOf[n], test)
+			}
+		}
+	}
+	type ownedStamp struct {
+		owners []string
+		at     time.Time
+	}
+	var stamps []ownedStamp
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" || mk.OutsideTestScopes() || p.isWorker(mk.Name) {
+				continue
+			}
+			owners := ownersOf[mk.Name]
+			if len(owners) == 0 {
+				continue
+			}
+			ts := mk.Spec.ReqTimestampMock
+			if ts.IsZero() {
+				continue
+			}
+			stamps = append(stamps, ownedStamp{owners: owners, at: ts})
+		}
+	}
+	for _, w := range wins {
+		for _, st := range stamps {
+			if st.at.Before(w.start) || st.at.After(w.end) {
+				continue
+			}
+			for _, owner := range st.owners {
+				if owner != w.name {
+					mark(w.name)
+					mark(owner)
+				}
+			}
+		}
+	}
 }
 
 // noteAhead fills p.ahead from what each test case of cases owns: its mapped
@@ -475,38 +599,33 @@ func (r *Replayer) s12Serves(testSetID string, recordedWith []string) bool {
 	if S12Serving() {
 		return true
 	}
-	msg := "this test set was recorded under proven routing (mappings.yaml recordedWith: " + models.RecordedWithS12Routing + "), which this keploy does not enable: its worker scope and pool are served as a set recorded without proven routing, every recorded background call answered exactly and required by the set's end"
-	if provenswitch.On() {
-		msg += " (" + provenswitch.Env + "=1)"
+	if !provenswitch.On() {
+		r.logger.Debug("keploy answers a call only with a recording that matches it; calls that differ are listed in the report",
+			zap.String("testSetID", testSetID))
+		return false
 	}
-	r.logger.Info(msg,
+	r.logger.Info("this test set was recorded under proven routing (mappings.yaml recordedWith: "+models.RecordedWithS12Routing+"), which this keploy does not enable: its worker scope and pool are served as a set recorded without proven routing, every recorded background call answered exactly and required by the set's end ("+provenswitch.Env+"=1)",
 		zap.String("testSetID", testSetID),
 		zap.String("next_step", "replay it with the keploy build that recorded it (keploy enterprise), whose judging proven routing rests on"))
 	return false
 }
 
-// sayRecordedWithoutRouting says, in one line, that testSetID, which no
-// proven-routing record marked (models.RecordedWithS12Routing: a set recorded
-// before proven routing, with --sync or mapping off, or by a keploy build with
-// no judging), is matched exactly under the proven switch, as every set is,
-// with every recorded background call required by the set's end; that its
-// fields that vary between runs were never learned, since only a
-// proven-routing record learns them, so a call whose value of one differs
-// from its recording is refused; and how to correct it: record the set again
-// so that they are.
+// sayRecordedWithoutRouting says, in one line under KEPLOY_PROVEN=1, that
+// testSetID carries no proven-routing mark; in default mode it logs plain
+// guidance at Debug without internal terms.
 func (r *Replayer) sayRecordedWithoutRouting(testSetID string, recordedWith []string) {
-	fix := "record the test set again"
-	under := ""
-	if provenswitch.On() {
-		fix = "record the test set again with " + provenswitch.Env + "=1"
-		under = "under " + provenswitch.Env + "=1 "
+	if !provenswitch.On() {
+		r.logger.Debug("keploy answers a call only with a recording that matches it; calls that differ are listed in the report",
+			zap.String("testSetID", testSetID))
+		return
 	}
+	fix := "record the test set again with " + provenswitch.Env + "=1"
 	next := fix + ", without --sync and with mapping on: that recording learns its varying fields, routes its background calls and marks its mappings.yaml recordedWith: " + models.RecordedWithS12Routing
 	if !S12Serving() {
 		fix += " using keploy enterprise"
 		next = fix + ", whose judging learns a set's varying fields and routes its background calls: this keploy build marks no set it records"
 	}
-	r.logger.Info("this test set was recorded without proven routing (its mappings.yaml does not carry recordedWith: "+models.RecordedWithS12Routing+"): "+under+"its calls are matched exactly, every recorded background call required by the set's end, and its varying fields (those that vary between runs) were never learned, so a call whose value of one differs from its recording is refused; to correct it, "+fix+" to learn them",
+	r.logger.Info("this test set was recorded without proven routing (its mappings.yaml does not carry recordedWith: "+models.RecordedWithS12Routing+"): under "+provenswitch.Env+"=1 its calls are matched exactly, every recorded background call required by the set's end, and its varying fields (those that vary between runs) were never learned, so a call whose value of one differs from its recording is refused; to correct it, "+fix+" to learn them",
 		zap.String("testSetID", testSetID),
 		zap.Strings("recordedWith", recordedWith),
 		zap.String("next_step", next))
@@ -530,16 +649,17 @@ func (r *Replayer) confirmBackground(asked string) {
 		return
 	}
 	r.exact.background = false
-	msg := "keploy's agent does not serve this test set by the proven routing it was recorded under: the set is judged as one recorded without proven routing, every recorded background call answered exactly and required by its end"
-	next := "run the keploy agent of this keploy build"
-	if provenswitch.On() {
-		msg += " (" + provenswitch.Env + "=1)"
-		next += ", with " + provenswitch.Env + "=1"
+	if !provenswitch.On() {
+		r.logger.Warn("keploy's agent is older than this CLI: keploy answers each call only with a recording that matches it, and calls that differ are listed in the report",
+			zap.String("asked", asked),
+			zap.String("served", served),
+			zap.String("next_step", "update the keploy agent to match this CLI version"))
+		return
 	}
-	r.logger.Warn(msg,
+	r.logger.Warn("keploy's agent does not serve this test set by the proven routing it was recorded under: the set is judged as one recorded without proven routing, every recorded background call answered exactly and required by its end ("+provenswitch.Env+"=1)",
 		zap.String("asked", asked),
 		zap.String("served", served),
-		zap.String("next_step", next))
+		zap.String("next_step", "run the keploy agent of this keploy build, with "+provenswitch.Env+"=1"))
 }
 
 // returnStaleMoves gives each drift move whose owner this run runs back to
@@ -788,9 +908,9 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 			atStop++
 		}
 	}
-	winMsg := "each test case of this test set owns the calls recorded inside its own window, as keploy record maps a recording"
-	winNext := "record the test set again for a mappings.yaml keploy record writes"
-	concNext := "if one of these tests fails with a call it did not make or a call no recorded mock answered, record the test set again, one request at a time"
+	winMsg := "keploy matched each test case to the dependency calls recorded during its window"
+	winNext := "calls that differ from their recording are listed in the report"
+	concNext := "if a test fails due to an unexpected or missing dependency call, record the test set one request at a time"
 	if provenswitch.On() {
 		winMsg = "under KEPLOY_PROVEN each test case of this test set owns the calls recorded inside its own window, as keploy record maps a recording made under the switch"
 		winNext = "record the test set again under KEPLOY_PROVEN for a mappings.yaml keploy record writes"
@@ -829,7 +949,10 @@ func newExactPlan(mappings map[string][]models.MockEntry, worker []models.MockEn
 }
 
 func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []models.MockEntry, excluded map[string]bool, stored ...[]*models.Mock) *exactPlan {
-	p := &exactPlan{owned: make(map[string][]string, len(mappings))}
+	p := &exactPlan{
+		owned:    make(map[string][]string, len(mappings)),
+		ownedSet: make(map[string]map[string]bool, len(mappings)),
+	}
 	// held: the stored mocks by name, true for a test mock
 	// (models.Mock.OutsideTestScopes: data-plane, and no answer the client
 	// never read, nor a recorded HTTP mock answered by egress passthrough,
@@ -890,6 +1013,13 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			p.ownsTestMocks = p.ownsTestMocks || dataPlane
 		}
 		p.owned[test] = names
+		if len(names) > 0 {
+			set := make(map[string]bool, len(names))
+			for _, n := range names {
+				set[n] = true
+			}
+			p.ownedSet[test] = set
+		}
 	}
 	idle := map[string]bool{}
 	for _, list := range stored {
@@ -1304,11 +1434,17 @@ func (r *Replayer) noteOwnsNothing(testSetID string) {
 	if !provenswitch.On() || r.exact == nil || r.exact.ownsTestMocks {
 		return
 	}
-	msg := "no test case of this test set owns a recorded call: its mappings.yaml, or with none its test windows, list no data-plane mock the agent holds, so every call a test case makes to a dependency misses"
-	if provenswitch.On() {
-		msg = "under KEPLOY_PROVEN " + msg
+	if !provenswitch.On() {
+		// In default mode only warn when the set actually has recorded calls.
+		if len(r.exact.pool) == 0 && len(r.exact.worker) == 0 {
+			return
+		}
+		r.logger.Warn("no test case in this test set is mapped to any recorded dependency call; calls made during tests will be listed in the report",
+			zap.String("testSetID", testSetID),
+			zap.String("next_step", "record the test set again if your application makes dependency calls during tests"))
+		return
 	}
-	r.logger.Warn(msg,
+	r.logger.Warn("under KEPLOY_PROVEN no test case of this test set owns a recorded call: its mappings.yaml, or with none its test windows, list no data-plane mock the agent holds, so every call a test case makes to a dependency misses",
 		zap.String("testSetID", testSetID),
 		zap.String("next_step", "record the test set again with this keploy (keploy record writes mappings.yaml)"))
 }

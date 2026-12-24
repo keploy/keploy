@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/matcher"
@@ -1003,8 +1004,17 @@ func TestRunTestSet_ReportHeaderMatchesRowsOnCounterpartDecision(t *testing.T) {
 
 	t.Run("end_to_end_request_response_header_matches_rows", func(t *testing.T) {
 		h := newPartialRunHarness(t, 3, 0)
+		pinWindows(h)
+		h.mocks.filtered = []*models.Mock{
+			httpAt("mock-order-1", 3010),
+			{Name: "mock-company", Kind: models.Mongo},
+		}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-2": {{Name: "mock-company", Kind: string(models.Mongo)}},
+			"test-3": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
+		})
 		// test-1: clean pass; test-2: different-entity filter miss (stays PASSED);
-		// test-3: real body value diff on recorded counterpart (FAILS).
+		// test-3: real body value diff on free owned recorded counterpart (FAILS).
 		h.instr.mockErrorsFor = missesByTest(nil, filterDiffMiss, realValueDiffMiss)
 		core, logs := observer.New(zap.InfoLevel)
 		h.replayer.logger = zap.New(core)
@@ -1056,6 +1066,11 @@ func TestRunTestSet_ReportHeaderMatchesRowsOnCounterpartDecision(t *testing.T) {
 
 	t.Run("post_loop_flip_in_failTestsWithMisses_still_syncs_header", func(t *testing.T) {
 		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		h.mocks.filtered = []*models.Mock{httpAt("mock-order-1", 2010)}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-2": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
+		})
 		// Wrap reportDB so GetTestCaseResults injects a real-value miss on a
 		// PASSED row after the loop, simulating a post-loop flip by
 		// failTestsWithMisses: tallyFromVerdicts must still keep header == rows.
@@ -1126,6 +1141,11 @@ func TestRunTestSet_ReportHeaderMatchesRowsOnCounterpartDecision(t *testing.T) {
 
 	t.Run("streaming_test_real_value_diff_fails_with_matching_header", func(t *testing.T) {
 		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		h.mocks.filtered = []*models.Mock{httpAt("mock-order-1", 2010)}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-2": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
+		})
 		h.streaming("test-2")
 		h.instr.mockErrorsFor = missesByTest(nil, realValueDiffMiss)
 
@@ -1175,9 +1195,14 @@ func TestStart_CounterpartFailureCLIRoutingAndRetryReset(t *testing.T) {
 	t.Run("default_mode_counterpart_failure_reaches_cli_mock_mismatch_output", func(t *testing.T) {
 		provenOn(t, false)
 		h := newPartialRunHarness(t, 1, 0)
+		pinWindows(h)
 		h.cases[0].Name = "tc-value-diff"
 		h.cases[0].HTTPResp.StatusCode = 200
 		h.cases[0].HTTPResp.Body = `{"ok":true}`
+		h.mocks.filtered = []*models.Mock{httpAt("mock-order-1", 1010)}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"tc-value-diff": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
+		})
 		h.replayer.hookImpl = statusHooks{
 			respByTest: map[string]*models.HTTPResp{
 				"tc-value-diff": {StatusCode: 200, Body: `{"ok":true}`},
@@ -1234,9 +1259,14 @@ func TestStart_CounterpartFailureCLIRoutingAndRetryReset(t *testing.T) {
 	t.Run("flaky_retry_clears_prior_call_unmatched_state", func(t *testing.T) {
 		provenOn(t, false)
 		h := newPartialRunHarness(t, 1, 0)
+		pinWindows(h)
 		h.cases[0].Name = "tc-flaky-reset"
 		h.cases[0].HTTPResp.StatusCode = 200
 		h.cases[0].HTTPResp.Body = `{"ok":true}`
+		h.mocks.filtered = []*models.Mock{httpAt("mock-order-1", 1010)}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"tc-flaky-reset": {{Name: "mock-order-1", Kind: string(models.HTTP)}},
+		})
 		h.replayer.hookImpl = statusHooks{
 			respByTest: map[string]*models.HTTPResp{
 				"tc-flaky-reset": {StatusCode: 500, Body: `{"err":"resp"}`},
@@ -1286,4 +1316,497 @@ func TestStart_CounterpartFailureCLIRoutingAndRetryReset(t *testing.T) {
 			t.Fatalf("attempt 2 had zero CallUnmatched failures; stale attempt 1 must not trigger mock-difference summary: %v", mockBlame)
 		}
 	})
+}
+
+// TestCounterpartGate_OwnFreeSingleAndAlone verifies through RunTestSet in
+// default mode that a refused call counts against a test ONLY when the closest
+// recording is owned by this test, not a worker/background recording, still
+// free, the single free recording of that call, and the test ran alone.
+func TestCounterpartGate_OwnFreeSingleAndAlone(t *testing.T) {
+	t.Run("worker_shedlock_and_unleash_ticks_inside_test_stay_passed", func(t *testing.T) {
+		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		shedMock := &models.Mock{
+			Name: "worker-shedlock",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{Metadata: map[string]string{"operation": "UPDATE shedlock"}},
+		}
+		unleashMock := httpAt("worker-unleash", 500)
+		ownMock := httpAt("own-1", 1010)
+		h.mocks.filtered = []*models.Mock{shedMock, unleashMock, ownMock}
+		h.replayer.mappingDB = &shMappingDB{
+			prMappingDB: h.mappings,
+			mapping: &models.Mapping{
+				TestSetID: "test-set-0",
+				Worker: []models.MockEntry{
+					{Name: "worker-shedlock", Kind: string(models.MySQL)},
+					{Name: "worker-unleash", Kind: string(models.HTTP)},
+				},
+				TestCases: []models.MappedTestCase{
+					{ID: "test-1", Mocks: []models.MockEntry{{Name: "own-1", Kind: string(models.HTTP)}}},
+					{ID: "test-2"},
+				},
+			},
+		}
+		h.instr.mockErrorsFor = missesByTest(
+			func() ([]models.UnmatchedCall, error) {
+				return []models.UnmatchedCall{{
+					Protocol:      "MySQL",
+					Command:       "UPDATE",
+					ActualSummary: "UPDATE shedlock SET lock_until=?, locked_at=?, locked_by=? WHERE name=?",
+					ClosestMock:   "worker-shedlock",
+					MatchPhase:    models.MatchPhaseStrict,
+					FieldDiffs:    []models.MockFieldDiff{{Path: "body.parameters.2.value", Kind: models.DiffKindValueChanged, Expected: "pod-a", Actual: "pod-b"}},
+					Kind:          models.MissInTest,
+				}}, nil
+			},
+			func() ([]models.UnmatchedCall, error) {
+				return []models.UnmatchedCall{{
+					Protocol:      "HTTP",
+					ActualSummary: "POST /client/metrics",
+					ClosestMock:   "worker-unleash",
+					MatchPhase:    models.MatchPhaseStrict,
+					FieldDiffs:    []models.MockFieldDiff{{Path: "body.bucket.toggles.flagA.yes", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"}},
+					Kind:          models.MissInTest,
+				}}, nil
+			},
+		)
+		status := h.run(t)
+		if status != models.TestSetStatusPassed {
+			t.Fatalf("worker ShedLock/Unleash ticks must stay notices (PASSED); got %s", status)
+		}
+		if got := resultOf(t, h, "test-1").Status; got != models.TestStatusPassed {
+			t.Fatalf("test-1 ShedLock worker tick status=%s; want PASSED", got)
+		}
+		if got := resultOf(t, h, "test-2").Status; got != models.TestStatusPassed {
+			t.Fatalf("test-2 Unleash worker tick status=%s; want PASSED", got)
+		}
+	})
+
+	t.Run("second_different_call_against_consumed_recording_stays_passed_http_and_mongo", func(t *testing.T) {
+		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		httpMock := &models.Mock{
+			Name: "webhook-1",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://hooks.example/services/T/B/X"},
+				ReqTimestampMock: time.Unix(1010, 0),
+			},
+		}
+		mongoMock := &models.Mock{
+			Name: "audit-insert-1",
+			Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"operation": "insert audit"},
+				ReqTimestampMock: time.Unix(2010, 0),
+			},
+		}
+		h.mocks.filtered = []*models.Mock{httpMock, mongoMock}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-1": {{Name: "webhook-1", Kind: string(models.HTTP)}},
+			"test-2": {{Name: "audit-insert-1", Kind: string(models.Mongo)}},
+		})
+		// Both recordings ALREADY answered call 1 in their respective tests.
+		h.replayer.hookImpl = prHooks{
+			consumedFor: consumedByWindow(h, map[string][]models.MockState{
+				"test-1": {{Name: "webhook-1", Kind: models.HTTP}},
+				"test-2": {{Name: "audit-insert-1", Kind: models.Mongo}},
+			}),
+		}
+		h.instr.mockErrorsFor = missesByTest(
+			func() ([]models.UnmatchedCall, error) {
+				return []models.UnmatchedCall{{
+					Protocol:      "HTTP",
+					ActualSummary: "POST /services/T/B/X",
+					ClosestMock:   "webhook-1",
+					MatchPhase:    models.MatchPhaseStrict,
+					FieldDiffs:    []models.MockFieldDiff{{Path: "body.text", Kind: models.DiffKindValueChanged, Expected: "order created", Actual: "stock low"}},
+					Kind:          models.MissInTest,
+				}}, nil
+			},
+			func() ([]models.UnmatchedCall, error) {
+				return []models.UnmatchedCall{{
+					Protocol:      "MongoDB",
+					Command:       "insert",
+					ActualSummary: "insert audit",
+					ClosestMock:   "audit-insert-1",
+					MatchPhase:    models.MatchPhaseBody,
+					FieldDiffs:    []models.MockFieldDiff{{Path: "body.docs.msgs.0.event", Kind: models.DiffKindValueChanged, Expected: "created", Actual: "notified"}},
+					Kind:          models.MissInTest,
+				}}, nil
+			},
+		)
+		status := h.run(t)
+		if status != models.TestSetStatusPassed {
+			t.Fatalf("second call against already-consumed counterpart must stay PASSED; got %s", status)
+		}
+		if len(resultOf(t, h, "test-1").FailureInfo.UnmatchedCalls) != 1 || len(resultOf(t, h, "test-2").FailureInfo.UnmatchedCalls) != 1 {
+			t.Fatalf("report notices must be preserved when counterpart is already consumed")
+		}
+	})
+
+	t.Run("two_free_owned_recordings_of_same_call_stays_passed", func(t *testing.T) {
+		h := newPartialRunHarness(t, 1, 0)
+		pinWindows(h)
+		m1 := &models.Mock{Name: "post-1", Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: models.Method("POST"), URL: "http://api/items"}}}
+		m2 := &models.Mock{Name: "post-2", Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: models.Method("POST"), URL: "http://api/items"}}}
+		h.mocks.filtered = []*models.Mock{m1, m2}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-1": {{Name: "post-1", Kind: string(models.HTTP)}, {Name: "post-2", Kind: string(models.HTTP)}},
+		})
+		h.instr.mockErrorsFor = missesByTest(func() ([]models.UnmatchedCall, error) {
+			return []models.UnmatchedCall{{
+				Protocol:      "HTTP",
+				ActualSummary: "POST /items",
+				ClosestMock:   "post-1",
+				MatchPhase:    models.MatchPhaseBody,
+				FieldDiffs:    []models.MockFieldDiff{{Path: "body.sku", Kind: models.DiffKindValueChanged, Expected: "A", Actual: "B"}},
+				Kind:          models.MissInTest,
+			}}, nil
+		})
+		if status := h.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("two free owned recordings of same call must stay PASSED (ambiguous); got %s", status)
+		}
+	})
+
+	t.Run("agent_mapping_without_groups_overlapping_windows_stays_passed", func(t *testing.T) {
+		h := newPartialRunHarness(t, 2, 0)
+		// Overlapping recorded windows: test-1 [1000..1050], test-2 [1020..1070].
+		// Agent-style mappings.yaml carries NO Groups, while test-2 owns mock-b at t=1030 (inside test-1's window)
+		// and test-1 owns mock-a at t=1025 (inside test-2's window).
+		h.cases[0].HTTPReq.Timestamp = time.Unix(1000, 0)
+		h.cases[0].HTTPResp.Timestamp = time.Unix(1050, 0)
+		h.cases[1].HTTPReq.Timestamp = time.Unix(1020, 0)
+		h.cases[1].HTTPResp.Timestamp = time.Unix(1070, 0)
+		mA := &models.Mock{
+			Name: "mock-a",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"operation": "INSERT INTO audit_log"},
+				ReqTimestampMock: time.Unix(1025, 0),
+			},
+		}
+		mB := &models.Mock{
+			Name: "mock-b",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"operation": "INSERT INTO audit_log"},
+				ReqTimestampMock: time.Unix(1030, 0),
+			},
+		}
+		h.mocks.filtered = []*models.Mock{mA, mB}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-1": {{Name: "mock-a", Kind: string(models.MySQL)}},
+			"test-2": {{Name: "mock-b", Kind: string(models.MySQL)}},
+		})
+		h.instr.mockErrorsFor = missesByTest(
+			nil,
+			func() ([]models.UnmatchedCall, error) {
+				return []models.UnmatchedCall{{
+					Protocol:      "MySQL",
+					Command:       "INSERT",
+					ActualSummary: "INSERT INTO audit_log(event) VALUES (?)",
+					ClosestMock:   "mock-b",
+					MatchPhase:    models.MatchPhaseStrict,
+					FieldDiffs:    []models.MockFieldDiff{{Path: "body.parameters.0.value", Kind: models.DiffKindValueChanged, Expected: "paid", Actual: "created"}},
+					Kind:          models.MissInTest,
+				}}, nil
+			},
+		)
+		if status := h.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("overlapping tests with agent mapping (no groups) must stay PASSED; got %s", status)
+		}
+	})
+
+	t.Run("single_free_owned_insert_changed_value_alone_fails", func(t *testing.T) {
+		h := newPartialRunHarness(t, 1, 0)
+		pinWindows(h)
+		insMock := &models.Mock{
+			Name: "ins-invoice-1",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"operation": "INSERT INTO invoices"},
+				ReqTimestampMock: time.Unix(1010, 0),
+			},
+		}
+		h.mocks.filtered = []*models.Mock{insMock}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-1": {{Name: "ins-invoice-1", Kind: string(models.MySQL)}},
+		})
+		h.instr.mockErrorsFor = missesByTest(func() ([]models.UnmatchedCall, error) {
+			return []models.UnmatchedCall{{
+				Protocol:      "MySQL",
+				Command:       "INSERT",
+				ActualSummary: "INSERT INTO invoices(amount) VALUES (?)",
+				ClosestMock:   "ins-invoice-1",
+				MatchPhase:    models.MatchPhaseStrict,
+				FieldDiffs:    []models.MockFieldDiff{{Path: "body.parameters.0.value", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
+				Kind:          models.MissInTest,
+			}}, nil
+		})
+		if status := h.run(t); status != models.TestSetStatusFailed {
+			t.Fatalf("single free owned INSERT with real changed value must FAIL; got %s", status)
+		}
+		t1 := resultOf(t, h, "test-1")
+		if t1.Status != models.TestStatusFailed || !hasCategory(t1, models.CallUnmatched) {
+			t.Fatalf("test-1 status=%s categories=%v; want FAILED with UNMATCHED_CALL", t1.Status, t1.FailureInfo.Category)
+		}
+	})
+}
+
+func TestCounterpartGate_GRPCMetadataHostHTTPOpHeadersAndPostAnswer(t *testing.T) {
+	// gRPC metadata and host are notices; gRPC body diff fails;
+	// HTTP X-Amz-Target / SOAPAction diff is another operation (notice).
+	grpcCases := []struct {
+		name string
+		call models.UnmatchedCall
+		want bool
+	}{
+		{
+			name: "grpc_metadata_only_is_notice",
+			call: models.UnmatchedCall{
+				Protocol:    "gRPC",
+				ClosestMock: "m-grpc",
+				MatchPhase:  models.MatchPhaseStrict,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "header.x-session-id", Kind: models.DiffKindValueChanged, Expected: "a", Actual: "b"}},
+			},
+			want: false,
+		},
+		{
+			name: "grpc_host_only_is_notice",
+			call: models.UnmatchedCall{
+				Protocol:    "gRPC",
+				ClosestMock: "m-grpc",
+				MatchPhase:  models.MatchPhaseStrict,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "host", Kind: models.DiffKindValueChanged, Expected: "svc-a:9090", Actual: "svc-b:9090"}},
+			},
+			want: false,
+		},
+		{
+			name: "grpc_metadata_plus_time_is_notice",
+			call: models.UnmatchedCall{
+				Protocol:    "gRPC",
+				ClosestMock: "m-grpc",
+				MatchPhase:  models.MatchPhaseStrict,
+				FieldDiffs: []models.MockFieldDiff{
+					{Path: "header.authorization", Kind: models.DiffKindValueChanged, Expected: "t1", Actual: "t2"},
+					{Path: "body.created_at", Kind: models.DiffKindValueChanged, Expected: "2026-12-23T01:00:00Z", Actual: "2026-12-24T01:00:00Z"},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "grpc_body_value_diff_is_red",
+			call: models.UnmatchedCall{
+				Protocol:    "gRPC",
+				ClosestMock: "m-grpc",
+				MatchPhase:  models.MatchPhaseBody,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "10", Actual: "20"}},
+			},
+			want: true,
+		},
+		{
+			name: "http_x_amz_target_diff_is_another_operation_notice",
+			call: models.UnmatchedCall{
+				Protocol:    "HTTP",
+				ClosestMock: "m-ddb",
+				MatchPhase:  models.MatchPhaseStrict,
+				FieldDiffs: []models.MockFieldDiff{
+					{Path: "header.X-Amz-Target", Kind: models.DiffKindValueChanged, Expected: "DynamoDB_20120810.PutItem", Actual: "DynamoDB_20120810.UpdateItem"},
+					{Path: "body.Item", Kind: models.DiffKindValueChanged, Expected: "a", Actual: "b"},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "http_soapaction_diff_is_another_operation_notice",
+			call: models.UnmatchedCall{
+				Protocol:    "HTTP",
+				ClosestMock: "m-soap",
+				MatchPhase:  models.MatchPhaseStrict,
+				FieldDiffs: []models.MockFieldDiff{
+					{Path: "header.SOAPAction", Kind: models.DiffKindValueChanged, Expected: `"CreateOrder"`, Actual: `"CancelOrder"`},
+					{Path: "body.orderId", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"},
+				},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range grpcCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasRecordedValueMismatch([]models.UnmatchedCall{tc.call}); got != tc.want {
+				t.Fatalf("hasRecordedValueMismatch(%s) = %v; want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// MissOutsideTest arriving right after test-1's answer (At >= answeredAt)
+	// must NOT be labeled BeforeSet or MadeBefore=test-1.
+	answeredAt := time.Unix(1700000000, 0)
+	var sc setCalls
+	rest, taken := sc.takeOfSplitAt([]models.UnmatchedCall{{
+		Protocol:      "HTTP",
+		ActualSummary: "POST /audit",
+		Kind:          models.MissOutsideTest,
+		At:            answeredAt.Add(5 * time.Millisecond),
+	}}, "test-1", answeredAt)
+	if len(rest) != 0 || len(taken) != 1 {
+		t.Fatalf("post-answer call split: rest=%d taken=%d; want 0, 1", len(rest), len(taken))
+	}
+	if taken[0].BeforeSet || taken[0].MadeBefore != "" || taken[0].MadeAfter != "test-1" || !taken[0].Between {
+		t.Fatalf("post-answer call mislabeled: %+v; want Between=true MadeAfter=test-1 MadeBefore='' BeforeSet=false", taken[0])
+	}
+	if where := betweenWhere(taken[0]); where != "made after test test-1 ended" {
+		t.Fatalf("betweenWhere(post-answer) = %q; want %q", where, "made after test test-1 ended")
+	}
+
+	// Nil plan, cross-test consumed mock, and missing lookup with 2 free owned mocks all fail closed.
+	realDiff := []models.UnmatchedCall{{
+		Protocol:      "HTTP",
+		ActualSummary: "POST /orders",
+		ClosestMock:   "mock-a",
+		MatchPhase:    models.MatchPhaseBody,
+		FieldDiffs:    []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
+		Kind:          models.MissInTest,
+	}}
+	if got := recordedValueMismatchCountForTest(nil, "test-1", realDiff, nil, nil); got != 0 {
+		t.Fatalf("nil plan returned %d; want 0 (fail closed)", got)
+	}
+	resNilPlan := []models.TestResult{{TestCaseID: "test-1", Status: models.TestStatusPassed, FailureInfo: models.FailureInfo{UnmatchedCalls: realDiff}}}
+	if got := failTestsWithMissesForPlan(nil, resNilPlan, nil, nil, nil); len(got) != 0 {
+		t.Fatalf("failTestsWithMissesForPlan(nil) failed %v; want nil", got)
+	}
+	planTwo := &exactPlan{
+		owned:    map[string][]string{"test-1": {"mock-a", "mock-b"}, "test-2": {"mock-a"}},
+		ownedSet: map[string]map[string]bool{"test-1": {"mock-a": true, "mock-b": true}, "test-2": {"mock-a": true}},
+	}
+	// Missing lookup with 2 free owned mocks fails closed.
+	if got := recordedValueMismatchCountForTest(planTwo, "test-1", realDiff, nil, nil); got != 0 {
+		t.Fatalf("missing lookup with 2 free owned mocks returned %d; want 0", got)
+	}
+	// Mock already consumed by another test (in totalConsumed) is not free for test-2.
+	if got := recordedValueMismatchCountForTest(planTwo, "test-2", realDiff, map[string]models.MockState{"mock-a": {Name: "mock-a"}}, nil); got != 0 {
+		t.Fatalf("globally consumed mock returned %d; want 0", got)
+	}
+	// Symmetric overlap: test-1 has 0 mocks [1000..1050], test-2 owns mock-b [1020..1070]
+	// -> BOTH test-1 and test-2 must be marked concurrent.
+	symPlan := &exactPlan{
+		owned:    map[string][]string{"test-2": {"mock-b"}},
+		ownedSet: map[string]map[string]bool{"test-2": {"mock-b": true}},
+	}
+	symCases := []*models.TestCase{
+		{Name: "test-1", Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: time.Unix(1000, 0)}, HTTPResp: models.HTTPResp{Timestamp: time.Unix(1050, 0)}},
+		{Name: "test-2", Kind: models.HTTP, HTTPReq: models.HTTPReq{Timestamp: time.Unix(1020, 0)}, HTTPResp: models.HTTPResp{Timestamp: time.Unix(1070, 0)}},
+	}
+	symPlan.noteWindowOverlaps(symCases, nil)
+	if !symPlan.isConcurrentTest("test-1") || !symPlan.isConcurrentTest("test-2") {
+		t.Fatalf("symmetric overlap failed: test-1=%v test-2=%v; want both true", symPlan.isConcurrentTest("test-1"), symPlan.isConcurrentTest("test-2"))
+	}
+}
+
+// k8sProxyShapeInstr embeds Instrumentation WITHOUT implementing
+// BeginTestErrorCapture / ContinueTestErrorCapture, matching k8s-proxy's
+// instrumentation wrapper shape.
+type k8sProxyShapeInstr struct {
+	Instrumentation
+}
+
+// TestCounterpartGate_K8sProxyWrapper_BetweenTestMissKeepsTest2Passed proves
+// that through a wrapper lacking Begin/ContinueTestErrorCapture (k8s-proxy
+// shape), a refused background poll arriving between test-1 and test-2
+// (Kind == models.MissOutsideTest) is attributed to the set and leaves test-2
+// PASSED.
+func TestCounterpartGate_K8sProxyWrapper_BetweenTestMissKeepsTest2Passed(t *testing.T) {
+	h := newPartialRunHarness(t, 2, 0)
+	pinWindows(h)
+	m1 := httpAt("mock-1", 1010)
+	m2 := httpAt("mock-2", 2010)
+	h.mocks.filtered = []*models.Mock{m1, m2}
+	mappingFile(t, h, map[string][]models.MockEntry{
+		"test-1": {{Name: "mock-1", Kind: string(models.HTTP)}},
+		"test-2": {{Name: "mock-2", Kind: string(models.HTTP)}},
+	})
+	h.instr.mockErrorsFor = missesByTest(
+		nil,
+		func() ([]models.UnmatchedCall, error) {
+			return []models.UnmatchedCall{{
+				Protocol:      "HTTP",
+				ActualSummary: "GET /poll",
+				ClosestMock:   "mock-2",
+				MatchPhase:    models.MatchPhaseBody,
+				FieldDiffs:    []models.MockFieldDiff{{Path: "body.seq", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"}},
+				Kind:          models.MissOutsideTest,
+				At:            time.Unix(1000, 0), // arrived before test-2 answered
+			}}, nil
+		},
+	)
+	// Wrap with k8sProxyShapeInstr (no Begin/ContinueTestErrorCapture).
+	h.replayer.instrumentation = &k8sProxyShapeInstr{Instrumentation: h.instr}
+
+	status := h.run(t)
+	if status != models.TestSetStatusPassed {
+		t.Fatalf("between-test MissOutsideTest through k8s-proxy wrapper failed set: status=%s", status)
+	}
+	t2 := resultOf(t, h, "test-2")
+	if t2.Status != models.TestStatusPassed {
+		t.Fatalf("test-2 status = %s; want PASSED (MissOutsideTest belongs to set, not test-2)", t2.Status)
+	}
+	if len(t2.FailureInfo.UnmatchedCalls) != 0 {
+		t.Fatalf("test-2 should have 0 own unmatched calls, got %+v", t2.FailureInfo.UnmatchedCalls)
+	}
+	if h.report.report == nil || len(h.report.report.OutsideTestMisses) != 1 {
+		t.Fatalf("expected 1 set-level OutsideTestMisses entry, got %+v", h.report.report)
+	}
+	outMiss := h.report.report.OutsideTestMisses[0]
+	if outMiss.When != models.OutsideBetweenTests || outMiss.Count != 1 {
+		t.Fatalf("OutsideTestMisses[0] = %+v; want When=%q Count=1", outMiss, models.OutsideBetweenTests)
+	}
+}
+
+type failingConsumedHooks struct {
+	TestHooks
+	err error
+}
+
+func (f *failingConsumedHooks) GetConsumedMocks(context.Context) ([]models.MockState, error) {
+	return nil, f.err
+}
+
+// TestCounterpartGate_ConsumedFetchErrorNeverFailsTest proves that when
+// GetConsumedMocks returns an error, neither the in-loop check nor the
+// post-loop failTestsWithMissesForPlan flips a passing test to FAILED in
+// default mode.
+func TestCounterpartGate_ConsumedFetchErrorNeverFailsTest(t *testing.T) {
+	h := newPartialRunHarness(t, 1, 0)
+	pinWindows(h)
+	m1 := httpAt("mock-1", 1010)
+	h.mocks.filtered = []*models.Mock{m1}
+	mappingFile(t, h, map[string][]models.MockEntry{
+		"test-1": {{Name: "mock-1", Kind: string(models.HTTP)}},
+	})
+	h.instr.mockErrorsFor = missesByTest(
+		func() ([]models.UnmatchedCall, error) {
+			return []models.UnmatchedCall{{
+				Protocol:      "HTTP",
+				ActualSummary: "POST /orders",
+				ClosestMock:   "mock-1",
+				MatchPhase:    models.MatchPhaseBody,
+				FieldDiffs:    []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
+				Kind:          models.MissInTest,
+			}}, nil
+		},
+	)
+	h.replayer.hookImpl = &failingConsumedHooks{
+		TestHooks: h.replayer.hookImpl,
+		err:       fmt.Errorf("agent consumed fetch failed"),
+	}
+
+	status := h.run(t)
+	if status != models.TestSetStatusPassed {
+		t.Fatalf("GetConsumedMocks error turned set red: status=%s; want PASSED", status)
+	}
+	if r := resultOf(t, h, "test-1"); r.Status != models.TestStatusPassed {
+		t.Fatalf("GetConsumedMocks error turned test-1 red: status=%s; want PASSED", r.Status)
+	}
 }
