@@ -470,6 +470,9 @@ type exactState struct {
 	// in unscoped/scoped mock replay (v == nil) so unscopedOutsidePool omits
 	// them until the next staging or session reset.
 	unscopedSpent sync.Map
+	// coldCache holds the per-set cold-cache READ candidate cache, mock
+	// ownership metadata, and once-per-set report notices.
+	coldCache coldCacheState
 	// last is the latest test view while it is in force: its outcome is
 	// read after the test stops being served (ExactTestOutcome). Once
 	// another view replaces it, its outcome is kept by name (ended), and
@@ -2398,6 +2401,7 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 		v.scope, v.scoped = scope, true
 		m.exact.installMu.Lock()
 		defer m.exact.installMu.Unlock()
+		m.exact.coldCache.noteTestOpened(test, owned)
 		// One step with the swap, holding the round lock: no snapshot sees
 		// the claims of a retried test released, what its earlier view
 		// answered given back, its mocks begun, or its carried answers,

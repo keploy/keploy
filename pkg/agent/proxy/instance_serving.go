@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent"
@@ -250,6 +251,18 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	if run.exact.scopedSuite.Load() {
 		wm.SetScopedSuite(true)
 	}
+	run.exact.coldCache.mu.Lock()
+	if len(run.exact.coldCache.ownerByMock) > 0 || len(run.exact.coldCache.testOrder) > 0 {
+		ownersCopy := make(map[string]string, len(run.exact.coldCache.ownerByMock))
+		for k, v := range run.exact.coldCache.ownerByMock {
+			ownersCopy[k] = v
+		}
+		orderCopy := append([]string(nil), run.exact.coldCache.testOrder...)
+		run.exact.coldCache.mu.Unlock()
+		wm.SetColdCacheOwners(ownersCopy, orderCopy)
+	} else {
+		run.exact.coldCache.mu.Unlock()
+	}
 	if run.exactView() != nil {
 		wm.ServeExactPool(models.PoolKeyNone, nil)
 	}
@@ -309,6 +322,71 @@ func (p *Proxy) setScopedSuiteOnManagers(on bool) {
 	}
 	s.mu.RUnlock()
 }
+
+// SetColdCacheOwners implements agent.ColdCacheOwnerSetter across the run
+// manager and every active worker instance manager without mutating
+// p.instances.staged (ServeInstance copies the owners on worker creation under
+// s.stageMu, so holding s.stageMu here serializes concurrent worker creation).
+func (p *Proxy) SetColdCacheOwners(ownerByMock map[string]string, testOrder []string) error {
+	s := &p.instances
+	s.stageMu.Lock()
+	defer s.stageMu.Unlock()
+	if m := p.getMockManager(); m != nil {
+		m.SetColdCacheOwners(ownerByMock, testOrder)
+	}
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.SetColdCacheOwners(ownerByMock, testOrder)
+	}
+	s.mu.RUnlock()
+	return nil
+}
+
+// ColdCacheReadNotices implements agent.ColdCacheNoticeReader, aggregating and
+// deduplicating per-set cold-cache READ notices across the run manager and all
+// active worker managers.
+func (p *Proxy) ColdCacheReadNotices() ([]models.ColdCacheReadNotice, error) {
+	merged := make(map[coldCacheNoticeKey]models.ColdCacheReadNotice)
+	addAll := func(list []models.ColdCacheReadNotice) {
+		for _, n := range list {
+			k := coldCacheNoticeKey{kind: n.Kind, shape: n.CallShape}
+			if cur, ok := merged[k]; ok {
+				cur.Count += n.Count
+				merged[k] = cur
+			} else {
+				merged[k] = n
+			}
+		}
+	}
+	if m := p.getMockManager(); m != nil {
+		addAll(m.ColdCacheReadNotices())
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		addAll(wm.ColdCacheReadNotices())
+	}
+	s.mu.RUnlock()
+	if len(merged) == 0 {
+		return nil, nil
+	}
+	out := make([]models.ColdCacheReadNotice, 0, len(merged))
+	for _, n := range merged {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].CallShape < out[j].CallShape
+	})
+	return out, nil
+}
+
+var (
+	_ agent.ColdCacheOwnerSetter  = (*Proxy)(nil)
+	_ agent.ColdCacheNoticeReader = (*Proxy)(nil)
+)
 
 // totalConsumed returns the total mocks served across the run's mock manager
 // and every live or retired test worker manager in the current replay session.

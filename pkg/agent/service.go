@@ -1256,6 +1256,20 @@ type ExactBackgroundServer interface {
 	ServeExactBackground(rules string, pool, worker []string) error
 }
 
+// ColdCacheOwnerSetter is implemented by a proxy that accepts the staged
+// test set's mock-to-owner map and recorded test order for cross-test
+// cold-cache READ fallback.
+type ColdCacheOwnerSetter interface {
+	SetColdCacheOwners(ownerByMock map[string]string, testOrder []string) error
+}
+
+// ColdCacheNoticeReader is implemented by a proxy that reports deduplicated
+// per-set cold-cache READ fallback notices across the run manager and any
+// active worker managers (surfaced in models.MockStats.ColdCacheReads).
+type ColdCacheNoticeReader interface {
+	ColdCacheReadNotices() ([]models.ColdCacheReadNotice, error)
+}
+
 // RecordedOfKindSetter is implemented by a proxy whose pairing (record's full
 // round), and whose finder of a held call's unserved recordings
 // (integrations.UnservedRecordingFinder), read, beside what is staged, the

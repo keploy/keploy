@@ -7502,6 +7502,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	if dnsNotice := r.dnsSlotOverflowNotice(ctx, testSetID); dnsNotice != "" {
 		captureWarnings = append(captureWarnings, dnsNotice)
 	}
+	if coldNotices := r.coldCacheReadNotices(ctx, testSetID); len(coldNotices) > 0 {
+		captureWarnings = append(captureWarnings, coldNotices...)
+	}
 	// captureUnverifiedLog is captureUnverified as a log line carries it: a
 	// loss's hosts by their shape (models.CaptureLosses.NotJudgedLogText).
 	captureUnverifiedLog := captureUnverified
@@ -9234,7 +9237,42 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 	// BaseTime) stages the set once, and the agent then serves its pool
 	// (exact.go).
 	if r.exact != nil && afterTime.Equal(models.BaseTime) && len(expectedMockMapping) == 0 {
-		params.Exact = &models.ExactServing{Stage: true, Pool: append([]string(nil), r.exact.pool...), Worker: r.exact.staged(), Order: r.exact.stagedOrder()}
+		ownerOrder := append([]string(nil), r.exact.order...)
+		var owners map[string]string
+		if len(r.exact.owned) > 0 {
+			owners = make(map[string]string)
+			for _, testName := range ownerOrder {
+				for _, mn := range r.exact.owned[testName] {
+					if mn != "" {
+						if _, exists := owners[mn]; !exists {
+							owners[mn] = testName
+						}
+					}
+				}
+			}
+			extraTests := make([]string, 0, len(r.exact.owned))
+			for testName := range r.exact.owned {
+				extraTests = append(extraTests, testName)
+			}
+			sort.Strings(extraTests)
+			for _, testName := range extraTests {
+				for _, mn := range r.exact.owned[testName] {
+					if mn != "" {
+						if _, exists := owners[mn]; !exists {
+							owners[mn] = testName
+						}
+					}
+				}
+			}
+		}
+		params.Exact = &models.ExactServing{
+			Stage:      true,
+			Pool:       append([]string(nil), r.exact.pool...),
+			Worker:     r.exact.staged(),
+			Order:      r.exact.stagedOrder(),
+			Owners:     owners,
+			OwnerOrder: ownerOrder,
+		}
 		if r.exact.background {
 			params.Exact.Background = models.RecordedWithS12Routing
 		}
@@ -9294,6 +9332,43 @@ func (r *Replayer) probeMockStats(ctx context.Context) (models.MockStats, error)
 	probeCtx, cancel := context.WithTimeout(ctx, mockStatsProbeTimeout)
 	defer cancel()
 	return r.instrumentation.GetMockStats(probeCtx)
+}
+
+// coldCacheReadNotices reads deduplicated per-set cold-cache READ notices from
+// the agent's /mock/stats snapshot when exact serving is active, logging once
+// per (kind, callShape) and returning report lines for captureWarnings.
+func (r *Replayer) coldCacheReadNotices(ctx context.Context, testSetID string) []string {
+	if r.exact == nil || r.instrumentation == nil {
+		return nil
+	}
+	stats, err := r.probeMockStats(ctx)
+	if err != nil || len(stats.ColdCacheReads) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(stats.ColdCacheReads))
+	for _, n := range stats.ColdCacheReads {
+		msg := n.Message
+		if msg == "" {
+			if n.OwnerTest == "" {
+				msg = "answered from a start-up recording"
+			} else {
+				msg = fmt.Sprintf("answered from the recording of %s", n.OwnerTest)
+			}
+		}
+		line := fmt.Sprintf("cold-cache read (%s %s): %s", n.Kind, n.CallShape, msg)
+		if n.Count > 1 {
+			line = fmt.Sprintf("%s (%d calls)", line, n.Count)
+		}
+		r.logger.Info("cold-cache read fallback used",
+			zap.String("test-set", testSetID),
+			zap.String("kind", string(n.Kind)),
+			zap.String("call_shape", n.CallShape),
+			zap.String("owner_test", n.OwnerTest),
+			zap.String("notice", msg),
+			zap.Int("count", n.Count))
+		out = append(out, line)
+	}
+	return out
 }
 
 // agentHoldsStoredCorpus decides whether the agent's loaded-mock count proves

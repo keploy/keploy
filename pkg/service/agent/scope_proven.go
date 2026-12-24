@@ -901,6 +901,24 @@ func (a *Agent) withSeriesRepeats(stats models.MockStats) (models.MockStats, err
 	return stats, nil
 }
 
+// withColdCacheReads attaches deduplicated per-set cold-cache READ fallback
+// notices to stats when the proxy implements coreAgent.ColdCacheNoticeReader.
+func (a *Agent) withColdCacheReads(stats models.MockStats) models.MockStats {
+	r, ok := a.Proxy.(coreAgent.ColdCacheNoticeReader)
+	if !ok {
+		return stats
+	}
+	notices, err := r.ColdCacheReadNotices()
+	if err != nil {
+		a.logger.Debug("could not read cold-cache read fallback notices", zap.Error(err))
+		return stats
+	}
+	if len(notices) > 0 {
+		stats.ColdCacheReads = notices
+	}
+	return stats
+}
+
 // SetScopeTrails installs the test each worker-scope recording trails for a
 // replay (models.ScopeTableReq.Trails), which the pool slices sent next hand
 // the proxy (SetScopePool): its learn step reads such a call's scope by it.
