@@ -61,11 +61,15 @@ type exactPlan struct {
 	// mappings.yaml carries no explicit concurrency groups, e.g. agent-streamed
 	// cluster recordings).
 	windowOverlap map[string]bool
-	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeys
+	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeysCtx
 	// has already run once for this test set so missed tests never re-scan
 	// on-disk MySQL payloads repeatedly.
 	onDiskMySQLPreparedResolved bool
-	pool                        []string
+	// callKeyCache caches computed canonical call keys per recording name for
+	// this test set (including "" when no key can be extracted) so on-disk
+	// recordings are decoded at most once across all refused calls in the set.
+	callKeyCache map[string]string
+	pool         []string
 	// worker is the set's worker scope (models.Mapping.Worker): the mocks of
 	// it the agent holds, in recorded order, each with its place. The
 	// staging call hands it to the agent, which serves each from its place

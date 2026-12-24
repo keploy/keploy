@@ -14,6 +14,7 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.keploy.io/server/v3/utils"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -1932,13 +1933,60 @@ func TestCounterpartGate_ConsumedFetchErrorNeverFailsTest(t *testing.T) {
 // treats recordings with no extractable call key as a report notice (never red).
 func TestCounterpartGate_RecordedCallKeyPerProtocolAndOldMongo(t *testing.T) {
 	realDiffCall := func(proto, closest string) []models.UnmatchedCall {
-		return []models.UnmatchedCall{{
-			Protocol:    proto,
-			ClosestMock: closest,
-			MatchPhase:  models.MatchPhaseBody,
-			FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
-			Kind:        models.MissInTest,
-		}}
+		switch strings.ToLower(strings.TrimSpace(proto)) {
+		case "redis":
+			// Real Redis parser report: phase "body" + place-only FieldDiffs
+			// ("args.1" = SET value, no expected/actual values).
+			return []models.UnmatchedCall{{
+				Protocol:    "redis",
+				Command:     "SET",
+				ClosestMock: closest,
+				MatchPhase:  models.MatchPhaseBody,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "args.1", Kind: models.DiffKindValueChanged}},
+				Kind:        models.MissInTest,
+			}}
+		case "kafka":
+			// Real Kafka parser report: phase "body" + place-only FieldDiffs
+			// ("body.amount", no expected/actual values).
+			return []models.UnmatchedCall{{
+				Protocol:    "kafka",
+				Command:     "Produce",
+				ClosestMock: closest,
+				MatchPhase:  models.MatchPhaseBody,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged}},
+				Kind:        models.MissInTest,
+			}}
+		case "sqs":
+			// Real SQS parser report: phase "body" + place-only FieldDiffs
+			// ("body.MessageBody.amount", no expected/actual values).
+			return []models.UnmatchedCall{{
+				Protocol:    "sqs",
+				Command:     "SendMessage",
+				ClosestMock: closest,
+				MatchPhase:  models.MatchPhaseBody,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "body.MessageBody.amount", Kind: models.DiffKindValueChanged}},
+				Kind:        models.MissInTest,
+			}}
+		case "pulsar":
+			// Real Pulsar parser report: phase "body" + place-only FieldDiffs
+			// ("body.amount", no expected/actual values).
+			return []models.UnmatchedCall{{
+				Protocol:    "pulsar",
+				Command:     "SEND",
+				ClosestMock: closest,
+				MatchPhase:  models.MatchPhaseBody,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged}},
+				Kind:        models.MissInTest,
+			}}
+		default:
+			return []models.UnmatchedCall{{
+				Protocol:    proto,
+				ClosestMock: closest,
+				MatchPhase:  models.MatchPhaseBody,
+				FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
+				Kind:        models.MissInTest,
+			}}
+		}
 	}
 
 	eval := func(t *testing.T, proto, closest string, mocks []*models.Mock) int {
@@ -2192,17 +2240,66 @@ func TestCounterpartGate_RecordedCallKeyPerProtocolAndOldMongo(t *testing.T) {
 		}); got != 0 {
 			t.Fatalf("Kafka two similar topics: got %d; want 0 (notice)", got)
 		}
-		if got := eval(t, "HTTP", "s1", []*models.Mock{
+		if got := eval(t, "SQS", "s1", []*models.Mock{
 			sqsMock("s1", "SendMessage", "https://sqs.us-east-1.amazonaws.com/123/orders-q"),
 			sqsMock("s2", "SendMessage", "https://sqs.us-east-1.amazonaws.com/123/audit-q"),
 		}); got != 1 {
 			t.Fatalf("SQS different queues: got %d; want 1 (red)", got)
 		}
-		if got := eval(t, "HTTP", "s1", []*models.Mock{
+		if got := eval(t, "SQS", "s1", []*models.Mock{
 			sqsMock("s1", "SendMessage", "https://sqs.us-east-1.amazonaws.com/123/orders-q"),
 			sqsMock("s2", "SendMessage", "https://sqs.us-east-1.amazonaws.com/123/orders-q"),
 		}); got != 0 {
 			t.Fatalf("SQS two similar queues: got %d; want 0 (notice)", got)
+		}
+		// Real Redis parser place-only report distinctions:
+		//   - SET with args.0 (key) differs -> notice (0), different key
+		//   - HGET with args.1 (field) differs -> notice (0), different field
+		//   - HSET with args.2 (value) differs -> red (1), changed value on same key+field
+		evalCalls := func(mocks []*models.Mock, calls []models.UnmatchedCall) int {
+			lookup := map[string]mockDisplayInfo{}
+			addMockDisplayInfo(lookup, mocks)
+			owned := make([]string, 0, len(mocks))
+			ownedSet := make(map[string]bool, len(mocks))
+			for _, m := range mocks {
+				owned = append(owned, m.Name)
+				ownedSet[m.Name] = true
+			}
+			plan := &exactPlan{
+				owned:    map[string][]string{"test-1": owned},
+				ownedSet: map[string]map[string]bool{"test-1": ownedSet},
+			}
+			return recordedValueMismatchCountForTest(plan, "test-1", calls, nil, lookup)
+		}
+		if got := evalCalls([]*models.Mock{
+			redisMock("r-set-key", "*3\r\n$3\r\nSET\r\n$7\r\norder:1\r\n$3\r\n100\r\n"),
+		}, []models.UnmatchedCall{{
+			Protocol: "redis", Command: "SET", ClosestMock: "r-set-key",
+			MatchPhase: models.MatchPhaseBody,
+			FieldDiffs: []models.MockFieldDiff{{Path: "args.0", Kind: models.DiffKindValueChanged}},
+			Kind:       models.MissInTest,
+		}}); got != 0 {
+			t.Fatalf("Redis SET args.0 (key) diff = %d; want 0 (notice)", got)
+		}
+		if got := evalCalls([]*models.Mock{
+			redisMock("r-hget", "*3\r\n$4\r\nHGET\r\n$7\r\norder:1\r\n$6\r\nstatus\r\n"),
+		}, []models.UnmatchedCall{{
+			Protocol: "redis", Command: "HGET", ClosestMock: "r-hget",
+			MatchPhase: models.MatchPhaseBody,
+			FieldDiffs: []models.MockFieldDiff{{Path: "args.1", Kind: models.DiffKindValueChanged}},
+			Kind:       models.MissInTest,
+		}}); got != 0 {
+			t.Fatalf("Redis HGET args.1 (field selector) diff = %d; want 0 (notice)", got)
+		}
+		if got := evalCalls([]*models.Mock{
+			redisMock("r-hset", "*4\r\n$4\r\nHSET\r\n$7\r\norder:1\r\n$6\r\namount\r\n$3\r\n100\r\n"),
+		}, []models.UnmatchedCall{{
+			Protocol: "redis", Command: "HSET", ClosestMock: "r-hset",
+			MatchPhase: models.MatchPhaseBody,
+			FieldDiffs: []models.MockFieldDiff{{Path: "args.2", Kind: models.DiffKindValueChanged}},
+			Kind:       models.MissInTest,
+		}}); got != 1 {
+			t.Fatalf("Redis HSET args.2 (value) diff = %d; want 1 (red)", got)
 		}
 		if got := eval(t, "PULSAR", "pu1", []*models.Mock{
 			pulsarMock("pu1", "SEND", "persistent://t/ns/orders"),
@@ -3036,6 +3133,681 @@ func TestCounterpartGate_SQLNormalizerAndOnDiskMySQLPreparedStmts(t *testing.T) 
 		plan.noteWindowOverlaps(cases, []*models.Mock{m1})
 		if !plan.windowOverlap["T3"] {
 			t.Fatalf("T3 was not marked overlapping despite T1's stamp at boundary t0+10s: windowOverlap=%v", plan.windowOverlap)
+		}
+	})
+}
+
+type batchCountingPayloadSource struct {
+	byName      map[string]*models.Mock
+	singleLoads int
+	batchCalls  int
+	batchItems  int
+	maxBatchLen int
+	failName    string
+	mut         models.PayloadMutator
+	onBatch     func()
+}
+
+func (b *batchCountingPayloadSource) LoadPayload(ctx context.Context, at models.PayloadAt) (*models.Mock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.singleLoads++
+	if b.failName != "" && at.Name == b.failName {
+		return nil, fmt.Errorf("simulated disk read error for %q", at.Name)
+	}
+	if m, ok := b.byName[at.Name]; ok && m != nil {
+		return m.ShallowCopy(), nil
+	}
+	return nil, fmt.Errorf("missing mock %q", at.Name)
+}
+
+func (b *batchCountingPayloadSource) LoadPayloadBatch(ctx context.Context, ats []models.PayloadAt) ([]*models.Mock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.batchCalls++
+	if len(ats) > b.maxBatchLen {
+		b.maxBatchLen = len(ats)
+	}
+	if b.onBatch != nil {
+		b.onBatch()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]*models.Mock, len(ats))
+	for i, at := range ats {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		b.batchItems++
+		if b.failName != "" && at.Name == b.failName {
+			return nil, fmt.Errorf("simulated disk read error for %q", at.Name)
+		}
+		m := b.byName[at.Name]
+		if m == nil {
+			return nil, fmt.Errorf("missing mock %q", at.Name)
+		}
+		out[i] = m.ShallowCopy()
+	}
+	return out, nil
+}
+
+func (b *batchCountingPayloadSource) SetPayloadMutator(m models.PayloadMutator) { b.mut = m }
+func (b *batchCountingPayloadSource) PayloadMutator() models.PayloadMutator     { return b.mut }
+
+// TestCounterpartGate_OnDiskPhaseFirstCachingBatchCtxAndSpeed proves:
+//  1. Phase and field-difference checks run BEFORE any call key is built, so
+//     calls that cannot turn red (no_match, empty/capped FieldDiffs, header-only
+//     or timestamp-only diffs) perform zero on-disk payload reads.
+//  2. Computed call keys are cached per recording name on exactPlan for the
+//     set, so repeated refused calls and post-loop failTestsWithMissesForPlanWithCtx
+//     never re-decode an already-keyed on-disk recording.
+//  3. On-disk sibling scans and the MySQL prepared-statement pass use
+//     LoadPayloadBatch and honor the run's ctx cancellation promptly.
+//  4. Real on-disk YAML mocks (mockdb + LeavePayloadOnDisk) with refused calls
+//     across 100 tests x 1,000 recordings run cleanly and fast.
+func TestCounterpartGate_OnDiskPhaseFirstCachingBatchCtxAndSpeed(t *testing.T) {
+	t.Run("phase_and_fields_checked_before_key_zero_disk_reads", func(t *testing.T) {
+		m1 := &models.Mock{
+			Name: "http-1",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "POST", URL: "http://api.svc/orders"},
+			},
+		}
+		m2 := &models.Mock{
+			Name: "http-2",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "POST", URL: "http://api.svc/audit"},
+			},
+		}
+		src := &batchCountingPayloadSource{byName: map[string]*models.Mock{
+			"http-1": m1.ShallowCopy(),
+			"http-2": m2.ShallowCopy(),
+		}}
+		m1.LeavePayloadOnDisk(src, models.PayloadAt{Name: "http-1"})
+		m2.LeavePayloadOnDisk(src, models.PayloadAt{Name: "http-2"})
+
+		lookup := newMockLookup([]*models.Mock{m1, m2}, nil)
+		plan := &exactPlan{
+			owned:    map[string][]string{"t1": {"http-1", "http-2"}},
+			ownedSet: map[string]map[string]bool{"t1": {"http-1": true, "http-2": true}},
+		}
+		capped := make([]models.MockFieldDiff, 25)
+		for i := range capped {
+			capped[i] = models.MockFieldDiff{Path: fmt.Sprintf("body.f%d", i), Kind: models.DiffKindValueChanged}
+		}
+		ineligible := []models.UnmatchedCall{
+			{Protocol: "HTTP", ClosestMock: "http-1", MatchPhase: models.MatchPhaseExhausted, FieldDiffs: []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged}}},
+			{Protocol: "HTTP", ClosestMock: "http-1", MatchPhase: models.MatchPhaseNoMocks},
+			{Protocol: "HTTP", ClosestMock: "http-1", MatchPhase: models.MatchPhaseBody}, // empty diffs
+			{Protocol: "HTTP", ClosestMock: "http-1", MatchPhase: models.MatchPhaseBody, FieldDiffs: capped},
+			{Protocol: "HTTP", ClosestMock: "http-1", MatchPhase: models.MatchPhaseBody, FieldDiffs: []models.MockFieldDiff{{Path: "header.X-Trace-Id", Kind: models.DiffKindValueChanged, Expected: "a", Actual: "b"}}},
+			{Protocol: "HTTP", ClosestMock: "http-1", MatchPhase: models.MatchPhaseBody, FieldDiffs: []models.MockFieldDiff{{Path: "body.ts", Kind: models.DiffKindValueChanged, Expected: "2026-04-01T10:00:00Z", Actual: "2026-04-01T10:00:05Z"}}},
+		}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t1", ineligible, nil, lookup); got != 0 {
+			t.Fatalf("ineligible calls returned %d; want 0", got)
+		}
+		if src.singleLoads != 0 || src.batchCalls != 0 {
+			t.Fatalf("ineligible calls decoded on-disk payloads: singleLoads=%d batchCalls=%d; want 0, 0", src.singleLoads, src.batchCalls)
+		}
+
+		// Eligible refused call decodes http-1 (single) and http-2 (batch), then
+		// caches both keys on plan so retries and post-loop pass do 0 reads.
+		eligible := []models.UnmatchedCall{{
+			Protocol:    "HTTP",
+			ClosestMock: "http-1",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
+		}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t1", eligible, nil, lookup); got != 1 {
+			t.Fatalf("first eligible call returned %d; want 1", got)
+		}
+		loads1, batches1, items1 := src.singleLoads, src.batchCalls, src.batchItems
+		if loads1 != 1 || batches1 != 1 || items1 != 1 {
+			t.Fatalf("first eligible call disk reads: single=%d batches=%d items=%d; want 1, 1, 1", loads1, batches1, items1)
+		}
+		// Repeat 20 times + post-loop failTestsWithMissesForPlanWithCtx -> ZERO additional disk reads.
+		for i := 0; i < 20; i++ {
+			if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t1", eligible, nil, lookup); got != 1 {
+				t.Fatalf("repeat %d returned %d; want 1", i+1, got)
+			}
+		}
+		results := []models.TestResult{{
+			TestCaseID:  "t1",
+			Status:      models.TestStatusPassed,
+			FailureInfo: models.FailureInfo{UnmatchedCalls: eligible},
+		}}
+		if failed := failTestsWithMissesForPlanWithCtx(context.Background(), plan, results, nil, nil, lookup, true); len(failed) != 1 || failed[0] != "t1" {
+			t.Fatalf("failTestsWithMissesForPlanWithCtx = %v; want [t1]", failed)
+		}
+		if src.singleLoads != loads1 || src.batchCalls != batches1 || src.batchItems != items1 {
+			t.Fatalf("cached keys re-read disk: single %d->%d batches %d->%d items %d->%d",
+				loads1, src.singleLoads, batches1, src.batchCalls, items1, src.batchItems)
+		}
+	})
+
+	t.Run("run_ctx_cancellation_and_mysql_prepared_load_payload_batch", func(t *testing.T) {
+		mkPrep := func(name, connID string, stmtID uint32, q string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"connID": connID},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPreparePacket{Query: q}},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPrepareOkPacket{StatementID: stmtID}},
+					}},
+				},
+			}
+		}
+		mkExec := func(name, connID string, stmtID uint32) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"connID": connID},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: stmtID}},
+					}},
+				},
+			}
+		}
+		prep1 := mkPrep("prep-1", "c1", 7, "INSERT INTO orders(amount) VALUES (?)")
+		prep2 := mkPrep("prep-2", "c1", 8, "INSERT INTO audit(msg) VALUES (?)")
+		exec1 := mkExec("exec-1", "c1", 7)
+		exec2 := mkExec("exec-2", "c1", 8)
+		byName := map[string]*models.Mock{
+			"prep-1": prep1.ShallowCopy(),
+			"prep-2": prep2.ShallowCopy(),
+			"exec-1": exec1.ShallowCopy(),
+			"exec-2": exec2.ShallowCopy(),
+		}
+		src := &batchCountingPayloadSource{byName: byName}
+		for _, m := range []*models.Mock{prep1, prep2, exec1, exec2} {
+			m.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name})
+		}
+		lookup := newMockLookup([]*models.Mock{exec1, exec2}, []*models.Mock{prep1, prep2})
+		plan := &exactPlan{
+			owned:    map[string][]string{"t-sql": {"exec-1", "exec-2"}},
+			ownedSet: map[string]map[string]bool{"t-sql": {"exec-1": true, "exec-2": true}},
+		}
+		miss := []models.UnmatchedCall{{
+			Protocol:    "MySQL",
+			ClosestMock: "exec-1",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.params[0]", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "200"}},
+		}}
+
+		// Already-cancelled ctx does 0 disk reads and does not lock MySQL resolved.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if got := recordedValueMismatchCountForTestCtx(canceledCtx, plan, "t-sql", miss, nil, lookup); got != 0 {
+			t.Fatalf("cancelled ctx returned %d; want 0", got)
+		}
+		if src.singleLoads != 0 || src.batchCalls != 0 || plan.onDiskMySQLPreparedResolved {
+			t.Fatalf("cancelled ctx touched disk or marked resolved: single=%d batch=%d resolved=%v",
+				src.singleLoads, src.batchCalls, plan.onDiskMySQLPreparedResolved)
+		}
+
+		// Mid-batch ctx cancellation aborts MySQL prepared pass without setting resolved.
+		midCtx, midCancel := context.WithCancel(context.Background())
+		src.onBatch = func() { midCancel() }
+		if got := recordedValueMismatchCountForTestCtx(midCtx, plan, "t-sql", miss, nil, lookup); got != 0 {
+			t.Fatalf("mid-batch cancelled ctx returned %d; want 0", got)
+		}
+		if plan.onDiskMySQLPreparedResolved {
+			t.Fatal("mid-batch cancelled MySQL pass must not mark onDiskMySQLPreparedResolved=true")
+		}
+		src.onBatch = nil
+		src.singleLoads, src.batchCalls, src.batchItems = 0, 0, 0
+
+		// Live ctx resolves ALL on-disk MySQL mocks in ONE LoadPayloadBatch call
+		// and caches every key (including exec-2) so sibling scan does 0 extra reads.
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-sql", miss, nil, lookup); got != 1 {
+			t.Fatalf("live ctx MySQL prepared mismatch = %d; want 1", got)
+		}
+		if src.batchCalls != 1 || src.batchItems != 4 || src.singleLoads != 1 {
+			t.Fatalf("MySQL prepared pass reads: batchCalls=%d batchItems=%d singleLoads=%d; want 1, 4, 1",
+				src.batchCalls, src.batchItems, src.singleLoads)
+		}
+		// Repeat -> ZERO additional disk reads.
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-sql", miss, nil, lookup); got != 1 {
+			t.Fatalf("second MySQL prepared mismatch = %d; want 1", got)
+		}
+		if src.batchCalls != 1 || src.singleLoads != 1 {
+			t.Fatalf("second MySQL prepared mismatch re-read disk: batchCalls=%d singleLoads=%d", src.batchCalls, src.singleLoads)
+		}
+	})
+
+	t.Run("real_ondisk_yaml_1000_mocks_100_tests_with_refused_calls_speed", func(t *testing.T) {
+		t.Setenv("KEPLOY_MOCK_FORMAT", "")
+		dir := t.TempDir()
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		const (
+			numTests     = 100
+			mocksPerTest = 10
+			totalMocks   = numTests * mocksPerTest
+		)
+		base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		plan := &exactPlan{
+			owned:    make(map[string][]string, numTests),
+			ownedSet: make(map[string]map[string]bool, numTests),
+		}
+		resources := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"}
+		for i := 0; i < totalMocks; i++ {
+			tIdx := i / mocksPerTest
+			mIdx := i % mocksPerTest
+			tName := fmt.Sprintf("test-%03d", tIdx)
+			mName := fmt.Sprintf("mock-%04d", i)
+			ts := base.Add(time.Duration(tIdx*100+mIdx) * time.Millisecond)
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    mName,
+				Kind:    models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						"type":                     "HTTP_CLIENT",
+						models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					},
+					HTTPReq: &models.HTTPReq{
+						Method: models.Method("POST"),
+						URL:    fmt.Sprintf("http://orders.svc:8080/v1/%s/items", resources[mIdx]),
+						Body:   fmt.Sprintf(`{"orderId":"ord-%d","amount":%d}`, i, 100+i),
+					},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
+			if err := ys.InsertMock(context.Background(), m, "test-set-0"); err != nil {
+				t.Fatalf("InsertMock(%s): %v", mName, err)
+			}
+			// InsertMock assigns the canonical persisted mock name via PrepareMock.
+			plan.owned[tName] = append(plan.owned[tName], m.Name)
+			if plan.ownedSet[tName] == nil {
+				plan.ownedSet[tName] = make(map[string]bool, mocksPerTest)
+			}
+			plan.ownedSet[tName][m.Name] = true
+		}
+
+		set, err := ys.IndexTestSetMocks(context.Background(), "test-set-0", models.BaseTime, base.Add(time.Hour), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		onDiskCount := 0
+		for _, m := range set.AllPerTest {
+			if m.PayloadOnDisk() {
+				onDiskCount++
+			}
+		}
+		if onDiskCount != totalMocks {
+			t.Fatalf("expected all %d mocks LeavePayloadOnDisk; got %d", totalMocks, onDiskCount)
+		}
+
+		lookup := newMockLookup(set.AllPerTest, set.AllSession)
+		results := make([]models.TestResult, numTests)
+		for i := 0; i < numTests; i++ {
+			tName := fmt.Sprintf("test-%03d", i)
+			closest := plan.owned[tName][0]
+			calls := []models.UnmatchedCall{
+				// Ineligible no_match call -> filtered out before key build.
+				{Protocol: "HTTP", ClosestMock: closest, MatchPhase: models.MatchPhaseExhausted},
+				// Real value diff on single counterpart -> red.
+				{
+					Protocol:    "HTTP",
+					ClosestMock: closest,
+					MatchPhase:  models.MatchPhaseBody,
+					FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "999"}},
+					Kind:        models.MissInTest,
+				},
+				// Retry of the same refused call -> hits cached keys (0 extra disk reads).
+				{
+					Protocol:    "HTTP",
+					ClosestMock: closest,
+					MatchPhase:  models.MatchPhaseBody,
+					FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "999"}},
+					Kind:        models.MissInTest,
+				},
+			}
+			results[i] = models.TestResult{
+				TestCaseID:  tName,
+				Status:      models.TestStatusPassed,
+				FailureInfo: models.FailureInfo{UnmatchedCalls: calls},
+			}
+		}
+
+		start := time.Now()
+		redTests := 0
+		for i := 0; i < numTests; i++ {
+			if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, results[i].TestCaseID, results[i].FailureInfo.UnmatchedCalls, nil, lookup); got != 2 {
+				t.Fatalf("test %s returned %d mismatches; want 2 (original + retry)", results[i].TestCaseID, got)
+			}
+			redTests++
+		}
+		failed := failTestsWithMissesForPlanWithCtx(context.Background(), plan, results, nil, nil, lookup, true)
+		elapsed := time.Since(start)
+		if redTests != numTests || len(failed) != numTests {
+			t.Fatalf("redTests=%d failed=%d; want %d", redTests, len(failed), numTests)
+		}
+		t.Logf("real on-disk YAML (%d mocks LeavePayloadOnDisk, %d tests x 3 refused calls + post-loop): %v", totalMocks, numTests, elapsed)
+	})
+
+	t.Run("mysql_query_miss_with_two_exec_siblings_preserves_second_exec_cache", func(t *testing.T) {
+		mkQuery := func(name, q string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: q}},
+					}},
+				},
+			}
+		}
+		mkPrep := func(name, connID string, stmtID uint32, q string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"connID": connID},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPreparePacket{Query: q}},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPrepareOkPacket{StatementID: stmtID}},
+					}},
+				},
+			}
+		}
+		mkExec := func(name, connID string, stmtID uint32) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"connID": connID},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: stmtID}},
+					}},
+				},
+			}
+		}
+		q1 := mkQuery("q-1", "INSERT INTO audit(msg) VALUES ('ok')")
+		prep := mkPrep("prep-1", "c1", 11, "INSERT INTO orders(amount) VALUES (?)")
+		exec1 := mkExec("exec-1", "c1", 11)
+		exec2 := mkExec("exec-2", "c1", 11)
+		byName := map[string]*models.Mock{
+			"q-1":    q1.ShallowCopy(),
+			"prep-1": prep.ShallowCopy(),
+			"exec-1": exec1.ShallowCopy(),
+			"exec-2": exec2.ShallowCopy(),
+		}
+		src := &batchCountingPayloadSource{byName: byName}
+		for _, m := range []*models.Mock{q1, prep, exec1, exec2} {
+			m.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name})
+		}
+		lookup := newMockLookup([]*models.Mock{q1, exec1, exec2}, []*models.Mock{prep})
+		plan := &exactPlan{
+			owned:    map[string][]string{"t1": {"q-1", "exec-1", "exec-2"}},
+			ownedSet: map[string]map[string]bool{"t1": {"q-1": true, "exec-1": true, "exec-2": true}},
+		}
+		// Miss 1 on q-1 scans sibling batch [exec-1, exec-2], triggering MySQL
+		// prepared resolution on exec-1; exec-2 must keep its resolved key in
+		// plan.callKeyCache instead of being overwritten with "".
+		missQ1 := []models.UnmatchedCall{{
+			Protocol:    "MySQL",
+			ClosestMock: "q-1",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.sql", Kind: models.DiffKindValueChanged, Expected: "ok", Actual: "bad"}},
+		}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t1", missQ1, nil, lookup); got != 1 {
+			t.Fatalf("miss on q-1 got %d; want 1", got)
+		}
+		if plan.callKeyCache["exec-2"] == "" || plan.callKeyCache["exec-2"] != plan.callKeyCache["exec-1"] {
+			t.Fatalf("exec-2 cache entry clobbered: exec-1=%q exec-2=%q", plan.callKeyCache["exec-1"], plan.callKeyCache["exec-2"])
+		}
+		// Miss 2 on exec-1 with BOTH exec-1 and exec-2 still free must stay
+		// notice (0), NOT false red!
+		missExec1 := []models.UnmatchedCall{{
+			Protocol:    "MySQL",
+			ClosestMock: "exec-1",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.params[0]", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "999"}},
+		}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t1", missExec1, nil, lookup); got != 0 {
+			t.Fatalf("miss on exec-1 with 2 free identical execs got %d; want 0 (notice)", got)
+		}
+		// Once exec-1 is consumed, miss on exec-2 (now the sole free exec) must turn red (1).
+		missExec2 := []models.UnmatchedCall{{
+			Protocol:    "MySQL",
+			ClosestMock: "exec-2",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.params[0]", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "999"}},
+		}}
+		consumed := map[string]models.MockState{"exec-1": {Name: "exec-1"}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t1", missExec2, consumed, lookup); got != 1 {
+			t.Fatalf("miss on sole free exec-2 got %d; want 1", got)
+		}
+	})
+
+	t.Run("sqs_over_http2_two_free_ondisk_mocks_stays_notice", func(t *testing.T) {
+		mkSQSH2 := func(name, amount string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.HTTP2,
+				Spec: models.MockSpec{
+					HTTP2Req: &models.HTTP2Req{
+						Method:    "POST",
+						Authority: "sqs.us-east-1.amazonaws.com",
+						URL:       "/",
+						Headers: map[string]string{
+							"x-amz-target": "AmazonSQS.SendMessage",
+							"content-type": "application/x-amz-json-1.0",
+						},
+						Body: fmt.Sprintf(`{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123456789012/orders","MessageBody":"{\"amount\":%s}"}`, amount),
+					},
+				},
+			}
+		}
+		m1 := mkSQSH2("sqs-h2-1", "100")
+		m2 := mkSQSH2("sqs-h2-2", "200")
+		src := &batchCountingPayloadSource{byName: map[string]*models.Mock{
+			"sqs-h2-1": m1.ShallowCopy(),
+			"sqs-h2-2": m2.ShallowCopy(),
+		}}
+		m1.LeavePayloadOnDisk(src, models.PayloadAt{Name: "sqs-h2-1"})
+		m2.LeavePayloadOnDisk(src, models.PayloadAt{Name: "sqs-h2-2"})
+		lookup := newMockLookup([]*models.Mock{m1, m2}, nil)
+		plan := &exactPlan{
+			owned:    map[string][]string{"t-sqs": {"sqs-h2-1", "sqs-h2-2"}},
+			ownedSet: map[string]map[string]bool{"t-sqs": {"sqs-h2-1": true, "sqs-h2-2": true}},
+		}
+		miss := []models.UnmatchedCall{{
+			Protocol:    "SQS",
+			ClosestMock: "sqs-h2-1",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "body.MessageBody.amount", Kind: models.DiffKindValueChanged}},
+		}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-sqs", miss, nil, lookup); got != 0 {
+			t.Fatalf("two free SQS-over-HTTP/2 mocks turned red (%d); want 0 (notice)", got)
+		}
+	})
+
+	t.Run("unreadable_ondisk_sibling_fails_closed_to_notice", func(t *testing.T) {
+		mk := func(name string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{Method: "POST", URL: "http://api.svc/orders", Body: `{"amount":100}`},
+				},
+			}
+		}
+		m1 := mk("http-ok")
+		m2 := mk("http-bad")
+		src := &batchCountingPayloadSource{
+			byName: map[string]*models.Mock{
+				"http-ok": m1.ShallowCopy(),
+			},
+			failName: "http-bad",
+		}
+		m1.LeavePayloadOnDisk(src, models.PayloadAt{Name: "http-ok"})
+		m2.LeavePayloadOnDisk(src, models.PayloadAt{Name: "http-bad"})
+		lookup := newMockLookup([]*models.Mock{m1, m2}, nil)
+		plan := &exactPlan{
+			owned:    map[string][]string{"t-err": {"http-ok", "http-bad"}},
+			ownedSet: map[string]map[string]bool{"t-err": {"http-ok": true, "http-bad": true}},
+		}
+		miss := []models.UnmatchedCall{{
+			Protocol:    "HTTP",
+			ClosestMock: "http-ok",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "999"}},
+		}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-err", miss, nil, lookup); got != 0 {
+			t.Fatalf("unreadable sibling turned red (%d); want 0 (fail closed to notice)", got)
+		}
+		if _, poisoned := plan.callKeyCache["http-bad"]; poisoned {
+			t.Fatalf("unreadable sibling poisoned callKeyCache with %q", plan.callKeyCache["http-bad"])
+		}
+	})
+
+	t.Run("batch_boundary_63_64_65_and_mysql_prepared_chunked_at_64", func(t *testing.T) {
+		for _, numSiblings := range []int{63, 64, 65} {
+			for _, dupAtEnd := range []bool{false, true} {
+				byName := make(map[string]*models.Mock, numSiblings+1)
+				all := make([]*models.Mock, 0, numSiblings+1)
+				owned := make([]string, 0, numSiblings+1)
+				ownedSet := make(map[string]bool, numSiblings+1)
+				mkHTTP := func(name, path string) *models.Mock {
+					return &models.Mock{
+						Name: name,
+						Kind: models.HTTP,
+						Spec: models.MockSpec{
+							HTTPReq: &models.HTTPReq{Method: "POST", URL: "http://api.svc/v1/" + path},
+						},
+					}
+				}
+				closest := mkHTTP("m-closest", "target")
+				byName["m-closest"] = closest.ShallowCopy()
+				all = append(all, closest)
+				owned = append(owned, "m-closest")
+				ownedSet["m-closest"] = true
+				for i := 0; i < numSiblings; i++ {
+					name := fmt.Sprintf("sib-%03d", i)
+					path := fmt.Sprintf("sib%c%c%c", 'a'+(i/26/26)%26, 'a'+(i/26)%26, 'a'+i%26)
+					if dupAtEnd && i == numSiblings-1 {
+						path = "target"
+					}
+					m := mkHTTP(name, path)
+					byName[name] = m.ShallowCopy()
+					all = append(all, m)
+					owned = append(owned, name)
+					ownedSet[name] = true
+				}
+				src := &batchCountingPayloadSource{byName: byName}
+				for _, m := range all {
+					m.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name})
+				}
+				lookup := newMockLookup(all, nil)
+				plan := &exactPlan{
+					owned:    map[string][]string{"t-b": owned},
+					ownedSet: map[string]map[string]bool{"t-b": ownedSet},
+				}
+				miss := []models.UnmatchedCall{{
+					Protocol:    "HTTP",
+					ClosestMock: "m-closest",
+					MatchPhase:  models.MatchPhaseBody,
+					FieldDiffs:  []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged, Expected: "100", Actual: "999"}},
+				}}
+				got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-b", miss, nil, lookup)
+				want := 1
+				if dupAtEnd {
+					want = 0
+				}
+				if got != want {
+					t.Fatalf("numSiblings=%d dupAtEnd=%v got %d; want %d", numSiblings, dupAtEnd, got, want)
+				}
+				wantBatches := 1
+				if numSiblings > 64 {
+					wantBatches = 2
+				}
+				if src.batchCalls != wantBatches || src.maxBatchLen > 64 {
+					t.Fatalf("numSiblings=%d dupAtEnd=%v batchCalls=%d (want %d) maxBatchLen=%d (want <=64)",
+						numSiblings, dupAtEnd, src.batchCalls, wantBatches, src.maxBatchLen)
+				}
+			}
+		}
+
+		// 135 on-disk MySQL mocks must be decoded in bounded chunks <= 64.
+		byName := make(map[string]*models.Mock, 135)
+		var perTest, session []*models.Mock
+		prep := &models.Mock{
+			Name: "p-0",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"connID": "c1"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPreparePacket{Query: "INSERT INTO t(v) VALUES (?)"}},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtPrepareOkPacket{StatementID: 5}},
+				}},
+			},
+		}
+		byName[prep.Name] = prep.ShallowCopy()
+		session = append(session, prep)
+		exec0 := &models.Mock{
+			Name: "e-0",
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"connID": "c1"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.StmtExecutePacket{StatementID: 5}},
+				}},
+			},
+		}
+		byName[exec0.Name] = exec0.ShallowCopy()
+		perTest = append(perTest, exec0)
+		for i := 0; i < 133; i++ {
+			name := fmt.Sprintf("q-%03d", i)
+			qm := &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: fmt.Sprintf("SELECT * FROM tbl_%d", i)}},
+					}},
+				},
+			}
+			byName[name] = qm.ShallowCopy()
+			session = append(session, qm)
+		}
+		src := &batchCountingPayloadSource{byName: byName}
+		for _, m := range append(append([]*models.Mock(nil), perTest...), session...) {
+			m.LeavePayloadOnDisk(src, models.PayloadAt{Name: m.Name})
+		}
+		lookup := newMockLookup(perTest, session)
+		plan := &exactPlan{
+			owned:    map[string][]string{"t-my": {"e-0"}},
+			ownedSet: map[string]map[string]bool{"t-my": {"e-0": true}},
+		}
+		miss := []models.UnmatchedCall{{
+			Protocol:    "MySQL",
+			ClosestMock: "e-0",
+			MatchPhase:  models.MatchPhaseBody,
+			FieldDiffs:  []models.MockFieldDiff{{Path: "mysql.params[0]", Kind: models.DiffKindValueChanged, Expected: "1", Actual: "2"}},
+		}}
+		if got := recordedValueMismatchCountForTestCtx(context.Background(), plan, "t-my", miss, nil, lookup); got != 1 {
+			t.Fatalf("135-mock MySQL prepared mismatch got %d; want 1", got)
+		}
+		if src.maxBatchLen > 64 || src.batchCalls < 3 {
+			t.Fatalf("MySQL prepared pass not chunked at 64: batchCalls=%d maxBatchLen=%d (want >=3, <=64)", src.batchCalls, src.maxBatchLen)
 		}
 	})
 }

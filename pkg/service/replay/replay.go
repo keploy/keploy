@@ -5188,7 +5188,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if provenswitch.On() {
 				earlyMissed = missed
 			} else if r.exactMatchingForSet() && r.exact != nil && !anyConsumedFetchErr {
-				earlyMissed = recordedValueMismatchCountForTest(r.exact, testCase.Name, read.calls, totalConsumedMocks.Map(), mockLookup)
+				earlyMissed = recordedValueMismatchCountForTestCtx(runTestSetCtx, r.exact, testCase.Name, read.calls, totalConsumedMocks.Map(), mockLookup)
 			}
 			attachMisses := func(res *models.TestResult) {
 				r.attachReadMockErrors(read, testSetID, testCase.Name, res)
@@ -6529,7 +6529,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if provenswitch.On() {
 				streamMissed = streamCallsMissed
 			} else if r.exactMatchingForSet() && r.exact != nil && !anyConsumedFetchErr && streamConsumedErr == nil {
-				streamMissed = recordedValueMismatchCountForTest(r.exact, tc.Name, streamRead.calls, totalConsumedMocks.Map(), mockLookup)
+				streamMissed = recordedValueMismatchCountForTestCtx(runTestSetCtx, r.exact, tc.Name, streamRead.calls, totalConsumedMocks.Map(), mockLookup)
 			}
 			if streamMissed > 0 && !mockSetMismatch {
 				msg := "calls this streaming test made got no recorded answer; failing it; the report lists each under unmatched_calls"
@@ -6982,7 +6982,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// failed each already (earlyMissed, streamMissed); this finds one only if a
 	// path wrote a result without that verdict.
 	if provenswitch.On() || !anyConsumedFetchErr {
-		if missed := failTestsWithMissesForPlanWith(r.exact, testCaseResults, consumers, totalConsumedMocks.Map(), mockLookup, r.exactMatchingForSet()); len(missed) > 0 {
+		if missed := failTestsWithMissesForPlanWithCtx(runTestSetCtx, r.exact, testCaseResults, consumers, totalConsumedMocks.Map(), mockLookup, r.exactMatchingForSet()); len(missed) > 0 {
 			// Persist flipped rows back to reportDB so Start()'s GetTestCaseResults
 			// read, failedTCsBySetID/passedTCsBySetID, flakiness checks, and
 			// --must-pass all observe the post-loop FAILED verdicts.
@@ -9262,14 +9262,38 @@ func resolveMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo, groups ...[
 	}
 }
 
-// resolveOnDiskMySQLPreparedCallKeys lazily resolves call keys for on-disk
+// resolveOnDiskMySQLPreparedCallKeysCtx lazily resolves call keys for on-disk
 // MySQL COM_STMT_EXECUTE mocks (which carry StatementID + connID without
-// repeating SQL text) only when a MySQL miss actually needs a call key,
-// keeping the zero-miss path at zero disk reads. Reused (connID, stmtID)
-// pairs with distinct SQL fail closed to "".
-func resolveOnDiskMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo) {
+// repeating SQL text) using LoadPayloadBatch and the run's ctx so cancellation
+// stops disk reads promptly and all MySQL mocks in a file are read with one
+// open/stat/close. Reused (connID, stmtID) pairs with distinct SQL fail closed
+// to "". Every decoded on-disk MySQL mock's call key is cached on plan so no
+// MySQL recording is decoded twice in the set.
+func resolveOnDiskMySQLPreparedCallKeysCtx(ctx context.Context, plan *exactPlan, lookup map[string]mockDisplayInfo) error {
 	if len(lookup) == 0 {
-		return
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var names []string
+	var views []*models.OnDiskView
+	for name, info := range lookup {
+		if info.protocol != string(models.MySQL) || info.onDisk == nil {
+			continue
+		}
+		names = append(names, name)
+		views = append(views, info.onDisk)
+	}
+	if len(views) == 0 {
+		return nil
+	}
+	infos, err := models.LoadOnDiskMySQLPreparedInfoBatch(ctx, views)
+	if err != nil {
+		return err
 	}
 	type stmtRef struct {
 		connID string
@@ -9279,54 +9303,63 @@ func resolveOnDiskMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo) {
 	var ambigConn map[stmtRef]bool
 	var byID map[uint32]string
 	var ambigID map[uint32]bool
-	var execNames []string
-	var execRefs []stmtRef
-	for name, info := range lookup {
-		if info.protocol != string(models.MySQL) || info.onDisk == nil {
-			continue
-		}
-		connID, stmtID, sqlText, isPrep, isExec := info.onDisk.MySQLPreparedStmtInfo()
-		if isPrep && stmtID != 0 && sqlText != "" {
+	var execIndices []int
+	for i, rec := range infos {
+		if rec.IsPrepare && rec.StmtID != 0 && rec.SQLText != "" {
 			if byConn == nil {
 				byConn = make(map[stmtRef]string)
 				ambigConn = make(map[stmtRef]bool)
 				byID = make(map[uint32]string)
 				ambigID = make(map[uint32]bool)
 			}
-			ref := stmtRef{connID: connID, stmtID: stmtID}
-			if prev, exists := byConn[ref]; exists && prev != sqlText {
+			ref := stmtRef{connID: rec.ConnID, stmtID: rec.StmtID}
+			if prev, exists := byConn[ref]; exists && prev != rec.SQLText {
 				ambigConn[ref] = true
 			} else {
-				byConn[ref] = sqlText
+				byConn[ref] = rec.SQLText
 			}
-			if prev, exists := byID[stmtID]; exists && prev != sqlText {
-				ambigID[stmtID] = true
+			if prev, exists := byID[rec.StmtID]; exists && prev != rec.SQLText {
+				ambigID[rec.StmtID] = true
 			} else {
-				byID[stmtID] = sqlText
+				byID[rec.StmtID] = rec.SQLText
 			}
-		} else if isExec && stmtID != 0 && info.callKey == "" {
-			execNames = append(execNames, name)
-			execRefs = append(execRefs, stmtRef{connID: connID, stmtID: stmtID})
+		} else if rec.IsExecute && rec.StmtID != 0 && lookup[names[i]].callKey == "" {
+			execIndices = append(execIndices, i)
+		}
+		if plan != nil && (!rec.IsExecute || rec.StmtID == 0) {
+			if plan.callKeyCache == nil {
+				plan.callKeyCache = make(map[string]string, len(names))
+			}
+			plan.callKeyCache[names[i]] = rec.CallKey
 		}
 	}
-	if len(byConn) == 0 || len(execNames) == 0 {
-		return
-	}
-	for i, name := range execNames {
-		ref := execRefs[i]
+	for _, idx := range execIndices {
+		name := names[idx]
+		rec := infos[idx]
+		ref := stmtRef{connID: rec.ConnID, stmtID: rec.StmtID}
 		var sqlText string
-		if !ambigConn[ref] {
-			sqlText = byConn[ref]
+		if len(byConn) > 0 {
+			if !ambigConn[ref] {
+				sqlText = byConn[ref]
+			}
+			if sqlText == "" && ref.connID == "" && !ambigConn[ref] && !ambigID[ref.stmtID] {
+				sqlText = byID[ref.stmtID]
+			}
 		}
-		if sqlText == "" && ref.connID == "" && !ambigConn[ref] && !ambigID[ref.stmtID] {
-			sqlText = byID[ref.stmtID]
+		key := models.MySQLStmtExecuteKey(sqlText)
+		if plan != nil {
+			if plan.callKeyCache == nil {
+				plan.callKeyCache = make(map[string]string, len(names))
+			}
+			plan.callKeyCache[name] = key
 		}
-		if key := models.MySQLStmtExecuteKey(sqlText); key != "" {
+		if key != "" {
 			info := lookup[name]
 			info.callKey = key
 			lookup[name] = info
 		}
 	}
+	return nil
 }
 
 // addMockDisplayInfo adds each mock's display info to the lookup, keyed by

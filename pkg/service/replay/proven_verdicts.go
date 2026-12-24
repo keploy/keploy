@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strconv"
@@ -104,10 +105,14 @@ func failTestsWithMisses(results []models.TestResult) []string {
 }
 
 func failTestsWithMissesForPlan(plan *exactPlan, results []models.TestResult, consumers map[string][]string, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) []string {
-	return failTestsWithMissesForPlanWith(plan, results, consumers, totalConsumed, lookup, provenswitch.ExactMatching())
+	return failTestsWithMissesForPlanWithCtx(context.Background(), plan, results, consumers, totalConsumed, lookup, provenswitch.ExactMatching())
 }
 
 func failTestsWithMissesForPlanWith(plan *exactPlan, results []models.TestResult, consumers map[string][]string, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo, exactMatching bool) []string {
+	return failTestsWithMissesForPlanWithCtx(context.Background(), plan, results, consumers, totalConsumed, lookup, exactMatching)
+}
+
+func failTestsWithMissesForPlanWithCtx(ctx context.Context, plan *exactPlan, results []models.TestResult, consumers map[string][]string, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo, exactMatching bool) []string {
 	if !provenswitch.On() && !exactMatching {
 		return nil
 	}
@@ -133,7 +138,7 @@ func failTestsWithMissesForPlanWith(plan *exactPlan, results []models.TestResult
 		if provenswitch.On() {
 			fail = dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0
 		} else if len(r.FailureInfo.UnmatchedCalls) > 0 {
-			fail = recordedValueMismatchCountWith(plan, r.TestCaseID, r.FailureInfo.UnmatchedCalls, consumed, lookup) > 0
+			fail = recordedValueMismatchCountWithCtx(ctx, plan, r.TestCaseID, r.FailureInfo.UnmatchedCalls, consumed, lookup) > 0
 		}
 		if fail {
 			r.Status = models.TestStatusFailed
@@ -152,6 +157,10 @@ func failTestsWithMissesForPlanWith(plan *exactPlan, results []models.TestResult
 //  3. exactly one such free owned recording of the same call is left,
 //  4. an unexcused non-changing value differs on that counterpart.
 func recordedValueMismatchCountForTest(plan *exactPlan, testName string, calls []models.UnmatchedCall, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) int {
+	return recordedValueMismatchCountForTestCtx(context.Background(), plan, testName, calls, totalConsumed, lookup)
+}
+
+func recordedValueMismatchCountForTestCtx(ctx context.Context, plan *exactPlan, testName string, calls []models.UnmatchedCall, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) int {
 	if plan == nil || len(calls) == 0 {
 		return 0
 	}
@@ -162,7 +171,7 @@ func recordedValueMismatchCountForTest(plan *exactPlan, testName string, calls [
 		_, ok := totalConsumed[name]
 		return ok
 	}
-	return recordedValueMismatchCountWith(plan, testName, calls, consumed, lookup)
+	return recordedValueMismatchCountWithCtx(ctx, plan, testName, calls, consumed, lookup)
 }
 
 // counterpartDisplayKey returns the canonical recorded-request call key for
@@ -176,30 +185,116 @@ func counterpartDisplayKey(name string, lookup map[string]mockDisplayInfo) strin
 	return info.callKeyOf()
 }
 
+// canShareCallKeyProtocol reports whether a recording with lookup protocol
+// could produce a canonical call key matching closestKey's protocol prefix.
+// Unknown or generic protocols return true so no valid match is ever skipped.
+func canShareCallKeyProtocol(closestKey, protocol string) bool {
+	if protocol == "" {
+		return true
+	}
+	sep := strings.IndexByte(closestKey, '|')
+	if sep <= 0 {
+		return true
+	}
+	prefix := closestKey[:sep]
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "http":
+		return prefix == "http" || prefix == "sqs"
+	case "http2":
+		return prefix == "http2" || prefix == "sqs"
+	case "grpc":
+		return prefix == "grpc"
+	case "mysql":
+		return prefix == "mysql"
+	case "postgres", "postgresv2", "postgresv3":
+		return prefix == "postgres"
+	case "mongo":
+		return prefix == "mongo"
+	case "redis":
+		return prefix == "redis"
+	case "kafka":
+		return prefix == "kafka"
+	case "sqs":
+		return prefix == "sqs" || prefix == "http" || prefix == "http2"
+	case "pulsar":
+		return prefix == "pulsar"
+	default:
+		return true
+	}
+}
+
 func recordedValueMismatchCountWith(plan *exactPlan, testName string, calls []models.UnmatchedCall, isConsumed func(string) bool, lookup map[string]mockDisplayInfo) int {
+	return recordedValueMismatchCountWithCtx(context.Background(), plan, testName, calls, isConsumed, lookup)
+}
+
+func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, testName string, calls []models.UnmatchedCall, isConsumed func(string) bool, lookup map[string]mockDisplayInfo) int {
 	if plan == nil || len(calls) == 0 {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return 0
 	}
 	if plan.isConcurrentTest(testName) {
 		return 0
 	}
-	n := 0
-	keyFor := func(name string) string {
-		k := counterpartDisplayKey(name, lookup)
-		if k == "" && !plan.onDiskMySQLPreparedResolved {
-			if info, ok := lookup[name]; ok && info.protocol == string(models.MySQL) && info.onDisk != nil {
-				_, stmtID, _, _, isExec := info.onDisk.MySQLPreparedStmtInfo()
-				if !isExec || stmtID == 0 {
-					return ""
-				}
-				plan.onDiskMySQLPreparedResolved = true
-				resolveOnDiskMySQLPreparedCallKeys(lookup)
-				k = counterpartDisplayKey(name, lookup)
+	cacheKey := func(name, key string) {
+		if plan.callKeyCache == nil {
+			plan.callKeyCache = make(map[string]string)
+		}
+		plan.callKeyCache[name] = key
+	}
+	resolveMySQLPreparedOnce := func() error {
+		if plan.onDiskMySQLPreparedResolved {
+			return nil
+		}
+		if err := resolveOnDiskMySQLPreparedCallKeysCtx(ctx, plan, lookup); err != nil {
+			return err
+		}
+		plan.onDiskMySQLPreparedResolved = true
+		return nil
+	}
+	closestKeyOf := func(name string) (string, error) {
+		if plan.callKeyCache != nil {
+			if k, ok := plan.callKeyCache[name]; ok {
+				return k, nil
 			}
 		}
-		return k
+		info, ok := lookup[name]
+		if !ok {
+			return "", nil
+		}
+		if info.callKey != "" {
+			cacheKey(name, info.callKey)
+			return info.callKey, nil
+		}
+		if info.onDisk == nil {
+			cacheKey(name, "")
+			return "", nil
+		}
+		res, err := info.onDisk.CallKeyContext(ctx)
+		if err != nil {
+			return "", err
+		}
+		if res.NeedsMySQLPrepared {
+			if !plan.onDiskMySQLPreparedResolved {
+				if err := resolveMySQLPreparedOnce(); err != nil {
+					return "", err
+				}
+			}
+			return plan.callKeyCache[name], nil
+		}
+		cacheKey(name, res.Key)
+		return res.Key, nil
 	}
+	const onDiskKeyBatchSize = 64
+	n := 0
 	for _, c := range dataPlaneCalls(calls) {
+		if ctx.Err() != nil {
+			return 0
+		}
 		if c.ClosestMock == "" || c.ClosestOnAnotherRoute || c.NotOwned || c.Earlier != "" || c.Concurrent != nil {
 			continue
 		}
@@ -214,46 +309,117 @@ func recordedValueMismatchCountWith(plan *exactPlan, testName string, calls []mo
 		if !plan.isOwnedByTest(testName, c.ClosestMock) || plan.isWorker(c.ClosestMock) || isConsumed(c.ClosestMock) {
 			continue
 		}
-		// Condition (b): exactly one free owned recording of the same call is
-		// left for this test. When no canonical call key can be built from the
-		// recorded request (closestKey == ""), keep as report notice, never red.
-		closestKey := keyFor(c.ClosestMock)
-		if closestKey == "" {
-			continue
-		}
-		freeSameCall := 0
-		for _, mn := range plan.owned[testName] {
-			if mn == "" || plan.isWorker(mn) || isConsumed(mn) {
-				continue
-			}
-			if keyFor(mn) == closestKey {
-				freeSameCall++
-				if freeSameCall > 1 {
-					break
-				}
-			}
-		}
-		if freeSameCall != 1 {
-			continue
-		}
+		// Check phase and field differences BEFORE building any call key so
+		// calls that can never turn red never decode on-disk payloads.
 		switch c.MatchPhase {
 		case models.MatchPhaseVariable:
 			// The parser's variable stage already identified the single
 			// recorded counterpart and proved a tracked variable failed.
-			n++
-			continue
 		case models.MatchPhaseBody, models.MatchPhaseStrict:
+			// Truncated FieldDiffs (report cap maxFieldDiffs = 25) or empty
+			// field-diff evidence -> unclear, keep as notice without failing.
+			if len(c.FieldDiffs) >= 25 || (len(c.FieldDiffs) == 0 && len(c.Differs) == 0) {
+				continue
+			}
+			if !hasUnexcusedCounterpartValueDiff(c) {
+				continue
+			}
 		default:
 			// no_mocks, no_schema_candidates, no_match (exhausted),
 			// protocol_error, no_request, or unspecified phase -> unclear.
 			continue
 		}
-		// Truncated FieldDiffs (report cap maxFieldDiffs = 25) or empty
-		// field-diff evidence -> unclear, keep as notice without failing.
-		if len(c.FieldDiffs) >= 25 || (len(c.FieldDiffs) == 0 && len(c.Differs) == 0) {
+		// Condition (b): exactly one free owned recording of the same call is
+		// left for this test. When no canonical call key can be built from the
+		// recorded request (closestKey == ""), keep as report notice, never red.
+		closestKey, err := closestKeyOf(c.ClosestMock)
+		if err != nil {
+			return 0
+		}
+		if closestKey == "" {
 			continue
 		}
-		if !hasUnexcusedCounterpartValueDiff(c) {
+		freeSameCall := 0
+		var uncachedNames []string
+		var uncachedViews []*models.OnDiskView
+		for _, mn := range plan.owned[testName] {
+			if mn == "" || plan.isWorker(mn) || isConsumed(mn) {
+				continue
+			}
+			if mn == c.ClosestMock {
+				freeSameCall++
+				if freeSameCall > 1 {
+					break
+				}
+				continue
+			}
+			if plan.callKeyCache != nil {
+				if k, ok := plan.callKeyCache[mn]; ok {
+					if k == closestKey {
+						freeSameCall++
+						if freeSameCall > 1 {
+							break
+						}
+					}
+					continue
+				}
+			}
+			info, ok := lookup[mn]
+			if !ok {
+				continue
+			}
+			if info.callKey != "" {
+				cacheKey(mn, info.callKey)
+				if info.callKey == closestKey {
+					freeSameCall++
+					if freeSameCall > 1 {
+						break
+					}
+				}
+				continue
+			}
+			if info.onDisk == nil {
+				cacheKey(mn, "")
+				continue
+			}
+			if !canShareCallKeyProtocol(closestKey, info.protocol) {
+				continue
+			}
+			uncachedNames = append(uncachedNames, mn)
+			uncachedViews = append(uncachedViews, info.onDisk)
+		}
+		for start := 0; freeSameCall <= 1 && start < len(uncachedNames); start += onDiskKeyBatchSize {
+			end := start + onDiskKeyBatchSize
+			if end > len(uncachedNames) {
+				end = len(uncachedNames)
+			}
+			results, err := models.LoadOnDiskCallKeysBatch(ctx, uncachedViews[start:end])
+			if err != nil {
+				return 0
+			}
+			for j, res := range results {
+				mn := uncachedNames[start+j]
+				var k string
+				if res.NeedsMySQLPrepared {
+					if !plan.onDiskMySQLPreparedResolved {
+						if err := resolveMySQLPreparedOnce(); err != nil {
+							return 0
+						}
+					}
+					k = plan.callKeyCache[mn]
+				} else {
+					k = res.Key
+					cacheKey(mn, k)
+				}
+				if k == closestKey {
+					freeSameCall++
+					if freeSameCall > 1 {
+						break
+					}
+				}
+			}
+		}
+		if freeSameCall != 1 {
 			continue
 		}
 		n++
