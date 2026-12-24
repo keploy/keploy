@@ -364,17 +364,399 @@ func isNonCompactPlainDate(s string) bool {
 	return dk != plainDateNone && dk != plainDateCompact
 }
 
+func daysInCalendarMonth(y, m int) int {
+	switch m {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (y%4 == 0 && y%100 != 0) || y%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 0
+	}
+}
+
+func isValidCalendarYMD(y, m, d int) bool {
+	return y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= daysInCalendarMonth(y, m)
+}
+
+func parseSmallASCIIInt(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 4 {
+		return 0, false
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int(c-'0')
+	}
+	return v, true
+}
+
+// isAdditionalNumericDate recognizes slash/dash/dot numeric calendar dates
+// (padded or unpadded, e.g. 1/2/2027, 12/25/2026, 25-12-2026, 2026/12/25,
+// 1.2.2027) with strict calendar bounds so recorded KnownSet skips them
+// without changing MatchTimestamp.
+func isAdditionalNumericDate(s string) bool {
+	if len(s) < 8 || len(s) > 10 {
+		return false
+	}
+	var sep byte
+	idx1, idx2 := -1, -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '/' || c == '-' || c == '.' {
+			if idx1 < 0 {
+				sep = c
+				idx1 = i
+			} else if idx2 < 0 {
+				if c != sep {
+					return false
+				}
+				idx2 = i
+			} else {
+				return false
+			}
+		} else if c < '0' || c > '9' {
+			return false
+		}
+	}
+	if idx1 <= 0 || idx2 <= idx1+1 || idx2 >= len(s)-1 {
+		return false
+	}
+	p0, p1, p2 := s[:idx1], s[idx1+1:idx2], s[idx2+1:]
+	n0, ok0 := parseSmallASCIIInt(p0)
+	n1, ok1 := parseSmallASCIIInt(p1)
+	n2, ok2 := parseSmallASCIIInt(p2)
+	if !ok0 || !ok1 || !ok2 {
+		return false
+	}
+	if len(p0) == 4 && (len(p1) == 1 || len(p1) == 2) && (len(p2) == 1 || len(p2) == 2) {
+		return isValidCalendarYMD(n0, n1, n2)
+	}
+	if (len(p0) == 1 || len(p0) == 2) && (len(p1) == 1 || len(p1) == 2) && len(p2) == 4 {
+		return isValidCalendarYMD(n2, n0, n1) || isValidCalendarYMD(n2, n1, n0)
+	}
+	return false
+}
+
+func isKnownSetSkippedDate(s string) bool {
+	return isNonCompactPlainDate(s) || isAdditionalNumericDate(s)
+}
+
+func matchConsistentClock(recAt, now time.Time, extraLoc *time.Location, pred func(recT, liveT time.Time) bool) bool {
+	if pred(recAt.UTC(), now.UTC()) {
+		return true
+	}
+	recLoc := recAt.Location()
+	if recLoc != nil && recLoc != time.UTC {
+		if pred(recAt.In(recLoc), now.In(recLoc)) {
+			return true
+		}
+	}
+	if extraLoc != nil && extraLoc != time.UTC && extraLoc != recLoc {
+		if pred(recAt.In(extraLoc), now.In(extraLoc)) {
+			return true
+		}
+	}
+	for _, loc := range commonUTCOffsets {
+		if loc == time.UTC {
+			continue
+		}
+		if pred(recAt.In(loc), now.In(loc)) {
+			return true
+		}
+	}
+	if recLoc != now.Location() && pred(recAt, now) {
+		return true
+	}
+	return false
+}
+
 func isPlainDateTodayConsistent(recDate, liveDate string, kind plainDateFmt, recAt, now time.Time, extraLoc *time.Location) bool {
 	layout := kind.layout()
 	if layout == "" {
 		return false
 	}
-	for _, loc := range candidateTimezonesWithOffsets(recAt.Location(), extraLoc) {
-		if strings.EqualFold(recDate, recAt.In(loc).Format(layout)) && strings.EqualFold(liveDate, now.In(loc).Format(layout)) {
+	return matchConsistentClock(recAt, now, extraLoc, func(recT, liveT time.Time) bool {
+		return strings.EqualFold(recDate, recT.Format(layout)) && strings.EqualFold(liveDate, liveT.Format(layout))
+	})
+}
+
+var additionalNumericDateLayouts = [9]string{
+	"1/2/2006",
+	"01/02/2006",
+	"2/1/2006",
+	"2-1-2006",
+	"02-01-2006",
+	"2006/01/02",
+	"2006/1/2",
+	"2.1.2006",
+	"2006.1.2",
+}
+
+type calendarYMD struct {
+	y int
+	m time.Month
+	d int
+}
+
+type calendarYMDPair struct {
+	rec  calendarYMD
+	live calendarYMD
+}
+
+// collectConsistentClockDayPairs returns the deduplicated set of
+// (recDay, liveDay) calendar dates observed across UTC, recAt's zone,
+// extraLoc, and all commonUTCOffsets (at most a handful of distinct pairs).
+func collectConsistentClockDayPairs(recAt, now time.Time, extraLoc *time.Location) []calendarYMDPair {
+	if recAt.IsZero() || now.IsZero() {
+		return nil
+	}
+	var pairs [8]calendarYMDPair
+	n := 0
+	add := func(recT, liveT time.Time) {
+		p := calendarYMDPair{
+			rec:  calendarYMD{recT.Year(), recT.Month(), recT.Day()},
+			live: calendarYMD{liveT.Year(), liveT.Month(), liveT.Day()},
+		}
+		for i := 0; i < n; i++ {
+			if pairs[i] == p {
+				return
+			}
+		}
+		if n < len(pairs) {
+			pairs[n] = p
+			n++
+		}
+	}
+	add(recAt.UTC(), now.UTC())
+	recLoc := recAt.Location()
+	if recLoc != nil && recLoc != time.UTC {
+		add(recAt.In(recLoc), now.In(recLoc))
+	}
+	if extraLoc != nil && extraLoc != time.UTC && extraLoc != recLoc {
+		add(recAt.In(extraLoc), now.In(extraLoc))
+	}
+	for _, loc := range commonUTCOffsets {
+		if loc == time.UTC {
+			continue
+		}
+		add(recAt.In(loc), now.In(loc))
+	}
+	if recLoc != now.Location() {
+		add(recAt, now)
+	}
+	out := make([]calendarYMDPair, n)
+	copy(out, pairs[:n])
+	return out
+}
+
+type todayDatePairKey struct {
+	rec  string
+	live string
+}
+
+type todayDatePairCache struct {
+	ready     bool
+	recAt     time.Time
+	now       time.Time
+	extraLoc  *time.Location
+	fieldName string
+	pairs     map[todayDatePairKey]struct{}
+	recToLive map[string][]string
+}
+
+var plainDateTodayLayouts = [6]string{
+	"2006-01-02",
+	"02/01/2006",
+	"2006.01.02",
+	"02.01.2006",
+	"02-Jan-2006",
+	"2006-Jan-02",
+}
+
+func (c *todayDatePairCache) init() {
+	c.ready = true
+	dayPairs := collectConsistentClockDayPairs(c.recAt, c.now, c.extraLoc)
+	if len(dayPairs) == 0 {
+		return
+	}
+	allowCompact := !isNonCalendarFieldName(c.fieldName)
+	c.pairs = make(map[todayDatePairKey]struct{}, len(dayPairs)*16)
+	c.recToLive = make(map[string][]string, len(dayPairs)*16)
+	addPair := func(rs, ls string) {
+		k := todayDatePairKey{rec: rs, live: ls}
+		if _, dup := c.pairs[k]; dup {
+			return
+		}
+		c.pairs[k] = struct{}{}
+		c.recToLive[rs] = append(c.recToLive[rs], ls)
+	}
+	for _, dp := range dayPairs {
+		rt := time.Date(dp.rec.y, dp.rec.m, dp.rec.d, 0, 0, 0, 0, time.UTC)
+		lt := time.Date(dp.live.y, dp.live.m, dp.live.d, 0, 0, 0, 0, time.UTC)
+		for _, layout := range plainDateTodayLayouts {
+			addPair(strings.ToLower(rt.Format(layout)), strings.ToLower(lt.Format(layout)))
+		}
+		if allowCompact {
+			addPair(rt.Format("20060102"), lt.Format("20060102"))
+		}
+		for _, layout := range additionalNumericDateLayouts {
+			addPair(rt.Format(layout), lt.Format(layout))
+		}
+	}
+}
+
+func (c *todayDatePairCache) matchPair(recVal, liveVal string) bool {
+	if c.recAt.IsZero() || c.now.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > 11 || len(liveVal) > 11 {
+		return false
+	}
+	if !c.ready {
+		c.init()
+	}
+	if len(c.pairs) == 0 {
+		return false
+	}
+	_, ok := c.pairs[todayDatePairKey{rec: strings.ToLower(recVal), live: strings.ToLower(liveVal)}]
+	return ok
+}
+
+func (c *todayDatePairCache) matchEmbedded(sub, otherVal string) bool {
+	if c.recAt.IsZero() || c.now.IsZero() || len(sub) < 8 || len(sub) > 11 {
+		return false
+	}
+	if !c.ready {
+		c.init()
+	}
+	lives := c.recToLive[strings.ToLower(sub)]
+	for _, lv := range lives {
+		if containsBoundedDateToken(otherVal, lv, true) {
 			return true
 		}
 	}
 	return false
+}
+
+// isBothTodayPlainDatePair reports whether recVal and liveVal share a valid
+// plain calendar date format and equal today of opts.RecordedAt and now under
+// one consistent timezone. Compact YYYYMMDD dates are excluded for non-calendar
+// field names.
+func isBothTodayPlainDatePair(recVal, liveVal string, opts Options) bool {
+	if opts.RecordedAt.IsZero() || len(recVal) < 8 || len(liveVal) < 8 || len(recVal) > 11 || len(liveVal) > 11 {
+		return false
+	}
+	origNowLoc := time.Local
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
+	}
+	dayPairs := collectConsistentClockDayPairs(opts.RecordedAt, now, origNowLoc)
+	if len(dayPairs) == 0 {
+		return false
+	}
+	recDK := plainDateKind(recVal)
+	liveDK := plainDateKind(liveVal)
+	if recDK != plainDateNone && recDK == liveDK {
+		if recDK == plainDateCompact && isNonCalendarFieldName(opts.FieldName) {
+			return false
+		}
+		if layout := recDK.layout(); layout != "" {
+			for _, dp := range dayPairs {
+				rt := time.Date(dp.rec.y, dp.rec.m, dp.rec.d, 0, 0, 0, 0, time.UTC)
+				lt := time.Date(dp.live.y, dp.live.m, dp.live.d, 0, 0, 0, 0, time.UTC)
+				if strings.EqualFold(recVal, rt.Format(layout)) && strings.EqualFold(liveVal, lt.Format(layout)) {
+					return true
+				}
+			}
+		}
+		// Only 02/01/2006 (plainDateDMY) overlaps with additionalNumericDateLayouts
+		// (US 01/02/2006 when day <= 12).
+		if recDK != plainDateDMY {
+			return false
+		}
+	}
+	if !isAdditionalNumericDate(recVal) || !isAdditionalNumericDate(liveVal) {
+		return false
+	}
+	for _, dp := range dayPairs {
+		rt := time.Date(dp.rec.y, dp.rec.m, dp.rec.d, 0, 0, 0, 0, time.UTC)
+		lt := time.Date(dp.live.y, dp.live.m, dp.live.d, 0, 0, 0, 0, time.UTC)
+		for _, layout := range additionalNumericDateLayouts {
+			if recVal == rt.Format(layout) && liveVal == lt.Format(layout) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseCompactCalendarDate(s string) (time.Time, bool) {
+	if len(s) != 8 || !isAllDigits(s) {
+		return time.Time{}, false
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	m := int(s[4]-'0')*10 + int(s[5]-'0')
+	d := int(s[6]-'0')*10 + int(s[7]-'0')
+	if !isValidCalendarYMD(y, m, d) {
+		return time.Time{}, false
+	}
+	return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC), true
+}
+
+func isCompactDateWithinWindow(s string, clock time.Time, maxWindow time.Duration) bool {
+	if clock.IsZero() {
+		return false
+	}
+	dt, ok := parseCompactCalendarDate(s)
+	if !ok {
+		return false
+	}
+	cu := clock.UTC()
+	clockDay := time.Date(cu.Year(), cu.Month(), cu.Day(), 0, 0, 0, 0, time.UTC)
+	return withinDuration(dt.Sub(clockDay), maxWindow)
+}
+
+func isCompactYearMonthWithinWindow(s string, clock time.Time, maxMonths int) bool {
+	if clock.IsZero() {
+		return false
+	}
+	y, m, ok := parseCompactYearMonth(s)
+	if !ok {
+		return false
+	}
+	cu := clock.UTC()
+	diff := (y*12 + m - 1) - (cu.Year()*12 + int(cu.Month()) - 1)
+	return diff >= -maxMonths && diff <= maxMonths
+}
+
+// isRecentCompactDatePair reports whether recVal and liveVal are two valid
+// YYYYMMDD calendar dates each within 400 days of their own clock (RecordedAt
+// and Now), for every field name not excluded as a non-calendar field.
+func isRecentCompactDatePair(recVal, liveVal string, opts Options) bool {
+	if len(recVal) != 8 || len(liveVal) != 8 || opts.RecordedAt.IsZero() {
+		return false
+	}
+	if !isAllDigits(recVal) || !isAllDigits(liveVal) {
+		return false
+	}
+	if isNonCalendarFieldName(opts.FieldName) {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return isCompactDateWithinWindow(recVal, opts.RecordedAt, MaxRelativeTimeOffset) &&
+		isCompactDateWithinWindow(liveVal, now, MaxRelativeTimeOffset)
 }
 
 func parseYearMonth(s string) (year, month int, sep byte, ok bool) {
@@ -400,6 +782,1045 @@ func isYearMonthPair(recVal, liveVal string) bool {
 	_, _, rSep, ok1 := parseYearMonth(recVal)
 	_, _, lSep, ok2 := parseYearMonth(liveVal)
 	return ok1 && ok2 && rSep == lSep
+}
+
+func parseCalendarYear(s string) (int, bool) {
+	if len(s) != 4 || !isAllDigits(s) {
+		return 0, false
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	if y < 1900 || y > 2150 {
+		return 0, false
+	}
+	return y, true
+}
+
+func parseCompactYearMonth(s string) (year, month int, ok bool) {
+	if len(s) != 6 || !isAllDigits(s) {
+		return 0, 0, false
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	m := int(s[4]-'0')*10 + int(s[5]-'0')
+	if y < 1900 || y > 2150 || m < 1 || m > 12 {
+		return 0, 0, false
+	}
+	return y, m, true
+}
+
+func parseCompactYearWeek(s string) (year, week int, ok bool) {
+	if len(s) != 6 || !isAllDigits(s) {
+		return 0, 0, false
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	w := int(s[4]-'0')*10 + int(s[5]-'0')
+	if y < 1900 || y > 2150 || w < 0 || w > 53 {
+		return 0, 0, false
+	}
+	return y, w, true
+}
+
+func parseYearQuarter(s string) (year, quarter int, sep, qChar byte, ok bool) {
+	var qPos int
+	switch len(s) {
+	case 6:
+		sep = 0
+		qPos = 4
+	case 7:
+		sep = s[4]
+		if sep != '-' && sep != '/' && sep != '_' {
+			return 0, 0, 0, 0, false
+		}
+		qPos = 5
+	default:
+		return 0, 0, 0, 0, false
+	}
+	if !isAllDigits(s[:4]) {
+		return 0, 0, 0, 0, false
+	}
+	qChar = s[qPos]
+	if qChar != 'Q' && qChar != 'q' {
+		return 0, 0, 0, 0, false
+	}
+	qd := s[qPos+1]
+	if qd < '1' || qd > '4' {
+		return 0, 0, 0, 0, false
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	if y < 1900 || y > 2150 {
+		return 0, 0, 0, 0, false
+	}
+	return y, int(qd - '0'), sep, qChar, true
+}
+
+func parseYearISOWeek(s string) (year, week int, sep, wChar byte, ok bool) {
+	var wPos int
+	switch len(s) {
+	case 7:
+		sep = 0
+		wPos = 4
+	case 8:
+		sep = s[4]
+		if sep != '-' && sep != '/' && sep != '_' {
+			return 0, 0, 0, 0, false
+		}
+		wPos = 5
+	default:
+		return 0, 0, 0, 0, false
+	}
+	if !isAllDigits(s[:4]) || !isAllDigits(s[wPos+1:]) {
+		return 0, 0, 0, 0, false
+	}
+	wChar = s[wPos]
+	if wChar != 'W' && wChar != 'w' {
+		return 0, 0, 0, 0, false
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	w := int(s[wPos+1]-'0')*10 + int(s[wPos+2]-'0')
+	if y < 1900 || y > 2150 || w < 0 || w > 53 {
+		return 0, 0, 0, 0, false
+	}
+	return y, w, sep, wChar, true
+}
+
+func parseBareCalendarInt(s string, minVal, maxVal int) (int, bool) {
+	if len(s) < 1 || len(s) > 2 || !isAllDigits(s) {
+		return 0, false
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		v = v*10 + int(s[i]-'0')
+	}
+	if v < minVal || v > maxVal {
+		return 0, false
+	}
+	return v, true
+}
+
+type bareQuarterStyle uint8
+
+const (
+	bareQuarterNone bareQuarterStyle = iota
+	bareQuarterDigit
+	bareQuarterUpperQ
+	bareQuarterLowerQ
+)
+
+func parseBareQuarter(s string) (int, bareQuarterStyle) {
+	if len(s) == 1 && s[0] >= '1' && s[0] <= '4' {
+		return int(s[0] - '0'), bareQuarterDigit
+	}
+	if len(s) == 2 && s[1] >= '1' && s[1] <= '4' {
+		if s[0] == 'Q' {
+			return int(s[1] - '0'), bareQuarterUpperQ
+		}
+		if s[0] == 'q' {
+			return int(s[1] - '0'), bareQuarterLowerQ
+		}
+	}
+	return 0, bareQuarterNone
+}
+
+type monthNameStyle uint8
+
+const (
+	monthStyleNone monthNameStyle = iota
+	monthStyleFull
+	monthStyleAbbrev
+	monthStyleMayBoth
+)
+
+type monthCaseStyle uint8
+
+const (
+	monthCaseNone monthCaseStyle = iota
+	monthCaseTitle
+	monthCaseLower
+	monthCaseUpper
+)
+
+// parseEnglishMonthName parses a full or 3-letter English month name with zero
+// allocations and reports its month (1..12), length style, and casing style.
+func parseEnglishMonthName(s string) (int, monthNameStyle, monthCaseStyle, bool) {
+	n := len(s)
+	if n < 3 || n > 9 {
+		return 0, monthStyleNone, monthCaseNone, false
+	}
+	allLower, allUpper := true, true
+	titleCase := s[0] >= 'A' && s[0] <= 'Z'
+	var low [9]byte
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			allUpper = false
+			low[i] = c
+		} else if c >= 'A' && c <= 'Z' {
+			allLower = false
+			if i > 0 {
+				titleCase = false
+			}
+			low[i] = c + ('a' - 'A')
+		} else {
+			return 0, monthStyleNone, monthCaseNone, false
+		}
+	}
+	var cs monthCaseStyle
+	switch {
+	case allLower:
+		cs = monthCaseLower
+	case allUpper:
+		cs = monthCaseUpper
+	case titleCase:
+		cs = monthCaseTitle
+	default:
+		return 0, monthStyleNone, monthCaseNone, false
+	}
+	switch string(low[:n]) {
+	case "jan":
+		return 1, monthStyleAbbrev, cs, true
+	case "feb":
+		return 2, monthStyleAbbrev, cs, true
+	case "mar":
+		return 3, monthStyleAbbrev, cs, true
+	case "apr":
+		return 4, monthStyleAbbrev, cs, true
+	case "may":
+		return 5, monthStyleMayBoth, cs, true
+	case "jun":
+		return 6, monthStyleAbbrev, cs, true
+	case "jul":
+		return 7, monthStyleAbbrev, cs, true
+	case "aug":
+		return 8, monthStyleAbbrev, cs, true
+	case "sep":
+		return 9, monthStyleAbbrev, cs, true
+	case "oct":
+		return 10, monthStyleAbbrev, cs, true
+	case "nov":
+		return 11, monthStyleAbbrev, cs, true
+	case "dec":
+		return 12, monthStyleAbbrev, cs, true
+	case "january":
+		return 1, monthStyleFull, cs, true
+	case "february":
+		return 2, monthStyleFull, cs, true
+	case "march":
+		return 3, monthStyleFull, cs, true
+	case "april":
+		return 4, monthStyleFull, cs, true
+	case "june":
+		return 6, monthStyleFull, cs, true
+	case "july":
+		return 7, monthStyleFull, cs, true
+	case "august":
+		return 8, monthStyleFull, cs, true
+	case "september":
+		return 9, monthStyleFull, cs, true
+	case "october":
+		return 10, monthStyleFull, cs, true
+	case "november":
+		return 11, monthStyleFull, cs, true
+	case "december":
+		return 12, monthStyleFull, cs, true
+	default:
+		return 0, monthStyleNone, monthCaseNone, false
+	}
+}
+
+func isCalendarUnitWord(w string) bool {
+	switch w {
+	case "year", "quarter", "qtr", "month", "mm", "week", "day", "dd", "mday", "date", "period":
+		return true
+	}
+	return false
+}
+
+// isNonCalendarFieldName reports whether fieldName denotes a price, cost,
+// amount, total, limit, max, min, count, rate, qty, "per" before a calendar
+// unit, or an identifier ending in id, no, or number, where calendar period
+// and compact-date rules do not apply. A calendar unit directly before
+// "id"/"no"/"number" (e.g. month_id, period_id, monthNumber, week_no) or as
+// the last word after a metric qualifier (e.g. maxYear, minMonth, rate_month,
+// price_month, cost_month) remains a calendar field unless another
+// disqualifier such as "per" before a calendar unit applies.
+func isNonCalendarFieldName(fieldName string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	last := words[len(words)-1]
+	switch last {
+	case "id", "no", "number":
+		if len(words) < 2 || !isCalendarUnitWord(words[len(words)-2]) {
+			return true
+		}
+	}
+	for i, w := range words {
+		switch w {
+		case "price", "cost", "amount", "total", "limit", "count", "rate", "qty", "max", "min":
+			if !isCalendarUnitWord(last) {
+				return true
+			}
+		case "per":
+			if i+1 < len(words) && isCalendarUnitWord(words[i+1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type bareCalendarUnit uint8
+
+const (
+	bareCalendarUnitNone bareCalendarUnit = iota
+	bareCalendarUnitMonth
+	bareCalendarUnitDay
+	bareCalendarUnitWeek
+	bareCalendarUnitQuarter
+)
+
+func isCalendarIndexSuffix(w string) bool {
+	switch w {
+	case "num", "number", "no", "idx", "index":
+		return true
+	}
+	return false
+}
+
+func isCalendarShortUnitPrefix(w string) bool {
+	switch w {
+	case "date", "cal", "calendar", "birth", "dob", "exp", "expiry", "expiration",
+		"start", "end", "from", "to", "begin", "due", "bill", "billing", "invoice",
+		"report", "period", "fiscal", "tax", "pay", "payment", "issue", "issued",
+		"valid", "effective", "created", "updated", "event", "order", "ship",
+		"delivery", "run", "current", "target", "next", "prev", "previous", "last",
+		"local", "utc", "iso", "card", "month", "day", "year":
+		return true
+	}
+	return false
+}
+
+func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
+	if isNonCalendarFieldName(fieldName) {
+		return bareCalendarUnitNone
+	}
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return bareCalendarUnitNone
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return bareCalendarUnitNone
+	}
+	// Reject weekday compounds ("week_day", "weekDay", "week-day", "weekday").
+	for i, w := range words {
+		if w == "weekday" || w == "weekdays" {
+			return bareCalendarUnitNone
+		}
+		if w == "week" && i+1 < len(words) && words[i+1] == "day" {
+			return bareCalendarUnitNone
+		}
+	}
+	n := len(words)
+	effLen := n
+	if effLen >= 2 && isCalendarIndexSuffix(words[effLen-1]) {
+		effLen--
+	}
+	if effLen >= 3 && words[effLen-2] == "of" {
+		switch {
+		case words[effLen-3] == "day" && words[effLen-1] == "month":
+			return bareCalendarUnitDay
+		case words[effLen-3] == "day" && (words[effLen-1] == "week" || words[effLen-1] == "year"):
+			return bareCalendarUnitNone
+		case words[effLen-3] == "month" && words[effLen-1] == "year":
+			return bareCalendarUnitMonth
+		case words[effLen-3] == "week" && words[effLen-1] == "year":
+			return bareCalendarUnitWeek
+		case (words[effLen-3] == "quarter" || words[effLen-3] == "qtr") && words[effLen-1] == "year":
+			return bareCalendarUnitQuarter
+		}
+	}
+	last := words[effLen-1]
+	switch last {
+	case "month":
+		return bareCalendarUnitMonth
+	case "day", "mday":
+		return bareCalendarUnitDay
+	case "week":
+		return bareCalendarUnitWeek
+	case "quarter", "qtr":
+		return bareCalendarUnitQuarter
+	case "mm":
+		if effLen == n && (n == 1 || isCalendarShortUnitPrefix(words[n-2])) {
+			return bareCalendarUnitMonth
+		}
+	case "dd":
+		if effLen == n && (n == 1 || isCalendarShortUnitPrefix(words[n-2])) {
+			return bareCalendarUnitDay
+		}
+	}
+	return bareCalendarUnitNone
+}
+
+func calendarYearWeek(t time.Time) (int, int) {
+	jan1 := time.Date(t.Year(), time.January, 1, 0, 0, 0, 0, time.UTC)
+	return t.Year(), (t.YearDay()+int(jan1.Weekday())-1)/7 + 1
+}
+
+type weekConvention uint8
+
+const (
+	weekConvISO weekConvention = iota
+	weekConvJan1Sunday
+	weekConvStrftimeU  // first Sunday starts week 1, days before are week 0
+	weekConvMySQLMode0 // YEARWEEK(d, 0): week 0 rolls to previous year's last week
+	weekConvStrftimeW  // first Monday starts week 1, days before are week 0
+)
+
+var allWeekConventions = [5]weekConvention{
+	weekConvISO,
+	weekConvJan1Sunday,
+	weekConvStrftimeU,
+	weekConvMySQLMode0,
+	weekConvStrftimeW,
+}
+
+func yearWeekInConvention(t time.Time, conv weekConvention) (int, int) {
+	switch conv {
+	case weekConvISO:
+		return t.ISOWeek()
+	case weekConvJan1Sunday:
+		return calendarYearWeek(t)
+	case weekConvStrftimeU:
+		return t.Year(), (t.YearDay() + 6 - int(t.Weekday())) / 7
+	case weekConvMySQLMode0:
+		w := (t.YearDay() + 6 - int(t.Weekday())) / 7
+		if w == 0 {
+			prevDec31 := time.Date(t.Year()-1, time.December, 31, 0, 0, 0, 0, time.UTC)
+			return prevDec31.Year(), (prevDec31.YearDay() + 6 - int(prevDec31.Weekday())) / 7
+		}
+		return t.Year(), w
+	case weekConvStrftimeW:
+		monIdx := (int(t.Weekday()) + 6) % 7
+		return t.Year(), (t.YearDay() + 6 - monIdx) / 7
+	}
+	return 0, 0
+}
+
+func isFirstWeekOfYear(y, w, clockYear int, conv weekConvention) bool {
+	if y != clockYear {
+		return false
+	}
+	if w == 1 {
+		return true
+	}
+	if w == 0 && (conv == weekConvStrftimeU || conv == weekConvStrftimeW) {
+		jan1 := time.Date(clockYear, time.January, 1, 0, 0, 0, 0, time.UTC)
+		jy, jw := yearWeekInConvention(jan1, conv)
+		return jy == clockYear && jw == 0
+	}
+	return false
+}
+
+func isLastWeekOfYear(y, w, clockYear int, conv weekConvention) bool {
+	if y != clockYear {
+		return false
+	}
+	if conv == weekConvISO {
+		dec28 := time.Date(clockYear, time.December, 28, 0, 0, 0, 0, time.UTC)
+		ly, lw := dec28.ISOWeek()
+		return ly == y && lw == w
+	}
+	dec31 := time.Date(clockYear, time.December, 31, 0, 0, 0, 0, time.UTC)
+	ly, lw := yearWeekInConvention(dec31, conv)
+	return ly == y && lw == w
+}
+
+func isCompactYearWeekWithinWindow(s string, clock time.Time, maxWeeks int) bool {
+	if clock.IsZero() {
+		return false
+	}
+	y, w, ok := parseCompactYearWeek(s)
+	if !ok {
+		return false
+	}
+	cu := clock.UTC()
+	for _, conv := range allWeekConventions {
+		if w == 0 && (conv == weekConvStrftimeU || conv == weekConvStrftimeW) {
+			jan1 := time.Date(y, time.January, 1, 0, 0, 0, 0, time.UTC)
+			if withinDuration(jan1.Sub(cu), time.Duration(maxWeeks)*7*24*time.Hour) {
+				if sy, sw := yearWeekInConvention(jan1, conv); sy == y && sw == 0 {
+					return true
+				}
+			}
+			continue
+		}
+		curY, curW := yearWeekInConvention(cu, conv)
+		est := (y-curY)*52 + (w - curW)
+		lo, hi := est-4, est+4
+		if lo < -maxWeeks {
+			lo = -maxWeeks
+		}
+		if hi > maxWeeks {
+			hi = maxWeeks
+		}
+		for d := lo; d <= hi; d++ {
+			sy, sw := yearWeekInConvention(cu.AddDate(0, 0, d*7), conv)
+			if sy == y && sw == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchYearWeekPairInConv(recT, liveT time.Time, ry, rw, ly, lw int, conv weekConvention) bool {
+	const maxWeekOffset = 60
+	rcY, rcW := yearWeekInConvention(recT, conv)
+	lcY, lcW := yearWeekInConvention(liveT, conv)
+	if rcY == lcY && rcW == lcW {
+		return false
+	}
+	// Rule 1(b): both are the first week or both are the last week of their own clock's year.
+	if recT.Year() != liveT.Year() {
+		if (isFirstWeekOfYear(ry, rw, recT.Year(), conv) && isFirstWeekOfYear(ly, lw, liveT.Year(), conv)) ||
+			(isLastWeekOfYear(ry, rw, recT.Year(), conv) && isLastWeekOfYear(ly, lw, liveT.Year(), conv)) {
+			return true
+		}
+	}
+	// Rule 1(a): same week offset within [-60..+60] relative to their own clock.
+	est := (ry-rcY)*52 + (rw - rcW)
+	lo, hi := est-4, est+4
+	if lo < -maxWeekOffset {
+		lo = -maxWeekOffset
+	}
+	if hi > maxWeekOffset {
+		hi = maxWeekOffset
+	}
+	for d := lo; d <= hi; d++ {
+		rSy, rSw := yearWeekInConvention(recT.AddDate(0, 0, d*7), conv)
+		if rSy != ry || rSw != rw {
+			continue
+		}
+		lSy, lSw := yearWeekInConvention(liveT.AddDate(0, 0, d*7), conv)
+		if lSy == ly && lSw == lw {
+			return true
+		}
+	}
+	return false
+}
+
+func matchBareWeekPairInConv(recT, liveT time.Time, rw, lw int, conv weekConvention) bool {
+	const maxWeekOffset = 60
+	rcY, rcW := yearWeekInConvention(recT, conv)
+	lcY, lcW := yearWeekInConvention(liveT, conv)
+	if rcY == lcY && rcW == lcW {
+		return false
+	}
+	// Fast path for offset 0, -1, +1.
+	for _, d := range [3]int{0, -1, 1} {
+		_, rSw := yearWeekInConvention(recT.AddDate(0, 0, d*7), conv)
+		if rSw != rw {
+			continue
+		}
+		_, lSw := yearWeekInConvention(liveT.AddDate(0, 0, d*7), conv)
+		if lSw == lw {
+			return true
+		}
+	}
+	// Check offsets around rw-rcW, rw-rcW-52, and rw-rcW+52 within [-60..+60].
+	base := rw - rcW
+	for _, shift := range [3]int{0, -52, 52} {
+		est := base + shift
+		lo, hi := est-4, est+4
+		if lo < -maxWeekOffset {
+			lo = -maxWeekOffset
+		}
+		if hi > maxWeekOffset {
+			hi = maxWeekOffset
+		}
+		for d := lo; d <= hi; d++ {
+			if d >= -1 && d <= 1 {
+				continue
+			}
+			_, rSw := yearWeekInConvention(recT.AddDate(0, 0, d*7), conv)
+			if rSw != rw {
+				continue
+			}
+			_, lSw := yearWeekInConvention(liveT.AddDate(0, 0, d*7), conv)
+			if lSw == lw {
+				return true
+			}
+		}
+	}
+	// Rule 1(b) for variable-length final week across years (e.g. 52 vs 53).
+	if recT.Year() != liveT.Year() {
+		if isLastWeekOfYear(recT.Year(), rw, recT.Year(), conv) && isLastWeekOfYear(liveT.Year(), lw, liveT.Year(), conv) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCalendarPeriodClockPair checks the unified calendar-period rule across
+// years, compact/delimited year-months, quarters, weeks (ISO, Jan-1 Sunday,
+// MySQL mode 0, Python %U/%W including week 0), English month names, and bare
+// calendar units, respecting non-calendar field exclusions and the same-period
+// guard.
+func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	rLen, lLen := len(recVal), len(liveVal)
+	if rLen == 0 || lLen == 0 || rLen > 9 || lLen > 9 {
+		return false
+	}
+
+	origNowLoc := time.Local
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
+	}
+
+	// 1. 4-digit year ("2026" vs "2027", offset in [-10..+10]).
+	if rLen == 4 && lLen == 4 {
+		if ry, ok1 := parseCalendarYear(recVal); ok1 {
+			if ly, ok2 := parseCalendarYear(liveVal); ok2 {
+				if isNonCalendarFieldName(opts.FieldName) {
+					return false
+				}
+				return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+					if recT.Year() == liveT.Year() {
+						return false
+					}
+					off := ry - recT.Year()
+					return off >= -10 && off <= 10 && ly-liveT.Year() == off
+				})
+			}
+			return false
+		}
+	}
+
+	// 2. Compact YYYYMM (offset in [-24..+24] or first/last month of clock year)
+	//    and compact YYYYWW (offset in [-60..+60] or first/last week of clock year).
+	if rLen == 6 && lLen == 6 && isAllDigits(recVal) && isAllDigits(liveVal) {
+		if isNonCalendarFieldName(opts.FieldName) {
+			return false
+		}
+		if ry, rm, ok1 := parseCompactYearMonth(recVal); ok1 {
+			if ly, lm, ok2 := parseCompactYearMonth(liveVal); ok2 {
+				if matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+					rClockYM := recT.Year()*12 + (int(recT.Month()) - 1)
+					lClockYM := liveT.Year()*12 + (int(liveT.Month()) - 1)
+					if rClockYM == lClockYM {
+						return false
+					}
+					rOff := (ry*12 + rm - 1) - rClockYM
+					lOff := (ly*12 + lm - 1) - lClockYM
+					if rOff == lOff && rOff >= -24 && rOff <= 24 {
+						return true
+					}
+					if recT.Year() != liveT.Year() {
+						if (ry == recT.Year() && rm == 1 && ly == liveT.Year() && lm == 1) ||
+							(ry == recT.Year() && rm == 12 && ly == liveT.Year() && lm == 12) {
+							return true
+						}
+					}
+					return false
+				}) {
+					return true
+				}
+			}
+		}
+		if ry, rw, ok1 := parseCompactYearWeek(recVal); ok1 {
+			if ly, lw, ok2 := parseCompactYearWeek(liveVal); ok2 {
+				return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+					for _, conv := range allWeekConventions {
+						if matchYearWeekPairInConv(recT, liveT, ry, rw, ly, lw, conv) {
+							return true
+						}
+					}
+					return false
+				})
+			}
+		}
+		return false
+	}
+
+	// 2b. Delimited YYYY-MM / YYYY/MM / YYYY.MM (same offset within 24 months or
+	//     first/last month of clock year).
+	if rLen == 7 && lLen == 7 {
+		if ry, rm, rSep, ok1 := parseYearMonth(recVal); ok1 {
+			if ly, lm, lSep, ok2 := parseYearMonth(liveVal); ok2 && rSep == lSep {
+				if isNonCalendarFieldName(opts.FieldName) {
+					return false
+				}
+				return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+					rClockYM := recT.Year()*12 + (int(recT.Month()) - 1)
+					lClockYM := liveT.Year()*12 + (int(liveT.Month()) - 1)
+					if rClockYM == lClockYM {
+						return false
+					}
+					rOff := (ry*12 + rm - 1) - rClockYM
+					lOff := (ly*12 + lm - 1) - lClockYM
+					if rOff == lOff && rOff >= -24 && rOff <= 24 {
+						return true
+					}
+					if recT.Year() != liveT.Year() {
+						if (ry == recT.Year() && rm == 1 && ly == liveT.Year() && lm == 1) ||
+							(ry == recT.Year() && rm == 12 && ly == liveT.Year() && lm == 12) {
+							return true
+						}
+					}
+					return false
+				})
+			}
+		}
+	}
+
+	// 3. Year-quarter ("2026Q4" vs "2027Q1", "2026-Q4" vs "2027-Q1", offset in [-8..+8]
+	//    or first/last quarter of clock year).
+	if (rLen == 6 || rLen == 7) && rLen == lLen {
+		if ry, rq, rSep, rQ, ok1 := parseYearQuarter(recVal); ok1 {
+			if ly, lq, lSep, lQ, ok2 := parseYearQuarter(liveVal); ok2 && rSep == lSep && rQ == lQ {
+				if isNonCalendarFieldName(opts.FieldName) {
+					return false
+				}
+				return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+					rClockQ := recT.Year()*4 + (int(recT.Month())-1)/3
+					lClockQ := liveT.Year()*4 + (int(liveT.Month())-1)/3
+					if rClockQ == lClockQ {
+						return false
+					}
+					rOff := (ry*4 + rq - 1) - rClockQ
+					lOff := (ly*4 + lq - 1) - lClockQ
+					if rOff == lOff && rOff >= -8 && rOff <= 8 {
+						return true
+					}
+					if recT.Year() != liveT.Year() {
+						if (ry == recT.Year() && rq == 1 && ly == liveT.Year() && lq == 1) ||
+							(ry == recT.Year() && rq == 4 && ly == liveT.Year() && lq == 4) {
+							return true
+						}
+					}
+					return false
+				})
+			}
+			return false
+		}
+	}
+
+	// 3b. Bare labeled quarter ("Q4" vs "Q1", "q4" vs "q1") for any
+	//     non-excluded field name (including "period" or ""), matching case
+	//     and clock quarter offset when the quarter clock moved.
+	if rLen == 2 && lLen == 2 {
+		rq, rStyle := parseBareQuarter(recVal)
+		lq, lStyle := parseBareQuarter(liveVal)
+		if (rStyle == bareQuarterUpperQ || rStyle == bareQuarterLowerQ) && rStyle == lStyle && rq != lq {
+			if isNonCalendarFieldName(opts.FieldName) {
+				return false
+			}
+			return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+				rClockQ := recT.Year()*4 + (int(recT.Month())-1)/3
+				lClockQ := liveT.Year()*4 + (int(liveT.Month())-1)/3
+				if rClockQ == lClockQ {
+					return false
+				}
+				rQ := (int(recT.Month())-1)/3 + 1
+				lQ := (int(liveT.Month())-1)/3 + 1
+				rMod := ((rq-rQ)%4 + 4) % 4
+				lMod := ((lq-lQ)%4 + 4) % 4
+				return rMod == lMod
+			})
+		}
+	}
+
+	// 4. Year-week ("2026W52" vs "2027W01", "2026-W52" vs "2027-W01", offset in [-60..+60]
+	//    or first/last week of clock year).
+	if (rLen == 7 || rLen == 8) && rLen == lLen {
+		if ry, rw, rSep, rW, ok1 := parseYearISOWeek(recVal); ok1 {
+			if ly, lw, lSep, lW, ok2 := parseYearISOWeek(liveVal); ok2 && rSep == lSep && rW == lW {
+				if isNonCalendarFieldName(opts.FieldName) {
+					return false
+				}
+				return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+					for _, conv := range allWeekConventions {
+						if matchYearWeekPairInConv(recT, liveT, ry, rw, ly, lw, conv) {
+							return true
+						}
+					}
+					return false
+				})
+			}
+			return false
+		}
+	}
+
+	// 5. English month names in the same style and casing ("December" -> "January",
+	//    "Dec" -> "Jan", "december" -> "january", "DEC" -> "JAN").
+	if rLen >= 3 && lLen >= 3 && isASCIIAlpha(recVal[0]) && isASCIIAlpha(liveVal[0]) {
+		if rm, rStyle, rCase, ok1 := parseEnglishMonthName(recVal); ok1 {
+			if lm, lStyle, lCase, ok2 := parseEnglishMonthName(liveVal); ok2 {
+				if rCase != lCase || (rStyle != lStyle && rStyle != monthStyleMayBoth && lStyle != monthStyleMayBoth) {
+					return false
+				}
+				if rm == lm || isNonCalendarFieldName(opts.FieldName) {
+					return false
+				}
+				return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+					rClockYM := recT.Year()*12 + (int(recT.Month()) - 1)
+					lClockYM := liveT.Year()*12 + (int(liveT.Month()) - 1)
+					if rClockYM == lClockYM {
+						return false
+					}
+					rMod := ((rm-int(recT.Month()))%12 + 12) % 12
+					lMod := ((lm-int(liveT.Month()))%12 + 12) % 12
+					return rMod == lMod
+				})
+			}
+			return false
+		}
+	}
+
+	// 6. Bare month, day, week, or quarter number ONLY when field name explicitly
+	//    says so (and is not a non-calendar field).
+	if rLen > 2 || lLen > 2 || opts.FieldName == "" {
+		return false
+	}
+	switch bareCalendarUnitFromFieldName(opts.FieldName) {
+	case bareCalendarUnitMonth:
+		rm, ok1 := parseBareCalendarInt(recVal, 1, 12)
+		lm, ok2 := parseBareCalendarInt(liveVal, 1, 12)
+		if !ok1 || !ok2 {
+			return false
+		}
+		return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+			rClockYM := recT.Year()*12 + (int(recT.Month()) - 1)
+			lClockYM := liveT.Year()*12 + (int(liveT.Month()) - 1)
+			if rClockYM == lClockYM {
+				return false
+			}
+			rMod := ((rm-int(recT.Month()))%12 + 12) % 12
+			lMod := ((lm-int(liveT.Month()))%12 + 12) % 12
+			return rMod == lMod
+		})
+	case bareCalendarUnitQuarter:
+		rq, rStyle := parseBareQuarter(recVal)
+		lq, lStyle := parseBareQuarter(liveVal)
+		if rStyle == bareQuarterNone || rStyle != lStyle || rq == lq {
+			return false
+		}
+		return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+			rClockQ := recT.Year()*4 + (int(recT.Month())-1)/3
+			lClockQ := liveT.Year()*4 + (int(liveT.Month())-1)/3
+			if rClockQ == lClockQ {
+				return false
+			}
+			rQ := (int(recT.Month())-1)/3 + 1
+			lQ := (int(liveT.Month())-1)/3 + 1
+			rMod := ((rq-rQ)%4 + 4) % 4
+			lMod := ((lq-lQ)%4 + 4) % 4
+			return rMod == lMod
+		})
+	case bareCalendarUnitDay:
+		rd, ok1 := parseBareCalendarInt(recVal, 1, 31)
+		ld, ok2 := parseBareCalendarInt(liveVal, 1, 31)
+		if !ok1 || !ok2 {
+			return false
+		}
+		return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+			if recT.Year() == liveT.Year() && recT.YearDay() == liveT.YearDay() {
+				return false
+			}
+			for _, d := range [15]int{0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7} {
+				if recT.AddDate(0, 0, d).Day() == rd && liveT.AddDate(0, 0, d).Day() == ld {
+					return true
+				}
+			}
+			// Month-end boundary across different months (e.g. 31 -> 28 or 30 -> 28).
+			if recT.Year() != liveT.Year() || recT.Month() != liveT.Month() {
+				if rd == daysInCalendarMonth(recT.Year(), int(recT.Month())) &&
+					ld == daysInCalendarMonth(liveT.Year(), int(liveT.Month())) {
+					return true
+				}
+				rPrev := time.Date(recT.Year(), recT.Month()-1, 1, 0, 0, 0, 0, time.UTC)
+				lPrev := time.Date(liveT.Year(), liveT.Month()-1, 1, 0, 0, 0, 0, time.UTC)
+				if rd == daysInCalendarMonth(rPrev.Year(), int(rPrev.Month())) &&
+					ld == daysInCalendarMonth(lPrev.Year(), int(lPrev.Month())) {
+					return true
+				}
+			}
+			return false
+		})
+	case bareCalendarUnitWeek:
+		rw, ok1 := parseBareCalendarInt(recVal, 0, 53)
+		lw, ok2 := parseBareCalendarInt(liveVal, 0, 53)
+		if !ok1 || !ok2 {
+			return false
+		}
+		return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+			for _, conv := range allWeekConventions {
+				if matchBareWeekPairInConv(recT, liveT, rw, lw, conv) {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	return false
+}
+
+func sameCalendarDayDistanceInClock(recDate, liveDate, recT, liveT time.Time, maxDays int) bool {
+	if recT.Year() == liveT.Year() && recT.YearDay() == liveT.YearDay() {
+		return false
+	}
+	rClockDay := time.Date(recT.Year(), recT.Month(), recT.Day(), 0, 0, 0, 0, time.UTC)
+	lClockDay := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), 0, 0, 0, 0, time.UTC)
+	rDays := int(recDate.Sub(rClockDay) / (24 * time.Hour))
+	lDays := int(liveDate.Sub(lClockDay) / (24 * time.Hour))
+	if rDays == lDays && rDays >= -maxDays && rDays <= maxDays {
+		return true
+	}
+	if recT.Year() != liveT.Year() || recT.Month() != liveT.Month() {
+		if recDate.Year() == recT.Year() && recDate.Month() == recT.Month() && recDate.Day() == 1 &&
+			liveDate.Year() == liveT.Year() && liveDate.Month() == liveT.Month() && liveDate.Day() == 1 {
+			return true
+		}
+		if recDate.Year() == recT.Year() && recDate.Month() == recT.Month() && recDate.Day() == daysInCalendarMonth(recT.Year(), int(recT.Month())) &&
+			liveDate.Year() == liveT.Year() && liveDate.Month() == liveT.Month() && liveDate.Day() == daysInCalendarMonth(liveT.Year(), int(liveT.Month())) {
+			return true
+		}
+	}
+	if recT.Year() != liveT.Year() {
+		if recDate.Year() == recT.Year() && recDate.Month() == time.January && recDate.Day() == 1 &&
+			liveDate.Year() == liveT.Year() && liveDate.Month() == time.January && liveDate.Day() == 1 {
+			return true
+		}
+		if recDate.Year() == recT.Year() && recDate.Month() == time.December && recDate.Day() == 31 &&
+			liveDate.Year() == liveT.Year() && liveDate.Month() == time.December && liveDate.Day() == 31 {
+			return true
+		}
+	}
+	return false
+}
+
+func sameCalendarDayDistance(recDate, liveDate, recAt, now time.Time, extraLoc *time.Location, maxDays int) bool {
+	return matchConsistentClock(recAt, now, extraLoc, func(recT, liveT time.Time) bool {
+		return sameCalendarDayDistanceInClock(recDate, liveDate, recT, liveT, maxDays)
+	})
+}
+
+func isISODateTimeFormat(f tsFormat) bool {
+	switch f {
+	case tsFormatRFC3339, tsFormatSQLWithTZ, tsFormatNaiveDateTime, tsFormatNaiveISOT, tsFormatAmzDate, tsFormatCompactDateTime:
+		return true
+	}
+	return false
+}
+
+// SameClockDistance reports whether recorded and live are distinct valid
+// calendar values of the same form (calendar period, compact YYYYMMDD, plain
+// ISO/slash/dot/named date, or ISO/SQL date-time cut to the calendar day) that
+// stand the exact same distance (or both first/last period of their clock's
+// year/month) from opts.RecordedAt and replay now under one consistent
+// timezone, when the clock moved by at least one period/day and live is not
+// known in this test. Non-calendar field-name exclusions apply only to
+// calendar-period and compact YYYYMMDD forms, never to ISO/slash/dot/named
+// dates or ISO/SQL date-times.
+func SameClockDistance(recorded, live string, opts Options) bool {
+	if recorded == "" || live == "" || recorded == live {
+		return false
+	}
+	if len(recorded) > maxTimestampLen || len(live) > maxTimestampLen {
+		return false
+	}
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	if (opts.IsKnownValue != nil && opts.IsKnownValue(live)) ||
+		(opts.IsKnownDate != nil && opts.IsKnownDate(live)) ||
+		(opts.WasAnsweredBefore != nil && opts.WasAnsweredBefore(live, opts.RecordedAt)) {
+		return false
+	}
+
+	origNowLoc := time.Local
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
+	}
+
+	// 1. All calendar-period forms (YYYY, YYYYMM, delimited YYYY-MM/YYYY/MM/
+	//    YYYY.MM, YYYYQn, bare quarter/month/day/week under matching field
+	//    names, YYYYWW / YYYYW##, and same-style English month names).
+	if isCalendarPeriodClockPair(recorded, live, opts) {
+		return true
+	}
+
+	// 2. Plain dates including ISO (YYYY-MM-DD), compact YYYYMMDD, slash/dot
+	//    dates, and named-month dates: compare exact day distance within 400 days.
+	recDK := plainDateKind(recorded)
+	liveDK := plainDateKind(live)
+	if recDK != plainDateNone && recDK == liveDK {
+		if recDK == plainDateCompact && isNonCalendarFieldName(opts.FieldName) {
+			return false
+		}
+		layout := recDK.layout()
+		if recDate, err1 := time.Parse(layout, recorded); err1 == nil {
+			if liveDate, err2 := time.Parse(layout, live); err2 == nil {
+				if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
+					return true
+				}
+			}
+		}
+	}
+	if isAdditionalNumericDate(recorded) && isAdditionalNumericDate(live) {
+		for _, layout := range additionalNumericDateLayouts {
+			recDate, err1 := time.Parse(layout, recorded)
+			liveDate, err2 := time.Parse(layout, live)
+			if err1 == nil && err2 == nil &&
+				recDate.Format(layout) == recorded && liveDate.Format(layout) == live {
+				if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// 3. ISO / SQL date-times cut to the calendar day (same day distance within
+	//    400 days under a consistent timezone, tolerating a 1-hour DST shift).
+	recTime, recFmt := parseTimestamp(recorded, time.UTC)
+	liveTime, liveFmt := parseTimestamp(live, time.UTC)
+	if !isISODateTimeFormat(recFmt) || recFmt != liveFmt {
+		return false
+	}
+	_, recZoneOff := recTime.Zone()
+	_, liveZoneOff := liveTime.Zone()
+	offDiff := recZoneOff - liveZoneOff
+	if offDiff < 0 {
+		offDiff = -offDiff
+	}
+	if offDiff > 3600 {
+		return false
+	}
+	recDate := time.Date(recTime.Year(), recTime.Month(), recTime.Day(), 0, 0, 0, 0, time.UTC)
+	liveDate := time.Date(liveTime.Year(), liveTime.Month(), liveTime.Day(), 0, 0, 0, 0, time.UTC)
+	if recFmt == tsFormatRFC3339 || recFmt == tsFormatSQLWithTZ || recFmt == tsFormatAmzDate {
+		if recZoneOff != 0 || liveZoneOff != 0 {
+			rT := opts.RecordedAt.In(recTime.Location())
+			lT := now.In(liveTime.Location())
+			return sameCalendarDayDistanceInClock(recDate, liveDate, rT, lT, 400)
+		}
+	}
+	return sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400)
 }
 
 // isTimeFieldName reports whether fieldName explicitly denotes a timestamp or
