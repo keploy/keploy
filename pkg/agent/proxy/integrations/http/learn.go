@@ -1772,7 +1772,7 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 		if bytes.IndexByte(live.body, '[') < 0 {
 			return nil
 		}
-		if n.body.Empty() && !integrations.DeclaresSources(mockDb) && n.sources == nil {
+		if n.body.Empty() && !integrations.DeclaresSources(mockDb) {
 			skip, err := h.streamCanSkipOrderMiss(ctx, mockDb, live, n)
 			if err != nil || skip {
 				return nil
@@ -1823,7 +1823,7 @@ func hasGzipMagic(b []byte) bool {
 // unparseable candidate or summary table exceeding maxOrderMissTableBytes
 // fails closed and returns (false, nil) so the admitted DOM orderMiss runs.
 func (h *HTTP) streamCanSkipOrderMiss(ctx context.Context, mockDb integrations.MockMemDb, live httpParts, n learnNoise) (bool, error) {
-	if integrations.DeclaresSources(mockDb) || n.sources != nil {
+	if integrations.DeclaresSources(mockDb) {
 		return false, nil
 	}
 	liveArrs, ok, err := streamJSONArraysCtx(ctx, live.body)
@@ -1860,6 +1860,7 @@ func (h *HTTP) streamCanSkipOrderMiss(ctx context.Context, mockDb integrations.M
 			return true, nil
 		}
 		if len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Noise) > 0 ||
+			(n.sources != nil && len(n.sources(m.Name)) > 0) ||
 			rp.header["content-encoding"] != "" ||
 			hasGzipMagic(rp.body) {
 			return false, nil
