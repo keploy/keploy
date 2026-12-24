@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.uber.org/zap"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -95,6 +97,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 	isAhead := func(m *models.Mock) bool {
 		return outside && !useOutsidePool && m != nil && call.Read() && call.Held(m.Name)
 	}
+	var dynBaseOpts dynamicval.Options
+	dynBaseOptsReady := false
 	refused := make(map[any]struct{})
 	attempt := 0
 	reqKey := sentKey(reqBuff)
@@ -313,11 +317,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			}
 
 			if exact {
-				// Under exact matching, literal matches across BOTH tiers
-				// (test's own filteredMocks, then pool unfilteredMocks) always
-				// take priority over masked matches; among masked look-alikes,
-				// the first unused in recorded order (test's own before pool)
-				// answers with one Info notice per set.
+				// Under exact matching, check literal and masked equality across
+				// BOTH filtered (test's own) and unfiltered (pool) tiers BEFORE
+				// falling back to dynamicval: literal match always wins over a
+				// masked match, and among masked look-alikes the first unused in
+				// recorded order (test's own before pool) wins with one Info
+				// notice per set.
 				filteredIdx, filteredUsedMask := findExactMatchOutcome(filteredMocks, reqBuff, true)
 				if filteredIdx != -1 && !filteredUsedMask {
 					if err := ctx.Err(); err != nil {
@@ -398,7 +403,40 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					logger.Debug("Unfiltered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 					return true, responseMock, nil
 				}
-				return false, nil, nil
+				if outside || integrations.OutsideTestView(mockDb) {
+					return false, nil, nil
+				}
+				if !dynBaseOptsReady {
+					dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
+					dynBaseOptsReady = true
+				}
+				allExact := make([]*models.Mock, 0, len(filteredMocks)+len(unfilteredMocks))
+				allExact = append(allExact, filteredMocks...)
+				allExact = append(allExact, unfilteredMocks...)
+				dynOut := findDynamicValMatchOutcomeWithOpts(ctx, allExact, reqBuff, mockDb, dynBaseOpts, logger)
+				if dynOut.index == -1 {
+					return false, nil, nil
+				}
+				matched := allExact[dynOut.index]
+				responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+				copy(responseMock, matched.Spec.GenericResponses)
+				updatedMock := *matched
+				updatedMock.TestModeInfo.IsFiltered = false
+				updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+				if err := ctx.Err(); err != nil {
+					return false, nil, err
+				}
+				if !consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false) {
+					refused[genericRefusedKey(matched)] = struct{}{}
+					continue
+				}
+				stateServed(ctx, matched, reqBuff)
+				if len(dynOut.bindings) > 0 {
+					recordGenericDynamicBindings(mockDb, dynOut)
+				}
+				noteGenericDynamicValServe(logger, mockDb, updatedMock.Name, dynOut)
+				logger.Debug("Dynamic-value mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
+				return true, responseMock, nil
 			}
 
 			index, _ := findExactMatchOutcome(filteredMocks, reqBuff, false)

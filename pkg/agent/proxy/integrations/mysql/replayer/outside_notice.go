@@ -544,6 +544,16 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 			delete(cache.inFlight, rev)
 			if postHasRev && postRev != 0 && postRev == rev && integrations.KeptGeneration(postRev) {
 				if !cache.hasRev || cache.rev != rev || epoch != cache.stagingEpoch {
+					if epoch == cache.stagingEpoch && len(cache.used) > 0 {
+						for name := range cache.used {
+							if integrations.IsOutsidePoolUsed(db, name) {
+								if storeUsed == nil {
+									storeUsed = make(map[string]struct{})
+								}
+								storeUsed[name] = struct{}{}
+							}
+						}
+					}
 					cache.used = storeUsed
 					cache.deleted = nil
 					cache.stagingEpoch = epoch

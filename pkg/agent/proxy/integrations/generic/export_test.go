@@ -26,3 +26,74 @@ func OutsideCacheBuildsForTest(db integrations.MockMemDb) int64 {
 func OutsideCacheRetainedForTest(db integrations.MockMemDb) int {
 	return genericOutsideCacheRetained(db)
 }
+
+// DynamicEchoBoundCountForTest reports the number of currently retained echo
+// bindings in the per-set generic dynamicval cache without re-arming it, so
+// tests can verify WhenRestaged drops the cache immediately upon restaging.
+func DynamicEchoBoundCountForTest(db integrations.MockMemDb) int {
+	if db == nil {
+		return 0
+	}
+	kept, ok := integrations.Keep(db, genericDynamicEchoSlot{}, func() any {
+		return &genericDynamicEchoState{}
+	})
+	if !ok {
+		return 0
+	}
+	return kept.(*genericDynamicEchoState).boundCount()
+}
+
+// DynamicParsedCacheCountForTest reports the number of cached compiled
+// candidate payloads retained in the per-set generic dynamicval cache.
+func DynamicParsedCacheCountForTest(db integrations.MockMemDb) int {
+	if db == nil {
+		return 0
+	}
+	kept, ok := integrations.Keep(db, genericDynamicEchoSlot{}, func() any {
+		return &genericDynamicEchoState{}
+	})
+	if !ok {
+		return 0
+	}
+	return kept.(*genericDynamicEchoState).parsedCount()
+}
+
+// ResetDynamicLiveJSONDecodeCountForTest zeroes the live JSON decode counter
+// used by scale tests to verify live payloads are decoded at most once per call.
+func ResetDynamicLiveJSONDecodeCountForTest() {
+	genericDynamicLiveJSONDecodeCount.Store(0)
+}
+
+// DynamicLiveJSONDecodeCountForTest returns the number of live JSON decodes
+// performed since the last reset.
+func DynamicLiveJSONDecodeCountForTest() int64 {
+	return genericDynamicLiveJSONDecodeCount.Load()
+}
+
+// FindBinaryMatchForTest exposes the released fuzzy binary matcher for
+// apples-to-apples A/B timing comparisons against exact+dynamicval matching.
+func FindBinaryMatchForTest(tcsMocks []*models.Mock, reqBuffs [][]byte, mxSim float64) int {
+	return findBinaryMatch(tcsMocks, reqBuffs, mxSim)
+}
+
+// MatchBipartiteForTest exposes matchBipartiteOutcomes directly so unit tests
+// can exercise pair-check budget, DFS-step budget, immediate left/right
+// partnerless refusal, and mid-flight cancellation without outer array caps.
+func MatchBipartiteForTest(
+	nR, nL int,
+	pairFn func(ri, lj int) (matched bool, dynDiffs int),
+	canceled func() bool,
+) bool {
+	_, ok := matchBipartiteOutcomes(nR, nL, func(ri, lj int) genericBipartiteOutcome {
+		m, d := pairFn(ri, lj)
+		return genericBipartiteOutcome{matched: m, dynDiffs: d}
+	}, canceled)
+	return ok
+}
+
+// HasOwnDynamicValMatchForTest exposes hasOwnDynamicValMatch so tests can
+// verify OwnRepeatRead hides startup mocks when a repeated dynamic-ID call
+// matches an already-consumed recording owned by the open test.
+func HasOwnDynamicValMatchForTest(ctx context.Context, db integrations.MockMemDb, reqBuffs [][]byte) bool {
+	return hasOwnDynamicValMatch(ctx, db, reqBuffs)
+}

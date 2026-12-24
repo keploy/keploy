@@ -777,3 +777,40 @@ func TestGenericMaskedEdgeCases_CrossTierAmbiguityBinaryBase64AndOutsideNotice(t
 		}
 	}
 }
+
+func TestGenericFallbackMaskedNoticeCap256(t *testing.T) {
+	genericFallbackMaskedNotice.mu.Lock()
+	genericFallbackMaskedNotice.seen = make(map[fallbackNoticeKey]struct{})
+	genericFallbackMaskedNotice.mu.Unlock()
+	defer func() {
+		genericFallbackMaskedNotice.mu.Lock()
+		genericFallbackMaskedNotice.seen = make(map[fallbackNoticeKey]struct{})
+		genericFallbackMaskedNotice.mu.Unlock()
+	}()
+
+	st := &servedStore{}
+	for ep := uint64(1); ep <= 255; ep++ {
+		if !claimFallbackMaskedNotice(st, ep) {
+			t.Fatalf("epoch %d (<=255) first claim must return true", ep)
+		}
+		if claimFallbackMaskedNotice(st, ep) {
+			t.Fatalf("epoch %d duplicate claim must return false", ep)
+		}
+	}
+	if !claimFallbackMaskedNotice(st, 256) {
+		t.Fatal("epoch 256 first claim must return true")
+	}
+	// 257th distinct epoch triggers the 256-entry cap reset so the map stays bounded.
+	if !claimFallbackMaskedNotice(st, 257) {
+		t.Fatal("epoch 257 after cap reset must return true")
+	}
+	if claimFallbackMaskedNotice(st, 257) {
+		t.Fatal("epoch 257 duplicate claim after cap reset must return false")
+	}
+	genericFallbackMaskedNotice.mu.Lock()
+	gotLen := len(genericFallbackMaskedNotice.seen)
+	genericFallbackMaskedNotice.mu.Unlock()
+	if gotLen > 256 {
+		t.Fatalf("fallback masked notice map exceeded 256 cap: len=%d", gotLen)
+	}
+}
