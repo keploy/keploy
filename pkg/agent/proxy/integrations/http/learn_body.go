@@ -45,8 +45,7 @@ func (n learnNoise) learnLivePrint(live httpParts) (uint64, bool) {
 	if !n.body.Empty() {
 		return 0, false
 	}
-	switch live.mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	if live.mediaType == "application/x-www-form-urlencoded" || strings.HasPrefix(live.mediaType, "multipart/") {
 		return 0, false
 	}
 	return learnPartsPrint(live, n)
@@ -62,8 +61,7 @@ func learnMaskedPrint(m *models.Mock, rp httpParts, n learnNoise, cache map[stri
 	if len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) || len(m.Noise) > 0 {
 		return nil, 0, false
 	}
-	switch rp.mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	if rp.mediaType == "application/x-www-form-urlencoded" || strings.HasPrefix(rp.mediaType, "multipart/") {
 		return nil, 0, false
 	}
 	mask, ok := parseBodyNoiseMask(m.Spec.ReqBodyNoise, true, cache)
@@ -89,8 +87,7 @@ func (n learnNoise) learnMaskedLivePrint(live httpParts, mask *bodyNoiseMask) (u
 	if !n.body.Empty() {
 		return 0, false
 	}
-	switch live.mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	if live.mediaType == "application/x-www-form-urlencoded" || strings.HasPrefix(live.mediaType, "multipart/") {
 		return 0, false
 	}
 	bodySum, ok := streamBodyPrintMasked(live.body, mask)

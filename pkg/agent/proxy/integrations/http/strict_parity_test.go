@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	mrand "math/rand"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -1546,6 +1547,360 @@ func TestRedactLargeBody_OversizedKeyAndFormSecret(t *testing.T) {
 	if strings.Contains(outSingle, "eyJhbGciOi") || !strings.Contains(outSingle, valueRedacted) {
 		t.Fatalf("redactBody(>256KiB single form field with late JWT) failed to redact: %q", outSingle[:min(len(outSingle), 200)])
 	}
+
+	// JSON body sent with x-www-form-urlencoded Content-Type (> 256 KiB): must
+	// still run JSON redaction first and redact "password".
+	jsonWithFormCT := `{"password":"SuperSecretValue123","pad":"` + strings.Repeat("a", 300<<10) + `"}`
+	outJSONForm := redactBody(jsonWithFormCT, "application/x-www-form-urlencoded", redactedPlaces{})
+	if strings.Contains(outJSONForm, "SuperSecretValue123") || !strings.Contains(outJSONForm, valueRedacted) {
+		t.Fatalf("redactBody(>256KiB JSON with form CT) leaked password: %q", outJSONForm[:min(len(outJSONForm), 200)])
+	}
+
+	// Keyless JWT in > 256 KiB form body must be redacted.
+	keylessJWT := jwt + "&pad=" + strings.Repeat("a", 300<<10)
+	outKeyless := redactBody(keylessJWT, "application/x-www-form-urlencoded", redactedPlaces{})
+	if strings.Contains(outKeyless, "eyJhbGciOi") || !strings.Contains(outKeyless, valueRedacted) {
+		t.Fatalf("redactBody(>256KiB keyless form JWT) leaked token: %q", outKeyless[:min(len(outKeyless), 200)])
+	}
+
+	// Invalid percent-escape in > 256 KiB form body fails closed to valueRedacted.
+	badEscape := "secret%ZZ=" + jwt + "&pad=" + strings.Repeat("a", 300<<10)
+	if outBad := redactBody(badEscape, "application/x-www-form-urlencoded", redactedPlaces{}); outBad != valueRedacted {
+		t.Fatalf("redactBody(>256KiB invalid form escape) = %q, want %q", outBad[:min(len(outBad), 100)], valueRedacted)
+	}
+
+	// Opaque > 256 KiB plain-text body with JWT straddling maxRenderBodyLen*2 (8192).
+	cutPos := maxRenderBodyLen*2 - 20
+	opaqueCut := strings.Repeat("x", cutPos) + " " + jwt + " " + strings.Repeat("y", 300<<10)
+	outOpaque := redactBody(opaqueCut, "text/plain", redactedPlaces{})
+	if strings.Contains(outOpaque, "eyJhbGciOi") {
+		t.Fatalf("redactBody(>256KiB opaque body with cut-straddling JWT) leaked token")
+	}
+
+	// multipart/related bodies must never be raw-printed by plainPrint/strictMaskedPrint.
+	mpRel := postItem("mp-rel", "multipart/related; boundary=rel-bound-1", "--rel-bound-1\r\nContent-Type: application/json\r\n\r\n{}\r\n--rel-bound-1--\r\n", 0)
+	if _, ok := plainPrint(mpRel); ok {
+		t.Fatal("plainPrint accepted multipart/related body; want fail-closed")
+	}
+	mpRel.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"1"}}
+	if _, _, ok := strictMaskedPrint(mpRel, nil); ok {
+		t.Fatal("strictMaskedPrint accepted multipart/related body; want fail-closed")
+	}
+}
+
+func TestExactGroupFromEntriesFast_LearnParityNumbersAndDottedKeys(t *testing.T) {
+	pad := strings.Repeat("p", 40<<10)
+	h := newHTTP()
+	ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+
+	// 1. Numeric formatting 1 vs 1.0 on >= 32 KiB body: learn.Compare treats
+	// "1" != "1.0" as drift, so exactGroupFromEntriesFast must NOT match.
+	rec1 := fmt.Sprintf(`{"ts":"2026-12-24T01:00:00Z","count":1,"pad":"%s"}`, pad)
+	live1 := fmt.Sprintf(`{"ts":"2026-12-24T02:00:00Z","count":1.0,"pad":"%s"}`, pad)
+	m1 := postItem("m-num", "application/json", rec1, 0)
+	m1.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"2026-12-24T01:00:00Z"}}
+	in1 := postCall("application/json", live1)
+	lp1 := liveParts(context.Background(), in1)
+	ls1 := ln.shape(lp1, sameDest)
+	entries1 := []learnEntry{{m: m1, perTest: true, masked: ln.maskedPath(lp1.path)}}
+	reads1 := scopeReads{sieve: ln.learnSieveOf(lp1), answered: func(string) bool { return false }, open: true}
+	sc1 := scopeOfEntries(reads1, entries1, lp1, ls1, ln)
+	ref1 := exactGroup(ls1, sc1, false)
+	fast1, _, err := exactGroupFromEntriesFast(context.Background(), reads1, entries1, lp1, func() learn.Shape { return ls1 }, ln, func() (uint64, bool) { return 0, false }, nil, false)
+	if err != nil {
+		t.Fatalf("1 vs 1.0 err: %v", err)
+	}
+	if len(ref1) != len(fast1) || len(fast1) != 0 {
+		t.Fatalf("1 vs 1.0 parity mismatch: ref=%d fast=%d, want 0", len(ref1), len(fast1))
+	}
+
+	// 2. Dotted key {"a.b":1} vs {"a":{"b":1}} with non-body ReqBodyNoise
+	// (mask == nil): learn.Compare flattens both to body.a.b, so
+	// exactGroupFromEntriesFast must fall back and match like learn.Compare.
+	rec2 := fmt.Sprintf(`{"a.b":1,"pad":"%s"}`, pad)
+	live2 := fmt.Sprintf(`{"a":{"b":1},"pad":"%s"}`, pad)
+	m2 := postItem("m-dot", "application/json", rec2, 0)
+	m2.Spec.ReqBodyNoise = map[string][]string{"header.x-req-id": {"1"}}
+	in2 := postCall("application/json", live2)
+	lp2 := liveParts(context.Background(), in2)
+	ls2 := ln.shape(lp2, sameDest)
+	entries2 := []learnEntry{{m: m2, perTest: true, masked: ln.maskedPath(lp2.path)}}
+	reads2 := scopeReads{sieve: ln.learnSieveOf(lp2), answered: func(string) bool { return false }, open: true}
+	sc2 := scopeOfEntries(reads2, entries2, lp2, ls2, ln)
+	ref2 := exactGroup(ls2, sc2, false)
+	fast2, _, err := exactGroupFromEntriesFast(context.Background(), reads2, entries2, lp2, func() learn.Shape { return ls2 }, ln, func() (uint64, bool) { return 0, false }, nil, false)
+	if err != nil {
+		t.Fatalf("dotted key err: %v", err)
+	}
+	if len(ref2) != len(fast2) || len(fast2) != 1 {
+		t.Fatalf("dotted key parity mismatch: ref=%d fast=%d, want 1", len(ref2), len(fast2))
+	}
+}
+
+func TestStreamCanSkipOrderMiss_DeclaredSourcesBailOut(t *testing.T) {
+	pad := strings.Repeat("x", 70<<10)
+	rec := fmt.Sprintf(`{"items":[{"ts":"2026-01-01T00:00:01Z","tag":"A"},{"ts":"2026-01-01T00:00:02Z","tag":"B"}],"pad":"%s"}`, pad)
+	live := fmt.Sprintf(`{"items":[{"ts":"2026-01-01T00:00:01Z","tag":"A"},{"ts":"2026-01-01T00:00:02Z","tag":"A"}],"pad":"%s"}`, pad)
+	m := postItem("m-decl", "application/json", rec, 0)
+	db := newViewDb([]*models.Mock{m}, nil)
+	h := newHTTP()
+	ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+	ln.sources = func(string) []models.DeclaredSource {
+		return []models.DeclaredSource{{Field: "body.items[].ts", Kind: models.DeclaredSourceClock}}
+	}
+	in := postCall("application/json", live)
+	lp := liveParts(context.Background(), in)
+	skip, err := h.streamCanSkipOrderMiss(context.Background(), db, lp, ln)
+	if err != nil || skip {
+		t.Fatalf("streamCanSkipOrderMiss with declaredRules.sources = (%v, %v), want (false, nil)", skip, err)
+	}
+}
+
+func TestHTTPDiff1000_StreamJSONDiffsMaskedVsDOM(t *testing.T) {
+	rng := mrand.New(mrand.NewSource(1001))
+	nums := []string{"0", "-0", "1", "1.0", "1e0", "100", "1e2", "42", "3.14", "3.140"}
+	strs := []string{`"a"`, `"b"`, `"hello\nworld"`, `"\u0061"`, `""`, `"x"`}
+	keys := []string{"ts", "id", "val", "nested", "arr", "a.b", "k[0]"}
+
+	buildObj := func(includeDup, useDotted bool) string {
+		var b strings.Builder
+		b.WriteByte('{')
+		n := 2 + rng.Intn(4)
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			k := keys[rng.Intn(5)]
+			if useDotted && i == 0 {
+				k = keys[5+rng.Intn(2)]
+			}
+			fmt.Fprintf(&b, "%q:", k)
+			switch rng.Intn(6) {
+			case 0:
+				b.WriteString(nums[rng.Intn(len(nums))])
+			case 1:
+				b.WriteString(strs[rng.Intn(len(strs))])
+			case 2:
+				if rng.Intn(2) == 0 {
+					b.WriteString("true")
+				} else {
+					b.WriteString("false")
+				}
+			case 3:
+				b.WriteString("null")
+			case 4:
+				fmt.Fprintf(&b, `{"x":%s,"y":%s}`, nums[rng.Intn(len(nums))], strs[rng.Intn(len(strs))])
+			default:
+				fmt.Fprintf(&b, `[%s,%s]`, nums[rng.Intn(len(nums))], strs[rng.Intn(len(strs))])
+			}
+		}
+		if includeDup {
+			fmt.Fprintf(&b, `,"id":%s`, nums[rng.Intn(len(nums))])
+		}
+		b.WriteByte('}')
+		return b.String()
+	}
+
+	for iter := 0; iter < 1000; iter++ {
+		rec := buildObj(rng.Intn(4) == 0, rng.Intn(6) == 0)
+		live := rec
+		if rng.Intn(3) != 0 {
+			live = buildObj(rng.Intn(4) == 0, rng.Intn(6) == 0)
+		}
+		var reqNoise map[string][]string
+		switch rng.Intn(4) {
+		case 1:
+			reqNoise = map[string][]string{"body.ts": {"x"}}
+		case 2:
+			reqNoise = map[string][]string{"body.ts": {"x"}, "body.nested.x": {"1"}}
+		case 3:
+			reqNoise = map[string][]string{"header.x-id": {"1"}}
+		}
+		mask, okMask := parseBodyNoiseMask(reqNoise, false, nil)
+		if !okMask {
+			continue
+		}
+		stopAt := rng.Intn(3) // 0, 1, 2
+		sDiffs, streamed := streamJSONDiffsMasked([]byte(rec), []byte(live), mask, stopAt)
+		if !streamed {
+			continue
+		}
+		// Reference DOM jsonDiffsTracked
+		rv, rOK := decodeJSONDoc([]byte(rec))
+		lv, lOK := decodeJSONDoc([]byte(live))
+		if !rOK || !lOK {
+			t.Fatalf("iter %d: streamed=true on invalid JSON rOK=%v lOK=%v rec=%s live=%s", iter, rOK, lOK, rec, live)
+		}
+		k := strictKnown{learned: reqNoise, bodyDiffLimit: stopAt}
+		var refDiffs []strictField
+		k.jsonDiffsTracked(rv, lv, "body", "", "body", false, &refDiffs, nil)
+		if stopAt > 0 {
+			if (len(sDiffs) >= stopAt) != (len(refDiffs) >= stopAt) {
+				t.Fatalf("iter %d (stopAt=%d): stream=%d ref=%d rec=%s live=%s noise=%v", iter, stopAt, len(sDiffs), len(refDiffs), rec, live, reqNoise)
+			}
+			if len(sDiffs) < stopAt {
+				if len(sDiffs) != len(refDiffs) {
+					t.Fatalf("iter %d (stopAt=%d): len(stream)=%d != len(ref)=%d rec=%s live=%s noise=%v", iter, stopAt, len(sDiffs), len(refDiffs), rec, live, reqNoise)
+				}
+				for i := range sDiffs {
+					if sDiffs[i].diff.Path != refDiffs[i].diff.Path || sDiffs[i].diff.Kind != refDiffs[i].diff.Kind {
+						t.Fatalf("iter %d: diff[%d] stream=%+v != ref=%+v", iter, i, sDiffs[i].diff, refDiffs[i].diff)
+					}
+				}
+			}
+		} else {
+			if len(sDiffs) != len(refDiffs) {
+				t.Fatalf("iter %d (stopAt=%d): len(stream)=%d != len(ref)=%d rec=%s live=%s noise=%v", iter, stopAt, len(sDiffs), len(refDiffs), rec, live, reqNoise)
+			}
+			for i := range sDiffs {
+				if sDiffs[i].diff.Path != refDiffs[i].diff.Path || sDiffs[i].diff.Kind != refDiffs[i].diff.Kind {
+					t.Fatalf("iter %d: diff[%d] stream=%+v != ref=%+v", iter, i, sDiffs[i].diff, refDiffs[i].diff)
+				}
+			}
+		}
+	}
+}
+
+func TestHTTPDiff1000_ExactGroupFromEntriesFastVsLearnCompare(t *testing.T) {
+	rng := mrand.New(mrand.NewSource(1002))
+	h := newHTTP()
+	ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+	bigPad := strings.Repeat("p", 33<<10)
+	nums := []string{"1", "1.0", "1e0", "0", "-0", "2"}
+
+	for iter := 0; iter < 1000; iter++ {
+		pad := "small"
+		if iter%10 == 0 {
+			pad = bigPad // exercise Fast Path 3 (>= 32 KiB) on 100 cases
+		}
+		tsR := fmt.Sprintf("t-%d", rng.Intn(3))
+		tsL := fmt.Sprintf("t-%d", rng.Intn(3))
+		numR := nums[rng.Intn(len(nums))]
+		numL := nums[rng.Intn(len(nums))]
+		recBody := fmt.Sprintf(`{"ts":%q,"n":%s,"pad":%q}`, tsR, numR, pad)
+		liveBody := fmt.Sprintf(`{"ts":%q,"n":%s,"pad":%q}`, tsL, numL, pad)
+		if rng.Intn(10) == 0 {
+			recBody = fmt.Sprintf(`{"a.b":%s,"pad":%q}`, numR, pad)
+			liveBody = fmt.Sprintf(`{"a":{"b":%s},"pad":%q}`, numL, pad)
+		}
+		m := postItem(fmt.Sprintf("e-%d", iter), "application/json", recBody, 0)
+		switch rng.Intn(3) {
+		case 1:
+			m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {tsR}}
+		case 2:
+			m.Spec.ReqBodyNoise = map[string][]string{"header.x-trace": {"1"}}
+		}
+		in := postCall("application/json", liveBody)
+		lp := liveParts(context.Background(), in)
+		ls := ln.shape(lp, sameDest)
+		entries := []learnEntry{{m: m, perTest: true, masked: ln.maskedPath(lp.path)}}
+		reads := scopeReads{sieve: ln.learnSieveOf(lp), answered: func(string) bool { return false }, open: true}
+		sc := scopeOfEntries(reads, entries, lp, ls, ln)
+		refGroup := exactGroup(ls, sc, false)
+		fastGroup, _, err := exactGroupFromEntriesFast(context.Background(), reads, entries, lp, func() learn.Shape { return ls }, ln, func() (uint64, bool) { return 0, false }, nil, false)
+		if err != nil {
+			t.Fatalf("iter %d: exactGroupFromEntriesFast err: %v", iter, err)
+		}
+		if len(refGroup) != len(fastGroup) {
+			t.Fatalf("iter %d: ref=%d != fast=%d recLen=%d noise=%v", iter, len(refGroup), len(fastGroup), len(recBody), m.Spec.ReqBodyNoise)
+		}
+	}
+}
+
+func TestHTTPDiff1000_StreamCanSkipOrderMissVsDOM(t *testing.T) {
+	rng := mrand.New(mrand.NewSource(1003))
+	h := newHTTP()
+	ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+
+	for iter := 0; iter < 1000; iter++ {
+		nElem := 2 + rng.Intn(4)
+		recElems := make([]string, nElem)
+		for i := range recElems {
+			recElems[i] = fmt.Sprintf(`{"id":"k%d","tag":"t%d"}`, i, i)
+		}
+		liveElems := append([]string(nil), recElems...)
+		switch rng.Intn(4) {
+		case 0: // shuffle / swap
+			i, j := rng.Intn(nElem), rng.Intn(nElem)
+			liveElems[i], liveElems[j] = liveElems[j], liveElems[i]
+		case 1: // single element value flip
+			idx := rng.Intn(nElem)
+			liveElems[idx] = fmt.Sprintf(`{"id":"k%d","tag":"mut-%d"}`, idx, rng.Intn(5))
+		case 2: // swap + value flip
+			liveElems[0], liveElems[1] = liveElems[1], liveElems[0]
+			liveElems[0] = fmt.Sprintf(`{"id":"k1","tag":"mut-%d"}`, rng.Intn(5))
+		}
+		recBody := fmt.Sprintf(`{"items":[%s]}`, strings.Join(recElems, ","))
+		liveBody := fmt.Sprintf(`{"items":[%s]}`, strings.Join(liveElems, ","))
+		m := postItem(fmt.Sprintf("om-%d", iter), "application/json", recBody, 0)
+		db := newViewDb([]*models.Mock{m}, nil)
+		in := postCall("application/json", liveBody)
+		lp := liveParts(context.Background(), in)
+		skip, err := h.streamCanSkipOrderMiss(context.Background(), db, lp, ln)
+		if err != nil {
+			t.Fatalf("iter %d: streamCanSkipOrderMiss err: %v", iter, err)
+		}
+		if skip {
+			// Whenever fast skip says true, reference DOM orderMiss MUST NOT find MissUnstableOrder.
+			ls := ln.shape(lp, sameDest)
+			sc, sErr := h.learnScope(db, nil, lp, ls, ln, true)
+			if sErr != nil {
+				t.Fatalf("iter %d: learnScope err: %v", iter, sErr)
+			}
+			res := learn.Pair(ls, sc.cands)
+			if res.Outcome == learn.Miss && res.Reason == models.MissUnstableOrder {
+				t.Fatalf("iter %d: streamCanSkipOrderMiss=true dropped MissUnstableOrder! rec=%s live=%s", iter, recBody, liveBody)
+			}
+		}
+	}
+}
+
+func TestHTTPStrict_LegacyRecordingsAndEdgeGuards(t *testing.T) {
+	// 1. Legacy/old-version mock shapes (non-body. ReqBodyNoise, array wildcard,
+	// nil Metadata/Clocks, legacy Mock.Noise, BodyUndecoded:false with empty BodyRaw).
+	legacy1 := postItem("leg-1", "application/json", `{"id":1,"ts":"old"}`, 0)
+	legacy1.Spec.Metadata = nil
+	legacy1.Spec.Clocks = nil
+	legacy1.Spec.ReqBodyNoise = map[string][]string{"ts": {"old"}}
+	if _, _, ok := strictMaskedPrint(legacy1, nil); ok {
+		t.Fatal("legacy non-body. ReqBodyNoise should fail closed to rest")
+	}
+	legacy2 := postItem("leg-2", "application/json", `{"items":[{"ts":"old"}]}`, 0)
+	legacy2.Spec.ReqBodyNoise = map[string][]string{"body.items[].ts": {"old"}}
+	if _, _, ok := strictMaskedPrint(legacy2, nil); ok {
+		t.Fatal("array-wildcard ReqBodyNoise should fail closed to rest")
+	}
+	legacy3 := postItem("leg-3", "application/json", `{"id":3}`, 0)
+	legacy3.Spec.Metadata = nil
+	legacy3.Spec.Clocks = nil
+	legacy3.Noise = []string{"body.id"}
+	h := newHTTP()
+	dbLegacy := newViewDb([]*models.Mock{legacy1, legacy2, legacy3}, nil)
+	n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+	served, retry, err := h.strictIndexed(context.Background(), postCall("application/json", `{"id":3}`), dbLegacy, dbLegacy, n, nil, nil, nil, false)
+	if err != nil || retry || served == nil || served.Name != "leg-3" {
+		t.Fatalf("legacy3 match = (%v, %v, %v), want leg-3", served, retry, err)
+	}
+
+	// 2. > maxMaskedBodyGroups (9 distinct ReqBodyNoise masks overflowing to rest):
+	// all 9 still match strictly and a 1-byte flip is refused.
+	mocks9 := make([]*models.Mock, 9)
+	for i := range mocks9 {
+		mk := postItem(fmt.Sprintf("mask9-%d", i), "application/json", fmt.Sprintf(`{"id":%d,"f%d":"rec"}`, i, i), time.Duration(i)*time.Millisecond)
+		mk.Spec.ReqBodyNoise = map[string][]string{fmt.Sprintf("body.f%d", i): {"rec"}}
+		mocks9[i] = mk
+	}
+	db9 := newViewDb(mocks9, nil)
+	for i := range mocks9 {
+		in := postCall("application/json", fmt.Sprintf(`{"id":%d,"f%d":"live-drifted"}`, i, i))
+		s, r, e := h.strictIndexed(context.Background(), in, db9, db9, n, nil, nil, nil, false)
+		if e != nil || r || s == nil || s.Name != fmt.Sprintf("mask9-%d", i) {
+			t.Fatalf("mask9[%d] got (%v, %v, %v), want mask9-%d", i, s, r, e, i)
+		}
+	}
+	if s, r, e := h.strictIndexed(context.Background(), postCall("application/json", `{"id":8,"f8":"live","extra":1}`), db9, db9, n, nil, nil, nil, false); e != nil || r || s != nil {
+		t.Fatalf("mask9 overflow 1-byte extra field got (%v, %v, %v), want refusal", s, r, e)
+	}
 }
 
 // TestHTTP_GiveUpAndScaleBench prints exact-HEAD timing and allocation metrics
@@ -1693,6 +2048,66 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 				if err != nil || retry || served == nil || served.Name != fmt.Sprintf("bulk-%d", i) {
 					t.Fatalf("bulk100k_6call call %d: served=%v retry=%v err=%v", i, served, retry, err)
 				}
+			}
+		})
+	}
+
+	// 8. 16 MiB learned body.ts via exactGroupFromEntriesFast (learn path).
+	{
+		rec := buildLargeJSONWithTS(16<<20, "2026-12-24T01:00:00Z", "ok")
+		live := buildLargeJSONWithTS(16<<20, "2026-12-24T02:00:00Z", "ok")
+		m := postItem("m16-learn-ts", "application/json", rec, 0)
+		m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"2026-12-24T01:00:00Z"}}
+		h := newHTTP()
+		ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
+		in := postCall("application/json", live)
+		lp := liveParts(context.Background(), in)
+		entries := []learnEntry{{m: m, perTest: true, masked: ln.maskedPath(lp.path)}}
+		reads := scopeReads{sieve: ln.learnSieveOf(lp), answered: func(string) bool { return false }, open: true}
+		measure("16MiB_learned_body_ts_learn", func() {
+			group, _, err := exactGroupFromEntriesFast(context.Background(), reads, entries, lp, func() learn.Shape { return ln.shape(lp, sameDest) }, ln, func() (uint64, bool) { return 0, false }, nil, false)
+			if err != nil || len(group) != 1 {
+				t.Fatalf("16MiB_learned_body_ts_learn got %d matches (err=%v), want 1", len(group), err)
+			}
+		})
+	}
+
+	// 9. > maxMaskedBodyGroups (9 distinct ReqBodyNoise masks overflowing to rest).
+	{
+		mocks := make([]*models.Mock, 9)
+		for i := range mocks {
+			mk := postItem(fmt.Sprintf("m9-%d", i), "application/json", fmt.Sprintf(`{"id":%d,"f%d":"rec"}`, i, i), time.Duration(i)*time.Millisecond)
+			mk.Spec.ReqBodyNoise = map[string][]string{fmt.Sprintf("body.f%d", i): {"rec"}}
+			mocks[i] = mk
+		}
+		h := newHTTP()
+		db := newViewDb(mocks, nil)
+		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+		in := postCall("application/json", `{"id":8,"f8":"live"}`)
+		measure("9masks_overflow_rest", func() {
+			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
+			if err != nil || retry || served == nil || served.Name != "m9-8" {
+				t.Fatalf("9masks_overflow_rest got (%v, %v, %v)", served, retry, err)
+			}
+		})
+	}
+
+	// 10. Nested variables/filter look-alike pools (200 and 2,000 recordings).
+	for _, poolN := range []int{200, 2000} {
+		mocks := make([]*models.Mock, poolN)
+		for i := range mocks {
+			body := fmt.Sprintf(`{"operationName":"GetOrders","variables":{"tenant":"acme","shard":%d},"filter":{"status":"open","region":"us-east"}}`, i)
+			mocks[i] = postItem(fmt.Sprintf("nest-%d-%04d", poolN, i), "application/json", body, time.Duration(i)*time.Millisecond)
+		}
+		h := newHTTP()
+		db := newViewDb(mocks, nil)
+		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
+		liveBody := fmt.Sprintf(`{"operationName":"GetOrders","variables":{"tenant":"acme","shard":%d},"filter":{"status":"open","region":"us-east"}}`, poolN-1)
+		in := postCall("application/json", liveBody)
+		measure(fmt.Sprintf("nested_%d_lookalikes", poolN), func() {
+			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
+			if err != nil || retry || served == nil || served.Name != fmt.Sprintf("nest-%d-%04d", poolN, poolN-1) {
+				t.Fatalf("nested_%d_lookalikes got (%v, %v, %v)", poolN, served, retry, err)
 			}
 		})
 	}

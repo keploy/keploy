@@ -357,8 +357,7 @@ func plainPrint(m *models.Mock) (uint64, bool) {
 	if len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) {
 		return 0, false
 	}
-	switch mediaTypeKey(headerValue(r.Header, "Content-Type")) {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	if mt := mediaTypeKey(headerValue(r.Header, "Content-Type")); mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
 		return 0, false
 	}
 	if len(m.Noise) == 0 {
@@ -382,8 +381,7 @@ func strictMaskedPrint(m *models.Mock, cache map[string]*bodyNoiseMask) (*bodyNo
 	if r == nil || r.BodyUndecoded || len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) || len(m.Noise) > 0 {
 		return nil, 0, false
 	}
-	switch mediaTypeKey(headerValue(r.Header, "Content-Type")) {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	if mt := mediaTypeKey(headerValue(r.Header, "Content-Type")); mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
 		return nil, 0, false
 	}
 	mask, ok := parseBodyNoiseMask(m.Spec.ReqBodyNoise, false, cache)
@@ -1423,6 +1421,18 @@ func streamPlainJSONDiffs(rec, live []byte, stopAt int) ([]strictField, bool) {
 // closed by returning (nil, false) so the caller falls back to full DOM
 // comparison.
 func streamJSONDiffsMasked(rec, live []byte, mask *bodyNoiseMask, stopAt int) ([]strictField, bool) {
+	return streamJSONDiffsMaskedMode(rec, live, mask, stopAt, false)
+}
+
+// streamJSONDiffsMaskedLearn matches learn.Compare semantics: JSON numbers
+// require exact token text (no float equivalence between "1" and "1.0") and
+// object keys containing '.', '[', or ']' fail closed to DOM comparison even
+// when mask is nil.
+func streamJSONDiffsMaskedLearn(rec, live []byte, mask *bodyNoiseMask, stopAt int) ([]strictField, bool) {
+	return streamJSONDiffsMaskedMode(rec, live, mask, stopAt, true)
+}
+
+func streamJSONDiffsMaskedMode(rec, live []byte, mask *bodyNoiseMask, stopAt int, learnMode bool) ([]strictField, bool) {
 	if len(bytes.TrimSpace(rec)) == 0 || len(bytes.TrimSpace(live)) == 0 {
 		return nil, false
 	}
@@ -1457,7 +1467,7 @@ func streamJSONDiffsMasked(rec, live []byte, mask *bodyNoiseMask, stopAt int) ([
 		rec, live,
 		jsonByteSpan{start: rStart, end: rEnd},
 		jsonByteSpan{start: lStart, end: lEnd},
-		"", "body", mask, stopAt, 0, true, &out, &stoppedEarly,
+		"", "body", mask, stopAt, 0, true, learnMode, &out, &stoppedEarly,
 	)
 	if !ok {
 		return nil, false
@@ -1490,6 +1500,7 @@ func streamDiffJSONSpan(
 	mask *bodyNoiseMask,
 	stopAt, depth int,
 	isRoot bool,
+	learnMode bool,
 	out *[]strictField,
 	stoppedEarly *bool,
 ) bool {
@@ -1575,9 +1586,9 @@ func streamDiffJSONSpan(
 				keys = append(keys, k)
 			}
 		}
-		if mask != nil {
+		if mask != nil || learnMode {
 			for _, k := range keys {
-				if strings.ContainsAny(k, ".[") {
+				if strings.ContainsAny(k, ".[]") {
 					return false
 				}
 			}
@@ -1606,7 +1617,7 @@ func streamDiffJSONSpan(
 			ls, inLive := lEntries[key]
 			switch {
 			case inRec && inLive:
-				if !streamDiffJSONSpan(rec, live, rs, ls, childRisk, childShape, childMask, stopAt, depth+1, false, out, stoppedEarly) {
+				if !streamDiffJSONSpan(rec, live, rs, ls, childRisk, childShape, childMask, stopAt, depth+1, false, learnMode, out, stoppedEarly) {
 					return false
 				}
 			case !inLive:
@@ -1695,7 +1706,7 @@ func streamDiffJSONSpan(
 				*stoppedEarly = true
 				return true
 			}
-			if !streamDiffJSONSpan(rec, live, p.r, p.l, elemRisk, elemShape, nil, stopAt, depth+1, false, out, stoppedEarly) {
+			if !streamDiffJSONSpan(rec, live, p.r, p.l, elemRisk, elemShape, nil, stopAt, depth+1, false, learnMode, out, stoppedEarly) {
 				return false
 			}
 		}
@@ -1748,7 +1759,7 @@ func streamDiffJSONSpan(
 		}
 		rs := string(bytes.TrimSpace(rBytes))
 		ls := string(bytes.TrimSpace(lBytes))
-		if rs == ls || sameScalar(json.Number(rs), json.Number(ls)) {
+		if rs == ls || (!learnMode && sameScalar(json.Number(rs), json.Number(ls))) {
 			return true
 		}
 		f := shaped(name, shape, models.DiffKindValueChanged, rs, ls)

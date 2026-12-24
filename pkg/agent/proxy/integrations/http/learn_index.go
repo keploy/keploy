@@ -1037,12 +1037,12 @@ func exactGroupFromEntriesFast(
 		if n.hold == nil && n.body.Empty() && len(e.m.Noise) == 0 && len(e.m.Spec.Clocks) == 0 &&
 			!declaresSources && rp.mediaType == live.mediaType &&
 			rp.mediaType != "application/x-www-form-urlencoded" &&
-			rp.mediaType != "multipart/form-data" &&
+			!strings.HasPrefix(rp.mediaType, "multipart/") &&
 			rp.header["content-encoding"] == "" && live.header["content-encoding"] == "" &&
 			!hasGzipMagic(rp.body) && !hasGzipMagic(live.body) &&
 			(len(rp.body) >= largeLearnStreamBytes || len(live.body) >= largeLearnStreamBytes) {
-			if mask, ok := parseBodyNoiseMask(e.m.Spec.ReqBodyNoise, false, nil); ok {
-				if diffs, streamed := streamJSONDiffsMasked(rp.body, live.body, mask, 1); streamed {
+			if mask, ok := parseBodyNoiseMask(e.m.Spec.ReqBodyNoise, true, nil); ok {
+				if diffs, streamed := streamJSONDiffsMaskedLearn(rp.body, live.body, mask, 1); streamed {
 					if len(diffs) == 0 {
 						lh := getLiveHead()
 						rh := n.shapeHead(rp, d)

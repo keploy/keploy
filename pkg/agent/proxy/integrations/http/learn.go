@@ -261,7 +261,7 @@ func sameRawBody(rp, live httpParts) bool {
 	if rp.mediaType != live.mediaType {
 		return false
 	}
-	if rp.mediaType == "multipart/form-data" && rp.header["content-type"] != live.header["content-type"] {
+	if strings.HasPrefix(rp.mediaType, "multipart/") && rp.header["content-type"] != live.header["content-type"] {
 		return false
 	}
 	return bytes.Equal(rp.body, live.body)
@@ -1768,11 +1768,11 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 		live.header["content-encoding"] == "" &&
 		!hasGzipMagic(live.body) &&
 		live.mediaType != "application/x-www-form-urlencoded" &&
-		live.mediaType != "multipart/form-data" {
+		!strings.HasPrefix(live.mediaType, "multipart/") {
 		if bytes.IndexByte(live.body, '[') < 0 {
 			return nil
 		}
-		if n.body.Empty() {
+		if n.body.Empty() && !integrations.DeclaresSources(mockDb) && n.sources == nil {
 			skip, err := h.streamCanSkipOrderMiss(ctx, mockDb, live, n)
 			if err != nil || skip {
 				return nil
@@ -1782,7 +1782,6 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
-	var endTurn func()
 	if int64(len(live.body)) >= largeOrderMissBytes {
 		weight := int64(len(live.body)) * 2
 		if weight < heavyCallBytes+1 {
@@ -1793,8 +1792,6 @@ func (h *HTTP) orderMiss(ctx context.Context, input *req, mockDb integrations.Mo
 			return nil
 		}
 		defer end()
-		endTurn = end
-		_ = endTurn
 		ctx = turn
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -1826,6 +1823,9 @@ func hasGzipMagic(b []byte) bool {
 // unparseable candidate or summary table exceeding maxOrderMissTableBytes
 // fails closed and returns (false, nil) so the admitted DOM orderMiss runs.
 func (h *HTTP) streamCanSkipOrderMiss(ctx context.Context, mockDb integrations.MockMemDb, live httpParts, n learnNoise) (bool, error) {
+	if integrations.DeclaresSources(mockDb) || n.sources != nil {
+		return false, nil
+	}
 	liveArrs, ok, err := streamJSONArraysCtx(ctx, live.body)
 	if err != nil {
 		return false, err
