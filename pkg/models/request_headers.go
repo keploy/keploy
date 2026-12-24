@@ -72,6 +72,9 @@ func RequestMeaningHeaderEqual(name, recorded, live string) bool {
 		return true
 	}
 	if n == "content-type" {
+		if recorded == live {
+			return true
+		}
 		return ContentTypeMediaType(recorded) == ContentTypeMediaType(live)
 	}
 	return strings.TrimSpace(recorded) == strings.TrimSpace(live)
@@ -249,10 +252,13 @@ const maxHeaderPreferenceBindings = 4096
 // preference, never a wall: when every recording under the paired token is
 // exhausted, remaining candidates continue in recorded order.
 type HeaderPreferencePairs struct {
-	mu        sync.Mutex
-	liveToRec map[headerPairKey]map[string]string
-	recToLive map[headerPairKey]map[string]string
-	total     int
+	mu                   sync.Mutex
+	liveToRec            map[headerPairKey]map[string]string
+	recToLive            map[headerPairKey]map[string]string
+	total                int
+	outsideNoticeEmitted bool
+	notices              *HeaderChangedNoticeTracker
+	customNotices        map[string]bool
 }
 
 // NewHeaderPreferencePairs returns an empty set-scoped preference table.
@@ -260,10 +266,11 @@ func NewHeaderPreferencePairs() *HeaderPreferencePairs {
 	return &HeaderPreferencePairs{
 		liveToRec: make(map[headerPairKey]map[string]string),
 		recToLive: make(map[headerPairKey]map[string]string),
+		notices:   NewHeaderChangedNoticeTracker(),
 	}
 }
 
-// Reset clears all pairings (called when a new test set is staged).
+// Reset clears all pairings and notices (called when a new test set is staged).
 func (p *HeaderPreferencePairs) Reset() {
 	if p == nil {
 		return
@@ -273,6 +280,107 @@ func (p *HeaderPreferencePairs) Reset() {
 	p.liveToRec = make(map[headerPairKey]map[string]string)
 	p.recToLive = make(map[headerPairKey]map[string]string)
 	p.total = 0
+	p.outsideNoticeEmitted = false
+	p.customNotices = nil
+	if p.notices != nil {
+		p.notices.Reset()
+	}
+}
+
+// EmitNoticeOnce returns true at most once per unique key for this set's
+// HeaderPreferencePairs instance (cleared on Reset and dropped automatically
+// when a new set replaces the HeaderPreferencePairs instance).
+func (p *HeaderPreferencePairs) EmitNoticeOnce(key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.customNotices == nil {
+		p.customNotices = make(map[string]bool, 4)
+	}
+	if p.customNotices[key] {
+		return false
+	}
+	if len(p.customNotices) >= 256 {
+		return false
+	}
+	p.customNotices[key] = true
+	return true
+}
+
+// ChangedNotices returns the set-scoped changed-header notice tracker paired
+// with p (or nil when p is nil).
+func (p *HeaderPreferencePairs) ChangedNotices() *HeaderChangedNoticeTracker {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	if p.notices == nil {
+		p.notices = NewHeaderChangedNoticeTracker()
+	}
+	t := p.notices
+	p.mu.Unlock()
+	return t
+}
+
+// EmitOutsideTestNoticeOnce marks the set's one-time outside-of-test Info
+// notice as emitted and returns true on the first call only.
+func (p *HeaderPreferencePairs) EmitOutsideTestNoticeOnce() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.outsideNoticeEmitted {
+		return false
+	}
+	p.outsideNoticeEmitted = true
+	return true
+}
+
+// IsRecordedTakenByOther reports whether recorded is already paired with a
+// different live token, or live is already paired with a different recorded
+// token, under (scope, header).
+func (p *HeaderPreferencePairs) IsRecordedTakenByOther(scope, header, recorded, live string) bool {
+	if p == nil || recorded == "" || live == "" {
+		return false
+	}
+	k := headerPairKey{
+		scope:  strings.ToLower(strings.TrimSpace(scope)),
+		header: strings.ToLower(strings.TrimSpace(header)),
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if owner, ok := p.recToLive[k][recorded]; ok && owner != live {
+		return true
+	}
+	if boundRec, ok := p.liveToRec[k][live]; ok && boundRec != recorded {
+		return true
+	}
+	return false
+}
+
+// AllPaired reports whether every diff in diffs matches an already-established
+// live -> recorded preference pair under scope.
+func (p *HeaderPreferencePairs) AllPaired(scope string, diffs []HeaderLoginDiff) bool {
+	if p == nil || len(diffs) == 0 {
+		return false
+	}
+	normScope := strings.ToLower(strings.TrimSpace(scope))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.allPairedLocked(normScope, diffs)
+}
+
+// RecordExact reserves exact login-header values (recorded == live) so another
+// live user with a renewed token prefers a free recorded value first, returning
+// a rollback closure for failed claims.
+func (p *HeaderPreferencePairs) RecordExact(scope string, exact []HeaderLoginDiff) func() {
+	if p == nil || len(exact) == 0 {
+		return nil
+	}
+	return p.recordExact(strings.ToLower(strings.TrimSpace(scope)), exact)
 }
 
 // RankHeaderCandidates orders all candidate indices according to the shared
@@ -289,6 +397,7 @@ func (p *HeaderPreferencePairs) Reset() {
 // When a new login-token preference is recorded for the winning bucket,
 // rollback undoes it if the caller fails to consume the selected candidate.
 func (p *HeaderPreferencePairs) RankHeaderCandidates(scope string, cands []HeaderRankCandidate) (order []int, rollback func()) {
+	normScope := strings.ToLower(strings.TrimSpace(scope))
 	n := len(cands)
 	if n == 0 {
 		return nil, nil
@@ -304,18 +413,122 @@ func (p *HeaderPreferencePairs) RankHeaderCandidates(scope string, cands []Heade
 
 	var rb func()
 	if len(ownIdxs) > 0 {
-		rankedOwn, ownRB := p.rankBucket(scope, cands, ownIdxs, true)
+		rankedOwn, ownRB := p.rankBucket(normScope, cands, ownIdxs, true)
 		rb = ownRB
 		if len(otherIdxs) == 0 {
 			return rankedOwn, rb
 		}
-		rankedOther, _ := p.rankBucket(scope, cands, otherIdxs, false)
+		rankedOther, _ := p.rankBucket(normScope, cands, otherIdxs, false)
 		return append(rankedOwn, rankedOther...), rb
 	}
-	return p.rankBucket(scope, cands, otherIdxs, true)
+	return p.rankBucket(normScope, cands, otherIdxs, true)
+}
+
+// RankHeaderCandidatesWithUnserved extends RankHeaderCandidates for stateful
+// cursor pools where some candidates have already been served: unserved
+// candidates are ranked first (exact -> equal login -> paired -> free -> rest),
+// followed by already-served candidates. When every candidate is already
+// served, all candidates are returned in recorded order with walkAll=true so
+// cursor walks saturate on the last recording as in v3.13.23.
+func (p *HeaderPreferencePairs) RankHeaderCandidatesWithUnserved(scope string, cands []HeaderRankCandidate, unserved []bool) (order []int, rollback func(), walkAll bool) {
+	if len(cands) == 0 {
+		return nil, nil, false
+	}
+	if len(unserved) != len(cands) {
+		ord, rb := p.RankHeaderCandidates(scope, cands)
+		return ord, rb, false
+	}
+	var unservedIdxs, servedIdxs []int
+	for i, u := range unserved {
+		if u {
+			unservedIdxs = append(unservedIdxs, i)
+		} else {
+			servedIdxs = append(servedIdxs, i)
+		}
+	}
+	if len(unservedIdxs) == 0 {
+		all := make([]int, len(cands))
+		for i := range all {
+			all[i] = i
+		}
+		return all, nil, true
+	}
+	if len(servedIdxs) == 0 {
+		ord, rb := p.RankHeaderCandidates(scope, cands)
+		return ord, rb, false
+	}
+	sub := make([]HeaderRankCandidate, len(unservedIdxs))
+	for i, idx := range unservedIdxs {
+		sub[i] = cands[idx]
+	}
+	subOrd, rb := p.RankHeaderCandidates(scope, sub)
+	if rb == nil && p != nil && len(subOrd) > 0 && len(sub[subOrd[0]].LoginDiffs) > 0 {
+		rb = p.claimFreeRecordedForExhaustedLive(strings.ToLower(strings.TrimSpace(scope)), sub[subOrd[0]].LoginDiffs)
+	}
+	out := make([]int, 0, len(cands))
+	for _, pos := range subOrd {
+		out = append(out, unservedIdxs[pos])
+	}
+	out = append(out, servedIdxs...)
+	return out, rb, false
+}
+
+// claimFreeRecordedForExhaustedLive claims an unserved recorded token for an
+// already-paired live token whose earlier paired recording was consumed, only
+// when no other live token owns that recorded value; returns a rollback func.
+func (p *HeaderPreferencePairs) claimFreeRecordedForExhaustedLive(scope string, diffs []HeaderLoginDiff) func() {
+	if p == nil || len(diffs) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var added []headerBindingRecord
+	for _, d := range diffs {
+		if d.Header == "" || d.Recorded == "" || d.Live == "" {
+			continue
+		}
+		if p.total >= maxHeaderPreferenceBindings {
+			break
+		}
+		k := headerPairKey{scope: scope, header: strings.ToLower(strings.TrimSpace(d.Header))}
+		if owner, taken := p.recToLive[k][d.Recorded]; taken && owner != d.Live {
+			continue
+		}
+		if p.recToLive[k] == nil {
+			p.recToLive[k] = make(map[string]string)
+		}
+		if _, exists := p.recToLive[k][d.Recorded]; !exists {
+			p.recToLive[k][d.Recorded] = d.Live
+			p.total++
+			added = append(added, headerBindingRecord{key: k, live: d.Live, recorded: d.Recorded, addedR: true})
+		}
+	}
+	return p.makeRollback(added)
 }
 
 func (p *HeaderPreferencePairs) rankBucket(scope string, cands []HeaderRankCandidate, idxs []int, allowBind bool) ([]int, func()) {
+	if len(idxs) == 0 {
+		return nil, nil
+	}
+	// Same host ALWAYS comes first, everywhere (before login-token or other
+	// header ranking on another host).
+	var sameHostIdxs, otherHostIdxs []int
+	for _, i := range idxs {
+		if !cands[i].HostChanged {
+			sameHostIdxs = append(sameHostIdxs, i)
+		} else {
+			otherHostIdxs = append(otherHostIdxs, i)
+		}
+	}
+	if len(sameHostIdxs) > 0 && len(otherHostIdxs) > 0 {
+		rankedSame, rb := p.rankHostBucket(scope, cands, sameHostIdxs, allowBind)
+		rankedOther, _ := p.rankHostBucket(scope, cands, otherHostIdxs, false)
+		return append(rankedSame, rankedOther...), rb
+	}
+	return p.rankHostBucket(scope, cands, idxs, allowBind)
+}
+
+func (p *HeaderPreferencePairs) rankHostBucket(scope string, cands []HeaderRankCandidate, idxs []int, allowBind bool) ([]int, func()) {
 	if len(idxs) == 0 {
 		return nil, nil
 	}

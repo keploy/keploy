@@ -46,6 +46,22 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 	if len(answered) == 0 {
 		return 0, time.Time{}, nil
 	}
+	if livePairs := integrations.HeaderPreferencePairsFor(mockDb); livePairs != nil && exactMatchingForCtx(ctx, mockDb) {
+		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		filtered := make([]*models.Mock, 0, len(answered))
+		for _, a := range answered {
+			if isLoginHeaderTakenByOther(input, liveDest, a, livePairs, n) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		if len(filtered) > 0 {
+			answered = filtered
+		} else if provenswitch.On() {
+			return 0, time.Time{}, nil
+		}
+	}
 	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
 	if !dry(answered) {
 		return 0, time.Time{}, nil
@@ -81,6 +97,22 @@ func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integratio
 	if len(reads) == 0 {
 		return nil
 	}
+	if livePairs := integrations.HeaderPreferencePairsFor(mockDb); livePairs != nil && exactMatchingForCtx(ctx, mockDb) {
+		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		filtered := make([]*models.Mock, 0, len(reads))
+		for _, a := range reads {
+			if isLoginHeaderTakenByOther(input, liveDest, a, livePairs, n) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		if len(filtered) > 0 {
+			reads = filtered
+		} else if provenswitch.On() {
+			return nil
+		}
+	}
 	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
 	var names []string
 	for _, a := range reads {
@@ -107,7 +139,7 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 		return false
 	}
 	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
-	ix, _, owned, ok := h.strictIx.owned.of(base, sr, urlNoiseKey(n.url), func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
+	ix, _, owned, ok := h.strictIx.owned.of(ctx, base, sr, urlNoiseKey(n.url), func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
 	if !ok {
 		return false
 	}
@@ -115,9 +147,12 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	if len(at) == 0 {
 		return false
 	}
-	mocks := make([]*models.Mock, len(at))
-	for i, p := range at {
-		mocks[i] = owned[p]
+	mocks := make([]*models.Mock, 0, len(at))
+	for _, p := range at {
+		mocks = append(mocks, owned[p])
+	}
+	if len(mocks) == 0 {
+		return false
 	}
 	if !h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise, autoURLDynamic, false, schemaNoiseStrict, true)(mocks) {
 		return false
@@ -178,7 +213,10 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 		if v != nil {
 			v = v.Clone()
 		}
-		matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
+		// Dry-match calls invoked from OwnRepeatRead while an outer heavy call
+		// may already hold a heavyTurns() slot must never re-enter admit().
+		dryCtx := context.WithValue(ctx, admittedKey{}, true)
+		matched, mk, _, err := h.match(dryCtx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
 		return err == nil && matched && mk != nil && mk.Spec.HTTPReq != nil
 	}
 }
@@ -201,7 +239,7 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 // that is what each reports. The caller leaves an extra call's diagnosis as
 // the match found it.
 func (h *HTTP) answeredDiag(ctx context.Context, input *req, mockDb integrations.MockMemDb, diag *matchDiag, headerNoise, bodyNoise map[string][]string, urlNoise []string) *matchDiag {
-	if !provenswitch.ExactMatching() || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
+	if !exactMatchingForCtx(ctx, mockDb) || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
 		return diag
 	}
 	consumed, _ := integrations.ConsumedInCallView(mockDb)
@@ -300,11 +338,17 @@ func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
 // fail-closed false on answeredOnly.
 func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
 
+// HeaderPreferencePairs implements integrations.HeaderPreferencePairStore
+// returning nil so dry matches on answeredOnly never mutate live set-scoped
+// pairings or emit notices.
+func (answeredOnly) HeaderPreferencePairs() *models.HeaderPreferencePairs { return nil }
+
 var (
-	_ integrations.AbsentPropagatedMatcher = answeredOnly{}
-	_ integrations.AbsentVerdictMatcher    = answeredOnly{}
-	_ integrations.AbsentNamesMatcher      = answeredOnly{}
-	_ integrations.Pass1AbsentTolerator    = answeredOnly{}
+	_ integrations.AbsentPropagatedMatcher   = answeredOnly{}
+	_ integrations.AbsentVerdictMatcher      = answeredOnly{}
+	_ integrations.AbsentNamesMatcher        = answeredOnly{}
+	_ integrations.Pass1AbsentTolerator      = answeredOnly{}
+	_ integrations.HeaderPreferencePairStore = answeredOnly{}
 )
 
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }

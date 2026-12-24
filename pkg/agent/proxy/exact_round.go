@@ -1230,7 +1230,12 @@ const restagedWhy = "the staging moved: the test set was staged again"
 // staging call was marked in (heldScope). restaged reports whether a read or
 // a consume door of it found the staging moved since.
 func (m *MockManager) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
-	h := &heldScope{roundScope: roundScope{MockManager: m, g: roundGuard{at: integrations.RoundAt{Epoch: call.Epoch()}, staging: true}}, heldIn: m.exactView()}
+	h := &heldScope{
+		roundScope:    roundScope{MockManager: m, g: roundGuard{at: integrations.RoundAt{Epoch: call.Epoch()}, staging: true}},
+		heldIn:        m.exactView(),
+		loginPairsGen: m.loginPairsGen.Load(),
+		trackerAhead:  call.TrackerAhead(),
+	}
 	h.read.at, h.read.known = call.Round()
 	snapped := false
 	if c, mine := call.StoreView().(viewCursor); mine && c.m == m {
@@ -1295,6 +1300,15 @@ type heldScope struct {
 	// teaches across windows names that window only while the round is
 	// still there (learnElsewhereAt).
 	read callRead
+	// loginPairsGen snapshots MockManager.loginPairsGen when HoldToRound
+	// creates h so ResetForReplaySession immediately fences h off from the
+	// next session's HeaderPreferencePairs table.
+	loginPairsGen uint64
+	// trackerAhead records call.TrackerAhead() when HoldToRound creates h so
+	// integrations.OutsideTestView(h) returns false even while MockManager's
+	// live view has not yet transitioned from the pool view to the opening
+	// test (eliminating the TrackerAhead TOCTOU split-brain).
+	trackerAhead bool
 	// hideBg says the call is one of them (HidesBackground): the set's
 	// background is in none of h's reads but KindBackground's, and its doors
 	// refuse it (hides).
@@ -1536,6 +1550,57 @@ func (h *heldScope) IsExplicitWorkerOrStartup(name string) bool {
 }
 
 var _ integrations.Pass1AbsentTolerator = (*heldScope)(nil)
+
+// HeaderPreferencePairs implements integrations.HeaderPreferencePairStore on
+// heldScope, failing closed (returning nil) once either staging has moved or
+// ResetForReplaySession has rotated the session's HeaderPreferencePairs table.
+func (h *heldScope) HeaderPreferencePairs() *models.HeaderPreferencePairs {
+	p := h.MockManager.HeaderPreferencePairs()
+	if h.moved() || h.MockManager.loginPairsGen.Load() != h.loginPairsGen {
+		return nil
+	}
+	return p
+}
+
+// TrackerAhead implements integrations.TrackerAheadTeller so
+// integrations.OutsideTestView returns false for calls marked while the learn
+// tracker had already opened the next test ahead of the store's view.
+func (h *heldScope) TrackerAhead() bool {
+	return h.trackerAhead
+}
+
+// OutsideTestView implements integrations.OutsideTestViewer using the
+// immutable heldIn view and trackerAhead flag captured once at HoldToRound, so
+// a mid-call test open/close (settled(false) clearing h.g.readIn) never flips
+// the call's outside-of-test decision. When heldIn is nil (no exact view, e.g.
+// keploy mock replay), return (false, false) so OutsideTestView falls through
+// to ask OutsideTestPool.
+func (h *heldScope) OutsideTestView() (bool, bool) {
+	if h.heldIn == nil {
+		return false, false
+	}
+	return !h.trackerAhead && h.heldIn.test == "", true
+}
+
+// OutsideUsedBetween implements integrations.OutsideUsedBetweenReader using
+// the held view captured at HoldToRound when present.
+func (h *heldScope) OutsideUsedBetween(name string) bool {
+	if name == "" {
+		return false
+	}
+	if h.heldIn != nil && h.heldIn.outside != nil {
+		return h.heldIn.outside.consumedBetween(name, h.heldIn.epoch.Load())
+	}
+	return h.MockManager.OutsideUsedBetween(name)
+}
+
+var (
+	_ integrations.HeaderPreferencePairStore = (*heldScope)(nil)
+	_ integrations.TrackerAheadTeller        = (*heldScope)(nil)
+	_ integrations.OutsideTestViewer         = (*heldScope)(nil)
+	_ integrations.OutsideUsedBetweenReader  = (*heldScope)(nil)
+	_ integrations.ExactMatchingReader       = (*heldScope)(nil)
+)
 
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))

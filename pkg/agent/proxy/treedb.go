@@ -93,6 +93,18 @@ func (db *TreeDb) serves(mk *models.Mock) bool {
 	return !held
 }
 
+// hasDuplicateNames reports whether this tree currently stores more than one
+// mock under the same name.
+func (db *TreeDb) hasDuplicateNames() bool {
+	if db == nil {
+		return false
+	}
+	db.mu.RLock()
+	dup := len(db.byNameDup) > 0
+	db.mu.RUnlock()
+	return dup
+}
+
 func NewTreeDb(comparator func(a, b interface{}) int) *TreeDb {
 	return newTreeDbIndexed(comparator, 0)
 }

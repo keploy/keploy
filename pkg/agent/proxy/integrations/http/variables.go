@@ -1336,7 +1336,7 @@ func sameRoute(live, rec reqView, m *models.Mock) bool {
 // variables are checked at their places apart from it, so a noise entry over
 // a variable's place never excuses a wrong value there.
 func (h *HTTP) fitsRecording(ctx context.Context, asRecorded *req, m *models.Mock, user strictNoise) bool {
-	return len(strictDiff(ctx, asRecorded, liveDestination(ctx, asRecorded), m, user)) == 0
+	return strictFitsMock(ctx, asRecorded, liveDestination(ctx, asRecorded), m, user)
 }
 
 // varStage is the variable pass's decision of a call in one attempt
@@ -1413,20 +1413,36 @@ func (h *HTTP) variableStage(ctx context.Context, input *req, mockDb integration
 				}
 			}
 		}
-		hit, commitCursor, answered := h.pickHit(hits, ownedBy(ctx), mockDb, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
+		liveDest := liveDestination(ctx, input)
+		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(ctx, input, liveDest, hits, mockDb, strictN)
+		baseMember := h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise)
+		hit, commitCursor, answered := h.pickRankedVarHit(hits, ownedBy(ctx), mockDb, statefulMocks, strictN, baseMember)
 		if answered != nil {
+			if rollbackLogin != nil {
+				rollbackLogin()
+			}
 			return varStage{diag: &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(pool), pool: pool, answered: answered}}, nil
 		}
 		served, problem, retry, err := h.serveVariables(ctx, hit, mockDb, func() redactedPlaces {
 			return heldPlaces(mockDb, hit.mock, pool, input.url.EscapedPath())
 		})
 		if err != nil {
+			if rollbackLogin != nil {
+				rollbackLogin()
+			}
 			return varStage{}, err
 		}
 		if retry {
+			if rollbackLogin != nil {
+				rollbackLogin()
+			}
 			return varStage{retry: true}, nil
 		}
 		if problem != nil {
+			if rollbackLogin != nil {
+				rollbackLogin()
+			}
 			if scope.moved() {
 				return varStage{retry: true}, nil // a test began meanwhile: check the call against it
 			}
@@ -1434,6 +1450,9 @@ func (h *HTTP) variableStage(ctx context.Context, input *req, mockDb integration
 		}
 		if commitCursor != nil {
 			commitCursor()
+		}
+		if emitLoginNotice != nil {
+			emitLoginNotice(served)
 		}
 		return varStage{served: served}, nil
 	}
@@ -1632,6 +1651,9 @@ func (h *HTTP) variableMember(ctx context.Context, input *req, scope varScope, h
 // a disagreement of the check and the table: a problem, never a retry, which
 // would be refused again forever.
 func (h *HTTP) serveVariables(ctx context.Context, hit *varHit, mockDb integrations.MockMemDb, logPlaces func() redactedPlaces) (served *models.Mock, problem *varProblem, retry bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, err
+	}
 	if hook := beforeClaimHook(ctx); hook != nil && !hook(hit.mock) {
 		return nil, nil, false, errClaimPreempted
 	}
@@ -2053,14 +2075,19 @@ func variableMismatchReport(request *http.Request, liveBody []byte, dest string,
 	return r, places
 }
 
-// withRoutePlaces is r carrying, under the proven switch, the URL path places
+// withRoutePlaces is withRoutePlacesFor using provenswitch.ExactMatching().
+func withRoutePlaces(r *models.MockMismatchReport, request *http.Request, closest *models.Mock, pool []*models.Mock, table *variables.Table, places redactedPlaces) *models.MockMismatchReport {
+	return withRoutePlacesFor(r, request, closest, pool, table, places, provenswitch.ExactMatching())
+}
+
+// withRoutePlacesFor is r carrying, when exact is true, the URL path places
 // a test variable holds on the call (routePathPlaces): segments that hold the
 // application's values, whatever else differs. The miss then names its path
 // escaped, as a place counts segments, so its shape writes them {}
 // (models.MissShape). A place of the closest mock off its route only writes
-// more {}. With the switch off, r is as built.
-func withRoutePlaces(r *models.MockMismatchReport, request *http.Request, closest *models.Mock, pool []*models.Mock, table *variables.Table, places redactedPlaces) *models.MockMismatchReport {
-	if !provenswitch.On() || r == nil || request.URL == nil {
+// more {}. When exact is false (e.g. outside a test), r is as built.
+func withRoutePlacesFor(r *models.MockMismatchReport, request *http.Request, closest *models.Mock, pool []*models.Mock, table *variables.Table, places redactedPlaces, exact bool) *models.MockMismatchReport {
+	if !exact || r == nil || request.URL == nil {
 		return r
 	}
 	if route := routePathPlaces(request, closest, pool, table); len(route) > 0 {
