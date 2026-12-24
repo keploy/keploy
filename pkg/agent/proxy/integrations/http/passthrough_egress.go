@@ -203,8 +203,10 @@ func mockHostPortMatches(mockReq *models.HTTPReq, host string, port uint32) bool
 // hostOnly strips a trailing :port from an authority (leaving bracketed IPv6 as
 // its bare hostname), for comparing against a mock URL's Hostname().
 func hostOnly(h string) string {
-	if host, _, err := net.SplitHostPort(h); err == nil {
-		return host
+	if strings.IndexByte(h, ':') >= 0 {
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			return host
+		}
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
 }
