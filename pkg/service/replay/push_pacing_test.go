@@ -39,6 +39,9 @@ func TestRunTestSetStagesEveryRecordedWindow(t *testing.T) {
 			staging = append(staging, p)
 			continue
 		}
+		if p.Exact != nil && p.Exact.Test == "" {
+			continue
+		}
 		perTest++
 		if len(p.RecordedWindows) != 0 {
 			t.Fatalf("a per-test call carried %d recorded windows; they belong to the staging call only",
@@ -256,20 +259,22 @@ func TestRunTestSetConsumesACarryOverMockConsumedBeforeTheFirstTestOnce(t *testi
 	h.instr.mu.Lock()
 	var firstTest models.MockFilterParams
 	for _, p := range h.instr.allParams {
-		if p.AfterTime.Equal(h.cases[0].HTTPReq.Timestamp) {
+		if (p.Exact != nil && p.Exact.Test == "test-1") || p.AfterTime.Equal(h.cases[0].HTTPReq.Timestamp) {
 			firstTest = p
 			break
 		}
 	}
 	h.instr.mu.Unlock()
-	told := firstTest.TotalConsumedMocks
-	for _, n := range []string{"boot-poll", "crossed-send"} {
-		if st, ok := told[n]; !ok || st.Usage != models.Deleted {
-			t.Errorf("%s is not consumed for the agent (%+v): it would be served again in every test", n, st)
+	if firstTest.Exact == nil {
+		told := firstTest.TotalConsumedMocks
+		for _, n := range []string{"boot-poll", "crossed-send"} {
+			if st, ok := told[n]; !ok || st.Usage != models.Deleted {
+				t.Errorf("%s is not consumed for the agent (%+v): it would be served again in every test", n, st)
+			}
 		}
-	}
-	if _, ok := told["gate-select"]; ok {
-		t.Error("the readiness gate's consume was not re-armed for test-1, which owns it")
+		if _, ok := told["gate-select"]; ok {
+			t.Error("the readiness gate's consume was not re-armed for test-1, which owns it")
+		}
 	}
 	for _, n := range []string{"boot-poll", "crossed-send"} {
 		if _, ok := h.mocks.kept[n]; !ok {

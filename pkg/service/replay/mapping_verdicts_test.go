@@ -340,7 +340,7 @@ func TestRunTestSetOnlyAPassingTestsConsumptionIsItsMapping(t *testing.T) {
 			name:      "--disable-mapping --update-test-mapping: failed",
 			consumed1: []models.MockState{mongoAt("mock-b", 1020), mongoAt("mock-z", 1030)}, wrongBody: true,
 			recorded: recorded, updateMapping: true, disableMapping: true,
-			want: []string{"mock-a", "mock-b"}, wantStatus: models.TestStatusFailed,
+			want: []string{"mock-a", "mock-b"}, wantStatus: models.TestStatusObsolete,
 		},
 		{
 			name:       "passed, default flag, no file: the control",

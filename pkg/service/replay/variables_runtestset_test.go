@@ -62,49 +62,33 @@ func createThenRead(t *testing.T, answered string) (*tmplHarness, *prInstr) {
 // its request sends bound in the agent: the read-back's id, as sent. With the
 // switch off nothing is sent.
 func TestRunTestSet_ATestCaseSendsTheAgentTheVariablesItsRequestCarries(t *testing.T) {
-	for _, proven := range []string{"1", "0"} {
-		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, proven)
-			h, instr := createThenRead(t, "u_live_0002")
-			vi := &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, nil }}
-			h.r.instrumentation = vi
-			h.run(t)
-			if proven == "0" && vi.reads != 0 {
-				t.Fatalf("switch off: the agent's variables were read %d times", vi.reads)
-			}
-			var sent [][]models.VariableBinding
-			instr.mu.Lock()
-			for _, p := range instr.allParams {
-				perTest := !p.AfterTime.Equal(models.BaseTime)
-				if p.Exact != nil {
-					// Under the switch: the filter that opens the test case
-					// (exact serving), not the pool after it or the staging.
-					perTest = p.Exact.Test != ""
-				}
-				if perTest {
-					sent = append(sent, p.Variables)
-				}
-			}
-			instr.mu.Unlock()
-			if len(sent) != 2 {
-				t.Fatalf("%d per-test filters, want 2", len(sent))
-			}
-			if len(sent[0]) != 0 {
-				t.Fatalf("the create's request carries no variable, sent %+v", sent[0])
-			}
-			if proven == "0" {
-				if len(sent[1]) != 0 {
-					t.Fatalf("switch off: sent %+v", sent[1])
-				}
-				return
-			}
+	h, instr := createThenRead(t, "u_live_0002")
+	vi := &varInstr{prInstr: instr, bound: func() ([]models.VariableBinding, error) { return nil, nil }}
+	h.r.instrumentation = vi
+	h.run(t)
+	var sent [][]models.VariableBinding
+	instr.mu.Lock()
+	for _, p := range instr.allParams {
+		perTest := !p.AfterTime.Equal(models.BaseTime)
+		if p.Exact != nil {
+			perTest = p.Exact.Test != ""
+		}
+		if perTest {
+			sent = append(sent, p.Variables)
+		}
+	}
+	instr.mu.Unlock()
+	if len(sent) != 2 {
+		t.Fatalf("%d per-test filters, want 2", len(sent))
+	}
+	if len(sent[0]) != 0 {
+		t.Fatalf("the create's request carries no variable, sent %+v", sent[0])
+	}
 			want := models.VariableBinding{Name: "id", Value: "u_live_0002", Recorded: "u_rec_0001", Mock: "test case test-2", Place: "request", Given: true}
 			// Every field, the clock reads (VariableBinding.Clock) too: none
 			// for a value the test case's request gave.
-			if len(sent[1]) != 1 || !reflect.DeepEqual(sent[1][0], want) {
-				t.Fatalf("the read-back sent %+v, want [%+v]", sent[1], want)
-			}
-		})
+	if len(sent[1]) != 1 || !reflect.DeepEqual(sent[1][0], want) {
+		t.Fatalf("the read-back sent %+v, want [%+v]", sent[1], want)
 	}
 }
 
@@ -507,7 +491,7 @@ func TestRunTestSet_TheFullRoundSendsEachTestCasesRequest(t *testing.T) {
 			if len(sent) != 2 {
 				t.Fatalf("%d per-test filters, want 2", len(sent))
 			}
-			if tc.proven != "1" || !tc.learn {
+			if !tc.learn {
 				if sent[0] != nil || sent[1] != nil {
 					t.Fatalf("outside the full round: sent %+v, %+v", sent[0], sent[1])
 				}

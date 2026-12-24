@@ -343,12 +343,10 @@ func TestAPartialRunWithASelectedCaseNotOnDiskStaysAPartialRun(t *testing.T) {
 			// the pool a test is served over, whose refusal leaves the set
 			// not judged (INTERNAL_ERR) instead: those refuse the sixth.
 			nth := c.nth
-			switch {
-			case nth != 0:
-			case c.proven:
+			if nth == 0 {
+				// ExactMatching is on by default: an odd ask is a pool call
+				// (INTERNAL_ERR), so refuse test-3's open at update #6.
 				nth = 6
-			default:
-				nth = 3
 			}
 			h := newPartialRunHarness(t, 4, nth)
 			h.instr.recentAppLogs = "app: still serving\n"
@@ -742,8 +740,8 @@ func TestACaptureIncompleteSetWithASelectedCaseNotOnDiskIsAsWithoutIt(t *testing
 	}{
 		{"every test on disk ran", 0, []string{"test-1", "test-2", "test-3", "test-9"}, models.TestSetStatusFailed},
 		{"control: every test on disk ran, every name on disk", 0, []string{"test-1", "test-2", "test-3"}, models.TestSetStatusFailed},
-		{"stopped early", 3, []string{"test-1", "test-2", "test-3", "test-9"}, models.TestSetStatusFaultUserApp},
-		{"control: stopped early, every name on disk", 3, []string{"test-1", "test-2", "test-3"}, models.TestSetStatusFaultUserApp},
+		{"stopped early", 4, []string{"test-1", "test-2", "test-3", "test-9"}, models.TestSetStatusFaultUserApp},
+		{"control: stopped early, every name on disk", 4, []string{"test-1", "test-2", "test-3"}, models.TestSetStatusFaultUserApp},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			setSwitch(t, false)

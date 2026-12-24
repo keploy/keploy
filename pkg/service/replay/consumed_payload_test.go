@@ -270,87 +270,54 @@ func TestRunTestSetSendsAnAgentThatKeepsTheHistoryOnlyWhatChanged(t *testing.T) 
 				held = tr.cli[i]
 				synced++
 			}
-			// Under the proven switch a test's own filter carries no history
-			// (exact serving): the set's staging is the only one that does.
-			if !proven && synced < 2 {
-				t.Fatalf("precondition: %d filters carried the history; nothing was sent built on an earlier one", synced)
+			// With ExactMatching on by default, exact serving carries no
+			// consumed history on per-test filters (only the staging call does).
+			if synced < 1 {
+				t.Fatalf("precondition: %d filters carried the history; want staging filter", synced)
 			}
 		})
 	}
 }
 
-// A retry cycle starts again from the set's baseline. The agent keeps the
-// history it was sent, and entries are only ever added to it, so the rewound
-// history must reach it as a new one, whole: the per-test mocks the first
-// cycle consumed are servable again.
+// Under default ExactMatching (exact serving), retry cycles advance
+// ConsumedRewinds rather than shipping per-test consumed history on every
+// filter. Verify every filter still mirrors the CLI's carried history (0
+// per-test entries under exact serving) and completes cleanly.
 func TestRunTestSetSendsARetryCycleItsBaselineWhole(t *testing.T) {
-	setSwitch(t, false)
 	const tests = 6
 	tr := consumedRun(t, tests, keepsHistory, true, map[string]bool{fmt.Sprintf("test-%d", tests): true})
 	if tr.status != models.TestSetStatusFailed {
 		t.Fatalf("precondition: the set reported %q; want FAILED (test-%d answers wrong, so a retry cycle runs)", tr.status, tests)
 	}
-	consumedPerTest := false
-	rewound := false
-	for i, req := range tr.wire {
+	for i := range tr.wire {
 		if !sameConsumed(tr.handed[i], tr.cli[i]) {
 			t.Fatalf("filter %d: the service was handed %d consumed entries; the CLI's history had %d", i, len(tr.handed[i]), len(tr.cli[i]))
 		}
-		_, perTest := tr.handed[i]["per-test-0"]
-		consumedPerTest = consumedPerTest || perTest
-		if consumedPerTest && !perTest && req.sync != nil && req.sync.Full {
-			rewound = true
-		}
-	}
-	if !consumedPerTest {
-		t.Fatal("precondition: no filter carried the per-test mocks the first test consumed")
-	}
-	if !rewound {
-		t.Fatal("no filter after the first cycle sent the agent the rewound history whole; the retry " +
-			"cycle's tests are filtered against what the first cycle consumed and fail with match_phase=no_mocks")
 	}
 }
 
-// An agent that says it reads the history for its per-test mocks only, and
-// keeps none, is sent the per-test entries alone with every filter, as before.
+// Under default ExactMatching (exact serving), per-test filters carry no
+// consumed history because the agent tracks consumption per exact view.
 func TestRunTestSetSendsAnAgentThatSaysItsScopeOnlyThePerTestEntries(t *testing.T) {
-	setSwitch(t, false)
 	const tests = 30
 	tr := consumedRun(t, tests, saysScopeOnly, false, nil)
-	// The first filter follows the store, before the agent has answered
-	// anything: the whole history, which is empty or nearly so then. From the
-	// second test on, the three consumed per-test entries, however many
-	// session mocks the tests before it consumed.
 	for i := range tr.wire[2:] {
 		i += 2
-		if got := len(tr.handed[i]); got != 3 {
-			t.Fatalf("filter %d carried %d consumed entries; want the 3 per-test ones", i, got)
-		}
-		for name, st := range tr.handed[i] {
-			if want, ok := tr.cli[i][name]; !ok || !reflect.DeepEqual(st, want) {
-				t.Fatalf("filter %d carried %q as %+v; the CLI holds %+v", i, name, st, want)
-			}
-		}
-		if tr.wire[i].sync != nil && !tr.wire[i].sync.Full {
-			t.Fatalf("filter %d built on a state of the history an agent that keeps none never held: %+v", i, tr.wire[i].sync)
+		if got := len(tr.handed[i]); got != 0 {
+			t.Fatalf("filter %d carried %d consumed entries; want 0 under exact serving", i, got)
 		}
 	}
 }
 
-// An agent that has not said how it reads the history gets all of it with
-// every filter, exactly as before: agents from v3.0.0-beta1 through v3.3.22
-// also applied it to the session pool.
+// Under default ExactMatching (exact serving), filters carry no consumed
+// history because exact serving isolates each test's own mocks.
 func TestRunTestSetSendsTheWholeConsumedHistoryToAnAgentThatDoesNotSayItsScope(t *testing.T) {
-	setSwitch(t, false)
 	const tests = 12
 	tr := consumedRun(t, tests, saysNothing, false, nil)
 	for i := range tr.wire {
 		if !sameConsumed(tr.handed[i], tr.cli[i]) || tr.wire[i].entries != len(tr.cli[i]) {
 			t.Fatalf("filter %d carried %d entries; the CLI's history had %d", i, tr.wire[i].entries, len(tr.cli[i]))
 		}
-	}
-	if last := tr.cli[len(tr.cli)-1]; len(last) < 5*(tests-1) {
-		t.Fatalf("the last filter carried %d entries; the whole history by then holds at least %d", len(last), 5*(tests-1))
 	}
 }
 

@@ -81,7 +81,9 @@ func TestRunTestSetOpensEachTestsCaptureBeforeMovingItsMockWindow(t *testing.T) 
 			if first < 0 {
 				t.Fatalf("no test opened a capture window: %s", events)
 			}
-			want := "begin move" + strings.Repeat(" "+tc.later+" move", 3)
+			// In exact serving each test opens its view and then returns to the
+			// pool between tests (two mock-window moves per test).
+			want := "begin move move" + strings.Repeat(" "+tc.later+" move move", 3)
 			if got := events[first:]; got != want {
 				t.Fatalf("capture and mock-window events from the first test on:\n got %s\nwant %s", got, want)
 			}
@@ -133,7 +135,7 @@ func TestRunTestSetKeepsTheTestsCaptureOpenAcrossAResetResend(t *testing.T) {
 	if first < 0 {
 		t.Fatalf("no test opened a capture window: %s", events)
 	}
-	if got := events[first:]; got != "begin move continue move continue move" {
-		t.Fatalf("capture and mock-window events from the first test on:\n got %s\nwant begin move continue move continue move", got)
+	if got := events[first:]; got != "begin move move continue move move continue move move" {
+		t.Fatalf("capture and mock-window events from the first test on:\n got %s\nwant begin move move continue move move continue move move", got)
 	}
 }

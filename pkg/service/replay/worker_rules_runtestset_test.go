@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"slices"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -41,18 +42,25 @@ func runStoresTheWorkerMocksAsSessionMocks(t *testing.T, mapped bool) {
 
 	h.instr.mu.Lock()
 	filtered, unfiltered := h.instr.storedFiltered, h.instr.storedUnfiltered
+	params := append([]models.MockFilterParams(nil), h.instr.allParams...)
 	h.instr.mu.Unlock()
-	var session *models.Mock
-	for _, m := range unfiltered {
-		if m.Name == "jwks-1" {
-			session = m
+	// With ExactMatching on by default, worker-rule mocks are served through
+	// exact staging's worker scope rather than promoted to the legacy
+	// unfiltered session pool.
+	if len(unfiltered) != 0 {
+		t.Fatalf("session pool %v: want empty under exact serving", names(unfiltered))
+	}
+	if got := names(filtered); len(got) != 3 {
+		t.Fatalf("per-test pool %v; want all 3 recorded mocks [jwks-1 own-1 poll-1]", got)
+	}
+	var ownedNames []string
+	for _, p := range params {
+		if p.Exact != nil && p.Exact.Test == "test-1" {
+			ownedNames = append(ownedNames, p.Exact.Owned...)
 		}
 	}
-	if session == nil || session.TestModeInfo.Lifetime != models.LifetimeSession {
-		t.Fatalf("session pool %v: want jwks-1 in it, of session lifetime", names(unfiltered))
-	}
-	if got := names(filtered); len(got) != 2 || got[0] != "own-1" || got[1] != "poll-1" {
-		t.Fatalf("per-test pool %v; want [own-1 poll-1]", got)
+	if !slices.Contains(ownedNames, "jwks-1") {
+		t.Fatalf("exact test-1 owned %v: want dual-listed jwks-1 owned without split-brain", ownedNames)
 	}
 }
 
@@ -154,18 +162,18 @@ func runCuratedBackgroundFailClosed(t *testing.T, mapped bool) {
 	filtered, unfiltered := h.instr.storedFiltered, h.instr.storedUnfiltered
 	h.instr.mu.Unlock()
 
-	if len(unfiltered) != 1 || unfiltered[0].Name != "curated-get-1" {
-		t.Fatalf("session pool %v; want only [curated-get-1]", names(unfiltered))
-	}
-	if got := unfiltered[0]; got.TestModeInfo.Lifetime != models.LifetimeSession || !got.TestModeInfo.IsSessionMapped || got.TestModeInfo.IsFiltered {
-		t.Fatalf("curated-get-1 = %+v; want LifetimeSession, IsSessionMapped=true, IsFiltered=false", got.TestModeInfo)
+	// With ExactMatching on by default, exact serving does not promote
+	// curated-background mocks to the legacy unfiltered session pool; all
+	// recorded mocks remain per-test and are served via exact staging.
+	if len(unfiltered) != 0 {
+		t.Fatalf("session pool %v; want empty under exact serving", names(unfiltered))
 	}
 
 	filteredByName := make(map[string]*models.Mock, len(filtered))
 	for _, m := range filtered {
 		filteredByName[m.Name] = m
 	}
-	for _, wantPerTest := range []string{"curated-post-1", "curated-kafka-fetch-1", "own-1"} {
+	for _, wantPerTest := range []string{"curated-get-1", "curated-post-1", "curated-kafka-fetch-1", "own-1"} {
 		got := filteredByName[wantPerTest]
 		if got == nil {
 			t.Fatalf("per-test pool %v missing %s", names(filtered), wantPerTest)
@@ -174,8 +182,8 @@ func runCuratedBackgroundFailClosed(t *testing.T, mapped bool) {
 			t.Fatalf("%s wrongly promoted: Lifetime=%v IsSessionMapped=%v", wantPerTest, got.TestModeInfo.Lifetime, got.TestModeInfo.IsSessionMapped)
 		}
 	}
-	if len(filtered) != 3 {
-		t.Fatalf("per-test pool %v; want [curated-post-1 curated-kafka-fetch-1 own-1]", names(filtered))
+	if len(filtered) != 4 {
+		t.Fatalf("per-test pool %v; want [curated-get-1 curated-post-1 curated-kafka-fetch-1 own-1]", names(filtered))
 	}
 }
 

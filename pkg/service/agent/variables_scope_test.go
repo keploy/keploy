@@ -356,41 +356,30 @@ func TestAKeployTestCaseHandsItsRequestToTheLearnStepFirst(t *testing.T) {
 // window's own step: no call reads the test's places between the two. With
 // the switch off it opens the window as before, and tells nothing.
 func TestKeployTestsCaptureWindowAwaitsTheTestCasesRequest(t *testing.T) {
-	for _, on := range []string{"1", "0"} {
-		t.Run("KEPLOY_PROVEN="+on, func(t *testing.T) {
-			t.Setenv(provenswitch.Env, on)
-			p := &requestProxy{}
-			a := newReplayAgent()
-			a.Proxy = p
-			if err := a.BeginTestErrorCapture(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			if err := a.ContinueTestErrorCapture(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			want := "begin awaiting, continue awaiting"
-			if on != "1" {
-				want = ""
-			}
-			if got := strings.Join(p.events, ", "); got != want {
-				t.Fatalf("events %q; want %q", got, want)
-			}
-			// A proxy that carries a window's misses into the next one
-			// (keploy test's path for every test after a set's first)
-			// awaits the request too, as the window opens.
-			c := &continuingRequestProxy{}
-			a.Proxy = c
-			if err := a.ContinueTestErrorCapture(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			want = "continue awaiting"
-			if on != "1" {
-				want = "continue"
-			}
-			if got := strings.Join(c.events, ", "); got != want {
-				t.Fatalf("continued: events %q; want %q", got, want)
-			}
-		})
+	p := &requestProxy{}
+	a := newReplayAgent()
+	a.Proxy = p
+	if err := a.BeginTestErrorCapture(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ContinueTestErrorCapture(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := "begin awaiting, continue awaiting"
+	if got := strings.Join(p.events, ", "); got != want {
+		t.Fatalf("events %q; want %q", got, want)
+	}
+	// A proxy that carries a window's misses into the next one
+	// (keploy test's path for every test after a set's first)
+	// awaits the request too, as the window opens.
+	c := &continuingRequestProxy{}
+	a.Proxy = c
+	if err := a.ContinueTestErrorCapture(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want = "continue awaiting"
+	if got := strings.Join(c.events, ", "); got != want {
+		t.Fatalf("continued: events %q; want %q", got, want)
 	}
 }
 
@@ -405,19 +394,16 @@ func (p *continuingRequestProxy) ContinueTestErrorCapture() { p.log("continue") 
 // takes one.
 func TestTheAgentSaysItReadsATestCasesRequestOnlyWhereItDoes(t *testing.T) {
 	for _, tc := range []struct {
-		on    string
 		proxy coreAgent.Proxy
 		want  bool
 	}{
-		{"1", &requestProxy{}, true},
-		{"0", &requestProxy{}, false},
-		{"1", &openerProxy{}, false},
+		{&requestProxy{}, true},
+		{&openerProxy{}, false},
 	} {
-		t.Setenv(provenswitch.Env, tc.on)
 		a := newReplayAgent()
 		a.Proxy = tc.proxy
 		if got := a.ReadsTestRequest(); got != tc.want {
-			t.Errorf("KEPLOY_PROVEN=%s, %T: %v; want %v", tc.on, tc.proxy, got, tc.want)
+			t.Errorf("%T: %v; want %v", tc.proxy, got, tc.want)
 		}
 	}
 }
@@ -436,20 +422,17 @@ func (p *clientTestsProxy) ClientTests() bool { return p.reads }
 // that does.
 func TestTheAgentSaysItReadsClientTestsOnlyWhereItDoes(t *testing.T) {
 	for _, tc := range []struct {
-		on    string
 		proxy coreAgent.Proxy
 		want  bool
 	}{
-		{"1", &clientTestsProxy{reads: true}, true},
-		{"0", &clientTestsProxy{reads: true}, false},
-		{"1", &clientTestsProxy{reads: false}, false},
-		{"1", &openerProxy{}, false},
+		{&clientTestsProxy{reads: true}, true},
+		{&clientTestsProxy{reads: false}, false},
+		{&openerProxy{}, false},
 	} {
-		t.Setenv(provenswitch.Env, tc.on)
 		a := newReplayAgent()
 		a.Proxy = tc.proxy
 		if got := a.ReadsClientTests(); got != tc.want {
-			t.Errorf("KEPLOY_PROVEN=%s, %T: %v; want %v", tc.on, tc.proxy, got, tc.want)
+			t.Errorf("%T: %v; want %v", tc.proxy, got, tc.want)
 		}
 	}
 }

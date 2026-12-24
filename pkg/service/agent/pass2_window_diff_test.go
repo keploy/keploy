@@ -567,30 +567,23 @@ func hashDiffOutcomes(lines []string) string {
 }
 
 // windowOffGoldenSHAs records the exact served-outcome SHA-256 prefixes for
-// the window-off baseline for each (KEPLOY_PROVEN, variant) pair so CI detects
-// regressions on the window-off path as well as windowed arms.
+// the window-off baseline for each variant under default ExactMatching so CI
+// detects regressions on the window-off path as well as windowed arms.
 var windowOffGoldenSHAs = map[string]string{
-	"p0/plain":   "10d3f6a8c937cbff",
-	"p0/restart": "10d3f6a8c937cbff",
-	"p0/filt":    "3df90ed5e1691003",
-	"p0/worker":  "10d3f6a8c937cbff",
-	"p0/giant":   "d1926f4433069e52",
-	"p0/exact":   "b2bfc71267588fac",
-	"p0/combo":   "a98cccb2d00fa985",
-	"p1/plain":   "69ce0dbe4dcdc568",
-	"p1/restart": "69ce0dbe4dcdc568",
-	"p1/filt":    "0a9f428fec0b836b",
-	"p1/worker":  "69ce0dbe4dcdc568",
-	"p1/giant":   "aaa76256d2beda26",
-	"p1/exact":   "040230bb9c79083a",
-	"p1/combo":   "8f632877a6f3751f",
+	"plain":   "69ce0dbe4dcdc568",
+	"restart": "69ce0dbe4dcdc568",
+	"filt":    "0a9f428fec0b836b",
+	"worker":  "69ce0dbe4dcdc568",
+	"giant":   "aaa76256d2beda26",
+	"exact":   "040230bb9c79083a",
+	"combo":   "8f632877a6f3751f",
 }
 
 // TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff drives
 // Agent.UpdateMockParams across 16 interleaved mapped and unmapped Pass-2 tests
 // (496 outcomes per run) using real MySQL wire replay, HTTP MockOutgoing, DNS,
 // and all 8 pinned kinds across all 7 variants (plain, restart, filt, worker,
-// giant >4096, exact, combo) in BOTH KEPLOY_PROVEN modes. Asserts byte-identical
+// giant >4096, exact, combo) under default ExactMatching. Asserts byte-identical
 // outcomes across window-off, window-mid (2MiB), and window-tiny (1MiB),
 // verifies the window stays engaged across all 16 tests including unmapped
 // tests, and verifies window-off matches the window-off goldens.
@@ -606,14 +599,9 @@ func TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff(t *testing.T) {
 	}
 
 	printGoldens := os.Getenv("KEPLOY_PRINT_DIFF_GOLDENS") == "1"
-	for _, mode := range []string{"", "1"} {
-		for _, v := range variants {
-			key := fmt.Sprintf("p%s/%s", mode, v.name)
-			if mode == "" {
-				key = fmt.Sprintf("p0/%s", v.name)
-			}
-			t.Run(fmt.Sprintf("PROVEN=%s/%s", mode, v.name), func(t *testing.T) {
-				t.Setenv(provenswitch.Env, mode)
+	for _, v := range variants {
+		key := v.name
+		t.Run(v.name, func(t *testing.T) {
 
 				// Arm 1: window off (full-pool baseline).
 				t.Setenv(proxyPkg.EnvMockWindow, "off")
@@ -669,8 +657,7 @@ func TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff(t *testing.T) {
 				}
 				compare("window-mid(2MiB)", midLines)
 				compare("window-tiny(1MiB)", tinyLines)
-			})
-		}
+		})
 	}
 }
 

@@ -44,8 +44,8 @@ func TestRunTestSetRetryCycleFiltersCarryTheRewindsInBothSwitches(t *testing.T) 
 				}
 			}
 			h.instr.mu.Unlock()
-			if exact != on {
-				t.Fatalf("precondition: test-1 was opened by an exact filter = %v, want %v (the switch)", exact, on)
+			if !exact {
+				t.Fatalf("precondition: test-1 was opened by an exact filter = %v, want true (ExactMatching default)", exact)
 			}
 			if want := []uint64{0, 1}; !slices.Equal(opens, want) {
 				t.Fatalf("the filters opening test-1 carry rewinds %v, want %v: the second cycle is a new pass over the set", opens, want)

@@ -9,12 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"go.keploy.io/server/v3/config"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
 	agentsvc "go.keploy.io/server/v3/pkg/service/agent"
-	"go.uber.org/zap"
 )
 
 // A replay that loads by name reaches only the mocks the set's mapping lists:
@@ -238,26 +236,7 @@ type managedAgent struct {
 }
 
 func newManagedAgent(t *testing.T, instr *prInstr) *managedAgent {
-	t.Helper()
-	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
-	t.Cleanup(mm.Close)
-	// agentsvc.New registers its incoming proxy and the pool's idle
-	// retention globally: both are put back as they were.
-	prevIncoming := coreAgent.ActiveIncomingProxy
-	t.Cleanup(func() {
-		coreAgent.RegisterIncomingProxy(prevIncoming)
-		proxyPkg.SetConnectionIdleRetention(0)
-	})
-	// The strict mock window, as config.New seeds it: the agent keeps the
-	// per-test mocks it is streamed in its on-disk store, as a replay's does.
-	cfg := &config.Config{}
-	cfg.Test.StrictMockWindow = true
-	return &managedAgent{
-		prInstr: instr,
-		agent:   agentsvc.New(zap.NewNop(), nil, &managerProxy{mm: mm}, nil, nil, cfg),
-		mm:      mm,
-		startup: map[time.Time][]string{},
-	}
+	return newExactManagedAgent(t, instr)
 }
 
 // MockOutgoing starts the set's replay session, as the proxy's Mock does.
@@ -305,8 +284,14 @@ func (f *managedAgent) UpdateMockParams(ctx context.Context, params models.MockF
 	for _, mk := range startup {
 		names = append(names, mk.Name)
 	}
+	at := params.AfterTime
+	if params.Exact != nil && params.Exact.Test != "" {
+		f.prInstr.mu.Lock()
+		at = f.prInstr.windowAfter
+		f.prInstr.mu.Unlock()
+	}
 	f.mu.Lock()
-	f.startup[params.AfterTime] = names
+	f.startup[at] = names
 	f.mu.Unlock()
 	return nil
 }

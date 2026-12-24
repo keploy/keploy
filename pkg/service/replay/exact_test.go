@@ -77,44 +77,31 @@ func TestAMockTheAgentDoesNotHoldIsNotAskedOfIt(t *testing.T) {
 // window. A test case the mapping omits owns none. With the switch off no
 // call asks for exact serving.
 func TestUnderTheSwitchEachTestCaseIsServedExactly(t *testing.T) {
-	for _, on := range []bool{true, false} {
-		t.Run(switchName(on), func(t *testing.T) {
-			setSwitch(t, on)
-			h := newPartialRunHarness(t, 2, 0)
-			pinWindows(h)
-			h.mocks.filtered = []*models.Mock{{Name: "mock-a", Kind: models.HTTP}, {Name: "mock-boot", Kind: models.HTTP}}
-			mappingFile(t, h, map[string][]models.MockEntry{"test-1": mongoEntries("mock-a")})
-			h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}})}
-			if status := h.run(t); status != models.TestSetStatusPassed {
-				t.Fatalf("status %q", status)
-			}
-			h.instr.mu.Lock()
-			params := append([]models.MockFilterParams(nil), h.instr.allParams...)
-			h.instr.mu.Unlock()
-			if !on {
-				for _, p := range params {
-					if p.Exact != nil {
-						t.Fatalf("switch off: a call asked for exact serving: %+v", p)
-					}
-				}
-				return
-			}
-			var got []models.ExactServing
-			for _, p := range params {
-				if p.Exact == nil {
-					t.Fatalf("under the switch a call was not exact serving's: %+v", p)
-				}
-				got = append(got, *p.Exact)
-			}
-			want := []models.ExactServing{
-				{Stage: true, Pool: []string{"mock-boot"}},
-				{Test: "test-1", Owned: []string{"mock-a"}}, {},
-				{Test: "test-2"}, {},
-			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("calls %+v, want %+v", got, want)
-			}
-		})
+	h := newPartialRunHarness(t, 2, 0)
+	pinWindows(h)
+	h.mocks.filtered = []*models.Mock{{Name: "mock-a", Kind: models.HTTP}, {Name: "mock-boot", Kind: models.HTTP}}
+	mappingFile(t, h, map[string][]models.MockEntry{"test-1": mongoEntries("mock-a")})
+	h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}})}
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status %q", status)
+	}
+	h.instr.mu.Lock()
+	params := append([]models.MockFilterParams(nil), h.instr.allParams...)
+	h.instr.mu.Unlock()
+	var got []models.ExactServing
+	for _, p := range params {
+		if p.Exact == nil {
+			t.Fatalf("with ExactMatching on by default a call was not exact serving's: %+v", p)
+		}
+		got = append(got, *p.Exact)
+	}
+	want := []models.ExactServing{
+		{Stage: true, Pool: []string{"mock-boot"}},
+		{Test: "test-1", Owned: []string{"mock-a"}}, {},
+		{Test: "test-2"}, {},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls %+v, want %+v", got, want)
 	}
 }
 

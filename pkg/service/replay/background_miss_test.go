@@ -72,11 +72,13 @@ func TestTheMismatchStoreKeepsTheBackgroundMark(t *testing.T) {
 // is not one: keploy test serves it to every test as a session mock
 // (models.ServeAsSession), not as a background recording.
 func TestTheStagingCallNamesTheSetsBackgroundRecordings(t *testing.T) {
-	// With the switch off: under it the staging call also names the plain
-	// startup mocks and the declared session calls
-	// (TestTheStagingCallNamesThePlainStartupMocksUnderTheSwitch).
-	t.Setenv(provenswitch.Env, "")
 	h := newPartialRunHarness(t, 2, 0)
+	h.mocks.filtered = []*models.Mock{
+		perTestMongoMock("poll-1"),
+		perTestMongoMock("jwks-1"),
+		perTestMongoMock("poll-2"),
+		perTestMongoMock("boot-1"),
+	}
 	h.replayer.mappingDB = &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
 		Worker:  []models.MockEntry{{Name: "poll-1"}, {Name: "jwks-1", Reason: models.WorkerRuleReason("jwks")}, {Name: "poll-2"}},
 		Startup: []models.MockEntry{{Name: "boot-1"}},
@@ -100,10 +102,10 @@ func TestTheStagingCallNamesTheSetsBackgroundRecordings(t *testing.T) {
 			t.Fatalf("the staging call named %v; want %v", p.BackgroundMocks, want)
 		}
 		if len(p.StartupMocks) != 0 {
-			t.Fatalf("with the switch off the staging call named plain startup mocks %v", p.StartupMocks)
+			t.Fatalf("with KEPLOY_PROVEN unset the staging call named plain startup mocks %v", p.StartupMocks)
 		}
 		if p.SessionCalls != nil {
-			t.Fatalf("with the switch off the staging call handed the agent session calls %+v", p.SessionCalls)
+			t.Fatalf("with no sessionCalls configured the staging call handed the agent session calls %+v", p.SessionCalls)
 		}
 	}
 	if staged != 1 {
@@ -116,6 +118,10 @@ func TestTheStagingCallNamesTheSetsBackgroundRecordings(t *testing.T) {
 // against it. Neither section's mock leaves, and a name of neither is not kept.
 func TestThePruneKeepsTheSetsBackgroundRecordings(t *testing.T) {
 	h := newPartialRunHarness(t, 2, 0)
+	h.mocks.filtered = []*models.Mock{
+		perTestMongoMock("poll-1"),
+		perTestMongoMock("boot-1"),
+	}
 	h.replayer.mappingDB = &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
 		Worker:  []models.MockEntry{{Name: "poll-1"}},
 		Startup: []models.MockEntry{{Name: "boot-1"}},

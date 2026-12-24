@@ -42,7 +42,7 @@ func drainedByWindow(h *prRun, byTest map[string][]models.MockState) func() []mo
 	handed := map[string]bool{}
 	return func() []models.MockState {
 		h.instr.mu.Lock()
-		after := h.instr.lastParams.AfterTime.String()
+		after := h.instr.windowAfter.String()
 		h.instr.mu.Unlock()
 		mu.Lock()
 		defer mu.Unlock()

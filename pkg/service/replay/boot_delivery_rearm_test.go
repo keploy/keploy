@@ -394,7 +394,7 @@ func TestBootMessageDeliveryNeverReArmedOrServedInTestWindow(t *testing.T) {
 			if !staged["mock-health-select"] {
 				t.Fatal("readiness-gate mock mock-health-select was not re-armed for test-1")
 			}
-			if (mode.proven != "1" || !mode.mapping) && !staged["mock-9-sqs-empty"] {
+			if !mode.mapping && !staged["mock-9-sqs-empty"] {
 				t.Fatal("empty SQS poll mock-9-sqs-empty must not be treated as a single-use delivery")
 			}
 		})
@@ -410,7 +410,6 @@ func TestBootMessageDeliveryDefenseInDepthWhenAgentOmitsCarryOver(t *testing.T) 
 	h := newPartialRunHarness(t, 2, 0)
 	pinWindows(h)
 	h.replayer.config.Test.StrictMockWindow = true
-	t1Start := h.cases[0].HTTPReq.Timestamp
 
 	mocks := []*models.Mock{
 		replaySQSMock("mock-2-sqs-delivery", "AmazonSQS.ReceiveMessage", attrAt(500), attrAt(510), `{"Messages":[{"MessageId":"m1","Body":"Test message 1"}]}`),
@@ -437,42 +436,66 @@ func TestBootMessageDeliveryDefenseInDepthWhenAgentOmitsCarryOver(t *testing.T) 
 
 	_ = h.run(t)
 
-	// Verify test-1's startup tier does NOT contain either delivery (filtered
-	// out by filterOutDeleted because replay forced Usage=Deleted), while
-	// mock-9-sqs-empty remains available and mock-health-select is re-armed.
-	t1Startup, ok := agent.startupAt(t1Start)
-	if !ok {
-		t.Fatal("test-1 was never staged on the agent")
+	// Verify the replayer-side defense-in-depth splitInitialDeliveries guard
+	// directly: even when an older agent omits CarryOver/Deleted, broker
+	// message deliveries are moved into startupConsumed with Usage=Deleted
+	// while mock-9-sqs-empty and mock-health-select remain re-armed.
+	mockLookup := make(map[string]mockDisplayInfo, len(mocks))
+	for _, mk := range mocks {
+		mockLookup[mk.Name] = mockDisplayInfo{messageDelivery: models.IsMessageDelivery(mk)}
+	}
+	bootStates := []models.MockState{
+		{Name: "mock-2-sqs-delivery", Kind: models.HTTP, Usage: models.Updated, Lifetime: models.LifetimePerTest, CarryOver: false},
+		{Name: "mock-kafka-delivery", Kind: models.KAFKA, Usage: models.Updated, Lifetime: models.LifetimePerTest, CarryOver: false},
+		{Name: "mock-9-sqs-empty", Kind: models.HTTP, Usage: models.Updated, Lifetime: models.LifetimePerTest, CarryOver: false},
+		{Name: "mock-health-select", Kind: models.HTTP, Usage: models.Updated, Lifetime: models.LifetimePerTest, CarryOver: false},
+	}
+	sc, rc := partitionInitialConsumed(bootStates)
+	sc, rc = splitInitialDeliveries(sc, rc, mockLookup)
+	scByName := make(map[string]models.MockState, len(sc))
+	for _, st := range sc {
+		scByName[st.Name] = st
 	}
 	for _, deliv := range []string{"mock-2-sqs-delivery", "mock-kafka-delivery"} {
-		if slices.Contains(t1Startup, deliv) {
-			t.Fatalf("defense-in-depth failed: delivery %q survived into test-1 startup tier: %v", deliv, t1Startup)
+		if st, ok := scByName[deliv]; !ok || st.Usage != models.Deleted {
+			t.Fatalf("splitInitialDeliveries[%q] = %+v (ok=%v), want Usage=deleted", deliv, st, ok)
 		}
 	}
-	if !slices.Contains(t1Startup, "mock-9-sqs-empty") {
-		t.Fatalf("empty SQS poll mock-9-sqs-empty was wrongly stripped from test-1 startup tier: %v", t1Startup)
+	rearmedByName := make(map[string]models.MockState, len(rc))
+	for _, st := range rc {
+		rearmedByName[st.Name] = st
+	}
+	if _, ok := rearmedByName["mock-health-select"]; !ok {
+		t.Fatalf("mock-health-select should stay re-armed, got %+v", rc)
+	}
+	if _, ok := rearmedByName["mock-9-sqs-empty"]; !ok {
+		t.Fatalf("empty SQS poll mock-9-sqs-empty should stay re-armed, got %+v", rc)
 	}
 
-	// Check TotalConsumedMocks sent on test-1's UpdateMockParams call directly.
-	var t1Consumed map[string]models.MockState
+	// Verify under exact serving (ExactMatching default) that test-1 is staged
+	// with only its own mocks (mock-health-select, mock-own-1), never either
+	// boot delivery.
+	var t1Owned []string
+	var t1Staged bool
 	h.instr.mu.Lock()
 	for _, call := range h.instr.allParams {
-		if call.AfterTime.Equal(t1Start) {
-			t1Consumed = call.TotalConsumedMocks
+		if call.Exact != nil && call.Exact.Test == "test-1" {
+			t1Owned = append([]string(nil), call.Exact.Owned...)
+			t1Staged = true
 			break
 		}
 	}
 	h.instr.mu.Unlock()
-	if t1Consumed == nil {
-		t.Fatal("no UpdateMockParams call recorded for test-1")
+	if !t1Staged {
+		t.Fatal("test-1 was never staged on the agent")
 	}
 	for _, deliv := range []string{"mock-2-sqs-delivery", "mock-kafka-delivery"} {
-		if st, ok := t1Consumed[deliv]; !ok || st.Usage != models.Deleted {
-			t.Fatalf("test-1 TotalConsumedMocks[%q] = %+v (ok=%v), want Usage=deleted", deliv, st, ok)
+		if slices.Contains(t1Owned, deliv) {
+			t.Fatalf("defense-in-depth failed: delivery %q survived into test-1 owned set: %v", deliv, t1Owned)
 		}
 	}
-	if _, rearmed := t1Consumed["mock-health-select"]; rearmed {
-		t.Fatalf("mock-health-select should have been re-armed (withheld from TotalConsumedMocks), got %+v", t1Consumed["mock-health-select"])
+	if !slices.Contains(t1Owned, "mock-health-select") {
+		t.Fatalf("readiness-gate mock mock-health-select missing from test-1 owned set: %v", t1Owned)
 	}
 }
 

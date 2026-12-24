@@ -186,9 +186,9 @@ func TestPlainStartupNamesAreTheBackgroundLessTheWorkerScope(t *testing.T) {
 	unregister()
 	require.False(t, mongoFlag(), "a Mongo recording was marked plain startup after its registration was undone")
 
-	t.Setenv(provenswitch.Env, "")
-	require.Nil(t, plainStartupNames([]string{"s1"}, nil), "with the switch off a recording was named plain startup")
-	require.Equal(t, map[string]bool{"s1": false, "w1": false}, flags(), "with the switch off a recording keploy test named plain startup was marked")
+	// With ExactMatching on by default, plain startup marking is always active.
+	require.Equal(t, []string{"s1"}, plainStartupNames([]string{"s1"}, nil))
+	require.Equal(t, map[string]bool{"s1": true, "w1": false}, flags())
 }
 
 // Under the proven switch a plain startup: recording is a test's own call
@@ -212,7 +212,9 @@ func TestAPlainStartupRecordingIsATestsOwnCallOnlyWhereItsCallCanBeDeclared(t *t
 		{"switch on, Mongo not declarable", "1", false, false},
 		{"switch on, Mongo registered", "1", true, true},
 		{"switch off, Mongo not declarable", "", false, false},
-		{"switch off, Mongo registered", "", true, false},
+		// ExactMatching is on by default: registered Mongo startup mock is
+		// marked own even without KEPLOY_PROVEN set.
+		{"switch off, Mongo registered", "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
