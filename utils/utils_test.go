@@ -40,6 +40,24 @@ func TestContainerNameFromDockerRun(t *testing.T) {
 		{"unmatched quote falls back", "docker run --name app img echo it's", "app"},
 		{"quoted value is decoded", "docker run --name 'app' img", "app"},
 		{"empty", "", ""},
+		// An option's value is no option.
+		{"--name as another option's value", "docker run --label \"--name=foo\" --name app img", "app"},
+		// The shell runs these, not keploy, so where docker run's options end
+		// is not known: a --name that is not among those read is still found.
+		{"options in a variable", "docker run $OPTS --name app img", "app"},
+		{"options in a cmd.exe variable", "docker run %OPTS% --name app img", "app"},
+		{"options from a command", "docker run --rm $(cat opts) --name app img", "app"},
+		{"options from backticks", "docker run --rm `cat opts` --name=app img", "app"},
+		{"command in an option's value", "docker run -e SHA=$(git rev-parse HEAD) --name app img", "app"},
+		{"commands in --user", "docker run --user $(id -u):$(id -g) --name app img", "app"},
+		{"options in braces", "docker run {--rm,-d} --name app img", "app"},
+		{"redirect among the options", "docker run -d 2>/dev/null --name app img", "app"},
+		{"Windows path ending in a backslash", `docker run -w C:\ --name app img`, "app"},
+		{"second command names it", "docker run -d redis && docker run --name app img", "app"},
+		{"second command after ;", "docker run -d redis; docker run --name app img", "app"},
+		{"second command on its own line", "docker run -d redis\ndocker run --name app img", "app"},
+		{"quoted name before an image in a variable", "docker run --name \"app\" $IMAGE --name worker", "app"},
+		{"line break after the command", "docker run img --name worker\n", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,6 +330,8 @@ func TestNetworkNameFromDockerRun(t *testing.T) {
 		// A --network after the image belongs to the container's own command.
 		{"network in the container command", "docker run --name app img --network host", ""},
 		{"net in the container command", "docker run --name app img --net=host", ""},
+		{"network after options in a variable", "docker run $OPTS --network mynet img", "mynet"},
+		{"network after a command in a value", "docker run --name app -e D=`date +%s` --network mynet img", "mynet"},
 		// An empty "--flag=" must not be taken as the value and stop the scan.
 		{"empty equals then a real flag", "docker run --net= --network mynet img", "mynet"},
 		{"flag with no value", "docker run --network", ""},
