@@ -521,9 +521,9 @@ func BenchmarkHTTPReplayLaxPerCall(b *testing.B) {
 					if first {
 						b.StopTimer()
 						mocks := stageLax(mm, shape, n, at)
-			if shape == "urlnoise" {
-				mm.ServeExactTest("lax-urlnoise", mocks)
-			}
+						if shape == "urlnoise" {
+							mm.ServeExactTest("lax-urlnoise", mocks)
+						}
 					}
 					j := ((k % per) * 7919) % (n / 4)
 					t0 := time.Now()

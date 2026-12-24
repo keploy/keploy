@@ -2410,7 +2410,6 @@ func (s *scopedMockDb) OutsideUsedBetween(name string) bool {
 	return integrations.OutsideUsedBetween(s.MockMemDb, name)
 }
 
-
 // ColdCacheReadPool implements integrations.ColdCacheReadPoolReader on
 // scopedMockDb.
 func (s *scopedMockDb) ColdCacheReadPool(kind models.Kind, keys []string) (integrations.ColdCacheSet, bool) {

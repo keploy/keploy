@@ -71,7 +71,7 @@ func TestStrictHTTP_RealColdCacheTwoUsersAndPIIRelaxation(t *testing.T) {
 		t.Fatalf("cold cache host-c must be refused, got 200 body=%q", b)
 	}
 
-	// Real S23 PII-masked answer relaxation through MockManager.
+	// Real PII-masked answer relaxation through MockManager.
 	mPII := makeDynHTTPMock("pii-1", http.MethodGet, "api.local", "/v1/user", "", "", `{"email":"masked@example.com"}`, recAt)
 	mPII.Spec.Metadata["keployPII"] = "v1:hash"
 	mPII.Spec.Metadata[models.PIIFieldsMetadataKey] = "resp.body.email"
