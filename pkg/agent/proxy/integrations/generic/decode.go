@@ -277,6 +277,10 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// replay stages another set, the request sees nothing of it and
 			// misses saying so (and an unheld store fails closed).
 			db, _ := integrations.HoldToRound(mockDb, call)
+			// Freeze the outside-of-test + exact-matching decision ONCE on the
+			// held store for this exchange and hand it down to framing,
+			// matching, and mismatch reporting.
+			mode := resolveGenericCallMode(db)
 
 			// Single decision-point cut rule (evaluated after the read loop so
 			// reading adds zero per-chunk overhead relative to origin/main):
@@ -287,7 +291,7 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			//   - Otherwise keep all L bytes (identical to origin/main).
 			total := totalBytes(genericRequests)
 			if b0, ok := chunkByteAt(genericRequests, 0); ok {
-				if primary := newPrefixTrackerFromDb(db); primary.hasShorterMatchingFirstByte(total, b0) {
+				if primary := newPrefixTrackerFromMode(db, mode); primary.hasShorterMatchingFirstByte(total, b0) {
 					for _, ch := range genericRequests {
 						primary.Feed(ch)
 						if primary.fed > 0 && len(primary.live) == 0 {
@@ -309,11 +313,14 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			// once. An exchange the test's own recordings answer never asks.
 			held := db
 			db = integrations.OwnRepeatRead(db, call, func() bool {
-				return findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests, true) != -1
+				if findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests, true) != -1 {
+					return true
+				}
+				return findExactMatch(ownMaskedExchanges.Of(held, 1), genericRequests, true) != -1
 			})
 			// bestMatchedIndx := 0
 			// fuzzy match gives the index for the best matched generic mock
-			matched, genericResponses, err := fuzzyMatch(ctx, logger, genericRequests, db)
+			matched, genericResponses, err := fuzzyMatchWithMode(ctx, logger, genericRequests, db, mode)
 			if err != nil {
 				utils.LogError(logger, err, "error while matching generic mocks")
 			}
@@ -338,7 +345,7 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				if n == 0 {
 					answered, _ = answeredExchanges(db)
 				}
-				report := buildGenericMismatchReport(ctx, genericRequests, db, answered)
+				report := buildGenericMismatchReportWithMode(ctx, genericRequests, db, answered, mode)
 				// The miss was decided where the request first read the
 				// round: whether that read found a staging is told from it.
 				integrations.StampMark(report, call)

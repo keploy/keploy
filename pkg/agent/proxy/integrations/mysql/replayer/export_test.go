@@ -202,6 +202,12 @@ func CountStatementKeysForTest(f func()) (int, map[string]int) {
 	return calls, filed
 }
 
+// OutsideCacheBuildsForTest returns the number of outside-pool index builds
+// performed for db so tests can assert revision-keyed caching.
+func OutsideCacheBuildsForTest(db integrations.MockMemDb) int64 {
+	return mysqlOutsideCacheBuilds(db)
+}
+
 // CountUnnamedExecKeysForTest runs f and returns how many times a mock's
 // unnamedExecIndex keys were computed meanwhile, by the store's indexes or by
 // an exact view's index of the mocks it owns. f must not run matches on other

@@ -19,26 +19,43 @@ const streamScratchSize = 32 << 10
 // No base64 payload is eagerly decoded when building the spec; only the total
 // decoded byte length and the first byte are inspected.
 type recordedSpec struct {
-	pieces    []models.Payload
-	totalLen  int
-	firstByte byte
+	pieces      []models.Payload
+	pieceMasked []bool
+	totalLen    int
+	firstByte   byte
+	firstMasked bool
+	firstBinary bool
+}
+
+func (s recordedSpec) firstByteMatches(b byte) bool {
+	if !s.firstMasked {
+		return s.firstByte == b
+	}
+	if s.firstBinary {
+		return true
+	}
+	return sameMaskedByte(s.firstByte, b)
 }
 
 // buildRecordedSpec builds a recordedSpec for mock if its request has a known,
-// non-empty, unredacted byte sequence. Noisy (obfuscated) mocks and mocks with
-// unknown/unreadable payload encodings are excluded so framing fails closed.
+// non-empty byte sequence. Under exact matching, masked pieces listed in
+// mock.Noise are tracked by length and shape (matching findExactMatch); without
+// exact matching noisy mocks remain excluded so framing fails closed.
 func buildRecordedSpec(mock *models.Mock, exact bool) (recordedSpec, bool) {
 	if mock == nil || mock.Kind != models.GENERIC || len(mock.Spec.GenericRequests) == 0 {
 		return recordedSpec{}, false
 	}
 	var nc *util.NoiseChecker
-	if !exact && len(mock.Noise) > 0 {
+	if len(mock.Noise) > 0 {
 		nc = util.NewNoiseChecker(mock.Noise)
 	}
 	total := 0
 	var firstByte byte
 	haveFirst := false
-	for _, p := range mock.Spec.GenericRequests {
+	firstMasked := false
+	firstBinary := false
+	var pieceMasked []bool
+	for i, p := range mock.Spec.GenericRequests {
 		if len(p.Message) == 0 {
 			return recordedSpec{}, false
 		}
@@ -46,8 +63,15 @@ func buildRecordedSpec(mock *models.Mock, exact bool) (recordedSpec, bool) {
 			return recordedSpec{}, false
 		}
 		msg := p.Message[0]
-		if nc != nil && nc.IsNoisy(msg.Data) {
-			return recordedSpec{}, false
+		noisy := nc != nil && nc.IsNoisy(msg.Data)
+		if noisy {
+			if !exact {
+				return recordedSpec{}, false
+			}
+			if pieceMasked == nil {
+				pieceMasked = make([]bool, len(mock.Spec.GenericRequests))
+			}
+			pieceMasked[i] = true
 		}
 		if msg.Type != models.String && msg.Type != binaryPayload {
 			return recordedSpec{}, false
@@ -63,6 +87,8 @@ func buildRecordedSpec(mock *models.Mock, exact bool) (recordedSpec, bool) {
 			}
 			firstByte = b0
 			haveFirst = true
+			firstMasked = noisy
+			firstBinary = msg.Type == binaryPayload
 		}
 		total += n
 	}
@@ -70,9 +96,12 @@ func buildRecordedSpec(mock *models.Mock, exact bool) (recordedSpec, bool) {
 		return recordedSpec{}, false
 	}
 	return recordedSpec{
-		pieces:    mock.Spec.GenericRequests,
-		totalLen:  total,
-		firstByte: firstByte,
+		pieces:      mock.Spec.GenericRequests,
+		pieceMasked: pieceMasked,
+		totalLen:    total,
+		firstByte:   firstByte,
+		firstMasked: firstMasked,
+		firstBinary: firstBinary,
 	}, true
 }
 
@@ -109,23 +138,30 @@ func recordedPieceFirstByte(msg models.OutputBinary) (byte, bool) {
 // recordedReader streams the raw bytes of a slice of GenericRequest payloads
 // lazily, decoding base64 payloads on demand into caller-provided scratch space.
 type recordedReader struct {
-	pieces []models.Payload
-	idx    int
-	strOff int
-	b64Dec io.Reader
+	pieces      []models.Payload
+	pieceMasked []bool
+	idx         int
+	strOff      int
+	b64Dec      io.Reader
 }
 
 func newRecordedReader(pieces []models.Payload) recordedReader {
 	return recordedReader{pieces: pieces}
 }
 
-func (r *recordedReader) readSome(dst []byte) (int, error) {
+func newMaskedRecordedReader(pieces []models.Payload, pieceMasked []bool) recordedReader {
+	return recordedReader{pieces: pieces, pieceMasked: pieceMasked}
+}
+
+func (r *recordedReader) readSomeWithFlags(dst []byte) (int, bool, bool, error) {
 	for r.idx < len(r.pieces) {
 		p := r.pieces[r.idx]
 		if len(p.Message) == 0 {
-			return 0, io.ErrUnexpectedEOF
+			return 0, false, false, io.ErrUnexpectedEOF
 		}
 		msg := p.Message[0]
+		masked := r.pieceMasked != nil && r.pieceMasked[r.idx]
+		binary := msg.Type == binaryPayload
 		if msg.Type == models.String {
 			if r.strOff >= len(msg.Data) {
 				r.idx++
@@ -134,7 +170,7 @@ func (r *recordedReader) readSome(dst []byte) (int, error) {
 			}
 			n := copy(dst, msg.Data[r.strOff:])
 			r.strOff += n
-			return n, nil
+			return n, masked, false, nil
 		}
 		if r.b64Dec == nil {
 			r.b64Dec = base64.NewDecoder(base64.StdEncoding, strings.NewReader(msg.Data))
@@ -144,29 +180,34 @@ func (r *recordedReader) readSome(dst []byte) (int, error) {
 			if err == io.EOF {
 				r.idx++
 				r.b64Dec = nil
-				return n, nil
+				return n, masked, binary, nil
 			}
-			return n, err
+			return n, masked, binary, err
 		}
 		if err == io.EOF {
 			r.idx++
 			r.b64Dec = nil
 			continue
 		}
-		return 0, err
+		return 0, masked, binary, err
 	}
-	return 0, io.EOF
+	return 0, false, false, io.EOF
 }
 
 // matchNext compares the next len(want) bytes from r against want using scratch.
-// Returns true iff r yields len(want) bytes equal to want with no decode error.
+// Returns true iff r yields len(want) bytes matching want (byte-for-byte on
+// non-masked pieces, length/shape on masked pieces) with no decode error.
 func (r *recordedReader) matchNext(want, scratch []byte) bool {
 	off := 0
 	for off < len(want) {
 		lim := min(len(want)-off, len(scratch))
-		n, err := r.readSome(scratch[:lim])
+		n, masked, binary, err := r.readSomeWithFlags(scratch[:lim])
 		if n > 0 {
-			if !bytes.Equal(scratch[:n], want[off:off+n]) {
+			if masked {
+				if !maskedBytesMatch(scratch[:n], want[off:off+n], binary) {
+					return false
+				}
+			} else if !bytes.Equal(scratch[:n], want[off:off+n]) {
 				return false
 			}
 			off += n
@@ -190,10 +231,14 @@ func (r *recordedReader) matchNextBudgeted(want, scratch []byte, budget *int) bo
 		if lim > *budget {
 			lim = *budget
 		}
-		n, err := r.readSome(scratch[:lim])
+		n, masked, binary, err := r.readSomeWithFlags(scratch[:lim])
 		if n > 0 {
 			*budget -= n
-			if !bytes.Equal(scratch[:n], want[off:off+n]) {
+			if masked {
+				if !maskedBytesMatch(scratch[:n], want[off:off+n], binary) {
+					return false
+				}
+			} else if !bytes.Equal(scratch[:n], want[off:off+n]) {
 				return false
 			}
 			off += n
@@ -211,7 +256,7 @@ func (r *recordedReader) atEnd(scratch []byte) bool {
 		var b [1]byte
 		scratch = b[:]
 	}
-	n, err := r.readSome(scratch[:1])
+	n, _, _, err := r.readSomeWithFlags(scratch[:1])
 	return n == 0 && err == io.EOF
 }
 
@@ -237,13 +282,35 @@ func newPrefixTrackerFromDb(mockDb integrations.MockMemDb) *prefixTracker {
 	if mockDb == nil {
 		return &prefixTracker{}
 	}
-	//nolint:staticcheck // SA1019: the generic parser reads its pool through GetSessionMocks.
-	mocks, err := mockDb.GetSessionMocks()
-	if err != nil || len(mocks) == 0 {
+	return newPrefixTrackerFromMode(mockDb, resolveGenericCallMode(mockDb))
+}
+
+func newPrefixTrackerFromMode(mockDb integrations.MockMemDb, mode genericCallMode) *prefixTracker {
+	if mockDb == nil {
 		return &prefixTracker{}
 	}
-	exact := integrations.ExactMatching(mockDb)
-	return newPrefixTracker(mocks, exact)
+	if mode.useOutsidePool {
+		snap := mode.outsideSnap
+		if snap == nil {
+			snap, _, _ = getGenericOutsideSnapshot(mockDb)
+		}
+		specs := snap.getPrefixSpecs()
+		if len(specs) == 0 {
+			return &prefixTracker{}
+		}
+		return &prefixTracker{specs: specs}
+	}
+	var mocks []*models.Mock
+	var err error
+	//nolint:staticcheck // SA1019: the generic parser reads its pool through GetSessionMocks.
+	mocks, err = mockDb.GetSessionMocks()
+	if err != nil {
+		return &prefixTracker{}
+	}
+	if len(mocks) == 0 {
+		return &prefixTracker{}
+	}
+	return newPrefixTracker(mocks, mode.exact)
 }
 
 func newPrefixTracker(mocks []*models.Mock, exact bool) *prefixTracker {
@@ -261,7 +328,7 @@ func newPrefixTracker(mocks []*models.Mock, exact bool) *prefixTracker {
 // 0 < lastEnd < total is impossible unless such a recording exists.
 func (t *prefixTracker) hasShorterMatchingFirstByte(total int, b0 byte) bool {
 	for _, s := range t.specs {
-		if s.totalLen < total && s.firstByte == b0 {
+		if s.totalLen < total && s.firstByteMatches(b0) {
 			return true
 		}
 	}
@@ -276,10 +343,10 @@ func (t *prefixTracker) Feed(chunk []byte) {
 	if t.fed == 0 {
 		b0 := chunk[0]
 		for _, s := range t.specs {
-			if s.firstByte == b0 {
+			if s.firstByteMatches(b0) {
 				t.live = append(t.live, prefixCandidate{
 					spec:   s,
-					reader: newRecordedReader(s.pieces),
+					reader: newMaskedRecordedReader(s.pieces, s.pieceMasked),
 				})
 			}
 		}
@@ -338,7 +405,15 @@ func isCompleteChain(chunks [][]byte, start, end int, specs []recordedSpec) bool
 	var byFirst [256][]int
 	for i, s := range specs {
 		if s.totalLen > 0 && s.totalLen <= end-start {
-			byFirst[s.firstByte] = append(byFirst[s.firstByte], i)
+			if !s.firstMasked {
+				byFirst[s.firstByte] = append(byFirst[s.firstByte], i)
+				continue
+			}
+			for b := 0; b < 256; b++ {
+				if s.firstByteMatches(byte(b)) {
+					byFirst[b] = append(byFirst[b], i)
+				}
+			}
 		}
 	}
 
@@ -388,7 +463,7 @@ func matchSpecAt(chunks [][]byte, off int, spec recordedSpec, scratch []byte, bu
 	if ci < 0 {
 		return false
 	}
-	r := newRecordedReader(spec.pieces)
+	r := newMaskedRecordedReader(spec.pieces, spec.pieceMasked)
 	rem := spec.totalLen
 	for rem > 0 {
 		if *budget <= 0 {
