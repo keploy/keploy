@@ -4906,6 +4906,30 @@ func TestDynamicVal_Parent0d86MonotonicityNoNewRefusals(t *testing.T) {
 	})
 	require.Equal(t, VerdictUnclear, vSlotInb, "inbound known slot date HH:MM must still match parent template rule, got %s (%q)", vSlotInb, rSlotInb)
 
+	// Minute-precision "now" when an inbound JSON body carries the same minute
+	// must stay VerdictUnclear on both same-day and next-day replays.
+	ksCheckinInb := NewKnownSet()
+	ksCheckinInb.AddInboundTokensFromText(`{"checkin_at":"2026-12-24 09:00"}`)
+	ksCheckinInb.Freeze()
+	require.False(t, ksCheckinInb.FromOutside("2026-12-24 09:00"), "inbound JSON tokenization must not glue date HH:MM without seconds")
+	dec24Morning := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	dec24Afternoon := time.Date(2026, 12, 24, 16, 20, 0, 0, time.UTC)
+	dec25Afternoon := time.Date(2026, 12, 25, 14, 30, 0, 0, time.UTC)
+	vMinSame, _, rMinSame := MatchFieldValueVerdict("created_at", "2026-12-24 09:00", "2026-12-24 16:20", Options{
+		RecordedAt:           dec24Morning,
+		Now:                  dec24Afternoon,
+		IsKnownValue:         ksCheckinInb.FromOutside,
+		IsKnownRecordedValue: ksCheckinInb.InRecordedSet,
+	})
+	require.Equal(t, VerdictUnclear, vMinSame, "same-day minute-precision now with matching inbound JSON body must stay VerdictUnclear, got %s (%q)", vMinSame, rMinSame)
+	vMinNext, _, rMinNext := MatchFieldValueVerdict("created_at", "2026-12-24 09:00", "2026-12-25 14:30", Options{
+		RecordedAt:           dec24Morning,
+		Now:                  dec25Afternoon,
+		IsKnownValue:         ksCheckinInb.FromOutside,
+		IsKnownRecordedValue: ksCheckinInb.InRecordedSet,
+	})
+	require.Equal(t, VerdictUnclear, vMinNext, "next-day minute-precision now with matching inbound JSON body must stay VerdictUnclear, got %s (%q)", vMinNext, rMinNext)
+
 	tmplOptsYear := Options{
 		RecordedAt:           dec24,
 		Now:                  jan2,
@@ -5010,6 +5034,8 @@ func TestDynamicVal_MonotoneAgainstFrozenBaseAndParent(t *testing.T) {
 			{"named_dmy_turn", "24-Dec-2026", "02-Jan-2027"},
 			{"date_hhmm_1d", "2026-12-25 09:00", "2026-12-26 09:00"},
 			{"date_hhmm_turn", "2026-12-24 09:00", "2027-01-02 09:00"},
+			{"date_hhmm_same_day_moved", "2026-12-24 09:00", "2026-12-24 16:20"},
+			{"date_hhmm_next_day_moved", "2026-12-24 09:00", "2026-12-25 14:30"},
 			{"rfc3339_1d", "2026-12-24T10:00:00Z", "2026-12-25T10:00:00Z"},
 			{"sql_dt_1d", "2026-12-24 10:00:00", "2026-12-25 10:00:00"},
 			{"tmpl_delim", "report-2026-12-24.csv", "report-2027-01-02.csv"},
@@ -5030,7 +5056,7 @@ func TestDynamicVal_MonotoneAgainstFrozenBaseAndParent(t *testing.T) {
 			{"dec24_jan2", time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC), time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)},
 			{"dec31_jan1", time.Date(2026, 12, 31, 23, 30, 0, 0, time.UTC), time.Date(2027, 1, 1, 0, 30, 0, 0, time.UTC)},
 		},
-		Modes: []string{"unknown", "rec_in_answer", "rec_in_request", "incomplete", "inbound_rec", "live_in_answer"},
+		Modes: []string{"unknown", "rec_in_answer", "rec_in_request", "incomplete", "inbound_rec", "inbound_json_tokens", "live_in_answer"},
 	}
 
 	// Evaluate the full generated matrix on HEAD first (always runs, even
@@ -5041,12 +5067,18 @@ func TestDynamicVal_MonotoneAgainstFrozenBaseAndParent(t *testing.T) {
 	reqSets := make([][]*KnownSet, len(spec.Clocks))
 	liveAnsSets := make([][]*KnownSet, len(spec.Clocks))
 	inbSets := make([]*KnownSet, len(spec.Pairs))
+	inbJSONSets := make([]*KnownSet, len(spec.Pairs))
 	for pi, p := range spec.Pairs {
 		ksI := NewKnownSet()
 		ksI.AddInbound(p.Rec)
 		ksI.AddInboundTokensFromText(p.Rec)
 		ksI.Freeze()
 		inbSets[pi] = ksI
+
+		ksIJ := NewKnownSet()
+		ksIJ.AddInboundTokensFromText(`{"v":"` + p.Rec + `"}`)
+		ksIJ.Freeze()
+		inbJSONSets[pi] = ksIJ
 	}
 	for ci, cc := range spec.Clocks {
 		ansSets[ci] = make([]*KnownSet, len(spec.Pairs))
@@ -5108,6 +5140,10 @@ func TestDynamicVal_MonotoneAgainstFrozenBaseAndParent(t *testing.T) {
 					opts.WasAnsweredBefore = ks.AnsweredBefore
 				case "inbound_rec":
 					ks := inbSets[pi]
+					opts.IsKnownValue = ks.FromOutside
+					opts.IsKnownRecordedValue = ks.InRecordedSet
+				case "inbound_json_tokens":
+					ks := inbJSONSets[pi]
 					opts.IsKnownValue = ks.FromOutside
 					opts.IsKnownRecordedValue = ks.InRecordedSet
 				case "live_in_answer":
@@ -5196,12 +5232,18 @@ func main() {
 	reqSets := make([][]*dv.KnownSet, len(spec.Clocks))
 	liveAnsSets := make([][]*dv.KnownSet, len(spec.Clocks))
 	inbSets := make([]*dv.KnownSet, len(spec.Pairs))
+	inbJSONSets := make([]*dv.KnownSet, len(spec.Pairs))
 	for pi, p := range spec.Pairs {
 		ksI := dv.NewKnownSet()
 		ksI.AddInbound(p.Rec)
 		ksI.AddInboundTokensFromText(p.Rec)
 		ksI.Freeze()
 		inbSets[pi] = ksI
+
+		ksIJ := dv.NewKnownSet()
+		ksIJ.AddInboundTokensFromText(` + "`{\"v\":\"`" + ` + p.Rec + ` + "`\"}`" + `)
+		ksIJ.Freeze()
+		inbJSONSets[pi] = ksIJ
 	}
 	for ci, cc := range spec.Clocks {
 		ansSets[ci] = make([]*dv.KnownSet, len(spec.Pairs))
@@ -5262,6 +5304,10 @@ func main() {
 					opts.WasAnsweredBefore = ks.AnsweredBefore
 				case "inbound_rec":
 					ks := inbSets[pi]
+					opts.IsKnownValue = ks.FromOutside
+					opts.IsKnownRecordedValue = ks.InRecordedSet
+				case "inbound_json_tokens":
+					ks := inbJSONSets[pi]
 					opts.IsKnownValue = ks.FromOutside
 					opts.IsKnownRecordedValue = ks.InRecordedSet
 				case "live_in_answer":

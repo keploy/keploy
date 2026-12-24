@@ -1488,7 +1488,7 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 		// Preserve space-separated SQL/Python datetimes as a single token so
 		// recording-day timestamps don't emit bare dates into KnownSet,
 		// while still indexing the full datetime for inbound text (!skipTimestamps).
-		if isKnownSetSkippedDate(tok) && isFollowedByTimeOfDay(text, i) {
+		if isKnownSetSkippedDate(tok) && (isFollowedByTimeOfDayWithSeconds(text, i) || (skipTimestamps && isFollowedByTimeOfDay(text, i))) {
 			i++ // consume space
 			for i < n && !isTokenSplitByte(text[i]) && text[i] != '\\' {
 				i++
