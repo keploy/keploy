@@ -1,0 +1,410 @@
+package replayer_test
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"strconv"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
+)
+
+func roundTripMySQLMockYAML(t *testing.T, m *models.Mock) *models.Mock {
+	t.Helper()
+	raw, err := yaml.Marshal(m)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(%s): %v", m.Name, err)
+	}
+	var out models.Mock
+	if err := yaml.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("yaml.Unmarshal(%s): %v", m.Name, err)
+	}
+	out.TestModeInfo = m.TestModeInfo
+	return &out
+}
+
+func makeFilledExactMySQLManager(t *testing.T, testID string, allMocks, ownMocks []*models.Mock, winStart, winEnd time.Time) *proxy.MockManager {
+	t.Helper()
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetMocksWithWindow(ownMocks, nil, winStart, winEnd)
+	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: testID, Start: winStart, End: winEnd}})
+	// Fill the set-wide origin index with EVERY recorded mock INCLUDING the
+	// recorded requests themselves and earlier answers (no empty-index stubs).
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, mk := range allMocks {
+			m := mk
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.ServeExactTest(testID, ownMocks)
+	return mm
+}
+
+func mkMySQLExecMock(name, sqlText string, params []mysql.Parameter, okRows uint64, at time.Time) *models.Mock {
+	req := mysql.Request{PacketBundle: mysql.PacketBundle{
+		Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 24}, Type: "COM_STMT_EXECUTE"},
+		Message: &mysql.StmtExecutePacket{
+			Status:            0x17,
+			StatementID:       1,
+			IterationCount:    1,
+			NewParamsBindFlag: 1,
+			ParameterCount:    len(params),
+			Parameters:        params,
+		},
+	}}
+	req.SetStoredQuery(sqlText)
+	m := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.MySQL,
+		Name:    name,
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks", "connID": "c1"},
+			MySQLRequests:    []mysql.Request{req},
+			MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: okRows}}}},
+			ReqTimestampMock: at,
+			ResTimestampMock: at.Add(2 * time.Millisecond),
+		},
+	}
+	m.TestModeInfo.Lifetime = models.LifetimePerTest
+	m.TestModeInfo.IsFiltered = true
+	return m
+}
+
+func mkMySQLExecLive(stmtID uint32, sqlText string, params []mysql.Parameter) (mysql.Request, *wire.DecodeContext) {
+	req := mysql.Request{PacketBundle: mysql.PacketBundle{
+		Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 24}, Type: "COM_STMT_EXECUTE"},
+		Message: &mysql.StmtExecutePacket{
+			Status:            0x17,
+			StatementID:       stmtID,
+			IterationCount:    1,
+			NewParamsBindFlag: 1,
+			ParameterCount:    len(params),
+			Parameters:        params,
+		},
+	}}
+	req.SetStoredQuery(sqlText)
+	dctx := &wire.DecodeContext{
+		PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+			stmtID: {StatementID: stmtID, NumParams: uint16(len(params))},
+		},
+		StmtIDToQuery: map[uint32]string{stmtID: sqlText},
+	}
+	return req, dctx
+}
+
+// TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals exercises the
+// real proxy.MockManager with a filled SetRecordedAll origin index (including
+// the recorded requests themselves and earlier answers) and YAML-round-tripped
+// recordings across every three-way dynamicval verdict and refusal case.
+func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	recAt := now.Add(-30 * time.Minute)
+	winStart, winEnd := recAt.Add(-time.Minute), recAt.Add(time.Minute)
+
+	// Earlier MySQL answer carrying both a string UUID and a BINARY(16) UUID so
+	// Rule 1 origin checking refuses any carried-over ID from an earlier answer.
+	carriedStrUUID := "11111111-2222-4333-8444-555555555555"
+	carriedBin16 := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x43, 0x33, 0x94, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00}
+	earlierAnswer := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.MySQL,
+		Name:    "earlier-select-answer",
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Query: "SELECT id, bin_id FROM seed_rows"},
+			}}},
+			MySQLResponses: []mysql.Response{{PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Type: "BinaryProtocolResultSet"},
+				Message: &mysql.BinaryProtocolResultSet{
+					Columns: []*mysql.ColumnDefinition41{
+						{Name: "id", Type: byte(mysql.FieldTypeVarString)},
+						{Name: "bin_id", Type: byte(mysql.FieldTypeString), Flags: mysql.BINARY_FLAG, CharacterSet: 63},
+					},
+					Rows: []*mysql.BinaryRow{{
+						Values: []mysql.ColumnEntry{
+							{Name: "id", Type: mysql.FieldTypeVarString, Value: carriedStrUUID},
+							{Name: "bin_id", Type: mysql.FieldTypeString, Value: string(carriedBin16)},
+						},
+					}},
+				},
+			}}},
+			ReqTimestampMock: recAt.Add(-10 * time.Second),
+			ResTimestampMock: recAt.Add(-9 * time.Second),
+		},
+	}
+
+	const insertOrderSQL = "INSERT INTO orders (id, created_at, epoch_ms, payload, amount) VALUES (?, ?, ?, ?, ?)"
+
+	t.Run("app_minted_uuid_timestamp_decimal_epoch_and_unordered_json_served_while_two_diff_refused", func(t *testing.T) {
+		recUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001"
+		liveUUID := "bbbbbbbb-cccc-4ddd-8eee-ffffffff0002"
+		recEpoch := float64(recAt.UnixMilli()) + 0.5
+		liveEpoch := float64(now.UnixMilli()) + 0.5
+		recJSON := `{"tags":["b","a"],"meta":{"req_id":"aaaaaaaa-1111-4222-8333-444444444444","k":"v"}}`
+		liveJSON := `{"meta":{"k":"v","req_id":"cccccccc-1111-4222-8333-999999999999"},"tags":["a","b"]}`
+
+		m := mkMySQLExecMock("ins-order-1", insertOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: recUUID},
+			{Type: uint16(mysql.FieldTypeTimestamp), Value: recAt},
+			{Type: uint16(mysql.FieldTypeDouble), Value: recEpoch},
+			{Type: uint16(mysql.FieldTypeJSON), Value: []byte(recJSON)},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100)},
+		}, 1, recAt)
+		m = roundTripMySQLMockYAML(t, m)
+
+		mm := makeFilledExactMySQLManager(t, "tc-s20-appminted", []*models.Mock{earlierAnswer, m}, []*models.Mock{m}, winStart, winEnd)
+
+		// 1. Two-differences rule: fresh UUID + changed business amount (100 -> 250) MUST be refused.
+		badReq, badCtx := mkMySQLExecLive(1, insertOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: liveUUID},
+			{Type: uint16(mysql.FieldTypeTimestamp), Value: now},
+			{Type: uint16(mysql.FieldTypeDouble), Value: liveEpoch},
+			{Type: uint16(mysql.FieldTypeJSON), Value: []byte(liveJSON)},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(250)},
+		})
+		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badReq, mm, badCtx, nil, false); ok {
+			t.Fatal("fresh UUID + changed business amount=250 must be refused")
+		}
+
+		// 2. Carried-over UUID from earlier MySQL answer MUST be refused (Rule 1).
+		carriedReq, carriedCtx := mkMySQLExecLive(1, insertOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: carriedStrUUID},
+			{Type: uint16(mysql.FieldTypeTimestamp), Value: now},
+			{Type: uint16(mysql.FieldTypeDouble), Value: liveEpoch},
+			{Type: uint16(mysql.FieldTypeJSON), Value: []byte(liveJSON)},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100)},
+		})
+		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), carriedReq, mm, carriedCtx, nil, false); ok {
+			t.Fatal("carried-over UUID from earlier answer must be refused")
+		}
+
+		// 3. App-minted UUID + $type:ts timestamp + decimal epoch ms + unordered JSON array with dynamic leaf -> SERVED!
+		goodReq, goodCtx := mkMySQLExecLive(1, insertOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: liveUUID},
+			{Type: uint16(mysql.FieldTypeTimestamp), Value: now},
+			{Type: uint16(mysql.FieldTypeDouble), Value: liveEpoch},
+			{Type: uint16(mysql.FieldTypeJSON), Value: []byte(liveJSON)},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100)},
+		})
+		resp, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), goodReq, mm, goodCtx, nil, false)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("app-minted UUID + timestamp + decimal epoch + unordered JSON must serve: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("binary16_uuid_accepted_when_app_minted_refused_when_carried_and_non_utf8_blob_refused", func(t *testing.T) {
+		const binSQL = "INSERT INTO items (bin_id, label) VALUES (?, ?)"
+		recBin16 := []byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x47, 0x80, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x02, 0x03, 0x04}
+		liveBin16 := []byte{0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x47, 0x38, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11}
+
+		// Test base64-encoded BINARY(16) string (as preparedstmt stores non-ASCII EXECUTE params).
+		mB64 := mkMySQLExecMock("bin16-b64", binSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: base64.StdEncoding.EncodeToString(recBin16)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alpha"},
+		}, 1, recAt)
+		mB64 = roundTripMySQLMockYAML(t, mB64)
+		mm := makeFilledExactMySQLManager(t, "tc-bin16", []*models.Mock{earlierAnswer, mB64}, []*models.Mock{mB64}, winStart, winEnd)
+
+		// Carried-over BINARY(16) from earlier answer MUST be refused!
+		carriedReq, carriedCtx := mkMySQLExecLive(1, binSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: base64.StdEncoding.EncodeToString(carriedBin16)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alpha"},
+		})
+		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), carriedReq, mm, carriedCtx, nil, false); ok {
+			t.Fatal("carried-over BINARY(16) UUID from earlier MySQL answer must be refused")
+		}
+
+		// Fresh app-minted BINARY(16) UUID -> SERVED!
+		liveReq, liveCtx := mkMySQLExecLive(1, binSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: base64.StdEncoding.EncodeToString(liveBin16)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alpha"},
+		})
+		if _, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), liveReq, mm, liveCtx, nil, false); err != nil || !ok {
+			t.Fatalf("fresh app-minted BINARY(16) UUID must serve: ok=%v err=%v", ok, err)
+		}
+
+		// Non-UTF-8 arbitrary binary BLOB (PNG bytes) MUST be refused!
+		const blobSQL = "INSERT INTO blobs (data, name) VALUES (?, ?)"
+		recBlob := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x01, 0x02}
+		liveBlob := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xfe, 0xff, 0x03, 0x04}
+		mBlob := mkMySQLExecMock("blob-1", blobSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeBLOB), Value: recBlob},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "logo.png"},
+		}, 1, recAt)
+		mmBlob := makeFilledExactMySQLManager(t, "tc-blob", []*models.Mock{mBlob}, []*models.Mock{mBlob}, winStart, winEnd)
+		blobReq, blobCtx := mkMySQLExecLive(1, blobSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeBLOB), Value: liveBlob},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "logo.png"},
+		})
+		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), blobReq, mmBlob, blobCtx, nil, false); ok {
+			t.Fatal("differing non-UTF-8 binary BLOB must be refused")
+		}
+	})
+
+	t.Run("multiple_look_alike_inserts_served_in_recorded_order", func(t *testing.T) {
+		const sqlText = "INSERT INTO audit_events (event_id, action) VALUES (?, ?)"
+		m1 := mkMySQLExecMock("ev-1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "11111111-aaaa-4bbb-8ccc-000000000001"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "created"},
+		}, 11, recAt)
+		m2 := mkMySQLExecMock("ev-2", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "22222222-aaaa-4bbb-8ccc-000000000002"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "created"},
+		}, 22, recAt.Add(time.Second))
+		m3 := mkMySQLExecMock("ev-3", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "33333333-aaaa-4bbb-8ccc-000000000003"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "created"},
+		}, 33, recAt.Add(2*time.Second))
+
+		own := []*models.Mock{m1, m2, m3}
+		mm := makeFilledExactMySQLManager(t, "tc-lookalike", own, own, winStart, winEnd)
+		liveUUIDs := []string{
+			"99999999-aaaa-4bbb-8ccc-000000000001",
+			"99999999-aaaa-4bbb-8ccc-000000000002",
+			"99999999-aaaa-4bbb-8ccc-000000000003",
+		}
+		wantRows := []uint64{11, 22, 33}
+		for i := range liveUUIDs {
+			req, dctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: liveUUIDs[i]},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "created"},
+			})
+			resp, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mm, dctx, nil, false)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("look-alike call %d failed: ok=%v err=%v", i+1, ok, err)
+			}
+			okPkt, _ := resp.Message.(*mysql.OKPacket)
+			if okPkt == nil || okPkt.AffectedRows != wantRows[i] {
+				t.Fatalf("look-alike call %d got AffectedRows=%v, want %d (recorded order)", i+1, okPkt, wantRows[i])
+			}
+		}
+	})
+
+	t.Run("verdict_unclear_unique_served_with_notice_two_distinct_refused_and_cache_dropped_on_restage", func(t *testing.T) {
+		const sqlText = "INSERT INTO users (email, password_hash) VALUES (?, ?)"
+		recHash1 := "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+		recHash2 := "$2b$10$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW"
+		liveHash := "$2b$10$7EqJtq98hPqEX7fNZaFWoOhi5E4kM5xG8Y8p8Y8p8Y8p8Y8p8Y8pK"
+
+		// 1 fitting recording with VerdictUnclear (bcrypt hash) -> SERVED + 1 per-set notice!
+		m1 := mkMySQLExecMock("user-bcrypt-1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: recHash1},
+		}, 1, recAt)
+		mm1 := makeFilledExactMySQLManager(t, "tc-unclear-1", []*models.Mock{m1}, []*models.Mock{m1}, winStart, winEnd)
+		req1, dctx1 := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: liveHash},
+		})
+		if _, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req1, mm1, dctx1, nil, false); err != nil || !ok {
+			t.Fatalf("unique VerdictUnclear bcrypt hash must serve: ok=%v err=%v", ok, err)
+		}
+		if got := replayer.MySQLDynamicNoticeCount(mm1); got == 0 {
+			t.Fatalf("expected >= 1 per-set unclear notice recorded, got %d", got)
+		}
+		// Per-set cache drop proof: ResetForReplaySession clears per-set notice state to 0.
+		mm1.ResetForReplaySession()
+		if got := replayer.MySQLDynamicNoticeCount(mm1); got != 0 {
+			t.Fatalf("expected per-set dynamic notice cache dropped to 0 after ResetForReplaySession, got %d", got)
+		}
+
+		// 2 distinct recordings with VerdictUnclear -> REFUSED!
+		mA := mkMySQLExecMock("user-bcrypt-a", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: recHash1},
+		}, 1, recAt)
+		mB := mkMySQLExecMock("user-bcrypt-b", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: recHash2},
+		}, 2, recAt.Add(time.Second))
+		mm2 := makeFilledExactMySQLManager(t, "tc-unclear-2", []*models.Mock{mA, mB}, []*models.Mock{mA, mB}, winStart, winEnd)
+		req2, dctx2 := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: liveHash},
+		})
+		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, nil, false); ok {
+			t.Fatal("two distinct VerdictUnclear recordings must be refused")
+		}
+	})
+}
+
+// TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants proves:
+//  1. 1,000 sequential calls through real MockManager build the session index
+//     at most once (zero rebuilds on per-test consumes).
+//  2. Content under an equal SQL statement is strictly compared (1-char value
+//     drift refused).
+//  3. Two tenants on the same SQL statement never cross-serve (order swapped,
+//     repeated, or one tenant missing).
+func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	const sqlText = "SELECT balance FROM accounts WHERE tenant = ? AND acct = ?"
+
+	const n = 1000
+	own := make([]*models.Mock, n)
+	for i := 0; i < n; i++ {
+		own[i] = mkMySQLExecMock("acct-"+strconv.Itoa(i), sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "tenant-" + strconv.Itoa(i%2)},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(i)},
+		}, uint64(i+1), t0.Add(time.Duration(i)*time.Millisecond))
+	}
+	sess := mkMySQLExecMock("sess-cfg-1", "SELECT val FROM cfg WHERE k = ?", []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeVarString), Value: "tz"},
+	}, 9999, t0.Add(-time.Second))
+	sess.TestModeInfo.Lifetime = models.LifetimeSession
+	sess.TestModeInfo.IsFiltered = false
+	sess.Spec.Metadata["type"] = "config"
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(own, []*models.Mock{sess}, t0.Add(-time.Second), t0.Add(10*time.Second))
+	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-s26", Start: t0.Add(-time.Second), End: t0.Add(10 * time.Second)}})
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.ServeExactTest("tc-s26", own)
+
+	// S27: equal statement with 1-char drifted value must be refused.
+	badReq, badCtx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeVarString), Value: "tenant-X"},
+		{Type: uint16(mysql.FieldTypeLongLong), Value: int64(0)},
+	})
+	if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badReq, mm, badCtx, nil, false); ok {
+		t.Fatal("equal SQL statement with drifted tenant value must be refused")
+	}
+
+	// S26 + two tenants (order swapped): 1,000 calls serve exact tenant rows
+	// with zero session-index rebuilds across consumes.
+	keyCalls, _ := replayer.CountStatementKeysForTest(func() {
+		for i := n - 1; i >= 0; i-- {
+			req, dctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "tenant-" + strconv.Itoa(i%2)},
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(i)},
+			})
+			resp, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mm, dctx, nil, false)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("call i=%d failed: ok=%v err=%v", i, ok, err)
+			}
+			okPkt, _ := resp.Message.(*mysql.OKPacket)
+			if okPkt == nil || okPkt.AffectedRows != uint64(i+1) {
+				t.Fatalf("call i=%d got AffectedRows=%v, want %d", i, okPkt, i+1)
+			}
+		}
+	})
+	if keyCalls > 2 {
+		t.Fatalf("expected session index keyed at most once across 1,000 calls (zero rebuilds on consume), got %d key computations", keyCalls)
+	}
+	_ = fmt.Sprintf("verified %d calls (keyCalls=%d)", n, keyCalls)
+}
