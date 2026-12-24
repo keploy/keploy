@@ -132,29 +132,34 @@ func RecordIncoming(ctx context.Context, logger *zap.Logger, clientConn, destCon
 			// An HTTP request sent over cleartext HTTP/2 (h2c), not a gRPC
 			// call: recorded as the HTTP request it is, by the HTTP
 			// capture, with its filters, deduper and body handling, as an
-			// HTTP/1.x request is (incoming/http.go). Check ingress filters
-			// before pressure counting so excluded probes never inflate
-			// memory-guard drop totals.
-			if Utils.IsIngressFiltered(logger, stream.HTTPReq, opts) {
-				if stream.HTTPReq.Body != nil {
-					_ = stream.HTTPReq.Body.Close()
+			// HTTP/1.x request is (incoming/http.go). When the memory guard
+			// is paused (now or when the request was read), check ingress
+			// filters before pressure counting so excluded probes never
+			// inflate memory-guard drop totals, while unpaused filtered
+			// requests still reach Utils.CaptureHook so callers can record
+			// their discarded window.
+			if stream.RequestPaused || memoryguard.IsRecordingPaused() {
+				if Utils.IsIngressFiltered(logger, stream.HTTPReq, opts) {
+					if stream.HTTPReq.Body != nil {
+						_ = stream.HTTPReq.Body.Close()
+					}
+					if stream.HTTPResp != nil && stream.HTTPResp.Body != nil {
+						_ = stream.HTTPResp.Body.Close()
+					}
+					return
 				}
-				if stream.HTTPResp != nil && stream.HTTPResp.Body != nil {
-					_ = stream.HTTPResp.Body.Close()
+				// A pause of the memory guard as its request was read costs it,
+				// as it costs an HTTP/1.x request read then (pausedAtRequest):
+				// its mocks went.
+				if Utils.SkipGRPCUnderPressure(ctx, stream.RequestPaused) {
+					if stream.HTTPReq.Body != nil {
+						_ = stream.HTTPReq.Body.Close()
+					}
+					if stream.HTTPResp != nil && stream.HTTPResp.Body != nil {
+						_ = stream.HTTPResp.Body.Close()
+					}
+					return
 				}
-				return
-			}
-			// A pause of the memory guard as its request was read costs it,
-			// as it costs an HTTP/1.x request read then (pausedAtRequest):
-			// its mocks went.
-			if Utils.SkipGRPCUnderPressure(ctx, stream.RequestPaused) {
-				if stream.HTTPReq.Body != nil {
-					_ = stream.HTTPReq.Body.Close()
-				}
-				if stream.HTTPResp != nil && stream.HTTPResp.Body != nil {
-					_ = stream.HTTPResp.Body.Close()
-				}
-				return
 			}
 			Utils.CaptureHook(syncMock.WithWindow(windowCtx, win), logger, t, stream.HTTPReq, stream.HTTPResp, stream.ReqTime, stream.RespTime, opts, synchronous, mapping, appPort)
 			return
