@@ -2802,3 +2802,137 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 		require.NotContains(t, msg2, secretB)
 	}
 }
+
+func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	knownVal := "known-carried-id-0001"
+	isKnown := func(v string) bool { return v == knownVal }
+	baseOpts := Options{RecordedAt: recAt, Now: now, IsKnownValue: isKnown, IsKnownRecordedValue: isKnown}
+
+	// Pairs that cannot be app-made MUST return VerdictDifferent across all parsers.
+	diffRows := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"currency_usd", "price", "US$100.00", "US$250.00"},
+		{"currency_eur", "price", "€10.50", "€20.50"},
+		{"region_gcp", "region", "us-east1", "us-west1"},
+		{"region_aws", "region", "us-east-1", "us-west-2"},
+		{"region_prod", "region", "us-east1-prod", "us-west2-prod"},
+		{"version_short", "version", "v1", "v2"},
+		{"version_beta", "version", "v1beta1", "v1beta2"},
+		{"version_rc", "version", "v2rc1", "v2rc2"},
+		{"fiscal_quarter", "period", "2026Q1", "2026Q2"},
+		{"plain_emails", "email", "alice@example.com", "bob@example.com"},
+		{"tenantA_tenantB", "tenant", "tenantA", "tenantB"},
+		{"tenantA_uuid_underscore", "key", "tenantA_550e8400-e29b-41d4-a716-446655440001", "tenantB_9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
+		{"tenantA_uuid_txt", "key", "tenantA_550e8400-e29b-41d4-a716-446655440001.txt", "tenantB_9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d.txt"},
+		{"tenantA_uuid_colon", "key", "tenantA:550e8400-e29b-41d4-a716-446655440001", "tenantB:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
+		{"word_vs_number_wrong", "sku", "SKU-0119", "SKU-WRONG"},
+		{"word_vs_number_diff", "sku", "SKU-0000", "SKU-DIFF"},
+		{"word_vs_number_bad", "sku", "SKU-0119", "SKU-BAD"},
+		{"comma_numbers", "ids", "1,1,2", "1,2,2"},
+	}
+	for _, tc := range diffRows {
+		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+		require.Equal(t, VerdictDifferent, v, "%s (%q vs %q) got %s (%q), want VerdictDifferent", tc.name, tc.rec, tc.live, v, reason)
+	}
+
+	// Everything numbered (a new number from the app is normal), named-month
+	// dates, random prefixed hex/base36/nanoid IDs, and multi-segment entity
+	// codes MUST stay VerdictUnclear (never refused).
+	unclearKeep := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"numbered_order_dash", "order_id", "order-1001", "order-1002"},
+		{"numbered_order_eu", "order_id", "order-1001-eu", "order-1002-eu"},
+		{"numbered_hash_ticket", "ticket", "#100001", "#100002"},
+		{"numbered_user", "user", "user1", "user2"},
+		{"numbered_user_email", "email", "user1@example.com", "user2@example.com"},
+		{"numbered_acct", "account", "acct_100", "acct_200"},
+		{"numbered_sku_alnum", "sku", "SKU100A", "SKU200B"},
+		{"numbered_sku_delim_letter", "sku", "SKU-100-A", "SKU-200-B"},
+		{"numbered_order_delim_letter", "order_id", "order-1001-a", "order-1002-b"},
+		{"numbered_order_concat", "order_no", "ORDER1000001", "ORDER1000002"},
+		{"numbered_version_4digit", "id", "v1001", "v1002"},
+		{"named_month_date_dmy", "date", "31-Dec-2026", "01-Jan-2027"},
+		{"named_month_date_ymd", "date", "2026-Dec-31", "2027-Jan-01"},
+		{"date_prefixed_hex", "key", "2026-12-23-aabbcc", "2026-12-24-ddeeff"},
+		{"date_prefixed_base36", "key", "20261223_xkmpqr", "20261224_wtrbnv"},
+		{"counter_prefixed_base36", "key", "1001-xkmpqr", "1002-wtrbnv"},
+		{"haikunator_random_name", "name", "happy-tiger-4821", "calm-fox-9103"},
+		{"prefixed_hex_digits_vs_letters", "req_id", "req_123456", "req_abcdef"},
+		{"prefixed_short_hex_cafe", "job_id", "job-4821", "job-cafe"},
+		{"prefixed_base36_digits_vs_letters", "ord_id", "ord_049281", "ord_xkmpqr"},
+		{"prefixed_pod_digits_vs_letters", "pod", "pod-12345", "pod-xkpmr"},
+		{"region_prefixed_random_suffix", "node", "us-east1-xkmpqr", "us-east1-wtrbnv"},
+		{"events_same_prefix_date", "table", "events_20261223", "events_20261224"},
+		{"k8s_pod_name", "pod", "api-server-7b9d4c6f5-xk2p9", "api-server-7b9d4c6f5-12345"},
+		{"worker_pod_at", "worker", "gen1234@pod-abc", "gen5678@pod-xyz"},
+		{"random_code_alnum", "code", "abc123", "xyz789"},
+		{"random_code_mixed", "code", "abcdef", "k7x9p2"},
+		{"dotted_non_event", "target", "order.v1.created", "order.v2.created"},
+	}
+	for _, tc := range unclearKeep {
+		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+		require.Equal(t, VerdictUnclear, v, "%s (%q vs %q) got %s (%q), want VerdictUnclear", tc.name, tc.rec, tc.live, v, reason)
+	}
+
+	// Genuine app-made dynamic shapes (short IDs, prefix_<random>, prefix-<random>,
+	// hashes, epoch millis) MUST remain VerdictDynamic (never refused).
+	dynamicKeep := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"payu_hash_field", "hash", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"},
+		{"ord_dash_millis", "order_no", "ORD-1766570400123", "ORD-1766570405999"},
+		{"ord_concat_millis", "order_no", "ORD1766570400123", "ORD1766570405999"},
+		{"short_nanoid_7", "id", "V1StGXR", "k9Lm2Qp"},
+		{"short_hex_8", "id", "a3f90c12", "7b4e2d81"},
+		{"short_base36_9", "id", "k8m2p9x4q", "r3v7n1c5z"},
+		{"prefix_underscore_random", "id", "ord_a3f90c12", "ord_7b4e2d81"},
+		{"prefix_dash_random", "id", "req-V1StGXR", "req-k9Lm2Qp"},
+	}
+	for _, tc := range dynamicKeep {
+		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+		require.NotEqual(t, VerdictDifferent, v, "%s (%q vs %q) must NOT be refused (got %s reason=%q)", tc.name, tc.rec, tc.live, v, reason)
+	}
+
+	// 2,000 random nanoid(21) + 2,000 random base64url(22) pairs: ZERO VerdictDifferent.
+	const nanoidAlpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
+	rng := rand.New(rand.NewSource(20261224))
+	genNanoid := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = nanoidAlpha[rng.Intn(len(nanoidAlpha))]
+		}
+		return string(b)
+	}
+	genB64URL := func() string {
+		raw := make([]byte, 16)
+		for i := range raw {
+			raw[i] = byte(rng.Intn(256))
+		}
+		return base64.RawURLEncoding.EncodeToString(raw)
+	}
+	for i := 0; i < 2000; i++ {
+		r1, l1 := genNanoid(21), genNanoid(21)
+		if r1 != l1 {
+			v, _, reason := MatchFieldValueVerdict("id", r1, l1, baseOpts)
+			require.NotEqual(t, VerdictDifferent, v, "nanoid #%d (%q vs %q) refused: %q", i, r1, l1, reason)
+		}
+		r2, l2 := genB64URL(), genB64URL()
+		if r2 != l2 {
+			v, _, reason := MatchFieldValueVerdict("token", r2, l2, baseOpts)
+			require.NotEqual(t, VerdictDifferent, v, "base64url #%d (%q vs %q) refused: %q", i, r2, l2, reason)
+		}
+	}
+}
