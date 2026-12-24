@@ -1160,7 +1160,10 @@ func hasSQLValuesKeyword(sqlText string) bool {
 		return false
 	}
 	upper := strings.ToUpper(sqlText)
-	return strings.Contains(upper, "VALUES") || strings.Contains(upper, "VALUE")
+	if indexWholeSQLWord(upper, "INSERT") < 0 && indexWholeSQLWord(upper, "REPLACE") < 0 {
+		return false
+	}
+	return indexWholeSQLWord(upper, "VALUES") >= 0 || indexWholeSQLWord(upper, "VALUE") >= 0
 }
 
 // canonicalInListElemKey renders a JSON-decoded MySQL parameter/literal value

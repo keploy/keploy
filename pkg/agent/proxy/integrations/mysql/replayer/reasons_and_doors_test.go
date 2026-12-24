@@ -561,13 +561,13 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 			t.Fatalf("swapped multi-row INSERT EXECUTE with NOW()/NULL = (%q, ok=%v, miss=%s, err=%v), want ok-ex-rows", okInfo(resp), ok, miss, err)
 		}
 
-		// COM_STMT_EXECUTE swapped rows with function wrapping '?' (UUID_TO_BIN(?)).
-		fnStmt := "INSERT INTO items (id, label, created_at) VALUES (UUID_TO_BIN(?), ?, NOW()), (UUID_TO_BIN(?), ?, NOW())"
+		// COM_STMT_EXECUTE swapped rows with function wrapping '?' + literal (UUID_TO_BIN(?, 1), COALESCE(?, 0)).
+		fnStmt := "INSERT INTO items (id, label, created_at) VALUES (UUID_TO_BIN(?, 1), COALESCE(?, 'none'), NOW()), (UUID_TO_BIN(?, 1), COALESCE(?, 'none'), NOW())"
 		fndctx := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: fnStmt}}
 		fnm := mkReasonsExecMock(t, "ex-fn-rows", fnStmt, "ok-fn-rows", recParams, base.Add(time.Second))
 		fnmm := makeExactTestMySQLManager(t, "cov-ins-fn", []*models.Mock{fnm}, nil, []*models.Mock{fnm}, winStart, winEnd, base.Add(time.Minute))
 		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, liveParams), fnmm, fndctx); err != nil || !ok || okInfo(resp) != "ok-fn-rows" {
-			t.Fatalf("swapped multi-row INSERT EXECUTE with UUID_TO_BIN(?) = (%q, ok=%v, miss=%s, err=%v), want ok-fn-rows", okInfo(resp), ok, miss, err)
+			t.Fatalf("swapped multi-row INSERT EXECUTE with UUID_TO_BIN(?, 1)/COALESCE = (%q, ok=%v, miss=%s, err=%v), want ok-fn-rows", okInfo(resp), ok, miss, err)
 		}
 	})
 
@@ -601,10 +601,13 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		liveDelComma := "DELETE o FROM orders o, tmp_ids_6ba7b810_9dad_41d1_80b4_00c04fd43002 t WHERE o.id = t.id"
 		recUpdSub := "UPDATE orders SET status = 'done' WHERE id IN (SELECT id FROM tmp_ids_550e8400_e29b_41d4_a716_446655440001)"
 		liveUpdSub := "UPDATE orders SET status = 'done' WHERE id IN (SELECT id FROM tmp_ids_6ba7b810_9dad_41d1_80b4_00c04fd43002)"
+		recStraight := "SELECT o.id FROM orders o STRAIGHT_JOIN tmp_ids_550e8400_e29b_41d4_a716_446655440001 t ON o.id = t.id"
+		liveStraight := "SELECT o.id FROM orders o STRAIGHT_JOIN tmp_ids_6ba7b810_9dad_41d1_80b4_00c04fd43002 t ON o.id = t.id"
 		mu := mkTestMySQLQueryMock(t, "tbl-upd-comma", recUpdComma, "ok-upd-comma", base.Add(4*time.Second), nil, nil)
 		md := mkTestMySQLQueryMock(t, "tbl-del-comma", recDelComma, "ok-del-comma", base.Add(5*time.Second), nil, nil)
 		ms := mkTestMySQLQueryMock(t, "tbl-upd-sub", recUpdSub, "ok-upd-sub", base.Add(6*time.Second), nil, nil)
-		mmComma := makeExactTestMySQLManager(t, "cov-comma", []*models.Mock{mu, md, ms}, nil, []*models.Mock{mu, md, ms}, winStart, winEnd, base.Add(time.Minute))
+		mj := mkTestMySQLQueryMock(t, "tbl-straight", recStraight, "ok-straight", base.Add(7*time.Second), nil, nil)
+		mmComma := makeExactTestMySQLManager(t, "cov-comma", []*models.Mock{mu, md, ms, mj}, nil, []*models.Mock{mu, md, ms, mj}, winStart, winEnd, base.Add(time.Minute))
 		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveUpdComma), mmComma, dctx); err != nil || !ok || okInfo(resp) != "ok-upd-comma" {
 			t.Fatalf("UPDATE comma-join dynamic table = (%q, ok=%v, miss=%s, err=%v), want ok-upd-comma", okInfo(resp), ok, miss, err)
 		}
@@ -613,6 +616,9 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		}
 		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveUpdSub), mmComma, dctx); err != nil || !ok || okInfo(resp) != "ok-upd-sub" {
 			t.Fatalf("UPDATE subquery dynamic table = (%q, ok=%v, miss=%s, err=%v), want ok-upd-sub", okInfo(resp), ok, miss, err)
+		}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveStraight), mmComma, dctx); err != nil || !ok || okInfo(resp) != "ok-straight" {
+			t.Fatalf("STRAIGHT_JOIN dynamic table = (%q, ok=%v, miss=%s, err=%v), want ok-straight", okInfo(resp), ok, miss, err)
 		}
 	})
 
@@ -754,6 +760,29 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		}
 		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.New(core), liveSLD, mm, dctx); err != nil || !ok || logs.Len() < 1 {
 			t.Fatalf("COM_STMT_SEND_LONG_DATA cut chunk = (ok=%v, miss=%s, err=%v, logs=%d), want served with notice", ok, miss, err, logs.Len())
+		}
+	})
+
+	t.Run("no_early_parser_known_value_check_before_dynamicval", func(t *testing.T) {
+		// Record a known date/report value in an earlier mock so dynamicval's
+		// origin index sees it, then verify mysql/replayer never refuses before
+		// dynamicval's own date/value rules run.
+		recDateQ := "SELECT id FROM exports WHERE report_day = '2026-12-24' AND kind = 'daily'"
+		liveDateQ := "SELECT id FROM exports WHERE report_day = '2027-01-02' AND kind = 'daily'"
+		recRepQ := "SELECT id FROM exports WHERE tag = 'report-2026-12-24' AND kind = 'daily'"
+		liveRepQ := "SELECT id FROM exports WHERE tag = 'report-2027-01-02' AND kind = 'daily'"
+
+		knownSeed := mkTestMySQLQueryMock(t, "known-seed", "SELECT '2026-12-24', 'report-2026-12-24'", "seed-ok", base.Add(-2*time.Second), nil, nil)
+		mDate := mkTestMySQLQueryMock(t, "exp-date", recDateQ, "ok-date", base.Add(time.Second), nil, nil)
+		mRep := mkTestMySQLQueryMock(t, "exp-rep", recRepQ, "ok-rep", base.Add(2*time.Second), nil, nil)
+		core, logs := observer.New(zapcore.InfoLevel)
+		mm := makeExactTestMySQLManager(t, "cov-known-date", []*models.Mock{knownSeed, mDate, mRep}, nil, []*models.Mock{knownSeed, mDate, mRep}, winStart, winEnd, base.AddDate(0, 0, 9))
+
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.New(core), liveQueryReq(liveDateQ), mm, dctx); err != nil || !ok || okInfo(resp) != "ok-date" {
+			t.Fatalf("known recorded date 2026-12-24 -> 2027-01-02 = (%q, ok=%v, miss=%s, err=%v), want ok-date", okInfo(resp), ok, miss, err)
+		}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.New(core), liveQueryReq(liveRepQ), mm, dctx); err != nil || !ok || okInfo(resp) != "ok-rep" {
+			t.Fatalf("known recorded report-2026-12-24 -> report-2027-01-02 = (%q, ok=%v, miss=%s, err=%v, logs=%d), want ok-rep served", okInfo(resp), ok, miss, err, logs.Len())
 		}
 	})
 }

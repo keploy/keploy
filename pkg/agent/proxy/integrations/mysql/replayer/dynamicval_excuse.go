@@ -143,24 +143,37 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 							switch x := sub.(type) {
 							case *sqlparser.Literal:
 								hasNestedLit = true
-								return false, nil
 							case *sqlparser.Argument:
 								args = append(args, x)
 							}
 							return true, nil
 						}, e)
-						if hasNestedLit {
-							return "", nil, false
-						}
 						if len(args) == 0 {
+							if hasNestedLit {
+								return "", nil, false
+							}
 							return sqlparser.String(e), nil, true
 						}
-						// Replace positional bind-var names (:v1, :v2, ...) with a
-						// canonical placeholder so rows with the same function shape
-						// (e.g. UUID_TO_BIN(?)) compare equal across rows.
+						// Replace positional bind-var names (:v1, :v2, ..., :v10) at
+						// token boundaries so rows with the same function shape
+						// (e.g. UUID_TO_BIN(?), UUID_TO_BIN(?, 1), COALESCE(?, 0))
+						// compare equal across rows without :v1 colliding with :v10.
 						s := sqlparser.String(e)
 						for _, a := range args {
-							s = strings.Replace(s, sqlparser.String(a), "?", 1)
+							tok := sqlparser.String(a)
+							for off := 0; off+len(tok) <= len(s); {
+								idx := strings.Index(s[off:], tok)
+								if idx < 0 {
+									break
+								}
+								pos := off + idx
+								end := pos + len(tok)
+								if end == len(s) || !isSQLIdentByte(s[end]) {
+									s = s[:pos] + "?" + s[end:]
+									break
+								}
+								off = pos + 1
+							}
 						}
 						return s, args, true
 					}
@@ -621,16 +634,6 @@ func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval
 	}
 }
 
-func mysqlPairIsKnown(opts dynamicval.Options, recVal, liveVal string) bool {
-	if opts.IsKnownValue != nil && (opts.IsKnownValue(recVal) || opts.IsKnownValue(liveVal)) {
-		return true
-	}
-	if opts.IsKnownRecordedValue != nil && opts.IsKnownRecordedValue(liveVal) {
-		return true
-	}
-	return false
-}
-
 // evaluateMySQLCompoundOrIdentPair classifies a differing SQL identifier or
 // value pair. For SQL table identifiers (isIdent=true), it delegates directly
 // to dynamicval.MatchTableNameVerdict (rounded time buckets and app-minted
@@ -638,14 +641,11 @@ func mysqlPairIsKnown(opts dynamicval.Options, recVal, liveVal string) bool {
 // and >=8 alphanumeric hex parts return VerdictUnclear; words/short numbers/
 // static calendar stamps stay VerdictDifferent). For ordinary values
 // (isIdent=false), dynamicval's three-way verdict is propagated verbatim
-// without post-dynamicval value filters: only structural rules (JSON vs plain
-// text, JSON type/field mismatches) and rounded time-bucket upgrades apply.
+// without pre- or post-dynamicval known-value filters so dynamicval's own
+// date/time rules always run before known-value checks.
 func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
-	}
-	if mysqlPairIsKnown(opts, recVal, liveVal) {
-		return dynamicval.VerdictDifferent, "known_value"
 	}
 
 	// Structural JSON check for non-identifier values: JSON container vs plain
@@ -924,17 +924,25 @@ func countWholeSQLWord(upper, word string) int {
 // may reference more than one table (JOIN, subquery SELECT/FROM, INSERT...SELECT,
 // multi-table UPDATE/DELETE comma joins, or comma-separated tables after FROM).
 func sqlHasMultiTableKeyword(sql, verb string) bool {
-	if (verb == "UPDATE" || verb == "DELETE") && strings.ContainsRune(sql, ',') {
+	upper := strings.ToUpper(sql)
+	if verb == "UPDATE" {
+		head := upper
+		if si := indexWholeSQLWord(upper, "SET"); si >= 0 {
+			head = upper[:si]
+		}
+		if strings.ContainsRune(head, ',') {
+			return true
+		}
+	} else if verb == "DELETE" && strings.ContainsRune(sql, ',') {
 		return true
 	}
-	upper := strings.ToUpper(sql)
-	if indexWholeSQLWord(upper, "JOIN") >= 0 {
+	if indexWholeSQLWord(upper, "JOIN") >= 0 || indexWholeSQLWord(upper, "STRAIGHT_JOIN") >= 0 {
 		return true
 	}
 	if countWholeSQLWord(upper, "SELECT") >= 2 || countWholeSQLWord(upper, "FROM") >= 2 {
 		return true
 	}
-	if (verb == "INSERT" || verb == "REPLACE" || verb == "UPDATE" || verb == "DELETE") && indexWholeSQLWord(upper, "SELECT") >= 0 {
+	if (verb == "INSERT" || verb == "REPLACE" || verb == "UPDATE" || verb == "DELETE" || verb == "CREATE") && indexWholeSQLWord(upper, "SELECT") >= 0 {
 		return true
 	}
 	if fi := indexWholeSQLWord(upper, "FROM"); fi >= 0 {
