@@ -205,7 +205,7 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 				}
 			}
 			liveDest := liveDestination(ctx, input)
-			hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(input, liveDest, hits, mockDb, n)
+			hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(ctx, input, liveDest, hits, mockDb, n)
 			chosenRef := hits[0].mock
 			baseMember := h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise)
 			hit, commitCursor, answered := h.pickHit(hits, own, mockDb, statefulMocks, func(m *models.Mock) bool {

@@ -206,3 +206,51 @@ func TestLoginHeaderPairs_NormalizesHeaderCaseInReserveAndRecordExact(t *testing
 		t.Fatalf("nil RecordExact must return nil")
 	}
 }
+
+func TestLoginHeaderPairs_ReservePreferenceAdvancesWhenPairedExhausted(t *testing.T) {
+	p := NewLoginHeaderPairs()
+	diffs := [][]LoginHeaderDiff{
+		{{Header: "authorization", Recorded: "Bearer rec-A1", Live: "Bearer live-L"}},
+		{{Header: "authorization", Recorded: "Bearer rec-A2", Live: "Bearer live-L"}},
+	}
+
+	// Call 1: both unserved -> live-L binds rec-A1.
+	idx1, tier1, _, walk1 := p.ReservePreference("api.local", diffs, []bool{true, true})
+	if tier1 != LoginHeaderTierFree || walk1 || len(idx1) != 1 || idx1[0] != 0 {
+		t.Fatalf("call 1 = (%v, %v, walk=%v), want ([0], Free, false)", idx1, tier1, walk1)
+	}
+
+	// Call 2: rec-A1 already served, rec-A2 unserved and free of any other live
+	// token -> live-L advances to rec-A2 with rollback restoring rec-A1 on fail.
+	idx2, tier2, rb2, walk2 := p.ReservePreference("api.local", diffs, []bool{false, true})
+	if tier2 != LoginHeaderTierFree || walk2 || len(idx2) != 1 || idx2[0] != 1 {
+		t.Fatalf("call 2 = (%v, %v, walk=%v), want ([1], Free, false)", idx2, tier2, walk2)
+	}
+	// Rollback undoes rec-A2 claim cleanly so another user could claim it.
+	if rb2 == nil {
+		t.Fatal("call 2 rollback must be non-nil")
+	}
+	rb2()
+	// Re-acquire rec-A2 for live-L.
+	idx2b, tier2b, _, walk2b := p.ReservePreference("api.local", diffs, []bool{false, true})
+	if tier2b != LoginHeaderTierFree || walk2b || len(idx2b) != 1 || idx2b[0] != 1 {
+		t.Fatalf("call 2b = (%v, %v, walk=%v), want ([1], Free, false)", idx2b, tier2b, walk2b)
+	}
+
+	// Call 3: all served -> walkAll=true in recorded order so cursor saturates on last.
+	idx3, _, _, walk3 := p.ReservePreference("api.local", diffs, []bool{false, false})
+	if !walk3 || len(idx3) != 2 || idx3[0] != 0 || idx3[1] != 1 {
+		t.Fatalf("call 3 = (%v, walk=%v), want ([0 1], true)", idx3, walk3)
+	}
+
+	// Separate user live-M cannot steal rec-A1 or rec-A2 while rec-B is free.
+	diffsM := [][]LoginHeaderDiff{
+		{{Header: "authorization", Recorded: "Bearer rec-A1", Live: "Bearer live-M"}},
+		{{Header: "authorization", Recorded: "Bearer rec-A2", Live: "Bearer live-M"}},
+		{{Header: "authorization", Recorded: "Bearer rec-B", Live: "Bearer live-M"}},
+	}
+	idxM, tierM, _, walkM := p.ReservePreference("api.local", diffsM, []bool{true, true, true})
+	if tierM != LoginHeaderTierFree || walkM || len(idxM) != 1 || idxM[0] != 2 {
+		t.Fatalf("user M = (%v, %v, walk=%v), want ([2], Free, false)", idxM, tierM, walkM)
+	}
+}

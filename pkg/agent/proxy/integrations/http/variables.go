@@ -1415,7 +1415,7 @@ func (h *HTTP) variableStage(ctx context.Context, input *req, mockDb integration
 		}
 		liveDest := liveDestination(ctx, input)
 		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
-		hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(input, liveDest, hits, mockDb, strictN)
+		hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(ctx, input, liveDest, hits, mockDb, strictN)
 		chosenRef := hits[0].mock
 		baseMember := h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise)
 		hit, commitCursor, answered := h.pickHit(hits, ownedBy(ctx), mockDb, statefulMocks, func(m *models.Mock) bool {

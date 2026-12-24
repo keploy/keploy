@@ -80,6 +80,8 @@ type loginBindingRecord struct {
 	live     string
 	recorded string
 	addedL   bool
+	updatedL bool
+	prevRec  string
 	addedR   bool
 }
 
@@ -202,6 +204,134 @@ func (p *LoginHeaderPairs) Reserve(scope string, diffsByCand [][]LoginHeaderDiff
 		all[i] = i
 	}
 	return all, LoginHeaderTierFallback, nil
+}
+
+// ReservePreference ranks candidate indices 0..len(diffsByCand)-1 treating
+// login-header pairing as a preference rather than a hard wall:
+//   - Prefer unserved exact-value matches, then unserved existing-pair matches,
+//     then unserved recorded values not held by another live token (allowing
+//     the same live token to advance in recorded order once its paired
+//     recordings have been served).
+//   - When every recording of the call has already been served or no free
+//     recorded value remains, return all candidates in recorded order with
+//     walkAll=true so cursor walks saturate on the last recording as in v3.13.23.
+//
+// When len(unserved) != len(diffsByCand), all candidates are treated as unserved.
+func (p *LoginHeaderPairs) ReservePreference(scope string, diffsByCand [][]LoginHeaderDiff, unserved []bool) ([]int, LoginHeaderTier, func(), bool) {
+	if len(diffsByCand) == 0 {
+		return nil, LoginHeaderTierExact, nil, false
+	}
+	hasUnservedMask := len(unserved) == len(diffsByCand)
+	isUnserved := func(i int) bool {
+		return !hasUnservedMask || unserved[i]
+	}
+	allIndices := func() []int {
+		all := make([]int, len(diffsByCand))
+		for i := range diffsByCand {
+			all[i] = i
+		}
+		return all
+	}
+	anyUnserved := false
+	for i := range diffsByCand {
+		if isUnserved(i) {
+			anyUnserved = true
+			break
+		}
+	}
+
+	// (a) Exact-value matches: unserved exact matches win immediately.
+	var exactUnserved, exactAll []int
+	for i, diffs := range diffsByCand {
+		if len(diffs) == 0 {
+			exactAll = append(exactAll, i)
+			if isUnserved(i) {
+				exactUnserved = append(exactUnserved, i)
+			}
+		}
+	}
+	if len(exactUnserved) > 0 {
+		return exactUnserved, LoginHeaderTierExact, nil, false
+	}
+	if p == nil {
+		if len(exactAll) > 0 && !anyUnserved {
+			return allIndices(), LoginHeaderTierExact, nil, true
+		}
+		if len(exactAll) > 0 {
+			return exactAll, LoginHeaderTierExact, nil, false
+		}
+		return allIndices(), LoginHeaderTierFallback, nil, true
+	}
+
+	normScope := strings.ToLower(strings.TrimSpace(scope))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.liveToRec == nil {
+		p.liveToRec = make(map[loginPairKey]map[string]string)
+		p.recToLive = make(map[loginPairKey]map[string]string)
+	}
+
+	// If exact matches exist but all of them were already served, stay on them
+	// only when no unserved candidate free of other live tokens remains.
+	if len(exactAll) > 0 {
+		if !anyUnserved {
+			return allIndices(), LoginHeaderTierExact, nil, true
+		}
+		if !p.hasUnservedNotTakenByOtherLocked(normScope, diffsByCand, isUnserved) {
+			return exactAll, LoginHeaderTierExact, nil, false
+		}
+	}
+
+	// (b1) Existing fixed pair: unserved paired candidates win.
+	var pairedUnserved, pairedAll []int
+	for i, diffs := range diffsByCand {
+		if len(diffs) > 0 && p.allPairedLocked(normScope, diffs) {
+			pairedAll = append(pairedAll, i)
+			if isUnserved(i) {
+				pairedUnserved = append(pairedUnserved, i)
+			}
+		}
+	}
+	if len(pairedUnserved) > 0 {
+		return pairedUnserved, LoginHeaderTierPaired, nil, false
+	}
+	if len(pairedAll) > 0 && !anyUnserved {
+		return allIndices(), LoginHeaderTierPaired, nil, true
+	}
+
+	// (b2) Preference over unserved candidates whose recorded token is not held
+	// by a DIFFERENT live token: first prefer strictly bijectively free (live
+	// unbound too), then allow an already-paired live token whose paired
+	// recordings are exhausted to advance in recorded order.
+	chosen := -1
+	for i, diffs := range diffsByCand {
+		if len(diffs) > 0 && isUnserved(i) && p.allBijectivelyFreeLocked(normScope, diffs) {
+			chosen = i
+			break
+		}
+	}
+	if chosen < 0 {
+		for i, diffs := range diffsByCand {
+			if len(diffs) > 0 && isUnserved(i) && p.allFreeOfOtherLiveLocked(normScope, diffs) {
+				chosen = i
+				break
+			}
+		}
+	}
+	if chosen >= 0 {
+		chosenDiffs := diffsByCand[chosen]
+		added := p.bindAdvanceLocked(normScope, chosenDiffs)
+		var group []int
+		for i, diffs := range diffsByCand {
+			if sameLoginDiffs(diffs, chosenDiffs) {
+				group = append(group, i)
+			}
+		}
+		return group, LoginHeaderTierFree, p.makeRollback(added), false
+	}
+
+	// (c) Nothing left over: walk all candidates in recorded order (v3.13.23).
+	return allIndices(), LoginHeaderTierFallback, nil, true
 }
 
 // RecordExact reserves identity pairings (val <-> val) when an exact-value
@@ -372,6 +502,63 @@ func (p *LoginHeaderPairs) bindLocked(scope string, diffs []LoginHeaderDiff) []l
 	return added
 }
 
+func (p *LoginHeaderPairs) allFreeOfOtherLiveLocked(scope string, diffs []LoginHeaderDiff) bool {
+	for _, d := range diffs {
+		nh := normLoginHeader(d.Header)
+		if nh == "" || d.Live == "" || d.Recorded == "" {
+			return false
+		}
+		k := loginPairKey{scope: scope, header: nh}
+		if owner, ok := p.recToLive[k][d.Recorded]; ok && owner != d.Live {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *LoginHeaderPairs) hasUnservedNotTakenByOtherLocked(scope string, diffsByCand [][]LoginHeaderDiff, isUnserved func(int) bool) bool {
+	for i, diffs := range diffsByCand {
+		if len(diffs) > 0 && isUnserved(i) && p.allFreeOfOtherLiveLocked(scope, diffs) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *LoginHeaderPairs) bindAdvanceLocked(scope string, diffs []LoginHeaderDiff) []loginBindingRecord {
+	var added []loginBindingRecord
+	for _, d := range diffs {
+		nh := normLoginHeader(d.Header)
+		if nh == "" || d.Live == "" || d.Recorded == "" {
+			continue
+		}
+		k := loginPairKey{scope: scope, header: nh}
+		if p.liveToRec[k] == nil {
+			p.liveToRec[k] = make(map[string]string)
+		}
+		if p.recToLive[k] == nil {
+			p.recToLive[k] = make(map[string]string)
+		}
+		rec := loginBindingRecord{key: k, live: d.Live, recorded: d.Recorded}
+		if prev, exists := p.liveToRec[k][d.Live]; !exists {
+			p.liveToRec[k][d.Live] = d.Recorded
+			rec.addedL = true
+		} else if prev != d.Recorded {
+			p.liveToRec[k][d.Live] = d.Recorded
+			rec.updatedL = true
+			rec.prevRec = prev
+		}
+		if _, exists := p.recToLive[k][d.Recorded]; !exists {
+			p.recToLive[k][d.Recorded] = d.Live
+			rec.addedR = true
+		}
+		if rec.addedL || rec.updatedL || rec.addedR {
+			added = append(added, rec)
+		}
+	}
+	return added
+}
+
 func (p *LoginHeaderPairs) makeRollback(added []loginBindingRecord) func() {
 	if len(added) == 0 {
 		return nil
@@ -384,6 +571,8 @@ func (p *LoginHeaderPairs) makeRollback(added []loginBindingRecord) func() {
 			for _, rec := range added {
 				if rec.addedL && p.liveToRec[rec.key][rec.live] == rec.recorded {
 					delete(p.liveToRec[rec.key], rec.live)
+				} else if rec.updatedL && p.liveToRec[rec.key][rec.live] == rec.recorded {
+					p.liveToRec[rec.key][rec.live] = rec.prevRec
 				}
 				if rec.addedR && p.recToLive[rec.key][rec.recorded] == rec.live {
 					delete(p.recToLive[rec.key], rec.recorded)

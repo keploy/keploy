@@ -279,13 +279,38 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	if ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
 		return nil, nil, false, errAmbiguousRedactedURL
 	}
+	if own != nil {
+		var ownFits []*models.Mock
+		for _, m := range fits {
+			if own(m) {
+				ownFits = append(ownFits, m)
+			}
+		}
+		if len(ownFits) > 0 {
+			fits = ownFits
+		}
+	}
+	var unserved []bool
+	if statefulMocks && len(fits) > 1 {
+		if _, exact := integrations.SequenceViewOf(mockDb); !exact {
+			if cs, ok := mockDb.(integrations.MockCursor); ok {
+				unserved = make([]bool, len(fits))
+				for i, m := range fits {
+					unserved[i] = m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKey(m), 2) == 0
+				}
+			}
+		}
+	}
 	var rollbackLogin func()
 	var emitLoginNotice func()
-	fits, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, fits, mockDb, n)
+	var walkAll bool
+	fits, rollbackLogin, emitLoginNotice, walkAll = h.rankLoginHeaderFitsWithUnserved(input, live, fits, unserved, mockDb, n)
 	chosenRef := fits[0]
-	// Narrow fits to chosenRef's login-header equivalence class so strictCursorPick's
-	// group and member predicate always agree under SequenceView / bandWalk.
-	if len(fits) > 1 {
+	// Narrow fits to chosenRef's login-header equivalence class when a specific
+	// token tier was preferred; when walkAll is true (all paired recordings
+	// served or fallback tier), keep every fit in recorded order so cursor
+	// walks advance through all recordings and saturate on the last (v3.13.23).
+	if !walkAll && len(fits) > 1 {
 		sameGroup := make([]*models.Mock, 0, len(fits))
 		for _, m := range fits {
 			if sameLoginHeaderValues(m, chosenRef, n) {
@@ -298,10 +323,16 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	}
 	// A stateful walk is fixed by every recording the store stages that is
 	// this very call, those spent included (servedWalk). Restrict the walk to
-	// recordings with the same recorded login-header values as chosenRef so
-	// two users with renewed tokens never share each other's stateful cursor.
+	// recordings with the same recorded login-header values as chosenRef only
+	// when a specific token tier was preferred (not walkAll).
 	member := func(m *models.Mock) bool {
-		return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && sameLoginHeaderValues(m, chosenRef, n) && len(strictDiff(ctx, input, live, m, n)) == 0
+		if hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
+			return false
+		}
+		if !walkAll && !sameLoginHeaderValues(m, chosenRef, n) {
+			return false
+		}
+		return len(strictDiff(ctx, input, live, m, n)) == 0
 	}
 	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
 	if answered != nil {
@@ -351,20 +382,11 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	return served, nil, false, nil
 }
 
-// loginHeaderPairsFor returns the set-scoped LoginHeaderPairs table for mockDb.
-// When mockDb explicitly implements integrations.LoginHeaderPairStore (such as
-// MockManager, scopedMockDb, heldScope, or answeredOnly) and returns nil (a
-// moved heldScope or dry-match wrapper), loginHeaderPairsFor returns nil
-// without falling back to h.fallbackLoginPairs so moved/dry matches never
-// mutate live pairings or emit notices.
+// loginHeaderPairsFor returns the set-scoped LoginHeaderPairs table for mockDb,
+// or nil when mockDb does not implement LoginHeaderPairStore (or returns nil on
+// a moved heldScope / dry-match wrapper), preventing any cross-set pair leaks.
 func (h *HTTP) loginHeaderPairsFor(mockDb integrations.MockMemDb) *models.LoginHeaderPairs {
-	if integrations.HasLoginHeaderPairStore(mockDb) {
-		return integrations.LoginHeaderPairsFor(mockDb)
-	}
-	h.loginPairsOnce.Do(func() {
-		h.fallbackLoginPairs = models.NewLoginHeaderPairs()
-	})
-	return h.fallbackLoginPairs
+	return integrations.LoginHeaderPairsFor(mockDb)
 }
 
 // hasVariableAtHeader reports whether m declares a Spec.Variables bind or use
@@ -597,13 +619,21 @@ func sameLoginHeaderValues(a, b *models.Mock, n strictNoise) bool {
 }
 
 // rankLoginHeaderFits ranks strict fits differing only in explicit login
-// headers: (a) exact value wins (reserving the exact value against renewed
-// tokens); (b) set-scoped fixed pair (existing pair > free recorded value,
-// with rollback on unserved claim); (c) recorded order with at most one
-// notice per set (header name only, never token values).
+// headers with all candidates treated as unserved.
 func (h *HTTP) rankLoginHeaderFits(input *req, live destination, fits []*models.Mock, mockDb integrations.MockMemDb, n strictNoise) ([]*models.Mock, func(), func()) {
+	ranked, rb, emit, _ := h.rankLoginHeaderFitsWithUnserved(input, live, fits, nil, mockDb, n)
+	return ranked, rb, emit
+}
+
+// rankLoginHeaderFitsWithUnserved ranks strict fits differing only in explicit
+// login headers as a preference rather than a wall: (a) exact value wins while
+// unserved; (b) set-scoped fixed pair (existing pair > free recorded value not
+// held by another live token, advancing in recorded order once paired
+// recordings are exhausted); (c) recorded order with at most one notice per
+// set (header name only, never token values) and walkAll=true.
+func (h *HTTP) rankLoginHeaderFitsWithUnserved(input *req, live destination, fits []*models.Mock, unserved []bool, mockDb integrations.MockMemDb, n strictNoise) ([]*models.Mock, func(), func(), bool) {
 	if len(fits) == 0 {
-		return fits, nil, nil
+		return fits, nil, nil, false
 	}
 	scope := live.host
 	if scope == "" {
@@ -626,44 +656,54 @@ func (h *HTTP) rankLoginHeaderFits(input *req, live destination, fits []*models.
 				rb = pairs.RecordExact(scope, exactHdrs)
 			}
 		}
-		return fits, rb, nil
+		return fits, rb, nil, false
 	}
 	if pairs == nil {
-		// Moved heldScope or dry-match answeredOnly: prefer exact-value fits
-		// without mutating any live table or emitting notices.
-		var exact []*models.Mock
-		for i, m := range fits {
-			if len(diffsByCand[i]) == 0 {
-				exact = append(exact, m)
-			}
+		// Moved heldScope, dry-match answeredOnly, or store without
+		// LoginHeaderPairStore: prefer unserved exact-value fits without
+		// mutating any live table or emitting notices.
+		indices, _, _, walkAll := (*models.LoginHeaderPairs)(nil).ReservePreference(scope, diffsByCand, unserved)
+		if len(indices) == 0 {
+			return fits, nil, nil, true
 		}
-		if len(exact) > 0 {
-			return exact, nil, nil
+		ranked := make([]*models.Mock, len(indices))
+		for i, idx := range indices {
+			ranked[i] = fits[idx]
 		}
-		return fits, nil, nil
+		return ranked, nil, nil, walkAll
 	}
-	indices, tier, rollback := pairs.Reserve(scope, diffsByCand)
+	indices, tier, rollback, walkAll := pairs.ReservePreference(scope, diffsByCand, unserved)
 	if len(indices) == 0 {
-		return fits, nil, nil
+		return fits, nil, nil, true
 	}
 	ranked := make([]*models.Mock, len(indices))
 	for i, idx := range indices {
 		ranked[i] = fits[idx]
 	}
-	if exactHdrs := exactLoginHeadersFor(input, ranked[0], n); len(exactHdrs) > 0 {
-		rollback = chainRollbacks(rollback, pairs.RecordExact(scope, exactHdrs))
+	if !walkAll {
+		if exactHdrs := exactLoginHeadersFor(input, ranked[0], n); len(exactHdrs) > 0 {
+			rollback = chainRollbacks(rollback, pairs.RecordExact(scope, exactHdrs))
+		}
 	}
 	var emitNotice func()
 	if tier == models.LoginHeaderTierFallback {
-		headerName := diffsByCand[indices[0]][0].Header
-		emitNotice = func() {
-			if pairs.EmitFallbackNoticeOnce() && h.Logger != nil {
-				h.Logger.Info("http: login header had no free recorded value left; served in recorded order",
-					zap.String("header", headerName))
+		var headerName string
+		for _, idx := range indices {
+			if len(diffsByCand[idx]) > 0 {
+				headerName = diffsByCand[idx][0].Header
+				break
+			}
+		}
+		if headerName != "" {
+			emitNotice = func() {
+				if pairs.EmitFallbackNoticeOnce() && h.Logger != nil {
+					h.Logger.Info("http: login header had no free recorded value left; served in recorded order",
+						zap.String("header", headerName))
+				}
 			}
 		}
 	}
-	return ranked, rollback, emitNotice
+	return ranked, rollback, emitNotice, walkAll
 }
 
 func chainRollbacks(a, b func()) func() {
@@ -681,10 +721,22 @@ func chainRollbacks(a, b func()) func() {
 }
 
 // rankLoginHeaderVarHits applies the exact same login-header ranking to
-// variable-pass hits (variableStage, strictIndexed, keyedStrictRead).
-func (h *HTTP) rankLoginHeaderVarHits(input *req, live destination, hits []*varHit, mockDb integrations.MockMemDb, n strictNoise) ([]*varHit, func(), func()) {
+// variable-pass hits (variableStage, strictIndexed, keyedStrictRead), keeping
+// the open test's own recordings ahead of worker/background recordings.
+func (h *HTTP) rankLoginHeaderVarHits(ctx context.Context, input *req, live destination, hits []*varHit, mockDb integrations.MockMemDb, n strictNoise) ([]*varHit, func(), func()) {
 	if len(hits) == 0 {
 		return hits, nil, nil
+	}
+	if own := ownedBy(ctx); own != nil {
+		var ownHits []*varHit
+		for _, hit := range hits {
+			if own(hit.mock) {
+				ownHits = append(ownHits, hit)
+			}
+		}
+		if len(ownHits) > 0 {
+			hits = ownHits
+		}
 	}
 	mocks := make([]*models.Mock, len(hits))
 	byMock := make(map[*models.Mock]*varHit, len(hits))
@@ -692,7 +744,19 @@ func (h *HTTP) rankLoginHeaderVarHits(input *req, live destination, hits []*varH
 		mocks[i] = hit.mock
 		byMock[hit.mock] = hit
 	}
-	rankedMocks, rollback, emitNotice := h.rankLoginHeaderFits(input, live, mocks, mockDb, n)
+	rankedMocks, rollback, emitNotice, walkAll := h.rankLoginHeaderFitsWithUnserved(input, live, mocks, nil, mockDb, n)
+	if walkAll {
+		out := make([]*varHit, 0, len(rankedMocks))
+		for _, m := range rankedMocks {
+			if hit, ok := byMock[m]; ok {
+				out = append(out, hit)
+			}
+		}
+		if len(out) > 0 {
+			return out, rollback, emitNotice
+		}
+		return hits, rollback, emitNotice
+	}
 	chosenRef := rankedMocks[0]
 	out := make([]*varHit, 0, len(rankedMocks))
 	for _, m := range rankedMocks {

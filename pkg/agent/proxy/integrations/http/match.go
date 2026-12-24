@@ -1794,6 +1794,17 @@ func (h *HTTP) matchGiantStrict(
 			pool = bestTier
 		}
 		pool = preferLatestStartupBoot(pool, own, startupCutoff)
+		if own != nil {
+			var ownPool []*models.Mock
+			for _, m := range pool {
+				if own(m) {
+					ownPool = append(ownPool, m)
+				}
+			}
+			if len(ownPool) > 0 {
+				pool = ownPool
+			}
+		}
 		if len(pool) > 0 {
 			pool, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, pool, mockDb, strict)
 			firstFit = pool[0]
@@ -6930,7 +6941,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 	// not take for the call's, url noise and id segments relaxed as the
 	// match relaxed them (the proven switch relaxes no id segment).
 	r.ClosestOnAnotherRoute = string(mockReq.Method) != request.Method ||
-		!h.matchURLPathWithRawNoise(context.Background(), mockReq.URL, request.URL.Path, request.URL.EscapedPath(), urlNoise, closestMock.Noise, autoURLDynamic && !exact)
+		!h.matchURLPathWithRawNoise(ctx, mockReq.URL, request.URL.Path, request.URL.EscapedPath(), urlNoise, closestMock.Noise, autoURLDynamic && !exact)
 	if r != nil {
 		r.FieldReasons = reasonsOf(guarded)
 	}

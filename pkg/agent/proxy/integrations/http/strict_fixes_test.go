@@ -501,6 +501,20 @@ func TestStrictHTTP_AbsentHeaderFallbackUsesFullStrictDiff(t *testing.T) {
 //     documented presence rule stays intact);
 //   - Continuation/next/page/sync tokens (x-ms-continuation) still refuse on
 //     value drift (explicit list, never "contains token").
+type loginPairsMockMemDb struct {
+	*mockMemDb
+	pairs *models.LoginHeaderPairs
+}
+
+func (d *loginPairsMockMemDb) LoginHeaderPairs() *models.LoginHeaderPairs { return d.pairs }
+
+type loginPairsVarDb struct {
+	*varDb
+	pairs *models.LoginHeaderPairs
+}
+
+func (d *loginPairsVarDb) LoginHeaderPairs() *models.LoginHeaderPairs { return d.pairs }
+
 func TestStrictHTTP_LoginHeaders_TwoUsersRenewedExactAndFallback(t *testing.T) {
 	t0 := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
 	u, _ := url.Parse("http://api.local/v1/me")
@@ -527,7 +541,10 @@ func TestStrictHTTP_LoginHeaders_TwoUsersRenewedExactAndFallback(t *testing.T) {
 		h := &HTTP{Logger: zap.New(core)}
 		aliceRec := makeUserMock("vault-alice", "X-Vault-Token", "hvs.rec-alice-secret", `{"user":"alice"}`, models.LifetimeSession, models.ConsumeReuse, t0)
 		bobRec := makeUserMock("vault-bob", "X-Vault-Token", "hvs.rec-bob-secret", `{"user":"bob"}`, models.LifetimeSession, models.ConsumeReuse, t0.Add(time.Millisecond))
-		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{aliceRec, bobRec}}
+		db := &loginPairsMockMemDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{aliceRec, bobRec}},
+			pairs:     models.NewLoginHeaderPairs(),
+		}
 
 		call := func(tok string) *models.Mock {
 			in := &req{
@@ -592,7 +609,10 @@ func TestStrictHTTP_LoginHeaders_TwoUsersRenewedExactAndFallback(t *testing.T) {
 		b1 := makeUserMock("bob-1", "Authorization", "Bearer rec-b", `{"u":"b","n":1}`, models.LifetimeSession, models.ConsumeCursorSaturate, t0.Add(time.Millisecond))
 		a2 := makeUserMock("alice-2", "Authorization", "Bearer rec-a", `{"u":"a","n":2}`, models.LifetimeSession, models.ConsumeCursorSaturate, t0.Add(2*time.Millisecond))
 		b2 := makeUserMock("bob-2", "Authorization", "Bearer rec-b", `{"u":"b","n":2}`, models.LifetimeSession, models.ConsumeCursorSaturate, t0.Add(3*time.Millisecond))
-		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{a1, b1, a2, b2}}
+		db := &loginPairsMockMemDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{a1, b1, a2, b2}},
+			pairs:     models.NewLoginHeaderPairs(),
+		}
 
 		call := func(tok string) string {
 			in := &req{
@@ -666,7 +686,10 @@ func TestStrictHTTP_LoginHeaders_TwoUsersRenewedExactAndFallback(t *testing.T) {
 		h := &HTTP{Logger: zap.NewNop()}
 		aliceRec := makeUserMock("exact-alice", "Authorization", "Bearer rec-alice", `{"user":"alice"}`, models.LifetimeSession, models.ConsumeReuse, t0)
 		bobRec := makeUserMock("exact-bob", "Authorization", "Bearer rec-bob", `{"user":"bob"}`, models.LifetimeSession, models.ConsumeReuse, t0.Add(time.Millisecond))
-		db := &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{aliceRec, bobRec}}
+		db := &loginPairsMockMemDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{aliceRec, bobRec}},
+			pairs:     models.NewLoginHeaderPairs(),
+		}
 
 		call := func(tok string) string {
 			in := &req{
@@ -694,7 +717,7 @@ func TestStrictHTTP_LoginHeaders_TwoUsersRenewedExactAndFallback(t *testing.T) {
 	// discrimination (exact value wins AND both tokens renewed stay isolated).
 	t.Run("variable_bearing_mocks_keep_login_header_isolation", func(t *testing.T) {
 		h := &HTTP{Logger: zap.NewNop()}
-		db := &varDb{}
+		db := &loginPairsVarDb{varDb: &varDb{}, pairs: models.NewLoginHeaderPairs()}
 		uCreate, _ := url.Parse("http://api.local/v1/orders")
 		uOrder, _ := url.Parse("http://api.local/v1/orders/ord-live")
 		bindMock := varMock("create-order", nethttp.MethodPost, "http://api.local/v1/orders", `{"id":"ord-rec"}`, 200, `{"id":"ord-rec"}`,

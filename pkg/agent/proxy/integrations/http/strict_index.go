@@ -362,7 +362,7 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 				}
 			}
 			liveDest := liveDestination(ctx, input)
-			hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(input, liveDest, hits, db, n)
+			hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(ctx, input, liveDest, hits, db, n)
 			chosenRef := hits[0].mock
 			baseMember := h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise)
 			hit, commitCursor, answered := h.pickHit(hits, own, db, statefulMocks, func(m *models.Mock) bool {

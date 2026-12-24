@@ -256,9 +256,10 @@ func TestStrictHTTP_S6_RealMockManagerServeExactTest(t *testing.T) {
 			"/",
 			map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
 			sqsBody,
-			`<ReceiveMessageResponse><ReceiveMessageResult/></ReceiveMessageResponse>`,
+			`<ReceiveMessageResponse><ReceiveMessageResult><Message><MessageId>m-1</MessageId><Body>job</Body></Message></ReceiveMessageResult></ReceiveMessageResponse>`,
 			t0.Add(time.Second),
 		)
+		rec.TestModeInfo.Lifetime = models.LifetimePerTest
 		if !models.IsMessageDelivery(rec) {
 			t.Fatal("precondition: SQS ReceiveMessage mock must report IsMessageDelivery() == true")
 		}
@@ -327,18 +328,25 @@ func (s *scopedSDKOutsidePoolStore) OutsideTestPool(kind models.Kind) ([]*models
 		return nil, nil, false
 	}
 	f, _ := s.GetFilteredMocks()
+	st, _ := s.GetStartupMocks()
 	u, _ := s.GetUnFilteredMocks()
-	pool := make([]*models.Mock, 0, len(f)+len(u))
-	for _, m := range f {
-		if m != nil && (kind == "" || m.Kind == kind) {
+	pool := make([]*models.Mock, 0, len(f)+len(st)+len(u))
+	seen := make(map[*models.Mock]struct{}, len(f)+len(st)+len(u))
+	appendKind := func(ms []*models.Mock) {
+		for _, m := range ms {
+			if m == nil || (kind != "" && m.Kind != kind) {
+				continue
+			}
+			if _, dup := seen[m]; dup {
+				continue
+			}
+			seen[m] = struct{}{}
 			pool = append(pool, m)
 		}
 	}
-	for _, m := range u {
-		if m != nil && (kind == "" || m.Kind == kind) {
-			pool = append(pool, m)
-		}
-	}
+	appendKind(f)
+	appendKind(st)
+	appendKind(u)
 	return pool, nil, true
 }
 
@@ -449,6 +457,50 @@ func TestStrictHTTP_S19_RealMockManagerMockReplayOutsideTestPool(t *testing.T) {
 		mm.SetScopeMocks(nil, nil, false)
 	})
 
+	t.Run("outside_test_pool_consumes_spent_recordings_in_order", func(t *testing.T) {
+		rec1 := makeRealStoreHTTPMock(
+			"mock-seq-1",
+			http.MethodPost,
+			"seq.local",
+			"/nextval",
+			map[string]string{"Content-Type": "application/json"},
+			`{"seq":"orders"}`,
+			`{"val":1}`,
+			t0,
+		)
+		rec2 := makeRealStoreHTTPMock(
+			"mock-seq-51",
+			http.MethodPost,
+			"seq.local",
+			"/nextval",
+			map[string]string{"Content-Type": "application/json"},
+			`{"seq":"orders"}`,
+			`{"val":51}`,
+			t0.Add(time.Second),
+		)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow([]*models.Mock{rec1, rec2}, nil, models.BaseTime, t0.Add(time.Hour))
+
+		store := &scopedSDKOutsidePoolStore{MockManager: mm, scopedSuite: true}
+		parser := httpint.New(zap.NewNop())
+
+		s1, b1 := sendRealStoreHTTP(t, parser, store, http.MethodPost, "seq.local", "/nextval",
+			map[string]string{"Content-Type": "application/json"}, `{"seq":"orders"}`)
+		if s1 != http.StatusOK || b1 != `{"val":1}` {
+			t.Fatalf("first outside-test call got (%d, %q), want (200, val=1)", s1, b1)
+		}
+		s2, b2 := sendRealStoreHTTP(t, parser, store, http.MethodPost, "seq.local", "/nextval",
+			map[string]string{"Content-Type": "application/json"}, `{"seq":"orders"}`)
+		if s2 != http.StatusOK || b2 != `{"val":51}` {
+			t.Fatalf("second outside-test call got (%d, %q), want (200, val=51) — spent mock must not repeat", s2, b2)
+		}
+	})
+
 	t.Run("unscoped_mock_replay_without_sdk_stays_strict", func(t *testing.T) {
 		rec := makeRealStoreHTTPMock(
 			"mock-unscoped-post",
@@ -494,6 +546,192 @@ func TestStrictHTTP_S19_RealMockManagerMockReplayOutsideTestPool(t *testing.T) {
 		}
 		if _, _, ok := integrations.OutsideTestPool(held, models.HTTP); ok {
 			t.Fatal("OutsideTestPool must return ok=false when call was marked with TrackerAhead=true")
+		}
+	})
+}
+
+func TestStrictHTTP_S15_RealMockManagerLoginPreference(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	t0 := time.Date(2026, 12, 24, 10, 10, 0, 0, time.UTC)
+
+	t.Run("own_recording_with_renewed_token_beats_worker_with_exact_token", func(t *testing.T) {
+		workerRec := makeRealStoreHTTPMock(
+			"mock-worker-rates-t1",
+			http.MethodGet,
+			"rates.local",
+			"/rates",
+			map[string]string{"Authorization": "Bearer T1"},
+			"",
+			`{"source":"worker-old"}`,
+			t0,
+		)
+		workerRec.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		workerRec.TestModeInfo.IsFiltered = false
+
+		ownRec := makeRealStoreHTTPMock(
+			"mock-own-rates-t2",
+			http.MethodGet,
+			"rates.local",
+			"/rates",
+			map[string]string{"Authorization": "Bearer T2"},
+			"",
+			`{"source":"own-test"}`,
+			t0.Add(2*time.Second),
+		)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-rates", Start: t0.Add(time.Second), End: t0.Add(5 * time.Second)}})
+		mm.SetMocksWithWindow([]*models.Mock{ownRec}, []*models.Mock{workerRec}, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactWorker([]string{workerRec.Name})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("tc-rates", []*models.Mock{ownRec})
+
+		parser := httpint.New(zap.NewNop())
+		// Live sends T1 (exact match to worker, renewed vs own T2): the test's
+		// own recording MUST win over the worker recording.
+		st, body := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "rates.local", "/rates",
+			map[string]string{"Authorization": "Bearer T1"}, "")
+		if st != http.StatusOK || body != `{"source":"own-test"}` {
+			t.Fatalf("own recording with T2 vs worker with T1 got (%d, %q), want (200, own-test)", st, body)
+		}
+	})
+
+	t.Run("mock_replay_one_live_token_walks_two_recorded_tokens_in_order", func(t *testing.T) {
+		rec1 := makeRealStoreHTTPMock(
+			"mock-order-pending",
+			http.MethodGet,
+			"orders.local",
+			"/orders/7",
+			map[string]string{"Authorization": "Bearer rec-A1"},
+			"",
+			`{"status":"pending"}`,
+			t0,
+		)
+		rec1.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		rec1.TestModeInfo.Lifetime = models.LifetimePerTest
+		rec1.TestModeInfo.IsFiltered = false
+
+		rec2 := makeRealStoreHTTPMock(
+			"mock-order-paid",
+			http.MethodGet,
+			"orders.local",
+			"/orders/7",
+			map[string]string{"Authorization": "Bearer rec-A2"},
+			"",
+			`{"status":"paid"}`,
+			t0.Add(2*time.Second),
+		)
+		rec2.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		rec2.TestModeInfo.Lifetime = models.LifetimePerTest
+		rec2.TestModeInfo.IsFiltered = false
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, []*models.Mock{rec1, rec2}, models.BaseTime, t0.Add(time.Hour))
+
+		parser := httpint.New(zap.NewNop())
+		// Both GETs carry the same live token L (e.g. same-second JWT or
+		// non-renewed token in short replay): call 1 gets pending, call 2
+		// advances to paid, call 3 stays on paid (v3.8.9 saturation).
+		s1, b1 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "orders.local", "/orders/7",
+			map[string]string{"Authorization": "Bearer live-L"}, "")
+		if s1 != http.StatusOK || b1 != `{"status":"pending"}` {
+			t.Fatalf("call 1 got (%d, %q), want (200, pending)", s1, b1)
+		}
+		s2, b2 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "orders.local", "/orders/7",
+			map[string]string{"Authorization": "Bearer live-L"}, "")
+		if s2 != http.StatusOK || b2 != `{"status":"paid"}` {
+			t.Fatalf("call 2 got (%d, %q), want (200, paid)", s2, b2)
+		}
+		s3, b3 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "orders.local", "/orders/7",
+			map[string]string{"Authorization": "Bearer live-L"}, "")
+		if s3 != http.StatusOK || b3 != `{"status":"paid"}` {
+			t.Fatalf("call 3 saturation got (%d, %q), want (200, paid)", s3, b3)
+		}
+	})
+
+	t.Run("mock_replay_three_recorded_tokens_four_fresh_calls_walks_and_saturates_last", func(t *testing.T) {
+		var mocks []*models.Mock
+		for i := 1; i <= 3; i++ {
+			m := makeRealStoreHTTPMock(
+				"mock-poll-"+strconv.Itoa(i),
+				http.MethodGet,
+				"poll.local",
+				"/status",
+				map[string]string{"Authorization": "Bearer rec-T" + strconv.Itoa(i)},
+				"",
+				`{"step":`+strconv.Itoa(i)+`}`,
+				t0.Add(time.Duration(i)*time.Second),
+			)
+			m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = false
+			mocks = append(mocks, m)
+		}
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(time.Hour))
+
+		parser := httpint.New(zap.NewNop())
+		want := []string{`{"step":1}`, `{"step":2}`, `{"step":3}`, `{"step":3}`}
+		for i, w := range want {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "poll.local", "/status",
+				map[string]string{"Authorization": "Bearer live-L" + strconv.Itoa(i+1)}, "")
+			if st != http.StatusOK || body != w {
+				t.Fatalf("call %d got (%d, %q), want (200, %s)", i+1, st, body, w)
+			}
+		}
+	})
+
+	t.Run("two_users_stay_separate_in_exact_view_and_mock_replay", func(t *testing.T) {
+		alice := makeRealStoreHTTPMock(
+			"mock-user-alice",
+			http.MethodGet,
+			"profile.local",
+			"/me",
+			map[string]string{"Authorization": "Bearer rec-alice"},
+			"",
+			`{"user":"alice"}`,
+			t0,
+		)
+		bob := makeRealStoreHTTPMock(
+			"mock-user-bob",
+			http.MethodGet,
+			"profile.local",
+			"/me",
+			map[string]string{"Authorization": "Bearer rec-bob"},
+			"",
+			`{"user":"bob"}`,
+			t0.Add(time.Second),
+		)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow([]*models.Mock{alice, bob}, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactTest("tc-two-users", []*models.Mock{alice, bob})
+
+		parser := httpint.New(zap.NewNop())
+		sA, bA := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "profile.local", "/me",
+			map[string]string{"Authorization": "Bearer live-alice"}, "")
+		if sA != http.StatusOK || bA != `{"user":"alice"}` {
+			t.Fatalf("alice got (%d, %q), want (200, alice)", sA, bA)
+		}
+		sB, bB := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "profile.local", "/me",
+			map[string]string{"Authorization": "Bearer live-bob"}, "")
+		if sB != http.StatusOK || bB != `{"user":"bob"}` {
+			t.Fatalf("bob got (%d, %q), want (200, bob)", sB, bB)
 		}
 	})
 }

@@ -84,11 +84,6 @@ type HTTP struct {
 	strictIx strictIndexes
 	// ownBodies is each recording's request body as sameCallBodies read it.
 	ownBodies ownBodies
-	// fallbackLoginPairs provides a per-handler models.LoginHeaderPairs table
-	// only when mockDb does not implement integrations.LoginHeaderPairStore
-	// (e.g. unit tests backed by a stub MockMemDb).
-	loginPairsOnce     sync.Once
-	fallbackLoginPairs *models.LoginHeaderPairs
 	// outsideFallbackOnce emits at most one Info notice when mockDb does not
 	// implement integrations.LoginHeaderPairStore (when it does, the per-set
 	// flag lives on models.LoginHeaderPairs and resets on ResetForReplaySession).
