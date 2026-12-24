@@ -185,6 +185,20 @@ func TestTheBackgroundRecordingsAreTheWorkerScopeTheRunServes(t *testing.T) {
 	if got, want := r.backgroundMockNames(context.Background(), "s"), []string{"poll-1"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("switch on, no file: %v, want the served worker scope %v", got, want)
 	}
+	r.exact = &exactPlan{worker: []models.MockEntry{{Name: "derived-bg-1"}}, stopsDerived: true}
+	if all, _, derive := r.backgroundMocksOf(context.Background(), "s"); len(all) != 0 || !derive {
+		t.Fatalf("stopsDerived with no mappings.yaml: all=%v derive=%v; want nil, true", all, derive)
+	}
+	rejected := &models.Mapping{
+		Source:  models.MappingSourceKeployTest,
+		Worker:  []models.MockEntry{{Name: "stale-worker"}},
+		Startup: []models.MockEntry{{Name: "stale-startup"}},
+	}
+	rRejected := newReplayerWithMappingDB(&shMappingDB{prMappingDB: &prMappingDB{}, mapping: rejected})
+	rRejected.exact = &exactPlan{worker: []models.MockEntry{{Name: "derived-bg-1"}}, stopsDerived: true}
+	if all, _, derive := rRejected.backgroundMocksOf(context.Background(), "s"); len(all) != 0 || !derive {
+		t.Fatalf("stopsDerived with rejected source:keploy-test mapping: all=%v derive=%v; want nil, true", all, derive)
+	}
 	for _, db := range []MappingDB{&fakeMappingDB{startupErr: errors.New("unreadable")}, unreadableMappingDB{&prMappingDB{}}} {
 		r = newReplayerWithMappingDB(db)
 		r.exact = &exactPlan{worker: []models.MockEntry{{Name: "poll-1"}}}

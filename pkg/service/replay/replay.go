@@ -9095,7 +9095,7 @@ func (r *Replayer) backgroundAndWorkerMocksOf(ctx context.Context, testSetID str
 				zap.String("testSetID", testSetID), zap.Error(err))
 			return nil, nil, nil, false
 		}
-		if m != nil {
+		if m != nil && (m.Source != models.MappingSourceKeployTest || r.exact == nil || !r.exact.stopsDerived) {
 			fileWorker, startupEntries = m.Worker, m.Startup
 			worker = models.WithoutWorkerRuleEntries(m.Worker)
 			if !r.exactServing() && (r.config == nil || !r.config.DisableMapping) {
