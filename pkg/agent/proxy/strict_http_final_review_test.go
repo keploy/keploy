@@ -713,6 +713,114 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 		}
 	})
 
+	t.Run("live_repeat_next_unused_equal_six_rows_read_and_write", func(t *testing.T) {
+		const (
+			u1 = "11111111-1111-4111-8111-111111111111"
+			u2 = "22222222-2222-4222-8222-222222222222"
+			v1 = "33333333-3333-4333-8333-333333333333"
+			v2 = "44444444-4444-4444-8444-444444444444"
+		)
+
+		// (a) Job polling: recorded u,u,u -> 1,2,3; live v,v,v -> 1,2,3; 4th read -> 3; 4th write -> refused.
+		mPoll1 := makeDynHTTPMock("poll-1", http.MethodGet, "jobs.local", "/jobs/"+u1, "", "", `{"status":"pending"}`, recAt)
+		mPoll2 := makeDynHTTPMock("poll-2", http.MethodGet, "jobs.local", "/jobs/"+u1, "", "", `{"status":"running"}`, recAt.Add(time.Millisecond))
+		mPoll3 := makeDynHTTPMock("poll-3", http.MethodGet, "jobs.local", "/jobs/"+u1, "", "", `{"status":"done"}`, recAt.Add(2*time.Millisecond))
+		mmPoll := stageFilledDynamicMM(t, "tc-live-repeat-a-get", []*models.Mock{mPoll1, mPoll2, mPoll3}, recAt)
+		for i, want := range []string{`{"status":"pending"}`, `{"status":"running"}`, `{"status":"done"}`, `{"status":"done"}`} {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmPoll, makeRawReq(http.MethodGet, "jobs.local", "/jobs/"+v1, "", "", nil)); st != http.StatusOK || b != want {
+				t.Fatalf("row (a) GET poll #%d: status=%d body=%q, want 200 %s", i+1, st, b, want)
+			}
+		}
+		mWP1 := makeDynHTTPMock("wpoll-1", http.MethodPost, "jobs.local", "/jobs/"+u1+"/ack", "application/json", `{"ok":true}`, `{"n":1}`, recAt)
+		mWP2 := makeDynHTTPMock("wpoll-2", http.MethodPost, "jobs.local", "/jobs/"+u1+"/ack", "application/json", `{"ok":true}`, `{"n":2}`, recAt.Add(time.Millisecond))
+		mWP3 := makeDynHTTPMock("wpoll-3", http.MethodPost, "jobs.local", "/jobs/"+u1+"/ack", "application/json", `{"ok":true}`, `{"n":3}`, recAt.Add(2*time.Millisecond))
+		mmWP := stageFilledDynamicMM(t, "tc-live-repeat-a-post", []*models.Mock{mWP1, mWP2, mWP3}, recAt)
+		for i, want := range []string{`{"n":1}`, `{"n":2}`, `{"n":3}`} {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmWP, makeRawReq(http.MethodPost, "jobs.local", "/jobs/"+v1+"/ack", "application/json", `{"ok":true}`, nil)); st != http.StatusOK || b != want {
+				t.Fatalf("row (a) POST #%d: status=%d body=%q, want 200 %s", i+1, st, b, want)
+			}
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmWP, makeRawReq(http.MethodPost, "jobs.local", "/jobs/"+v1+"/ack", "application/json", `{"ok":true}`, nil)); st == http.StatusOK {
+			t.Fatalf("row (a) 4th POST must be refused, got 200 body=%q", b)
+		}
+
+		// (b) Interleaved u,w,u -> 1,2,3; live v,x,v -> 1,2,3 (read & write).
+		mIU1 := makeDynHTTPMock("iu-1", http.MethodGet, "jobs.local", "/jobs/"+u1, "", "", `{"seq":1}`, recAt)
+		mIW := makeDynHTTPMock("iw-2", http.MethodGet, "jobs.local", "/jobs/"+u2, "", "", `{"seq":2}`, recAt.Add(time.Millisecond))
+		mIU3 := makeDynHTTPMock("iu-3", http.MethodGet, "jobs.local", "/jobs/"+u1, "", "", `{"seq":3}`, recAt.Add(2*time.Millisecond))
+		mmInt := stageFilledDynamicMM(t, "tc-live-repeat-b-get", []*models.Mock{mIU1, mIW, mIU3}, recAt)
+		for i, pair := range [][2]string{{v1, `{"seq":1}`}, {v2, `{"seq":2}`}, {v1, `{"seq":3}`}} {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmInt, makeRawReq(http.MethodGet, "jobs.local", "/jobs/"+pair[0], "", "", nil)); st != http.StatusOK || b != pair[1] {
+				t.Fatalf("row (b) GET #%d: status=%d body=%q, want 200 %s", i+1, st, b, pair[1])
+			}
+		}
+		mPU1 := makeDynHTTPMock("pu-1", http.MethodPost, "jobs.local", "/jobs/"+u1, "application/json", `{"step":1}`, `{"seq":1}`, recAt)
+		mPW := makeDynHTTPMock("pw-2", http.MethodPost, "jobs.local", "/jobs/"+u2, "application/json", `{"step":1}`, `{"seq":2}`, recAt.Add(time.Millisecond))
+		mPU3 := makeDynHTTPMock("pu-3", http.MethodPost, "jobs.local", "/jobs/"+u1, "application/json", `{"step":1}`, `{"seq":3}`, recAt.Add(2*time.Millisecond))
+		mmPInt := stageFilledDynamicMM(t, "tc-live-repeat-b-post", []*models.Mock{mPU1, mPW, mPU3}, recAt)
+		for i, pair := range [][2]string{{v1, `{"seq":1}`}, {v2, `{"seq":2}`}, {v1, `{"seq":3}`}} {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmPInt, makeRawReq(http.MethodPost, "jobs.local", "/jobs/"+pair[0], "application/json", `{"step":1}`, nil)); st != http.StatusOK || b != pair[1] {
+				t.Fatalf("row (b) POST #%d: status=%d body=%q, want 200 %s", i+1, st, b, pair[1])
+			}
+		}
+
+		// (c) Recorded D, D-1 -> 1, 2; live D+1, D+1, D -> 1, 1, 2 for reads.
+		recDay := time.Now().UTC().Truncate(time.Second).AddDate(0, 0, -1)
+		D := recDay.Format("2006-01-02")
+		Dm1 := recDay.AddDate(0, 0, -1).Format("2006-01-02")
+		Dp1 := recDay.AddDate(0, 0, +1).Format("2006-01-02")
+		mC1 := makeDynHTTPMock("c-d1", http.MethodGet, "fx.local", "/rates?d="+D, "", "", `{"r":1}`, recDay)
+		mC2 := makeDynHTTPMock("c-d2", http.MethodGet, "fx.local", "/rates?d="+Dm1, "", "", `{"r":2}`, recDay.Add(time.Millisecond))
+		mmC := stageFilledDynamicMM(t, "tc-live-repeat-c", []*models.Mock{mC1, mC2}, recDay)
+		for i, pair := range [][2]string{{Dp1, `{"r":1}`}, {Dp1, `{"r":1}`}, {D, `{"r":2}`}} {
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmC, makeRawReq(http.MethodGet, "fx.local", "/rates?d="+pair[0], "", "", nil)); st != http.StatusOK || b != pair[1] {
+				t.Fatalf("row (c) GET #%d: status=%d body=%q, want 200 %s", i+1, st, b, pair[1])
+			}
+		}
+
+		// (d) Two byte ranges of one fresh file (Range header in repeat key).
+		mRng1 := makeDynHTTPMock("rng-1", http.MethodGet, "s3.local", "/files/"+u1+".csv", "", "", `part-1-bytes`, recAt)
+		mRng1.Spec.HTTPReq.Header["Range"] = "bytes=0-100"
+		mRng2 := makeDynHTTPMock("rng-2", http.MethodGet, "s3.local", "/files/"+u1+".csv", "", "", `part-2-bytes`, recAt.Add(time.Millisecond))
+		mRng2.Spec.HTTPReq.Header["Range"] = "bytes=101-200"
+		mmRng := stageFilledDynamicMM(t, "tc-live-repeat-d-range", []*models.Mock{mRng1, mRng2}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmRng, makeRawReq(http.MethodGet, "s3.local", "/files/"+v1+".csv", "", "", map[string]string{"Range": "bytes=0-100"})); st != http.StatusOK || b != `part-1-bytes` {
+			t.Fatalf("row (d) Range part 1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmRng, makeRawReq(http.MethodGet, "s3.local", "/files/"+v1+".csv", "", "", map[string]string{"Range": "bytes=101-200"})); st != http.StatusOK || b != `part-2-bytes` {
+			t.Fatalf("row (d) Range part 2: status=%d body=%q", st, b)
+		}
+
+		// (e) Two users on one fresh URL (Authorization header in repeat key).
+		mUsrA := makeDynHTTPMock("usr-a", http.MethodGet, "orders.local", "/orders/"+u1, "", "", `{"allowed":true}`, recAt)
+		mUsrA.Spec.HTTPReq.Header["Authorization"] = "Bearer token-alice"
+		mUsrB := makeDynHTTPMock("usr-b", http.MethodGet, "orders.local", "/orders/"+u1, "", "", `{"error":"forbidden"}`, recAt.Add(time.Millisecond))
+		mUsrB.Spec.HTTPReq.Header["Authorization"] = "Bearer token-bob"
+		mUsrB.Spec.HTTPResp.StatusCode = http.StatusForbidden
+		mmUsr := stageFilledDynamicMM(t, "tc-live-repeat-e-users", []*models.Mock{mUsrA, mUsrB}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmUsr, makeRawReq(http.MethodGet, "orders.local", "/orders/"+v1, "", "", map[string]string{"Authorization": "Bearer token-alice"})); st != http.StatusOK || b != `{"allowed":true}` {
+			t.Fatalf("row (e) user A: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmUsr, makeRawReq(http.MethodGet, "orders.local", "/orders/"+v1, "", "", map[string]string{"Authorization": "Bearer token-bob"})); st != http.StatusForbidden || b != `{"error":"forbidden"}` {
+			t.Fatalf("row (e) user B must get 403, not user A's 200: status=%d body=%q", st, b)
+		}
+
+		// (f) Same webhook recorded twice with unclear field ("1ms"), sent twice ("2ms") -> both served; 3rd refused.
+		mWh1 := makeDynHTTPMock("wh-1", http.MethodPost, "hooks.local", "/v1/job-hook", "application/json", `{"event":"done","took":"1ms"}`, `{"hook":1}`, recAt)
+		mWh2 := makeDynHTTPMock("wh-2", http.MethodPost, "hooks.local", "/v1/job-hook", "application/json", `{"event":"done","took":"1ms"}`, `{"hook":2}`, recAt.Add(time.Millisecond))
+		mmWh := stageFilledDynamicMM(t, "tc-live-repeat-f-webhook", []*models.Mock{mWh1, mWh2}, recAt)
+		whReq := makeRawReq(http.MethodPost, "hooks.local", "/v1/job-hook", "application/json", `{"event":"done","took":"2ms"}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmWh, whReq); st != http.StatusOK || b != `{"hook":1}` {
+			t.Fatalf("row (f) webhook #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmWh, whReq); st != http.StatusOK || b != `{"hook":2}` {
+			t.Fatalf("row (f) webhook #2 must be served: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmWh, whReq); st == http.StatusOK {
+			t.Fatalf("row (f) webhook #3 (only 2 recorded) must be refused, got 200 body=%q", b)
+		}
+	})
+
 	t.Run("three_simultaneous_parallel_get_d1_d1_d2", func(t *testing.T) {
 		m1 := makeDynHTTPMock("par3-d1", http.MethodGet, "fx.local", "/rates?date=2026-11-24", "", "", `{"rate":1}`, recAt)
 		m2 := makeDynHTTPMock("par3-d2", http.MethodGet, "fx.local", "/rates?date=2026-11-25", "", "", `{"rate":2}`, recAt.Add(time.Millisecond))

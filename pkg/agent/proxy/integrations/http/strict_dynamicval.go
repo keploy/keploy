@@ -3,6 +3,7 @@ package http
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
 	"io"
@@ -65,27 +66,125 @@ type dynamicValBindingSlot struct{}
 // conflicting swaps. Scoped strictly to an exact-serving test stamp and cleared
 // on test change and on WhenRestaged so state never bleeds across tests, sets,
 // or processes in scoped mock replay.
+type liveAnswerEntry struct {
+	rec      *models.Mock
+	answered *models.Mock
+	pairs    []dynamicEchoPair
+}
+
 type dynamicValTestBindings struct {
 	mu             sync.RWMutex
 	testStamp      uint64
 	recToLive      map[string]string
 	liveToRec      map[string]string
 	lookalikeMocks map[string]struct{}
-	liveAnswers    map[string]*models.Mock
+	liveAnswers    map[[32]byte]liveAnswerEntry
 	hooked         bool
 }
 
 const maxLiveAnswerEntriesPerTest = 4096
 
-func liveCallRepeatKey(input *req, live destination) string {
+// liveCallRepeatKey hashes every part of the live HTTP request that identifies
+// "the same live call" for repeat tracking: method, destination, URI, request-
+// meaning headers (Range, X-Amz-Target, SOAPAction, X-HTTP-Method-Override,
+// Content-Range, X-Amz-Copy-Source, Content-Type media type), login/identity
+// headers, and body bytes, without retaining full request bodies in memory.
+func liveCallRepeatKey(input *req, live destination) ([32]byte, bool) {
+	var zero [32]byte
 	if input == nil {
-		return ""
+		return zero, false
 	}
-	u := ""
+	h := sha256.New()
+	writePart := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
+	writePart(input.method)
+	writePart(live.host)
+	writePart(live.key)
 	if input.url != nil {
-		u = input.url.RequestURI()
+		writePart(input.url.RequestURI())
+	} else {
+		writePart("")
 	}
-	return input.method + "\x00" + live.host + "\x00" + u + "\x00" + string(input.body)
+	if len(input.header) > 0 {
+		keys := make([]string, 0, len(input.header))
+		normVals := make(map[string]string, len(input.header))
+		for hk, vs := range input.header {
+			lk := strings.ToLower(strings.TrimSpace(hk))
+			if models.IsRequestMeaningHeader(lk) {
+				val := strings.Join(vs, ",")
+				if lk == "content-type" {
+					val = mediaTypeKey(val)
+				}
+				normVals["m:"+lk] = val
+				keys = append(keys, "m:"+lk)
+			} else if isColdCacheIdentityHeader(lk) {
+				normVals["l:"+lk] = strings.TrimSpace(strings.Join(vs, ","))
+				keys = append(keys, "l:"+lk)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			writePart(k)
+			writePart(normVals[k])
+		}
+	}
+	_, _ = h.Write([]byte{1})
+	_, _ = h.Write(input.body)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, true
+}
+
+// sameRecordedHTTPRequestForLiveRepeat reports whether a and b recorded the
+// same request (destination, method, URL, body bytes, request-meaning headers,
+// and login/identity headers), ignoring ephemeral non-meaning headers like
+// X-Request-Id or Traceparent that naturally differ between recorded polls.
+func sameRecordedHTTPRequestForLiveRepeat(a, b *models.Mock) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if !sameDestination(recordedDestination(a), recordedDestination(b)) {
+		return false
+	}
+	ra, rb := a.Spec.HTTPReq, b.Spec.HTTPReq
+	if ra == nil || rb == nil || ra.Method != rb.Method || ra.URL != rb.URL {
+		return false
+	}
+	if !bytes.Equal(recordedBody(ra), recordedBody(rb)) {
+		return false
+	}
+	collectKeyHeaders := func(hdr map[string]string) map[string]string {
+		out := make(map[string]string)
+		for hk, v := range hdr {
+			lk := strings.ToLower(strings.TrimSpace(hk))
+			if models.IsRequestMeaningHeader(lk) {
+				if lk == "content-type" {
+					out["m:"+lk] = mediaTypeKey(v)
+				} else {
+					out["m:"+lk] = strings.TrimSpace(v)
+				}
+			} else if isColdCacheIdentityHeader(lk) {
+				out["l:"+lk] = strings.TrimSpace(v)
+			}
+		}
+		return out
+	}
+	ha := collectKeyHeaders(ra.Header)
+	hb := collectKeyHeaders(rb.Header)
+	if len(ha) != len(hb) {
+		return false
+	}
+	for k, va := range ha {
+		if vb, ok := hb[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 type dynamicBindingSnapshot struct {
@@ -194,7 +293,7 @@ func (b *dynamicValTestBindings) snapshot(testStamp uint64) dynamicBindingSnapsh
 	return dynamicBindingSnapshot{store: b, testStamp: testStamp}
 }
 
-func (b *dynamicValTestBindings) recordLookalikeAnswer(testStamp uint64, mockName, liveKey string, answered *models.Mock) {
+func (b *dynamicValTestBindings) recordLookalikeAnswer(testStamp uint64, mockName string, liveKey [32]byte, hasLiveKey bool, rec, answered *models.Mock, pairs []dynamicEchoPair) {
 	if b == nil || testStamp == 0 {
 		return
 	}
@@ -216,12 +315,20 @@ func (b *dynamicValTestBindings) recordLookalikeAnswer(testStamp uint64, mockNam
 		}
 		b.lookalikeMocks[mockName] = struct{}{}
 	}
-	if liveKey != "" && answered != nil {
+	if hasLiveKey && answered != nil {
 		if b.liveAnswers == nil {
-			b.liveAnswers = make(map[string]*models.Mock, 8)
+			b.liveAnswers = make(map[[32]byte]liveAnswerEntry, 8)
 		}
 		if _, exists := b.liveAnswers[liveKey]; exists || len(b.liveAnswers) < maxLiveAnswerEntriesPerTest {
-			b.liveAnswers[liveKey] = answered.ShallowCopy()
+			var pairsCopy []dynamicEchoPair
+			if len(pairs) > 0 {
+				pairsCopy = append([]dynamicEchoPair(nil), pairs...)
+			}
+			b.liveAnswers[liveKey] = liveAnswerEntry{
+				rec:      rec,
+				answered: answered.ShallowCopy(),
+				pairs:    pairsCopy,
+			}
 		}
 	}
 }
@@ -239,20 +346,21 @@ func (b *dynamicValTestBindings) wasLookalikeClaim(testStamp uint64, mockName st
 	return ok
 }
 
-func (b *dynamicValTestBindings) lookupLiveAnswer(testStamp uint64, liveKey string) (*models.Mock, bool) {
-	if b == nil || testStamp == 0 || liveKey == "" {
-		return nil, false
+func (b *dynamicValTestBindings) lookupLiveAnswer(testStamp uint64, liveKey [32]byte, hasLiveKey bool) (liveAnswerEntry, bool) {
+	if b == nil || testStamp == 0 || !hasLiveKey {
+		return liveAnswerEntry{}, false
 	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.testStamp != testStamp || len(b.liveAnswers) == 0 {
-		return nil, false
+		return liveAnswerEntry{}, false
 	}
-	m, ok := b.liveAnswers[liveKey]
-	if !ok || m == nil {
-		return nil, false
+	e, ok := b.liveAnswers[liveKey]
+	if !ok || e.answered == nil {
+		return liveAnswerEntry{}, false
 	}
-	return m.ShallowCopy(), true
+	e.answered = e.answered.ShallowCopy()
+	return e, true
 }
 
 func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPair) {
@@ -645,7 +753,8 @@ func (h *HTTP) strictDynamicValServeMode(
 		served, echoed = applyDynamicEchoes(h.Logger, served, cand.pairs)
 	}
 	if served != nil {
-		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, liveCallRepeatKey(input, live), served)
+		lk, hasLK := liveCallRepeatKey(input, live)
+		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, lk, hasLK, picked, served, cand.pairs)
 	}
 
 	if h.Logger != nil && pairsTracker != nil {
@@ -1681,7 +1790,7 @@ func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url
 				continue
 			}
 			switch lk {
-			case "x-amz-date", "x-goog-date", "st", "se":
+			case "x-amz-date", "x-goog-date", "st", "se", "skt", "ske":
 				v, _, reason := dynamicval.MatchFieldValueVerdict(fieldPath+"."+k, rv, lv, opts)
 				if v == dynamicval.VerdictDifferent {
 					return nil, s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)

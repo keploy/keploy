@@ -294,12 +294,53 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		//  - repeated writes first try an unused own app-made recording and
 		//    otherwise refuse while unclear recordings stay unspent.
 		bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
-		if prevLive, hit := bindingStore.lookupLiveAnswer(testStamp, liveCallRepeatKey(input, live)); hit {
+		liveKey, hasLiveKey := liveCallRepeatKey(input, live)
+		if prevEntry, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
+			// When the same live call arrives again, first look for the next
+			// unused own recording whose recorded request equals the recording
+			// that answered it last time (in recorded order). Only if none is
+			// left is the call a repeat.
+			own := ownedBy(ctx)
+			var nextUnused *models.Mock
+			if prevEntry.rec != nil {
+				for _, m := range pool {
+					if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || integrations.InBackground(mockDb, m.Name) {
+						continue
+					}
+					if own != nil && !own(m) {
+						continue
+					}
+					if sameRecordedHTTPRequestForLiveRepeat(prevEntry.rec, m) {
+						nextUnused = m
+						break
+					}
+				}
+			}
+			if nextUnused != nil {
+				claimCtx := ctx
+				if !provenswitch.On() && (input.method == "GET" || input.method == "HEAD") {
+					claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+				}
+				servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
+				if claimErr != nil {
+					return nil, nil, false, claimErr
+				}
+				if !claimed {
+					return nil, nil, true, nil
+				}
+				if servedNext != nil && len(prevEntry.pairs) > 0 {
+					servedNext, _ = applyDynamicEchoes(h.Logger, servedNext, prevEntry.pairs)
+				}
+				if servedNext != nil {
+					bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, prevEntry.pairs)
+				}
+				return servedNext, nil, false, nil
+			}
 			if input.method == "GET" || input.method == "HEAD" {
-				return prevLive, nil, false, nil
+				return prevEntry.answered, nil, false, nil
 			}
 			if allowDynamic && !n.noiseStrict {
-				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true)
+				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true)
 				if dynErr != nil {
 					return nil, nil, false, dynErr
 				}
