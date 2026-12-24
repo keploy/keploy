@@ -3652,7 +3652,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	if tracked != nil {
 		parserCtx = integrations.WithRequestHolder(parserCtx, tracked)
 	}
-	if provenswitch.ExactMatching() {
+	if rule.Mode == models.MODE_TEST && provenswitch.ExactMatching() {
 		parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
 		parserCtx = learn.WithTracker(parserCtx, p.learnTracker)
 		// The zone of the process that made the connection, by its origin

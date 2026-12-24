@@ -9101,7 +9101,7 @@ func (r *Replayer) backgroundAndWorkerMocksOf(ctx context.Context, testSetID str
 			if !r.exactServing() && (r.config == nil || !r.config.DisableMapping) {
 				workerRule = m.WorkerRuleMockNames()
 			}
-		} else if r.exact == nil {
+		} else if r.exact == nil || r.exact.stopsDerived {
 			derive = true
 		}
 	} else {
@@ -9112,7 +9112,7 @@ func (r *Replayer) backgroundAndWorkerMocksOf(ctx context.Context, testSetID str
 			return nil, nil, nil, false
 		}
 	}
-	if r.exact != nil {
+	if r.exact != nil && !r.exact.stopsDerived {
 		worker = r.exact.worker
 	}
 	all = (&models.Mapping{Worker: worker, Startup: startupEntries}).BackgroundMockNames()

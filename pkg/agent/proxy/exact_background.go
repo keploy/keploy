@@ -420,10 +420,7 @@ func (m *MockManager) servedBackground(v *exactView) (bg *backgroundState, exact
 	if bg == nil {
 		return nil, false
 	}
-	if provenswitch.ExactMatching() {
-		if v == nil {
-			return nil, false
-		}
+	if provenswitch.ExactMatching() && v != nil {
 		return bg, true
 	}
 	if v != nil || bg.settling || m.exactView() != nil {
