@@ -13,6 +13,14 @@ on:
       # reopening it is how a maintainer kicks off its checks, CLA included.
       - "reopened"
 
+# GitHub blocks pull_request_target in public repositories unless an Actions
+# policy allows it: a blocked run ends as startup_failure, with no job and no
+# comment on the PR. The policy (Settings > Actions > Policies) allows it for
+# this file and greetings.yml by path, so renaming either one blocks it again.
+#
+# The event runs with the repository's secrets for a PR from any fork. Never
+# check out, build or run the PR's code here.
+
 # keploy's own CI: the keploy it runs marks its telemetry internal, out of the customer metrics.
 env:
   KEPLOY_INTERNAL: "1"
@@ -24,9 +32,13 @@ jobs:
     # headroom and cannot trip a job that is merely slow.
     timeout-minutes: 60
     runs-on: "ubuntu-latest"
+    # What the action does with GITHUB_TOKEN: it comments on the PR and locks it
+    # once merged (pull-requests), and finds this workflow's last run (actions).
+    # It writes the signatures and re-runs that run with PERSONAL_ACCESS_TOKEN.
+    permissions:
+      actions: read
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
-
       - name: "CLA Assistant"
         # Gate with contains(), not ==. Exact equality was silently broken:
         # every signature comment in this repo arrives as "...sign the CLA."
@@ -45,13 +57,18 @@ jobs:
         # lets through is still validated properly by the action.
         # The issue.pull_request guard keeps the step off plain issue comments,
         # where it would query a PR number that does not exist.
+        # On a closed PR the action only locks the conversation, to keep the
+        # signature comments, and it does so whether or not the PR was merged.
+        # Let it lock merged ones only: a PR closed unmerged can be reopened,
+        # and in a locked one its contributor cannot comment to sign.
         if: >-
-          github.event_name == 'pull_request_target' ||
+          (github.event_name == 'pull_request_target' &&
+          (github.event.action != 'closed' || github.event.pull_request.merged)) ||
           (github.event_name == 'issue_comment' &&
           github.event.issue.pull_request != null &&
           (contains(github.event.comment.body, 'recheck') ||
           contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA')))
-        uses: "cla-assistant/github-action@v2.1.3-beta"
+        uses: "contributor-assistant/github-action@ba066dbae3769e2ce93ec8cfc4fdc51b9db628ba" # v2.1.3-beta
         env:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
           PERSONAL_ACCESS_TOKEN: "${{ secrets.PRO_ACCESS_TOKEN }}"
@@ -74,3 +91,4 @@ jobs:
           After fixing these issues, comment **'recheck'** to trigger the workflow again."
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
