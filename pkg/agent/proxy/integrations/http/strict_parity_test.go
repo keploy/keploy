@@ -1351,7 +1351,7 @@ func buildLargeJSONNestedArrays(numArrays int, targetBytes int, mutateArrayIdx i
 		if i == mutateArrayIdx {
 			a1 = fmt.Sprintf(`{"id":"arr-%04d-c","pad":"%s"}`, i, pad)
 		}
-		b.WriteString(fmt.Sprintf(`"g%04d":[`, i))
+		fmt.Fprintf(&b, `"g%04d":[`, i)
 		if i == reorderArrayIdx {
 			b.WriteString(a1)
 			b.WriteByte(',')

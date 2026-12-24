@@ -1014,9 +1014,9 @@ type arraySummary struct {
 	end   int
 }
 
-// streamJSONArrays walks a valid JSON document once in O(depth) memory and
+// streamJSONArraysCtx walks a valid JSON document once in O(depth) memory and
 // records a (count, 128-bit ordered hash) summary for every JSON array of
-// length >= 2 keyed by its exact path hash.
+// length >= 2 keyed by its exact path hash, with cooperative ctx cancellation.
 //
 // Soundness property (when no body noise applies): two JSON arrays at the same
 // path with equal count and equal (ord1, ord2) hashes have identical elements
@@ -1025,13 +1025,7 @@ type arraySummary struct {
 // the full DOM comparison so drifted-element reorders and partial swaps never
 // drop MissUnstableOrder. Invalid JSON, duplicate object keys, depth >
 // bodyPrintMaxDepth, path hash collisions, or tables exceeding
-// maxOrderMissTableBytes fail closed by returning (nil, false).
-func streamJSONArrays(body []byte) (map[uint64]arraySummary, bool) {
-	arrs, ok, _ := streamJSONArraysCtx(context.Background(), body)
-	return arrs, ok
-}
-
-// streamJSONArraysCtx is streamJSONArrays with cooperative ctx cancellation.
+// maxOrderMissTableBytes fail closed by returning (nil, false, nil).
 func streamJSONArraysCtx(ctx context.Context, body []byte) (map[uint64]arraySummary, bool, error) {
 	if len(body) == 0 {
 		return nil, false, nil
