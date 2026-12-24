@@ -81,20 +81,20 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			Pivot:    2,
 		}
 		dctx := &wire.DecodeContext{Database: "tenant_a"}
-		resp, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctx, nil, nil, set, readSQL)
+		resp, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctx, nil, nil, set, readSQL, nil)
 		if !ok || resp == nil || resp.Payload != "rate-t1-nearest-before" {
 			t.Fatalf("expected nearest-before candidate (rate-t1-nearest-before), got ok=%v resp=%+v", ok, resp)
 		}
 
 		// Repeat read must succeed again without consumption (Rule 2).
-		resp2, ok2 := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctx, nil, nil, set, readSQL)
+		resp2, ok2 := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctx, nil, nil, set, readSQL, nil)
 		if !ok2 || resp2 == nil || resp2.Payload != "rate-t1-nearest-before" {
 			t.Fatalf("cold-cache read must be non-consuming on repeat, got ok=%v resp=%+v", ok2, resp2)
 		}
 
 		// In-transaction read must be refused.
 		dctxTx := &wire.DecodeContext{Database: "tenant_a", InTx: true}
-		if _, okTx := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctxTx, nil, nil, set, readSQL); okTx {
+		if _, okTx := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, dctxTx, nil, nil, set, readSQL, nil); okTx {
 			t.Fatal("in-transaction read must never use cold-cache fallback")
 		}
 
@@ -108,14 +108,14 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			OpenTest:   "test-2",
 			Pivot:      1,
 		}
-		if _, okW := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveWrite, nil, dctx, nil, nil, writeSet, writeSQL); okW {
+		if _, okW := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveWrite, nil, dctx, nil, nil, writeSet, writeSQL, nil); okW {
 			t.Fatal("WRITE statement must never use cold-cache fallback")
 		}
 		liveLock := mysql.Request{PacketBundle: mysql.PacketBundle{
 			Header:  &mysql.PacketInfo{Type: comQuery},
 			Message: &mysql.QueryPacket{Query: lockReadSQL},
 		}}
-		if _, okL := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveLock, nil, dctx, nil, nil, set, lockReadSQL); okL {
+		if _, okL := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveLock, nil, dctx, nil, nil, set, lockReadSQL, nil); okL {
 			t.Fatal("locking SELECT FOR UPDATE must never use cold-cache fallback")
 		}
 	})
@@ -127,11 +127,11 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			Pivot:      1,
 		}
 		// tenant_a must NEVER receive tenant_b's cold-cache answer.
-		if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{Database: "tenant_a"}, nil, nil, setOtherDB, readSQL); ok {
+		if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{Database: "tenant_a"}, nil, nil, setOtherDB, readSQL, nil); ok {
 			t.Fatal("cross-database cold-cache read (tenant_a reading tenant_b) must be refused")
 		}
 		// Unknown DB must fail closed.
-		if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{Database: "tenant_b", DatabaseUnknown: true}, nil, nil, setOtherDB, readSQL); ok {
+		if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{Database: "tenant_b", DatabaseUnknown: true}, nil, nil, setOtherDB, readSQL, nil); ok {
 			t.Fatal("DatabaseUnknown connection must be refused on cold-cache read")
 		}
 		// Two-user isolation: candidate scoped to user=alice must be refused when
@@ -144,13 +144,13 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 		if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{
 			Database: "tenant_a",
 			Bound:    &models.Mock{Spec: models.MockSpec{Metadata: map[string]string{"user": "bob"}}},
-		}, nil, nil, setAlice, readSQL); ok {
+		}, nil, nil, setAlice, readSQL, nil); ok {
 			t.Fatal("cross-user cold-cache read (bob reading alice) must be refused")
 		}
 		if resp, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{
 			Database: "tenant_a",
 			Bound:    &models.Mock{Spec: models.MockSpec{Metadata: map[string]string{"user": "alice"}}},
-		}, nil, nil, setAlice, readSQL); !ok || resp.Payload != "rate-alice" {
+		}, nil, nil, setAlice, readSQL, nil); !ok || resp.Payload != "rate-alice" {
 			t.Fatalf("same-user alice cold-cache read failed: ok=%v resp=%+v", ok, resp)
 		}
 	})
@@ -170,8 +170,31 @@ func TestMySQL_ColdCacheRead_AllFourContractRules(t *testing.T) {
 			OpenTest: "test-2",
 			Pivot:    2,
 		}
-		if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{Database: "tenant_a"}, nil, nil, set, readSQL); ok {
+		if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{Database: "tenant_a"}, nil, nil, set, readSQL, nil); ok {
 			t.Fatal("Load() error on nearest candidate must fail closed without falling through to earlier candidate")
+		}
+	})
+
+	t.Run("rule5_s8_restage_mid_load_fails_closed", func(t *testing.T) {
+		moved := false
+		set := integrations.ColdCacheSet{
+			Candidates: []integrations.ColdCacheCandidate{
+				{
+					Name:       mBefore.Name,
+					OwnerTest:  "test-1",
+					RecordedAt: mBefore.Spec.ReqTimestampMock,
+					Index:      0,
+					Load: func() (*models.Mock, error) {
+						moved = true
+						return mBefore, nil
+					},
+				},
+			},
+			OpenTest: "test-2",
+			Pivot:    1,
+		}
+		if _, ok := matchMySQLColdCacheSet(context.Background(), zap.NewNop(), liveRead, nil, &wire.DecodeContext{Database: "tenant_a"}, nil, nil, set, readSQL, func() bool { return moved }); ok {
+			t.Fatal("mid-Load restage must fail closed without serving across sets")
 		}
 	})
 }

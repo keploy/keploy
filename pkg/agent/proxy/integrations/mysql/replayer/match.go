@@ -591,7 +591,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	}
 	if !ok && err == nil && !hidden && !restaged() && unheld == "" &&
 		(miss == nil || (miss.matchPhase != models.MatchPhaseStrict && miss.strictRejected == 0)) {
-		if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise); hit {
+		if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise, restaged); hit {
 			return ccResp, true, nil, nil
 		}
 		if rtResp, hit := tryReadThrough(logger, req, decodeCtx, held); hit {

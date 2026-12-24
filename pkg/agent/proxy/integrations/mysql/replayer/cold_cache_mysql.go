@@ -119,8 +119,12 @@ func tryMySQLColdCacheRead(
 	decodeCtx *wire.DecodeContext,
 	noiseEngine *schemanoise.Engine,
 	userBodyNoise map[string][]string,
+	restaged func() bool,
 ) (*mysql.Response, bool) {
 	if mockDb == nil || !integrations.ExactMatching(mockDb) || integrations.IsOutsideTest(mockDb) {
+		return nil, false
+	}
+	if restaged != nil && restaged() {
 		return nil, false
 	}
 	if decodeCtx != nil && (decodeCtx.InTx || decodeCtx.DatabaseUnknown) {
@@ -137,13 +141,13 @@ func tryMySQLColdCacheRead(
 	if !ok || len(set.Candidates) == 0 {
 		return nil, false
 	}
-	return matchMySQLColdCacheSet(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, set, callShape)
+	return matchMySQLColdCacheSet(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, set, callShape, restaged)
 }
 
 // matchMySQLColdCacheSet walks set in priority order (set.ForEachOrdered),
 // loading each candidate lazily, enforcing READ-only + tenant/DB/user isolation
-// + exact request equality, failing closed on any Load() error, never consuming
-// or retaining the loaded *models.Mock, and recording hits via
+// + exact request equality, failing closed on any Load() error or restage, never
+// consuming or retaining the loaded *models.Mock, and recording hits via
 // integrations.RecordColdCacheRead.
 func matchMySQLColdCacheSet(
 	ctx context.Context,
@@ -155,6 +159,7 @@ func matchMySQLColdCacheSet(
 	userBodyNoise map[string][]string,
 	set integrations.ColdCacheSet,
 	callShape string,
+	restaged func() bool,
 ) (*mysql.Response, bool) {
 	if decodeCtx != nil && (decodeCtx.InTx || decodeCtx.DatabaseUnknown) {
 		return nil, false
@@ -209,7 +214,7 @@ func matchMySQLColdCacheSet(
 	)
 
 	set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
-		if ctx != nil && ctx.Err() != nil {
+		if (ctx != nil && ctx.Err() != nil) || (restaged != nil && restaged()) {
 			return false
 		}
 		m, err := c.Load()
@@ -217,6 +222,9 @@ func matchMySQLColdCacheSet(
 			// Contract rule: fail closed on Load() error; never fall through
 			// to a lower-priority candidate.
 			loadFailed = true
+			return false
+		}
+		if restaged != nil && restaged() {
 			return false
 		}
 		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || len(m.Spec.MySQLResponses) == 0 {
@@ -270,7 +278,7 @@ func matchMySQLColdCacheSet(
 		return false
 	})
 
-	if loadFailed || !found || matchedResp == nil {
+	if loadFailed || !found || matchedResp == nil || (restaged != nil && restaged()) {
 		return nil, false
 	}
 	if first := integrations.RecordColdCacheRead(mockDb, models.MySQL, callShape, winner.OwnerTest, winner.Name); first && logger != nil {
