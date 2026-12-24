@@ -582,6 +582,13 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		}
 		return outCtx, nil, false, noFitsGen, nil
 	}
+	if n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
+		// Under --mock-noise-detection, a previously learned reusable session mock
+		// for another user or host can satisfy strictFitsMock while the live
+		// caller's own unlearned recording needs noise detection. Fall through to
+		// strictServeKnown so same-host / exact-login noise-detect fits outrank it.
+		return outCtx, nil, false, 0, nil
+	}
 	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, db, n, statefulMocks)
 	if answered != nil {
 		return outCtx, nil, false, 0, err

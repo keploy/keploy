@@ -1190,6 +1190,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 	if exactMatch {
 		autoURLDynamic = false
 		strict = h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+		if schemaNoiseDetection && !schemaNoiseStrict {
+			strict.noiseEngine = noiseEngine
+			strict.userBodyNoiseRaw = userBodyNoise
+		}
 	}
 
 	// reread: a claim through the strict pass's index failed (another call
@@ -1386,6 +1390,10 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				compared = ownDiag.pool
 			}
 			bgStrict := h.newStrictNoiseFor(bctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+			if schemaNoiseDetection && !schemaNoiseStrict {
+				bgStrict.noiseEngine = noiseEngine
+				bgStrict.userBodyNoiseRaw = userBodyNoise
+			}
 			bgCtx := bctx
 			if refusedOnly {
 				orderPool := bgAll

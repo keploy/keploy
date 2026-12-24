@@ -236,6 +236,17 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			return nil, nil, false, err
 		}
 	}
+	if len(fits) > 0 && n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
+		if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, n); ndErr != nil {
+			return nil, nil, false, ndErr
+		} else if better := betterNoiseDetectCandidatesForWeakStrictFits(fits, ndFits, input, live, n); len(better) > 0 {
+			served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, better, ownedBy(ctx), mockDb, n, statefulMocks)
+			if answered != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+			}
+			return served, nil, retry, err
+		}
+	}
 	if len(fits) == 0 {
 		if aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); aoErr != nil {
 			return nil, nil, false, aoErr
@@ -259,6 +270,15 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			return nil, nil, false, mpErr
 		} else if mpOK {
 			served, answered, retry, err := h.strictServeMaskedPathFits(ctx, input, live, mpFits, ownedBy(ctx), mockDb, n, statefulMocks)
+			if answered != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+			}
+			return served, nil, retry, err
+		}
+		if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, n); ndErr != nil {
+			return nil, nil, false, ndErr
+		} else if len(ndFits) > 0 {
+			served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, ndFits, ownedBy(ctx), mockDb, n, statefulMocks)
 			if answered != nil {
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
 			}
