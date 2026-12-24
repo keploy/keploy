@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"testing"
 )
 
@@ -45,15 +46,15 @@ func TestAnIndexGoesWhenItsStoreLetsItsRecordingsGo(t *testing.T) {
 	var x genIndexes[*int]
 	read := func() error { return nil }
 	build := func(learnIndexKey) *int { return new(int) }
-	if _, ok := x.of(db, db, "", read, build); ok {
+	if _, ok := x.of(context.Background(), db, db, "", read, build); ok {
 		t.Fatal("the generation's first call built an index")
 	}
 	db.restage()
 	if _, store := kept(&x); store {
 		t.Fatal("the key of the last call is kept after its store let its recordings go")
 	}
-	x.of(db, db, "", read, build)
-	if _, ok := x.of(db, db, "", read, build); !ok {
+	x.of(context.Background(), db, db, "", read, build)
+	if _, ok := x.of(context.Background(), db, db, "", read, build); !ok {
 		t.Fatal("the generation's second call built no index")
 	}
 	if index, _ := kept(&x); !index {
@@ -71,8 +72,8 @@ func TestAnIndexBuiltAsItsStoreLetsItsRecordingsGoIsNotKept(t *testing.T) {
 	db := &restagingDb{genDb: newGenDb(nil, nil)}
 	var x genIndexes[*int]
 	read := func() error { return nil }
-	x.of(db, db, "", read, func(learnIndexKey) *int { return new(int) })
-	if _, ok := x.of(db, db, "", read, func(learnIndexKey) *int { db.restage(); return new(int) }); !ok {
+	x.of(context.Background(), db, db, "", read, func(learnIndexKey) *int { return new(int) })
+	if _, ok := x.of(context.Background(), db, db, "", read, func(learnIndexKey) *int { db.restage(); return new(int) }); !ok {
 		t.Fatal("the generation's second call built no index")
 	}
 	if index, store := kept(&x); index || store {

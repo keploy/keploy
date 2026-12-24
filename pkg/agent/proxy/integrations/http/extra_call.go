@@ -107,7 +107,7 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 		return false
 	}
 	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
-	ix, _, owned, ok := h.strictIx.owned.of(base, sr, urlNoiseKey(n.url), func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
+	ix, _, owned, ok := h.strictIx.owned.of(ctx, base, sr, urlNoiseKey(n.url), func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
 	if !ok {
 		return false
 	}
@@ -178,7 +178,10 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 		if v != nil {
 			v = v.Clone()
 		}
-		matched, mk, _, err := h.match(ctx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
+		// Dry-match calls invoked from OwnRepeatRead while an outer heavy call
+		// may already hold a heavyTurns() slot must never re-enter admit().
+		dryCtx := context.WithValue(ctx, admittedKey{}, true)
+		matched, mk, _, err := h.match(dryCtx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
 		return err == nil && matched && mk != nil && mk.Spec.HTTPReq != nil
 	}
 }

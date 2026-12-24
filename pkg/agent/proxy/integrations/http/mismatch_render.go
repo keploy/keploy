@@ -2,12 +2,15 @@ package http
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
+	"io"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -205,16 +208,20 @@ func headerValue(header map[string]string, name string) string {
 	return ""
 }
 
-// truncateValue rune-safely caps s, appending an ellipsis when it cuts.
+// truncateValue rune-safely caps s, appending an ellipsis when it cuts,
+// scanning at most max runes in O(max) time without allocating []rune(s).
 func truncateValue(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	r := []rune(s)
-	if len(r) <= max {
-		return s
+	runes := 0
+	for i := range s {
+		if runes == max {
+			return s[:i] + "…(truncated)"
+		}
+		runes++
 	}
-	return string(r[:max]) + "…(truncated)"
+	return s
 }
 
 // redactQuery canonicalizes a query string and redacts parameter values whose
@@ -261,6 +268,33 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 		}
 		return valueRedacted
 	}
+	ct := strings.ToLower(contentType)
+	// When no per-field redaction map applies, large bodies (> 256 KiB) are
+	// rendered via bounded previews so a 16–64 MiB mismatch avoids full-DOM
+	// unmarshaling or allocating tens of megabytes only to truncate to
+	// maxRenderBodyLen, while still redacting sensitive values first.
+	const maxFullRedactBodyBytes = 256 << 10
+	if len(body) > maxFullRedactBodyBytes {
+		if strings.Contains(ct, "x-www-form-urlencoded") {
+			prefix := truncateValue(body, maxRenderBodyLen*2)
+			if cut := strings.LastIndexByte(prefix, '&'); cut > 0 {
+				prefix = prefix[:cut]
+			}
+			return redactQuery(prefix, places.values, places.field)
+		}
+		if strings.Contains(ct, "multipart/form-data") {
+			if out, ok := places.redactMultipartBounded(body, contentType, maxRenderBodyLen); ok {
+				return out
+			}
+		}
+		if preview, ok := redactLargeJSONPreview(body, places, maxRenderBodyLen); ok {
+			return preview
+		}
+		if places.noisy(body) {
+			return valueRedacted
+		}
+		return scrubSecretsInText(truncateValue(body, maxRenderBodyLen*2))
+	}
 	if pkg.IsJSON([]byte(body)) {
 		var v interface{}
 		if err := json.Unmarshal([]byte(body), &v); err != nil {
@@ -273,7 +307,6 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 		}
 		return string(out)
 	}
-	ct := strings.ToLower(contentType)
 	if strings.Contains(ct, "x-www-form-urlencoded") {
 		return redactQuery(body, places.values, places.field)
 	}
@@ -330,4 +363,133 @@ func redactJSONValue(v interface{}, places redactedPlaces, path string) {
 			redactJSONValue(val, places, ep)
 		}
 	}
+}
+
+// redactLargeJSONPreview streams up to limit bytes of a large JSON body using
+// jsontext.Decoder, writing 2-space-indented JSON while redacting sensitive
+// keys and credential-shaped/noisy scalars (tested on the full string before
+// any truncation) without decoding the full document into memory. Returns
+// ("", false) if body does not begin like a JSON value or fails to tokenize.
+func redactLargeJSONPreview(body string, places redactedPlaces, limit int) (string, bool) {
+	trimmed := strings.TrimLeft(body, " \t\r\n")
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return "", false
+	}
+	dec := jsontext.NewDecoder(strings.NewReader(trimmed), jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true))
+	var out strings.Builder
+	out.Grow(limit + 128)
+	// Track whether the next token is an object key or value at each container depth.
+	type frame struct {
+		isObj       bool
+		expectKey   bool
+		needComma   bool
+		redactValue bool
+	}
+	var stack []frame
+	writeIndent := func(depth int) {
+		out.WriteByte('\n')
+		for i := 0; i < depth; i++ {
+			out.WriteString("  ")
+		}
+	}
+	writeQuoted := func(s string) {
+		b, err := json.Marshal(s)
+		if err != nil {
+			out.WriteString(`"` + valueRedacted + `"`)
+			return
+		}
+		out.Write(b)
+	}
+	for out.Len() < limit+64 {
+		tok, err := dec.ReadToken()
+		if err != nil {
+			if err == io.EOF {
+				return out.String(), out.Len() > 0
+			}
+			return "", false
+		}
+		k := tok.Kind()
+		if k == '}' || k == ']' {
+			if len(stack) == 0 {
+				return "", false
+			}
+			hadItems := stack[len(stack)-1].needComma
+			stack = stack[:len(stack)-1]
+			if hadItems {
+				writeIndent(len(stack))
+			}
+			out.WriteByte(byte(k))
+			continue
+		}
+		var redactThis bool
+		if n := len(stack); n > 0 {
+			top := &stack[n-1]
+			if top.isObj && top.expectKey {
+				if top.needComma {
+					out.WriteByte(',')
+				}
+				writeIndent(n)
+				top.needComma = true
+				top.expectKey = false
+				key := tok.String()
+				top.redactValue = isSensitiveHeader(key)
+				writeQuoted(key)
+				out.WriteString(": ")
+				continue
+			}
+			if top.isObj {
+				redactThis = top.redactValue
+				top.redactValue = false
+				top.expectKey = true
+			} else {
+				if top.needComma {
+					out.WriteByte(',')
+				}
+				writeIndent(n)
+				top.needComma = true
+			}
+		}
+		if redactThis {
+			if k == '{' || k == '[' {
+				// Skip the entire sensitive subtree without emitting it.
+				depth := 1
+				for depth > 0 {
+					t2, err := dec.ReadToken()
+					if err != nil {
+						return valueRedacted, true
+					}
+					switch t2.Kind() {
+					case '{', '[':
+						depth++
+					case '}', ']':
+						depth--
+					}
+				}
+			}
+			writeQuoted(valueRedacted)
+			continue
+		}
+		switch k {
+		case '{':
+			out.WriteByte('{')
+			stack = append(stack, frame{isObj: true, expectKey: true})
+		case '[':
+			out.WriteByte('[')
+			stack = append(stack, frame{isObj: false})
+		case '"':
+			s := tok.String()
+			// Test the full string for secrets and noise before any truncation
+			// so a token crossing the preview boundary is never partially emitted.
+			if places.noisy(s) || looksLikeSecretValue(s) || !utf8.ValidString(s) {
+				writeQuoted(valueRedacted)
+			} else if len(s) > limit {
+				writeQuoted(truncateValue(s, limit))
+			} else {
+				writeQuoted(s)
+			}
+		default:
+			out.WriteString(tok.String())
+		}
+	}
+	return out.String(), true
 }

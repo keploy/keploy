@@ -745,6 +745,108 @@ func (p redactedPlaces) redactMultipart(body, contentType string) (string, bool)
 	return b.String(), true
 }
 
+// redactMultipartBounded streams a large multipart body part by part using
+// multipart.Reader over the full body (so the closing boundary is verified
+// without truncating the input), redacting sensitive part names and values,
+// keeping a bounded prefix of each part, and stopping once limit+64 bytes are
+// rendered. Returns ("", false) when body does not parse as multipart.
+func (p redactedPlaces) redactMultipartBounded(body, contentType string, limit int) (string, bool) {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return "", false
+	}
+	boundary := params["boundary"]
+	if boundary == "" || !strings.Contains(body, "--"+boundary+"--") {
+		return "", false
+	}
+	mr := multipart.NewReader(strings.NewReader(body), boundary)
+	var b bytes.Buffer
+	b.Grow(limit + 128)
+	w := multipart.NewWriter(&b)
+	if err := w.SetBoundary(boundary); err != nil {
+		return "", false
+	}
+	const maxFullScanPartBytes = 4 << 20
+	target := limit + 64
+	reachedEOF := false
+	for b.Len() < target {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			reachedEOF = true
+			break
+		}
+		if err != nil {
+			return "", false
+		}
+		var outData []byte
+		if p.field(part.FormName()) || isSensitiveHeader(part.FormName()) {
+			_, _ = io.Copy(io.Discard, part)
+			outData = []byte(valueRedacted)
+		} else {
+			// Read up to maxFullScanPartBytes+1 so normal parts are checked
+			// whole for secrets/noise while huge binary uploads stay bounded.
+			limited := io.LimitReader(part, maxFullScanPartBytes+1)
+			data, rErr := io.ReadAll(limited)
+			if rErr != nil {
+				return "", false
+			}
+			redacted := p.noisy(string(data)) || looksLikeSecretValue(string(data))
+			if !redacted && len(data) > maxFullScanPartBytes {
+				// Scan remaining bytes of very large parts in overlapping chunks
+				// so a secret crossing a chunk boundary is still caught.
+				const chunkSize = 64 << 10
+				const overlap = 1024
+				tail := data[len(data)-overlap:]
+				buf := make([]byte, overlap+chunkSize)
+				copy(buf, tail)
+				for !redacted {
+					n, cErr := part.Read(buf[overlap:])
+					if n > 0 {
+						window := string(buf[:overlap+n])
+						if p.noisy(window) || looksLikeSecretValue(window) {
+							redacted = true
+							break
+						}
+						copy(buf[:overlap], buf[n:overlap+n])
+					}
+					if cErr == io.EOF {
+						break
+					}
+					if cErr != nil {
+						return "", false
+					}
+				}
+			}
+			if redacted {
+				outData = []byte(valueRedacted)
+			} else {
+				rem := target - b.Len()
+				if rem < 0 {
+					rem = 0
+				}
+				if len(data) > rem {
+					outData = []byte(truncateValue(string(data), rem))
+				} else {
+					outData = data
+				}
+			}
+		}
+		pw, err := w.CreatePart(part.Header)
+		if err != nil {
+			return "", false
+		}
+		if _, err := pw.Write(outData); err != nil {
+			return "", false
+		}
+	}
+	if reachedEOF {
+		if err := w.Close(); err != nil {
+			return "", false
+		}
+	}
+	return b.String(), b.Len() > 0
+}
+
 // summary is a miss's summary, "METHOD path", the path named decoded
 // (decodedPath) from escaped, the call's escaped path, with the segments
 // the recording redacted written valueRedacted.

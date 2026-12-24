@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -91,18 +93,28 @@ func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise
 }
 
 // positions are the entries a call of the sieve's method and masked path may
-// be (strictSieve.mayBe), in the pool's order: of its bucket, where the call's
-// body has a print (body, livePrint), only the recordings of that print and
-// those whose body does not compare plainly (plainPrint).
-func (ix *strictIndex) positions(ctx context.Context, s strictSieve, body uint64, printed bool) ([]int, error) {
+// be (strictSieve.mayBe), in the pool's order: of its bucket, when the bucket
+// has more than one recording and livePrintFn returns a print (livePrint),
+// only the recordings of that print, matching masked groups
+// (strictMaskedPrint), and those whose body does not compare plainly.
+func (ix *strictIndex) positions(ctx context.Context, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool)) ([]int, error) {
 	key := s.method + " " + s.masked
 	exact, wild := ix.byPath[key], ix.wild[s.method]
-	if printed && len(exact) > 0 {
-		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) })
-		if err != nil {
-			return nil, err
+	if len(exact) > 1 {
+		if body, printed := livePrintFn(); printed {
+			b, err := ix.bodies.fileMasked(ctx, key, exact,
+				func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) },
+				func(p int, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+					return strictMaskedPrint(ix.entries[p], cache)
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			exact = b.ofMasked(body, func(mask *bodyNoiseMask) (uint64, bool) {
+				return streamBodyPrintMasked(liveBody, mask)
+			})
 		}
-		exact = b.of(body)
 	}
 	if len(wild) == 0 {
 		return exact, nil
@@ -146,15 +158,15 @@ type strictLook struct {
 }
 
 // of is the strict pass's indexed read of what db reads now, for base, for a
-// call of the sieve's method and path whose body has the print body where
-// printed (livePrint), or false where the call reads the store instead
-// (learnIndexes.of's rule). err is ctx's, where it ends while the test's own
-// recordings are filed by their bodies.
-func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n strictNoise, s strictSieve, body uint64, printed bool) (strictLook, bool, error) {
+// call of the sieve's method and path whose body print is computed lazily by
+// livePrintFn (livePrint) when needed, or false where the call reads the store
+// instead (learnIndexes.of's rule). err is ctx's, where it ends while the
+// test's own recordings are filed by their bodies.
+func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n strictNoise, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool)) (strictLook, bool, error) {
 	url := urlNoiseKey(n.url)
 	if sr, ok := db.(integrations.SharedReads); ok {
 		var perTest, session []*models.Mock
-		ix, key, ok := x.shared.sharedOf(base, db, url, func() error {
+		ix, key, ok := x.shared.sharedOf(ctx, base, db, url, func() error {
 			var ok bool
 			if perTest, session, ok = sr.SharedMocks(); !ok {
 				return errNoSharedReads
@@ -164,11 +176,14 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			return buildStrictIndex(key.gen, perTest, session, n)
 		})
 		if ok {
-			own, view, owned, ok := x.owned.of(base, sr, url, func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
+			own, view, owned, ok := x.owned.of(ctx, base, sr, url, func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
 			if !ok {
+				if err := ctx.Err(); err != nil {
+					return strictLook{}, false, err
+				}
 				return strictLook{}, false, nil
 			}
-			at, err := own.atBody(ctx, s, owned, body, printed)
+			at, err := own.atBody(ctx, s, owned, liveBody, livePrintFn)
 			if err != nil {
 				return strictLook{}, false, err
 			}
@@ -186,9 +201,12 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			}
 			return look, true, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return strictLook{}, false, err
+		}
 	}
 	var perTest, session []*models.Mock
-	ix, ok := x.genIndexes.of(base, db, url, func() error {
+	ix, ok := x.genIndexes.of(ctx, base, db, url, func() error {
 		var err error
 		perTest, session, _, err = strictPool(db)
 		return err
@@ -196,6 +214,9 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 		return buildStrictIndex(key.gen, perTest, session, n)
 	})
 	if !ok {
+		if err := ctx.Err(); err != nil {
+			return strictLook{}, false, err
+		}
 		return strictLook{}, false, nil
 	}
 	return strictLook{ix: ix, gen: ix.gen}, true, nil
@@ -234,9 +255,9 @@ func (l strictLook) variables(mockSpent func(string) bool, spent func(*models.Mo
 // of an open test's shared part the pool is the per-test read (the test's
 // unanswered recordings, then the tier's shared part) then the session read
 // (the test's unanswered recordings, then the tier's shared part less those).
-// body and printed are the call's body's print (livePrint).
-func (l strictLook) candidates(ctx context.Context, s strictSieve, body uint64, printed bool, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
-	ps, err := l.ix.positions(ctx, s, body, printed)
+// livePrintFn lazily computes the call's body print (livePrint) when needed.
+func (l strictLook) candidates(ctx context.Context, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool), mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
+	ps, err := l.ix.positions(ctx, s, liveBody, livePrintFn)
 	if err != nil {
 		return nil, err
 	}
@@ -323,16 +344,57 @@ func storeReads(db integrations.MockMemDb) (perTest, session, combined []*models
 // recordings the variable pass read, are compared with those of a read while
 // the generation holds, and a difference panics.
 func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (served *models.Mock, retry bool, err error) {
+	var end func()
+	defer func() {
+		if end != nil {
+			end()
+		}
+	}()
+	_, served, retry, _, err = h.strictIndexedAdmit(ctx, input, db, base, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, false, &end)
+	return served, retry, err
+}
+
+func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks, mayAdmit bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, noFitsGen uint64, err error) {
+	outCtx = ctx
 	owner, tells := db.(integrations.TestOwner)
 	if !tells {
-		return nil, false, nil
+		return outCtx, nil, false, 0, nil
+	}
+	hasTurn := func() bool { return endTurn != nil && *endTurn != nil }
+	setTurn := func(turn context.Context, end func()) {
+		ctx, outCtx = turn, turn
+		if endTurn != nil {
+			*endTurn = end
+		}
+	}
+	if mayAdmit && !hasTurn() && int64(len(input.body)) > heavyCallBytes {
+		turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
+		if aErr != nil {
+			return outCtx, nil, false, 0, aErr
+		}
+		setTurn(turn, end)
 	}
 	scope := readVarScope(db)
 	sieve := newStrictSieve(input, n)
-	body, printed := livePrint(db, n, input.body)
-	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, body, printed)
+	envActive := envrewrite.Active(ctx)
+	var (
+		printComputed bool
+		printSum      uint64
+		printOK       bool
+	)
+	livePrintFn := func() (uint64, bool) {
+		if envActive {
+			return 0, false
+		}
+		if !printComputed {
+			printSum, printOK = livePrint(db, n, input.body)
+			printComputed = true
+		}
+		return printSum, printOK
+	}
+	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, input.body, livePrintFn)
 	if err != nil || !ok {
-		return nil, false, err
+		return outCtx, nil, false, 0, err
 	}
 	own := owner.OwnedByOpenTest
 	ctx = context.WithValue(ctx, ownedKey{}, own)
@@ -340,16 +402,25 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 	withVars := look.variables(mockSpent, spent)
 	if h.verifying() {
 		if err := verifyIndexedVariables(db, look.gen, withVars); err != nil {
-			return nil, false, err
+			return outCtx, nil, false, 0, err
 		}
 	}
 	if len(withVars) > 0 {
+		if mayAdmit && !hasTurn() {
+			if weight := int64(len(input.body)) + recordedBytes(withVars, models.Method(input.method)); weight > heavyCallBytes {
+				turn, end, aErr := admit(ctx, input.client, weight)
+				if aErr != nil {
+					return outCtx, nil, false, 0, aErr
+				}
+				setTurn(turn, end)
+			}
+		}
 		// A recording that fits the call but whose variables do not hold
 		// (the pass's problem) leaves the call to the strict pass alone, as
 		// exactOnly does after a read: the bucket below is that comparison.
 		hits, _, err := h.variablePass(ctx, input, withVars, scope, headerNoise, userBodyNoise, urlNoise)
 		if err != nil {
-			return nil, false, err
+			return outCtx, nil, false, 0, err
 		}
 		if len(hits) > 0 {
 			if hasURLRedaction() {
@@ -358,12 +429,12 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 				if varMinSlots > 0 {
 					// Fall back to whole-pool variableStage so lower-slot plain
 					// mocks can preempt and ambiguous redacted hits fail closed.
-					return nil, false, nil
+					return outCtx, nil, false, 0, nil
 				}
 			}
 			hit, commitCursor, answered := h.pickHit(hits, own, db, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
 			if answered != nil {
-				return nil, false, nil
+				return outCtx, nil, false, 0, nil
 			}
 			// The indexed look read no pool: the debug line of a bind
 			// reads the store's (storePlaces).
@@ -371,42 +442,74 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 				return storePlaces(db, hit.mock, input.url.EscapedPath())
 			})
 			if err != nil || retry || problem != nil {
-				return nil, retry, err
+				return outCtx, nil, retry, 0, err
 			}
 			if commitCursor != nil {
 				commitCursor()
 			}
-			return served, false, nil
+			return outCtx, served, false, 0, nil
 		}
 	}
 	live := liveDestination(ctx, input)
-	cands, err := look.candidates(ctx, sieve, body, printed, mockSpent, spent)
+	cands, err := look.candidates(ctx, sieve, input.body, livePrintFn, mockSpent, spent)
 	if err != nil {
-		return nil, false, err
+		return outCtx, nil, false, 0, err
+	}
+	if mayAdmit && !hasTurn() && len(cands) > 0 {
+		if weight := int64(len(input.body)) + recordedBytes(cands, models.Method(input.method)); weight > heavyCallBytes {
+			turn, end, aErr := admit(ctx, input.client, weight)
+			if aErr != nil {
+				return outCtx, nil, false, 0, aErr
+			}
+			setTurn(turn, end)
+		}
 	}
 	strictVisits.Add(int64(len(cands)))
 	var fits []*models.Mock
+	const largeStreamPruneBytes = 64 << 10
 	for _, m := range cands {
 		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
+			return outCtx, nil, false, 0, ctx.Err()
 		}
-		if len(strictDiff(ctx, input, live, m, n)) == 0 {
+		// On a large single-entry bucket where raw bytes differ, skip full
+		// JSON DOM decoding when streaming body prints already prove the
+		// bodies cannot match (no noise/clocks/redaction/envrewrite).
+		if !envActive && len(input.body) >= largeStreamPruneBytes && m.Spec.HTTPReq != nil && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
+			if bSum, ok := livePrintFn(); ok {
+				if rSum, rOK := plainPrint(m); rOK && rSum != bSum {
+					continue
+				}
+				if mask, rSum, rOK := strictMaskedPrint(m, nil); rOK {
+					if mask == nil {
+						if rSum != bSum {
+							continue
+						}
+					} else if mSum, mOK := streamBodyPrintMasked(input.body, mask); mOK && mSum != rSum {
+						continue
+					}
+				}
+			}
+		}
+		if strictFitsMock(ctx, input, live, m, n) {
 			fits = append(fits, m)
 		}
 	}
 	if h.verifying() {
 		if err := verifyStrictIndexed(ctx, input, live, db, look.gen, fits, n); err != nil {
-			return nil, false, err
+			return outCtx, nil, false, 0, err
 		}
 	}
 	if len(fits) == 0 {
-		return nil, false, nil
+		if len(withVars) == 0 && !envActive && integrations.KeptGeneration(look.gen) {
+			noFitsGen = look.gen
+		}
+		return outCtx, nil, false, noFitsGen, nil
 	}
 	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, db, n, statefulMocks)
 	if answered != nil {
-		return nil, false, err
+		return outCtx, nil, false, 0, err
 	}
-	return served, retry, err
+	return outCtx, served, retry, 0, err
 }
 
 // verifyIndexedVariables compares the recordings the variable pass reads for

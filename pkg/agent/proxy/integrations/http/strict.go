@@ -219,18 +219,31 @@ func sameDestinationMocks(live destination, mocks []*models.Mock) []*models.Mock
 // connection took the recording first; comparedPool is the set the miss
 // report says was compared.
 func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
+	return h.strictServeKnown(ctx, input, pool, comparedPool, mockDb, n, statefulMocks, false)
+}
+
+func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks, knownNoFits bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
 	live := liveDestination(ctx, input)
-	fits, err := strictFits(ctx, input, live, pool, n, h.verifying())
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if len(fits) == 0 {
-		// A miss: find the closest recording in pool, matching strictCompare's
-		// order and tie-breaking without comparing recordings that cannot beat
-		// the closest already found.
-		near, err := strictClosest(ctx, input, live, pool, n, h.verifying())
+	var (
+		fits []*models.Mock
+		near nearest
+	)
+	if !knownNoFits || h.verifying() {
+		fits, near, err = strictFitsAndNear(ctx, input, live, pool, n, h.verifying())
 		if err != nil {
 			return nil, nil, false, err
+		}
+	}
+	if len(fits) == 0 {
+		// A miss: if strictFitsAndNear already found a route-matching nearest
+		// recording, reuse it instead of running strictDiff a second time over
+		// every route candidate; otherwise run strictClosest (which stops at
+		// the first single-difference route recording).
+		if !near.route {
+			near, err = strictClosest(ctx, input, live, pool, n, h.verifying())
+			if err != nil {
+				return nil, nil, false, err
+			}
 		}
 		closest, closestDiffs, routeMatched := near.mock, near.diffs, near.route
 		phase := models.MatchPhaseStrict
@@ -280,7 +293,7 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	// A stateful walk is fixed by every recording the store stages that is
 	// this very call, those spent included (servedWalk).
 	member := func(m *models.Mock) bool {
-		return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && len(strictDiff(ctx, input, live, m, n)) == 0
+		return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 	}
 	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
 	if answered != nil {
@@ -348,7 +361,10 @@ func strictFits(ctx context.Context, input *req, live destination, pool []*model
 		if !candidate && hasEnvRewrites && m != nil && m.Spec.HTTPReq != nil {
 			candidate = string(m.Spec.HTTPReq.Method) == sieve.method
 		}
-		if candidate && len(strictDiff(ctx, input, live, m, n)) == 0 {
+		if !candidate {
+			continue
+		}
+		if strictFitsMock(ctx, input, live, m, n) {
 			fits = append(fits, m)
 		}
 	}
@@ -362,6 +378,65 @@ func strictFits(ctx context.Context, input *req, live destination, pool []*model
 		}
 	}
 	return fits, nil
+}
+
+// strictFitsAndNear is strictFits while also retaining the closest
+// route-matching recording (strictClosest pass 1) when len(fits) == 0,
+// avoiding a duplicate strictDiff pass over route-matching candidates on a
+// miss.
+func strictFitsAndNear(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) ([]*models.Mock, nearest, error) {
+	sieve := newStrictSieve(input, n)
+	hasEnvRewrites := envrewrite.Active(ctx)
+	strictVisits.Add(int64(len(pool)))
+	var fits []*models.Mock
+	var near nearest
+	for _, m := range pool {
+		if ctx.Err() != nil {
+			return nil, nearest{}, ctx.Err()
+		}
+		sieveMayBe := sieve.mayBe(m)
+		candidate := sieveMayBe
+		if !candidate && hasEnvRewrites && m != nil && m.Spec.HTTPReq != nil {
+			candidate = string(m.Spec.HTTPReq.Method) == sieve.method
+		}
+		if !candidate {
+			continue
+		}
+		d := strictDiff(ctx, input, live, m, n)
+		if len(d) == 0 {
+			fits = append(fits, m)
+			continue
+		}
+		if len(fits) == 0 && candidate && routeMatches(d) {
+			c := nearest{mock: m, diffs: d, route: true}
+			if c.closerThan(near) {
+				near = c
+			}
+		}
+	}
+	if verify {
+		all, wantNear, err := strictCompare(ctx, input, live, pool, n)
+		if err != nil {
+			return nil, nearest{}, err
+		}
+		if !slices.Equal(all, fits) {
+			panic(fmt.Sprintf("exact view verify: strict fits of %s %s: sieved %v, compared %v", input.method, sieve.path, strictNames(fits), strictNames(all)))
+		}
+		if len(fits) == 0 && near.route {
+			if near.mock != wantNear.mock || !wantNear.route || !sameStrictFields(near.diffs, wantNear.diffs) {
+				var gotName, wantName string
+				if near.mock != nil {
+					gotName = near.mock.Name
+				}
+				if wantNear.mock != nil {
+					wantName = wantNear.mock.Name
+				}
+				panic(fmt.Sprintf("exact view verify: strict closest of %s %s: single-pass (%s, route=%v, %d diffs), compared (%s, route=%v, %d diffs)",
+					input.method, sieve.path, gotName, near.route, len(near.diffs), wantName, wantNear.route, len(wantNear.diffs)))
+			}
+		}
+	}
+	return fits, near, nil
 }
 
 // strictNames are the names of mocks, for a verify mode's panic.
@@ -490,26 +565,43 @@ func strictCompare(ctx context.Context, input *req, live destination, pool []*mo
 func strictClosest(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) (nearest, error) {
 	sieve := newStrictSieve(input, n)
 	var near nearest
-	// Pass 1: recordings that may be of the call's route. Only route-matching
-	// recordings are kept here so off-route tie-breaking stays in pool order
-	// in pass 2.
+	// Pass 1: recordings that may be of the call's route. Compare every
+	// route-matching recording (own and background alike) so ClosestMock
+	// stays identical to strictCompare and never alters miss attribution;
+	// strictDiffRouteLimited stops early once a candidate cannot beat near.
+	// Deduplicate identical *models.Mock pointers (when per-test and session
+	// views overlap) since a repeated pointer can never beat an earlier tie.
+	var seen map[*models.Mock]struct{}
+	if len(pool) > 32 {
+		seen = make(map[*models.Mock]struct{}, len(pool))
+	}
 	for _, m := range pool {
 		if ctx.Err() != nil {
 			return nearest{}, ctx.Err()
 		}
+		if seen != nil {
+			if _, dup := seen[m]; dup {
+				continue
+			}
+			seen[m] = struct{}{}
+		}
 		if !sieve.mayBe(m) {
 			continue
 		}
-		d := strictDiff(ctx, input, live, m, n)
-		if len(d) == 0 || !routeMatches(d) {
-			continue
-		}
-		c := nearest{mock: m, diffs: d, route: true}
-		if c.closerThan(near) {
-			near = c
-			if len(near.diffs) == 1 {
+		limit := 0
+		if near.route {
+			limit = len(near.diffs)
+			if limit == 1 {
 				break
 			}
+		}
+		d, closer := strictDiffRouteLimited(ctx, input, live, m, n, limit)
+		if !closer || len(d) == 0 {
+			continue
+		}
+		near = nearest{mock: m, diffs: d, route: true}
+		if len(near.diffs) == 1 {
+			break
 		}
 	}
 	if !near.route {

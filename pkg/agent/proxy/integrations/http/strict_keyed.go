@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 )
@@ -125,19 +126,33 @@ func strictPrintKey(k string, sum uint64) string {
 // retry is true when another connection took the recording first, or a
 // variable's bind met another's, as the read retries then.
 func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrations.MockMemDb, scope varScope, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (served *models.Mock, retry bool, err error) {
+	_, served, retry, err = h.keyedStrictReadAdmit(ctx, input, mockDb, scope, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, nil)
+	return served, retry, err
+}
+
+func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb integrations.MockMemDb, scope varScope, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, err error) {
+	outCtx = ctx
 	if integrations.ExactServing(mockDb) {
-		return nil, false, nil
+		return outCtx, nil, false, nil
 	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {
-		return nil, false, nil
+		return outCtx, nil, false, nil
 	}
 	pr, ok := mockDb.(integrations.PerTestKeyRanger)
 	if !ok {
-		return nil, false, nil
+		return outCtx, nil, false, nil
 	}
 	sr, ok := mockDb.(integrations.SessionKeyReader)
 	if !ok {
-		return nil, false, nil
+		return outCtx, nil, false, nil
+	}
+	if endTurn != nil && *endTurn == nil && int64(len(input.body)) > heavyCallBytes {
+		turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
+		if aErr != nil {
+			return outCtx, nil, false, aErr
+		}
+		*endTurn = end
+		ctx, outCtx = turn, turn
 	}
 	ix := strictKeyIndexOf(n)
 	// read is, of each tier, the recordings ix files under key, in its
@@ -164,20 +179,22 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 	sieve := newStrictSieve(input, n)
 	key := sieve.method + " " + sieve.masked
 	keys := []string{strictPathKey(key)}
-	if sum, printed := livePrint(mockDb, n, input.body); printed {
-		keys = []string{strictPrintKey(key, sum), strictUnprintedKey(key)}
+	if !envrewrite.Active(ctx) {
+		if sum, printed := livePrint(mockDb, n, input.body); printed {
+			keys = []string{strictPrintKey(key, sum), strictUnprintedKey(key)}
+		}
 	}
 	keys = append(keys, strictWildKey(sieve.method))
 	vars, ok := read(strictVarsKey)
 	if !ok {
-		return nil, false, nil
+		return outCtx, nil, false, nil
 	}
 	perTest := vars[0]
 	lists := make([][2][]*models.Mock, 0, len(keys))
 	for _, k := range keys {
 		l, ok := read(k)
 		if !ok {
-			return nil, false, nil
+			return outCtx, nil, false, nil
 		}
 		lists = append(lists, l)
 		perTest = append(perTest[:len(perTest):len(perTest)], l[0]...)
@@ -192,7 +209,7 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 		// falls back to the whole read which reports the variable problem.
 		hits, _, err := h.variablePass(ctx, input, withVars, scope, headerNoise, userBodyNoise, urlNoise)
 		if err != nil {
-			return nil, false, err
+			return outCtx, nil, false, err
 		}
 		if len(hits) > 0 {
 			if hasURLRedaction() {
@@ -201,12 +218,12 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 				if varMinSlots > 0 {
 					// Fall back to whole-pool variableStage so lower-slot plain
 					// mocks can preempt and ambiguous redacted hits fail closed.
-					return nil, false, nil
+					return outCtx, nil, false, nil
 				}
 			}
 			hit, commitCursor, answered := h.pickHit(hits, own, mockDb, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
 			if answered != nil {
-				return nil, false, nil
+				return outCtx, nil, false, nil
 			}
 			// The keyed read read no pool: the debug line of a bind reads
 			// the store's (storePlaces).
@@ -214,12 +231,12 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 				return storePlaces(mockDb, hit.mock, input.url.EscapedPath())
 			})
 			if err != nil || retry || problem != nil {
-				return nil, retry, err
+				return outCtx, nil, retry, err
 			}
 			if commitCursor != nil {
 				commitCursor()
 			}
-			return served, false, nil
+			return outCtx, served, false, nil
 		}
 	}
 
@@ -230,7 +247,7 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 		for _, l := range lists {
 			f, err := strictFits(ctx, input, live, l[t], n, h.verifying())
 			if err != nil {
-				return nil, false, err
+				return outCtx, nil, false, err
 			}
 			if len(f) > 0 {
 				of = append(of, f)
@@ -243,18 +260,18 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 		default:
 			ordered, ok := strictFitsInOrder(pr, sr, ix, t, sieve.method, of)
 			if !ok {
-				return nil, false, nil
+				return outCtx, nil, false, nil
 			}
 			fits = append(fits, ordered...)
 		}
 	}
 	if len(fits) == 0 {
-		return nil, false, nil
+		return outCtx, nil, false, nil
 	}
 	// When answered != nil, strictServeFits returns (nil, answered, false, nil),
 	// so returning (served, retry, err) falls back to the whole read.
 	served, _, retry, err = h.strictServeFits(ctx, input, live, fits, own, mockDb, n, statefulMocks)
-	return served, retry, err
+	return outCtx, served, retry, err
 }
 
 // strictFitsInOrder are the fits of, found in several lists of tier t (0

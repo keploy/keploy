@@ -52,6 +52,54 @@ func (n learnNoise) learnLivePrint(live httpParts) (uint64, bool) {
 	return learnPartsPrint(live, n)
 }
 
+// learnMaskedPrint computes a noise-masked request print for a recording with
+// simple ReqBodyNoise (no body clocks, no url.query noise, no form/multipart,
+// no redaction). Returns (nil, sum, true) when ReqBodyNoise touches only
+// header/url.path fields so the recording files under its plain print;
+// returns (mask, sum, true) when simple body.* paths are masked; returns
+// (nil, 0, false) to fail closed into rest.
+func learnMaskedPrint(m *models.Mock, rp httpParts, n learnNoise, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+	if len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) || len(m.Noise) > 0 {
+		return nil, 0, false
+	}
+	switch rp.mediaType {
+	case "application/x-www-form-urlencoded", "multipart/form-data":
+		return nil, 0, false
+	}
+	mask, ok := parseBodyNoiseMask(m.Spec.ReqBodyNoise, true, cache)
+	if !ok {
+		return nil, 0, false
+	}
+	if mask == nil {
+		sum, ok := learnPartsPrint(rp, n)
+		return nil, sum, ok
+	}
+	bodySum, ok := streamBodyPrintMasked(rp.body, mask)
+	if !ok {
+		return nil, 0, false
+	}
+	return mask, learnPartsPrintWithBody(rp, n, bodySum), true
+}
+
+// learnMaskedLivePrint computes a learned call's request print under mask,
+// matching learnMaskedPrint. Returns (0, false) when keploy.yml declares
+// request-body noise, when the body is form/multipart, or when the body
+// cannot be printed under mask.
+func (n learnNoise) learnMaskedLivePrint(live httpParts, mask *bodyNoiseMask) (uint64, bool) {
+	if !n.body.Empty() {
+		return 0, false
+	}
+	switch live.mediaType {
+	case "application/x-www-form-urlencoded", "multipart/form-data":
+		return 0, false
+	}
+	bodySum, ok := streamBodyPrintMasked(live.body, mask)
+	if !ok {
+		return 0, false
+	}
+	return learnPartsPrintWithBody(live, n, bodySum), true
+}
+
 // learnPartsPrint combines the single canonical body print (learnPrint) with
 // the request's media type and url-noise-masked query parameters (skipping
 // keploy* params and joining repeated values with NUL, matching
@@ -63,6 +111,10 @@ func learnPartsPrint(p httpParts, n learnNoise) (uint64, bool) {
 	if !ok {
 		return 0, false
 	}
+	return learnPartsPrintWithBody(p, n, bodySum), true
+}
+
+func learnPartsPrintWithBody(p httpParts, n learnNoise, bodySum uint64) uint64 {
 	h := fnv.New64a()
 	var buf [binary.MaxVarintLen64 + 1]byte
 	tag := func(t byte, sz int) {
@@ -105,12 +157,12 @@ func learnPartsPrint(p httpParts, n learnNoise) (uint64, bool) {
 	} else {
 		tag('Q', 0)
 	}
-	// 3. Canonical body print (learnPrint).
+	// 3. Canonical body print (learnPrint or streamBodyPrintMasked).
 	var sumBuf [9]byte
 	sumBuf[0] = 'B'
 	binary.LittleEndian.PutUint64(sumBuf[1:], bodySum)
 	_, _ = h.Write(sumBuf[:])
-	return h.Sum64(), true
+	return h.Sum64()
 }
 
 // learnPrint is bodyPrint of a body as the learn step's shape reads it

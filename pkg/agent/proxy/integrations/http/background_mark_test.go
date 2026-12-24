@@ -520,6 +520,24 @@ func TestDecodeHTTP_BackgroundMissMark_EpochTrack(t *testing.T) {
 				}
 			})
 
+			t.Run("large json body over 1 MiB epoch tracks across worker polls", func(t *testing.T) {
+				pad := strings.Repeat("x", (1<<20)+4096)
+				recs := makeEpochRecs(3, func(i int, sent time.Time, bound int64) *models.Mock {
+					return httpMockAt("worker-big-b-"+strconv.Itoa(i), "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"claimedBefore":%d,"rows":"%s"}`, bound, pad), sent)
+				})
+				db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: recs}
+				r := missReportWithCtx(t, ctx, db, addr, rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"claimedBefore":%d,"rows":"%s"}`, liveBound, pad)), models.OutgoingOptions{})
+				if !r.Background || r.CountsAgainstTest() {
+					t.Fatalf("large (>1 MiB) epoch-tracked body poll got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+				}
+
+				// Stale epoch on >1 MiB body still fails closed.
+				r = missReportWithCtx(t, ctx, db, addr, rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"claimedBefore":%d,"rows":"%s"}`, staleBound, pad)), models.OutgoingOptions{})
+				if r.Background || !r.CountsAgainstTest() {
+					t.Fatalf("large (>1 MiB) stale epoch poll got Background=%v; want false", r.Background)
+				}
+			})
+
 			t.Run("path and header epoch track across worker polls", func(t *testing.T) {
 				recs := makeEpochRecs(3, func(i int, sent time.Time, bound int64) *models.Mock {
 					return httpMockAt("worker-ph-"+strconv.Itoa(i), "GET", host, "/v1/poll/"+strconv.FormatInt(bound, 10), map[string]string{"X-Poll-Since": strconv.FormatInt(bound, 10)}, "", sent)
@@ -599,6 +617,36 @@ func TestDecodeHTTP_BackgroundMissMark_BoundVariables(t *testing.T) {
 		r = missReportWithCtx(t, context.Background(), db, addr, badRaw, models.OutgoingOptions{})
 		if r.Background || !r.CountsAgainstTest() {
 			t.Fatalf("call with extra unbound diff got Background=%v; want false", r.Background)
+		}
+	})
+
+	t.Run("large json body over 1 MiB bound variable marks background", func(t *testing.T) {
+		pad := strings.Repeat("p", (1<<20)+4096)
+		rec := httpMockAt("worker-big-cleanup", "POST", host, "/v1/cleanup", map[string]string{
+			"Content-Type": "application/json",
+		}, fmt.Sprintf(`{"appId":"rec-app-1","pad":"%s"}`, pad), at)
+		db := &bgTestDb{
+			mockMemDb: &mockMemDb{},
+			recs:      []models.BackgroundRecording{{Mock: rec}},
+			bound: bgTestBoundValues{
+				own: []variables.Binding{{
+					Name:     "appId",
+					Mock:     "mock-create",
+					Place:    "body.id",
+					Recorded: "rec-app-1",
+					Value:    "live-app-9",
+				}},
+			},
+		}
+		raw := rawHTTP("POST", host, "/v1/cleanup", map[string]string{
+			"Content-Type": "application/json",
+		}, fmt.Sprintf(`{"appId":"live-app-9","pad":"%s"}`, pad))
+		r := missReportWithCtx(t, context.Background(), db, addr, raw, models.OutgoingOptions{})
+		if !r.Background || r.CountsAgainstTest() {
+			t.Fatalf("large (>1 MiB) bound background call got Background=%v CountsAgainstTest=%v; want true/false", r.Background, r.CountsAgainstTest())
+		}
+		if len(r.BackgroundBound) != 1 || r.BackgroundBound[0].Place != "body.appId" || r.BackgroundBound[0].Variable != "appId" {
+			t.Fatalf("large (>1 MiB) BackgroundBound = %+v, want 1 entry at body.appId (variable appId)", r.BackgroundBound)
 		}
 	})
 
