@@ -225,12 +225,13 @@ func TestMySQLOutsideTestView_Differential1000Sequences(t *testing.T) {
 		}
 	}
 	// Probes 3 & 4 are exact matches, probe 9 is unmatchable in both; probes
-	// 0, 1, 2, 6, 7, 8 differ only in unique dynamic/unclear IDs (excused under
-	// S20); probe 5 differs in a plain-word business key ('unknown_key') and
-	// MUST be refused, plus an explicit business-value drift on INSERT/EXECUTE
-	// MUST be refused.
-	if diffs != 1 {
-		t.Fatalf("in-test mysql diffs = %d, want 1 business-diff probe refused (probes 0-2,6-8 excused by S20 unique dynamic/unclear ID)", diffs)
+	// 0, 1, 2 differ only in fresh UUIDs (excused under S20); probe 5 differs
+	// in a plain-word business key ('unknown_key') and probes 6, 7, 8 differ
+	// in compound numbered entity tokens ('t-old-1..3' vs 't-new-7..9'), all 4
+	// of which MUST be refused under strict matching, plus an explicit
+	// business-value drift on INSERT/EXECUTE MUST be refused.
+	if diffs != 4 {
+		t.Fatalf("in-test mysql diffs = %d, want 4 business/entity-diff probes refused (probe 5 unknown_key + probes 6-8 t-old-* vs t-new-*)", diffs)
 	}
 	for _, bizProbe := range []mysql.Request{
 		queryReq("INSERT INTO roles (id, name) VALUES ('11111111-1111-1111-1111-111111111111', 'superadmin')"),
@@ -738,8 +739,9 @@ func (d *armedOnlyMySQLDb) ExactMatchingArmed() bool { return true }
 //     mock.Noise values (SQL datetime, multi-word, varying-dot email) are served;
 //  3. one changed byte in a non-masked literal/param is refused;
 //  4. empty live value against a non-empty masked literal/param is refused;
-//  5. two recordings differing only in the masked literal/param are refused (ambiguous);
-//  6. non-masked ReqBodyNoise matches are not shadowed by an ambiguous masked pair.
+//  5. two recordings differing only in the masked literal/param are served as
+//     look-alikes in recorded order, never refused;
+//  6. non-masked ReqBodyNoise matches take priority over masked look-alikes.
 func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 	const (
 		liveToken    = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
@@ -860,15 +862,16 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 				t.Fatalf("%s COM_QUERY empty live value against non-empty masked literal: ok=%v err=%v, want refused", mode, ok, err)
 			}
 
-			// 5. Two recordings differing ONLY in the masked literal -> REFUSED (ambiguous).
+			// 5. Two recordings differing ONLY in the masked literal -> served
+			// in recorded order as look-alikes (never refused).
 			db3, close3 := setup([]*models.Mock{
 				makeMaskedQuery("masked-amb-a", "acme", redactedTokA, "row-a"),
 				makeMaskedQuery("masked-amb-b", "acme", redactedTokB, "row-b"),
 			})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT id FROM users WHERE org = 'acme' AND api_key = '"+liveToken+"'"), db3, dctx)
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT id FROM users WHERE org = 'acme' AND api_key = '"+liveToken+"'"), db3, dctx)
 			close3()
-			if err != nil || ok {
-				t.Fatalf("%s COM_QUERY ambiguous masked pair: ok=%v err=%v, want refused", mode, ok, err)
+			if err != nil || !ok || resp == nil || resp.Payload != "row-a" {
+				t.Fatalf("%s COM_QUERY masked look-alike pair: ok=%v resp=%v miss=%s err=%v, want row-a", mode, ok, resp, miss, err)
 			}
 
 			// 5b. Non-masked ReqBodyNoise match must NOT be shadowed by an
@@ -912,8 +915,8 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 				t.Fatalf("%s COM_STMT_EXECUTE empty live param: ok=%v err=%v, want refused", mode, ok, err)
 			}
 
-			// 9. COM_STMT_EXECUTE two ambiguous masked recordings -> REFUSED
-			// even when a non-masked fallback candidate exists in the pool.
+			// 9. COM_STMT_EXECUTE two masked look-alike recordings -> served in
+			// recorded order (first unused) rather than refused.
 			fallbackNoiseExec := diffMock("exec-fallback-noise", "c1", []mysql.Request{makeExecPkt("acme", "fallback_other_val")}, t0, models.LifetimeSession, "mocks")
 			fallbackNoiseExec.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
 			fallbackNoiseExec.Spec.MySQLResponses[0].Payload = "exec-fallback-wrong"
@@ -923,15 +926,15 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 				makeMaskedExec("masked-e-amb-b", "acme", redactedTokB, "exec-b"),
 				fallbackNoiseExec,
 			})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acme", liveToken), dbE4, dctx)
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acme", liveToken), dbE4, dctx)
 			closeE4()
-			if err != nil || ok {
-				t.Fatalf("%s COM_STMT_EXECUTE ambiguous masked pair with fallback: ok=%v err=%v, want refused", mode, ok, err)
+			if err != nil || !ok || resp == nil || resp.Payload != "exec-a" {
+				t.Fatalf("%s COM_STMT_EXECUTE masked look-alike pair: ok=%v resp=%v miss=%s err=%v, want exec-a", mode, ok, resp, miss, err)
 			}
 
 			// 10. Legacy COM_STMT_EXECUTE without recorded PREPARE (both
-			// expectedQuery and liveStmtQuery empty) also enforces masked
-			// ambiguity refusal.
+			// expectedQuery and liveStmtQuery empty) also serves masked
+			// look-alikes in recorded order (never refuses).
 			legacyDctx := &wire.DecodeContext{
 				PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{9: {StatementID: 9, NumParams: 2}},
 				StmtIDToQuery:      map[uint32]string{},
@@ -941,10 +944,10 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 				makeMaskedExec("masked-e-legacy-a", "acme", redactedTokA, "exec-leg-a"),
 				makeMaskedExec("masked-e-legacy-b", "acme", redactedTokB, "exec-leg-b"),
 			})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acme", liveToken), dbE5, legacyDctx)
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acme", liveToken), dbE5, legacyDctx)
 			closeE5()
-			if err != nil || ok {
-				t.Fatalf("%s COM_STMT_EXECUTE legacy ambiguous masked pair: ok=%v err=%v, want refused", mode, ok, err)
+			if err != nil || !ok || resp == nil || resp.Payload != "exec-leg-a" {
+				t.Fatalf("%s COM_STMT_EXECUTE legacy masked look-alike pair: ok=%v resp=%v miss=%s err=%v, want exec-leg-a", mode, ok, resp, miss, err)
 			}
 		})
 	}

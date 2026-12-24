@@ -204,6 +204,7 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 			makeReq: func() (mysql.Request, *wire.DecodeContext) {
 				return mkLiveQuery(qReadSetting)
 			},
+			wantDiffReason: "own-repeat read: repeated plain SELECT inside a test replays the test's own last recording (20) before falling back to startup boot (10)",
 		},
 		{
 			name:   "in_test_write_first_own",
@@ -305,7 +306,7 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 		diffs++
 		t.Logf("EXPLAINED_DIFF step=%s released=%s strict=%s reason=%s", st.name, gotR, gotS, st.wantDiffReason)
 	}
-	if diffs != 3 {
-		t.Fatalf("expected exactly 3 explained strict diffs (OutsideTestPool latest-repeat + repeated WRITE + business value diff), got %d", diffs)
+	if diffs != 4 {
+		t.Fatalf("expected exactly 4 explained strict diffs (OutsideTestPool latest-repeat + own-repeat read before startup + repeated WRITE + business value diff), got %d", diffs)
 	}
 }

@@ -18,8 +18,10 @@ import (
 )
 
 type sqlFieldNames struct {
-	paramCols []string
-	litCols   []string
+	paramCols     []string
+	litCols       []string
+	paramInGroups [][]int
+	litInGroups   [][]int
 }
 
 // mysqlLeafEvaluator judges one differing value pair (recVal, liveVal) at
@@ -29,7 +31,9 @@ type mysqlLeafEvaluator func(fieldPath, recVal, liveVal string) (dynamicval.Verd
 // extractSQLValueFieldNames parses sql and maps positional '?' parameters and
 // inline literals (in the same AST walk order as computeQueryShape) to their
 // enclosing SQL column name when unambiguous (INSERT column list, UPDATE SET,
-// or binary/IN/BETWEEN comparison). Unknown positions stay empty string.
+// or binary/IN/BETWEEN comparison). Unknown positions stay empty string. It
+// also records positional index groups belonging to SQL IN / NOT IN value lists
+// (length 2..maxUnorderedJSONArrayLen) for order-insensitive list matching.
 func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	if sqlText == "" {
 		return res
@@ -49,9 +53,12 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	}
 
 	// Build a node -> column-name lookup for expressions whose parent binds a
-	// clear column name. Only insert hashable pointer nodes (*sqlparser.Literal
-	// and *sqlparser.Argument); ValTuple is a slice type and panics as a map key.
+	// clear column name, plus IN / NOT IN tuple membership IDs. Only insert
+	// hashable pointer nodes (*sqlparser.Literal and *sqlparser.Argument);
+	// ValTuple is a slice type and panics as a map key.
 	nodeCol := make(map[sqlparser.SQLNode]string)
+	nodeInGroup := make(map[sqlparser.SQLNode]int)
+	nextInGroup := 1
 	var bindExpr func(expr sqlparser.Expr, col string)
 	bindExpr = func(expr sqlparser.Expr, col string) {
 		if expr == nil || col == "" {
@@ -91,6 +98,25 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 			} else if cn, ok := n.Right.(*sqlparser.ColName); ok {
 				bindExpr(n.Left, cn.Name.String())
 			}
+			if (n.Operator == sqlparser.InOp || n.Operator == sqlparser.NotInOp) && n.Right != nil {
+				if vt, ok := n.Right.(sqlparser.ValTuple); ok && len(vt) >= 2 && len(vt) <= maxUnorderedJSONArrayLen {
+					allSimple := true
+					for _, elem := range vt {
+						switch elem.(type) {
+						case *sqlparser.Literal, *sqlparser.Argument:
+						default:
+							allSimple = false
+						}
+					}
+					if allSimple {
+						gid := nextInGroup
+						nextInGroup++
+						for _, elem := range vt {
+							nodeInGroup[elem] = gid
+						}
+					}
+				}
+			}
 		case *sqlparser.BetweenExpr:
 			if cn, ok := n.Left.(*sqlparser.ColName); ok {
 				bindExpr(n.From, cn.Name.String())
@@ -102,15 +128,40 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 
 	// Walk in deterministic order matching computeQueryShape (literals) and
 	// positional '?' placeholders (arguments).
+	var litGroupByID map[int][]int
+	var paramGroupByID map[int][]int
 	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
 		switch n := node.(type) {
 		case *sqlparser.Literal:
+			idx := len(res.litCols)
 			res.litCols = append(res.litCols, nodeCol[n])
+			if gid := nodeInGroup[n]; gid > 0 {
+				if litGroupByID == nil {
+					litGroupByID = make(map[int][]int)
+				}
+				litGroupByID[gid] = append(litGroupByID[gid], idx)
+			}
 		case *sqlparser.Argument:
+			idx := len(res.paramCols)
 			res.paramCols = append(res.paramCols, nodeCol[n])
+			if gid := nodeInGroup[n]; gid > 0 {
+				if paramGroupByID == nil {
+					paramGroupByID = make(map[int][]int)
+				}
+				paramGroupByID[gid] = append(paramGroupByID[gid], idx)
+			}
 		}
 		return true, nil
 	}, stmt)
+
+	for gid := 1; gid < nextInGroup; gid++ {
+		if grp := litGroupByID[gid]; len(grp) >= 2 {
+			res.litInGroups = append(res.litInGroups, grp)
+		}
+		if grp := paramGroupByID[gid]; len(grp) >= 2 {
+			res.paramInGroups = append(res.paramInGroups, grp)
+		}
+	}
 
 	return res
 }
@@ -312,7 +363,19 @@ func noticeMySQLDynamicLookAlikeOnce(logger *zap.Logger, mockDb integrations.Moc
 	if !markMySQLDynamicNoticeOnce(mockDb, key) {
 		return
 	}
-	logger.Info("mysql replay notice: served look-alike MySQL recordings differing only in app-minted values in recorded order (reported once per test set)",
+	logger.Info("mysql replay notice: served look-alike MySQL recordings in recorded order (reported once per test set)",
+		zap.String("statement", sqlShape))
+}
+
+func noticeMySQLMaskedLookAlikeOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
+	if logger == nil {
+		return
+	}
+	key := "masked_lookalike:" + sqlShape
+	if !markMySQLDynamicNoticeOnce(mockDb, key) {
+		return
+	}
+	logger.Info("mysql replay notice: served masked look-alike MySQL recordings in recorded order (reported once per test set)",
 		zap.String("statement", sqlShape))
 }
 
@@ -494,7 +557,7 @@ func matchMySQLDelimitedRoundedTimeBucket(a, b string, opts dynamicval.Options, 
 }
 
 func isMySQLCompoundDelim(c byte, isIdent bool) bool {
-	if c == '_' || c == '-' {
+	if c == '_' || c == '-' || c == '.' {
 		return true
 	}
 	return !isIdent && (c == ':' || c == '/')
@@ -512,10 +575,11 @@ func isASCIIPlainNumberToken(s string) bool {
 	return true
 }
 
-// isNumberedEntityPair reports whether a and b share a non-empty ASCII letter
-// stem and differ only in trailing decimal digits (e.g. "user42" vs "user99",
-// "v1" vs "v2", "part01" vs "part02") so business entity IDs never match as
-// unclear or app-minted.
+// isNumberedEntityPair reports whether a and b share a non-empty ASCII stem
+// (letters, optionally with internal '_' or '-') and differ only in trailing
+// decimal digits (e.g. "user42" vs "user99", "acct_100" vs "acct_200",
+// "tenant-1" vs "tenant-2", "v1" vs "v2") so business entity IDs never match
+// as unclear or app-minted.
 func isNumberedEntityPair(a, b string) bool {
 	if a == "" || b == "" || a == b {
 		return false
@@ -529,11 +593,17 @@ func isNumberedEntityPair(a, b string) bool {
 			return "", "", false
 		}
 		stem := s[:i]
+		hasLetter := false
 		for j := 0; j < len(stem); j++ {
 			c := stem[j]
-			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				hasLetter = true
+			} else if c != '_' && c != '-' {
 				return "", "", false
 			}
+		}
+		if !hasLetter {
+			return "", "", false
 		}
 		return stem, s[i:], true
 	}
@@ -609,51 +679,98 @@ func evaluateMySQLCompoundOrIdentPair(fieldName, recVal, liveVal string, opts dy
 		return dynamicval.VerdictAppMinted, ""
 	}
 
-	// If the differing middle still contains ':' or '/' segments (e.g.
-	// "tenantA:2026-12-23" vs "tenantB:2026-12-24"), verify every segment so a
-	// changed tenant/user prefix is strictly refused instead of falling back
-	// to VerdictUnclear.
-	if !isIdent {
-		for _, sep := range []string{":", "/"} {
-			if strings.Contains(recMid, sep) && strings.Contains(liveMid, sep) {
-				rParts := strings.Split(recMid, sep)
-				lParts := strings.Split(liveMid, sep)
-				if len(rParts) != len(lParts) {
-					return dynamicval.VerdictDifferent, "compound_segment_count_diff"
-				}
-				overall := dynamicval.VerdictAppMinted
-				for i := range rParts {
-					if rParts[i] == lParts[i] {
-						continue
-					}
-					if isNumberedEntityPair(rParts[i], lParts[i]) || isASCIIPlainNumberToken(rParts[i]) || isASCIIPlainNumberToken(lParts[i]) ||
-						(len(rParts[i]) < 20 && len(lParts[i]) < 20 && isASCIIAlphaOnly(rParts[i]) && isASCIIAlphaOnly(lParts[i])) {
-						return dynamicval.VerdictDifferent, "compound_segment_diff"
-					}
-					sv, _, sr := dynamicval.MatchFieldValueVerdict(fieldName, rParts[i], lParts[i], opts)
-					if sv == dynamicval.VerdictDifferent {
-						return dynamicval.VerdictDifferent, sr
-					}
-					if sv == dynamicval.VerdictUnclear {
-						overall = dynamicval.VerdictUnclear
-					}
-				}
-				return overall, ""
+	// SQL table/identifier names must NEVER fall back to VerdictUnclear:
+	// every differing table name must be proven VerdictAppMinted (via rounded
+	// time bucket above or dynamicval on the single differing middle, e.g.
+	// tmp_work_<uuid>). Multi-segment table diffs, cross-tenant daily tables,
+	// versioned/sharded entity tables, and stale dates stay strictly refused.
+	if isIdent {
+		if strings.ContainsAny(recMid, "_-.") || strings.ContainsAny(liveMid, "_-.") {
+			return dynamicval.VerdictDifferent, "table_name_segment_diff"
+		}
+		if isNumberedEntityPair(recMid, liveMid) || isASCIIPlainNumberToken(recMid) || isASCIIPlainNumberToken(liveMid) ||
+			(len(recMid) < 20 && len(liveMid) < 20 && isASCIIAlphaOnly(recMid) && isASCIIAlphaOnly(liveMid)) {
+			return dynamicval.VerdictDifferent, "table_name_entity_diff"
+		}
+		mv, _, mr := dynamicval.MatchFieldValueVerdict(fieldName, recMid, liveMid, opts)
+		if mv == dynamicval.VerdictAppMinted {
+			return dynamicval.VerdictAppMinted, mr
+		}
+		return dynamicval.VerdictDifferent, "table_name_diff"
+	}
+
+	// Whole-middle app-minted check first so hyphenated/underscored random
+	// tokens (UUIDs, ISO timestamps, base64url session IDs) after a shared
+	// prefix/suffix pass before splitting on '-', '_', or '.'.
+	if mv, _, mr := dynamicval.MatchFieldValueVerdict(fieldName, recMid, liveMid, opts); mv == dynamicval.VerdictAppMinted {
+		return dynamicval.VerdictAppMinted, mr
+	}
+
+	// For compound keys whose differing middle still contains ':', '/', '_',
+	// '.', or '-' segments (e.g. "tenantA:2026-12-23" vs "tenantB:2026-12-24",
+	// "acct_100:2026-12-23" vs "acct_200:2026-12-24",
+	// "tenantA.20261223" vs "tenantB.20261224"), verify EVERY differing
+	// segment is proven app-minted (rounded time bucket or VerdictAppMinted)
+	// so any changed tenant/account/entity part is strictly refused.
+	for _, sep := range []string{":", "/", "_", ".", "-"} {
+		if strings.Contains(recMid, sep) && strings.Contains(liveMid, sep) {
+			rParts := strings.Split(recMid, sep)
+			lParts := strings.Split(liveMid, sep)
+			if len(rParts) != len(lParts) {
+				return dynamicval.VerdictDifferent, "compound_segment_count_diff"
 			}
+			for i := range rParts {
+				if rParts[i] == lParts[i] {
+					continue
+				}
+				if matchMySQLRoundedTimeBucket(rParts[i], lParts[i], opts) {
+					continue
+				}
+				if isNumberedEntityPair(rParts[i], lParts[i]) || isASCIIPlainNumberToken(rParts[i]) || isASCIIPlainNumberToken(lParts[i]) ||
+					(len(rParts[i]) < 20 && len(lParts[i]) < 20 && isASCIIAlphaOnly(rParts[i]) && isASCIIAlphaOnly(lParts[i])) {
+					return dynamicval.VerdictDifferent, "compound_segment_diff"
+				}
+				sv, _, sr := dynamicval.MatchFieldValueVerdict(fieldName, rParts[i], lParts[i], opts)
+				if sv != dynamicval.VerdictAppMinted {
+					return dynamicval.VerdictDifferent, sr
+				}
+			}
+			return dynamicval.VerdictAppMinted, ""
 		}
 	}
 
-	if isNumberedEntityPair(recMid, liveMid) || isASCIIPlainNumberToken(recMid) || isASCIIPlainNumberToken(liveMid) {
+	if isNumberedEntityPair(recMid, liveMid) || isASCIIPlainNumberToken(recMid) || isASCIIPlainNumberToken(liveMid) ||
+		(len(recMid) < 20 && len(liveMid) < 20 && isASCIIAlphaOnly(recMid) && isASCIIAlphaOnly(liveMid)) {
 		return dynamicval.VerdictDifferent, "numbered_entity_diff"
 	}
 	mv, _, mr := dynamicval.MatchFieldValueVerdict(fieldName, recMid, liveMid, opts)
-	if mv == dynamicval.VerdictAppMinted || mv == dynamicval.VerdictDifferent {
-		return mv, mr
-	}
-	if isIdent && (len(recMid) < 6 || len(liveMid) < 6) {
-		return dynamicval.VerdictDifferent, "short_ident_diff"
-	}
 	return mv, mr
+}
+
+func containsASCIIFold(s, sub string) bool {
+	if len(sub) == 0 || len(sub) > len(s) {
+		return false
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		match := true
+		for j := 0; j < len(sub); j++ {
+			a, b := s[i+j], sub[j]
+			if a >= 'a' && a <= 'z' {
+				a -= 'a' - 'A'
+			}
+			if b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func firstASCIIWordUpper(s string) string {
@@ -789,7 +906,7 @@ func sqlCouldDifferInDynamicTable(recSQL, liveSQL string) bool {
 		if strings.EqualFold(recTbl, liveTbl) {
 			// Primary table is identical: unless a JOIN introduces a second
 			// table, this cannot be a dynamic table-name difference.
-			if !strings.Contains(strings.ToUpper(recSQL), "JOIN") {
+			if !containsASCIIFold(recSQL, "JOIN") {
 				return false
 			}
 		} else {
@@ -915,6 +1032,7 @@ func extractSQLDifferingTablePairs(recSQL, liveSQL string) (pairs [][2]string, o
 	if len(recTables) == 0 || len(recTables) != len(liveTables) {
 		return nil, false
 	}
+	seenMap := make(map[string]string, len(recTables))
 	for i := range recTables {
 		// Database qualifiers must match identically (never cross databases).
 		if !strings.EqualFold(recTables[i].Qualifier.String(), liveTables[i].Qualifier.String()) {
@@ -922,6 +1040,14 @@ func extractSQLDifferingTablePairs(recSQL, liveSQL string) (pairs [][2]string, o
 		}
 		rn := recTables[i].Name.String()
 		ln := liveTables[i].Name.String()
+		rKey := strings.ToLower(rn)
+		lKey := strings.ToLower(ln)
+		if prev, ok := seenMap[rKey]; ok && prev != lKey {
+			// Self-join consistency: one repeated recorded table name must map
+			// to the same live table name everywhere in the statement.
+			return nil, false
+		}
+		seenMap[rKey] = lKey
 		if strings.EqualFold(rn, ln) {
 			continue
 		}

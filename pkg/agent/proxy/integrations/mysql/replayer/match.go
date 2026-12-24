@@ -509,7 +509,8 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// test's own recordings answer never asks.
 	var own []*models.Mock
 	held := db
-	db = integrations.OwnRepeatCall(db, call, mysqlCommandIsWrite(req, decodeCtx), func() bool {
+	isWrite := mysqlCommandIsWrite(req, decodeCtx)
+	db = integrations.OwnRepeatCall(db, call, true, func() bool {
 		own = ownCommands.Of(held, commandType(req.PacketBundle))
 		return len(ownRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 1)) > 0
 	})
@@ -590,6 +591,27 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		miss.fieldDiffs = miss.places.fieldDiffs(miss.fieldDiffs, "")
 	}
 	if !ok && err == nil && !restaged() && unheld == "" {
+		// Repeated plain READ inside an open test (never a WRITE, never a
+		// drifted/strict-rejected call): answer with this test's own last
+		// ALREADY-SPENT matching recording (a1,a2,a3,a3 and a1,a1 before
+		// start-up boot) before consulting cold-cache or read-through.
+		if !isWrite && integrations.ExactServing(held) && !integrations.IsOutsideTest(held) &&
+			(decodeCtx == nil || !decodeCtx.InTx) &&
+			(miss == nil || (miss.strictRejected == 0 && miss.matchPhase != models.MatchPhaseStrict)) {
+			if sg, hasSG := held.(integrations.StagingGenerations); hasSG {
+				if own == nil {
+					own = ownCommands.Of(held, commandType(req.PacketBundle))
+				}
+				if repeats := ownRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 0); len(repeats) > 0 {
+					for i := len(repeats) - 1; i >= 0; i-- {
+						r := repeats[i]
+						if r != nil && r.Name != "" && sg.MockSpent(r.Name) && len(r.Spec.MySQLResponses) > 0 {
+							return &r.Spec.MySQLResponses[0], true, nil, nil
+						}
+					}
+				}
+			}
+		}
 		if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise, restaged); hit {
 			return ccResp, true, nil, nil
 		}
@@ -2884,18 +2906,16 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// Under exact matching, if multiple recordings in the winning ownership
 	// tier fit ONLY via masked (obfuscated) inline literals (ambiguous), refuse
 	// instead of picking one.
-	maskedQueryAmbiguous := false
 	if req.Header.Type == sCOM_QUERY && !queryMatched && sameStatementOnly && matchedMock != nil && matchedQueryUsedMask {
 		if (testsOwn(matchedMock) && maskedQueryOwnCount > 1) || (!testsOwn(matchedMock) && maskedQueryPoolCount > 1) {
-			matchedResp, matchedMock = nil, nil
-			maskedQueryAmbiguous = true
+			noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlLogShape(liveStatement))
 		}
 	}
 	// Excused-drift matching for COM_QUERY inline literals & read attributes:
-	// Tier 2A/2B (JSON key-order / unordered array unique-fit) precedes Tier 3A
-	// (VerdictAppMinted dynamicval, incl. look-alikes in recorded order) and
-	// Tier 3B (VerdictUnclear unique-fit with 1 per-set notice). Ambiguous fits refuse.
-	if req.Header.Type == sCOM_QUERY && !queryMatched && !maskedQueryAmbiguous && matchedMock == nil && sameStatementOnly && len(queryLiteralCands) > 0 {
+	// Tier 2A/2B (JSON key-order / unordered array / IN-list) precedes Tier 3A
+	// (VerdictAppMinted dynamicval) and Tier 3B (VerdictUnclear look-alikes in
+	// recorded order with 1 per-set notice).
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && sameStatementOnly && len(queryLiteralCands) > 0 {
 		qp, _ := req.Message.(*mysql.QueryPacket)
 		var sqlText string
 		if qp != nil {
@@ -3012,13 +3032,15 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		// read (execFallbacks): the walk only listed them.
 		chosenResp, chosenMock := paramsOnlyRespWindow, paramsOnlyMockWindow
 		inWindow := chosenMock != nil
-		maskedExecAmbiguous := sameStatementOnly && (maskedExecOwnCount > 1 || (maskedExecOwnCount == 0 && maskedExecPoolCount > 1))
-		if chosenMock == nil && sameStatementOnly && maskedExecOwnCount == 1 {
-			// Prefer a unique masked-parameter match owned by the open test
-			// ahead of non-definitive FIFO fallbacks.
+		if chosenMock == nil && sameStatementOnly && maskedExecOwnCount >= 1 {
+			// Serve first unused masked look-alike owned by the open test in
+			// recorded order (literal matches already settled earlier).
 			chosenResp, chosenMock, inWindow = maskedExecOwnResp, maskedExecOwnMock, true
+			if maskedExecOwnCount > 1 {
+				noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlLogShape(liveStmtQuery))
+			}
 		}
-		if chosenMock == nil && !maskedExecAmbiguous {
+		if chosenMock == nil {
 			chosenMock = fallbacks.windowPick()
 			chosenResp, inWindow = recordedResponse(chosenMock), chosenMock != nil
 		}
@@ -3028,14 +3050,17 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if chosenMock == nil && defExecMockTest != nil {
 			chosenResp, chosenMock = defExecRespTest, defExecMockTest
 		}
-		if chosenMock == nil && sameStatementOnly && !maskedExecAmbiguous && maskedExecOwnCount == 0 && maskedExecPoolCount == 1 {
+		if chosenMock == nil && sameStatementOnly && maskedExecOwnCount == 0 && maskedExecPoolCount >= 1 {
 			chosenResp, chosenMock = maskedExecPoolResp, maskedExecPoolMock
+			if maskedExecPoolCount > 1 {
+				noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlLogShape(liveStmtQuery))
+			}
 		}
-		if chosenMock == nil && !maskedExecAmbiguous {
+		if chosenMock == nil {
 			chosenMock = fallbacks.anyPick()
 			chosenResp = recordedResponse(chosenMock)
 		}
-		if chosenMock == nil && !maskedExecAmbiguous && paramsOnlyMock != nil {
+		if chosenMock == nil && paramsOnlyMock != nil {
 			chosenResp, chosenMock = paramsOnlyResp, paramsOnlyMock
 		}
 		if chosenMock != nil {
@@ -3052,7 +3077,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 			}
 			matchedResp, matchedMock = chosenResp, chosenMock
-		} else if !maskedExecAmbiguous {
+		} else {
 			if matchedMock = fallbacks.scorePick(); matchedMock != nil {
 				matchedResp = recordedResponse(matchedMock)
 			} else if sameStatementOnly {
@@ -3090,8 +3115,6 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				// gave them.
 				fallbacks.diagnose()
 			}
-		} else {
-			fallbacks.diagnose()
 		}
 	}
 

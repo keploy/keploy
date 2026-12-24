@@ -258,7 +258,7 @@ func TestExactMySQL_DynamicVal_ExecuteAndQuery_AndRefusalOfDifferentValue(t *tes
 		}
 	})
 
-	t.Run("ambiguous_two_dynamicval_fits_refused", func(t *testing.T) {
+	t.Run("lookalike_two_unclear_fits_served_in_recorded_order", func(t *testing.T) {
 		const sqlText = "INSERT INTO orders (id, hash_sig) VALUES (?, ?)"
 		m1 := mkExecMock("ord-amb-1", sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeString), Value: "order-fixed"},
@@ -273,12 +273,27 @@ func TestExactMySQL_DynamicVal_ExecuteAndQuery_AndRefusalOfDifferentValue(t *tes
 			PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{1: {StatementID: 1, NumParams: 2}},
 			StmtIDToQuery:      map[uint32]string{1: sqlText},
 		}
-		live := mkLiveExec(sqlText, []mysql.Parameter{
+		live1 := mkLiveExec(sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeString), Value: "order-fixed"},
 			{Type: uint16(mysql.FieldTypeString), Value: "$2b$10$7EqJtq98hPqEX7fNZaFWoOhi5E4kM5xG8Y8p8Y8p8Y8p8Y8p8Y8pK"},
 		})
-		if _, ok, _, _ := replayer.MatchForTest(context.Background(), zap.NewNop(), live, mm, dctx); ok {
-			t.Fatal("ambiguous two-fit VerdictUnclear EXECUTE must be refused")
+		resp1, ok1, miss1, err1 := replayer.MatchForTest(context.Background(), zap.NewNop(), live1, mm, dctx)
+		if err1 != nil || !ok1 || resp1 == nil {
+			t.Fatalf("call 1 look-alike VerdictUnclear EXECUTE: want SERVED, got ok=%v resp=%v err=%v miss=%s", ok1, resp1, err1, miss1)
+		}
+		if okPkt, _ := resp1.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != 1 {
+			t.Fatalf("call 1 look-alike VerdictUnclear EXECUTE: got rows=%v, want 1", okPkt)
+		}
+		live2 := mkLiveExec(sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "order-fixed"},
+			{Type: uint16(mysql.FieldTypeString), Value: "$2b$10$8FrKur09iQrFY8gOabGXpPij6F5lN6yH9Z9q9Z9q9Z9q9Z9q9Z9qL"},
+		})
+		resp2, ok2, miss2, err2 := replayer.MatchForTest(context.Background(), zap.NewNop(), live2, mm, dctx)
+		if err2 != nil || !ok2 || resp2 == nil {
+			t.Fatalf("call 2 look-alike VerdictUnclear EXECUTE: want SERVED, got ok=%v resp=%v err=%v miss=%s", ok2, resp2, err2, miss2)
+		}
+		if okPkt, _ := resp2.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != 2 {
+			t.Fatalf("call 2 look-alike VerdictUnclear EXECUTE: got rows=%v, want 2", okPkt)
 		}
 	})
 }

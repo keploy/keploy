@@ -101,6 +101,9 @@ func sameJSONStringValueUnordered(recStr, liveStr string) bool {
 // at least one leaf was unclear (and none different), or VerdictDifferent.
 func sameJSONStringValueVerdict(recStr, liveStr string, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
 	if len(recStr) > maxJSONParamBytes || len(liveStr) > maxJSONParamBytes {
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "json_over_limit"
+		}
 		return dynamicval.VerdictDifferent, "json_too_large"
 	}
 	if !isJSONContainerString(recStr) || !isJSONContainerString(liveStr) {
@@ -108,10 +111,16 @@ func sameJSONStringValueVerdict(recStr, liveStr string, allowUnorderedArrays boo
 	}
 	rv, ok := decodeStrictJSONContainer(recStr)
 	if !ok {
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "invalid_recorded_json"
+		}
 		return dynamicval.VerdictDifferent, "invalid_recorded_json"
 	}
 	lv, ok := decodeStrictJSONContainer(liveStr)
 	if !ok {
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "invalid_live_json"
+		}
 		return dynamicval.VerdictDifferent, "invalid_live_json"
 	}
 	work := 0
@@ -572,6 +581,49 @@ func classifyValueSuffix(fullPath, suffix string, paramIdx int, recMap, liveMap 
 	}
 }
 
+// binaryYAMLParentPath maps a mocknoise drift sub-path beneath a binary
+// parameter value (e.g. "body.parameters.1.value.$type" or ".value.data") back
+// to its parent ".value" path when one side is a {"$type":"bin","data":...}
+// envelope and the other is a YAML-round-tripped byte array (and BOTH sides
+// decode cleanly as binary bytes).
+func binaryYAMLParentPath(fullPath string, recMap, liveMap map[string]any) (string, bool) {
+	if !strings.HasPrefix(fullPath, "body.parameters.") && !strings.HasPrefix(fullPath, "body.attributes.") {
+		return "", false
+	}
+	var parentPath string
+	switch {
+	case strings.HasSuffix(fullPath, ".value.$type"):
+		parentPath = strings.TrimSuffix(fullPath, ".$type")
+	case strings.HasSuffix(fullPath, ".value.data"):
+		parentPath = strings.TrimSuffix(fullPath, ".data")
+	case strings.HasSuffix(fullPath, ".value[]"):
+		parentPath = strings.TrimSuffix(fullPath, "[]")
+	case strings.HasSuffix(fullPath, ".value"):
+		parentPath = fullPath
+	default:
+		return "", false
+	}
+	rBinEnv := envelopeTypeOf(recMap, parentPath) == "bin"
+	lBinEnv := envelopeTypeOf(liveMap, parentPath) == "bin"
+	if rBinEnv == lBinEnv {
+		// Both are "$type":"bin" envelopes (handled directly by valKindBin) or
+		// neither is (not a YAML byte-array vs bin-envelope mismatch).
+		return "", false
+	}
+	rv, rOK := lookupJSONBodyPath(recMap, parentPath)
+	lv, lOK := lookupJSONBodyPath(liveMap, parentPath)
+	if !rOK || !lOK {
+		return "", false
+	}
+	if _, ok := extractJSONValueBinaryBytes(rv); !ok {
+		return "", false
+	}
+	if _, ok := extractJSONValueBinaryBytes(lv); !ok {
+		return "", false
+	}
+	return parentPath, true
+}
+
 func decodeBase64Bounded(s string) ([]byte, bool) {
 	if len(s) > base64.StdEncoding.EncodedLen(maxJSONParamBytes) {
 		return nil, false
@@ -595,6 +647,95 @@ func lookupRawExecuteParam(bundle *mysql.PacketBundle, idx int) (mysql.Parameter
 		return mysql.Parameter{}, false
 	}
 	return ep.Parameters[idx], true
+}
+
+// extractRawBinaryBytes converts a raw Go mysql.Parameter.Value into raw bytes
+// when it represents binary data ([]byte, a YAML-round-tripped []any of byte
+// integers 0..255, or a non-UTF-8 string).
+func extractRawBinaryBytes(v any) ([]byte, bool) {
+	switch x := v.(type) {
+	case []byte:
+		return x, true
+	case string:
+		if !utf8.ValidString(x) {
+			return []byte(x), true
+		}
+		return nil, false
+	case []any:
+		if len(x) == 0 {
+			return nil, false
+		}
+		out := make([]byte, len(x))
+		for i, elem := range x {
+			switch n := elem.(type) {
+			case int:
+				if n < 0 || n > 255 {
+					return nil, false
+				}
+				out[i] = byte(n)
+			case int64:
+				if n < 0 || n > 255 {
+					return nil, false
+				}
+				out[i] = byte(n)
+			case uint64:
+				if n > 255 {
+					return nil, false
+				}
+				out[i] = byte(n)
+			case float64:
+				if n < 0 || n > 255 || n != float64(int(n)) {
+					return nil, false
+				}
+				out[i] = byte(int(n))
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+// extractJSONValueBinaryBytes extracts raw bytes from a decoded JSON body
+// value (either a {"$type":"bin","data":"<base64>"} envelope or a YAML-round-
+// tripped JSON array of byte integers 0..255).
+func extractJSONValueBinaryBytes(v any) ([]byte, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		if t, _ := x["$type"].(string); t == "bin" {
+			if b64, ok := x["data"].(string); ok {
+				return decodeBase64Bounded(b64)
+			}
+		}
+		return nil, false
+	case []any:
+		if len(x) == 0 {
+			return nil, false
+		}
+		out := make([]byte, len(x))
+		for i, elem := range x {
+			switch n := elem.(type) {
+			case json.Number:
+				iv, err := n.Int64()
+				if err != nil || iv < 0 || iv > 255 {
+					return nil, false
+				}
+				out[i] = byte(iv)
+			case float64:
+				if n < 0 || n > 255 || n != float64(int(n)) {
+					return nil, false
+				}
+				out[i] = byte(int(n))
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 // unquoteSQLLiteral strips surrounding SQL single quotes (and unescapes doubled
@@ -654,6 +795,12 @@ func evaluateBinaryBytesPair(path string, rb, lb []byte, allowJSON, allowUnorder
 		if rOK && lOK && leafEval != nil {
 			return leafEval(path, rUUID, lUUID)
 		}
+		// Opaque non-UTF-8 binary BLOBs (e.g. Spring Session JDBC
+		// setBytes, bcrypt bytes) cannot be turned into text -> UNCLEAR, never
+		// automatic 'different' (refuse only when another field differs).
+		if leafEval != nil {
+			return dynamicval.VerdictUnclear, "binary_blob_unclear"
+		}
 		return dynamicval.VerdictDifferent, "binary_blob_diff"
 	}
 	return evaluateUTF8StringPair(path, string(rb), string(lb), allowJSON, allowUnorderedArrays, leafEval)
@@ -703,18 +850,164 @@ func evaluateUTF8StringPair(path, rs, ls string, allowJSON, allowUnorderedArrays
 		return dynamicval.VerdictDifferent, jr
 	}
 	if leafEval != nil {
-		return leafEval(path, rs, ls)
+		fv, fr := leafEval(path, rs, ls)
+		// Guard short (<6-char) unrecognized values (e.g. "k0", "k1", "v2")
+		// against falling into VerdictUnclear so short keyed lookups stay
+		// strictly exact while real opaque IDs (cuid, nanoid, bcrypt, hex,
+		// binary blobs, oversized JSON) still pass.
+		if fv == dynamicval.VerdictUnclear && (len(rs) < 6 || len(ls) < 6) {
+			return dynamicval.VerdictDifferent, "short_value_diff"
+		}
+		return fv, fr
 	}
 	return dynamicval.VerdictDifferent, "value_diff"
 }
 
+// hasSQLInKeyword performs a cheap case-insensitive check for an IN (...)
+// clause so statements without IN never parse SQL during Tier 2.
+func hasSQLInKeyword(sqlText string) bool {
+	if len(sqlText) < 6 {
+		return false
+	}
+	for i := 1; i+2 < len(sqlText); i++ {
+		c := sqlText[i]
+		if c != 'i' && c != 'I' {
+			continue
+		}
+		c2 := sqlText[i+1]
+		if c2 != 'n' && c2 != 'N' {
+			continue
+		}
+		prev := sqlText[i-1]
+		next := sqlText[i+2]
+		if (prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == ')') &&
+			(next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '(') {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalInListElemKey renders a JSON-decoded MySQL parameter/literal value
+// from strictGate's body map into a type-preserving canonical key for multiset
+// comparison of SQL IN (...) tuples. Returns ("", false) for uncomparable shapes.
+func canonicalInListElemKey(v any, isLiteral bool) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		if isLiteral {
+			return "L:" + x, true
+		}
+		return "S:" + x, true
+	case json.Number:
+		if r, ok := new(big.Rat).SetString(strings.TrimSpace(string(x))); ok {
+			return "N:" + r.RatString(), true
+		}
+		return "N:" + string(x), true
+	case bool:
+		if x {
+			return "B:1", true
+		}
+		return "B:0", true
+	case nil:
+		return "NULL", true
+	case map[string]any:
+		// Encoded binary/timestamp envelope ($type:bin / $type:ts).
+		b, err := json.Marshal(x)
+		if err != nil {
+			return "", false
+		}
+		return "M:" + string(b), true
+	default:
+		return "", false
+	}
+}
+
+// excusedInListDriftPaths returns the set of drift paths in vDrift that belong
+// to a SQL IN / NOT IN tuple whose recorded and live elements are an exact
+// multiset permutation (same element count, same element values & types, only
+// order differs). Any tuple where an element changed is NOT excused.
+func excusedInListDriftPaths(vDrift map[string][]string, recMap, liveMap map[string]any, inGroups *sqlFieldNames) map[string]struct{} {
+	if inGroups == nil || len(vDrift) == 0 {
+		return nil
+	}
+	var excused map[string]struct{}
+	checkGroups := func(groups [][]int, makePath func(int) string, isLiteral bool) {
+		for _, grp := range groups {
+			if len(grp) < 2 {
+				continue
+			}
+			hasDrift := false
+			for _, idx := range grp {
+				if _, ok := vDrift[makePath(idx)]; ok {
+					hasDrift = true
+					break
+				}
+			}
+			if !hasDrift {
+				continue
+			}
+			recKeys := make([]string, len(grp))
+			liveKeys := make([]string, len(grp))
+			valid := true
+			for j, idx := range grp {
+				p := makePath(idx)
+				rv, rOK := lookupJSONBodyPath(recMap, p)
+				lv, lOK := lookupJSONBodyPath(liveMap, p)
+				if !rOK || !lOK {
+					valid = false
+					break
+				}
+				rk, ok1 := canonicalInListElemKey(rv, isLiteral)
+				lk, ok2 := canonicalInListElemKey(lv, isLiteral)
+				if !ok1 || !ok2 {
+					valid = false
+					break
+				}
+				recKeys[j] = rk
+				liveKeys[j] = lk
+			}
+			if !valid {
+				continue
+			}
+			sort.Strings(recKeys)
+			sort.Strings(liveKeys)
+			equal := true
+			for j := range recKeys {
+				if recKeys[j] != liveKeys[j] {
+					equal = false
+					break
+				}
+			}
+			if equal {
+				if excused == nil {
+					excused = make(map[string]struct{}, len(grp))
+				}
+				for _, idx := range grp {
+					excused[makePath(idx)] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(inGroups.paramInGroups) > 0 {
+		checkGroups(inGroups.paramInGroups, func(i int) string {
+			return "body.parameters." + strconv.Itoa(i) + ".value"
+		}, false)
+	}
+	if len(inGroups.litInGroups) > 0 {
+		checkGroups(inGroups.litInGroups, func(i int) string {
+			return "body.query.literals." + strconv.Itoa(i)
+		}, true)
+	}
+	return excused
+}
+
 // allowsExcusedDriftVerdict reports whether every drifted field of mock (under
 // strictGate.compare) is a value field excused by JSON equivalence (when
-// allowJSON is true) or leafEval (three-way dynamicval.Verdict). Returns
-// (fit, overallVerdict, unclearPath, unclearReason). Missing fields, extra
-// fields, type changes, non-UTF-8 binary BLOB diffs (other than RFC 4122
-// BINARY(16) UUIDs), or structural template changes are NEVER excused.
-func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[*models.Mock]gateVerdict, leftOut []string, allowJSON, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (bool, dynamicval.Verdict, string, string) {
+// allowJSON is true), SQL IN (...) list-order equivalence (when allowUnorderedArrays
+// is true and inGroups != nil), or leafEval (three-way dynamicval.Verdict).
+// Returns (fit, overallVerdict, unclearPath, unclearReason). Missing fields,
+// extra fields, type changes, or structural template changes are NEVER excused.
+func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[*models.Mock]gateVerdict, leftOut []string, allowJSON, allowUnorderedArrays bool, inGroups *sqlFieldNames, leafEval mysqlLeafEvaluator) (bool, dynamicval.Verdict, string, string) {
 	if !g.hasLiveBody() || mock == nil {
 		return false, dynamicval.VerdictDifferent, "", ""
 	}
@@ -744,10 +1037,37 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 		recBundle = &mock.Spec.MySQLRequests[0].PacketBundle
 	}
 
+	var excusedIn map[string]struct{}
+	if allowUnorderedArrays && inGroups != nil {
+		excusedIn = excusedInListDriftPaths(v.drift, recMap, liveMap, inGroups)
+	}
+
 	overall := dynamicval.VerdictAppMinted
 	unclearPath, unclearReason := "", ""
+	var evaluatedBinParents map[string]struct{}
 
 	for path := range v.drift {
+		if _, inExcused := excusedIn[path]; inExcused {
+			continue
+		}
+		// When a recorded []byte parameter round-trips through mockdb YAML,
+		// yaml.v3 reloads it as []any of byte integers (marshaled as a JSON
+		// array) while the live []byte marshals as {"$type":"bin","data":"..."}.
+		// mocknoise reports drift on the parent ".value" and/or its envelope
+		// sub-paths (".value.$type", ".value.data"). Collapse those sub-paths
+		// onto their parent ".value" ONLY when one side is a real "$type":"bin"
+		// envelope and BOTH sides decode as valid binary byte slices.
+		if binParent, isBinSub := binaryYAMLParentPath(path, recMap, liveMap); isBinSub {
+			if evaluatedBinParents != nil {
+				if _, done := evaluatedBinParents[binParent]; done {
+					continue
+				}
+			} else {
+				evaluatedBinParents = make(map[string]struct{}, 2)
+			}
+			evaluatedBinParents[binParent] = struct{}{}
+			path = binParent
+		}
 		valKind, paramIdx, eligible := classifyExcusedValuePath(path, recMap, liveMap)
 		if !eligible {
 			return false, dynamicval.VerdictDifferent, "", ""
@@ -771,6 +1091,10 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 			rb, rDec := decodeBase64Bounded(rB64)
 			lb, lDec := decodeBase64Bounded(lB64)
 			if !rDec || !lDec {
+				if leafEval != nil {
+					fv, fr = dynamicval.VerdictUnclear, "binary_over_limit"
+					goto checkVerdict
+				}
 				return false, dynamicval.VerdictDifferent, "", ""
 			}
 			fv, fr = evaluateBinaryBytesPair(path, rb, lb, allowJSON, allowUnorderedArrays, leafEval)
@@ -810,12 +1134,20 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 
 		case valKindPlain:
 			// Inspect raw Go Parameter.Value when available so non-UTF-8
-			// Go strings (such as BINARY(16) loaded from YAML / wire) are
-			// never silently mangled by encoding/json UTF-8 replacement.
+			// Go strings and YAML-round-tripped []any byte slices (such as
+			// BINARY(16) or 200-byte BLOBs loaded from YAML / wire) are
+			// compared losslessly without encoding/json UTF-8 mangling or
+			// array-vs-bin-envelope type mismatch.
 			if paramIdx >= 0 && recBundle != nil && g.live != nil {
 				rp, rHas := lookupRawExecuteParam(recBundle, paramIdx)
 				lp, lHas := lookupRawExecuteParam(g.live, paramIdx)
 				if rHas && lHas {
+					if rRawBytes, rIsBin := extractRawBinaryBytes(rp.Value); rIsBin {
+						if lRawBytes, lIsBin := extractRawBinaryBytes(lp.Value); lIsBin {
+							fv, fr = evaluateBinaryBytesPair(path, rRawBytes, lRawBytes, allowJSON, allowUnorderedArrays, leafEval)
+							goto checkVerdict
+						}
+					}
 					if rRawStr, rIsStr := rp.Value.(string); rIsStr {
 						if lRawStr, lIsStr := lp.Value.(string); lIsStr {
 							if !utf8.ValidString(rRawStr) || !utf8.ValidString(lRawStr) {
@@ -824,15 +1156,15 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 							}
 						}
 					}
-					if rRawBytes, rIsB := rp.Value.([]byte); rIsB {
-						if lRawBytes, lIsB := lp.Value.([]byte); lIsB {
-							fv, fr = evaluateBinaryBytesPair(path, rRawBytes, lRawBytes, allowJSON, allowUnorderedArrays, leafEval)
-							goto checkVerdict
-						}
-					}
 				}
 			}
 
+			if rRawBytes, rIsBin := extractJSONValueBinaryBytes(rv); rIsBin {
+				if lRawBytes, lIsBin := extractJSONValueBinaryBytes(lv); lIsBin {
+					fv, fr = evaluateBinaryBytesPair(path, rRawBytes, lRawBytes, allowJSON, allowUnorderedArrays, leafEval)
+					goto checkVerdict
+				}
+			}
 			if rs, rStr := rv.(string); rStr {
 				ls, lStr := lv.(string)
 				if !lStr {
@@ -873,34 +1205,6 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 	return true, overall, unclearPath, unclearReason
 }
 
-// mysqlCandidatesDifferOnlyInAppMinted reports whether recorded candidates a
-// and b represent the same statement differing ONLY in fields excused as
-// VerdictAppMinted (or JSON structural equivalence) under baseOpts. Used to
-// distinguish genuine look-alike recordings in one test (e.g. 3 INSERTs each
-// with a fresh UUID, served in recorded order) from ambiguous candidates that
-// differ in real business fields (which must be refused).
-func mysqlCandidatesDifferOnlyInAppMinted(g *strictGate, a, b *models.Mock, leftOut []string, baseOpts dynamicval.Options, names sqlFieldNames, attrNames []string) bool {
-	if sameRecordedMySQLRequest(a, b) {
-		return true
-	}
-	if a == nil || b == nil || len(a.Spec.MySQLRequests) != 1 || len(b.Spec.MySQLRequests) != 1 {
-		return false
-	}
-	// Both a and b have already been verified against the live request with the
-	// full IsKnownRecordedValue check. When checking whether two already-recorded
-	// candidates differ ONLY in app-minted values, b's own recorded request
-	// values are naturally present in IsKnownRecordedValue — clear that check
-	// here while preserving IsKnownValue (answers/inbound) and WasAnsweredBefore.
-	pairOpts := baseOpts
-	pairOpts.IsKnownRecordedValue = nil
-	pairGate := newStrictGate(g.engine, g.logger, g.requestType, &b.Spec.MySQLRequests[0].PacketBundle, g.liveParams, g.liveQuery, g.userBodyNoise)
-	pairGate.queries = g.queries
-	pairVerdicts := make(map[*models.Mock]gateVerdict, 1)
-	eval := newMySQLDynamicValVerdictEvaluator(pairOpts, a, names, attrNames)
-	fit, v, _, _ := pairGate.allowsExcusedDriftVerdict(a, &pairVerdicts, leftOut, true, true, eval)
-	return fit && v == dynamicval.VerdictAppMinted
-}
-
 type mysqlExcusedPick struct {
 	mock          *models.Mock
 	verdict       dynamicval.Verdict
@@ -909,17 +1213,54 @@ type mysqlExcusedPick struct {
 	unclearReason string
 }
 
-// pickExcusedMySQLMock selects a candidate from cands (first testsOwn(m)==true,
-// then the rest if none of the open test's own fit) across tiered precedence:
-//   - Tier 2A: pure JSON key-order equivalence (strict array order) — unique
-//     fit only (or identical recorded requests served in recorded order).
-//   - Tier 2B: pure JSON equivalence with unordered arrays — unique fit only.
-//   - Tier 3A (VerdictAppMinted): dynamicval + JSON — unique fit, OR multiple
-//     look-alike recordings differing ONLY in app-minted values served in
-//     recorded order. Multiple fits differing in business fields are REFUSED.
-//   - Tier 3B (VerdictUnclear, only when 0 Tier 3A fits): unique distinct
-//     recorded request ONLY (served with 1 per-set notice); >=2 distinct fits
-//     are REFUSED.
+// mysqlRequestMayHaveJSON reports whether req's live parameters or SQL text
+// could contain a JSON object or array value (a quick O(params) check so
+// non-JSON COM_STMT_EXECUTE look-alikes skip Tier 2A/2B without scanning the
+// whole candidate slice).
+func mysqlRequestMayHaveJSON(req mysql.Request, sqlText string) bool {
+	if req.Header == nil {
+		return true
+	}
+	hasJSONParam := func(params []mysql.Parameter) bool {
+		for _, p := range params {
+			switch v := p.Value.(type) {
+			case string:
+				if strings.ContainsAny(v, "{[") {
+					return true
+				}
+			case []byte:
+				if bytes.IndexByte(v, '{') >= 0 || bytes.IndexByte(v, '[') >= 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	switch msg := req.Message.(type) {
+	case *mysql.StmtExecutePacket:
+		return msg != nil && hasJSONParam(msg.Parameters)
+	case *mysql.QueryPacket:
+		if strings.ContainsAny(sqlText, "{[") {
+			return true
+		}
+		return msg != nil && hasJSONParam(msg.Parameters)
+	default:
+		return strings.ContainsAny(sqlText, "{[")
+	}
+}
+
+// pickExcusedMySQLMock selects the earliest unused fitting candidate from cands
+// (first testsOwn(m)==true, then the rest if none of the open test's own fit)
+// in recorded order across tiered precedence:
+//   - Tier 2A: pure JSON key-order equivalence (strict array order).
+//   - Tier 2B: pure JSON unordered-array and/or SQL IN (...) list-order
+//     equivalence (1 per-set notice).
+//   - Tier 3A (VerdictAppMinted): dynamicval + JSON + IN-list — stops scanning
+//     as soon as the first unused fitting recording is found (O(1) on look-alike
+//     pools), with 1 per-set notice when multiple candidates exist.
+//   - Tier 3B (VerdictUnclear, only when 0 Tier 3A fits): first unused fitting
+//     recording in recorded order with 1 per-set notice; distinct business
+//     fields (VerdictDifferent) are always refused.
 func pickExcusedMySQLMock(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -936,32 +1277,45 @@ func pickExcusedMySQLMock(
 		return mysqlExcusedPick{}
 	}
 
-	// Tier 2A & 2B: pure JSON equivalence (key-order, then unordered arrays).
-	// Skip when COM_QUERY contains neither JSON container characters ('{' or '[')
-	// nor query-attribute parameters (which may carry JSON payloads).
-	mayHaveJSON := req.Header == nil || req.Header.Type != comQuery || strings.ContainsAny(sqlText, "{[")
-	if !mayHaveJSON {
-		if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && len(qp.Parameters) > 0 {
-			mayHaveJSON = true
+	// Tier 2A & 2B: pure JSON equivalence (key-order, then unordered arrays)
+	// and SQL IN (...) list-order equivalence. Check the live request first so
+	// plain non-JSON COM_STMT_EXECUTE look-alikes skip Tier 2A/2B in O(1)
+	// instead of scanning all candidates twice before Tier 3A.
+	mayHaveJSON := mysqlRequestMayHaveJSON(req, sqlText)
+	var fnames sqlFieldNames
+	fnamesParsed := false
+	getFNames := func() sqlFieldNames {
+		if !fnamesParsed {
+			fnames = extractSQLValueFieldNames(sqlText)
+			fnamesParsed = true
+		}
+		return fnames
+	}
+	mayHaveInList := hasSQLInKeyword(sqlText)
+	if mayHaveJSON {
+		if first := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
+			fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, false, nil, nil)
+			return fit && v == dynamicval.VerdictAppMinted
+		}); first != nil {
+			return mysqlExcusedPick{mock: first, verdict: dynamicval.VerdictAppMinted}
 		}
 	}
-	if mayHaveJSON {
-		if unique, n := pickUniqueExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
-			fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, false, nil)
-			return fit && v == dynamicval.VerdictAppMinted
-		}); n == 1 && unique != nil {
-			return mysqlExcusedPick{mock: unique, verdict: dynamicval.VerdictAppMinted}
-		} else if n > 1 {
-			return mysqlExcusedPick{}
+	if mayHaveJSON || mayHaveInList {
+		var inPtr *sqlFieldNames
+		if mayHaveInList {
+			fn := getFNames()
+			if len(fn.paramInGroups) > 0 || len(fn.litInGroups) > 0 {
+				inPtr = &fn
+			}
 		}
-
-		if unique, n := pickUniqueExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
-			fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, true, nil)
-			return fit && v == dynamicval.VerdictAppMinted
-		}); n == 1 && unique != nil {
-			return mysqlExcusedPick{mock: unique, verdict: dynamicval.VerdictAppMinted}
-		} else if n > 1 {
-			return mysqlExcusedPick{}
+		if mayHaveJSON || inPtr != nil {
+			if first := pickFirstOrderedExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
+				fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, mayHaveJSON, true, inPtr, nil)
+				return fit && v == dynamicval.VerdictAppMinted
+			}); first != nil {
+				noticeMySQLDynamicLookAlikeOnce(logger, mockDb, sqlLogShape(sqlText))
+				return mysqlExcusedPick{mock: first, verdict: dynamicval.VerdictAppMinted, lookAlike: true}
+			}
 		}
 	}
 
@@ -976,7 +1330,7 @@ func pickExcusedMySQLMock(
 	// Tier 3 (dynamicval three-way Verdict): build baseOpts ONCE per call on
 	// the held store so Now and origin index are pinned across all candidates.
 	baseOpts := newMySQLDynamicValBaseOpts(logger, mockDb)
-	fnames := extractSQLValueFieldNames(sqlText)
+	fn := getFNames()
 	attrNames := extractLiveAttrNames(req)
 
 	limit := len(cands)
@@ -985,16 +1339,11 @@ func pickExcusedMySQLMock(
 	}
 
 	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
-		var appFits []*models.Mock
-		type unclearFit struct {
-			m      *models.Mock
-			path   string
-			reason string
-		}
-		var unclearFits []unclearFit
+		var firstUnclear *models.Mock
+		unclearPath, unclearReason := "", ""
 
-		seenPtr := make(map[*models.Mock]struct{}, limit)
-		seenName := make(map[string]struct{}, limit)
+		seenPtr := make(map[*models.Mock]struct{}, min(limit, 32))
+		seenName := make(map[string]struct{}, min(limit, 32))
 		for i := 0; i < limit; i++ {
 			if ctx != nil && ctx.Err() != nil {
 				return mysqlExcusedPick{}, true
@@ -1016,68 +1365,38 @@ func pickExcusedMySQLMock(
 			if testsOwn != nil && testsOwn(m) != wantOwn {
 				continue
 			}
-			eval := newMySQLDynamicValVerdictEvaluator(baseOpts, m, fnames, attrNames)
-			fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, true, eval)
+			eval := newMySQLDynamicValVerdictEvaluator(baseOpts, m, fn, attrNames)
+			fit, v, uPath, uReason := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, true, &fn, eval)
 			if !fit {
 				continue
 			}
 			switch v {
 			case dynamicval.VerdictAppMinted:
-				appFits = append(appFits, m)
+				// Stop scanning on the earliest unused fitting recording in
+				// recorded order (O(1) on look-alike pools).
+				return mysqlExcusedPick{
+					mock:      m,
+					verdict:   dynamicval.VerdictAppMinted,
+					lookAlike: len(cands) > 1,
+				}, true
 			case dynamicval.VerdictUnclear:
 				// A recording with regex/secret noise (m.Noise) must keep all
 				// non-masked fields exact or proven VerdictAppMinted; never
 				// excuse a non-masked diff on a masked recording via VerdictUnclear.
-				if len(m.Noise) == 0 {
-					unclearFits = append(unclearFits, unclearFit{m: m, path: uPath, reason: uReason})
+				if len(m.Noise) == 0 && firstUnclear == nil {
+					firstUnclear = m
+					unclearPath = uPath
+					unclearReason = uReason
 				}
 			}
 		}
 
-		// Tier 3A: VerdictAppMinted.
-		if len(appFits) == 1 {
-			return mysqlExcusedPick{mock: appFits[0], verdict: dynamicval.VerdictAppMinted}, true
-		}
-		if len(appFits) > 1 {
-			first := appFits[0]
-			allLookAlike := true
-			anyDistinct := false
-			for _, other := range appFits[1:] {
-				if sameRecordedMySQLRequest(first, other) {
-					continue
-				}
-				anyDistinct = true
-				if !mysqlCandidatesDifferOnlyInAppMinted(gate, first, other, leftOut, baseOpts, fnames, attrNames) {
-					allLookAlike = false
-					break
-				}
-			}
-			if allLookAlike {
-				return mysqlExcusedPick{
-					mock:      first,
-					verdict:   dynamicval.VerdictAppMinted,
-					lookAlike: anyDistinct,
-				}, true
-			}
-			// Ambiguous across distinct business values: refuse (do not fall
-			// through to unowned tier or VerdictUnclear).
-			return mysqlExcusedPick{}, true
-		}
-
-		// Tier 3B: VerdictUnclear — serve ONLY if exactly ONE distinct
-		// recorded request fits; refuse if >=2 distinct requests fit.
-		if len(unclearFits) > 0 {
-			first := unclearFits[0]
-			for _, other := range unclearFits[1:] {
-				if !sameRecordedMySQLRequest(first.m, other.m) {
-					return mysqlExcusedPick{}, true
-				}
-			}
+		if firstUnclear != nil {
 			return mysqlExcusedPick{
-				mock:          first.m,
+				mock:          firstUnclear,
 				verdict:       dynamicval.VerdictUnclear,
-				unclearPath:   first.path,
-				unclearReason: first.reason,
+				unclearPath:   unclearPath,
+				unclearReason: unclearReason,
 			}, true
 		}
 		return mysqlExcusedPick{}, false
@@ -1102,7 +1421,7 @@ func pickExcusedMySQLMock(
 // whose prepared SQL differs from liveSQL ONLY in dynamic app-made table names
 // (e.g. daily_counter_20261223 -> daily_counter_20261224, rate_limit_20261223_1430
 // -> rate_limit_20261224_1545, tmp_work_<uuid>), while still requiring every
-// bound parameter to match exactly or via dynamicval/JSON excusal.
+// bound parameter to match exactly or via dynamicval/JSON/IN-list excusal.
 func pickExcusedMySQLExecDynamicTableMock(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -1127,16 +1446,11 @@ func pickExcusedMySQLExecDynamicTableMock(
 	}
 
 	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
-		var appFits []*models.Mock
-		type unclearFit struct {
-			m      *models.Mock
-			path   string
-			reason string
-		}
-		var unclearFits []unclearFit
+		var firstUnclear *models.Mock
+		unclearPath, unclearReason := "", ""
 
-		seenPtr := make(map[*models.Mock]struct{}, limit)
-		seenName := make(map[string]struct{}, limit)
+		seenPtr := make(map[*models.Mock]struct{}, min(limit, 32))
+		seenName := make(map[string]struct{}, min(limit, 32))
 		for i := 0; i < limit; i++ {
 			if ctx != nil && ctx.Err() != nil {
 				return mysqlExcusedPick{}, true
@@ -1181,7 +1495,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 			if !tableOK {
 				continue
 			}
-			fit, pv, uPath, uReason := gate.allowsExcusedDriftVerdict(m, verdicts, nil, true, true, eval)
+			fit, pv, uPath, uReason := gate.allowsExcusedDriftVerdict(m, verdicts, nil, true, true, &fnames, eval)
 			if !fit {
 				continue
 			}
@@ -1193,52 +1507,26 @@ func pickExcusedMySQLExecDynamicTableMock(
 			}
 			switch overall {
 			case dynamicval.VerdictAppMinted:
-				appFits = append(appFits, m)
+				return mysqlExcusedPick{
+					mock:      m,
+					verdict:   dynamicval.VerdictAppMinted,
+					lookAlike: len(cands) > 1,
+				}, true
 			case dynamicval.VerdictUnclear:
-				if len(m.Noise) == 0 {
-					unclearFits = append(unclearFits, unclearFit{m: m, path: uPath, reason: uReason})
+				if len(m.Noise) == 0 && firstUnclear == nil {
+					firstUnclear = m
+					unclearPath = uPath
+					unclearReason = uReason
 				}
 			}
 		}
 
-		if len(appFits) == 1 {
-			return mysqlExcusedPick{mock: appFits[0], verdict: dynamicval.VerdictAppMinted}, true
-		}
-		if len(appFits) > 1 {
-			first := appFits[0]
-			allLookAlike := true
-			anyDistinct := false
-			for _, other := range appFits[1:] {
-				if sameRecordedMySQLRequest(first, other) && gate.queries[first] == gate.queries[other] {
-					continue
-				}
-				anyDistinct = true
-				if !mysqlCandidatesDifferOnlyInAppMinted(gate, first, other, nil, baseOpts, fnames, attrNames) {
-					allLookAlike = false
-					break
-				}
-			}
-			if allLookAlike {
-				return mysqlExcusedPick{
-					mock:      first,
-					verdict:   dynamicval.VerdictAppMinted,
-					lookAlike: anyDistinct,
-				}, true
-			}
-			return mysqlExcusedPick{}, true
-		}
-		if len(unclearFits) > 0 {
-			first := unclearFits[0]
-			for _, other := range unclearFits[1:] {
-				if !sameRecordedMySQLRequest(first.m, other.m) || gate.queries[first.m] != gate.queries[other.m] {
-					return mysqlExcusedPick{}, true
-				}
-			}
+		if firstUnclear != nil {
 			return mysqlExcusedPick{
-				mock:          first.m,
+				mock:          firstUnclear,
 				verdict:       dynamicval.VerdictUnclear,
-				unclearPath:   first.path,
-				unclearReason: first.reason,
+				unclearPath:   unclearPath,
+				unclearReason: unclearReason,
 			}, true
 		}
 		return mysqlExcusedPick{}, false
@@ -1259,28 +1547,23 @@ func pickExcusedMySQLExecDynamicTableMock(
 	return pick
 }
 
-// pickUniqueExcusedMock scans cands (first those where testsOwn(m) is true,
-// then the rest if none of the open test's own recordings fit) and returns
-// (match, count) where count==1 means a unique fit (or all fitting recordings
-// represent the exact same recorded MySQL request, served in recorded order),
-// count==0 means no fit, and count>=2 means ambiguous multi-fit across
-// distinct recorded requests (match is nil, fail closed).
-func pickUniqueExcusedMock(ctx context.Context, cands []*models.Mock, testsOwn func(*models.Mock) bool, fits func(*models.Mock) bool) (*models.Mock, int) {
+// pickFirstOrderedExcusedMock scans cands (first testsOwn(m)==true, then the
+// rest if none of the open test's own fit) and returns the first unused fitting
+// recording in recorded order (up to maxUniqueFitCandidates).
+func pickFirstOrderedExcusedMock(ctx context.Context, cands []*models.Mock, testsOwn func(*models.Mock) bool, fits func(*models.Mock) bool) *models.Mock {
 	if len(cands) == 0 {
-		return nil, 0
+		return nil
 	}
 	limit := len(cands)
 	if limit > maxUniqueFitCandidates {
 		limit = maxUniqueFitCandidates
 	}
-	checkTier := func(wantOwn bool) (*models.Mock, int) {
-		var match *models.Mock
-		count := 0
+	checkTier := func(wantOwn bool) *models.Mock {
 		seenPtr := make(map[*models.Mock]struct{}, limit)
 		seenName := make(map[string]struct{}, limit)
 		for i := 0; i < limit; i++ {
 			if ctx != nil && ctx.Err() != nil {
-				return nil, 0
+				return nil
 			}
 			m := cands[i]
 			if m == nil {
@@ -1299,71 +1582,17 @@ func pickUniqueExcusedMock(ctx context.Context, cands []*models.Mock, testsOwn f
 			if testsOwn != nil && testsOwn(m) != wantOwn {
 				continue
 			}
-			if !fits(m) {
-				continue
+			if fits(m) {
+				return m
 			}
-			if match == nil {
-				match = m
-				count = 1
-				continue
-			}
-			if sameRecordedMySQLRequest(match, m) {
-				continue
-			}
-			return nil, count + 1
 		}
-		return match, count
+		return nil
 	}
-	if m, n := checkTier(true); n > 0 {
-		if n == 1 {
-			return m, 1
-		}
-		return nil, n // ambiguous inside open test's own recordings
+	if m := checkTier(true); m != nil {
+		return m
 	}
 	if testsOwn == nil {
-		return nil, 0
+		return nil
 	}
-	if m, n := checkTier(false); n > 0 {
-		if n == 1 {
-			return m, 1
-		}
-		return nil, n
-	}
-	return nil, 0
-}
-
-func sameRecordedMySQLRequest(a, b *models.Mock) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil || len(a.Spec.MySQLRequests) == 0 || len(b.Spec.MySQLRequests) == 0 {
-		return false
-	}
-	ra, rb := a.Spec.MySQLRequests[0], b.Spec.MySQLRequests[0]
-	if ra.Header == nil || rb.Header == nil || ra.Header.Type != rb.Header.Type {
-		return false
-	}
-	if ra.Header.Type == comStmtExecute {
-		eaPkt, aOK := ra.Message.(*mysql.StmtExecutePacket)
-		ebPkt, bOK := rb.Message.(*mysql.StmtExecutePacket)
-		if !aOK || !bOK || eaPkt == nil || ebPkt == nil {
-			return false
-		}
-		if ra.StoredQuery() != rb.StoredQuery() {
-			return false
-		}
-		// Compare normalized execute packet ignoring per-connection StatementID.
-		ca, cb := *eaPkt, *ebPkt
-		ca.StatementID = 0
-		cb.StatementID = 0
-		ba, ea := json.Marshal(ca)
-		bb, eb := json.Marshal(cb)
-		return ea == nil && eb == nil && bytes.Equal(ba, bb)
-	}
-	ba, ea := json.Marshal(ra.Message)
-	bb, eb := json.Marshal(rb.Message)
-	if ea != nil || eb != nil {
-		return false
-	}
-	return bytes.Equal(ba, bb) && ra.StoredQuery() == rb.StoredQuery()
+	return checkTier(false)
 }

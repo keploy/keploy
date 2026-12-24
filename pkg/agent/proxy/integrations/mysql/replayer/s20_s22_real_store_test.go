@@ -253,21 +253,72 @@ func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T)
 			t.Fatalf("fresh app-minted BINARY(16) UUID must serve: ok=%v err=%v", ok, err)
 		}
 
-		// Non-UTF-8 arbitrary binary BLOB (PNG bytes) MUST be refused!
+		// Opaque non-UTF-8 binary BLOB (e.g. 200-byte Spring Session
+		// JDBC setBytes / bcrypt bytes) is UNCLEAR, not 'different': served
+		// with notice when business columns match, REFUSED when another column differs.
 		const blobSQL = "INSERT INTO blobs (data, name) VALUES (?, ?)"
-		recBlob := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x01, 0x02}
-		liveBlob := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xfe, 0xff, 0x03, 0x04}
+		recBlob := make([]byte, 200)
+		liveBlob := make([]byte, 200)
+		for i := range recBlob {
+			recBlob[i] = byte(0x80 + (i % 120))
+			liveBlob[i] = byte(0x80 + ((i + 37) % 120))
+		}
 		mBlob := mkMySQLExecMock("blob-1", blobSQL, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeBLOB), Value: recBlob},
-			{Type: uint16(mysql.FieldTypeVarString), Value: "logo.png"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "session-attr"},
 		}, 1, recAt)
 		mmBlob := makeFilledExactMySQLManager(t, "tc-blob", []*models.Mock{mBlob}, []*models.Mock{mBlob}, winStart, winEnd)
+		// Counter-row: differing BLOB + changed business column name -> REFUSED!
+		badBlobReq, badBlobCtx := mkMySQLExecLive(1, blobSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeBLOB), Value: liveBlob},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "other-attr"},
+		})
+		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badBlobReq, mmBlob, badBlobCtx, nil, false); ok {
+			t.Fatal("differing binary BLOB with changed business column name must be refused")
+		}
+		// Matching business column + differing 200-byte opaque BLOB -> SERVED as UNCLEAR!
 		blobReq, blobCtx := mkMySQLExecLive(1, blobSQL, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeBLOB), Value: liveBlob},
-			{Type: uint16(mysql.FieldTypeVarString), Value: "logo.png"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "session-attr"},
 		})
-		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), blobReq, mmBlob, blobCtx, nil, false); ok {
-			t.Fatal("differing non-UTF-8 binary BLOB must be refused")
+		if _, ok, missTxt, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), blobReq, mmBlob, blobCtx, nil, false); err != nil || !ok {
+			t.Fatalf("200-byte opaque binary BLOB with matching business column must serve as UNCLEAR: ok=%v err=%v miss=%s", ok, err, missTxt)
+		}
+		if got := replayer.MySQLDynamicNoticeCount(mmBlob); got == 0 {
+			t.Fatalf("expected >= 1 unclear notice for 200-byte binary BLOB, got %d", got)
+		}
+
+		// JSON parameter over maxJSONParamBytes (1 MiB) is UNCLEAR,
+		// not 'different': served with notice when business column matches,
+		// REFUSED when another business column differs.
+		const bigJSONSQL = "INSERT INTO reports (payload, tenant) VALUES (?, ?)"
+		pad := make([]byte, (1<<20)+64)
+		for i := range pad {
+			pad[i] = 'a'
+		}
+		recBig := `{"id":"r1","blob":"` + string(pad) + `"}`
+		liveBig := `{"id":"r2","blob":"` + string(pad) + `"}`
+		mBig := mkMySQLExecMock("big-json-1", bigJSONSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeJSON), Value: recBig},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "acme"},
+		}, 9, recAt)
+		mmBig := makeFilledExactMySQLManager(t, "tc-bigjson", []*models.Mock{mBig}, []*models.Mock{mBig}, winStart, winEnd)
+		badBigReq, badBigCtx := mkMySQLExecLive(1, bigJSONSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeJSON), Value: liveBig},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "beta"},
+		})
+		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badBigReq, mmBig, badBigCtx, nil, false); ok {
+			t.Fatal("over-limit JSON with changed tenant must be refused")
+		}
+		bigReq, bigCtx := mkMySQLExecLive(1, bigJSONSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeJSON), Value: liveBig},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "acme"},
+		})
+		if resp, ok, missTxt, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), bigReq, mmBig, bigCtx, nil, false); err != nil || !ok || resp == nil {
+			t.Fatalf("over-limit JSON with matching tenant must serve as UNCLEAR: ok=%v err=%v miss=%s", ok, err, missTxt)
+		}
+		if got := replayer.MySQLDynamicNoticeCount(mmBig); got == 0 {
+			t.Fatalf("expected >= 1 unclear notice for over-limit JSON, got %d", got)
 		}
 	})
 
@@ -338,22 +389,40 @@ func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T)
 			t.Fatalf("expected per-set dynamic notice cache dropped to 0 after ResetForReplaySession, got %d", got)
 		}
 
-		// 2 distinct recordings with VerdictUnclear -> REFUSED!
+		// Look-alike rule: 2 recordings differing ONLY at an UNCLEAR
+		// place (e.g. Prisma cuid()/nanoid or bcrypt hash twice in one test)
+		// are served in RECORDED ORDER (answer 1 then answer 2) with one notice;
+		// a changed business field (email) is still REFUSED.
 		mA := mkMySQLExecMock("user-bcrypt-a", sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"},
 			{Type: uint16(mysql.FieldTypeVarString), Value: recHash1},
-		}, 1, recAt)
+		}, 11, recAt)
 		mB := mkMySQLExecMock("user-bcrypt-b", sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"},
 			{Type: uint16(mysql.FieldTypeVarString), Value: recHash2},
-		}, 2, recAt.Add(time.Second))
+		}, 22, recAt.Add(time.Second))
 		mm2 := makeFilledExactMySQLManager(t, "tc-unclear-2", []*models.Mock{mA, mB}, []*models.Mock{mA, mB}, winStart, winEnd)
+		badEmailReq, badEmailCtx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "bob@example.com"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: liveHash},
+		})
+		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badEmailReq, mm2, badEmailCtx, nil, false); ok {
+			t.Fatal("UNCLEAR password_hash with changed business email must be refused")
+		}
 		req2, dctx2 := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@example.com"},
 			{Type: uint16(mysql.FieldTypeVarString), Value: liveHash},
 		})
-		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, nil, false); ok {
-			t.Fatal("two distinct VerdictUnclear recordings must be refused")
+		respA, okA, missA, errA := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, nil, false)
+		if errA != nil || !okA || respA == nil || respA.Message.(*mysql.OKPacket).AffectedRows != 11 {
+			t.Fatalf("first UNCLEAR look-alike call must serve mA (11): ok=%v err=%v miss=%s resp=%v", okA, errA, missA, respA)
+		}
+		respB, okB, missB, errB := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req2, mm2, dctx2, nil, false)
+		if errB != nil || !okB || respB == nil || respB.Message.(*mysql.OKPacket).AffectedRows != 22 {
+			t.Fatalf("second UNCLEAR look-alike call must serve mB (22): ok=%v err=%v miss=%s resp=%v", okB, errB, missB, respB)
+		}
+		if got := replayer.MySQLDynamicNoticeCount(mm2); got == 0 {
+			t.Fatalf("expected >= 1 per-set unclear notice for look-alike serves, got %d", got)
 		}
 	})
 }
@@ -543,7 +612,7 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 //   - Negative controls: users vs orders, events_alpha vs events_beta,
 //     shard_1 vs shard_2, static old date 20200101 vs 20200102, changed
 //     tenant/user in compound key, and daily table with changed business ID.
-func TestMySQL_RealMockManager_Point41AppMadeNamesAndDailyTables(t *testing.T) {
+func TestMySQL_RealMockManager_DynamicTableNamesAndCompoundKeys(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	yesterday := now.Add(-24 * time.Hour)
 	recDateCompact := yesterday.Format("20060102")
@@ -733,6 +802,19 @@ func TestMySQL_RealMockManager_Point41AppMadeNamesAndDailyTables(t *testing.T) {
 		if resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), liveTmpReq, mmTmp, &wire.DecodeContext{}, nil, false); err != nil || !ok || resp == nil {
 			t.Fatalf("uuid_temp_table: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
+
+		// Dot-delimited compound key yesterday -> today with same tenant serves.
+		dotRecSQL := "UPDATE daily_counter_" + recDateCompact + " SET n = n + 1 WHERE k = 'counter.tenantA." + recDateCompact + "'"
+		dotLiveSQL := "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter.tenantA." + liveDateCompact + "'"
+		dotMock := roundTripMySQLMockYAML(t, mkQueryMock("dot-key-1", dotRecSQL, 42, yesterday))
+		mmDot := makeFilledExactMySQLManager(t, "tc-dot-key", []*models.Mock{dotMock}, []*models.Mock{dotMock}, yesterday.Add(-time.Minute), yesterday.Add(time.Minute))
+		dotReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(dotLiveSQL) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: dotLiveSQL},
+		}}
+		if resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), dotReq, mmDot, &wire.DecodeContext{}, nil, false); err != nil || !ok || resp == nil {
+			t.Fatalf("dot_delimited_compound_key: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
 	})
 
 	t.Run("negative_controls_unrelated_or_static_tables_refused", func(t *testing.T) {
@@ -766,6 +848,71 @@ func TestMySQL_RealMockManager_Point41AppMadeNamesAndDailyTables(t *testing.T) {
 				recSQL:  "INSERT INTO events_" + recDateCompact + " (id, v) VALUES (1, 'a')",
 				liveSQL: "INSERT INTO events_" + liveDateCompact + " (id, v) VALUES (999, 'a')",
 			},
+			{
+				name:    "different_entity_tables_with_shared_app_prefix",
+				recSQL:  "SELECT id FROM app_orders_" + recDateCompact + " WHERE id = 1",
+				liveSQL: "SELECT id FROM app_users_" + liveDateCompact + " WHERE id = 1",
+			},
+			{
+				name:    "cross_tenant_daily_tables",
+				recSQL:  "INSERT INTO events_tenant_a_" + recDateCompact + " (id, v) VALUES (1, 'a')",
+				liveSQL: "INSERT INTO events_tenant_b_" + liveDateCompact + " (id, v) VALUES (1, 'a')",
+			},
+			{
+				name:    "cross_tenant_uuid_temp_tables",
+				recSQL:  "INSERT INTO tmp_orders_tenant_a_550e8400e29b41d4a716446655440000 (id, v) VALUES (1, 'a')",
+				liveSQL: "INSERT INTO tmp_orders_tenant_b_6ba7b8109dad41d180b400c04fd430c8 (id, v) VALUES (1, 'a')",
+			},
+			{
+				name:    "versioned_different_entity_tables",
+				recSQL:  "SELECT id FROM app_v1_users WHERE id = 1",
+				liveSQL: "SELECT id FROM app_v2_orders WHERE id = 1",
+			},
+			{
+				name:    "sharded_different_entity_tables",
+				recSQL:  "SELECT id FROM shard_1_users WHERE id = 1",
+				liveSQL: "SELECT id FROM shard_2_orders WHERE id = 1",
+			},
+			{
+				name:    "stale_old_minute_bucket_tables",
+				recSQL:  "INSERT INTO events_20200101_0000 (id, v) VALUES (1, 'a')",
+				liveSQL: "INSERT INTO events_20200102_0001 (id, v) VALUES (1, 'a')",
+			},
+			{
+				name:    "same_day_cross_tenant_camelCase_compound_key",
+				recSQL:  "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter:tenantA:" + liveDateDash + "'",
+				liveSQL: "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter:tenantB:" + liveDateDash + "'",
+			},
+			{
+				name:    "underscore_numbered_tenant_compound_key",
+				recSQL:  "UPDATE daily_counter_" + recDateCompact + " SET n = n + 1 WHERE k = 'counter:acct_100:" + recDateDash + "'",
+				liveSQL: "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter:acct_200:" + liveDateDash + "'",
+			},
+			{
+				name:    "hyphen_numbered_tenant_compound_key",
+				recSQL:  "UPDATE daily_counter_" + recDateCompact + " SET n = n + 1 WHERE k = 'counter:tenant-1:" + recDateDash + "'",
+				liveSQL: "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter:tenant-2:" + liveDateDash + "'",
+			},
+			{
+				name:    "underscore_delimited_cross_tenant_compound_key",
+				recSQL:  "UPDATE daily_counter_" + recDateCompact + " SET n = n + 1 WHERE k = 'counter_tenantA_" + recDateCompact + "'",
+				liveSQL: "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter_tenantB_" + liveDateCompact + "'",
+			},
+			{
+				name:    "dot_delimited_cross_tenant_compound_key",
+				recSQL:  "UPDATE daily_counter_" + recDateCompact + " SET n = n + 1 WHERE k = 'counter.tenantA." + recDateCompact + "'",
+				liveSQL: "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter.tenantB." + liveDateCompact + "'",
+			},
+			{
+				name:    "hyphen_delimited_cross_tenant_compound_key",
+				recSQL:  "UPDATE daily_counter_" + recDateCompact + " SET n = n + 1 WHERE k = 'counter-tenantA-" + recDateCompact + "'",
+				liveSQL: "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter-tenantB-" + liveDateCompact + "'",
+			},
+			{
+				name:    "self_join_inconsistent_dynamic_table_names",
+				recSQL:  "SELECT a.id FROM tmp_work_550e8400e29b41d4a716446655440000 a JOIN tmp_work_550e8400e29b41d4a716446655440000 b ON a.id = b.id",
+				liveSQL: "SELECT a.id FROM tmp_work_6ba7b8109dad41d180b400c04fd430c8 a JOIN tmp_work_7ba7b8109dad41d180b400c04fd430c9 b ON a.id = b.id",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -779,6 +926,452 @@ func TestMySQL_RealMockManager_Point41AppMadeNamesAndDailyTables(t *testing.T) {
 					t.Fatalf("%s: want REFUSED, got ok=%v err=%v", tc.name, ok, err)
 				}
 			})
+		}
+	})
+}
+
+// TestMySQL_RealMockManager_ListOrderLookAlikesMaskedAndOwnRepeatRerun verifies
+// reordered list/array matching, look-alike serving, masked look-alikes, and
+// the plain-SELECT own-repeat / test-rerun rules through the real MockManager
+// with ServeExactTest and filled origin index:
+//   - Prisma cuid() twice in recorded order, 200-byte non-UTF-8 binary BLOB
+//     look-alikes, JSON array with new UUIDs, >1 MiB JSON param, and
+//     300-look-alike + 5,000-new-IDs speed check.
+//   - Two masked look-alike INSERTs served in recorded order with one per-set
+//     notice (never refused), while an exact literal match wins.
+//   - Own repeat & rerun: 4 calls / 3 SELECTs -> 1,2,3,3; own a1 + startup
+//     boot -> a1,a1 (leaving boot unspent); repeated WRITE refused; test run
+//     twice (A, B, A again) -> a1,a2, b1, a1,a2.
+func TestMySQL_RealMockManager_ListOrderLookAlikesMaskedAndOwnRepeatRerun(t *testing.T) {
+	t0 := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("lookalikes_prisma_cuid_200byte_blob_array_uuids_and_oversized_json", func(t *testing.T) {
+		// 1. Prisma cuid() twice in one test -> served 1, 2 in recorded order.
+		const cuidSQL = "INSERT INTO sessions (id, user_id) VALUES (?, ?)"
+		c1 := roundTripMySQLMockYAML(t, mkMySQLExecMock("cuid-1", cuidSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "cly1abc2def3ghi4jkl5mno6p"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+		}, 1, t0))
+		c2 := roundTripMySQLMockYAML(t, mkMySQLExecMock("cuid-2", cuidSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "cly2xyz3uvw4rst5opq6lmn7q"},
+			{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+		}, 2, t0.Add(time.Millisecond)))
+		mmC := makeFilledExactMySQLManager(t, "tc-cuid", []*models.Mock{c1, c2}, []*models.Mock{c1, c2}, t0.Add(-time.Second), t0.Add(time.Minute))
+		for idx, liveCuid := range []string{"cly3aaa4bbb5ccc6ddd7eee8r", "cly4fff5ggg6hhh7iii8jjj9s"} {
+			req, dctx := mkMySQLExecLive(1, cuidSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: liveCuid},
+				{Type: uint16(mysql.FieldTypeLong), Value: int32(42)},
+			})
+			resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mmC, dctx, nil, false)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("cuid call %d: want SERVED, got ok=%v err=%v miss=%s", idx+1, ok, err, miss)
+			}
+			if okPkt, _ := resp.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != uint64(idx+1) {
+				t.Fatalf("cuid call %d: got rows=%v, want %d", idx+1, okPkt, idx+1)
+			}
+		}
+
+		// 2. 200-byte non-UTF-8 binary BLOB look-alikes -> VerdictUnclear, served in recorded order.
+		const blobSQL = "INSERT INTO blobs (owner, payload) VALUES (?, ?)"
+		mkBlob := func(seed byte) []byte {
+			b := make([]byte, 200)
+			b[0], b[1], b[2] = 0xff, 0xfe, seed
+			for i := 3; i < 200; i++ {
+				b[i] = byte((int(seed)*31 + i*7) & 0xff)
+			}
+			return b
+		}
+		b1 := roundTripMySQLMockYAML(t, mkMySQLExecMock("blob-1", blobSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "fixed-owner"},
+			{Type: uint16(mysql.FieldTypeBLOB), Value: mkBlob(1)},
+		}, 11, t0))
+		b2 := roundTripMySQLMockYAML(t, mkMySQLExecMock("blob-2", blobSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "fixed-owner"},
+			{Type: uint16(mysql.FieldTypeBLOB), Value: mkBlob(2)},
+		}, 12, t0.Add(time.Millisecond)))
+		mmB := makeFilledExactMySQLManager(t, "tc-blob", []*models.Mock{b1, b2}, []*models.Mock{b1, b2}, t0.Add(-time.Second), t0.Add(time.Minute))
+		for idx, seed := range []byte{3, 4} {
+			req, dctx := mkMySQLExecLive(1, blobSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "fixed-owner"},
+				{Type: uint16(mysql.FieldTypeBLOB), Value: mkBlob(seed)},
+			})
+			resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mmB, dctx, nil, false)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("200-byte blob call %d: want SERVED, got ok=%v err=%v miss=%s", idx+1, ok, err, miss)
+			}
+			if okPkt, _ := resp.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != uint64(11+idx) {
+				t.Fatalf("200-byte blob call %d: got rows=%v, want %d", idx+1, okPkt, 11+idx)
+			}
+		}
+
+		// 3. JSON array with new UUIDs in another order -> served.
+		const arrSQL = "INSERT INTO batches (tag, ids_json) VALUES (?, ?)"
+		a1 := roundTripMySQLMockYAML(t, mkMySQLExecMock("arr-uuid-1", arrSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "batch-a"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: `["550e8400-e29b-41d4-a716-446655440001","550e8400-e29b-41d4-a716-446655440002"]`},
+		}, 21, t0))
+		mmA := makeFilledExactMySQLManager(t, "tc-arr-uuid", []*models.Mock{a1}, []*models.Mock{a1}, t0.Add(-time.Second), t0.Add(time.Minute))
+		arrReq, arrDctx := mkMySQLExecLive(1, arrSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "batch-a"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: `["6ba7b810-9dad-41d1-80b4-00c04fd43001","6ba7b810-9dad-41d1-80b4-00c04fd43002"]`},
+		})
+		if resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), arrReq, mmA, arrDctx, nil, false); err != nil || !ok || resp == nil {
+			t.Fatalf("json_array_with_new_uuids: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// 4. Oversized >1 MiB JSON -> VerdictUnclear (not VerdictDifferent), served.
+		const bigSQL = "INSERT INTO docs (name, payload) VALUES (?, ?)"
+		pad := make([]byte, (1<<20)+64)
+		for i := range pad {
+			pad[i] = 'a'
+		}
+		bigRec := `{"id":"550e8400-e29b-41d4-a716-446655440001","pad":"` + string(pad) + `"}`
+		bigLive := `{"id":"6ba7b810-9dad-41d1-80b4-00c04fd43001","pad":"` + string(pad) + `"}`
+		bigMock := mkMySQLExecMock("big-json-1", bigSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "doc-1"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: bigRec},
+		}, 31, t0)
+		mmBig := makeFilledExactMySQLManager(t, "tc-big-json", []*models.Mock{bigMock}, []*models.Mock{bigMock}, t0.Add(-time.Second), t0.Add(time.Minute))
+		bigReq, bigDctx := mkMySQLExecLive(1, bigSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "doc-1"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: bigLive},
+		})
+		if resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), bigReq, mmBig, bigDctx, nil, false); err != nil || !ok || resp == nil {
+			t.Fatalf("oversized_json_1mib: want SERVED as VerdictUnclear, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("lookalikes_speed_300_lookalikes_and_5000_new_ids", func(t *testing.T) {
+		const sqlText = "INSERT INTO events (req_id, kind) VALUES (?, ?)"
+		// 300 unused look-alikes served in recorded order.
+		mocks300 := make([]*models.Mock, 300)
+		for i := 0; i < 300; i++ {
+			id := "550e8400-e29b-41d4-a716-" + strconv.FormatInt(100000000000+int64(i), 10)
+			mocks300[i] = mkMySQLExecMock("la-"+strconv.Itoa(i), sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: id},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "click"},
+			}, uint64(i+1), t0.Add(time.Duration(i)*time.Microsecond))
+		}
+		mm300 := makeFilledExactMySQLManager(t, "tc-300", mocks300, mocks300, t0.Add(-time.Second), t0.Add(time.Minute))
+		start300 := time.Now()
+		for i := 0; i < 300; i++ {
+			liveID := "6ba7b810-9dad-41d1-80b4-" + strconv.FormatInt(200000000000+int64(i), 10)
+			req, dctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: liveID},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "click"},
+			})
+			resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mm300, dctx, nil, false)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("300-lookalike call %d failed: ok=%v err=%v miss=%s", i+1, ok, err, miss)
+			}
+			if okPkt, _ := resp.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != uint64(i+1) {
+				t.Fatalf("300-lookalike call %d got rows=%v, want %d", i+1, okPkt, i+1)
+			}
+		}
+		d300 := time.Since(start300)
+
+		// 5,000 sequential calls with new UUIDs against 1 reusable look-alike recording.
+		sessMock := mkMySQLExecMock("la-5k-base", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "550e8400-e29b-41d4-a716-446655440000"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "click"},
+		}, 1, t0)
+		sessMock.TestModeInfo.Lifetime = models.LifetimeSession
+		sessMock.TestModeInfo.IsFiltered = false
+		mm5k := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm5k.Close)
+		mm5k.ServeExactPool(models.PoolKeyNone, nil)
+		mm5k.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			visit(sessMock.Name, func() (*models.Mock, error) { return sessMock, nil })
+			return nil
+		})
+		mm5k.SetMocksWithWindow(nil, []*models.Mock{sessMock}, models.BaseTime, t0.Add(time.Minute))
+		mm5k.ServeExactPool(models.PoolKeyNone, []string{sessMock.Name})
+		start5k := time.Now()
+		for i := 0; i < 5000; i++ {
+			liveID := "6ba7b810-9dad-41d1-80b4-" + strconv.FormatInt(300000000000+int64(i), 10)
+			req, dctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: liveID},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "click"},
+			})
+			if _, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mm5k, dctx, nil, false); err != nil || !ok {
+				t.Fatalf("5000-new-ids call %d failed: ok=%v err=%v miss=%s", i+1, ok, err, miss)
+			}
+		}
+		d5k := time.Since(start5k)
+		t.Logf("LOOKALIKE_SPEED: 300_lookalikes=%v 5000_new_ids=%v", d300, d5k)
+	})
+
+	t.Run("masked_lookalikes_in_recorded_order_and_literal_wins", func(t *testing.T) {
+		const sqlText = "INSERT INTO tokens (org, secret_tok) VALUES (?, ?)"
+		m1 := mkMySQLExecMock("tok-1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "redacted_tok_alpha_1111"},
+		}, 1, t0)
+		m1.Noise = []string{"^redacted_tok_alpha_1111$"}
+		m2 := mkMySQLExecMock("tok-2", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "redacted_tok_beta_2222"},
+		}, 2, t0.Add(time.Millisecond))
+		m2.Noise = []string{"^redacted_tok_beta_2222$"}
+		mmM := makeFilledExactMySQLManager(t, "tc-masked-43", []*models.Mock{m1, m2}, []*models.Mock{m1, m2}, t0.Add(-time.Second), t0.Add(time.Minute))
+		for idx, tok := range []string{"live_tok_run_1", "live_tok_run_2"} {
+			req, dctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "acme"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tok},
+			})
+			resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mmM, dctx, nil, false)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("masked look-alike call %d: want SERVED, got ok=%v err=%v miss=%s", idx+1, ok, err, miss)
+			}
+			if okPkt, _ := resp.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != uint64(idx+1) {
+				t.Fatalf("masked look-alike call %d: got rows=%v, want %d", idx+1, okPkt, idx+1)
+			}
+		}
+
+		// Exact literal recording wins over masked look-alikes.
+		mLit := mkMySQLExecMock("tok-lit", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "exact_known_tok"},
+		}, 99, t0.Add(2*time.Millisecond))
+		m1b := mkMySQLExecMock("tok-1b", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "redacted_tok_alpha_1111"},
+		}, 1, t0)
+		m1b.Noise = []string{"^redacted_tok_alpha_1111$"}
+		mmLit := makeFilledExactMySQLManager(t, "tc-masked-lit", []*models.Mock{m1b, mLit}, []*models.Mock{m1b, mLit}, t0.Add(-time.Second), t0.Add(time.Minute))
+		litReq, litDctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "acme"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "exact_known_tok"},
+		})
+		resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), litReq, mmLit, litDctx, nil, false)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("literal_over_masked: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if okPkt, _ := resp.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != 99 {
+			t.Fatalf("literal_over_masked: got rows=%v, want 99", okPkt)
+		}
+	})
+
+	t.Run("own_repeat_select_a1a2a3a3_before_boot_write_refused_and_rerun_ABA", func(t *testing.T) {
+		const readSQL = "SELECT val FROM cfg WHERE k = 'a'"
+		const writeSQL = "UPDATE cfg SET val = 'x' WHERE k = 'a'"
+		mkQ := func(name, sqlText string, rows uint64, at time.Time) *models.Mock {
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.MySQL,
+				Name:    name,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+					MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Command: 0x03, Query: sqlText},
+					}}},
+					MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: rows}}}},
+					ReqTimestampMock: at,
+					ResTimestampMock: at.Add(time.Millisecond),
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			return m
+		}
+		liveQ := func(sqlText string) mysql.Request {
+			return mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: sqlText},
+			}}
+		}
+
+		// 1. 4 calls / 3 own SELECT recordings -> 1, 2, 3, 3.
+		a1 := mkQ("sel-a1", readSQL, 1, t0)
+		a2 := mkQ("sel-a2", readSQL, 2, t0.Add(time.Millisecond))
+		a3 := mkQ("sel-a3", readSQL, 3, t0.Add(2*time.Millisecond))
+		mm4 := makeFilledExactMySQLManager(t, "tc-4of3", []*models.Mock{a1, a2, a3}, []*models.Mock{a1, a2, a3}, t0.Add(-time.Second), t0.Add(time.Minute))
+		want4 := []uint64{1, 2, 3, 3}
+		for i, w := range want4 {
+			resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveQ(readSQL), mm4, &wire.DecodeContext{})
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("4_of_3 call %d: want SERVED %d, got ok=%v err=%v miss=%s", i+1, w, ok, err, miss)
+			}
+			if okPkt, _ := resp.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != w {
+				t.Fatalf("4_of_3 call %d: got rows=%v, want %d", i+1, okPkt, w)
+			}
+		}
+
+		// 2. Own a1 (10) + startup boot (99) -> a1, a1 (BEFORE boot, leaving boot unspent).
+		boot := mkQ("sel-boot", readSQL, 99, t0.Add(-10*time.Second))
+		own1 := mkQ("sel-own1", readSQL, 10, t0)
+		mmBoot := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmBoot.Close)
+		mmBoot.SetMocksWithWindow([]*models.Mock{own1}, []*models.Mock{boot}, t0.Add(-time.Second), t0.Add(time.Minute))
+		mmBoot.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-boot", Start: t0.Add(-time.Second), End: t0.Add(time.Minute)}})
+		mmBoot.ServeExactBackground(models.RecordedWithS12Routing, []string{boot.Name}, nil)
+		mmBoot.ServeExactTest("tc-boot", []*models.Mock{own1})
+		for i := 0; i < 2; i++ {
+			resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveQ(readSQL), mmBoot, &wire.DecodeContext{})
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("own_before_boot call %d: want SERVED 10, got ok=%v err=%v miss=%s", i+1, ok, err, miss)
+			}
+			if okPkt, _ := resp.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != 10 {
+				t.Fatalf("own_before_boot call %d: got rows=%v, want 10 (own repeat before boot)", i+1, okPkt)
+			}
+		}
+		if mmBoot.MockSpent(boot.Name) {
+			t.Fatal("own_before_boot: startup boot mock was wrongly spent")
+		}
+
+		// 3. Repeated WRITE (UPDATE) -> 2nd call MUST refuse.
+		w1 := mkQ("upd-1", writeSQL, 1, t0)
+		mmW := makeFilledExactMySQLManager(t, "tc-write", []*models.Mock{w1}, []*models.Mock{w1}, t0.Add(-time.Second), t0.Add(time.Minute))
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveQ(writeSQL), mmW, &wire.DecodeContext{}); err != nil || !ok {
+			t.Fatalf("write call 1: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveQ(writeSQL), mmW, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("write call 2: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+
+		// 4. Test run twice: A, B, A again -> a1, a2, b1, a1, a2.
+		rA1 := mkQ("rerun-a1", readSQL, 1, t0)
+		rA2 := mkQ("rerun-a2", readSQL, 2, t0.Add(time.Millisecond))
+		rB1 := mkQ("rerun-b1", readSQL, 9, t0.Add(2*time.Millisecond))
+		mmR := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmR.Close)
+		mmR.ServeExactPool(models.PoolKeyNone, nil)
+		mmR.SetMocksWithWindow([]*models.Mock{rA1, rA2, rB1}, nil, t0.Add(-time.Second), t0.Add(time.Minute))
+		mmR.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "A", Start: t0.Add(-time.Second), End: t0.Add(2 * time.Millisecond)},
+			{TestCase: "B", Start: t0.Add(2 * time.Millisecond), End: t0.Add(time.Minute)},
+		})
+		runTest := func(tc string, own []*models.Mock, want []uint64) {
+			mmR.SetMocksWithWindow(own, nil, t0.Add(-time.Second), t0.Add(time.Minute))
+			mmR.ServeExactTest(tc, own)
+			for i, w := range want {
+				resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveQ(readSQL), mmR, &wire.DecodeContext{})
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("rerun %s call %d: want SERVED %d, got ok=%v err=%v miss=%s", tc, i+1, w, ok, err, miss)
+				}
+				if okPkt, _ := resp.Message.(*mysql.OKPacket); okPkt == nil || okPkt.AffectedRows != w {
+					t.Fatalf("rerun %s call %d: got rows=%v, want %d", tc, i+1, okPkt, w)
+				}
+			}
+		}
+		runTest("A", []*models.Mock{rA1, rA2}, []uint64{1, 2})
+		runTest("B", []*models.Mock{rB1}, []uint64{9})
+		runTest("A", []*models.Mock{rA1, rA2}, []uint64{1, 2})
+	})
+
+	t.Run("above_size_limits_equal_served_and_different_refused", func(t *testing.T) {
+		// 1. Just above 4 KiB exact query index key limit (~5 KiB SQL):
+		//    equal statement SERVED, 1-byte different statement REFUSED.
+		longPad := make([]byte, 4800)
+		for i := range longPad {
+			longPad[i] = 'x'
+		}
+		longRecSQL := "SELECT id FROM big_docs WHERE pad = '" + string(longPad) + "' AND tag = 'alpha'"
+		longDiffSQL := "SELECT id FROM big_docs WHERE pad = '" + string(longPad) + "' AND tag = 'beta'"
+		mkQ := func(name, q string, rows uint64) *models.Mock {
+			m := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.MySQL,
+				Name:    name,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+					MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(q) + 1)}, Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Command: 0x03, Query: q},
+					}}},
+					MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: rows}}}},
+					ReqTimestampMock: t0,
+					ResTimestampMock: t0.Add(time.Millisecond),
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			return m
+		}
+		mLong := roundTripMySQLMockYAML(t, mkQ("long-sql-1", longRecSQL, 71))
+		mmLong := makeFilledExactMySQLManager(t, "tc-long-sql", []*models.Mock{mLong}, []*models.Mock{mLong}, t0.Add(-time.Second), t0.Add(time.Minute))
+		qReq := func(q string) mysql.Request {
+			return mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(q) + 1)}, Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: q},
+			}}
+		}
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), qReq(longDiffSQL), mmLong, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("5KiB SQL 1-byte different: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), qReq(longRecSQL), mmLong, &wire.DecodeContext{}); err != nil || !ok || resp == nil {
+			t.Fatalf("5KiB SQL equal: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// 2. Just above 64-element unordered JSON array limit (65 elements):
+		//    equal array SERVED, 1 really different element REFUSED.
+		const arr65SQL = "INSERT INTO batches (tag, items) VALUES (?, ?)"
+		buildArr := func(last string) string {
+			b := make([]byte, 0, 1024)
+			b = append(b, '[')
+			for i := 0; i < 64; i++ {
+				if i > 0 {
+					b = append(b, ',')
+				}
+				b = append(b, '"')
+				b = append(b, "item-"...)
+				b = strconv.AppendInt(b, int64(i), 10)
+				b = append(b, '"')
+			}
+			b = append(b, ',', '"')
+			b = append(b, last...)
+			b = append(b, '"', ']')
+			return string(b)
+		}
+		arr65Rec := buildArr("tail-alpha")
+		arr65Diff := buildArr("tail-omega")
+		mArr65 := roundTripMySQLMockYAML(t, mkMySQLExecMock("arr65-1", arr65SQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "b65"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: arr65Rec},
+		}, 72, t0))
+		mmArr65 := makeFilledExactMySQLManager(t, "tc-arr65", []*models.Mock{mArr65}, []*models.Mock{mArr65}, t0.Add(-time.Second), t0.Add(time.Minute))
+		diffReq65, diffCtx65 := mkMySQLExecLive(1, arr65SQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "b65"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: arr65Diff},
+		})
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), diffReq65, mmArr65, diffCtx65); err != nil || ok {
+			t.Fatalf("65-element JSON array with changed element: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+		eqReq65, eqCtx65 := mkMySQLExecLive(1, arr65SQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "b65"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: arr65Rec},
+		})
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), eqReq65, mmArr65, eqCtx65); err != nil || !ok || resp == nil {
+			t.Fatalf("65-element JSON array equal: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// 3. Just above 1 MiB JSON parameter limit (1 MiB + 64 bytes):
+		//    equal payload SERVED, changed business column REFUSED.
+		const bigSQL = "INSERT INTO big_payloads (owner, body) VALUES (?, ?)"
+		bigPad := make([]byte, (1<<20)+64)
+		for i := range bigPad {
+			bigPad[i] = 'a'
+		}
+		bigJSON := `{"k":"` + string(bigPad) + `"}`
+		mBig := roundTripMySQLMockYAML(t, mkMySQLExecMock("big-lim-1", bigSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "owner-1"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: bigJSON},
+		}, 73, t0))
+		mmBig := makeFilledExactMySQLManager(t, "tc-big-lim", []*models.Mock{mBig}, []*models.Mock{mBig}, t0.Add(-time.Second), t0.Add(time.Minute))
+		diffBigReq, diffBigCtx := mkMySQLExecLive(1, bigSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "owner-2"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: bigJSON},
+		})
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), diffBigReq, mmBig, diffBigCtx); err != nil || ok {
+			t.Fatalf("1MiB+64 JSON with changed owner: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+		eqBigReq, eqBigCtx := mkMySQLExecLive(1, bigSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "owner-1"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: bigJSON},
+		})
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), eqBigReq, mmBig, eqBigCtx); err != nil || !ok || resp == nil {
+			t.Fatalf("1MiB+64 JSON equal: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
 		}
 	})
 }

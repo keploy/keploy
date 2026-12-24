@@ -10,6 +10,30 @@ import (
 	"go.uber.org/zap"
 )
 
+// consumingExactJSONTestDb wraps exactMatchingOnlyMySQLDb so DeleteFilteredMock
+// removes the consumed recording from perTest (mirroring real MockManager
+// per-test consumption for recorded-order multi-call assertions).
+type consumingExactJSONTestDb struct {
+	*exactMatchingOnlyMySQLDb
+}
+
+func (d *consumingExactJSONTestDb) DeleteFilteredMock(m models.Mock) bool {
+	if !d.deleteReturns {
+		return false
+	}
+	for i, cand := range d.perTest {
+		if cand != nil && cand.Name == m.Name {
+			d.perTest = append(d.perTest[:i], d.perTest[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func newConsumingExactJSONTestDb(mocks []*models.Mock, base time.Time) *consumingExactJSONTestDb {
+	return &consumingExactJSONTestDb{exactMatchingOnlyMySQLDb: newExactJSONTestDb(mocks, base)}
+}
+
 func newExactJSONTestDb(mocks []*models.Mock, base time.Time) *exactMatchingOnlyMySQLDb {
 	for _, m := range mocks {
 		m.TestModeInfo.Lifetime = models.LifetimePerTest
@@ -130,17 +154,152 @@ func TestExactExecuteAndQuery_JSONKeyOrderUniqueFitAndAmbiguityRefused(t *testin
 		}
 	})
 
-	t.Run("execute_ambiguous_two_json_key_order_fits_refused", func(t *testing.T) {
-		m1 := mkExecMock("exec-amb-1", stmtSQL, `{"a":1,"b":2}`, 5, 1)
-		m2 := mkExecMock("exec-amb-2", stmtSQL, `{"b":2,"a":1.0}`, 5, 2)
-		mm := newExactJSONTestDb([]*models.Mock{m1, m2}, base)
+	t.Run("execute_two_json_key_order_and_array_order_fits_served_in_recorded_order", func(t *testing.T) {
+		// Reordered list elements: two unused recordings that equal
+		// the call except for JSON key/array order are the same request and are
+		// served in recorded order with one notice; a changed element refuses.
+		m1 := mkExecMock("exec-arr-1", stmtSQL, `{"a":1,"ids":[1,2,3]}`, 5, 11)
+		m2 := mkExecMock("exec-arr-2", stmtSQL, `{"ids":[3,2,1],"a":1}`, 5, 22)
+		mm := newConsumingExactJSONTestDb([]*models.Mock{m1, m2}, base)
 
 		dctx := newDecodeCtx()
 		dctx.PreparedStatements[1] = &mysql.StmtPrepareOkPacket{StatementID: 1, NumParams: 2}
 		dctx.StmtIDToQuery[1] = stmtSQL
-		live := mkLiveExec(stmtSQL, `{"b": 2, "a": 1}`, 5)
-		if _, matched, _, _ := matchCommand(context.Background(), zap.NewNop(), live, mm, dctx, nil, nil); matched {
-			t.Fatal("ambiguous two-fit JSON key-order EXECUTE must be refused")
+
+		// Counter-test: one element changed ([1,2,9]) MUST be refused.
+		liveChanged := mkLiveExec(stmtSQL, `{"a":1,"ids":[1,2,9]}`, 5)
+		if _, matched, _, _ := matchCommand(context.Background(), zap.NewNop(), liveChanged, mm, dctx, nil, nil); matched {
+			t.Fatal("JSON array with one changed element must be refused")
+		}
+
+		// Live call in third order [2,1,3], twice -> answer 1 (11), then answer 2 (22).
+		live := mkLiveExec(stmtSQL, `{"ids":[2,1,3],"a":1}`, 5)
+		resp1, matched1, _, err1 := matchCommand(context.Background(), zap.NewNop(), live, mm, dctx, nil, nil)
+		if err1 != nil || !matched1 || resp1 == nil {
+			t.Fatalf("first reordered JSON array call failed: matched=%v err=%v", matched1, err1)
+		}
+		if ok1, _ := resp1.Message.(*mysql.OKPacket); ok1 == nil || ok1.AffectedRows != 11 {
+			t.Fatalf("first reordered call got %v, want AffectedRows=11", ok1)
+		}
+		resp2, matched2, _, err2 := matchCommand(context.Background(), zap.NewNop(), live, mm, dctx, nil, nil)
+		if err2 != nil || !matched2 || resp2 == nil {
+			t.Fatalf("second reordered JSON array call failed: matched=%v err=%v", matched2, err2)
+		}
+		if ok2, _ := resp2.Message.(*mysql.OKPacket); ok2 == nil || ok2.AffectedRows != 22 {
+			t.Fatalf("second reordered call got %v, want AffectedRows=22", ok2)
+		}
+	})
+
+	t.Run("sql_in_list_reordered_served_in_recorded_order_and_changed_element_refused", func(t *testing.T) {
+		// 1. COM_QUERY inline IN (...) list: recordings IN (1, 2, 3) and IN (3, 2, 1),
+		// live IN (2, 1, 3) twice -> answer 1 then answer 2; IN (1, 2, 9) -> refused.
+		mkQ := func(name, sqlText string, okID uint64, at time.Time) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.MySQL,
+				Name:    name,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+							Message: &mysql.QueryPacket{Command: 0x03, Query: sqlText},
+						},
+					}},
+					MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: okID}}}},
+					ReqTimestampMock: at,
+				},
+			}
+		}
+		q1 := mkQ("q-in-1", `SELECT id FROM users WHERE id IN (1, 2, 3) AND active = 1`, 101, base)
+		q2 := mkQ("q-in-2", `SELECT id FROM users WHERE id IN (3, 2, 1) AND active = 1`, 202, base.Add(time.Second))
+		mmQ := newConsumingExactJSONTestDb([]*models.Mock{q1, q2}, base)
+
+		dctx := newDecodeCtx()
+		if _, matched, _, _ := matchCommand(context.Background(), zap.NewNop(), comQueryReq(`SELECT id FROM users WHERE id IN (1, 2, 9) AND active = 1`), mmQ, dctx, nil, nil); matched {
+			t.Fatal("COM_QUERY IN list with one changed element (9) must be refused")
+		}
+		if _, matched, _, _ := matchCommand(context.Background(), zap.NewNop(), comQueryReq(`SELECT id FROM users WHERE id IN (2, 1, 3) AND active = 0`), mmQ, dctx, nil, nil); matched {
+			t.Fatal("COM_QUERY IN list with changed non-IN predicate (active=0) must be refused")
+		}
+		r1, ok1, miss1, err1 := matchCommand(context.Background(), zap.NewNop(), comQueryReq(`SELECT id FROM users WHERE id IN (2, 1, 3) AND active = 1`), mmQ, dctx, nil, nil)
+		if err1 != nil || !ok1 || r1 == nil || r1.Message.(*mysql.OKPacket).AffectedRows != 101 {
+			fnDbg := extractSQLValueFieldNames(`SELECT id FROM users WHERE id IN (2, 1, 3) AND active = 1`)
+			t.Fatalf("first reordered COM_QUERY IN call got ok=%v err=%v resp=%v miss=%+v fnames=%+v, want 101", ok1, err1, r1, miss1, fnDbg)
+		}
+		r2, ok2, miss2, err2 := matchCommand(context.Background(), zap.NewNop(), comQueryReq(`SELECT id FROM users WHERE id IN (2, 1, 3) AND active = 1`), mmQ, dctx, nil, nil)
+		if err2 != nil || !ok2 || r2 == nil || r2.Message.(*mysql.OKPacket).AffectedRows != 202 {
+			t.Fatalf("second reordered COM_QUERY IN call got ok=%v err=%v resp=%v miss=%+v, want 202", ok2, err2, r2, miss2)
+		}
+
+		// 2. COM_STMT_EXECUTE parameterized IN (?, ?, ?) list.
+		const inExecSQL = "SELECT id FROM users WHERE id IN (?, ?, ?) AND tenant = ?"
+		mkInExec := func(name string, a, b, c int64, tenant string, okID uint64, at time.Time) *models.Mock {
+			req := mysql.Request{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 20}, Type: "COM_STMT_EXECUTE"},
+					Message: &mysql.StmtExecutePacket{
+						StatementID: 1,
+						Parameters: []mysql.Parameter{
+							{Type: 0x08, Value: a},
+							{Type: 0x08, Value: b},
+							{Type: 0x08, Value: c},
+							{Type: 0xfd, Value: tenant},
+						},
+					},
+				},
+			}
+			req.SetStoredQuery(inExecSQL)
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.MySQL,
+				Name:    name,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks", "connID": "c1"},
+					MySQLRequests:    []mysql.Request{req},
+					MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: okID}}}},
+					ReqTimestampMock: at,
+				},
+			}
+		}
+		mkLiveInExec := func(a, b, c int64, tenant string) mysql.Request {
+			req := mysql.Request{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 20}, Type: "COM_STMT_EXECUTE"},
+					Message: &mysql.StmtExecutePacket{
+						StatementID: 1,
+						Parameters: []mysql.Parameter{
+							{Type: 0x08, Value: a},
+							{Type: 0x08, Value: b},
+							{Type: 0x08, Value: c},
+							{Type: 0xfd, Value: tenant},
+						},
+					},
+				},
+			}
+			req.SetStoredQuery(inExecSQL)
+			return req
+		}
+		e1 := mkInExec("exec-in-1", 10, 20, 30, "acme", 301, base)
+		e2 := mkInExec("exec-in-2", 30, 20, 10, "acme", 302, base.Add(time.Second))
+		mmE := newConsumingExactJSONTestDb([]*models.Mock{e1, e2}, base)
+		dctxE := newDecodeCtx()
+		dctxE.PreparedStatements[1] = &mysql.StmtPrepareOkPacket{StatementID: 1, NumParams: 4}
+		dctxE.StmtIDToQuery[1] = inExecSQL
+
+		if _, matched, _, _ := matchCommand(context.Background(), zap.NewNop(), mkLiveInExec(10, 20, 99, "acme"), mmE, dctxE, nil, nil); matched {
+			t.Fatal("EXECUTE IN list with changed element (99) must be refused")
+		}
+		if _, matched, _, _ := matchCommand(context.Background(), zap.NewNop(), mkLiveInExec(20, 10, 30, "beta"), mmE, dctxE, nil, nil); matched {
+			t.Fatal("EXECUTE IN list with changed tenant must be refused")
+		}
+		er1, eok1, _, eerr1 := matchCommand(context.Background(), zap.NewNop(), mkLiveInExec(20, 10, 30, "acme"), mmE, dctxE, nil, nil)
+		if eerr1 != nil || !eok1 || er1 == nil || er1.Message.(*mysql.OKPacket).AffectedRows != 301 {
+			t.Fatalf("first reordered EXECUTE IN call got ok=%v err=%v resp=%v, want 301", eok1, eerr1, er1)
+		}
+		er2, eok2, _, eerr2 := matchCommand(context.Background(), zap.NewNop(), mkLiveInExec(20, 10, 30, "acme"), mmE, dctxE, nil, nil)
+		if eerr2 != nil || !eok2 || er2 == nil || er2.Message.(*mysql.OKPacket).AffectedRows != 302 {
+			t.Fatalf("second reordered EXECUTE IN call got ok=%v err=%v resp=%v, want 302", eok2, eerr2, er2)
 		}
 	})
 

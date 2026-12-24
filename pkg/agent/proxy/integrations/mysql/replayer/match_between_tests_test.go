@@ -502,19 +502,21 @@ func TestKeployMockReplayAnswersAnExecuteWithItsOwnParametersRecording(t *testin
 //     own recording already answered is never answered by either the start-up
 //     pool or the worker scope: it misses as an extra call (extraCall:1) and
 //     leaves the pool's copy unspent.
-//   - A repeated READ (SELECT / SHOW / EXECUTE of a SELECT) may be answered by
-//     an equal start-up pool recording (matching v3.8.9), while worker-scope
-//     recordings stay hidden and still miss as an extra call (extraCall:1).
+//   - A repeated plain READ (SELECT / SHOW / EXECUTE of a SELECT) is answered
+//     with the test's own last matching recording (a1,a1) BEFORE the start-up
+//     band or worker scope, leaving the background copy unspent.
+//   - A repeated WRITE (UPDATE / INSERT / DELETE) is never answered by own
+//     repeat or background and still misses as extraCall:1.
 func TestTheBackgroundNeverAnswersACommandOneMoreThanTheTestRecorded(t *testing.T) {
 	const writeSQL = "UPDATE kv SET v = ? WHERE id = 1"
 	for _, tc := range []struct {
-		name           string
-		scope          string
-		sqlText        string
-		wantPoolAnswer bool
+		name          string
+		scope         string
+		sqlText       string
+		wantOwnRepeat bool
 	}{
-		{"read_pool_answered", "pool", diffQueryA, true},
-		{"read_worker_refused", "worker", diffQueryA, false},
+		{"read_pool_own_repeat_before_boot", "pool", diffQueryA, true},
+		{"read_worker_own_repeat_before_bg", "worker", diffQueryA, true},
 		{"write_pool_refused", "pool", writeSQL, false},
 		{"write_worker_refused", "worker", writeSQL, false},
 	} {
@@ -555,9 +557,9 @@ func TestTheBackgroundNeverAnswersACommandOneMoreThanTheTestRecorded(t *testing.
 				t.Fatalf("T1's EXECUTE id=1 was answered with %s; want its own %s", got, own.Name)
 			}
 			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), executeReq(7, "1"), mm, dctx)
-			if tc.wantPoolAnswer {
-				if err != nil || !ok || resp == nil || resp.Payload != bg.Name {
-					t.Fatalf("T1's repeated READ EXECUTE id=1: got ok=%v resp=%v err=%v miss=%s; want start-up pool %s", ok, resp, err, miss, bg.Name)
+			if tc.wantOwnRepeat {
+				if err != nil || !ok || resp == nil || resp.Payload != own.Name {
+					t.Fatalf("T1's repeated READ EXECUTE id=1: got ok=%v resp=%v err=%v miss=%s; want own last recording %s before background %s", ok, resp, err, miss, own.Name, bg.Name)
 				}
 			} else {
 				if ok || err != nil {
@@ -575,12 +577,12 @@ func TestTheBackgroundNeverAnswersACommandOneMoreThanTheTestRecorded(t *testing.
 				t.Fatalf("T1's EXECUTE id=2, a call it never recorded, was answered with %s; want the background's %s", got, other.Name)
 			}
 
-			if tc.scope != "pool" || tc.wantPoolAnswer {
+			if tc.scope != "pool" {
 				return
 			}
 			mm.ServeExactPool(models.PoolKeyNone, pool)
 			if got := matchPayload(t, ctx, executeReq(7, "1"), mm, dctx); got != bg.Name {
-				t.Fatalf("the EXECUTE id=1 between tests was answered with %s; want the pool's %s", got, bg.Name)
+				t.Fatalf("the EXECUTE id=1 between tests was answered with %s; want the pool's %s, unspent", got, bg.Name)
 			}
 		})
 	}
@@ -588,21 +590,22 @@ func TestTheBackgroundNeverAnswersACommandOneMoreThanTheTestRecorded(t *testing.
 
 // Two identical commands run at once on two connections of a command the open
 // test recorded once while the background holds an identical recording:
-//   - For a WRITE (pool or worker) and a READ against worker scope: one is
-//     answered with the test's own recording and the other misses as
-//     extraCall:1, leaving the background copy unspent.
-//   - For a READ against start-up pool scope: one takes the test's own
-//     recording and the retry takes the equal start-up pool recording.
+//   - For a WRITE (pool or worker): one is answered with the test's own
+//     recording and the other misses as extraCall:1, leaving the background
+//     copy unspent.
+//   - For a plain READ (pool or worker): one takes the test's own recording
+//     and the retry answers with the test's own last recording (a1,a1) before
+//     background, leaving the background copy unspent.
 func TestTwoIdenticalCommandsAtOnceOfACommandTheTestRecordedOnceAnswerOnlyOne(t *testing.T) {
 	const writeSQL = "UPDATE kv SET v = ? WHERE id = 1"
 	for _, tc := range []struct {
-		name           string
-		scope          string
-		sqlText        string
-		wantPoolAnswer bool
+		name          string
+		scope         string
+		sqlText       string
+		wantOwnRepeat bool
 	}{
-		{"read_pool_answered", "pool", diffQueryA, true},
-		{"read_worker_refused", "worker", diffQueryA, false},
+		{"read_pool_own_repeat_before_boot", "pool", diffQueryA, true},
+		{"read_worker_own_repeat_before_bg", "worker", diffQueryA, true},
 		{"write_pool_refused", "pool", writeSQL, false},
 		{"write_worker_refused", "worker", writeSQL, false},
 	} {
@@ -655,9 +658,15 @@ func TestTwoIdenticalCommandsAtOnceOfACommandTheTestRecordedOnceAnswerOnlyOne(t 
 			if second != own.Name {
 				t.Fatalf("the EXECUTE id=1 run while the first was consuming was answered with %s; want T1's own %s", second, own.Name)
 			}
-			if tc.wantPoolAnswer {
-				if err != nil || !ok || resp == nil || resp.Payload != bg.Name {
-					t.Fatalf("the first concurrent READ EXECUTE id=1: got ok=%v resp=%v err=%v miss=%s; want start-up pool %s", ok, resp, err, miss, bg.Name)
+			if tc.wantOwnRepeat {
+				if err != nil || !ok || resp == nil || resp.Payload != own.Name {
+					t.Fatalf("the first concurrent READ EXECUTE id=1: got ok=%v resp=%v err=%v miss=%s; want own last recording %s before background %s", ok, resp, err, miss, own.Name, bg.Name)
+				}
+				if tc.scope == "pool" {
+					mm.ServeExactPool(models.PoolKeyNone, pool)
+					if got := matchPayload(t, ctx, executeReq(7, "1"), mm, dctx); got != bg.Name {
+						t.Fatalf("the EXECUTE id=1 between tests was answered with %s; want the pool's %s, unspent", got, bg.Name)
+					}
 				}
 				return
 			}
