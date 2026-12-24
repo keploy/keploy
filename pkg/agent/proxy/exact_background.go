@@ -159,6 +159,7 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 	if rules != models.RecordedWithS12Routing {
 		m.exact.bg.Store(nil)
 		m.bumpViewAll()
+		m.bumpOutsidePoolRevision()
 		return
 	}
 	b := &backgroundState{
@@ -182,6 +183,7 @@ func (m *MockManager) ServeExactBackground(rules string, pool, worker []string) 
 	}
 	m.exact.bg.Store(b)
 	m.bumpViewAll()
+	m.bumpOutsidePoolRevision()
 	if m.logger != nil {
 		m.logger.Debug("exact serving: the set's background is served by proven routing",
 			zap.Int("pool", len(b.pool)), zap.Int("worker", len(b.worker)))

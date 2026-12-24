@@ -429,6 +429,8 @@ func (m *MockManager) getSessionMocksInWindowIn(v *exactView, start, end time.Ti
 		if owned := v.unanswered(""); len(owned) > 0 {
 			startup = append(owned, startup...)
 		}
+	} else if m.hasAnyUnscopedSpent() {
+		session = m.filterUnscopedHidden(session)
 	}
 
 	// The same union GetSessionMocks builds, over the narrowed halves: the
@@ -467,7 +469,12 @@ func (m *MockManager) rangeSessionMocksWithKeyIn(v *exactView, ix *integrations.
 	// Without exact serving a tree's walk passes over what it holds and does
 	// not serve (TreeDb.serves), as GetStartupMocks does.
 	walk := func(db *TreeDb, fn func(*models.Mock) bool) {
-		db.rangeKeyed(ix, key, func(mk *models.Mock) bool { return !db.serves(mk) || fn(mk) })
+		db.rangeKeyed(ix, key, func(mk *models.Mock) bool {
+			if !db.serves(mk) || m.unscopedHidden(mk) {
+				return true
+			}
+			return fn(mk)
+		})
 	}
 	if v != nil {
 		// What GetSessionMocks shows under exact serving: the open test's

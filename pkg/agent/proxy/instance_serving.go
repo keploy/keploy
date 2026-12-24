@@ -247,6 +247,9 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	for _, st := range s.staged {
 		st.apply(wm)
 	}
+	if run.exact.scopedSuite.Load() {
+		wm.SetScopedSuite(true)
+	}
 	if run.exactView() != nil {
 		wm.ServeExactPool(models.PoolKeyNone, nil)
 	}
@@ -290,6 +293,21 @@ func (p *Proxy) StopServingInstance(inst uint32) error {
 	}
 	wm.Close()
 	return nil
+}
+
+// setScopedSuiteOnManagers applies SetScopedSuite(on) to the run manager and
+// every active worker instance manager without inserting a staging entry into
+// p.instances.staged (ServeInstance copies run.exact.scopedSuite on creation).
+func (p *Proxy) setScopedSuiteOnManagers(on bool) {
+	if m := p.getMockManager(); m != nil {
+		m.SetScopedSuite(on)
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.SetScopedSuite(on)
+	}
+	s.mu.RUnlock()
 }
 
 // totalConsumed returns the total mocks served across the run's mock manager

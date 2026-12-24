@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -73,7 +74,8 @@ type Registry struct {
 	universe map[string]struct{}
 	marked   bool
 	onMark   []func()
-	begins   uint64 // Begin calls so far; numbers test frames
+	begins   uint64        // Begin calls so far; numbers test frames
+	seq      atomic.Uint64 // monotonic scope-boundary version (Begin, End, SetTable, Reset)
 	// origin is, under the proven switch, the process each recorded
 	// connection came from (origin.go).
 	origin origins
@@ -111,6 +113,13 @@ func (r *Registry) Reset() {
 	r.marked = false
 	r.resetOrigins()
 	r.resetDests()
+	r.seq.Add(1)
+}
+
+// Version returns the registry's monotonic scope-boundary version. It advances
+// on Reset, Begin, End, and SetTable, and never changes on mock consumes.
+func (r *Registry) Version() uint64 {
+	return r.seq.Load()
 }
 
 func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time) {
@@ -126,6 +135,7 @@ func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time)
 	if suite {
 		w.frames = []*frame{{place: "", opened: at, counts: map[string]int{}}}
 		w.suite = true
+		r.seq.Add(1)
 		return
 	}
 	if len(w.frames) == 0 {
@@ -133,6 +143,7 @@ func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time)
 	}
 	r.begins++
 	w.frames = append(w.frames, &frame{place: name, opened: at, counts: map[string]int{}, seq: r.begins})
+	r.seq.Add(1)
 }
 
 func (r *Registry) End(pid uint32, name string, suite bool, at time.Time) {
@@ -148,6 +159,7 @@ func (r *Registry) End(pid uint32, name string, suite bool, at time.Time) {
 	if suite {
 		w.frames = nil
 		w.suite = false
+		r.seq.Add(1)
 		return
 	}
 	for i := len(w.frames) - 1; i >= 1; i-- {
@@ -156,6 +168,7 @@ func (r *Registry) End(pid uint32, name string, suite bool, at time.Time) {
 			if i == 1 {
 				w.frames[0] = &frame{place: "after:" + name, opened: at, counts: map[string]int{}}
 			}
+			r.seq.Add(1)
 			return
 		}
 	}
@@ -362,6 +375,22 @@ func (r *Registry) Scope(pid uint32) string {
 	return fmt.Sprintf("w%d", a.w.pid)
 }
 
+// OutsideTest reports whether a call from pid is outside every open test frame
+// (a.f == nil && err == nil), and whether the suite is an SDK-scoped suite
+// (pid belongs to a registered suite/worker a.w != nil, or a replay scope table
+// r.sets != nil is installed). Unlike View, it handles r.sets == nil as well as
+// r.sets != nil (external app servers and pid == 0), and returns outside=false
+// when two or more tests are open concurrently for an unattributed pid.
+func (r *Registry) OutsideTest(pid uint32) (outside, suiteScoped bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, err := r.attribute(pid)
+	if err != nil || a.f != nil {
+		return false, false
+	}
+	return true, a.w != nil || r.sets != nil
+}
+
 // Unattributed is why a call is served no recording: its process descends
 // from no process that began a test or the suite (an app server the tests did
 // not start, a call from a test process whose pid was sent from another pid
@@ -528,6 +557,7 @@ func (r *Registry) SetTable(root string, sets map[string]models.SetTable) {
 	for _, s := range r.all {
 		r.bind(s)
 	}
+	r.seq.Add(1)
 }
 
 func (r *Registry) Active() bool {

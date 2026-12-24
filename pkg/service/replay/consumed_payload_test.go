@@ -66,8 +66,10 @@ func (s *consumedSvc) ReadsConsumedForPerTestOnly(svc agentsvc.Service) bool {
 
 // consumedReq is one /updatemockparams request as it went on the wire.
 type consumedReq struct {
-	entries int
-	sync    *models.ConsumedSync
+	entries   int
+	sync      *models.ConsumedSync
+	rewinds   uint64
+	exactTest string
 }
 
 // consumedWire records every /updatemockparams request. To stand in for an
@@ -90,8 +92,17 @@ func (w *consumedWire) wrap(t *testing.T, next http.Handler) http.Handler {
 			if err := json.Unmarshal(body, &req); err != nil {
 				t.Error(err)
 			}
+			exactTest := ""
+			if req.FilterParams.Exact != nil {
+				exactTest = req.FilterParams.Exact.Test
+			}
 			w.mu.Lock()
-			w.reqs = append(w.reqs, consumedReq{entries: len(req.FilterParams.TotalConsumedMocks), sync: req.ConsumedSync})
+			w.reqs = append(w.reqs, consumedReq{
+				entries:   len(req.FilterParams.TotalConsumedMocks),
+				sync:      req.ConsumedSync,
+				rewinds:   req.FilterParams.ConsumedRewinds,
+				exactTest: exactTest,
+			})
 			w.mu.Unlock()
 			if !w.keeps {
 				var raw map[string]json.RawMessage
@@ -289,10 +300,24 @@ func TestRunTestSetSendsARetryCycleItsBaselineWhole(t *testing.T) {
 	if tr.status != models.TestSetStatusFailed {
 		t.Fatalf("precondition: the set reported %q; want FAILED (test-%d answers wrong, so a retry cycle runs)", tr.status, tests)
 	}
-	for i := range tr.wire {
+	var maxRewinds uint64
+	servedAfterRewind := map[string]bool{}
+	for i, req := range tr.wire {
 		if !sameConsumed(tr.handed[i], tr.cli[i]) {
 			t.Fatalf("filter %d: the service was handed %d consumed entries; the CLI's history had %d", i, len(tr.handed[i]), len(tr.cli[i]))
 		}
+		if req.rewinds > maxRewinds {
+			maxRewinds = req.rewinds
+		}
+		if req.rewinds > 0 && req.exactTest != "" {
+			servedAfterRewind[req.exactTest] = true
+		}
+	}
+	if maxRewinds == 0 {
+		t.Fatal("retry cycle never advanced ConsumedRewinds on the wire")
+	}
+	if !servedAfterRewind["test-1"] {
+		t.Fatalf("retry cycle did not serve first-cycle test-1 again after rewind (served=%v)", servedAfterRewind)
 	}
 }
 

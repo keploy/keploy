@@ -159,6 +159,10 @@ type roundLog struct {
 	// voided holds the names of TakeVoided entries in takes as a copy-on-write
 	// immutable map so RoundMeta can share it in O(1) with zero copies.
 	voided map[string]struct{}
+	// lastStagingSpend maps mock name -> index in takes of its latest
+	// non-ForView TakeSpent entry not yet restored, so restoreLocked costs
+	// O(len(names)) instead of scanning all takes.
+	lastStagingSpend map[string]int
 }
 
 // lockRound takes the round lock for a change (onWait first).
@@ -294,6 +298,9 @@ func (m *MockManager) takeLocked(t integrations.Take) int {
 	switch t.How {
 	case integrations.TakeRestored:
 		delete(l.taken, t.Mock.Name)
+		if at, ok := l.lastStagingSpend[t.Mock.Name]; ok && at == t.Of {
+			delete(l.lastStagingSpend, t.Mock.Name)
+		}
 	case integrations.TakeVoided:
 		if _, exists := l.voided[t.Mock.Name]; !exists {
 			next := make(map[string]struct{}, len(l.voided)+1)
@@ -314,6 +321,12 @@ func (m *MockManager) takeLocked(t integrations.Take) int {
 		}
 		l.taken[t.Mock.Name] = true
 		m.noteTakenLocked(t.Mock.Name)
+		if t.How == integrations.TakeSpent && !t.ForView {
+			if l.lastStagingSpend == nil {
+				l.lastStagingSpend = map[string]int{}
+			}
+			l.lastStagingSpend[t.Mock.Name] = i
+		}
 		switch {
 		case t.Ahead:
 			if l.ahead == nil {
@@ -424,32 +437,18 @@ func (m *MockManager) settleAheadLocked(r *roundState, answered []aheadAnswer, i
 func (m *MockManager) restoreLocked(names []string) {
 	r := &m.exact.round
 	l := m.logLocked()
-	want := make(map[string]bool, len(names))
-	for _, n := range names {
-		want[n] = true
-	}
-	// The last spend for the staging of each name, not given back since.
-	last := map[string]int{}
-	for i, t := range l.takes {
-		if t.Mock == nil || !want[t.Mock.Name] {
-			continue
-		}
-		switch {
-		case t.How == integrations.TakeSpent && !t.ForView:
-			last[t.Mock.Name] = i
-		case t.How == integrations.TakeRestored:
-			if at, ok := last[t.Mock.Name]; ok && at == t.Of {
-				delete(last, t.Mock.Name)
-			}
-		}
-	}
 	r.bump("a test process claimed its key again: what it spent answers again")
 	test := ""
 	if v := m.exact.view.Load(); v != nil {
 		test = v.test
 	}
+	seen := make(map[string]struct{}, len(names))
 	for _, n := range names {
-		if i, ok := last[n]; ok {
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		if i, ok := l.lastStagingSpend[n]; ok && i >= 0 && i < len(l.takes) {
 			m.takeLocked(integrations.Take{Mock: l.takes[i].Mock, How: integrations.TakeRestored, Gen: r.gen, Test: test, Of: i})
 		}
 	}
@@ -1162,20 +1161,40 @@ func (s *roundScope) DeleteFilteredMock(mock models.Mock) bool {
 	return s.deleteFilteredMock(mock, &s.g)
 }
 
+func (s *roundScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.deleteFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+}
+
 func (s *roundScope) DeleteUnFilteredMock(mock models.Mock) bool {
 	return s.deleteUnFilteredMock(mock, &s.g)
+}
+
+func (s *roundScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.deleteUnFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
 }
 
 func (s *roundScope) DeleteStartupMock(mock models.Mock) bool {
 	return s.deleteStartupMock(mock, &s.g, true)
 }
 
+func (s *roundScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.deleteStartupMockWithTrack(mock, &s.g, true, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+}
+
 func (s *roundScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
 	return s.updateUnFilteredMock(old, new, &s.g)
 }
 
+func (s *roundScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.updateUnFilteredMockWithTrack(old, new, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+}
+
 func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
 	return s.markMockAsUsed(mock, &s.g)
+}
+
+func (s *roundScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool) bool {
+	return s.MockManager.markMockAsUsedWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
 }
 
 var (
@@ -1658,6 +1677,63 @@ func (h *heldScope) GetStartupMocksByKind(kind models.Kind) ([]*models.Mock, err
 func (h *heldScope) GetStagedStartupMocksByKind(kind models.Kind) ([]*models.Mock, error) {
 	return h.held(h.MockManager.GetStagedStartupMocksByKind(kind))
 }
+
+// OutsideTestPool implements integrations.OutsideTestPoolReader on the view
+// h's call was read in (readView), preserving one rule for the call's whole
+// life even if a test opens mid-call, and delegating armed non-view
+// mock-replay stores (v == nil) cleanly.
+func (h *heldScope) OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
+	v := h.readView()
+	if v != nil && v.test != "" {
+		return nil, nil, false
+	}
+	if v == nil && h.g.at.Epoch == 0 {
+		return h.outsideTestPoolIn(nil, kind)
+	}
+	if h.moved() || h.viewGone() {
+		return nil, nil, v != nil
+	}
+	pool, ahead, ok = h.outsideTestPoolIn(v, kind)
+	if !ok {
+		return nil, nil, false
+	}
+	if h.moved() || h.viewGone() {
+		return nil, nil, v != nil
+	}
+	return h.unhidden(pool), h.unhidden(ahead), true
+}
+
+// outsideTestPoolUnscoped implements the unexported unscoped mock-replay
+// lookup on heldScope, preserving moved()/viewGone()/unhidden() guards when
+// wrapped inside scopedMockDb (e.g. HoldToRound over scopedMockDb).
+func (h *heldScope) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) ([]*models.Mock, bool) {
+	if h.g.at.Epoch != 0 && (h.moved() || h.viewGone()) {
+		return nil, false
+	}
+	raw, ok := h.MockManager.outsideTestPoolUnscoped(kind, suiteScoped)
+	if !ok {
+		return nil, false
+	}
+	if h.g.at.Epoch != 0 && (h.moved() || h.viewGone()) {
+		return nil, false
+	}
+	return h.unhidden(raw), true
+}
+
+var _ integrations.OutsideTestPoolReader = (*heldScope)(nil)
+
+// OutsidePoolRevision implements integrations.OutsidePoolRevisionReader on
+// the held scope: returns integrations.RestagedGeneration once the held
+// staging has moved, and an integrations.ElsewhereGeneration-range value once
+// the held view has been replaced (via h.generation).
+func (h *heldScope) OutsidePoolRevision(kind models.Kind) uint64 {
+	if h.g.at.Epoch == 0 {
+		return h.MockManager.OutsidePoolRevision(kind)
+	}
+	return h.generation(h.MockManager.OutsidePoolRevision(kind))
+}
+
+var _ integrations.OutsidePoolRevisionReader = (*heldScope)(nil)
 
 func (h *heldScope) StagedStartupGeneration() uint64 {
 	return h.generation(h.MockManager.StagedStartupGeneration())

@@ -34,11 +34,10 @@ func (h *bgClockHook) BackgroundAppClock(real time.Time) (time.Time, bool) {
 	return real.Add(h.offset), true
 }
 
-// Once the mocks are stored with the proven switch off, the background check
-// alone is handed the app's clock: the hooks' where they tell it, the real
 // With ExactMatching on by default, the learn tracker tells a call's span
-// using the app clock directly and the background check is never handed a
-// separate background clock.
+// using the app clock directly (the hooks' AppClockReader where supplied, or
+// the real clock for the default hooks) and the background check is never
+// handed a separate background clock.
 func TestStoredMocksHandTheBackgroundCheckTheAppsClockWithTheSwitchOff(t *testing.T) {
 	prev := ActiveHooks
 	t.Cleanup(func() { ActiveHooks = prev })
