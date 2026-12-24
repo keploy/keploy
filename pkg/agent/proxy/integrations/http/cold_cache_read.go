@@ -22,11 +22,12 @@ import (
 //   - Non-consuming & ephemeral: candidates are decoded lazily via c.Load(),
 //     never retained, never mutated, and never passed to claim/delete/update;
 //     any c.Load() error stops immediately without falling through.
-//   - Strict login/tenant/host isolation: same destination host and literal
-//     equality on every unmasked credential/session/tenant header so two users
-//     or hosts never cross-serve; secret-masked login headers match only when
-//     request path/query/body stay unredacted, no unmasked other-user login
-//     conflicts, and no second masked candidate carries a different answer.
+//   - Strict login/tenant/host isolation: same destination host and matching
+//     stable caller identity (byte equality or authid.Identity) on every
+//     unmasked credential/session/tenant header so distinct users or hosts
+//     never cross-serve; secret-masked login headers match when request
+//     path/query/body stay unredacted and no unmasked other-user login
+//     conflicts (masked/Unknown logins never count as a second user).
 //   - Never masks an exhausted stateful walk, variable mismatch, or moved round.
 func (h *HTTP) tryColdCacheRead(
 	ctx context.Context,
@@ -93,7 +94,7 @@ func (h *HTTP) tryColdCacheRead(
 				}
 				return true
 			}
-			if strictFitsMock(ctx, input, liveDest, m, n) {
+			if strictFitsMock(ctx, input, liveDest, m, n) && coldCacheHasKnownOtherLogin(m.Spec.HTTPReq.Header, input.header) {
 				unmaskedOtherLogin = true
 			}
 			return true
@@ -242,10 +243,11 @@ func isColdCacheIdentityHeader(name string) bool {
 }
 
 // coldCacheCredentialHeadersEqual requires matching stable caller identity
-// (via authid.Identity) on every credential, session, and tenant identity
-// header present on either side so a cold-cache READ never serves one user's
-// or tenant's recording to another, while still serving refreshed per-call
-// signatures or JWTs of the same caller.
+// (byte equality first, then authid.Identity) on every credential, session,
+// and tenant identity header present on either side so a cold-cache READ never
+// serves one user's or tenant's recording to another, while still serving
+// identical unmasked tokens and refreshed per-call signatures or JWTs of the
+// same caller.
 func coldCacheCredentialHeadersEqual(rec map[string]string, live http.Header) bool {
 	recSigV4 := false
 	for k, v := range rec {
@@ -265,7 +267,7 @@ func coldCacheCredentialHeadersEqual(rec map[string]string, live http.Header) bo
 			}
 		}
 	}
-	recNorm := make(map[string]string)
+	recRaw := make(map[string]string)
 	for k, v := range rec {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if !isColdCacheIdentityHeader(lk) {
@@ -274,13 +276,9 @@ func coldCacheCredentialHeadersEqual(rec map[string]string, live http.Header) bo
 		if recSigV4 && lk == sigv4.SecurityTokenHeader {
 			continue
 		}
-		id, kind := authid.Identity(v)
-		if kind == authid.KindUnknown {
-			return false
-		}
-		recNorm[lk] = string(kind) + ":" + id
+		recRaw[lk] = strings.TrimSpace(v)
 	}
-	liveNorm := make(map[string]string)
+	liveRaw := make(map[string]string)
 	for k, vals := range live {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if !isColdCacheIdentityHeader(lk) {
@@ -289,19 +287,72 @@ func coldCacheCredentialHeadersEqual(rec map[string]string, live http.Header) bo
 		if liveSigV4 && lk == sigv4.SecurityTokenHeader {
 			continue
 		}
-		id, kind := authid.Identity(strings.Join(vals, ","))
-		if kind == authid.KindUnknown {
-			return false
-		}
-		liveNorm[lk] = string(kind) + ":" + id
+		liveRaw[lk] = strings.TrimSpace(strings.Join(vals, ","))
 	}
-	if len(recNorm) != len(liveNorm) {
+	if len(recRaw) != len(liveRaw) {
 		return false
 	}
-	for k, rv := range recNorm {
-		if lv, ok := liveNorm[k]; !ok || lv != rv {
+	for k, rv := range recRaw {
+		lv, ok := liveRaw[k]
+		if !ok {
+			return false
+		}
+		if rv == lv {
+			if authid.IsMasked(rv) {
+				return false
+			}
+			continue
+		}
+		rid, rkind := authid.Identity(rv)
+		lid, lkind := authid.Identity(lv)
+		if rkind == authid.KindUnknown || lkind == authid.KindUnknown || rkind != lkind || rid != lid {
 			return false
 		}
 	}
 	return true
+}
+
+// coldCacheHasKnownOtherLogin reports whether rec carries a concrete
+// non-Unknown login that differs from live (so an unreadable KindUnknown
+// header is never counted as a conflicting second user).
+func coldCacheHasKnownOtherLogin(rec map[string]string, live http.Header) bool {
+	recRaw := make(map[string]string)
+	for k, v := range rec {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if isColdCacheIdentityHeader(lk) {
+			recRaw[lk] = strings.TrimSpace(v)
+		}
+	}
+	liveRaw := make(map[string]string)
+	for k, vals := range live {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if isColdCacheIdentityHeader(lk) {
+			liveRaw[lk] = strings.TrimSpace(strings.Join(vals, ","))
+		}
+	}
+	for k, rv := range recRaw {
+		lv, ok := liveRaw[k]
+		if !ok {
+			if _, rk := authid.Identity(rv); rk != authid.KindUnknown {
+				return true
+			}
+			continue
+		}
+		if rv == lv {
+			continue
+		}
+		rid, rk := authid.Identity(rv)
+		lid, lk := authid.Identity(lv)
+		if rk != authid.KindUnknown && lk != authid.KindUnknown && (rk != lk || rid != lid) {
+			return true
+		}
+	}
+	for k, lv := range liveRaw {
+		if _, ok := recRaw[k]; !ok {
+			if _, lk := authid.Identity(lv); lk != authid.KindUnknown {
+				return true
+			}
+		}
+	}
+	return false
 }
