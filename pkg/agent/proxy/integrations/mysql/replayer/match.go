@@ -1196,9 +1196,131 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// walkErr is what the keyed walk of the session tier failed with, if it
 	// failed.
 	var walkErr error
+	var (
+		cohortIdx          *mysqlCohortIndex
+		cohortIdxBuilt     bool
+		cohortStamp        integrations.WindowCohortStampFunc
+		cohortApplyMapping bool
+		exactCohortPass    bool
+	)
+	// Lazy cohort index builder: in Pass-2 (applyMapping == true) windowPass
+	// settles from the resident window with zero disk I/O and never builds
+	// cohortIdx at all. cohortIdx is built on demand only when Pass-1 has a
+	// truncated floor or windowPass misses and falls through to fullPool.
+	ensureCohortIdx := func() (*mysqlCohortIndex, integrations.WindowCohortStampFunc, bool, error) {
+		if !giantMySQL {
+			return nil, nil, false, nil
+		}
+		if !cohortIdxBuilt {
+			cohortIdxBuilt = true
+			var err error
+			cohortIdx, err = getOrBuildMySQLCohortIndex(mockDb, mysqlWinKeys)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if cohortIdx != nil {
+				cohortStamp, cohortApplyMapping = integrations.WindowCohortStamp(mockDb)
+			}
+		}
+		return cohortIdx, cohortStamp, cohortApplyMapping, nil
+	}
+	if giantMySQL {
+		_, cohortApplyMapping = integrations.WindowCohortStamp(mockDb)
+	}
+	orderLess := func(a, b *models.Mock) bool {
+		if a == nil || b == nil {
+			return a != nil
+		}
+		if a.TestModeInfo.SortOrder != b.TestModeInfo.SortOrder {
+			return a.TestModeInfo.SortOrder < b.TestModeInfo.SortOrder
+		}
+		return a.TestModeInfo.ID < b.TestModeInfo.ID
+	}
+	cohortFullPoolCandidates := func(exactIdxs []int) iter.Seq[*models.Mock] {
+		return func(yield func(*models.Mock) bool) {
+			for _, mk := range perTestTier {
+				if !yield(mk) {
+					return
+				}
+			}
+			seenStartup := make(map[*models.Mock]struct{}, len(startupTier))
+			for _, mk := range startupTier {
+				if mk == nil {
+					continue
+				}
+				seenStartup[mk] = struct{}{}
+				if !yield(mk) {
+					return
+				}
+			}
+			si := 0
+			stopped := false
+			if err := yieldMySQLCohortEntries(mockDb, cohortIdx, cohortStamp, cohortApplyMapping, exactIdxs, 0, len(cohortIdx.entries), nil, func(om *models.Mock) bool {
+				for si < len(resSessionTier) && orderLess(resSessionTier[si], om) {
+					rm := resSessionTier[si]
+					si++
+					if _, dup := seenStartup[rm]; dup {
+						continue
+					}
+					if !yield(rm) {
+						stopped = true
+						return false
+					}
+				}
+				if !yield(om) {
+					stopped = true
+					return false
+				}
+				return true
+			}); err != nil {
+				walkErr = err
+				return
+			}
+			if stopped {
+				return
+			}
+			for ; si < len(resSessionTier); si++ {
+				rm := resSessionTier[si]
+				if _, dup := seenStartup[rm]; dup {
+					continue
+				}
+				if !yield(rm) {
+					return
+				}
+			}
+			for _, mk := range connectionTier {
+				if !yield(mk) {
+					return
+				}
+			}
+		}
+	}
 	var candidates iter.Seq[*models.Mock]
 	fullPoolCandidates := func() iter.Seq[*models.Mock] {
 		if giantMySQL {
+			cIdx, cStamp, _, cErr := ensureCohortIdx()
+			if cErr != nil {
+				walkErr = cErr
+				return func(func(*models.Mock) bool) {}
+			}
+			if cIdx != nil && cStamp != nil {
+				exactCohortPass = false
+				if !cIdx.hasExtraAttrParams && !cIdx.hasNoiseRules && len(userBodyNoise) == 0 && !exactServing {
+					liveStmtParams := -1
+					if act, _ := req.Message.(*mysql.StmtExecutePacket); act != nil && decodeCtx != nil {
+						if prep := decodeCtx.PreparedStatements[act.StatementID]; prep != nil {
+							liveStmtParams = int(prep.NumParams)
+						}
+					}
+					if ek := mysqlLiveExactKey(req, decodeCtx, liveStmtParams); ek != "" {
+						if exactIdxs := cIdx.byExact[ek]; len(exactIdxs) > 0 {
+							exactCohortPass = true
+							return cohortFullPoolCandidates(exactIdxs)
+						}
+					}
+				}
+				return cohortFullPoolCandidates(nil)
+			}
 			return func(yield func(*models.Mock) bool) {
 				for _, mk := range perTestTier {
 					if !yield(mk) {
@@ -1220,16 +1342,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 				si := 0
 				stopped := false
-				orderLess := func(a, b *models.Mock) bool {
-					if a == nil || b == nil {
-						return a != nil
-					}
-					if a.TestModeInfo.SortOrder != b.TestModeInfo.SortOrder {
-						return a.TestModeInfo.SortOrder < b.TestModeInfo.SortOrder
-					}
-					return a.TestModeInfo.ID < b.TestModeInfo.ID
-				}
-				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 2048, func(chunk []*models.Mock) bool {
+				if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 256, func(chunk []*models.Mock) bool {
 					for _, om := range chunk {
 						for si < len(resSessionTier) && orderLess(resSessionTier[si], om) {
 							rm := resSessionTier[si]
@@ -1345,8 +1458,135 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			return nil, false, nil, err
 		}
 		perTestTier, connectionTier, tiersRead = perTestMocks, connectionMocks, true
-		windowCandidates = merge(inWindowOnly(perTestMocks), inWindowOnly(sessionMocks), inWindowOnly(connectionMocks))
-		candidates = slices.Values(windowCandidates)
+		ptWin := inWindowOnly(perTestMocks)
+		sessWin := inWindowOnly(sessionMocks)
+		connWin := inWindowOnly(connectionMocks)
+		windowCandidates = merge(ptWin, sessWin, connWin)
+		if !giantMySQL {
+			candidates = slices.Values(windowCandidates)
+		} else if cohortApplyMapping {
+			// In Pass-2 (applyMapping) the entire window is already resident;
+			// skip off-heap cohort indexing and scanning in windowPass with zero I/O.
+			candidates = slices.Values(windowCandidates)
+		} else {
+			cIdx, cStamp, _, cErr := ensureCohortIdx()
+			if cErr != nil {
+				return nil, false, nil, cErr
+			}
+			if cIdx != nil && cStamp != nil {
+				// In Pass-1 with a truncated floor, scan only the in-window slice
+				// of the decode-once cohort index in memory (zero disk I/O).
+				lo, hi := cohortWindowRange(cIdx, winStart, winEnd)
+				candidates = func(yield func(*models.Mock) bool) {
+					for _, mk := range ptWin {
+						if !yield(mk) {
+							return
+						}
+					}
+					seenRes := make(map[string]struct{}, len(sessWin))
+					for _, mk := range sessWin {
+						if mk != nil && mk.Name != "" {
+							seenRes[mk.Name] = struct{}{}
+						}
+					}
+					si := 0
+					stopped := false
+					if err := yieldMySQLCohortEntries(mockDb, cIdx, cStamp, false, nil, lo, hi, mockInCurrentWindow, func(om *models.Mock) bool {
+						if om.Name != "" {
+							if _, dup := seenRes[om.Name]; dup {
+								return true
+							}
+						}
+						for si < len(sessWin) && orderLess(sessWin[si], om) {
+							if !yield(sessWin[si]) {
+								stopped = true
+								return false
+							}
+							si++
+						}
+						if !yield(om) {
+							stopped = true
+							return false
+						}
+						return true
+					}); err != nil {
+						walkErr = err
+						return
+					}
+					if stopped {
+						return
+					}
+					for ; si < len(sessWin); si++ {
+						if !yield(sessWin[si]) {
+							return
+						}
+					}
+					for _, mk := range connWin {
+						if !yield(mk) {
+							return
+						}
+					}
+				}
+			} else {
+				// Fallback when cohort exceeds the bounded index cap: stream only
+				// the off-heap cohort members inside [winStart-EdgeSkew, winEnd+EdgeSkew].
+				candidates = func(yield func(*models.Mock) bool) {
+					for _, mk := range ptWin {
+						if !yield(mk) {
+							return
+						}
+					}
+					seenRes := make(map[string]struct{}, len(sessWin))
+					for _, mk := range sessWin {
+						if mk != nil && mk.Name != "" {
+							seenRes[mk.Name] = struct{}{}
+						}
+					}
+					si := 0
+					stopped := false
+					if err := integrations.StreamWindowOffHeapCohortInWindow(mockDb, models.MySQL, mysqlWinKeys, 256, func(chunk []*models.Mock) bool {
+						for _, om := range chunk {
+							if om == nil || !mockInCurrentWindow(om) {
+								continue
+							}
+							if om.Name != "" {
+								if _, dup := seenRes[om.Name]; dup {
+									continue
+								}
+							}
+							for si < len(sessWin) && orderLess(sessWin[si], om) {
+								if !yield(sessWin[si]) {
+									stopped = true
+									return false
+								}
+								si++
+							}
+							if !yield(om) {
+								stopped = true
+								return false
+							}
+						}
+						return true
+					}); err != nil {
+						walkErr = err
+						return
+					}
+					if stopped {
+						return
+					}
+					for ; si < len(sessWin); si++ {
+						if !yield(sessWin[si]) {
+							return
+						}
+					}
+					for _, mk := range connWin {
+						if !yield(mk) {
+							return
+						}
+					}
+				}
+			}
+		}
 	default:
 		if err := loadPool(); err != nil {
 			return nil, false, nil, err
@@ -1368,6 +1608,75 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 		return windowCandidates
 	}
+	// txSpanMocks is what the transaction span of mk (txSpanOf) is read from:
+	// the open window's recordings of mk's connection, resident
+	// (getWindowCandidates) and kept off the heap by a truncated Pass-1 floor
+	// (integrations.StreamWindowOffHeapInWindow), as an unwindowed pool holds
+	// them all. The off-heap window is read AT MOST ONCE per command and grouped
+	// by connID (filtering to models.MySQL before disk decode); a disk read
+	// error is propagated through walkErr rather than silently falling back to
+	// resident-only recordings.
+	var (
+		txSpanOffLoaded bool
+		txSpanOffByConn map[string][]*models.Mock
+		txSpanByConn    map[string][]*models.Mock
+	)
+	txSpanMocks := func(mk *models.Mock) []*models.Mock {
+		resident := getWindowCandidates()
+		cid := mk.Spec.Metadata["connID"]
+		if cid == "" || !integrations.WindowKindActive(mockDb, models.MySQL) {
+			return resident
+		}
+		if got, ok := txSpanByConn[cid]; ok {
+			return got
+		}
+		if !txSpanOffLoaded {
+			txSpanOffLoaded = true
+			if err := integrations.StreamWindowOffHeapInWindow(mockDb, models.MySQL, 512, func(chunk []*models.Mock) bool {
+				for _, c := range chunk {
+					if c == nil || !mockInCurrentWindow(c) {
+						continue
+					}
+					ccid := c.Spec.Metadata["connID"]
+					if ccid == "" {
+						continue
+					}
+					if txSpanOffByConn == nil {
+						txSpanOffByConn = map[string][]*models.Mock{}
+					}
+					txSpanOffByConn[ccid] = append(txSpanOffByConn[ccid], c)
+				}
+				return true
+			}); err != nil {
+				if walkErr == nil {
+					walkErr = err
+				}
+				return nil
+			}
+		}
+		if walkErr != nil {
+			return nil
+		}
+		var conn []*models.Mock
+		seen := map[string]struct{}{}
+		for _, c := range resident {
+			if c != nil && c.Spec.Metadata["connID"] == cid {
+				conn = append(conn, c)
+				seen[c.Name] = struct{}{}
+			}
+		}
+		for _, c := range txSpanOffByConn[cid] {
+			if _, dup := seen[c.Name]; dup {
+				continue
+			}
+			conn = append(conn, c)
+		}
+		if txSpanByConn == nil {
+			txSpanByConn = map[string][]*models.Mock{}
+		}
+		txSpanByConn[cid] = conn
+		return conn
+	}
 	// ownerRank extends pointOwnerRank with span ownership (OwnerTestWindowSpan):
 	// if another shorter concurrent window overlaps mk's request timestamp, check
 	// whether the open window is the smallest window containing mk's full
@@ -1382,7 +1691,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			return 0
 		}
 		if liveTxKnown && decodeCtx.InTx && bound == nil {
-			if txStart, txEnd, ok := txSpanOf(mk, getWindowCandidates(), winEnd); ok {
+			if txStart, txEnd, ok := txSpanOf(mk, txSpanMocks(mk), winEnd); ok {
 				if owner, owned := windowOwner.OwnerTestWindowSpan(txStart, txEnd); owned && owner.Start.Equal(winStart) && owner.End.Equal(winEnd) {
 					return 0
 				}
@@ -2436,6 +2745,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					matchedResp, matchedMock, stmtMatched, reclaimed = &rec.Spec.MySQLResponses[0], rec, true, true
 				}
 			}
+			if walkErr != nil {
+				return nil, false, nil, walkErr
+			}
 		}
 		settled := queryMatched || stmtMatched ||
 			// See firstPass: the window's FIFO candidate, and its match on the
@@ -2460,7 +2772,35 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			queryUnowned ||
 			// The CLOSE pass scored every recorded CLOSE.
 			(req.Header.Type == sCOM_STMT_CLOSE && matchedMock != nil)
-		if !firstPass || settled {
+		if !firstPass {
+			if exactCohortPass {
+				exactSettled := (req.Header.Type == sCOM_QUERY && (queryMatched || queryExactMock != nil)) ||
+					(req.Header.Type == sCOM_STMT_EXEC && (stmtMatched || defExecMock != nil || defExecMockTest != nil))
+				if exactSettled {
+					break
+				}
+				// The exact-key fast pass found no definitive exact match:
+				// fall back to walking the full cached cohort index in RAM.
+				exactCohortPass = false
+				candidates = cohortFullPoolCandidates(nil)
+				maxMatchedCount, matchedResp, matchedMock, scoreTop = 0, nil, nil, 0
+				queryMatched, stmtMatched, execDecided = false, false, false
+				bestPartialMock, bestPartialQuery = nil, ""
+				nearestMock, nearestQuery, nearestPrefix = nil, "", 0
+				fallbacks.reset()
+				defExecResp, defExecMock, defExecRank = nil, nil, 0
+				defExecRespTest, defExecMockTest = nil, nil
+				paramsOnlyRespWindow, paramsOnlyMockWindow = nil, nil
+				paramsOnlyResp, paramsOnlyMock = nil, nil
+				queryExactResp, queryExactMock = nil, nil
+				unknownStatements = nil
+				mysqlCandidates = 0
+				gate.resetDiagnostics()
+				continue
+			}
+			break
+		}
+		if settled {
 			break
 		}
 		// The first pass did not settle the command: run the scan over the
@@ -2665,6 +3005,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 
 	if opts.probed != nil {
 		if matchedResp != nil {
+			if isMySQLCohortStub(matchedMock) {
+				if realMock, err := hydrateMySQLCohortStub(mockDb, matchedMock); err != nil {
+					return nil, false, nil, err
+				} else if realMock != nil {
+					matchedMock = realMock
+				}
+			}
 			*opts.probed = matchedMock
 		}
 		return nil, false, nil, nil
@@ -3083,6 +3430,21 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return nil, false, miss, nil
 	}
 
+	// Hydrate winning stub from the decode-once cohort index: reads only the
+	// ONE selected mock from disk to recover its full response payload before
+	// noise detection, admission, consume, and return.
+	if isMySQLCohortStub(matchedMock) {
+		realMock, err := hydrateMySQLCohortStub(mockDb, matchedMock)
+		if err != nil {
+			return nil, false, nil, err
+		}
+		if realMock == nil || len(realMock.Spec.MySQLResponses) == 0 {
+			return nil, false, nil, &refusedConsume{mock: matchedMock}
+		}
+		matchedMock = realMock
+		matchedResp = &realMock.Spec.MySQLResponses[0]
+	}
+
 	// Schema-noise detection: diff the winning mock's recorded request body
 	// against the live one and learn any NEW drifted field paths (beyond
 	// user-configured noise and anything already learned) as req_body_noise.
@@ -3125,7 +3487,17 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if !exactServing && windowActive && windowReclaim != nil && opts.probed == nil && isConsumablePerTestMock(matchedMock) && pointOwnerRank(matchedMock) != 0 {
 			var alts []*models.Mock
 			addAlt := func(alt *models.Mock) {
-				if alt != nil && alt != matchedMock && alt.Name != matchedMock.Name && sameRecordedResponse(matchedMock, alt) {
+				if alt == nil || alt == matchedMock || alt.Name == matchedMock.Name {
+					return
+				}
+				if isMySQLCohortStub(alt) {
+					realAlt, err := hydrateMySQLCohortStub(mockDb, alt)
+					if err != nil || realAlt == nil {
+						return
+					}
+					alt = realAlt
+				}
+				if sameRecordedResponse(matchedMock, alt) {
 					alts = append(alts, alt)
 				}
 			}

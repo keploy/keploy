@@ -1498,6 +1498,61 @@ func (c *compactDiskIndex) globalRangeEntriesWithIdx(startIdx, endIdx int) ([]in
 	return sel, nil
 }
 
+// globalIdxsByKindInRange returns every globalIdx in [startIdx, endIdx) whose
+// compact entry has kindID == kind, without decoding any mock payloads.
+func (c *compactDiskIndex) globalIdxsByKindInRange(kind models.Kind, startIdx, endIdx int) ([]uint32, error) {
+	kindID, ok := c.kindIDOf(kind)
+	if !ok {
+		return nil, nil
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if endIdx > c.totalCount {
+		endIdx = c.totalCount
+	}
+	if startIdx >= endIdx {
+		return nil, nil
+	}
+	var out []uint32
+	if !c.segmented {
+		for i := startIdx; i < endIdx; i++ {
+			if c.entries[i].kindID == kindID {
+				out = append(out, uint32(i))
+			}
+		}
+		return out, nil
+	}
+	s := sort.Search(len(c.segments), func(k int) bool {
+		return int(c.segments[k].startIdx+c.segments[k].count) > startIdx
+	})
+	for ; s < len(c.segments); s++ {
+		hdr := c.segments[s]
+		base := int(hdr.startIdx)
+		if base >= endIdx {
+			break
+		}
+		seg, err := c.loadSegment(s)
+		if err != nil {
+			return nil, err
+		}
+		lo := 0
+		if startIdx > base {
+			lo = startIdx - base
+		}
+		hi := len(seg.entries)
+		if endIdx-base < hi {
+			hi = endIdx - base
+		}
+		for i := lo; i < hi; i++ {
+			if seg.entries[i].kindID == kindID {
+				out = append(out, uint32(base+i))
+			}
+		}
+	}
+	return out, nil
+}
+
 func (c *compactDiskIndex) globalIdxsEntriesWithIdx(idxs []uint32) ([]indexedDiskEntry, error) {
 	if len(idxs) == 0 {
 		return nil, nil

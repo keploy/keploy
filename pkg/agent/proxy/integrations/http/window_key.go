@@ -73,10 +73,14 @@ func extractHTTPWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, pr
 // accepted mocks must be visible to refusedOrderPool), HTTP/1 is auto-pinned
 // resident for the rest of the set.
 func (h *HTTP) ensureHTTPWindowCohort(ctx context.Context, mockDb integrations.MockMemDb, input *req, urlNoise []string) ([]string, error) {
+	return h.ensureHTTPWindowCohortFlags(ctx, mockDb, input, len(urlNoise) > 0)
+}
+
+func (h *HTTP) ensureHTTPWindowCohortFlags(ctx context.Context, mockDb integrations.MockMemDb, input *req, hasURLNoise bool) ([]string, error) {
 	if mockDb == nil || !integrations.WindowKindActive(mockDb, models.HTTP) {
 		return nil, nil
 	}
-	if len(urlNoise) > 0 {
+	if hasURLNoise {
 		if err := integrations.PinWindowKind(mockDb, models.HTTP, "urlNoise"); err != nil {
 			return nil, err
 		}
@@ -97,6 +101,24 @@ func (h *HTTP) ensureHTTPWindowCohort(ctx context.Context, mockDb integrations.M
 	}
 	if expectContinueRefusedOnly(ctx) && len(keys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, keys[0]) {
 		if err := integrations.PinWindowKind(mockDb, models.HTTP, "expectContinueRefusedGiant"); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return keys, nil
+}
+
+// ensureHTTPWindowCohortForLearn admits matching off-heap HTTP cohorts before
+// record's full-round learn pass; if the cohort was deferred as giant, HTTP is
+// pinned via LoadKindWithIdx (LoadAll=0) so learn.Pair and full-round indexes
+// observe the complete candidate set.
+func (h *HTTP) ensureHTTPWindowCohortForLearn(ctx context.Context, mockDb integrations.MockMemDb, input *req, hasURLNoise bool) ([]string, error) {
+	keys, err := h.ensureHTTPWindowCohortFlags(ctx, mockDb, input, hasURLNoise)
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, keys...) {
+		if err := integrations.PinWindowKind(mockDb, models.HTTP, "learnGiantCohort"); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -126,14 +148,6 @@ func mockOrderLess(a, b *models.Mock) bool {
 func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	if chunkSize <= 0 {
 		chunkSize = 2048
-	}
-	startup, err := mockDb.GetStartupMocks()
-	if err != nil {
-		return err
-	}
-	resSession, err := mockDb.GetSessionScopedMocks()
-	if err != nil {
-		return err
 	}
 
 	buf := make([]*models.Mock, 0, chunkSize)
@@ -165,32 +179,79 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock,
 			return nil
 		}
 	}
-	seenStartup := make(map[*models.Mock]struct{}, len(startup))
-	for _, m := range startup {
-		if m == nil {
-			continue
+
+	// Load startup and resident session mocks inside the first off-heap
+	// callback (after StreamWindowOffHeapCohort has fixed its off-heap index
+	// snapshot) or after the stream if no callbacks fired, so a concurrent
+	// AdmitServedMock cannot fall between the resident read and disk stream.
+	var (
+		resLoaded bool
+		resErr    error
+		resHTTP   []*models.Mock
+		seenName  map[string]struct{}
+		ri        int
+	)
+	loadResidentOnce := func() bool {
+		if resLoaded {
+			return !stopped
 		}
-		seenStartup[m] = struct{}{}
-		if !push(m) {
-			return nil
+		resLoaded = true
+		startup, err := mockDb.GetStartupMocks()
+		if err != nil {
+			resErr = err
+			stopped = true
+			return false
 		}
+		resSession, err := mockDb.GetSessionScopedMocks()
+		if err != nil {
+			resErr = err
+			stopped = true
+			return false
+		}
+		seenStartup := make(map[*models.Mock]struct{}, len(startup))
+		seenName = make(map[string]struct{}, len(startup)+len(resSession))
+		for _, m := range startup {
+			if m == nil {
+				continue
+			}
+			seenStartup[m] = struct{}{}
+			if m.Name != "" {
+				seenName[m.Name] = struct{}{}
+			}
+			if !push(m) {
+				return false
+			}
+		}
+		resHTTP = make([]*models.Mock, 0, len(resSession))
+		for _, m := range resSession {
+			if m == nil || m.Kind != models.HTTP {
+				continue
+			}
+			if _, dup := seenStartup[m]; dup {
+				continue
+			}
+			if m.Name != "" {
+				seenName[m.Name] = struct{}{}
+			}
+			resHTTP = append(resHTTP, m)
+		}
+		return true
 	}
 
-	// Filter resident session mocks to HTTP only (preserving canonical tree order).
-	resHTTP := make([]*models.Mock, 0, len(resSession))
-	for _, m := range resSession {
-		if m == nil || m.Kind != models.HTTP {
-			continue
-		}
-		if _, dup := seenStartup[m]; dup {
-			continue
-		}
-		resHTTP = append(resHTTP, m)
-	}
-
-	ri := 0
+	// The merge is by (SortOrder, ID), so the off-heap stream must come in
+	// that canonical order too: in timestamp mode every in-window mock
+	// (SortOrder < 0) ahead of every out-of-window one. Record order is for
+	// the cursor walks alone (mergeHTTPGiantByReqTime).
 	if err := integrations.StreamWindowOffHeapCohort(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+		if !loadResidentOnce() {
+			return false
+		}
 		for _, om := range offChunk {
+			if om != nil && om.Name != "" {
+				if _, dup := seenName[om.Name]; dup {
+					continue
+				}
+			}
 			for ri < len(resHTTP) && mockOrderLess(resHTTP[ri], om) {
 				if !push(resHTTP[ri]) {
 					return false
@@ -204,6 +265,14 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock,
 		return true
 	}); err != nil {
 		return err
+	}
+	if resErr != nil {
+		return resErr
+	}
+	if !resLoaded {
+		if !loadResidentOnce() {
+			return resErr
+		}
 	}
 	for !stopped && ri < len(resHTTP) {
 		if !push(resHTTP[ri]) {
@@ -228,39 +297,6 @@ func mergeHTTPGiantByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mo
 	if chunkSize <= 0 {
 		chunkSize = 2048
 	}
-	startup, err := mockDb.GetStartupMocks()
-	if err != nil {
-		return err
-	}
-	resSession, err := mockDb.GetSessionScopedMocks()
-	if err != nil {
-		return err
-	}
-
-	// Collect all in-memory HTTP candidates (perTest + startup + resident session)
-	// deduplicated by name and sorted by recordedBefore (ReqTimestampMock).
-	seenInMem := make(map[string]struct{}, len(perTest)+len(startup)+len(resSession))
-	inMem := make([]*models.Mock, 0, len(perTest)+len(startup)+len(resSession))
-	addInMem := func(list []*models.Mock) {
-		for _, m := range list {
-			if m == nil || m.Kind != models.HTTP {
-				continue
-			}
-			if m.Name != "" {
-				if _, dup := seenInMem[m.Name]; dup {
-					continue
-				}
-				seenInMem[m.Name] = struct{}{}
-			}
-			inMem = append(inMem, m)
-		}
-	}
-	addInMem(perTest)
-	addInMem(startup)
-	addInMem(resSession)
-	sort.SliceStable(inMem, func(i, j int) bool {
-		return recordedBefore(inMem[i], inMem[j])
-	})
 
 	buf := make([]*models.Mock, 0, chunkSize)
 	stopped := false
@@ -286,8 +322,59 @@ func mergeHTTPGiantByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mo
 		return true
 	}
 
-	ri := 0
-	if err := integrations.StreamWindowOffHeapCohort(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+	var (
+		resLoaded bool
+		resErr    error
+		seenInMem map[string]struct{}
+		inMem     []*models.Mock
+		ri        int
+	)
+	loadResidentOnce := func() bool {
+		if resLoaded {
+			return !stopped
+		}
+		resLoaded = true
+		startup, err := mockDb.GetStartupMocks()
+		if err != nil {
+			resErr = err
+			stopped = true
+			return false
+		}
+		resSession, err := mockDb.GetSessionScopedMocks()
+		if err != nil {
+			resErr = err
+			stopped = true
+			return false
+		}
+		seenInMem = make(map[string]struct{}, len(perTest)+len(startup)+len(resSession))
+		inMem = make([]*models.Mock, 0, len(perTest)+len(startup)+len(resSession))
+		addInMem := func(list []*models.Mock) {
+			for _, m := range list {
+				if m == nil || m.Kind != models.HTTP {
+					continue
+				}
+				if m.Name != "" {
+					if _, dup := seenInMem[m.Name]; dup {
+						continue
+					}
+					seenInMem[m.Name] = struct{}{}
+				}
+				inMem = append(inMem, m)
+			}
+		}
+		addInMem(perTest)
+		addInMem(startup)
+		addInMem(resSession)
+		sort.SliceStable(inMem, func(i, j int) bool {
+			return recordedBefore(inMem[i], inMem[j])
+		})
+		return true
+	}
+
+	if err := integrations.StreamWindowOffHeapCohortByReqTime(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+		if !loadResidentOnce() {
+			return false
+		}
 		for _, om := range offChunk {
 			if om != nil && om.Name != "" {
 				if _, dup := seenInMem[om.Name]; dup {
@@ -307,6 +394,14 @@ func mergeHTTPGiantByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mo
 		return true
 	}); err != nil {
 		return err
+	}
+	if resErr != nil {
+		return resErr
+	}
+	if !resLoaded {
+		if !loadResidentOnce() {
+			return resErr
+		}
 	}
 	for !stopped && ri < len(inMem) {
 		if !push(inMem[ri]) {
@@ -329,39 +424,6 @@ func mergeHTTPGiantStagedByReqTime(mockDb integrations.MockMemDb, perTest []*mod
 	if chunkSize <= 0 {
 		chunkSize = 2048
 	}
-	startup, err := mockDb.GetStartupMocks()
-	if err != nil {
-		return err
-	}
-	resSession, err := mockDb.GetSessionScopedMocks()
-	if err != nil {
-		return err
-	}
-	stagedRes := stagedOf(mockDb)
-
-	seenInMem := make(map[string]struct{}, len(perTest)+len(startup)+len(resSession)+len(stagedRes))
-	inMem := make([]*models.Mock, 0, len(perTest)+len(startup)+len(resSession)+len(stagedRes))
-	addInMem := func(list []*models.Mock) {
-		for _, m := range list {
-			if m == nil || m.Kind != models.HTTP {
-				continue
-			}
-			if m.Name != "" {
-				if _, dup := seenInMem[m.Name]; dup {
-					continue
-				}
-				seenInMem[m.Name] = struct{}{}
-			}
-			inMem = append(inMem, m)
-		}
-	}
-	addInMem(perTest)
-	addInMem(startup)
-	addInMem(resSession)
-	addInMem(stagedRes)
-	sort.SliceStable(inMem, func(i, j int) bool {
-		return recordedBefore(inMem[i], inMem[j])
-	})
 
 	buf := make([]*models.Mock, 0, chunkSize)
 	stopped := false
@@ -387,8 +449,61 @@ func mergeHTTPGiantStagedByReqTime(mockDb integrations.MockMemDb, perTest []*mod
 		return true
 	}
 
-	ri := 0
-	if err := integrations.StreamWindowOffHeapCohortStaged(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+	var (
+		resLoaded bool
+		resErr    error
+		seenInMem map[string]struct{}
+		inMem     []*models.Mock
+		ri        int
+	)
+	loadResidentOnce := func() bool {
+		if resLoaded {
+			return !stopped
+		}
+		resLoaded = true
+		startup, err := mockDb.GetStartupMocks()
+		if err != nil {
+			resErr = err
+			stopped = true
+			return false
+		}
+		resSession, err := mockDb.GetSessionScopedMocks()
+		if err != nil {
+			resErr = err
+			stopped = true
+			return false
+		}
+		stagedRes := stagedOf(mockDb)
+		seenInMem = make(map[string]struct{}, len(perTest)+len(startup)+len(resSession)+len(stagedRes))
+		inMem = make([]*models.Mock, 0, len(perTest)+len(startup)+len(resSession)+len(stagedRes))
+		addInMem := func(list []*models.Mock) {
+			for _, m := range list {
+				if m == nil || m.Kind != models.HTTP {
+					continue
+				}
+				if m.Name != "" {
+					if _, dup := seenInMem[m.Name]; dup {
+						continue
+					}
+					seenInMem[m.Name] = struct{}{}
+				}
+				inMem = append(inMem, m)
+			}
+		}
+		addInMem(perTest)
+		addInMem(startup)
+		addInMem(resSession)
+		addInMem(stagedRes)
+		sort.SliceStable(inMem, func(i, j int) bool {
+			return recordedBefore(inMem[i], inMem[j])
+		})
+		return true
+	}
+
+	if err := integrations.StreamWindowOffHeapCohortStagedByReqTime(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+		if !loadResidentOnce() {
+			return false
+		}
 		for _, om := range offChunk {
 			if om != nil && om.Name != "" {
 				if _, dup := seenInMem[om.Name]; dup {
@@ -408,6 +523,14 @@ func mergeHTTPGiantStagedByReqTime(mockDb integrations.MockMemDb, perTest []*mod
 		return true
 	}); err != nil {
 		return err
+	}
+	if resErr != nil {
+		return resErr
+	}
+	if !resLoaded {
+		if !loadResidentOnce() {
+			return resErr
+		}
 	}
 	for !stopped && ri < len(inMem) {
 		if !push(inMem[ri]) {

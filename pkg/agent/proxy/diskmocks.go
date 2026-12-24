@@ -2086,6 +2086,25 @@ func (d *DiskMocks) LoadPinnedWithIdx() ([]IndexedMock, error) {
 	return d.decodeIndexed(sel)
 }
 
+// FindGlobalIdxsByKindInReqTsRange returns the sorted global indexes of mocks
+// of kind whose ReqTimestampMock falls inside [loNano, hiNano], filtering by
+// compact index kindID before decoding any payload from disk.
+func (d *DiskMocks) FindGlobalIdxsByKindInReqTsRange(kind models.Kind, loNano, hiNano int64) ([]uint32, error) {
+	lo, hi, err := d.FindGlobalIdxRangeByReqTs(loNano, hiNano)
+	if err != nil || hi <= lo {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact == nil {
+		return nil, nil
+	}
+	return d.compact.globalIdxsByKindInRange(kind, lo, hi)
+}
+
 // LoadKindWithIdx decodes every mock of kind in canonical sorted order along
 // with its exact globalIdx.
 func (d *DiskMocks) LoadKindWithIdx(kind models.Kind) ([]IndexedMock, error) {

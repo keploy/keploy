@@ -165,11 +165,9 @@ func TestPass2Window_PinnedProtocolKinds_EnvLimit_And_KillSwitch(t *testing.T) {
 
 // TestPass2Window_Pass1Untouched_Pass2WindowedEndToEnd drives Agent.UpdateMockParams
 // end-to-end under KEPLOY_MOCK_RESIDENT_BUDGET=1MiB with 1,100 unfiltered HTTP
-// mocks (> 3 MiB decoded > 1 MiB budget), verifying:
-//   - Pass 1 (UseMappingBased=false) stays on the single-LoadAll path with NO
-//     UnfilteredWindow active;
-//   - Pass 2 (UseMappingBased=true) activates UnfilteredWindow with LoadAll==0
-//     and bounded resident mocks across tests.
+// mocks (> 3 MiB decoded > 1 MiB budget), verifying that both Pass 1
+// (UseMappingBased=false) and Pass 2 (UseMappingBased=true) activate
+// UnfilteredWindow with LoadAll==0 and bounded resident mocks across tests.
 func TestPass2Window_Pass1Untouched_Pass2WindowedEndToEnd(t *testing.T) {
 	_ = httpparser.New
 	prevHooks := ActiveHooks

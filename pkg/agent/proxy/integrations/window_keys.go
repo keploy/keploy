@@ -152,6 +152,47 @@ type WindowBackstop interface {
 	PinWindowKind(kind models.Kind, reason string) error
 }
 
+// WindowReqTimeStreamer is optionally implemented alongside WindowBackstop to
+// stream off-heap giant cohorts in monotonic chronological (ReqTimestampMock)
+// order rather than canonical (SortOrder, ID) partition order.
+type WindowReqTimeStreamer interface {
+	StreamWindowOffHeapCohortByReqTime(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error
+}
+
+// WindowInWindowStreamer is optionally implemented alongside WindowBackstop to
+// stream the off-heap recordings of the staged timestamp window: those a
+// truncated Pass-1 floor leaves out of the resident trees.
+type WindowInWindowStreamer interface {
+	StreamWindowOffHeapInWindow(kind models.Kind, chunkSize int, visit func(chunk []*models.Mock) bool) error
+}
+
+// WindowInWindowCohortStreamer is optionally implemented alongside
+// WindowBackstop to stream only the off-heap cohort members of (kind, keys)
+// whose ReqTimestampMock falls inside the staged Pass-1 timestamp window.
+type WindowInWindowCohortStreamer interface {
+	StreamWindowOffHeapCohortInWindow(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error
+}
+
+// WindowCohortStampFunc stamps a shallow copy of a cached cohort stub using
+// the active window's live resident set, overlay, replaced names, and mapping
+// or timestamp staging state. Returns (postServe, include): when include is
+// false the entry is already resident or deleted/excluded; when postServe is
+// non-nil the caller should yield postServe instead of cand.
+type WindowCohortStampFunc func(cand *models.Mock, globalIdx int, preSetSort int64, origLifetime models.Lifetime) (postServe *models.Mock, include bool)
+
+// WindowCohortCache is optionally implemented alongside WindowBackstop to
+// support decode-once cohort indexes scoped to the active UnfilteredWindow:
+// bounded index caching, raw disk cohort streaming (independent of current
+// residency), per-command live window stamping, and single-mock disk decode by
+// GlobalIdx.
+type WindowCohortCache interface {
+	WindowCohortIndexGet(key string) (any, bool)
+	WindowCohortIndexPut(key string, val any, estBytes int64)
+	StreamWindowDiskCohortRaw(kind models.Kind, keys []string, chunkSize int, visit func(globalIdx int, mk *models.Mock) bool) error
+	WindowCohortStamp() (WindowCohortStampFunc, bool)
+	WindowDecodeOffHeapAt(globalIdx int) (*models.Mock, error)
+}
+
 // WindowChunkFilter is optionally implemented by MockMemDb wrappers
 // (*scopedMockDb, *heldScope, *MockManager) so giant-cohort off-heap chunks
 // streamed via StreamWindowOffHeapCohort honour the caller's exact scope,
@@ -188,6 +229,70 @@ func unwrapWindowBackstop(db MockMemDb) WindowBackstop {
 	if bp, ok := db.(baseProvider); ok {
 		if b := bp.BaseMockDb(); b != nil && b != db {
 			return unwrapWindowBackstop(b)
+		}
+	}
+	return nil
+}
+
+func unwrapWindowReqTimeStreamer(db MockMemDb) WindowReqTimeStreamer {
+	if db == nil {
+		return nil
+	}
+	if rs, ok := db.(WindowReqTimeStreamer); ok {
+		return rs
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	if bp, ok := db.(baseProvider); ok {
+		if b := bp.BaseMockDb(); b != nil && b != db {
+			return unwrapWindowReqTimeStreamer(b)
+		}
+	}
+	return nil
+}
+
+func unwrapWindowInWindowStreamer(db MockMemDb) WindowInWindowStreamer {
+	if db == nil {
+		return nil
+	}
+	if ws, ok := db.(WindowInWindowStreamer); ok {
+		return ws
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	if bp, ok := db.(baseProvider); ok {
+		if b := bp.BaseMockDb(); b != nil && b != db {
+			return unwrapWindowInWindowStreamer(b)
+		}
+	}
+	return nil
+}
+
+func unwrapWindowInWindowCohortStreamer(db MockMemDb) WindowInWindowCohortStreamer {
+	if db == nil {
+		return nil
+	}
+	if ws, ok := db.(WindowInWindowCohortStreamer); ok {
+		return ws
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	if bp, ok := db.(baseProvider); ok {
+		if b := bp.BaseMockDb(); b != nil && b != db {
+			return unwrapWindowInWindowCohortStreamer(b)
+		}
+	}
+	return nil
+}
+
+func unwrapWindowCohortCache(db MockMemDb) WindowCohortCache {
+	if db == nil {
+		return nil
+	}
+	if cc, ok := db.(WindowCohortCache); ok {
+		return cc
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	if bp, ok := db.(baseProvider); ok {
+		if b := bp.BaseMockDb(); b != nil && b != db {
+			return unwrapWindowCohortCache(b)
 		}
 	}
 	return nil
@@ -266,6 +371,72 @@ func StreamWindowOffHeapCohort(db MockMemDb, kind models.Kind, keys []string, ch
 	})
 }
 
+// StreamWindowOffHeapCohortByReqTime streams off-heap mocks for a giant cohort
+// in monotonic chronological (ReqTimestampMock) order, filtering each chunk
+// through db's WindowChunkFilter chain. Falls back to StreamWindowOffHeapCohort
+// when db does not implement WindowReqTimeStreamer.
+func StreamWindowOffHeapCohortByReqTime(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	rs := unwrapWindowReqTimeStreamer(db)
+	if rs == nil {
+		return StreamWindowOffHeapCohort(db, kind, keys, chunkSize, visit)
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	return rs.StreamWindowOffHeapCohortByReqTime(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	})
+}
+
+// StreamWindowOffHeapInWindow streams, in recorded order and bounded chunks,
+// the off-heap recordings of kind inside db's staged timestamp window (the
+// part of the window a truncated Pass-1 floor keeps off the heap), each chunk
+// filtered through db's WindowChunkFilter chain as the resident read is.
+// Readers that need every recording of the open window, not one key's cohort
+// (the MySQL transaction span), read the resident window and this. No-op
+// when windowing is inactive or db streams no window.
+func StreamWindowOffHeapInWindow(db MockMemDb, kind models.Kind, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	ws := unwrapWindowInWindowStreamer(db)
+	if ws == nil {
+		return nil
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	return ws.StreamWindowOffHeapInWindow(kind, chunkSize, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	})
+}
+
+// StreamWindowOffHeapCohortInWindow streams only the off-heap cohort members
+// of (kind, keys) inside the staged Pass-1 timestamp window [tsStart-EdgeSkew,
+// tsEnd+EdgeSkew], filtered through WindowChunkFilter. No-op in Pass-2 mapping
+// mode (entire window resident) or when no cohort members are off-heap in window.
+func StreamWindowOffHeapCohortInWindow(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	ws := unwrapWindowInWindowCohortStreamer(db)
+	if ws == nil {
+		return nil
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	return ws.StreamWindowOffHeapCohortInWindow(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	})
+}
+
 // StreamWindowOffHeapCohortStaged streams raw off-heap staged mocks for a giant
 // cohort WITHOUT applying WindowChunkFilter (exactView.keep), for exact-serving
 // stateful sequence walks (servedWalk / stagedGroup) that must compute Span
@@ -277,6 +448,17 @@ func StreamWindowOffHeapCohortStaged(db MockMemDb, kind models.Kind, keys []stri
 		return nil
 	}
 	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, visit)
+}
+
+// StreamWindowOffHeapCohortStagedByReqTime streams raw off-heap staged mocks
+// for a giant cohort WITHOUT applying WindowChunkFilter in monotonic
+// chronological (ReqTimestampMock) order.
+func StreamWindowOffHeapCohortStagedByReqTime(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	rs := unwrapWindowReqTimeStreamer(db)
+	if rs == nil {
+		return StreamWindowOffHeapCohortStaged(db, kind, keys, chunkSize, visit)
+	}
+	return rs.StreamWindowOffHeapCohortByReqTime(kind, keys, chunkSize, visit)
 }
 
 // AdmitWindowMock admits a single served mock (e.g. selected from a transient
@@ -324,6 +506,78 @@ func WindowGlobalPoolMeta(db MockMemDb, kind models.Kind) any {
 		return nil
 	}
 	return wb.WindowGlobalPoolMeta(kind)
+}
+
+// WindowCohortIndexGet fetches a cached decode-once cohort index scoped to
+// db's active UnfilteredWindow.
+func WindowCohortIndexGet(db MockMemDb, key string) (any, bool) {
+	cc := unwrapWindowCohortCache(db)
+	if cc == nil {
+		return nil, false
+	}
+	return cc.WindowCohortIndexGet(key)
+}
+
+// WindowCohortIndexPut stores a decode-once cohort index scoped to db's active
+// UnfilteredWindow under a hard byte cap.
+func WindowCohortIndexPut(db MockMemDb, key string, val any, estBytes int64) {
+	if cc := unwrapWindowCohortCache(db); cc != nil {
+		cc.WindowCohortIndexPut(key, val, estBytes)
+	}
+}
+
+// StreamWindowDiskCohortRaw streams all raw disk mocks of (kind, keys) in
+// ascending GlobalIdx order in bounded chunks, independent of current
+// residency, so a decode-once cohort index covers every member across slides.
+func StreamWindowDiskCohortRaw(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(globalIdx int, mk *models.Mock) bool) error {
+	cc := unwrapWindowCohortCache(db)
+	if cc == nil {
+		return nil
+	}
+	return cc.StreamWindowDiskCohortRaw(kind, keys, chunkSize, visit)
+}
+
+// WindowCohortStamp returns a per-command snapshot stamper and whether Pass-2
+// mapping mode is active, or (nil, false) when cohort caching is unavailable.
+func WindowCohortStamp(db MockMemDb) (WindowCohortStampFunc, bool) {
+	cc := unwrapWindowCohortCache(db)
+	if cc == nil {
+		return nil, false
+	}
+	return cc.WindowCohortStamp()
+}
+
+// WindowDecodeOffHeapAt decodes and stamps ONE off-heap mock at globalIdx from
+// disk, honoring db's WindowChunkFilter chain.
+func WindowDecodeOffHeapAt(db MockMemDb, globalIdx int) (*models.Mock, error) {
+	cc := unwrapWindowCohortCache(db)
+	if cc == nil {
+		return nil, nil
+	}
+	mk, err := cc.WindowDecodeOffHeapAt(globalIdx)
+	if err != nil || mk == nil {
+		return nil, err
+	}
+	if filter, ok := db.(WindowChunkFilter); ok {
+		kept := filter.FilterWindowChunk([]*models.Mock{mk})
+		if len(kept) == 0 {
+			return nil, nil
+		}
+		return kept[0], nil
+	}
+	return mk, nil
+}
+
+// WindowFilterMock checks a single candidate mock against db's
+// WindowChunkFilter chain when present.
+func WindowFilterMock(db MockMemDb, mk *models.Mock) bool {
+	if mk == nil {
+		return false
+	}
+	if filter, ok := db.(WindowChunkFilter); ok {
+		return len(filter.FilterWindowChunk([]*models.Mock{mk})) > 0
+	}
+	return true
 }
 
 // PinWindowKind forces all remaining off-heap mocks of kind resident for the

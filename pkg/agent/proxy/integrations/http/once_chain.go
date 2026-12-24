@@ -41,15 +41,41 @@ type chainCall struct {
 // is left to the variable pass, which binds them. db is the call's held
 // store (integrations.HoldToRound), n the strict pass's noise.
 func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMemDb, c chainCall, n strictNoise, owned func() bool) (*models.Mock, error) {
+	defer integrations.BeginWindowCall(db)()
+	winKeys, wErr := h.ensureHTTPWindowCohortFlags(ctx, db, input, len(n.url) > 0)
+	if wErr != nil {
+		return nil, wErr
+	}
 	// A read that fails answers nothing here: the matchers read again.
 	perTest, _, pool, _ := strictPool(db)
-	i := slices.IndexFunc(pool, func(m *models.Mock) bool { return m.Name == c.next })
-	if i < 0 {
+	var m *models.Mock
+	admittedFromOffHeap := false
+	if i := slices.IndexFunc(pool, func(mk *models.Mock) bool { return mk.Name == c.next }); i >= 0 {
+		m = pool[i]
+	} else if len(winKeys) > 0 && integrations.HasDeferredGiantCohort(db, models.HTTP, winKeys...) {
+		if err := integrations.StreamWindowOffHeapCohort(db, models.HTTP, winKeys, 2048, func(chunk []*models.Mock) bool {
+			for _, cand := range chunk {
+				if cand != nil && cand.Name == c.next {
+					m = cand
+					admittedFromOffHeap = true
+					return false
+				}
+			}
+			return true
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if m == nil {
 		return nil, nil
 	}
-	m := pool[i]
 	if hasVariables(m) || len(strictDiff(ctx, input, liveDestination(ctx, input), m, n)) != 0 {
 		return nil, nil
+	}
+	if admittedFromOffHeap {
+		if err := integrations.AdmitWindowMock(db, m); err != nil {
+			return nil, err
+		}
 	}
 	// Consumed as the strict pass consumes what it picked (strictIndexed):
 	// the store tells whose the recording is.
