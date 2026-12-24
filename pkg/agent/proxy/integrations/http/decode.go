@@ -1014,7 +1014,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// never made, so its recording is what the call matches.
 				var earlier integrations.AnsweredCall
 				repeated := false
-				if !ambiguousRedacted && n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
+				if !ambiguousRedacted && exactForCall && n == 0 && report != nil && (elsewhere != nil || lmiss == nil || lmiss.res.Reason == models.MissUnmockedCall) {
 					earlier, repeated = repeatNoteOf(reqCtx, input, db, h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db), n)
 				}
 				// A call of the test's own that changed (it is no

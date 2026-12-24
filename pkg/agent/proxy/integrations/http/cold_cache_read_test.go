@@ -161,5 +161,38 @@ func TestColdCacheReadHelper_TwoUsersTwoHostsAndWriteGuard(t *testing.T) {
 		if gotE, okE := h.tryColdCacheRead(context.Background(), getReq, nil, dbErr, nil, nil, nil, nil, nil, nil); okE || gotE != nil {
 			t.Fatalf("load error must stop cold-cache search without falling through, got %v", gotE)
 		}
+		// PII-masked or secret-redacted candidates (m.Noise / keployPII) must
+		// never be served across tests from cold cache (prevents cross-user leak
+		// when user identity sits in a redacted path segment).
+		mRedacted := makeHTTPUnitMock("m-redacted", http.MethodGet, "http://svc-a.local/users/[REDACTED]/profile",
+			map[string]string{"Host": "svc-a.local", "User-Agent": "Go-http-client/1.1"}, "", models.LifetimePerTest, t0)
+		mRedacted.Spec.HTTPResp.Body = `{"user":"alice"}`
+		mRedacted.Noise = []string{`^\[REDACTED\]$`}
+		mPIICand := makeHTTPUnitMock("m-pii", http.MethodGet, "http://svc-a.local/users/bob/profile",
+			map[string]string{"Host": "svc-a.local", "User-Agent": "Go-http-client/1.1"}, "", models.LifetimePerTest, t0)
+		mPIICand.Spec.HTTPResp.Body = `{"user":"alice"}`
+		mPIICand.Spec.Metadata["keployPII"] = "v1:hash"
+		dbMasked := &stubColdCacheMemDb{
+			poolOK: true,
+			pool: integrations.ColdCacheSet{
+				OpenTest: "tc-2",
+				Pivot:    2,
+				Candidates: []integrations.ColdCacheCandidate{
+					{Name: mRedacted.Name, OwnerTest: "tc-1", Load: func() (*models.Mock, error) { return mRedacted, nil }},
+					{Name: mPIICand.Name, OwnerTest: "tc-1", Load: func() (*models.Mock, error) { return mPIICand, nil }},
+				},
+			},
+		}
+		uProf, _ := url.Parse("http://svc-a.local/users/bob/profile")
+		profReq := &req{method: http.MethodGet, url: uProf, header: http.Header{"Host": {"svc-a.local"}, "User-Agent": {"Go-http-client/1.1"}}}
+		if gotM, okM := h.tryColdCacheRead(context.Background(), profReq, nil, dbMasked, nil, nil, nil, nil, nil, nil); okM || gotM != nil {
+			t.Fatalf("redacted/PII candidate must never serve from cold cache, got %v", gotM)
+		}
+		// Learn-step changed call (lmiss.closest != nil or non-unmocked reason)
+		// must never be masked by cold cache.
+		lmChanged := &learnMiss{closest: mAliceA}
+		if gotL, okL := h.tryColdCacheRead(context.Background(), getReq, nil, db, nil, nil, nil, nil, lmChanged, nil); okL || gotL != nil {
+			t.Fatalf("learn-step changed call must never serve from cold cache, got %v", gotL)
+		}
 	}
 }

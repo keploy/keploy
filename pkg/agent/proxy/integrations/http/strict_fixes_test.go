@@ -2027,18 +2027,21 @@ func TestStrictHTTP_MockReplayExactMatchingArmed(t *testing.T) {
 		t.Fatalf("mock replay with declared changing field must serve: ok=%v stub=%v err=%v", ok, stub, err)
 	}
 
-	// (b) Mock replay WITH SDK: outside test (SequenceView Test=="") uses released selection.
-	sdkOutDb := &outsideTestMockDb{
-		mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}},
-		testName:   "",
-		loginPairs: models.NewHeaderPreferencePairs(),
-	}
-	if exactMatchingFor(sdkOutDb) {
-		t.Fatalf("exactMatchingFor must be false outside a test when SDK view is installed")
-	}
-	if ok, stub, _, err := h.match(context.Background(), driftedIn, sdkOutDb, nil, nil, nil, false, false, false, true, false); err != nil || !ok || stub == nil {
-		t.Fatalf("mock replay with SDK outside test must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
-	}
+	// (b) Mock replay WITH SDK: outside test (SequenceView Test=="") uses released selection in default mode.
+	t.Run("sdk_outside_test", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		sdkOutDb := &outsideTestMockDb{
+			mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}},
+			testName:   "",
+			loginPairs: models.NewHeaderPreferencePairs(),
+		}
+		if exactMatchingFor(sdkOutDb) {
+			t.Fatalf("exactMatchingFor must be false outside a test when SDK view is installed")
+		}
+		if ok, stub, _, err := h.match(context.Background(), driftedIn, sdkOutDb, nil, nil, nil, false, false, false, true, false); err != nil || !ok || stub == nil {
+			t.Fatalf("mock replay with SDK outside test must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
+		}
+	})
 
 	// (c) Released CLI (SetExactMatching(false) in default mode): ExactMatchingArmed=false must relax to released selection.
 	t.Run("released_cli_disarmed", func(t *testing.T) {

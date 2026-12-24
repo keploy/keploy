@@ -46,7 +46,7 @@ func (h *HTTP) tryColdCacheRead(
 	if diag != nil && (diag.answered != nil || diag.variable != nil) {
 		return nil, false
 	}
-	if lmiss != nil && (lmiss.moved || lmiss.answered != nil) {
+	if lmiss != nil && (lmiss.moved || lmiss.answered != nil || lmiss.closest != nil || lmiss.res.Reason != models.MissUnmockedCall) {
 		return nil, false
 	}
 	n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
@@ -74,7 +74,7 @@ func (h *HTTP) tryColdCacheRead(
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
 			return true
 		}
-		if hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) {
+		if hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0 {
 			return true
 		}
 		if !sameDestination(liveDest, recordedDestination(m)) {

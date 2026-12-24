@@ -2700,14 +2700,14 @@ func TestStrictHTTP_CombinationsCalendarBinarySessionAndColdCache(t *testing.T) 
 
 		h := httpint.New(zap.NewNop())
 		mEpoch := makeDynHTTPMock("frac-epoch", http.MethodGet, "chat.local", "/v1/messages/"+recEpoch, "", "", `{"epoch":"ok"}`, recAt)
-		mHex := makeDynHTTPMock("short-hex", http.MethodGet, "chat.local", "/v1/tokens/abcdefabcdefabcd", "", "", `{"hex":"ok"}`, recAt)
+		mHex := makeDynHTTPMock("short-hex", http.MethodGet, "chat.local", "/v1/tokens/abcdef1234567890", "", "", `{"hex":"ok"}`, recAt)
 		mYM := makeDynHTTPMock("compact-ym", http.MethodGet, "chat.local", "/reports/"+recCompactYM+"/totals", "", "", `{"ym":"ok"}`, anchorMid.AddDate(0, -1, 0))
 		mm := stageFilledDynamicMM(t, "tc-route-filters", []*models.Mock{mEpoch, mHex, mYM}, anchorMid.AddDate(0, -1, 0))
 
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "chat.local", "/v1/messages/"+liveEpoch, "", "", nil)); st != http.StatusOK || b != `{"epoch":"ok"}` {
 			t.Fatalf("fractional epoch path %s -> %s: status=%d body=%q", recEpoch, liveEpoch, st, b)
 		}
-		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "chat.local", "/v1/tokens/fedcbafedcbafedc", "", "", nil)); st != http.StatusOK || b != `{"hex":"ok"}` {
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "chat.local", "/v1/tokens/fedcba0987654321", "", "", nil)); st != http.StatusOK || b != `{"hex":"ok"}` {
 			t.Fatalf("short pure-hex path: status=%d body=%q", st, b)
 		}
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "chat.local", "/reports/"+curCompactYM+"/totals", "", "", nil)); st != http.StatusOK || b != `{"ym":"ok"}` {
@@ -2782,27 +2782,33 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 	mOldEventsPath := makeDynHTTPMock("old-events-path", http.MethodGet, "api.local", "/v1/tables/events_2020_01", "", "", `{"old":"path"}`, recAt)
 	mOldEventsKey := makeDynHTTPMock("old-events-key", http.MethodPost, "api.local", "/v1/query", "application/json",
 		`{"events_2020_01":{"limit":10}}`, `{"old":"key"}`, recAt)
+	mV2OldEvents := makeDynHTTPMock("v2-old-events", http.MethodGet, "api.local", "/v1/tables/v2_2020_01", "", "", `{"old":"v2"}`, recAt)
 	mTenantPath := makeDynHTTPMock("tenant-path", http.MethodGet, "api.local", "/v1/tenants/tenant_17", "", "", `{"tenant":"17"}`, recAt)
 	mTenantKey := makeDynHTTPMock("tenant-key", http.MethodPost, "api.local", "/v1/tenant-cfg", "application/json",
 		`{"tenant_17":{"tier":"pro"}}`, `{"tenant":"17-key"}`, recAt)
-	mBatchPath := makeDynHTTPMock("batch-5dig-path", http.MethodGet, "api.local", "/v1/batches/batch_12345", "", "", `{"batch":"path"}`, recAt)
+	mBatchPath := makeDynHTTPMock("batch-5dig-path", http.MethodGet, "api.local", "/v1/batches/tmp_123456", "", "", `{"batch":"path"}`, recAt)
 	mBatchKey := makeDynHTTPMock("batch-5dig-key", http.MethodPost, "api.local", "/v1/batch-run", "application/json",
 		`{"batch_12345":{"active":true}}`, `{"batch":"key"}`, recAt)
+	mSignedTok := makeDynHTTPMock("signed-dot-tok", http.MethodGet, "api.local", "/verify/eyJhbGciOiJub25lIn0.aB3x9K2m", "", "", `{"verified":true}`, recAt)
 	mCurMonthPath := makeDynHTTPMock("cur-month-path", http.MethodGet, "api.local", "/v1/tables/events_"+recMonthTok, "", "", `{"cur":"month-path"}`, recPrevMonth)
 	mCurMonthKey := makeDynHTTPMock("cur-month-key", http.MethodPost, "api.local", "/v1/month-query", "application/json",
 		fmt.Sprintf(`{"events_%s":{"active":true}}`, recMonthTok), `{"cur":"month-key"}`, recPrevMonth)
 
 	mm := stageFilledDynamicMM(t, "tc-name-digit-rules", []*models.Mock{
-		mOldEventsPath, mOldEventsKey,
+		mOldEventsPath, mOldEventsKey, mV2OldEvents,
 		mTenantPath, mTenantKey,
-		mBatchPath, mBatchKey,
+		mBatchPath, mBatchKey, mSignedTok,
 		mCurMonthPath, mCurMonthKey,
 	}, recPrevMonth)
 
 	// 1. Two names differing only in short digits (events_2020_01 vs events_2020_02,
-	// tenant_17 vs tenant_42) MUST be refused in both URL path segments and JSON keys.
+	// v2_2020_01 vs v2_2020_02, tenant_17 vs tenant_42) MUST be refused in both
+	// URL path segments and JSON keys.
 	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/events_2020_02", "", "", nil)); st == http.StatusOK {
 		t.Fatalf("events_2020_01 vs events_2020_02 in path must be refused, got 200")
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/v2_2020_02", "", "", nil)); st == http.StatusOK {
+		t.Fatalf("v2_2020_01 vs v2_2020_02 in path must be refused, got 200")
 	}
 	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/query", "application/json", `{"events_2020_02":{"limit":10}}`, nil)); st == http.StatusOK {
 		t.Fatalf("events_2020_01 vs events_2020_02 in JSON key must be refused, got 200")
@@ -2827,15 +2833,58 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 		t.Fatalf("current month names should emit 0 unclear notices, got %d", n)
 	}
 
-	// 3. Plain numbers of 5+ digits in a name (batch_12345 -> batch_67890) are
-	// served with one unclear notice per set.
-	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/batches/batch_67890", "", "", nil)); st != http.StatusOK || b != `{"batch":"path"}` {
-		t.Fatalf("5-digit name in path batch_12345 -> batch_67890: status=%d body=%q", st, b)
+	// 3. Plain numbers of 5+ digits in a name (tmp_123456 -> tmp_654321,
+	// batch_12345 -> batch_67890) and 2-part dotted signed tokens
+	// (/verify/<payload>.<8-char-alnum-sig>) are served with one unclear notice
+	// per set.
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/batches/tmp_654321", "", "", nil)); st != http.StatusOK || b != `{"batch":"path"}` {
+		t.Fatalf("5+ digit name in path tmp_123456 -> tmp_654321: status=%d body=%q", st, b)
 	}
 	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/batch-run", "application/json", `{"batch_67890":{"active":true}}`, nil)); st != http.StatusOK || b != `{"batch":"key"}` {
 		t.Fatalf("5-digit name in JSON key batch_12345 -> batch_67890: status=%d body=%q", st, b)
 	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/verify/eyJhbGciOiJub25lIn0.zQ7pL4nW", "", "", nil)); st != http.StatusOK || b != `{"verified":true}` {
+		t.Fatalf("2-part dotted signed token must not be rejected as file extension: status=%d body=%q", st, b)
+	}
 	if n := len(logs.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 1 {
-		t.Fatalf("5-digit names should emit 1 unclear notice per set, got %d", n)
+		t.Fatalf("5+ digit names and dotted token should emit 1 unclear notice per set, got %d", n)
+	}
+
+	// 4. 70-item JSON array (>64 bipartite cap) with 68 equal elements and 2
+	// swapped dynamic UUID elements MUST be served via equal-pairs-first
+	// cancellation before bipartite matching; changing 1 business value MUST be
+	// refused.
+	buildLargeArr := func(swap bool, badBiz bool, uA, uB string) string {
+		var sb strings.Builder
+		sb.WriteString(`{"rows":[`)
+		for i := 0; i < 68; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			amt := 100 + i
+			if badBiz && i == 67 {
+				amt = 99999
+			}
+			fmt.Fprintf(&sb, `{"seq":%d,"amt":%d}`, i, amt)
+		}
+		if swap {
+			fmt.Fprintf(&sb, `,{"seq":69,"req_id":%q},{"seq":68,"req_id":%q}]}`, uB, uA)
+		} else {
+			fmt.Fprintf(&sb, `,{"seq":68,"req_id":%q},{"seq":69,"req_id":%q}]}`, uA, uB)
+		}
+		return sb.String()
+	}
+	const rArrA = "550e8400-e29b-41d4-a716-446655440701"
+	const rArrB = "6ba7b810-9dad-41d1-80b4-00c04fd43702"
+	const lArrA = "7c9e6679-7425-40de-944b-e07fc1f90701"
+	const lArrB = "f47ac10b-58cc-4372-a567-0e02b2c3d702"
+	mArr70 := makeDynHTTPMock("arr-70-equal-first", http.MethodPost, "api.local", "/v1/arr70", "application/json",
+		buildLargeArr(false, false, rArrA, rArrB), `{"arr70":true}`, recAt)
+	mmArr := stageFilledDynamicMM(t, "tc-arr70-equal-first", []*models.Mock{mArr70}, recAt)
+	if st, _, _ := sendDynamicRawHTTP(t, h, mmArr, makeRawReq(http.MethodPost, "api.local", "/v1/arr70", "application/json", buildLargeArr(true, true, lArrA, lArrB), nil)); st == http.StatusOK {
+		t.Fatalf("70-item array with changed business amount must be refused, got 200")
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmArr, makeRawReq(http.MethodPost, "api.local", "/v1/arr70", "application/json", buildLargeArr(true, false, lArrA, lArrB), nil)); st != http.StatusOK || b != `{"arr70":true}` {
+		t.Fatalf("70-item array with 68 equal + 2 swapped dynamic items must be served: status=%d body=%q", st, b)
 	}
 }

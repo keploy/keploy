@@ -6867,7 +6867,7 @@ func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.
 	if r == nil || !statesHTTPLifetimes(mockDb, httpMocks) {
 		return r, ""
 	}
-	return r, sessionCallHint(request, places, exactMatchingFor(mockDb))
+	return r, sessionCallHint(request, places, exactMatchingForCtx(ctx, mockDb))
 }
 
 // viewless makes r the miss of a call whose view a test's begin or end

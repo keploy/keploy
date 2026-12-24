@@ -3,12 +3,14 @@ package http
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"io"
 	"maps"
 	"mime"
 	"mime/multipart"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -320,6 +322,9 @@ func (h *HTTP) strictDynamicValServe(
 		}
 		if cand.anyUnclear {
 			unclearCands = append(unclearCands, cand)
+			// Homogeneous unclear look-alike pool fast-path: once a large pool (>16)
+			// has >=2 non-live-bound unclear fits (none downgraded from an earlier
+			// answer), stop scanning so the earliest unused unclear fit wins in O(1).
 			if !baseOpts.IndexIncomplete && (len(pool) <= 16 || len(unclearCands) < 2 || cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer") {
 				continue
 			}
@@ -1102,6 +1107,17 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			s.inNestedText = false
 			return ok
 		}
+		// Refuse identical-skeleton names/tokens differing only in 1-2 short
+		// ASCII digit runs (under 5 digits, e.g. tenant_17/tenant_42,
+		// events_2020_01/events_2020_02, c1/c2, n1/n2) while keeping 5+ digit
+		// names/tokens and date/time values unclear (served with one notice).
+		if reason != "unrecognized date or time value" &&
+			reason != "recording has no request time" &&
+			reason != "unrecognized epoch timestamp value" &&
+			!isTimestampLikeString(recVal) && !isTimestampLikeString(liveVal) &&
+			differOnlyInShortDigits(recVal, liveVal) {
+			return false
+		}
 		// Trust dynamicval's VerdictUnclear directly (no custom post-dynamicval
 		// value filter): serve with one per-set notice.
 		s.noteUnclear(fieldPath, reason)
@@ -1189,7 +1205,7 @@ func evalCandidateDynamicDiffs(
 	}
 
 	if len(queryDiffs) > 0 {
-		if !st.evalQueryDiffs(m, liveRawQuery, liveQuery, queryDiffs, opts, bindings) {
+		if !st.evalQueryDiffs(m, liveRawQuery, liveQuery, queryDiffs, n.url, opts, bindings) {
 			return dynamicMatchCandidate{}, false
 		}
 	}
@@ -1308,6 +1324,7 @@ func (s *dynamicEvalState) evalQueryDiffs(
 	liveRawQuery string,
 	liveQuery url.Values,
 	queryDiffs []strictField,
+	urlNoise []*regexp.Regexp,
 	opts dynamicval.Options,
 	bindings dynamicBindingSnapshot,
 ) bool {
@@ -1352,6 +1369,7 @@ func (s *dynamicEvalState) evalQueryDiffs(
 		}
 		return false
 	}
+	_, recQuery := recordedStrictURL(m)
 	for _, f := range queryDiffs {
 		lp := strings.ToLower(f.diff.Path)
 		if lp == "query.x-amz-signature" ||
@@ -1373,14 +1391,101 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			// mismatch must never bypass signature verification.
 			return false
 		}
+		qKey := strings.TrimPrefix(f.diff.Path, "query.")
+		recVals := recQuery[qKey]
+		liveVals := liveQuery[qKey]
+		if len(recVals) > 0 || len(liveVals) > 0 {
+			if len(recVals) != len(liveVals) {
+				return false
+			}
+			if len(recVals) > 1 {
+				if !s.evalMultiValueQueryParam(f.diff.Path, recVals, liveVals, urlNoise, opts, bindings) {
+					return false
+				}
+				continue
+			}
+		}
+		if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
+			return false
+		}
 		if !s.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
-			qKey := strings.TrimPrefix(f.diff.Path, "query.")
 			if len(queryDiffs) == 1 && s.piiMaskSlotsLeft > 0 && !hasSigParam && f.diff.Expected != "" && f.diff.Actual != "" && len(liveQuery[qKey]) == 1 {
 				s.piiMaskSlotsLeft--
 				s.noteUnclear(f.diff.Path, "PII-masked query parameter differs")
 				s.addField(f.diff.Path, f.diff.Expected)
 				continue
 			}
+			return false
+		}
+	}
+	return true
+}
+
+// urlNoiseClassMismatch reports whether any user-configured URL regex noise
+// entry matches one side of a differing URL segment or query value and not the
+// other (e.g. recorded ord_<hex> vs live inv_<hex> or cus_<tok>), ensuring
+// dynamic matching never widens past explicit keploy.yml URL noise classes.
+func urlNoiseClassMismatch(urlNoise []*regexp.Regexp, recVal, liveVal string) bool {
+	if len(urlNoise) == 0 || recVal == liveVal {
+		return false
+	}
+	for _, re := range urlNoise {
+		if re == nil {
+			continue
+		}
+		if re.MatchString(recVal) != re.MatchString(liveVal) {
+			return true
+		}
+	}
+	return false
+}
+
+// evalMultiValueQueryParam validates repeated query parameter slices strictly:
+// exact multiset cancellation first (preserving duplicate counts so id=1,1,2 vs
+// id=1,2,2 reduces to 1 vs 2 and is refused), then per-element dynamic check on
+// the remaining unmatched values.
+func (s *dynamicEvalState) evalMultiValueQueryParam(
+	fieldPath string,
+	recVals, liveVals []string,
+	urlNoise []*regexp.Regexp,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) bool {
+	if len(recVals) != len(liveVals) {
+		return false
+	}
+	liveCount := make(map[string]int, len(liveVals))
+	for _, v := range liveVals {
+		liveCount[v]++
+	}
+	recRem := make([]string, 0, len(recVals))
+	for _, rv := range recVals {
+		if liveCount[rv] > 0 {
+			liveCount[rv]--
+			continue
+		}
+		recRem = append(recRem, rv)
+	}
+	recCount := make(map[string]int, len(recVals))
+	for _, v := range recVals {
+		recCount[v]++
+	}
+	liveRem := make([]string, 0, len(liveVals))
+	for _, lv := range liveVals {
+		if recCount[lv] > 0 {
+			recCount[lv]--
+			continue
+		}
+		liveRem = append(liveRem, lv)
+	}
+	if len(recRem) == 0 || len(recRem) != len(liveRem) {
+		return len(recRem) == 0 && len(liveRem) == 0
+	}
+	for i := range recRem {
+		if urlNoiseClassMismatch(urlNoise, recRem[i], liveRem[i]) {
+			return false
+		}
+		if !s.evalValuePair(fieldPath, recRem[i], liveRem[i], opts, bindings) {
 			return false
 		}
 	}
@@ -1433,6 +1538,9 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 				continue
 			}
 		}
+		if k != nil && urlNoiseClassMismatch(k.noise.url, recSegs[i], liveSegs[i]) {
+			return false
+		}
 		if !s.evalDynamicSegment("path", recSegs[i], liveSegs[i], opts, bindings) {
 			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 && !hasDifferingFileExtension(recSegs[i], liveSegs[i]) {
 				s.piiMaskSlotsLeft--
@@ -1471,6 +1579,12 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 	if hasDifferingFileExtension(recSeg, liveSeg) {
 		return false
 	}
+	// A static plain word segment (e.g. "x") never matches a timestamp segment
+	// (e.g. "2026-10-26T15:50:36Z") in a URL path or name.
+	if (isSingleCaseASCIIWord(recSeg) && isTimestampLikeString(liveSeg)) ||
+		(isSingleCaseASCIIWord(liveSeg) && isTimestampLikeString(recSeg)) {
+		return false
+	}
 	// Evaluate calendar month (YYYY_MM, YYYY-MM, YYYYMM) or year (YYYY) embedded
 	// in a path segment or JSON object key: accept as app-minted ONLY when the
 	// recorded token equals the recording's own month/year and the live token
@@ -1501,12 +1615,15 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 		return false
 	}
 	if fullVerdict == dynamicval.VerdictUnclear {
-		recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg)
+		recCore, liveCore, stripped, extStripped := stripMatchingSegmentAffixes(recSeg, liveSeg)
 		if stripped && recCore != "" && liveCore != "" && recCore != liveCore {
 			if _, conflict := bindings.lookup(recCore, liveCore); conflict {
 				return false
 			}
 			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
+			if coreVerdict == dynamicval.VerdictDifferent && extStripped {
+				return false
+			}
 			if coreVerdict == dynamicval.VerdictAppMinted {
 				pairsBefore := len(s.pairs)
 				if !s.evalValuePair(fieldPath, recCore, liveCore, opts, bindings) {
@@ -1522,6 +1639,7 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			fullReason != "recording has no request time" &&
 			fullReason != "unrecognized epoch timestamp value" &&
 			!isTimestampLikeString(recSeg) && !isTimestampLikeString(liveSeg) &&
+			(!stripped || (!isTimestampLikeString(recCore) && !isTimestampLikeString(liveCore))) &&
 			differOnlyInShortDigits(recSeg, liveSeg) {
 			return false
 		}
@@ -1554,7 +1672,7 @@ func differOnlyInShortDigits(a, b string) bool {
 				return false
 			}
 			runLetters := 0
-			for ia < len(a) && ib < len(b) && !(a[ia] >= '0' && a[ia] <= '9') && !(b[ib] >= '0' && b[ib] <= '9') {
+			for ia < len(a) && ib < len(b) && (a[ia] < '0' || a[ia] > '9') && (b[ib] < '0' || b[ib] > '9') {
 				if a[ia] != b[ib] {
 					return false
 				}
@@ -1754,23 +1872,26 @@ func hasAnySigningQueryParam(q url.Values) bool {
 }
 
 func isFileExtSegment(s string, dotIdx int) bool {
-	if dotIdx <= 0 || len(s)-dotIdx < 2 || len(s)-dotIdx > 9 {
+	if dotIdx <= 0 || len(s)-dotIdx < 2 || len(s)-dotIdx > 6 {
 		return false
 	}
 	if isAllDigits(s[:dotIdx]) {
 		return false
 	}
 	ext := s[dotIdx+1:]
-	hasAlpha := false
+	switch ext {
+	case "mp3", "mp4", "m4a", "3gp", "7z", "bz2", "lz4", "p12", "h264", "wma", "ogg":
+		return true
+	}
+	if len(ext) < 2 || len(ext) > 5 {
+		return false
+	}
 	for i := 0; i < len(ext); i++ {
-		c := ext[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-			hasAlpha = true
-		} else if c < '0' || c > '9' {
+		if ext[i] < 'a' || ext[i] > 'z' {
 			return false
 		}
 	}
-	return hasAlpha
+	return true
 }
 
 func hasDifferingFileExtension(recSeg, liveSeg string) bool {
@@ -1787,10 +1908,10 @@ func hasDifferingFileExtension(recSeg, liveSeg string) bool {
 	return recSeg[ri:] != liveSeg[li:]
 }
 
-func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore string, changed bool) {
+func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore string, changed, extStripped bool) {
 	if strings.HasPrefix(recSeg, "http://") || strings.HasPrefix(recSeg, "https://") ||
 		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
-		return recSeg, liveSeg, false
+		return recSeg, liveSeg, false, false
 	}
 	r, l := recSeg, liveSeg
 	// Strip matching file extension suffixes (e.g. ".txt", ".json", ".tar.gz").
@@ -1800,12 +1921,12 @@ func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore stri
 		if ri <= 0 || li <= 0 {
 			break
 		}
-		rExt, lExt := r[ri:], l[li:]
-		if rExt != lExt || len(rExt) < 2 || len(rExt) > 9 || !isAlnumASCII(rExt[1:]) {
+		if !isFileExtSegment(r, ri) || !isFileExtSegment(l, li) || r[ri:] != l[li:] {
 			break
 		}
 		r, l = r[:ri], l[:li]
 		changed = true
+		extStripped = true
 	}
 	// Strip matching plain-word delimiter-started suffixes (e.g. "_orders",
 	// "-daily", ":v1") so embedded dates like "rate_limit_2026-12-23_orders"
@@ -1845,7 +1966,7 @@ func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore stri
 			break
 		}
 	}
-	return r, l, changed
+	return r, l, changed, extStripped
 }
 
 func isAlnumASCII(s string) bool {
@@ -2278,8 +2399,64 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		if n < 2 {
 			return false
 		}
+		// Cancel canonical equal elements first in O(n) so large arrays (>64
+		// elements) with only a few dynamic/swapped items never hit the bounded
+		// bipartite cap.
+		liveBuckets := make(map[string][]int, n)
+		canonOK := true
+		for j := 0; j < n; j++ {
+			kb, err := json.Marshal(lv[j])
+			if err != nil {
+				canonOK = false
+				break
+			}
+			ks := string(kb)
+			liveBuckets[ks] = append(liveBuckets[ks], j)
+		}
+		var unRec, unLive []int
+		if canonOK {
+			liveUsed := make([]bool, n)
+			unRec = make([]int, 0, n)
+			for i := 0; i < n; i++ {
+				kb, err := json.Marshal(rv[i])
+				if err != nil {
+					canonOK = false
+					break
+				}
+				ks := string(kb)
+				if q := liveBuckets[ks]; len(q) > 0 {
+					liveUsed[q[0]] = true
+					liveBuckets[ks] = q[1:]
+				} else {
+					unRec = append(unRec, i)
+				}
+			}
+			if canonOK {
+				unLive = make([]int, 0, len(unRec))
+				for j := 0; j < n; j++ {
+					if !liveUsed[j] {
+						unLive = append(unLive, j)
+					}
+				}
+			}
+		}
+		if !canonOK {
+			unRec = make([]int, n)
+			unLive = make([]int, n)
+			for i := 0; i < n; i++ {
+				unRec[i] = i
+				unLive[i] = i
+			}
+		}
+		if len(unRec) == 0 {
+			return true
+		}
+		if len(unRec) != len(unLive) {
+			return false
+		}
 		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
-		matchedEdges, ok := matchBipartiteOutcomes(n, n, func(ri, lj int) dynMatchOutcome {
+		matchedEdges, ok := matchBipartiteOutcomes(len(unRec), len(unLive), func(ri, lj int) dynMatchOutcome {
+			rIdx, lIdx := unRec[ri], unLive[lj]
 			probe := &dynamicEvalState{
 				ctx:             s.ctx,
 				allowUnclear:    s.allowUnclear,
@@ -2288,7 +2465,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				nestedJSONDepth: s.nestedJSONDepth,
 			}
 			probeMatched := false
-			if !probe.evalJSONValues(exact+"["+strconv.Itoa(ri)+"]", elemRisk, learned, rv[ri], lv[lj], k, opts, bindings, &probeMatched) {
+			if !probe.evalJSONValues(exact+"["+strconv.Itoa(rIdx)+"]", elemRisk, learned, rv[rIdx], lv[lIdx], k, opts, bindings, &probeMatched) {
 				return dynMatchOutcome{}
 			}
 			return dynMatchOutcome{
@@ -2302,8 +2479,9 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		if !ok {
 			return false
 		}
-		for ri := 0; ri < n; ri++ {
-			if !s.evalJSONValues(exact+"["+strconv.Itoa(ri)+"]", elemRisk, learned, rv[ri], lv[matchedEdges[ri].liveIdx], k, opts, bindings, matchedAny) {
+		for ri, rIdx := range unRec {
+			lIdx := unLive[matchedEdges[ri].liveIdx]
+			if !s.evalJSONValues(exact+"["+strconv.Itoa(rIdx)+"]", elemRisk, learned, rv[rIdx], lv[lIdx], k, opts, bindings, matchedAny) {
 				return false
 			}
 		}
@@ -3068,14 +3246,32 @@ func isDateTokenSplit(name string, s, q int) bool {
 	if s >= 2 {
 		d := name[s-1]
 		if (d == '-' || d == '_') && name[s-2] >= '0' && name[s-2] <= '9' {
-			return true
+			// Only treat the preceding token as part of a full date (e.g.
+			// 2026-12-24 -> do not slice 12-24 or 24) when it is a pure
+			// standalone 2- or 4-digit run bounded by start or a delimiter, NOT
+			// a letter-prefixed identifier like "v2_2020_01".
+			p := s - 2
+			for p > 0 && name[p-1] >= '0' && name[p-1] <= '9' {
+				p--
+			}
+			runLen := (s - 1) - p
+			if (p == 0 || isCalendarDelim(name[p-1])) && (runLen == 2 || runLen == 4) {
+				return true
+			}
 		}
 	}
 	if q >= 2 {
 		pos := len(name) - q
 		d := name[pos]
 		if (d == '-' || d == '_') && name[pos+1] >= '0' && name[pos+1] <= '9' {
-			return true
+			p := pos + 1
+			for p < len(name) && name[p] >= '0' && name[p] <= '9' {
+				p++
+			}
+			runLen := p - (pos + 1)
+			if (p == len(name) || isCalendarDelim(name[p])) && (runLen == 2 || runLen == 4) {
+				return true
+			}
 		}
 	}
 	return false

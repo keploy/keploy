@@ -448,13 +448,13 @@ func TestStrictHTTP_MockNoiseDetection_BusinessValuesRefusedNeverLearned(t *test
 	}{
 		{
 			name: "numbered_customer_id",
-			rec:  `{"customer_id":"cust-1","quantity":2}`,
-			live: `{"customer_id":"cust-2","quantity":2}`,
+			rec:  `{"customer_id":"cust-12345","quantity":2}`,
+			live: `{"customer_id":"cust-67890","quantity":2}`,
 		},
 		{
 			name: "sequential_snake_case_identifier",
-			rec:  `{"account_ref":"customer_account_001","quantity":2}`,
-			live: `{"account_ref":"customer_account_002","quantity":2}`,
+			rec:  `{"account_ref":"customer_account_12345","quantity":2}`,
+			live: `{"account_ref":"customer_account_67890","quantity":2}`,
 		},
 		{
 			name: "bare_calendar_date",
