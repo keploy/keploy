@@ -6494,6 +6494,16 @@ func (p *Proxy) ServeExactWorkerReusable(names, reusable []string) error {
 	return nil
 }
 
+// ServeExactWorkerReusableRules implements agent.ExactWorkerRuleReusableServer (exact.go).
+func (p *Proxy) ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) error {
+	m := p.getMockManager()
+	if m == nil {
+		return errNoMockManager
+	}
+	m.ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable)
+	return nil
+}
+
 // StageExactBackground implements agent.ExactBackgroundServer
 // (exact_background.go).
 func (p *Proxy) StageExactBackground(rules string) error {
@@ -6934,6 +6944,7 @@ func (p *Proxy) cutMissesAtSetStart(ctx context.Context) {
 	for _, o := range windows {
 		w := o.w
 		var all []error
+		w.activeToken = ""
 		if acc := w.activeTestErrors.Swap(nil); acc != nil {
 			all = acc.drain()
 		}
@@ -7501,11 +7512,30 @@ func (p *Proxy) openTestErrorCapture(ctx context.Context, carry, awaits bool) {
 	p.openCaptureOn(ctx, &p.missWindow, carry, awaits)
 }
 
+// sameUnreadToken reports whether w already holds an unread capture window
+// opened with token (requires p.captureMu held).
+func sameUnreadToken(w *missWindow, token string) bool {
+	if token == "" {
+		return false
+	}
+	old := w.activeTestErrors.Load()
+	return old != nil && !old.read && w.activeToken == token
+}
+
 // openCaptureOn is openTestErrorCapture on the misses window w: the run's,
 // or a test worker's (instanceExact), whose tests the learn step does not
 // follow.
 func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits bool) {
 	p.hasTestCaptureReader.Store(true)
+	token := models.CaptureWindowToken(ctx)
+	if token != "" {
+		p.captureMu.Lock()
+		if sameUnreadToken(w, token) {
+			p.captureMu.Unlock()
+			return
+		}
+		p.captureMu.Unlock()
+	}
 	// Flush every miss already queued in errChannel into the pre-window queue
 	// BEFORE installing the new test's accumulator, so a boot miss (or a gap
 	// miss between two tests) already sent before this window opened is never
@@ -7531,6 +7561,11 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 	}
 	acc := &testErrorAccumulator{}
 	p.captureMu.Lock()
+	if sameUnreadToken(w, token) {
+		p.captureMu.Unlock()
+		return
+	}
+	w.activeToken = token
 	// Misses made with no test's window open — or into a window its test's
 	// GetMockErrors already read (the degenerate path) — were made between
 	// tests. A window never read at all belongs to a test that can no longer

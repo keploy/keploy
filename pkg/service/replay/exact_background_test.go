@@ -148,7 +148,7 @@ func TestUnderTheSwitchAnUnmarkedSetSaysOnceItsCallsAreMatchedExactlyAndItsVaryi
 		{"unmarked, registered off", true, nil, new(false), 1, "using keploy enterprise"},
 		{"marked and enabled", true, []string{models.RecordedWithS12Routing}, new(true), 0, ""},
 		{"marked, none registered", true, []string{models.RecordedWithS12Routing}, nil, 0, ""},
-		{"unmarked, without the switch", false, nil, new(true), 1, "without --sync and with mapping on"},
+		{"unmarked, without the switch", false, nil, new(true), 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setSwitch(t, tc.on)

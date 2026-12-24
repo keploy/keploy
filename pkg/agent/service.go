@@ -1241,6 +1241,15 @@ type ExactWorkerReusableServer interface {
 	ServeExactWorkerReusable(names, reusable []string) error
 }
 
+// ExactWorkerRuleReusableServer extends ExactWorkerReusableServer to carry
+// user record.workerMocks rule entries (models.IsWorkerRuleEntry) separately
+// from curated-background entries: curated entries require the read-only
+// curation marker and non-delivery, whereas user worker-rule entries require
+// non-delivery only and still answer only exact matches.
+type ExactWorkerRuleReusableServer interface {
+	ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) error
+}
+
 // ExactBackgroundServer is implemented by a proxy that serves a test set's
 // background (its worker scope and its pool) by the background rules under
 // exact serving (models.RecordedWithS12Routing, replay.RegisterS12Serving):

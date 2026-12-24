@@ -554,7 +554,7 @@ func TestATestCaseTheAgentCannotBeginStopsTheSetBeforeItsViewIsServed(t *testing
 			t.Run(loop.name+"/"+tc.name, func(t *testing.T) {
 				h, vi := exactViewRun(t, nil, loop.streamed...)
 				logs := observeLog(h)
-				vi.failOpen = func(n int) bool { return n == tc.n }
+				vi.failOpen = func(n int) bool { return n >= tc.n }
 				if tc.beginOnly {
 					h.replayer.instrumentation = beginOnly{prInstr: h.instr, v: vi}
 				}
@@ -581,7 +581,7 @@ func TestATestCaseTheAgentCannotBeginStopsTheSetBeforeItsViewIsServed(t *testing
 // too: no streamed test case is begun or served after it.
 func TestATestCaseTheMainLoopDidNotBeginStopsTheStreamingPass(t *testing.T) {
 	h, vi := exactViewRun(t, nil, "test-3")
-	vi.failOpen = func(n int) bool { return n == 1 }
+	vi.failOpen = func(n int) bool { return n >= 1 }
 	status := h.run(t)
 	events := vi.trace()
 	if !hasEvent(events, "begin-failed") {
@@ -617,7 +617,7 @@ func TestACaptureCallTheComposeStacksHaltFailsIsTheAppsHalt(t *testing.T) {
 			// left them: the set's tests fire.
 			vi.loaded = len(h.mocks.filtered)
 			logs := observeLog(h)
-			vi.failOpen = func(n int) bool { return n == 2 }
+			vi.failOpen = func(n int) bool { return n >= 2 }
 			vi.openErr = errors.New("dial tcp 172.18.0.3:8086: connect: connection refused")
 			// A compose stack is kept across sets: the set is served
 			// (runServing), as keploy runs a compose app's sets.
@@ -701,9 +701,47 @@ func TestACaptureWindowTheAgentDoesNotOpenIsBestEffortWithoutTheSwitch(t *testin
 			opens = append(opens, e)
 		}
 	}
-	if want := []string{"begin-failed"}; strings.Join(opens, " ") != strings.Join(want, " ") {
+	if want := []string{"begin-failed", "begin-failed"}; strings.Join(opens, " ") != strings.Join(want, " ") {
 		t.Errorf("the capture calls were %v; want %v: %v", opens, want, events)
 	}
+}
+
+// A single transient failure when opening a test case's capture window is
+// retried once before the set is stopped, so one blip does not fail the set.
+func TestOpenTestErrorCaptureRetriesOnceOnTransientFailure(t *testing.T) {
+	h := newPartialRunHarness(t, 3, 0)
+	// Fail once on begin (call 1) and once on continue for test-2 (call 3);
+	// the immediate retry succeeds in both cases.
+	vi := &viewInstr{prInstr: h.instr, failOpen: func(call int) bool { return call == 1 || call == 3 }}
+	h.replayer.instrumentation = vi
+	status := h.run(t)
+	events := vi.trace()
+	if status != models.TestSetStatusPassed {
+		t.Fatalf("the set reported %q; want %q: %v", status, models.TestSetStatusPassed, events)
+	}
+	if got := len(h.report.results); got != 3 {
+		t.Fatalf("recorded %d test results; want 3: %v", got, events)
+	}
+
+	t.Run("does not retry when context is already canceled", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		h2 := newPartialRunHarness(t, 1, 0)
+		calls := 0
+		vi2 := &viewInstr{prInstr: h2.instr, failOpen: func(int) bool {
+			calls++
+			return true
+		}}
+		h2.replayer.instrumentation = vi2
+		opened := false
+		err := h2.replayer.openTestErrorCapture(canceledCtx, &exactPlan{}, &opened, "test-1")
+		if err == nil {
+			t.Fatal("expected error with canceled context, got nil")
+		}
+		if calls != 1 {
+			t.Fatalf("openTestErrorCapture called %d times on canceled context; want 1 (no retry)", calls)
+		}
+	})
 }
 
 // appliedThenFailed is an agent that installs test-1's own view and then

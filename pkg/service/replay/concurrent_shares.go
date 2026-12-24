@@ -1411,7 +1411,11 @@ func (r *Replayer) logShares(testSetID string, charged []string) {
 			zap.String("testSetID", testSetID), zap.Int("pinned", len(s.Pins)), zap.Int("moved", len(s.Moves)))
 	}
 	if len(charged) > 0 {
-		r.logger.Error("tests failed: keploy cannot tell which of the tests recorded together made some of their calls ("+provenswitch.Env+"=1); the report says why under unmatched_calls and unconsumed_mocks",
+		msg := "tests failed: keploy cannot tell which of the tests recorded together made some of their calls; the report says why under unmatched_calls and unconsumed_mocks"
+		if provenswitch.On() {
+			msg = "tests failed: keploy cannot tell which of the tests recorded together made some of their calls (" + provenswitch.Env + "=1); the report says why under unmatched_calls and unconsumed_mocks"
+		}
+		r.logger.Error(msg,
 			zap.String("testSetID", testSetID), zap.Strings("tests", charged))
 	}
 }

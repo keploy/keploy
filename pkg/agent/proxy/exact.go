@@ -186,6 +186,10 @@ type exactView struct {
 	// mocks (ServeExactWorkerReusable): each may answer any number of test
 	// windows in the staging without being spent on the first window's consume.
 	reusableWorker map[string]struct{}
+	// reusableWorkerRules is, of worker, the user record.workerMocks rule
+	// entries (ServeExactWorkerReusableRules): each non-delivery mock may
+	// answer any number of test windows in the staging on exact match only.
+	reusableWorkerRules map[string]struct{}
 	// poolKey is the key of that slice: its stateful cursors are its own.
 	// winStart and winEnd are, on a test view, the test's recorded window
 	// (the staging's recorded windows, by its name), where its sequences
@@ -686,10 +690,11 @@ func (c *exactClaims) takenByOther(epoch uint64, name, test string) bool {
 // what ServeExactWorkerSkipped said of them: those that are a skipped test's
 // reads.
 type reachedWorker struct {
-	set          map[string]struct{}
-	order        map[string]int
-	skippedReads map[string]struct{}
-	reusable     map[string]struct{}
+	set           map[string]struct{}
+	order         map[string]int
+	skippedReads  map[string]struct{}
+	reusable      map[string]struct{}
+	reusableRules map[string]struct{}
 }
 
 // stagingNames is a set of mock names that belongs to one staging
@@ -1487,10 +1492,11 @@ func (v *exactView) spendsInTests(mk *models.Mock, windowed bool) bool {
 	return windowed && v.isWorker(mk.Name) && !v.isReusableWorkerMock(mk) && !mk.IsProtocolPhase()
 }
 
-// reusableInTests reports whether a consume of mk settled in v is a read-only
-// non-delivery curated-background mock (ServeExactWorkerReusable) answering
-// inside a test window: it records consumption without spending mk for other
-// test windows or deleting it from its tier.
+// reusableInTests reports whether a consume of mk settled in v is an eligible
+// reusable worker recording (read-only curated-background or non-delivery
+// record.workerMocks via ServeExactWorkerReusableRules) answering inside a
+// test window: it records consumption without spending mk for other test
+// windows or deleting it from its tier.
 func (v *exactView) reusableInTests(mk *models.Mock, windowed bool) bool {
 	return windowed && v.isReusableWorkerMock(mk) && !mk.IsProtocolPhase()
 }
@@ -3095,7 +3101,7 @@ func (m *MockManager) ServeExactWorker(names []string) {
 // misses as one more than the test recorded. A name of skipped that names
 // does not hold is no read of the worker scope.
 func (m *MockManager) ServeExactWorkerSkipped(names, skipped []string) {
-	m.setExactWorker(names, skipped, nil)
+	m.setExactWorker(names, skipped, nil, nil)
 }
 
 // ServeExactWorkerReusable is ServeExactWorker, with reusable those names of
@@ -3104,10 +3110,18 @@ func (m *MockManager) ServeExactWorkerSkipped(names, skipped []string) {
 // on the first window's consume. A name in reusable that names does not hold
 // is ignored.
 func (m *MockManager) ServeExactWorkerReusable(names, reusable []string) {
-	m.setExactWorker(names, nil, reusable)
+	m.setExactWorker(names, nil, reusable, nil)
 }
 
-func (m *MockManager) setExactWorker(names, skipped, reusable []string) {
+// ServeExactWorkerReusableRules is ServeExactWorkerReusable, with ruleReusable
+// those names of names marked by user record.workerMocks rules
+// (models.IsWorkerRuleEntry): each non-delivery mock may answer any number of
+// test windows in the staging on exact match only.
+func (m *MockManager) ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) {
+	m.setExactWorker(names, nil, curatedReusable, ruleReusable)
+}
+
+func (m *MockManager) setExactWorker(names, skipped, reusable, ruleReusable []string) {
 	m.enableTierNameIndexes()
 	set := make(map[string]struct{}, len(names))
 	order := make(map[string]int, len(names))
@@ -3132,7 +3146,13 @@ func (m *MockManager) setExactWorker(names, skipped, reusable []string) {
 			reus[n] = struct{}{}
 		}
 	}
-	m.exact.worker.Store(&reachedWorker{set: set, order: order, skippedReads: reads, reusable: reus})
+	rules := make(map[string]struct{}, len(ruleReusable))
+	for _, n := range ruleReusable {
+		if _, ok := set[n]; ok {
+			rules[n] = struct{}{}
+		}
+	}
+	m.exact.worker.Store(&reachedWorker{set: set, order: order, skippedReads: reads, reusable: reus, reusableRules: rules})
 }
 
 // installExact makes v the view, then tells every parser that keeps an index
@@ -3173,7 +3193,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	}
 	w := m.exact.worker.Load()
 	if w != nil {
-		v.worker, v.skippedReads, v.reusableWorker = w.set, w.skippedReads, w.reusable
+		v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules = w.set, w.skippedReads, w.reusable, w.reusableRules
 	}
 	// A test's view is never a staging's: a test opens once its set is staged.
 	v.staging = v.test == "" && m.exact.staging.Load()
@@ -3945,17 +3965,25 @@ func (v *exactView) isReusableWorker(name string) bool {
 	return ok
 }
 
-// isReusableWorkerMock reports whether mk is both named in reusableWorker
-// (ServeExactWorkerReusable) and safe to reuse across test windows: it must
-// carry the read-only curation marker (IsCuratedReadOnlyMock) and must not be
-// a broker message delivery (IsMessageDelivery). Curated entries lacking the
-// read-only marker or carrying a message delivery fail closed to one-shot
-// worker spending.
+// isReusableWorkerMock reports whether mk is safe to reuse across test windows:
+//   - a user worker-rule mock (reusableWorkerRules) must not be a broker
+//     message delivery (IsMessageDelivery);
+//   - a curated-background mock (reusableWorker) must carry the read-only
+//     curation marker (IsCuratedReadOnlyMock) and must not be a message
+//     delivery (CanServeCuratedAsSession).
+//
+// Any other mock fails closed to one-shot worker spending.
 func (v *exactView) isReusableWorkerMock(mk *models.Mock) bool {
-	if mk == nil || !v.isReusableWorker(mk.Name) {
+	if mk == nil || models.IsMessageDelivery(mk) {
 		return false
 	}
-	return models.CanServeCuratedAsSession(mk)
+	if _, ok := v.reusableWorkerRules[mk.Name]; ok {
+		return true
+	}
+	if v.isReusableWorker(mk.Name) {
+		return models.IsCuratedReadOnlyMock(mk)
+	}
+	return false
 }
 
 // spentOutside reports whether name, a data-plane recording, was spent for

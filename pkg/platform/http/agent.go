@@ -5623,6 +5623,9 @@ func (a *AgentClient) openTestErrorCapture(ctx context.Context, carry bool) erro
 		return fmt.Errorf("failed to create request: %s", err.Error())
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := models.CaptureWindowToken(ctx); tok != "" {
+		req.Header.Set(models.CaptureWindowTokenHeader, tok)
+	}
 
 	res, err := doAgent(&a.client, req)
 	if err != nil {
@@ -6606,6 +6609,7 @@ func (a *AgentClient) PushScopeTableWithBackground(ctx context.Context, table ma
 		Series:       series,
 		Once:         once,
 		StartupRules: startupRules,
+		SessionCalls: models.DeclaredSessionCallsToHandFor(provenswitch.ExactMatching()),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal scope table: %w", err)

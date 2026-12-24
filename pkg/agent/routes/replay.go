@@ -147,15 +147,19 @@ func headerSafe(s string) string {
 // agent.Service interface stays unchanged.
 func (a *Agent) BeginTestErrorCapture(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	ctx := r.Context()
+	if tok := r.Header.Get(models.CaptureWindowTokenHeader); tok != "" {
+		ctx = models.WithCaptureWindowToken(ctx, tok)
+	}
 	var err error
 	if c, ok := a.svc.(interface {
 		ContinueTestErrorCapture(context.Context) error
 	}); ok && r.URL.Query().Get("carry") == "1" {
-		err = c.ContinueTestErrorCapture(r.Context())
+		err = c.ContinueTestErrorCapture(ctx)
 	} else if b, ok := a.svc.(interface {
 		BeginTestErrorCapture(context.Context) error
 	}); ok {
-		err = b.BeginTestErrorCapture(r.Context())
+		err = b.BeginTestErrorCapture(ctx)
 	}
 	if err != nil {
 		respondAgent(w, r, http.StatusInternalServerError, err)
