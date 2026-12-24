@@ -335,6 +335,7 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		opts.IsCredentialRotation = setIdx.SameTokenAnswerOrigin
 	}
 	opts.IsKnownRecordedValue = setIdx.InRecordedSet
+	opts.WasAnsweredBefore = setIdx.AnsweredBefore
 	return opts
 }
 
@@ -1008,12 +1009,12 @@ func indexMySQLMessage(ks *dynamicval.KnownSet, msg interface{}, isAnswer bool) 
 		}
 		addText(v.Query)
 		for _, p := range v.Parameters {
-			indexMySQLValue(ks, p.Value, isAnswer)
+			indexMySQLParamValue(ks, p, isAnswer)
 		}
 	case mysql.QueryPacket:
 		addText(v.Query)
 		for _, p := range v.Parameters {
-			indexMySQLValue(ks, p.Value, isAnswer)
+			indexMySQLParamValue(ks, p, isAnswer)
 		}
 	case *mysql.StmtPreparePacket:
 		if v != nil {
@@ -1026,14 +1027,17 @@ func indexMySQLMessage(ks *dynamicval.KnownSet, msg interface{}, isAnswer bool) 
 			return
 		}
 		for _, p := range v.Parameters {
-			indexMySQLValue(ks, p.Value, isAnswer)
+			indexMySQLParamValue(ks, p, isAnswer)
 		}
 	case mysql.StmtExecutePacket:
 		for _, p := range v.Parameters {
-			indexMySQLValue(ks, p.Value, isAnswer)
+			indexMySQLParamValue(ks, p, isAnswer)
 		}
 	case *mysql.StmtSendLongDataPacket:
 		if v != nil && len(v.Data) > 0 {
+			if len(v.Data) == 16 {
+				indexBinaryUUID16(ks, v.Data, 3, isAnswer)
+			}
 			addText(string(v.Data))
 		}
 	case *mysql.TextResultSet:
@@ -1044,8 +1048,25 @@ func indexMySQLMessage(ks *dynamicval.KnownSet, msg interface{}, isAnswer bool) 
 			if row == nil {
 				continue
 			}
-			for _, col := range row.Values {
-				indexMySQLValue(ks, col.Value, isAnswer)
+			for i, col := range row.Values {
+				var colDef *mysql.ColumnDefinition41
+				if i < len(v.Columns) {
+					colDef = v.Columns[i]
+				}
+				indexMySQLColumnValue(ks, col, colDef, isAnswer)
+			}
+		}
+	case mysql.TextResultSet:
+		for _, row := range v.Rows {
+			if row == nil {
+				continue
+			}
+			for i, col := range row.Values {
+				var colDef *mysql.ColumnDefinition41
+				if i < len(v.Columns) {
+					colDef = v.Columns[i]
+				}
+				indexMySQLColumnValue(ks, col, colDef, isAnswer)
 			}
 		}
 	case *mysql.BinaryProtocolResultSet:
@@ -1056,8 +1077,25 @@ func indexMySQLMessage(ks *dynamicval.KnownSet, msg interface{}, isAnswer bool) 
 			if row == nil {
 				continue
 			}
-			for _, col := range row.Values {
-				indexMySQLValue(ks, col.Value, isAnswer)
+			for i, col := range row.Values {
+				var colDef *mysql.ColumnDefinition41
+				if i < len(v.Columns) {
+					colDef = v.Columns[i]
+				}
+				indexMySQLColumnValue(ks, col, colDef, isAnswer)
+			}
+		}
+	case mysql.BinaryProtocolResultSet:
+		for _, row := range v.Rows {
+			if row == nil {
+				continue
+			}
+			for i, col := range row.Values {
+				var colDef *mysql.ColumnDefinition41
+				if i < len(v.Columns) {
+					colDef = v.Columns[i]
+				}
+				indexMySQLColumnValue(ks, col, colDef, isAnswer)
 			}
 		}
 	case *mysql.OKPacket:
@@ -1074,11 +1112,71 @@ func indexMySQLMessage(ks *dynamicval.KnownSet, msg interface{}, isAnswer bool) 
 	}
 }
 
-func indexMySQLValue(ks *dynamicval.KnownSet, val interface{}, isAnswer bool) {
-	if val == nil {
+func hasNonPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isMySQLBinaryFieldType(ft mysql.FieldType) bool {
+	switch ft {
+	case mysql.FieldTypeBLOB, mysql.FieldTypeTinyBLOB, mysql.FieldTypeMediumBLOB, mysql.FieldTypeLongBLOB,
+		mysql.FieldTypeBit, mysql.FieldTypeGeometry:
+		return true
+	}
+	return false
+}
+
+func isMySQLBinaryColumn(colEntry mysql.ColumnEntry, colDef *mysql.ColumnDefinition41) bool {
+	if isMySQLBinaryFieldType(colEntry.Type) {
+		return true
+	}
+	if colDef != nil {
+		// MySQL BINARY(16) / VARBINARY(16) sets BINARY_FLAG (128) and/or
+		// binary collation CharacterSet == 63.
+		if colDef.Flags&mysql.BINARY_FLAG != 0 || colDef.Flags&mysql.BLOB_FLAG != 0 || colDef.CharacterSet == 63 {
+			return true
+		}
+		if isMySQLBinaryFieldType(mysql.FieldType(colDef.Type)) {
+			return true
+		}
+	}
+	return false
+}
+
+func indexMySQLColumnValue(ks *dynamicval.KnownSet, colEntry mysql.ColumnEntry, colDef *mysql.ColumnDefinition41, isAnswer bool) {
+	if colEntry.Value == nil {
 		return
 	}
-	indexAnyDecoded(ks, val, isAnswer, 0)
+	if s, ok := colEntry.Value.(string); ok {
+		// MySQL binary/text row decoders store BINARY(16)/VARBINARY(16)/BLOB
+		// cells as a Go string (and YAML !!binary decodes into interface{} as a
+		// Go string). Index any 16-byte string in a binary column or containing
+		// non-printable bytes as a 16-byte UUID.
+		if len(s) == 16 && (isMySQLBinaryColumn(colEntry, colDef) || hasNonPrintableASCII(s)) {
+			indexBinaryUUID16(ks, []byte(s), 3, isAnswer)
+		}
+	}
+	indexAnyDecoded(ks, colEntry.Value, isAnswer, 0)
+}
+
+func indexMySQLParamValue(ks *dynamicval.KnownSet, p mysql.Parameter, isAnswer bool) {
+	if p.Value == nil {
+		return
+	}
+	if s, ok := p.Value.(string); ok {
+		// COM_STMT_EXECUTE stores ASCII length-encoded strings verbatim and
+		// non-ASCII bytes (including BINARY(16) UUIDs) as base64 text.
+		if len(s) == 16 && (isMySQLBinaryFieldType(mysql.FieldType(p.Type)) || hasNonPrintableASCII(s)) {
+			indexBinaryUUID16(ks, []byte(s), 3, isAnswer)
+		} else if raw, okDec := decodeBase64Exact16(s); okDec {
+			indexBinaryUUID16(ks, raw, 3, isAnswer)
+		}
+	}
+	indexAnyDecoded(ks, p.Value, isAnswer, 0)
 }
 
 func indexPostgresV3(reqKS, respKS *dynamicval.KnownSet, pg3 *models.PostgresV3Spec) {
@@ -1164,6 +1262,9 @@ func indexAnyDecoded(ks *dynamicval.KnownSet, v interface{}, isAnswer bool, dept
 		// recorded timestamps never panic or poison KnownSet.
 		return
 	case string:
+		if len(x) == 16 && hasNonPrintableASCII(x) {
+			indexBinaryUUID16(ks, []byte(x), 3, isAnswer)
+		}
 		addScalar(x)
 		indexMongoBinaryUUIDs(ks, x, isAnswer)
 		return

@@ -43,6 +43,11 @@ const (
 //     recorded answers also record hash(token) -> hash(endpointKey) so callers
 //     can allow rotation from the same token call while refusing cross-tenant
 //     swaps.
+type respTimeSpan struct {
+	firstStart int64 // earliest ReqOrder of any non-echoed answer carrying h (0 if untimed)
+	firstEnd   int64 // earliest RespOrder of any non-echoed answer carrying h
+}
+
 type KnownSet struct {
 	// Mutable build-time tables (guarded by mu; cleared on Freeze to release
 	// map overhead). Once frozen is stored true, all read methods take the
@@ -52,16 +57,18 @@ type KnownSet struct {
 	firstMockHash  map[uint64]uint64
 	tokenEndpoints map[uint64]uint64
 	firstReqOrder  map[uint64]int64
-	firstRespOrder map[uint64]int64
+	firstRespOrder map[uint64]respTimeSpan
 	mergeSeq       int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
-	frozen        atomic.Bool
-	outsideHashes []uint64
-	recordHashes  []uint64
-	sharedHashes  []uint64
-	tokenKeys     []uint64
-	tokenVals     []uint64
+	frozen         atomic.Bool
+	outsideHashes  []uint64
+	recordHashes   []uint64
+	sharedHashes   []uint64
+	tokenKeys      []uint64
+	tokenVals      []uint64
+	respStartKeys  []uint64
+	respStartNanos []int64
 }
 
 // NewKnownSet returns an empty mutable KnownSet.
@@ -159,10 +166,25 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 			}
 			if f&originBitOutside != 0 {
 				if s.firstRespOrder == nil {
-					s.firstRespOrder = make(map[uint64]int64, len(respSet.flags))
+					s.firstRespOrder = make(map[uint64]respTimeSpan, len(respSet.flags))
 				}
-				if prev, exists := s.firstRespOrder[h]; !exists || respOrder < prev {
-					s.firstRespOrder[h] = respOrder
+				var startOrd int64
+				if reqOrder > 0 {
+					startOrd = reqOrder
+				}
+				if prev, exists := s.firstRespOrder[h]; !exists {
+					s.firstRespOrder[h] = respTimeSpan{
+						firstStart: startOrd,
+						firstEnd:   respOrder,
+					}
+				} else {
+					if respOrder < prev.firstEnd {
+						prev.firstEnd = respOrder
+					}
+					if startOrd > 0 && (prev.firstStart == 0 || startOrd < prev.firstStart) {
+						prev.firstStart = startOrd
+					}
+					s.firstRespOrder[h] = prev
 				}
 			}
 		}
@@ -192,12 +214,12 @@ func (s *KnownSet) isHashOutsideMutableLocked(h uint64) bool {
 	if s.flags[h]&originBitOutside != 0 {
 		return true
 	}
-	respOrd, hasResp := s.firstRespOrder[h]
+	respSpan, hasResp := s.firstRespOrder[h]
 	if !hasResp {
 		return false
 	}
 	reqOrd, hasReq := s.firstReqOrder[h]
-	return !hasReq || respOrd < reqOrd
+	return !hasReq || respSpan.firstEnd < reqOrd
 }
 
 // Freeze compacts the KnownSet into sorted, pointer-free []uint64 slices and
@@ -219,15 +241,45 @@ func (s *KnownSet) Freeze() {
 	outside := make([]uint64, 0, outsideCap)
 	recorded := make([]uint64, 0, len(s.flags))
 	var shared []uint64
+	type respStartEntry struct {
+		h     uint64
+		start int64
+	}
+	var respStarts []respStartEntry
 	for h, f := range s.flags {
-		if s.isHashOutsideMutableLocked(h) {
+		isOut := s.isHashOutsideMutableLocked(h)
+		if isOut {
 			outside = append(outside, h)
+		} else if span, hasResp := s.firstRespOrder[h]; hasResp && span.firstStart > 0 {
+			// Retain earliest non-echoed answer request start ONLY for hashes
+			// that are not already FromOutside (Create-List-Use and in-flight
+			// stream overlap), keeping retained memory overhead at 0 bytes on
+			// normal sets.
+			respStarts = append(respStarts, respStartEntry{h: h, start: span.firstStart})
 		}
 		if f&originBitRecorded != 0 {
 			recorded = append(recorded, h)
 		}
 		if f&originBitLegacyShared != 0 {
 			shared = append(shared, h)
+		}
+	}
+
+	if len(respStarts) > 0 {
+		slices.SortFunc(respStarts, func(a, b respStartEntry) int {
+			if a.h < b.h {
+				return -1
+			}
+			if a.h > b.h {
+				return 1
+			}
+			return 0
+		})
+		s.respStartKeys = make([]uint64, len(respStarts))
+		s.respStartNanos = make([]int64, len(respStarts))
+		for i, e := range respStarts {
+			s.respStartKeys[i] = e.h
+			s.respStartNanos[i] = e.start
 		}
 	}
 
@@ -549,6 +601,55 @@ func (s *KnownSet) AddRecordedTokensFromText(mockName, text string) {
 	extractKnownTokens(text, true, func(tok string) {
 		s.AddRecorded(mockName, tok)
 	})
+}
+
+// AnsweredBefore reports whether v (or its canonical dashless UUID form)
+// appeared in a non-echoed recorded answer whose request started at or before
+// at (covering both Create-List-Use and in-flight stream overlap). Values that
+// are already FromOutside are handled first by IsKnownValue; AnsweredBefore
+// tracks non-outside values so normal sets retain zero extra memory after Freeze.
+func (s *KnownSet) AnsweredBefore(v string, at time.Time) bool {
+	if s == nil || at.IsZero() {
+		return false
+	}
+	atNano := at.UnixNano()
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
+	}
+	if s.frozen.Load() {
+		if idx, found := slices.BinarySearch(s.respStartKeys, h); found && s.respStartNanos[idx] <= atNano {
+			return true
+		}
+		if hasCanon {
+			if idx, found := slices.BinarySearch(s.respStartKeys, canonical); found && s.respStartNanos[idx] <= atNano {
+				return true
+			}
+		}
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if idx, found := slices.BinarySearch(s.respStartKeys, h); found && s.respStartNanos[idx] <= atNano {
+			return true
+		}
+		if hasCanon {
+			if idx, found := slices.BinarySearch(s.respStartKeys, canonical); found && s.respStartNanos[idx] <= atNano {
+				return true
+			}
+		}
+		return false
+	}
+	if span, exists := s.firstRespOrder[h]; exists && span.firstStart > 0 && span.firstStart <= atNano {
+		return true
+	}
+	if hasCanon {
+		if span, exists := s.firstRespOrder[canonical]; exists && span.firstStart > 0 && span.firstStart <= atNano {
+			return true
+		}
+	}
+	return false
 }
 
 // FromOutside reports whether v (or its canonical dashless UUID form) appeared

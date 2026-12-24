@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"runtime"
 	"strings"
@@ -13,8 +14,10 @@ import (
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire/phase/query/rowscols"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
@@ -1107,6 +1110,13 @@ func TestOriginIndex_DiskMocks20kRealistic2KB_SpeedAndPeakMemory(t *testing.T) {
 		toMiB(basePeakInuse), toMiB(originPeakInuse), peakInuseRatio,
 		toMiB(indexRetained), outsideHashes, recordedHashes)
 
+	const maxPeakRatio = 1.10
+	if peakAllocRatio > maxPeakRatio || peakInuseRatio > maxPeakRatio {
+		t.Fatalf("origin index peak memory exceeded %.2fx ceiling: alloc_ratio=%.2fx inuse_ratio=%.2fx (base_alloc=%.2fMiB origin_alloc=%.2fMiB base_inuse=%.2fMiB origin_inuse=%.2fMiB)",
+			maxPeakRatio, peakAllocRatio, peakInuseRatio,
+			toMiB(basePeakAlloc), toMiB(originPeakAlloc), toMiB(basePeakInuse), toMiB(originPeakInuse))
+	}
+
 	// Verify per-set cache drops old entry when the set ends (ResetForReplaySession).
 	genBeforeReset := mm.RecordedSetGen()
 	mm.ResetForReplaySession()
@@ -1115,5 +1125,447 @@ func TestOriginIndex_DiskMocks20kRealistic2KB_SpeedAndPeakMemory(t *testing.T) {
 	}
 	if droppedIdx, _, droppedOK := integrations.DynamicValOriginIndex(mm); droppedIdx != nil || droppedOK {
 		t.Fatalf("ResetForReplaySession did not drop cached origin index (idx=%v ok=%v)", droppedIdx != nil, droppedOK)
+	}
+}
+
+// roundTripYAMLToDiskMocksAndManager writes mocks to real YAML on disk via
+// mockdb.New, reads them back via GetTestSetMocks, loads them into DiskMocks,
+// and stages them onto a real MockManager so tests prove recorder -> YAML ->
+// DiskMocks -> MockManager without test doubles.
+func roundTripYAMLToDiskMocksAndManager(t *testing.T, mocks []*models.Mock) (*MockManager, []*models.Mock, func()) {
+	t.Helper()
+	ctx := context.Background()
+	logger := zap.NewNop()
+	dir := t.TempDir()
+	ym := mockdb.New(logger, dir, "mocks")
+	for _, mk := range mocks {
+		if mk.Version == "" {
+			mk.Version = models.Version("api.keploy.io/v1beta2")
+		}
+		if err := ym.InsertMock(ctx, mk, "test-set-real"); err != nil {
+			t.Fatalf("InsertMock(%s): %v", mk.Name, err)
+		}
+	}
+	reloaded, err := ym.GetTestSetMocks(ctx, "test-set-real", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("GetTestSetMocks: %v", err)
+	}
+	all := append(reloaded.Filtered, reloaded.Unfiltered...)
+	if len(all) != len(mocks) {
+		t.Fatalf("YAML round-trip count mismatch: got %d, want %d", len(all), len(mocks))
+	}
+	dm, err := NewDiskMocks(logger)
+	if err != nil {
+		t.Fatalf("NewDiskMocks: %v", err)
+	}
+	for _, mk := range all {
+		if err := dm.Add(mk); err != nil {
+			_ = dm.Close()
+			t.Fatalf("dm.Add(%s): %v", mk.Name, err)
+		}
+	}
+	dm.Finalize()
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), logger)
+	mm.SetRecordedAll(dm.RangeAll)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, time.Now())
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	return mm, all, func() {
+		mm.Close()
+		_ = dm.Close()
+	}
+}
+
+// TestOriginIndex_RealStore_Point2_TimeOrder_CreateListUse_AndStreamOverlap
+// proves Point 2 + Decisions 4 & 5 through real YAML -> DiskMocks -> MockManager.
+func TestOriginIndex_RealStore_Point2_TimeOrder_CreateListUse_AndStreamOverlap(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	u1 := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c11"
+	u1Live := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d22"
+	u2 := "c5a0e43a-7b2d-4e5c-a13f-4f8a1c2d6e33"
+	u2Live := "d6b1f54b-6c1e-4d4d-b24a-5a9b2d3e7f44"
+	uStream := "e7c2065c-5d0f-4c3e-935b-6bac3e4f8055"
+
+	mocks := []*models.Mock{
+		// POST-then-GET (U1 minted at T+1s, listed by GET at T+10s, reused in POST /pay at T+11s).
+		{
+			Name: "http-t1-create-u1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(1*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://svc/orders", Body: `{"id":"` + u1 + `"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 201, Body: `{"id":"` + u1 + `"}`},
+			},
+		},
+		{
+			Name: "http-t10-list-u1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(10 * time.Second),
+				ResTimestampMock: t0.Add(10*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://svc/orders"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"items":[{"id":"` + u1 + `"}]}`},
+			},
+		},
+		{
+			Name: "http-t11-pay-u1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(11 * time.Second),
+				ResTimestampMock: t0.Add(11*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://svc/pay", Body: `{"order_id":"` + u1 + `"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+		// GET-then-POST (U2 returned by GET at T+1s, sent by POST at T+10s -> FromOutside=true).
+		{
+			Name: "http-t1-get-u2", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(1*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://svc/accounts"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"acct":"` + u2 + `"}`},
+			},
+		},
+		{
+			Name: "http-t10-post-u2", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(10 * time.Second),
+				ResTimestampMock: t0.Add(10*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://svc/charge", Body: `{"acct":"` + u2 + `"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+		// SSE stream overlap (T+0s..T+30s emits U_stream; HTTP POST at T+5s forwards it).
+		{
+			Name: "http-sse-stream", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(30 * time.Second),
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://svc/stream"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "text/event-stream"},
+					StreamBody: []models.HTTPStreamChunk{{
+						Data: []models.HTTPStreamDataField{{Key: "data", Value: `{"event_id":"` + uStream + `"}`}},
+					}},
+				},
+			},
+		},
+		{
+			Name: "http-t5-forward-stream", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(5 * time.Second),
+				ResTimestampMock: t0.Add(5*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://svc/ack", Body: `{"event_id":"` + uStream + `"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+	}
+
+	mm, _, cleanup := roundTripYAMLToDiskMocksAndManager(t, mocks)
+	defer cleanup()
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+
+	baseOpts := integrations.DynamicValOptions(mm, time.Time{})
+	if baseOpts.IndexIncomplete {
+		t.Fatal("real-store Point 2: expected complete origin index")
+	}
+
+	// POST-then-GET at T+1s -> VerdictAppMinted.
+	optsCreate := baseOpts
+	optsCreate.RecordedAt = t0.Add(1 * time.Second)
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("id", u1, u1Live, optsCreate); v != dynamicval.VerdictAppMinted || k != dynamicval.KindUUID {
+		t.Fatalf("real-store POST-then-GET create got (%s, %s), want (app_minted, uuid)", v, k)
+	}
+
+	// Create-List-Use at T+11s -> VerdictUnclear.
+	optsUse := baseOpts
+	optsUse.RecordedAt = t0.Add(11 * time.Second)
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("order_id", u1, u1Live, optsUse); v != dynamicval.VerdictUnclear || k != dynamicval.KindNone {
+		t.Fatalf("real-store Create-List-Use got (%s, %s), want (unclear, none)", v, k)
+	}
+
+	// GET-then-POST -> VerdictDifferent (FromOutside=true).
+	optsGetThenPost := baseOpts
+	optsGetThenPost.RecordedAt = t0.Add(10 * time.Second)
+	if v, _, _ := dynamicval.MatchFieldValueVerdict("acct", u2, u2Live, optsGetThenPost); v != dynamicval.VerdictDifferent {
+		t.Fatalf("real-store GET-then-POST got %s, want different", v)
+	}
+
+	// SSE stream overlap at T+5s -> VerdictUnclear.
+	optsStream := baseOpts
+	optsStream.RecordedAt = t0.Add(5 * time.Second)
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("event_id", uStream, u1Live, optsStream); v != dynamicval.VerdictUnclear || k != dynamicval.KindNone {
+		t.Fatalf("real-store SSE stream overlap got (%s, %s), want (unclear, none)", v, k)
+	}
+}
+
+// TestOriginIndex_RealStore_Point3_UnreadableBodySkip_AndAWSChunked proves
+// Point 3 through real YAML -> DiskMocks -> MockManager:
+//   - aws-chunked S3 upload body survives YAML round-trip and is decoded cleanly
+//   - single deflate HTTP body + gRPC BodySkipped leave out ONLY those bodies,
+//     report them in opts.SkippedBodies, and keep healthy mocks indexed.
+func TestOriginIndex_RealStore_Point3_UnreadableBodySkip_AndAWSChunked(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	s3ReqUUID := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c77"
+	s3RespUUID := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d88"
+	goodReqUUID := "c5a0e43a-7b2d-4e5c-a13f-4f8a1c2d6e99"
+	goodAnsUUID := "d6b1f54b-6c1e-4d4d-b24a-5a9b2d3e7f99"
+	liveFresh := "2f7c9a64-1e8b-4a35-9d12-6e4b8c0f3a75"
+
+	part1 := `{"upload_id":"` + s3ReqUUID + `",`
+	part2 := `"bucket":"assets"}`
+	awsChunkedBody := fmt.Sprintf("%x;chunk-signature=deadbeef01\r\n%s\r\n%x;chunk-signature=deadbeef02\r\n%s\r\n0;chunk-signature=deadbeef03\r\n\r\n",
+		len(part1), part1, len(part2), part2)
+
+	mocks := []*models.Mock{
+		{
+			Name: "real-s3-aws-chunked", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(5 * time.Millisecond),
+				HTTPReq: &models.HTTPReq{
+					Method:        "PUT",
+					URL:           "https://s3.us-east-1.amazonaws.com/assets/doc.json",
+					Header:        map[string]string{"Content-Encoding": "aws-chunked"},
+					Body:          awsChunkedBody,
+					BodyUndecoded: true,
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"etag_ref":"` + s3RespUUID + `"}`},
+			},
+		},
+		{
+			Name: "real-deflate-post", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(1*time.Second + 5*time.Millisecond),
+				HTTPReq: &models.HTTPReq{
+					Method:        "POST",
+					URL:           "https://collector.example.com/ingest",
+					Header:        map[string]string{"Content-Encoding": "deflate"},
+					Body:          "compressed-opaque-bytes",
+					BodyUndecoded: true,
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 202, Body: `{"accepted":true}`},
+			},
+		},
+		{
+			Name: "real-healthy-order", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(2 * time.Second),
+				ResTimestampMock: t0.Add(2*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://svc/orders", Body: `{"client_id":"` + goodReqUUID + `"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 201, Body: `{"server_id":"` + goodAnsUUID + `"}`},
+			},
+		},
+	}
+
+	mm, reloaded, cleanup := roundTripYAMLToDiskMocksAndManager(t, mocks)
+	defer cleanup()
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+
+	var deflateName string
+	for _, mk := range reloaded {
+		if mk.Spec.HTTPReq != nil && mk.Spec.HTTPReq.Header["Content-Encoding"] == "deflate" {
+			deflateName = mk.Name
+		}
+	}
+	if deflateName == "" {
+		t.Fatal("real-store Point 3: reloaded deflate mock not found")
+	}
+
+	opts := integrations.DynamicValOptions(mm, t0.Add(2*time.Second))
+	if opts.IndexIncomplete {
+		t.Fatal("real-store Point 3: single deflate body must not mark IndexIncomplete=true")
+	}
+	if len(opts.SkippedBodies) != 1 || opts.SkippedBodies[0] != deflateName {
+		t.Fatalf("real-store Point 3: expected SkippedBodies=[%s], got %v", deflateName, opts.SkippedBodies)
+	}
+	if !opts.IsKnownRecordedValue(s3ReqUUID) || opts.IsKnownValue(s3ReqUUID) {
+		t.Fatalf("real-store Point 3: aws-chunked req UUID %s wrong classification: rec=%v out=%v",
+			s3ReqUUID, opts.IsKnownRecordedValue(s3ReqUUID), opts.IsKnownValue(s3ReqUUID))
+	}
+	if !opts.IsKnownValue(s3RespUUID) || !opts.IsKnownValue(goodAnsUUID) {
+		t.Fatalf("real-store Point 3: healthy response UUIDs lost: s3=%v good=%v",
+			opts.IsKnownValue(s3RespUUID), opts.IsKnownValue(goodAnsUUID))
+	}
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("client_id", goodReqUUID, liveFresh, opts); v != dynamicval.VerdictAppMinted || k != dynamicval.KindUUID {
+		t.Fatalf("real-store Point 3: healthy app-minted UUID got (%s, %s), want (app_minted, uuid)", v, k)
+	}
+}
+
+// TestOriginIndex_RealStore_Point6_MySQLBinary16Decode_MongoBinary_JWT_Base64JSON
+// proves Finding 1 & Point 6 through the REAL recorder -> YAML -> DiskMocks ->
+// MockManager pipeline:
+//   - MySQL BINARY(16) row built via real rowscols.DecodeBinaryRow (Go strings)
+//   - COM_STMT_EXECUTE base64 16-byte parameter written to YAML (!!binary)
+//     and read back via mockdb -> DiskMocks -> MockManager
+//   - Mongo $binary subtype 04 & subtype 03
+//   - Inbound JWT & base64 JSON
+//   - Swapping buyer_id -> seller_id in an HTTP call is REFUSED (VerdictDifferent).
+func TestOriginIndex_RealStore_Point6_MySQLBinary16Decode_MongoBinary_JWT_Base64JSON(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	uuidBuyer := "11223344-5566-4777-8888-99aabbccddee"
+	uuidSeller := "22334455-6677-4888-9999-aabbccddeeff"
+	uuidExecParam := "31323334-3536-4738-9a3b-3c3d3e3f4041"
+	uuidMongo04 := "44556677-8899-4aaa-bbbb-ccddeeff0011"
+	uuidMongo03CS := "55667788-99aa-4bbb-8ccc-ddeeff001122"
+	uuidJWTSub := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c11"
+	uuidPubSub := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d22"
+
+	buyerBytes := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x77, 0x88, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	sellerBytes := []byte{0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x48, 0x88, 0x99, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	execParamBytes := []byte{0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x47, 0x38, 0x9a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41}
+
+	cols := []*mysql.ColumnDefinition41{
+		{Name: "buyer_id", Type: byte(mysql.FieldTypeString), Flags: mysql.BINARY_FLAG, CharacterSet: 63, ColumnLength: 16},
+		{Name: "seller_id", Type: byte(mysql.FieldTypeString), Flags: mysql.BINARY_FLAG, CharacterSet: 63, ColumnLength: 16},
+	}
+	rowBody := make([]byte, 0, 1+1+2*17)
+	rowBody = append(rowBody, 0x00, 0x00)
+	rowBody = append(rowBody, 16)
+	rowBody = append(rowBody, buyerBytes...)
+	rowBody = append(rowBody, 16)
+	rowBody = append(rowBody, sellerBytes...)
+	rawRow := make([]byte, 4, 4+len(rowBody))
+	rawRow[0] = byte(len(rowBody))
+	rawRow[1] = byte(len(rowBody) >> 8)
+	rawRow[2] = byte(len(rowBody) >> 16)
+	rawRow[3] = 1
+	rawRow = append(rawRow, rowBody...)
+
+	binRow, _, err := rowscols.DecodeBinaryRow(context.Background(), zap.NewNop(), rawRow, cols)
+	if err != nil {
+		t.Fatalf("DecodeBinaryRow: %v", err)
+	}
+	if _, ok := binRow.Values[0].Value.(string); !ok {
+		t.Fatalf("DecodeBinaryRow expected Go string, got %T", binRow.Values[0].Value)
+	}
+
+	mongo04B64 := base64.StdEncoding.EncodeToString([]byte{0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x4a, 0xaa, 0xbb, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11})
+	mongo03CSB64 := base64.StdEncoding.EncodeToString([]byte{0x88, 0x77, 0x66, 0x55, 0xaa, 0x99, 0xbb, 0x4b, 0x8c, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22})
+
+	jwtHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	jwtPay := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"` + uuidJWTSub + `"}`))
+	pubsubB64 := base64.StdEncoding.EncodeToString([]byte(`{"order_id":"` + uuidPubSub + `"}`))
+
+	mocks := []*models.Mock{
+		{
+			Name: "real-mysql-binary16", Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(5 * time.Millisecond),
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_EXECUTE"},
+						Message: &mysql.StmtExecutePacket{
+							Status:            mysql.COM_STMT_EXECUTE,
+							StatementID:       1,
+							ParameterCount:    1,
+							NewParamsBindFlag: 1,
+							Parameters: []mysql.Parameter{{
+								Type:  uint16(mysql.FieldTypeString),
+								Value: base64.StdEncoding.EncodeToString(execParamBytes),
+							}},
+						},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: string(mysql.Binary)},
+						Message: &mysql.BinaryProtocolResultSet{
+							ColumnCount: 2,
+							Columns:     cols,
+							Rows:        []*mysql.BinaryRow{binRow},
+							FinalResponse: &mysql.GenericResponse{
+								Data: []byte{0x05, 0x00, 0x00, 0x05, 0xfe, 0x00, 0x00, 0x02, 0x00},
+								Type: "EOF",
+							},
+						},
+					},
+				}},
+			},
+		},
+		{
+			Name: "real-mongo-binary-uuid", Kind: models.Mongo,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(1*time.Second + 5*time.Millisecond),
+				MongoRequests: []models.MongoRequest{{
+					Header:  &models.MongoHeader{Opcode: 2013},
+					Message: &models.MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"find":"wallets","$db":"app"} }`}},
+				}},
+				MongoResponses: []models.MongoResponse{{
+					Header: &models.MongoHeader{Opcode: 2013},
+					Message: &models.MongoOpMessage{
+						Sections: []string{
+							`{ SectionSingle msg: {"cursor":{"firstBatch":[{"id4":{"$binary":{"base64":"` + mongo04B64 + `","subType":"04"}}},{"id3":{"$binary":{"base64":"` + mongo03CSB64 + `","subType":"03"}}}]},"ok":1} }`,
+						},
+					},
+				}},
+			},
+		},
+		{
+			Name: "real-http-jwt-and-base64json", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(2 * time.Second),
+				ResTimestampMock: t0.Add(2*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://svc/auth"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Body:       `{"token":"` + jwtHdr + `.` + jwtPay + `.sig123456","push":"` + pubsubB64 + `"}`,
+				},
+			},
+		},
+	}
+
+	mm, _, cleanup := roundTripYAMLToDiskMocksAndManager(t, mocks)
+	defer cleanup()
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+
+	opts := integrations.DynamicValOptions(mm, t0.Add(5*time.Second))
+	if opts.IndexIncomplete {
+		t.Fatal("real-store Point 6: expected complete origin index")
+	}
+	for _, item := range []struct{ label, val string }{
+		{"MySQL BINARY(16) buyer_id after YAML round-trip", uuidBuyer},
+		{"MySQL BINARY(16) seller_id after YAML round-trip", uuidSeller},
+		{"Mongo $binary subtype 04 after YAML round-trip", uuidMongo04},
+		{"Mongo $binary subtype 03 C# after YAML round-trip", uuidMongo03CS},
+		{"JWT sub after YAML round-trip", uuidJWTSub},
+		{"Base64 JSON order_id after YAML round-trip", uuidPubSub},
+	} {
+		if !opts.IsKnownValue(item.val) {
+			t.Fatalf("real-store Point 6: %s (%s) missed in FromOutside", item.label, item.val)
+		}
+	}
+	if !opts.IsKnownRecordedValue(uuidExecParam) {
+		t.Fatalf("real-store Point 6: MySQL EXECUTE base64 param (%s) missed in InRecordedSet", uuidExecParam)
+	}
+
+	// Exact Finding 1 scenario: swapping MySQL BINARY(16) buyer_id -> seller_id in
+	// an HTTP call MUST return VerdictDifferent (refused)!
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("buyer_id", uuidBuyer, uuidSeller, opts); v != dynamicval.VerdictDifferent || k != dynamicval.KindNone {
+		t.Fatalf("real-store Finding 1: swapping buyer_id -> seller_id got (%s, %s), want (different, none)", v, k)
+	}
+	if _, ok := dynamicval.MatchValue(uuidBuyer, uuidSeller, opts); ok {
+		t.Fatal("real-store Finding 1: MatchValue allowed swapping MySQL BINARY(16) buyer_id -> seller_id")
 	}
 }

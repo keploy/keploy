@@ -1,6 +1,7 @@
 package integrations
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire/phase/query/rowscols"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/models/postgres"
+	"go.uber.org/zap"
 )
 
 type stubOriginDB struct {
@@ -2170,6 +2173,8 @@ func TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys
 	uuidC := "c5a0e43a-7b2d-4e5c-a13f-4f8a1c2d6e33"
 	uuidBuyer := "11223344-5566-4777-8888-99aabbccddee"
 	uuidSeller := "22334455-6677-4888-9999-aabbccddeeff"
+	uuidExecParam := "31323334-3536-4738-9a3b-3c3d3e3f4041"
+	uuidASCIIBin := "41424344-4546-4748-494a-4b4c4d4e4f50"
 	uuidPGArray := "33445566-7788-4999-aaaa-bbccddeeff00"
 	uuidMongo04 := "44556677-8899-4aaa-bbbb-ccddeeff0011"
 	uuidMongo03CS := "55667788-99aa-4bbb-8ccc-ddeeff001122"
@@ -2178,8 +2183,39 @@ func TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys
 	uuidMapKey := "8899aabb-ccdd-4eee-bfff-001122334455"
 
 	buyerBytes := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x77, 0x88, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
-	sellerArr := [16]byte{0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x48, 0x88, 0x99, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	sellerBytes := []byte{0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x48, 0x88, 0x99, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	execParamBytes := []byte{0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x47, 0x38, 0x9a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41}
+	asciiBinBytes := []byte("ABCDEFGHIJKLMNOP") // all printable ASCII in a BINARY(16) column
 	pgArrElem := [16]byte{0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x49, 0x99, 0xaa, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00}
+
+	// Build a REAL MySQL BinaryRow using rowscols.DecodeBinaryRow so the cell
+	// types are genuine recorder Go strings (not synthetic []byte/[16]byte).
+	binCols := []*mysql.ColumnDefinition41{
+		{Name: "buyer_id", Type: byte(mysql.FieldTypeString), Flags: mysql.BINARY_FLAG, CharacterSet: 63, ColumnLength: 16},
+		{Name: "seller_id", Type: byte(mysql.FieldTypeString), Flags: mysql.BINARY_FLAG, CharacterSet: 63, ColumnLength: 16},
+		{Name: "ascii_id", Type: byte(mysql.FieldTypeString), Flags: mysql.BINARY_FLAG, CharacterSet: 63, ColumnLength: 16},
+	}
+	rowBody := make([]byte, 0, 1+1+3*17)
+	rowBody = append(rowBody, 0x00, 0x00) // OK header + 1-byte null bitmap (3 cols, no NULLs)
+	rowBody = append(rowBody, 16)
+	rowBody = append(rowBody, buyerBytes...)
+	rowBody = append(rowBody, 16)
+	rowBody = append(rowBody, sellerBytes...)
+	rowBody = append(rowBody, 16)
+	rowBody = append(rowBody, asciiBinBytes...)
+	rawRowPkt := make([]byte, 4, 4+len(rowBody))
+	rawRowPkt[0] = byte(len(rowBody))
+	rawRowPkt[1] = byte(len(rowBody) >> 8)
+	rawRowPkt[2] = byte(len(rowBody) >> 16)
+	rawRowPkt[3] = 1
+	rawRowPkt = append(rawRowPkt, rowBody...)
+	decodedBinRow, _, err := rowscols.DecodeBinaryRow(context.Background(), zap.NewNop(), rawRowPkt, binCols)
+	if err != nil {
+		t.Fatalf("DecodeBinaryRow: %v", err)
+	}
+	if _, ok := decodedBinRow.Values[0].Value.(string); !ok {
+		t.Fatalf("expected DecodeBinaryRow to produce Go string, got %T", decodedBinRow.Values[0].Value)
+	}
 
 	// Mongo subtype 04 (RFC 4122 big-endian).
 	mongo04Raw := []byte{0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x4a, 0xaa, 0xbb, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11}
@@ -2201,22 +2237,27 @@ func TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys
 	inb.Freeze()
 
 	db := newExactOriginDB(
-		// MySQL BINARY(16) buyer ([]byte len 16) & seller ([16]byte).
+		// MySQL BINARY(16) row produced by real DecodeBinaryRow (Go string cells)
+		// + COM_STMT_EXECUTE base64-encoded non-ASCII 16-byte parameter.
 		&models.Mock{
 			Name: "mysql-binary16", Kind: models.MySQL,
 			Spec: models.MockSpec{
 				MySQLRequests: []mysql.Request{{
-					PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "SELECT buyer_id, seller_id FROM trades"}},
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.StmtExecutePacket{
+							StatementID: 1,
+							Parameters: []mysql.Parameter{{
+								Type:  uint16(mysql.FieldTypeString),
+								Value: base64.StdEncoding.EncodeToString(execParamBytes),
+							}},
+						},
+					},
 				}},
 				MySQLResponses: []mysql.Response{{
 					PacketBundle: mysql.PacketBundle{
 						Message: &mysql.BinaryProtocolResultSet{
-							Rows: []*mysql.BinaryRow{{
-								Values: []mysql.ColumnEntry{
-									{Name: "buyer_id", Value: buyerBytes},
-									{Name: "seller_id", Value: sellerArr},
-								},
-							}},
+							Columns: binCols,
+							Rows:    []*mysql.BinaryRow{decodedBinRow},
 						},
 					},
 				}},
@@ -2287,8 +2328,9 @@ func TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys
 		{"inbound JWT sub", uuidA},
 		{"inbound JWT tenant_id", uuidB},
 		{"Pub/Sub base64 JSON order_id", uuidC},
-		{"MySQL BINARY(16) []byte buyer", uuidBuyer},
-		{"MySQL BINARY(16) [16]byte seller", uuidSeller},
+		{"MySQL BINARY(16) DecodeBinaryRow string buyer", uuidBuyer},
+		{"MySQL BINARY(16) DecodeBinaryRow string seller", uuidSeller},
+		{"MySQL BINARY(16) all-ASCII printable binary column", uuidASCIIBin},
 		{"Postgres uuid[] [][16]byte", uuidPGArray},
 		{"Mongo $binary subtype 04", uuidMongo04},
 		{"Mongo $binary subtype 03 C# byte-swapped", uuidMongo03CS},
@@ -2301,16 +2343,164 @@ func TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys
 			t.Fatalf("%s (%s) missed in FromOutside", item.label, item.val)
 		}
 	}
+	if !opts.IsKnownRecordedValue(uuidExecParam) {
+		t.Fatalf("MySQL EXECUTE base64 BINARY(16) parameter (%s) missed in InRecordedSet", uuidExecParam)
+	}
 
-	// Swaps must all be refused by MatchValue.
-	if _, ok := dynamicval.MatchValue(uuidB, uuidA, opts); ok {
-		t.Fatal("swapping inbound JWT tenant_id for sub must be refused")
+	// Swaps must all be refused as VerdictDifferent.
+	if v, _, _ := dynamicval.MatchValueVerdict(uuidB, uuidA, opts); v != dynamicval.VerdictDifferent {
+		t.Fatalf("swapping inbound JWT tenant_id for sub must return VerdictDifferent, got %s", v)
 	}
-	if _, ok := dynamicval.MatchValue(uuidBuyer, uuidSeller, opts); ok {
-		t.Fatal("swapping MySQL BINARY(16) buyer for seller must be refused")
+	if v, _, _ := dynamicval.MatchValueVerdict(uuidBuyer, uuidSeller, opts); v != dynamicval.VerdictDifferent {
+		t.Fatalf("swapping MySQL BINARY(16) buyer for seller must return VerdictDifferent, got %s", v)
 	}
-	if _, ok := dynamicval.MatchValue(uuidMongo04, uuidMongo03CS, opts); ok {
-		t.Fatal("swapping Mongo $binary subtype 04 for subtype 03 UUID must be refused")
+	if v, _, _ := dynamicval.MatchValueVerdict(uuidMongo04, uuidMongo03CS, opts); v != dynamicval.VerdictDifferent {
+		t.Fatalf("swapping Mongo $binary subtype 04 for subtype 03 UUID must return VerdictDifferent, got %s", v)
+	}
+	if v, _, _ := dynamicval.MatchValueVerdict("99999999-8888-4777-8666-555555555555", uuidExecParam, opts); v != dynamicval.VerdictDifferent {
+		t.Fatalf("swapping MySQL EXECUTE base64 BINARY(16) recorded param on live side must return VerdictDifferent, got %s", v)
+	}
+}
+
+// TestOriginIndex_Decision4And5_CreateListUse_AndStreamOverlap proves Decisions 4 & 5
+// through DynamicValOptions:
+//   - Create -> List -> Use: Test 1 INSERT (U1 at T+1s) -> Test 2 SELECT returns
+//     U1 (T+10s) -> Test 2 payment POST sends U1 (T+11s), live sends fresh U2:
+//   - Test 1 INSERT (RecordedAt=T+1s) -> VerdictAppMinted
+//   - Test 2 payment POST (RecordedAt=T+11s) -> VerdictUnclear (NOT AppMinted)
+//   - Stream overlap: SSE stream (T+0s..T+30s) emits U_stream, HTTP call at T+5s
+//     sends U_stream -> VerdictUnclear (NOT AppMinted)
+//   - Same-mock echo: POST (T+0s..T+10ms) sends U_post and echoes U_post in its
+//     own response -> VerdictAppMinted.
+func TestOriginIndex_Decision4And5_CreateListUse_AndStreamOverlap(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	u1 := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c11"
+	u2 := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d22"
+	uStream := "c5a0e43a-7b2d-4e5c-a13f-4f8a1c2d6e33"
+	uPostEcho := "d6b1f54b-6c1e-4d4d-b24a-5a9b2d3e7f44"
+
+	db := newExactOriginDB(
+		// Test 1 INSERT mints U1 at T+1s.
+		&models.Mock{
+			Name: "t1-insert-u1", Kind: models.MySQL,
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(1*time.Second + 5*time.Millisecond),
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "INSERT INTO orders (id) VALUES ('" + u1 + "')"}},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.OKPacket{AffectedRows: 1}},
+				}},
+			},
+		},
+		// Test 2 SELECT lists U1 at T+10s.
+		&models.Mock{
+			Name: "t2-select-u1", Kind: models.MySQL,
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0.Add(10 * time.Second),
+				ResTimestampMock: t0.Add(10*time.Second + 5*time.Millisecond),
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{Message: &mysql.QueryPacket{Query: "SELECT id FROM orders"}},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.TextResultSet{
+							Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Value: u1}}}},
+						},
+					},
+				}},
+			},
+		},
+		// Test 2 payment POST sends U1 at T+11s.
+		&models.Mock{
+			Name: "t2-pay-u1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0.Add(11 * time.Second),
+				ResTimestampMock: t0.Add(11*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://svc/pay", Body: `{"order_id":"` + u1 + `"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+		// Open SSE stream (T+0s..T+30s) emitting U_stream.
+		&models.Mock{
+			Name: "sse-stream", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(30 * time.Second),
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://svc/events"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "text/event-stream"},
+					StreamBody: []models.HTTPStreamChunk{{
+						Data: []models.HTTPStreamDataField{{Key: "data", Value: `{"event_id":"` + uStream + `"}`}},
+					}},
+				},
+			},
+		},
+		// Outgoing HTTP call at T+5s while SSE stream is still open, forwarding U_stream.
+		&models.Mock{
+			Name: "http-during-stream", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0.Add(5 * time.Second),
+				ResTimestampMock: t0.Add(5*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://svc/ack", Body: `{"event_id":"` + uStream + `"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+		// Normal POST echoing its own newly-minted ID at T+0s..T+10ms.
+		&models.Mock{
+			Name: "post-echo-own-id", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(10 * time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://svc/items", Body: `{"id":"` + uPostEcho + `"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 201, Body: `{"id":"` + uPostEcho + `"}`},
+			},
+		},
+	)
+	db.appClock = func(time.Time) (time.Time, bool) { return now, true }
+
+	// Parser pattern: build baseOpts ONCE with zero RecordedAt, copy per candidate.
+	baseOpts := DynamicValOptions(db, time.Time{})
+	if baseOpts.IndexIncomplete {
+		t.Fatal("expected complete origin index")
+	}
+
+	// 1. Test 1 INSERT (T+1s) -> VerdictAppMinted.
+	optsCreate := baseOpts
+	optsCreate.RecordedAt = t0.Add(1 * time.Second)
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("id", u1, u2, optsCreate); v != dynamicval.VerdictAppMinted || k != dynamicval.KindUUID {
+		t.Fatalf("Test 1 INSERT got (%s, %s), want (app_minted, uuid)", v, k)
+	}
+
+	// 2. Test 2 payment POST (T+11s, after SELECT at T+10s) -> VerdictUnclear!
+	optsPay := baseOpts
+	optsPay.RecordedAt = t0.Add(11 * time.Second)
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("order_id", u1, u2, optsPay); v != dynamicval.VerdictUnclear || k != dynamicval.KindNone {
+		t.Fatalf("Create-List-Use Test 2 POST /pay got (%s, %s), want (unclear, none)", v, k)
+	}
+	if _, ok := dynamicval.MatchValue(u1, u2, optsPay); ok {
+		t.Fatal("legacy MatchValue must return false for Create-List-Use")
+	}
+
+	// 3. HTTP call during open SSE stream (T+5s overlaps T+0s..T+30s) -> VerdictUnclear!
+	optsStream := baseOpts
+	optsStream.RecordedAt = t0.Add(5 * time.Second)
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("event_id", uStream, u2, optsStream); v != dynamicval.VerdictUnclear || k != dynamicval.KindNone {
+		t.Fatalf("SSE stream overlap got (%s, %s), want (unclear, none)", v, k)
+	}
+	if _, ok := dynamicval.MatchValue(uStream, u2, optsStream); ok {
+		t.Fatal("legacy MatchValue must return false for SSE stream overlap")
+	}
+
+	// 4. Normal POST echoing its own minted ID (T+0s..T+10ms) -> VerdictAppMinted!
+	optsEcho := baseOpts
+	optsEcho.RecordedAt = t0
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("id", uPostEcho, u2, optsEcho); v != dynamicval.VerdictAppMinted || k != dynamicval.KindUUID {
+		t.Fatalf("same-mock echo POST got (%s, %s), want (app_minted, uuid)", v, k)
 	}
 }
 

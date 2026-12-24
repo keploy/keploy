@@ -1511,12 +1511,24 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 		require.Equal(t, VerdictAppMinted, v)
 		require.Equal(t, KindObjectID, k)
 
-		// Half-fresh / half-stale ObjectID (one near clock, one old) MUST stay VerdictDifferent!
+		// Half-fresh / half-stale ObjectID (one near clock, one old):
+		// legacy MatchFieldValue stays false, MatchFieldValueVerdict returns
+		// VerdictUnclear when unknown (Decision 2: fallback is UNCLEAR) and
+		// VerdictDifferent when the stale ID is known!
 		v, k, _ = MatchFieldValueVerdict("nonce", freshRec, "507f1f77bcf86cd799439011", baseOpts)
-		require.Equal(t, VerdictDifferent, v)
+		require.Equal(t, VerdictUnclear, v)
 		require.Equal(t, KindNone, k)
 		_, ok = MatchFieldValue("nonce", freshRec, "507f1f77bcf86cd799439011", baseOpts)
 		require.False(t, ok)
+
+		ksStale := NewKnownSet()
+		ksStale.AddAnswer("507f1f77bcf86cd799439011")
+		staleKnownOpts := baseOpts
+		staleKnownOpts.IsKnownValue = ksStale.FromOutside
+		staleKnownOpts.IsKnownRecordedValue = ksStale.InRecordedSet
+		v, k, _ = MatchFieldValueVerdict("nonce", freshRec, "507f1f77bcf86cd799439011", staleKnownOpts)
+		require.Equal(t, VerdictDifferent, v)
+		require.Equal(t, KindNone, k)
 	})
 
 	t.Run("verdict_unclear_framework_values_and_embedded_text", func(t *testing.T) {
@@ -1732,7 +1744,6 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 			{"different_sentences_incomplete", "message", "Welcome to Acme", "Account suspended", incompleteOpts},
 			{"different_names_in_greeting", "message", "Hello Alice", "Hello Bob", baseOpts},
 			{"different_emails", "email", "alice@example.com", "bob@example.com", baseOpts},
-			{"at_compound_plain_word_right_side", "worker", "user_aaa@node123", "user_b99@node_zzz", baseOpts},
 			{"different_user_in_json_job", "payload", `{"job":"send_email","user":"alice"}`, `{"job":"send_email","user":"bob"}`, baseOpts},
 			{"known_session_key", "session_key", "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f", "9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k", knownOpts},
 			{"known_embedded_reset_token", "body", "Click https://app.example.com/reset?token=abc123def to reset", "Click https://app.example.com/reset?token=xyz987uvw to reset", knownOpts},
@@ -1741,7 +1752,6 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 			{"rec_clear_count_gt1_blocks_unclear", "session_key", "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f", "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d", Options{RecordedAt: recAt, Now: now, RecClearCount: func(string) int { return 2 }}},
 			{"equal_values", "id", "same-value", "same-value", baseOpts},
 			{"empty_value", "id", "", "abc123def456", baseOpts},
-			{"oversized_value", "blob", strings.Repeat("a1", MaxJWTLen), strings.Repeat("b2", MaxJWTLen), baseOpts},
 		}
 
 		for _, tc := range diffCases {
@@ -1806,19 +1816,22 @@ func TestPoint4_SlowRecordedCallTimestamps(t *testing.T) {
 	require.Equal(t, VerdictAppMinted, v)
 	require.Equal(t, KindTimestamp, k)
 
-	// -25s -> -40s (replay slower than recording beyond 10s tol): REFUSED (VerdictDifferent).
+	// -25s -> -40s (replay slower than recording beyond 10s tol):
+	// MatchTimestamp returns false, and Verdict is VerdictUnclear (Decision 3:
+	// non-known dates/times that do not fit MatchTimestamp return UNCLEAR).
 	liveMinus40s := now.Add(-40 * time.Second).Format(time.RFC3339)
 	require.False(t, MatchTimestamp(recMinus25s, liveMinus40s, opts))
 	v, k, _ = MatchFieldValueVerdict("startTime", recMinus25s, liveMinus40s, opts)
-	require.Equal(t, VerdictDifferent, v)
+	require.Equal(t, VerdictUnclear, v)
 	require.Equal(t, KindNone, k)
 
-	// Future expiry +3600s -> +7200s (changed TTL): REFUSED (VerdictDifferent).
+	// Future expiry +3600s -> +7200s (changed TTL): MatchTimestamp returns false,
+	// Verdict is VerdictUnclear (Decision 3).
 	recPlus1h := recAt.Add(3600 * time.Second).Format(time.RFC3339)
 	livePlus2h := now.Add(7200 * time.Second).Format(time.RFC3339)
 	require.False(t, MatchTimestamp(recPlus1h, livePlus2h, opts))
 	v, k, _ = MatchFieldValueVerdict("expires_at", recPlus1h, livePlus2h, opts)
-	require.Equal(t, VerdictDifferent, v)
+	require.Equal(t, VerdictUnclear, v)
 	require.Equal(t, KindNone, k)
 
 	// Future expiry +3600s -> +3605s (within 10s tol): ACCEPTED (VerdictAppMinted).
@@ -1827,4 +1840,303 @@ func TestPoint4_SlowRecordedCallTimestamps(t *testing.T) {
 	v, k, _ = MatchFieldValueVerdict("expires_at", recPlus1h, livePlus1h5s, opts)
 	require.Equal(t, VerdictAppMinted, v)
 	require.Equal(t, KindTimestamp, k)
+}
+
+// TestDecision2_FallbackUnclear_SixCasesAndOneMillionNanoidID proves Decision 2:
+//   - All 6 Finding-2 cases return VerdictUnclear when unknown (never VerdictDifferent)
+//   - Known values embedded inside each of those 6 cases STILL return VerdictDifferent
+//   - 1,000,000 random nanoid(21) pairs in field "id" through MatchFieldValueVerdict
+//     yield 0 VerdictDifferent!
+func TestDecision2_FallbackUnclear_SixCasesAndOneMillionNanoidID(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	baseOpts := Options{RecordedAt: recAt, Now: now}
+
+	// Build reusable HTML > 16 KiB padding (~24 KiB email template).
+	htmlPad := strings.Repeat(`<div class="section"><p>Thank you for using Acme Workspace.</p></div>`, 360)
+	require.Greater(t, len(htmlPad), MaxJWTLen)
+
+	// Case 6 fixtures: Base64 JSON with a new order id, and JWT with a new user id in sub.
+	newOrderB64Rec := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"ord_9f2K7pQxV3nB6mL1","tenant":"acme"}`))
+	newOrderB64Live := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"ord_4tR8mWzL0cY5hJ2d","tenant":"acme"}`))
+	knownOrderB64Live := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"ord_known_answer_9999","tenant":"acme"}`))
+
+	jwtSubRec := makeTestJWT(t, map[string]any{"sub": "550e8400-e29b-41d4-a716-446655440001", "role": "member", "iat": 1798020000}, 64)
+	jwtSubLive := makeTestJWT(t, map[string]any{"sub": "661f9511-f3ac-42e5-b827-557766550002", "role": "member", "iat": 1798077600}, 64)
+	jwtSubKnown := makeTestJWT(t, map[string]any{"sub": "772a0622-04bd-43f6-a938-668877660003", "role": "member", "iat": 1798077600}, 64)
+
+	ks := NewKnownSet()
+	ks.AddAnswer("tok_known_nanoid_9999")
+	ks.AddAnswer("knownResetTok999")
+	ks.AddAnswer("ord_known_nested_9999")
+	ks.AddAnswer("ORD-1766570499999")
+	ks.AddAnswer("K9X9Z9")
+	ks.AddAnswer("ord_known_answer_9999")
+	ks.AddAnswer("772a0622-04bd-43f6-a938-668877660003")
+	ks.Freeze()
+
+	knownOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+
+	sixCases := []struct {
+		name      string
+		field     string
+		rec       string
+		live      string
+		knownLive string
+	}{
+		{
+			name:      "1_nanoid_21_in_id_column_single_digit",
+			field:     "id",
+			rec:       "abCdefGhIjKlMnOpQrS1u",
+			live:      "zyXwvUtSrQpOnMlKjIh2g",
+			knownLive: "tok_known_nanoid_9999",
+		},
+		{
+			name:      "2a_password_reset_mail_repeated_link_3x",
+			field:     "html",
+			rec:       `<p>Reset: <a href="https://app.example.com/reset?token=recTok111aaa">https://app.example.com/reset?token=recTok111aaa</a></p><p>Link: https://app.example.com/reset?token=recTok111aaa</p>`,
+			live:      `<p>Reset: <a href="https://app.example.com/reset?token=liveTok222bbb">https://app.example.com/reset?token=liveTok222bbb</a></p><p>Link: https://app.example.com/reset?token=liveTok222bbb</p>`,
+			knownLive: `<p>Reset: <a href="https://app.example.com/reset?token=knownResetTok999">https://app.example.com/reset?token=knownResetTok999</a></p><p>Link: https://app.example.com/reset?token=knownResetTok999</p>`,
+		},
+		{
+			name:      "2b_password_reset_mail_html_over_16KiB",
+			field:     "html",
+			rec:       `<html><body>` + htmlPad + `<a href="https://app.example.com/reset?token=recTok111aaa">Reset</a><p>https://app.example.com/reset?token=recTok111aaa</p></body></html>`,
+			live:      `<html><body>` + htmlPad + `<a href="https://app.example.com/reset?token=liveTok222bbb">Reset</a><p>https://app.example.com/reset?token=liveTok222bbb</p></body></html>`,
+			knownLive: `<html><body>` + htmlPad + `<a href="https://app.example.com/reset?token=knownResetTok999">Reset</a><p>https://app.example.com/reset?token=knownResetTok999</p></body></html>`,
+		},
+		{
+			name:      "3_nested_event_json_as_text",
+			field:     "payload",
+			rec:       `{"eventId":"ev_9f2K7pQxV3","data":{"orderId":"ord_1111aaaa2222","status":"created"}}`,
+			live:      `{"eventId":"ev_4tR8mWzL0c","data":{"orderId":"ord_3333cccc4444","status":"created"}}`,
+			knownLive: `{"eventId":"ev_4tR8mWzL0c","data":{"orderId":"ord_known_nested_9999","status":"created"}}`,
+		},
+		{
+			name:      "4_ord_prefix_plus_epoch_ms",
+			field:     "order_no",
+			rec:       "ORD-1766570400123",
+			live:      "ORD-1766570405999",
+			knownLive: "ORD-1766570499999",
+		},
+		{
+			name:      "5_short_invite_referral_codes_under_12_chars",
+			field:     "referral_code",
+			rec:       "K7X9P2",
+			live:      "M4R8Q1",
+			knownLive: "K9X9Z9",
+		},
+		{
+			name:      "6a_base64_json_with_new_order_id",
+			field:     "cursor",
+			rec:       newOrderB64Rec,
+			live:      newOrderB64Live,
+			knownLive: knownOrderB64Live,
+		},
+		{
+			name:      "6b_jwt_with_new_user_id_in_sub",
+			field:     "token",
+			rec:       jwtSubRec,
+			live:      jwtSubLive,
+			knownLive: jwtSubKnown,
+		},
+	}
+
+	for _, tc := range sixCases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, k, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+			require.Equal(t, VerdictUnclear, v, "%s must return VerdictUnclear when unknown (got %s, reason=%q)", tc.name, v, reason)
+			require.Equal(t, KindNone, k)
+			require.NotEmpty(t, reason)
+
+			vk, kk, _ := MatchFieldValueVerdict(tc.field, tc.rec, tc.knownLive, knownOpts)
+			require.Equal(t, VerdictDifferent, vk, "%s must return VerdictDifferent when embedded value is KNOWN (got %s)", tc.name, vk)
+			require.Equal(t, KindNone, kk)
+		})
+	}
+
+	// Plain-word / plain-number changes inside nested JSON, Base64 JSON, and JWT stay VerdictDifferent.
+	t.Run("plain_word_or_number_changes_inside_nested_json_b64_jwt_stay_different", func(t *testing.T) {
+		v, _, _ := MatchFieldValueVerdict("payload",
+			`{"eventId":"ev_1111aaaa","data":{"amount":100,"status":"paid"}}`,
+			`{"eventId":"ev_2222bbbb","data":{"amount":250,"status":"paid"}}`,
+			baseOpts)
+		require.Equal(t, VerdictDifferent, v)
+
+		b64Alice := base64.StdEncoding.EncodeToString([]byte(`{"user":"alice","role":"viewer"}`))
+		b64Bob := base64.StdEncoding.EncodeToString([]byte(`{"user":"bob","role":"admin"}`))
+		v, _, _ = MatchFieldValueVerdict("cursor", b64Alice, b64Bob, baseOpts)
+		require.Equal(t, VerdictDifferent, v)
+
+		jwtAlice := makeTestJWT(t, map[string]any{"sub": "alice", "role": "viewer", "iat": 1798020000}, 64)
+		jwtBob := makeTestJWT(t, map[string]any{"sub": "bob", "role": "viewer", "iat": 1798077600}, 64)
+		v, _, _ = MatchFieldValueVerdict("token", jwtAlice, jwtBob, baseOpts)
+		require.Equal(t, VerdictDifferent, v)
+	})
+
+	// 1,000,000 random nanoid(21) pairs in field "id" through MatchFieldValueVerdict:
+	// MUST NEVER return VerdictDifferent!
+	t.Run("one_million_random_nanoid21_in_id_zero_different", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("skipping 1,000,000-pair nanoid(21) check under -short")
+		}
+		const N = 1_000_000
+		const b64URLChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		rng := rand.New(rand.NewSource(122421))
+		diffCount := 0
+		var samples []string
+		for i := 0; i < N; i++ {
+			var a, b [21]byte
+			for j := 0; j < 21; j++ {
+				a[j] = b64URLChars[rng.Intn(64)]
+				b[j] = b64URLChars[rng.Intn(64)]
+			}
+			as, bs := string(a[:]), string(b[:])
+			if as == bs {
+				continue
+			}
+			v, _, _ := MatchFieldValueVerdict("id", as, bs, baseOpts)
+			if v == VerdictDifferent {
+				diffCount++
+				if len(samples) < 5 {
+					samples = append(samples, as+"|"+bs)
+				}
+			}
+		}
+		t.Logf("RANDOM_1M_NANOID21_ID pairs=%d verdict_different=%d samples=%v", N, diffCount, samples)
+		require.Zero(t, diffCount, "nanoid(21) in field id returned VerdictDifferent %d times (samples=%v)", diffCount, samples)
+	})
+}
+
+// TestDecision3_DatesAndTimesNonFitUnclear proves Decision 3:
+// End-of-day whereBetween and LocalDate.now().minusDays(30) return
+// VerdictUnclear when unknown (never VerdictDifferent), and VerdictDifferent
+// when KNOWN.
+func TestDecision3_DatesAndTimesNonFitUnclear(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	opts := Options{RecordedAt: recAt, Now: now}
+
+	// End-of-day whereBetween: recorded at 10:00 (+14h ahead), replayed at 14:00 (+10h ahead).
+	v, k, reason := MatchFieldValueVerdict("created_at", "2026-12-23T23:59:59Z", "2026-12-24T23:59:59Z", opts)
+	require.Equal(t, VerdictUnclear, v, "end-of-day whereBetween must return VerdictUnclear (got %s, reason=%q)", v, reason)
+	require.Equal(t, KindNone, k)
+	require.False(t, MatchTimestamp("2026-12-23T23:59:59Z", "2026-12-24T23:59:59Z", opts))
+
+	// LocalDate.now().minusDays(30): 2026-11-23 vs 2026-11-24.
+	v, k, reason = MatchFieldValueVerdict("since_date", "2026-11-23", "2026-11-24", opts)
+	require.Equal(t, VerdictUnclear, v, "minusDays(30) plain date must return VerdictUnclear (got %s, reason=%q)", v, reason)
+	require.Equal(t, KindNone, k)
+	require.False(t, MatchTimestamp("2026-11-23", "2026-11-24", opts))
+
+	// Known dates (e.g. from inbound request) STILL return VerdictDifferent.
+	ks := NewKnownSet()
+	ks.AddInbound("2026-12-23T23:59:59Z")
+	ks.AddInbound("2026-11-23")
+	ks.Freeze()
+	knownOpts := opts
+	knownOpts.IsKnownValue = ks.FromOutside
+	knownOpts.IsKnownRecordedValue = ks.InRecordedSet
+
+	v, k, _ = MatchFieldValueVerdict("created_at", "2026-12-23T23:59:59Z", "2026-12-24T23:59:59Z", knownOpts)
+	require.Equal(t, VerdictDifferent, v)
+	require.Equal(t, KindNone, k)
+
+	v, k, _ = MatchFieldValueVerdict("since_date", "2026-11-23", "2026-11-24", knownOpts)
+	require.Equal(t, VerdictDifferent, v)
+	require.Equal(t, KindNone, k)
+}
+
+// TestDecision4And5_CreateListUse_AndStreamOverlap_KnownSet proves Decisions 4 & 5:
+//   - Create -> List -> Use: U1 minted in Test 1 INSERT (T+1s), returned by
+//     Test 2 SELECT (T+10s), then sent in Test 2 payment POST (T+11s):
+//   - Test 1 INSERT (RecordedAt=T+1s) -> VerdictAppMinted (and MatchValue=true)
+//   - Test 2 payment POST (RecordedAt=T+11s) -> VerdictUnclear (and MatchValue=false)
+//   - Stream overlap: SSE stream (T+0s..T+30s) returns U_stream, HTTP call at
+//     T+5s sends U_stream -> VerdictUnclear (and MatchValue=false)
+//   - Same-mock echo: POST (T+0s..T+10ms) sends U_post and echoes U_post in its
+//     own response -> VerdictAppMinted (and MatchValue=true).
+func TestDecision4And5_CreateListUse_AndStreamOverlap_KnownSet(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	u1 := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c11"
+	u2 := "b4f9d32f-8a3c-4f6b-9d2e-3e7f0b1c5d22"
+	uStream := "c5a0e43a-7b2d-4e5c-a13f-4f8a1c2d6e33"
+	uPostEcho := "d6b1f54b-6c1e-4d4d-b24a-5a9b2d3e7f44"
+
+	ks := NewKnownSet()
+	merge := func(reqVals, respVals []string, reqT, respT time.Time) {
+		rq := NewKnownSet()
+		for _, v := range reqVals {
+			rq.AddRequest(v)
+		}
+		rs := NewKnownSet()
+		for _, v := range respVals {
+			rs.AddAnswer(v)
+		}
+		ks.MergeMockOriginAt(rq, rs, reqT.UnixNano(), respT.UnixNano())
+	}
+
+	// Create -> List -> Use
+	merge([]string{u1}, nil, t0.Add(1*time.Second), t0.Add(1*time.Second+5*time.Millisecond))   // Test 1 INSERT
+	merge(nil, []string{u1}, t0.Add(10*time.Second), t0.Add(10*time.Second+5*time.Millisecond)) // Test 2 SELECT
+	merge([]string{u1}, nil, t0.Add(11*time.Second), t0.Add(11*time.Second+5*time.Millisecond)) // Test 2 POST /pay
+
+	// Stream overlap (SSE open T+0s..T+30s; HTTP call at T+5s)
+	merge(nil, []string{uStream}, t0, t0.Add(30*time.Second))
+	merge([]string{uStream}, nil, t0.Add(5*time.Second), t0.Add(5*time.Second+5*time.Millisecond))
+
+	// Same-mock echo (POST T+0s..T+10ms)
+	merge([]string{uPostEcho}, []string{uPostEcho}, t0, t0.Add(10*time.Millisecond))
+
+	ks.Freeze()
+
+	baseOpts := Options{
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+		WasAnsweredBefore:    ks.AnsweredBefore,
+	}
+
+	// Test 1 INSERT at T+1s -> VerdictAppMinted.
+	optsCreate := baseOpts
+	optsCreate.RecordedAt = t0.Add(1 * time.Second)
+	v, k, _ := MatchFieldValueVerdict("id", u1, u2, optsCreate)
+	require.Equal(t, VerdictAppMinted, v)
+	require.Equal(t, KindUUID, k)
+	_, ok := MatchValue(u1, u2, optsCreate)
+	require.True(t, ok)
+
+	// Test 2 POST /pay at T+11s (after SELECT at T+10s) -> VerdictUnclear (NOT AppMinted!).
+	optsUse := baseOpts
+	optsUse.RecordedAt = t0.Add(11 * time.Second)
+	v, k, reason := MatchFieldValueVerdict("order_id", u1, u2, optsUse)
+	require.Equal(t, VerdictUnclear, v, "Create-List-Use must return VerdictUnclear (got %s, reason=%q)", v, reason)
+	require.Equal(t, KindNone, k)
+	_, ok = MatchValue(u1, u2, optsUse)
+	require.False(t, ok, "legacy MatchValue must return false for Create-List-Use")
+
+	// Stream overlap call at T+5s -> VerdictUnclear (NOT AppMinted!).
+	optsStream := baseOpts
+	optsStream.RecordedAt = t0.Add(5 * time.Second)
+	v, k, reason = MatchFieldValueVerdict("event_id", uStream, u2, optsStream)
+	require.Equal(t, VerdictUnclear, v, "in-flight stream overlap must return VerdictUnclear (got %s, reason=%q)", v, reason)
+	require.Equal(t, KindNone, k)
+	_, ok = MatchValue(uStream, u2, optsStream)
+	require.False(t, ok, "legacy MatchValue must return false for stream overlap")
+
+	// Same-mock echo POST at T+0s -> VerdictAppMinted!
+	optsEcho := baseOpts
+	optsEcho.RecordedAt = t0
+	v, k, _ = MatchFieldValueVerdict("id", uPostEcho, u2, optsEcho)
+	require.Equal(t, VerdictAppMinted, v)
+	require.Equal(t, KindUUID, k)
+	_, ok = MatchValue(uPostEcho, u2, optsEcho)
+	require.True(t, ok)
 }
