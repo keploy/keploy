@@ -23,7 +23,9 @@ import (
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/bodydigest"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
@@ -84,11 +86,158 @@ type dynamicValTestBindings struct {
 
 const maxLiveAnswerEntriesPerTest = 4096
 
+// canonicalRepeatRequestURI strips per-call AWS SigV4 presigned query signing
+// fields (date, signature, signed headers, expires, session token) and
+// replaces X-Amz-Credential with its stable caller identity so presigned URL
+// repeats compare caller identity rather than per-call signature text.
+func canonicalRepeatRequestURI(rawURI string) string {
+	if rawURI == "" || !strings.Contains(strings.ToLower(rawURI), "x-amz-credential=") {
+		return rawURI
+	}
+	qIdx := strings.IndexByte(rawURI, '?')
+	if qIdx < 0 {
+		return rawURI
+	}
+	base := rawURI[:qIdx]
+	rawQuery := rawURI[qIdx+1:]
+	frag := ""
+	if fIdx := strings.IndexByte(rawQuery, '#'); fIdx >= 0 {
+		frag = rawQuery[fIdx:]
+		rawQuery = rawQuery[:fIdx]
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return rawURI
+	}
+	id, kind := authid.IdentityFromQuery(q)
+	if kind != authid.KindSigV4 {
+		return rawURI
+	}
+	clean := make(url.Values, len(q))
+	for k, vs := range q {
+		switch strings.ToLower(k) {
+		case "x-amz-credential", "x-amz-date", "x-amz-signature",
+			"x-amz-security-token", "x-amz-signedheaders", "x-amz-expires":
+			continue
+		default:
+			clean[k] = vs
+		}
+	}
+	clean.Set("x-amz-authid", id)
+	return base + "?" + clean.Encode() + frag
+}
+
+func isMockHeaderNoiseMasked(m *models.Mock, raw string) bool {
+	if m == nil || raw == "" {
+		return false
+	}
+	if authid.IsMasked(raw) {
+		return true
+	}
+	if len(m.Noise) == 0 {
+		return false
+	}
+	k := newStrictKnown(m, strictNoise{}, nil)
+	return k.redacted(raw) || (k.values != nil && k.values.IsNoisyWithin(raw))
+}
+
+func classifyLiveRepeatIdentityHeader(lk, raw string, m *models.Mock) (id string, kind authid.Kind, rawTrimmed string) {
+	rawTrimmed = strings.TrimSpace(raw)
+	if rawTrimmed == "" {
+		return "", authid.KindUnknown, ""
+	}
+	if m != nil && isMockHeaderNoiseMasked(m, rawTrimmed) {
+		return "", authid.KindUnknown, rawTrimmed
+	}
+	id, kind = authid.Identity(rawTrimmed)
+	return id, kind, rawTrimmed
+}
+
+type repeatIdentityProfile struct {
+	known       map[string]string
+	unknown     map[string]string
+	unknownSig  string
+	unknownKeys string
+}
+
+func buildRecordedRepeatIdentityProfile(m *models.Mock) repeatIdentityProfile {
+	prof := repeatIdentityProfile{
+		known:   make(map[string]string),
+		unknown: make(map[string]string),
+	}
+	if m == nil || m.Spec.HTTPReq == nil {
+		return prof
+	}
+	hdr := m.Spec.HTTPReq.Header
+	hasSigV4 := false
+	for hk, v := range hdr {
+		if strings.EqualFold(strings.TrimSpace(hk), "authorization") {
+			if _, kind, _ := classifyLiveRepeatIdentityHeader("authorization", v, m); kind == authid.KindSigV4 {
+				hasSigV4 = true
+				break
+			}
+		}
+	}
+	if !hasSigV4 && strings.Contains(strings.ToLower(m.Spec.HTTPReq.URL), "x-amz-credential=") {
+		if _, kind := authid.IdentityFromURL(m.Spec.HTTPReq.URL); kind == authid.KindSigV4 {
+			hasSigV4 = true
+		}
+	}
+	for hk, v := range hdr {
+		lk := strings.ToLower(strings.TrimSpace(hk))
+		if !isColdCacheIdentityHeader(lk) {
+			continue
+		}
+		if hasSigV4 && lk == sigv4.SecurityTokenHeader {
+			continue
+		}
+		id, kind, rawTrimmed := classifyLiveRepeatIdentityHeader(lk, v, m)
+		if kind == authid.KindUnknown {
+			prof.unknown[lk] = rawTrimmed
+		} else {
+			prof.known[lk] = string(kind) + ":" + id
+		}
+	}
+	if len(prof.unknown) > 0 {
+		keys := make([]string, 0, len(prof.unknown))
+		for k := range prof.unknown {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var sigB, keyB strings.Builder
+		for _, k := range keys {
+			keyB.WriteString(k)
+			keyB.WriteByte(0)
+			sigB.WriteString(k)
+			sigB.WriteByte('=')
+			sigB.WriteString(prof.unknown[k])
+			sigB.WriteByte(0)
+		}
+		prof.unknownKeys = keyB.String()
+		prof.unknownSig = sigB.String()
+	}
+	return prof
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
 // liveCallRepeatKey hashes every part of the live HTTP request that identifies
-// "the same live call" for repeat tracking: method, destination, URI, request-
-// meaning headers (Range, X-Amz-Target, SOAPAction, X-HTTP-Method-Override,
-// Content-Range, X-Amz-Copy-Source, Content-Type media type), login/identity
-// headers, and body bytes, without retaining full request bodies in memory.
+// "the same live call" for repeat tracking: method, destination, canonical URI,
+// request-meaning headers (Range, X-Amz-Target, SOAPAction,
+// X-HTTP-Method-Override, Content-Range, X-Amz-Copy-Source, Content-Type media
+// type), stable caller identity from authid.Identity (never per-call
+// signatures, timestamps, nonces, or session tokens), and body bytes, without
+// retaining full request bodies in memory.
 func liveCallRepeatKey(input *req, live destination) ([32]byte, bool) {
 	var zero [32]byte
 	if input == nil {
@@ -102,25 +251,47 @@ func liveCallRepeatKey(input *req, live destination) ([32]byte, bool) {
 	writePart(input.method)
 	writePart(live.host)
 	writePart(live.key)
+	rawURI := ""
 	if input.url != nil {
-		writePart(input.url.RequestURI())
-	} else {
-		writePart("")
+		rawURI = input.url.RequestURI()
 	}
+	writePart(canonicalRepeatRequestURI(rawURI))
 	if len(input.header) > 0 {
+		hasSigV4 := false
+		for hk, vs := range input.header {
+			if strings.EqualFold(strings.TrimSpace(hk), "authorization") {
+				if _, kind := authid.Identity(strings.Join(vs, ",")); kind == authid.KindSigV4 {
+					hasSigV4 = true
+					break
+				}
+			}
+		}
+		if !hasSigV4 && strings.Contains(strings.ToLower(rawURI), "x-amz-credential=") {
+			if _, kind := authid.IdentityFromURL(rawURI); kind == authid.KindSigV4 {
+				hasSigV4 = true
+			}
+		}
 		keys := make([]string, 0, len(input.header))
 		normVals := make(map[string]string, len(input.header))
 		for hk, vs := range input.header {
 			lk := strings.ToLower(strings.TrimSpace(hk))
 			if models.IsRequestMeaningHeader(lk) {
-				val := strings.Join(vs, ",")
+				val := strings.TrimSpace(strings.Join(vs, ","))
 				if lk == "content-type" {
 					val = mediaTypeKey(val)
 				}
 				normVals["m:"+lk] = val
 				keys = append(keys, "m:"+lk)
 			} else if isColdCacheIdentityHeader(lk) {
-				normVals["l:"+lk] = strings.TrimSpace(strings.Join(vs, ","))
+				if hasSigV4 && lk == sigv4.SecurityTokenHeader {
+					continue
+				}
+				id, kind := authid.Identity(strings.Join(vs, ","))
+				if kind == authid.KindUnknown {
+					normVals["l:"+lk] = "unknown"
+				} else {
+					normVals["l:"+lk] = string(kind) + ":" + id
+				}
 				keys = append(keys, "l:"+lk)
 			}
 		}
@@ -137,54 +308,149 @@ func liveCallRepeatKey(input *req, live destination) ([32]byte, bool) {
 	return sum, true
 }
 
-// sameRecordedHTTPRequestForLiveRepeat reports whether a and b recorded the
-// same request (destination, method, URL, body bytes, request-meaning headers,
-// and login/identity headers), ignoring ephemeral non-meaning headers like
-// X-Request-Id or Traceparent that naturally differ between recorded polls.
-func sameRecordedHTTPRequestForLiveRepeat(a, b *models.Mock) bool {
+func sameRecordedHTTPRequestShapeForLiveRepeat(a, b *models.Mock) bool {
 	if a == nil || b == nil {
 		return false
 	}
 	if a == b {
 		return true
 	}
-	if !sameDestination(recordedDestination(a), recordedDestination(b)) {
+	ra, rb := a.Spec.HTTPReq, b.Spec.HTTPReq
+	if ra == nil || rb == nil || ra.Method != rb.Method {
 		return false
 	}
-	ra, rb := a.Spec.HTTPReq, b.Spec.HTTPReq
-	if ra == nil || rb == nil || ra.Method != rb.Method || ra.URL != rb.URL {
+	if canonicalRepeatRequestURI(ra.URL) != canonicalRepeatRequestURI(rb.URL) {
+		return false
+	}
+	if !sameDestination(recordedDestination(a), recordedDestination(b)) {
 		return false
 	}
 	if !bytes.Equal(recordedBody(ra), recordedBody(rb)) {
 		return false
 	}
-	collectKeyHeaders := func(hdr map[string]string) map[string]string {
+	collectMeaning := func(hdr map[string]string) map[string]string {
 		out := make(map[string]string)
 		for hk, v := range hdr {
 			lk := strings.ToLower(strings.TrimSpace(hk))
 			if models.IsRequestMeaningHeader(lk) {
 				if lk == "content-type" {
-					out["m:"+lk] = mediaTypeKey(v)
+					out[lk] = mediaTypeKey(v)
 				} else {
-					out["m:"+lk] = strings.TrimSpace(v)
+					out[lk] = strings.TrimSpace(v)
 				}
-			} else if isColdCacheIdentityHeader(lk) {
-				out["l:"+lk] = strings.TrimSpace(v)
 			}
 		}
 		return out
 	}
-	ha := collectKeyHeaders(ra.Header)
-	hb := collectKeyHeaders(rb.Header)
-	if len(ha) != len(hb) {
+	return stringMapsEqual(collectMeaning(ra.Header), collectMeaning(rb.Header))
+}
+
+// sameRecordedHTTPRequestForLiveRepeat reports whether a and b recorded the
+// same request (method, canonical URL, destination, body bytes, request-meaning
+// headers, and caller identity via authid.Identity or identical masked text),
+// ignoring ephemeral non-meaning headers like X-Request-Id or Traceparent and
+// per-call signing/temporal token fields that naturally differ between polls.
+func sameRecordedHTTPRequestForLiveRepeat(a, b *models.Mock) bool {
+	if !sameRecordedHTTPRequestShapeForLiveRepeat(a, b) {
 		return false
 	}
-	for k, va := range ha {
-		if vb, ok := hb[k]; !ok || va != vb {
-			return false
+	if a == b {
+		return true
+	}
+	pa := buildRecordedRepeatIdentityProfile(a)
+	pb := buildRecordedRepeatIdentityProfile(b)
+	return stringMapsEqual(pa.known, pb.known) && stringMapsEqual(pa.unknown, pb.unknown)
+}
+
+// selectNextUnusedLiveRepeatMock chooses the next unused own recording matching
+// prevRec in recorded order. When prevRec carries a masked or unreadable login
+// header (authid.KindUnknown), it prefers an unused own recording with the
+// exact same masked text first; only if NO two recordings of this request in
+// the set share the same masked text (indicating per-call changing signatures
+// or tokens under secret masking) does it advance to the next unused recording
+// in recorded order, so a fixed masked token of one user never crosses to
+// another user's recording.
+func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb) *models.Mock {
+	if prevRec == nil {
+		return nil
+	}
+	prevProf := buildRecordedRepeatIdentityProfile(prevRec)
+	var firstMaskedShape *models.Mock
+	for _, m := range pool {
+		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || integrations.InBackground(mockDb, m.Name) {
+			continue
+		}
+		if own != nil && !own(m) {
+			continue
+		}
+		if !sameRecordedHTTPRequestShapeForLiveRepeat(prevRec, m) {
+			continue
+		}
+		mp := buildRecordedRepeatIdentityProfile(m)
+		if !stringMapsEqual(prevProf.known, mp.known) {
+			continue
+		}
+		if stringMapsEqual(prevProf.unknown, mp.unknown) {
+			return m
+		}
+		if firstMaskedShape == nil && len(prevProf.unknown) > 0 && prevProf.unknownKeys == mp.unknownKeys {
+			firstMaskedShape = m
 		}
 	}
-	return true
+	if firstMaskedShape == nil || len(prevProf.unknown) == 0 {
+		return nil
+	}
+	// Check across all recordings of this request in the set (consumed + unused)
+	// whether any two distinct recordings share the same masked text.
+	seenMocks := make(map[*models.Mock]struct{}, 8)
+	seenMasked := make(map[string]struct{}, 8)
+	duplicateMasked := false
+	checkMock := func(cand *models.Mock) {
+		if duplicateMasked || cand == nil || cand.Spec.HTTPReq == nil {
+			return
+		}
+		if _, done := seenMocks[cand]; done {
+			return
+		}
+		seenMocks[cand] = struct{}{}
+		if !sameRecordedHTTPRequestShapeForLiveRepeat(prevRec, cand) {
+			return
+		}
+		cp := buildRecordedRepeatIdentityProfile(cand)
+		if !stringMapsEqual(prevProf.known, cp.known) || prevProf.unknownKeys != cp.unknownKeys {
+			return
+		}
+		if _, dup := seenMasked[cp.unknownSig]; dup {
+			duplicateMasked = true
+			return
+		}
+		seenMasked[cp.unknownSig] = struct{}{}
+	}
+	checkMock(prevRec)
+	for _, m := range pool {
+		if m == nil || hasVariables(m) || integrations.InBackground(mockDb, m.Name) {
+			continue
+		}
+		if own != nil && !own(m) {
+			continue
+		}
+		checkMock(m)
+	}
+	if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView {
+		for _, cm := range consumed {
+			if cm == nil || hasVariables(cm) {
+				continue
+			}
+			if own != nil && !own(cm) {
+				continue
+			}
+			checkMock(cm)
+		}
+	}
+	if duplicateMasked {
+		return nil
+	}
+	return firstMaskedShape
 }
 
 type dynamicBindingSnapshot struct {

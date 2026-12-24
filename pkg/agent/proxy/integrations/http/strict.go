@@ -16,6 +16,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
@@ -301,21 +302,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			// that answered it last time (in recorded order). Only if none is
 			// left is the call a repeat.
 			own := ownedBy(ctx)
-			var nextUnused *models.Mock
-			if prevEntry.rec != nil {
-				for _, m := range pool {
-					if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) || integrations.InBackground(mockDb, m.Name) {
-						continue
-					}
-					if own != nil && !own(m) {
-						continue
-					}
-					if sameRecordedHTTPRequestForLiveRepeat(prevEntry.rec, m) {
-						nextUnused = m
-						break
-					}
-				}
-			}
+			nextUnused := selectNextUnusedLiveRepeatMock(prevEntry.rec, pool, own, mockDb)
 			if nextUnused != nil {
 				claimCtx := ctx
 				if !provenswitch.On() && (input.method == "GET" || input.method == "HEAD") {
@@ -336,7 +323,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				}
 				return servedNext, nil, false, nil
 			}
-			if input.method == "GET" || input.method == "HEAD" {
+			if (input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered) {
 				return prevEntry.answered, nil, false, nil
 			}
 			if allowDynamic && !n.noiseStrict {
@@ -807,7 +794,7 @@ func isLoginHeaderExempt(m *models.Mock, k strictKnown, name, rv string, n stric
 	if k.learnedAt(path, "") || k.redacted(rv) || (k.values != nil && k.values.IsNoisyWithin(rv)) || len(k.claimsAt(path)) > 0 {
 		return true
 	}
-	if strings.Contains(rv, "[REDACTED]") {
+	if strings.Contains(rv, "[REDACTED]") || authid.IsMasked(rv) {
 		return true
 	}
 	return false

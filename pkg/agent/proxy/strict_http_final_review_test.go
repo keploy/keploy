@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -599,13 +600,15 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 		mEntOther.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_abc"
 		mEntOther.Noise = []string{`^REDACTED_abc$`}
 
-		// Two-user masked-login conflict: test-1 Alice and test-2 Bob both recorded
-		// GET /v1/me with Bearer [REDACTED] and DIFFERENT bodies -> test-3 must
-		// refuse (never serve Bob's data to Alice).
-		mMeAlice := makeDynHTTPMock("me-alice-masked", http.MethodGet, "ent.local", "/v1/me", "", "", `{"user":"alice"}`, recAt.Add(4*time.Second))
-		mMeAlice.Spec.HTTPReq.Header["Authorization"] = "Bearer [REDACTED]"
-		mMeBob := makeDynHTTPMock("me-bob-masked", http.MethodGet, "ent.local", "/v1/me", "", "", `{"user":"bob"}`, recAt.Add(11*time.Second))
-		mMeBob.Spec.HTTPReq.Header["Authorization"] = "Bearer [REDACTED]"
+		// Two masked logins of one user recorded in test-1 and test-2 (different
+		// per-call masked tokens): Unknown is not a second user, so a third test's
+		// cross-test cold-cache read must still be served.
+		mMeMasked1 := makeDynHTTPMock("me-masked-1", http.MethodGet, "ent.local", "/v1/me", "", "", `{"user":"alice","v":1}`, recAt.Add(4*time.Second))
+		mMeMasked1.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_tok1"
+		mMeMasked1.Noise = []string{`^REDACTED_tok1$`}
+		mMeMasked2 := makeDynHTTPMock("me-masked-2", http.MethodGet, "ent.local", "/v1/me", "", "", `{"user":"alice","v":2}`, recAt.Add(11*time.Second))
+		mMeMasked2.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_tok2"
+		mMeMasked2.Noise = []string{`^REDACTED_tok2$`}
 
 		mEntOwn1 := makeDynHTTPMock("ent-own-1", http.MethodGet, "ent.local", "/v1/health", "", "", `{"p":1}`, recAt.Add(16*time.Second))
 		mEntOwn2 := makeDynHTTPMock("ent-own-2", http.MethodGet, "ent.local", "/v1/ready", "", "", `{"p":2}`, recAt.Add(25*time.Second))
@@ -615,7 +618,7 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 			t.Fatalf("NewDiskMocksWithBudget 2: %v", err)
 		}
 		t.Cleanup(func() { _ = disk2.Close() })
-		for _, m := range []*models.Mock{mEntStart, mEntOther, mMeAlice, mMeBob, mEntOwn1, mEntOwn2} {
+		for _, m := range []*models.Mock{mEntStart, mEntOther, mMeMasked1, mMeMasked2, mEntOwn1, mEntOwn2} {
 			if err := disk2.Add(m); err != nil {
 				t.Fatalf("disk2.Add(%s): %v", m.Name, err)
 			}
@@ -634,16 +637,17 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 		})
 		mm2.SetColdCacheSource(disk2.RangeKeysMeta)
 		mm2.SetColdCacheOwners(map[string]string{
-			mEntOther.Name: "tc-ent-1",
-			mMeAlice.Name:  "tc-ent-1",
-			mMeBob.Name:    "tc-ent-2",
-			mEntOwn1.Name:  "tc-ent-3",
-			mEntOwn2.Name:  "tc-ent-4",
+			mEntOther.Name:  "tc-ent-1",
+			mMeMasked1.Name: "tc-ent-1",
+			mMeMasked2.Name: "tc-ent-2",
+			mEntOwn1.Name:   "tc-ent-3",
+			mEntOwn2.Name:   "tc-ent-4",
 		}, []string{"tc-ent-1", "tc-ent-2", "tc-ent-3", "tc-ent-4"}, nil, false)
 		mm2.SetMocksWithWindow([]*models.Mock{mEntOwn1, mEntOwn2}, []*models.Mock{mEntStart}, models.BaseTime, recAt.Add(time.Hour))
 		mm2.ServeExactWorker([]string{mEntStart.Name})
 
-		// Test 3 with live-tok-1: startup read + repeat + cross-test cold-cache read served; ambiguous /v1/me refused.
+		// Test 3 with live-tok-1: startup read + cross-test cold-cache read (including
+		// two masked logins of one user from test-1 and test-2) are all served.
 		mm2.ServeExactTest("tc-ent-3", []*models.Mock{mEntOwn1})
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/cfg", "", "", map[string]string{"Authorization": "Bearer live-tok-1"})); st != http.StatusOK || b != `{"ent":"cfg"}` {
 			t.Fatalf("enterprise secret-masked startup read test 3: status=%d body=%q", st, b)
@@ -651,8 +655,8 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/account", "", "", map[string]string{"Authorization": "Bearer live-tok-1"})); st != http.StatusOK || b != `{"ent":"acct"}` {
 			t.Fatalf("enterprise secret-masked cold-cache read test 3: status=%d body=%q", st, b)
 		}
-		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/me", "", "", map[string]string{"Authorization": "Bearer live-tok-1"})); st == http.StatusOK {
-			t.Fatalf("ambiguous two-user masked cold-cache /v1/me must be refused, got 200 body=%q", b)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm2, makeRawReq(http.MethodGet, "ent.local", "/v1/me", "", "", map[string]string{"Authorization": "Bearer live-tok-1"})); st != http.StatusOK || (b != `{"user":"alice","v":1}` && b != `{"user":"alice","v":2}`) {
+			t.Fatalf("two masked logins of one user read from test 3 must be served, got status=%d body=%q", st, b)
 		}
 		// Test 4 with a different live-tok-2: startup read + repeat GET must NOT be blocked by test 3's token!
 		mm2.ServeExactTest("tc-ent-4", []*models.Mock{mEntOwn2})
@@ -818,6 +822,250 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 		}
 		if st, b, _ := sendDynamicRawHTTP(t, h, mmWh, whReq); st == http.StatusOK {
 			t.Fatalf("row (f) webhook #3 (only 2 recorded) must be refused, got 200 body=%q", b)
+		}
+
+		// Stable caller identity (authid) on signed/per-call Authorization headers,
+		// both unmasked and with secret masking enabled, plus single-use GET message
+		// delivery and Azure user-delegation SAS timestamps.
+		const (
+			sigV4Rec1  = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			sigV4Rec2  = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			sigV4Live1 = "AWS4-HMAC-SHA256 Credential=AKIAOTHERKEY12345678/20261225/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+			sigV4Put   = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+			sigV4PutL  = "AWS4-HMAC-SHA256 Credential=AKIAOTHERKEY12345678/20261225/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+			sigV4SQS1  = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/sqs/aws4_request, SignedHeaders=host;x-amz-date, Signature=1111111111111111111111111111111111111111111111111111111111111111"
+			sigV4SQS2  = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261224/us-east-1/sqs/aws4_request, SignedHeaders=host;x-amz-date, Signature=2222222222222222222222222222222222222222222222222222222222222222"
+			sigV4SQSL  = "AWS4-HMAC-SHA256 Credential=AKIAOTHERKEY12345678/20261225/us-east-1/sqs/aws4_request, SignedHeaders=host;x-amz-date, Signature=3333333333333333333333333333333333333333333333333333333333333333"
+		)
+
+		// 1) AWS SigV4 HEAD (404) -> PUT (200) -> HEAD (200) with two signatures.
+		mS3Head1 := makeDynHTTPMock("s3-head-1", http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+u1+".csv", "", "", "", recAt)
+		mS3Head1.Spec.HTTPReq.Header["Authorization"] = sigV4Rec1
+		mS3Head1.Spec.HTTPReq.Header["X-Amz-Date"] = "20261224T100001Z"
+		mS3Head1.Spec.HTTPResp.StatusCode = http.StatusNotFound
+		mS3Put := makeDynHTTPMock("s3-put", http.MethodPut, "s3.us-east-1.amazonaws.com", "/bucket/"+u1+".csv", "text/csv", "a,b\n1,2\n", "", recAt.Add(time.Second))
+		mS3Put.Spec.HTTPReq.Header["Authorization"] = sigV4Put
+		mS3Put.Spec.HTTPReq.Header["X-Amz-Date"] = "20261224T100002Z"
+		mS3Head2 := makeDynHTTPMock("s3-head-2", http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+u1+".csv", "", "", "", recAt.Add(2*time.Second))
+		mS3Head2.Spec.HTTPReq.Header["Authorization"] = sigV4Rec2
+		mS3Head2.Spec.HTTPReq.Header["X-Amz-Date"] = "20261224T100003Z"
+		mS3Head2.Spec.HTTPReq.Header["X-Amz-Security-Token"] = "sts-session-token-1"
+		mS3Head2.Spec.HTTPResp.StatusCode = http.StatusOK
+		mmS3 := stageFilledDynamicMM(t, "tc-live-repeat-sigv4-head", []*models.Mock{mS3Head1, mS3Put, mS3Head2}, recAt)
+		if st, _, _ := sendDynamicRawHTTP(t, h, mmS3, makeRawReq(http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+v1+".csv", "", "", map[string]string{"Authorization": sigV4Live1, "X-Amz-Date": "20261225T100001Z"})); st != http.StatusNotFound {
+			t.Fatalf("SigV4 HEAD #1: status=%d, want 404", st)
+		}
+		if st, _, _ := sendDynamicRawHTTP(t, h, mmS3, makeRawReq(http.MethodPut, "s3.us-east-1.amazonaws.com", "/bucket/"+v1+".csv", "text/csv", "a,b\n1,2\n", map[string]string{"Authorization": sigV4PutL, "X-Amz-Date": "20261225T100001Z"})); st != http.StatusOK {
+			t.Fatalf("SigV4 PUT: status=%d, want 200", st)
+		}
+		if st, _, _ := sendDynamicRawHTTP(t, h, mmS3, makeRawReq(http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+v1+".csv", "", "", map[string]string{"Authorization": sigV4Live1, "X-Amz-Date": "20261225T100001Z"})); st != http.StatusOK {
+			t.Fatalf("SigV4 HEAD #2 after PUT must advance to unused 200 recording, got status=%d", st)
+		}
+
+		// 2) AWS SigV4 SQS send_message twice with two signatures and unclear took field.
+		mSQS1 := makeDynHTTPMock("sqs-1", http.MethodPost, "sqs.us-east-1.amazonaws.com", "/", "application/json", `{"action":"SendMessage","took":"1ms"}`, `{"msg":1}`, recAt)
+		mSQS1.Spec.HTTPReq.Header["Authorization"] = sigV4SQS1
+		mSQS1.Spec.HTTPReq.Header["X-Amz-Date"] = "20261224T100001Z"
+		mSQS2 := makeDynHTTPMock("sqs-2", http.MethodPost, "sqs.us-east-1.amazonaws.com", "/", "application/json", `{"action":"SendMessage","took":"1ms"}`, `{"msg":2}`, recAt.Add(2*time.Second))
+		mSQS2.Spec.HTTPReq.Header["Authorization"] = sigV4SQS2
+		mSQS2.Spec.HTTPReq.Header["X-Amz-Date"] = "20261224T100003Z"
+		mmSQS := stageFilledDynamicMM(t, "tc-live-repeat-sigv4-sqs", []*models.Mock{mSQS1, mSQS2}, recAt)
+		sqsLiveReq := makeRawReq(http.MethodPost, "sqs.us-east-1.amazonaws.com", "/", "application/json", `{"action":"SendMessage","took":"2ms"}`, map[string]string{"Authorization": sigV4SQSL, "X-Amz-Date": "20261225T100001Z"})
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSQS, sqsLiveReq); st != http.StatusOK || b != `{"msg":1}` {
+			t.Fatalf("SigV4 SQS #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSQS, sqsLiveReq); st != http.StatusOK || b != `{"msg":2}` {
+			t.Fatalf("SigV4 SQS #2 must advance to unused recording, got status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSQS, sqsLiveReq); st == http.StatusOK {
+			t.Fatalf("SigV4 SQS #3 (only 2 recorded) must be refused, got 200 body=%q", b)
+		}
+
+		// 3) Two JWTs of one user = 1, 2; two JWTs of two users = each its own (read & write).
+		jwtHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+		makeJWT := func(claims, sig string) string {
+			return jwtHdr + "." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + "." + base64.RawURLEncoding.EncodeToString([]byte(sig))
+		}
+		jwtAliceRec1 := "Bearer " + makeJWT(`{"iss":"https://auth.local","aud":"svc","sub":"alice","tid":"t1","iat":1766570401,"jti":"r1"}`, "signature-rec-alice-0001")
+		jwtAliceRec2 := "Bearer " + makeJWT(`{"iss":"https://auth.local","aud":"svc","sub":"alice","tid":"t1","iat":1766570402,"jti":"r2"}`, "signature-rec-alice-0002")
+		jwtBobRec := "Bearer " + makeJWT(`{"iss":"https://auth.local","aud":"svc","sub":"bob","tid":"t1","iat":1766570403,"jti":"r3"}`, "signature-rec-bob-0003")
+		jwtAliceLive1 := "Bearer " + makeJWT(`{"iss":"https://auth.local","aud":"svc","sub":"alice","tid":"t1","iat":1766656801,"jti":"l1"}`, "signature-live-alice-001")
+		jwtAliceLive2 := "Bearer " + makeJWT(`{"iss":"https://auth.local","aud":"svc","sub":"alice","tid":"t1","iat":1766656802,"jti":"l2"}`, "signature-live-alice-002")
+		jwtBobLive := "Bearer " + makeJWT(`{"iss":"https://auth.local","aud":"svc","sub":"bob","tid":"t1","iat":1766656801,"jti":"l3"}`, "signature-live-bob-0003")
+
+		mJWT1 := makeDynHTTPMock("jwt-a1", http.MethodGet, "svc.local", "/jobs/"+u1, "", "", `{"step":1}`, recAt)
+		mJWT1.Spec.HTTPReq.Header["Authorization"] = jwtAliceRec1
+		mJWT2 := makeDynHTTPMock("jwt-a2", http.MethodGet, "svc.local", "/jobs/"+u1, "", "", `{"step":2}`, recAt.Add(time.Second))
+		mJWT2.Spec.HTTPReq.Header["Authorization"] = jwtAliceRec2
+		mJWTBob := makeDynHTTPMock("jwt-bob", http.MethodGet, "svc.local", "/jobs/"+u1, "", "", `{"error":"forbidden"}`, recAt.Add(2*time.Second))
+		mJWTBob.Spec.HTTPReq.Header["Authorization"] = jwtBobRec
+		mJWTBob.Spec.HTTPResp.StatusCode = http.StatusForbidden
+		mmJWT := stageFilledDynamicMM(t, "tc-live-repeat-jwt-get", []*models.Mock{mJWT1, mJWT2, mJWTBob}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmJWT, makeRawReq(http.MethodGet, "svc.local", "/jobs/"+v1, "", "", map[string]string{"Authorization": jwtAliceLive1})); st != http.StatusOK || b != `{"step":1}` {
+			t.Fatalf("JWT GET Alice #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmJWT, makeRawReq(http.MethodGet, "svc.local", "/jobs/"+v1, "", "", map[string]string{"Authorization": jwtAliceLive1})); st != http.StatusOK || b != `{"step":2}` {
+			t.Fatalf("JWT GET Alice #2 must advance to unused recording, got status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmJWT, makeRawReq(http.MethodGet, "svc.local", "/jobs/"+v1, "", "", map[string]string{"Authorization": jwtAliceLive2})); st != http.StatusOK || b != `{"step":2}` {
+			t.Fatalf("JWT GET Alice #3 (new jti) must repeat last answer, got status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmJWT, makeRawReq(http.MethodGet, "svc.local", "/jobs/"+v1, "", "", map[string]string{"Authorization": jwtBobLive})); st != http.StatusForbidden || b != `{"error":"forbidden"}` {
+			t.Fatalf("JWT GET Bob must stay isolated and get 403, got status=%d body=%q", st, b)
+		}
+
+		// Write side for two JWTs of one user (1, 2, refused) + Bob's own recording.
+		mJWTP1 := makeDynHTTPMock("jwt-pa1", http.MethodPost, "svc.local", "/jobs/"+u1+"/events", "application/json", `{"took":"1ms"}`, `{"w":1}`, recAt)
+		mJWTP1.Spec.HTTPReq.Header["Authorization"] = jwtAliceRec1
+		mJWTP2 := makeDynHTTPMock("jwt-pa2", http.MethodPost, "svc.local", "/jobs/"+u1+"/events", "application/json", `{"took":"1ms"}`, `{"w":2}`, recAt.Add(time.Second))
+		mJWTP2.Spec.HTTPReq.Header["Authorization"] = jwtAliceRec2
+		mJWTPBob := makeDynHTTPMock("jwt-pbob", http.MethodPost, "svc.local", "/jobs/"+u1+"/events", "application/json", `{"took":"1ms"}`, `{"w":"bob"}`, recAt.Add(2*time.Second))
+		mJWTPBob.Spec.HTTPReq.Header["Authorization"] = jwtBobRec
+		mJWTPBob.Spec.HTTPResp.StatusCode = http.StatusForbidden
+		mmJWTP := stageFilledDynamicMM(t, "tc-live-repeat-jwt-post", []*models.Mock{mJWTP1, mJWTP2, mJWTPBob}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmJWTP, makeRawReq(http.MethodPost, "svc.local", "/jobs/"+v1+"/events", "application/json", `{"took":"2ms"}`, map[string]string{"Authorization": jwtAliceLive1})); st != http.StatusOK || b != `{"w":1}` {
+			t.Fatalf("JWT POST Alice #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmJWTP, makeRawReq(http.MethodPost, "svc.local", "/jobs/"+v1+"/events", "application/json", `{"took":"2ms"}`, map[string]string{"Authorization": jwtAliceLive2})); st != http.StatusOK || b != `{"w":2}` {
+			t.Fatalf("JWT POST Alice #2 must advance to unused recording, got status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmJWTP, makeRawReq(http.MethodPost, "svc.local", "/jobs/"+v1+"/events", "application/json", `{"took":"2ms"}`, map[string]string{"Authorization": jwtAliceLive2})); st == http.StatusOK {
+			t.Fatalf("JWT POST Alice #3 must be refused (never cross to Bob), got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmJWTP, makeRawReq(http.MethodPost, "svc.local", "/jobs/"+v1+"/events", "application/json", `{"took":"2ms"}`, map[string]string{"Authorization": jwtBobLive})); st != http.StatusForbidden || b != `{"w":"bob"}` {
+			t.Fatalf("JWT POST Bob must still get its own 403 recording, got status=%d body=%q", st, b)
+		}
+
+		// 4) Secret masking ON:
+		//    (4a) Masked per-call SigV4 HEAD 404 -> PUT -> HEAD 200 (distinct masked texts per call).
+		mMS3H1 := makeDynHTTPMock("ms3-head-1", http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+u1+".csv", "", "", "", recAt)
+		mMS3H1.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 REDACTED_s3_1"
+		mMS3H1.Noise = []string{`^REDACTED_s3_1$`}
+		mMS3H1.Spec.HTTPResp.StatusCode = http.StatusNotFound
+		mMS3Put := makeDynHTTPMock("ms3-put", http.MethodPut, "s3.us-east-1.amazonaws.com", "/bucket/"+u1+".csv", "text/csv", "a,b\n1,2\n", "", recAt.Add(time.Second))
+		mMS3Put.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 REDACTED_s3_put"
+		mMS3Put.Noise = []string{`^REDACTED_s3_put$`}
+		mMS3H2 := makeDynHTTPMock("ms3-head-2", http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+u1+".csv", "", "", "", recAt.Add(2*time.Second))
+		mMS3H2.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 REDACTED_s3_2"
+		mMS3H2.Noise = []string{`^REDACTED_s3_2$`}
+		mmMS3 := stageFilledDynamicMM(t, "tc-live-repeat-masked-sigv4-head", []*models.Mock{mMS3H1, mMS3Put, mMS3H2}, recAt)
+		if st, _, _ := sendDynamicRawHTTP(t, h, mmMS3, makeRawReq(http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+v1+".csv", "", "", map[string]string{"Authorization": sigV4Live1})); st != http.StatusNotFound {
+			t.Fatalf("Masked SigV4 HEAD #1: status=%d, want 404", st)
+		}
+		if st, _, _ := sendDynamicRawHTTP(t, h, mmMS3, makeRawReq(http.MethodPut, "s3.us-east-1.amazonaws.com", "/bucket/"+v1+".csv", "text/csv", "a,b\n1,2\n", map[string]string{"Authorization": sigV4PutL})); st != http.StatusOK {
+			t.Fatalf("Masked SigV4 PUT: status=%d, want 200", st)
+		}
+		if st, _, _ := sendDynamicRawHTTP(t, h, mmMS3, makeRawReq(http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+v1+".csv", "", "", map[string]string{"Authorization": sigV4Live1})); st != http.StatusOK {
+			t.Fatalf("Masked SigV4 HEAD #2 must advance to unused 200 recording, got status=%d", st)
+		}
+
+		//    (4b) Masked SQS send_message twice (distinct masked texts per call) -> 1, 2, refused.
+		mMSQS1 := makeDynHTTPMock("msqs-1", http.MethodPost, "sqs.us-east-1.amazonaws.com", "/", "application/json", `{"action":"SendMessage","took":"1ms"}`, `{"msg":1}`, recAt)
+		mMSQS1.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 REDACTED_sqs_1"
+		mMSQS1.Noise = []string{`^REDACTED_sqs_1$`}
+		mMSQS2 := makeDynHTTPMock("msqs-2", http.MethodPost, "sqs.us-east-1.amazonaws.com", "/", "application/json", `{"action":"SendMessage","took":"1ms"}`, `{"msg":2}`, recAt.Add(time.Second))
+		mMSQS2.Spec.HTTPReq.Header["Authorization"] = "AWS4-HMAC-SHA256 REDACTED_sqs_2"
+		mMSQS2.Noise = []string{`^REDACTED_sqs_2$`}
+		mmMSQS := stageFilledDynamicMM(t, "tc-live-repeat-masked-sqs", []*models.Mock{mMSQS1, mMSQS2}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMSQS, sqsLiveReq); st != http.StatusOK || b != `{"msg":1}` {
+			t.Fatalf("Masked SQS #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMSQS, sqsLiveReq); st != http.StatusOK || b != `{"msg":2}` {
+			t.Fatalf("Masked SQS #2 must advance to unused recording, got status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMSQS, sqsLiveReq); st == http.StatusOK {
+			t.Fatalf("Masked SQS #3 must be refused, got 200 body=%q", b)
+		}
+
+		//    (4c) Fixed masked token of Alice (recorded twice with same masked text)
+		//         never crosses to Bob's masked recording on Alice's 3rd call.
+		mMF1 := makeDynHTTPMock("mf-alice-1", http.MethodGet, "orders.local", "/orders/"+u1, "", "", `{"alice":1}`, recAt)
+		mMF1.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_alice"
+		mMF1.Noise = []string{`^REDACTED_alice$`}
+		mMF2 := makeDynHTTPMock("mf-alice-2", http.MethodGet, "orders.local", "/orders/"+u1, "", "", `{"alice":2}`, recAt.Add(time.Second))
+		mMF2.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_alice"
+		mMF2.Noise = []string{`^REDACTED_alice$`}
+		mMFBob := makeDynHTTPMock("mf-bob", http.MethodGet, "orders.local", "/orders/"+u1, "", "", `{"error":"forbidden"}`, recAt.Add(2*time.Second))
+		mMFBob.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_bob"
+		mMFBob.Noise = []string{`^REDACTED_bob$`}
+		mMFBob.Spec.HTTPResp.StatusCode = http.StatusForbidden
+		mmMF := stageFilledDynamicMM(t, "tc-live-repeat-masked-fixed-alice-bob", []*models.Mock{mMF1, mMF2, mMFBob}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMF, makeRawReq(http.MethodGet, "orders.local", "/orders/"+v1, "", "", map[string]string{"Authorization": jwtAliceLive1})); st != http.StatusOK || b != `{"alice":1}` {
+			t.Fatalf("Fixed masked Alice #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMF, makeRawReq(http.MethodGet, "orders.local", "/orders/"+v1, "", "", map[string]string{"Authorization": jwtAliceLive1})); st != http.StatusOK || b != `{"alice":2}` {
+			t.Fatalf("Fixed masked Alice #2 (same masked text) must advance to alice-2: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMF, makeRawReq(http.MethodGet, "orders.local", "/orders/"+v1, "", "", map[string]string{"Authorization": jwtAliceLive1})); st != http.StatusOK || b != `{"alice":2}` {
+			t.Fatalf("Fixed masked Alice #3 must repeat alice-2 and NEVER take Bob's 403: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMF, makeRawReq(http.MethodGet, "orders.local", "/orders/"+v1, "", "", map[string]string{"Authorization": jwtBobLive})); st != http.StatusForbidden || b != `{"error":"forbidden"}` {
+			t.Fatalf("Fixed masked Bob must still get Bob's 403: status=%d body=%q", st, b)
+		}
+
+		//    (4d) Masked per-call JWTs of one user (distinct masked texts per call)
+		//         advance 1 -> 2 for both reads and writes (3rd write refused).
+		mMJG1 := makeDynHTTPMock("mjg-1", http.MethodGet, "svc.local", "/jobs/"+u1, "", "", `{"j":1}`, recAt)
+		mMJG1.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_jwt_g1"
+		mMJG1.Noise = []string{`^REDACTED_jwt_g1$`}
+		mMJG2 := makeDynHTTPMock("mjg-2", http.MethodGet, "svc.local", "/jobs/"+u1, "", "", `{"j":2}`, recAt.Add(time.Second))
+		mMJG2.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_jwt_g2"
+		mMJG2.Noise = []string{`^REDACTED_jwt_g2$`}
+		mmMJG := stageFilledDynamicMM(t, "tc-live-repeat-masked-jwt-get", []*models.Mock{mMJG1, mMJG2}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMJG, makeRawReq(http.MethodGet, "svc.local", "/jobs/"+v1, "", "", map[string]string{"Authorization": jwtAliceLive1})); st != http.StatusOK || b != `{"j":1}` {
+			t.Fatalf("Masked JWT GET #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMJG, makeRawReq(http.MethodGet, "svc.local", "/jobs/"+v1, "", "", map[string]string{"Authorization": jwtAliceLive2})); st != http.StatusOK || b != `{"j":2}` {
+			t.Fatalf("Masked JWT GET #2 must advance to unused recording, got status=%d body=%q", st, b)
+		}
+		mMJP1 := makeDynHTTPMock("mjp-1", http.MethodPost, "svc.local", "/jobs/"+u1+"/events", "application/json", `{"took":"1ms"}`, `{"jw":1}`, recAt)
+		mMJP1.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_jwt_p1"
+		mMJP1.Noise = []string{`^REDACTED_jwt_p1$`}
+		mMJP2 := makeDynHTTPMock("mjp-2", http.MethodPost, "svc.local", "/jobs/"+u1+"/events", "application/json", `{"took":"1ms"}`, `{"jw":2}`, recAt.Add(time.Second))
+		mMJP2.Spec.HTTPReq.Header["Authorization"] = "Bearer REDACTED_jwt_p2"
+		mMJP2.Noise = []string{`^REDACTED_jwt_p2$`}
+		mmMJP := stageFilledDynamicMM(t, "tc-live-repeat-masked-jwt-post", []*models.Mock{mMJP1, mMJP2}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMJP, makeRawReq(http.MethodPost, "svc.local", "/jobs/"+v1+"/events", "application/json", `{"took":"2ms"}`, map[string]string{"Authorization": jwtAliceLive1})); st != http.StatusOK || b != `{"jw":1}` {
+			t.Fatalf("Masked JWT POST #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMJP, makeRawReq(http.MethodPost, "svc.local", "/jobs/"+v1+"/events", "application/json", `{"took":"2ms"}`, map[string]string{"Authorization": jwtAliceLive2})); st != http.StatusOK || b != `{"jw":2}` {
+			t.Fatalf("Masked JWT POST #2 must advance to unused recording, got status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmMJP, makeRawReq(http.MethodPost, "svc.local", "/jobs/"+v1+"/events", "application/json", `{"took":"2ms"}`, map[string]string{"Authorization": jwtAliceLive2})); st == http.StatusOK {
+			t.Fatalf("Masked JWT POST #3 must be refused, got 200 body=%q", b)
+		}
+
+		//    (4e) Presigned SigV4 URLs with rotating date/signature/session token advance cleanly.
+		mPreH1 := makeDynHTTPMock("pre-head-1", http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+u1+".csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261224%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261224T100001Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", "", "", recAt)
+		mPreH1.Spec.HTTPResp.StatusCode = http.StatusNotFound
+		mPreH2 := makeDynHTTPMock("pre-head-2", http.MethodHead, "s3.us-east-1.amazonaws.com", "/bucket/"+u1+".csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261224%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261224T100005Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Security-Token=tok1&X-Amz-Signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "", "", "", recAt.Add(2*time.Second))
+		mmPre := stageFilledDynamicMM(t, "tc-live-repeat-presigned-sigv4", []*models.Mock{mPreH1, mPreH2}, recAt)
+		preLiveURI1 := "/bucket/" + v1 + ".csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAOTHERKEY12345678%2F20261225%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261225T100001Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		preLiveURI2 := "/bucket/" + v1 + ".csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAOTHERKEY12345678%2F20261225%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261225T100002Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Security-Token=tok2&X-Amz-Signature=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+		if st, _, _ := sendDynamicRawHTTP(t, h, mmPre, makeRawReq(http.MethodHead, "s3.us-east-1.amazonaws.com", preLiveURI1, "", "", nil)); st != http.StatusNotFound {
+			t.Fatalf("Presigned SigV4 HEAD #1: status=%d, want 404", st)
+		}
+		if st, _, _ := sendDynamicRawHTTP(t, h, mmPre, makeRawReq(http.MethodHead, "s3.us-east-1.amazonaws.com", preLiveURI2, "", "", nil)); st != http.StatusOK {
+			t.Fatalf("Presigned SigV4 HEAD #2 must advance to unused 200 recording, got status=%d", st)
+		}
+
+		// 5) Single-use GET message delivery (SQS Query ReceiveMessage with <Message>)
+		//    must NOT repeat once consumed.
+		sqsDeliveryBody := `<ReceiveMessageResponse><ReceiveMessageResult><Message><MessageId>m-1</MessageId><Body>job-1</Body></Message></ReceiveMessageResult></ReceiveMessageResponse>`
+		mSQSDeliv := makeDynHTTPMock("sqs-get-deliv", http.MethodGet, "sqs.us-east-1.amazonaws.com", "/123456789012/queue-"+u1+"?Action=ReceiveMessage&Version=2012-11-05", "", "", sqsDeliveryBody, recAt)
+		mmSQSDeliv := stageFilledDynamicMM(t, "tc-live-repeat-sqs-delivery", []*models.Mock{mSQSDeliv}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSQSDeliv, makeRawReq(http.MethodGet, "sqs.us-east-1.amazonaws.com", "/123456789012/queue-"+v1+"?Action=ReceiveMessage&Version=2012-11-05", "", "", nil)); st != http.StatusOK || b != sqsDeliveryBody {
+			t.Fatalf("SQS GET delivery #1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSQSDeliv, makeRawReq(http.MethodGet, "sqs.us-east-1.amazonaws.com", "/123456789012/queue-"+v1+"?Action=ReceiveMessage&Version=2012-11-05", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("SQS GET delivery #2 must be refused (single-use message delivery), got 200 body=%q", b)
+		}
+
+		// 6) Azure user-delegation SAS signing timestamps (skt/ske) refresh cleanly.
+		mAzSAS := makeDynHTTPMock("az-sas-deleg", http.MethodGet, "acct.blob.core.windows.net", "/exports/report.csv?sv=2022-11-02&sr=b&sp=r&skoid=aaaaaaaa-1111-2222-3333-444444444444&sktid=bbbbbbbb-1111-2222-3333-444444444444&skt=2026-12-24T09:00:00Z&ske=2026-12-24T11:00:00Z&st=2026-12-24T09:30:00Z&se=2026-12-24T10:30:00Z&sig=oldSigTokenABC123456789", "", "", `col1,col2`, recAt)
+		mmAzSAS := stageFilledDynamicMM(t, "tc-az-user-delegation-sas", []*models.Mock{mAzSAS}, recAt)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmAzSAS, makeRawReq(http.MethodGet, "acct.blob.core.windows.net", "/exports/report.csv?sv=2022-11-02&sr=b&sp=r&skoid=aaaaaaaa-1111-2222-3333-444444444444&sktid=bbbbbbbb-1111-2222-3333-444444444444&skt=2026-12-25T09:00:00Z&ske=2026-12-25T11:00:00Z&st=2026-12-25T09:30:00Z&se=2026-12-25T10:30:00Z&sig=newSigTokenXYZ987654321", "", "", nil)); st != http.StatusOK || b != `col1,col2` {
+			t.Fatalf("Azure user-delegation SAS (skt/ske) must serve: status=%d body=%q", st, b)
 		}
 	})
 

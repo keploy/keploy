@@ -6,7 +6,9 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -63,7 +65,6 @@ func (h *HTTP) tryColdCacheRead(
 	var winnerCand integrations.ColdCacheCandidate
 	var maskedWinner *models.Mock
 	var maskedWinnerCand integrations.ColdCacheCandidate
-	maskedAmbiguous := false
 	unmaskedOtherLogin := false
 	loadFailed := false
 
@@ -97,16 +98,11 @@ func (h *HTTP) tryColdCacheRead(
 			}
 			return true
 		}
-		if !maskedAmbiguous && coldCacheMaskedLoginCandidateAllowed(m, n) &&
+		if maskedWinner == nil && coldCacheMaskedLoginCandidateAllowed(m, n) &&
 			coldCacheCredentialHeadersMaskedMatch(m, m.Spec.HTTPReq.Header, input.header, n) &&
 			strictFitsMock(ctx, input, liveDest, m, n) {
-			if maskedWinner == nil {
-				maskedWinner = m.ShallowCopy()
-				maskedWinnerCand = c
-			} else if maskedWinner.Spec.HTTPResp.StatusCode != m.Spec.HTTPResp.StatusCode ||
-				maskedWinner.Spec.HTTPResp.Body != m.Spec.HTTPResp.Body {
-				maskedAmbiguous = true
-			}
+			maskedWinner = m.ShallowCopy()
+			maskedWinnerCand = c
 		}
 		return true
 	})
@@ -114,7 +110,7 @@ func (h *HTTP) tryColdCacheRead(
 	if loadFailed {
 		return nil, false
 	}
-	if winner == nil && maskedWinner != nil && !maskedAmbiguous && !unmaskedOtherLogin {
+	if winner == nil && maskedWinner != nil && !unmaskedOtherLogin {
 		winner = maskedWinner
 		winnerCand = maskedWinnerCand
 	}
@@ -156,7 +152,7 @@ func coldCacheCandidateAllowed(m *models.Mock) bool {
 	}
 	if m.Spec.HTTPReq != nil {
 		for hk, hv := range m.Spec.HTTPReq.Header {
-			if isColdCacheIdentityHeader(hk) && strings.Contains(hv, "[REDACTED]") {
+			if isColdCacheIdentityHeader(hk) && (strings.Contains(hv, "[REDACTED]") || authid.IsMasked(hv)) {
 				return false
 			}
 		}
@@ -184,7 +180,7 @@ func coldCacheMaskedLoginCandidateAllowed(m *models.Mock, n strictNoise) bool {
 		return false
 	}
 	for hk, hv := range r.Header {
-		if isColdCacheIdentityHeader(hk) && (strings.Contains(hv, "[REDACTED]") || k.redacted(hv) || (k.values != nil && k.values.IsNoisyWithin(hv))) {
+		if isColdCacheIdentityHeader(hk) && (strings.Contains(hv, "[REDACTED]") || authid.IsMasked(hv) || k.redacted(hv) || (k.values != nil && k.values.IsNoisyWithin(hv))) {
 			return true
 		}
 	}
@@ -220,7 +216,7 @@ func coldCacheCredentialHeadersMaskedMatch(m *models.Mock, rec map[string]string
 		if rv == lv {
 			continue
 		}
-		if strings.Contains(rv, "[REDACTED]") || k.redacted(rv) || (k.values != nil && k.values.IsNoisyWithin(rv)) {
+		if strings.Contains(rv, "[REDACTED]") || authid.IsMasked(rv) || k.redacted(rv) || (k.values != nil && k.values.IsNoisyWithin(rv)) {
 			if lv == "" {
 				return false
 			}
@@ -245,22 +241,59 @@ func isColdCacheIdentityHeader(name string) bool {
 	return false
 }
 
-// coldCacheCredentialHeadersEqual requires exact byte equality on every
-// credential, session, and tenant identity header present on either side so a
-// cold-cache READ never serves one user's or tenant's recording to another,
-// even when those headers are marked as noise or redacted.
+// coldCacheCredentialHeadersEqual requires matching stable caller identity
+// (via authid.Identity) on every credential, session, and tenant identity
+// header present on either side so a cold-cache READ never serves one user's
+// or tenant's recording to another, while still serving refreshed per-call
+// signatures or JWTs of the same caller.
 func coldCacheCredentialHeadersEqual(rec map[string]string, live http.Header) bool {
+	recSigV4 := false
+	for k, v := range rec {
+		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
+			if _, kind := authid.Identity(v); kind == authid.KindSigV4 {
+				recSigV4 = true
+				break
+			}
+		}
+	}
+	liveSigV4 := false
+	for k, vals := range live {
+		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
+			if _, kind := authid.Identity(strings.Join(vals, ",")); kind == authid.KindSigV4 {
+				liveSigV4 = true
+				break
+			}
+		}
+	}
 	recNorm := make(map[string]string)
 	for k, v := range rec {
-		if isColdCacheIdentityHeader(k) {
-			recNorm[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isColdCacheIdentityHeader(lk) {
+			continue
 		}
+		if recSigV4 && lk == sigv4.SecurityTokenHeader {
+			continue
+		}
+		id, kind := authid.Identity(v)
+		if kind == authid.KindUnknown {
+			return false
+		}
+		recNorm[lk] = string(kind) + ":" + id
 	}
 	liveNorm := make(map[string]string)
 	for k, vals := range live {
-		if isColdCacheIdentityHeader(k) {
-			liveNorm[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(strings.Join(vals, ","))
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isColdCacheIdentityHeader(lk) {
+			continue
 		}
+		if liveSigV4 && lk == sigv4.SecurityTokenHeader {
+			continue
+		}
+		id, kind := authid.Identity(strings.Join(vals, ","))
+		if kind == authid.KindUnknown {
+			return false
+		}
+		liveNorm[lk] = string(kind) + ":" + id
 	}
 	if len(recNorm) != len(liveNorm) {
 		return false

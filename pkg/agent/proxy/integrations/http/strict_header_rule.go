@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -156,7 +157,7 @@ func headerRankCandidateFor(live destination, liveH map[string]string, m *models
 		matchedLiveKeys++
 		if models.IsRequestLoginHeader(lk) {
 			exempt := len(n.headerPats[lk]) > 0
-			if !exempt && (hasExemptMeta || lk == "authorization" || strings.Contains(rv, "[REDACTED]")) {
+			if !exempt && (hasExemptMeta || lk == "authorization" || strings.Contains(rv, "[REDACTED]") || authid.IsMasked(rv)) {
 				exempt = isLoginHeaderExempt(m, ensureKnown(), lk, rv, n)
 			}
 			if !exempt {
