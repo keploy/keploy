@@ -384,11 +384,35 @@ func (r *Registry) Scope(pid uint32) string {
 func (r *Registry) OutsideTest(pid uint32) (outside, suiteScoped bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	a, err := r.attribute(pid)
-	if err != nil || a.f != nil {
+	if w := r.findWorker(pid); w != nil {
+		if r.currentFrame(w) != nil {
+			return false, false
+		}
+		return true, true
+	}
+	_, f, n := r.openTest()
+	if n > 1 || f != nil {
 		return false, false
 	}
-	return true, a.w != nil || r.sets != nil
+	return true, r.sets != nil
+}
+
+// findWorker walks pid's ancestor chain to the nearest registered worker
+// without allocating a path slice. Registered worker PIDs and pid <= 1 return
+// immediately with zero allocations and without reading /proc.
+func (r *Registry) findWorker(pid uint32) *worker {
+	cur := pid
+	for i := 0; i < 64 && cur > 1; i++ {
+		if w, ok := r.workers[cur]; ok {
+			return w
+		}
+		p, ok := r.proc.Parent(cur)
+		if !ok {
+			return nil
+		}
+		cur = p
+	}
+	return nil
 }
 
 // Unattributed is why a call is served no recording: its process descends

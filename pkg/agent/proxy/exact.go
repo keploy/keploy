@@ -4685,6 +4685,35 @@ func (m *MockManager) OutsideTestPool(kind models.Kind) (pool, ahead []*models.M
 
 var _ integrations.OutsideTestPoolReader = (*MockManager)(nil)
 
+// IsOutsideTest implements integrations.IsOutsideTestReader with zero
+// allocations, matching the ok result of OutsideTestPool.
+func (m *MockManager) IsOutsideTest() bool {
+	return m.isOutsideTestIn(m.exactView())
+}
+
+var _ integrations.IsOutsideTestReader = (*MockManager)(nil)
+
+// isOutsideTestUnscoped is the zero-allocation eligibility gate matching
+// outsideTestPoolUnscoped when no exact view is installed (keploy mock replay).
+func (m *MockManager) isOutsideTestUnscoped(suiteScoped bool) bool {
+	if !m.exact.matching.Load() || m.scopeIsOpen() {
+		return false
+	}
+	if !suiteScoped && !m.exact.scopedSuite.Load() {
+		return false
+	}
+	return true
+}
+
+// isOutsideTestIn computes IsOutsideTest against v (the view in force, or the
+// call's held view in heldScope) with zero allocations.
+func (m *MockManager) isOutsideTestIn(v *exactView) bool {
+	if v == nil {
+		return m.isOutsideTestUnscoped(false)
+	}
+	return v.test == ""
+}
+
 // outsideTestPoolUnscoped is the single eligibility gate for OutsideTestPool
 // when no exact view is installed (keploy mock replay):
 //   - Suites WITH the SDK (scopedSuite or suiteScoped == true): return ok=true
@@ -4693,10 +4722,7 @@ var _ integrations.OutsideTestPoolReader = (*MockManager)(nil)
 //   - Suites WITHOUT the SDK: return ok=false so exact matching stays active
 //     with changing values excused.
 func (m *MockManager) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) ([]*models.Mock, bool) {
-	if !m.exact.matching.Load() || m.scopeIsOpen() {
-		return nil, false
-	}
-	if !suiteScoped && !m.exact.scopedSuite.Load() {
+	if !m.isOutsideTestUnscoped(suiteScoped) {
 		return nil, false
 	}
 	return m.unscopedOutsidePool(kind), true

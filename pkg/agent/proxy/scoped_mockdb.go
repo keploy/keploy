@@ -407,6 +407,36 @@ type unscopedOutsidePoolReader interface {
 	outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) ([]*models.Mock, bool)
 }
 
+// unscopedOutsideTestChecker is the zero-allocation counterpart to
+// unscopedOutsidePoolReader used by scopedMockDb.IsOutsideTest.
+type unscopedOutsideTestChecker interface {
+	isOutsideTestUnscoped(suiteScoped bool) bool
+}
+
+// IsOutsideTest implements integrations.IsOutsideTestReader, matching the ok
+// result of scopedMockDb.OutsideTestPool without building or filtering the
+// candidate pool (zero allocations on exact pass-through, allow-mode workers,
+// registered live worker PIDs, and pid <= 1; unregistered live descendant PIDs
+// walk /proc parent links without building the pool).
+func (s *scopedMockDb) IsOutsideTest() bool {
+	if s.passThrough() {
+		return integrations.IsOutsideTest(s.MockMemDb)
+	}
+	if !s.ExactMatchingArmed() {
+		return false
+	}
+	outside, suiteScoped := s.outsideUnscopedStatus()
+	if !outside {
+		return false
+	}
+	if uc, okUC := s.MockMemDb.(unscopedOutsideTestChecker); okUC {
+		return uc.isOutsideTestUnscoped(suiteScoped)
+	}
+	return integrations.IsOutsideTest(s.MockMemDb)
+}
+
+var _ integrations.IsOutsideTestReader = (*scopedMockDb)(nil)
+
 // OutsideTestPool forwards the wrapped store's outside-of-test candidate pool
 // and next-test ahead recordings (integrations.OutsideTestPoolReader), honoring
 // per-worker and live-start scopes when ExactMatching is armed without an
@@ -418,19 +448,9 @@ func (s *scopedMockDb) OutsideTestPool(kind models.Kind) (pool, ahead []*models.
 	if !s.ExactMatchingArmed() {
 		return nil, nil, false
 	}
-	var suiteScoped bool
-	if s.live {
-		outside, liveScoped := starts.Default.OutsideTest(s.pid)
-		if !outside {
-			return nil, nil, false
-		}
-		suiteScoped = liveScoped
-	} else if s.src != nil {
-		v := s.current()
-		if v.refused != "" || v.scope != "" || v.allow != nil {
-			return nil, nil, false
-		}
-		suiteScoped = v.universe != nil
+	outside, suiteScoped := s.outsideUnscopedStatus()
+	if !outside {
+		return nil, nil, false
 	}
 	if ur, okUR := s.MockMemDb.(unscopedOutsidePoolReader); okUR {
 		raw, ok := ur.outsideTestPoolUnscoped(kind, suiteScoped)
