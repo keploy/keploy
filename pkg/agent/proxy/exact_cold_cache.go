@@ -78,11 +78,21 @@ type coldSetKey struct {
 	kind models.Kind
 }
 
+type coldSFSetKey struct {
+	coldSetKey
+	dropSeq uint64
+}
+
 type coldLookupKey struct {
 	gen        uint64
 	processKey string
 	kind       models.Kind
 	key        string
+}
+
+type coldSFKey struct {
+	coldLookupKey
+	dropSeq uint64
 }
 
 type coldPivotKey struct {
@@ -167,6 +177,7 @@ type coldCacheShared struct {
 	refs atomic.Int32
 
 	mu             sync.RWMutex
+	dropSeq        uint64
 	cacheGen       uint64
 	setMetaByKind  map[models.Kind]*coldSetMeta
 	byKey          map[coldLookupKey]*coldKeyBucket
@@ -175,8 +186,8 @@ type coldCacheShared struct {
 	errLoggedGen   uint64
 	errLoggedKinds map[models.Kind]bool
 
-	sfSet coldSingleflight[coldSetKey, *coldSetMeta]
-	sfKey coldSingleflight[coldLookupKey, *coldKeyBucket]
+	sfSet coldSingleflight[coldSFSetKey, *coldSetMeta]
+	sfKey coldSingleflight[coldSFKey, *coldKeyBucket]
 
 	indexBuilds atomic.Int64
 
@@ -192,11 +203,22 @@ func newColdCacheShared() *coldCacheShared {
 	return s
 }
 
+func (s *coldCacheShared) currentDropSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	seq := s.dropSeq
+	s.mu.RUnlock()
+	return seq
+}
+
 func (s *coldCacheShared) dropIndex() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
+	s.dropSeq++
 	s.cacheGen = 0
 	s.setMetaByKind = nil
 	s.byKey = nil
@@ -807,6 +829,10 @@ func (m *MockManager) buildSetMeta(kind models.Kind, cfg *coldCacheOwnersConfig)
 	if len(staged) == 0 {
 		return meta
 	}
+	// Arm incremental byName indexing on the tier trees whenever resident
+	// recordings are indexed for cold-cache reads so Load() resolves resident
+	// entries in O(1) instead of scanning the tree on every call.
+	m.enableTierNameIndexes()
 	byKey := make(map[string][]coldResidentMeta)
 	names := make(map[string]struct{}, len(staged))
 	for _, mk := range staged {
@@ -850,23 +876,40 @@ func (m *MockManager) findResidentMockByName(kind models.Kind, name string) (*mo
 	trees := []*TreeDb{m.filtered, m.unfiltered, m.startup}
 	m.treesMu.RUnlock()
 	for _, t := range trees {
-		for _, mk := range m.treeValues(t, kind) {
-			if mk != nil && mk.Name == name {
+		if t == nil {
+			continue
+		}
+		if mk, indexed := t.findByNameAndKind(name, kind); indexed {
+			if mk != nil {
 				return mk, nil
 			}
+			continue
+		}
+		var found *models.Mock
+		t.rangeValues(func(v interface{}) bool {
+			if mk, ok := v.(*models.Mock); ok && mk != nil && mk.Name == name && (kind == "" || mk.Kind == kind) {
+				found = mk
+				return false
+			}
+			return true
+		})
+		if found != nil {
+			return found, nil
 		}
 	}
 	return nil, nil
 }
 
-func (m *MockManager) logColdCacheReadErrorOnce(s *coldCacheShared, rev uint64, kind models.Kind, key string, err error) {
+func (m *MockManager) logColdCacheReadErrorOnce(s *coldCacheShared, rev, startDropSeq uint64, kind models.Kind, key string, err error) {
 	if m.logger == nil || err == nil {
 		return
 	}
 	shouldLog := true
 	if s != nil {
 		s.mu.Lock()
-		if s.errLoggedGen == rev && s.errLoggedKinds != nil && s.errLoggedKinds[kind] {
+		if !m.coldCacheWriteAllowedLocked(s, rev, startDropSeq) {
+			shouldLog = false
+		} else if s.errLoggedGen == rev && s.errLoggedKinds != nil && s.errLoggedKinds[kind] {
 			shouldLog = false
 		} else {
 			if s.errLoggedGen != rev {
@@ -885,12 +928,24 @@ func (m *MockManager) logColdCacheReadErrorOnce(s *coldCacheShared, rev uint64, 
 	}
 }
 
-func (m *MockManager) getOrBuildSetMeta(s *coldCacheShared, rev uint64, canCache bool, kind models.Kind, cfg *coldCacheOwnersConfig) *coldSetMeta {
+// coldCacheWriteAllowedLocked reports whether an in-flight build for (rev,
+// startDropSeq) may still write into s. Caller holds s.mu.Lock().
+func (m *MockManager) coldCacheWriteAllowedLocked(s *coldCacheShared, rev, startDropSeq uint64) bool {
+	if m == nil || s == nil || m.closed.Load() || m.coldCache.shared.Load() != s {
+		return false
+	}
+	if m.RecordedSetGen() != rev || s.dropSeq != startDropSeq || s.cacheGen > rev {
+		return false
+	}
+	return true
+}
+
+func (m *MockManager) getOrBuildSetMeta(s *coldCacheShared, rev, startDropSeq uint64, canCache bool, kind models.Kind, cfg *coldCacheOwnersConfig) *coldSetMeta {
 	if !canCache || s == nil {
 		return m.buildSetMeta(kind, cfg)
 	}
 	s.mu.RLock()
-	if s.cacheGen == rev && s.setMetaByKind != nil {
+	if s.cacheGen == rev && s.dropSeq == startDropSeq && s.setMetaByKind != nil {
 		if meta, ok := s.setMetaByKind[kind]; ok {
 			s.mu.RUnlock()
 			return meta
@@ -898,9 +953,13 @@ func (m *MockManager) getOrBuildSetMeta(s *coldCacheShared, rev uint64, canCache
 	}
 	s.mu.RUnlock()
 
-	meta, _ := s.sfSet.Do(coldSetKey{gen: rev, kind: kind}, func() (*coldSetMeta, error) {
+	sfKey := coldSFSetKey{
+		coldSetKey: coldSetKey{gen: rev, kind: kind},
+		dropSeq:    startDropSeq,
+	}
+	meta, _ := s.sfSet.Do(sfKey, func() (*coldSetMeta, error) {
 		s.mu.RLock()
-		if s.cacheGen == rev && s.setMetaByKind != nil {
+		if s.cacheGen == rev && s.dropSeq == startDropSeq && s.setMetaByKind != nil {
 			if existing, ok := s.setMetaByKind[kind]; ok {
 				s.mu.RUnlock()
 				return existing, nil
@@ -909,20 +968,22 @@ func (m *MockManager) getOrBuildSetMeta(s *coldCacheShared, rev uint64, canCache
 		s.mu.RUnlock()
 
 		built := m.buildSetMeta(kind, cfg)
-		s.indexBuilds.Add(1)
 
 		s.mu.Lock()
-		if s.cacheGen != rev {
-			s.cacheGen = rev
-			s.setMetaByKind = make(map[models.Kind]*coldSetMeta)
-			s.byKey = make(map[coldLookupKey]*coldKeyBucket)
-			s.cachedEntries = 0
-			s.pivots = make(map[coldPivotKey]int)
+		if m.coldCacheWriteAllowedLocked(s, rev, startDropSeq) {
+			s.indexBuilds.Add(1)
+			if s.cacheGen != rev {
+				s.cacheGen = rev
+				s.setMetaByKind = make(map[models.Kind]*coldSetMeta)
+				s.byKey = make(map[coldLookupKey]*coldKeyBucket)
+				s.cachedEntries = 0
+				s.pivots = make(map[coldPivotKey]int)
+			}
+			if s.setMetaByKind == nil {
+				s.setMetaByKind = make(map[models.Kind]*coldSetMeta)
+			}
+			s.setMetaByKind[kind] = built
 		}
-		if s.setMetaByKind == nil {
-			s.setMetaByKind = make(map[models.Kind]*coldSetMeta)
-		}
-		s.setMetaByKind[kind] = built
 		s.mu.Unlock()
 		return built, nil
 	})
@@ -944,7 +1005,7 @@ func compareColdRanked(a, b coldRankedCandidate) int {
 	return cmp.Compare(a.cand.Name, b.cand.Name)
 }
 
-func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev uint64, processKey string, kind models.Kind, key string, cfg *coldCacheOwnersConfig, meta *coldSetMeta) (*coldKeyBucket, error) {
+func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev, startDropSeq uint64, processKey string, kind models.Kind, key string, cfg *coldCacheOwnersConfig, meta *coldSetMeta) (*coldKeyBucket, error) {
 	var residentForKey []coldResidentMeta
 	if meta != nil && len(meta.residentByKey) > 0 {
 		residentForKey = meta.residentByKey[key]
@@ -1022,7 +1083,7 @@ func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev uint64, processKey 
 			return true
 		})
 		if err != nil {
-			m.logColdCacheReadErrorOnce(s, rev, kind, key, err)
+			m.logColdCacheReadErrorOnce(s, rev, startDropSeq, kind, key, err)
 			return nil, err
 		}
 	} else {
@@ -1068,7 +1129,7 @@ func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev uint64, processKey 
 				err = firstLoadErr
 			}
 			if err != nil {
-				m.logColdCacheReadErrorOnce(s, rev, kind, key, err)
+				m.logColdCacheReadErrorOnce(s, rev, startDropSeq, kind, key, err)
 				return nil, err
 			}
 		}
@@ -1100,13 +1161,13 @@ func (m *MockManager) buildKeyBucket(s *coldCacheShared, rev uint64, processKey 
 	}, nil
 }
 
-func (m *MockManager) getOrBuildKeyBucket(s *coldCacheShared, rev uint64, canCache bool, processKey string, kind models.Kind, key string, cfg *coldCacheOwnersConfig, meta *coldSetMeta) (*coldKeyBucket, error) {
+func (m *MockManager) getOrBuildKeyBucket(s *coldCacheShared, rev, startDropSeq uint64, canCache bool, processKey string, kind models.Kind, key string, cfg *coldCacheOwnersConfig, meta *coldSetMeta) (*coldKeyBucket, error) {
 	if !canCache || s == nil {
-		return m.buildKeyBucket(s, rev, processKey, kind, key, cfg, meta)
+		return m.buildKeyBucket(s, rev, startDropSeq, processKey, kind, key, cfg, meta)
 	}
 	lk := coldLookupKey{gen: rev, processKey: processKey, kind: kind, key: key}
 	s.mu.RLock()
-	if s.cacheGen == rev && s.byKey != nil {
+	if s.cacheGen == rev && s.dropSeq == startDropSeq && s.byKey != nil {
 		if b, ok := s.byKey[lk]; ok {
 			s.mu.RUnlock()
 			return b, nil
@@ -1114,9 +1175,10 @@ func (m *MockManager) getOrBuildKeyBucket(s *coldCacheShared, rev uint64, canCac
 	}
 	s.mu.RUnlock()
 
-	return s.sfKey.Do(lk, func() (*coldKeyBucket, error) {
+	sfk := coldSFKey{coldLookupKey: lk, dropSeq: startDropSeq}
+	return s.sfKey.Do(sfk, func() (*coldKeyBucket, error) {
 		s.mu.RLock()
-		if s.cacheGen == rev && s.byKey != nil {
+		if s.cacheGen == rev && s.dropSeq == startDropSeq && s.byKey != nil {
 			if b, ok := s.byKey[lk]; ok {
 				s.mu.RUnlock()
 				return b, nil
@@ -1124,13 +1186,13 @@ func (m *MockManager) getOrBuildKeyBucket(s *coldCacheShared, rev uint64, canCac
 		}
 		s.mu.RUnlock()
 
-		b, err := m.buildKeyBucket(s, rev, processKey, kind, key, cfg, meta)
+		b, err := m.buildKeyBucket(s, rev, startDropSeq, processKey, kind, key, cfg, meta)
 		if err != nil {
 			// Never cache an incomplete list on read error.
 			return nil, err
 		}
 		s.mu.Lock()
-		if s.cacheGen == rev {
+		if m.coldCacheWriteAllowedLocked(s, rev, startDropSeq) && s.cacheGen == rev {
 			if s.byKey == nil {
 				s.byKey = make(map[coldLookupKey]*coldKeyBucket)
 			}
@@ -1158,7 +1220,7 @@ func computeColdPivot(slots []int, cfg *coldCacheOwnersConfig, openTest string) 
 	})
 }
 
-func (m *MockManager) getOrComputePivot(s *coldCacheShared, rev uint64, canCache bool, processKey string, kind models.Kind, key string, openTest string, slots []int, cfg *coldCacheOwnersConfig) int {
+func (m *MockManager) getOrComputePivot(s *coldCacheShared, rev, startDropSeq uint64, canCache bool, processKey string, kind models.Kind, key string, openTest string, slots []int, cfg *coldCacheOwnersConfig) int {
 	if cfg != nil && cfg.firstRecordedFirst {
 		return 0
 	}
@@ -1167,7 +1229,7 @@ func (m *MockManager) getOrComputePivot(s *coldCacheShared, rev uint64, canCache
 	}
 	pk := coldPivotKey{gen: rev, processKey: processKey, kind: kind, key: key, openTest: openTest}
 	s.mu.RLock()
-	if s.cacheGen == rev && s.pivots != nil {
+	if s.cacheGen == rev && s.dropSeq == startDropSeq && s.pivots != nil {
 		if p, ok := s.pivots[pk]; ok {
 			s.mu.RUnlock()
 			return p
@@ -1177,7 +1239,7 @@ func (m *MockManager) getOrComputePivot(s *coldCacheShared, rev uint64, canCache
 
 	p := computeColdPivot(slots, cfg, openTest)
 	s.mu.Lock()
-	if s.cacheGen == rev {
+	if m.coldCacheWriteAllowedLocked(s, rev, startDropSeq) && s.cacheGen == rev {
 		if s.pivots == nil {
 			s.pivots = make(map[coldPivotKey]int)
 		}
@@ -1244,12 +1306,28 @@ func (m *MockManager) ColdCacheReadPool(kind models.Kind, keys []string) (integr
 	if m == nil || m.closed.Load() || len(keys) == 0 || integrations.IsColdCacheDisallowedKind(kind) {
 		return integrations.ColdCacheSet{}, false
 	}
-	return m.coldCachePoolWithView(m.exactView(), kind, keys, m.RecordedSetGen(), "", "", nil, false)
+	rev := m.RecordedSetGen()
+	return m.coldCachePoolWithView(m.exactView(), kind, keys, rev, rev, "", "", nil, false)
 }
 
-func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys []string, rev uint64, overrideOpenTest, overrideProcessKey string, overrideSkip map[string]struct{}, hasOverride bool) (integrations.ColdCacheSet, bool) {
+func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys []string, indexRev, returnRev uint64, overrideOpenTest, overrideProcessKey string, overrideSkip map[string]struct{}, hasOverride bool) (integrations.ColdCacheSet, bool) {
 	if m == nil || m.closed.Load() || len(keys) == 0 || integrations.IsColdCacheDisallowedKind(kind) {
 		return integrations.ColdCacheSet{}, false
+	}
+	// Capture the shared cache handle and dropSeq BEFORE reading cfg or
+	// processOwners. Writers store updated config/source snapshots before
+	// calling s.dropIndex() (which acquires s.mu.Lock and bumps s.dropSeq), so
+	// reading startDropSeq under s.mu.RLock first guarantees any mid-call
+	// config/source/drop update either advances s.dropSeq past startDropSeq or
+	// is already visible to the config/processOwners loads below.
+	canCache := indexRev != 0 && integrations.KeptGeneration(indexRev)
+	s := m.coldCache.shared.Load()
+	var startDropSeq uint64
+	if canCache && s != nil {
+		startDropSeq = s.currentDropSeq()
+		if m.closed.Load() || m.RecordedSetGen() != indexRev {
+			return integrations.ColdCacheSet{}, false
+		}
 	}
 	cfg := m.coldCache.cfg.Load()
 	if cfg == nil || !cfg.ownersPresent {
@@ -1296,11 +1374,7 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 	}
 
 	processKey := resolveColdProcessKey(m.lookupColdProcessOwners(), explicitProcessKey, openTest, skipNames, fallbackCursor)
-
-	// An index/cache is used ONLY when rev != 0 && KeptGeneration(rev).
-	canCache := rev != 0 && integrations.KeptGeneration(rev)
-	s := m.coldCache.shared.Load()
-	meta := m.getOrBuildSetMeta(s, rev, canCache, kind, cfg)
+	meta := m.getOrBuildSetMeta(s, indexRev, startDropSeq, canCache, kind, cfg)
 
 	// Deduplicate requested keys while preserving order.
 	nonEmpty := make([]string, 0, len(keys))
@@ -1314,14 +1388,18 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 	}
 
 	if len(nonEmpty) == 1 {
-		b, err := m.getOrBuildKeyBucket(s, rev, canCache, processKey, kind, nonEmpty[0], cfg, meta)
+		b, err := m.getOrBuildKeyBucket(s, indexRev, startDropSeq, canCache, processKey, kind, nonEmpty[0], cfg, meta)
 		if err != nil {
 			return integrations.ColdCacheSet{}, false
 		}
-		pivot := m.getOrComputePivot(s, rev, canCache, processKey, kind, nonEmpty[0], openTest, b.slots, cfg)
+		// Scoped callers keep Pivot per call while reusing the process-keyed bucket.
+		pivot := m.getOrComputePivot(s, indexRev, startDropSeq, canCache && !hasOverride, processKey, kind, nonEmpty[0], openTest, b.slots, cfg)
+		if canCache && (m.closed.Load() || m.coldCache.shared.Load() != s || m.RecordedSetGen() != indexRev || (s != nil && s.currentDropSeq() != startDropSeq)) {
+			return integrations.ColdCacheSet{}, false
+		}
 		return integrations.ColdCacheSet{
 			Candidates:         b.candidates,
-			Rev:                rev,
+			Rev:                returnRev,
 			OpenTest:           openTest,
 			Pivot:              pivot,
 			SkipNames:          skipNames,
@@ -1333,7 +1411,7 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 	seen := make(map[string]struct{})
 	var merged []coldRankedCandidate
 	for _, k := range nonEmpty {
-		b, err := m.getOrBuildKeyBucket(s, rev, canCache, processKey, kind, k, cfg, meta)
+		b, err := m.getOrBuildKeyBucket(s, indexRev, startDropSeq, canCache, processKey, kind, k, cfg, meta)
 		if err != nil {
 			return integrations.ColdCacheSet{}, false
 		}
@@ -1357,9 +1435,12 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 	if !cfg.firstRecordedFirst {
 		pivot = computeColdPivot(slots, cfg, openTest)
 	}
+	if canCache && (m.closed.Load() || m.coldCache.shared.Load() != s || m.RecordedSetGen() != indexRev || (s != nil && s.currentDropSeq() != startDropSeq)) {
+		return integrations.ColdCacheSet{}, false
+	}
 	return integrations.ColdCacheSet{
 		Candidates:         cands,
-		Rev:                rev,
+		Rev:                returnRev,
 		OpenTest:           openTest,
 		Pivot:              pivot,
 		SkipNames:          skipNames,
@@ -1508,7 +1589,7 @@ func (h *heldScope) ColdCacheReadPool(kind models.Kind, keys []string) (integrat
 	if h.elsewhere() {
 		rev = h.elsewhereGen()
 	}
-	set, ok := h.coldCachePoolWithView(h.readView(), kind, keys, rev, "", "", nil, false)
+	set, ok := h.coldCachePoolWithView(h.readView(), kind, keys, rev, rev, "", "", nil, false)
 	if !ok || h.moved() {
 		return integrations.ColdCacheSet{}, false
 	}
@@ -1549,9 +1630,10 @@ type scopedColdCacheReader interface {
 }
 
 func (m *MockManager) coldCachePoolScoped(kind models.Kind, keys []string, openTest, processKey string, skipNames map[string]struct{}) (integrations.ColdCacheSet, bool) {
-	// Per-worker scopedMockDb views pass rev=0 so worker-specific views never
-	// share an unpartitioned cache across processes.
-	return m.coldCachePoolWithView(nil, kind, keys, 0, openTest, processKey, skipNames, true)
+	// Reuse the manager's RecordedSetGen for the store's own set metadata and
+	// process-keyed buckets while handing the parser Rev=0; Pivot and SkipNames
+	// stay per call.
+	return m.coldCachePoolWithView(nil, kind, keys, m.RecordedSetGen(), 0, openTest, processKey, skipNames, true)
 }
 
 func (s *roundScope) coldCachePoolScoped(kind models.Kind, keys []string, openTest, processKey string, skipNames map[string]struct{}) (integrations.ColdCacheSet, bool) {
@@ -1569,7 +1651,11 @@ func (h *heldScope) coldCachePoolScoped(kind models.Kind, keys []string, openTes
 	if h == nil || h.MockManager == nil || h.moved() {
 		return integrations.ColdCacheSet{}, false
 	}
-	set, ok := h.coldCachePoolWithView(nil, kind, keys, 0, openTest, processKey, skipNames, true)
+	indexRev := h.MockManager.RecordedSetGen()
+	if h.elsewhere() {
+		indexRev = h.elsewhereGen()
+	}
+	set, ok := h.coldCachePoolWithView(nil, kind, keys, indexRev, 0, openTest, processKey, skipNames, true)
 	if !ok || h.moved() {
 		return integrations.ColdCacheSet{}, false
 	}
