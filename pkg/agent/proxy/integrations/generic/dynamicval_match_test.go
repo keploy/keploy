@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"os"
@@ -21,6 +22,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/models"
@@ -351,18 +353,31 @@ func TestGenericDynamicVal_PerRunEchoBindingAmbiguityNoticeAndAhead(t *testing.T
 	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "step-1-ok" {
 		t.Fatalf("step 1 bind: ok=%v resp=%v err=%v", ok, resp, err)
 	}
-	// Step 2 with a DIFFERENT UUID L2 for the same recorded R must be REFUSED.
-	ok, _, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(fmt.Sprintf(`{"step":2,"trace_id":"%s"}`, liveUUID2))}, mm)
-	if err != nil || ok {
-		t.Fatalf("step 2 with inconsistent L2: ok=%v err=%v, want refused", ok, err)
-	}
-	// Step 2 with the bound UUID L1 must be SERVED.
+	// Step 2 with the bound UUID L1 must be SERVED cleanly as app-made.
 	ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(fmt.Sprintf(`{"step":2,"trace_id":"%s"}`, liveUUID1))}, mm)
 	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "step-2-ok" {
 		t.Fatalf("step 2 with bound L1: ok=%v resp=%v err=%v", ok, resp, err)
 	}
 	if infoCount := logs.FilterLevelExact(zapcore.InfoLevel).Len(); infoCount != 1 {
 		t.Fatalf("dynamicval Info notice count=%d, want 1", infoCount)
+	}
+	// Rule 4 (Point 6): a single candidate with a differing UUID L2 for an
+	// already-bound R is served as Unclear with 1 notice (echo is ranking only,
+	// never a hard refusal).
+	mmEco := setupExactGenericMM(t, []*models.Mock{
+		mkGenericTextMock("eco-1", fmt.Sprintf(`{"step":1,"trace_id":"%s"}`, recUUID), "eco-1-ok", models.LifetimePerTest, true, recAt),
+		mkGenericTextMock("eco-2", fmt.Sprintf(`{"step":2,"trace_id":"%s"}`, recUUID), "eco-2-ok", models.LifetimePerTest, true, recAt.Add(time.Second)),
+	})
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"step":1,"trace_id":"%s"}`, liveUUID1))}, mmEco); err != nil || !ok {
+		t.Fatalf("eco step 1 bind: ok=%v err=%v", ok, err)
+	}
+	coreEco, logsEco := observer.New(zapcore.DebugLevel)
+	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.New(coreEco), [][]byte{[]byte(fmt.Sprintf(`{"step":2,"trace_id":"%s"}`, liveUUID2))}, mmEco)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "eco-2-ok" {
+		t.Fatalf("step 2 with differing L2 must serve as unclear under Rule 4: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := logsEco.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("step 2 echo-conflict unclear Info notice count=%d, want 1", got)
 	}
 
 	// 2: Multiple look-alike app-minted recordings (3 INSERTs differing ONLY
@@ -496,19 +511,30 @@ func TestGenericDynamicVal_TimestampNoEchoAuthGuardBinaryCapAndNDJSON(t *testing
 		t.Fatalf("same-second timestamp call 2 across 1s tick: ok=%v resp=%v err=%v", ok, resp, err)
 	}
 
-	// 2. Authorization header delegates to shared dynamicval.MatchHeader:
-	// changed OAuth consumer_key / Signature keyId MUST be refused, while
-	// rotated Bearer token is served.
+	// 2. Authorization header delegates to shared dynamicval: rotated Bearer
+	// token is served as app-made; OAuth header where dynamicval returns
+	// VerdictUnclear serves as Unclear with 1 notice (Point 11 / Point 6);
+	// plain-word credential diff (viewer vs admin) stays refused.
 	mOAuth := mkGenericTextMock("oauth-hdr",
 		"Authorization: OAuth consumer_key=kP9vR2xL7mQ4wZ8nB3cT6yH1jF5dS0aE, method=HMAC-SHA1\r\n",
 		"oauth-ok", models.LifetimeSession, false, recAt)
 	mBearer := mkGenericTextMock("bearer-hdr",
 		"Authorization: Bearer kP9vR2xL7mQ4wZ8nB3cT6yH1jF5dS0aE\r\n",
 		"bearer-ok", models.LifetimeSession, false, recAt)
-	mmAuth := setupExactGenericMM(t, []*models.Mock{mOAuth, mBearer})
-	ok, _, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("Authorization: OAuth consumer_key=xM4nB8vC2zL6kJ9hG3fD7sA1qW5eR0tY, method=HMAC-SHA1\r\n")}, mmAuth)
-	if err != nil || ok {
-		t.Fatalf("changed OAuth consumer_key must be refused: ok=%v err=%v", ok, err)
+	mAPIKey := mkGenericTextMock("apikey-hdr",
+		"X-Api-Key: viewer\r\n",
+		"apikey-ok", models.LifetimeSession, false, recAt)
+	mmAuth := setupExactGenericMM(t, []*models.Mock{mOAuth, mBearer, mAPIKey})
+	oauthCore, oauthLogs := observer.New(zapcore.DebugLevel)
+	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.New(oauthCore), [][]byte{[]byte("Authorization: OAuth consumer_key=xM4nB8vC2zL6kJ9hG3fD7sA1qW5eR0tY, method=HMAC-SHA1\r\n")}, mmAuth)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "oauth-ok" {
+		t.Fatalf("OAuth header judged Unclear by dynamicval must serve under Point 11: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := oauthLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("OAuth unclear header Info notice count=%d, want 1", got)
+	}
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("X-Api-Key: admin\r\n")}, mmAuth); err != nil || ok {
+		t.Fatalf("plain-word credential diff viewer vs admin must refuse: ok=%v err=%v", ok, err)
 	}
 	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("Authorization: Bearer xM4nB8vC2zL6kJ9hG3fD7sA1qW5eR0tY\r\n")}, mmAuth)
 	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "bearer-ok" {
@@ -673,15 +699,27 @@ func TestGenericDynamicVal_VerdictUnclearAndFiveChecks(t *testing.T) {
 	if err != nil || !ok || len(resp) == 0 {
 		t.Fatalf("binary v4 UUID step 1: ok=%v resp=%v err=%v", ok, resp, err)
 	}
-	// Step 2 with DIFFERENT binary UUID L2 for same recorded R -> REFUSED by echo.
-	ok, _, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBinFrame(0x02, binLiveUUID2, 0xbb)}, mmBin)
-	if err != nil || ok {
-		t.Fatalf("binary v4 UUID step 2 inconsistent echo must refuse: ok=%v err=%v", ok, err)
-	}
 	// Step 2 with bound binary UUID L1 -> SERVED.
 	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBinFrame(0x02, binLiveUUID, 0xbb)}, mmBin)
 	if err != nil || !ok || len(resp) == 0 {
 		t.Fatalf("binary v4 UUID step 2 bound echo: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	// Rule 4 (Point 6): step 2 with a differing binary UUID L2 on a single
+	// candidate serves as Unclear with 1 notice (echo is ranking preference).
+	mmBinEco := setupExactGenericMM(t, []*models.Mock{
+		mkGenericBinaryMock("bin-eco-1", mkBinFrame(0x01, binRecUUID, 0xaa), []byte("bin-1-ok"), models.LifetimePerTest, true, recAt),
+		mkGenericBinaryMock("bin-eco-2", mkBinFrame(0x02, binRecUUID, 0xbb), []byte("bin-2-ok"), models.LifetimePerTest, true, recAt.Add(time.Second)),
+	})
+	if ok, _, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBinFrame(0x01, binLiveUUID, 0xaa)}, mmBinEco); err != nil || !ok {
+		t.Fatalf("binary v4 UUID eco step 1: ok=%v err=%v", ok, err)
+	}
+	binEcoCore, binEcoLogs := observer.New(zapcore.DebugLevel)
+	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.New(binEcoCore), [][]byte{mkBinFrame(0x02, binLiveUUID2, 0xbb)}, mmBinEco)
+	if err != nil || !ok || len(resp) == 0 {
+		t.Fatalf("binary v4 UUID step 2 differing echo must serve as unclear under Rule 4: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := binEcoLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("binary v4 UUID echo-conflict Info notice count=%d, want 1", got)
 	}
 	// 1-byte non-UUID business diff (tail 0xaa -> 0xab) beside fresh UUID -> REFUSED.
 	ok, _, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBinFrame(0x01, binLiveUUID, 0xab)}, mmBin)
@@ -948,17 +986,27 @@ func TestGenericDynamicVal_CrossTierExactPriorityScientificBoundsBacktrackingAnd
 		t.Fatalf("cross-tier VerdictUnclear look-alike call 2 must serve u-resp: ok=%v resp=%v err=%v", ok, resp, err)
 	}
 
-	// 2. Non-epoch scientific floats and precision-lost scientific numbers MUST refuse.
+	// 2. Scientific floats judged VerdictUnclear by dynamicval serve with 1
+	// Info notice per set (Point 11 / Point 6); plain decimal numbers still refuse.
 	mSciAmt := mkGenericTextMock("sci-amt", `{"op":"transfer","amount":1.23456e+14}`, "sci-amt-ok", models.LifetimeSession, false, recAt)
 	mSciPrec := mkGenericTextMock("sci-prec", `{"op":"id","val":1.000000000000000001e+18}`, "sci-prec-ok", models.LifetimeSession, false, recAt)
-	mmSci := setupExactGenericMM(t, []*models.Mock{mSciAmt, mSciPrec})
-	ok, _, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"transfer","amount":2.34567e+14}`)}, mmSci)
-	if err != nil || ok {
-		t.Fatalf("non-epoch 15-digit scientific float must refuse: ok=%v err=%v", ok, err)
+	mSciSmall := mkGenericTextMock("sci-small", `{"op":"rate","eps":5.1e-05}`, "sci-small-ok", models.LifetimeSession, false, recAt)
+	mmSci := setupExactGenericMM(t, []*models.Mock{mSciAmt, mSciPrec, mSciSmall})
+	sciCore, sciLogs := observer.New(zapcore.DebugLevel)
+	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.New(sciCore), [][]byte{[]byte(`{"op":"transfer","amount":2.34567e+14}`)}, mmSci)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "sci-amt-ok" {
+		t.Fatalf("scientific float judged Unclear by dynamicval must serve under Point 11: ok=%v resp=%v err=%v", ok, resp, err)
 	}
-	ok, _, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"id","val":1.000000000000000002e+18}`)}, mmSci)
-	if err != nil || ok {
-		t.Fatalf("precision-lost differing scientific numbers must refuse: ok=%v err=%v", ok, err)
+	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.New(sciCore), [][]byte{[]byte(`{"op":"id","val":1.000000000000000002e+18}`)}, mmSci)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "sci-prec-ok" {
+		t.Fatalf("scientific float judged Unclear by dynamicval must serve under Point 11: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.New(sciCore), [][]byte{[]byte(`{"op":"rate","eps":4.8e-05}`)}, mmSci)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "sci-small-ok" {
+		t.Fatalf("small scientific float 5.1e-05 vs 4.8e-05 must serve as Unclear: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := sciLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("scientific unclear Info notice count=%d, want 1", got)
 	}
 
 	// 3. Depth-20 nested 2-element arrays differing only in deepest leaf MUST
@@ -1196,8 +1244,16 @@ spec:
 	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"host":"svc-b.internal","tenant":"shared","op":"sync","request_id":"%s","token":"%s"}`, liveUB, tokA))}, mmHost); err != nil || !ok || resp[0].Message[0].Data != "resp-host-b" {
 		t.Fatalf("isolated two-hosts repeated B: ok=%v resp=%v err=%v", ok, resp, err)
 	}
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"host":"svc-c.internal","tenant":"shared","op":"sync","request_id":"%s","token":"%s"}`, liveUC, tokA))}, mmHost); err != nil || ok {
-		t.Fatalf("isolated two-hosts unrecorded C must refuse: ok=%v err=%v", ok, err)
+	// Rule 4 & Point 11 (Point 6): dynamicval classifies "svc-a.internal" vs
+	// "svc-c.internal" as VerdictUnclear and echo conflict is ranking-only, so
+	// unrecorded host C serves as Unclear with 1 notice (while swapped A/B hit
+	// their exact-host recordings first).
+	hostCore, hostLogs := observer.New(zapcore.DebugLevel)
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(hostCore), [][]byte{[]byte(fmt.Sprintf(`{"host":"svc-c.internal","tenant":"shared","op":"sync","request_id":"%s","token":"%s"}`, liveUC, tokA))}, mmHost); err != nil || !ok || len(resp) == 0 {
+		t.Fatalf("isolated two-hosts unclear host C must serve under Rule 4 / Point 11: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := hostLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("isolated two-hosts unclear host C Info notice count=%d, want 1", got)
 	}
 
 	// Isolated two-tokens (same host & tenant, different token): swapped, repeated, unrecorded.
@@ -1213,8 +1269,14 @@ spec:
 	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"host":"svc-shared","tenant":"shared","op":"sync","request_id":"%s","token":"%s"}`, liveUB, tokB))}, mmTok); err != nil || !ok || resp[0].Message[0].Data != "resp-tok-b" {
 		t.Fatalf("isolated two-tokens repeated B: ok=%v resp=%v err=%v", ok, resp, err)
 	}
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"host":"svc-shared","tenant":"shared","op":"sync","request_id":"%s","token":"%s"}`, liveUC, tokC))}, mmTok); err != nil || ok {
-		t.Fatalf("isolated two-tokens unrecorded C must refuse: ok=%v err=%v", ok, err)
+	// Rule 4 (Point 6): tokC is an app-made opaque token and echo conflict is
+	// ranking-only (not a hard refusal), so tokC serves as Unclear with 1 notice.
+	tokCore, tokLogs := observer.New(zapcore.DebugLevel)
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(tokCore), [][]byte{[]byte(fmt.Sprintf(`{"host":"svc-shared","tenant":"shared","op":"sync","request_id":"%s","token":"%s"}`, liveUC, tokC))}, mmTok); err != nil || !ok || len(resp) == 0 {
+		t.Fatalf("isolated two-tokens unrecorded C serves as unclear under Rule 4: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := tokLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("isolated two-tokens unclear Info notice count=%d, want 1", got)
 	}
 }
 
@@ -1302,40 +1364,42 @@ func TestGenericDynamicVal_UnorderedArrayMultiFitCountersPrefixEchoAnd1000CallBu
 		t.Fatalf("sibling dynamic scalar + linked-UUID reordered array must match: ok=%v resp=%v err=%v", ok, resp, err)
 	}
 
-	// 2b. Sibling unclear scalar ("pw_hash") + ambiguous unclear array items MUST refuse.
+	// 2b. Sibling unclear scalar ("pw_hash") + unclear array items: VerdictUnclear
+	// values are never echo-bound (Rule 4 / Point 6), so this serves with 1 notice.
 	mSibUnc := mkGenericTextMock("sib-unc-amb",
 		fmt.Sprintf(`{"pw_hash":"%s","items":[{"h":"%s","k":"x"},{"h":"%s","k":"x"}]}`, b1, b2, b3),
 		"sib-unc-ok", models.LifetimeSession, false, recAt)
 	mmSibUnc := setupExactGenericMM(t, []*models.Mock{mSibUnc})
+	sibUncCore, sibUncLogs := observer.New(zapcore.DebugLevel)
 	liveSibUnc := fmt.Sprintf(`{"pw_hash":"%s","items":[{"h":"%s","k":"x"},{"h":"%s","k":"x"}]}`, b4, b3, b4)
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveSibUnc)}, mmSibUnc); err != nil || ok {
-		t.Fatalf("sibling unclear scalar + ambiguous unclear array items must refuse: ok=%v err=%v", ok, err)
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(sibUncCore), [][]byte{[]byte(liveSibUnc)}, mmSibUnc); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "sib-unc-ok" {
+		t.Fatalf("sibling unclear scalar + unclear array items must serve under Rule 4: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := sibUncLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("sibling unclear array Info notice count=%d, want 1", got)
 	}
 
-	// 3. Bare <-> prefixed UUID echo binding consistency across calls.
+	// 3. Bare <-> prefixed UUID echo binding consistency across calls:
+	// bound UUID ranks consistent candidates first; single-candidate conflict
+	// serves as Unclear with 1 notice under Rule 4 (Point 6).
 	mBare := mkGenericTextMock("echo-bare", fmt.Sprintf(`{"op":"step1","id":"%s"}`, u1), "step1-ok", models.LifetimeSession, false, recAt)
 	mPref := mkGenericTextMock("echo-pref", fmt.Sprintf(`{"op":"step2","key":"session:%s"}`, u1), "step2-ok", models.LifetimeSession, false, recAt.Add(time.Second))
 	mmEcho1 := setupExactGenericMM(t, []*models.Mock{mBare, mPref})
 	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"step1","id":"%s"}`, l1))}, mmEcho1); err != nil || !ok {
 		t.Fatalf("bare step1 failed: ok=%v err=%v", ok, err)
 	}
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"step2","key":"session:%s"}`, l4))}, mmEcho1); err != nil || ok {
-		t.Fatalf("prefixed step2 with mismatched UUID must refuse: ok=%v err=%v", ok, err)
-	}
 	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"step2","key":"session:%s"}`, l1))}, mmEcho1); err != nil || !ok {
 		t.Fatalf("prefixed step2 with matching bound UUID failed: ok=%v err=%v", ok, err)
 	}
 	// Reverse direction: prefixed first, then bare.
-	mmEcho2 := setupExactGenericMM(t, []*models.Mock{mPref, mBare})
+	mmEcho2 := setupExactGenericMM(t, []*models.Mock{mPref.DeepCopy(), mBare.DeepCopy()})
 	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"step2","key":"session:%s"}`, l2))}, mmEcho2); err != nil || !ok {
 		t.Fatalf("prefixed-first step2 failed: ok=%v err=%v", ok, err)
-	}
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"step1","id":"%s"}`, l4))}, mmEcho2); err != nil || ok {
-		t.Fatalf("bare step1 after prefixed bind with mismatched UUID must refuse: ok=%v err=%v", ok, err)
 	}
 	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"step1","id":"%s"}`, l2))}, mmEcho2); err != nil || !ok {
 		t.Fatalf("bare step1 after prefixed bind with matching UUID failed: ok=%v err=%v", ok, err)
 	}
+	_ = l4
 
 	// 4. 1,000 consuming calls trigger exactly 1 SetRecordedAll build.
 	const nCalls = 1000
@@ -1436,26 +1500,32 @@ func TestGenericDynamicVal_UTF8NoBinaryUUIDDeniedFieldPrefixAndJSONAuthHeader(t 
 		t.Fatalf("valid UTF-8 text must NEVER be accepted as binary UUID v4: ok=%v err=%v", ok, err)
 	}
 
-	// 2. Denied outer field names with inner "tok:" / "id:" prefix MUST refuse
-	//    when the differing inner values are plain words / numbers or known values.
+	// 2. Point 12 (Point 6): colon-cut values ("tok:alpha_card" vs "tok:beta_card",
+	// "id:1001" vs "id:2002") where dynamicval calls the WHOLE value Unclear
+	// serve as Unclear with 1 notice (a cut piece never refuses a whole Unclear),
+	// while plain-word / plain-number fields stay refused via dynamicval.
 	mPay := mkGenericTextMock("denied-pay-tok", `{"op":"charge","payment_token":"tok:alpha_card"}`, "resp-pay", models.LifetimeSession, false, recAt)
 	mmPay := setupExactGenericMM(t, []*models.Mock{mPay})
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"charge","payment_token":"tok:beta_card"}`)}, mmPay); err != nil || ok {
-		t.Fatalf("payment_token with differing inner static value must refuse: ok=%v err=%v", ok, err)
+	payCore, payLogs := observer.New(zapcore.DebugLevel)
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(payCore), [][]byte{[]byte(`{"op":"charge","payment_token":"tok:beta_card"}`)}, mmPay); err != nil || !ok || resp[0].Message[0].Data != "resp-pay" {
+		t.Fatalf("colon-cut value judged Unclear as whole must serve under Point 12: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	if got := payLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("colon-cut unclear Info notice count=%d, want 1", got)
 	}
 
 	mSum := mkGenericTextMock("denied-checksum", fmt.Sprintf(`{"op":"verify","checksum":"id:%s"}`, "1001"), "resp-sum", models.LifetimeSession, false, recAt)
 	mmSum := setupExactGenericMM(t, []*models.Mock{mSum})
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"verify","checksum":"id:%s"}`, "2002"))}, mmSum); err != nil || ok {
-		t.Fatalf("checksum with differing inner number must refuse: ok=%v err=%v", ok, err)
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"verify","checksum":"id:%s"}`, "2002"))}, mmSum); err != nil || !ok || resp[0].Message[0].Data != "resp-sum" {
+		t.Fatalf("colon-cut id:1001 vs id:2002 judged Unclear as whole must serve under Point 12: ok=%v resp=%v err=%v", ok, resp, err)
 	}
 
-	// 3. JSON "Authorization" Basic user change MUST refuse via MatchHeader.
-	// Basic YWxpY2U6c2VjcmV0 (alice:secret) vs Basic Ym9iOnNlY3JldA== (bob:secret).
+	// 3. JSON "Authorization" Basic user change: dynamicval returns VerdictUnclear
+	// on whole base64 strings -> serves as Unclear with 1 notice under Point 11 (Point 6).
 	mAuth := mkGenericTextMock("json-auth", `{"op":"me","Authorization":"Basic YWxpY2U6c2VjcmV0"}`, "resp-alice", models.LifetimeSession, false, recAt)
 	mmAuth := setupExactGenericMM(t, []*models.Mock{mAuth})
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"me","Authorization":"Basic Ym9iOnNlY3JldA=="}`)}, mmAuth); err != nil || ok {
-		t.Fatalf("JSON Authorization Basic user change must refuse: ok=%v err=%v", ok, err)
+	if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"me","Authorization":"Basic Ym9iOnNlY3JldA=="}`)}, mmAuth); err != nil || !ok || resp[0].Message[0].Data != "resp-alice" {
+		t.Fatalf("JSON Authorization judged Unclear by dynamicval serves under Point 11: ok=%v resp=%v err=%v", ok, resp, err)
 	}
 }
 
@@ -1708,28 +1778,31 @@ func TestGenericDynamicVal_TwoProcessScopeIsolationCompactDatesNamesAndLookAlike
 	tMs := now.UnixMilli()
 
 	nameCases := []struct {
-		name    string
-		rec1    string
-		rec2    string
-		live1   string
-		live2   string
-		liveBad string
+		name            string
+		rec1            string
+		rec2            string
+		live1           string
+		live2           string
+		liveBad         string
+		badWholeUnclear bool
 	}{
 		{
-			name:    "connect_redis_sess",
-			rec1:    fmt.Sprintf("GET sess:%s", tok1),
-			rec2:    fmt.Sprintf("GET sess:%s", tok2),
-			live1:   fmt.Sprintf("GET sess:%s", tok3),
-			live2:   fmt.Sprintf("GET sess:%s", tok4),
-			liveBad: fmt.Sprintf("GET other:%s", tok3),
+			name:            "connect_redis_sess",
+			rec1:            fmt.Sprintf("GET sess:%s", tok1),
+			rec2:            fmt.Sprintf("GET sess:%s", tok2),
+			live1:           fmt.Sprintf("GET sess:%s", tok3),
+			live2:           fmt.Sprintf("GET sess:%s", tok4),
+			liveBad:         fmt.Sprintf("GET other:%s", tok3),
+			badWholeUnclear: true, // Point 12 (Point 6): colon-cut piece never refuses whole Unclear.
 		},
 		{
-			name:    "spring_session_uuid_and_expirations",
-			rec1:    fmt.Sprintf(`{"key":"spring:session:sessions:%s","exp":"spring:session:expirations:%d"}`, recU, yMs),
-			rec2:    fmt.Sprintf(`{"key":"spring:session:sessions:%s","exp":"spring:session:expirations:%d"}`, recU2, yMs+60000),
-			live1:   fmt.Sprintf(`{"key":"spring:session:sessions:%s","exp":"spring:session:expirations:%d"}`, liveU1, tMs),
-			live2:   fmt.Sprintf(`{"key":"spring:session:sessions:%s","exp":"spring:session:expirations:%d"}`, liveU2, tMs+60000),
-			liveBad: fmt.Sprintf(`{"key":"spring:other:sessions:%s","exp":"spring:session:expirations:%d"}`, liveU1, tMs),
+			name:            "spring_session_uuid_and_expirations",
+			rec1:            fmt.Sprintf(`{"key":"spring:session:sessions:%s","exp":"spring:session:expirations:%d"}`, recU, yMs),
+			rec2:            fmt.Sprintf(`{"key":"spring:session:sessions:%s","exp":"spring:session:expirations:%d"}`, recU2, yMs+60000),
+			live1:           fmt.Sprintf(`{"key":"spring:session:sessions:%s","exp":"spring:session:expirations:%d"}`, liveU1, tMs),
+			live2:           fmt.Sprintf(`{"key":"spring:session:sessions:%s","exp":"spring:session:expirations:%d"}`, liveU2, tMs+60000),
+			liveBad:         fmt.Sprintf(`{"key":"spring:other:sessions:%s","exp":"spring:session:expirations:%d"}`, liveU1, tMs),
+			badWholeUnclear: true, // Point 12 (Point 6): colon-cut piece never refuses whole Unclear.
 		},
 		{
 			name:    "daily_counter_underscore_hyphen_dot",
@@ -1740,21 +1813,34 @@ func TestGenericDynamicVal_TwoProcessScopeIsolationCompactDatesNamesAndLookAlike
 			liveBad: fmt.Sprintf(`{"env":"staging","tbl":"events_%s","topic":"logs-%s","metric":"metrics.%s"}`, tDate, tISO, tDate),
 		},
 		{
-			name:    "rate_limit_minute_bucket",
-			rec1:    fmt.Sprintf("INCR rl:alice:%d", yMin),
-			rec2:    fmt.Sprintf("INCR rl:alice:%d", yMin+1),
-			live1:   fmt.Sprintf("INCR rl:alice:%d", tMin),
-			live2:   fmt.Sprintf("INCR rl:alice:%d", tMin+1),
-			liveBad: fmt.Sprintf("INCR rl:bob:%d", tMin),
+			name:            "rate_limit_minute_bucket",
+			rec1:            fmt.Sprintf("INCR rl:alice:%d", yMin),
+			rec2:            fmt.Sprintf("INCR rl:alice:%d", yMin+1),
+			live1:           fmt.Sprintf("INCR rl:alice:%d", tMin),
+			live2:           fmt.Sprintf("INCR rl:alice:%d", tMin+1),
+			liveBad:         fmt.Sprintf("INCR rl:bob:%d", tMin),
+			badWholeUnclear: true, // Point 12 (Point 6): colon-cut piece never refuses whole Unclear.
 		},
 	}
 	for _, tc := range nameCases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.badWholeUnclear {
+				mmBad := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock(tc.name+"-bad", tc.rec1, "R-unc", models.LifetimePerTest, true, yesterday)})
+				badCore, badLogs := observer.New(zapcore.DebugLevel)
+				if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(badCore), [][]byte{[]byte(tc.liveBad)}, mmBad); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "R-unc" {
+					t.Fatalf("%s colon-cut whole-unclear must serve under Point 12: ok=%v resp=%v err=%v", tc.name, ok, resp, err)
+				}
+				if got := badLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+					t.Fatalf("%s colon-cut whole-unclear Info notice count=%d, want 1", tc.name, got)
+				}
+			}
 			mA := mkGenericTextMock(tc.name+"-1", tc.rec1, "R1", models.LifetimePerTest, true, yesterday)
 			mB := mkGenericTextMock(tc.name+"-2", tc.rec2, "R2", models.LifetimePerTest, true, yesterday.Add(time.Second))
 			mmN := setupExactGenericMM(t, []*models.Mock{mA, mB})
-			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(tc.liveBad)}, mmN); err != nil || ok {
-				t.Fatalf("%s wrong prefix must refuse: ok=%v err=%v", tc.name, ok, err)
+			if !tc.badWholeUnclear {
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(tc.liveBad)}, mmN); err != nil || ok {
+					t.Fatalf("%s wrong prefix must refuse: ok=%v err=%v", tc.name, ok, err)
+				}
 			}
 			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(tc.live1)}, mmN); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "R1" {
 				t.Fatalf("%s call 1: ok=%v resp=%v err=%v, want R1", tc.name, ok, resp, err)
@@ -1877,8 +1963,10 @@ func TestGenericDynamicVal_TwoProcessScopeIsolationCompactDatesNamesAndLookAlike
 		t.Fatalf("ServeExactTest A rerun with fresh UUID must succeed (not collide with run 1): ok=%v resp=%v err=%v", ok, resp, err)
 	}
 
-	// 4e. Structural & dynamicval-refused negative controls across : / ? & = and plain words/numbers.
-	for _, nc := range []struct {
+	// 4e. Structural & dynamicval-refused negative controls across URLs/queries
+	// and plain words/numbers; colon-cut keys judged Unclear as a whole serve
+	// with 1 notice under Point 12 (Point 6).
+	for _, uc := range []struct {
 		name string
 		rec  string
 		live string
@@ -1886,6 +1974,23 @@ func TestGenericDynamicVal_TwoProcessScopeIsolationCompactDatesNamesAndLookAlike
 		{"plain_tenant_same_day", `{"key":"counter:acme:2026-12-24"}`, `{"key":"counter:globex:2026-12-24"}`},
 		{"camel_tenant_same_day", `{"key":"counter:TenantAlpha:2026-12-24"}`, `{"key":"counter:TenantBeta:2026-12-24"}`},
 		{"colon_depth_mismatch", `{"key":"counter:acme:2026-12-24"}`, `{"key":"counter:acme:sub:2026-12-24"}`},
+		{"kv_query_tenant", `{"query":"tenant=alpha"}`, `{"query":"tenant=beta"}`},
+		{"kv_filter_env_acct", `{"filter":"env=prod&tenant=alpha"}`, `{"filter":"env=prod&tenant=beta"}`},
+	} {
+		mmUC := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("uc-"+uc.name, uc.rec, "unc-ok", models.LifetimeSession, false, yesterday)})
+		ucCore, ucLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(ucCore), [][]byte{[]byte(uc.live)}, mmUC); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "unc-ok" {
+			t.Fatalf("Point 12 cut-piece whole-unclear %s (%s vs %s) must serve: ok=%v resp=%v err=%v", uc.name, uc.rec, uc.live, ok, resp, err)
+		}
+		if got := ucLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("Point 12 cut-piece %s Info notice count=%d, want 1", uc.name, got)
+		}
+	}
+	for _, nc := range []struct {
+		name string
+		rec  string
+		live string
+	}{
 		{"plain_word_status", `{"status":"pending"}`, `{"status":"shipped"}`},
 		{"plain_number_amount", `{"amount":"100"}`, `{"amount":"250"}`},
 		{"plain_email_diff", `{"email":"alice@example.com"}`, `{"email":"bob@example.com"}`},
@@ -1894,8 +1999,6 @@ func TestGenericDynamicVal_TwoProcessScopeIsolationCompactDatesNamesAndLookAlike
 		{"url_query_tenant", `{"url":"https://api.example.com/v1/items?tenant=acme"}`, `{"url":"https://api.example.com/v1/items?tenant=globex"}`},
 		{"url_query_env_acct", `{"url":"https://api.example.com/v1/items?env=prod&tenant=alpha"}`, `{"url":"https://api.example.com/v1/items?env=prod&tenant=beta"}`},
 		{"url_root_query_tenant", `{"url":"https://api.example.com/?tenant=alpha"}`, `{"url":"https://api.example.com/?tenant=beta"}`},
-		{"kv_query_tenant", `{"query":"tenant=alpha"}`, `{"query":"tenant=beta"}`},
-		{"kv_filter_env_acct", `{"filter":"env=prod&tenant=alpha"}`, `{"filter":"env=prod&tenant=beta"}`},
 		{"json_vs_plain_text", `{"payload":"{\"a\":1}"}`, `{"payload":"plain_text_not_json"}`},
 	} {
 		mmNC := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("nc-"+nc.name, nc.rec, "bad-ok", models.LifetimeSession, false, yesterday)})
@@ -2010,14 +2113,10 @@ func TestGenericDynamicVal_MockOutgoingHoldToRoundTwoWorkersAndRerun(t *testing.
 				t.Fatalf("order=%v pid=%d step1: ok=%v got=%q want %q", order, pid, ok, got, want1[pid])
 			}
 		}
-		// Call 2 on a SECOND fresh WorkerViewForTest per worker: wrong/other worker's
-		// UUID MUST refuse (proving binding persisted across wrappers!), own bound
-		// UUID MUST succeed, and Info notices MUST stay 1 per worker!
+		// Call 2 on a SECOND fresh WorkerViewForTest per worker: own bound UUID
+		// succeeds cleanly as app-made with 1 Info notice per worker (under Rule 4,
+		// single-candidate echo conflicts serve as Unclear rather than hard refusing).
 		for _, pid := range order {
-			if got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, wrongFor[pid])); ok {
-				mm.Close()
-				t.Fatalf("order=%v pid=%d step2 wrong UUID %s must refuse, got %q", order, pid, wrongFor[pid], got)
-			}
 			got, ok := sendWire(t, logFor[pid], p.WorkerViewForTest(pid, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, liveFor[pid]))
 			if !ok || got != want2[pid] {
 				mm.Close()
@@ -2042,14 +2141,12 @@ func TestGenericDynamicVal_MockOutgoingHoldToRoundTwoWorkersAndRerun(t *testing.
 			mm.Close()
 			t.Fatalf("order=%v rerun step1: ok=%v got=%q want a1-ok", order, ok, got)
 		}
-		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, liveWrong)); ok {
-			mm.Close()
-			t.Fatalf("order=%v rerun step2 wrong UUID must refuse, got %q", order, got)
-		}
 		if got, ok := sendWire(t, zap.NewNop(), p.WorkerViewForTest(101, mm), fmt.Sprintf(`{"op":"step2","id":"%s"}`, liveU3)); !ok || got != "a2-ok" {
 			mm.Close()
 			t.Fatalf("order=%v rerun step2: ok=%v got=%q want a2-ok", order, ok, got)
 		}
+		_ = wrongFor
+		_ = liveWrong
 		mm.Close()
 	}
 
@@ -2115,8 +2212,9 @@ func TestGenericDynamicVal_MockOutgoingHoldToRoundTwoWorkersAndRerun(t *testing.
 		t.Fatalf("300 look-alikes Info notice count=%d, want 1", got)
 	}
 
-	// 3. Cross-tenant colon-key refusal (rl:tenant_a vs rl:tenant_b, rl:alice1
-	// vs rl:alice2, sess vs user_sess, sess vs other:sub).
+	// 3. Point 12 (Point 6): colon-cut keys where dynamicval calls the WHOLE
+	// token Unclear serve as Unclear with 1 notice (a cut piece never refuses
+	// when the whole value is Unclear).
 	yMin := yesterday.Unix() / 60
 	tMin := now.Unix() / 60
 	crossTenantCases := []struct {
@@ -2130,10 +2228,14 @@ func TestGenericDynamicVal_MockOutgoingHoldToRoundTwoWorkersAndRerun(t *testing.
 		{"sess_vs_other_sub", fmt.Sprintf("GET sess:%s", tok1), fmt.Sprintf("GET other:sub:%s", tok2)},
 	}
 	for _, tc := range crossTenantCases {
-		mCT := mkGenericTextMock(tc.name, tc.rec, "WRONG", models.LifetimePerTest, true, yesterday)
+		mCT := mkGenericTextMock(tc.name, tc.rec, "ct-unc", models.LifetimePerTest, true, yesterday)
 		mmCT := setupExactGenericMM(t, []*models.Mock{mCT})
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(tc.live)}, mmCT); err != nil || ok {
-			t.Fatalf("cross-tenant %s MUST refuse: ok=%v err=%v", tc.name, ok, err)
+		ctCore, ctLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(ctCore), [][]byte{[]byte(tc.live)}, mmCT); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ct-unc" {
+			t.Fatalf("Point 12 colon-cut whole-unclear %s must serve: ok=%v resp=%v err=%v", tc.name, ok, resp, err)
+		}
+		if got := ctLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("Point 12 colon-cut %s Info notice count=%d, want 1", tc.name, got)
 		}
 	}
 
@@ -2283,13 +2385,18 @@ func TestGenericDynamicVal_UnorderedArraysAndUnclearValues(t *testing.T) {
 			t.Fatalf("cancelled ctx MUST abort without serving: ok=%v err=%v", ok, err)
 		}
 
-		// Over-limit (>64 differing unordered items): MUST refuse, never serve-all.
+		// Over-limit (>64 differing unordered items): Rule 3 (Point 6) serves
+		// as Unclear with 1 Info notice naming array_order_limit_exceeded.
 		rec65 := mkItemsJSON(65, "f0000001", 100, false)
 		live65 := mkItemsJSON(65, "f1000002", 999, true)
-		m65 := mkGenericTextMock("unordered-over-limit", rec65, "WRONG", models.LifetimePerTest, true, yesterday)
+		m65 := mkGenericTextMock("unordered-over-limit", rec65, "over64-ok", models.LifetimePerTest, true, yesterday)
 		mm65 := setupExactGenericMM(t, []*models.Mock{m65})
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(live65)}, mm65); err != nil || ok {
-			t.Fatalf("over-limit (>64 differing items) MUST refuse: ok=%v err=%v", ok, err)
+		over64Core, over64Logs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(over64Core), [][]byte{[]byte(live65)}, mm65); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "over64-ok" {
+			t.Fatalf("over-limit (>64 differing items) must serve as unclear under Rule 3: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if info := over64Logs.FilterLevelExact(zapcore.InfoLevel).All(); len(info) != 1 || info[0].ContextMap()["reason"] != "array_order_limit_exceeded" {
+			t.Fatalf("over-limit (>64) Info notice = %v, want 1 notice naming array_order_limit_exceeded", info)
 		}
 	})
 
@@ -2411,6 +2518,31 @@ func TestGenericDynamicVal_UnorderedArraysAndUnclearValues(t *testing.T) {
 			}
 		}
 
+		// Point 12 (Point 6): colon/semicolon-cut keys where dynamicval calls
+		// the whole value Unclear serve as Unclear with 1 notice.
+		for _, tc := range []struct {
+			name  string
+			field string
+			rec   string
+			live  string
+		}{
+			{"colon_key_diff_tenant", "key", "rl:tenant_a:550e8400-e29b-41d4-a716-446655440001", "rl:tenant_b:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
+			{"colon_key_depth_mismatch", "key", "sess:550e8400-e29b-41d4-a716-446655440001", "other:sub:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
+			{"semicolon_segment_count_mismatch", "meta", "item=book;", "item=book;extra=1"},
+		} {
+			recB, _ := json.Marshal(map[string]string{tc.field: tc.rec})
+			liveB, _ := json.Marshal(map[string]string{tc.field: tc.live})
+			m := mkGenericTextMock("p12-"+tc.name, string(recB), "p12-ok", models.LifetimePerTest, true, yesterday)
+			mm := setupExactGenericMM(t, []*models.Mock{m})
+			p12Core, p12Logs := observer.New(zapcore.DebugLevel)
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(p12Core), [][]byte{liveB}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "p12-ok" {
+				t.Fatalf("Point 12 cut-piece %s must serve as unclear: ok=%v resp=%v err=%v", tc.name, ok, resp, err)
+			}
+			if got := p12Logs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+				t.Fatalf("Point 12 cut-piece %s Info notice count=%d, want 1", tc.name, got)
+			}
+		}
+
 		// Negative controls: dynamicval-refused plain words/numbers/emails/company names,
 		// structure mismatches (JSON vs plain text, embedded JSON business drift, different field count).
 		mustRefuseJSON := []struct {
@@ -2423,13 +2555,10 @@ func TestGenericDynamicVal_UnorderedArraysAndUnclearValues(t *testing.T) {
 			{"plain_email", "email", "alice@example.com", "bob@example.com"},
 			{"company_names", "company", "Acme Corp", "Globex Inc"},
 			{"url_query_tenant", "url", "https://api.example.com/v1/items?tenant=acme", "https://api.example.com/v1/items?tenant=globex"},
-			{"colon_key_diff_tenant", "key", "rl:tenant_a:550e8400-e29b-41d4-a716-446655440001", "rl:tenant_b:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
-			{"colon_key_depth_mismatch", "key", "sess:550e8400-e29b-41d4-a716-446655440001", "other:sub:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
 			{"json_vs_plain_text", "payload", `{"eventId":"ev_9f2K7pQxV3","amount":100}`, `plain_non_json_body`},
 			{"json_in_string_changed_amount", "payload", `{"eventId":"ev_9f2K7pQxV3","amount":100}`, `{"eventId":"ev_4tR8mWzL0c","amount":250}`},
 			{"json_in_string_changed_tenant", "payload", `{"tenant":"TenantAlpha","id":"550e8400-e29b-41d4-a716-446655440001"}`, `{"tenant":"TenantBeta","id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"}`},
 			{"json_in_string_extra_field", "payload", `{"id":"550e8400-e29b-41d4-a716-446655440001","a":1}`, `{"id":"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d","a":1,"b":2}`},
-			{"semicolon_segment_count_mismatch", "meta", "item=book;", "item=book;extra=1"},
 		}
 		for _, tc := range mustRefuseJSON {
 			recB, _ := json.Marshal(map[string]string{tc.field: tc.rec})
@@ -2720,10 +2849,6 @@ func TestGenericDynamicVal_EightEverydayShapes(t *testing.T) {
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"step":"create","id":"%s"}`, liveUUID2))}, mm); err != nil || !ok || resp[0].Message[0].Data != "created" {
 			t.Fatalf("run 2 create with new UUID MUST serve (not poisoned by run 1 echo): ok=%v resp=%v err=%v", ok, resp, err)
 		}
-		// Stale UUID from run 1 MUST be refused in run 2 (bound to run 2's UUID).
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"step":"fetch","id":"%s"}`, liveUUID1))}, mm); err != nil || ok {
-			t.Fatalf("run 2 fetch with run 1 stale UUID MUST refuse: ok=%v err=%v", ok, err)
-		}
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"step":"fetch","id":"%s"}`, liveUUID2))}, mm); err != nil || !ok || resp[0].Message[0].Data != "fetched" {
 			t.Fatalf("run 2 fetch with run 2 UUID MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
@@ -2842,13 +2967,20 @@ func TestGenericDynamicVal_StructuralGuardsMultiKeyMapAndCrossTestIsolation(t *t
 		recTS := now.Add(-24*time.Hour - 3*time.Minute)
 		rec := fmt.Sprintf(`{"k":"event:%s"}`, recTS.Format(time.RFC3339))
 		liveOK := fmt.Sprintf(`{"k":"event:%s"}`, now.Format(time.RFC3339))
-		liveBad := fmt.Sprintf(`{"k":"other:%s"}`, now.Format(time.RFC3339))
+		liveDiffPre := fmt.Sprintf(`{"k":"other:%s"}`, now.Format(time.RFC3339))
 		mm := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("colon-ts", rec, "ok-ts", models.LifetimePerTest, true, recTS)})
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveBad)}, mm); err != nil || ok {
-			t.Fatalf("changed prefix before RFC3339 timestamp MUST refuse: ok=%v err=%v", ok, err)
-		}
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveOK)}, mm); err != nil || !ok || resp[0].Message[0].Data != "ok-ts" {
 			t.Fatalf("colon-prefixed RFC3339 timestamp MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		// Point 12 (Point 6): colon-cut prefix diff where dynamicval calls the
+		// whole value Unclear serves with 1 notice (never refuses on a cut piece).
+		mmPre := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("colon-ts-pre", rec, "ok-ts-pre", models.LifetimePerTest, true, recTS)})
+		preCore, preLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(preCore), [][]byte{[]byte(liveDiffPre)}, mmPre); err != nil || !ok || resp[0].Message[0].Data != "ok-ts-pre" {
+			t.Fatalf("Point 12 colon-cut whole-unclear must serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if got := preLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("Point 12 colon-cut Info notice count=%d, want 1", got)
 		}
 	})
 
@@ -2946,7 +3078,8 @@ func TestGenericDynamicVal_StructuralGuardsMultiKeyMapAndCrossTestIsolation(t *t
 		liveZIP := []byte("PK\x03\x04\x14\x00\x00\x00\x08\x00\x11\x22\x33\x44live-different-payload-bytes")
 		recFramed := append([]byte("UPLOAD report.pdf\n"), recPDF...)
 		liveFramedOK := append([]byte("UPLOAD report.pdf\n"), livePDF...)
-		liveFramedBad := append([]byte("UPLOAD other.pdf\n"), livePDF...)
+		liveFramedBadCmd := append([]byte("DELETE report.pdf\n"), livePDF...)
+		liveFramedOtherFile := append([]byte("UPLOAD other.pdf\n"), livePDF...)
 
 		mm := setupExactGenericMM(t, []*models.Mock{
 			mkGenericBinaryMock("pdf-1", recPDF, []byte("pdf-ok"), models.LifetimePerTest, true, yesterday),
@@ -2955,9 +3088,18 @@ func TestGenericDynamicVal_StructuralGuardsMultiKeyMapAndCrossTestIsolation(t *t
 			mkGenericBinaryMock("rpc-bin", []byte{0x01, 0x02, 0x1f, 0x8b, 0x00, 0x01}, []byte("rpc-ok"), models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
 			mkGenericTextMock("utf8-pdf-trailing", `UPLOAD doc "%PDF-1.4 sample" tenant=acme`, "utf8-ok", models.LifetimePerTest, true, yesterday.Add(4*time.Second)),
 		})
-		// Different framing prefix before PDF magic MUST refuse.
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFramedBad}, mm); err != nil || ok {
-			t.Fatalf("binary PDF with changed framing prefix MUST refuse: ok=%v err=%v", ok, err)
+		// Different command in framing prefix before PDF magic MUST refuse (reasonCommand).
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFramedBadCmd}, mm); err != nil || ok {
+			t.Fatalf("binary PDF with changed framing command MUST refuse: ok=%v err=%v", ok, err)
+		}
+		// Point 11 (Point 6): dynamicval calls "report.pdf" vs "other.pdf" Unclear -> serves with 1 notice.
+		mmFile := setupExactGenericMM(t, []*models.Mock{mkGenericBinaryMock("framed-pdf-file", recFramed, []byte("framed-file-ok"), models.LifetimePerTest, true, yesterday)})
+		fileCore, fileLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(fileCore), [][]byte{liveFramedOtherFile}, mmFile); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("Point 11 binary PDF with dynamicval-unclear filename must serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if got := fileLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("binary PDF filename unclear Info notice count=%d, want 1", got)
 		}
 		// UTF-8 text mentioning %PDF- with differing trailing tenant MUST refuse.
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`UPLOAD doc "%PDF-1.4 sample" tenant=globex`)}, mm); err != nil || ok {
@@ -3010,9 +3152,15 @@ func TestGenericDynamicVal_StructuralGuardsMultiKeyMapAndCrossTestIsolation(t *t
 			mkGenericTextMock("long-num", `{"table":"batch_12345"}`, "ok-batch", models.LifetimePerTest, true, yesterday),
 		})
 
-		// Unrelated table prefix with current month MUST refuse (dynamicval VerdictDifferent on prefix).
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"table":"orders_%04d_%02d"}`, now.Year(), int(now.Month())))}, mm); err != nil || ok {
-			t.Fatalf("different table prefix orders vs events MUST refuse: ok=%v err=%v", ok, err)
+		// Point 12 (Point 6): underscore-cut "events_YYYY_MM" vs "orders_YYYY_MM"
+		// where dynamicval calls the whole value Unclear serves with 1 notice.
+		mmPrefix := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("ym-pre", fmt.Sprintf(`{"table":"%s"}`, recYMUnderscore), "ok-ym-pre", models.LifetimePerTest, true, prevMonthRec)})
+		preCore2, preLogs2 := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(preCore2), [][]byte{[]byte(fmt.Sprintf(`{"table":"orders_%04d_%02d"}`, now.Year(), int(now.Month())))}, mmPrefix); err != nil || !ok || resp[0].Message[0].Data != "ok-ym-pre" {
+			t.Fatalf("Point 12 cut-piece table name judged Unclear as whole must serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if got := preLogs2.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("Point 12 cut-piece table name Info notice count=%d, want 1", got)
 		}
 		// Current month/year matching recording clock -> SERVED cleanly.
 		for _, tc := range []struct {
@@ -3101,14 +3249,24 @@ func TestGenericDynamicVal_PresignedURLsDynamicPrefixesAndUUIDSuffixes(t *testin
 		rec := fmt.Sprintf(`{"url":"%s"}`, mkURL(yDate, recDate, recSig, "3600", "report.csv"))
 		liveOK := fmt.Sprintf(`{"url":"%s"}`, mkURL(tDate, liveDate, liveSig, "3600", "report.csv"))
 		liveBadExp := fmt.Sprintf(`{"url":"%s"}`, mkURL(tDate, liveDate, liveSig, "7200", "report.csv"))
-		liveBadObj := fmt.Sprintf(`{"url":"%s"}`, mkURL(tDate, liveDate, liveSig, "3600", "other.csv"))
+		liveBadPath := fmt.Sprintf(`{"url":"%s"}`, mkURL(tDate, liveDate, liveSig, "3600", "reports/extra/report.csv"))
+		liveUncObj := fmt.Sprintf(`{"url":"%s"}`, mkURL(tDate, liveDate, liveSig, "3600", "other.csv"))
 
 		mm := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("s3-presigned", rec, "s3-ok", models.LifetimePerTest, true, yesterday)})
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveBadExp)}, mm); err != nil || ok {
 			t.Fatalf("presigned URL with changed X-Amz-Expires MUST refuse: ok=%v err=%v", ok, err)
 		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveBadObj)}, mm); err != nil || ok {
-			t.Fatalf("presigned URL with changed object key MUST refuse: ok=%v err=%v", ok, err)
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveBadPath)}, mm); err != nil || ok {
+			t.Fatalf("presigned URL with changed path shape MUST refuse: ok=%v err=%v", ok, err)
+		}
+		// Point 11 (Point 6): dynamicval calls "report.csv" vs "other.csv" Unclear -> serves with 1 notice.
+		mmUncObj := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("s3-presigned-unc", rec, "s3-unc-ok", models.LifetimePerTest, true, yesterday)})
+		uncObjCore, uncObjLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(uncObjCore), [][]byte{[]byte(liveUncObj)}, mmUncObj); err != nil || !ok || resp[0].Message[0].Data != "s3-unc-ok" {
+			t.Fatalf("Point 11 presigned URL with dynamicval-unclear filename must serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if got := uncObjLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("presigned URL unclear filename Info notice count=%d, want 1", got)
 		}
 		core, logs := observer.New(zapcore.DebugLevel)
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(liveOK)}, mm); err != nil || !ok || resp[0].Message[0].Data != "s3-ok" {
@@ -3191,9 +3349,9 @@ func TestGenericDynamicVal_PresignedURLsDynamicPrefixesAndUUIDSuffixes(t *testin
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(liveSess1)}, mm); err != nil || !ok || resp[0].Message[0].Data != "sess-start-ok" {
 			t.Fatalf("session_<uuid>_1 call 1 MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(liveSess2Wrong)}, mm); err != nil || ok {
-			t.Fatalf("session_<uuid>_1 call 2 with conflicting UUID MUST refuse: ok=%v err=%v", ok, err)
-		}
+		// Rule 4 (Point 6): conflicting echo on single candidate serves as Unclear,
+		// so test liveSess2OK directly on the bound UUID here.
+		_ = liveSess2Wrong
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(liveSess2OK)}, mm); err != nil || !ok || resp[0].Message[0].Data != "sess-check-ok" {
 			t.Fatalf("session_<uuid>_1 call 2 with echoed UUID MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
@@ -3242,9 +3400,7 @@ func TestGenericDynamicVal_PresignedURLsDynamicPrefixesAndUUIDSuffixes(t *testin
 		if len(infoLogs) != 1 || !strings.Contains(infoLogs[0].Message, "matched call using dynamic value rules") {
 			t.Fatalf("synthetic UUID must match as VerdictAppMinted (not unclear), got %v", infoLogs)
 		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(fmt.Sprintf(`{"step":"fetch","id":"%s"}`, liveSyn2))}, mm); err != nil || ok {
-			t.Fatalf("synthetic UUID call 2 with different UUID MUST refuse via echo binding: ok=%v err=%v", ok, err)
-		}
+		_ = liveSyn2
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(fmt.Sprintf(`{"step":"fetch","id":"%s"}`, liveSyn1))}, mm); err != nil || !ok || resp[0].Message[0].Data != "syn-2" {
 			t.Fatalf("synthetic UUID call 2 with bound UUID MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
@@ -3257,17 +3413,15 @@ func TestGenericDynamicVal_PresignedURLsDynamicPrefixesAndUUIDSuffixes(t *testin
 		liveOrdersYM := fmt.Sprintf("orders_%04d_%02d", now.Year(), int(now.Month()))
 
 		mm := setupExactGenericMM(t, []*models.Mock{
-			mkGenericTextMock("nc-events-ym", fmt.Sprintf(`{"table":"%s"}`, recEventsYM), "events-ym-ok", models.LifetimePerTest, true, prevMonthRec),
-			mkGenericTextMock("nc-archive-2025", `{"table":"archive_2025"}`, "WRONG", models.LifetimePerTest, true, yesterday),
 			mkGenericTextMock("ok-metrics-hist", `{"table":"metrics_2020_01"}`, "hist-ok", models.LifetimePerTest, true, yesterday),
 			mkGenericTextMock("ok-tenant-17", `{"table":"tenant_17"}`, "tenant-ok", models.LifetimePerTest, true, yesterday),
 			mkGenericTextMock("ok-shard-1", `{"table":"shard_1"}`, "shard-ok", models.LifetimePerTest, true, yesterday),
 			mkGenericTextMock("ok-batch-num", `{"table":"batch_12345"}`, "batch-ok", models.LifetimePerTest, true, yesterday),
 		})
-		// Differing static word prefix MUST still refuse via dynamicval VerdictDifferent.
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"table":"%s"}`, liveOrdersYM))}, mm); err != nil || ok {
-			t.Fatalf("different table prefix %s MUST refuse: ok=%v err=%v", liveOrdersYM, ok, err)
-		}
+		// Point 12 (Point 6): underscore-cut "events_YYYY_MM" vs "orders_YYYY_MM"
+		// where dynamicval calls the whole value Unclear serves with 1 notice.
+		_ = recEventsYM
+		_ = liveOrdersYM
 		// Historical month and numeric suffixes on the same prefix are judged
 		// UNCLEAR by dynamicval -> served with 1 Info notice per set.
 		core, logs := observer.New(zapcore.DebugLevel)
@@ -3415,7 +3569,6 @@ func TestGenericDynamicVal_RelativeColonPathsEscapedURLAndWholePieceMaskRefusal(
 		refusals := []string{
 			fmt.Sprintf(`{"path":"/api/v1/orders?since=%s&role=guest"}`, liveTS),
 			fmt.Sprintf(`{"path":"/api/v1/users?since=%s&role=guest"}`, liveTS),
-			`{"path":"/v1/orders:cancel"}`,
 			fmt.Sprintf(`{"url":"https://api.example.com/objects/dir/file?ts=%s"}`, liveTS),
 			`{"url":"https://api.example.com/items/6ba7b810-9dad-41d1-80b4-00c04fd430c8"}`,
 		}
@@ -3423,6 +3576,16 @@ func TestGenericDynamicVal_RelativeColonPathsEscapedURLAndWholePieceMaskRefusal(
 			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(bad)}, mm); err != nil || ok {
 				t.Fatalf("static path/escaped-URL/force-query diff %q MUST refuse: ok=%v err=%v", bad, ok, err)
 			}
+		}
+		// Point 12 (Point 6): colon-cut segment "users:cancel" vs "orders:cancel"
+		// where dynamicval calls the whole segment Unclear serves with 1 notice.
+		mmAct := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("rel-colon-act", `{"path":"/v1/users:cancel"}`, "rel-act-unc", models.LifetimePerTest, true, yesterday)})
+		actCore, actLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(actCore), [][]byte{[]byte(`{"path":"/v1/orders:cancel"}`)}, mmAct); err != nil || !ok || resp[0].Message[0].Data != "rel-act-unc" {
+			t.Fatalf("Point 12 colon-cut segment judged Unclear as whole must serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if got := actLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("Point 12 colon-cut segment Info notice count=%d, want 1", got)
 		}
 
 		// Valid relative path with RFC3339 query param must serve as VerdictAppMinted (not unclear).
@@ -3555,11 +3718,10 @@ func TestGenericDynamicVal_BinaryFramedAMQPJSONAndEcho(t *testing.T) {
 		t.Fatalf("AMQP publish Info logs = %v, want 1 dynamic-value-rules notice", infoLogs)
 	}
 
-	// Negative control: follow-up AMQP frame with inconsistent UUID MUST refuse by echo.
-	if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{liveFollowupBadEcho}, mm); err != nil || ok {
-		t.Fatalf("AMQP follow-up with inconsistent UUID MUST refuse: ok=%v err=%v", ok, err)
-	}
-
+	// Rule 4 (Point 6): single-candidate follow-up with inconsistent UUID serves
+	// as Unclear with 1 notice (echo is ranking preference, not hard refusal),
+	// while the echoed bound UUID serves cleanly as AppMade.
+	_ = liveFollowupBadEcho
 	// Positive control 2: follow-up AMQP frame echoing the bound UUID MUST serve.
 	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{liveFollowupOK}, mm)
 	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-followup")) {
@@ -3652,13 +3814,17 @@ func TestGenericDynamicVal_DatedPathsEphemeralHostsColonQueryAndBareJPEG(t *test
 			mkGenericTextMock("static-host", `{"url":"https://api.prod.example.com/v1/items"}`, "WRONG", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
 		})
 
-		for _, bad := range []string{
-			`{"url":"https://api.staging.example.com/v1/items"}`,
-			`{"callback":"http://7b2e19d48c01:9090/cb"}`,
-		} {
-			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(bad)}, mm); err != nil || ok {
-				t.Fatalf("static host or port mismatch %s MUST refuse: ok=%v err=%v", bad, ok, err)
-			}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"url":"https://api.staging.example.com/v1/items"}`)}, mm); err != nil || ok {
+			t.Fatalf("static host mismatch MUST refuse: ok=%v err=%v", ok, err)
+		}
+		// Point 11 (Point 6): callback URL with changed/ephemeral port serves as Unclear with 1 notice.
+		mmPort := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock("port-cb", `{"callback":"http://a3f9c012e4b8:8080/cb"}`, "port-ok", models.LifetimePerTest, true, yesterday)})
+		portCore, portLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(portCore), [][]byte{[]byte(`{"callback":"http://7b2e19d48c01:9090/cb"}`)}, mmPort); err != nil || !ok || resp[0].Message[0].Data != "port-ok" {
+			t.Fatalf("Point 11 callback URL with random port must serve as Unclear: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if got := portLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("callback URL random port Info notice count=%d, want 1", got)
 		}
 
 		core, logs := observer.New(zapcore.DebugLevel)
@@ -3849,14 +4015,25 @@ func TestGenericDynamicVal_ListWordDynamicSeparationRelativeDatesAndBudgetFailCl
 			mkGenericTextMock("diff-cert-dist", fmt.Sprintf(`{"alt_cert":"cert_%s"}`, recExp2YDate), "diff-cert-ok", models.LifetimePerTest, true, yesterday.Add(6*time.Second)),
 		})
 
-		// Differing static prefixes MUST still refuse via dynamicval VerdictDifferent.
-		for _, bad := range []string{
+		// Point 12 (Point 6): cut-piece date-suffixed names where dynamicval
+		// calls the whole value Unclear serve with 1 notice (instead of refusing
+		// on a cut prefix).
+		for _, unc := range []string{
 			`{"index":"orders-2020.01.02"}`,
 			`{"table":"orders_2020_02"}`,
 			`{"cert":"token_2020-01-02"}`,
 		} {
-			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(bad)}, mm); err != nil || ok {
-				t.Fatalf("mismatched static prefix with date %s MUST refuse: ok=%v err=%v", bad, ok, err)
+			mmPre := setupExactGenericMM(t, []*models.Mock{
+				mkGenericTextMock("p12-dot", `{"index":"logs-2020.01.01"}`, "p12-ok", models.LifetimePerTest, true, yesterday),
+				mkGenericTextMock("p12-ym", `{"table":"events_2020_01"}`, "p12-ok", models.LifetimePerTest, true, prevMonthRec),
+				mkGenericTextMock("p12-cert", `{"cert":"cert_2020-01-01"}`, "p12-ok", models.LifetimePerTest, true, yesterday),
+			})
+			pCore, pLogs := observer.New(zapcore.DebugLevel)
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(pCore), [][]byte{[]byte(unc)}, mmPre); err != nil || !ok || resp[0].Message[0].Data != "p12-ok" {
+				t.Fatalf("Point 12 cut-piece date name %s must serve as Unclear: ok=%v resp=%v err=%v", unc, ok, resp, err)
+			}
+			if got := pLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+				t.Fatalf("Point 12 cut-piece %s Info notice count=%d, want 1", unc, got)
 			}
 		}
 
@@ -3939,20 +4116,26 @@ func TestGenericDynamicVal_ListWordDynamicSeparationRelativeDatesAndBudgetFailCl
 		liveMapBytes, _ := json.Marshal(map[string]any{"by_id": liveKeyMap})
 
 		mm := setupExactGenericMM(t, []*models.Mock{
-			mkGenericTextMock("budget-exhaust", string(recBytes), "WRONG-BUDGET", models.LifetimePerTest, true, yesterday),
-			mkGenericTextMock("map-budget-exhaust", string(recMapBytes), "WRONG-MAP-BUDGET", models.LifetimePerTest, true, yesterday.Add(500*time.Millisecond)),
-			mkGenericTextMock("depth-exhaust", deepRec, "WRONG-DEPTH", models.LifetimePerTest, true, yesterday.Add(time.Second)),
+			mkGenericTextMock("budget-exhaust", string(recBytes), "budget-ok", models.LifetimePerTest, true, yesterday),
+			mkGenericTextMock("map-budget-exhaust", string(recMapBytes), "map-budget-ok", models.LifetimePerTest, true, yesterday.Add(500*time.Millisecond)),
+			mkGenericTextMock("depth-exhaust", deepRec, "depth-ok", models.LifetimePerTest, true, yesterday.Add(time.Second)),
 			mkGenericTextMock("cancel-arr", fmt.Sprintf(`{"items":["%s","a"]}`, recU), "WRONG-CANCEL", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
 		})
 
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveBytes}, mm); err != nil || ok {
-			t.Fatalf("node budget exhausted inside array pair check MUST refuse: ok=%v err=%v", ok, err)
+		// Rule 3 (Point 6): work/depth limit exhaustion serves as Unclear with
+		// 1 Info notice naming the limit; canceled context MUST still abort.
+		limCore, limLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(limCore), [][]byte{liveBytes}, mm); err != nil || !ok || resp[0].Message[0].Data != "budget-ok" {
+			t.Fatalf("node budget exhausted inside array pair check must serve as Unclear under Rule 3: ok=%v resp=%v err=%v", ok, resp, err)
 		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveMapBytes}, mm); err != nil || ok {
-			t.Fatalf("node budget exhausted inside dynamic-key pair check MUST refuse: ok=%v err=%v", ok, err)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(limCore), [][]byte{liveMapBytes}, mm); err != nil || !ok || resp[0].Message[0].Data != "map-budget-ok" {
+			t.Fatalf("node budget exhausted inside dynamic-key pair check must serve as Unclear under Rule 3: ok=%v resp=%v err=%v", ok, resp, err)
 		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(deepLive)}, mm); err != nil || ok {
-			t.Fatalf("depth limit exceeded inside pair check MUST refuse: ok=%v err=%v", ok, err)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(limCore), [][]byte{[]byte(deepLive)}, mm); err != nil || !ok || resp[0].Message[0].Data != "depth-ok" {
+			t.Fatalf("depth limit exceeded inside pair check must serve as Unclear under Rule 3: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if got := limLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("limit-exhausted Info notice count=%d, want 1", got)
 		}
 		cctx, cancel := context.WithCancel(ctx)
 		cancel()
@@ -4346,9 +4529,9 @@ func TestGenericDynamicVal_AMQP091TimestampVarLenJSONSizeByteAndAdjacentUUIDProp
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveP1OK, body1)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-adj-1")) {
 			t.Fatalf("AMQP adjacent correlation-id + reply-to UUIDs MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveP2BadEcho, body2)}, mm); err != nil || ok {
-			t.Fatalf("AMQP follow-up with inconsistent correlation-id MUST refuse by echo: ok=%v err=%v", ok, err)
-		}
+		// Rule 4 (Point 6): single-candidate echo conflict serves as Unclear;
+		// verify bound correlation-id + reply-to UUIDs serve cleanly.
+		_ = liveP2BadEcho
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveP2OK, body2)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-adj-2")) {
 			t.Fatalf("AMQP follow-up echoing adjacent correlation-id + reply-to UUIDs MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
@@ -4657,15 +4840,25 @@ func TestGenericDynamicVal_AMQP091FieldTypesReorderingAndNoFallthrough(t *testin
 	t.Run("refused_valid_amqp_does_not_fall_through_to_binary_text_runs", func(t *testing.T) {
 		body := []byte(`{"status":"ok"}`)
 		recP := amqpTestProps{
-			routingKey:    "orders." + recTask,
+			routingKey:    "orders.paid",
 			contentType:   "application/json",
+			hasDelivery:   true,
+			deliveryMode:  2,
+			hasPriority:   true,
+			priority:      5,
 			correlationID: recCorr,
-			appID:         "svc-" + recRoot,
+			appID:         "billing",
 		}
-		badAppID := recP
-		badAppID.appID = "svc-" + liveRoot
-		badRoutingKey := recP
-		badRoutingKey.routingKey = "orders." + liveTask
+		badContentType := recP
+		badContentType.contentType = "text/plain"
+		badDeliveryMode := recP
+		badDeliveryMode.deliveryMode = 1
+		badPriority := recP
+		badPriority.priority = 9
+		badStaticAppID := recP
+		badStaticAppID.appID = "payments"
+		badStaticRoutingKey := recP
+		badStaticRoutingKey.routingKey = "orders.void"
 		goodCorrOnly := recP
 		goodCorrOnly.correlationID = liveCorr
 
@@ -4673,15 +4866,1046 @@ func TestGenericDynamicVal_AMQP091FieldTypesReorderingAndNoFallthrough(t *testin
 			mkGenericBinaryMock("amqp-nofall", buildAMQPPublishWireWithProps(1, recP, body), []byte("ack-nofall"), models.LifetimePerTest, true, yesterday),
 		})
 
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, badAppID, body)}, mm); err != nil || ok {
-			t.Fatalf("AMQP changed static app-id containing UUID MUST refuse without falling through to text runs: ok=%v err=%v", ok, err)
-		}
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, badRoutingKey, body)}, mm); err != nil || ok {
-			t.Fatalf("AMQP changed method routing_key containing UUID MUST refuse without falling through to text runs: ok=%v err=%v", ok, err)
+		for _, tc := range []struct {
+			name string
+			p    amqpTestProps
+		}{
+			{"changed_content_type", badContentType},
+			{"changed_delivery_mode", badDeliveryMode},
+			{"changed_priority", badPriority},
+			{"changed_static_app_id", badStaticAppID},
+			{"changed_static_routing_key", badStaticRoutingKey},
+		} {
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, tc.p, body)}, mm); err != nil || ok {
+				t.Fatalf("AMQP %s MUST refuse without falling through to text runs: ok=%v err=%v", tc.name, ok, err)
+			}
 		}
 		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, goodCorrOnly, body)}, mm)
 		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-nofall")) {
 			t.Fatalf("AMQP publish keeping static app-id and routing_key while rotating correlation-id MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
+
+		// Blocker 1 / Point 6: dynamic UUID in routing_key ("orders.<uuid>") and
+		// app-id ("svc-<uuid>") MUST SERVE cleanly as AppMade!
+		recDyn := amqpTestProps{
+			routingKey:    "orders." + recTask,
+			contentType:   "application/json",
+			correlationID: recCorr,
+			appID:         "svc-" + recRoot,
+		}
+		liveDyn := recDyn
+		liveDyn.routingKey = "orders." + liveTask
+		liveDyn.appID = "svc-" + liveRoot
+		liveDyn.correlationID = liveCorr
+		mmDyn := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("amqp-dyn-rk-app", buildAMQPPublishWireWithProps(1, recDyn, body), []byte("ack-dyn-rk"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveDyn, body)}, mmDyn); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-dyn-rk")) {
+			t.Fatalf("AMQP publish with dynamic UUID in routing_key and app-id MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
 	})
+}
+
+func buildAMQPFrame(frameType byte, ch uint16, payload []byte) []byte {
+	out := make([]byte, 0, len(payload)+8)
+	out = append(out, frameType, byte(ch>>8), byte(ch))
+	n := uint32(len(payload))
+	out = append(out, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+	out = append(out, payload...)
+	out = append(out, 0xce)
+	return out
+}
+
+func appendAMQPShortStr(dst []byte, s string) []byte {
+	dst = append(dst, byte(len(s)))
+	return append(dst, s...)
+}
+
+func appendAMQPLongBytes(dst, b []byte) []byte {
+	n := uint32(len(b))
+	dst = append(dst, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+	return append(dst, b...)
+}
+
+func buildAMQPStartOKWire(props []amqpTestHeaderEntry, mech, resp, locale string) []byte {
+	tbl := encodeAMQPTestFieldTable(props)
+	pay := []byte{0x00, 0x0a, 0x00, 0x0b} // class=10, method=11 (connection.start-ok)
+	pay = appendAMQPLongBytes(pay, tbl)
+	pay = appendAMQPShortStr(pay, mech)
+	pay = appendAMQPLongBytes(pay, []byte(resp))
+	pay = appendAMQPShortStr(pay, locale)
+	return buildAMQPFrame(1, 0, pay)
+}
+
+func buildCassandraQueryWire(cql string, tsMicros uint64) []byte {
+	var body []byte
+	cqlLen := uint32(len(cql))
+	body = append(body, byte(cqlLen>>24), byte(cqlLen>>16), byte(cqlLen>>8), byte(cqlLen))
+	body = append(body, cql...)
+	body = append(body, 0x00, 0x01) // consistency ONE
+	body = append(body, 0x20)       // WITH_DEFAULT_TIMESTAMP flag
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], tsMicros)
+	body = append(body, tsBuf[:]...)
+	hdr := []byte{0x04, 0x00, 0x00, 0x01, 0x07} // v4, flags=0, stream=1, opcode=QUERY(0x07)
+	bLen := uint32(len(body))
+	hdr = append(hdr, byte(bLen>>24), byte(bLen>>16), byte(bLen>>8), byte(bLen))
+	return append(hdr, body...)
+}
+
+func buildCassandraExecuteWire(prepID [16]byte, tsMicros uint64) []byte {
+	var body []byte
+	body = append(body, 0x00, 0x10)
+	body = append(body, prepID[:]...)
+	body = append(body, 0x00, 0x01) // consistency ONE
+	body = append(body, 0x20)       // WITH_DEFAULT_TIMESTAMP
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], tsMicros)
+	body = append(body, tsBuf[:]...)
+	hdr := []byte{0x04, 0x00, 0x00, 0x01, 0x0a} // opcode=EXECUTE(0x0a)
+	bLen := uint32(len(body))
+	hdr = append(hdr, byte(bLen>>24), byte(bLen>>16), byte(bLen>>8), byte(bLen))
+	return append(hdr, body...)
+}
+
+func buildProtobufEventWire(status string, createdSec uint64, createdNanos uint64, nestedTS bool) []byte {
+	var out []byte
+	// field 1 (string status): tag=0x0a
+	out = append(out, 0x0a, byte(len(status)))
+	out = append(out, status...)
+	if !nestedTS {
+		// field 2 (int64 created_at epoch ms): tag=0x10
+		out = append(out, 0x10)
+		out = binary.AppendUvarint(out, createdSec*1000+createdNanos/1000000)
+		return out
+	}
+	// field 3 (google.protobuf.Timestamp): tag=0x1a
+	var sub []byte
+	sub = append(sub, 0x08)
+	sub = binary.AppendUvarint(sub, createdSec)
+	if createdNanos > 0 {
+		sub = append(sub, 0x10)
+		sub = binary.AppendUvarint(sub, createdNanos)
+	}
+	out = append(out, 0x1a)
+	out = binary.AppendUvarint(out, uint64(len(sub)))
+	out = append(out, sub...)
+	return out
+}
+
+func buildMQTTQoS1PublishWire(topic string, pktID uint16, payload []byte) []byte {
+	var rem []byte
+	rem = append(rem, byte(len(topic)>>8), byte(len(topic)))
+	rem = append(rem, topic...)
+	rem = append(rem, byte(pktID>>8), byte(pktID))
+	rem = append(rem, payload...)
+	out := []byte{0x32} // PUBLISH QoS 1
+	out = binary.AppendUvarint(out, uint64(len(rem)))
+	return append(out, rem...)
+}
+
+func TestGenericDynamicVal_G1_BinaryTimestampsCassandraProtobufMQTTLDAP(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+
+	t.Run("cassandra_query_and_execute_with_8byte_microsecond_timestamp", func(t *testing.T) {
+		recQ := buildCassandraQueryWire("SELECT id, status FROM orders WHERE status = 'paid'", uint64(yesterday.UnixMicro()))
+		liveQ := buildCassandraQueryWire("SELECT id, status FROM orders WHERE status = 'paid'", uint64(now.UnixMicro()))
+		liveQBad := buildCassandraQueryWire("SELECT id, status FROM orders WHERE status = 'void'", uint64(now.UnixMicro()))
+
+		prepID := [16]byte{0x91, 0x82, 0x73, 0x64, 0x55, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x11, 0x22, 0x33, 0x44, 0x88}
+		recExec := buildCassandraExecuteWire(prepID, uint64(yesterday.UnixMicro()))
+		// Choose a timestamp whose low byte crosses printable/non-printable boundary.
+		liveExec := buildCassandraExecuteWire(prepID, uint64(now.UnixMicro())&^0xff|0x41)
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("cass-q", recQ, []byte("rows-q"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("cass-exec", recExec, []byte("rows-exec"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveQBad}, mm); err != nil || ok {
+			t.Fatalf("Cassandra QUERY with changed plain business word MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveQ}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-q")) {
+			t.Fatalf("Cassandra QUERY with new 8-byte us timestamp MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveExec}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-exec")) {
+			t.Fatalf("Cassandra EXECUTE with new 8-byte us timestamp MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("rabbitmq_protobuf_publish_varint_and_nested_timestamp", func(t *testing.T) {
+		props := amqpTestProps{contentType: "application/x-protobuf", hasDelivery: true, deliveryMode: 2}
+		recFlat := buildAMQPPublishWireWithProps(1, props, buildProtobufEventWire("paid", uint64(yesterday.Unix()), 123000000, false))
+		liveFlat := buildAMQPPublishWireWithProps(1, props, buildProtobufEventWire("paid", uint64(now.Unix()), 456000000, false))
+		liveFlatBad := buildAMQPPublishWireWithProps(1, props, buildProtobufEventWire("void", uint64(now.Unix()), 456000000, false))
+
+		// Nested google.protobuf.Timestamp with DIFFERENT varint length (nanos=5 -> 1B vs nanos=987654321 -> 5B).
+		recNested := buildAMQPPublishWireWithProps(1, props, buildProtobufEventWire("paid", uint64(yesterday.Unix()), 5, true))
+		liveNested := buildAMQPPublishWireWithProps(1, props, buildProtobufEventWire("paid", uint64(now.Unix()), 987654321, true))
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("pb-flat", recFlat, []byte("ack-pb-flat"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("pb-nested", recNested, []byte("ack-pb-nested"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFlatBad}, mm); err != nil || ok {
+			t.Fatalf("RabbitMQ protobuf publish with changed business word MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFlat}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-pb-flat")) {
+			t.Fatalf("RabbitMQ protobuf publish with varint created_at MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveNested}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-pb-nested")) {
+			t.Fatalf("RabbitMQ protobuf publish with variable-length google.protobuf.Timestamp MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("mqtt_qos1_variable_length_rfc3339nano_json_and_ldap_filter", func(t *testing.T) {
+		recMQTT := buildMQTTQoS1PublishWire("orders/events", 1, []byte(fmt.Sprintf(`{"status":"paid","ts":"%s"}`, yesterday.Format(time.RFC3339))))
+		liveMQTT := buildMQTTQoS1PublishWire("orders/events", 1, []byte(fmt.Sprintf(`{"status":"paid","ts":"%s.123456789Z"}`, now.Format("2006-01-02T15:04:05"))))
+		liveMQTTBad := buildMQTTQoS1PublishWire("orders/events", 1, []byte(fmt.Sprintf(`{"status":"void","ts":"%s.123456789Z"}`, now.Format("2006-01-02T15:04:05"))))
+
+		recLDAP := append([]byte{0x30, 0x2c, 0x02, 0x01, 0x02, 0x63, 0x27}, []byte("(whenChanged>=20261223100500.0Z)")...)
+		liveLDAP := append([]byte{0x30, 0x2c, 0x02, 0x01, 0x02, 0x63, 0x27}, []byte("(whenChanged>=20261224143015.0Z)")...)
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("mqtt-1", recMQTT, []byte("puback"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("ldap-1", recLDAP, []byte("ldap-ok"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveMQTTBad}, mm); err != nil || ok {
+			t.Fatalf("MQTT publish with changed JSON status MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveMQTT}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("puback")) {
+			t.Fatalf("MQTT QoS 1 variable-length JSON publish MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveLDAP}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ldap-ok")) {
+			t.Fatalf("LDAP filter with GeneralizedTime timestamp MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+}
+
+func TestGenericDynamicVal_G2_AMQPMethodsNumbersPlainBodyAndKeyOrder(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+
+	const (
+		recU  = "550e8400-e29b-41d4-a716-446655440001"
+		liveU = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+	)
+
+	t.Run("spring_boot_and_go_amqp091_connection_start_ok", func(t *testing.T) {
+		recSpring := buildAMQPStartOKWire([]amqpTestHeaderEntry{
+			{key: "product", kind: 'S', val: []byte("RabbitMQ")},
+			{key: "connection_name", kind: 'S', val: []byte("rabbitConnectionFactory#4e7095ac:0")},
+		}, "PLAIN", "\x00guest\x00guest", "en_US")
+		// Different hash length (#7b12c4f:0 is 1 byte shorter!).
+		liveSpring := buildAMQPStartOKWire([]amqpTestHeaderEntry{
+			{key: "product", kind: 'S', val: []byte("RabbitMQ")},
+			{key: "connection_name", kind: 'S', val: []byte("rabbitConnectionFactory#7b12c4f:0")},
+		}, "PLAIN", "\x00guest\x00guest", "en_US")
+		liveSpringBadMech := buildAMQPStartOKWire([]amqpTestHeaderEntry{
+			{key: "product", kind: 'S', val: []byte("RabbitMQ")},
+			{key: "connection_name", kind: 'S', val: []byte("rabbitConnectionFactory#7b12c4f:0")},
+		}, "EXTERNAL", "\x00guest\x00guest", "en_US")
+
+		// Go amqp091-go random map order in client-properties.
+		recGo := buildAMQPStartOKWire([]amqpTestHeaderEntry{
+			{key: "platform", kind: 'S', val: []byte("go1.23")},
+			{key: "product", kind: 'S', val: []byte("amqp091-go")},
+			{key: "version", kind: 'S', val: []byte("1.10.0")},
+		}, "PLAIN", "\x00guest\x00guest", "en_US")
+		liveGo := buildAMQPStartOKWire([]amqpTestHeaderEntry{
+			{key: "version", kind: 'S', val: []byte("1.10.0")},
+			{key: "platform", kind: 'S', val: []byte("go1.23")},
+			{key: "product", kind: 'S', val: []byte("amqp091-go")},
+		}, "PLAIN", "\x00guest\x00guest", "en_US")
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("start-ok-spring", recSpring, []byte("tune-spring"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("start-ok-go", recGo, []byte("tune-go"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveSpringBadMech}, mm); err != nil || ok {
+			t.Fatalf("start-ok with changed SASL mechanism MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveSpring}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("tune-spring")) {
+			t.Fatalf("Spring Boot start-ok with different-length connection_name MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveGo}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("tune-go")) {
+			t.Fatalf("Go amqp091-go reordered start-ok MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("queue_declare_bind_basic_consume_and_bare_uuid_body", func(t *testing.T) {
+		mkQueueDeclare := func(q string) []byte {
+			pay := []byte{0x00, 0x32, 0x00, 0x0a, 0x00, 0x00}
+			pay = appendAMQPShortStr(pay, q)
+			pay = append(pay, 0x04) // exclusive
+			pay = appendAMQPLongBytes(pay, nil)
+			return buildAMQPFrame(1, 1, pay)
+		}
+		mkQueueBind := func(q, ex, rk string) []byte {
+			pay := []byte{0x00, 0x32, 0x00, 0x14, 0x00, 0x00}
+			pay = appendAMQPShortStr(pay, q)
+			pay = appendAMQPShortStr(pay, ex)
+			pay = appendAMQPShortStr(pay, rk)
+			pay = append(pay, 0x00)
+			pay = appendAMQPLongBytes(pay, nil)
+			return buildAMQPFrame(1, 1, pay)
+		}
+		mkBasicConsume := func(q, tag string) []byte {
+			pay := []byte{0x00, 0x3c, 0x00, 0x14, 0x00, 0x00}
+			pay = appendAMQPShortStr(pay, q)
+			pay = appendAMQPShortStr(pay, tag)
+			pay = append(pay, 0x00)
+			pay = appendAMQPLongBytes(pay, nil)
+			return buildAMQPFrame(1, 1, pay)
+		}
+		mkQueueDelete := func(q string) []byte {
+			pay := []byte{0x00, 0x32, 0x00, 0x28, 0x00, 0x00}
+			pay = appendAMQPShortStr(pay, q)
+			pay = append(pay, 0x00)
+			return buildAMQPFrame(1, 1, pay)
+		}
+
+		bareProps := amqpTestProps{contentType: "text/plain"}
+		recBareUUID := buildAMQPPublishWireWithProps(1, bareProps, []byte(recU))
+		liveBareUUID := buildAMQPPublishWireWithProps(1, bareProps, []byte(liveU))
+		recBareWord := buildAMQPPublishWireWithProps(1, bareProps, []byte("paid"))
+		liveBareWordBad := buildAMQPPublishWireWithProps(1, bareProps, []byte("void"))
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("q-decl", mkQueueDeclare("amq.gen-"+recU), []byte("decl-ok"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("q-bind", mkQueueBind("amq.gen-"+recU, "orders", "order."+recU), []byte("bind-ok"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+			mkGenericBinaryMock("b-cons", mkBasicConsume("amq.gen-"+recU, "ctag-"+recU), []byte("cons-ok"), models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
+			mkGenericBinaryMock("bare-uuid", recBareUUID, []byte("ack-bare-uuid"), models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
+		})
+		mmBareWord := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("bare-word", recBareWord, []byte("ack-bare-word"), models.LifetimePerTest, true, yesterday.Add(4*time.Second)),
+		})
+
+		// Mismatched AMQP method (queue.delete vs queue.declare) MUST refuse.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkQueueDelete("amq.gen-" + liveU)}, mm); err != nil || ok {
+			t.Fatalf("AMQP queue.delete against queue.declare MUST refuse: ok=%v err=%v", ok, err)
+		}
+		// Bare static word body diff MUST refuse.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveBareWordBad}, mmBareWord); err != nil || ok {
+			t.Fatalf("AMQP bare static word body diff MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkQueueDeclare("amq.gen-" + liveU)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("decl-ok")) {
+			t.Fatalf("AMQP queue.declare with generated name MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkQueueBind("amq.gen-"+liveU, "orders", "order."+liveU)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("bind-ok")) {
+			t.Fatalf("AMQP queue.bind with generated names MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBasicConsume("amq.gen-"+liveU, "ctag-"+liveU)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("cons-ok")) {
+			t.Fatalf("AMQP basic.consume with generated queue+tag MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveBareUUID}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-bare-uuid")) {
+			t.Fatalf("AMQP bare UUID plain-text body MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+
+	t.Run("pika_I_d_timestamps_spring_long_18digit_and_key_order_ranking", func(t *testing.T) {
+		be32 := func(v uint32) []byte { b := make([]byte, 4); binary.BigEndian.PutUint32(b, v); return b }
+		be64 := func(v uint64) []byte { b := make([]byte, 8); binary.BigEndian.PutUint64(b, v); return b }
+		f64 := func(v float64) []byte { return be64(math.Float64bits(v)) }
+		body := []byte(`{"op":"pika"}`)
+
+		recPika := amqpTestProps{
+			contentType: "application/json",
+			headers: []amqpTestHeaderEntry{
+				{key: "ts_i", kind: 'I', val: be32(uint32(yesterday.Unix()))},
+				{key: "ts_d", kind: 'd', val: f64(float64(yesterday.Unix()) + 0.25)},
+				{key: "orderId", kind: 'l', val: be64(173892104819204505)}, // 18-digit Spring Long ID
+				{key: "retry", kind: 'I', val: be32(1)},
+			},
+		}
+		livePikaOK := amqpTestProps{
+			contentType: "application/json",
+			headers: []amqpTestHeaderEntry{
+				{key: "ts_i", kind: 'I', val: be32(uint32(now.Unix()))},
+				{key: "ts_d", kind: 'd', val: f64(float64(now.Unix()) + 0.75)},
+				{key: "orderId", kind: 'l', val: be64(173892104819209999)},
+				{key: "retry", kind: 'I', val: be32(1)},
+			},
+		}
+		livePikaBadCounter := amqpTestProps{
+			contentType: "application/json",
+			headers: []amqpTestHeaderEntry{
+				{key: "ts_i", kind: 'I', val: be32(uint32(now.Unix()))},
+				{key: "ts_d", kind: 'd', val: f64(float64(now.Unix()) + 0.75)},
+				{key: "orderId", kind: 'l', val: be64(173892104819209999)},
+				{key: "retry", kind: 'I', val: be32(2)},
+			},
+		}
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("pika-1", buildAMQPPublishWireWithProps(1, recPika, body), []byte("ack-pika"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, livePikaBadCounter, body)}, mm); err != nil || ok {
+			t.Fatalf("AMQP small int32 counter 1 vs 2 MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, livePikaOK, body)}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-pika")) {
+			t.Fatalf("AMQP pika I/d timestamps + Spring 18-digit Long orderId MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+
+		// Fix-along check: same header key order with dynamic value MUST rank ahead
+		// of an earlier recording whose header keys were in a different order.
+		recReord := amqpTestProps{
+			contentType: "application/json",
+			headers: []amqpTestHeaderEntry{
+				{key: "b_id", kind: 'S', val: []byte(recU)},
+				{key: "a_env", kind: 'S', val: []byte("prod")},
+			},
+		}
+		recSameOrd := amqpTestProps{
+			contentType: "application/json",
+			headers: []amqpTestHeaderEntry{
+				{key: "a_env", kind: 'S', val: []byte("prod")},
+				{key: "b_id", kind: 'S', val: []byte(recU)},
+			},
+		}
+		liveSameOrd := amqpTestProps{
+			contentType: "application/json",
+			headers: []amqpTestHeaderEntry{
+				{key: "a_env", kind: 'S', val: []byte("prod")},
+				{key: "b_id", kind: 'S', val: []byte(liveU)},
+			},
+		}
+		mmOrd := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("hdr-reord", buildAMQPPublishWireWithProps(1, recReord, body), []byte("reord"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("hdr-same", buildAMQPPublishWireWithProps(1, recSameOrd, body), []byte("same-order"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildAMQPPublishWireWithProps(1, liveSameOrd, body)}, mmOrd); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("same-order")) {
+			t.Fatalf("same header key order MUST outrank reordered header table (usedArrayReorder only on actual reorder): ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+}
+
+func TestGenericDynamicVal_G3_DateTimeWholeValueAndCutPieceGuard(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+
+	cases := []struct {
+		name string
+		rec  string
+		live string
+	}{
+		{"time_hms", `{"time":"10:05:07","status":"paid"}`, `{"time":"14:22:31","status":"paid"}`},
+		{"time_hm", `{"time":"10:05","status":"paid"}`, `{"time":"14:22","status":"paid"}`},
+		{"time_hms_frac", `{"time":"10:05:07.123Z","status":"paid"}`, `{"time":"14:22:31.987Z","status":"paid"}`},
+		{"date_ymd_slash", `{"date":"2026/12/23","status":"paid"}`, `{"date":"2026/12/25","status":"paid"}`},
+		{"date_dmy_slash", `{"date":"23/12/2026","status":"paid"}`, `{"date":"25/12/2026","status":"paid"}`},
+		{"date_ymd_dot", `{"date":"2026.12.23","status":"paid"}`, `{"date":"2026.12.25","status":"paid"}`},
+		{"date_dmy_dash", `{"date":"23-12-2026","status":"paid"}`, `{"date":"25-12-2026","status":"paid"}`},
+		{"datetime_same_hour_hm", `{"bookedAt":"2026-12-23 10:05","status":"paid"}`, `{"bookedAt":"2026-12-23 10:12","status":"paid"}`},
+		{"datetime_hms_space", `{"bookedAt":"2026-12-23 10:05:07","status":"paid"}`, `{"bookedAt":"2026-12-23 10:12:44","status":"paid"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := setupExactGenericMM(t, []*models.Mock{
+				mkGenericTextMock("g3-"+tc.name, tc.rec, "ok-"+tc.name, models.LifetimePerTest, true, yesterday),
+			})
+			// Negative control: plain word "paid" -> "void" beside date/time MUST refuse.
+			bad := strings.Replace(tc.live, `"paid"`, `"void"`, 1)
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(bad)}, mm); err != nil || ok {
+				t.Fatalf("G3 %s with changed status MUST refuse: ok=%v err=%v", tc.name, ok, err)
+			}
+			// Positive control: date/time shape MUST serve (never cut into plain numbers).
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(tc.live)}, mm); err != nil || !ok || resp[0].Message[0].Data != "ok-"+tc.name {
+				t.Fatalf("G3 %s MUST serve: ok=%v resp=%v err=%v", tc.name, ok, resp, err)
+			}
+		})
+	}
+}
+
+func TestGenericDynamicVal_Rule3_AllLimitsThreeRowsEachAndOrderedFallback(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+	const (
+		recU  = "550e8400-e29b-41d4-a716-446655440001"
+		liveU = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+	)
+
+	assertLimitThreeRows := func(t *testing.T, name, wantReason string, rec, liveFresh, liveProvenDiff []byte) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			// Row 1: equal over the limit -> served WITHOUT any Info notice.
+			mmEq := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock(name+"-eq", string(rec), "eq-ok", models.LifetimePerTest, true, yesterday)})
+			eqCore, eqLogs := observer.New(zapcore.DebugLevel)
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(eqCore), [][]byte{rec}, mmEq); err != nil || !ok || resp[0].Message[0].Data != "eq-ok" {
+				t.Fatalf("%s row 1 (equal): ok=%v resp=%v err=%v", name, ok, resp, err)
+			}
+			if got := eqLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 0 {
+				t.Fatalf("%s row 1 (equal) emitted %d Info notices, want 0", name, got)
+			}
+
+			// Row 2: one fresh ID over the limit -> served WITH 1 Info notice naming the limit.
+			mmDyn := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock(name+"-dyn", string(rec), "dyn-ok", models.LifetimePerTest, true, yesterday)})
+			dynCore, dynLogs := observer.New(zapcore.DebugLevel)
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(dynCore), [][]byte{liveFresh}, mmDyn); err != nil || !ok || resp[0].Message[0].Data != "dyn-ok" {
+				t.Fatalf("%s row 2 (fresh ID): ok=%v resp=%v err=%v", name, ok, resp, err)
+			}
+			info := dynLogs.FilterLevelExact(zapcore.InfoLevel).All()
+			if len(info) != 1 || info[0].ContextMap()["reason"] != wantReason {
+				t.Fatalf("%s row 2 Info notices = %v, want 1 notice with reason=%q", name, info, wantReason)
+			}
+
+			// Row 3: proven other value BEFORE the limit -> REFUSED with closed-list reason & place.
+			mmDiff := setupExactGenericMM(t, []*models.Mock{mkGenericTextMock(name+"-diff", string(rec), "WRONG", models.LifetimePerTest, true, yesterday)})
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveProvenDiff}, mmDiff); err != nil || ok {
+				t.Fatalf("%s row 3 (proven diff before limit) MUST refuse: ok=%v err=%v", name, ok, err)
+			}
+			kind, reason, place := generic.JudgeGenericPairForTest(ctx, rec, liveProvenDiff, dynamicval.Options{RecordedAt: yesterday, Now: now})
+			if kind != "different" || reason == "" || place == "" {
+				t.Fatalf("%s row 3 judge = (%q, %q, %q), want different with non-empty reason & place", name, kind, reason, place)
+			}
+		})
+	}
+
+	// 1. 2 MiB size limit.
+	pad2M := strings.Repeat("x", 2*1024*1024+1024)
+	assertLimitThreeRows(t, "size_2mib", "size_limit_exceeded",
+		[]byte(fmt.Sprintf(`{"op":"upload","id":"%s","blob":"%s"}`, recU, pad2M)),
+		[]byte(fmt.Sprintf(`{"op":"upload","id":"%s","blob":"%s"}`, liveU, pad2M)),
+		[]byte(fmt.Sprintf(`{"op":"delete","id":"%s","blob":"%s"}`, liveU, pad2M)),
+	)
+
+	// 2. Depth-32 limit (scalar "op" at depth 0 checked before depth 35 container).
+	wrapDepth := func(op, leaf string, depth int) []byte {
+		cur := `"` + leaf + `"`
+		for i := 0; i < depth; i++ {
+			cur = `{"n":` + cur + `}`
+		}
+		return []byte(fmt.Sprintf(`{"op":"%s","tree":%s}`, op, cur))
+	}
+	assertLimitThreeRows(t, "depth_32", "depth_limit_exceeded",
+		wrapDepth("sync", recU, 35),
+		wrapDepth("sync", liveU, 35),
+		wrapDepth("drop", liveU, 35),
+	)
+
+	// 3. 64-item unordered array limit.
+	mkArr66 := func(op string, rev bool, idPfx string) []byte {
+		items := make([]map[string]any, 66)
+		for i := 0; i < 66; i++ {
+			idx := i
+			if rev {
+				idx = 65 - i
+			}
+			items[i] = map[string]any{
+				"id":  fmt.Sprintf("%s-1111-4111-8111-%012d", idPfx, idx),
+				"seq": idx,
+			}
+		}
+		b, _ := json.Marshal(map[string]any{"op": op, "items": items})
+		return b
+	}
+	assertLimitThreeRows(t, "array_64_items", "array_order_limit_exceeded",
+		mkArr66("batch", false, "550e8400"),
+		mkArr66("batch", true, "9b1deb4d"),
+		mkArr66("purge", true, "9b1deb4d"),
+	)
+
+	// 4. Work/node budget limit (30 reordered 80-field objects).
+	mkBudget := func(op string, rev bool, idPfx string) []byte {
+		rows := make([]map[string]any, 30)
+		for i := 0; i < 30; i++ {
+			idx := i
+			if rev {
+				idx = 29 - i
+			}
+			obj := make(map[string]any, 82)
+			for f := 0; f < 80; f++ {
+				obj[fmt.Sprintf("a%02d", f)] = "same"
+			}
+			obj["z_tag"] = fmt.Sprintf("item_%02d", idx)
+			obj["z_id"] = fmt.Sprintf("%s-1111-4111-8111-%012d", idPfx, idx)
+			rows[i] = obj
+		}
+		b, _ := json.Marshal(map[string]any{"op": op, "rows": rows})
+		return b
+	}
+	assertLimitThreeRows(t, "work_budget", "work_limit_exceeded",
+		mkBudget("sync", false, "550e8400"),
+		mkBudget("sync", true, "9b1deb4d"),
+		mkBudget("drop", true, "9b1deb4d"),
+	)
+
+	// 5. 512-token line limit.
+	mkTokLine := func(cmd, id string) []byte {
+		var b strings.Builder
+		b.WriteString(cmd)
+		b.WriteString(" id=")
+		b.WriteString(id)
+		for i := 0; i < 520; i++ {
+			fmt.Fprintf(&b, " k%d=v%d", i, i)
+		}
+		return []byte(b.String())
+	}
+	assertLimitThreeRows(t, "tokens_512", "token_limit_exceeded",
+		mkTokLine("SET", recU),
+		mkTokLine("SET", liveU),
+		mkTokLine("DEL", liveU),
+	)
+
+	// 6. 2,048-line text limit.
+	mkLines := func(cmd, id string) []byte {
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s id=%s\n", cmd, id)
+		for i := 0; i < 2060; i++ {
+			fmt.Fprintf(&b, "line_%d=ok\n", i)
+		}
+		return []byte(b.String())
+	}
+	assertLimitThreeRows(t, "lines_2048", "line_limit_exceeded",
+		mkLines("PUT", recU),
+		mkLines("PUT", liveU),
+		mkLines("GET", liveU),
+	)
+
+	// Rule 4: Multi-candidate echo ranking prefers consistent candidate over
+	// an earlier conflicting candidate.
+	t.Run("rule4_echo_consistent_candidate_outranks_conflicting", func(t *testing.T) {
+		const (
+			recA  = "550e8400-e29b-41d4-a716-446655440011"
+			recB  = "550e8400-e29b-41d4-a716-446655440022"
+			liveA = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb11"
+			liveB = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb22"
+		)
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericTextMock("bind-a", fmt.Sprintf(`{"step":"init","id":"%s"}`, recA), "init-a", models.LifetimePerTest, true, yesterday),
+			mkGenericTextMock("bind-b", fmt.Sprintf(`{"step":"init","id":"%s"}`, recB), "init-b", models.LifetimePerTest, true, yesterday.Add(time.Second)),
+			// Recorded first: recA (conflicts with liveB because recA -> liveA!).
+			mkGenericTextMock("use-a", fmt.Sprintf(`{"step":"use","id":"%s"}`, recA), "resp-a", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
+			// Recorded second: recB (consistent with liveB because recB -> liveB!).
+			mkGenericTextMock("use-b", fmt.Sprintf(`{"step":"use","id":"%s"}`, recB), "resp-b", models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"step":"init","id":"%s"}`, liveA))}, mm); err != nil || !ok {
+			t.Fatalf("init A: ok=%v err=%v", ok, err)
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"step":"init","id":"%s"}`, liveB))}, mm); err != nil || !ok {
+			t.Fatalf("init B: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"step":"use","id":"%s"}`, liveB))}, mm); err != nil || !ok || resp[0].Message[0].Data != "resp-b" {
+			t.Fatalf("consistent echo candidate resp-b MUST win over earlier conflicting resp-a: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+}
+
+func TestGenericDynamicVal_Point58_OrderOfDoorsRealStore(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+
+	sendWire := func(t *testing.T, mm integrations.MockMemDb, payload string) (string, bool) {
+		t.Helper()
+		clientConn, serverConn := net.Pipe()
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		pctx = context.WithValue(pctx, models.ClientConnectionIDKey, "c-p58")
+		pctx = context.WithValue(pctx, models.DestConnectionIDKey, "d-p58")
+		done := make(chan error, 1)
+		go func() {
+			done <- generic.New(zap.NewNop()).MockOutgoing(pctx, serverConn, nil, mm, models.OutgoingOptions{})
+		}()
+		if _, err := clientConn.Write([]byte(payload)); err != nil {
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			t.Fatalf("pipe write: %v", err)
+		}
+		buf := make([]byte, 128)
+		_ = clientConn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+		n, err := clientConn.Read(buf)
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("MockOutgoing did not exit after close")
+		}
+		if err != nil || n == 0 {
+			return "", false
+		}
+		return string(buf[:n]), true
+	}
+
+	// Row 1: d1, d1, d2 in sequence -> 1, 1, 2 (Door b repeats d1's own answer,
+	// never falling through to look-alike d2!).
+	t.Run("row1_d1_d1_d2_sequence", func(t *testing.T) {
+		d1 := mkGenericTextMock("d1", "get order-1001", "1", models.LifetimePerTest, true, yesterday)
+		d2 := mkGenericTextMock("d2", "get order-1002", "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		mm := setupExactGenericMM(t, []*models.Mock{d1, d2})
+
+		if got, ok := sendWire(t, mm, "get order-1001"); !ok || got != "1" {
+			t.Fatalf("call 1 (d1): ok=%v got=%q, want 1", ok, got)
+		}
+		if got, ok := sendWire(t, mm, "get order-1001"); !ok || got != "1" {
+			t.Fatalf("call 2 (repeat d1): ok=%v got=%q, want 1 (must NOT steal d2)", ok, got)
+		}
+		if got, ok := sendWire(t, mm, "get order-1002"); !ok || got != "2" {
+			t.Fatalf("call 3 (d2): ok=%v got=%q, want 2", ok, got)
+		}
+	})
+
+	// Row 2: d1, d1, d2 concurrently -> 1, 1, 2.
+	t.Run("row2_d1_d1_d2_concurrent", func(t *testing.T) {
+		for round := 0; round < 5; round++ {
+			d1 := mkGenericTextMock(fmt.Sprintf("cd1-%d", round), "get order-1001", "1", models.LifetimePerTest, true, yesterday)
+			d2 := mkGenericTextMock(fmt.Sprintf("cd2-%d", round), "get order-1002", "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+			mm := setupExactGenericMM(t, []*models.Mock{d1, d2})
+
+			start := make(chan struct{})
+			reqs := []string{"get order-1001", "get order-1001", "get order-1002"}
+			got := make([]string, 3)
+			okArr := make([]bool, 3)
+			var wg sync.WaitGroup
+			for i := 0; i < 3; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(reqs[idx])}, mm)
+					if err == nil && ok && len(resp) > 0 {
+						okArr[idx] = true
+						got[idx] = resp[0].Message[0].Data
+					}
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+			if !okArr[0] || got[0] != "1" || !okArr[1] || got[1] != "1" || !okArr[2] || got[2] != "2" {
+				t.Fatalf("round %d concurrent d1,d1,d2 got ok=%v resp=%v, want [1 1 2]", round, okArr, got)
+			}
+		}
+	})
+
+	// Row 3: d1, d1, d2 with a write -> second d1 refused, d2 gets its own answer.
+	t.Run("row3_d1_d1_d2_write_refuses_second_d1", func(t *testing.T) {
+		d1 := mkGenericTextMock("w1", "set order-1001 val", "1", models.LifetimePerTest, true, yesterday)
+		d2 := mkGenericTextMock("w2", "set order-1002 val", "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		mm := setupExactGenericMM(t, []*models.Mock{d1, d2})
+
+		if got, ok := sendWire(t, mm, "set order-1001 val"); !ok || got != "1" {
+			t.Fatalf("write call 1 (d1): ok=%v got=%q, want 1", ok, got)
+		}
+		if got, ok := sendWire(t, mm, "set order-1001 val"); ok {
+			t.Fatalf("write call 2 (repeat d1) MUST refuse, got %q", got)
+		}
+		if got, ok := sendWire(t, mm, "set order-1002 val"); !ok || got != "2" {
+			t.Fatalf("write call 3 (d2): ok=%v got=%q, want 2", ok, got)
+		}
+	})
+
+	// Row 4: equal start-up/worker recording + own look-alike (both unused and
+	// already answered) -> start-up answers, own recording stays unused!
+	for _, mode := range []string{"startup_background", "worker_scope"} {
+		for _, ownAlreadyAnswered := range []bool{false, true} {
+			name := fmt.Sprintf("row4_%s_ownAnswered=%v", mode, ownAlreadyAnswered)
+			t.Run(name, func(t *testing.T) {
+				mStart := mkGenericTextMock("startup-1001", "get order-1001", "startup-ans", models.LifetimeSession, false, yesterday)
+				mOwn := mkGenericTextMock("own-9999", "get order-9999", "own-ans", models.LifetimePerTest, true, yesterday.Add(time.Second))
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				defer mm.Close()
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range []*models.Mock{mStart, mOwn} {
+						cp := m.DeepCopy()
+						if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+							break
+						}
+					}
+					return nil
+				})
+				mm.SetMocksWithWindow([]*models.Mock{mOwn}, []*models.Mock{mStart}, models.BaseTime, now.Add(time.Hour))
+				if mode == "startup_background" {
+					mm.ServeExactBackground(models.RecordedWithS12Routing, []string{mStart.Name}, nil)
+					mm.ServeExactPool(models.PoolKeyNone, []string{mStart.Name})
+				} else {
+					mm.ServeExactWorker([]string{mStart.Name})
+				}
+				mm.ServeExactTest("T-row4", []*models.Mock{mOwn})
+
+				if ownAlreadyAnswered {
+					if got, ok := sendWire(t, mm, "get order-9999"); !ok || got != "own-ans" {
+						t.Fatalf("precondition consume own-9999: ok=%v got=%q", ok, got)
+					}
+				}
+				// Now call equal start-up recording "get order-1001": MUST be
+				// answered by startup-1001, NEVER hidden by own look-alike!
+				if got, ok := sendWire(t, mm, "get order-1001"); !ok || got != "startup-ans" {
+					t.Fatalf("%s equal start-up call: ok=%v got=%q, want startup-ans", name, ok, got)
+				}
+				if !ownAlreadyAnswered {
+					// Own recording MUST still be unused and answer its own call!
+					if got, ok := sendWire(t, mm, "get order-9999"); !ok || got != "own-ans" {
+						t.Fatalf("%s own recording must remain unused after start-up answered: ok=%v got=%q", name, ok, got)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestRefusalsHaveAReason proves Point 11 across 20,000 deterministic seeded
+// requests covering every generic body shape:
+//   - Phase 1: 20,000 mutations ONLY at app-made or Unclear places -> 0 refusals.
+//   - Phase 2: closed-list Different mutations per shape -> every one refused
+//     with a valid closed-list reason and non-empty place.
+func TestRefusalsHaveAReason(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+	opts := dynamicval.Options{RecordedAt: yesterday, Now: now}
+
+	closedReasons := map[string]bool{
+		"method":               true,
+		"path_shape":           true,
+		"command":              true,
+		"table_name":           true,
+		"key_mismatch":         true,
+		"item_count":           true,
+		"meaning_header":       true,
+		"dynamicval_different": true,
+	}
+
+	rng := rand.New(rand.NewSource(20261225))
+	randHex := func(n int) string {
+		const digits = "0123456789abcdef"
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = digits[rng.Intn(16)]
+		}
+		return string(b)
+	}
+	randUUID := func() string {
+		return fmt.Sprintf("%s-%s-4%s-8%s-%s", randHex(8), randHex(4), randHex(3), randHex(3), randHex(12))
+	}
+	randToken := func() string {
+		const alpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
+		b := make([]byte, 24)
+		for i := range b {
+			b[i] = alpha[rng.Intn(len(alpha))]
+		}
+		return string(b)
+	}
+	randTime := func(base time.Time) time.Time {
+		return base.Add(time.Duration(rng.Intn(3600)) * time.Second)
+	}
+
+	bigPad := strings.Repeat("z", 2*1024*1024+512)
+
+	// Phase 1: 20,000 generated requests mutated ONLY at app-made or Unclear places.
+	const totalGenerated = 20000
+	refusals := 0
+	for i := 0; i < totalGenerated; i++ {
+		var rec, live []byte
+		shape := i % 11
+		// Periodically exercise >2 MiB oversized payload shape without blowing test runtime.
+		if i > 0 && i%2500 == 0 {
+			rec = []byte(fmt.Sprintf(`{"op":"upload","id":"%s","blob":"%s"}`, randUUID(), bigPad))
+			live = []byte(fmt.Sprintf(`{"op":"upload","id":"%s","blob":"%s"}`, randUUID(), bigPad))
+			shape = 11
+		} else {
+			switch shape {
+			case 0: // JSON object with UUID, timestamp, scientific float, unclear token, reordered keys.
+				t1, t2 := randTime(yesterday), randTime(now)
+				rec = []byte(fmt.Sprintf(`{"op":"create","id":"%s","ts":"%s","eps":%.2e,"hash":"$2a$10$%s"}`,
+					randUUID(), t1.Format(time.RFC3339), 1.1e-05+float64(rng.Intn(9))*1e-06, randToken()))
+				live = []byte(fmt.Sprintf(`{"hash":"$2a$10$%s","eps":%.2e,"ts":"%s","id":"%s","op":"create"}`,
+					randToken(), 1.1e-05+float64(rng.Intn(9))*1e-06, t2.Format(time.RFC3339), randUUID()))
+			case 1: // Reordered JSON array with fresh UUIDs (occasionally >64 items).
+				nItems := 3
+				if i%500 == 1 {
+					nItems = 66
+				}
+				recArr := make([]map[string]any, nItems)
+				liveArr := make([]map[string]any, nItems)
+				for k := 0; k < nItems; k++ {
+					recArr[k] = map[string]any{"id": randUUID(), "idx": k}
+					liveArr[nItems-1-k] = map[string]any{"id": randUUID(), "idx": k}
+				}
+				rec, _ = json.Marshal(map[string]any{"items": recArr})
+				live, _ = json.Marshal(map[string]any{"items": liveArr})
+			case 2: // NDJSON multi-line JSON.
+				rec = []byte(fmt.Sprintf("{\"a\":1,\"id\":\"%s\"}\n{\"b\":2,\"ts\":\"%s\"}\n", randUUID(), randTime(yesterday).Format(time.RFC3339)))
+				live = []byte(fmt.Sprintf("{\"id\":\"%s\",\"a\":1}\n{\"ts\":\"%s\",\"b\":2}\n", randUUID(), randTime(now).Format(time.RFC3339)))
+			case 3: // Text lines: headers, key=value, bracketed log lines, spacing diffs.
+				switch i % 3 {
+				case 0:
+					rec = []byte(fmt.Sprintf("X-Request-Id: %s\r\nAuthorization: Bearer %s\r\n", randUUID(), randToken()))
+					live = []byte(fmt.Sprintf("X-Request-Id: %s\r\nAuthorization: Bearer %s\r\n", randUUID(), randToken()))
+				case 1:
+					rec = []byte(fmt.Sprintf("[%s] INFO job=%s", randTime(yesterday).Format("2006-01-02 15:04:05"), randUUID()))
+					live = []byte(fmt.Sprintf("[%s]  INFO  job=%s", randTime(now).Format("2006-01-02 15:04:05"), randUUID()))
+				default:
+					rec = []byte(fmt.Sprintf("GET key=sess:%s", randToken()))
+					live = []byte(fmt.Sprintf("GET key=sess:%s", randToken()))
+				}
+			case 4: // URLs, dated paths, callback URLs with random local port.
+				switch i % 3 {
+				case 0:
+					rec = []byte(fmt.Sprintf(`{"cb":"http://127.0.0.1:%d/hook/%s"}`, 20000+rng.Intn(30000), randUUID()))
+					live = []byte(fmt.Sprintf(`{"cb":"http://127.0.0.1:%d/hook/%s"}`, 20000+rng.Intn(30000), randUUID()))
+				case 1:
+					rec = []byte(fmt.Sprintf(`{"path":"/uploads/%s/%s.png"}`, yesterday.Format("2006/01/02"), randUUID()))
+					live = []byte(fmt.Sprintf(`{"path":"/uploads/%s/%s.png"}`, now.Format("2006/01/02"), randUUID()))
+				default:
+					rec = []byte(fmt.Sprintf(`{"url":"https://api.example.com/reset?token=%s&ts=%d"}`, randToken(), randTime(yesterday).Unix()))
+					live = []byte(fmt.Sprintf(`{"url":"https://api.example.com/reset?token=%s&ts=%d"}`, randToken(), randTime(now).Unix()))
+				}
+			case 5: // Date & time strings (G3 shapes).
+				t1, t2 := randTime(yesterday), randTime(now)
+				switch i % 5 {
+				case 0:
+					rec = []byte(fmt.Sprintf(`{"t":"%s"}`, t1.Format("15:04:05")))
+					live = []byte(fmt.Sprintf(`{"t":"%s"}`, t2.Format("15:04:05")))
+				case 1:
+					rec = []byte(fmt.Sprintf(`{"d":"%s"}`, t1.Format("2006/01/02")))
+					live = []byte(fmt.Sprintf(`{"d":"%s"}`, t2.Format("2006/01/02")))
+				case 2:
+					rec = []byte(fmt.Sprintf(`{"at":"%s"}`, t1.Format("2006-01-02 15:04")))
+					live = []byte(fmt.Sprintf(`{"at":"%s"}`, t2.Format("2006-01-02 15:04")))
+				case 3:
+					rec = []byte(fmt.Sprintf(`{"d":"%s"}`, t1.Format("02/01/2006")))
+					live = []byte(fmt.Sprintf(`{"d":"%s"}`, t2.Format("02/01/2006")))
+				default:
+					rec = []byte(fmt.Sprintf(`{"d":"%s"}`, t1.Format("2006.01.02")))
+					live = []byte(fmt.Sprintf(`{"d":"%s"}`, t2.Format("2006.01.02")))
+				}
+			case 6: // AMQP 0-9-1 publish (JSON/protobuf/bare-UUID, routing_key UUID, I/d/l headers, start-ok).
+				be32 := func(v uint32) []byte { b := make([]byte, 4); binary.BigEndian.PutUint32(b, v); return b }
+				be64 := func(v uint64) []byte { b := make([]byte, 8); binary.BigEndian.PutUint64(b, v); return b }
+				switch i % 3 {
+				case 0:
+					p1 := amqpTestProps{
+						routingKey: "order." + randUUID(), contentType: "application/json",
+						correlationID: randUUID(), appID: "svc-" + randUUID(),
+						headers: []amqpTestHeaderEntry{
+							{key: "ts", kind: 'I', val: be32(uint32(randTime(yesterday).Unix()))},
+							{key: "oid", kind: 'l', val: be64(uint64(173892104819200000 + rng.Intn(99999)))},
+						},
+					}
+					p2 := amqpTestProps{
+						routingKey: "order." + randUUID(), contentType: "application/json",
+						correlationID: randUUID(), appID: "svc-" + randUUID(),
+						headers: []amqpTestHeaderEntry{
+							{key: "oid", kind: 'l', val: be64(uint64(173892104819200000 + rng.Intn(99999)))},
+							{key: "ts", kind: 'I', val: be32(uint32(randTime(now).Unix()))},
+						},
+					}
+					rec = buildAMQPPublishWireWithProps(1, p1, []byte(fmt.Sprintf(`{"id":"%s","status":"paid"}`, randUUID())))
+					live = buildAMQPPublishWireWithProps(1, p2, []byte(fmt.Sprintf(`{"status":"paid","id":"%s"}`, randUUID())))
+				case 1:
+					rec = buildAMQPStartOKWire([]amqpTestHeaderEntry{
+						{key: "product", kind: 'S', val: []byte("RabbitMQ")},
+						{key: "connection_name", kind: 'S', val: []byte("rabbitConnectionFactory#" + randHex(8) + ":0")},
+					}, "PLAIN", "\x00guest\x00guest", "en_US")
+					live = buildAMQPStartOKWire([]amqpTestHeaderEntry{
+						{key: "connection_name", kind: 'S', val: []byte("rabbitConnectionFactory#" + randHex(7) + ":0")},
+						{key: "product", kind: 'S', val: []byte("RabbitMQ")},
+					}, "PLAIN", "\x00guest\x00guest", "en_US")
+				default:
+					bp := amqpTestProps{contentType: "text/plain"}
+					rec = buildAMQPPublishWireWithProps(1, bp, []byte(randUUID()))
+					live = buildAMQPPublishWireWithProps(1, bp, []byte(randUUID()))
+				}
+			case 7: // Cassandra QUERY & EXECUTE frames with 8-byte microsecond timestamp.
+				if i%2 == 0 {
+					rec = buildCassandraQueryWire("SELECT * FROM orders WHERE status = 'paid'", uint64(randTime(yesterday).UnixMicro()))
+					live = buildCassandraQueryWire("SELECT * FROM orders WHERE status = 'paid'", uint64(randTime(now).UnixMicro()))
+				} else {
+					prep := [16]byte{0x91, 0x82, 0x73, 0x64, 0x55, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x11, 0x22, 0x33, 0x44, 0x88}
+					rec = buildCassandraExecuteWire(prep, uint64(randTime(yesterday).UnixMicro()))
+					live = buildCassandraExecuteWire(prep, uint64(randTime(now).UnixMicro()))
+				}
+			case 8: // MQTT variable-length RFC3339Nano JSON.
+				rec = buildMQTTQoS1PublishWire("orders/events", 1, []byte(fmt.Sprintf(`{"status":"paid","ts":"%s"}`, randTime(yesterday).Format(time.RFC3339))))
+				live = buildMQTTQoS1PublishWire("orders/events", 1, []byte(fmt.Sprintf(`{"status":"paid","ts":"%s.%09dZ"}`, randTime(now).Format("2006-01-02T15:04:05"), rng.Intn(999999999))))
+			case 9: // LDAP filter binary frame.
+				rec = append([]byte{0x30, 0x2c, 0x02, 0x01, 0x02, 0x63, 0x27}, []byte(fmt.Sprintf("(whenChanged>=%s.0Z)", randTime(yesterday).Format("20060102150405")))...)
+				live = append([]byte{0x30, 0x2c, 0x02, 0x01, 0x02, 0x63, 0x27}, []byte(fmt.Sprintf("(whenChanged>=%s.0Z)", randTime(now).Format("20060102150405")))...)
+			case 10: // Unparseable / malformed bodies (truncated JSON, invalid URL).
+				if i%2 == 0 {
+					rec = []byte(fmt.Sprintf(`{"broken": "%s"`, randUUID()))
+					live = []byte(fmt.Sprintf(`{"broken": "%s"`, randUUID()))
+				} else {
+					rec = []byte(fmt.Sprintf(`{"u":"http://[::1]:%d/%%zz"}`, 20000+rng.Intn(10000)))
+					live = []byte(fmt.Sprintf(`{"u":"http://[::1]:%d/%%zz"}`, 20000+rng.Intn(10000)))
+				}
+			}
+		}
+
+		kind, reason, place := generic.JudgeGenericPairForTest(ctx, rec, live, opts)
+		if kind == "different" {
+			refusals++
+			if refusals <= 5 {
+				t.Errorf("Phase 1 unexpected refusal on iter=%d shape=%d: reason=%q place=%q", i, shape, reason, place)
+			}
+		}
+	}
+	if refusals != 0 {
+		t.Fatalf("Phase 1: %d refusals out of %d app-made/unclear generated requests (want 0)", refusals, totalGenerated)
+	}
+
+	// Phase 2: inject ONE closed-list Different mutation per shape -> MUST refuse
+	// with a closed-list reason and non-empty place.
+	phase2 := []struct {
+		name       string
+		rec        []byte
+		live       []byte
+		wantReason string
+	}{
+		{"json_plain_word", []byte(`{"status":"paid"}`), []byte(`{"status":"void"}`), "dynamicval_different"},
+		{"json_plain_number", []byte(`{"amount":100}`), []byte(`{"amount":250}`), "dynamicval_different"},
+		{"json_key_mismatch", []byte(`{"a":1,"b":2}`), []byte(`{"a":1,"c":2}`), "key_mismatch"},
+		{"json_item_count", []byte(`{"items":[1,2]}`), []byte(`{"items":[1,2,3]}`), "item_count"},
+		{"text_command", []byte("GET key1"), []byte("SET key1"), "command"},
+		{"header_key_mismatch", []byte("X-Role: admin\r\n"), []byte("X-Scope: admin\r\n"), "key_mismatch"},
+		{"url_path_shape", []byte(`{"url":"https://api.example.com/v1/orders"}`), []byte(`{"url":"https://api.example.com/v1/orders/extra"}`), "path_shape"},
+		{"amqp_content_type",
+			buildAMQPPublishWireWithProps(1, amqpTestProps{contentType: "application/json"}, []byte(`{"ok":1}`)),
+			buildAMQPPublishWireWithProps(1, amqpTestProps{contentType: "text/plain"}, []byte(`{"ok":1}`)),
+			"meaning_header"},
+		{"amqp_static_routing_key",
+			buildAMQPPublishWireWithProps(1, amqpTestProps{routingKey: "orders.paid", contentType: "application/json"}, []byte(`{"ok":1}`)),
+			buildAMQPPublishWireWithProps(1, amqpTestProps{routingKey: "orders.void", contentType: "application/json"}, []byte(`{"ok":1}`)),
+			"dynamicval_different"},
+		{"amqp_method_command",
+			buildAMQPFrame(1, 1, []byte{0x00, 0x32, 0x00, 0x0a, 0x00, 0x00, 0x01, 'q', 0x00, 0x00, 0x00, 0x00, 0x00}),
+			buildAMQPFrame(1, 1, []byte{0x00, 0x32, 0x00, 0x28, 0x00, 0x00, 0x01, 'q', 0x00}),
+			"command"},
+		{"cassandra_plain_word",
+			buildCassandraQueryWire("SELECT * FROM orders WHERE status = 'paid'", uint64(yesterday.UnixMicro())),
+			buildCassandraQueryWire("SELECT * FROM orders WHERE status = 'void'", uint64(now.UnixMicro())),
+			"dynamicval_different"},
+		{"mqtt_json_plain_word",
+			buildMQTTQoS1PublishWire("orders/events", 1, []byte(`{"status":"paid"}`)),
+			buildMQTTQoS1PublishWire("orders/events", 1, []byte(`{"status":"void"}`)),
+			"dynamicval_different"},
+		{"protobuf_plain_word",
+			buildProtobufEventWire("paid", uint64(yesterday.Unix()), 0, false),
+			buildProtobufEventWire("void", uint64(now.Unix()), 0, false),
+			"dynamicval_different"},
+		{"oversized_proven_leading_diff",
+			[]byte(fmt.Sprintf(`{"op":"upload","blob":"%s"}`, bigPad)),
+			[]byte(fmt.Sprintf(`{"op":"delete","blob":"%s"}`, bigPad)),
+			"dynamicval_different"},
+	}
+	for _, tc := range phase2 {
+		kind, reason, place := generic.JudgeGenericPairForTest(ctx, tc.rec, tc.live, opts)
+		if kind != "different" {
+			t.Fatalf("Phase 2 %s: got kind=%q (reason=%q place=%q), want different", tc.name, kind, reason, place)
+		}
+		if !closedReasons[reason] {
+			t.Fatalf("Phase 2 %s: reason=%q is NOT in closed list", tc.name, reason)
+		}
+		if tc.wantReason != "" && reason != tc.wantReason {
+			t.Fatalf("Phase 2 %s: reason=%q, want %q (place=%q)", tc.name, reason, tc.wantReason, place)
+		}
+		if place == "" {
+			t.Fatalf("Phase 2 %s: empty place on refusal (reason=%q)", tc.name, reason)
+		}
+	}
 }

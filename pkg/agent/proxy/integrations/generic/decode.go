@@ -316,10 +316,7 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 				if findExactMatch(ownExchanges.Of(held, sentKey(genericRequests)), genericRequests, true) != -1 {
 					return true
 				}
-				if findExactMatch(ownMaskedExchanges.Of(held, 1), genericRequests, true) != -1 {
-					return true
-				}
-				return hasOwnDynamicValMatch(ctx, held, genericRequests)
+				return findExactMatch(ownMaskedExchanges.Of(held, 1), genericRequests, true) != -1
 			})
 			// bestMatchedIndx := 0
 			// fuzzy match gives the index for the best matched generic mock

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -317,12 +319,24 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			}
 
 			if exact {
-				// Under exact matching, check literal and masked equality across
-				// BOTH filtered (test's own) and unfiltered (pool) tiers BEFORE
-				// falling back to dynamicval: literal match always wins over a
-				// masked match, and among masked look-alikes the first unused in
-				// recorded order (test's own before pool) wins with one Info
-				// notice per set.
+				// Exact door order:
+				// (a) unused own recording that is EQUAL (literal);
+				// (b) answered own recording that is EQUAL (repeat: read gets
+				//     its own last answer; write/opaque is refused, never
+				//     falling through to background or look-alikes);
+				// (c) unused background or start-up recording that is EQUAL;
+				// (a/c masked) unused masked exact recording (own before pool);
+				// (d) dynamicval app-made or unclear look-alikes.
+				var ownUnfiltered []*models.Mock
+				var bgUnfiltered []*models.Mock
+				for _, m := range unfilteredMocks {
+					if integrations.InBackground(mockDb, m.Name) {
+						bgUnfiltered = append(bgUnfiltered, m)
+					} else {
+						ownUnfiltered = append(ownUnfiltered, m)
+					}
+				}
+
 				filteredIdx, filteredUsedMask := findExactMatchOutcome(filteredMocks, reqBuff, true)
 				if filteredIdx != -1 && !filteredUsedMask {
 					if err := ctx.Err(); err != nil {
@@ -342,12 +356,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					logger.Debug("Filtered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 					return true, responseMock, nil
 				}
-				unfilteredIdx, unfilteredUsedMask := findExactMatchOutcome(unfilteredMocks, reqBuff, true)
-				if unfilteredIdx != -1 && !unfilteredUsedMask {
+				ownUnfIdx, ownUnfUsedMask := findExactMatchOutcome(ownUnfiltered, reqBuff, true)
+				if ownUnfIdx != -1 && !ownUnfUsedMask {
 					if err := ctx.Err(); err != nil {
 						return false, nil, err
 					}
-					matched := unfilteredMocks[unfilteredIdx]
+					matched := ownUnfiltered[ownUnfIdx]
 					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
 					copy(responseMock, matched.Spec.GenericResponses)
 					updatedMock := *matched
@@ -361,6 +375,45 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					logger.Debug("Unfiltered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 					return true, responseMock, nil
 				}
+
+				// Door (b): answered own recording that is EQUAL.
+				if filteredIdx == -1 && ownUnfIdx == -1 {
+					if lastOwn, ok := findAnsweredOwnEqual(mockDb, reqBuff, reqKey, filteredMocks, ownUnfiltered); ok {
+						if err := ctx.Err(); err != nil {
+							return false, nil, err
+						}
+						if isGenericReadRequest(reqBuff) {
+							responseMock := make([]models.Payload, len(lastOwn.Spec.GenericResponses))
+							copy(responseMock, lastOwn.Spec.GenericResponses)
+							stateServed(ctx, lastOwn, reqBuff)
+							logger.Debug("Repeated equal read answered from own last recording", zap.String("Mock", lastOwn.Name))
+							return true, responseMock, nil
+						}
+						return false, nil, nil
+					}
+				}
+
+				// Door (c): unused background or start-up recording that is EQUAL (literal).
+				bgIdx, bgUsedMask := findExactMatchOutcome(bgUnfiltered, reqBuff, true)
+				if bgIdx != -1 && !bgUsedMask {
+					if err := ctx.Err(); err != nil {
+						return false, nil, err
+					}
+					matched := bgUnfiltered[bgIdx]
+					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+					copy(responseMock, matched.Spec.GenericResponses)
+					updatedMock := *matched
+					updatedMock.TestModeInfo.IsFiltered = false
+					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false) {
+						refused[genericRefusedKey(matched)] = struct{}{}
+						continue
+					}
+					stateServed(ctx, matched, reqBuff)
+					logger.Debug("Background mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
+					return true, responseMock, nil
+				}
+
 				if filteredIdx != -1 {
 					if err := ctx.Err(); err != nil {
 						return false, nil, err
@@ -382,11 +435,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					logger.Debug("Filtered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 					return true, responseMock, nil
 				}
-				if unfilteredIdx != -1 {
+				if ownUnfIdx != -1 {
 					if err := ctx.Err(); err != nil {
 						return false, nil, err
 					}
-					matched := unfilteredMocks[unfilteredIdx]
+					matched := ownUnfiltered[ownUnfIdx]
 					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
 					copy(responseMock, matched.Spec.GenericResponses)
 					updatedMock := *matched
@@ -397,10 +450,31 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						continue
 					}
 					stateServed(ctx, matched, reqBuff)
-					if unfilteredUsedMask {
+					if ownUnfUsedMask {
 						noteGenericMaskedServe(logger, mockDb, updatedMock.Name)
 					}
 					logger.Debug("Unfiltered mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
+					return true, responseMock, nil
+				}
+				if bgIdx != -1 {
+					if err := ctx.Err(); err != nil {
+						return false, nil, err
+					}
+					matched := bgUnfiltered[bgIdx]
+					responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
+					copy(responseMock, matched.Spec.GenericResponses)
+					updatedMock := *matched
+					updatedMock.TestModeInfo.IsFiltered = false
+					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+					if !consumeGenericMock(serving, mockDb, matched, &updatedMock, useOutsidePool, false) {
+						refused[genericRefusedKey(matched)] = struct{}{}
+						continue
+					}
+					stateServed(ctx, matched, reqBuff)
+					if bgUsedMask {
+						noteGenericMaskedServe(logger, mockDb, updatedMock.Name)
+					}
+					logger.Debug("Background mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 					return true, responseMock, nil
 				}
 				if outside || integrations.OutsideTestView(mockDb) {
@@ -410,14 +484,20 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 					dynBaseOptsReady = true
 				}
-				allExact := make([]*models.Mock, 0, len(filteredMocks)+len(unfilteredMocks))
+				// Door (d): app-made or unclear look-alikes.
+				allExact := make([]*models.Mock, 0, len(filteredMocks)+len(ownUnfiltered)+len(bgUnfiltered))
 				allExact = append(allExact, filteredMocks...)
-				allExact = append(allExact, unfilteredMocks...)
+				allExact = append(allExact, ownUnfiltered...)
+				allExact = append(allExact, bgUnfiltered...)
 				dynOut := findDynamicValMatchOutcomeWithOpts(ctx, allExact, reqBuff, mockDb, dynBaseOpts, logger)
 				if dynOut.index == -1 {
 					return false, nil, nil
 				}
 				matched := allExact[dynOut.index]
+				if integrations.InBackground(mockDb, matched.Name) && hasOwnDynamicValMatch(ctx, mockDb, reqBuff) {
+					refused[genericRefusedKey(matched)] = struct{}{}
+					continue
+				}
 				responseMock := make([]models.Payload, len(matched.Spec.GenericResponses))
 				copy(responseMock, matched.Spec.GenericResponses)
 				updatedMock := *matched
@@ -501,6 +581,138 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 			return false, nil, nil
 		}
 	}
+}
+
+// findAnsweredOwnEqual checks Door (b): whether the open test has an
+// already-answered own recording equal to reqBuff, returning the last such
+// answered recording. Uses ownExchanges / ownMaskedExchanges O(1) index first
+// so non-repeating calls never scan answered linearly.
+func findAnsweredOwnEqual(mockDb integrations.MockMemDb, reqBuff [][]byte, reqKey uint64, unusedA, unusedB []*models.Mock) (*models.Mock, bool) {
+	// Fast O(1) filter via OwnedLister index when available: if the open test
+	// owns neither a literal recording with reqKey nor any masked recording,
+	// no answered own recording can equal reqBuff.
+	if _, hasOwned := mockDb.(integrations.OwnedLister); hasOwned {
+		if len(ownExchanges.Of(mockDb, reqKey)) == 0 && len(ownMaskedExchanges.Of(mockDb, 1)) == 0 {
+			return nil, false
+		}
+	}
+	answered, oneView := answeredExchanges(mockDb)
+	if !oneView {
+		return nil, false
+	}
+	req := newSentRequest(reqBuff)
+	if len(answered) > 0 {
+		for i := len(answered) - 1; i >= 0; i-- {
+			mk := answered[i]
+			if mk != nil && req.isRecorded(mk.Spec.GenericRequests, nil, true) {
+				return mk, true
+			}
+		}
+		for i := len(answered) - 1; i >= 0; i-- {
+			mk := answered[i]
+			if mk != nil && len(mk.Noise) > 0 && findExactMatch([]*models.Mock{mk}, reqBuff, true) != -1 {
+				return mk, true
+			}
+		}
+		return nil, false
+	}
+	owned := ownExchanges.Of(mockDb, reqKey)
+	if len(owned) == 0 {
+		return nil, false
+	}
+	unused := make(map[string]struct{}, len(unusedA)+len(unusedB))
+	for _, m := range unusedA {
+		if m != nil && m.Name != "" {
+			unused[m.Name] = struct{}{}
+		}
+	}
+	for _, m := range unusedB {
+		if m != nil && m.Name != "" {
+			unused[m.Name] = struct{}{}
+		}
+	}
+	for i := len(owned) - 1; i >= 0; i-- {
+		mk := owned[i]
+		if mk == nil {
+			continue
+		}
+		if mk.Name != "" {
+			if _, stillUnused := unused[mk.Name]; stillUnused {
+				continue
+			}
+		}
+		if req.isRecorded(mk.Spec.GenericRequests, nil, true) {
+			return mk, true
+		}
+	}
+	return nil, false
+}
+
+// isGenericReadRequest reports whether reqBuff is a recognized idempotent read
+// command eligible to repeat its own last answer on Door (b). Writes, message
+// deliveries, and opaque unrecognized exchanges return false so an extra call
+// is refused rather than answered.
+func isGenericReadRequest(reqBuff [][]byte) bool {
+	if len(reqBuff) == 0 {
+		return false
+	}
+	const maxInspect = 4096
+	var buf []byte
+	for _, ch := range reqBuff {
+		if len(buf) >= maxInspect {
+			break
+		}
+		remain := maxInspect - len(buf)
+		if len(ch) > remain {
+			buf = append(buf, ch[:remain]...)
+			break
+		}
+		buf = append(buf, ch...)
+	}
+	trimmed := bytes.TrimSpace(buf)
+	if len(trimmed) == 0 || !utf8.Valid(trimmed) {
+		return false
+	}
+	isReadVerb := func(v string) bool {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "get", "gets", "gat", "gats", "mget", "hget", "hgetall", "hmget",
+			"lrange", "lindex", "llen", "smembers", "sismember", "scard",
+			"zrange", "zscore", "zcard", "exists", "ttl", "pttl",
+			"select", "show", "describe", "desc", "explain",
+			"fetch", "read", "lookup", "find", "search", "query",
+			"list", "head", "count", "stats", "version":
+			return true
+		}
+		return false
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]any
+		if json.Unmarshal(trimmed, &obj) == nil {
+			for _, k := range []string{"op", "operation", "action", "method", "cmd", "command", "type", "query"} {
+				if raw, ok := obj[k]; ok {
+					if s, ok := raw.(string); ok {
+						if isReadVerb(s) {
+							return true
+						}
+						if fields := strings.Fields(s); len(fields) > 0 && isReadVerb(fields[0]) {
+							return true
+						}
+						return false
+					}
+				}
+			}
+		}
+		return false
+	}
+	line := string(trimmed)
+	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
+		line = line[:nl]
+	}
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return false
+	}
+	return isReadVerb(fields[0])
 }
 
 // extraCall tells, for an exchange no mock answered under exact serving (the

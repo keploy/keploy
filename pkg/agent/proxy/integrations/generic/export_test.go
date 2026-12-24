@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -84,11 +85,20 @@ func MatchBipartiteForTest(
 	pairFn func(ri, lj int) (matched bool, dynDiffs int),
 	canceled func() bool,
 ) bool {
-	_, _, ok := matchBipartiteOutcomes(nR, nL, func(ri, lj int) genericBipartiteOutcome {
+	_, _, st := matchBipartiteOutcomes(nR, nL, func(ri, lj int) genericBipartiteOutcome {
 		m, d := pairFn(ri, lj)
 		return genericBipartiteOutcome{matched: m, dynDiffs: d}
-	}, canceled)
-	return ok
+	}, canceled, nil)
+	return st == bipartiteMatched
+}
+
+// JudgeGenericPairForTest runs the closed-list generic verdict judge on a
+// recorded/live byte pair and returns (kind, reason, place) where kind is
+// "same", "app_made", "unclear", or "different". Every "different" verdict is
+// guaranteed to carry a non-empty closed-list reason and place.
+func JudgeGenericPairForTest(ctx context.Context, recRaw, liveRaw []byte, opts dynamicval.Options) (kind, reason, place string) {
+	v := judgeGenericPair(ctx, recRaw, liveRaw, opts)
+	return v.kind.String(), string(v.reason), v.place
 }
 
 // HasOwnDynamicValMatchForTest exposes hasOwnDynamicValMatch so tests can
