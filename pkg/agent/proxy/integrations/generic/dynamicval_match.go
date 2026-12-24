@@ -2173,6 +2173,9 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 	if _, _, lok := splitColonISOTimestamp(lv); lok {
 		return false
 	}
+	if handled, matched := matchURLOrPathStructured(sess, fieldName, rv, lv); handled {
+		return matched
+	}
 	// Structure rule: colon-delimited compound keys (non-URL, non-ISO timestamp,
 	// e.g. "rl:tenant_a:<min>", "sess:<tok>", "counter:tenantA:2026-12-24")
 	// require equal segment count and judge each differing segment independently.
@@ -2218,9 +2221,6 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 			}
 			return true
 		}
-	}
-	if handled, matched := matchURLOrPathStructured(sess, fieldName, rv, lv); handled {
-		return matched
 	}
 	// Peel any shared delimited prefix/suffix FIRST (e.g. "session:<uuid>",
 	// "BOOT|svc=api|id=8", "/orders/<uuid>/status") so prefixed and bare
@@ -2499,7 +2499,8 @@ func matchURLOrPathStructured(sess *dynamicMatchSession, fieldName, rv, lv strin
 		}
 		if !strings.EqualFold(u1.Scheme, u2.Scheme) ||
 			u1.Opaque != u2.Opaque ||
-			u1.Fragment != u2.Fragment {
+			u1.Fragment != u2.Fragment ||
+			u1.ForceQuery != u2.ForceQuery {
 			return true, false
 		}
 		if u1.Host != u2.Host {
@@ -2521,7 +2522,8 @@ func matchURLOrPathStructured(sess *dynamicMatchSession, fieldName, rv, lv strin
 		if u1.Host != u2.Host && !probe.matchDynamicValue(fieldName, u1.Hostname(), u2.Hostname()) {
 			return true, false
 		}
-		if u1.Path != u2.Path && !matchSlashPathSegments(probe, fieldName, u1.Path, u2.Path) {
+		rEscPath, lEscPath := u1.EscapedPath(), u2.EscapedPath()
+		if rEscPath != lEscPath && !matchSlashPathSegments(probe, fieldName, rEscPath, lEscPath) {
 			return true, false
 		}
 		if u1.RawQuery != u2.RawQuery {
@@ -2537,7 +2539,9 @@ func matchURLOrPathStructured(sess *dynamicMatchSession, fieldName, rv, lv strin
 	// "/tenants/<uuid1>/jobs/<uuid2>?attempt=1").
 	if strings.HasPrefix(rv, "/") && strings.HasPrefix(lv, "/") &&
 		!strings.ContainsAny(rv, " \t\r\n") && !strings.ContainsAny(lv, " \t\r\n") &&
-		(strings.IndexByte(rv, '?') >= 0 || strings.IndexByte(lv, '?') >= 0 || strings.Count(rv, "/") >= 2 || strings.Count(lv, "/") >= 2) {
+		(strings.IndexByte(rv, '?') >= 0 || strings.IndexByte(lv, '?') >= 0 ||
+			strings.IndexByte(rv, ':') >= 0 || strings.IndexByte(lv, ':') >= 0 ||
+			strings.Count(rv, "/") >= 2 || strings.Count(lv, "/") >= 2) {
 		rPath, rQuery, rHasQ := strings.Cut(rv, "?")
 		lPath, lQuery, lHasQ := strings.Cut(lv, "?")
 		if rHasQ != lHasQ {
@@ -2974,7 +2978,7 @@ func decodeGenericPayloadPiece(p models.Payload, limit int) ([]byte, bool) {
 // recording combining a masked secret with an app-made or UNCLEAR field is
 // judged on its unmasked content instead of refused outright.
 func stripMaskedPiecesForDynamicVal(mock *models.Mock, reqBuffs [][]byte, liveBytes []byte) (recUnmasked, liveUnmasked []byte, hasWholeMasked, ok bool) {
-	if mock == nil || len(mock.Noise) == 0 || len(mock.Spec.GenericRequests) < 2 {
+	if mock == nil || len(mock.Noise) == 0 || len(mock.Spec.GenericRequests) == 0 {
 		return nil, nil, false, false
 	}
 	nc := util.NewNoiseChecker(mock.Noise)

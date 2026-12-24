@@ -3367,3 +3367,63 @@ func TestGenericDynamicVal_InlineMaskedNonJSONNDJSONAndRedactedCredHeaders(t *te
 		}
 	})
 }
+
+func TestGenericDynamicVal_RelativeColonPathsEscapedURLAndWholePieceMaskRefusal(t *testing.T) {
+	ctx := context.Background()
+	yesterday := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
+
+	t.Run("relative_paths_with_colons_and_escaped_url_paths_refuse_static_diffs", func(t *testing.T) {
+		recTS := yesterday.Format(time.RFC3339)
+		liveTS := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericTextMock("rel-ts-path",
+				fmt.Sprintf(`{"path":"/api/v1/users?since=%s&role=admin"}`, recTS),
+				"rel-ts-ok", models.LifetimePerTest, true, yesterday),
+			mkGenericTextMock("rel-colon-action",
+				`{"path":"/v1/users:cancel"}`,
+				"rel-action-ok", models.LifetimePerTest, true, yesterday.Add(time.Second)),
+			mkGenericTextMock("escaped-url",
+				fmt.Sprintf(`{"url":"https://api.example.com/objects/dir%%2Ffile?ts=%s"}`, recTS),
+				"escaped-url-ok", models.LifetimePerTest, true, yesterday.Add(2*time.Second)),
+			mkGenericTextMock("force-query-url",
+				`{"url":"https://api.example.com/items/550e8400-e29b-41d4-a716-446655440000?"}`,
+				"force-query-ok", models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
+		})
+
+		refusals := []string{
+			fmt.Sprintf(`{"path":"/api/v1/orders?since=%s&role=guest"}`, liveTS),
+			fmt.Sprintf(`{"path":"/api/v1/users?since=%s&role=guest"}`, liveTS),
+			`{"path":"/v1/orders:cancel"}`,
+			fmt.Sprintf(`{"url":"https://api.example.com/objects/dir/file?ts=%s"}`, liveTS),
+			`{"url":"https://api.example.com/items/6ba7b810-9dad-41d1-80b4-00c04fd430c8"}`,
+		}
+		for _, bad := range refusals {
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(bad)}, mm); err != nil || ok {
+				t.Fatalf("static path/escaped-URL/force-query diff %q MUST refuse: ok=%v err=%v", bad, ok, err)
+			}
+		}
+
+		// Valid relative path with RFC3339 query param must serve as VerdictAppMinted (not unclear).
+		core, logs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(core), [][]byte{[]byte(fmt.Sprintf(`{"path":"/api/v1/users?since=%s&role=admin"}`, liveTS))}, mm); err != nil || !ok || resp[0].Message[0].Data != "rel-ts-ok" {
+			t.Fatalf("valid relative path with dynamic RFC3339 query param MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		infoLogs := logs.FilterLevelExact(zapcore.InfoLevel).All()
+		if len(infoLogs) != 1 || !strings.Contains(infoLogs[0].Message, "matched call using dynamic value rules") {
+			t.Fatalf("RFC3339 relative path query param Info logs = %v, want 1 dynamic-value-rules notice (not unclear)", infoLogs)
+		}
+	})
+
+	t.Run("single_piece_whole_masked_recording_failure_must_refuse", func(t *testing.T) {
+		m := mkGenericTextMock("whole-mask-1pc",
+			"AUTH KEY_abc12345def67890",
+			"whole-mask-ok", models.LifetimePerTest, true, yesterday)
+		m.Noise = []string{"^AUTH KEY_abc12345def67890$"}
+		mm := setupExactGenericMM(t, []*models.Mock{m})
+
+		// Live payload has wrong length/shape for the whole-piece mask -> MUST refuse.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("AUTH WRONG_LEN_999")}, mm); err != nil || ok {
+			t.Fatalf("failed 1-piece whole-masked recording MUST refuse: ok=%v err=%v", ok, err)
+		}
+	})
+}
