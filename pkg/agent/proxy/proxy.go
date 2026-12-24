@@ -3652,29 +3652,31 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	if tracked != nil {
 		parserCtx = integrations.WithRequestHolder(parserCtx, tracked)
 	}
-	if rule.Mode == models.MODE_TEST && provenswitch.ExactMatching() {
-		parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
-		parserCtx = learn.WithTracker(parserCtx, p.learnTracker)
-		// The zone of the process that made the connection, by its origin
-		// PID: its calls' clock reads are learned and checked in it, never
-		// in the agent's (a zero zone where keploy cannot read it). A
-		// docker-mode agent, in a PID namespace of its own, reads none by
-		// a PID: it takes the zone keploy's CLI read of the app container
-		// that made the connection.
-		if p.procZones != nil {
-			z, zerr := p.procZones.Of(destInfo.KernelPid)
-			if errors.Is(zerr, learn.ErrPIDNamespace) && containerkey.TakesPushed() {
-				z, zerr = connZoneOf(ctx, appConn)
+	if rule.Mode == models.MODE_TEST {
+		if provenswitch.ExactMatching() {
+			parserCtx = containerkey.WithConn(parserCtx, containerkey.Default, fmt.Sprint(clientConnID))
+			parserCtx = learn.WithTracker(parserCtx, p.learnTracker)
+			// The zone of the process that made the connection, by its origin
+			// PID: its calls' clock reads are learned and checked in it, never
+			// in the agent's (a zero zone where keploy cannot read it). A
+			// docker-mode agent, in a PID namespace of its own, reads none by
+			// a PID: it takes the zone keploy's CLI read of the app container
+			// that made the connection.
+			if p.procZones != nil {
+				z, zerr := p.procZones.Of(destInfo.KernelPid)
+				if errors.Is(zerr, learn.ErrPIDNamespace) && containerkey.TakesPushed() {
+					z, zerr = connZoneOf(ctx, appConn)
+				}
+				if zerr != nil {
+					p.logger.Debug(learn.ZoneUnreadLog+"; its calls are learned in the agent's zone, naming no zone, and a replay here checks a learned clock read in the zone its learn step named (one learned in the application's zone alone and checked at an hour or coarser must hold read in UTC too, and an hour is refused where that zone stands more than an hour from UTC), else in the agent's, refusing one cut to an hour or coarser that it learned in the application's zone alone (one learned in either zone is checked in UTC and the agent's)", zap.Uint32("pid", destInfo.KernelPid), zap.Error(zerr))
+				}
+				parserCtx = learn.WithProcZone(parserCtx, z)
 			}
-			if zerr != nil {
-				p.logger.Debug(learn.ZoneUnreadLog+"; its calls are learned in the agent's zone, naming no zone, and a replay here checks a learned clock read in the zone its learn step named (one learned in the application's zone alone and checked at an hour or coarser must hold read in UTC too, and an hour is refused where that zone stands more than an hour from UTC), else in the agent's, refusing one cut to an hour or coarser that it learned in the application's zone alone (one learned in either zone is checked in UTC and the agent's)", zap.Uint32("pid", destInfo.KernelPid), zap.Error(zerr))
-			}
-			parserCtx = learn.WithProcZone(parserCtx, z)
+		} else {
+			// With the switch off a parser reads a call's span for the
+			// background check alone on the serve clock (learn.CallSpanOf).
+			parserCtx = learn.WithServeClock(parserCtx, p.serveClock)
 		}
-	} else {
-		// With the switch off a parser reads a call's span for the
-		// background check alone on the serve clock (learn.CallSpanOf).
-		parserCtx = learn.WithServeClock(parserCtx, p.serveClock)
 	}
 	// A handshake made under parserCtx (a parser's STARTTLS upgrade, MySQL
 	// or Postgres; opportunistic TLS) names its leaf for the IP the client

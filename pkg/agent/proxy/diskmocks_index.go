@@ -1210,15 +1210,51 @@ func (c *compactDiskIndex) allEntries() ([]diskEntry, error) {
 	return sel, nil
 }
 
-func (c *compactDiskIndex) entriesReqBefore(cut int64) ([]diskEntry, error) {
-	var sel []diskEntry
+func (c *compactDiskIndex) entriesReqBefore(cut int64) ([]diskEntry, bool, error) {
+	reqOrdered := c.sortByReqTime || !c.anyAnswerPlaced
 	if !c.segmented {
+		if reqOrdered {
+			n := sort.Search(len(c.entries), func(i int) bool {
+				return c.entries[i].reqTsNano > cut
+			})
+			if n == 0 {
+				return nil, true, nil
+			}
+			sel := make([]diskEntry, n)
+			for i := 0; i < n; i++ {
+				sel[i] = c.toDiskEntry(c.entries[i])
+			}
+			return sel, true, nil
+		}
+		var sel []diskEntry
 		for _, ce := range c.entries {
 			if ce.reqTsNano <= cut {
 				sel = append(sel, c.toDiskEntry(ce))
 			}
 		}
-		return sel, nil
+		return sel, false, nil
+	}
+	var sel []diskEntry
+	if reqOrdered {
+		for s, hdr := range c.segments {
+			if hdr.minReqTs > cut {
+				break
+			}
+			seg, err := c.loadSegment(s)
+			if err != nil {
+				return nil, false, err
+			}
+			n := len(seg.entries)
+			if hdr.maxReqTs > cut {
+				n = sort.Search(len(seg.entries), func(i int) bool {
+					return seg.entries[i].reqTsNano > cut
+				})
+			}
+			for i := 0; i < n; i++ {
+				sel = append(sel, c.toDiskEntry(seg.entries[i]))
+			}
+		}
+		return sel, true, nil
 	}
 	for s, hdr := range c.segments {
 		if hdr.minReqTs > cut {
@@ -1226,7 +1262,7 @@ func (c *compactDiskIndex) entriesReqBefore(cut int64) ([]diskEntry, error) {
 		}
 		seg, err := c.loadSegment(s)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		for _, ce := range seg.entries {
 			if ce.reqTsNano <= cut {
@@ -1234,7 +1270,7 @@ func (c *compactDiskIndex) entriesReqBefore(cut int64) ([]diskEntry, error) {
 			}
 		}
 	}
-	return sel, nil
+	return sel, false, nil
 }
 
 func (c *compactDiskIndex) rangeNames(fn func(name string, e diskEntry) bool) error {
@@ -1332,6 +1368,45 @@ func (c *compactDiskIndex) rangeNamesWithMeta(fn func(name string, ce compactEnt
 		}
 	}
 	return nil
+}
+
+func (c *compactDiskIndex) rangeKindWithMeta(wantKindID uint16, fn func(name string, ce compactEntry, e diskEntry) bool) error {
+	if !c.segmented && len(c.flatNameIdx) == len(c.entries) && len(c.entries) > 0 && !c.flatHasDupName {
+		for i, ce := range c.entries {
+			if ce.kindID != wantKindID || ce.flags&compactFlagListedKind == 0 {
+				continue
+			}
+			off := c.nameOffs[i]
+			name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+			if !fn(name, ce, c.toDiskEntry(ce)) {
+				return nil
+			}
+		}
+		return nil
+	}
+	if c.segmented && !c.segHasDupNames {
+		for s := range c.segments {
+			seg, err := c.loadSegment(s)
+			if err != nil {
+				return err
+			}
+			for i, ce := range seg.entries {
+				if ce.kindID != wantKindID || ce.flags&compactFlagListedKind == 0 {
+					continue
+				}
+				if !fn(seg.nameOf(i), ce, c.toDiskEntry(ce)) {
+					return nil
+				}
+			}
+		}
+		return nil
+	}
+	return c.rangeNamesWithMeta(func(name string, ce compactEntry, de diskEntry) bool {
+		if ce.kindID == wantKindID && ce.flags&compactFlagListedKind != 0 {
+			return fn(name, ce, de)
+		}
+		return true
+	})
 }
 
 type indexedDiskEntry struct {
