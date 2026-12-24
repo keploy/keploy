@@ -1977,10 +1977,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		lostExactOwnCount int
 
 		// queryLiteralCands records same-statement COM_QUERY candidates
-		// rejected by strictGate.allowsLiterals during the walk so that if no
-		// exact or noise-excused candidate matches under sameStatementOnly,
-		// unique-fit JSON key-order (S5) or dynamicval (S20) excusal can run.
+		// rejected by strictGate.allowsLiterals (or dynamic-table candidates)
+		// during the walk so that if no exact or noise-excused candidate
+		// matches under sameStatementOnly, JSON key-order or dynamicval
+		// excusal can run.
 		queryLiteralCands []*models.Mock
+		prepDynTableCands []*models.Mock
+		execDynTableCands []*models.Mock
 
 		// COM_QUERY in-window preference (parity with the COM_STMT_EXECUTE
 		// branch from #4235). A parameterless statement (Spring
@@ -2423,6 +2426,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								matchedResp, matchedMock = &mock.Spec.MySQLResponses[0], mock
 								matchedQueryUsedMask = usedMask
 							}
+						} else if sameStatementOnly && !isAhead(mock) && sqlCouldDifferInDynamicTable(recordedIdentity, live.identity) {
+							if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
+								queryLiteralCands = append(queryLiteralCands, mock)
+							}
 						}
 					}
 
@@ -2448,6 +2455,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						}
 						if isAhead(mock) {
 							continue
+						}
+						if sameStatementOnly && sqlCouldDifferInDynamicTable(recordedIdentity, live.identity) {
+							if len(prepDynTableCands) < maxUniqueFitCandidates || testsOwn(mock) {
+								prepDynTableCands = append(prepDynTableCands, mock)
+							}
 						}
 						if c <= maxMatchedCount {
 							continue
@@ -2674,6 +2686,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						// pick (execFallbacks).
 						if !isAhead(mock) && (!sameStatementOnly || !ev.rejectedMask) && (queryExact || c > 0) {
 							fallbacks.add(mock, c, queryExact)
+						} else if sameStatementOnly && !isAhead(mock) && !ev.rejectedMask && !queryExact && sqlCouldDifferInDynamicTable(expectedQuery, liveStmtQuery) {
+							if len(execDynTableCands) < maxUniqueFitCandidates || testsOwn(mock) {
+								execDynTableCands = append(execDynTableCands, mock)
+							}
 						}
 					}
 
@@ -2848,6 +2864,8 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		paramsOnlyResp, paramsOnlyMock = nil, nil
 		lostExactOwnResp, lostExactOwnMock, lostExactOwnCount = nil, nil, 0
 		queryLiteralCands = nil
+		prepDynTableCands = nil
+		execDynTableCands = nil
 		queryExactResp, queryExactMock = nil, nil
 		unknownStatements = nil
 		mysqlCandidates = 0
@@ -2884,6 +2902,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			sqlText = qp.Query
 		}
 		if pick := pickExcusedMySQLMock(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, queryLiteralCands, testsOwn, sqlText, req); pick.mock != nil {
+			matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+		}
+	}
+	if req.Header.Type == sCOM_STMT_PREP && !queryMatched && matchedMock == nil && sameStatementOnly && len(prepDynTableCands) > 0 {
+		if pick := pickExcusedMySQLMock(ctx, logger, mockDb, gate, &gate.literalVerdicts, nil, prepDynTableCands, testsOwn, liveStatement, req); pick.mock != nil {
 			matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
 		}
 	}
@@ -3046,6 +3069,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 				if len(execDriftCands) > 0 {
 					if pick := pickExcusedMySQLMock(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, execDriftCands, testsOwn, liveStmtQuery, req); pick.mock != nil {
+						matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+					}
+				}
+				if matchedMock == nil && len(execDynTableCands) > 0 {
+					if pick := pickExcusedMySQLExecDynamicTableMock(ctx, logger, mockDb, gate, &gate.driftVerdicts, execDynTableCands, testsOwn, liveStmtQuery, req); pick.mock != nil {
 						matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
 					}
 				}

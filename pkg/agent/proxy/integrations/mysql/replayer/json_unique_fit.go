@@ -62,6 +62,7 @@ const (
 	valKindPlain
 	valKindBin
 	valKindTS
+	valKindQueryTemplate
 )
 
 // isJSONContainerString reports whether s (trimmed of ASCII whitespace) is a
@@ -510,13 +511,16 @@ func envelopeTypeOf(root any, parentPath string) string {
 }
 
 // classifyExcusedValuePath checks whether fullPath refers to a user value
-// field (EXECUTE parameter value, COM_QUERY inline literal, or read query
-// attribute) eligible for JSON structural or dynamicval excusal. Handles BOTH
-// real mysql.Parameter.MarshalJSON envelopes ({"$type":"bin","data":...} ->
-// .value.data and {"$type":"ts","value":...} -> .value.value) and legacy
-// .$bin/.$ts paths. Structural fields (type, unsigned, name, query.template,
-// $type) are NEVER excused.
+// field (EXECUTE parameter value, COM_QUERY inline literal, read query
+// attribute) or SQL query template eligible for dynamic table-name excusal.
+// Handles BOTH real mysql.Parameter.MarshalJSON envelopes
+// ({"$type":"bin","data":...} -> .value.data and {"$type":"ts","value":...} ->
+// .value.value) and legacy .$bin/.$ts paths. Structural fields (type, unsigned,
+// name, $type) are NEVER excused.
 func classifyExcusedValuePath(fullPath string, recMap, liveMap map[string]any) (kind mysqlValueKind, paramIdx int, ok bool) {
+	if fullPath == "body.query.template" {
+		return valKindQueryTemplate, -1, true
+	}
 	if strings.HasPrefix(fullPath, "body.query.literals.") {
 		return valKindPlain, -1, true
 	}
@@ -771,6 +775,31 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 			}
 			fv, fr = evaluateBinaryBytesPair(path, rb, lb, allowJSON, allowUnorderedArrays, leafEval)
 
+		case valKindQueryTemplate:
+			if leafEval == nil {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			rTpl, rOK := rv.(string)
+			lTpl, lOK := lv.(string)
+			if !rOK || !lOK {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			tablePairs, ok := extractSQLDifferingTablePairs(rTpl, lTpl)
+			if !ok || len(tablePairs) == 0 {
+				return false, dynamicval.VerdictDifferent, "", ""
+			}
+			fv = dynamicval.VerdictAppMinted
+			for _, tp := range tablePairs {
+				tv, tr := leafEval(path, tp[0], tp[1])
+				if tv == dynamicval.VerdictDifferent {
+					return false, dynamicval.VerdictDifferent, "", ""
+				}
+				if tv == dynamicval.VerdictUnclear && fv != dynamicval.VerdictUnclear {
+					fv = dynamicval.VerdictUnclear
+					fr = tr
+				}
+			}
+
 		case valKindTS:
 			rTS, rOK := rv.(string)
 			lTS, lOK := lv.(string)
@@ -996,8 +1025,8 @@ func pickExcusedMySQLMock(
 			case dynamicval.VerdictAppMinted:
 				appFits = append(appFits, m)
 			case dynamicval.VerdictUnclear:
-				// S15: a recording with regex/secret noise (m.Noise) must keep
-				// all non-masked fields exact or proven VerdictAppMinted; never
+				// A recording with regex/secret noise (m.Noise) must keep all
+				// non-masked fields exact or proven VerdictAppMinted; never
 				// excuse a non-masked diff on a masked recording via VerdictUnclear.
 				if len(m.Noise) == 0 {
 					unclearFits = append(unclearFits, unclearFit{m: m, path: uPath, reason: uReason})
@@ -1060,6 +1089,167 @@ func pickExcusedMySQLMock(
 	}
 	if pick.mock != nil {
 		shape := sqlLogShape(sqlText)
+		if pick.verdict == dynamicval.VerdictUnclear {
+			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
+		} else if pick.lookAlike {
+			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
+		}
+	}
+	return pick
+}
+
+// pickExcusedMySQLExecDynamicTableMock handles COM_STMT_EXECUTE candidates
+// whose prepared SQL differs from liveSQL ONLY in dynamic app-made table names
+// (e.g. daily_counter_20261223 -> daily_counter_20261224, rate_limit_20261223_1430
+// -> rate_limit_20261224_1545, tmp_work_<uuid>), while still requiring every
+// bound parameter to match exactly or via dynamicval/JSON excusal.
+func pickExcusedMySQLExecDynamicTableMock(
+	ctx context.Context,
+	logger *zap.Logger,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	verdicts *map[*models.Mock]gateVerdict,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	liveSQL string,
+	req mysql.Request,
+) mysqlExcusedPick {
+	if len(cands) == 0 || gate == nil || liveSQL == "" || isMySQLLearnRound(ctx) {
+		return mysqlExcusedPick{}
+	}
+	baseOpts := newMySQLDynamicValBaseOpts(logger, mockDb)
+	fnames := extractSQLValueFieldNames(liveSQL)
+	attrNames := extractLiveAttrNames(req)
+
+	limit := len(cands)
+	if limit > maxUniqueFitCandidates {
+		limit = maxUniqueFitCandidates
+	}
+
+	evalTier := func(wantOwn bool) (mysqlExcusedPick, bool) {
+		var appFits []*models.Mock
+		type unclearFit struct {
+			m      *models.Mock
+			path   string
+			reason string
+		}
+		var unclearFits []unclearFit
+
+		seenPtr := make(map[*models.Mock]struct{}, limit)
+		seenName := make(map[string]struct{}, limit)
+		for i := 0; i < limit; i++ {
+			if ctx != nil && ctx.Err() != nil {
+				return mysqlExcusedPick{}, true
+			}
+			m := cands[i]
+			if m == nil {
+				continue
+			}
+			if _, dup := seenPtr[m]; dup {
+				continue
+			}
+			seenPtr[m] = struct{}{}
+			if m.Name != "" {
+				if _, dup := seenName[m.Name]; dup {
+					continue
+				}
+				seenName[m.Name] = struct{}{}
+			}
+			if testsOwn != nil && testsOwn(m) != wantOwn {
+				continue
+			}
+			recSQL := gate.queries[m]
+			tablePairs, ok := extractSQLDifferingTablePairs(recSQL, liveSQL)
+			if !ok || len(tablePairs) == 0 {
+				continue
+			}
+			eval := newMySQLDynamicValVerdictEvaluator(baseOpts, m, fnames, attrNames)
+			tableVerdict := dynamicval.VerdictAppMinted
+			tableUnclearReason := ""
+			tableOK := true
+			for _, tp := range tablePairs {
+				tv, tr := eval("body.query.template", tp[0], tp[1])
+				if tv == dynamicval.VerdictDifferent {
+					tableOK = false
+					break
+				}
+				if tv == dynamicval.VerdictUnclear && tableVerdict != dynamicval.VerdictUnclear {
+					tableVerdict = dynamicval.VerdictUnclear
+					tableUnclearReason = tr
+				}
+			}
+			if !tableOK {
+				continue
+			}
+			fit, pv, uPath, uReason := gate.allowsExcusedDriftVerdict(m, verdicts, nil, true, true, eval)
+			if !fit {
+				continue
+			}
+			overall := pv
+			if tableVerdict == dynamicval.VerdictUnclear && overall != dynamicval.VerdictUnclear {
+				overall = dynamicval.VerdictUnclear
+				uPath = "body.query.template"
+				uReason = tableUnclearReason
+			}
+			switch overall {
+			case dynamicval.VerdictAppMinted:
+				appFits = append(appFits, m)
+			case dynamicval.VerdictUnclear:
+				if len(m.Noise) == 0 {
+					unclearFits = append(unclearFits, unclearFit{m: m, path: uPath, reason: uReason})
+				}
+			}
+		}
+
+		if len(appFits) == 1 {
+			return mysqlExcusedPick{mock: appFits[0], verdict: dynamicval.VerdictAppMinted}, true
+		}
+		if len(appFits) > 1 {
+			first := appFits[0]
+			allLookAlike := true
+			anyDistinct := false
+			for _, other := range appFits[1:] {
+				if sameRecordedMySQLRequest(first, other) && gate.queries[first] == gate.queries[other] {
+					continue
+				}
+				anyDistinct = true
+				if !mysqlCandidatesDifferOnlyInAppMinted(gate, first, other, nil, baseOpts, fnames, attrNames) {
+					allLookAlike = false
+					break
+				}
+			}
+			if allLookAlike {
+				return mysqlExcusedPick{
+					mock:      first,
+					verdict:   dynamicval.VerdictAppMinted,
+					lookAlike: anyDistinct,
+				}, true
+			}
+			return mysqlExcusedPick{}, true
+		}
+		if len(unclearFits) > 0 {
+			first := unclearFits[0]
+			for _, other := range unclearFits[1:] {
+				if !sameRecordedMySQLRequest(first.m, other.m) || gate.queries[first.m] != gate.queries[other.m] {
+					return mysqlExcusedPick{}, true
+				}
+			}
+			return mysqlExcusedPick{
+				mock:          first.m,
+				verdict:       dynamicval.VerdictUnclear,
+				unclearPath:   first.path,
+				unclearReason: first.reason,
+			}, true
+		}
+		return mysqlExcusedPick{}, false
+	}
+
+	pick, decided := evalTier(true)
+	if !decided && testsOwn != nil {
+		pick, _ = evalTier(false)
+	}
+	if pick.mock != nil {
+		shape := sqlLogShape(liveSQL)
 		if pick.verdict == dynamicval.VerdictUnclear {
 			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
 		} else if pick.lookAlike {

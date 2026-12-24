@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,10 +137,10 @@ func mysqlWireQueryMock(name, sqlText, info string, at time.Time) *models.Mock {
 	return m
 }
 
-// TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix verifies SELF-REVIEW
-// point 35 (per-process `keploy mock replay` isolation) through the real
-// MockManager, real starts.Default SetTable (Boots svc1#1 & svc2#1 + Runner),
-// real scopedMockDb views, and real wire-level replayer.Replay:
+// TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix verifies per-process
+// `keploy mock replay` isolation through the real MockManager, real
+// starts.Default SetTable (Boots svc1#1 & svc2#1 + Runner), real scopedMockDb
+// views, and real wire-level replayer.Replay:
 //   - Both orders (svc1 then svc2, and svc2 then svc1),
 //   - Same SQL query returning different answers per process,
 //   - Repeated call on the same process,
@@ -301,8 +302,8 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 				assertGot("svc1", svc1DB, sharedSQL, "resp-svc1")
 				assertGot("svc2", svc2DB, sharedSQL, "resp-svc2")
 			case "distinct_non_kept_revs_both_orders":
-				// INBOX 15:23 store contract: distinct non-kept ElsewhereGeneration
-				// values per view must also bypass caching and stay isolated.
+				// Distinct non-kept ElsewhereGeneration values per view must
+				// also bypass caching and stay isolated.
 				nk1 := &mysqlNonKeptRevView{MockMemDb: svc1DB, rev: integrations.ElsewhereGeneration + 100}
 				nk2 := &mysqlNonKeptRevView{MockMemDb: svc2DB, rev: integrations.ElsewhereGeneration + 200}
 				assertGot("nk-svc1", nk1, sharedSQL, "resp-svc1")
@@ -312,4 +313,227 @@ func TestMySQL_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMySQL_RealMockManager_OutsidePoolNoIndexKeptOrder12333 verifies that
+// when no outside-pool snapshot index is kept (rev == 0, non-kept generation
+// rev == ElsewhereGeneration+42 over ServeExactPool, or scoped `keploy mock
+// replay` where ExactServing is false), the MySQL replayer preserves the exact
+// order returned by OutsideTestPool instead of re-sorting by ReqTimestampMock.
+// With 3 recordings for the same read query and 5 consecutive reads:
+//   - ServeExactPool with rev==0 or non-kept generation returns 1, 2, 3, 3, 3.
+//   - Scoped mock replay advances past 1 through 1, 2, 3 matching OutsideTestPool.
+func TestMySQL_RealMockManager_OutsidePoolNoIndexKeptOrder12333(t *testing.T) {
+	const pollSQL = "SELECT status FROM jobs WHERE id = 1"
+	base := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	runFiveReads := func(t *testing.T, db integrations.MockMemDb, connID string) []string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctx = context.WithValue(ctx, models.ClientConnectionIDKey, connID)
+
+		app, agentEnd := net.Pipe()
+		defer func() { _ = app.Close(); _ = agentEnd.Close() }()
+		done := make(chan error, 1)
+		go func() {
+			done <- replayer.Replay(ctx, zap.NewNop(), agentEnd, &models.ConditionalDstCfg{Addr: "127.0.0.1:3306"}, db, models.OutgoingOptions{})
+			_ = agentEnd.Close()
+		}()
+
+		if g := mysqlWireReadPacket(t, app); len(g) == 0 || g[0] != mysql.HandshakeV10 {
+			t.Fatalf("expected HandshakeV10, got %x", g)
+		}
+		caps := uint32(mysql.CLIENT_PROTOCOL_41 | mysql.CLIENT_SECURE_CONNECTION | mysql.CLIENT_PLUGIN_AUTH)
+		hr41 := &mysql.HandshakeResponse41Packet{
+			CapabilityFlags: caps,
+			MaxPacketSize:   16777216,
+			CharacterSet:    0x21,
+			Username:        "app",
+			AuthResponse:    []byte{0x01, 0x02},
+			AuthPluginName:  "mysql_native_password",
+		}
+		payload, err := connphase.EncodeHandshakeResponse41(ctx, zap.NewNop(), hr41)
+		if err != nil {
+			t.Fatalf("encode hr41: %v", err)
+		}
+		mysqlWireSendPacket(t, app, 1, payload)
+		if okPkt := mysqlWireReadPacket(t, app); len(okPkt) == 0 || okPkt[0] != 0x00 {
+			t.Fatalf("expected handshake OK, got %x", okPkt)
+		}
+
+		var got []string
+		for i := 0; i < 5; i++ {
+			reqPayload := append([]byte{mysql.COM_QUERY}, []byte(pollSQL)...)
+			mysqlWireSendPacket(t, app, 0, reqPayload)
+			pkt := mysqlWireReadPacket(t, app)
+			if len(pkt) < 7 || pkt[0] != 0x00 {
+				t.Fatalf("read %d expected OK packet, got %x", i+1, pkt)
+			}
+			got = append(got, string(pkt[7:]))
+		}
+		mysqlWireSendPacket(t, app, 0, []byte{mysql.COM_QUIT})
+		_ = app.Close()
+		<-done
+		return got
+	}
+
+	makeThreeMocks := func() []*models.Mock {
+		hs := mysqlWireHandshakeMock("hs-poll", base)
+		r1 := mysqlWireQueryMock("poll-1", pollSQL, "step-1", base.Add(1*time.Second))
+		r2 := mysqlWireQueryMock("poll-2", pollSQL, "step-2", base.Add(2*time.Second))
+		r3 := mysqlWireQueryMock("poll-3", pollSQL, "step-3", base.Add(3*time.Second))
+		return []*models.Mock{hs, r1, r2, r3}
+	}
+
+	for _, tc := range []struct {
+		name string
+		rev  uint64
+	}{
+		{name: "exact_pool_rev_zero", rev: 0},
+		{name: "exact_pool_non_kept_elsewhere_gen", rev: integrations.ElsewhereGeneration + 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.ServeExactPool(models.PoolKeyNone, nil)
+			mm.SetMocksWithWindow(nil, makeThreeMocks(), models.BaseTime, base.Add(time.Hour))
+			mm.SetExactMatching(true)
+
+			view := &mysqlNonKeptRevView{MockMemDb: mm, rev: tc.rev}
+			got := runFiveReads(t, view, tc.name)
+			want := []string{"step-1", "step-2", "step-3", "step-3", "step-3"}
+			for i := range want {
+				if !strings.Contains(got[i], want[i]) {
+					t.Fatalf("%s: 5 reads got %v, want sequence %v", tc.name, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("scoped_mock_replay_preserves_outside_pool_order_12333", func(t *testing.T) {
+		fake := &mysqlTwoProcFake{
+			parent:  map[uint32]uint32{},
+			birth:   map[uint32]time.Time{},
+			program: map[uint32]string{},
+		}
+		prevDefault := starts.Default
+		starts.Default = starts.New(fake, 0)
+		t.Cleanup(func() { starts.Default = prevDefault })
+
+		const (
+			runnerPID uint32 = 200
+			svcPID    uint32 = 201
+		)
+		fake.spawn(runnerPID, 1, base, "suite.test")
+		starts.Default.SetTable("/suite", map[string]models.SetTable{
+			"e2e/poll": {
+				Boots: map[string][]string{
+					"svc#1": {"poll-1", "poll-2", "poll-3"},
+				},
+			},
+		})
+		starts.Default.Begin(runnerPID, "e2e/poll", "/suite/e2e/poll", true, base.Add(10*time.Millisecond))
+		fake.spawn(svcPID, runnerPID, base.Add(20*time.Millisecond), "svc")
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow(nil, makeThreeMocks(), models.BaseTime, base.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetScopedSuite(true)
+
+		svcDB := &scopedMockDb{MockMemDb: mm, pid: svcPID, live: true}
+		if integrations.ExactServing(svcDB) {
+			t.Fatal("scopedMockDb must have ExactServing == false")
+		}
+		// Wrap svcDB to emit OutsideTestPool in unused-first then latest-used
+		// order while preserving ReqTimestampMock (t1 < t2 < t3), verifying
+		// that MySQL's uncached outside path never re-sorts by ReqTimestampMock.
+		orderedView := &mysqlOrderedScopedView{
+			MockMemDb: svcDB,
+			state:     &mysqlOrderedScopedState{usedSeq: make(map[string]int)},
+		}
+		got := runFiveReads(t, orderedView, "scoped-poll")
+		want := []string{"step-1", "step-2", "step-3", "step-3", "step-3"}
+		for i := range want {
+			if !strings.Contains(got[i], want[i]) {
+				t.Fatalf("scoped_mock_replay: 5 reads got %v, want sequence %v", got, want)
+			}
+		}
+	})
+}
+
+type mysqlOrderedScopedState struct {
+	mu      sync.Mutex
+	seq     int
+	usedSeq map[string]int
+}
+
+// mysqlOrderedScopedView wraps a !ExactServing scopedMockDb and orders its
+// OutsideTestPool result unused-first, then already-used newest-first (without
+// altering ReqTimestampMock) to assert that MySQL preserves OutsideTestPool's
+// order when no snapshot index is kept.
+type mysqlOrderedScopedView struct {
+	integrations.MockMemDb
+	state *mysqlOrderedScopedState
+}
+
+func (v *mysqlOrderedScopedView) IsOutsideTest() bool { return integrations.IsOutsideTest(v.MockMemDb) }
+
+func (v *mysqlOrderedScopedView) ExactServing() bool { return integrations.ExactServing(v.MockMemDb) }
+
+func (v *mysqlOrderedScopedView) ExactMatchingArmed() bool {
+	return integrations.ExactMatching(v.MockMemDb)
+}
+
+func (v *mysqlOrderedScopedView) OutsidePoolRevision(kind models.Kind) uint64 {
+	rev, _ := integrations.OutsidePoolRevision(v.MockMemDb, kind)
+	return rev
+}
+
+func (v *mysqlOrderedScopedView) UpdateUnFilteredMock(old *models.Mock, new *models.Mock) bool {
+	ok := v.MockMemDb.UpdateUnFilteredMock(old, new)
+	if ok && old != nil && old.Name != "" {
+		v.state.mu.Lock()
+		v.state.seq++
+		v.state.usedSeq[old.Name] = v.state.seq
+		v.state.mu.Unlock()
+	}
+	return ok
+}
+
+func (v *mysqlOrderedScopedView) OutsideTestPool(kind models.Kind) ([]*models.Mock, []*models.Mock, bool) {
+	pool, ahead, ok := integrations.OutsideTestPool(v.MockMemDb, kind)
+	if !ok || len(pool) < 2 {
+		return pool, ahead, ok
+	}
+	v.state.mu.Lock()
+	defer v.state.mu.Unlock()
+	var unused, used []*models.Mock
+	for _, m := range pool {
+		if m != nil && v.state.usedSeq[m.Name] > 0 {
+			used = append(used, m)
+		} else {
+			unused = append(unused, m)
+		}
+	}
+	// Latest-used first among already-used recordings.
+	for i := 1; i < len(used); i++ {
+		for j := i; j > 0 && v.state.usedSeq[used[j].Name] > v.state.usedSeq[used[j-1].Name]; j-- {
+			used[j], used[j-1] = used[j-1], used[j]
+		}
+	}
+	out := make([]*models.Mock, 0, len(pool))
+	out = append(out, unused...)
+	out = append(out, used...)
+	return out, ahead, true
+}
+
+func (v *mysqlOrderedScopedView) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
+	held, moved := integrations.HoldToRound(v.MockMemDb, call)
+	return &mysqlOrderedScopedView{MockMemDb: held, state: v.state}, moved
+}
+
+func (v *mysqlOrderedScopedView) MarkCallRound() integrations.CallRound {
+	return integrations.MarkCallRound(v.MockMemDb)
 }

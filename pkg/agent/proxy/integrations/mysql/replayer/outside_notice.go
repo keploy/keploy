@@ -45,11 +45,12 @@ type mysqlBucketIndex struct {
 }
 
 type mysqlOutsideSnapshot struct {
-	rawPool  []*models.Mock
-	poolOnce sync.Once
-	pool     []*models.Mock
-	ahead    []*models.Mock
-	aheadSet map[string]struct{}
+	rawPool       []*models.Mock
+	preserveOrder bool
+	poolOnce      sync.Once
+	pool          []*models.Mock
+	ahead         []*models.Mock
+	aheadSet      map[string]struct{}
 
 	queryOnce sync.Once
 	byQuery   mysqlBucketIndex
@@ -104,8 +105,10 @@ func fastSQLStatementIdentity(q string) string {
 	return sqlStatementIdentity(q)
 }
 
-func buildMySQLOutsideSnapshot(pool, ahead []*models.Mock) *mysqlOutsideSnapshot {
-	snap := &mysqlOutsideSnapshot{}
+func buildMySQLOutsideSnapshot(pool, ahead []*models.Mock, preserveOrder bool) *mysqlOutsideSnapshot {
+	snap := &mysqlOutsideSnapshot{
+		preserveOrder: preserveOrder,
+	}
 	if len(ahead) > 0 {
 		snap.ahead = make([]*models.Mock, 0, len(ahead))
 		snap.aheadSet = make(map[string]struct{}, len(ahead))
@@ -130,6 +133,10 @@ func (s *mysqlOutsideSnapshot) sortedPool() []*models.Mock {
 		return nil
 	}
 	s.poolOnce.Do(func() {
+		if s.preserveOrder {
+			s.pool = s.rawPool
+			return
+		}
 		s.pool = make([]*models.Mock, len(s.rawPool))
 		copy(s.pool, s.rawPool)
 		sort.SliceStable(s.pool, func(i, j int) bool {
@@ -182,8 +189,10 @@ func (s *mysqlOutsideSnapshot) buildQueryBuckets() mysqlBucketIndex {
 			}
 		}
 	}
-	for k, b := range idx.multi {
-		idx.multi[k] = sortMySQLOutsideBucket(b)
+	if !s.preserveOrder {
+		for k, b := range idx.multi {
+			idx.multi[k] = sortMySQLOutsideBucket(b)
+		}
 	}
 	return idx
 }
@@ -214,8 +223,10 @@ func (s *mysqlOutsideSnapshot) buildBuckets(keyFn func(*models.Mock) []string) m
 			}
 		}
 	}
-	for k, b := range idx.multi {
-		idx.multi[k] = sortMySQLOutsideBucket(b)
+	if !s.preserveOrder {
+		for k, b := range idx.multi {
+			idx.multi[k] = sortMySQLOutsideBucket(b)
+		}
 	}
 	return idx
 }
@@ -512,7 +523,7 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 			pool, ahead, ok := integrations.OutsideTestPool(db, models.MySQL)
 			var snap *mysqlOutsideSnapshot
 			if ok {
-				snap = buildMySQLOutsideSnapshot(pool, ahead)
+				snap = buildMySQLOutsideSnapshot(pool, ahead, false)
 			}
 			postRev, postHasRev := integrations.OutsidePoolRevision(db, models.MySQL)
 			epoch := mysqlOutsideNoticeEpoch(db)
@@ -555,7 +566,7 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 	pool, ahead, ok := integrations.OutsideTestPool(db, models.MySQL)
 	var snap *mysqlOutsideSnapshot
 	if ok {
-		snap = buildMySQLOutsideSnapshot(pool, ahead)
+		snap = buildMySQLOutsideSnapshot(pool, ahead, true)
 	}
 	return snap, ok, nil
 }

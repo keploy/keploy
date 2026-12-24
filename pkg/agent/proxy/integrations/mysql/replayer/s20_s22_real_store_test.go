@@ -529,3 +529,256 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 		}
 	})
 }
+
+// TestMySQL_RealMockManager_Point41AppMadeNamesAndDailyTables verifies that
+// app-made dynamic parts in SQL table/identifier names and compound key values
+// (recorded yesterday, replayed today through a real MockManager with filled
+// SetRecordedAll origin index) are served cleanly while unrelated table names,
+// changed business tenants/users, old static dates, and changed row IDs are
+// strictly refused:
+//   - Spring Session (SPRING_SESSION UUIDs + epoch-ms creation/expiry times)
+//   - Daily counter key literal AND daily partitioned table (COM_QUERY + EXECUTE + PREPARE)
+//   - Rate-limit minute-bucket key literal AND minute-bucket table
+//   - Per-request UUID temp table (tmp_work_<uuid>)
+//   - Negative controls: users vs orders, events_alpha vs events_beta,
+//     shard_1 vs shard_2, static old date 20200101 vs 20200102, changed
+//     tenant/user in compound key, and daily table with changed business ID.
+func TestMySQL_RealMockManager_Point41AppMadeNamesAndDailyTables(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+	recDateCompact := yesterday.Format("20060102")
+	liveDateCompact := now.Format("20060102")
+	recDateDash := yesterday.Format("2006-01-02")
+	liveDateDash := now.Format("2006-01-02")
+	recMinBucket := yesterday.Format("20060102_1504")
+	liveMinBucket := now.Format("20060102_1504")
+	recKeyMin := yesterday.Format("2006-01-02:1504")
+	liveKeyMin := now.Format("2006-01-02:1504")
+
+	mkQueryMock := func(name, sqlText string, okRows uint64, at time.Time) *models.Mock {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+				MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Command: 0x03, Query: sqlText},
+				}}},
+				MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: okRows}}}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.IsFiltered = true
+		return m
+	}
+
+	mkPrepMock := func(name, sqlText string, stmtID uint32, at time.Time) *models.Mock {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+				MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_STMT_PREPARE"},
+					Message: &mysql.StmtPreparePacket{Query: sqlText},
+				}}},
+				MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "COM_STMT_PREPARE_OK"}, Message: &mysql.StmtPrepareOkPacket{StatementID: stmtID, NumParams: 1}}}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimeConnection
+		m.TestModeInfo.IsFiltered = false
+		return m
+	}
+
+	t.Run("spring_session_yesterday_to_today", func(t *testing.T) {
+		const sqlText = "INSERT INTO SPRING_SESSION (PRIMARY_ID, SESSION_ID, CREATION_TIME, LAST_ACCESS_TIME, EXPIRY_TIME) VALUES (?, ?, ?, ?, ?)"
+		recCreate := strconv.FormatInt(yesterday.UnixMilli(), 10)
+		recExpire := strconv.FormatInt(yesterday.Add(30*time.Minute).UnixMilli(), 10)
+		liveCreate := strconv.FormatInt(now.UnixMilli(), 10)
+		liveExpire := strconv.FormatInt(now.Add(30*time.Minute).UnixMilli(), 10)
+
+		recMock := roundTripMySQLMockYAML(t, mkMySQLExecMock("spring-sess-1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "550e8400-e29b-41d4-a716-446655440010"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "550e8400-e29b-41d4-a716-446655440011"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: recCreate},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: recCreate},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: recExpire},
+		}, 11, yesterday))
+		mm := makeFilledExactMySQLManager(t, "tc-spring-sess", []*models.Mock{recMock}, []*models.Mock{recMock}, yesterday.Add(-time.Minute), yesterday.Add(time.Minute))
+
+		liveReq, dctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "6ba7b810-9dad-41d1-80b4-00c04fd43010"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "6ba7b810-9dad-41d1-80b4-00c04fd43011"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: liveCreate},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: liveCreate},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: liveExpire},
+		})
+		resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), liveReq, mm, dctx, nil, false)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("spring_session_yesterday_to_today: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("daily_counter_table_and_key_query_prepare_execute", func(t *testing.T) {
+		recQuerySQL := "UPDATE daily_counter_" + recDateCompact + " SET n = n + 1 WHERE k = 'counter:tenantA:" + recDateDash + "'"
+		liveQuerySQL := "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter:tenantA:" + liveDateDash + "'"
+		wrongTenantSQL := "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = 'counter:tenantB:" + liveDateDash + "'"
+
+		qMock := roundTripMySQLMockYAML(t, mkQueryMock("daily-cnt-q", recQuerySQL, 21, yesterday))
+		mmQ := makeFilledExactMySQLManager(t, "tc-daily-q", []*models.Mock{qMock}, []*models.Mock{qMock}, yesterday.Add(-time.Minute), yesterday.Add(time.Minute))
+
+		// Wrong tenant in compound key MUST be refused even though date matches today.
+		badReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(wrongTenantSQL) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: wrongTenantSQL},
+		}}
+		if _, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badReq, mmQ, &wire.DecodeContext{}, nil, false); err != nil || ok {
+			t.Fatalf("wrong_tenant_daily_counter: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+
+		// Matching tenant + today's date in both table name and compound key MUST be served.
+		goodReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(liveQuerySQL) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: liveQuerySQL},
+		}}
+		resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), goodReq, mmQ, &wire.DecodeContext{}, nil, false)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("daily_counter_com_query: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// COM_STMT_PREPARE + COM_STMT_EXECUTE on daily partitioned table.
+		recPrepSQL := "UPDATE daily_counter_" + recDateCompact + " SET n = n + 1 WHERE k = ?"
+		livePrepSQL := "UPDATE daily_counter_" + liveDateCompact + " SET n = n + 1 WHERE k = ?"
+		pMock := roundTripMySQLMockYAML(t, mkPrepMock("daily-cnt-prep", recPrepSQL, 9, yesterday))
+		eMock := roundTripMySQLMockYAML(t, mkMySQLExecMock("daily-cnt-exec", recPrepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "counter:tenantA:" + recDateDash},
+		}, 22, yesterday))
+		mmPE := makeFilledExactMySQLManager(t, "tc-daily-pe", []*models.Mock{pMock, eMock}, []*models.Mock{eMock}, yesterday.Add(-time.Minute), yesterday.Add(time.Minute))
+		mmPE.SetMocksWithWindow([]*models.Mock{eMock}, []*models.Mock{pMock}, yesterday.Add(-time.Minute), yesterday.Add(time.Minute))
+		mmPE.ServeExactTest("tc-daily-pe", []*models.Mock{eMock})
+
+		livePrepReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(livePrepSQL) + 1)}, Type: "COM_STMT_PREPARE"},
+			Message: &mysql.StmtPreparePacket{Query: livePrepSQL},
+		}}
+		prepCtx := &wire.DecodeContext{
+			PreparedStatements: make(map[uint32]*mysql.StmtPrepareOkPacket),
+			StmtIDToQuery:      make(map[uint32]string),
+		}
+		if respP, okP, missP, errP := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), livePrepReq, mmPE, prepCtx, nil, false); errP != nil || !okP || respP == nil {
+			t.Fatalf("daily_counter_prepare: want SERVED, got ok=%v err=%v miss=%s", okP, errP, missP)
+		}
+
+		// EXECUTE with wrong tenant param MUST refuse.
+		badExecReq, badDctx := mkMySQLExecLive(9, livePrepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "counter:tenantB:" + liveDateDash},
+		})
+		if _, okE, _, errE := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badExecReq, mmPE, badDctx, nil, false); errE != nil || okE {
+			t.Fatalf("daily_counter_exec_wrong_tenant: want REFUSED, got ok=%v err=%v", okE, errE)
+		}
+
+		// EXECUTE with matching tenant + today's date MUST serve.
+		goodExecReq, goodDctx := mkMySQLExecLive(9, livePrepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "counter:tenantA:" + liveDateDash},
+		})
+		if respE, okE, missE, errE := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), goodExecReq, mmPE, goodDctx, nil, false); errE != nil || !okE || respE == nil {
+			t.Fatalf("daily_counter_exec: want SERVED, got ok=%v err=%v miss=%s", okE, errE, missE)
+		}
+	})
+
+	t.Run("rate_limit_window_table_and_key_and_uuid_temp_table", func(t *testing.T) {
+		recRL := "INSERT INTO rate_limit_" + recMinBucket + " (bucket_key, hits) VALUES ('rl:user42:" + recKeyMin + "', 1)"
+		liveRL := "INSERT INTO rate_limit_" + liveMinBucket + " (bucket_key, hits) VALUES ('rl:user42:" + liveKeyMin + "', 1)"
+		wrongUserRL := "INSERT INTO rate_limit_" + liveMinBucket + " (bucket_key, hits) VALUES ('rl:user99:" + liveKeyMin + "', 1)"
+		wrongHitsRL := "INSERT INTO rate_limit_" + liveMinBucket + " (bucket_key, hits) VALUES ('rl:user42:" + liveKeyMin + "', 999)"
+
+		rlMock := roundTripMySQLMockYAML(t, mkQueryMock("rl-win-1", recRL, 31, yesterday))
+		mmRL := makeFilledExactMySQLManager(t, "tc-rl", []*models.Mock{rlMock}, []*models.Mock{rlMock}, yesterday.Add(-time.Minute), yesterday.Add(time.Minute))
+
+		for _, badSQL := range []string{wrongUserRL, wrongHitsRL} {
+			badReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(badSQL) + 1)}, Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: badSQL},
+			}}
+			if _, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badReq, mmRL, &wire.DecodeContext{}, nil, false); err != nil || ok {
+				t.Fatalf("rate_limit_negative(%q): want REFUSED, got ok=%v err=%v", badSQL, ok, err)
+			}
+		}
+
+		goodRLReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(liveRL) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: liveRL},
+		}}
+		if resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), goodRLReq, mmRL, &wire.DecodeContext{}, nil, false); err != nil || !ok || resp == nil {
+			t.Fatalf("rate_limit_window_served: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// Per-request UUID temp table.
+		recTmp := "INSERT INTO tmp_work_550e8400e29b41d4a716446655440000 (id, v) VALUES (1, 'a')"
+		liveTmp := "INSERT INTO tmp_work_6ba7b8109dad41d180b400c04fd430c8 (id, v) VALUES (1, 'a')"
+		tmpMock := roundTripMySQLMockYAML(t, mkQueryMock("tmp-uuid-1", recTmp, 41, yesterday))
+		mmTmp := makeFilledExactMySQLManager(t, "tc-tmp", []*models.Mock{tmpMock}, []*models.Mock{tmpMock}, yesterday.Add(-time.Minute), yesterday.Add(time.Minute))
+
+		liveTmpReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(liveTmp) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: liveTmp},
+		}}
+		if resp, ok, miss, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), liveTmpReq, mmTmp, &wire.DecodeContext{}, nil, false); err != nil || !ok || resp == nil {
+			t.Fatalf("uuid_temp_table: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("negative_controls_unrelated_or_static_tables_refused", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			recSQL  string
+			liveSQL string
+		}{
+			{
+				name:    "plain_word_tables_users_vs_orders",
+				recSQL:  "SELECT id FROM users WHERE id = 1",
+				liveSQL: "SELECT id FROM orders WHERE id = 1",
+			},
+			{
+				name:    "shared_prefix_plain_words_events_alpha_vs_beta",
+				recSQL:  "INSERT INTO events_alpha (id, v) VALUES (1, 'a')",
+				liveSQL: "INSERT INTO events_beta (id, v) VALUES (1, 'a')",
+			},
+			{
+				name:    "numbered_shards_shard_1_vs_shard_2",
+				recSQL:  "SELECT id FROM shard_1 WHERE k = 'x'",
+				liveSQL: "SELECT id FROM shard_2 WHERE k = 'x'",
+			},
+			{
+				name:    "old_static_date_20200101_vs_20200102",
+				recSQL:  "INSERT INTO events_20200101 (id, v) VALUES (1, 'a')",
+				liveSQL: "INSERT INTO events_20200102 (id, v) VALUES (1, 'a')",
+			},
+			{
+				name:    "daily_table_with_changed_business_id",
+				recSQL:  "INSERT INTO events_" + recDateCompact + " (id, v) VALUES (1, 'a')",
+				liveSQL: "INSERT INTO events_" + liveDateCompact + " (id, v) VALUES (999, 'a')",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := roundTripMySQLMockYAML(t, mkQueryMock("neg-"+tc.name, tc.recSQL, 1, yesterday))
+				mm := makeFilledExactMySQLManager(t, "tc-"+tc.name, []*models.Mock{m}, []*models.Mock{m}, yesterday.Add(-time.Minute), yesterday.Add(time.Minute))
+				liveReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(tc.liveSQL) + 1)}, Type: "COM_QUERY"},
+					Message: &mysql.QueryPacket{Command: 0x03, Query: tc.liveSQL},
+				}}
+				if _, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), liveReq, mm, &wire.DecodeContext{}, nil, false); err != nil || ok {
+					t.Fatalf("%s: want REFUSED, got ok=%v err=%v", tc.name, ok, err)
+				}
+			})
+		}
+	})
+}

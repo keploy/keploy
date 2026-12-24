@@ -82,8 +82,8 @@ func mysqlColdCacheIdentityMatches(decodeCtx *wire.DecodeContext, cand *models.M
 		strings.EqualFold(strings.TrimSpace(cand.Spec.Metadata["inTx"]), "true") {
 		return false
 	}
-	// S22 Rule 3: never cross-serve a recording carrying secret/regex or body
-	// noise masks across tests (prevents masked auth/tenant confusion).
+	// Never cross-serve a recording carrying secret/regex or body noise masks
+	// across tests (prevents masked auth/tenant confusion).
 	if len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0 {
 		return false
 	}
@@ -230,8 +230,8 @@ func matchMySQLColdCacheSet(
 		return nil, false
 	}
 
-	// S22 cold-cache READ requires exact unmasked equality: do not pass user
-	// body noise that could excuse tenant/auth predicates across tests.
+	// Cold-cache READ requires exact unmasked equality: do not pass user body
+	// noise that could excuse tenant/auth predicates across tests.
 	gate := newStrictGate(nil, logger, req.Header.Type, &req.PacketBundle, liveStatementParams, liveStmtQuery, nil)
 
 	var (
