@@ -3258,3 +3258,253 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		t.Fatalf("equal-but-reordered multipart form-data JSON part must be served: status=%d body=%q", st, b)
 	}
 }
+
+// TestStrictHTTP_MapOrderInsideSingleCall verifies that all map-built HTTP
+// request shapes (query params, form-urlencoded, multipart/form-data, JSON
+// object fields, and JSON batch arrays) with 2 and 4 entries are served when
+// reordered and refused when a single business value changes, while positional
+// multipart/related remains order-sensitive.
+func TestStrictHTTP_MapOrderInsideSingleCall(t *testing.T) {
+	h := httpint.New(zap.NewNop())
+	recAt := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	buildMPForm := func(boundary string, fields [][2]string) (string, string) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		_ = w.SetBoundary(boundary)
+		for _, kv := range fields {
+			_ = w.WriteField(kv[0], kv[1])
+		}
+		_ = w.Close()
+		return "multipart/form-data; boundary=" + boundary, buf.String()
+	}
+	buildMPRelated := func(boundary string, parts [][2]string) (string, string) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		_ = w.SetBoundary(boundary)
+		for _, pt := range parts {
+			hdr := make(textproto.MIMEHeader)
+			hdr.Set("Content-Type", pt[0])
+			p, _ := w.CreatePart(hdr)
+			_, _ = p.Write([]byte(pt[1]))
+		}
+		_ = w.Close()
+		return "multipart/related; boundary=" + boundary, buf.String()
+	}
+
+	mp2RecCT, mp2RecBody := buildMPForm("b-rec-2", [][2]string{{"alpha", "one"}, {"beta", "two"}})
+	mp2LiveCT, mp2LiveBody := buildMPForm("b-live-2", [][2]string{{"beta", "two"}, {"alpha", "one"}})
+	mp2DiffCT, mp2DiffBody := buildMPForm("b-diff-2", [][2]string{{"beta", "changed"}, {"alpha", "one"}})
+
+	mp4RecCT, mp4RecBody := buildMPForm("b-rec-4", [][2]string{
+		{"alpha", "one"}, {"beta", "two"}, {"gamma", "three"}, {"delta", "four"},
+	})
+	mp4LiveCT, mp4LiveBody := buildMPForm("b-live-4", [][2]string{
+		{"delta", "four"}, {"beta", "two"}, {"alpha", "one"}, {"gamma", "three"},
+	})
+	mp4DiffCT, mp4DiffBody := buildMPForm("b-diff-4", [][2]string{
+		{"delta", "four"}, {"beta", "two"}, {"alpha", "one"}, {"gamma", "wrong"},
+	})
+
+	mpDynRecCT, mpDynRecBody := buildMPForm("b-dyn-rec", [][2]string{
+		{"alpha", "one"}, {"req_id", "11111111-1111-4111-8111-111111111111"}, {"beta", "two"}, {"gamma", "three"},
+	})
+	mpDynLiveCT, mpDynLiveBody := buildMPForm("b-dyn-live", [][2]string{
+		{"gamma", "three"}, {"beta", "two"}, {"req_id", "22222222-2222-4222-8222-222222222222"}, {"alpha", "one"},
+	})
+	mpDynDiffCT, mpDynDiffBody := buildMPForm("b-dyn-diff", [][2]string{
+		{"gamma", "three"}, {"beta", "wrong"}, {"req_id", "33333333-3333-4333-8333-333333333333"}, {"alpha", "one"},
+	})
+
+	relRecCT, relRecBody := buildMPRelated("b-rel-rec", [][2]string{
+		{"application/json", `{"name":"doc.txt"}`}, {"text/plain", "hello"},
+	})
+	relSwappedCT, relSwappedBody := buildMPRelated("b-rel-swap", [][2]string{
+		{"text/plain", "hello"}, {"application/json", `{"name":"doc.txt"}`},
+	})
+
+	type shapeCase struct {
+		name     string
+		method   string
+		recURL   string
+		recCT    string
+		recBody  string
+		liveURL  string
+		liveCT   string
+		liveBody string
+		diffURL  string
+		diffCT   string
+		diffBody string
+		respBody string
+	}
+	cases := []shapeCase{
+		{
+			name:     "query-2",
+			method:   http.MethodGet,
+			recURL:   "/v1/q2?a=one&b=two",
+			liveURL:  "/v1/q2?b=two&a=one",
+			diffURL:  "/v1/q2?b=other&a=one",
+			respBody: `{"shape":"q2"}`,
+		},
+		{
+			name:     "query-4",
+			method:   http.MethodGet,
+			recURL:   "/v1/q4?a=one&b=two&c=three&d=four",
+			liveURL:  "/v1/q4?d=four&b=two&a=one&c=three",
+			diffURL:  "/v1/q4?d=four&b=two&a=one&c=other",
+			respBody: `{"shape":"q4"}`,
+		},
+		{
+			name:     "form-2",
+			method:   http.MethodPost,
+			recURL:   "/v1/f2",
+			recCT:    "application/x-www-form-urlencoded",
+			recBody:  "a=one&b=two",
+			liveURL:  "/v1/f2",
+			liveCT:   "application/x-www-form-urlencoded",
+			liveBody: "b=two&a=one",
+			diffURL:  "/v1/f2",
+			diffCT:   "application/x-www-form-urlencoded",
+			diffBody: "b=other&a=one",
+			respBody: `{"shape":"f2"}`,
+		},
+		{
+			name:     "form-4",
+			method:   http.MethodPost,
+			recURL:   "/v1/f4",
+			recCT:    "application/x-www-form-urlencoded",
+			recBody:  "a=one&b=two&c=three&d=four",
+			liveURL:  "/v1/f4",
+			liveCT:   "application/x-www-form-urlencoded",
+			liveBody: "d=four&b=two&a=one&c=three",
+			diffURL:  "/v1/f4",
+			diffCT:   "application/x-www-form-urlencoded",
+			diffBody: "d=four&b=two&a=one&c=other",
+			respBody: `{"shape":"f4"}`,
+		},
+		{
+			name:     "multipart-form-2",
+			method:   http.MethodPost,
+			recURL:   "/v1/mp2",
+			recCT:    mp2RecCT,
+			recBody:  mp2RecBody,
+			liveURL:  "/v1/mp2",
+			liveCT:   mp2LiveCT,
+			liveBody: mp2LiveBody,
+			diffURL:  "/v1/mp2",
+			diffCT:   mp2DiffCT,
+			diffBody: mp2DiffBody,
+			respBody: `{"shape":"mp2"}`,
+		},
+		{
+			name:     "multipart-form-4",
+			method:   http.MethodPost,
+			recURL:   "/v1/mp4",
+			recCT:    mp4RecCT,
+			recBody:  mp4RecBody,
+			liveURL:  "/v1/mp4",
+			liveCT:   mp4LiveCT,
+			liveBody: mp4LiveBody,
+			diffURL:  "/v1/mp4",
+			diffCT:   mp4DiffCT,
+			diffBody: mp4DiffBody,
+			respBody: `{"shape":"mp4"}`,
+		},
+		{
+			name:     "multipart-form-4-dynamic",
+			method:   http.MethodPost,
+			recURL:   "/v1/mp4-dyn",
+			recCT:    mpDynRecCT,
+			recBody:  mpDynRecBody,
+			liveURL:  "/v1/mp4-dyn",
+			liveCT:   mpDynLiveCT,
+			liveBody: mpDynLiveBody,
+			diffURL:  "/v1/mp4-dyn",
+			diffCT:   mpDynDiffCT,
+			diffBody: mpDynDiffBody,
+			respBody: `{"shape":"mp4-dyn"}`,
+		},
+		{
+			name:     "json-fields-2",
+			method:   http.MethodPost,
+			recURL:   "/v1/j2",
+			recCT:    "application/json",
+			recBody:  `{"a":"one","b":"two"}`,
+			liveURL:  "/v1/j2",
+			liveCT:   "application/json",
+			liveBody: `{"b":"two","a":"one"}`,
+			diffURL:  "/v1/j2",
+			diffCT:   "application/json",
+			diffBody: `{"b":"other","a":"one"}`,
+			respBody: `{"shape":"j2"}`,
+		},
+		{
+			name:     "json-fields-4",
+			method:   http.MethodPost,
+			recURL:   "/v1/j4",
+			recCT:    "application/json",
+			recBody:  `{"a":"one","b":"two","c":"three","d":"four"}`,
+			liveURL:  "/v1/j4",
+			liveCT:   "application/json",
+			liveBody: `{"d":"four","b":"two","a":"one","c":"three"}`,
+			diffURL:  "/v1/j4",
+			diffCT:   "application/json",
+			diffBody: `{"d":"four","b":"two","a":"one","c":"other"}`,
+			respBody: `{"shape":"j4"}`,
+		},
+		{
+			name:     "batch-array-2",
+			method:   http.MethodPost,
+			recURL:   "/v1/b2",
+			recCT:    "application/json",
+			recBody:  `{"ops":[{"k":"a","v":"one"},{"k":"b","v":"two"}]}`,
+			liveURL:  "/v1/b2",
+			liveCT:   "application/json",
+			liveBody: `{"ops":[{"k":"b","v":"two"},{"k":"a","v":"one"}]}`,
+			diffURL:  "/v1/b2",
+			diffCT:   "application/json",
+			diffBody: `{"ops":[{"k":"b","v":"other"},{"k":"a","v":"one"}]}`,
+			respBody: `{"shape":"b2"}`,
+		},
+		{
+			name:     "batch-array-4",
+			method:   http.MethodPost,
+			recURL:   "/v1/b4",
+			recCT:    "application/json",
+			recBody:  `[{"k":"a","v":"one"},{"k":"b","v":"two"},{"k":"c","v":"three"},{"k":"d","v":"four"}]`,
+			liveURL:  "/v1/b4",
+			liveCT:   "application/json",
+			liveBody: `[{"k":"d","v":"four"},{"k":"b","v":"two"},{"k":"a","v":"one"},{"k":"c","v":"three"}]`,
+			diffURL:  "/v1/b4",
+			diffCT:   "application/json",
+			diffBody: `[{"k":"d","v":"four"},{"k":"b","v":"two"},{"k":"a","v":"one"},{"k":"c","v":"other"}]`,
+			respBody: `{"shape":"b4"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mmServe := stageFilledDynamicMM(t, "map-order-serve-"+tc.name, []*models.Mock{
+				makeDynHTTPMock("m-"+tc.name, tc.method, "api.local", tc.recURL, tc.recCT, tc.recBody, tc.respBody, recAt),
+			}, recAt)
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmServe, makeRawReq(tc.method, "api.local", tc.liveURL, tc.liveCT, tc.liveBody, nil)); st != http.StatusOK || b != tc.respBody {
+				t.Fatalf("%s reordered must be served: status=%d body=%q", tc.name, st, b)
+			}
+
+			mmDiff := stageFilledDynamicMM(t, "map-order-diff-"+tc.name, []*models.Mock{
+				makeDynHTTPMock("m-"+tc.name+"-d", tc.method, "api.local", tc.recURL, tc.recCT, tc.recBody, tc.respBody, recAt),
+			}, recAt)
+			if st, b, _ := sendDynamicRawHTTP(t, h, mmDiff, makeRawReq(tc.method, "api.local", tc.diffURL, tc.diffCT, tc.diffBody, nil)); st == http.StatusOK {
+				t.Fatalf("%s with one changed value must be refused, got 200 body=%q", tc.name, b)
+			}
+		})
+	}
+
+	// Positional multipart/related must stay order-sensitive.
+	mmRel := stageFilledDynamicMM(t, "map-order-rel", []*models.Mock{
+		makeDynHTTPMock("m-rel", http.MethodPost, "api.local", "/v1/upload-rel", relRecCT, relRecBody, `{"rel":"ok"}`, recAt),
+	}, recAt)
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmRel, makeRawReq(http.MethodPost, "api.local", "/v1/upload-rel", relSwappedCT, relSwappedBody, nil)); st == http.StatusOK {
+		t.Fatalf("multipart/related with swapped positional parts must be refused, got 200 body=%q", b)
+	}
+}

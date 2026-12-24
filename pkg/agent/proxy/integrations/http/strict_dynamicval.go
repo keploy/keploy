@@ -2925,7 +2925,10 @@ func (s *dynamicEvalState) evalMultipartBody(
 	if !rok || !lok || len(rParts) != len(lParts) {
 		return false
 	}
-	matchedAny := false
+	if strings.EqualFold(mediaTypeKey(recCT), "multipart/form-data") && strings.EqualFold(mediaTypeKey(liveCT), "multipart/form-data") {
+		sort.SliceStable(rParts, func(i, j int) bool { return rParts[i].name < rParts[j].name })
+		sort.SliceStable(lParts, func(i, j int) bool { return lParts[i].name < lParts[j].name })
+	}
 	for i := range rParts {
 		rp, lp := rParts[i], lParts[i]
 		if rp.name != lp.name || !maps.Equal(rp.headers, lp.headers) {
@@ -2936,7 +2939,6 @@ func (s *dynamicEvalState) evalMultipartBody(
 			if !s.evalDynamicSegment(partPath+".filename", rp.filename, lp.filename, opts, bindings) {
 				return false
 			}
-			matchedAny = true
 		}
 		if rp.oversized || lp.oversized {
 			if s.inPairProbe {
@@ -2944,7 +2946,6 @@ func (s *dynamicEvalState) evalMultipartBody(
 			}
 			s.noteUnclear(partPath, "multipart part exceeds dynamic comparison size limit")
 			s.addField(partPath, "oversized_part")
-			matchedAny = true
 			continue
 		}
 		if bytes.Equal(rp.body, lp.body) {
@@ -2958,9 +2959,8 @@ func (s *dynamicEvalState) evalMultipartBody(
 		if !s.evalBodyByMediaType(partPath, rp.ct, rp.body, lp.ct, lp.body, k, opts, bindings) {
 			return false
 		}
-		matchedAny = true
 	}
-	return matchedAny
+	return true
 }
 
 func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes []byte, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {

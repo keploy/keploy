@@ -121,6 +121,14 @@ func (k strictKnown) multipartDiffsDepth(recCT string, rec []byte, liveCT string
 		}
 		return []strictField{shaped(prefix, shapePrefix, models.DiffKindValueChanged, "", "")}
 	}
+	// multipart/form-data fields written from a map arrive in arbitrary field
+	// order across runs while multipart/related and multipart/mixed remain
+	// positional. Stable-sort by field name so distinct form fields align and
+	// repeated same-name parts keep their relative order.
+	if strings.EqualFold(mediaTypeKey(recCT), "multipart/form-data") && strings.EqualFold(mediaTypeKey(liveCT), "multipart/form-data") {
+		sort.SliceStable(rp, func(i, j int) bool { return rp[i].name < rp[j].name })
+		sort.SliceStable(lp, func(i, j int) bool { return lp[i].name < lp[j].name })
+	}
 	recCIDReplacer, liveCIDReplacer := buildMultipartCIDReplacers(rp, lp)
 
 	var out []strictField
