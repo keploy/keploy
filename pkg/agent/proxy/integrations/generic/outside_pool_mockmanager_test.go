@@ -850,35 +850,88 @@ func TestGenericOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testi
 	})
 
 	// Point 40 (ElsewhereGeneration / non-kept revision on heldScope):
-	// OutsideTestPool returns descending gapOrder after all 3 are used, and
-	// sorting ascending before picking must still serve 1, 2, 3, 3, 3 (never
-	// double-reversing to oldest ans-1).
+	// When a held call crosses into ElsewhereGeneration after T1 opens, it keeps
+	// nothing on MockManager.Keep and still follows exact store usage order:
+	// unused cross-tree serves ans-1, after 1 used serves ans-2, and after all
+	// 3 are used serves ans-3 (never double-reversing back to oldest ans-1).
 	t.Run("elsewhere_generation_5_reads_1_2_3_3_3", func(t *testing.T) {
 		req := []byte("POLL_STATE key=elsewhere")
-		p1 := mkGenericMock("el-1", req, "ans-1", models.LifetimeSession, "session", false, t0.Add(1*time.Second))
-		p2 := mkGenericMock("el-2", req, "ans-2", models.LifetimeSession, "session", false, t0.Add(2*time.Second))
-		p3 := mkGenericMock("el-3", req, "ans-3", models.LifetimeSession, "session", false, t0.Add(3*time.Second))
-		p1.Spec.Metadata["type"] = "config"
-		p2.Spec.Metadata["type"] = "config"
-		p3.Spec.Metadata["type"] = "config"
+		mkEls := func() (*models.Mock, *models.Mock, *models.Mock) {
+			p1 := mkGenericMock("el-1", req, "ans-1", models.LifetimeSession, "mocks", false, t0.Add(1*time.Second))
+			p2 := mkGenericMock("el-2", req, "ans-2", models.LifetimeSession, "mocks", false, t0.Add(2*time.Second))
+			p3 := mkGenericMock("el-3", req, "ans-3", models.LifetimeSession, "mocks", false, t0.Add(3*time.Second))
+			return p1, p2, p3
+		}
+		for _, tc := range []struct {
+			name    string
+			preUses int
+			want    string
+		}{
+			{"0_used_cross_tree_serves_1", 0, "ans-1"},
+			{"1_used_serves_2", 1, "ans-2"},
+			{"3_used_repeats_3_not_1", 3, "ans-3"},
+		} {
+			p1, p2, p3 := mkEls()
+			mm := proxy.NewMockManager(nil, nil, logger)
+			mm.SetMocksWithWindowThreeTier(nil, []*models.Mock{p1, p2}, []*models.Mock{p3}, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{p1.Name, p2.Name, p3.Name})
+			for i := 0; i < tc.preUses; i++ {
+				if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm); err != nil || !ok {
+					mm.Close()
+					t.Fatalf("%s pre-use %d failed: ok=%v err=%v", tc.name, i+1, ok, err)
+				}
+			}
+			buildsBefore := generic.OutsideCacheBuildsForTest(mm)
+			round := integrations.MarkCallRound(mm)
+			heldDB, _ := integrations.HoldToRound(mm, round)
+			mm.ServeExactTest("T1", nil)
+			mm.ServeExactPool(models.PoolKeyNone, []string{p1.Name, p2.Name, p3.Name})
+			if rev, hasRev := integrations.OutsidePoolRevision(heldDB, models.GENERIC); !hasRev || integrations.KeptGeneration(rev) {
+				mm.Close()
+				t.Fatalf("%s expected non-keepable ElsewhereGeneration, got rev=%d hasRev=%v", tc.name, rev, hasRev)
+			}
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, heldDB)
+			buildsAfter := generic.OutsideCacheBuildsForTest(mm)
+			mm.Close()
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != tc.want {
+				t.Fatalf("%s elsewhere call: ok=%v resp=%v err=%v, want %s", tc.name, ok, resp, err, tc.want)
+			}
+			if buildsAfter != buildsBefore {
+				t.Fatalf("%s elsewhere call polluted shared cache builds: %d -> %d", tc.name, buildsBefore, buildsAfter)
+			}
+		}
+	})
+
+	// Worker recordings between tests (LifetimePerTest) count as used, not gone:
+	// 3 recorded -> 10 live gives 1,2,3,3,3,3,3,3,3,3; and a restarted package
+	// via RestartExactKey (without re-staging) clears 'used' marks and starts at 1.
+	t.Run("worker_between_tests_3_recorded_10_live_and_restarted_package_resets_to_1", func(t *testing.T) {
+		req := []byte("WORKER_TICK worker=bg")
+		w1 := mkGenericMock("gen-wk-1", req, "ans-1", models.LifetimePerTest, "mocks", true, t0.Add(1*time.Second))
+		w2 := mkGenericMock("gen-wk-2", req, "ans-2", models.LifetimePerTest, "mocks", true, t0.Add(2*time.Second))
+		w3 := mkGenericMock("gen-wk-3", req, "ans-3", models.LifetimePerTest, "mocks", true, t0.Add(3*time.Second))
 
 		mm := proxy.NewMockManager(nil, nil, logger)
 		defer mm.Close()
-		mm.SetMocksWithWindow(nil, []*models.Mock{p1, p2, p3}, models.BaseTime, t0.Add(time.Hour))
+		mm.SetMocksWithWindow([]*models.Mock{w1, w2, w3}, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactWorker([]string{w1.Name, w2.Name, w3.Name})
 		mm.ServeExactPool("", nil)
-		round := integrations.MarkCallRound(mm)
-		heldDB, _ := integrations.HoldToRound(mm, round)
-		// Open a test so heldDB's OutsidePoolRevision becomes ElsewhereGeneration (!KeptGeneration).
-		mm.ServeExactTest("T1", nil)
-		if rev, hasRev := integrations.OutsidePoolRevision(heldDB, models.GENERIC); !hasRev || integrations.KeptGeneration(rev) {
-			t.Fatalf("expected non-keepable ElsewhereGeneration on heldDB, got rev=%d hasRev=%v", rev, hasRev)
+
+		want10 := []string{"ans-1", "ans-2", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3"}
+		for i, w := range want10 {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
+				t.Fatalf("worker between-tests call %d/10: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+			}
 		}
 
-		want := []string{"ans-1", "ans-2", "ans-3", "ans-3", "ans-3"}
-		for i, w := range want {
-			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, heldDB)
+		// Real RestartExactKey (same staging epoch, bumps OutsidePoolRevision)
+		// clears cached 'used' marks -> call 1 starts at ans-1 again!
+		mm.RestartExactKey("pkg-worker", []string{w1.Name, w2.Name, w3.Name})
+		for i, w := range []string{"ans-1", "ans-2", "ans-3"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
 			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
-				t.Fatalf("elsewhere call %d/5: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+				t.Fatalf("RestartExactKey call %d/3: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
 			}
 		}
 	})

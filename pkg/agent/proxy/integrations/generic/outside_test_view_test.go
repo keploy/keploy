@@ -543,17 +543,18 @@ func TestGenericMaskedPiece_MockReplayAndFramingPrefixTracker(t *testing.T) {
 		t.Fatalf("mock-replay masked wrong-shape token: ok=%v err=%v consumed=%v, want miss", ok, err, consumed)
 	}
 
-	// 4. Two recordings differing ONLY in the masked piece -> REFUSED (ambiguous).
+	// 4. Two recordings differing ONLY in the masked piece -> look-alikes served
+	// in recorded order (first unused wins), never refused as ambiguous.
 	m2 := tokenMock("mock-tok-2", false, "OK-TOK-2", 1, "HELLO v1", "", "GET balance")
 	m2.Spec.GenericRequests[1].Message[0].Data = "xyz_9988776655abcdefghijABCDEFGHIJ123456"
 	m2.Noise = []string{"^xyz_9988776655abcdefghijABCDEFGHIJ123456$"}
 	consumed = nil
-	dbAmb := exactMatchingOnlyStore{
+	dbLook := exactMatchingOnlyStore{
 		servedStore: servedStore{mocks: []*models.Mock{m1, m2}, consumed: &consumed},
 		on:          true,
 	}
-	if ok, _, err := fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, dbAmb); err != nil || ok || len(consumed) != 0 {
-		t.Fatalf("mock-replay masked ambiguous pair: ok=%v err=%v consumed=%v, want miss", ok, err, consumed)
+	if ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, dbLook); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "OK-TOK-1" {
+		t.Fatalf("mock-replay masked look-alike pair: ok=%v resp=%v err=%v consumed=%v, want OK-TOK-1", ok, resp, err, consumed)
 	}
 
 	// 5. framing.go prefix tracker + isCompleteChain with a masked first exchange.
@@ -652,24 +653,55 @@ func TestGenericOutsideTestPool_ScopedMockReplayAndAhead(t *testing.T) {
 }
 
 // TestGenericMaskedEdgeCases_CrossTierAmbiguityBinaryBase64AndOutsideNotice verifies
-// cross-tier masked ambiguity refusal without falling through to
-// unfilteredMocks, invalid base64 rejection and MIME-wrapped/empty masked
-// pieces, and ensuring a valid masked outside serve does not emit the
-// relaxed-fallback Info notice.
+// cross-tier masked recorded-order serving (literal in any tier wins over masked;
+// among masked fits open test's own answers before pool with 1 Info notice per set,
+// name only), invalid base64 rejection and MIME-wrapped/empty masked pieces, and
+// ensuring a valid masked outside serve emits only the masked Info notice.
 func TestGenericMaskedEdgeCases_CrossTierAmbiguityBinaryBase64AndOutsideNotice(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Cross-tier ambiguity: 2 masked filteredMocks + 1 masked unfilteredMock ->
-	// must refuse instead of falling through to unfilteredMock.
+	// 1. Multiple masked recordings across tiers: open test's own (filteredMocks)
+	// answers in recorded order (F1, then F2) ahead of pool (U1), with 1 Info
+	// notice per set (name only, never secret value).
 	f1 := tokenMock("f-tok-1", true, "F1", 1, "HELLO v1", "", "GET balance")
 	f2 := tokenMock("f-tok-2", true, "F2", 1, "HELLO v1", "", "GET balance")
 	u1 := tokenMock("u-tok-1", false, "U1", 1, "HELLO v1", "", "GET balance")
 	on := true
 	var consumed []string
-	db := switchedStore{servedStore: servedStore{mocks: []*models.Mock{f1, f2, u1}, consumed: &consumed}, on: &on}
-	ok, resp, err := fuzzyMatch(ctx, zap.NewNop(), [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, db)
-	if err != nil || ok || resp != nil || len(consumed) != 0 {
-		t.Fatalf("cross-tier masked ambiguity: ok=%v resp=%v err=%v consumed=%v, want refused", ok, resp, err, consumed)
+	core1, logs1 := observer.New(zapcore.DebugLevel)
+	db := &consumingSwitchedStore{mocks: []*models.Mock{f1, f2, u1}, consumed: &consumed, on: &on}
+	ok, resp, err := fuzzyMatch(ctx, zap.New(core1), [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, db)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "F1" {
+		t.Fatalf("masked recorded-order call 1: ok=%v resp=%v err=%v, want F1", ok, resp, err)
+	}
+	ok, resp, err = fuzzyMatch(ctx, zap.New(core1), [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, db)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "F2" {
+		t.Fatalf("masked recorded-order call 2: ok=%v resp=%v err=%v, want F2", ok, resp, err)
+	}
+	if got := logs1.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+		t.Fatalf("masked Info notice count=%d, want 1", got)
+	}
+	for _, e := range logs1.All() {
+		if strings.Contains(e.Message, recordedToken) {
+			t.Fatalf("masked log leaked live secret value: %q", e.Message)
+		}
+	}
+
+	// 1b. Literal match in pool (unfilteredMocks) MUST win over a masked match
+	// in open test's own (filteredMocks), with 0 masked Info notices.
+	fMasked := tokenMock("f-masked-only", true, "F-MASKED", 1, "HELLO v1", "", "GET balance")
+	uLiteral := tokenMock("u-literal-win", false, "U-LITERAL", 1, "HELLO v1", "", "GET balance")
+	uLiteral.Spec.GenericRequests[1].Message[0].Data = recordedToken
+	uLiteral.Noise = nil
+	consumed = nil
+	coreLit, logsLit := observer.New(zapcore.DebugLevel)
+	dbLit := &consumingSwitchedStore{mocks: []*models.Mock{fMasked, uLiteral}, consumed: &consumed, on: &on}
+	ok, resp, err = fuzzyMatch(ctx, zap.New(coreLit), [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, dbLit)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "U-LITERAL" {
+		t.Fatalf("literal in pool vs masked in own: ok=%v resp=%v err=%v, want U-LITERAL", ok, resp, err)
+	}
+	if got := logsLit.FilterLevelExact(zapcore.InfoLevel).Len(); got != 0 {
+		t.Fatalf("literal match emitted masked Info notice: count=%d, want 0", got)
 	}
 
 	// 2. Binary masked piece validates base64 (rejects corrupt "!!!!", accepts
@@ -688,7 +720,7 @@ func TestGenericMaskedEdgeCases_CrossTierAmbiguityBinaryBase64AndOutsideNotice(t
 	}
 
 	// 2b. "[REDACTED]" fixed placeholder on aligned pieces: accepts non-empty
-	// live token, refuses empty, and refuses ambiguous pair.
+	// live token, refuses empty, and serves pair in recorded order (usedMask=true).
 	redTxt := models.Payload{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "[REDACTED]"}}}
 	if !maskedPieceChunksMatch(redTxt, [][]byte{[]byte("any-live-secret-token")}) {
 		t.Fatal("[REDACTED] masked piece must match non-empty live buffer")
@@ -717,14 +749,15 @@ func TestGenericMaskedEdgeCases_CrossTierAmbiguityBinaryBase64AndOutsideNotice(t
 			GenericResponses: []models.Payload{mkTxtP(models.FromServer, "R-B")},
 		},
 	}
-	if idx, amb := findExactMatchOutcome([]*models.Mock{redA}, [][]byte{[]byte("CMD"), []byte("live-secret-1")}, true); idx != 0 || amb {
-		t.Fatalf("unique [REDACTED] piece: idx=%d amb=%v, want 0, false", idx, amb)
+	if idx, usedMask := findExactMatchOutcome([]*models.Mock{redA}, [][]byte{[]byte("CMD"), []byte("live-secret-1")}, true); idx != 0 || !usedMask {
+		t.Fatalf("unique [REDACTED] piece: idx=%d usedMask=%v, want 0, true", idx, usedMask)
 	}
-	if idx, amb := findExactMatchOutcome([]*models.Mock{redA, redB}, [][]byte{[]byte("CMD"), []byte("live-secret-1")}, true); idx != -1 || !amb {
-		t.Fatalf("ambiguous [REDACTED] pair: idx=%d amb=%v, want -1, true", idx, amb)
+	if idx, usedMask := findExactMatchOutcome([]*models.Mock{redA, redB}, [][]byte{[]byte("CMD"), []byte("live-secret-1")}, true); idx != 0 || !usedMask {
+		t.Fatalf("[REDACTED] look-alike pair must return first unused in recorded order: idx=%d usedMask=%v, want 0, true", idx, usedMask)
 	}
 
-	// 3. Valid masked serve outside a test must NOT emit the relaxed-fallback Info notice.
+	// 3. Valid masked serve outside a test emits ONLY the masked Info notice,
+	// never the relaxed-fallback outside-test Info notice.
 	core, logs := observer.New(zapcore.DebugLevel)
 	logger := zap.New(core)
 	emptyTest := ""
@@ -738,7 +771,9 @@ func TestGenericMaskedEdgeCases_CrossTierAmbiguityBinaryBase64AndOutsideNotice(t
 	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "OK-OUT" {
 		t.Fatalf("outside masked serve: ok=%v resp=%v err=%v, want OK-OUT", ok, resp, err)
 	}
-	if logs.FilterLevelExact(zapcore.InfoLevel).Len() != 0 {
-		t.Fatalf("outside masked serve emitted relaxed-fallback Info notice: %v", logs.All())
+	for _, e := range logs.FilterLevelExact(zapcore.InfoLevel).All() {
+		if strings.Contains(e.Message, "released selection") {
+			t.Fatalf("outside masked serve emitted relaxed-fallback Info notice: %v", e.Message)
+		}
 	}
 }

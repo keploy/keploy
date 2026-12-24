@@ -68,6 +68,39 @@ type switchedStore struct {
 
 func (s switchedStore) ExactServing() bool { return *s.on }
 
+// consumingSwitchedStore behaves like switchedStore while actually consuming
+// filtered mocks and rotating unfiltered mocks to the tail on update.
+type consumingSwitchedStore struct {
+	integrations.MockMemDb
+	mocks    []*models.Mock
+	consumed *[]string
+	on       *bool
+}
+
+func (s *consumingSwitchedStore) ExactServing() bool { return *s.on }
+
+func (s *consumingSwitchedStore) GetSessionMocks() ([]*models.Mock, error) {
+	out := make([]*models.Mock, len(s.mocks))
+	copy(out, s.mocks)
+	return out, nil
+}
+
+func (s *consumingSwitchedStore) UpdateUnFilteredMock(old, updated *models.Mock) bool {
+	*s.consumed = append(*s.consumed, old.Name)
+	for i, m := range s.mocks {
+		if m == old {
+			if m.TestModeInfo.IsFiltered {
+				s.mocks = append(s.mocks[:i], s.mocks[i+1:]...)
+			} else {
+				cp := *updated
+				s.mocks = append(append(s.mocks[:i], s.mocks[i+1:]...), &cp)
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // Under exact serving (the proven switch) a Generic recording answers only
 // the exchange it recorded, byte for byte: a request that changed is a miss,
 // with nothing consumed, though it is as like the recording as the per-test
@@ -328,16 +361,28 @@ func TestUnderExactServingARedactedBufferIsNoExcuse(t *testing.T) {
 			t.Errorf("filtered=%v non-masked piece changed: ok %v, %v, %v, consumed %v; want miss", filtered, ok, resp, err, consumed)
 		}
 
-		// 4. Two recordings differing ONLY in the masked piece are ambiguous -> refused.
+		// 4. Two recordings differing ONLY in the masked piece are look-alikes ->
+		// served in recorded order (first unused wins), and for per-test writes
+		// a third call misses once both are consumed.
 		consumed = nil
 		mA := tokenMock("mock-token-a", filtered, "OK-USER-A", 1, "HELLO v1", "", "GET balance")
 		mB := tokenMock("mock-token-b", filtered, "OK-USER-B", 1, "HELLO v1", "", "GET balance")
 		mB.Spec.GenericRequests[1].Message[0].Data = "xyz_9988776655abcdefghijABCDEFGHIJ123456"
 		mB.Noise = []string{"^xyz_9988776655abcdefghijABCDEFGHIJ123456$"}
-		dbAmb := switchedStore{servedStore{mocks: []*models.Mock{mA, mB}, consumed: &consumed}, &on}
-		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, dbAmb)
-		if err != nil || ok || resp != nil || len(consumed) != 0 {
-			t.Errorf("filtered=%v two ambiguous masked recordings: ok %v, %v, %v, consumed %v; want miss", filtered, ok, resp, err, consumed)
+		dbLook := &consumingSwitchedStore{mocks: []*models.Mock{mA, mB}, consumed: &consumed, on: &on}
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, dbLook)
+		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-A" {
+			t.Errorf("filtered=%v masked look-alike call 1: ok %v, %v, %v; want OK-USER-A", filtered, ok, resp, err)
+		}
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}, dbLook)
+		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-B" {
+			t.Errorf("filtered=%v masked look-alike call 2: ok %v, %v, %v; want OK-USER-B", filtered, ok, resp, err)
+		}
+		if filtered {
+			ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}, dbLook)
+			if err != nil || ok || resp != nil {
+				t.Errorf("filtered=%v masked look-alike call 3 (exhausted): ok %v, %v, %v; want miss", filtered, ok, resp, err)
+			}
 		}
 	}
 	// The other buffers of a redacted exchange still decide: with the switch

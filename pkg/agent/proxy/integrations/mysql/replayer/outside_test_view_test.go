@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -849,15 +850,105 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 				t.Fatalf("%s COM_QUERY empty live value against non-empty masked literal: ok=%v err=%v, want refused", mode, ok, err)
 			}
 
-			// 5. Two recordings differing ONLY in the masked literal -> REFUSED (ambiguous).
-			db3, close3 := setup([]*models.Mock{
-				makeMaskedQuery("masked-amb-a", "acme", redactedTokA, "row-a"),
-				makeMaskedQuery("masked-amb-b", "acme", redactedTokB, "row-b"),
-			})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT id FROM users WHERE org = 'acme' AND api_key = '"+liveToken+"'"), db3, dctx)
+			// 5. Two recordings differing ONLY in the masked literal -> served in
+			// recorded order (row-a, then row-b), 1 Info notice per set (name only).
+			setupPerTest := func(mocks []*models.Mock) (integrations.MockMemDb, func()) {
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				mm.SetMocksWithWindow(mocks, nil, models.BaseTime, time.Now().Add(time.Hour))
+				if mode == "in_test_exact_view" {
+					mm.ServeExactTest("T-pt", mocks)
+					return mm, mm.Close
+				}
+				return &armedOnlyMySQLDb{MockManager: mm}, mm.Close
+			}
+			coreQ, logsQ := observer.New(zapcore.DebugLevel)
+			qAmbA := makeMaskedQuery("masked-amb-a", "acme", redactedTokA, "row-a")
+			qAmbA.TestModeInfo.Lifetime = models.LifetimePerTest
+			qAmbB := makeMaskedQuery("masked-amb-b", "acme", redactedTokB, "row-b")
+			qAmbB.TestModeInfo.Lifetime = models.LifetimePerTest
+			qAmbB.Spec.ReqTimestampMock = t0.Add(time.Second)
+			db3, close3 := setupPerTest([]*models.Mock{qAmbA, qAmbB})
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.New(coreQ), queryReq("SELECT id FROM users WHERE org = 'acme' AND api_key = '"+liveToken+"'"), db3, dctx)
+			if err != nil || !ok || resp.Payload != "row-a" {
+				close3()
+				t.Fatalf("%s COM_QUERY masked look-alike call 1: ok=%v resp=%v miss=%s err=%v, want row-a", mode, ok, resp, miss, err)
+			}
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.New(coreQ), queryReq("SELECT id FROM users WHERE org = 'acme' AND api_key = '"+liveToken+"'"), db3, dctx)
 			close3()
+			if err != nil || !ok || resp.Payload != "row-b" {
+				t.Fatalf("%s COM_QUERY masked look-alike call 2: ok=%v resp=%v miss=%s err=%v, want row-b", mode, ok, resp, miss, err)
+			}
+			if got := logsQ.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+				t.Fatalf("%s COM_QUERY masked Info notice count=%d, want 1", mode, got)
+			}
+			for _, e := range logsQ.All() {
+				if strings.Contains(e.Message, liveToken) {
+					t.Fatalf("%s COM_QUERY masked log leaked live token: %q", mode, e.Message)
+				}
+			}
+
+			// 5a. Login writes two tokens (per-test masked INSERTs):
+			//  - two identical masked INSERTs -> both served in recorded order;
+			//  - two masked INSERTs with different answers -> recorded order (ins-1, ins-2);
+			//  - third call -> MISS for a write (per-test writes consumed once).
+			mkMaskedInsert := func(name, tok, respPay string, ts time.Time) *models.Mock {
+				q := fmt.Sprintf("INSERT INTO tokens (user_id, secret) VALUES (42, '%s')", tok)
+				m := diffMock(name, "c1", []mysql.Request{queryReq(q)}, ts, models.LifetimePerTest, "mocks")
+				m.Noise = []string{"^" + tok + "$"}
+				m.Spec.MySQLResponses[0].Payload = respPay
+				return m
+			}
+			// Two identical masked INSERTs -> both served, 3rd call misses.
+			dbIdIns, closeIdIns := setupPerTest([]*models.Mock{
+				mkMaskedInsert("ins-same-1", redactedTokA, "ok-same", t0),
+				mkMaskedInsert("ins-same-2", redactedTokA, "ok-same", t0.Add(time.Second)),
+			})
+			for call := 1; call <= 2; call++ {
+				resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO tokens (user_id, secret) VALUES (42, '"+liveToken+"')"), dbIdIns, dctx)
+				if err != nil || !ok || resp.Payload != "ok-same" {
+					closeIdIns()
+					t.Fatalf("%s identical masked INSERT call %d: ok=%v resp=%v miss=%s err=%v, want ok-same", mode, call, ok, resp, miss, err)
+				}
+			}
+			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO tokens (user_id, secret) VALUES (42, '"+liveToken+"')"), dbIdIns, dctx)
+			closeIdIns()
 			if err != nil || ok {
-				t.Fatalf("%s COM_QUERY ambiguous masked pair: ok=%v err=%v, want refused", mode, ok, err)
+				t.Fatalf("%s identical masked INSERT 3rd call (write): ok=%v err=%v, want miss", mode, ok, err)
+			}
+			// Two masked INSERTs with different answers -> ins-1, ins-2, 3rd = miss, 1 Info notice.
+			coreIns, logsIns := observer.New(zapcore.DebugLevel)
+			dbDiffIns, closeDiffIns := setupPerTest([]*models.Mock{
+				mkMaskedInsert("ins-diff-1", redactedTokA, "ins-1", t0),
+				mkMaskedInsert("ins-diff-2", redactedTokB, "ins-2", t0.Add(time.Second)),
+			})
+			for i, wantPay := range []string{"ins-1", "ins-2"} {
+				resp, ok, miss, err = replayer.MatchForTest(ctx, zap.New(coreIns), queryReq("INSERT INTO tokens (user_id, secret) VALUES (42, '"+liveToken+"')"), dbDiffIns, dctx)
+				if err != nil || !ok || resp.Payload != wantPay {
+					closeDiffIns()
+					t.Fatalf("%s masked INSERT diff-answer call %d: ok=%v resp=%v miss=%s err=%v, want %s", mode, i+1, ok, resp, miss, err, wantPay)
+				}
+			}
+			_, ok, _, err = replayer.MatchForTest(ctx, zap.New(coreIns), queryReq("INSERT INTO tokens (user_id, secret) VALUES (42, '"+liveToken+"')"), dbDiffIns, dctx)
+			closeDiffIns()
+			if err != nil || ok {
+				t.Fatalf("%s masked INSERT diff-answer 3rd call (write): ok=%v err=%v, want miss", mode, ok, err)
+			}
+			if got := logsIns.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+				t.Fatalf("%s masked INSERT Info notice count=%d, want 1", mode, got)
+			}
+
+			// 5a2. Two masked COM_QUERY recordings of different wire payload lengths
+			// ([REDACTED] vs exact-length token) MUST still serve in recorded order
+			// (wire payload length must never reorder masked look-alikes).
+			mLen1 := diffMock("ins-len-1", "c1", []mysql.Request{queryReq("INSERT INTO tokens (user_id, secret) VALUES (42, '[REDACTED]')")}, t0, models.LifetimePerTest, "mocks")
+			mLen1.Noise = []string{`^\[REDACTED\]$`}
+			mLen1.Spec.MySQLResponses[0].Payload = "first-recorded"
+			mLen2 := mkMaskedInsert("ins-len-2", redactedTokA, "second-same-len", t0.Add(time.Second))
+			dbLen, closeLen := setupPerTest([]*models.Mock{mLen1, mLen2})
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO tokens (user_id, secret) VALUES (42, '"+liveToken+"')"), dbLen, dctx)
+			closeLen()
+			if err != nil || !ok || resp.Payload != "first-recorded" {
+				t.Fatalf("%s masked COM_QUERY different wire length: ok=%v resp=%v miss=%s err=%v, want first-recorded", mode, ok, resp, miss, err)
 			}
 
 			// 5b. Non-masked ReqBodyNoise match must NOT be shadowed by an
@@ -901,39 +992,88 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 				t.Fatalf("%s COM_STMT_EXECUTE empty live param: ok=%v err=%v, want refused", mode, ok, err)
 			}
 
-			// 9. COM_STMT_EXECUTE two ambiguous masked recordings -> REFUSED
-			// even when a non-masked fallback candidate exists in the pool.
-			fallbackNoiseExec := diffMock("exec-fallback-noise", "c1", []mysql.Request{makeExecPkt("acme", "fallback_other_val")}, t0, models.LifetimeSession, "mocks")
-			fallbackNoiseExec.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
-			fallbackNoiseExec.Spec.MySQLResponses[0].Payload = "exec-fallback-wrong"
-			dbE4, closeE4 := setup([]*models.Mock{
-				prep,
-				makeMaskedExec("masked-e-amb-a", "acme", redactedTokA, "exec-a"),
-				makeMaskedExec("masked-e-amb-b", "acme", redactedTokB, "exec-b"),
-				fallbackNoiseExec,
-			})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acme", liveToken), dbE4, dctx)
+			// 9. COM_STMT_EXECUTE two masked recordings in open test's own + one
+			// in pool -> open test's own answers in recorded order (exec-a, then
+			// exec-b) ahead of pool masked recording, with 1 Info notice per set.
+			ePoolMasked := makeMaskedExec("masked-e-pool", "acme", redactedTokB, "exec-pool-masked")
+			coreE, logsE := observer.New(zapcore.DebugLevel)
+			eAmbA := makeMaskedExec("masked-e-amb-a", "acme", redactedTokA, "exec-a")
+			eAmbA.TestModeInfo.Lifetime = models.LifetimePerTest
+			eAmbB := makeMaskedExec("masked-e-amb-b", "acme", redactedTokB, "exec-b")
+			eAmbB.TestModeInfo.Lifetime = models.LifetimePerTest
+			eAmbB.Spec.ReqTimestampMock = t0.Add(time.Second)
+			mmE4 := proxy.NewMockManager(nil, nil, zap.NewNop())
+			mmE4.SetMocksWithWindow([]*models.Mock{eAmbA, eAmbB}, []*models.Mock{prep, ePoolMasked}, models.BaseTime, time.Now().Add(time.Hour))
+			var dbE4 integrations.MockMemDb
+			if mode == "in_test_exact_view" {
+				mmE4.ServeExactTest("T-e4", []*models.Mock{eAmbA, eAmbB})
+				dbE4 = mmE4
+			} else {
+				dbE4 = &armedOnlyMySQLDb{MockManager: mmE4}
+			}
+			closeE4 := mmE4.Close
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.New(coreE), makeExecPkt("acme", liveToken), dbE4, dctx)
+			if err != nil || !ok || resp.Payload != "exec-a" {
+				closeE4()
+				t.Fatalf("%s COM_STMT_EXECUTE masked look-alike call 1: ok=%v resp=%v miss=%s err=%v, want exec-a", mode, ok, resp, miss, err)
+			}
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.New(coreE), makeExecPkt("acme", liveToken), dbE4, dctx)
 			closeE4()
-			if err != nil || ok {
-				t.Fatalf("%s COM_STMT_EXECUTE ambiguous masked pair with fallback: ok=%v err=%v, want refused", mode, ok, err)
+			if err != nil || !ok || resp.Payload != "exec-b" {
+				t.Fatalf("%s COM_STMT_EXECUTE masked look-alike call 2: ok=%v resp=%v miss=%s err=%v, want exec-b", mode, ok, resp, miss, err)
+			}
+			if got := logsE.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+				t.Fatalf("%s COM_STMT_EXECUTE masked Info notice count=%d, want 1", mode, got)
+			}
+
+			// 9b. COM_STMT_EXECUTE literal match in pool (defExecMock) MUST beat
+			// a masked match in open test's own (maskedExecOwnMock), with 0 notices.
+			eOwnMasked := makeMaskedExec("masked-e-own-lose", "acme", redactedTokA, "exec-own-masked")
+			eOwnMasked.TestModeInfo.Lifetime = models.LifetimePerTest
+			ePoolLit := diffMock("lit-e-pool-win", "c1", []mysql.Request{makeExecPkt("acme", liveToken)}, t0, models.LifetimeSession, "config")
+			ePoolLit.Spec.MySQLResponses[0].Payload = "exec-pool-literal"
+			mmE4b := proxy.NewMockManager(nil, nil, zap.NewNop())
+			mmE4b.SetMocksWithWindow([]*models.Mock{eOwnMasked}, []*models.Mock{prep, ePoolLit}, models.BaseTime, time.Now().Add(time.Hour))
+			var dbE4b integrations.MockMemDb
+			if mode == "in_test_exact_view" {
+				mmE4b.ServeExactTest("T-e4b", []*models.Mock{eOwnMasked})
+				dbE4b = mmE4b
+			} else {
+				dbE4b = &armedOnlyMySQLDb{MockManager: mmE4b}
+			}
+			coreELit, logsELit := observer.New(zapcore.DebugLevel)
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.New(coreELit), makeExecPkt("acme", liveToken), dbE4b, dctx)
+			mmE4b.Close()
+			if err != nil || !ok || resp.Payload != "exec-pool-literal" {
+				t.Fatalf("%s COM_STMT_EXECUTE literal in pool vs masked in own: ok=%v resp=%v miss=%s err=%v, want exec-pool-literal", mode, ok, resp, miss, err)
+			}
+			if got := logsELit.FilterLevelExact(zapcore.InfoLevel).Len(); got != 0 {
+				t.Fatalf("%s COM_STMT_EXECUTE literal match emitted Info notice: count=%d, want 0", mode, got)
 			}
 
 			// 10. Legacy COM_STMT_EXECUTE without recorded PREPARE (both
-			// expectedQuery and liveStmtQuery empty) also enforces masked
-			// ambiguity refusal.
+			// expectedQuery and liveStmtQuery empty) serves masked pair in
+			// recorded order (exec-leg-a, then exec-leg-b).
 			legacyDctx := &wire.DecodeContext{
 				PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{9: {StatementID: 9, NumParams: 2}},
 				StmtIDToQuery:      map[uint32]string{},
 				NextStmtID:         100,
 			}
-			dbE5, closeE5 := setup([]*models.Mock{
-				makeMaskedExec("masked-e-legacy-a", "acme", redactedTokA, "exec-leg-a"),
-				makeMaskedExec("masked-e-legacy-b", "acme", redactedTokB, "exec-leg-b"),
-			})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acme", liveToken), dbE5, legacyDctx)
+			eLegA := makeMaskedExec("masked-e-legacy-a", "acme", redactedTokA, "exec-leg-a")
+			eLegA.TestModeInfo.Lifetime = models.LifetimePerTest
+			eLegB := makeMaskedExec("masked-e-legacy-b", "acme", redactedTokB, "exec-leg-b")
+			eLegB.TestModeInfo.Lifetime = models.LifetimePerTest
+			eLegB.Spec.ReqTimestampMock = t0.Add(time.Second)
+			dbE5, closeE5 := setupPerTest([]*models.Mock{eLegA, eLegB})
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acme", liveToken), dbE5, legacyDctx)
+			if err != nil || !ok || resp.Payload != "exec-leg-a" {
+				closeE5()
+				t.Fatalf("%s COM_STMT_EXECUTE legacy masked pair call 1: ok=%v resp=%v miss=%s err=%v, want exec-leg-a", mode, ok, resp, miss, err)
+			}
+			resp, ok, miss, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acme", liveToken), dbE5, legacyDctx)
 			closeE5()
-			if err != nil || ok {
-				t.Fatalf("%s COM_STMT_EXECUTE legacy ambiguous masked pair: ok=%v err=%v, want refused", mode, ok, err)
+			if err != nil || !ok || resp.Payload != "exec-leg-b" {
+				t.Fatalf("%s COM_STMT_EXECUTE legacy masked pair call 2: ok=%v resp=%v miss=%s err=%v, want exec-leg-b", mode, ok, resp, miss, err)
 			}
 		})
 	}
@@ -1282,11 +1422,11 @@ func TestMySQLRealMockManager_OutsidePoolConsumeOnceRevisionStableAndStrictConte
 	// all 10 answered in recorded order, last answer repeats, revision stable.
 	mmPoll := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mmPoll.Close()
-	mp1 := diffMock("poll-1", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0, models.LifetimeSession, "config")
+	mp1 := diffMock("poll-1", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0, models.LifetimeSession, "mocks")
 	mp1.Spec.MySQLResponses[0].Payload = "poll-1"
-	mp2 := diffMock("poll-2", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0.Add(time.Millisecond), models.LifetimeSession, "config")
+	mp2 := diffMock("poll-2", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0.Add(time.Millisecond), models.LifetimeSession, "mocks")
 	mp2.Spec.MySQLResponses[0].Payload = "poll-2"
-	mp3 := diffMock("poll-3", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0.Add(2*time.Millisecond), models.LifetimeSession, "config")
+	mp3 := diffMock("poll-3", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0.Add(2*time.Millisecond), models.LifetimeSession, "mocks")
 	mp3.Spec.MySQLResponses[0].Payload = "poll-3"
 	mmPoll.SetMocksWithWindow(nil, []*models.Mock{mp1, mp2, mp3}, models.BaseTime, t0.Add(time.Hour))
 	mmPoll.ServeExactPool(models.PoolKeyNone, []string{mp1.Name, mp2.Name, mp3.Name})
@@ -1868,37 +2008,97 @@ func TestMySQLOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testing
 		}
 	})
 
-	// Point 40 (ElsewhereGeneration on heldScope): OutsideTestPool returns
-	// descending gapOrder after all 3 are used; sorting ascending before
-	// yieldOrdered must still give 1, 2, 3, 3, 3 (never double-reversing to ans-1).
+	// Point 40 (ElsewhereGeneration on heldScope): when a held call crosses
+	// into ElsewhereGeneration after T1 opens, it keeps nothing on
+	// MockManager.Keep and still follows exact store usage order: unused
+	// cross-tree serves ans-1, after 1 used serves ans-2, and after all 3 are
+	// used serves ans-3 (never double-reversing back to oldest ans-1).
 	t.Run("elsewhere_generation_5_reads_1_2_3_3_3", func(t *testing.T) {
 		q := "SELECT state FROM poll_elsewhere WHERE id = 1"
 		mk := func(mockName, ans string, ts time.Time) *models.Mock {
-			m := diffMock(mockName, "c1", []mysql.Request{queryReq(q)}, ts, models.LifetimeSession, "config")
+			m := diffMock(mockName, "c1", []mysql.Request{queryReq(q)}, ts, models.LifetimeSession, "mocks")
 			m.Spec.MySQLResponses[0].Payload = ans
 			return m
 		}
-		p1 := mk("my-el-1", "ans-1", t0.Add(1*time.Second))
-		p2 := mk("my-el-2", "ans-2", t0.Add(2*time.Second))
-		p3 := mk("my-el-3", "ans-3", t0.Add(3*time.Second))
+		for _, tc := range []struct {
+			name    string
+			preUses int
+			want    string
+		}{
+			{"0_used_cross_tree_serves_1", 0, "ans-1"},
+			{"1_used_serves_2", 1, "ans-2"},
+			{"3_used_repeats_3_not_1", 3, "ans-3"},
+		} {
+			p1 := mk("my-el-1", "ans-1", t0.Add(1*time.Second))
+			p2 := mk("my-el-2", "ans-2", t0.Add(2*time.Second))
+			p3 := mk("my-el-3", "ans-3", t0.Add(3*time.Second))
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			mm.SetMocksWithWindowThreeTier(nil, []*models.Mock{p1, p2}, []*models.Mock{p3}, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{p1.Name, p2.Name, p3.Name})
+			dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
+			for i := 0; i < tc.preUses; i++ {
+				if _, ok, miss, err := replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq(q), mm, dctx, nil, false); err != nil || !ok {
+					mm.Close()
+					t.Fatalf("%s pre-use %d failed: ok=%v miss=%s err=%v", tc.name, i+1, ok, miss, err)
+				}
+			}
+			buildsBefore := replayer.OutsideCacheBuildsForTest(mm)
+			round := integrations.MarkCallRound(mm)
+			heldDB, _ := integrations.HoldToRound(mm, round)
+			mm.ServeExactTest("T1", nil)
+			mm.ServeExactPool(models.PoolKeyNone, []string{p1.Name, p2.Name, p3.Name})
+			if rev, hasRev := integrations.OutsidePoolRevision(heldDB, models.MySQL); !hasRev || integrations.KeptGeneration(rev) {
+				mm.Close()
+				t.Fatalf("%s expected non-keepable ElsewhereGeneration, got rev=%d hasRev=%v", tc.name, rev, hasRev)
+			}
+			resp, ok, miss, err := replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq(q), heldDB, dctx, nil, false)
+			buildsAfter := replayer.OutsideCacheBuildsForTest(mm)
+			mm.Close()
+			if err != nil || !ok || resp == nil || resp.Payload != tc.want {
+				t.Fatalf("%s elsewhere call: ok=%v resp=%v miss=%s err=%v, want %s", tc.name, ok, resp, miss, err, tc.want)
+			}
+			if buildsAfter != buildsBefore {
+				t.Fatalf("%s elsewhere call polluted shared cache builds: %d -> %d", tc.name, buildsBefore, buildsAfter)
+			}
+		}
+	})
+
+	// Worker recordings between tests (LifetimePerTest) count as used, not gone:
+	// 3 recorded -> 10 live gives 1,2,3,3,3,3,3,3,3,3; and a restarted package
+	// via RestartExactKey (without re-staging) clears 'used' marks and starts at 1.
+	t.Run("worker_between_tests_3_recorded_10_live_and_restarted_package_resets_to_1", func(t *testing.T) {
+		q := "SELECT tick FROM worker_heartbeat WHERE worker = 'bg'"
+		mkWorker := func(mockName, ans string, ts time.Time) *models.Mock {
+			m := diffMock(mockName, "c1", []mysql.Request{queryReq(q)}, ts, models.LifetimePerTest, "mocks")
+			m.Spec.MySQLResponses[0].Payload = ans
+			return m
+		}
+		w1 := mkWorker("my-wk-1", "ans-1", t0.Add(1*time.Second))
+		w2 := mkWorker("my-wk-2", "ans-2", t0.Add(2*time.Second))
+		w3 := mkWorker("my-wk-3", "ans-3", t0.Add(3*time.Second))
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		defer mm.Close()
-		mm.SetMocksWithWindow(nil, []*models.Mock{p1, p2, p3}, models.BaseTime, t0.Add(time.Hour))
+		mm.SetMocksWithWindow([]*models.Mock{w1, w2, w3}, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactWorker([]string{w1.Name, w2.Name, w3.Name})
 		mm.ServeExactPool("", nil)
-		round := integrations.MarkCallRound(mm)
-		heldDB, _ := integrations.HoldToRound(mm, round)
-		mm.ServeExactTest("T1", nil)
-		if rev, hasRev := integrations.OutsidePoolRevision(heldDB, models.MySQL); !hasRev || integrations.KeptGeneration(rev) {
-			t.Fatalf("expected non-keepable ElsewhereGeneration on heldDB, got rev=%d hasRev=%v", rev, hasRev)
-		}
 		dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
 
-		want := []string{"ans-1", "ans-2", "ans-3", "ans-3", "ans-3"}
-		for i, w := range want {
-			resp, ok, miss, err := replayer.MatchCommandForTest(ctx, zap.NewNop(), queryReq(q), heldDB, dctx, nil, false)
+		want10 := []string{"ans-1", "ans-2", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3", "ans-3"}
+		for i, w := range want10 {
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(q), mm, dctx)
 			if err != nil || !ok || resp == nil || resp.Payload != w {
-				t.Fatalf("elsewhere call %d/5: ok=%v resp=%v miss=%s err=%v, want %s", i+1, ok, resp, miss, err, w)
+				t.Fatalf("worker between-tests call %d/10: ok=%v resp=%v miss=%s err=%v, want %s", i+1, ok, resp, miss, err, w)
+			}
+		}
+
+		// Real RestartExactKey (same staging epoch, bumps OutsidePoolRevision)
+		// clears cached 'used' marks -> call 1 starts at ans-1 again!
+		mm.RestartExactKey("pkg-worker", []string{w1.Name, w2.Name, w3.Name})
+		for i, w := range []string{"ans-1", "ans-2", "ans-3"} {
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq(q), mm, dctx)
+			if err != nil || !ok || resp == nil || resp.Payload != w {
+				t.Fatalf("RestartExactKey call %d/3: ok=%v resp=%v miss=%s err=%v, want %s", i+1, ok, resp, miss, err, w)
 			}
 		}
 	})
