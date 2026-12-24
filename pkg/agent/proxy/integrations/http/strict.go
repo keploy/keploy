@@ -221,10 +221,10 @@ func sameDestinationMocks(live destination, mocks []*models.Mock) []*models.Mock
 // connection took the recording first; comparedPool is the set the miss
 // report says was compared.
 func (h *HTTP) strictServe(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
-	return h.strictServeKnown(ctx, input, pool, comparedPool, mockDb, n, statefulMocks, false, false)
+	return h.strictServeKnown(ctx, input, pool, comparedPool, mockDb, n, statefulMocks, false, false, false)
 }
 
-func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks, knownNoFits, allowDynamic bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
+func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedPool []*models.Mock, mockDb integrations.MockMemDb, n strictNoise, statefulMocks, knownNoFits, knownNoConsumed, allowDynamic bool) (served *models.Mock, diag *matchDiag, retry bool, err error) {
 	live := liveDestination(ctx, input)
 	var (
 		fits        []*models.Mock
@@ -256,26 +256,65 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		if isDryMatch(ctx) {
 			return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
-		// Door order: before any non-exact look-alike stage (array-order,
-		// binary, masked-path, noise-detect, dynamicval), check the open test's
-		// own answered recordings with strictFitsMock. An exact answered own
+		// Recordings differing only in JSON array element order represent the
+		// same request (list-order rule) and are served first unused before
+		// checking the repeat door, so a second write recorded with two element
+		// orders uses the remaining unused recording instead of being refused.
+		if aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); aoErr != nil {
+			return nil, nil, false, aoErr
+		} else if aoOK {
+			served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, aoFits, aoField, ownedBy(ctx), mockDb, n, statefulMocks)
+			if answered != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+			}
+			return served, nil, retry, err
+		}
+		sieve := newStrictSieve(input, n)
+		hasEnv := envrewrite.Active(ctx)
+		// Door order: before any non-exact look-alike stage (binary,
+		// masked-path, noise-detect, dynamicval), check the open test's own
+		// answered recordings with strictFitsMock. An exact answered own
 		// recording means this call is a repeat (not a changed value):
 		//  - GET/HEAD falls through to decodeHTTP's repeat door and gets its
 		//    own last answer;
 		//  - writes and message deliveries are refused while any unused
 		//    look-alike stays unspent for its own call.
-		if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView && len(consumed) > 0 {
-			for _, cm := range consumed {
-				if cm == nil || cm.Spec.HTTPReq == nil || cm.Spec.HTTPResp == nil {
-					continue
+		if !knownNoConsumed {
+			if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView && len(consumed) > 0 {
+				for _, cm := range consumed {
+					if cm == nil || cm.Spec.HTTPReq == nil || cm.Spec.HTTPResp == nil {
+						continue
+					}
+					if string(cm.Spec.HTTPReq.Method) != input.method || hasVariables(cm) {
+						continue
+					}
+					if !hasEnv && !sieve.mayBe(cm) {
+						continue
+					}
+					if !strictFitsMock(ctx, input, live, cm, n) {
+						continue
+					}
+					// For a repeated equal write, before refusing check whether
+					// an unused own recording of the same call differs only by
+					// app-made values (new timestamp, UUID, token). Unclear or
+					// different recordings stay unspent and the write is refused.
+					if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
+						dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true)
+						if dynErr != nil {
+							return nil, nil, false, dynErr
+						}
+						if dynRetry {
+							return nil, nil, true, nil
+						}
+						if dynAnswered != nil {
+							return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: dynAnswered}, false, nil
+						}
+						if dynServed != nil {
+							return dynServed, nil, false, nil
+						}
+					}
+					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 				}
-				if string(cm.Spec.HTTPReq.Method) != input.method || hasVariables(cm) {
-					continue
-				}
-				if !strictFitsMock(ctx, input, live, cm, n) {
-					continue
-				}
-				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 			}
 		}
 		// Door order: an exact background/start-up recording (when not already
@@ -289,19 +328,13 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				if string(bm.Spec.HTTPReq.Method) != input.method {
 					continue
 				}
+				if !hasEnv && !sieve.mayBe(bm) {
+					continue
+				}
 				if strictFitsMock(ctx, input, live, bm, n) {
 					return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 				}
 			}
-		}
-		if aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); aoErr != nil {
-			return nil, nil, false, aoErr
-		} else if aoOK {
-			served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, aoFits, aoField, ownedBy(ctx), mockDb, n, statefulMocks)
-			if answered != nil {
-				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
-			}
-			return served, nil, retry, err
 		}
 		if binFits, binErr := strictBinaryBodyFits(ctx, input, live, pool, n); binErr != nil {
 			return nil, nil, false, binErr
@@ -685,6 +718,9 @@ func isLoginHeaderExempt(m *models.Mock, k strictKnown, name, rv string, n stric
 	}
 	path := "header." + name
 	if k.learnedAt(path, "") || k.redacted(rv) || len(k.claimsAt(path)) > 0 {
+		return true
+	}
+	if mockMadeWithPIIMasking(m) && strings.Contains(rv, "[REDACTED]") {
 		return true
 	}
 	return false

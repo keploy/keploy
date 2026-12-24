@@ -608,6 +608,9 @@ type strictField struct {
 	// its recording is of the call's route whatever the read's check says.
 	// A recording of another route drops it (walkOnly).
 	clock bool
+	// arrayCount marks a JSON array length mismatch explicitly so callers do
+	// not rely on text suffix matching of Expected/Actual.
+	arrayCount bool
 }
 
 // patternRefusal is why keploy.yml's noise, which lets a field vary only
@@ -2640,6 +2643,7 @@ func (k strictKnown) jsonDiffsTracked(r, l interface{}, exact, risk, shape strin
 		lv := l.([]interface{})
 		if len(rv) != len(lv) {
 			f := shaped(name, shape, models.DiffKindValueChanged, strconv.Itoa(len(rv))+" elements", strconv.Itoa(len(lv))+" elements")
+			f.arrayCount = true
 			refusal.refuse(&f, shape)
 			*out = append(*out, f)
 			return

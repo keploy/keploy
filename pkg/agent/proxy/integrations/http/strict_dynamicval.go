@@ -244,6 +244,22 @@ func (h *HTTP) strictDynamicValServe(
 	near *nearest,
 	cachedDiffs map[*models.Mock][]strictField,
 ) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	return h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, false)
+}
+
+func (h *HTTP) strictDynamicValServeMode(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+	near *nearest,
+	cachedDiffs map[*models.Mock][]strictField,
+	appMadeOwnOnly bool,
+) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
 	if len(pool) == 0 {
 		return nil, nil, false, nil
 	}
@@ -280,6 +296,9 @@ func (h *HTTP) strictDynamicValServe(
 			continue
 		}
 		if integrations.InBackground(mockDb, m.Name) {
+			continue
+		}
+		if appMadeOwnOnly && own != nil && !own(m) {
 			continue
 		}
 		if i > 0 {
@@ -338,6 +357,9 @@ func (h *HTTP) strictDynamicValServe(
 			continue
 		}
 		if cand.anyUnclear {
+			if appMadeOwnOnly {
+				continue
+			}
 			unclearCands = append(unclearCands, cand)
 			// Homogeneous unclear look-alike pool fast-path: once a large pool (>16)
 			// has >=2 non-live-bound unclear fits (none downgraded from an earlier
@@ -988,24 +1010,6 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-// isRedactedPlaceholderValue reports whether recVal itself contains an
-// obfuscator placeholder pattern listed in mockNoise, so redacted request
-// placeholders on the differing field itself are never excused as unclear while
-// an already-excused redacted header (e.g. Authorization) never disables
-// unclear matching for other body fields.
-func isRedactedPlaceholderValue(recVal string, mockNoise []string) bool {
-	if recVal == "" || len(mockNoise) == 0 {
-		return false
-	}
-	for _, pat := range mockNoise {
-		lit := strings.TrimSuffix(strings.TrimPrefix(pat, "^"), "$")
-		if lit != "" && strings.Contains(recVal, lit) {
-			return true
-		}
-	}
-	return false
-}
-
 func isKeployQueryKey(k string) bool {
 	return strings.HasPrefix(strings.ToLower(k), "keploy")
 }
@@ -1082,7 +1086,6 @@ type dynamicEvalState struct {
 	ctx              context.Context
 	allowUnclear     bool
 	inPairProbe      bool
-	redactedNoise    []string
 	piiMaskSlotsLeft int
 	inNestedText     bool
 	nestedJSONDepth  int
@@ -1225,13 +1228,8 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				return s.markUnclear(fieldPath, "nested JSON depth limit reached")
 			}
 		}
-		// Structure rule 2: redacted placeholder on the differing field itself
-		// stays refused; unclear disabled inside a non-unclear probe returns no match.
 		if !s.allowUnclear {
 			return false
-		}
-		if isRedactedPlaceholderValue(recVal, s.redactedNoise) {
-			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 		// Whole text called Unclear by dynamicval stays Unclear: walk tokens
 		// ONLY to validate embedded URLs (where a Different inside an embedded
@@ -1296,7 +1294,7 @@ func evalCandidateDynamicDiffsWithResult(
 	if mockMadeWithPIIMasking(m) {
 		piiSlots = 1
 	}
-	st := dynamicEvalState{ctx: ctx, allowUnclear: true, redactedNoise: m.Noise, piiMaskSlotsLeft: piiSlots}
+	st := dynamicEvalState{ctx: ctx, allowUnclear: true, piiMaskSlotsLeft: piiSlots}
 	refusalRes := func(fallback dynRefusalReason, place string) (dynamicMatchCandidate, dynJudgeResult) {
 		if st.refusalReason != refuseNone {
 			return dynamicMatchCandidate{}, judgeDifferent(st.refusalReason, st.refusalPlace)
@@ -1374,11 +1372,11 @@ func evalCandidateDynamicDiffsWithResult(
 		target := &st
 		var scratch dynamicEvalState
 		if needRawBodyEval {
-			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, redactedNoise: st.redactedNoise}
+			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear}
 			target = &scratch
 		}
 		for _, f := range bodyDiffs {
-			if strings.HasSuffix(f.diff.Expected, " elements") && strings.HasSuffix(f.diff.Actual, " elements") {
+			if f.arrayCount {
 				return dynamicMatchCandidate{}, judgeDifferent(refuseItemCount, f.diff.Path)
 			}
 			if !target.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
@@ -1399,7 +1397,7 @@ func evalCandidateDynamicDiffsWithResult(
 	}
 
 	if len(st.fields) == 0 {
-		return dynamicMatchCandidate{}, dynJudgeResult{kind: dynSame}
+		return dynamicMatchCandidate{mock: m}, dynJudgeResult{kind: dynSame}
 	}
 	kind := dynAppMade
 	if st.anyUnclear {
@@ -1461,24 +1459,38 @@ func (s *dynamicEvalState) evalCopySourceHeader(ctx context.Context, recVal, liv
 	return true
 }
 
-func recordedRawQuery(r *models.HTTPReq) string {
-	if r == nil {
-		return ""
-	}
-	if u, err := parseRecordedURL(r.URL); err == nil && u.RawQuery != "" {
-		return u.RawQuery
-	}
-	if len(r.URLParams) > 0 {
-		q := make(url.Values, len(r.URLParams))
-		for k, v := range r.URLParams {
-			q[k] = strings.Split(v, ", ")
-		}
-		return q.Encode()
-	}
-	return ""
+func hasPresignedQueryParams(q url.Values) bool {
+	isAWS, isGCS, isSAS := detectPresignedFamilies(q)
+	return isAWS || isGCS || isSAS
 }
 
-func hasPresignedQueryParams(q url.Values) bool {
+func isPresignedSigningKeyForFamily(lk string, isAWS, isGCS, isAzureSAS bool) bool {
+	if isAWS {
+		switch lk {
+		case "x-amz-signature", "x-amz-credential", "x-amz-date", "x-amz-security-token",
+			"x-amz-signedheaders", "x-amz-algorithm", "x-amz-expires":
+			return true
+		}
+	}
+	if isGCS {
+		switch lk {
+		case "x-goog-signature", "x-goog-credential", "x-goog-date",
+			"x-goog-signedheaders", "x-goog-algorithm", "x-goog-expires":
+			return true
+		}
+	}
+	if isAzureSAS {
+		switch lk {
+		case "sig", "st", "se", "sv", "ss", "srt", "sp", "sr", "spr", "sip", "si",
+			"ske", "sks", "skt", "skv", "skoid", "sktid",
+			"rscc", "rscd", "rsce", "rscl", "rsct":
+			return true
+		}
+	}
+	return false
+}
+
+func detectPresignedFamilies(q url.Values) (isAWS, isGCS, isAzureSAS bool) {
 	hasAmzSig, hasAmzMeta := false, false
 	hasGoogSig, hasGoogMeta := false, false
 	hasSasSig, hasSasMeta := false, false
@@ -1498,7 +1510,61 @@ func hasPresignedQueryParams(q url.Values) bool {
 			hasSasMeta = true
 		}
 	}
-	return (hasAmzSig && hasAmzMeta) || (hasGoogSig && hasGoogMeta) || (hasSasSig && hasSasMeta)
+	return hasAmzSig && hasAmzMeta, hasGoogSig && hasGoogMeta, hasSasSig && hasSasMeta
+}
+
+// evalPresignedQuerySubset validates only the cloud signing parameters of a
+// presigned URL query via dynamicval.MatchQuery, leaving all non-signing query
+// parameters and URL path segments to be judged individually so fresh filenames
+// or unclear non-signing query parameters are never falsely refused.
+func (s *dynamicEvalState) evalPresignedQuerySubset(fieldPath string, rq, lq url.Values, opts dynamicval.Options) (map[string]bool, bool) {
+	rAWS, rGCS, rSAS := detectPresignedFamilies(rq)
+	lAWS, lGCS, lSAS := detectPresignedFamilies(lq)
+	isAWS := rAWS && lAWS
+	isGCS := rGCS && lGCS
+	isSAS := rSAS && lSAS
+	if !isAWS && !isGCS && !isSAS {
+		return nil, true
+	}
+	recSign := make(url.Values)
+	liveSign := make(url.Values)
+	handled := make(map[string]bool)
+	for k, v := range rq {
+		lk := strings.ToLower(k)
+		if isPresignedSigningKeyForFamily(lk, isAWS, isGCS, isSAS) {
+			recSign[k] = v
+			handled[lk] = true
+		}
+	}
+	for k, v := range lq {
+		lk := strings.ToLower(k)
+		if isPresignedSigningKeyForFamily(lk, isAWS, isGCS, isSAS) {
+			liveSign[k] = v
+			handled[lk] = true
+		}
+	}
+	if mapsEqualURLValues(recSign, liveSign) {
+		return handled, true
+	}
+	recRaw := recSign.Encode()
+	liveRaw := liveSign.Encode()
+	if kind, ok := dynamicval.MatchQuery(recRaw, liveRaw, opts); ok && kind != dynamicval.KindNone {
+		s.addField(fieldPath, "presigned")
+		return handled, true
+	}
+	if opts.IndexIncomplete {
+		shapeOpts := opts
+		shapeOpts.IndexIncomplete = false
+		if kind, ok := dynamicval.MatchQuery(recRaw, liveRaw, shapeOpts); ok && kind != dynamicval.KindNone {
+			if !s.allowUnclear {
+				return nil, false
+			}
+			s.noteUnclear(fieldPath, "origin index incomplete for presigned query")
+			s.addField(fieldPath, "presigned")
+			return handled, true
+		}
+	}
+	return nil, s.refuse(refuseDynamicValDifferent, fieldPath)
 }
 
 func isPresignedQueryParamPath(fieldPath string) bool {
@@ -1520,18 +1586,13 @@ func isPresignedQueryParamPath(fieldPath string) bool {
 
 func (s *dynamicEvalState) evalQueryDiffs(
 	m *models.Mock,
-	liveRawQuery string,
+	_ string,
 	liveQuery url.Values,
 	queryDiffs []strictField,
 	urlNoise []*regexp.Regexp,
 	opts dynamicval.Options,
 	bindings dynamicBindingSnapshot,
 ) bool {
-	recRaw := recordedRawQuery(m.Spec.HTTPReq)
-	liveRaw := liveRawQuery
-	if liveRaw == "" && len(liveQuery) > 0 {
-		liveRaw = liveQuery.Encode()
-	}
 	// Refuse a lone cloud signing signature (AWS X-Amz-Signature or GCS
 	// X-Goog-Signature) without accompanying signing parameters. Plain "sig"
 	// without SAS companions is judged by dynamicval like any other parameter.
@@ -1547,26 +1608,22 @@ func (s *dynamicEvalState) evalQueryDiffs(
 	if hasSigParam && !hasSigningPair {
 		return s.refuse(refuseDynamicValDifferent, "query.signature")
 	}
-	// Invoke dynamicval.MatchQuery only when the query actually carries
-	// presigned signing parameters (AWS SigV4, GCS X-Goog-*, Azure SAS).
-	if recRaw != "" && liveRaw != "" && hasPresignedQueryParams(liveQuery) {
-		if kind, ok := dynamicval.MatchQuery(recRaw, liveRaw, opts); ok && kind != dynamicval.KindNone {
-			for _, f := range queryDiffs {
-				if isPresignedQueryParamPath(f.diff.Path) {
-					s.addField(f.diff.Path, f.diff.Expected)
-					continue
-				}
-				if !s.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
-					return false
-				}
-			}
-			return true
-		}
-		return s.refuse(refuseDynamicValDifferent, "query")
-	}
 	_, recQuery := recordedStrictURL(m)
+	var handledSigning map[string]bool
+	if hasSigningPair && hasPresignedQueryParams(recQuery) {
+		var ok bool
+		handledSigning, ok = s.evalPresignedQuerySubset("query", recQuery, liveQuery, opts)
+		if !ok {
+			return false
+		}
+	}
 	for _, f := range queryDiffs {
 		lp := strings.ToLower(f.diff.Path)
+		qKey := strings.TrimPrefix(f.diff.Path, "query.")
+		if len(handledSigning) > 0 && (handledSigning[strings.ToLower(qKey)] || isPresignedQueryParamPath(lp)) {
+			s.addField(f.diff.Path, f.diff.Expected)
+			continue
+		}
 		if lp == "query.x-amz-signature" ||
 			strings.HasPrefix(lp, "query.x-amz-credential.") ||
 			lp == "query.x-amz-credential" ||
@@ -1583,7 +1640,6 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			lp == "query.sktid" {
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
-		qKey := strings.TrimPrefix(f.diff.Path, "query.")
 		recVals := recQuery[qKey]
 		liveVals := liveQuery[qKey]
 		if len(recVals) > 0 || len(liveVals) > 0 {
@@ -1707,7 +1763,6 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 			ctx:             s.ctx,
 			allowUnclear:    s.allowUnclear,
 			inPairProbe:     true,
-			redactedNoise:   s.redactedNoise,
 			inNestedText:    s.inNestedText,
 			nestedJSONDepth: s.nestedJSONDepth,
 		}
@@ -1757,10 +1812,6 @@ func sameURLNoiseClass(urlNoise []*regexp.Regexp, recVal, liveVal string) bool {
 	return false
 }
 
-func (s *dynamicEvalState) evalPathSegments(ctx context.Context, recPath, livePath string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
-	return s.evalPathSegmentsAt(ctx, "path", recPath, livePath, nil, opts, bindings)
-}
-
 func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPath, livePath string, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	return s.evalPathSegmentsAt(ctx, "path", recPath, livePath, k, opts, bindings)
 }
@@ -1800,10 +1851,12 @@ func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, re
 			return s.refuse(refusePathShape, fieldPath)
 		}
 		if _, envOK := envrewrite.MatchValue(ctx, recSegs[i], liveSegs[i]); envOK {
+			matchedAny = true
 			continue
 		}
 		if k != nil && len(k.clocks) == 0 && segIdx >= 0 && segIdx < len(recURLPath.segs) && segIdx < len(liveURLPath.segs) {
 			if k.segmentMayDiffer(segIdx, recURLPath, liveURLPath, read) {
+				matchedAny = true
 				continue
 			}
 		}
@@ -1920,31 +1973,31 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 		s.addField(fieldPath+".host", ru.Host)
 		matchedAny = true
 	}
-	rq, lq := ru.Query(), lu.Query()
-	if hasPresignedQueryParams(rq) || hasPresignedQueryParams(lq) {
-		if kind, ok := dynamicval.MatchURL(recURL, liveURL, opts); ok && kind != dynamicval.KindNone {
-			if shouldEchoDynamicKind(fieldPath, kind) {
-				s.addPair(recURL, liveURL)
-			}
-			s.addField(fieldPath, recURL)
-			return true
-		}
-		return s.refuse(refuseDynamicValDifferent, fieldPath)
-	}
+	rq, rqErr := url.ParseQuery(ru.RawQuery)
+	lq, lqErr := url.ParseQuery(lu.RawQuery)
 	if ru.Path != lu.Path {
 		if !s.evalPathSegmentsAt(context.Background(), fieldPath+".path", ru.Path, lu.Path, nil, opts, bindings) {
 			return false
 		}
 		matchedAny = true
 	}
-	if len(rq) != len(lq) {
-		return s.refuse(refuseMissingOrExtraKey, fieldPath+".query")
-	}
-	if !s.evalURLQueryMap(fieldPath+".query", rq, lq, opts, bindings) {
-		return false
-	}
-	if !mapsEqualURLValues(rq, lq) {
+	if rqErr != nil || lqErr != nil {
+		if !s.allowUnclear {
+			return false
+		}
+		s.noteUnclear(fieldPath+".query", "unparseable URL query")
+		s.addField(fieldPath+".query", ru.RawQuery)
 		matchedAny = true
+	} else {
+		if len(rq) != len(lq) {
+			return s.refuse(refuseMissingOrExtraKey, fieldPath+".query")
+		}
+		if !s.evalURLQueryMap(fieldPath+".query", rq, lq, opts, bindings) {
+			return false
+		}
+		if !mapsEqualURLValues(rq, lq) {
+			matchedAny = true
+		}
 	}
 	if ru.Fragment != lu.Fragment {
 		if !s.evalURLFragment(fieldPath+".fragment", ru.Fragment, lu.Fragment, opts, bindings) {
@@ -1952,7 +2005,10 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 		}
 		matchedAny = true
 	}
-	return matchedAny
+	if !matchedAny {
+		s.addField(fieldPath, "reordered")
+	}
+	return true
 }
 
 func mapsEqualURLValues(a, b url.Values) bool {
@@ -1972,6 +2028,10 @@ func (s *dynamicEvalState) evalURLQueryMap(fieldPath string, rq, lq url.Values, 
 	if len(rq) != len(lq) {
 		return s.refuse(refuseMissingOrExtraKey, fieldPath)
 	}
+	handledSigning, ok := s.evalPresignedQuerySubset(fieldPath, rq, lq, opts)
+	if !ok {
+		return false
+	}
 	keys := make([]string, 0, len(rq))
 	for k := range rq {
 		keys = append(keys, k)
@@ -1979,8 +2039,8 @@ func (s *dynamicEvalState) evalURLQueryMap(fieldPath string, rq, lq url.Values, 
 	sort.Strings(keys)
 	for _, k := range keys {
 		rv := rq[k]
-		lv, ok := lq[k]
-		if !ok {
+		lv, exists := lq[k]
+		if !exists {
 			return s.refuse(refuseMissingOrExtraKey, fieldPath+"."+k)
 		}
 		if len(rv) != len(lv) {
@@ -1989,10 +2049,13 @@ func (s *dynamicEvalState) evalURLQueryMap(fieldPath string, rq, lq url.Values, 
 		if slices.Equal(rv, lv) {
 			continue
 		}
+		lk := strings.ToLower(k)
+		if handledSigning[lk] {
+			continue
+		}
 		// Only cloud-specific signing parameters (x-amz-*, x-goog-*, skoid,
 		// sktid) that actually changed without companion signing params refuse;
 		// plain "sig" goes to dynamicval.
-		lk := strings.ToLower(k)
 		if isStrictCloudSigningQueryKey(lk) {
 			return s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
 		}
@@ -2423,7 +2486,10 @@ func (s *dynamicEvalState) evalBodyByMediaType(
 		}
 		return s.markUnclear(prefix, "binary request body")
 	case isBinaryBody(mt, recBytes) != isBinaryBody(mt, liveBytes):
-		return s.refuse(refusePathShape, prefix)
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unknown request body framing")
 	case isTextMediaType(mt) || (mt == "" && isUTF8Text(recBytes) && isUTF8Text(liveBytes)):
 		return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
 	default:
@@ -2474,14 +2540,61 @@ func (s *dynamicEvalState) evalEmbeddedHTTPPart(prefix string, recBytes, liveByt
 			return false
 		}
 	}
-	rq, lq := rReq.url.Query(), lReq.url.Query()
-	if !mapsEqualURLValues(rq, lq) {
+	rq, rqErr := url.ParseQuery(rReq.url.RawQuery)
+	lq, lqErr := url.ParseQuery(lReq.url.RawQuery)
+	if rqErr != nil || lqErr != nil {
+		if !s.allowUnclear {
+			return false
+		}
+		s.noteUnclear(prefix+".query", "unparseable embedded HTTP query")
+		s.addField(prefix+".query", rReq.url.RawQuery)
+	} else if !mapsEqualURLValues(rq, lq) {
 		if !s.evalURLQueryMap(prefix+".query", rq, lq, opts, bindings) {
 			return false
 		}
 	}
-	if !bytes.Equal(rReq.body, lReq.body) {
-		if !s.evalBodyByMediaType(prefix+".body", rReq.header.Get("Content-Type"), rReq.body, lReq.header.Get("Content-Type"), lReq.body, nil, opts, bindings) {
+	// Enforce inner request-meaning headers just like strict_multipart.go.
+	recSem := make(map[string]string)
+	for hk, vs := range rReq.header {
+		lk := strings.ToLower(hk)
+		if innerSemanticHeader(lk) {
+			recSem[lk] = strings.Join(vs, ",")
+		}
+	}
+	liveSem := make(map[string][]string)
+	for hk, vs := range lReq.header {
+		lk := strings.ToLower(hk)
+		if innerSemanticHeader(lk) {
+			liveSem[lk] = append(liveSem[lk], vs...)
+		}
+	}
+	semNames := make(map[string]bool, len(recSem)+len(liveSem))
+	for name := range recSem {
+		semNames[name] = true
+	}
+	for name := range liveSem {
+		semNames[name] = true
+	}
+	for _, name := range sortedNames(semNames) {
+		rv, inRec := recSem[name]
+		lvs, inLive := liveSem[name]
+		switch {
+		case inRec && !inLive, !inRec && inLive:
+			return s.refuse(refuseMeaningHeader, prefix+".header."+name)
+		case !sameHeaderValue(name, rv, lvs):
+			if name == "x-amz-copy-source" {
+				if !s.evalCopySourceHeader(context.Background(), rv, strings.Join(lvs, ","), opts, bindings) {
+					return false
+				}
+			} else {
+				return s.refuse(refuseMeaningHeader, prefix+".header."+name)
+			}
+		}
+	}
+	recBody := bytes.TrimRight(rReq.body, "\r\n")
+	liveBody := bytes.TrimRight(lReq.body, "\r\n")
+	if !bytes.Equal(recBody, liveBody) {
+		if !s.evalBodyByMediaType(prefix+".body", rReq.header.Get("Content-Type"), recBody, lReq.header.Get("Content-Type"), liveBody, nil, opts, bindings) {
 			return false
 		}
 	}
@@ -2597,7 +2710,6 @@ func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *str
 				ctx:             s.ctx,
 				allowUnclear:    s.allowUnclear,
 				inPairProbe:     true,
-				redactedNoise:   s.redactedNoise,
 				inNestedText:    s.inNestedText,
 				nestedJSONDepth: s.nestedJSONDepth,
 			}
@@ -2828,7 +2940,6 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				ctx:             s.ctx,
 				allowUnclear:    s.allowUnclear,
 				inPairProbe:     true,
-				redactedNoise:   s.redactedNoise,
 				inNestedText:    s.inNestedText,
 				nestedJSONDepth: s.nestedJSONDepth,
 			}
@@ -3043,7 +3154,6 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				ctx:             s.ctx,
 				allowUnclear:    s.allowUnclear,
 				inPairProbe:     true,
-				redactedNoise:   s.redactedNoise,
 				inNestedText:    s.inNestedText,
 				nestedJSONDepth: s.nestedJSONDepth,
 			}
@@ -3145,7 +3255,7 @@ func (s *dynamicEvalState) partitionJSONObjectsByAnchorKey(
 	// deterministically, skipping keys covered by noise/learned/redaction.
 	candKeys := make([]string, 0, len(firstMap))
 	for fk, fv := range firstMap {
-		if !isScalar(fv) {
+		if !isScalar(fv) || isTimestampLikeString(scalarText(fv)) {
 			continue
 		}
 		if k != nil {
@@ -3518,7 +3628,7 @@ func extractEmbeddedURLs(text string) []string {
 	for i < len(text) {
 		idxHTTP := strings.Index(text[i:], "http://")
 		idxHTTPS := strings.Index(text[i:], "https://")
-		idx := -1
+		var idx int
 		switch {
 		case idxHTTP >= 0 && idxHTTPS >= 0:
 			if idxHTTP < idxHTTPS {

@@ -566,20 +566,20 @@ func TestStrictHTTP_RealMockManager_BinaryBodyAndMultipartBinaryPart(t *testing.
 			t.Fatalf("UTF-8 text body with different content must stay refused, got 200")
 		}
 
-		// Asymmetric refusal: recorded non-UTF-8 binary vs live valid UTF-8 text
-		// MUST be refused (proves live-side !utf8.Valid check is enforced).
+		// Asymmetric application/octet-stream payloads (for example small
+		// protobuf messages where one payload happens to be valid UTF-8 and
+		// another contains non-UTF-8 bytes) are unknown framing -> Unclear
+		// (served with a notice rather than refused).
 		mRecBin := makeExactHTTPMock("bin-vs-utf8", http.MethodPost, "files.local", "/v1/asym-rec-bin", "application/octet-stream", zipRec1, `{"id":4}`, t0.Add(4*time.Second))
 		mmAsym1 := stageExactTestMM(t, "t-asym-1", []*models.Mock{mRecBin}, t0)
-		if sAsym1, _ := sendRawHTTPWithBody(t, h, mmAsym1, makeRawHTTPRequest(http.MethodPost, "files.local", "/v1/asym-rec-bin", "application/octet-stream", "valid utf8 live body")); sAsym1 == http.StatusOK {
-			t.Fatalf("recorded binary vs live UTF-8 text must be refused, got 200")
+		if sAsym1, bAsym1 := sendRawHTTPWithBody(t, h, mmAsym1, makeRawHTTPRequest(http.MethodPost, "files.local", "/v1/asym-rec-bin", "application/octet-stream", "valid utf8 live body")); sAsym1 != http.StatusOK || bAsym1 != `{"id":4}` {
+			t.Fatalf("recorded octet-stream binary vs live UTF-8 must be served as unclear, got status=%d body=%q", sAsym1, bAsym1)
 		}
 
-		// Asymmetric refusal: recorded valid UTF-8 text vs live non-UTF-8 binary
-		// MUST be refused (proves recorded-side !utf8.Valid check is enforced).
 		mRecUTF8 := makeExactHTTPMock("utf8-vs-bin", http.MethodPost, "files.local", "/v1/asym-rec-utf8", "application/octet-stream", "valid utf8 recorded body", `{"id":5}`, t0.Add(5*time.Second))
 		mmAsym2 := stageExactTestMM(t, "t-asym-2", []*models.Mock{mRecUTF8}, t0)
-		if sAsym2, _ := sendRawHTTPWithBody(t, h, mmAsym2, makeRawHTTPRequest(http.MethodPost, "files.local", "/v1/asym-rec-utf8", "application/octet-stream", zipLiveNew)); sAsym2 == http.StatusOK {
-			t.Fatalf("recorded UTF-8 text vs live binary must be refused, got 200")
+		if sAsym2, bAsym2 := sendRawHTTPWithBody(t, h, mmAsym2, makeRawHTTPRequest(http.MethodPost, "files.local", "/v1/asym-rec-utf8", "application/octet-stream", zipLiveNew)); sAsym2 != http.StatusOK || bAsym2 != `{"id":5}` {
+			t.Fatalf("recorded octet-stream UTF-8 vs live binary must be served as unclear, got status=%d body=%q", sAsym2, bAsym2)
 		}
 	})
 

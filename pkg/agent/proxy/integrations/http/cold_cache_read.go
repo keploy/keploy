@@ -59,6 +59,9 @@ func (h *HTTP) tryColdCacheRead(
 	liveDest := liveDestination(ctx, input)
 	var winner *models.Mock
 	var winnerCand integrations.ColdCacheCandidate
+	var maskedWinner *models.Mock
+	var maskedWinnerCand integrations.ColdCacheCandidate
+	unmaskedOtherLogin := false
 	loadFailed := false
 
 	set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
@@ -74,24 +77,40 @@ func (h *HTTP) tryColdCacheRead(
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil {
 			return true
 		}
-		if !coldCacheCandidateAllowed(m) {
-			return true
-		}
 		if !sameDestination(liveDest, recordedDestination(m)) {
 			return true
 		}
-		if !coldCacheCredentialHeadersEqual(m.Spec.HTTPReq.Header, input.header) {
+		if coldCacheCandidateAllowed(m) {
+			if coldCacheCredentialHeadersEqual(m.Spec.HTTPReq.Header, input.header) {
+				if strictFitsMock(ctx, input, liveDest, m, n) {
+					winner = m.ShallowCopy()
+					winnerCand = c
+					return false
+				}
+				return true
+			}
+			if strictFitsMock(ctx, input, liveDest, m, n) {
+				unmaskedOtherLogin = true
+			}
 			return true
 		}
-		if !strictFitsMock(ctx, input, liveDest, m, n) {
-			return true
+		if maskedWinner == nil && coldCacheMaskedLoginCandidateAllowed(m, n) &&
+			coldCacheCredentialHeadersMaskedMatch(m, m.Spec.HTTPReq.Header, input.header, n) &&
+			strictFitsMock(ctx, input, liveDest, m, n) {
+			maskedWinner = m.ShallowCopy()
+			maskedWinnerCand = c
 		}
-		winner = m.ShallowCopy()
-		winnerCand = c
-		return false
+		return true
 	})
 
-	if loadFailed || winner == nil {
+	if loadFailed {
+		return nil, false
+	}
+	if winner == nil && maskedWinner != nil && !unmaskedOtherLogin {
+		winner = maskedWinner
+		winnerCand = maskedWinnerCand
+	}
+	if winner == nil {
 		return nil, false
 	}
 	if restaged != nil && restaged() {
@@ -125,6 +144,74 @@ func coldCacheCandidateAllowed(m *models.Mock) bool {
 		return false
 	}
 	return !hasVariables(m) && !models.IsMessageDelivery(m) && !isOpenAtStop(m) && !isExpectContinueRefused(m) && !mockMadeWithPIIMasking(m) && len(m.Noise) == 0
+}
+
+// coldCacheMaskedLoginCandidateAllowed reports whether m is eligible for a
+// cold-cache read when secret masking masked a login/credential header (for
+// example Authorization: Bearer [REDACTED]) while leaving the request URL path,
+// query, and body unredacted.
+func coldCacheMaskedLoginCandidateAllowed(m *models.Mock, n strictNoise) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	if hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) {
+		return false
+	}
+	r := m.Spec.HTTPReq
+	if strings.Contains(r.URL, "[REDACTED]") || strings.Contains(r.Body, "[REDACTED]") {
+		return false
+	}
+	k := newStrictKnown(m, n, nil)
+	if len(m.Noise) > 0 && (pathHasRedactedSegment(m) || k.redacted(r.Body)) {
+		return false
+	}
+	for hk, hv := range r.Header {
+		if isColdCacheIdentityHeader(hk) && (strings.Contains(hv, "[REDACTED]") || k.redacted(hv)) {
+			return true
+		}
+	}
+	return false
+}
+
+// coldCacheCredentialHeadersMaskedMatch checks that all identity headers match
+// literally except those whose recorded value was masked by secret masking,
+// which match any non-empty live value for the same header.
+func coldCacheCredentialHeadersMaskedMatch(m *models.Mock, rec map[string]string, live http.Header, n strictNoise) bool {
+	k := newStrictKnown(m, n, nil)
+	recNorm := make(map[string]string)
+	for hk, v := range rec {
+		if isColdCacheIdentityHeader(hk) {
+			recNorm[strings.ToLower(strings.TrimSpace(hk))] = strings.TrimSpace(v)
+		}
+	}
+	liveNorm := make(map[string]string)
+	for hk, vals := range live {
+		if isColdCacheIdentityHeader(hk) {
+			liveNorm[strings.ToLower(strings.TrimSpace(hk))] = strings.TrimSpace(strings.Join(vals, ","))
+		}
+	}
+	if len(recNorm) != len(liveNorm) {
+		return false
+	}
+	anyMasked := false
+	for hk, rv := range recNorm {
+		lv, ok := liveNorm[hk]
+		if !ok {
+			return false
+		}
+		if rv == lv {
+			continue
+		}
+		if strings.Contains(rv, "[REDACTED]") || k.redacted(rv) {
+			if lv == "" {
+				return false
+			}
+			anyMasked = true
+			continue
+		}
+		return false
+	}
+	return anyMasked
 }
 
 func isColdCacheIdentityHeader(name string) bool {

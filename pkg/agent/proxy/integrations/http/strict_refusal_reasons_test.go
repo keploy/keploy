@@ -96,7 +96,7 @@ func TestRefusalsHaveAReason(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewSource(20261225))
-	const shapeCount = 10
+	const shapeCount = 13
 
 	for i := 0; i < totalSeeds; i++ {
 		uRec := mkUUID(rng)
@@ -165,6 +165,30 @@ func TestRefusalsHaveAReason(t *testing.T) {
 			recCS := map[string]string{"X-Amz-Copy-Source": "bucket/tmp/" + uRec + ".pdf?versionId=" + hRec}
 			liveCS := map[string]string{"X-Amz-Copy-Source": "bucket/tmp/" + uLive + ".pdf?versionId=" + hLive}
 			m, in, diffs = mkPair(nethttp.MethodPut, "/bucket/final/"+uRec+".pdf", "application/pdf", "%PDF-1.4\x00"+hRec, "/bucket/final/"+uLive+".pdf", "application/pdf", "%PDF-1.4\x00"+hLive, recCS, liveCS)
+		case 10: // Signed S3 download URL to fresh file name in JSON body
+			sigRec := fmt.Sprintf("%032x%032x", rng.Uint64(), rng.Uint64())
+			sigLive := fmt.Sprintf("%032x%032x", rng.Uint64(), rng.Uint64())
+			recURL := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+				uRec, recAt.Format("20060102"), recAt.Format("20060102T150405Z"), sigRec)
+			liveURL := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+				uLive, nowAt.Format("20060102"), nowAt.Format("20060102T150405Z"), sigLive)
+			recB, _ := json.Marshal(map[string]string{"download_url": recURL})
+			liveB, _ := json.Marshal(map[string]string{"download_url": liveURL})
+			m, in, diffs = mkPair(nethttp.MethodPost, "/v1/notify", "application/json", string(recB), "/v1/notify", "application/json", string(liveB), nil, nil)
+		case 11: // Reordered URL query params + prose ending in " elements"
+			recB, _ := json.Marshal(map[string]string{
+				"link": "https://app.example.com/items?a=1&b=2",
+				"text": fmt.Sprintf("Indexed %d elements", 100+(i%500)),
+			})
+			liveB, _ := json.Marshal(map[string]string{
+				"link": "https://app.example.com/items?b=2&a=1",
+				"text": fmt.Sprintf("Indexed %d elements", 101+((i+7)%500)),
+			})
+			m, in, diffs = mkPair(nethttp.MethodPost, "/v1/index-report", "application/json", string(recB), "/v1/index-report", "application/json", string(liveB), nil, nil)
+		case 12: // Small protobuf octet-stream (one side UTF-8, one side binary)
+			recB := fmt.Sprintf("\x08%c\x12\x04test", byte(1+(i%120)))
+			liveB := fmt.Sprintf("\x08\xff\xfe\x12\x04test%c", byte(0x80+(i%120)))
+			m, in, diffs = mkPair(nethttp.MethodPost, "/v1/pb", "application/octet-stream", recB, "/v1/pb", "application/octet-stream", liveB, nil, nil)
 		}
 
 		if len(diffs) == 0 {
@@ -293,6 +317,26 @@ func TestRefusalsHaveAReason(t *testing.T) {
 				wantReason dynRefusalReason
 				wantPlace  string
 			}{"meaning_header_range", m, in, diffs, refuseMeaningHeader, "header.range"}
+		}(),
+		func() struct {
+			name       string
+			m          *models.Mock
+			in         *req
+			diffs      []strictField
+			wantReason dynRefusalReason
+			wantPlace  string
+		} {
+			m, in, diffs := mkPair(nethttp.MethodGet, "/v1/orders", "", "", "/v1/orders", "", "", nil, nil)
+			in.method = nethttp.MethodPost
+			diffs = strictDiff(ctx, in, liveDestination(ctx, in), m, n)
+			return struct {
+				name       string
+				m          *models.Mock
+				in         *req
+				diffs      []strictField
+				wantReason dynRefusalReason
+				wantPlace  string
+			}{"method_mismatch", m, in, diffs, refuseMethod, "method"}
 		}(),
 		func() struct {
 			name       string

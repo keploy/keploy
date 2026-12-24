@@ -1276,9 +1276,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// it, as from the read below (strictIndexed); a miss, and a call a
 		// recording with variables answers but cannot serve (an answered
 		// stateful walk, a refused render or bind), reads the store.
-		var indexedNoFitsGen uint64
+		var indexedNoFitsGen, indexedNoConsumedGen uint64
 		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant && exactMatch && base != nil && !reread {
-			nextCtx, served, retry, noFitsGen, err := h.strictIndexedAdmit(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, true, &endTurn)
+			nextCtx, served, retry, noFitsGen, noConsumedGen, err := h.strictIndexedAdmit(ctx, input, mockDb, base, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, true, &endTurn)
 			ctx = nextCtx
 			if err != nil {
 				return false, nil, nil, err
@@ -1291,6 +1291,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				return true, served, nil, nil
 			}
 			indexedNoFitsGen = noFitsGen
+			indexedNoConsumedGen = noConsumedGen
 		}
 
 		// When outside a test and the store exposes OutsideTestPool(db, models.HTTP),
@@ -1821,12 +1822,14 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 			}
 			knownNoFits := false
+			knownNoConsumed := false
 			if indexedNoFitsGen != 0 && !envActive && !integrations.CallViewMoved(mockDb) {
 				if curGen, ok := integrations.StagingGenerationOf(mockDb, models.HTTP); ok && curGen == indexedNoFitsGen {
 					knownNoFits = true
+					knownNoConsumed = indexedNoConsumedGen == curGen
 				}
 			}
-			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, !fallbackOnly && !isDryMatch(matchCtx))
+			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, knownNoConsumed, !fallbackOnly && !isDryMatch(matchCtx))
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
 			}
@@ -1996,11 +1999,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// cannot pair. Try masked-path and dynamic-value matching on the full
 		// pool before declaring a miss.
 		if piiSuppressed {
+			piiStrict := h.newStrictNoiseFor(matchCtx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+			piiStrict.noiseStrict = schemaNoiseStrict
 			live := liveDestination(matchCtx, input)
-			if mpFits, mpOK, mpErr := strictMaskedPathUniqueFits(matchCtx, input, live, unfilteredMocks, own, strict); mpErr != nil {
+			if mpFits, mpOK, mpErr := strictMaskedPathUniqueFits(matchCtx, input, live, unfilteredMocks, own, piiStrict); mpErr != nil {
 				return false, nil, nil, mpErr
 			} else if mpOK {
-				mpServed, _, mpRetry, mpServeErr := h.strictServeMaskedPathFits(matchCtx, input, live, mpFits, own, mockDb, strict, statefulMocks)
+				mpServed, _, mpRetry, mpServeErr := h.strictServeMaskedPathFits(matchCtx, input, live, mpFits, own, mockDb, piiStrict, statefulMocks)
 				if errors.Is(mpServeErr, errClaimPreempted) {
 					return false, nil, nil, nil
 				}
@@ -2014,8 +2019,8 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					return true, mpServed, nil, nil
 				}
 			}
-			if !strict.noiseStrict {
-				dynServed, _, dynRetry, dynErr := h.strictDynamicValServe(matchCtx, input, live, unfilteredMocks, own, mockDb, strict, statefulMocks, nil, nil)
+			if !piiStrict.noiseStrict {
+				dynServed, _, dynRetry, dynErr := h.strictDynamicValServe(matchCtx, input, live, unfilteredMocks, own, mockDb, piiStrict, statefulMocks, nil, nil)
 				if errors.Is(dynErr, errClaimPreempted) {
 					return false, nil, nil, nil
 				}

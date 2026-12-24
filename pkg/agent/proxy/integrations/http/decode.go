@@ -831,7 +831,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
 					}
 				}
-				if !ok && exactForCall && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
+				if !ok && (exactForCall || httpExactMatchingSuppressed(db)) && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
 					if cc, hit := h.tryColdCacheRead(reqCtx, input, request, db, headerNoise, bodyNoise, urlNoise, diag, lmiss, restaged); hit {
 						stub, ok, diag, lmiss, repeat = cc, true, nil, nil, true
 					}

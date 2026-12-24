@@ -1,10 +1,14 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"sync"
@@ -12,6 +16,7 @@ import (
 	"time"
 
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -484,4 +489,292 @@ func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("post_array_two_orders_called_same_order_twice_serves_both", func(t *testing.T) {
+		m1 := makeDynHTTPMock("batch-arr-1", http.MethodPost, "users.local", "/v1/batch", "application/json", `{"ids":[1,2,3]}`, `{"batch":1}`, recAt)
+		m2 := makeDynHTTPMock("batch-arr-2", http.MethodPost, "users.local", "/v1/batch", "application/json", `{"ids":[3,2,1]}`, `{"batch":2}`, recAt.Add(time.Millisecond))
+		mm := stageFilledDynamicMM(t, "tc-batch-arr-orders", []*models.Mock{m1, m2}, recAt)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "users.local", "/v1/batch", "application/json", `{"ids":[1,2,3]}`, nil)); st != http.StatusOK || b != `{"batch":1}` {
+			t.Fatalf("call 1 [1,2,3]: status=%d body=%q, want 200 batch:1", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "users.local", "/v1/batch", "application/json", `{"ids":[1,2,3]}`, nil)); st != http.StatusOK || b != `{"batch":2}` {
+			t.Fatalf("call 2 [1,2,3] must use unused reordered recording: status=%d body=%q, want 200 batch:2", st, b)
+		}
+	})
+
+	t.Run("repeated_equal_write_uses_unused_own_appmade_timestamp_and_refuses_single_or_unclear", func(t *testing.T) {
+		// Two writes recorded at :01 and :02, both sent in the same second (:01) -> 1, 2.
+		ts1 := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Second)
+		ts2 := ts1.Add(time.Second)
+		mT1 := makeDynHTTPMock("write-ts-1", http.MethodPost, "events.local", "/v1/events", "application/json",
+			fmt.Sprintf(`{"at":%q,"kind":"click"}`, ts1.Format(time.RFC3339)), `{"ev":1}`, ts1)
+		mT2 := makeDynHTTPMock("write-ts-2", http.MethodPost, "events.local", "/v1/events", "application/json",
+			fmt.Sprintf(`{"at":%q,"kind":"click"}`, ts2.Format(time.RFC3339)), `{"ev":2}`, ts2)
+		mmTS := stageFilledDynamicMM(t, "tc-write-ts-pair", []*models.Mock{mT1, mT2}, ts1)
+
+		sameSecondReq := makeRawReq(http.MethodPost, "events.local", "/v1/events", "application/json",
+			fmt.Sprintf(`{"at":%q,"kind":"click"}`, ts1.Format(time.RFC3339)), nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmTS, sameSecondReq); st != http.StatusOK || b != `{"ev":1}` {
+			t.Fatalf("write call 1 (:01): status=%d body=%q, want 200 ev:1", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmTS, sameSecondReq); st != http.StatusOK || b != `{"ev":2}` {
+			t.Fatalf("write call 2 (:01) must use unused own :02 recording: status=%d body=%q, want 200 ev:2", st, b)
+		}
+		// Third write with no unused own recording left must be refused.
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmTS, sameSecondReq); st == http.StatusOK {
+			t.Fatalf("write call 3 (recorded twice) must be refused, got 200 body=%q", b)
+		}
+
+		// Write recorded once and sent twice must be refused on the second call.
+		mOnce := makeDynHTTPMock("write-once", http.MethodPost, "events.local", "/v1/once", "application/json", `{"op":"charge","amount":50}`, `{"charged":1}`, recAt)
+		mmOnce := stageFilledDynamicMM(t, "tc-write-once", []*models.Mock{mOnce}, recAt)
+		onceReq := makeRawReq(http.MethodPost, "events.local", "/v1/once", "application/json", `{"op":"charge","amount":50}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmOnce, onceReq); st != http.StatusOK || b != `{"charged":1}` {
+			t.Fatalf("single write call 1: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmOnce, onceReq); st == http.StatusOK {
+			t.Fatalf("single write call 2 must be refused, got 200 body=%q", b)
+		}
+	})
+
+	t.Run("secret_masked_login_startup_and_cross_test_reads_served", func(t *testing.T) {
+		mStartMasked := makeDynHTTPMock("startup-masked-login", http.MethodGet, "auth.local", "/v1/config", "", "", `{"cfg":"ok"}`, recAt.Add(-time.Minute))
+		mStartMasked.Spec.HTTPReq.Header["Authorization"] = "Bearer [REDACTED]"
+		mStartMasked.Spec.Metadata = map[string]string{"keployPII": "v1:1", "keployPIIFields": "header.authorization"}
+
+		mOtherTestMasked := makeDynHTTPMock("other-test-masked-login", http.MethodGet, "auth.local", "/v1/profile", "", "", `{"profile":"ok"}`, recAt.Add(2*time.Second))
+		mOtherTestMasked.Spec.HTTPReq.Header["Authorization"] = "Bearer [REDACTED]"
+		mOtherTestMasked.Spec.Metadata = map[string]string{"keployPII": "v1:1", "keployPIIFields": "header.authorization"}
+
+		mOwnHealth := makeDynHTTPMock("own-health", http.MethodGet, "auth.local", "/v1/health", "", "", `{"ok":true}`, recAt.Add(15*time.Second))
+
+		disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		for _, m := range []*models.Mock{mStartMasked, mOtherTestMasked, mOwnHealth} {
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add(%s): %v", m.Name, err)
+			}
+		}
+		disk.Finalize()
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-other-masked", Start: recAt, End: recAt.Add(8 * time.Second)},
+			{TestCase: "tc-masked-login", Start: recAt.Add(10 * time.Second), End: recAt.Add(20 * time.Second)},
+		})
+		mm.SetColdCacheSource(disk.RangeKeysMeta)
+		mm.SetColdCacheOwners(map[string]string{
+			mOtherTestMasked.Name: "tc-other-masked",
+			mOwnHealth.Name:       "tc-masked-login",
+		}, []string{"tc-other-masked", "tc-masked-login"}, nil, false)
+		mm.SetMocksWithWindow([]*models.Mock{mOwnHealth}, []*models.Mock{mStartMasked}, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactWorker([]string{mStartMasked.Name})
+		mm.ServeExactTest("tc-masked-login", []*models.Mock{mOwnHealth})
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "auth.local", "/v1/config", "", "", map[string]string{"Authorization": "Bearer live-secret-token-a"})); st != http.StatusOK || b != `{"cfg":"ok"}` {
+			t.Fatalf("secret-masked startup read must be served: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "auth.local", "/v1/profile", "", "", map[string]string{"Authorization": "Bearer live-secret-token-b"})); st != http.StatusOK || b != `{"profile":"ok"}` {
+			t.Fatalf("secret-masked read from another test must be served: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("three_simultaneous_parallel_get_d1_d1_d2", func(t *testing.T) {
+		m1 := makeDynHTTPMock("par3-d1", http.MethodGet, "fx.local", "/rates?date=2026-11-24", "", "", `{"rate":1}`, recAt)
+		m2 := makeDynHTTPMock("par3-d2", http.MethodGet, "fx.local", "/rates?date=2026-11-25", "", "", `{"rate":2}`, recAt.Add(time.Millisecond))
+		mm := stageFilledDynamicMM(t, "tc-par3-d1d1d2", []*models.Mock{m1, m2}, recAt)
+
+		start := make(chan struct{})
+		type res struct {
+			st   int
+			body string
+		}
+		out := make([]res, 3)
+		urls := []string{"/rates?date=2026-11-24", "/rates?date=2026-11-24", "/rates?date=2026-11-25"}
+		var wg sync.WaitGroup
+		for i := 0; i < 3; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "fx.local", urls[idx], "", "", nil))
+				out[idx] = res{st: st, body: b}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if out[0].st != http.StatusOK || out[0].body != `{"rate":1}` {
+			t.Fatalf("simultaneous d1 #1: got status=%d body=%q, want 200 rate:1", out[0].st, out[0].body)
+		}
+		if out[1].st != http.StatusOK || out[1].body != `{"rate":1}` {
+			t.Fatalf("simultaneous d1 #2: got status=%d body=%q, want 200 rate:1", out[1].st, out[1].body)
+		}
+		if out[2].st != http.StatusOK || out[2].body != `{"rate":2}` {
+			t.Fatalf("simultaneous d2: got status=%d body=%q, want 200 rate:2", out[2].st, out[2].body)
+		}
+	})
+}
+
+func TestStrictHTTP_SignedBodyURLReorderedQueryEmbeddedHeadersAndEnvCopySource(t *testing.T) {
+	recAt := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	core, logs := observer.New(zap.InfoLevel)
+	h := httpint.New(zap.New(core))
+
+	const (
+		recUUID  = "11111111-1111-4111-8111-111111111111"
+		liveUUID = "22222222-2222-4222-8222-222222222222"
+		recSig   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		liveSig  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	nowAt := time.Now().UTC().Truncate(time.Second)
+	// 1. Signed download URL in JSON body pointing to a fresh UUID filename.
+	recSigned := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+		recUUID, recAt.Format("20060102"), recAt.Format("20060102T150405Z"), recSig)
+	liveSigned := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+		liveUUID, nowAt.Format("20060102"), nowAt.Format("20060102T150405Z"), liveSig)
+	badPathSigned := fmt.Sprintf("https://bucket.s3.amazonaws.com/invoices/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+		liveUUID, nowAt.Format("20060102"), nowAt.Format("20060102T150405Z"), liveSig)
+	badExpSigned := fmt.Sprintf("https://bucket.s3.amazonaws.com/exports/%s.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%%2F%s%%2Fus-east-1%%2Fs3%%2Faws4_request&X-Amz-Date=%s&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=%s",
+		liveUUID, nowAt.Format("20060102"), nowAt.Format("20060102T150405Z"), liveSig)
+	mSigned := makeDynHTTPMock("signed-fresh-file", http.MethodPost, "hooks.local", "/v1/send-link", "application/json",
+		fmt.Sprintf(`{"url":%q}`, recSigned), fmt.Sprintf(`{"file":"%s.pdf"}`, recUUID), recAt)
+
+	// 2. Reordered URL query params + prose ending in " elements" + callback host.
+	mReorderedURL := makeDynHTTPMock("reordered-url-query", http.MethodPost, "hooks.local", "/v1/reordered-url", "application/json",
+		`{"link":"https://app.example.com/items?a=1&b=2","text":"Indexed 120 elements"}`, `{"ok":"reordered"}`, recAt.Add(time.Second))
+	mCallbackHost := makeDynHTTPMock("callback-host", http.MethodPost, "hooks.local", "/v1/callback", "application/json",
+		`{"callback":"https://10.0.1.5:8080/hook"}`, `{"ok":"cb"}`, recAt.Add(2*time.Second))
+	mPublicCallback := makeDynHTTPMock("public-callback-host", http.MethodPost, "hooks.local", "/v1/public-callback", "application/json",
+		`{"callback":"https://hooks.stripe.com/cb"}`, `{"ok":"pub"}`, recAt.Add(2500*time.Millisecond))
+
+	// 3. CopyObject percent-encoding equivalent X-Amz-Copy-Source (dynSame path, no nil panic).
+	mCopyEnc := makeDynHTTPMock("copy-enc", http.MethodPut, "s3.local", "/bucket/out.pdf", "", "", `{"copied":"enc"}`, recAt.Add(3*time.Second))
+	mCopyEnc.Spec.HTTPReq.Header["X-Amz-Copy-Source"] = "/bucket/my%20file.pdf"
+
+	// 4. multipart/mixed application/http batch with inner X-HTTP-Method-Override.
+	recBatch := "--batch1\r\nContent-Type: application/http\r\n\r\nPOST /v1/items/" + recUUID + " HTTP/1.1\r\nX-HTTP-Method-Override: PATCH\r\nContent-Type: application/json\r\n\r\n{\"v\":1}\r\n--batch1--\r\n"
+	liveBatchSameHdr := "--batch2\r\nContent-Type: application/http\r\n\r\nPOST /v1/items/" + liveUUID + " HTTP/1.1\r\nX-HTTP-Method-Override: PATCH\r\nContent-Type: application/json\r\n\r\n{\"v\":1}\r\n--batch2--\r\n"
+	liveBatchDiffHdr := "--batch2\r\nContent-Type: application/http\r\n\r\nPOST /v1/items/" + liveUUID + " HTTP/1.1\r\nX-HTTP-Method-Override: DELETE\r\nContent-Type: application/json\r\n\r\n{\"v\":1}\r\n--batch2--\r\n"
+	mBatch := makeDynHTTPMock("gcp-batch-hdr", http.MethodPost, "gcp.local", "/batch", "multipart/mixed; boundary=batch1", recBatch, `{"batch":"ok"}`, recAt.Add(4*time.Second))
+
+	mm := stageFilledDynamicMM(t, "tc-final-delta", []*models.Mock{mSigned, mReorderedURL, mCallbackHost, mPublicCallback, mCopyEnc, mBatch}, recAt)
+
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "hooks.local", "/v1/send-link", "application/json", fmt.Sprintf(`{"url":%q}`, badPathSigned), nil)); st == http.StatusOK {
+		t.Fatalf("signed URL with different static filename must be refused")
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "hooks.local", "/v1/send-link", "application/json", fmt.Sprintf(`{"url":%q}`, badExpSigned), nil)); st == http.StatusOK {
+		t.Fatalf("signed URL with changed X-Amz-Expires must be refused")
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "hooks.local", "/v1/send-link", "application/json", fmt.Sprintf(`{"url":%q}`, liveSigned), nil)); st != http.StatusOK || b != fmt.Sprintf(`{"file":"%s.pdf"}`, liveUUID) {
+		t.Fatalf("signed URL with fresh UUID filename must be served & echoed: status=%d body=%q", st, b)
+	}
+
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "hooks.local", "/v1/reordered-url", "application/json", `{"link":"https://app.example.com/items?b=2&a=1","text":"Indexed 125 elements"}`, nil)); st != http.StatusOK || b != `{"ok":"reordered"}` {
+		t.Fatalf("reordered URL query + 'elements' prose must be served: status=%d body=%q", st, b)
+	}
+
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "hooks.local", "/v1/public-callback", "application/json", `{"callback":"https://evil.other.com/cb"}`, nil)); st == http.StatusOK {
+		t.Fatalf("callback URL with different static public domain must be refused")
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "hooks.local", "/v1/callback", "application/json", `{"callback":"https://10.0.2.9:8080/hook"}`, nil)); st != http.StatusOK || b != `{"ok":"cb"}` {
+		t.Fatalf("callback URL with ephemeral private IP must be served: status=%d body=%q", st, b)
+	}
+
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/bucket/out.pdf", "", "", map[string]string{"X-Amz-Copy-Source": "/bucket/my file.pdf"})); st != http.StatusOK || b != `{"copied":"enc"}` {
+		t.Fatalf("percent-encoding equivalent X-Amz-Copy-Source must serve without panic: status=%d body=%q", st, b)
+	}
+
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "gcp.local", "/batch", "multipart/mixed; boundary=batch2", liveBatchDiffHdr, nil)); st == http.StatusOK {
+		t.Fatalf("multipart/mixed application/http batch with changed inner X-HTTP-Method-Override must be refused")
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "gcp.local", "/batch", "multipart/mixed; boundary=batch2", liveBatchSameHdr, nil)); st != http.StatusOK || b != `{"batch":"ok"}` {
+		t.Fatalf("multipart/mixed application/http batch with same inner meaning header must serve: status=%d body=%q", st, b)
+	}
+
+	// 5. Env-rewritten X-Amz-Copy-Source path segment must serve (not return false with no reason).
+	mCopyEnv := makeDynHTTPMock("copy-env", http.MethodPut, "s3.local", "/bucket/env.pdf", "", "", `{"copied":"env"}`, recAt.Add(5*time.Second))
+	mCopyEnv.Spec.HTTPReq.Header["X-Amz-Copy-Source"] = "/prod-bucket/file.pdf"
+	mmEnv := stageFilledDynamicMM(t, "tc-copy-env", []*models.Mock{mCopyEnv}, recAt)
+	envrewrite.Register(stubFinalEnvMatcher{}, nil)
+	t.Cleanup(func() { envrewrite.Register(nil, nil) })
+	envCtx := models.WithEnvRewrites(context.Background(), []models.EnvRewrite{
+		{Key: "BUCKET", Recorded: "prod-bucket", Replayed: "stage-bucket"},
+	})
+	app, agent := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.MockOutgoing(envCtx, agent, &models.ConditionalDstCfg{}, mmEnv, models.OutgoingOptions{})
+		_ = agent.Close()
+	}()
+	rawEnv := makeRawReq(http.MethodPut, "s3.local", "/bucket/env.pdf", "", "", map[string]string{"X-Amz-Copy-Source": "/stage-bucket/file.pdf"})
+	go func() { _, _ = app.Write(rawEnv) }()
+	resp, err := http.ReadResponse(bufio.NewReader(app), nil)
+	if err != nil {
+		_ = app.Close()
+		<-done
+		t.Fatalf("env-rewritten X-Amz-Copy-Source read response: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = app.Close()
+	<-done
+	if resp.StatusCode != http.StatusOK || string(bodyBytes) != `{"copied":"env"}` {
+		t.Fatalf("env-rewritten X-Amz-Copy-Source must serve: status=%d body=%q", resp.StatusCode, string(bodyBytes))
+	}
+
+	// 6. piiSuppressed fallback honors --mock-noise-strict.
+	mVault := makeDynHTTPMock("vault-pii-strict", http.MethodGet, "openbao.local", "/v1/[REDACTED]", "", "", `{"ok":"vault"}`, recAt.Add(6*time.Second))
+	mVault.Spec.Metadata = map[string]string{"keployPII": "v1:1", "keployPIIFields": "path"}
+	mDynAfter := makeDynHTTPMock("dyn-after-pii", http.MethodPost, "api.local", "/v1/events", "application/json", `{"id":"`+recUUID+`"}`, `{"ok":"ev"}`, recAt.Add(7*time.Second))
+	mmStrict := stageFilledDynamicMM(t, "tc-pii-noise-strict", []*models.Mock{mVault, mDynAfter}, recAt)
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmStrict, makeRawReq(http.MethodGet, "openbao.local", "/v1/secret-path", "", "", nil)); st != http.StatusOK || b != `{"ok":"vault"}` {
+		t.Fatalf("vault PII call 1: status=%d body=%q", st, b)
+	}
+	app2, agent2 := net.Pipe()
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- h.MockOutgoing(context.Background(), agent2, &models.ConditionalDstCfg{}, mmStrict, models.OutgoingOptions{SchemaNoiseStrict: true})
+		_ = agent2.Close()
+	}()
+	rawStrict := makeRawReq(http.MethodPost, "api.local", "/v1/events", "application/json", `{"id":"`+liveUUID+`"}`, nil)
+	go func() { _, _ = app2.Write(rawStrict) }()
+	resp2, err := http.ReadResponse(bufio.NewReader(app2), nil)
+	if err == nil {
+		_, _ = io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+	}
+	_ = app2.Close()
+	<-done2
+	if err == nil && resp2.StatusCode == http.StatusOK {
+		t.Fatalf("piiSuppressed fallback must respect SchemaNoiseStrict=true and not run dynamicval, got 200")
+	}
+
+	_ = logs.Len()
+}
+
+type stubFinalEnvMatcher struct{}
+
+func (stubFinalEnvMatcher) MatchValue(recorded, live string, rewrites []models.EnvRewrite) ([]string, bool) {
+	for _, r := range rewrites {
+		if r.Recorded == recorded && r.Replayed == live {
+			return []string{r.Key}, true
+		}
+	}
+	return nil, false
+}
+
+func (stubFinalEnvMatcher) MatchEmptied(string, []models.EnvRewrite) ([]string, bool) {
+	return nil, false
+}
+
+func (stubFinalEnvMatcher) MatchJSONBody([]byte, []byte, []models.EnvRewrite) bool {
+	return false
 }

@@ -274,27 +274,32 @@ func (l strictLook) variables(mockSpent func(string) bool, spent func(*models.Mo
 // unanswered recordings, then the tier's shared part) then the session read
 // (the test's unanswered recordings, then the tier's shared part less those).
 // livePrintFn lazily computes the call's body print (livePrint) when needed.
-func (l strictLook) candidates(ctx context.Context, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool), mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
+func (l strictLook) candidates(ctx context.Context, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool), mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, bool, error) {
 	ps, err := l.ix.positions(ctx, s, liveBody, livePrintFn)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if l.shared && l.singleOwned != nil && len(ps) == 0 {
 		if spent(l.singleOwned) {
-			return nil, nil
+			return nil, true, nil
 		}
-		return []*models.Mock{l.singleOwned, l.singleOwned}, nil
+		return []*models.Mock{l.singleOwned, l.singleOwned}, false, nil
 	}
+	spentSeen := false
 	var owned []*models.Mock
 	if l.shared {
 		// l.owned is the test's own the call may be already (strictOwned.at).
 		if l.singleOwned != nil {
-			if !spent(l.singleOwned) {
+			if spent(l.singleOwned) {
+				spentSeen = true
+			} else {
 				owned = []*models.Mock{l.singleOwned}
 			}
 		} else {
 			for _, m := range l.owned {
-				if !spent(m) {
+				if spent(m) {
+					spentSeen = true
+				} else {
 					owned = append(owned, m)
 				}
 			}
@@ -307,12 +312,13 @@ func (l strictLook) candidates(ctx context.Context, s strictSieve, liveBody []by
 		for ; i < len(ps) && (ps[i] < l.ix.split) == perTest; i++ {
 			m := l.ix.entries[ps[i]]
 			if mockSpent(m.Name) || spent(m) {
+				spentSeen = true
 				continue
 			}
 			out = append(out, m)
 		}
 	}
-	return out, nil
+	return out, spentSeen, nil
 }
 
 // spentReaderOf is db's account of the recordings a test kept for its
@@ -380,15 +386,15 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 			end()
 		}
 	}()
-	_, served, retry, _, err = h.strictIndexedAdmit(ctx, input, db, base, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, false, &end)
+	_, served, retry, _, _, err = h.strictIndexedAdmit(ctx, input, db, base, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, false, &end)
 	return served, retry, err
 }
 
-func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks, mayAdmit bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, noFitsGen uint64, err error) {
+func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks, mayAdmit bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, noFitsGen uint64, noConsumedGen uint64, err error) {
 	outCtx = ctx
 	owner, tells := db.(integrations.TestOwner)
 	if !tells {
-		return outCtx, nil, false, 0, nil
+		return outCtx, nil, false, 0, 0, nil
 	}
 	hasTurn := func() bool { return endTurn != nil && *endTurn != nil }
 	setTurn := func(turn context.Context, end func()) {
@@ -400,7 +406,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	if mayAdmit && !hasTurn() && int64(len(input.body)) > heavyCallBytes {
 		turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
 		if aErr != nil {
-			return outCtx, nil, false, 0, aErr
+			return outCtx, nil, false, 0, 0, aErr
 		}
 		setTurn(turn, end)
 	}
@@ -424,7 +430,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	}
 	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, input.body, livePrintFn)
 	if err != nil || !ok {
-		return outCtx, nil, false, 0, err
+		return outCtx, nil, false, 0, 0, err
 	}
 	own := owner.OwnedByOpenTest
 	ctx = context.WithValue(ctx, ownedKey{}, own)
@@ -432,7 +438,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	withVars := look.variables(mockSpent, spent)
 	if h.verifying() {
 		if err := verifyIndexedVariables(db, look.gen, withVars); err != nil {
-			return outCtx, nil, false, 0, err
+			return outCtx, nil, false, 0, 0, err
 		}
 	}
 	if len(withVars) > 0 {
@@ -440,7 +446,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			if weight := int64(len(input.body)) + recordedBytes(withVars, models.Method(input.method)); weight > heavyCallBytes {
 				turn, end, aErr := admit(ctx, input.client, weight)
 				if aErr != nil {
-					return outCtx, nil, false, 0, aErr
+					return outCtx, nil, false, 0, 0, aErr
 				}
 				setTurn(turn, end)
 			}
@@ -450,7 +456,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		// exactOnly does after a read: the bucket below is that comparison.
 		hits, _, err := h.variablePass(ctx, input, withVars, scope, headerNoise, userBodyNoise, urlNoise)
 		if err != nil {
-			return outCtx, nil, false, 0, err
+			return outCtx, nil, false, 0, 0, err
 		}
 		if len(hits) > 0 {
 			if hasURLRedaction() {
@@ -459,7 +465,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				if varMinSlots > 0 {
 					// Fall back to whole-pool variableStage so lower-slot plain
 					// mocks can preempt and ambiguous redacted hits fail closed.
-					return outCtx, nil, false, 0, nil
+					return outCtx, nil, false, 0, 0, nil
 				}
 			}
 			liveDest := liveDestination(ctx, input)
@@ -470,7 +476,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				if rollbackLogin != nil {
 					rollbackLogin()
 				}
-				return outCtx, nil, false, 0, nil
+				return outCtx, nil, false, 0, 0, nil
 			}
 			// The indexed look read no pool: the debug line of a bind
 			// reads the store's (storePlaces).
@@ -481,7 +487,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				if rollbackLogin != nil {
 					rollbackLogin()
 				}
-				return outCtx, nil, retry, 0, err
+				return outCtx, nil, retry, 0, 0, err
 			}
 			if commitCursor != nil {
 				commitCursor()
@@ -489,19 +495,19 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			if emitLoginNotice != nil {
 				emitLoginNotice(served)
 			}
-			return outCtx, served, false, 0, nil
+			return outCtx, served, false, 0, 0, nil
 		}
 	}
 	live := liveDestination(ctx, input)
-	cands, err := look.candidates(ctx, sieve, input.body, livePrintFn, mockSpent, spent)
+	cands, spentSeen, err := look.candidates(ctx, sieve, input.body, livePrintFn, mockSpent, spent)
 	if err != nil {
-		return outCtx, nil, false, 0, err
+		return outCtx, nil, false, 0, 0, err
 	}
 	if mayAdmit && !hasTurn() && len(cands) > 0 {
 		if weight := int64(len(input.body)) + recordedBytes(cands, models.Method(input.method)); weight > heavyCallBytes {
 			turn, end, aErr := admit(ctx, input.client, weight)
 			if aErr != nil {
-				return outCtx, nil, false, 0, aErr
+				return outCtx, nil, false, 0, 0, aErr
 			}
 			setTurn(turn, end)
 		}
@@ -518,7 +524,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	)
 	for _, m := range cands {
 		if ctx.Err() != nil {
-			return outCtx, nil, false, 0, ctx.Err()
+			return outCtx, nil, false, 0, 0, ctx.Err()
 		}
 		// Fast dedup: when we already found an open-test-owned non-cursor fit
 		// firstFit and a later candidate is also owned by the open test with
@@ -574,27 +580,30 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	}
 	if h.verifying() {
 		if err := verifyStrictIndexed(ctx, input, live, db, look.gen, fits, n); err != nil {
-			return outCtx, nil, false, 0, err
+			return outCtx, nil, false, 0, 0, err
 		}
 	}
 	if len(fits) == 0 {
 		if len(withVars) == 0 && !envActive && integrations.KeptGeneration(look.gen) {
 			noFitsGen = look.gen
+			if !look.shared && !spentSeen {
+				noConsumedGen = look.gen
+			}
 		}
-		return outCtx, nil, false, noFitsGen, nil
+		return outCtx, nil, false, noFitsGen, noConsumedGen, nil
 	}
 	if n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
 		// Under --mock-noise-detection, a previously learned reusable session mock
 		// for another user or host can satisfy strictFitsMock while the live
 		// caller's own unlearned recording needs noise detection. Fall through to
 		// strictServeKnown so same-host / exact-login noise-detect fits outrank it.
-		return outCtx, nil, false, 0, nil
+		return outCtx, nil, false, 0, 0, nil
 	}
 	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, db, n, statefulMocks)
 	if answered != nil {
-		return outCtx, nil, false, 0, err
+		return outCtx, nil, false, 0, 0, err
 	}
-	return outCtx, served, retry, 0, err
+	return outCtx, served, retry, 0, 0, err
 }
 
 // sameRecordedHTTPPlainRequest reports whether a and b have identical
