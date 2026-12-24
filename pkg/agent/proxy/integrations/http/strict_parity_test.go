@@ -1384,25 +1384,26 @@ func TestStreamJSONDiffsMasked_LargeBodyWithLearnedNoise(t *testing.T) {
 
 	t.Run("strict_matches_changed_learned_ts_and_refuses_1byte_tail", func(t *testing.T) {
 		inMatch := postCall("application/json", liveMatch)
-		if !strictFitsMock(context.Background(), inMatch, destination{}, m, n) {
+		dest := liveDestination(context.Background(), inMatch)
+		if !strictFitsMock(context.Background(), inMatch, dest, m, n) {
 			t.Fatal("expected strictFitsMock to match when only learned body.ts changed")
 		}
-		if diffs := strictDiff(context.Background(), inMatch, destination{}, m, n); len(diffs) != 0 {
+		if diffs := strictDiff(context.Background(), inMatch, dest, m, n); len(diffs) != 0 {
 			t.Fatalf("expected 0 strictDiff diffs when only learned body.ts changed, got %d", len(diffs))
 		}
 		inMut := postCall("application/json", liveMut)
-		if strictFitsMock(context.Background(), inMut, destination{}, m, n) {
+		if strictFitsMock(context.Background(), inMut, dest, m, n) {
 			t.Fatal("expected strictFitsMock to refuse 1-byte change in unmasked body.tail")
 		}
-		diffs := strictDiff(context.Background(), inMut, destination{}, m, n)
+		diffs := strictDiff(context.Background(), inMut, dest, m, n)
 		if len(diffs) != 1 || diffs[0].diff.Path != "body.tail" {
 			t.Fatalf("got diffs=%+v, want single diff on body.tail", diffs)
 		}
 		inType := postCall("application/json", liveTypeFlip)
-		if strictFitsMock(context.Background(), inType, destination{}, m, n) {
+		if strictFitsMock(context.Background(), inType, dest, m, n) {
 			t.Fatal("expected strictFitsMock to refuse type change on learned body.ts")
 		}
-		tDiffs := strictDiff(context.Background(), inType, destination{}, m, n)
+		tDiffs := strictDiff(context.Background(), inType, dest, m, n)
 		if len(tDiffs) != 1 || tDiffs[0].diff.Kind != models.DiffKindTypeChanged || tDiffs[0].diff.Path != "body.ts" {
 			t.Fatalf("type change on learned body.ts: got %+v, want DiffKindTypeChanged on body.ts", tDiffs)
 		}
@@ -1450,11 +1451,12 @@ func TestStrictCompare_BoolOnlyLargeEqualPrintReorderedKeysStreams(t *testing.T)
 	n := newHTTP().newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 
 	inSame := postCall("application/json", liveSame)
-	if !strictFitsMock(context.Background(), inSame, destination{}, m, n) {
+	dest := liveDestination(context.Background(), inSame)
+	if !strictFitsMock(context.Background(), inSame, dest, m, n) {
 		t.Fatal("expected >=1MiB reordered-key JSON to match under strictFitsMock")
 	}
 	inDiff := postCall("application/json", liveDiff)
-	if strictFitsMock(context.Background(), inDiff, destination{}, m, n) {
+	if strictFitsMock(context.Background(), inDiff, dest, m, n) {
 		t.Fatal("expected >=1MiB reordered-key JSON with changed value to be refused")
 	}
 }
@@ -1539,7 +1541,7 @@ func TestRedactLargeBody_OversizedKeyAndFormSecret(t *testing.T) {
 	if strings.Contains(outForm, "eyJhbGciOi") {
 		t.Fatalf("redactBody(>256KiB form) leaked JWT: %q", outForm[:min(len(outForm), 200)])
 	}
-	formSingleSecret := "blob=" + strings.Repeat("z", 300<<10) + jwt
+	formSingleSecret := "blob=" + strings.Repeat("z", 300<<10) + "+" + jwt
 	outSingle := redactBody(formSingleSecret, "application/x-www-form-urlencoded", redactedPlaces{})
 	if strings.Contains(outSingle, "eyJhbGciOi") || !strings.Contains(outSingle, valueRedacted) {
 		t.Fatalf("redactBody(>256KiB single form field with late JWT) failed to redact: %q", outSingle[:min(len(outSingle), 200)])
@@ -1575,8 +1577,9 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		h := newHTTP()
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		in := postCall("application/json", live)
+		dest := liveDestination(context.Background(), in)
 		measure("16MiB_learned_body_ts_strict", func() {
-			if !strictFitsMock(context.Background(), in, destination{}, m, n) {
+			if !strictFitsMock(context.Background(), in, dest, m, n) {
 				t.Fatal("16MiB learned body.ts failed to match")
 			}
 		})
@@ -1591,8 +1594,9 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		h := newHTTP()
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		in := postCall("application/json", live)
+		dest := liveDestination(context.Background(), in)
 		measure("64MiB_learned_body_ts_strict", func() {
-			if !strictFitsMock(context.Background(), in, destination{}, m, n) {
+			if !strictFitsMock(context.Background(), in, dest, m, n) {
 				t.Fatal("64MiB learned body.ts failed to match")
 			}
 		})
