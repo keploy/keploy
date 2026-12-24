@@ -572,7 +572,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			// serve the unused paired recording in recorded order (Door a)
 			// before treating the call as a repeat (Door b).
 			if entry.hasRec {
-				if paired := findPairedUnusedOwnMock(cands, testsOwn, entry.recKey); paired != nil {
+				if paired := findPairedUnusedOwnMock(cands, testsOwn, entry); paired != nil {
 					return paired, nil, false, false
 				}
 			}

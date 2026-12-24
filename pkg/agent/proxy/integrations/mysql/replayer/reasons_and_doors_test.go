@@ -1000,7 +1000,20 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		for i, want := range []string{"pending-1", "pending-2", "done-3", "done-3"} {
 			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveVA, mmA, dctx)
 			if err != nil || !ok || okInfo(r) != want {
-				t.Fatalf("row (a) read call %d = (%q, ok=%v, miss=%s, err=%v), want %q", i+1, okInfo(r), ok, miss, err, want)
+				t.Fatalf("row (a) query read call %d = (%q, ok=%v, miss=%s, err=%v), want %q", i+1, okInfo(r), ok, miss, err, want)
+			}
+		}
+		execJobSQL := "SELECT status FROM jobs WHERE id = ?"
+		execJobCtx := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: execJobSQL, 2: "INSERT INTO job_ticks (job_id, step) VALUES (?, 1)"}}
+		ea1 := mkTestMySQLExecMock(t, "p20a-er1", execJobSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: u}}, "ep-1", base.Add(1*time.Second), nil)
+		ea2 := mkTestMySQLExecMock(t, "p20a-er2", execJobSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: u}}, "ep-2", base.Add(2*time.Second), nil)
+		ea3 := mkTestMySQLExecMock(t, "p20a-er3", execJobSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: u}}, "ep-3", base.Add(3*time.Second), nil)
+		mmAE := makeExactTestMySQLManager(t, "p20-a-exec-read", []*models.Mock{ea1, ea2, ea3}, nil, []*models.Mock{ea1, ea2, ea3}, winStart, winEnd, base.Add(time.Minute))
+		liveVAE := liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: v}})
+		for i, want := range []string{"ep-1", "ep-2", "ep-3", "ep-3"} {
+			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveVAE, mmAE, execJobCtx)
+			if err != nil || !ok || okInfo(r) != want {
+				t.Fatalf("row (a) exec read call %d = (%q, ok=%v, miss=%s, err=%v), want %q", i+1, okInfo(r), ok, miss, err, want)
 			}
 		}
 		wa1 := mkTestMySQLQueryMock(t, "p20a-w1", fmt.Sprintf("INSERT INTO job_ticks (job_id, step) VALUES ('%s', 1)", u), "w-1", base.Add(1*time.Second), nil, nil)
@@ -1016,6 +1029,45 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		}
 		if _, ok4, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveVAW, mmAW, dctx); ok4 {
 			t.Fatal("row (a) 4th write must be refused")
+		}
+
+		// Mixed databaseUnknown=true + database=shop recordings (pooled conn + new conn):
+		// 3 polls by query and by EXECUTE = 1,2,3 (4th=3); dated write [unknown, shop] = 1,2,REFUSED.
+		unkMeta := map[string]string{"databaseUnknown": "true"}
+		shopMeta := map[string]string{"database": "shop"}
+		mu1 := mkTestMySQLQueryMock(t, "p20-unk-q1", fmt.Sprintf("SELECT status FROM jobs WHERE id = '%s'", u), "uq-1", base.Add(1*time.Second), unkMeta, nil)
+		mu2 := mkTestMySQLQueryMock(t, "p20-unk-q2", fmt.Sprintf("SELECT status FROM jobs WHERE id = '%s'", u), "uq-2", base.Add(2*time.Second), shopMeta, nil)
+		mu3 := mkTestMySQLQueryMock(t, "p20-unk-q3", fmt.Sprintf("SELECT status FROM jobs WHERE id = '%s'", u), "uq-3", base.Add(3*time.Second), shopMeta, nil)
+		mmUnkQ := makeExactTestMySQLManager(t, "p20-unk-q", []*models.Mock{mu1, mu2, mu3}, nil, []*models.Mock{mu1, mu2, mu3}, winStart, winEnd, base.Add(time.Minute))
+		for i, want := range []string{"uq-1", "uq-2", "uq-3", "uq-3"} {
+			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveVA, mmUnkQ, dctx)
+			if err != nil || !ok || okInfo(r) != want {
+				t.Fatalf("mixed [unknown,shop,shop] query poll %d = (%q, ok=%v, miss=%s, err=%v), want %q", i+1, okInfo(r), ok, miss, err, want)
+			}
+		}
+		eu1 := mkTestMySQLExecMock(t, "p20-unk-e1", execJobSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: u}}, "ue-1", base.Add(1*time.Second), nil)
+		eu1.Spec.Metadata["databaseUnknown"] = "true"
+		delete(eu1.Spec.Metadata, "database")
+		eu2 := mkTestMySQLExecMock(t, "p20-unk-e2", execJobSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: u}}, "ue-2", base.Add(2*time.Second), nil)
+		eu3 := mkTestMySQLExecMock(t, "p20-unk-e3", execJobSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: u}}, "ue-3", base.Add(3*time.Second), nil)
+		mmUnkE := makeExactTestMySQLManager(t, "p20-unk-e", []*models.Mock{eu1, eu2, eu3}, nil, []*models.Mock{eu1, eu2, eu3}, winStart, winEnd, base.Add(time.Minute))
+		for i, want := range []string{"ue-1", "ue-2", "ue-3", "ue-3"} {
+			r, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveVAE, mmUnkE, execJobCtx)
+			if err != nil || !ok || okInfo(r) != want {
+				t.Fatalf("mixed [unknown,shop,shop] exec poll %d = (%q, ok=%v, miss=%s, err=%v), want %q", i+1, okInfo(r), ok, miss, err, want)
+			}
+		}
+		d0Unk := base.Format("2006-01-02")
+		dp1Unk := base.AddDate(0, 0, 1).Format("2006-01-02")
+		wu1 := mkTestMySQLQueryMock(t, "p20-unk-w1", fmt.Sprintf("INSERT INTO daily_log (day) VALUES ('%s')", d0Unk), "uw-1", base.Add(1*time.Second), unkMeta, nil)
+		wu2 := mkTestMySQLQueryMock(t, "p20-unk-w2", fmt.Sprintf("INSERT INTO daily_log (day) VALUES ('%s')", d0Unk), "uw-2", base.Add(2*time.Second), shopMeta, nil)
+		mmUnkW := makeExactTestMySQLManager(t, "p20-unk-w", []*models.Mock{wu1, wu2}, nil, []*models.Mock{wu1, wu2}, winStart, winEnd, base.AddDate(0, 0, 1))
+		liveUnkW := liveQueryReq(fmt.Sprintf("INSERT INTO daily_log (day) VALUES ('%s')", dp1Unk))
+		ruw1, okuw1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveUnkW, mmUnkW, dctx)
+		ruw2, okuw2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveUnkW, mmUnkW, dctx)
+		_, okuw3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveUnkW, mmUnkW, dctx)
+		if !okuw1 || okInfo(ruw1) != "uw-1" || !okuw2 || okInfo(ruw2) != "uw-2" || okuw3 {
+			t.Fatalf("mixed [unknown,shop] dated write = (%q/%v, %q/%v, ok3=%v), want (uw-1, uw-2, false)", okInfo(ruw1), okuw1, okInfo(ruw2), okuw2, okuw3)
 		}
 
 		// (b) recorded u,w,u = 1,2,3; live v,x,v = 1,2,3 (read AND write).
@@ -1064,41 +1116,66 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 			t.Fatalf("row (c) write [D+1,D+1,D] = (%q/%v, ok2=%v, %q/%v), want (cw-1, false, cw-2)", okInfo(rCW1), okCW1, okCW2, okInfo(rCW3), okCW3)
 		}
 
-		// (d) two ranges/slices of one query (LIMIT/OFFSET): never repeats of each other.
-		qd1 := mkTestMySQLQueryMock(t, "p20d-1", "SELECT body FROM chunks WHERE file_id = 7 LIMIT 10 OFFSET 0", "slice-0", base.Add(1*time.Second), nil, nil)
-		qd2 := mkTestMySQLQueryMock(t, "p20d-2", "SELECT body FROM chunks WHERE file_id = 7 LIMIT 10 OFFSET 10", "slice-10", base.Add(2*time.Second), nil, nil)
+		// (d) two ranges/slices of one query with a drifted UUID (exercises live-key repeat path):
+		// OFFSET 0 and OFFSET 10 are never repeats of each other.
+		qd1 := mkTestMySQLQueryMock(t, "p20d-1", fmt.Sprintf("SELECT body FROM chunks WHERE file_id = '%s' LIMIT 10 OFFSET 0", u), "slice-0", base.Add(1*time.Second), nil, nil)
+		qd2 := mkTestMySQLQueryMock(t, "p20d-2", fmt.Sprintf("SELECT body FROM chunks WHERE file_id = '%s' LIMIT 10 OFFSET 10", u), "slice-10", base.Add(2*time.Second), nil, nil)
 		mmD := makeExactTestMySQLManager(t, "p20-d-ranges", []*models.Mock{qd1, qd2}, nil, []*models.Mock{qd1, qd2}, winStart, winEnd, base.Add(time.Minute))
-		rd1, okD1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT body FROM chunks WHERE file_id = 7 LIMIT 10 OFFSET 0"), mmD, dctx)
-		rd2, okD2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq("SELECT body FROM chunks WHERE file_id = 7 LIMIT 10 OFFSET 10"), mmD, dctx)
-		if !okD1 || okInfo(rd1) != "slice-0" || !okD2 || okInfo(rd2) != "slice-10" {
-			t.Fatalf("row (d) two ranges = (%q/%v, %q/%v), want (slice-0, slice-10)", okInfo(rd1), okD1, okInfo(rd2), okD2)
+		liveD0 := liveQueryReq(fmt.Sprintf("SELECT body FROM chunks WHERE file_id = '%s' LIMIT 10 OFFSET 0", v))
+		liveD10 := liveQueryReq(fmt.Sprintf("SELECT body FROM chunks WHERE file_id = '%s' LIMIT 10 OFFSET 10", v))
+		rd1, okD1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveD0, mmD, dctx)
+		rd2, okD2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveD10, mmD, dctx)
+		rd3, okD3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveD0, mmD, dctx)
+		rd4, okD4, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveD10, mmD, dctx)
+		if !okD1 || okInfo(rd1) != "slice-0" || !okD2 || okInfo(rd2) != "slice-10" || !okD3 || okInfo(rd3) != "slice-0" || !okD4 || okInfo(rd4) != "slice-10" {
+			t.Fatalf("row (d) two drifted ranges [0,10,0,10] = (%q/%v, %q/%v, %q/%v, %q/%v), want (slice-0, slice-10, slice-0, slice-10)",
+				okInfo(rd1), okD1, okInfo(rd2), okD2, okInfo(rd3), okD3, okInfo(rd4), okD4)
 		}
 
-		// (e) two users AND two databases on the same query (live key includes db + login user):
-		// user_a/db_a and user_b/db_b are never repeats of each other (read AND write).
-		qe1 := mkTestMySQLQueryMock(t, "p20e-r1", fmt.Sprintf("SELECT balance FROM accounts WHERE req_id = '%s'", u), "alice-bal", base.Add(1*time.Second), map[string]string{"database": "shop_a", "username": "alice"}, nil)
-		qe2 := mkTestMySQLQueryMock(t, "p20e-r2", fmt.Sprintf("SELECT balance FROM accounts WHERE req_id = '%s'", u), "bob-bal", base.Add(2*time.Second), map[string]string{"database": "shop_b", "username": "bob"}, nil)
-		mmE := makeExactTestMySQLManager(t, "p20-e-users", []*models.Mock{qe1, qe2}, nil, []*models.Mock{qe1, qe2}, winStart, winEnd, base.Add(time.Minute))
-		aliceCtx := &wire.DecodeContext{Database: "shop_a", Username: "alice"}
-		bobCtx := &wire.DecodeContext{Database: "shop_b", Username: "bob"}
+		// (e) two users on ONE database, AND one user on TWO databases (separately),
+		// proving BOTH user and database are independently part of the live key.
 		sameLiveQ := liveQueryReq(fmt.Sprintf("SELECT balance FROM accounts WHERE req_id = '%s'", v))
-		reA1, okEA1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmE, aliceCtx)
-		reB1, okEB1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmE, bobCtx)
-		reA2, okEA2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmE, aliceCtx)
-		reB2, okEB2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmE, bobCtx)
-		if !okEA1 || okInfo(reA1) != "alice-bal" || !okEB1 || okInfo(reB1) != "bob-bal" || !okEA2 || okInfo(reA2) != "alice-bal" || !okEB2 || okInfo(reB2) != "bob-bal" {
-			t.Fatalf("row (e) two users/dbs [A,B,A,B] = (%q/%v, %q/%v, %q/%v, %q/%v), want (alice-bal, bob-bal, alice-bal, bob-bal)",
-				okInfo(reA1), okEA1, okInfo(reB1), okEB1, okInfo(reA2), okEA2, okInfo(reB2), okEB2)
+
+		// (e1) Two users (alice vs bob) on the SAME database (shop):
+		eu1m := mkTestMySQLQueryMock(t, "p20e-u1", fmt.Sprintf("SELECT balance FROM accounts WHERE req_id = '%s'", u), "alice-only", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "alice"}, nil)
+		eu2m := mkTestMySQLQueryMock(t, "p20e-u2", fmt.Sprintf("SELECT balance FROM accounts WHERE req_id = '%s'", u), "bob-only", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "bob"}, nil)
+		mmEU := makeExactTestMySQLManager(t, "p20-e-two-users", []*models.Mock{eu1m, eu2m}, nil, []*models.Mock{eu1m, eu2m}, winStart, winEnd, base.Add(time.Minute))
+		aliceSameDB := &wire.DecodeContext{Database: "shop", Username: "alice"}
+		bobSameDB := &wire.DecodeContext{Database: "shop", Username: "bob"}
+		ruA1, okUA1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmEU, aliceSameDB)
+		ruB1, okUB1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmEU, bobSameDB)
+		ruA2, okUA2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmEU, aliceSameDB)
+		ruB2, okUB2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmEU, bobSameDB)
+		if !okUA1 || okInfo(ruA1) != "alice-only" || !okUB1 || okInfo(ruB1) != "bob-only" || !okUA2 || okInfo(ruA2) != "alice-only" || !okUB2 || okInfo(ruB2) != "bob-only" {
+			t.Fatalf("row (e1) two users same db [A,B,A,B] = (%q/%v, %q/%v, %q/%v, %q/%v), want (alice-only, bob-only, alice-only, bob-only)",
+				okInfo(ruA1), okUA1, okInfo(ruB1), okUB1, okInfo(ruA2), okUA2, okInfo(ruB2), okUB2)
 		}
-		we1 := mkTestMySQLQueryMock(t, "p20e-w1", fmt.Sprintf("INSERT INTO audit_log (day) VALUES ('%s')", d0), "wa-1", base.Add(1*time.Second), map[string]string{"database": "shop_a", "username": "alice"}, nil)
-		we2 := mkTestMySQLQueryMock(t, "p20e-w2", fmt.Sprintf("INSERT INTO audit_log (day) VALUES ('%s')", d0), "wb-1", base.Add(2*time.Second), map[string]string{"database": "shop_b", "username": "bob"}, nil)
+
+		// (e2) One user (alice) on TWO databases (shop_a vs shop_b):
+		ed1m := mkTestMySQLQueryMock(t, "p20e-d1", fmt.Sprintf("SELECT balance FROM accounts WHERE req_id = '%s'", u), "db-a-only", base.Add(1*time.Second), map[string]string{"database": "shop_a", "user": "alice"}, nil)
+		ed2m := mkTestMySQLQueryMock(t, "p20e-d2", fmt.Sprintf("SELECT balance FROM accounts WHERE req_id = '%s'", u), "db-b-only", base.Add(2*time.Second), map[string]string{"database": "shop_b", "user": "alice"}, nil)
+		mmED := makeExactTestMySQLManager(t, "p20-e-two-dbs", []*models.Mock{ed1m, ed2m}, nil, []*models.Mock{ed1m, ed2m}, winStart, winEnd, base.Add(time.Minute))
+		aliceDBA := &wire.DecodeContext{Database: "shop_a", Username: "alice"}
+		aliceDBB := &wire.DecodeContext{Database: "shop_b", Username: "alice"}
+		rdA1, okDA1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmED, aliceDBA)
+		rdB1, okDB1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmED, aliceDBB)
+		rdA2, okDA2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmED, aliceDBA)
+		rdB2, okDB2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameLiveQ, mmED, aliceDBB)
+		if !okDA1 || okInfo(rdA1) != "db-a-only" || !okDB1 || okInfo(rdB1) != "db-b-only" || !okDA2 || okInfo(rdA2) != "db-a-only" || !okDB2 || okInfo(rdB2) != "db-b-only" {
+			t.Fatalf("row (e2) one user two dbs [A,B,A,B] = (%q/%v, %q/%v, %q/%v, %q/%v), want (db-a-only, db-b-only, db-a-only, db-b-only)",
+				okInfo(rdA1), okDA1, okInfo(rdB1), okDB1, okInfo(rdA2), okDA2, okInfo(rdB2), okDB2)
+		}
+
+		// (e3) Write with two users on same DB: alice's write does not mark bob's write as a repeat.
+		we1 := mkTestMySQLQueryMock(t, "p20e-w1", fmt.Sprintf("INSERT INTO audit_log (day) VALUES ('%s')", d0), "wa-1", base.Add(1*time.Second), map[string]string{"database": "shop", "user": "alice"}, nil)
+		we2 := mkTestMySQLQueryMock(t, "p20e-w2", fmt.Sprintf("INSERT INTO audit_log (day) VALUES ('%s')", d0), "wb-1", base.Add(2*time.Second), map[string]string{"database": "shop", "user": "bob"}, nil)
 		mmEW := makeExactTestMySQLManager(t, "p20-e-users-w", []*models.Mock{we1, we2}, nil, []*models.Mock{we1, we2}, winStart, winEnd, dayDp1)
 		sameWriteQ := liveQueryReq(fmt.Sprintf("INSERT INTO audit_log (day) VALUES ('%s')", dp1))
-		rwA, okWA, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameWriteQ, mmEW, aliceCtx)
-		rwB, okWB, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameWriteQ, mmEW, bobCtx)
-		_, okWA2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameWriteQ, mmEW, aliceCtx)
+		rwA, okWA, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameWriteQ, mmEW, aliceSameDB)
+		rwB, okWB, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameWriteQ, mmEW, bobSameDB)
+		_, okWA2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), sameWriteQ, mmEW, aliceSameDB)
 		if !okWA || okInfo(rwA) != "wa-1" || !okWB || okInfo(rwB) != "wb-1" || okWA2 {
-			t.Fatalf("row (e) two users/dbs write [A,B,A] = (%q/%v, %q/%v, okA2=%v), want (wa-1, wb-1, false)", okInfo(rwA), okWA, okInfo(rwB), okWB, okWA2)
+			t.Fatalf("row (e3) two users same db write [A,B,A] = (%q/%v, %q/%v, okA2=%v), want (wa-1, wb-1, false)", okInfo(rwA), okWA, okInfo(rwB), okWB, okWA2)
 		}
 
 		// (f) same write/delivery recorded twice, sent twice -> both served, 3rd refused.

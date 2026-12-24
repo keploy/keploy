@@ -40,9 +40,11 @@ type liveConsumeEntry struct {
 }
 
 type mysqlLiveAnsweredEntry struct {
-	resp   *mysql.Response
-	recKey [32]byte
-	hasRec bool
+	resp    *mysql.Response
+	recKey  [32]byte
+	recDB   string
+	recUser string
+	hasRec  bool
 }
 
 // mysqlLiveAnsweredState tracks, for the currently active open test on one
@@ -132,6 +134,7 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 		return nil
 	}
 	recKey, hasRec := mysqlRecordedCallKey(mock)
+	recDB, recUser := mysqlRecordedDBAndUser(mock)
 	mockName := mock.Name
 	entry := &liveConsumeEntry{done: make(chan struct{})}
 	ifKey := liveInFlightKey{testKey: testKey, mockName: mockName}
@@ -188,9 +191,11 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 					}
 					if _, exists := st.byLiveKey[liveKey]; exists || len(st.byLiveKey) < maxLiveAnsweredPerTest {
 						st.byLiveKey[liveKey] = mysqlLiveAnsweredEntry{
-							resp:   resp,
-							recKey: recKey,
-							hasRec: hasRec,
+							resp:    resp,
+							recKey:  recKey,
+							recDB:   recDB,
+							recUser: recUser,
+							hasRec:  hasRec,
 						}
 					}
 					if len(st.spentMockLiveKey) < maxLiveAnsweredPerTest {
@@ -306,11 +311,14 @@ func hasMySQLLiveAnswered(mockDb integrations.MockMemDb, req mysql.Request, deco
 }
 
 // findPairedUnusedOwnMock returns the first unused own candidate in recorded
-// order whose recorded request fingerprint equals recKey. When a drifted live
-// value y already paired with recorded x, and the test recorded x more than
-// once, the remaining unused x recordings are served in recorded order before
-// Door (b) treats y as a repeat.
-func findPairedUnusedOwnMock(cands []*models.Mock, testsOwn func(*models.Mock) bool, recKey [32]byte) *models.Mock {
+// order whose recorded request fingerprint equals entry.recKey and whose
+// recorded database/user does not contradict entry (an unknown, absent, or
+// masked database/user fits any). When a drifted live value y already paired
+// with recorded x, and the test recorded x more than once (even across a
+// mid-stream connection with databaseUnknown=true and a newer connection with
+// database=shop), the remaining unused x recordings are served in recorded
+// order before Door (b) treats y as a repeat.
+func findPairedUnusedOwnMock(cands []*models.Mock, testsOwn func(*models.Mock) bool, entry mysqlLiveAnsweredEntry) *models.Mock {
 	for _, cand := range cands {
 		if cand == nil || len(cand.Spec.MySQLResponses) == 0 {
 			continue
@@ -318,7 +326,14 @@ func findPairedUnusedOwnMock(cands []*models.Mock, testsOwn func(*models.Mock) b
 		if testsOwn != nil && !testsOwn(cand) {
 			continue
 		}
-		if candKey, ok := mysqlRecordedCallKey(cand); ok && candKey == recKey {
+		if candKey, ok := mysqlRecordedCallKey(cand); ok && candKey == entry.recKey {
+			candDB, candUser := mysqlRecordedDBAndUser(cand)
+			if entry.recDB != "" && candDB != "" && entry.recDB != candDB {
+				continue
+			}
+			if entry.recUser != "" && candUser != "" && entry.recUser != candUser {
+				continue
+			}
 			return cand
 		}
 	}
@@ -352,31 +367,44 @@ func wasMySQLMockTakenByOtherLive(mockDb integrations.MockMemDb, req mysql.Reque
 	return taken && takenKey != liveKey
 }
 
+// mysqlRecordedDBAndUser extracts the known recorded database (lowercased) and
+// non-masked user (case-sensitive, matching MySQL username semantics and
+// cold_cache_mysql.go's user-before-username precedence). Unknown, absent, or
+// masked fields return "" so they pair with any known value.
+func mysqlRecordedDBAndUser(m *models.Mock) (dbName, userName string) {
+	if m == nil || m.Spec.Metadata == nil {
+		return "", ""
+	}
+	if !strings.EqualFold(strings.TrimSpace(m.Spec.Metadata["databaseUnknown"]), "true") {
+		dbName = strings.ToLower(strings.TrimSpace(m.Spec.Metadata["database"]))
+	}
+	u := strings.TrimSpace(m.Spec.Metadata["user"])
+	if u == "" {
+		u = strings.TrimSpace(m.Spec.Metadata["username"])
+	}
+	if u != "" && !isMaskedLoginUser(u, m.Noise) {
+		userName = u
+	}
+	return dbName, userName
+}
+
 // mysqlRecordedCallKey builds the canonical fingerprint of a recorded MySQL
-// mock's request using the same framing as mysqlLiveCallKey (including recorded
-// database metadata when known).
+// mock's command/SQL/parameters (database and user are compared separately in
+// findPairedUnusedOwnMock so databaseUnknown/absent metadata still pairs with
+// known database metadata).
 func mysqlRecordedCallKey(m *models.Mock) ([32]byte, bool) {
 	var zero [32]byte
 	if m == nil || len(m.Spec.MySQLRequests) == 0 {
 		return zero, false
 	}
-	var dbName, userName string
-	if m.Spec.Metadata != nil {
-		if !strings.EqualFold(strings.TrimSpace(m.Spec.Metadata["databaseUnknown"]), "true") {
-			dbName = strings.ToLower(strings.TrimSpace(m.Spec.Metadata["database"]))
-		}
-		if u := strings.TrimSpace(m.Spec.Metadata["username"]); u != "" && !isMaskedLoginUser(u, m.Noise) {
-			userName = strings.ToLower(u)
-		}
-	}
-	return mysqlCommandKey(m.Spec.MySQLRequests[0], nil, dbName, userName)
+	return mysqlCommandKey(m.Spec.MySQLRequests[0], nil, "", "")
 }
 
 // mysqlLiveCallKey builds a fixed-size collision-resistant fingerprint of the
 // LIVE MySQL command's semantic content, including connection database, login
-// user, command type, SQL identity, exact literal/parameter values, read query
-// attributes, schema, or send-long-data bytes. Two calls that differ in any of
-// these are never treated as repeats of each other.
+// user (case-sensitive), command type, SQL identity, exact literal/parameter
+// values, read query attributes, schema, or send-long-data bytes. Two calls
+// that differ in any of these are never treated as repeats of each other.
 func mysqlLiveCallKey(req mysql.Request, decodeCtx *wire.DecodeContext) ([32]byte, bool) {
 	var dbName, userName string
 	if decodeCtx != nil {
@@ -384,7 +412,7 @@ func mysqlLiveCallKey(req mysql.Request, decodeCtx *wire.DecodeContext) ([32]byt
 			dbName = strings.ToLower(strings.TrimSpace(decodeCtx.Database))
 		}
 		if !decodeCtx.UsernameUnknown {
-			userName = strings.ToLower(strings.TrimSpace(decodeCtx.Username))
+			userName = strings.TrimSpace(decodeCtx.Username)
 		}
 	}
 	return mysqlCommandKey(req, decodeCtx, dbName, userName)

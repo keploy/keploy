@@ -11,8 +11,9 @@ import (
 
 type fakeLiveViewDb struct {
 	fakeMockDb
-	view uint64
-	kept map[any]any
+	view          uint64
+	kept          map[any]any
+	onWhenRestage func()
 }
 
 func (f *fakeLiveViewDb) OwnedRecordings() (uint64, []*models.Mock, bool) {
@@ -31,7 +32,15 @@ func (f *fakeLiveViewDb) Keep(slot any, mk func() any) (any, bool) {
 	return v, true
 }
 
-func TestMySQLLiveAnswered_InFlightWaitAndStaleViewGuard(t *testing.T) {
+func (f *fakeLiveViewDb) WhenRestaged(_ any, _ func()) {
+	if f.onWhenRestage != nil {
+		cb := f.onWhenRestage
+		f.onWhenRestage = nil
+		cb()
+	}
+}
+
+func TestMySQLLiveAnswered_InFlightWaitStaleViewAndClearIf(t *testing.T) {
 	q := "SELECT total FROM orders WHERE id = '6ba7b810-9dad-41d1-80b4-00c04fd430c8'"
 	req := mysql.Request{
 		PacketBundle: mysql.PacketBundle{
@@ -54,6 +63,7 @@ func TestMySQLLiveAnswered_InFlightWaitAndStaleViewGuard(t *testing.T) {
 	}
 	resp1 := &mysql.Response{Payload: "ans-1"}
 	resp2 := &mysql.Response{Payload: "ans-2"}
+	resp3 := &mysql.Response{Payload: "ans-3"}
 	dctx := &wire.DecodeContext{Database: "shop", Username: "alice"}
 
 	// 1. In-flight wait closes the consume-to-file gap: lookup blocks until finish(true) publishes.
@@ -100,5 +110,25 @@ func TestMySQLLiveAnswered_InFlightWaitAndStaleViewGuard(t *testing.T) {
 	got2, ok2 := lookupMySQLLiveAnsweredEntry(db2, req, dctx)
 	if !ok2 || got2.resp != resp2 {
 		t.Fatalf("newer view=2 entry wiped by stale view=1: got=%+v ok=%v, want resp2", got2, ok2)
+	}
+
+	// 3. clearIf guard: if another test opens and files resp3 during WhenRestaged
+	// before view=10 finishes its post-arm recheck, clearIf(view=10) must NOT wipe
+	// the newer view=11 entry.
+	db10 := &fakeLiveViewDb{view: 10}
+	db11 := &fakeLiveViewDb{view: 11}
+	db10.kept = make(map[any]any)
+	db11.kept = db10.kept
+	db10.onWhenRestage = func() {
+		// Advance active view to 11 and file resp3 while db10 is arming WhenRestaged.
+		db10.view = 11
+		f11 := beginMySQLLiveConsume(db11, req, dctx, recMock, resp3)
+		f11(true)
+	}
+	f10 := beginMySQLLiveConsume(db10, req, dctx, recMock, resp1)
+	f10(true)
+	got3, ok3 := lookupMySQLLiveAnsweredEntry(db11, req, dctx)
+	if !ok3 || got3.resp != resp3 {
+		t.Fatalf("clearIf wiped newer view=11 entry: got=%+v ok=%v, want resp3", got3, ok3)
 	}
 }
