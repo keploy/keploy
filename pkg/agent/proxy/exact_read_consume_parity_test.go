@@ -2441,3 +2441,283 @@ func BenchmarkExactConsumeAfterPerTestRestage(b *testing.B) {
 		})
 	}
 }
+
+// TestSetFilteredAndUnFilteredMocks_AdvanceRecordedSetGenWithoutBumpingStagingEpoch
+// verifies that mid-epoch SetFilteredMocks and SetUnFilteredMocks invalidate
+// the dynamicval origin index via RecordedSetGen without advancing
+// StagingEpoch or wiping mid-epoch outside-pool / worker spend state.
+func TestSetFilteredAndUnFilteredMocks_AdvanceRecordedSetGenWithoutBumpingStagingEpoch(t *testing.T) {
+	recAt := time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC)
+	mkResp := func(name, token string, lt models.Lifetime, filtered bool) *models.Mock {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://api.local/" + name},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + token + `"}`},
+				ReqTimestampMock: recAt,
+				ResTimestampMock: recAt.Add(time.Millisecond),
+			},
+		}
+		m.TestModeInfo.Lifetime = lt
+		m.TestModeInfo.IsFiltered = filtered
+		return m
+	}
+
+	tok1 := "550e8400-e29b-41d4-a716-446655440101"
+	tok2 := "550e8400-e29b-41d4-a716-446655440202"
+	tok3 := "550e8400-e29b-41d4-a716-446655440303"
+
+	u1 := mkResp("u-1", tok1, models.LifetimeSession, false)
+	u2 := mkResp("u-2", tok2, models.LifetimeSession, false)
+	f1 := mkResp("f-1", tok3, models.LifetimePerTest, true)
+
+	var recordedMu sync.Mutex
+	recorded := []*models.Mock{u1}
+	var builds atomic.Int64
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		builds.Add(1)
+		recordedMu.Lock()
+		snap := append([]*models.Mock(nil), recorded...)
+		recordedMu.Unlock()
+		for _, m := range snap {
+			mc := m
+			if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+				break
+			}
+		}
+		return nil
+	})
+	mm.SetMocksWithWindow(nil, []*models.Mock{u1}, models.BaseTime, recAt.Add(time.Hour))
+	mm.ServeExactPool("k1", []string{"u-1", "u-2"})
+
+	epoch0 := mm.StagingEpoch()
+	gen0 := mm.RecordedSetGen()
+
+	if !mm.DeleteUnFilteredMock(*u1) {
+		t.Fatal("initial pool delete of u-1 failed")
+	}
+	opts0 := integrations.DynamicValOptions(mm, recAt)
+	if opts0.IndexIncomplete || opts0.IsKnownValue == nil || !opts0.IsKnownValue(tok1) {
+		t.Fatalf("origin index did not see initial u-1 response token (incomplete=%v)", opts0.IndexIncomplete)
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("initial origin index builds = %d; want 1", got)
+	}
+
+	// Mid-epoch SetUnFilteredMocks must bump RecordedSetGen (invalidating
+	// origin index) without advancing StagingEpoch or dropping u-1's spend.
+	recordedMu.Lock()
+	recorded = []*models.Mock{u1, u2}
+	recordedMu.Unlock()
+	mm.SetUnFilteredMocks([]*models.Mock{u1, u2})
+	if got := mm.StagingEpoch(); got != epoch0 {
+		t.Fatalf("SetUnFilteredMocks bumped StagingEpoch %d -> %d; want unchanged", epoch0, got)
+	}
+	gen1 := mm.RecordedSetGen()
+	if gen1 <= gen0 {
+		t.Fatalf("SetUnFilteredMocks did not advance RecordedSetGen: %d -> %d", gen0, gen1)
+	}
+	opts1 := integrations.DynamicValOptions(mm, recAt)
+	if opts1.IndexIncomplete || opts1.IsKnownValue == nil || !opts1.IsKnownValue(tok2) {
+		t.Fatalf("origin index did not rebuild after SetUnFilteredMocks to see u-2 token (incomplete=%v)", opts1.IndexIncomplete)
+	}
+	if got := builds.Load(); got != 2 {
+		t.Fatalf("origin index builds after SetUnFilteredMocks = %d; want 2", got)
+	}
+	unf, err := mm.GetUnFilteredMocks()
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocks: %v", err)
+	}
+	if hasMockNamed(unf, "u-1") != nil {
+		t.Fatal("spent pool mock u-1 resurfaced after mid-epoch SetUnFilteredMocks")
+	}
+
+	// Mid-epoch SetFilteredMocks must likewise bump RecordedSetGen (invalidating
+	// origin index) without advancing StagingEpoch.
+	recordedMu.Lock()
+	recorded = []*models.Mock{u1, u2, f1}
+	recordedMu.Unlock()
+	mm.SetFilteredMocks([]*models.Mock{f1})
+	if got := mm.StagingEpoch(); got != epoch0 {
+		t.Fatalf("SetFilteredMocks bumped StagingEpoch %d -> %d; want unchanged", epoch0, got)
+	}
+	gen2 := mm.RecordedSetGen()
+	if gen2 <= gen1 {
+		t.Fatalf("SetFilteredMocks did not advance RecordedSetGen: %d -> %d", gen1, gen2)
+	}
+	opts2 := integrations.DynamicValOptions(mm, recAt)
+	if opts2.IndexIncomplete || opts2.IsKnownValue == nil || !opts2.IsKnownValue(tok3) {
+		t.Fatalf("origin index did not rebuild after SetFilteredMocks to see f-1 token (incomplete=%v)", opts2.IndexIncomplete)
+	}
+	if got := builds.Load(); got != 3 {
+		t.Fatalf("origin index builds after SetFilteredMocks = %d; want 3", got)
+	}
+
+	// Switching from gap 1 to gap 2 must mark OutsidePoolRevision non-cacheable
+	// (RestagedGeneration) mid-swap and advance it strictly before beforeBump
+	// so no concurrent reader can cache a torn view/revision pair.
+	revGap1 := mm.OutsidePoolRevision(models.HTTP)
+	var revMidSwap uint64
+	var revInsideBeforeBump uint64
+	mm.exact.onMidOutsideSwap = func() {
+		revMidSwap = mm.OutsidePoolRevision(models.HTTP)
+	}
+	mm.exact.beforeBump = func(*exactView) {
+		revInsideBeforeBump = mm.OutsidePoolRevision(models.HTTP)
+	}
+	mm.ServeExactPool("k2", []string{"u-2"})
+	mm.exact.onMidOutsideSwap = nil
+	mm.exact.beforeBump = nil
+	if revMidSwap != integrations.RestagedGeneration || integrations.KeptGeneration(revMidSwap) {
+		t.Fatalf("OutsidePoolRevision mid-swap = %d; want non-keepable RestagedGeneration (%d)", revMidSwap, integrations.RestagedGeneration)
+	}
+	if revInsideBeforeBump <= revGap1 || !integrations.KeptGeneration(revInsideBeforeBump) {
+		t.Fatalf("OutsidePoolRevision inside beforeBump = %d, prev gap = %d; want keepable strictly greater at view swap", revInsideBeforeBump, revGap1)
+	}
+	// Pre- and post-swap bumps advance the kept revision by at least 2 so even
+	// if a reader observed an unguarded intermediate bump it could never match
+	// either endpoint.
+	if revInsideBeforeBump < revGap1+2 {
+		t.Fatalf("OutsidePoolRevision delta across gap swap = %d; want >= 2 (pre+post swap bumps)", revInsideBeforeBump-revGap1)
+	}
+
+	// Cold SetUnFilteredMocks must initialize StagingEpoch (0 -> 1) and
+	// advance RecordedSetGen.
+	t.Run("cold_set_unfiltered_initializes_staging_epoch", func(t *testing.T) {
+		mmCold := NewMockManager(nil, nil, zap.NewNop())
+		defer mmCold.Close()
+		if mmCold.StagingEpoch() != 0 {
+			t.Fatalf("initial StagingEpoch = %d; want 0", mmCold.StagingEpoch())
+		}
+		mmCold.SetUnFilteredMocks([]*models.Mock{u1.DeepCopy()})
+		if mmCold.StagingEpoch() != 1 {
+			t.Fatalf("cold SetUnFilteredMocks StagingEpoch = %d; want 1", mmCold.StagingEpoch())
+		}
+		if mmCold.RecordedSetGen() == 0 {
+			t.Fatal("cold SetUnFilteredMocks did not advance RecordedSetGen")
+		}
+	})
+
+	// Cold ResetForReplaySession -> SetFilteredMocks must still initialize
+	// StagingEpoch (0 -> 1) even though ResetForReplaySession already advanced
+	// RecordedSetGen.
+	t.Run("cold_reset_then_set_filtered_initializes_staging_epoch", func(t *testing.T) {
+		mmCold := NewMockManager(nil, nil, zap.NewNop())
+		defer mmCold.Close()
+		mmCold.ResetForReplaySession()
+		if mmCold.StagingEpoch() != 0 {
+			t.Fatalf("StagingEpoch after cold ResetForReplaySession = %d; want 0", mmCold.StagingEpoch())
+		}
+		mmCold.SetFilteredMocks([]*models.Mock{f1.DeepCopy()})
+		if mmCold.StagingEpoch() != 1 {
+			t.Fatalf("SetFilteredMocks after cold ResetForReplaySession StagingEpoch = %d; want 1", mmCold.StagingEpoch())
+		}
+	})
+
+	// Set 1 -> ResetForReplaySession -> Set 2 via Proxy.SetMocks pattern
+	// (SetFilteredMocks then SetUnFilteredMocks): Set 2 must bump StagingEpoch
+	// once and clear Set 1's outsideState spend so u-1 is unspent in Set 2.
+	t.Run("reset_boundary_clears_previous_set_outside_state_on_set_mocks", func(t *testing.T) {
+		mmSet := NewMockManager(nil, nil, zap.NewNop())
+		defer mmSet.Close()
+		s1u1 := mkResp("u-1", tok1, models.LifetimeSession, false)
+		mmSet.SetMocksWithWindow(nil, []*models.Mock{s1u1}, models.BaseTime, recAt.Add(time.Hour))
+		mmSet.ServeExactPool("set1-gap", []string{"u-1"})
+		if !mmSet.DeleteUnFilteredMock(*s1u1) {
+			t.Fatal("set 1 pool delete of u-1 failed")
+		}
+		ep1 := mmSet.StagingEpoch()
+
+		// Cross test-set boundary via ResetForReplaySession, then stage Set 2
+		// with direct SetFilteredMocks + SetUnFilteredMocks (as Proxy.SetMocks
+		// does).
+		mmSet.ResetForReplaySession()
+		s2f1 := mkResp("f-1", tok3, models.LifetimePerTest, true)
+		s2u1 := mkResp("u-1", tok1, models.LifetimeSession, false)
+		mmSet.SetFilteredMocks([]*models.Mock{s2f1})
+		ep2AfterFilt := mmSet.StagingEpoch()
+		if ep2AfterFilt <= ep1 {
+			t.Fatalf("SetFilteredMocks after ResetForReplaySession did not bump StagingEpoch: %d -> %d", ep1, ep2AfterFilt)
+		}
+		mmSet.SetUnFilteredMocks([]*models.Mock{s2u1})
+		if got := mmSet.StagingEpoch(); got != ep2AfterFilt {
+			t.Fatalf("second setter after cleared boundary bumped StagingEpoch again: %d -> %d", ep2AfterFilt, got)
+		}
+		mmSet.ServeExactPool("set2-gap", []string{"u-1"})
+		unf2, err := mmSet.GetUnFilteredMocks()
+		if err != nil {
+			t.Fatalf("GetUnFilteredMocks(set2): %v", err)
+		}
+		if hasMockNamed(unf2, "u-1") == nil {
+			t.Fatal("set 1 outsideState spend leaked across ResetForReplaySession into set 2")
+		}
+	})
+
+	// Concurrent gap swaps and double-sampled OutsidePoolRevision reads must
+	// never observe a keepable equal revision bracketing a torn pool view.
+	t.Run("concurrent_gap_swaps_never_cache_torn_view", func(t *testing.T) {
+		mmConc := NewMockManager(nil, nil, zap.NewNop())
+		defer mmConc.Close()
+		g1 := mkResp("gap-a", tok1, models.LifetimeSession, false)
+		g2 := mkResp("gap-b", tok2, models.LifetimeSession, false)
+		mmConc.SetUnFilteredMocks([]*models.Mock{g1, g2})
+		// Fire one test so subsequent ServeExactPool calls are between-test
+		// gaps (atAppStart=false) with disjoint pools ["gap-a"] vs ["gap-b"].
+		mmConc.ServeExactTest("t0", nil)
+		mmConc.ServeExactPool("ga", []string{"gap-a"})
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 400 && !stop.Load(); i++ {
+				if i%2 == 0 {
+					mmConc.ServeExactPool("gb", []string{"gap-b"})
+				} else {
+					mmConc.ServeExactPool("ga", []string{"gap-a"})
+				}
+			}
+		}()
+		errCh := make(chan string, 4)
+		for r := 0; r < 4; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var lastRev uint64
+				var lastName string
+				for i := 0; i < 600 && !stop.Load(); i++ {
+					rev1 := mmConc.OutsidePoolRevision(models.HTTP)
+					pool, _, ok := mmConc.OutsideTestPool(models.HTTP)
+					rev2 := mmConc.OutsidePoolRevision(models.HTTP)
+					if !ok || rev1 != rev2 || !integrations.KeptGeneration(rev1) {
+						continue
+					}
+					if len(pool) != 1 {
+						errCh <- fmt.Sprintf("kept rev %d observed %d pool mocks", rev1, len(pool))
+						stop.Store(true)
+						return
+					}
+					name := pool[0].Name
+					if lastRev == rev1 && lastName != name {
+						errCh <- fmt.Sprintf("torn cache at kept rev %d: saw both %q and %q", rev1, lastName, name)
+						stop.Store(true)
+						return
+					}
+					lastRev, lastName = rev1, name
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for msg := range errCh {
+			t.Fatal(msg)
+		}
+	})
+}

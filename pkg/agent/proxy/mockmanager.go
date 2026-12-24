@@ -188,6 +188,7 @@ type MockManager struct {
 	// loads or kind-scoped startup restores so another kind's index is not
 	// rebuilt unnecessarily.
 	outsidePoolRev       uint64
+	outsidePoolSwapping  atomic.Int32
 	outsidePoolRevByKind map[models.Kind]*uint64
 
 	// NEW: per-kind revisions; stagedByKind is revByKind less the moves a
@@ -1564,6 +1565,9 @@ func (m *MockManager) bumpOutsidePoolRevisionKind(kind models.Kind) {
 // recordings of kind (or all kinds) are staged/added, restored, or an
 // outside-test view phase changes — never on individual call consumes.
 func (m *MockManager) OutsidePoolRevision(kind models.Kind) uint64 {
+	if m.outsidePoolSwapping.Load() > 0 {
+		return integrations.RestagedGeneration
+	}
 	base := atomic.LoadUint64(&m.outsidePoolRev) + 1
 	if kind == "" {
 		m.revMu.RLock()
@@ -5590,13 +5594,25 @@ func (m *MockManager) getUnFilteredMocksByKindIn(v *exactView, kind models.Kind)
 
 // ---------- setters (populate both legacy + per-kind) ----------
 
+// maybeInitStagingEpochLocked advances StagingEpoch only when a direct tier
+// setter (SetFilteredMocks / SetUnFilteredMocks) initializes a cold manager or
+// crosses a pending ResetForReplaySession boundary. Mid-epoch tier swaps keep
+// StagingEpoch unchanged so exact outside-pool and worker spend state survives.
+// Caller holds m.swapMu.
+func (m *MockManager) maybeInitStagingEpochLocked() {
+	if (m.stagingEpoch.Load() == 0 && m.exact.view.Load() == nil && m.exact.outside.cur.Load() == nil) || m.boundaryPending {
+		m.boundaryPending = false
+		m.bumpStagingEpoch()
+	}
+}
+
 func (m *MockManager) SetFilteredMocks(mocks []*models.Mock) {
 	m.swapMu.Lock()
 	defer m.swapMu.Unlock()
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
-	m.bumpStagingEpoch()
+	m.maybeInitStagingEpochLocked()
 	m.bumpRecordedSetGen()
 	m.stampSet(mocks)
 	m.publishFiltered(m.buildTier(mocks, true), true)
@@ -5829,7 +5845,7 @@ func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
-	m.bumpStagingEpoch()
+	m.maybeInitStagingEpochLocked()
 	m.bumpRecordedSetGen()
 	m.stampSet(mocks)
 	m.publishUnfiltered(m.buildTier(mocks, false), true)
