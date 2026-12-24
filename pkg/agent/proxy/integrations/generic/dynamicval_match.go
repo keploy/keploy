@@ -2072,7 +2072,7 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 	lExecID, lExec := parseCassandraExecutePrepID(livePrep.raw)
 	sameCassExec := rExec && lExec && bytes.Equal(rExecID, lExecID)
 	if handled, v := matchBinaryFramedTextRuns(binSess, recPrep.raw, livePrep.raw); handled {
-		if !v.isRefused() && sameCassExec && (binSess.opaqueBinaryDiff || binSess.unclearReason == "binary_frame_diff" || binSess.unclearReason == "binary_framed_text") {
+		if !v.isRefused() && sameCassExec && binSess.anyUnclear {
 			binSess.opaqueBinaryDiff = false
 			binSess.cassExecDiff = true
 			if binSess.unclearReason == "binary_frame_diff" {

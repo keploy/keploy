@@ -6840,6 +6840,149 @@ func TestGenericDynamicVal_Point23_ParallelBinaryFramesSimilarityAndFloor(t *tes
 		}
 	})
 
+	t.Run("text_heavy_cassandra_execute_equal_text_beats_different_date", func(t *testing.T) {
+		// Two text-heavy (>= 50% ASCII) Cassandra v4 EXECUTE frames for the
+		// same prepared statement (INSERT INTO settlement_runs (job, tenant,
+		// window_start, run_id) VALUES (?, ?, ?, ?) IF NOT EXISTS): recording A
+		// has 2026-12-20T00:00:00Z -> [applied]=true, recording B has
+		// 2026-12-21T00:00:00Z -> [applied]=false. Both carry a new UUID and
+		// driver timestamp on replay. Equal text must never lose to a different
+		// date in either arrival order.
+		settlePrepID := [16]byte{0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60}
+		buildSettlementExec := func(job, tenant, winStart string, runUUID [16]byte, tsMicros uint64) []byte {
+			var body []byte
+			body = append(body, 0x00, 0x10)
+			body = append(body, settlePrepID[:]...)
+			body = append(body, 0x00, 0x01, 0x21, 0x00, 0x04)
+			var intBuf [4]byte
+			for _, s := range []string{job, tenant, winStart} {
+				binary.BigEndian.PutUint32(intBuf[:], uint32(len(s)))
+				body = append(body, intBuf[:]...)
+				body = append(body, s...)
+			}
+			body = append(body, 0x00, 0x00, 0x00, 0x10)
+			body = append(body, runUUID[:]...)
+			var tsBuf [8]byte
+			binary.BigEndian.PutUint64(tsBuf[:], tsMicros)
+			body = append(body, tsBuf[:]...)
+			hdr := []byte{0x04, 0x00, 0x00, 0x01, 0x0a}
+			binary.BigEndian.PutUint32(intBuf[:], uint32(len(body)))
+			hdr = append(hdr, intBuf[:]...)
+			return append(hdr, body...)
+		}
+
+		const job = "nightly-settlement-report"
+		const tenant = "11111111-2222-4333-8444-555555555555"
+		const d20 = "2026-12-20T00:00:00Z"
+		const d21 = "2026-12-21T00:00:00Z"
+		recUA := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88, 0x89, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10}
+		recUB := [16]byte{0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x48, 0x99, 0x9a, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x20}
+		liveUA := [16]byte{0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x41, 0x32, 0x8a, 0xbc, 0xcd, 0xde, 0xef, 0x01, 0x12, 0x30}
+		liveUB := [16]byte{0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x42, 0x43, 0x9b, 0xcd, 0xde, 0xef, 0xf0, 0x11, 0x22, 0x40}
+
+		recA := buildSettlementExec(job, tenant, d20, recUA, uint64(yesterday.UnixMicro()))
+		recB := buildSettlementExec(job, tenant, d21, recUB, uint64(yesterday.Add(time.Second).UnixMicro()))
+		liveA := buildSettlementExec(job, tenant, d20, liveUA, uint64(now.UnixMicro()))
+		liveB := buildSettlementExec(job, tenant, d21, liveUB, uint64(now.Add(time.Second).UnixMicro()))
+
+		wantA := base64.StdEncoding.EncodeToString([]byte("[applied]=true"))
+		wantB := base64.StdEncoding.EncodeToString([]byte("[applied]=false"))
+
+		for _, tc := range []struct {
+			name  string
+			order []string
+		}{
+			{name: "order_20_then_21", order: []string{d20, d21}},
+			{name: "order_21_then_20", order: []string{d21, d20}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mm := setupExactGenericMM(t, []*models.Mock{
+					mkGenericBinaryMock("cass-settle-20", recA, []byte("[applied]=true"), models.LifetimePerTest, true, yesterday),
+					mkGenericBinaryMock("cass-settle-21", recB, []byte("[applied]=false"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+				})
+				for _, win := range tc.order {
+					live, want := liveA, wantA
+					if win == d21 {
+						live, want = liveB, wantB
+					}
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+						t.Fatalf("window=%s: ok=%v resp=%v err=%v, want %q", win, ok, resp, err, want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("text_heavy_cassandra_execute_unclear_text_and_int_ranks_by_similarity", func(t *testing.T) {
+		// Both recordings have text >= 50% of the frame with a changing date
+		// (VerdictUnclear against both recordings) plus a different bound int
+		// (sku=42 vs sku=43). Both land in the Cassandra similarity tier so the
+		// matching sku wins in both arrival orders.
+		prepID := [16]byte{0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70}
+		buildFrame := func(sku uint32, label, winDate string, u [16]byte, tsMicros uint64) []byte {
+			var body []byte
+			body = append(body, 0x00, 0x10)
+			body = append(body, prepID[:]...)
+			body = append(body, 0x00, 0x01, 0x21, 0x00, 0x04)
+			var intBuf [4]byte
+			body = append(body, 0x00, 0x00, 0x00, 0x04)
+			binary.BigEndian.PutUint32(intBuf[:], sku)
+			body = append(body, intBuf[:]...)
+			for _, s := range []string{label, winDate} {
+				binary.BigEndian.PutUint32(intBuf[:], uint32(len(s)))
+				body = append(body, intBuf[:]...)
+				body = append(body, s...)
+			}
+			body = append(body, 0x00, 0x00, 0x00, 0x10)
+			body = append(body, u[:]...)
+			var tsBuf [8]byte
+			binary.BigEndian.PutUint64(tsBuf[:], tsMicros)
+			body = append(body, tsBuf[:]...)
+			hdr := []byte{0x04, 0x00, 0x00, 0x01, 0x0a}
+			binary.BigEndian.PutUint32(intBuf[:], uint32(len(body)))
+			hdr = append(hdr, intBuf[:]...)
+			return append(hdr, body...)
+		}
+
+		const label = "warehouse-stock-reservation-batch-job-v4-us-east-1"
+		recU42 := [16]byte{0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x47, 0x18, 0x89, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x42}
+		recU43 := [16]byte{0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x48, 0x28, 0x99, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x43}
+		liveU42 := [16]byte{0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x41, 0x98, 0x8a, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0x42}
+		liveU43 := [16]byte{0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0x42, 0xa8, 0x9b, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0x43}
+
+		rec42 := buildFrame(42, label, "2026-12-20T00:00:00Z", recU42, uint64(yesterday.UnixMicro()))
+		rec43 := buildFrame(43, label, "2026-12-20T00:00:00Z", recU43, uint64(yesterday.Add(time.Second).UnixMicro()))
+		live42 := buildFrame(42, label, "2026-12-21T00:00:00Z", liveU42, uint64(now.UnixMicro()))
+		live43 := buildFrame(43, label, "2026-12-21T00:00:00Z", liveU43, uint64(now.Add(time.Second).UnixMicro()))
+
+		want42 := base64.StdEncoding.EncodeToString([]byte("sku-42-ok"))
+		want43 := base64.StdEncoding.EncodeToString([]byte("sku-43-ok"))
+
+		for _, tc := range []struct {
+			name  string
+			order []uint32
+		}{
+			{name: "order_42_then_43", order: []uint32{42, 43}},
+			{name: "order_43_then_42", order: []uint32{43, 42}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mm := setupExactGenericMM(t, []*models.Mock{
+					mkGenericBinaryMock("cass-th-42", rec42, []byte("sku-42-ok"), models.LifetimePerTest, true, yesterday),
+					mkGenericBinaryMock("cass-th-43", rec43, []byte("sku-43-ok"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+				})
+				for _, sku := range tc.order {
+					live, want := live42, want42
+					if sku == 43 {
+						live, want = live43, want43
+					}
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+						t.Fatalf("sku=%d: ok=%v resp=%v err=%v, want %q", sku, ok, resp, err, want)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("unclear_text_run_does_not_hide_opaque_binary_ranking_or_floor", func(t *testing.T) {
 		// Each frame starts with a short text run whose token changes to a new
 		// opaque value (VerdictUnclear in dynamicval), followed by mostly
