@@ -1158,7 +1158,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if opts.fullScan || giantMySQL {
 		keyReader = nil
 	}
-	windowPass := !opts.fullScan && windowActive &&
+	windowPass := !opts.fullScan && !giantMySQL && windowActive &&
 		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC)
 	// liveExec is a live COM_STMT_EXECUTE's statement, as every candidate is
 	// compared with it.

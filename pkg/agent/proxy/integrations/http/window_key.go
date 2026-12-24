@@ -73,10 +73,14 @@ func extractHTTPWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, pr
 // accepted mocks must be visible to refusedOrderPool), HTTP/1 is auto-pinned
 // resident for the rest of the set.
 func (h *HTTP) ensureHTTPWindowCohort(ctx context.Context, mockDb integrations.MockMemDb, input *req, urlNoise []string) ([]string, error) {
+	return h.ensureHTTPWindowCohortFlags(ctx, mockDb, input, len(urlNoise) > 0)
+}
+
+func (h *HTTP) ensureHTTPWindowCohortFlags(ctx context.Context, mockDb integrations.MockMemDb, input *req, hasURLNoise bool) ([]string, error) {
 	if mockDb == nil || !integrations.WindowKindActive(mockDb, models.HTTP) {
 		return nil, nil
 	}
-	if len(urlNoise) > 0 {
+	if hasURLNoise {
 		if err := integrations.PinWindowKind(mockDb, models.HTTP, "urlNoise"); err != nil {
 			return nil, err
 		}
@@ -97,6 +101,24 @@ func (h *HTTP) ensureHTTPWindowCohort(ctx context.Context, mockDb integrations.M
 	}
 	if expectContinueRefusedOnly(ctx) && len(keys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, keys[0]) {
 		if err := integrations.PinWindowKind(mockDb, models.HTTP, "expectContinueRefusedGiant"); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return keys, nil
+}
+
+// ensureHTTPWindowCohortForLearn admits matching off-heap HTTP cohorts before
+// record's full-round learn pass; if the cohort was deferred as giant, HTTP is
+// pinned via LoadKindWithIdx (LoadAll=0) so learn.Pair and full-round indexes
+// observe the complete candidate set.
+func (h *HTTP) ensureHTTPWindowCohortForLearn(ctx context.Context, mockDb integrations.MockMemDb, input *req, hasURLNoise bool) ([]string, error) {
+	keys, err := h.ensureHTTPWindowCohortFlags(ctx, mockDb, input, hasURLNoise)
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) > 0 && integrations.HasDeferredGiantCohort(mockDb, models.HTTP, keys...) {
+		if err := integrations.PinWindowKind(mockDb, models.HTTP, "learnGiantCohort"); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -189,7 +211,7 @@ func mergeHTTPGiantChunks(mockDb integrations.MockMemDb, perTest []*models.Mock,
 	}
 
 	ri := 0
-	if err := integrations.StreamWindowOffHeapCohort(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+	if err := integrations.StreamWindowOffHeapCohortByReqTime(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
 		for _, om := range offChunk {
 			for ri < len(resHTTP) && mockOrderLess(resHTTP[ri], om) {
 				if !push(resHTTP[ri]) {
@@ -287,7 +309,7 @@ func mergeHTTPGiantByReqTime(mockDb integrations.MockMemDb, perTest []*models.Mo
 	}
 
 	ri := 0
-	if err := integrations.StreamWindowOffHeapCohort(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+	if err := integrations.StreamWindowOffHeapCohortByReqTime(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
 		for _, om := range offChunk {
 			if om != nil && om.Name != "" {
 				if _, dup := seenInMem[om.Name]; dup {
@@ -388,7 +410,7 @@ func mergeHTTPGiantStagedByReqTime(mockDb integrations.MockMemDb, perTest []*mod
 	}
 
 	ri := 0
-	if err := integrations.StreamWindowOffHeapCohortStaged(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
+	if err := integrations.StreamWindowOffHeapCohortStagedByReqTime(mockDb, models.HTTP, keys, chunkSize, func(offChunk []*models.Mock) bool {
 		for _, om := range offChunk {
 			if om != nil && om.Name != "" {
 				if _, dup := seenInMem[om.Name]; dup {

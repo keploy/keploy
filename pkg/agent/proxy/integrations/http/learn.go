@@ -1771,6 +1771,10 @@ func (h *HTTP) learnMatch(ctx context.Context, input *req, mockDb integrations.M
 // The zero CallRound (the HTTP parser's own call, whose first pass is its
 // mark, or a store that marks no round) holds the first pass to nothing.
 func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions, mark integrations.CallRound, call *integrations.CallRound) (*models.Mock, *learnMiss, error) {
+	defer integrations.BeginWindowCall(mockDb)()
+	if _, wErr := h.ensureHTTPWindowCohortForLearn(ctx, mockDb, input, len(n.url) > 0); wErr != nil {
+		return nil, nil, wErr
+	}
 	tracker := learn.TrackerFrom(ctx)
 	live := liveParts(ctx, input)
 	liveShape := n.shape(live, sameDest)
@@ -1810,6 +1814,7 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 		}
 		return st.madePool
 	}
+	pinnedForLearn := false
 	for {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
@@ -1894,6 +1899,8 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			// The first pass, or the round the side that lagged caught up
 			// with (learnRound.movedFrom): every later pass is held to it.
 			st.made, st.madePool, st.madePoolFn = read.round, read.sc.http, nil
+		} else if st.madePool == nil && st.madePoolFn == nil {
+			st.madePool = read.sc.http
 		}
 		if st.made.waits() && read.round.ahead {
 			// The tracker began a test whose view the store has not
@@ -2043,6 +2050,20 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 			return claimTimesOf(learned, w, timeForm), answered, earlier, ""
 		}
 		res := learn.Pair(liveShape, sc.cands)
+		if res.Outcome != learn.Exact && !pinnedForLearn && integrations.WindowKindActive(mockDb, models.HTTP) {
+			// Non-exact drift or miss while HTTP is windowed: a non-ID URL
+			// segment may have drifted onto an off-heap recording whose
+			// pathKey/idKey differs. Pin HTTP via LoadKindWithIdx (LoadAll=0)
+			// once and retry in the same round so learn.Pair evaluates the
+			// complete HTTP candidate pool.
+			pinnedForLearn = true
+			if err := integrations.PinWindowKind(mockDb, models.HTTP, "learnDriftFallback"); err != nil {
+				return nil, nil, err
+			}
+			st.madePool = nil
+			st.madePoolFn = nil
+			continue
+		}
 		switch res.Outcome {
 		case learn.Exact:
 			m := sc.mocks[res.Index]
@@ -3643,6 +3664,10 @@ func (h *HTTP) learnedMatch(ctx context.Context, input *req, mockDb integrations
 // staging generation is kept for base, which every call's held store shares
 // the reads of while its staging is the call's (learnIndexes.of).
 func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, n learnNoise, opts models.OutgoingOptions) (*models.Mock, error) {
+	defer integrations.BeginWindowCall(mockDb)()
+	if _, wErr := h.ensureHTTPWindowCohortFlags(ctx, mockDb, input, len(n.url) > 0); wErr != nil {
+		return nil, wErr
+	}
 	live := liveParts(ctx, input)
 	var liveShape learn.Shape
 	var liveShapeComputed bool

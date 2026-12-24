@@ -2368,7 +2368,7 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 		served := m.scopeServed()
 		filtered, unfiltered = withoutScopeServed(filtered, served), withoutScopeServed(unfiltered, served)
 		ownForStaging(&filtered, &unfiltered)
-		m.setMocksWithWindowLocked(filtered, unfiltered, nil, models.BaseTime, time.Now(), false)
+		m.setMocksWithWindowLockedRetainingOptionsMappingWindow(filtered, unfiltered, nil, models.BaseTime, time.Now(), false, false, false, false, nil, false)
 		m.scopeOwnedMu.Lock()
 		m.scopeOwned = nil
 		m.scopeReplaced = nil
@@ -2575,24 +2575,29 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptions(filtered, unfilte
 }
 
 func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered, retainStartup, applyMapping bool, mockMapping []string) error {
+	return m.setMocksWithWindowLockedRetainingOptionsMappingWindow(filtered, unfiltered, explicitStartup, start, end, scope, retainUnfiltered, retainStartup, applyMapping, mockMapping, true)
+}
+
+func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMappingWindow(filtered, unfiltered, explicitStartup []*models.Mock, start, end time.Time, scope, retainUnfiltered, retainStartup, applyMapping bool, mockMapping []string, allowWindow bool) error {
 	unfWin := m.activeUnfilteredWindow()
+	useWin := unfWin != nil && allowWindow && !scope
 	// LoadGen refresh mid-set: if a brand-new UnfilteredWindow was
 	// installed that has never published its trees onto MockManager, perform a
 	// full initial rebuild for this window+mapping so zero mocks from the prior
 	// window remain orphaned in m.unfiltered / m.unfilteredByKind.
-	freshWinReplace := unfWin != nil && !scope && !unfWin.published.Load()
-	windowedSlide := unfWin != nil && !scope && !freshWinReplace && !start.Equal(models.BaseTime) && !m.boundaryPending && (retainUnfiltered || len(unfiltered) == 0)
-	windowedInitial := unfWin != nil && !scope && (freshWinReplace || (start.Equal(models.BaseTime) && !retainUnfiltered && len(unfiltered) == 0))
-	windowedRearmKeep := unfWin != nil && !scope && !freshWinReplace && start.Equal(models.BaseTime) && retainUnfiltered && m.unfilteredStaged.Load()
+	freshWinReplace := useWin && !unfWin.published.Load()
+	windowedSlide := useWin && !freshWinReplace && !start.Equal(models.BaseTime) && !m.boundaryPending && (retainUnfiltered || len(unfiltered) == 0)
+	windowedInitial := useWin && (freshWinReplace || (start.Equal(models.BaseTime) && !retainUnfiltered && len(unfiltered) == 0))
+	windowedRearmKeep := useWin && !freshWinReplace && start.Equal(models.BaseTime) && retainUnfiltered && m.unfilteredStaged.Load()
 	if freshWinReplace {
 		retainUnfiltered = false
 	}
-	// If a non-windowed SetMocksWithWindow explicitly replaces m.unfiltered
-	// (neither initial/slide/rearm nor retainUnfiltered nor scope), detach the
-	// prior epoch's UnfilteredWindow so resolveOutsideStaged and WindowBackstop
-	// never serve or accept replaced-epoch off-heap mocks.
-	if unfWin != nil && !windowedInitial && !windowedSlide && !windowedRearmKeep && !retainUnfiltered && !scope {
-		m.unfilteredWin.Store(nil)
+	// If a non-windowed staging (including SetScopeMocks/SetScopeMocksWithReplaced)
+	// replaces m.unfiltered directly, detach the prior UnfilteredWindow atomically
+	// under treesMu when publishing the replacement tree so concurrent readers
+	// never observe a truncated tree with a nil window or stale off-heap inserts.
+	detachWin := unfWin != nil && !windowedInitial && !windowedSlide && !windowedRearmKeep && !retainUnfiltered
+	if detachWin {
 		unfWin = nil
 	}
 
@@ -3338,7 +3343,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	m.publishFiltered(filteredBuild, false)
 	var sessionTouched map[models.Kind]struct{}
 	if !retainUnfiltered {
-		sessionTouched = m.publishUnfiltered(unfilteredBuild, false)
+		sessionTouched = m.publishUnfilteredDetaching(unfilteredBuild, false, detachWin)
 		if len(unfilteredOutgoingKinds) > 0 {
 			if sessionTouched == nil {
 				sessionTouched = make(map[models.Kind]struct{}, len(unfilteredOutgoingKinds))
@@ -4912,6 +4917,14 @@ func (m *MockManager) StreamWindowOffHeapCohort(kind models.Kind, keys []string,
 	return nil
 }
 
+// StreamWindowOffHeapCohortByReqTime implements integrations.WindowReqTimeStreamer.
+func (m *MockManager) StreamWindowOffHeapCohortByReqTime(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if w := m.activeUnfilteredWindow(); w != nil {
+		return w.StreamOffHeapCohortByReqTime(m, kind, keys, chunkSize, visit)
+	}
+	return nil
+}
+
 // AdmitWindowMock implements integrations.WindowBackstop.
 func (m *MockManager) AdmitWindowMock(mk *models.Mock) error {
 	if w := m.activeUnfilteredWindow(); w != nil {
@@ -5633,10 +5646,17 @@ func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 }
 
 func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) map[models.Kind]struct{} {
+	return m.publishUnfilteredDetaching(b, bump, false)
+}
+
+func (m *MockManager) publishUnfilteredDetaching(b tierBuild, bump, detachWin bool) map[models.Kind]struct{} {
 	if b.maxSortOrder > 0 {
 		pkg.UpdateSortCounterIfHigher(b.maxSortOrder)
 	}
 	m.treesMu.Lock()
+	if detachWin {
+		m.unfilteredWin.Store(nil)
+	}
 	// Same as the filtered path: bump kinds leaving the pool, not just those
 	// arriving, or a consumer caches a stale index for a kind that emptied.
 	for k := range m.unfilteredByKind {

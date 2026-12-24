@@ -305,3 +305,124 @@ func TestMySQLTwinOutsideActiveTestWindow_WindowedDifferential(t *testing.T) {
 		}
 	}
 }
+
+// TestMySQLPass1_GiantCohort_WindowPassDoesNotShadowOffHeapExactMatch verifies
+// that in Pass-1 (UseMappingBased=false, StrictMockWindow=true) when the active
+// window floor is truncated below the window size and a COM_STMT_EXECUTE cohort
+// defers as giantMySQL, windowPass does not settle on a worse resident fallback
+// in the truncated floor ahead of the exact off-heap in-window match.
+func TestMySQLPass1_GiantCohort_WindowPassDoesNotShadowOffHeapExactMatch(t *testing.T) {
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	winStart := base
+	winEnd := base.Add(10 * time.Second)
+	const stmtSQL = "SELECT payload FROM orders WHERE id = ?"
+
+	var pool []*models.Mock
+	pool = append(pool, diffPrepareMock("p1-prep-1", "c1", stmtSQL, 1, base.Add(-10*time.Second)))
+
+	const totalExecs = 160
+	for i := 0; i < totalExecs-1; i++ {
+		exec := executeReq(1, fmt.Sprintf("other-%03d", i))
+		exec.SetStoredQuery(stmtSQL)
+		pool = append(pool, diffMock(
+			fmt.Sprintf("exec-fallback-%03d", i), "c1",
+			[]mysql.Request{exec},
+			base.Add(time.Duration(i+1)*10*time.Millisecond),
+			models.LifetimeSession, "mocks",
+		))
+	}
+	exactExec := executeReq(1, "target-exact")
+	exactExec.SetStoredQuery(stmtSQL)
+	pool = append(pool, diffMock(
+		"exec-exact-offheap", "c1",
+		[]mysql.Request{exactExec},
+		base.Add(5*time.Second),
+		models.LifetimeSession, "mocks",
+	))
+
+	// Reference unlimited Pass-1 manager.
+	unlimCopies := make([]*models.Mock, len(pool))
+	for i, m := range pool {
+		unlimCopies[i] = m.DeepCopy()
+	}
+	unlimitedMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer unlimitedMM.Close()
+	unlimitedMM.SetMocksWithWindow(nil, unlimCopies, winStart, winEnd)
+	unlimitedMM.SetCurrentTestWindow(winStart, winEnd)
+
+	// Windowed Pass-1 manager with tight 64 KiB budget so the in-window floor
+	// truncates well before index 159 and the 160-mock EXECUTE cohort defers
+	// to giantMySQL=true.
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = disk.Close() }()
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range pool {
+		if err := disk.Add(m.DeepCopy()); err != nil {
+			t.Fatalf("disk.Add(%s): %v", m.Name, err)
+		}
+	}
+	disk.Finalize()
+
+	win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	win.SetTimestampStrict(true)
+	windowedMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer windowedMM.Close()
+	windowedMM.SetUnfilteredWindow(win)
+	windowedMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+	windowedMM.SetMocksWithWindow(nil, nil, winStart, winEnd)
+	windowedMM.SetCurrentTestWindow(winStart, winEnd)
+
+	// Preconditions: exact match must sit off-heap beyond the truncated floor,
+	// while at least one fallback sits resident inside [winStart, winEnd].
+	resWin, err := windowedMM.GetSessionMocksInWindow(winStart, winEnd)
+	if err != nil {
+		t.Fatalf("GetSessionMocksInWindow: %v", err)
+	}
+	hasFallback, hasExact := false, false
+	for _, mk := range resWin {
+		if mk == nil {
+			continue
+		}
+		if strings.HasPrefix(mk.Name, "exec-fallback-") {
+			hasFallback = true
+		}
+		if mk.Name == "exec-exact-offheap" {
+			hasExact = true
+		}
+	}
+	if !hasFallback || hasExact {
+		t.Fatalf("precondition failed: want resident fallback & off-heap exact match, got hasFallback=%v hasExact=%v (resWin=%d total=%d)",
+			hasFallback, hasExact, len(resWin), win.Stats().TotalMocks)
+	}
+
+	dctx := &wire.DecodeContext{
+		Mode:               models.MODE_TEST,
+		LastOp:             wire.NewLastOpMap(),
+		ServerGreetings:    wire.NewGreetings(),
+		PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{},
+		StmtIDToQuery:      map[uint32]string{1: stmtSQL},
+		NextStmtID:         2,
+	}
+	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
+
+	liveReq := executeReq(1, "target-exact")
+	uResp, uOk, uMiss, uErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), liveReq, unlimitedMM, dctx, nil, false)
+	wResp, wOk, wMiss, wErr := replayer.MatchCommandForTest(ctx, zap.NewNop(), liveReq, windowedMM, dctx, nil, false)
+	if uErr != nil || wErr != nil || !uOk || !wOk {
+		t.Fatalf("match failed: unlim=(%v,%q,%v) win=(%v,%q,%v)", uOk, uMiss, uErr, wOk, wMiss, wErr)
+	}
+	if uResp.Payload != "exec-exact-offheap" || wResp.Payload != "exec-exact-offheap" {
+		t.Fatalf("wrong match served: unlim=%q win=%q, want \"exec-exact-offheap\"", uResp.Payload, wResp.Payload)
+	}
+	if disk.LoadAllCalls() != 0 {
+		t.Fatalf("Pass-1 giant MySQL match triggered LoadAll=%d, want 0", disk.LoadAllCalls())
+	}
+}

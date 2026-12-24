@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -722,5 +724,171 @@ func TestScopeBeginReadsOnlyItsMocksFromDisk(t *testing.T) {
 	}
 	if f := reads[0].ContextMap(); f["mode"] != "mapping" || f["loadedFromDisk"] != int64(1) {
 		t.Fatalf("the begin read %v from disk; want its own mock only (mode mapping, 1 loaded)", f)
+	}
+}
+
+type windowedScopeProxy struct {
+	*stageProxy
+}
+
+func (p *windowedScopeProxy) SetUnfilteredWindow(w *proxyPkg.UnfilteredWindow) error {
+	p.mm.SetUnfilteredWindow(w)
+	return nil
+}
+
+func (p *windowedScopeProxy) SetScopeMocksWithReplaced(_ context.Context, f, u []*models.Mock, open bool, replaced map[string]struct{}) error {
+	p.mm.SetScopeMocksWithReplaced(f, u, open, replaced)
+	return nil
+}
+
+func callHTTPMethod(t *testing.T, mm *proxyPkg.MockManager, method, path string) (string, bool) {
+	t.Helper()
+	app, agentEnd := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	returned := make(chan error, 1)
+	go func() {
+		returned <- httpparser.New(zap.NewNop()).MockOutgoing(ctx, agentEnd, &models.ConditionalDstCfg{}, mm, models.OutgoingOptions{})
+		agentEnd.Close()
+	}()
+	if _, err := app.Write([]byte(method + " " + path + " HTTP/1.1\r\nHost: api\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	answer := ""
+	if resp, err := http.ReadResponse(bufio.NewReader(app), nil); err == nil {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			answer = string(body)
+		}
+	}
+	app.Close()
+	return answer, errors.Is(<-returned, models.ErrNoMockMatched)
+}
+
+// TestStageScope_WithActiveUnfilteredWindow_ServesPinnedSessionAndDropsServed
+// verifies that when UpdateMockParams(BaseTime) activated UnfilteredWindow on
+// an over-budget unfiltered set, Agent.stageScope(..., open=true) keeps pinned
+// mocks (OPTIONS/passthrough + non-HTTP pinned kinds) and both previously
+// resident and off-heap HTTP session/config mocks servable instead of wiping
+// m.unfiltered empty, and Agent.stageScope(..., open=false) drops served
+// per-test mocks (withoutScopeServed) without resurrecting them.
+func TestStageScope_WithActiveUnfilteredWindow_ServesPinnedSessionAndDropsServed(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	t.Setenv(proxyPkg.EnvMockResidentBudget, "256KiB")
+
+	ctx := context.Background()
+	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	p := &windowedScopeProxy{stageProxy: &stageProxy{mm: mm}}
+	cfg := &config.Config{}
+	cfg.Agent.Mode = models.MODE_TEST
+	a := New(zap.NewNop(), nil, p, nil, nil, cfg)
+	t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
+
+	const unfCount = 400
+	pad := strings.Repeat("p", 1024)
+	streamMocksViaPipe(t, a, 2, unfCount,
+		func(i int) *models.Mock {
+			if i == 0 {
+				return stageMock("own-1", "/own-1", stageT0.Add(10*time.Second))
+			}
+			return stageMock("own-2", "/own-2", stageT0.Add(20*time.Second))
+		},
+		func(i int) *models.Mock {
+			switch i {
+			case 0:
+				m := stageSessionMock("pinned-cors", "/cors")
+				m.Spec.HTTPReq.Method = models.Method("OPTIONS")
+				return m
+			case 1:
+				m := makeScalePinnedKindMock("pinned-mongo", models.Mongo, stageT0.Add(-50*time.Second))
+				m.TestModeInfo.Lifetime = models.LifetimeSession
+				m.TestModeInfo.LifetimeDerived = true
+				return m
+			case 2:
+				return stageSessionMock("sess-early", "/sess/early")
+			case 3:
+				return stageMock("unf-pertest", "/unf-pertest", stageT0.Add(-40*time.Second))
+			case unfCount - 1:
+				m := stageSessionMock("sess-late", "/sess/late")
+				m.Spec.ReqTimestampMock = stageT0.Add(10 * time.Minute)
+				m.Spec.ResTimestampMock = m.Spec.ReqTimestampMock.Add(time.Millisecond)
+				return m
+			default:
+				m := stageSessionMock(fmt.Sprintf("sess-%04d", i), fmt.Sprintf("/sess/%04d", i))
+				m.Spec.HTTPResp.Body = pad
+				m.Spec.ReqTimestampMock = stageT0.Add(time.Duration(i) * time.Second)
+				m.Spec.ResTimestampMock = m.Spec.ReqTimestampMock.Add(time.Millisecond)
+				return m
+			}
+		},
+	)
+
+	if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+		AfterTime: models.BaseTime, BeforeTime: stageT0.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("BaseTime UpdateMockParams: %v", err)
+	}
+	win := mm.ActiveUnfilteredWindow()
+	if win == nil {
+		t.Fatal("precondition failed: expected BaseTime staging to activate UnfilteredWindow")
+	}
+	if st := win.Stats(); st.ResidentMocks >= unfCount {
+		t.Fatalf("precondition failed: expected off-heap unfiltered mocks under 256KiB budget, got resident=%d total=%d", st.ResidentMocks, st.TotalMocks)
+	}
+
+	// Open scope: pinned mocks and both resident + off-heap session/config mocks must serve.
+	if err := a.stageScope(ctx, []string{"own-1"}, true); err != nil {
+		t.Fatalf("stageScope(open=true): %v", err)
+	}
+	if mm.ActiveUnfilteredWindow() != nil {
+		t.Fatal("expected UnfilteredWindow to detach cleanly on stageScope(open=true)")
+	}
+	sessAfterOpen, err := mm.GetSessionMocks()
+	if err != nil {
+		t.Fatalf("GetSessionMocks after open: %v", err)
+	}
+	hasPinnedMongo := false
+	for _, mk := range sessAfterOpen {
+		if mk != nil && mk.Name == "pinned-mongo" {
+			hasPinnedMongo = true
+			break
+		}
+	}
+	if !hasPinnedMongo {
+		t.Fatalf("pinned-mongo missing from session pool during stageScope(open=true) (session len=%d)", len(sessAfterOpen))
+	}
+	if got, missed := callHTTPMethod(t, mm, "OPTIONS", "/cors"); missed || got != "pinned-cors" {
+		t.Fatalf("pinned OPTIONS mock during open scope = (%q, missed=%v), want (\"pinned-cors\", false)", got, missed)
+	}
+	if got := answer(t, mm, "/sess/early"); got != "sess-early" {
+		t.Fatalf("previously resident session/config mock during open scope = %q, want \"sess-early\"", got)
+	}
+	if got := answer(t, mm, "/sess/late"); got != "sess-late" {
+		t.Fatalf("previously off-heap session/config mock during open scope = %q, want \"sess-late\"", got)
+	}
+	// Serve both a filtered per-test mock and an unfiltered LifetimePerTest mock while open.
+	if got := answer(t, mm, "/own-1"); got != "own-1" {
+		t.Fatalf("open test's own mock = %q, want \"own-1\"", got)
+	}
+	if got := answer(t, mm, "/unf-pertest"); got != "unf-pertest" {
+		t.Fatalf("unfiltered per-test mock while open = %q, want \"unf-pertest\"", got)
+	}
+
+	// Close scope: served per-test mocks must NOT resurrect; session/config + pinned must stay servable.
+	if err := a.stageScope(ctx, nil, false); err != nil {
+		t.Fatalf("stageScope(open=false): %v", err)
+	}
+	expectMiss(t, mm, "/own-1", "served per-test mock resurrected after stageScope(open=false)")
+	expectMiss(t, mm, "/unf-pertest", "served unfiltered per-test mock resurrected after stageScope(open=false)")
+	if got, missed := callHTTPMethod(t, mm, "OPTIONS", "/cors"); missed || got != "pinned-cors" {
+		t.Fatalf("pinned OPTIONS mock after scope close = (%q, missed=%v), want (\"pinned-cors\", false)", got, missed)
+	}
+	if got := answer(t, mm, "/sess/early"); got != "sess-early" {
+		t.Fatalf("session/config early mock after scope close = %q, want \"sess-early\"", got)
+	}
+	if got := answer(t, mm, "/sess/late"); got != "sess-late" {
+		t.Fatalf("session/config late mock after scope close = %q, want \"sess-late\"", got)
 	}
 }

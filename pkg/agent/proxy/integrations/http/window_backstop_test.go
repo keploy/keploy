@@ -1,18 +1,24 @@
 package http_test
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/envrewrite"
+	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -1362,5 +1368,310 @@ func TestHTTPWindow_GiantLaxRetryAfterAdmitTurn(t *testing.T) {
 	}
 	if after := httpparser.HeavyTurnsInUseForWindowTest(); after != turnsBefore {
 		t.Fatalf("heavy turns in use after match = %d, want %d (leaked turn)", after, turnsBefore)
+	}
+}
+
+func makeProvenConfigHTTPMock(name, path, respBody string, ts time.Time) *models.Mock {
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    models.HTTP,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "config"},
+			HTTPReq: &models.HTTPReq{
+				Method:     models.Method("GET"),
+				ProtoMajor: 1,
+				ProtoMinor: 1,
+				URL:        "http://api.internal" + path,
+				Header:     map[string]string{"Host": "api.internal"},
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode:    200,
+				StatusMessage: "OK",
+				ProtoMajor:    1,
+				ProtoMinor:    1,
+				Header: map[string]string{
+					"Content-Type":   "text/plain",
+					"Content-Length": strconv.Itoa(len(respBody)),
+					"Connection":     "keep-alive",
+				},
+				Body: respBody,
+			},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(2 * time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:        models.LifetimeSession,
+			LifetimeDerived: true,
+		},
+	}
+}
+
+func sendKeepAliveHTTP(t *testing.T, ctx context.Context, db integrations.MockMemDb, opts models.OutgoingOptions, paths ...string) []string {
+	t.Helper()
+	client, srv := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- httpparser.New(zap.NewNop()).MockOutgoing(ctx, srv, &models.ConditionalDstCfg{}, db, opts)
+		_ = srv.Close()
+	}()
+	br := bufio.NewReader(client)
+	bodies := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if _, err := client.Write([]byte("GET " + p + " HTTP/1.1\r\nHost: api.internal\r\n\r\n")); err != nil {
+			t.Fatalf("write GET %s: %v", p, err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read response for GET %s: %v", p, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%q, want 200", p, resp.StatusCode, string(b))
+		}
+		bodies = append(bodies, string(b))
+	}
+	_ = client.Close()
+	<-done
+	return bodies
+}
+
+// TestHTTPWindowBackstop_ProvenLearnAndOnceChain_OffHeapSessionConfig verifies
+// that under KEPLOY_PROVEN=1 with a bounded UnfilteredWindow:
+//   - opts.Learn=true (learnMatchIn) admits and matches off-heap HTTP
+//     type:config / lifetime:session mocks both outside any test (pool view)
+//     and inside an open test (SharedMocks view), with LoadAll==0;
+//   - once-chain replay (chainNext) admits and serves an off-heap HTTP
+//     type:config / lifetime:session target ahead of a competing resident mock,
+//     with LoadAll==0.
+func TestHTTPWindowBackstop_ProvenLearnAndOnceChain_OffHeapSessionConfig(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	// Resident competing mock at the very front of the band for /v1/chain/step2.
+	if err := disk.Add(makeProvenConfigHTTPMock("chain-step-2-resident", "/v1/chain/step2", "step2-wrong-resident", base.Add(time.Millisecond))); err != nil {
+		t.Fatalf("disk.Add(resident): %v", err)
+	}
+	pad := strings.Repeat("c", 1024)
+	for i := 0; i < 110; i++ {
+		ts := base.Add(time.Duration(i+1) * 100 * time.Millisecond)
+		if err := disk.Add(makeProvenConfigHTTPMock(fmt.Sprintf("cfg-filler-%03d", i), fmt.Sprintf("/v1/cfg/filler-%03d", i), pad, ts)); err != nil {
+			t.Fatalf("disk.Add(filler %d): %v", i, err)
+		}
+	}
+	// Off-heap type:config / lifetime:session targets well beyond the 32 KiB band.
+	for _, target := range []struct {
+		name, path, body string
+		offset           time.Duration
+	}{
+		{"cfg-outside", "/v1/cfg/outside", "outside-ok", 50 * time.Second},
+		{"cfg-inside", "/v1/cfg/inside", "inside-ok", 51 * time.Second},
+		{"chain-step-1", "/v1/chain/step1", "step1-ok", 52 * time.Second},
+		{"chain-step-2", "/v1/chain/step2", "step2-chained", 53 * time.Second},
+	} {
+		if err := disk.Add(makeProvenConfigHTTPMock(target.name, target.path, target.body, base.Add(target.offset))); err != nil {
+			t.Fatalf("disk.Add(%s): %v", target.name, err)
+		}
+	}
+	disk.Finalize()
+
+	win, err := proxy.NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetUnfilteredWindow(win)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+
+	// Precondition: targets must actually be off-heap before matching.
+	resNames := make(map[string]bool)
+	if sess, err := mm.GetSessionMocks(); err == nil {
+		for _, mk := range sess {
+			if mk != nil {
+				resNames[mk.Name] = true
+			}
+		}
+	}
+	for _, offName := range []string{"cfg-outside", "cfg-inside", "chain-step-1", "chain-step-2"} {
+		if resNames[offName] {
+			t.Fatalf("precondition failed: expected %s to start off-heap (resident=%d total=%d)",
+				offName, win.Stats().ResidentMocks, win.Stats().TotalMocks)
+		}
+	}
+	if !resNames["chain-step-2-resident"] {
+		t.Fatalf("precondition failed: expected chain-step-2-resident to start resident")
+	}
+
+	// 1. KEPLOY_PROVEN=1 opts.Learn=true outside any test (pool view).
+	poolNames := []string{"cfg-outside", "cfg-inside", "chain-step-1", "chain-step-2", "chain-step-2-resident"}
+	workerNames := []string{"cfg-inside", "chain-step-1", "chain-step-2", "chain-step-2-resident"}
+	mm.ServeExactWorker(workerNames)
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+	tracker := learn.NewTracker()
+	learnCtx := learn.WithTracker(context.Background(), tracker)
+	gotOut := sendKeepAliveHTTP(t, learnCtx, mm, models.OutgoingOptions{Learn: true, LearnPool: true}, "/v1/cfg/outside")
+	if len(gotOut) != 1 || gotOut[0] != "outside-ok" {
+		t.Fatalf("learn outside test got %v, want [\"outside-ok\"]", gotOut)
+	}
+	if disk.LoadAllCalls() != 0 {
+		t.Fatalf("learn outside test triggered LoadAll=%d, want 0", disk.LoadAllCalls())
+	}
+
+	// 2. KEPLOY_PROVEN=1 opts.Learn=true inside an open test (SharedMocks view).
+	t1Own := makeProvenConfigHTTPMock("t1-own", "/v1/test/own", "own-ok", base.Add(2*time.Minute))
+	t1Own.Spec.Metadata = map[string]string{"type": "mocks"}
+	t1Own.TestModeInfo.Lifetime = models.LifetimePerTest
+	tracker.Begin()
+	mm.ServeExactTest("T1", []*models.Mock{t1Own})
+	gotIn := sendKeepAliveHTTP(t, learnCtx, mm, models.OutgoingOptions{Learn: true, LearnPool: true}, "/v1/cfg/inside")
+	if len(gotIn) != 1 || gotIn[0] != "inside-ok" {
+		t.Fatalf("learn inside test got %v, want [\"inside-ok\"]", gotIn)
+	}
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+	tracker.End()
+	if disk.LoadAllCalls() != 0 {
+		t.Fatalf("learn inside test triggered LoadAll=%d, want 0", disk.LoadAllCalls())
+	}
+
+	// 3. KEPLOY_PROVEN=1 chainNext replay over an off-heap once-chain target.
+	const seriesID = "cfg-chain/-/1"
+	mm.SetPoolOnce([]string{seriesID})
+	mm.SetPoolSeries(map[string][]string{seriesID: {"chain-step-1", "chain-step-2"}})
+	mm.ServeExactPool(models.PoolKeyNone, poolNames)
+
+	if sess, err := mm.GetSessionMocks(); err == nil {
+		for _, mk := range sess {
+			if mk != nil && mk.Name == "chain-step-2" {
+				t.Fatalf("precondition failed: expected chain-step-2 to remain off-heap before chainNext")
+			}
+		}
+	}
+
+	gotChain := sendKeepAliveHTTP(t, context.Background(), mm, models.OutgoingOptions{}, "/v1/chain/step1", "/v1/chain/step2")
+	if len(gotChain) != 2 || gotChain[0] != "step1-ok" || gotChain[1] != "step2-chained" {
+		t.Fatalf("once-chain replay got %v, want [\"step1-ok\", \"step2-chained\"]", gotChain)
+	}
+	if disk.LoadAllCalls() != 0 {
+		t.Fatalf("once-chain replay triggered LoadAll=%d, want 0", disk.LoadAllCalls())
+	}
+}
+
+// TestHTTPWindowBackstop_Pass1_MixedPartitionGiantCursor_ChronologicalParity
+// verifies that Pass-1 (!applyMapping) ConsumeCursorSaturate streaming over a
+// giant HTTP cohort mixing filteredPartition=true (in-window mocks stamped
+// SortOrder < 0) and filteredPartition=false (type:config / LifetimeSession
+// mocks stamped SortOrder >= 0) preserves exact chronological recordedBefore
+// parity with KEPLOY_MOCK_WINDOW=off.
+func TestHTTPWindowBackstop_Pass1_MixedPartitionGiantCursor_ChronologicalParity(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	firstStart := base.Add(50 * time.Second)
+	winStart := base.Add(100 * time.Second)
+	winEnd := base.Add(110 * time.Second)
+
+	const total = 100
+	pool := make([]*models.Mock, 0, total)
+	for i := 0; i < total; i++ {
+		var ts time.Time
+		var lifetime models.Lifetime
+		var metaType string
+		switch {
+		case i < 40:
+			// Earlier off-heap config/session mocks (filteredPartition=false, SortOrder >= 0).
+			ts = base.Add(10*time.Second + time.Duration(i)*500*time.Millisecond)
+			lifetime = models.LifetimeSession
+			metaType = "config"
+		case i < 80:
+			// In-window unstated mocks (filteredPartition=true, SortOrder < 0).
+			ts = winStart.Add(time.Duration(i-40) * 200 * time.Millisecond)
+			lifetime = 0
+			metaType = "mocks"
+		default:
+			// Later off-heap config/session mocks (filteredPartition=false, SortOrder >= 0).
+			ts = base.Add(200*time.Second + time.Duration(i-80)*500*time.Millisecond)
+			lifetime = models.LifetimeSession
+			metaType = "config"
+		}
+		m := makeHTTPWindowMock(
+			fmt.Sprintf("mixed-%03d", i),
+			"GET",
+			"http://api.internal/v1/mixed-poll",
+			fmt.Sprintf(`{"seq":%d}`, i),
+			ts,
+		)
+		m.Spec.Metadata = map[string]string{"type": metaType}
+		m.TestModeInfo.Lifetime = lifetime
+		pool = append(pool, m)
+	}
+
+	// Reference manager matching KEPLOY_MOCK_WINDOW=off Pass-1 staging.
+	unlimCopies := make([]*models.Mock, len(pool))
+	for i, m := range pool {
+		unlimCopies[i] = m.DeepCopy()
+	}
+	unlimFiltered := pkg.FilterConfigMocksTierAwareNoDeepCopy(context.Background(), zap.NewNop(), unlimCopies, winStart, winEnd, false, firstStart, true)
+	unlimMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(unlimMM.Close)
+	unlimMM.SeedStartupCutoff(firstStart)
+	unlimMM.SetMocksWithWindow(nil, unlimFiltered, winStart, winEnd)
+
+	// Windowed Pass-1 (!applyMapping) manager with tight 32 KiB budget so the
+	// 100-mock cohort (>64 and >32 KiB) defers as giant and mixes resident +
+	// off-heap filteredPartition=true and filteredPartition=false entries.
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(1 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range pool {
+		if err := disk.Add(m.DeepCopy()); err != nil {
+			t.Fatalf("disk.Add(%s): %v", m.Name, err)
+		}
+	}
+	disk.Finalize()
+
+	win, err := proxy.NewUnfilteredWindow(disk, 32<<10, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewUnfilteredWindow: %v", err)
+	}
+	winMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(winMM.Close)
+	winMM.SeedStartupCutoff(firstStart)
+	winMM.SetUnfilteredWindow(win)
+	winMM.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(2*time.Hour))
+	winMM.SetMocksWithWindow(nil, nil, winStart, winEnd)
+
+	if st := win.Stats(); st.ResidentMocks >= total {
+		t.Fatalf("precondition failed: expected truncated Pass-1 residency (<%d), got resident=%d", total, st.ResidentMocks)
+	}
+
+	hdrs := http.Header{"Host": {"api.internal"}, "Accept": {"application/json"}}
+	ctx := context.Background()
+	for call := 0; call < total+3; call++ {
+		uOK, uStub, _, _, uErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/mixed-poll", hdrs, nil, unlimMM, unlimMM, nil, true, true)
+		wOK, wStub, _, _, wErr := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/mixed-poll", hdrs, nil, winMM, winMM, nil, true, true)
+		if uErr != nil || wErr != nil || !uOK || !wOK || uStub == nil || wStub == nil {
+			t.Fatalf("call %d match failed: unlim=(%v,%v,%v) win=(%v,%v,%v)", call, uOK, uStub, uErr, wOK, wStub, wErr)
+		}
+		if wStub.Name != uStub.Name {
+			t.Fatalf("call %d chronological parity mismatch: win=%q unlim=%q", call, wStub.Name, uStub.Name)
+		}
+	}
+	if disk.LoadAllCalls() != 0 {
+		t.Fatalf("Pass-1 giant cursor triggered LoadAll=%d, want 0", disk.LoadAllCalls())
 	}
 }

@@ -3212,11 +3212,15 @@ func (a *Agent) seedConsumedRewinds(params models.MockFilterParams) {
 // alsoLoad names per-test mocks the on-disk store holds to read as well,
 // beside what params' own load reads.
 func (a *Agent) mocksForParams(ctx context.Context, params models.MockFilterParams, alsoLoad ...string) ([]*models.Mock, []*models.Mock, error) {
-	filtered, unfiltered, _, err := a.mocksForParamsWithRetain(ctx, params, false, false, false, alsoLoad...)
+	filtered, unfiltered, _, err := a.mocksForParamsInternal(ctx, params, false, false, false, false, alsoLoad...)
 	return filtered, unfiltered, err
 }
 
 func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
+	return a.mocksForParamsInternal(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, true, alsoLoad...)
+}
+
+func (a *Agent) mocksForParamsInternal(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, allowWindow bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
 	// Seed the startup-init cutoff from the set's earliest RECORDED test before
 	// anything else touches the window. Without it the cutoff follows whichever
 	// test fires FIRST, so a --test-sets selection, an ignored test or the
@@ -3467,7 +3471,8 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		winBudgetBytes = defaultUnfilteredWindowBudgetCap
 	}
 	ws, hasWinSetter := a.Proxy.(unfilteredWindowSetter)
-	useUnfilteredWindow := hasWinSetter &&
+	useUnfilteredWindow := allowWindow &&
+		hasWinSetter &&
 		unfDisk != nil &&
 		len(residentUnfiltered) == 0 &&
 		len(promotedToSession) == 0 &&
@@ -3506,7 +3511,9 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 			retainMappingUnfiltered = mapped && hasMappingProxy
 		}
 	} else {
-		a.clearPass2WindowIfSet()
+		if allowWindow {
+			a.clearPass2WindowIfSet()
+		}
 
 		if len(replaced) > 0 && storage.metrics != nil {
 			storage.metrics.recordFallbackReplaced()

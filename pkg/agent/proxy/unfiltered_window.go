@@ -1519,6 +1519,7 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		w.completeKeys[ck] = struct{}{}
 	}
 
+	inserted := false
 	if len(newEntries) > 0 {
 		w.admitCount.Add(int64(len(newEntries)))
 		if w.residentBytes > w.budgetBytes {
@@ -1526,18 +1527,21 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		}
 		w.noteMidTestHeapPressure()
 		m.treesMu.Lock()
-		if m.unfiltered != nil {
-			m.unfiltered.insertBatchIncremental(newEntries)
-		}
-		m.noteWindowAdmitted(newEntries)
-		kt := m.unfilteredByKind[kind]
-		if kt == nil {
-			kt = newTreeDbUnindexed(customComparator)
-			m.unfilteredByKind[kind] = kt
-		}
-		kt.insertBatchIncremental(newEntries)
-		for _, mk := range newDNS {
-			m.appendStatelessDNSLocked(mk)
+		if m.activeUnfilteredWindow() == w {
+			if m.unfiltered != nil {
+				m.unfiltered.insertBatchIncremental(newEntries)
+			}
+			m.noteWindowAdmitted(newEntries)
+			kt := m.unfilteredByKind[kind]
+			if kt == nil {
+				kt = newTreeDbUnindexed(customComparator)
+				m.unfilteredByKind[kind] = kt
+			}
+			kt.insertBatchIncremental(newEntries)
+			for _, mk := range newDNS {
+				m.appendStatelessDNSLocked(mk)
+			}
+			inserted = true
 		}
 		m.treesMu.Unlock()
 	}
@@ -1545,13 +1549,15 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 
 	if len(readThroughOut) > 0 {
 		m.treesMu.Lock()
-		for _, rt := range readThroughOut {
-			rt.mock.MarkPooled()
-			m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
+		if m.activeUnfilteredWindow() == w {
+			for _, rt := range readThroughOut {
+				rt.mock.MarkPooled()
+				m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
+			}
 		}
 		m.treesMu.Unlock()
 	}
-	if len(newEntries) > 0 {
+	if inserted {
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		// Bump ONLY the affected kind's revision — NEVER stagingEpoch!
 		m.bumpRevisionKind(kind)
@@ -1562,8 +1568,22 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 
 // StreamOffHeapCohort streams off-heap mocks for keys in bounded chunks of
 // chunkSize as transient matcher input (never inserted into m.unfiltered) when
-// EnsureCohort deferred a giant cohort (> giantCohortThreshold).
+// EnsureCohort deferred a giant cohort (> giantCohortThreshold), in canonical
+// (SortOrder, ID) order.
 func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return w.streamOffHeapCohort(m, kind, keys, chunkSize, false, visit)
+}
+
+// StreamOffHeapCohortByReqTime streams off-heap mocks for keys in bounded
+// chunks in single-pass chronological (ReqTimestampMock / GlobalIdx) order for
+// stateful cursor walks that require monotonically non-decreasing recordedBefore
+// order even when timestamp-mode (!applyMapping) mixes filtered and unfiltered
+// partitions.
+func (w *UnfilteredWindow) StreamOffHeapCohortByReqTime(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return w.streamOffHeapCohort(m, kind, keys, chunkSize, true, visit)
+}
+
+func (w *UnfilteredWindow) streamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, byReqTime bool, visit func(chunk []*models.Mock) bool) error {
 	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
 		return nil
 	}
@@ -1662,7 +1682,7 @@ func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind,
 		}
 		return false, nil
 	}
-	if applyMapping {
+	if applyMapping || byReqTime {
 		_, err := streamPass(0)
 		return err
 	}
@@ -1740,35 +1760,41 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	}
 	w.noteMidTestHeapPressure()
 	entry := []treeBatchEntry{{key: mk.TestModeInfo, mk: mk}}
+	inserted := false
 	m.treesMu.Lock()
-	if m.unfiltered == nil {
-		m.unfiltered = NewTreeDb(customComparator)
-	}
-	if m.unfilteredByKind == nil {
-		m.unfilteredByKind = make(map[models.Kind]*TreeDb)
-	}
-	if m.statelessUnfiltered == nil {
-		m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
-	}
-	if m.unfiltered != nil {
-		m.unfiltered.insertBatchIncremental(entry)
-	}
-	m.noteWindowAdmitted(entry)
-	kt := m.unfilteredByKind[mk.Kind]
-	if kt == nil {
-		kt = newTreeDbUnindexed(customComparator)
-		m.unfilteredByKind[mk.Kind] = kt
-	}
-	kt.insertBatchIncremental(entry)
-	if mk.Kind == models.DNS {
-		m.appendStatelessDNSLocked(mk)
+	if m.activeUnfilteredWindow() == w {
+		if m.unfiltered == nil {
+			m.unfiltered = NewTreeDb(customComparator)
+		}
+		if m.unfilteredByKind == nil {
+			m.unfilteredByKind = make(map[models.Kind]*TreeDb)
+		}
+		if m.statelessUnfiltered == nil {
+			m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
+		}
+		if m.unfiltered != nil {
+			m.unfiltered.insertBatchIncremental(entry)
+		}
+		m.noteWindowAdmitted(entry)
+		kt := m.unfilteredByKind[mk.Kind]
+		if kt == nil {
+			kt = newTreeDbUnindexed(customComparator)
+			m.unfilteredByKind[mk.Kind] = kt
+		}
+		kt.insertBatchIncremental(entry)
+		if mk.Kind == models.DNS {
+			m.appendStatelessDNSLocked(mk)
+		}
+		inserted = true
 	}
 	m.treesMu.Unlock()
 	w.mu.Unlock()
 
-	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
-	m.bumpRevisionKind(mk.Kind)
-	m.bumpSessionKind(mk.Kind)
+	if inserted {
+		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
+		m.bumpRevisionKind(mk.Kind)
+		m.bumpSessionKind(mk.Kind)
+	}
 	return nil
 }
 
@@ -1857,21 +1883,25 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 			newDNS = append(newDNS, mk)
 		}
 	}
+	inserted := false
 	if len(newEntries) > 0 {
 		w.admitCount.Add(int64(len(newEntries)))
 		m.treesMu.Lock()
-		if m.unfiltered != nil {
-			m.unfiltered.insertBatchIncremental(newEntries)
-		}
-		m.noteWindowAdmitted(newEntries)
-		kt := m.unfilteredByKind[kind]
-		if kt == nil {
-			kt = newTreeDbUnindexed(customComparator)
-			m.unfilteredByKind[kind] = kt
-		}
-		kt.insertBatchIncremental(newEntries)
-		for _, mk := range newDNS {
-			m.appendStatelessDNSLocked(mk)
+		if m.activeUnfilteredWindow() == w {
+			if m.unfiltered != nil {
+				m.unfiltered.insertBatchIncremental(newEntries)
+			}
+			m.noteWindowAdmitted(newEntries)
+			kt := m.unfilteredByKind[kind]
+			if kt == nil {
+				kt = newTreeDbUnindexed(customComparator)
+				m.unfilteredByKind[kind] = kt
+			}
+			kt.insertBatchIncremental(newEntries)
+			for _, mk := range newDNS {
+				m.appendStatelessDNSLocked(mk)
+			}
+			inserted = true
 		}
 		m.treesMu.Unlock()
 	}
@@ -1883,7 +1913,7 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 	}
 	w.mu.Unlock()
 
-	if len(newEntries) > 0 {
+	if inserted {
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
 		m.bumpRevisionKind(kind)
 		m.bumpSessionKind(kind)

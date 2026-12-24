@@ -535,6 +535,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// reportServedAnother and strict background header excusals).
 				how servedAs
 			)
+			endWinCall := integrations.BeginWindowCall(mockDb)
 			switch {
 			case provenswitch.On() && opts.Learn && !integrations.LearnEnded(mockDb):
 				// Record's full round: the learn step decides every request
@@ -696,6 +697,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 				}
 			}
+			endWinCall()
 			if errors.Is(err, errClientGone) {
 				// No one is left to answer, and a match cut short is no
 				// miss: the connection ends as if read to its end.

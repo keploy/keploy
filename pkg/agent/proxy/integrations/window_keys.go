@@ -152,6 +152,13 @@ type WindowBackstop interface {
 	PinWindowKind(kind models.Kind, reason string) error
 }
 
+// WindowReqTimeStreamer is optionally implemented alongside WindowBackstop to
+// stream off-heap giant cohorts in monotonic chronological (ReqTimestampMock)
+// order rather than canonical (SortOrder, ID) partition order.
+type WindowReqTimeStreamer interface {
+	StreamWindowOffHeapCohortByReqTime(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error
+}
+
 // WindowChunkFilter is optionally implemented by MockMemDb wrappers
 // (*scopedMockDb, *heldScope, *MockManager) so giant-cohort off-heap chunks
 // streamed via StreamWindowOffHeapCohort honour the caller's exact scope,
@@ -188,6 +195,22 @@ func unwrapWindowBackstop(db MockMemDb) WindowBackstop {
 	if bp, ok := db.(baseProvider); ok {
 		if b := bp.BaseMockDb(); b != nil && b != db {
 			return unwrapWindowBackstop(b)
+		}
+	}
+	return nil
+}
+
+func unwrapWindowReqTimeStreamer(db MockMemDb) WindowReqTimeStreamer {
+	if db == nil {
+		return nil
+	}
+	if rs, ok := db.(WindowReqTimeStreamer); ok {
+		return rs
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	if bp, ok := db.(baseProvider); ok {
+		if b := bp.BaseMockDb(); b != nil && b != db {
+			return unwrapWindowReqTimeStreamer(b)
 		}
 	}
 	return nil
@@ -266,6 +289,27 @@ func StreamWindowOffHeapCohort(db MockMemDb, kind models.Kind, keys []string, ch
 	})
 }
 
+// StreamWindowOffHeapCohortByReqTime streams off-heap mocks for a giant cohort
+// in monotonic chronological (ReqTimestampMock) order, filtering each chunk
+// through db's WindowChunkFilter chain. Falls back to StreamWindowOffHeapCohort
+// when db does not implement WindowReqTimeStreamer.
+func StreamWindowOffHeapCohortByReqTime(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	rs := unwrapWindowReqTimeStreamer(db)
+	if rs == nil {
+		return StreamWindowOffHeapCohort(db, kind, keys, chunkSize, visit)
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	return rs.StreamWindowOffHeapCohortByReqTime(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	})
+}
+
 // StreamWindowOffHeapCohortStaged streams raw off-heap staged mocks for a giant
 // cohort WITHOUT applying WindowChunkFilter (exactView.keep), for exact-serving
 // stateful sequence walks (servedWalk / stagedGroup) that must compute Span
@@ -277,6 +321,17 @@ func StreamWindowOffHeapCohortStaged(db MockMemDb, kind models.Kind, keys []stri
 		return nil
 	}
 	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, visit)
+}
+
+// StreamWindowOffHeapCohortStagedByReqTime streams raw off-heap staged mocks
+// for a giant cohort WITHOUT applying WindowChunkFilter in monotonic
+// chronological (ReqTimestampMock) order.
+func StreamWindowOffHeapCohortStagedByReqTime(db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	rs := unwrapWindowReqTimeStreamer(db)
+	if rs == nil {
+		return StreamWindowOffHeapCohortStaged(db, kind, keys, chunkSize, visit)
+	}
+	return rs.StreamWindowOffHeapCohortByReqTime(kind, keys, chunkSize, visit)
 }
 
 // AdmitWindowMock admits a single served mock (e.g. selected from a transient

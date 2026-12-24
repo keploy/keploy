@@ -135,6 +135,14 @@ func (c *countingGiantMockDB) StreamWindowOffHeapCohort(kind models.Kind, keys [
 	})
 }
 
+func (c *countingGiantMockDB) StreamWindowOffHeapCohortByReqTime(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return c.MockManager.StreamWindowOffHeapCohortByReqTime(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		c.streamedChunks++
+		c.streamedMocks += len(chunk)
+		return visit(chunk)
+	})
+}
+
 func makeGiantPollMock(name, method, rawURL string, status int, respBody, reqBody string, ts time.Time) *models.Mock {
 	return &models.Mock{
 		Version: models.GetVersion(),
