@@ -147,7 +147,9 @@ func TestACallPastWhatATestRecordedMissesWhenTheTestOwnsAPoolRecording(t *testin
 			h := httpint.New(lg)
 			mm.ServeExactTest("test-a", nil)
 			p.ContinueTestErrorCapture()
-			for i, want := range []string{`{"pool":1}`, `{"pool":3}`} {
+			// With per-test outside spending, GET /pool/1 is a read-only pool recording
+			// (ConsumeReuse), so repeated calls in test-a both answer {"pool":1}.
+			for i, want := range []string{`{"pool":1}`, `{"pool":1}`} {
 				if code, body, err := sendWithin(h, p, mm, httpGet("/pool/1")); err != nil || code != http.StatusOK || body != want {
 					t.Fatalf("test-a's call %d of /pool/1 got %d %s %v; want %s", i, code, body, err, want)
 				}

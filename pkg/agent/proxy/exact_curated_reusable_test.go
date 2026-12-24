@@ -69,6 +69,7 @@ func TestExactServing_CuratedBackgroundReusableAcrossMultipleTests(t *testing.T)
 	curatedEvict := makeExactCuratedMock("curated-pgv3", models.PostgresV3, t0, true)
 	curatedNonEvict := makeExactCuratedMock("curated-redis", models.Kind("Redis"), t0.Add(time.Second), true)
 	oneShotWorker := makeExactCuratedMock("oneshot-worker", models.Mongo, t0.Add(2*time.Second), false)
+	delivWorker := makeKafkaFetchDeliveryMock("deliv-worker", t0.Add(2500*time.Millisecond), false)
 	unreachedCurated := makeExactCuratedMock("unreached-curated", models.Mongo, t0.Add(3*time.Second), true)
 	ownB := makeExactCuratedMock("own-b", models.HTTP, t0.Add(5*time.Second), false)
 	ownC := makeExactCuratedMock("own-c", models.HTTP, t0.Add(10*time.Second), false)
@@ -76,14 +77,14 @@ func TestExactServing_CuratedBackgroundReusableAcrossMultipleTests(t *testing.T)
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
 	mm.SetMocksWithWindow(
-		[]*models.Mock{curatedEvict, curatedNonEvict, oneShotWorker, unreachedCurated, ownB, ownC},
+		[]*models.Mock{curatedEvict, curatedNonEvict, oneShotWorker, delivWorker, unreachedCurated, ownB, ownC},
 		nil,
 		models.BaseTime,
 		time.Now(),
 	)
 	// unreached-curated is passed in reusable but NOT in names — must NOT leak.
 	mm.ServeExactWorkerReusable(
-		[]string{curatedEvict.Name, curatedNonEvict.Name, oneShotWorker.Name},
+		[]string{curatedEvict.Name, curatedNonEvict.Name, oneShotWorker.Name, delivWorker.Name},
 		[]string{curatedEvict.Name, curatedNonEvict.Name, unreachedCurated.Name},
 	)
 
@@ -131,11 +132,18 @@ func TestExactServing_CuratedBackgroundReusableAcrossMultipleTests(t *testing.T)
 	if !mm.DeleteFilteredMock(*oneShotWorker) {
 		t.Fatalf("test-b DeleteFilteredMock(oneShotWorker) returned false")
 	}
+	if mm.DeleteFilteredMock(*oneShotWorker) {
+		t.Fatalf("test-b second DeleteFilteredMock(oneShotWorker) wrongly succeeded")
+	}
 	if sRevAfterMongo := mm.SessionRevisionByKind(models.Mongo); sRevAfterMongo != sRevBeforeMongo {
 		t.Fatalf("exact one-shot consume must not bump SessionRevisionByKind (%d -> %d)", sRevBeforeMongo, sRevAfterMongo)
 	}
+	if !mm.DeleteFilteredMock(*delivWorker) {
+		t.Fatalf("test-b DeleteFilteredMock(delivWorker) returned false")
+	}
 
-	// ---- Test C: curated mocks MUST still be visible and servable; oneShotWorker MUST be spent ----
+	// ---- Test C: curated mocks remain reusable; oneShotWorker starts fresh
+	// per test; delivWorker stays spent across tests. ----
 	mm.ServeExactTest("test-c", []*models.Mock{ownC})
 	fC, err := mm.GetFilteredMocks()
 	if err != nil {
@@ -147,8 +155,11 @@ func TestExactServing_CuratedBackgroundReusableAcrossMultipleTests(t *testing.T)
 	if !hasName(fC, curatedNonEvict.Name) {
 		t.Fatalf("test-c lost reusable curated mock %s after test-b used it", curatedNonEvict.Name)
 	}
-	if hasName(fC, oneShotWorker.Name) {
-		t.Fatalf("test-c still saw one-shot worker mock %s after test-b spent it", oneShotWorker.Name)
+	if !hasName(fC, oneShotWorker.Name) {
+		t.Fatalf("test-c lost per-test worker write mock %s", oneShotWorker.Name)
+	}
+	if hasName(fC, delivWorker.Name) {
+		t.Fatalf("test-c still saw single-use delivery %s after test-b spent it", delivWorker.Name)
 	}
 	if !mm.DeleteFilteredMock(*curatedEvict) {
 		t.Fatalf("test-c DeleteFilteredMock(curatedEvict) returned false")
@@ -196,7 +207,9 @@ func TestExactServing_CuratedWritesAndDeliveriesFailClosedOneShot(t *testing.T) 
 		t.Fatal("test fixture error: broker deliveries must satisfy models.IsMessageDelivery")
 	}
 
-	unsafeMocks := []*models.Mock{postWrite, pgInsert, mysqlWrite, kafkaCommit, kafkaFetch, sqsDelivery}
+	writeMocks := []*models.Mock{postWrite, pgInsert, mysqlWrite, kafkaCommit}
+	deliveryMocks := []*models.Mock{kafkaFetch, sqsDelivery}
+	unsafeMocks := append(append([]*models.Mock(nil), writeMocks...), deliveryMocks...)
 	allWorker := append([]*models.Mock{readOnlyGET}, unsafeMocks...)
 	workerNames := make([]string, 0, len(allWorker))
 	for _, mk := range allWorker {
@@ -210,25 +223,38 @@ func TestExactServing_CuratedWritesAndDeliveriesFailClosedOneShot(t *testing.T) 
 	// IsCuratedReadOnlyMock && !IsMessageDelivery and fail closed on the rest.
 	mm.ServeExactWorkerReusable(workerNames, workerNames)
 
-	// Window 1: consume every mock once.
+	// Window 1: readOnlyGET repeats; writes and deliveries answer once and
+	// refuse a second equal consume in the same test.
 	mm.ServeExactTest("test-1", []*models.Mock{own1})
-	if !mm.DeleteFilteredMock(*readOnlyGET) {
-		t.Fatal("test-1: expected read-only curated GET to serve")
+	if !mm.DeleteFilteredMock(*readOnlyGET) || !mm.DeleteFilteredMock(*readOnlyGET) {
+		t.Fatal("test-1: expected read-only curated GET to repeat within test")
 	}
 	for _, mk := range unsafeMocks {
 		if !mm.DeleteFilteredMock(*mk) {
 			t.Fatalf("test-1: expected first one-shot consume of %s to succeed", mk.Name)
 		}
+		if mm.DeleteFilteredMock(*mk) {
+			t.Fatalf("test-1: second equal consume of %s in the same test wrongly succeeded", mk.Name)
+		}
 	}
 
-	// Window 2: ONLY readOnlyGET may survive; all writes & deliveries MUST be spent.
+	// Window 2: readOnlyGET repeats; writes answer once per test (decision
+	// per-test outside spending) and refuse a second; deliveries MUST remain spent across tests.
 	mm.ServeExactTest("test-2", []*models.Mock{own2})
 	if !mm.DeleteFilteredMock(*readOnlyGET) {
 		t.Fatal("test-2: read-only curated GET must remain reusable across windows")
 	}
-	for _, mk := range unsafeMocks {
+	for _, mk := range writeMocks {
+		if !mm.DeleteFilteredMock(*mk) {
+			t.Fatalf("test-2: write mock %s did not start fresh in test-2", mk.Name)
+		}
 		if mm.DeleteFilteredMock(*mk) {
-			t.Fatalf("test-2: non-read-only or delivery mock %s was wrongly reused across windows", mk.Name)
+			t.Fatalf("test-2: write mock %s answered twice in test-2", mk.Name)
+		}
+	}
+	for _, mk := range deliveryMocks {
+		if mm.DeleteFilteredMock(*mk) {
+			t.Fatalf("test-2: delivery mock %s was wrongly reused across windows", mk.Name)
 		}
 	}
 }
@@ -274,18 +300,25 @@ func TestExactServing_SpendByKind_ReusableCuratedNotSpentAcrossStaging(t *testin
 	if !mm.SpendByKind(writeCurated) {
 		t.Fatal("test-bk-1: SpendByKind(writeCurated) returned false on first use")
 	}
+	if mm.SpendByKind(writeCurated) {
+		t.Fatal("test-bk-1: SpendByKind(writeCurated) wrongly succeeded twice in same test")
+	}
 	if !mm.SpendByKind(deliveryCurated) {
 		t.Fatal("test-bk-1: SpendByKind(deliveryCurated) returned false on first use")
 	}
 
-	// Window 2: readOnlyCurated MUST still answer SpendByKind; writeCurated and
-	// deliveryCurated MUST be spent and return false.
+	// Window 2: readOnlyCurated MUST still answer SpendByKind; writeCurated
+	// starts fresh per test (once in test-bk-2, second refused); deliveryCurated
+	// MUST stay spent across tests.
 	mm.ServeExactTest("test-bk-2", []*models.Mock{own2})
 	if !mm.SpendByKind(readOnlyCurated) {
 		t.Fatal("test-bk-2: reusable curated mock was wrongly spent by SpendByKind in test-bk-1")
 	}
+	if !mm.SpendByKind(writeCurated) {
+		t.Fatal("test-bk-2: write curated mock did not start fresh per test")
+	}
 	if mm.SpendByKind(writeCurated) {
-		t.Fatal("test-bk-2: non-read-only curated mock was wrongly reused by SpendByKind")
+		t.Fatal("test-bk-2: write curated mock answered twice in test-bk-2")
 	}
 	if mm.SpendByKind(deliveryCurated) {
 		t.Fatal("test-bk-2: Kafka Fetch message delivery was wrongly reused by SpendByKind")

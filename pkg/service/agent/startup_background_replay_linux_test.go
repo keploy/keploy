@@ -200,14 +200,20 @@ func TestMockReplayServesStartupBackgroundInTestWindowParityWithKeployTest(t *te
 				require.NoError(t, a.EndScope(ctx, ".::TestAppCRUD", 0))
 			}
 
-			// Open Test 2: spent @startup mock must NOT be re-served.
+			// Open Test 2: under per-test outside spending (KEPLOY_PROVEN=1), Test 2
+			// starts fresh for the @startup write (answers once, refuses second);
+			// unset legacy mode keeps once-per-staging behavior.
 			if mode.proven == "1" {
 				_, serr := a.ProvenBegin(ctx, models.ScopeReq{Name: "TestList", CanSkip: true})
 				require.Nil(t, serr)
+				bg2 := p.mm.Background(models.Mongo)
+				require.Len(t, bg2, 1, "Test 2 must start fresh for @startup recording per test")
+				require.True(t, p.mm.DeleteStartupMock(*bg2[0]), "Test 2 first consume of @startup must succeed")
+				require.Empty(t, p.mm.Background(models.Mongo), "Test 2 second consume must see @startup spent")
 			} else {
 				require.NoError(t, a.BeginScope(ctx, ".::TestList", 0))
+				require.Empty(t, p.mm.Background(models.Mongo), "once-spent @startup recording must not be re-served in Test 2")
 			}
-			require.Empty(t, p.mm.Background(models.Mongo), "once-spent @startup recording must not be re-served in Test 2")
 			perTest2, err := p.mm.GetFilteredMocksByKind(models.Mongo)
 			require.NoError(t, err)
 			require.Len(t, perTest2, 1)
@@ -272,7 +278,10 @@ func TestMockReplayServesStartupBackgroundInTestWindowParityWithKeployTest(t *te
 			require.NoError(t, ktAgent.UpdateMockParams(ctx, models.MockFilterParams{
 				Exact: &models.ExactServing{Test: "test-2", Owned: []string{"mock-t2-own"}},
 			}))
-			require.Empty(t, ktProxy.mm.Background(models.Mongo), "keploy test parity: spent @startup not re-served in test-2")
+			ktBG2 := ktProxy.mm.Background(models.Mongo)
+			require.Len(t, ktBG2, 1, "keploy test parity: test-2 starts fresh for @startup per test")
+			require.True(t, ktProxy.mm.DeleteStartupMock(*ktBG2[0]))
+			require.Empty(t, ktProxy.mm.Background(models.Mongo))
 		})
 	}
 }
@@ -532,6 +541,7 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			a.Proxy = p
 
 			startupToken := httpStartupMock("mock-startup-seed", "/seed", "seed-value-42", base)
+			startupToken.Spec.HTTPReq.Method = models.Method("POST")
 			ownT1 := httpStartupMock("mock-t1-out", "/echo?v=seed-value-42", "echo:seed-value-42", base.Add(2*time.Second))
 			ownT2 := httpStartupMock("mock-t2-out", "/next", "ok", base.Add(4*time.Second))
 
@@ -566,9 +576,12 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 			}
 
 			// Startup answer arrives inside TestConsumer and its output feeds TestConsumer's own call.
-			st1, body1 := p.call(t, "/seed")
+			st1, body1 := p.call(t, "POST /seed")
 			require.Equal(t, 200, st1)
 			require.Equal(t, "seed-value-42", body1)
+			// Second equal POST /seed in the same test is refused.
+			stDup, _ := p.call(t, "POST /seed")
+			require.NotEqual(t, 200, stDup, "second equal POST /seed in TestConsumer must be refused")
 
 			st2, body2 := p.call(t, "/echo?v="+body1)
 			require.Equal(t, 200, st2)
@@ -606,13 +619,19 @@ func TestMockReplayStartupAnswerDataflowRunsSequentially(t *testing.T) {
 				require.NoError(t, a.BeginScope(ctx, ".::TestAfter", 0))
 			}
 
-			// Sequential next test: spent @startup seed is no longer available.
-			st3, _ := p.call(t, "/seed")
-			require.NotEqual(t, 200, st3, "spent @startup mock must not be re-served to the next sequential test")
+			// Sequential next test: under per-test outside spending (KEPLOY_PROVEN=1),
+			// TestAfter starts fresh for POST /seed (answers once, refuses second);
+			// unset legacy mode keeps once-per-staging behavior.
+			st3, body3 := p.call(t, "POST /seed")
 			if mode.proven == "1" {
+				require.Equal(t, 200, st3, "TestAfter must get fresh POST /seed per test")
+				require.Equal(t, "seed-value-42", body3)
+				st4, _ := p.call(t, "POST /seed")
+				require.NotEqual(t, 200, st4, "second POST /seed in TestAfter must be refused")
 				_, serr := a.ProvenEnd(ctx, models.ScopeReq{Name: "TestAfter", CanSkip: true, Outcome: models.ScopeOutcomePassed})
 				require.Nil(t, serr)
 			} else {
+				require.NotEqual(t, 200, st3, "spent @startup mock must not be re-served to the next sequential test")
 				require.NoError(t, a.EndScope(ctx, ".::TestAfter", 0))
 			}
 		})

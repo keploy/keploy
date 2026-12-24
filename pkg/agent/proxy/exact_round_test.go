@@ -1188,11 +1188,14 @@ func TestTheTakeLogHoldsEverySpend(t *testing.T) {
 		forView bool
 	}{
 		{"a pool recording between tests", func(s *roundStore) { s.mm.ServeExactPool(models.PoolKeyNone, []string{"pool"}) }, "pool", "", false},
-		{"the worker scope's in a test", (*roundStore).inTest, "w-boot", "T1", false},
+		{"the worker scope's in a test", (*roundStore).inTest, "w-boot", "T1", true},
 		{"a protocol-phase recording evicted in a test", (*roundStore).inTest, "hs", "T1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newRoundStore(t)
+			if tc.mock == "w-boot" {
+				s.ms["w-boot"].Spec.HTTPReq.Method = models.Method("POST")
+			}
 			tc.at(s)
 			before := s.snapshot(t)
 			m := shown(before, tc.mock)

@@ -74,6 +74,8 @@ func poolAnswersOnceInATest(t *testing.T, consume func(mm *MockManager, m *model
 		return pollKept(t, mm, prefix, consume)
 	}
 	mm, ms := s12Set(t)
+	ms["pool"].Spec.HTTPReq.Method = models.Method("POST")
+	ms["w-boot"].Spec.HTTPReq.Method = models.Method("POST")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactWorker([]string{"w-boot"})
 	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
@@ -82,27 +84,25 @@ func poolAnswersOnceInATest(t *testing.T, consume func(mm *MockManager, m *model
 	}
 	for call := 2; call <= 3; call++ {
 		if got := pollMarked(t, mm, "pool"); got != "a miss" {
-			t.Fatalf("call %d of the recording the pool holds once was answered by %s; want a miss", call, got)
+			t.Fatalf("call %d of the write recording the pool holds once was answered by %s; want a miss", call, got)
 		}
 	}
 	equalNames(t, "the background after the pool answered", mm.Background(models.HTTP), "w-boot")
 	equalNames(t, "the spent background", mm.SpentBackground(models.HTTP), "pool")
-	// The worker scope's, through the same door, as before: once.
+	// The worker scope's write, through the same door: once in T1.
 	if got := pollMarked(t, mm, "w-boot"); got != "w-boot" {
 		t.Fatalf("the reached worker scope did not answer through the marking door: %s", got)
 	}
 	if got := pollMarked(t, mm, "w-boot"); got != "a miss" {
-		t.Fatalf("the worker scope's recording answered twice: %s", got)
+		t.Fatalf("the worker scope's write recording answered twice in T1: %s", got)
 	}
-	// Spent for the staging, not the view: the next test of the set and the
-	// gap after it find it spent.
+	// With per-test outside spending, T2 starts fresh (answers once, refuses second).
 	mm.ServeExactTest("T2", []*models.Mock{ms["other"]})
-	if got := pollMarked(t, mm, "pool"); got != "a miss" {
-		t.Fatalf("a pool recording T1 spent answered in T2: %s", got)
+	if got := pollMarked(t, mm, "pool"); got != "pool" {
+		t.Fatalf("T2 did not get a fresh pool write recording: %s", got)
 	}
-	mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
 	if got := pollMarked(t, mm, "pool"); got != "a miss" {
-		t.Fatalf("a pool recording a test spent answered again in the gap after it: %s", got)
+		t.Fatalf("a pool write recording answered twice in T2: %s", got)
 	}
 	// The next staging answers afresh.
 	mm.SetMocksWithWindow(nil, []*models.Mock{ms["own"], ms["other"], ms["w-boot"], ms["w-later"], ms["pool"]}, models.BaseTime, time.Now())
@@ -131,6 +131,7 @@ func poolSpentBetweenTests(t *testing.T, consume func(mm *MockManager, m *models
 		return pollKept(t, mm, prefix, consume)
 	}
 	mm, ms := s12Set(t)
+	ms["pool"].Spec.HTTPReq.Method = models.Method("POST")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactWorker(nil)
 	mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
@@ -141,9 +142,14 @@ func poolSpentBetweenTests(t *testing.T, consume func(mm *MockManager, m *models
 		t.Fatalf("a pool recording answered twice between tests: %s", got)
 	}
 	equalNames(t, "the spent background", mm.SpentBackground(models.HTTP), "pool")
+	// With per-test outside spending, an app-start/gap spend of an ordinary pool
+	// recording does not starve T1: T1 gets it fresh once and refuses a second.
 	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
+	if got := pollMarked(t, mm, "pool"); got != "pool" {
+		t.Fatalf("T1 did not get a fresh pool recording after app-start consume: %s", got)
+	}
 	if got := pollMarked(t, mm, "pool"); got != "a miss" {
-		t.Fatalf("a pool recording the gap spent answered the next test's call: %s", got)
+		t.Fatalf("pool write recording answered twice in T1: %s", got)
 	}
 }
 
@@ -164,6 +170,7 @@ func TestTheBackgroundRulesSpendOnlyThePoolThroughAKeepingDoor(t *testing.T) {
 
 func workerKeptBetweenTestsUnderTheBackgroundRules(t *testing.T, consume func(mm *MockManager, m *models.Mock) bool) {
 	mm, ms := s12Set(t)
+	ms["w-boot"].Spec.HTTPReq.Method = models.Method("POST")
 	poll := func(prefix string) string {
 		t.Helper()
 		return pollKept(t, mm, prefix, consume)
@@ -187,7 +194,7 @@ func workerKeptBetweenTestsUnderTheBackgroundRules(t *testing.T, consume func(mm
 		t.Fatalf("the worker: recording the gap reused did not answer in T1's window: %s", got)
 	}
 	if got := poll("w-boot"); got != "a miss" {
-		t.Fatalf("a worker: recording answered twice in T1's window: %s", got)
+		t.Fatalf("a worker: write recording answered twice in T1's window: %s", got)
 	}
 	mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
 	for call := 1; call <= 3; call++ {
@@ -195,9 +202,13 @@ func workerKeptBetweenTestsUnderTheBackgroundRules(t *testing.T, consume func(mm
 			t.Fatalf("between tests after a window spent it, call %d of the worker: recording was answered by %s", call, got)
 		}
 	}
+	// With per-test outside spending, T2 starts fresh (answers once, refuses second).
 	mm.ServeExactTest("T2", []*models.Mock{ms["other"]})
+	if got := poll("w-boot"); got != "w-boot" {
+		t.Fatalf("T2 did not get fresh worker write recording: %s", got)
+	}
 	if got := poll("w-boot"); got != "a miss" {
-		t.Fatalf("a worker: recording T1's window spent answered in T2's: %s", got)
+		t.Fatalf("a worker: write recording answered twice in T2's window: %s", got)
 	}
 }
 
