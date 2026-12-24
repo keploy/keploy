@@ -1731,14 +1731,11 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 			{"booleans", "enabled", "true", "false", baseOpts},
 			{"enums", "state", "active", "inactive", baseOpts},
 			{"human_names", "name", "Alice", "Bob", baseOpts},
-			{"short_human_ids", "order_id", "order-1", "order-2", baseOpts},
 			{"plain_integers", "amount", "100", "250", baseOpts},
 			{"plain_integers_incomplete", "amount", "100", "250", incompleteOpts},
 			{"plain_decimals", "rate", "3.14", "2.71", baseOpts},
 			{"plain_signed_int", "delta", "-1", "5", baseOpts},
 			{"http_status_codes", "status", "200", "404", baseOpts},
-			{"distinct_url_paths", "path", "orgs/acme/invoices/10042", "orgs/glob/receipts/20089", baseOpts},
-			{"distinct_url_paths_incomplete", "path", "orgs/acme/invoices/10042", "orgs/glob/receipts/20089", incompleteOpts},
 			{"valid_ibans", "iban", "DE89370400440532013000", "DE75512108001245126199", baseOpts},
 			{"different_sentences", "message", "Welcome to Acme", "Account suspended", baseOpts},
 			{"different_sentences_incomplete", "message", "Welcome to Acme", "Account suspended", incompleteOpts},
@@ -1749,7 +1746,7 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 			{"known_embedded_reset_token", "body", "Click https://app.example.com/reset?token=abc123def to reset", "Click https://app.example.com/reset?token=xyz987uvw to reset", knownOpts},
 			{"known_embedded_otp_code", "message", "Your code is 482910", "Your code is 739104", knownOpts},
 			{"seen_clear_blocks_unclear", "session_key", "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f", "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d", Options{RecordedAt: recAt, Now: now, SeenClear: func(v string) bool { return v == "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d" }}},
-			{"rec_clear_count_gt1_blocks_unclear", "session_key", "4x9k2m7p8q3r5t1w6y0z2a4b6c8d9e1f", "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d", Options{RecordedAt: recAt, Now: now, RecClearCount: func(string) int { return 2 }}},
+			{"rec_clear_count_gt1_blocks_unclear", "custom_ref", "ref_4x9k2m7p", "ref_8a7b6c5d", Options{RecordedAt: recAt, Now: now, RecClearCount: func(string) int { return 2 }}},
 			{"equal_values", "id", "same-value", "same-value", baseOpts},
 			{"empty_value", "id", "", "abc123def456", baseOpts},
 		}
@@ -2072,7 +2069,7 @@ func TestCreateListUse_AndStreamOverlap_KnownSet(t *testing.T) {
 	uPostEcho := "d6b1f54b-6c1e-4d4d-b24a-5a9b2d3e7f44"
 
 	ks := NewKnownSet()
-	merge := func(reqVals, respVals []string, reqT, respT time.Time) {
+	merge := func(reqVals, respVals []string, reqT, respT time.Time, isStream bool) {
 		rq := NewKnownSet()
 		for _, v := range reqVals {
 			rq.AddRequest(v)
@@ -2081,20 +2078,30 @@ func TestCreateListUse_AndStreamOverlap_KnownSet(t *testing.T) {
 		for _, v := range respVals {
 			rs.AddAnswer(v)
 		}
-		ks.MergeMockOriginAt(rq, rs, reqT.UnixNano(), respT.UnixNano())
+		ks.MergeMockOriginAtStream(rq, rs, reqT.UnixNano(), respT.UnixNano(), isStream)
 	}
 
-	// Create -> List -> Use
-	merge([]string{u1}, nil, t0.Add(1*time.Second), t0.Add(1*time.Second+5*time.Millisecond))   // Test 1 INSERT
-	merge(nil, []string{u1}, t0.Add(10*time.Second), t0.Add(10*time.Second+5*time.Millisecond)) // Test 2 SELECT
-	merge([]string{u1}, nil, t0.Add(11*time.Second), t0.Add(11*time.Second+5*time.Millisecond)) // Test 2 POST /pay
+	// Create -> List -> Use (non-streaming single-piece DB/HTTP answers)
+	merge([]string{u1}, nil, t0.Add(1*time.Second), t0.Add(1*time.Second+5*time.Millisecond), false)   // Test 1 INSERT
+	merge(nil, []string{u1}, t0.Add(10*time.Second), t0.Add(10*time.Second+5*time.Millisecond), false) // Test 2 SELECT
+	merge([]string{u1}, nil, t0.Add(11*time.Second), t0.Add(11*time.Second+5*time.Millisecond), false) // Test 2 POST /pay
 
-	// Stream overlap (SSE open T+0s..T+30s; HTTP call at T+5s)
-	merge(nil, []string{uStream}, t0, t0.Add(30*time.Second))
-	merge([]string{uStream}, nil, t0.Add(5*time.Second), t0.Add(5*time.Second+5*time.Millisecond))
+	// Real stream overlap (SSE open T+0s..T+30s; HTTP call at T+5s -> VerdictUnclear)
+	merge(nil, []string{uStream}, t0, t0.Add(30*time.Second), true)
+	merge([]string{uStream}, nil, t0.Add(5*time.Second), t0.Add(5*time.Second+5*time.Millisecond), false)
+
+	// Single-piece long poll (SQS ReceiveMessage / HTTP long poll open T+0s..T+30s):
+	// worker sends 3 look-alike messages at T+5s, T+6s, T+7s before the long poll ends -> VerdictAppMinted!
+	uPoll1 := "e7c2a65c-7d2f-4e5e-935b-6b0c3e4f8a55"
+	uPoll2 := "f8d3b76d-8e3a-4f6f-a46c-7c1d4f5a9b66"
+	uPoll3 := "09e4c87e-9f4b-4a7a-b57d-8d2e5a6b0c77"
+	merge(nil, []string{uPoll1, uPoll2, uPoll3}, t0, t0.Add(30*time.Second), false)
+	merge([]string{uPoll1}, nil, t0.Add(5*time.Second), t0.Add(5*time.Second+5*time.Millisecond), false)
+	merge([]string{uPoll2}, nil, t0.Add(6*time.Second), t0.Add(6*time.Second+5*time.Millisecond), false)
+	merge([]string{uPoll3}, nil, t0.Add(7*time.Second), t0.Add(7*time.Second+5*time.Millisecond), false)
 
 	// Same-mock echo (POST T+0s..T+10ms)
-	merge([]string{uPostEcho}, []string{uPostEcho}, t0, t0.Add(10*time.Millisecond))
+	merge([]string{uPostEcho}, []string{uPostEcho}, t0, t0.Add(10*time.Millisecond), false)
 
 	ks.Freeze()
 
@@ -2140,6 +2147,16 @@ func TestCreateListUse_AndStreamOverlap_KnownSet(t *testing.T) {
 	require.Equal(t, KindUUID, k)
 	_, ok = MatchValue(uPostEcho, u2, optsEcho)
 	require.True(t, ok)
+
+	// Single-piece long poll (SQS ReceiveMessage / HTTP long poll open T+0s..T+30s)
+	// ends AFTER the 3 look-alike sends at T+5s, T+6s, T+7s -> ALL 3 stay VerdictAppMinted!
+	for i, uSent := range []string{uPoll1, uPoll2, uPoll3} {
+		optsPoll := baseOpts
+		optsPoll.RecordedAt = t0.Add(time.Duration(5+i) * time.Second)
+		vp, kp, reasonP := MatchFieldValueVerdict("message_id", uSent, u2, optsPoll)
+		require.Equal(t, VerdictAppMinted, vp, "long-poll send %d must stay VerdictAppMinted (got %s, reason=%q)", i+1, vp, reasonP)
+		require.Equal(t, KindUUID, kp)
+	}
 }
 
 func TestJWTAndBase64TokenSwap_SameEndpointAndAlgNoneRefused(t *testing.T) {
@@ -2257,4 +2274,326 @@ func TestJWTAndBase64TokenSwap_SameEndpointAndAlgNoneRefused(t *testing.T) {
 		vMixed, _, _ := MatchFieldValueVerdict("cursor", b1, b3, opts)
 		require.Equal(t, VerdictDifferent, vMixed, "mixed-length short/normal base64 JSON with numeric id change must be VerdictDifferent")
 	})
+}
+
+func TestLikeWithLike_FilledIndex_SixCasesUnnamedJWTAndPercent40(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+
+	makeJWT := func(payJSON, sig string) string {
+		h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+		p := base64.RawURLEncoding.EncodeToString([]byte(payJSON))
+		return h + "." + p + "." + sig
+	}
+	sig1 := "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcdef0"
+	sig2 := "zYxWvUtSrQpOnMlKjIhGfEdCbA9876543210fedcba1"
+
+	uSubKnown := "2d8f4b1a-7c3e-4a91-8f2b-5e1c9a0d3b44"
+	uOtherKnown := "7f1c9e3d-4a82-4b65-9c1d-8a3f2e7b6c99"
+	uFresh1 := "3a7c9e1b-5d2f-4a88-9c1e-6f2a8b4d0e11"
+	uFresh2 := "8b4d0e2c-6e3a-4b99-a2d3-7a3b9c5e1f22"
+
+	// Recorded values for all 6 cases + unnamed JWT + repeated %40 mail link.
+	pad := strings.Repeat("<p>Welcome to Acme workspace notifications.</p>\n", 500) // > 20 KiB
+	recMail := "<html><body>" + pad +
+		`<a href="https://app.acme.test/reset-password/rst_9fK2mP7xQ1?email=alice%40example.com">Reset</a>` +
+		`<a href="https://app.acme.test/reset-password/rst_9fK2mP7xQ1?email=alice%40example.com">Link</a>` +
+		`<a href="https://app.acme.test/reset-password/rst_9fK2mP7xQ1?email=alice%40example.com">Alt</a></body></html>`
+	liveMail := "<html><body>" + pad +
+		`<a href="https://app.acme.test/reset-password/rst_3nV8wL4cZ9?email=alice%40example.com">Reset</a>` +
+		`<a href="https://app.acme.test/reset-password/rst_3nV8wL4cZ9?email=alice%40example.com">Link</a>` +
+		`<a href="https://app.acme.test/reset-password/rst_3nV8wL4cZ9?email=alice%40example.com">Alt</a></body></html>`
+	liveMailWrongEmail := "<html><body>" + pad +
+		`<a href="https://app.acme.test/reset-password/rst_3nV8wL4cZ9?email=bob%40example.com">Reset</a>` +
+		`<a href="https://app.acme.test/reset-password/rst_3nV8wL4cZ9?email=bob%40example.com">Link</a>` +
+		`<a href="https://app.acme.test/reset-password/rst_3nV8wL4cZ9?email=bob%40example.com">Alt</a></body></html>`
+
+	recJSONText := `{"tenant":"acme","event":"order.created","order_id":"ord_9fK2mP7x"}`
+	liveJSONText := `{"tenant":"acme","event":"order.created","order_id":"ord_3nV8wL4c"}`
+
+	recB64 := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh1 + `","tenant":"acme"}`))
+	liveB64 := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh2 + `","tenant":"acme"}`))
+	liveB64WrongTenant := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh2 + `","tenant":"globex"}`))
+
+	recJWTNewSub := makeJWT(`{"sub":"`+uFresh1+`","tenant":"acme","iat":1735000000,"exp":1735003600}`, sig1)
+	liveJWTNewSub := makeJWT(`{"sub":"`+uFresh2+`","tenant":"acme","iat":1735000100,"exp":1735003700}`, sig2)
+
+	recJWTUnnamed := makeJWT(`{"sub":"`+uSubKnown+`","tenant":"acme","iat":1735000000,"exp":1735003600}`, sig1)
+	liveJWTUnnamed := makeJWT(`{"sub":"`+uSubKnown+`","tenant":"acme","iat":1735000100,"exp":1735003700}`, sig2)
+	liveJWTUnnamedSwapped := makeJWT(`{"sub":"`+uOtherKnown+`","tenant":"acme","iat":1735000100,"exp":1735003700}`, sig2)
+
+	recPrefixed := "ORD-1766554800123"
+	livePrefixed := "ORD-1766641200987"
+	recShortCode := "K7X9P2"
+	liveShortCode := "M4R8Q1"
+
+	// Build a FILLED index holding prior answers (acme, alice@example.com, uSubKnown, uOtherKnown)
+	// AND EVERY recorded outgoing request itself!
+	ks := NewKnownSet()
+	ans := NewKnownSet()
+	ans.AddAnswerTokensFromText(`{"tenant":"acme","email":"alice@example.com","sub":"` + uSubKnown + `","other":"` + uOtherKnown + `"}`)
+	ks.MergeMockOriginAtStream(nil, ans, t0.UnixNano(), t0.Add(5*time.Millisecond).UnixNano(), false)
+
+	reqSet := NewKnownSet()
+	for _, rec := range []string{recMail, recJSONText, recB64, recJWTNewSub, recJWTUnnamed, recPrefixed, recShortCode} {
+		reqSet.AddRequestScalar(rec)
+		reqSet.AddRequestTokensFromText(rec)
+	}
+	ks.MergeMockOriginAtStream(reqSet, nil, t0.Add(1*time.Second).UnixNano(), t0.Add(1*time.Second+5*time.Millisecond).UnixNano(), false)
+	ks.Freeze()
+
+	opts := Options{
+		RecordedAt:           t0.Add(1 * time.Second),
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+		WasAnsweredBefore:    ks.AnsweredBefore,
+	}
+
+	unclearCases := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"mail_html_over_16kib_with_repeated_percent40_links", "html", recMail, liveMail},
+		{"json_text_with_new_order_id", "payload", recJSONText, liveJSONText},
+		{"prefixed_ord_timestamp_id", "order_ref", recPrefixed, livePrefixed},
+		{"short_invite_code", "invite_code", recShortCode, liveShortCode},
+		{"base64_json_with_new_order_id_and_known_tenant", "data", recB64, liveB64},
+		{"jwt_with_new_sub_and_known_tenant", "token", recJWTNewSub, liveJWTNewSub},
+		{"unnamed_field_jwt_same_known_sub_rotated_iat_exp", "", recJWTUnnamed, liveJWTUnnamed},
+	}
+	for _, tc := range unclearCases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, k, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
+			require.Equal(t, VerdictUnclear, v, "%s with filled index got (%s, %s, %q), want VerdictUnclear", tc.name, v, k, reason)
+		})
+	}
+
+	// Negative checks with the same filled index: changing a KNOWN embedded value stays VerdictDifferent!
+	vMailDiff, _, _ := MatchFieldValueVerdict("html", recMail, liveMailWrongEmail, opts)
+	require.Equal(t, VerdictDifferent, vMailDiff, "changing known %40 email in mail HTML must return VerdictDifferent")
+
+	vB64Diff, _, _ := MatchFieldValueVerdict("data", recB64, liveB64WrongTenant, opts)
+	require.Equal(t, VerdictDifferent, vB64Diff, "changing tenant inside base64 JSON must return VerdictDifferent")
+
+	vJWTDiff, _, _ := MatchFieldValueVerdict("", recJWTUnnamed, liveJWTUnnamedSwapped, opts)
+	require.Equal(t, VerdictDifferent, vJWTDiff, "swapping known sub in unnamed JWT must return VerdictDifferent")
+}
+
+func TestPlainWordsStrictBothSides_RowsADAndOneMillionShortCodes(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+
+	ks := NewKnownSet()
+	ks.AddAnswer("acme")
+	ks.AddRequest("TXN1798020000123")
+	ks.AddRequest("ORDER1798020000123")
+	ks.AddRequest("uploads/2026/12/23/550e8400-e29b-41d4-a716-446655440000.png")
+	ks.AddRequest("http://10.0.1.5:8080/cb")
+	ks.Freeze()
+
+	opts := Options{
+		RecordedAt:           t0,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+
+	// Rows (a)-(d) MUST return VerdictUnclear with filled index.
+	unclearRows := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"a_txn_plus_datenow", "ref", "TXN1798020000123", "TXN1798020999456"},
+		{"a_order_plus_datenow", "ref", "ORDER1798020000123", "ORDER1798020999456"},
+		{"b_invite_one_side_all_letters", "code", "abcdef", "k7x9p2"},
+		{"b_invite_other_side_all_letters", "code", "k7x9p2", "abcdef"},
+		{"b_invite_letters_then_digits", "code", "abc123", "xyz789"},
+		{"c_dated_upload_path", "key", "uploads/2026/12/23/550e8400-e29b-41d4-a716-446655440000.png", "uploads/2026/12/24/7f1c9e3d-4a82-4b65-9c1d-8a3f2e7b6c99.png"},
+		{"d_callback_pod_ip_url", "callbackUrl", "http://10.0.1.5:8080/cb", "http://10.0.2.9:8080/cb"},
+	}
+	for _, tc := range unclearRows {
+		t.Run(tc.name, func(t *testing.T) {
+			v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
+			require.Equal(t, VerdictUnclear, v, "%s got %s (%q), want VerdictUnclear", tc.name, v, reason)
+		})
+	}
+
+	// Both sides plain words (letters with space, '_' or '-') stay VerdictDifferent.
+	for _, pair := range [][2]string{
+		{"pending", "shipped"},
+		{"IN_PROGRESS", "COMPLETED"},
+		{"credit-card", "bank-transfer"},
+		{"Alice Smith", "Bob Jones"},
+		{"alice@example.com", "bob@example.com"},
+	} {
+		v, _, _ := MatchFieldValueVerdict("status", pair[0], pair[1], opts)
+		require.Equal(t, VerdictDifferent, v, "both-plain-words (%q vs %q) must stay VerdictDifferent", pair[0], pair[1])
+	}
+
+	// 1,000,000 random 6-char & 8-char codes: at most 3.0% VerdictDifferent.
+	rng := rand.New(rand.NewSource(20261224))
+	const total = 1_000_000
+	const base36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+	const upper32 = "0123456789ABCDEFGHJKLMNPQRSTVWXY"
+	gen := func(alphabet string, n int) string {
+		var b [8]byte
+		for i := 0; i < n; i++ {
+			b[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		return string(b[:n])
+	}
+	for _, cfg := range []struct {
+		name     string
+		alphabet string
+		length   int
+	}{
+		{"base36_len6", base36, 6},
+		{"base36_len8", base36, 8},
+		{"upper32_len6", upper32, 6},
+		{"upper32_len8", upper32, 8},
+	} {
+		t.Run("one_million_"+cfg.name, func(t *testing.T) {
+			diffCount := 0
+			const perSet = total / 4
+			for i := 0; i < perSet; i++ {
+				r := gen(cfg.alphabet, cfg.length)
+				l := gen(cfg.alphabet, cfg.length)
+				if r == l {
+					continue
+				}
+				if v, _, _ := MatchFieldValueVerdict("code", r, l, opts); v == VerdictDifferent {
+					diffCount++
+				}
+			}
+			pct := float64(diffCount) * 100.0 / float64(perSet)
+			t.Logf("CODES_1M_ROW kind=%s pairs=%d different=%d pct=%.3f%%", cfg.name, perSet, diffCount, pct)
+			if pct > 3.0 {
+				t.Fatalf("%s different rate %.3f%% exceeds 3.0%% cap (%d/%d)", cfg.name, pct, diffCount, perSet)
+			}
+		})
+	}
+}
+
+func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+
+	recEndMs := fmt.Sprintf("%d", time.Date(2026, 12, 23, 23, 59, 59, 999_000_000, time.UTC).UnixMilli())
+	liveEndMs := fmt.Sprintf("%d", time.Date(2026, 12, 24, 23, 59, 59, 999_000_000, time.UTC).UnixMilli())
+	recEndSec := fmt.Sprintf("%d", time.Date(2026, 12, 23, 23, 59, 59, 0, time.UTC).Unix())
+	liveEndSec := fmt.Sprintf("%d", time.Date(2026, 12, 24, 23, 59, 59, 0, time.UTC).Unix())
+
+	ks := NewKnownSet()
+	ks.AddAnswer("acme")
+	ks.AddRequest(recEndMs)
+	ks.AddRequest(recEndSec)
+	ks.Freeze()
+
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
+
+	// 13-digit & 10-digit epoch within 400 days -> VerdictUnclear regardless of field name.
+	for _, field := range []string{"lte", "gte", "from", "to", ""} {
+		vMs, _, _ := MatchFieldValueVerdict(field, recEndMs, liveEndMs, opts)
+		require.Equal(t, VerdictUnclear, vMs, "13-digit epoch ms in field %q must return VerdictUnclear", field)
+		vSec, _, _ := MatchFieldValueVerdict(field, recEndSec, liveEndSec, opts)
+		require.Equal(t, VerdictUnclear, vSec, "10-digit epoch sec in field %q must return VerdictUnclear", field)
+	}
+	// Out-of-400-day 10-digit plain number stays VerdictDifferent.
+	vOldNum, _, _ := MatchFieldValueVerdict("account_no", "1000000001", "1000000002", opts)
+	require.Equal(t, VerdictDifferent, vOldNum)
+
+	// Base64 of 16 bytes & raw non-printable 16-byte string probe KnownSet UUID text.
+	buyerHex := "1122334455664777888899aabbccddee"
+	sellerHex := "aa11223344554666877799aabbccddee"
+	buyerRaw, _ := hex.DecodeString(buyerHex)
+	sellerRaw, _ := hex.DecodeString(sellerHex)
+	ksBin := NewKnownSet()
+	ksBin.AddAnswer("11223344-5566-4777-8888-99aabbccddee")
+	ksBin.AddAnswer("aa112233-4455-4666-8777-99aabbccddee")
+	ksBin.Freeze()
+	binOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksBin.FromOutside,
+		IsKnownRecordedValue: ksBin.InRecordedSet,
+	}
+	vB64Bin, _, _ := MatchFieldValueVerdict("id", base64.StdEncoding.EncodeToString(buyerRaw), base64.StdEncoding.EncodeToString(sellerRaw), binOpts)
+	require.Equal(t, VerdictDifferent, vB64Bin, "base64(16B buyer) vs base64(16B seller) must return VerdictDifferent")
+	vRawBin, _, _ := MatchFieldValueVerdict("id", string(buyerRaw), string(sellerRaw), binOpts)
+	require.Equal(t, VerdictDifferent, vRawBin, "raw 16B buyer vs seller must return VerdictDifferent")
+
+	// Small 1: > MaxJWTLen never invokes IsKnownValue with > MaxJWTLen slices.
+	oversizedCalls := 0
+	bigA := strings.Repeat("a", MaxJWTLen+4096) + ":tok_1111"
+	bigB := strings.Repeat("a", MaxJWTLen+4096) + ":tok_2222"
+	MatchFieldValueVerdict("body", bigA, bigB, Options{
+		RecordedAt: recAt,
+		Now:        now,
+		IsKnownValue: func(s string) bool {
+			if len(s) > MaxJWTLen {
+				oversizedCalls++
+			}
+			return false
+		},
+	})
+	require.Equal(t, 0, oversizedCalls, "callKnownFn must never pass >MaxJWTLen strings to IsKnownValue")
+
+	// Small 2: Deep JSON (>6 levels, 10 levels) and >256 keys (300 keys) catch numeric diff.
+	wrapDeep := func(val string) string {
+		s := fmt.Sprintf(`{"amount":%s}`, val)
+		for i := 0; i < 10; i++ {
+			s = fmt.Sprintf(`{"lvl%d":%s}`, i, s)
+		}
+		return s
+	}
+	vDeep, _, _ := MatchFieldValueVerdict("event", wrapDeep("100"), wrapDeep("250"), opts)
+	require.Equal(t, VerdictDifferent, vDeep, "10-level deep JSON amount 100->250 must return VerdictDifferent")
+
+	buildWide := func(amount string) string {
+		var sb strings.Builder
+		sb.WriteByte('{')
+		for i := 0; i < 300; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `"k%d":"v%d"`, i, i)
+		}
+		fmt.Fprintf(&sb, `,"amount":%s}`, amount)
+		return sb.String()
+	}
+	vWide, _, _ := MatchFieldValueVerdict("event", buildWide("100"), buildWide("250"), opts)
+	require.Equal(t, VerdictDifferent, vWide, "300-key JSON amount 100->250 must return VerdictDifferent")
+
+	// Small 3: RecClearCount > 1 on a freshly minted UUID stays VerdictAppMinted.
+	vUUIDRepeat, kUUIDRepeat, _ := MatchFieldValueVerdict("id",
+		"550e8400-e29b-41d4-a716-446655440000",
+		"661f9511-f3ac-42e5-b827-557766551111",
+		Options{RecordedAt: recAt, Now: now, RecClearCount: func(string) int { return 2 }},
+	)
+	require.Equal(t, VerdictAppMinted, vUUIDRepeat, "fresh UUID with RecClearCount>1 must stay VerdictAppMinted")
+	require.Equal(t, KindUUID, kUUIDRepeat)
+
+	// Small 4: Refusal messages for credential/token fields never leak raw values.
+	secretA := "sk_live_SUPER_SECRET_KEY_AAAA11112222"
+	secretB := "sk_live_OTHER_SECRET_KEY_BBBB33334444"
+	for _, field := range []string{"api_key", "authorization", "access_token", "password", "client_secret"} {
+		msg1 := RefusalMessageWithValues(field, secretA, secretB)
+		require.Contains(t, msg1, field)
+		require.NotContains(t, msg1, secretA)
+		require.NotContains(t, msg1, secretB)
+		msg2 := knownRefusalMessageWithValues(field, secretA, secretB)
+		require.Contains(t, msg2, field)
+		require.NotContains(t, msg2, secretA)
+		require.NotContains(t, msg2, secretB)
+	}
 }

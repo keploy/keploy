@@ -425,7 +425,7 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 					skippedOverflow++
 				}
 			}
-			ks.MergeMockOriginAt(reqScratch, respScratch, reqOrd, respOrd)
+			ks.MergeMockOriginAtStream(reqScratch, respScratch, reqOrd, respOrd, isStreamingAnswerMock(m))
 			if reqScratch.Len() > maxScratchKnownSetLen {
 				reqScratch = dynamicval.NewKnownSet()
 			} else {
@@ -451,6 +451,48 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 		skippedBodies: skippedBodies,
 		incomplete:    false,
 	}
+}
+
+// isStreamingAnswerMock reports whether m represents a true streaming answer
+// that can deliver tokens incrementally before its response closes
+// (text/event-stream, ndjson, stream+json, HTTP StreamBody, gRPC, Kafka).
+// Single-piece answers (including HTTP long polls and SQS ReceiveMessage)
+// return false because they cannot have delivered a token before ending.
+func isStreamingAnswerMock(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	switch m.Kind {
+	case models.GRPC_EXPORT, models.KAFKA:
+		return true
+	}
+	if m.Spec.HTTPResp != nil {
+		if len(m.Spec.HTTPResp.StreamBody) > 0 {
+			return true
+		}
+		for k, v := range m.Spec.HTTPResp.Header {
+			if strings.EqualFold(k, "Content-Type") && isStreamingContentType(v) {
+				return true
+			}
+		}
+	}
+	if m.Spec.HTTP2Resp != nil {
+		for k, v := range m.Spec.HTTP2Resp.Headers {
+			if strings.EqualFold(k, "content-type") && isStreamingContentType(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isStreamingContentType(ct string) bool {
+	low := strings.ToLower(ct)
+	return strings.Contains(low, "text/event-stream") ||
+		strings.Contains(low, "application/x-ndjson") ||
+		strings.Contains(low, "application/ndjson") ||
+		strings.Contains(low, "application/stream+json") ||
+		strings.Contains(low, "application/grpc")
 }
 
 // indexMockOriginSplit indexes a single mock's request and response fields

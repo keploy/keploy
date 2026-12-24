@@ -1312,8 +1312,94 @@ func isPascalOrCamelWordWithTrailingDigits(s string) bool {
 
 // ── Known-value and field-name helpers (Rules 1 & 3) ───────────────────────
 
+func hasNonPrintableByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func formatUUID16Bytes(b []byte) string {
+	const hexDigits = "0123456789abcdef"
+	var buf [36]byte
+	dst := 0
+	for i := 0; i < 16; i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			buf[dst] = '-'
+			dst++
+		}
+		buf[dst] = hexDigits[b[i]>>4]
+		buf[dst+1] = hexDigits[b[i]&0x0f]
+		dst += 2
+	}
+	return string(buf[:])
+}
+
+func decodeBase64Exact16Val(s string) ([]byte, bool) {
+	if len(s) < 22 || len(s) > 24 {
+		return nil, false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isB64 := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' || c == '='
+		if !isB64 {
+			return nil, false
+		}
+	}
+	var dec []byte
+	var err error
+	if strings.ContainsAny(s, "-_") {
+		if strings.ContainsRune(s, '=') {
+			dec, err = base64.URLEncoding.DecodeString(s)
+		} else {
+			dec, err = base64.RawURLEncoding.DecodeString(s)
+		}
+	} else {
+		if strings.ContainsRune(s, '=') {
+			dec, err = base64.StdEncoding.DecodeString(s)
+		} else {
+			dec, err = base64.RawStdEncoding.DecodeString(s)
+		}
+	}
+	if err != nil || len(dec) != 16 {
+		return nil, false
+	}
+	return dec, true
+}
+
+func callKnownUUID16(fn func(string) bool, raw []byte) bool {
+	if len(raw) != 16 {
+		return false
+	}
+	// RFC 4122 big-endian order.
+	if u := formatUUID16Bytes(raw); fn(u) || fn(stripDashesLower32(u)) {
+		return true
+	}
+	// C#/.NET legacy UUID byte order.
+	var cs [16]byte
+	cs[0], cs[1], cs[2], cs[3] = raw[3], raw[2], raw[1], raw[0]
+	cs[4], cs[5] = raw[5], raw[4]
+	cs[6], cs[7] = raw[7], raw[6]
+	copy(cs[8:], raw[8:])
+	if u := formatUUID16Bytes(cs[:]); fn(u) || fn(stripDashesLower32(u)) {
+		return true
+	}
+	// Java legacy UUID byte order.
+	var jv [16]byte
+	for i := 0; i < 8; i++ {
+		jv[i] = raw[7-i]
+		jv[8+i] = raw[15-i]
+	}
+	if u := formatUUID16Bytes(jv[:]); fn(u) || fn(stripDashesLower32(u)) {
+		return true
+	}
+	return false
+}
+
 func callKnownFn(fn func(string) bool, v string) bool {
-	if fn == nil || v == "" {
+	if fn == nil || v == "" || len(v) > MaxJWTLen {
 		return false
 	}
 	if fn(v) {
@@ -1325,6 +1411,17 @@ func callKnownFn(fn func(string) bool, v string) bool {
 	// Also probe canonical dashless form when v is a dashed UUID.
 	if isAnyUUIDSyntax(v) {
 		if fn(stripDashesLower32(v)) {
+			return true
+		}
+	}
+	// Probe 16-byte raw non-printable binary strings (MySQL BINARY(16) rows)
+	// and base64-encoded 16-byte values (MySQL COM_STMT_EXECUTE parameters).
+	if len(v) == 16 && hasNonPrintableByte(v) {
+		if callKnownUUID16(fn, []byte(v)) {
+			return true
+		}
+	} else if raw, ok := decodeBase64Exact16Val(v); ok {
+		if callKnownUUID16(fn, raw) {
 			return true
 		}
 	}
@@ -1360,11 +1457,11 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 	lcs := commonSuffixLen(recVal[lcp:], liveVal[lcp:])
 	recLo, recHi := lcp, len(recVal)-lcs
 	liveLo, liveHi := lcp, len(liveVal)-lcs
-	return hasKnownDelimitedInner(recVal, recLo, recHi, func(sub string) bool { return isKnownRec(opts, sub) }) ||
-		hasKnownDelimitedInner(liveVal, liveLo, liveHi, func(sub string) bool { return isKnownLive(opts, sub) })
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, func(sub string) bool { return isKnownRec(opts, sub) }) ||
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, func(sub string) bool { return isKnownLive(opts, sub) })
 }
 
-func hasKnownDelimitedInner(val string, diffLo, diffHi int, check func(string) bool) bool {
+func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, check func(string) bool) bool {
 	if diffLo >= diffHi {
 		return false
 	}
@@ -1393,17 +1490,20 @@ func hasKnownDelimitedInner(val string, diffLo, diffHi int, check func(string) b
 	overlapsDiff := func(lo, hi int) bool {
 		return hi > diffLo && lo < diffHi
 	}
+	differs := func(sub string) bool {
+		return len(sub) <= MaxJWTLen && !strings.Contains(otherVal, sub) && check(sub)
+	}
 	for a := 0; a < n; a++ {
 		idx := delims[a]
-		if idx >= 4 && overlapsDiff(0, idx) && check(val[:idx]) {
+		if idx >= 4 && overlapsDiff(0, idx) && differs(val[:idx]) {
 			return true
 		}
-		if len(val)-(idx+1) >= 4 && overlapsDiff(idx+1, len(val)) && check(val[idx+1:]) {
+		if len(val)-(idx+1) >= 4 && overlapsDiff(idx+1, len(val)) && differs(val[idx+1:]) {
 			return true
 		}
 		for b := a + 1; b < n; b++ {
 			lo, hi := idx+1, delims[b]
-			if hi-lo >= 4 && overlapsDiff(lo, hi) && check(val[lo:hi]) {
+			if hi-lo >= 4 && overlapsDiff(lo, hi) && differs(val[lo:hi]) {
 				return true
 			}
 		}
@@ -1434,7 +1534,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	for k, rv := range recKV {
 		lv, exists := liveKV[k]
 		if !exists {
-			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, 0, len(rv), func(sub string) bool { return isKnownRec(opts, sub) })) {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), func(sub string) bool { return isKnownRec(opts, sub) })) {
 				return true
 			}
 			continue
@@ -1448,7 +1548,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	}
 	for k, lv := range liveKV {
 		if _, exists := recKV[k]; !exists {
-			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, 0, len(lv), func(sub string) bool { return isKnownLive(opts, sub) })) {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), func(sub string) bool { return isKnownLive(opts, sub) })) {
 				return true
 			}
 		}
@@ -4539,26 +4639,19 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return VerdictDifferent, KindNone, ""
 	}
-	// (2) Top-level KNOWN values (and repeated clear-count values) stay
-	// VerdictDifferent, except credential rotation which passes through
-	// recognized matching below.
+	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
+	// rotation which passes through recognized matching below.
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
 		if !rotated && isKnownPair(opts, recVal, liveVal) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
 	}
-	if len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
-		if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
-			(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
-			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
-		}
-	}
 
 	// (3) Recognized dynamic class matching when the origin index is complete.
 	// If a value would otherwise match as VerdictAppMinted but appeared in an
-	// earlier or time-overlapping non-echoed answer (Create-List-Use or open
-	// stream), downgrade it to VerdictUnclear.
+	// earlier answer (or overlapping stream answer), downgrade it to
+	// VerdictUnclear.
 	if !opts.IndexIncomplete && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
 		if kind, ok := MatchIDOrToken(recVal, liveVal, opts); ok {
 			return VerdictAppMinted, kind, ""
@@ -4578,9 +4671,20 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		}
 	}
 
+	// (3b) Repeated clear-count values (checked after recognized UUID/token
+	// matching so a freshly minted ID repeated inside one request stays
+	// VerdictAppMinted).
+	if len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+		if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
+			(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
+			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+	}
+
 	// (4) Embedded KNOWN values inside wrappers, URLs, HTML mails (including
 	// repeated links and > 16 KiB mail HTML up to 256 KiB), JSON text, base64
-	// JSON, and JWT payloads always stay VerdictDifferent.
+	// JSON, and JWT payloads stay VerdictDifferent ONLY when a known token
+	// appears on one side and not the other (comparing like-with-like sets).
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
 		if !rotated && (hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
@@ -4592,9 +4696,15 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
-	// (6) Any non-known date/time pair that did not fit MatchTimestamp returns
-	// VerdictUnclear (never VerdictDifferent), except plain numbers in non-time
-	// fields which are handled by isPlainNumber below.
+	// (6) Any non-known date/time pair (including 10-digit or 13-digit epoch
+	// numbers within 400 days of their own clock regardless of field name)
+	// that did not fit MatchTimestamp returns VerdictUnclear.
+	if isRecentEpoch10Or13Pair(recVal, liveVal, opts) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "unrecognized epoch timestamp value"
+	}
 	if looksLikeTimestampPair(recVal, liveVal) {
 		if opts.RecordedAt.IsZero() {
 			return VerdictUnclear, KindNone, "recording has no request time"
@@ -4612,15 +4722,11 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
-	// (8) Plain words (ASCII/Unicode words, enums, booleans, currencies,
-	// statuses, human names, short word phrases, plain-word sentences, plain
-	// word/number resource paths, and plain-word emails) stay VerdictDifferent.
-	if isPlainSingleWord(recVal) || isPlainSingleWord(liveVal) ||
-		(isPlainWordPhrase(recVal) && isPlainWordPhrase(liveVal)) ||
-		(isPascalOrCamelWordWithTrailingDigits(recVal) && isPascalOrCamelWordWithTrailingDigits(liveVal)) ||
-		isPlainWordEmailPair(recVal, liveVal) ||
-		isDistinctResourcePathPair(recVal, liveVal) ||
-		isPlainWordSentence(recVal) || isPlainWordSentence(liveVal) {
+	// (8) Plain words stay VerdictDifferent ONLY when BOTH sides are plain
+	// words (letters only, with optional space, '_' or '-' between words;
+	// zero digits on either side) or plain-word emails (letters only).
+	if (isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
+		isStrictPlainWordEmailPair(recVal, liveVal) {
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
@@ -4744,99 +4850,112 @@ func isPlainAlphaWord(s string) bool {
 	return idx > 0 && (allLower || allUpper || titleCase)
 }
 
-func isWordPlusSmallDigits(s string) bool {
-	if len(s) < 2 || len(s) > 20 {
+func isRecentEpoch10Or13Pair(recVal, liveVal string, opts Options) bool {
+	if len(recVal) != len(liveVal) || (len(recVal) != 10 && len(recVal) != 13) {
 		return false
 	}
-	end := len(s)
-	digits := 0
-	for end > 0 && s[end-1] >= '0' && s[end-1] <= '9' {
-		end--
-		digits++
-	}
-	if digits == 0 || digits > 6 || end == 0 {
+	if !isAllDigits(recVal) || !isAllDigits(liveVal) {
 		return false
 	}
-	return isPlainAlphaWord(s[:end])
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	rNum, err1 := strconv.ParseInt(recVal, 10, 64)
+	lNum, err2 := strconv.ParseInt(liveVal, 10, 64)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	var rTime, lTime time.Time
+	if len(recVal) == 10 {
+		rTime = time.Unix(rNum, 0).UTC()
+		lTime = time.Unix(lNum, 0).UTC()
+	} else {
+		rTime = time.UnixMilli(rNum).UTC()
+		lTime = time.UnixMilli(lNum).UTC()
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	const maxWindow = 400 * 24 * time.Hour
+	return !exceedsDuration(rTime.Sub(opts.RecordedAt), maxWindow) &&
+		!exceedsDuration(lTime.Sub(now), maxWindow)
 }
 
-func isPlainWordPhrase(s string) bool {
+// isStrictPlainWords reports whether s consists strictly of plain alphabetic
+// words separated by spaces, '_' or '-' (with zero digits anywhere). For
+// space-separated prose sentences, basic punctuation around words is allowed.
+func isStrictPlainWords(s string) bool {
+	if len(s) == 0 || len(s) > 1024 || !utf8.ValidString(s) {
+		return false
+	}
+	if isPlainAlphaWord(s) {
+		return true
+	}
+	hasSpace := strings.ContainsRune(s, ' ')
+	if hasSpace {
+		if strings.ContainsAny(s, "<>{}[]=`@#$%^&*\\|/~") {
+			return false
+		}
+		fields := strings.Fields(s)
+		if len(fields) < 2 {
+			return false
+		}
+		words := 0
+		for _, f := range fields {
+			w := strings.Trim(f, ".,!?;:'\"()")
+			if w == "" {
+				continue
+			}
+			if strings.ContainsAny(w, "_-") {
+				if !isStrictDelimitedAlphaPhrase(w) {
+					return false
+				}
+			} else if !isPlainAlphaWord(w) {
+				return false
+			}
+			words++
+		}
+		return words >= 2
+	}
+	return isStrictDelimitedAlphaPhrase(s)
+}
+
+func isStrictDelimitedAlphaPhrase(s string) bool {
 	if len(s) < 3 || len(s) > 128 {
 		return false
 	}
-	var sep byte
-	sepCount := 0
+	hasSep := false
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '_' || c == '-' || c == '.' {
-			if sep == 0 {
-				sep = c
-			} else if sep != c {
-				return false
-			}
-			sepCount++
-		} else if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
-			return false
+		if s[i] == '_' || s[i] == '-' {
+			hasSep = true
 		}
 	}
-	if sepCount < 1 {
+	if !hasSep {
 		return false
 	}
-	parts := strings.Split(s, string(sep))
+	parts := strings.FieldsFunc(s, func(r rune) bool { return r == '_' || r == '-' })
 	if len(parts) < 2 || len(parts) > 8 {
 		return false
 	}
-	hasWord := false
-	allLower, allUpper, allTitle := true, true, true
+	// Reject leading/trailing or consecutive separators.
+	if s[0] == '_' || s[0] == '-' || s[len(s)-1] == '_' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if (s[i] == '_' || s[i] == '-') && (s[i-1] == '_' || s[i-1] == '-') {
+			return false
+		}
+	}
 	for _, p := range parts {
-		if len(p) == 0 {
+		if !isPlainAlphaWord(p) {
 			return false
 		}
-		if isAllDigits(p) {
-			if len(p) > 6 {
-				return false
-			}
-			continue
-		}
-		wordPart := p
-		if isWordPlusSmallDigits(p) {
-			end := len(p)
-			for end > 0 && p[end-1] >= '0' && p[end-1] <= '9' {
-				end--
-			}
-			wordPart = p[:end]
-		} else if !isPlainAlphaWord(p) {
-			return false
-		}
-		hasWord = true
-		if wordPart != strings.ToLower(wordPart) {
-			allLower = false
-		}
-		if wordPart != strings.ToUpper(wordPart) {
-			allUpper = false
-		}
-		if wordPart[0] < 'A' || wordPart[0] > 'Z' || wordPart[1:] != strings.ToLower(wordPart[1:]) {
-			allTitle = false
-		}
 	}
-	return hasWord && (allLower || allUpper || allTitle)
+	return true
 }
 
-func isPlainSingleWord(s string) bool {
-	if len(s) == 0 || len(s) > 128 {
-		return false
-	}
-	return isPlainAlphaWord(s) || isWordPlusSmallDigits(s)
-}
-
-func isPlainWordValue(s string) bool {
-	if len(s) == 0 || len(s) > 128 {
-		return false
-	}
-	return isPlainAlphaWord(s) || isWordPlusSmallDigits(s) || isPlainWordPhrase(s)
-}
-
-func isPlainWordEmailPair(recVal, liveVal string) bool {
+func isStrictPlainWordEmailPair(recVal, liveVal string) bool {
 	if strings.ContainsAny(recVal, " \t\r\n") || strings.ContainsAny(liveVal, " \t\r\n") {
 		return false
 	}
@@ -4862,7 +4981,7 @@ func isPlainWordEmailPair(recVal, liveVal string) bool {
 			return false
 		}
 		for _, p := range domParts {
-			if !isPlainWordValue(p) {
+			if !isStrictPlainWords(p) {
 				return false
 			}
 		}
@@ -4871,171 +4990,113 @@ func isPlainWordEmailPair(recVal, liveVal string) bool {
 	return isPlainEmail(recVal) && isPlainEmail(liveVal)
 }
 
-func isPlainWordSentence(s string) bool {
-	if len(s) < 3 || len(s) > 1024 || !strings.ContainsRune(s, ' ') {
-		return false
-	}
-	if strings.ContainsAny(s, "<>{}[]=`@#$%^&*\\|/~") {
-		return false
-	}
-	fields := strings.Fields(s)
-	if len(fields) < 2 {
-		return false
-	}
-	wordCount := 0
-	for _, f := range fields {
-		w := strings.Trim(f, ".,!?;:'\"()-")
-		if w == "" {
-			continue
-		}
-		if !isPlainAlphaWord(w) {
-			return false
-		}
-		wordCount++
-	}
-	return wordCount >= 2
-}
-
-func isDistinctResourcePathPair(recVal, liveVal string) bool {
-	if len(recVal) > 512 || len(liveVal) > 512 {
-		return false
-	}
-	if strings.ContainsAny(recVal, " \t\r\n") || strings.ContainsAny(liveVal, " \t\r\n") {
-		return false
-	}
-	if hasHTTPURLScheme(recVal) && hasHTTPURLScheme(liveVal) {
-		u1, err1 := url.Parse(recVal)
-		u2, err2 := url.Parse(liveVal)
-		if err1 != nil || err2 != nil {
-			return false
-		}
-		if !strings.EqualFold(u1.Scheme, u2.Scheme) || u1.Host != u2.Host {
-			return true
-		}
-		if u1.Path != u2.Path {
-			return isDistinctSlashPath(u1.Path, u2.Path)
-		}
-		return false
-	}
-	if !strings.ContainsRune(recVal, '/') || !strings.ContainsRune(liveVal, '/') {
-		return false
-	}
-	if strings.ContainsAny(recVal, "+=$") || strings.ContainsAny(liveVal, "+=$") {
-		return false
-	}
-	if IsBase64Token(recVal) && IsBase64Token(liveVal) {
-		return false
-	}
-	return isDistinctSlashPath(recVal, liveVal)
-}
-
-func isDistinctSlashPath(p1, p2 string) bool {
-	s1 := strings.Split(strings.Trim(p1, "/"), "/")
-	s2 := strings.Split(strings.Trim(p2, "/"), "/")
-	if len(s1) < 2 || len(s2) < 2 {
-		return false
-	}
-	if len(s1) != len(s2) {
-		for _, seg := range s1 {
-			if !isPlainWordValue(seg) && !isPlainNumber(seg) {
-				return false
-			}
-		}
-		for _, seg := range s2 {
-			if !isPlainWordValue(seg) && !isPlainNumber(seg) {
-				return false
-			}
-		}
-		return true
-	}
-	for i := range s1 {
-		if s1[i] == s2[i] {
-			continue
-		}
-		a, b := s1[i], s2[i]
-		if isPlainNumber(a) || isPlainNumber(b) || isPlainWordValue(a) || isPlainWordValue(b) {
-			return true
-		}
-	}
-	return false
-}
-
-func isEmbeddedTokenBoundary(c byte) bool {
-	switch c {
-	case ' ', '\t', '\r', '\n', '"', '\'', '=', '?', '&', '/', ':', ',', ';',
-		'(', ')', '[', ']', '{', '}', '<', '>':
-		return true
-	}
-	return false
-}
-
-func extractEmbeddedDiffToken(recVal, liveVal string) (prefix, recDiff, liveDiff, suffix string, ok bool) {
-	lcp := commonPrefixLen(recVal, liveVal)
-	lcs := commonSuffixLen(recVal[lcp:], liveVal[lcp:])
-	p := lcp
-	for p > 0 && !isEmbeddedTokenBoundary(recVal[p-1]) {
-		p--
-	}
-	s := lcs
-	for s > 0 && !isEmbeddedTokenBoundary(recVal[len(recVal)-s]) {
-		s--
-	}
-	if p+s > len(recVal) || p+s > len(liveVal) {
-		return "", "", "", "", false
-	}
-	rMid := recVal[p : len(recVal)-s]
-	lMid := liveVal[p : len(liveVal)-s]
-	if rMid == "" || lMid == "" || rMid == lMid {
-		return "", "", "", "", false
-	}
-	return recVal[:p], rMid, lMid, recVal[len(recVal)-s:], true
-}
-
 func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil && opts.SeenClear == nil {
 		return false
 	}
-	rMid, lMid := recVal, liveVal
-	if prefix, rm, lm, suffix, ok := extractEmbeddedDiffToken(recVal, liveVal); ok {
-		rMid, lMid = rm, lm
-		if len(prefix)+len(suffix) >= 4 &&
-			!strings.ContainsAny(rMid, " \t\r\n") && !strings.ContainsAny(lMid, " \t\r\n") {
-			rTrim, lTrim := rMid, lMid
-			if len(rTrim) > 1 && len(lTrim) > 1 && rTrim[len(rTrim)-1] == lTrim[len(lTrim)-1] &&
-				(rTrim[len(rTrim)-1] == '.' || rTrim[len(rTrim)-1] == '!') {
-				rTrim = rTrim[:len(rTrim)-1]
-				lTrim = lTrim[:len(lTrim)-1]
-			}
-			if isKnownPair(opts, rTrim, lTrim) {
+	// Compare like with like: extract token sets from BOTH sides with the exact
+	// same extractKnownTokens function (which decodes percent-encoding, base64
+	// JSON, and JWT payloads identically on both sides). An embedded value
+	// counts as known-and-different ONLY when it appears on one side, is absent
+	// from the other side's extracted token set, and is known in the index.
+	recToks := make(map[string]struct{}, 16)
+	extractKnownTokens(recVal, false, func(tok string) {
+		if tok == "" || tok == recVal {
+			return
+		}
+		recToks[strings.ToLower(tok)] = struct{}{}
+	})
+	liveToks := make(map[string]struct{}, 16)
+	extractKnownTokens(liveVal, false, func(tok string) {
+		if tok == "" || tok == liveVal {
+			return
+		}
+		liveToks[strings.ToLower(tok)] = struct{}{}
+	})
+	for tok := range recToks {
+		if _, same := liveToks[tok]; same {
+			continue
+		}
+		if isKnownRec(opts, tok) {
+			return true
+		}
+	}
+	for tok := range liveToks {
+		if _, same := recToks[tok]; same {
+			continue
+		}
+		if isKnownLive(opts, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonLimitCompareAsText(rv, lv any, opts Options) bool {
+	rb, err1 := json.Marshal(rv)
+	lb, err2 := json.Marshal(lv)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rs, ls := string(rb), string(lb)
+	if rs == ls {
+		return false
+	}
+	// At the recursion/key limit, compare extracted scalar tokens symmetrically
+	// so real plain-word, plain-number, or known differences still return true.
+	rToks := make(map[string]struct{}, 16)
+	extractKnownTokens(rs, false, func(tok string) {
+		if tok != "" {
+			rToks[tok] = struct{}{}
+		}
+	})
+	lToks := make(map[string]struct{}, 16)
+	extractKnownTokens(ls, false, func(tok string) {
+		if tok != "" {
+			lToks[tok] = struct{}{}
+		}
+	})
+	var rDiff, lDiff []string
+	for tok := range rToks {
+		if _, same := lToks[tok]; !same {
+			if isKnownRec(opts, tok) {
 				return true
 			}
+			rDiff = append(rDiff, tok)
 		}
 	}
-	// Scan differing regions for any known embedded token (covers repeated
-	// links in HTML emails > 16 KiB, nested JSON strings, URLs, base64 JSON,
-	// and JWT payloads). Unchanged tokens appearing in both differing spans are
-	// skipped so static context between two repeated links never false-refuses.
-	found := false
-	extractKnownTokens(rMid, false, func(tok string) {
-		if found || tok == recVal {
-			return
+	for tok := range lToks {
+		if _, same := rToks[tok]; !same {
+			if isKnownLive(opts, tok) {
+				return true
+			}
+			lDiff = append(lDiff, tok)
 		}
-		if isKnownRec(opts, tok) && !strings.Contains(lMid, tok) {
-			found = true
-		}
-	})
-	if found {
-		return true
 	}
-	extractKnownTokens(lMid, false, func(tok string) {
-		if found || tok == liveVal {
-			return
+	for _, rt := range rDiff {
+		if isPlainNumber(rt) {
+			return true
 		}
-		if isKnownLive(opts, tok) && !strings.Contains(rMid, tok) {
-			found = true
+	}
+	for _, lt := range lDiff {
+		if isPlainNumber(lt) {
+			return true
 		}
-	})
-	return found
+	}
+	rHasWord, lHasWord := false, false
+	for _, rt := range rDiff {
+		if isStrictPlainWords(rt) {
+			rHasWord = true
+			break
+		}
+	}
+	for _, lt := range lDiff {
+		if isStrictPlainWords(lt) {
+			lHasWord = true
+			break
+		}
+	}
+	return rHasWord && lHasWord
 }
 
 func jsonTextHasDifferentLeaf(recVal, liveVal string, opts Options, isTokenClaims, skipVolatileKnown bool, depth int) bool {
@@ -5054,14 +5115,17 @@ func jsonTextHasDifferentLeaf(recVal, liveVal string, opts Options, isTokenClaim
 }
 
 func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isTokenClaims, skipVolatileKnown bool, depth int) bool {
-	if depth > 6 {
-		return false
+	if depth > 32 {
+		return jsonLimitCompareAsText(rv, lv, opts)
 	}
 	switch r := rv.(type) {
 	case map[string]any:
 		l, ok := lv.(map[string]any)
-		if !ok || len(r) > 256 || len(l) > 256 {
-			return !ok
+		if !ok {
+			return true
+		}
+		if len(r) > 4096 || len(l) > 4096 {
+			return jsonLimitCompareAsText(rv, lv, opts)
 		}
 		for k, rChild := range r {
 			lChild, exists := l[k]
@@ -5148,6 +5212,13 @@ func jwtPairHasDifferentClaim(recVal, liveVal string, opts Options, rotated bool
 	recHdr, okH1 := decodeJWTHeader(recVal)
 	liveHdr, okH2 := decodeJWTHeader(liveVal)
 	if okH1 && okH2 {
+		// Any JWT header algorithm change (e.g. HS256 -> none or RS256 -> HS256)
+		// is always a real difference.
+		if rAlg, _ := recHdr["alg"].(string); rAlg != "" {
+			if lAlg, _ := liveHdr["alg"].(string); lAlg != rAlg {
+				return true
+			}
+		}
 		if jsonValuesHaveDifferentLeaf(recHdr, liveHdr, opts.FieldName, opts, false, false, depth) {
 			return true
 		}
