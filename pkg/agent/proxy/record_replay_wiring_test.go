@@ -17,7 +17,7 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		p.nsswitchData = []byte("preseeded-by-test")
 		p.learnTracker = learn.NewTracker()
-		p.serveClock = learn.NewServeClock()
+		p.serveClock = &learn.ServeClock{}
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{
 			DisableMysqlAutoDetect: true,
@@ -64,7 +64,7 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		p.nsswitchData = []byte("preseeded-by-test")
 		p.learnTracker = learn.NewTracker()
-		p.serveClock = learn.NewServeClock()
+		p.serveClock = &learn.ServeClock{}
 
 		// Record first: must wire serveClock only, zero learnTracker observers,
 		// WantsIncoming=false, flights=nil.
