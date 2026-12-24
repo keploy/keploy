@@ -5623,6 +5623,9 @@ func (a *AgentClient) openTestErrorCapture(ctx context.Context, carry bool) erro
 		return fmt.Errorf("failed to create request: %s", err.Error())
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := models.CaptureWindowToken(ctx); tok != "" {
+		req.Header.Set(models.CaptureWindowTokenHeader, tok)
+	}
 
 	res, err := doAgent(&a.client, req)
 	if err != nil {

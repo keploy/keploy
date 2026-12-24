@@ -916,6 +916,13 @@ type MockFilterParams struct {
 	// explicit mappings.yaml exists (even with empty worker:/startup:) or
 	// under an exact plan, so explicit files are never overridden.
 	DeriveBackgroundFromWindows bool `json:"deriveBackgroundFromWindows,omitempty"`
+	// AppendDerivedBackground, when true alongside DeriveBackgroundFromWindows
+	// and non-empty BackgroundMocks (outside ExactStaging), tells the agent to
+	// keep the explicit BackgroundMocks entries and append capped outside-window
+	// derived background recordings (up to the derived entry/byte caps). Used
+	// for source: keploy-test mappings so hand/curated worker entries stay
+	// explicit while outside-window recordings stay bounded.
+	AppendDerivedBackground bool `json:"appendDerivedBackground,omitempty"`
 	// StartupMocks names, of BackgroundMocks, the set's plain startup:
 	// mocks (BackgroundRecording.Startup): made before the first test and
 	// covered by no declared rule. Under the proven switch alone: keploy

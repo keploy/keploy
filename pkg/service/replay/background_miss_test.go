@@ -201,9 +201,9 @@ func TestTheBackgroundRecordingsAreTheWorkerScopeTheRunServes(t *testing.T) {
 		stopsDerived: true,
 	}
 	allRej, startupRej, deriveRej := rRejected.backgroundMocksOf(context.Background(), "s")
-	wantAllRej := []string{"curated-timer", "hand-worker", "derived-bg-1", "boot-startup"}
-	if !reflect.DeepEqual(allRej, wantAllRej) || !reflect.DeepEqual(startupRej, []string{"boot-startup"}) || deriveRej {
-		t.Fatalf("stopsDerived with source:keploy-test mapping: all=%v startup=%v derive=%v; want %v, [boot-startup], false",
+	wantAllRej := []string{"curated-timer", "hand-worker", "boot-startup"}
+	if !reflect.DeepEqual(allRej, wantAllRej) || !reflect.DeepEqual(startupRej, []string{"boot-startup"}) || !deriveRej {
+		t.Fatalf("stopsDerived with source:keploy-test mapping: all=%v startup=%v derive=%v; want %v, [boot-startup], true",
 			allRej, startupRej, deriveRej, wantAllRej)
 	}
 	// Prune keep-set (backgroundMockNames) keeps explicit file worker/startup

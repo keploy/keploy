@@ -425,13 +425,19 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 			for _, tc := range m.TestCases {
 				mappings[tc.ID] = tc.Mocks
 			}
-			// Keep user record.workerMocks rule entries and curated-background
-			// entries in worker when the file owns test mappings so newExactPlan
-			// can hand eligible non-delivery entries to the view as reusable
-			// worker recordings. When mappings is empty (window-owned set), leave
-			// worker empty so drift moves in the file are not read.
+			// Keep user record.workerMocks rule entries, curated-background
+			// entries, and hand-written worker: entries even when the file has
+			// no tests: section. When mappings is empty (window-owned set),
+			// leave out only drift moves (e.Drift or e.Owner set) so stale
+			// move-backs in the file are not read.
 			if len(mappings) > 0 {
 				worker = append([]models.MockEntry(nil), m.Worker...)
+			} else {
+				for _, e := range m.Worker {
+					if !e.Drift && e.Owner == "" {
+						worker = append(worker, e)
+					}
+				}
 			}
 			conc = concurrencyOf(m.Groups, mappings, m.Shared)
 			recordedWith = m.RecordedWith
@@ -1434,4 +1440,74 @@ func (p *exactPlan) derivedAtStop(names []string) []string {
 // recording made that the application never did.
 func workerWhy(missing []string) string {
 	return fmt.Sprintf("the application never made %d of the calls the test set's worker scope recorded (the calls no test owns: %s)", len(missing), strings.Join(missing[:min(len(missing), 20)], ", "))
+}
+
+// warnKeployTestMappingEdits logs one plain warning per set when a
+// source: keploy test mappings.yaml has tests: entries that differ from the
+// recorded test windows (for example after a user hand-edited tests:), telling
+// the user that those entries were not used for serving ownership and how to
+// make hand edits count.
+func (r *Replayer) warnKeployTestMappingEdits(testSetID string, fileTests, windowTests map[string][]models.MockEntry, filtered, unfiltered []*models.Mock) {
+	if r == nil || r.logger == nil || len(fileTests) == 0 {
+		return
+	}
+	reusable := make(map[string]bool)
+	var passPorts, passHosts []models.PassThroughRule
+	if r.config != nil {
+		passPorts = r.config.Record.PassThroughPorts
+		passHosts = r.config.Record.PassThroughHosts
+	}
+	for _, list := range [][]*models.Mock{filtered, unfiltered} {
+		for _, m := range list {
+			if m == nil || m.Name == "" {
+				continue
+			}
+			if excludedFromTestMockAssertion(m, passPorts, passHosts) || models.ExcludedFromDependencyAssertion(m.Kind) {
+				reusable[m.Name] = true
+			}
+		}
+	}
+	if !keployTestMappingsDiffer(fileTests, windowTests, reusable) {
+		return
+	}
+	mappingFile := filepath.Join(testSetID, "mappings.yaml")
+	if r.config != nil && strings.TrimSpace(r.config.Path) != "" {
+		mappingFile = filepath.Join(r.config.Path, mappingFile)
+	}
+	r.logger.Warn("mappings.yaml was written by 'keploy test', so hand edits in its tests: section were not used for mock serving ownership; remove 'source: keploy test' from mappings.yaml or re-record with 'keploy record --sync' to make them count",
+		zap.String("testSetID", testSetID),
+		zap.String("file", mappingFile))
+}
+
+func keployTestMappingsDiffer(fileTests, windowTests map[string][]models.MockEntry, reusable map[string]bool) bool {
+	toSet := func(entries []models.MockEntry) map[string]struct{} {
+		s := make(map[string]struct{}, len(entries))
+		for _, e := range entries {
+			if e.Name == "" || reusable[e.Name] || models.ExcludedFromDependencyAssertion(models.Kind(e.Kind)) {
+				continue
+			}
+			s[e.Name] = struct{}{}
+		}
+		return s
+	}
+	allIDs := make(map[string]struct{}, len(fileTests)+len(windowTests))
+	for id := range fileTests {
+		allIDs[id] = struct{}{}
+	}
+	for id := range windowTests {
+		allIDs[id] = struct{}{}
+	}
+	for id := range allIDs {
+		fs := toSet(fileTests[id])
+		ws := toSet(windowTests[id])
+		if len(fs) != len(ws) {
+			return true
+		}
+		for name := range fs {
+			if _, ok := ws[name]; !ok {
+				return true
+			}
+		}
+	}
+	return false
 }

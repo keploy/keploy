@@ -34,6 +34,10 @@ type missWindow struct {
 	// the set's (beforeSetMiss), so its read is incomplete (missLoss); the
 	// next test's carries them, so its read is incomplete.
 	pendingLost bool
+	// activeToken records, under captureMu, the per-open idempotency token of
+	// the currently open unread accumulator so a retried open after a lost
+	// HTTP response returns without swapping and dropping carried misses.
+	activeToken string
 	// pendingMockErrors retains mock-not-found errors that arrive while no test
 	// capture window is active (activeTestErrors is nil) — e.g. between tests,
 	// or when the replayer/agent predates the BeginTestErrorCapture wiring.

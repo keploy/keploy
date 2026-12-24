@@ -329,12 +329,20 @@ func TestReplayOptions_SourceKeployTestKeepsCuratedAndHandWorkerInRunTestSet(t *
 			t.Fatalf("staged.Exact.Worker = %+v; missing %q", staged.Exact.Worker, wantWorker)
 		}
 	}
-	// BackgroundMocks keeps curated-timer, hand-bg, AND derived outside-window mock,
-	// while excluding own-1 (which test-1's window owns).
-	for _, wantBg := range []string{"curated-timer", "hand-bg", "outside"} {
+	// BackgroundMocks keeps only explicit file entries (curated-timer, hand-bg)
+	// while outside-window recordings are derived by the agent under its cap
+	// (DeriveBackgroundFromWindows + AppendDerivedBackground), and window-owned
+	// own-1 is excluded.
+	for _, wantBg := range []string{"curated-timer", "hand-bg"} {
 		if !slices.Contains(staged.BackgroundMocks, wantBg) {
 			t.Fatalf("staged.BackgroundMocks = %v; missing %q", staged.BackgroundMocks, wantBg)
 		}
+	}
+	if slices.Contains(staged.BackgroundMocks, "outside") {
+		t.Fatalf("staged.BackgroundMocks = %v must not inline derived outside-window mocks", staged.BackgroundMocks)
+	}
+	if !staged.DeriveBackgroundFromWindows || !staged.AppendDerivedBackground {
+		t.Fatalf("staged derive flags = (%v, %v); want (true, true)", staged.DeriveBackgroundFromWindows, staged.AppendDerivedBackground)
 	}
 	if slices.Contains(staged.BackgroundMocks, "own-1") {
 		t.Fatalf("staged.BackgroundMocks = %v wrongly includes window-owned own-1", staged.BackgroundMocks)
@@ -522,25 +530,30 @@ func TestReplayOptions_DisableMappingRemoveUnusedMocksPreservesMappingBackground
 
 // TestReplayOptions_UnreadableOrMissingMappingDoesNotArmDepAssertionWhenSwitchUnset
 // verifies that with the staging switch unset and --assert-dependencies enabled,
-// a missing or unreadable mappings.yaml does not arm per-test dependency
-// assertions on window guesses: tests still pass and an inert-assertion
-// warning is emitted once.
+// a missing, unreadable, or disabled mappings.yaml does not arm per-test
+// dependency assertions on window guesses: tests still pass and an
+// inert-assertion warning is emitted once.
 func TestReplayOptions_UnreadableOrMissingMappingDoesNotArmDepAssertionWhenSwitchUnset(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		db   MappingDB
+		name           string
+		db             MappingDB
+		disableMapping bool
 	}{
 		{name: "missing", db: &shMappingDB{prMappingDB: &prMappingDB{}, mapping: nil}},
 		{name: "unreadable", db: unreadableMappingDB{&prMappingDB{}}},
-		{name: "source-keploy-test", db: &shMappingDB{
-			prMappingDB: &prMappingDB{},
-			mapping: &models.Mapping{
-				Source: models.MappingSourceKeployTest,
-				TestCases: []models.MappedTestCase{
-					{ID: "test-1", Mocks: []models.MockEntry{{Name: "window-mock-1"}}},
+		{
+			name:           "disableMapping",
+			disableMapping: true,
+			db: &shMappingDB{
+				prMappingDB: &prMappingDB{},
+				mapping: &models.Mapping{
+					Source: models.MappingSourceKeployTest,
+					TestCases: []models.MappedTestCase{
+						{ID: "test-1", Mocks: []models.MockEntry{{Name: "window-mock-1"}}},
+					},
 				},
 			},
-		}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setSwitch(t, false)
@@ -548,6 +561,7 @@ func TestReplayOptions_UnreadableOrMissingMappingDoesNotArmDepAssertionWhenSwitc
 			h := newPartialRunHarness(t, 1, 0)
 			h.replayer.logger = zap.New(core)
 			h.replayer.config.Test.AssertDependencies = true
+			h.replayer.config.DisableMapping = tc.disableMapping
 			pinWindows(h)
 
 			// An unconsumed per-test mock recorded inside test-1's window would
@@ -576,4 +590,353 @@ func TestReplayOptions_UnreadableOrMissingMappingDoesNotArmDepAssertionWhenSwitc
 			}
 		})
 	}
+}
+
+// TestReplayOptions_AssertDependenciesArmedForKeployTestMapping verifies that
+// on a set whose mappings.yaml was written by 'keploy test', --assert-dependencies
+// stays armed against the file's own tests: lists (matching v3.8.9) while
+// serving still uses recorded windows:
+//   - unconsumed listed mock -> FAILED;
+//   - every listed mock consumed -> PASSED;
+//   - run 1 creates source: keploy test mappings.yaml, run 2 with
+//     --assert-dependencies drops a listed call -> FAILED.
+func TestReplayOptions_AssertDependenciesArmedForKeployTestMapping(t *testing.T) {
+	t.Run("source-keploy-test-unconsumed-fails", func(t *testing.T) {
+		setSwitch(t, false)
+		h := newPartialRunHarness(t, 1, 0)
+		h.replayer.config.Test.AssertDependencies = true
+		pinWindows(h)
+
+		unconsumed := httpAt("window-mock-1", 1025)
+		unconsumed.TestModeInfo.Lifetime = models.LifetimePerTest
+		unconsumed.TestModeInfo.LifetimeDerived = true
+		h.mocks.filtered = []*models.Mock{unconsumed}
+		h.replayer.mappingDB = &roundTripMappingDB{
+			shMappingDB: &shMappingDB{
+				prMappingDB: &prMappingDB{},
+				mapping: &models.Mapping{
+					Source: models.MappingSourceKeployTest,
+					TestCases: []models.MappedTestCase{
+						{ID: "test-1", Mocks: []models.MockEntry{{Name: "window-mock-1", Kind: string(models.HTTP)}}},
+					},
+				},
+			},
+		}
+
+		if status := h.run(t); status != models.TestSetStatusFailed {
+			t.Fatalf("source: keploy test with unconsumed listed mock: status = %q; want FAILED", status)
+		}
+		if len(h.report.results) != 1 || h.report.results[0].Status != models.TestStatusFailed {
+			t.Fatalf("result = %+v; want 1 FAILED test", h.report.results)
+		}
+	})
+
+	t.Run("source-keploy-test-uses-file-tests-list-not-window-list", func(t *testing.T) {
+		setSwitch(t, false)
+		h := newPartialRunHarness(t, 1, 0)
+		h.replayer.config.Test.AssertDependencies = true
+		pinWindows(h)
+
+		// Mock timestamp (500) is outside test-1's window [1000,1100], so
+		// window ownership puts it outside test-1, while the file's tests:
+		// section lists it under test-1. --assert-dependencies must assert
+		// against the file's own tests: list (matching v3.8.9).
+		fileListed := httpAt("file-listed-outside-window", 500)
+		fileListed.TestModeInfo.Lifetime = models.LifetimePerTest
+		fileListed.TestModeInfo.LifetimeDerived = true
+		h.mocks.filtered = []*models.Mock{fileListed}
+		h.replayer.mappingDB = &roundTripMappingDB{
+			shMappingDB: &shMappingDB{
+				prMappingDB: &prMappingDB{},
+				mapping: &models.Mapping{
+					Source: models.MappingSourceKeployTest,
+					TestCases: []models.MappedTestCase{
+						{ID: "test-1", Mocks: []models.MockEntry{{Name: "file-listed-outside-window", Kind: string(models.HTTP)}}},
+					},
+				},
+			},
+		}
+
+		if status := h.run(t); status != models.TestSetStatusFailed {
+			t.Fatalf("source: keploy test file-listed unconsumed mock: status = %q; want FAILED", status)
+		}
+		if len(h.report.results) != 1 || h.report.results[0].Status != models.TestStatusFailed {
+			t.Fatalf("result = %+v; want 1 FAILED test", h.report.results)
+		}
+	})
+
+	t.Run("source-keploy-test-every-listed-mock-used-passes", func(t *testing.T) {
+		setSwitch(t, false)
+		h := newPartialRunHarness(t, 1, 0)
+		h.replayer.config.Test.AssertDependencies = true
+		pinWindows(h)
+
+		used := httpAt("window-mock-1", 1025)
+		used.TestModeInfo.Lifetime = models.LifetimePerTest
+		used.TestModeInfo.LifetimeDerived = true
+		h.mocks.filtered = []*models.Mock{used}
+		h.replayer.mappingDB = &roundTripMappingDB{
+			shMappingDB: &shMappingDB{
+				prMappingDB: &prMappingDB{},
+				mapping: &models.Mapping{
+					Source: models.MappingSourceKeployTest,
+					TestCases: []models.MappedTestCase{
+						{ID: "test-1", Mocks: []models.MockEntry{{Name: "window-mock-1", Kind: string(models.HTTP)}}},
+					},
+				},
+			},
+		}
+		var calls int
+		h.replayer.hookImpl = prHooks{
+			consumedFor: func() []models.MockState {
+				calls++
+				if calls == 2 {
+					return []models.MockState{{Name: "window-mock-1", Kind: models.HTTP, Usage: models.Deleted, IsFiltered: true}}
+				}
+				return nil
+			},
+		}
+
+		if status := h.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("source: keploy test with every listed mock used: status = %q; want PASSED", status)
+		}
+		if len(h.report.results) != 1 || h.report.results[0].Status != models.TestStatusPassed {
+			t.Fatalf("result = %+v; want 1 PASSED test", h.report.results)
+		}
+	})
+
+	t.Run("two-run-write-keploy-test-then-assert-drops-call-fails", func(t *testing.T) {
+		setSwitch(t, false)
+		h := newPartialRunHarness(t, 1, 0)
+		pinWindows(h)
+		m := httpAt("window-mock-1", 1025)
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.LifetimeDerived = true
+		h.mocks.filtered = []*models.Mock{m}
+		store := &roundTripMappingDB{shMappingDB: &shMappingDB{prMappingDB: &prMappingDB{}}}
+		h.replayer.mappingDB = store
+
+		// Run 1: default keploy test consumes window-mock-1 and creates
+		// mappings.yaml with source: keploy test.
+		var run1Calls int
+		h.replayer.hookImpl = prHooks{
+			consumedFor: func() []models.MockState {
+				run1Calls++
+				if run1Calls == 2 {
+					return []models.MockState{{Name: "window-mock-1", Kind: models.HTTP, Usage: models.Deleted, IsFiltered: true}}
+				}
+				return nil
+			},
+		}
+		if status := h.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("run 1 status = %q; want PASSED", status)
+		}
+		if store.mapping == nil || store.mapping.Source != models.MappingSourceKeployTest {
+			t.Fatalf("run 1 did not write source: keploy test mapping; got %+v", store.mapping)
+		}
+
+		// Run 2: --assert-dependencies with the written file; app drops the call.
+		h.replayer.config.Test.AssertDependencies = true
+		h.replayer.hookImpl = prHooks{}
+		if status := h.run(t); status != models.TestSetStatusFailed {
+			t.Fatalf("run 2 with --assert-dependencies and dropped call: status = %q; want FAILED", status)
+		}
+	})
+}
+
+type roundTripMappingDB struct {
+	*shMappingDB
+}
+
+func (db *roundTripMappingDB) Insert(ctx context.Context, mapping *models.Mapping) error {
+	db.mapping = mapping
+	return db.prMappingDB.Insert(ctx, mapping)
+}
+
+func (db *roundTripMappingDB) Exists(context.Context, string) (bool, error) {
+	return db.mapping != nil, nil
+}
+
+func (db *roundTripMappingDB) Get(_ context.Context, _ string) (map[string][]models.MockEntry, bool, error) {
+	if db.mapping == nil {
+		return nil, false, nil
+	}
+	out := make(map[string][]models.MockEntry, len(db.mapping.TestCases))
+	for _, tc := range db.mapping.TestCases {
+		out[tc.ID] = tc.Mocks
+	}
+	return out, len(out) > 0, nil
+}
+
+// TestReplayOptions_RemoveUnusedMocksPreservesDualListedPlainWorkerEntry
+// verifies that --remove-unused-mocks keeps every worker: and startup: name
+// written in mappings.yaml even when a test also lists a plain worker entry
+// under tests: (and the entry goes unconsumed during the passing run).
+func TestReplayOptions_RemoveUnusedMocksPreservesDualListedPlainWorkerEntry(t *testing.T) {
+	setSwitch(t, false)
+	h := newPartialRunHarness(t, 2, 0)
+	pinWindows(h)
+	h.replayer.config.Test.RemoveUnusedMocks = true
+
+	dualWorker := httpAt("plain-worker-dual", 1025)
+	dualWorker.TestModeInfo.Lifetime = models.LifetimePerTest
+	dualWorker.TestModeInfo.LifetimeDerived = true
+	postStartup := httpAt("startup-dual", 2040)
+	h.mocks.filtered = []*models.Mock{dualWorker, postStartup}
+	capDB := &updateCapturingMockDB{prMockDB: h.mocks}
+	h.replayer.mockDB = capDB
+	h.replayer.mappingDB = &shMappingDB{
+		prMappingDB: &prMappingDB{},
+		mapping: &models.Mapping{
+			TestCases: []models.MappedTestCase{
+				{ID: "test-1", Mocks: []models.MockEntry{{Name: "plain-worker-dual"}}},
+				{ID: "test-2"},
+			},
+			Worker: []models.MockEntry{
+				{Name: "plain-worker-dual"},
+			},
+			Startup: []models.MockEntry{
+				{Name: "startup-dual"},
+			},
+		},
+	}
+
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status = %q; want PASSED", status)
+	}
+	if capDB.updateCalls != 1 {
+		t.Fatalf("UpdateMocks called %d times; want 1", capDB.updateCalls)
+	}
+	for _, wantKeep := range []string{"plain-worker-dual", "startup-dual"} {
+		if _, ok := capDB.updatedConsumed[wantKeep]; !ok {
+			t.Fatalf("UpdateMocks keep-set %v dropped %q", capDB.updatedConsumed, wantKeep)
+		}
+	}
+
+	// Unreadable mappings.yaml must fail closed and skip pruning (0 deletions)
+	// rather than dropping unverified worker:/startup: entries.
+	t.Run("unreadable-mapping-skips-prune", func(t *testing.T) {
+		setSwitch(t, false)
+		hErr := newPartialRunHarness(t, 1, 0)
+		hErr.replayer.config.Test.RemoveUnusedMocks = true
+		pinWindows(hErr)
+		capErrDB := &updateCapturingMockDB{prMockDB: hErr.mocks}
+		hErr.replayer.mockDB = capErrDB
+		hErr.replayer.mappingDB = unreadableMappingDB{&prMappingDB{}}
+		hErr.mocks.filtered = []*models.Mock{httpAt("kept-on-read-err", 1025)}
+		if status := hErr.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("status = %q; want PASSED", status)
+		}
+		if capErrDB.updateCalls != 0 {
+			t.Fatalf("UpdateMocks called %d times on unreadable mappings.yaml; want 0 (fail closed)", capErrDB.updateCalls)
+		}
+	})
+}
+
+// TestReplayOptions_WorkerOnlyMappingsKeepsWorkerAndCuratedEntries verifies
+// that a mappings.yaml with only worker: entries (no tests:) keeps its
+// worker-rule and curated-background entries while still omitting drift moves.
+func TestReplayOptions_WorkerOnlyMappingsKeepsWorkerAndCuratedEntries(t *testing.T) {
+	r := newReplayerWithMappingDB(&shMappingDB{
+		prMappingDB: &prMappingDB{},
+		mapping: &models.Mapping{
+			Worker: []models.MockEntry{
+				{Name: "jwks-1", Reason: models.WorkerRuleReason("jwks")},
+				{Name: "curated-1", Rule: models.CuratedBackgroundRule},
+				{Name: "hand-plain"},
+				{Name: "drift-move-1", Drift: true, Owner: "test-1"},
+				{Name: "owner-only", Owner: "test-1"},
+			},
+		},
+	})
+	_, worker, _, _, _, err := r.provenMappingsOf(context.Background(), "set-1")
+	if err != nil {
+		t.Fatalf("provenMappingsOf: %v", err)
+	}
+	got := make([]string, 0, len(worker))
+	for _, e := range worker {
+		got = append(got, e.Name)
+	}
+	want := []string{"jwks-1", "curated-1", "hand-plain"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("worker-only mappings.yaml worker = %v; want %v (drift/owned moves must be omitted)", got, want)
+	}
+}
+
+// TestReplayOptions_HandEditedKeployTestMappingLogsOnePlainWarning verifies
+// that when a user hand-edits tests: in a source: keploy test mappings.yaml so
+// it disagrees with the recorded test windows, keploy logs one plain warning
+// per set explaining that tests: was not used for serving ownership and how to
+// make hand edits count.
+func TestReplayOptions_HandEditedKeployTestMappingLogsOnePlainWarning(t *testing.T) {
+	setSwitch(t, false)
+	core, logs := observer.New(zap.WarnLevel)
+	h := newPartialRunHarness(t, 2, 0)
+	h.replayer.logger = zap.New(core)
+	pinWindows(h)
+
+	mInTest1 := httpAt("mock-in-t1", 1025)
+	mInTest1.TestModeInfo.Lifetime = models.LifetimePerTest
+	mInTest1.TestModeInfo.LifetimeDerived = true
+	h.mocks.filtered = []*models.Mock{mInTest1}
+	// Hand-edited: user moved mock-in-t1 from test-1 to test-2 while leaving
+	// source: keploy test intact.
+	h.replayer.mappingDB = &roundTripMappingDB{
+		shMappingDB: &shMappingDB{
+			prMappingDB: &prMappingDB{},
+			mapping: &models.Mapping{
+				Source: models.MappingSourceKeployTest,
+				TestCases: []models.MappedTestCase{
+					{ID: "test-1"},
+					{ID: "test-2", Mocks: []models.MockEntry{{Name: "mock-in-t1"}}},
+				},
+			},
+		},
+	}
+
+	if status := h.run(t); status != models.TestSetStatusPassed {
+		t.Fatalf("status = %q; want PASSED", status)
+	}
+	var editWarns int
+	for _, entry := range logs.All() {
+		if strings.Contains(entry.Message, "hand edits in its tests:") && strings.Contains(entry.Message, "source: keploy test") {
+			editWarns++
+		}
+	}
+	if editWarns != 1 {
+		t.Fatalf("emitted %d hand-edit warnings; want 1 (logs=%v)", editWarns, logs.All())
+	}
+
+	// Negative check: when source: keploy test matches recorded windows, stay silent.
+	t.Run("matching-keploy-test-stays-silent", func(t *testing.T) {
+		setSwitch(t, false)
+		coreMatch, logsMatch := observer.New(zap.WarnLevel)
+		hMatch := newPartialRunHarness(t, 2, 0)
+		hMatch.replayer.logger = zap.New(coreMatch)
+		pinWindows(hMatch)
+		mMatch := httpAt("mock-in-t1", 1025)
+		mMatch.TestModeInfo.Lifetime = models.LifetimePerTest
+		mMatch.TestModeInfo.LifetimeDerived = true
+		hMatch.mocks.filtered = []*models.Mock{mMatch}
+		hMatch.replayer.mappingDB = &roundTripMappingDB{
+			shMappingDB: &shMappingDB{
+				prMappingDB: &prMappingDB{},
+				mapping: &models.Mapping{
+					Source: models.MappingSourceKeployTest,
+					TestCases: []models.MappedTestCase{
+						{ID: "test-1", Mocks: []models.MockEntry{{Name: "mock-in-t1"}}},
+						{ID: "test-2"},
+					},
+				},
+			},
+		}
+		if status := hMatch.run(t); status != models.TestSetStatusPassed {
+			t.Fatalf("status = %q; want PASSED", status)
+		}
+		for _, entry := range logsMatch.All() {
+			if strings.Contains(entry.Message, "hand edits in its tests:") {
+				t.Fatalf("unexpected hand-edit warning when file matches windows: %s", entry.Message)
+			}
+		}
+	})
 }

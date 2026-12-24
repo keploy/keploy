@@ -648,6 +648,9 @@ type Replayer struct {
 	// reportsTrackedSaid: the run said that git would track its reports
 	// (sayReportsTracked), which it says once.
 	reportsTrackedSaid atomic.Bool
+	// captureOpenSeq numbers each logical openTestErrorCapture call so a
+	// transport-level retry sends the same token and stays idempotent on the agent.
+	captureOpenSeq atomic.Uint64
 	// console is where the run says what is for the user's eyes only and
 	// never for its log, as it names a call whole (the mismatch table, a call
 	// of an earlier set that fails the run): keploy's console, which
@@ -3057,6 +3060,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// (models.ServeWorkerScopeAsSession).
 		workerRuleMocks, curatedMocks := r.defaultWorkerScopeSplit(ctx, testSetID)
 		useMappingBased, expectedTestMockMappings, startupMockNames = r.determineMockingStrategy(ctx, testSetID, isMappingEnabled)
+		fileUseMappingBased, fileExpectedMappings := useMappingBased, expectedTestMockMappings
 		// fromWindows: under the proven switch, a set with no mappings.yaml,
 		// whose test windows say what each test case owns once its mocks are
 		// read (windowOwnership).
@@ -3085,7 +3089,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			}
 			s12Background = r.s12Serves(testSetID, recordedWith)
 			fromWindows = len(expectedTestMockMappings) == 0
-			useMappingBased = provenswitch.On() || !fromWindows
+			// Keep --assert-dependencies armed for readable source: keploy test
+			// files (fileUseMappingBased == true, matching v3.8.9), while
+			// keeping missing, unreadable, and disableMapping inert when the
+			// staging switch is unset.
+			useMappingBased = provenswitch.On() || !fromWindows || fileUseMappingBased
 			// A drift move whose owner this run runs goes back to the owner
 			// (the compatibility audit's B4), whatever serves the set. A set
 			// whose windows give what each test owns derives its worker
@@ -3184,12 +3192,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return nil, nil, err
 		}
 		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
+		servingMappings := expectedTestMockMappings
 		if fromWindows {
 			fileWorker := workerScope
-			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
+			servingMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
 			if len(fileWorker) > 0 {
-				expectedTestMockMappings = excludeKeptFileWorkerFromWindowMappings(expectedTestMockMappings, fileWorker, filtered, unfiltered)
+				servingMappings = excludeKeptFileWorkerFromWindowMappings(servingMappings, fileWorker, filtered, unfiltered)
 				workerScope = mergeKeptWorkerScope(workerScope, fileWorker)
+			}
+			if !provenswitch.On() && fileUseMappingBased {
+				// Use the file's own tests: lists for dependency assertions
+				// (matching v3.8.9) while serving uses recorded windows.
+				expectedTestMockMappings = fileExpectedMappings
+				r.warnKeployTestMappingEdits(testSetID, fileExpectedMappings, servingMappings, filtered, unfiltered)
+			} else {
+				expectedTestMockMappings = servingMappings
 			}
 		}
 		mockLookup = lookup
@@ -3217,8 +3234,8 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
-			r.exact = newExactPlanWithExcluded(expectedTestMockMappings, workerScope, passThroughMockNames, filtered, unfiltered)
-			r.exact.noteAhead(expectedTestMockMappings, testCases)
+			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+			r.exact.noteAhead(servingMappings, testCases)
 			r.exact.order, r.exact.mainPass = passOrder(testCases)
 			if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
 				return nil, nil, err
@@ -3231,7 +3248,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// or an agent that does not say it serves them, keeps the
 			// recorded ownership whole.
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
-			r.planOmittedTestCandidates(testSetID, testCases, expectedTestMockMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
+			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
 			r.exact.background = s12Background
 			r.exact.returned = returnedMoves
 			r.exact.stopsDerived = fromWindows
@@ -3249,7 +3266,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// Computed after r.exact is built so exact serving derives exclusions
 		// from post-plan ownership (r.exact.worker and trusted r.exact.pool
 		// startup mocks), never excusing a test-owned mock in r.exact.owned.
-		backgroundExcluded = r.backgroundExcludedMockNames(ctx, testSetID, isMappingEnabled, fromWindows, startupMockNames)
+		var fileExpectedNames map[string]bool
+		if !provenswitch.On() && fromWindows && fileUseMappingBased {
+			fileExpectedNames = make(map[string]bool)
+			for _, entries := range fileExpectedMappings {
+				for _, e := range entries {
+					if e.Name != "" {
+						fileExpectedNames[e.Name] = true
+					}
+				}
+			}
+		}
+		backgroundExcluded = r.backgroundExcludedMockNamesWithFileExpected(ctx, testSetID, isMappingEnabled, fromWindows, startupMockNames, fileExpectedNames)
 		for _, n := range backgroundExcluded {
 			reusableMockNames[n] = true
 		}
@@ -8058,11 +8086,29 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		r.logger.Warn(msg, fields...)
 	}
+	var preservedFromFile []string
+	if prune {
+		var preserveErr error
+		preservedFromFile, preserveErr = r.mappingFilePreservedBackgroundNames(runTestSetCtx, testSetID)
+		if preserveErr != nil {
+			prune = false
+			r.logger.Warn("skipping --remove-unused-mocks: could not read mappings.yaml to preserve worker and startup entries",
+				zap.String("testSetID", testSetID),
+				zap.Error(preserveErr))
+		}
+	}
 	if prune {
 		// Keep the set's background recordings (worker:, startup:), consumed or
 		// not: no test owns one, so no test's consumption keeps it, and the next
-		// run reads a call's miss against it.
+		// run reads a call's miss against it. Also preserve every worker: and
+		// startup: name directly from mappings.yaml regardless of disableMapping
+		// or whether a test also lists it in tests:.
 		for _, name := range r.backgroundMockNames(runTestSetCtx, testSetID) {
+			if _, exists := passingTotalConsumedMocks[name]; !exists {
+				passingTotalConsumedMocks[name] = models.MockState{Name: name}
+			}
+		}
+		for _, name := range preservedFromFile {
 			if _, exists := passingTotalConsumedMocks[name]; !exists {
 				passingTotalConsumedMocks[name] = models.MockState{Name: name}
 			}
@@ -8927,13 +8973,14 @@ func firstRecordedTestStart(testCases []*models.TestCase) time.Time {
 //     calls keploy.yaml declares (models.MockFilterParams.SessionCalls): an
 //     agent container reads no keploy.yaml.
 type recordedSetShape struct {
-	firstTestStart   time.Time
-	windows          []models.TestWindow
-	background       []string
-	startup          []string
-	workerRuleMocks  []string
-	deriveBackground bool
-	sessionCalls     *models.DeclaredSessionCalls
+	firstTestStart          time.Time
+	windows                 []models.TestWindow
+	background              []string
+	startup                 []string
+	workerRuleMocks         []string
+	deriveBackground        bool
+	appendDerivedBackground bool
+	sessionCalls            *models.DeclaredSessionCalls
 }
 
 func recordedSetShapeOf(testCases []*models.TestCase) recordedSetShape {
@@ -8971,6 +9018,7 @@ func (r *Replayer) recordedFirstTestStart(ctx context.Context, testSetID string)
 func (r *Replayer) recordedSetShape(ctx context.Context, testSetID string, testCases []*models.TestCase) recordedSetShape {
 	shape := recordedSetShapeOf(testCases)
 	shape.background, shape.startup, shape.workerRuleMocks, shape.deriveBackground = r.backgroundAndWorkerMocksOf(ctx, testSetID)
+	shape.appendDerivedBackground = shape.deriveBackground && len(shape.background) > 0
 	shape.sessionCalls = models.DeclaredSessionCallsToHandFor(r.exactServing() || r.exact != nil)
 	if recorded := r.recordedFirstTestStart(ctx, testSetID); !recorded.IsZero() && (shape.firstTestStart.IsZero() || recorded.Before(shape.firstTestStart)) {
 		shape.firstTestStart = recorded
@@ -9030,6 +9078,10 @@ func (r *Replayer) backgroundMockNames(ctx context.Context, testSetID string) []
 //     (r.defaultWorkerScope) and the set's remaining mappings.yaml worker:
 //     entries (r.backgroundMockNames).
 func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID string, isMappingEnabled, fromWindows bool, startupMockNames []string) []string {
+	return r.backgroundExcludedMockNamesWithFileExpected(ctx, testSetID, isMappingEnabled, fromWindows, startupMockNames, nil)
+}
+
+func (r *Replayer) backgroundExcludedMockNamesWithFileExpected(ctx context.Context, testSetID string, isMappingEnabled, fromWindows bool, startupMockNames []string, fileExpectedNames map[string]bool) []string {
 	var out []string
 	seen := make(map[string]bool, len(startupMockNames))
 	add := func(name string) {
@@ -9042,6 +9094,9 @@ func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID st
 	if r.exactServing() {
 		if r.exact != nil {
 			for _, e := range r.exact.worker {
+				if fileExpectedNames[e.Name] {
+					continue
+				}
 				add(e.Name)
 			}
 			if !fromWindows && len(startupMockNames) > 0 {
@@ -9163,10 +9218,10 @@ func (r *Replayer) backgroundAndWorkerMocksFor(ctx context.Context, testSetID st
 		if !r.exact.stopsDerived {
 			worker = models.WithoutWorkerRuleEntries(r.exact.worker)
 		} else if keployTestSource {
+			// Keep only explicit file worker/startup names in BackgroundMocks;
+			// let the agent derive outside-window recordings under the
+			// 512-entry / 8 MiB cap instead of sending unbounded derived names.
 			if includeDerivedWorker {
-				worker = mergeKeptWorkerScope(worker, models.WithoutWorkerRuleEntries(r.exact.worker))
-			}
-			if len(worker) == 0 && len(startupEntries) == 0 {
 				derive = true
 			}
 		}
@@ -9203,6 +9258,46 @@ func exactOwnedSet(p *exactPlan) map[string]bool {
 		}
 	}
 	return out
+}
+
+// mappingFilePreservedBackgroundNames returns every worker: and startup: mock
+// name written in mappings.yaml regardless of disableMapping or whether a test
+// also lists the name under tests:, so --remove-unused-mocks never deletes a
+// recording that the file's worker: or startup: sections still reference.
+// Returns an error when mappings.yaml cannot be read so pruning fails closed
+// rather than dropping unverified background entries.
+func (r *Replayer) mappingFilePreservedBackgroundNames(ctx context.Context, testSetID string) ([]string, error) {
+	if r.mappingDB == nil {
+		return nil, nil
+	}
+	var names []string
+	seen := make(map[string]bool)
+	add := func(entries []models.MockEntry) {
+		for _, e := range entries {
+			if e.Name != "" && !seen[e.Name] {
+				seen[e.Name] = true
+				names = append(names, e.Name)
+			}
+		}
+	}
+	if mr, ok := r.mappingDB.(mappingReader); ok {
+		m, err := mr.GetMapping(ctx, testSetID)
+		if err != nil {
+			return nil, err
+		}
+		if m == nil {
+			return nil, nil
+		}
+		add(m.Worker)
+		add(m.Startup)
+		return names, nil
+	}
+	startup, err := r.mappingDB.GetStartup(ctx, testSetID)
+	if err != nil {
+		return nil, err
+	}
+	add(startup)
+	return names, nil
 }
 
 func mergeKeptWorkerScope(base, extra []models.MockEntry) []models.MockEntry {
@@ -9388,6 +9483,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		RecordedWindows:             shape.windows,
 		BackgroundMocks:             shape.background,
 		DeriveBackgroundFromWindows: shape.deriveBackground,
+		AppendDerivedBackground:     shape.appendDerivedBackground,
 		StartupMocks:                shape.startup,
 		WorkerRuleMocks:             shape.workerRuleMocks,
 		SessionCalls:                shape.sessionCalls,
@@ -11335,13 +11431,14 @@ func (r *Replayer) openTestErrorCapture(ctx context.Context, plan *exactPlan, op
 	}
 	first := !*opened
 	*opened = true
+	callCtx := models.WithCaptureWindowToken(ctx, fmt.Sprintf("%s#%d", name, r.captureOpenSeq.Add(1)))
 	openOnce := func() (string, error) {
 		if c, ok := r.instrumentation.(interface {
 			ContinueTestErrorCapture(context.Context) error
 		}); ok && !first {
-			return "continue", c.ContinueTestErrorCapture(ctx)
+			return "continue", c.ContinueTestErrorCapture(callCtx)
 		}
-		return "begin", r.beginTestErrorCapture(ctx)
+		return "begin", r.beginTestErrorCapture(callCtx)
 	}
 	what, err := openOnce()
 	if err != nil && plan != nil && ctx.Err() == nil {
