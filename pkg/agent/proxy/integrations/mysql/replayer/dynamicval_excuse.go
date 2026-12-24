@@ -431,8 +431,7 @@ func noticeMySQLSchemaDiffOnce(logger *zap.Logger, mockDb integrations.MockMemDb
 		return
 	}
 	logger.Info("mysql replay notice: served MySQL recording whose recorded schema differs from live connection schema (reported once per test set)",
-		zap.String("recordedSchema", recDB),
-		zap.String("liveSchema", liveDB),
+		zap.String("place", "connection.schema"),
 		zap.String("statement", sqlShape))
 }
 

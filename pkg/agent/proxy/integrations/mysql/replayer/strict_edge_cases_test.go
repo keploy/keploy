@@ -822,6 +822,63 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 		if logs.Len() != 1 || !strings.Contains(logs.All()[0].Message, "schema") {
 			t.Fatalf("expected 1 schema-diff notice, got %v", logs.All())
 		}
+		if ctxMap := logs.All()[0].ContextMap(); ctxMap["recordedSchema"] != nil || ctxMap["liveSchema"] != nil {
+			t.Fatalf("schema-diff notice must not log schema values, got %v", ctxMap)
+		}
+
+		// LOAD DATA INFILE & LOAD DATA FROM S3 with app-made UUID file name -> SERVED;
+		// different table -> REFUSED.
+		mLoadUUID := mkTestMySQLQueryMock(t, "load-uuid",
+			"LOAD DATA INFILE '/tmp/import_550e8400-e29b-41d4-a716-446655440001.csv' INTO TABLE items",
+			"load-uuid-ok", recAt, nil, nil)
+		mmUUID := makeExactTestMySQLManager(t, "tc-load-uuid", []*models.Mock{mLoadUUID}, []*models.Mock{mLoadUUID}, []*models.Mock{mLoadUUID}, winStart, winEnd, recAt)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq("LOAD DATA INFILE '/tmp/import_6ba7b810-9dad-41d1-80b4-00c04fd43002.csv' INTO TABLE users"),
+			mmUUID, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("LOAD DATA different table must be REFUSED, got ok=%v err=%v", ok, err)
+		}
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq("LOAD DATA INFILE '/tmp/import_6ba7b810-9dad-41d1-80b4-00c04fd43002.csv' INTO TABLE items"),
+			mmUUID, &wire.DecodeContext{}); err != nil || !ok || okInfo(resp) != "load-uuid-ok" {
+			t.Fatalf("LOAD DATA with new UUID filename: want SERVED, got ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+		mS3 := mkTestMySQLQueryMock(t, "load-s3",
+			"LOAD DATA FROM S3 's3://bucket/import_550e8400-e29b-41d4-a716-446655440001.csv' INTO TABLE items",
+			"load-s3-ok", recAt, nil, nil)
+		mmS3 := makeExactTestMySQLManager(t, "tc-load-s3", []*models.Mock{mS3}, []*models.Mock{mS3}, []*models.Mock{mS3}, winStart, winEnd, recAt)
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq("LOAD DATA FROM S3 's3://bucket/import_6ba7b810-9dad-41d1-80b4-00c04fd43002.csv' INTO TABLE items"),
+			mmS3, &wire.DecodeContext{}); err != nil || !ok || okInfo(resp) != "load-s3-ok" {
+			t.Fatalf("LOAD DATA FROM S3 with new UUID filename: want SERVED, got ok=%v info=%q err=%v miss=%s", ok, okInfo(resp), err, miss)
+		}
+
+		// XA START / END / PREPARE / COMMIT with new hex xids -> SERVED (with at most notice),
+		// different XA verb -> REFUSED.
+		xaRecs := []*models.Mock{
+			mkTestMySQLQueryMock(t, "xa-start", "XA START 0x6162636465663031, 0x7172737475763032, 1", "xa-start-ok", recAt, nil, nil),
+			mkTestMySQLQueryMock(t, "xa-end", "XA END 0x6162636465663031, 0x7172737475763032, 1", "xa-end-ok", recAt, nil, nil),
+			mkTestMySQLQueryMock(t, "xa-prep", "XA PREPARE 0x6162636465663031, 0x7172737475763032, 1", "xa-prep-ok", recAt, nil, nil),
+			mkTestMySQLQueryMock(t, "xa-commit", "XA COMMIT 0x6162636465663031, 0x7172737475763032, 1", "xa-commit-ok", recAt, nil, nil),
+		}
+		mmXA := makeExactTestMySQLManager(t, "tc-xa", xaRecs, xaRecs, xaRecs, winStart, winEnd, recAt)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq("XA ROLLBACK 0x3938373635343332, 0x4142434445463930, 1"),
+			mmXA, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("XA ROLLBACK when only START/END/PREPARE/COMMIT recorded must be REFUSED, got ok=%v err=%v", ok, err)
+		}
+		for _, tc := range []struct {
+			sql  string
+			want string
+		}{
+			{"XA START 0x3938373635343332, 0x4142434445463930, 1", "xa-start-ok"},
+			{"XA END 0x3938373635343332, 0x4142434445463930, 1", "xa-end-ok"},
+			{"XA PREPARE 0x3938373635343332, 0x4142434445463930, 1", "xa-prep-ok"},
+			{"XA COMMIT 0x3938373635343332, 0x4142434445463930, 1", "xa-commit-ok"},
+		} {
+			if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveTestQueryReq(tc.sql), mmXA, &wire.DecodeContext{}); err != nil || !ok || okInfo(resp) != tc.want {
+				t.Fatalf("%s: want SERVED %q, got ok=%v info=%q err=%v miss=%s", tc.sql, tc.want, ok, okInfo(resp), err, miss)
+			}
+		}
 	})
 
 	t.Run("com_init_db_dynamic_schema_and_exact_suppresses_unclear_notice", func(t *testing.T) {
@@ -919,6 +976,29 @@ func TestMySQL_LoadDataInitDBLargeUnorderedAndNoticeCap(t *testing.T) {
 			liveTestQueryReq(`INSERT INTO jobs (meta) VALUES ('["6ba7b810-9dad-41d1-80b4-00c04fd43002","shipped","2026-11-30T23:00:05Z"]')`),
 			mmWordList, &wire.DecodeContext{}); err != nil || ok {
 			t.Fatalf("JSON list [uuid,pending,time] vs [new uuid,shipped,time] must be REFUSED, got ok=%v err=%v", ok, err)
+		}
+
+		// Point 54(d): depth limit inside a bipartite JSON array pair check
+		// must return no pair (REFUSED) even when accompanied by an unclear sibling.
+		nest := func(leaf string) string {
+			var sb strings.Builder
+			for i := 0; i < 70; i++ {
+				sb.WriteString(`{"n":`)
+			}
+			sb.WriteString(`"` + leaf + `"`)
+			for i := 0; i < 70; i++ {
+				sb.WriteByte('}')
+			}
+			return sb.String()
+		}
+		recDeep := `[{"u":"aB3xY9z","deep":` + nest("rec") + `},{"k":"same"}]`
+		liveDeep := `[{"k":"same"},{"u":"kM8pQ2w","deep":` + nest("live") + `}]`
+		mDeep := mkTestMySQLQueryMock(t, "json-deep-bipartite", "INSERT INTO jobs (meta) VALUES ('"+recDeep+"')", "ok-deep", recAt, nil, nil)
+		mmDeep := makeExactTestMySQLManager(t, "tc-deep", []*models.Mock{mDeep}, []*models.Mock{mDeep}, []*models.Mock{mDeep}, winStart, winEnd, recAt)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(),
+			liveTestQueryReq("INSERT INTO jobs (meta) VALUES ('"+liveDeep+"')"),
+			mmDeep, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("JSON bipartite pair hitting depth limit with unclear sibling must be REFUSED, got ok=%v err=%v", ok, err)
 		}
 
 		// >=8 hex table suffix with letters+digits (and same-length 8+ all-digit

@@ -301,6 +301,8 @@ func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
 	}
 	if mv, _, mr := MatchFieldValueVerdict("session_id", rp, lp, opts); mv == VerdictAppMinted {
 		return VerdictAppMinted, mr
+	} else if mv == VerdictUnclear && isUnclearRandomTablePartPair(rp, lp) {
+		return VerdictUnclear, mr
 	}
 	if isCompactNanoIDPair(rp, lp) {
 		return VerdictAppMinted, "nanoid"
@@ -349,7 +351,64 @@ func isCompactNanoIDPair(a, b string) bool {
 }
 
 func isCompositeMidTable(s string) bool {
-	return len(s) > 24 && strings.ContainsRune(s, '_') && strings.ContainsRune(s, '-')
+	if len(s) > 24 && strings.ContainsRune(s, '_') && strings.ContainsRune(s, '-') {
+		return true
+	}
+	if strings.ContainsRune(s, '_') && strings.ContainsRune(s, '-') {
+		start := 0
+		for i := 0; i <= len(s); i++ {
+			if i == len(s) || s[i] == '_' {
+				seg := s[start:i]
+				if isHyphenCalendarSegment(seg) {
+					return true
+				}
+				start = i + 1
+			}
+		}
+	}
+	return false
+}
+
+func isHyphenCalendarSegment(seg string) bool {
+	if len(seg) == 7 && seg[4] == '-' && isPlainASCIIDigits(seg[:4]) && isPlainASCIIDigits(seg[5:]) {
+		return true
+	}
+	if len(seg) == 10 && seg[4] == '-' && seg[7] == '-' &&
+		isPlainASCIIDigits(seg[:4]) && isPlainASCIIDigits(seg[5:7]) && isPlainASCIIDigits(seg[8:]) {
+		return true
+	}
+	return false
+}
+
+func isShortVersionPiece(p string) bool {
+	if len(p) < 2 || len(p) > 4 {
+		return false
+	}
+	return (p[0] == 'v' || p[0] == 'V') && isPlainASCIIDigits(p[1:])
+}
+
+// isUnclearRandomTablePartPair gates VerdictUnclear passthrough from
+// MatchFieldValueVerdict for single table/key parts (e.g. 6..9-char base36,
+// 6-hex, digit-less mixed-case nanoid(7)) while refusing short (<6), plain
+// words, versions, numbers, and structured word+digit identifiers.
+func isUnclearRandomTablePartPair(a, b string) bool {
+	if len(a) < 6 || len(b) < 6 || !tokensPairwiseIndependent(a, b) {
+		return false
+	}
+	for _, s := range []string{a, b} {
+		if isPlainASCIIDigits(s) || isPlainAlphaWord(s) || isWordPhrase(s) ||
+			isVersionLike(s) || isNonRandomWordOrBusinessValue(s) ||
+			isWordWithEdgeDigits(s) || isStructuredAlphaPiece(s) {
+			return false
+		}
+		if strings.ContainsAny(s, "_-") && isAllStructuredWordPieces(s) {
+			return false
+		}
+		if shannonEntropy(s) < 2.0 {
+			return false
+		}
+	}
+	return true
 }
 
 func isCompactNanoID(s string) bool {
@@ -464,22 +523,30 @@ func isWordWithEdgeDigits(s string) bool {
 }
 
 // isAllStructuredWordPieces reports whether s split on '_'/'-' consists solely
-// of structured alpha words (e.g. "OrderItem_US", "EventRule_EU").
+// of structured alpha words, short versions, word+edge-digit tokens, or plain
+// numeric pieces, with at least one structured word piece (e.g. "OrderItem_US",
+// "OrderItems_2020", "OrderItems_v1", "UserId_1", "tenantA_2020").
 func isAllStructuredWordPieces(s string) bool {
 	start := 0
 	pieces := 0
+	hasWord := false
 	for i := 0; i <= len(s); i++ {
 		if i == len(s) || s[i] == '_' || s[i] == '-' {
 			if i > start {
+				p := s[start:i]
 				pieces++
-				if !isStructuredAlphaPiece(s[start:i]) {
+				switch {
+				case isStructuredAlphaPiece(p), isWordWithEdgeDigits(p):
+					hasWord = true
+				case isPlainASCIIDigits(p), isShortVersionPiece(p):
+				default:
 					return false
 				}
 			}
 			start = i + 1
 		}
 	}
-	return pieces > 0
+	return pieces > 0 && hasWord
 }
 
 // isStructuredAlphaPiece reports whether p is a real identifier word in plain
@@ -537,7 +604,10 @@ func isStructuredAlphaPiece(p string) bool {
 			lowRun++
 			i++
 		}
-		if lowRun < 2 {
+		// Allow a final 2-letter TitleCase tail word (e.g. "UserId", "ItemNo",
+		// "OrderDb") after an initial >=2-lowercase word; interior chunks still
+		// require >=2 lowercase letters so random mixed-case tokens stay false.
+		if lowRun == 0 || (lowRun == 1 && i < len(p)) {
 			return false
 		}
 	}
@@ -604,8 +674,17 @@ func isShortRandomToken(s string) bool {
 			return false
 		}
 	}
-	if !hasLower || !hasUpper || !hasDigit {
+	if strings.ContainsAny(s, "_-") && isAllStructuredWordPieces(s) {
 		return false
+	}
+	if !hasLower || !hasUpper {
+		return false
+	}
+	if !hasDigit {
+		// Accept digit-less mixed-case random 6..9-char tokens (e.g. nanoid(7)
+		// "AbCdEfG") when entropy and case transitions rule out structured words.
+		return !isStructuredAlphaPiece(s) && !isCamelOrTitleIdentifier(s) &&
+			shannonEntropy(s) >= 2.2 && charClassTransitions(s) >= 4
 	}
 	if shannonEntropy(s) < 2.2 || charClassTransitions(s) < 3 || isWordWithEdgeDigits(s) {
 		return false
@@ -840,24 +919,137 @@ func utcCalendarDayNum(t time.Time) int {
 	return int(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400)
 }
 
+func isoWeekStartDayNum(t time.Time) int {
+	wd := int(t.Weekday())
+	if wd == 0 {
+		wd = 7 // Sunday -> 7 so Monday is 1
+	}
+	return utcCalendarDayNum(t) - (wd - 1)
+}
+
+func parseISOWeekBucket(s string) (year, week int, ok bool) {
+	if len(s) > 0 && (s[0] == 'p' || s[0] == 'P') {
+		s = s[1:]
+	}
+	// Accept YYYYwWW, YYYY_wWW, YYYY-wWW (case-insensitive 'w').
+	var yStr, wStr string
+	switch {
+	case len(s) == 7 && (s[4] == 'w' || s[4] == 'W'):
+		yStr, wStr = s[:4], s[5:]
+	case len(s) == 8 && (s[4] == '_' || s[4] == '-') && (s[5] == 'w' || s[5] == 'W'):
+		yStr, wStr = s[:4], s[6:]
+	default:
+		return 0, 0, false
+	}
+	if !isPlainASCIIDigits(yStr) || !isPlainASCIIDigits(wStr) {
+		return 0, 0, false
+	}
+	y := int(yStr[0]-'0')*1000 + int(yStr[1]-'0')*100 + int(yStr[2]-'0')*10 + int(yStr[3]-'0')
+	w := int(wStr[0]-'0')*10 + int(wStr[1]-'0')
+	if y < 1970 || y > 2100 || w < 1 || w > 53 {
+		return 0, 0, false
+	}
+	return y, w, true
+}
+
+func isoWeekMondayDayNum(year, week int) (int, bool) {
+	// Jan 4 is always in ISO week 1.
+	jan4 := time.Date(year, time.January, 4, 0, 0, 0, 0, time.UTC)
+	mon1 := isoWeekStartDayNum(jan4)
+	targetMon := mon1 + (week-1)*7
+	targetDate := time.Unix(int64(targetMon)*86400, 0).UTC()
+	iy, iw := targetDate.ISOWeek()
+	if iy != year || iw != week {
+		return 0, false
+	}
+	return targetMon, true
+}
+
+// normalizePartitionDatePair strips a matching leading 'p'/'P' partition
+// prefix (e.g. p2026_11 -> 2026_11, p20261130 -> 20261130, p2026_11_30 ->
+// 2026_11_30) or converts matching PostgreSQL yYYYYmMM / yYYYYmMMdDD markers
+// into YYYY-MM / YYYY-MM-DD so all letter-marked partition names share the
+// exact same calendar clock checks.
+func normalizePartitionDatePair(a, b string) (na, nb string) {
+	if len(a) >= 5 && len(b) >= 5 &&
+		((a[0] == 'p' && b[0] == 'p') || (a[0] == 'P' && b[0] == 'P')) &&
+		a[1] >= '0' && a[1] <= '9' && b[1] >= '0' && b[1] <= '9' {
+		return a[1:], b[1:]
+	}
+	convYM := func(s string) (string, bool) {
+		if len(s) == 8 && (s[0] == 'y' || s[0] == 'Y') && (s[5] == 'm' || s[5] == 'M') &&
+			isPlainASCIIDigits(s[1:5]) && isPlainASCIIDigits(s[6:8]) {
+			return s[1:5] + "-" + s[6:8], true
+		}
+		if len(s) == 11 && (s[0] == 'y' || s[0] == 'Y') && (s[5] == 'm' || s[5] == 'M') && (s[8] == 'd' || s[8] == 'D') &&
+			isPlainASCIIDigits(s[1:5]) && isPlainASCIIDigits(s[6:8]) && isPlainASCIIDigits(s[9:11]) {
+			return s[1:5] + "-" + s[6:8] + "-" + s[9:11], true
+		}
+		return "", false
+	}
+	if ca, okA := convYM(a); okA {
+		if cb, okB := convYM(b); okB && len(ca) == len(cb) {
+			return ca, cb
+		}
+	}
+	return a, b
+}
+
+func finalizeCalendarVerdict(v Verdict, reason string, opts Options) (Verdict, string) {
+	if v == VerdictAppMinted && opts.IndexIncomplete {
+		return VerdictUnclear, "incomplete_origin_index"
+	}
+	return v, reason
+}
+
 func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdict, string) {
 	if recMid == "" || liveMid == "" || recMid == liveMid || len(recMid) != len(liveMid) || len(recMid) > 32 {
 		return VerdictDifferent, ""
 	}
-	if opts.IndexIncomplete || opts.RecordedAt.IsZero() {
+	if opts.RecordedAt.IsZero() {
 		return VerdictDifferent, ""
 	}
 	if tablePairIsKnown(opts, recMid, liveMid) {
 		return VerdictDifferent, ""
 	}
-	normRec := strings.ReplaceAll(strings.ReplaceAll(recMid, "_", "-"), ".", "-")
-	normLive := strings.ReplaceAll(strings.ReplaceAll(liveMid, "_", "-"), ".", "-")
-	if MatchTimestamp(normRec, normLive, opts) {
-		return VerdictAppMinted, "rounded_time_bucket"
-	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+
+	// ISO week partitions (YYYYwWW, pYYYYwWW, YYYY_wWW, YYYY-wWW).
+	if ry, rw, okR := parseISOWeekBucket(recMid); okR {
+		if ly, lw, okL := parseISOWeekBucket(liveMid); okL {
+			rMon, okRM := isoWeekMondayDayNum(ry, rw)
+			lMon, okLM := isoWeekMondayDayNum(ly, lw)
+			if !okRM || !okLM {
+				return VerdictDifferent, ""
+			}
+			sameRelWeek := false
+			for _, loc := range commonTableUTCOffsets {
+				recOff := (rMon - isoWeekStartDayNum(opts.RecordedAt.In(loc))) / 7
+				liveOff := (lMon - isoWeekStartDayNum(now.In(loc))) / 7
+				if recOff == 0 && liveOff == 0 {
+					return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
+				}
+				if recOff == liveOff && recOff >= -104 && recOff <= 104 {
+					sameRelWeek = true
+				}
+			}
+			if sameRelWeek {
+				return VerdictUnclear, "relative_week_bucket"
+			}
+			return VerdictDifferent, ""
+		}
+	}
+
+	recNorm, liveNorm := normalizePartitionDatePair(recMid, liveMid)
+	if !opts.IndexIncomplete {
+		normRec := strings.ReplaceAll(strings.ReplaceAll(recNorm, "_", "-"), ".", "-")
+		normLive := strings.ReplaceAll(strings.ReplaceAll(liveNorm, "_", "-"), ".", "-")
+		if MatchTimestamp(normRec, normLive, opts) {
+			return VerdictAppMinted, "rounded_time_bucket"
+		}
 	}
 	type bucketLayout struct {
 		layout string
@@ -879,69 +1071,104 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 		{"2006_01_02_15", 2 * time.Hour},
 	}
 	for _, bl := range layouts {
-		if len(recMid) != len(bl.layout) || len(liveMid) != len(bl.layout) {
+		if len(recNorm) != len(bl.layout) || len(liveNorm) != len(bl.layout) {
 			continue
 		}
-		if _, err := time.ParseInLocation(bl.layout, recMid, time.UTC); err != nil {
+		if _, err := time.ParseInLocation(bl.layout, recNorm, time.UTC); err != nil {
 			continue
 		}
-		if _, err := time.ParseInLocation(bl.layout, liveMid, time.UTC); err != nil {
+		if _, err := time.ParseInLocation(bl.layout, liveNorm, time.UTC); err != nil {
 			continue
 		}
 		for _, loc := range commonTableUTCOffsets {
-			rt, err1 := time.ParseInLocation(bl.layout, recMid, loc)
-			lt, err2 := time.ParseInLocation(bl.layout, liveMid, loc)
+			rt, err1 := time.ParseInLocation(bl.layout, recNorm, loc)
+			lt, err2 := time.ParseInLocation(bl.layout, liveNorm, loc)
 			if err1 != nil || err2 != nil {
 				continue
 			}
 			if absDur(rt.Sub(opts.RecordedAt)) <= bl.window && absDur(lt.Sub(now)) <= bl.window {
-				return VerdictAppMinted, "rounded_time_bucket"
+				return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
 			}
 		}
 		return VerdictDifferent, ""
 	}
-	// Calendar day formats (including dot-separated 2026.12.24 and month-name
-	// 24-Dec-2026): current day -> VerdictAppMinted; same bounded relative day
-	// distance to own clock (up to 2 years ahead or behind) -> VerdictUnclear;
-	// another distance or older static date -> VerdictDifferent.
+	// Calendar day formats (including dot-separated 2026.12.24, month-name
+	// 24-Dec-2026, and letter-marked pYYYYMMDD / pYYYY_MM_DD / yYYYYmMMdDD):
+	//   - current day, or pg_partman 5 first-day-of-current-month /
+	//     first-day-of-current-week -> VerdictAppMinted (UNCLEAR if IndexIncomplete);
+	//   - same bounded relative day/month/week distance to own clock (up to 2
+	//     years ahead or behind) -> VerdictUnclear;
+	//   - another distance or older static date -> VerdictDifferent.
 	for _, layout := range []string{"2006-01-02", "2006_01_02", "2006.01.02", "20060102", "02-Jan-2006", "02_Jan_2006"} {
-		if len(recMid) != len(layout) || len(liveMid) != len(layout) {
+		if len(recNorm) != len(layout) || len(liveNorm) != len(layout) {
 			continue
 		}
-		rt, err1 := time.ParseInLocation(layout, recMid, time.UTC)
-		lt, err2 := time.ParseInLocation(layout, liveMid, time.UTC)
+		rt, err1 := time.ParseInLocation(layout, recNorm, time.UTC)
+		lt, err2 := time.ParseInLocation(layout, liveNorm, time.UTC)
 		if err1 != nil || err2 != nil {
 			continue
 		}
-		sameRelDay := false
+		sameRel := false
 		for _, loc := range commonTableUTCOffsets {
 			recAt := opts.RecordedAt.In(loc)
 			liveAt := now.In(loc)
 			recOff := utcCalendarDayNum(rt) - utcCalendarDayNum(recAt)
 			liveOff := utcCalendarDayNum(lt) - utcCalendarDayNum(liveAt)
 			if recOff == 0 && liveOff == 0 {
-				return VerdictAppMinted, "rounded_time_bucket"
+				return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
 			}
 			if recOff == liveOff && recOff >= -732 && recOff <= 732 {
-				sameRelDay = true
+				sameRel = true
+			}
+			// pg_partman 5 monthly child named by 1st day of month (e.g. p20261101 -> p20261201).
+			if rt.Day() == 1 && lt.Day() == 1 {
+				recMOff := (rt.Year()*12 + int(rt.Month())) - (recAt.Year()*12 + int(recAt.Month()))
+				liveMOff := (lt.Year()*12 + int(lt.Month())) - (liveAt.Year()*12 + int(liveAt.Month()))
+				if recMOff == 0 && liveMOff == 0 {
+					return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
+				}
+				if recMOff == liveMOff && recMOff >= -24 && recMOff <= 24 {
+					sameRel = true
+				}
+			}
+			// pg_partman 5 weekly child named by week start day (Monday or Sunday).
+			if (rt.Weekday() == time.Monday && lt.Weekday() == time.Monday) ||
+				(rt.Weekday() == time.Sunday && lt.Weekday() == time.Sunday) {
+				recWBase := isoWeekStartDayNum(recAt)
+				liveWBase := isoWeekStartDayNum(liveAt)
+				if rt.Weekday() == time.Sunday {
+					recWBase = utcCalendarDayNum(recAt) - int(recAt.Weekday())
+					liveWBase = utcCalendarDayNum(liveAt) - int(liveAt.Weekday())
+				}
+				recWOff := (utcCalendarDayNum(rt) - recWBase) / 7
+				liveWOff := (utcCalendarDayNum(lt) - liveWBase) / 7
+				if (utcCalendarDayNum(rt)-recWBase)%7 == 0 && (utcCalendarDayNum(lt)-liveWBase)%7 == 0 {
+					if recWOff == 0 && liveWOff == 0 {
+						return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
+					}
+					if recWOff == liveWOff && recWOff >= -104 && recWOff <= 104 {
+						sameRel = true
+					}
+				}
 			}
 		}
-		if sameRelDay {
+		if sameRel {
 			return VerdictUnclear, "relative_date_bucket"
 		}
 		return VerdictDifferent, ""
 	}
-	// Month buckets (including dot-separated 2026.12 and month-name 2026_Dec /
-	// 2026-Dec): current month -> VerdictAppMinted; same bounded relative month
-	// distance to own clock (up to +/-24 months, e.g. last month's period or
-	// 2 years ahead) -> VerdictUnclear; another distance or older static month
-	// (e.g. 2020_01 vs 2020_02) -> VerdictDifferent.
+	// Month buckets (including dot-separated 2026.12, month-name 2026_Dec, and
+	// letter-marked pYYYY_MM / pYYYYMM / yYYYYmMM): current month ->
+	// VerdictAppMinted (UNCLEAR if IndexIncomplete); same bounded relative month
+	// distance to own clock (up to +/-24 months, e.g. last/next month's period
+	// or 2 years ahead) -> VerdictUnclear; another distance or older static
+	// month (e.g. 2020_01 vs 2020_02, p2020_01 vs p2020_02) -> VerdictDifferent.
 	for _, layout := range []string{"200601", "2006_01", "2006-01", "2006.01", "2006_Jan", "2006-Jan", "2006.Jan"} {
-		if len(recMid) != len(layout) || len(liveMid) != len(layout) {
+		if len(recNorm) != len(layout) || len(liveNorm) != len(layout) {
 			continue
 		}
-		rt, err1 := time.ParseInLocation(layout, recMid, time.UTC)
-		lt, err2 := time.ParseInLocation(layout, liveMid, time.UTC)
+		rt, err1 := time.ParseInLocation(layout, recNorm, time.UTC)
+		lt, err2 := time.ParseInLocation(layout, liveNorm, time.UTC)
 		if err1 != nil || err2 != nil {
 			continue
 		}
@@ -952,7 +1179,7 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 			recOff := (rt.Year()*12 + int(rt.Month())) - (recAt.Year()*12 + int(recAt.Month()))
 			liveOff := (lt.Year()*12 + int(lt.Month())) - (liveAt.Year()*12 + int(liveAt.Month()))
 			if recOff == 0 && liveOff == 0 {
-				return VerdictAppMinted, "rounded_time_bucket"
+				return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
 			}
 			if recOff == liveOff && recOff >= -24 && recOff <= 24 {
 				sameRelMonth = true
@@ -963,16 +1190,16 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 		}
 		return VerdictDifferent, ""
 	}
-	if len(recMid) == 4 && len(liveMid) == 4 && isPlainASCIIDigits(recMid) && isPlainASCIIDigits(liveMid) {
-		rt, err1 := time.ParseInLocation("2006", recMid, time.UTC)
-		lt, err2 := time.ParseInLocation("2006", liveMid, time.UTC)
+	if len(recNorm) == 4 && len(liveNorm) == 4 && isPlainASCIIDigits(recNorm) && isPlainASCIIDigits(liveNorm) {
+		rt, err1 := time.ParseInLocation("2006", recNorm, time.UTC)
+		lt, err2 := time.ParseInLocation("2006", liveNorm, time.UTC)
 		if err1 == nil && err2 == nil {
 			sameRelYear := false
 			for _, loc := range commonTableUTCOffsets {
 				recOff := rt.Year() - opts.RecordedAt.In(loc).Year()
 				liveOff := lt.Year() - now.In(loc).Year()
 				if recOff == 0 && liveOff == 0 {
-					return VerdictAppMinted, "rounded_time_bucket"
+					return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
 				}
 				if recOff == liveOff && recOff >= -2 && recOff <= 2 {
 					sameRelYear = true
