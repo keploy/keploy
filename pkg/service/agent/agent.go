@@ -3030,6 +3030,22 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 			}
 		}()
 	}
+	if open != nil {
+		if is, ok := a.Proxy.(coreAgent.InboundTestRequestSetter); ok {
+			is.SetInboundTestRequest(nil)
+			inbReq := params.TestRequest
+			if inbReq == nil {
+				inbReq = params.OpenTestRequest
+			}
+			if inbReq != nil {
+				defer func() {
+					if retErr == nil {
+						is.SetInboundTestRequest(inbReq)
+					}
+				}()
+			}
+		}
+	}
 	if em, ok := a.Proxy.(coreAgent.ExactMatchingSetter); ok {
 		// Hold exactMatchingMu across arm -> pool publish -> rollback/disarm so
 		// concurrent staging calls are strictly serialized with the proxy pool.

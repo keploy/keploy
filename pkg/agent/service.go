@@ -1276,6 +1276,20 @@ type RecordedOfKindSetter interface {
 	SetRecordedOfKind(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error) error
 }
 
+// RecordedAllSetter is implemented by a proxy whose origin index reads the
+// complete staged test set across all kinds (both resident and on-disk mocks,
+// each once by name, decoding on-disk mocks lazily via load; nil for none).
+type RecordedAllSetter interface {
+	SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error
+}
+
+// InboundTestRequestSetter is implemented by a proxy that records the open
+// test case's inbound request for exact-mode origin indexing (clearing it when
+// req is nil).
+type InboundTestRequestSetter interface {
+	SetInboundTestRequest(req *models.TestRequest)
+}
+
 // RecordingTimesSetter is implemented by a proxy whose teardown bound under
 // keploy mock replay (the calls a test process makes after its own last test)
 // reads, beside what is staged, the times of the set's recordings the agent

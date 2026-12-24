@@ -38,6 +38,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/cbshim"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -141,6 +142,8 @@ type Proxy struct {
 	// whenever its error capture window opens (openTestErrorCapture). Under
 	// the proven switch the parsers find it on their connection's context.
 	learnTracker *learn.Tracker
+	appClockFn   atomic.Pointer[func(time.Time) (time.Time, bool)]
+	appZone      *time.Location
 	// caseBinds are the running client test's recorded requests and the
 	// variables of the test bound at them, which its requests bind as they
 	// reach the application (TakeClientCases, bindCase).
@@ -1551,9 +1554,11 @@ func New(logger *zap.Logger, info agent.DestInfo, opts *config.Config) *Proxy {
 	tz, tzSet := os.LookupEnv("TZ")
 	if loc, err := learn.ReadZone("/", tz, tzSet); err == nil {
 		proxy.learnTracker.SetAppZone(loc)
+		proxy.appZone = loc
 	} else {
 		logger.Debug("keploy cannot read the agent's zone; a learning that depends on the application's zone names no zone, and a replay reads its own", zap.Error(err))
 		proxy.learnTracker.SetAppZoneUnnamed(time.Local)
+		proxy.appZone = time.Local
 	}
 	proxy.procZones = learn.NewProcZones("/proc")
 	proxy.sayLearnWaits()
@@ -2596,6 +2601,9 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Each staging stages the tracker's running set, though the set
 		// may have begun before m was made (Mock).
 		m.SetTrackerSetAt(p.learnTracker.SetAt)
+		if clk := p.appClockWithZone(); clk != nil {
+			m.SetAppClock(clk)
+		}
 		// Each serve is filed as the open test's own or the start-up's, or
 		// as neither (a worker: scope's, the background's), as m's view in
 		// force says: a call checked against the test's own recording is
@@ -6249,6 +6257,122 @@ func (p *Proxy) TakeTestRequest(req *models.TestRequest) {
 	}
 }
 
+func (p *Proxy) forEachMockManager(fn func(*MockManager)) {
+	if p == nil || fn == nil {
+		return
+	}
+	if m := p.getMockManager(); m != nil {
+		fn(m)
+	}
+	p.instances.mu.RLock()
+	var workers []*MockManager
+	for _, wm := range p.instances.mgrs {
+		if wm != nil {
+			workers = append(workers, wm)
+		}
+	}
+	p.instances.mu.RUnlock()
+	for _, wm := range workers {
+		fn(wm)
+	}
+}
+
+func applyInboundTestRequest(m *MockManager, req *models.TestRequest) {
+	if m == nil {
+		return
+	}
+	if req == nil {
+		m.ClearInboundOrigin()
+		return
+	}
+	if req.Unread != "" {
+		m.SetInboundOrigin(nil, true)
+		return
+	}
+	ks := buildInboundTestRequestKnownSet(req)
+	m.SetInboundOrigin(ks, false)
+}
+
+func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownSet {
+	ks := dynamicval.NewKnownSet()
+	for _, part := range req.Parts {
+		if part.Recorded != "" {
+			ks.AddInbound(part.Recorded)
+			ks.AddInboundTokensFromText(part.Recorded)
+		}
+		if part.Sent != "" && part.Sent != part.Recorded {
+			ks.AddInbound(part.Sent)
+			ks.AddInboundTokensFromText(part.Sent)
+		}
+	}
+	ks.Freeze()
+	return ks
+}
+
+// SetInboundTestRequest implements agent.InboundTestRequestSetter: builds a
+// frozen hash-only origin index from req (both Recorded and Sent parts) and
+// installs it atomically on the active MockManager(s), including ServeInstance
+// worker managers. A nil req clears the inbound origin state; a non-empty
+// req.Unread marks it unread (fail-closed).
+func (p *Proxy) SetInboundTestRequest(req *models.TestRequest) {
+	if p == nil {
+		return
+	}
+	if req == nil {
+		p.forEachMockManager(func(m *MockManager) { m.ClearInboundOrigin() })
+		return
+	}
+	if req.Unread != "" {
+		p.forEachMockManager(func(m *MockManager) { m.SetInboundOrigin(nil, true) })
+		return
+	}
+	ks := buildInboundTestRequestKnownSet(req)
+	p.forEachMockManager(func(m *MockManager) { m.SetInboundOrigin(ks, false) })
+}
+
+func (p *Proxy) mergeInboundHTTPRequest(req *models.HTTPReq, unread string) {
+	if p == nil {
+		return
+	}
+	if unread != "" {
+		p.forEachMockManager(func(m *MockManager) { m.MergeInboundOrigin(nil, true) })
+		return
+	}
+	if req == nil {
+		return
+	}
+	ks := dynamicval.NewKnownSet()
+	ks.AddInboundTokensFromText(req.URL)
+	for _, v := range req.URLParams {
+		ks.AddInbound(v)
+		ks.AddInboundTokensFromText(v)
+	}
+	for _, v := range req.Header {
+		ks.AddInbound(v)
+		ks.AddInboundTokensFromText(v)
+	}
+	for _, f := range req.Form {
+		for _, v := range f.Values {
+			ks.AddInbound(v)
+			ks.AddInboundTokensFromText(v)
+		}
+		for _, fc := range f.FileContents {
+			if len(fc) > 0 {
+				ks.AddInboundTokensFromText(string(fc))
+			}
+		}
+	}
+	if req.Body != "" {
+		ks.AddInboundTokensFromText(req.Body)
+	}
+	if len(req.BodyRaw) > 0 {
+		ks.AddInboundTokensFromText(string(req.BodyRaw))
+	}
+	p.forEachMockManager(func(m *MockManager) { m.MergeInboundOrigin(ks, false) })
+}
+
+var _ agent.InboundTestRequestSetter = (*Proxy)(nil)
+
 // BeginTestCaseCapture is BeginTestErrorCapture of a test keploy test opens
 // (agent.TestRequestTaker): under the proven switch the learn step's test
 // begins awaiting its test case's request, which its opening filter brings
@@ -6316,6 +6440,7 @@ func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.Re
 	if provenswitch.On() {
 		p.learnTracker.IncomingWords(req, unread, words, at)
 		p.bindCase(req, unread, at)
+		p.mergeInboundHTTPRequest(req, unread)
 	}
 }
 
@@ -6342,6 +6467,9 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 	if bind != nil {
 		bind(req, learn.ComingUnread, at)
 	}
+	// Index URL/headers immediately so dependency calls triggered while the
+	// request body is still streaming already see inbound header/URL values.
+	p.mergeInboundHTTPRequest(req, "")
 	return func(live *models.HTTPReq, unread string, words *learn.RequestWords) {
 		if learned != nil {
 			learned(live, unread, words)
@@ -6353,6 +6481,7 @@ func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *lea
 			}
 			bind(live, unread, doneAt)
 		}
+		p.mergeInboundHTTPRequest(live, unread)
 	}, learned != nil
 }
 
@@ -6369,8 +6498,41 @@ var _ agent.RecordedBeginTaker = (*Proxy)(nil)
 
 // SetAppClock makes the learn step read the app's clock through f
 // (agent.AppClockSetter).
+func (p *Proxy) appClockWithZone() func(time.Time) (time.Time, bool) {
+	if p == nil {
+		return nil
+	}
+	fp := p.appClockFn.Load()
+	zone := p.appZone
+	if fp == nil || *fp == nil {
+		if zone == nil {
+			return nil
+		}
+		return func(real time.Time) (time.Time, bool) {
+			return real.In(zone), true
+		}
+	}
+	fn := *fp
+	if zone == nil {
+		return fn
+	}
+	return func(real time.Time) (time.Time, bool) {
+		t, ok := fn(real)
+		if !ok {
+			return time.Time{}, false
+		}
+		return t.In(zone), true
+	}
+}
+
 func (p *Proxy) SetAppClock(f func(real time.Time) (time.Time, bool)) {
 	p.learnTracker.SetAppClock(f)
+	if f == nil {
+		p.appClockFn.Store(nil)
+	} else {
+		p.appClockFn.Store(&f)
+	}
+	_ = p.stageOn("appClock", func(m *MockManager) { m.SetAppClock(p.appClockWithZone()) })
 }
 
 var _ agent.AppClockSetter = (*Proxy)(nil)
@@ -6525,6 +6687,13 @@ func (p *Proxy) SetRecordedOfKind(src func(kind models.Kind, visit func(name str
 }
 
 var _ agent.RecordedOfKindSetter = (*Proxy)(nil)
+
+// SetRecordedAll implements agent.RecordedAllSetter (exact_background.go).
+func (p *Proxy) SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	return p.stageOn("recordedAll", func(m *MockManager) { m.SetRecordedAll(src) })
+}
+
+var _ agent.RecordedAllSetter = (*Proxy)(nil)
 
 // SetRecordingTimes implements agent.RecordingTimesSetter (exact.go).
 func (p *Proxy) SetRecordingTimes(src func(visit func(name string, place time.Time, protocolPhase bool, clock string) bool) error) error {
