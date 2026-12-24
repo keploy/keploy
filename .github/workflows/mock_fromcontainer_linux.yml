@@ -41,6 +41,9 @@ env:
   # only (provenswitch.AgentArgs); a run without the switch is unchanged.
   KEPLOY_EXACT_VIEW_VERIFY: '1'
 
+permissions:
+  contents: read
+
 jobs:
   mock_fromcontainer_linux:
     # Fork PRs are already excluded by the caller, whose needs include the
@@ -51,7 +54,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/keploy
 

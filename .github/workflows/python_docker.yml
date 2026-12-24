@@ -5,6 +5,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   python_docker:
     # Bounds a hung step to an hour instead of GitHub's 6-hour job ceiling.
@@ -29,7 +32,7 @@ jobs:
     name: ${{ matrix.job }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: image
         uses: ./.github/actions/download-image
@@ -47,7 +50,7 @@ jobs:
           src: ${{ matrix.replay_src }}
 
       - name: Checkout the samples-python repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-python
           path: samples-python

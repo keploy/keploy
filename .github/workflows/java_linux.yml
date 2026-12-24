@@ -5,6 +5,9 @@ on:
 env:
   KEPLOY_INTERNAL: "1"
 
+permissions:
+  contents: read
+
 jobs:
   java_linux:
     if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
@@ -30,7 +33,7 @@ jobs:
     name: ${{ matrix.app.name }} (${{ matrix.config.job }})
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: record
         uses: ./.github/actions/download-binary
@@ -43,7 +46,7 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Checkout samples-java repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-java
           path: samples-java
@@ -75,7 +78,7 @@ jobs:
 
       - name: Upload ${{ matrix.app.name }} recorded mocks and replay logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.app.name }}-${{ matrix.config.job }}-recordings
           path: |
@@ -117,7 +120,7 @@ jobs:
     name: mysql-dual-conn (${{ matrix.config.job }})
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: record
         uses: ./.github/actions/download-binary
@@ -130,7 +133,7 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Checkout samples-java repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-java
           path: samples-java
@@ -160,7 +163,7 @@ jobs:
       # the app's (keploy-start-wait.sh).
       - name: Upload keploy's logs and start reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mysql-dual-conn-${{ matrix.config.job }}-${{ strategy.job-index }}-keploy-start
           path: samples-java/mysql-dual-conn/keploy-start-evidence/
@@ -200,7 +203,7 @@ jobs:
     name: mysql-auto-port (${{ matrix.config.job }})
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: record
         uses: ./.github/actions/download-binary
@@ -213,7 +216,7 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Checkout samples-java repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-java
           path: samples-java
@@ -240,7 +243,7 @@ jobs:
 
       - name: Upload mysql-auto-port recordings and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mysql-auto-port-${{ matrix.config.job }}-recordings
           path: |
@@ -285,7 +288,7 @@ jobs:
     name: tidb-stmt-cache (${{ matrix.config.job }})
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: record
         uses: ./.github/actions/download-binary
@@ -298,7 +301,7 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Checkout samples-java repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-java
           path: samples-java
@@ -324,7 +327,7 @@ jobs:
 
       - name: Upload tidb-stmt-cache recordings and replay logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tidb-stmt-cache-${{ matrix.config.job }}-recordings
           path: |
@@ -356,7 +359,7 @@ jobs:
     name: mysql EXECUTE without parameter types (record_build_replay_build, record_v3.6.126_replay_build)
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: build
         uses: ./.github/actions/download-binary
@@ -399,7 +402,7 @@ jobs:
 
       - name: Upload mysql_unbound_types recordings and keploy logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mysql-unbound-types-recordings
           path: |
@@ -442,7 +445,7 @@ jobs:
     name: async-config-poll (${{ matrix.scenario }} / ${{ matrix.config.job }})
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - id: record
         uses: ./.github/actions/download-binary
@@ -455,7 +458,7 @@ jobs:
           src: ${{ matrix.config.replay_src }}
 
       - name: Checkout samples-java repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keploy/samples-java
           path: samples-java
@@ -469,7 +472,7 @@ jobs:
           cache-dependency-path: samples-java/async-config-poll/pom.xml
 
       - name: Set up Go (for the config-service stub)
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           # Deliberately NOT go.mod's version: this Go is only used to build
           # the config-service stub in keploy/samples-java, whose own
@@ -499,7 +502,7 @@ jobs:
 
       - name: Upload async-config-poll recordings and replay logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: async-config-poll-${{ matrix.config.job }}-recordings
           path: |
