@@ -2362,8 +2362,8 @@ func TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys
 	}
 }
 
-// TestOriginIndex_Decision4And5_CreateListUse_AndStreamOverlap proves Decisions 4 & 5
-// through DynamicValOptions:
+// TestOriginIndex_CreateListUse_AndStreamOverlap verifies DynamicValOptions
+// wires WasAnsweredBefore so:
 //   - Create -> List -> Use: Test 1 INSERT (U1 at T+1s) -> Test 2 SELECT returns
 //     U1 (T+10s) -> Test 2 payment POST sends U1 (T+11s), live sends fresh U2:
 //   - Test 1 INSERT (RecordedAt=T+1s) -> VerdictAppMinted
@@ -2372,7 +2372,7 @@ func TestOriginIndex_Point6_JWT_PubSub_Binary16_MongoBinary_EmbeddedUUID_MapKeys
 //     sends U_stream -> VerdictUnclear (NOT AppMinted)
 //   - Same-mock echo: POST (T+0s..T+10ms) sends U_post and echoes U_post in its
 //     own response -> VerdictAppMinted.
-func TestOriginIndex_Decision4And5_CreateListUse_AndStreamOverlap(t *testing.T) {
+func TestOriginIndex_CreateListUse_AndStreamOverlap(t *testing.T) {
 	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 
@@ -2591,5 +2591,71 @@ func TestOriginIndex_Point7_PanicRecovery_AndScratchShrink(t *testing.T) {
 	if optsShrink.IndexIncomplete || !optsShrink.IsKnownValue(smallUUID) || !optsShrink.IsKnownValue("tok_0019999") {
 		t.Fatalf("scratch shrink test failed: incomplete=%v small=%v giantTail=%v",
 			optsShrink.IndexIncomplete, optsShrink.IsKnownValue(smallUUID), optsShrink.IsKnownValue("tok_0019999"))
+	}
+}
+
+// TestOriginIndex_SameOAuthEndpointTwoTenantJWTSwapRefused verifies that when
+// two tenants obtain JWTs from the same /oauth/token endpoint (so
+// SameTokenAnswerOrigin is true), swapping Tenant A's JWT with Tenant B's JWT
+// on a credential field is still refused (VerdictDifferent), while rotating
+// Tenant A's own JWT (same sub, rotated iat/exp/jti) stays VerdictAppMinted.
+func TestOriginIndex_SameOAuthEndpointTwoTenantJWTSwapRefused(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	makeJWT := func(payJSON, sig string) string {
+		h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+		p := base64.RawURLEncoding.EncodeToString([]byte(payJSON))
+		return h + "." + p + "." + sig
+	}
+	sig1 := "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcdef0"
+	sig2 := "zYxWvUtSrQpOnMlKjIhGfEdCbA9876543210fedcba1"
+	uA := "2d8f4b1a-7c3e-4a91-8f2b-5e1c9a0d3b44"
+	uB := "7f1c9e3d-4a82-4b65-9c1d-8a3f2e7b6c99"
+	jwtA := makeJWT(`{"sub":"`+uA+`","iat":1735000000,"exp":1735003600,"jti":"jti-a-1"}`, sig1)
+	jwtB := makeJWT(`{"sub":"`+uB+`","iat":1735000100,"exp":1735003700,"jti":"jti-b-2"}`, sig2)
+	jwtARot := makeJWT(`{"sub":"`+uA+`","iat":1735000200,"exp":1735003800,"jti":"jti-a-3"}`, sig2)
+
+	db := newExactOriginDB(
+		&models.Mock{
+			Name: "oauth-tenant-a", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt.Add(-20 * time.Second),
+				ResTimestampMock: recAt.Add(-19 * time.Second),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://auth.svc/oauth/token"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + jwtA + `"}`},
+			},
+		},
+		&models.Mock{
+			Name: "oauth-tenant-b", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt.Add(-15 * time.Second),
+				ResTimestampMock: recAt.Add(-14 * time.Second),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://auth.svc/oauth/token"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + jwtB + `"}`},
+			},
+		},
+		&models.Mock{
+			Name: "oauth-tenant-a-rot", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt.Add(-10 * time.Second),
+				ResTimestampMock: recAt.Add(-9 * time.Second),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://auth.svc/oauth/token"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + jwtARot + `"}`},
+			},
+		},
+	)
+	opts := DynamicValOptions(db, recAt)
+	opts.Now = now
+	if opts.IndexIncomplete {
+		t.Fatal("expected complete origin index")
+	}
+	if opts.IsCredentialRotation == nil || !opts.IsCredentialRotation(jwtA, jwtB) {
+		t.Fatal("expected jwtA and jwtB to share the same /oauth/token answer origin")
+	}
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("access_token", jwtA, jwtB, opts); v != dynamicval.VerdictDifferent || k != dynamicval.KindNone {
+		t.Fatalf("cross-tenant JWT swap from same /oauth/token got (%s, %s), want (different, none)", v, k)
+	}
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("access_token", jwtA, jwtARot, opts); v != dynamicval.VerdictAppMinted || k != dynamicval.KindJWT {
+		t.Fatalf("same-tenant JWT rotation from same /oauth/token got (%s, %s), want (app_minted, jwt)", v, k)
 	}
 }

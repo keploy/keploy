@@ -4631,7 +4631,7 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	// VerdictUnclear.
 	if depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
 		if isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal)) {
-			if jsonTextHasDifferentLeaf(recVal, liveVal, opts, false, depth+1) {
+			if jsonTextHasDifferentLeaf(recVal, liveVal, opts, false, false, depth+1) {
 				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 			}
 		} else if looksLikeJWT(recVal) && looksLikeJWT(liveVal) {
@@ -5038,7 +5038,7 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	return found
 }
 
-func jsonTextHasDifferentLeaf(recVal, liveVal string, opts Options, isTokenClaims bool, depth int) bool {
+func jsonTextHasDifferentLeaf(recVal, liveVal string, opts Options, isTokenClaims, skipVolatileKnown bool, depth int) bool {
 	var recAny, liveAny any
 	rDec := json.NewDecoder(strings.NewReader(recVal))
 	rDec.UseNumber()
@@ -5050,10 +5050,10 @@ func jsonTextHasDifferentLeaf(recVal, liveVal string, opts Options, isTokenClaim
 	if err := lDec.Decode(&liveAny); err != nil || liveAny == nil {
 		return false
 	}
-	return jsonValuesHaveDifferentLeaf(recAny, liveAny, opts.FieldName, opts, isTokenClaims, depth)
+	return jsonValuesHaveDifferentLeaf(recAny, liveAny, opts.FieldName, opts, isTokenClaims, skipVolatileKnown, depth)
 }
 
-func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isTokenClaims bool, depth int) bool {
+func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isTokenClaims, skipVolatileKnown bool, depth int) bool {
 	if depth > 6 {
 		return false
 	}
@@ -5072,14 +5072,16 @@ func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isT
 				return true
 			}
 			if isTokenClaims && jwtVolatileClaims[k] {
-				if rs, ok1 := jsonScalarToString(rChild); ok1 {
-					if ls, ok2 := jsonScalarToString(lChild); ok2 && rs != ls && isKnownPair(opts, rs, ls) {
-						return true
+				if !skipVolatileKnown {
+					if rs, ok1 := jsonScalarToString(rChild); ok1 {
+						if ls, ok2 := jsonScalarToString(lChild); ok2 && rs != ls && isKnownPair(opts, rs, ls) {
+							return true
+						}
 					}
 				}
 				continue
 			}
-			if jsonValuesHaveDifferentLeaf(rChild, lChild, k, opts, isTokenClaims, depth+1) {
+			if jsonValuesHaveDifferentLeaf(rChild, lChild, k, opts, isTokenClaims, skipVolatileKnown, depth+1) {
 				return true
 			}
 		}
@@ -5098,7 +5100,7 @@ func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isT
 			return true
 		}
 		for i := range r {
-			if jsonValuesHaveDifferentLeaf(r[i], l[i], fieldName, opts, isTokenClaims, depth+1) {
+			if jsonValuesHaveDifferentLeaf(r[i], l[i], fieldName, opts, isTokenClaims, skipVolatileKnown, depth+1) {
 				return true
 			}
 		}
@@ -5124,41 +5126,98 @@ func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isT
 	}
 }
 
+func decodeJWTHeader(jwt string) (map[string]any, bool) {
+	d1 := strings.IndexByte(jwt, '.')
+	if d1 < 4 {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(jwt[:d1])
+	if err != nil {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var hdr map[string]any
+	if err := dec.Decode(&hdr); err != nil || hdr == nil {
+		return nil, false
+	}
+	return hdr, true
+}
+
 func jwtPairHasDifferentClaim(recVal, liveVal string, opts Options, rotated bool, depth int) bool {
-	if !IsJWT(recVal) || !IsJWT(liveVal) {
-		return false
+	recHdr, okH1 := decodeJWTHeader(recVal)
+	liveHdr, okH2 := decodeJWTHeader(liveVal)
+	if okH1 && okH2 {
+		if jsonValuesHaveDifferentLeaf(recHdr, liveHdr, opts.FieldName, opts, false, false, depth) {
+			return true
+		}
 	}
 	recPay, ok1 := decodeJWTPayload(recVal)
 	livePay, ok2 := decodeJWTPayload(liveVal)
 	if !ok1 || !ok2 {
 		return false
 	}
-	subOpts := opts
-	if rotated {
-		subOpts.IsKnownValue = nil
-		subOpts.IsKnownRecordedValue = nil
+	// Preserve IsKnownValue and IsKnownRecordedValue on identity claims (sub,
+	// tid, oid, tenant_id, etc.) even when rotated is true; only volatile JWT
+	// claims (iat, exp, nbf, jti, sid) skip known-value checks on rotation.
+	return jsonValuesHaveDifferentLeaf(recPay, livePay, opts.FieldName, opts, true, rotated, depth)
+}
+
+func tryDecodeShortBase64JSON(s string) ([]byte, bool) {
+	if len(s) < 8 || len(s) >= 16 || len(s)%4 == 1 {
+		return nil, false
 	}
-	return jsonValuesHaveDifferentLeaf(recPay, livePay, opts.FieldName, subOpts, true, depth)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isB64 := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' || c == '='
+		if !isB64 {
+			return nil, false
+		}
+	}
+	var dec []byte
+	var err error
+	if strings.ContainsAny(s, "-_") {
+		if strings.ContainsRune(s, '=') {
+			dec, err = base64.URLEncoding.DecodeString(s)
+		} else {
+			dec, err = base64.RawURLEncoding.DecodeString(s)
+		}
+	} else {
+		if strings.ContainsRune(s, '=') {
+			dec, err = base64.StdEncoding.DecodeString(s)
+		} else {
+			dec, err = base64.RawStdEncoding.DecodeString(s)
+		}
+	}
+	if err != nil || !isJSONPayload(dec) {
+		return nil, false
+	}
+	return dec, true
 }
 
 func base64PayloadHasDifferentLeaf(recVal, liveVal string, opts Options, rotated bool, depth int) bool {
 	uRec := unescapeIfPercentEncoded(recVal)
 	uLive := unescapeIfPercentEncoded(liveVal)
 	rDec, _, rOk := tryDecodeBase64Candidate(uRec)
+	rShort := false
+	if !rOk {
+		rDec, rOk = tryDecodeShortBase64JSON(uRec)
+		rShort = rOk
+	}
 	lDec, _, lOk := tryDecodeBase64Candidate(uLive)
+	lShort := false
+	if !lOk {
+		lDec, lOk = tryDecodeShortBase64JSON(uLive)
+		lShort = lOk
+	}
 	if !rOk || !lOk {
 		return false
 	}
-	subOpts := opts
-	if rotated {
-		subOpts.IsKnownValue = nil
-		subOpts.IsKnownRecordedValue = nil
-	}
 	if isJSONPayload(rDec) && isJSONPayload(lDec) {
-		return jsonTextHasDifferentLeaf(string(rDec), string(lDec), subOpts, true, depth)
+		return jsonTextHasDifferentLeaf(string(rDec), string(lDec), opts, true, rotated, depth)
 	}
-	if len(rDec) >= 4 && len(lDec) >= 4 && isPrintableUTF8Text(rDec) && isPrintableUTF8Text(lDec) {
-		v, _, _ := matchValueVerdictDepth(string(rDec), string(lDec), subOpts, depth)
+	if !rShort && !lShort && len(rDec) >= 4 && len(lDec) >= 4 && isPrintableUTF8Text(rDec) && isPrintableUTF8Text(lDec) {
+		v, _, _ := matchValueVerdictDepth(string(rDec), string(lDec), opts, depth)
 		return v == VerdictDifferent
 	}
 	return false

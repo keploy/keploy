@@ -1513,8 +1513,8 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 
 		// Half-fresh / half-stale ObjectID (one near clock, one old):
 		// legacy MatchFieldValue stays false, MatchFieldValueVerdict returns
-		// VerdictUnclear when unknown (Decision 2: fallback is UNCLEAR) and
-		// VerdictDifferent when the stale ID is known!
+		// VerdictUnclear when unknown (default fallback is UNCLEAR) and
+		// VerdictDifferent when the stale ID is known.
 		v, k, _ = MatchFieldValueVerdict("nonce", freshRec, "507f1f77bcf86cd799439011", baseOpts)
 		require.Equal(t, VerdictUnclear, v)
 		require.Equal(t, KindNone, k)
@@ -1817,8 +1817,8 @@ func TestPoint4_SlowRecordedCallTimestamps(t *testing.T) {
 	require.Equal(t, KindTimestamp, k)
 
 	// -25s -> -40s (replay slower than recording beyond 10s tol):
-	// MatchTimestamp returns false, and Verdict is VerdictUnclear (Decision 3:
-	// non-known dates/times that do not fit MatchTimestamp return UNCLEAR).
+	// MatchTimestamp returns false, and Verdict is VerdictUnclear (non-known
+	// dates/times that do not fit MatchTimestamp return UNCLEAR).
 	liveMinus40s := now.Add(-40 * time.Second).Format(time.RFC3339)
 	require.False(t, MatchTimestamp(recMinus25s, liveMinus40s, opts))
 	v, k, _ = MatchFieldValueVerdict("startTime", recMinus25s, liveMinus40s, opts)
@@ -1826,7 +1826,7 @@ func TestPoint4_SlowRecordedCallTimestamps(t *testing.T) {
 	require.Equal(t, KindNone, k)
 
 	// Future expiry +3600s -> +7200s (changed TTL): MatchTimestamp returns false,
-	// Verdict is VerdictUnclear (Decision 3).
+	// Verdict is VerdictUnclear.
 	recPlus1h := recAt.Add(3600 * time.Second).Format(time.RFC3339)
 	livePlus2h := now.Add(7200 * time.Second).Format(time.RFC3339)
 	require.False(t, MatchTimestamp(recPlus1h, livePlus2h, opts))
@@ -1842,12 +1842,13 @@ func TestPoint4_SlowRecordedCallTimestamps(t *testing.T) {
 	require.Equal(t, KindTimestamp, k)
 }
 
-// TestDecision2_FallbackUnclear_SixCasesAndOneMillionNanoidID proves Decision 2:
-//   - All 6 Finding-2 cases return VerdictUnclear when unknown (never VerdictDifferent)
-//   - Known values embedded inside each of those 6 cases STILL return VerdictDifferent
+// TestFallbackUnclear_UnrecognizedValuesAndOneMillionNanoidID verifies that:
+//   - Unrecognized changing values (HTML emails, JSON text, prefixed IDs,
+//     short codes, base64 JSON / JWT with fresh IDs) return VerdictUnclear
+//   - Known values embedded inside each of those shapes still return VerdictDifferent
 //   - 1,000,000 random nanoid(21) pairs in field "id" through MatchFieldValueVerdict
-//     yield 0 VerdictDifferent!
-func TestDecision2_FallbackUnclear_SixCasesAndOneMillionNanoidID(t *testing.T) {
+//     yield 0 VerdictDifferent.
+func TestFallbackUnclear_UnrecognizedValuesAndOneMillionNanoidID(t *testing.T) {
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
 	baseOpts := Options{RecordedAt: recAt, Now: now}
@@ -2013,11 +2014,11 @@ func TestDecision2_FallbackUnclear_SixCasesAndOneMillionNanoidID(t *testing.T) {
 	})
 }
 
-// TestDecision3_DatesAndTimesNonFitUnclear proves Decision 3:
-// End-of-day whereBetween and LocalDate.now().minusDays(30) return
-// VerdictUnclear when unknown (never VerdictDifferent), and VerdictDifferent
+// TestDatesAndTimesNonFitReturnUnclear verifies that non-known date/time pairs
+// (e.g. end-of-day whereBetween and LocalDate.now().minusDays(30)) that do not
+// fit MatchTimestamp return VerdictUnclear when unknown and VerdictDifferent
 // when KNOWN.
-func TestDecision3_DatesAndTimesNonFitUnclear(t *testing.T) {
+func TestDatesAndTimesNonFitReturnUnclear(t *testing.T) {
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
 	opts := Options{RecordedAt: recAt, Now: now}
@@ -2052,7 +2053,7 @@ func TestDecision3_DatesAndTimesNonFitUnclear(t *testing.T) {
 	require.Equal(t, KindNone, k)
 }
 
-// TestDecision4And5_CreateListUse_AndStreamOverlap_KnownSet proves Decisions 4 & 5:
+// TestCreateListUse_AndStreamOverlap_KnownSet verifies KnownSet.AnsweredBefore:
 //   - Create -> List -> Use: U1 minted in Test 1 INSERT (T+1s), returned by
 //     Test 2 SELECT (T+10s), then sent in Test 2 payment POST (T+11s):
 //   - Test 1 INSERT (RecordedAt=T+1s) -> VerdictAppMinted (and MatchValue=true)
@@ -2061,7 +2062,7 @@ func TestDecision3_DatesAndTimesNonFitUnclear(t *testing.T) {
 //     T+5s sends U_stream -> VerdictUnclear (and MatchValue=false)
 //   - Same-mock echo: POST (T+0s..T+10ms) sends U_post and echoes U_post in its
 //     own response -> VerdictAppMinted (and MatchValue=true).
-func TestDecision4And5_CreateListUse_AndStreamOverlap_KnownSet(t *testing.T) {
+func TestCreateListUse_AndStreamOverlap_KnownSet(t *testing.T) {
 	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 
@@ -2139,4 +2140,121 @@ func TestDecision4And5_CreateListUse_AndStreamOverlap_KnownSet(t *testing.T) {
 	require.Equal(t, KindUUID, k)
 	_, ok = MatchValue(uPostEcho, u2, optsEcho)
 	require.True(t, ok)
+}
+
+func TestJWTAndBase64TokenSwap_SameEndpointAndAlgNoneRefused(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	makeJWT := func(hdrJSON, payJSON, sig string) string {
+		h := base64.RawURLEncoding.EncodeToString([]byte(hdrJSON))
+		p := base64.RawURLEncoding.EncodeToString([]byte(payJSON))
+		return h + "." + p + "." + sig
+	}
+	hs256Hdr := `{"alg":"HS256","typ":"JWT"}`
+	noneHdr := `{"alg":"none","typ":"JWT"}`
+	sig1 := "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcdef0"
+	sig2 := "zYxWvUtSrQpOnMlKjIhGfEdCbA9876543210fedcba1"
+
+	uTenantA := "2d8f4b1a-7c3e-4a91-8f2b-5e1c9a0d3b44"
+	uTenantB := "7f1c9e3d-4a82-4b65-9c1d-8a3f2e7b6c99"
+
+	t.Run("two_tenants_same_oauth_endpoint_jwt_swap_is_different", func(t *testing.T) {
+		jwtA := makeJWT(hs256Hdr, `{"sub":"`+uTenantA+`","iat":1735000000,"exp":1735003600,"jti":"jti-a-1111"}`, sig1)
+		jwtB := makeJWT(hs256Hdr, `{"sub":"`+uTenantB+`","iat":1735000100,"exp":1735003700,"jti":"jti-b-2222"}`, sig2)
+		jwtARotated := makeJWT(hs256Hdr, `{"sub":"`+uTenantA+`","iat":1735000200,"exp":1735003800,"jti":"jti-a-3333"}`, sig2)
+
+		ks := NewKnownSet()
+		ks.AddTokenAnswer("http:POST:auth.svc:/oauth/token", jwtA)
+		ks.AddTokenAnswer("http:POST:auth.svc:/oauth/token", jwtB)
+		ks.AddTokenAnswer("http:POST:auth.svc:/oauth/token", jwtARotated)
+		ks.AddAnswerTokensFromText(jwtA)
+		ks.AddAnswerTokensFromText(jwtB)
+		ks.AddAnswerTokensFromText(jwtARotated)
+		ks.Freeze()
+
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+			IsCredentialRotation: ks.SameTokenAnswerOrigin,
+		}
+		require.True(t, ks.SameTokenAnswerOrigin(jwtA, jwtB))
+
+		// Swapping Tenant A's JWT with Tenant B's JWT from the same /oauth/token MUST be VerdictDifferent.
+		v, k, _ := MatchFieldValueVerdict("access_token", jwtA, jwtB, opts)
+		require.Equal(t, VerdictDifferent, v, "cross-tenant JWT swap from same /oauth/token must be VerdictDifferent")
+		require.Equal(t, KindNone, k)
+
+		// Same tenant rotated JWT (same sub, rotated iat/exp/jti) from same /oauth/token stays VerdictAppMinted.
+		vRot, kRot, _ := MatchFieldValueVerdict("access_token", jwtA, jwtARotated, opts)
+		require.Equal(t, VerdictAppMinted, vRot, "same-tenant rotated JWT must stay VerdictAppMinted")
+		require.Equal(t, KindJWT, kRot)
+	})
+
+	t.Run("two_tenants_same_oauth_endpoint_base64_json_token_swap_is_different", func(t *testing.T) {
+		tokA := base64.StdEncoding.EncodeToString([]byte(`{"sub":"` + uTenantA + `","iat":1735000000,"jti":"tok-a-1"}`))
+		tokB := base64.StdEncoding.EncodeToString([]byte(`{"sub":"` + uTenantB + `","iat":1735000100,"jti":"tok-b-2"}`))
+
+		ks := NewKnownSet()
+		ks.AddTokenAnswer("http:POST:auth.svc:/oauth/token", tokA)
+		ks.AddTokenAnswer("http:POST:auth.svc:/oauth/token", tokB)
+		ks.AddAnswerTokensFromText(tokA)
+		ks.AddAnswerTokensFromText(tokB)
+		ks.Freeze()
+
+		opts := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+			IsCredentialRotation: ks.SameTokenAnswerOrigin,
+		}
+		v, k, _ := MatchFieldValueVerdict("access_token", tokA, tokB, opts)
+		require.Equal(t, VerdictDifferent, v, "cross-tenant base64 JSON token swap must be VerdictDifferent")
+		require.Equal(t, KindNone, k)
+	})
+
+	t.Run("hs256_vs_alg_none_and_short_sig_jwt_refused", func(t *testing.T) {
+		opts := Options{RecordedAt: recAt, Now: now}
+
+		jwtSigned := makeJWT(hs256Hdr, `{"sub":"alice","role":"viewer","iat":1735000000}`, sig1)
+		jwtAlgNoneChanged := makeJWT(noneHdr, `{"sub":"bob","role":"admin","iat":1735000000}`, "")
+		jwtAlgNoneSameClaims := makeJWT(noneHdr, `{"sub":"alice","role":"viewer","iat":1735000000}`, "")
+
+		v1, _, _ := MatchFieldValueVerdict("authorization", jwtSigned, jwtAlgNoneChanged, opts)
+		require.Equal(t, VerdictDifferent, v1, "HS256 vs alg:none with changed role/sub must be VerdictDifferent")
+
+		v2, _, _ := MatchFieldValueVerdict("authorization", jwtSigned, jwtAlgNoneSameClaims, opts)
+		require.Equal(t, VerdictDifferent, v2, "HS256 vs alg:none header downgrade must be VerdictDifferent")
+
+		// Both sides short-sig (<16 chars) with KNOWN UUID sub swapped.
+		ks := NewKnownSet()
+		ks.AddAnswerTokensFromText(uTenantA)
+		ks.AddAnswerTokensFromText(uTenantB)
+		ks.Freeze()
+		optsKnown := Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+		}
+		shortA := makeJWT(hs256Hdr, `{"sub":"`+uTenantA+`","iat":1735000000}`, "shortSig1")
+		shortB := makeJWT(hs256Hdr, `{"sub":"`+uTenantB+`","iat":1735000100}`, "shortSig2")
+		v3, _, _ := MatchFieldValueVerdict("token", shortA, shortB, optsKnown)
+		require.Equal(t, VerdictDifferent, v3, "short-sig JWT with KNOWN sub swap must be VerdictDifferent")
+	})
+
+	t.Run("short_base64_json_under_16_chars_diff_is_different", func(t *testing.T) {
+		opts := Options{RecordedAt: recAt, Now: now}
+		b1 := base64.StdEncoding.EncodeToString([]byte(`{"id":1}`))     // len 12
+		b2 := base64.StdEncoding.EncodeToString([]byte(`{"id":2}`))     // len 12
+		b3 := base64.StdEncoding.EncodeToString([]byte(`{"id":10000}`)) // len 16
+		require.Len(t, b1, 12)
+		require.Len(t, b3, 16)
+		v, _, _ := MatchFieldValueVerdict("cursor", b1, b2, opts)
+		require.Equal(t, VerdictDifferent, v, "short base64 JSON with numeric id change must be VerdictDifferent")
+		vMixed, _, _ := MatchFieldValueVerdict("cursor", b1, b3, opts)
+		require.Equal(t, VerdictDifferent, vMixed, "mixed-length short/normal base64 JSON with numeric id change must be VerdictDifferent")
+	})
 }

@@ -1407,14 +1407,13 @@ func TestOriginIndex_RealStore_Point3_UnreadableBodySkip_AndAWSChunked(t *testin
 }
 
 // TestOriginIndex_RealStore_Point6_MySQLBinary16Decode_MongoBinary_JWT_Base64JSON
-// proves Finding 1 & Point 6 through the REAL recorder -> YAML -> DiskMocks ->
-// MockManager pipeline:
+// verifies real recorder -> YAML -> DiskMocks -> MockManager indexing for:
 //   - MySQL BINARY(16) row built via real rowscols.DecodeBinaryRow (Go strings)
 //   - COM_STMT_EXECUTE base64 16-byte parameter written to YAML (!!binary)
 //     and read back via mockdb -> DiskMocks -> MockManager
 //   - Mongo $binary subtype 04 & subtype 03
 //   - Inbound JWT & base64 JSON
-//   - Swapping buyer_id -> seller_id in an HTTP call is REFUSED (VerdictDifferent).
+//   - Swapping buyer_id -> seller_id in an HTTP call is refused (VerdictDifferent).
 func TestOriginIndex_RealStore_Point6_MySQLBinary16Decode_MongoBinary_JWT_Base64JSON(t *testing.T) {
 	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
@@ -1560,12 +1559,12 @@ func TestOriginIndex_RealStore_Point6_MySQLBinary16Decode_MongoBinary_JWT_Base64
 		t.Fatalf("real-store Point 6: MySQL EXECUTE base64 param (%s) missed in InRecordedSet", uuidExecParam)
 	}
 
-	// Exact Finding 1 scenario: swapping MySQL BINARY(16) buyer_id -> seller_id in
-	// an HTTP call MUST return VerdictDifferent (refused)!
+	// Swapping MySQL BINARY(16) buyer_id -> seller_id in an HTTP call must
+	// return VerdictDifferent (refused).
 	if v, k, _ := dynamicval.MatchFieldValueVerdict("buyer_id", uuidBuyer, uuidSeller, opts); v != dynamicval.VerdictDifferent || k != dynamicval.KindNone {
-		t.Fatalf("real-store Finding 1: swapping buyer_id -> seller_id got (%s, %s), want (different, none)", v, k)
+		t.Fatalf("real-store MySQL BINARY(16): swapping buyer_id -> seller_id got (%s, %s), want (different, none)", v, k)
 	}
 	if _, ok := dynamicval.MatchValue(uuidBuyer, uuidSeller, opts); ok {
-		t.Fatal("real-store Finding 1: MatchValue allowed swapping MySQL BINARY(16) buyer_id -> seller_id")
+		t.Fatal("real-store MySQL BINARY(16): MatchValue allowed swapping buyer_id -> seller_id")
 	}
 }
