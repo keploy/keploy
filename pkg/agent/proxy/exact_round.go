@@ -1514,6 +1514,17 @@ func (h *heldScope) IsExplicitWorkerOrStartup(name string) bool {
 
 var _ integrations.Pass1AbsentTolerator = (*heldScope)(nil)
 
+// LoginHeaderPairs implements integrations.LoginHeaderPairStore on heldScope,
+// failing closed (returning nil) once the staging has moved.
+func (h *heldScope) LoginHeaderPairs() *models.LoginHeaderPairs {
+	if h.moved() {
+		return nil
+	}
+	return h.MockManager.LoginHeaderPairs()
+}
+
+var _ integrations.LoginHeaderPairStore = (*heldScope)(nil)
+
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))
 }

@@ -555,6 +555,7 @@ var (
 	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
 	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
 	_ integrations.Pass1AbsentTolerator    = (*scopedMockDb)(nil)
+	_ integrations.LoginHeaderPairStore    = (*scopedMockDb)(nil)
 )
 
 // AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
@@ -610,6 +611,13 @@ func (s *scopedMockDb) TolerateAbsentHeaderKeys() bool {
 // scopedMockDb.
 func (s *scopedMockDb) IsExplicitWorkerOrStartup(name string) bool {
 	return integrations.IsExplicitWorkerOrStartupFor(s.MockMemDb, name)
+}
+
+// LoginHeaderPairs forwards integrations.LoginHeaderPairStore through
+// scopedMockDb so default-mode wrapped connections share the MockManager's
+// set-scoped pairing table and reset cleanly on ResetForReplaySession.
+func (s *scopedMockDb) LoginHeaderPairs() *models.LoginHeaderPairs {
+	return integrations.LoginHeaderPairsFor(s.MockMemDb)
 }
 
 // passThrough reports whether this view passes every read and consume
