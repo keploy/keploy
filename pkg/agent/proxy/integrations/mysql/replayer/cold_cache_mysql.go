@@ -147,7 +147,7 @@ func tryMySQLColdCacheRead(
 	userBodyNoise map[string][]string,
 	restaged func() bool,
 ) (*mysql.Response, bool) {
-	if mockDb == nil || !integrations.ExactMatching(mockDb) || integrations.IsOutsideTest(mockDb) {
+	if mockDb == nil || !mysqlExactMatching(mockDb) || integrations.IsOutsideTest(mockDb) {
 		return nil, false
 	}
 	if restaged != nil && restaged() {

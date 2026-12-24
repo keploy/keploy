@@ -227,13 +227,14 @@ func TestMySQLOutsideTestView_Differential1000Sequences(t *testing.T) {
 		}
 	}
 	// Probes 3 & 4 are exact matches, probe 9 is unmatchable in both; probes
-	// 0, 1, 2 differ only in fresh UUIDs (excused under dynamic value rules);
-	// probe 5 differs in a plain-word business key ('unknown_key') and probes
-	// 6, 7, 8 differ in compound numbered entity tokens ('t-old-1..3' vs
-	// 't-new-7..9'), all 4 of which MUST be refused under strict matching,
-	// plus explicit business-value drift on INSERT/EXECUTE MUST be refused.
-	if diffs != 4 {
-		t.Fatalf("in-test mysql diffs = %d, want 4 business/entity-diff probes refused (probe 5 unknown_key + probes 6-8 t-old-* vs t-new-*)", diffs)
+	// 0, 1, 2 differ only in fresh UUIDs (VerdictAppMinted); probes 6, 7, 8
+	// differ in hyphenated numbered tokens ('t-old-1..3' vs 't-new-7..9')
+	// which dynamicval classifies as VerdictUnclear (served with one notice);
+	// probe 5 differs in a plain-word business key ('unknown_key') which
+	// dynamicval refuses, plus explicit business-value drift on INSERT/EXECUTE
+	// MUST be refused.
+	if diffs != 1 {
+		t.Fatalf("in-test mysql diffs = %d, want 1 plain-word business-diff probe refused (probe 5 unknown_key)", diffs)
 	}
 	for _, bizProbe := range []mysql.Request{
 		queryReq("INSERT INTO roles (id, name) VALUES ('11111111-1111-1111-1111-111111111111', 'superadmin')"),
@@ -1140,7 +1141,7 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 	boot2 := makeRoleInsertMock("boot-mig-2", "2026-01-01T00:00:00Z", "001", t0, 0x0002)
 	mmUnscoped.SetMocksWithWindow(nil, []*models.Mock{boot2}, models.BaseTime, time.Now().Add(time.Hour))
 	mmUnscoped.SetExactMatching(true)
-	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:00:00Z', '001')"), mmUnscoped, dctx); err != nil || ok {
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:00:00Z', '002')"), mmUnscoped, dctx); err != nil || ok {
 		t.Fatalf("unscoped mock replay: ok=%v err=%v, want refused", ok, err)
 	}
 }

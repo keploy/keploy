@@ -2,10 +2,13 @@ package replayer
 
 import (
 	"context"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -384,4 +387,187 @@ func TestExactExecuteAndQuery_JSONKeyOrderUniqueFitAndAmbiguityRefused(t *testin
 			t.Fatalf("expected cap stop at %d evaluations, got %d", maxUniqueFitCandidates, evals3)
 		}
 	})
+}
+
+func TestMySQL_MatchBipartiteOutcomes_DenseBudgetsZeroPartnerAndCancel(t *testing.T) {
+	t.Run("dense_16_and_32_match_and_immediate_zero_partner_refusal", func(t *testing.T) {
+		for _, n := range []int{16, 32} {
+			start := time.Now()
+			calls := 0
+			outcomes, ok := matchBipartiteOutcomes(n, n, func(ri, lj int) mysqlBipartiteOutcome {
+				calls++
+				return mysqlBipartiteOutcome{matched: true, dynDiffs: 1}
+			}, nil)
+			elapsed := time.Since(start)
+			if !ok || len(outcomes) != n {
+				t.Fatalf("dense %dx%d: got ok=%v len=%d, want true/%d", n, n, ok, len(outcomes), n)
+			}
+			if calls != n*n {
+				t.Fatalf("dense %dx%d: pairFn called %d times, want %d", n, n, calls, n*n)
+			}
+			if elapsed > 200*time.Millisecond {
+				t.Fatalf("dense %dx%d took %v, want <200ms", n, n, elapsed)
+			}
+
+			// Immediate zero-partner refusal on left (ri == 0 has no partner).
+			callsLeft := 0
+			if _, okL := matchBipartiteOutcomes(n, n, func(ri, lj int) mysqlBipartiteOutcome {
+				callsLeft++
+				if ri == 0 {
+					return mysqlBipartiteOutcome{matched: false}
+				}
+				return mysqlBipartiteOutcome{matched: true}
+			}, nil); okL {
+				t.Fatalf("zero-partner left (%d): want false, got true", n)
+			}
+			if callsLeft != n {
+				t.Fatalf("zero-partner left (%d): stopped after %d checks, want immediate stop at %d", n, callsLeft, n)
+			}
+
+			// Immediate zero-partner refusal on right (lj == n-1 has no partner).
+			if _, okR := matchBipartiteOutcomes(n, n, func(ri, lj int) mysqlBipartiteOutcome {
+				if lj == n-1 {
+					return mysqlBipartiteOutcome{matched: false}
+				}
+				return mysqlBipartiteOutcome{matched: true}
+			}, nil); okR {
+				t.Fatalf("zero-partner right (%d): want false, got true", n)
+			}
+		}
+	})
+
+	t.Run("pair_check_budget_4096_vs_4097_and_dfs_budget_16384_and_cancel", func(t *testing.T) {
+		// 64x64 == 4096 pair checks: fits budget -> matches.
+		if _, ok64 := matchBipartiteOutcomes(64, 64, func(ri, lj int) mysqlBipartiteOutcome {
+			return mysqlBipartiteOutcome{matched: true}
+		}, nil); !ok64 {
+			t.Fatal("64x64 (=4096 pair checks) must fit maxBipartitePairChecks and match")
+		}
+		// 65x65 == 4225 > 4096 pair checks: exceeds budget -> refuses.
+		checks65 := 0
+		if _, ok65 := matchBipartiteOutcomes(65, 65, func(ri, lj int) mysqlBipartiteOutcome {
+			checks65++
+			return mysqlBipartiteOutcome{matched: true}
+		}, nil); ok65 {
+			t.Fatal("65x65 (>4096 pair checks) must refuse on budget exhaustion")
+		}
+		if checks65 > maxBipartitePairChecks {
+			t.Fatalf("65x65 ran %d pair checks, must stop at <= %d", checks65, maxBipartitePairChecks)
+		}
+
+		// Canceled callback stops early and refuses.
+		callsCancel := 0
+		if _, okC := matchBipartiteOutcomes(16, 16, func(ri, lj int) mysqlBipartiteOutcome {
+			callsCancel++
+			return mysqlBipartiteOutcome{matched: true}
+		}, func() bool { return callsCancel >= 10 }); okC {
+			t.Fatal("canceled matchBipartiteOutcomes must return false")
+		}
+		if callsCancel > 12 {
+			t.Fatalf("canceled matchBipartiteOutcomes ran %d pair checks, want <=12", callsCancel)
+		}
+
+		// Exhaustion of maxBipartiteDFSSteps on an unsatisfiable dense graph
+		// (Hall violation: 32 left nodes connect only to 30 right nodes, plus 2
+		// other left nodes connect to all 32 so every right node has degree >= 1)
+		// must terminate cleanly and refuse.
+		const n = 40
+		start := time.Now()
+		if _, okHall := matchBipartiteOutcomes(n, n, func(ri, lj int) mysqlBipartiteOutcome {
+			if ri < n-1 && lj >= n-2 {
+				return mysqlBipartiteOutcome{matched: false}
+			}
+			return mysqlBipartiteOutcome{matched: true}
+		}, nil); okHall {
+			t.Fatal("Hall-violating bipartite graph must return false")
+		}
+		if d := time.Since(start); d > 200*time.Millisecond {
+			t.Fatalf("Hall-violating 40x40 took %v, want <200ms", d)
+		}
+	})
+}
+
+func TestMySQL_JSONUnorderedArray_Dense16And32AndAppMadeKeys(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	opts := dynamicval.Options{RecordedAt: recAt, Now: now}
+	leafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
+		return evaluateMySQLCompoundOrIdentPair(context.Background(), strings.TrimPrefix(fp, "json:"), rv, lv, opts, false)
+	}
+
+	// Dense 16 and 32 alike dynamic objects in reversed order: fast match when
+	// all amounts match, fast refusal when 1 item's amount changes.
+	for _, n := range []int{16, 32} {
+		build := func(prefix string, reverse bool, mutateLast bool) string {
+			var b strings.Builder
+			b.WriteByte('[')
+			for i := 0; i < n; i++ {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				idx := i
+				if reverse {
+					idx = n - 1 - i
+				}
+				amt := 100
+				if mutateLast && idx == n-1 {
+					amt = 999
+				}
+				fmt.Fprintf(&b, `{"id":"%s%012d","amount":%d}`, prefix, idx+1, amt)
+			}
+			b.WriteByte(']')
+			return b.String()
+		}
+		rec := build("550e8400-e29b-41d4-a716-", false, false)
+		liveGood := build("6ba7b810-9dad-41d1-80b4-", true, false)
+		liveBad := build("6ba7b810-9dad-41d1-80b4-", true, true)
+
+		start := time.Now()
+		vGood, rGood := sameJSONStringValueVerdict(context.Background(), rec, liveGood, true, leafEval)
+		if vGood != dynamicval.VerdictAppMinted {
+			t.Fatalf("dense %d alike items: got (%v, %q), want VerdictAppMinted", n, vGood, rGood)
+		}
+		vBad, _ := sameJSONStringValueVerdict(context.Background(), rec, liveBad, true, leafEval)
+		if vBad != dynamicval.VerdictDifferent {
+			t.Fatalf("dense %d alike items with 1 changed amount: got %v, want VerdictDifferent", n, vBad)
+		}
+		if d := time.Since(start); d > 500*time.Millisecond {
+			t.Fatalf("dense %d alike items match+refuse took %v, want <500ms", n, d)
+		}
+	}
+
+	// Structural JSON vs plain text MUST be refused.
+	if v, r := evaluateMySQLCompoundOrIdentPair(context.Background(), "payload", `{"a":1}`, "plain text", opts, false); v != dynamicval.VerdictDifferent || r != "json_vs_plain_text" {
+		t.Fatalf("json_vs_plain_text: got (%v, %q), want (VerdictDifferent, json_vs_plain_text)", v, r)
+	}
+
+	// Point 49(c): App-made JSON object key name served; business key or
+	// changed value under app-made key refused.
+	vKeyGood, rKeyGood := sameJSONStringValueVerdict(
+		context.Background(),
+		`{"550e8400-e29b-41d4-a716-446655440001":{"qty":2}}`,
+		`{"6ba7b810-9dad-41d1-80b4-00c04fd43002":{"qty":2}}`,
+		true, leafEval,
+	)
+	if vKeyGood != dynamicval.VerdictAppMinted {
+		t.Fatalf("app-made UUID JSON key: got (%v, %q), want VerdictAppMinted", vKeyGood, rKeyGood)
+	}
+	vKeyBadVal, _ := sameJSONStringValueVerdict(
+		context.Background(),
+		`{"550e8400-e29b-41d4-a716-446655440001":{"qty":2}}`,
+		`{"6ba7b810-9dad-41d1-80b4-00c04fd43002":{"qty":9}}`,
+		true, leafEval,
+	)
+	if vKeyBadVal != dynamicval.VerdictDifferent {
+		t.Fatalf("app-made UUID JSON key with changed qty: got %v, want VerdictDifferent", vKeyBadVal)
+	}
+	vKeyBizDiff, _ := sameJSONStringValueVerdict(
+		context.Background(),
+		`{"price":2}`,
+		`{"cost":2}`,
+		true, leafEval,
+	)
+	if vKeyBizDiff != dynamicval.VerdictDifferent {
+		t.Fatalf("different business JSON key price vs cost: got %v, want VerdictDifferent", vKeyBizDiff)
+	}
 }

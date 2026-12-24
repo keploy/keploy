@@ -324,6 +324,39 @@ func TestMySQLMaskedPair_OrderIsolationConflictAndLiteralWins(t *testing.T) {
 		}
 	})
 
+	t.Run("when_restaged_clears_masked_pairs_on_same_test_name", func(t *testing.T) {
+		prepIns := diffPrepareMock("prep-ins-rs", "c1", insExecSQL, 11, t0.Add(-2*time.Second))
+		prepSel := diffPrepareMock("prep-sel-rs", "c1", selExecSQL, 12, t0.Add(-time.Second))
+		r1InsA := mkMaskedExec("rs1-ins-a", 11, insExecSQL, "acme", phA, "^"+phA+"$", "rs1-ins-a", t0.Add(time.Millisecond), models.LifetimePerTest)
+		r1InsB := mkMaskedExec("rs1-ins-b", 11, insExecSQL, "acme", phB, "^"+phB+"$", "rs1-ins-b", t0.Add(2*time.Millisecond), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow(nil, []*models.Mock{prepIns, prepSel, r1InsA, r1InsB}, models.BaseTime, t0.Add(time.Hour))
+		dctx := execDctx()
+
+		// Run 1 of T1 learns (phA <-> tokA) and (phB <-> tokB).
+		mm.ServeExactTest("T1", []*models.Mock{r1InsA, r1InsB})
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkExecPkt(11, "acme", tokA), mm, dctx); err != nil || !ok || resp.Payload != "rs1-ins-a" {
+			t.Fatalf("run1 T1 insA: ok=%v resp=%v miss=%s err=%v", ok, resp, miss, err)
+		}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkExecPkt(11, "acme", tokB), mm, dctx); err != nil || !ok || resp.Payload != "rs1-ins-b" {
+			t.Fatalf("run1 T1 insB: ok=%v resp=%v miss=%s err=%v", ok, resp, miss, err)
+		}
+
+		// Restage the store (WhenRestaged) with fresh mocks under the SAME test
+		// name T1; learned pairs from run 1 MUST be wiped so selecting tokB
+		// falls back to recorded order (rs2-row-a first), NOT run 1's (phB <-> tokB).
+		r2SelA := mkMaskedExec("rs2-sel-a", 12, selExecSQL, "acme", phA, "^"+phA+"$", "rs2-row-a", t0.Add(10*time.Millisecond), models.LifetimePerTest)
+		r2SelB := mkMaskedExec("rs2-sel-b", 12, selExecSQL, "acme", phB, "^"+phB+"$", "rs2-row-b", t0.Add(11*time.Millisecond), models.LifetimePerTest)
+		mm.SetMocksWithWindow(nil, []*models.Mock{prepIns, prepSel, r2SelA, r2SelB}, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactTest("T1", []*models.Mock{r2SelA, r2SelB})
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkExecPkt(12, "acme", tokB), mm, dctx)
+		if err != nil || !ok || resp == nil || resp.Payload != "rs2-row-a" {
+			t.Fatalf("restaged T1 sel(tokB) must not inherit pre-restage pairs: got ok=%v resp=%v miss=%s err=%v, want rs2-row-a", ok, resp, miss, err)
+		}
+	})
+
 	t.Run("shared_fake_pair_conflict_fallback_in_recorded_order_with_one_notice", func(t *testing.T) {
 		core, logs := observer.New(zapcore.InfoLevel)
 		obsLogger := zap.New(core)

@@ -99,6 +99,10 @@ func (a answeredOnly) InFlightIntoOpenTest(m *models.Mock) bool {
 	return integrations.InFlightIntoOpenTest(a.MockMemDb, m)
 }
 
+func (a answeredOnly) dynamicValSourceDb() integrations.MockMemDb {
+	return a.MockMemDb
+}
+
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error)  { return a.mocks, nil }
 func (a answeredOnly) GetFilteredMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }
 func (a answeredOnly) GetFilteredMocks() ([]*models.Mock, error)         { return a.mocks, nil }
