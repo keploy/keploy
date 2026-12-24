@@ -682,6 +682,26 @@ func (s *scopedMockDb) HideBackgroundWhen(owns func() bool) integrations.MockMem
 	return &c
 }
 
+// HideBackgroundForCall implements integrations.CallBackgroundHider: forwards
+// the read-vs-write repeat-background rule through scopedMockDb.
+func (s *scopedMockDb) HideBackgroundForCall(isWrite bool, owns func() bool) integrations.MockMemDb {
+	if ch, ok := s.MockMemDb.(integrations.CallBackgroundHider); ok {
+		inner := ch.HideBackgroundForCall(isWrite, owns)
+		if inner == s.MockMemDb {
+			return s
+		}
+		c := *s
+		c.MockMemDb = inner
+		return &c
+	}
+	if !isWrite {
+		return s
+	}
+	return s.HideBackgroundWhen(owns)
+}
+
+var _ integrations.CallBackgroundHider = (*scopedMockDb)(nil)
+
 // HidesBackground implements integrations.BackgroundHider: the held store's.
 func (s *scopedMockDb) HidesBackground() bool {
 	return integrations.OwnRepeat(s.MockMemDb)

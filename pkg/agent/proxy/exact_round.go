@@ -1299,6 +1299,10 @@ type heldScope struct {
 	// background is in none of h's reads but KindBackground's, and its doors
 	// refuse it (hides).
 	hideBg bool
+	// allowStartupRepeat is set for repeated read calls (HideBackgroundForCall
+	// with isWrite == false): an equal start-up pool recording may answer the
+	// repeat while worker-scope recordings stay hidden.
+	allowStartupRepeat bool
 	// ownGen is the generation h reports while it reads elsewhere
 	// (elsewhereGen), 0 until then.
 	ownGen uint64
