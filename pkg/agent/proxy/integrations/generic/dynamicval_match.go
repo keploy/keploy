@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -695,13 +697,16 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 		var candNoise *util.NoiseChecker
 		usedMasked := false
 		if hasRedactedRequestNoise(mock) {
-			if recUnmasked, liveUnmasked, ok := stripMaskedPiecesForDynamicVal(mock, reqBuffs, liveBytes); ok {
+			if recUnmasked, liveUnmasked, hasWholeMasked, ok := stripMaskedPiecesForDynamicVal(mock, reqBuffs, liveBytes); ok {
 				recPrep = prepareGenericPayload(recUnmasked, false)
 				candLivePrep = prepareGenericPayload(liveUnmasked, true)
+				candNoise = util.NewNoiseChecker(mock.Noise)
 				usedMasked = true
+			} else if hasWholeMasked {
+				continue
 			} else {
 				recPrep = echo.getOrPrepareCandidate(mock, echoEpoch)
-				if recPrep == nil || !recPrep.isJSON || !livePrep.isJSON {
+				if recPrep == nil || livePrep == nil || !recPrep.isUTF8 || !livePrep.isUTF8 {
 					continue
 				}
 				candNoise = util.NewNoiseChecker(mock.Noise)
@@ -1338,6 +1343,9 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 		if rv == lv {
 			return true
 		}
+		if handled, matched := sess.matchInlineMaskedHeaderValue(fieldName, rv, lv); handled {
+			return matched
+		}
 		if fieldName != "" && (dynamicval.IsCredentialHeader(fieldName) || strings.EqualFold(fieldName, "cookie")) {
 			_, ok := dynamicval.MatchHeader(fieldName, rv, lv, sess.opts)
 			if !ok {
@@ -1852,6 +1860,9 @@ func matchStructuredLine(sess *dynamicMatchSession, rl, ll string) bool {
 	// Header-style "Name: Value" lines (e.g. text RPC / wire headers).
 	if rName, rVal, rOK := splitHeaderLine(rl); rOK {
 		if lName, lVal, lOK := splitHeaderLine(ll); lOK && rName == lName {
+			if handled, matched := sess.matchInlineMaskedHeaderValue(rName, rVal, lVal); handled {
+				return matched
+			}
 			if dynamicval.IsCredentialHeader(rName) || strings.EqualFold(rName, "cookie") || dynamicval.IsCorrelationHeader(rName) {
 				kind, ok := dynamicval.MatchHeader(rName, rVal, lVal, sess.opts)
 				if !ok {
@@ -2016,6 +2027,9 @@ func matchSingleStructuredToken(sess *dynamicMatchSession, hint, rTok, lTok stri
 	if rEq := strings.IndexByte(rTok, '='); rEq > 0 {
 		if lEq := strings.IndexByte(lTok, '='); lEq == rEq && rTok[:rEq] == lTok[:lEq] {
 			field := rTok[:rEq]
+			if handled, matched := sess.matchInlineMaskedValue(field, rTok, lTok); handled {
+				return matched
+			}
 			rv, lv := rTok[rEq+1:], lTok[lEq+1:]
 			if looksLikeJSONContainer([]byte(rv)) && looksLikeJSONContainer([]byte(lv)) {
 				return matchJSONBytes(sess, []byte(rv), []byte(lv))
@@ -2030,11 +2044,47 @@ func matchSingleStructuredToken(sess *dynamicMatchSession, hint, rTok, lTok stri
 	if posZero {
 		return false
 	}
+	if handled, matched := sess.matchInlineMaskedValue(hint, rTok, lTok); handled {
+		return matched
+	}
 	rvUnq, lvUnq, ok := stripMatchingQuotes(rTok, lTok)
 	if !ok {
 		return false
 	}
 	return matchTokenOrSegmented(sess, hint, rvUnq, lvUnq)
+}
+
+func (s *dynamicMatchSession) matchInlineMaskedValue(fieldName, rv, lv string) (handled, matched bool) {
+	if s.noiseChecker == nil || !s.noiseChecker.IsNoisy(rv) {
+		return false, false
+	}
+	if (rv == "[REDACTED]" && len(lv) > 0) || maskedBytesMatch([]byte(rv), []byte(lv), false) {
+		s.usedDyn = true
+		s.anyUnclear = true
+		if s.unclearReason == "" {
+			s.unclearField = fieldName
+			s.unclearReason = "masked_inline_value"
+		}
+		return true, true
+	}
+	return true, false
+}
+
+func (s *dynamicMatchSession) matchInlineMaskedHeaderValue(fieldName, rv, lv string) (handled, matched bool) {
+	if handled, matched := s.matchInlineMaskedValue(fieldName, rv, lv); handled {
+		return true, matched
+	}
+	if s.noiseChecker == nil {
+		return false, false
+	}
+	if rScheme, rRest, ok1 := strings.Cut(rv, " "); ok1 && rScheme != "" && rRest != "" {
+		if lScheme, lRest, ok2 := strings.Cut(lv, " "); ok2 && strings.EqualFold(rScheme, lScheme) {
+			if handled, matched := s.matchInlineMaskedValue(fieldName, rRest, lRest); handled {
+				return true, matched
+			}
+		}
+	}
+	return false, false
 }
 
 func stripMatchingQuotes(a, b string) (string, string, bool) {
@@ -2072,20 +2122,12 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 	if rv == lv {
 		return true
 	}
-	if sess.noiseChecker != nil && sess.noiseChecker.IsNoisy(rv) {
-		if (rv == "[REDACTED]" && len(lv) > 0) || maskedBytesMatch([]byte(rv), []byte(lv), false) {
-			sess.usedDyn = true
-			sess.anyUnclear = true
-			if sess.unclearReason == "" {
-				sess.unclearField = fieldName
-				sess.unclearReason = "masked_inline_value"
-			}
-			return true
-		}
-		return false
+	if handled, matched := sess.matchInlineMaskedValue(fieldName, rv, lv); handled {
+		return matched
 	}
 	// Protocol/API version tokens (e.g. "v1" vs "v2" in "HELLO v1") are static
-	// protocol versions, never dynamic or UNCLEAR changing values.
+	// protocol versions, never dynamic or UNCLEAR changing values; dynamicval
+	// currently treats mixed letter+digit tokens as VerdictUnclear.
 	if isShortProtocolVersionToken(rv) && isShortProtocolVersionToken(lv) {
 		return false
 	}
@@ -2177,6 +2219,9 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 			return true
 		}
 	}
+	if handled, matched := matchURLOrPathStructured(sess, fieldName, rv, lv); handled {
+		return matched
+	}
 	// Peel any shared delimited prefix/suffix FIRST (e.g. "session:<uuid>",
 	// "BOOT|svc=api|id=8", "/orders/<uuid>/status") so prefixed and bare
 	// occurrences of the same dynamic ID share one echo binding across calls,
@@ -2208,13 +2253,13 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 		}
 		return sess.matchDynamicValueMode(segField, rMid, lMid, true)
 	}
+	if sess.matchDynamicValueMode(fieldName, rv, lv, false) {
+		return true
+	}
 	if matched, refused := matchDelimitedNameDateOrMinuteSuffixStatus(sess, fieldName, rv, lv); matched {
 		return true
 	} else if refused {
 		return false
-	}
-	if sess.matchDynamicValueMode(fieldName, rv, lv, false) {
-		return true
 	}
 	return sess.matchDynamicValue(fieldName, rv, lv)
 }
@@ -2393,13 +2438,181 @@ func splitDelimitedCalendarSuffix(s string) (prefix, suf string, ok bool) {
 	return "", "", false
 }
 
-func splitDelimitedCalendarOrNumericSuffix(s string) (prefix, suf string, isCal bool, ok bool) {
-	if !startsLikeNameOrPath(s) {
-		return "", "", false, false
+func isCanonicalUUID36(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
 	}
-	// Never treat a canonical UUID (8-4-4-4-12) whose final segment happens to
-	// be all decimal hex digits as a delimited numeric name suffix.
-	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsURLOrQuerySyntax(s string) bool {
+	return strings.Contains(s, "://") || strings.ContainsAny(s, "?&=# \t\r\n")
+}
+
+func hasHTTPURLSchemeStr(s string) bool {
+	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")
+}
+
+func hasURLQueryKeyFold(q url.Values, lowerKey string) bool {
+	for k := range q {
+		if strings.EqualFold(k, lowerKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPresignedURLQuery(q url.Values) bool {
+	if hasURLQueryKeyFold(q, "x-amz-signature") && (hasURLQueryKeyFold(q, "x-amz-credential") || hasURLQueryKeyFold(q, "x-amz-date")) {
+		return true
+	}
+	if hasURLQueryKeyFold(q, "x-goog-signature") && (hasURLQueryKeyFold(q, "x-goog-credential") || hasURLQueryKeyFold(q, "x-goog-date")) {
+		return true
+	}
+	return hasURLQueryKeyFold(q, "sig") && (hasURLQueryKeyFold(q, "se") || hasURLQueryKeyFold(q, "st") || hasURLQueryKeyFold(q, "sv") || hasURLQueryKeyFold(q, "sp"))
+}
+
+func matchURLOrPathStructured(sess *dynamicMatchSession, fieldName, rv, lv string) (handled, matched bool) {
+	rHTTP, lHTTP := hasHTTPURLSchemeStr(rv), hasHTTPURLSchemeStr(lv)
+	if rHTTP != lHTTP {
+		return true, false
+	}
+	if rHTTP && lHTTP {
+		// Run proven dynamicval URL matching (AWS SigV4, GCS V4, Azure SAS,
+		// and multi-param dynamic query URLs) before structural fallback.
+		if sess.matchDynamicValueMode(fieldName, rv, lv, false) {
+			return true, true
+		}
+		u1, err1 := url.Parse(rv)
+		u2, err2 := url.Parse(lv)
+		if err1 != nil || err2 != nil {
+			return true, false
+		}
+		if !strings.EqualFold(u1.Scheme, u2.Scheme) ||
+			u1.Opaque != u2.Opaque ||
+			u1.Fragment != u2.Fragment {
+			return true, false
+		}
+		if u1.Host != u2.Host {
+			if u1.Port() != u2.Port() || net.ParseIP(u1.Hostname()) == nil || net.ParseIP(u2.Hostname()) == nil {
+				return true, false
+			}
+		}
+		if (u1.User == nil) != (u2.User == nil) || (u1.User != nil && u1.User.String() != u2.User.String()) {
+			return true, false
+		}
+		q1, qErr1 := url.ParseQuery(u1.RawQuery)
+		q2, qErr2 := url.ParseQuery(u2.RawQuery)
+		if qErr1 == nil && qErr2 == nil && (isPresignedURLQuery(q1) || isPresignedURLQuery(q2)) {
+			// Presigned URLs sign scheme, host, path, and non-rotating params;
+			// dynamicval.MatchURL already rejected this pair above.
+			return true, false
+		}
+		probe := sess.clone()
+		if u1.Host != u2.Host && !probe.matchDynamicValue(fieldName, u1.Hostname(), u2.Hostname()) {
+			return true, false
+		}
+		if u1.Path != u2.Path && !matchSlashPathSegments(probe, fieldName, u1.Path, u2.Path) {
+			return true, false
+		}
+		if u1.RawQuery != u2.RawQuery {
+			if qErr1 != nil || qErr2 != nil || !matchParsedQueryValues(probe, q1, q2) {
+				return true, false
+			}
+		}
+		sess.adopt(probe)
+		return true, true
+	}
+
+	// Relative slash-prefixed multi-segment path or path?query (e.g.
+	// "/tenants/<uuid1>/jobs/<uuid2>?attempt=1").
+	if strings.HasPrefix(rv, "/") && strings.HasPrefix(lv, "/") &&
+		!strings.ContainsAny(rv, " \t\r\n") && !strings.ContainsAny(lv, " \t\r\n") &&
+		(strings.IndexByte(rv, '?') >= 0 || strings.IndexByte(lv, '?') >= 0 || strings.Count(rv, "/") >= 2 || strings.Count(lv, "/") >= 2) {
+		rPath, rQuery, rHasQ := strings.Cut(rv, "?")
+		lPath, lQuery, lHasQ := strings.Cut(lv, "?")
+		if rHasQ != lHasQ {
+			return true, false
+		}
+		probe := sess.clone()
+		if rPath != lPath && !matchSlashPathSegments(probe, fieldName, rPath, lPath) {
+			return true, false
+		}
+		if rHasQ && rQuery != lQuery {
+			q1, err1 := url.ParseQuery(rQuery)
+			q2, err2 := url.ParseQuery(lQuery)
+			if err1 != nil || err2 != nil || !matchParsedQueryValues(probe, q1, q2) {
+				return true, false
+			}
+		}
+		sess.adopt(probe)
+		return true, true
+	}
+
+	return false, false
+}
+
+func matchSlashPathSegments(sess *dynamicMatchSession, fieldName, rPath, lPath string) bool {
+	rSegs := strings.Split(rPath, "/")
+	lSegs := strings.Split(lPath, "/")
+	if len(rSegs) != len(lSegs) {
+		return false
+	}
+	for i := range rSegs {
+		if rSegs[i] == lSegs[i] {
+			continue
+		}
+		segField := fieldName
+		if (segField == "" || isGenericContainerFieldName(segField) || strings.EqualFold(segField, "url") || strings.EqualFold(segField, "path")) && i > 0 {
+			if hint := extractPrefixFieldHint(rSegs[i-1] + "/"); hint != "" {
+				segField = hint
+			}
+		}
+		if !matchTokenOrSegmented(sess, segField, rSegs[i], lSegs[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchParsedQueryValues(sess *dynamicMatchSession, q1, q2 url.Values) bool {
+	if len(q1) != len(q2) {
+		return false
+	}
+	keys := make([]string, 0, len(q1))
+	for k := range q1 {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		rvList := q1[k]
+		lvList, exists := q2[k]
+		if !exists || len(rvList) != len(lvList) {
+			return false
+		}
+		for i := range rvList {
+			if rvList[i] == lvList[i] {
+				continue
+			}
+			if !matchTokenOrSegmented(sess, k, rvList[i], lvList[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func splitDelimitedCalendarOrNumericSuffix(s string) (prefix, suf string, isCal bool, ok bool) {
+	if !startsLikeNameOrPath(s) || isCanonicalUUID36(s) || containsURLOrQuerySyntax(s) {
 		return "", "", false, false
 	}
 	if pre, cal, calOK := splitDelimitedCalendarSuffix(s); calOK {
@@ -2424,16 +2637,54 @@ func splitDelimitedCalendarOrNumericSuffix(s string) (prefix, suf string, isCal 
 // "events_2026" -> "events_2027", "rl_user1_29967240") while explicitly
 // refusing historical year/month pairs (e.g. "events_2020_01" vs
 // "events_2020_02"), short numeric name suffixes ("tenant_17" vs "tenant_42"),
-// and mismatched name prefixes ("archive_2025" or "batch_12345" vs
+// and mismatched static name prefixes ("archive_2025" or "batch_12345" vs
 // "events_2020_02").
 func matchDelimitedNameDateOrMinuteSuffixStatus(sess *dynamicMatchSession, fieldName, rv, lv string) (matched, refused bool) {
 	if !startsLikeNameOrPath(rv) || !startsLikeNameOrPath(lv) {
 		return false, false
 	}
+	if isCanonicalUUID36(rv) || isCanonicalUUID36(lv) {
+		return false, false
+	}
+	if containsURLOrQuerySyntax(rv) || containsURLOrQuerySyntax(lv) {
+		return false, false
+	}
 	if rPre, rSuf, rCal, rok := splitDelimitedCalendarOrNumericSuffix(rv); rok {
 		if lPre, lSuf, lCal, lok := splitDelimitedCalendarOrNumericSuffix(lv); lok {
 			if rPre != lPre {
-				return false, true
+				rBase, lBase := rPre[:len(rPre)-1], lPre[:len(lPre)-1]
+				if rBase == lBase {
+					return false, true
+				}
+				preVerdict, _, _ := dynamicval.MatchFieldValueVerdict(fieldName, rBase, lBase, sess.opts)
+				if preVerdict == dynamicval.VerdictDifferent {
+					return false, true
+				}
+				if preVerdict == dynamicval.VerdictAppMinted && rPre[len(rPre)-1] == lPre[len(lPre)-1] && (rCal || lCal) {
+					probe := sess.clone()
+					if !probe.matchDynamicValueMode(fieldName, rBase, lBase, false) {
+						return false, true
+					}
+					if rSuf == lSuf {
+						sess.adopt(probe)
+						return true, false
+					}
+					if isCompactOrISODate(rSuf) && isCompactOrISODate(lSuf) {
+						if probe.matchDynamicValueMode(fieldName, rSuf, lSuf, false) {
+							sess.adopt(probe)
+							return true, false
+						}
+						return false, true
+					}
+					if ymMatched, ymRefused := matchYearOrYearMonthSuffix(probe, rSuf, lSuf); ymMatched || ymRefused {
+						if ymMatched {
+							sess.adopt(probe)
+						}
+						return ymMatched, ymRefused
+					}
+					return false, true
+				}
+				return false, false
 			}
 			if rCal || lCal {
 				if isCompactOrISODate(rSuf) && isCompactOrISODate(lSuf) {
@@ -2722,9 +2973,9 @@ func decodeGenericPayloadPiece(p models.Payload, limit int) ([]byte, bool) {
 // shape) and returns the remaining unmasked recorded and live bytes so a
 // recording combining a masked secret with an app-made or UNCLEAR field is
 // judged on its unmasked content instead of refused outright.
-func stripMaskedPiecesForDynamicVal(mock *models.Mock, reqBuffs [][]byte, liveBytes []byte) ([]byte, []byte, bool) {
+func stripMaskedPiecesForDynamicVal(mock *models.Mock, reqBuffs [][]byte, liveBytes []byte) (recUnmasked, liveUnmasked []byte, hasWholeMasked, ok bool) {
 	if mock == nil || len(mock.Noise) == 0 || len(mock.Spec.GenericRequests) < 2 {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	nc := util.NewNoiseChecker(mock.Noise)
 	recs := mock.Spec.GenericRequests
@@ -2732,48 +2983,51 @@ func stripMaskedPiecesForDynamicVal(mock *models.Mock, reqBuffs [][]byte, liveBy
 	noisyCount := 0
 	for i, p := range recs {
 		if len(p.Message) != 1 {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		if nc.IsNoisy(p.Message[0].Data) {
 			noisy[i] = true
 			noisyCount++
 		}
 	}
-	if noisyCount == 0 || noisyCount == len(recs) {
-		return nil, nil, false
+	if noisyCount == 0 {
+		return nil, nil, false, false
+	}
+	if noisyCount == len(recs) {
+		return nil, nil, true, false
 	}
 
 	if len(reqBuffs) == len(recs) {
-		ok := true
+		alignedOK := true
 		skippedMasked := false
-		var recUnmasked, liveUnmasked []byte
+		var recOut, liveOut []byte
 		for i, p := range recs {
 			if noisy[i] {
 				if !maskedPieceChunksMatch(p, [][]byte{reqBuffs[i]}) {
-					ok = false
+					alignedOK = false
 					break
 				}
 				skippedMasked = true
 				continue
 			}
-			b, decOK := decodeGenericPayloadPiece(p, maxGenericDynamicValBytes-len(recUnmasked))
+			b, decOK := decodeGenericPayloadPiece(p, maxGenericDynamicValBytes-len(recOut))
 			if !decOK {
-				ok = false
+				alignedOK = false
 				break
 			}
-			if skippedMasked && len(recUnmasked) > 0 {
+			if skippedMasked && len(recOut) > 0 {
 				// Preserve a line boundary across an excised masked piece so
 				// non-adjacent text pieces (e.g. "HELLO v1" + "GET balance")
 				// are never glued into one synthetic token ("v1GET").
-				recUnmasked = append(recUnmasked, '\n')
-				liveUnmasked = append(liveUnmasked, '\n')
+				recOut = append(recOut, '\n')
+				liveOut = append(liveOut, '\n')
 			}
 			skippedMasked = false
-			recUnmasked = append(recUnmasked, b...)
-			liveUnmasked = append(liveUnmasked, reqBuffs[i]...)
+			recOut = append(recOut, b...)
+			liveOut = append(liveOut, reqBuffs[i]...)
 		}
-		if ok && len(recUnmasked) > 0 && len(liveUnmasked) > 0 {
-			return recUnmasked, liveUnmasked, true
+		if alignedOK && len(recOut) > 0 && len(liveOut) > 0 {
+			return recOut, liveOut, true, true
 		}
 	}
 
@@ -2787,44 +3041,44 @@ func stripMaskedPiecesForDynamicVal(mock *models.Mock, reqBuffs [][]byte, liveBy
 	}
 	for i := lead; i < trail; i++ {
 		if noisy[i] {
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 	}
 	lo, hi := 0, len(liveBytes)
 	for i := 0; i < lead; i++ {
 		n := recordedPieceLen(recs[i])
 		if n < 0 || lo+n > hi || !maskedPieceChunksMatch(recs[i], [][]byte{liveBytes[lo : lo+n]}) {
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 		lo += n
 	}
 	for i := len(recs) - 1; i >= trail; i-- {
 		n := recordedPieceLen(recs[i])
 		if n < 0 || hi-n < lo || !maskedPieceChunksMatch(recs[i], [][]byte{liveBytes[hi-n : hi]}) {
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 		hi -= n
 	}
 	if lo >= hi {
-		return nil, nil, false
+		return nil, nil, true, false
 	}
-	var recUnmasked []byte
+	var recOut []byte
 	for i := lead; i < trail; i++ {
-		b, decOK := decodeGenericPayloadPiece(recs[i], maxGenericDynamicValBytes-len(recUnmasked))
+		b, decOK := decodeGenericPayloadPiece(recs[i], maxGenericDynamicValBytes-len(recOut))
 		if !decOK {
-			return nil, nil, false
+			return nil, nil, true, false
 		}
-		recUnmasked = append(recUnmasked, b...)
+		recOut = append(recOut, b...)
 	}
-	if len(recUnmasked) == 0 {
-		return nil, nil, false
+	if len(recOut) == 0 {
+		return nil, nil, true, false
 	}
-	return recUnmasked, liveBytes[lo:hi], true
+	return recOut, liveBytes[lo:hi], true, true
 }
 
 func isNamePartDelim(b byte) bool {
 	switch b {
-	case '_', '-', '.', ':', '/', '?', '&', '=', '#':
+	case '_', '-', '.', ':', '/':
 		return true
 	}
 	return false
