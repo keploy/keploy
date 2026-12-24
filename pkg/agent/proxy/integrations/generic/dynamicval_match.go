@@ -3449,28 +3449,20 @@ func matchBinaryEpochSpans(sess *dynamicMatchSession, recRaw, liveRaw []byte) (b
 				hi = n - 8
 			}
 			for w := lo; w <= hi && !found; w++ {
-				rBE := binary.BigEndian.Uint64(recRaw[w : w+8])
-				lBE := binary.BigEndian.Uint64(liveRaw[w : w+8])
-				if rs, ok1 := isEpochBand64(rBE); ok1 {
-					if ls, ok2 := isEpochBand64(lBE); ok2 && rs != ls {
-						if v := probe.matchDynamicValue("timestamp", rs, ls); !v.isRefused() {
-							pos = w + 8
-							matchedSlots++
-							found = true
-							break
-						}
+				if rs, ls, ok := isBinaryEpochWindowValid(recRaw[w:w+8], liveRaw[w:w+8], true, probe.opts); ok {
+					if probe.tryProvenDynamicValue("", rs, ls) {
+						pos = w + 8
+						matchedSlots++
+						found = true
+						break
 					}
 				}
-				rLE := binary.LittleEndian.Uint64(recRaw[w : w+8])
-				lLE := binary.LittleEndian.Uint64(liveRaw[w : w+8])
-				if rs, ok1 := isEpochBand64(rLE); ok1 {
-					if ls, ok2 := isEpochBand64(lLE); ok2 && rs != ls {
-						if v := probe.matchDynamicValue("timestamp", rs, ls); !v.isRefused() {
-							pos = w + 8
-							matchedSlots++
-							found = true
-							break
-						}
+				if rs, ls, ok := isBinaryEpochWindowValid(recRaw[w:w+8], liveRaw[w:w+8], false, probe.opts); ok {
+					if probe.tryProvenDynamicValue("", rs, ls) {
+						pos = w + 8
+						matchedSlots++
+						found = true
+						break
 					}
 				}
 			}
@@ -3672,6 +3664,178 @@ func matchBinaryTimestampSegments(sess *dynamicMatchSession, recRaw, liveRaw []b
 	return false, genericMatchVerdict{}
 }
 
+const maxAmbiguousBinaryEpochClockDist = 2 * time.Hour
+
+// epochBand64WithUnit classifies an 8-byte unsigned Unix epoch timestamp into
+// its unit band (1=s, 2=ms, 3=us) and returns the full-precision decimal
+// string natively parsed by dynamicval.MatchTimestamp.
+func epochBand64WithUnit(v uint64) (string, int, bool) {
+	if v >= 946684800 && v <= 4102444800 {
+		return strconv.FormatUint(v, 10), 1, true
+	}
+	if v >= 946684800000 && v <= 4102444800000 {
+		return strconv.FormatUint(v, 10), 2, true
+	}
+	if v >= 946684800000000 && v <= 4102444800000000 {
+		return strconv.FormatUint(v, 10), 3, true
+	}
+	return "", 0, false
+}
+
+func epochBand64Time(v uint64, unit int) time.Time {
+	switch unit {
+	case 1:
+		return time.Unix(int64(v), 0).UTC()
+	case 2:
+		return time.UnixMilli(int64(v)).UTC()
+	case 3:
+		return time.UnixMicro(int64(v)).UTC()
+	default:
+		return time.Time{}
+	}
+}
+
+func isAllPrintableASCII(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// isBinaryEpochWindowValid validates a differing 8-byte binary Unix epoch pair
+// (BE or LE) with dynamicval.MatchTimestamp using an empty FieldName (keeping
+// strict short-replay guards). When either side's payload bytes are all
+// printable ASCII (e.g. a 0x00 0x06 length prefix + 6-byte word or code such
+// as "FAILED" vs "PAUSED", "FAILED" vs "P12345", or "EU-100" vs "US-100"),
+// each side must also lie within 2 hours of its own clock so past business
+// values inside the 400-day window are never treated as timestamps.
+func isBinaryEpochWindowValid(recBytes, liveBytes []byte, bigEndian bool, opts dynamicval.Options) (string, string, bool) {
+	var rb, lb uint64
+	if bigEndian {
+		rb = binary.BigEndian.Uint64(recBytes)
+		lb = binary.BigEndian.Uint64(liveBytes)
+	} else {
+		rb = binary.LittleEndian.Uint64(recBytes)
+		lb = binary.LittleEndian.Uint64(liveBytes)
+	}
+	if rb == lb || rb < 946684800 || rb > 4102444800000000 || lb < 946684800 || lb > 4102444800000000 {
+		return "", "", false
+	}
+	rs, ru, ok1 := epochBand64WithUnit(rb)
+	if !ok1 {
+		return "", "", false
+	}
+	ls, lu, ok2 := epochBand64WithUnit(lb)
+	if !ok2 || ru != lu {
+		return "", "", false
+	}
+	var rText, lText []byte
+	switch ru {
+	case 1:
+		if bigEndian {
+			rText, lText = recBytes[4:8], liveBytes[4:8]
+		} else {
+			rText, lText = recBytes[0:4], liveBytes[0:4]
+		}
+	default:
+		if bigEndian {
+			rText, lText = recBytes[2:8], liveBytes[2:8]
+		} else {
+			rText, lText = recBytes[0:6], liveBytes[0:6]
+		}
+	}
+	if isAllPrintableASCII(rText) || isAllPrintableASCII(lText) {
+		if opts.RecordedAt.IsZero() {
+			return "", "", false
+		}
+		now := opts.Now
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		rd := epochBand64Time(rb, ru).Sub(opts.RecordedAt)
+		ld := epochBand64Time(lb, lu).Sub(now)
+		if rd < -maxAmbiguousBinaryEpochClockDist || rd > maxAmbiguousBinaryEpochClockDist ||
+			ld < -maxAmbiguousBinaryEpochClockDist || ld > maxAmbiguousBinaryEpochClockDist {
+			return "", "", false
+		}
+	}
+	checkOpts := opts
+	checkOpts.FieldName = ""
+	if !dynamicval.MatchTimestamp(rs, ls, checkOpts) {
+		return "", "", false
+	}
+	return rs, ls, true
+}
+
+// dropPairedEpochPhantomRuns removes short (<= 6 byte) ASCII runs that fall
+// wholly inside a differing paired 8-byte binary Unix epoch timestamp validated
+// by isBinaryEpochWindowValid (e.g. a Cassandra microsecond timestamp whose
+// middle bytes fall in printable ASCII during certain hours of the day).
+// Running this unconditionally prevents both run-count mismatches and false
+// text-run comparisons when one or both sides contain accidental ASCII
+// timestamp bytes.
+func dropPairedEpochPhantomRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte, recRuns, liveRuns []binaryTextRun) ([]binaryTextRun, []binaryTextRun) {
+	if len(recRaw) < 8 || len(liveRaw) < 8 {
+		return recRuns, liveRuns
+	}
+	isEpochPairAt := func(recOff, liveOff int) bool {
+		if recOff < 0 || recOff+8 > len(recRaw) || liveOff < 0 || liveOff+8 > len(liveRaw) {
+			return false
+		}
+		if _, _, ok := isBinaryEpochWindowValid(recRaw[recOff:recOff+8], liveRaw[liveOff:liveOff+8], true, sess.opts); ok {
+			return true
+		}
+		_, _, ok := isBinaryEpochWindowValid(recRaw[recOff:recOff+8], liveRaw[liveOff:liveOff+8], false, sess.opts)
+		return ok
+	}
+	isPhantom := func(r binaryTextRun, srcLen int, isRec bool) bool {
+		// Top 12 bits of any 2000..2100 8-byte BE/LE epoch timestamp are zero,
+		// so an accidental printable-ASCII run inside one cannot exceed 6 bytes.
+		if r.end-r.start > 6 {
+			return false
+		}
+		minOff := r.end - 8
+		if minOff < 0 {
+			minOff = 0
+		}
+		maxOff := r.start
+		if maxOff+8 > srcLen {
+			maxOff = srcLen - 8
+		}
+		delta := len(liveRaw) - len(recRaw)
+		for off := minOff; off <= maxOff; off++ {
+			if isRec {
+				if isEpochPairAt(off, off) || (delta != 0 && isEpochPairAt(off, off+delta)) {
+					return true
+				}
+			} else {
+				if isEpochPairAt(off, off) || (delta != 0 && isEpochPairAt(off-delta, off)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var filtRec []binaryTextRun
+	for _, r := range recRuns {
+		if !isPhantom(r, len(recRaw), true) {
+			filtRec = append(filtRec, r)
+		}
+	}
+	var filtLive []binaryTextRun
+	for _, r := range liveRuns {
+		if !isPhantom(r, len(liveRaw), false) {
+			filtLive = append(filtLive, r)
+		}
+	}
+	return filtRec, filtLive
+}
+
 // matchBinaryFramedTextRuns matches two non-UTF-8 binary frames (equal or
 // different length, e.g. Cassandra QUERY, MQTT QoS 1 with variable-length JSON,
 // protobuf with string/JSON fields, LDAP filters) by aligning their meaningful
@@ -3690,6 +3854,10 @@ func matchBinaryFramedTextRuns(sess *dynamicMatchSession, recRaw, liveRaw []byte
 	}
 	recRuns := extractBinaryTextRuns(recRaw)
 	liveRuns := extractBinaryTextRuns(liveRaw)
+	if len(recRuns) == 0 || len(liveRuns) == 0 {
+		return false, genericMatchVerdict{}
+	}
+	recRuns, liveRuns = dropPairedEpochPhantomRuns(sess, recRaw, liveRaw, recRuns, liveRuns)
 	if len(recRuns) == 0 || len(liveRuns) == 0 {
 		return false, genericMatchVerdict{}
 	}

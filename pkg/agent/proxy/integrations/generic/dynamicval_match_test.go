@@ -5116,6 +5116,113 @@ func TestGenericDynamicVal_G1_BinaryTimestampsCassandraProtobufMQTTLDAP(t *testi
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveQBad}, mm); err != nil || ok {
 			t.Fatalf("Cassandra QUERY with changed plain business word MUST refuse: ok=%v err=%v", ok, err)
 		}
+		// Deterministic regression: an 8-byte microsecond timestamp whose low 4
+		// bytes are printable ASCII ("D_HA", within ~71 min of now) must not
+		// create a spurious text run that hides 'paid'!='void' (even when rec
+		// also has printable ASCII bytes "GkPQ" inside its timestamp).
+		asciiLiveTS := (uint64(now.UnixMicro()) &^ 0xffffffff) | 0x445f4841
+		asciiRecTS := (uint64(yesterday.UnixMicro()) &^ 0xffffffff) | 0x476b5051
+		asciiPairRecAt := now.Add(time.UnixMicro(int64(asciiRecTS)).Sub(time.UnixMicro(int64(asciiLiveTS))))
+		cleanRecTS := (uint64(yesterday.UnixMicro()) &^ 0xffffffff) | 0x01020304
+		cleanRecAtForAsciiLive := now.Add(time.UnixMicro(int64(cleanRecTS)).Sub(time.UnixMicro(int64(asciiLiveTS))))
+		liveQBadAsciiTS := buildCassandraQueryWire("SELECT id, status FROM orders WHERE status = 'void'", asciiLiveTS)
+		mmCleanRec := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("cass-q-clean-rec", buildCassandraQueryWire("SELECT id, status FROM orders WHERE status = 'paid'", cleanRecTS), []byte("rows-q-clean"), models.LifetimePerTest, true, cleanRecAtForAsciiLive),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveQBadAsciiTS}, mmCleanRec); err != nil || ok {
+			t.Fatalf("Cassandra QUERY with printable-ASCII bytes in 8-byte timestamp and changed business word MUST refuse: ok=%v err=%v", ok, err)
+		}
+		liveQAsciiTS := buildCassandraQueryWire("SELECT id, status FROM orders WHERE status = 'paid'", asciiLiveTS)
+		mmRecAsciiTS := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("cass-q-ascii-ts", buildCassandraQueryWire("SELECT id, status FROM orders WHERE status = 'paid'", asciiRecTS), []byte("rows-q-ascii"), models.LifetimePerTest, true, asciiPairRecAt),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveQBadAsciiTS}, mmRecAsciiTS); err != nil || ok {
+			t.Fatalf("Cassandra QUERY with ASCII timestamps on both sides and changed business word MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveQAsciiTS}, mmRecAsciiTS); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-q-ascii")) {
+			t.Fatalf("Cassandra QUERY with ASCII timestamps on both sides MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		// Negative checks: a length prefix 0x00 0x06 followed by a real 6-letter
+		// word forms a uint64 in the 2025..2027 us epoch band (including past
+		// pairs like "FAILED" vs "PAUSED" and "active" vs "banned" where the
+		// live word is alphabetically later, same-1000us bucket "import" vs
+		// "impose", and 1-second short-replay "status" vs "static"). All MUST
+		// refuse on both equal and differing stream IDs because ambiguous
+		// text-run windows require each side to lie within 2h of its own clock.
+		buildCassSimpleBoundQuery := func(streamID byte, cql, boundWord string, tsMicros uint64) []byte {
+			var body []byte
+			ql := uint32(len(cql))
+			body = append(body, byte(ql>>24), byte(ql>>16), byte(ql>>8), byte(ql))
+			body = append(body, cql...)
+			body = append(body, 0x00, 0x01) // consistency ONE
+			body = append(body, 0x21)       // VALUES | WITH_DEFAULT_TIMESTAMP
+			body = append(body, 0x00, 0x01) // 1 bound value
+			wl := uint32(len(boundWord))
+			body = append(body, byte(wl>>24), byte(wl>>16), byte(wl>>8), byte(wl))
+			body = append(body, boundWord...)
+			var tsBuf [8]byte
+			binary.BigEndian.PutUint64(tsBuf[:], tsMicros)
+			body = append(body, tsBuf[:]...)
+			hdr := []byte{0x04, 0x00, 0x00, streamID, 0x07}
+			bLen := uint32(len(body))
+			hdr = append(hdr, byte(bLen>>24), byte(bLen>>16), byte(bLen>>8), byte(bLen))
+			return append(hdr, body...)
+		}
+		for _, pair := range []struct {
+			name       string
+			w1         string
+			w2         string
+			recStream  byte
+			liveStream byte
+			recAt      time.Time
+		}{
+			{"24h_status_vs_refund_eq_stream", "status", "refund", 1, 1, yesterday},
+			{"24h_past_FAILED_vs_PAUSED_eq_stream", "FAILED", "PAUSED", 1, 1, yesterday},
+			{"24h_past_FAILED_vs_PAUSED_diff_stream", "FAILED", "PAUSED", 1, 0, yesterday},
+			{"24h_past_active_vs_banned_eq_stream", "active", "banned", 1, 1, yesterday},
+			{"24h_past_active_vs_banned_diff_stream", "active", "banned", 1, 0, yesterday},
+			{"24h_same_ms_bucket_import_vs_impose", "import", "impose", 1, 1, yesterday},
+			{"1s_short_replay_status_vs_static", "status", "static", 1, 1, now.Add(-time.Second)},
+			{"1s_short_replay_import_vs_impose", "import", "impose", 1, 1, now.Add(-time.Second)},
+		} {
+			recFrame := buildCassSimpleBoundQuery(pair.recStream, "SELECT id, total FROM shop.orders WHERE status = ?", pair.w1, uint64(pair.recAt.UnixMicro()))
+			liveFrame := buildCassSimpleBoundQuery(pair.liveStream, "SELECT id, total FROM shop.orders WHERE status = ?", pair.w2, uint64(now.UnixMicro()))
+			mmLenWord := setupExactGenericMM(t, []*models.Mock{
+				mkGenericBinaryMock("cass-len-word-"+pair.name, recFrame, []byte("rows-len-word"), models.LifetimePerTest, true, pair.recAt),
+			})
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFrame}, mmLenWord); err != nil || ok {
+				t.Fatalf("%s: 0x0006 + %q vs %q MUST refuse: ok=%v err=%v", pair.name, pair.w1, pair.w2, ok, err)
+			}
+		}
+		// Two-recording Java SimpleStatement run: recorded FAILED on stream 1
+		// and PAUSED on stream 2; replayed next day with PAUSED first on
+		// stream 0 MUST return PAUSED's rows (never FAILED's).
+		recFailed := buildCassSimpleBoundQuery(1, "SELECT id, total FROM shop.orders WHERE status = ?", "FAILED", uint64(yesterday.UnixMicro()))
+		recPaused := buildCassSimpleBoundQuery(2, "SELECT id, total FROM shop.orders WHERE status = ?", "PAUSED", uint64(yesterday.Add(time.Second).UnixMicro()))
+		livePaused := buildCassSimpleBoundQuery(0, "SELECT id, total FROM shop.orders WHERE status = ?", "PAUSED", uint64(now.UnixMicro()))
+		mmTwoBound := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("cass-bound-failed", recFailed, []byte("rows-failed"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("cass-bound-paused", recPaused, []byte("rows-paused"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{livePaused}, mmTwoBound); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-paused")) {
+			t.Fatalf("Two-recording Cassandra bound QUERY (FAILED stream 1, PAUSED stream 2, live PAUSED stream 0) MUST return rows-paused: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		// Positive LE check: an 8-byte LE microsecond timestamp whose low bytes
+		// are 0x00 0x06 (so an earlier BE window hits the 2027 epoch band as
+		// unclear) must NOT poison the probe and must still serve via LE.
+		recLETs := (uint64(yesterday.UnixMicro()) &^ 0xffff) | 0x0600
+		liveLETs := (uint64(now.UnixMicro()) &^ 0xffff) | 0x0600
+		lePairRecAt := now.Add(time.UnixMicro(int64(recLETs)).Sub(time.UnixMicro(int64(liveLETs))))
+		recLEFrame := []byte{0x04, 0x00, 0x00, 0x01, 0x07, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+		liveLEFrame := append([]byte(nil), recLEFrame...)
+		binary.LittleEndian.PutUint64(recLEFrame[9:17], recLETs)
+		binary.LittleEndian.PutUint64(liveLEFrame[9:17], liveLETs)
+		mmLETs := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("cass-le-ts-no-poison", recLEFrame, []byte("rows-le-ts"), models.LifetimePerTest, true, lePairRecAt),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveLEFrame}, mmLETs); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-le-ts")) {
+			t.Fatalf("LE 8-byte microsecond timestamp with 0x0006 low bytes MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveQ}, mm); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-q")) {
 			t.Fatalf("Cassandra QUERY with new 8-byte us timestamp MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
@@ -5186,6 +5293,20 @@ func TestGenericDynamicVal_G1_BinaryTimestampsCassandraProtobufMQTTLDAP(t *testi
 		}
 		if got := phLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
 			t.Fatalf("Cassandra EXECUTE phantom-word Info notice count=%d, want 1", got)
+		}
+
+		// Deterministic regression: rec has accidental ASCII bytes inside its
+		// 8-byte timestamp ("GkPQ") while live has phantom ASCII UUID "FvEbp"
+		// (equal raw run count = 2 before dropping timestamp phantom runs).
+		cleanLiveTS := uint64(now.UnixMicro()) &^ 0x00ffffff
+		asciiRecCleanLiveRecAt := now.Add(time.UnixMicro(int64(asciiRecTS)).Sub(time.UnixMicro(int64(cleanLiveTS))))
+		recExecTextAsciiTS := buildCassExecBound(u1, 1001, "order-status-paid", asciiRecTS)
+		liveExecTextPhantomCleanTS := buildCassExecBound(uAsciiWord, 1001, "order-status-paid", cleanLiveTS)
+		mmTextPhantomAsciiTS := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("cass-exec-text-ascii-ts", recExecTextAsciiTS, []byte("rows-text-phantom-ats"), models.LifetimePerTest, true, asciiRecCleanLiveRecAt),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveExecTextPhantomCleanTS}, mmTextPhantomAsciiTS); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-text-phantom-ats")) {
+			t.Fatalf("Cassandra EXECUTE with rec ASCII timestamp + live phantom ASCII UUID MUST serve as unclear: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 
 		// Cassandra EXECUTE with phantom ASCII runs on BOTH sides (including
