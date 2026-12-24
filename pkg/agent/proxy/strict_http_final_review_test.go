@@ -1,0 +1,487 @@
+package proxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"sync"
+	"testing"
+	"time"
+
+	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+// TestStrictHTTP_ClosedReasonsValuesEchoAndLimits verifies end-to-end through
+// the real MockManager that:
+//   - Unclear whole text (email, SMS, multipart text, Prometheus metrics) is
+//     served with one notice while a Different inside an embedded URL refuses.
+//   - X-Amz-Copy-Source with fresh upload key/versionId is served and bound,
+//     while static key swaps stay refused.
+//   - Hash-routed URL fragments, unparseable multiline URL strings, userinfo,
+//     and callback hosts go through dynamicval cleanly.
+//   - Unsigned-trailer aws-chunked JSON/CSV and unparseable JSON bodies work.
+//   - Multipart parts ignore non-meaning Content-Length/Content-MD5/Digest
+//     headers while still refusing renamed fields.
+//   - Plain sig query params and unchanged body-URL sig params go to dynamicval.
+//   - XML with ISO-8859-1/windows-1252/HTML entities and XML 1.1 fallback work.
+//   - Echo runs in one token-bounded pass (never chaining 23->24->25) and
+//     escapes quotes/backslashes/newlines inside JSON responses.
+//   - Forms handle unparseable ';' as Unclear and dynamic map keys (items[<id>]).
+//   - Work/size limits serve equal calls without notice, fresh calls with
+//     notice, and refuse proven business differences before the limit.
+func TestStrictHTTP_ClosedReasonsValuesEchoAndLimits(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	h := httpint.New(zap.New(core))
+	recAt := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	const recU = "550e8400-e29b-41d4-a716-446655440901"
+	const liveU = "7c9e6679-7425-40de-944b-e07fc1f90902"
+
+	// 1. Unclear whole text: mail, Twilio SMS, multipart Mailgun, Prometheus metrics.
+	var recMG, liveMG bytes.Buffer
+	wRecMG := multipart.NewWriter(&recMG)
+	_ = wRecMG.SetBoundary("mg-rec")
+	_ = wRecMG.WriteField("to", "user@example.com")
+	_ = wRecMG.WriteField("text", "Your code is 482910")
+	_ = wRecMG.Close()
+	wLiveMG := multipart.NewWriter(&liveMG)
+	_ = wLiveMG.SetBoundary("mg-live")
+	_ = wLiveMG.WriteField("to", "user@example.com")
+	_ = wLiveMG.WriteField("text", "Your code is 739104")
+	_ = wLiveMG.Close()
+
+	mMail := makeDynHTTPMock("mail-html", http.MethodPost, "mail.local", "/v1/sendgrid", "application/json",
+		`{"html":"<p>Order of 24 December 2026</p><a href=\"https://app.example.com/orders/`+recU+`\">view</a>"}`, `{"mail":"ok"}`, recAt)
+	mSMSForm := makeDynHTTPMock("twilio-sms", http.MethodPost, "sms.local", "/v1/messages", "application/x-www-form-urlencoded",
+		"To=%2B15550100&Body=Your+code+is+482910+or+open+https%3A%2F%2Fapp.example.com%2Fverify%3Ftoken%3D"+recU, `{"sms":"ok"}`, recAt)
+	mMailgun := makeDynHTTPMock("mailgun-mp", http.MethodPost, "mg.local", "/v3/messages", "multipart/form-data; boundary=mg-rec",
+		recMG.String(), `{"mg":"ok"}`, recAt)
+	mProm := makeDynHTTPMock("prom-push", http.MethodPost, "prom.local", "/metrics/job/batch", "text/plain",
+		"job_duration_seconds 3.52\n", `{"prom":"ok"}`, recAt)
+
+	// 2. X-Amz-Copy-Source with dynamic UUID + versionId vs static /bucket/a -> /bucket/b.
+	mCopyDyn := makeDynHTTPMock("s3-copy-dyn", http.MethodPut, "s3.local", "/bucket/final/"+recU+".pdf", "", "", `{"etag":"`+recU+`"}`, recAt)
+	mCopyDyn.Spec.HTTPReq.Header["X-Amz-Copy-Source"] = "bucket/tmp/" + recU + ".pdf?versionId=v1-" + recU
+	mCopyStatic := makeDynHTTPMock("s3-copy-static", http.MethodPut, "s3.local", "/bucket/fixed", "", "", `{"static":"ok"}`, recAt)
+	mCopyStatic.Spec.HTTPReq.Header["X-Amz-Copy-Source"] = "/bucket/a"
+
+	// 3. URL fragments, multiline Slack message, userinfo, callback host.
+	mFrag := makeDynHTTPMock("url-frag-hash", http.MethodPost, "mail.local", "/v1/reset", "application/json",
+		`{"reset_url":"https://app.example.com/#/reset?token=`+recU+`"}`, `{"frag":"ok"}`, recAt)
+	mSlack := makeDynHTTPMock("slack-multiline", http.MethodPost, "hooks.local", "/v1/slack", "application/json",
+		`{"text":"https://ci.example.com/builds/`+recU+`\nBuild passed"}`, `{"slack":"ok"}`, recAt)
+	mUserDyn := makeDynHTTPMock("url-user-dyn", http.MethodPost, "api.local", "/v1/url-user-dyn", "application/json",
+		`{"url":"https://`+recU+`@api.example.com/v1/hook"}`, `{"udyn":"ok"}`, recAt)
+	mUserStatic := makeDynHTTPMock("url-user-static", http.MethodPost, "api.local", "/v1/url-user-static", "application/json",
+		`{"url":"https://alice@api.example.com/v1/hook"}`, `{"ustatic":"ok"}`, recAt)
+
+	// 4. AWS SDK v2 unsigned-trailer aws-chunked JSON & CSV + unparseable JSON.
+	recJSONPayload := fmt.Sprintf(`{"id":%q,"at":"2026-12-24T12:00:00Z"}`, recU)
+	recAWSJSON := fmt.Sprintf("%x\r\n%s\r\n0\r\nx-amz-checksum-crc32:aaaa==\r\n\r\n", len(recJSONPayload), recJSONPayload)
+	mAWSUnsignedJSON := makeDynHTTPMock("s3-unsigned-json", http.MethodPut, "s3.local", "/bucket/unsigned.json", "application/json",
+		recAWSJSON, `{"ujson":"ok"}`, recAt)
+	mAWSUnsignedJSON.Spec.HTTPReq.Header["Content-Encoding"] = "aws-chunked"
+	mAWSUnsignedJSON.Spec.HTTPReq.Header["X-Amz-Content-Sha256"] = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+
+	recCSVPayload := "ts,val\n2026-12-24T12:00:00Z,100\n"
+	recAWSCSV := fmt.Sprintf("%x\r\n%s\r\n0\r\nx-amz-checksum-crc32:cccc==\r\n\r\n", len(recCSVPayload), recCSVPayload)
+	mAWSUnsignedCSV := makeDynHTTPMock("s3-unsigned-csv", http.MethodPut, "s3.local", "/bucket/unsigned.csv", "text/csv",
+		recAWSCSV, `{"ucsv":"ok"}`, recAt)
+	mAWSUnsignedCSV.Spec.HTTPReq.Header["Content-Encoding"] = "aws-chunked"
+
+	mBadJSON := makeDynHTTPMock("unparseable-json", http.MethodPost, "api.local", "/v1/raw-json", "application/json",
+		`{not-valid-json-1}`, `{"raw":"ok"}`, recAt)
+
+	// 5. Multipart with differing Content-Length / Content-MD5 / Digest part headers.
+	buildPDFUpload := func(boundary, orderID, fileName string, pdfBytes []byte, md5Val string) (string, string) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		_ = w.SetBoundary(boundary)
+		h1 := make(textproto.MIMEHeader)
+		h1.Set("Content-Disposition", `form-data; name="orderId"`)
+		h1.Set("Content-Length", fmt.Sprintf("%d", len(orderID)))
+		p1, _ := w.CreatePart(h1)
+		_, _ = p1.Write([]byte(orderID))
+		h2 := make(textproto.MIMEHeader)
+		h2.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%q`, fileName))
+		h2.Set("Content-Type", "application/pdf")
+		h2.Set("Content-Length", fmt.Sprintf("%d", len(pdfBytes)))
+		h2.Set("Content-MD5", md5Val)
+		h2.Set("Digest", "sha-256="+md5Val)
+		h2.Set("Content-Transfer-Encoding", "binary")
+		p2, _ := w.CreatePart(h2)
+		_, _ = p2.Write(pdfBytes)
+		_ = w.Close()
+		return "multipart/form-data; boundary=" + boundary, buf.String()
+	}
+	pdfRecCT, pdfRecBody := buildPDFUpload("pdf-rec", recU, "invoice-"+recU+".pdf", []byte("%PDF-1.4\x00rec-pdf-bytes"), "md5old==")
+	pdfLiveCT, pdfLiveBody := buildPDFUpload("pdf-live", liveU, "invoice-"+liveU+".pdf", []byte("%PDF-1.4\x00live-pdf-bytes-longer"), "md5new==")
+	mPDFUpload := makeDynHTTPMock("pdf-cl-mp", http.MethodPost, "files.local", "/v1/invoices", pdfRecCT, pdfRecBody, `{"pdf":"ok"}`, recAt)
+
+	// 6. Plain sig query param + body URL with unchanged sig.
+	mPartnerSig := makeDynHTTPMock("partner-sig", http.MethodGet, "partner.local",
+		"/v1/listings?apikey=K&ts=1766577600&sig=0123456789abcdef0123456789abcdef", "", "", `{"list":"ok"}`, recAt)
+	mBodySig := makeDynHTTPMock("body-url-sig", http.MethodPost, "mail.local", "/v1/signed-link", "application/json",
+		`{"link":"https://app.example.com/u/`+recU+`?sig=abcdef0123456789abcdef0123456789"}`, `{"bsig":"ok"}`, recAt)
+
+	// 7. XML with ISO-8859-1, HTML entity &nbsp;, and XML 1.1 fallback.
+	mXMLIso := makeDynHTTPMock("xml-iso", http.MethodPost, "pay.local", "/v1/soap-iso", "application/xml",
+		`<?xml version="1.0" encoding="ISO-8859-1"?><Payment><MsgId>`+recU+`</MsgId><Amount>100</Amount><Label>ok&nbsp;1</Label></Payment>`, `{"iso":"ok"}`, recAt)
+	mXML11 := makeDynHTTPMock("xml-11", http.MethodPost, "pay.local", "/v1/soap-11", "application/xml",
+		`<?xml version="1.1" encoding="windows-1252"?><Payment><MsgId>`+recU+`</MsgId></Payment>`, `{"x11":"ok"}`, recAt)
+
+	// 8. Echo: single-pass (no 23->24->25 chain) + valid JSON escaping.
+	mEchoChain := makeDynHTTPMock("echo-no-chain", http.MethodPost, "api.local", "/v1/echo-chain", "application/json",
+		`{"a":"Week of 23 December 2026","b":"Week of 24 December 2026"}`,
+		`{"first":"Week of 23 December 2026","second":"Week of 24 December 2026"}`, recAt)
+	mEchoEscape := makeDynHTTPMock("echo-json-escape", http.MethodPost, "api.local", "/v1/echo-esc", "application/json",
+		`{"note":"note-rec-initial-001"}`, `{"echoed":"note-rec-initial-001"}`, recAt)
+
+	// 9. Form body: unparseable ';' + dynamic map key items[<uuid>].
+	mFormSemi := makeDynHTTPMock("form-semi", http.MethodPost, "api.local", "/v1/form-semi", "application/x-www-form-urlencoded",
+		"a=1;b="+recU, `{"semi":"ok"}`, recAt)
+	mFormDynKey := makeDynHTTPMock("form-dynkey", http.MethodPost, "api.local", "/v1/form-dynkey", "application/x-www-form-urlencoded",
+		"alpha=one&items["+recU+"]=2", `{"dkey":"ok"}`, recAt)
+
+	mm := stageFilledDynamicMM(t, "tc-closed-reasons-values", []*models.Mock{
+		mMail, mSMSForm, mMailgun, mProm,
+		mCopyDyn, mCopyStatic,
+		mFrag, mSlack, mUserDyn, mUserStatic,
+		mAWSUnsignedJSON, mAWSUnsignedCSV, mBadJSON,
+		mPDFUpload,
+		mPartnerSig, mBodySig,
+		mXMLIso, mXML11,
+		mEchoChain, mEchoEscape,
+		mFormSemi, mFormDynKey,
+	}, recAt)
+
+	// Verify unclear whole-text serving (mail, SMS, multipart text, Prometheus):
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "mail.local", "/v1/sendgrid", "application/json",
+		`{"html":"<p>Order of 25 December 2026</p><a href=\"https://app.example.com/orders/`+liveU+`\">view</a>"}`, nil)); st != http.StatusOK || b != `{"mail":"ok"}` {
+		t.Fatalf("SendGrid HTML mail with date+link must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "sms.local", "/v1/messages", "application/x-www-form-urlencoded",
+		"To=%2B15550100&Body=Your+code+is+739104+or+open+https%3A%2F%2Fapp.example.com%2Fverify%3Ftoken%3D"+liveU, nil)); st != http.StatusOK || b != `{"sms":"ok"}` {
+		t.Fatalf("Twilio SMS form with OTP+link must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "mg.local", "/v3/messages", "multipart/form-data; boundary=mg-live",
+		liveMG.String(), nil)); st != http.StatusOK || b != `{"mg":"ok"}` {
+		t.Fatalf("Mailgun multipart OTP text must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "prom.local", "/metrics/job/batch", "text/plain",
+		"job_duration_seconds 3.61\n", nil)); st != http.StatusOK || b != `{"prom":"ok"}` {
+		t.Fatalf("Prometheus text/plain gauge must be served: status=%d body=%q", st, b)
+	}
+
+	// Verify X-Amz-Copy-Source dynamic key vs static key refusal:
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/bucket/final/"+liveU+".pdf", "", "",
+		map[string]string{"X-Amz-Copy-Source": "bucket/tmp/" + liveU + ".pdf?versionId=v1-" + liveU})); st != http.StatusOK || b != `{"etag":"`+liveU+`"}` {
+		t.Fatalf("S3 CopyObject with fresh UUID in X-Amz-Copy-Source must be served & echoed: status=%d body=%q", st, b)
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/bucket/fixed", "", "",
+		map[string]string{"X-Amz-Copy-Source": "/bucket/b"})); st == http.StatusOK {
+		t.Fatalf("S3 CopyObject static key /bucket/a -> /bucket/b must be refused, got 200")
+	}
+
+	// Verify URL fragments, multiline Slack message, and userinfo:
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "mail.local", "/v1/reset", "application/json",
+		`{"reset_url":"https://app.example.com/#/reset?token=`+liveU+`"}`, nil)); st != http.StatusOK || b != `{"frag":"ok"}` {
+		t.Fatalf("hash-routed URL fragment with fresh token must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "hooks.local", "/v1/slack", "application/json",
+		`{"text":"https://ci.example.com/builds/`+liveU+`\nBuild passed"}`, nil)); st != http.StatusOK || b != `{"slack":"ok"}` {
+		t.Fatalf("multiline Slack URL message must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/url-user-dyn", "application/json",
+		`{"url":"https://`+liveU+`@api.example.com/v1/hook"}`, nil)); st != http.StatusOK || b != `{"udyn":"ok"}` {
+		t.Fatalf("body URL with dynamic UUID userinfo must be served: status=%d body=%q", st, b)
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/url-user-static", "application/json",
+		`{"url":"https://bob@api.example.com/v1/hook"}`, nil)); st == http.StatusOK {
+		t.Fatalf("body URL with static userinfo alice -> bob must be refused, got 200")
+	}
+
+	// Verify unsigned-trailer aws-chunked JSON/CSV and unparseable JSON:
+	liveJSONPayload := fmt.Sprintf(`{"id":%q,"at":"2026-12-25T12:00:00Z"}`, liveU)
+	liveAWSJSON := fmt.Sprintf("%x\r\n%s\r\n0\r\nx-amz-checksum-crc32:bbbb==\r\n\r\n", len(liveJSONPayload), liveJSONPayload)
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/bucket/unsigned.json", "application/json",
+		liveAWSJSON, map[string]string{"Content-Encoding": "aws-chunked", "X-Amz-Content-Sha256": "STREAMING-UNSIGNED-PAYLOAD-TRAILER"})); st != http.StatusOK || b != `{"ujson":"ok"}` {
+		t.Fatalf("unsigned-trailer aws-chunked JSON upload must be served: status=%d body=%q", st, b)
+	}
+	liveCSVPayload := "ts,val\n2026-12-25T12:00:00Z,100\n"
+	liveAWSCSV := fmt.Sprintf("%x\r\n%s\r\n0\r\nx-amz-checksum-crc32:dddd==\r\n\r\n", len(liveCSVPayload), liveCSVPayload)
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/bucket/unsigned.csv", "text/csv",
+		liveAWSCSV, map[string]string{"Content-Encoding": "aws-chunked"})); st != http.StatusOK || b != `{"ucsv":"ok"}` {
+		t.Fatalf("unsigned-trailer aws-chunked CSV upload must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/raw-json", "application/json",
+		`{not-valid-json-2}`, nil)); st != http.StatusOK || b != `{"raw":"ok"}` {
+		t.Fatalf("unparseable JSON on both sides must be served as Unclear: status=%d body=%q", st, b)
+	}
+
+	// Verify multipart part Content-Length/MD5/Digest tolerance:
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "files.local", "/v1/invoices", pdfLiveCT, pdfLiveBody, nil)); st != http.StatusOK || b != `{"pdf":"ok"}` {
+		t.Fatalf("multipart PDF upload with differing part Content-Length/MD5/Digest must be served: status=%d body=%q", st, b)
+	}
+
+	// Verify plain sig query param and unchanged body-URL sig:
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "partner.local",
+		"/v1/listings?apikey=K&ts=1766664000&sig=fedcba9876543210fedcba9876543210", "", "", nil)); st != http.StatusOK || b != `{"list":"ok"}` {
+		t.Fatalf("partner API plain sig query param must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "mail.local", "/v1/signed-link", "application/json",
+		`{"link":"https://app.example.com/u/`+liveU+`?sig=abcdef0123456789abcdef0123456789"}`, nil)); st != http.StatusOK || b != `{"bsig":"ok"}` {
+		t.Fatalf("body URL with unchanged sig and fresh UUID path must be served: status=%d body=%q", st, b)
+	}
+
+	// Verify XML declared encodings, HTML entities, and XML 1.1 fallback:
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "pay.local", "/v1/soap-iso", "application/xml",
+		`<?xml version="1.0" encoding="ISO-8859-1"?><Payment><MsgId>`+liveU+`</MsgId><Amount>999</Amount><Label>ok&nbsp;1</Label></Payment>`, nil)); st == http.StatusOK {
+		t.Fatalf("ISO-8859-1 XML with changed business Amount must be refused, got 200")
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "pay.local", "/v1/soap-iso", "application/xml",
+		`<?xml version="1.0" encoding="ISO-8859-1"?><Payment><MsgId>`+liveU+`</MsgId><Amount>100</Amount><Label>ok&nbsp;1</Label></Payment>`, nil)); st != http.StatusOK || b != `{"iso":"ok"}` {
+		t.Fatalf("ISO-8859-1 XML with HTML entity and fresh MsgId must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "pay.local", "/v1/soap-11", "application/xml",
+		`<?xml version="1.1" encoding="windows-1252"?><Payment><MsgId>`+liveU+`</MsgId></Payment>`, nil)); st != http.StatusOK || b != `{"x11":"ok"}` {
+		t.Fatalf("XML 1.1 unparseable fallback must be served as Unclear: status=%d body=%q", st, b)
+	}
+
+	// Verify Echo single-pass (no chain) + JSON escaping:
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/echo-chain", "application/json",
+		`{"a":"Week of 24 December 2026","b":"Week of 25 December 2026"}`, nil)); st != http.StatusOK ||
+		b != `{"first":"Week of 24 December 2026","second":"Week of 25 December 2026"}` {
+		t.Fatalf("single-pass echo must not chain 23->24->25: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/echo-esc", "application/json",
+		`{"note":"line1\n\"quoted\"\\slash"}`, nil)); st != http.StatusOK || !json.Valid([]byte(b)) {
+		t.Fatalf("echo with quotes/backslash/newline must keep response valid JSON: status=%d body=%q", st, b)
+	}
+
+	// Verify Form unparseable ';' + dynamic map key:
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/form-semi", "application/x-www-form-urlencoded",
+		"a=1;b="+liveU, nil)); st != http.StatusOK || b != `{"semi":"ok"}` {
+		t.Fatalf("unparseable form with ';' must be served as Unclear: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/form-dynkey", "application/x-www-form-urlencoded",
+		"alpha=one&items["+liveU+"]=2", nil)); st != http.StatusOK || b != `{"dkey":"ok"}` {
+		t.Fatalf("form with dynamic key items[<uuid>] must be served: status=%d body=%q", st, b)
+	}
+
+	// Verify work-budget limit: 80 shuffled all-dynamic UUIDs (>4096 pairs):
+	// equal over limit = served without notice; proven diff before limit = refused;
+	// fresh shuffled over limit = served with notice.
+	buildDynList := func(seed int, currency string, reverse bool) string {
+		ids := make([]string, 80)
+		for i := 0; i < 80; i++ {
+			idx := i
+			if reverse {
+				idx = 79 - i
+			}
+			ids[i] = fmt.Sprintf("00000000-0000-4000-8000-%012x", seed+idx)
+		}
+		b, _ := json.Marshal(map[string]any{"currency": currency, "ids": ids})
+		return string(b)
+	}
+	rec80 := buildDynList(1000, "USD", false)
+	m80Eq := makeDynHTTPMock("dyn-80-eq", http.MethodPost, "api.local", "/v1/dyn80", "application/json", rec80, `{"d80":"eq"}`, recAt)
+	m80Fresh := makeDynHTTPMock("dyn-80-fresh", http.MethodPost, "api.local", "/v1/dyn80", "application/json", rec80, `{"d80":"fresh"}`, recAt.Add(time.Millisecond))
+	mmLim := stageFilledDynamicMM(t, "tc-work-limit-80", []*models.Mock{m80Eq, m80Fresh}, recAt)
+
+	beforeEq := logs.Len()
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmLim, makeRawReq(http.MethodPost, "api.local", "/v1/dyn80", "application/json", rec80, nil)); st != http.StatusOK || b != `{"d80":"eq"}` {
+		t.Fatalf("equal 80-item dynamic list must be served exact: status=%d body=%q", st, b)
+	}
+	if logs.Len() != beforeEq {
+		t.Fatalf("equal 80-item list must emit 0 notices, got %d", logs.Len()-beforeEq)
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mmLim, makeRawReq(http.MethodPost, "api.local", "/v1/dyn80", "application/json", buildDynList(2000, "EUR", true), nil)); st == http.StatusOK {
+		t.Fatalf("proven currency diff before 80-item array budget limit must be refused, got 200")
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmLim, makeRawReq(http.MethodPost, "api.local", "/v1/dyn80", "application/json", buildDynList(2000, "USD", true), nil)); st != http.StatusOK || b != `{"d80":"fresh"}` {
+		t.Fatalf("fresh shuffled 80-item list over pair budget must be served with notice: status=%d body=%q", st, b)
+	}
+}
+
+// TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual verifies the door
+// order through the real MockManager (ServeExactWorker + ServeExactTest):
+//  1. Recorded d1, d2 once each; GET d1, d1, d2 (path and query, sequential
+//     and parallel) -> answers 1, 1, 2 (d2 never stolen by repeat of d1).
+//  2. Recorded POST d1, d2 once each; POST d1, d1, d2 -> call 1 gets 1,
+//     call 2 is refused (502), and call 3 gets 2.
+//  3. Start-up recording equal to the live call + own look-alike (date, UUID,
+//     DynamoDB POST key), both with own unused and own already answered ->
+//     serves the start-up answer and keeps the own recording unused.
+func TestStrictHTTP_SelectionDoorOrderRepeatAndStartupEqual(t *testing.T) {
+	h := httpint.New(zap.NewNop())
+	recAt := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	t.Run("get_repeat_before_lookalike_path_and_query_seq_and_parallel", func(t *testing.T) {
+		for _, mode := range []string{"path", "query"} {
+			t.Run(mode, func(t *testing.T) {
+				u1, u2 := "/rates/2026-11-24", "/rates/2026-11-25"
+				if mode == "query" {
+					u1, u2 = "/rates?date=2026-11-24", "/rates?date=2026-11-25"
+				}
+				// Sequential: d1, d1, d2 -> 1, 1, 2.
+				m1 := makeDynHTTPMock("rate-1", http.MethodGet, "fx.local", u1, "", "", `{"rate":1}`, recAt)
+				m2 := makeDynHTTPMock("rate-2", http.MethodGet, "fx.local", u2, "", "", `{"rate":2}`, recAt.Add(time.Millisecond))
+				mm := stageFilledDynamicMM(t, "tc-repeat-seq-"+mode, []*models.Mock{m1, m2}, recAt)
+
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "fx.local", u1, "", "", nil)); st != http.StatusOK || b != `{"rate":1}` {
+					t.Fatalf("call 1 (d1): status=%d body=%q", st, b)
+				}
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "fx.local", u1, "", "", nil)); st != http.StatusOK || b != `{"rate":1}` {
+					t.Fatalf("call 2 (repeat d1) must get answer 1, not steal d2: status=%d body=%q", st, b)
+				}
+				if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "fx.local", u2, "", "", nil)); st != http.StatusOK || b != `{"rate":2}` {
+					t.Fatalf("call 3 (d2) must get answer 2: status=%d body=%q", st, b)
+				}
+
+				// Parallel: d1, d1, d2 concurrently -> answers {1, 1, 2}.
+				mp1 := makeDynHTTPMock("rate-p1", http.MethodGet, "fx.local", u1, "", "", `{"rate":1}`, recAt)
+				mp2 := makeDynHTTPMock("rate-p2", http.MethodGet, "fx.local", u2, "", "", `{"rate":2}`, recAt.Add(time.Millisecond))
+				mmP := stageFilledDynamicMM(t, "tc-repeat-par-"+mode, []*models.Mock{mp1, mp2}, recAt)
+				// Warm first d1 call, then race repeat d1 + d2 concurrently.
+				if st, b, _ := sendDynamicRawHTTP(t, h, mmP, makeRawReq(http.MethodGet, "fx.local", u1, "", "", nil)); st != http.StatusOK || b != `{"rate":1}` {
+					t.Fatalf("parallel warm d1: status=%d body=%q", st, b)
+				}
+				var wg sync.WaitGroup
+				var sA, sB int
+				var bA, bB string
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					sA, bA, _ = sendDynamicRawHTTP(t, h, mmP, makeRawReq(http.MethodGet, "fx.local", u1, "", "", nil))
+				}()
+				go func() {
+					defer wg.Done()
+					sB, bB, _ = sendDynamicRawHTTP(t, h, mmP, makeRawReq(http.MethodGet, "fx.local", u2, "", "", nil))
+				}()
+				wg.Wait()
+				if sA != http.StatusOK || bA != `{"rate":1}` {
+					t.Fatalf("parallel repeat d1: status=%d body=%q, want 200 rate:1", sA, bA)
+				}
+				if sB != http.StatusOK || bB != `{"rate":2}` {
+					t.Fatalf("parallel d2: status=%d body=%q, want 200 rate:2", sB, bB)
+				}
+			})
+		}
+	})
+
+	t.Run("post_repeat_refused_and_lookalike_stays_unspent", func(t *testing.T) {
+		m1 := makeDynHTTPMock("post-d1", http.MethodPost, "fx.local", "/search", "application/json", `{"date":"2026-11-24"}`, `{"res":1}`, recAt)
+		m2 := makeDynHTTPMock("post-d2", http.MethodPost, "fx.local", "/search", "application/json", `{"date":"2026-11-25"}`, `{"res":2}`, recAt.Add(time.Millisecond))
+		mm := stageFilledDynamicMM(t, "tc-repeat-post", []*models.Mock{m1, m2}, recAt)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "fx.local", "/search", "application/json", `{"date":"2026-11-24"}`, nil)); st != http.StatusOK || b != `{"res":1}` {
+			t.Fatalf("POST call 1 (d1): status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "fx.local", "/search", "application/json", `{"date":"2026-11-24"}`, nil)); st == http.StatusOK {
+			t.Fatalf("POST call 2 (repeat d1) must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "fx.local", "/search", "application/json", `{"date":"2026-11-25"}`, nil)); st != http.StatusOK || b != `{"res":2}` {
+			t.Fatalf("POST call 3 (d2) must still get answer 2: status=%d body=%q", st, b)
+		}
+	})
+
+	t.Run("startup_equal_beats_own_lookalike_unused_and_answered", func(t *testing.T) {
+		const uuidA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		const uuidB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		type startupCase struct {
+			name     string
+			method   string
+			urlA     string
+			urlB     string
+			ct       string
+			bodyA    string
+			bodyB    string
+			seedResp string
+		}
+		cases := []startupCase{
+			{
+				name:   "date_query",
+				method: http.MethodGet,
+				urlA:   "/rates?date=2026-11-24",
+				urlB:   "/rates?date=2026-11-25",
+			},
+			{
+				name:     "server_uuid",
+				method:   http.MethodGet,
+				urlA:     "/v1/settings?tenant=" + uuidA,
+				urlB:     "/v1/settings?tenant=" + uuidB,
+				seedResp: `{"tenants":[` + fmt.Sprintf("%q,%q", uuidA, uuidB) + `]}`,
+			},
+			{
+				name:   "dynamodb_getitem_post",
+				method: http.MethodPost,
+				urlA:   "/",
+				urlB:   "/",
+				ct:     "application/json",
+				bodyA:  `{"TableName":"cfg","Key":{"pk":{"S":"2026-11-24"}}}`,
+				bodyB:  `{"TableName":"cfg","Key":{"pk":{"S":"2026-11-25"}}}`,
+			},
+		}
+		for _, tc := range cases {
+			for _, ownAnsweredFirst := range []bool{false, true} {
+				subName := tc.name + "_unused"
+				if ownAnsweredFirst {
+					subName = tc.name + "_answered"
+				}
+				t.Run(subName, func(t *testing.T) {
+					mm := NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.ResetForReplaySession()
+					mm.ArmSetFence()
+					mStartup := makeDynHTTPMock("startup-eq", tc.method, "svc.local", tc.urlA, tc.ct, tc.bodyA, `{"from":"startup"}`, recAt.Add(-time.Minute))
+					mOwn := makeDynHTTPMock("own-lookalike", tc.method, "svc.local", tc.urlB, tc.ct, tc.bodyB, `{"from":"own"}`, recAt)
+					var workerMocks []*models.Mock
+					var workerNames []string
+					if tc.seedResp != "" {
+						mSeed := makeDynHTTPMock("seed-uuids", http.MethodGet, "svc.local", "/v1/seed", "", "", tc.seedResp, recAt.Add(-2*time.Minute))
+						workerMocks = append(workerMocks, mSeed)
+						workerNames = append(workerNames, mSeed.Name)
+					}
+					workerMocks = append(workerMocks, mStartup)
+					workerNames = append(workerNames, mStartup.Name)
+					all := append(append([]*models.Mock(nil), workerMocks...), mOwn)
+					mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+						for _, m := range all {
+							mc := m
+							if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+								break
+							}
+						}
+						return nil
+					})
+					mm.SetMocksWithWindow([]*models.Mock{mOwn}, workerMocks, models.BaseTime, recAt.Add(time.Hour))
+					mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-startup-eq-" + subName, Start: recAt.Add(-time.Second), End: recAt.Add(time.Hour)}})
+					mm.ServeExactWorker(workerNames)
+					mm.ServeExactTest("tc-startup-eq-"+subName, []*models.Mock{mOwn})
+
+					if ownAnsweredFirst {
+						if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(tc.method, "svc.local", tc.urlB, tc.ct, tc.bodyB, nil)); st != http.StatusOK || b != `{"from":"own"}` {
+							t.Fatalf("own call first: status=%d body=%q", st, b)
+						}
+					}
+					// Refresh matching the start-up recording MUST get the start-up answer!
+					if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(tc.method, "svc.local", tc.urlA, tc.ct, tc.bodyA, nil)); st != http.StatusOK || b != `{"from":"startup"}` {
+						t.Fatalf("equal start-up refresh must get startup answer (not own look-alike or 502): status=%d body=%q", st, b)
+					}
+					if !ownAnsweredFirst {
+						// Own look-alike MUST still be unspent and serve its own call!
+						if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(tc.method, "svc.local", tc.urlB, tc.ct, tc.bodyB, nil)); st != http.StatusOK || b != `{"from":"own"}` {
+							t.Fatalf("own look-alike must remain unused and answer its own call: status=%d body=%q", st, b)
+						}
+					}
+				})
+			}
+		}
+	})
+}

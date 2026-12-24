@@ -1021,6 +1021,63 @@ func shouldEchoDynamicKind(fieldPath string, kind dynamicval.Kind) bool {
 	return !dynamicval.IsCredentialFieldName(fieldPath)
 }
 
+type dynOutcomeKind uint8
+
+const (
+	dynSame dynOutcomeKind = iota
+	dynAppMade
+	dynUnclear
+	dynDifferent
+)
+
+// dynRefusalReason is the closed set of reasons HTTP's dynamic judge may
+// refuse a candidate. Every other condition (parse error, size limit, budget
+// exhausted outside a pair probe, unknown encoding or framing, length drift)
+// resolves to dynUnclear (served in recorded order, one notice).
+type dynRefusalReason uint8
+
+const (
+	refuseNone dynRefusalReason = iota
+	refuseMethod
+	refusePathShape
+	refuseMissingOrExtraKey
+	refuseItemCount
+	refuseMeaningHeader
+	refuseDynamicValDifferent
+)
+
+func (r dynRefusalReason) String() string {
+	switch r {
+	case refuseMethod:
+		return "method"
+	case refusePathShape:
+		return "path_shape"
+	case refuseMissingOrExtraKey:
+		return "missing_or_extra_key"
+	case refuseItemCount:
+		return "item_count"
+	case refuseMeaningHeader:
+		return "meaning_header"
+	case refuseDynamicValDifferent:
+		return "dynamicval_different"
+	default:
+		return "none"
+	}
+}
+
+type dynJudgeResult struct {
+	kind   dynOutcomeKind
+	reason dynRefusalReason
+	place  string
+}
+
+func judgeDifferent(reason dynRefusalReason, place string) dynJudgeResult {
+	if reason == refuseNone {
+		panic("http dynamic judge: refusal without a closed reason")
+	}
+	return dynJudgeResult{kind: dynDifferent, reason: reason, place: place}
+}
+
 type dynamicEvalState struct {
 	ctx              context.Context
 	allowUnclear     bool
@@ -1038,6 +1095,24 @@ type dynamicEvalState struct {
 	anyUnclear       bool
 	unclearField     string
 	unclearReason    string
+	refusalReason    dynRefusalReason
+	refusalPlace     string
+}
+
+// refuse is the sole refusal constructor for HTTP's dynamic value judge.
+func (s *dynamicEvalState) refuse(reason dynRefusalReason, place string) bool {
+	res := judgeDifferent(reason, place)
+	if s.refusalReason == refuseNone {
+		s.refusalReason = res.reason
+		s.refusalPlace = res.place
+	}
+	return false
+}
+
+func (s *dynamicEvalState) markUnclear(place, why string) bool {
+	s.noteUnclear(place, why)
+	s.addField(place, "unclear")
+	return true
 }
 
 func (s *dynamicEvalState) addPair(recVal, liveVal string) {
@@ -1085,12 +1160,15 @@ func (s *dynamicEvalState) noteUnclear(field, reason string) {
 // evalValuePair evaluates a single (recVal, liveVal) pair against per-test
 // bindings first, then dynamicval.MatchFieldValueVerdict and MatchURL.
 func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
-	if recVal == "" || liveVal == "" || recVal == liveVal {
-		return false
+	if recVal == liveVal {
+		return true
+	}
+	if recVal == "" || liveVal == "" {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	bound, conflict := bindings.lookup(recVal, liveVal)
 	if conflict {
-		return false
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	if bindings.hasLive(liveVal) {
 		s.anyLiveBound = true
@@ -1107,11 +1185,6 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
 		return s.evalURLValue(fieldPath, recVal, liveVal, opts, bindings)
 	}
-	// Inside an unordered list/key pair probe, hitting dynamicval's value
-	// length cap means the pair check could not complete -> no pair.
-	if s.inPairProbe && (len(recVal) > dynamicval.MaxJWTLen || len(liveVal) > dynamicval.MaxJWTLen) {
-		return false
-	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
 	case dynamicval.VerdictAppMinted:
@@ -1122,8 +1195,8 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		return true
 	case dynamicval.VerdictUnclear:
 		// Structure rule 1: JSON vs plain text is a structure mismatch and is
-		// always refused; stringified JSON on BOTH sides unwraps up to depth 4
-		// so object/array structure and leaf fields are validated strictly.
+		// refused; stringified JSON on BOTH sides unwraps up to depth 4 so
+		// object/array structure and leaf fields are validated strictly.
 		trimmedRec, trimmedLive := strings.TrimSpace(recVal), strings.TrimSpace(liveVal)
 		recLooksJSON := strings.HasPrefix(trimmedRec, "{") || strings.HasPrefix(trimmedRec, "[")
 		liveLooksJSON := strings.HasPrefix(trimmedLive, "{") || strings.HasPrefix(trimmedLive, "[")
@@ -1132,7 +1205,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 				rv, rok := decodeJSONDoc([]byte(trimmedRec))
 				lv, lok := decodeJSONDoc([]byte(trimmedLive))
 				if rok != lok {
-					return false
+					return s.refuse(refusePathShape, fieldPath)
 				}
 				if rok && lok {
 					s.nestedJSONDepth++
@@ -1145,39 +1218,37 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 					}
 					return ok
 				}
-			} else if s.inPairProbe {
-				// Hitting the nested-JSON depth cap inside a pair check means
-				// the elements were not fully compared -> no pair.
-				return false
+			} else {
+				if !s.allowUnclear {
+					return false
+				}
+				return s.markUnclear(fieldPath, "nested JSON depth limit reached")
 			}
 		}
 		// Structure rule 2: redacted placeholder on the differing field itself
-		// or unclear disabled on this evaluation pass stays refused.
-		if !s.allowUnclear || isRedactedPlaceholderValue(recVal, s.redactedNoise) {
+		// stays refused; unclear disabled inside a non-unclear probe returns no match.
+		if !s.allowUnclear {
 			return false
 		}
-		// Structure rule 3: multi-token/HTML text carrying embedded URLs
-		// validates each embedded URL structure (scheme/host/query params)
-		// via evalTokenizedText -> evalURLValue.
+		if isRedactedPlaceholderValue(recVal, s.redactedNoise) {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
+		// Whole text called Unclear by dynamicval stays Unclear: walk tokens
+		// ONLY to validate embedded URLs (where a Different inside an embedded
+		// URL may refuse) and to harvest app-made echo pairs.
 		if !s.inNestedText &&
-			(strings.Contains(recVal, "http://") || strings.Contains(recVal, "https://")) &&
-			(strings.Contains(liveVal, "http://") || strings.Contains(liveVal, "https://")) &&
 			strings.ContainsAny(recVal, " \t\r\n<>\"'") && strings.ContainsAny(liveVal, " \t\r\n<>\"'") {
 			if len(recVal) > maxDynamicTextBytes || len(liveVal) > maxDynamicTextBytes {
-				if s.inPairProbe {
-					return false
-				}
-			} else {
-				s.inNestedText = true
-				ok := s.evalTokenizedText(fieldPath, recVal, liveVal, opts, bindings)
-				s.inNestedText = false
-				return ok
+				return s.markUnclear(fieldPath, "text value exceeds dynamic comparison size limit")
 			}
+			s.inNestedText = true
+			ok := s.scanUnclearTextForURLsAndEchoes(fieldPath, recVal, liveVal, reason, opts, bindings)
+			s.inNestedText = false
+			return ok
 		}
-		// Trust dynamicval's VerdictUnclear directly (no custom post-dynamicval
-		// value filter): serve with one per-set notice. Never record UNCLEAR
-		// pairs into per-test bindings so look-alike calls (e.g. "1ms"->"2ms"
-		// then "1ms"->"3ms") never conflict; only long (>=12-byte) non-secret
+		// Trust dynamicval's VerdictUnclear directly: serve with one per-set
+		// notice. Never record Unclear pairs into per-test bindings so
+		// look-alike calls never conflict; only long (>=12-byte) non-secret
 		// unclear tokens may echo on whole-token boundaries.
 		s.noteUnclear(fieldPath, reason)
 		if len(recVal) >= 12 &&
@@ -1190,10 +1261,8 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		s.addField(fieldPath, recVal)
 		return true
 	default:
-		// Never override dynamicval's VerdictDifferent (which catches Rule-1
-		// known server-answer tokens up to 256 KiB, plain-word diffs, and
-		// business number diffs).
-		return false
+		// Never override dynamicval's VerdictDifferent.
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 }
 
@@ -1208,73 +1277,99 @@ func evalCandidateDynamicDiffs(
 	opts dynamicval.Options,
 	bindings dynamicBindingSnapshot,
 ) (dynamicMatchCandidate, bool) {
+	cand, res := evalCandidateDynamicDiffsWithResult(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
+	return cand, res.kind == dynSame || res.kind == dynAppMade || res.kind == dynUnclear
+}
+
+func evalCandidateDynamicDiffsWithResult(
+	ctx context.Context,
+	input *req,
+	livePath, liveRawQuery string,
+	liveQuery url.Values,
+	m *models.Mock,
+	n strictNoise,
+	diffs []strictField,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+) (dynamicMatchCandidate, dynJudgeResult) {
 	piiSlots := 0
 	if mockMadeWithPIIMasking(m) {
 		piiSlots = 1
 	}
 	st := dynamicEvalState{ctx: ctx, allowUnclear: true, redactedNoise: m.Noise, piiMaskSlotsLeft: piiSlots}
+	refusalRes := func(fallback dynRefusalReason, place string) (dynamicMatchCandidate, dynJudgeResult) {
+		if st.refusalReason != refuseNone {
+			return dynamicMatchCandidate{}, judgeDifferent(st.refusalReason, st.refusalPlace)
+		}
+		return dynamicMatchCandidate{}, judgeDifferent(fallback, place)
+	}
 	var queryDiffs []strictField
 	var bodyDiffs []strictField
 	needRawBodyEval := false
 
 	for _, f := range diffs {
-		// Never bypass user keploy.yml pattern refusals, learned clock
-		// refusals, semantic/SigV4/RequestMeaningHeader refusals, missing or
-		// extra headers, or type changes. Added/removed JSON body keys route to
-		// evalRawBody so equal-count dynamic object keys (e.g. map keyed by
-		// fresh UUIDs) can match while missing/extra or static-renamed keys
-		// remain strictly refused.
-		if f.pattern != nil || f.clock || f.why != "" {
-			return dynamicMatchCandidate{}, false
-		}
 		path := f.diff.Path
+		if f.pattern != nil || f.clock || f.why != "" {
+			if strings.HasPrefix(path, "header.") {
+				return refusalRes(refuseMeaningHeader, path)
+			}
+			return refusalRes(refuseDynamicValDifferent, path)
+		}
 		if f.diff.Kind != models.DiffKindValueChanged {
 			if (f.diff.Kind == models.DiffKindMissingInLive || f.diff.Kind == models.DiffKindMissingInMock) && strings.HasPrefix(path, "body.") {
 				needRawBodyEval = true
 				continue
 			}
-			return dynamicMatchCandidate{}, false
+			return refusalRes(refuseMissingOrExtraKey, path)
 		}
 		switch {
-		case path == "method" || path == "destination" || path == "host" || path == "container":
-			return dynamicMatchCandidate{}, false
+		case path == "method":
+			return refusalRes(refuseMethod, path)
+		case path == "destination" || path == "host" || path == "container":
+			return refusalRes(refusePathShape, path)
 		case strings.HasPrefix(path, "header."):
-			// Under the shared header rule, only RequestMeaningHeaders and
-			// guarded headers emit strictDiff entries; never bypass them.
-			return dynamicMatchCandidate{}, false
+			if strings.EqualFold(path, "header.x-amz-copy-source") {
+				recCS := headerValue(m.Spec.HTTPReq.Header, "X-Amz-Copy-Source")
+				liveCS := input.header.Get("X-Amz-Copy-Source")
+				if !st.evalCopySourceHeader(ctx, recCS, liveCS, opts, bindings) {
+					return refusalRes(refuseDynamicValDifferent, path)
+				}
+				continue
+			}
+			// The remaining request-meaning headers and guarded headers stay equal-only.
+			return refusalRes(refuseMeaningHeader, path)
 		case path == "path":
 			recPath, _ := recordedStrictURL(m)
 			k := newStrictKnown(m, n, nil)
 			k.envCtx = ctx
 			if !st.evalPathSegmentsWithKnown(ctx, recPath, livePath, &k, opts, bindings) {
-				return dynamicMatchCandidate{}, false
+				return refusalRes(refusePathShape, path)
 			}
 		case strings.HasPrefix(path, "query."):
 			queryDiffs = append(queryDiffs, f)
 		case path == "body":
 			needRawBodyEval = true
 		case strings.HasPrefix(path, "body."):
-			if f.diff.Expected == "" && f.diff.Actual == "" {
+			if (f.diff.Expected == "" && f.diff.Actual == "") ||
+				strings.Contains(path, "[") ||
+				isMultipartMediaType(mediaTypeKey(headerValue(m.Spec.HTTPReq.Header, "Content-Type"))) {
 				needRawBodyEval = true
 			} else {
 				bodyDiffs = append(bodyDiffs, f)
 			}
 		default:
-			return dynamicMatchCandidate{}, false
+			return refusalRes(refusePathShape, path)
 		}
 	}
 
 	if len(queryDiffs) > 0 {
 		if !st.evalQueryDiffs(m, liveRawQuery, liveQuery, queryDiffs, n.url, opts, bindings) {
-			return dynamicMatchCandidate{}, false
+			return refusalRes(refuseDynamicValDifferent, queryDiffs[0].diff.Path)
 		}
 	}
 
-	// Always validate already-decoded bodyDiffs BEFORE any raw-body fallback
-	// so a decoded business-value refusal (e.g. amount: 100 -> 999 on a > 1 MiB
-	// JSON body that also has an array diff) is never discarded. When
-	// needRawBodyEval is also true, pre-validate bodyDiffs on a scratch copy so
-	// fields and boundHits are not double-counted when evalRawBody runs.
+	// Validate already-decoded bodyDiffs BEFORE any raw-body fallback so a
+	// decoded business-value refusal on a > 1 MiB JSON body is never dropped.
 	if len(bodyDiffs) > 0 {
 		target := &st
 		var scratch dynamicEvalState
@@ -1284,16 +1379,13 @@ func evalCandidateDynamicDiffs(
 		}
 		for _, f := range bodyDiffs {
 			if strings.HasSuffix(f.diff.Expected, " elements") && strings.HasSuffix(f.diff.Actual, " elements") {
-				return dynamicMatchCandidate{}, false
-			}
-			if strings.HasSuffix(f.diff.Path, ".path") && strings.HasPrefix(f.diff.Expected, "/") && strings.HasPrefix(f.diff.Actual, "/") {
-				if !target.evalPathSegments(ctx, f.diff.Expected, f.diff.Actual, opts, bindings) {
-					return dynamicMatchCandidate{}, false
-				}
-				continue
+				return dynamicMatchCandidate{}, judgeDifferent(refuseItemCount, f.diff.Path)
 			}
 			if !target.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
-				return dynamicMatchCandidate{}, false
+				if target.refusalReason != refuseNone {
+					return dynamicMatchCandidate{}, judgeDifferent(target.refusalReason, target.refusalPlace)
+				}
+				return dynamicMatchCandidate{}, judgeDifferent(refuseDynamicValDifferent, f.diff.Path)
 			}
 		}
 	}
@@ -1302,12 +1394,16 @@ func evalCandidateDynamicDiffs(
 		k := newStrictKnown(m, n, nil)
 		k.envCtx = ctx
 		if !st.evalRawBody(m.Spec.HTTPReq, input, &k, opts, bindings) {
-			return dynamicMatchCandidate{}, false
+			return refusalRes(refuseDynamicValDifferent, "body")
 		}
 	}
 
 	if len(st.fields) == 0 {
-		return dynamicMatchCandidate{}, false
+		return dynamicMatchCandidate{}, dynJudgeResult{kind: dynSame}
+	}
+	kind := dynAppMade
+	if st.anyUnclear {
+		kind = dynUnclear
 	}
 	return dynamicMatchCandidate{
 		mock:          m,
@@ -1319,7 +1415,50 @@ func evalCandidateDynamicDiffs(
 		anyUnclear:    st.anyUnclear,
 		unclearField:  st.unclearField,
 		unclearReason: st.unclearReason,
-	}, true
+	}, dynJudgeResult{kind: kind}
+}
+
+// evalCopySourceHeader evaluates an S3 X-Amz-Copy-Source header like a URL
+// path plus optional query (e.g. ?versionId=...) using dynamicval so moves
+// from tmp/<uuid>.pdf to final/<uuid>.pdf are served while static key swaps
+// (/bucket/a -> /bucket/b) remain refused by dynamicval.VerdictDifferent.
+func (s *dynamicEvalState) evalCopySourceHeader(ctx context.Context, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if recVal == liveVal {
+		return true
+	}
+	if recVal == "" || liveVal == "" {
+		return s.refuse(refuseMeaningHeader, "header.x-amz-copy-source")
+	}
+	splitPathQuery := func(v string) (string, string) {
+		if q := strings.IndexByte(v, '?'); q >= 0 {
+			return v[:q], v[q+1:]
+		}
+		return v, ""
+	}
+	rPath, rRawQ := splitPathQuery(recVal)
+	lPath, lRawQ := splitPathQuery(liveVal)
+	if decR, err := url.PathUnescape(rPath); err == nil {
+		rPath = decR
+	}
+	if decL, err := url.PathUnescape(lPath); err == nil {
+		lPath = decL
+	}
+	if rPath != lPath {
+		if !s.evalPathSegmentsAt(ctx, "header.x-amz-copy-source", rPath, lPath, nil, opts, bindings) {
+			return false
+		}
+	}
+	if rRawQ != lRawQ {
+		rq, rerr := url.ParseQuery(rRawQ)
+		lq, lerr := url.ParseQuery(lRawQ)
+		if rerr != nil || lerr != nil {
+			return s.markUnclear("header.x-amz-copy-source.query", "unparseable copy-source query")
+		}
+		if !s.evalURLQueryMap("header.x-amz-copy-source.query", rq, lq, opts, bindings) {
+			return false
+		}
+	}
+	return true
 }
 
 func recordedRawQuery(r *models.HTTPReq) string {
@@ -1393,27 +1532,23 @@ func (s *dynamicEvalState) evalQueryDiffs(
 	if liveRaw == "" && len(liveQuery) > 0 {
 		liveRaw = liveQuery.Encode()
 	}
-	// Refuse a lone signing signature (AWS X-Amz-Signature, GCS X-Goog-Signature,
-	// or Azure SAS sig) without accompanying signing parameters.
+	// Refuse a lone cloud signing signature (AWS X-Amz-Signature or GCS
+	// X-Goog-Signature) without accompanying signing parameters. Plain "sig"
+	// without SAS companions is judged by dynamicval like any other parameter.
 	hasSigParam := false
 	hasSigningPair := hasPresignedQueryParams(liveQuery)
 	for _, f := range queryDiffs {
 		lp := strings.ToLower(f.diff.Path)
-		if lp == "query.x-amz-signature" || lp == "query.x-goog-signature" || lp == "query.sig" {
+		if lp == "query.x-amz-signature" || lp == "query.x-goog-signature" {
 			hasSigParam = true
 			break
 		}
 	}
 	if hasSigParam && !hasSigningPair {
-		return false
+		return s.refuse(refuseDynamicValDifferent, "query.signature")
 	}
 	// Invoke dynamicval.MatchQuery only when the query actually carries
 	// presigned signing parameters (AWS SigV4, GCS X-Goog-*, Azure SAS).
-	// When presigned parameters are present and MatchQuery rejects the query
-	// (e.g. structural region/skoid/expires mismatch), refuse immediately rather
-	// than falling through to per-field evaluation. Non-presigned queries go
-	// through per-field evalValuePair so per-test bindings are enforced and
-	// timestamps/JWTs are never echoed.
 	if recRaw != "" && liveRaw != "" && hasPresignedQueryParams(liveQuery) {
 		if kind, ok := dynamicval.MatchQuery(recRaw, liveRaw, opts); ok && kind != dynamicval.KindNone {
 			for _, f := range queryDiffs {
@@ -1427,7 +1562,7 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			}
 			return true
 		}
-		return false
+		return s.refuse(refuseDynamicValDifferent, "query")
 	}
 	_, recQuery := recordedStrictURL(m)
 	for _, f := range queryDiffs {
@@ -1444,19 +1579,16 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			lp == "query.x-goog-expires" ||
 			lp == "query.x-goog-algorithm" ||
 			lp == "query.x-goog-signedheaders" ||
-			lp == "query.sig" ||
 			lp == "query.skoid" ||
 			lp == "query.sktid" {
-			// A lone signing signature or structural presigned credential/expires
-			// mismatch must never bypass signature verification.
-			return false
+			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
 		qKey := strings.TrimPrefix(f.diff.Path, "query.")
 		recVals := recQuery[qKey]
 		liveVals := liveQuery[qKey]
 		if len(recVals) > 0 || len(liveVals) > 0 {
 			if len(recVals) != len(liveVals) {
-				return false
+				return s.refuse(refuseItemCount, f.diff.Path)
 			}
 			if len(recVals) > 1 {
 				if !s.evalMultiValueQueryParam(f.diff.Path, recVals, liveVals, urlNoise, opts, bindings) {
@@ -1466,11 +1598,13 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			}
 		}
 		if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
-			return false
+			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
 		if !s.evalValuePair(f.diff.Path, f.diff.Expected, f.diff.Actual, opts, bindings) {
 			if len(queryDiffs) == 1 && s.piiMaskSlotsLeft > 0 && !hasSigParam && f.diff.Expected != "" && f.diff.Actual != "" && len(liveQuery[qKey]) == 1 {
 				s.piiMaskSlotsLeft--
+				s.refusalReason = refuseNone
+				s.refusalPlace = ""
 				s.noteUnclear(f.diff.Path, "PII-masked query parameter differs")
 				s.addField(f.diff.Path, f.diff.Expected)
 				continue
@@ -1512,7 +1646,7 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 	bindings dynamicBindingSnapshot,
 ) bool {
 	if len(recVals) != len(liveVals) {
-		return false
+		return s.refuse(refuseItemCount, fieldPath)
 	}
 	liveCount := make(map[string]int, len(liveVals))
 	for _, v := range liveVals {
@@ -1538,12 +1672,15 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 		}
 		liveRem = append(liveRem, lv)
 	}
-	if len(recRem) == 0 || len(recRem) != len(liveRem) {
-		return len(recRem) == 0 && len(liveRem) == 0
+	if len(recRem) == 0 && len(liveRem) == 0 {
+		return true
+	}
+	if len(recRem) != len(liveRem) {
+		return s.refuse(refuseItemCount, fieldPath)
 	}
 	if len(recRem) == 1 {
 		if urlNoiseClassMismatch(urlNoise, recRem[0], liveRem[0]) {
-			return false
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 		if sameURLNoiseClass(urlNoise, recRem[0], liveRem[0]) {
 			s.addField(fieldPath, recRem[0])
@@ -1553,7 +1690,7 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 	}
 	bothHavePlainWord := stringSliceHasPlainWord(recRem) && stringSliceHasPlainWord(liveRem)
 	canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
-	matchedEdges, ok := matchBipartiteOutcomes(len(recRem), len(liveRem), func(ri, lj int) dynMatchOutcome {
+	matchedEdges, status := matchBipartiteOutcomes(len(recRem), len(liveRem), func(ri, lj int) dynMatchOutcome {
 		if urlNoiseClassMismatch(urlNoise, recRem[ri], liveRem[lj]) {
 			return dynMatchOutcome{}
 		}
@@ -1586,8 +1723,14 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 			dynDiffs:           len(probe.fields),
 		}
 	}, canceled)
-	if !ok {
-		return false
+	if status == bipartiteBudget {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(fieldPath, "multi-value query comparison budget reached")
+	}
+	if status != bipartiteMatched {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	for ri := range recRem {
 		lj := matchedEdges[ri].liveIdx
@@ -1615,14 +1758,18 @@ func sameURLNoiseClass(urlNoise []*regexp.Regexp, recVal, liveVal string) bool {
 }
 
 func (s *dynamicEvalState) evalPathSegments(ctx context.Context, recPath, livePath string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
-	return s.evalPathSegmentsWithKnown(ctx, recPath, livePath, nil, opts, bindings)
+	return s.evalPathSegmentsAt(ctx, "path", recPath, livePath, nil, opts, bindings)
 }
 
 func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPath, livePath string, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	return s.evalPathSegmentsAt(ctx, "path", recPath, livePath, k, opts, bindings)
+}
+
+func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, recPath, livePath string, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	recSegs := strings.Split(recPath, "/")
 	liveSegs := strings.Split(livePath, "/")
 	if len(recSegs) != len(liveSegs) {
-		return false
+		return s.refuse(refusePathShape, fieldPath)
 	}
 	var recURLPath, liveURLPath urlPath
 	var read pathReadings
@@ -1632,11 +1779,8 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 		read = k.pathReadings(recURLPath)
 	}
 	if k != nil && urlNoiseClassMismatch(k.n.url, recPath, livePath) {
-		return false
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
-	// Count total differing path segments first so PII-masked single-slot
-	// tolerance only ever applies when at most one path segment differs
-	// (matching strict_masked_path.go's single-segment rule).
 	totalPathDiffs := 0
 	for i := range recSegs {
 		if recSegs[i] != liveSegs[i] {
@@ -1653,7 +1797,7 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 			continue
 		}
 		if recSegs[i] == "" || liveSegs[i] == "" {
-			return false
+			return s.refuse(refusePathShape, fieldPath)
 		}
 		if _, envOK := envrewrite.MatchValue(ctx, recSegs[i], liveSegs[i]); envOK {
 			continue
@@ -1664,13 +1808,15 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 			}
 		}
 		if k != nil && urlNoiseClassMismatch(k.n.url, recSegs[i], liveSegs[i]) {
-			return false
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
-		if !s.evalDynamicSegment("path", recSegs[i], liveSegs[i], opts, bindings) {
+		if !s.evalDynamicSegment(fieldPath, recSegs[i], liveSegs[i], opts, bindings) {
 			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 {
 				s.piiMaskSlotsLeft--
-				s.noteUnclear("path", "PII-masked path segment differs")
-				s.addField("path", recSegs[i])
+				s.refusalReason = refuseNone
+				s.refusalPlace = ""
+				s.noteUnclear(fieldPath, "PII-masked path segment differs")
+				s.addField(fieldPath, recSegs[i])
 				matchedAny = true
 				continue
 			}
@@ -1688,7 +1834,7 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 // VerdictDifferent.
 func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	if bound, conflict := bindings.lookup(recSeg, liveSeg); conflict {
-		return false
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	} else if bound {
 		s.boundHits++
 		s.anyLiveBound = true
@@ -1702,27 +1848,21 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
 		return s.evalURLValue(fieldPath, recSeg, liveSeg, opts, bindings)
 	}
-	// Always ask dynamicval about the FULL segment first so Rule 1 known-value
-	// and earlier-answer refusals apply to prefixed non-UUID tokens and plain
-	// words/numbers are refused before any affix stripping. Only promote
-	// VerdictUnclear -> VerdictAppMinted via matching affix stripping (e.g.
-	// /s3/<uuid>.zip, /logs/2026-12-24.json, /tables/app_events_20261224),
-	// never turning VerdictDifferent into a serve or VerdictUnclear into a
-	// false refusal.
 	fullOpts := opts
 	fullOpts.FieldName = fieldPath
 	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
 	if fullVerdict == dynamicval.VerdictDifferent {
-		return false
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
-	if fullVerdict == dynamicval.VerdictUnclear {
+	if fullVerdict == dynamicval.VerdictAppMinted || fullVerdict == dynamicval.VerdictUnclear {
 		recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg)
 		if stripped && recCore != "" && liveCore != "" && recCore != liveCore {
-			if _, conflict := bindings.lookup(recCore, liveCore); conflict {
-				return false
+			coreBound, coreConflict := bindings.lookup(recCore, liveCore)
+			if coreConflict {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
 			}
 			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
-			if coreVerdict == dynamicval.VerdictAppMinted {
+			if coreBound || coreVerdict == dynamicval.VerdictAppMinted {
 				pairsBefore := len(s.pairs)
 				if !s.evalValuePair(fieldPath, recCore, liveCore, opts, bindings) {
 					return false
@@ -1740,33 +1880,40 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	ru, rerr := url.Parse(recURL)
 	lu, lerr := url.Parse(liveURL)
-	if rerr != nil || lerr != nil || ru.Scheme == "" || ru.Host == "" {
-		return false
+	if rerr != nil || lerr != nil || ru.Scheme == "" || ru.Host == "" || lu.Scheme == "" || lu.Host == "" {
+		// Unparseable URL string (for example a chat message starting with a
+		// URL followed by a newline) is judged as plain text via dynamicval.
+		return s.evalUnparseableURLAsText(fieldPath, recURL, liveURL, opts, bindings)
 	}
-	if ru.Scheme != lu.Scheme || ru.Opaque != lu.Opaque || ru.Fragment != lu.Fragment {
-		return false
-	}
-	if (ru.User == nil) != (lu.User == nil) || (ru.User != nil && ru.User.String() != lu.User.String()) {
-		return false
+	if ru.Scheme != lu.Scheme || ru.Opaque != lu.Opaque {
+		return s.refuse(refusePathShape, fieldPath)
 	}
 	matchedAny := false
-	if ru.Host != lu.Host {
-		if !s.allowUnclear || isKnownCallbackURL(recURL, liveURL, ru.Host, lu.Host, opts) {
+	if (ru.User == nil) != (lu.User == nil) {
+		return s.refuse(refuseMissingOrExtraKey, fieldPath+".user")
+	}
+	if ru.User != nil && ru.User.String() != lu.User.String() {
+		if !s.evalValuePair(fieldPath+".user", ru.User.String(), lu.User.String(), opts, bindings) {
 			return false
 		}
-		// Ask dynamicval on the whole URL first so known/embedded refusals apply.
-		if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recURL, liveURL, opts); v == dynamicval.VerdictDifferent {
+		matchedAny = true
+	}
+	if ru.Host != lu.Host {
+		if !s.allowUnclear {
 			return false
+		}
+		if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, recURL, liveURL, opts); v == dynamicval.VerdictDifferent {
+			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 		rh, lh := ru.Hostname(), lu.Hostname()
 		if !samePortPrivateIPv4(ru.Host, lu.Host) &&
 			rh != lh &&
 			(!isPrivateOrLoopbackIPv4(rh) || !isPrivateOrLoopbackIPv4(lh)) {
 			if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+".host", rh, lh, opts); hv == dynamicval.VerdictDifferent {
-				return false
+				return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
 			}
 			if urlHostLabelsDifferentByDynamicVal(fieldPath+".host", rh, lh, opts) {
-				return false
+				return s.refuse(refuseDynamicValDifferent, fieldPath+".host")
 			}
 		}
 		s.noteUnclear(fieldPath+".host", "body URL host differs")
@@ -1774,10 +1921,6 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 		matchedAny = true
 	}
 	rq, lq := ru.Query(), lu.Query()
-	// Invoke dynamicval.MatchURL only when presigned query parameters are
-	// present (AWS SigV4, GCS X-Goog-*, Azure SAS). Non-presigned body URLs
-	// must go through per-segment and per-param evalValuePair so per-test
-	// bindings are enforced and timestamps/JWTs are never bound or echoed.
 	if hasPresignedQueryParams(rq) || hasPresignedQueryParams(lq) {
 		if kind, ok := dynamicval.MatchURL(recURL, liveURL, opts); ok && kind != dynamicval.KindNone {
 			if shouldEchoDynamicKind(fieldPath, kind) {
@@ -1786,19 +1929,48 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 			s.addField(fieldPath, recURL)
 			return true
 		}
-		return false
-	}
-	if hasAnySigningQueryParam(rq) || hasAnySigningQueryParam(lq) {
-		return false
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
 	if ru.Path != lu.Path {
-		if !s.evalPathSegments(context.Background(), ru.Path, lu.Path, opts, bindings) {
+		if !s.evalPathSegmentsAt(context.Background(), fieldPath+".path", ru.Path, lu.Path, nil, opts, bindings) {
 			return false
 		}
 		matchedAny = true
 	}
 	if len(rq) != len(lq) {
+		return s.refuse(refuseMissingOrExtraKey, fieldPath+".query")
+	}
+	if !s.evalURLQueryMap(fieldPath+".query", rq, lq, opts, bindings) {
 		return false
+	}
+	if !mapsEqualURLValues(rq, lq) {
+		matchedAny = true
+	}
+	if ru.Fragment != lu.Fragment {
+		if !s.evalURLFragment(fieldPath+".fragment", ru.Fragment, lu.Fragment, opts, bindings) {
+			return false
+		}
+		matchedAny = true
+	}
+	return matchedAny
+}
+
+func mapsEqualURLValues(a, b url.Values) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !slices.Equal(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *dynamicEvalState) evalURLQueryMap(fieldPath string, rq, lq url.Values, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	if len(rq) != len(lq) {
+		return s.refuse(refuseMissingOrExtraKey, fieldPath)
 	}
 	keys := make([]string, 0, len(rq))
 	for k := range rq {
@@ -1808,23 +1980,102 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 	for _, k := range keys {
 		rv := rq[k]
 		lv, ok := lq[k]
-		if !ok || len(rv) != len(lv) {
-			return false
+		if !ok {
+			return s.refuse(refuseMissingOrExtraKey, fieldPath+"."+k)
+		}
+		if len(rv) != len(lv) {
+			return s.refuse(refuseItemCount, fieldPath+"."+k)
 		}
 		if slices.Equal(rv, lv) {
 			continue
+		}
+		// Only cloud-specific signing parameters (x-amz-*, x-goog-*, skoid,
+		// sktid) that actually changed without companion signing params refuse;
+		// plain "sig" goes to dynamicval.
+		lk := strings.ToLower(k)
+		if isStrictCloudSigningQueryKey(lk) {
+			return s.refuse(refuseDynamicValDifferent, fieldPath+"."+k)
 		}
 		for i := range rv {
 			if rv[i] == lv[i] {
 				continue
 			}
-			if !s.evalValuePair(fieldPath+".query."+k, rv[i], lv[i], opts, bindings) {
+			if !s.evalValuePair(fieldPath+"."+k, rv[i], lv[i], opts, bindings) {
 				return false
 			}
-			matchedAny = true
 		}
 	}
-	return matchedAny
+	return true
+}
+
+func isStrictCloudSigningQueryKey(lk string) bool {
+	switch lk {
+	case "x-amz-signature", "x-amz-credential", "x-amz-algorithm", "x-amz-expires", "x-amz-signedheaders",
+		"x-goog-signature", "x-goog-credential", "x-goog-algorithm", "x-goog-expires", "x-goog-signedheaders",
+		"skoid", "sktid":
+		return true
+	}
+	return false
+}
+
+func (s *dynamicEvalState) evalURLFragment(fieldPath, recFrag, liveFrag string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	splitFrag := func(f string) (string, string, bool) {
+		if q := strings.IndexByte(f, '?'); q >= 0 {
+			return f[:q], f[q+1:], true
+		}
+		return f, "", false
+	}
+	rPath, rRawQ, rHasQ := splitFrag(recFrag)
+	lPath, lRawQ, lHasQ := splitFrag(liveFrag)
+	if rHasQ || lHasQ || (strings.Contains(recFrag, "/") && strings.Contains(liveFrag, "/")) {
+		if rHasQ != lHasQ {
+			return s.refuse(refuseMissingOrExtraKey, fieldPath)
+		}
+		if rPath != lPath {
+			if !s.evalPathSegmentsAt(context.Background(), fieldPath, rPath, lPath, nil, opts, bindings) {
+				return false
+			}
+		}
+		if rRawQ != lRawQ {
+			rq, rerr := url.ParseQuery(rRawQ)
+			lq, lerr := url.ParseQuery(lRawQ)
+			if rerr != nil || lerr != nil {
+				return s.markUnclear(fieldPath, "unparseable URL fragment query")
+			}
+			if !s.evalURLQueryMap(fieldPath+".query", rq, lq, opts, bindings) {
+				return false
+			}
+		}
+		return true
+	}
+	return s.evalValuePair(fieldPath, recFrag, liveFrag, opts, bindings)
+}
+
+func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
+	switch verdict {
+	case dynamicval.VerdictDifferent:
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	case dynamicval.VerdictAppMinted:
+		if shouldEchoDynamicKind(fieldPath, kind) {
+			s.addPair(recVal, liveVal)
+		}
+		s.addField(fieldPath, recVal)
+		return true
+	default:
+		if !s.allowUnclear {
+			return false
+		}
+		if !s.inNestedText && strings.ContainsAny(recVal, " \t\r\n<>\"'") && strings.ContainsAny(liveVal, " \t\r\n<>\"'") {
+			if len(recVal) <= maxDynamicTextBytes && len(liveVal) <= maxDynamicTextBytes {
+				s.inNestedText = true
+				ok := s.scanUnclearTextForURLsAndEchoes(fieldPath, recVal, liveVal, reason, opts, bindings)
+				s.inNestedText = false
+				return ok
+			}
+		}
+		return s.markUnclear(fieldPath, reason)
+	}
 }
 
 func samePortPrivateIPv4(hostA, hostB string) bool {
@@ -1886,31 +2137,6 @@ func urlHostLabelsDifferentByDynamicVal(fieldPath, rh, lh string, opts dynamicva
 	return false
 }
 
-func isKnownCallbackURL(recURL, liveURL, recHost, liveHost string, opts dynamicval.Options) bool {
-	stripPort := func(h string) string {
-		if idx := strings.LastIndexByte(h, ':'); idx >= 0 {
-			return h[:idx]
-		}
-		return h
-	}
-	recIP, liveIP := stripPort(recHost), stripPort(liveHost)
-	if opts.IsKnownValue != nil {
-		for _, v := range []string{recURL, liveURL, recHost, liveHost, recIP, liveIP} {
-			if v != "" && opts.IsKnownValue(v) {
-				return true
-			}
-		}
-	}
-	if opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() {
-		for _, v := range []string{recURL, recHost, recIP} {
-			if v != "" && opts.WasAnsweredBefore(v, opts.RecordedAt) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func isPrivateIPv4Literal(s string) bool {
 	parts := strings.Split(s, ".")
 	if len(parts) != 4 {
@@ -1930,18 +2156,6 @@ func isPrivateIPv4Literal(s string) bool {
 	return oct[0] == 10 ||
 		(oct[0] == 172 && oct[1] >= 16 && oct[1] <= 31) ||
 		(oct[0] == 192 && oct[1] == 168)
-}
-
-func hasAnySigningQueryParam(q url.Values) bool {
-	for k := range q {
-		switch strings.ToLower(k) {
-		case "x-amz-signature", "x-amz-credential", "x-amz-algorithm", "x-amz-expires", "x-amz-signedheaders",
-			"x-goog-signature", "x-goog-credential", "x-goog-algorithm", "x-goog-expires", "x-goog-signedheaders",
-			"sig", "skoid", "sktid":
-			return true
-		}
-	}
-	return false
 }
 
 func isFileExtSegment(s string, dotIdx int) bool {
@@ -2035,42 +2249,70 @@ func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore stri
 	return r, l, changed
 }
 
+func hasAWSChunkedLiveHeader(hdr map[string][]string) bool {
+	for k, vals := range hdr {
+		if !strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
+		for _, v := range vals {
+			for _, part := range strings.Split(v, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), "aws-chunked") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func unwrapAWSChunkedIfFramed(r *models.HTTPReq, input *req, recBytes, liveBytes []byte) ([]byte, []byte, bool) {
+	recFramed := (r != nil && integrations.HasAWSChunkedEncoding(r.Header)) || bytes.Contains(recBytes, []byte(";chunk-signature="))
+	liveFramed := (input != nil && hasAWSChunkedLiveHeader(input.header)) || bytes.Contains(liveBytes, []byte(";chunk-signature="))
+	if !recFramed && !liveFramed {
+		return recBytes, liveBytes, false
+	}
+	rOut, lOut := recBytes, liveBytes
+	unwrapped := false
+	if recFramed {
+		if dec, ok := integrations.DecodeAWSChunked(recBytes); ok {
+			rOut = dec
+			unwrapped = true
+		}
+	}
+	if liveFramed {
+		if dec, ok := integrations.DecodeAWSChunked(liveBytes); ok {
+			lOut = dec
+			unwrapped = true
+		}
+	}
+	return rOut, lOut, unwrapped
+}
+
 func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	if r == nil {
-		return false
+		return s.markUnclear("body", "missing recorded HTTP request")
 	}
 	if r.BodyUndecoded {
 		if bytes.Equal(r.BodyRaw, input.body) {
 			return true
 		}
-		// Unreadable / undecoded body is treated as unclear (never refused on
-		// opacity alone when method, route, query, and headers already match).
-		s.noteUnclear("body", "undecoded request body")
-		s.addField("body", "undecoded")
-		return true
+		return s.markUnclear("body", "undecoded request body")
 	}
 	recBytes := recordedBody(r)
 	liveBytes := input.body
 	if bytes.Equal(recBytes, liveBytes) {
 		return true
 	}
-	if rUn, rAWS := stripAWSChunked(recBytes); rAWS {
-		if lUn, lAWS := stripAWSChunked(liveBytes); lAWS {
-			if bytes.Equal(rUn, lUn) {
-				s.addField("body", "aws-chunked")
-				return true
-			}
-			recBytes, liveBytes = rUn, lUn
+	if rUn, lUn, unwrapped := unwrapAWSChunkedIfFramed(r, input, recBytes, liveBytes); unwrapped {
+		if bytes.Equal(rUn, lUn) {
+			s.addField("body", "aws-chunked")
+			return true
 		}
+		recBytes, liveBytes = rUn, lUn
 	}
 	recCT := headerValue(r.Header, "Content-Type")
 	liveCT := input.header.Get("Content-Type")
 	mt := mediaTypeKey(recCT)
-	// For structured bodies (JSON, form-urlencoded, multipart, NDJSON), evaluate
-	// structured fields strictly even when the total body exceeds 1 MiB so a
-	// changed business field alongside a large attachment or pad is never
-	// silently served as unclear (oversized individual multipart parts are
-	// drained as unclear while sibling metadata parts stay strict).
 	if mt == "application/x-www-form-urlencoded" && !variables.IsJSONDoc(string(recBytes)) && !variables.IsJSONDoc(string(liveBytes)) {
 		return s.evalFormBody("body", string(recBytes), string(liveBytes), k, opts, bindings)
 	}
@@ -2094,20 +2336,16 @@ func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictK
 			}
 			return true
 		}
-		if !rok && !lok && isNDJSONLines(recBytes, liveBytes) {
-			return s.evalNDJSONBody("body", recBytes, liveBytes, k, opts, bindings)
+		if !rok && !lok {
+			if isNDJSONLines(recBytes, liveBytes) {
+				return s.evalNDJSONBody("body", recBytes, liveBytes, k, opts, bindings)
+			}
+			return s.markUnclear("body", "unparseable JSON request body")
 		}
-		if rok != lok {
-			return false
-		}
+		return s.refuse(refusePathShape, "body")
 	}
 	if len(recBytes) > maxDynamicBodyBytes || len(liveBytes) > maxDynamicBodyBytes {
-		if s.inPairProbe {
-			return false
-		}
-		s.noteUnclear("body", "request body exceeds dynamic comparison size limit")
-		s.addField("body", "oversized")
-		return true
+		return s.markUnclear("body", "request body exceeds dynamic comparison size limit")
 	}
 	return s.evalBodyByMediaType("body", recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
 }
@@ -2154,49 +2392,6 @@ func looksLikeNDJSON(b []byte) bool {
 	return count >= 2
 }
 
-// stripAWSChunked unwraps AWS SigV4 aws-chunked framing
-// ("<hex>;chunk-signature=<hex>\r\n<payload>\r\n...0;chunk-signature=<hex>\r\n\r\n")
-// so S3 PutObject uploads over HTTP compare their real payload instead of
-// failing on fresh per-run chunk signatures.
-func stripAWSChunked(b []byte) ([]byte, bool) {
-	if !bytes.Contains(b, []byte(";chunk-signature=")) {
-		return b, false
-	}
-	var out bytes.Buffer
-	rest := b
-	sawChunk := false
-	for len(rest) > 0 {
-		nl := bytes.Index(rest, []byte("\r\n"))
-		if nl <= 0 {
-			return b, false
-		}
-		hdr := rest[:nl]
-		semi := bytes.Index(hdr, []byte(";chunk-signature="))
-		if semi <= 0 {
-			return b, false
-		}
-		size, err := strconv.ParseInt(string(bytes.TrimSpace(hdr[:semi])), 16, 64)
-		if err != nil || size < 0 {
-			return b, false
-		}
-		rest = rest[nl+2:]
-		if size == 0 {
-			sawChunk = true
-			break
-		}
-		if int64(len(rest)) < 2 || size > int64(len(rest))-2 || rest[size] != '\r' || rest[size+1] != '\n' {
-			return b, false
-		}
-		out.Write(rest[:size])
-		rest = rest[size+2:]
-		sawChunk = true
-	}
-	if !sawChunk {
-		return b, false
-	}
-	return out.Bytes(), true
-}
-
 func (s *dynamicEvalState) evalBodyByMediaType(
 	prefix string,
 	recCT string, recBytes []byte,
@@ -2214,6 +2409,8 @@ func (s *dynamicEvalState) evalBodyByMediaType(
 		return s.evalFormBody(prefix, string(recBytes), string(liveBytes), k, opts, bindings)
 	case isMultipartMediaType(mt):
 		return s.evalMultipartBody(prefix, recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
+	case mt == "application/http":
+		return s.evalEmbeddedHTTPPart(prefix, recBytes, liveBytes, opts, bindings)
 	case isNDJSONMediaTypeOrLines(mt, recBytes, liveBytes):
 		return s.evalNDJSONBody(prefix, recBytes, liveBytes, k, opts, bindings)
 	case mt == "application/json" || strings.HasSuffix(mt, "+json") || (variables.IsJSONDoc(string(recBytes)) && variables.IsJSONDoc(string(liveBytes))):
@@ -2224,15 +2421,13 @@ func (s *dynamicEvalState) evalBodyByMediaType(
 		if !s.allowUnclear {
 			return false
 		}
-		s.noteUnclear(prefix, "binary request body")
-		s.addField(prefix, "binary")
-		return true
+		return s.markUnclear(prefix, "binary request body")
+	case isBinaryBody(mt, recBytes) != isBinaryBody(mt, liveBytes):
+		return s.refuse(refusePathShape, prefix)
 	case isTextMediaType(mt) || (mt == "" && isUTF8Text(recBytes) && isUTF8Text(liveBytes)):
 		return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
 	default:
-		rUn, rAWS := stripAWSChunked(recBytes)
-		lUn, lAWS := stripAWSChunked(liveBytes)
-		if rAWS && lAWS {
+		if rUn, lUn, unwrapped := unwrapAWSChunkedIfFramed(nil, nil, recBytes, liveBytes); unwrapped {
 			if bytes.Equal(rUn, lUn) {
 				s.addField(prefix, "aws-chunked")
 				return true
@@ -2242,7 +2437,10 @@ func (s *dynamicEvalState) evalBodyByMediaType(
 		if isUTF8Text(recBytes) && isUTF8Text(liveBytes) {
 			return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
 		}
-		return false
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unknown request body framing")
 	}
 }
 
@@ -2259,15 +2457,85 @@ func isTextMediaType(mt string) bool {
 	return strings.HasPrefix(mt, "text/")
 }
 
+func (s *dynamicEvalState) evalEmbeddedHTTPPart(prefix string, recBytes, liveBytes []byte, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	rReq, rOK := parseInnerHTTPRequest(recBytes)
+	lReq, lOK := parseInnerHTTPRequest(liveBytes)
+	if !rOK || !lOK {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unparseable embedded HTTP part")
+	}
+	if rReq.method != lReq.method {
+		return s.refuse(refuseMethod, prefix+".method")
+	}
+	if rReq.url.Path != lReq.url.Path {
+		if !s.evalPathSegmentsAt(context.Background(), prefix+".path", rReq.url.Path, lReq.url.Path, nil, opts, bindings) {
+			return false
+		}
+	}
+	rq, lq := rReq.url.Query(), lReq.url.Query()
+	if !mapsEqualURLValues(rq, lq) {
+		if !s.evalURLQueryMap(prefix+".query", rq, lq, opts, bindings) {
+			return false
+		}
+	}
+	if !bytes.Equal(rReq.body, lReq.body) {
+		if !s.evalBodyByMediaType(prefix+".body", rReq.header.Get("Content-Type"), rReq.body, lReq.header.Get("Content-Type"), lReq.body, nil, opts, bindings) {
+			return false
+		}
+	}
+	if len(s.fields) == 0 {
+		s.addField(prefix, "http")
+	}
+	return true
+}
+
 func isUTF8Text(b []byte) bool {
 	return len(b) > 0 && bytes.IndexByte(b, 0) < 0 && utf8.Valid(b)
+}
+
+func (s *dynamicEvalState) evalFormValueSlice(path, key string, rvals, lvals []string, redacted map[string]bool, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	guarded := k != nil && k.guards(key)
+	if sameMembers(rvals, lvals) || (k != nil && !guarded && (k.learnedAt(path, "") || redacted[key])) {
+		return true
+	}
+	if k != nil && !guarded && len(rvals) == 1 && len(lvals) == 1 {
+		if _, ok := envrewrite.MatchValue(k.envCtx, rvals[0], lvals[0]); ok {
+			return true
+		}
+	}
+	if k != nil {
+		covered, refusal := k.fieldCovers(key, k.unredacted(rvals), lvals)
+		if covered {
+			return true
+		}
+		if refusal != nil {
+			return s.refuse(refuseDynamicValDifferent, path)
+		}
+	}
+	if len(rvals) != len(lvals) {
+		return s.refuse(refuseItemCount, path)
+	}
+	for i := range rvals {
+		if rvals[i] == lvals[i] {
+			continue
+		}
+		if !s.evalValuePair(path, rvals[i], lvals[i], opts, bindings) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	rf, rerr := url.ParseQuery(recBody)
 	lf, lerr := url.ParseQuery(liveBody)
 	if rerr != nil || lerr != nil {
-		return false
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unparseable form request body")
 	}
 	var redacted map[string]bool
 	if k != nil {
@@ -2280,7 +2548,7 @@ func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *str
 	for key := range lf {
 		names[key] = true
 	}
-	matchedAny := false
+	var unmatchedRec, unmatchedLive []string
 	for _, key := range sortedNames(names) {
 		path := prefix + "." + key
 		rvals, inRec := rf[key]
@@ -2294,43 +2562,83 @@ func (s *dynamicEvalState) evalFormBody(prefix, recBody, liveBody string, k *str
 					continue
 				}
 			}
-			return false
-		}
-		if !inRec {
-			return false
-		}
-		guarded := k != nil && k.guards(key)
-		if sameMembers(rvals, lvals) || (k != nil && !guarded && (k.learnedAt(path, "") || redacted[key])) {
+			unmatchedRec = append(unmatchedRec, key)
 			continue
 		}
-		if k != nil && !guarded && len(rvals) == 1 && len(lvals) == 1 {
-			if _, ok := envrewrite.MatchValue(k.envCtx, rvals[0], lvals[0]); ok {
-				continue
-			}
+		if !inRec {
+			unmatchedLive = append(unmatchedLive, key)
+			continue
 		}
-		if k != nil {
-			covered, refusal := k.fieldCovers(key, k.unredacted(rvals), lvals)
-			if covered {
-				continue
-			}
-			if refusal != nil {
-				return false
-			}
-		}
-		if len(rvals) != len(lvals) {
+		if !s.evalFormValueSlice(path, key, rvals, lvals, redacted, k, opts, bindings) {
 			return false
 		}
-		for i := range rvals {
-			if rvals[i] == lvals[i] {
-				continue
+	}
+	if len(unmatchedRec) != len(unmatchedLive) {
+		return s.refuse(refuseMissingOrExtraKey, prefix)
+	}
+	if len(unmatchedRec) == 1 {
+		rk, lk := unmatchedRec[0], unmatchedLive[0]
+		if !s.evalDynamicSegment(prefix+".<key>", rk, lk, opts, bindings) {
+			return false
+		}
+		if !s.evalFormValueSlice(prefix+"."+rk, rk, rf[rk], lf[lk], redacted, k, opts, bindings) {
+			return false
+		}
+	} else if len(unmatchedRec) >= 2 {
+		bothPlain := stringSliceHasPlainWord(unmatchedRec) && stringSliceHasPlainWord(unmatchedLive)
+		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
+		matchedEdges, status := matchBipartiteOutcomes(len(unmatchedRec), len(unmatchedLive), func(ri, lj int) dynMatchOutcome {
+			rk, lk := unmatchedRec[ri], unmatchedLive[lj]
+			crossPair := isPlainWordForListPairing(rk) != isPlainWordForListPairing(lk)
+			if bothPlain && crossPair {
+				return dynMatchOutcome{}
 			}
-			if !s.evalValuePair(path, rvals[i], lvals[i], opts, bindings) {
+			probe := &dynamicEvalState{
+				ctx:             s.ctx,
+				allowUnclear:    s.allowUnclear,
+				inPairProbe:     true,
+				redactedNoise:   s.redactedNoise,
+				inNestedText:    s.inNestedText,
+				nestedJSONDepth: s.nestedJSONDepth,
+			}
+			if !probe.evalDynamicSegment(prefix+".<key>", rk, lk, opts, bindings) {
+				return dynMatchOutcome{}
+			}
+			if !probe.evalFormValueSlice(prefix+"."+rk, rk, rf[rk], lf[lk], redacted, k, opts, bindings) {
+				return dynMatchOutcome{}
+			}
+			return dynMatchOutcome{
+				matched:            true,
+				liveIdx:            lj,
+				rememberedHits:     probe.boundHits,
+				anyUnclear:         probe.anyUnclear,
+				plainWordCrossPair: crossPair,
+				dynDiffs:           len(probe.fields),
+			}
+		}, canceled)
+		if status == bipartiteBudget {
+			if !s.allowUnclear {
 				return false
 			}
-			matchedAny = true
+			return s.markUnclear(prefix, "form key comparison budget reached")
+		}
+		if status != bipartiteMatched {
+			return s.refuse(refuseDynamicValDifferent, prefix)
+		}
+		for ri, rk := range unmatchedRec {
+			lk := unmatchedLive[matchedEdges[ri].liveIdx]
+			if !s.evalDynamicSegment(prefix+".<key>", rk, lk, opts, bindings) {
+				return false
+			}
+			if !s.evalFormValueSlice(prefix+"."+rk, rk, rf[rk], lf[lk], redacted, k, opts, bindings) {
+				return false
+			}
 		}
 	}
-	return matchedAny
+	if len(s.fields) == 0 {
+		s.addField(prefix, "reordered")
+	}
+	return true
 }
 
 func (s *dynamicEvalState) evalNDJSONBody(prefix string, recBytes, liveBytes []byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -2347,8 +2655,11 @@ func (s *dynamicEvalState) evalNDJSONBody(prefix string, recBytes, liveBytes []b
 	}
 	rLines := splitNonEmpty(recBytes)
 	lLines := splitNonEmpty(liveBytes)
-	if len(rLines) == 0 || len(rLines) != len(lLines) {
-		return false
+	if len(rLines) == 0 && len(lLines) == 0 {
+		return s.markUnclear(prefix, "empty NDJSON body")
+	}
+	if len(rLines) != len(lLines) {
+		return s.refuse(refuseItemCount, prefix)
 	}
 	matchedAny := false
 	for i := range rLines {
@@ -2357,11 +2668,19 @@ func (s *dynamicEvalState) evalNDJSONBody(prefix string, recBytes, liveBytes []b
 		}
 		rv, rok := decodeJSONDoc(rLines[i])
 		lv, lok := decodeJSONDoc(lLines[i])
-		if !rok || !lok {
-			return false
+		linePrefix := prefix + "[" + strconv.Itoa(i) + "]"
+		if !rok && !lok {
+			if !s.evalPlainTextBody(linePrefix, rLines[i], lLines[i], opts, bindings) {
+				return false
+			}
+			matchedAny = true
+			continue
+		}
+		if rok != lok {
+			return s.refuse(refusePathShape, linePrefix)
 		}
 		lineMatched := false
-		if !s.evalJSONValues(prefix+"["+strconv.Itoa(i)+"]", "", false, rv, lv, k, opts, bindings, &lineMatched) {
+		if !s.evalJSONValues(linePrefix, "", false, rv, lv, k, opts, bindings, &lineMatched) {
 			return false
 		}
 		if lineMatched {
@@ -2377,8 +2696,14 @@ func (s *dynamicEvalState) evalNDJSONBody(prefix string, recBytes, liveBytes []b
 func (s *dynamicEvalState) evalJSONBody(prefix string, recBytes, liveBytes []byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	rv, rok := decodeJSONDoc(recBytes)
 	lv, lok := decodeJSONDoc(liveBytes)
-	if !rok || !lok {
-		return false
+	if !rok && !lok {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unparseable JSON body")
+	}
+	if rok != lok {
+		return s.refuse(refusePathShape, prefix)
 	}
 	risk := ""
 	if prefix != "body" && strings.HasPrefix(prefix, "body.") {
@@ -2423,13 +2748,13 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				}
 			}
 		}
-		return false
+		return s.refuse(refusePathShape, exact)
 	}
 	switch rv := r.(type) {
 	case map[string]interface{}:
 		lv, ok := l.(map[string]interface{})
 		if !ok {
-			return false
+			return s.refuse(refusePathShape, exact)
 		}
 		keys := make(map[string]bool, len(rv)+len(lv))
 		for key := range rv {
@@ -2466,14 +2791,14 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			case !inRec && inLive:
 				unmatchedLive = append(unmatchedLive, key)
 			default:
-				return false
+				return s.refuse(refuseMissingOrExtraKey, exact+"."+key)
 			}
 		}
 		if len(unmatchedRec) == 0 && len(unmatchedLive) == 0 {
 			return true
 		}
 		if len(unmatchedRec) != len(unmatchedLive) {
-			return false
+			return s.refuse(refuseMissingOrExtraKey, exact)
 		}
 		if len(unmatchedRec) == 1 {
 			rk, lk := unmatchedRec[0], unmatchedLive[0]
@@ -2487,12 +2812,9 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			*matchedAny = true
 			return s.evalJSONValues(exact+"."+rk, childRisk, learned, rv[rk], lv[lk], k, opts, bindings, matchedAny)
 		}
-		// Match app-minted / unclear JSON object keys (e.g. map keyed by fresh
-		// UUIDs or random IDs) 1-to-1 using bounded Kuhn bipartite matching;
-		// plain-word key renames (foo -> bar) are refused by dynamicval.
 		bothPlainKeys := stringSliceHasPlainWord(unmatchedRec) && stringSliceHasPlainWord(unmatchedLive)
 		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
-		matchedEdges, ok := matchBipartiteOutcomes(len(unmatchedRec), len(unmatchedLive), func(ri, lj int) dynMatchOutcome {
+		matchedEdges, status := matchBipartiteOutcomes(len(unmatchedRec), len(unmatchedLive), func(ri, lj int) dynMatchOutcome {
 			rk, lk := unmatchedRec[ri], unmatchedLive[lj]
 			crossPair := isPlainWordForListPairing(rk) != isPlainWordForListPairing(lk)
 			if bothPlainKeys && crossPair {
@@ -2526,8 +2848,15 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				dynDiffs:           len(probe.fields),
 			}
 		}, canceled)
-		if !ok {
-			return false
+		if status == bipartiteBudget {
+			if !s.allowUnclear {
+				return false
+			}
+			*matchedAny = true
+			return s.markUnclear(exact, "object key comparison budget reached")
+		}
+		if status != bipartiteMatched {
+			return s.refuse(refuseDynamicValDifferent, exact)
 		}
 		for ri, rk := range unmatchedRec {
 			lk := unmatchedLive[matchedEdges[ri].liveIdx]
@@ -2546,11 +2875,13 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		return true
 	case []interface{}:
 		lv, ok := l.([]interface{})
-		if !ok || len(rv) != len(lv) {
-			return false
+		if !ok {
+			return s.refuse(refusePathShape, exact)
+		}
+		if len(rv) != len(lv) {
+			return s.refuse(refuseItemCount, exact)
 		}
 		elemRisk := risk + "[]"
-		// Fast path: in-order element comparison with exact rollback snapshot.
 		snapFields := len(s.fields)
 		snapRecVals := len(s.recVals)
 		snapPairs := len(s.pairs)
@@ -2559,6 +2890,8 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapUnclear := s.anyUnclear
 		snapUnclearField := s.unclearField
 		snapUnclearReason := s.unclearReason
+		snapRefusalReason := s.refusalReason
+		snapRefusalPlace := s.refusalPlace
 		snapMatched := *matchedAny
 
 		inOrderBothPlain := len(rv) >= 2 && anySliceDiffHasPlainWord(rv, lv)
@@ -2587,6 +2920,8 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		if inOrderOK {
 			return true
 		}
+		inOrderRefusalReason := s.refusalReason
+		inOrderRefusalPlace := s.refusalPlace
 		// Roll back partial in-order state before trying bounded unordered match.
 		s.fields = s.fields[:snapFields]
 		s.recVals = s.recVals[:snapRecVals]
@@ -2604,15 +2939,17 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		s.anyUnclear = snapUnclear
 		s.unclearField = snapUnclearField
 		s.unclearReason = snapUnclearReason
+		s.refusalReason = snapRefusalReason
+		s.refusalPlace = snapRefusalPlace
 		*matchedAny = snapMatched
 
 		n := len(rv)
 		if n < 2 {
-			return false
+			if inOrderRefusalReason != refuseNone {
+				return s.refuse(inOrderRefusalReason, inOrderRefusalPlace)
+			}
+			return s.refuse(refuseDynamicValDifferent, exact)
 		}
-		// Cancel canonical equal elements first in O(n) so large arrays (>64
-		// elements) with only a few dynamic/swapped items never hit the bounded
-		// bipartite cap.
 		liveBuckets := make(map[string][]int, n)
 		canonOK := true
 		for j := 0; j < n; j++ {
@@ -2663,14 +3000,35 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			return true
 		}
 		if len(unRec) != len(unLive) {
-			return false
+			return s.refuse(refuseItemCount, exact)
 		}
 		if len(unRec) == 1 {
 			return s.evalJSONValues(exact+"["+strconv.Itoa(unRec[0])+"]", elemRisk, learned, rv[unRec[0]], lv[unLive[0]], k, opts, bindings, matchedAny)
 		}
+		// When n*n exceeds the quadratic bipartite pair budget, partition
+		// JSON object arrays in O(n) by an exact-matching static anchor key
+		// (e.g. "amount" or "sku") so proven business-value changes in large
+		// arrays are refused immediately without hitting the pair cap, while
+		// all-dynamic shuffled arrays fall through cleanly to Unclear.
+		if len(unRec)*len(unLive) > maxBipartitePairChecks {
+			if remRec, remLive, okAnchor := s.partitionJSONObjectsByAnchorKey(exact, elemRisk, learned, rv, lv, unRec, unLive, k, opts, bindings, matchedAny); !okAnchor {
+				return false
+			} else {
+				unRec, unLive = remRec, remLive
+				if len(unRec) == 0 {
+					return true
+				}
+				if len(unRec) != len(unLive) {
+					return s.refuse(refuseItemCount, exact)
+				}
+				if len(unRec) == 1 {
+					return s.evalJSONValues(exact+"["+strconv.Itoa(unRec[0])+"]", elemRisk, learned, rv[unRec[0]], lv[unLive[0]], k, opts, bindings, matchedAny)
+				}
+			}
+		}
 		bothPlainArr := indexedAnySliceHasPlainWord(rv, unRec) && indexedAnySliceHasPlainWord(lv, unLive)
 		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
-		matchedEdges, ok := matchBipartiteOutcomes(len(unRec), len(unLive), func(ri, lj int) dynMatchOutcome {
+		matchedEdges, status := matchBipartiteOutcomes(len(unRec), len(unLive), func(ri, lj int) dynMatchOutcome {
 			rIdx, lIdx := unRec[ri], unLive[lj]
 			crossPair := false
 			if rs, okR := rv[rIdx].(string); okR {
@@ -2702,8 +3060,18 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				dynDiffs:           len(probe.fields),
 			}
 		}, canceled)
-		if !ok {
-			return false
+		if status == bipartiteBudget {
+			if !s.allowUnclear {
+				return false
+			}
+			*matchedAny = true
+			return s.markUnclear(exact, "array comparison budget reached")
+		}
+		if status != bipartiteMatched {
+			if inOrderRefusalReason != refuseNone {
+				return s.refuse(inOrderRefusalReason, inOrderRefusalPlace)
+			}
+			return s.refuse(refuseDynamicValDifferent, exact)
 		}
 		for ri, rIdx := range unRec {
 			lIdx := unLive[matchedEdges[ri].liveIdx]
@@ -2714,7 +3082,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		return true
 	default:
 		if !isScalar(r) || !isScalar(l) {
-			return false
+			return s.refuse(refusePathShape, exact)
 		}
 		if sameScalar(r, l) || learned {
 			return true
@@ -2729,20 +3097,9 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			}
 		}
 		if guarded {
-			return false
+			return s.refuse(refuseDynamicValDifferent, exact)
 		}
 		rsText, lsText := scalarText(r), scalarText(l)
-		if strings.HasSuffix(exact, ".path") && strings.HasPrefix(rsText, "/") && strings.HasPrefix(lsText, "/") {
-			envCtx := context.Background()
-			if k != nil && k.envCtx != nil {
-				envCtx = k.envCtx
-			}
-			if !s.evalPathSegments(envCtx, rsText, lsText, opts, bindings) {
-				return false
-			}
-			*matchedAny = true
-			return true
-		}
 		if !s.evalValuePair(exact, rsText, lsText, opts, bindings) {
 			return false
 		}
@@ -2751,9 +3108,145 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 	}
 }
 
+// partitionJSONObjectsByAnchorKey pairs JSON object array elements in O(n) by
+// an exact-matching static scalar anchor key (for example "amount" or "sku")
+// when n*n exceeds maxBipartitePairChecks. Only unique 1-to-1 exact-key buckets
+// are committed directly; any remaining unmatched elements are returned for
+// standard comparison (which immediately proves single-element business diffs).
+func (s *dynamicEvalState) partitionJSONObjectsByAnchorKey(
+	exact, elemRisk string,
+	learned bool,
+	rv, lv []interface{},
+	unRec, unLive []int,
+	k *strictKnown,
+	opts dynamicval.Options,
+	bindings dynamicBindingSnapshot,
+	matchedAny *bool,
+) ([]int, []int, bool) {
+	if len(unRec) != len(unLive) || len(unRec) < 2 {
+		return unRec, unLive, true
+	}
+	firstMap, ok := rv[unRec[0]].(map[string]interface{})
+	if !ok || len(firstMap) == 0 {
+		return unRec, unLive, true
+	}
+	for _, ri := range unRec {
+		if _, ok := rv[ri].(map[string]interface{}); !ok {
+			return unRec, unLive, true
+		}
+	}
+	for _, li := range unLive {
+		if _, ok := lv[li].(map[string]interface{}); !ok {
+			return unRec, unLive, true
+		}
+	}
+
+	// Candidate anchor keys: scalar keys present on the first object, sorted
+	// deterministically, skipping keys covered by noise/learned/redaction.
+	candKeys := make([]string, 0, len(firstMap))
+	for fk, fv := range firstMap {
+		if !isScalar(fv) {
+			continue
+		}
+		if k != nil {
+			childRisk := elemRisk + "." + fk
+			if k.n.body.Covers(childRisk, scalarText(fv), true) || k.learnedAt(exact+"[0]."+fk, "body."+childRisk) {
+				continue
+			}
+		}
+		candKeys = append(candKeys, fk)
+	}
+	sort.Strings(candKeys)
+
+	bestKey := ""
+	bestUniqueMatches := 0
+	for _, fk := range candKeys {
+		recBuckets := make(map[string]int, len(unRec))
+		liveBuckets := make(map[string]int, len(unLive))
+		allPresent := true
+		for _, ri := range unRec {
+			val, exists := rv[ri].(map[string]interface{})[fk]
+			if !exists || !isScalar(val) {
+				allPresent = false
+				break
+			}
+			recBuckets[scalarText(val)]++
+		}
+		if !allPresent {
+			continue
+		}
+		for _, li := range unLive {
+			val, exists := lv[li].(map[string]interface{})[fk]
+			if !exists || !isScalar(val) {
+				allPresent = false
+				break
+			}
+			liveBuckets[scalarText(val)]++
+		}
+		if !allPresent {
+			continue
+		}
+		uniqueMatches := 0
+		for valStr, rCnt := range recBuckets {
+			if rCnt == 1 && liveBuckets[valStr] == 1 {
+				uniqueMatches++
+			}
+		}
+		if uniqueMatches > bestUniqueMatches {
+			bestUniqueMatches = uniqueMatches
+			bestKey = fk
+		}
+	}
+
+	// Require at least half of elements to pair uniquely on the anchor key so
+	// we only partition on genuinely identifying static keys (never on an
+	// incidental boolean/enum key with huge buckets).
+	if bestKey == "" || bestUniqueMatches*2 < len(unRec) {
+		return unRec, unLive, true
+	}
+
+	recByVal := make(map[string][]int, len(unRec))
+	for _, ri := range unRec {
+		keyVal := scalarText(rv[ri].(map[string]interface{})[bestKey])
+		recByVal[keyVal] = append(recByVal[keyVal], ri)
+	}
+	liveByVal := make(map[string][]int, len(unLive))
+	for _, li := range unLive {
+		keyVal := scalarText(lv[li].(map[string]interface{})[bestKey])
+		liveByVal[keyVal] = append(liveByVal[keyVal], li)
+	}
+
+	remRec := make([]int, 0, len(unRec)-bestUniqueMatches)
+	usedLive := make(map[int]bool, bestUniqueMatches)
+	for _, ri := range unRec {
+		keyVal := scalarText(rv[ri].(map[string]interface{})[bestKey])
+		if len(recByVal[keyVal]) == 1 && len(liveByVal[keyVal]) == 1 {
+			li := liveByVal[keyVal][0]
+			if !s.evalJSONValues(exact+"["+strconv.Itoa(ri)+"]", elemRisk, learned, rv[ri], lv[li], k, opts, bindings, matchedAny) {
+				return nil, nil, false
+			}
+			usedLive[li] = true
+			continue
+		}
+		remRec = append(remRec, ri)
+	}
+	remLive := make([]int, 0, len(remRec))
+	for _, li := range unLive {
+		if !usedLive[li] {
+			remLive = append(remLive, li)
+		}
+	}
+	return remRec, remLive, true
+}
+
 func (s *dynamicEvalState) evalXMLBody(prefix string, recBytes, liveBytes []byte, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	rDec := xml.NewDecoder(bytes.NewReader(recBytes))
 	lDec := xml.NewDecoder(bytes.NewReader(liveBytes))
+	passCharset := func(_ string, input io.Reader) (io.Reader, error) { return input, nil }
+	rDec.CharsetReader = passCharset
+	lDec.CharsetReader = passCharset
+	rDec.Entity = xml.HTMLEntity
+	lDec.Entity = xml.HTMLEntity
 	var stack []string
 	matchedAny := false
 
@@ -2786,14 +3279,22 @@ func (s *dynamicEvalState) evalXMLBody(prefix string, recBytes, liveBytes []byte
 			}
 			return true
 		}
+		if (rerr == io.EOF) != (lerr == io.EOF) && (rerr == nil || lerr == nil) {
+			return s.refuse(refuseItemCount, prefix)
+		}
 		if rerr != nil || lerr != nil {
-			return false
+			// Unparseable XML (for example XML 1.1 or an undeclared entity)
+			// is judged as text via dynamicval: Unclear is served, one notice.
+			return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
 		}
 		switch rTok := rt.(type) {
 		case xml.StartElement:
 			lTok, ok := lt.(xml.StartElement)
-			if !ok || rTok.Name != lTok.Name || len(rTok.Attr) != len(lTok.Attr) {
-				return false
+			if !ok || rTok.Name != lTok.Name {
+				return s.refuse(refusePathShape, prefix)
+			}
+			if len(rTok.Attr) != len(lTok.Attr) {
+				return s.refuse(refuseMissingOrExtraKey, prefix+"."+rTok.Name.Local)
 			}
 			stack = append(stack, rTok.Name.Local)
 			rAttrs := make(map[xml.Name]string, len(rTok.Attr))
@@ -2801,12 +3302,12 @@ func (s *dynamicEvalState) evalXMLBody(prefix string, recBytes, liveBytes []byte
 				rAttrs[a.Name] = a.Value
 			}
 			if len(rAttrs) != len(rTok.Attr) {
-				return false
+				return s.refuse(refuseMissingOrExtraKey, prefix+"."+rTok.Name.Local)
 			}
 			for _, la := range lTok.Attr {
 				rv, exists := rAttrs[la.Name]
 				if !exists {
-					return false
+					return s.refuse(refuseMissingOrExtraKey, prefix+"."+strings.Join(stack, ".")+"@"+la.Name.Local)
 				}
 				if rv == la.Value {
 					continue
@@ -2820,13 +3321,13 @@ func (s *dynamicEvalState) evalXMLBody(prefix string, recBytes, liveBytes []byte
 		case xml.EndElement:
 			lTok, ok := lt.(xml.EndElement)
 			if !ok || rTok.Name != lTok.Name || len(stack) == 0 {
-				return false
+				return s.refuse(refusePathShape, prefix)
 			}
 			stack = stack[:len(stack)-1]
 		case xml.CharData:
 			lTok, ok := lt.(xml.CharData)
 			if !ok {
-				return false
+				return s.refuse(refusePathShape, prefix)
 			}
 			rText := strings.TrimSpace(string(rTok))
 			lText := strings.TrimSpace(string(lTok))
@@ -2842,7 +3343,7 @@ func (s *dynamicEvalState) evalXMLBody(prefix string, recBytes, liveBytes []byte
 			}
 			matchedAny = true
 		default:
-			return false
+			return s.markUnclear(prefix, "unhandled XML token")
 		}
 	}
 }
@@ -2882,20 +3383,13 @@ func parseMultipartPartsForDynamic(ct string, body []byte) ([]parsedMultipartPar
 		if rerr != nil {
 			return nil, false
 		}
-		hdrs := make(map[string]string, len(p.Header))
-		for k, vals := range p.Header {
-			lk := strings.ToLower(k)
-			if lk == "content-disposition" || lk == "content-id" {
-				continue
-			}
-			if lk == "content-type" {
-				// Compare normalized media type so nested multipart parts with
-				// rotating inner boundaries still match while raw ct stays
-				// preserved on parsedMultipartPart for recursive parsing.
-				hdrs[lk] = mediaTypeKey(strings.Join(vals, ","))
-				continue
-			}
-			hdrs[lk] = strings.Join(vals, ",")
+		// Keep only normalized Content-Type on multipart parts (matching
+		// strict_multipart.go): part Content-Length, Content-MD5, Digest,
+		// Content-Transfer-Encoding, Content-Disposition, and Content-ID vary
+		// across runs for generated attachments and must never refuse.
+		hdrs := make(map[string]string, 1)
+		if ctVal := p.Header.Get("Content-Type"); ctVal != "" {
+			hdrs["content-type"] = mediaTypeKey(ctVal)
 		}
 		name := p.FormName()
 		if name == "" {
@@ -2922,8 +3416,14 @@ func (s *dynamicEvalState) evalMultipartBody(
 ) bool {
 	rParts, rok := parseMultipartPartsForDynamic(recCT, recBytes)
 	lParts, lok := parseMultipartPartsForDynamic(liveCT, liveBytes)
-	if !rok || !lok || len(rParts) != len(lParts) {
-		return false
+	if !rok || !lok {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "unparseable multipart body")
+	}
+	if len(rParts) != len(lParts) {
+		return s.refuse(refuseItemCount, prefix)
 	}
 	if strings.EqualFold(mediaTypeKey(recCT), "multipart/form-data") && strings.EqualFold(mediaTypeKey(liveCT), "multipart/form-data") {
 		sort.SliceStable(rParts, func(i, j int) bool { return rParts[i].name < rParts[j].name })
@@ -2931,8 +3431,11 @@ func (s *dynamicEvalState) evalMultipartBody(
 	}
 	for i := range rParts {
 		rp, lp := rParts[i], lParts[i]
-		if rp.name != lp.name || !maps.Equal(rp.headers, lp.headers) {
-			return false
+		if rp.name != lp.name {
+			return s.refuse(refuseMissingOrExtraKey, prefix+"."+rp.name)
+		}
+		if !maps.Equal(rp.headers, lp.headers) {
+			return s.refuse(refusePathShape, prefix+"."+rp.name)
 		}
 		partPath := prefix + "." + rp.name
 		if rp.filename != lp.filename {
@@ -2941,9 +3444,6 @@ func (s *dynamicEvalState) evalMultipartBody(
 			}
 		}
 		if rp.oversized || lp.oversized {
-			if s.inPairProbe {
-				return false
-			}
 			s.noteUnclear(partPath, "multipart part exceeds dynamic comparison size limit")
 			s.addField(partPath, "oversized_part")
 			continue
@@ -2960,25 +3460,37 @@ func (s *dynamicEvalState) evalMultipartBody(
 			return false
 		}
 	}
+	if len(s.fields) == 0 {
+		s.addField(prefix, "multipart")
+	}
 	return true
 }
 
 func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes []byte, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
 	if !isUTF8Text(recBytes) || !isUTF8Text(liveBytes) {
-		return false
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "non-UTF-8 request body")
 	}
 	recText := strings.TrimSpace(string(recBytes))
 	liveText := strings.TrimSpace(string(liveBytes))
-	if recText == "" || liveText == "" || recText == liveText {
-		return false
+	if recText == liveText {
+		s.addField(prefix, "whitespace")
+		return true
 	}
-	// Run dynamicval verdict first (scans up to 256 KiB for Rule-1 known
-	// server-answer tokens) so >64 KiB plain/HTML bodies carrying a changed
-	// known token are strictly refused instead of degraded to unclear.
-	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(prefix, recText, liveText, opts)
+	if recText == "" || liveText == "" {
+		if !s.allowUnclear {
+			return false
+		}
+		return s.markUnclear(prefix, "empty vs non-empty text body")
+	}
+	// Ask dynamicval on the whole text first (scans up to 256 KiB for Rule-1
+	// known server-answer tokens).
+	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(prefix, recText, liveText, opts)
 	switch verdict {
 	case dynamicval.VerdictDifferent:
-		return false
+		return s.refuse(refuseDynamicValDifferent, prefix)
 	case dynamicval.VerdictAppMinted:
 		if shouldEchoDynamicKind(prefix, kind) {
 			s.addPair(recText, liveText)
@@ -2986,42 +3498,110 @@ func (s *dynamicEvalState) evalPlainTextBody(prefix string, recBytes, liveBytes 
 		s.addField(prefix, recText)
 		return true
 	}
+	if !s.allowUnclear {
+		return false
+	}
 	if len(recBytes) > maxDynamicTextBytes || len(liveBytes) > maxDynamicTextBytes {
-		if !s.allowUnclear || s.inPairProbe {
-			return false
-		}
-		s.noteUnclear(prefix, "text request body exceeds dynamic comparison size limit")
-		s.addField(prefix, "oversized_text")
-		return true
+		return s.markUnclear(prefix, "text request body exceeds dynamic comparison size limit")
 	}
 	if !strings.ContainsAny(recText, " \t\r\n<>\"'") && !strings.ContainsAny(liveText, " \t\r\n<>\"'") {
 		return s.evalValuePair(prefix, recText, liveText, opts, bindings)
 	}
-	return s.evalTokenizedText(prefix, recText, liveText, opts, bindings)
+	return s.scanUnclearTextForURLsAndEchoes(prefix, recText, liveText, reason, opts, bindings)
 }
 
-func (s *dynamicEvalState) evalTokenizedText(prefix, recText, liveText string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
-	// Token-level lockstep comparison for multi-token and HTML/markup text
-	// bodies containing embedded dynamic values (e.g. email/SMS verification
-	// links, HTML password-reset mails, request IDs, multi-line timestamp logs)
-	// so EVERY differing span is validated individually and surrounding constant
-	// words, markup, and numbers stay strict (no early 16-diff bypass).
+// extractEmbeddedURLs returns all http:// and https:// URL substrings found in
+// text, stopping at whitespace or enclosing markup/punctuation delimiters.
+func extractEmbeddedURLs(text string) []string {
+	var out []string
+	i := 0
+	for i < len(text) {
+		idxHTTP := strings.Index(text[i:], "http://")
+		idxHTTPS := strings.Index(text[i:], "https://")
+		idx := -1
+		switch {
+		case idxHTTP >= 0 && idxHTTPS >= 0:
+			if idxHTTP < idxHTTPS {
+				idx = idxHTTP
+			} else {
+				idx = idxHTTPS
+			}
+		case idxHTTP >= 0:
+			idx = idxHTTP
+		case idxHTTPS >= 0:
+			idx = idxHTTPS
+		default:
+			return out
+		}
+		start := i + idx
+		end := start
+		for end < len(text) {
+			c := text[end]
+			if c <= ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c == ')' || c == ']' || c == '}' {
+				break
+			}
+			end++
+		}
+		raw := strings.TrimRight(text[start:end], ".,;:!?")
+		if raw != "" {
+			out = append(out, raw)
+		}
+		i = end
+	}
+	return out
+}
+
+// scanUnclearTextForURLsAndEchoes handles whole text values that dynamicval
+// already judged Unclear: cut words, numbers, dates, or differing word counts
+// NEVER refuse. Only a Different inside an embedded URL refuses; aligned
+// differing tokens are scanned purely to harvest app-made echo pairs.
+func (s *dynamicEvalState) scanUnclearTextForURLsAndEchoes(prefix, recText, liveText, reason string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
+	recURLs := extractEmbeddedURLs(recText)
+	liveURLs := extractEmbeddedURLs(liveText)
+	if len(recURLs) > 0 && len(recURLs) == len(liveURLs) {
+		for i := range recURLs {
+			if recURLs[i] == liveURLs[i] {
+				continue
+			}
+			if !s.evalURLValue(prefix+".url", recURLs[i], liveURLs[i], opts, bindings) {
+				return false
+			}
+		}
+	}
+	// Best-effort echo pair harvest on aligned differing tokens (never refuses).
 	rToks := strings.Fields(recText)
 	lToks := strings.Fields(liveText)
-	if len(rToks) == 0 || len(rToks) != len(lToks) {
-		return false
-	}
-	diffCount := 0
-	for i := range rToks {
-		if rToks[i] == lToks[i] {
-			continue
+	if len(rToks) == len(lToks) {
+		for i := range rToks {
+			if rToks[i] == lToks[i] {
+				continue
+			}
+			rt, lt := trimMatchingPunctuation(rToks[i], lToks[i])
+			if rt == "" || lt == "" || rt == lt || strings.HasPrefix(rt, "http://") || strings.HasPrefix(rt, "https://") {
+				continue
+			}
+			if ri, li := strings.IndexByte(rt, '='), strings.IndexByte(lt, '='); ri > 0 && ri == li &&
+				rt[:ri+1] == lt[:li+1] && isLabelWord(rt[:ri]) {
+				rt, lt = rt[ri+1:], lt[li+1:]
+			}
+			if rt == "" || lt == "" || rt == lt {
+				continue
+			}
+			if v, kind, _ := dynamicval.MatchFieldValueVerdict(prefix, rt, lt, opts); v == dynamicval.VerdictAppMinted && shouldEchoDynamicKind(prefix, kind) {
+				s.addPair(rt, lt)
+			}
 		}
-		diffCount++
-		if !s.evalTextToken(prefix, rToks[i], lToks[i], opts, bindings) {
-			return false
-		}
 	}
-	return diffCount > 0
+	if len(recText) >= 12 &&
+		!dynamicval.IsCredentialFieldName(prefix) &&
+		!isTimestampLikeString(recText) &&
+		!isJWTLike(recText) &&
+		!isPHCPasswordHash(recText) {
+		s.addEchoOnlyPair(recText, liveText)
+	}
+	s.noteUnclear(prefix, reason)
+	s.addField(prefix, "unclear")
+	return true
 }
 
 type dynMatchOutcome struct {
@@ -3033,36 +3613,41 @@ type dynMatchOutcome struct {
 	dynDiffs           int
 }
 
+type bipartiteStatus uint8
+
+const (
+	bipartiteNoMatch bipartiteStatus = iota
+	bipartiteMatched
+	bipartiteBudget
+)
+
 type bipartiteEdge struct {
 	lIdx int
 	out  dynMatchOutcome
 }
 
 // matchBipartiteOutcomes computes a complete 1-to-1 matching between nR
-// recorded and nL live elements (nR == nL) by evaluating each (ri, lj) pair at
-// most once, immediately refusing any partnerless element on either side, and
-// running Kuhn augmenting-path DFS under separate pair-check (4,096) and
-// search-step (16,384) budgets plus cancellation checks. Never turns a budget
-// exhaustion or mismatch into a match.
+// recorded and nL live elements (nR == nL), returning bipartiteMatched,
+// bipartiteNoMatch, or bipartiteBudget when pair-check/DFS caps are hit.
 func matchBipartiteOutcomes(
 	nR, nL int,
 	pairFn func(ri, lj int) dynMatchOutcome,
 	canceled func() bool,
-) ([]dynMatchOutcome, bool) {
+) ([]dynMatchOutcome, bipartiteStatus) {
 	if nR != nL || nR <= 0 {
-		return nil, false
+		return nil, bipartiteNoMatch
 	}
 	adj := make([][]bipartiteEdge, nR)
 	liveHasEdge := make([]bool, nL)
 	pairChecks := 0
 	for ri := 0; ri < nR; ri++ {
 		if canceled != nil && canceled() {
-			return nil, false
+			return nil, bipartiteBudget
 		}
 		for lj := 0; lj < nL; lj++ {
 			pairChecks++
 			if pairChecks > maxBipartitePairChecks || (canceled != nil && canceled()) {
-				return nil, false
+				return nil, bipartiteBudget
 			}
 			sub := pairFn(ri, lj)
 			if !sub.matched {
@@ -3072,9 +3657,8 @@ func matchBipartiteOutcomes(
 			liveHasEdge[lj] = true
 		}
 		if len(adj[ri]) == 0 {
-			return nil, false
+			return nil, bipartiteNoMatch
 		}
-		// Prefer remembered pairs, then confirmed app-made, then fewer diffs.
 		for a := 1; a < len(adj[ri]); a++ {
 			cur := adj[ri][a]
 			b := a - 1
@@ -3087,7 +3671,7 @@ func matchBipartiteOutcomes(
 	}
 	for lj := 0; lj < nL; lj++ {
 		if !liveHasEdge[lj] {
-			return nil, false
+			return nil, bipartiteNoMatch
 		}
 	}
 
@@ -3098,9 +3682,6 @@ func matchBipartiteOutcomes(
 	matchedR := make([]bool, nR)
 	matchEdge := make([]dynMatchOutcome, nR)
 
-	// Initial 1-pass greedy matching over free neighbors collapses all-alike
-	// dense cohorts (K_{n,n}) to O(n) with zero DFS augmentations while
-	// leaving any stranded items for bounded Kuhn augmenting-path DFS below.
 	for ri := 0; ri < nR; ri++ {
 		for _, e := range adj[ri] {
 			if matchL[e.lIdx] < 0 {
@@ -3115,14 +3696,17 @@ func matchBipartiteOutcomes(
 	visited := make([]int, nL)
 	visitGen := 0
 	dfsSteps := 0
+	hitBudget := false
 	var dfs func(ri int) bool
 	dfs = func(ri int) bool {
 		if canceled != nil && canceled() {
+			hitBudget = true
 			return false
 		}
 		for _, e := range adj[ri] {
 			dfsSteps++
 			if dfsSteps > maxBipartiteDFSSteps || (canceled != nil && canceled()) {
+				hitBudget = true
 				return false
 			}
 			if visited[e.lIdx] == visitGen {
@@ -3144,10 +3728,13 @@ func matchBipartiteOutcomes(
 		}
 		visitGen++
 		if !dfs(ri) {
-			return nil, false
+			if hitBudget {
+				return nil, bipartiteBudget
+			}
+			return nil, bipartiteNoMatch
 		}
 	}
-	return matchEdge, true
+	return matchEdge, bipartiteMatched
 }
 
 func bipartiteEdgeBetter(a, b dynMatchOutcome) bool {
@@ -3161,42 +3748,6 @@ func bipartiteEdgeBetter(a, b dynMatchOutcome) bool {
 		return !a.anyUnclear
 	}
 	return a.dynDiffs < b.dynDiffs
-}
-
-func (s *dynamicEvalState) evalTextToken(prefix, rTok, lTok string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
-	rTok, lTok = trimMatchingPunctuation(rTok, lTok)
-	if rTok == "" || lTok == "" || rTok == lTok {
-		return false
-	}
-	// If markup/quote delimiters wrap embedded URLs or tokens (e.g. HTML
-	// href="https://...?token=...">https://...</a>), split on those structural
-	// delimiters and validate every differing sub-span byte-for-byte.
-	if strings.ContainsAny(rTok, "<>\"'") || strings.ContainsAny(lTok, "<>\"'") {
-		sepFn := func(r rune) bool { return r == '<' || r == '>' || r == '"' || r == '\'' }
-		rSubs := strings.FieldsFunc(rTok, sepFn)
-		lSubs := strings.FieldsFunc(lTok, sepFn)
-		if len(rSubs) == len(lSubs) && len(rSubs) > 1 {
-			subDiffs := 0
-			for i := range rSubs {
-				if rSubs[i] == lSubs[i] {
-					continue
-				}
-				subDiffs++
-				if !s.evalDynamicSegment(prefix, rSubs[i], lSubs[i], opts, bindings) {
-					return false
-				}
-			}
-			return subDiffs > 0
-		}
-	}
-	// Split matching key=value pairs (e.g. "amount=100" vs "amount=999",
-	// "token=<uuid>" vs "token=<uuid2>") regardless of value length so short
-	// business values stay strict while embedded dynamic values still match.
-	if ri, li := strings.IndexByte(rTok, '='), strings.IndexByte(lTok, '='); ri > 0 && ri == li &&
-		rTok[:ri+1] == lTok[:li+1] && isLabelWord(rTok[:ri]) {
-		return s.evalDynamicSegment(prefix+"."+rTok[:ri], rTok[ri+1:], lTok[li+1:], opts, bindings)
-	}
-	return s.evalDynamicSegment(prefix, rTok, lTok, opts, bindings)
 }
 
 func trimMatchingPunctuation(a, b string) (string, string) {
@@ -3221,17 +3772,21 @@ func trimMatchingPunctuation(a, b string) (string, string) {
 
 // applyDynamicEchoes returns a fresh copy of served with any matched dynamic
 // recorded values that appear in HTTPResp.Body or HTTPResp.Header substituted
-// with their live counterparts. The original pooled mock is never mutated.
+// with their live counterparts in ONE token-bounded pass (never chaining pairs
+// like 23->24 and 24->25) and with JSON string escaping when writing into JSON
+// answers. The original pooled mock is never mutated.
 func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamicEchoPair) (*models.Mock, int) {
 	if served == nil || served.Spec.HTTPResp == nil || len(pairs) == 0 {
 		return served, 0
 	}
 	resp := served.Spec.HTTPResp
 	sortedPairs := make([]dynamicEchoPair, 0, len(pairs))
+	seenRec := make(map[string]bool, len(pairs))
 	for _, p := range pairs {
-		if p.recorded == "" || p.live == "" || p.recorded == p.live {
+		if p.recorded == "" || p.live == "" || p.recorded == p.live || seenRec[p.recorded] {
 			continue
 		}
+		seenRec[p.recorded] = true
 		sortedPairs = append(sortedPairs, p)
 	}
 	if len(sortedPairs) == 0 {
@@ -3240,35 +3795,21 @@ func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamic
 	sort.SliceStable(sortedPairs, func(i, j int) bool {
 		return len(sortedPairs[i].recorded) > len(sortedPairs[j].recorded)
 	})
-	var exactOldNew []string
-	var boundedPairs []dynamicEchoPair
-	for _, p := range sortedPairs {
-		if p.noBind {
-			boundedPairs = append(boundedPairs, p)
-		} else {
-			exactOldNew = append(exactOldNew, p.recorded, p.live)
-		}
-	}
-	var exactReplacer *strings.Replacer
-	if len(exactOldNew) > 0 {
-		exactReplacer = strings.NewReplacer(exactOldNew...)
-	}
-	replaceAll := func(s string) string {
-		if exactReplacer != nil {
-			s = exactReplacer.Replace(s)
-		}
-		for _, p := range boundedPairs {
-			s = replaceTokenBounded(s, p.recorded, p.live)
-		}
-		return s
-	}
 
-	newBody := replaceAll(resp.Body)
+	respMT := mediaTypeKey(headerValue(resp.Header, "Content-Type"))
+	jsonResp := respMT == "application/json" || strings.HasSuffix(respMT, "+json") || variables.IsJSONDoc(resp.Body)
+
+	matchedPairs := make([]bool, len(sortedPairs))
+	newBody := replaceTokensSinglePass(resp.Body, sortedPairs, jsonResp, matchedPairs)
+
+	replaceHeader := func(s string) string {
+		return replaceTokensSinglePass(s, sortedPairs, false, matchedPairs)
+	}
 	var newHeader map[string]string
 	var newLineLengths models.HeaderLineLengths
 	changedHeaders := make(map[string]bool)
 	for hk, hv := range resp.Header {
-		replaced, updatedLens := replaceHeaderPreservingLineLengthsFn(hv, resp.HeaderLineLengths[hk], replaceAll)
+		replaced, updatedLens := replaceHeaderPreservingLineLengthsFn(hv, resp.HeaderLineLengths[hk], replaceHeader)
 		if replaced != hv {
 			if newHeader == nil {
 				newHeader = maps.Clone(resp.Header)
@@ -3284,29 +3825,9 @@ func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamic
 		}
 	}
 	echoed := 0
-	for _, p := range sortedPairs {
-		if p.noBind {
-			if replaceTokenBounded(resp.Body, p.recorded, p.live) != resp.Body {
-				echoed++
-				continue
-			}
-			for _, hv := range resp.Header {
-				if replaceTokenBounded(hv, p.recorded, p.live) != hv {
-					echoed++
-					break
-				}
-			}
-			continue
-		}
-		if strings.Contains(resp.Body, p.recorded) {
+	for _, m := range matchedPairs {
+		if m {
 			echoed++
-			continue
-		}
-		for _, hv := range resp.Header {
-			if strings.Contains(hv, p.recorded) {
-				echoed++
-				break
-			}
 		}
 	}
 	if newBody == resp.Body && len(changedHeaders) == 0 {
@@ -3364,38 +3885,125 @@ func isEchoWordByte(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-func replaceTokenBounded(s, oldStr, newStr string) string {
-	if oldStr == "" || !strings.Contains(s, oldStr) {
+func jsonEscapeStringContent(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil || len(b) < 2 {
 		return s
 	}
-	var sb strings.Builder
-	pos := 0
-	written := 0
-	for {
-		idx := strings.Index(s[pos:], oldStr)
-		if idx < 0 {
-			if written == 0 {
-				return s
-			}
-			sb.WriteString(s[written:])
-			return sb.String()
+	return string(b[1 : len(b)-1])
+}
+
+// replaceTokensSinglePass substitutes all pairs in ONE left-to-right pass on
+// whole-token boundaries (longest recorded token first at each offset), so
+// pairs never chain (23->24 and 24->25 never turn 23 into 25). When jsonMode
+// is true, replacements inside JSON string literals are JSON-escaped so quotes,
+// backslashes, and control characters preserve valid JSON.
+func replaceTokensSinglePass(s string, pairs []dynamicEchoPair, jsonMode bool, matchedPairs []bool) string {
+	if s == "" || len(pairs) == 0 {
+		return s
+	}
+	// Quick pre-check: if none of the recorded tokens appear anywhere in s,
+	// return s with zero allocations.
+	type compiledPair struct {
+		idx     int
+		rawRec  string
+		escRec  string
+		rawLive string
+		escLive string
+	}
+	active := make([]compiledPair, 0, len(pairs))
+	for i, p := range pairs {
+		escRec := p.recorded
+		if jsonMode {
+			escRec = jsonEscapeStringContent(p.recorded)
 		}
-		start := pos + idx
-		end := start + len(oldStr)
-		leftOK := start == 0 || !isEchoWordByte(s[start-1])
-		rightOK := end == len(s) || !isEchoWordByte(s[end])
-		if leftOK && rightOK {
-			if written == 0 {
-				sb.Grow(len(s))
+		if !strings.Contains(s, p.recorded) && (escRec == p.recorded || !strings.Contains(s, escRec)) {
+			continue
+		}
+		escLive := p.live
+		if jsonMode {
+			escLive = jsonEscapeStringContent(p.live)
+		}
+		active = append(active, compiledPair{
+			idx:     i,
+			rawRec:  p.recorded,
+			escRec:  escRec,
+			rawLive: p.live,
+			escLive: escLive,
+		})
+	}
+	if len(active) == 0 {
+		return s
+	}
+
+	var sb strings.Builder
+	written := 0
+	inJSONStr := false
+	escaped := false
+
+	for i := 0; i < len(s); {
+		if jsonMode {
+			if inJSONStr {
+				if escaped {
+					escaped = false
+					i++
+					continue
+				}
+				if s[i] == '\\' {
+					escaped = true
+					i++
+					continue
+				}
+				if s[i] == '"' {
+					inJSONStr = false
+					i++
+					continue
+				}
+			} else if s[i] == '"' {
+				inJSONStr = true
+				i++
+				continue
 			}
-			sb.WriteString(s[written:start])
-			sb.WriteString(newStr)
-			written = end
-			pos = end
-		} else {
-			pos = start + 1
+		}
+		matched := false
+		for _, cp := range active {
+			rec := cp.rawRec
+			live := cp.rawLive
+			if jsonMode && inJSONStr {
+				rec = cp.escRec
+				live = cp.escLive
+			}
+			n := len(rec)
+			if n == 0 || i+n > len(s) || s[i:i+n] != rec {
+				continue
+			}
+			leftOK := i == 0 || !isEchoWordByte(s[i-1])
+			rightOK := i+n == len(s) || !isEchoWordByte(s[i+n])
+			if !leftOK || !rightOK {
+				continue
+			}
+			if written == 0 {
+				sb.Grow(len(s) + 16)
+			}
+			sb.WriteString(s[written:i])
+			sb.WriteString(live)
+			written = i + n
+			i += n
+			if matchedPairs != nil && cp.idx < len(matchedPairs) {
+				matchedPairs[cp.idx] = true
+			}
+			matched = true
+			break
+		}
+		if !matched {
+			i++
 		}
 	}
+	if written == 0 {
+		return s
+	}
+	sb.WriteString(s[written:])
+	return sb.String()
 }
 
 func replaceHeaderPreservingLineLengthsFn(val string, lengths []int, replaceFn func(string) string) (string, []int) {

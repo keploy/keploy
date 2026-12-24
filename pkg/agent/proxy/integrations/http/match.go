@@ -928,6 +928,16 @@ type exactMatchingSuppressedReader interface {
 	ExactMatchingSuppressed() bool
 }
 
+// httpExactMatchingSuppressed reports whether db has temporarily relaxed exact
+// request matching for the open test after serving a PII-masked recording.
+func httpExactMatchingSuppressed(db integrations.MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	sup, ok := db.(exactMatchingSuppressedReader)
+	return ok && sup.ExactMatchingSuppressed()
+}
+
 // httpStoreExactMatching reports whether strict exact matching is armed for db:
 //   - If db suppresses exact matching for the current test (for example after
 //     serving a PII-masked answer), returns false in both default and explicit
@@ -939,7 +949,7 @@ type exactMatchingSuppressedReader interface {
 //     ExactMatchingReader), falls back to provenswitch.ExactMatching().
 func httpStoreExactMatching(db integrations.MockMemDb) bool {
 	if db != nil {
-		if sup, ok := db.(exactMatchingSuppressedReader); ok && sup.ExactMatchingSuppressed() {
+		if httpExactMatchingSuppressed(db) {
 			return false
 		}
 		if _, hasReader := db.(integrations.ExactMatchingReader); hasReader {
@@ -1255,6 +1265,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		}
 	}()
 	envActive := envrewrite.Active(ctx)
+	piiSuppressed := !exactMatch && httpExactMatchingSuppressed(mockDb)
 	for {
 		if ctx.Err() != nil {
 			return false, nil, nil, ctx.Err()
@@ -1483,7 +1494,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if matched {
 					return true, served, nil, nil
 				}
-				if !envActive {
+				if !envActive && !piiSuppressed {
 					if fallbackOnly {
 						return false, nil, diag, nil
 					}
@@ -1815,7 +1826,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					knownNoFits = true
 				}
 			}
-			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, !fallbackOnly)
+			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, !fallbackOnly && !isDryMatch(matchCtx))
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
 			}
@@ -1977,6 +1988,47 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		}
 		if fallbackOnly {
 			return false, nil, diag, nil
+		}
+		// When exact matching was relaxed mid-test after serving an earlier
+		// PII-masked recording, a subsequent call in the same test may still
+		// target a recording whose own URL path was PII-masked (for example
+		// "/[REDACTED]") or carries dynamic tokens that lax URL matching
+		// cannot pair. Try masked-path and dynamic-value matching on the full
+		// pool before declaring a miss.
+		if piiSuppressed {
+			live := liveDestination(matchCtx, input)
+			if mpFits, mpOK, mpErr := strictMaskedPathUniqueFits(matchCtx, input, live, unfilteredMocks, own, strict); mpErr != nil {
+				return false, nil, nil, mpErr
+			} else if mpOK {
+				mpServed, _, mpRetry, mpServeErr := h.strictServeMaskedPathFits(matchCtx, input, live, mpFits, own, mockDb, strict, statefulMocks)
+				if errors.Is(mpServeErr, errClaimPreempted) {
+					return false, nil, nil, nil
+				}
+				if mpServeErr != nil {
+					return false, nil, nil, mpServeErr
+				}
+				if mpRetry {
+					continue
+				}
+				if mpServed != nil {
+					return true, mpServed, nil, nil
+				}
+			}
+			if !strict.noiseStrict {
+				dynServed, _, dynRetry, dynErr := h.strictDynamicValServe(matchCtx, input, live, unfilteredMocks, own, mockDb, strict, statefulMocks, nil, nil)
+				if errors.Is(dynErr, errClaimPreempted) {
+					return false, nil, nil, nil
+				}
+				if dynErr != nil {
+					return false, nil, nil, dynErr
+				}
+				if dynRetry {
+					continue
+				}
+				if dynServed != nil {
+					return true, dynServed, nil, nil
+				}
+			}
 		}
 		okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag, refusedOrderPool)
 		if retryBg {

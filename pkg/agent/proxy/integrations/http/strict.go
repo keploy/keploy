@@ -249,6 +249,51 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		}
 	}
 	if len(fits) == 0 {
+		// Dry matches on answeredOnly (ownCall / extraCallOf) test exact
+		// equality only: an exactly equal background/start-up recording always
+		// wins over an own look-alike, and an answered recording of one ID
+		// never counts as an extra call for another ID.
+		if isDryMatch(ctx) {
+			return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+		}
+		// Door order: before any non-exact look-alike stage (array-order,
+		// binary, masked-path, noise-detect, dynamicval), check the open test's
+		// own answered recordings with strictFitsMock. An exact answered own
+		// recording means this call is a repeat (not a changed value):
+		//  - GET/HEAD falls through to decodeHTTP's repeat door and gets its
+		//    own last answer;
+		//  - writes and message deliveries are refused while any unused
+		//    look-alike stays unspent for its own call.
+		if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView && len(consumed) > 0 {
+			for _, cm := range consumed {
+				if cm == nil || cm.Spec.HTTPReq == nil || cm.Spec.HTTPResp == nil {
+					continue
+				}
+				if string(cm.Spec.HTTPReq.Method) != input.method || hasVariables(cm) {
+					continue
+				}
+				if !strictFitsMock(ctx, input, live, cm, n) {
+					continue
+				}
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+			}
+		}
+		// Door order: an exact background/start-up recording (when not already
+		// included in pool) also beats look-alike stages; return miss so
+		// tryExactBackground serves the equal background recording.
+		if !integrations.ExactServing(mockDb) && integrations.S12Background(mockDb) {
+			for _, bm := range integrations.Background(mockDb, models.HTTP) {
+				if bm == nil || bm.Spec.HTTPReq == nil || hasVariables(bm) {
+					continue
+				}
+				if string(bm.Spec.HTTPReq.Method) != input.method {
+					continue
+				}
+				if strictFitsMock(ctx, input, live, bm, n) {
+					return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+				}
+			}
+		}
 		if aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); aoErr != nil {
 			return nil, nil, false, aoErr
 		} else if aoOK {

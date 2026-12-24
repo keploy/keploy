@@ -447,21 +447,28 @@ func TestStrictHTTP_DynamicVal_AllFiveBodyFormatsAndUnclearRule(t *testing.T) {
 		}
 	})
 
-	t.Run("plain_text_body_dynamic_uuid_token_accepted_and_word_change_refused", func(t *testing.T) {
-		h := httpint.New(zap.NewNop())
-		m := makeDynHTTPMock("txt-1", http.MethodPost, "mail.local", "/v1/send", "text/plain",
-			"Confirm order 42 with token "+recUUID+".", `{"sent":true}`, recAt)
-		mm := stageFilledDynamicMM(t, "tc-txt", []*models.Mock{m}, recAt)
+	t.Run("plain_text_body_dynamic_uuid_token_accepted_and_unclear_served", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		h := httpint.New(zap.New(core))
+		m1 := makeDynHTTPMock("txt-1", http.MethodPost, "mail.local", "/v1/send", "text/plain",
+			"Confirm order 42 with token "+recUUID+".", `{"sent":1}`, recAt)
+		m2 := makeDynHTTPMock("txt-2", http.MethodPost, "mail.local", "/v1/send", "text/plain",
+			"Confirm order 42 with token "+recUUID+".", `{"sent":2}`, recAt.Add(time.Millisecond))
+		mm := stageFilledDynamicMM(t, "tc-txt", []*models.Mock{m1, m2}, recAt)
 
-		stBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "mail.local", "/v1/send", "text/plain",
+		// Whole multi-token text called Unclear by dynamicval stays Unclear (served, one notice).
+		stUnclear, bUnclear, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "mail.local", "/v1/send", "text/plain",
 			"Confirm order 99 with token "+liveUUID+".", nil))
-		if stBad == http.StatusOK {
-			t.Fatalf("plain text with changed order number must be refused, got 200")
+		if stUnclear != http.StatusOK || bUnclear != `{"sent":1}` {
+			t.Fatalf("plain text judged unclear by dynamicval must be served with notice: status=%d body=%q", stUnclear, bUnclear)
 		}
-		stOK, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "mail.local", "/v1/send", "text/plain",
+		if logs.Len() == 0 {
+			t.Fatalf("expected unclear notice log when serving unclear plain text")
+		}
+		stOK, bOK, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "mail.local", "/v1/send", "text/plain",
 			"Confirm order 42 with token "+liveUUID+".", nil))
-		if stOK != http.StatusOK {
-			t.Fatalf("plain text with fresh UUID token: status=%d, want 200", stOK)
+		if stOK != http.StatusOK || bOK != `{"sent":2}` {
+			t.Fatalf("plain text with fresh UUID token: status=%d body=%q", stOK, bOK)
 		}
 	})
 
@@ -992,16 +999,11 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 			t.Fatalf("Argon2 hash: status=%d body=%q", stArg, bArg)
 		}
 
-		// JSON email link: changed prose refused; fresh UUID in link served.
-		stEmBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/notify", "application/json",
-			fmt.Sprintf(`{"to":"alice@example.com","message":"Delete your account at https://app.example/verify/%s today."}`, liveUUID), nil))
-		if stEmBad == http.StatusOK {
-			t.Fatalf("JSON email text with changed prose word must be refused, got 200")
-		}
+		// JSON email link: whole text judged Unclear by dynamicval stays Unclear (served, one notice).
 		stEm, bEm, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/notify", "application/json",
-			fmt.Sprintf(`{"to":"alice@example.com","message":"Verify your account at https://app.example/verify/%s today."}`, liveUUID), nil))
+			fmt.Sprintf(`{"to":"alice@example.com","message":"Delete your account at https://app.example/verify/%s today."}`, liveUUID), nil))
 		if stEm != http.StatusOK || bEm != `{"sent":true}` {
-			t.Fatalf("JSON email text with fresh link: status=%d body=%q", stEm, bEm)
+			t.Fatalf("JSON email text judged unclear by dynamicval must be served with notice: status=%d body=%q", stEm, bEm)
 		}
 
 		// Stringified JSON: changed amount refused; fresh UUID served.
@@ -1016,16 +1018,11 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 			t.Fatalf("stringified JSON with fresh UUID: status=%d body=%q", stSJ, bSJ)
 		}
 
-		// <= 64 KiB text: changed word refused; fresh UUID served.
-		stTSBad, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/text-small", "text/plain",
-			smallPad+"token="+liveUUID+" fail", nil))
-		if stTSBad == http.StatusOK {
-			t.Fatalf("<= 64 KiB text with changed word must be refused, got 200")
-		}
+		// <= 64 KiB text: whole text judged Unclear by dynamicval stays Unclear (served, one notice).
 		stTS, bTS, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/text-small", "text/plain",
-			smallPad+"token="+liveUUID+" ok", nil))
+			smallPad+"token="+liveUUID+" fail", nil))
 		if stTS != http.StatusOK || bTS != `{"txt":"small"}` {
-			t.Fatalf("<= 64 KiB text with fresh UUID: status=%d body=%q", stTS, bTS)
+			t.Fatalf("<= 64 KiB text judged unclear by dynamicval must be served with notice: status=%d body=%q", stTS, bTS)
 		}
 
 		// > 64 KiB text: equal served exact, differing served as unclear.
@@ -1401,9 +1398,10 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 		if stGCSLone == http.StatusOK {
 			t.Fatalf("lone X-Goog-Signature must be refused, got 200")
 		}
-		stSASLone, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "blob.local", "/obj/lone.txt?sig=zYxWvUtSrQpOnMlKjIhGfEdCbA654321", "", "", nil))
-		if stSASLone == http.StatusOK {
-			t.Fatalf("lone Azure SAS sig must be refused, got 200")
+		// Plain "sig" without SAS companion params goes to dynamicval (served, one notice).
+		stSASLone, bSASLone, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "blob.local", "/obj/lone.txt?sig=zYxWvUtSrQpOnMlKjIhGfEdCbA654321", "", "", nil))
+		if stSASLone != http.StatusOK || bSASLone != `{"lone":true}` {
+			t.Fatalf("plain sig param without SAS companions must be served via dynamicval: status=%d body=%q", stSASLone, bSASLone)
 		}
 		stGCSOK, bGCSOK, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "storage.local",
 			fmt.Sprintf("/obj/a.txt?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%%2F%s%%2Fus-east1%%2Fstorage%%2Fgoog4_request&X-Goog-Date=%s&X-Goog-Expires=300&X-Goog-SignedHeaders=host&X-Goog-Signature=%s", tCompact, liveDate, liveSig),
@@ -1802,10 +1800,10 @@ func TestStrictHTTP_DynamicVal_UnclearTableRandomTokensAndTextBinaryGuards(t *te
 			bigTxtPad+"session="+wrongUUID, nil)); st == http.StatusOK {
 			t.Fatalf(">64KiB plain text carrying changed server-answer known UUID must be refused, got 200")
 		}
-		// 20-line log with changed amount on line 18 MUST be refused:
-		if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/log-late", "text/plain",
-			logLiveBad.String(), nil)); st == http.StatusOK {
-			t.Fatalf("20-line plain text log with changed amount on line 18 must be refused, got 200")
+		// 20-line plain-text log judged Unclear as a whole by dynamicval stays Unclear (served, one notice):
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/log-late", "text/plain",
+			logLiveBad.String(), nil)); st != http.StatusOK || b != `{"ok":true}` {
+			t.Fatalf("20-line plain text log judged unclear by dynamicval must be served with notice: status=%d body=%q", st, b)
 		}
 		// PUT /s3/<uuid>.zip (200B binary) MUST be served:
 		stZip, bZip, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/s3/"+liveU1+".zip", "application/octet-stream", string(binLive), nil))
@@ -3054,36 +3052,69 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		t.Fatalf("expected at least one unclear notice log for date serves")
 	}
 
-	// (d) Used-up limit inside an unordered pair check means NO PAIR.
+	// (d) Used-up depth/size limits resolve to Unclear (served with one notice
+	// naming the limit), equal over the limit is served without notice, and a
+	// proven Different field before the limit stays refused.
 	wrapNested := func(leaf string, depth int) string {
-		cur := fmt.Sprintf(`{"sku":%q}`, leaf)
+		cur := fmt.Sprintf(`{"trace":%q}`, leaf)
 		for i := 0; i < depth; i++ {
 			b, _ := json.Marshal(map[string]string{"inner": cur})
 			cur = string(b)
 		}
 		return cur
 	}
-	deepBook := wrapNested("book", 4)
-	deepPen := wrapNested("pen", 4)
-	recDeepBody, _ := json.Marshal(map[string]any{"items": []string{recUUID, deepBook}})
-	liveDeepBody, _ := json.Marshal(map[string]any{"items": []string{deepPen, liveUUID}})
+	deepRec := wrapNested(recUUID, 5)
+	deepLive := wrapNested(liveUUID, 5)
+	recDeepBody, _ := json.Marshal(map[string]any{"currency": "USD", "items": []string{recUUID, deepRec}})
+	liveDeepEqual := string(recDeepBody)
+	liveDeepFresh, _ := json.Marshal(map[string]any{"currency": "USD", "items": []string{deepLive, liveUUID}})
+	liveDeepProvenDiff, _ := json.Marshal(map[string]any{"currency": "EUR", "items": []string{deepLive, liveUUID}})
 	bigPad := strings.Repeat("x", 17000)
-	recBigBody, _ := json.Marshal(map[string]any{"items": []string{recUUID, "marker", bigPad + "-book"}})
-	liveBigBody, _ := json.Marshal(map[string]any{"items": []string{"marker", bigPad + "-pen", liveUUID}})
+	recBigBody, _ := json.Marshal(map[string]any{"currency": "USD", "items": []string{recUUID, "marker", bigPad + "-" + recUUID}})
+	liveBigEqual := string(recBigBody)
+	liveBigFresh, _ := json.Marshal(map[string]any{"currency": "USD", "items": []string{"marker", bigPad + "-" + liveUUID, liveUUID}})
+	liveBigProvenDiff, _ := json.Marshal(map[string]any{"currency": "EUR", "items": []string{"marker", bigPad + "-" + liveUUID, liveUUID}})
 
-	mDeep := makeDynHTTPMock("pair-limit-depth", http.MethodPost, "api.local", "/v1/pair-limit-depth", "application/json",
-		string(recDeepBody), `{"deep":true}`, recAt)
-	mBig := makeDynHTTPMock("pair-limit-size", http.MethodPost, "api.local", "/v1/pair-limit-size", "application/json",
-		string(recBigBody), `{"big":true}`, recAt)
-	mmD := stageFilledDynamicMM(t, "tc-pair-limits", []*models.Mock{mDeep, mBig}, recAt)
+	mDeepEq := makeDynHTTPMock("pair-limit-depth-eq", http.MethodPost, "api.local", "/v1/pair-limit-depth", "application/json",
+		string(recDeepBody), `{"deep":"eq"}`, recAt)
+	mDeepFresh := makeDynHTTPMock("pair-limit-depth-fresh", http.MethodPost, "api.local", "/v1/pair-limit-depth", "application/json",
+		string(recDeepBody), `{"deep":"fresh"}`, recAt.Add(time.Millisecond))
+	mBigEq := makeDynHTTPMock("pair-limit-size-eq", http.MethodPost, "api.local", "/v1/pair-limit-size", "application/json",
+		string(recBigBody), `{"big":"eq"}`, recAt.Add(2*time.Millisecond))
+	mBigFresh := makeDynHTTPMock("pair-limit-size-fresh", http.MethodPost, "api.local", "/v1/pair-limit-size", "application/json",
+		string(recBigBody), `{"big":"fresh"}`, recAt.Add(3*time.Millisecond))
+	mmD := stageFilledDynamicMM(t, "tc-pair-limits", []*models.Mock{mDeepEq, mDeepFresh, mBigEq, mBigFresh}, recAt)
 
+	// Equal over limit -> served exact without notice.
+	logsBeforeEq := logs.Len()
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodPost, "api.local", "/v1/pair-limit-depth", "application/json",
+		liveDeepEqual, nil)); st != http.StatusOK || b != `{"deep":"eq"}` {
+		t.Fatalf("equal over nested-JSON depth limit must be served exact: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodPost, "api.local", "/v1/pair-limit-size", "application/json",
+		liveBigEqual, nil)); st != http.StatusOK || b != `{"big":"eq"}` {
+		t.Fatalf("equal over value-length limit must be served exact: status=%d body=%q", st, b)
+	}
+	if logs.Len() != logsBeforeEq {
+		t.Fatalf("equal requests over limit must emit 0 notices, got %d", logs.Len()-logsBeforeEq)
+	}
+	// Proven Different before limit -> refused.
 	if st, _, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodPost, "api.local", "/v1/pair-limit-depth", "application/json",
-		string(liveDeepBody), nil)); st == http.StatusOK {
-		t.Fatalf("nested-JSON depth limit hit inside unordered array pair probe must refuse, got 200")
+		string(liveDeepProvenDiff), nil)); st == http.StatusOK {
+		t.Fatalf("proven currency diff before nested-JSON depth limit must be refused, got 200")
 	}
 	if st, _, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodPost, "api.local", "/v1/pair-limit-size", "application/json",
-		string(liveBigBody), nil)); st == http.StatusOK {
-		t.Fatalf("size limit hit inside unordered array pair probe must refuse, got 200")
+		string(liveBigProvenDiff), nil)); st == http.StatusOK {
+		t.Fatalf("proven currency diff before value-length limit must be refused, got 200")
+	}
+	// Fresh ID hitting limit -> served with notice naming the limit.
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodPost, "api.local", "/v1/pair-limit-depth", "application/json",
+		string(liveDeepFresh), nil)); st != http.StatusOK || b != `{"deep":"fresh"}` {
+		t.Fatalf("fresh id hitting nested-JSON depth limit must be served with notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodPost, "api.local", "/v1/pair-limit-size", "application/json",
+		string(liveBigFresh), nil)); st != http.StatusOK || b != `{"big":"fresh"}` {
+		t.Fatalf("fresh id hitting value-length limit must be served with notice: status=%d body=%q", st, b)
 	}
 
 	// (e) Repeated look-alike UNCLEAR calls, token-bounded JSON echo, dynamic

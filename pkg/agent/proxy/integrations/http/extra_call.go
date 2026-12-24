@@ -199,6 +199,16 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	return true
 }
 
+// dryMatchKey marks dry-match calls from ownCall and extraCallOf on
+// answeredOnly so they evaluate exact/variable equality only and never match
+// look-alikes via dynamic-value or other non-exact fallback stages.
+type dryMatchKey struct{}
+
+func isDryMatch(ctx context.Context) bool {
+	v, _ := ctx.Value(dryMatchKey{}).(bool)
+	return v
+}
+
 // answeredMatch is the dry match extraCall and ownCall read a request
 // against some of the open test's own mocks with: whether the request
 // matches one of mocks, as the matcher judges it, on a view that holds only
@@ -215,6 +225,7 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 		// Dry-match calls invoked from OwnRepeatRead while an outer heavy call
 		// may already hold a heavyTurns() slot must never re-enter admit().
 		dryCtx := context.WithValue(ctx, admittedKey{}, true)
+		dryCtx = context.WithValue(dryCtx, dryMatchKey{}, true)
 		matched, mk, _, err := h.match(dryCtx, input, answeredOnly{MockMemDb: mockDb, mocks: mocks, vars: v}, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, false, mockCorrelation)
 		return err == nil && matched && mk != nil && mk.Spec.HTTPReq != nil
 	}
@@ -337,6 +348,24 @@ func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
 // fail-closed false on answeredOnly.
 func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
 
+// ExactServing forwards integrations.ExactServingReader so dry matches see
+// the real store's exact-serving state instead of degrading origin lookups.
+func (a answeredOnly) ExactServing() bool {
+	return integrations.ExactServing(a.MockMemDb)
+}
+
+// ExactMatchingArmed forwards integrations.ExactMatchingReader so dry matches
+// see the real store's exact-matching state and origin index.
+func (a answeredOnly) ExactMatchingArmed() bool {
+	return integrations.ExactMatching(a.MockMemDb)
+}
+
+// Keep forwards integrations.ParserKeep so dry matches reuse the real store's
+// cached origin index rather than marking the index incomplete.
+func (a answeredOnly) Keep(slot any, mk func() any) (any, bool) {
+	return integrations.Keep(a.MockMemDb, slot, mk)
+}
+
 // HeaderPreferencePairs implements integrations.HeaderPreferencePairStore
 // returning nil so dry matches on answeredOnly never mutate live set-scoped
 // pairings or emit notices.
@@ -348,6 +377,9 @@ var (
 	_ integrations.AbsentNamesMatcher        = answeredOnly{}
 	_ integrations.Pass1AbsentTolerator      = answeredOnly{}
 	_ integrations.HeaderPreferencePairStore = answeredOnly{}
+	_ integrations.ExactServingReader        = answeredOnly{}
+	_ integrations.ExactMatchingReader       = answeredOnly{}
+	_ integrations.ParserKeep                = answeredOnly{}
 )
 
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }
