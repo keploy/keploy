@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -31,8 +32,8 @@ func mockMadeWithPIIMasking(m *models.Mock) bool {
 // and ONLY considers unused recordings made with PII masking. One path segment
 // OR one query parameter value may differ when everything else (method,
 // headers, body, clocks, all other segments and query params) matches
-// strictly, and ONLY when exactly ONE unused recording (or identical copies of
-// the same recorded request) fits in the active tier.
+// strictly. Multiple unused look-alike recordings are served in recorded order
+// with one per-set notice.
 func strictMaskedPathUniqueFits(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, n strictNoise) ([]*models.Mock, bool, error) {
 	if input == nil || input.url == nil {
 		return nil, false, nil
@@ -71,8 +72,10 @@ func strictMaskedPathUniqueFits(ctx context.Context, input *req, live destinatio
 	if sameHost, _ := partitionByDest(active, live); len(sameHost) > 0 {
 		active = sameHost
 	}
-	if len(active) > 1 && !allSameRecordedHTTPRequest(active) {
-		return nil, false, nil
+	if len(active) > 1 {
+		sort.SliceStable(active, func(i, j int) bool {
+			return recordedBefore(active[i], active[j])
+		})
 	}
 	return active, true, nil
 }
@@ -185,7 +188,7 @@ func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live d
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() {
+	if !provenswitch.On() && (input.method == "GET" || input.method == "HEAD") {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)

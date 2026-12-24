@@ -469,7 +469,7 @@ func TestDecodeHTTPGzipJSONArrayMissKeepsUnstableOrder(t *testing.T) {
 		return gz.Bytes()
 	}
 
-	runMiss := func(t *testing.T, recBody, liveBody string) (*models.MockMismatchReport, []byte) {
+	runCall := func(t *testing.T, recBody, liveBody string) (int, *models.MockMismatchReport, []byte) {
 		t.Helper()
 		rec := learnRecorded("m", 0, "POST", "/items", recBody, map[string]string{
 			"Host":             host,
@@ -495,22 +495,23 @@ func TestDecodeHTTPGzipJSONArrayMissKeepsUnstableOrder(t *testing.T) {
 		}
 		resp, err := http.ReadResponse(bufio.NewReader(app), nil)
 		if err != nil {
-			t.Fatalf("reading miss response: %v", err)
+			t.Fatalf("reading response: %v", err)
 		}
 		_ = resp.Body.Close()
 		_ = app.Close()
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
-			t.Fatal("decodeHTTP did not return after miss")
+			t.Fatal("decodeHTTP did not return after call")
 		}
 		var withReport interface {
 			MismatchReport() *models.MockMismatchReport
 		}
-		if !errors.As(reported, &withReport) || withReport.MismatchReport() == nil {
-			t.Fatalf("miss reported as %v without mismatch report", reported)
+		var rep *models.MockMismatchReport
+		if errors.As(reported, &withReport) {
+			rep = withReport.MismatchReport()
 		}
-		return withReport.MismatchReport(), gz
+		return resp.StatusCode, rep, gz
 	}
 
 	const (
@@ -518,23 +519,29 @@ func TestDecodeHTTPGzipJSONArrayMissKeepsUnstableOrder(t *testing.T) {
 		liveArray = `{"service":"billing-checkout","region":"us-east-1","items":["delta-item-004","gamma-item-003","beta-item-002","alpha-item-001"]}`
 		extraKey  = `{"service":"billing-checkout","region":"us-east-1","items":["alpha-item-001","beta-item-002","gamma-item-003","delta-item-004"],"x":1}`
 	)
-	report, rawGz := runMiss(t, recArray, liveArray)
+	// Under unique-fit JSON array order, a gzipped JSON body differing only
+	// in array element order is decompressed and served (200) even though rawGz
+	// contains no '[' byte.
+	status, report, rawGz := runCall(t, recArray, liveArray)
 	if bytes.IndexByte(rawGz, '[') >= 0 {
 		t.Fatalf("precondition failed: raw gzip bytes unexpectedly contain '[': %x", rawGz)
 	}
-	if report.Reason != models.MissUnstableOrder {
-		t.Fatalf("gzip JSON array miss reason = %q (next_steps=%q), want %q", report.Reason, report.NextSteps, models.MissUnstableOrder)
-	}
-	if report.ClosestMock != "m" {
-		t.Fatalf("gzip JSON array closest mock = %q, want %q", report.ClosestMock, "m")
+	if status != http.StatusOK || report != nil {
+		t.Fatalf("gzip JSON array reorder got status=%d report=%+v, want 200 with no miss report", status, report)
 	}
 
-	changed, _ := runMiss(t, recArray, extraKey)
+	changedStatus, changed, _ := runCall(t, recArray, extraKey)
+	if changedStatus != http.StatusBadGateway || changed == nil {
+		t.Fatalf("gzip changed JSON array got status=%d report=%+v, want 502 miss report", changedStatus, changed)
+	}
 	if changed.Reason == models.MissUnstableOrder {
 		t.Fatalf("gzip changed JSON array got Reason=%q, want non-unstable_order", changed.Reason)
 	}
 
-	plainObj, _ := runMiss(t, `{"id":1}`, `{"id":2}`)
+	plainStatus, plainObj, _ := runCall(t, `{"id":1}`, `{"id":2}`)
+	if plainStatus != http.StatusBadGateway || plainObj == nil {
+		t.Fatalf("gzip non-array object got status=%d report=%+v, want 502 miss report", plainStatus, plainObj)
+	}
 	if plainObj.Reason == models.MissUnstableOrder {
 		t.Fatalf("gzip non-array object got Reason=%q, want non-unstable_order", plainObj.Reason)
 	}
@@ -1880,7 +1887,12 @@ func TestLearnMatchATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
 			"00-" + T2 + "-b7ad6b7169203331-01", "00-" + T2 + "-c7ad6b7169203332-01"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h, n, opts := learnOn(t)
+			// uber-trace-id and elastic-apm-traceparent are now on the default
+			// static FlakyHeaders list; disable auto header noise so both remain
+			// learnable leaves exercising the trace-id-next-to-fresh-span guard.
+			h, _, opts := learnOn(t)
+			opts.DisableAutoHeaderNoise = true
+			n := h.newLearnNoise(opts, nil, nil)
 			tr := learn.NewTracker()
 			tr.Begin()
 			ctx := learn.WithTracker(context.Background(), tr)
@@ -2616,11 +2628,11 @@ func TestLearnMatchRefusesAnIdPickedFromAnEarlierAnswersHeaderNames(t *testing.T
 	}
 }
 
-// Noise learned on a SigV4 Authorization (its signature changes every run)
-// excuses nothing the strict matcher compares: a later replay leaves a call
-// signed in another region, for another service or over another set of
-// signed headers to it, which compares those parts (founder decision 25);
-// another access key, as a CI's, is not compared (SF-3) and is served.
+// Under the shared header rule, Authorization (including SigV4) is a
+// non-meaning header whose value changes rank candidates rather than refusing
+// when a sole candidate matches on method, path, query, body, and header
+// presence; omitting recorded Authorization still fails closed even when
+// header.authorization was learned.
 func TestLearnedMatchLeavesASigV4CredentialToTheStrictMatcher(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	body := `{"id":"a-1"}`
@@ -2628,14 +2640,16 @@ func TestLearnedMatchLeavesASigV4CredentialToTheStrictMatcher(t *testing.T) {
 		name       string
 		learned    bool
 		auth       string
+		omitAuth   bool
 		wantServed bool
 	}{
-		{"learned, signed again in the same scope", true, sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(2)), true},
-		{"not learned, another access key", false, sigV4("OTHER", "20261015", "us-east-1", "s3", signed, sig(2)), true},
-		{"learned, another access key", true, sigV4("OTHER", "20261015", "us-east-1", "s3", signed, sig(2)), true},
-		{"learned, another region", true, sigV4("AKID", "20261015", "eu-west-1", "s3", signed, sig(2)), false},
-		{"learned, another service", true, sigV4("AKID", "20261015", "us-east-1", "sqs", signed, sig(2)), false},
-		{"learned, other signed headers", true, sigV4("AKID", "20261015", "us-east-1", "s3", "host;x-amz-date", sig(2)), false},
+		{"learned, signed again in the same scope", true, sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(2)), false, true},
+		{"not learned, another access key", false, sigV4("OTHER", "20261015", "us-east-1", "s3", signed, sig(2)), false, true},
+		{"learned, another access key", true, sigV4("OTHER", "20261015", "us-east-1", "s3", signed, sig(2)), false, true},
+		{"learned, another region", true, sigV4("AKID", "20261015", "eu-west-1", "s3", signed, sig(2)), false, true},
+		{"learned, another service", true, sigV4("AKID", "20261015", "us-east-1", "sqs", signed, sig(2)), false, true},
+		{"learned, other signed headers", true, sigV4("AKID", "20261015", "us-east-1", "s3", "host;x-amz-date", sig(2)), false, true},
+		{"learned, missing Authorization still refused", true, "", true, false},
 	} {
 		recH := awsCall(sigV4("AKID", "20261015", "us-east-1", "s3", signed, sig(1)), "20261015T101010Z", hashOf(body))
 		recH["Content-Type"] = "application/json"
@@ -2644,8 +2658,12 @@ func TestLearnedMatchLeavesASigV4CredentialToTheStrictMatcher(t *testing.T) {
 		if tc.learned {
 			rec.Spec.ReqBodyNoise = map[string][]string{"header.authorization": {}, "header.x-amz-date": {}}
 		}
-		head := fmt.Sprintf("POST /bucket/key HTTP/1.1\r\nHost: api.example\r\nAuthorization: %s\r\nX-Amz-Date: 20261015T101533Z\r\nX-Amz-Content-Sha256: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n",
-			tc.auth, hashOf(body), len(body))
+		authLine := ""
+		if !tc.omitAuth {
+			authLine = fmt.Sprintf("Authorization: %s\r\n", tc.auth)
+		}
+		head := fmt.Sprintf("POST /bucket/key HTTP/1.1\r\nHost: api.example\r\n%sX-Amz-Date: 20261015T101533Z\r\nX-Amz-Content-Sha256: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n",
+			authLine, hashOf(body), len(body))
 		app, proxy := tcpPair(t)
 		h := &HTTP{Logger: zaptest.NewLogger(t)}
 		stop := startDecodeUntilStopped(t, func(ctx context.Context) error {

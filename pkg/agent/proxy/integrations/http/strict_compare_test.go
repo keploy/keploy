@@ -92,8 +92,10 @@ func hasField(fields []string, f string) bool {
 	return false
 }
 
-// Every header value is compared, outside keploy.yml's header noise and the
-// static list; a header sent on one side only is a difference too.
+// Under the shared header rule only the 7 RequestMeaningHeaders refuse on value
+// change; other headers rank candidates rather than refusing when their value
+// changes or when extra live headers are added, while a recorded header absent
+// from the live call still refuses.
 func TestStrictComparesHeaderValues(t *testing.T) {
 	rec := recorded("m", "/v1/charge", map[string]string{"Accept": "application/json", "X-Tenant": "acme", "X-Request-Id": "r-1"}, "")
 	for _, tc := range []struct {
@@ -104,9 +106,9 @@ func TestStrictComparesHeaderValues(t *testing.T) {
 		field  string
 	}{
 		{"the recording", map[string]string{"Accept": "application/json", "X-Tenant": "acme", "X-Request-Id": "r-9"}, nil, true, ""},
-		{"another value", map[string]string{"Accept": "application/json", "X-Tenant": "globex", "X-Request-Id": "r-1"}, nil, false, "header.x-tenant"},
+		{"another value", map[string]string{"Accept": "application/json", "X-Tenant": "globex", "X-Request-Id": "r-1"}, nil, true, ""},
 		{"declared noise", map[string]string{"Accept": "application/json", "X-Tenant": "globex", "X-Request-Id": "r-1"}, map[string][]string{"x-tenant": {}}, true, ""},
-		{"a header more", map[string]string{"Accept": "application/json", "X-Tenant": "acme", "X-Request-Id": "r-1", "X-Debug": "1"}, nil, false, "header.x-debug"},
+		{"a header more", map[string]string{"Accept": "application/json", "X-Tenant": "acme", "X-Request-Id": "r-1", "X-Debug": "1"}, nil, true, ""},
 		{"a header less", map[string]string{"Accept": "application/json", "X-Request-Id": "r-1"}, nil, false, "header.x-tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,17 +121,27 @@ func TestStrictComparesHeaderValues(t *testing.T) {
 			}
 		})
 	}
+	// A RequestMeaningHeader still refuses on value change.
+	recMeaning := recorded("m-meaning", "/v1/charge", map[string]string{"X-Amz-Target": "Svc.Charge"}, "")
+	got, diag := strictMatch(t, sent("/v1/charge", map[string]string{"X-Amz-Target": "Svc.Refund"}, ""), nil, nil, nil, recMeaning)
+	if got != nil || !hasField(differs(diag), "header.x-amz-target") {
+		t.Fatalf("changed RequestMeaningHeader: served %v, differs %v; want miss naming header.x-amz-target", got != nil, differs(diag))
+	}
 }
 
-// Under the switch the credentials leave the static list and are compared;
-// without it Authorization is noise, as before.
+// Under the shared header rule, credentials leave the static noise list so
+// missing recorded credentials refuse closed, while changed credential values
+// rank candidates rather than refusing alone.
 func TestStrictComparesCredentials(t *testing.T) {
 	for _, h := range models.CredentialHeaders {
 		rec := recorded("m", "/v1/charge", map[string]string{h: "rec-value"}, "")
-		if got, diag := strictMatch(t, sent("/v1/charge", map[string]string{h: "other-value"}, ""), nil, nil, nil, rec); got != nil {
-			t.Fatalf("%s: another credential was served", h)
+		if got, diag := strictMatch(t, sent("/v1/charge", nil, ""), nil, nil, nil, rec); got != nil {
+			t.Fatalf("%s: missing recorded credential was served", h)
 		} else if !hasField(differs(diag), "header."+h) {
-			t.Fatalf("%s: differs %v", h, differs(diag))
+			t.Fatalf("%s: missing credential differs %v", h, differs(diag))
+		}
+		if got, _ := strictMatch(t, sent("/v1/charge", map[string]string{h: "other-value"}, ""), nil, nil, nil, rec); got == nil {
+			t.Fatalf("%s: changed non-meaning credential must serve under the shared header rule", h)
 		}
 		if got, _ := strictMatch(t, sent("/v1/charge", map[string]string{h: "rec-value"}, ""), nil, nil, nil, rec); got == nil {
 			t.Fatalf("%s: the recorded credential was not served", h)
@@ -145,44 +157,40 @@ func TestStrictComparesCredentials(t *testing.T) {
 		t.Fatal("the switched static list lost a signing timestamp")
 	}
 
-	// decode.go builds a request's header noise from flakyHeaderNoise (presence+value)
-	// and flakyValueOnlyHeaderNoise (value-only when present on both sides).
-	// Under the proven switch CredentialHeaders are in neither list; without it
-	// they stay out of presence noise (so missing credentials fail) while
-	// remaining in value-only noise (so rotated values match when present).
 	for _, h := range models.CredentialHeaders {
 		if _, ok := flakyHeaderNoise()[h]; ok {
-			t.Fatalf("under the switch decode still treats %s as presence noise", h)
+			t.Fatalf("strict mode still treats %s as presence noise", h)
 		}
 		if _, ok := flakyValueOnlyHeaderNoise()[h]; ok {
-			t.Fatalf("under the switch decode still treats %s as value-only noise", h)
+			t.Fatalf("strict mode still treats %s as value-only noise", h)
 		}
-	}
-	t.Setenv("KEPLOY_PROVEN", "")
-	for _, h := range models.CredentialHeaders {
-		if _, ok := flakyHeaderNoise()[h]; ok {
-			t.Fatalf("without the switch %s must not be in presence-excusing flakyHeaderNoise", h)
+		if _, ok := flakyHeaderNoiseFor(false)[h]; ok {
+			t.Fatalf("released lax mode must not treat %s as presence noise", h)
 		}
-		if _, ok := flakyValueOnlyHeaderNoise()[h]; !ok {
-			t.Fatalf("without the switch %s left flakyValueOnlyHeaderNoise", h)
+		if _, ok := flakyValueOnlyHeaderNoiseFor(false)[h]; !ok {
+			t.Fatalf("released lax mode lost %s from value-only noise", h)
 		}
 	}
 }
 
-// The User-Agent is compared by its first product token's name: a version
-// bump is the same client, another client is not.
+// Under the shared header rule User-Agent is not a RequestMeaningHeader: a
+// changed User-Agent ranks candidates (equal value first) rather than refusing.
 func TestStrictComparesTheUserAgentByItsProduct(t *testing.T) {
 	rec := recorded("m", "/v1/charge", map[string]string{"User-Agent": "Go-http-client/1.1"}, "")
-	for ua, served := range map[string]bool{
-		"Go-http-client/1.1":            true,
-		"Go-http-client/2.0":            true,
-		"Go-http-client":                true,
-		"curl/8.4.0":                    false,
-		"aws-sdk-go-v2/1.30.0 os/linux": false,
+	for _, ua := range []string{
+		"Go-http-client/1.1",
+		"Go-http-client/2.0",
+		"Go-http-client",
+		"curl/8.4.0",
+		"aws-sdk-go-v2/1.30.0 os/linux",
 	} {
-		if got, _ := strictMatch(t, sent("/v1/charge", map[string]string{"User-Agent": ua}, ""), nil, nil, nil, rec); (got != nil) != served {
-			t.Fatalf("User-Agent %q: served %v, want %v", ua, got != nil, served)
+		if got, _ := strictMatch(t, sent("/v1/charge", map[string]string{"User-Agent": ua}, ""), nil, nil, nil, rec); got == nil {
+			t.Fatalf("User-Agent %q: served false, want true under shared header ranking", ua)
 		}
+	}
+	recCurl := recorded("m-curl", "/v1/charge", map[string]string{"User-Agent": "curl/8.4.0"}, "")
+	if got, _ := strictMatch(t, sent("/v1/charge", map[string]string{"User-Agent": "curl/8.4.0"}, ""), nil, nil, nil, rec, recCurl); got == nil || got.Name != "m-curl" {
+		t.Fatalf("ranking by User-Agent: served %v, want m-curl", got)
 	}
 	if productName("aws-sdk-go-v2/1.30.0 os/linux lang/go#1.22") != "aws-sdk-go-v2" || productName("  python-requests/2.31 ") != "python-requests" {
 		t.Fatal("productName")
@@ -202,9 +210,9 @@ func TestStrictComparesTheContentTypeByMediaType(t *testing.T) {
 }
 
 // A JSON body is compared field by field and element by element: a value, a
-// type, a member more or less, an array in another order are differences; a
-// number written another way is not. The miss names the field, without its
-// value.
+// type, a member more or less, or an array of another length are differences;
+// a number written another way is not, and an array in another order
+// serves with a notice. The miss names the field, without its value.
 func TestStrictComparesJSONBodies(t *testing.T) {
 	ct := map[string]string{"Content-Type": "application/json"}
 	rec := recorded("m", "/v1/charge", ct, `{"amount":1.50,"currency":"USD","items":[{"id":1},{"id":2}]}`)
@@ -218,7 +226,7 @@ func TestStrictComparesJSONBodies(t *testing.T) {
 		{"another type", `{"amount":"1.50","currency":"USD","items":[{"id":1},{"id":2}]}`, false, "body.amount"},
 		{"a member more", `{"amount":1.5,"currency":"USD","items":[{"id":1},{"id":2}],"note":"x"}`, false, "body.note"},
 		{"a member less", `{"amount":1.5,"items":[{"id":1},{"id":2}]}`, false, "body.currency"},
-		{"another order", `{"amount":1.5,"currency":"USD","items":[{"id":2},{"id":1}]}`, false, "body.items[].id"},
+		{"another order", `{"amount":1.5,"currency":"USD","items":[{"id":2},{"id":1}]}`, true, ""},
 		{"an element more", `{"amount":1.5,"currency":"USD","items":[{"id":1},{"id":2},{"id":3}]}`, false, "body.items"},
 		{"not JSON", `amount=1.5`, false, "body"},
 	} {
@@ -411,22 +419,22 @@ func TestStrictHasNoFuzzyFallback(t *testing.T) {
 		t.Fatalf("diag = %+v, differs %v; want the strict phase, closest a, body.amount", diag, differs(diag))
 	}
 
-	t.Setenv("KEPLOY_PROVEN", "")
 	db := &mockMemDb{mocks: []*models.Mock{a, b}, updateUnFilteredReturn: true}
-	ok, stub, _, err := newHTTP().match(context.Background(), sent("/v1/charge", ct, `{"amount":250,"currency":"USD","ref":"x1"}`), db, models.FlakyHeaderNoise(), nil, nil, true, false, false, true, true)
+	laxCtx := withExactMatching(context.Background(), false)
+	ok, stub, _, err := newHTTP().match(laxCtx, sent("/v1/charge", ct, `{"amount":250,"currency":"USD","ref":"x1"}`), db, models.FlakyHeaderNoise(), nil, nil, true, false, false, true, true)
 	if err != nil || !ok || stub.Name != "a" {
-		t.Fatalf("without the switch the fuzzy fallback served %v (ok %v, err %v), want a as on main", stub, ok, err)
+		t.Fatalf("in released lax mode the fuzzy fallback served %v (ok %v, err %v), want a", stub, ok, err)
 	}
 }
 
 // The miss report diffs against the strict comparison's closest recording,
 // with its field diffs (values redacted where secret) and Differs naming the
-// fields without values.
+// fields without values. Under the shared header rule, a changed Authorization
+// value is not a refusal diff, while a missing recorded Authorization still is
+// and keeps its value redacted.
 func TestStrictMissReportNamesWhatDiffers(t *testing.T) {
-	ct := map[string]string{"Content-Type": "application/json"}
 	rec := recorded("charge", "/charge", map[string]string{"Content-Type": "application/json", "Authorization": "Bearer abcdefgh12345678"}, `{"amount":100,"currency":"USD"}`)
 	live := sent("/charge", map[string]string{"Content-Type": "application/json", "Authorization": "Bearer zzzzzzzz87654321"}, `{"amount":250,"currency":"USD"}`)
-	_ = ct
 	got, diag := strictMatch(t, live, nil, nil, nil, rec)
 	if got != nil {
 		t.Fatal("served")
@@ -435,11 +443,21 @@ func TestStrictMissReportNamesWhatDiffers(t *testing.T) {
 	if r.ClosestMock != "charge" || r.MatchPhase != models.MatchPhaseStrict {
 		t.Fatalf("report closest %q phase %q", r.ClosestMock, r.MatchPhase)
 	}
+	if strings.Join(r.Differs, ",") != "body.amount" {
+		t.Fatalf("Differs = %v, want [body.amount]", r.Differs)
+	}
+	// A missing recorded Authorization still diffs and redacts its secret value.
+	liveMissing := sent("/charge", map[string]string{"Content-Type": "application/json"}, `{"amount":250,"currency":"USD"}`)
+	got, diag = strictMatch(t, liveMissing, nil, nil, nil, rec)
+	if got != nil {
+		t.Fatal("served without Authorization")
+	}
+	r = newHTTP().buildHTTPMismatchReport(context.Background(), &http.Request{Method: "POST", URL: &url.URL{Path: "/charge"}, Host: "api.example", Header: liveMissing.header}, liveMissing.body, &mockMemDb{mocks: []*models.Mock{rec}}, nil, nil, nil, diag)
 	if strings.Join(r.Differs, ",") != "header.authorization,body.amount" {
-		t.Fatalf("Differs = %v", r.Differs)
+		t.Fatalf("Differs (missing auth) = %v", r.Differs)
 	}
 	for _, d := range r.FieldDiffs {
-		if d.Path == "header.authorization" && (strings.Contains(d.Expected, "abcdefgh") || strings.Contains(d.Actual, "zzzzzzzz")) {
+		if d.Path == "header.authorization" && strings.Contains(d.Expected, "abcdefgh") {
 			t.Fatalf("a credential's value reached the report: %+v", d)
 		}
 	}
@@ -497,21 +515,34 @@ func TestStrictSkipsWhatIsNotTheCall(t *testing.T) {
 	}
 }
 
-// A repeated header's lines are compared in their order (RFC 9110 §5.3).
+// Under the shared header rule, a repeated RequestMeaningHeader's lines are
+// compared in order (RFC 9110 §5.3), while a non-meaning repeated header
+// (Accept-Language) ranks equal order first rather than refusing.
 func TestStrictComparesARepeatedHeaderInOrder(t *testing.T) {
 	rec := recorded("m", "/x", map[string]string{"Accept-Language": "en,fr"}, "")
-	live := func(lines ...string) *req {
+	recRev := recorded("m-rev", "/x", map[string]string{"Accept-Language": "fr,en"}, "")
+	live := func(key string, lines ...string) *req {
 		r := sent("/x", nil, "")
 		for _, l := range lines {
-			r.header.Add("Accept-Language", l)
+			r.header.Add(key, l)
 		}
 		return r
 	}
-	if got, _ := strictMatch(t, live("en", "fr"), nil, nil, nil, rec); got == nil {
+	if got, _ := strictMatch(t, live("Accept-Language", "en", "fr"), nil, nil, nil, rec); got == nil {
 		t.Fatal("the same lines were not served")
 	}
-	if got, diag := strictMatch(t, live("fr", "en"), nil, nil, nil, rec); got != nil || !hasField(differs(diag), "header.accept-language") {
-		t.Fatalf("the lines in another order: served %v, differs %v", got != nil, differs(diag))
+	if got, _ := strictMatch(t, live("Accept-Language", "fr", "en"), nil, nil, nil, rec); got == nil {
+		t.Fatal("non-meaning Accept-Language in another order was refused under the shared header rule")
+	}
+	if got, _ := strictMatch(t, live("Accept-Language", "fr", "en"), nil, nil, nil, rec, recRev); got == nil || got.Name != "m-rev" {
+		t.Fatalf("ranking by repeated Accept-Language order: served %v, want m-rev", got)
+	}
+	recRange := recorded("m-range", "/x", map[string]string{"Range": "bytes=0-1,2-3"}, "")
+	if got, _ := strictMatch(t, live("Range", "bytes=0-1", "2-3"), nil, nil, nil, recRange); got == nil {
+		t.Fatal("the same Range lines were not served")
+	}
+	if got, diag := strictMatch(t, live("Range", "2-3", "bytes=0-1"), nil, nil, nil, recRange); got != nil || !hasField(differs(diag), "header.range") {
+		t.Fatalf("Range lines in another order: served %v, differs %v", got != nil, differs(diag))
 	}
 }
 
@@ -634,29 +665,29 @@ func TestStrictTheClosestRecordingIsOfTheCallsRoute(t *testing.T) {
 // body field it excused (a learned place), nor a body it found equal (a
 // multipart form under another boundary).
 func TestStrictDiffersNamesOnlyWhatDiffers(t *testing.T) {
-	ct := map[string]string{"Content-Type": "application/json", "X-Tenant": "acme"}
+	ct := map[string]string{"Content-Type": "application/json", "X-Amz-Target": "Svc.Charge"}
 	rec := recorded("m", "/v1/charge", ct, `{"items":[{"at":1},{"at":2}]}`)
 	rec.Spec.ReqBodyNoise = map[string][]string{"body.items[1].at": {}}
-	live := sent("/v1/charge", map[string]string{"Content-Type": "application/json", "X-Tenant": "globex"}, `{"items":[{"at":1},{"at":9}]}`)
+	live := sent("/v1/charge", map[string]string{"Content-Type": "application/json", "X-Amz-Target": "Svc.Refund"}, `{"items":[{"at":1},{"at":9}]}`)
 	got, diag := strictMatch(t, live, nil, nil, nil, rec)
 	if got != nil {
 		t.Fatal("served")
 	}
 	r := newHTTP().buildHTTPMismatchReport(context.Background(), &http.Request{Method: "POST", URL: &url.URL{Path: "/v1/charge"}, Host: "api.example", Header: live.header}, live.body, &mockMemDb{mocks: []*models.Mock{rec}}, nil, nil, nil, diag)
-	if strings.Join(r.Differs, ",") != "header.x-tenant" {
+	if strings.Join(r.Differs, ",") != "header.x-amz-target" {
 		t.Fatalf("Differs = %v, want only the header", r.Differs)
 	}
 
 	body, mct := multipartBody(t, "rec-boundary", map[string]string{"name": "pen", "kind": "x"}, "hello")
-	up := recorded("up", "/upload", map[string]string{"Content-Type": mct, "X-Tenant": "acme"}, body)
+	up := recorded("up", "/upload", map[string]string{"Content-Type": mct, "X-Amz-Target": "Svc.Upload"}, body)
 	same, sameCT := multipartBody(t, "live-boundary-123", map[string]string{"name": "pen", "kind": "x"}, "hello")
-	liveUp := sent("/upload", map[string]string{"Content-Type": sameCT, "X-Tenant": "globex"}, same)
+	liveUp := sent("/upload", map[string]string{"Content-Type": sameCT, "X-Amz-Target": "Svc.Delete"}, same)
 	got, diag = strictMatch(t, liveUp, nil, nil, nil, up)
 	if got != nil {
 		t.Fatal("served")
 	}
 	r = newHTTP().buildHTTPMismatchReport(context.Background(), &http.Request{Method: "POST", URL: &url.URL{Path: "/upload"}, Host: "api.example", Header: liveUp.header}, liveUp.body, &mockMemDb{mocks: []*models.Mock{up}}, nil, nil, nil, diag)
-	if strings.Join(r.Differs, ",") != "header.x-tenant" {
+	if strings.Join(r.Differs, ",") != "header.x-amz-target" {
 		t.Fatalf("Differs = %v, want only the header", r.Differs)
 	}
 }
@@ -1140,14 +1171,14 @@ func TestARefusedClockReadsFieldIsNamedByItsShape(t *testing.T) {
 	}
 }
 
-// Without the proven switch keploy reads no learned read of the clock, and
-// compares as before it.
+// With strict matching enabled by default on strict/keploy, learned clock
+// offsets are read in both KEPLOY_PROVEN="" and KEPLOY_PROVEN=1.
 func TestNoClockIsReadWithTheSwitchOff(t *testing.T) {
 	m := httpMock("m", "GET", "/v1")
 	m.Spec.Clocks = map[string]models.ClockOffset{"body.since": {Res: time.Second}}
 	t.Setenv("KEPLOY_PROVEN", "")
-	if clocksOf(m) != nil {
-		t.Fatal("a clock read with the switch off")
+	if clocksOf(m) == nil {
+		t.Fatal("no clock read in default strict mode")
 	}
 	t.Setenv("KEPLOY_PROVEN", "1")
 	if clocksOf(m) == nil {

@@ -225,6 +225,9 @@ func TestHTTP_RealMockManager_HardDeniesProtectListInBothModes(t *testing.T) {
 						mm.ServeExactTest("test-prot-val", []*models.Mock{mk})
 						p.ContinueTestErrorCapture()
 
+						// Under the shared header rule, absent protected headers
+						// still fail closed 502 (tested above), while a changed value on
+						// a non-meaning header ranks candidates and never refuses alone.
 						liveReq := fmt.Sprintf(
 							"POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\n%s: cred-rep-val\r\nContent-Length: 8\r\n\r\n{\"id\":2}",
 							hdr,
@@ -232,8 +235,8 @@ func TestHTTP_RealMockManager_HardDeniesProtectListInBothModes(t *testing.T) {
 						ctx := models.WithEnvRewrites(context.Background(), rewrites)
 						h := httpint.New(zap.NewNop())
 						code, _ := r3SendVia(t, ctx, h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true}, liveReq)
-						if code != http.StatusBadGateway {
-							t.Fatalf("protected changed header %q must fail closed with 502 on real MockManager, got %d", hdr, code)
+						if code != http.StatusOK {
+							t.Fatalf("changed non-meaning header %q must serve 200 under the shared header rule, got %d", hdr, code)
 						}
 					})
 				}

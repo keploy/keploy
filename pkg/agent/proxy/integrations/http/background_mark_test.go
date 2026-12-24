@@ -254,9 +254,9 @@ func TestDecodeHTTP_BackgroundMissMark_TestOwnAndDiffersNeverBackground(t *testi
 	const addr, host = "127.0.0.1:8200", "openbao:8200"
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 	healthRec := openbaoHealthMock("worker-health-1", host, at)
-	pollBodyRec := httpMockAt("worker-poll-1", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json", "X-Vault-Token": "tok-a"}, `{"scope":"a"}`, at)
+	pollBodyRec := httpMockAt("worker-poll-1", "POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json", "X-Amz-Target": "Vault.PollA", "X-Vault-Token": "tok-a"}, `{"scope":"a"}`, at)
 	otherTestRec := httpMockAt("other-test-read", "GET", host, "/v1/kv/data/secret", map[string]string{"Accept": "application/json"}, "", at)
-	ownConsumed := httpMockAt("own-seal-status", "GET", host, "/v1/sys/seal-status", map[string]string{"User-Agent": "Go-http-client/1.1", "Accept-Encoding": "gzip"}, "", at)
+	ownConsumed := httpMockAt("own-seal-status", "POST", host, "/v1/sys/seal-status", map[string]string{"Content-Type": "application/json", "User-Agent": "Go-http-client/1.1", "Accept-Encoding": "gzip"}, `{"check":1}`, at)
 
 	cases := []struct {
 		name         string
@@ -281,7 +281,7 @@ func TestDecodeHTTP_BackgroundMissMark_TestOwnAndDiffersNeverBackground(t *testi
 			name:      "test own call extra-call miss not in worker",
 			recs:      []models.BackgroundRecording{{Mock: healthRec}},
 			consumed:  []*models.Mock{ownConsumed},
-			raw:       rawHTTP("GET", host, "/v1/sys/seal-status", map[string]string{"User-Agent": "Go-http-client/1.1", "Accept-Encoding": "gzip"}, ""),
+			raw:       rawHTTP("POST", host, "/v1/sys/seal-status", map[string]string{"Content-Type": "application/json", "User-Agent": "Go-http-client/1.1", "Accept-Encoding": "gzip"}, `{"check":1}`),
 			wantExtra: true,
 		},
 		{
@@ -309,12 +309,17 @@ func TestDecodeHTTP_BackgroundMissMark_TestOwnAndDiffersNeverBackground(t *testi
 		{
 			name: "body differs beyond noise",
 			recs: []models.BackgroundRecording{{Mock: pollBodyRec}},
-			raw:  rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json", "X-Vault-Token": "tok-a"}, `{"scope":"b"}`),
+			raw:  rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json", "X-Amz-Target": "Vault.PollA", "X-Vault-Token": "tok-a"}, `{"scope":"b"}`),
 		},
 		{
-			name: "non-noisy header differs",
+			name: "request-meaning header differs",
 			recs: []models.BackgroundRecording{{Mock: pollBodyRec}},
-			raw:  rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json", "X-Vault-Token": "tok-b"}, `{"scope":"a"}`),
+			raw:  rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json", "X-Amz-Target": "Vault.PollB", "X-Vault-Token": "tok-a"}, `{"scope":"a"}`),
+		},
+		{
+			name: "recorded non-noisy header missing in live",
+			recs: []models.BackgroundRecording{{Mock: pollBodyRec}},
+			raw:  rawHTTP("POST", host, "/v1/poll", map[string]string{"Content-Type": "application/json", "X-Amz-Target": "Vault.PollA"}, `{"scope":"a"}`),
 		},
 	}
 
@@ -581,8 +586,8 @@ func TestDecodeHTTP_BackgroundMissMark_BoundVariables(t *testing.T) {
 
 	t.Run("own scope whole binding across path query header body", func(t *testing.T) {
 		rec := httpMockAt("worker-cleanup", "POST", host, "/v1/apps/rec-app-1/cleanup?id=rec-app-1", map[string]string{
-			"Content-Type": "application/json",
-			"X-App-Id":     "rec-app-1",
+			"Content-Type":      "application/json",
+			"X-Amz-Copy-Source": "rec-app-1",
 		}, `{"appId":"rec-app-1","keep":"same"}`, at)
 		db := &bgTestDb{
 			mockMemDb: &mockMemDb{},
@@ -598,8 +603,8 @@ func TestDecodeHTTP_BackgroundMissMark_BoundVariables(t *testing.T) {
 			},
 		}
 		raw := rawHTTP("POST", host, "/v1/apps/live-app-9/cleanup?id=live-app-9", map[string]string{
-			"Content-Type": "application/json",
-			"X-App-Id":     "live-app-9",
+			"Content-Type":      "application/json",
+			"X-Amz-Copy-Source": "live-app-9",
 		}, `{"appId":"live-app-9","keep":"same"}`)
 		r := missReportWithCtx(t, context.Background(), db, addr, raw, models.OutgoingOptions{})
 		if !r.Background || r.CountsAgainstTest() {
@@ -611,8 +616,8 @@ func TestDecodeHTTP_BackgroundMissMark_BoundVariables(t *testing.T) {
 
 		// Non-bound field differs -> not background.
 		badRaw := rawHTTP("POST", host, "/v1/apps/live-app-9/cleanup?id=live-app-9", map[string]string{
-			"Content-Type": "application/json",
-			"X-App-Id":     "live-app-9",
+			"Content-Type":      "application/json",
+			"X-Amz-Copy-Source": "live-app-9",
 		}, `{"appId":"live-app-9","keep":"other"}`)
 		r = missReportWithCtx(t, context.Background(), db, addr, badRaw, models.OutgoingOptions{})
 		if r.Background || !r.CountsAgainstTest() {
@@ -951,14 +956,19 @@ func TestDecodeHTTP_BackgroundMissMark_StructuralAndGuardRejections(t *testing.T
 		}
 	})
 
-	t.Run("bound place coexisting with SigV4 Authorization diff", func(t *testing.T) {
+	t.Run("bound place coexisting with missing SigV4 Authorization or meaning header diff", func(t *testing.T) {
 		sigA := "AWS4-HMAC-SHA256 Credential=AKIA1/20261123/us-east-1/sts/aws4_request, SignedHeaders=host, Signature=aaaa"
-		sigB := "AWS4-HMAC-SHA256 Credential=AKIA2/20261123/us-east-1/sts/aws4_request, SignedHeaders=host, Signature=bbbb"
-		rec := httpMockAt("worker-sigv4", "POST", host, "/v1/cleanup", map[string]string{"Content-Type": "application/json", "Authorization": sigA}, `{"id":"REC"}`, at)
+		rec := httpMockAt("worker-sigv4", "POST", host, "/v1/cleanup", map[string]string{"Content-Type": "application/json", "Authorization": sigA, "X-Amz-Target": "STS.AssumeRole"}, `{"id":"REC"}`, at)
 		db := &bgTestDb{mockMemDb: &mockMemDb{}, recs: []models.BackgroundRecording{{Mock: rec}}, bound: ownApp}
-		r := missReportWithCtx(t, context.Background(), db, addr, rawHTTP("POST", host, "/v1/cleanup", map[string]string{"Content-Type": "application/json", "Authorization": sigB}, `{"id":"LIVE"}`), models.OutgoingOptions{})
+		// Missing recorded Authorization beside bound field must never be marked Background.
+		r := missReportWithCtx(t, context.Background(), db, addr, rawHTTP("POST", host, "/v1/cleanup", map[string]string{"Content-Type": "application/json", "X-Amz-Target": "STS.AssumeRole"}, `{"id":"LIVE"}`), models.OutgoingOptions{})
 		if r.Background || !r.CountsAgainstTest() {
-			t.Fatalf("SigV4 credential diff beside bound field marked Background")
+			t.Fatalf("missing SigV4 Authorization beside bound field marked Background")
+		}
+		// Changed request-meaning header beside bound field must never be marked Background.
+		r = missReportWithCtx(t, context.Background(), db, addr, rawHTTP("POST", host, "/v1/cleanup", map[string]string{"Content-Type": "application/json", "Authorization": sigA, "X-Amz-Target": "STS.GetCallerIdentity"}, `{"id":"LIVE"}`), models.OutgoingOptions{})
+		if r.Background || !r.CountsAgainstTest() {
+			t.Fatalf("request-meaning header diff beside bound field marked Background")
 		}
 	})
 
@@ -1038,8 +1048,9 @@ func TestDecodeHTTP_BackgroundMissMark_EnvRewriteVisibility_BothModes(t *testing
 	at := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
 	rewrites := []models.EnvRewrite{
 		{Key: "POD_NAME", Recorded: "pod-rec-zz", Replayed: "pod-rep-zz", Kind: models.EnvRewriteKindPod},
+		{Key: "POD_NAME", Recorded: "pod-rec-empty", Replayed: "", Kind: models.EnvRewriteKindPod},
 	}
-	secrets := []string{"pod-rec-zz", "pod-rep-zz"}
+	secrets := []string{"pod-rec-zz", "pod-rep-zz", "pod-rec-empty"}
 
 	cases := []struct {
 		name         string
@@ -1068,8 +1079,8 @@ func TestDecodeHTTP_BackgroundMissMark_EnvRewriteVisibility_BothModes(t *testing
 		{
 			name:         "header",
 			mockName:     "worker-poll-header",
-			rec:          httpMockAt("worker-poll-header", "GET", host, "/v1/poll", map[string]string{"X-Pod-Name": "pod-rec-zz"}, "", at),
-			liveRaw:      rawHTTP("GET", host, "/v1/poll", map[string]string{"X-Pod-Name": "pod-rep-zz"}, ""),
+			rec:          httpMockAt("worker-poll-header", "GET", host, "/v1/poll", map[string]string{"X-Pod-Name": "pod-rec-empty"}, "", at),
+			liveRaw:      rawHTTP("GET", host, "/v1/poll", nil, ""),
 			wantDiffers:  []string{"header.x-pod-name"},
 			wantFieldKey: "header.x-pod-name",
 		},
@@ -1185,11 +1196,10 @@ func TestDecodeHTTP_BackgroundMissMark_EnvRewriteVisibility_BothModes(t *testing
 			t.Run("bound_variable_plus_env_rewrite", func(t *testing.T) {
 				rec := httpMockAt("worker-bound-env", "POST", host, "/v1/cleanup", map[string]string{
 					"Content-Type": "application/json",
-					"X-Pod-Name":   "pod-rec-zz",
+					"X-Pod-Name":   "pod-rec-empty",
 				}, `{"appId":"rec-app-1","keep":"same"}`, at)
 				liveRaw := rawHTTP("POST", host, "/v1/cleanup", map[string]string{
 					"Content-Type": "application/json",
-					"X-Pod-Name":   "pod-rep-zz",
 				}, `{"appId":"live-app-9","keep":"same"}`)
 				db := &bgTestDb{
 					mockMemDb: &mockMemDb{},
@@ -1252,7 +1262,7 @@ func TestDecodeHTTP_BackgroundMissMark_EnvRewriteVisibility_BothModes(t *testing
 						"GET",
 						host,
 						"/v1/poll?since="+strconv.FormatInt(bound, 10),
-						map[string]string{"X-Pod-Name": "pod-rec-zz"},
+						map[string]string{"X-Pod-Name": "pod-rec-empty"},
 						"",
 						sent,
 					)
@@ -1266,7 +1276,7 @@ func TestDecodeHTTP_BackgroundMissMark_EnvRewriteVisibility_BothModes(t *testing
 					"GET",
 					host,
 					"/v1/poll?since="+strconv.FormatInt(liveBound, 10),
-					map[string]string{"X-Pod-Name": "pod-rep-zz"},
+					nil,
 					"",
 				)
 

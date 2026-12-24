@@ -147,7 +147,10 @@ func TestStrictOriginPresenceMustAgree(t *testing.T) {
 		req    http.Header
 		served bool
 	}{
-		{"server-side recording must NOT serve a browser request", serverSideRecording, browserRequest, false},
+		// Under the shared header rule, extra non-meaning headers present only in live (Origin,
+		// Referer, Sec-Ch-Ua*) rank candidates rather than refusing, while a
+		// recorded header absent from the live call still refuses.
+		{"server-side recording serves a browser request when alone (extra live headers rank)", serverSideRecording, browserRequest, true},
 		{"browser recording must NOT serve a server-side request", browserRecording, serverSideRequest, false},
 		{"browser recording serves a browser request", browserRecording, browserRequest, true},
 		{"server-side recording serves a server-side request", serverSideRecording, serverSideRequest, true},
@@ -158,5 +161,10 @@ func TestStrictOriginPresenceMustAgree(t *testing.T) {
 				t.Fatalf("served %v, want %v (differs %v)", got != nil, tc.served, differs(diag))
 			}
 		})
+	}
+	// When both recordings exist, header ranking prefers the exact browser
+	// recording for a browser request over the server-side recording.
+	if got, _ := strictMatch(t, reqOf(browserRequest), nil, nil, nil, mockOf("server", serverSideRecording), mockOf("browser", browserRecording)); got == nil || got.Name != "browser" {
+		t.Fatalf("browser request with both recordings: served %v, want browser", got)
 	}
 }

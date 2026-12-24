@@ -148,22 +148,33 @@ func TestVariableMatch_ARecordingThatCannotCarryItsVariableIsAMiss(t *testing.T)
 	}
 }
 
-// An SDK's call is fitted outside the run's request noise: the date, the
-// signature and the invocation id differ from the recording's on every call.
-// Compared without it, every header by value, no SDK call fit a recording,
-// and a call whose variable took a new value was a miss.
+// Under the shared header rule, non-meaning SDK headers (X-Amz-Date,
+// Amz-Sdk-Invocation-Id, Authorization) fit even without noise, while a
+// differing RequestMeaningHeader (X-Amz-Target) or body field is refused
+// unless covered by RequestNoise.
 func TestVariableMatch_AnSDKCallIsFittedOutsideTheRequestNoise(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
 	m := sqsSend("mock-1", "dedup-rec", models.MockVariables{"dedup": bindV("dedup-rec", "body.MessageDeduplicationId")})
 	db := &varDb{perTest: []*models.Mock{m}}
 	res, err := h.VariableMatch(context.Background(), ReadVariableScope(db), sqsCall("dedup-live"), RequestNoise{}, []*models.Mock{m}, db, func(*models.Mock) bool { return true }, nil)
-	if err != nil || res.Outcome != VariableNone {
-		t.Fatalf("without the run's noise, an SDK call's headers fit the recording: %+v, %v", res, err)
-	}
-	res, err = h.VariableMatch(context.Background(), ReadVariableScope(db), sqsCall("dedup-live"), sdkNoise(), []*models.Mock{m}, db, func(*models.Mock) bool { return true }, nil)
 	if err != nil || res.Outcome != VariableServed {
-		t.Fatalf("with the run's noise, the SDK call was not served by its recording: %+v, %v", res, err)
+		t.Fatalf("with non-meaning SDK headers, the SDK call was not served: %+v, %v", res, err)
+	}
+	// A differing RequestMeaningHeader (X-Amz-Target) is refused without noise
+	// and fitted when RequestNoise covers it.
+	otherTarget := sqsCall("dedup-live")
+	otherTarget.Header = otherTarget.Header.Clone()
+	otherTarget.Header.Set("X-Amz-Target", "AmazonSQS.SendMessageBatch")
+	db2 := &varDb{perTest: []*models.Mock{m}}
+	res, err = h.VariableMatch(context.Background(), ReadVariableScope(db2), otherTarget, RequestNoise{}, []*models.Mock{m}, db2, func(*models.Mock) bool { return true }, nil)
+	if err != nil || res.Outcome != VariableNone {
+		t.Fatalf("without noise covering X-Amz-Target, differing target fit the recording: %+v, %v", res, err)
+	}
+	noise := RequestNoise{Header: map[string][]string{"x-amz-target": {}}}
+	res, err = h.VariableMatch(context.Background(), ReadVariableScope(db2), otherTarget, noise, []*models.Mock{m}, db2, func(*models.Mock) bool { return true }, nil)
+	if err != nil || res.Outcome != VariableServed {
+		t.Fatalf("with RequestNoise covering x-amz-target, the SDK call was not served: %+v, %v", res, err)
 	}
 }
 
@@ -213,6 +224,9 @@ func TestStrictFitsHoldsAnotherParsersRecordingsToTheStrictRule(t *testing.T) {
 	})) {
 		t.Fatal("a call signed with other credentials does not fit (the access key is not compared)")
 	}
+	// Under the shared header rule, Authorization is not a RequestMeaningHeader so changed region
+	// or signed headers still fit, while RequestMeaningHeaders (X-Amz-Target,
+	// Content-Type) still refuse.
 	for name, edit := range map[string]func(h http.Header){
 		"another region": func(h http.Header) {
 			h.Set("Authorization", strings.Replace(h.Get("Authorization"), "us-east-1", "eu-west-1", 1))
@@ -220,6 +234,12 @@ func TestStrictFitsHoldsAnotherParsersRecordingsToTheStrictRule(t *testing.T) {
 		"other signed headers": func(h http.Header) {
 			h.Set("Authorization", strings.Replace(h.Get("Authorization"), "content-type;", "", 1))
 		},
+	} {
+		if !fits(other(edit)) {
+			t.Fatalf("%s: a changed Authorization should still fit", name)
+		}
+	}
+	for name, edit := range map[string]func(h http.Header){
 		"another operation":      func(h http.Header) { h.Set("X-Amz-Target", "AmazonSQS.SendMessageBatch") },
 		"another header's value": func(h http.Header) { h.Set("Content-Type", "application/json") },
 	} {

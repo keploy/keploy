@@ -294,17 +294,20 @@ func TestVariables_AMissNamesItsVariablesPlaces(t *testing.T) {
 		if got := models.MissShape(models.UnmatchedCall{Protocol: rep.Protocol, ActualSummary: rep.ActualSummary, FieldDiffs: rep.FieldDiffs, VariablePlaces: rep.VariablePlaces}); got != "PUT /orders/{}" {
 			t.Fatalf("the miss's shape is %q, want PUT /orders/{}", got)
 		}
+		// ExactMatching is active by default (even with KEPLOY_PROVEN unset),
+		// so the miss still carries route variable places and keeps the
+		// escaped path summary.
 		t.Setenv(provenswitch.Env, "")
-		if off := h.buildHTTPMismatchReport(context.Background(), r, live.body, db, nil, nil, nil, diag); off.VariablePlaces != nil {
-			t.Fatalf("with the switch off a miss carries no places, got %v", off.VariablePlaces)
+		if off := h.buildHTTPMismatchReport(context.Background(), r, live.body, db, nil, nil, nil, diag); !slices.Equal(off.VariablePlaces, []string{"url.path[1]"}) {
+			t.Fatalf("with KEPLOY_PROVEN unset a miss still carries route places, got %v", off.VariablePlaces)
 		}
 		encoded, err := url.Parse("/orders/a%2Fb")
 		if err != nil {
 			t.Fatal(err)
 		}
 		er := &http.Request{Method: "PUT", URL: encoded, Header: http.Header{"Content-Type": []string{"application/json"}}}
-		if off := h.buildHTTPMismatchReport(context.Background(), er, live.body, db, nil, nil, nil, diag); off.VariablePlaces != nil || off.ActualSummary != "PUT /orders/a/b" {
-			t.Fatalf("with the switch off a miss names its path decoded, as before, with no places: got %q %v", off.ActualSummary, off.VariablePlaces)
+		if off := h.buildHTTPMismatchReport(context.Background(), er, live.body, db, nil, nil, nil, diag); !slices.Equal(off.VariablePlaces, []string{"url.path[1]"}) || off.ActualSummary != "PUT /orders/a%2Fb" {
+			t.Fatalf("with KEPLOY_PROVEN unset a miss keeps escaped path and places: got %q %v", off.ActualSummary, off.VariablePlaces)
 		}
 	})
 	t.Run("buildHTTPMismatchReport with no closest mock takes the matcher's pool", func(t *testing.T) {
@@ -1365,8 +1368,9 @@ func httpRequest(method, path string) *http.Request {
 	return r
 }
 
-// With the switch off the miss report of a call against a mock with
-// variables is main's: its field diffs name every place that differs.
+// ExactMatching is active by default (even with KEPLOY_PROVEN="0"), so the
+// miss report restores variable places (body.id) and diffs only non-variable
+// fields (body.item).
 func TestVariables_SwitchOffTheReportIsAsOnMain(t *testing.T) {
 	t.Setenv(provenswitch.Env, "0")
 	h := newHTTP()
@@ -1380,8 +1384,8 @@ func TestVariables_SwitchOffTheReportIsAsOnMain(t *testing.T) {
 	for _, d := range rep.FieldDiffs {
 		paths[d.Path] = true
 	}
-	if !paths["body.id"] || !paths["body.item"] {
-		t.Fatalf("switch off: field diffs %+v", rep.FieldDiffs)
+	if paths["body.id"] || !paths["body.item"] {
+		t.Fatalf("default exact matching: field diffs %+v; want body.item only (body.id restored)", rep.FieldDiffs)
 	}
 }
 
@@ -1871,12 +1875,11 @@ func TestVariables_NoiseOverAUsePlaceDoesNotExcuseAnotherValue(t *testing.T) {
 	}
 }
 
-// A wrong token in a header misses with the evidence of the recording whose
-// turn it is, even when another test's recording of the same request
-// carries that header as a literal: the header's value is compared outside
-// a recording's variables' places (strictDiff), so that recording is not
-// this call. Main compared header keys only, so it answered (reported by
-// A2's #4801 review).
+// A wrong value in a RequestMeaningHeader misses with the evidence of the
+// recording whose turn it is, even when another test's recording of the same
+// request carries that header as a literal: the RequestMeaningHeader's value
+// is compared outside a recording's variables' places (strictDiff), so that
+// recording is not this call.
 func TestVariables_AWrongHeaderTokenMissesThoughAnotherRecordingHasItAsALiteral(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	h := newHTTP()
@@ -1884,18 +1887,18 @@ func TestVariables_AWrongHeaderTokenMissesThoughAnotherRecordingHasItAsALiteral(
 		models.MockVariables{"token": bindV("t-rec", "url.query.token")}), 1)
 	me := func(name, tok string, seq int, vars models.MockVariables) *models.Mock {
 		m := reusable(at(varMock(name, "GET", "http://api/me", "", 200, `{"me":"`+name+`"}`, vars), seq))
-		m.Spec.HTTPReq.Header["X-Tok"] = tok
+		m.Spec.HTTPReq.Header["X-Amz-Target"] = tok
 		m.Spec.HTTPReq.Header["X-Trace"] = "tr-1"
 		return m
 	}
-	a1 := me("a-1", "t-rec", 2, models.MockVariables{"token": useV("t-rec", []string{"header.X-Tok"})})
-	a2 := me("a-2", "t-rec", 3, models.MockVariables{"token": useV("t-rec", []string{"header.X-Tok"})})
-	// Another test's: only its trace is a variable; its token is a literal.
+	a1 := me("a-1", "t-rec", 2, models.MockVariables{"token": useV("t-rec", []string{"header.X-Amz-Target"})})
+	a2 := me("a-2", "t-rec", 3, models.MockVariables{"token": useV("t-rec", []string{"header.X-Amz-Target"})})
+	// Another test's: only its trace is a variable; its X-Amz-Target is a literal.
 	c1 := me("c-1", "t-other", 9, models.MockVariables{"trace": bindV("tr-1", "header.X-Trace")})
 	db := &varDb{perTest: []*models.Mock{login}, session: []*models.Mock{c1, a1, a2}}
 	call := func(tok string) (bool, *models.Mock, *matchDiag) {
 		r := liveReq("GET", "http://api/me", "")
-		r.header.Set("X-Tok", tok)
+		r.header.Set("X-Amz-Target", tok)
 		r.header.Set("X-Trace", "tr-1")
 		return matchVar(t, h, db, r)
 	}
@@ -1912,8 +1915,8 @@ func TestVariables_AWrongHeaderTokenMissesThoughAnotherRecordingHasItAsALiteral(
 	// The evidence is this test's recording's, never another test's: the
 	// variable pass names the first recording in the pool whose variable
 	// does not hold.
-	if p := wantProblem(t, ok, diag, "this call sent"); (p.mock != "a-1" && p.mock != "a-2") || p.place != "header.X-Tok" || p.kind != models.DiffKindVariable {
-		t.Fatalf("evidence %+v, want this test's recording's at header.X-Tok", p)
+	if p := wantProblem(t, ok, diag, "this call sent"); (p.mock != "a-1" && p.mock != "a-2") || p.place != "header.X-Amz-Target" || p.kind != models.DiffKindVariable {
+		t.Fatalf("evidence %+v, want this test's recording's at header.X-Amz-Target", p)
 	}
 }
 
@@ -2006,17 +2009,17 @@ func TestVariables_KeployYmlNoiseWidensTheComparison(t *testing.T) {
 		return ok, stub
 	}
 
-	// A recording with variables, its X-Request-Id another value: served
-	// only with the header in keploy.yml's noise.
+	// A recording with variables, its RequestMeaningHeader (X-Amz-Target)
+	// another value: served only with the header in keploy.yml's noise.
 	order := at(varMock("order", "POST", "http://store/orders", `{"id":"ord-rec"}`, 201, `{"id":"ord-rec"}`,
 		models.MockVariables{"orderId": bindV("ord-rec", "body.id", "body.id")}), 1)
-	order.Spec.HTTPReq.Header["X-Request-Id"] = "rq-1"
+	order.Spec.HTTPReq.Header["X-Amz-Target"] = "Orders.CreateV1"
 	live := liveReq("POST", "/orders", `{"id":"ord-live"}`)
-	live.header.Set("X-Request-Id", "rq-2")
+	live.header.Set("X-Amz-Target", "Orders.CreateV2")
 	if ok, _ := call(&varDb{perTest: []*models.Mock{order}}, live, nil, nil); ok {
-		t.Fatal("another X-Request-Id was served without noise")
+		t.Fatal("another X-Amz-Target was served without noise")
 	}
-	if ok, stub := call(&varDb{perTest: []*models.Mock{order}}, live, map[string][]string{"x-request-id": {}}, nil); !ok || stub.Name != "order" {
+	if ok, stub := call(&varDb{perTest: []*models.Mock{order}}, live, map[string][]string{"x-amz-target": {}}, nil); !ok || stub.Name != "order" {
 		t.Fatal("keploy.yml's header noise did not widen the recording with variables")
 	}
 
@@ -2037,20 +2040,20 @@ func TestVariables_KeployYmlNoiseWidensTheComparison(t *testing.T) {
 
 	// The same two the other way round: the recording with variables
 	// differs in a body field keploy.yml's noise names, and the exact one
-	// in a header it names.
+	// in a RequestMeaningHeader it names.
 	stamped := at(varMock("stamped", "POST", "http://store/orders", `{"id":"ord-rec","ts":"t1"}`, 201, `{"id":"ord-rec"}`,
 		models.MockVariables{"orderId": bindV("ord-rec", "body.id", "body.id")}), 1)
 	if ok, stub := call(&varDb{perTest: []*models.Mock{stamped}}, liveReq("POST", "/orders", `{"id":"ord-live","ts":"t9"}`), nil, map[string][]string{"ts": {}}); !ok || stub.Name != "stamped" {
 		t.Fatal("keploy.yml's request-body noise did not widen the recording with variables")
 	}
 	exactHdr := at(varMock("exact-hdr", "POST", "http://store/confirm", `{"id":"ord-x","ts":"t1"}`, 200, `{}`, nil), 3)
-	exactHdr.Spec.HTTPReq.Header["X-Request-Id"] = "rq-1"
+	exactHdr.Spec.HTTPReq.Header["X-Amz-Target"] = "Orders.ConfirmV1"
 	useHdr := at(varMock("use-hdr", "POST", "http://store/confirm", `{"id":"ord-rec","ts":"t1"}`, 200, `{}`,
 		models.MockVariables{"orderId": useV("ord-rec", []string{"body.id"})}), 2)
-	useHdr.Spec.HTTPReq.Header["X-Request-Id"] = "rq-1"
+	useHdr.Spec.HTTPReq.Header["X-Amz-Target"] = "Orders.ConfirmV1"
 	confirmHdr := liveReq("POST", "/confirm", `{"id":"ord-x","ts":"t1"}`)
-	confirmHdr.header.Set("X-Request-Id", "rq-2")
-	if ok, stub := call(&varDb{perTest: []*models.Mock{useHdr, exactHdr}}, confirmHdr, map[string][]string{"x-request-id": {}}, nil); !ok || stub.Name != "exact-hdr" {
+	confirmHdr.header.Set("X-Amz-Target", "Orders.ConfirmV2")
+	if ok, stub := call(&varDb{perTest: []*models.Mock{useHdr, exactHdr}}, confirmHdr, map[string][]string{"x-amz-target": {}}, nil); !ok || stub.Name != "exact-hdr" {
 		t.Fatalf("keploy.yml's header noise did not widen the exact pass: ok=%v stub=%v", ok, stub)
 	}
 }

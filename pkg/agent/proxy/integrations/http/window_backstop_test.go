@@ -866,10 +866,12 @@ func TestHTTPWindowBackstop_CoarseFallback_ConsumeOutside_And_ExactSequenceExhau
 			if uErr1 != nil || wErr1 != nil || !uOk1 || !wOk1 || uStub1.Name != "pl-00000" || wStub1.Name != "pl-00000" {
 				t.Fatalf("exact pool call 1 mismatch: unlim=(%v,%v,%v) win=(%v,%v,%v)", uOk1, uStub1, uErr1, wOk1, wStub1, wErr1)
 			}
-			// Call #2: pl-04199 (full[hi-1]) is NOT offered -> BOTH must exhaust with MatchPhaseExhausted!
+			// Call #2: under the outside-of-test rule (ServeExactPool before any
+			// test opens runs released selection over the unspent staged pool in
+			// recorded order), BOTH unlim and win advance to pl-00001 identically.
 			uOk2, uStub2, uPhase2, _, uErr2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, uMM, uMM, nil, true, true)
 			wOk2, wStub2, wPhase2, _, wErr2 := httpparser.MatchForWindowTest(ctx, "GET", "http://api.internal/v1/pool-seq", getHdrs, nil, wMM, wMM, nil, true, true)
-			if uErr2 != nil || wErr2 != nil || uOk2 || wOk2 || uPhase2 != wPhase2 || wPhase2 != models.MatchPhaseExhausted {
+			if uErr2 != nil || wErr2 != nil || !uOk2 || !wOk2 || uStub2.Name != "pl-00001" || wStub2.Name != "pl-00001" || uPhase2 != wPhase2 {
 				t.Fatalf("exact pool call 2 mismatch: unlim=(ok=%v stub=%v phase=%q err=%v) win=(ok=%v stub=%v phase=%q err=%v)",
 					uOk2, uStub2, uPhase2, uErr2, wOk2, wStub2, wPhase2, wErr2)
 			}

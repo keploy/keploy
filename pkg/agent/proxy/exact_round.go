@@ -1594,7 +1594,7 @@ func (h *heldScope) OutsideUsedBetween(name string) bool {
 		return false
 	}
 	if h.heldIn != nil && h.heldIn.outside != nil {
-		return h.heldIn.outside.consumedBetween(name, h.heldIn.epoch.Load())
+		return h.heldIn.outside.consumedOutsidePool(name, h.heldIn.epoch.Load())
 	}
 	return h.MockManager.OutsideUsedBetween(name)
 }

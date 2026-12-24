@@ -5113,7 +5113,7 @@ func (m *MockManager) OutsideUsedBetween(name string) bool {
 	if v == nil || v.outside == nil {
 		return false
 	}
-	return v.outside.consumedBetween(name, v.epoch.Load())
+	return v.outside.consumedOutsidePool(name, v.epoch.Load())
 }
 
 // bootStagedVisible reports whether mk is a staged recording explicitly
@@ -5289,7 +5289,7 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 			if wait == nil && verdict == exactPass && tier != nil {
 				genBefore := m.StagingGeneration()
 				if !tier() {
-					if v != nil && v.test == "" && !g.windowed(v) && door == restoreDoorUpdate && mk != nil && !mk.IsProtocolPhase() && !m.stalePooled(mk) && (v.isBootOffered(mk.Name) || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
+					if v != nil && v.test == "" && !g.windowed(v) && door == restoreDoorUpdate && mk != nil && !mk.IsProtocolPhase() && !m.stalePooled(mk) && (v.isBootOffered(mk) || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
 						verdict = exactServed
 						advanceGapOrder = true
 						fallbackBumpGap = true

@@ -777,28 +777,29 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						zap.String("test", again.Test), zap.String("call", shapeSummary(request)), utils.PathTagField(models.URLPathTag(ctx, request.Method, request.URL)), zap.String("read", again.Mock.TestModeInfo.ReadMark().Name), zap.Int("recorded", again.Recorded), zap.String("mock", again.Mock.Name))
 					stub, ok, diag, lmiss, repeat = again.Mock, true, nil, nil, true
 				}
-				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil {
-					// In default strict mode, an identical repeat of a call the open
-					// test already answered is answered again with its last matching
-					// recording (exact equality only, never a message delivery such as
-					// SQS ReceiveMessage or Kafka fetch). Exact view marks own mocks
-					// ConsumeReuse, so this path handles repeats after the test's own
-					// recording is consumed.
+				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
+					(input.method == http.MethodGet || input.method == http.MethodHead) {
+					// In default strict mode, an identical repeat of a READ
+					// (GET/HEAD) the open test already answered is answered again
+					// with its last matching recording (exact equality only, never
+					// a write or a message delivery such as SQS ReceiveMessage or
+					// Kafka fetch). Exact view marks own mocks ConsumeReuse, so
+					// this path handles repeats after the test's own recording is
+					// consumed (and before the startup band).
 					repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 					liveDest := liveDestination(reqCtx, input)
-					isReadMethod := input.method == http.MethodGet || input.method == http.MethodHead
 					// Same host always comes first on repeats as well.
 					for _, requireSameHost := range []bool{true, false} {
 						for i := len(extraMatched) - 1; i >= 0; i-- {
 							cand := extraMatched[i]
-							if cand == nil || models.IsMessageDelivery(cand) {
+							if cand == nil || cand.Spec.HTTPResp == nil || models.IsMessageDelivery(cand) {
 								continue
 							}
 							sameHost := sameDestination(liveDest, recordedDestination(cand))
 							if requireSameHost != sameHost {
 								continue
 							}
-							if !cand.StatesLifetime() && (!sameHost || !isReadMethod) {
+							if !cand.StatesLifetime() && !sameHost {
 								continue
 							}
 							if !hasVariables(cand) && len(strictDiff(reqCtx, input, liveDest, cand, repeatNoise)) != 0 {

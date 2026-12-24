@@ -337,25 +337,36 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	var rollbackHeader func()
 	var emitHeaderNotice func(*models.Mock)
 	fits, rollbackHeader, emitHeaderNotice = h.rankHeaderFits(input, live, fits, own, mockDb, n)
-	// Same host always comes first: if every remaining unused fit belongs to
-	// ANOTHER host, never steal another host's recording for a repeated READ
-	// when this test already answered an exact recording of the live host
-	// (let decodeHTTP's repeat-read path re-serve the right host's recording).
-	if len(fits) > 0 && !sameDestination(live, recordedDestination(fits[0])) &&
-		(input.method == http.MethodGet || input.method == http.MethodHead) {
-		if er, ok := mockDb.(integrations.ExactConsumedReader); ok {
-			for _, cm := range er.ConsumedTestMocks() {
-				if cm == nil || cm.Spec.HTTPReq == nil || models.IsMessageDelivery(cm) {
-					continue
-				}
-				if !sameDestination(live, recordedDestination(cm)) {
-					continue
-				}
-				if string(cm.Spec.HTTPReq.Method) == input.method && !hasVariables(cm) && strictFitsMock(ctx, input, live, cm, n) {
-					if rollbackHeader != nil {
-						rollbackHeader()
+	// Own-test repeat BEFORE startup band & same host always first:
+	// when every remaining unused fit belongs to another host OR to the
+	// non-owned startup/session band (own != nil && !own(fits[0])), never
+	// steal it for a repeated READ (GET/HEAD) in default strict mode when
+	// this test already answered an exact non-message-delivery recording of
+	// its own (let decodeHTTP's repeat-read path re-serve the test's own last
+	// recording: a1,a1 before boot, and same-host repeat before another host).
+	// A cross-host consumed mock NEVER preempts a same-host recording.
+	if len(fits) > 0 && (input.method == http.MethodGet || input.method == http.MethodHead) {
+		fitsSameHost := sameDestination(live, recordedDestination(fits[0]))
+		fitsOwned := own == nil || own(fits[0])
+		if !fitsSameHost || (!provenswitch.On() && !fitsOwned) {
+			if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView {
+				for _, cm := range consumed {
+					if cm == nil || cm.Spec.HTTPReq == nil || cm.Spec.HTTPResp == nil || models.IsMessageDelivery(cm) {
+						continue
 					}
-					return nil, nil, false, nil
+					cmSameHost := sameDestination(live, recordedDestination(cm))
+					if fitsSameHost && !cmSameHost {
+						continue
+					}
+					if !fitsSameHost && fitsOwned && !cmSameHost {
+						continue
+					}
+					if string(cm.Spec.HTTPReq.Method) == input.method && !hasVariables(cm) && strictFitsMock(ctx, input, live, cm, n) {
+						if rollbackHeader != nil {
+							rollbackHeader()
+						}
+						return nil, nil, false, nil
+					}
 				}
 			}
 		}
@@ -388,7 +399,7 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 			if !exactSeq && hasCursor && len(otherGroup) > 0 {
 				hasUnserved := false
 				for _, m := range sameGroup {
-					if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKey(m), 2) == 0 {
+					if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
 						hasUnserved = true
 						break
 					}
@@ -405,7 +416,7 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 							continue
 						}
 						sameDestOther = append(sameDestOther, m)
-						if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKey(m), 2) == 0 {
+						if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
 							otherHasUnserved = true
 						}
 					}
@@ -464,9 +475,10 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() {
-		// Restore exact-only repeat for per-test stateful recordings
-		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery)
+	if !provenswitch.On() && (input.method == http.MethodGet || input.method == http.MethodHead) {
+		// Restore exact-only repeat for per-test stateful READ recordings
+		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery),
+		// never for writes (POST/PUT/PATCH/DELETE) or message deliveries,
 		// while keeping strict-proven MissExtraCall semantics intact.
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
@@ -813,7 +825,7 @@ func (h *HTTP) pickRankedVarHit(hits []*varHit, own func(*models.Mock) bool, moc
 		if !exactSeq && hasCursor && len(otherGroup) > 0 {
 			hasUnserved := false
 			for _, hit := range sameGroup {
-				if hit.mock.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKey(hit.mock), 2) == 0 {
+				if hit.mock.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(hit.mock, own != nil && own(hit.mock)), 2) == 0 {
 					hasUnserved = true
 					break
 				}
@@ -826,7 +838,7 @@ func (h *HTTP) pickRankedVarHit(hits []*varHit, own func(*models.Mock) bool, moc
 						continue
 					}
 					sameDestOther = append(sameDestOther, hit)
-					if hit.mock.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKey(hit.mock), 2) == 0 {
+					if hit.mock.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(hit.mock, own != nil && own(hit.mock)), 2) == 0 {
 						otherHasUnserved = true
 					}
 				}
@@ -1262,7 +1274,7 @@ func (h *HTTP) strictCursorPick(fits []*models.Mock, own func(*models.Mock) bool
 	}
 	group, cs, bg, ofBand := statefulBand(first, group, own, mockDb, cs)
 	sort.SliceStable(group, func(i, j int) bool { return recordedBefore(group[i], group[j]) })
-	i, commit, answered := bandPick(group, cs, bg, mockDb, statefulMember(member, ofBand))
+	i, commit, answered := bandPick(group, cs, bg, own, mockDb, statefulMember(member, ofBand))
 	if answered != nil {
 		return nil, nil, answered
 	}
@@ -1283,11 +1295,11 @@ func statefulMember(member, ofBand func(*models.Mock) bool) func(*models.Mock) b
 // bandPick is servedPick over a band (statefulBand) in record order, with
 // cs; under exact serving it is bandWalk's, over one view. answered is
 // servedWalk's miss.
-func bandPick(group []*models.Mock, cs integrations.MockCursor, bg bool, mockDb integrations.MockMemDb, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
+func bandPick(group []*models.Mock, cs integrations.MockCursor, bg bool, own func(*models.Mock) bool, mockDb integrations.MockMemDb, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
 	if sv, exact := integrations.SequenceViewOf(mockDb); exact {
 		return bandWalk(group, cs, bg, sv, mockDb, member)
 	}
-	i, commit := servedPick(group, cs)
+	i, commit := servedPickFor(group, cs, own)
 	return i, commit, nil
 }
 

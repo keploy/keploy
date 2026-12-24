@@ -378,17 +378,35 @@ func plainPrint(m *models.Mock) (uint64, bool) {
 // false) to fail closed into rest.
 func strictMaskedPrint(m *models.Mock, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
 	r := m.Spec.HTTPReq
-	if r == nil || r.BodyUndecoded || len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) || len(m.Noise) > 0 {
+	if r == nil || r.BodyUndecoded || len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) {
 		return nil, 0, false
 	}
 	if mt := mediaTypeKey(headerValue(r.Header, "Content-Type")); mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
 		return nil, 0, false
+	}
+	// Response-only m.Noise must not disable request-body masked indexing; only
+	// fail closed to rest when m.Noise actually redacts the request body.
+	var plainSum uint64
+	hasPlainSum := false
+	if len(m.Noise) > 0 {
+		k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
+		if k.redacted(r.Body) {
+			return nil, 0, false
+		}
+		sum, ok := bodyPrint(recordedBody(r), k.redacted)
+		if !ok {
+			return nil, 0, false
+		}
+		plainSum, hasPlainSum = sum, true
 	}
 	mask, ok := parseBodyNoiseMask(m.Spec.ReqBodyNoise, false, cache)
 	if !ok {
 		return nil, 0, false
 	}
 	if mask == nil {
+		if hasPlainSum {
+			return nil, plainSum, true
+		}
 		sum, ok := bodyPrint(recordedBody(r), nil)
 		return nil, sum, ok
 	}

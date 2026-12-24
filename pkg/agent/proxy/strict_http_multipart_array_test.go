@@ -338,16 +338,34 @@ func TestStrictHTTP_RealMockManager_JSONArrayOrderUniqueFit(t *testing.T) {
 		}
 	})
 
-	t.Run("two_distinct_fitting_unused_recordings_refused", func(t *testing.T) {
-		m1 := makeExactHTTPMock("amb-1", http.MethodPost, "api.local", "/v1/rank", "application/json", `{"ids":[1,2,3]}`, `{"winner":"first"}`, t0)
-		m2 := makeExactHTTPMock("amb-2", http.MethodPost, "api.local", "/v1/rank", "application/json", `{"ids":[3,2,1]}`, `{"winner":"second"}`, t0.Add(time.Second))
-		mm := stageExactTestMM(t, "t-arr-amb", []*models.Mock{m1, m2}, t0)
-		h := httpint.New(zap.NewNop())
+	t.Run("two_different_orders_served_in_recorded_order_one_notice", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		logger := zap.New(core)
 
-		// Live [2,1,3] matches BOTH distinct unused recordings -> REFUSED (ambiguous).
-		status, _ := sendRawHTTPWithBody(t, h, mm, makeRawHTTPRequest(http.MethodPost, "api.local", "/v1/rank", "application/json", `{"ids":[2,1,3]}`))
-		if status == http.StatusOK {
-			t.Fatalf("ambiguous JSON array reorder across two distinct recordings must be refused, got 200")
+		m1 := makeExactHTTPMock("list-ord-1", http.MethodPost, "api.local", "/v1/rank", "application/json", `{"ids":[1,2,3]}`, `{"winner":"first"}`, t0)
+		m2 := makeExactHTTPMock("list-ord-2", http.MethodPost, "api.local", "/v1/rank", "application/json", `{"ids":[3,2,1]}`, `{"winner":"second"}`, t0.Add(time.Second))
+		mm := stageExactTestMM(t, "t-arr-list-rule", []*models.Mock{m1, m2}, t0)
+		h := httpint.New(logger)
+
+		// Counter-test: one element changed ([2,1,4]) -> REFUSED 502.
+		if s, _ := sendRawHTTPWithBody(t, h, mm, makeRawHTTPRequest(http.MethodPost, "api.local", "/v1/rank", "application/json", `{"ids":[2,1,4]}`)); s == http.StatusOK {
+			t.Fatalf("changed element [2,1,4] must be refused, got 200")
+		}
+
+		// List rule: two unused recordings in different orders ([1,2,3], [3,2,1])
+		// with different answers; live sends a third order [2,1,3] twice ->
+		// served in recorded order (first, then second) with one notice per set.
+		s1, b1 := sendRawHTTPWithBody(t, h, mm, makeRawHTTPRequest(http.MethodPost, "api.local", "/v1/rank", "application/json", `{"ids":[2,1,3]}`))
+		if s1 != http.StatusOK || b1 != `{"winner":"first"}` {
+			t.Fatalf("first list-order call failed: status=%d body=%q", s1, b1)
+		}
+		s2, b2 := sendRawHTTPWithBody(t, h, mm, makeRawHTTPRequest(http.MethodPost, "api.local", "/v1/rank", "application/json", `{"ids":[2,1,3]}`))
+		if s2 != http.StatusOK || b2 != `{"winner":"second"}` {
+			t.Fatalf("second list-order call failed: status=%d body=%q", s2, b2)
+		}
+		entries := logs.FilterMessage("http: served recording with JSON array in another order").All()
+		if len(entries) != 1 {
+			t.Fatalf("expected exactly 1 array-order Info notice per set, got %d", len(entries))
 		}
 	})
 
@@ -686,7 +704,7 @@ func TestStrictHTTP_RealMockManager_PIIMaskedPathUniqueFit(t *testing.T) {
 		}
 	})
 
-	t.Run("unmasked_or_ambiguous_pii_masked_recordings_refused", func(t *testing.T) {
+	t.Run("unmasked_refused_and_multiple_pii_masked_served_in_recorded_order", func(t *testing.T) {
 		mUnmasked := makeExactHTTPMock("unmasked", http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-a/ts-1", "", "", `{"u":1}`, t0)
 		mmUn := stageExactTestMM(t, "t-unmasked", []*models.Mock{mUnmasked}, t0)
 		h := httpint.New(zap.NewNop())
@@ -694,14 +712,24 @@ func TestStrictHTTP_RealMockManager_PIIMaskedPathUniqueFit(t *testing.T) {
 			t.Fatalf("unmasked recording with differing path segment must stay refused, got 200")
 		}
 
-		// Two distinct PII-masked recordings both differing by 1 segment -> REFUSED (ambiguous).
+		// Look-alike rule: two unused PII-masked recordings
+		// differing only at the masked segment are served in recorded order
+		// with one notice per set.
+		core, logs := observer.New(zap.InfoLevel)
+		hLogged := httpint.New(zap.New(core))
 		mA := makeExactHTTPMock("pii-a", http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-a/ts-1", "", "", `{"a":1}`, t0)
 		mA.Spec.Metadata["keployPII"] = "v1:1111"
 		mB := makeExactHTTPMock("pii-b", http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-b/ts-1", "", "", `{"b":2}`, t0.Add(time.Second))
 		mB.Spec.Metadata["keployPII"] = "v1:1111"
 		mmAmb := stageExactTestMM(t, "t-pii-amb", []*models.Mock{mA, mB}, t0)
-		if s, _ := sendRawHTTPWithBody(t, h, mmAmb, makeRawHTTPRequest(http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-c/ts-1", "", "")); s == http.StatusOK {
-			t.Fatalf("ambiguous 2-recording PII-masked path must be refused, got 200")
+		if s, b := sendRawHTTPWithBody(t, hLogged, mmAmb, makeRawHTTPRequest(http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-c/ts-1", "", "")); s != http.StatusOK || b != `{"a":1}` {
+			t.Fatalf("first PII-masked look-alike must serve first recording, got (%d, %q)", s, b)
+		}
+		if s, b := sendRawHTTPWithBody(t, hLogged, mmAmb, makeRawHTTPRequest(http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-d/ts-1", "", "")); s != http.StatusOK || b != `{"b":2}` {
+			t.Fatalf("second PII-masked look-alike must serve second recording, got (%d, %q)", s, b)
+		}
+		if n := len(logs.FilterMessage("http: served PII-masked recording with one differing URL segment or query value").All()); n != 1 {
+			t.Fatalf("expected 1 PII-masked path notice per set across look-alike recordings, got %d", n)
 		}
 	})
 }

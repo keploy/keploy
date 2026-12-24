@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/agent/starts"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -75,7 +77,12 @@ func sendRealStoreHTTP(t *testing.T, parser integrations.Integrations, db integr
 
 func sendRealStoreHTTPWithOpts(t *testing.T, parser integrations.Integrations, db integrations.MockMemDb, opts models.OutgoingOptions, method, host, path string, hdrs map[string]string, body string) (int, string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	return sendRealStoreHTTPWithCtx(t, t.Context(), parser, db, opts, method, host, path, hdrs, body)
+}
+
+func sendRealStoreHTTPWithCtx(t *testing.T, baseCtx context.Context, parser integrations.Integrations, db integrations.MockMemDb, opts models.OutgoingOptions, method, host, path string, hdrs map[string]string, body string) (int, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 	ctx = context.WithValue(ctx, models.ClientConnectionIDKey, "1")
 	ctx = context.WithValue(ctx, models.DestConnectionIDKey, "2")
@@ -946,15 +953,17 @@ func TestStrictHTTP_RealMockManager_TwoHostsArrayOrderPIIMaskedAndYAML(t *testin
 		mm.ServeExactTest("tc-2host-arr", []*models.Mock{mAlpha, mBeta})
 
 		parser := httpint.New(zap.NewNop())
-		st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "alpha.local", "/v1/batch",
-			map[string]string{"Content-Type": "application/json"}, `{"ids":[2,1]}`)
-		if st != http.StatusOK || body != `{"host":"alpha"}` {
-			t.Fatalf("two-host JSON array reorder alpha.local got (%d, %q), want (200, alpha)", st, body)
-		}
+		// Call beta.local FIRST even though alpha.local was recorded earlier:
+		// same-host priority must pick arr-beta ahead of earlier arr-alpha.
 		st2, body2 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "beta.local", "/v1/batch",
 			map[string]string{"Content-Type": "application/json"}, `{"ids":[2,1]}`)
 		if st2 != http.StatusOK || body2 != `{"host":"beta"}` {
 			t.Fatalf("two-host JSON array reorder beta.local got (%d, %q), want (200, beta)", st2, body2)
+		}
+		st, body := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "alpha.local", "/v1/batch",
+			map[string]string{"Content-Type": "application/json"}, `{"ids":[2,1]}`)
+		if st != http.StatusOK || body != `{"host":"alpha"}` {
+			t.Fatalf("two-host JSON array reorder alpha.local got (%d, %q), want (200, alpha)", st, body)
 		}
 	})
 
@@ -972,6 +981,12 @@ func TestStrictHTTP_RealMockManager_TwoHostsArrayOrderPIIMaskedAndYAML(t *testin
 		mm.ServeExactTest("tc-2host-pii", []*models.Mock{mAlpha, mBeta})
 
 		parser := httpint.New(zap.NewNop())
+		// Call beta.local FIRST even though alpha.local was recorded earlier:
+		// same-host priority must pick pii-beta ahead of earlier pii-alpha.
+		st2, body2 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "beta.local", "/v1/orgs/live-org-88/info", nil, "")
+		if st2 != http.StatusOK || body2 != `{"host":"beta"}` {
+			t.Fatalf("two-host PII masked path beta.local got (%d, %q), want (200, beta)", st2, body2)
+		}
 		st, body := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "alpha.local", "/v1/orgs/live-org-99/info", nil, "")
 		if st != http.StatusOK || body != `{"host":"alpha"}` {
 			t.Fatalf("two-host PII masked path alpha.local got (%d, %q), want (200, alpha)", st, body)
@@ -1047,6 +1062,12 @@ func TestStrictHTTP_RealMockManager_AbsentHeaderExcusalAndPolicyRefusal(t *testi
 //     are NOT deduplicated by strictIndexed so preferLatestStartupBoot serves 200.
 func TestStrictHTTP_RealMockManager_StrictIndexExtraLiveHeaderAndStartupBoot(t *testing.T) {
 	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	// Exercise the production !verifying fast-path in strictIndexedAdmit
+	// (KEPLOY_EXACT_VIEW_VERIFY is unset in production customer runs).
+	verify := exactViewVerify.Load()
+	exactViewVerify.Store(false)
+	t.Cleanup(func() { exactViewVerify.Store(verify) })
 
 	t.Run("unauthenticated_before_authorized_serves_authorized", func(t *testing.T) {
 		mGuest := makeRealStoreHTTPMock("auth-guest", http.MethodGet, "api.local", "/v1/profile",
@@ -1347,4 +1368,671 @@ func TestStrictHTTP_RealMockManager_TwoProcessesMockReplayNoMix(t *testing.T) {
 			})
 		}
 	}
+
+	// Uncached non-kept scoped replay: real MockManager + real scopedMockDb (non-kept
+	// ElsewhereGeneration, no index allowed) serves 5 identical reads over
+	// 3 keeping-door recordings as 1, 2, 3, 3, 3 with 0 cached entries.
+	t.Run("uncached_nonkept_five_reads_over_three_recordings_serves_1_2_3_3_3", func(t *testing.T) {
+		p1 := makeRealStoreHTTPMock("unc-1", http.MethodGet, "poll.local", "/v1/status",
+			map[string]string{"Accept": "application/json"}, "", `{"seq":1}`, t0)
+		p2 := makeRealStoreHTTPMock("unc-2", http.MethodGet, "poll.local", "/v1/status",
+			map[string]string{"Accept": "application/json"}, "", `{"seq":2}`, t0.Add(time.Second))
+		p3 := makeRealStoreHTTPMock("unc-3", http.MethodGet, "poll.local", "/v1/status",
+			map[string]string{"Accept": "application/json"}, "", `{"seq":3}`, t0.Add(2*time.Second))
+		for _, m := range []*models.Mock{p1, p2, p3} {
+			m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+			m.TestModeInfo.LifetimeDerived = false
+			m.DeriveLifetime()
+		}
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow(nil, []*models.Mock{p1, p2, p3}, models.BaseTime, t0.Add(time.Hour))
+		mm.SetExactMatching(true)
+		mm.SetScopedSuite(true)
+
+		db := &scopedMockDb{MockMemDb: mm, live: true, pid: 9201}
+		if rev, ok := integrations.OutsidePoolRevision(db, models.HTTP); ok && integrations.KeptGeneration(rev) {
+			t.Fatalf("scopedMockDb must return non-kept revision, got %d", rev)
+		}
+		parser := httpint.New(zap.NewNop())
+		want := []string{`{"seq":1}`, `{"seq":2}`, `{"seq":3}`, `{"seq":3}`, `{"seq":3}`}
+		for i, w := range want {
+			st, body := sendRealStoreHTTP(t, parser, db, http.MethodGet, "poll.local", "/v1/status",
+				map[string]string{"Accept": "application/json"}, "")
+			if st != http.StatusOK || body != w {
+				t.Fatalf("call %d: got (%d, %q), want (200, %s)", i+1, st, body, w)
+			}
+		}
+		if got := parser.(*httpint.HTTP).OutsidePoolCacheLen(); got != 0 {
+			t.Fatalf("non-kept uncached path must keep 0 entries in outsidePoolCache, got %d", got)
+		}
+	})
+}
+
+// TestStrictHTTP_RealMockManager_OwnRepeatReadBeforeStartupAndRerun proves the
+// Own-repeat READ and test-rerun invariants through a real *MockManager:
+//  1. With ServeExactTest ON (as keploy test runs): 4 identical GETs over 3
+//     own recordings serve a1, a2, a3, a3 in default strict mode.
+//  2. With ServeExactTest ON: own recording a1 + startup recording boot with
+//     different answers serve a1, a1 (own repeat comes BEFORE startup band).
+//  3. With ServeExactTest ON: a WRITE (POST) and a message delivery (SQS
+//     ReceiveMessage) NEVER repeat (served once, then 502).
+//  4. Test rerun (A, B, A again) resets per-test servedKey marks on restaging
+//     so A's second run starts from a1, a2 (never backwards a3, a2).
+func TestStrictHTTP_RealMockManager_OwnRepeatReadBeforeStartupAndRerun(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
+
+	makeOwnGET := func(name, body string, ts time.Time) *models.Mock {
+		m := makeRealStoreHTTPMock(name, http.MethodGet, "api.local", "/counter",
+			map[string]string{"Accept": "application/json"}, "", body, ts)
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		m.TestModeInfo.LifetimeDerived = false
+		m.DeriveLifetime()
+		return m
+	}
+
+	t.Run("serve_exact_test_four_reads_over_three_own_recordings", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		a1 := makeOwnGET("a1", `{"v":"a1"}`, t0.Add(time.Second))
+		a2 := makeOwnGET("a2", `{"v":"a2"}`, t0.Add(2*time.Second))
+		a3 := makeOwnGET("a3", `{"v":"a3"}`, t0.Add(3*time.Second))
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow([]*models.Mock{a1, a2, a3}, nil, t0, t0.Add(time.Minute))
+		mm.ServeExactTest("T1", []*models.Mock{a1, a2, a3})
+		parser := httpint.New(zap.NewNop())
+		want := []string{`{"v":"a1"}`, `{"v":"a2"}`, `{"v":"a3"}`, `{"v":"a3"}`}
+		for i, w := range want {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.local", "/counter",
+				map[string]string{"Accept": "application/json"}, "")
+			if st != http.StatusOK || body != w {
+				t.Fatalf("call %d: got (%d, %q), want (200, %s)", i+1, st, body, w)
+			}
+		}
+	})
+
+	t.Run("serve_exact_test_own_repeat_before_startup_band", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		boot := makeOwnGET("boot", `{"v":"boot"}`, t0)
+		boot.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		boot.TestModeInfo.LifetimeDerived = false
+		boot.DeriveLifetime()
+		a1 := makeOwnGET("a1", `{"v":"a1"}`, t0.Add(time.Minute))
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		// Stage boot in startup/session tier so exactView offers it alongside T1's own a1.
+		mm.SetMocksWithWindow([]*models.Mock{a1}, []*models.Mock{boot}, t0.Add(59*time.Second), t0.Add(70*time.Second))
+		mm.ServeExactTest("T1", []*models.Mock{a1})
+		parser := httpint.New(zap.NewNop())
+		for i := 1; i <= 2; i++ {
+			st, body := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.local", "/counter",
+				map[string]string{"Accept": "application/json"}, "")
+			if st != http.StatusOK || body != `{"v":"a1"}` {
+				t.Fatalf("call %d: got (%d, %q), want (200, a1) — own repeat must beat startup band", i, st, body)
+			}
+		}
+	})
+
+	t.Run("serve_exact_test_write_and_message_delivery_never_repeat", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		w1 := makeRealStoreHTTPMock("w1", http.MethodPost, "api.local", "/orders",
+			map[string]string{"Content-Type": "application/json"}, `{"item":"book"}`, `{"id":"ord-1"}`, t0.Add(time.Second))
+		w1.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		w1.TestModeInfo.LifetimeDerived = false
+		w1.DeriveLifetime()
+
+		sqs := makeRealStoreHTTPMock("sqs1", http.MethodPost, "sqs.us-east-1.amazonaws.com", "/",
+			map[string]string{"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "AmazonSQS.ReceiveMessage"},
+			`{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123/q"}`,
+			`{"Messages":[{"MessageId":"m-1","Body":"hello"}]}`, t0.Add(2*time.Second))
+		sqs.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		sqs.TestModeInfo.LifetimeDerived = false
+		sqs.DeriveLifetime()
+		if !models.IsMessageDelivery(sqs) {
+			t.Fatalf("precondition: sqs mock must be classified as message delivery")
+		}
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow([]*models.Mock{w1, sqs}, nil, t0, t0.Add(time.Minute))
+		mm.ServeExactTest("T1", []*models.Mock{w1, sqs})
+		parser := httpint.New(zap.NewNop())
+
+		// Write POST: served once, second call MUST miss (502).
+		st1, b1 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/orders",
+			map[string]string{"Content-Type": "application/json"}, `{"item":"book"}`)
+		if st1 != http.StatusOK || b1 != `{"id":"ord-1"}` {
+			t.Fatalf("write call 1: got (%d, %q), want (200, ord-1)", st1, b1)
+		}
+		st2, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/orders",
+			map[string]string{"Content-Type": "application/json"}, `{"item":"book"}`)
+		if st2 != http.StatusBadGateway {
+			t.Fatalf("write call 2: got %d, want 502 (writes must never repeat)", st2)
+		}
+
+		// SQS message delivery: served once, second call MUST miss (502).
+		st3, b3 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "sqs.us-east-1.amazonaws.com", "/",
+			map[string]string{"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "AmazonSQS.ReceiveMessage"},
+			`{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123/q"}`)
+		if st3 != http.StatusOK || !strings.Contains(b3, `"m-1"`) {
+			t.Fatalf("sqs call 1: got (%d, %q), want (200, m-1)", st3, b3)
+		}
+		st4, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "sqs.us-east-1.amazonaws.com", "/",
+			map[string]string{"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "AmazonSQS.ReceiveMessage"},
+			`{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123/q"}`)
+		if st4 != http.StatusBadGateway {
+			t.Fatalf("sqs call 2: got %d, want 502 (message deliveries must never repeat)", st4)
+		}
+	})
+
+	t.Run("rerun_A_B_A_starts_from_a1_a2_not_mid_sequence", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		buildPool := func() []*models.Mock {
+			return []*models.Mock{
+				makeOwnGET("a1", `{"v":"a1"}`, t0),
+				makeOwnGET("a2", `{"v":"a2"}`, t0.Add(time.Second)),
+				makeOwnGET("a3", `{"v":"a3"}`, t0.Add(2*time.Second)),
+				makeOwnGET("b1", `{"v":"b1"}`, t0.Add(time.Minute)),
+				makeOwnGET("b2", `{"v":"b2"}`, t0.Add(time.Minute+time.Second)),
+			}
+		}
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow(buildPool(), nil, models.BaseTime, t0.Add(2*time.Minute))
+		parser := httpint.New(zap.NewNop())
+		runWindow := func(from time.Time, want []string) {
+			t.Helper()
+			mm.SetMocksWithWindow(buildPool(), nil, from.Add(-time.Second), from.Add(10*time.Second))
+			for i, w := range want {
+				st, body := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "api.local", "/counter",
+					map[string]string{"Accept": "application/json"}, "")
+				if st != http.StatusOK || body != w {
+					t.Fatalf("window %v call %d: got (%d, %q), want (200, %s)", from, i+1, st, body, w)
+				}
+			}
+		}
+		// Run A (4 calls over 3 -> a1,a2,a3,a3), Run B (3 calls over 2 -> b1,b2,b2), Run A again -> a1,a2!
+		runWindow(t0, []string{`{"v":"a1"}`, `{"v":"a2"}`, `{"v":"a3"}`, `{"v":"a3"}`})
+		runWindow(t0.Add(time.Minute), []string{`{"v":"b1"}`, `{"v":"b2"}`, `{"v":"b2"}`})
+		runWindow(t0, []string{`{"v":"a1"}`, `{"v":"a2"}`})
+	})
+
+	t.Run("two_host_own_consumed_never_preempts_same_host_startup", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		bootB := makeRealStoreHTTPMock("boot-b", http.MethodGet, "hostb.local", "/config",
+			map[string]string{"Accept": "application/json"}, "", `{"host":"B"}`, t0)
+		bootB.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+		bootB.TestModeInfo.LifetimeDerived = false
+		bootB.DeriveLifetime()
+
+		ownA := makeRealStoreHTTPMock("own-a", http.MethodGet, "hosta.local", "/config",
+			map[string]string{"Accept": "application/json"}, "", `{"host":"A"}`, t0.Add(time.Minute))
+		ownA.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		ownA.TestModeInfo.LifetimeDerived = false
+		ownA.DeriveLifetime()
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		// Stage bootB in startup/session tier so exactView offers it alongside T1's ownA.
+		mm.SetMocksWithWindow([]*models.Mock{ownA}, []*models.Mock{bootB}, t0.Add(59*time.Second), t0.Add(70*time.Second))
+		mm.ServeExactTest("T1", []*models.Mock{ownA})
+		parser := httpint.New(zap.NewNop())
+
+		// Call 1 to hostA consumes ownA.
+		st1, b1 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "hosta.local", "/config",
+			map[string]string{"Accept": "application/json"}, "")
+		if st1 != http.StatusOK || b1 != `{"host":"A"}` {
+			t.Fatalf("hostA call: got (%d, %q), want (200, host A)", st1, b1)
+		}
+		// Call 2 to hostB MUST serve exact same-host startup bootB (never cross-host ownA or 502).
+		st2, b2 := sendRealStoreHTTP(t, parser, mm, http.MethodGet, "hostb.local", "/config",
+			map[string]string{"Accept": "application/json"}, "")
+		if st2 != http.StatusOK || b2 != `{"host":"B"}` {
+			t.Fatalf("hostB call: got (%d, %q), want (200, host B)", st2, b2)
+		}
+	})
+
+	t.Run("array_order_post_write_never_repeats_without_serve_exact_test", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		rec := makeRealStoreHTTPMock("ao-post-1", http.MethodPost, "api.local", "/batch",
+			map[string]string{"Content-Type": "application/json"}, `{"ids":[1,2,3]}`, `{"ok":1}`, t0.Add(time.Second))
+		rec.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		rec.TestModeInfo.LifetimeDerived = false
+		rec.DeriveLifetime()
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow([]*models.Mock{rec}, nil, t0, t0.Add(time.Minute))
+		parser := httpint.New(zap.NewNop())
+
+		st1, b1 := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/batch",
+			map[string]string{"Content-Type": "application/json"}, `{"ids":[3,1,2]}`)
+		if st1 != http.StatusOK || b1 != `{"ok":1}` {
+			t.Fatalf("call 1: got (%d, %q), want (200, ok:1)", st1, b1)
+		}
+		st2, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/batch",
+			map[string]string{"Content-Type": "application/json"}, `{"ids":[3,1,2]}`)
+		if st2 != http.StatusBadGateway {
+			t.Fatalf("call 2: got %d, want 502 (POST write via strict_array_order must never repeat)", st2)
+		}
+	})
+
+	t.Run("giant_strict_post_write_never_repeats_without_serve_exact_test", func(t *testing.T) {
+		t.Setenv("KEPLOY_PROVEN", "")
+		rec := makeRealStoreHTTPMock("giant-post-1", http.MethodPost, "api.local", "/giant-orders",
+			map[string]string{"Content-Type": "application/json"}, `{"item":"book"}`, `{"ok":1}`, t0.Add(time.Second))
+		rec.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		rec.TestModeInfo.LifetimeDerived = false
+		rec.DeriveLifetime()
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetMocksWithWindow([]*models.Mock{rec}, nil, t0, t0.Add(time.Minute))
+		gdb := &giantCohortTestDB{MockManager: mm}
+		parser := httpint.New(zap.NewNop())
+
+		st1, b1 := sendRealStoreHTTP(t, parser, gdb, http.MethodPost, "api.local", "/giant-orders",
+			map[string]string{"Content-Type": "application/json"}, `{"item":"book"}`)
+		if st1 != http.StatusOK || b1 != `{"ok":1}` {
+			t.Fatalf("call 1: got (%d, %q), want (200, ok:1)", st1, b1)
+		}
+		st2, _ := sendRealStoreHTTP(t, parser, gdb, http.MethodPost, "api.local", "/giant-orders",
+			map[string]string{"Content-Type": "application/json"}, `{"item":"book"}`)
+		if st2 != http.StatusBadGateway {
+			t.Fatalf("call 2: got %d, want 502 (POST write via matchGiantStrict must never repeat)", st2)
+		}
+	})
+}
+
+// TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow verifies every
+// size limit, work bound, and cache guard through the real HTTP wire decoder
+// (httpint.MockOutgoing) and a real *MockManager with two tests staged,
+// testing both below and above each bound with equal and really different
+// values.
+func TestStrictHTTP_RealMockManager_LimitsAndGuardsAboveAndBelow(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	stageTwoTests := func(t *testing.T, test1Mocks []*models.Mock) *MockManager {
+		t.Helper()
+		test2Mock := makeRealStoreHTTPMock("t2-guard", http.MethodGet, "api.local", "/t2-other",
+			nil, "", `{"t":2}`, t0.Add(2*time.Minute))
+		test2Mock.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		test2Mock.TestModeInfo.LifetimeDerived = false
+		test2Mock.DeriveLifetime()
+
+		all := append([]*models.Mock{}, test1Mocks...)
+		all = append(all, test2Mock)
+
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetMocksWithWindow(all, nil, t0, t0.Add(time.Minute))
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-1", Start: t0, End: t0.Add(time.Minute)},
+			{TestCase: "test-2", Start: t0.Add(2 * time.Minute), End: t0.Add(3 * time.Minute)},
+		})
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		mm.ServeExactTest("test-1", mm.StagedMocks())
+		return mm
+	}
+
+	makePerTest := func(name, path, body, resp string, offset time.Duration) *models.Mock {
+		m := makeRealStoreHTTPMock(name, http.MethodPost, "api.local", path,
+			map[string]string{"Content-Type": "application/json"}, body, resp, t0.Add(offset))
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		m.TestModeInfo.LifetimeDerived = false
+		m.DeriveLifetime()
+		return m
+	}
+
+	t.Run("array_order_plain_bulk_objects_and_scalars_above_8192_nodes", func(t *testing.T) {
+		buildBulkObjects := func(n int, reverse bool, mutateLast bool) string {
+			var b strings.Builder
+			b.WriteString(`{"items":[`)
+			for i := 0; i < n; i++ {
+				idx := i
+				if reverse {
+					idx = n - 1 - i
+				}
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				price := idx * 10
+				if mutateLast && idx == n-1 {
+					price++
+				}
+				fmt.Fprintf(&b, `{"id":%d,"sku":"SKU-%04d","price":%d,"qty":%d,"tax":1,"cur":"USD","cat":"c%d","wh":"w1","flg":true,"tag":"t%d"}`,
+					idx, idx, price, idx%5+1, idx%7, idx%3)
+			}
+			b.WriteString(`]}`)
+			return b.String()
+		}
+
+		// 500 10-field objects (>10,000 JSON nodes): equal-reordered serves 200,
+		// 1-byte business field diff refuses 502.
+		rec := makePerTest("bulk-obj-500", "/bulk-obj", buildBulkObjects(500, false, false), `{"ok":"obj500"}`, time.Second)
+		mm := stageTwoTests(t, []*models.Mock{rec})
+		parser := httpint.New(zap.NewNop())
+
+		stDiff, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/bulk-obj",
+			map[string]string{"Content-Type": "application/json"}, buildBulkObjects(500, true, true))
+		if stDiff != http.StatusBadGateway {
+			t.Fatalf("500-object reordered with 1-field diff: got %d, want 502", stDiff)
+		}
+		stEq, bodyEq := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/bulk-obj",
+			map[string]string{"Content-Type": "application/json"}, buildBulkObjects(500, true, false))
+		if stEq != http.StatusOK || bodyEq != `{"ok":"obj500"}` {
+			t.Fatalf("500-object reordered equal: got (%d, %q), want (200, ok:obj500)", stEq, bodyEq)
+		}
+
+		// 5,000 scalar IDs (>10,000 steps across rv+lv): equal-reordered serves 200,
+		// 1-element diff refuses 502.
+		buildScalars := func(n int, reverse bool, mutateLast bool) string {
+			var b strings.Builder
+			b.WriteString(`{"ids":[`)
+			for i := 0; i < n; i++ {
+				idx := i
+				if reverse {
+					idx = n - 1 - i
+				}
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				val := idx
+				if mutateLast && idx == n-1 {
+					val += 99999
+				}
+				fmt.Fprintf(&b, `%d`, val)
+			}
+			b.WriteString(`]}`)
+			return b.String()
+		}
+		recS := makePerTest("bulk-scalar-5000", "/bulk-ids", buildScalars(5000, false, false), `{"ok":"ids5000"}`, 2*time.Second)
+		mmS := stageTwoTests(t, []*models.Mock{recS})
+		parserS := httpint.New(zap.NewNop())
+
+		stSDiff, _ := sendRealStoreHTTP(t, parserS, mmS, http.MethodPost, "api.local", "/bulk-ids",
+			map[string]string{"Content-Type": "application/json"}, buildScalars(5000, true, true))
+		if stSDiff != http.StatusBadGateway {
+			t.Fatalf("5000-scalar reordered with diff: got %d, want 502", stSDiff)
+		}
+		stSEq, bodySEq := sendRealStoreHTTP(t, parserS, mmS, http.MethodPost, "api.local", "/bulk-ids",
+			map[string]string{"Content-Type": "application/json"}, buildScalars(5000, true, false))
+		if stSEq != http.StatusOK || bodySEq != `{"ok":"ids5000"}` {
+			t.Fatalf("5000-scalar reordered equal: got (%d, %q), want (200, ok:ids5000)", stSEq, bodySEq)
+		}
+	})
+
+	t.Run("array_order_noisy_bipartite_below_and_above_8192_pairs", func(t *testing.T) {
+		buildNoisyItems := func(n int, reverse bool, tsShift int, mutateBiz bool) string {
+			var b strings.Builder
+			b.WriteString(`{"items":[`)
+			for i := 0; i < n; i++ {
+				idx := i
+				if reverse {
+					idx = n - 1 - i
+				}
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				sku := fmt.Sprintf("SKU-%04d", idx)
+				if mutateBiz && idx == n-1 {
+					sku = "SKU-DIFF"
+				}
+				fmt.Fprintf(&b, `{"sku":%q,"ts":%d}`, sku, 1000+idx+tsShift)
+			}
+			b.WriteString(`]}`)
+			return b.String()
+		}
+
+		for _, tc := range []struct {
+			name string
+			n    int
+		}{
+			{name: "below_8192_pairs_50", n: 50},
+			{name: "above_8192_pairs_120", n: 120},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := makePerTest("noisy-"+tc.name, "/noisy-items", buildNoisyItems(tc.n, false, 0, false), `{"ok":"noisy"}`, time.Second)
+				rec.Spec.ReqBodyNoise = map[string][]string{"body.items[].ts": {}}
+				mm := stageTwoTests(t, []*models.Mock{rec})
+				parser := httpint.New(zap.NewNop())
+
+				stDiff, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/noisy-items",
+					map[string]string{"Content-Type": "application/json"}, buildNoisyItems(tc.n, true, 50000, true))
+				if stDiff != http.StatusBadGateway {
+					t.Fatalf("%s changed business sku: got %d, want 502", tc.name, stDiff)
+				}
+				stEq, bodyEq := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/noisy-items",
+					map[string]string{"Content-Type": "application/json"}, buildNoisyItems(tc.n, true, 50000, false))
+				if stEq != http.StatusOK || bodyEq != `{"ok":"noisy"}` {
+					t.Fatalf("%s equal reordered with noisy ts: got (%d, %q), want (200, ok:noisy)", tc.name, stEq, bodyEq)
+				}
+			})
+		}
+
+		t.Run("above_8192_learned_container_changed_keys_refused_and_redacted_scalar_served", func(t *testing.T) {
+			// 120 items with learned container body.items[].meta: changed nested
+			// key set in meta must STILL be refused (502), never silently served.
+			buildMeta := func(reverse, mutateMetaKeys bool) string {
+				var b strings.Builder
+				b.WriteString(`{"items":[`)
+				for i := 0; i < 120; i++ {
+					idx := i
+					if reverse {
+						idx = 119 - i
+					}
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					if mutateMetaKeys && idx == 0 {
+						fmt.Fprintf(&b, `{"sku":"SKU-%04d","meta":{"role":"admin","bypass":true}}`, idx)
+					} else {
+						fmt.Fprintf(&b, `{"sku":"SKU-%04d","meta":{"role":"viewer","limit":%d}}`, idx, idx)
+					}
+				}
+				b.WriteString(`]}`)
+				return b.String()
+			}
+			recMeta := makePerTest("noisy-meta-120", "/noisy-meta", buildMeta(false, false), `{"ok":"meta"}`, time.Second)
+			recMeta.Spec.ReqBodyNoise = map[string][]string{"body.items[].meta": {}}
+			mmMeta := stageTwoTests(t, []*models.Mock{recMeta})
+			parserMeta := httpint.New(zap.NewNop())
+
+			stBad, _ := sendRealStoreHTTP(t, parserMeta, mmMeta, http.MethodPost, "api.local", "/noisy-meta",
+				map[string]string{"Content-Type": "application/json"}, buildMeta(true, true))
+			if stBad != http.StatusBadGateway {
+				t.Fatalf("120-item learned container with changed key set: got %d, want 502", stBad)
+			}
+
+			// 120 items with m.Noise-redacted secret scalar: equal business SKU
+			// with different live secret serves 200; changed business SKU refuses 502.
+			buildRedacted := func(reverse, liveSec, mutateBiz bool) string {
+				var b strings.Builder
+				b.WriteString(`{"items":[`)
+				for i := 0; i < 120; i++ {
+					idx := i
+					if reverse {
+						idx = 119 - i
+					}
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					sku := fmt.Sprintf("SKU-%04d", idx)
+					if mutateBiz && idx == 119 {
+						sku = "SKU-BAD"
+					}
+					sec := "REDACTED_TOK"
+					if liveSec {
+						sec = fmt.Sprintf("live-tok-%d", idx)
+					}
+					fmt.Fprintf(&b, `{"sku":%q,"tok":%q}`, sku, sec)
+				}
+				b.WriteString(`]}`)
+				return b.String()
+			}
+			recRed := makePerTest("redacted-120", "/redacted-items", buildRedacted(false, false, false), `{"ok":"red120"}`, 2*time.Second)
+			recRed.Noise = []string{"REDACTED_TOK"}
+			mmRed := stageTwoTests(t, []*models.Mock{recRed})
+			parserRed := httpint.New(zap.NewNop())
+
+			stRedDiff, _ := sendRealStoreHTTP(t, parserRed, mmRed, http.MethodPost, "api.local", "/redacted-items",
+				map[string]string{"Content-Type": "application/json"}, buildRedacted(true, true, true))
+			if stRedDiff != http.StatusBadGateway {
+				t.Fatalf("120-item redacted scalar with changed business sku: got %d, want 502", stRedDiff)
+			}
+			stRedEq, bodyRedEq := sendRealStoreHTTP(t, parserRed, mmRed, http.MethodPost, "api.local", "/redacted-items",
+				map[string]string{"Content-Type": "application/json"}, buildRedacted(true, true, false))
+			if stRedEq != http.StatusOK || bodyRedEq != `{"ok":"red120"}` {
+				t.Fatalf("120-item redacted scalar equal business sku: got (%d, %q), want (200, ok:red120)", stRedEq, bodyRedEq)
+			}
+		})
+
+		t.Run("above_8192_envrewrite_active_unrelated_and_rewritten_host", func(t *testing.T) {
+			envrewrite.Register(permissiveOutgoingHeaderMatcher{}, nil)
+			t.Cleanup(func() { envrewrite.Register(nil, nil) })
+			envCtx := models.WithEnvRewrites(t.Context(), []models.EnvRewrite{
+				{Key: "DB_HOST", Recorded: "db-rec.internal", Replayed: "db-live.internal"},
+				{Key: "SVC_HOST", Recorded: "svc-rec.local", Replayed: "svc-live.local"},
+			})
+
+			buildEnvItems := func(reverse, liveHost, mutateBiz bool) string {
+				var b strings.Builder
+				b.WriteString(`{"items":[`)
+				for i := 0; i < 120; i++ {
+					idx := i
+					if reverse {
+						idx = 119 - i
+					}
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					sku := fmt.Sprintf("SKU-%04d", idx)
+					if mutateBiz && idx == 119 {
+						sku = "SKU-WRONG"
+					}
+					hostVal := "svc-rec.local"
+					if liveHost {
+						hostVal = "svc-live.local"
+					}
+					fmt.Fprintf(&b, `{"sku":%q,"host":%q}`, sku, hostVal)
+				}
+				b.WriteString(`]}`)
+				return b.String()
+			}
+			recEnv := makePerTest("env-120", "/env-items", buildEnvItems(false, false, false), `{"ok":"env120"}`, 3*time.Second)
+			mmEnv := stageTwoTests(t, []*models.Mock{recEnv})
+			parserEnv := httpint.New(zap.NewNop())
+
+			stEnvDiff, _ := sendRealStoreHTTPWithCtx(t, envCtx, parserEnv, mmEnv, models.OutgoingOptions{Mocking: true},
+				http.MethodPost, "api.local", "/env-items",
+				map[string]string{"Content-Type": "application/json"}, buildEnvItems(true, true, true))
+			if stEnvDiff != http.StatusBadGateway {
+				t.Fatalf("120-item envrewrite with changed business sku: got %d, want 502", stEnvDiff)
+			}
+			stEnvEq, bodyEnvEq := sendRealStoreHTTPWithCtx(t, envCtx, parserEnv, mmEnv, models.OutgoingOptions{Mocking: true},
+				http.MethodPost, "api.local", "/env-items",
+				map[string]string{"Content-Type": "application/json"}, buildEnvItems(true, true, false))
+			if stEnvEq != http.StatusOK || bodyEnvEq != `{"ok":"env120"}` {
+				t.Fatalf("120-item envrewrite equal business sku: got (%d, %q), want (200, ok:env120)", stEnvEq, bodyEnvEq)
+			}
+		})
+	})
+
+	t.Run("masked_body_groups_below_8_and_above_9_with_response_noise", func(t *testing.T) {
+		var mocks []*models.Mock
+		for i := 1; i <= 9; i++ {
+			body := fmt.Sprintf(`{"op":"op%d","n%d":"rec-%d","val":"exact-%d"}`, i, i, i, i)
+			m := makePerTest(fmt.Sprintf("mask-%d", i), "/rpc", body, fmt.Sprintf(`{"op":%d}`, i), time.Duration(i)*time.Second)
+			m.Spec.ReqBodyNoise = map[string][]string{fmt.Sprintf("body.n%d", i): {}}
+			// Attach response-only m.Noise to verify strictMaskedPrint keeps indexing.
+			m.Noise = []string{"tok-secret"}
+			mocks = append(mocks, m)
+		}
+		mm := stageTwoTests(t, mocks)
+		parser := httpint.New(zap.NewNop())
+
+		for _, idx := range []int{8, 9} {
+			stDiff, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/rpc",
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"op":"op%d","n%d":"live-%d","val":"DIFF-%d"}`, idx, idx, idx, idx))
+			if stDiff != http.StatusBadGateway {
+				t.Fatalf("mask %d changed business val: got %d, want 502", idx, stDiff)
+			}
+			stEq, bodyEq := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/rpc",
+				map[string]string{"Content-Type": "application/json"},
+				fmt.Sprintf(`{"op":"op%d","n%d":"live-%d","val":"exact-%d"}`, idx, idx, idx, idx))
+			want := fmt.Sprintf(`{"op":%d}`, idx)
+			if stEq != http.StatusOK || bodyEq != want {
+				t.Fatalf("mask %d equal with noisy field: got (%d, %q), want (200, %q)", idx, stEq, bodyEq, want)
+			}
+		}
+	})
+
+	t.Run("pooled_json_body_bytes_below_and_above_64KiB", func(t *testing.T) {
+		makeSized := func(padLen int, tail string) string {
+			return `{"pad":"` + strings.Repeat("a", padLen) + `","tail":"` + tail + `"}`
+		}
+		for _, tc := range []struct {
+			name   string
+			padLen int
+		}{
+			{name: "below_64KiB", padLen: 64*1024 - 128},
+			{name: "above_64KiB", padLen: 64*1024 + 128},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := makePerTest("sz-"+tc.name, "/sized", makeSized(tc.padLen, "same"), `{"ok":"sz"}`, time.Second)
+				mm := stageTwoTests(t, []*models.Mock{rec})
+				parser := httpint.New(zap.NewNop())
+
+				stDiff, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/sized",
+					map[string]string{"Content-Type": "application/json"}, makeSized(tc.padLen, "diff"))
+				if stDiff != http.StatusBadGateway {
+					t.Fatalf("%s 1-byte end diff: got %d, want 502", tc.name, stDiff)
+				}
+				stEq, bodyEq := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/sized",
+					map[string]string{"Content-Type": "application/json"}, makeSized(tc.padLen, "same"))
+				if stEq != http.StatusOK || bodyEq != `{"ok":"sz"}` {
+					t.Fatalf("%s equal: got (%d, %q), want (200, ok:sz)", tc.name, stEq, bodyEq)
+				}
+			})
+		}
+	})
+
+	t.Run("nested_arrays_above_64_exact_reordered_and_diff", func(t *testing.T) {
+		build65 := func(reorderLast bool, diffLast bool) string {
+			var b strings.Builder
+			b.WriteByte('{')
+			for i := 1; i <= 65; i++ {
+				if i > 1 {
+					b.WriteByte(',')
+				}
+				switch {
+				case i == 65 && diffLast:
+					fmt.Fprintf(&b, `"a%d":[1,2,99]`, i)
+				case i == 65 && reorderLast:
+					fmt.Fprintf(&b, `"a%d":[3,1,2]`, i)
+				default:
+					fmt.Fprintf(&b, `"a%d":[1,2,3]`, i)
+				}
+			}
+			b.WriteByte('}')
+			return b.String()
+		}
+
+		rec := makePerTest("nested-65", "/nested65", build65(false, false), `{"ok":"n65"}`, time.Second)
+		mm := stageTwoTests(t, []*models.Mock{rec})
+		parser := httpint.New(zap.NewNop())
+
+		stDiff, _ := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/nested65",
+			map[string]string{"Content-Type": "application/json"}, build65(false, true))
+		if stDiff != http.StatusBadGateway {
+			t.Fatalf("65 nested arrays 1-val diff: got %d, want 502", stDiff)
+		}
+		stReord, bodyReord := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.local", "/nested65",
+			map[string]string{"Content-Type": "application/json"}, build65(true, false))
+		if stReord != http.StatusOK || bodyReord != `{"ok":"n65"}` {
+			t.Fatalf("65 nested arrays reordered #65: got (%d, %q), want (200, ok:n65)", stReord, bodyReord)
+		}
+	})
 }

@@ -4261,7 +4261,7 @@ func inRecordedWindow(mk *models.Mock, start, end, gapFrom time.Time, hasGap boo
 	if req.IsZero() || res.IsZero() {
 		return true
 	}
-	if res.Before(req) && !provenswitch.ExactMatching() {
+	if res.Before(req) && !provenswitch.On() {
 		return false
 	}
 	if place := models.PlaceOf(mk); !place.Before(start) && !place.After(end) {

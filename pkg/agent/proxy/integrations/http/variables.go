@@ -1611,7 +1611,7 @@ func (h *HTTP) pickHit(hits []*varHit, own func(*models.Mock) bool, mockDb integ
 	// background are two bands (statefulBand).
 	mocks, cs, bg, ofBand := statefulBand(first.mock, stateful, own, mockDb, cs)
 	sort.SliceStable(mocks, func(i, j int) bool { return recordedBefore(mocks[i], mocks[j]) })
-	i, commit, answered := bandPick(mocks, cs, bg, mockDb, statefulMember(member, ofBand))
+	i, commit, answered := bandPick(mocks, cs, bg, own, mockDb, statefulMember(member, ofBand))
 	if answered != nil {
 		return nil, nil, answered
 	}

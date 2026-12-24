@@ -214,9 +214,9 @@ func TestAKeyedStrictReadAnswersAsTheWholeRead(t *testing.T) {
 	}
 }
 
-// Under KEPLOY_PROVEN=1 outside record's full round (Learn=false), a miss whose
-// body contains a reordered JSON array still runs orderMiss and reports
-// models.MissUnstableOrder (pinning decode.go's '[' guard).
+// Under strict matching outside record's full round (Learn=false), a request
+// whose body differs only by JSON array element order is served under the
+// list rule, while an element value change stays refused.
 func TestAProvenReplayMissStillDetectsUnstableArrayOrder(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "1")
 	at := time.Unix(1_700_000_000, 0)
@@ -247,7 +247,7 @@ func TestAProvenReplayMissStillDetectsUnstableArrayOrder(t *testing.T) {
 	mm.SetMocksWithWindow([]*models.Mock{m}, nil, at.Add(-time.Second), at.Add(time.Minute))
 	h := httpint.New(zap.NewNop())
 	got := serveWith(h, mm, models.OutgoingOptions{}, "", "POST", "/batch", `{"ids":[3,1,2]}`)
-	if !strings.Contains(got, string(models.MissUnstableOrder)) {
-		t.Fatalf("reordered array miss = %q; want %q", got, models.MissUnstableOrder)
+	if !strings.HasPrefix(got, "200 ") || !strings.Contains(got, `{"ok":true}`) {
+		t.Fatalf("reordered JSON array must serve under list rule, got %q", got)
 	}
 }

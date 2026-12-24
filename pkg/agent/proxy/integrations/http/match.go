@@ -671,7 +671,7 @@ func shouldHoldOpenAtStopRearmFor(input *req, candidates []*models.Mock, headerN
 	ignoreHdr["accept-encoding"] = true
 
 	valueOnly := make(map[string]bool, len(models.FlakyValueOnlyHeaders))
-	for k := range flakyValueOnlyHeaderNoiseFor(exact) {
+	for k := range flakyValueOnlyHeaderNoiseFor(false) {
 		lk := strings.ToLower(k)
 		if !ignoreHdr[lk] {
 			valueOnly[lk] = true
@@ -2162,7 +2162,7 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	claimCtx := ctx
-	if !provenswitch.On() {
+	if !provenswitch.On() && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	sv, claimed, cErr := h.claim(claimCtx, picked, mockDb, nil, nil)
@@ -3566,7 +3566,7 @@ func (h *HTTP) resolveGiantStrictCursor(ctx context.Context, input *req, live de
 				firstInOrder = m
 			}
 			lastMatch = m
-			key := servedKey(m)
+			key := servedKeyFor(m, own != nil && own(m))
 			switch idx := bcs.MockCursorIndex(key, 2); {
 			case idx < 0:
 				picked = firstInOrder
@@ -3979,8 +3979,12 @@ func streamExactSequenceWalk(
 // cursors and holds whichever other recordings a later call fits. The commit
 // follows the peek of its own key, the last peek made (MockCursor).
 func servedPick(group []*models.Mock, cs integrations.MockCursor) (int, func()) {
+	return servedPickFor(group, cs, nil)
+}
+
+func servedPickFor(group []*models.Mock, cs integrations.MockCursor, own func(*models.Mock) bool) (int, func()) {
 	for i, m := range group {
-		key := servedKey(m)
+		key := servedKeyFor(m, own != nil && own(m))
 		switch idx := cs.MockCursorIndex(key, 2); {
 		case idx < 0:
 			return 0, nil
@@ -4115,6 +4119,20 @@ func (a *answeredSequence) next() string {
 // test set, whose staging resets the store.
 func servedKey(m *models.Mock) string {
 	return "served\x00" + m.Name
+}
+
+// servedKeyFor returns the stateful cursor store's key of m's served mark.
+// For per-test recordings owned by the open test, prefix with
+// models.PerTestServedKey so MockManager.resetPerTestCursors clears the mark
+// whenever a test is staged again (e.g. A, B, A again starts from a1, a2).
+// Reusable and unowned startup-band recordings keep "served\x00"+m.Name so
+// their sequence continues across test stagings.
+func servedKeyFor(m *models.Mock, owned bool) string {
+	base := servedKey(m)
+	if owned && m != nil && m.TestModeInfo.Lifetime == models.LifetimePerTest {
+		return models.PerTestServedKey(base)
+	}
+	return base
 }
 
 // isStartupBootCandidate reports whether m belongs to the pre-first-test

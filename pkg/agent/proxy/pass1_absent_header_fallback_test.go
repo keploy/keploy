@@ -200,9 +200,8 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 			t.Fatalf("strict match must record zero pass1_tolerated excusals, got %+v", drained)
 		}
 
-		// Also exercise laxPasses directly (body differs from strict recording so
-		// keyedExactBody misses and enters laxPasses, where strict SchemaMatch
-		// still finds a survivor and must NOT enter the lenient tier).
+		// Also exercise configured body-noise strict matching (body differs on
+		// noise-configured field id; strict survivor must win over lenient).
 		perTestBody := makeHTTPRespMock("m-pertest-body-lenient", "POST", "api.local", "/v1/submit", map[string]string{"X-Apm-Span": "1"}, `{"id":"live","kind":"ok"}`, `{"from":"lenient"}`, nil, models.LifetimePerTest, t0)
 		strictBody := makeHTTPRespMock("m-session-body-strict", "POST", "api.local", "/v1/submit", nil, `{"id":"rec","kind":"ok"}`, `{"from":"strict"}`, map[string]string{"type": "config"}, models.LifetimeSession, t0.Add(time.Millisecond))
 		mm.SetMocksWithWindow([]*models.Mock{perTestBody}, []*models.Mock{strictBody}, t0.Add(-time.Second), t0.Add(time.Second))
@@ -211,7 +210,9 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 
 		liveBody := `{"id":"live","kind":"ok"}`
 		reqLax := fmt.Sprintf("POST /v1/submit HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(liveBody), liveBody)
-		codeLax, bodyLax := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, opts, reqLax)
+		noiseOpts := opts
+		noiseOpts.NoiseConfig = map[string]map[string][]string{"requestbody": {"id": nil}}
+		codeLax, bodyLax := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, noiseOpts, reqLax)
 		if codeLax != http.StatusOK || bodyLax != `{"from":"strict"}` {
 			t.Fatalf("laxPasses strict survivor must win over lenient candidate: code=%d body=%q", codeLax, bodyLax)
 		}
@@ -544,8 +545,8 @@ func TestPass1AbsentHeaderFallback_EndToEndInvariants(t *testing.T) {
 		mm.SetOpenTestAbsentHeaderRules("test-reporting", nil, nil, nil, nil, true)
 		p.ContinueTestErrorCapture()
 
-		// 1. Tolerated serve with drifted body field req_id and noise detection ON.
-		driftedBody := `{"req_id":"live-999","kind":"check"}`
+		// 1. Tolerated serve with matching body (strict matching by default) and noise detection ON.
+		driftedBody := `{"req_id":"rec-1","kind":"check"}`
 		tolReq := fmt.Sprintf("POST /v1/check HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(driftedBody), driftedBody)
 		detectOpts := models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}
 		code, body := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, detectOpts, tolReq)
@@ -910,11 +911,11 @@ func TestPass1AbsentHeaderFallback_OpenAtStopKeepsStrictFirst(t *testing.T) {
 		switch shape {
 		case "dynamic_id":
 			per = makeHTTPRespMock("pt-lenient", "GET", "api.local", "/watch/1111", map[string]string{"X-Apm-Span": "1"}, "", `{"from":"per-test-missing-header"}`, nil, models.LifetimePerTest, t0)
-			open = makeHTTPRespMock("open-watch", "GET", "api.local", "/watch/2222", nil, "", "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
+			open = makeHTTPRespMock("open-watch", "GET", "api.local", "/watch/1111", nil, "", "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
 			raw = "GET /watch/1111 HTTP/1.1\r\nHost: api.local\r\n\r\n"
 		case "body":
 			per = makeHTTPRespMock("pt-lenient", "POST", "api.local", "/poll", map[string]string{"X-Apm-Span": "1"}, `{"cursor":"a"}`, `{"from":"per-test-missing-header"}`, nil, models.LifetimePerTest, t0)
-			open = makeHTTPRespMock("open-watch", "POST", "api.local", "/poll", nil, `{"cursor":"b"}`, "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
+			open = makeHTTPRespMock("open-watch", "POST", "api.local", "/poll", nil, `{"cursor":"a"}`, "", nil, models.LifetimePerTest, t0.Add(time.Millisecond))
 			raw = "POST /poll HTTP/1.1\r\nHost: api.local\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n" + `{"cursor":"a"}`
 		}
 		open.Spec.HTTPResp = nil

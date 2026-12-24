@@ -1022,7 +1022,8 @@ func TestVariables_ACookieReadByNameIsPlacedByItsOwnValue(t *testing.T) {
 			}
 		}
 	}
-	// With no noise at the header, its other cookies are compared.
+	// Under the shared header rule Cookie is not a RequestMeaningHeader, so
+	// another sid cookie alongside a valid uid variable binds and serves.
 	h := newHTTP()
 	m := varMock("mock-1", "GET", "http://store/apps", "", 200, `{"u":"appRec8"}`,
 		models.MockVariables{"b": bindV("appRec8", "header.Cookie|cookie.uid", "body.u")})
@@ -1030,8 +1031,8 @@ func TestVariables_ACookieReadByNameIsPlacedByItsOwnValue(t *testing.T) {
 	db := &varDb{perTest: []*models.Mock{at(m, 1)}}
 	r := liveReq("GET", "/apps", "")
 	r.header.Set("Cookie", "sid=appLiveX; uid=appLiveB")
-	if ok, stub, _ := matchVar(t, h, db, r); ok {
-		t.Fatalf("served %s with another sid and no noise", stub.Spec.HTTPResp.Body)
+	if ok, stub, diag := matchVar(t, h, db, r); !ok || stub.Spec.HTTPResp.Body != `{"u":"appLiveB"}` {
+		t.Fatalf("another sid cookie alongside bound uid: ok=%v stub=%v diag=%+v; want served {\"u\":\"appLiveB\"}", ok, stub, diag)
 	}
 }
 
