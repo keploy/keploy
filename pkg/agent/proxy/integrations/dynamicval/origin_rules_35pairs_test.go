@@ -102,7 +102,19 @@ func makeTestKSUID(t time.Time, seed uint64) string {
 func TestAll35OriginAndTypeReviewPairs(t *testing.T) {
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	baseOpts := Options{RecordedAt: recAt, Now: now}
+	ksBase := NewKnownSet()
+	ksBase.AddAnswer("prior_answer_id_99887766")
+	ksBase.AddAnswer("user_alice_44556677")
+	ksBase.AddInbound("inbound_req_77665544")
+	ksBase.AddRecorded("rec-mock", "a1b2c3d4e5f60718293a4b5c")
+	ksBase.AddRecorded("rec-mock", "iv_a1b2c3d4e5f60718293a4b5c")
+	ksBase.AddRecorded("rec-mock", "550e8400-e29b-41d4-a716-446655440000")
+	baseOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksBase.FromOutside,
+		IsKnownRecordedValue: ksBase.InRecordedSet,
+	}
 
 	// Pair 01: Escaped Mongo extended JSON (\"<oid>\") must NOT keep trailing backslash.
 	t.Run("pair01_mongo_escaped_oid_and_uuid_known", func(t *testing.T) {
@@ -673,7 +685,19 @@ func TestRandomOneMillionPairsPerType(t *testing.T) {
 
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	baseOpts := Options{RecordedAt: recAt, Now: now}
+	ksBase := NewKnownSet()
+	ksBase.AddAnswer("prior_answer_id_99887766")
+	ksBase.AddAnswer("user_alice_44556677")
+	ksBase.AddInbound("inbound_req_77665544")
+	ksBase.AddRecorded("rec-mock", "a1b2c3d4e5f60718293a4b5c")
+	ksBase.AddRecorded("rec-mock", "iv_a1b2c3d4e5f60718293a4b5c")
+	ksBase.AddRecorded("rec-mock", "550e8400-e29b-41d4-a716-446655440000")
+	baseOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksBase.FromOutside,
+		IsKnownRecordedValue: ksBase.InRecordedSet,
+	}
 	tokenOpts := Options{RecordedAt: recAt, Now: now, FieldName: "nonce"}
 	sigOpts := Options{RecordedAt: recAt, Now: now, FieldName: "signature"}
 
@@ -957,7 +981,19 @@ func TestRandomOneMillionPairsPerType(t *testing.T) {
 func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	baseOpts := Options{RecordedAt: recAt, Now: now}
+	ksBase := NewKnownSet()
+	ksBase.AddAnswer("prior_answer_id_99887766")
+	ksBase.AddAnswer("user_alice_44556677")
+	ksBase.AddInbound("inbound_req_77665544")
+	ksBase.AddRecorded("rec-mock", "a1b2c3d4e5f60718293a4b5c")
+	ksBase.AddRecorded("rec-mock", "iv_a1b2c3d4e5f60718293a4b5c")
+	ksBase.AddRecorded("rec-mock", "550e8400-e29b-41d4-a716-446655440000")
+	baseOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksBase.FromOutside,
+		IsKnownRecordedValue: ksBase.InRecordedSet,
+	}
 
 	t.Run("aws_sigv4_exact_key_date_sig_and_no_fallthrough", func(t *testing.T) {
 		sigA := "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
@@ -1454,7 +1490,19 @@ func TestOriginRules_HardeningAndBoundaries(t *testing.T) {
 func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	baseOpts := Options{RecordedAt: recAt, Now: now}
+	ksBase := NewKnownSet()
+	ksBase.AddAnswer("prior_answer_id_99887766")
+	ksBase.AddAnswer("user_alice_44556677")
+	ksBase.AddInbound("inbound_req_77665544")
+	ksBase.AddRecorded("rec-mock", "a1b2c3d4e5f60718293a4b5c")
+	ksBase.AddRecorded("rec-mock", "iv_a1b2c3d4e5f60718293a4b5c")
+	ksBase.AddRecorded("rec-mock", "550e8400-e29b-41d4-a716-446655440000")
+	baseOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksBase.FromOutside,
+		IsKnownRecordedValue: ksBase.InRecordedSet,
+	}
 
 	// Build two realistic ASP.NET Core Identity v3 PasswordHash blobs (61 bytes,
 	// prefix 0x01 0x00 0x00 0x00 -> Base64 "AQAAAA...").
@@ -1507,6 +1555,7 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 		// Fresh Mongo ObjectIDs near RecordedAt/Now still return VerdictAppMinted + KindObjectID.
 		freshRec := makeTestObjectID(recAt, "bcf86cd799439011")
 		freshLive := makeTestObjectID(now, "d4e5f60718293a4b")
+		ksBase.AddRecorded("rec-mock", freshRec)
 		v, k, _ = MatchFieldValueVerdict("_id", freshRec, freshLive, baseOpts)
 		require.Equal(t, VerdictAppMinted, v)
 		require.Equal(t, KindObjectID, k)
@@ -1663,15 +1712,19 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 				field: "created_at",
 				rec:   "2026-12-23T10:00:05Z",
 				live:  "2026-12-24T02:00:05Z",
-				opts:  Options{Now: now},
+				opts:  Options{Now: now, IsKnownValue: ksBase.FromOutside, IsKnownRecordedValue: ksBase.InRecordedSet},
 			},
 			{
 				name:  "index_incomplete_unknown_token",
 				field: "custom_ref",
 				rec:   "tok_abc123def",
 				live:  "tok_xyz987uvw",
-				opts:  Options{RecordedAt: recAt, Now: now, IndexIncomplete: true},
+				opts:  Options{RecordedAt: recAt, Now: now, IndexIncomplete: true, IsKnownValue: ksBase.FromOutside, IsKnownRecordedValue: ksBase.InRecordedSet},
 			},
+		}
+
+		for _, tc := range unclearCases {
+			ksBase.AddRecorded("rec-"+tc.name, tc.rec)
 		}
 
 		for _, tc := range unclearCases {
@@ -1793,10 +1846,20 @@ func TestPoint1_MatchValueVerdictAndObjectIDFallthrough(t *testing.T) {
 func TestPoint4_SlowRecordedCallTimestamps(t *testing.T) {
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	opts := Options{RecordedAt: recAt, Now: now}
-
 	// LiteLLM startTime: recorded at -25s before INSERT.
 	recMinus25s := recAt.Add(-25 * time.Second).Format(time.RFC3339)
+	recPlus1h := recAt.Add(3600 * time.Second).Format(time.RFC3339)
+	ks := NewKnownSet()
+	ks.AddAnswer("prior_answer_ts_99887766")
+	ks.AddInbound("inbound_req_ts_77665544")
+	ks.AddRecorded("rec-mock", recMinus25s)
+	ks.AddRecorded("rec-mock", recPlus1h)
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+	}
 
 	// -25s -> 0s (mocked dependency finished instantly): ACCEPTED (VerdictAppMinted).
 	live0s := now.Format(time.RFC3339)
@@ -1824,7 +1887,6 @@ func TestPoint4_SlowRecordedCallTimestamps(t *testing.T) {
 
 	// Future expiry +3600s -> +7200s (changed TTL): MatchTimestamp returns false,
 	// Verdict is VerdictUnclear.
-	recPlus1h := recAt.Add(3600 * time.Second).Format(time.RFC3339)
 	livePlus2h := now.Add(7200 * time.Second).Format(time.RFC3339)
 	require.False(t, MatchTimestamp(recPlus1h, livePlus2h, opts))
 	v, k, _ = MatchFieldValueVerdict("expires_at", recPlus1h, livePlus2h, opts)
@@ -1945,10 +2007,28 @@ func TestFallbackUnclear_UnrecognizedValuesAndOneMillionNanoidID(t *testing.T) {
 		},
 	}
 
+	// Build a filled origin index holding prior answers AND every recorded
+	// outgoing request itself so every VerdictUnclear row runs with a real index.
+	filledKS := NewKnownSet()
+	filledAns := NewKnownSet()
+	filledAns.AddAnswerTokensFromText(`{"tenant":"acme","email":"alice@example.com","role":"member"}`)
+	filledKS.MergeMockOriginAtStream(nil, filledAns, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
+	filledReq := NewKnownSet()
+	for _, tc := range sixCases {
+		filledReq.AddRequestScalar(tc.rec)
+		filledReq.AddRequestTokensFromText(tc.rec)
+	}
+	filledKS.MergeMockOriginAtStream(filledReq, nil, recAt.UnixNano(), recAt.Add(5*time.Millisecond).UnixNano(), false)
+	filledKS.Freeze()
+	filledOpts := baseOpts
+	filledOpts.IsKnownValue = filledKS.FromOutside
+	filledOpts.IsKnownRecordedValue = filledKS.InRecordedSet
+	filledOpts.WasAnsweredBefore = filledKS.AnsweredBefore
+
 	for _, tc := range sixCases {
 		t.Run(tc.name, func(t *testing.T) {
-			v, k, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
-			require.Equal(t, VerdictUnclear, v, "%s must return VerdictUnclear when unknown (got %s, reason=%q)", tc.name, v, reason)
+			v, k, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, filledOpts)
+			require.Equal(t, VerdictUnclear, v, "%s must return VerdictUnclear with filled index (got %s, reason=%q)", tc.name, v, reason)
 			require.Equal(t, KindNone, k)
 			require.NotEmpty(t, reason)
 
@@ -1963,22 +2043,22 @@ func TestFallbackUnclear_UnrecognizedValuesAndOneMillionNanoidID(t *testing.T) {
 		v, _, _ := MatchFieldValueVerdict("payload",
 			`{"eventId":"ev_1111aaaa","data":{"amount":100,"status":"paid"}}`,
 			`{"eventId":"ev_2222bbbb","data":{"amount":250,"status":"paid"}}`,
-			baseOpts)
+			filledOpts)
 		require.Equal(t, VerdictDifferent, v)
 
 		b64Alice := base64.StdEncoding.EncodeToString([]byte(`{"user":"alice","role":"viewer"}`))
 		b64Bob := base64.StdEncoding.EncodeToString([]byte(`{"user":"bob","role":"admin"}`))
-		v, _, _ = MatchFieldValueVerdict("cursor", b64Alice, b64Bob, baseOpts)
+		v, _, _ = MatchFieldValueVerdict("cursor", b64Alice, b64Bob, filledOpts)
 		require.Equal(t, VerdictDifferent, v)
 
 		jwtAlice := makeTestJWT(t, map[string]any{"sub": "alice", "role": "viewer", "iat": 1798020000}, 64)
 		jwtBob := makeTestJWT(t, map[string]any{"sub": "bob", "role": "viewer", "iat": 1798077600}, 64)
-		v, _, _ = MatchFieldValueVerdict("token", jwtAlice, jwtBob, baseOpts)
+		v, _, _ = MatchFieldValueVerdict("token", jwtAlice, jwtBob, filledOpts)
 		require.Equal(t, VerdictDifferent, v)
 	})
 
-	// 1,000,000 random nanoid(21) pairs in field "id" through MatchFieldValueVerdict:
-	// MUST NEVER return VerdictDifferent!
+	// 1,000,000 random nanoid(21) pairs in field "id" through MatchFieldValueVerdict
+	// with a filled index: MUST NEVER return VerdictDifferent!
 	t.Run("one_million_random_nanoid21_in_id_zero_different", func(t *testing.T) {
 		if testing.Short() {
 			t.Skip("skipping 1,000,000-pair nanoid(21) check under -short")
@@ -1998,7 +2078,7 @@ func TestFallbackUnclear_UnrecognizedValuesAndOneMillionNanoidID(t *testing.T) {
 			if as == bs {
 				continue
 			}
-			v, _, _ := MatchFieldValueVerdict("id", as, bs, baseOpts)
+			v, _, _ := MatchFieldValueVerdict("id", as, bs, filledOpts)
 			if v == VerdictDifferent {
 				diffCount++
 				if len(samples) < 5 {
@@ -2013,12 +2093,22 @@ func TestFallbackUnclear_UnrecognizedValuesAndOneMillionNanoidID(t *testing.T) {
 
 // TestDatesAndTimesNonFitReturnUnclear verifies that non-known date/time pairs
 // (e.g. end-of-day whereBetween and LocalDate.now().minusDays(30)) that do not
-// fit MatchTimestamp return VerdictUnclear when unknown and VerdictDifferent
-// when KNOWN.
+// fit MatchTimestamp return VerdictUnclear when unknown (with a filled index)
+// and VerdictDifferent when KNOWN.
 func TestDatesAndTimesNonFitReturnUnclear(t *testing.T) {
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
-	opts := Options{RecordedAt: recAt, Now: now}
+	reqKS := NewKnownSet()
+	reqKS.AddAnswer("acme")
+	reqKS.AddRequest("2026-12-23T23:59:59Z")
+	reqKS.AddRequest("2026-11-23")
+	reqKS.Freeze()
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         reqKS.FromOutside,
+		IsKnownRecordedValue: reqKS.InRecordedSet,
+	}
 
 	// End-of-day whereBetween: recorded at 10:00 (+14h ahead), replayed at 14:00 (+10h ahead).
 	v, k, reason := MatchFieldValueVerdict("created_at", "2026-12-23T23:59:59Z", "2026-12-24T23:59:59Z", opts)
@@ -2326,6 +2416,8 @@ func TestLikeWithLike_FilledIndex_SixCasesUnnamedJWTAndPercent40(t *testing.T) {
 	livePrefixed := "ORD-1766641200987"
 	recShortCode := "K7X9P2"
 	liveShortCode := "M4R8Q1"
+	recNanoID := "V1StGXR8_Z5jdHi6B-myT"
+	liveNanoID := "aB3dEfGhIjKlMnOpQrStU"
 
 	// Build a FILLED index holding prior answers (acme, alice@example.com, uSubKnown, uOtherKnown)
 	// AND EVERY recorded outgoing request itself!
@@ -2335,7 +2427,7 @@ func TestLikeWithLike_FilledIndex_SixCasesUnnamedJWTAndPercent40(t *testing.T) {
 	ks.MergeMockOriginAtStream(nil, ans, t0.UnixNano(), t0.Add(5*time.Millisecond).UnixNano(), false)
 
 	reqSet := NewKnownSet()
-	for _, rec := range []string{recMail, recJSONText, recB64, recJWTNewSub, recJWTUnnamed, recPrefixed, recShortCode} {
+	for _, rec := range []string{recNanoID, recMail, recJSONText, recB64, recJWTNewSub, recJWTUnnamed, recPrefixed, recShortCode} {
 		reqSet.AddRequestScalar(rec)
 		reqSet.AddRequestTokensFromText(rec)
 	}
@@ -2356,6 +2448,7 @@ func TestLikeWithLike_FilledIndex_SixCasesUnnamedJWTAndPercent40(t *testing.T) {
 		rec   string
 		live  string
 	}{
+		{"nanoid_21_in_id_column", "id", recNanoID, liveNanoID},
 		{"mail_html_over_16kib_with_repeated_percent40_links", "html", recMail, liveMail},
 		{"json_text_with_new_order_id", "payload", recJSONText, liveJSONText},
 		{"prefixed_ord_timestamp_id", "order_ref", recPrefixed, livePrefixed},
@@ -2390,6 +2483,9 @@ func TestPlainWordsStrictBothSides_RowsADAndOneMillionShortCodes(t *testing.T) {
 	ks.AddAnswer("acme")
 	ks.AddRequest("TXN1798020000123")
 	ks.AddRequest("ORDER1798020000123")
+	ks.AddRequest("abcdef")
+	ks.AddRequest("k7x9p2")
+	ks.AddRequest("abc123")
 	ks.AddRequest("uploads/2026/12/23/550e8400-e29b-41d4-a716-446655440000.png")
 	ks.AddRequest("http://10.0.1.5:8080/cb")
 	ks.Freeze()
@@ -2418,7 +2514,17 @@ func TestPlainWordsStrictBothSides_RowsADAndOneMillionShortCodes(t *testing.T) {
 	}
 	for _, tc := range unclearRows {
 		t.Run(tc.name, func(t *testing.T) {
-			v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
+			ksRow := NewKnownSet()
+			ksRow.AddAnswer("acme")
+			ksRow.AddRequest(tc.rec)
+			ksRow.Freeze()
+			rowOpts := Options{
+				RecordedAt:           t0,
+				Now:                  now,
+				IsKnownValue:         ksRow.FromOutside,
+				IsKnownRecordedValue: ksRow.InRecordedSet,
+			}
+			v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, rowOpts)
 			require.Equal(t, VerdictUnclear, v, "%s got %s (%q), want VerdictUnclear", tc.name, v, reason)
 		})
 	}
@@ -2531,6 +2637,12 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 	require.Equal(t, VerdictDifferent, vB64Bin, "base64(16B buyer) vs base64(16B seller) must return VerdictDifferent")
 	vRawBin, _, _ := MatchFieldValueVerdict("id", string(buyerRaw), string(sellerRaw), binOpts)
 	require.Equal(t, VerdictDifferent, vRawBin, "raw 16B buyer vs seller must return VerdictDifferent")
+	// Embedded case-sensitive base64 16B UUID inside a composite string must keep original case for callKnownFn.
+	vEmbeddedB64Bin, _, _ := MatchFieldValueVerdict("note",
+		"buyer "+base64.StdEncoding.EncodeToString(buyerRaw),
+		"buyer "+base64.StdEncoding.EncodeToString(sellerRaw),
+		binOpts)
+	require.Equal(t, VerdictDifferent, vEmbeddedB64Bin, "embedded base64 16B UUID swap must preserve case and return VerdictDifferent")
 
 	// Small 1: > MaxJWTLen never invokes IsKnownValue with > MaxJWTLen slices.
 	oversizedCalls := 0
@@ -2548,21 +2660,39 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 	})
 	require.Equal(t, 0, oversizedCalls, "callKnownFn must never pass >MaxJWTLen strings to IsKnownValue")
 
-	// Small 2: Deep JSON (>6 levels, 10 levels) and >256 keys (300 keys) catch numeric diff.
-	wrapDeep := func(val string) string {
-		s := fmt.Sprintf(`{"amount":%s}`, val)
-		for i := 0; i < 10; i++ {
-			s = fmt.Sprintf(`{"lvl%d":%s}`, i, s)
+	// Small 2: Deep JSON (10 levels AND >32 limit at 35 levels) and wide JSON
+	// (300 keys AND >4096 limit at 4100 keys) catch short numeric/word/bool diffs
+	// while keeping fresh UUIDs at depth 35 VerdictUnclear with filled index.
+	wrapDepth := func(levels int, inner string) string {
+		s := inner
+		for i := 0; i < levels; i++ {
+			s = fmt.Sprintf(`{"l%d":%s}`, i, s)
 		}
 		return s
 	}
-	vDeep, _, _ := MatchFieldValueVerdict("event", wrapDeep("100"), wrapDeep("250"), opts)
-	require.Equal(t, VerdictDifferent, vDeep, "10-level deep JSON amount 100->250 must return VerdictDifferent")
+	vDeep10, _, _ := MatchFieldValueVerdict("event", wrapDepth(10, `{"amount":100}`), wrapDepth(10, `{"amount":250}`), opts)
+	require.Equal(t, VerdictDifferent, vDeep10, "10-level deep JSON amount 100->250 must return VerdictDifferent")
 
-	buildWide := func(amount string) string {
+	vDeep35Num, _, _ := MatchFieldValueVerdict("event", wrapDepth(35, `{"amount":100}`), wrapDepth(35, `{"amount":250}`), opts)
+	require.Equal(t, VerdictDifferent, vDeep35Num, "35-level (>32 limit) JSON amount 100->250 must return VerdictDifferent")
+
+	vDeep35Word, _, _ := MatchFieldValueVerdict("event", wrapDepth(35, `{"currency":"USD"}`), wrapDepth(35, `{"currency":"EUR"}`), opts)
+	require.Equal(t, VerdictDifferent, vDeep35Word, "35-level (>32 limit) JSON currency USD->EUR must return VerdictDifferent")
+
+	deepUUIDRec := wrapDepth(35, `{"req_id":"3a7c9e1b-5d2f-4a88-9c1e-6f2a8b4d0e11"}`)
+	deepUUIDLive := wrapDepth(35, `{"req_id":"8b4d0e2c-6e3a-4b99-a2d3-7a3b9c5e1f22"}`)
+	ksDeep := NewKnownSet()
+	ksDeep.AddAnswer("acme")
+	ksDeep.AddRequestTokensFromText(deepUUIDRec)
+	ksDeep.Freeze()
+	optsDeep := Options{RecordedAt: recAt, Now: now, IsKnownValue: ksDeep.FromOutside, IsKnownRecordedValue: ksDeep.InRecordedSet}
+	vDeep35UUID, _, _ := MatchFieldValueVerdict("event", deepUUIDRec, deepUUIDLive, optsDeep)
+	require.Equal(t, VerdictUnclear, vDeep35UUID, "35-level (>32 limit) JSON with fresh UUIDs must return VerdictUnclear with filled index")
+
+	buildWide := func(nKeys int, amount string) string {
 		var sb strings.Builder
 		sb.WriteByte('{')
-		for i := 0; i < 300; i++ {
+		for i := 0; i < nKeys; i++ {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
@@ -2571,8 +2701,11 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 		fmt.Fprintf(&sb, `,"amount":%s}`, amount)
 		return sb.String()
 	}
-	vWide, _, _ := MatchFieldValueVerdict("event", buildWide("100"), buildWide("250"), opts)
-	require.Equal(t, VerdictDifferent, vWide, "300-key JSON amount 100->250 must return VerdictDifferent")
+	vWide300, _, _ := MatchFieldValueVerdict("event", buildWide(300, "100"), buildWide(300, "250"), opts)
+	require.Equal(t, VerdictDifferent, vWide300, "300-key JSON amount 100->250 must return VerdictDifferent")
+
+	vWide4100, _, _ := MatchFieldValueVerdict("event", buildWide(4100, "100"), buildWide(4100, "250"), opts)
+	require.Equal(t, VerdictDifferent, vWide4100, "4100-key (>4096 limit) JSON amount 100->250 must return VerdictDifferent")
 
 	// Small 3: RecClearCount > 1 on a freshly minted UUID stays VerdictAppMinted.
 	vUUIDRepeat, kUUIDRepeat, _ := MatchFieldValueVerdict("id",
