@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -117,7 +117,7 @@ func tryMySQLColdCacheRead(
 	req mysql.Request,
 	mockDb integrations.MockMemDb,
 	decodeCtx *wire.DecodeContext,
-	noiseEngine *schemanoise.Engine,
+	noiseEngine *mocknoise.Engine,
 	userBodyNoise map[string][]string,
 	restaged func() bool,
 ) (*mysql.Response, bool) {
@@ -155,7 +155,7 @@ func matchMySQLColdCacheSet(
 	req mysql.Request,
 	mockDb integrations.MockMemDb,
 	decodeCtx *wire.DecodeContext,
-	noiseEngine *schemanoise.Engine,
+	noiseEngine *mocknoise.Engine,
 	userBodyNoise map[string][]string,
 	set integrations.ColdCacheSet,
 	callShape string,

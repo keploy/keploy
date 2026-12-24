@@ -13,22 +13,27 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
-	"gopkg.in/yaml.v3"
 )
 
 func roundTripMySQLMockYAML(t *testing.T, m *models.Mock) *models.Mock {
 	t.Helper()
-	raw, err := yaml.Marshal(m)
+	db := mockdb.New(zap.NewNop(), t.TempDir(), "mocks")
+	if err := db.InsertMock(context.Background(), m, "test-set-0"); err != nil {
+		t.Fatalf("mockdb.InsertMock(%s): %v", m.Name, err)
+	}
+	tsm, err := db.GetTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
 	if err != nil {
-		t.Fatalf("yaml.Marshal(%s): %v", m.Name, err)
+		t.Fatalf("mockdb.GetTestSetMocks(%s): %v", m.Name, err)
 	}
-	var out models.Mock
-	if err := yaml.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("yaml.Unmarshal(%s): %v", m.Name, err)
+	all := append(tsm.Filtered, tsm.Unfiltered...)
+	if len(all) != 1 {
+		t.Fatalf("mockdb round-trip(%s): got %d mocks, want 1", m.Name, len(all))
 	}
+	out := all[0]
 	out.TestModeInfo = m.TestModeInfo
-	return &out
+	return out
 }
 
 func makeFilledExactMySQLManager(t *testing.T, testID string, allMocks, ownMocks []*models.Mock, winStart, winEnd time.Time) *proxy.MockManager {
@@ -151,12 +156,12 @@ func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T)
 	const insertOrderSQL = "INSERT INTO orders (id, created_at, epoch_ms, payload, amount) VALUES (?, ?, ?, ?, ?)"
 
 	t.Run("app_minted_uuid_timestamp_decimal_epoch_and_unordered_json_served_while_two_diff_refused", func(t *testing.T) {
-		recUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001"
-		liveUUID := "bbbbbbbb-cccc-4ddd-8eee-ffffffff0002"
+		recUUID := "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+		liveUUID := "8a6e0804-2bd0-4672-b79d-d97027f9071a"
 		recEpoch := float64(recAt.UnixMilli()) + 0.5
 		liveEpoch := float64(now.UnixMilli()) + 0.5
-		recJSON := `{"tags":["b","a"],"meta":{"req_id":"aaaaaaaa-1111-4222-8333-444444444444","k":"v"}}`
-		liveJSON := `{"meta":{"k":"v","req_id":"cccccccc-1111-4222-8333-999999999999"},"tags":["a","b"]}`
+		recJSON := `{"tags":["b","a"],"meta":{"req_id":"c9bf9e57-1685-4c89-bafb-ff5af830be8a","k":"v"}}`
+		liveJSON := `{"meta":{"k":"v","req_id":"2d931510-d99f-494a-8c67-87feb05e1594"},"tags":["a","b"]}`
 
 		m := mkMySQLExecMock("ins-order-1", insertOrderSQL, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: recUUID},
@@ -258,25 +263,25 @@ func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T)
 
 	t.Run("multiple_look_alike_inserts_served_in_recorded_order", func(t *testing.T) {
 		const sqlText = "INSERT INTO audit_events (event_id, action) VALUES (?, ?)"
-		m1 := mkMySQLExecMock("ev-1", sqlText, []mysql.Parameter{
-			{Type: uint16(mysql.FieldTypeVarString), Value: "11111111-aaaa-4bbb-8ccc-000000000001"},
+		m1 := roundTripMySQLMockYAML(t, mkMySQLExecMock("ev-1", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "550e8400-e29b-41d4-a716-446655440000"},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "created"},
-		}, 11, recAt)
-		m2 := mkMySQLExecMock("ev-2", sqlText, []mysql.Parameter{
-			{Type: uint16(mysql.FieldTypeVarString), Value: "22222222-aaaa-4bbb-8ccc-000000000002"},
+		}, 11, recAt))
+		m2 := roundTripMySQLMockYAML(t, mkMySQLExecMock("ev-2", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "7c9e6679-7425-40de-944b-e07fc1f90ae7"},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "created"},
-		}, 22, recAt.Add(time.Second))
-		m3 := mkMySQLExecMock("ev-3", sqlText, []mysql.Parameter{
-			{Type: uint16(mysql.FieldTypeVarString), Value: "33333333-aaaa-4bbb-8ccc-000000000003"},
+		}, 22, recAt.Add(time.Second)))
+		m3 := roundTripMySQLMockYAML(t, mkMySQLExecMock("ev-3", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "f47ac10b-58cc-4372-a567-0e02b2c3d479"},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "created"},
-		}, 33, recAt.Add(2*time.Second))
+		}, 33, recAt.Add(2*time.Second)))
 
 		own := []*models.Mock{m1, m2, m3}
 		mm := makeFilledExactMySQLManager(t, "tc-lookalike", own, own, winStart, winEnd)
 		liveUUIDs := []string{
-			"99999999-aaaa-4bbb-8ccc-000000000001",
-			"99999999-aaaa-4bbb-8ccc-000000000002",
-			"99999999-aaaa-4bbb-8ccc-000000000003",
+			"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+			"1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+			"6ba7b810-9dad-41d1-80b4-00c04fd430c8",
 		}
 		wantRows := []uint64{11, 22, 33}
 		for i := range liveUUIDs {
@@ -355,10 +360,11 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 	const sqlText = "SELECT balance FROM accounts WHERE tenant = ? AND acct = ?"
 
 	const n = 1000
+	tenants := [2]string{"tenant-alpha", "tenant-beta"}
 	own := make([]*models.Mock, n)
 	for i := 0; i < n; i++ {
 		own[i] = mkMySQLExecMock("acct-"+strconv.Itoa(i), sqlText, []mysql.Parameter{
-			{Type: uint16(mysql.FieldTypeVarString), Value: "tenant-" + strconv.Itoa(i%2)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: tenants[i%2]},
 			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(i)},
 		}, uint64(i+1), t0.Add(time.Duration(i)*time.Millisecond))
 	}
@@ -373,12 +379,22 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 	defer mm.Close()
 	mm.SetMocksWithWindow(own, []*models.Mock{sess}, t0.Add(-time.Second), t0.Add(10*time.Second))
 	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-s26", Start: t0.Add(-time.Second), End: t0.Add(10 * time.Second)}})
+	allRecorded := append(append([]*models.Mock(nil), sess), own...)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, mk := range allRecorded {
+			m := mk
+			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
+				return nil
+			}
+		}
+		return nil
+	})
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 	mm.ServeExactTest("tc-s26", own)
 
-	// S27: equal statement with 1-char drifted value must be refused.
+	// S27: equal statement with drifted tenant value must be refused.
 	badReq, badCtx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
-		{Type: uint16(mysql.FieldTypeVarString), Value: "tenant-X"},
+		{Type: uint16(mysql.FieldTypeVarString), Value: "tenant-gamma"},
 		{Type: uint16(mysql.FieldTypeLongLong), Value: int64(0)},
 	})
 	if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badReq, mm, badCtx, nil, false); ok {
@@ -390,7 +406,7 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 	keyCalls, _ := replayer.CountStatementKeysForTest(func() {
 		for i := n - 1; i >= 0; i-- {
 			req, dctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
-				{Type: uint16(mysql.FieldTypeVarString), Value: "tenant-" + strconv.Itoa(i%2)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tenants[i%2]},
 				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(i)},
 			})
 			resp, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), req, mm, dctx, nil, false)

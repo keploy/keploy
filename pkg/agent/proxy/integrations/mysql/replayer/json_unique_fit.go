@@ -495,7 +495,6 @@ func envelopeTypeOf(root any, parentPath string) string {
 // .$bin/.$ts paths. Structural fields (type, unsigned, name, query.template,
 // $type) are NEVER excused.
 func classifyExcusedValuePath(fullPath string, recMap, liveMap map[string]any) (kind mysqlValueKind, paramIdx int, ok bool) {
-	paramIdx = -1
 	if strings.HasPrefix(fullPath, "body.query.literals.") {
 		return valKindPlain, -1, true
 	}
@@ -754,22 +753,6 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 		}
 	}
 	return true, overall, unclearPath, unclearReason
-}
-
-// allowsExcusedDrift is the boolean compatibility wrapper used by existing
-// unit tests and pure-JSON checks.
-func (g *strictGate) allowsExcusedDrift(mock *models.Mock, verdicts *map[*models.Mock]gateVerdict, leftOut []string, allowJSON bool, extraExcuse func(fieldPath, recVal, liveVal string) bool) bool {
-	var eval mysqlLeafEvaluator
-	if extraExcuse != nil {
-		eval = func(fieldPath, recVal, liveVal string) (dynamicval.Verdict, string) {
-			if extraExcuse(fieldPath, recVal, liveVal) {
-				return dynamicval.VerdictAppMinted, ""
-			}
-			return dynamicval.VerdictDifferent, "not_excused"
-		}
-	}
-	ok, v, _, _ := g.allowsExcusedDriftVerdict(mock, verdicts, leftOut, allowJSON, false, eval)
-	return ok && v == dynamicval.VerdictAppMinted
 }
 
 // mysqlCandidatesDifferOnlyInAppMinted reports whether recorded candidates a
