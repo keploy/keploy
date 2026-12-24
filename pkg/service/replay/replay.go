@@ -3737,7 +3737,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return models.TestSetStatusFailed, err
 		}
 		r.beforeFirstTestSet(ctx, testRunID)
-		isMappingEnabled := !r.config.DisableMapping || r.exactServing()
+		isMappingEnabled := !r.config.DisableMapping
 
 		if !isMappingEnabled {
 			r.logger.Debug("Mapping-based mock filtering strategy is disabled, using timestamp-based mock filtering strategy")
@@ -7356,7 +7356,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					failedBySetCalls = true
 				}
 			}
-			_ = calls
 			if _, stopped := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), nil); unclaimedErr != nil && runTestSetCtx.Err() != nil && (stopped || stoppedByUser()) {
 				r.logger.Debug("the read of the set's end was cut short by the set's stop; the stop is its status",
 					zap.String("test-set", testSetID), zap.Error(unclaimedErr))
@@ -8010,16 +8009,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	// Capture recent app logs before stopBeforeSetEndRead stops the container
-	// only when logs will be included or failing recorded-value late calls are
-	// already queued.
+	// when logs will be included or setCalls already holds a Late call.
+	stoppedBeforeLate := false
 	if !provenswitch.On() && captureOpened && stopForRead != nil {
+		hadLateBeforeStop := r.setCalls.hasLate()
 		if appLogs == "" && appLogsBeforeStop == "" && !composeHalted &&
-			(shouldIncludeAppLogs(testSetStatus) || (r.exact != nil && !anyConsumedFetchErr && len(r.setCalls.failingBeforeResponseForPlan(r.exact, totalConsumedMocks.Map(), mockLookup, false)) > 0)) {
+			(shouldIncludeAppLogs(testSetStatus) || hadLateBeforeStop) {
 			logCtx, cancelLogs := context.WithTimeout(context.WithoutCancel(runTestSetCtx), 10*time.Second)
 			appLogsBeforeStop = r.instrumentation.GetRecentAppLogs(logCtx)
 			cancelLogs()
 		}
 		r.stopBeforeSetEndRead(stopForRead)
+		stoppedBeforeLate = !hadLateBeforeStop
 		if !composeHalted {
 			readCtx, cancelRead := context.WithTimeout(ctx, setEndDrainBudget)
 			if r.readAfterLastTest(readCtx, testSetID) {
@@ -8089,8 +8090,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 	// A set not judged only for a stale mapping is no application's fault:
 	// its report carries no application logs. Evaluated after default-strict
-	// lateFail so a set flipped PASSED -> FAILED keeps its app logs.
-	if !shouldIncludeAppLogs(testSetStatus) || (staleOnly != "" && notJudged == staleOnly) {
+	// lateFail so a set flipped PASSED -> FAILED keeps its app logs (or notes
+	// that none were available when the container was already stopped before
+	// the set-end read found the late call).
+	includeLogs := shouldIncludeAppLogs(testSetStatus) || (failedBySetCalls && lateFailCount > 0)
+	if !includeLogs || (staleOnly != "" && notJudged == staleOnly) {
 		appLogs = ""
 	} else if appLogs == "" {
 		if appLogsBeforeStop != "" {
@@ -8099,6 +8103,13 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			logCtx, cancel := context.WithTimeout(context.WithoutCancel(runTestSetCtx), 10*time.Second)
 			defer cancel()
 			appLogs = r.instrumentation.GetRecentAppLogs(logCtx)
+			if appLogs == "" && failedBySetCalls && lateFailCount > 0 {
+				if stoppedBeforeLate {
+					appLogs = "application logs unavailable: the application was stopped before the set-end read found this late call"
+				} else {
+					appLogs = "application logs unavailable: no recent application logs were captured"
+				}
+			}
 		}
 	}
 	// The status is final here, and no error of keploy's that leaves the set
