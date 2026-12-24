@@ -28,7 +28,11 @@ func TestARegisteredNamerNamesEachTestsRepeatedReads(t *testing.T) {
 				t.Fatalf("namedRepeatReads panicked: %v", r)
 			}
 		}()
-		return namedRepeatReads("o", httpint.RepeatReadNoise{}, table, loaded)
+		got, err := namedRepeatReads(context.Background(), "o", httpint.RepeatReadNoise{}, table, loaded)
+		if err != nil {
+			t.Fatalf("namedRepeatReads unexpected error: %v", err)
+		}
+		return got
 	}
 	if got := named(); got != nil {
 		t.Fatalf("keploy alone named %v", got)

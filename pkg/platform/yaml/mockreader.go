@@ -10,11 +10,22 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"unicode"
 
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
+)
+
+const (
+	// mockReaderBufSize is the bufio.Reader buffer size used by MockReader.
+	// 256 KiB amortizes read(2) syscalls across large mock files while keeping
+	// per-reader memory small.
+	mockReaderBufSize = 256 << 10
+
+	// mockReaderMaxKeepBuf bounds the reusable document buffer retained across
+	// reads on a MockReader: a rare multi-MiB document is released after it is
+	// returned instead of pinning that capacity for the rest of the file.
+	mockReaderMaxKeepBuf = 1 << 20
 )
 
 // MockReader provides line-by-line reading with "---" as the document delimiter.
@@ -29,6 +40,10 @@ type MockReader struct {
 	lineNum int
 	done    bool
 	format  Format
+	// docBuf is the reusable buffer that accumulates one document's raw bytes.
+	// Reused across ReadNextDocumentBorrowed calls unless cap exceeds
+	// mockReaderMaxKeepBuf.
+	docBuf []byte
 	// unterminated is whether the document last read ended at the end of
 	// the file part-way through a line (see Unterminated).
 	unterminated bool
@@ -59,7 +74,7 @@ func NewMockReaderF(ctx context.Context, logger *zap.Logger, path, name string, 
 func newMockReader(ctx context.Context, logger *zap.Logger, file *os.File, filePath string, format Format) *MockReader {
 	return &MockReader{
 		file:    file,
-		reader:  bufio.NewReader(file),
+		reader:  bufio.NewReaderSize(file, mockReaderBufSize),
 		ctx:     ctx,
 		logger:  logger,
 		path:    filePath,
@@ -95,20 +110,43 @@ func NewMockReaderAny(ctx context.Context, logger *zap.Logger, path, name string
 }
 
 // ReadNextDocument reads lines until it encounters "---" or EOF (YAML),
-// or reads one line for NDJSON (JSON format).
+// or reads one line for NDJSON (JSON format). The returned slice is owned by
+// the caller and remains valid across subsequent reads.
 func (r *MockReader) ReadNextDocument() ([]byte, error) {
+	doc, err := r.ReadNextDocumentBorrowed()
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(doc), nil
+}
+
+// ReadNextDocumentBorrowed reads lines until it encounters "---" or EOF (YAML),
+// or reads one line for NDJSON (JSON format), returning a slice backed by the
+// reader's reusable buffer. The returned bytes are valid only until the next
+// read call on r (or Close). DocOffset and byte counts always reflect raw
+// UTF-8 byte positions in the file.
+func (r *MockReader) ReadNextDocumentBorrowed() ([]byte, error) {
 	r.unterminated = false
 	if r.done {
 		return nil, io.EOF
 	}
 
 	if r.format == FormatJSON {
-		return r.readNextJSONLine()
+		return r.readNextJSONLineBorrowed()
 	}
-	return r.readNextYAMLDocument()
+	return r.readNextYAMLDocumentBorrowed()
 }
 
-func (r *MockReader) readNextJSONLine() ([]byte, error) {
+func (r *MockReader) resetDocBuf() {
+	if cap(r.docBuf) > mockReaderMaxKeepBuf {
+		r.docBuf = nil
+	} else {
+		r.docBuf = r.docBuf[:0]
+	}
+}
+
+func (r *MockReader) readNextJSONLineBorrowed() ([]byte, error) {
+	r.resetDocBuf()
 	for {
 		select {
 		case <-r.ctx.Done():
@@ -116,36 +154,47 @@ func (r *MockReader) readNextJSONLine() ([]byte, error) {
 		default:
 		}
 
-		line, err := r.reader.ReadString('\n')
-		r.lineNum++
 		lineStart := r.pos
+		frag, err := r.reader.ReadSlice('\n')
+		var line []byte
+		if err == bufio.ErrBufferFull {
+			r.docBuf = append(r.docBuf[:0], frag...)
+			for err == bufio.ErrBufferFull {
+				frag, err = r.reader.ReadSlice('\n')
+				r.docBuf = append(r.docBuf, frag...)
+			}
+			line = r.docBuf
+		} else {
+			line = frag
+		}
+		r.lineNum++
 		r.pos += int64(len(line))
 
 		if err != nil {
 			if err == io.EOF {
 				r.done = true
-				trimmed := strings.TrimSpace(line)
+				trimmed, lead := trimSpaceBytesWithLead(line)
 				if len(trimmed) > 0 {
 					r.unterminated = true
-					r.docStart = lineStart + leadingSpace(line)
-					return []byte(trimmed), nil
+					r.docStart = lineStart + lead
+					return trimmed, nil
 				}
 				return nil, io.EOF
 			}
 			return nil, fmt.Errorf("failed to read line %d: %w", r.lineNum, err)
 		}
 
-		trimmed := strings.TrimSpace(line)
+		trimmed, lead := trimSpaceBytesWithLead(line)
 		if len(trimmed) == 0 {
 			continue // skip empty lines
 		}
-		r.docStart = lineStart + leadingSpace(line)
-		return []byte(trimmed), nil
+		r.docStart = lineStart + lead
+		return trimmed, nil
 	}
 }
 
-func (r *MockReader) readNextYAMLDocument() ([]byte, error) {
-	var buffer bytes.Buffer
+func (r *MockReader) readNextYAMLDocumentBorrowed() ([]byte, error) {
+	r.resetDocBuf()
 	isFirstDoc := r.lineNum == 0
 
 	for {
@@ -155,57 +204,146 @@ func (r *MockReader) readNextYAMLDocument() ([]byte, error) {
 		default:
 		}
 
-		// At io.EOF, line is the file's last line when the file does not end
-		// with a newline (and "" when it does). That line is still part of
+		// At io.EOF, frag is the file's last line when the file does not end
+		// with a newline (and empty when it does). That line is still part of
 		// the document, so it is handled like any other before EOF ends it.
-		line, err := r.reader.ReadString('\n')
-		r.lineNum++
 		lineStart := r.pos
-		r.pos += int64(len(line))
+		docLenBefore := len(r.docBuf)
+		frag, err := r.reader.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			r.docBuf = append(r.docBuf, frag...)
+			for err == bufio.ErrBufferFull {
+				frag, err = r.reader.ReadSlice('\n')
+				r.docBuf = append(r.docBuf, frag...)
+			}
+			line := r.docBuf[docLenBefore:]
+			r.lineNum++
+			r.pos += int64(len(line))
+			if err != nil && err != io.EOF {
+				return nil, fmt.Errorf("failed to read line %d: %w", r.lineNum, err)
+			}
+			atEOF := err == io.EOF
+
+			if isDocumentMarkerBytes(line) {
+				r.docBuf = r.docBuf[:docLenBefore]
+				if len(r.docBuf) == 0 {
+					continue
+				}
+				return r.docBuf, nil
+			}
+			if isFirstDoc && docLenBefore == 0 && startsWithHashAfterSpace(line) {
+				r.docBuf = r.docBuf[:0]
+			} else {
+				if docLenBefore == 0 {
+					r.docStart = lineStart
+				}
+				r.unterminated = atEOF && len(line) != 0
+			}
+			if atEOF {
+				r.done = true
+				if len(r.docBuf) > 0 {
+					return r.docBuf, nil
+				}
+				return nil, io.EOF
+			}
+			continue
+		}
+
+		r.lineNum++
+		r.pos += int64(len(frag))
 		if err != nil && err != io.EOF {
 			return nil, fmt.Errorf("failed to read line %d: %w", r.lineNum, err)
 		}
 		atEOF := err == io.EOF
 
-		trimmedLine := strings.TrimSpace(line)
-
-		if isDocumentMarker(line) {
-			if buffer.Len() == 0 {
+		if isDocumentMarkerBytes(frag) {
+			if len(r.docBuf) == 0 {
 				continue
 			}
-			return buffer.Bytes(), nil
+			return r.docBuf, nil
 		}
 
-		if !(isFirstDoc && buffer.Len() == 0 && strings.HasPrefix(trimmedLine, "#")) {
-			if buffer.Len() == 0 {
+		if !isFirstDoc || len(r.docBuf) != 0 || !startsWithHashAfterSpace(frag) {
+			if len(r.docBuf) == 0 {
 				r.docStart = lineStart
 			}
-			buffer.WriteString(line)
-			r.unterminated = atEOF && line != ""
+			r.docBuf = append(r.docBuf, frag...)
+			r.unterminated = atEOF && len(frag) != 0
 		}
 
 		if atEOF {
 			r.done = true
-			if buffer.Len() > 0 {
-				return buffer.Bytes(), nil
+			if len(r.docBuf) > 0 {
+				return r.docBuf, nil
 			}
 			return nil, io.EOF
 		}
 	}
 }
 
-// leadingSpace is how many bytes of line strings.TrimSpace takes off its start.
-func leadingSpace(line string) int64 {
-	return int64(len(line) - len(strings.TrimLeftFunc(line, unicode.IsSpace)))
+// trimSpaceBytesWithLead trims leading and trailing Unicode whitespace from
+// line and returns both the trimmed subslice and the number of leading UTF-8
+// bytes removed.
+func trimSpaceBytesWithLead(line []byte) ([]byte, int64) {
+	start := 0
+	for start < len(line) {
+		c := line[start]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f' {
+			start++
+			continue
+		}
+		if c >= 0x80 {
+			left := bytes.TrimLeftFunc(line[start:], unicode.IsSpace)
+			lead := int64(len(line) - len(left))
+			return bytes.TrimRightFunc(left, unicode.IsSpace), lead
+		}
+		break
+	}
+	end := len(line)
+	for end > start {
+		c := line[end-1]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f' {
+			end--
+			continue
+		}
+		if c >= 0x80 {
+			return bytes.TrimRightFunc(line[start:end], unicode.IsSpace), int64(start)
+		}
+		break
+	}
+	return line[start:end], int64(start)
 }
 
-// isDocumentMarker reports whether line (with its line break, if it has one)
-// is a YAML document marker: "---" at column 0, followed only by spaces, tabs
-// or the line break, as the mock writers emit it. An indented "---" is part of
-// the document — a line of a block scalar, e.g. a response body that is itself
-// a multi-document YAML file — and must not end the mock.
-func isDocumentMarker(line string) bool {
-	return strings.TrimRight(line, " \t\r\n") == "---"
+// startsWithHashAfterSpace reports whether line begins with '#' after any
+// leading Unicode whitespace.
+func startsWithHashAfterSpace(line []byte) bool {
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f' {
+			continue
+		}
+		if c < 0x80 {
+			return c == '#'
+		}
+		left := bytes.TrimLeftFunc(line[i:], unicode.IsSpace)
+		return len(left) > 0 && left[0] == '#'
+	}
+	return false
+}
+
+// isDocumentMarkerBytes reports whether line (with its line break, if it has
+// one) is a YAML document marker: "---" at column 0, followed only by spaces,
+// tabs or the line break.
+func isDocumentMarkerBytes(line []byte) bool {
+	if len(line) < 3 || line[0] != '-' || line[1] != '-' || line[2] != '-' {
+		return false
+	}
+	for _, b := range line[3:] {
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			return false
+		}
+	}
+	return true
 }
 
 // Format returns the format the reader is decoding. Callers can use this to
@@ -355,7 +493,7 @@ func (r *MockReader) Pin(at os.FileInfo) (os.FileInfo, error) {
 		info = at
 	}
 	r.pinned = info
-	r.reader = bufio.NewReader(io.LimitReader(r.file, info.Size()))
+	r.reader = bufio.NewReaderSize(io.LimitReader(r.file, info.Size()), mockReaderBufSize)
 	return info, nil
 }
 

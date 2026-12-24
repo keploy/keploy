@@ -481,7 +481,7 @@ func (ys *MockYaml) prunePass(ctx context.Context, at os.FileInfo, path, mockFil
 	debugEnabled := ys.Logger.Core().Enabled(zap.DebugLevel)
 	fileLogger := ys.Logger.With(zap.String("mock_file", reader.Path()))
 	for {
-		doc, readErr, decodeErr := nextDoc(reader, fileLogger, true)
+		doc, readErr, decodeErr := nextDocBorrowed(reader, fileLogger, true)
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
@@ -1999,6 +1999,17 @@ func (ys *MockYaml) IndexTestSetMocks(ctx context.Context, testSetID string, aft
 	return ys.readMockPools(ctx, testSetID, afterTime, beforeTime, mocksThatHaveMappings, mocksWeNeed, poolPerTest|poolSession|poolAllSession|poolAllPerTest|payloadsOnDisk)
 }
 
+// IndexTestSetMocksWithFallbackBudget is IndexTestSetMocks that keeps payloads
+// in memory for documents decoded via the fallback path (kinds without a
+// dedicated in-place decoder, such as PostgresV3, registered external mappers,
+// or JSON mock files) up to a fixed raw-byte budget (fallbackBudgetBytes).
+// In-place decoded YAML kinds always leave their payloads on disk; fallback
+// documents beyond fallbackBudgetBytes also leave their payloads on disk so
+// peak memory remains bounded regardless of corpus size.
+func (ys *MockYaml) IndexTestSetMocksWithFallbackBudget(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, fallbackBudgetBytes int64) (models.TestSetMocks, error) {
+	return ys.readMockPoolsWithBudget(ctx, testSetID, afterTime, beforeTime, mocksThatHaveMappings, mocksWeNeed, poolPerTest|poolSession|poolAllSession|poolAllPerTest|payloadsOnDisk, nil, nil, fallbackBudgetBytes)
+}
+
 var _ pkg.TestSetMockIndexReader = (*MockYaml)(nil)
 
 // IndexTestSetMocksObserving is IndexTestSetMocks that also hands observe every
@@ -2238,6 +2249,10 @@ func (ys *MockYaml) readMockPools(ctx context.Context, testSetID string, afterTi
 // nothing: what the replay's own read of the file logs is not logged again
 // (WalkTestSetMocks), and a read or decode error is returned to its caller.
 func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools, visit func(m *models.Mock, perTest, session bool), observe func(*models.Mock)) (models.TestSetMocks, error) {
+	return ys.readMockPoolsWithBudget(ctx, testSetID, afterTime, beforeTime, mocksThatHaveMappings, mocksWeNeed, want, visit, observe, 0)
+}
+
+func (ys *MockYaml) readMockPoolsWithBudget(ctx context.Context, testSetID string, afterTime time.Time, beforeTime time.Time, mocksThatHaveMappings map[string]bool, mocksWeNeed map[string]bool, want mockPools, visit func(m *models.Mock, perTest, session bool), observe func(*models.Mock), fallbackBudgetBytes int64) (models.TestSetMocks, error) {
 	var out models.TestSetMocks
 	r := &mockRouter{
 		want:                  want,
@@ -2421,8 +2436,10 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 	// An observing read sees every mock decoded, which an index kept in the
 	// cache would skip: it neither uses nor fills the cache. Same when overlap
 	// ranges are active so recordings inside overlap components compute their
-	// 24-byte call-shape keys once during decode.
-	if src != nil && !ys.NoIndexCache && seeWhole == nil && len(overlapRanges) == 0 && mockIndexCache.on() {
+	// 24-byte call-shape keys once during decode, or when a budgeted read may
+	// retain fallback payloads in memory so retained payloads are not replaced
+	// with on-disk stubs.
+	if src != nil && !ys.NoIndexCache && seeWhole == nil && len(overlapRanges) == 0 && fallbackBudgetBytes <= 0 && mockIndexCache.on() {
 		if probe, err = newFileProbe(reader); err == nil {
 			if kept = mockIndexCache.lookup(probe); kept == nil {
 				builder = newIndexBuilder(mockIndexCache.budgetNow())
@@ -2441,7 +2458,7 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 		}
 		hasContent, connFailures, unmet = kept.hasContent, kept.connFailures, kept.unmet
 	} else {
-		if unmet, hasContent, connFailures, err = ys.decodeMockDocs(reader, logger, builder, src, r, &out, path, overlapRanges); err != nil {
+		if unmet, hasContent, connFailures, err = ys.decodeMockDocs(reader, logger, builder, src, r, &out, path, overlapRanges, fallbackBudgetBytes); err != nil {
 			return models.TestSetMocks{}, err
 		}
 		if builder != nil {
@@ -2458,11 +2475,13 @@ func (ys *MockYaml) readMockPoolsVisiting(ctx context.Context, testSetID string,
 
 // decodeMockDocs decodes every document of a yaml or json mock file, routing
 // each mock it decodes (r) and listing the documents it skips in out. With
-// src, each mock's payload is left in the file; with builder, each document
-// is recorded for the index cache, and what the decoders log through it. It
-// returns the requirements no mock of the file meets, whether the file holds
-// any document, and how many connection failures it holds.
-func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, builder *indexBuilder, src *payloadSource, r *mockRouter, out *models.TestSetMocks, path string, overlapRanges []models.OverlapTimeRange) (unmet []models.UnmetRequirement, hasContent bool, connFailures int, err error) {
+// src, each mock's payload is left in the file (except fallback-decoded docs
+// within fallbackBudgetBytes, which stay in memory to avoid double yaml.v3
+// decoding on modest sets while still bounding large sets); with builder, each
+// document is recorded for the index cache, and what the decoders log through
+// it. It returns the requirements no mock of the file meets, whether the file
+// holds any document, and how many connection failures it holds.
+func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, builder *indexBuilder, src *payloadSource, r *mockRouter, out *models.TestSetMocks, path string, overlapRanges []models.OverlapTimeRange, fallbackBudgetBytes int64) (unmet []models.UnmetRequirement, hasContent bool, connFailures int, err error) {
 	// When the mocks file is JSON we go through ReadNextDocJSON +
 	// DecodeMocksJSON, skipping the yaml.Node bridge entirely. YAML files
 	// keep the original path for full backwards compatibility with
@@ -2472,9 +2491,12 @@ func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, 
 	if builder != nil {
 		decodeLogger = builder.decodeLogger(logger)
 	}
-	var deps models.MockDepsCheck
+	var (
+		deps              models.MockDepsCheck
+		fallbackKeptBytes int64
+	)
 	for {
-		doc, readErr, decodeErr := nextDoc(reader, decodeLogger, false)
+		doc, readErr, decodeErr := nextDocBorrowed(reader, decodeLogger, false)
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
@@ -2497,6 +2519,11 @@ func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, 
 			skipped = skippedDocOf(doc.raw, readerIsJSON, doc.incomplete, doc.name, doc.kind)
 			skipped.addTo(out)
 		}
+		keepInMemory := false
+		if src != nil && !doc.inPlace && len(doc.mocks) > 0 && fallbackBudgetBytes > 0 && doc.n >= 0 && fallbackKeptBytes+int64(doc.n) <= fallbackBudgetBytes {
+			keepInMemory = true
+			fallbackKeptBytes += int64(doc.n)
+		}
 		for _, mock := range doc.mocks {
 			if mock.Kind == models.ConnectionFailure {
 				connFailures++
@@ -2506,7 +2533,7 @@ func (ys *MockYaml) decodeMockDocs(reader *yaml.MockReader, logger *zap.Logger, 
 				// The mock whole, before its payload is left on disk.
 				r.observe(mock)
 			}
-			if src != nil {
+			if src != nil && !keepInMemory {
 				// Routing reads the payload, so after it. The links (deps.Add)
 				// are read from what LeavePayloadOnDisk keeps of it, which
 				// works them out once. Only recordings inside an overlap

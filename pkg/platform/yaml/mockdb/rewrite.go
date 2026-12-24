@@ -89,6 +89,9 @@ type fileDoc struct {
 	// through a line, and the read skipped it (see nextDoc). A rewrite does
 	// not copy it: it moves it aside (mockFileRewriter.copyDoc).
 	incomplete bool
+	// inPlace is true when decodeYAMLDocInPlace decoded this document in one
+	// pass without building a yaml.Node tree.
+	inPlace bool
 }
 
 // nextDoc reads and decodes the reader's next document. readErr is io.EOF
@@ -118,7 +121,20 @@ func nextDoc(reader *yaml.MockReader, logger *zap.Logger, rewrite bool) (d fileD
 	if err != nil {
 		return d, err, nil
 	}
-	return decodeDocBytes(raw, reader.Format(), reader.Unterminated(), reader.DocOffset(), reader.LineNum(), logger, rewrite)
+	return decodeDocBytes(raw, reader.Format(), reader.Unterminated(), reader.DocOffset(), reader.LineNum(), logger, rewrite, true)
+}
+
+// nextDocBorrowed is nextDoc for streaming callers (decodeMockDocs, UpdateMocks)
+// that process one document per iteration without retaining d.raw across reads
+// or needing a parsed yaml.NetworkTrafficDoc tree (d.doc). It borrows the
+// reader's reusable buffer and decodes YAML documents in a single pull-event
+// pass via decodeYAMLDocInPlace.
+func nextDocBorrowed(reader *yaml.MockReader, logger *zap.Logger, rewrite bool) (d fileDoc, readErr, decodeErr error) {
+	raw, err := readNextNonEmptyDocBorrowed(reader)
+	if err != nil {
+		return d, err, nil
+	}
+	return decodeDocBytes(raw, reader.Format(), reader.Unterminated(), reader.DocOffset(), reader.LineNum(), logger, rewrite, false)
 }
 
 // nextDocForPersist reads the reader's next document for persistLearnedLocked.
@@ -138,7 +154,7 @@ func nextDoc(reader *yaml.MockReader, logger *zap.Logger, rewrite bool) (d fileD
 // document). For NDJSON, every line's JSON syntax is still validated by the
 // envelope unmarshal in mockDocHeaderJSON.
 func nextDocForPersist(reader *yaml.MockReader, logger *zap.Logger, targets map[string]models.MockState) (d fileDoc, readErr, decodeErr error) {
-	raw, err := readNextNonEmptyDoc(reader)
+	raw, err := readNextNonEmptyDocBorrowed(reader)
 	if err != nil {
 		return d, err, nil
 	}
@@ -161,11 +177,12 @@ func nextDocForPersist(reader *yaml.MockReader, logger *zap.Logger, targets map[
 			}
 		}
 	}
-	return decodeDocBytes(raw, format, unterminated, off, reader.LineNum(), logger, true)
+	return decodeDocBytes(raw, format, unterminated, off, reader.LineNum(), logger, true, false)
 }
 
 // readNextNonEmptyDoc advances reader to the next document with non-whitespace
-// content, matching ReadNextDocBytes / ReadNextDocJSONBytes.
+// content, returning an owned slice matching ReadNextDocBytes /
+// ReadNextDocJSONBytes.
 func readNextNonEmptyDoc(reader *yaml.MockReader) ([]byte, error) {
 	for {
 		raw, err := reader.ReadNextDocument()
@@ -179,8 +196,28 @@ func readNextNonEmptyDoc(reader *yaml.MockReader) ([]byte, error) {
 	}
 }
 
+// readNextNonEmptyDocBorrowed advances reader to the next document with
+// non-whitespace content, returning a slice borrowed from reader's reusable
+// buffer (valid until the next read on reader).
+func readNextNonEmptyDocBorrowed(reader *yaml.MockReader) ([]byte, error) {
+	for {
+		raw, err := reader.ReadNextDocumentBorrowed()
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		return raw, nil
+	}
+}
+
 // decodeDocBytes parses and decodes one raw document read by yaml.MockReader.
-func decodeDocBytes(raw []byte, format yaml.Format, unterminated bool, off int64, lineNum int, logger *zap.Logger, rewrite bool) (d fileDoc, readErr, decodeErr error) {
+// When needDoc is false, YAML documents use the one-pass pull-event decoder
+// (decodeYAMLDocInPlace) and fall back to yamlLib.Unmarshal + decodeMocks only
+// when needed; when needDoc is true (MockFileReader), d.doc is populated via
+// yamlLib.Unmarshal as before.
+func decodeDocBytes(raw []byte, format yaml.Format, unterminated bool, off int64, lineNum int, logger *zap.Logger, rewrite bool, needDoc bool) (d fileDoc, readErr, decodeErr error) {
 	d.raw, d.unterminated = raw, unterminated
 	d.off, d.n = off, len(raw)
 	if format == yaml.FormatJSON {
@@ -234,11 +271,28 @@ func decodeDocBytes(raw []byte, format yaml.Format, unterminated bool, off int64
 			}
 			doc, d.n = whole, lastLine
 		} else {
-			var parsed yaml.NetworkTrafficDoc
-			if uerr := yamlLib.Unmarshal(raw, &parsed); uerr != nil {
-				err = fmt.Errorf("failed to decode YAML at line %d: %w", lineNum, uerr)
-			} else {
-				doc = &parsed
+			if !needDoc {
+				if mocks, name, kind, handled, derr := decodeYAMLDocInPlace(raw, logger, rewrite); handled {
+					d.name, d.kind = name, kind
+					if derr != nil {
+						return d, nil, derr
+					}
+					d.mocks = mocks
+					d.inPlace = true
+					d.verbatim = len(d.mocks) == 0 || copiedVerbatim(d.mocks)
+					return d, nil, nil
+				}
+				if fastDoc, ok := decodeYAMLDocToNetworkTrafficDoc(raw); ok {
+					doc = fastDoc
+				}
+			}
+			if doc == nil {
+				var parsed yaml.NetworkTrafficDoc
+				if uerr := yamlLib.Unmarshal(raw, &parsed); uerr != nil {
+					err = fmt.Errorf("failed to decode YAML at line %d: %w", lineNum, uerr)
+				} else {
+					doc = &parsed
+				}
 			}
 		}
 		if err != nil {
@@ -638,7 +692,7 @@ func (rw *mockFileRewriter) open() error {
 //     document before it is whole, and is copied without it.
 func (rw *mockFileRewriter) copyDoc(d fileDoc) error {
 	if d.incomplete {
-		rw.incomplete = d.raw
+		rw.incomplete = bytes.Clone(d.raw)
 		return nil
 	}
 	raw := d.raw
@@ -709,15 +763,33 @@ func (rw *mockFileRewriter) write(mock *models.Mock) error {
 			return err
 		}
 	}
-	mockYaml, err := EncodeMock(mock, rw.logger)
+	buf := getDocBuffer()
+	defer putDocBuffer(buf)
+	v, inPlace, err := encodeMockInPlace(mock)
 	if err != nil {
 		return err
 	}
-	data, err := yamlLib.Marshal(&mockYaml)
-	if err != nil {
-		return err
+	if inPlace {
+		if yaml.NeedsQuoting(v) {
+			q, err := yaml.EncodeQuoted(v)
+			if err != nil {
+				return err
+			}
+			v = q
+		}
+		if err := encodeYAMLDoc(buf, v); err != nil {
+			return err
+		}
+	} else {
+		mockYaml, err := EncodeMock(mock, rw.logger)
+		if err != nil {
+			return err
+		}
+		if err := encodeYAMLDoc(buf, &mockYaml); err != nil {
+			return err
+		}
 	}
-	if _, err := rw.w.Write(data); err != nil {
+	if _, err := rw.w.Write(buf.Bytes()); err != nil {
 		return err
 	}
 	rw.written++

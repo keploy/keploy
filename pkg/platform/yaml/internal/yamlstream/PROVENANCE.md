@@ -16,3 +16,8 @@
    - `yaml_parser_scan_line_comment` and `yaml_parser_scan_comments` advance past comment bytes without buffering comment text into `parser.comments`.
    - `yaml_parser_scan_anchor`, `yaml_parser_scan_tag_handle`, and `yaml_parser_scan_tag_uri` enforce `maxMetaTokenBytes` (64 KiB) via `checkMetaTokenLimit` so arbitrarily large anchor/alias/tag tokens cannot exhaust memory.
 4. **Lint cleanups:** Removed unused emitter/comment helpers not reachable by the streaming parser so the package passes `golangci-lint` with 0 issues across all target platforms.
+5. **Streaming throughput (`yamlprivateh.go`, `readerc.go`, `scannerc.go`, `apic.go`, `stream.go`):**
+   - Raised `input_raw_buffer_size` from `512` to `8192` (`input_buffer_size = 24576`, still below the `64 KiB` pool retention cap in `apic.go` / `stream.go`).
+   - Added UTF-8 printable-ASCII / HT / LF / CR bulk-copy fast path in `yaml_parser_update_buffer` (`readerc.go`), falling back byte-by-byte on control characters and multi-byte UTF-8 so error messages and offsets match `libyaml` verbatim.
+   - Added contiguous ASCII fast-scan loops in `yaml_parser_scan_block_scalar`, `yaml_parser_scan_flow_scalar`, and `yaml_parser_scan_plain_scalar` (`scannerc.go`), preserving `buffer_pos`, `unread`, `mark.{index,column}`, `checkScalarLimit`, and `parser.newlines = 0` parity with `read()`.
+   - Added `ResetBytes` / `ReleaseInput` and `NextEventRaw` for zero-copy per-document parser pooling without retaining input byte slices or oversized buffers.

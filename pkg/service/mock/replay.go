@@ -1313,12 +1313,39 @@ func (m *mockService) statefulMocksDisabled() bool {
 	return true
 }
 
+// fallbackPayloadMemoryBudget is the fixed, container-independent raw-byte
+// budget for retaining payloads in memory when a mock document uses the
+// fallback decoder (e.g. PostgresV3, registered external mappers, or JSON).
+// In-place decoded YAML kinds always leave payloads on disk; fallback
+// documents beyond this budget also spill to disk so peak memory stays bounded.
+const fallbackPayloadMemoryBudget int64 = 64 << 20
+
+type fallbackBudgetIndexReader interface {
+	IndexTestSetMocksWithFallbackBudget(ctx context.Context, testSetID string, afterTime, beforeTime time.Time, mocksThatHaveMappings, mocksWeNeed map[string]bool, fallbackBudgetBytes int64) (models.TestSetMocks, error)
+}
+
 // loadMocks reads the mock set's per-test and session pools over the widest
-// window, in one pass over the set's mock file when the store can
-// (pkg.TestSetMocksReader), otherwise with one read per pool. failedPool names
-// the pool whose read failed ("per-test" or "session").
+// window, indexing payloads on disk when the store supports it
+// (pkg.TestSetMockIndexReader), otherwise in one pass (pkg.TestSetMocksReader),
+// otherwise with one read per pool. failedPool names the pool whose read failed
+// ("per-test" or "session").
 func (m *mockService) loadMocks(ctx context.Context, name string, mapped map[string]bool) (filtered, unfiltered []*models.Mock, failedPool string, err error) {
-	if reader, ok := m.mockDB.(pkg.TestSetMocksReader); ok {
+	switch reader := m.mockDB.(type) {
+	case fallbackBudgetIndexReader:
+		set, err := reader.IndexTestSetMocksWithFallbackBudget(ctx, name, models.BaseTime, time.Now(), mapped, mapped, fallbackPayloadMemoryBudget)
+		if err != nil {
+			// The pass that failed is the one the per-test pool was read in.
+			return nil, nil, "per-test", err
+		}
+		return set.Filtered, set.Unfiltered, "", nil
+	case pkg.TestSetMockIndexReader:
+		set, err := reader.IndexTestSetMocks(ctx, name, models.BaseTime, time.Now(), mapped, mapped)
+		if err != nil {
+			// The pass that failed is the one the per-test pool was read in.
+			return nil, nil, "per-test", err
+		}
+		return set.Filtered, set.Unfiltered, "", nil
+	case pkg.TestSetMocksReader:
 		set, err := reader.GetTestSetMocks(ctx, name, models.BaseTime, time.Now(), mapped, mapped)
 		if err != nil {
 			// The pass that failed is the one the per-test pool was read in.
@@ -1345,13 +1372,20 @@ func (m *mockService) highestMockIndex(ctx context.Context, name string) (int64,
 	all := map[string]bool{}
 	var filtered, unfiltered []*models.Mock
 	var skipped map[string]models.Kind
-	if reader, ok := m.mockDB.(pkg.TestSetMocksReader); ok {
+	switch reader := m.mockDB.(type) {
+	case pkg.TestSetMockIndexReader:
+		set, err := reader.IndexTestSetMocks(ctx, name, models.BaseTime, time.Now(), all, all)
+		if err != nil {
+			return -1, err
+		}
+		filtered, unfiltered, skipped = set.Filtered, set.Unfiltered, set.Skipped
+	case pkg.TestSetMocksReader:
 		set, err := reader.GetTestSetMocks(ctx, name, models.BaseTime, time.Now(), all, all)
 		if err != nil {
 			return -1, err
 		}
 		filtered, unfiltered, skipped = set.Filtered, set.Unfiltered, set.Skipped
-	} else {
+	default:
 		var err error
 		if filtered, err = m.mockDB.GetFilteredMocks(ctx, name, models.BaseTime, time.Now(), all, all); err != nil {
 			return -1, err
@@ -1571,7 +1605,13 @@ func (m *mockService) pushProvenTable(ctx context.Context, name string, loaded, 
 			zap.String("next_step", "record the set again with this keploy: keploy mock record writes mappings.yaml"))
 	}
 	worker := workerSlices(served, pool)
-	repeats := namedRepeatReads(name, httpint.NewRepeatReadNoise(m.matchNoise(name)), table, loaded)
+	repeats, err := namedRepeatReads(ctx, name, httpint.NewRepeatReadNoise(m.matchNoise(name)), table, loaded)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return refuse("its mocks could not be read back to name repeated reads: " + err.Error())
+	}
 	startupRules := hasDeclaredStartupRule(mp)
 	var pushErr error
 	if pp2, ok := m.instrumentation.(ProvenTableWithStartupRulesPusher); ok {
@@ -2043,10 +2083,10 @@ func skippedReads(mp *models.Mapping, table map[string][]string, skipped map[str
 // HEAD or OPTIONS. Every other call, of HTTP or another protocol, is not
 // known to read only, so it stays its test's.
 func readOnly(mk *models.Mock) bool {
-	if mk == nil || mk.Kind != models.HTTP || mk.Spec.HTTPReq == nil {
+	if mk == nil || mk.Kind != models.HTTP {
 		return false
 	}
-	switch strings.ToUpper(string(mk.Spec.HTTPReq.Method)) {
+	switch strings.ToUpper(string(mk.HTTPMethod())) {
 	case "GET", "HEAD", "OPTIONS":
 		return true
 	}

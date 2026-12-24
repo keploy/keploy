@@ -452,6 +452,8 @@ type yaml_parser_t struct {
 	read_handler yaml_read_handler_t // Read handler.
 
 	input_reader io.Reader // File input data.
+	input_bytes  []byte    // In-memory byte slice input data.
+	input_pos    int       // Current offset into input_bytes.
 
 	eof bool // EOF flag
 

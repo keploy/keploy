@@ -174,6 +174,11 @@ type payloadOnDisk struct {
 	// method, path, and fingerprint headers only) needed to run
 	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
 	httpPassThrough *httpPassThroughMeta
+	// httpMethod keeps Spec.HTTPReq.Method for HTTP mocks even when
+	// extractHTTPPassThrough returns nil (e.g. unparseable URL), so callers
+	// such as skipped-read classification still know the HTTP method without
+	// reloading the payload from disk.
+	httpMethod Method
 	// httpSequence is HTTPSequenceKey of an HTTP mock's request (method,
 	// URL, body hash): the part of StatefulSequenceKey the payload gives. The
 	// rest (whether the mock is a cursor recording, and its lifetime class)
@@ -258,6 +263,7 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 		d.writeKind = strings.Clone(wk)
 	}
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
+		d.httpMethod = Method(strings.Clone(string(m.Spec.HTTPReq.Method)))
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
 		// make a mock one later (curation's ReclassAsBackgroundConfig turns a
 		// type: config mock into a "mocks" one and derives its lifetime
@@ -813,7 +819,7 @@ func (m *Mock) IndexEntryBytes() int64 {
 	}
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
-	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID) + str(d.writeKind)
+	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID) + str(d.writeKind) + str(string(d.httpMethod))
 	for _, k := range d.deps.Provides {
 		n += int(unsafe.Sizeof(k)) + str(k)
 	}
@@ -842,6 +848,21 @@ func (m *Mock) IndexEntryBytes() int64 {
 // (LeavePayloadOnDisk): m is not the mock as recorded until WithPayload reads
 // it back.
 func (m *Mock) PayloadOnDisk() bool { return m != nil && m.onDisk != nil }
+
+// HTTPMethod returns the recorded HTTP request method for an HTTP mock,
+// answering from what LeavePayloadOnDisk kept when the payload is on disk.
+func (m *Mock) HTTPMethod() Method {
+	if m == nil || m.Kind != HTTP {
+		return ""
+	}
+	if m.onDisk != nil {
+		return m.onDisk.httpMethod
+	}
+	if m.Spec.HTTPReq != nil {
+		return m.Spec.HTTPReq.Method
+	}
+	return ""
+}
 
 // PayloadDiskBytes returns the on-disk document length in bytes when m's
 // payload was left on disk, or 0 if m is already in memory.
