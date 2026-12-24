@@ -361,15 +361,9 @@ func estimateMongoMessageBytes(msg any) int64 {
 	case *MongoOpCompressed:
 		if v != nil {
 			n = addNonNegBytes(n, int64(len(v.CompressedData)))
-			if int64(v.UncompressedSize) > int64(len(v.CompressedData)) {
-				n = addNonNegBytes(n, int64(v.UncompressedSize))
-			}
 		}
 	case MongoOpCompressed:
 		n = addNonNegBytes(n, int64(len(v.CompressedData)))
-		if int64(v.UncompressedSize) > int64(len(v.CompressedData)) {
-			n = addNonNegBytes(n, int64(v.UncompressedSize))
-		}
 	case *MongoOpUnknown:
 		if v != nil {
 			n = addNonNegBytes(n, int64(len(v.Data)))
@@ -566,18 +560,26 @@ func EstimateMockPayloadBytes(m *Mock) int64 {
 
 	for i := range m.Spec.MySQLRequests {
 		n = addNonNegBytes(n, 256)
+		var hdrLen int64
 		if hdr := m.Spec.MySQLRequests[i].Header; hdr != nil && hdr.Header != nil {
-			n = addNonNegBytes(n, int64(hdr.Header.PayloadLength))
+			hdrLen = int64(hdr.Header.PayloadLength)
 		}
-		n = addNonNegBytes(n, estimateMySQLMessageBytes(m.Spec.MySQLRequests[i].Message))
+		msgBytes := estimateMySQLMessageBytes(m.Spec.MySQLRequests[i].Message)
+		n = addNonNegBytes(n, max(hdrLen, msgBytes))
 		n = addNonNegBytes(n, estimateStringMapBytes(m.Spec.MySQLRequests[i].Meta))
 	}
 	for i := range m.Spec.MySQLResponses {
-		n = addNonNegBytes(n, int64(256+len(m.Spec.MySQLResponses[i].Payload)))
+		n = addNonNegBytes(n, 256)
+		var hdrLen int64
 		if hdr := m.Spec.MySQLResponses[i].Header; hdr != nil && hdr.Header != nil {
-			n = addNonNegBytes(n, int64(hdr.Header.PayloadLength))
+			hdrLen = int64(hdr.Header.PayloadLength)
 		}
-		n = addNonNegBytes(n, estimateMySQLMessageBytes(m.Spec.MySQLResponses[i].Message))
+		payloadBytes := max(
+			int64(len(m.Spec.MySQLResponses[i].Payload)),
+			hdrLen,
+			estimateMySQLMessageBytes(m.Spec.MySQLResponses[i].Message),
+		)
+		n = addNonNegBytes(n, payloadBytes)
 		n = addNonNegBytes(n, estimateStringMapBytes(m.Spec.MySQLResponses[i].Meta))
 	}
 
@@ -592,15 +594,17 @@ func EstimateMockPayloadBytes(m *Mock) int64 {
 		}
 	}
 	for i := range m.Spec.PostgresResponsesV2 {
-		n = addNonNegBytes(n, int64(256+len(m.Spec.PostgresResponsesV2[i].Payload)))
+		n = addNonNegBytes(n, 256)
+		var pktPayloadBytes int64
 		for j := range m.Spec.PostgresResponsesV2[i].Packets {
 			p := &m.Spec.PostgresResponsesV2[i].Packets[j]
 			n = addNonNegBytes(n, 256)
 			if p.Header != nil && p.Header.Header != nil {
-				n = addNonNegBytes(n, int64(p.Header.Header.PayloadLength))
+				pktPayloadBytes = addNonNegBytes(pktPayloadBytes, int64(p.Header.Header.PayloadLength))
 			}
 			n = addNonNegBytes(n, estimateStringMapBytes(p.Meta))
 		}
+		n = addNonNegBytes(n, max(int64(len(m.Spec.PostgresResponsesV2[i].Payload)), pktPayloadBytes))
 	}
 
 	n = addNonNegBytes(n, estimatePostgresV3SpecBytes(m.Spec.PostgresV3))

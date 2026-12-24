@@ -1520,11 +1520,12 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 	// test window and the filters pass them through.
 	copy(storage.filtered, filtered)
 	copy(storage.unfiltered, unfiltered)
-	if provenswitch.On() {
+	proven := provenswitch.On()
+	var tally containerkey.RecordedTally
+	if proven {
 		// Which recorded container keys are ambiguous, and the destinations
 		// the recording names (read only by the proven paths), are read from
 		// the whole set, before any mock is refused or consumed.
-		var tally containerkey.RecordedTally
 		storage.dests = recordedDests{}
 		for _, m := range storage.filtered {
 			tally.Add(m)
@@ -1534,7 +1535,6 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 			tally.Add(m)
 			storage.dests.add(m)
 		}
-		containerkey.Default.SetRecorded(&tally)
 		storage.filtered = a.refuseUnfollowable(storage.filtered, storage)
 		storage.unfiltered = a.refuseUnfollowable(storage.unfiltered, storage)
 	}
@@ -1572,6 +1572,9 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 		}
 	}
 
+	if proven {
+		containerkey.Default.SetRecorded(&tally)
+	}
 	a.finalizeClientMocks(ctx, storage)
 	// Non-stream path keeps everything resident, so the complete async corpus
 	// is exactly the async subset of filtered+unfiltered.
@@ -1857,9 +1860,6 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	}
 	disk = ingest.disk
 	unfilteredDisk = ingest.unfilteredDisk
-	if proven {
-		containerkey.Default.SetRecorded(&tally)
-	}
 	if unfilteredDisk != nil {
 		if err := unfilteredDisk.Flush(); err != nil {
 			return failStream(fmt.Errorf("storemocks stream: flush the unfiltered on-disk store: %w", err))
@@ -1885,6 +1885,9 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 		if len(unfStatements) > 0 {
 			storage.statements = dedupByName(storage.statements, unfStatements)
 		}
+	}
+	if proven {
+		containerkey.Default.SetRecorded(&tally)
 	}
 	if disk != nil || unfilteredDisk != nil {
 		// diskBytes are the store's records in its file, residentBytes those
@@ -3356,7 +3359,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	// this per-test window in legacy strict-window mode so disk.LoadBefore is
 	// skipped instead of reloaded on every test.
 	retainStartup := false
-	if allowRetainStartup && disk != nil && !firstWindowStart.IsZero() && !params.AfterTime.Before(firstWindowStart) {
+	if allowRetainStartup && disk != nil && disk.Len() > 0 && !firstWindowStart.IsZero() && !params.AfterTime.Before(firstWindowStart) {
 		if sr, ok := a.Proxy.(coreAgent.StartupRetainingWindowedProxy); ok &&
 			a.matchesStagedStartup(storageID, keptGen, disk.LoadGen(), firstWindowStart, params.ConsumedRewinds) &&
 			sr.CanRetainStartup(firstWindowStart, params.AgentOwnsConsumed, params.TotalConsumedMocks) {
@@ -3376,7 +3379,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 		return nil, nil, stageRetainPlan{}, err
 	}
 
-	filteredOwned := len(residentFiltered) == 0 && disk != nil
+	filteredOwned := len(residentFiltered) == 0 && disk != nil && disk.Len() > 0
 	mapped := params.UseMappingBased && (len(params.MockMapping) > 0 || params.ExactMapping)
 
 	var filteredMocks, promotedToSession []*models.Mock
@@ -3618,7 +3621,7 @@ func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.Mock
 	}
 
 	var stagedStartupSnap stagedStartupState
-	if !retainStartup && disk != nil && perTestLoadMode(params) == loadModeStrictWindow && len(replaced) == 0 {
+	if !retainStartup && disk != nil && disk.Len() > 0 && perTestLoadMode(params) == loadModeStrictWindow && len(replaced) == 0 {
 		if cutoff, ok := stagingStartupCutoff(params); ok {
 			stagedStartupSnap = stagedStartupState{
 				valid:            true,

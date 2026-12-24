@@ -15,11 +15,15 @@ import (
 )
 
 // TestStoreMocks_SpillAt30PercentAndRefuseOnlyAt85Percent pins the split
-// between the 30% lazy in-place spill threshold (BudgetBytes) and the 85%
-// hard resident refusal ceiling (hardResidentBudgetBytes) when bounded by
-// GOMEMLIMIT (no explicit KEPLOY_MOCK_RESIDENT_BUDGET override):
-//  1. A spillable HTTP corpus above 30% and below 85% spills in-place to disk
-//     before reaching 85% and succeeds.
+// between the 30% lazy in-place spill threshold (BudgetBytes, whose lax
+// trigger fires at BudgetBytes/2 = 15% of GOMEMLIMIT) and the 85% hard
+// resident refusal ceiling (hardResidentBudgetBytes, whose half-threshold
+// would be 42.5% of GOMEMLIMIT) when bounded by GOMEMLIMIT (no explicit
+// KEPLOY_MOCK_RESIDENT_BUDGET override):
+//  1. A spillable HTTP corpus at ~19% of GOMEMLIMIT (strictly inside (15%, 25%))
+//     spills in-place to disk early and succeeds; if the spill threshold were
+//     wrongly raised to 50% (half-trigger 25%) or 85% (half-trigger 42.5%),
+//     it would stay below the trigger and fail to spill.
 //  2. A spillable HTTP corpus above 85% (>100% of GOMEMLIMIT) still succeeds
 //     because early 30% spilling keeps resident bytes far below 85%.
 //  3. A non-spillable lax corpus above 30% and below 85% succeeds (never
@@ -28,8 +32,8 @@ func TestStoreMocks_SpillAt30PercentAndRefuseOnlyAt85Percent(t *testing.T) {
 	// Ensure no env override shadows the GOMEMLIMIT-derived 30% / 85% split.
 	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
 	// Temporarily pin GOMEMLIMIT to 4 MiB:
-	//   30% lazy spill threshold  ~= 1.2 MiB (1,258,291 B)
-	//   85% hard resident ceiling ~= 3.4 MiB (3,565,158 B)
+	//   30% lazy spill threshold  ~= 1.2 MiB (lax half-trigger ~= 0.6 MiB = 15%)
+	//   85% hard resident ceiling ~= 3.4 MiB (half-trigger would be 1.7 MiB = 42.5%)
 	const memLimit = 4 << 20
 	prevLimit := debug.SetMemoryLimit(memLimit)
 	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
@@ -50,12 +54,14 @@ func TestStoreMocks_SpillAt30PercentAndRefuseOnlyAt85Percent(t *testing.T) {
 		return a
 	}
 
-	// Case 1: Spillable HTTP corpus (~2.0 MiB: >30% and <85%) MUST spill early
-	// at 30% and succeed.
-	t.Run("spillable-http-between-30-and-85-spills-early", func(t *testing.T) {
+	// Case 1: Spillable HTTP corpus (~768 KiB + overhead ~= 18.9% of GOMEMLIMIT,
+	// strictly inside (15%, 25%)) MUST spill early via BudgetBytes/2 (15% = 0.6 MiB)
+	// and succeed (whereas a 50% threshold waits until 25% = 1.0 MiB and an 85%
+	// threshold waits until 42.5% = 1.7 MiB).
+	t.Run("spillable-http-at-19-percent-spills-early", func(t *testing.T) {
 		a := makeLaxAgent(t)
-		body := strings.Repeat("h", 128<<10) // 128 KiB each x 16 = 2.0 MiB
-		streamMocksViaPipe(t, a, 16, 0,
+		body := strings.Repeat("h", 128<<10) // 128 KiB each x 6 = 768 KiB (~18.9% with overhead)
+		streamMocksViaPipe(t, a, 6, 0,
 			func(i int) *models.Mock {
 				ts := base.Add(time.Duration(i) * time.Second)
 				return &models.Mock{
@@ -75,7 +81,7 @@ func TestStoreMocks_SpillAt30PercentAndRefuseOnlyAt85Percent(t *testing.T) {
 		)
 		st := loadStorage(t, a)
 		if st.diskMocks == nil || st.diskMocks.SpilledResponses() == 0 {
-			t.Fatalf("expected early in-place response spill above 30%% threshold (2.0 MiB > 1.2 MiB), got disk=%v spilled=%d",
+			t.Fatalf("expected early in-place response spill above 15%% half-budget trigger (1.0 MiB > 0.6 MiB), got disk=%v spilled=%d",
 				st.diskMocks, func() int {
 					if st.diskMocks == nil {
 						return 0

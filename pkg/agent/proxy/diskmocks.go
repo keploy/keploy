@@ -374,7 +374,11 @@ func (d *DiskMocks) SpillResponseInPlace(m *models.Mock) (bool, error) {
 		return false, fmt.Errorf("disk mocks: store closed")
 	}
 	sr := spilledResponse{HTTP: m.Spec.HTTPResp, Mongo: m.Spec.MongoResponses}
-	respBlob, err := d.records.encodeLocked(&sr, true, d.offset, d.writeLocked)
+	// Use writeDurableLocked for both gob type lessons and the response blob so
+	// every byte is verified in d.mem or written to d.f before clearing
+	// m.Spec.HTTPResp / m.Spec.MongoResponses. On mid-stream ENOSPC, no bytes
+	// are stranded in d.fileBuf and the mock retains its original response.
+	respBlob, err := d.records.encodeLocked(&sr, true, d.offset, d.writeDurableLocked)
 	if err != nil {
 		d.mu.Unlock()
 		return false, fmt.Errorf("disk mocks: encode response %q: %w", m.Name, err)
@@ -383,7 +387,7 @@ func (d *DiskMocks) SpillResponseInPlace(m *models.Mock) (bool, error) {
 		d.mu.Unlock()
 		return false, nil
 	}
-	off, n, err := d.writeLocked(respBlob)
+	off, n, err := d.writeDurableLocked(respBlob)
 	if err != nil {
 		d.mu.Unlock()
 		return false, fmt.Errorf("disk mocks: write response %q: %w", m.Name, err)
@@ -411,13 +415,11 @@ func (d *DiskMocks) SpillResponseInPlace(m *models.Mock) (bool, error) {
 // written as a separate blob and the record encoded with it elided. Called
 // from the single-threaded ingest loop.
 func (d *DiskMocks) Add(m *models.Mock) error {
-	// Per-test HTTP/Mongo mocks spill large answers via EligibleForResponseSpill;
-	// non-read-through HTTP and Mongo session/config mocks stored in an
-	// unfiltered DiskMocks also spill large response bodies
-	// (>= responseSpillMinBytes) because both the HTTP and Mongo v2 matchers
-	// hydrate spilled responses on serve. Read-through mocks are never spilled
-	// because models.ReadThroughKey fails closed on spilled responses.
-	spill := EligibleForResponseSpill(m) || (m != nil && !m.IsReadThrough() && ((m.Kind == models.HTTP && m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes) || (m.Kind == models.Mongo && len(m.Spec.MongoResponses) > 0)))
+	// Reuse EligibleForInPlaceResponseSpill for both filtered and unfiltered
+	// HTTP/Mongo mocks so large Body, BodyRaw, Binary, and StreamBody responses
+	// spill consistently while read-through mocks and legacy Expect: 100-continue
+	// refusal mocks stay inline.
+	spill := EligibleForInPlaceResponseSpill(m)
 
 	// Capture IsMessageDelivery and response body digest BEFORE taking d.mu so
 	// hashing large bodies (e.g. 88 MB) never stalls concurrent DiskMocks readers.
@@ -623,16 +625,71 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 // to minimize per-mock write syscalls while keeping buffering bounded.
 const diskWriteBufSize = 256 << 10
 
+var (
+	diskMocksWriteHookMu sync.RWMutex
+	diskMocksWriteHook   func(f *os.File, b []byte, off int64) (int, error)
+)
+
+// SetDiskMocksWriteAtForTest overrides DiskMocks file WriteAt calls for tests
+// (e.g. simulating mid-stream ENOSPC) and returns a restore function.
+func SetDiskMocksWriteAtForTest(fn func(f *os.File, b []byte, off int64) (int, error)) func() {
+	diskMocksWriteHookMu.Lock()
+	prev := diskMocksWriteHook
+	diskMocksWriteHook = fn
+	diskMocksWriteHookMu.Unlock()
+	return func() {
+		diskMocksWriteHookMu.Lock()
+		diskMocksWriteHook = prev
+		diskMocksWriteHookMu.Unlock()
+	}
+}
+
+func (d *DiskMocks) writeAtFileLocked(b []byte, fileOff int64) (int, error) {
+	diskMocksWriteHookMu.RLock()
+	hook := diskMocksWriteHook
+	diskMocksWriteHookMu.RUnlock()
+	if hook != nil {
+		return hook(d.f, b, fileOff)
+	}
+	return d.f.WriteAt(b, fileOff)
+}
+
 // flushFileBufLocked writes any buffered disk bytes to d.f. Caller holds d.mu.
 func (d *DiskMocks) flushFileBufLocked() error {
 	if len(d.fileBuf) == 0 {
 		return nil
 	}
-	if _, err := d.f.WriteAt(d.fileBuf, d.fileBufOff); err != nil {
+	if _, err := d.writeAtFileLocked(d.fileBuf, d.fileBufOff); err != nil {
 		return err
 	}
 	d.fileBuf = d.fileBuf[:0]
 	return nil
+}
+
+// writeDurableLocked appends b either into d.mem (while within budget) or
+// directly to d.f after flushing any pending fileBuf, never leaving unverified
+// bytes buffered in d.fileBuf. Caller holds mu.
+func (d *DiskMocks) writeDurableLocked(b []byte) (int64, int, error) {
+	off := d.offset
+	if off+int64(len(b)) <= d.budget {
+		if d.mem == nil {
+			d.mem = make(map[int64][]byte)
+		}
+		d.mem[off] = b
+		d.offset += int64(len(b))
+		d.memEnd = d.offset
+		return off, len(b), nil
+	}
+	if err := d.flushFileBufLocked(); err != nil {
+		return 0, 0, err
+	}
+	fileOff := off - d.memEnd
+	n, err := d.writeAtFileLocked(b, fileOff)
+	if err != nil {
+		return 0, 0, err
+	}
+	d.offset += int64(n)
+	return off, n, nil
 }
 
 // Flush flushes any buffered disk writes to the backing file.
@@ -670,7 +727,7 @@ func (d *DiskMocks) writeLocked(b []byte) (int64, int, error) {
 			return 0, 0, err
 		}
 		if len(b) >= diskWriteBufSize {
-			n, err := d.f.WriteAt(b, fileOff)
+			n, err := d.writeAtFileLocked(b, fileOff)
 			if err != nil {
 				return 0, 0, err
 			}

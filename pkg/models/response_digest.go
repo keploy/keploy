@@ -75,13 +75,22 @@ func RecordedResponseBytes(m *Mock) (int64, bool) {
 	}
 	switch {
 	case m.Spec.HTTPResp != nil:
-		if m.Spec.HTTPResp.BodyUndecoded && len(m.Spec.HTTPResp.BodyRaw) > 0 {
-			return int64(len(m.Spec.HTTPResp.BodyRaw)), true
+		var bodyLen int
+		if m.Spec.HTTPResp.BodyUndecoded {
+			bodyLen = len(m.Spec.HTTPResp.BodyRaw)
+		} else {
+			bodyLen = len(m.Spec.HTTPResp.Body)
 		}
-		if len(m.Spec.HTTPResp.Body) == 0 && (len(m.Spec.HTTPResp.BodyRaw) > 0 || len(m.Spec.HTTPResp.Binary) > 0 || len(m.Spec.HTTPResp.StreamBody) > 0) {
-			return int64(HTTPResponsePayloadBytes(m.Spec.HTTPResp)), true
+		if bodyLen == 0 && (len(m.Spec.HTTPResp.Binary) > 0 || len(m.Spec.HTTPResp.StreamBody) > 0) {
+			n := len(m.Spec.HTTPResp.Binary)
+			for i := range m.Spec.HTTPResp.StreamBody {
+				for j := range m.Spec.HTTPResp.StreamBody[i].Data {
+					n += len(m.Spec.HTTPResp.StreamBody[i].Data[j].Key) + len(m.Spec.HTTPResp.StreamBody[i].Data[j].Value)
+				}
+			}
+			return int64(n), true
 		}
-		return int64(len(m.Spec.HTTPResp.Body)), true
+		return int64(bodyLen), true
 	case m.Spec.HTTP2Resp != nil:
 		return int64(len(m.Spec.HTTP2Resp.Body)), true
 	case m.Spec.GRPCResp != nil:
@@ -191,12 +200,10 @@ func ResponsePayloadDigest(m *Mock) (int64, [32]byte) {
 
 	switch {
 	case m.Spec.HTTPResp != nil:
-		if m.Spec.HTTPResp.BodyUndecoded && len(m.Spec.HTTPResp.BodyRaw) > 0 {
+		if m.Spec.HTTPResp.BodyUndecoded {
 			writeBytes(m.Spec.HTTPResp.BodyRaw)
-		} else if len(m.Spec.HTTPResp.Body) > 0 {
+		} else {
 			writeString(m.Spec.HTTPResp.Body)
-		} else if len(m.Spec.HTTPResp.BodyRaw) > 0 {
-			writeBytes(m.Spec.HTTPResp.BodyRaw)
 		}
 		if len(m.Spec.HTTPResp.Binary) > 0 {
 			writeString(m.Spec.HTTPResp.Binary)

@@ -145,6 +145,43 @@ func TestResponsePayloadDigest(t *testing.T) {
 			t.Fatalf("ResponsePayloadDigest on hydrated copy = (%d, %x), want (%d, %x)", n, sum, len(raw), wantSum)
 		}
 	})
+
+	t.Run("http BodyRaw follows BodyUndecoded like EffectiveBody", func(t *testing.T) {
+		// When BodyUndecoded=false, EffectiveBody() uses Body (ignoring stray BodyRaw).
+		decoded := &Mock{
+			Name: "decoded-empty",
+			Kind: HTTP,
+			Spec: MockSpec{HTTPResp: &HTTPResp{StatusCode: 200, BodyUndecoded: false, Body: "", BodyRaw: BinaryBytes("stray")}},
+		}
+		if n, sum := ResponsePayloadDigest(decoded); n != 0 || sum != sha256.Sum256(nil) {
+			t.Fatalf("decoded empty body with stray BodyRaw: got (%d, %x), want (0, empty)", n, sum)
+		}
+		if n, ok := RecordedResponseBytes(decoded); !ok || n != 0 {
+			t.Fatalf("RecordedResponseBytes(decoded) = (%d, %v), want (0, true)", n, ok)
+		}
+
+		// When BodyUndecoded=true, EffectiveBody() uses BodyRaw (ignoring stray Body).
+		undecodedEmpty := &Mock{
+			Name: "undecoded-empty",
+			Kind: HTTP,
+			Spec: MockSpec{HTTPResp: &HTTPResp{StatusCode: 200, BodyUndecoded: true, Body: "stray", BodyRaw: nil}},
+		}
+		if n, sum := ResponsePayloadDigest(undecodedEmpty); n != 0 || sum != sha256.Sum256(nil) {
+			t.Fatalf("undecoded empty BodyRaw with stray Body: got (%d, %x), want (0, empty)", n, sum)
+		}
+		if n, ok := RecordedResponseBytes(undecodedEmpty); !ok || n != 0 {
+			t.Fatalf("RecordedResponseBytes(undecodedEmpty) = (%d, %v), want (0, true)", n, ok)
+		}
+
+		undecodedBin := &Mock{
+			Name: "undecoded-bin",
+			Kind: HTTP,
+			Spec: MockSpec{HTTPResp: &HTTPResp{StatusCode: 200, BodyUndecoded: true, Body: "ignored", BodyRaw: BinaryBytes([]byte{0x00, 0xff})}},
+		}
+		if n, sum := ResponsePayloadDigest(undecodedBin); n != 2 || sum != sha256.Sum256([]byte{0x00, 0xff}) {
+			t.Fatalf("undecoded binary BodyRaw: got (%d, %x), want (2, %x)", n, sum, sha256.Sum256([]byte{0x00, 0xff}))
+		}
+	})
 }
 
 func TestRecordedResponseBytes(t *testing.T) {

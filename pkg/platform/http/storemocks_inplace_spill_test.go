@@ -689,10 +689,12 @@ func TestStoreMocks_LaxHTTPFilteredSpillsInPlace_BoundedAgentHeap(t *testing.T) 
 }
 
 // TestStoreMocks_ExplicitLaxRetroactiveSpill_25kCorpus proves that under
-// explicit lax mode (StrictMockWindow=false, KEPLOY_STRICT_MOCK_WINDOW=0),
-// lazy DiskMocks creation retroactively spills the initial budget/2 HTTP/Mongo
-// mocks so all 25,620 mocks stay bounded across staging, commit, and serving.
+// explicit lax mode (StrictMockWindow=false, KEPLOY_STRICT_MOCK_WINDOW=0) on a
+// bounded container, lazy DiskMocks creation retroactively spills the initial
+// budget/2 HTTP/Mongo mocks so all 25,620 mocks stay bounded across staging,
+// commit, and serving.
 func TestStoreMocks_ExplicitLaxRetroactiveSpill_25kCorpus(t *testing.T) {
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(1<<30))
 	runFullReplayPeak25k(t, false, "INPLACE_SPILL_LAX_RETROACTIVE")
 }
 

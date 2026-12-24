@@ -273,3 +273,109 @@ func TestEstimateMockPayloadBytes_RealMySQLRowsAndPostgresV3ComplexValues(t *tes
 	require.GreaterOrEqual(t, EstimateMockPayloadBytes(valMongo), int64(52*1024),
 		"value-type Mongo messages must be counted accurately")
 }
+
+// TestEstimateMockPayloadBytes_NoDoubleCountingMySQLPostgresV2MongoCompressed
+// verifies that realistic MySQL (COM_QUERY + TextResultSet with Header
+// PayloadLength and Payload), PostgresV2 (Payload + Packets Header
+// PayloadLength), and MongoOpCompressed (CompressedData + UncompressedSize)
+// mocks are not inflated 2x-3x by summing redundant representations.
+func TestEstimateMockPayloadBytes_NoDoubleCountingMySQLPostgresV2MongoCompressed(t *testing.T) {
+	const sz = 64 * 1024
+
+	// Realistic MySQL COM_QUERY request + TextResultSet response where Header
+	// PayloadLength, legacy Payload, and decoded Message all represent the
+	// same ~64 KiB payload.
+	queryStr := "SELECT * FROM items WHERE blob = '" + strings.Repeat("q", sz) + "'"
+	rowVal := strings.Repeat("r", sz)
+	mysqlMock := &Mock{
+		Kind: MySQL,
+		Spec: MockSpec{
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{
+						Header: &mysql.Header{PayloadLength: uint32(len(queryStr) + 1)},
+						Type:   "COM_QUERY",
+					},
+					Message: &mysql.QueryPacket{Query: queryStr},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				Payload: rowVal,
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{
+						Header: &mysql.Header{PayloadLength: uint32(len(rowVal))},
+						Type:   "TextResultSet",
+					},
+					Message: &mysql.TextResultSet{
+						ColumnCount: 1,
+						Columns:     []*mysql.ColumnDefinition41{{Table: "items", Name: "blob"}},
+						Rows: []*mysql.TextRow{{
+							Values: []mysql.ColumnEntry{{Name: "blob", Value: rowVal}},
+						}},
+					},
+				},
+			}},
+		},
+	}
+	mysqlEst := EstimateMockPayloadBytes(mysqlMock)
+	require.GreaterOrEqual(t, mysqlEst, int64(2*sz), "MySQL request + response payload must be counted")
+	require.Less(t, mysqlEst, int64(2*sz+16*1024),
+		"MySQL Header.PayloadLength, Payload, and Message must not be double/triple-counted (got %d)", mysqlEst)
+
+	// Realistic PostgresV2 response with both legacy Payload and packet
+	// Header.PayloadLength populated for the same ~64 KiB response.
+	pgPayload := strings.Repeat("p", sz)
+	pg2Mock := &Mock{
+		Kind: PostgresV2,
+		Spec: MockSpec{
+			PostgresResponsesV2: []postgres.Response{{
+				Payload: pgPayload,
+				PacketBundle: postgres.PacketBundle{
+					Packets: []postgres.Packet{
+						{Header: &postgres.PacketInfo{Header: &postgres.Header{PayloadLength: uint32(sz / 2)}}},
+						{Header: &postgres.PacketInfo{Header: &postgres.Header{PayloadLength: uint32(sz / 2)}}},
+					},
+				},
+			}},
+		},
+	}
+	pg2Est := EstimateMockPayloadBytes(pg2Mock)
+	require.GreaterOrEqual(t, pg2Est, int64(sz), "PostgresV2 response payload must be counted")
+	require.Less(t, pg2Est, int64(sz+8*1024),
+		"PostgresV2 Payload and Packet Header.PayloadLength must not be double-counted (got %d)", pg2Est)
+
+	// MongoOpCompressed (both pointer and value): only CompressedData resides
+	// in RAM; UncompressedSize is a 4-byte integer field and must not be charged.
+	compBytes := make([]byte, 8*1024)
+	mongoPtr := &Mock{
+		Kind: Mongo,
+		Spec: MockSpec{
+			MongoResponses: []MongoResponse{{
+				Message: &MongoOpCompressed{
+					UncompressedSize: 256 * 1024,
+					CompressedData:   compBytes,
+				},
+			}},
+		},
+	}
+	mongoVal := &Mock{
+		Kind: Mongo,
+		Spec: MockSpec{
+			MongoResponses: []MongoResponse{{
+				Message: MongoOpCompressed{
+					UncompressedSize: 256 * 1024,
+					CompressedData:   compBytes,
+				},
+			}},
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		m    *Mock
+	}{{"ptr", mongoPtr}, {"val", mongoVal}} {
+		est := EstimateMockPayloadBytes(tc.m)
+		require.GreaterOrEqual(t, est, int64(len(compBytes)), "%s: CompressedData must be counted", tc.name)
+		require.Less(t, est, int64(len(compBytes)+4*1024),
+			"%s: MongoOpCompressed must not charge UncompressedSize (got %d)", tc.name, est)
+	}
+}

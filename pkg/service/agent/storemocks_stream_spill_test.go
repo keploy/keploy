@@ -8,17 +8,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg"
+	"go.keploy.io/server/v3/pkg/agent/containerkey"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/models/postgres"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -1030,4 +1035,230 @@ func TestLoadPerTestMocks_EmptyDiskMocksSkipsDedupAndPreservesDuplicates(t *test
 	got, err := a.loadPerTestMocksWithStartup(resident, d, models.MockFilterParams{}, time.Time{}, time.Time{}, false)
 	require.NoError(t, err)
 	require.Len(t, got, 3, "empty DiskMocks must return resident directly without dedupByName dropping duplicate/empty names")
+}
+
+// TestStoreMocks_LaxMidStreamENOSPC_NoResponseLossAndNoSpurious507 proves that
+// when /tmp hits ENOSPC mid-stream during lax-mode in-place response spilling:
+//  1. Responses already written before ENOSPC remain durably readable and
+//     hydratable from disk/mem.
+//  2. The mock that hits ENOSPC and all subsequent mocks retain their original
+//     HTTPResp intact in memory (zero response loss) with zero stranded bytes
+//     in DiskMocks.fileBuf, so disk.Flush() succeeds.
+//  3. When remaining resident bytes still fit under hardResidentBudgetBytes,
+//     StoreMocksStream and StoreMocksBatch+CommitStoreMocks succeed with 200 OK
+//     (zero spurious 507); when remaining resident bytes exceed the ceiling,
+//     they still fail fast with ErrStoreMocksSpillBudgetExceeded.
+func TestStoreMocks_LaxMidStreamENOSPC_NoResponseLossAndNoSpurious507(t *testing.T) {
+	t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
+	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
+	// Pin GOMEMLIMIT = 16 MiB -> BudgetBytes = 4.8 MiB (lazy trigger = 2.4 MiB),
+	// hardResidentBudgetBytes = 13.6 MiB, DiskMocks mem cap = 4 MiB.
+	prevLimit := debug.SetMemoryLimit(16 << 20)
+	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
+
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	pad := strings.Repeat("E", 64*1024)
+	buildMocks := func(n int) []*models.Mock {
+		out := make([]*models.Mock, n)
+		for i := range out {
+			ts := base.Add(time.Duration(i) * time.Millisecond)
+			out[i] = &models.Mock{
+				Name: fmt.Sprintf("enospc-http-%03d", i),
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://svc/e/%d", i), ProtoMajor: 1, ProtoMinor: 1},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: fmt.Sprintf("%03d:%s", i, pad)},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
+		}
+		return out
+	}
+
+	installENOSPCHook := func(t *testing.T, maxDiskBytes int64) *atomic.Int64 {
+		t.Helper()
+		var written atomic.Int64
+		restore := proxyPkg.SetDiskMocksWriteAtForTest(func(f *os.File, b []byte, off int64) (int, error) {
+			if written.Load()+int64(len(b)) > maxDiskBytes {
+				return 0, syscall.ENOSPC
+			}
+			n, err := f.WriteAt(b, off)
+			written.Add(int64(n))
+			return n, err
+		})
+		t.Cleanup(restore)
+		return &written
+	}
+
+	verifyAllMocksIntact := func(t *testing.T, a *Agent, total int) {
+		t.Helper()
+		storedIface, ok := a.clientMocks.Load(uint64(0))
+		require.True(t, ok)
+		st := storedIface.(*ClientMockStorage)
+		t.Cleanup(func() {
+			if st.diskMocks != nil {
+				_ = st.diskMocks.Close()
+			}
+		})
+		require.NotNil(t, st.diskMocks)
+		require.Len(t, st.filtered, total)
+
+		var spilledCnt, residentCnt int
+		for i, m := range st.filtered {
+			wantBody := fmt.Sprintf("%03d:%s", i, pad)
+			if m.HasSpilledResponse() {
+				spilledCnt++
+				require.Nil(t, m.Spec.HTTPResp, "spilled mock %d must have nil HTTPResp", i)
+				cp := m.ShallowCopy()
+				require.NoError(t, cp.HydrateResponse(), "spilled mock %d must hydrate cleanly after ENOSPC", i)
+				require.NotNil(t, cp.Spec.HTTPResp)
+				require.Equal(t, wantBody, cp.Spec.HTTPResp.Body)
+			} else {
+				residentCnt++
+				require.NotNil(t, m.Spec.HTTPResp, "unspilled mock %d must retain intact HTTPResp on ENOSPC", i)
+				require.Equal(t, wantBody, m.Spec.HTTPResp.Body)
+			}
+		}
+		require.Greater(t, spilledCnt, 60, "mocks before ENOSPC should have spilled to mem/disk")
+		require.Greater(t, residentCnt, 0, "mocks at/after ENOSPC must stay resident without loss")
+		require.Equal(t, total, spilledCnt+residentCnt)
+	}
+
+	// 120 * 64 KiB = 7.5 MiB total: first ~4 MiB spills into d.mem, next ~512 KiB
+	// writes durably to d.f, then ENOSPC hits; remaining ~3 MiB fits comfortably
+	// under hardResidentBudgetBytes (13.6 MiB) -> MUST succeed with zero loss.
+	t.Run("StoreMocksStream fits under hard ceiling after ENOSPC", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		written := installENOSPCHook(t, 512<<10)
+		a := strictAgent(false)
+		mocks := buildMocks(120)
+		raw := encodeStreamBody(t, mocks, nil)
+		dec := gob.NewDecoder(bytes.NewReader(raw))
+		var hdr models.MockStreamHeader
+		require.NoError(t, dec.Decode(&hdr))
+		require.NoError(t, a.StoreMocksStream(context.Background(), hdr, dec))
+		require.Greater(t, written.Load(), int64(0), "test must have exercised real disk writes before ENOSPC")
+		verifyAllMocksIntact(t, a, 120)
+	})
+
+	t.Run("StoreMocksBatch+Commit fits under hard ceiling after ENOSPC", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		written := installENOSPCHook(t, 512<<10)
+		a := strictAgent(false)
+		mocks := buildMocks(120)
+		id, err := a.BeginStoreMocks(context.Background(), models.StoreMocksBeginReq{FilteredCount: len(mocks)})
+		require.NoError(t, err)
+		_, err = a.StoreMocksBatch(context.Background(), id, 0, models.MockBatchHeader{Seq: 0, Count: len(mocks)}, encodeBatchMocks(t, mocks))
+		require.NoError(t, err)
+		require.NoError(t, a.CommitStoreMocks(context.Background(), id))
+		require.Greater(t, written.Load(), int64(0))
+		verifyAllMocksIntact(t, a, 120)
+	})
+
+	// 320 * 64 KiB = 20 MiB total: after ~4.5 MiB spills before ENOSPC,
+	// remaining ~15.5 MiB exceeds hardResidentBudgetBytes (13.6 MiB) -> 507.
+	t.Run("StoreMocksStream over hard ceiling after ENOSPC returns 507", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		installENOSPCHook(t, 512<<10)
+		a := strictAgent(false)
+		mocks := buildMocks(320)
+		raw := encodeStreamBody(t, mocks, nil)
+		dec := gob.NewDecoder(bytes.NewReader(raw))
+		var hdr models.MockStreamHeader
+		require.NoError(t, dec.Decode(&hdr))
+		err := a.StoreMocksStream(context.Background(), hdr, dec)
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrStoreMocksSpillBudgetExceeded)
+		require.ErrorContains(t, err, syscall.ENOSPC.Error())
+	})
+}
+
+// TestStoreMocks_UnboundedHostUnwritableTmpNeverTouchesTmp proves that on an
+// unbounded host (!resBudget.Bounded) in lax mode, maybeSpillInPlace never
+// attempts to open /tmp and never fails with ENOSPC or 507 even when TMPDIR is
+// unwritable and payload size exceeds the synthetic default-1GiB cache budget.
+func TestStoreMocks_UnboundedHostUnwritableTmpNeverTouchesTmp(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(notADir, []byte("file"), 0o644))
+	t.Setenv("TMPDIR", notADir)
+
+	a := strictAgent(false)
+	unbounded := proxyPkg.MockMemoryBudget{
+		BudgetBytes: 1 << 20, // synthetic cache budget
+		LimitBytes:  3 << 20,
+		Source:      "default-1GiB(30%)",
+		Bounded:     false,
+	}
+	st := mockIngestState{
+		storage:        &ClientMockStorage{},
+		strictDisk:     false,
+		resBudget:      unbounded,
+		resBudgetBytes: hardResidentBudgetBytes(unbounded),
+	}
+	require.Equal(t, int64(0), st.resBudgetBytes)
+
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	body := strings.Repeat("U", 64*1024)
+	for i := 0; i < 48; i++ { // 3 MiB > synthetic 1 MiB BudgetBytes
+		ts := base.Add(time.Duration(i) * time.Millisecond)
+		m := &models.Mock{
+			Name: fmt.Sprintf("unbounded-lax-%02d", i),
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://svc/u/%d", i)},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+		require.NoError(t, a.routeAndBoundMock(&st, m, true))
+	}
+	require.Nil(t, st.disk, "unbounded lax ingest must never create a spill DiskMocks store")
+	require.False(t, st.diskInitAttempted, "unbounded lax ingest must never touch /tmp")
+	require.NoError(t, st.diskInitErr)
+	require.Len(t, st.storage.filtered, 48)
+	for i, m := range st.storage.filtered {
+		require.NotNil(t, m.Spec.HTTPResp, "mock %d must remain intact in RAM", i)
+		require.Equal(t, body, m.Spec.HTTPResp.Body)
+	}
+}
+
+// TestStoreMocks_Rejected507DoesNotMutateRecordedContainerKeyTally verifies
+// that a rejected StoreMocks call (HTTP 507 budget exceeded) never overwrites
+// containerkey.Default's recorded tally from an earlier accepted set.
+func TestStoreMocks_Rejected507DoesNotMutateRecordedContainerKeyTally(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
+	t.Cleanup(func() { containerkey.Default.SetRecorded(&containerkey.RecordedTally{}) })
+
+	// Seed a clean recorded tally where key is ambiguous (two instances in one scope).
+	const key = "container:svc-a:80@0123456789ab"
+	var seed containerkey.RecordedTally
+	mA1 := recordedFromContainer("a1", models.HTTP, key, "inst-1", "scope-1")
+	mA2 := recordedFromContainer("a2", models.HTTP, key, "inst-2", "scope-1")
+	seed.Add(mA1)
+	seed.Add(mA2)
+	containerkey.Default.SetRecorded(&seed)
+	require.True(t, containerkey.Default.RecordedAmbiguous(mA1), "precondition: seeded tally marks key ambiguous")
+
+	// Reject a StoreMocks call that exceeds KEPLOY_MOCK_RESIDENT_BUDGET; it must
+	// NOT clobber containerkey.Default with the rejected request's tally.
+	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "128KiB")
+	a := strictAgent(false)
+	big := make([]*models.Mock, 8)
+	for i := range big {
+		big[i] = &models.Mock{
+			Name: fmt.Sprintf("reject-%d", i),
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				GenericResponses: []models.Payload{{Message: []models.OutputBinary{{Data: strings.Repeat("X", 64*1024)}}}},
+			},
+		}
+	}
+	err := a.StoreMocks(context.Background(), big, nil)
+	require.ErrorIs(t, err, ErrStoreMocksSpillBudgetExceeded)
+	require.True(t, containerkey.Default.RecordedAmbiguous(mA1),
+		"rejected 507 StoreMocks must not overwrite containerkey.Default recorded tally")
 }

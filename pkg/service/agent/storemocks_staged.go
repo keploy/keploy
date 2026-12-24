@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -42,27 +41,10 @@ const (
 )
 
 // hardResidentBudgetBytes returns the enforced HTTP 507 resident-mock ceiling
-// derived from real limits:
-//   - returns 0 (unbounded) on unlimited hosts where ResolveMockMemoryBudget
-//     fell back to its synthetic default-1GiB cache sizing;
-//   - honors BudgetBytes verbatim when the operator explicitly configured
-//     KEPLOY_MOCK_RESIDENT_BUDGET (env-bytes / env-percent);
-//   - otherwise derives an OOM-imminent ceiling (85% of effective GOMEMLIMIT),
-//     decoupled from the 30% cache-sizing budget used to trigger lazy spilling,
-//     so workloads that fit inside GOMEMLIMIT on main (non-spillable protocols
-//     or unavailable /tmp fallback) continue to pass while OOM-imminent corpora
-//     still fail fast with HTTP 507.
+// derived monotonically from real memory limits (see
+// MockMemoryBudget.HardResidentBudgetBytes).
 func hardResidentBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
-	if !resBudget.Bounded {
-		return 0
-	}
-	if strings.HasPrefix(resBudget.Source, "env-bytes") || strings.HasPrefix(resBudget.Source, "env-percent") {
-		return resBudget.BudgetBytes
-	}
-	if resBudget.LimitBytes > 0 {
-		return (resBudget.LimitBytes * 85) / 100
-	}
-	return resBudget.BudgetBytes
+	return resBudget.HardResidentBudgetBytes()
 }
 
 func diskStoreMemBudgetBytes(resBudget proxyPkg.MockMemoryBudget) int64 {
@@ -263,6 +245,8 @@ type mockIngestState struct {
 	diskInitAttempted     bool
 	diskInitErr           error
 	unfilteredDiskInitErr error
+	spillFailed           bool
+	spillErr              error
 	resBudget             proxyPkg.MockMemoryBudget
 	resBudgetBytes        int64
 	residentBytes         int64
@@ -569,6 +553,18 @@ func (a *Agent) retroactivelySpillResident(st *mockIngestState) error {
 }
 
 func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorInitErr error) error {
+	// Once an on-disk spill fails (e.g. mid-stream ENOSPC), stop attempting
+	// further spills so remaining mocks stay intact in RAM if they still fit
+	// under hardResidentBudgetBytes (avoiding spurious 507 or lost responses).
+	if st.spillFailed {
+		return firstNonNilErr(priorInitErr, st.spillErr)
+	}
+	// On unbounded hosts without an already-open strict disk store, skip lazy
+	// lax spilling completely so we never touch /tmp or trigger spurious ENOSPC
+	// where main keeps responses resident and succeeds.
+	if !st.resBudget.Bounded && st.disk == nil {
+		return priorInitErr
+	}
 	spillThreshold := st.resBudget.BudgetBytes
 	if spillThreshold <= 0 {
 		spillThreshold = st.resBudgetBytes
@@ -579,16 +575,21 @@ func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorI
 		if d == nil {
 			return firstNonNilErr(priorInitErr, st.diskInitErr)
 		}
-		var retroErr error
 		if created {
-			retroErr = a.retroactivelySpillResident(st)
+			if retroErr := a.retroactivelySpillResident(st); retroErr != nil {
+				st.spillFailed = true
+				st.spillErr = retroErr
+				return retroErr
+			}
 		}
 		if _, err := d.SpillResponseInPlace(mock); err != nil {
+			st.spillFailed = true
+			st.spillErr = err
 			a.logger.Warn("on-disk response spill failed; keeping mock response resident",
 				zap.String("mock", mock.Name), zap.Error(err))
 			return err
 		}
-		return retroErr
+		return nil
 	}
 	// If a non-spillable mock (e.g. Postgres/MySQL/Generic) would push total
 	// residentBytes over budget while earlier spillable HTTP/Mongo responses
@@ -602,6 +603,8 @@ func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorI
 		}
 		if created {
 			if err := a.retroactivelySpillResident(st); err != nil {
+				st.spillFailed = true
+				st.spillErr = err
 				return err
 			}
 		}
@@ -957,9 +960,6 @@ func (a *Agent) CommitStoreMocks(ctx context.Context, stagingID string) error {
 		close(commitDone)
 	}()
 
-	if proven {
-		containerkey.Default.SetRecorded(&tally)
-	}
 	if unfilteredDisk != nil {
 		if err := unfilteredDisk.Flush(); err != nil {
 			commitErr = fmt.Errorf("storemocks commit: flush the unfiltered on-disk store: %w", err)
@@ -989,6 +989,9 @@ func (a *Agent) CommitStoreMocks(ctx context.Context, stagingID string) error {
 		if len(unfStatements) > 0 {
 			storage.statements = dedupByName(storage.statements, unfStatements)
 		}
+	}
+	if proven {
+		containerkey.Default.SetRecorded(&tally)
 	}
 	if disk != nil || unfilteredDisk != nil {
 		ptOnDisk, ptSpilled, ptDiskBytes, ptResBytes := 0, 0, int64(0), int64(0)

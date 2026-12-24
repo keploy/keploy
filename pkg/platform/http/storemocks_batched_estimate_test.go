@@ -47,13 +47,28 @@ func TestEstimateMockBytes_MeasuresMongoAndHTTP2Payloads(t *testing.T) {
 			MongoResponses: []models.MongoResponse{{
 				Message: &models.MongoOpCompressed{
 					UncompressedSize: sixteenMB,
-					CompressedData:   make([]byte, 1024),
+					CompressedData:   make([]byte, sixteenMB),
 				},
 			}},
 		},
 	}
 	if got := estimateMockBytes(bigMongoCompressed); got < sixteenMB {
 		t.Fatalf("estimateMockBytes(MongoOpCompressed 16MiB) = %d, want >= %d", got, sixteenMB)
+	}
+	smallMongoCompressed := &models.Mock{
+		Name: "mongo-compressed-1k-hdr16m",
+		Kind: models.Mongo,
+		Spec: models.MockSpec{
+			MongoResponses: []models.MongoResponse{{
+				Message: &models.MongoOpCompressed{
+					UncompressedSize: sixteenMB,
+					CompressedData:   make([]byte, 1024),
+				},
+			}},
+		},
+	}
+	if got := estimateMockBytes(smallMongoCompressed); got >= 64<<10 {
+		t.Fatalf("estimateMockBytes(MongoOpCompressed 1KiB compressed, 16MiB header) = %d, want < 64KiB (do not charge non-resident UncompressedSize)", got)
 	}
 
 	bigHTTP2 := &models.Mock{
@@ -94,7 +109,7 @@ func TestEstimateMockBytes_MeasuresMongoAndHTTP2Payloads(t *testing.T) {
 		{"MongoOpUpdate", &models.MongoOpUpdate{FullCollectionName: "db.coll", Selector: `{"_id":1}`, Update: strings.Repeat("c", sixteenMB)}},
 		{"MongoOpQuery", &models.MongoOpQuery{FullCollectionName: "db.coll", Query: strings.Repeat("d", sixteenMB)}},
 		{"MongoOpDelete", &models.MongoOpDelete{FullCollectionName: "db.coll", Selector: strings.Repeat("e", sixteenMB)}},
-		{"MongoOpCompressed", &models.MongoOpCompressed{UncompressedSize: sixteenMB, CompressedData: make([]byte, 1024)}},
+		{"MongoOpCompressed", &models.MongoOpCompressed{UncompressedSize: sixteenMB, CompressedData: make([]byte, sixteenMB)}},
 	}
 	reqMocks := make([]*models.Mock, 0, len(mongoReqCases))
 	for _, tc := range mongoReqCases {

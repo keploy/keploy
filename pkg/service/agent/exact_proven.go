@@ -1076,10 +1076,10 @@ func (a *Agent) stagedDisks() []*proxyPkg.DiskMocks {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []*proxyPkg.DiskMocks
-	if s.diskMocks != nil {
+	if s.diskMocks != nil && s.diskMocks.Len() > 0 {
 		out = append(out, s.diskMocks)
 	}
-	if s.unfilteredDisk != nil {
+	if s.unfilteredDisk != nil && s.unfilteredDisk.Len() > 0 {
 		out = append(out, s.unfilteredDisk)
 	}
 	return out
