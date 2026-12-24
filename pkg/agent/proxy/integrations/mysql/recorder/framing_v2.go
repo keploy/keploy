@@ -274,7 +274,7 @@ func clearSkippedCommandState(decodeCtx *wire.DecodeContext, clientKey net.Conn,
 			delete(decodeCtx.LongDataParams, stmtID)
 		}
 	case mysql.COM_RESET_CONNECTION, mysql.COM_CHANGE_USER:
-		decodeCtx.ResetPreparedStatements()
+		decodeCtx.ForgetAllPreparedStatements()
 	}
 }
 

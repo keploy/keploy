@@ -3,6 +3,7 @@ package preparedstmt
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -29,6 +30,12 @@ import (
 // without rebinding it, or Connector/J 5.1 rebinding it with the same types.
 // A query attribute has no type to reuse: on the flag 0 the server takes only
 // a NULL one.
+// ErrUnknownStatement is why a COM_STMT_EXECUTE does not decode when it names
+// a statement the connection does not know: never prepared on it, closed, or
+// forgotten by a session reset before the last one. A server answers such an
+// EXECUTE with ERR 1243 (ER_UNKNOWN_STMT_HANDLER) and keeps the connection.
+var ErrUnknownStatement = errors.New("unknown prepared statement")
+
 func DecodeStmtExecute(_ context.Context, logger *zap.Logger, data []byte, preparedStmts map[uint32]*mysql.StmtPrepareOkPacket, clientCapabilities uint32, longDataParams map[uint16]bool, boundTypes []mysql.Parameter) (*mysql.StmtExecutePacket, error) {
 	if len(data) < 10 {
 		return &mysql.StmtExecutePacket{}, fmt.Errorf("packet length too short for COM_STMT_EXECUTE")
@@ -56,7 +63,7 @@ func DecodeStmtExecute(_ context.Context, logger *zap.Logger, data []byte, prepa
 
 	stmtPrepOk, ok := preparedStmts[packet.StatementID]
 	if !ok && stmtPrepOk == nil {
-		return nil, fmt.Errorf("prepared statement with ID %d not found", packet.StatementID)
+		return nil, fmt.Errorf("prepared statement with ID %d not found: %w", packet.StatementID, ErrUnknownStatement)
 	}
 
 	// Read Flags

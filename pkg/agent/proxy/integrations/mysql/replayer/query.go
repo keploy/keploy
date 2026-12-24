@@ -3,6 +3,8 @@ package replayer
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	mysqlUtils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire/phase/query/preparedstmt"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/utils"
@@ -93,6 +96,16 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 			// Decode the command
 			commandPkt, err := wire.DecodePayload(ctx, logger, command, clientConn, decodeCtx)
 			if err != nil {
+				if errors.Is(err, preparedstmt.ErrUnknownStatement) {
+					// An EXECUTE of a statement this connection does not
+					// know (never prepared, closed, or forgotten by an
+					// earlier session reset): answered as the server answers
+					// it, with ERR 1243, on a connection that stays open.
+					if werr := answerUnknownStatement(ctx, logger, clientConn, command, decodeCtx); werr == nil {
+						logger.Warn("COM_STMT_EXECUTE names a prepared statement this connection does not know; answered it with ERR 1243 as the server does", zap.Error(err))
+						continue
+					}
+				}
 				utils.LogError(logger, err, "failed to decode the MySQL packet from the client")
 				return err
 			}
@@ -312,6 +325,36 @@ func writeResponse(ctx context.Context, logger *zap.Logger, clientConn net.Conn,
 	bw.Reset(nil)
 	responseWriters.Put(bw)
 	return n, err
+}
+
+// ER_UNKNOWN_STMT_HANDLER: what a server answers a COM_STMT_EXECUTE that
+// names a statement the connection does not know.
+const (
+	unknownStmtErrCode  uint16 = 1243
+	unknownStmtErrState        = "HY000"
+)
+
+// answerUnknownStatement writes the server's ERR 1243 for the COM_STMT_EXECUTE
+// command (the packet as read) that named an unknown statement.
+func answerUnknownStatement(ctx context.Context, logger *zap.Logger, clientConn net.Conn, command []byte, decodeCtx *wire.DecodeContext) error {
+	// command is the packet as read: its 4-byte header, the command byte,
+	// then the statement id.
+	var stmtID uint32
+	if len(command) >= 9 {
+		stmtID = binary.LittleEndian.Uint32(command[5:9])
+	}
+	errPkt := &mysql.PacketBundle{
+		Header: &mysql.PacketInfo{Type: mysql.StatusToString(mysql.ERR), Header: &mysql.Header{SequenceID: decodeCtx.NextResponseSeq(nil)}},
+		Message: &mysql.ERRPacket{
+			Header:         mysql.ERR,
+			ErrorCode:      unknownStmtErrCode,
+			SQLStateMarker: "#",
+			SQLState:       unknownStmtErrState,
+			ErrorMessage:   fmt.Sprintf("Unknown prepared statement handler (%d) given to mysqld_stmt_execute", stmtID),
+		},
+	}
+	_, err := writeResponse(ctx, logger, clientConn, errPkt, decodeCtx)
+	return err
 }
 
 // requestBodyNoise is the requestBody bucket of the user's noise

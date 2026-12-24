@@ -3,10 +3,12 @@ package wire
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"strings"
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire/phase/query/preparedstmt"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -369,5 +371,51 @@ func TestDecodePayload_LongDataParamsClearedOnExecuteAndClose(t *testing.T) {
 				t.Fatalf("stmt 8 LongDataParams remained after COM_STMT_EXECUTE: %+v", decodeCtx.LongDataParams[8])
 			}
 		})
+	}
+}
+
+// An EXECUTE without types (new_params_bind_flag 0) of a statement prepared
+// and executed with its types before a COM_RESET_CONNECTION still decodes
+// with those types after it, so it finds its own recording (the server's
+// ERR 1243); after a second reset the statement is unknown
+// (preparedstmt.ErrUnknownStatement), which replay answers with ERR 1243.
+func TestDecodePayload_AnExecuteWithoutTypesAfterASessionReset(t *testing.T) {
+	client, peer := net.Pipe()
+	t.Cleanup(func() { _ = client.Close(); _ = peer.Close() })
+	decodeCtx := &DecodeContext{
+		Mode: models.MODE_TEST, LastOp: NewLastOpMap(), ServerGreetings: NewGreetings(),
+		ClientCapabilities: mysql.CLIENT_QUERY_ATTRIBUTES | mysql.CLIENT_PROTOCOL_41,
+	}
+	decodeCtx.RememberPreparedStatement(7, &mysql.StmtPrepareOkPacket{StatementID: 7, NumParams: 2}, "SELECT * FROM items WHERE id = ? AND name = ?")
+	decodeCtx.ServerGreetings.Store(client, &mysql.HandshakeV10Packet{CapabilityFlags: mysql.CLIENT_PROTOCOL_41})
+	decode := func(packet []byte) (*mysql.StmtExecutePacket, error) {
+		decodeCtx.LastOp.Store(client, RESET)
+		b, err := DecodePayload(context.Background(), zap.NewNop(), packet, client, decodeCtx)
+		if err != nil {
+			return nil, err
+		}
+		return b.Message.(*mysql.StmtExecutePacket), nil
+	}
+	reset := func() {
+		decodeCtx.ResetPreparedStatementsOnSessionReset(
+			&mysql.PacketBundle{Message: &mysql.ResetConnectionPacket{Command: mysql.COM_RESET_CONNECTION}},
+			&mysql.PacketBundle{Message: &mysql.OKPacket{Header: mysql.OK}},
+		)
+	}
+
+	if _, err := decode(executeWithAttribute(7, true, false, false, 1001, "item-1")); err != nil {
+		t.Fatalf("the EXECUTE with its types: %v", err)
+	}
+	reset()
+	got, err := decode(executeWithAttribute(7, false, false, false, 1002, "item-2"))
+	if err != nil {
+		t.Fatalf("after one reset, the EXECUTE without types failed to decode: %v", err)
+	}
+	if p := got.Parameters; len(p) != 2 || p[0].Value != int32(1002) || p[1].Value != "item-2" {
+		t.Fatalf("after one reset, decoded %+v, want LONG 1002 and VAR_STRING item-2", p)
+	}
+	reset()
+	if _, err := decode(executeWithAttribute(7, false, false, false, 1003, "item-3")); !errors.Is(err, preparedstmt.ErrUnknownStatement) {
+		t.Fatalf("after a second reset the EXECUTE decoded with err %v, want preparedstmt.ErrUnknownStatement", err)
 	}
 }

@@ -2669,8 +2669,18 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 				continue
 			}
 			if overlap.active() {
+				noRespBytes := int64(len(cmdBuf)) + heldExchangeOverhead
+				if noRespBytes >= maxOverlapHoldBytes && !isPositivelyLossless() {
+					// A COM_STMT_SEND_LONG_DATA of 16 MiB or more (a pipelined
+					// batch of large BLOBs) alone fills the hold: queued, it
+					// would trip the hold's byte bound and stop the
+					// connection's recording. It answers nothing, so leaving
+					// it out alone keeps the order of every response.
+					leaveOut(sess, reqTs, reqTs, notRecorded("the %s command (%d bytes) alone fills the hold for responses that overlap later commands, on a connection whose capture is not proven lossless", cmdPkt.Header.Type, noRespBytes))
+					continue
+				}
 				// Recorded behind the held overlap chain, in the order sent.
-				overlap.queueNoResp(sess, reqTs, int64(len(cmdBuf))+heldExchangeOverhead, emit)
+				overlap.queueNoResp(sess, reqTs, noRespBytes, emit)
 				if oerr := enforceOverlapCap(reqTs, nil); oerr != nil {
 					return oerr
 				}
@@ -2861,6 +2871,12 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			continue
 		}
 		leaveOutAlone := func() {
+			// As every PREPARE left out (errNotRecorded above): its statement
+			// is forgotten too, so its EXECUTEs are left out with it rather
+			// than recorded against a PREPARE the recording does not hold.
+			if sp, ok := respBundle.Message.(*mysql.StmtPrepareOkPacket); ok {
+				forgetPrepared(decodeCtx, sp)
+			}
 			leaveOut(sess, reqTs, resTs, notRecorded("the %s exchange (%d bytes) alone fills the hold for responses that overlap later commands, on a connection whose capture is not proven lossless", cmdPkt.Header.Type, heldBytes))
 		}
 		if oerr := recordOrHold(reqTs, cmdLast, respStartSeq, heldBytes, func() { record(resTs) }, leaveOutAlone); oerr != nil {

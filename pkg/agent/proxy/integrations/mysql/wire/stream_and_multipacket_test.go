@@ -445,9 +445,10 @@ func TestWriteEncodedStreamingResultSetConstantMemory(t *testing.T) {
 // TestDecodeContextPreparedStatementsKeptUntilClosedOrReset: every prepared
 // statement the client has not closed stays tracked, however many are open
 // (20,000, past MySQL's default max_prepared_stmt_count of 16,382), with slim
-// metadata only; COM_STMT_CLOSE forgets one statement from all four maps, a
-// successful COM_RESET_CONNECTION or COM_CHANGE_USER forgets all, and a failed
-// one forgets none.
+// metadata only; COM_STMT_CLOSE forgets one statement from all four maps; a
+// failed COM_RESET_CONNECTION forgets nothing; a successful COM_RESET_CONNECTION
+// or COM_CHANGE_USER drops all parameter state and keeps the statements open at
+// it as stale until the next reset, which forgets them.
 func TestDecodeContextPreparedStatementsKeptUntilClosedOrReset(t *testing.T) {
 	const open = 20000
 	dc := &DecodeContext{}
@@ -521,26 +522,54 @@ func TestDecodeContextPreparedStatementsKeptUntilClosedOrReset(t *testing.T) {
 		t.Fatalf("failed COM_RESET_CONNECTION (ERR) changed prepared statements: %d", len(dc.PreparedStatements))
 	}
 
-	// Successful COM_RESET_CONNECTION clears all 4 maps.
-	dc.ResetPreparedStatementsOnSessionReset(
-		&mysql.PacketBundle{Message: &mysql.ResetConnectionPacket{Command: mysql.COM_RESET_CONNECTION}},
-		&mysql.PacketBundle{Message: &mysql.OKPacket{Header: mysql.OK}},
-	)
-	if len(dc.PreparedStatements) != 0 || len(dc.StmtIDToQuery) != 0 || len(dc.StmtParamTypes) != 0 || len(dc.LongDataParams) != 0 {
-		t.Fatalf("COM_RESET_CONNECTION leaked maps: prep=%d q=%d types=%d long=%d",
-			len(dc.PreparedStatements), len(dc.StmtIDToQuery), len(dc.StmtParamTypes), len(dc.LongDataParams))
+	// A successful COM_RESET_CONNECTION keeps the statements open at the
+	// reset (stale) with their parameter types and long data: an EXECUTE or
+	// CLOSE the client still sends on one of them must decode as the client
+	// wrote it and find its own recording (usually ERR 1243).
+	open1 := len(dc.PreparedStatements)
+	reset := func(req any) {
+		t.Helper()
+		dc.ResetPreparedStatementsOnSessionReset(
+			&mysql.PacketBundle{Message: req},
+			&mysql.PacketBundle{Message: &mysql.OKPacket{Header: mysql.OK}},
+		)
+	}
+	types1, long1 := len(dc.StmtParamTypes), len(dc.LongDataParams)
+	reset(&mysql.ResetConnectionPacket{Command: mysql.COM_RESET_CONNECTION})
+	if len(dc.StmtParamTypes) != types1 || len(dc.LongDataParams) != long1 {
+		t.Fatalf("COM_RESET_CONNECTION dropped the parameter state of statements open at it: types=%d (want %d) long=%d (want %d)", len(dc.StmtParamTypes), types1, len(dc.LongDataParams), long1)
+	}
+	if len(dc.PreparedStatements) != open1 || dc.StmtIDToQuery[open] != fmt.Sprintf("SELECT ? FROM t%d", open) {
+		t.Fatalf("COM_RESET_CONNECTION forgot the statements open at the reset: prep=%d (want %d) q[%d]=%q", len(dc.PreparedStatements), open1, open, dc.StmtIDToQuery[open])
 	}
 
-	// Successful COM_CHANGE_USER clears all maps as well.
-	dc.RememberPreparedStatement(7, &mysql.StmtPrepareOkPacket{StatementID: 7, NumParams: 1}, "SELECT ?")
-	dc.RememberLongDataParam(7, 0)
-	dc.RememberLongDataParam(1000, 3)
-	dc.ResetPreparedStatementsOnSessionReset(
-		&mysql.PacketBundle{Message: &mysql.ChangeUserPacket{Command: mysql.COM_CHANGE_USER}},
-		&mysql.PacketBundle{Message: &mysql.OKPacket{Header: mysql.OK}},
-	)
-	if len(dc.PreparedStatements) != 0 || len(dc.StmtIDToQuery) != 0 || len(dc.LongDataParams) != 0 {
-		t.Fatalf("COM_CHANGE_USER leaked maps: prep=%d q=%d long=%d", len(dc.PreparedStatements), len(dc.StmtIDToQuery), len(dc.LongDataParams))
+	// After the reset: one stale statement closed, one id prepared again,
+	// one new statement.
+	dc.ForgetPreparedStatement(2)
+	dc.RememberPreparedStatement(3, &mysql.StmtPrepareOkPacket{StatementID: 3, NumParams: 1}, "SELECT 3 again")
+	dc.RememberPreparedStatement(open+1, &mysql.StmtPrepareOkPacket{StatementID: open + 1}, "SELECT new")
+
+	// A second reset forgets what was stale since the first one, and keeps
+	// what was open at this one (the id prepared again and the new one).
+	reset(&mysql.ChangeUserPacket{Command: mysql.COM_CHANGE_USER})
+	if len(dc.PreparedStatements) != 2 || len(dc.StmtIDToQuery) != 2 {
+		t.Fatalf("after a second reset: prep=%d q=%d, want only the 2 statements open at it", len(dc.PreparedStatements), len(dc.StmtIDToQuery))
+	}
+	if dc.StmtIDToQuery[3] != "SELECT 3 again" || dc.StmtIDToQuery[open+1] != "SELECT new" {
+		t.Fatalf("after a second reset: kept %v", dc.StmtIDToQuery)
+	}
+
+	// ForgetAllPreparedStatements (a reset the recorder did not see
+	// answered) forgets everything, stale or not.
+	dc.ForgetAllPreparedStatements()
+	if len(dc.PreparedStatements) != 0 || len(dc.StmtIDToQuery) != 0 || len(dc.StmtParamTypes) != 0 || len(dc.LongDataParams) != 0 {
+		t.Fatalf("ForgetAllPreparedStatements kept: prep=%d q=%d types=%d long=%d", len(dc.PreparedStatements), len(dc.StmtIDToQuery), len(dc.StmtParamTypes), len(dc.LongDataParams))
+	}
+
+	// A third reset with nothing prepared in between leaves nothing.
+	reset(&mysql.ResetConnectionPacket{Command: mysql.COM_RESET_CONNECTION})
+	if len(dc.PreparedStatements) != 0 || len(dc.StmtIDToQuery) != 0 || len(dc.LongDataParams) != 0 || len(dc.StmtParamTypes) != 0 {
+		t.Fatalf("after a third reset: prep=%d q=%d long=%d types=%d, want none", len(dc.PreparedStatements), len(dc.StmtIDToQuery), len(dc.LongDataParams), len(dc.StmtParamTypes))
 	}
 }
 

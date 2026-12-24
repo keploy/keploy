@@ -301,6 +301,14 @@ func TestSimulateCommandPhasePreparedStatementCapAndReset(t *testing.T) {
 	binary.LittleEndian.PutUint32(closePayload[1:], stmtID)
 	sendPkt(closePayload)
 
+	// The 10 statements open at the reset stay (stale) until the next reset,
+	// so that an EXECUTE or CLOSE the app still sends on one of them finds its
+	// recording; a second reset forgets them.
+	sendPkt([]byte{mysql.COM_RESET_CONNECTION})
+	if okPkt, err := mysqlUtils.ReadPacketBufferChecked(ctx, logger, clientEnd, nil); err != nil || okPkt[4] != mysql.OK {
+		t.Fatalf("second COM_RESET_CONNECTION: err=%v pkt=% x", err, okPkt)
+	}
+
 	// Close client cleanly (wait for simulateCommandPhase to exit on EOF or
 	// net.Pipe SetReadDeadline ErrClosedPipe so we inspect decodeCtx race-free).
 	_ = clientEnd.Close()
@@ -308,8 +316,122 @@ func TestSimulateCommandPhasePreparedStatementCapAndReset(t *testing.T) {
 		t.Fatalf("simulateCommandPhase returned: %v", err)
 	}
 	if len(decodeCtx.PreparedStatements) != 0 || len(decodeCtx.StmtIDToQuery) != 0 {
-		t.Fatalf("maps not empty after reset+close: prep=%d q=%d",
+		t.Fatalf("maps not empty after reset+close+reset: prep=%d q=%d",
 			len(decodeCtx.PreparedStatements), len(decodeCtx.StmtIDToQuery))
+	}
+}
+
+// TestSimulateCommandPhaseExecuteAfterSessionReset: an app that EXECUTEs a
+// statement it prepared before a COM_RESET_CONNECTION gets the answer
+// recorded for it (the server's ERR 1243), and an EXECUTE of a statement the
+// connection never knew is answered with ERR 1243 as the server answers it;
+// the connection stays open through both.
+func TestSimulateCommandPhaseExecuteAfterSessionReset(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	logger := zap.NewNop()
+
+	const q = "SELECT a FROM t WHERE id = 1"
+	resetMock := &models.Mock{Version: "api.keploy.io/v1beta1", Name: "reset-conn", Kind: models.MySQL}
+	resetMock.TestModeInfo.Lifetime = models.LifetimeSession
+	resetMock.Spec.Metadata = map[string]string{"type": "config"}
+	resetMock.Spec.MySQLRequests = []mysql.Request{{PacketBundle: mysql.PacketBundle{
+		Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 1, SequenceID: 0}, Type: "COM_RESET_CONNECTION"},
+		Message: &mysql.ResetConnectionPacket{Command: mysql.COM_RESET_CONNECTION},
+	}}}
+	resetMock.Spec.MySQLResponses = []mysql.Response{{PacketBundle: mysql.PacketBundle{
+		Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 7, SequenceID: 1}, Type: "OK"},
+		Message: &mysql.OKPacket{Header: mysql.OK, StatusFlags: 0x0002},
+	}}}
+	staleExec := &models.Mock{Version: models.GetVersion(), Kind: models.MySQL, Name: "exec-after-reset"}
+	staleExec.TestModeInfo.Lifetime = models.LifetimeSession
+	staleExec.Spec.Metadata = map[string]string{"type": "config", "requestOperation": "COM_STMT_EXECUTE", mysql.MetaQuery: q}
+	staleExec.Spec.MySQLRequests = []mysql.Request{{PacketBundle: mysql.PacketBundle{
+		Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_EXECUTE"},
+		Message: &mysql.StmtExecutePacket{Status: mysql.COM_STMT_EXECUTE, StatementID: 1},
+		Meta:    map[string]string{mysql.MetaQuery: q},
+	}}}
+	staleExec.Spec.MySQLResponses = []mysql.Response{{PacketBundle: mysql.PacketBundle{
+		Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "ERR"},
+		Message: &mysql.ERRPacket{Header: mysql.ERR, ErrorCode: 1243, SQLStateMarker: "#", SQLState: "HY000",
+			ErrorMessage: "Unknown prepared statement handler (1) given to mysqld_stmt_execute"},
+	}}}
+	db := &fakeMockDb{session: []*models.Mock{nativeHandshake(), versionMock(), resetMock, staleExec}}
+
+	clientEnd, proxyEnd := net.Pipe()
+	defer func() { _ = clientEnd.Close(); _ = proxyEnd.Close() }()
+	decodeCtx := &wire.DecodeContext{
+		Mode:               models.MODE_TEST,
+		LastOp:             wire.NewLastOpMap(),
+		PreparedStatements: make(map[uint32]*mysql.StmtPrepareOkPacket),
+		StmtIDToQuery:      make(map[uint32]string),
+		ServerGreetings:    wire.NewGreetings(),
+		// Replay numbers this connection's statements from 7; the recording
+		// was made where the statement was 1, so the recorded ERR names (1)
+		// and an ERR made up here would name (7).
+		NextStmtID: 7,
+	}
+	decodeCtx.ServerGreetings.Store(proxyEnd, &mysql.HandshakeV10Packet{CapabilityFlags: mysql.CLIENT_PROTOCOL_41})
+	ret := make(chan error, 1)
+	go func() {
+		ret <- simulateCommandPhase(ctx, logger, proxyEnd, testDBAddr, db, decodeCtx, models.OutgoingOptions{})
+		_ = proxyEnd.Close()
+	}()
+	send := func(payload []byte) {
+		t.Helper()
+		if _, _, err := mysqlUtils.WriteFramedPayload(clientEnd, payload, 0); err != nil {
+			t.Fatalf("write command: %v", err)
+		}
+	}
+	read := func(what string) []byte {
+		t.Helper()
+		pkt, err := mysqlUtils.ReadPacketBufferChecked(ctx, logger, clientEnd, nil)
+		if err != nil {
+			select {
+			case rerr := <-ret:
+				t.Fatalf("%s: connection ended: %v (read: %v)", what, rerr, err)
+			case <-time.After(time.Second):
+			}
+			t.Fatalf("%s: %v", what, err)
+		}
+		return pkt
+	}
+	execPayload := func(id uint32) []byte {
+		p := make([]byte, 10)
+		p[0] = mysql.COM_STMT_EXECUTE
+		binary.LittleEndian.PutUint32(p[1:5], id)
+		binary.LittleEndian.PutUint32(p[6:10], 1)
+		return p
+	}
+	errCode := func(pkt []byte) uint16 {
+		if len(pkt) < 7 || pkt[4] != mysql.ERR {
+			return 0
+		}
+		return binary.LittleEndian.Uint16(pkt[5:7])
+	}
+
+	send(append([]byte{mysql.COM_STMT_PREPARE}, q...))
+	prepOK := read("PREPARE")
+	stmtID := binary.LittleEndian.Uint32(prepOK[5:9])
+	send([]byte{mysql.COM_RESET_CONNECTION})
+	if ok := read("COM_RESET_CONNECTION"); ok[4] != mysql.OK {
+		t.Fatalf("COM_RESET_CONNECTION got % x", ok[4:])
+	}
+	send(execPayload(stmtID))
+	if pkt := read("EXECUTE of a statement prepared before the reset"); errCode(pkt) != 1243 || !strings.Contains(string(pkt), "(1)") {
+		t.Fatalf("EXECUTE of statement %d prepared before the reset got % x, want the RECORDED ERR 1243 naming (1)", stmtID, pkt[4:])
+	}
+	for _, id := range []uint32{999, 998} {
+		send(execPayload(id))
+		pkt := read(fmt.Sprintf("EXECUTE of unknown statement %d", id))
+		if got := errCode(pkt); got != 1243 || !strings.Contains(string(pkt), fmt.Sprintf("(%d)", id)) {
+			t.Fatalf("EXECUTE of unknown statement %d got % x, want ERR 1243 naming it", id, pkt[4:])
+		}
+	}
+	_ = clientEnd.Close()
+	if err := <-ret; err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("simulateCommandPhase returned: %v", err)
 	}
 }
 

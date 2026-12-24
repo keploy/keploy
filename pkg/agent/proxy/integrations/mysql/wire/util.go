@@ -70,6 +70,14 @@ type DecodeContext struct {
 	StmtIDToQuery map[uint32]string
 	// Statement ID counter for generating unique statement IDs during replay
 	NextStmtID uint32
+	// resetStale holds the statements the client had open at its last
+	// session reset (COM_RESET_CONNECTION, COM_CHANGE_USER). The server has
+	// forgotten them and answers their EXECUTE with ERR 1243, but the
+	// recording holds that EXECUTE and answer under the statement's query, so
+	// their id -> query entries stay until the client closes them, prepares
+	// another under the same id, or resets again; the maps never hold more
+	// than what the client had open at its last two resets.
+	resetStale map[uint32]struct{}
 
 	// LastRequestNextSeq is the wire sequence ID that the server's first
 	// response packet to the current command must carry (lastClientSeq + 1,
@@ -151,6 +159,7 @@ func (d *DecodeContext) RememberPreparedStatement(stmtID uint32, meta *mysql.Stm
 		}
 		d.StmtIDToQuery[stmtID] = query
 	}
+	delete(d.resetStale, stmtID)
 }
 
 // ForgetPreparedStatement removes stmtID from all per-connection statement
@@ -163,12 +172,46 @@ func (d *DecodeContext) ForgetPreparedStatement(stmtID uint32) {
 	delete(d.StmtIDToQuery, stmtID)
 	delete(d.StmtParamTypes, stmtID)
 	delete(d.LongDataParams, stmtID)
+	delete(d.resetStale, stmtID)
 }
 
-// ResetPreparedStatements clears every prepared statement and associated
-// parameter/long-data state on this connection (COM_RESET_CONNECTION and
-// COM_CHANGE_USER).
+// ResetPreparedStatements applies a session reset (COM_RESET_CONNECTION and
+// COM_CHANGE_USER) to the connection's statements. The statements open now
+// become stale (resetStale) with all they hold (query, parameter types, long
+// data): kept, so that an EXECUTE or CLOSE the client still sends on one of
+// them decodes as the client wrote it and finds its own recording (usually
+// ERR 1243). Those that were stale already, from the reset before, are
+// forgotten.
 func (d *DecodeContext) ResetPreparedStatements() {
+	if d == nil {
+		return
+	}
+	for id := range d.resetStale {
+		delete(d.PreparedStatements, id)
+		delete(d.StmtIDToQuery, id)
+		delete(d.StmtParamTypes, id)
+		delete(d.LongDataParams, id)
+	}
+	clear(d.resetStale)
+	for id := range d.PreparedStatements {
+		d.markResetStale(id)
+	}
+	for id := range d.StmtIDToQuery {
+		d.markResetStale(id)
+	}
+	for id := range d.StmtParamTypes {
+		d.markResetStale(id)
+	}
+	for id := range d.LongDataParams {
+		d.markResetStale(id)
+	}
+}
+
+// ForgetAllPreparedStatements forgets every statement of the connection and
+// all it holds, stale or not: for a session reset the recorder did not see
+// answered (a command skipped after a capture fault), whose next PREPARE may
+// be skipped too and reuse an id.
+func (d *DecodeContext) ForgetAllPreparedStatements() {
 	if d == nil {
 		return
 	}
@@ -176,6 +219,14 @@ func (d *DecodeContext) ResetPreparedStatements() {
 	clear(d.StmtIDToQuery)
 	clear(d.StmtParamTypes)
 	clear(d.LongDataParams)
+	clear(d.resetStale)
+}
+
+func (d *DecodeContext) markResetStale(id uint32) {
+	if d.resetStale == nil {
+		d.resetStale = make(map[uint32]struct{})
+	}
+	d.resetStale[id] = struct{}{}
 }
 
 // ResetPreparedStatementsOnSessionReset clears all prepared-statement maps

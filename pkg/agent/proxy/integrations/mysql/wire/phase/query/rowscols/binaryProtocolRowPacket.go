@@ -47,7 +47,10 @@ func DecodeBinaryRow(_ context.Context, _ *zap.Logger, data []byte, columns []*m
 	if len(data) < offset+nullBitmapLen {
 		return nil, offset, fmt.Errorf("binary row packet too short for its %d-byte null bitmap: %d bytes after the OK byte", nullBitmapLen, len(data)-offset)
 	}
-	nullBitmap := data[offset : offset+nullBitmapLen]
+	// A copy: a sub-slice would keep the whole row packet (a large BLOB
+	// row's bytes) alive for as long as the decoded row lives, beside the
+	// value copied out of it.
+	nullBitmap := append([]byte(nil), data[offset:offset+nullBitmapLen]...)
 	row.RowNullBuffer = nullBitmap
 
 	offset += nullBitmapLen
