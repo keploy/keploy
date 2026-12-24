@@ -4640,6 +4640,13 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return VerdictDifferent, KindNone, ""
 	}
+	// (1b) Pure reordering of a comma-separated list of short numbers carries
+	// the exact same multiset of IDs with nothing swapped in from elsewhere, so
+	// keep it VerdictUnclear before both whole-value and piece-by-piece known
+	// checks.
+	if isCommaSeparatedShortNumbersPermutation(recVal, liveVal) {
+		return VerdictUnclear, KindNone, "reordered comma-separated number list"
+	}
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
 	// rotation which passes through recognized matching below.
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
@@ -4697,9 +4704,19 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
-	// (6) Any non-known date/time pair (including 10-digit or 13-digit epoch
-	// numbers within 400 days of their own clock regardless of field name)
-	// that did not fit MatchTimestamp returns VerdictUnclear.
+	// (6) Any non-known date, year-month, or timestamp pair (including
+	// 10-digit or 13-digit epoch numbers within 400 days of their own clock
+	// regardless of field name) that did not fit MatchTimestamp returns
+	// VerdictUnclear.
+	if isYearMonthPair(recVal, liveVal) {
+		if opts.RecordedAt.IsZero() {
+			return VerdictUnclear, KindNone, "recording has no request time"
+		}
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "unrecognized date or time value"
+	}
 	if isRecentEpoch10Or13Pair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -4718,8 +4735,11 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		}
 	}
 
-	// (7) Plain numbers stay VerdictDifferent.
-	if isPlainNumber(recVal) || isPlainNumber(liveVal) {
+	// (7) Plain numbers stay VerdictDifferent, except when one side is an
+	// unsigned ASCII digit string of length >= 7 paired with an equal-length
+	// hex ID containing at least one hex letter (a hex ID that drew only
+	// digits).
+	if (isPlainNumber(recVal) || isPlainNumber(liveVal)) && !isHexIDDigitsOnlyPair(recVal, liveVal) {
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
@@ -4800,6 +4820,31 @@ func isPlainNumber(s string) bool {
 		return false
 	}
 	return digits <= 14 || hasSign || dots == 1 || s[0] == '0'
+}
+
+// isHexIDDigitsOnlyPair reports whether one side is an unsigned ASCII digit
+// string of length >= 7 and the other side has the exact same length and is
+// valid ASCII hex containing at least one hex letter (a-f or A-F).
+func isHexIDDigitsOnlyPair(a, b string) bool {
+	if len(a) < 7 || len(a) != len(b) {
+		return false
+	}
+	isHexWithLetter := func(s string) bool {
+		hasLetter := false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= '0' && c <= '9' {
+				continue
+			}
+			if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+				hasLetter = true
+				continue
+			}
+			return false
+		}
+		return hasLetter
+	}
+	return (isAllDigits(a) && isHexWithLetter(b)) || (isAllDigits(b) && isHexWithLetter(a))
 }
 
 func isPlainAlphaWord(s string) bool {
@@ -4982,8 +5027,27 @@ func isStrictDelimitedAlphaPhrase(s string) bool {
 			return false
 		}
 	}
-	for _, p := range parts {
+	for i, p := range parts {
 		if !isPlainAlphaWord(p) {
+			return false
+		}
+		if i == len(parts)-1 && isK8sDaemonSetAlphaSuffix(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// isK8sDaemonSetAlphaSuffix reports whether s is a 5-byte lowercase
+// Kubernetes SafeEncodeString letter-only suffix (bcdfghjklmnpqrstvwxz),
+// excluding known short technical words such as "https".
+func isK8sDaemonSetAlphaSuffix(s string) bool {
+	if len(s) != 5 || isShortConnectorOrTechWord(s) {
+		return false
+	}
+	for i := 0; i < 5; i++ {
+		c := s[i]
+		if c < 'a' || c > 'z' || isWordVowel(c) {
 			return false
 		}
 	}
@@ -5102,23 +5166,23 @@ func isRegionTrailingSuffix(s string) bool {
 	return isStaticDelimitedWord(s)
 }
 
-// isCloudRegionToken matches cloud region identifiers such as "us-east1",
-// "us-west1", "us-east-1", "eu-west-2", "ap-south-1", "ap-northeast-1",
-// "us-east1-prod", "europe-west4".
-func isCloudRegionToken(s string) bool {
+// cloudRegionBase extracts the normalized cloud region core ("<geo>-<dir><num>"
+// or "<geo>-<dir>-<num>", e.g. "us-east1" or "us-east-1") without any
+// availability-zone letter or trailing suffix.
+func cloudRegionBase(s string) (string, bool) {
 	if len(s) < 7 || len(s) > 32 {
-		return false
+		return "", false
 	}
 	low := strings.ToLower(s)
 	parts := strings.Split(low, "-")
 	if len(parts) < 2 || len(parts) > 4 {
-		return false
+		return "", false
 	}
 	switch parts[0] {
 	case "us", "eu", "ap", "sa", "ca", "me", "af", "il", "cn",
 		"europe", "asia", "australia", "northamerica", "southamerica":
 	default:
-		return false
+		return "", false
 	}
 	dir := parts[1]
 	// Strip optional trailing digit (e.g. "east1" -> "east" + "1").
@@ -5131,30 +5195,41 @@ func isCloudRegionToken(s string) bool {
 	case "east", "west", "north", "south", "central",
 		"northeast", "northwest", "southeast", "southwest":
 	default:
-		return false
+		return "", false
 	}
 	if dirNum != "" {
 		if !isShortDigits(dirNum, 2) {
-			return false
+			return "", false
 		}
+		base := parts[0] + "-" + dir
 		if len(parts) == 2 {
-			return true
+			return base, true
 		}
 		// Optional trailing zone letter or env suffix (e.g. us-east1-b, us-east1-prod).
-		return len(parts) == 3 && isRegionTrailingSuffix(parts[2])
+		if len(parts) == 3 && isRegionTrailingSuffix(parts[2]) {
+			return base, true
+		}
+		return "", false
 	}
 	// Format "<geo>-<dir>-<num>" (e.g. us-east-1, ap-south-1, us-east-1a).
 	if len(parts) < 3 {
-		return false
+		return "", false
 	}
 	numPart := parts[2]
 	if len(numPart) == 2 && isASCIIDigitByte(numPart[0]) && numPart[1] >= 'a' && numPart[1] <= 'z' {
-		return len(parts) == 3
+		if len(parts) == 3 {
+			return parts[0] + "-" + dirWord + "-" + numPart[:1], true
+		}
+		return "", false
 	}
 	if !isShortDigits(numPart, 2) {
-		return false
+		return "", false
 	}
-	return len(parts) == 3 || (len(parts) == 4 && isRegionTrailingSuffix(parts[3]))
+	base := parts[0] + "-" + dirWord + "-" + numPart
+	if len(parts) == 3 || (len(parts) == 4 && isRegionTrailingSuffix(parts[3])) {
+		return base, true
+	}
+	return "", false
 }
 
 func isFiscalQuarter(s string) bool {
@@ -5401,6 +5476,9 @@ func isDelimitedWordVsNumberPair(a, b string) bool {
 		rWord, lWord := isStaticDelimitedWord(rp), isStaticDelimitedWord(lp)
 		rNum, lNum := isShortDigits(rp, 9), isShortDigits(lp, 9)
 		if (rWord && lNum) || (lWord && rNum) {
+			if len(rp) == len(lp) && len(rp) >= 5 {
+				return false
+			}
 			hasWordVsNum = true
 			continue
 		}
@@ -5416,8 +5494,10 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 	if isCurrencyAmount(recVal) && isCurrencyAmount(liveVal) {
 		return true
 	}
-	if isCloudRegionToken(recVal) && isCloudRegionToken(liveVal) {
-		return true
+	if recRegion, ok1 := cloudRegionBase(recVal); ok1 {
+		if liveRegion, ok2 := cloudRegionBase(liveVal); ok2 && recRegion != liveRegion {
+			return true
+		}
 	}
 	if isVersionToken(recVal) && isVersionToken(liveVal) {
 		return true
@@ -5440,11 +5520,7 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	}
 	// When both values split into the same number of delimited pieces, compare
 	// piece by piece so swapped known IDs (e.g. follow:A:B vs follow:B:A) are
-	// detected even when both token sets are equal. For pure permutations of
-	// comma-separated short numbers (e.g. map-ordered "10021065,237774" vs
-	// "237774,10021065"), only outside-origin pieces trigger a refusal so
-	// elements indexed from the recorded request itself do not false-refuse.
-	commaNumPerm := isCommaSeparatedShortNumbersPermutation(recVal, liveVal)
+	// detected even when both token sets are equal.
 	recPieces := splitKeyPieces(recVal)
 	livePieces := splitKeyPieces(liveVal)
 	if len(recPieces) >= 2 && len(recPieces) == len(livePieces) {
@@ -5456,14 +5532,8 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			if len(rp) <= MaxJWTLen && isKnownRec(opts, rp) {
 				return true
 			}
-			if len(lp) <= MaxJWTLen {
-				if commaNumPerm {
-					if isKnownRec(opts, lp) {
-						return true
-					}
-				} else if isKnownLive(opts, lp) {
-					return true
-				}
+			if len(lp) <= MaxJWTLen && isKnownLive(opts, lp) {
+				return true
 			}
 		}
 	}

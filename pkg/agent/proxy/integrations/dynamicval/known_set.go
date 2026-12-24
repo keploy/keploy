@@ -397,15 +397,24 @@ func (s *KnownSet) AddInbound(v string) {
 
 // AddAnswer marks v as originating from a recorded dependency answer (response
 // body, header, DB row, broker message, etc.). Sets both FromOutside and
-// InRecordedSet even on a single occurrence.
+// InRecordedSet even on a single occurrence. Calendar dates, year-month
+// strings, month names, bare years, and timestamps are never indexed.
 func (s *KnownSet) AddAnswer(v string) {
+	if isTimestampOrDateScalar(trimASCIIWhitespace(v)) {
+		return
+	}
 	s.addBit(v, originBitOutside|originBitRecorded)
 }
 
 // AddRequest marks v as appearing in a recorded outgoing request. Sets
 // InRecordedSet ONLY (never FromOutside), so app-minted values sent in two or
-// more outgoing calls are not misclassified as coming from outside.
+// more outgoing calls are not misclassified as coming from outside. Calendar
+// dates, year-month strings, month names, bare years, and timestamps are never
+// indexed.
 func (s *KnownSet) AddRequest(v string) {
+	if isTimestampOrDateScalar(trimASCIIWhitespace(v)) {
+		return
+	}
 	s.addBit(v, originBitRecorded)
 }
 
@@ -525,6 +534,9 @@ func (s *KnownSet) AddTokenAnswer(endpointKey, token string) {
 // AddAnswer / AddRequest directly so outgoing-only reuse never sets FromOutside.
 func (s *KnownSet) AddRecorded(mockName, v string) {
 	if s == nil || s.frozen.Load() {
+		return
+	}
+	if isTimestampOrDateScalar(trimASCIIWhitespace(v)) {
 		return
 	}
 	h, canonical, hasCanon, ok := hashKnownValue(v)
@@ -1076,9 +1088,9 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 		}
 		tok := strings.TrimLeft(text[start:i], ":")
 		// Preserve space-separated SQL/Python datetimes as a single token so
-		// recording-day timestamps don't emit bare "YYYY-MM-DD" into KnownSet,
+		// recording-day timestamps don't emit bare dates into KnownSet,
 		// while still indexing the full datetime for inbound text (!skipTimestamps).
-		if isPlainDate(tok) && isFollowedByTimeOfDay(text, i) {
+		if isNonCompactPlainDate(tok) && isFollowedByTimeOfDay(text, i) {
 			i++ // consume space
 			for i < n && !isTokenSplitByte(text[i]) && text[i] != '\\' {
 				i++
@@ -1244,8 +1256,36 @@ func looksLikeJSONObjectOrArray(b []byte) bool {
 		(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')
 }
 
+func isEnglishMonthName(s string) bool {
+	if len(s) < 3 || len(s) > 9 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "jan", "feb", "mar", "apr", "may", "jun",
+		"jul", "aug", "sep", "oct", "nov", "dec",
+		"january", "february", "march", "april", "june", "july",
+		"august", "september", "october", "november", "december":
+		return true
+	}
+	return false
+}
+
+func isBareCalendarYear(s string) bool {
+	if len(s) != 4 || !isAllDigits(s) {
+		return false
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	return y >= 1900 && y <= 2100
+}
+
 func isTimestampOrDateToken(tok string) bool {
-	if isPlainDate(tok) {
+	if isNonCompactPlainDate(tok) {
+		return true
+	}
+	if _, _, _, ok := parseYearMonth(tok); ok {
+		return true
+	}
+	if isEnglishMonthName(tok) || isBareCalendarYear(tok) {
 		return true
 	}
 	_, fmtKind := parseTimestamp(tok, time.UTC)
@@ -1261,8 +1301,11 @@ func isTimestampOrDateScalar(s string) bool {
 		return true
 	}
 	// Space-separated SQL/Python datetimes ("2026-12-23 10:00:00",
-	// "2026-12-23 10:00:00.123456+00", etc.).
-	if len(s) >= 19 && isPlainDate(s[:10]) && (s[10] == ' ' || s[10] == 'T') && isFollowedByTimeOfDay(" "+s[11:], 0) {
+	// "2026.12.23 10:00:00", "23-Dec-2026 10:00:00", etc.).
+	if len(s) >= 19 && isNonCompactPlainDate(s[:10]) && (s[10] == ' ' || s[10] == 'T') && isFollowedByTimeOfDay(" "+s[11:], 0) {
+		return true
+	}
+	if len(s) >= 20 && isNonCompactPlainDate(s[:11]) && (s[11] == ' ' || s[11] == 'T') && isFollowedByTimeOfDay(" "+s[12:], 0) {
 		return true
 	}
 	// Standard HTTP date headers (RFC1123 / RFC1123Z / RFC850 / ANSIC).
@@ -1316,7 +1359,7 @@ func emitPrefixSuffixInner(seg string, skipTimestamps bool, emit func(tok string
 		if len(sub) < 10 {
 			return
 		}
-		if isBareStructuredID(sub) || (!skipTimestamps && isPlainDate(sub)) {
+		if isBareStructuredID(sub) || (!skipTimestamps && isNonCompactPlainDate(sub)) {
 			emit(sub)
 		}
 	}

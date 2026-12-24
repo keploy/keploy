@@ -2844,7 +2844,22 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		{"currency_inr", "price", "\u20b9100.00", "\u20b9250.00"},
 		{"region_gcp", "region", "us-east1", "us-west1"},
 		{"region_aws", "region", "us-east-1", "us-west-2"},
+		{"region_aws_eu", "region", "us-east-1", "eu-west-1"},
+		{"region_ap_eu", "region", "ap-south-1", "eu-central-1"},
+		{"region_diff_with_zone", "region", "us-east-1a", "eu-west-1a"},
 		{"region_prod", "region", "us-east1-prod", "us-west2-prod"},
+		{"phrase_hello_goodbye", "label", "hello-world", "goodbye-world"},
+		{"phrase_order_created_deleted", "event", "order-created", "order-deleted"},
+		{"phrase_redirect_https", "mode", "redirect-https", "redirect-plain"},
+		{"facility_code_upper", "facilityCode", "PHH_CBE", "PHH_GZBFM"},
+		{"facility_code_upper_long", "facilityCode", "PHH_RPBAGHFM", "PHH_SHNFM"},
+		{"group_id_upper", "group_id", "Kolkata_WestBengal_SFXSDD", "Kosamba_Gujarat_SFXEC"},
+		{"plain_number_pair", "count", "123", "456"},
+		{"plain_number_vs_word", "value", "42", "hello"},
+		{"plain_number_len6_vs_hex", "id", "123456", "a3f90c"},
+		{"plain_number_signed_vs_hex", "id", "-4821390", "a3f90c12"},
+		{"plain_number_decimal_vs_hex", "id", "4821.390", "a3f90c12"},
+		{"plain_number_vs_nonhex", "id", "48213907", "hello123"},
 		{"version_short", "version", "v1", "v2"},
 		{"version_beta", "version", "v1beta1", "v1beta2"},
 		{"version_rc", "version", "v2rc1", "v2rc2"},
@@ -2895,8 +2910,8 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		{"numbered_prefix_uuid", "key", "ord1_550e8400-e29b-41d4-a716-446655440001", "ord2_9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
 		{"named_month_date_dmy", "date", "31-Dec-2026", "01-Jan-2027"},
 		{"named_month_date_ymd", "date", "2026-Dec-31", "2027-Jan-01"},
-		{"calendar_events_ym", "table", "events_2026_01", "events_2026_02"},
 		{"calendar_year_month", "period", "2026-01", "2026-02"},
+		{"calendar_events_ym", "table", "events_2026_01", "events_2026_02"},
 		{"masked_card_last4", "card", "****1234", "****5678"},
 		{"masked_api_token", "token_hint", "sk_live_****1234", "sk_live_****5678"},
 		{"comma_numbers_perm_3", "ids", "1,2,3", "3,2,1"},
@@ -2912,8 +2927,22 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		{"prefixed_upper_hex_abcdef", "req_id", "REQ_123456", "REQ_ABCDEF"},
 		{"prefixed_upper_hex_beef", "txn_id", "TXN-BEEF", "TXN-1234"},
 		{"prefixed_base36_digits_vs_letters", "ord_id", "ord_049281", "ord_xkmpqr"},
+		{"prefixed_base36_vowel_vs_digits", "ord_id", "ord_049281", "ord_kamupi"},
 		{"prefixed_pod_digits_vs_letters", "pod", "pod-12345", "pod-xkpmr"},
+		{"daemonset_pod_letters_only", "pod", "node-exporter-bcdfg", "node-exporter-hjklm"},
 		{"region_prefixed_random_suffix", "node", "us-east1-xkmpqr", "us-east1-wtrbnv"},
+		{"region_same_zone_aws", "zone", "us-east-1a", "us-east-1b"},
+		{"region_same_zone_gcp", "zone", "us-east1-b", "us-east1-c"},
+		{"region_same_random_base36", "worker", "us-east-1-kamupi", "us-east-1-tobrek"},
+		{"region_same_random_base62", "worker", "us-east-1-Kx9aBc", "us-east-1-Qm4pZr"},
+		{"region_same_random_mixed_letters", "worker", "us-east-1-KxAaBc", "us-east-1-QmYpZr"},
+		{"bucket_region_random", "bucket", "bucket-us-east-1-kamupi", "bucket-us-east-1-tobrek"},
+		{"hex8_digits_only", "id", "a3f90c12", "48213907"},
+		{"hex7_digits_only_git_sha", "commit", "4821390", "a3f90c1"},
+		{"hex8_all_letters_vs_digits", "id", "deadbeef", "48213907"},
+		{"hex8_upper_vs_digits", "id", "DEADBEEF", "48213907"},
+		{"hex8_prefix_digits_only", "id", "prefix_a3f90c12", "prefix_48213907"},
+		{"hex8_region_digits_only", "id", "us-east-1-a3f90c12", "us-east-1-48213907"},
 		{"events_same_prefix_date", "table", "events_20261223", "events_20261224"},
 		{"k8s_pod_name", "pod", "api-server-7b9d4c6f5-xk2p9", "api-server-7b9d4c6f5-12345"},
 		{"worker_pod_at", "worker", "gen1234@pod-abc", "gen5678@pod-xyz"},
@@ -2954,23 +2983,51 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		require.Equal(t, v, vRev, "%s reverse (%q vs %q) got %s (%q), want %s", tc.name, tc.live, tc.rec, vRev, reasonRev, v)
 	}
 
-	// An outside-origin element inside a comma-separated number permutation
-	// still triggers VerdictDifferent in both directions.
-	ksOutPerm := NewKnownSet()
-	ksOutPerm.AddAnswer("10021065")
-	ksOutPerm.AddRequestTokensFromText("10021065,237774")
-	ksOutPerm.Freeze()
-	outPermOpts := Options{
+	// A pure reordering of a comma-separated list of short numbers stays
+	// VerdictUnclear in both directions even when the IDs came from an earlier
+	// answer or when the live order appeared in another recorded call.
+	ksAnsPerm := NewKnownSet()
+	ksAnsPerm.AddAnswer("10021065")
+	ksAnsPerm.AddAnswer("237774")
+	ksAnsPerm.AddRequestScalar("10021065,237774")
+	ksAnsPerm.AddRequestTokensFromText("10021065,237774")
+	ksAnsPerm.Freeze()
+	ansPermOpts := Options{
 		RecordedAt:           recAt,
 		Now:                  now,
-		IsKnownValue:         ksOutPerm.FromOutside,
-		IsKnownRecordedValue: ksOutPerm.InRecordedSet,
-		WasAnsweredBefore:    ksOutPerm.AnsweredBefore,
+		IsKnownValue:         ksAnsPerm.FromOutside,
+		IsKnownRecordedValue: ksAnsPerm.InRecordedSet,
+		WasAnsweredBefore:    ksAnsPerm.AnsweredBefore,
 	}
-	vOutPerm, _, _ := MatchFieldValueVerdict("location_ids", "10021065,237774", "237774,10021065", outPermOpts)
-	require.Equal(t, VerdictDifferent, vOutPerm, "outside-origin comma-separated number swap must stay VerdictDifferent")
-	vOutPermRev, _, _ := MatchFieldValueVerdict("location_ids", "237774,10021065", "10021065,237774", outPermOpts)
-	require.Equal(t, VerdictDifferent, vOutPermRev, "outside-origin comma-separated number swap reverse must stay VerdictDifferent")
+	vAnsPerm, _, _ := MatchFieldValueVerdict("location_ids", "10021065,237774", "237774,10021065", ansPermOpts)
+	require.Equal(t, VerdictUnclear, vAnsPerm, "answer-origin comma-separated number permutation must stay VerdictUnclear")
+	vAnsPermRev, _, _ := MatchFieldValueVerdict("location_ids", "237774,10021065", "10021065,237774", ansPermOpts)
+	require.Equal(t, VerdictUnclear, vAnsPermRev, "answer-origin comma-separated number permutation reverse must stay VerdictUnclear")
+
+	// Live order present as a whole value in another recorded call still stays VerdictUnclear.
+	ksOtherCallPerm := NewKnownSet()
+	ksOtherCallPerm.AddRequestScalar("10021065,237774")
+	ksOtherCallPerm.AddRequestScalar("237774,10021065")
+	ksOtherCallPerm.AddRequestTokensFromText("10021065,237774")
+	ksOtherCallPerm.AddRequestTokensFromText("237774,10021065")
+	ksOtherCallPerm.Freeze()
+	otherCallPermOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksOtherCallPerm.FromOutside,
+		IsKnownRecordedValue: ksOtherCallPerm.InRecordedSet,
+		WasAnsweredBefore:    ksOtherCallPerm.AnsweredBefore,
+	}
+	vOtherPerm, _, _ := MatchFieldValueVerdict("location_ids", "10021065,237774", "237774,10021065", otherCallPermOpts)
+	require.Equal(t, VerdictUnclear, vOtherPerm, "recorded-call comma-separated number permutation must stay VerdictUnclear")
+	vOtherPermRev, _, _ := MatchFieldValueVerdict("location_ids", "237774,10021065", "10021065,237774", otherCallPermOpts)
+	require.Equal(t, VerdictUnclear, vOtherPermRev, "recorded-call comma-separated number permutation reverse must stay VerdictUnclear")
+
+	// Substituting a different ID in a comma-separated number list stays VerdictDifferent.
+	vSubstList, _, _ := MatchFieldValueVerdict("location_ids", "10021065,237774", "10021065,999999", ansPermOpts)
+	require.Equal(t, VerdictDifferent, vSubstList, "substituted comma-separated number list must stay VerdictDifferent")
+	vSubstListRev, _, _ := MatchFieldValueVerdict("location_ids", "10021065,999999", "10021065,237774", ansPermOpts)
+	require.Equal(t, VerdictDifferent, vSubstListRev, "substituted comma-separated number list reverse must stay VerdictDifferent")
 
 	// 2,000 random nanoid(21) + 2,000 random base64url(22) pairs: ZERO VerdictDifferent.
 	const nanoidAlpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
@@ -3001,4 +3058,307 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 			require.NotEqual(t, VerdictDifferent, v, "base64url #%d (%q vs %q) refused: %q", i, r2, l2, reason)
 		}
 	}
+}
+
+func TestDynamicVal_Random20kShortIDShapes(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	ks := NewKnownSet()
+	ans := NewKnownSet()
+	ans.AddAnswerTokensFromText(`{"tenant":"acme","id":"known-carried-id-0001","role":"member"}`)
+	ks.MergeMockOriginAtStream(nil, ans, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
+	ks.Freeze()
+	opts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ks.FromOutside,
+		IsKnownRecordedValue: ks.InRecordedSet,
+		WasAnsweredBefore:    ks.AnsweredBefore,
+	}
+
+	const (
+		pairs       = 20_000
+		hexAlpha    = "0123456789abcdef"
+		base36Alpha = "0123456789abcdefghijklmnopqrstuvwxyz"
+		base62Alpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+		podAlpha    = "bcdfghjklmnpqrstvwxz2456789"
+	)
+	shapes := []struct {
+		name              string
+		prefix            string
+		alphabet          string
+		length            int
+		maxVerdictRefused int
+		maxStaticRefused  int
+		requireBothDigits bool
+	}{
+		{"hex8_plain", "", hexAlpha, 8, 30, 2, true},
+		{"hex8_prefix", "prefix_", hexAlpha, 8, 2, 2, false},
+		{"hex8_region", "us-east-1-", hexAlpha, 8, 2, 2, false},
+		{"hex7_plain", "", hexAlpha, 7, 60, 2, true},
+		{"hex7_prefix", "prefix_", hexAlpha, 7, 2, 2, false},
+		{"hex7_region", "us-east-1-", hexAlpha, 7, 2, 2, false},
+		{"base36_6_plain", "", base36Alpha, 6, 600, 2, false},
+		{"base36_6_prefix", "prefix_", base36Alpha, 6, 400, 2, false},
+		{"base36_6_region", "us-east-1-", base36Alpha, 6, 2, 2, false},
+		{"base62_6_plain", "", base62Alpha, 6, 40, 2, false},
+		{"base62_6_prefix", "prefix_", base62Alpha, 6, 20, 2, false},
+		{"base62_6_region", "us-east-1-", base62Alpha, 6, 2, 2, false},
+		{"daemonset_pod", "node-exporter-", podAlpha, 5, 2, 2, false},
+	}
+
+	for idx, sh := range shapes {
+		sh := sh
+		seed := int64(20261225 + idx*1009)
+		t.Run(sh.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(seed))
+			gen := func() string {
+				b := make([]byte, sh.length)
+				for i := range b {
+					b[i] = sh.alphabet[rng.Intn(len(sh.alphabet))]
+				}
+				return sh.prefix + string(b)
+			}
+			refused := 0
+			staticRefused := 0
+			singleDigitHexRefused := 0
+			var samples []string
+			for i := 0; i < pairs; i++ {
+				r, l := gen(), gen()
+				if r == l {
+					continue
+				}
+				if isStaticEntityOrCodePair(r, l) {
+					staticRefused++
+				}
+				if v, _, _ := MatchFieldValueVerdict("id", r, l, opts); v == VerdictDifferent {
+					refused++
+					if sh.requireBothDigits && (!isAllDigits(r) || !isAllDigits(l)) {
+						singleDigitHexRefused++
+					}
+					if len(samples) < 5 {
+						samples = append(samples, r+"|"+l)
+					}
+				}
+			}
+			t.Logf("SHAPE=%s refused=%d/%d (%.4f%%) static_refused=%d/%d samples=%v",
+				sh.name, refused, pairs, float64(refused)*100/float64(pairs), staticRefused, pairs, samples)
+			require.LessOrEqual(t, staticRefused, sh.maxStaticRefused,
+				"%s static rule refused %d/%d pairs (max %d)", sh.name, staticRefused, pairs, sh.maxStaticRefused)
+			require.LessOrEqual(t, refused, sh.maxVerdictRefused,
+				"%s refused %d/%d pairs (max %d, samples=%v)", sh.name, refused, pairs, sh.maxVerdictRefused, samples)
+			require.Equal(t, 0, singleDigitHexRefused,
+				"%s refused %d single-side-digits hex pairs", sh.name, singleDigitHexRefused)
+		})
+	}
+}
+
+func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	nextMonthNow := time.Date(2027, 1, 5, 14, 0, 0, 0, time.UTC)
+
+	buildOpts := func(rec string, rAt, nAt time.Time) Options {
+		ks := NewKnownSet()
+		ans := NewKnownSet()
+		ans.AddAnswerTokensFromText(`{"tenant":"acme","id":"known-carried-id-0001"}`)
+		ks.MergeMockOriginAtStream(nil, ans, rAt.Add(-2*time.Second).UnixNano(), rAt.Add(-time.Second).UnixNano(), false)
+		if rec != "" {
+			req := NewKnownSet()
+			req.AddRequestScalar(rec)
+			req.AddRequestTokensFromText(rec)
+			ks.MergeMockOriginAtStream(req, nil, rAt.UnixNano(), rAt.Add(5*time.Millisecond).UnixNano(), false)
+		}
+		ks.Freeze()
+		return Options{
+			RecordedAt:           rAt,
+			Now:                  nAt,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+			WasAnsweredBefore:    ks.AnsweredBefore,
+		}
+	}
+
+	// Today in dot and named-month formats -> MatchTimestamp true and VerdictAppMinted (both ways).
+	todayRows := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+	}{
+		{"dot_ymd_today", "date", "2026.12.23", "2026.12.24"},
+		{"dot_dmy_today", "date", "23.12.2026", "24.12.2026"},
+		{"named_dmy_today", "date", "23-Dec-2026", "24-Dec-2026"},
+		{"named_ymd_today", "date", "2026-Dec-23", "2026-Dec-24"},
+	}
+	for _, tc := range todayRows {
+		fwdOpts := buildOpts(tc.rec, recAt, now)
+		require.True(t, MatchTimestamp(tc.rec, tc.live, fwdOpts), "%s MatchTimestamp forward", tc.name)
+		v, k, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, fwdOpts)
+		require.Equal(t, VerdictAppMinted, v, "%s forward got %s (%q)", tc.name, v, reason)
+		require.Equal(t, KindTimestamp, k)
+
+		revOpts := buildOpts(tc.live, now, recAt)
+		require.True(t, MatchTimestamp(tc.live, tc.rec, revOpts), "%s MatchTimestamp reverse", tc.name)
+		vRev, kRev, reasonRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, revOpts)
+		require.Equal(t, VerdictAppMinted, vRev, "%s reverse got %s (%q)", tc.name, vRev, reasonRev)
+		require.Equal(t, KindTimestamp, kRev)
+	}
+
+	// Non-today same-format dates, timestamps, and year-month periods return
+	// VerdictUnclear at ANY distance to their own clock (both ways).
+	unclearDateRows := []struct {
+		name  string
+		field string
+		rec   string
+		live  string
+		rAt   time.Time
+		nAt   time.Time
+	}{
+		{"start_of_last_month_cross_year", "period_start", "2026-11-01", "2026-12-01", time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC), time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)},
+		{"minus_one_month_feb_boundary", "since_date", "2026-12-15", "2027-02-15", time.Date(2027, 1, 15, 10, 0, 0, 0, time.UTC), time.Date(2027, 3, 15, 10, 0, 0, 0, time.UTC)},
+		{"end_of_quarter_cross_year", "quarter_end", "2026-12-31", "2027-03-31", time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC), time.Date(2027, 1, 4, 10, 0, 0, 0, time.UTC)},
+		{"dot_ymd_minus30", "since_date", "2026.11.23", "2026.11.24", recAt, now},
+		{"dot_dmy_minus30", "since_date", "23.11.2026", "24.11.2026", recAt, now},
+		{"named_dmy_minus30", "since_date", "23-Nov-2026", "24-Nov-2026", recAt, now},
+		{"named_ymd_minus30", "since_date", "2026-Nov-23", "2026-Nov-24", recAt, now},
+		{"named_dmy_non_today", "date", "23-Dec-2026", "24-Dec-2026", time.Date(2027, 2, 1, 10, 0, 0, 0, time.UTC), time.Date(2027, 2, 2, 10, 0, 0, 0, time.UTC)},
+		{"two_years_ahead_plain_date", "expires_on", "2028-12-23", "2028-12-24", recAt, now},
+		{"two_years_ahead_rfc3339", "expires_at", "2028-12-23T10:00:00Z", "2028-12-24T14:00:00Z", recAt, now},
+		{"last_month_period_dash", "period", "2026-11", "2026-12", recAt, nextMonthNow},
+		{"last_month_period_dot", "period", "2026.11", "2026.12", recAt, nextMonthNow},
+		{"last_month_period_slash", "period", "2026/11", "2026/12", recAt, nextMonthNow},
+		{"two_years_ahead_month_period", "period", "2028-12", "2029-01", recAt, nextMonthNow},
+		{"old_iso_diff_dist", "date", "2020-01-01", "2020-02-01", recAt, now},
+		{"old_dob_iso_diff_dist", "dob", "1990-05-15", "1991-06-20", recAt, now},
+		{"old_dot_ymd_diff_dist", "date", "2020.01.01", "2020.02.01", recAt, now},
+		{"old_dot_dmy_diff_dist", "date", "01.01.2020", "01.02.2020", recAt, now},
+		{"old_named_dmy_diff_dist", "date", "01-Jan-2020", "01-Feb-2020", recAt, now},
+		{"old_named_ymd_diff_dist", "date", "2020-Jan-01", "2020-Feb-01", recAt, now},
+		{"old_rfc3339_diff_dist", "created_at", "2025-01-01T00:00:00Z", "2025-06-01T00:00:00Z", recAt, now},
+		{"old_year_month_dash_diff_dist", "period", "2020-01", "2020-02", recAt, now},
+		{"old_year_month_dot_diff_dist", "period", "2020.01", "2020.02", recAt, now},
+		{"old_year_month_slash_diff_dist", "period", "2020/01", "2020/02", recAt, now},
+	}
+	for _, tc := range unclearDateRows {
+		fwdOpts := buildOpts(tc.rec, tc.rAt, tc.nAt)
+		require.False(t, MatchTimestamp(tc.rec, tc.live, fwdOpts), "%s MatchTimestamp must stay false", tc.name)
+		v, k, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, fwdOpts)
+		require.Equal(t, VerdictUnclear, v, "%s forward (%q vs %q) got %s (%q), want VerdictUnclear", tc.name, tc.rec, tc.live, v, reason)
+		require.Equal(t, KindNone, k)
+
+		revOpts := buildOpts(tc.live, tc.nAt, tc.rAt)
+		vRev, kRev, reasonRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, revOpts)
+		require.Equal(t, VerdictUnclear, vRev, "%s reverse (%q vs %q) got %s (%q), want VerdictUnclear", tc.name, tc.live, tc.rec, vRev, reasonRev)
+		require.Equal(t, KindNone, kRev)
+	}
+
+	// Recorded KnownSet never indexes dates, year-months, month names, or bare
+	// 4-digit years across any recorded indexing path (answer, request, scalar,
+	// text extraction, or legacy recorded).
+	ksRecorded := NewKnownSet()
+	excluded := []string{
+		"2026-12-24", "2026-12-25",
+		"24/12/2026", "25/12/2026",
+		"2026.12.24", "2026.12.25",
+		"24.12.2026", "25.12.2026",
+		"24-Dec-2026", "25-Dec-2026",
+		"2026-Dec-24", "2026-Dec-25",
+		"2026-11", "2026-12",
+		"2026.11", "2026.12",
+		"2026/11", "2026/12",
+		"January", "February", "March", "April", "May", "June",
+		"July", "August", "September", "October", "November", "December",
+		"Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+		"2026", "2027",
+	}
+	ansRec := NewKnownSet()
+	reqRec := NewKnownSet()
+	for _, val := range excluded {
+		ansRec.AddAnswer(val)
+		ansRec.AddAnswerScalar(val)
+		ansRec.AddAnswerTokensFromText(`{"v":"` + val + `","path":"reports/` + val + `/summary"}`)
+		reqRec.AddRequest(val)
+		reqRec.AddRequestScalar(val)
+		reqRec.AddRequestTokensFromText(`{"v":"` + val + `"}`)
+		ksRecorded.AddRecorded("mock-other", val)
+		ksRecorded.AddRecordedTokensFromText("mock-other", `{"v":"`+val+`"}`)
+	}
+	// Compact 8-digit numbers can be real numeric IDs and remain indexed.
+	ansRec.AddAnswerScalar("20261225")
+	ksRecorded.MergeMockOriginAtStream(reqRec, ansRec, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
+	for _, phase := range []string{"mutable", "frozen"} {
+		if phase == "frozen" {
+			ksRecorded.Freeze()
+		}
+		for _, val := range excluded {
+			require.False(t, ksRecorded.FromOutside(val), "%s: %q must never enter recorded FromOutside", phase, val)
+			require.False(t, ksRecorded.InRecordedSet(val), "%s: %q must never enter recorded InRecordedSet", phase, val)
+		}
+		require.True(t, ksRecorded.FromOutside("20261225"), "%s: compact 8-digit numeric ID must stay indexed", phase)
+		require.True(t, ksRecorded.InRecordedSet("20261225"), "%s: compact 8-digit numeric ID must stay indexed", phase)
+	}
+
+	// Cross-mock collision regression: when "2026-12", "2026.12.25",
+	// "25-Dec-2026", or "2026/12" appeared in another recorded answer and
+	// recorded request, the live value is not treated as known.
+	ksCross := NewKnownSet()
+	otherAns := NewKnownSet()
+	otherAns.AddAnswerTokensFromText(`{"months":["2026-11","2026-12","2026/11","2026/12"],"dot":"2026.12.25","named":"25-Dec-2026","month":"December","year":"2027"}`)
+	otherAns.AddAnswerScalar("2026-12")
+	otherAns.AddAnswerScalar("2026.12.25")
+	otherAns.AddAnswerScalar("25-Dec-2026")
+	otherAns.AddAnswerScalar("2026/12")
+	otherReq := NewKnownSet()
+	otherReq.AddRequestTokensFromText(`{"period":"2026-12","slash":"2026/12","dot":"2026.12.25","named":"25-Dec-2026"}`)
+	otherReq.AddRequestScalar("2026-12")
+	otherReq.AddRequestScalar("2026.12.25")
+	otherReq.AddRequestScalar("25-Dec-2026")
+	otherReq.AddRequestScalar("2026/12")
+	ksCross.MergeMockOriginAtStream(otherReq, otherAns, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
+	ksCross.Freeze()
+
+	crossOpts := func(rAt, nAt time.Time) Options {
+		return Options{
+			RecordedAt:           rAt,
+			Now:                  nAt,
+			IsKnownValue:         ksCross.FromOutside,
+			IsKnownRecordedValue: ksCross.InRecordedSet,
+			WasAnsweredBefore:    ksCross.AnsweredBefore,
+		}
+	}
+
+	// Year-month "2026-11" vs "2026-12" and "2026/11" vs "2026/12" -> VerdictUnclear both ways.
+	for _, pair := range [][2]string{{"2026-11", "2026-12"}, {"2026/11", "2026/12"}} {
+		vFwd, _, rFwd := MatchFieldValueVerdict("period", pair[0], pair[1], crossOpts(recAt, nextMonthNow))
+		require.Equal(t, VerdictUnclear, vFwd, "cross-mock %q vs %q forward got %s (%q)", pair[0], pair[1], vFwd, rFwd)
+		vRev, _, rRev := MatchFieldValueVerdict("period", pair[1], pair[0], crossOpts(nextMonthNow, recAt))
+		require.Equal(t, VerdictUnclear, vRev, "cross-mock %q vs %q reverse got %s (%q)", pair[1], pair[0], vRev, rRev)
+	}
+
+	// Dot and named-month dates when tomorrow's date is in another recorded mock:
+	// VerdictAppMinted when matching today's clock, VerdictUnclear otherwise (both ways).
+	day1 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	later1 := time.Date(2027, 2, 1, 10, 0, 0, 0, time.UTC)
+	later2 := time.Date(2027, 2, 2, 10, 0, 0, 0, time.UTC)
+	for _, pair := range [][2]string{{"2026.12.24", "2026.12.25"}, {"24-Dec-2026", "25-Dec-2026"}} {
+		vAppFwd, kAppFwd, rAppFwd := MatchFieldValueVerdict("date", pair[0], pair[1], crossOpts(day1, day2))
+		require.Equal(t, VerdictAppMinted, vAppFwd, "cross-mock today %q vs %q forward got %s (%q)", pair[0], pair[1], vAppFwd, rAppFwd)
+		require.Equal(t, KindTimestamp, kAppFwd)
+		vAppRev, kAppRev, rAppRev := MatchFieldValueVerdict("date", pair[1], pair[0], crossOpts(day2, day1))
+		require.Equal(t, VerdictAppMinted, vAppRev, "cross-mock today %q vs %q reverse got %s (%q)", pair[1], pair[0], vAppRev, rAppRev)
+		require.Equal(t, KindTimestamp, kAppRev)
+
+		vUncFwd, _, rUncFwd := MatchFieldValueVerdict("date", pair[0], pair[1], crossOpts(later1, later2))
+		require.Equal(t, VerdictUnclear, vUncFwd, "cross-mock non-today %q vs %q forward got %s (%q)", pair[0], pair[1], vUncFwd, rUncFwd)
+		vUncRev, _, rUncRev := MatchFieldValueVerdict("date", pair[1], pair[0], crossOpts(later2, later1))
+		require.Equal(t, VerdictUnclear, vUncRev, "cross-mock non-today %q vs %q reverse got %s (%q)", pair[1], pair[0], vUncRev, rUncRev)
+	}
+
+	// Missing RecordedAt on a year-month pair returns VerdictUnclear with the
+	// standard missing-request-time reason.
+	vNoRec, _, reasonNoRec := MatchFieldValueVerdict("period", "2026-11", "2026-12", Options{Now: nextMonthNow})
+	require.Equal(t, VerdictUnclear, vNoRec)
+	require.Equal(t, "recording has no request time", reasonNoRec)
 }
