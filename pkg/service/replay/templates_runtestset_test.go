@@ -3570,8 +3570,17 @@ func TestRunTestSet_ASetAnInterruptedTemplatizeLeftIsRefused(t *testing.T) {
 	if err := os.Remove(fresh); err != nil {
 		t.Fatal(err)
 	}
+	// A fresh run clears the previous refused run's rows from the report store,
+	// as Replayer.Start does before each attempt.
+	h.report.ClearTestCaseResults(context.Background(), "test-run-0", "test-set-0")
 	if status := h.run(t); status != models.TestSetStatusPassed {
 		t.Fatalf("after the steps the set is %s, want PASSED", status)
+	}
+	h.report.mu.Lock()
+	rep2 := h.report.report
+	h.report.mu.Unlock()
+	if rep2 == nil || rep2.Success != 1 || rep2.Failure != 0 || len(rep2.Tests) != 1 || rep2.Tests[0].Status != models.TestStatusPassed {
+		t.Fatalf("after the steps the report is %+v; want 1 passed row matching header", rep2)
 	}
 }
 

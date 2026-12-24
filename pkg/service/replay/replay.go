@@ -1191,6 +1191,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	r.reportsTrackedSaid.Store(false)
 	r.failedTCsBySetID = make(map[string][]string)
 	r.passedTCsBySetID = make(map[string][]string)
+	callUnmatchedBySetID := make(map[string]bool)
 	r.mockMismatchFailures = NewTestFailureStore()
 	defer func() { r.armStartExitCode(stoppedByItsUser(parentCtx), err, testRunResult, verdictReached) }()
 
@@ -1793,6 +1794,14 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			failedTcIDs := getFailedTCs(tcResults)
 			r.failedTCsBySetID[testSet] = failedTcIDs
 			r.passedTCsBySetID[testSet] = getPassedTCs(tcResults)
+			hasCallUnmatched := false
+			for _, tc := range tcResults {
+				if tc.Status == models.TestStatusFailed && slices.Contains(tc.FailureInfo.Category, models.CallUnmatched) {
+					hasCallUnmatched = true
+					break
+				}
+			}
+			callUnmatchedBySetID[testSet] = hasCallUnmatched
 
 			// checking for flakiness when --must-pass flag is not set
 			// else if --must-pass is set, delete the failed testcases and rerun
@@ -2068,7 +2077,14 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 					passedTests[[2]string{setID, id}] = true
 				}
 			}
-			mocksFailTests := r.mocksCanFailTests()
+			anyCallUnmatched := false
+			for _, had := range callUnmatchedBySetID {
+				if had {
+					anyCallUnmatched = true
+					break
+				}
+			}
+			mocksFailTests := r.mocksCanFailTests() || anyCallUnmatched
 			failedRows, tableUnmatched, mappingOnly := partitionRunMismatches(
 				r.mockMismatchFailures.GetFailures(),
 				failedTests,
@@ -5045,10 +5061,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			earlyMissed := 0
 			if provenswitch.On() {
 				earlyMissed = missed
+			} else if provenswitch.ExactMatching() && !r.exact.isConcurrentTest(testCase.Name) {
+				earlyMissed = recordedValueMismatchCount(read.calls)
 			}
 			attachMisses := func(res *models.TestResult) {
 				r.attachReadMockErrors(read, testSetID, testCase.Name, res)
-				if provenswitch.On() {
+				if provenswitch.On() || earlyMissed > 0 {
 					missCategory(res)
 				}
 				missedTests = noteMissed(missedTests, testCase.Name, res)
@@ -5217,7 +5235,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// answer fails it (earlyMissed, read before the comparison).
 			if earlyMissed > 0 {
 				outcome = failOnMisses(outcome)
-				r.logger.Error("calls this test made got no recorded answer; failing testcase (KEPLOY_PROVEN=1); the report lists each under unmatched_calls",
+				msg := "calls this test made got no recorded answer; failing testcase; the report lists each under unmatched_calls"
+				if provenswitch.On() {
+					msg = "calls this test made got no recorded answer; failing testcase (KEPLOY_PROVEN=1); the report lists each under unmatched_calls"
+				}
+				r.logger.Error(msg,
 					zap.String("testcase", testCase.Name),
 					zap.String("testset", testSetID),
 					zap.Int("unmatchedCalls", earlyMissed))
@@ -6325,12 +6347,19 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			streamCallsMissed := dataPlaneMisses(streamRead.calls)
 			streamMissed := 0
 			if provenswitch.On() {
-				if streamMissed = streamCallsMissed; streamMissed > 0 && !mockSetMismatch {
-					r.logger.Error("calls this streaming test made got no recorded answer; failing it (KEPLOY_PROVEN=1); the report lists each under unmatched_calls",
-						zap.String("testcase", tc.Name),
-						zap.String("testset", testSetID),
-						zap.Int("unmatchedCalls", streamMissed))
+				streamMissed = streamCallsMissed
+			} else if provenswitch.ExactMatching() && !r.exact.isConcurrentTest(tc.Name) {
+				streamMissed = recordedValueMismatchCount(streamRead.calls)
+			}
+			if streamMissed > 0 && !mockSetMismatch {
+				msg := "calls this streaming test made got no recorded answer; failing it; the report lists each under unmatched_calls"
+				if provenswitch.On() {
+					msg = "calls this streaming test made got no recorded answer; failing it (KEPLOY_PROVEN=1); the report lists each under unmatched_calls"
 				}
+				r.logger.Error(msg,
+					zap.String("testcase", tc.Name),
+					zap.String("testset", testSetID),
+					zap.Int("unmatchedCalls", streamMissed))
 			}
 			// And what keploy's agent could not capture while it ran (or a
 			// test before it did): under the proven switch that fails it too.
@@ -6344,7 +6373,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// Every result written for this test below attaches that read.
 			attachStreamMisses := func(res *models.TestResult) {
 				r.attachReadMockErrors(streamRead, testSetID, tc.Name, res)
-				if provenswitch.On() {
+				if provenswitch.On() || streamMissed > 0 {
 					missCategory(res)
 				}
 			}
@@ -6715,7 +6744,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// A call no mock answered whose closest recording was given back to its
 	// owner (returnStaleMoves): the owner's quarantine no longer applies.
 	if back := r.exact.returnedMissed(testCaseResults); len(back) > 0 {
-		r.logger.Error("tests made a call that a recording moved to the background answered at record's judging, now its owner's own again: the move rested on the owner's quarantine, which no longer applies (KEPLOY_PROVEN=1)",
+		msg := "tests made a call that a recording moved to the background answered at record's judging, now its owner's own again: the move rested on the owner's quarantine, which no longer applies"
+		if provenswitch.On() {
+			msg += " (KEPLOY_PROVEN=1)"
+		}
+		r.logger.Error(msg,
 			zap.String("test-set", testSetID),
 			zap.Strings("calls", back[:min(len(back), 20)]),
 			zap.String("next_step", "record the test set again: a recording re-derives what each test owns, and its judging what moves"))
@@ -6758,6 +6791,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// failed each already (earlyMissed, streamMissed); this finds one only if a
 	// path wrote a result without that verdict.
 	if missed := failTestsWithMisses(testCaseResults); len(missed) > 0 {
+		// Persist flipped rows back to reportDB so Start()'s GetTestCaseResults
+		// read, failedTCsBySetID/passedTCsBySetID, flakiness checks, and
+		// --must-pass all observe the post-loop FAILED verdicts.
+		if r.reportDB != nil {
+			r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
+			for i := range testCaseResults {
+				if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+					utils.LogError(r.logger, insErr, "failed to sync updated test result after mock mismatch verdict")
+				}
+			}
+		}
 		msg := "tests failed: a call they made got no recorded answer; the report lists each call under unmatched_calls"
 		if provenswitch.On() {
 			msg = "tests failed: a call they made got no recorded answer (KEPLOY_PROVEN=1); the report lists each call under unmatched_calls"
@@ -6861,8 +6905,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				zap.String("test-set", testSetID),
 				zap.Strings("tests", held))
 		}
-		tally := tallyFromVerdicts(setTally{success, failure, obsolete, ignored, testSetStatus}, testCaseResults, resultsComplete)
-		success, failure, obsolete, ignored, testSetStatus = tally.success, tally.failure, tally.obsolete, tally.ignored, tally.status
+	}
+	// Derive TestReport header counts and judged set status from the result
+	// rows in ONE place so post-loop verdict transitions (such as
+	// failTestsWithMisses) are always reflected in header Success/Failure/
+	// Obsolete/Ignored. When KEPLOY_PROVEN is off, preHookResults preserves
+	// existing row-only BeforeTestResult hook semantics while keeping all
+	// pre-hook verdicts (including failTestsWithMisses) in sync with header
+	// counts.
+	verdictRows := preHookResults
+	if provenswitch.On() {
+		verdictRows = testCaseResults
+	}
+	tally := tallyFromVerdicts(setTally{success, failure, obsolete, ignored, testSetStatus}, verdictRows, resultsComplete)
+	success, failure, obsolete, ignored, testSetStatus = tally.success, tally.failure, tally.obsolete, tally.ignored, tally.status
+	if provenswitch.On() {
 		// The app keploy started for this set is stopped, and waited for,
 		// before the set's end reads what it did after its last test (what
 		// it reached of mock.real, the calls no mock answered, what keploy

@@ -65,10 +65,12 @@ type setCalls struct {
 
 // setsCall reports whether c is the set's, no test's: made before the set's
 // first test (models.UnmatchedCall.BeforeSet), held by a parser for a later
-// test's recording that none answered (models.UnmatchedCall.Held), or made
+// test's recording that none answered (models.UnmatchedCall.Held), made
 // between two tests (models.UnmatchedCall.Between), or made in an earlier
 // test and decided after its end was read (models.UnmatchedCall.Late).
-func setsCall(c models.UnmatchedCall) bool { return c.BeforeSet || c.Held || c.Between || c.Late }
+func setsCall(c models.UnmatchedCall) bool {
+	return c.BeforeSet || c.Held || c.Between || c.Late
+}
 
 // trailsAnotherTest reports whether c explicitly trails an earlier test via
 // TrailsOf (naming a test other than the one whose end is currently being
@@ -141,6 +143,24 @@ func (s *setCalls) takeOfSplit(read []models.UnmatchedCall, test string) (rest, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range read {
+		// An unflagged MissOutsideTest arriving during a test's end read
+		// (test != "") was made outside every test (before the first test
+		// when s.last == "", or between s.last and test). Attribute it to the
+		// set with explicit Between/BeforeSet flags so OutsideEveryTest,
+		// OutsideCallsLogger, and setCallsWhy classify it accurately, while
+		// leaving set-end reads (test == "", unclaimedCalls) untouched so
+		// after-last-test misses reach unclaimedCalls / RecordStopKilled.
+		if test != "" && !setsCall(c) && !trailsAnotherTest(c, test) && c.Kind == models.MissOutsideTest {
+			if s.last != "" {
+				c.Between = true
+				c.MadeAfter, c.MadeBefore = s.last, test
+			} else {
+				c.BeforeSet = true
+			}
+			s.calls = append(s.calls, c)
+			taken = append(taken, c)
+			continue
+		}
 		if setsCall(c) || trailsAnotherTest(c, test) {
 			if trailsAnotherTest(c, test) {
 				if !c.BeforeSet && !c.Held && !c.Between {
