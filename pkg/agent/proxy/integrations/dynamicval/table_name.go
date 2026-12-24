@@ -192,23 +192,20 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 	// (UUID, ULID, CUID, 21/32/43/64-char NanoID/base64url, or compact
 	// 10..19-char NanoID with '_' / '-'), guarded against differing plain word
 	// edges such as cart_<nanoid> vs room_<nanoid> (never applied to bare
-	// UUIDs like v6/v7, and not applied to ':'/'/'-delimited opaque tokens
-	// like sess:<id> or cart:<id>:items whose namespace is already separated).
-	// Skip Case 2a for dot/colon/slash-qualified names or true composite '_'
-	// names carrying a UUID or calendar segment (e.g. sess_<uuid>_item_<uuid>,
-	// events_<uuid>_2020-01) so Case 2b inspects every segment individually.
+	// UUIDs like v6/v7). Skip Case 2a for dot/colon/slash-qualified names or
+	// true composite '_' names carrying a UUID or calendar segment (e.g.
+	// sess_<uuid>_item_<uuid>, events_<uuid>_2020-01) so Case 2b inspects
+	// every segment individually.
 	skipWholeToken := strings.ContainsAny(recMid, ".:/") || strings.ContainsAny(liveMid, ".:/") ||
 		isCompositeMidTable(recMid) || isCompositeMidTable(liveMid)
-	coarseDelimOpaque := len(prefix) > 0 && isCoarseTableDelim(prefix[len(prefix)-1]) &&
-		len(recMid) >= MinOpaqueTokenLen && len(liveMid) >= MinOpaqueTokenLen
-	if !skipWholeToken && ((IsUUID(recMid) && IsUUID(liveMid)) || coarseDelimOpaque || !hasDifferingLowerWordEdge(recMid, liveMid)) {
+	if !skipWholeToken && ((IsUUID(recMid) && IsUUID(liveMid)) || !hasDifferingLowerWordEdge(recMid, liveMid)) {
 		if mv, _, mr := MatchFieldValueVerdict("session_id", recMid, liveMid, opts); mv == VerdictAppMinted {
 			return VerdictAppMinted, mr
 		} else if !opts.IndexIncomplete && isCompactNanoIDPair(recMid, liveMid) {
 			return VerdictAppMinted, "nanoid"
 		} else if mv == VerdictUnclear && !isLetterMarkedCalendarLike(recMid) && !isLetterMarkedCalendarLike(liveMid) &&
 			((isNamedRandomOpaqueToken(recMid) && isNamedRandomOpaqueToken(liveMid) && tokensPairwiseIndependent(recMid, liveMid)) ||
-				isUnclearRandomTablePartPair(recMid, liveMid)) {
+				(!hasStructuredTableSubpart(recMid) && !hasStructuredTableSubpart(liveMid) && isUnclearRandomTablePartPair(recMid, liveMid))) {
 			return VerdictUnclear, mr
 		}
 		if isCompactNanoIDPair(recMid, liveMid) {
@@ -417,6 +414,31 @@ func isShortVersionPiece(p string) bool {
 		return false
 	}
 	return (p[0] == 'v' || p[0] == 'V') && isPlainASCIIDigits(p[1:])
+}
+
+// hasStructuredTableSubpart reports whether a '_'/'-'-delimited token contains
+// any structured static part (plain word, version like v1/v2, short number <5
+// digits, or word+edge-digit identifier) so Case 2a falls through to Case 2b
+// instead of swallowing multi-segment diffs like "api-v1-a1b2c3d4" vs
+// "api-v2-e5f60789" or "tmp_a1b2c3_US" vs "tmp_d4e5f6_EU".
+func hasStructuredTableSubpart(s string) bool {
+	if !strings.ContainsAny(s, "_-") {
+		return false
+	}
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == '_' || s[i] == '-' {
+			if i > start {
+				p := s[start:i]
+				if isStructuredAlphaPiece(p) || isShortVersionPiece(p) ||
+					isWordWithEdgeDigits(p) || (isPlainASCIIDigits(p) && len(p) < 5) {
+					return true
+				}
+			}
+			start = i + 1
+		}
+	}
+	return false
 }
 
 // isUnclearRandomTablePartPair gates VerdictUnclear passthrough from
@@ -733,6 +755,16 @@ func isShortRandomToken(s string) bool {
 // "<nanoid>.users"). Trailing segments require len>=2 (unless separated by '.')
 // so random 21-char NanoIDs that happen to end in "_f"/"-u" stay accepted.
 func hasDifferingLowerWordEdge(a, b string) bool {
+	// Standard-length (21, 32, 43, 64) random NanoID/base64url tokens drawn
+	// from [A-Za-z0-9_-] occasionally start or end with a 2-3 letter chunk
+	// before '_' or '-'. When both sides are the exact same standard opaque
+	// token length, have no '.', and both satisfy isNamedRandomOpaqueToken,
+	// do not mistake an accidental edge slice for a static prefix/suffix.
+	if len(a) == len(b) && (len(a) == 21 || len(a) == 32 || len(a) == 43 || len(a) == 64) &&
+		!strings.ContainsRune(a, '.') && !strings.ContainsRune(b, '.') &&
+		isNamedRandomOpaqueToken(a) && isNamedRandomOpaqueToken(b) {
+		return false
+	}
 	isSep := func(c byte) bool {
 		return c == '_' || c == '-' || c == '.' || c == ':' || c == '/'
 	}
@@ -768,33 +800,35 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		}
 		return false
 	}
+	isStructuredHexOrUUID := func(s string) bool {
+		if IsUUID(s) || IsUUIDNoDash(s) || isHexDigestLen(s) {
+			return true
+		}
+		if len(s) < 16 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if !isHexByte(s[i]) {
+				return false
+			}
+		}
+		return true
+	}
 	if fa, sepA, restA, okA := firstSeg(a); okA {
 		if fb, sepB, restB, okB := firstSeg(b); okB && sepA == sepB && isWordEdgePair(fa, fb) {
 			switch {
 			case sepA == '.':
 				return true
-			case sepA == '-':
-				if wordEdgeCaseStyle(fa) == 1 && len(fa) >= 3 && len(fb) >= 3 {
-					return true
-				}
 			case len(fa) >= 2 && len(fb) >= 2:
 				return true
-			case sepA == '_' && (IsUUID(restA) || IsUUIDNoDash(restA) || isHexDigestLen(restA)) &&
-				(IsUUID(restB) || IsUUIDNoDash(restB) || isHexDigestLen(restB)):
+			case sepA == '_' && isStructuredHexOrUUID(restA) && isStructuredHexOrUUID(restB):
 				return true
 			}
 		}
 	}
 	if la, sepA, okA := lastSeg(a); okA {
 		if lb, sepB, okB := lastSeg(b); okB && sepA == sepB && isWordEdgePair(la, lb) {
-			switch {
-			case sepA == '.':
-				return true
-			case sepA == '-':
-				if wordEdgeCaseStyle(la) == 1 && len(la) >= 3 && len(lb) >= 3 {
-					return true
-				}
-			case wordEdgeCaseStyle(la) == 1 && len(la) >= 3 && len(lb) >= 3:
+			if sepA == '.' || (len(la) >= 2 && len(lb) >= 2) {
 				return true
 			}
 		}
