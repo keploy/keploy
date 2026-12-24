@@ -271,7 +271,7 @@ func TestUnfilteredWindow_ScopedMockDbTwoProcesses(t *testing.T) {
 				t.Fatalf("EnsureWindowCohort(%s): %v", view.wantOwner, err)
 			}
 			seen := make(map[string]struct{}, 40)
-			resProc, err := view.GetUnFilteredMocksByKind(testStreamingWindowKind)
+			resProc, err := mm.GetUnFilteredMocksByKind(testStreamingWindowKind)
 			if err != nil {
 				end()
 				t.Fatalf("GetUnFilteredMocksByKind(%s): %v", view.wantOwner, err)
