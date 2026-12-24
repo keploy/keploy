@@ -100,9 +100,14 @@ func TellNotRecorded(ctx context.Context, req *http.Request, why string) map[str
 // The filters read req as Capture reads it: the ingress's request carries its
 // host in req.Host alone, and the request Capture is handed (parsed from its
 // dump) in its Host header too, which a filter on headers can match.
-func NoteOverSizeLimit(ctx context.Context, logger *zap.Logger, req *http.Request, opts models.IncomingOptions, limit SizeLimit) {
-	if req == nil || req.URL == nil {
-		return
+// IsIngressFiltered evaluates opts against req the same way Capture reads it:
+// http.ReadRequest moves the Host header into req.Host and strips it from
+// req.Header, whereas Capture's parsed request carries both. Copying req with
+// a Host header when req.Host is non-empty and req.Header lacks one ensures
+// exclude and include Host-header filter rules agree across every ingress path.
+func IsIngressFiltered(logger *zap.Logger, req *http.Request, opts models.IncomingOptions) bool {
+	if req == nil {
+		return false
 	}
 	filtered := req
 	if len(opts.Filters) > 0 && req.Host != "" && req.Header.Get("Host") == "" {
@@ -114,7 +119,14 @@ func NoteOverSizeLimit(ctx context.Context, logger *zap.Logger, req *http.Reques
 		withHost.Header.Set("Host", req.Host)
 		filtered = &withHost
 	}
-	if IsFiltered(logger, filtered, opts) {
+	return IsFiltered(logger, filtered, opts)
+}
+
+func NoteOverSizeLimit(ctx context.Context, logger *zap.Logger, req *http.Request, opts models.IncomingOptions, limit SizeLimit) {
+	if req == nil || req.URL == nil {
+		return
+	}
+	if IsIngressFiltered(logger, req, opts) {
 		return
 	}
 	noteOverSizeLimit(ctx, logger, req, limit)
