@@ -1496,7 +1496,7 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 	// false refusal.
 	fullOpts := opts
 	fullOpts.FieldName = fieldPath
-	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
+	fullVerdict, _, fullReason := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
 	if fullVerdict == dynamicval.VerdictDifferent {
 		return false
 	}
@@ -1518,8 +1518,90 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 				return true
 			}
 		}
+		if fullReason != "unrecognized date or time value" &&
+			fullReason != "recording has no request time" &&
+			fullReason != "unrecognized epoch timestamp value" &&
+			!isTimestampLikeString(recSeg) && !isTimestampLikeString(liveSeg) &&
+			differOnlyInShortDigits(recSeg, liveSeg) {
+			return false
+		}
 	}
 	return s.evalValuePair(fieldPath, recSeg, liveSeg, opts, bindings)
+}
+
+// differOnlyInShortDigits reports whether two non-equal names share the exact
+// same non-digit skeleton and differ only in one or two short ASCII digit runs
+// (fewer than 5 digits on both sides), such as "tenant_17" vs "tenant_42" or
+// "events_2020_01" vs "events_2020_02". Plain numbers of 5+ digits in a name
+// (such as "batch_12345" vs "batch_67890") return false so they remain unclear
+// and are served with one notice.
+func differOnlyInShortDigits(a, b string) bool {
+	if a == "" || b == "" || a == b {
+		return false
+	}
+	ia, ib := 0, 0
+	diffRuns := 0
+	hasWordRun := false
+	letterCount := 0
+	for ia < len(a) && ib < len(b) {
+		aDig := a[ia] >= '0' && a[ia] <= '9'
+		bDig := b[ib] >= '0' && b[ib] <= '9'
+		if aDig != bDig {
+			return false
+		}
+		if !aDig {
+			if a[ia] != b[ib] {
+				return false
+			}
+			runLetters := 0
+			for ia < len(a) && ib < len(b) && !(a[ia] >= '0' && a[ia] <= '9') && !(b[ib] >= '0' && b[ib] <= '9') {
+				if a[ia] != b[ib] {
+					return false
+				}
+				if (a[ia] >= 'a' && a[ia] <= 'z') || (a[ia] >= 'A' && a[ia] <= 'Z') {
+					runLetters++
+					letterCount++
+				} else {
+					if runLetters >= 2 {
+						hasWordRun = true
+					}
+					runLetters = 0
+				}
+				ia++
+				ib++
+			}
+			if runLetters >= 2 {
+				hasWordRun = true
+			}
+			continue
+		}
+		sa, sb := ia, ib
+		for ia < len(a) && a[ia] >= '0' && a[ia] <= '9' {
+			ia++
+		}
+		for ib < len(b) && b[ib] >= '0' && b[ib] <= '9' {
+			ib++
+		}
+		da, db := a[sa:ia], b[sb:ib]
+		if da != db {
+			if len(da) >= 5 || len(db) >= 5 {
+				return false
+			}
+			diffRuns++
+			if diffRuns > 2 {
+				return false
+			}
+		}
+	}
+	if ia != len(a) || ib != len(b) || diffRuns == 0 || letterCount == 0 {
+		return false
+	}
+	if hasWordRun {
+		return true
+	}
+	// Single-letter version prefix (e.g. "v1" vs "v2"): allow only a single
+	// leading ASCII letter followed by one differing short digit run.
+	return diffRuns == 1 && letterCount == 1 && ((a[0] >= 'a' && a[0] <= 'z') || (a[0] >= 'A' && a[0] <= 'Z'))
 }
 
 func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {

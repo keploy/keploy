@@ -2767,3 +2767,75 @@ func TestStrictHTTP_CombinationsCalendarBinarySessionAndColdCache(t *testing.T) 
 		}
 	})
 }
+
+func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testing.T) {
+	t0 := time.Now().UTC().Truncate(time.Second)
+	recAt := t0.Add(-5 * time.Minute)
+	anchorMid := time.Date(t0.Year(), t0.Month(), 15, 10, 0, 0, 0, time.UTC)
+	recPrevMonth := anchorMid.AddDate(0, -1, 0)
+	recMonthTok := recPrevMonth.Format("2006_01")
+	curMonthTok := t0.Format("2006_01")
+
+	core, logs := observer.New(zap.InfoLevel)
+	h := httpint.New(zap.New(core))
+
+	mOldEventsPath := makeDynHTTPMock("old-events-path", http.MethodGet, "api.local", "/v1/tables/events_2020_01", "", "", `{"old":"path"}`, recAt)
+	mOldEventsKey := makeDynHTTPMock("old-events-key", http.MethodPost, "api.local", "/v1/query", "application/json",
+		`{"events_2020_01":{"limit":10}}`, `{"old":"key"}`, recAt)
+	mTenantPath := makeDynHTTPMock("tenant-path", http.MethodGet, "api.local", "/v1/tenants/tenant_17", "", "", `{"tenant":"17"}`, recAt)
+	mTenantKey := makeDynHTTPMock("tenant-key", http.MethodPost, "api.local", "/v1/tenant-cfg", "application/json",
+		`{"tenant_17":{"tier":"pro"}}`, `{"tenant":"17-key"}`, recAt)
+	mBatchPath := makeDynHTTPMock("batch-5dig-path", http.MethodGet, "api.local", "/v1/batches/batch_12345", "", "", `{"batch":"path"}`, recAt)
+	mBatchKey := makeDynHTTPMock("batch-5dig-key", http.MethodPost, "api.local", "/v1/batch-run", "application/json",
+		`{"batch_12345":{"active":true}}`, `{"batch":"key"}`, recAt)
+	mCurMonthPath := makeDynHTTPMock("cur-month-path", http.MethodGet, "api.local", "/v1/tables/events_"+recMonthTok, "", "", `{"cur":"month-path"}`, recPrevMonth)
+	mCurMonthKey := makeDynHTTPMock("cur-month-key", http.MethodPost, "api.local", "/v1/month-query", "application/json",
+		fmt.Sprintf(`{"events_%s":{"active":true}}`, recMonthTok), `{"cur":"month-key"}`, recPrevMonth)
+
+	mm := stageFilledDynamicMM(t, "tc-name-digit-rules", []*models.Mock{
+		mOldEventsPath, mOldEventsKey,
+		mTenantPath, mTenantKey,
+		mBatchPath, mBatchKey,
+		mCurMonthPath, mCurMonthKey,
+	}, recPrevMonth)
+
+	// 1. Two names differing only in short digits (events_2020_01 vs events_2020_02,
+	// tenant_17 vs tenant_42) MUST be refused in both URL path segments and JSON keys.
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/events_2020_02", "", "", nil)); st == http.StatusOK {
+		t.Fatalf("events_2020_01 vs events_2020_02 in path must be refused, got 200")
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/query", "application/json", `{"events_2020_02":{"limit":10}}`, nil)); st == http.StatusOK {
+		t.Fatalf("events_2020_01 vs events_2020_02 in JSON key must be refused, got 200")
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tenants/tenant_42", "", "", nil)); st == http.StatusOK {
+		t.Fatalf("tenant_17 vs tenant_42 in path must be refused, got 200")
+	}
+	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/tenant-cfg", "application/json", `{"tenant_42":{"tier":"pro"}}`, nil)); st == http.StatusOK {
+		t.Fatalf("tenant_17 vs tenant_42 in JSON key must be refused, got 200")
+	}
+
+	// 2. Current calendar month (events_<prevMonth> -> events_<curMonth>) is served
+	// without unclear notice.
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/events_"+curMonthTok, "", "", nil)); st != http.StatusOK || b != `{"cur":"month-path"}` {
+		t.Fatalf("current month path events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/month-query", "application/json",
+		fmt.Sprintf(`{"events_%s":{"active":true}}`, curMonthTok), nil)); st != http.StatusOK || b != `{"cur":"month-key"}` {
+		t.Fatalf("current month JSON key events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, st, b)
+	}
+	if n := len(logs.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 0 {
+		t.Fatalf("current month names should emit 0 unclear notices, got %d", n)
+	}
+
+	// 3. Plain numbers of 5+ digits in a name (batch_12345 -> batch_67890) are
+	// served with one unclear notice per set.
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/batches/batch_67890", "", "", nil)); st != http.StatusOK || b != `{"batch":"path"}` {
+		t.Fatalf("5-digit name in path batch_12345 -> batch_67890: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/batch-run", "application/json", `{"batch_67890":{"active":true}}`, nil)); st != http.StatusOK || b != `{"batch":"key"}` {
+		t.Fatalf("5-digit name in JSON key batch_12345 -> batch_67890: status=%d body=%q", st, b)
+	}
+	if n := len(logs.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 1 {
+		t.Fatalf("5-digit names should emit 1 unclear notice per set, got %d", n)
+	}
+}

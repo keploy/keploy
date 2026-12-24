@@ -2040,17 +2040,20 @@ func TestStrictHTTP_MockReplayExactMatchingArmed(t *testing.T) {
 		t.Fatalf("mock replay with SDK outside test must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
 	}
 
-	// (c) Released CLI (SetExactMatching(false)): ExactMatchingArmed=false must relax to released selection.
-	disarmedDb := &exactMatchingMockReplayDb{
-		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}},
-		armed:     false,
-	}
-	if exactMatchingFor(disarmedDb) {
-		t.Fatalf("exactMatchingFor must be false when ExactMatchingArmed() is false (released CLI)")
-	}
-	if ok, stub, _, err := h.match(context.Background(), driftedIn, disarmedDb, nil, nil, nil, false, false, false, true, false); err != nil || !ok || stub == nil {
-		t.Fatalf("disarmed store (SetExactMatching(false)) must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
-	}
+	// (c) Released CLI (SetExactMatching(false) in default mode): ExactMatchingArmed=false must relax to released selection.
+	t.Run("released_cli_disarmed", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		disarmedDb := &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}},
+			armed:     false,
+		}
+		if exactMatchingFor(disarmedDb) {
+			t.Fatalf("exactMatchingFor must be false when ExactMatchingArmed() is false (released CLI)")
+		}
+		if ok, stub, _, err := h.match(context.Background(), driftedIn, disarmedDb, nil, nil, nil, false, false, false, true, false); err != nil || !ok || stub == nil {
+			t.Fatalf("disarmed store (SetExactMatching(false)) must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
+		}
+	})
 
 	// (d) Call after a PII-masked answer: ExactMatchingSuppressed=true must relax to released selection even when ExactMatchingArmed=true.
 	supDb := &piiSuppressedMockDb{

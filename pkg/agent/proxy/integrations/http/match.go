@@ -930,7 +930,9 @@ type exactMatchingSuppressedReader interface {
 
 // httpStoreExactMatching reports whether strict exact matching is armed for db:
 //   - If db suppresses exact matching for the current test (for example after
-//     serving a PII-masked answer), returns false.
+//     serving a PII-masked answer), returns false in both default and explicit
+//     proven mode.
+//   - If the explicit proven switch is set, returns true.
 //   - If db implements integrations.ExactMatchingReader (such as MockManager or
 //     scopedMockDb), asks integrations.ExactMatching(db) so an older CLI's
 //     SetExactMatching(false) relaxes HTTP to released selection.
@@ -940,6 +942,9 @@ func httpStoreExactMatching(db integrations.MockMemDb) bool {
 	if db != nil {
 		if sup, ok := db.(exactMatchingSuppressedReader); ok && sup.ExactMatchingSuppressed() {
 			return false
+		}
+		if provenswitch.On() {
+			return true
 		}
 		if _, hasReader := db.(integrations.ExactMatchingReader); hasReader {
 			return integrations.ExactMatching(db)
