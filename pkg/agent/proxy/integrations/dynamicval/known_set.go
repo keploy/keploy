@@ -20,6 +20,7 @@ const (
 	originBitOutside      uint8 = 1 << 0 // seen in any recorded ANSWER or open test's INBOUND request
 	originBitRecorded     uint8 = 1 << 1 // seen in any recorded mock (request or answer)
 	originBitLegacyShared uint8 = 1 << 2 // legacy AddRecorded(mockName, v) seen in >=2 distinct mockNames
+	originBitInbound      uint8 = 1 << 3 // explicitly added as inbound/outside (preserved when recorded compact dates are pruned)
 )
 
 // KnownSet is a compact, hash-only origin index of values seen across a staged
@@ -143,6 +144,24 @@ func (s *KnownSet) SetRecordedAt(t time.Time) {
 	s.mu.Lock()
 	if !s.frozen.Load() {
 		s.recordedAt = t
+		if !t.IsZero() && len(s.compactCal) > 0 {
+			for h, ct := range s.compactCal {
+				if !isCompactCalNearClock(ct.str(), t) {
+					continue
+				}
+				delete(s.compactCal, h)
+				delete(s.firstMockHash, h)
+				delete(s.firstReqOrder, h)
+				delete(s.firstRespOrder, h)
+				if f, ok := s.flags[h]; ok {
+					if f&originBitInbound != 0 {
+						s.flags[h] = originBitOutside | originBitInbound
+					} else {
+						delete(s.flags, h)
+					}
+				}
+			}
+		}
 	}
 	s.mu.Unlock()
 }
@@ -231,18 +250,41 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 		recClock = time.Unix(0, reqOrder).UTC()
 	} else if respOrder >= minRecordedOrderNano {
 		recClock = time.Unix(0, respOrder).UTC()
+	} else if !s.recordedAt.IsZero() {
+		recClock = s.recordedAt
+	}
+	if reqSet != nil {
+		reqSet.mu.RLock()
+		defer reqSet.mu.RUnlock()
+		if recClock.IsZero() && !reqSet.recordedAt.IsZero() {
+			recClock = reqSet.recordedAt
+		}
+	}
+	if respSet != nil {
+		respSet.mu.RLock()
+		defer respSet.mu.RUnlock()
+		if recClock.IsZero() && !respSet.recordedAt.IsZero() {
+			recClock = respSet.recordedAt
+		}
 	}
 	var reqFlags map[uint64]uint8
 	if reqSet != nil {
-		reqSet.mu.RLock()
 		reqFlags = reqSet.flags
 		if len(reqFlags) > 0 && s.firstReqOrder == nil {
 			s.firstReqOrder = make(map[uint64]int64, len(reqFlags))
 		}
 		for h := range reqFlags {
-			if !recClock.IsZero() && reqSet.compactCal != nil {
-				if ct, ok := reqSet.compactCal[h]; ok && isCompactCalNearClock(ct.str(), recClock) {
-					continue
+			if reqSet.compactCal != nil {
+				if ct, ok := reqSet.compactCal[h]; ok {
+					if !recClock.IsZero() && isCompactCalNearClock(ct.str(), recClock) {
+						continue
+					}
+					if recClock.IsZero() {
+						if s.compactCal == nil {
+							s.compactCal = make(map[uint64]compactCalToken)
+						}
+						s.compactCal[h] = ct
+					}
 				}
 			}
 			s.flags[h] |= originBitRecorded
@@ -252,11 +294,18 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 		}
 	}
 	if respSet != nil {
-		respSet.mu.RLock()
 		for h, f := range respSet.flags {
-			if !recClock.IsZero() && respSet.compactCal != nil {
-				if ct, ok := respSet.compactCal[h]; ok && isCompactCalNearClock(ct.str(), recClock) {
-					continue
+			if respSet.compactCal != nil {
+				if ct, ok := respSet.compactCal[h]; ok {
+					if !recClock.IsZero() && isCompactCalNearClock(ct.str(), recClock) {
+						continue
+					}
+					if recClock.IsZero() {
+						if s.compactCal == nil {
+							s.compactCal = make(map[uint64]compactCalToken)
+						}
+						s.compactCal[h] = ct
+					}
 				}
 			}
 			s.flags[h] |= originBitRecorded
@@ -307,10 +356,6 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 				}
 			}
 		}
-		respSet.mu.RUnlock()
-	}
-	if reqSet != nil {
-		reqSet.mu.RUnlock()
 	}
 }
 
@@ -481,7 +526,7 @@ func (s *KnownSet) Add(v string) {
 
 // AddInbound marks v as originating from the open test's inbound request.
 func (s *KnownSet) AddInbound(v string) {
-	s.addBit(v, originBitOutside)
+	s.addBit(v, originBitOutside|originBitInbound)
 }
 
 func (s *KnownSet) addRecordedBit(v string, bit uint8) {
@@ -601,7 +646,7 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 			s.flags = make(map[uint64]uint8, len(src))
 		}
 		for _, h := range src {
-			s.flags[h] |= originBitOutside
+			s.flags[h] |= originBitOutside | originBitInbound
 		}
 	}
 	s.mu.Unlock()

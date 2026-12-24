@@ -1459,16 +1459,72 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 	lcs := commonSuffixLen(recVal[lcp:], liveVal[lcp:])
 	recLo, recHi := lcp, len(recVal)-lcs
 	liveLo, liveHi := lcp, len(liveVal)-lcs
+	origNowLoc := time.Local
 	now := opts.Now
 	if now.IsZero() && !opts.RecordedAt.IsZero() {
 		now = time.Now().UTC()
+	} else if !now.IsZero() {
+		origNowLoc = now.Location()
 	}
 	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
-	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, allowCompact, func(sub string) bool { return isKnownRec(opts, sub) }) ||
-		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, allowCompact, func(sub string) bool { return isKnownLive(opts, sub) })
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownRec(opts, sub) }) ||
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, origNowLoc, allowCompact, opts.FieldName, func(sub string) bool { return isKnownLive(opts, sub) })
 }
 
-func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, allowCompact bool, check func(string) bool) bool {
+func containsBoundedDateToken(s, tok string, fold bool) bool {
+	if tok == "" || len(tok) > len(s) {
+		return false
+	}
+	for i := 0; i+len(tok) <= len(s); i++ {
+		if i > 0 && isASCIIAlnumByte(s[i-1]) {
+			continue
+		}
+		end := i + len(tok)
+		if end < len(s) && isASCIIAlnumByte(s[end]) {
+			continue
+		}
+		cand := s[i:end]
+		if cand == tok || (fold && strings.EqualFold(cand, tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBothTodayEmbeddedDate reports whether sub is a plain date equal to today of
+// valClock while otherVal contains the same format's today of otherClock under
+// one consistent timezone. Non-today dates always return false.
+func isBothTodayEmbeddedDate(sub, otherVal string, valClock, otherClock time.Time, extraLoc *time.Location, fieldName string) bool {
+	if valClock.IsZero() || otherClock.IsZero() || len(sub) < 8 || len(sub) > 11 {
+		return false
+	}
+	dk := plainDateKind(sub)
+	if dk != plainDateNone {
+		if dk == plainDateCompact && isNonCalendarFieldName(fieldName) {
+			return false
+		}
+		layout := dk.layout()
+		fold := dk == plainDateNamedDMY || dk == plainDateNamedYMD
+		if layout != "" && matchConsistentClock(valClock, otherClock, extraLoc, func(vT, oT time.Time) bool {
+			return strings.EqualFold(sub, vT.Format(layout)) && containsBoundedDateToken(otherVal, oT.Format(layout), fold)
+		}) {
+			return true
+		}
+	}
+	if !isAdditionalNumericDate(sub) {
+		return false
+	}
+	return matchConsistentClock(valClock, otherClock, extraLoc, func(vT, oT time.Time) bool {
+		for _, layout := range additionalNumericDateLayouts {
+			if sub == vT.Format(layout) && containsBoundedDateToken(otherVal, oT.Format(layout), false) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, extraLoc *time.Location, allowCompact bool, fieldName string, check func(string) bool) bool {
 	if diffLo >= diffHi {
 		return false
 	}
@@ -1505,14 +1561,21 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, 
 			return false
 		}
 		// Do not refuse on a known piece when the other side carries the same
-		// piece after date masking (e.g. exports/orders-2026-12-24/<uuid>.csv).
-		if maskedSub, cnt := maskEmbeddedDates(sub, valClock, allowCompact); cnt > 0 && !isPureDateMask(maskedSub) {
-			if !maskedOtherReady {
-				maskedOther, maskedOtherCnt = maskEmbeddedDates(otherVal, otherClock, allowCompact)
-				maskedOtherReady = true
-			}
-			if maskedOtherCnt > 0 && strings.Contains(maskedOther, maskedSub) {
-				return false
+		// piece after date masking (e.g. exports/orders-2026-12-24/<uuid>.csv),
+		// or when a pure date sub-piece is today of its own clock on both sides.
+		if maskedSub, cnt := maskEmbeddedDates(sub, valClock, allowCompact); cnt > 0 {
+			if isPureDateMask(maskedSub) {
+				if isBothTodayEmbeddedDate(sub, otherVal, valClock, otherClock, extraLoc, fieldName) {
+					return false
+				}
+			} else {
+				if !maskedOtherReady {
+					maskedOther, maskedOtherCnt = maskEmbeddedDates(otherVal, otherClock, allowCompact)
+					maskedOtherReady = true
+				}
+				if maskedOtherCnt > 0 && strings.Contains(maskedOther, maskedSub) {
+					return false
+				}
 			}
 		}
 		return true
@@ -1558,7 +1621,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	for k, rv := range recKV {
 		lv, exists := liveKV[k]
 		if !exists {
-			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, false, func(sub string) bool { return isKnownRec(opts, sub) })) {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownRec(opts, sub) })) {
 				return true
 			}
 			continue
@@ -1572,7 +1635,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	}
 	for k, lv := range liveKV {
 		if _, exists := recKV[k]; !exists {
-			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, false, func(sub string) bool { return isKnownLive(opts, sub) })) {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, nil, false, "", func(sub string) bool { return isKnownLive(opts, sub) })) {
 				return true
 			}
 		}
@@ -5301,9 +5364,6 @@ func cloudRegionBase(s string) (string, bool) {
 }
 
 func isFiscalQuarter(s string) bool {
-	if len(s) == 2 && (s[0] == 'Q' || s[0] == 'q') && s[1] >= '1' && s[1] <= '4' {
-		return true
-	}
 	return len(s) == 6 && (s[0] == '1' || s[0] == '2') && isShortDigits(s[:4], 4) &&
 		(s[4] == 'Q' || s[4] == 'q') && s[5] >= '1' && s[5] <= '4'
 }
@@ -5550,7 +5610,7 @@ func classifyEphemeralContainerAddressPair(recVal, liveVal string) ephemeralPair
 			if rk == lk && rg == lg && rPort == lPort {
 				return ephemeralPairSame
 			}
-			if rk != lk || (rk == ephemeralAddrPodName && rg != lg) {
+			if rk == ephemeralAddrPodName && lk == ephemeralAddrPodName && rg != lg {
 				return ephemeralPairDifferentPodDeployment
 			}
 		}
@@ -5640,12 +5700,23 @@ func timeOfDaySuffixLen(s string) int {
 		case '+', '-':
 			if pos+6 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) &&
 				s[pos+3] == ':' && isASCIIDigitByte(s[pos+4]) && isASCIIDigitByte(s[pos+5]) {
-				pos += 6
+				tzHH := int(s[pos+1]-'0')*10 + int(s[pos+2]-'0')
+				tzMM := int(s[pos+4]-'0')*10 + int(s[pos+5]-'0')
+				if tzHH <= 14 && tzMM <= 59 {
+					pos += 6
+				}
 			} else if pos+5 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) &&
 				isASCIIDigitByte(s[pos+3]) && isASCIIDigitByte(s[pos+4]) {
-				pos += 5
+				tzHH := int(s[pos+1]-'0')*10 + int(s[pos+2]-'0')
+				tzMM := int(s[pos+3]-'0')*10 + int(s[pos+4]-'0')
+				if tzHH <= 14 && tzMM <= 59 {
+					pos += 5
+				}
 			} else if pos+3 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) {
-				pos += 3
+				tzHH := int(s[pos+1]-'0')*10 + int(s[pos+2]-'0')
+				if tzHH <= 14 {
+					pos += 3
+				}
 			}
 		}
 	}
@@ -6050,9 +6121,12 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil && opts.SeenClear == nil {
 		return false
 	}
+	origNowLoc := time.Local
 	now := opts.Now
 	if now.IsZero() && !opts.RecordedAt.IsZero() {
 		now = time.Now().UTC()
+	} else if !now.IsZero() {
+		origNowLoc = now.Location()
 	}
 	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
 	// When both values split into the same number of delimited pieces, compare
@@ -6107,8 +6181,11 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	var liveMaskedSet map[string]struct{}
 	hasMaskedMatchInLive := func(tok string) bool {
 		m, cnt := maskEmbeddedDates(tok, opts.RecordedAt, allowCompact)
-		if cnt == 0 || isPureDateMask(m) {
+		if cnt == 0 {
 			return false
+		}
+		if isPureDateMask(m) {
+			return isBothTodayEmbeddedDate(tok, liveVal, opts.RecordedAt, now, origNowLoc, opts.FieldName)
 		}
 		if liveMaskedSet == nil {
 			liveMaskedSet = make(map[string]struct{}, len(liveToks))
@@ -6124,8 +6201,11 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	var recMaskedSet map[string]struct{}
 	hasMaskedMatchInRec := func(tok string) bool {
 		m, cnt := maskEmbeddedDates(tok, now, allowCompact)
-		if cnt == 0 || isPureDateMask(m) {
+		if cnt == 0 {
 			return false
+		}
+		if isPureDateMask(m) {
+			return isBothTodayEmbeddedDate(tok, recVal, now, opts.RecordedAt, origNowLoc, opts.FieldName)
 		}
 		if recMaskedSet == nil {
 			recMaskedSet = make(map[string]struct{}, len(recToks))

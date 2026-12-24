@@ -95,15 +95,11 @@ func MatchTimestamp(recVal, liveVal string, opts Options) bool {
 
 	// Plain dates (ISO, compact, slash DMY, dot YMD/DMY, and named-month
 	// DMY/YMD): must share the same format and both equal "today" in ONE
-	// consistent timezone or UTC offset. Compact 8-digit numbers in
-	// non-calendar fields (e.g. order_id, so_no) are excluded.
+	// consistent timezone or UTC offset.
 	recDK := plainDateKind(recVal)
 	liveDK := plainDateKind(liveVal)
 	if recDK != plainDateNone || liveDK != plainDateNone {
 		if recDK != liveDK {
-			return false
-		}
-		if recDK == plainDateCompact && isNonCalendarFieldName(opts.FieldName) {
 			return false
 		}
 		return isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc)
@@ -526,7 +522,9 @@ func isBothTodayPlainDatePair(recVal, liveVal string, opts Options) bool {
 		if recDK == plainDateCompact && isNonCalendarFieldName(opts.FieldName) {
 			return false
 		}
-		return isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc)
+		if isPlainDateTodayConsistent(recVal, liveVal, recDK, opts.RecordedAt, now, origNowLoc) {
+			return true
+		}
 	}
 	if !isAdditionalNumericDate(recVal) || !isAdditionalNumericDate(liveVal) {
 		return false
@@ -878,8 +876,11 @@ func isCalendarUnitWord(w string) bool {
 
 // isNonCalendarFieldName reports whether fieldName denotes a price, cost,
 // amount, total, limit, max, min, count, rate, qty, "per" before a calendar
-// unit, or an identifier ending in id, no, or number, where calendar period and
-// compact-date rules do not apply.
+// unit, or an identifier ending in id, no, or number, where new calendar period
+// and compact-date rules do not apply. A calendar unit directly before
+// "no"/"number" (e.g. monthNumber, week_no) or as the last word after
+// "min"/"max" (e.g. maxYear, minMonth) remains a calendar field unless another
+// disqualifier applies.
 func isNonCalendarFieldName(fieldName string) bool {
 	leaf := leafFieldName(fieldName)
 	if leaf == "" {
@@ -889,14 +890,23 @@ func isNonCalendarFieldName(fieldName string) bool {
 	if len(words) == 0 {
 		return false
 	}
-	switch words[len(words)-1] {
-	case "id", "no", "number":
+	last := words[len(words)-1]
+	switch last {
+	case "id":
 		return true
+	case "no", "number":
+		if len(words) < 2 || !isCalendarUnitWord(words[len(words)-2]) {
+			return true
+		}
 	}
 	for i, w := range words {
 		switch w {
-		case "price", "cost", "amount", "total", "limit", "max", "min", "count", "rate", "qty":
+		case "price", "cost", "amount", "total", "limit", "count", "rate", "qty":
 			return true
+		case "max", "min":
+			if !isCalendarUnitWord(last) {
+				return true
+			}
 		case "per":
 			if i+1 < len(words) && isCalendarUnitWord(words[i+1]) {
 				return true
@@ -918,7 +928,7 @@ const (
 
 func isCalendarIndexSuffix(w string) bool {
 	switch w {
-	case "num", "idx", "index":
+	case "num", "number", "no", "idx", "index":
 		return true
 	}
 	return false
@@ -1083,6 +1093,15 @@ func isCompactYearWeekWithinWindow(s string, clock time.Time, maxWeeks int) bool
 	}
 	cu := clock.UTC()
 	for _, conv := range allWeekConventions {
+		if w == 0 && (conv == weekConvStrftimeU || conv == weekConvStrftimeW) {
+			jan1 := time.Date(y, time.January, 1, 0, 0, 0, 0, time.UTC)
+			if withinDuration(jan1.Sub(cu), time.Duration(maxWeeks)*7*24*time.Hour) {
+				if sy, sw := yearWeekInConvention(jan1, conv); sy == y && sw == 0 {
+					return true
+				}
+			}
+			continue
+		}
 		curY, curW := yearWeekInConvention(cu, conv)
 		est := (y-curY)*52 + (w - curW)
 		lo, hi := est-4, est+4
@@ -1340,6 +1359,31 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 		}
 	}
 
+	// 3b. Bare labeled quarter ("Q4" vs "Q1", "q4" vs "q1") for any
+	//     non-excluded field name (including "period" or ""), matching case
+	//     and clock quarter offset when the quarter clock moved.
+	if rLen == 2 && lLen == 2 {
+		rq, rStyle := parseBareQuarter(recVal)
+		lq, lStyle := parseBareQuarter(liveVal)
+		if (rStyle == bareQuarterUpperQ || rStyle == bareQuarterLowerQ) && rStyle == lStyle && rq != lq {
+			if isNonCalendarFieldName(opts.FieldName) {
+				return false
+			}
+			return matchConsistentClock(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+				rClockQ := recT.Year()*4 + (int(recT.Month())-1)/3
+				lClockQ := liveT.Year()*4 + (int(liveT.Month())-1)/3
+				if rClockQ == lClockQ {
+					return false
+				}
+				rQ := (int(recT.Month())-1)/3 + 1
+				lQ := (int(liveT.Month())-1)/3 + 1
+				rMod := ((rq-rQ)%4 + 4) % 4
+				lMod := ((lq-lQ)%4 + 4) % 4
+				return rMod == lMod
+			})
+		}
+	}
+
 	// 4. Year-week ("2026W52" vs "2027W01", "2026-W52" vs "2027-W01", offset in [-60..+60]
 	//    or first/last week of clock year).
 	if (rLen == 7 || rLen == 8) && rLen == lLen {
@@ -1448,8 +1492,8 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 					ld == daysInCalendarMonth(liveT.Year(), int(liveT.Month())) {
 					return true
 				}
-				rPrev := recT.AddDate(0, -1, 0)
-				lPrev := liveT.AddDate(0, -1, 0)
+				rPrev := time.Date(recT.Year(), recT.Month()-1, 1, 0, 0, 0, 0, time.UTC)
+				lPrev := time.Date(liveT.Year(), liveT.Month()-1, 1, 0, 0, 0, 0, time.UTC)
 				if rd == daysInCalendarMonth(rPrev.Year(), int(rPrev.Month())) &&
 					ld == daysInCalendarMonth(lPrev.Year(), int(lPrev.Month())) {
 					return true
@@ -1475,39 +1519,43 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 	return false
 }
 
-func sameCalendarDayDistance(recDate, liveDate, recAt, now time.Time, extraLoc *time.Location, maxDays int) bool {
-	checkLoc := func(recT, liveT time.Time) bool {
-		if recT.Year() == liveT.Year() && recT.YearDay() == liveT.YearDay() {
-			return false
-		}
-		rClockDay := time.Date(recT.Year(), recT.Month(), recT.Day(), 0, 0, 0, 0, time.UTC)
-		lClockDay := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), 0, 0, 0, 0, time.UTC)
-		rDays := int(recDate.Sub(rClockDay) / (24 * time.Hour))
-		lDays := int(liveDate.Sub(lClockDay) / (24 * time.Hour))
-		if rDays == lDays && rDays >= -maxDays && rDays <= maxDays {
+func sameCalendarDayDistanceInClock(recDate, liveDate, recT, liveT time.Time, maxDays int) bool {
+	if recT.Year() == liveT.Year() && recT.YearDay() == liveT.YearDay() {
+		return false
+	}
+	rClockDay := time.Date(recT.Year(), recT.Month(), recT.Day(), 0, 0, 0, 0, time.UTC)
+	lClockDay := time.Date(liveT.Year(), liveT.Month(), liveT.Day(), 0, 0, 0, 0, time.UTC)
+	rDays := int(recDate.Sub(rClockDay) / (24 * time.Hour))
+	lDays := int(liveDate.Sub(lClockDay) / (24 * time.Hour))
+	if rDays == lDays && rDays >= -maxDays && rDays <= maxDays {
+		return true
+	}
+	if recT.Year() != liveT.Year() || recT.Month() != liveT.Month() {
+		if recDate.Year() == recT.Year() && recDate.Month() == recT.Month() && recDate.Day() == 1 &&
+			liveDate.Year() == liveT.Year() && liveDate.Month() == liveT.Month() && liveDate.Day() == 1 {
 			return true
 		}
-		if recT.Year() != liveT.Year() || recT.Month() != liveT.Month() {
-			if recDate.Year() == recT.Year() && recDate.Month() == recT.Month() && recDate.Day() == 1 &&
-				liveDate.Year() == liveT.Year() && liveDate.Month() == liveT.Month() && liveDate.Day() == 1 {
-				return true
-			}
-			if recDate.Year() == recT.Year() && recDate.Month() == recT.Month() && recDate.Day() == daysInCalendarMonth(recT.Year(), int(recT.Month())) &&
-				liveDate.Year() == liveT.Year() && liveDate.Month() == liveT.Month() && liveDate.Day() == daysInCalendarMonth(liveT.Year(), int(liveT.Month())) {
-				return true
-			}
+		if recDate.Year() == recT.Year() && recDate.Month() == recT.Month() && recDate.Day() == daysInCalendarMonth(recT.Year(), int(recT.Month())) &&
+			liveDate.Year() == liveT.Year() && liveDate.Month() == liveT.Month() && liveDate.Day() == daysInCalendarMonth(liveT.Year(), int(liveT.Month())) {
+			return true
 		}
-		if recT.Year() != liveT.Year() {
-			if recDate.Year() == recT.Year() && recDate.Month() == time.January && recDate.Day() == 1 &&
-				liveDate.Year() == liveT.Year() && liveDate.Month() == time.January && liveDate.Day() == 1 {
-				return true
-			}
-			if recDate.Year() == recT.Year() && recDate.Month() == time.December && recDate.Day() == 31 &&
-				liveDate.Year() == liveT.Year() && liveDate.Month() == time.December && liveDate.Day() == 31 {
-				return true
-			}
+	}
+	if recT.Year() != liveT.Year() {
+		if recDate.Year() == recT.Year() && recDate.Month() == time.January && recDate.Day() == 1 &&
+			liveDate.Year() == liveT.Year() && liveDate.Month() == time.January && liveDate.Day() == 1 {
+			return true
 		}
-		return false
+		if recDate.Year() == recT.Year() && recDate.Month() == time.December && recDate.Day() == 31 &&
+			liveDate.Year() == liveT.Year() && liveDate.Month() == time.December && liveDate.Day() == 31 {
+			return true
+		}
+	}
+	return false
+}
+
+func sameCalendarDayDistance(recDate, liveDate, recAt, now time.Time, extraLoc *time.Location, maxDays int) bool {
+	checkLoc := func(recT, liveT time.Time) bool {
+		return sameCalendarDayDistanceInClock(recDate, liveDate, recT, liveT, maxDays)
 	}
 	if checkLoc(recAt.UTC(), now.UTC()) {
 		return true
@@ -1577,23 +1625,22 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 	//    dates, and named-month dates: compare exact day distance within 400 days.
 	recDK := plainDateKind(recorded)
 	liveDK := plainDateKind(live)
-	if recDK != plainDateNone || liveDK != plainDateNone {
-		if recDK != liveDK {
-			return false
-		}
+	if recDK != plainDateNone && recDK == liveDK {
 		layout := recDK.layout()
-		recDate, err1 := time.Parse(layout, recorded)
-		liveDate, err2 := time.Parse(layout, live)
-		if err1 != nil || err2 != nil {
-			return false
+		if recDate, err1 := time.Parse(layout, recorded); err1 == nil {
+			if liveDate, err2 := time.Parse(layout, live); err2 == nil {
+				if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
+					return true
+				}
+			}
 		}
-		return sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400)
 	}
 	if isAdditionalNumericDate(recorded) && isAdditionalNumericDate(live) {
 		for _, layout := range additionalNumericDateLayouts {
 			recDate, err1 := time.Parse(layout, recorded)
 			liveDate, err2 := time.Parse(layout, live)
-			if err1 == nil && err2 == nil {
+			if err1 == nil && err2 == nil &&
+				recDate.Format(layout) == recorded && liveDate.Format(layout) == live {
 				if sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400) {
 					return true
 				}
@@ -1603,7 +1650,7 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 	}
 
 	// 3. ISO / SQL date-times cut to the calendar day (same day distance within
-	//    400 days under a consistent timezone).
+	//    400 days under a consistent timezone, tolerating a 1-hour DST shift).
 	recTime, recFmt := parseTimestamp(recorded, time.UTC)
 	liveTime, liveFmt := parseTimestamp(live, time.UTC)
 	if !isISODateTimeFormat(recFmt) || recFmt != liveFmt {
@@ -1611,23 +1658,20 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 	}
 	_, recZoneOff := recTime.Zone()
 	_, liveZoneOff := liveTime.Zone()
-	if recZoneOff != liveZoneOff {
+	offDiff := recZoneOff - liveZoneOff
+	if offDiff < 0 {
+		offDiff = -offDiff
+	}
+	if offDiff > 3600 {
 		return false
 	}
 	recDate := time.Date(recTime.Year(), recTime.Month(), recTime.Day(), 0, 0, 0, 0, time.UTC)
 	liveDate := time.Date(liveTime.Year(), liveTime.Month(), liveTime.Day(), 0, 0, 0, 0, time.UTC)
 	if recFmt == tsFormatRFC3339 || recFmt == tsFormatSQLWithTZ || recFmt == tsFormatAmzDate {
-		if recZoneOff != 0 {
+		if recZoneOff != 0 || liveZoneOff != 0 {
 			rT := opts.RecordedAt.In(recTime.Location())
 			lT := now.In(liveTime.Location())
-			if rT.Year() == lT.Year() && rT.YearDay() == lT.YearDay() {
-				return false
-			}
-			rClockDay := time.Date(rT.Year(), rT.Month(), rT.Day(), 0, 0, 0, 0, time.UTC)
-			lClockDay := time.Date(lT.Year(), lT.Month(), lT.Day(), 0, 0, 0, 0, time.UTC)
-			rDays := int(recDate.Sub(rClockDay) / (24 * time.Hour))
-			lDays := int(liveDate.Sub(lClockDay) / (24 * time.Hour))
-			return rDays == lDays && rDays >= -400 && rDays <= 400
+			return sameCalendarDayDistanceInClock(recDate, liveDate, rT, lT, 400)
 		}
 	}
 	return sameCalendarDayDistance(recDate, liveDate, opts.RecordedAt, now, origNowLoc, 400)
