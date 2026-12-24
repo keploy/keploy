@@ -1481,11 +1481,41 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 	if len(recRem) == 0 || len(recRem) != len(liveRem) {
 		return len(recRem) == 0 && len(liveRem) == 0
 	}
-	for i := range recRem {
-		if urlNoiseClassMismatch(urlNoise, recRem[i], liveRem[i]) {
+	if len(recRem) == 1 {
+		if urlNoiseClassMismatch(urlNoise, recRem[0], liveRem[0]) {
 			return false
 		}
-		if !s.evalValuePair(fieldPath, recRem[i], liveRem[i], opts, bindings) {
+		return s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
+	}
+	canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
+	matchedEdges, ok := matchBipartiteOutcomes(len(recRem), len(liveRem), func(ri, lj int) dynMatchOutcome {
+		if urlNoiseClassMismatch(urlNoise, recRem[ri], liveRem[lj]) {
+			return dynMatchOutcome{}
+		}
+		probe := &dynamicEvalState{
+			ctx:             s.ctx,
+			allowUnclear:    s.allowUnclear,
+			redactedNoise:   s.redactedNoise,
+			inNestedText:    s.inNestedText,
+			nestedJSONDepth: s.nestedJSONDepth,
+		}
+		if !probe.evalValuePair(fieldPath, recRem[ri], liveRem[lj], opts, bindings) {
+			return dynMatchOutcome{}
+		}
+		return dynMatchOutcome{
+			matched:        true,
+			liveIdx:        lj,
+			rememberedHits: probe.boundHits,
+			anyUnclear:     probe.anyUnclear,
+			dynDiffs:       len(probe.fields),
+		}
+	}, canceled)
+	if !ok {
+		return false
+	}
+	for ri := range recRem {
+		lj := matchedEdges[ri].liveIdx
+		if !s.evalValuePair(fieldPath, recRem[ri], liveRem[lj], opts, bindings) {
 			return false
 		}
 	}
@@ -1508,6 +1538,9 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 		recURLPath = k.urlPathOf(recPath)
 		liveURLPath = k.urlPathOf(livePath)
 		read = k.pathReadings(recURLPath)
+	}
+	if k != nil && urlNoiseClassMismatch(k.n.url, recPath, livePath) {
+		return false
 	}
 	// Count total differing path segments first so PII-masked single-slot
 	// tolerance only ever applies when at most one path segment differs
@@ -1615,15 +1648,22 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 		return false
 	}
 	if fullVerdict == dynamicval.VerdictUnclear {
-		recCore, liveCore, stripped, extStripped := stripMatchingSegmentAffixes(recSeg, liveSeg)
+		// Check plain-word refusal on the extension-only stripped stem BEFORE
+		// stripping alphabetic prefixes (so a.txt vs other-a.txt is refused
+		// while tmp_123456.json vs tmp_654321.json stays unclear and serves
+		// with one notice).
+		recStem, liveStem, extStripped := stripMatchingFileExtensions(recSeg, liveSeg)
+		if extStripped && recStem != "" && liveStem != "" && recStem != liveStem {
+			if stemVerdict, _, _ := dynamicval.MatchValueVerdict(recStem, liveStem, fullOpts); stemVerdict == dynamicval.VerdictDifferent {
+				return false
+			}
+		}
+		recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg)
 		if stripped && recCore != "" && liveCore != "" && recCore != liveCore {
 			if _, conflict := bindings.lookup(recCore, liveCore); conflict {
 				return false
 			}
 			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
-			if coreVerdict == dynamicval.VerdictDifferent && extStripped {
-				return false
-			}
 			if coreVerdict == dynamicval.VerdictAppMinted {
 				pairsBefore := len(s.pairs)
 				if !s.evalValuePair(fieldPath, recCore, liveCore, opts, bindings) {
@@ -1908,13 +1948,12 @@ func hasDifferingFileExtension(recSeg, liveSeg string) bool {
 	return recSeg[ri:] != liveSeg[li:]
 }
 
-func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore string, changed, extStripped bool) {
+func stripMatchingFileExtensions(recSeg, liveSeg string) (recStem, liveStem string, changed bool) {
 	if strings.HasPrefix(recSeg, "http://") || strings.HasPrefix(recSeg, "https://") ||
 		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
-		return recSeg, liveSeg, false, false
+		return recSeg, liveSeg, false
 	}
 	r, l := recSeg, liveSeg
-	// Strip matching file extension suffixes (e.g. ".txt", ".json", ".tar.gz").
 	for {
 		ri := strings.LastIndexByte(r, '.')
 		li := strings.LastIndexByte(l, '.')
@@ -1926,7 +1965,15 @@ func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore stri
 		}
 		r, l = r[:ri], l[:li]
 		changed = true
-		extStripped = true
+	}
+	return r, l, changed
+}
+
+func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore string, changed bool) {
+	r, l, changed := stripMatchingFileExtensions(recSeg, liveSeg)
+	if strings.HasPrefix(recSeg, "http://") || strings.HasPrefix(recSeg, "https://") ||
+		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
+		return recSeg, liveSeg, false
 	}
 	// Strip matching plain-word delimiter-started suffixes (e.g. "_orders",
 	// "-daily", ":v1") so embedded dates like "rate_limit_2026-12-23_orders"
@@ -1966,7 +2013,7 @@ func stripMatchingSegmentAffixes(recSeg, liveSeg string) (recCore, liveCore stri
 			break
 		}
 	}
-	return r, l, changed, extStripped
+	return r, l, changed
 }
 
 func isAlnumASCII(s string) bool {
@@ -3239,7 +3286,56 @@ func evalCalendarMonthOrYearName(recName, liveName string, recAt, now time.Time)
 	if sawMismatch {
 		return calMismatch
 	}
+	// If both names end with a delimiter-bounded calendar month token
+	// (e.g. "v2_2020_01" vs "events_2020_02", or "orders_2026_11" vs
+	// "users_2026_12") with DIFFERENT prefixes, treat as a calendar table/name
+	// mismatch so one named partition never answers another.
+	if rp, rt, rok := splitTrailingCalendarMonth(recName); rok {
+		if lp, lt, lok := splitTrailingCalendarMonth(liveName); lok && rp != lp && rt != "" && lt != "" {
+			return calMismatch
+		}
+	}
 	return calNotCalendar
+}
+
+func splitTrailingCalendarMonth(name string) (prefix, token string, ok bool) {
+	for _, n := range []int{7, 6} {
+		if len(name) <= n+1 {
+			continue
+		}
+		sep := name[len(name)-n-1]
+		if !isCalendarDelim(sep) {
+			continue
+		}
+		cand := name[len(name)-n:]
+		if isCalendarMonthToken(cand) {
+			return name[:len(name)-n-1], cand, true
+		}
+	}
+	return "", "", false
+}
+
+func isCalendarMonthToken(s string) bool {
+	switch len(s) {
+	case 6:
+		if !isAllASCIIDigits(s) {
+			return false
+		}
+		t, err := time.Parse("200601", s)
+		return err == nil && t.Year() >= 2000 && t.Year() <= 2100
+	case 7:
+		if s[4] != '_' && s[4] != '-' {
+			return false
+		}
+		if !isAllASCIIDigits(s[:4]) || !isAllASCIIDigits(s[5:]) {
+			return false
+		}
+		layout := "2006" + string(s[4]) + "01"
+		t, err := time.Parse(layout, s)
+		return err == nil && t.Year() >= 2000 && t.Year() <= 2100
+	default:
+		return false
+	}
 }
 
 func isDateTokenSplit(name string, s, q int) bool {

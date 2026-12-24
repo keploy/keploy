@@ -2787,6 +2787,7 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 	mTenantKey := makeDynHTTPMock("tenant-key", http.MethodPost, "api.local", "/v1/tenant-cfg", "application/json",
 		`{"tenant_17":{"tier":"pro"}}`, `{"tenant":"17-key"}`, recAt)
 	mBatchPath := makeDynHTTPMock("batch-5dig-path", http.MethodGet, "api.local", "/v1/batches/tmp_123456", "", "", `{"batch":"path"}`, recAt)
+	mBatchExtPath := makeDynHTTPMock("batch-6dig-ext", http.MethodGet, "api.local", "/v1/files/tmp_123456.json", "", "", `{"batch":"ext"}`, recAt)
 	mBatchKey := makeDynHTTPMock("batch-5dig-key", http.MethodPost, "api.local", "/v1/batch-run", "application/json",
 		`{"batch_12345":{"active":true}}`, `{"batch":"key"}`, recAt)
 	mSignedTok := makeDynHTTPMock("signed-dot-tok", http.MethodGet, "api.local", "/verify/eyJhbGciOiJub25lIn0.aB3x9K2m", "", "", `{"verified":true}`, recAt)
@@ -2797,7 +2798,7 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 	mm := stageFilledDynamicMM(t, "tc-name-digit-rules", []*models.Mock{
 		mOldEventsPath, mOldEventsKey, mV2OldEvents,
 		mTenantPath, mTenantKey,
-		mBatchPath, mBatchKey, mSignedTok,
+		mBatchPath, mBatchExtPath, mBatchKey, mSignedTok,
 		mCurMonthPath, mCurMonthKey,
 	}, recPrevMonth)
 
@@ -2839,6 +2840,9 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 	// per set.
 	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/batches/tmp_654321", "", "", nil)); st != http.StatusOK || b != `{"batch":"path"}` {
 		t.Fatalf("5+ digit name in path tmp_123456 -> tmp_654321: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/files/tmp_654321.json", "", "", nil)); st != http.StatusOK || b != `{"batch":"ext"}` {
+		t.Fatalf("6-digit name with extension tmp_123456.json -> tmp_654321.json: status=%d body=%q", st, b)
 	}
 	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/batch-run", "application/json", `{"batch_67890":{"active":true}}`, nil)); st != http.StatusOK || b != `{"batch":"key"}` {
 		t.Fatalf("5-digit name in JSON key batch_12345 -> batch_67890: status=%d body=%q", st, b)
