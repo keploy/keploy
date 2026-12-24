@@ -5,19 +5,25 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
 )
+
+func newWiringTestProxy(t *testing.T) *Proxy {
+	t.Helper()
+	p := New(zap.NewNop(), nil, config.New())
+	p.nsswitchData = []byte("preseeded-by-test")
+	t.Cleanup(func() { p.setMockManager(nil) })
+	return p
+}
 
 func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 	t.Run("fresh_agent_replay_set1_wires_tracker_without_proven_env", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
-		p := startedDrainProxy(t, 10)
-		p.nsswitchData = []byte("preseeded-by-test")
-		p.learnTracker = learn.NewTracker()
-		p.serveClock = &learn.ServeClock{}
+		p := newWiringTestProxy(t)
 
 		if err := p.Mock(context.Background(), models.OutgoingOptions{
 			DisableMysqlAutoDetect: true,
@@ -30,7 +36,6 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 		if mm == nil {
 			t.Fatal("expected MockManager after Proxy.Mock")
 		}
-		t.Cleanup(func() { p.setMockManager(nil) })
 
 		if got := mm.serveClock.Load(); got != nil {
 			t.Fatalf("replay manager must clear serveClock when ExactMatching is active, got %p", got)
@@ -61,10 +66,7 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 
 	t.Run("record_then_mock_reuse_wires_replay_and_record_stays_clean", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
-		p := startedDrainProxy(t, 10)
-		p.nsswitchData = []byte("preseeded-by-test")
-		p.learnTracker = learn.NewTracker()
-		p.serveClock = &learn.ServeClock{}
+		p := newWiringTestProxy(t)
 
 		// Record first: must wire serveClock only, zero learnTracker observers,
 		// WantsIncoming=false, flights=nil.
@@ -76,7 +78,6 @@ func TestRecordAndReplayMockManagerWiring(t *testing.T) {
 		if recMM == nil {
 			t.Fatal("expected MockManager after Proxy.Record")
 		}
-		t.Cleanup(func() { p.setMockManager(nil) })
 
 		if got := recMM.serveClock.Load(); got != p.serveClock {
 			t.Fatalf("record manager serveClock=%p, want %p", got, p.serveClock)
