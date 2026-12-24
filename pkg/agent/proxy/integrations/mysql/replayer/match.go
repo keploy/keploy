@@ -19,6 +19,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog" // vitesslog must load before any vitess code logs: see that package.
@@ -2734,7 +2735,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							exactSchema = expInit.Schema == actInit.Schema
 						}
 					}
-					if isAhead(mock) && !exactSchema {
+					if (isAhead(mock) || sameStatementOnly) && !exactSchema {
 						continue
 					}
 					if c := matchInitDbPacket(ctx, logger, mockReq.PacketBundle, req.PacketBundle); c > maxMatchedCount {
@@ -3291,6 +3292,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// instead of a silent pass. Detection diffs the consumed chunk and
 			// learns the drift, so a later strict replay tolerates it.
 			var sldMock, sldMockWindow, sldClosest *models.Mock
+			var sldDynBaseOpts *dynamicval.Options
 			for idx, mock := range pool {
 				if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
 					return nil, false, nil, ctx.Err()
@@ -3316,6 +3318,15 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 				if !gate.allows(mock) {
 					continue
+				}
+				if sameStatementOnly && !sldExactBytes(mock, &req.PacketBundle) {
+					if sldDynBaseOpts == nil {
+						o := newMySQLDynamicValBaseOpts(logger, mockDb)
+						sldDynBaseOpts = &o
+					}
+					if !sldAllowsExact(ctx, logger, mockDb, mock, &req.PacketBundle, gate, sldDynBaseOpts) {
+						continue
+					}
 				}
 				if windowActive && mockInCurrentWindow(mock) {
 					if sldMockWindow == nil {

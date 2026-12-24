@@ -2614,3 +2614,262 @@ func TestMySQL_RealMockManager_Point49EightEverydayShapes(t *testing.T) {
 		}
 	})
 }
+
+// TestMySQL_RealMockManager_Point50EveryContentFieldCompared verifies that
+// every MySQL request content field (COM_QUERY SQL/literals, COM_QUERY read
+// attributes, COM_STMT_PREPARE query, COM_STMT_EXECUTE bound params and read
+// attributes, COM_STMT_SEND_LONG_DATA Data and ParameterID, COM_INIT_DB Schema)
+// refuses when only that content field really differs ("active" vs "deleted",
+// wrong ParameterID, wrong Schema) through the real MockManager, while non-read
+// traceparent attributes and app-made UUID JSON chunks still serve.
+func TestMySQL_RealMockManager_Point50EveryContentFieldCompared(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	recAt := now.Add(-2 * time.Hour)
+	winStart := recAt.Add(-time.Minute)
+	winEnd := recAt.Add(time.Minute)
+
+	mkQueryMockP50 := func(name, sqlText string, attrs []mysql.Parameter, okRows uint64) *models.Mock {
+		return roundTripMySQLMockYAML(t, &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1)}, Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{
+							Command:        0x03,
+							Query:          sqlText,
+							ParameterCount: len(attrs),
+							Parameters:     attrs,
+						},
+					},
+				}},
+				MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: okRows}}}},
+				ReqTimestampMock: recAt,
+			},
+		})
+	}
+
+	// 1. COM_QUERY inline SQL literal: same key, "active" vs "deleted" -> REFUSED.
+	t.Run("com_query_inline_literal_content", func(t *testing.T) {
+		m := mkQueryMockP50("p50-q-lit", "UPDATE items SET state = 'active' WHERE id = 42", nil, 11)
+		mm := makeFilledExactMySQLManager(t, "tc-p50-q-lit", []*models.Mock{m}, []*models.Mock{m}, winStart, winEnd)
+		badReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 48}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: "UPDATE items SET state = 'deleted' WHERE id = 42"},
+		}}
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), badReq, mm, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("COM_QUERY active vs deleted: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	// 2. COM_QUERY attributes: read via mysql_query_attribute_string() -> REFUSED
+	// when content differs; unread traceparent attribute -> SERVED.
+	t.Run("com_query_attributes_read_vs_unread", func(t *testing.T) {
+		readAttrSQL := "SELECT mysql_query_attribute_string('mode') FROM dual"
+		mRead := mkQueryMockP50("p50-q-attr-read", readAttrSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Name: "mode", Value: "active"},
+		}, 12)
+		mmRead := makeFilledExactMySQLManager(t, "tc-p50-q-attr-read", []*models.Mock{mRead}, []*models.Mock{mRead}, winStart, winEnd)
+		badAttrReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(readAttrSQL) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{
+				Command:        0x03,
+				Query:          readAttrSQL,
+				ParameterCount: 1,
+				Parameters:     []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Name: "mode", Value: "deleted"}},
+			},
+		}}
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), badAttrReq, mmRead, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("COM_QUERY read attribute active vs deleted: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+
+		unreadSQL := "SELECT id FROM items WHERE id = 42"
+		mUnread := mkQueryMockP50("p50-q-attr-unread", unreadSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Name: "traceparent", Value: "00-11111111111111111111111111111111-1111111111111111-01"},
+		}, 13)
+		mmUnread := makeFilledExactMySQLManager(t, "tc-p50-q-attr-unread", []*models.Mock{mUnread}, []*models.Mock{mUnread}, winStart, winEnd)
+		liveUnreadReq := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(unreadSQL) + 1)}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{
+				Command:        0x03,
+				Query:          unreadSQL,
+				ParameterCount: 1,
+				Parameters:     []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Name: "traceparent", Value: "00-22222222222222222222222222222222-2222222222222222-01"}},
+			},
+		}}
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveUnreadReq, mmUnread, &wire.DecodeContext{}); err != nil || !ok || resp == nil {
+			t.Fatalf("COM_QUERY unread traceparent attribute: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	// 3. COM_STMT_PREPARE query text: different statement never matches/serves
+	// the recorded PREPARE mock (synthesizes a fresh handle for the new SQL so
+	// the driver does not hang) and the subsequent COM_STMT_EXECUTE is REFUSED.
+	t.Run("com_stmt_prepare_query_content", func(t *testing.T) {
+		const recPrepSQL = "UPDATE items SET state = ? WHERE id = ?"
+		mPrep := roundTripMySQLMockYAML(t, &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    "p50-prep",
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 40}, Type: "COM_STMT_PREPARE"},
+						Message: &mysql.StmtPreparePacket{Command: 0x16, Query: recPrepSQL},
+					},
+				}},
+				MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "COM_STMT_PREPARE_OK"}, Message: &mysql.StmtPrepareOkPacket{StatementID: 7, NumParams: 2}}}},
+				ReqTimestampMock: recAt,
+			},
+		})
+		mExec := roundTripMySQLMockYAML(t, mkMySQLExecMock("p50-prep-exec", recPrepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "active"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(42)},
+		}, 14, recAt))
+		mm := makeFilledExactMySQLManager(t, "tc-p50-prep", []*models.Mock{mPrep, mExec}, []*models.Mock{mPrep, mExec}, winStart, winEnd)
+		dctx := &wire.DecodeContext{
+			PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{},
+			StmtIDToQuery:      map[uint32]string{},
+			NextStmtID:         100,
+		}
+		badPrep := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 40}, Type: "COM_STMT_PREPARE"},
+			Message: &mysql.StmtPreparePacket{Command: 0x16, Query: "DELETE FROM items WHERE id = ?"},
+		}}
+		prepResp, prepOK, _, prepErr := replayer.MatchForTest(context.Background(), zap.NewNop(), badPrep, mm, dctx)
+		if prepErr != nil || !prepOK || prepResp == nil {
+			t.Fatalf("COM_STMT_PREPARE synthetic handle: ok=%v err=%v", prepOK, prepErr)
+		}
+		prepMsg, _ := prepResp.Message.(*mysql.StmtPrepareOkPacket)
+		if prepMsg == nil || prepMsg.StatementID == 7 {
+			t.Fatalf("COM_STMT_PREPARE different query must NOT serve recorded StatementID=7, got %+v", prepMsg)
+		}
+		badExec := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 16}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				StatementID: prepMsg.StatementID,
+				Parameters:  []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(42)}},
+			},
+		}}
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), badExec, mm, dctx); err != nil || ok {
+			t.Fatalf("COM_STMT_EXECUTE on differently prepared statement: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	// 4. COM_STMT_EXECUTE bound parameter value: same key, "active" vs "deleted" -> REFUSED.
+	t.Run("com_stmt_execute_param_content", func(t *testing.T) {
+		const sqlText = "UPDATE items SET state = ? WHERE id = ?"
+		m := roundTripMySQLMockYAML(t, mkMySQLExecMock("p50-exec", sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "active"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(42)},
+		}, 14, recAt))
+		mm := makeFilledExactMySQLManager(t, "tc-p50-exec", []*models.Mock{m}, []*models.Mock{m}, winStart, winEnd)
+		badReq, badCtx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "deleted"},
+			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(42)},
+		})
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), badReq, mm, badCtx); err != nil || ok {
+			t.Fatalf("COM_STMT_EXECUTE active vs deleted: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	// 5. COM_STMT_SEND_LONG_DATA Data and ParameterID:
+	//    - same ParameterID, "active" vs "deleted" -> REFUSED
+	//    - same Data, ParameterID 1 vs 0 -> REFUSED
+	//    - same ParameterID, binary byte diff -> REFUSED
+	//    - same ParameterID, JSON chunk with app-made UUID -> SERVED
+	t.Run("com_stmt_send_long_data_content_and_param_id", func(t *testing.T) {
+		mkSLD := func(name string, paramID uint16, data []byte) *models.Mock {
+			return roundTripMySQLMockYAML(t, &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.MySQL,
+				Name:    name,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(data) + 7)}, Type: "COM_STMT_SEND_LONG_DATA"},
+							Message: &mysql.StmtSendLongDataPacket{Status: 0x18, StatementID: 1, ParameterID: paramID, Data: data},
+						},
+					}},
+					ReqTimestampMock: recAt,
+				},
+			})
+		}
+		liveSLD := func(paramID uint16, data []byte) mysql.Request {
+			return mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: uint32(len(data) + 7)}, Type: "COM_STMT_SEND_LONG_DATA"},
+				Message: &mysql.StmtSendLongDataPacket{Status: 0x18, StatementID: 1, ParameterID: paramID, Data: data},
+			}}
+		}
+
+		// Plain text content diff ("active" vs "deleted") & ParameterID diff -> REFUSED.
+		mTxt := mkSLD("p50-sld-txt", 0, []byte("active"))
+		mmTxt := makeFilledExactMySQLManager(t, "tc-p50-sld-txt", []*models.Mock{mTxt}, []*models.Mock{mTxt}, winStart, winEnd)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte("deleted")), mmTxt, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA active vs deleted: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(1, []byte("active")), mmTxt, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA paramID 1 vs 0: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte("active")), mmTxt, &wire.DecodeContext{}); err != nil || !ok {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA exact match: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// Binary BLOB diff -> REFUSED.
+		mBin := mkSLD("p50-sld-bin", 0, []byte{0xff, 0xfe, 0x01, 0x02})
+		mmBin := makeFilledExactMySQLManager(t, "tc-p50-sld-bin", []*models.Mock{mBin}, []*models.Mock{mBin}, winStart, winEnd)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte{0xff, 0xfe, 0x01, 0x99}), mmBin, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA binary diff: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+
+		// JSON chunk with app-made UUID -> SERVED; changed status -> REFUSED.
+		mJSON := mkSLD("p50-sld-json", 0, []byte(`{"id":"550e8400-e29b-41d4-a716-446655440001","state":"active"}`))
+		mmJSON := makeFilledExactMySQLManager(t, "tc-p50-sld-json", []*models.Mock{mJSON}, []*models.Mock{mJSON}, winStart, winEnd)
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte(`{"id":"6ba7b810-9dad-41d1-80b4-00c04fd43002","state":"deleted"}`)), mmJSON, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA JSON active vs deleted: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+		if _, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), liveSLD(0, []byte(`{"id":"6ba7b810-9dad-41d1-80b4-00c04fd43002","state":"active"}`)), mmJSON, &wire.DecodeContext{}); err != nil || !ok {
+			t.Fatalf("COM_STMT_SEND_LONG_DATA JSON new UUID: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	// 6. COM_INIT_DB Schema: "tenant_a" vs "tenant_b" -> REFUSED; exact -> SERVED.
+	t.Run("com_init_db_schema_content", func(t *testing.T) {
+		mInit := roundTripMySQLMockYAML(t, &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    "p50-initdb",
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks", "connID": "c1"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 9}, Type: "COM_INIT_DB"},
+						Message: &mysql.InitDBPacket{Command: 0x02, Schema: "tenant_a"},
+					},
+				}},
+				MySQLResponses:   []mysql.Response{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "OK"}, Message: &mysql.OKPacket{AffectedRows: 1}}}},
+				ReqTimestampMock: recAt,
+			},
+		})
+		mm := makeFilledExactMySQLManager(t, "tc-p50-initdb", []*models.Mock{mInit}, []*models.Mock{mInit}, winStart, winEnd)
+		badInit := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 9}, Type: "COM_INIT_DB"},
+			Message: &mysql.InitDBPacket{Command: 0x02, Schema: "tenant_b"},
+		}}
+		if _, ok, _, err := replayer.MatchForTest(context.Background(), zap.NewNop(), badInit, mm, &wire.DecodeContext{}); err != nil || ok {
+			t.Fatalf("COM_INIT_DB tenant_b vs tenant_a: want REFUSED, got ok=%v err=%v", ok, err)
+		}
+		goodInit := mysql.Request{PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 9}, Type: "COM_INIT_DB"},
+			Message: &mysql.InitDBPacket{Command: 0x02, Schema: "tenant_a"},
+		}}
+		if resp, ok, miss, err := replayer.MatchForTest(context.Background(), zap.NewNop(), goodInit, mm, &wire.DecodeContext{}); err != nil || !ok || resp == nil {
+			t.Fatalf("COM_INIT_DB exact tenant_a: want SERVED, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+}

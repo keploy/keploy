@@ -2,13 +2,16 @@ package replayer
 
 import (
 	"bytes"
+	"context"
 	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -698,6 +701,56 @@ func sldExactBytes(mock *models.Mock, live *mysql.PacketBundle) bool {
 			if expSLD.ParameterID == actSLD.ParameterID && bytes.Equal(expSLD.Data, actSLD.Data) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// sldAllowsExact verifies that a recorded COM_STMT_SEND_LONG_DATA candidate
+// matches live's ParameterID and Data under exact serving:
+//   - exact ParameterID + bytes match passes immediately;
+//   - differing ParameterID is always refused;
+//   - differing Data passes only when learned/configured body noise excuses it
+//     (gate.allowsDrift) or when both chunks are valid UTF-8 and dynamicval
+//     returns VerdictAppMinted or VerdictUnclear (emitting one per-set notice
+//     on VerdictUnclear). Plain-word/number/known-value or binary diffs refuse.
+func sldAllowsExact(ctx context.Context, logger *zap.Logger, mockDb integrations.MockMemDb, mock *models.Mock, live *mysql.PacketBundle, gate *strictGate, baseOpts *dynamicval.Options) bool {
+	if sldExactBytes(mock, live) {
+		return true
+	}
+	if mock == nil || live == nil {
+		return false
+	}
+	actSLD, ok := live.Message.(*mysql.StmtSendLongDataPacket)
+	if !ok || actSLD == nil {
+		return false
+	}
+	var expSLD *mysql.StmtSendLongDataPacket
+	for _, mr := range mock.Spec.MySQLRequests {
+		if p, ok := mr.Message.(*mysql.StmtSendLongDataPacket); ok && p != nil {
+			expSLD = p
+			break
+		}
+	}
+	if expSLD == nil || expSLD.ParameterID != actSLD.ParameterID {
+		return false
+	}
+	if gate != nil && gate.allowsDrift(mock) {
+		return true
+	}
+	if !utf8.Valid(expSLD.Data) || !utf8.Valid(actSLD.Data) {
+		return false
+	}
+	if baseOpts != nil {
+		opts := *baseOpts
+		opts.RecordedAt = mock.Spec.ReqTimestampMock
+		v, reason := evaluateMySQLCompoundOrIdentPair(ctx, "data", string(expSLD.Data), string(actSLD.Data), opts, false)
+		if v == dynamicval.VerdictAppMinted {
+			return true
+		}
+		if v == dynamicval.VerdictUnclear {
+			noticeMySQLUnclearOnce(logger, mockDb, "body.data", reason, "COM_STMT_SEND_LONG_DATA")
+			return true
 		}
 	}
 	return false
