@@ -558,7 +558,8 @@ func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused ma
 			}
 		}
 		if len(m.Noise) > 0 {
-			if !req.isRecorded(m.Spec.GenericRequests, util.NewNoiseChecker(m.Noise), false) {
+			nc := util.NewNoiseChecker(m.Noise)
+			if !req.isRecorded(m.Spec.GenericRequests, nc, false) && !req.isRecordedMasked(m.Spec.GenericRequests, nc) {
 				continue
 			}
 		} else if !req.isRecorded(m.Spec.GenericRequests, nil, true) {

@@ -403,8 +403,10 @@ func TestAChangedRedactedBufferIsNotAnExtraCall(t *testing.T) {
 	if n := extraCall([][]byte{[]byte("HELLO v2"), []byte(recordedToken), []byte("GET balance")}, db); n != 0 {
 		t.Fatalf("an exchange with changed non-masked piece is an extra call recorded %d times", n)
 	}
-	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte("SHORT_TOKEN"), []byte("GET balance")}, db); n != 0 {
-		t.Fatalf("an exchange with wrong-length token is an extra call recorded %d times", n)
+	// Point 16 (Point 6): a masked token of different length still matches the
+	// answered masked recording (only non-masked diffs or multi-word commands miss).
+	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte("SHORT_TOKEN"), []byte("GET balance")}, db); n != 1 {
+		t.Fatalf("an exchange with different-length masked token is an extra call recorded %d times, want 1", n)
 	}
 	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte(redactedToken), []byte("GET balance")}, db); n != 1 {
 		t.Fatalf("the answered exchange's own bytes again: %d, want an extra call recorded once", n)
