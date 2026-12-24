@@ -100,7 +100,7 @@ func testMocksUnknown(armed bool, owned int, fetchErr error) bool {
 // otherwise pass or be demoted while one of its calls got no recorded answer,
 // and names them. Production RunTestSet calls failTestsWithMissesForPlan.
 func failTestsWithMisses(results []models.TestResult) []string {
-	return failTestsWithMissesForPlan(nil, results, nil, nil, nil)
+	return failTestsWithMissesForPlanWith(nil, results, nil, nil, nil, provenswitch.ExactMatching())
 }
 
 func failTestsWithMissesForPlan(plan *exactPlan, results []models.TestResult, consumers map[string][]string, totalConsumed map[string]models.MockState, lookup map[string]mockDisplayInfo) []string {

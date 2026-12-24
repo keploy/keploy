@@ -702,10 +702,12 @@ type Replayer struct {
 	// exactForSetMu guards exactForSetState: the single per-test-set decision
 	// resolved once at RunTestSet start (0=unresolved -> provenswitch.ExactMatching(),
 	// 1=exact enabled, -1=legacy released path when the connected agent did not
-	// advertise X-Keploy-Exact-Serving on /agent/health).
+	// advertise X-Keploy-Exact-Serving on /agent/health). exactLegacyNoticed
+	// ensures the plain-language older-agent notice is emitted once per run.
 	exactForSetMu            sync.Mutex
 	exactForSetState         int
 	exactForSetLegacyWarning string
+	exactLegacyNoticed       bool
 
 	logger          *zap.Logger
 	testDB          TestDB
@@ -1179,6 +1181,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	// Marks of tests with no verdict are this run's, read by the exit code
 	// below on every way out, the earliest included.
 	r.forgetNoVerdicts()
+	r.resetExactRunNotice()
 	// So are the run's id, its totals, reports and failures, and the test
 	// sets whose misses it could not attribute, which its getters, exit code
 	// and end read: all cleared here, before the exit code's defer is
@@ -2898,7 +2901,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	noteConsumedFetchErr := func(err error) {
 		if !anyConsumedFetchErr {
 			anyConsumedFetchErr = true
-			if !provenswitch.On() && provenswitch.ExactMatching() && r.logger != nil {
+			if !provenswitch.On() && r.exactMatchingForSet() && r.logger != nil {
 				r.logger.Warn("Could not read answered recordings for this test set; strict counterpart failure checks are skipped for the rest of the set and unmatched calls are kept as report notices",
 					zap.String("testSetID", testSetID),
 					zap.Error(err))
@@ -3281,7 +3284,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if !r.exactMatchingForSet() {
 			if ack, ok := r.instrumentation.(pkg.ExactStoreAckReader); ok && ack.AgentStoreMocksExactAck() {
 				err := fmt.Errorf("%w (test_set=%q)", models.ErrExactServingAgentMismatch, testSetID)
-				utils.LogError(r.logger, err, "agent advertised exact serving on StoreMocks after health omitted it; stopping test set as not judged")
+				utils.LogError(r.logger, err, "agent advertised exact serving on StoreMocks after health omitted it; stopping the run")
 				return nil, nil, err
 			}
 		}
@@ -3506,12 +3509,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return models.TestSetStatusInternalErr, err
 		}
 		isMappingEnabled = !r.config.DisableMapping
-		if r.exactServing() {
-			if !isMappingEnabled {
-				r.noteMappingAlwaysUsed()
-			}
-			isMappingEnabled = true
-		}
 
 		// In case of Docker Compose : since for every test set the agent and application are restarted, hence each test set can be considered as an indicidual test run
 		// We also need the firstRun for knowing the first test set run in the whole test mode for purpose like cleanup
@@ -5177,7 +5174,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			earlyMissed := 0
 			if provenswitch.On() {
 				earlyMissed = missed
-			} else if provenswitch.ExactMatching() && r.exact != nil && !anyConsumedFetchErr {
+			} else if r.exactMatchingForSet() && r.exact != nil && !anyConsumedFetchErr {
 				earlyMissed = recordedValueMismatchCountForTest(r.exact, testCase.Name, read.calls, totalConsumedMocks.Map(), mockLookup)
 			}
 			attachMisses := func(res *models.TestResult) {
@@ -6507,7 +6504,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			streamMissed := 0
 			if provenswitch.On() {
 				streamMissed = streamCallsMissed
-			} else if provenswitch.ExactMatching() && r.exact != nil && !anyConsumedFetchErr && streamConsumedErr == nil {
+			} else if r.exactMatchingForSet() && r.exact != nil && !anyConsumedFetchErr && streamConsumedErr == nil {
 				streamMissed = recordedValueMismatchCountForTest(r.exact, tc.Name, streamRead.calls, totalConsumedMocks.Map(), mockLookup)
 			}
 			if streamMissed > 0 && !mockSetMismatch {
@@ -10072,15 +10069,25 @@ func (r *Replayer) ensureAgentHoldsStoredMocks(ctx context.Context, testRunID, t
 	// (<= v3.13.23) would fail every test case in the set.
 	if r.exactServing() {
 		if prober, ok := r.instrumentation.(pkg.ExactServingProber); ok {
-			supported, probeErr := prober.SupportsExactServing(ctx)
+			supported, attempts, probeErr := r.probeExactServingWithRetry(ctx, prober)
 			if probeErr != nil {
 				if exitErr := r.appExitFailure(ctx, testSetID, probeErr); exitErr != nil {
 					return exitErr
 				}
-				return fmt.Errorf("%w: keploy-agent was replaced during the docker compose bring-up and probing the replacement for exact serving failed: %v", models.ErrExactServingAgentReplaced, probeErr)
+				if r.logger != nil {
+					r.logger.Error("replacement agent exact-serving health probe failed; stopping the run instead of falling back to legacy matching",
+						zap.String("test_set", testSetID),
+						zap.Int("attempts", attempts),
+						zap.Error(probeErr))
+				}
+				return fmt.Errorf("%w: keploy-agent was replaced during the docker compose bring-up and probing the replacement for exact serving failed after %d attempts; stopping the run: %v", models.ErrExactServingAgentReplaced, attempts, probeErr)
 			}
 			if !supported {
-				return fmt.Errorf("%w: keploy-agent was replaced during the docker compose bring-up with an older agent that does not advertise exact serving; refusing to send exact-serving filters for test set %q", models.ErrExactServingAgentReplaced, testSetID)
+				if r.logger != nil {
+					r.logger.Error("replacement agent does not advertise exact serving; stopping the run",
+						zap.String("test_set", testSetID))
+				}
+				return fmt.Errorf("%w: keploy-agent was replaced during the docker compose bring-up with an older agent that does not advertise exact serving; stopping the run for test set %q", models.ErrExactServingAgentReplaced, testSetID)
 			}
 		}
 	}

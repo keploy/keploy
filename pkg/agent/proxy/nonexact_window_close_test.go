@@ -773,3 +773,114 @@ func TestProxyNonExactCarryOverMissInGapStaysAttributedToNextTest(t *testing.T) 
 		})
 	}
 }
+
+// TestProxyWindowCloseDecidesByStagedExactNotGlobalSwitch verifies that on a
+// new agent where provenswitch.ExactMatching() is true by default, gap/carry-over
+// handling decides by whether the current set was staged with exact serving
+// (MockManager.ExactServing) rather than the global switch: an older CLI that
+// stages a non-exact set and calls CloseActiveTestWindow still runs both the
+// carry-over and gap-tail branches, while an exact-staged set marks outside-test
+// misses Between=true without wrapping them as carryOverMiss.
+func TestProxyWindowCloseDecidesByStagedExactNotGlobalSwitch(t *testing.T) {
+	const pulsarKind models.Kind = "PulsarStagedExactTest"
+	t.Cleanup(models.RegisterCarryOver(pulsarKind, func(m *models.Mock) bool {
+		return m.Spec.Metadata["commandType"] == "SEND"
+	}))
+
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: base, End: base.Add(1 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(2 * time.Second), End: base.Add(3 * time.Second)},
+	}
+	k07 := &models.Mock{
+		Kind:         pulsarKind,
+		Name:         "mock-followup-k07",
+		TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"commandType": "SEND"},
+			ReqTimestampMock: base.Add(1300 * time.Millisecond),
+			ResTimestampMock: base.Add(1350 * time.Millisecond),
+		},
+	}
+
+	for _, tc := range []struct {
+		name          string
+		stageExact    bool
+		wantCarryBetw bool
+	}{
+		{
+			name:          "older CLI non-exact set on new agent runs carry-over and gap-tail branches",
+			stageExact:    false,
+			wantCarryBetw: false,
+		},
+		{
+			name:          "exact-staged set on new agent does not wrap as carryOverMiss",
+			stageExact:    true,
+			wantCarryBetw: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SeedRecordedWindows(windows)
+			mm.SeedStartupCutoff(base)
+			mm.SetMocksWithWindow([]*models.Mock{k07}, nil, models.BaseTime, base.Add(10*time.Second))
+			if tc.stageExact {
+				mm.ServeExactPool("set-exact", nil)
+			}
+
+			p := &Proxy{
+				logger:      zap.NewNop(),
+				errChannel:  make(chan error, 16),
+				mockManager: mm,
+			}
+			drainCtx, cancelDrain := context.WithCancel(context.Background())
+			defer cancelDrain()
+			p.StartErrorDrain(drainCtx)
+
+			p.BeginTestErrorCapture()
+			if !tc.stageExact {
+				mm.SetMocksWithWindow([]*models.Mock{k07}, nil, windows[0].Start, windows[0].End)
+			}
+			p.CloseActiveTestWindow("test-1")
+			if got, err := p.GetMockErrors(models.WithTestEndRead(context.Background(), "test-1")); err != nil || len(got) != 0 {
+				t.Fatalf("test-1 read = %+v (err %v); want empty", got, err)
+			}
+
+			carryRep := &models.MockMismatchReport{
+				Protocol:      string(pulsarKind),
+				ActualSummary: "SEND followup#k07",
+				ClosestMock:   "mock-followup-k07",
+				MatchPhase:    models.MatchPhaseBody,
+			}
+			tailRep := &models.MockMismatchReport{
+				Protocol:      "MongoDB",
+				ActualSummary: "insert on tail",
+			}
+			if tc.stageExact {
+				carryRep.Mark = models.RoundMarkedSettled
+				carryRep.MissKind = models.MissOutsideTest
+				tailRep.Mark = models.RoundMarkedSettled
+				tailRep.MissKind = models.MissOutsideTest
+			}
+			p.sendMockNotFoundErrorFrom(context.Background(), models.NewMockMismatchError(errors.New("mismatch"), carryRep), 0, 0, nil)
+			p.sendMockNotFoundErrorFrom(context.Background(), models.NewMockMismatchError(errors.New("mismatch"), tailRep), 0, 0, nil)
+
+			p.ContinueTestErrorCapture()
+			got, err := p.GetMockErrors(models.WithTestEndRead(context.Background(), "test-2"))
+			if err != nil {
+				t.Fatalf("GetMockErrors(test-2): %v", err)
+			}
+			bySummary := map[string]models.UnmatchedCall{}
+			for _, c := range got {
+				bySummary[c.ActualSummary] = c
+			}
+			if c, ok := bySummary["SEND followup#k07"]; !ok || c.Between != tc.wantCarryBetw {
+				t.Fatalf("carry-over miss = %+v (ok=%v); want Between=%v", c, ok, tc.wantCarryBetw)
+			}
+			if c, ok := bySummary["insert on tail"]; !ok || !c.Between {
+				t.Fatalf("tail miss = %+v (ok=%v); want Between=true", c, ok)
+			}
+		})
+	}
+}

@@ -833,7 +833,7 @@ func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.Te
 	}
 	if r.learning() {
 		o.request = testRequestOf(run, tc, keployPath)
-	} else if provenswitch.ExactMatching() && tc != nil {
+	} else if exact && tc != nil {
 		o.openRequest = testRequestOf(run, tc, keployPath)
 	}
 	return o

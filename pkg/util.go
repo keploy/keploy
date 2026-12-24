@@ -4460,6 +4460,21 @@ type ExactStoreAckReader interface {
 	AgentStoreMocksExactAck() bool
 }
 
+// ConcurrentServingReader is an optional extension of the instrumentation a
+// replay talks to the agent through: whether the agent's last StoreMocks
+// answer advertised concurrent/omitted-test candidate serving
+// (models.ExactConcurrentHeader).
+type ConcurrentServingReader interface {
+	ServesConcurrent() bool
+}
+
+// TestVariablesReader is an optional extension of the instrumentation a replay
+// talks to the agent through: reads back the variable bindings recorded by the
+// agent for the active test case.
+type TestVariablesReader interface {
+	TestVariables(ctx context.Context) ([]models.VariableBinding, error)
+}
+
 // AgentVersionOf is the keploy version instr's agent named in its last answer
 // (AgentVersionReader): "" where it named none, or instr cannot say.
 func AgentVersionOf(instr any) string {

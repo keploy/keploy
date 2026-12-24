@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,7 +60,7 @@ func TestResolveMockReplayExactMatching(t *testing.T) {
 		if got {
 			t.Fatal("exactMatching = true for old agent, want false")
 		}
-		entries := logs.FilterMessage("agent did not advertise exact serving; running mock replay on the released legacy path").All()
+		entries := logs.FilterMessage("The keploy agent is older than this keploy, so calls were matched as in the earlier release. Update the agent to get strict matching.").All()
 		if len(entries) != 1 || entries[0].Level != zap.WarnLevel {
 			t.Fatalf("got %d WARN entries, want 1: %+v", len(entries), entries)
 		}
@@ -85,6 +86,9 @@ func TestResolveMockReplayExactMatching(t *testing.T) {
 		got, err := m.resolveMockReplayExactMatching(context.Background(), "set-0")
 		if !errors.Is(err, context.DeadlineExceeded) || got {
 			t.Fatalf("got = (%v, %v), want (false, DeadlineExceeded)", got, err)
+		}
+		if !strings.Contains(err.Error(), "stopping the run") {
+			t.Fatalf("err = %q, want \"stopping the run\"", err.Error())
 		}
 		if p.probes != mockReplayExactProbeMaxAttempts {
 			t.Fatalf("probes = %d, want %d", p.probes, mockReplayExactProbeMaxAttempts)

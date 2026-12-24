@@ -3886,19 +3886,18 @@ func (m *mockService) resolveMockReplayExactMatching(ctx context.Context, mockSe
 			}
 		}
 		if probeErr != nil {
-			return false, fmt.Errorf("agent exact-serving health probe failed for mock set %q after %d attempts: %w", mockSet, attempts, probeErr)
+			return false, fmt.Errorf("agent exact-serving health probe failed for mock set %q after %d attempts; stopping the run: %w", mockSet, attempts, probeErr)
 		}
 	}
 	if supported {
 		return true, nil
 	}
-	if agentVer == "" {
-		agentVer = "unknown"
-	}
 	if m.logger != nil {
-		m.logger.Warn("agent did not advertise exact serving; running mock replay on the released legacy path",
-			zap.String("mock-set", mockSet),
-			zap.String("agent_version", agentVer))
+		fields := []zap.Field{zap.String("mock-set", mockSet)}
+		if agentVer != "" {
+			fields = append(fields, zap.String("agent_version", agentVer))
+		}
+		m.logger.Warn("The keploy agent is older than this keploy, so calls were matched as in the earlier release. Update the agent to get strict matching.", fields...)
 	}
 	return false, nil
 }

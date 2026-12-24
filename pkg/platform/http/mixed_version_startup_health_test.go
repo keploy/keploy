@@ -9,6 +9,7 @@ import (
 
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -24,6 +25,9 @@ func TestWaitForAgentCapturesConsumeOnceStartupHealth(t *testing.T) {
 		}
 		w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
 		w.Header().Set(models.AgentVersionHeader, "v3.13.24")
+		if provenswitch.On() {
+			w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`"OK"`))
 	}))

@@ -74,7 +74,7 @@ func (s *stubExactProber) TakeStartupHealth() http.Header {
 // TestResolveExactServingForSet_AllDecisionsAndLogLines verifies:
 // (1) real v3.13.23 (omits X-Keploy-Exact-Serving and X-Keploy-Agent-Version on
 //
-//	/health) -> legacy path + one WARN log with agent_version="unknown"
+//	/health) -> legacy path + one WARN log (omitting empty agent_version)
 //
 // (2) downgrade v3.13.24 -> real v3.13.23 (healthHdr or probe) NEVER leaks
 //
@@ -128,7 +128,7 @@ func TestResolveExactServingForSet_AllDecisionsAndLogLines(t *testing.T) {
 		if r.learning() {
 			t.Fatal("learning = true, want false")
 		}
-		// failTestsWithMissesWith must NOT fail a passed test on legacy path.
+		// failTestsWithMissesForPlanWith must NOT fail a passed test on legacy path.
 		res := []models.TestResult{{
 			TestCaseID: "test-1",
 			Status:     models.TestStatusPassed,
@@ -137,8 +137,8 @@ func TestResolveExactServingForSet_AllDecisionsAndLogLines(t *testing.T) {
 				ClosestMock: "mock-1", MatchPhase: models.MatchPhaseBody, Kind: models.MissInTest,
 			}}},
 		}}
-		if failed := failTestsWithMissesWith(res, r.exactMatchingForSet()); len(failed) != 0 || res[0].Status != models.TestStatusPassed {
-			t.Fatalf("legacy failTestsWithMissesWith failed=%v status=%s; want empty/PASSED", failed, res[0].Status)
+		if failed := failTestsWithMissesForPlanWith(nil, res, nil, nil, nil, r.exactMatchingForSet()); len(failed) != 0 || res[0].Status != models.TestStatusPassed {
+			t.Fatalf("legacy failTestsWithMissesForPlanWith failed=%v status=%s; want empty/PASSED", failed, res[0].Status)
 		}
 		// openingOf / testVariables must produce no exact vars/request and skip
 		// variableReader on the legacy path (even when captures are present).
@@ -156,7 +156,7 @@ func TestResolveExactServingForSet_AllDecisionsAndLogLines(t *testing.T) {
 			t.Fatalf("legacy testVariables = (%v, %v, %q), want nil/nil/empty", bound, fails, unjudged)
 		}
 
-		entries := logs.FilterMessage("agent did not advertise exact serving; running this test set on the released legacy path").All()
+		entries := logs.FilterMessage(exactLegacyNotice).All()
 		if len(entries) != 1 {
 			t.Fatalf("got %d legacy log entries, want 1", len(entries))
 		}
@@ -164,11 +164,41 @@ func TestResolveExactServingForSet_AllDecisionsAndLogLines(t *testing.T) {
 			t.Fatalf("legacy log level = %s, want WARN", entries[0].Level)
 		}
 		ctxMap := entries[0].ContextMap()
-		if ctxMap["test_set"] != "test-set-0" || ctxMap["agent_version"] != "unknown" || ctxMap["agent_uri"] == "" {
+		if ctxMap["test_set"] != "test-set-0" || ctxMap["agent_uri"] == "" {
 			t.Fatalf("unexpected log fields: %v", ctxMap)
 		}
-		if w := r.exactLegacyWarning(); !strings.Contains(w, "test-set-0") || !strings.Contains(w, models.ExactServingAckHeader) {
-			t.Fatalf("exactLegacyWarning = %q, want warning naming test-set-0 and header", w)
+		if _, hasVer := ctxMap["agent_version"]; hasVer {
+			t.Fatalf("unexpected agent_version field when agent sent no version: %v", ctxMap)
+		}
+		if w := r.exactLegacyWarning(); w != exactLegacyNotice {
+			t.Fatalf("exactLegacyWarning = %q, want %q", w, exactLegacyNotice)
+		}
+		// Second legacy set in the same run must stay on the legacy path
+		// WITHOUT repeating the WARN log or CaptureWarning.
+		r.resetExactForSet()
+		if err := r.resolveExactServingForSet(context.Background(), "test-set-1", nil); err != nil {
+			t.Fatalf("resolveExactServingForSet(test-set-1) err = %v", err)
+		}
+		if r.exactMatchingForSet() {
+			t.Fatal("exactMatchingForSet = true on second legacy set, want false")
+		}
+		if got := len(logs.FilterMessage(exactLegacyNotice).All()); got != 1 {
+			t.Fatalf("legacy notice logged %d times in one run, want 1", got)
+		}
+		if w := r.exactLegacyWarning(); w != "" {
+			t.Fatalf("second legacy set exactLegacyWarning = %q, want empty (once per run)", w)
+		}
+		// A new run resets the notice latch and emits once again.
+		r.resetExactRunNotice()
+		r.resetExactForSet()
+		if err := r.resolveExactServingForSet(context.Background(), "test-set-2", nil); err != nil {
+			t.Fatalf("resolveExactServingForSet(test-set-2) err = %v", err)
+		}
+		if got := len(logs.FilterMessage(exactLegacyNotice).All()); got != 2 {
+			t.Fatalf("legacy notice after new run logged %d times, want 2", got)
+		}
+		if w := r.exactLegacyWarning(); w != exactLegacyNotice {
+			t.Fatalf("new run exactLegacyWarning = %q, want %q", w, exactLegacyNotice)
 		}
 	})
 
@@ -180,13 +210,16 @@ func TestResolveExactServingForSet_AllDecisionsAndLogLines(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("resolveExactServingForSet err = %v, want DeadlineExceeded", err)
 		}
+		if !strings.Contains(err.Error(), "stopping the run") {
+			t.Fatalf("resolveExactServingForSet err = %q, want mention of stopping the run", err.Error())
+		}
 		if p.probes != exactProbeMaxAttempts {
 			t.Fatalf("probes = %d, want %d retries", p.probes, exactProbeMaxAttempts)
 		}
 		if !r.exactMatchingForSet() {
 			t.Fatal("probe error must NOT flip exactMatchingForSet to false")
 		}
-		entries := logs.FilterMessage("agent exact-serving health probe failed; stopping test set as not judged instead of falling back leniently").All()
+		entries := logs.FilterMessage("agent exact-serving health probe failed; stopping the run instead of falling back to legacy matching").All()
 		if len(entries) != 1 || entries[0].Level != zap.ErrorLevel {
 			t.Fatalf("got %d ERROR log entries, want 1: %+v", len(entries), entries)
 		}
@@ -252,8 +285,11 @@ func TestResolveExactServingForSet_AllDecisionsAndLogLines(t *testing.T) {
 		if p.probes != 0 {
 			t.Fatalf("SupportsExactServing called %d times when healthHdr was provided, want 0", p.probes)
 		}
-		if logs.Len() != 1 || logs.All()[0].Level != zap.WarnLevel || logs.All()[0].ContextMap()["agent_version"] != "unknown" {
-			t.Fatalf("unexpected log entries (must be WARN + unknown, not stale v3.13.24): %v", logs.All())
+		if logs.Len() != 1 || logs.All()[0].Level != zap.WarnLevel || logs.All()[0].Message != exactLegacyNotice {
+			t.Fatalf("unexpected log entries (must be plain WARN notice): %v", logs.All())
+		}
+		if _, hasVer := logs.All()[0].ContextMap()["agent_version"]; hasVer {
+			t.Fatalf("unexpected stale agent_version field on real v3.13.23 healthHdr: %v", logs.All()[0].ContextMap())
 		}
 
 		// Strict header from AgentHealthTickerWithAnswer: switches back to true with zero probes.
@@ -407,6 +443,8 @@ type wireCapture struct {
 	outgoingReqs         []models.OutgoingOptions
 	filterParams         []models.MockFilterParams
 	mockErrors           []models.UnmatchedCall
+	mockErrorsOnCall     func(callNum int) []models.UnmatchedCall
+	mockErrorsCalls      int
 	advertise            bool
 	storeMocksAck        bool
 	storeMocksConcurrent bool
@@ -447,6 +485,9 @@ func (c *wireCapture) handler() http.Handler {
 			}
 			if advertise {
 				w.Header().Set(models.ExactServingAckHeader, models.ExactServingAckV1)
+			}
+			if provenswitch.On() {
+				w.Header().Set(provenswitch.HealthHeader, provenswitch.State())
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
@@ -524,8 +565,14 @@ func (c *wireCapture) handler() http.Handler {
 
 		case "/agent/mockerrors":
 			c.mu.Lock()
+			c.mockErrorsCalls++
+			callNum := c.mockErrorsCalls
+			fn := c.mockErrorsOnCall
 			errs := append([]models.UnmatchedCall(nil), c.mockErrors...)
 			c.mu.Unlock()
+			if fn != nil {
+				errs = fn(callNum)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(errs)
@@ -629,6 +676,8 @@ func TestMixedVersionLegacyAgent_ByteIdenticalToReleasedPath(t *testing.T) {
 		ActualSummary: "POST /orders",
 		ClosestMock:   "mock-1",
 		MatchPhase:    models.MatchPhaseBody,
+		Differs:       []string{"body.amount"},
+		FieldDiffs:    []models.MockFieldDiff{{Path: "body.amount", Kind: models.DiffKindValueChanged}},
 		Kind:          models.MissInTest,
 	}}
 
@@ -673,6 +722,8 @@ func TestMixedVersionLegacyAgent_ByteIdenticalToReleasedPath(t *testing.T) {
 			Name:    "mock-1",
 			Spec: models.MockSpec{
 				Metadata:         map[string]string{"type": "mocks"},
+				HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://orders.internal/orders", Body: `{"amount":10}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
 				ReqTimestampMock: t0.Add(100 * time.Millisecond),
 				ResTimestampMock: t0.Add(200 * time.Millisecond),
 			},
@@ -728,8 +779,8 @@ func TestMixedVersionLegacyAgent_ByteIdenticalToReleasedPath(t *testing.T) {
 	}
 
 	// 2. Verdict parity with released v3.13.23 vs strict v3.13.24 on the injected MatchPhaseBody miss:
-	//    - Legacy v3.13.23 does NOT fail passed tests via failTestsWithMissesWith -> all PASSED.
-	//    - Strict v3.13.24 DOES fail tests via failTestsWithMissesWith -> FAILED in final TestReport.Tests.
+	//    - Legacy v3.13.23 does NOT fail passed tests via failTestsWithMissesForPlanWith -> all PASSED.
+	//    - Strict v3.13.24 DOES fail tests via failTestsWithMissesForPlanWith -> FAILED in final TestReport.Tests.
 	if armLegacy.status != models.TestSetStatusPassed {
 		t.Fatalf("legacy arm TestSetStatus = %s, want PASSED (released v3.13.23 verdict)", armLegacy.status)
 	}
@@ -744,10 +795,11 @@ func TestMixedVersionLegacyAgent_ByteIdenticalToReleasedPath(t *testing.T) {
 	if len(armStrict.results) != 2 {
 		t.Fatalf("strict control arm final report test count = %d, want 2", len(armStrict.results))
 	}
-	for _, tr := range armStrict.results {
-		if tr.Status != models.TestStatusFailed {
-			t.Fatalf("strict control arm test %s status = %s, want FAILED (injected MatchPhaseBody miss must fail under strict)", tr.TestCaseID, tr.Status)
-		}
+	if armStrict.status != models.TestSetStatusFailed {
+		t.Fatalf("strict control arm TestSetStatus = %s, want FAILED", armStrict.status)
+	}
+	if armStrict.results[0].Status != models.TestStatusFailed {
+		t.Fatalf("strict control arm test %s status = %s, want FAILED (owned MatchPhaseBody miss must fail under strict)", armStrict.results[0].TestCaseID, armStrict.results[0].Status)
 	}
 
 	// 3. OutgoingOptions.Learn requires provenswitch.On() && exactMatchingForSet()
@@ -759,19 +811,19 @@ func TestMixedVersionLegacyAgent_ByteIdenticalToReleasedPath(t *testing.T) {
 	if len(armStrict.outgoing) != 1 || armStrict.outgoing[0].Learn != wantStrictLearn {
 		t.Fatalf("strict control arm OutgoingOptions = %+v, want 1 call with Learn=%v", armStrict.outgoing, wantStrictLearn)
 	}
-	// Legacy arm must record a CaptureWarnings entry in TestReport; strict arm must not.
+	// Legacy arm must record a plain CaptureWarnings entry in TestReport; strict arm must not.
 	foundLegacyWarn := false
 	for _, w := range armLegacy.captureWarnings {
-		if strings.Contains(w, models.ExactServingAckHeader) && strings.Contains(w, "test-set-0") {
+		if w == exactLegacyNotice {
 			foundLegacyWarn = true
 			break
 		}
 	}
 	if !foundLegacyWarn {
-		t.Fatalf("legacy arm CaptureWarnings = %v, want warning naming %s and test-set-0", armLegacy.captureWarnings, models.ExactServingAckHeader)
+		t.Fatalf("legacy arm CaptureWarnings = %v, want warning %q", armLegacy.captureWarnings, exactLegacyNotice)
 	}
 	for _, w := range armStrict.captureWarnings {
-		if strings.Contains(w, models.ExactServingAckHeader) {
+		if w == exactLegacyNotice {
 			t.Fatalf("strict control arm unexpectedly recorded legacy CaptureWarning: %q", w)
 		}
 	}
@@ -865,11 +917,88 @@ func TestEnsureAgentHoldsStoredMocks_RefusesDowngradedReplacement(t *testing.T) 
 // SupportsExactServing fails first.
 type appExitExactProberInstr struct {
 	*appExitInstr
-	probeErr error
+	probeErr   error
+	failFirstN int
+	probes     int
 }
 
 func (a *appExitExactProberInstr) SupportsExactServing(_ context.Context) (bool, error) {
-	return false, a.probeErr
+	a.probes++
+	if a.probeErr != nil && (a.failFirstN == 0 || a.probes <= a.failFirstN) {
+		return false, a.probeErr
+	}
+	return true, nil
+}
+
+// TestEnsureAgentHoldsStoredMocks_RetriesExactProbeThreeTimes verifies that
+// ensureAgentHoldsStoredMocks uses the same 3-try probe retry policy as
+// resolveExactServingForSet: a transient probe error recovers on retry, and a
+// persistent error tries 3 times and logs/returns that the run stops.
+func TestEnsureAgentHoldsStoredMocks_RetriesExactProbeThreeTimes(t *testing.T) {
+	origDelay := exactProbeRetryDelay
+	exactProbeRetryDelay = time.Millisecond
+	t.Cleanup(func() { exactProbeRetryDelay = origDelay })
+
+	t.Run("persistent probe failure retries 3 times and reports stopping the run", func(t *testing.T) {
+		f := &appExitExactProberInstr{
+			appExitInstr: &appExitInstr{
+				rearmInstr: &rearmInstr{statsErrCalls: 2},
+			},
+			probeErr: errors.New("temporary 503"),
+		}
+		core, logs := observer.New(zap.ErrorLevel)
+		r := &Replayer{
+			logger:           zap.New(core),
+			config:           &config.Config{},
+			instrument:       true,
+			instrumentation:  f,
+			hookImpl:         &rearmHooks{},
+			exactForSetState: 1,
+		}
+		mocks := []*models.Mock{{Version: models.GetVersion(), Kind: models.HTTP, Name: "mock-1"}}
+		err := r.ensureAgentHoldsStoredMocks(
+			context.Background(), "run-1", "test-set-retry",
+			models.OutgoingOptions{}, mocks, nil, nil, true, nil,
+		)
+		if !errors.Is(err, models.ErrExactServingAgentReplaced) || !strings.Contains(err.Error(), "stopping the run") {
+			t.Fatalf("ensureAgentHoldsStoredMocks err = %v, want ErrExactServingAgentReplaced mentioning stopping the run", err)
+		}
+		if f.probes != exactProbeMaxAttempts {
+			t.Fatalf("ensureAgentHoldsStoredMocks probes = %d, want %d", f.probes, exactProbeMaxAttempts)
+		}
+		entries := logs.FilterMessage("replacement agent exact-serving health probe failed; stopping the run instead of falling back to legacy matching").All()
+		if len(entries) != 1 {
+			t.Fatalf("got %d ERROR log entries, want 1: %+v", len(entries), logs.All())
+		}
+	})
+
+	t.Run("transient probe failure recovers on attempt 3 and completes re-registration", func(t *testing.T) {
+		f := &appExitExactProberInstr{
+			appExitInstr: &appExitInstr{
+				rearmInstr: &rearmInstr{statsErrCalls: 2, storeTakesEffect: true},
+			},
+			probeErr:   errors.New("temporary 503"),
+			failFirstN: 2,
+		}
+		r := &Replayer{
+			logger:           zap.NewNop(),
+			config:           &config.Config{},
+			instrument:       true,
+			instrumentation:  f,
+			hookImpl:         &rearmHooks{},
+			exactForSetState: 1,
+		}
+		mocks := []*models.Mock{{Version: models.GetVersion(), Kind: models.HTTP, Name: "mock-1"}}
+		if err := r.ensureAgentHoldsStoredMocks(
+			context.Background(), "run-1", "test-set-retry-ok",
+			models.OutgoingOptions{}, mocks, nil, nil, true, nil,
+		); err != nil {
+			t.Fatalf("ensureAgentHoldsStoredMocks err = %v, want nil after transient recovery", err)
+		}
+		if f.probes != 3 {
+			t.Fatalf("ensureAgentHoldsStoredMocks probes = %d, want 3", f.probes)
+		}
+	})
 }
 
 // TestEnsureAgentHoldsStoredMocks_ReportsAppExitWhenExactProbeFails verifies
@@ -1187,6 +1316,134 @@ func TestRunTestSet_ComposeReplacementByOlderAgentReturnsInternalErrNotJudged(t 
 	}
 }
 
+// TestRunTestSet_K8sProxyWrapperShapeBetweenTestsMissStaysPassed verifies
+// that through the k8s-proxy Instrumentation wrapper shape (which does NOT
+// forward BeginTestErrorCapture or ContinueTestErrorCapture), a refused
+// background call landing between test-1 and test-2 (arriving unmarked with
+// Kind == models.MissOutsideTest and a closest recording) is classified as
+// the set's outside-test call and NEVER fails test-2 or the set.
+// Exercises two distinct hosts/recordings on both strict (v3.13.24) and
+// released legacy (v3.13.23) arms.
+func TestRunTestSet_K8sProxyWrapperShapeBetweenTestsMissStaysPassed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		advertise bool
+		version   string
+	}{
+		{name: "strict_v3.13.24_agent_through_k8s_proxy_wrapper", advertise: true, version: "v3.13.24"},
+		{name: "legacy_v3.13.23_agent_through_k8s_proxy_wrapper", advertise: false, version: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cap := &wireCapture{
+				advertise:   tc.advertise,
+				version:     tc.version,
+				loadedMocks: 2,
+				mockErrorsOnCall: func(callNum int) []models.UnmatchedCall {
+					// test-2's GetMockErrors read receives two unmarked
+					// between-tests refused polls from two hosts (no Between
+					// flag because k8s-proxy does not forward Begin/Continue).
+					if callNum != 2 {
+						return nil
+					}
+					return []models.UnmatchedCall{
+						{
+							Protocol:      "HTTP",
+							Destination:   "poller-a.internal:443",
+							ActualSummary: "GET /poll/status?tenant=a",
+							ClosestMock:   "mock-poll-a",
+							MatchPhase:    models.MatchPhaseBody,
+							FieldDiffs:    []models.MockFieldDiff{{Path: "body.cursor", Kind: models.DiffKindValueChanged}},
+							Kind:          models.MissOutsideTest,
+						},
+						{
+							Protocol:      "HTTP",
+							Destination:   "poller-b.internal:443",
+							ActualSummary: "GET /poll/status?tenant=b",
+							ClosestMock:   "mock-poll-b",
+							MatchPhase:    models.MatchPhaseBody,
+							FieldDiffs:    []models.MockFieldDiff{{Path: "body.cursor", Kind: models.DiffKindValueChanged}},
+							Kind:          models.MissOutsideTest,
+						},
+					}
+				},
+			}
+			srv := httptest.NewServer(cap.handler())
+			defer srv.Close()
+
+			h := newPartialRunHarness(t, 2, 0)
+			h.replayer.config.CommandType = string(utils.DockerCompose)
+			h.replayer.config.Agent.AgentURI = srv.URL + "/agent"
+			client := httpclient.New(zap.NewNop(), nil, h.replayer.config)
+			instr := &wireAgentInstr{prInstr: h.instr, client: client}
+
+			// Confirm the wrapper shape matches k8s-proxy: no Begin/ContinueTestErrorCapture.
+			if _, hasBegin := any(instr).(interface{ BeginTestErrorCapture(context.Context) error }); hasBegin {
+				t.Fatal("test wrapper unexpectedly implements BeginTestErrorCapture")
+			}
+			if _, hasContinue := any(instr).(interface{ ContinueTestErrorCapture(context.Context) error }); hasContinue {
+				t.Fatal("test wrapper unexpectedly implements ContinueTestErrorCapture")
+			}
+			h.mocks.filtered = []*models.Mock{{
+				Version: models.GetVersion(),
+				Kind:    models.HTTP,
+				Name:    "mock-poll-a",
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://poller-a.internal:443/v1/poll"},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			}}
+			h.mappings.exists = true
+			h.mappings.onDisk = map[string][]models.MockEntry{
+				"test-2": {{Name: "mock-poll-a", Kind: string(models.HTTP)}},
+			}
+			h.replayer.instrumentation = instr
+
+			ctx, cancel := context.WithTimeout(context.Background(), prTimeout)
+			defer cancel()
+			status, err := h.replayer.RunTestSet(ctx, "test-set-k8sp-gap", "run-k8sp-gap", false)
+			if err != nil {
+				t.Fatalf("RunTestSet err = %v (status=%s)", err, status)
+			}
+			if provenswitch.On() {
+				if status != models.TestSetStatusFailed {
+					t.Fatalf("RunTestSet status = %s, want FAILED under KEPLOY_PROVEN=1 for between-tests miss", status)
+				}
+			} else if status != models.TestSetStatusPassed {
+				t.Fatalf("RunTestSet status = %s, want PASSED", status)
+			}
+
+			results, err := h.report.GetTestCaseResults(ctx, "run-k8sp-gap", "test-set-k8sp-gap")
+			if err != nil {
+				t.Fatalf("GetTestCaseResults err = %v", err)
+			}
+			byID := make(map[string]models.TestResult, len(results))
+			for _, res := range results {
+				byID[res.TestCaseID] = res
+			}
+			if byID["test-1"].Status != models.TestStatusPassed {
+				t.Fatalf("test-1 status = %s, want PASSED (result=%+v)", byID["test-1"].Status, byID["test-1"])
+			}
+			if byID["test-2"].Status != models.TestStatusPassed {
+				t.Fatalf("test-2 status = %s, want PASSED (unmatched=%+v)", byID["test-2"].Status, byID["test-2"].FailureInfo.UnmatchedCalls)
+			}
+			if len(byID["test-2"].FailureInfo.UnmatchedCalls) != 0 {
+				t.Fatalf("test-2 own UnmatchedCalls = %+v, want 0 (between-tests MissOutsideTest must belong to the set)", byID["test-2"].FailureInfo.UnmatchedCalls)
+			}
+			if provenswitch.On() {
+				failing := h.replayer.setCalls.failing()
+				if len(failing) != 2 {
+					t.Fatalf("setCalls.failing() = %d (%+v), want 2 under KEPLOY_PROVEN=1", len(failing), failing)
+				}
+			} else {
+				outside := h.replayer.setCalls.outside(false)
+				if len(outside) != 2 {
+					t.Fatalf("outside-test calls = %d (%+v), want 2 listed for the set", len(outside), outside)
+				}
+			}
+		})
+	}
+}
+
 type composeReplaceTriggerInstr struct {
 	*wireAgentInstr
 	onReady func()
@@ -1223,6 +1480,11 @@ func TestAllReplayExactMatchingSitesReadPerSetDecision(t *testing.T) {
 		"pkg/service/replay/concurrent_shares.go": {
 			"settleShares":       true,
 			"annotateConcurrent": true,
+		},
+		// PushScopeTableWithBackground is called only on mock-replay / standalone
+		// scope push (guarded in pkg/provenswitch/exact_matching_guard_test.go).
+		"pkg/platform/http/agent.go": {
+			"PushScopeTableWithBackground": true,
 		},
 	}
 	forbiddenWrappers := map[string]string{
