@@ -1725,3 +1725,13 @@ func keployTestMappingsDiffer(fileTests, windowTests map[string][]models.MockEnt
 	}
 	return false
 }
+
+// piiMaskedStrictNotice returns the set-level report notice emitted when at
+// least one test in the set was served an answer carrying PII-masked personal
+// data under strict matching.
+func (r *Replayer) piiMaskedStrictNotice(served bool) string {
+	if !served || !r.exactMatchingForSet() {
+		return ""
+	}
+	return models.PIIMaskedStrictNotice
+}

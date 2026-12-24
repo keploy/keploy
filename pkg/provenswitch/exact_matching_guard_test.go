@@ -23,6 +23,7 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/agent/proxy/diskmocks.go":                          true,
 	"pkg/agent/proxy/exact.go":                              true,
 	"pkg/agent/proxy/exact_background.go":                   true,
+	"pkg/agent/proxy/exact_round.go":                        true,
 	"pkg/agent/proxy/integrations/dynamicval_options.go":    true,
 	"pkg/agent/proxy/integrations/exact.go":                 true,
 	"pkg/agent/proxy/integrations/generic/framing.go":       true,

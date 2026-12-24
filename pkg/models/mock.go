@@ -1410,6 +1410,11 @@ type MockState struct {
 	// window's test, and kept from the prune whatever the running test's
 	// verdict — instead of to the test that happened to be running.
 	CarryOver bool `json:"carryOver,omitempty"`
+	// PIIMaskedRelaxed is true when serving this mock relaxed strict request
+	// matching for the open test (so RunTestSet emits the set-level notice once
+	// per set iff at least one test was actually relaxed). Sticky-OR across
+	// multiple serves within one drain; never carried across drains.
+	PIIMaskedRelaxed bool `json:"piiMaskedRelaxed,omitempty"`
 	// DataPlane says the mock is a test mock (not Mock.IsProtocolPhase)
 	// though its Type says otherwise: a Generic exchange its recorder stated
 	// per-test keeps the type "config". Under the proven switch its

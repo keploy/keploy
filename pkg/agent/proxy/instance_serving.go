@@ -317,6 +317,33 @@ func (p *Proxy) setScopedSuiteOnManagers(on bool) {
 	s.mu.RUnlock()
 }
 
+func (p *Proxy) clearWorkerPIIRelaxedOnManagers(scope string) {
+	if scope == "" {
+		return
+	}
+	if m := p.getMockManager(); m != nil {
+		m.clearWorkerPIIRelaxed(scope)
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.clearWorkerPIIRelaxed(scope)
+	}
+	s.mu.RUnlock()
+}
+
+func (p *Proxy) clearAllWorkerPIIRelaxedOnManagers() {
+	if m := p.getMockManager(); m != nil {
+		m.clearAllWorkerPIIRelaxed()
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.clearAllWorkerPIIRelaxed()
+	}
+	s.mu.RUnlock()
+}
+
 // totalConsumed returns the total mocks served across the run's mock manager
 // and every live or retired test worker manager in the current replay session.
 func (p *Proxy) totalConsumed() int {

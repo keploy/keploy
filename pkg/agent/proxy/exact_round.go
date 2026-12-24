@@ -1166,40 +1166,40 @@ func (s *roundScope) DeleteFilteredMock(mock models.Mock) bool {
 	return s.deleteFilteredMock(mock, &s.g)
 }
 
-func (s *roundScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return s.MockManager.deleteFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+func (s *roundScope) deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return s.deleteFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
 }
 
 func (s *roundScope) DeleteUnFilteredMock(mock models.Mock) bool {
 	return s.deleteUnFilteredMock(mock, &s.g)
 }
 
-func (s *roundScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return s.MockManager.deleteUnFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+func (s *roundScope) deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return s.deleteUnFilteredMockWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
 }
 
 func (s *roundScope) DeleteStartupMock(mock models.Mock) bool {
 	return s.deleteStartupMock(mock, &s.g, true)
 }
 
-func (s *roundScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return s.MockManager.deleteStartupMockWithTrack(mock, &s.g, true, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+func (s *roundScope) deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return s.deleteStartupMockWithTrack(mock, &s.g, true, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
 }
 
 func (s *roundScope) UpdateUnFilteredMock(old, new *models.Mock) bool {
 	return s.updateUnFilteredMock(old, new, &s.g)
 }
 
-func (s *roundScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool) bool {
-	return s.MockManager.updateUnFilteredMockWithTrack(old, new, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+func (s *roundScope) updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return s.updateUnFilteredMockWithTrack(old, new, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
 }
 
 func (s *roundScope) MarkMockAsUsed(mock models.Mock) bool {
 	return s.markMockAsUsed(mock, &s.g)
 }
 
-func (s *roundScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool) bool {
-	return s.MockManager.markMockAsUsedWithTrack(mock, &s.g, outside && (suiteScoped || s.MockManager.exact.scopedSuite.Load()))
+func (s *roundScope) markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool {
+	return s.markMockAsUsedWithTrack(mock, &s.g, outside && (suiteScoped || s.exact.scopedSuite.Load()), mode)
 }
 
 var (
@@ -1427,6 +1427,28 @@ func (h *heldScope) IsTestWindowActive() bool {
 		return v.test != ""
 	}
 	return h.MockManager.IsTestWindowActive()
+}
+
+// ExactMatchingSuppressed reports whether exact request matching has been
+// relaxed in the view h reads in (h.readView), rather than the live view on
+// the underlying MockManager. Once the staging moves, h fails closed (false).
+func (h *heldScope) ExactMatchingSuppressed() bool {
+	if h.g.at.Epoch != 0 && h.moved() {
+		return false
+	}
+	if v := h.readView(); v != nil {
+		return v.piiMaskedServed.Load()
+	}
+	return h.MockManager.ExactMatchingSuppressed()
+}
+
+// ExactMatchingArmed reports whether exact request matching is armed in h's
+// held view (respecting h.ExactMatchingSuppressed rather than the live view).
+func (h *heldScope) ExactMatchingArmed() bool {
+	if h.ExactMatchingSuppressed() {
+		return false
+	}
+	return h.readView() != nil || h.exact.matching.Load()
 }
 
 // restaged reports whether a read or a consume door of h found the staging
