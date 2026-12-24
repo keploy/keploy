@@ -14,19 +14,34 @@ const (
 	// PIIFieldsMetadataKey is the Spec.Metadata key listing comma-separated
 	// masked field labels ("kind: path" or "path") for a recording.
 	PIIFieldsMetadataKey = "keployPIIFields"
+	// RedactionMetadataKey is the Spec.Metadata key set by enterprise secret
+	// redaction stamps.
+	RedactionMetadataKey = "keployRedaction"
 )
 
 // MaskedValueRemasker deterministically re-masks a live value using the
-// recording's masking configuration (e.g. keyed PII HMAC or legacy redactor)
-// when available at replay time. Returning ok=false means masking cannot be
-// repeated for this recording/field (for example, the record-time key is absent
-// in CI), allowing MatchMaskedValue to fall back to strict form checking.
+// recording's masking configuration (e.g. keyed PII HMAC or unkeyed legacy
+// obfuscator) when available at replay time. Returning ok=false means masking
+// cannot be repeated for this recording/field (for example, the record-time
+// key is absent in cloud replay), allowing Match to fall back to detector +
+// strict form checking on provably masked recordings.
 type MaskedValueRemasker func(m *models.Mock, fieldPath, kind, liveVal string) (masked string, ok bool)
 
-var registeredRemasker atomic.Pointer[MaskedValueRemasker]
+// MaskedValueDetector reports whether the record-time masker would have masked
+// liveVal at fieldPath on a provably masked recording when deterministic
+// re-masking is unavailable (for example, when a keyed PII key is absent at
+// replay). It returns the matched kind label and true only when liveVal at
+// fieldPath would have been masked at record time.
+type MaskedValueDetector func(m *models.Mock, fieldPath, recordedVal, liveVal string) (kind string, ok bool)
+
+var (
+	registeredRemasker atomic.Pointer[MaskedValueRemasker]
+	registeredDetector atomic.Pointer[MaskedValueDetector]
+	maskedWorkCounter  atomic.Int64
+)
 
 // RegisterMaskedValueRemasker installs (or clears, when fn is nil) the
-// process-wide deterministic re-masker used by MatchMaskedValue step (b).
+// process-wide deterministic re-masker used by MaskedValueMatcher.
 func RegisterMaskedValueRemasker(fn MaskedValueRemasker) {
 	if fn == nil {
 		registeredRemasker.Store(nil)
@@ -35,45 +50,120 @@ func RegisterMaskedValueRemasker(fn MaskedValueRemasker) {
 	registeredRemasker.Store(&fn)
 }
 
+// RegisterMaskedValueDetector installs (or clears, when fn is nil) the
+// process-wide record-time detector fallback used by MaskedValueMatcher when
+// deterministic re-masking is unavailable on provably masked recordings.
+func RegisterMaskedValueDetector(fn MaskedValueDetector) {
+	if fn == nil {
+		registeredDetector.Store(nil)
+		return
+	}
+	registeredDetector.Store(&fn)
+}
+
+// MaskedValueWorkCount returns the cumulative number of differing-leaf masked
+// value checks performed after an exact lookup miss.
+func MaskedValueWorkCount() int64 {
+	return maskedWorkCounter.Load()
+}
+
+// ResetMaskedValueWorkCount resets the differing-leaf work counter (tests).
+func ResetMaskedValueWorkCount() {
+	maskedWorkCounter.Store(0)
+}
+
+// HasProvenMasks reports whether m carries explicit proof that record-time
+// masking ran on it (Mock.Noise entries, PII stamp/fields, or redaction stamp).
+func HasProvenMasks(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	if len(m.Noise) > 0 {
+		return true
+	}
+	md := m.Spec.Metadata
+	return md[PIIMetadataKey] != "" || md[PIIFieldsMetadataKey] != "" || md[RedactionMetadataKey] != ""
+}
+
+// IsLegacyMaskedRecording reports whether m was produced by an older
+// PII-masking version (carries a keployPII stamp with no Mock.Noise entries).
+// Newer versions record every masked value in Mock.Noise and no longer mask
+// map keys or MongoDB query controls, so legacy map-key / truncated-field
+// rules never activate on modern recordings.
+func IsLegacyMaskedRecording(m *models.Mock) bool {
+	return m != nil && m.Spec.Metadata[PIIMetadataKey] != "" && len(m.Noise) == 0
+}
+
+// SameMaskedMapKey reports whether an unmatched recorded object key recKey
+// and an unmatched live object key liveKey can be paired 1:1 on a legacy
+// masked recording: same byte length, exact same separator positions, exact
+// same per-byte character classes, and at least one ASCII letter (e.g.
+// "yeo_ys" <-> "app_id", "jkyiikh_hj" <-> "session_id"). Operator keys
+// ("$...") and reserved "_id" are never paired.
+func SameMaskedMapKey(recKey, liveKey string) bool {
+	if len(recKey) < 2 || len(recKey) != len(liveKey) || recKey == liveKey {
+		return false
+	}
+	if recKey[0] == '$' || liveKey[0] == '$' || recKey == "_id" || liveKey == "_id" {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(recKey); i++ {
+		if (recKey[i] >= 'a' && recKey[i] <= 'z') || (recKey[i] >= 'A' && recKey[i] <= 'Z') {
+			hasLetter = true
+			break
+		}
+	}
+	if !hasLetter {
+		return false
+	}
+	return SameMaskedFormForKind("", recKey, liveKey)
+}
+
 // MaskedMatchResult describes the outcome of comparing one recorded scalar
 // value against a live scalar value under the shared masked-value policy.
 type MaskedMatchResult struct {
 	// Matched reports whether the live value satisfies the recorded value.
 	Matched bool
-	// Masked reports whether the field/value was explicitly listed as masked
-	// for this recording (Mock.Noise or Spec.Metadata["keployPIIFields"]).
+	// Masked reports whether the field/value was recognized as masked for this
+	// recording (via deterministic re-mask, Mock.Noise, keployPIIFields, or
+	// record-time detector on a provably masked recording).
 	Masked bool
-	// UsedRemask reports that deterministic re-masking (step b) decided the
-	// result (whether Matched is true or false).
+	// UsedRemask reports that deterministic re-masking decided the result
+	// (whether Matched is true or false). Equal remask is an exact match with
+	// no notice.
 	UsedRemask bool
 	// UsedFormFallback reports that deterministic re-masking was unavailable
-	// and step (c) matched by strict byte-length, class, and punctuation form.
-	// Callers should emit one notice per test set when this path serves a call.
+	// and strict form equivalence matched on a provably masked recording.
+	// Callers must require an unambiguous single candidate and emit at most one
+	// notice per test set.
 	UsedFormFallback bool
-	// Kind is the PII kind label from keployPIIFields when matched via PII
-	// metadata, or "noise" when matched via Mock.Noise.
+	// Kind is the PII/mask kind label when matched via PII metadata or detector,
+	// or "noise" when matched via Mock.Noise.
 	Kind string
 }
 
 type piiFieldEntry struct {
 	kind string
-	path string // lowercased
+	path string // lowercased, normalized
 	leaf string // lowercased last dot-segment
 }
 
 // MaskedValueMatcher caches parsed Mock.Noise regexes and Spec.Metadata
 // keployPIIFields entries for a single recording so callers can compare many
-// leaves without recompiling regexes or resplitting metadata.
+// differing leaves without recompiling regexes or resplitting metadata.
 type MaskedValueMatcher struct {
-	mock      *models.Mock
-	nc        *util.NoiseChecker
-	piiFields []piiFieldEntry
-	remask    MaskedValueRemasker
+	mock           *models.Mock
+	nc             *util.NoiseChecker
+	piiFields      []piiFieldEntry
+	hasProvenMasks bool
+	remask         MaskedValueRemasker
+	detector       MaskedValueDetector
 }
 
-// NewMaskedValueMatcher builds a per-recording matcher for m. If m lists no
-// Mock.Noise entries and no Spec.Metadata["keployPIIFields"] entries, it
-// returns nil so callers pay zero overhead on unmasked recordings.
+// NewMaskedValueMatcher builds a per-recording matcher for m. It returns nil
+// when m carries no proven mask metadata and no process-wide remasker is
+// installed, so callers pay zero overhead on plain unmasked recordings.
 func NewMaskedValueMatcher(m *models.Mock) *MaskedValueMatcher {
 	return NewMaskedValueMatcherWithRemasker(m, nil)
 }
@@ -85,39 +175,49 @@ func NewMaskedValueMatcherWithRemasker(m *models.Mock, remask MaskedValueRemaske
 	if m == nil {
 		return nil
 	}
-	var nc *util.NoiseChecker
-	if len(m.Noise) > 0 {
-		nc = util.NewNoiseChecker(m.Noise)
-	}
-	piiEntries := parsePIIFields(m.Spec.Metadata[PIIFieldsMetadataKey])
-	if nc == nil && len(piiEntries) == 0 {
-		return nil
-	}
 	if remask == nil {
 		if p := registeredRemasker.Load(); p != nil {
 			remask = *p
 		}
 	}
+	var det MaskedValueDetector
+	if p := registeredDetector.Load(); p != nil {
+		det = *p
+	}
+	var nc *util.NoiseChecker
+	if len(m.Noise) > 0 {
+		nc = util.NewNoiseChecker(m.Noise)
+	}
+	piiEntries := parsePIIFields(m.Spec.Metadata[PIIFieldsMetadataKey])
+	proven := HasProvenMasks(m)
+	if !proven && remask == nil {
+		return nil
+	}
 	return &MaskedValueMatcher{
-		mock:      m,
-		nc:        nc,
-		piiFields: piiEntries,
-		remask:    remask,
+		mock:           m,
+		nc:             nc,
+		piiFields:      piiEntries,
+		hasProvenMasks: proven,
+		remask:         remask,
+		detector:       det,
 	}
 }
 
 // Match compares recordedVal and liveVal at fieldPath in exact ruling order:
 //
-//	(a) recordedVal == liveVal -> match (unmasked).
-//	(b) Field/value is listed as masked for THIS recording (Mock.Noise or
-//	    keployPIIFields): if deterministic re-masking is available, re-mask
-//	    liveVal and require exact equality (mismatch is a hard refusal).
-//	(c) Only when deterministic re-masking cannot run: require strict form
-//	    equivalence (same byte length, character classes, separator positions,
-//	    and preserved domain TLD suffix).
+//	(a) recordedVal == liveVal -> exact match (unmasked, no notice).
+//	(b) Deterministic re-masking (when available): run the same record-time
+//	    masking on liveVal at fieldPath and compare to recordedVal. Equal is an
+//	    exact match with no notice, whether the field was listed or not. If the
+//	    field is listed and deterministic re-masking ran and disagreed, refuse
+//	    hard (never fall back to form matching).
+//	(c) Only when deterministic re-masking cannot run (e.g. key unavailable at
+//	    replay) AND this recording provably contains masks: allow strict form
+//	    matching ONLY if the field/value is explicitly listed (Mock.Noise or
+//	    keployPIIFields) OR the registered record-time detector confirms
+//	    liveVal at fieldPath would have been masked at record time.
 //
-// A field not listed for THIS recording is NEVER excused regardless of how
-// obfuscated its value looks.
+// An unmasked recording never matches differing values via form fallback.
 func (mm *MaskedValueMatcher) Match(fieldPath, recordedVal, liveVal string) MaskedMatchResult {
 	if recordedVal == liveVal {
 		return MaskedMatchResult{Matched: true}
@@ -125,21 +225,63 @@ func (mm *MaskedValueMatcher) Match(fieldPath, recordedVal, liveVal string) Mask
 	if mm == nil {
 		return MaskedMatchResult{}
 	}
+	maskedWorkCounter.Add(1)
+
 	kind, listed := mm.listedAsMasked(fieldPath, recordedVal)
-	if !listed {
-		return MaskedMatchResult{}
-	}
+
+	// Step (b): deterministic re-masking runs first (whether listed or not).
 	if mm.remask != nil {
 		if maskedLive, ok := mm.remask(mm.mock, fieldPath, kind, liveVal); ok {
+			if maskedLive == recordedVal {
+				return MaskedMatchResult{
+					Matched:    true,
+					Masked:     true,
+					UsedRemask: true,
+					Kind:       kind,
+				}
+			}
+			// Listed field disagreed under deterministic re-masking -> hard refusal.
+			if listed {
+				return MaskedMatchResult{
+					Matched:    false,
+					Masked:     true,
+					UsedRemask: true,
+					Kind:       kind,
+				}
+			}
+			// Unlisted field disagreed under deterministic re-masking -> refuse.
 			return MaskedMatchResult{
-				Matched:    maskedLive == recordedVal,
-				Masked:     true,
+				Matched:    false,
+				Masked:     false,
 				UsedRemask: true,
 				Kind:       kind,
 			}
 		}
 	}
-	if SameMaskedForm(recordedVal, liveVal) {
+
+	// Step (c): key unavailable / remask declined -> only provably masked
+	// recordings may use listed or detector-confirmed strict form fallback.
+	if !mm.hasProvenMasks {
+		return MaskedMatchResult{}
+	}
+	if !listed {
+		if mm.detector != nil {
+			if detKind, ok := mm.detector(mm.mock, fieldPath, recordedVal, liveVal); ok {
+				kind = detKind
+				listed = true
+			}
+		}
+		if !listed {
+			if legacyKind, ok := mm.legacyPIIFieldFallback(fieldPath, recordedVal, liveVal); ok {
+				kind = legacyKind
+				listed = true
+			}
+		}
+	}
+	if !listed {
+		return MaskedMatchResult{}
+	}
+	if SameMaskedFormForKind(kind, recordedVal, liveVal) {
 		return MaskedMatchResult{
 			Matched:          true,
 			Masked:           true,
@@ -168,7 +310,7 @@ func MatchMaskedValue(m *models.Mock, fieldPath, recordedVal, liveVal string) Ma
 }
 
 // IsFieldListed reports whether fieldPath or recordedVal is explicitly listed
-// as masked for this recording in Mock.Noise or Spec.Metadata["keployPIIFields"].
+// as masked for this recording in Spec.Metadata["keployPIIFields"] or Mock.Noise.
 func (mm *MaskedValueMatcher) IsFieldListed(fieldPath, recordedVal string) bool {
 	if mm == nil {
 		return false
@@ -177,41 +319,217 @@ func (mm *MaskedValueMatcher) IsFieldListed(fieldPath, recordedVal string) bool 
 	return ok
 }
 
+// listedAsMasked checks keployPIIFields BEFORE Mock.Noise so concrete PII kind
+// labels ("email", "phone", "custom", etc.) are preserved instead of being
+// shadowed by the generic "noise" label.
 func (mm *MaskedValueMatcher) listedAsMasked(fieldPath, recordedVal string) (string, bool) {
+	if len(mm.piiFields) > 0 && fieldPath != "" {
+		norm := normalizeMaskedFieldPath(fieldPath)
+		leaf := lastPathSegment(norm)
+		isControl := isMongoQueryControlPath(norm)
+		for _, entry := range mm.piiFields {
+			if entry.path == "" {
+				continue
+			}
+			if entry.path == norm {
+				return entry.kind, true
+			}
+			// Dotted/nested path in keployPIIFields (e.g. "filter.name",
+			// "projection.name", "q.name", "indexes[].name"): matches canonical
+			// paths carrying outer envelopes ("cmd.filter.name",
+			// "docs.msgs[].q.name").
+			if strings.Contains(entry.path, ".") {
+				if strings.HasSuffix(norm, "."+entry.path) {
+					return entry.kind, true
+				}
+				if strings.HasPrefix(entry.path, "[].") && strings.HasSuffix(norm, entry.path) {
+					return entry.kind, true
+				}
+				continue
+			}
+			// Bare single-segment field name (no dot in entry.path, e.g. "name"):
+			// never allow a bare name to excuse nested MongoDB query-control
+			// paths like projection.name or sort.name, and restrict to root or
+			// direct query/document leaf positions.
+			if !isControl && entry.leaf == leaf && leaf != "" && isDirectBareFieldPath(norm, entry.leaf) {
+				return entry.kind, true
+			}
+		}
+	}
 	if mm.nc != nil && recordedVal != "" && mm.nc.IsNoisy(recordedVal) {
 		return "noise", true
 	}
-	if len(mm.piiFields) == 0 || fieldPath == "" {
+	return "", false
+}
+
+// legacyPIIFieldFallback handles pre-fix PII-stamped recordings (which carry
+// keployPII metadata but no Mock.Noise and may have truncated keployPIIFields
+// or mutated MongoDB projection/sort integer flags such as 1 -> 2 when a
+// custom field name matched). It never fires on unmasked mocks.
+func (mm *MaskedValueMatcher) legacyPIIFieldFallback(fieldPath, recordedVal, liveVal string) (string, bool) {
+	if !IsLegacyMaskedRecording(mm.mock) {
 		return "", false
 	}
 	norm := normalizeMaskedFieldPath(fieldPath)
 	leaf := lastPathSegment(norm)
-	for _, entry := range mm.piiFields {
-		if entry.path == "" {
-			continue
+	if leaf == "" {
+		return "", false
+	}
+	rawFields := strings.TrimSpace(mm.mock.Spec.Metadata[PIIFieldsMetadataKey])
+	fieldsTruncatedOrAbsent := rawFields == "" || strings.Contains(rawFields, "and more")
+	// Legacy MongoDB projection/sort control integer mutation on a PII-stamped
+	// recording whose keployPIIFields metadata was absent or truncated past the
+	// 50-field cap (when present and untruncated, projection.name / sort.name
+	// are matched directly via listedAsMasked).
+	if fieldsTruncatedOrAbsent && isMongoProjectionOrSortLeaf(norm) && isLegacyMutatedMongoControlFlag(norm, recordedVal, liveVal) {
+		return "custom", true
+	}
+	// If keployPIIFields records a custom-masked field with this exact leaf on
+	// a PII-stamped recording whose field list used a different query container
+	// (such as docs.msgs[].q.name or u.$set.name), confirm the leaf matches a
+	// custom-masked leaf on this recording (never MongoDB query-control paths
+	// or arbitrary unlisted fields).
+	if !isMongoQueryControlPath(norm) {
+		for _, entry := range mm.piiFields {
+			if entry.kind == "custom" && entry.leaf == leaf {
+				return entry.kind, true
+			}
 		}
-		if entry.path == norm {
-			return entry.kind, true
-		}
-		// pii.go records paths rooted at the JSON document inside a Mongo/HTTP
-		// body (e.g. "projection.name", "q.name", "[].q.name", "indexes[].name",
-		// or a bare leaf "name"), while canonical matchers add outer envelopes
-		// like "body.cmd.projection.name" or "docs.msgs.0.q.name".
-		if strings.HasSuffix(norm, "."+entry.path) {
-			return entry.kind, true
-		}
-		// Kind-1 MongoDB section sequences (e.g. updates/documents) record
-		// paths starting with "[]." (such as "[].q.name" or "[].u.$set.name"),
-		// which match canonical paths ending in "msgs[].q.name" / "docs[].q.name".
-		if strings.HasPrefix(entry.path, "[].") && strings.HasSuffix(norm, entry.path) {
-			return entry.kind, true
-		}
-		// Match bare field name (no dot in entry.path) against exact leaf key.
-		if !strings.Contains(entry.path, ".") && entry.leaf == leaf && leaf != "" {
-			return entry.kind, true
+		// When keployPIIFields was truncated ("and more") or omitted on an old
+		// PII-stamped recording (len(m.Noise)==0), allow strict form matching on
+		// known domain-masked scalars (matching known TLD such as "jhmjmi.io"
+		// vs "keploy.io" or "jhmjmi.io:..." composite IDs), explicit legacy
+		// PII-masked leaf names (cid, name, cluster_name, idempotency_key,
+		// app_id, session_id, email, phone, company_id, user_id, org_id), or
+		// non-_id 24-hex ObjectID fields such as update.$set.mark_id.$oid.
+		// Arbitrary unlisted fields ("order_id", "status") are never excused.
+		if fieldsTruncatedOrAbsent {
+			rawLower := strings.ToLower(strings.TrimSpace(fieldPath))
+			if strings.HasSuffix(rawLower, ".$oid") && leaf != "_id" && isHex24(recordedVal) && isHex24(liveVal) {
+				return "oid", true
+			}
+			if isLegacyTruncatedMaskedScalar(leaf, recordedVal, liveVal) {
+				return "custom", true
+			}
 		}
 	}
 	return "", false
+}
+
+func isHex24(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	for i := 0; i < 24; i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+var legacyTruncatedPIILeaves = map[string]bool{
+	"cid":             true,
+	"name":            true,
+	"cluster_name":    true,
+	"idempotency_key": true,
+	"app_id":          true,
+	"session_id":      true,
+	"email":           true,
+	"phone":           true,
+	"company_id":      true,
+	"user_id":         true,
+	"org_id":          true,
+}
+
+func hasKnownTLDSuffix(s string) bool {
+	dot := strings.LastIndexByte(s, '.')
+	if dot <= 0 || dot >= len(s)-1 {
+		return false
+	}
+	return knownDomainTLDs[strings.ToLower(s[dot+1:])]
+}
+
+func isLegacyTruncatedMaskedScalar(leaf, recordedVal, liveVal string) bool {
+	if len(recordedVal) < 4 || len(recordedVal) != len(liveVal) {
+		return false
+	}
+	// Domain or domain-prefixed composite scalar ("jhmjmi.io" vs "keploy.io",
+	// "jhmjmi.io:key" vs "keploy.io:key") whose TLD matches.
+	if hasKnownTLDSuffix(recordedVal) {
+		return SameMaskedFormForKind("", recordedVal, liveVal)
+	}
+	if prefix, _, ok := strings.Cut(recordedVal, ":"); ok && hasKnownTLDSuffix(prefix) {
+		livePrefix, _, liveOK := strings.Cut(liveVal, ":")
+		if liveOK && SameMaskedFormForKind("", prefix, livePrefix) {
+			return SameMaskedFormForKind("", recordedVal, liveVal)
+		}
+	}
+	if !legacyTruncatedPIILeaves[leaf] {
+		return false
+	}
+	return SameMaskedFormForKind("", recordedVal, liveVal)
+}
+
+func isMongoQueryControlPath(norm string) bool {
+	for _, seg := range []string{
+		".projection.", ".sort.", ".hint.", ".fields.", ".$project.", ".$sort.", ".key.",
+	} {
+		if strings.Contains("."+norm, seg) {
+			return true
+		}
+	}
+	return strings.HasPrefix(norm, "projection.") ||
+		strings.HasPrefix(norm, "sort.") ||
+		strings.HasPrefix(norm, "hint.") ||
+		strings.HasPrefix(norm, "fields.")
+}
+
+func isMongoProjectionOrSortLeaf(norm string) bool {
+	check := "." + norm
+	for _, seg := range []string{".projection.", ".sort.", ".fields.", ".$project.", ".$sort."} {
+		if idx := strings.Index(check, seg); idx >= 0 {
+			rest := check[idx+len(seg):]
+			return rest != "" && !strings.Contains(rest, "$")
+		}
+	}
+	return false
+}
+
+func isLegacyMutatedMongoControlFlag(norm, recordedVal, liveVal string) bool {
+	check := "." + norm
+	isSort := strings.Contains(check, ".sort.") || strings.Contains(check, ".$sort.")
+	if isSort {
+		if liveVal != "1" && liveVal != "-1" {
+			return false
+		}
+		if strings.HasPrefix(liveVal, "-") {
+			return len(recordedVal) == 2 && recordedVal[0] == '-' && recordedVal[1] >= '2' && recordedVal[1] <= '9'
+		}
+		return len(recordedVal) == 1 && recordedVal[0] >= '2' && recordedVal[0] <= '9'
+	}
+	if liveVal != "1" && liveVal != "0" {
+		return false
+	}
+	return len(recordedVal) == 1 && recordedVal[0] >= '2' && recordedVal[0] <= '9'
+}
+
+func isDirectBareFieldPath(norm, leaf string) bool {
+	if norm == leaf {
+		return true
+	}
+	for _, prefix := range []string{"cmd.", "query.", "cmd.filter.", "cmd.query."} {
+		if norm == prefix+leaf {
+			return true
+		}
+	}
+	for _, suffix := range []string{"[]." + leaf, ".q." + leaf, ".$set." + leaf} {
+		if strings.HasSuffix(norm, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func parsePIIFields(raw string) []piiFieldEntry {
@@ -251,16 +569,34 @@ func parsePIIFields(raw string) []piiFieldEntry {
 }
 
 // normalizeMaskedFieldPath canonicalizes dotted/bracketed field paths so
-// "body.cmd.indexes[3].name", "cmd.indexes.3.name", and "indexes[].name"
-// compare consistently without matching unrelated fields.
+// "mongo.filter.name", "body.cmd.indexes[3].name", "cmd.indexes.3.name", and
+// "indexes[].name" compare consistently without matching unrelated fields.
 func normalizeMaskedFieldPath(p string) string {
 	p = strings.ToLower(strings.TrimSpace(p))
-	for _, prefix := range []string{"request.body.", "response.body.", "body."} {
-		p = strings.TrimPrefix(p, prefix)
+	for {
+		trimmed := p
+		for _, prefix := range []string{
+			"request.body.", "response.body.", "body.",
+			"mongo.", "mysql.", "postgres.", "http.", "http2.", "grpc.",
+			"redis.", "kafka.", "pulsar.", "sqs.", "generic.",
+		} {
+			trimmed = strings.TrimPrefix(trimmed, prefix)
+		}
+		if trimmed == p {
+			break
+		}
+		p = trimmed
 	}
 	// Strip BSON extended-JSON scalar wrapper suffixes (".$numberint", ".$oid", etc.).
-	for _, w := range []string{".$numberint", ".$numberlong", ".$numberdouble", ".$numberdecimal", ".$date", ".$oid"} {
-		p = strings.TrimSuffix(p, w)
+	for {
+		trimmed := p
+		for _, w := range []string{".$numberint", ".$numberlong", ".$numberdouble", ".$numberdecimal", ".$date", ".$oid"} {
+			trimmed = strings.TrimSuffix(trimmed, w)
+		}
+		if trimmed == p {
+			break
+		}
+		p = trimmed
 	}
 	if p == "" {
 		return ""
@@ -309,11 +645,34 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+// knownDomainTLDs limits TLD-equality enforcement on non-email strings to real
+// top-level domain suffixes so dotted non-domain fakes (e.g. "zhjpl.lsgdmd" vs
+// "priya.sharma") are not falsely rejected while domain fakes ("jhmjmi.io" vs
+// "keploy.co") still refuse mismatched TLDs.
+var knownDomainTLDs = map[string]bool{
+	"io": true, "com": true, "org": true, "net": true, "dev": true,
+	"app": true, "ai": true, "co": true, "in": true, "us": true,
+	"uk": true, "de": true, "eu": true, "edu": true, "gov": true,
+	"cloud": true, "tech": true, "xyz": true, "me": true, "tv": true,
+	"gg": true, "sh": true, "ca": true, "au": true, "fr": true,
+	"jp": true, "sg": true, "nl": true, "se": true, "ch": true,
+	"info": true, "biz": true, "site": true, "online": true, "local": true,
+}
+
 // SameMaskedForm checks whether liveVal has the exact byte length, character-
 // class skeleton, separator positions, and preserved domain TLD suffix of a
-// length- and format-preserving masked value recordedVal (as produced by
-// Keploy's PII faker and format-preserving secret redactor).
+// length- and format-preserving masked value recordedVal.
 func SameMaskedForm(recordedVal, liveVal string) bool {
+	return SameMaskedFormForKind("", recordedVal, liveVal)
+}
+
+// SameMaskedFormForKind applies SameMaskedForm with kind-aware domain rules:
+// for emails ("email"), the full @domain suffix must match case-insensitively
+// (matching Keploy's PII email faker which preserves the full domain).
+func SameMaskedFormForKind(kind, recordedVal, liveVal string) bool {
+	if strings.EqualFold(kind, "oid") {
+		return isHex24(recordedVal) && isHex24(liveVal)
+	}
 	if len(recordedVal) == 0 || len(recordedVal) != len(liveVal) {
 		return false
 	}
@@ -328,13 +687,19 @@ func SameMaskedForm(recordedVal, liveVal string) bool {
 			return false
 		}
 	}
-	// If recordedVal ends with a domain-style TLD suffix (".io", ".com", etc.),
-	// require the exact same TLD suffix on liveVal so "jhmjmi.io" matches
-	// "keploy.io" and refuses "keploy.co" or "keploy.ru".
+	if strings.EqualFold(kind, "email") {
+		if at := strings.LastIndexByte(recordedVal, '@'); at > 0 && at < len(recordedVal)-1 {
+			return strings.EqualFold(recordedVal[at+1:], liveVal[at+1:])
+		}
+	}
+	// If recordedVal ends with a known domain TLD suffix (".io", ".com", etc.),
+	// require the exact same TLD suffix (case-insensitive) on liveVal so
+	// "jhmjmi.io" matches "keploy.io" and refuses "keploy.co", while dotted
+	// non-domain values like "zhjpl.lsgdmd" vs "priya.sharma" still match.
 	if dot := strings.LastIndexByte(recordedVal, '.'); dot > 0 && dot < len(recordedVal)-1 {
-		tld := recordedVal[dot+1:]
-		if len(tld) >= 2 && len(tld) <= 6 && isAllLowerAlpha(tld) {
-			if liveVal[dot+1:] != tld {
+		recTLD := strings.ToLower(recordedVal[dot+1:])
+		if knownDomainTLDs[recTLD] {
+			if strings.ToLower(liveVal[dot+1:]) != recTLD {
 				return false
 			}
 		}
@@ -365,13 +730,4 @@ func byteFormClass(b byte) formClass {
 	default:
 		return formClassPunct
 	}
-}
-
-func isAllLowerAlpha(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 'a' || s[i] > 'z' {
-			return false
-		}
-	}
-	return len(s) > 0
 }
