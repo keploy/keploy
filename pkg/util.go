@@ -4550,6 +4550,15 @@ type BackgroundRulesReader interface {
 	AgentServesBackground() string
 }
 
+// AgentClockOffsetReader is an optional extension of the agent instrumentation
+// client that reports the measured clock offset (agentClock - clientClock) and
+// its uncertainty (half the best round-trip time) derived from the agent's
+// X-Keploy-Agent-Clock-Ns response header. ok is false when no agent clock
+// sample has been observed (e.g. an older agent or in-process harness).
+type AgentClockOffsetReader interface {
+	AgentClockOffset() (offset, uncertainty time.Duration, ok bool)
+}
+
 // MockWindowReader is an optional extension of the instrumentation a replay
 // talks to the agent through: what the agent's answers to /updatemockparams,
 // since the set's mocks were stored, said of how it served their windows

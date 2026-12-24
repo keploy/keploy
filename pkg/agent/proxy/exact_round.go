@@ -779,6 +779,7 @@ func (m *MockManager) phaseLocked(v *exactView, l integrations.LearnRead) (phase
 // RoundSnapshot implements integrations.RoundReader: every part read holding
 // swapMu (read) and the round lock, which every change of the round takes.
 func (m *MockManager) RoundSnapshot(q integrations.RoundQuery) (integrations.RoundSnapshot, bool) {
+	markedAt := time.Now()
 	m.swapMu.RLock()
 	defer m.swapMu.RUnlock()
 	r := &m.exact.round
@@ -801,6 +802,7 @@ func (m *MockManager) RoundSnapshot(q integrations.RoundQuery) (integrations.Rou
 			Background:       true,
 			BackgroundUnused: m.unsetBackground(q.Kind, bg),
 			BackgroundSpent:  m.unsetSpentBackground(q.Kind, bg),
+			MarkedAt:         markedAt,
 		}
 		parts := integrations.RoundParts{
 			Windows:          m.testWindows.Load(),
@@ -829,6 +831,7 @@ func (m *MockManager) RoundSnapshot(q integrations.RoundQuery) (integrations.Rou
 		Background: v.bg != nil,
 		Staging:    v.staging,
 		Taken:      l.takes[:n:n],
+		MarkedAt:   markedAt,
 	}
 	read("view")
 
@@ -1053,6 +1056,7 @@ func (m *MockManager) WithinRound(at integrations.RoundAt) integrations.RoundSco
 // or when the onRead test seam is installed (so interleaving tests continue to
 // drive the full RoundSnapshot path).
 func (m *MockManager) RoundMeta(tracker *learn.Tracker) (integrations.RoundMeta, bool) {
+	markedAt := time.Now()
 	m.swapMu.RLock()
 	defer m.swapMu.RUnlock()
 	r := &m.exact.round
@@ -1073,6 +1077,7 @@ func (m *MockManager) RoundMeta(tracker *learn.Tracker) (integrations.RoundMeta,
 		Staging:    v.staging,
 		OwnedGen:   v.gen,
 		Owned:      v.owned,
+		MarkedAt:   markedAt,
 	}
 	var learnRead integrations.LearnRead
 	if tracker != nil {

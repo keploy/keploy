@@ -8143,6 +8143,7 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 				errs = append(errs, models.UnmatchedCall{
 					Instance:      parserErr.Instance,
 					At:            parserErr.MismatchReport.At,
+					ArrivalAt:     parserErr.MismatchReport.ArrivalAt,
 					Protocol:      parserErr.MismatchReport.Protocol,
 					ActualSummary: parserErr.MismatchReport.ActualSummary,
 					Operation:     parserErr.MismatchReport.Operation,
@@ -8264,13 +8265,26 @@ func (p *Proxy) getMockErrorsOn(ctx context.Context, w *missWindow) ([]models.Un
 		// keploy test's read of a test's end (models.TestEndRead): a miss
 		// whose mark names another test was made in that one, and keploy
 		// decided it only after that test's end was read. It is the set's
-		// too, never the reading test's. An earlier set's test's call
-		// (earlierSetMiss) is no call of this set's.
+		// too, never the reading test's. Likewise, on a set-end read
+		// (models.SetEndRead), a non-held miss stamped under a test's view
+		// (Marked.Test != "" or MissInTest/MissExtraCall) is tagged Late so
+		// the replayer can classify it by the time the call was made against
+		// when that test's response was received. An earlier set's test's
+		// call (earlierSetMiss) is no call of this set's.
 		madeElsewhere := !isBefore && !isEarlier && endRead && (provenswitch.ExactMatching() || p.nonExactWindowClosing.Load())
+		setEndLate := !isBefore && !isEarlier && !isBetween && models.SetEndRead(ctx) && (provenswitch.ExactMatching() || p.nonExactWindowClosing.Load())
 		for i := first; i < len(errs); i++ {
-			if isLate || (madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) {
+			if isLate ||
+				(madeElsewhere && errs[i].Marked.Test != "" && errs[i].Marked.Test != endOf) ||
+				(setEndLate && errs[i].Answer == "" && !errs[i].Held && !errs[i].BeforeSet && !errs[i].Between && (errs[i].Marked.Test != "" || errs[i].Kind == models.MissInTest || errs[i].Kind == models.MissExtraCall)) {
 				errs[i].Late = true
-				errs[i].MadeIn = errs[i].Marked.Test
+				if errs[i].MadeIn == "" {
+					if errs[i].TrailsOf != "" {
+						errs[i].MadeIn = errs[i].TrailsOf
+					} else {
+						errs[i].MadeIn = errs[i].Marked.Test
+					}
+				}
 			}
 		}
 	}
