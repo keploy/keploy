@@ -537,7 +537,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				// exactForCall holds the ONE exact-vs-released decision taken
 				// once at call start on the held store and handed down across
 				// matching, excusals, and mismatch reporting.
-				exactForCall = provenswitch.ExactMatching()
+				exactForCall = httpStoreExactMatching(mockDb)
 			)
 			switch {
 			case provenswitch.ExactMatching() && opts.Learn && !integrations.LearnEnded(mockDb):
@@ -655,7 +655,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					db, restaged = integrations.HoldToRound(mockDb, call)
 				}
 				outsideForCall := h.isHTTPOutsideTestWithCache(db, mockDb)
-				exactForCall = (proven || integrations.ExactMatching(db)) && !outsideForCall
+				exactForCall = httpStoreExactMatching(db) && !outsideForCall
 				reqCtx = withExactMatching(withOutsideTest(reqCtx, outsideForCall), exactForCall)
 				if !exactForCall {
 					noise = requestNoiseForMode(h.Logger, opts, false)
@@ -813,7 +813,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 					}
 				}
-				if !ok && !provenswitch.On() && !opts.NoiseStrict() && reqCtx.Err() == nil &&
+				if !ok && exactForCall && !provenswitch.On() && !opts.NoiseStrict() && reqCtx.Err() == nil &&
 					(input.method == http.MethodGet || input.method == http.MethodHead) {
 					repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 					if dynStub := h.strictDynamicRepeatRead(reqCtx, input, db, repeatNoise); dynStub != nil {
@@ -829,6 +829,11 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				if !ok && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
 					if rt, hit := h.tryReadThrough(reqCtx, input, db, diag, lmiss); hit {
 						stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
+					}
+				}
+				if !ok && exactForCall && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
+					if cc, hit := h.tryColdCacheRead(reqCtx, input, request, db, headerNoise, bodyNoise, urlNoise, diag, lmiss, restaged); hit {
+						stub, ok, diag, lmiss, repeat = cc, true, nil, nil, true
 					}
 				}
 				// Last-resort fallback for calls recorded as still waiting for
@@ -1394,7 +1399,7 @@ func (h *HTTP) tryServeExpectContinueRefused(
 	}
 
 	outsideForCall := h.isHTTPOutsideTestWithCache(db, mockDb)
-	exactForCall := (provenswitch.ExactMatching() || integrations.ExactMatching(db)) && !outsideForCall
+	exactForCall := httpStoreExactMatching(db) && !outsideForCall
 	reqCtx = withExactMatching(withOutsideTest(reqCtx, outsideForCall), exactForCall)
 	noise := requestNoiseForMode(h.Logger, opts, exactForCall)
 	headerNoise, bodyNoise, urlNoise := noise.Header, noise.Body, noise.URL

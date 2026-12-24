@@ -922,11 +922,37 @@ func (h *HTTP) isHTTPOutsideTestWithCache(db, base integrations.MockMemDb) bool 
 	return false
 }
 
+// exactMatchingSuppressedReader matches stores that temporarily relax exact
+// request matching for the open test after serving a PII-masked recording.
+type exactMatchingSuppressedReader interface {
+	ExactMatchingSuppressed() bool
+}
+
+// httpStoreExactMatching reports whether strict exact matching is armed for db:
+//   - If db suppresses exact matching for the current test (for example after
+//     serving a PII-masked answer), returns false.
+//   - If db implements integrations.ExactMatchingReader (such as MockManager or
+//     scopedMockDb), asks integrations.ExactMatching(db) so an older CLI's
+//     SetExactMatching(false) relaxes HTTP to released selection.
+//   - Otherwise (bare unit-test MockMemDb stubs that do not implement
+//     ExactMatchingReader), falls back to provenswitch.ExactMatching().
+func httpStoreExactMatching(db integrations.MockMemDb) bool {
+	if db != nil {
+		if sup, ok := db.(exactMatchingSuppressedReader); ok && sup.ExactMatchingSuppressed() {
+			return false
+		}
+		if _, hasReader := db.(integrations.ExactMatchingReader); hasReader {
+			return integrations.ExactMatching(db)
+		}
+	}
+	return provenswitch.ExactMatching()
+}
+
 func (h *HTTP) exactMatchingForCtxWithCache(ctx context.Context, db, base integrations.MockMemDb) bool {
 	if v, ok := exactMatchingPinned(ctx); ok {
 		return v
 	}
-	return (provenswitch.ExactMatching() || integrations.ExactMatching(db)) && !h.isHTTPOutsideTestWithCache(db, base)
+	return httpStoreExactMatching(db) && !h.isHTTPOutsideTestWithCache(db, base)
 }
 
 // isHTTPOutsideTest reports whether db is outside every open test: either
@@ -944,11 +970,13 @@ func isHTTPOutsideTest(db integrations.MockMemDb) bool {
 }
 
 // exactMatchingFor reports whether strict exact matching governs this call.
-// Calls outside every open test (isHTTPOutsideTest(db) == true) run the
+// Calls outside every open test (isHTTPOutsideTest(db) == true), calls on a
+// store where exact matching is disarmed (SetExactMatching(false)), and calls
+// after a PII-masked answer (ExactMatchingSuppressed() == true) run the
 // released selection itself (laxPasses + SchemaMatch) rather than strict exact
 // matching.
 func exactMatchingFor(db integrations.MockMemDb) bool {
-	return (provenswitch.ExactMatching() || integrations.ExactMatching(db)) && !isHTTPOutsideTest(db)
+	return httpStoreExactMatching(db) && !isHTTPOutsideTest(db)
 }
 
 // strictHeaderNoiseFrom strips released-only flaky header noise (headers that
@@ -6834,7 +6862,7 @@ func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.
 	if r == nil || !statesHTTPLifetimes(mockDb, httpMocks) {
 		return r, ""
 	}
-	return r, sessionCallHint(request, places, provenswitch.On())
+	return r, sessionCallHint(request, places, exactMatchingFor(mockDb))
 }
 
 // viewless makes r the miss of a call whose view a test's begin or end

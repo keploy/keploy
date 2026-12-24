@@ -557,7 +557,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 			if !exactSeq && hasCursor && len(otherGroup) > 0 {
 				hasUnserved := false
 				for _, m := range sameGroup {
-					if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKey(m), 2) == 0 {
+					if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
 						hasUnserved = true
 						break
 					}
@@ -570,7 +570,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 							continue
 						}
 						sameDestOther = append(sameDestOther, m)
-						if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKey(m), 2) == 0 {
+						if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
 							otherHasUnserved = true
 						}
 					}

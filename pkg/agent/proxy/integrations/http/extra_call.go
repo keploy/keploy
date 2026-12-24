@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -58,7 +57,7 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 		}
 		if len(filtered) > 0 {
 			answered = filtered
-		} else if provenswitch.On() {
+		} else {
 			return 0, time.Time{}, nil
 		}
 	}
@@ -109,7 +108,7 @@ func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integratio
 		}
 		if len(filtered) > 0 {
 			reads = filtered
-		} else if provenswitch.On() {
+		} else {
 			return nil
 		}
 	}

@@ -1,0 +1,165 @@
+package http
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+type stubColdCacheMemDb struct {
+	integrations.MockMemDb
+	pool      integrations.ColdCacheSet
+	poolOK    bool
+	recorded  []string
+	poolCalls int
+	lastKeys  []string
+}
+
+func (s *stubColdCacheMemDb) GetFilteredMocks() ([]*models.Mock, error)   { return nil, nil }
+func (s *stubColdCacheMemDb) GetUnFilteredMocks() ([]*models.Mock, error) { return nil, nil }
+func (s *stubColdCacheMemDb) UpdateUnFilteredMock(_, _ *models.Mock) bool { return false }
+func (s *stubColdCacheMemDb) DeleteFilteredMock(_ models.Mock) bool       { return false }
+func (s *stubColdCacheMemDb) DeleteUnFilteredMock(_ models.Mock) bool     { return false }
+func (s *stubColdCacheMemDb) ColdCacheReadPool(_ models.Kind, keys []string) (integrations.ColdCacheSet, bool) {
+	s.poolCalls++
+	s.lastKeys = append([]string(nil), keys...)
+	return s.pool, s.poolOK
+}
+func (s *stubColdCacheMemDb) RecordColdCacheRead(_ models.Kind, callShape, ownerTest, mockName string) bool {
+	s.recorded = append(s.recorded, callShape+"|"+ownerTest+"|"+mockName)
+	return len(s.recorded) == 1
+}
+
+func TestColdCacheReadHelper_TwoUsersTwoHostsAndWriteGuard(t *testing.T) {
+	t0 := time.Now().UTC().Truncate(time.Second)
+	makeMock := func(name, method, host, path, auth, resp string) *models.Mock {
+		hdr := map[string]string{"Host": host, "User-Agent": "Go-http-client/1.1"}
+		if auth != "" {
+			hdr["Authorization"] = auth
+		}
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.HTTP,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "HttpClient"},
+				HTTPReq: &models.HTTPReq{
+					Method:     models.Method(method),
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					URL:        "http://" + host + path,
+					Header:     hdr,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/json"},
+					Body:       resp,
+				},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(time.Millisecond),
+			},
+		}
+	}
+
+	// Verify strict identity/credential header equality (two users, masked
+	// credentials, missing credentials, and tenant headers never cross-serve).
+	aliceRec := map[string]string{"Host": "svc-a.local", "Authorization": "Bearer alice-token", "Cookie": "sid=alice"}
+	aliceLive := http.Header{"Host": {"svc-a.local"}, "User-Agent": {"Go-http-client/1.1"}, "Authorization": {"Bearer alice-token"}, "Cookie": {"sid=alice"}}
+	bobLive := http.Header{"Host": {"svc-a.local"}, "User-Agent": {"Go-http-client/1.1"}, "Authorization": {"Bearer bob-token"}, "Cookie": {"sid=bob"}}
+	noAuthLive := http.Header{"Host": {"svc-a.local"}, "User-Agent": {"Go-http-client/1.1"}}
+	maskedRec := map[string]string{"Host": "svc-a.local", "Authorization": "[REDACTED]"}
+
+	if !coldCacheCredentialHeadersEqual(aliceRec, aliceLive) {
+		t.Fatalf("identical alice credentials must match")
+	}
+	if coldCacheCredentialHeadersEqual(aliceRec, bobLive) {
+		t.Fatalf("alice and bob credentials must never match in cold cache")
+	}
+	if coldCacheCredentialHeadersEqual(aliceRec, noAuthLive) {
+		t.Fatalf("authenticated recording must never answer unauthenticated call")
+	}
+	if coldCacheCredentialHeadersEqual(maskedRec, aliceLive) {
+		t.Fatalf("redacted credential must never match live bearer token in cold cache")
+	}
+
+	// Verify tryColdCacheRead refuses POST writes before consulting pool.
+	h := &HTTP{Logger: zap.NewNop()}
+	u, _ := url.Parse("http://svc-a.local/v1/config")
+	postReq := &req{method: http.MethodPost, url: u, header: aliceLive}
+	db := &stubColdCacheMemDb{
+		poolOK: true,
+		pool: integrations.ColdCacheSet{
+			Candidates: []integrations.ColdCacheCandidate{{
+				Name:      "m-alice-post",
+				OwnerTest: "tc-1",
+				Load: func() (*models.Mock, error) {
+					return makeMock("m-alice-post", http.MethodPost, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`), nil
+				},
+			}},
+		},
+	}
+	if got, ok := h.tryColdCacheRead(context.Background(), postReq, nil, db, nil, nil, nil, nil, nil, nil); ok || got != nil || db.poolCalls != 0 {
+		t.Fatalf("POST write must never consult cold-cache pool: ok=%v poolCalls=%d", ok, db.poolCalls)
+	}
+
+	// Verify tryColdCacheRead refuses exhausted stateful walk / moved round / load error.
+	getReq := &req{method: http.MethodGet, url: u, header: aliceLive}
+	if got, ok := h.tryColdCacheRead(context.Background(), getReq, nil, db, nil, nil, nil, &matchDiag{answered: &answeredSequence{}}, nil, nil); ok || got != nil {
+		t.Fatalf("exhausted stateful walk must not use cold cache")
+	}
+	if got, ok := h.tryColdCacheRead(context.Background(), getReq, nil, db, nil, nil, nil, nil, &learnMiss{moved: true}, nil); ok || got != nil {
+		t.Fatalf("moved round must not use cold cache")
+	}
+
+	// When ColdCacheReadPool is enabled on the backing store, verify Alice/Bob,
+	// host-A/host-B, load-error stop, and RecordColdCacheRead end-to-end.
+	mAliceA := makeMock("m-alice-a", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"user":"alice","host":"a"}`)
+	mAliceA.Spec.HTTPReq.Header["Cookie"] = "sid=alice"
+	mBobA := makeMock("m-bob-a", http.MethodGet, "svc-a.local", "/v1/config", "Bearer bob-token", `{"user":"bob","host":"a"}`)
+	mBobA.Spec.HTTPReq.Header["Cookie"] = "sid=bob"
+	db.pool = integrations.ColdCacheSet{
+		OpenTest: "tc-2",
+		Pivot:    2,
+		Candidates: []integrations.ColdCacheCandidate{
+			{Name: mAliceA.Name, OwnerTest: "tc-1", RecordedAt: t0, Load: func() (*models.Mock, error) { return mAliceA, nil }},
+			{Name: mBobA.Name, OwnerTest: "tc-1", RecordedAt: t0.Add(time.Second), Load: func() (*models.Mock, error) { return mBobA, nil }},
+		},
+	}
+	if _, enabled := integrations.ColdCacheReadPool(db, models.HTTP, []string{"probe"}); enabled {
+		got, ok := h.tryColdCacheRead(context.Background(), getReq, nil, db, map[string][]string{"authorization": {}}, nil, nil, nil, nil, nil)
+		if !ok || got == nil || got.Spec.HTTPResp.Body != `{"user":"alice","host":"a"}` {
+			t.Fatalf("alice cold-cache GET failed: ok=%v got=%v", ok, got)
+		}
+		if len(db.recorded) != 1 || db.recorded[0] != "GET /v1/config|tc-1|m-alice-a" {
+			t.Fatalf("RecordColdCacheRead = %v, want GET /v1/config|tc-1|m-alice-a", db.recorded)
+		}
+		// Wrong host must be refused.
+		uB, _ := url.Parse("http://svc-b.local/v1/config")
+		hostBReq := &req{method: http.MethodGet, url: uB, header: http.Header{"Host": {"svc-b.local"}, "User-Agent": {"Go-http-client/1.1"}, "Authorization": {"Bearer alice-token"}, "Cookie": {"sid=alice"}}}
+		if gotB, okB := h.tryColdCacheRead(context.Background(), hostBReq, nil, db, nil, nil, nil, nil, nil, nil); okB || gotB != nil {
+			t.Fatalf("wrong host cold-cache GET must be refused, got %v", gotB)
+		}
+		// Load error must stop immediately and never fall through.
+		dbErr := &stubColdCacheMemDb{
+			poolOK: true,
+			pool: integrations.ColdCacheSet{
+				OpenTest: "tc-2",
+				Pivot:    2,
+				Candidates: []integrations.ColdCacheCandidate{
+					{Name: mAliceA.Name, OwnerTest: "tc-1", Load: func() (*models.Mock, error) { return mAliceA, nil }},
+					{Name: "broken", OwnerTest: "tc-1", Load: func() (*models.Mock, error) { return nil, errors.New("corrupt disk entry") }},
+				},
+			},
+		}
+		if gotE, okE := h.tryColdCacheRead(context.Background(), getReq, nil, dbErr, nil, nil, nil, nil, nil, nil); okE || gotE != nil {
+			t.Fatalf("load error must stop cold-cache search without falling through, got %v", gotE)
+		}
+	}
+}

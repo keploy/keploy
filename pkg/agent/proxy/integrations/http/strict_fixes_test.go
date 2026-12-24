@@ -1144,8 +1144,8 @@ func TestStrictHTTP_OutsideTestView_Differential1000RandomSequences(t *testing.T
 		t.Fatalf("expected subsequent outside-test serves at Debug, got 0")
 	}
 
-	// Verify inside an open test (SequenceView.Test != ""), a drifted role UUID
-	// is STILL REFUSED by strict exact matching and diag names the differing field.
+	// Verify inside an open test (SequenceView.Test != ""), a drifted business
+	// role value is STILL REFUSED by strict exact matching and diag names the differing field.
 	ptIn, sessIn := makePools()
 	dbInside := &outsideConsumeMockDb{
 		mockMemDb:  &mockMemDb{updateUnFilteredReturn: true},
@@ -1159,14 +1159,14 @@ func TestStrictHTTP_OutsideTestView_Differential1000RandomSequences(t *testing.T
 		method: nethttp.MethodPost,
 		url:    uRole,
 		header: nethttp.Header{"Host": {"api.local"}, "Content-Type": {"application/json"}},
-		body:   []byte(`{"role":"admin","id":"99999999-9999-4999-8999-999999999999","scope":"all"}`),
+		body:   []byte(`{"role":"viewer","id":"11111111-1111-4111-8111-111111111111","scope":"all"}`),
 	}
 	okIn, stubIn, diagIn, errIn := hStrict.match(context.Background(), driftedRole, dbInside, nil, nil, nil, true, false, false, true, true)
 	if errIn != nil || okIn || stubIn != nil {
-		t.Fatalf("inside open test, drifted role UUID must still be refused; got ok=%v stub=%v err=%v", okIn, stubIn, errIn)
+		t.Fatalf("inside open test, drifted role value must still be refused; got ok=%v stub=%v err=%v", okIn, stubIn, errIn)
 	}
-	if diagIn == nil || len(diagIn.differs) == 0 || diagIn.differs[0].diff.Path != "body.id" {
-		t.Fatalf("inside open test refusal must list differing field body.id, got diag=%+v", diagIn)
+	if diagIn == nil || len(diagIn.differs) == 0 || diagIn.differs[0].diff.Path != "body.role" {
+		t.Fatalf("inside open test refusal must list differing field body.role, got diag=%+v", diagIn)
 	}
 }
 
@@ -2039,7 +2039,41 @@ func TestStrictHTTP_MockReplayExactMatchingArmed(t *testing.T) {
 	if ok, stub, _, err := h.match(context.Background(), driftedIn, sdkOutDb, nil, nil, nil, false, false, false, true, false); err != nil || !ok || stub == nil {
 		t.Fatalf("mock replay with SDK outside test must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
 	}
+
+	// (c) Released CLI (SetExactMatching(false)): ExactMatchingArmed=false must relax to released selection.
+	disarmedDb := &exactMatchingMockReplayDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}},
+		armed:     false,
+	}
+	if exactMatchingFor(disarmedDb) {
+		t.Fatalf("exactMatchingFor must be false when ExactMatchingArmed() is false (released CLI)")
+	}
+	if ok, stub, _, err := h.match(context.Background(), driftedIn, disarmedDb, nil, nil, nil, false, false, false, true, false); err != nil || !ok || stub == nil {
+		t.Fatalf("disarmed store (SetExactMatching(false)) must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
+	}
+
+	// (d) Call after a PII-masked answer: ExactMatchingSuppressed=true must relax to released selection even when ExactMatchingArmed=true.
+	supDb := &piiSuppressedMockDb{
+		exactMatchingMockReplayDb: &exactMatchingMockReplayDb{
+			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}},
+			armed:     true,
+		},
+		suppressed: true,
+	}
+	if exactMatchingFor(supDb) {
+		t.Fatalf("exactMatchingFor must be false when ExactMatchingSuppressed() is true (after PII-masked answer)")
+	}
+	if ok, stub, _, err := h.match(context.Background(), driftedIn, supDb, nil, nil, nil, false, false, false, true, false); err != nil || !ok || stub == nil {
+		t.Fatalf("PII-suppressed store must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
+	}
 }
+
+type piiSuppressedMockDb struct {
+	*exactMatchingMockReplayDb
+	suppressed bool
+}
+
+func (d *piiSuppressedMockDb) ExactMatchingSuppressed() bool { return d.suppressed }
 
 // TestStrictHTTP_SingleExactDecisionForMismatchReport pins that under default
 // strict mode, buildHTTPMismatchReportOf derives ONE exact decision from

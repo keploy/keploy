@@ -1631,6 +1631,7 @@ func TestStrictHTTP_RealMockManager_OwnRepeatReadBeforeStartupAndRerun(t *testin
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		defer mm.Close()
 		mm.SetMocksWithWindow([]*models.Mock{rec}, nil, t0, t0.Add(time.Minute))
+		mm.SetExactMatching(true)
 		gdb := &giantCohortTestDB{MockManager: mm}
 		parser := httpint.New(zap.NewNop())
 
