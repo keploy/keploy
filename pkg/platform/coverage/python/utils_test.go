@@ -173,7 +173,7 @@ func TestParseAndMergeConfigLeavesOtherSectionsAlone(t *testing.T) {
 	if keployLine < 0 || reportLine < 0 || customLine < 0 {
 		t.Fatalf("missing expected line in %v", lines)
 	}
-	if !(keployLine < reportLine && reportLine < customLine) {
+	if keployLine >= reportLine || reportLine >= customLine {
 		t.Fatalf("keploy data_file must precede [report], custom must follow it: %v", lines)
 	}
 }
