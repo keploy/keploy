@@ -1413,6 +1413,9 @@ func (s *scopedMockDb) StagingEpoch() uint64 {
 	if p, ok := s.MockMemDb.(integrations.WindowPacer); ok {
 		return p.StagingEpoch()
 	}
+	if r, ok := s.MockMemDb.(integrations.StagingEpochReader); ok {
+		return r.StagingEpoch()
+	}
 	return 0
 }
 

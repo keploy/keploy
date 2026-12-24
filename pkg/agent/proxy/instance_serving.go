@@ -242,11 +242,15 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	}
 	wm := p.shareWindows(NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), p.logger.With(zap.Uint32("workerInstance", inst))))
 	wm.shareCarryOverOverflow(run)
+	if clk := p.appClockWithZone(); clk != nil {
+		wm.SetAppClock(clk)
+	}
 	// No set's end read asks a worker's manager (Proxy.FileAtSetEnd).
 	wm.notAtSetEnd.Store(true)
 	for _, st := range s.staged {
 		st.apply(wm)
 	}
+	wm.syncRecordedSources()
 	if run.exactView() != nil {
 		wm.ServeExactPool(models.PoolKeyNone, nil)
 	}

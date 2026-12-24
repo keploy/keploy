@@ -896,6 +896,11 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 			return err
 		}
 		a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, false)
+		if params.TestRequest == nil && params.OpenTestRequest != nil {
+			if is, ok := a.Proxy.(coreAgent.InboundTestRequestSetter); ok {
+				is.SetInboundTestRequest(params.OpenTestRequest)
+			}
+		}
 		if len(ex.Concurrent) > 0 {
 			return a.serveTestConcurrently(es, ex, owned, open)
 		}

@@ -507,6 +507,7 @@ type exactState struct {
 	kept    keptOverlay
 	claimed stagingNames
 	ofKind  recordedOfKindSource
+	origin  originIndexHooks
 	// follow is what a parser that follows a set reads of it (SetFollower).
 	follow setFollow
 	// begun is the mocks the tests begun in the current staging own
@@ -2777,6 +2778,7 @@ var _ integrations.PoolMembership = (*MockManager)(nil)
 // (one the replay could not open): it is no consume of the next test's, and is
 // not flagged as one (ServeExactTest).
 func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*models.Mock) {
+	m.ClearInboundOrigin()
 	m.enableTierNameIndexes()
 	// The pool served after a test's view: that test has ended, and the
 	// run's place reaches its end once the pool's view is in force.

@@ -1061,6 +1061,7 @@ func (m *MockManager) IsClosed() bool {
 // references to the cleared trees still observe valid (empty) trees
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
+	m.ClearInboundOrigin()
 	m.bootPhase.Store(false)
 	m.resetStartupSummary()
 	m.startupLoggedMu.Lock()
@@ -2373,6 +2374,7 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 		m.scopeOwned = nil
 		m.scopeReplaced = nil
 		m.scopeOwnedMu.Unlock()
+		m.ClearInboundOrigin()
 		return
 	}
 	ownForStaging(&filtered, &unfiltered)
@@ -7120,6 +7122,9 @@ func (m *MockManager) WindowChanged() <-chan struct{} {
 // from a staging snapshot — a per-set delivery queue — must be rebuilt when it
 // changes. Zero until the first staging call.
 func (m *MockManager) StagingEpoch() uint64 {
+	if m == nil || m.closed.Load() {
+		return 0
+	}
 	return m.stagingEpoch.Load()
 }
 

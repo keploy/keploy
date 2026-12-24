@@ -1279,6 +1279,129 @@ func (c *compactDiskIndex) rangeNames(fn func(name string, e diskEntry) bool) er
 	})
 }
 
+// rangeAllEntries visits every non-empty mock name once (latest Add wins,
+// matching rangeNamesWithMeta) AND visits every unnamed mock (name == "")
+// individually with a synthetic "__disk_<off>" name so unnamed mocks never
+// collapse in flat or segmented compact mode.
+func (c *compactDiskIndex) rangeAllEntries(fn func(name string, e diskEntry) bool) error {
+	if !c.segmented {
+		// Fast path when finalized with unique nameHashes: every entry is unique.
+		if len(c.flatNameIdx) == len(c.entries) && len(c.entries) > 0 && !c.flatHasDupName {
+			for i, ce := range c.entries {
+				off := c.nameOffs[i]
+				name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+				de := c.toDiskEntry(ce)
+				if name == "" {
+					name = fmt.Sprintf("__disk_%d", de.off)
+				}
+				if !fn(name, de) {
+					return nil
+				}
+			}
+			return nil
+		}
+		// Finalized with duplicates: flatNameIdx is ordered (nameHash asc, off desc),
+		// so the first occurrence of any non-empty name is the latest Add.
+		if len(c.flatNameIdx) == len(c.entries) && len(c.entries) > 0 {
+			seen := make(map[string]struct{}, len(c.entries))
+			for _, idx := range c.flatNameIdx {
+				ce := c.entries[idx]
+				off := c.nameOffs[idx]
+				name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+				de := c.toDiskEntry(ce)
+				if name == "" {
+					if !fn(fmt.Sprintf("__disk_%d", de.off), de) {
+						return nil
+					}
+					continue
+				}
+				if _, dup := seen[name]; dup {
+					continue
+				}
+				seen[name] = struct{}{}
+				if !fn(name, de) {
+					return nil
+				}
+			}
+			return nil
+		}
+		// Unfinalized flat fallback: reverse scan visits highest off first.
+		seen := make(map[string]struct{}, len(c.entries))
+		for i := len(c.entries) - 1; i >= 0; i-- {
+			ce := c.entries[i]
+			off := c.nameOffs[i]
+			name := string(c.nameSlab[off : off+uint32(ce.nameLen)])
+			de := c.toDiskEntry(ce)
+			if name == "" {
+				if !fn(fmt.Sprintf("__disk_%d", de.off), de) {
+					return nil
+				}
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			if !fn(name, de) {
+				return nil
+			}
+		}
+		return nil
+	}
+	// Segmented mode with unique hashes: stream segments forward in O(1) RAM.
+	if !c.segHasDupNames {
+		for s := range c.segments {
+			seg, err := c.loadSegment(s)
+			if err != nil {
+				return err
+			}
+			for i, ce := range seg.entries {
+				name := seg.nameOf(i)
+				de := c.toDiskEntry(ce)
+				if name == "" {
+					name = fmt.Sprintf("__disk_%d", de.off)
+				}
+				if !fn(name, de) {
+					return nil
+				}
+			}
+		}
+		return nil
+	}
+	// Segmented mode with duplicate names/hashes: keep latest Add for non-empty
+	// names and keep every unnamed entry individually.
+	latest := make(map[string]diskEntry, c.totalCount)
+	var unnamed []diskEntry
+	for s := range c.segments {
+		seg, err := c.loadSegment(s)
+		if err != nil {
+			return err
+		}
+		for i, ce := range seg.entries {
+			name := seg.nameOf(i)
+			de := c.toDiskEntry(ce)
+			if name == "" {
+				unnamed = append(unnamed, de)
+				continue
+			}
+			if prev, exists := latest[name]; !exists || de.off > prev.off {
+				latest[name] = de
+			}
+		}
+	}
+	for name, de := range latest {
+		if !fn(name, de) {
+			return nil
+		}
+	}
+	for _, de := range unnamed {
+		if !fn(fmt.Sprintf("__disk_%d", de.off), de) {
+			return nil
+		}
+	}
+	return nil
+}
+
 func (c *compactDiskIndex) rangeNamesWithMeta(fn func(name string, ce compactEntry, e diskEntry) bool) error {
 	if !c.segmented {
 		// Fast path when finalized with unique nameHashes: O(1) extra RAM!

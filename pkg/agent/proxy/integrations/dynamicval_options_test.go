@@ -1,0 +1,1483 @@
+package integrations
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.keploy.io/server/v3/pkg/models/postgres"
+)
+
+type stubOriginDB struct {
+	MockMemDb
+	exact         bool
+	epoch         uint64
+	mocks         []*models.Mock
+	whole         bool
+	rangeErr      error
+	loadErrAt     int // 1-based index to fail load, 0 = none
+	buildDelay    time.Duration
+	rangeCalls    atomic.Int64
+	kept          map[any]any
+	keptMu        sync.Mutex
+	onRestage     map[any]func()
+	restageMu     sync.Mutex
+	inbound       *dynamicval.KnownSet
+	inboundUnread bool
+	appClock      func(time.Time) (time.Time, bool)
+}
+
+func newExactOriginDB(mocks ...*models.Mock) *stubOriginDB {
+	return &stubOriginDB{
+		exact: true,
+		epoch: 1,
+		mocks: mocks,
+		whole: true,
+	}
+}
+
+func (s *stubOriginDB) ExactServing() bool { return s.exact }
+func (s *stubOriginDB) StagingEpoch() uint64 {
+	return atomic.LoadUint64(&s.epoch)
+}
+func (s *stubOriginDB) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	s.rangeCalls.Add(1)
+	if s.buildDelay > 0 {
+		time.Sleep(s.buildDelay)
+	}
+	if !s.whole {
+		return false, s.rangeErr
+	}
+	if s.rangeErr != nil {
+		return false, s.rangeErr
+	}
+	for i, mk := range s.mocks {
+		idx := i
+		m := mk
+		name := ""
+		if m != nil {
+			name = m.Name
+		}
+		if !visit(name, func() (*models.Mock, error) {
+			if s.loadErrAt > 0 && idx+1 == s.loadErrAt {
+				return nil, errors.New("simulated disk read error")
+			}
+			return m, nil
+		}) {
+			return true, nil
+		}
+	}
+	return true, nil
+}
+func (s *stubOriginDB) Keep(slot any, mk func() any) (any, bool) {
+	s.keptMu.Lock()
+	defer s.keptMu.Unlock()
+	if s.kept == nil {
+		s.kept = make(map[any]any)
+	}
+	if v, ok := s.kept[slot]; ok {
+		return v, true
+	}
+	v := mk()
+	s.kept[slot] = v
+	return v, true
+}
+func (s *stubOriginDB) WhenRestaged(slot any, release func()) {
+	s.restageMu.Lock()
+	defer s.restageMu.Unlock()
+	if s.onRestage == nil {
+		s.onRestage = make(map[any]func())
+	}
+	s.onRestage[slot] = release
+}
+func (s *stubOriginDB) restage(nextMocks ...*models.Mock) {
+	atomic.AddUint64(&s.epoch, 1)
+	s.mocks = nextMocks
+	// Mirror MockManager.letDerivedGo: take and clear callbacks on restage.
+	s.restageMu.Lock()
+	fns := s.onRestage
+	s.onRestage = nil
+	s.restageMu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+func (s *stubOriginDB) slideWindow() {
+	// Mirror MockManager.letDerivedGo on a mid-epoch per-test window slide:
+	// callbacks fire and are cleared while stagingEpoch stays unchanged.
+	s.restageMu.Lock()
+	fns := s.onRestage
+	s.onRestage = nil
+	s.restageMu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+func (s *stubOriginDB) InboundOrigin() (*dynamicval.KnownSet, bool) {
+	return s.inbound, s.inboundUnread
+}
+func (s *stubOriginDB) AppClockNow(real time.Time) (time.Time, bool) {
+	if s.appClock == nil {
+		return time.Time{}, false
+	}
+	return s.appClock(real)
+}
+
+type stubDynamicValKnownDB struct {
+	*stubOriginDB
+	knownProv    func(string) bool
+	recProv      func(string) bool
+	changingProv func(string) bool
+}
+
+func (s *stubDynamicValKnownDB) DynamicValKnownValue(v string) bool {
+	return s.knownProv != nil && s.knownProv(v)
+}
+func (s *stubDynamicValKnownDB) DynamicValRecordedValue(v string) bool {
+	return s.recProv != nil && s.recProv(v)
+}
+func (s *stubDynamicValKnownDB) DynamicValObservedChanging(f string) bool {
+	return s.changingProv != nil && s.changingProv(f)
+}
+
+// TestOriginIndex_EveryParserKind proves that a real recording of EVERY parser
+// kind has its ANSWER value marked fromOutside (even on count == 1) and its
+// REQUEST-ONLY value kept in inRecordedSet ONLY (not fromOutside).
+func TestOriginIndex_EveryParserKind(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	type row struct {
+		parser   string
+		ansVal   string
+		reqVal   string
+		mock     *models.Mock
+		alsoLook []string // additional canonical/nested lookups expected true in FromOutside
+	}
+
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+	rows := []row{
+		{
+			parser: "HTTP/1.1 body + response header",
+			ansVal: "550e8400-e29b-41d4-a716-446655440001",
+			reqVal: "660e8400-e29b-41d4-a716-446655440001",
+			alsoLook: []string{
+				"550e8400e29b41d4a716446655440001",     // dashless canonical UUID
+				"770e8400-e29b-41d4-a716-446655440001", // from Location response header
+			},
+			mock: &models.Mock{
+				Name: "http-1", Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "POST", URL: "http://orders.internal/v1/orders",
+						Header: map[string]string{"X-Api-Key": "tenant-secret-key-999"},
+						Body:   `{"app_minted_id":"660e8400-e29b-41d4-a716-446655440001"}`,
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 201,
+						Header:     map[string]string{"Location": "/v1/orders/770e8400-e29b-41d4-a716-446655440001"},
+						Body:       `{"server_id":"550e8400-e29b-41d4-a716-446655440001"}`,
+					},
+				},
+			},
+		},
+		{
+			parser: "HTTP/2 body + response header",
+			ansVal: "550e8400-e29b-41d4-a716-446655440002",
+			reqVal: "660e8400-e29b-41d4-a716-446655440002",
+			alsoLook: []string{
+				"770e8400-e29b-41d4-a716-446655440002",
+			},
+			mock: &models.Mock{
+				Name: "h2-1", Kind: models.HTTP2,
+				Spec: models.MockSpec{
+					HTTP2Req: &models.HTTP2Req{
+						Method: "POST", Authority: "api.h2.local", URL: "/items",
+						Body: `{"client_ref":"660e8400-e29b-41d4-a716-446655440002"}`,
+					},
+					HTTP2Resp: &models.HTTP2Resp{
+						StatusCode: 200,
+						Headers:    map[string]string{"x-resource-id": "770e8400-e29b-41d4-a716-446655440002"},
+						Body:       `{"item_id":"550e8400-e29b-41d4-a716-446655440002"}`,
+					},
+				},
+			},
+		},
+		{
+			parser: "gRPC",
+			ansVal: "550e8400-e29b-41d4-a716-446655440003",
+			reqVal: "660e8400-e29b-41d4-a716-446655440003",
+			alsoLook: []string{
+				"770e8400-e29b-41d4-a716-446655440003",
+			},
+			mock: &models.Mock{
+				Name: "grpc-1", Kind: models.GRPC_EXPORT,
+				Spec: models.MockSpec{
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/svc.Orders/Create"}},
+						Body:    models.GrpcLengthPrefixedMessage{DecodedData: `{"req_id":"660e8400-e29b-41d4-a716-446655440003"}`},
+					},
+					GRPCResp: &models.GrpcResp{
+						Headers:  models.GrpcHeaders{OrdinaryHeaders: map[string]string{"x-grpc-id": "770e8400-e29b-41d4-a716-446655440003"}},
+						Body:     models.GrpcLengthPrefixedMessage{DecodedData: `{"order_id":"550e8400-e29b-41d4-a716-446655440003"}`},
+						Trailers: models.GrpcHeaders{OrdinaryHeaders: map[string]string{"grpc-status": "0"}},
+					},
+				},
+			},
+		},
+		{
+			parser: "MongoDB OP_MSG",
+			ansVal: "507f1f77bcf86cd799439011",
+			reqVal: "507f1f77bcf86cd799439099",
+			mock: &models.Mock{
+				Name: "mongo-1", Kind: models.Mongo,
+				Spec: models.MockSpec{
+					MongoRequests: []models.MongoRequest{{
+						Message: &models.MongoOpMessage{
+							Sections: []string{`{ SectionSingle msg: {"find":"users","filter":{"req_id":"507f1f77bcf86cd799439099"},"$db":"app"} }`},
+						},
+					}},
+					MongoResponses: []models.MongoResponse{{
+						Message: &models.MongoOpMessage{
+							Sections: []string{`{ SectionSingle msg: {"cursor":{"firstBatch":[{"_id":"507f1f77bcf86cd799439011"}]},"ok":1} }`},
+						},
+					}},
+				},
+			},
+		},
+		{
+			parser: "MySQL TextResultSet",
+			ansVal: "550e8400-e29b-41d4-a716-446655440005",
+			reqVal: "660e8400-e29b-41d4-a716-446655440005",
+			mock: &models.Mock{
+				Name: "mysql-1", Kind: models.MySQL,
+				Spec: models.MockSpec{
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.QueryPacket{Query: "SELECT id FROM users WHERE ref = '660e8400-e29b-41d4-a716-446655440005'"},
+						},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.TextResultSet{
+								Rows: []*mysql.TextRow{{
+									Values: []mysql.ColumnEntry{{Name: "id", Value: "550e8400-e29b-41d4-a716-446655440005"}},
+								}},
+							},
+						},
+					}},
+				},
+			},
+		},
+		{
+			parser: "PostgresV2",
+			ansVal: "550e8400-e29b-41d4-a716-446655440006",
+			reqVal: "660e8400-e29b-41d4-a716-446655440006",
+			mock: &models.Mock{
+				Name: "pgv2-1", Kind: models.PostgresV2,
+				Spec: models.MockSpec{
+					PostgresRequestsV2: []postgres.Request{{
+						PacketBundle: postgres.PacketBundle{
+							Packets: []postgres.Packet{{
+								Message: map[string]interface{}{"String": "SELECT id FROM accounts WHERE code='660e8400-e29b-41d4-a716-446655440006'"},
+							}},
+						},
+					}},
+					PostgresResponsesV2: []postgres.Response{{
+						PacketBundle: postgres.PacketBundle{
+							Packets: []postgres.Packet{{
+								Message: map[string]interface{}{"Values": [][]byte{[]byte("550e8400-e29b-41d4-a716-446655440006")}},
+							}},
+						},
+					}},
+				},
+			},
+		},
+		{
+			parser: "PostgresV3 Query + Data",
+			ansVal: "550e8400-e29b-41d4-a716-446655440007",
+			reqVal: "660e8400-e29b-41d4-a716-446655440007",
+			mock: &models.Mock{
+				Name: "pgv3-1", Kind: models.PostgresV3,
+				Spec: models.MockSpec{
+					PostgresV3: &models.PostgresV3Spec{
+						Type: models.PostgresV3TypeQuery,
+						Query: &models.PostgresV3QuerySpec{
+							SQLNormalized: "SELECT id FROM ledger WHERE trace_id = $1",
+							BindValues:    models.PostgresV3Cells{{Value: "660e8400-e29b-41d4-a716-446655440007"}},
+							Response: &models.PostgresV3Response{
+								Rows: []models.PostgresV3Cells{{{Value: "550e8400-e29b-41d4-a716-446655440007"}}},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			parser: "SQS nested JSON-in-JSON (HTTP)",
+			ansVal: "550e8400-e29b-41d4-a716-446655440008",
+			reqVal: "660e8400-e29b-41d4-a716-446655440008",
+			mock: &models.Mock{
+				Name: "sqs-1", Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "POST", URL: "http://sqs.local/queue",
+						Body: `{"QueueUrl":"http://sqs.local/660e8400-e29b-41d4-a716-446655440008"}`,
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Body:       `{"Messages":[{"MessageId":"m-1","Body":"{\"order_id\":\"550e8400-e29b-41d4-a716-446655440008\"}"}]}`,
+					},
+				},
+			},
+		},
+		{
+			parser: "Redis",
+			ansVal: "550e8400-e29b-41d4-a716-446655440009",
+			reqVal: "660e8400-e29b-41d4-a716-446655440009",
+			mock: &models.Mock{
+				Name: "redis-1", Kind: models.REDIS,
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "utf-8", Data: "*2\r\n$3\r\nGET\r\n$36\r\n660e8400-e29b-41d4-a716-446655440009\r\n"}},
+					}},
+					GenericResponses: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "utf-8", Data: "$36\r\n550e8400-e29b-41d4-a716-446655440009\r\n"}},
+					}},
+				},
+			},
+		},
+		{
+			parser: "Kafka binary frame (real Keploy Type=binary)",
+			ansVal: "550e8400-e29b-41d4-a716-446655440010",
+			reqVal: "660e8400-e29b-41d4-a716-446655440010",
+			mock: &models.Mock{
+				Name: "kafka-1", Kind: models.KAFKA,
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "binary", Data: b64("\x00\x01\x02topic\x00660e8400-e29b-41d4-a716-446655440010\x00")}},
+					}},
+					GenericResponses: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "binary", Data: b64("\x00\x00\x01{\"event_id\":\"550e8400-e29b-41d4-a716-446655440010\"}\x00")}},
+					}},
+				},
+			},
+		},
+		{
+			parser: "Aerospike binary frame (real Keploy Type=binary)",
+			ansVal: "550e8400-e29b-41d4-a716-446655440011",
+			reqVal: "660e8400-e29b-41d4-a716-446655440011",
+			mock: &models.Mock{
+				Name: "aero-1", Kind: models.Aerospike,
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "binary", Data: b64("\x02\x03\x00660e8400-e29b-41d4-a716-446655440011\x00")}},
+					}},
+					GenericResponses: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "binary", Data: b64("\x02\x03\x00550e8400-e29b-41d4-a716-446655440011\x00")}},
+					}},
+				},
+			},
+		},
+		{
+			parser: "Generic TCP / Pulsar / Couchbase / Memcached / HBase / ZK base64 frame",
+			ansVal: "550e8400-e29b-41d4-a716-446655440012",
+			reqVal: "660e8400-e29b-41d4-a716-446655440012",
+			mock: &models.Mock{
+				Name: "gen-1", Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "base64", Data: b64("CMD\x00660e8400-e29b-41d4-a716-446655440012\xff")}},
+					}},
+					GenericResponses: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "base64", Data: b64("RSP\x00550e8400-e29b-41d4-a716-446655440012\xff")}},
+					}},
+				},
+			},
+		},
+		{
+			parser: "DNS",
+			ansVal: "10.20.30.40",
+			reqVal: "svc-alpha.prod.internal",
+			mock: &models.Mock{
+				Name: "dns-1", Kind: models.DNS,
+				Spec: models.MockSpec{
+					DNSReq:  &models.DNSReq{Name: "svc-alpha.prod.internal"},
+					DNSResp: &models.DNSResp{Answers: []string{"svc-alpha.prod.internal. 60 IN A 10.20.30.40"}},
+				},
+			},
+		},
+	}
+
+	for _, r := range rows {
+		t.Run(r.parser, func(t *testing.T) {
+			db := newExactOriginDB(r.mock)
+			opts := DynamicValOptions(db, recAt)
+			if !opts.IsKnownValue(r.ansVal) {
+				t.Fatalf("%s: answer value %q MUST be FromOutside=true (even count==1)", r.parser, r.ansVal)
+			}
+			if !opts.IsKnownRecordedValue(r.ansVal) {
+				t.Fatalf("%s: answer value %q MUST be InRecordedSet=true", r.parser, r.ansVal)
+			}
+			if opts.IsKnownValue(r.reqVal) {
+				t.Fatalf("%s: request-only value %q MUST NOT be FromOutside=true", r.parser, r.reqVal)
+			}
+			if !opts.IsKnownRecordedValue(r.reqVal) {
+				t.Fatalf("%s: request-only value %q MUST be InRecordedSet=true", r.parser, r.reqVal)
+			}
+			for _, extra := range r.alsoLook {
+				if !opts.IsKnownValue(extra) {
+					t.Fatalf("%s: extra answer lookup %q MUST be FromOutside=true", r.parser, extra)
+				}
+			}
+		})
+	}
+}
+
+// TestOriginIndex_AppMintedReusedAcrossOutgoingCallsIsMadeByApp proves the
+// core one-bit origin rule: an app-minted order_id sent in 3 outgoing requests
+// (and never seen in any answer or inbound request) has IsKnownValue == false
+// ("made by the app"), while cross-tenant request secrets still have
+// IsKnownRecordedValue == true so live swaps are refused.
+func TestOriginIndex_AppMintedReusedAcrossOutgoingCallsIsMadeByApp(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	appOrderID := "550e8400-e29b-41d4-a716-44665544aaaa"
+	tenantBKey := "sk_live_tenant_b_9876543210abcdef"
+
+	db := newExactOriginDB(
+		&models.Mock{
+			Name: "call-1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "POST", URL: "http://orders/v1",
+					Header: map[string]string{"X-Api-Key": "sk_live_tenant_a_1111111111111111"},
+					Body:   `{"order_id":"` + appOrderID + `","opaque_blob":"K9mP2xR7vN4qT8wB1cF5hJ3z"}`,
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+		&models.Mock{
+			Name: "call-2", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "POST", URL: "http://payments/v1",
+					Header: map[string]string{"X-Api-Key": tenantBKey},
+					Body:   `{"order_id":"` + appOrderID + `","opaque_blob":"L8nQ3yS6wM5rU9xC2dG6jK4a"}`,
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"charged":true}`},
+			},
+		},
+		&models.Mock{
+			Name: "call-3", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "POST", URL: "http://audit/v1",
+					Body: `{"order_id":"` + appOrderID + `"}`,
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"logged":true}`},
+			},
+		},
+	)
+
+	opts := DynamicValOptions(db, recAt)
+	if opts.IsKnownValue(appOrderID) {
+		t.Fatalf("app-minted order_id %q seen only in 3 outgoing requests must have IsKnownValue==false", appOrderID)
+	}
+	if !opts.IsKnownRecordedValue(appOrderID) {
+		t.Fatalf("app-minted order_id %q must still be in InRecordedSet", appOrderID)
+	}
+	// Cross-tenant key seen in call-2 request must be caught by IsKnownRecordedValue.
+	if !opts.IsKnownRecordedValue(tenantBKey) {
+		t.Fatalf("tenant B X-Api-Key %q must be in InRecordedSet to refuse cross-tenant swaps", tenantBKey)
+	}
+	// Cross-call differences must NEVER fabricate IsObservedChanging without
+	// an explicit provider.
+	if opts.IsObservedChanging != nil {
+		t.Fatalf("IsObservedChanging must be nil without an explicit provider")
+	}
+}
+
+// TestOriginIndex_TokenAnswerRotationVsCrossTenantSwap verifies token-answer
+// origin tracking: tokens from POST /oauth/token track their endpoint so
+// rotation from the same token endpoint is distinguished from another
+// endpoint's token or another tenant's static key.
+func TestOriginIndex_TokenAnswerRotationVsCrossTenantSwap(t *testing.T) {
+	recTokA := "eyJhbGciOiJIUzI1NiJ9.token_from_oauth_a.sig111"
+	recTokA2 := "eyJhbGciOiJIUzI1NiJ9.token_from_oauth_a.sig222"
+	recTokOther := "eyJhbGciOiJIUzI1NiJ9.token_from_other_ep.sig333"
+	staticTenantB := "tenant-b-static-secret-999999"
+	freshLiveTok := "eyJhbGciOiJIUzI1NiJ9.fresh_live_token.sig444"
+
+	db := newExactOriginDB(
+		&models.Mock{
+			Name: "oauth-1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://auth.example.com/oauth/token"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + recTokA + `","expires_in":3600}`},
+			},
+		},
+		&models.Mock{
+			Name: "oauth-2", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://auth.example.com/oauth/token"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + recTokA2 + `","expires_in":3600}`},
+			},
+		},
+		&models.Mock{
+			Name: "other-auth", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://partner.example.com/v2/token"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + recTokOther + `"}`},
+			},
+		},
+		&models.Mock{
+			Name: "tenant-b-call", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "GET", URL: "https://api.example.com/data",
+					Header: map[string]string{"Authorization": "Bearer " + staticTenantB},
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{}`},
+			},
+		},
+	)
+
+	setIdx, _, complete := DynamicValOriginIndex(db)
+	if !complete || setIdx == nil {
+		t.Fatal("expected complete origin index")
+	}
+	if !setIdx.FromTokenAnswer(recTokA) {
+		t.Fatal("expected recTokA to be marked FromTokenAnswer")
+	}
+	if setIdx.FromTokenAnswer(staticTenantB) {
+		t.Fatal("static request key must NOT be marked FromTokenAnswer")
+	}
+	if !setIdx.SameTokenAnswerOrigin(recTokA, recTokA2) {
+		t.Fatal("two tokens from the same /oauth/token endpoint must share SameTokenAnswerOrigin")
+	}
+	if !setIdx.SameTokenAnswerOrigin(recTokA, freshLiveTok) {
+		t.Fatal("freshly issued live token replacing a token-answer token must be allowed")
+	}
+	if setIdx.SameTokenAnswerOrigin(recTokA, recTokOther) {
+		t.Fatal("token from a different endpoint must NOT pass SameTokenAnswerOrigin")
+	}
+	if setIdx.SameTokenAnswerOrigin(recTokA, staticTenantB) {
+		t.Fatal("swapping to another tenant's recorded static key must NOT pass SameTokenAnswerOrigin")
+	}
+
+	// End-to-end verification through DynamicValOptions -> MatchHeader:
+	// IsCredentialRotation is wired to setIdx.SameTokenAnswerOrigin.
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	jwtA1 := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMSIsImV4cCI6MTc5ODAxMjgwMH0.sigA111111111111111"
+	jwtA2 := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMSIsImV4cCI6MTc5ODAxNjQwMH0.sigA222222222222222"
+	jwtFresh := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMSIsImV4cCI6MTc5ODAyMDAwMH0.sigA333333333333333"
+	jwtOther := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMSIsImV4cCI6MTc5ODAxNjQwMH0.sigO444444444444444"
+	dbRot := newExactOriginDB(
+		&models.Mock{
+			Name: "rot-a1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://auth.example.com/oauth/token"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + jwtA1 + `"}`},
+			},
+		},
+		&models.Mock{
+			Name: "rot-a2", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://auth.example.com/oauth/token"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + jwtA2 + `"}`},
+			},
+		},
+		&models.Mock{
+			Name: "rot-other", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://other.example.com/oauth/token"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"access_token":"` + jwtOther + `"}`},
+			},
+		},
+	)
+	rotOpts := DynamicValOptions(dbRot, recAt)
+	if rotOpts.IsCredentialRotation == nil {
+		t.Fatal("DynamicValOptions must wire IsCredentialRotation to SameTokenAnswerOrigin")
+	}
+	if _, ok := dynamicval.MatchHeader("Authorization", "Bearer "+jwtA1, "Bearer "+jwtA2, rotOpts); !ok {
+		t.Fatal("same-endpoint rotated OAuth JWT must be allowed via IsCredentialRotation")
+	}
+	if _, ok := dynamicval.MatchHeader("Authorization", "Bearer "+jwtA1, "Bearer "+jwtFresh, rotOpts); !ok {
+		t.Fatal("freshly issued live OAuth JWT replacing same-endpoint token must be allowed")
+	}
+	if _, ok := dynamicval.MatchHeader("Authorization", "Bearer "+jwtA1, "Bearer "+jwtOther, rotOpts); ok {
+		t.Fatal("swapping to a different endpoint's recorded JWT must be refused")
+	}
+
+	// Non-credential pagination/sync tokens (continuation_token, next_token,
+	// page_token, x-ms-continuation) MUST stay exact answers (FromOutside=true)
+	// and MUST NOT be classified as rotating credentials (FromTokenAnswer=false).
+	contTok := "cont_page2_cursor_abcdef123456"
+	nextTok := "next_page3_cursor_fedcba654321"
+	dbPage := newExactOriginDB(&models.Mock{
+		Name: "list-page", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{Method: "GET", URL: "https://api.example.com/items"},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Header:     map[string]string{"x-ms-continuation": contTok},
+				Body:       `{"next_token":"` + nextTok + `","continuation_token":"` + contTok + `"}`,
+			},
+		},
+	})
+	pageIdx, _, okPage := DynamicValOriginIndex(dbPage)
+	if !okPage || pageIdx == nil {
+		t.Fatal("expected complete origin index for pagination response")
+	}
+	if !pageIdx.FromOutside(contTok) || !pageIdx.FromOutside(nextTok) {
+		t.Fatal("pagination tokens in response must still be FromOutside=true")
+	}
+	if pageIdx.FromTokenAnswer(contTok) || pageIdx.FromTokenAnswer(nextTok) {
+		t.Fatal("pagination/continuation tokens must NOT be marked FromTokenAnswer")
+	}
+}
+
+// TestOriginIndex_MultiRestaging3rd4th5thAndSingleFlight proves:
+//  1. 50 concurrent goroutines on a fresh staging trigger exactly ONE build.
+//  2. The index is reused across repeated lookups in the same staging.
+//  3. Restaging 2nd, 3rd, 4th, and 5th times drops the previous index cleanly
+//     and reflects ONLY the newly staged set.
+func TestOriginIndex_MultiRestaging3rd4th5thAndSingleFlight(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	makeSet := func(gen int) *models.Mock {
+		id := fmt.Sprintf("550e8400-e29b-41d4-a716-44665544%04d", gen)
+		return &models.Mock{
+			Name: fmt.Sprintf("mock-%d", gen), Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/item"},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + id + `"}`},
+			},
+		}
+	}
+
+	db := newExactOriginDB(makeSet(1))
+	db.buildDelay = 20 * time.Millisecond
+
+	// 50 concurrent callers on staging #1 -> exactly ONE RangeAllRecordedSet call.
+	const workers = 50
+	var wg sync.WaitGroup
+	id1 := "550e8400-e29b-41d4-a716-446655440001"
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			opts := DynamicValOptions(db, recAt)
+			if !opts.IsKnownValue(id1) {
+				t.Errorf("concurrent lookup missed %s", id1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := db.rangeCalls.Load(); got != 1 {
+		t.Fatalf("single-flight failed: %d parallel callers triggered %d builds, want 1", workers, got)
+	}
+
+	// Repeat lookups on staging #1 must reuse cache (still 1 build).
+	db.buildDelay = 0
+	for i := 0; i < 20; i++ {
+		if !DynamicValOptions(db, recAt).IsKnownValue(id1) {
+			t.Fatal("cached staging #1 lookup failed")
+		}
+	}
+	if got := db.rangeCalls.Load(); got != 1 {
+		t.Fatalf("cached lookups rebuilt index: got %d, want 1", got)
+	}
+
+	// Restage for 2nd, 3rd, 4th, and 5th stagings.
+	// Verify WhenRestaged drops the cached index immediately on EVERY restage
+	// (before the next lookup), proving the callback is re-registered per build
+	// rather than gated behind sync.Once.
+	cacheVal, okCache := db.Keep(dynamicValCacheSlot{}, func() any { return nil })
+	cache, _ := cacheVal.(*dynamicValSetCache)
+	if !okCache || cache == nil {
+		t.Fatal("expected dynamicValSetCache stored via Keep")
+	}
+	for gen := 2; gen <= 5; gen++ {
+		prevID := fmt.Sprintf("550e8400-e29b-41d4-a716-44665544%04d", gen-1)
+		curID := fmt.Sprintf("550e8400-e29b-41d4-a716-44665544%04d", gen)
+		db.restage(makeSet(gen))
+		cache.mu.Lock()
+		stillBuilt, stillKnown := cache.built, cache.known
+		cache.mu.Unlock()
+		if stillBuilt || stillKnown != nil {
+			t.Fatalf("staging #%d: WhenRestaged failed to release previous index immediately (built=%v known=%v)", gen, stillBuilt, stillKnown != nil)
+		}
+		opts := DynamicValOptions(db, recAt)
+		if opts.IsKnownValue(prevID) {
+			t.Fatalf("staging #%d leaked previous staging's value %s", gen, prevID)
+		}
+		if !opts.IsKnownValue(curID) {
+			t.Fatalf("staging #%d missed its own value %s", gen, curID)
+		}
+		if got := db.rangeCalls.Load(); got != int64(gen) {
+			t.Fatalf("staging #%d build count = %d, want %d", gen, got, gen)
+		}
+	}
+}
+
+// TestOriginIndex_FailClosedEveryDegradedState proves every failure mode fails
+// closed (IsKnownValue and IsKnownRecordedValue return true, never caching a
+// partial/broken index).
+func TestOriginIndex_FailClosedEveryDegradedState(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	probe := "99999999-e29b-41d4-a716-446655449999"
+
+	assertFailClosed := func(t *testing.T, label string, opts dynamicval.Options) {
+		t.Helper()
+		if !opts.IsKnownValue(probe) || !opts.IsKnownRecordedValue(probe) {
+			t.Fatalf("%s: expected fail-closed (both true), got known=%v recorded=%v", label, opts.IsKnownValue(probe), opts.IsKnownRecordedValue(probe))
+		}
+	}
+
+	// 1. nil db
+	assertFailClosed(t, "nil db", DynamicValOptions(nil, recAt))
+
+	// 2. Store not in exact mode
+	dbNotExact := newExactOriginDB()
+	dbNotExact.exact = false
+	assertFailClosed(t, "ExactServing==false", DynamicValOptions(dbNotExact, recAt))
+
+	// 3. Old proxy / whole == false
+	dbIncomplete := newExactOriginDB()
+	dbIncomplete.whole = false
+	assertFailClosed(t, "whole==false", DynamicValOptions(dbIncomplete, recAt))
+
+	// 4. Load error mid-range
+	dbLoadErr := newExactOriginDB(&models.Mock{Name: "m1", Kind: models.HTTP})
+	dbLoadErr.loadErrAt = 1
+	assertFailClosed(t, "load error", DynamicValOptions(dbLoadErr, recAt))
+
+	// 5. RestagedGeneration / ElsewhereGeneration
+	dbRestaged := newExactOriginDB()
+	dbRestaged.epoch = RestagedGeneration
+	assertFailClosed(t, "RestagedGeneration", DynamicValOptions(dbRestaged, recAt))
+	dbElsewhere := newExactOriginDB()
+	dbElsewhere.epoch = ElsewhereGeneration
+	assertFailClosed(t, "ElsewhereGeneration", DynamicValOptions(dbElsewhere, recAt))
+
+	// 6. Unread inbound request (>16 MiB or moved heldScope)
+	dbUnread := newExactOriginDB()
+	dbUnread.inboundUnread = true
+	assertFailClosed(t, "unread inbound", DynamicValOptions(dbUnread, recAt))
+}
+
+// TestOriginIndex_InboundAndAppClockAndProviders verifies inbound request
+// merging, app clock/zone wiring, and frozen provider interface compatibility.
+func TestOriginIndex_InboundAndAppClockAndProviders(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	frozenAppNow := time.Date(2026, 12, 24, 15, 30, 0, 0, ist)
+
+	inbound := dynamicval.NewKnownSet()
+	inbound.AddInbound("cust-inbound-424242")
+	inbound.Freeze()
+
+	db := newExactOriginDB(&models.Mock{
+		Name: "m1", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/ok"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+		},
+	})
+	db.inbound = inbound
+	db.appClock = func(time.Time) (time.Time, bool) { return frozenAppNow, true }
+
+	opts := DynamicValOptions(db, recAt)
+	if !opts.IsKnownValue("cust-inbound-424242") {
+		t.Fatal("inbound request value must be marked FromOutside=true")
+	}
+	if opts.IsKnownValue("fresh-app-minted-999999") {
+		t.Fatal("fresh unseen value must be FromOutside=false")
+	}
+	if !opts.Now.Equal(frozenAppNow) || opts.Now.Location().String() != "IST" {
+		t.Fatalf("opts.Now = %v (%s), want %v (IST)", opts.Now, opts.Now.Location(), frozenAppNow)
+	}
+
+	// Frozen DynamicValKnownProvider & DynamicValObservedChangingProvider still work.
+	kdb := &stubDynamicValKnownDB{
+		stubOriginDB: db,
+		knownProv:    func(v string) bool { return v == "prov-known" },
+		recProv:      func(v string) bool { return v == "prov-rec" },
+		changingProv: func(f string) bool { return f == "explicit_field" },
+	}
+	kopts := DynamicValOptions(kdb, recAt)
+	if !kopts.IsKnownValue("prov-known") || kopts.IsKnownValue("other") {
+		t.Fatal("DynamicValKnownProvider.DynamicValKnownValue not wired")
+	}
+	if !kopts.IsKnownRecordedValue("prov-rec") || kopts.IsKnownRecordedValue("other") {
+		t.Fatal("DynamicValKnownProvider.DynamicValRecordedValue not wired")
+	}
+	if kopts.IsObservedChanging == nil || !kopts.IsObservedChanging("explicit_field") || kopts.IsObservedChanging("other") {
+		t.Fatal("DynamicValObservedChangingProvider not wired")
+	}
+}
+
+// TestOriginIndex_No64KiBCapAnd16MiBBody verifies that values past 64 KiB and
+// at the tail of a 16 MiB body are indexed without pinning the 16 MiB buffer
+// on the heap.
+func TestOriginIndex_No64KiBCapAnd16MiBBody(t *testing.T) {
+	tailUUID := "550e8400-e29b-41d4-a716-44665544ffff"
+	midUUID := "550e8400-e29b-41d4-a716-44665544eeee"
+
+	var sb strings.Builder
+	sb.Grow(16<<20 + 256)
+	sb.WriteString(`{"pad":"`)
+	chunk := strings.Repeat("a", 4096)
+	for i := 0; i < 40; i++ { // 160 KiB before midUUID (well past old 64 KiB cap)
+		sb.WriteString(chunk)
+	}
+	sb.WriteString(`","mid":"` + midUUID + `","tail_pad":"`)
+	for sb.Len() < (16<<20)-128 {
+		sb.WriteString(chunk)
+	}
+	sb.WriteString(`","tail":"` + tailUUID + `"}`)
+
+	body := sb.String()
+	db := newExactOriginDB(&models.Mock{
+		Name: "giant-16m", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/giant"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: body},
+		},
+	})
+
+	start := time.Now()
+	setIdx, _, ok := DynamicValOriginIndex(db)
+	elapsed := time.Since(start)
+	if !ok || setIdx == nil {
+		t.Fatal("expected complete origin index for 16 MiB body")
+	}
+	if !setIdx.FromOutside(midUUID) {
+		t.Fatalf("UUID at 160 KiB (%s) missed — 64 KiB cap regression!", midUUID)
+	}
+	if !setIdx.FromOutside(tailUUID) {
+		t.Fatalf("UUID at 16 MiB tail (%s) missed!", tailUUID)
+	}
+	if !setIdx.FromOutside(strings.ReplaceAll(tailUUID, "-", "")) {
+		t.Fatalf("dashless canonical form of 16 MiB tail UUID missed!")
+	}
+
+	// Drop mock references and confirm the 16 MiB body is NOT pinned by KnownSet.
+	db.mocks = nil
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	outside, recorded := setIdx.HashCount()
+	t.Logf("16 MiB body origin index: build=%v outside_hashes=%d recorded_hashes=%d heap_alloc=%.2f MiB",
+		elapsed, outside, recorded, float64(ms.HeapAlloc)/(1<<20))
+	if ms.HeapAlloc > 12<<20 {
+		t.Fatalf("16 MiB body buffer appears pinned on heap: HeapAlloc=%.2f MiB", float64(ms.HeapAlloc)/(1<<20))
+	}
+	// Keep setIdx alive across GC measurement.
+	if !setIdx.FromOutside(tailUUID) {
+		t.Fatal("setIdx lost tailUUID after GC")
+	}
+}
+
+// TestOriginIndex_Scale100kRecordings measures build time and retained memory
+// across 100,000 recorded mocks streamed on demand (as DiskMocks.RangeAll does).
+func TestOriginIndex_Scale100kRecordings(t *testing.T) {
+	const total = 100_000
+	db := &streamingScaleOriginDB{total: total}
+
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	start := time.Now()
+	setIdx, _, ok := DynamicValOriginIndex(db)
+	elapsed := time.Since(start)
+	if !ok || setIdx == nil {
+		t.Fatal("expected complete origin index for 100k streaming mocks")
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	firstAns := "550e8400-e29b-41d4-a716-000000000000"
+	lastAns := fmt.Sprintf("550e8400-e29b-41d4-a716-%012d", total-1)
+	lastReq := fmt.Sprintf("660e8400-e29b-41d4-a716-%012d", total-1)
+	if !setIdx.FromOutside(firstAns) || !setIdx.FromOutside(lastAns) {
+		t.Fatal("100k origin index missed first or last answer UUID")
+	}
+	if setIdx.FromOutside(lastReq) {
+		t.Fatal("100k origin index misclassified request-only UUID as FromOutside")
+	}
+	if !setIdx.InRecordedSet(lastReq) {
+		t.Fatal("100k origin index missed request-only UUID in InRecordedSet")
+	}
+
+	outside, recorded := setIdx.HashCount()
+	var deltaBytes int64
+	if after.HeapAlloc > before.HeapAlloc {
+		deltaBytes = int64(after.HeapAlloc - before.HeapAlloc)
+	}
+	t.Logf("100k recordings origin index: build=%v outside_hashes=%d recorded_hashes=%d heap_delta=%.2f MiB heap_alloc=%.2f MiB",
+		elapsed, outside, recorded, float64(deltaBytes)/(1<<20), float64(after.HeapAlloc)/(1<<20))
+
+	// With 8 bytes per hash in flat sorted []uint64, 100k mocks (~200k outside +
+	// ~400k recorded hashes) stays well under 32 MiB retained heap.
+	if deltaBytes > 64<<20 {
+		t.Fatalf("100k origin index retained too much heap: %.2f MiB (want < 64 MiB)", float64(deltaBytes)/(1<<20))
+	}
+}
+
+type streamingScaleOriginDB struct {
+	MockMemDb
+	total int
+	kept  sync.Map
+}
+
+func (s *streamingScaleOriginDB) ExactServing() bool   { return true }
+func (s *streamingScaleOriginDB) StagingEpoch() uint64 { return 1 }
+func (s *streamingScaleOriginDB) Keep(slot any, mk func() any) (any, bool) {
+	v, _ := s.kept.LoadOrStore(slot, mk())
+	return v, true
+}
+func (s *streamingScaleOriginDB) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	for i := 0; i < s.total; i++ {
+		idx := i
+		if !visit(fmt.Sprintf("m-%d", idx), func() (*models.Mock, error) {
+			ansUUID := fmt.Sprintf("550e8400-e29b-41d4-a716-%012d", idx)
+			reqUUID := fmt.Sprintf("660e8400-e29b-41d4-a716-%012d", idx)
+			return &models.Mock{
+				Name: fmt.Sprintf("m-%d", idx),
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: "POST", URL: "http://svc/orders", Body: `{"req":"` + reqUUID + `"}`},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + ansUUID + `"}`},
+				},
+			}, nil
+		}) {
+			return true, nil
+		}
+	}
+	return true, nil
+}
+
+// TestOriginIndex_ListmonkTwoInsertsWithClientUUIDs covers the Listmonk
+// changing-values scenario: two PostgresV3 INSERTs with client-minted UUIDs
+// in BindValues (no learned noise) have FromOutside == false ("made by the
+// app") so dynamicval accepts fresh per-run UUIDs on both INSERTs, whereas a
+// third INSERT carrying a UUID that previously appeared in a DB SELECT answer
+// has FromOutside == true and is refused.
+func TestOriginIndex_ListmonkTwoInsertsWithClientUUIDs(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	uuidSub1 := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c51"
+	uuidSub2 := "7d2b4e91-3c8a-4f12-9a6e-5b0d8c3f1a24"
+	liveSub1 := "f1e4a8c3-6d29-4b5e-a07c-8e3f2b19d460"
+	liveSub2 := "4c9a1e72-8f3b-4d61-92e5-3a7c0f8b6d19"
+	dbListUUID := "e8b3d149-5a7c-4f20-8e94-1c6a3b7d9e02"
+	liveListSwap := "2f7c9a64-1e8b-4a35-9d12-6e4b8c0f3a75"
+
+	db := newExactOriginDB(
+		&models.Mock{
+			Name: "pg3-select-list", Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "SELECT id, uuid FROM lists WHERE id = $1",
+						BindValues:    models.PostgresV3Cells{{Value: int64(1)}},
+						Response: &models.PostgresV3Response{
+							Rows: []models.PostgresV3Cells{
+								{{Value: int64(1)}, {Value: dbListUUID}},
+							},
+						},
+					},
+				},
+			},
+		},
+		&models.Mock{
+			Name: "pg3-insert-sub-1", Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "INSERT INTO subscribers (uuid, email, name) VALUES ($1, $2, $3)",
+						BindValues: models.PostgresV3Cells{
+							{Value: uuidSub1},
+							{Value: "alice@example.com"},
+							{Value: "Alice"},
+						},
+						Response: &models.PostgresV3Response{CommandComplete: "INSERT 0 1"},
+					},
+				},
+			},
+		},
+		&models.Mock{
+			Name: "pg3-insert-sub-2", Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "INSERT INTO subscribers (uuid, email, name) VALUES ($1, $2, $3)",
+						BindValues: models.PostgresV3Cells{
+							{Value: uuidSub2},
+							{Value: "bob@example.com"},
+							{Value: "Bob"},
+						},
+						Response: &models.PostgresV3Response{CommandComplete: "INSERT 0 1"},
+					},
+				},
+			},
+		},
+		// Even when the app reuses its own minted uuidSub1 in a second
+		// outgoing INSERT (subscriber_lists), it never came from an answer.
+		&models.Mock{
+			Name: "pg3-insert-sub-list-1", Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "INSERT INTO subscriber_lists (sub_uuid, list_uuid) VALUES ($1, $2)",
+						BindValues: models.PostgresV3Cells{
+							{Value: uuidSub1},
+							{Value: dbListUUID},
+						},
+						Response: &models.PostgresV3Response{CommandComplete: "INSERT 0 1"},
+					},
+				},
+			},
+		},
+	)
+
+	opts := DynamicValOptions(db, recAt)
+	if opts.IsObservedChanging != nil {
+		t.Fatal("Listmonk row must pass without any learned noise")
+	}
+	for _, rec := range []struct{ rec, live string }{{uuidSub1, liveSub1}, {uuidSub2, liveSub2}} {
+		if opts.IsKnownValue(rec.rec) {
+			t.Fatalf("client-minted UUID %s must have FromOutside=false", rec.rec)
+		}
+		if !opts.IsKnownRecordedValue(rec.rec) {
+			t.Fatalf("client-minted UUID %s must have InRecordedSet=true", rec.rec)
+		}
+		if _, ok := dynamicval.MatchValue(rec.rec, rec.live, opts); !ok {
+			t.Fatalf("dynamicval.MatchValue(%s, %s) refused client-minted INSERT UUID", rec.rec, rec.live)
+		}
+		// Swapping to another recorded subscriber's UUID must still be refused!
+		if _, ok := dynamicval.MatchValue(rec.rec, uuidSub2, opts); rec.rec != uuidSub2 && ok {
+			t.Fatalf("dynamicval.MatchValue(%s, %s) allowed cross-record UUID swap", rec.rec, uuidSub2)
+		}
+	}
+	// DB-originated list UUID MUST be FromOutside=true and refused on diff.
+	if !opts.IsKnownValue(dbListUUID) {
+		t.Fatalf("DB-returned list UUID %s must have FromOutside=true", dbListUUID)
+	}
+	if _, ok := dynamicval.MatchValue(dbListUUID, liveListSwap, opts); ok {
+		t.Fatalf("dynamicval.MatchValue allowed changing DB-returned list UUID %s -> %s", dbListUUID, liveListSwap)
+	}
+}
+
+// TestOriginIndex_SpilledResponseHydrationAndFailClosed verifies that spilled
+// mocks are hydrated on a ShallowCopy without mutating the original spilled
+// mock, and that hydration errors fail closed.
+func TestOriginIndex_SpilledResponseHydrationAndFailClosed(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	spilledAns := "550e8400-e29b-41d4-a716-446655447101"
+
+	m := &models.Mock{
+		Name: "spilled-1", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://svc/large"},
+		},
+	}
+	m.SetSpilled(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		return &models.HTTPResp{StatusCode: 200, Body: `{"id":"` + spilledAns + `"}`}, nil, nil
+	}, 16384, [32]byte{})
+
+	db := newExactOriginDB(m)
+	opts := DynamicValOptions(db, recAt)
+	if !opts.IsKnownValue(spilledAns) {
+		t.Fatalf("spilled response answer %s missed after hydration", spilledAns)
+	}
+	if !m.HasSpilledResponse() || m.Spec.HTTPResp != nil {
+		t.Fatal("hydrating a ShallowCopy mutated the resident spilled mock in place")
+	}
+
+	// Failing hydrator MUST fail closed.
+	mErr := &models.Mock{
+		Name: "spilled-err", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://svc/broken"},
+		},
+	}
+	mErr.SetSpilled(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		return nil, nil, errors.New("spilled blob corrupted")
+	}, 16384, [32]byte{})
+	dbErr := newExactOriginDB(mErr)
+	if !DynamicValOptions(dbErr, recAt).IsKnownValue("brand-new-unseen-777777") {
+		t.Fatal("hydration failure must fail closed")
+	}
+}
+
+// TestOriginIndex_DeepJSONTokenNoPanic verifies that >=17-level nested JSON
+// containing token keywords never panics and still tracks deep token fields.
+func TestOriginIndex_DeepJSONTokenNoPanic(t *testing.T) {
+	const depth = 25
+	deepTok := "eyJhbGciOiJIUzI1NiJ9.deep_level_25_token.sig999"
+	var sb strings.Builder
+	for i := 0; i < depth; i++ {
+		sb.WriteString(`{"n":`)
+	}
+	sb.WriteString(`{"next_token":"page_cursor_123456","access_token":"` + deepTok + `"}`)
+	for i := 0; i < depth; i++ {
+		sb.WriteByte('}')
+	}
+
+	db := newExactOriginDB(&models.Mock{
+		Name: "deep-json", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://auth.example.com/deep"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: sb.String()},
+		},
+	})
+	setIdx, _, complete := DynamicValOriginIndex(db)
+	if !complete || setIdx == nil {
+		t.Fatal("expected complete origin index for 25-deep JSON")
+	}
+	if !setIdx.FromTokenAnswer(deepTok) {
+		t.Fatalf("deep level-%d access_token was not tracked in FromTokenAnswer", depth)
+	}
+	if setIdx.FromTokenAnswer("page_cursor_123456") {
+		t.Fatal("pagination next_token must NOT be tracked as FromTokenAnswer")
+	}
+}
+
+type typedNilStringer struct{ s string }
+
+func (t *typedNilStringer) String() string { return t.s }
+
+// TestOriginIndex_TypedNilTimeAndTimestampNonPoisoning verifies:
+//  1. (*time.Time)(nil), &time.Time{}, and typed-nil fmt.Stringer never panic
+//     and never poison KnownSet with recorded timestamps.
+//  2. HTTP Date/Expires/Last-Modified response headers and SQL date/datetime
+//     strings never enter FromOutside, so dynamicval.MatchHeader("Date", ...)
+//     and dynamicval.MatchTimestamp("2026-12-23", "2026-12-24", opts) pass.
+func TestOriginIndex_TypedNilTimeAndTimestampNonPoisoning(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
+	var nilTimePtr *time.Time
+	var nilStrPtr *typedNilStringer
+	nonNilTime := recAt
+
+	db := newExactOriginDB(
+		&models.Mock{
+			Name: "http-date-hdr", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "GET", URL: "http://svc/time"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header: map[string]string{
+						"Date":          "Wed, 23 Dec 2026 10:00:00 GMT",
+						"Expires":       "Thu, 24 Dec 2026 10:00:00 GMT",
+						"Last-Modified": "Tue, 22 Dec 2026 09:00:00 GMT",
+						"X-Real-ID":     "550e8400-e29b-41d4-a716-446655447201",
+					},
+					Body: `{"ok":true}`,
+				},
+			},
+		},
+		&models.Mock{
+			Name: "pg3-dates-and-nils", Kind: models.PostgresV3,
+			Spec: models.MockSpec{
+				PostgresV3: &models.PostgresV3Spec{
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "SELECT created_at, day, flag FROM events",
+						Response: &models.PostgresV3Response{
+							Rows: []models.PostgresV3Cells{
+								{
+									{Value: nilTimePtr},
+									{Value: &nonNilTime},
+									{Value: nilStrPtr},
+									{Value: "2026-12-23"},
+									{Value: "2026-12-23 10:00:00"},
+									{Value: "1"},
+									{Value: "550e8400-e29b-41d4-a716-446655447202"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+	db.appClock = func(time.Time) (time.Time, bool) { return liveNow, true }
+
+	opts := DynamicValOptions(db, recAt)
+	if !opts.IsKnownValue("550e8400-e29b-41d4-a716-446655447201") || !opts.IsKnownValue("550e8400-e29b-41d4-a716-446655447202") {
+		t.Fatal("real header/SQL answer UUIDs must remain in FromOutside")
+	}
+	for _, poisoned := range []string{
+		"Wed, 23 Dec 2026 10:00:00 GMT",
+		"2026-12-23",
+		"2026-12-23 10:00:00",
+		nonNilTime.String(),
+		"1",
+	} {
+		if opts.IsKnownValue(poisoned) {
+			t.Fatalf("timestamp/short scalar %q poisoned FromOutside!", poisoned)
+		}
+	}
+	if _, ok := dynamicval.MatchHeader("Date", "Wed, 23 Dec 2026 10:00:00 GMT", "Thu, 24 Dec 2026 11:00:00 GMT", opts); !ok {
+		t.Fatal("dynamicval.MatchHeader(\"Date\", ...) failed — response Date header poisoned KnownSet")
+	}
+	if !dynamicval.MatchTimestamp("2026-12-23", "2026-12-24", opts) {
+		t.Fatal("dynamicval.MatchTimestamp(\"2026-12-23\", \"2026-12-24\", opts) failed — SQL plain date poisoned KnownSet")
+	}
+}
+
+// TestOriginIndex_JSONUnicodeEscapeFormAndPayloadFallback verifies \u0022
+// JSON escapes, HTTPReq.Form (Values + FileContents), and MySQL/PostgresV2
+// response Payload base64 fallback.
+func TestOriginIndex_JSONUnicodeEscapeFormAndPayloadFallback(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	uniAns := "550e8400-e29b-41d4-a716-446655447301"
+	formVal := "660e8400-e29b-41d4-a716-446655447302"
+	formFile := "660e8400-e29b-41d4-a716-446655447303"
+	mysqlRespPay := "550e8400-e29b-41d4-a716-446655447304"
+	pg2RespPay := "550e8400-e29b-41d4-a716-446655447305"
+
+	db := newExactOriginDB(
+		&models.Mock{
+			Name: "http-form-and-uni", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "POST", URL: "http://svc/upload",
+					Form: []models.FormData{{
+						Key:          "doc",
+						Values:       []string{formVal},
+						FileContents: [][]byte{[]byte("file-id:" + formFile)},
+					}},
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Body:       `{"nested":"{\u0022id\u0022:\u0022` + uniAns + `\u0022}"}`,
+				},
+			},
+		},
+		&models.Mock{
+			Name: "mysql-resp-payload", Kind: models.MySQL,
+			Spec: models.MockSpec{
+				MySQLResponses: []mysql.Response{{
+					Payload: base64.StdEncoding.EncodeToString([]byte("ROW:" + mysqlRespPay)),
+				}},
+			},
+		},
+		&models.Mock{
+			Name: "pg2-resp-payload", Kind: models.Postgres,
+			Spec: models.MockSpec{
+				PostgresResponsesV2: []postgres.Response{{
+					Payload: base64.StdEncoding.EncodeToString([]byte("ROW:" + pg2RespPay)),
+				}},
+			},
+		},
+	)
+
+	opts := DynamicValOptions(db, recAt)
+	for _, av := range []string{uniAns, mysqlRespPay, pg2RespPay} {
+		if !opts.IsKnownValue(av) {
+			t.Fatalf("answer value %s missed in FromOutside", av)
+		}
+	}
+	for _, rv := range []string{formVal, formFile} {
+		if opts.IsKnownValue(rv) {
+			t.Fatalf("request value %s must NOT be FromOutside", rv)
+		}
+		if !opts.IsKnownRecordedValue(rv) {
+			t.Fatalf("request value %s missed in InRecordedSet", rv)
+		}
+	}
+}
+
+// TestOriginIndex_CacheEpochRegressionAndRestageRace deterministically verifies
+// both concurrent restaging invariants:
+//  1. A lagging epoch-1 goroutine waking up after epoch 2 stored and registered
+//     WhenRestaged cannot disable invalidation of epoch 2 when epoch 3 restages
+//     (or when the store closes) because invalidateIfStale reads the live epoch.
+//  2. A lagging epoch-1 build cannot regress c.epoch backwards from 2 to 1 even
+//     after epoch 2 was already invalidated (c.built == false).
+func TestOriginIndex_CacheEpochRegressionAndRestageRace(t *testing.T) {
+	// 1. WhenRestaged slot overwrite cannot pin epoch 2 after epoch 3 restages.
+	m1 := &models.Mock{
+		Name: "m-e1", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/e1"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"550e8400-e29b-41d4-a716-446655447401"}`},
+		},
+	}
+	m2 := &models.Mock{
+		Name: "m-e2", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/e2"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"550e8400-e29b-41d4-a716-446655447402"}`},
+		},
+	}
+	m3 := &models.Mock{
+		Name: "m-e3", Kind: models.HTTP,
+		Spec: models.MockSpec{
+			HTTPReq:  &models.HTTPReq{Method: "GET", URL: "http://svc/e3"},
+			HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":"550e8400-e29b-41d4-a716-446655447403"}`},
+		},
+	}
+
+	db := newExactOriginDB(m1)
+	c := &dynamicValSetCache{}
+	if _, ok := c.getOrBuild(db); !ok {
+		t.Fatal("epoch 1 build failed")
+	}
+	// Advance to epoch 2 and build.
+	db.restage(m2)
+	if _, ok := c.getOrBuild(db); !ok {
+		t.Fatal("epoch 2 build failed")
+	}
+	// Simulate a lagging epoch-1 goroutine overwriting the single WhenRestaged
+	// slot AFTER epoch 2 already registered its callback.
+	WhenRestaged(db, dynamicValCacheSlot{}, func() {
+		c.invalidateIfStale(db)
+	})
+	// Restage to epoch 3: epoch 2 MUST still be invalidated (never pinned).
+	db.restage(m3)
+	c.mu.Lock()
+	if c.built || c.known != nil {
+		c.mu.Unlock()
+		t.Fatal("WhenRestaged slot overwrite pinned epoch 2 KnownSet after epoch 3 restaging")
+	}
+	c.mu.Unlock()
+
+	// 2. Backwards c.epoch regression prevented even when c.built == false.
+	// Simulate c having previously cached epoch 2 and then invalidated it
+	// (c.epoch == 2, c.built == false), while a lagging epoch-1 goroutine tries
+	// to store epoch 1.
+	dbLag := newExactOriginDB(m1)
+	c2 := &dynamicValSetCache{epoch: 2, built: false}
+	if _, ok := c2.getOrBuild(dbLag); !ok {
+		t.Fatal("expected lagging epoch 1 build to return its own built set")
+	}
+	c2.mu.Lock()
+	gotEpoch, gotBuilt := c2.epoch, c2.built
+	c2.mu.Unlock()
+	if gotEpoch != 2 || gotBuilt {
+		t.Fatalf("lagging epoch-1 build regressed cache backwards: epoch=%d built=%v (want epoch=2 built=false)", gotEpoch, gotBuilt)
+	}
+
+	// 3. R1-C-B1: A mid-epoch window slide (letDerivedGo without bumping epoch)
+	// MUST keep the cached KnownSet alive AND re-arm WhenRestaged so that a
+	// subsequent BaseTime restage immediately releases c.known without waiting
+	// for another DynamicValOptions lookup.
+	dbSlide := newExactOriginDB(m1)
+	c3 := &dynamicValSetCache{}
+	if _, ok := c3.getOrBuild(dbSlide); !ok {
+		t.Fatal("slide epoch 1 build failed")
+	}
+	dbSlide.slideWindow()
+	c3.mu.Lock()
+	if !c3.built || c3.known == nil {
+		c3.mu.Unlock()
+		t.Fatal("mid-epoch window slide must preserve valid cached KnownSet")
+	}
+	c3.mu.Unlock()
+	// Now advance epoch via restage WITHOUT calling getOrBuild: the re-armed
+	// callback MUST have released the cached KnownSet immediately.
+	dbSlide.restage(m2)
+	c3.mu.Lock()
+	if c3.built || c3.known != nil {
+		c3.mu.Unlock()
+		t.Fatal("mid-epoch window slide dropped WhenRestaged re-arm; epoch-1 KnownSet leaked after restage")
+	}
+	c3.mu.Unlock()
+}
+
+// TestOriginIndex_CredentialRotationRefusesInboundAndAllowsBareSetCookie covers
+// R2-C-B3:
+//  1. IsCredentialRotation refuses when the live credential originated from the
+//     inbound test request (prevents replaying a different user's inbound token
+//     as if it were a fresh token-endpoint rotation).
+//  2. Bare `Set-Cookie: session=<tok>` (without `; Path=/`) still registers
+//     same-endpoint rotation for `Cookie: session=<tok>` via MatchHeader while
+//     refusing cross-endpoint or inbound cookie swaps.
+func TestOriginIndex_CredentialRotationRefusesInboundAndAllowsBareSetCookie(t *testing.T) {
+	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	tokRec := "kX9fQ2LmB7tRw3Zp8aBcDeFg11"
+	tokSameEP := "dBjftJeZ4CVPmB92mNpQrStU22"
+	tokOtherEP := "zM4vN8cX2bL9qW7eR5tY1uIo33"
+
+	db := newExactOriginDB(
+		&models.Mock{
+			Name: "login-1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "POST", URL: "https://auth.example.com/login"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Set-Cookie": "session=" + tokRec},
+				},
+			},
+		},
+		&models.Mock{
+			Name: "login-2", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "POST", URL: "https://auth.example.com/login"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Set-Cookie": "session=" + tokSameEP},
+				},
+			},
+		},
+		&models.Mock{
+			Name: "other-ep", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "POST", URL: "https://admin.example.com/impersonate"},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Set-Cookie": "session=" + tokOtherEP},
+				},
+			},
+		},
+	)
+	db.appClock = func(time.Time) (time.Time, bool) { return now, true }
+
+	// Same-endpoint bare Set-Cookie rotation works through MatchHeader("Cookie", ...).
+	opts := DynamicValOptions(db, recAt)
+	if !opts.IsKnownValue(tokRec) || !opts.IsKnownValue("session="+tokRec) {
+		t.Fatal("expected bare Set-Cookie token and kv pair to be indexed as FromOutside")
+	}
+	if _, ok := dynamicval.MatchHeader("Cookie", "session="+tokRec, "session="+tokSameEP, opts); !ok {
+		t.Fatal("same-endpoint bare Set-Cookie rotation must pass Cookie header match")
+	}
+	if _, ok := dynamicval.MatchHeader("Cookie", "session="+tokRec, "session="+tokOtherEP, opts); ok {
+		t.Fatal("cross-endpoint Set-Cookie swap must be refused")
+	}
+
+	// If the live token ALSO came from the current inbound request, rotation
+	// MUST be refused (attacker/other-user inbound token must never look rotated).
+	inb := dynamicval.NewKnownSet()
+	inb.AddInbound(tokSameEP)
+	inb.AddInbound("session=" + tokSameEP)
+	inb.Freeze()
+	db.inbound = inb
+
+	optsWithInbound := DynamicValOptions(db, recAt)
+	if optsWithInbound.IsCredentialRotation(tokRec, tokSameEP) {
+		t.Fatal("IsCredentialRotation must refuse live credential present in inboundIdx")
+	}
+	if _, ok := dynamicval.MatchHeader("Cookie", "session="+tokRec, "session="+tokSameEP, optsWithInbound); ok {
+		t.Fatal("Cookie header match must refuse live token originating from inbound request")
+	}
+}
