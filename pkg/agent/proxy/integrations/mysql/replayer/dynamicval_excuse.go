@@ -613,6 +613,23 @@ func noticeMySQLSchemaDiffOnce(logger *zap.Logger, mockDb integrations.MockMemDb
 	}
 	logger.Info("mysql replay notice: served MySQL recording whose recorded schema differs from live connection schema (reported once per test set)",
 		zap.String("place", "connection.schema"),
+		zap.String("recorded_schema", recDB),
+		zap.String("live_schema", liveDB),
+		zap.String("statement", sqlShape))
+}
+
+func noticeMySQLUserDiffOnce(logger *zap.Logger, mockDb integrations.MockMemDb, recUser, liveUser, sqlShape string) {
+	if logger == nil {
+		return
+	}
+	key := "user:" + recUser + "->" + liveUser
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, key) {
+		return
+	}
+	logger.Info("mysql replay notice: served MySQL recording whose recorded login user differs from live connection user (reported once per test set)",
+		zap.String("place", "connection.user"),
+		zap.String("recorded_user", recUser),
+		zap.String("live_user", liveUser),
 		zap.String("statement", sqlShape))
 }
 

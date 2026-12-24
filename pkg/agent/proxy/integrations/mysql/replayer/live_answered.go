@@ -134,7 +134,7 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 		return nil
 	}
 	recKey, hasRec := mysqlRecordedCallKey(mock)
-	recDB, recUser := mysqlRecordedDBAndUser(mock)
+	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, mock, decodeCtx != nil && !decodeCtx.UsernameUnknown && strings.TrimSpace(decodeCtx.Username) != "")
 	mockName := mock.Name
 	entry := &liveConsumeEntry{done: make(chan struct{})}
 	ifKey := liveInFlightKey{testKey: testKey, mockName: mockName}
@@ -318,7 +318,15 @@ func hasMySQLLiveAnswered(mockDb integrations.MockMemDb, req mysql.Request, deco
 // mid-stream connection with databaseUnknown=true and a newer connection with
 // database=shop), the remaining unused x recordings are served in recorded
 // order before Door (b) treats y as a repeat.
-func findPairedUnusedOwnMock(cands []*models.Mock, testsOwn func(*models.Mock) bool, entry mysqlLiveAnsweredEntry) *models.Mock {
+// findPairedUnusedOwnMock returns the best unused own candidate in recorded
+// order whose recorded request fingerprint equals entry.recKey and whose
+// recorded database/user does not contradict entry (an unknown, absent, or
+// masked database/user fits any; same known db/user ranks ahead of unknown,
+// while two known different values never pair — Points 20 and 21b).
+func findPairedUnusedOwnMock(mockDb integrations.MockMemDb, cands []*models.Mock, testsOwn func(*models.Mock) bool, entry mysqlLiveAnsweredEntry) *models.Mock {
+	var fallback *models.Mock
+	bestRank := 4
+	resolveUser := entry.recUser != ""
 	for _, cand := range cands {
 		if cand == nil || len(cand.Spec.MySQLResponses) == 0 {
 			continue
@@ -327,17 +335,30 @@ func findPairedUnusedOwnMock(cands []*models.Mock, testsOwn func(*models.Mock) b
 			continue
 		}
 		if candKey, ok := mysqlRecordedCallKey(cand); ok && candKey == entry.recKey {
-			candDB, candUser := mysqlRecordedDBAndUser(cand)
+			candDB, candUser := mysqlRecordedDBAndUserWithConn(mockDb, cand, resolveUser)
 			if entry.recDB != "" && candDB != "" && entry.recDB != candDB {
 				continue
 			}
 			if entry.recUser != "" && candUser != "" && entry.recUser != candUser {
 				continue
 			}
-			return cand
+			rank := 0
+			if entry.recUser != "" && candUser == "" {
+				rank += 2
+			}
+			if entry.recDB != "" && candDB == "" {
+				rank++
+			}
+			if rank == 0 {
+				return cand
+			}
+			if rank < bestRank {
+				bestRank = rank
+				fallback = cand
+			}
 		}
 	}
-	return nil
+	return fallback
 }
 
 // wasMySQLMockTakenByOtherLive reports whether own mockName was already
@@ -386,6 +407,117 @@ func mysqlRecordedDBAndUser(m *models.Mock) (dbName, userName string) {
 		userName = u
 	}
 	return dbName, userName
+}
+
+// mysqlRecordedDBAndUserWithConn extends mysqlRecordedDBAndUser by falling back
+// to the connection's recorded HandshakeResponse41 username (via connID) only
+// when resolveConnUser is true and metadata carried no user/username.
+func mysqlRecordedDBAndUserWithConn(mockDb integrations.MockMemDb, m *models.Mock, resolveConnUser bool) (dbName, userName string) {
+	dbName, userName = mysqlRecordedDBAndUser(m)
+	if userName != "" || !resolveConnUser || mockDb == nil || m == nil || m.Spec.Metadata == nil {
+		return dbName, userName
+	}
+	if strings.TrimSpace(m.Spec.Metadata["connID"]) == "" {
+		return dbName, userName
+	}
+	u, masked, ambig := recordedLoginUserForMock(mockDb, m)
+	if !masked && !ambig {
+		userName = u
+	}
+	return dbName, userName
+}
+
+// mysqlLiveDBAndUser extracts the live connection's known database (lowercased)
+// and non-masked login username (case-sensitive).
+func mysqlLiveDBAndUser(decodeCtx *wire.DecodeContext) (liveDB, liveUser string) {
+	if decodeCtx == nil {
+		return "", ""
+	}
+	if !decodeCtx.DatabaseUnknown {
+		liveDB = strings.ToLower(strings.TrimSpace(decodeCtx.Database))
+	}
+	if !decodeCtx.UsernameUnknown {
+		u := strings.TrimSpace(decodeCtx.Username)
+		if u != "" && !isMaskedLoginUser(u, nil) {
+			liveUser = u
+		}
+	}
+	return liveDB, liveUser
+}
+
+// mysqlOwnAuthRank ranks a test's own recording by login user and database
+// affinity against the live connection (Point 21e): 0 is same known login and
+// db (or live field unknown), followed by Unknown, then different known
+// login/db; it never refuses.
+func mysqlOwnAuthRank(mockDb integrations.MockMemDb, m *models.Mock, decodeCtx *wire.DecodeContext) int {
+	if m == nil || decodeCtx == nil {
+		return 0
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	if liveDB == "" && liveUser == "" {
+		return 0
+	}
+	recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
+	userRank := 0
+	if liveUser != "" {
+		switch {
+		case recUser == liveUser:
+			userRank = 0
+		case recUser == "":
+			userRank = 1
+		default:
+			userRank = 2
+		}
+	}
+	dbRank := 0
+	if liveDB != "" {
+		switch {
+		case recDB == liveDB:
+			dbRank = 0
+		case recDB == "":
+			dbRank = 1
+		default:
+			dbRank = 2
+		}
+	}
+	return userRank*3 + dbRank
+}
+
+// orderMySQLCandsByOwnAuth stably orders candidates by mysqlOwnAuthRank
+// (same known login/db first, then Unknown, then different known login/db,
+// preserving recorded order within each rank). Returns cands unchanged with
+// zero allocations when live auth is empty or ranks are already non-decreasing.
+func orderMySQLCandsByOwnAuth(mockDb integrations.MockMemDb, cands []*models.Mock, decodeCtx *wire.DecodeContext) []*models.Mock {
+	if len(cands) <= 1 || decodeCtx == nil {
+		return cands
+	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	if liveDB == "" && liveUser == "" {
+		return cands
+	}
+	prev := -1
+	inOrder := true
+	for _, m := range cands {
+		r := mysqlOwnAuthRank(mockDb, m, decodeCtx)
+		if r < prev {
+			inOrder = false
+			break
+		}
+		prev = r
+	}
+	if inOrder {
+		return cands
+	}
+	var buckets [9][]*models.Mock
+	for _, m := range cands {
+		r := mysqlOwnAuthRank(mockDb, m, decodeCtx)
+		buckets[r] = append(buckets[r], m)
+	}
+	out := make([]*models.Mock, 0, len(cands))
+	for i := range buckets {
+		out = append(out, buckets[i]...)
+	}
+	return out
 }
 
 // mysqlRecordedCallKey builds the canonical fingerprint of a recorded MySQL
