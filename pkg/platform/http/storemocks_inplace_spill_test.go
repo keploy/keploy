@@ -915,6 +915,7 @@ func TestStoreMocks_HealthyTmpNonSpillableOverBudget_FailsFastWith507(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMPDIR", t.TempDir())
 			t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
+			t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(2<<20))
 			t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "2MiB")
 
 			cfg := config.New()
@@ -939,7 +940,7 @@ func TestStoreMocks_HealthyTmpNonSpillableOverBudget_FailsFastWith507(t *testing
 			err := newClient(t, srv.URL+"/agent").StoreMocks(context.Background(), tc.build(), nil)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "status 507", "expected HTTP 507 for %s, got: %v", tc.name, err)
-			require.Contains(t, err.Error(), proxyPkg.EnvMockResidentBudget, "expected %s in 507 error for %s, got: %v", proxyPkg.EnvMockResidentBudget, tc.name, err)
+			require.Contains(t, err.Error(), "container ceiling", "expected container ceiling in 507 error for %s, got: %v", tc.name, err)
 			require.Equal(t, int32(1), beginHits.Load(), "%s: HTTP 507 must not restart staging", tc.name)
 			require.Equal(t, int32(1), status507Hits.Load(), "%s: HTTP 507 must not retry batch", tc.name)
 		})
@@ -973,7 +974,8 @@ func TestStoreMocks_UnwritableTmpOverBudget_FailsFastWith507(t *testing.T) {
 	})
 
 	t.Run("large corpus over budget fails fast with HTTP 507 and zero retries", func(t *testing.T) {
-		t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "64MiB")
+		t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(64<<20))
+		t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
 		cfg := config.New()
 		cfg.Test.StrictMockWindow = true
 		ag := agentsvc.New(zap.NewNop(), nil, nil, nil, nil, cfg)
@@ -1006,6 +1008,7 @@ func TestStoreMocks_UnwritableTmpOverBudget_FailsFastWith507(t *testing.T) {
 
 	t.Run("lax mode unwritable tmp at 1.15x budget fails fast with HTTP 507", func(t *testing.T) {
 		t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", "0")
+		t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(1<<20))
 		t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "1MiB")
 
 		cfg := config.New()
