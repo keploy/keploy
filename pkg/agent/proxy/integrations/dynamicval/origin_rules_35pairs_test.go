@@ -3260,6 +3260,10 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 	excluded := []string{
 		"2026-12-24", "2026-12-25",
 		"24/12/2026", "25/12/2026",
+		"12/24/2026", "12/25/2026",
+		"24-12-2026", "25-12-2026",
+		"12-25-2026",
+		"2026/12/24", "2026/12/25",
 		"2026.12.24", "2026.12.25",
 		"24.12.2026", "25.12.2026",
 		"24-Dec-2026", "25-Dec-2026",
@@ -3267,6 +3271,10 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 		"2026-11", "2026-12",
 		"2026.11", "2026.12",
 		"2026/11", "2026/12",
+		"2026Q4", "2027Q1",
+		"2026-Q4", "2027-Q1",
+		"2026W52", "2027W01",
+		"2026-W52", "2027-W01",
 		"January", "February", "March", "April", "May", "June",
 		"July", "August", "September", "October", "November", "December",
 		"Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -3284,8 +3292,9 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 		ksRecorded.AddRecorded("mock-other", val)
 		ksRecorded.AddRecordedTokensFromText("mock-other", `{"v":"`+val+`"}`)
 	}
-	// Compact 8-digit numbers can be real numeric IDs and remain indexed.
+	// Compact 8-digit numbers and normal strings remain indexed.
 	ansRec.AddAnswerScalar("20261225")
+	ansRec.AddAnswerScalar("order-static-9999")
 	ksRecorded.MergeMockOriginAtStream(reqRec, ansRec, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
 	for _, phase := range []string{"mutable", "frozen"} {
 		if phase == "frozen" {
@@ -3297,24 +3306,47 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 		}
 		require.True(t, ksRecorded.FromOutside("20261225"), "%s: compact 8-digit numeric ID must stay indexed", phase)
 		require.True(t, ksRecorded.InRecordedSet("20261225"), "%s: compact 8-digit numeric ID must stay indexed", phase)
+		require.True(t, ksRecorded.FromOutside("order-static-9999"), "%s: normal string must stay indexed", phase)
+		require.True(t, ksRecorded.InRecordedSet("order-static-9999"), "%s: normal string must stay indexed", phase)
+	}
+
+	// AddInbound still indexes slash/dash non-ISO dates (open test inbound origin).
+	ksInboundDates := NewKnownSet()
+	for _, val := range []string{"12/25/2026", "25-12-2026", "2026/12/25"} {
+		ksInboundDates.AddInbound(val)
+	}
+	for _, phase := range []string{"mutable", "frozen"} {
+		if phase == "frozen" {
+			ksInboundDates.Freeze()
+		}
+		for _, val := range []string{"12/25/2026", "25-12-2026", "2026/12/25"} {
+			require.True(t, ksInboundDates.FromOutside(val), "%s: AddInbound must still index %q", phase, val)
+		}
 	}
 
 	// Cross-mock collision regression: when "2026-12", "2026.12.25",
-	// "25-Dec-2026", or "2026/12" appeared in another recorded answer and
-	// recorded request, the live value is not treated as known.
+	// "25-Dec-2026", "2026/12", "12/25/2026", "25-12-2026", or "2026/12/25"
+	// appeared in another recorded answer and recorded request, the live value
+	// is not treated as known.
 	ksCross := NewKnownSet()
 	otherAns := NewKnownSet()
-	otherAns.AddAnswerTokensFromText(`{"months":["2026-11","2026-12","2026/11","2026/12"],"dot":"2026.12.25","named":"25-Dec-2026","month":"December","year":"2027"}`)
+	otherAns.AddAnswerTokensFromText(`{"months":["2026-11","2026-12","2026/11","2026/12"],"dot":"2026.12.25","named":"25-Dec-2026","us":"12/25/2026","dmyDash":"25-12-2026","ymdSlash":"2026/12/25","month":"December","year":"2027"}`)
 	otherAns.AddAnswerScalar("2026-12")
 	otherAns.AddAnswerScalar("2026.12.25")
 	otherAns.AddAnswerScalar("25-Dec-2026")
 	otherAns.AddAnswerScalar("2026/12")
+	otherAns.AddAnswerScalar("12/25/2026")
+	otherAns.AddAnswerScalar("25-12-2026")
+	otherAns.AddAnswerScalar("2026/12/25")
 	otherReq := NewKnownSet()
-	otherReq.AddRequestTokensFromText(`{"period":"2026-12","slash":"2026/12","dot":"2026.12.25","named":"25-Dec-2026"}`)
+	otherReq.AddRequestTokensFromText(`{"period":"2026-12","slash":"2026/12","dot":"2026.12.25","named":"25-Dec-2026","us":"12/25/2026","dmyDash":"25-12-2026","ymdSlash":"2026/12/25"}`)
 	otherReq.AddRequestScalar("2026-12")
 	otherReq.AddRequestScalar("2026.12.25")
 	otherReq.AddRequestScalar("25-Dec-2026")
 	otherReq.AddRequestScalar("2026/12")
+	otherReq.AddRequestScalar("12/25/2026")
+	otherReq.AddRequestScalar("25-12-2026")
+	otherReq.AddRequestScalar("2026/12/25")
 	ksCross.MergeMockOriginAtStream(otherReq, otherAns, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
 	ksCross.Freeze()
 
@@ -3336,10 +3368,22 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 		require.Equal(t, VerdictUnclear, vRev, "cross-mock %q vs %q reverse got %s (%q)", pair[1], pair[0], vRev, rRev)
 	}
 
-	// Dot and named-month dates when tomorrow's date is in another recorded mock:
-	// VerdictAppMinted when matching today's clock, VerdictUnclear otherwise (both ways).
+	// Slash/dash non-ISO dates when tomorrow's date is in another recorded mock -> VerdictUnclear both ways.
 	day1 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	day2 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	for _, pair := range [][2]string{
+		{"12/24/2026", "12/25/2026"},
+		{"24-12-2026", "25-12-2026"},
+		{"2026/12/24", "2026/12/25"},
+	} {
+		vFwd, _, rFwd := MatchFieldValueVerdict("date", pair[0], pair[1], crossOpts(day1, day2))
+		require.Equal(t, VerdictUnclear, vFwd, "cross-mock %q vs %q forward got %s (%q)", pair[0], pair[1], vFwd, rFwd)
+		vRev, _, rRev := MatchFieldValueVerdict("date", pair[1], pair[0], crossOpts(day2, day1))
+		require.Equal(t, VerdictUnclear, vRev, "cross-mock %q vs %q reverse got %s (%q)", pair[1], pair[0], vRev, rRev)
+	}
+
+	// Dot and named-month dates when tomorrow's date is in another recorded mock:
+	// VerdictAppMinted when matching today's clock, VerdictUnclear otherwise (both ways).
 	later1 := time.Date(2027, 2, 1, 10, 0, 0, 0, time.UTC)
 	later2 := time.Date(2027, 2, 2, 10, 0, 0, 0, time.UTC)
 	for _, pair := range [][2]string{{"2026.12.24", "2026.12.25"}, {"24-Dec-2026", "25-Dec-2026"}} {
@@ -3361,4 +3405,310 @@ func TestDynamicVal_DateFormatsAndClockDistance(t *testing.T) {
 	vNoRec, _, reasonNoRec := MatchFieldValueVerdict("period", "2026-11", "2026-12", Options{Now: nextMonthNow})
 	require.Equal(t, VerdictUnclear, vNoRec)
 	require.Equal(t, "recording has no request time", reasonNoRec)
+}
+
+func TestDynamicVal_TurnOfYearCalendarPeriods(t *testing.T) {
+	buildOpts := func(rec string, rAt, nAt time.Time) Options {
+		ks := NewKnownSet()
+		ans := NewKnownSet()
+		// Include next-year period tokens in another recorded answer so any
+		// regression that indexes years/quarters/weeks/non-ISO dates fails here.
+		ans.AddAnswerTokensFromText(`{"tenant":"acme","id":"known-carried-id-0001","year":"2027","quarter":"2027Q1","quarterDash":"2027-Q1","week":"2027W01","weekDash":"2027-W01","usDate":"12/25/2026","dmyDash":"25-12-2026","ymdSlash":"2026/12/25"}`)
+		ks.MergeMockOriginAtStream(nil, ans, rAt.Add(-2*time.Second).UnixNano(), rAt.Add(-time.Second).UnixNano(), false)
+		if rec != "" {
+			req := NewKnownSet()
+			req.AddRequestScalar(rec)
+			req.AddRequestTokensFromText(rec)
+			ks.MergeMockOriginAtStream(req, nil, rAt.UnixNano(), rAt.Add(5*time.Millisecond).UnixNano(), false)
+		}
+		ks.Freeze()
+		return Options{
+			RecordedAt:           rAt,
+			Now:                  nAt,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+			WasAnsweredBefore:    ks.AnsweredBefore,
+		}
+	}
+
+	type periodRow struct {
+		name  string
+		field string
+		rec   string
+		live  string
+		want  Verdict
+	}
+
+	runRowsBothWays := func(t *testing.T, rAt, nAt time.Time, rows []periodRow) {
+		t.Helper()
+		for _, tc := range rows {
+			fwdOpts := buildOpts(tc.rec, rAt, nAt)
+			vFwd, kFwd, rFwd := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, fwdOpts)
+			require.Equal(t, tc.want, vFwd, "%s forward (%q vs %q, field=%q) got %s (%q), want %s", tc.name, tc.rec, tc.live, tc.field, vFwd, rFwd, tc.want)
+			require.Equal(t, KindNone, kFwd)
+
+			revOpts := buildOpts(tc.live, nAt, rAt)
+			vRev, kRev, rRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, revOpts)
+			require.Equal(t, tc.want, vRev, "%s reverse (%q vs %q, field=%q) got %s (%q), want %s", tc.name, tc.live, tc.rec, tc.field, vRev, rRev, tc.want)
+			require.Equal(t, KindNone, kRev)
+		}
+	}
+
+	// 1. 24 Dec 2026 <-> 2 Jan 2027 (turn of the year).
+	t.Run("dec24_to_jan2", func(t *testing.T) {
+		dec24 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		jan2 := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+
+		rows := []periodRow{
+			// Years: current, last (-1), next (+1).
+			{"year_current", "year", "2026", "2027", VerdictUnclear},
+			{"year_current_unnamed", "", "2026", "2027", VerdictUnclear},
+			{"year_last", "fiscal_year", "2025", "2026", VerdictUnclear},
+			{"year_next", "target_year", "2027", "2028", VerdictUnclear},
+
+			// Compact and delimited year-months: current, last (-1), next (+1).
+			{"compact_ym_current", "period", "202612", "202701", VerdictUnclear},
+			{"compact_ym_last", "period", "202611", "202612", VerdictUnclear},
+			{"compact_ym_next", "period", "202701", "202702", VerdictUnclear},
+			{"dash_ym_current", "period", "2026-12", "2027-01", VerdictUnclear},
+			{"slash_ym_current", "period", "2026/12", "2027/01", VerdictUnclear},
+			{"dot_ym_current", "period", "2026.12", "2027.01", VerdictUnclear},
+
+			// Quarters: compact, dash, slash, underscore, lowercase, last (-1), next (+1).
+			{"quarter_compact", "quarter", "2026Q4", "2027Q1", VerdictUnclear},
+			{"quarter_dash", "quarter", "2026-Q4", "2027-Q1", VerdictUnclear},
+			{"quarter_slash", "quarter", "2026/Q4", "2027/Q1", VerdictUnclear},
+			{"quarter_underscore", "quarter", "2026_Q4", "2027_Q1", VerdictUnclear},
+			{"quarter_lower_compact", "quarter", "2026q4", "2027q1", VerdictUnclear},
+			{"quarter_lower_dash", "quarter", "2026-q4", "2027-q1", VerdictUnclear},
+			{"quarter_last", "quarter", "2026Q3", "2026Q4", VerdictUnclear},
+			{"quarter_next", "quarter", "2027Q1", "2027Q2", VerdictUnclear},
+			{"quarter_next_dash", "quarter", "2027-Q1", "2027-Q2", VerdictUnclear},
+
+			// Weeks: ISO and calendar year-turn, dash/slash/underscore, lowercase, last (-1), next (+1).
+			{"week_compact_w52_w01", "week", "2026W52", "2027W01", VerdictUnclear},
+			{"week_dash_w52_w01", "week", "2026-W52", "2027-W01", VerdictUnclear},
+			{"week_slash_w52_w01", "week", "2026/W52", "2027/W01", VerdictUnclear},
+			{"week_underscore_w52_w01", "week", "2026_W52", "2027_W01", VerdictUnclear},
+			{"week_lower_w52_w01", "week", "2026w52", "2027w01", VerdictUnclear},
+			{"week_iso_w52_w53", "week", "2026W52", "2026W53", VerdictUnclear},
+			{"week_dash_iso_w52_w53", "week", "2026-W52", "2026-W53", VerdictUnclear},
+			{"week_last_w51_w52", "week", "2026W51", "2026W52", VerdictUnclear},
+			{"week_next_w53_w01", "week", "2026W53", "2027W01", VerdictUnclear},
+
+			// Bare month under explicit month/mm field names.
+			{"bare_month_unpadded", "month", "12", "1", VerdictUnclear},
+			{"bare_month_padded", "month", "12", "01", VerdictUnclear},
+			{"bare_month_mm", "mm", "12", "1", VerdictUnclear},
+			{"bare_month_billing_month", "billing_month", "12", "1", VerdictUnclear},
+			{"bare_month_camel", "billingMonth", "12", "01", VerdictUnclear},
+			{"bare_month_last", "month", "11", "12", VerdictUnclear},
+			{"bare_month_next", "mm", "1", "2", VerdictUnclear},
+
+			// Bare day under explicit day/dd field names.
+			{"bare_day_unpadded", "day", "24", "2", VerdictUnclear},
+			{"bare_day_padded", "dd", "24", "02", VerdictUnclear},
+			{"bare_day_due_day", "due_day", "24", "2", VerdictUnclear},
+			{"bare_day_of_month", "day_of_month", "24", "2", VerdictUnclear},
+			{"bare_day_yesterday", "day", "23", "1", VerdictUnclear},
+			{"bare_day_tomorrow", "dd", "25", "3", VerdictUnclear},
+
+			// Bare week under explicit week/iso_week field names.
+			{"bare_week_unpadded", "week", "52", "1", VerdictUnclear},
+			{"bare_week_padded", "iso_week", "52", "01", VerdictUnclear},
+			{"bare_week_iso_52_53", "isoWeek", "52", "53", VerdictUnclear},
+			{"bare_week_last", "week", "51", "52", VerdictUnclear},
+			{"bare_week_next", "iso_week", "53", "1", VerdictUnclear},
+
+			// Negative controls: MUST stay VerdictDifferent.
+			{"neg_year_mismatched_offset", "year", "2025", "2027", VerdictDifferent},
+			{"neg_year_stale", "year", "2024", "2025", VerdictDifferent},
+			{"neg_plain_numbers", "count", "100", "200", VerdictDifferent},
+			{"neg_compact_ym_mismatched_offset", "period", "202611", "202701", VerdictDifferent},
+			{"neg_compact_ym_stale", "period", "202601", "202701", VerdictDifferent},
+			{"neg_quarter_wrong", "quarter", "2026Q1", "2027Q1", VerdictDifferent},
+			{"neg_quarter_dash_wrong", "quarter", "2026-Q1", "2027-Q1", VerdictDifferent},
+			{"neg_quarter_mismatched_offset", "quarter", "2026Q3", "2027Q1", VerdictDifferent},
+			{"neg_quarter_mismatched_sep", "quarter", "2026Q4", "2027-Q1", VerdictDifferent},
+			{"neg_quarter_mismatched_case", "quarter", "2026Q4", "2027q1", VerdictDifferent},
+			{"neg_week_wrong", "week", "2026W10", "2027W01", VerdictDifferent},
+			{"neg_week_dash_wrong", "week", "2026-W10", "2027-W01", VerdictDifferent},
+			{"neg_week_mismatched_offset", "week", "2026W51", "2027W01", VerdictDifferent},
+			{"neg_week_mismatched_sep", "week", "2026W52", "2027-W01", VerdictDifferent},
+			{"neg_bare_month_count", "count", "12", "1", VerdictDifferent},
+			{"neg_bare_month_page", "page", "12", "1", VerdictDifferent},
+			{"neg_bare_month_status_code", "status_code", "12", "1", VerdictDifferent},
+			{"neg_bare_month_id", "id", "12", "1", VerdictDifferent},
+			{"neg_bare_month_empty_field", "", "12", "1", VerdictDifferent},
+			{"neg_bare_month_command", "command", "12", "1", VerdictDifferent},
+			{"neg_bare_month_summary", "summary", "12", "1", VerdictDifferent},
+			{"neg_bare_day_address", "address", "24", "2", VerdictDifferent},
+			{"neg_bare_day_middle", "middle", "24", "2", VerdictDifferent},
+			{"neg_bare_day_padding", "padding", "24", "2", VerdictDifferent},
+			{"neg_bare_day_odd", "odd", "24", "2", VerdictDifferent},
+			{"neg_bare_day_of_week", "day_of_week", "24", "2", VerdictDifferent},
+			{"neg_bare_week_count", "count", "52", "1", VerdictDifferent},
+			{"neg_bare_month_wrong_offset", "month", "11", "1", VerdictDifferent},
+			{"neg_bare_month_stale", "month", "6", "1", VerdictDifferent},
+			{"neg_bare_day_stale", "day", "10", "2", VerdictDifferent},
+			{"neg_bare_week_stale", "week", "10", "1", VerdictDifferent},
+		}
+		runRowsBothWays(t, dec24, jan2, rows)
+
+		// Same-day clock must keep year/month/quarter turnover as VerdictDifferent.
+		runRowsBothWays(t, dec24, dec24.Add(time.Hour), []periodRow{
+			{"same_day_year", "year", "2026", "2027", VerdictDifferent},
+			{"same_day_compact_ym", "period", "202612", "202701", VerdictDifferent},
+			{"same_day_quarter", "quarter", "2026Q4", "2027Q1", VerdictDifferent},
+			{"same_day_bare_month", "month", "12", "1", VerdictDifferent},
+		})
+
+		// Missing RecordedAt refuses all clock-gated period tokens.
+		for _, tc := range []struct{ field, rec, live string }{
+			{"year", "2026", "2027"},
+			{"period", "202612", "202701"},
+			{"quarter", "2026Q4", "2027Q1"},
+			{"quarter", "2026-Q4", "2027-Q1"},
+			{"week", "2026W52", "2027W01"},
+			{"month", "12", "1"},
+			{"day", "24", "2"},
+		} {
+			v, _, r := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, Options{Now: jan2})
+			require.Equal(t, VerdictDifferent, v, "zero RecordedAt (%q vs %q, field=%q) got %s (%q)", tc.rec, tc.live, tc.field, v, r)
+		}
+
+		// Open test's inbound request values stay VerdictDifferent even on year turn.
+		ksIn := NewKnownSet()
+		ksIn.AddInbound("2027")
+		ksIn.AddInbound("2027Q1")
+		ksIn.AddInbound("12/25/2026")
+		ksIn.Freeze()
+		inOpts := Options{RecordedAt: dec24, Now: jan2, IsKnownValue: ksIn.FromOutside, IsKnownRecordedValue: ksIn.InRecordedSet}
+		for _, tc := range []struct{ field, rec, live string }{
+			{"year", "2026", "2027"},
+			{"quarter", "2026Q4", "2027Q1"},
+			{"date", "12/24/2026", "12/25/2026"},
+		} {
+			v, _, r := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, inOpts)
+			require.Equal(t, VerdictDifferent, v, "inbound known %q vs %q got %s (%q)", tc.rec, tc.live, v, r)
+		}
+	})
+
+	// 2. 31 Dec 2026 23:30 in Asia/Kolkata (+05:30) and America/New_York (-05:00)
+	//    -> 1 Jan 2027 and 2 Jan 2027 (both local Location and UTC-normalized).
+	t.Run("dec31_2330_timezones", func(t *testing.T) {
+		ist := time.FixedZone("Asia/Kolkata", 5*3600+30*60)
+		est := time.FixedZone("America/New_York", -5*3600)
+
+		tzCases := []struct {
+			name    string
+			recAt   time.Time
+			nowAt   time.Time
+			liveDay string
+		}{
+			{
+				name:    "kolkata_local_to_jan1",
+				recAt:   time.Date(2026, 12, 31, 23, 30, 0, 0, ist),
+				nowAt:   time.Date(2027, 1, 1, 0, 30, 0, 0, ist),
+				liveDay: "1",
+			},
+			{
+				name:    "kolkata_utc_pod_to_jan1",
+				recAt:   time.Date(2026, 12, 31, 23, 30, 0, 0, ist).UTC(),
+				nowAt:   time.Date(2027, 1, 1, 0, 30, 0, 0, ist).UTC(),
+				liveDay: "1",
+			},
+			{
+				name:    "kolkata_local_to_jan2",
+				recAt:   time.Date(2026, 12, 31, 23, 30, 0, 0, ist),
+				nowAt:   time.Date(2027, 1, 2, 10, 0, 0, 0, ist),
+				liveDay: "2",
+			},
+			{
+				name:    "newyork_local_to_jan1",
+				recAt:   time.Date(2026, 12, 31, 23, 30, 0, 0, est),
+				nowAt:   time.Date(2027, 1, 1, 0, 30, 0, 0, est),
+				liveDay: "1",
+			},
+			{
+				name:    "newyork_utc_pod_to_jan1",
+				recAt:   time.Date(2026, 12, 31, 23, 30, 0, 0, est).UTC(),
+				nowAt:   time.Date(2027, 1, 1, 0, 30, 0, 0, est).UTC(),
+				liveDay: "1",
+			},
+			{
+				name:    "newyork_local_to_jan2",
+				recAt:   time.Date(2026, 12, 31, 23, 30, 0, 0, est),
+				nowAt:   time.Date(2027, 1, 2, 10, 0, 0, 0, est),
+				liveDay: "2",
+			},
+		}
+		for _, tc := range tzCases {
+			t.Run(tc.name, func(t *testing.T) {
+				runRowsBothWays(t, tc.recAt, tc.nowAt, []periodRow{
+					{"year", "year", "2026", "2027", VerdictUnclear},
+					{"compact_ym", "period", "202612", "202701", VerdictUnclear},
+					{"dash_ym", "period", "2026-12", "2027-01", VerdictUnclear},
+					{"quarter", "quarter", "2026Q4", "2027Q1", VerdictUnclear},
+					{"quarter_dash", "quarter", "2026-Q4", "2027-Q1", VerdictUnclear},
+					{"week", "week", "2026W53", "2027W01", VerdictUnclear},
+					{"week_dash", "week", "2026-W53", "2027-W01", VerdictUnclear},
+					{"bare_month", "month", "12", "1", VerdictUnclear},
+					{"bare_mm", "mm", "12", "01", VerdictUnclear},
+					{"bare_day", "day", "31", tc.liveDay, VerdictUnclear},
+					{"bare_dd", "dd", "31", "0" + tc.liveDay, VerdictUnclear},
+					{"bare_week", "iso_week", "53", "1", VerdictUnclear},
+					{"neg_year_2025_2027", "year", "2025", "2027", VerdictDifferent},
+					{"neg_quarter_q1", "quarter", "2026Q1", "2027Q1", VerdictDifferent},
+					{"neg_week_w10", "week", "2026W10", "2027W01", VerdictDifferent},
+					{"neg_bare_month_command", "command", "12", "1", VerdictDifferent},
+					{"neg_bare_day_address", "address", "31", tc.liveDay, VerdictDifferent},
+				})
+			})
+		}
+	})
+
+	// 3. 28 Feb 2026 <-> 1 Mar 2026 and leap year 29 Feb 2028 <-> 1 Mar 2028.
+	t.Run("feb_to_mar_boundaries", func(t *testing.T) {
+		feb28 := time.Date(2026, 2, 28, 12, 0, 0, 0, time.UTC)
+		mar1 := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+		runRowsBothWays(t, feb28, mar1, []periodRow{
+			{"compact_ym", "period", "202602", "202603", VerdictUnclear},
+			{"compact_ym_last", "period", "202601", "202602", VerdictUnclear},
+			{"compact_ym_next", "period", "202603", "202604", VerdictUnclear},
+			{"dash_ym", "period", "2026-02", "2026-03", VerdictUnclear},
+			{"bare_month_unpadded", "month", "2", "3", VerdictUnclear},
+			{"bare_month_padded", "mm", "02", "03", VerdictUnclear},
+			{"bare_month_billing", "billing_month", "2", "3", VerdictUnclear},
+			{"bare_day_unpadded", "day", "28", "1", VerdictUnclear},
+			{"bare_day_padded", "dd", "28", "01", VerdictUnclear},
+			{"bare_day_due", "due_day", "28", "1", VerdictUnclear},
+			{"bare_day_of_month", "day_of_month", "28", "1", VerdictUnclear},
+			{"bare_day_yesterday", "day", "27", "28", VerdictUnclear},
+			{"neg_compact_ym_skip", "period", "202602", "202604", VerdictDifferent},
+			{"neg_bare_day_count", "count", "28", "1", VerdictDifferent},
+			{"neg_bare_day_page", "page", "28", "1", VerdictDifferent},
+			{"neg_bare_day_address", "address", "28", "1", VerdictDifferent},
+			{"neg_bare_day_padding", "padding", "28", "1", VerdictDifferent},
+			{"neg_bare_day_odd", "odd", "28", "1", VerdictDifferent},
+			{"neg_bare_day_empty", "", "28", "1", VerdictDifferent},
+			{"neg_bare_month_command", "command", "2", "3", VerdictDifferent},
+			{"neg_bare_month_summary", "summary", "02", "03", VerdictDifferent},
+			{"neg_bare_month_empty", "", "2", "3", VerdictDifferent},
+		})
+
+		feb29 := time.Date(2028, 2, 29, 12, 0, 0, 0, time.UTC)
+		mar1Leap := time.Date(2028, 3, 1, 12, 0, 0, 0, time.UTC)
+		runRowsBothWays(t, feb29, mar1Leap, []periodRow{
+			{"leap_compact_ym", "period", "202802", "202803", VerdictUnclear},
+			{"leap_bare_month_unpadded", "month", "2", "3", VerdictUnclear},
+			{"leap_bare_month_padded", "mm", "02", "03", VerdictUnclear},
+			{"leap_bare_day_unpadded", "day", "29", "1", VerdictUnclear},
+			{"leap_bare_day_padded", "dd", "29", "01", VerdictUnclear},
+			{"leap_bare_day_yesterday", "day", "28", "29", VerdictUnclear},
+			{"leap_neg_day_count", "count", "29", "1", VerdictDifferent},
+			{"leap_neg_day_address", "address", "29", "1", VerdictDifferent},
+			{"leap_neg_month_command", "command", "2", "3", VerdictDifferent},
+		})
+	})
 }

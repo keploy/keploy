@@ -1090,7 +1090,7 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 		// Preserve space-separated SQL/Python datetimes as a single token so
 		// recording-day timestamps don't emit bare dates into KnownSet,
 		// while still indexing the full datetime for inbound text (!skipTimestamps).
-		if isNonCompactPlainDate(tok) && isFollowedByTimeOfDay(text, i) {
+		if isKnownSetSkippedDate(tok) && isFollowedByTimeOfDay(text, i) {
 			i++ // consume space
 			for i < n && !isTokenSplitByte(text[i]) && text[i] != '\\' {
 				i++
@@ -1279,10 +1279,16 @@ func isBareCalendarYear(s string) bool {
 }
 
 func isTimestampOrDateToken(tok string) bool {
-	if isNonCompactPlainDate(tok) {
+	if isKnownSetSkippedDate(tok) {
 		return true
 	}
 	if _, _, _, ok := parseYearMonth(tok); ok {
+		return true
+	}
+	if _, _, _, _, ok := parseYearQuarter(tok); ok {
+		return true
+	}
+	if _, _, _, _, ok := parseYearISOWeek(tok); ok {
 		return true
 	}
 	if isEnglishMonthName(tok) || isBareCalendarYear(tok) {
@@ -1301,8 +1307,9 @@ func isTimestampOrDateScalar(s string) bool {
 		return true
 	}
 	// Space-separated SQL/Python datetimes ("2026-12-23 10:00:00",
-	// "2026.12.23 10:00:00", "23-Dec-2026 10:00:00", etc.).
-	if len(s) >= 19 && isNonCompactPlainDate(s[:10]) && (s[10] == ' ' || s[10] == 'T') && isFollowedByTimeOfDay(" "+s[11:], 0) {
+	// "2026.12.23 10:00:00", "23-Dec-2026 10:00:00", "12/25/2026 10:00:00",
+	// "25-12-2026 10:00:00", "2026/12/25 10:00:00", etc.).
+	if len(s) >= 19 && isKnownSetSkippedDate(s[:10]) && (s[10] == ' ' || s[10] == 'T') && isFollowedByTimeOfDay(" "+s[11:], 0) {
 		return true
 	}
 	if len(s) >= 20 && isNonCompactPlainDate(s[:11]) && (s[11] == ' ' || s[11] == 'T') && isFollowedByTimeOfDay(" "+s[12:], 0) {

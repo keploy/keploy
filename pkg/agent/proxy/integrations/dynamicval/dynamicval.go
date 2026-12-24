@@ -4717,6 +4717,12 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 		}
 		return VerdictUnclear, KindNone, "unrecognized date or time value"
 	}
+	if isCalendarPeriodClockPair(recVal, liveVal, opts) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
+	}
 	if isRecentEpoch10Or13Pair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -5233,8 +5239,13 @@ func cloudRegionBase(s string) (string, bool) {
 }
 
 func isFiscalQuarter(s string) bool {
-	return len(s) == 6 && (s[0] == '1' || s[0] == '2') && isShortDigits(s[:4], 4) &&
-		(s[4] == 'Q' || s[4] == 'q') && s[5] >= '1' && s[5] <= '4'
+	_, _, _, _, ok := parseYearQuarter(s)
+	return ok
+}
+
+func isISOWeekToken(s string) bool {
+	_, _, _, _, ok := parseYearISOWeek(s)
+	return ok
 }
 
 func isCurrencyAmount(s string) bool {
@@ -5503,6 +5514,9 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 		return true
 	}
 	if isFiscalQuarter(recVal) && isFiscalQuarter(liveVal) {
+		return true
+	}
+	if isISOWeekToken(recVal) && isISOWeekToken(liveVal) {
 		return true
 	}
 	if isDifferentCommaSeparatedShortNumbersPair(recVal, liveVal) {
