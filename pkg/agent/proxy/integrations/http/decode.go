@@ -62,6 +62,7 @@ func (h *HTTP) decompressLiveRequestBody(
 		*lease = budget.NewDeferredLease()
 	}
 	l := *lease
+	hadSoloBefore := l.SoloHeld()
 
 	// Consult EstimatedDecompressReserveBytes (derived from DeclaredDecompressedSize)
 	// BEFORE allocating any inflation buffer, both when the compressed wire
@@ -86,8 +87,9 @@ func (h *HTTP) decompressLiveRequestBody(
 			// The lease already holds wire bytes (reqBuf stays live during
 			// decompression), so never block on Acquire (which could AB-BA
 			// deadlock against another active holder). Grow non-blockingly
-			// when free capacity exists, promote when sole holder, or
-			// serialize on the solo expansion token before allocating.
+			// when free capacity or container headroom exists, promote when
+			// sole holder, or wait for either freed budget bytes or the solo
+			// expansion token before allocating.
 			switch {
 			case l.SoloHeld():
 				l.GrowSolo(want)
@@ -99,7 +101,7 @@ func (h *HTTP) decompressLiveRequestBody(
 				preReserved = want
 			default:
 				waitCtx, stopWatch := watchClientForBudget(ctx, client, 0)
-				sErr := l.AcquireSolo(waitCtx)
+				sErr := l.GrowOrAcquireSolo(waitCtx, want)
 				stopWatch()
 				if sErr != nil {
 					if ctx.Err() != nil {
@@ -107,7 +109,6 @@ func (h *HTTP) decompressLiveRequestBody(
 					}
 					return nil, errClientGone
 				}
-				l.GrowSolo(want)
 				preReserved = want
 			}
 		}
@@ -168,26 +169,32 @@ func (h *HTTP) decompressLiveRequestBody(
 			extraHeld += need
 			return true
 		}
-		// Serialize in-place on the solo expansion token rather than aborting
-		// with ErrDecodeRefused and restarting decompression from byte 0.
-		// Because Acquire never acquires solo and a solo holder never blocks
-		// on Acquire, this wait is acyclic.
+		// Wait in-place for either freed budget bytes (or resident memory
+		// dropping below 75% of the container limit) or the solo expansion
+		// token rather than aborting with ErrDecodeRefused and restarting
+		// decompression from byte 0. Because Acquire never acquires solo and
+		// a solo holder never blocks on Acquire, this wait is acyclic.
 		waitCtx, stopWatch := watchClientForBudget(ctx, client, 0)
-		sErr := l.AcquireSolo(waitCtx)
+		sErr := l.GrowOrAcquireSolo(waitCtx, need)
 		stopWatch()
 		if sErr != nil {
 			soloErr = sErr
 			return false
 		}
-		solo = true
+		solo = l.SoloHeld()
 		slack = 0
-		l.GrowSolo(need)
 		extraHeld += need
 		return true
 	}
 
+	if h.decompressAttempts != nil {
+		h.decompressAttempts.Add(1)
+	}
 	decoded, err := pkg.DecompressQuietReserving(h.Logger, enc, raw, pkg.MaxDecompressedSize, reserve)
 	releaseUnused(slack)
+	if !hadSoloBefore {
+		l.ReleaseSoloIfWithinBudget()
+	}
 	if soloErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -1268,6 +1275,11 @@ func (h *HTTP) serveOneRequest(
 		// unrecorded call succeeds instead of hard-failing. record also
 		// captures it for the CLI to append to the set at end-of-run.
 		if !ambiguousRedacted && opts.OnMiss.PassesThroughOnMiss() {
+			// Release the replay byte lease before dialing upstream and
+			// writing the live answer so an app streaming this response into
+			// another outgoing call never deadlocks on the budget.
+			activeLease.Release()
+			activeLease = nil
 			handled, phErr := h.serveOnMiss(ctx, clientConn, reqBuf, request, input.body, dstCfg, opts)
 			if phErr != nil && ctx.Err() != nil {
 				// The call's end cut the passthrough short (its

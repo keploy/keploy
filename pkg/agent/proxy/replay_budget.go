@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent/memoryguard"
@@ -30,6 +31,11 @@ const (
 	// DefaultReplaySpillThresholdBytes is the default payload spill threshold
 	// (4 MiB).
 	DefaultReplaySpillThresholdBytes int64 = integrations.DefaultReplaySpillThresholdBytes
+
+	// DefaultReplayPressurePercent is the container-limit memory watermark
+	// (75%) below which concurrent replay decoding and in-flight transfers
+	// run in parallel as on main without serializing onto the solo token.
+	DefaultReplayPressurePercent = 75
 
 	replaySoftLimitPercent        = 90
 	minReplaySoftLimitBytes int64 = 128 << 20
@@ -90,15 +96,32 @@ func currentReplayLimitProvider() ReplayMemoryLimitProvider {
 
 // ResolvedReplayBudget holds the single replay memory budget for the agent
 // process: the underlying memory limit, the in-flight payload semaphore budget,
-// and the payload spill threshold.
+// the payload spill threshold, and the container-pressure watermark (75% of the
+// container limit when bounded, or math.MaxInt64 when no container limit is
+// known).
 type ResolvedReplayBudget struct {
 	Limit               ReplayMemoryLimitInfo
 	InFlightBytes       int64
 	SpillThresholdBytes int64
+	PressureLimitBytes  int64
 	Source              string
 }
 
-var replayBudgetLogOnce sync.Once
+var (
+	replayBudgetLogOnce      sync.Once
+	installedReplaySoftLimit atomic.Int64
+)
+
+func readUserGoMemLimit() int64 {
+	return filterSelfInstalledGoMemLimit(debug.SetMemoryLimit(-1), installedReplaySoftLimit.Load())
+}
+
+func filterSelfInstalledGoMemLimit(cur, selfInstalled int64) int64 {
+	if selfInstalled > 0 && cur == selfInstalled {
+		return math.MaxInt64
+	}
+	return cur
+}
 
 // ResolveReplayMemoryBudget derives one replay memory budget from the real
 // container/host limit, optional enterprise provider hook, and GOMEMLIMIT.
@@ -107,7 +130,7 @@ func ResolveReplayMemoryBudget(logger *zap.Logger) ResolvedReplayBudget {
 		currentReplayLimitProvider(),
 		memoryguard.ReadContainerMemoryLimit,
 		memoryguard.ReadHostMemoryBytes,
-		func() int64 { return debug.SetMemoryLimit(-1) },
+		readUserGoMemLimit,
 	)
 	if logger != nil {
 		replayBudgetLogOnce.Do(func() {
@@ -116,6 +139,7 @@ func ResolveReplayMemoryBudget(logger *zap.Logger) ResolvedReplayBudget {
 				zap.String("inFlightBudget", FormatMiB(b.InFlightBytes)),
 				zap.Int64("spillThresholdBytes", b.SpillThresholdBytes),
 				zap.String("spillThreshold", FormatMiB(b.SpillThresholdBytes)),
+				zap.Int64("pressureLimitBytes", b.PressureLimitBytes),
 				zap.Int64("effectiveLimitBytes", b.Limit.EffectiveBytes),
 				zap.String("effectiveLimit", FormatMiB(b.Limit.EffectiveBytes)),
 				zap.Int64("containerLimitBytes", b.Limit.ContainerBytes),
@@ -232,10 +256,26 @@ func resolveReplayMemoryBudgetWith(
 	}
 	budgetSource := fmt.Sprintf("%s(%d%%)", limitInfo.Source, DefaultReplayInFlightPercent)
 
+	// Container-pressure threshold: 75% of the container limit when bounded
+	// (or 75% of an explicit user GOMEMLIMIT when no container cgroup exists).
+	// When no container limit is known (unbounded host or default-1GiB), set
+	// math.MaxInt64 so bodies decode and run in parallel as on main.
+	pressureLimit := int64(math.MaxInt64)
+	if limitInfo.Bounded {
+		base := limitInfo.ContainerBytes
+		if base <= 0 {
+			base = limitInfo.EffectiveBytes
+		}
+		if base > 0 {
+			pressureLimit = (base * DefaultReplayPressurePercent) / 100
+		}
+	}
+
 	return ResolvedReplayBudget{
 		Limit:               limitInfo,
 		InFlightBytes:       inFlight,
 		SpillThresholdBytes: DefaultReplaySpillThresholdBytes,
+		PressureLimitBytes:  pressureLimit,
 		Source:              budgetSource,
 	}
 }
@@ -265,12 +305,16 @@ func applySoftMemoryLimitOnMock(logger *zap.Logger) {
 // such as matcher/learn. Existing tighter GOMEMLIMIT values are preserved
 // untouched, and targets below 128 MiB are skipped.
 func ApplyReplaySoftMemoryLimit(logger *zap.Logger) int64 {
-	return applyReplaySoftMemoryLimitWith(
+	target := applyReplaySoftMemoryLimitWith(
 		os.LookupEnv,
 		ResolveReplayMemoryBudget(logger),
 		debug.SetMemoryLimit,
 		logger,
 	)
+	if target > 0 {
+		installedReplaySoftLimit.Store(target)
+	}
+	return target
 }
 
 func applyReplaySoftMemoryLimitWith(

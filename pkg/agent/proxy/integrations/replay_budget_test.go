@@ -3,6 +3,7 @@ package integrations
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -761,4 +762,219 @@ func TestReplayBudgetStallOverBudgetAdmissionAcquireSolo(t *testing.T) {
 		t.Fatalf("probe AcquireSolo failed after release: %v", err)
 	}
 	probe.Release()
+}
+
+func TestReplayBudgetPressureAwareParallelUnder75PctAndThrottleAbove(t *testing.T) {
+	const (
+		limit         = int64(128 << 20)
+		pressureLimit = int64(768 << 20) // 75% of 1 GiB pod
+	)
+	var fakeResident atomic.Int64
+	fakeResident.Store(200 << 20) // 200 MiB << 768 MiB
+
+	b := NewReplayBudgetWithPressure(limit, 4<<20, pressureLimit, func() int64 {
+		return fakeResident.Load()
+	})
+	if got := b.PressureLimitBytes(); got != pressureLimit {
+		t.Fatalf("PressureLimitBytes = %d, want %d", got, pressureLimit)
+	}
+
+	// Below 75% of container limit: 8 concurrent streams grow past 128 MiB in
+	// parallel without ever acquiring the solo token.
+	leases := make([]*ReplayBudgetLease, 8)
+	for i := range leases {
+		l, err := b.Acquire(context.Background(), 10<<20)
+		if err != nil {
+			t.Fatalf("Acquire %d: %v", i, err)
+		}
+		leases[i] = l
+	}
+	for i, l := range leases {
+		if !l.TryGrow(32 << 20) {
+			t.Fatalf("stream %d TryGrow(32MiB) returned false while resident < 75%% (inUse=%d MiB)", i, b.InUseBytes()>>20)
+		}
+		if l.SoloHeld() {
+			t.Fatalf("stream %d unexpectedly acquired solo token below 75%%", i)
+		}
+	}
+	if got := b.InUseBytes(); got != 8*(42<<20) {
+		t.Fatalf("InUseBytes = %d, want %d", got, int64(8*(42<<20)))
+	}
+
+	// Cross 75% of container limit: tight budget and solo serialization engage.
+	fakeResident.Store(800 << 20)
+	if leases[0].TryGrow(16 << 20) {
+		t.Fatal("TryGrow succeeded above 75% container limit while inUse > limit")
+	}
+
+	// New Acquire must block while resident >= 75% and inUse > 0.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer shortCancel()
+	if _, err := b.Acquire(shortCtx, 16<<20); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Acquire above 75%% err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Release all active leases: even while resident >= 75%, an idle budget
+	// (inUse == 0 && soloCount == 0) still admits one turn so replay never hangs.
+	for _, l := range leases {
+		l.Release()
+	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("InUseBytes after release = %d, want 0", got)
+	}
+
+	single, err := b.Acquire(context.Background(), 16<<20)
+	if err != nil {
+		t.Fatalf("idle Acquire above 75%% failed: %v", err)
+	}
+	secondCtx, secondCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer secondCancel()
+	if _, err := b.Acquire(secondCtx, 16<<20); !errors.Is(err, context.DeadlineExceeded) {
+		single.Release()
+		t.Fatalf("second concurrent Acquire above 75%% err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Drop resident memory back below 75%: queued Acquire wakes immediately on release.
+	fakeResident.Store(200 << 20)
+	single.Release()
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetUnboundedHostNeverThrottles(t *testing.T) {
+	b := NewReplayBudgetWithPressure(16<<20, 4<<20, math.MaxInt64, nil)
+	if got := b.PressureLimitBytes(); got != math.MaxInt64 {
+		t.Fatalf("PressureLimitBytes = %d, want MaxInt64", got)
+	}
+
+	leases := make([]*ReplayBudgetLease, 8)
+	for i := range leases {
+		l, err := b.Acquire(context.Background(), 32<<20)
+		if err != nil {
+			t.Fatalf("unbounded Acquire %d: %v", i, err)
+		}
+		if !l.TryGrow(32 << 20) {
+			t.Fatalf("unbounded TryGrow %d failed", i)
+		}
+		if l.SoloHeld() {
+			t.Fatalf("unbounded lease %d took solo token", i)
+		}
+		leases[i] = l
+	}
+	if got := b.InUseBytes(); got != 8*(64<<20) {
+		t.Fatalf("InUseBytes = %d, want %d", got, int64(8*(64<<20)))
+	}
+	for _, l := range leases {
+		l.Release()
+	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetGrowOrAcquireSoloWakesOnFreedBytes(t *testing.T) {
+	const limit = int64(16 << 20)
+	b := NewReplayBudget(limit, 4<<20)
+
+	// Holder A holds 8 MiB AND the solo token; Holder B holds 8 MiB (budget full).
+	a, err := b.Acquire(context.Background(), 8<<20)
+	if err != nil {
+		t.Fatalf("a Acquire: %v", err)
+	}
+	defer a.Release()
+	if err := a.AcquireSolo(context.Background()); err != nil {
+		t.Fatalf("a AcquireSolo: %v", err)
+	}
+
+	lB, err := b.Acquire(context.Background(), 8<<20)
+	if err != nil {
+		t.Fatalf("b Acquire: %v", err)
+	}
+	defer lB.Release()
+
+	// Holder B needs 8 MiB more: blocks because budget is full and A holds solo.
+	bDone := make(chan error, 1)
+	go func() {
+		bDone <- lB.GrowOrAcquireSolo(context.Background(), 8<<20)
+	}()
+
+	// Wait until B is deterministically enqueued in soloWaiters.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		b.mu.Lock()
+		n := len(b.soloWaiters)
+		b.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Holder B did not enqueue in soloWaiters")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Free 8 MiB via Shrink on A WITHOUT releasing A's solo token: B must wake
+	// immediately from freed budget bytes without taking the solo token.
+	a.Shrink(8 << 20)
+	select {
+	case gErr := <-bDone:
+		if gErr != nil {
+			t.Fatalf("GrowOrAcquireSolo failed: %v", gErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("GrowOrAcquireSolo did not wake on freed budget bytes while solo token stayed held")
+	}
+
+	if !a.SoloHeld() {
+		t.Fatal("Holder A lost solo token unexpectedly")
+	}
+	if lB.SoloHeld() {
+		t.Fatal("Holder B took solo token even though freed bytes satisfied growth")
+	}
+	if got := lB.Held(); got != 16<<20 {
+		t.Fatalf("Holder B Held = %d, want 16 MiB", got)
+	}
+
+	lB.Release()
+	a.Release()
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestReplayBudgetReleaseSoloIfWithinBudget(t *testing.T) {
+	const limit = int64(16 << 20)
+	b := NewReplayBudget(limit, 4<<20)
+
+	l1, err := b.Acquire(context.Background(), 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l1.Release()
+	if err := l1.AcquireSolo(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grow over budget (20 MiB > 16 MiB): ReleaseSoloIfWithinBudget keeps solo.
+	l1.GrowSolo(12 << 20)
+	l1.ReleaseSoloIfWithinBudget()
+	if !l1.SoloHeld() {
+		t.Fatal("ReleaseSoloIfWithinBudget released solo while inUse > limit")
+	}
+
+	// Shrink back within budget (12 MiB <= 16 MiB): ReleaseSoloIfWithinBudget
+	// releases solo while keeping reserved bytes intact.
+	l1.Shrink(8 << 20)
+	l1.ReleaseSoloIfWithinBudget()
+	if l1.SoloHeld() {
+		t.Fatal("ReleaseSoloIfWithinBudget did not release solo once inUse <= limit")
+	}
+	if got := l1.Held(); got != 12<<20 {
+		t.Fatalf("l1.Held = %d, want 12 MiB", got)
+	}
+	l1.Release()
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
 }

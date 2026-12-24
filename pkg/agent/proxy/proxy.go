@@ -5315,7 +5315,12 @@ func (p *Proxy) Record(ctx context.Context, mocks chan<- *models.Mock, opts mode
 func (p *Proxy) getReplayBudget() *integrations.ReplayBudget {
 	p.replayBudgetOnce.Do(func() {
 		resolved := ResolveReplayMemoryBudget(p.logger)
-		p.replayBudget = integrations.NewReplayBudget(resolved.InFlightBytes, resolved.SpillThresholdBytes)
+		p.replayBudget = integrations.NewReplayBudgetWithPressure(
+			resolved.InFlightBytes,
+			resolved.SpillThresholdBytes,
+			resolved.PressureLimitBytes,
+			nil,
+		)
 	})
 	return p.replayBudget
 }

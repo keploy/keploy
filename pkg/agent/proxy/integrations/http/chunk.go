@@ -262,7 +262,7 @@ func (h *HTTP) chunkedRequestWithLease(ctx context.Context, finalReq *[]byte, cl
 			return nil
 		}
 		waitCtx, stopWatch := watchClientForBudget(ctx, clientConn, minRemaining)
-		err := lease.AcquireSolo(waitCtx)
+		err := lease.GrowOrAcquireSolo(waitCtx, delta)
 		stopWatch()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -270,7 +270,6 @@ func (h *HTTP) chunkedRequestWithLease(ctx context.Context, finalReq *[]byte, cl
 			}
 			return io.EOF
 		}
-		lease.GrowSolo(delta)
 		return nil
 	}
 	complete := func() (bool, error) {

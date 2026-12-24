@@ -816,8 +816,10 @@ func TestHTTPReplayBudgetMultiWriterTwoChunkedUploads(t *testing.T) {
 }
 
 // TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod verifies that a 512 MiB pod
-// resolves a 64 MiB in-flight budget and that 4 concurrent workers each
-// sending a 32 MiB request finish cleanly with zero hang and InUseBytes == 0.
+// resolves a 64 MiB in-flight budget (384 MiB pressure limit) and that 4
+// concurrent workers each streaming a 32 MiB POST's 32 MiB answer directly
+// into a 32 MiB PUT over backpressured net.Pipe() finish cleanly with zero
+// deadlock and InUseBytes == 0.
 func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 	resolved := resolveReplayMemoryBudgetWith(
 		nil,
@@ -828,32 +830,50 @@ func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 	if resolved.InFlightBytes != 64<<20 {
 		t.Fatalf("512 MiB pod InFlightBytes = %d MiB, want 64 MiB", resolved.InFlightBytes>>20)
 	}
+	if resolved.PressureLimitBytes != 384<<20 {
+		t.Fatalf("512 MiB pod PressureLimitBytes = %d MiB, want 384 MiB", resolved.PressureLimitBytes>>20)
+	}
 
 	const (
 		nWorkers  = 4
-		bodyBytes = 32 << 20 // 32 MiB per worker
+		bodyBytes = 32 << 20 // 32 MiB per worker; 2 workers = 64 MiB fills strict budget
 	)
 	base := time.Now().Add(-time.Minute)
-	mocks := make([]*models.Mock, nWorkers)
-	bodies := make([]string, nWorkers)
+	mocks := make([]*models.Mock, 0, nWorkers*2)
+	inBodies := make([]string, nWorkers)
+	outBodies := make([]string, nWorkers)
 	for i := 0; i < nWorkers; i++ {
-		bodies[i] = jsonPayloadOfSize(fmt.Sprintf("worker-%d", i), bodyBytes)
-		mocks[i] = makeHTTPReplayMock(
-			fmt.Sprintf("worker-mock-%d", i),
-			fmt.Sprintf("/worker/%d", i),
-			bodies[i],
-			fmt.Sprintf(`{"worker":%d}`, i),
+		inBodies[i] = jsonPayloadOfSize(fmt.Sprintf("worker-in-%d", i), bodyBytes)
+		outBodies[i] = jsonPayloadOfSize(fmt.Sprintf("worker-out-%d", i), bodyBytes)
+		mConvert := makeHTTPReplayMock(
+			fmt.Sprintf("worker-convert-%d", i),
+			fmt.Sprintf("/worker/%d/convert", i),
+			inBodies[i],
+			outBodies[i],
 			"",
 			0,
-			base.Add(time.Duration(i)*time.Millisecond),
+			base.Add(time.Duration(2*i)*time.Millisecond),
 		)
+		mPut := makeHTTPReplayMock(
+			fmt.Sprintf("worker-put-%d", i),
+			fmt.Sprintf("/worker/%d/put", i),
+			outBodies[i],
+			fmt.Sprintf(`{"worker":%d,"etag":"ok"}`, i),
+			"",
+			0,
+			base.Add(time.Duration(2*i+1)*time.Millisecond),
+		)
+		mPut.Spec.HTTPReq.Method = models.Method("PUT")
+		mocks = append(mocks, mConvert, mPut)
 	}
 
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	mm.SetMocksWithWindow(mocks, nil, base.Add(-time.Second), base.Add(10*time.Second))
 
+	// Use strict 64 MiB byte budget so 2 x 32 MiB fills 100% of the budget,
+	// deterministically regressing the converter->PUT deadlock across 4 workers.
 	budget := integrations.NewReplayBudget(resolved.InFlightBytes, resolved.SpillThresholdBytes)
-	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), budget), 30*time.Second)
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), budget), 45*time.Second)
 	defer cancel()
 
 	var (
@@ -883,40 +903,93 @@ func TestHTTPReplayBudgetFourWorkers32MiBIn512MiBPod(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			c, s := net.Pipe()
-			done := make(chan error, 1)
+			// Call 1: POST /worker/<idx>/convert (32 MiB request -> 32 MiB response).
+			c1, s1 := net.Pipe()
+			done1 := make(chan error, 1)
 			go func() {
-				done <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s, &models.ConditionalDstCfg{Addr: "upstream:80"}, mm, models.OutgoingOptions{})
+				done1 <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s1, &models.ConditionalDstCfg{Addr: "converter:80"}, mm, models.OutgoingOptions{})
 			}()
 
-			head := fmt.Sprintf("POST /worker/%d HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", idx, len(bodies[idx]))
-			if _, err := io.WriteString(c, head); err != nil {
-				t.Errorf("worker %d write head: %v", idx, err)
-				_ = c.Close()
-				<-done
+			head1 := fmt.Sprintf("POST /worker/%d/convert HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", idx, len(inBodies[idx]))
+			write1Err := make(chan error, 1)
+			go func() {
+				if _, err := io.WriteString(c1, head1); err != nil {
+					write1Err <- err
+					return
+				}
+				_, err := io.WriteString(c1, inBodies[idx])
+				write1Err <- err
+			}()
+			if err := <-write1Err; err != nil {
+				t.Errorf("worker %d write convert: %v", idx, err)
+				_ = c1.Close()
+				<-done1
 				return
 			}
-			if _, err := io.WriteString(c, bodies[idx]); err != nil {
-				t.Errorf("worker %d write body: %v", idx, err)
-				_ = c.Close()
-				<-done
-				return
-			}
-			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+
+			resp1, err := http.ReadResponse(bufio.NewReader(c1), nil)
 			if err != nil {
-				t.Errorf("worker %d read resp: %v", idx, err)
-				_ = c.Close()
-				<-done
+				t.Errorf("worker %d read convert resp head: %v", idx, err)
+				_ = c1.Close()
+				<-done1
 				return
 			}
-			respBody, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			want := fmt.Sprintf(`{"worker":%d}`, idx)
-			if resp.StatusCode != 200 || string(respBody) != want {
-				t.Errorf("worker %d: status=%d body=%q, want 200 %q", idx, resp.StatusCode, string(respBody), want)
+			if resp1.StatusCode != 200 || resp1.ContentLength != int64(len(outBodies[idx])) {
+				_ = resp1.Body.Close()
+				t.Errorf("worker %d convert resp: status=%d contentLength=%d, want 200 %d", idx, resp1.StatusCode, resp1.ContentLength, len(outBodies[idx]))
+				_ = c1.Close()
+				<-done1
+				return
 			}
-			_ = c.Close()
-			<-done
+
+			// Call 2: PUT /worker/<idx>/put streaming Call 1's 32 MiB answer
+			// directly over backpressured net.Pipe() while s1 is still writing.
+			c2, s2 := net.Pipe()
+			done2 := make(chan error, 1)
+			go func() {
+				done2 <- httpint.New(zap.NewNop()).MockOutgoing(ctx, s2, &models.ConditionalDstCfg{Addr: "s3:80"}, mm, models.OutgoingOptions{})
+			}()
+
+			head2 := fmt.Sprintf("PUT /worker/%d/put HTTP/1.1\r\nHost: upstream\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", idx, len(outBodies[idx]))
+			if _, err := io.WriteString(c2, head2); err != nil {
+				_ = resp1.Body.Close()
+				t.Errorf("worker %d write put head: %v", idx, err)
+				_ = c1.Close()
+				_ = c2.Close()
+				<-done1
+				<-done2
+				return
+			}
+			if _, err := io.Copy(c2, resp1.Body); err != nil {
+				_ = resp1.Body.Close()
+				t.Errorf("worker %d stream convert->put: %v", idx, err)
+				_ = c1.Close()
+				_ = c2.Close()
+				<-done1
+				<-done2
+				return
+			}
+			_ = resp1.Body.Close()
+
+			resp2, err := http.ReadResponse(bufio.NewReader(c2), nil)
+			if err != nil {
+				t.Errorf("worker %d read put resp: %v", idx, err)
+				_ = c1.Close()
+				_ = c2.Close()
+				<-done1
+				<-done2
+				return
+			}
+			resp2Body, _ := io.ReadAll(resp2.Body)
+			_ = resp2.Body.Close()
+			want := fmt.Sprintf(`{"worker":%d,"etag":"ok"}`, idx)
+			if resp2.StatusCode != 200 || string(resp2Body) != want {
+				t.Errorf("worker %d put resp: status=%d body=%q, want 200 %q", idx, resp2.StatusCode, string(resp2Body), want)
+			}
+			_ = c1.Close()
+			_ = c2.Close()
+			<-done1
+			<-done2
 		}(i)
 	}
 	wg.Wait()

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/supervisor"
@@ -1299,7 +1300,8 @@ func TestDecompressLiveRequestBodyBrotliInPlaceUnderContention(t *testing.T) {
 	// 12 MiB budget forces contention on concurrent brotli decoder state (~10 MiB each),
 	// exercising in-place solo serialization without abort/restart double-decode.
 	b := integrations.NewReplayBudget(12<<20, 4<<20)
-	h := &HTTP{Logger: zap.NewNop()}
+	var attempts atomic.Int64
+	h := &HTTP{Logger: zap.NewNop(), decompressAttempts: &attempts}
 
 	const n = 4
 	plains := make([][]byte, n)
@@ -1344,6 +1346,247 @@ func TestDecompressLiveRequestBodyBrotliInPlaceUnderContention(t *testing.T) {
 	}
 	wg.Wait()
 
+	// Exact 1 decoder start per request proves zero ErrDecodeRefused restarts / double-decodes.
+	if got := attempts.Load(); got != n {
+		t.Fatalf("brotli decoder starts = %d, want exact %d (double-decode restart occurred)", got, n)
+	}
+	if got := b.InUseBytes(); got != 0 {
+		t.Fatalf("final InUseBytes = %d, want 0", got)
+	}
+}
+
+func TestDecompressLiveRequestBodyZstdNoDeclaredSizeUnderContentionAndPressure(t *testing.T) {
+	// Streaming zstd frames omit FrameContentSize so DeclaredDecompressedSize
+	// is 0 and decompression takes the same doubling path as brotli.
+	makeStreams := func(enc string, count int, minPlainBytes int) (plains, wires [][]byte) {
+		plains = make([][]byte, count)
+		wires = make([][]byte, count)
+		for i := 0; i < count; i++ {
+			var buf bytes.Buffer
+			for j := 0; buf.Len() < minPlainBytes; j++ {
+				fmt.Fprintf(&buf, `{"enc":%q,"stream":%d,"row":%d,"val":"%08x"}`+"\n", enc, i, j, (i+1)*2654435761^j)
+			}
+			plains[i] = buf.Bytes()
+			var comp bytes.Buffer
+			switch enc {
+			case "br":
+				bw := brotli.NewWriterLevel(&comp, brotli.BestSpeed)
+				if _, err := bw.Write(plains[i]); err != nil {
+					t.Fatal(err)
+				}
+				if err := bw.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "zstd":
+				zw, err := zstd.NewWriter(&comp, zstd.WithEncoderLevel(zstd.SpeedFastest))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := zw.Write(plains[i]); err != nil {
+					t.Fatal(err)
+				}
+				if err := zw.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if decl := pkg.DeclaredDecompressedSize("zstd", comp.Bytes(), pkg.MaxDecompressedSize); decl != 0 {
+					t.Fatalf("streaming zstd unexpectedly declared size %d, want 0", decl)
+				}
+			}
+			wires[i] = comp.Bytes()
+		}
+		return plains, wires
+	}
+
+	t.Run("strict_contention_zstd_zero_double_decode", func(t *testing.T) {
+		const n = 4
+		plains, wires := makeStreams("zstd", n, 512<<10)
+		b := integrations.NewReplayBudget(10<<20, 4<<20)
+		var attempts atomic.Int64
+		h := &HTTP{Logger: zap.NewNop(), decompressAttempts: &attempts}
+
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				lease, err := b.Acquire(context.Background(), int64(len(wires[idx])))
+				if err != nil {
+					t.Errorf("stream %d Acquire: %v", idx, err)
+					return
+				}
+				defer lease.Release()
+				out, err := h.decompressLiveRequestBody(context.Background(), nil, b, &lease, "zstd", wires[idx])
+				if err != nil {
+					t.Errorf("stream %d decompress: %v", idx, err)
+					return
+				}
+				if !bytes.Equal(out, plains[idx]) {
+					t.Errorf("stream %d decoded mismatch: got %d bytes, want %d", idx, len(out), len(plains[idx]))
+				}
+			}(i)
+		}
+		wg.Wait()
+		if got := attempts.Load(); got != n {
+			t.Fatalf("zstd decoder starts = %d, want exact %d", got, n)
+		}
+		if got := b.InUseBytes(); got != 0 {
+			t.Fatalf("final InUseBytes = %d, want 0", got)
+		}
+	})
+
+	t.Run("under_75pct_container_limit_decodes_br_and_zstd_in_parallel_without_solo", func(t *testing.T) {
+		for _, enc := range []string{"br", "zstd"} {
+			t.Run(enc, func(t *testing.T) {
+				const n = 8
+				plains, wires := makeStreams(enc, n, 2<<20)
+				// Tight 12 MiB in-flight limit would force solo serialization in
+				// strict mode, but with a 768 MiB (75% of 1 GiB pod) pressure
+				// limit and low resident memory (100 MiB), all 8 streams must
+				// decode in parallel without ever taking the solo token.
+				b := integrations.NewReplayBudgetWithPressure(12<<20, 4<<20, 768<<20, func() int64 {
+					return 100 << 20
+				})
+				var attempts atomic.Int64
+				var soloSeen atomic.Int64
+				h := &HTTP{Logger: zap.NewNop(), decompressAttempts: &attempts}
+
+				var wg sync.WaitGroup
+				for i := 0; i < n; i++ {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						lease, err := b.Acquire(context.Background(), int64(len(wires[idx])))
+						if err != nil {
+							t.Errorf("stream %d Acquire: %v", idx, err)
+							return
+						}
+						defer lease.Release()
+						out, err := h.decompressLiveRequestBody(context.Background(), nil, b, &lease, enc, wires[idx])
+						if err != nil {
+							t.Errorf("stream %d decompress: %v", idx, err)
+							return
+						}
+						if lease.SoloHeld() {
+							soloSeen.Add(1)
+						}
+						if !bytes.Equal(out, plains[idx]) {
+							t.Errorf("stream %d decoded mismatch: got %d bytes, want %d", idx, len(out), len(plains[idx]))
+						}
+					}(i)
+				}
+				wg.Wait()
+				if got := attempts.Load(); got != n {
+					t.Fatalf("%s decoder starts = %d, want exact %d", enc, got, n)
+				}
+				if got := soloSeen.Load(); got != 0 {
+					t.Fatalf("%s took solo token %d times below 75%% container limit, want 0", enc, got)
+				}
+				if got := b.InUseBytes(); got != 0 {
+					t.Fatalf("final InUseBytes = %d, want 0", got)
+				}
+			})
+		}
+	})
+}
+
+func TestDecodeHTTPReleasesLeaseBeforeServeOnMiss(t *testing.T) {
+	const (
+		bodyBytes   = 256 << 10
+		budgetBytes = 256 << 10
+	)
+	b := integrations.NewReplayBudget(budgetBytes, 4<<20)
+
+	// Fake real upstream that signals once serveOnMiss has dialed and sent the
+	// request, then waits for releaseUpstream before returning its 200 answer.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake upstream: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	upstreamHit := make(chan struct{})
+	releaseUpstream := make(chan struct{})
+	upstreamDone := make(chan error, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			upstreamDone <- aErr
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		req, rErr := http.ReadRequest(bufio.NewReader(conn))
+		if rErr != nil {
+			upstreamDone <- rErr
+			return
+		}
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+		close(upstreamHit)
+		<-releaseUpstream
+		respBody := `{"passthrough":true}`
+		_, wErr := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(respBody), respBody)
+		upstreamDone <- wErr
+	}()
+
+	db := &mockMemDb{updateUnFilteredReturn: true} // empty store -> guaranteed miss
+	ctx, cancel := context.WithTimeout(integrations.WithReplayBudget(context.Background(), b), 10*time.Second)
+	defer cancel()
+
+	client, server := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- newHTTP().MockOutgoing(ctx, server, &models.ConditionalDstCfg{Addr: ln.Addr().String()}, db, models.OutgoingOptions{
+			OnMiss: models.MissPassthrough,
+		})
+	}()
+
+	body := `{"miss":"passthrough","pad":"` + strings.Repeat("m", bodyBytes-36) + `"}`
+	raw := fmt.Sprintf("POST /unrecorded HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", ln.Addr().String(), len(body), body)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := client.Write([]byte(raw))
+		writeDone <- wErr
+	}()
+	if err := <-writeDone; err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+
+	select {
+	case <-upstreamHit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveOnMiss did not reach fake upstream")
+	}
+
+	// While serveOnMiss is actively mid-flight waiting on upstream, the replay
+	// byte lease MUST ALREADY be released so sibling calls can proceed.
+	if got := b.InUseBytes(); got != 0 {
+		close(releaseUpstream)
+		t.Fatalf("InUseBytes during serveOnMiss = %d, want 0 (lease not released before serveOnMiss)", got)
+	}
+	sibCtx, sibCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	sibLease, sibErr := b.Acquire(sibCtx, budgetBytes)
+	sibCancel()
+	if sibErr != nil {
+		close(releaseUpstream)
+		t.Fatalf("sibling Acquire during serveOnMiss blocked: %v", sibErr)
+	}
+	sibLease.Release()
+
+	close(releaseUpstream)
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatalf("read passthrough response: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(respBody) != `{"passthrough":true}` {
+		t.Fatalf("passthrough response: status=%d body=%q, want 200 {\"passthrough\":true}", resp.StatusCode, string(respBody))
+	}
+	_ = client.Close()
+	<-done
+	if uErr := <-upstreamDone; uErr != nil {
+		t.Fatalf("fake upstream err: %v", uErr)
+	}
 	if got := b.InUseBytes(); got != 0 {
 		t.Fatalf("final InUseBytes = %d, want 0", got)
 	}

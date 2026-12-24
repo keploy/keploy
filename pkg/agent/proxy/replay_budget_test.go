@@ -53,6 +53,10 @@ func TestResolveReplayMemoryBudgetAllTiers(t *testing.T) {
 				if got.SpillThresholdBytes != DefaultReplaySpillThresholdBytes {
 					t.Fatalf("SpillThresholdBytes = %d, want %d", got.SpillThresholdBytes, DefaultReplaySpillThresholdBytes)
 				}
+				wantPressure := (tc.containerMB << 20) * DefaultReplayPressurePercent / 100
+				if got.PressureLimitBytes != wantPressure {
+					t.Fatalf("PressureLimitBytes = %d MiB, want %d MiB", got.PressureLimitBytes>>20, wantPressure>>20)
+				}
 			})
 		}
 	})
@@ -68,6 +72,9 @@ func TestResolveReplayMemoryBudgetAllTiers(t *testing.T) {
 		}
 		if got.InFlightBytes != DefaultReplayInFlightMaxBytes {
 			t.Fatalf("InFlightBytes = %d, want 128MiB cap", got.InFlightBytes)
+		}
+		if got.PressureLimitBytes != math.MaxInt64 {
+			t.Fatalf("unbounded host PressureLimitBytes = %d, want MaxInt64", got.PressureLimitBytes)
 		}
 	})
 
@@ -94,6 +101,9 @@ func TestResolveReplayMemoryBudgetAllTiers(t *testing.T) {
 		}
 		if got.InFlightBytes != DefaultReplayInFlightMaxBytes {
 			t.Fatalf("InFlightBytes = %d, want 128MiB", got.InFlightBytes)
+		}
+		if got.PressureLimitBytes != math.MaxInt64 {
+			t.Fatalf("fallback default-1GiB PressureLimitBytes = %d, want MaxInt64", got.PressureLimitBytes)
 		}
 	})
 }
@@ -199,6 +209,42 @@ func TestApplyReplaySoftMemoryLimitSafetyNet(t *testing.T) {
 		}
 		if got := applyReplaySoftMemoryLimitWith(nil, fallback, func(int64) int64 { return math.MaxInt64 }, nil); got != 0 {
 			t.Fatalf("default-1GiB fallback installed %d, want 0", got)
+		}
+	})
+
+	t.Run("second ResolveReplayMemoryBudget ignores self-installed GOMEMLIMIT", func(t *testing.T) {
+		prevLimit := debug.SetMemoryLimit(math.MaxInt64)
+		prevInstalled := installedReplaySoftLimit.Swap(0)
+		t.Cleanup(func() {
+			debug.SetMemoryLimit(prevLimit)
+			installedReplaySoftLimit.Store(prevInstalled)
+		})
+		t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", "536870912") // 512 MiB pod
+		t.Setenv("GOMEMLIMIT", "")
+
+		first := ResolveReplayMemoryBudget(nil)
+		if first.Limit.EffectiveBytes != 256<<20 || first.InFlightBytes != 64<<20 {
+			t.Fatalf("first resolve = %+v, want eff=256MiB B=64MiB", first)
+		}
+		installed := ApplyReplaySoftMemoryLimit(nil)
+		wantInstalled := (int64(512<<20) * replaySoftLimitPercent) / 100
+		if installed != wantInstalled {
+			t.Fatalf("ApplyReplaySoftMemoryLimit = %d, want %d", installed, wantInstalled)
+		}
+
+		// A second resolve in the same process must ignore Keploy's own
+		// installed 90% soft limit and keep the exact 512 MiB pod curve.
+		second := ResolveReplayMemoryBudget(nil)
+		if second.Limit.EffectiveBytes != 256<<20 || second.InFlightBytes != 64<<20 || second.PressureLimitBytes != 384<<20 {
+			t.Fatalf("second resolve after ApplyReplaySoftMemoryLimit = %+v, want eff=256MiB B=64MiB pressure=384MiB", second)
+		}
+
+		// An explicit user change to GOMEMLIMIT (different from self-installed)
+		// is still honored.
+		debug.SetMemoryLimit(300 << 20)
+		third := ResolveReplayMemoryBudget(nil)
+		if third.Limit.EffectiveBytes != 300<<20 {
+			t.Fatalf("third resolve with explicit user GOMEMLIMIT=300MiB got eff=%d MiB, want 300 MiB", third.Limit.EffectiveBytes>>20)
 		}
 	})
 }
