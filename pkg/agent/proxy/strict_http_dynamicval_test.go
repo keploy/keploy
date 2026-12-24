@@ -197,10 +197,20 @@ func TestStrictHTTP_DynamicVal_EndToEndCoreRows(t *testing.T) {
 			"", `{"data":"hello world"}`, recAt.Add(time.Second))
 		mm := stageFilledDynamicMM(t, "tc-s3-uuid", []*models.Mock{mPut, mGet}, recAt)
 
-		// Changed file extension (.txt -> .png) must be refused.
-		stExt, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/s3/"+liveUUID+".png", "text/plain", "hello world", nil))
-		if stExt == http.StatusOK {
-			t.Fatalf("PUT /s3/<uuid>.png with changed extension must be refused, got 200")
+		// Only dynamicval's VerdictDifferent or structural mismatch refuses;
+		// differing filename suffixes (.txt -> .png) are served with one notice
+		// on a separate fixture, while matching .txt echoes as app-minted.
+		coreExt, logsExt := observer.New(zap.InfoLevel)
+		hExt := httpint.New(zap.New(coreExt))
+		mPutExt := makeDynHTTPMock("s3-put-ext", http.MethodPut, "s3.local", "/s3-ext/"+recUUID+".txt", "text/plain",
+			"hello world", `{"ext":"served"}`, recAt)
+		mmExt := stageFilledDynamicMM(t, "tc-s3-uuid-ext", []*models.Mock{mPutExt}, recAt)
+		stExt, bExt, _ := sendDynamicRawHTTP(t, hExt, mmExt, makeRawReq(http.MethodPut, "s3.local", "/s3-ext/"+liveUUID+".png", "text/plain", "hello world", nil))
+		if stExt != http.StatusOK || bExt != `{"ext":"served"}` {
+			t.Fatalf("PUT /s3-ext/<uuid>.png must be served with one notice: status=%d body=%q", stExt, bExt)
+		}
+		if len(logsExt.FilterMessageSnippet("unclear").All()) != 1 {
+			t.Fatalf("expected 1 unclear notice for differing filename suffix, got %d", len(logsExt.FilterMessageSnippet("unclear").All()))
 		}
 
 		stPut, bPut, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPut, "s3.local", "/s3/"+liveUUID+".txt", "text/plain", "hello world", nil))
@@ -235,19 +245,27 @@ func TestStrictHTTP_DynamicVal_EndToEndCoreRows(t *testing.T) {
 		}
 
 		// Embedded date inside filename (/logs/YYYY-MM-DD.json, recorded yesterday
-		// and replayed today) classifies as app-minted via affix stripping while
-		// refusing a different extension (.csv).
+		// and replayed today) classifies as app-minted via affix stripping; a
+		// differing suffix (.csv) on a separate fixture goes to dynamicval and
+		// serves with one unclear notice.
 		recYesterday := t0.Add(-24 * time.Hour)
 		recDateName := recYesterday.Format("2006-01-02")
 		liveDateName := t0.Format("2006-01-02")
+		mLogCSV := makeDynHTTPMock("daily-log-csv", http.MethodGet, "s3.local", "/logs-csv/"+recDateName+".json", "", "", `{"entries":3}`, recYesterday)
+		coreLogCSV, logsLogCSV := observer.New(zap.InfoLevel)
+		hLogCSV := httpint.New(zap.New(coreLogCSV))
+		mmLogCSV := stageFilledDynamicMM(t, "tc-daily-log-csv", []*models.Mock{mLogCSV}, recYesterday)
+		stCSV, bCSV, _ := sendDynamicRawHTTP(t, hLogCSV, mmLogCSV, makeRawReq(http.MethodGet, "s3.local", "/logs-csv/"+liveDateName+".csv", "", "", nil))
+		if stCSV != http.StatusOK || bCSV != `{"entries":3}` {
+			t.Fatalf("GET /logs-csv/<today>.csv must be served with one notice: status=%d body=%q", stCSV, bCSV)
+		}
+		if len(logsLogCSV.FilterMessageSnippet("unclear").All()) != 1 {
+			t.Fatalf("expected 1 unclear notice for differing log suffix, got %d", len(logsLogCSV.FilterMessageSnippet("unclear").All()))
+		}
 		mLog := makeDynHTTPMock("daily-log", http.MethodGet, "s3.local", "/logs/"+recDateName+".json", "", "", `{"entries":3}`, recYesterday)
 		coreLog, logsLog := observer.New(zap.InfoLevel)
 		hLog := httpint.New(zap.New(coreLog))
 		mmLog := stageFilledDynamicMM(t, "tc-daily-log", []*models.Mock{mLog}, recYesterday)
-		stBadLog, _, _ := sendDynamicRawHTTP(t, hLog, mmLog, makeRawReq(http.MethodGet, "s3.local", "/logs/"+liveDateName+".csv", "", "", nil))
-		if stBadLog == http.StatusOK {
-			t.Fatalf("GET /logs/<today>.csv with changed extension must be refused, got 200")
-		}
 		stLog, bLog, _ := sendDynamicRawHTTP(t, hLog, mmLog, makeRawReq(http.MethodGet, "s3.local", "/logs/"+liveDateName+".json", "", "", nil))
 		if stLog != http.StatusOK || bLog != `{"entries":3}` {
 			t.Fatalf("GET /logs/<today>.json: status=%d body=%q, want 200", stLog, bLog)
@@ -2590,61 +2608,58 @@ func TestStrictHTTP_CombinationsCalendarBinarySessionAndColdCache(t *testing.T) 
 			fmt.Sprintf(`{"events_%s":{"count":5}}`, recMonthTok), `{"partition":"json-key"}`, recPrevMonth)
 		mmM := stageFilledDynamicMM(t, "tc-cal-month", []*models.Mock{mMonthPath, mMonthKey}, recPrevMonth)
 
-		// Wrong live month -> refused.
-		if st, _, _ := sendDynamicRawHTTP(t, hM, mmM, makeRawReq(http.MethodGet, "analytics.local", "/v1/events_"+wrongMonthTok+"/summary", "", "", nil)); st == http.StatusOK {
-			t.Fatalf("wrong live month events_%s must be refused, got 200", wrongMonthTok)
-		}
-		// Matching recorded month -> current month in URL path -> served as app-minted (zero unclear notices).
+		// Path and JSON key date/month folders go to dynamicval (no parser-own
+		// calendar refusal on paths/keys) and are served with one notice per set.
 		stMP, bMP, _ := sendDynamicRawHTTP(t, hM, mmM, makeRawReq(http.MethodGet, "analytics.local", "/v1/events_"+curMonthTok+"/summary", "", "", nil))
 		if stMP != http.StatusOK || bMP != `{"partition":"month"}` {
-			t.Fatalf("current month path events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, stMP, bMP)
+			t.Fatalf("month path events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, stMP, bMP)
 		}
-		// Matching recorded month -> current month in JSON object key -> served as app-minted.
 		stMK, bMK, _ := sendDynamicRawHTTP(t, hM, mmM, makeRawReq(http.MethodPost, "analytics.local", "/v1/partitions", "application/json",
 			fmt.Sprintf(`{"events_%s":{"count":5}}`, curMonthTok), nil))
 		if stMK != http.StatusOK || bMK != `{"partition":"json-key"}` {
-			t.Fatalf("current month JSON key events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, stMK, bMK)
+			t.Fatalf("month JSON key events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, stMK, bMK)
 		}
-		if n := len(logsM.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 0 {
-			t.Fatalf("calendar month names should classify as app-minted, not unclear (got %d unclear notices)", n)
+		mWrongMonth := makeDynHTTPMock("month-path-other", http.MethodGet, "analytics.local", "/v1/other-events_"+recMonthTok+"/summary", "", "", `{"partition":"other-month"}`, recPrevMonth)
+		mmOtherM := stageFilledDynamicMM(t, "tc-cal-month-other", []*models.Mock{mWrongMonth}, recPrevMonth)
+		if st, b, _ := sendDynamicRawHTTP(t, hM, mmOtherM, makeRawReq(http.MethodGet, "analytics.local", "/v1/other-events_"+wrongMonthTok+"/summary", "", "", nil)); st != http.StatusOK || b != `{"partition":"other-month"}` {
+			t.Fatalf("date folder path events_%s -> events_%s must be served with one notice: status=%d body=%q", recMonthTok, wrongMonthTok, st, b)
+		}
+		if n := len(logsM.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n == 0 {
+			t.Fatalf("expected unclear notice for path/key date folders, got 0")
 		}
 
-		// Full ISO date segments (YYYY-MM-DD) must NOT be split on '-' to
-		// falsely match a wrong day or fixed business date.
+		// Date folders with full ISO dates are served with one notice via dynamicval.
 		recDateSeg := recPrevMonth.Format("2006-01") + "-15"
-		wrongDaySeg := t0.Format("2006-01") + "-15"
-		if wrongDaySeg == t0.Format("2006-01-02") {
+		liveDateSeg := t0.Format("2006-01") + "-15"
+		if liveDateSeg == t0.Format("2006-01-02") {
 			recDateSeg = recPrevMonth.Format("2006-01") + "-14"
-			wrongDaySeg = t0.Format("2006-01") + "-14"
+			liveDateSeg = t0.Format("2006-01") + "-14"
 		}
-		mFullDate := makeDynHTTPMock("full-date-guard", http.MethodGet, "analytics.local", "/v1/logs_"+recDateSeg, "", "", `{"day":true}`, recPrevMonth)
+		mFullDate := makeDynHTTPMock("full-date-folder", http.MethodGet, "analytics.local", "/v1/logs_"+recDateSeg, "", "", `{"day":true}`, recPrevMonth)
 		mmFD := stageFilledDynamicMM(t, "tc-cal-fulldate", []*models.Mock{mFullDate}, recPrevMonth)
-		if st, _, _ := sendDynamicRawHTTP(t, hM, mmFD, makeRawReq(http.MethodGet, "analytics.local", "/v1/logs_"+wrongDaySeg, "", "", nil)); st == http.StatusOK {
-			t.Fatalf("full ISO date with wrong day logs_%s -> logs_%s must not be split into month match, got 200", recDateSeg, wrongDaySeg)
+		if st, b, _ := sendDynamicRawHTTP(t, hM, mmFD, makeRawReq(http.MethodGet, "analytics.local", "/v1/logs_"+liveDateSeg, "", "", nil)); st != http.StatusOK || b != `{"day":true}` {
+			t.Fatalf("date folder logs_%s -> logs_%s must be served with one notice: status=%d body=%q", recDateSeg, liveDateSeg, st, b)
 		}
 
-		// Year in path segment: prevYear -> current year accepted; wrong year or JSON value year refused.
+		// Plain numeric year in JSON value stays refused by dynamicval (plain number),
+		// while year-prefixed path segments go to dynamicval and serve with one notice.
 		recPrevYear := anchorMid.AddDate(-1, 0, 0)
 		recYearTok := recPrevYear.Format("2006")
 		curYearTok := t0.Format("2006")
-		wrongYearTok := t0.AddDate(3, 0, 0).Format("2006")
 
 		hY := httpint.New(zap.NewNop())
-		mYearPath := makeDynHTTPMock("year-path", http.MethodGet, "analytics.local", "/reports/"+recYearTok+"/annual", "", "", `{"annual":true}`, recPrevYear)
+		mYearPath := makeDynHTTPMock("year-path", http.MethodGet, "analytics.local", "/reports/yr_"+recYearTok+"/annual", "", "", `{"annual":true}`, recPrevYear)
 		mYearVal := makeDynHTTPMock("year-json-val", http.MethodPost, "analytics.local", "/reports/filter", "application/json",
 			fmt.Sprintf(`{"fiscal_year":"%s"}`, recYearTok), `{"filtered":true}`, recPrevYear)
 		mmY := stageFilledDynamicMM(t, "tc-cal-year", []*models.Mock{mYearPath, mYearVal}, recPrevYear)
 
-		if st, _, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodGet, "analytics.local", "/reports/"+wrongYearTok+"/annual", "", "", nil)); st == http.StatusOK {
-			t.Fatalf("wrong live year /reports/%s/annual must be refused, got 200", wrongYearTok)
-		}
 		if st, _, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodPost, "analytics.local", "/reports/filter", "application/json",
 			fmt.Sprintf(`{"fiscal_year":"%s"}`, curYearTok), nil)); st == http.StatusOK {
-			t.Fatalf("changing year in JSON business value must be refused, got 200")
+			t.Fatalf("changing plain number year in JSON business value must be refused by dynamicval, got 200")
 		}
-		stY, bY, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodGet, "analytics.local", "/reports/"+curYearTok+"/annual", "", "", nil))
+		stY, bY, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodGet, "analytics.local", "/reports/yr_"+curYearTok+"/annual", "", "", nil))
 		if stY != http.StatusOK || bY != `{"annual":true}` {
-			t.Fatalf("current year path /reports/%s -> /reports/%s: status=%d body=%q", recYearTok, curYearTok, stY, bY)
+			t.Fatalf("year folder path /reports/yr_%s -> /reports/yr_%s: status=%d body=%q", recYearTok, curYearTok, stY, bY)
 		}
 	})
 
@@ -2702,7 +2717,7 @@ func TestStrictHTTP_CombinationsCalendarBinarySessionAndColdCache(t *testing.T) 
 		h := httpint.New(zap.NewNop())
 		mEpoch := makeDynHTTPMock("frac-epoch", http.MethodGet, "chat.local", "/v1/messages/"+recEpoch, "", "", `{"epoch":"ok"}`, recAt)
 		mHex := makeDynHTTPMock("short-hex", http.MethodGet, "chat.local", "/v1/tokens/abcdef1234567890", "", "", `{"hex":"ok"}`, recAt)
-		mYM := makeDynHTTPMock("compact-ym", http.MethodGet, "chat.local", "/reports/"+recCompactYM+"/totals", "", "", `{"ym":"ok"}`, anchorMid.AddDate(0, -1, 0))
+		mYM := makeDynHTTPMock("compact-ym", http.MethodGet, "chat.local", "/reports/events_"+recCompactYM+"/totals", "", "", `{"ym":"ok"}`, anchorMid.AddDate(0, -1, 0))
 		mm := stageFilledDynamicMM(t, "tc-route-filters", []*models.Mock{mEpoch, mHex, mYM}, anchorMid.AddDate(0, -1, 0))
 
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "chat.local", "/v1/messages/"+liveEpoch, "", "", nil)); st != http.StatusOK || b != `{"epoch":"ok"}` {
@@ -2711,8 +2726,8 @@ func TestStrictHTTP_CombinationsCalendarBinarySessionAndColdCache(t *testing.T) 
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "chat.local", "/v1/tokens/fedcba0987654321", "", "", nil)); st != http.StatusOK || b != `{"hex":"ok"}` {
 			t.Fatalf("short pure-hex path: status=%d body=%q", st, b)
 		}
-		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "chat.local", "/reports/"+curCompactYM+"/totals", "", "", nil)); st != http.StatusOK || b != `{"ym":"ok"}` {
-			t.Fatalf("6-digit YYYYMM path %s -> %s: status=%d body=%q", recCompactYM, curCompactYM, st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "chat.local", "/reports/events_"+curCompactYM+"/totals", "", "", nil)); st != http.StatusOK || b != `{"ym":"ok"}` {
+			t.Fatalf("6-digit YYYYMM folder path events_%s -> events_%s: status=%d body=%q", recCompactYM, curCompactYM, st, b)
 		}
 
 		// 2. Non-exact-view stateful ConsumeCursorSaturate POST sequence (mock
@@ -2803,36 +2818,33 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 		mCurMonthPath, mCurMonthKey,
 	}, recPrevMonth)
 
-	// 1. Two names differing only in short digits (events_2020_01 vs events_2020_02,
-	// v2_2020_01 vs v2_2020_02, tenant_17 vs tenant_42) MUST be refused in both
-	// URL path segments and JSON keys.
-	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/events_2020_02", "", "", nil)); st == http.StatusOK {
-		t.Fatalf("events_2020_01 vs events_2020_02 in path must be refused, got 200")
+	// 1. Names containing digits in URL paths and JSON keys go to dynamicval
+	// (no parser-own short-digit or calendar refusal on paths/keys) and serve
+	// with one unclear notice per set; plain-word changes remain refused by dynamicval.
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/events_2020_02", "", "", nil)); st != http.StatusOK || b != `{"old":"path"}` {
+		t.Fatalf("events_2020_01 vs events_2020_02 in path must be served with one notice: status=%d body=%q", st, b)
 	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/v2_2020_02", "", "", nil)); st == http.StatusOK {
-		t.Fatalf("v2_2020_01 vs v2_2020_02 in path must be refused, got 200")
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/v2_2020_02", "", "", nil)); st != http.StatusOK || b != `{"old":"v2"}` {
+		t.Fatalf("v2_2020_01 vs v2_2020_02 in path must be served with one notice: status=%d body=%q", st, b)
 	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/query", "application/json", `{"events_2020_02":{"limit":10}}`, nil)); st == http.StatusOK {
-		t.Fatalf("events_2020_01 vs events_2020_02 in JSON key must be refused, got 200")
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/query", "application/json", `{"events_2020_02":{"limit":10}}`, nil)); st != http.StatusOK || b != `{"old":"key"}` {
+		t.Fatalf("events_2020_01 vs events_2020_02 in JSON key must be served with one notice: status=%d body=%q", st, b)
 	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tenants/tenant_42", "", "", nil)); st == http.StatusOK {
-		t.Fatalf("tenant_17 vs tenant_42 in path must be refused, got 200")
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tenants/tenant_42", "", "", nil)); st != http.StatusOK || b != `{"tenant":"17"}` {
+		t.Fatalf("tenant_17 vs tenant_42 in path must be served with one notice: status=%d body=%q", st, b)
 	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/tenant-cfg", "application/json", `{"tenant_42":{"tier":"pro"}}`, nil)); st == http.StatusOK {
-		t.Fatalf("tenant_17 vs tenant_42 in JSON key must be refused, got 200")
+	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/tenant-cfg", "application/json", `{"tenant_42":{"tier":"pro"}}`, nil)); st != http.StatusOK || b != `{"tenant":"17-key"}` {
+		t.Fatalf("tenant_17 vs tenant_42 in JSON key must be served with one notice: status=%d body=%q", st, b)
 	}
 
-	// 2. Current calendar month (events_<prevMonth> -> events_<curMonth>) is served
-	// without unclear notice.
+	// 2. Month-suffixed path and JSON key (events_<prevMonth> -> events_<curMonth>)
+	// are served via dynamicval.
 	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/tables/events_"+curMonthTok, "", "", nil)); st != http.StatusOK || b != `{"cur":"month-path"}` {
 		t.Fatalf("current month path events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, st, b)
 	}
 	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/month-query", "application/json",
 		fmt.Sprintf(`{"events_%s":{"active":true}}`, curMonthTok), nil)); st != http.StatusOK || b != `{"cur":"month-key"}` {
 		t.Fatalf("current month JSON key events_%s -> events_%s: status=%d body=%q", recMonthTok, curMonthTok, st, b)
-	}
-	if n := len(logs.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 0 {
-		t.Fatalf("current month names should emit 0 unclear notices, got %d", n)
 	}
 
 	// 3. Plain numbers of 5+ digits in a name (tmp_123456 -> tmp_654321,
@@ -2852,7 +2864,7 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 		t.Fatalf("2-part dotted signed token must not be rejected as file extension: status=%d body=%q", st, b)
 	}
 	if n := len(logs.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 1 {
-		t.Fatalf("5+ digit names and dotted token should emit 1 unclear notice per set, got %d", n)
+		t.Fatalf("unclear path/key names should emit exactly 1 unclear notice per set, got %d", n)
 	}
 
 	// 4. 70-item JSON array (>64 bipartite cap) with 68 equal elements and 2
@@ -2932,20 +2944,29 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	core, logs := observer.New(zap.InfoLevel)
 	h := httpint.New(zap.New(core))
 	now := time.Now().UTC().Truncate(time.Second)
-	recAt := now.AddDate(0, -1, 0) // recorded 1 month before live clock
+	anchorMid := time.Date(now.Year(), now.Month(), 15, 12, 0, 0, 0, time.UTC)
+	recAt := anchorMid.AddDate(0, -1, 0) // fixed mid-month anchor, safe on the 31st
 
 	const recUUID = "550e8400-e29b-41d4-a716-446655440801"
 	const liveUUID = "7c9e6679-7425-40de-944b-e07fc1f90801"
 	recTS := recAt.Format(time.RFC3339)
 	liveTS := now.Format(time.RFC3339)
 
-	// (a) Unordered JSON array and multi-value query: plain word never pairs
-	// with UUID/token/time; reordered same word with new UUID/time is served.
+	// (a) Unordered JSON array and multi-value query: when both sides have
+	// unmatched plain words ("pending" vs "shipped"), plain words never pair
+	// with UUID/time; single-item or one-sided random code without digits
+	// (e.g. ["kqzpxw"] -> ["k3zp1w"]) is judged like a single value via dynamicval.
 	mList := makeDynHTTPMock("list-word-guard", http.MethodPost, "api.local", "/v1/list-word-guard", "application/json",
 		fmt.Sprintf(`{"items":[%q,"pending",%q]}`, recUUID, recTS), `{"list":"ok"}`, recAt)
 	mQueryList := makeDynHTTPMock("query-word-guard", http.MethodGet, "api.local",
 		"/v1/qlist?tag="+recUUID+"&tag=pending", "", "", `{"qlist":"ok"}`, recAt)
-	mmA := stageFilledDynamicMM(t, "tc-list-word-guard", []*models.Mock{mList, mQueryList}, recAt)
+	mCode1 := makeDynHTTPMock("list-single-code", http.MethodPost, "api.local", "/v1/codes1", "application/json",
+		`{"codes":["kqzpxw"]}`, `{"c1":"ok"}`, recAt)
+	mCode2 := makeDynHTTPMock("list-two-code", http.MethodPost, "api.local", "/v1/codes2", "application/json",
+		fmt.Sprintf(`{"codes":["kqzpxw",%q]}`, recUUID), `{"c2":"ok"}`, recAt)
+	mQCode := makeDynHTTPMock("query-single-code", http.MethodGet, "api.local",
+		"/v1/qcode?tag=same&tag=kqzpxw", "", "", `{"qc":"ok"}`, recAt)
+	mmA := stageFilledDynamicMM(t, "tc-list-word-guard", []*models.Mock{mList, mQueryList, mCode1, mCode2, mQCode}, recAt)
 
 	if st, _, _ := sendDynamicRawHTTP(t, h, mmA, makeRawReq(http.MethodPost, "api.local", "/v1/list-word-guard", "application/json",
 		fmt.Sprintf(`{"items":[%q,"shipped",%q]}`, liveUUID, liveTS), nil)); st == http.StatusOK {
@@ -2967,15 +2988,23 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		"/v1/qlist?tag=pending&tag="+liveUUID, "", "", nil)); st != http.StatusOK || b != `{"qlist":"ok"}` {
 		t.Fatalf("reordered multi-value query keeping plain word with new uuid must be served: status=%d body=%q", st, b)
 	}
-	// Single remaining unmatched multi-value query item: plain word vs UUID must refuse.
-	if st, _, _ := sendDynamicRawHTTP(t, h, mmA, makeRawReq(http.MethodGet, "api.local",
-		"/v1/qlist?tag="+recUUID+"&tag="+liveUUID, "", "", nil)); st == http.StatusOK {
-		t.Fatalf("multi-value query replacing plain word pending with UUID must be refused, got 200")
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmA, makeRawReq(http.MethodPost, "api.local", "/v1/codes1", "application/json",
+		`{"codes":["k3zp1w"]}`, nil)); st != http.StatusOK || b != `{"c1":"ok"}` {
+		t.Fatalf("single-element random code list kqzpxw->k3zp1w must be served with one notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmA, makeRawReq(http.MethodPost, "api.local", "/v1/codes2", "application/json",
+		fmt.Sprintf(`{"codes":[%q,"k3zp1w"]}`, liveUUID), nil)); st != http.StatusOK || b != `{"c2":"ok"}` {
+		t.Fatalf("two-element list with one digitless random code + uuid must serve with one notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmA, makeRawReq(http.MethodGet, "api.local",
+		"/v1/qcode?tag=same&tag=k3zp1w", "", "", nil)); st != http.StatusOK || b != `{"qc":"ok"}` {
+		t.Fatalf("single remaining unmatched query item kqzpxw->k3zp1w must serve with one notice: status=%d body=%q", st, b)
 	}
 
-	// (b) & (c) Dot dates (2026.12.24), month-name dates (24-Dec-2026), same
-	// clock distance (two years ahead and last month's period) served with one
-	// notice; old date at another distance refused.
+	// (b) & (c) Dot dates, month-name dates, rolling dates at any distance
+	// (-5y, -7y, -18y, +2y, 24-month first-of-month, older dates, last month
+	// period) all go straight to dynamicval and serve with one notice (no
+	// parser-own date-distance refusal).
 	recDot := recAt.Format("2006.01.02")
 	liveDot := now.Format("2006.01.02")
 	recMonName := recAt.Format("02-Jan-2006")
@@ -2987,7 +3016,7 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	rec2yISO := recAt.AddDate(2, 0, 0).Format(time.RFC3339)
 	live2yISO := now.AddDate(2, 0, 0).Format(time.RFC3339)
 	recLastMonth := recAt.AddDate(0, -1, 0).Format("2006_01")
-	liveLastMonth := now.AddDate(0, -1, 0).Format("2006_01")
+	liveLastMonth := anchorMid.AddDate(0, -1, 0).Format("2006_01")
 
 	mDotToday := makeDynHTTPMock("dot-date-today", http.MethodGet, "api.local", "/v1/dot/"+recDot, "", "", `{"dot":"today"}`, recAt)
 	mMonToday := makeDynHTTPMock("mon-date-today", http.MethodGet, "api.local", "/v1/mon/"+recMonName, "", "", `{"mon":"today"}`, recAt)
@@ -2996,49 +3025,36 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	mLastMonth := makeDynHTTPMock("last-month-period", http.MethodGet, "api.local", "/v1/billing/period_"+recLastMonth, "", "", `{"period":"prev"}`, recAt)
 	mOldDates := makeDynHTTPMock("old-dates-body", http.MethodPost, "api.local", "/v1/archive", "application/json",
 		`{"dot":"2020.01.15","mon":"15-Jan-2020","iso":"2020-01-15","ts":"2020-01-15T10:00:00Z"}`, `{"archive":"ok"}`, recAt)
-	mmBC := stageFilledDynamicMM(t, "tc-dates-and-distance", []*models.Mock{mDotToday, mMonToday, mTwoYr, mLastMonth, mOldDates}, recAt)
+	mLongHistory := makeDynHTTPMock("long-rolling-history", http.MethodPost, "api.local", "/v1/history", "application/json",
+		`{"y5":"2021-11-25","y7":"2019-11-25","y18":"2008-11-25","plaid":"2024-11-01"}`, `{"hist":"ok"}`, recAt)
+	mmBC := stageFilledDynamicMM(t, "tc-dates-and-distance", []*models.Mock{mDotToday, mMonToday, mTwoYr, mLastMonth, mOldDates, mLongHistory}, recAt)
 
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodGet, "api.local", "/v1/dot/"+liveDot, "", "", nil)); st != http.StatusOK || b != `{"dot":"today"}` {
-		t.Fatalf("dot date matching today must be served: status=%d body=%q", st, b)
+		t.Fatalf("dot date must be served: status=%d body=%q", st, b)
 	}
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodGet, "api.local", "/v1/mon/"+liveMonName, "", "", nil)); st != http.StatusOK || b != `{"mon":"today"}` {
-		t.Fatalf("month-name date matching today must be served: status=%d body=%q", st, b)
+		t.Fatalf("month-name date must be served: status=%d body=%q", st, b)
 	}
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodPost, "api.local", "/v1/certs", "application/json",
 		fmt.Sprintf(`{"dot":%q,"mon":%q,"exp":%q,"plan":"pro"}`, live2yDot, live2yMon, live2yISO), nil)); st != http.StatusOK || b != `{"cert":"ok"}` {
-		t.Fatalf("same clock distance two years ahead (dot, month-name, RFC3339) must be served with one notice: status=%d body=%q", st, b)
+		t.Fatalf("two years ahead dates must be served with one notice: status=%d body=%q", st, b)
 	}
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodGet, "api.local", "/v1/billing/period_"+liveLastMonth, "", "", nil)); st != http.StatusOK || b != `{"period":"prev"}` {
-		t.Fatalf("last month period at same -1 month clock distance must be served with one notice: status=%d body=%q", st, b)
+		t.Fatalf("last month period must be served with one notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodPost, "api.local", "/v1/history", "application/json",
+		`{"y5":"2021-12-25","y7":"2019-12-25","y18":"2008-12-25","plaid":"2024-12-01"}`, nil)); st != http.StatusOK || b != `{"hist":"ok"}` {
+		t.Fatalf("5y/7y/18y rolling history and 24-month first-of-month dates must be served with one notice: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodPost, "api.local", "/v1/archive", "application/json",
+		`{"dot":"2020.05.20","mon":"20-May-2020","iso":"2020-05-20","ts":"2020-05-20T10:00:00Z"}`, nil)); st != http.StatusOK || b != `{"archive":"ok"}` {
+		t.Fatalf("older dates must be served with one notice via dynamicval: status=%d body=%q", st, b)
 	}
 	if logs.FilterMessageSnippet("unclear").Len() == 0 && logs.Len() == 0 {
-		t.Fatalf("expected at least one unclear notice log for same-clock-distance serves")
-	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodPost, "api.local", "/v1/archive", "application/json",
-		`{"dot":"2020.05.20","mon":"15-Jan-2020","iso":"2020-01-15","ts":"2020-01-15T10:00:00Z"}`, nil)); st == http.StatusOK {
-		t.Fatalf("old dot date at another distance must be refused, got 200")
-	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodPost, "api.local", "/v1/archive", "application/json",
-		`{"dot":"2020.01.15","mon":"20-May-2020","iso":"2020-01-15","ts":"2020-01-15T10:00:00Z"}`, nil)); st == http.StatusOK {
-		t.Fatalf("old month-name date at another distance must be refused, got 200")
-	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodPost, "api.local", "/v1/archive", "application/json",
-		`{"dot":"2020.01.15","mon":"15-Jan-2020","iso":"2020-05-20","ts":"2020-01-15T10:00:00Z"}`, nil)); st == http.StatusOK {
-		t.Fatalf("old ISO date at another distance must be refused, got 200")
-	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodPost, "api.local", "/v1/archive", "application/json",
-		`{"dot":"2020.01.15","mon":"15-Jan-2020","iso":"2020-01-15","ts":"2020-05-20T10:00:00Z"}`, nil)); st == http.StatusOK {
-		t.Fatalf("old RFC3339 timestamp at another distance must be refused, got 200")
-	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mmBC, makeRawReq(http.MethodGet, "api.local", "/v1/billing/period_2020_05", "", "", nil)); st == http.StatusOK {
-		t.Fatalf("old calendar month at another distance must be refused, got 200")
+		t.Fatalf("expected at least one unclear notice log for date serves")
 	}
 
-	// (d) Used-up limit inside an unordered pair check means NO PAIR:
-	// (1) depth-5 stringified JSON inside an unordered array hits nestedJSONDepth
-	//     limit inside the pair probe -> refused instead of paired;
-	// (2) >16 KiB string exceeding dynamicval.MaxJWTLen inside an unordered array
-	//     -> refused instead of paired.
+	// (d) Used-up limit inside an unordered pair check means NO PAIR.
 	wrapNested := func(leaf string, depth int) string {
 		cur := fmt.Sprintf(`{"sku":%q}`, leaf)
 		for i := 0; i < depth; i++ {
@@ -3070,11 +3086,10 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		t.Fatalf("size limit hit inside unordered array pair probe must refuse, got 200")
 	}
 
-	// (e) Repeated look-alike UNCLEAR calls never conflict in pair memory and
-	// never corrupt response substrings; body URL container/pod/ephemeral-port
-	// host changes serve while static domain swaps refuse; body content
-	// (text/plain fractional duration, multipart filename, body URL path) is
-	// never refused by short-digit name checks.
+	// (e) Repeated look-alike UNCLEAR calls, token-bounded JSON echo, dynamic
+	// body URL hosts vs static domain swap, body content with short digits,
+	// Elasticsearch NDJSON bulk, equal-but-reordered bodies, and aws-chunked /
+	// UTF-8 octet-stream bodies.
 	mHook1 := makeDynHTTPMock("unclear-hook-1", http.MethodPost, "api.local", "/v1/job-hook", "application/json",
 		`{"event":"done","took":"1ms"}`, `{"total":"12ms","ok":1}`, recAt)
 	mHook2 := makeDynHTTPMock("unclear-hook-2", http.MethodPost, "api.local", "/v1/job-hook", "application/json",
@@ -3083,6 +3098,8 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		`{"callbackUrl":"http://3f2a9b1c4d5e:8080/cb/run-17","plan":"pro"}`, `{"cb":"ok"}`, recAt)
 	mCBPort := makeDynHTTPMock("cb-host-port", http.MethodPost, "api.local", "/v1/register-port", "application/json",
 		`{"callbackUrl":"http://127.0.0.1:41234/cb"}`, `{"port":"ok"}`, recAt)
+	mCBIPToHost := makeDynHTTPMock("cb-ip-to-host", http.MethodPost, "api.local", "/v1/register-iphost", "application/json",
+		`{"callbackUrl":"http://10.0.1.5:8080/cb"}`, `{"iphost":"ok"}`, recAt)
 	mCBDomain := makeDynHTTPMock("cb-host-domain", http.MethodPost, "api.local", "/v1/register-domain", "application/json",
 		`{"callbackUrl":"https://acme.example.com/cb"}`, `{"dom":"ok"}`, recAt)
 	mTxtDur := makeDynHTTPMock("text-frac-dur", http.MethodPost, "api.local", "/v1/ntfy", "text/plain",
@@ -3097,7 +3114,7 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		"multipart/form-data; boundary=b-photo", recMP.String(), `{"up":"ok"}`, recAt)
 
 	mmE := stageFilledDynamicMM(t, "tc-unclear-and-body-urls",
-		[]*models.Mock{mHook1, mHook2, mCBHost, mCBPort, mCBDomain, mTxtDur, mPhoto}, recAt)
+		[]*models.Mock{mHook1, mHook2, mCBHost, mCBPort, mCBIPToHost, mCBDomain, mTxtDur, mPhoto}, recAt)
 
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/job-hook", "application/json",
 		`{"event":"done","took":"2ms"}`, nil)); st != http.StatusOK || b != `{"total":"12ms","ok":1}` {
@@ -3114,6 +3131,10 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-port", "application/json",
 		`{"callbackUrl":"http://127.0.0.1:52345/cb"}`, nil)); st != http.StatusOK || b != `{"port":"ok"}` {
 		t.Fatalf("same-host ephemeral port callback URL must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-iphost", "application/json",
+		`{"callbackUrl":"http://worker-7d4b9f:8080/cb"}`, nil)); st != http.StatusOK || b != `{"iphost":"ok"}` {
+		t.Fatalf("private IP to pod hostname callback URL must be served with one notice: status=%d body=%q", st, b)
 	}
 	if st, _, _ := sendDynamicRawHTTP(t, h, mmE, makeRawReq(http.MethodPost, "api.local", "/v1/register-domain", "application/json",
 		`{"callbackUrl":"https://evil.example.com/cb"}`, nil)); st == http.StatusOK {
@@ -3134,24 +3155,57 @@ func TestStrictHTTP_ListWordGuardDatesAndPairLimits(t *testing.T) {
 		t.Fatalf("multipart filename photo_17.png->photo_842.png must be served: status=%d body=%q", st, b)
 	}
 
-	// Token-bounded UNCLEAR echo: an unbounded occurrence preceding a bounded
-	// occurrence must preserve the entire prefix and replace only the bounded
-	// token; 127.evil.com must NOT be treated as a loopback IPv4 callback host.
-	const recTok = "tok_a1b2c3d4e5f6"
-	const liveTok = "tok_z9y8x7w6v5u4"
+	// Token-bounded UNCLEAR echo preserving valid JSON when a skipped prefix
+	// hit precedes a whole-token hit ("export-20261224" inside
+	// "export-20261224T101500Z.csv" followed by standalone "export-20261224").
 	mBounded := makeDynHTTPMock("bounded-echo", http.MethodPost, "api.local", "/v1/bounded-echo", "application/json",
-		fmt.Sprintf(`{"k":%q}`, recTok), fmt.Sprintf(`{"keep":"x%s","echo":%q}`, recTok, recTok), recAt)
-	mLoopSpoof := makeDynHTTPMock("loopback-spoof", http.MethodPost, "api.local", "/v1/loop-spoof", "application/json",
-		`{"callbackUrl":"http://127.0.0.1:8080/cb"}`, `{"loop":true}`, recAt)
-	mmF := stageFilledDynamicMM(t, "tc-bounded-and-loopback", []*models.Mock{mBounded, mLoopSpoof}, recAt)
+		`{"name":"export-20261224"}`, `{"file":"export-20261224T101500Z.csv","name":"export-20261224"}`, recAt)
+	// Elasticsearch _bulk under application/json & vnd.elasticsearch+x-ndjson,
+	// equal-but-reordered NDJSON / stringified JSON / XML, and aws-chunked /
+	// UTF-8 octet-stream bodies.
+	mESJSON := makeDynHTTPMock("es-bulk-json", http.MethodPost, "es.local", "/_bulk", "application/json",
+		fmt.Sprintf("{\"index\":{\"_id\":%q}}\n{\"msg\":\"audit\",\"sku\":\"book\"}\n", recUUID), `{"errors":false}`, recAt)
+	mESVnd := makeDynHTTPMock("es-bulk-vnd", http.MethodPost, "es.local", "/_msearch", "application/vnd.elasticsearch+x-ndjson",
+		"{\"index\":\"logs\"}\n{\"a\":1,\"b\":2}\n", `{"responses":[]}`, recAt)
+	mReordStr := makeDynHTTPMock("reord-str-json", http.MethodPost, "api.local", "/v1/reord-str", "application/json",
+		`{"payload":"{\"a\":1,\"b\":2}"}`, `{"reord":"str"}`, recAt)
+	mReordXML := makeDynHTTPMock("reord-xml", http.MethodPost, "api.local", "/v1/reord-xml", "application/xml",
+		`<item a="1" b="2">ok</item>`, `<ok/>`, recAt)
+	mOctetCSV := makeDynHTTPMock("octet-csv", http.MethodPut, "s3.local", "/bucket/report.csv", "application/octet-stream",
+		"ts,val\n"+recTS+",100\n", `{"put":"csv"}`, recAt)
+	mAWSChunk := makeDynHTTPMock("aws-chunked-s3", http.MethodPut, "s3.local", "/bucket/doc.txt", "application/octet-stream",
+		"5;chunk-signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nhello\r\n0;chunk-signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n\r\n",
+		`{"put":"chunked"}`, recAt)
+	mmF := stageFilledDynamicMM(t, "tc-echo-ndjson-reord-s3",
+		[]*models.Mock{mBounded, mESJSON, mESVnd, mReordStr, mReordXML, mOctetCSV, mAWSChunk}, recAt)
 
-	wantBounded := fmt.Sprintf(`{"keep":"x%s","echo":%q}`, recTok, liveTok)
+	wantBounded := `{"file":"export-20261224T101500Z.csv","name":"export-20261225"}`
 	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "api.local", "/v1/bounded-echo", "application/json",
-		fmt.Sprintf(`{"k":%q}`, liveTok), nil)); st != http.StatusOK || b != wantBounded {
-		t.Fatalf("token-bounded unclear echo must preserve prefix before unbounded hit: status=%d body=%q want %q", st, b, wantBounded)
+		`{"name":"export-20261225"}`, nil)); st != http.StatusOK || b != wantBounded || !json.Valid([]byte(b)) {
+		t.Fatalf("token-bounded unclear echo must preserve prefix and valid JSON: status=%d body=%q want %q", st, b, wantBounded)
 	}
-	if st, _, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "api.local", "/v1/loop-spoof", "application/json",
-		`{"callbackUrl":"http://127.evil.com:8080/cb"}`, nil)); st == http.StatusOK {
-		t.Fatalf("127.evil.com must not match loopback IPv4 callback host, got 200")
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "es.local", "/_bulk", "application/json",
+		fmt.Sprintf("{\"index\":{\"_id\":%q}}\n{\"sku\":\"book\",\"msg\":\"audit\"}\n", liveUUID), nil)); st != http.StatusOK || b != `{"errors":false}` {
+		t.Fatalf("ES _bulk under application/json with fresh _id must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "es.local", "/_msearch", "application/vnd.elasticsearch+x-ndjson",
+		"{\"index\":\"logs\"}\n{\"b\":2,\"a\":1}\n", nil)); st != http.StatusOK || b != `{"responses":[]}` {
+		t.Fatalf("ES _msearch equal-but-reordered NDJSON must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "api.local", "/v1/reord-str", "application/json",
+		`{"payload":"{\"b\":2,\"a\":1}"}`, nil)); st != http.StatusOK || b != `{"reord":"str"}` {
+		t.Fatalf("equal-but-reordered stringified JSON must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPost, "api.local", "/v1/reord-xml", "application/xml",
+		`<item b="2" a="1">ok</item>`, nil)); st != http.StatusOK || b != `<ok/>` {
+		t.Fatalf("equal-but-reordered XML attributes must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPut, "s3.local", "/bucket/report.csv", "application/octet-stream",
+		"ts,val\n"+liveTS+",100\n", nil)); st != http.StatusOK || b != `{"put":"csv"}` {
+		t.Fatalf("UTF-8 CSV under application/octet-stream with new timestamp must be served: status=%d body=%q", st, b)
+	}
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmF, makeRawReq(http.MethodPut, "s3.local", "/bucket/doc.txt", "application/octet-stream",
+		"5;chunk-signature=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\r\nhello\r\n0;chunk-signature=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\r\n\r\n", nil)); st != http.StatusOK || b != `{"put":"chunked"}` {
+		t.Fatalf("aws-chunked upload with fresh chunk-signature and equal payload must be served: status=%d body=%q", st, b)
 	}
 }

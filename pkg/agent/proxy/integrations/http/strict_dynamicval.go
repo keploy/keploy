@@ -1111,29 +1111,6 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	if s.inPairProbe && (len(recVal) > dynamicval.MaxJWTLen || len(liveVal) > dynamicval.MaxJWTLen) {
 		return false
 	}
-	switch evalCalendarDatePair(recVal, liveVal, opts) {
-	case calMatched:
-		if isKnownCalendarName(recVal, liveVal, opts) {
-			return false
-		}
-		if opts.IndexIncomplete || (opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(recVal, opts.RecordedAt)) {
-			if !s.allowUnclear {
-				return false
-			}
-			s.noteUnclear(fieldPath, "calendar date value")
-		}
-		s.addField(fieldPath, recVal)
-		return true
-	case calSameDistance:
-		if !s.allowUnclear || isKnownCalendarName(recVal, liveVal, opts) {
-			return false
-		}
-		s.noteUnclear(fieldPath, "date with same distance to clock")
-		s.addField(fieldPath, recVal)
-		return true
-	case calMismatch:
-		return false
-	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
 	case dynamicval.VerdictAppMinted:
@@ -1161,7 +1138,11 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 					matchedAny := false
 					ok := s.evalJSONValues(fieldPath, "", false, rv, lv, nil, opts, bindings, &matchedAny)
 					s.nestedJSONDepth--
-					return ok && matchedAny
+					if ok && !matchedAny {
+						s.addField(fieldPath, "reordered")
+						return true
+					}
+					return ok
 				}
 			} else if s.inPairProbe {
 				// Hitting the nested-JSON depth cap inside a pair check means
@@ -1567,11 +1548,9 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 			s.addField(fieldPath, recRem[0])
 			return true
 		}
-		if isPlainWordForListPairing(recRem[0]) || isPlainWordForListPairing(liveRem[0]) {
-			return false
-		}
 		return s.evalValuePair(fieldPath, recRem[0], liveRem[0], opts, bindings)
 	}
+	bothHavePlainWord := stringSliceHasPlainWord(recRem) && stringSliceHasPlainWord(liveRem)
 	canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
 	matchedEdges, ok := matchBipartiteOutcomes(len(recRem), len(liveRem), func(ri, lj int) dynMatchOutcome {
 		if urlNoiseClassMismatch(urlNoise, recRem[ri], liveRem[lj]) {
@@ -1580,7 +1559,10 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 		if sameURLNoiseClass(urlNoise, recRem[ri], liveRem[lj]) {
 			return dynMatchOutcome{matched: true, liveIdx: lj, dynDiffs: 1}
 		}
-		if isPlainWordForListPairing(recRem[ri]) || isPlainWordForListPairing(liveRem[lj]) {
+		rWord := isPlainWordForListPairing(recRem[ri])
+		lWord := isPlainWordForListPairing(liveRem[lj])
+		crossPair := rWord != lWord
+		if bothHavePlainWord && crossPair {
 			return dynMatchOutcome{}
 		}
 		probe := &dynamicEvalState{
@@ -1595,11 +1577,12 @@ func (s *dynamicEvalState) evalMultiValueQueryParam(
 			return dynMatchOutcome{}
 		}
 		return dynMatchOutcome{
-			matched:        true,
-			liveIdx:        lj,
-			rememberedHits: probe.boundHits,
-			anyUnclear:     probe.anyUnclear,
-			dynDiffs:       len(probe.fields),
+			matched:            true,
+			liveIdx:            lj,
+			rememberedHits:     probe.boundHits,
+			anyUnclear:         probe.anyUnclear,
+			plainWordCrossPair: crossPair,
+			dynDiffs:           len(probe.fields),
 		}
 	}, canceled)
 	if !ok {
@@ -1682,8 +1665,8 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 		if k != nil && urlNoiseClassMismatch(k.n.url, recSegs[i], liveSegs[i]) {
 			return false
 		}
-		if !s.evalDynamicSegmentCore("path", recSegs[i], liveSegs[i], opts, bindings, k != nil) {
-			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 && !hasDifferingFileExtension(recSegs[i], liveSegs[i]) {
+		if !s.evalDynamicSegment("path", recSegs[i], liveSegs[i], opts, bindings) {
+			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 {
 				s.piiMaskSlotsLeft--
 				s.noteUnclear("path", "PII-masked path segment differs")
 				s.addField("path", recSegs[i])
@@ -1700,16 +1683,9 @@ func (s *dynamicEvalState) evalPathSegmentsWithKnown(ctx context.Context, recPat
 // evalDynamicSegment matches a single path segment or filename, supporting both
 // whole-segment dynamic values (/orders/<uuid>) and app-minted parts embedded
 // with matching extension or prefix (/s3/<uuid>.txt, /sessions/sess:<token>,
-// /logs/2026-12-24.json).
+// /logs/2026-12-24.json). Value refusals come solely from dynamicval's
+// VerdictDifferent.
 func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
-	return s.evalDynamicSegmentCore(fieldPath, recSeg, liveSeg, opts, bindings, false)
-}
-
-func (s *dynamicEvalState) evalDynamicNameSegment(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
-	return s.evalDynamicSegmentCore(fieldPath, recSeg, liveSeg, opts, bindings, true)
-}
-
-func (s *dynamicEvalState) evalDynamicSegmentCore(fieldPath, recSeg, liveSeg string, opts dynamicval.Options, bindings dynamicBindingSnapshot, strictNameDigits bool) bool {
 	if bound, conflict := bindings.lookup(recSeg, liveSeg); conflict {
 		return false
 	} else if bound {
@@ -1725,61 +1701,6 @@ func (s *dynamicEvalState) evalDynamicSegmentCore(fieldPath, recSeg, liveSeg str
 		strings.HasPrefix(liveSeg, "http://") || strings.HasPrefix(liveSeg, "https://") {
 		return s.evalURLValue(fieldPath, recSeg, liveSeg, opts, bindings)
 	}
-	if hasDifferingFileExtension(recSeg, liveSeg) {
-		return false
-	}
-	// A static plain word segment (e.g. "x") never matches a timestamp segment
-	// (e.g. "2026-10-26T15:50:36Z") in a URL path or name.
-	if (isSingleCaseASCIIWord(recSeg) && isTimestampLikeString(liveSeg)) ||
-		(isSingleCaseASCIIWord(liveSeg) && isTimestampLikeString(recSeg)) {
-		return false
-	}
-	// Evaluate calendar month (YYYY_MM, YYYY-MM, YYYYMM) or year (YYYY) embedded
-	// in a path segment or JSON object key: accept as app-minted ONLY when the
-	// recorded token equals the recording's own month/year and the live token
-	// equals the current month/year (and neither side came from an earlier server
-	// answer); refuse immediately when both sides carry calendar month/year tokens
-	// that do not match the recording and current calendar dates.
-	switch evalCalendarMonthOrYearName(recSeg, liveSeg, opts.RecordedAt, opts.Now) {
-	case calMatched:
-		if isKnownCalendarName(recSeg, liveSeg, opts) {
-			return false
-		}
-		s.addField(fieldPath, recSeg)
-		return true
-	case calSameDistance:
-		if !s.allowUnclear || isKnownCalendarName(recSeg, liveSeg, opts) {
-			return false
-		}
-		s.noteUnclear(fieldPath, "calendar period with same distance to clock")
-		s.addField(fieldPath, recSeg)
-		return true
-	case calMismatch:
-		return false
-	}
-	switch evalCalendarDatePair(recSeg, liveSeg, opts) {
-	case calMatched:
-		if isKnownCalendarName(recSeg, liveSeg, opts) {
-			return false
-		}
-		if opts.IndexIncomplete || (opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(recSeg, opts.RecordedAt)) {
-			if !s.allowUnclear {
-				return false
-			}
-			s.noteUnclear(fieldPath, "calendar date segment")
-		}
-		s.addField(fieldPath, recSeg)
-		return true
-	case calSameDistance:
-		if !s.allowUnclear || isKnownCalendarName(recSeg, liveSeg, opts) {
-			return false
-		}
-		s.noteUnclear(fieldPath, "date with same distance to clock")
-		s.addField(fieldPath, recSeg)
-		return true
-	case calMismatch:
-		return false
-	}
 	// Always ask dynamicval about the FULL segment first so Rule 1 known-value
 	// and earlier-answer refusals apply to prefixed non-UUID tokens and plain
 	// words/numbers are refused before any affix stripping. Only promote
@@ -1789,47 +1710,14 @@ func (s *dynamicEvalState) evalDynamicSegmentCore(fieldPath, recSeg, liveSeg str
 	// false refusal.
 	fullOpts := opts
 	fullOpts.FieldName = fieldPath
-	fullVerdict, _, fullReason := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
+	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
 	if fullVerdict == dynamicval.VerdictDifferent {
 		return false
 	}
 	if fullVerdict == dynamicval.VerdictUnclear {
-		// Check plain-word refusal on the extension-only stripped stem BEFORE
-		// stripping alphabetic prefixes (so a.txt vs other-a.txt is refused
-		// while tmp_123456.json vs tmp_654321.json stays unclear and serves
-		// with one notice).
-		recStem, liveStem, extStripped := stripMatchingFileExtensions(recSeg, liveSeg)
-		if extStripped && recStem != "" && liveStem != "" && recStem != liveStem {
-			if stemVerdict, _, _ := dynamicval.MatchValueVerdict(recStem, liveStem, fullOpts); stemVerdict == dynamicval.VerdictDifferent {
-				return false
-			}
-		}
 		recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg)
 		if stripped && recCore != "" && liveCore != "" && recCore != liveCore {
 			if _, conflict := bindings.lookup(recCore, liveCore); conflict {
-				return false
-			}
-			switch evalCalendarDatePair(recCore, liveCore, opts) {
-			case calMatched:
-				if isKnownCalendarName(recCore, liveCore, opts) || isKnownCalendarName(recSeg, liveSeg, opts) {
-					return false
-				}
-				s.addField(fieldPath, recSeg)
-				return true
-			case calSameDistance:
-				if strictNameDigits {
-					// Prefixed path/key names with a non-today full date (e.g.
-					// logs_2026-11-15 -> logs_2026-12-15) must not match as a
-					// calendar month/date shift; fall through to name checks.
-					break
-				}
-				if !s.allowUnclear || isKnownCalendarName(recCore, liveCore, opts) || isKnownCalendarName(recSeg, liveSeg, opts) {
-					return false
-				}
-				s.noteUnclear(fieldPath, "date with same distance to clock")
-				s.addField(fieldPath, recSeg)
-				return true
-			case calMismatch:
 				return false
 			}
 			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
@@ -1844,114 +1732,8 @@ func (s *dynamicEvalState) evalDynamicSegmentCore(fieldPath, recSeg, liveSeg str
 				return true
 			}
 		}
-		if strictNameDigits &&
-			fullReason != "unrecognized date or time value" &&
-			fullReason != "recording has no request time" &&
-			fullReason != "unrecognized epoch timestamp value" &&
-			!isTimestampLikeString(recSeg) && !isTimestampLikeString(liveSeg) &&
-			differOnlyInShortDigits(recSeg, liveSeg) {
-			return false
-		}
 	}
 	return s.evalValuePair(fieldPath, recSeg, liveSeg, opts, bindings)
-}
-
-// differOnlyInShortDigits reports whether two non-equal identifier names share
-// the exact same non-digit skeleton and differ only in one or two short ASCII
-// digit runs (fewer than 5 digits on both sides), such as "tenant_17" vs
-// "tenant_42" or "events_2020_01" vs "events_2020_02". Plain numbers of 5+
-// digits in a name (such as "batch_12345" vs "batch_67890"), strings with
-// whitespace/clock colons, standalone plain calendar dates (e.g.
-// "24-Dec-2026"), or duration units ("42ms"/"87ms") return false so they
-// remain unclear and are served with one notice.
-func differOnlyInShortDigits(a, b string) bool {
-	if a == "" || b == "" || a == b {
-		return false
-	}
-	if strings.ContainsAny(a, " \t\r\n:") || strings.ContainsAny(b, " \t\r\n:") {
-		return false
-	}
-	if isPlainCalendarDate(a) || isPlainCalendarDate(b) || isDurationLiteral(a) || isDurationLiteral(b) {
-		return false
-	}
-	ia, ib := 0, 0
-	diffRuns := 0
-	hasWordRun := false
-	letterCount := 0
-	for ia < len(a) && ib < len(b) {
-		aDig := a[ia] >= '0' && a[ia] <= '9'
-		bDig := b[ib] >= '0' && b[ib] <= '9'
-		if aDig != bDig {
-			return false
-		}
-		if !aDig {
-			if a[ia] != b[ib] {
-				return false
-			}
-			runLetters := 0
-			for ia < len(a) && ib < len(b) && (a[ia] < '0' || a[ia] > '9') && (b[ib] < '0' || b[ib] > '9') {
-				if a[ia] != b[ib] {
-					return false
-				}
-				if (a[ia] >= 'a' && a[ia] <= 'z') || (a[ia] >= 'A' && a[ia] <= 'Z') {
-					runLetters++
-					letterCount++
-				} else {
-					if runLetters >= 2 {
-						hasWordRun = true
-					}
-					runLetters = 0
-				}
-				ia++
-				ib++
-			}
-			if runLetters >= 2 {
-				hasWordRun = true
-			}
-			continue
-		}
-		sa, sb := ia, ib
-		for ia < len(a) && a[ia] >= '0' && a[ia] <= '9' {
-			ia++
-		}
-		for ib < len(b) && b[ib] >= '0' && b[ib] <= '9' {
-			ib++
-		}
-		da, db := a[sa:ia], b[sb:ib]
-		if da != db {
-			if len(da) >= 5 || len(db) >= 5 {
-				return false
-			}
-			diffRuns++
-			if diffRuns > 2 {
-				return false
-			}
-		}
-	}
-	if ia != len(a) || ib != len(b) || diffRuns == 0 || letterCount == 0 {
-		return false
-	}
-	if hasWordRun {
-		return true
-	}
-	// Single-letter version prefix (e.g. "v1" vs "v2"): allow only a single
-	// leading ASCII letter followed by one differing short digit run.
-	return diffRuns == 1 && letterCount == 1 && ((a[0] >= 'a' && a[0] <= 'z') || (a[0] >= 'A' && a[0] <= 'Z'))
-}
-
-func isDurationLiteral(s string) bool {
-	i := 0
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		i++
-	}
-	if i == 0 || i == len(s) {
-		return false
-	}
-	switch s[i:] {
-	case "ns", "us", "ms", "s", "m", "h":
-		return true
-	}
-	return false
 }
 
 func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -1976,16 +1758,13 @@ func (s *dynamicEvalState) evalURLValue(fieldPath, recURL, liveURL string, opts 
 			return false
 		}
 		rh, lh := ru.Hostname(), lu.Hostname()
-		if isPrivateOrLoopbackIPv4(rh) != isPrivateOrLoopbackIPv4(lh) {
-			return false
-		}
 		if !samePortPrivateIPv4(ru.Host, lu.Host) &&
 			rh != lh &&
 			!(isPrivateOrLoopbackIPv4(rh) && isPrivateOrLoopbackIPv4(lh)) {
 			if hv, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath+".host", rh, lh, opts); hv == dynamicval.VerdictDifferent {
 				return false
 			}
-			if hostLabelsDifferOnlyInPlainWords(rh, lh) {
+			if urlHostLabelsDifferentByDynamicVal(fieldPath+".host", rh, lh, opts) {
 				return false
 			}
 		}
@@ -2079,40 +1858,28 @@ func isPrivateOrLoopbackIPv4(s string) bool {
 	return true
 }
 
-// hostLabelsDifferOnlyInPlainWords reports whether two different hostnames
-// consist only of plain alphabetic domain labels (e.g. acme.example.com vs
-// evil.example.com) rather than dynamic container IDs or pod names containing
-// hex/digits.
-func hostLabelsDifferOnlyInPlainWords(rh, lh string) bool {
+// urlHostLabelsDifferentByDynamicVal checks differing dot-separated hostname
+// labels with dynamicval so static domain swaps (e.g. acme.example.com vs
+// evil.example.com) are refused by dynamicval's VerdictDifferent while dynamic
+// container IDs and pod names remain unclear.
+func urlHostLabelsDifferentByDynamicVal(fieldPath, rh, lh string, opts dynamicval.Options) bool {
 	if rh == "" || lh == "" || rh == lh {
 		return false
 	}
 	rl := strings.Split(strings.ToLower(rh), ".")
 	ll := strings.Split(strings.ToLower(lh), ".")
 	if len(rl) != len(ll) {
-		for _, p := range rl {
-			if !isPlainWordForListPairing(p) {
-				return false
-			}
-		}
-		for _, p := range ll {
-			if !isPlainWordForListPairing(p) {
-				return false
-			}
-		}
-		return true
+		return false
 	}
-	sawDiff := false
 	for i := range rl {
 		if rl[i] == ll[i] {
 			continue
 		}
-		sawDiff = true
-		if !isPlainWordForListPairing(rl[i]) || !isPlainWordForListPairing(ll[i]) {
-			return false
+		if v, _, _ := dynamicval.MatchFieldValueVerdict(fieldPath, rl[i], ll[i], opts); v == dynamicval.VerdictDifferent {
+			return true
 		}
 	}
-	return sawDiff
+	return false
 }
 
 func isKnownCallbackURL(recURL, liveURL, recHost, liveHost string, opts dynamicval.Options) bool {
@@ -2194,20 +1961,6 @@ func isFileExtSegment(s string, dotIdx int) bool {
 		}
 	}
 	return true
-}
-
-func hasDifferingFileExtension(recSeg, liveSeg string) bool {
-	ri := strings.LastIndexByte(recSeg, '.')
-	li := strings.LastIndexByte(liveSeg, '.')
-	rHas := isFileExtSegment(recSeg, ri)
-	lHas := isFileExtSegment(liveSeg, li)
-	if !rHas && !lHas {
-		return false
-	}
-	if rHas != lHas {
-		return true
-	}
-	return recSeg[ri:] != liveSeg[li:]
 }
 
 func stripMatchingFileExtensions(recSeg, liveSeg string) (recStem, liveStem string, changed bool) {
@@ -2311,7 +2064,7 @@ func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictK
 	if isMultipartMediaType(mt) {
 		return s.evalMultipartBody("body", recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
 	}
-	if mt == "application/x-ndjson" || mt == "application/ndjson" {
+	if isNDJSONMediaTypeOrLines(mt, recBytes, liveBytes) {
 		return s.evalNDJSONBody("body", recBytes, liveBytes, k, opts, bindings)
 	}
 	if mt == "application/json" || strings.HasSuffix(mt, "+json") ||
@@ -2320,7 +2073,13 @@ func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictK
 		lv, lok := decodeJSONDoc(liveBytes)
 		if rok && lok {
 			matchedAny := false
-			return s.evalJSONValues("body", "", false, rv, lv, k, opts, bindings, &matchedAny) && matchedAny
+			if !s.evalJSONValues("body", "", false, rv, lv, k, opts, bindings, &matchedAny) {
+				return false
+			}
+			if !matchedAny {
+				s.addField("body", "reordered")
+			}
+			return true
 		}
 		if rok != lok {
 			return false
@@ -2335,6 +2094,81 @@ func (s *dynamicEvalState) evalRawBody(r *models.HTTPReq, input *req, k *strictK
 		return true
 	}
 	return s.evalBodyByMediaType("body", recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
+}
+
+func isNDJSONMediaTypeOrLines(mt string, recBytes, liveBytes []byte) bool {
+	if strings.HasSuffix(mt, "ndjson") {
+		return true
+	}
+	if mt != "application/json" && !strings.HasSuffix(mt, "+json") {
+		return false
+	}
+	if _, rok := decodeJSONDoc(recBytes); rok {
+		return false
+	}
+	if _, lok := decodeJSONDoc(liveBytes); lok {
+		return false
+	}
+	return looksLikeNDJSON(recBytes) && looksLikeNDJSON(liveBytes)
+}
+
+func looksLikeNDJSON(b []byte) bool {
+	lines := bytes.Split(b, []byte{'\n'})
+	count := 0
+	for _, line := range lines {
+		t := bytes.TrimSpace(line)
+		if len(t) == 0 {
+			continue
+		}
+		if _, ok := decodeJSONDoc(t); !ok {
+			return false
+		}
+		count++
+	}
+	return count >= 2
+}
+
+// stripAWSChunked unwraps AWS SigV4 aws-chunked framing
+// ("<hex>;chunk-signature=<hex>\r\n<payload>\r\n...0;chunk-signature=<hex>\r\n\r\n")
+// so S3 PutObject uploads over HTTP compare their real payload instead of
+// failing on fresh per-run chunk signatures.
+func stripAWSChunked(b []byte) ([]byte, bool) {
+	if !bytes.Contains(b, []byte(";chunk-signature=")) {
+		return b, false
+	}
+	var out bytes.Buffer
+	rest := b
+	sawChunk := false
+	for len(rest) > 0 {
+		nl := bytes.Index(rest, []byte("\r\n"))
+		if nl <= 0 {
+			return b, false
+		}
+		hdr := rest[:nl]
+		semi := bytes.Index(hdr, []byte(";chunk-signature="))
+		if semi <= 0 {
+			return b, false
+		}
+		size, err := strconv.ParseInt(string(bytes.TrimSpace(hdr[:semi])), 16, 64)
+		if err != nil || size < 0 {
+			return b, false
+		}
+		rest = rest[nl+2:]
+		if size == 0 {
+			sawChunk = true
+			break
+		}
+		if int64(len(rest)) < size+2 || rest[size] != '\r' || rest[size+1] != '\n' {
+			return b, false
+		}
+		out.Write(rest[:size])
+		rest = rest[size+2:]
+		sawChunk = true
+	}
+	if !sawChunk {
+		return b, false
+	}
+	return out.Bytes(), true
 }
 
 func (s *dynamicEvalState) evalBodyByMediaType(
@@ -2354,7 +2188,7 @@ func (s *dynamicEvalState) evalBodyByMediaType(
 		return s.evalFormBody(prefix, string(recBytes), string(liveBytes), k, opts, bindings)
 	case isMultipartMediaType(mt):
 		return s.evalMultipartBody(prefix, recCT, recBytes, liveCT, liveBytes, k, opts, bindings)
-	case mt == "application/x-ndjson" || mt == "application/ndjson":
+	case isNDJSONMediaTypeOrLines(mt, recBytes, liveBytes):
 		return s.evalNDJSONBody(prefix, recBytes, liveBytes, k, opts, bindings)
 	case mt == "application/json" || strings.HasSuffix(mt, "+json") || (variables.IsJSONDoc(string(recBytes)) && variables.IsJSONDoc(string(liveBytes))):
 		return s.evalJSONBody(prefix, recBytes, liveBytes, k, opts, bindings)
@@ -2370,6 +2204,18 @@ func (s *dynamicEvalState) evalBodyByMediaType(
 	case isTextMediaType(mt) || (mt == "" && isUTF8Text(recBytes) && isUTF8Text(liveBytes)):
 		return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
 	default:
+		rUn, rAWS := stripAWSChunked(recBytes)
+		lUn, lAWS := stripAWSChunked(liveBytes)
+		if rAWS && lAWS {
+			if bytes.Equal(rUn, lUn) {
+				s.addField(prefix, "aws-chunked")
+				return true
+			}
+			recBytes, liveBytes = rUn, lUn
+		}
+		if isUTF8Text(recBytes) && isUTF8Text(liveBytes) {
+			return s.evalPlainTextBody(prefix, recBytes, liveBytes, opts, bindings)
+		}
 		return false
 	}
 }
@@ -2496,7 +2342,10 @@ func (s *dynamicEvalState) evalNDJSONBody(prefix string, recBytes, liveBytes []b
 			matchedAny = true
 		}
 	}
-	return matchedAny
+	if !matchedAny {
+		s.addField(prefix, "reordered")
+	}
+	return true
 }
 
 func (s *dynamicEvalState) evalJSONBody(prefix string, recBytes, liveBytes []byte, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot) bool {
@@ -2513,7 +2362,10 @@ func (s *dynamicEvalState) evalJSONBody(prefix string, recBytes, liveBytes []byt
 	if !s.evalJSONValues(prefix, risk, false, rv, lv, k, opts, bindings, &matchedAny) {
 		return false
 	}
-	return matchedAny
+	if !matchedAny {
+		s.addField(prefix, "reordered")
+	}
+	return true
 }
 
 func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l interface{}, k *strictKnown, opts dynamicval.Options, bindings dynamicBindingSnapshot, matchedAny *bool) bool {
@@ -2597,13 +2449,27 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		if len(unmatchedRec) != len(unmatchedLive) {
 			return false
 		}
+		if len(unmatchedRec) == 1 {
+			rk, lk := unmatchedRec[0], unmatchedLive[0]
+			childRisk := rk
+			if risk != "" {
+				childRisk = risk + "." + rk
+			}
+			if !s.evalDynamicSegment(exact+".<key>", rk, lk, opts, bindings) {
+				return false
+			}
+			*matchedAny = true
+			return s.evalJSONValues(exact+"."+rk, childRisk, learned, rv[rk], lv[lk], k, opts, bindings, matchedAny)
+		}
 		// Match app-minted / unclear JSON object keys (e.g. map keyed by fresh
 		// UUIDs or random IDs) 1-to-1 using bounded Kuhn bipartite matching;
 		// plain-word key renames (foo -> bar) are refused by dynamicval.
+		bothPlainKeys := stringSliceHasPlainWord(unmatchedRec) && stringSliceHasPlainWord(unmatchedLive)
 		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
 		matchedEdges, ok := matchBipartiteOutcomes(len(unmatchedRec), len(unmatchedLive), func(ri, lj int) dynMatchOutcome {
 			rk, lk := unmatchedRec[ri], unmatchedLive[lj]
-			if isPlainWordForListPairing(rk) || isPlainWordForListPairing(lk) {
+			crossPair := isPlainWordForListPairing(rk) != isPlainWordForListPairing(lk)
+			if bothPlainKeys && crossPair {
 				return dynMatchOutcome{}
 			}
 			childRisk := rk
@@ -2618,7 +2484,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				inNestedText:    s.inNestedText,
 				nestedJSONDepth: s.nestedJSONDepth,
 			}
-			if !probe.evalDynamicNameSegment(exact+".<key>", rk, lk, opts, bindings) {
+			if !probe.evalDynamicSegment(exact+".<key>", rk, lk, opts, bindings) {
 				return dynMatchOutcome{}
 			}
 			probeMatched := false
@@ -2626,11 +2492,12 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				return dynMatchOutcome{}
 			}
 			return dynMatchOutcome{
-				matched:        true,
-				liveIdx:        lj,
-				rememberedHits: probe.boundHits,
-				anyUnclear:     probe.anyUnclear,
-				dynDiffs:       len(probe.fields),
+				matched:            true,
+				liveIdx:            lj,
+				rememberedHits:     probe.boundHits,
+				anyUnclear:         probe.anyUnclear,
+				plainWordCrossPair: crossPair,
+				dynDiffs:           len(probe.fields),
 			}
 		}, canceled)
 		if !ok {
@@ -2642,7 +2509,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			if risk != "" {
 				childRisk = risk + "." + rk
 			}
-			if !s.evalDynamicNameSegment(exact+".<key>", rk, lk, opts, bindings) {
+			if !s.evalDynamicSegment(exact+".<key>", rk, lk, opts, bindings) {
 				return false
 			}
 			*matchedAny = true
@@ -2662,20 +2529,31 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		snapRecVals := len(s.recVals)
 		snapPairs := len(s.pairs)
 		snapBound := s.boundHits
+		snapAnyLiveBound := s.anyLiveBound
 		snapUnclear := s.anyUnclear
 		snapUnclearField := s.unclearField
 		snapUnclearReason := s.unclearReason
 		snapMatched := *matchedAny
 
+		inOrderBothPlain := len(rv) >= 2 && anySliceDiffHasPlainWord(rv, lv)
 		inOrderOK := true
 		for i := range rv {
-			if rs, okR := rv[i].(string); okR {
-				if ls, okL := lv[i].(string); okL && rs != ls && isPlainWordForListPairing(rs) != isPlainWordForListPairing(ls) {
-					inOrderOK = false
-					break
+			elemExact := exact + "[" + strconv.Itoa(i) + "]"
+			if inOrderBothPlain {
+				if rs, okR := rv[i].(string); okR {
+					if ls, okL := lv[i].(string); okL && rs != ls && isPlainWordForListPairing(rs) != isPlainWordForListPairing(ls) {
+						excused := k != nil && (k.redacted(rs) || k.learnedAt(elemExact, "body."+elemRisk))
+						if !excused && k != nil {
+							_, excused = envrewrite.MatchValue(k.envCtx, rs, ls)
+						}
+						if !excused {
+							inOrderOK = false
+							break
+						}
+					}
 				}
 			}
-			if !s.evalJSONValues(exact+"["+strconv.Itoa(i)+"]", elemRisk, learned, rv[i], lv[i], k, opts, bindings, matchedAny) {
+			if !s.evalJSONValues(elemExact, elemRisk, learned, rv[i], lv[i], k, opts, bindings, matchedAny) {
 				inOrderOK = false
 				break
 			}
@@ -2696,6 +2574,7 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			}
 		}
 		s.boundHits = snapBound
+		s.anyLiveBound = snapAnyLiveBound
 		s.anyUnclear = snapUnclear
 		s.unclearField = snapUnclearField
 		s.unclearReason = snapUnclearReason
@@ -2760,12 +2639,18 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		if len(unRec) != len(unLive) {
 			return false
 		}
+		if len(unRec) == 1 {
+			return s.evalJSONValues(exact+"["+strconv.Itoa(unRec[0])+"]", elemRisk, learned, rv[unRec[0]], lv[unLive[0]], k, opts, bindings, matchedAny)
+		}
+		bothPlainArr := indexedAnySliceHasPlainWord(rv, unRec) && indexedAnySliceHasPlainWord(lv, unLive)
 		canceled := func() bool { return s.ctx != nil && s.ctx.Err() != nil }
 		matchedEdges, ok := matchBipartiteOutcomes(len(unRec), len(unLive), func(ri, lj int) dynMatchOutcome {
 			rIdx, lIdx := unRec[ri], unLive[lj]
+			crossPair := false
 			if rs, okR := rv[rIdx].(string); okR {
 				if ls, okL := lv[lIdx].(string); okL && rs != ls {
-					if isPlainWordForListPairing(rs) || isPlainWordForListPairing(ls) {
+					crossPair = isPlainWordForListPairing(rs) != isPlainWordForListPairing(ls)
+					if bothPlainArr && crossPair {
 						return dynMatchOutcome{}
 					}
 				}
@@ -2783,11 +2668,12 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 				return dynMatchOutcome{}
 			}
 			return dynMatchOutcome{
-				matched:        true,
-				liveIdx:        lj,
-				rememberedHits: probe.boundHits,
-				anyUnclear:     probe.anyUnclear,
-				dynDiffs:       len(probe.fields),
+				matched:            true,
+				liveIdx:            lj,
+				rememberedHits:     probe.boundHits,
+				anyUnclear:         probe.anyUnclear,
+				plainWordCrossPair: crossPair,
+				dynDiffs:           len(probe.fields),
 			}
 		}, canceled)
 		if !ok {
@@ -2869,7 +2755,10 @@ func (s *dynamicEvalState) evalXMLBody(prefix string, recBytes, liveBytes []byte
 		rt, rerr := nextTok(rDec)
 		lt, lerr := nextTok(lDec)
 		if rerr == io.EOF && lerr == io.EOF {
-			return matchedAny
+			if !matchedAny {
+				s.addField(prefix, "reordered")
+			}
+			return true
 		}
 		if rerr != nil || lerr != nil {
 			return false
@@ -3110,11 +2999,12 @@ func (s *dynamicEvalState) evalTokenizedText(prefix, recText, liveText string, o
 }
 
 type dynMatchOutcome struct {
-	matched        bool
-	liveIdx        int
-	rememberedHits int
-	anyUnclear     bool
-	dynDiffs       int
+	matched            bool
+	liveIdx            int
+	rememberedHits     int
+	anyUnclear         bool
+	plainWordCrossPair bool
+	dynDiffs           int
 }
 
 type bipartiteEdge struct {
@@ -3235,6 +3125,9 @@ func matchBipartiteOutcomes(
 }
 
 func bipartiteEdgeBetter(a, b dynMatchOutcome) bool {
+	if a.plainWordCrossPair != b.plainWordCrossPair {
+		return !a.plainWordCrossPair
+	}
 	if a.rememberedHits != b.rememberedHits {
 		return a.rememberedHits > b.rememberedHits
 	}
@@ -3540,29 +3433,6 @@ func cloneHeaderLineLengths(src models.HeaderLineLengths) models.HeaderLineLengt
 	return out
 }
 
-func isKnownCalendarName(recName, liveName string, opts dynamicval.Options) bool {
-	if opts.IsKnownValue != nil && (opts.IsKnownValue(recName) || opts.IsKnownValue(liveName)) {
-		return true
-	}
-	if opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() && opts.WasAnsweredBefore(recName, opts.RecordedAt) {
-		return true
-	}
-	return false
-}
-
-func isCalendarDelim(b byte) bool {
-	return b == '_' || b == '-' || b == '.' || b == '/' || b == ':'
-}
-
-type calendarMatchResult uint8
-
-const (
-	calNotCalendar calendarMatchResult = iota
-	calMatched
-	calSameDistance
-	calMismatch
-)
-
 // isPlainWordForListPairing reports whether s is a plain word or short
 // delimiter-separated plain-word label (e.g. "pending", "shipped", "Active",
 // "IN_PROGRESS", "in-progress") with zero digits, so an unordered list search
@@ -3628,418 +3498,38 @@ func isPlainWordForListPairing(s string) bool {
 	return true
 }
 
-// evalCalendarMonthOrYearName checks whether recName and liveName are
-// identical except for a delimiter-bounded (or whole-segment) calendar month
-// (YYYY_MM, YYYY-MM, YYYY.MM, YYYYMM) or year (YYYY). Returns calMatched when
-// the recorded token matches recAt's month/year and the live token matches
-// now's current month/year, calSameDistance when both sides sit at the same
-// non-zero month/year distance from their own clock within +/-3 years (e.g. last
-// month's period or two years ahead), calMismatch when both sides carry
-// same-format calendar month/year tokens that do not satisfy either rule, and
-// calNotCalendar otherwise.
-func evalCalendarMonthOrYearName(recName, liveName string, recAt, now time.Time) calendarMatchResult {
-	if recAt.IsZero() || now.IsZero() || recName == "" || liveName == "" || recName == liveName {
-		return calNotCalendar
-	}
-	sawMismatch := false
-	sawSameDistance := false
-	switch evalCalendarMonthOrYearPair(recName, liveName, recAt, now) {
-	case calMatched:
-		return calMatched
-	case calSameDistance:
-		sawSameDistance = true
-	case calMismatch:
-		sawMismatch = true
-	}
-	minLen := len(recName)
-	if len(liveName) < minLen {
-		minLen = len(liveName)
-	}
-	var starts []int
-	starts = append(starts, 0)
-	for i := 0; i < minLen && recName[i] == liveName[i]; i++ {
-		if isCalendarDelim(recName[i]) {
-			starts = append(starts, i+1)
-		}
-	}
-	var ends []int
-	ends = append(ends, 0)
-	for q := 1; q <= minLen && recName[len(recName)-q] == liveName[len(liveName)-q]; q++ {
-		if isCalendarDelim(recName[len(recName)-q]) {
-			ends = append(ends, q)
-		}
-	}
-	for _, s := range starts {
-		for _, q := range ends {
-			if s+q >= len(recName) || s+q >= len(liveName) {
-				continue
-			}
-			// Never slice across a '-', '_', or '.' delimiter immediately
-			// adjacent to ASCII digits on either side (which would split a
-			// full YYYY-MM-DD, YYYY_MM_DD, or YYYY.MM.DD date token into a
-			// partial YYYY-MM or YYYY slice).
-			if isDateTokenSplit(recName, s, q) || isDateTokenSplit(liveName, s, q) {
-				continue
-			}
-			rc := recName[s : len(recName)-q]
-			lc := liveName[s : len(liveName)-q]
-			if rc == lc {
-				continue
-			}
-			switch evalCalendarMonthOrYearPair(rc, lc, recAt, now) {
-			case calMatched:
-				return calMatched
-			case calSameDistance:
-				sawSameDistance = true
-			case calMismatch:
-				sawMismatch = true
-			}
-		}
-	}
-	if sawSameDistance {
-		return calSameDistance
-	}
-	if sawMismatch {
-		return calMismatch
-	}
-	// If both names end with a delimiter-bounded calendar month token
-	// (e.g. "v2_2020_01" vs "events_2020_02", or "orders_2026_11" vs
-	// "users_2026_12") with DIFFERENT static/short-digit prefixes, treat as a
-	// calendar table/name mismatch so one named partition never answers another,
-	// while dynamic prefixes (e.g. "<uuid>_2026_12" or "batch_12345_2026_12")
-	// fall through to dynamicval.
-	if rp, rt, rok := splitTrailingCalendarMonth(recName); rok {
-		if lp, lt, lok := splitTrailingCalendarMonth(liveName); lok && rp != lp && rt != "" && lt != "" {
-			if isStaticCalendarPrefixDiff(rp, lp) {
-				return calMismatch
-			}
-		}
-	}
-	return calNotCalendar
-}
-
-func isStaticCalendarPrefixDiff(rp, lp string) bool {
-	if rp == "" || lp == "" || rp == lp {
-		return false
-	}
-	if v, _, _ := dynamicval.MatchValueVerdict(rp, lp, dynamicval.Options{}); v == dynamicval.VerdictDifferent {
-		return true
-	}
-	if differOnlyInShortDigits(rp, lp) {
-		return true
-	}
-	// Static short version prefix vs static word prefix (e.g. "v2" vs "events").
-	isShortVer := func(s string) bool {
-		return len(s) >= 2 && len(s) <= 4 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && isAllASCIIDigits(s[1:])
-	}
-	return (isShortVer(rp) && isLabelWord(lp)) || (isShortVer(lp) && isLabelWord(rp))
-}
-
-func splitTrailingCalendarMonth(name string) (prefix, token string, ok bool) {
-	for _, n := range []int{7, 6} {
-		if len(name) <= n+1 {
-			continue
-		}
-		sep := name[len(name)-n-1]
-		if !isCalendarDelim(sep) {
-			continue
-		}
-		cand := name[len(name)-n:]
-		if isCalendarMonthToken(cand) {
-			return name[:len(name)-n-1], cand, true
-		}
-	}
-	return "", "", false
-}
-
-func isCalendarMonthToken(s string) bool {
-	switch len(s) {
-	case 6:
-		if !isAllASCIIDigits(s) {
-			return false
-		}
-		t, err := time.Parse("200601", s)
-		return err == nil && t.Year() >= 2000 && t.Year() <= 2100
-	case 7:
-		if s[4] != '_' && s[4] != '-' && s[4] != '.' {
-			return false
-		}
-		if !isAllASCIIDigits(s[:4]) || !isAllASCIIDigits(s[5:]) {
-			return false
-		}
-		layout := "2006" + string(s[4]) + "01"
-		t, err := time.Parse(layout, s)
-		return err == nil && t.Year() >= 2000 && t.Year() <= 2100
-	default:
-		return false
-	}
-}
-
-func isDateTokenSplit(name string, s, q int) bool {
-	if s >= 2 {
-		d := name[s-1]
-		if (d == '-' || d == '_' || d == '.') && name[s-2] >= '0' && name[s-2] <= '9' {
-			// Only treat the preceding token as part of a full date (e.g.
-			// 2026-12-24 or 2026.12.24 -> do not slice 12-24 or 24) when it is
-			// a pure standalone 2- or 4-digit run bounded by start or a
-			// delimiter, NOT a letter-prefixed identifier like "v2_2020_01".
-			p := s - 2
-			for p > 0 && name[p-1] >= '0' && name[p-1] <= '9' {
-				p--
-			}
-			runLen := (s - 1) - p
-			if (p == 0 || isCalendarDelim(name[p-1])) && (runLen == 2 || runLen == 4) {
-				return true
-			}
-		}
-	}
-	if q >= 2 {
-		pos := len(name) - q
-		d := name[pos]
-		if (d == '-' || d == '_' || d == '.') && name[pos+1] >= '0' && name[pos+1] <= '9' {
-			p := pos + 1
-			for p < len(name) && name[p] >= '0' && name[p] <= '9' {
-				p++
-			}
-			runLen := p - (pos + 1)
-			if (p == len(name) || isCalendarDelim(name[p])) && (runLen == 2 || runLen == 4) {
-				return true
-			}
+func stringSliceHasPlainWord(ss []string) bool {
+	for _, v := range ss {
+		if isPlainWordForListPairing(v) {
+			return true
 		}
 	}
 	return false
 }
 
-func evalCalendarMonthOrYearPair(recCore, liveCore string, recAt, now time.Time) calendarMatchResult {
-	if len(recCore) != len(liveCore) {
-		return calNotCalendar
-	}
-	var layout string
-	var recY, liveY int
-	var recM, liveM int
-	isYearOnly := false
-	switch len(recCore) {
-	case 4:
-		if !isAllASCIIDigits(recCore) || !isAllASCIIDigits(liveCore) {
-			return calNotCalendar
+func anySliceDiffHasPlainWord(rv, lv []interface{}) bool {
+	rHas, lHas := false, false
+	for i := range rv {
+		rs, okR := rv[i].(string)
+		ls, okL := lv[i].(string)
+		if okR && okL && rs == ls {
+			continue
 		}
-		ry, _ := strconv.Atoi(recCore)
-		ly, _ := strconv.Atoi(liveCore)
-		if ry < 2000 || ry > 2100 || ly < 2000 || ly > 2100 {
-			return calNotCalendar
+		if okR && isPlainWordForListPairing(rs) {
+			rHas = true
 		}
-		layout = "2006"
-		recY, liveY = ry, ly
-		isYearOnly = true
-	case 6:
-		if !isAllASCIIDigits(recCore) || !isAllASCIIDigits(liveCore) {
-			return calNotCalendar
-		}
-		rt, err1 := time.Parse("200601", recCore)
-		lt, err2 := time.Parse("200601", liveCore)
-		if err1 != nil || err2 != nil || rt.Year() < 2000 || rt.Year() > 2100 || lt.Year() < 2000 || lt.Year() > 2100 {
-			return calNotCalendar
-		}
-		layout = "200601"
-		recY, recM = rt.Year(), int(rt.Month())
-		liveY, liveM = lt.Year(), int(lt.Month())
-	case 7:
-		if recCore[4] != liveCore[4] {
-			return calNotCalendar
-		}
-		switch recCore[4] {
-		case '_':
-			layout = "2006_01"
-		case '-':
-			layout = "2006-01"
-		case '.':
-			layout = "2006.01"
-		default:
-			return calNotCalendar
-		}
-		rt, err1 := time.Parse(layout, recCore)
-		lt, err2 := time.Parse(layout, liveCore)
-		if err1 != nil || err2 != nil || rt.Year() < 2000 || rt.Year() > 2100 || lt.Year() < 2000 || lt.Year() > 2100 {
-			return calNotCalendar
-		}
-		recY, recM = rt.Year(), int(rt.Month())
-		liveY, liveM = lt.Year(), int(lt.Month())
-	default:
-		return calNotCalendar
-	}
-	locs := []*time.Location{time.UTC}
-	if recAt.Location() != nil && recAt.Location() != time.UTC {
-		locs = append(locs, recAt.Location())
-	}
-	if now.Location() != nil && now.Location() != time.UTC && now.Location() != recAt.Location() {
-		locs = append(locs, now.Location())
-	}
-	for _, loc := range locs {
-		if recCore == recAt.In(loc).Format(layout) && liveCore == now.In(loc).Format(layout) {
-			return calMatched
+		if okL && isPlainWordForListPairing(ls) {
+			lHas = true
 		}
 	}
-	for _, loc := range locs {
-		ra := recAt.In(loc)
-		na := now.In(loc)
-		if isYearOnly {
-			recOff := recY - ra.Year()
-			liveOff := liveY - na.Year()
-			if recOff == liveOff && recOff >= -3 && recOff <= 3 {
-				return calSameDistance
-			}
-		} else {
-			recOff := (recY*12 + recM) - (ra.Year()*12 + int(ra.Month()))
-			liveOff := (liveY*12 + liveM) - (na.Year()*12 + int(na.Month()))
-			if recOff == liveOff && recOff >= -36 && recOff <= 36 {
-				return calSameDistance
-			}
-		}
-	}
-	return calMismatch
+	return rHas && lHas
 }
 
-func parsePlainCalendarDate(s string) (time.Time, string, bool) {
-	if len(s) < 8 || len(s) > 12 {
-		return time.Time{}, "", false
-	}
-	var layout string
-	switch {
-	case len(s) == 10 && s[4] == '-' && s[7] == '-':
-		layout = "2006-01-02"
-	case len(s) == 10 && s[4] == '.' && s[7] == '.':
-		layout = "2006.01.02"
-	case len(s) == 10 && s[2] == '/' && s[5] == '/':
-		layout = "02/01/2006"
-	case len(s) == 8 && isAllASCIIDigits(s):
-		layout = "20060102"
-	case len(s) == 11 && s[2] == '-' && s[6] == '-':
-		layout = "02-Jan-2006"
-	case len(s) == 10 && s[1] == '-' && s[5] == '-':
-		layout = "2-Jan-2006"
-	default:
-		return time.Time{}, "", false
-	}
-	t, err := time.Parse(layout, s)
-	if err != nil || t.Year() < 1970 || t.Year() > 2100 {
-		return time.Time{}, "", false
-	}
-	if layout == "20060102" && t.Year() < 2000 {
-		return time.Time{}, "", false
-	}
-	return t, layout, true
-}
-
-func isPlainCalendarDate(s string) bool {
-	_, _, ok := parsePlainCalendarDate(s)
-	return ok
-}
-
-func utcCalendarDayNum(y int, m time.Month, d int) int {
-	return int(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400)
-}
-
-func sameCalendarYearOffset(recDate, recAnchor, liveDate, liveAnchor time.Time) bool {
-	ry := recDate.Year() - recAnchor.Year()
-	ly := liveDate.Year() - liveAnchor.Year()
-	if ry != ly || ry == 0 || ry < -4 || ry > 4 {
-		return false
-	}
-	return recDate.Month() == recAnchor.Month() && recDate.Day() == recAnchor.Day() &&
-		liveDate.Month() == liveAnchor.Month() && liveDate.Day() == liveAnchor.Day()
-}
-
-// evalCalendarDatePair evaluates same-format plain calendar dates (including
-// dot-separated "2026.12.24" and month-name "24-Dec-2026") and old RFC3339
-// timestamps against (opts.RecordedAt, opts.Now). Returns calMatched for
-// extended date formats matching today on both sides, calSameDistance when
-// both dates sit at the same non-zero distance from their own clock (e.g.
-// two years ahead), calMismatch when an old date (>400 days in the past) has
-// a different distance on the two sides, and calNotCalendar otherwise.
-func evalCalendarDatePair(recVal, liveVal string, opts dynamicval.Options) calendarMatchResult {
-	if opts.RecordedAt.IsZero() || recVal == "" || liveVal == "" || recVal == liveVal {
-		return calNotCalendar
-	}
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	rt, rLayout, rok := parsePlainCalendarDate(recVal)
-	lt, lLayout, lok := parsePlainCalendarDate(liveVal)
-	if rok && lok && rLayout == lLayout {
-		locs := []*time.Location{time.UTC}
-		if opts.RecordedAt.Location() != nil && opts.RecordedAt.Location() != time.UTC {
-			locs = append(locs, opts.RecordedAt.Location())
-		}
-		if now.Location() != nil && now.Location() != time.UTC && now.Location() != opts.RecordedAt.Location() {
-			locs = append(locs, now.Location())
-		}
-		extLayout := rLayout == "2006.01.02" || rLayout == "02-Jan-2006" || rLayout == "2-Jan-2006"
-		sameDist := false
-		allOldDiff := true
-		for _, loc := range locs {
-			ra := opts.RecordedAt.In(loc)
-			na := now.In(loc)
-			recDays := utcCalendarDayNum(rt.Year(), rt.Month(), rt.Day()) - utcCalendarDayNum(ra.Year(), ra.Month(), ra.Day())
-			liveDays := utcCalendarDayNum(lt.Year(), lt.Month(), lt.Day()) - utcCalendarDayNum(na.Year(), na.Month(), na.Day())
-			if recDays == 0 && liveDays == 0 {
-				if extLayout {
-					return calMatched
-				}
-				return calNotCalendar
-			}
-			if (recDays == liveDays || sameCalendarYearOffset(rt, ra, lt, na)) && recDays >= -4*366 && recDays <= 4*366 {
-				sameDist = true
-				allOldDiff = false
-				continue
-			}
-			if recDays >= -400 && liveDays >= -400 {
-				allOldDiff = false
-			}
-		}
-		if sameDist {
-			return calSameDistance
-		}
-		if allOldDiff {
-			return calMismatch
-		}
-		return calNotCalendar
-	}
-	// Old RFC3339 timestamps (>400 days in the past) with a different distance
-	// to the clock on the two sides are refused; same-distance future
-	// timestamps (e.g. 2 years ahead) return calSameDistance so they are
-	// served with one notice.
-	if len(recVal) >= 20 && len(recVal) <= 35 && len(liveVal) >= 20 && len(liveVal) <= 35 &&
-		strings.Contains(recVal, "T") && strings.Contains(liveVal, "T") {
-		rts, rerr := time.Parse(time.RFC3339Nano, recVal)
-		lts, lerr := time.Parse(time.RFC3339Nano, liveVal)
-		if rerr == nil && lerr == nil {
-			recOff := rts.Sub(opts.RecordedAt)
-			liveOff := lts.Sub(now)
-			diff := liveOff - recOff
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= 10*time.Second && recOff >= -4*366*24*time.Hour && recOff <= 4*366*24*time.Hour &&
-				(recOff > 400*24*time.Hour || recOff < -400*24*time.Hour) {
-				return calSameDistance
-			}
-			if (recOff < -400*24*time.Hour || liveOff < -400*24*time.Hour) && diff > 24*time.Hour {
-				return calMismatch
-			}
+func indexedAnySliceHasPlainWord(vals []interface{}, idxs []int) bool {
+	for _, idx := range idxs {
+		if sv, ok := vals[idx].(string); ok && isPlainWordForListPairing(sv) {
+			return true
 		}
 	}
-	return calNotCalendar
-}
-
-func isAllASCIIDigits(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
+	return false
 }
