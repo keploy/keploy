@@ -146,14 +146,6 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb inte
 	if !ok {
 		return outCtx, nil, false, nil
 	}
-	if endTurn != nil && *endTurn == nil && int64(len(input.body)) > heavyCallBytes {
-		turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
-		if aErr != nil {
-			return outCtx, nil, false, aErr
-		}
-		*endTurn = end
-		ctx, outCtx = turn, turn
-	}
 	ix := strictKeyIndexOf(n)
 	// read is, of each tier, the recordings ix files under key, in its
 	// order, less what is spent.
@@ -191,13 +183,28 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb inte
 	}
 	perTest := vars[0]
 	lists := make([][2][]*models.Mock, 0, len(keys))
+	hasCands := len(vars[0]) > 0 || len(vars[1]) > 0
 	for _, k := range keys {
 		l, ok := read(k)
 		if !ok {
 			return outCtx, nil, false, nil
 		}
+		if len(l[0]) > 0 || len(l[1]) > 0 {
+			hasCands = true
+		}
 		lists = append(lists, l)
 		perTest = append(perTest[:len(perTest):len(perTest)], l[0]...)
+	}
+	if !hasCands {
+		return outCtx, nil, false, nil
+	}
+	if endTurn != nil && *endTurn == nil && int64(len(input.body)) > heavyCallBytes {
+		turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
+		if aErr != nil {
+			return outCtx, nil, false, aErr
+		}
+		*endTurn = end
+		ctx, outCtx = turn, turn
 	}
 	own := openTestOwner(mockDb, perTest)
 	ctx = context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
