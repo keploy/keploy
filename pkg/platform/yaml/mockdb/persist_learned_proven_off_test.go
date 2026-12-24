@@ -19,8 +19,8 @@ func TestMergedOntoOffWithoutProvenSwitch(t *testing.T) {
 	binds := models.MockVariables{"id": {Recorded: "u1", Bind: "body.id"}}
 
 	added, changed := mergedOnto(m, st, binds)
-	if !changed || len(added) != 1 || added[0] != "body.ts" {
-		t.Fatalf("KEPLOY_PROVEN unset: expected only noise key body.ts added, got added=%v changed=%v", added, changed)
+	if !changed || len(added) != 1 || added[0] != "body.ts (noise)" {
+		t.Fatalf("KEPLOY_PROVEN unset: expected only noise key body.ts (noise) added, got added=%v changed=%v", added, changed)
 	}
 	if len(m.Spec.Variables) != 0 || len(m.Spec.Clocks) != 0 {
 		t.Fatalf("KEPLOY_PROVEN unset: mergedOnto must not persist variables or clocks, got vars=%+v clocks=%+v",
