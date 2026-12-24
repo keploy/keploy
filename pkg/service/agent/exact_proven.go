@@ -228,7 +228,7 @@ func (a *Agent) hasDeclaredStartupRule() bool {
 // sorted order so recordings captured under any key remain reachable.
 // Caller holds a.provenMu.
 func (a *Agent) backgroundKeysLocked(key string) []string {
-	if !provenswitch.ExactMatching() && a.proven.key == "" {
+	if !provenswitch.On() && a.proven.key == "" {
 		kset := make(map[string]struct{}, len(a.proven.pool)+len(a.proven.worker)+1)
 		kset[models.PoolKeyNone] = struct{}{}
 		for k := range a.proven.pool {

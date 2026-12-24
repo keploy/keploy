@@ -419,7 +419,7 @@ func (h *HTTP) hasExpectContinueRefusedHTTPMocks(mockDb integrations.MockMemDb) 
 					if found {
 						return true
 					}
-					if !provenswitch.ExactMatching() && integrations.S12Background(mockDb) {
+					if !integrations.ExactServing(mockDb) && integrations.S12Background(mockDb) {
 						for _, m := range integrations.Background(mockDb, models.HTTP) {
 							if m != nil && !isOpenAtStop(m) && isExpectContinueRefused(m) {
 								return true
@@ -446,7 +446,7 @@ func (h *HTTP) hasExpectContinueRefusedHTTPMocks(mockDb integrations.MockMemDb) 
 			}
 		}
 	}
-	if !provenswitch.ExactMatching() && integrations.S12Background(mockDb) {
+	if !integrations.ExactServing(mockDb) && integrations.S12Background(mockDb) {
 		for _, m := range integrations.Background(mockDb, models.HTTP) {
 			if m != nil && !isOpenAtStop(m) && isExpectContinueRefused(m) {
 				return true
@@ -983,7 +983,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		tryExactBackground := func(bctx context.Context, ownDiag *matchDiag, primaryPool []*models.Mock) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
 			var bgAll []*models.Mock
 			var bgMocks []*models.Mock
-			if !provenswitch.ExactMatching() && integrations.S12Background(mockDb) {
+			if !integrations.ExactServing(mockDb) && integrations.S12Background(mockDb) {
 				bgAll = integrations.Background(mockDb, models.HTTP)
 				if refusedOnly {
 					bgMocks = filterHTTPExpectContinueRefused(bgAll, input, headerNoise)
@@ -1222,6 +1222,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if retry {
 					continue
 				}
+				if !matched {
+					okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(matchCtx, diag, refusedOrderPool)
+					if retryBg {
+						continue
+					}
+					return okBg, servedBg, diagBg, errBg
+				}
 				return matched, served, diag, nil
 			}
 			served, diag, retry, err := h.strictServe(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks)
@@ -1235,7 +1242,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				continue
 			}
 			if served == nil {
-				return false, nil, diag, nil
+				okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(matchCtx, diag, refusedOrderPool)
+				if retryBg {
+					continue
+				}
+				return okBg, servedBg, diagBg, errBg
 			}
 			return true, served, nil, nil
 		}
