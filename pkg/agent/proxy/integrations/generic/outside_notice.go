@@ -1,0 +1,675 @@
+package generic
+
+import (
+	"reflect"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+// genericExactMatching reports whether strict exact matching is armed for db.
+func genericExactMatching(db integrations.MockMemDb) bool {
+	return integrations.ExactMatching(db)
+}
+
+// genericCallMode freezes the single outside-of-test + exact-matching decision
+// for one generic exchange across framing (prefixTracker), matching
+// (fuzzyMatch), and mismatch reporting (buildGenericMismatchReport), and
+// carries the OutsidePoolRevision-cached snapshot to avoid per-call pool scans.
+type genericCallMode struct {
+	outside        bool
+	useOutsidePool bool
+	exact          bool
+	outsideSnap    *genericOutsideSnapshot
+	outsideCache   *genericOutsideCache
+}
+
+type genericOutsideCacheSlot struct{}
+
+// genericOutsideSnapshot is an immutable revision-scoped index over one
+// OutsideTestPool(db, models.GENERIC) read. Every slice and hash bucket is
+// sorted in ascending recorded order (ReqTimestampMock, SortOrder, Name) so
+// lookups never depend on the slice position returned by the store.
+type genericOutsideSnapshot struct {
+	pool              []*models.Mock
+	ahead             []*models.Mock
+	filtered          []*models.Mock
+	unfiltered        []*models.Mock
+	aheadByKey        map[uint64][]*models.Mock
+	filteredByKey     map[uint64][]*models.Mock
+	unfilteredByKey   map[uint64][]*models.Mock
+	unkeyedFiltered   []*models.Mock
+	unkeyedUnfiltered []*models.Mock
+
+	prefixOnce  sync.Once
+	prefixSpecs []recordedSpec
+}
+
+func (s *genericOutsideSnapshot) getPrefixSpecs() []recordedSpec {
+	if s == nil {
+		return nil
+	}
+	s.prefixOnce.Do(func() {
+		total := len(s.ahead) + len(s.pool)
+		if total == 0 {
+			return
+		}
+		specs := make([]recordedSpec, 0, total)
+		for _, m := range s.ahead {
+			if sp, ok := buildRecordedSpec(m, false); ok {
+				specs = append(specs, sp)
+			}
+		}
+		for _, m := range s.pool {
+			if sp, ok := buildRecordedSpec(m, false); ok {
+				specs = append(specs, sp)
+			}
+		}
+		s.prefixSpecs = specs
+	})
+	return s.prefixSpecs
+}
+
+const maxGenericOutsideOwnerEntries = 64
+
+type genericOutsideOwnerEntry struct {
+	hasRev  bool
+	rev     uint64
+	outside bool
+	snap    *genericOutsideSnapshot
+}
+
+type genericOutsideBuildKey struct {
+	owner any
+	rev   uint64
+}
+
+type genericOutsideBuildCall struct {
+	done    chan struct{}
+	snap    *genericOutsideSnapshot
+	outside bool
+}
+
+type genericOutsideCache struct {
+	mu           sync.Mutex
+	armed        bool
+	stagingEpoch uint64
+	byOwner      map[any]*genericOutsideOwnerEntry
+	inFlight     map[genericOutsideBuildKey]*genericOutsideBuildCall
+	used         map[string]struct{}
+	deleted      map[string]struct{}
+	promoted     map[string]struct{}
+	builds       int64
+}
+
+func (c *genericOutsideCache) dropAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.armed = false
+	c.stagingEpoch = 0
+	c.byOwner = nil
+	c.used = nil
+	c.deleted = nil
+	c.promoted = nil
+	c.mu.Unlock()
+}
+
+func (c *genericOutsideCache) armWhenRestaged(db integrations.MockMemDb) {
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(db, genericOutsideCacheSlot{}, func() {
+		c.dropAll()
+		if !inArm.Load() {
+			return
+		}
+	})
+	inArm.Store(false)
+}
+
+func (c *genericOutsideCache) retainedCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := len(c.byOwner) + len(c.used) + len(c.deleted) + len(c.promoted)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *genericOutsideCache) isUsed(name string) bool {
+	if c == nil || name == "" {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.used[name]
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *genericOutsideCache) isDeleted(name string) bool {
+	if c == nil || name == "" {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.deleted[name]
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *genericOutsideCache) isPromoted(name string) bool {
+	if c == nil || name == "" {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.promoted[name]
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *genericOutsideCache) markUsed(name string) {
+	if c == nil || name == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.used == nil {
+		c.used = make(map[string]struct{})
+	}
+	c.used[name] = struct{}{}
+	c.mu.Unlock()
+}
+
+func (c *genericOutsideCache) markDeleted(name string) {
+	if c == nil || name == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.deleted == nil {
+		c.deleted = make(map[string]struct{})
+	}
+	c.deleted[name] = struct{}{}
+	c.mu.Unlock()
+}
+
+func (c *genericOutsideCache) markPromoted(name string) {
+	if c == nil || name == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.promoted == nil {
+		c.promoted = make(map[string]struct{})
+	}
+	c.promoted[name] = struct{}{}
+	c.mu.Unlock()
+}
+
+func (c *genericOutsideCache) buildCount() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := c.builds
+	c.mu.Unlock()
+	return n
+}
+
+func genericOutsideOwnerKey(db integrations.MockMemDb) (any, bool) {
+	if integrations.ExactServing(db) {
+		return nil, true
+	}
+	if db == nil {
+		return nil, false
+	}
+	if t := reflect.TypeOf(db); t != nil && t.Comparable() {
+		return db, true
+	}
+	return nil, false
+}
+
+func outsideOrderLess(a, b *models.Mock) bool {
+	if a == nil || b == nil {
+		return a != nil
+	}
+	ta, tb := a.Spec.ReqTimestampMock, b.Spec.ReqTimestampMock
+	if !ta.Equal(tb) {
+		return ta.Before(tb)
+	}
+	if a.TestModeInfo.SortOrder != b.TestModeInfo.SortOrder {
+		return a.TestModeInfo.SortOrder < b.TestModeInfo.SortOrder
+	}
+	return a.Name < b.Name
+}
+
+// sortOutsideBucket returns a copy of orig sorted in ascending recorded order
+// (ReqTimestampMock, SortOrder, Name) without guessing used state across
+// store trees.
+func sortOutsideBucket(orig []*models.Mock) []*models.Mock {
+	if len(orig) <= 1 {
+		return orig
+	}
+	sorted := make([]*models.Mock, len(orig))
+	copy(sorted, orig)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return outsideOrderLess(sorted[i], sorted[j])
+	})
+	return sorted
+}
+
+func buildGenericOutsideSnapshot(pool, ahead []*models.Mock, sortBuckets bool) *genericOutsideSnapshot {
+	snap := &genericOutsideSnapshot{}
+	if len(ahead) > 0 {
+		snap.ahead = make([]*models.Mock, 0, len(ahead))
+		snap.aheadByKey = make(map[uint64][]*models.Mock, len(ahead))
+		for _, am := range ahead {
+			if am == nil || am.Kind != models.GENERIC {
+				continue
+			}
+			snap.ahead = append(snap.ahead, am)
+			if k, ok := recordedKey(am); ok {
+				snap.aheadByKey[k] = append(snap.aheadByKey[k], am)
+			}
+		}
+	}
+	if len(pool) > 0 {
+		snap.pool = make([]*models.Mock, 0, len(pool))
+		snap.filteredByKey = make(map[uint64][]*models.Mock)
+		snap.unfilteredByKey = make(map[uint64][]*models.Mock)
+		for _, m := range pool {
+			if m == nil || m.Kind != models.GENERIC {
+				continue
+			}
+			snap.pool = append(snap.pool, m)
+			hasNoise := len(m.Noise) > 0
+			if m.TestModeInfo.IsFiltered {
+				snap.filtered = append(snap.filtered, m)
+				if !hasNoise {
+					if k, ok := recordedKey(m); ok {
+						snap.filteredByKey[k] = append(snap.filteredByKey[k], m)
+						continue
+					}
+				}
+				snap.unkeyedFiltered = append(snap.unkeyedFiltered, m)
+			} else {
+				snap.unfiltered = append(snap.unfiltered, m)
+				if !hasNoise {
+					if k, ok := recordedKey(m); ok {
+						snap.unfilteredByKey[k] = append(snap.unfilteredByKey[k], m)
+						continue
+					}
+				}
+				snap.unkeyedUnfiltered = append(snap.unkeyedUnfiltered, m)
+			}
+		}
+		if sortBuckets {
+			for k, b := range snap.filteredByKey {
+				snap.filteredByKey[k] = sortOutsideBucket(b)
+			}
+			for k, b := range snap.unfilteredByKey {
+				snap.unfilteredByKey[k] = sortOutsideBucket(b)
+			}
+			snap.filtered = sortOutsideBucket(snap.filtered)
+			snap.unfiltered = sortOutsideBucket(snap.unfiltered)
+			snap.unkeyedFiltered = sortOutsideBucket(snap.unkeyedFiltered)
+			snap.unkeyedUnfiltered = sortOutsideBucket(snap.unkeyedUnfiltered)
+		}
+	}
+	return snap
+}
+
+// getGenericOutsideSnapshot returns the OutsidePoolRevision-cached outside
+// snapshot for db without scanning the store's pool when the revision has not
+// changed. Keeping-door consumes never drop or rebuild the cache; non-keepable
+// generations (RestagedGeneration / ElsewhereGeneration) bypass the shared
+// cache so late held calls never clobber the active set's snapshot, and
+// WhenRestaged drops the entire cache on restage/set-end/Close.
+func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapshot, bool, *genericOutsideCache) {
+	if !integrations.IsOutsideTest(db) {
+		return nil, false, nil
+	}
+	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
+	ownerKey, ownerOK := genericOutsideOwnerKey(db)
+	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev) && integrations.ExactServing(db) && ownerOK
+	var cache *genericOutsideCache
+	if canCache {
+		if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+			return &genericOutsideCache{}
+		}); ok {
+			cache = kept.(*genericOutsideCache)
+			buildKey := genericOutsideBuildKey{owner: ownerKey, rev: rev}
+			cache.mu.Lock()
+			if e := cache.byOwner[ownerKey]; e != nil && e.hasRev && e.rev == rev {
+				snap, outside := e.snap, e.outside
+				cache.mu.Unlock()
+				return snap, outside, cache
+			}
+			if inflight := cache.inFlight[buildKey]; inflight != nil {
+				cache.mu.Unlock()
+				<-inflight.done
+				return inflight.snap, inflight.outside, cache
+			}
+			call := &genericOutsideBuildCall{done: make(chan struct{})}
+			if cache.inFlight == nil {
+				cache.inFlight = make(map[genericOutsideBuildKey]*genericOutsideBuildCall)
+			}
+			cache.inFlight[buildKey] = call
+			needArm := !cache.armed
+			if needArm {
+				cache.armed = true
+			}
+			cache.mu.Unlock()
+			completed := false
+			defer func() {
+				if !completed {
+					cache.mu.Lock()
+					delete(cache.inFlight, buildKey)
+					cache.mu.Unlock()
+					close(call.done)
+				}
+			}()
+
+			if needArm {
+				cache.armWhenRestaged(db)
+			}
+
+			pool, ahead, ok := integrations.OutsideTestPool(db, models.GENERIC)
+			var snap *genericOutsideSnapshot
+			if ok {
+				snap = buildGenericOutsideSnapshot(pool, ahead, true)
+			}
+			// Re-sample revision after pool read: only store if the
+			// generation is still keepable and matches rev so a concurrent
+			// restage cannot leave stale recordings pinned in the cache.
+			postRev, postHasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
+			epoch := outsideNoticeEpoch(db)
+			cache.mu.Lock()
+			delete(cache.inFlight, buildKey)
+			if postHasRev && postRev != 0 && postRev == rev && integrations.KeptGeneration(postRev) {
+				if epoch != cache.stagingEpoch {
+					cache.used = nil
+					cache.promoted = nil
+					cache.stagingEpoch = epoch
+				}
+				if cache.byOwner == nil {
+					cache.byOwner = make(map[any]*genericOutsideOwnerEntry)
+				} else if len(cache.byOwner) >= maxGenericOutsideOwnerEntries {
+					if _, exists := cache.byOwner[ownerKey]; !exists {
+						cache.byOwner = make(map[any]*genericOutsideOwnerEntry)
+					}
+				}
+				prev := cache.byOwner[ownerKey]
+				if prev == nil || !prev.hasRev || prev.rev != rev {
+					cache.deleted = nil
+				}
+				cache.byOwner[ownerKey] = &genericOutsideOwnerEntry{
+					hasRev:  true,
+					rev:     rev,
+					outside: ok,
+					snap:    snap,
+				}
+				if ok {
+					cache.builds++
+				}
+			}
+			cache.mu.Unlock()
+			call.snap = snap
+			call.outside = ok
+			completed = true
+			close(call.done)
+			return snap, ok, cache
+		}
+	}
+	pool, ahead, ok := integrations.OutsideTestPool(db, models.GENERIC)
+	var snap *genericOutsideSnapshot
+	if ok {
+		snap = buildGenericOutsideSnapshot(pool, ahead, true)
+		if kept, hasKeep := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+			return &genericOutsideCache{}
+		}); hasKeep {
+			c := kept.(*genericOutsideCache)
+			c.mu.Lock()
+			needArm := !c.armed
+			if needArm {
+				c.armed = true
+			}
+			c.mu.Unlock()
+			if needArm {
+				c.armWhenRestaged(db)
+			}
+			return snap, ok, c
+		}
+	}
+	return snap, ok, nil
+}
+
+// genericOutsideCacheBuilds returns the number of outside-pool index builds
+// performed for db (for tests verifying O(1) revision caching).
+func genericOutsideCacheBuilds(db integrations.MockMemDb) int64 {
+	if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+		return &genericOutsideCache{}
+	}); ok {
+		return kept.(*genericOutsideCache).buildCount()
+	}
+	return 0
+}
+
+func genericOutsideCacheRetained(db integrations.MockMemDb) int {
+	if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+		return &genericOutsideCache{}
+	}); ok {
+		return kept.(*genericOutsideCache).retainedCount()
+	}
+	return 0
+}
+
+// resolveGenericCallMode takes the single call-start mode decision for db,
+// consulting the OutsidePoolRevision-cached OutsideTestPool snapshot when
+// supported and falling back to integrations.OutsideTestView only for
+// lightweight stores that do not implement OutsideTestPoolReader.
+func resolveGenericCallMode(db integrations.MockMemDb) genericCallMode {
+	if _, has := db.(integrations.OutsideTestPoolReader); has {
+		snap, ok, cache := getGenericOutsideSnapshot(db)
+		return genericCallMode{
+			outside:        ok,
+			useOutsidePool: ok,
+			exact:          genericExactMatching(db) && !ok,
+			outsideSnap:    snap,
+			outsideCache:   cache,
+		}
+	}
+	outside := integrations.OutsideTestView(db)
+	return genericCallMode{
+		outside:        outside,
+		useOutsidePool: false,
+		exact:          genericExactMatching(db) && !outside,
+	}
+}
+
+// orderOutsideGenericCandidates orders a sorted-ascending slice so unused
+// recordings come first in ascending recorded order and already-used
+// recordings come last in descending recorded order (newest first), skipping
+// refused and delete-door-spent recordings. promotedMode: 0=all, 1=skip
+// promoted (filtered tier), 2=only promoted (promoted into unfiltered tier).
+func orderOutsideGenericCandidates(sorted []*models.Mock, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int) []*models.Mock {
+	if len(sorted) == 0 {
+		return nil
+	}
+	out := make([]*models.Mock, 0, len(sorted))
+	var used []*models.Mock
+	for _, m := range sorted {
+		if m == nil {
+			continue
+		}
+		if _, skip := refused[genericRefusedKey(m)]; skip {
+			continue
+		}
+		if cache.isDeleted(m.Name) {
+			continue
+		}
+		if promotedMode != 0 {
+			prom := cache.isPromoted(m.Name)
+			if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
+				continue
+			}
+		}
+		if cache.isUsed(m.Name) {
+			used = append(used, m)
+			continue
+		}
+		out = append(out, m)
+	}
+	for i := len(used) - 1; i >= 0; i-- {
+		out = append(out, used[i])
+	}
+	return out
+}
+
+// pickOutsideGenericExact picks the next exact-matching recording (including
+// released mock.Noise skipped pieces) from a bucket sorted ascending by
+// (ReqTimestampMock, SortOrder, Name): unused recordings first in ascending
+// order; once all matching recordings are used, the newest recording repeats.
+func pickOutsideGenericExact(bucket []*models.Mock, req *sentRequest, refused map[any]struct{}, cache *genericOutsideCache, promotedMode int) *models.Mock {
+	if len(bucket) == 0 {
+		return nil
+	}
+	var lastUsed *models.Mock
+	for _, m := range bucket {
+		if m == nil {
+			continue
+		}
+		if _, skip := refused[genericRefusedKey(m)]; skip {
+			continue
+		}
+		if cache.isDeleted(m.Name) {
+			continue
+		}
+		if promotedMode != 0 {
+			prom := cache.isPromoted(m.Name)
+			if (promotedMode == 1 && prom) || (promotedMode == 2 && !prom) {
+				continue
+			}
+		}
+		if len(m.Noise) > 0 {
+			if !req.isRecorded(m.Spec.GenericRequests, util.NewNoiseChecker(m.Noise), false) {
+				continue
+			}
+		} else if !req.isRecorded(m.Spec.GenericRequests, nil, true) {
+			continue
+		}
+		if !cache.isUsed(m.Name) {
+			return m
+		}
+		lastUsed = m
+	}
+	return lastUsed
+}
+
+type genericOutsideNoticeSlot struct{}
+
+type outsideNoticeState struct {
+	mu          sync.Mutex
+	hasNotified bool
+	lastEpoch   uint64
+}
+
+func (s *outsideNoticeState) claim(epoch uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hasNotified && s.lastEpoch == epoch {
+		return false
+	}
+	s.hasNotified = true
+	s.lastEpoch = epoch
+	return true
+}
+
+type fallbackNoticeKey struct {
+	kind   uint8
+	store  any
+	epoch  uint64
+	cursor any
+}
+
+var genericFallbackNotice = struct {
+	mu   sync.Mutex
+	seen map[fallbackNoticeKey]struct{}
+}{
+	seen: make(map[fallbackNoticeKey]struct{}),
+}
+
+func pointerKey(v any) any {
+	if v == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(v)
+	if rv.IsValid() && rv.Kind() == reflect.Pointer {
+		return v
+	}
+	return nil
+}
+
+func claimFallbackOutsideNotice(db integrations.MockMemDb, epoch uint64) bool {
+	store := pointerKey(db)
+	key := fallbackNoticeKey{kind: 3, store: store, epoch: epoch}
+	if epoch != 0 {
+		key.kind = 1
+	} else if sv, ok := integrations.SequenceViewOf(db); ok && sv.Cursor != nil {
+		if ck := pointerKey(sv.Cursor); ck != nil {
+			key = fallbackNoticeKey{kind: 2, store: store, cursor: ck}
+		}
+	}
+	genericFallbackNotice.mu.Lock()
+	defer genericFallbackNotice.mu.Unlock()
+	if len(genericFallbackNotice.seen) >= 256 {
+		genericFallbackNotice.seen = make(map[fallbackNoticeKey]struct{})
+	}
+	if _, already := genericFallbackNotice.seen[key]; already {
+		return false
+	}
+	genericFallbackNotice.seen[key] = struct{}{}
+	return true
+}
+
+func outsideNoticeEpoch(db integrations.MockMemDb) uint64 {
+	if call := integrations.MarkCallRound(db); call.Read() {
+		if ep := call.Epoch(); ep != 0 {
+			return ep
+		}
+	}
+	if r, ok := db.(integrations.StagedStartupReader); ok {
+		if gen := r.StagedStartupGeneration(); gen != 0 {
+			return gen
+		}
+	}
+	return 0
+}
+
+// noteGenericOutsideServe emits ONE Info notice per test set the first time an
+// outside-of-test call is answered by the released selection under exact
+// matching, and logs every subsequent serve at Debug with the recording name.
+func noteGenericOutsideServe(logger *zap.Logger, db integrations.MockMemDb, mockName string) {
+	if logger == nil {
+		return
+	}
+	epoch := outsideNoticeEpoch(db)
+	var first bool
+	if kept, ok := integrations.Keep(db, genericOutsideNoticeSlot{}, func() any {
+		return &outsideNoticeState{}
+	}); ok {
+		first = kept.(*outsideNoticeState).claim(epoch)
+	} else {
+		first = claimFallbackOutsideNotice(db, epoch)
+	}
+	if first {
+		logger.Info("generic: call outside every test answered by released selection",
+			zap.String("mock", mockName))
+		return
+	}
+	logger.Debug("generic: call outside every test answered by released selection",
+		zap.String("mock", mockName))
+}
