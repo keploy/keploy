@@ -35,8 +35,8 @@ func piiCounterpartRealValueDiffMiss(mockName string) func() ([]models.Unmatched
 // that after an open test is served a PII-masked answer
 // (MockState.PIIMaskedRelaxed=true), the counterpart verdict keeps that test
 // green and lists any later changed call, while leaving tests without a masked
-// answer — and other tests in the same set, even across early simulation exits,
-// shared pool mock names, or late-settling in-flight calls — red as before.
+// answer -- and other tests in the same set, even across early simulation exits,
+// shared pool mock names, or late-settling in-flight calls -- red as before.
 func TestRunTestSet_CounterpartVerdictRespectsPerTestPIIMaskedRelaxed(t *testing.T) {
 	t.Setenv(provenswitch.Env, "")
 
@@ -505,8 +505,8 @@ func (d *injectPostLoopMissMultiDB) GetTestCaseResults(ctx context.Context, test
 }
 
 // TestLateAndEarlierSetCallsRespectPerTestPIIMaskedRelaxed verifies the
-// remaining two counterpart verdict gates — same-set late calls
-// (before_set_calls.go) and earlier-set late calls (earlier_set_calls.go) —
+// remaining two counterpart verdict gates -- same-set late calls
+// (before_set_calls.go) and earlier-set late calls (earlier_set_calls.go) --
 // plus gap-drain isolation, retry-cycle reset, and concurrent read/write race
 // safety on exactPlan.
 func TestLateAndEarlierSetCallsRespectPerTestPIIMaskedRelaxed(t *testing.T) {
@@ -603,6 +603,123 @@ func TestLateAndEarlierSetCallsRespectPerTestPIIMaskedRelaxed(t *testing.T) {
 		failing := ec.failing()
 		if len(failing) != 1 || failing[0].call.EarlierSetTest != "test-2" {
 			t.Fatalf("earlierSetCalls.failing() = %+v; want only test-2 failing (test-1 relaxed and listed)", failing)
+		}
+	})
+
+	t.Run("retry_passing_cycle0_relaxed_late_call_does_not_fail_cycle1_unmasked_pass", func(t *testing.T) {
+		// Cycle 0: test-1 consumes a PII-masked mock, passes, and leaves a
+		// before-response late call (MadeIn="test-1") in r.setCalls; test-2 fails,
+		// so RetryPassing triggers cycle 1 for passing test-1.
+		// Cycle 1: test-1 re-runs cleanly WITHOUT a PII-masked mock (clearing
+		// r.exact.piiRelaxed["test-1"]). At set end, failingBeforeResponseForPlan
+		// must NOT claim Cycle 0's relaxed late call into UnclaimedCalls (it must
+		// remain a notice in OutsideTestMisses).
+		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		h.replayer.config.RetryPassing = true
+		mPII := piiReplayMock("mock-pii-late-retry", map[string]string{
+			models.PIIMetadataKey:       "v1:deadbeef",
+			models.PIIFieldsMetadataKey: "body.email",
+		})
+		mOrder := httpPostAt("mock-order-late-retry", 1010, "http://orders.svc:8080/orders")
+		h.mocks.filtered = []*models.Mock{mPII, mOrder}
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-1": {
+				{Name: mPII.Name, Kind: string(models.HTTP)},
+				{Name: mOrder.Name, Kind: string(models.HTTP)},
+			},
+		})
+		var t1Runs, t2Runs atomic.Int32
+		h.replayer.hookImpl = &piiSimHooks{
+			prHooks: prHooks{
+				consumedFor: func() []models.MockState {
+					if t1Runs.Load() == 1 && t2Runs.Load() == 0 {
+						return []models.MockState{{Name: mPII.Name, Kind: models.HTTP, Usage: models.Deleted, IsFiltered: true, PIIMaskedRelaxed: true, PIIMaskedRelaxedTests: []string{"test-1"}}}
+					}
+					return nil
+				},
+			},
+			simulate: func(ctx context.Context, tc *models.TestCase, testSetID string) (interface{}, error) {
+				switch tc.Name {
+				case "test-1":
+					t1Runs.Add(1)
+					return &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`}, nil
+				case "test-2":
+					t2Runs.Add(1)
+					return &models.HTTPResp{StatusCode: 200, Body: `{"ok":false}`}, nil
+				}
+				return nil, nil
+			},
+		}
+		var errReads atomic.Int32
+		h.instr.mockErrorsFor = func() ([]models.UnmatchedCall, error) {
+			// Read 1: startup; Read 2: test-1 cycle 0 (none); Read 3: test-2 cycle 0
+			// delivers a late before-response call made in test-1 during cycle 0.
+			if errReads.Add(1) == 3 {
+				baseCalls, _ := piiCounterpartRealValueDiffMiss(mOrder.Name)()
+				late := baseCalls[0]
+				late.Late = true
+				late.MadeIn = "test-1"
+				late.At = time.Now().UTC().Add(-time.Second)
+				late.ArrivalAt = true
+				return []models.UnmatchedCall{late}, nil
+			}
+			return nil, nil
+		}
+
+		_ = h.run(t)
+		if t1Runs.Load() < 2 {
+			t.Fatalf("t1Runs=%d; expected RetryPassing to re-run passing test-1 in cycle 1", t1Runs.Load())
+		}
+		if len(h.report.report.UnclaimedCalls) != 0 {
+			t.Fatalf("UnclaimedCalls = %+v; want 0 (Cycle-0 PII-relaxed late call must not be claimed as failing after Cycle-1 clear)", h.report.report.UnclaimedCalls)
+		}
+		if len(h.report.report.OutsideTestMisses) != 1 {
+			t.Fatalf("OutsideTestMisses = %+v; want 1 notice preserved for Cycle-0 relaxed late call", h.report.report.OutsideTestMisses)
+		}
+	})
+
+	t.Run("older_agent_fallback_blocks_other_tests_exclusive_mock", func(t *testing.T) {
+		p := &exactPlan{
+			owned: map[string][]string{
+				"test-1": {"mock-t1-only"},
+				"test-2": {"mock-t2-only"},
+			},
+			ownedSet: map[string]map[string]bool{
+				"test-1": {"mock-t1-only": true},
+				"test-2": {"mock-t2-only": true},
+			},
+		}
+		// Older agent omits PIIMaskedRelaxedTests: test-1's exclusive mock drained
+		// while test-2 is active must NOT relax test-2, whereas an unowned pool
+		// mock still relaxes test-2.
+		p.notePIIMaskedRelaxed("test-2", []models.MockState{{Name: "mock-t1-only", PIIMaskedRelaxed: true}})
+		if p.isPIIMaskedRelaxed("test-2") {
+			t.Fatal("older-agent fallback must not relax test-2 from a mock exclusively owned by test-1")
+		}
+		p.notePIIMaskedRelaxed("test-2", []models.MockState{{Name: "mock-shared-pool", PIIMaskedRelaxed: true}})
+		if !p.isPIIMaskedRelaxed("test-2") {
+			t.Fatal("older-agent fallback must still relax test-2 from an unowned pool mock")
+		}
+	})
+
+	t.Run("proven_on_parity_preserved", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "1")
+		p := &exactPlan{
+			owned:    map[string][]string{"test-1": {m1.Name}},
+			ownedSet: map[string]map[string]bool{"test-1": {m1.Name: true}},
+		}
+		p.notePIIMaskedRelaxed("test-1", []models.MockState{{Name: "mock-pii", PIIMaskedRelaxed: true, PIIMaskedRelaxedTests: []string{"test-1"}}})
+		if !p.isPIIMaskedRelaxed("test-1") {
+			t.Fatal("expected exactPlan PII-masked relaxation state to work under KEPLOY_PROVEN=1")
+		}
+		c1List, _ := piiCounterpartRealValueDiffMiss(m1.Name)()
+		c2List, _ := piiCounterpartRealValueDiffMiss(m2.Name)()
+		if got := recordedValueMismatchCountForTest(p, "test-1", c1List, nil, lookup); got != 0 {
+			t.Fatalf("recordedValueMismatchCountForTest under KEPLOY_PROVEN=1 = %d; want 0 for relaxed test", got)
+		}
+		if got := recordedValueMismatchCountForTest(p, "test-2", c2List, nil, lookup); got != 0 {
+			t.Fatalf("unowned test-2 count = %d; want 0", got)
 		}
 	})
 

@@ -4851,6 +4851,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// its request is sent, so that a drain after the request (the
 			// transport-reset re-send gate, retryResetOnce) holds the request's
 			// consumption alone; it is the test case's, read with the rest.
+			if r.exact.isPIIMaskedRelaxed(testCase.Name) {
+				cutoff, unc := r.agentTime(time.Now().UTC())
+				r.setCalls.markPIIMaskedRelaxedFor(testCase.Name, cutoff.Add(-unc))
+			}
 			r.exact.clearPIIMaskedRelaxed(testCase.Name)
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, testCase.Name)
 			notePIIMaskedConsumed(answeredInGap)
@@ -6149,6 +6153,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				return r.serveExactPool(runTestSetCtx, r.exact, nextExactTest(rest, nil, nil, refusedTests))
 			}
 			// Exact serving: as the main loop reads what the gap answered.
+			if r.exact.isPIIMaskedRelaxed(tc.Name) {
+				cutoff, unc := r.agentTime(time.Now().UTC())
+				r.setCalls.markPIIMaskedRelaxedFor(tc.Name, cutoff.Add(-unc))
+			}
 			r.exact.clearPIIMaskedRelaxed(tc.Name)
 			answeredInGap, gapReadErr := r.drainAnsweredInGap(runTestSetCtx, r.exact, tc.Name)
 			notePIIMaskedConsumed(answeredInGap)

@@ -204,6 +204,28 @@ func (p *exactPlan) markPIIMaskedRelaxedTests(tests []string) {
 	p.piiRelaxedMu.Unlock()
 }
 
+// isOwnedExclusivelyByOtherTest reports whether mockName is owned by a test
+// other than test (and not by test itself) in this plan's mapping.
+func (p *exactPlan) isOwnedExclusivelyByOtherTest(test, mockName string) bool {
+	if p == nil || mockName == "" || p.isOwnedByTest(test, mockName) {
+		return false
+	}
+	if len(p.ownedSet) > 0 {
+		for other, set := range p.ownedSet {
+			if other != test && set[mockName] {
+				return true
+			}
+		}
+		return false
+	}
+	for other, names := range p.owned {
+		if other != test && slices.Contains(names, mockName) {
+			return true
+		}
+	}
+	return false
+}
+
 // notePIIMaskedRelaxed records which test(s) consumed an answer carrying
 // PII-masked values (MockState.PIIMaskedRelaxed), so the counterpart gate keeps
 // only those tests green and lists any later changed call instead of turning
@@ -222,7 +244,7 @@ func (p *exactPlan) notePIIMaskedRelaxed(test string, states []models.MockState)
 			p.markPIIMaskedRelaxedTests(st.PIIMaskedRelaxedTests)
 			continue
 		}
-		if test != "" {
+		if test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
 			p.markPIIMaskedRelaxedTests([]string{test})
 		}
 	}

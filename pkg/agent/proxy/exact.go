@@ -1811,11 +1811,6 @@ func unionTestNames(existing, added []string) []string {
 	if len(added) == 0 {
 		return existing
 	}
-	if len(existing) == 0 {
-		out := make([]string, len(added))
-		copy(out, added)
-		return out
-	}
 	out := make([]string, len(existing), len(existing)+len(added))
 	copy(out, existing)
 	for _, name := range added {
@@ -1823,6 +1818,9 @@ func unionTestNames(existing, added []string) []string {
 			continue
 		}
 		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
