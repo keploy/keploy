@@ -236,6 +236,117 @@ func contentLengthValue(v string) (int, error) {
 	return int(n), nil
 }
 
+// headScanner incrementally locates the governing HTTP/1 header section in a
+// growing byte buffer in strictly O(N) total work across all reads, while
+// enforcing a maximum header section size (maxBytes). Leading empty lines
+// before requests (skipLeadingEmpty) and interim 1xx responses
+// (skipInterim1xx) are controlled independently so single-section response
+// readers (such as Expect: 100-continue inspection) never skip leading blank
+// lines or collapse 1xx interims.
+type headScanner struct {
+	skipLeadingEmpty bool // true for requests (RFC 9112 §2.2 leading CRLF)
+	skipInterim1xx   bool // true for final-response framing (skip 1xx interims)
+	pos              int  // start of the current header section within msg
+	leadingDone      bool // leading empty lines before a request have been skipped
+	scanFrom         int  // next byte index in msg not yet scanned for '\n'
+	startLineSeen    bool
+}
+
+func newRequestHeadScanner() headScanner {
+	return headScanner{skipLeadingEmpty: true}
+}
+
+func newResponseHeadScanner() headScanner {
+	return headScanner{skipInterim1xx: true}
+}
+
+func newSingleSectionHeadScanner() headScanner {
+	return headScanner{}
+}
+
+func (s *headScanner) advance(msg []byte, maxBytes int) (head []byte, bodyStart int, status int, ok bool, err error) {
+	if s.skipLeadingEmpty && !s.leadingDone {
+		s.pos += emptyLinesBefore(msg[s.pos:])
+		if s.pos < len(msg) {
+			// emptyLinesBefore strips all leading '\r' and '\n', so msg[s.pos]
+			// is guaranteed to be the first byte of the request line.
+			s.leadingDone = true
+			s.scanFrom = s.pos
+		} else {
+			if maxBytes > 0 && len(msg) > maxBytes {
+				return nil, 0, 0, false, fmt.Errorf("%w (%d bytes; set KEPLOY_HTTP_MAX_HEADER_BYTES to raise)", pUtil.ErrHTTPHeaderTooLarge, maxBytes)
+			}
+			return nil, 0, 0, false, nil
+		}
+	}
+
+	for {
+		if s.scanFrom < s.pos {
+			s.scanFrom = s.pos
+		}
+		// Back up by at most 2 bytes (the '\n' at the end of the previous line
+		// plus an optional '\r') so a blank line split across reads ("\n" + "\r\n",
+		// "\n\r" + "\n", or "\n" + "\n") is never missed.
+		searchStart := s.scanFrom
+		if s.startLineSeen && searchStart > s.pos {
+			if searchStart >= s.pos+2 {
+				searchStart -= 2
+			} else {
+				searchStart = s.pos
+			}
+		}
+
+		end := -1
+		i := bytes.IndexByte(msg[searchStart:], '\n')
+		for i >= 0 {
+			nl := searchStart + i
+			s.startLineSeen = true
+			rest := msg[nl+1:]
+			if len(rest) > 0 && rest[0] == '\n' {
+				end = nl + 2
+				break
+			}
+			if len(rest) > 1 && rest[0] == '\r' && rest[1] == '\n' {
+				end = nl + 3
+				break
+			}
+			j := bytes.IndexByte(rest, '\n')
+			if j < 0 {
+				break
+			}
+			searchStart = nl + 1
+			i = j
+		}
+
+		if end < 0 {
+			s.scanFrom = len(msg)
+			// Bound total header bytes (including leading empty lines on requests
+			// and interim 1xx sections on responses).
+			if maxBytes > 0 && len(msg) > maxBytes {
+				return nil, 0, 0, false, fmt.Errorf("%w (%d bytes; set KEPLOY_HTTP_MAX_HEADER_BYTES to raise)", pUtil.ErrHTTPHeaderTooLarge, maxBytes)
+			}
+			return nil, 0, 0, false, nil
+		}
+
+		if maxBytes > 0 && end > maxBytes {
+			return nil, 0, 0, false, fmt.Errorf("%w (%d bytes; set KEPLOY_HTTP_MAX_HEADER_BYTES to raise)", pUtil.ErrHTTPHeaderTooLarge, maxBytes)
+		}
+
+		head, bodyStart = msg[s.pos:end], end
+		if !s.skipInterim1xx {
+			return head, bodyStart, 0, true, nil
+		}
+		status = responseStatus(head)
+		if pUtil.IsInterimStatus(status) {
+			s.pos = bodyStart
+			s.scanFrom = bodyStart
+			s.startLineSeen = false
+			continue
+		}
+		return head, bodyStart, status, true, nil
+	}
+}
+
 // messageHead finds the header section that governs msg's body: the request's
 // own, or for a response the first one that is not an interim 1xx response (a
 // 103 Early Hints or an unsolicited 100 Continue can precede the final response
