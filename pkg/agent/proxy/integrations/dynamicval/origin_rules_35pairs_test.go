@@ -2806,9 +2806,31 @@ func TestEpochNumbers10And13Digits_AnyFieldName_AndSmallHardening(t *testing.T) 
 func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 	recAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
-	knownVal := "known-carried-id-0001"
-	isKnown := func(v string) bool { return v == knownVal }
-	baseOpts := Options{RecordedAt: recAt, Now: now, IsKnownValue: isKnown, IsKnownRecordedValue: isKnown}
+
+	// Build a populated origin index holding prior recorded answers plus the
+	// recorded outgoing call scalar/tokens so every row runs with a real index
+	// (FromOutside, InRecordedSet, and AnsweredBefore wired).
+	buildFilledOpts := func(rec string) Options {
+		ks := NewKnownSet()
+		ans := NewKnownSet()
+		ans.AddAnswerTokensFromText(`{"tenant":"acme","id":"known-carried-id-0001","role":"member"}`)
+		ks.MergeMockOriginAtStream(nil, ans, recAt.Add(-2*time.Second).UnixNano(), recAt.Add(-time.Second).UnixNano(), false)
+		if rec != "" {
+			req := NewKnownSet()
+			req.AddRequestScalar(rec)
+			req.AddRequestTokensFromText(rec)
+			ks.MergeMockOriginAtStream(req, nil, recAt.UnixNano(), recAt.Add(5*time.Millisecond).UnixNano(), false)
+		}
+		ks.Freeze()
+		return Options{
+			RecordedAt:           recAt,
+			Now:                  now,
+			IsKnownValue:         ks.FromOutside,
+			IsKnownRecordedValue: ks.InRecordedSet,
+			WasAnsweredBefore:    ks.AnsweredBefore,
+		}
+	}
+	baseOpts := buildFilledOpts("")
 
 	// Pairs that cannot be app-made MUST return VerdictDifferent across all parsers.
 	diffRows := []struct {
@@ -2818,7 +2840,8 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		live  string
 	}{
 		{"currency_usd", "price", "US$100.00", "US$250.00"},
-		{"currency_eur", "price", "€10.50", "€20.50"},
+		{"currency_eur", "price", "\u20ac10.50", "\u20ac20.50"},
+		{"currency_inr", "price", "\u20b9100.00", "\u20b9250.00"},
 		{"region_gcp", "region", "us-east1", "us-west1"},
 		{"region_aws", "region", "us-east-1", "us-west-2"},
 		{"region_prod", "region", "us-east1-prod", "us-west2-prod"},
@@ -2834,16 +2857,24 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		{"word_vs_number_wrong", "sku", "SKU-0119", "SKU-WRONG"},
 		{"word_vs_number_diff", "sku", "SKU-0000", "SKU-DIFF"},
 		{"word_vs_number_bad", "sku", "SKU-0119", "SKU-BAD"},
+		{"word_vs_number_wrong_1234", "sku", "SKU-WRONG", "SKU-1234"},
+		{"word_vs_number_diff_1234", "sku", "SKU-DIFF", "SKU-1234"},
+		{"word_vs_number_bad_1234", "sku", "SKU-BAD", "SKU-1234"},
 		{"comma_numbers", "ids", "1,1,2", "1,2,2"},
+		{"comma_numbers_len_diff", "ids", "1,1,2", "1,2"},
+		{"comma_numbers_elem_diff", "ids", "1,2,3", "1,2,4"},
 	}
 	for _, tc := range diffRows {
-		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, buildFilledOpts(tc.rec))
 		require.Equal(t, VerdictDifferent, v, "%s (%q vs %q) got %s (%q), want VerdictDifferent", tc.name, tc.rec, tc.live, v, reason)
+		vRev, _, reasonRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, buildFilledOpts(tc.live))
+		require.Equal(t, v, vRev, "%s reverse (%q vs %q) got %s (%q), want %s", tc.name, tc.live, tc.rec, vRev, reasonRev, v)
 	}
 
 	// Everything numbered (a new number from the app is normal), named-month
-	// dates, random prefixed hex/base36/nanoid IDs, and multi-segment entity
-	// codes MUST stay VerdictUnclear (never refused).
+	// dates, calendar partition names, masked tokens, comma-separated number
+	// permutations, random prefixed hex/base36/nanoid IDs, and multi-segment
+	// entity codes MUST stay VerdictUnclear (never refused).
 	unclearKeep := []struct {
 		name  string
 		field string
@@ -2861,14 +2892,25 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		{"numbered_order_delim_letter", "order_id", "order-1001-a", "order-1002-b"},
 		{"numbered_order_concat", "order_no", "ORDER1000001", "ORDER1000002"},
 		{"numbered_version_4digit", "id", "v1001", "v1002"},
+		{"numbered_prefix_uuid", "key", "ord1_550e8400-e29b-41d4-a716-446655440001", "ord2_9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
 		{"named_month_date_dmy", "date", "31-Dec-2026", "01-Jan-2027"},
 		{"named_month_date_ymd", "date", "2026-Dec-31", "2027-Jan-01"},
+		{"calendar_events_ym", "table", "events_2026_01", "events_2026_02"},
+		{"calendar_year_month", "period", "2026-01", "2026-02"},
+		{"masked_card_last4", "card", "****1234", "****5678"},
+		{"masked_api_token", "token_hint", "sk_live_****1234", "sk_live_****5678"},
+		{"comma_numbers_perm_3", "ids", "1,2,3", "3,2,1"},
+		{"comma_numbers_perm_dups", "ids", "1,1,2", "2,1,1"},
+		{"comma_numbers_perm_loc_ids", "location_ids", "10021065,237774", "237774,10021065"},
 		{"date_prefixed_hex", "key", "2026-12-23-aabbcc", "2026-12-24-ddeeff"},
 		{"date_prefixed_base36", "key", "20261223_xkmpqr", "20261224_wtrbnv"},
 		{"counter_prefixed_base36", "key", "1001-xkmpqr", "1002-wtrbnv"},
 		{"haikunator_random_name", "name", "happy-tiger-4821", "calm-fox-9103"},
 		{"prefixed_hex_digits_vs_letters", "req_id", "req_123456", "req_abcdef"},
 		{"prefixed_short_hex_cafe", "job_id", "job-4821", "job-cafe"},
+		{"prefixed_upper_hex_cafe", "job_id", "JOB-4821", "JOB-CAFE"},
+		{"prefixed_upper_hex_abcdef", "req_id", "REQ_123456", "REQ_ABCDEF"},
+		{"prefixed_upper_hex_beef", "txn_id", "TXN-BEEF", "TXN-1234"},
 		{"prefixed_base36_digits_vs_letters", "ord_id", "ord_049281", "ord_xkmpqr"},
 		{"prefixed_pod_digits_vs_letters", "pod", "pod-12345", "pod-xkpmr"},
 		{"region_prefixed_random_suffix", "node", "us-east1-xkmpqr", "us-east1-wtrbnv"},
@@ -2880,18 +2922,22 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		{"dotted_non_event", "target", "order.v1.created", "order.v2.created"},
 	}
 	for _, tc := range unclearKeep {
-		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, buildFilledOpts(tc.rec))
 		require.Equal(t, VerdictUnclear, v, "%s (%q vs %q) got %s (%q), want VerdictUnclear", tc.name, tc.rec, tc.live, v, reason)
+		vRev, _, reasonRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, buildFilledOpts(tc.live))
+		require.Equal(t, v, vRev, "%s reverse (%q vs %q) got %s (%q), want %s", tc.name, tc.live, tc.rec, vRev, reasonRev, v)
 	}
 
-	// Genuine app-made dynamic shapes (short IDs, prefix_<random>, prefix-<random>,
-	// hashes, epoch millis) MUST remain VerdictDynamic (never refused).
+	// Genuine app-made dynamic shapes (short IDs, equal-prefix UUIDs,
+	// prefix_<random>, prefix-<random>, hashes, epoch millis) must not be
+	// refused (stay VerdictAppMinted or VerdictUnclear).
 	dynamicKeep := []struct {
 		name  string
 		field string
 		rec   string
 		live  string
 	}{
+		{"equal_prefix_uuid", "key", "user_550e8400-e29b-41d4-a716-446655440001", "user_9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"},
 		{"payu_hash_field", "hash", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"},
 		{"ord_dash_millis", "order_no", "ORD-1766570400123", "ORD-1766570405999"},
 		{"ord_concat_millis", "order_no", "ORD1766570400123", "ORD1766570405999"},
@@ -2902,9 +2948,29 @@ func TestDynamicVal_StaticEntityAndTableRows(t *testing.T) {
 		{"prefix_dash_random", "id", "req-V1StGXR", "req-k9Lm2Qp"},
 	}
 	for _, tc := range dynamicKeep {
-		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, baseOpts)
+		v, _, reason := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, buildFilledOpts(tc.rec))
 		require.NotEqual(t, VerdictDifferent, v, "%s (%q vs %q) must NOT be refused (got %s reason=%q)", tc.name, tc.rec, tc.live, v, reason)
+		vRev, _, reasonRev := MatchFieldValueVerdict(tc.field, tc.live, tc.rec, buildFilledOpts(tc.live))
+		require.Equal(t, v, vRev, "%s reverse (%q vs %q) got %s (%q), want %s", tc.name, tc.live, tc.rec, vRev, reasonRev, v)
 	}
+
+	// An outside-origin element inside a comma-separated number permutation
+	// still triggers VerdictDifferent in both directions.
+	ksOutPerm := NewKnownSet()
+	ksOutPerm.AddAnswer("10021065")
+	ksOutPerm.AddRequestTokensFromText("10021065,237774")
+	ksOutPerm.Freeze()
+	outPermOpts := Options{
+		RecordedAt:           recAt,
+		Now:                  now,
+		IsKnownValue:         ksOutPerm.FromOutside,
+		IsKnownRecordedValue: ksOutPerm.InRecordedSet,
+		WasAnsweredBefore:    ksOutPerm.AnsweredBefore,
+	}
+	vOutPerm, _, _ := MatchFieldValueVerdict("location_ids", "10021065,237774", "237774,10021065", outPermOpts)
+	require.Equal(t, VerdictDifferent, vOutPerm, "outside-origin comma-separated number swap must stay VerdictDifferent")
+	vOutPermRev, _, _ := MatchFieldValueVerdict("location_ids", "237774,10021065", "10021065,237774", outPermOpts)
+	require.Equal(t, VerdictDifferent, vOutPermRev, "outside-origin comma-separated number swap reverse must stay VerdictDifferent")
 
 	// 2,000 random nanoid(21) + 2,000 random base64url(22) pairs: ZERO VerdictDifferent.
 	const nanoidAlpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"

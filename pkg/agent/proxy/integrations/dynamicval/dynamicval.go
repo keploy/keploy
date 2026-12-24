@@ -35,6 +35,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -5176,12 +5177,14 @@ func isCurrencyAmount(s string) bool {
 	switch {
 	case strings.HasPrefix(rest, "$"):
 		rest = rest[1:]
-	case strings.HasPrefix(rest, "€"):
-		rest = rest[len("€"):]
-	case strings.HasPrefix(rest, "£"):
-		rest = rest[len("£"):]
-	case strings.HasPrefix(rest, "¥"):
-		rest = rest[len("¥"):]
+	case strings.HasPrefix(rest, "\u20ac"):
+		rest = rest[len("\u20ac"):]
+	case strings.HasPrefix(rest, "\u00a3"):
+		rest = rest[len("\u00a3"):]
+	case strings.HasPrefix(rest, "\u00a5"):
+		rest = rest[len("\u00a5"):]
+	case strings.HasPrefix(rest, "\u20b9"):
+		rest = rest[len("\u20b9"):]
 	default:
 		return false
 	}
@@ -5204,25 +5207,49 @@ func isCommaSeparatedShortNumbers(s string) bool {
 	return true
 }
 
+func isCommaSeparatedShortNumbersPermutation(a, b string) bool {
+	if !isCommaSeparatedShortNumbers(a) || !isCommaSeparatedShortNumbers(b) {
+		return false
+	}
+	aParts := strings.Split(a, ",")
+	bParts := strings.Split(b, ",")
+	if len(aParts) != len(bParts) {
+		return false
+	}
+	slices.Sort(aParts)
+	slices.Sort(bParts)
+	return slices.Equal(aParts, bParts)
+}
+
+func isDifferentCommaSeparatedShortNumbersPair(a, b string) bool {
+	if !isCommaSeparatedShortNumbers(a) || !isCommaSeparatedShortNumbers(b) {
+		return false
+	}
+	return !isCommaSeparatedShortNumbersPermutation(a, b)
+}
+
 // isStaticDelimitedWord matches a real vowel-bearing ASCII word (2..24
 // letters, uniform lower/upper or TitleCase, consonant cluster <= 4) while
 // rejecting vowel-less random base36/nanoid strings (e.g. "xkmpqr", "xkpmr")
-// and lowercase pure-hex random strings >= 4 chars (e.g. "abcdef", "cafe").
+// and pure-hex random strings >= 4 chars in either case (e.g. "abcdef",
+// "cafe", "ABCDEF", "CAFE").
 func isStaticDelimitedWord(s string) bool {
 	if len(s) < 2 || len(s) > 24 || !isPlainAlphaWord(s) {
 		return false
 	}
-	// Reject lowercase pure-hex strings of length >= 4 (short hex IDs such as
-	// "req_123456" vs "req_abcdef" or "job-4821" vs "job-cafe").
+	// Reject pure-hex strings of length >= 4 in either case (short hex IDs
+	// such as "req_123456" vs "req_abcdef", "REQ_123456" vs "REQ_ABCDEF",
+	// "job-4821" vs "job-cafe", or "JOB-4821" vs "JOB-CAFE").
 	if len(s) >= 4 {
-		allLowerHex := true
+		allHexLetters := true
 		for i := 0; i < len(s); i++ {
-			if s[i] < 'a' || s[i] > 'f' {
-				allLowerHex = false
+			c := s[i]
+			if (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+				allHexLetters = false
 				break
 			}
 		}
-		if allLowerHex {
+		if allHexLetters {
 			return false
 		}
 	}
@@ -5398,7 +5425,7 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 	if isFiscalQuarter(recVal) && isFiscalQuarter(liveVal) {
 		return true
 	}
-	if isCommaSeparatedShortNumbers(recVal) && isCommaSeparatedShortNumbers(liveVal) {
+	if isDifferentCommaSeparatedShortNumbersPair(recVal, liveVal) {
 		return true
 	}
 	if isPlainWordWithUUIDSuffixPair(recVal, liveVal) {
@@ -5413,8 +5440,11 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	}
 	// When both values split into the same number of delimited pieces, compare
 	// piece by piece so swapped known IDs (e.g. follow:A:B vs follow:B:A) are
-	// detected even when both token sets are equal. Use set comparison when
-	// piece counts differ or when differing pieces contain nested encodings.
+	// detected even when both token sets are equal. For pure permutations of
+	// comma-separated short numbers (e.g. map-ordered "10021065,237774" vs
+	// "237774,10021065"), only outside-origin pieces trigger a refusal so
+	// elements indexed from the recorded request itself do not false-refuse.
+	commaNumPerm := isCommaSeparatedShortNumbersPermutation(recVal, liveVal)
 	recPieces := splitKeyPieces(recVal)
 	livePieces := splitKeyPieces(liveVal)
 	if len(recPieces) >= 2 && len(recPieces) == len(livePieces) {
@@ -5426,8 +5456,14 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			if len(rp) <= MaxJWTLen && isKnownRec(opts, rp) {
 				return true
 			}
-			if len(lp) <= MaxJWTLen && isKnownLive(opts, lp) {
-				return true
+			if len(lp) <= MaxJWTLen {
+				if commaNumPerm {
+					if isKnownRec(opts, lp) {
+						return true
+					}
+				} else if isKnownLive(opts, lp) {
+					return true
+				}
 			}
 		}
 	}
