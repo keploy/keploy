@@ -30,10 +30,14 @@ func TestAGenericMissLogsNoLiveByteTheReportDoesNotShow(t *testing.T) {
 		live  []byte
 		want  string // the live bytes no line may show, nor six of them
 	}{
-		{"a live token at a buffer the per-test recording redacted",
-			[]*models.Mock{tokenMock("mock-token", true, "OK-USER-42", 0, "")}, []byte(liveToken), liveToken},
-		{"a live token at a buffer the session recording redacted",
-			[]*models.Mock{tokenMock("mock-token", false, "OK-USER-42", 0, "")}, []byte(liveToken), liveToken},
+		{"a live token at a buffer the per-test recording redacted (wrong-length token forces miss)",
+			[]*models.Mock{
+				tokenMock("mock-token-1", true, "OK-USER-42", 0, ""),
+			}, []byte(liveToken + "EXTRA"), liveToken},
+		{"a live token at a buffer the session recording redacted (wrong-length token forces miss)",
+			[]*models.Mock{
+				tokenMock("mock-token-1", false, "OK-USER-42", 0, ""),
+			}, []byte(liveToken + "EXTRA"), liveToken},
 		{"a token prefixed by a command, the recording redacting the buffer",
 			[]*models.Mock{tokenMock("mock-token", true, "OK-USER-42", 0, "")}, []byte("AUTH " + liveToken), liveToken},
 		{"a buffer no recording redacted",

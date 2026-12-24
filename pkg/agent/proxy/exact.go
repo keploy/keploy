@@ -5469,6 +5469,22 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			// Keep StagingGeneration stable across outside-test keeping uses.
 			return exactPass, nil, func() { m.bumpConsumed(mk.Kind) }
 		}
+		if v.test == "" && !windowed && mk.IsProtocolPhase() && mk != nil && mk.Name != "" {
+			if st := m.outsideNow(); st != nil {
+				name := mk.Name
+				commit := func(_ bool) bool {
+					if _, was := st.keptBetween.LoadOrStore(name, true); !was {
+						st.keptBetweenN.Add(1)
+					}
+					return false
+				}
+				if commitOut != nil {
+					*commitOut = commit
+				} else {
+					commit(false)
+				}
+			}
+		}
 		return exactPass, nil, nil
 	}
 	// A data-plane recording consumed through a delete door with no test
