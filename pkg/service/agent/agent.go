@@ -112,6 +112,11 @@ type Agent struct {
 	// (latchCounting): a count lost later is a read that cannot vouch for
 	// every miss, never a return to reads that do not settle.
 	countsCalls atomic.Bool
+	// exactMatchingMu serializes Proxy.SetExactMatching, Agent.exactMatching,
+	// and pool publication in stageMocks so concurrent staging calls cannot
+	// desync Agent vs Proxy, apply stale rollbacks, or run out-of-order disarms.
+	exactMatchingMu sync.Mutex
+	exactMatching   atomic.Bool
 	// readLosses is the agent's count of its capture losses at the last read
 	// of a test's misses settled with the switch off (lostSinceLastRead).
 	readLosses atomic.Uint64
@@ -3024,6 +3029,31 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 				a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys)
 			}
 		}()
+	}
+	if em, ok := a.Proxy.(coreAgent.ExactMatchingSetter); ok {
+		// Hold exactMatchingMu across arm -> pool publish -> rollback/disarm so
+		// concurrent staging calls are strictly serialized with the proxy pool.
+		// Because defers execute LIFO, the rollback/disarm defer runs before
+		// Unlock.
+		a.exactMatchingMu.Lock()
+		defer a.exactMatchingMu.Unlock()
+		if params.ExactMatching && provenswitch.ExactMatching() {
+			prev := em.SetExactMatching(true)
+			a.exactMatching.Store(true)
+			defer func() {
+				if retErr != nil {
+					em.SetExactMatching(prev)
+					a.exactMatching.Store(prev)
+				}
+			}()
+		} else if params.StagesSet() || params.ExactStaging {
+			defer func() {
+				if retErr == nil {
+					em.SetExactMatching(false)
+					a.exactMatching.Store(false)
+				}
+			}()
+		}
 	}
 	if params.StagesSet() || params.ExactStaging {
 		if ew, ok := a.Proxy.(coreAgent.ExplicitWorkerStartupSetter); ok {

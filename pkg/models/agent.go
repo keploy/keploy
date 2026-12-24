@@ -867,6 +867,11 @@ type MockFilterParams struct {
 	// only the reusable tier. Without it an empty mapping means "none
 	// supplied", which leaves the whole pool armed.
 	ExactMapping bool `json:"exactMapping,omitempty"`
+	// ExactMatching arms strict exact matching on the proxy's mock store
+	// without installing a single-worker exactView, so keploy mock replay
+	// enforces strict matching across all parsers while keeping its own
+	// pool, scope, and parallel-worker lifecycle intact.
+	ExactMatching bool `json:"exactMatching,omitempty"`
 	// FirstRecordedTestStart is the request time of the EARLIEST RECORDED test
 	// in the set being staged, which the replayer knows because it loads test
 	// cases sorted by request timestamp. The agent seeds the manager's

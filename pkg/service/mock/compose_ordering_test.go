@@ -151,6 +151,8 @@ type composeInstr struct {
 	healthHits int
 	// stored is every mock StoreMocks was sent.
 	stored []*models.Mock
+	// stagedParams is every MockFilterParams UpdateMockParams was sent.
+	stagedParams []models.MockFilterParams
 }
 
 func newInstr(t *testing.T, lifetime agentLifetime, runBlocks bool, runResult models.AppError) *composeInstr {
@@ -343,8 +345,11 @@ func (f *composeInstr) StoreMocks(_ context.Context, filtered, unfiltered []*mod
 	return nil
 }
 
-func (f *composeInstr) UpdateMockParams(context.Context, models.MockFilterParams) error {
+func (f *composeInstr) UpdateMockParams(_ context.Context, p models.MockFilterParams) error {
 	f.record("stage")
+	f.mu.Lock()
+	f.stagedParams = append(f.stagedParams, p)
+	f.mu.Unlock()
 	return nil
 }
 func (f *composeInstr) GetConsumedMocks(context.Context) ([]models.MockState, error) {

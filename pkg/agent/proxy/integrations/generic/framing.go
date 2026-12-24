@@ -242,7 +242,7 @@ func newPrefixTrackerFromDb(mockDb integrations.MockMemDb) *prefixTracker {
 	if err != nil || len(mocks) == 0 {
 		return &prefixTracker{}
 	}
-	exact := integrations.ExactServing(mockDb)
+	exact := integrations.ExactMatching(mockDb)
 	return newPrefixTracker(mocks, exact)
 }
 

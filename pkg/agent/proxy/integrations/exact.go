@@ -25,6 +25,28 @@ func ExactServing(db MockMemDb) bool {
 	return ok && es.ExactServing()
 }
 
+// ExactMatchingReader is an optional MockMemDb capability: a store that can
+// enforce exact request matching (refusing fuzzy or similarity fallbacks)
+// even when no per-test exact view is armed (for example during keploy mock
+// replay). Unlike ExactServing, ExactMatching does not imply an exact view is
+// installed, so callers that rely on exact-view consumption semantics,
+// pass-through scoping, or staging-generation caching keep checking
+// ExactServing.
+type ExactMatchingReader interface {
+	ExactMatchingArmed() bool
+}
+
+// ExactMatching reports whether db enforces exact request matching now, either
+// because an exact view is armed (ExactServing) or because exact matching was
+// explicitly armed on the store (ExactMatchingReader).
+func ExactMatching(db MockMemDb) bool {
+	if ExactServing(db) {
+		return true
+	}
+	em, ok := db.(ExactMatchingReader)
+	return ok && em.ExactMatchingArmed()
+}
+
 // ConsumeRefused reports whether MarkMockAsUsed's false for the mock named
 // name is a refusal: the mock may not answer, and the parser matches again
 // against what the store shows now, or misses.

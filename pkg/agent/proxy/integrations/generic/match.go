@@ -71,7 +71,7 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 				logger.Debug("Unfiltered Mocks", zap.String(fmt.Sprintf("Mock[%d]", i), mock.Name), zap.Int64("sortOrder", mock.TestModeInfo.SortOrder))
 			}
 
-			exact := integrations.ExactServing(mockDb)
+			exact := integrations.ExactMatching(mockDb)
 			index := findExactMatch(filteredMocks, reqBuff, exact)
 
 			if index == -1 && !exact {
@@ -252,7 +252,7 @@ func buildGenericMismatchReport(ctx context.Context, reqBuffs [][]byte, mockDb i
 		// Under exact serving no similarity serves (fuzzyMatch): the
 		// thresholds would tell a near-miss it should have been answered.
 		served := "thresholds: 0.9 per-test, 0.4 session"
-		if integrations.ExactServing(mockDb) {
+		if integrations.ExactMatching(mockDb) {
 			served = "exact serving answers only an identical exchange"
 		}
 		b = b.WithClosest(genericMocks[bestIdx].Name, nil).

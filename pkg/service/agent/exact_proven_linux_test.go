@@ -69,6 +69,11 @@ func (p *servingProxy) ServeExactPool(key string, names []string) error {
 	p.mm.ServeExactPool(key, names)
 	return nil
 }
+func (p *servingProxy) SetExactMatching(on bool) bool { return p.mm.SetExactMatching(on) }
+func (p *servingProxy) Mock(_ context.Context, _ models.OutgoingOptions) error {
+	p.mm.ResetForReplaySession()
+	return nil
+}
 func (p *servingProxy) ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error {
 	p.mm.ServeExactPool(key, names, ahead...)
 	return nil

@@ -54,7 +54,11 @@ import (
 // sentinel, which opens no window: the pool a begin always staged, and for a
 // test recorded with no call, the reusable tier only.
 func (a *Agent) stageScope(ctx context.Context, names []string, open bool) error {
-	params := models.MockFilterParams{AfterTime: models.BaseTime, BeforeTime: time.Now()}
+	params := models.MockFilterParams{
+		AfterTime:     models.BaseTime,
+		BeforeTime:    time.Now(),
+		ExactMatching: a.exactMatching.Load(),
+	}
 	if open {
 		// Exact: an empty mapping is the test's whole recording, not "none
 		// supplied" (which would stage the whole pool as the test's own).

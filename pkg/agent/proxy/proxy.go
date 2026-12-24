@@ -6394,6 +6394,27 @@ func (p *Proxy) ServeExactPool(key string, names []string) error {
 	return nil
 }
 
+// SetExactMatching implements agent.ExactMatchingSetter: arms or clears exact
+// request matching on the run's mock manager and every worker instance manager
+// without installing an exact view, returning the previous flag state.
+func (p *Proxy) SetExactMatching(on bool) bool {
+	m := p.getMockManager()
+	if m == nil {
+		return false
+	}
+	var prev bool
+	var captured atomic.Bool
+	p.stage(m, "exact-matching", func(mm *MockManager) {
+		old := mm.SetExactMatching(on)
+		if mm == m && captured.CompareAndSwap(false, true) {
+			prev = old
+		}
+	})
+	return prev
+}
+
+var _ agent.ExactMatchingSetter = (*Proxy)(nil)
+
 // ServeExactPoolAhead implements agent.ExactAheadServer (exact.go).
 func (p *Proxy) ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error {
 	m := p.getMockManager()

@@ -399,11 +399,14 @@ func (m *mockService) Replay(ctx context.Context) (err error) {
 	//    mapping) — same call RunTestSet makes before the first test. Under
 	//    the proven switch the table push already armed the pool slice of
 	//    calls made before any claim; arming the whole pool would let any
-	//    test's mock answer them.
+	//    test's mock answer them. When exact matching is enabled, arm strict
+	//    matching on the proxy's store while keeping the mock runner lifecycle
+	//    and per-test/worker scoping intact.
 	if !provenswitch.On() {
 		if err := m.instrumentation.UpdateMockParams(ctx, models.MockFilterParams{
-			AfterTime:  models.BaseTime,
-			BeforeTime: time.Now(),
+			AfterTime:     models.BaseTime,
+			BeforeTime:    time.Now(),
+			ExactMatching: provenswitch.ExactMatching(),
 		}); err != nil {
 			utils.LogError(m.logger, err, "failed to arm the mock pool")
 			return err

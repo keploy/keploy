@@ -1368,6 +1368,15 @@ type ExactServer interface {
 	ExactTestOutcome() (test string, consumed, unconsumed []string, ok bool)
 }
 
+// ExactMatchingSetter is an optional Proxy capability: it arms or clears
+// exact request matching on the proxy's mock manager without installing an
+// exact view (used by keploy mock replay so parsers enforce exact matching
+// while preserving scope and parallel-worker isolation), and returns the
+// previous state.
+type ExactMatchingSetter interface {
+	SetExactMatching(on bool) bool
+}
+
 // ExactSkippedReadsReader is an optional ExactServer capability:
 // ExactTestSkippedReads is the latest test opened, open or ended, as
 // ExactTestOutcome names it, and the reads of the tests the replay's gate

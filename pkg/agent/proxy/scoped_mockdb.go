@@ -309,6 +309,10 @@ func (s *scopedMockDb) MarkMockAsUsed(mock models.Mock) bool {
 // on it must see that MarkMockAsUsed's false for a named mock is a refusal.
 func (s *scopedMockDb) ExactServing() bool { return integrations.ExactServing(s.MockMemDb) }
 
+// ExactMatchingArmed forwards exact-matching status from the wrapped store
+// without triggering exact-view pass-through.
+func (s *scopedMockDb) ExactMatchingArmed() bool { return integrations.ExactMatching(s.MockMemDb) }
+
 // Background, SpentBackground, PairingCandidates and ClaimPairing forward the
 // store's background serving (integrations.ExactBackground, Pairing): a
 // view made before exact serving began reads the bare manager's, nil and
@@ -712,6 +716,7 @@ var (
 	_ integrations.AnsweredFinder          = (*scopedMockDb)(nil)
 	_ integrations.UnservedRecordingFinder = (*scopedMockDb)(nil)
 	_ integrations.ExactServingReader      = (*scopedMockDb)(nil)
+	_ integrations.ExactMatchingReader     = (*scopedMockDb)(nil)
 	_ integrations.ExactConsumedReader     = (*scopedMockDb)(nil)
 	_ integrations.ExactServedReader       = (*scopedMockDb)(nil)
 )

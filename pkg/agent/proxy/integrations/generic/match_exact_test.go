@@ -158,6 +158,82 @@ func TestUnderExactServingAOneByteChangeIsAMiss(t *testing.T) {
 	}
 }
 
+type exactMatchingOnlyStore struct {
+	servedStore
+	on bool
+}
+
+func (s exactMatchingOnlyStore) ExactMatchingArmed() bool { return s.on }
+
+// TestUnderExactMatchingWithoutExactViewAOneByteChangeIsAMiss verifies that
+// arming exact matching via ExactMatchingReader (without ExactServing / an
+// exact view, as in keploy mock replay) refuses a 1-byte change across both
+// filtered and unfiltered tiers (with lax negative control), serves the
+// identical exchange, reports exact-matching wording in buildGenericMismatchReport,
+// and arms exact byte specs in newPrefixTrackerFromDb.
+func TestUnderExactMatchingWithoutExactViewAOneByteChangeIsAMiss(t *testing.T) {
+	book, booK := longWireRequest("book"), longWireRequest("booK")
+	ctx, logger := context.Background(), zap.NewNop()
+	for _, filtered := range []bool{true, false} {
+		for _, on := range []bool{false, true} {
+			var consumed []string
+			db := exactMatchingOnlyStore{
+				servedStore: servedStore{mocks: []*models.Mock{priceMock("mock-book", book, "1250", filtered)}, consumed: &consumed},
+				on:          on,
+			}
+			if integrations.ExactServing(db) {
+				t.Fatal("exactMatchingOnlyStore must report ExactServing == false")
+			}
+			if integrations.ExactMatching(db) != on {
+				t.Fatalf("ExactMatching = %v; want %v", integrations.ExactMatching(db), on)
+			}
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{booK}, db)
+			if err != nil {
+				t.Fatalf("filtered=%v on=%v: %v", filtered, on, err)
+			}
+			if on {
+				if ok || len(consumed) != 0 {
+					t.Fatalf("filtered=%v on=true: 1-byte mutation must be refused, got ok=%v resp=%v consumed=%v", filtered, ok, resp, consumed)
+				}
+				if ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{book}, db); err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "1250" || len(consumed) != 1 {
+					t.Fatalf("filtered=%v on=true: identical request must be served, got ok=%v resp=%v consumed=%v err=%v", filtered, ok, resp, consumed, err)
+				}
+				r := buildGenericMismatchReport(ctx, [][]byte{booK}, db, nil)
+				if !strings.Contains(r.Diff, "exact serving answers only an identical exchange") {
+					t.Fatalf("filtered=%v on=true: mismatch report diff %q lacks exact-matching wording", filtered, r.Diff)
+				}
+			} else {
+				if !ok || len(resp) != 1 || resp[0].Message[0].Data != "1250" || len(consumed) != 1 {
+					t.Fatalf("filtered=%v on=false negative control: 1-byte mutation must serve leniently, got ok=%v resp=%v consumed=%v", filtered, ok, resp, consumed)
+				}
+			}
+		}
+	}
+
+	// Non-vacuous check for newPrefixTrackerFromDb (framing.go): a multi-message
+	// payload (len(p.Message) == 2) produces 1 spec when exact=false and 0 specs
+	// when exact=true.
+	multiMsg := priceMock("mock-multi", book, "1250", false)
+	multiMsg.Spec.GenericRequests[0].Message = append(multiMsg.Spec.GenericRequests[0].Message, models.OutputBinary{
+		Type: models.String,
+		Data: "extra",
+	})
+	for _, on := range []bool{false, true} {
+		db := exactMatchingOnlyStore{
+			servedStore: servedStore{mocks: []*models.Mock{multiMsg}},
+			on:          on,
+		}
+		pt := newPrefixTrackerFromDb(db)
+		want := 1
+		if on {
+			want = 0
+		}
+		if len(pt.specs) != want {
+			t.Fatalf("newPrefixTrackerFromDb(on=%v) built %d specs; want %d", on, len(pt.specs), want)
+		}
+	}
+}
+
 // Under exact serving the miss of a changed exchange tells how close the
 // closest recording is without the similarities that no longer serve.
 func TestAnExactServingMissSaysOnlyAnIdenticalExchangeAnswers(t *testing.T) {

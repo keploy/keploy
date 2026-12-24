@@ -447,6 +447,11 @@ type exactState struct {
 	// tells a tier-routing parser (Postgres v3) "between tests" from
 	// "before the first test".
 	fired atomic.Bool
+	// matching arms exact request matching across parsers without installing
+	// an exact view (armed when keploy mock replay stages a set; preserved
+	// across ResetForReplaySession so outgoing session trees stay exact until
+	// a replacement set stages without ExactMatching).
+	matching atomic.Bool
 	// last is the latest test view while it is in force: its outcome is
 	// read after the test stops being served (ExactTestOutcome). Once
 	// another view replaces it, its outcome is kept by name (ended), and
@@ -1285,14 +1290,26 @@ func (v *exactView) spendsBetween(mk *models.Mock, windowed bool) bool {
 // exactView returns the view exact serving shows, nil when it is off.
 func (m *MockManager) exactView() *exactView { return m.exact.view.Load() }
 
-// ExactServing reports whether the manager serves each test exactly its own
-// mocks (exact view armed): every read shows one view, which changes as a
-// test begins and ends, and a consume the view refuses returns false. A
-// parser that keeps an index across reads (Postgres v3's tier engines) reads
-// it at each dispatch: exact serving can begin after a connection opened.
+// SetExactMatching arms or clears exact request matching on this manager
+// without installing an exact view, and returns the previous flag state.
+func (m *MockManager) SetExactMatching(on bool) bool { return m.exact.matching.Swap(on) }
+
+// ExactMatchingArmed reports whether the manager enforces exact request
+// matching (either via an installed exact view or via SetExactMatching).
+func (m *MockManager) ExactMatchingArmed() bool {
+	return m.exactView() != nil || m.exact.matching.Load()
+}
+
+// ExactServing reports whether an exact view is currently installed on this
+// manager (ServeExactPool/ServeExactTest). A parser that keeps an index across
+// reads reads it at each dispatch: exact serving can begin after a connection
+// opened.
 func (m *MockManager) ExactServing() bool { return m.exactView() != nil }
 
-var _ integrations.ExactServingReader = (*MockManager)(nil)
+var (
+	_ integrations.ExactServingReader  = (*MockManager)(nil)
+	_ integrations.ExactMatchingReader = (*MockManager)(nil)
+)
 
 // MarkCallRound is, under exact serving, the call's round as it is now
 // (integrations.StagedFinder): the staging and the view in force, read

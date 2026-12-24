@@ -799,7 +799,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// tier. A recording of another statement of another shape never
 	// scores, in either mode (matchStmtExecutePacketQueryAware,
 	// matchQueryLive).
-	sameStatementOnly := exactServing
+	sameStatementOnly := integrations.ExactMatching(mockDb)
 	// testsOwn reports whether an EXECUTE candidate is the open test's own,
 	// the one the EXECUTE ranking below prefers to every other recording.
 	// While a window is active that is a recording inside it. Under exact
@@ -2397,7 +2397,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					}
 					for _, mr := range cand.Spec.MySQLRequests {
 						if ok, _, _ := matchQueryLive(logger, mr.PacketBundle, req.PacketBundle, &live, queryPacketText); ok {
-							if !gate.allows(cand) {
+							if !gate.allows(cand) || (sameStatementOnly && liveReadsAttributes && !gate.allowsLiterals(cand)) {
 								continue
 							}
 							cands = append(cands, reclaimCand{cand, !waitsForBound(cand), txAgrees(cand), ownerRank(cand)})
@@ -2424,6 +2424,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							continue
 						}
 						if ok, _, _ := matchStmtExecuteLive(logger, mr.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, cand.Name, util.NewNoiseChecker(cand.Noise)); ok {
+							gate.recordedQuery(cand, expectedQuery)
 							if !gate.allows(cand) {
 								continue
 							}
@@ -2519,7 +2520,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				if sqlText == "" || !sqlparser.IsDML(sqlText) || maskSQLLiterals(sqlText) != wantMask {
 					continue
 				}
-				if !gate.allows(cand) {
+				if !gate.allows(cand) || (sameStatementOnly && !gate.allowsLiterals(cand)) {
 					continue
 				}
 				cands = append(cands, reclaimCand{cand, !waitsForBound(cand), txAgrees(cand), ownerRank(cand)})
@@ -3143,6 +3144,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if req.Header.Type == sCOM_QUERY {
 						for _, mr := range cand.Spec.MySQLRequests {
 							if ok, _, _ := matchQueryLive(logger, mr.PacketBundle, req.PacketBundle, &live, queryPacketText); ok {
+								if !gate.allows(cand) || (sameStatementOnly && liveReadsAttributes && !gate.allowsLiterals(cand)) {
+									continue
+								}
 								alts = append(alts, cand)
 								break
 							}
@@ -3158,6 +3162,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								continue
 							}
 							if ok, _, _ := matchStmtExecuteLive(logger, mr.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, cand.Name, util.NewNoiseChecker(cand.Noise)); ok {
+								gate.recordedQuery(cand, expectedQuery)
+								if !gate.allows(cand) {
+									continue
+								}
 								alts = append(alts, cand)
 								break
 							}
@@ -3174,6 +3182,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						continue
 					}
 					if sqlText := queryMockSQL(cand); sqlText != "" && sqlparser.IsDML(sqlText) && maskSQLLiterals(sqlText) == wantMask {
+						if !gate.allows(cand) || (sameStatementOnly && !gate.allowsLiterals(cand)) {
+							continue
+						}
 						alts = append(alts, cand)
 					}
 				}
