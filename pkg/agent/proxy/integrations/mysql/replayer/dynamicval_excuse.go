@@ -125,59 +125,85 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 				}
 				// Tag multi-row INSERT VALUES tuples (>=2 rows, uniform width >=1,
 				// uniform cell kind per column, equal fixed cells such as NULL,
-				// NOW(), TRUE, DEFAULT, and variable cells all literals or all
+				// NOW(), TRUE, DEFAULT, or equal function shapes wrapping '?'
+				// such as UUID_TO_BIN(?), and variable cells all literals or all
 				// '?' arguments) as an unordered row group so swapped rows from
 				// a Go map or Hibernate Set are served.
 				if len(vals) >= 2 && len(vals[0]) >= 1 {
 					const (
-						colKindFixed = 0
-						colKindLit   = 1
-						colKindArg   = 2
+						colKindFixed   = 0
+						colKindLit     = 1
+						colKindArg     = 2
+						colKindFuncArg = 3
 					)
-					cellKind := func(e sqlparser.Expr) (int, sqlparser.SQLNode) {
+					exprArgShape := func(e sqlparser.Expr) (string, []*sqlparser.Argument, bool) {
+						var args []*sqlparser.Argument
+						hasNestedLit := false
+						_ = sqlparser.Walk(func(sub sqlparser.SQLNode) (bool, error) {
+							switch x := sub.(type) {
+							case *sqlparser.Literal:
+								hasNestedLit = true
+								return false, nil
+							case *sqlparser.Argument:
+								args = append(args, x)
+							}
+							return true, nil
+						}, e)
+						if hasNestedLit {
+							return "", nil, false
+						}
+						if len(args) == 0 {
+							return sqlparser.String(e), nil, true
+						}
+						// Replace positional bind-var names (:v1, :v2, ...) with a
+						// canonical placeholder so rows with the same function shape
+						// (e.g. UUID_TO_BIN(?)) compare equal across rows.
+						s := sqlparser.String(e)
+						for _, a := range args {
+							s = strings.Replace(s, sqlparser.String(a), "?", 1)
+						}
+						return s, args, true
+					}
+					cellKind := func(e sqlparser.Expr) (int, string, []*sqlparser.Argument, bool) {
 						switch x := e.(type) {
 						case *sqlparser.Literal:
-							return colKindLit, x
+							return colKindLit, "", nil, true
 						case *sqlparser.Argument:
-							return colKindArg, x
+							return colKindArg, "", []*sqlparser.Argument{x}, true
 						default:
-							return colKindFixed, nil
+							shape, args, ok := exprArgShape(e)
+							if !ok {
+								return colKindFixed, "", nil, false
+							}
+							if len(args) > 0 {
+								return colKindFuncArg, shape, args, true
+							}
+							return colKindFixed, shape, nil, true
 						}
 					}
 					width := len(vals[0])
 					colKinds := make([]int, width)
 					fixedText := make([]string, width)
+					rowArgNodes := make([][][]*sqlparser.Argument, len(vals))
 					hasLit, hasArg := false, false
 					valid := true
+					rowArgNodes[0] = make([][]*sqlparser.Argument, width)
 					for c, expr := range vals[0] {
-						k, _ := cellKind(expr)
+						k, shape, args, ok := cellKind(expr)
+						if !ok {
+							valid = false
+							break
+						}
 						colKinds[c] = k
 						switch k {
 						case colKindLit:
 							hasLit = true
-						case colKindArg:
+						case colKindArg, colKindFuncArg:
 							hasArg = true
+							fixedText[c] = shape
+							rowArgNodes[0][c] = args
 						default:
-							// Fixed cells (NULL, NOW(), TRUE, DEFAULT) must not
-							// embed nested variable literals/arguments so column
-							// counts stay aligned across rows.
-							nestedVar := false
-							_ = sqlparser.Walk(func(sub sqlparser.SQLNode) (bool, error) {
-								switch sub.(type) {
-								case *sqlparser.Literal, *sqlparser.Argument:
-									nestedVar = true
-									return false, nil
-								}
-								return true, nil
-							}, expr)
-							if nestedVar {
-								valid = false
-							} else {
-								fixedText[c] = sqlparser.String(expr)
-							}
-						}
-						if !valid {
-							break
+							fixedText[c] = shape
 						}
 					}
 					// Keep variable columns homogeneous (all literals OR all '?'
@@ -190,16 +216,18 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 								valid = false
 								break
 							}
+							rowArgNodes[ri] = make([][]*sqlparser.Argument, width)
 							for c, expr := range row {
-								k, _ := cellKind(expr)
-								if k != colKinds[c] {
+								k, shape, args, ok := cellKind(expr)
+								if !ok || k != colKinds[c] {
 									valid = false
 									break
 								}
-								if k == colKindFixed && sqlparser.String(expr) != fixedText[c] {
+								if (k == colKindFixed || k == colKindFuncArg) && shape != fixedText[c] {
 									valid = false
 									break
 								}
+								rowArgNodes[ri][c] = args
 							}
 							if !valid {
 								break
@@ -211,10 +239,16 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 							rowGroupCounts[rgid] = len(vals)
 							for ri, row := range vals {
 								for c, expr := range row {
-									if colKinds[c] == colKindFixed {
+									switch colKinds[c] {
+									case colKindFixed:
 										continue
+									case colKindFuncArg:
+										for _, a := range rowArgNodes[ri][c] {
+											nodeRowCell[a] = insertRowCell{groupID: rgid, rowIdx: ri}
+										}
+									default:
+										nodeRowCell[expr] = insertRowCell{groupID: rgid, rowIdx: ri}
 									}
-									nodeRowCell[expr] = insertRowCell{groupID: rgid, rowIdx: ri}
 								}
 							}
 						}
@@ -843,25 +877,70 @@ func firstSQLTableToken(sql string) string {
 	return ""
 }
 
+func isSQLIdentByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func indexWholeSQLWord(upper, word string) int {
+	wl := len(word)
+	for off := 0; off+wl <= len(upper); {
+		idx := strings.Index(upper[off:], word)
+		if idx < 0 {
+			return -1
+		}
+		pos := off + idx
+		leftOK := pos == 0 || !isSQLIdentByte(upper[pos-1])
+		rightOK := pos+wl == len(upper) || !isSQLIdentByte(upper[pos+wl])
+		if leftOK && rightOK {
+			return pos
+		}
+		off = pos + 1
+	}
+	return -1
+}
+
+func countWholeSQLWord(upper, word string) int {
+	wl := len(word)
+	cnt := 0
+	for off := 0; off+wl <= len(upper); {
+		idx := strings.Index(upper[off:], word)
+		if idx < 0 {
+			break
+		}
+		pos := off + idx
+		leftOK := pos == 0 || !isSQLIdentByte(upper[pos-1])
+		rightOK := pos+wl == len(upper) || !isSQLIdentByte(upper[pos+wl])
+		if leftOK && rightOK {
+			cnt++
+			off = pos + wl
+		} else {
+			off = pos + 1
+		}
+	}
+	return cnt
+}
+
 // sqlHasMultiTableKeyword is a fast zero-parse check reporting whether sql
 // may reference more than one table (JOIN, subquery SELECT/FROM, INSERT...SELECT,
-// or comma-separated tables after FROM).
-func sqlHasMultiTableKeyword(sql string) bool {
+// multi-table UPDATE/DELETE comma joins, or comma-separated tables after FROM).
+func sqlHasMultiTableKeyword(sql, verb string) bool {
+	if (verb == "UPDATE" || verb == "DELETE") && strings.ContainsRune(sql, ',') {
+		return true
+	}
 	upper := strings.ToUpper(sql)
-	if strings.Contains(upper, "JOIN") {
+	if indexWholeSQLWord(upper, "JOIN") >= 0 {
 		return true
 	}
-	if strings.Count(upper, "SELECT") >= 2 || strings.Count(upper, "FROM") >= 2 {
+	if countWholeSQLWord(upper, "SELECT") >= 2 || countWholeSQLWord(upper, "FROM") >= 2 {
 		return true
 	}
-	if (strings.HasPrefix(strings.TrimSpace(upper), "INSERT") || strings.HasPrefix(strings.TrimSpace(upper), "REPLACE")) &&
-		strings.Contains(upper, "SELECT") {
+	if (verb == "INSERT" || verb == "REPLACE" || verb == "UPDATE" || verb == "DELETE") && indexWholeSQLWord(upper, "SELECT") >= 0 {
 		return true
 	}
-	if fi := strings.Index(upper, "FROM"); fi >= 0 {
+	if fi := indexWholeSQLWord(upper, "FROM"); fi >= 0 {
 		rest := upper[fi+4:]
-		for _, stop := range []string{"WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "SET", "VALUES"} {
-			if si := strings.Index(rest, stop); si >= 0 {
+		for _, stop := range []string{"WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "SET", "VALUES", "VALUE"} {
+			if si := indexWholeSQLWord(rest, stop); si >= 0 {
 				rest = rest[:si]
 			}
 		}
@@ -870,6 +949,28 @@ func sqlHasMultiTableKeyword(sql string) bool {
 		}
 	}
 	return false
+}
+
+func hasASCIIDigitStr(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func tablePairCouldBeDynamic(recTbl, liveTbl string) bool {
+	// Date/calendar-named tables (e.g. events_2026_11 -> events_2026_12,
+	// daily_counter_20261223 -> daily_counter_20261224) need RecordedAt/Now,
+	// so whenever both table names contain an ASCII digit, defer to the full
+	// judge which has the clock. Otherwise reject unrelated static tables
+	// (e.g. users vs orders) immediately via MatchTableNameVerdict.
+	if hasASCIIDigitStr(recTbl) && hasASCIIDigitStr(liveTbl) {
+		return true
+	}
+	v, _ := dynamicval.MatchTableNameVerdict(recTbl, liveTbl, dynamicval.Options{})
+	return v != dynamicval.VerdictDifferent
 }
 
 func stripSQLTableName(tok string) string {
@@ -883,9 +984,9 @@ func stripSQLTableName(tok string) string {
 // sqlCouldDifferInDynamicTable decides whether two non-matching SQL statements
 // could be the same statement with an app-made dynamic table name (e.g.
 // events_20261223 vs events_20261224, tmp_work_<uuid>, digit-less NanoID
-// tables, or a second table in a JOIN/subquery/INSERT...SELECT). Rejects
-// unrelated static tables and single-table same-table queries without invoking
-// Vitess.
+// tables, or a second table in a JOIN/subquery/comma-join/INSERT...SELECT).
+// Rejects unrelated static tables and single-table same-table queries without
+// invoking Vitess.
 func sqlCouldDifferInDynamicTable(recSQL, liveSQL string) (could bool) {
 	if recSQL == "" || liveSQL == "" || recSQL == liveSQL {
 		return false
@@ -903,13 +1004,12 @@ func sqlCouldDifferInDynamicTable(recSQL, liveSQL string) (could bool) {
 	recTbl := stripSQLTableName(firstSQLTableToken(recSQL))
 	liveTbl := stripSQLTableName(firstSQLTableToken(liveSQL))
 	if recTbl != "" && liveTbl != "" && !strings.EqualFold(recTbl, liveTbl) {
-		v, _ := dynamicval.MatchTableNameVerdict(recTbl, liveTbl, dynamicval.Options{})
-		return v != dynamicval.VerdictDifferent
+		return tablePairCouldBeDynamic(recTbl, liveTbl)
 	}
 	// Same primary table: fast-exit without parsing unless both queries can
 	// plausibly reference a second table (JOIN, subquery, INSERT...SELECT,
 	// or comma-join).
-	if !sqlHasMultiTableKeyword(recSQL) || !sqlHasMultiTableKeyword(liveSQL) {
+	if !sqlHasMultiTableKeyword(recSQL, rv) || !sqlHasMultiTableKeyword(liveSQL, lv) {
 		return false
 	}
 	defer func() {
@@ -952,8 +1052,7 @@ func sqlCouldDifferInDynamicTable(recSQL, liveSQL string) (could bool) {
 	}
 	for i := range recT {
 		if !strings.EqualFold(recT[i], liveT[i]) {
-			v, _ := dynamicval.MatchTableNameVerdict(recT[i], liveT[i], dynamicval.Options{})
-			if v != dynamicval.VerdictDifferent {
+			if tablePairCouldBeDynamic(recT[i], liveT[i]) {
 				return true
 			}
 		}

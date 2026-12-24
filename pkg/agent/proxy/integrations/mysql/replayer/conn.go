@@ -390,19 +390,28 @@ func simulateInitialHandshake(ctx context.Context, logger *zap.Logger, clientCon
 			break
 		}
 	}
+	// Prefer servable exact-username matches (0..3), then servable masked-username
+	// matches (0..3), ahead of unservable handshakes (rank 4).
 	var selected *pick
-	for _, p := range best {
-		if p != nil {
-			selected = p
+	for r := 0; r < 4; r++ {
+		if best[r] != nil {
+			selected = best[r]
 			break
 		}
 	}
 	if selected == nil {
-		for _, p := range bestMasked {
-			if p != nil {
-				selected = p
+		for r := 0; r < 4; r++ {
+			if bestMasked[r] != nil {
+				selected = bestMasked[r]
 				break
 			}
+		}
+	}
+	if selected == nil {
+		if best[4] != nil {
+			selected = best[4]
+		} else if bestMasked[4] != nil {
+			selected = bestMasked[4]
 		}
 	}
 	selectedIdx, hrIdx := -1, -1

@@ -1130,14 +1130,6 @@ func evaluateUTF8StringPair(ctx context.Context, path, rs, ls string, allowJSON,
 
 // hasSQLInKeyword performs a cheap case-insensitive check for an IN (...)
 // clause so statements without IN never parse SQL during Tier 2.
-func hasSQLValuesKeyword(sqlText string) bool {
-	if len(sqlText) < 12 {
-		return false
-	}
-	upper := strings.ToUpper(sqlText)
-	return strings.Contains(upper, "VALUES")
-}
-
 func hasSQLInKeyword(sqlText string) bool {
 	if len(sqlText) < 6 {
 		return false
@@ -1159,6 +1151,16 @@ func hasSQLInKeyword(sqlText string) bool {
 		}
 	}
 	return false
+}
+
+// hasSQLValuesKeyword is a quick precheck for multi-row INSERT VALUES/VALUE
+// statements so Tier 2B skips AST parsing on queries without row tuples.
+func hasSQLValuesKeyword(sqlText string) bool {
+	if len(sqlText) < 11 {
+		return false
+	}
+	upper := strings.ToUpper(sqlText)
+	return strings.Contains(upper, "VALUES") || strings.Contains(upper, "VALUE")
 }
 
 // canonicalInListElemKey renders a JSON-decoded MySQL parameter/literal value
@@ -2409,6 +2411,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 	testsOwn func(*models.Mock) bool,
 	liveSQL string,
 	req mysql.Request,
+	appMadeOrOrderOnly bool,
 ) mysqlExcusedPick {
 	if len(cands) == 0 || gate == nil || liveSQL == "" || isMySQLLearnRound(ctx) {
 		return mysqlExcusedPick{}
@@ -2668,8 +2671,11 @@ func pickExcusedMySQLExecDynamicTableMock(
 	}
 
 	pick, decided := evalTier(true)
-	if !decided && testsOwn != nil {
+	if !decided && testsOwn != nil && !appMadeOrOrderOnly {
 		pick, _ = evalTier(false)
+	}
+	if appMadeOrOrderOnly && pick.verdict != dynamicval.VerdictAppMinted {
+		return mysqlExcusedPick{}
 	}
 	if pick.mock != nil {
 		if mem := getMySQLTablePairMemory(mockDb); mem != nil {
@@ -2684,7 +2690,7 @@ func pickExcusedMySQLExecDynamicTableMock(
 		shape := sqlLogShape(liveSQL)
 		if pick.verdict == dynamicval.VerdictUnclear {
 			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
-		} else if pick.lookAlike {
+		} else if pick.lookAlike || appMadeOrOrderOnly {
 			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 		}
 	}

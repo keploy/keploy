@@ -560,6 +560,15 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, liveParams), emm, edctx); err != nil || !ok || okInfo(resp) != "ok-ex-rows" {
 			t.Fatalf("swapped multi-row INSERT EXECUTE with NOW()/NULL = (%q, ok=%v, miss=%s, err=%v), want ok-ex-rows", okInfo(resp), ok, miss, err)
 		}
+
+		// COM_STMT_EXECUTE swapped rows with function wrapping '?' (UUID_TO_BIN(?)).
+		fnStmt := "INSERT INTO items (id, label, created_at) VALUES (UUID_TO_BIN(?), ?, NOW()), (UUID_TO_BIN(?), ?, NOW())"
+		fndctx := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: fnStmt}}
+		fnm := mkReasonsExecMock(t, "ex-fn-rows", fnStmt, "ok-fn-rows", recParams, base.Add(time.Second))
+		fnmm := makeExactTestMySQLManager(t, "cov-ins-fn", []*models.Mock{fnm}, nil, []*models.Mock{fnm}, winStart, winEnd, base.Add(time.Minute))
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, liveParams), fnmm, fndctx); err != nil || !ok || okInfo(resp) != "ok-fn-rows" {
+			t.Fatalf("swapped multi-row INSERT EXECUTE with UUID_TO_BIN(?) = (%q, ok=%v, miss=%s, err=%v), want ok-fn-rows", okInfo(resp), ok, miss, err)
+		}
 	})
 
 	t.Run("second_table_subquery_and_insert_select", func(t *testing.T) {
@@ -582,6 +591,28 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 		mmBad := makeExactTestMySQLManager(t, "cov-subtbl-bad", []*models.Mock{m3}, nil, []*models.Mock{m3}, winStart, winEnd, base.Add(time.Minute))
 		if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveDelBad), mmBad, dctx); err != nil || ok {
 			t.Fatalf("DELETE subquery different static table must stay refused: ok=%v err=%v", ok, err)
+		}
+
+		// Comma-joined second dynamic table in UPDATE and DELETE (including table name "orders" containing "ORDER"),
+		// plus UPDATE with a subquery referencing a dynamic table.
+		recUpdComma := "UPDATE orders o, tmp_ids_550e8400_e29b_41d4_a716_446655440001 t SET o.state = 'done' WHERE o.id = t.id"
+		liveUpdComma := "UPDATE orders o, tmp_ids_6ba7b810_9dad_41d1_80b4_00c04fd43002 t SET o.state = 'done' WHERE o.id = t.id"
+		recDelComma := "DELETE o FROM orders o, tmp_ids_550e8400_e29b_41d4_a716_446655440001 t WHERE o.id = t.id"
+		liveDelComma := "DELETE o FROM orders o, tmp_ids_6ba7b810_9dad_41d1_80b4_00c04fd43002 t WHERE o.id = t.id"
+		recUpdSub := "UPDATE orders SET status = 'done' WHERE id IN (SELECT id FROM tmp_ids_550e8400_e29b_41d4_a716_446655440001)"
+		liveUpdSub := "UPDATE orders SET status = 'done' WHERE id IN (SELECT id FROM tmp_ids_6ba7b810_9dad_41d1_80b4_00c04fd43002)"
+		mu := mkTestMySQLQueryMock(t, "tbl-upd-comma", recUpdComma, "ok-upd-comma", base.Add(4*time.Second), nil, nil)
+		md := mkTestMySQLQueryMock(t, "tbl-del-comma", recDelComma, "ok-del-comma", base.Add(5*time.Second), nil, nil)
+		ms := mkTestMySQLQueryMock(t, "tbl-upd-sub", recUpdSub, "ok-upd-sub", base.Add(6*time.Second), nil, nil)
+		mmComma := makeExactTestMySQLManager(t, "cov-comma", []*models.Mock{mu, md, ms}, nil, []*models.Mock{mu, md, ms}, winStart, winEnd, base.Add(time.Minute))
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveUpdComma), mmComma, dctx); err != nil || !ok || okInfo(resp) != "ok-upd-comma" {
+			t.Fatalf("UPDATE comma-join dynamic table = (%q, ok=%v, miss=%s, err=%v), want ok-upd-comma", okInfo(resp), ok, miss, err)
+		}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveDelComma), mmComma, dctx); err != nil || !ok || okInfo(resp) != "ok-del-comma" {
+			t.Fatalf("DELETE comma-join dynamic table = (%q, ok=%v, miss=%s, err=%v), want ok-del-comma", okInfo(resp), ok, miss, err)
+		}
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(liveUpdSub), mmComma, dctx); err != nil || !ok || okInfo(resp) != "ok-upd-sub" {
+			t.Fatalf("UPDATE subquery dynamic table = (%q, ok=%v, miss=%s, err=%v), want ok-upd-sub", okInfo(resp), ok, miss, err)
 		}
 	})
 
@@ -794,7 +825,13 @@ func TestRefusalsHaveAReason(t *testing.T) {
 			lq := fmt.Sprintf("LOAD DATA LOCAL INFILE %s/tmp/%s/batch_%s.csv%s INTO TABLE stage", quote, randDate(), randUUID(), quote)
 			bq := fmt.Sprintf("LOAD DATA LOCAL INFILE %s/tmp/%s/batch_%s.csv%s INTO TABLE other_stage", quote, randDate(), randUUID(), quote)
 			return mkQueryMockRaw(fmt.Sprintf("r-%d", i), rq, base), liveQueryReq(lq), dctx, liveQueryReq(bq)
-		case 6: // Dynamic NanoID table name (including digit-less)
+		case 6: // Dynamic NanoID and date-named partition tables
+			if (i/12)%2 == 1 {
+				rq := "INSERT INTO events_20261223 (kind) VALUES ('sync')"
+				lq := "INSERT INTO events_20261224 (kind) VALUES ('sync')"
+				bq := "INSERT INTO events_20261224 (kind) VALUES ('drop')"
+				return mkQueryMockRaw(fmt.Sprintf("r-%d", i), rq, base.AddDate(0, 0, -1)), liveQueryReq(lq), dctx, liveQueryReq(bq)
+			}
 			rq := fmt.Sprintf("INSERT INTO tmp_%s (kind) VALUES ('sync')", randNano21())
 			lq := fmt.Sprintf("INSERT INTO tmp_%s (kind) VALUES ('sync')", randNano21())
 			bq := fmt.Sprintf("INSERT INTO tmp_%s (kind) VALUES ('drop')", randNano21())
