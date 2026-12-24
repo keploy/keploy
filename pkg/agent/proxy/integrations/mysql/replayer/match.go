@@ -3070,7 +3070,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// masked look-alike recordings owned by the open test, prefer a
 			// known pair from this test and otherwise serve first unused in
 			// recorded order with one per-set notice.
-			actMsg, _ := req.PacketBundle.Message.(*mysql.StmtExecutePacket)
+			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
 			chosenResp, chosenMock = pickMaskedExecCand(logger, mockDb, maskedExecOwnCands, actMsg, liveExec, liveStatementParams, sqlLogShape(liveStmtQuery))
 			inWindow = chosenMock != nil
 			matchedExecUsedMask = chosenMock != nil
@@ -3080,7 +3080,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			chosenResp, inWindow = recordedResponse(chosenMock), chosenMock != nil
 		}
 		if chosenMock == nil && sameStatementOnly && len(maskedExecOwnCands) == 0 && len(maskedExecPoolCands) >= 1 {
-			actMsg, _ := req.PacketBundle.Message.(*mysql.StmtExecutePacket)
+			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
 			chosenResp, chosenMock = pickMaskedExecCand(logger, mockDb, maskedExecPoolCands, actMsg, liveExec, liveStatementParams, sqlLogShape(liveStmtQuery))
 			matchedExecUsedMask = chosenMock != nil
 		}

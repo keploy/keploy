@@ -753,7 +753,7 @@ func checkK8sPodNamePair(a, b string) (bothPods, sameWorkload bool) {
 		suf := s[last+1:]
 		for i := 0; i < len(suf); i++ {
 			c := suf[i]
-			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 				return "", false
 			}
 		}

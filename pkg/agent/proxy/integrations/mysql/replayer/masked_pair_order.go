@@ -354,7 +354,7 @@ func recordMySQLMaskedPairs(mockDb integrations.MockMemDb, req mysql.Request, ma
 			}
 		}
 	case comStmtExecute:
-		actMsg, _ := req.PacketBundle.Message.(*mysql.StmtExecutePacket)
+		actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
 		if actMsg == nil {
 			return
 		}

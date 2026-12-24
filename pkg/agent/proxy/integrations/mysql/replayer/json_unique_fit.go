@@ -53,9 +53,6 @@ const (
 	// maxUnorderedListLen bounds O(N log N) exact multiset matching for
 	// reordered JSON arrays and SQL IN (...) lists.
 	maxUnorderedListLen = 4096
-	// maxUnorderedJSONArrayLen bounds the remaining differing elements sent to
-	// quadratic bipartite matching after stripping exact matches.
-	maxUnorderedJSONArrayLen = 64
 	// maxUnorderedJSONWork caps recursive comparisons inside quadratic
 	// unordered JSON/IN bipartite matching (separate from ordered traversal).
 	maxUnorderedJSONWork = 65536
