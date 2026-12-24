@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"syscall"
 
 	"github.com/go-chi/render"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
@@ -167,6 +168,8 @@ func (a *Agent) StoreMocksBatch(w http.ResponseWriter, r *http.Request) {
 		case errors.As(err, &conflict):
 			resp.ExpectedSeq = conflict.ExpectedSeq
 			writeBatchedJSON(w, r, http.StatusConflict, resp)
+		case isInsufficientStorageErr(err):
+			writeBatchedJSON(w, r, http.StatusInsufficientStorage, resp)
 		default:
 			writeBatchedJSON(w, r, http.StatusInternalServerError, resp)
 		}
@@ -198,6 +201,8 @@ func (a *Agent) StoreMocksCommit(w http.ResponseWriter, r *http.Request) {
 			respondAgent(w, r, http.StatusNotFound, err)
 		case errors.Is(err, agent.ErrStoreMocksIncomplete):
 			respondAgent(w, r, http.StatusConflict, err)
+		case isInsufficientStorageErr(err):
+			respondAgent(w, r, http.StatusInsufficientStorage, err)
 		default:
 			respondAgent(w, r, http.StatusInternalServerError, err)
 		}
@@ -208,6 +213,10 @@ func (a *Agent) StoreMocksCommit(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(models.ExactConcurrentHeader, models.ExactConcurrentServes)
 	}
 	respondAgent(w, r, http.StatusOK, nil)
+}
+
+func isInsufficientStorageErr(err error) bool {
+	return errors.Is(err, agent.ErrStoreMocksSpillBudgetExceeded) || errors.Is(err, syscall.ENOSPC)
 }
 
 // StoreMocksAbort cleans up an active staging session (best-effort, idempotent).

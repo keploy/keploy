@@ -1544,10 +1544,16 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 	// field is already set (i.e. the disk loader has already run),
 	// so re-deriving here is safe and never double-counts the
 	// legacyKindFallbackFires telemetry.
+	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
+	hardBudget := hardResidentBudgetBytes(resBudget)
+	var residentBytes int64
 	for _, m := range storage.filtered {
 		if m != nil {
 			m.DeriveLifetime()
 			mocknoise.MaterializeCorrelations(a.logger, m)
+			if err := checkResidentMockBudget(&residentBytes, hardBudget, m, nil); err != nil {
+				return err
+			}
 		}
 	}
 	for _, m := range storage.unfiltered {
@@ -1559,6 +1565,9 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 			}
 			if isUnfilteredModeSensitive(m) {
 				storage.unfilteredModeSensitive = true
+			}
+			if err := checkResidentMockBudget(&residentBytes, hardBudget, m, nil); err != nil {
+				return err
 			}
 		}
 	}
@@ -1721,10 +1730,15 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 		return fmt.Errorf("storemocks stream: a set of %d mocks: a mock's place in the set counts at most %d", total, uint64(math.MaxUint32))
 	}
 	resBudget := proxyPkg.ResolveMockMemoryBudget(a.logger)
+	strictDisk := pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay()
 	var disk *proxyPkg.DiskMocks
-	if pkg.IsStrictMockWindow(a.config != nil && a.config.Test.StrictMockWindow) || a.stagesMockReplay() {
+	var diskInitErr error
+	diskInitAttempted := false
+	if strictDisk {
+		diskInitAttempted = true
 		d, diskErr := proxyPkg.NewDiskMocksWithBudget(a.logger, diskStoreMemBudgetBytes(resBudget))
 		if diskErr != nil {
+			diskInitErr = diskErr
 			a.logger.Warn("on-disk mock store unavailable; keeping per-test mocks resident", zap.Error(diskErr))
 		} else {
 			d.SetIndexBudget(resBudget.IndexBudgetBytes)
@@ -1739,13 +1753,15 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	// exceeds unfilteredResidentLimit, so large unfiltered corpora never stay
 	// decoded in storage.unfiltered forever.
 	var unfilteredDisk *proxyPkg.DiskMocks
-	if header.UnfilteredCount > 0 && (disk != nil || header.UnfilteredCount > unfilteredResidentLimit || int64(header.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
+	var unfilteredDiskInitErr error
+	if header.UnfilteredCount > 0 && (disk != nil || diskInitErr != nil || header.UnfilteredCount > unfilteredResidentLimit || int64(header.UnfilteredCount)*3072 > resBudget.BudgetBytes) {
 		unfMemCap := int64(unfilteredDiskBudgetBytes)
 		if scaled := resBudget.BudgetBytes / 16; scaled > 0 && scaled < unfMemCap {
 			unfMemCap = scaled
 		}
 		ud, udErr := proxyPkg.NewDiskMocksWithBudget(a.logger, unfMemCap)
 		if udErr != nil {
+			unfilteredDiskInitErr = udErr
 			a.logger.Warn("on-disk unfiltered mock store unavailable; keeping unfiltered mocks resident", zap.Error(udErr))
 		} else {
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
@@ -1768,12 +1784,23 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 	if unfilteredDisk == nil {
 		storage.unfiltered = make([]*models.Mock, 0, presizeCap(header.UnfilteredCount))
 	}
+	ingest := mockIngestState{
+		storage:               storage,
+		disk:                  disk,
+		unfilteredDisk:        unfilteredDisk,
+		strictDisk:            strictDisk,
+		diskInitAttempted:     diskInitAttempted,
+		diskInitErr:           diskInitErr,
+		unfilteredDiskInitErr: unfilteredDiskInitErr,
+		resBudget:             resBudget,
+		resBudgetBytes:        hardResidentBudgetBytes(resBudget),
+	}
 	failStream := func(err error) error {
-		if disk != nil {
-			_ = disk.Close()
+		if ingest.disk != nil {
+			_ = ingest.disk.Close()
 		}
-		if unfilteredDisk != nil {
-			_ = unfilteredDisk.Close()
+		if ingest.unfilteredDisk != nil {
+			_ = ingest.unfilteredDisk.Close()
 		}
 		return err
 	}
@@ -1824,37 +1851,12 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 		if wantAsync && mock.IsAsync() {
 			asyncMocks = append(asyncMocks, mock)
 		}
-		if i < header.FilteredCount {
-			// Per-test region: window-eligible mocks go to disk, ineligible ones
-			// (missing/invalid timestamps) stay resident so filter routing is exact.
-			if disk != nil && proxyPkg.EligibleForDisk(mock) {
-				if err := disk.Add(mock); err != nil {
-					// Disk write failed — keep it resident so it's never lost.
-					a.logger.Warn("on-disk mock write failed; keeping mock resident",
-						zap.String("mock", mock.Name), zap.Error(err))
-					storage.filtered = append(storage.filtered, mock)
-				}
-			} else {
-				storage.filtered = append(storage.filtered, mock)
-			}
-		} else {
-			if isUnfilteredWindowSensitive(mock) {
-				storage.unfilteredWindowSensitive = true
-			}
-			if isUnfilteredModeSensitive(mock) {
-				storage.unfilteredModeSensitive = true
-			}
-			if unfilteredDisk != nil {
-				if err := unfilteredDisk.Add(mock); err != nil {
-					a.logger.Warn("on-disk unfiltered mock write failed; keeping mock resident",
-						zap.String("mock", mock.Name), zap.Error(err))
-					storage.unfiltered = append(storage.unfiltered, mock)
-				}
-			} else {
-				storage.unfiltered = append(storage.unfiltered, mock)
-			}
+		if err := a.routeAndBoundMock(&ingest, mock, i < header.FilteredCount); err != nil {
+			return failStream(err)
 		}
 	}
+	disk = ingest.disk
+	unfilteredDisk = ingest.unfilteredDisk
 	if proven {
 		containerkey.Default.SetRecorded(&tally)
 	}

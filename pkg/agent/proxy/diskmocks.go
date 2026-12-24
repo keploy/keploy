@@ -152,6 +152,7 @@ type DiskMocks struct {
 	bootEpochsShared   bool
 	statedKinds        map[models.Kind]bool
 	byKeyBytes         int64
+	inPlaceSpilled     int
 }
 
 // IndexedMock pairs a decoded mock with its canonical 0-based globalIdx in a
@@ -302,6 +303,18 @@ func EligibleForResponseSpill(m *models.Mock) bool {
 	if !EligibleForDisk(m) {
 		return false
 	}
+	return EligibleForInPlaceResponseSpill(m)
+}
+
+// EligibleForInPlaceResponseSpill reports whether a non-read-through HTTP or
+// Mongo mock carries a response payload eligible to be parked on disk and
+// hydrated lazily at serve time via Mock.HydrateResponse, regardless of
+// Lifetime (including lax-mode LifetimeSession HTTP/Mongo mocks kept in
+// storage.filtered so matching semantics remain unchanged).
+func EligibleForInPlaceResponseSpill(m *models.Mock) bool {
+	if m == nil || m.IsReadThrough() || m.HasSpilledResponse() {
+		return false
+	}
 	switch m.Kind {
 	case models.HTTP:
 		return m.Spec.HTTPResp != nil && len(m.Spec.HTTPResp.Body) >= responseSpillMinBytes
@@ -309,6 +322,56 @@ func EligibleForResponseSpill(m *models.Mock) bool {
 		return len(m.Spec.MongoResponses) > 0
 	}
 	return false
+}
+
+// SpillResponseInPlace writes m's HTTP or Mongo response payload to d's backing
+// store, clears m.Spec.HTTPResp / m.Spec.MongoResponses, and installs a lazy
+// hydrator plus pre-computed response digest on m via Mock.SetSpilled. Matching
+// and filter routing see the exact same mock metadata/request/lifetime while
+// response bodies stay off the Go heap until served. Returns (false, nil) when
+// m is ineligible or its encoded Mongo response is below responseSpillMinBytes.
+func (d *DiskMocks) SpillResponseInPlace(m *models.Mock) (bool, error) {
+	if d == nil || !EligibleForInPlaceResponseSpill(m) {
+		return false, nil
+	}
+	isDelivery := models.IsMessageDelivery(m)
+	size, digest := models.ResponsePayloadDigest(m)
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return false, fmt.Errorf("disk mocks: store closed")
+	}
+	sr := spilledResponse{HTTP: m.Spec.HTTPResp, Mongo: m.Spec.MongoResponses}
+	respBlob, err := d.records.encodeLocked(&sr, true, d.offset, d.writeLocked)
+	if err != nil {
+		d.mu.Unlock()
+		return false, fmt.Errorf("disk mocks: encode response %q: %w", m.Name, err)
+	}
+	if m.Kind == models.Mongo && len(respBlob) < responseSpillMinBytes {
+		d.mu.Unlock()
+		return false, nil
+	}
+	off, n, err := d.writeLocked(respBlob)
+	if err != nil {
+		d.mu.Unlock()
+		return false, fmt.Errorf("disk mocks: write response %q: %w", m.Name, err)
+	}
+	d.inPlaceSpilled++
+	d.mu.Unlock()
+
+	if isDelivery {
+		m.MarkMessageDelivery()
+	}
+	if m.StoredSize() < int64(n) {
+		m.SetStoredSize(int64(n))
+	}
+	m.SetSpilled(func() (*models.HTTPResp, []models.MongoResponse, error) {
+		return d.loadResponse(off, n)
+	}, size, digest)
+	m.Spec.HTTPResp = nil
+	m.Spec.MongoResponses = nil
+	return true, nil
 }
 
 // Add stores a mock and indexes it; caller drops its resident ref after.
@@ -1755,14 +1818,15 @@ func (d *DiskMocks) Len() int {
 }
 
 // SpilledResponses returns how many on-disk mocks keep their response apart
-// (EligibleForResponseSpill), to be loaded only when served (diagnostics/tests).
+// (EligibleForResponseSpill or SpillResponseInPlace), to be loaded only when
+// served (diagnostics/tests).
 func (d *DiskMocks) SpilledResponses() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.compact != nil {
-		return d.compact.spilledCount
+		return d.compact.spilledCount + d.inPlaceSpilled
 	}
-	n := 0
+	n := d.inPlaceSpilled
 	for _, e := range d.entries {
 		if e.respOff >= 0 {
 			n++
