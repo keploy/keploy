@@ -1267,6 +1267,52 @@ func TestOriginIndex_RealStore_Point2_TimeOrder_CreateListUse_AndStreamOverlap(t
 				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
 			},
 		},
+		// Single-piece long poll (SQS ReceiveMessage / HTTP long poll T+0s..T+30s)
+		// open while worker sends 3 look-alike messages at T+5s, T+6s, T+7s.
+		{
+			Name: "http-long-poll-recv", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(30 * time.Second),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://sqs.local/queue", Header: map[string]string{"X-Amz-Target": "AmazonSQS.ReceiveMessage"}},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Header:     map[string]string{"Content-Type": "application/x-amz-json-1.0"},
+					Body:       `{"Messages":[{"MessageId":"e7c2a65c-7d2f-4e5e-935b-6b0c3e4f8a55"},{"MessageId":"f8d3b76d-8e3a-4f6f-a46c-7c1d4f5a9b66"},{"MessageId":"09e4c87e-9f4b-4a7a-b57d-8d2e5a6b0c77"}]}`,
+				},
+			},
+		},
+		{
+			Name: "http-worker-send-1", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(5 * time.Second),
+				ResTimestampMock: t0.Add(5*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://sqs.local/queue", Body: `{"MessageId":"e7c2a65c-7d2f-4e5e-935b-6b0c3e4f8a55"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+		{
+			Name: "http-worker-send-2", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(6 * time.Second),
+				ResTimestampMock: t0.Add(6*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://sqs.local/queue", Body: `{"MessageId":"f8d3b76d-8e3a-4f6f-a46c-7c1d4f5a9b66"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+		{
+			Name: "http-worker-send-3", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(7 * time.Second),
+				ResTimestampMock: t0.Add(7*time.Second + 5*time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "POST", URL: "http://sqs.local/queue", Body: `{"MessageId":"09e4c87e-9f4b-4a7a-b57d-8d2e5a6b0c77"}`},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
 	}
 
 	mm, _, cleanup := roundTripYAMLToDiskMocksAndManager(t, mocks)
@@ -1299,11 +1345,25 @@ func TestOriginIndex_RealStore_Point2_TimeOrder_CreateListUse_AndStreamOverlap(t
 		t.Fatalf("real-store GET-then-POST got %s, want different", v)
 	}
 
-	// SSE stream overlap at T+5s -> VerdictUnclear.
+	// Real SSE stream overlap at T+5s -> VerdictUnclear.
 	optsStream := baseOpts
 	optsStream.RecordedAt = t0.Add(5 * time.Second)
 	if v, k, _ := dynamicval.MatchFieldValueVerdict("event_id", uStream, u1Live, optsStream); v != dynamicval.VerdictUnclear || k != dynamicval.KindNone {
 		t.Fatalf("real-store SSE stream overlap got (%s, %s), want (unclear, none)", v, k)
+	}
+
+	// Single-piece SQS ReceiveMessage / HTTP long poll open T+0s..T+30s ends AFTER
+	// the worker's 3 sends at T+5s, T+6s, T+7s -> ALL 3 stay VerdictAppMinted!
+	for i, sentID := range []string{
+		"e7c2a65c-7d2f-4e5e-935b-6b0c3e4f8a55",
+		"f8d3b76d-8e3a-4f6f-a46c-7c1d4f5a9b66",
+		"09e4c87e-9f4b-4a7a-b57d-8d2e5a6b0c77",
+	} {
+		optsPoll := baseOpts
+		optsPoll.RecordedAt = t0.Add(time.Duration(5+i) * time.Second)
+		if v, k, reason := dynamicval.MatchFieldValueVerdict("MessageId", sentID, u1Live, optsPoll); v != dynamicval.VerdictAppMinted || k != dynamicval.KindUUID {
+			t.Fatalf("real-store long-poll send %d got (%s, %s, %q), want (app_minted, uuid)", i+1, v, k, reason)
+		}
 	}
 }
 
@@ -1566,5 +1626,114 @@ func TestOriginIndex_RealStore_Point6_MySQLBinary16Decode_MongoBinary_JWT_Base64
 	}
 	if _, ok := dynamicval.MatchValue(uuidBuyer, uuidSeller, opts); ok {
 		t.Fatal("real-store MySQL BINARY(16): MatchValue allowed swapping buyer_id -> seller_id")
+	}
+
+	// Swapping base64(16B buyer_id) -> base64(16B seller_id) (exact MySQL
+	// COM_STMT_EXECUTE wire representation) and raw 16-byte string must ALSO
+	// return VerdictDifferent.
+	buyerB64 := base64.StdEncoding.EncodeToString(buyerBytes)
+	sellerB64 := base64.StdEncoding.EncodeToString(sellerBytes)
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("param_0", buyerB64, sellerB64, opts); v != dynamicval.VerdictDifferent || k != dynamicval.KindNone {
+		t.Fatalf("real-store MySQL EXECUTE base64 buyer->seller got (%s, %s), want (different, none)", v, k)
+	}
+	if v, k, _ := dynamicval.MatchFieldValueVerdict("param_0", string(buyerBytes), string(sellerBytes), opts); v != dynamicval.VerdictDifferent || k != dynamicval.KindNone {
+		t.Fatalf("real-store MySQL raw 16B buyer->seller got (%s, %s), want (different, none)", v, k)
+	}
+}
+
+// TestOriginIndex_RealStore_FilledIndex_SixCasesUnnamedJWTAndPercent40 verifies
+// through the REAL mockdb YAML -> DiskMocks -> MockManager pipeline (with an
+// index that ALSO holds the recorded outgoing requests themselves) that all
+// unrecognized-value cases, an unnamed-field JWT with unchanged claims, and a
+// repeated %40 mail link return VerdictUnclear, while swapping a KNOWN embedded
+// value returns VerdictDifferent.
+func TestOriginIndex_RealStore_FilledIndex_SixCasesUnnamedJWTAndPercent40(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+
+	makeJWT := func(payJSON, sig string) string {
+		h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+		p := base64.RawURLEncoding.EncodeToString([]byte(payJSON))
+		return h + "." + p + "." + sig
+	}
+	sig1 := "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcdef0"
+	sig2 := "zYxWvUtSrQpOnMlKjIhGfEdCbA9876543210fedcba1"
+	uSubKnown := "2d8f4b1a-7c3e-4a91-8f2b-5e1c9a0d3b44"
+	uOtherKnown := "7f1c9e3d-4a82-4b65-9c1d-8a3f2e7b6c99"
+	uFresh1 := "3a7c9e1b-5d2f-4a88-9c1e-6f2a8b4d0e11"
+	uFresh2 := "8b4d0e2c-6e3a-4b99-a2d3-7a3b9c5e1f22"
+
+	pad := strings.Repeat("<p>Acme account notification.</p>\n", 500)
+	recMail := "<html><body>" + pad +
+		`<a href="https://app.acme.test/reset/rst_9fK2mP7xQ1?email=alice%40example.com">Reset</a>` +
+		`<a href="https://app.acme.test/reset/rst_9fK2mP7xQ1?email=alice%40example.com">Again</a></body></html>`
+	liveMail := "<html><body>" + pad +
+		`<a href="https://app.acme.test/reset/rst_3nV8wL4cZ9?email=alice%40example.com">Reset</a>` +
+		`<a href="https://app.acme.test/reset/rst_3nV8wL4cZ9?email=alice%40example.com">Again</a></body></html>`
+	liveMailSwapped := "<html><body>" + pad +
+		`<a href="https://app.acme.test/reset/rst_3nV8wL4cZ9?email=bob%40example.com">Reset</a>` +
+		`<a href="https://app.acme.test/reset/rst_3nV8wL4cZ9?email=bob%40example.com">Again</a></body></html>`
+
+	recB64 := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh1 + `","tenant":"acme"}`))
+	liveB64 := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh2 + `","tenant":"acme"}`))
+	liveB64Swapped := base64.StdEncoding.EncodeToString([]byte(`{"orderId":"` + uFresh2 + `","tenant":"globex"}`))
+
+	recJWT := makeJWT(`{"sub":"`+uSubKnown+`","tenant":"acme","iat":1735000000,"exp":1735003600}`, sig1)
+	liveJWT := makeJWT(`{"sub":"`+uSubKnown+`","tenant":"acme","iat":1735000100,"exp":1735003700}`, sig2)
+	liveJWTSwapped := makeJWT(`{"sub":"`+uOtherKnown+`","tenant":"acme","iat":1735000100,"exp":1735003700}`, sig2)
+
+	mm, _, cleanup := roundTripYAMLToDiskMocksAndManager(t, []*models.Mock{
+		{
+			Name: "ans-user-profile", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0,
+				ResTimestampMock: t0.Add(5 * time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: "http://users.svc/profile"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"tenant":"acme","email":"alice@example.com","sub":"` + uSubKnown + `","other":"` + uOtherKnown + `"}`},
+			},
+		},
+		{
+			Name: "req-mail-pubsub-jwt", Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: t0.Add(1 * time.Second),
+				ResTimestampMock: t0.Add(1*time.Second + 5*time.Millisecond),
+				HTTPReq: &models.HTTPReq{
+					Method: "POST",
+					URL:    "http://mail.svc/dispatch",
+					Header: map[string]string{"X-Event-Data": recB64, "X-Session": recJWT},
+					Body:   recMail,
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		},
+	})
+	defer cleanup()
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+
+	opts := integrations.DynamicValOptions(mm, t0.Add(1*time.Second))
+	if opts.IndexIncomplete {
+		t.Fatal("real-store filled index unexpectedly incomplete")
+	}
+
+	if v, _, reason := dynamicval.MatchFieldValueVerdict("html", recMail, liveMail, opts); v != dynamicval.VerdictUnclear {
+		t.Fatalf("real-store mail HTML with repeated %%40 links got %s (%q), want unclear", v, reason)
+	}
+	if v, _, reason := dynamicval.MatchFieldValueVerdict("data", recB64, liveB64, opts); v != dynamicval.VerdictUnclear {
+		t.Fatalf("real-store base64 JSON with known tenant + fresh orderId got %s (%q), want unclear", v, reason)
+	}
+	if v, _, reason := dynamicval.MatchFieldValueVerdict("", recJWT, liveJWT, opts); v != dynamicval.VerdictUnclear {
+		t.Fatalf("real-store unnamed JWT with unchanged known sub got %s (%q), want unclear", v, reason)
+	}
+
+	if v, _, _ := dynamicval.MatchFieldValueVerdict("html", recMail, liveMailSwapped, opts); v != dynamicval.VerdictDifferent {
+		t.Fatalf("real-store mail HTML with swapped %%40 email got %s, want different", v)
+	}
+	if v, _, _ := dynamicval.MatchFieldValueVerdict("data", recB64, liveB64Swapped, opts); v != dynamicval.VerdictDifferent {
+		t.Fatalf("real-store base64 JSON with swapped tenant got %s, want different", v)
+	}
+	if v, _, _ := dynamicval.MatchFieldValueVerdict("", recJWT, liveJWTSwapped, opts); v != dynamicval.VerdictDifferent {
+		t.Fatalf("real-store unnamed JWT with swapped known sub got %s, want different", v)
 	}
 }

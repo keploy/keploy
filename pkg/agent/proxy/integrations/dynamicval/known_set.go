@@ -108,13 +108,13 @@ func (s *KnownSet) MergeMockOrigin(reqSet, respSet *KnownSet) {
 		return
 	}
 	s.mergeSeq++
-	s.mergeMockOriginLocked(reqSet, respSet, s.mergeSeq, s.mergeSeq)
+	s.mergeMockOriginLocked(reqSet, respSet, s.mergeSeq, s.mergeSeq, false)
 }
 
 // MergeMockOriginAt merges a single mock's request hashes (reqSet) and
 // response hashes (respSet) into s at the given chronological order values
 // (typically reqTimestamp.UnixNano() / resTimestamp.UnixNano(), or a monotonic
-// fallback sequence when timestamps are absent).
+// fallback sequence when timestamps are absent) for single-piece answers.
 //
 // Every value in reqSet or respSet is marked InRecordedSet (originBitRecorded)
 // and updates firstReqOrder[h] (for reqSet). A value in respSet updates
@@ -125,6 +125,21 @@ func (s *KnownSet) MergeMockOrigin(reqSet, respSet *KnownSet) {
 // request ever carried it). Explicitly added inbound/outside values always
 // count as FromOutside.
 func (s *KnownSet) MergeMockOriginAt(reqSet, respSet *KnownSet, reqOrder, respOrder int64) {
+	s.MergeMockOriginAtStream(reqSet, respSet, reqOrder, respOrder, false)
+}
+
+// MergeMockOriginAtStream merges a single mock's request and response hashes
+// with explicit stream semantics.
+//
+// When isStream is true (real streams such as text/event-stream, ndjson, gRPC
+// streams, and Kafka streams), a token in the stream may have arrived as early
+// as reqOrder, so overlapping calls at reqOrder <= t <= respOrder see
+// AnsweredBefore == true (VerdictUnclear).
+//
+// When isStream is false (single-piece answers including HTTP long polls and
+// SQS ReceiveMessage), the answer cannot have delivered a token before it
+// ended at respOrder, so AnsweredBefore triggers only at t >= respOrder.
+func (s *KnownSet) MergeMockOriginAtStream(reqSet, respSet *KnownSet, reqOrder, respOrder int64, isStream bool) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
@@ -133,10 +148,10 @@ func (s *KnownSet) MergeMockOriginAt(reqSet, respSet *KnownSet, reqOrder, respOr
 	if s.frozen.Load() {
 		return
 	}
-	s.mergeMockOriginLocked(reqSet, respSet, reqOrder, respOrder)
+	s.mergeMockOriginLocked(reqSet, respSet, reqOrder, respOrder, isStream)
 }
 
-func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, respOrder int64) {
+func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, respOrder int64, isStream bool) {
 	if s.flags == nil {
 		s.flags = make(map[uint64]uint8)
 	}
@@ -169,8 +184,10 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 					s.firstRespOrder = make(map[uint64]respTimeSpan, len(respSet.flags))
 				}
 				var startOrd int64
-				if reqOrder > 0 {
+				if isStream && reqOrder > 0 {
 					startOrd = reqOrder
+				} else if respOrder > 0 {
+					startOrd = respOrder
 				}
 				if prev, exists := s.firstRespOrder[h]; !exists {
 					s.firstRespOrder[h] = respTimeSpan{
@@ -1335,6 +1352,9 @@ func previewValue(v string) string {
 // field and bounded previews of both recorded and live values.
 func RefusalMessageWithValues(field, recVal, liveVal string) string {
 	field = strings.TrimSpace(field)
+	if IsCredentialFieldName(field) {
+		return fmt.Sprintf("field %q changed and does not match any safe per-run dynamic class; if it intentionally changes on every run, add %q under noise in keploy.yml", field, field)
+	}
 	rv := previewValue(recVal)
 	lv := previewValue(liveVal)
 	if field == "" {
@@ -1345,6 +1365,9 @@ func RefusalMessageWithValues(field, recVal, liveVal string) string {
 
 func knownRefusalMessageWithValues(field, recVal, liveVal string) string {
 	field = strings.TrimSpace(field)
+	if IsCredentialFieldName(field) {
+		return fmt.Sprintf("field %q matches a known value from the recorded set or inbound request and is treated as exact; if it intentionally changes on every run, add %q under noise in keploy.yml", field, field)
+	}
 	rv := previewValue(recVal)
 	lv := previewValue(liveVal)
 	if field == "" {
