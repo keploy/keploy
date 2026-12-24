@@ -1,0 +1,389 @@
+package replayer
+
+import (
+	"strings"
+	"sync"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
+)
+
+// mysqlMaskedPairSlot is the store-scoped Keep/WhenRestaged slot for per-test
+// masked (placeholder <-> liveValue) pair tracking.
+type mysqlMaskedPairSlot struct{}
+
+type mysqlMaskedTestKey struct {
+	view uint64
+	test string
+}
+
+type mysqlMaskedPair struct {
+	rec  string
+	live string
+}
+
+type maskedQueryCand struct {
+	mock   *models.Mock
+	resp   *mysql.Response
+	recSQL string
+}
+
+type maskedExecCand struct {
+	mock          *models.Mock
+	resp          *mysql.Response
+	expMsg        *mysql.StmtExecutePacket
+	expectedQuery string
+}
+
+// mysqlMaskedPairState records (recordedPlaceholder <-> liveValue) pairs seen
+// during the currently active test on a single store. Switching to another
+// test or restaging wipes the tables so pairs never leak across tests,
+// reruns, or stores.
+type mysqlMaskedPairState struct {
+	mu        sync.Mutex
+	activeKey mysqlMaskedTestKey
+	recToLive map[string]map[string]struct{}
+	liveToRec map[string]map[string]struct{}
+}
+
+func (s *mysqlMaskedPairState) clear() {
+	s.mu.Lock()
+	s.activeKey = mysqlMaskedTestKey{}
+	s.recToLive = nil
+	s.liveToRec = nil
+	s.mu.Unlock()
+}
+
+func (s *mysqlMaskedPairState) record(key mysqlMaskedTestKey, pairs []mysqlMaskedPair) bool {
+	if len(pairs) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reset := s.activeKey != key
+	if reset {
+		s.activeKey = key
+		s.recToLive = make(map[string]map[string]struct{})
+		s.liveToRec = make(map[string]map[string]struct{})
+	}
+	if s.recToLive == nil {
+		s.recToLive = make(map[string]map[string]struct{})
+	}
+	if s.liveToRec == nil {
+		s.liveToRec = make(map[string]map[string]struct{})
+	}
+	for _, p := range pairs {
+		if p.rec == "" || p.live == "" {
+			continue
+		}
+		rs := s.recToLive[p.rec]
+		if rs == nil {
+			rs = make(map[string]struct{})
+			s.recToLive[p.rec] = rs
+		}
+		rs[p.live] = struct{}{}
+		ls := s.liveToRec[p.live]
+		if ls == nil {
+			ls = make(map[string]struct{})
+			s.liveToRec[p.live] = ls
+		}
+		ls[p.rec] = struct{}{}
+	}
+	return reset
+}
+
+// score counts how many masked pairs in pairs match a unique 1:1 pair already
+// observed in the open test (knownMatches) and how many conflict with another
+// value observed for either side (knownConflicts). Unseen pairs contribute 0
+// to both counts.
+func (s *mysqlMaskedPairState) score(key mysqlMaskedTestKey, pairs []mysqlMaskedPair) (knownMatches, knownConflicts int) {
+	if len(pairs) == 0 {
+		return 0, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeKey != key {
+		if s.activeKey != (mysqlMaskedTestKey{}) {
+			s.activeKey = mysqlMaskedTestKey{}
+			s.recToLive = nil
+			s.liveToRec = nil
+		}
+		return 0, 0
+	}
+	for _, p := range pairs {
+		if p.rec == "" || p.live == "" {
+			continue
+		}
+		rSet := s.recToLive[p.rec]
+		lSet := s.liveToRec[p.live]
+		if len(rSet) == 0 && len(lSet) == 0 {
+			continue
+		}
+		_, recHasLive := rSet[p.live]
+		_, liveHasRec := lSet[p.rec]
+		if recHasLive && liveHasRec && len(rSet) == 1 && len(lSet) == 1 {
+			knownMatches++
+		} else {
+			knownConflicts++
+		}
+	}
+	return knownMatches, knownConflicts
+}
+
+func activeMaskedPairTestKey(mockDb integrations.MockMemDb) (mysqlMaskedTestKey, bool) {
+	if mockDb == nil || integrations.IsOutsideTest(mockDb) {
+		return mysqlMaskedTestKey{}, false
+	}
+	if ol, ok := mockDb.(integrations.OwnedLister); ok {
+		if view, _, ok := ol.OwnedRecordings(); ok && view != 0 {
+			return mysqlMaskedTestKey{view: view}, true
+		}
+	}
+	if tr, ok := mockDb.(interface{ ExactTestServed() string }); ok {
+		if test := tr.ExactTestServed(); test != "" {
+			return mysqlMaskedTestKey{test: test}, true
+		}
+	}
+	return mysqlMaskedTestKey{}, false
+}
+
+func getMySQLMaskedPairState(mockDb integrations.MockMemDb) *mysqlMaskedPairState {
+	if mockDb == nil {
+		return nil
+	}
+	v, ok := integrations.Keep(mockDb, mysqlMaskedPairSlot{}, func() any {
+		return &mysqlMaskedPairState{}
+	})
+	if !ok {
+		return nil
+	}
+	st, _ := v.(*mysqlMaskedPairState)
+	return st
+}
+
+func extractMaskedQueryPairs(recSQL, liveSQL string, noise []string) []mysqlMaskedPair {
+	if len(noise) == 0 {
+		return nil
+	}
+	nc := util.NewNoiseChecker(noise)
+	if nc == nil {
+		return nil
+	}
+	recLits, recOK := readSQLLiterals(recSQL)
+	liveLits, liveOK := readSQLLiterals(liveSQL)
+	if recOK && liveOK && len(recLits.parsed) == len(liveLits.parsed) {
+		var pairs []mysqlMaskedPair
+		for i, rl := range recLits.parsed {
+			ll := liveLits.parsed[i]
+			if rl != "" && ll != "" && nc.IsNoisy(rl) {
+				pairs = append(pairs, mysqlMaskedPair{rec: rl, live: ll})
+			}
+		}
+		return pairs
+	}
+	if recSQL != "" && liveSQL != "" && nc.IsNoisy(recSQL) {
+		return []mysqlMaskedPair{{rec: recSQL, live: liveSQL}}
+	}
+	return nil
+}
+
+func maskedParamToString(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case []byte:
+		return string(x), true
+	default:
+		return "", false
+	}
+}
+
+func extractMaskedExecPairs(expMsg, actMsg *mysql.StmtExecutePacket, expectedQuery string, liveExec liveExecStatement, liveStatementParams int, noise []string) []mysqlMaskedPair {
+	if expMsg == nil || actMsg == nil || len(noise) == 0 {
+		return nil
+	}
+	nc := util.NewNoiseChecker(noise)
+	if nc == nil {
+		return nil
+	}
+	eq, aq := sqlStatementIdentity(expectedQuery), liveExec.identity
+	expParams, actParams := expMsg.Parameters, actMsg.Parameters
+	if !liveExec.readsAttributes && !readsQueryAttributes(expectedQuery) {
+		same := eq != "" && strings.EqualFold(eq, aq)
+		expParams = expMsg.Parameters[:recordedAttributesFrom(expMsg, actMsg, same, liveStatementParams)]
+		actParams = executeOwnParameters(actMsg, liveStatementParams)
+	}
+	var pairs []mysqlMaskedPair
+	if len(expParams) == len(actParams) {
+		for i := range expParams {
+			rs, rOK := maskedParamToString(expParams[i].Value)
+			ls, lOK := maskedParamToString(actParams[i].Value)
+			if rOK && lOK && rs != "" && ls != "" && nc.IsNoisy(rs) {
+				pairs = append(pairs, mysqlMaskedPair{rec: rs, live: ls})
+			}
+		}
+	}
+	if len(pairs) == 0 && legacyRecorded(expMsg) && len(actMsg.LegacyParameters) == len(expMsg.Parameters) {
+		for i, ep := range expMsg.Parameters {
+			rs, rOK := maskedParamToString(ep.Value)
+			ls, lOK := maskedParamToString(actMsg.LegacyParameters[i].Value)
+			if rOK && lOK && rs != "" && ls != "" && nc.IsNoisy(rs) {
+				pairs = append(pairs, mysqlMaskedPair{rec: rs, live: ls})
+			}
+		}
+	}
+	return pairs
+}
+
+// pickMaskedQueryCand selects among multiple COM_QUERY masked look-alike
+// candidates: prefers a candidate with clean known-pair matches in the open
+// test (highest knownMatches, ties broken by recorded order), otherwise falls
+// back to the first unused recording in recorded order with one per-set notice.
+func pickMaskedQueryCand(logger *zap.Logger, mockDb integrations.MockMemDb, cands []maskedQueryCand, fallbackResp *mysql.Response, fallbackMock *models.Mock, liveSQL, sqlShape string) (*mysql.Response, *models.Mock) {
+	if len(cands) == 0 {
+		return fallbackResp, fallbackMock
+	}
+	if len(cands) == 1 {
+		return cands[0].resp, cands[0].mock
+	}
+	if key, hasKey := activeMaskedPairTestKey(mockDb); hasKey {
+		if st := getMySQLMaskedPairState(mockDb); st != nil {
+			bestIdx := -1
+			bestMatches := 0
+			tied := false
+			for i, c := range cands {
+				matches, conflicts := st.score(key, extractMaskedQueryPairs(c.recSQL, liveSQL, c.mock.Noise))
+				if matches > 0 && conflicts == 0 {
+					if matches > bestMatches {
+						bestIdx = i
+						bestMatches = matches
+						tied = false
+					} else if matches == bestMatches {
+						tied = true
+					}
+				}
+			}
+			if bestIdx >= 0 {
+				if tied {
+					noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlShape)
+				}
+				return cands[bestIdx].resp, cands[bestIdx].mock
+			}
+		}
+	}
+	noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlShape)
+	if fallbackMock != nil && fallbackResp != nil {
+		return fallbackResp, fallbackMock
+	}
+	return cands[0].resp, cands[0].mock
+}
+
+// pickMaskedExecCand selects among multiple COM_STMT_EXECUTE masked look-alike
+// candidates: prefers a candidate with clean known-pair matches in the open
+// test (highest knownMatches, ties broken by recorded order), otherwise falls
+// back to the first unused recording in recorded order with one per-set notice.
+func pickMaskedExecCand(logger *zap.Logger, mockDb integrations.MockMemDb, cands []maskedExecCand, actMsg *mysql.StmtExecutePacket, liveExec liveExecStatement, liveStatementParams int, sqlShape string) (*mysql.Response, *models.Mock) {
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	if len(cands) == 1 {
+		return cands[0].resp, cands[0].mock
+	}
+	if key, hasKey := activeMaskedPairTestKey(mockDb); hasKey {
+		if st := getMySQLMaskedPairState(mockDb); st != nil {
+			bestIdx := -1
+			bestMatches := 0
+			tied := false
+			for i, c := range cands {
+				matches, conflicts := st.score(key, extractMaskedExecPairs(c.expMsg, actMsg, c.expectedQuery, liveExec, liveStatementParams, c.mock.Noise))
+				if matches > 0 && conflicts == 0 {
+					if matches > bestMatches {
+						bestIdx = i
+						bestMatches = matches
+						tied = false
+					} else if matches == bestMatches {
+						tied = true
+					}
+				}
+			}
+			if bestIdx >= 0 {
+				if tied {
+					noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlShape)
+				}
+				return cands[bestIdx].resp, cands[bestIdx].mock
+			}
+		}
+	}
+	noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlShape)
+	return cands[0].resp, cands[0].mock
+}
+
+// recordMySQLMaskedPairs records the (recordedPlaceholder <-> liveValue) pairs
+// observed when an open test consumes a recording carrying mock.Noise.
+func recordMySQLMaskedPairs(mockDb integrations.MockMemDb, req mysql.Request, matchedMock *models.Mock, liveExec liveExecStatement, liveStatementParams int, stmtQueryFn func(*mysql.PacketBundle, string, uint32) (string, error)) {
+	if matchedMock == nil || len(matchedMock.Noise) == 0 || req.Header == nil {
+		return
+	}
+	key, hasKey := activeMaskedPairTestKey(mockDb)
+	if !hasKey {
+		return
+	}
+	st := getMySQLMaskedPairState(mockDb)
+	if st == nil {
+		return
+	}
+	var pairs []mysqlMaskedPair
+	switch req.Header.Type {
+	case comQuery:
+		qp, _ := req.Message.(*mysql.QueryPacket)
+		if qp == nil {
+			return
+		}
+		liveSQL := sqlStatementIdentity(qp.Query)
+		for i := range matchedMock.Spec.MySQLRequests {
+			recQP, _ := matchedMock.Spec.MySQLRequests[i].Message.(*mysql.QueryPacket)
+			if recQP == nil {
+				continue
+			}
+			if p := extractMaskedQueryPairs(sqlStatementIdentity(recQP.Query), liveSQL, matchedMock.Noise); len(p) > 0 {
+				pairs = p
+				break
+			}
+		}
+	case comStmtExecute:
+		actMsg, _ := req.PacketBundle.Message.(*mysql.StmtExecutePacket)
+		if actMsg == nil {
+			return
+		}
+		for i := range matchedMock.Spec.MySQLRequests {
+			mr := &matchedMock.Spec.MySQLRequests[i]
+			expMsg, _ := mr.Message.(*mysql.StmtExecutePacket)
+			if expMsg == nil {
+				continue
+			}
+			var expectedQuery string
+			if stmtQueryFn != nil {
+				if q, err := stmtQueryFn(&mr.PacketBundle, matchedMock.Spec.Metadata["connID"], expMsg.StatementID); err == nil {
+					expectedQuery = q
+				}
+			}
+			if p := extractMaskedExecPairs(expMsg, actMsg, expectedQuery, liveExec, liveStatementParams, matchedMock.Noise); len(p) > 0 {
+				pairs = p
+				break
+			}
+		}
+	default:
+		return
+	}
+	if len(pairs) == 0 {
+		return
+	}
+	if st.record(key, pairs) {
+		integrations.WhenRestaged(mockDb, mysqlMaskedPairSlot{}, func() {
+			st.clear()
+		})
+	}
+}
