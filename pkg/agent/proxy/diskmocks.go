@@ -121,16 +121,16 @@ type DiskMocks struct {
 	// (residentBudgetBytes); the first records up to it stay there, in mem by
 	// offset, and once one does not fit, it and every record after it go to
 	// the file, at their offset less memEnd.
-	budget              int64
-	mem                 map[int64][]byte
-	memEnd              int64
-	fileBuf             []byte // buffered disk writes flushed in chunks or before read-back
-	fileBufOff          int64  // file offset corresponding to fileBuf[0]
-	pendingSpills       []pendingSpill
-	pendingStartOff     int64 // d.offset before the first un-flushed pendingSpill in fileBuf
-	pageCacheSoftCap    int64 // optional Linux page-cache soft cap (bytes); 0 disables eviction hints
-	pageCacheSyncedOff  int64 // last file offset submitted to async writeback (Linux)
-	pageCacheEvictedOff int64 // last file offset evicted from page cache (Linux)
+	budget                  int64
+	mem                     map[int64][]byte
+	memEnd                  int64
+	fileBuf                 []byte // buffered disk writes flushed in chunks or before read-back
+	fileBufOff              int64  // file offset corresponding to fileBuf[0]
+	pendingSpills           []pendingSpill
+	pendingStartOff         int64 // d.offset before the first un-flushed pendingSpill in fileBuf
+	pageCacheContainerLimit int64 // optional Linux container memory limit (bytes); 0 disables writeback/eviction hints
+	pageCacheSyncedOff      int64 // last file offset submitted to async writeback (Linux)
+	pageCacheEvictedOff     int64 // last file offset evicted from page cache (Linux)
 
 	// records decodes what the store reads, with decoders that live as long
 	// as it does (gobRecords).
@@ -2065,18 +2065,20 @@ func (d *DiskMocks) SetStartupCacheBudget(budget int64) {
 	d.mu.Unlock()
 }
 
-// SetPageCacheSoftCap sets an optional Linux page-cache soft cap (in bytes)
-// above which DiskMocks initiates non-blocking writeback and lagging eviction
-// of older file pages. A non-positive value disables eviction hints.
-func (d *DiskMocks) SetPageCacheSoftCap(capBytes int64) {
+// SetPageCacheContainerLimit configures the Linux container memory limit (in
+// bytes) used to pace non-blocking async writeback (every 8 MiB from byte 0)
+// and evict already-written-out file pages once resident + un-evicted file
+// pages pass 75% of the limit while keeping the newest 32 MiB hot. A
+// non-positive value disables writeback and eviction hints.
+func (d *DiskMocks) SetPageCacheContainerLimit(limitBytes int64) {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
-	if capBytes < 0 {
-		capBytes = 0
+	if limitBytes < 0 {
+		limitBytes = 0
 	}
-	d.pageCacheSoftCap = capBytes
+	d.pageCacheContainerLimit = limitBytes
 	d.mu.Unlock()
 }
 

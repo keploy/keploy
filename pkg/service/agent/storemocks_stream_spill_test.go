@@ -1285,3 +1285,203 @@ func TestStoreMocks_Rejected507DoesNotMutateRecordedContainerKeyTally(t *testing
 	require.True(t, containerkey.Default.RecordedAmbiguous(mA1),
 		"rejected 507 StoreMocks must not overwrite containerkey.Default recorded tally")
 }
+
+// TestStoreMocks_AutomaticContainerTwoStageLaxSpill verifies that automatic
+// container-bounded lax spilling (!FromEnv):
+//  1. With GOMEMLIMIT set and ample headroom (trigger <= 70% of GOMEMLIMIT),
+//     keeps the initial LaxSpillTriggerBytes responses resident while overflow
+//     is below 10% of the container, then retroactively spills on deep overflow
+//     (>= 10%) or non-spillable headroom pressure without double-counting
+//     pending Stage 1 spills.
+//  2. With tight GOMEMLIMIT (trigger > 70% of GOMEMLIMIT, as in k8s-proxy
+//     576-1024 MiB pods), retroactively spills immediately on Stage 1.
+//  3. Without GOMEMLIMIT, keeps the initial 35% trigger resident for near-trigger
+//     overflow (< 10% of container) and retroactively spills once overflow
+//     reaches 10% of the container so GOGC=100 stays bounded on large corpora.
+func TestStoreMocks_AutomaticContainerTwoStageLaxSpill(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	base := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	body := strings.Repeat("Z", 64*1024)
+	makeHTTP := func(i int) *models.Mock {
+		ts := base.Add(time.Duration(i) * time.Millisecond)
+		return &models.Mock{
+			Name: fmt.Sprintf("auto-http-%02d", i),
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://svc/auto/%d", i), ProtoMajor: 1, ProtoMinor: 1},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+	}
+
+	t.Run("with GOMEMLIMIT keeps near-trigger resident then retro-spills at 10 pct without double-count", func(t *testing.T) {
+		a := strictAgent(false)
+		// 2 MiB container + 1.8 MiB GOMEMLIMIT => LaxSpillTriggerBytes = 1 MiB (16 * 64 KiB <= 70% of 1.8 MiB),
+		// deepTrigger = 10% (~204 KiB => 4 * 64 KiB = 256 KiB).
+		resBudget := proxyPkg.MockMemoryBudget{
+			ContainerBytes:  2 << 20,
+			GoMemLimitBytes: 1800 << 10,
+			BudgetBytes:     1500 << 10,
+			Bounded:         true,
+			FromEnv:         false,
+		}
+		st := mockIngestState{
+			storage:        &ClientMockStorage{},
+			resBudget:      resBudget,
+			resBudgetBytes: 1500 << 10,
+		}
+		t.Cleanup(func() {
+			if st.disk != nil {
+				_ = st.disk.Close()
+			}
+		})
+		// Ingest 18 HTTP mocks: mocks 0..14 (~999 KiB with metadata) stay
+		// resident; mock 15 crosses the 1 MiB trigger so mocks 15..17 spill
+		// (192 KiB < 204 KiB deepTrigger) without retroactive dump.
+		for i := 0; i < 18; i++ {
+			require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(i), true))
+		}
+		require.NoError(t, a.flushPendingSpills(&st))
+		require.NotNil(t, st.disk)
+		require.Equal(t, 3, st.disk.SpilledResponses(), "only near-trigger overflow should spill before 10 pct deep trigger")
+		require.NotNil(t, st.storage.filtered[0].Spec.HTTPResp, "initial mock must stay resident in RAM")
+		require.Nil(t, st.storage.filtered[17].Spec.HTTPResp, "overflow mock must be spilled")
+
+		// 1 more overflow mock pushes laxOverflowBytes to 256 KiB >= 204 KiB:
+		// triggers Stage 2 retroactive spill of all 15 initial resident mocks
+		// with exact SpilledResponses() == 19 (no duplicate spilling).
+		require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(18), true))
+		require.NoError(t, a.flushPendingSpills(&st))
+		require.Equal(t, 19, st.disk.SpilledResponses(), "deep overflow must retro-spill initial mocks with exact count")
+		require.Nil(t, st.storage.filtered[0].Spec.HTTPResp)
+		require.Zero(t, st.laxResidentRespBytes)
+	})
+
+	t.Run("with GOMEMLIMIT non-spillable headroom rescue flushes pending spills without double-count", func(t *testing.T) {
+		a := strictAgent(false)
+		resBudget := proxyPkg.MockMemoryBudget{
+			ContainerBytes:  2 << 20,
+			GoMemLimitBytes: 1800 << 10,
+			BudgetBytes:     1500 << 10,
+			Bounded:         true,
+			FromEnv:         false,
+		}
+		st := mockIngestState{
+			storage:        &ClientMockStorage{},
+			resBudget:      resBudget,
+			resBudgetBytes: 1500 << 10,
+		}
+		t.Cleanup(func() {
+			if st.disk != nil {
+				_ = st.disk.Close()
+			}
+		})
+		// Ingest mocks 0..14 resident (~999 KiB), then pre-open a zero-mem-cap
+		// DiskMocks so Stage 1 overflow mocks 15..17 queue into d.pendingSpills
+		// (exercising FlushPendingSpills before retroactive spill).
+		for i := 0; i < 15; i++ {
+			require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(i), true))
+		}
+		zeroCapDisk, err := proxyPkg.NewDiskMocksWithBudget(zap.NewNop(), 0)
+		require.NoError(t, err)
+		st.disk = zeroCapDisk
+		st.storage.diskMocks = zeroCapDisk
+		for i := 15; i < 18; i++ {
+			require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(i), true))
+		}
+		require.True(t, st.disk.HasPendingSpills(), "precondition: Stage 1 overflow mocks must sit in pendingSpills before headroom rescue")
+		require.Greater(t, st.laxResidentRespBytes, int64(0), "precondition: initial HTTP mocks must still be resident before headroom rescue")
+
+		// Non-spillable mock pushes residentBytes > resBudgetBytes: must flush
+		// pending Stage 1 spills first and retro-spill initial 15 exactly once.
+		bigGeneric := &models.Mock{
+			Name: "auto-generic-rescue",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				GenericResponses: []models.Payload{{Message: []models.OutputBinary{{Data: strings.Repeat("G", 600*1024)}}}},
+			},
+		}
+		require.NoError(t, a.routeAndBoundMock(&st, bigGeneric, true))
+		require.NoError(t, a.flushPendingSpills(&st))
+		require.Equal(t, 18, st.disk.SpilledResponses(), "headroom rescue must spill all 18 HTTP mocks with zero duplicates")
+		require.Nil(t, st.storage.filtered[0].Spec.HTTPResp)
+		require.Zero(t, st.laxResidentRespBytes)
+	})
+
+	t.Run("with tight GOMEMLIMIT retro-spills immediately on Stage 1", func(t *testing.T) {
+		a := strictAgent(false)
+		// Models k8s-proxy 768 MiB pod (GOMEMLIMIT = 256 MiB < 50% trigger 384 MiB):
+		// here 2 MiB container + 1 MiB GOMEMLIMIT => 1 MiB trigger > 70% of 1 MiB.
+		resBudget := proxyPkg.MockMemoryBudget{
+			ContainerBytes:  2 << 20,
+			GoMemLimitBytes: 1 << 20,
+			BudgetBytes:     1500 << 10,
+			Bounded:         true,
+			FromEnv:         false,
+		}
+		st := mockIngestState{
+			storage:        &ClientMockStorage{},
+			resBudget:      resBudget,
+			resBudgetBytes: 1500 << 10,
+		}
+		t.Cleanup(func() {
+			if st.disk != nil {
+				_ = st.disk.Close()
+			}
+		})
+		for i := 0; i < 17; i++ {
+			require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(i), true))
+		}
+		require.NoError(t, a.flushPendingSpills(&st))
+		require.NotNil(t, st.disk)
+		require.Equal(t, 17, st.disk.SpilledResponses(), "tight GOMEMLIMIT must retroactively spill immediately on Stage 1")
+		require.Nil(t, st.storage.filtered[0].Spec.HTTPResp)
+		require.Zero(t, st.laxResidentRespBytes)
+	})
+
+	t.Run("without GOMEMLIMIT defers retroactive spill until 10 pct deep overflow", func(t *testing.T) {
+		a := strictAgent(false)
+		// 2 MiB container, GoMemLimitBytes == 0 =>
+		// LaxSpillTriggerBytes = 35% (~716 KiB = 11 * 64 KiB + partial),
+		// deepTrigger = 10% (~204 KiB = 4 * 64 KiB).
+		resBudget := proxyPkg.MockMemoryBudget{
+			ContainerBytes: 2 << 20,
+			BudgetBytes:    1500 << 10,
+			Bounded:        true,
+			FromEnv:        false,
+		}
+		st := mockIngestState{
+			storage:        &ClientMockStorage{},
+			resBudget:      resBudget,
+			resBudgetBytes: 1500 << 10,
+		}
+		t.Cleanup(func() {
+			if st.disk != nil {
+				_ = st.disk.Close()
+			}
+		})
+		// Ingest 13 HTTP mocks (~832 KiB): mocks 0..10 stay resident, mocks 11..12
+		// spill (128 KiB overflow < 204 KiB deepTrigger) without retro-spilling.
+		for i := 0; i < 13; i++ {
+			require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(i), true))
+		}
+		require.NoError(t, a.flushPendingSpills(&st))
+		require.NotNil(t, st.disk)
+		require.Equal(t, 2, st.disk.SpilledResponses(), "near-trigger overflow must keep initial trigger resident")
+		require.NotNil(t, st.storage.filtered[0].Spec.HTTPResp)
+		require.Nil(t, st.storage.filtered[12].Spec.HTTPResp)
+
+		// Ingest 2 more HTTP mocks (total overflow 256 KiB >= 204 KiB deepTrigger):
+		// triggers Stage 2 retroactive spill of all prior resident HTTP mocks.
+		for i := 13; i < 15; i++ {
+			require.NoError(t, a.routeAndBoundMock(&st, makeHTTP(i), true))
+		}
+		require.NoError(t, a.flushPendingSpills(&st))
+		require.Equal(t, 15, st.disk.SpilledResponses(), "deep overflow must retroactively spill all initial HTTP mocks")
+		require.Nil(t, st.storage.filtered[0].Spec.HTTPResp)
+		require.Zero(t, st.laxResidentRespBytes)
+	})
+}

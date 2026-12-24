@@ -251,6 +251,7 @@ type mockIngestState struct {
 	resBudgetBytes        int64
 	residentBytes         int64
 	laxResidentRespBytes  int64
+	laxOverflowBytes      int64
 	pendingSpillBefore    map[*models.Mock]int64
 }
 
@@ -477,7 +478,7 @@ func (a *Agent) ensureSpillDisk(disk **proxyPkg.DiskMocks, storage *ClientMockSt
 		d.SetStartupCacheBudget(capBytes)
 	}
 	if resBudget.Bounded && resBudget.ContainerBytes > 0 {
-		d.SetPageCacheSoftCap(resBudget.ContainerBytes / 2)
+		d.SetPageCacheContainerLimit(resBudget.ContainerBytes)
 	}
 	*disk = d
 	if storage != nil {
@@ -567,6 +568,19 @@ func (a *Agent) retroactivelySpillResident(st *mockIngestState) error {
 	if st == nil || st.disk == nil || st.storage == nil {
 		return nil
 	}
+	// Flush any pending Stage 1 deferred spills first so already-spilled mocks
+	// have nil HTTPResp/MongoResponses and debited residentBytes before we scan
+	// storage.filtered/unfiltered (avoiding duplicate writes or double-counting).
+	if st.disk.HasPendingSpills() {
+		committed, err := st.disk.FlushPendingSpills()
+		st.debitCommittedSpills(committed)
+		if err != nil {
+			st.pendingSpillBefore = nil
+			a.logger.Warn("pending on-disk response spill flush failed before retroactive spill",
+				zap.Error(err))
+			return err
+		}
+	}
 	spillSlice := func(mocks []*models.Mock) error {
 		for _, pm := range mocks {
 			if !proxyPkg.EligibleForInPlaceResponseSpill(pm) {
@@ -611,6 +625,7 @@ func (a *Agent) retroactivelySpillResident(st *mockIngestState) error {
 			return err
 		}
 	}
+	st.laxResidentRespBytes = 0
 	return nil
 }
 
@@ -635,11 +650,40 @@ func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorI
 		if d == nil {
 			return false, 0, firstNonNilErr(priorInitErr, st.diskInitErr)
 		}
-		if created {
+		if created && st.resBudget.FromEnv {
 			if retroErr := a.retroactivelySpillResident(st); retroErr != nil {
 				st.spillFailed = true
 				st.spillErr = retroErr
 				return false, 0, retroErr
+			}
+		} else if !st.resBudget.FromEnv && st.laxResidentRespBytes > 0 {
+			needRetro := false
+			if st.resBudget.GoMemLimitBytes > 0 && st.laxResidentRespBytes > (st.resBudget.GoMemLimitBytes/100)*70 {
+				needRetro = true
+			}
+			deepBase := st.resBudget.ContainerBytes
+			if deepBase <= 0 {
+				deepBase = st.resBudget.GoMemLimitBytes
+			}
+			if !needRetro && deepBase > 0 {
+				st.laxOverflowBytes += int64(spillableResponseSize(mock))
+				deepTrigger := (deepBase / 100) * 10
+				if deepTrigger > 0 && st.laxOverflowBytes >= deepTrigger {
+					needRetro = true
+				}
+			}
+			if !needRetro && st.resBudgetBytes > 0 {
+				added := approxResidentMockBytes(mock)
+				if added > st.resBudgetBytes || st.residentBytes > st.resBudgetBytes-added {
+					needRetro = true
+				}
+			}
+			if needRetro {
+				if retroErr := a.retroactivelySpillResident(st); retroErr != nil {
+					st.spillFailed = true
+					st.spillErr = retroErr
+					return false, 0, retroErr
+				}
 			}
 		}
 		before := approxResidentMockBytes(mock)
@@ -659,15 +703,15 @@ func (a *Agent) maybeSpillInPlace(st *mockIngestState, mock *models.Mock, priorI
 	}
 	// If a non-spillable mock (e.g. Postgres/MySQL/Generic) would push total
 	// residentBytes over budget while earlier spillable HTTP/Mongo responses
-	// are still buffered in RAM, lazily initialize DiskMocks and retroactively
+	// are still buffered in RAM, ensure DiskMocks is open and retroactively
 	// spill those buffered responses first so mixed corpora are order-independent.
-	if st.disk == nil && st.laxResidentRespBytes > 0 && st.resBudgetBytes > 0 &&
-		st.residentBytes+approxResidentMockBytes(mock) > st.resBudgetBytes {
-		d, created := a.ensureSpillDisk(&st.disk, st.storage, &st.diskInitAttempted, &st.diskInitErr, st.resBudget)
-		if d == nil {
-			return false, 0, firstNonNilErr(priorInitErr, st.diskInitErr)
-		}
-		if created {
+	if st.laxResidentRespBytes > 0 && st.resBudgetBytes > 0 {
+		added := approxResidentMockBytes(mock)
+		if added > st.resBudgetBytes || st.residentBytes > st.resBudgetBytes-added {
+			d, _ := a.ensureSpillDisk(&st.disk, st.storage, &st.diskInitAttempted, &st.diskInitErr, st.resBudget)
+			if d == nil {
+				return false, 0, firstNonNilErr(priorInitErr, st.diskInitErr)
+			}
 			if retroErr := a.retroactivelySpillResident(st); retroErr != nil {
 				st.spillFailed = true
 				st.spillErr = retroErr
