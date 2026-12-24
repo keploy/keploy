@@ -6496,7 +6496,9 @@ func (m *MockManager) updateUnFilteredMockWithTrack(old *models.Mock, new *model
 	}
 	oldHasPII := models.MockHasPIIMaskedValues(old)
 	return m.consumeAtOptEpoch(served, false, restoreDoorUpdate, g, epochAtEntry, oldHasPII, mode,
-		func(piiRelaxed bool) bool { return m.updateUnFilteredTier(old, new, trackUnscoped, piiRelaxed) },
+		func(piiRelaxed bool, piiTest string) bool {
+			return m.updateUnFilteredTier(old, new, trackUnscoped, piiRelaxed, piiTest)
+		},
 		func() { m.observeServed(new, g.flight()) })
 }
 
@@ -6575,7 +6577,7 @@ func sameOutsideMockValue(old, new *models.Mock) bool {
 
 // updateUnFilteredTier files new over old in the session tier, and reports
 // whether it was consumed. It may run holding the round lock (consumeAt).
-func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, trackUnscoped, piiRelaxed bool) bool {
+func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
 	if old != nil && m.stalePooled(old) {
 		return false
 	}
@@ -6752,23 +6754,24 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 	// Mark usage if global changed (legacy behavior)
 	if updatedGlobal {
 		if err := m.flagMockAsUsed(models.MockState{
-			Name:             new.Name,
-			Kind:             new.Kind,
-			Usage:            models.Updated,
-			IsFiltered:       new.TestModeInfo.IsFiltered,
-			SortOrder:        new.TestModeInfo.SortOrder,
-			Type:             new.Spec.Metadata["type"],
-			DataPlane:        dataPlaneTyped(new),
-			Lifetime:         new.TestModeInfo.Lifetime,
-			ReqTimestampMock: models.FormatMockTimestamp(new.Spec.ReqTimestampMock),
-			ResTimestampMock: models.FormatMockTimestamp(new.Spec.ResTimestampMock),
-			AnswerPlaced:     models.IsAnswerPlaced(new),
-			ReqBodyNoise:     reqBodyNoiseOf(new.Spec),
-			Variables:        variablesOf(new.Spec),
-			Clocks:           clocksOf(new.Spec),
-			Binds:            bindsOf(new.Spec),
-			LearnedAfterEnd:  m.learnedAfterEnd(old, new),
-			PIIMaskedRelaxed: piiRelaxed,
+			Name:                  new.Name,
+			Kind:                  new.Kind,
+			Usage:                 models.Updated,
+			IsFiltered:            new.TestModeInfo.IsFiltered,
+			SortOrder:             new.TestModeInfo.SortOrder,
+			Type:                  new.Spec.Metadata["type"],
+			DataPlane:             dataPlaneTyped(new),
+			Lifetime:              new.TestModeInfo.Lifetime,
+			ReqTimestampMock:      models.FormatMockTimestamp(new.Spec.ReqTimestampMock),
+			ResTimestampMock:      models.FormatMockTimestamp(new.Spec.ResTimestampMock),
+			AnswerPlaced:          models.IsAnswerPlaced(new),
+			ReqBodyNoise:          reqBodyNoiseOf(new.Spec),
+			Variables:             variablesOf(new.Spec),
+			Clocks:                clocksOf(new.Spec),
+			Binds:                 bindsOf(new.Spec),
+			LearnedAfterEnd:       m.learnedAfterEnd(old, new),
+			PIIMaskedRelaxed:      piiRelaxed,
+			PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
 		}, old.TestModeInfo.StagedSet); err != nil {
 			if errors.Is(err, errPreviousSet) {
 				// The previous set's pool: not this set's consume.
@@ -6849,18 +6852,18 @@ func (m *MockManager) deleteFilteredMockTracked(mock models.Mock, outside, suite
 }
 
 func (m *MockManager) deleteFilteredMockWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
-	return m.consumeValueAtOpt(mock, true, restoreDoorFiltered, g, true, mode, func(mk models.Mock, piiRelaxed bool) bool {
-		return m.deleteFilteredTierWithTrack(mk, trackUnscoped, piiRelaxed)
+	return m.consumeValueAtOpt(mock, true, restoreDoorFiltered, g, true, mode, func(mk models.Mock, piiRelaxed bool, piiTest string) bool {
+		return m.deleteFilteredTierWithTrack(mk, trackUnscoped, piiRelaxed, piiTest)
 	})
 }
 
 // deleteFilteredTier takes mock out of its tier, the per-test one first, and
 // reports whether it was consumed.
 func (m *MockManager) deleteFilteredTier(mock models.Mock) bool {
-	return m.deleteFilteredTierWithTrack(mock, m.exact.scopedSuite.Load(), false)
+	return m.deleteFilteredTierWithTrack(mock, m.exact.scopedSuite.Load(), false, "")
 }
 
-func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool) bool {
+func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
 	if m.stalePooled(&mock) {
 		return false
 	}
@@ -6899,24 +6902,25 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 	}
 	if consumed {
 		if err := m.flagMockAsUsed(models.MockState{
-			Name:             mock.Name,
-			Kind:             mock.Kind,
-			Usage:            models.Deleted,
-			IsFiltered:       mock.TestModeInfo.IsFiltered,
-			SortOrder:        mock.TestModeInfo.SortOrder,
-			Type:             mock.Spec.Metadata["type"],
-			DataPlane:        dataPlaneTyped(&mock),
-			Lifetime:         mock.TestModeInfo.Lifetime,
-			ReqTimestampMock: models.FormatMockTimestamp(mock.Spec.ReqTimestampMock),
-			ResTimestampMock: models.FormatMockTimestamp(mock.Spec.ResTimestampMock),
-			AnswerPlaced:     models.IsAnswerPlaced(&mock),
-			ReqBodyNoise:     reqBodyNoiseOf(mock.Spec),
-			Variables:        variablesOf(mock.Spec),
-			Clocks:           clocksOf(mock.Spec),
-			Binds:            bindsOf(mock.Spec),
-			LearnedAfterEnd:  m.learnedAfterEndAt(removed, &mock),
-			CarryOver:        bootDelivery,
-			PIIMaskedRelaxed: piiRelaxed,
+			Name:                  mock.Name,
+			Kind:                  mock.Kind,
+			Usage:                 models.Deleted,
+			IsFiltered:            mock.TestModeInfo.IsFiltered,
+			SortOrder:             mock.TestModeInfo.SortOrder,
+			Type:                  mock.Spec.Metadata["type"],
+			DataPlane:             dataPlaneTyped(&mock),
+			Lifetime:              mock.TestModeInfo.Lifetime,
+			ReqTimestampMock:      models.FormatMockTimestamp(mock.Spec.ReqTimestampMock),
+			ResTimestampMock:      models.FormatMockTimestamp(mock.Spec.ResTimestampMock),
+			AnswerPlaced:          models.IsAnswerPlaced(&mock),
+			ReqBodyNoise:          reqBodyNoiseOf(mock.Spec),
+			Variables:             variablesOf(mock.Spec),
+			Clocks:                clocksOf(mock.Spec),
+			Binds:                 bindsOf(mock.Spec),
+			LearnedAfterEnd:       m.learnedAfterEndAt(removed, &mock),
+			CarryOver:             bootDelivery,
+			PIIMaskedRelaxed:      piiRelaxed,
+			PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
 		}, mock.TestModeInfo.StagedSet); err != nil {
 			if errors.Is(err, errPreviousSet) {
 				consumed = false
@@ -6967,7 +6971,7 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 	// round lock, where re-entering consumeValueAt -> exactConsumeAt -> lockRound
 	// would self-deadlock on round.mu. The outer consumeValueAt already ran
 	// exact-view / background settlement and invokes observeServed once on return.
-	if mock.Name != "" && m.deleteStartupTierWithTrack(mock, trackUnscoped, piiRelaxed) {
+	if mock.Name != "" && m.deleteStartupTierWithTrack(mock, trackUnscoped, piiRelaxed, piiTest) {
 		return true
 	}
 	// Last, the carry-over tier (models.CarryOverKind kinds only): a mock
@@ -6985,24 +6989,25 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 				return false
 			}
 			if err := m.flagMockAsUsed(models.MockState{
-				Name:             mk.Name,
-				Kind:             mk.Kind,
-				Usage:            models.Deleted,
-				IsFiltered:       mk.TestModeInfo.IsFiltered,
-				SortOrder:        mk.TestModeInfo.SortOrder,
-				Type:             mk.Spec.Metadata["type"],
-				DataPlane:        dataPlaneTyped(mk),
-				Lifetime:         mk.TestModeInfo.Lifetime,
-				ReqTimestampMock: models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
-				ResTimestampMock: models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
-				AnswerPlaced:     models.IsAnswerPlaced(mk),
-				ReqBodyNoise:     reqBodyNoiseOf(mock.Spec),
-				Variables:        variablesOf(mock.Spec),
-				Clocks:           clocksOf(mock.Spec),
-				Binds:            bindsOf(mock.Spec),
-				LearnedAfterEnd:  m.learnedAfterEnd(m.servedAs(mk), &mock),
-				CarryOver:        true,
-				PIIMaskedRelaxed: piiRelaxed,
+				Name:                  mk.Name,
+				Kind:                  mk.Kind,
+				Usage:                 models.Deleted,
+				IsFiltered:            mk.TestModeInfo.IsFiltered,
+				SortOrder:             mk.TestModeInfo.SortOrder,
+				Type:                  mk.Spec.Metadata["type"],
+				DataPlane:             dataPlaneTyped(mk),
+				Lifetime:              mk.TestModeInfo.Lifetime,
+				ReqTimestampMock:      models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
+				ResTimestampMock:      models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
+				AnswerPlaced:          models.IsAnswerPlaced(mk),
+				ReqBodyNoise:          reqBodyNoiseOf(mock.Spec),
+				Variables:             variablesOf(mock.Spec),
+				Clocks:                clocksOf(mock.Spec),
+				Binds:                 bindsOf(mock.Spec),
+				LearnedAfterEnd:       m.learnedAfterEnd(m.servedAs(mk), &mock),
+				CarryOver:             true,
+				PIIMaskedRelaxed:      piiRelaxed,
+				PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
 			}, mk.TestModeInfo.StagedSet); err != nil {
 				if errors.Is(err, errPreviousSet) {
 					m.bumpRevisionKind(mk.Kind)
@@ -7034,18 +7039,18 @@ func (m *MockManager) deleteUnFilteredMockTracked(mock models.Mock, outside, sui
 }
 
 func (m *MockManager) deleteUnFilteredMockWithTrack(mock models.Mock, g *roundGuard, trackUnscoped bool, mode unscopedRelaxMode) bool {
-	return m.consumeValueAt(mock, true, g, true, mode, func(mk models.Mock, piiRelaxed bool) bool {
-		return m.deleteUnFilteredTierWithTrack(mk, trackUnscoped, piiRelaxed)
+	return m.consumeValueAt(mock, true, g, true, mode, func(mk models.Mock, piiRelaxed bool, piiTest string) bool {
+		return m.deleteUnFilteredTierWithTrack(mk, trackUnscoped, piiRelaxed, piiTest)
 	})
 }
 
 // deleteUnFilteredTier takes mock out of the session tier, and reports
 // whether it was consumed.
 func (m *MockManager) deleteUnFilteredTier(mock models.Mock) bool {
-	return m.deleteUnFilteredTierWithTrack(mock, m.exact.scopedSuite.Load(), false)
+	return m.deleteUnFilteredTierWithTrack(mock, m.exact.scopedSuite.Load(), false, "")
 }
 
-func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool) bool {
+func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
 	if m.stalePooled(&mock) {
 		return false
 	}
@@ -7082,23 +7087,24 @@ func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnsco
 		}
 		m.unfilteredDeleted.Store(true)
 		if err := m.flagMockAsUsed(models.MockState{
-			Name:             mock.Name,
-			Kind:             mock.Kind,
-			Usage:            models.Deleted,
-			IsFiltered:       mock.TestModeInfo.IsFiltered,
-			SortOrder:        mock.TestModeInfo.SortOrder,
-			Type:             mock.Spec.Metadata["type"],
-			DataPlane:        dataPlaneTyped(&mock),
-			Lifetime:         mock.TestModeInfo.Lifetime,
-			ReqTimestampMock: models.FormatMockTimestamp(mock.Spec.ReqTimestampMock),
-			ResTimestampMock: models.FormatMockTimestamp(mock.Spec.ResTimestampMock),
-			AnswerPlaced:     models.IsAnswerPlaced(&mock),
-			ReqBodyNoise:     reqBodyNoiseOf(mock.Spec),
-			Variables:        variablesOf(mock.Spec),
-			Clocks:           clocksOf(mock.Spec),
-			Binds:            bindsOf(mock.Spec),
-			LearnedAfterEnd:  m.learnedAfterEndAt(removed, &mock),
-			PIIMaskedRelaxed: piiRelaxed,
+			Name:                  mock.Name,
+			Kind:                  mock.Kind,
+			Usage:                 models.Deleted,
+			IsFiltered:            mock.TestModeInfo.IsFiltered,
+			SortOrder:             mock.TestModeInfo.SortOrder,
+			Type:                  mock.Spec.Metadata["type"],
+			DataPlane:             dataPlaneTyped(&mock),
+			Lifetime:              mock.TestModeInfo.Lifetime,
+			ReqTimestampMock:      models.FormatMockTimestamp(mock.Spec.ReqTimestampMock),
+			ResTimestampMock:      models.FormatMockTimestamp(mock.Spec.ResTimestampMock),
+			AnswerPlaced:          models.IsAnswerPlaced(&mock),
+			ReqBodyNoise:          reqBodyNoiseOf(mock.Spec),
+			Variables:             variablesOf(mock.Spec),
+			Clocks:                clocksOf(mock.Spec),
+			Binds:                 bindsOf(mock.Spec),
+			LearnedAfterEnd:       m.learnedAfterEndAt(removed, &mock),
+			PIIMaskedRelaxed:      piiRelaxed,
+			PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
 		}, mock.TestModeInfo.StagedSet); err != nil {
 			if errors.Is(err, errPreviousSet) {
 				// The previous set's pool: not this set's consume. The
@@ -7172,18 +7178,18 @@ func (m *MockManager) deleteStartupMockWithTrack(mock models.Mock, g *roundGuard
 		// The observer is told of no unnamed mock.
 		return false
 	}
-	return m.consumeValueAtOpt(mock, true, restoreDoorStartup, g, observe, mode, func(mk models.Mock, piiRelaxed bool) bool {
-		return m.deleteStartupTierWithTrack(mk, trackUnscoped, piiRelaxed)
+	return m.consumeValueAtOpt(mock, true, restoreDoorStartup, g, observe, mode, func(mk models.Mock, piiRelaxed bool, piiTest string) bool {
+		return m.deleteStartupTierWithTrack(mk, trackUnscoped, piiRelaxed, piiTest)
 	})
 }
 
 // deleteStartupTier takes mock out of the startup tier, and reports whether
 // it was consumed.
 func (m *MockManager) deleteStartupTier(mock models.Mock) bool {
-	return m.deleteStartupTierWithTrack(mock, m.exact.scopedSuite.Load(), false)
+	return m.deleteStartupTierWithTrack(mock, m.exact.scopedSuite.Load(), false, "")
 }
 
-func (m *MockManager) deleteStartupTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool) bool {
+func (m *MockManager) deleteStartupTierWithTrack(mock models.Mock, trackUnscoped, piiRelaxed bool, piiTest string) bool {
 	if m.stalePooled(&mock) {
 		return false
 	}
@@ -7191,13 +7197,13 @@ func (m *MockManager) deleteStartupTierWithTrack(mock models.Mock, trackUnscoped
 	// pod: record usage (Updated, ReadThrough=true) without deleting them from
 	// m.readThrough. observe=false because consumeValueAt already calls observeServed.
 	if m.isReadThroughMock(&mock) {
-		m.recordReadThroughHit(&mock, false, piiRelaxed)
+		m.recordReadThroughHit(&mock, false, piiRelaxed, piiTest)
 		return true
 	}
 	m.treesMu.RLock()
 	tree := m.startup
 	m.treesMu.RUnlock()
-	if !m.deleteStartupMockFromRelaxed(tree, mock, piiRelaxed) {
+	if !m.deleteStartupMockFromRelaxed(tree, mock, piiRelaxed, piiTest) {
 		return false
 	}
 	m.recordUnscopedSpent(&mock, trackUnscoped)
@@ -7228,10 +7234,10 @@ func (m *MockManager) stalePooledRead(mk *models.Mock, read func()) bool {
 // from it, and is judged by it (TreeDb.bootBuilt, the generation of the mock
 // it holds).
 func (m *MockManager) deleteStartupMockFrom(tree *TreeDb, mock models.Mock) bool {
-	return m.deleteStartupMockFromRelaxed(tree, mock, false)
+	return m.deleteStartupMockFromRelaxed(tree, mock, false, "")
 }
 
-func (m *MockManager) deleteStartupMockFromRelaxed(tree *TreeDb, mock models.Mock, piiRelaxed bool) bool {
+func (m *MockManager) deleteStartupMockFromRelaxed(tree *TreeDb, mock models.Mock, piiRelaxed bool, piiTest string) bool {
 	if tree == nil {
 		return false
 	}
@@ -7298,23 +7304,24 @@ func (m *MockManager) deleteStartupMockFromRelaxed(tree *TreeDb, mock models.Moc
 			m.startupRestorableMu.Unlock()
 		}
 		if err := m.flagMockAsUsed(models.MockState{
-			Name:             mk.Name,
-			Kind:             mk.Kind,
-			Usage:            usage,
-			IsFiltered:       mk.TestModeInfo.IsFiltered,
-			SortOrder:        mk.TestModeInfo.SortOrder,
-			Type:             mk.Spec.Metadata["type"],
-			DataPlane:        dataPlaneTyped(mk),
-			Lifetime:         mk.TestModeInfo.Lifetime,
-			ReqTimestampMock: models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
-			ResTimestampMock: models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
-			AnswerPlaced:     models.IsAnswerPlaced(mk),
-			ReqBodyNoise:     learnedNoiseOf(mk.Spec, mock.Spec),
-			Variables:        variablesOf(mock.Spec),
-			Clocks:           clocksOf(mock.Spec),
-			Binds:            bindsOf(mock.Spec),
-			LearnedAfterEnd:  m.learnedAfterEnd(m.servedAs(mk), &mock),
-			PIIMaskedRelaxed: piiRelaxed,
+			Name:                  mk.Name,
+			Kind:                  mk.Kind,
+			Usage:                 usage,
+			IsFiltered:            mk.TestModeInfo.IsFiltered,
+			SortOrder:             mk.TestModeInfo.SortOrder,
+			Type:                  mk.Spec.Metadata["type"],
+			DataPlane:             dataPlaneTyped(mk),
+			Lifetime:              mk.TestModeInfo.Lifetime,
+			ReqTimestampMock:      models.FormatMockTimestamp(mk.Spec.ReqTimestampMock),
+			ResTimestampMock:      models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
+			AnswerPlaced:          models.IsAnswerPlaced(mk),
+			ReqBodyNoise:          learnedNoiseOf(mk.Spec, mock.Spec),
+			Variables:             variablesOf(mock.Spec),
+			Clocks:                clocksOf(mock.Spec),
+			Binds:                 bindsOf(mock.Spec),
+			LearnedAfterEnd:       m.learnedAfterEnd(m.servedAs(mk), &mock),
+			PIIMaskedRelaxed:      piiRelaxed,
+			PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
 			// A registered kind's startup-band mock first consumed after a
 			// test fired (a startup push to a consumer created lazily, or
 			// held back by its permits) is consumed outside its own window,
@@ -8058,8 +8065,8 @@ func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, t
 	} else if v := m.exactView(); v != nil && v.test == "" {
 		m.prepareOutside()
 	}
-	return m.consumeValueAtOptEpoch(mock, false, restoreDoorUsage, g, epochAtEntry, true, mode, func(mk models.Mock, piiRelaxed bool) bool {
-		return m.markUsedTierWithTrack(mk, trackUnscoped, learnEndedAtEntry, piiRelaxed)
+	return m.consumeValueAtOptEpoch(mock, false, restoreDoorUsage, g, epochAtEntry, true, mode, func(mk models.Mock, piiRelaxed bool, piiTest string) bool {
+		return m.markUsedTierWithTrack(mk, trackUnscoped, learnEndedAtEntry, piiRelaxed, piiTest)
 	})
 }
 
@@ -8068,10 +8075,10 @@ func (m *MockManager) markMockAsUsedWithTrack(mock models.Mock, g *roundGuard, t
 // never gets here, so a test's own mock, which the staging does not hold, is
 // never read against the staging.
 func (m *MockManager) markUsedTier(mock models.Mock) bool {
-	return m.markUsedTierWithTrack(mock, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), false)
+	return m.markUsedTierWithTrack(mock, m.exact.scopedSuite.Load(), m.exact.learnEnded.Load(), false, "")
 }
 
-func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, learnEndedAtEntry, piiRelaxed bool) bool {
+func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, learnEndedAtEntry, piiRelaxed bool, piiTest string) bool {
 	if mock.Name == "" {
 		return false
 	}
@@ -8118,8 +8125,9 @@ func (m *MockManager) markUsedTierWithTrack(mock models.Mock, trackUnscoped, lea
 		Binds:     bindsOf(mock.Spec),
 		// Learning the consume carries beyond what exact serving handed
 		// the parser out, once the set's learn step ended.
-		LearnedAfterEnd:  learned,
-		PIIMaskedRelaxed: piiRelaxed,
+		LearnedAfterEnd:       learned,
+		PIIMaskedRelaxed:      piiRelaxed,
+		PIIMaskedRelaxedTests: piiRelaxedTestsOf(piiTest),
 		// A registered kind's per-test mock consumed outside the current
 		// window (a server push delivered late) belongs to its own window.
 		CarryOver: m.consumedOutOfWindow(mock),
@@ -9356,6 +9364,7 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 		// carried into a later drain's strict serves.
 		mock.ServedWithHeaderExcusal = mock.ServedWithHeaderExcusal || m.consumedList[idx].ServedWithHeaderExcusal
 		mock.PIIMaskedRelaxed = mock.PIIMaskedRelaxed || m.consumedList[idx].PIIMaskedRelaxed
+		mock.PIIMaskedRelaxedTests = unionTestNames(m.consumedList[idx].PIIMaskedRelaxedTests, mock.PIIMaskedRelaxedTests)
 		// A consume of the open test's that the edge rule gave it stays said
 		// so (MockState.EdgeOwned) when a later state for it, recorded after
 		// a staging that no longer holds it, does not say it; a credit to
@@ -9376,6 +9385,7 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 		persist := mock
 		persist.ServedWithHeaderExcusal = false
 		persist.PIIMaskedRelaxed = false
+		persist.PIIMaskedRelaxedTests = nil
 		m.consumedPersistent[mock.Name] = persist
 	}
 	if served && m.servedCount != nil {
