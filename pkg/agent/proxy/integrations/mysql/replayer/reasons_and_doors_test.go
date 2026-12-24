@@ -158,7 +158,8 @@ func TestMySQLDoorOrder_RealStore(t *testing.T) {
 				go func(idx int) {
 					defer wg.Done()
 					<-start
-					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(reqs[idx]), mm, dctx)
+					connCtx := &wire.DecodeContext{Database: "shop"}
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(reqs[idx]), mm, connCtx)
 					if err == nil && ok {
 						got[idx] = okInfo(resp)
 						oks[idx] = true
@@ -208,7 +209,8 @@ func TestMySQLDoorOrder_RealStore(t *testing.T) {
 				go func(idx int) {
 					defer wg.Done()
 					<-start
-					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(reqs[idx]), cmm, dctx)
+					connCtx := &wire.DecodeContext{Database: "shop"}
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(reqs[idx]), cmm, connCtx)
 					if err == nil && ok {
 						got[idx] = okInfo(resp)
 						oks[idx] = true
@@ -764,25 +766,117 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 	})
 
 	t.Run("no_early_parser_known_value_check_before_dynamicval", func(t *testing.T) {
-		// Record a known date/report value in an earlier mock so dynamicval's
-		// origin index sees it, then verify mysql/replayer never refuses before
-		// dynamicval's own date/value rules run.
+		// 1. Seed a known comma-separated ID list in an earlier mock's ANSWER
+		// so dynamicval's origin index marks it known; reordered numbers must
+		// reach dynamicval (which serves them) instead of an early parser-side
+		// known-value refusal.
+		// 2. Also verify known-date / report-date queries are served cleanly.
+		recListQ := "SELECT id FROM items WHERE ids = '1001,1002,1003' AND kind = 'batch'"
+		liveListQ := "SELECT id FROM items WHERE ids = '1003,1001,1002' AND kind = 'batch'"
 		recDateQ := "SELECT id FROM exports WHERE report_day = '2026-12-24' AND kind = 'daily'"
 		liveDateQ := "SELECT id FROM exports WHERE report_day = '2027-01-02' AND kind = 'daily'"
 		recRepQ := "SELECT id FROM exports WHERE tag = 'report-2026-12-24' AND kind = 'daily'"
 		liveRepQ := "SELECT id FROM exports WHERE tag = 'report-2027-01-02' AND kind = 'daily'"
 
-		knownSeed := mkTestMySQLQueryMock(t, "known-seed", "SELECT '2026-12-24', 'report-2026-12-24'", "seed-ok", base.Add(-2*time.Second), nil, nil)
+		knownSeed := mkTestMySQLQueryMock(t, "known-seed", "SELECT ids FROM seed WHERE id = 1", "1001,1002,1003", base.Add(-2*time.Second), nil, nil)
+		mList := mkTestMySQLQueryMock(t, "exp-list", recListQ, "ok-list", base.Add(500*time.Millisecond), nil, nil)
 		mDate := mkTestMySQLQueryMock(t, "exp-date", recDateQ, "ok-date", base.Add(time.Second), nil, nil)
 		mRep := mkTestMySQLQueryMock(t, "exp-rep", recRepQ, "ok-rep", base.Add(2*time.Second), nil, nil)
 		core, logs := observer.New(zapcore.InfoLevel)
-		mm := makeExactTestMySQLManager(t, "cov-known-date", []*models.Mock{knownSeed, mDate, mRep}, nil, []*models.Mock{knownSeed, mDate, mRep}, winStart, winEnd, base.AddDate(0, 0, 9))
+		mm := makeExactTestMySQLManager(t, "cov-known-date", []*models.Mock{knownSeed, mList, mDate, mRep}, nil, []*models.Mock{knownSeed, mList, mDate, mRep}, winStart, winEnd, base.AddDate(0, 0, 9))
 
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.New(core), liveQueryReq(liveListQ), mm, dctx); err != nil || !ok || okInfo(resp) != "ok-list" {
+			t.Fatalf("known answer list reordered 1001,1002,1003 -> 1003,1001,1002 = (%q, ok=%v, miss=%s, err=%v), want ok-list", okInfo(resp), ok, miss, err)
+		}
 		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.New(core), liveQueryReq(liveDateQ), mm, dctx); err != nil || !ok || okInfo(resp) != "ok-date" {
 			t.Fatalf("known recorded date 2026-12-24 -> 2027-01-02 = (%q, ok=%v, miss=%s, err=%v), want ok-date", okInfo(resp), ok, miss, err)
 		}
 		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.New(core), liveQueryReq(liveRepQ), mm, dctx); err != nil || !ok || okInfo(resp) != "ok-rep" {
 			t.Fatalf("known recorded report-2026-12-24 -> report-2027-01-02 = (%q, ok=%v, miss=%s, err=%v, logs=%d), want ok-rep served", okInfo(resp), ok, miss, err, logs.Len())
+		}
+	})
+
+	t.Run("point18_live_repeat_filed_under_live_values", func(t *testing.T) {
+		dayD := base
+		dayDm1 := base.AddDate(0, 0, -1)
+		dayDp1 := base.AddDate(0, 0, 1)
+		d0 := dayD.Format("2006-01-02")
+		dm1 := dayDm1.Format("2006-01-02")
+		dp1 := dayDp1.Format("2006-01-02")
+		selExecSQL := "SELECT total FROM daily_sales WHERE day = ?"
+		insExecSQL := "INSERT INTO daily_log (day, note) VALUES (?, 'ok')"
+		p18Ctx := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{1: selExecSQL, 2: insExecSQL}}
+
+		// 1. Read (COM_QUERY + COM_STMT_EXECUTE): recorded [D->1, D-1->2], called [D+1, D] on D+1 -> 1, 2;
+		// then repeating D+1 gets 1 and repeating D gets 2 (filed under live values).
+		rq1 := mkTestMySQLQueryMock(t, "p18-rq-1", fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", d0), "ans-1", dayD.Add(time.Second), nil, nil)
+		rq2 := mkTestMySQLQueryMock(t, "p18-rq-2", fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", dm1), "ans-2", dayD.Add(2*time.Second), nil, nil)
+		mmRQ := makeExactTestMySQLManager(t, "p18-read-q", []*models.Mock{rq1, rq2}, nil, []*models.Mock{rq1, rq2}, winStart, winEnd, dayDp1)
+		got1, ok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", dp1)), mmRQ, p18Ctx)
+		got2, ok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", d0)), mmRQ, p18Ctx)
+		got3, ok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", dp1)), mmRQ, p18Ctx)
+		got4, ok4, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", d0)), mmRQ, p18Ctx)
+		if !ok1 || okInfo(got1) != "ans-1" || !ok2 || okInfo(got2) != "ans-2" || !ok3 || okInfo(got3) != "ans-1" || !ok4 || okInfo(got4) != "ans-2" {
+			t.Fatalf("point18 read query [D+1,D,D+1,D] = (%q/%v, %q/%v, %q/%v, %q/%v), want (ans-1, ans-2, ans-1, ans-2)",
+				okInfo(got1), ok1, okInfo(got2), ok2, okInfo(got3), ok3, okInfo(got4), ok4)
+		}
+
+		re1 := mkTestMySQLExecMock(t, "p18-re-1", selExecSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: d0}}, "eans-1", dayD.Add(time.Second), nil)
+		re2 := mkTestMySQLExecMock(t, "p18-re-2", selExecSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: dm1}}, "eans-2", dayD.Add(2*time.Second), nil)
+		mmRE := makeExactTestMySQLManager(t, "p18-read-e", []*models.Mock{re1, re2}, nil, []*models.Mock{re1, re2}, winStart, winEnd, dayDp1)
+		eg1, eok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: dp1}}), mmRE, p18Ctx)
+		eg2, eok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(1, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: d0}}), mmRE, p18Ctx)
+		if !eok1 || okInfo(eg1) != "eans-1" || !eok2 || okInfo(eg2) != "eans-2" {
+			t.Fatalf("point18 read exec [D+1,D] = (%q/%v, %q/%v), want (eans-1, eans-2)", okInfo(eg1), eok1, okInfo(eg2), eok2)
+		}
+
+		// 2. Write (COM_QUERY + COM_STMT_EXECUTE): recorded [D->1, D-1->2], called [D+1, D] on D+1 -> 1, 2;
+		// then repeating D+1 or D is refused (real live repeat write).
+		wq1 := mkTestMySQLQueryMock(t, "p18-wq-1", fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", d0), "wans-1", dayD.Add(time.Second), nil, nil)
+		wq2 := mkTestMySQLQueryMock(t, "p18-wq-2", fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", dm1), "wans-2", dayD.Add(2*time.Second), nil, nil)
+		mmWQ := makeExactTestMySQLManager(t, "p18-write-q", []*models.Mock{wq1, wq2}, nil, []*models.Mock{wq1, wq2}, winStart, winEnd, dayDp1)
+		wg1, wok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", dp1)), mmWQ, p18Ctx)
+		wg2, wok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", d0)), mmWQ, p18Ctx)
+		_, wok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", dp1)), mmWQ, p18Ctx)
+		if !wok1 || okInfo(wg1) != "wans-1" || !wok2 || okInfo(wg2) != "wans-2" || wok3 {
+			t.Fatalf("point18 write query [D+1,D,D+1] = (%q/%v, %q/%v, ok3=%v), want (wans-1, wans-2, false)",
+				okInfo(wg1), wok1, okInfo(wg2), wok2, wok3)
+		}
+
+		we1 := mkTestMySQLExecMock(t, "p18-we-1", insExecSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: d0}}, "weans-1", dayD.Add(time.Second), nil)
+		we2 := mkTestMySQLExecMock(t, "p18-we-2", insExecSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: dm1}}, "weans-2", dayD.Add(2*time.Second), nil)
+		mmWE := makeExactTestMySQLManager(t, "p18-write-e", []*models.Mock{we1, we2}, nil, []*models.Mock{we1, we2}, winStart, winEnd, dayDp1)
+		weg1, weok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(2, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: dp1}}), mmWE, p18Ctx)
+		weg2, weok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(2, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: d0}}), mmWE, p18Ctx)
+		_, weok3, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveExecReq(2, []mysql.Parameter{{Type: uint16(mysql.FieldTypeString), Value: d0}}), mmWE, p18Ctx)
+		if !weok1 || okInfo(weg1) != "weans-1" || !weok2 || okInfo(weg2) != "weans-2" || weok3 {
+			t.Fatalf("point18 write exec [D+1,D,D] = (%q/%v, %q/%v, ok3=%v), want (weans-1, weans-2, false)",
+				okInfo(weg1), weok1, okInfo(weg2), weok2, weok3)
+		}
+
+		// 3. Look-alike taking own D does NOT hide equal start-up copy for live D (Door c).
+		su := mkTestMySQLStartupQueryMock(t, "p18-startup-d", fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", d0), "startup-d", dayD.Add(-5*time.Minute))
+		so1 := mkTestMySQLQueryMock(t, "p18-own-d", fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", d0), "own-1", dayD.Add(time.Second), nil, nil)
+		so2 := mkTestMySQLQueryMock(t, "p18-own-dm1", fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", dm1), "own-2", dayD.Add(2*time.Second), nil, nil)
+		mmSU := makeExactTestMySQLManager(t, "p18-startup-door-c", []*models.Mock{so1, so2}, []*models.Mock{su}, []*models.Mock{so1, so2}, winStart, winEnd, dayDp1)
+		sg1, sok1, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", dp1)), mmSU, p18Ctx)
+		sg2, sok2, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("SELECT total FROM daily_sales WHERE day = '%s'", d0)), mmSU, p18Ctx)
+		if !sok1 || okInfo(sg1) != "own-1" || !sok2 || okInfo(sg2) != "startup-d" {
+			t.Fatalf("point18 look-alike spent own D -> live D door(c) = (%q/%v, %q/%v), want (own-1, startup-d)",
+				okInfo(sg1), sok1, okInfo(sg2), sok2)
+		}
+
+		// 4. Restage (WhenRestaged) clears live-answered state even under the same test name.
+		rst1 := mkTestMySQLQueryMock(t, "p18-rst-1", fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", d0), "rst-1", dayD.Add(time.Second), nil, nil)
+		mmRst := makeExactTestMySQLManager(t, "p18-restage", []*models.Mock{rst1}, nil, []*models.Mock{rst1}, winStart, winEnd, dayDp1)
+		if r1, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", dp1)), mmRst, p18Ctx); !ok || okInfo(r1) != "rst-1" {
+			t.Fatalf("pre-restage write failed: %q/%v", okInfo(r1), ok)
+		}
+		rst2 := mkTestMySQLQueryMock(t, "p18-rst-2", fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", d0), "rst-2", dayD.Add(2*time.Second), nil, nil)
+		mmRst.SetMocksWithWindow([]*models.Mock{rst2}, nil, winStart, winEnd)
+		mmRst.ServeExactTest("p18-restage", []*models.Mock{rst2})
+		if r2, ok, _, _ := replayer.MatchForTest(ctx, zap.NewNop(), liveQueryReq(fmt.Sprintf("INSERT INTO daily_log (day, note) VALUES ('%s', 'ok')", dp1)), mmRst, p18Ctx); !ok || okInfo(r2) != "rst-2" {
+			t.Fatalf("post-restage write same live value = (%q/%v), want (rst-2, true)", okInfo(r2), ok)
 		}
 	})
 }

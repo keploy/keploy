@@ -641,8 +641,8 @@ func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval
 // and >=8 alphanumeric hex parts return VerdictUnclear; words/short numbers/
 // static calendar stamps stay VerdictDifferent). For ordinary values
 // (isIdent=false), dynamicval's three-way verdict is propagated verbatim
-// without pre- or post-dynamicval known-value filters so dynamicval's own
-// date/time rules always run before known-value checks.
+// without pre- or post-dynamicval known-value filters so dynamicval owns every
+// known-value, list-order, and date/time decision in one place.
 func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
