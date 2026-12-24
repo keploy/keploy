@@ -1459,11 +1459,16 @@ func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
 	lcs := commonSuffixLen(recVal[lcp:], liveVal[lcp:])
 	recLo, recHi := lcp, len(recVal)-lcs
 	liveLo, liveHi := lcp, len(liveVal)-lcs
-	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, func(sub string) bool { return isKnownRec(opts, sub) }) ||
-		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, func(sub string) bool { return isKnownLive(opts, sub) })
+	now := opts.Now
+	if now.IsZero() && !opts.RecordedAt.IsZero() {
+		now = time.Now().UTC()
+	}
+	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, opts.RecordedAt, now, allowCompact, func(sub string) bool { return isKnownRec(opts, sub) }) ||
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, now, opts.RecordedAt, allowCompact, func(sub string) bool { return isKnownLive(opts, sub) })
 }
 
-func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, check func(string) bool) bool {
+func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, valClock, otherClock time.Time, allowCompact bool, check func(string) bool) bool {
 	if diffLo >= diffHi {
 		return false
 	}
@@ -1492,8 +1497,25 @@ func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, check func
 	overlapsDiff := func(lo, hi int) bool {
 		return hi > diffLo && lo < diffHi
 	}
+	var maskedOther string
+	var maskedOtherCnt int
+	maskedOtherReady := false
 	differs := func(sub string) bool {
-		return len(sub) <= MaxJWTLen && check(sub) && !strings.Contains(otherVal, sub)
+		if len(sub) > MaxJWTLen || !check(sub) || strings.Contains(otherVal, sub) {
+			return false
+		}
+		// Do not refuse on a known piece when the other side carries the same
+		// piece after date masking (e.g. exports/orders-2026-12-24/<uuid>.csv).
+		if maskedSub, cnt := maskEmbeddedDates(sub, valClock, allowCompact); cnt > 0 && !isPureDateMask(maskedSub) {
+			if !maskedOtherReady {
+				maskedOther, maskedOtherCnt = maskEmbeddedDates(otherVal, otherClock, allowCompact)
+				maskedOtherReady = true
+			}
+			if maskedOtherCnt > 0 && strings.Contains(maskedOther, maskedSub) {
+				return false
+			}
+		}
+		return true
 	}
 	for a := 0; a < n; a++ {
 		idx := delims[a]
@@ -1536,7 +1558,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	for k, rv := range recKV {
 		lv, exists := liveKV[k]
 		if !exists {
-			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), func(sub string) bool { return isKnownRec(opts, sub) })) {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), time.Time{}, time.Time{}, false, func(sub string) bool { return isKnownRec(opts, sub) })) {
 				return true
 			}
 			continue
@@ -1550,7 +1572,7 @@ func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
 	}
 	for k, lv := range liveKV {
 		if _, exists := recKV[k]; !exists {
-			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), func(sub string) bool { return isKnownLive(opts, sub) })) {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), time.Time{}, time.Time{}, false, func(sub string) bool { return isKnownLive(opts, sub) })) {
 				return true
 			}
 		}
@@ -4648,29 +4670,56 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 	if isCommaSeparatedShortNumbersPermutation(recVal, liveVal) {
 		return VerdictUnclear, KindNone, "reordered comma-separated number list"
 	}
-	// (1c) Ephemeral container/pod addresses (private RFC1918/CGNAT/ULA IPs or
-	// Kubernetes pod hostnames, optionally with :port, or URLs whose only
-	// difference is that host[:port]) and identical templates differing only in
-	// embedded delimited calendar dates (e.g. report-2026-12-23 vs
-	// report-2026-12-24) stay VerdictUnclear even if seen in earlier recorded
-	// answers or requests.
-	if isEphemeralContainerAddressPair(recVal, liveVal) {
+	// (1c) Ephemeral container/pod addresses (same Deployment/IP -> Unclear,
+	// different Deployment pod prefix -> Different) and identical templates
+	// differing only in embedded dates/datetimes (delimited or near-clock
+	// compact dates).
+	switch classifyEphemeralContainerAddressPair(recVal, liveVal) {
+	case ephemeralPairSame:
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
 		return VerdictUnclear, KindNone, "ephemeral container or pod address"
+	case ephemeralPairDifferentPodDeployment:
+		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
-	if isSameTemplateWithDifferentDatesPair(recVal, liveVal) {
+	if isSameTemplateWithDifferentDatesPair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
 		return VerdictUnclear, KindNone, "same template with different embedded dates"
 	}
+	// (1d) Unified calendar-period rule and near-clock YYYYMMDD rule run
+	// BEFORE the known check (excluding non-calendar field names). Non-known
+	// both-today YYYYMMDD values pass through to Step (3) MatchTimestamp so
+	// they stay VerdictAppMinted like ISO dates today.
+	if isCalendarPeriodClockPair(recVal, liveVal, opts) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
+	}
+	if isRecentCompactDatePair(recVal, liveVal, opts) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		if isKnownPair(opts, recVal, liveVal) || !isBothTodayPlainDatePair(recVal, liveVal, opts) {
+			return VerdictUnclear, KindNone, "compact calendar date within 400 days of clock"
+		}
+	}
 	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
-	// rotation which passes through recognized matching below.
+	// rotation (passes through recognized matching below) and both-today
+	// plain dates (recorded and live are each TODAY of their own clock ->
+	// VerdictUnclear).
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
 		if !rotated && isKnownPair(opts, recVal, liveVal) {
+			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
+				if opts.IndexIncomplete {
+					return VerdictUnclear, KindNone, "origin index is incomplete"
+				}
+				return VerdictUnclear, KindNone, "both dates match today of their own clock"
+			}
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
 	}
@@ -4735,12 +4784,6 @@ func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Ve
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
 		return VerdictUnclear, KindNone, "unrecognized date or time value"
-	}
-	if isCalendarPeriodClockPair(recVal, liveVal, opts) {
-		if opts.IndexIncomplete {
-			return VerdictUnclear, KindNone, "origin index is incomplete"
-		}
-		return VerdictUnclear, KindNone, "calendar period matches recording and live clocks"
 	}
 	if isRecentEpoch10Or13Pair(recVal, liveVal, opts) {
 		if opts.IndexIncomplete {
@@ -5258,6 +5301,9 @@ func cloudRegionBase(s string) (string, bool) {
 }
 
 func isFiscalQuarter(s string) bool {
+	if len(s) == 2 && (s[0] == 'Q' || s[0] == 'q') && s[1] >= '1' && s[1] <= '4' {
+		return true
+	}
 	return len(s) == 6 && (s[0] == '1' || s[0] == '2') && isShortDigits(s[:4], 4) &&
 		(s[4] == 'Q' || s[4] == 'q') && s[5] >= '1' && s[5] <= '4'
 }
@@ -5490,23 +5536,36 @@ func isEphemeralContainerAddressToken(s string) bool {
 	return false
 }
 
-func isEphemeralContainerAddressPair(recVal, liveVal string) bool {
+type ephemeralPairClass uint8
+
+const (
+	ephemeralPairNone ephemeralPairClass = iota
+	ephemeralPairSame
+	ephemeralPairDifferentPodDeployment
+)
+
+func classifyEphemeralContainerAddressPair(recVal, liveVal string) ephemeralPairClass {
 	if rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(recVal, false); ok1 {
 		if lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(liveVal, false); ok2 {
-			return rk == lk && rg == lg && rPort == lPort
+			if rk == lk && rg == lg && rPort == lPort {
+				return ephemeralPairSame
+			}
+			if rk != lk || (rk == ephemeralAddrPodName && rg != lg) {
+				return ephemeralPairDifferentPodDeployment
+			}
 		}
-		return false
+		return ephemeralPairNone
 	}
 	if !strings.Contains(recVal, "://") || !strings.Contains(liveVal, "://") {
-		return false
+		return ephemeralPairNone
 	}
 	if len(recVal) > 2048 || len(liveVal) > 2048 {
-		return false
+		return ephemeralPairNone
 	}
 	ru, err1 := url.Parse(recVal)
 	lu, err2 := url.Parse(liveVal)
 	if err1 != nil || err2 != nil || ru.Scheme == "" || lu.Scheme == "" || ru.Host == "" || lu.Host == "" {
-		return false
+		return ephemeralPairNone
 	}
 	if !strings.EqualFold(ru.Scheme, lu.Scheme) ||
 		ru.User.String() != lu.User.String() ||
@@ -5515,54 +5574,150 @@ func isEphemeralContainerAddressPair(recVal, liveVal string) bool {
 		ru.RawQuery != lu.RawQuery ||
 		ru.Fragment != lu.Fragment ||
 		ru.Host == lu.Host {
-		return false
+		return ephemeralPairNone
 	}
 	rk, rg, rPort, ok1 := parseEphemeralContainerHostPort(ru.Host, true)
 	lk, lg, lPort, ok2 := parseEphemeralContainerHostPort(lu.Host, true)
-	return ok1 && ok2 && rk == lk && rg == lg && rPort == lPort
+	if !ok1 || !ok2 {
+		return ephemeralPairNone
+	}
+	if rk == lk && rg == lg && rPort == lPort {
+		return ephemeralPairSame
+	}
+	if rk == ephemeralAddrPodName && lk == ephemeralAddrPodName && rg != lg {
+		return ephemeralPairDifferentPodDeployment
+	}
+	return ephemeralPairNone
 }
 
-const dateMaskPlaceholder = "\x00<DATE>\x00"
+const (
+	dateMaskPlaceholder        = "\x00<DATE>\x00"
+	compactDateMaskPlaceholder = "\x00<CDATE>\x00"
+	compactYMMaskPlaceholder   = "\x00<CYM>\x00"
+)
+
+func isPureDateMask(s string) bool {
+	return s == dateMaskPlaceholder || s == compactDateMaskPlaceholder || s == compactYMMaskPlaceholder
+}
 
 func isASCIIAlnumByte(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-func isEmbeddedDelimitedDateAt(s string, i, candLen int) bool {
-	end := i + candLen
-	if end > len(s) {
-		return false
+// timeOfDaySuffixLen returns the length of a leading HH:MM[:SS][.frac][tz]
+// suffix at the start of s (0 if none). Requires a non-alphanumeric boundary
+// immediately after the matched time-of-day.
+func timeOfDaySuffixLen(s string) int {
+	if len(s) < 5 || !isASCIIDigitByte(s[0]) || !isASCIIDigitByte(s[1]) || s[2] != ':' ||
+		!isASCIIDigitByte(s[3]) || !isASCIIDigitByte(s[4]) {
+		return 0
 	}
-	if end < len(s) && isASCIIAlnumByte(s[end]) {
-		return false
+	hh := int(s[0]-'0')*10 + int(s[1]-'0')
+	mm := int(s[3]-'0')*10 + int(s[4]-'0')
+	if hh > 23 || mm > 59 {
+		return 0
 	}
-	sub := s[i:end]
-	if candLen == 11 {
-		if (sub[2] == '-' && sub[6] == '-') || (sub[4] == '-' && sub[8] == '-') {
-			return isNonCompactPlainDate(sub)
+	pos := 5
+	if pos+3 <= len(s) && s[pos] == ':' && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) {
+		ss := int(s[pos+1]-'0')*10 + int(s[pos+2]-'0')
+		if ss > 60 {
+			return 0
 		}
-		return false
+		pos += 3
+		if pos+2 <= len(s) && s[pos] == '.' && isASCIIDigitByte(s[pos+1]) {
+			fracStart := pos + 1
+			fracEnd := fracStart
+			for fracEnd < len(s) && isASCIIDigitByte(s[fracEnd]) && fracEnd-fracStart < 9 {
+				fracEnd++
+			}
+			pos = fracEnd
+		}
 	}
-	return isAdditionalNumericDate(sub)
+	if pos < len(s) {
+		switch s[pos] {
+		case 'Z', 'z':
+			pos++
+		case '+', '-':
+			if pos+6 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) &&
+				s[pos+3] == ':' && isASCIIDigitByte(s[pos+4]) && isASCIIDigitByte(s[pos+5]) {
+				pos += 6
+			} else if pos+5 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) &&
+				isASCIIDigitByte(s[pos+3]) && isASCIIDigitByte(s[pos+4]) {
+				pos += 5
+			} else if pos+3 <= len(s) && isASCIIDigitByte(s[pos+1]) && isASCIIDigitByte(s[pos+2]) {
+				pos += 3
+			}
+		}
+	}
+	if pos < len(s) && isASCIIAlnumByte(s[pos]) {
+		return 0
+	}
+	return pos
 }
 
-func maskEmbeddedDelimitedDates(s string) (string, int) {
-	if len(s) < 8 || len(s) > 2048 || strings.IndexByte(s, 0) >= 0 {
+func embeddedDelimitedDateLenAt(s string, i, candLen int) int {
+	end := i + candLen
+	if end > len(s) {
+		return 0
+	}
+	sub := s[i:end]
+	valid := false
+	if candLen == 11 {
+		if (sub[2] == '-' && sub[6] == '-') || (sub[4] == '-' && sub[8] == '-') {
+			valid = isNonCompactPlainDate(sub)
+		}
+	} else {
+		valid = isAdditionalNumericDate(sub)
+	}
+	if !valid {
+		return 0
+	}
+	// If followed by T/t or space + time-of-day, mask date and time together.
+	if end < len(s) && (s[end] == 'T' || s[end] == 't' || s[end] == ' ') {
+		if tLen := timeOfDaySuffixLen(s[end+1:]); tLen > 0 {
+			return candLen + 1 + tLen
+		}
+	}
+	if end < len(s) && isASCIIAlnumByte(s[end]) {
+		return 0
+	}
+	return candLen
+}
+
+func maskEmbeddedDates(s string, clock time.Time, allowCompact bool) (string, int) {
+	if len(s) < 6 || len(s) > 2048 || strings.IndexByte(s, 0) >= 0 {
 		return "", 0
 	}
 	var b strings.Builder
 	count := 0
 	last := 0
-	for i := 0; i+8 <= len(s); {
+	for i := 0; i+6 <= len(s); {
 		if !isASCIIDigitByte(s[i]) || (i > 0 && isASCIIAlnumByte(s[i-1])) {
 			i++
 			continue
 		}
 		matchedLen := 0
-		for _, candLen := range [4]int{11, 10, 9, 8} {
-			if isEmbeddedDelimitedDateAt(s, i, candLen) {
-				matchedLen = candLen
-				break
+		placeholder := dateMaskPlaceholder
+		if i+8 <= len(s) {
+			for _, candLen := range [4]int{11, 10, 9, 8} {
+				if ml := embeddedDelimitedDateLenAt(s, i, candLen); ml > 0 {
+					matchedLen = ml
+					break
+				}
+			}
+		}
+		// Mask compact YYYYMMDD (within 400 days) and YYYYMM (within 24 months)
+		// near clock inside filenames/paths while leaving far-from-clock numeric
+		// IDs untouched.
+		if matchedLen == 0 && allowCompact && !clock.IsZero() {
+			if i+8 <= len(s) && (i+8 == len(s) || !isASCIIAlnumByte(s[i+8])) &&
+				isCompactDateWithinWindow(s[i:i+8], clock, MaxRelativeTimeOffset) {
+				matchedLen = 8
+				placeholder = compactDateMaskPlaceholder
+			} else if i+6 <= len(s) && (i+6 == len(s) || !isASCIIAlnumByte(s[i+6])) &&
+				isCompactYearMonthWithinWindow(s[i:i+6], clock, 24) {
+				matchedLen = 6
+				placeholder = compactYMMaskPlaceholder
 			}
 		}
 		if matchedLen > 0 {
@@ -5570,7 +5725,7 @@ func maskEmbeddedDelimitedDates(s string) (string, int) {
 				b.Grow(len(s))
 			}
 			b.WriteString(s[last:i])
-			b.WriteString(dateMaskPlaceholder)
+			b.WriteString(placeholder)
 			count++
 			i += matchedLen
 			last = i
@@ -5587,22 +5742,30 @@ func maskEmbeddedDelimitedDates(s string) (string, int) {
 
 // isSameTemplateWithDifferentDatesPair reports whether recVal and liveVal are
 // non-date-scalar strings that each contain at least one bounded delimited
-// calendar date, are byte-identical after masking those dates, and differ only
-// in the replaced date values (e.g. report-2026-12-23 vs report-2026-12-24).
-// Different templates sharing a date (e.g. acme_2026-12-24.csv vs
-// globex_2026-12-24.csv) return false so KnownSet checks still refuse them.
-func isSameTemplateWithDifferentDatesPair(recVal, liveVal string) bool {
-	if recVal == liveVal || len(recVal) < 9 || len(liveVal) < 9 || len(recVal) > 2048 || len(liveVal) > 2048 {
+// calendar date/datetime (or near-clock compact date/month), are byte-identical
+// after masking those dates, and differ only in the replaced date values
+// (e.g. report-2026-12-23 vs report-2026-12-24, sales_20261224.csv vs
+// sales_20270102.csv, created:>=2026-12-23T00:00:00Z vs
+// created:>=2026-12-24T00:00:00Z, or private-address URLs with dated paths).
+func isSameTemplateWithDifferentDatesPair(recVal, liveVal string, opts Options) bool {
+	if recVal == liveVal || len(recVal) < 7 || len(liveVal) < 7 || len(recVal) > 2048 || len(liveVal) > 2048 {
 		return false
 	}
-	if isTimestampOrDateScalar(recVal) || isTimestampOrDateScalar(liveVal) {
+	// Date-only check without ephemeral container-address check so
+	// private-address URLs with dated paths are handled by the template rule.
+	if isDateOrTimestampOnlyScalar(recVal) || isDateOrTimestampOnlyScalar(liveVal) {
 		return false
 	}
-	recMasked, recCount := maskEmbeddedDelimitedDates(recVal)
-	if recCount == 0 || recMasked == dateMaskPlaceholder {
+	now := opts.Now
+	if now.IsZero() && !opts.RecordedAt.IsZero() {
+		now = time.Now().UTC()
+	}
+	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
+	recMasked, recCount := maskEmbeddedDates(recVal, opts.RecordedAt, allowCompact)
+	if recCount == 0 || isPureDateMask(recMasked) {
 		return false
 	}
-	liveMasked, liveCount := maskEmbeddedDelimitedDates(liveVal)
+	liveMasked, liveCount := maskEmbeddedDates(liveVal, now, allowCompact)
 	return liveCount == recCount && recMasked == liveMasked
 }
 
@@ -5887,6 +6050,11 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil && opts.SeenClear == nil {
 		return false
 	}
+	now := opts.Now
+	if now.IsZero() && !opts.RecordedAt.IsZero() {
+		now = time.Now().UTC()
+	}
+	allowCompact := !opts.RecordedAt.IsZero() && !isNonCalendarFieldName(opts.FieldName)
 	// When both values split into the same number of delimited pieces, compare
 	// piece by piece so swapped known IDs (e.g. follow:A:B vs follow:B:A) are
 	// detected even when both token sets are equal.
@@ -5896,6 +6064,11 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 		for i := range recPieces {
 			rp, lp := recPieces[i], livePieces[i]
 			if rp == lp {
+				continue
+			}
+			// Skip known piece when the other side has the same piece after
+			// date masking (or both pieces are today's date).
+			if isSameTemplateWithDifferentDatesPair(rp, lp, opts) || isBothTodayPlainDatePair(rp, lp, opts) {
 				continue
 			}
 			if len(rp) <= MaxJWTLen && isKnownRec(opts, rp) {
@@ -5931,11 +6104,48 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			liveToks[key] = tok
 		}
 	})
+	var liveMaskedSet map[string]struct{}
+	hasMaskedMatchInLive := func(tok string) bool {
+		m, cnt := maskEmbeddedDates(tok, opts.RecordedAt, allowCompact)
+		if cnt == 0 || isPureDateMask(m) {
+			return false
+		}
+		if liveMaskedSet == nil {
+			liveMaskedSet = make(map[string]struct{}, len(liveToks))
+			for _, lt := range liveToks {
+				if lm, lcnt := maskEmbeddedDates(lt, now, allowCompact); lcnt > 0 && !isPureDateMask(lm) {
+					liveMaskedSet[strings.ToLower(lm)] = struct{}{}
+				}
+			}
+		}
+		_, ok := liveMaskedSet[strings.ToLower(m)]
+		return ok
+	}
+	var recMaskedSet map[string]struct{}
+	hasMaskedMatchInRec := func(tok string) bool {
+		m, cnt := maskEmbeddedDates(tok, now, allowCompact)
+		if cnt == 0 || isPureDateMask(m) {
+			return false
+		}
+		if recMaskedSet == nil {
+			recMaskedSet = make(map[string]struct{}, len(recToks))
+			for _, rt := range recToks {
+				if rm, rcnt := maskEmbeddedDates(rt, opts.RecordedAt, allowCompact); rcnt > 0 && !isPureDateMask(rm) {
+					recMaskedSet[strings.ToLower(rm)] = struct{}{}
+				}
+			}
+		}
+		_, ok := recMaskedSet[strings.ToLower(m)]
+		return ok
+	}
 	for key, tok := range recToks {
 		if _, same := liveToks[key]; same {
 			continue
 		}
 		if isKnownRec(opts, tok) {
+			if hasMaskedMatchInLive(tok) {
+				continue
+			}
 			return true
 		}
 	}
@@ -5944,6 +6154,9 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 			continue
 		}
 		if isKnownLive(opts, tok) {
+			if hasMaskedMatchInRec(tok) {
+				continue
+			}
 			return true
 		}
 	}

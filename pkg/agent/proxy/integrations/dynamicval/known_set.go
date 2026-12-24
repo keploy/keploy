@@ -48,6 +48,59 @@ type respTimeSpan struct {
 	firstEnd   int64 // earliest RespOrder of any non-echoed answer carrying h
 }
 
+type compactCalToken struct {
+	raw [8]byte
+	n   uint8
+}
+
+func (c compactCalToken) str() string {
+	return string(c.raw[:c.n])
+}
+
+func parseCompactCalToken(s string) (compactCalToken, bool) {
+	switch len(s) {
+	case 8:
+		if _, ok := parseCompactCalendarDate(s); ok {
+			var ct compactCalToken
+			copy(ct.raw[:], s)
+			ct.n = 8
+			return ct, true
+		}
+	case 6:
+		if _, _, ok := parseCompactYearMonth(s); ok {
+			var ct compactCalToken
+			copy(ct.raw[:], s)
+			ct.n = 6
+			return ct, true
+		}
+		if _, _, ok := parseCompactYearWeek(s); ok {
+			var ct compactCalToken
+			copy(ct.raw[:], s)
+			ct.n = 6
+			return ct, true
+		}
+	}
+	return compactCalToken{}, false
+}
+
+func isCompactCalNearClock(s string, clock time.Time) bool {
+	if clock.IsZero() {
+		return false
+	}
+	switch len(s) {
+	case 8:
+		return isCompactDateWithinWindow(s, clock, MaxRelativeTimeOffset)
+	case 6:
+		return isCompactYearMonthWithinWindow(s, clock, 24) || isCompactYearWeekWithinWindow(s, clock, 60)
+	}
+	return false
+}
+
+// minRecordedOrderNano is 2000-01-01T00:00:00Z in Unix nanoseconds, separating
+// real recording timestamps passed to MergeMockOriginAtStream from synthetic
+// sequence counters (1, 2, ...) and untimed negative order sentinels.
+const minRecordedOrderNano int64 = 946684800_000_000_000
+
 type KnownSet struct {
 	// Mutable build-time tables (guarded by mu; cleared on Freeze to release
 	// map overhead). Once frozen is stored true, all read methods take the
@@ -58,6 +111,8 @@ type KnownSet struct {
 	tokenEndpoints map[uint64]uint64
 	firstReqOrder  map[uint64]int64
 	firstRespOrder map[uint64]respTimeSpan
+	compactCal     map[uint64]compactCalToken
+	recordedAt     time.Time
 	mergeSeq       int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
@@ -78,6 +133,20 @@ func NewKnownSet() *KnownSet {
 	}
 }
 
+// SetRecordedAt records the mock's capture clock on a mutable KnownSet so
+// compact YYYYMMDD, YYYYMM, and YYYYWW values near that clock are excluded
+// from recorded indexing while far-from-clock numeric IDs remain indexed.
+func (s *KnownSet) SetRecordedAt(t time.Time) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		s.recordedAt = t
+	}
+	s.mu.Unlock()
+}
+
 // Reset clears a mutable KnownSet for reuse across mocks without reallocating
 // its backing maps. No-op on nil or frozen sets.
 func (s *KnownSet) Reset() {
@@ -90,6 +159,8 @@ func (s *KnownSet) Reset() {
 	clear(s.tokenEndpoints)
 	clear(s.firstReqOrder)
 	clear(s.firstRespOrder)
+	clear(s.compactCal)
+	s.recordedAt = time.Time{}
 	s.mergeSeq = 0
 	s.mu.Unlock()
 }
@@ -155,6 +226,12 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 	if s.flags == nil {
 		s.flags = make(map[uint64]uint8)
 	}
+	var recClock time.Time
+	if reqOrder >= minRecordedOrderNano {
+		recClock = time.Unix(0, reqOrder).UTC()
+	} else if respOrder >= minRecordedOrderNano {
+		recClock = time.Unix(0, respOrder).UTC()
+	}
 	var reqFlags map[uint64]uint8
 	if reqSet != nil {
 		reqSet.mu.RLock()
@@ -163,6 +240,11 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 			s.firstReqOrder = make(map[uint64]int64, len(reqFlags))
 		}
 		for h := range reqFlags {
+			if !recClock.IsZero() && reqSet.compactCal != nil {
+				if ct, ok := reqSet.compactCal[h]; ok && isCompactCalNearClock(ct.str(), recClock) {
+					continue
+				}
+			}
 			s.flags[h] |= originBitRecorded
 			if prev, exists := s.firstReqOrder[h]; !exists || reqOrder < prev {
 				s.firstReqOrder[h] = reqOrder
@@ -172,6 +254,11 @@ func (s *KnownSet) mergeMockOriginLocked(reqSet, respSet *KnownSet, reqOrder, re
 	if respSet != nil {
 		respSet.mu.RLock()
 		for h, f := range respSet.flags {
+			if !recClock.IsZero() && respSet.compactCal != nil {
+				if ct, ok := respSet.compactCal[h]; ok && isCompactCalNearClock(ct.str(), recClock) {
+					continue
+				}
+			}
 			s.flags[h] |= originBitRecorded
 			if _, echoed := reqFlags[h]; echoed {
 				continue
@@ -329,6 +416,8 @@ func (s *KnownSet) Freeze() {
 	s.tokenEndpoints = nil
 	s.firstReqOrder = nil
 	s.firstRespOrder = nil
+	s.compactCal = nil
+	s.recordedAt = time.Time{}
 
 	slices.Sort(outside)
 	slices.Sort(recorded)
@@ -395,27 +484,58 @@ func (s *KnownSet) AddInbound(v string) {
 	s.addBit(v, originBitOutside)
 }
 
+func (s *KnownSet) addRecordedBit(v string, bit uint8) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	trimmed := trimASCIIWhitespace(v)
+	if isTimestampOrDateScalar(trimmed) {
+		return
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(trimmed)
+	if !ok {
+		return
+	}
+	ct, isCompactCal := parseCompactCalToken(trimmed)
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if isCompactCal && !s.recordedAt.IsZero() && isCompactCalNearClock(trimmed, s.recordedAt) {
+			s.mu.Unlock()
+			return
+		}
+		if s.flags == nil {
+			s.flags = make(map[uint64]uint8)
+		}
+		s.flags[h] |= bit
+		if hasCanon {
+			s.flags[canonical] |= bit
+		}
+		if isCompactCal && s.recordedAt.IsZero() {
+			if s.compactCal == nil {
+				s.compactCal = make(map[uint64]compactCalToken)
+			}
+			s.compactCal[h] = ct
+		}
+	}
+	s.mu.Unlock()
+}
+
 // AddAnswer marks v as originating from a recorded dependency answer (response
 // body, header, DB row, broker message, etc.). Sets both FromOutside and
 // InRecordedSet even on a single occurrence. Calendar dates, year-month
-// strings, month names, bare years, and timestamps are never indexed.
+// strings, month names, bare years, timestamps, and near-clock compact
+// dates/months/weeks are never indexed.
 func (s *KnownSet) AddAnswer(v string) {
-	if isTimestampOrDateScalar(trimASCIIWhitespace(v)) {
-		return
-	}
-	s.addBit(v, originBitOutside|originBitRecorded)
+	s.addRecordedBit(v, originBitOutside|originBitRecorded)
 }
 
 // AddRequest marks v as appearing in a recorded outgoing request. Sets
 // InRecordedSet ONLY (never FromOutside), so app-minted values sent in two or
 // more outgoing calls are not misclassified as coming from outside. Calendar
-// dates, year-month strings, month names, bare years, and timestamps are never
-// indexed.
+// dates, year-month strings, month names, bare years, timestamps, and
+// near-clock compact dates/months/weeks are never indexed.
 func (s *KnownSet) AddRequest(v string) {
-	if isTimestampOrDateScalar(trimASCIIWhitespace(v)) {
-		return
-	}
-	s.addBit(v, originBitRecorded)
+	s.addRecordedBit(v, originBitRecorded)
 }
 
 // AddOutgoingRequest is an alias of AddRequest marking v as appearing in a
@@ -536,13 +656,15 @@ func (s *KnownSet) AddRecorded(mockName, v string) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
-	if isTimestampOrDateScalar(trimASCIIWhitespace(v)) {
+	trimmed := trimASCIIWhitespace(v)
+	if isTimestampOrDateScalar(trimmed) {
 		return
 	}
-	h, canonical, hasCanon, ok := hashKnownValue(v)
+	h, canonical, hasCanon, ok := hashKnownValue(trimmed)
 	if !ok {
 		return
 	}
+	ct, isCompactCal := parseCompactCalToken(trimmed)
 	var mh uint64
 	if mockName != "" {
 		mh = hashStringASCIIFold(mockName)
@@ -550,6 +672,9 @@ func (s *KnownSet) AddRecorded(mockName, v string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.frozen.Load() {
+		return
+	}
+	if isCompactCal && !s.recordedAt.IsZero() && isCompactCalNearClock(trimmed, s.recordedAt) {
 		return
 	}
 	if s.flags == nil {
@@ -573,6 +698,12 @@ func (s *KnownSet) AddRecorded(mockName, v string) {
 	recordOne(h)
 	if hasCanon {
 		recordOne(canonical)
+	}
+	if isCompactCal && s.recordedAt.IsZero() {
+		if s.compactCal == nil {
+			s.compactCal = make(map[uint64]compactCalToken)
+		}
+		s.compactCal[h] = ct
 	}
 }
 
@@ -1302,8 +1433,8 @@ func isTimestampOrDateToken(tok string) bool {
 	return fmtKind != tsFormatNone && fmtKind != tsFormatUnixNano
 }
 
-func isTimestampOrDateScalar(s string) bool {
-	if isTimestampOrDateToken(s) || isEphemeralContainerAddressToken(s) {
+func isDateOrTimestampOnlyScalar(s string) bool {
+	if isTimestampOrDateToken(s) {
 		return true
 	}
 	// Space-separated SQL/Python datetimes ("2026-12-23 10:00:00",
@@ -1323,6 +1454,10 @@ func isTimestampOrDateScalar(s string) bool {
 		}
 	}
 	return false
+}
+
+func isTimestampOrDateScalar(s string) bool {
+	return isDateOrTimestampOnlyScalar(s) || isEphemeralContainerAddressToken(s)
 }
 
 func emitEmbeddedSegments(tok string, skipTimestamps bool, emit func(tok string)) {
