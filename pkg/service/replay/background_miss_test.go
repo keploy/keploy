@@ -101,11 +101,11 @@ func TestTheStagingCallNamesTheSetsBackgroundRecordings(t *testing.T) {
 		if want := []string{"poll-1", "poll-2", "boot-1"}; !reflect.DeepEqual(p.BackgroundMocks, want) {
 			t.Fatalf("the staging call named %v; want %v", p.BackgroundMocks, want)
 		}
-		if len(p.StartupMocks) != 0 {
-			t.Fatalf("with KEPLOY_PROVEN unset the staging call named plain startup mocks %v", p.StartupMocks)
+		if want := []string{"boot-1"}; !reflect.DeepEqual(p.StartupMocks, want) {
+			t.Fatalf("the staging call named plain startup mocks %v; want %v", p.StartupMocks, want)
 		}
-		if p.SessionCalls != nil {
-			t.Fatalf("with no sessionCalls configured the staging call handed the agent session calls %+v", p.SessionCalls)
+		if p.SessionCalls == nil || len(p.SessionCalls.Rules) != 0 {
+			t.Fatalf("with no sessionCalls configured the staging call handed %+v; want empty non-nil DeclaredSessionCalls", p.SessionCalls)
 		}
 	}
 	if staged != 1 {
@@ -191,13 +191,25 @@ func TestTheBackgroundRecordingsAreTheWorkerScopeTheRunServes(t *testing.T) {
 	}
 	rejected := &models.Mapping{
 		Source:  models.MappingSourceKeployTest,
-		Worker:  []models.MockEntry{{Name: "stale-worker"}},
-		Startup: []models.MockEntry{{Name: "stale-startup"}},
+		Worker:  []models.MockEntry{{Name: "curated-timer", Rule: models.CuratedBackgroundRule}, {Name: "hand-worker"}},
+		Startup: []models.MockEntry{{Name: "boot-startup"}, {Name: "test1-window-own"}},
 	}
 	rRejected := newReplayerWithMappingDB(&shMappingDB{prMappingDB: &prMappingDB{}, mapping: rejected})
-	rRejected.exact = &exactPlan{worker: []models.MockEntry{{Name: "derived-bg-1"}}, stopsDerived: true}
-	if all, _, derive := rRejected.backgroundMocksOf(context.Background(), "s"); len(all) != 0 || !derive {
-		t.Fatalf("stopsDerived with rejected source:keploy-test mapping: all=%v derive=%v; want nil, true", all, derive)
+	rRejected.exact = &exactPlan{
+		owned:        map[string][]string{"test-1": {"test1-window-own"}},
+		worker:       []models.MockEntry{{Name: "derived-bg-1"}},
+		stopsDerived: true,
+	}
+	allRej, startupRej, deriveRej := rRejected.backgroundMocksOf(context.Background(), "s")
+	wantAllRej := []string{"curated-timer", "hand-worker", "derived-bg-1", "boot-startup"}
+	if !reflect.DeepEqual(allRej, wantAllRej) || !reflect.DeepEqual(startupRej, []string{"boot-startup"}) || deriveRej {
+		t.Fatalf("stopsDerived with source:keploy-test mapping: all=%v startup=%v derive=%v; want %v, [boot-startup], false",
+			allRej, startupRej, deriveRej, wantAllRej)
+	}
+	// Prune keep-set (backgroundMockNames) keeps explicit file worker/startup
+	// entries without pinning unbounded derived outside-window mocks.
+	if keep := rRejected.backgroundMockNames(context.Background(), "s"); !reflect.DeepEqual(keep, []string{"curated-timer", "hand-worker", "boot-startup"}) {
+		t.Fatalf("backgroundMockNames on source:keploy-test = %v; want [curated-timer hand-worker boot-startup]", keep)
 	}
 	for _, db := range []MappingDB{&fakeMappingDB{startupErr: errors.New("unreadable")}, unreadableMappingDB{&prMappingDB{}}} {
 		r = newReplayerWithMappingDB(db)
@@ -301,9 +313,16 @@ func TestTheStagingCallNamesThePlainStartupMocksUnderTheSwitch(t *testing.T) {
 	if p.SessionCalls == nil || !reflect.DeepEqual(p.SessionCalls.Rules, []models.SessionCallRule{rule}) {
 		t.Fatalf("the staging call sent %+v; want the declared session call", p.SessionCalls)
 	}
+	// With KEPLOY_PROVEN unset on an exact set (r.exact != nil), SessionCalls
+	// still go to the agent; on a non-exact set (r.exact == nil, !instrument),
+	// none are handed.
 	t.Setenv(provenswitch.Env, "")
+	if got := r.recordedSetShape(ctx, "s", nil).sessionCalls; got == nil || !reflect.DeepEqual(got.Rules, []models.SessionCallRule{rule}) {
+		t.Fatalf("exact set with KEPLOY_PROVEN unset: the staging call's shape hands %+v; want %v", got, rule)
+	}
+	r.exact = nil
 	if got := r.recordedSetShape(ctx, "s", nil).sessionCalls; got != nil {
-		t.Fatalf("switch off: the staging call's shape hands %+v", got)
+		t.Fatalf("non-exact set: the staging call's shape hands %+v; want nil", got)
 	}
 }
 

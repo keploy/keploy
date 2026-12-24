@@ -53,6 +53,16 @@ func (p *exactManagerProxy) ServeExactWorker(names []string) error {
 	return nil
 }
 
+func (p *exactManagerProxy) ServeExactWorkerReusable(names, reusable []string) error {
+	p.mm.ServeExactWorkerReusable(names, reusable)
+	return nil
+}
+
+func (p *exactManagerProxy) ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable []string) error {
+	p.mm.ServeExactWorkerReusableRules(names, curatedReusable, ruleReusable)
+	return nil
+}
+
 func (p *exactManagerProxy) InFlightChanged() <-chan struct{}               { return p.inFlightCh }
 func (p *exactManagerProxy) InFlightPendingProgress(bool) map[uint64]uint64 { return nil }
 func (p *exactManagerProxy) InFlightState(bool) (int, []string)             { return 0, nil }

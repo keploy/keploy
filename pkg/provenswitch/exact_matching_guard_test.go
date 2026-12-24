@@ -87,6 +87,9 @@ var allowedMixedExactMatchingFuncs = map[string]map[string]bool{
 		"(Proxy).wireReplayMockManager":     true,
 		"(Proxy).withdrawCaptureOn":         true,
 	},
+	"pkg/platform/http/agent.go": {
+		"(AgentClient).PushScopeTableWithBackground": true,
+	},
 	"pkg/service/agent/agent.go": {
 		"(Agent).BeginTestErrorCapture":    true,
 		"(Agent).ContinueTestErrorCapture": true,

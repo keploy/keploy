@@ -6606,6 +6606,7 @@ func (a *AgentClient) PushScopeTableWithBackground(ctx context.Context, table ma
 		Series:       series,
 		Once:         once,
 		StartupRules: startupRules,
+		SessionCalls: models.DeclaredSessionCallsToHandFor(provenswitch.ExactMatching()),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal scope table: %w", err)

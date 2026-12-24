@@ -105,32 +105,128 @@ func TestUnderTheSwitchEachTestCaseIsServedExactly(t *testing.T) {
 	}
 }
 
-// Under the switch a mappings.yaml that cannot be read refuses the set:
-// nothing is replayed from a whole pool instead. disableMapping does not
-// apply: the mapping is read all the same.
-func TestUnderTheSwitchAnUnreadableMappingRefusesTheSet(t *testing.T) {
-	setSwitch(t, true)
-	h := newPartialRunHarness(t, 2, 0)
-	h.replayer.config.DisableMapping = true
-	mappingFile(t, h, nil)
-	dir := filepath.Join(h.replayer.config.Path, "test-set-0")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "mappings.yaml"), []byte("tests: [unclosed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	status, err := h.replayer.RunTestSet(context.Background(), "test-set-0", "test-run-0", false)
-	if err == nil || status != models.TestSetStatusFailed {
-		t.Fatalf("status %q, err %v; want the set refused", status, err)
-	}
-	h.instr.mu.Lock()
-	defer h.instr.mu.Unlock()
-	for _, p := range h.instr.allParams {
-		if p.Exact != nil && p.Exact.Test != "" {
-			t.Fatalf("a test case was served from an unreadable mapping: %+v", p)
+// An unreadable mappings.yaml or disableMapping=true is treated like a missing
+// file: ownership comes from the test windows, one warning names the file and
+// error when unreadable, DeriveBackgroundFromWindows is enabled, and the set
+// is never refused.
+func TestUnreadableOrDisabledMappingFallsBackToTestWindows(t *testing.T) {
+	t.Run("unreadable mappings.yaml falls back to test windows with one warning", func(t *testing.T) {
+		setSwitch(t, false)
+		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		core, logs := observer.New(zap.WarnLevel)
+		h.replayer.logger = zap.New(core)
+		h.mocks.filtered = []*models.Mock{httpAt("mock-a", 1010)}
+		mappingFile(t, h, nil)
+		dir := filepath.Join(h.replayer.config.Path, "test-set-0")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
 		}
-	}
+		if err := os.WriteFile(filepath.Join(dir, "mappings.yaml"), []byte("tests: [unclosed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}})}
+		status, err := h.replayer.RunTestSet(context.Background(), "test-set-0", "test-run-0", false)
+		if err != nil || status != models.TestSetStatusPassed {
+			t.Fatalf("status %q, err %v; want PASSED via window ownership fallback", status, err)
+		}
+		warns := logs.FilterMessageSnippet("could not read mappings.yaml").All()
+		if len(warns) != 1 {
+			t.Fatalf("got %d unreadable-mapping warnings; want 1: %+v", len(warns), warns)
+		}
+		fields := warns[0].ContextMap()
+		gotFile, _ := fields["file"].(string)
+		if !strings.Contains(gotFile, "mappings.yaml") || !strings.Contains(gotFile, h.replayer.config.Path) {
+			t.Fatalf("warning file field %q missing config path %q / mappings.yaml: %+v", gotFile, h.replayer.config.Path, fields)
+		}
+		if _, hasErr := fields["error"]; !hasErr {
+			t.Fatalf("warning missing error field: %+v", fields)
+		}
+		h.instr.mu.Lock()
+		params := append([]models.MockFilterParams(nil), h.instr.allParams...)
+		h.instr.mu.Unlock()
+		var staged *models.MockFilterParams
+		for i := range params {
+			if params[i].Exact != nil && params[i].Exact.Stage {
+				staged = &params[i]
+			}
+		}
+		if staged == nil || !staged.DeriveBackgroundFromWindows {
+			t.Fatalf("unreadable mappings.yaml staged=%+v; want DeriveBackgroundFromWindows=true", staged)
+		}
+	})
+
+	t.Run("disableMapping ignores valid conflicting mappings.yaml and uses test windows", func(t *testing.T) {
+		setSwitch(t, false)
+		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		core, logs := observer.New(zap.WarnLevel)
+		h.replayer.logger = zap.New(core)
+		h.replayer.config.DisableMapping = true
+		h.mocks.filtered = []*models.Mock{httpAt("mock-a", 1010)} // recorded inside test-1's window
+		// Valid mappings.yaml assigning mock-a to test-2 instead of test-1.
+		mappingFile(t, h, map[string][]models.MockEntry{
+			"test-1": nil,
+			"test-2": {{Name: "mock-a"}},
+		})
+		h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}})}
+		status, err := h.replayer.RunTestSet(context.Background(), "test-set-0", "test-run-0", false)
+		if err != nil || status != models.TestSetStatusPassed {
+			t.Fatalf("status %q, err %v; want PASSED with disableMapping=true", status, err)
+		}
+		if warns := logs.FilterMessageSnippet("could not read mappings.yaml").All(); len(warns) != 0 {
+			t.Fatalf("disableMapping=true logged %d unreadable-mapping warnings; want 0", len(warns))
+		}
+		h.instr.mu.Lock()
+		params := append([]models.MockFilterParams(nil), h.instr.allParams...)
+		h.instr.mu.Unlock()
+		var test1Owned, test2Owned []string
+		var staged *models.MockFilterParams
+		for i := range params {
+			p := &params[i]
+			if p.Exact != nil && p.Exact.Stage {
+				staged = p
+			}
+			if p.Exact != nil && p.Exact.Test == "test-1" {
+				test1Owned = append(test1Owned, p.Exact.Owned...)
+			}
+			if p.Exact != nil && p.Exact.Test == "test-2" {
+				test2Owned = append(test2Owned, p.Exact.Owned...)
+			}
+		}
+		if !reflect.DeepEqual(test1Owned, []string{"mock-a"}) || len(test2Owned) != 0 {
+			t.Fatalf("disableMapping=true owned test-1=%v test-2=%v; want [mock-a], []", test1Owned, test2Owned)
+		}
+		if staged == nil || !staged.DeriveBackgroundFromWindows {
+			t.Fatalf("disableMapping=true staged=%+v; want DeriveBackgroundFromWindows=true", staged)
+		}
+	})
+
+	t.Run("disableMapping suppresses unreadable mappings.yaml warning", func(t *testing.T) {
+		setSwitch(t, false)
+		h := newPartialRunHarness(t, 2, 0)
+		pinWindows(h)
+		core, logs := observer.New(zap.WarnLevel)
+		h.replayer.logger = zap.New(core)
+		h.replayer.config.DisableMapping = true
+		h.mocks.filtered = []*models.Mock{httpAt("mock-a", 1010)}
+		mappingFile(t, h, nil)
+		dir := filepath.Join(h.replayer.config.Path, "test-set-0")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "mappings.yaml"), []byte("tests: [unclosed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		h.replayer.hookImpl = prHooks{consumedFor: consumedByWindow(h, map[string][]models.MockState{"test-1": {mongoAt("mock-a", 1010)}})}
+		status, err := h.replayer.RunTestSet(context.Background(), "test-set-0", "test-run-0", false)
+		if err != nil || status != models.TestSetStatusPassed {
+			t.Fatalf("status %q, err %v; want PASSED with disableMapping=true", status, err)
+		}
+		if warns := logs.FilterMessageSnippet("could not read mappings.yaml").All(); len(warns) != 0 {
+			t.Fatalf("disableMapping=true logged %d unreadable-mapping warnings; want 0", len(warns))
+		}
+	})
 }
 
 // Under the switch a test case whose mapping names a mock the set does not
@@ -424,6 +520,7 @@ func TestTheWindowsMarkTheWorkerCallsAfterTheLastTest(t *testing.T) {
 	// request time.
 	skipped := []models.WindowedMock{{Name: "w-unread", Kind: models.HTTP, At: attrAt(2700), TestMock: true}}
 	core, logs := observer.New(zap.InfoLevel)
+	setSwitch(t, true)
 	r := &Replayer{logger: zap.New(core)}
 	_, worker := r.windowOwnership("test-set-0", cases, "no mappings.yaml", skipped, stored)
 	got := map[string]bool{}

@@ -2973,15 +2973,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// mock names excluded from per-test unconsumed-mock assertions on both the
 	// expected and consumed sides.
 	var backgroundExcluded []string
-	var isMappingEnabled bool
-	isMappingEnabled = !r.config.DisableMapping
-	if r.exactServing() {
-		// Under the proven switch a test case is served its mapping, always.
-		if !isMappingEnabled {
-			r.noteMappingAlwaysUsed()
-		}
-		isMappingEnabled = true
-	}
+	isMappingEnabled := !r.config.DisableMapping
 	r.exact = nil
 	selectedTests := matcherUtils.ArrayToMap(r.config.Test.SelectedTests[testSetID])
 	// Map mock name to Kind for DNS filtering (mappings may have empty Kind)
@@ -3085,14 +3077,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		var returnedMoves map[string]string
 		var recordedWith []string
 		if r.exactServing() {
-			// Under the proven switch the mapping decides what each test
-			// case owns, and a mapping that cannot be read refuses the set.
+			// Under exact serving the mapping decides what each test case
+			// owns; a missing, disabled, or unreadable mapping falls back to
+			// test-window ownership (with one warning when unreadable).
 			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
 				return nil, nil, err
 			}
 			s12Background = r.s12Serves(testSetID, recordedWith)
-			useMappingBased = true
 			fromWindows = len(expectedTestMockMappings) == 0
+			useMappingBased = provenswitch.On() || !fromWindows
 			// A drift move whose owner this run runs goes back to the owner
 			// (the compatibility audit's B4), whatever serves the set. A set
 			// whose windows give what each test owns derives its worker
@@ -3138,6 +3131,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			mocksThatHaveMappings[n] = true
 			mocksWeNeed[n] = true
 		}
+		// Under exact serving, workerScope holds every worker-scope entry
+		// (including record.workerMocks and curated-background entries that
+		// may also be dual-listed under an unselected test in mappings.yaml).
+		// Keep all of them in mocksWeNeed so --selected-tests never prunes a
+		// dual-listed worker recording before StoreMocks.
+		for _, e := range workerScope {
+			if e.Name != "" {
+				mocksThatHaveMappings[e.Name] = true
+				mocksWeNeed[e.Name] = true
+			}
+		}
 
 		if isMappingEnabled && len(expectedTestMockMappings) > 0 {
 			// Populate the Registry
@@ -3181,7 +3185,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
 		if fromWindows {
+			fileWorker := workerScope
 			expectedTestMockMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
+			if len(fileWorker) > 0 {
+				expectedTestMockMappings = excludeKeptFileWorkerFromWindowMappings(expectedTestMockMappings, fileWorker, filtered, unfiltered)
+				workerScope = mergeKeptWorkerScope(workerScope, fileWorker)
+			}
 		}
 		mockLookup = lookup
 		if !useMappingBased && r.instrument {
@@ -6721,7 +6730,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// failed each already (earlyMissed, streamMissed); this finds one only if a
 	// path wrote a result without that verdict.
 	if missed := failTestsWithMisses(testCaseResults); len(missed) > 0 {
-		r.logger.Error("tests failed: a call they made got no recorded answer (KEPLOY_PROVEN=1); the report lists each call under unmatched_calls",
+		msg := "tests failed: a call they made got no recorded answer; the report lists each call under unmatched_calls"
+		if provenswitch.On() {
+			msg = "tests failed: a call they made got no recorded answer (KEPLOY_PROVEN=1); the report lists each call under unmatched_calls"
+		}
+		r.logger.Error(msg,
 			zap.String("test-set", testSetID),
 			zap.Strings("tests", missed))
 	}
@@ -8958,7 +8971,7 @@ func (r *Replayer) recordedFirstTestStart(ctx context.Context, testSetID string)
 func (r *Replayer) recordedSetShape(ctx context.Context, testSetID string, testCases []*models.TestCase) recordedSetShape {
 	shape := recordedSetShapeOf(testCases)
 	shape.background, shape.startup, shape.workerRuleMocks, shape.deriveBackground = r.backgroundAndWorkerMocksOf(ctx, testSetID)
-	shape.sessionCalls = models.DeclaredSessionCallsToHand()
+	shape.sessionCalls = models.DeclaredSessionCallsToHandFor(r.exactServing() || r.exact != nil)
 	if recorded := r.recordedFirstTestStart(ctx, testSetID); !recorded.IsZero() && (shape.firstTestStart.IsZero() || recorded.Before(shape.firstTestStart)) {
 		shape.firstTestStart = recorded
 	}
@@ -8997,7 +9010,7 @@ func testWindowOf(tc *models.TestCase) (time.Time, time.Time) {
 // no mapping store, no file, or a file that cannot be read: every miss then
 // stays its test's, as before.
 func (r *Replayer) backgroundMockNames(ctx context.Context, testSetID string) []string {
-	all, _, _ := r.backgroundMocksOf(ctx, testSetID)
+	all, _, _, _ := r.backgroundAndWorkerMocksFor(ctx, testSetID, false)
 	return all
 }
 
@@ -9027,21 +9040,37 @@ func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID st
 		out = append(out, name)
 	}
 	if r.exactServing() {
-		if r.exact == nil {
-			return nil
-		}
-		for _, e := range r.exact.worker {
-			add(e.Name)
-		}
-		if !fromWindows && len(startupMockNames) > 0 {
-			inPool := make(map[string]bool, len(r.exact.pool))
-			for _, n := range r.exact.pool {
-				inPool[n] = true
+		if r.exact != nil {
+			for _, e := range r.exact.worker {
+				add(e.Name)
 			}
-			for _, n := range startupMockNames {
-				if inPool[n] {
-					add(n)
+			if !fromWindows && len(startupMockNames) > 0 {
+				inPool := make(map[string]bool, len(r.exact.pool))
+				for _, n := range r.exact.pool {
+					inPool[n] = true
 				}
+				for _, n := range startupMockNames {
+					if inPool[n] {
+						add(n)
+					}
+				}
+			}
+		}
+		if provenswitch.On() {
+			if r.exact == nil {
+				return nil
+			}
+			return out
+		}
+		// With KEPLOY_PROVEN unset, also exclude the file's worker: and
+		// startup: names (including dual-listed entries) so --assert-dependencies
+		// and auto-replay keep released verdicts on existing mappings.yaml.
+		for _, n := range startupMockNames {
+			add(n)
+		}
+		if isMappingEnabled {
+			for _, n := range r.mappingFileBackgroundNames(ctx, testSetID) {
+				add(n)
 			}
 		}
 		return out
@@ -9060,22 +9089,11 @@ func (r *Replayer) backgroundExcludedMockNames(ctx context.Context, testSetID st
 	return out
 }
 
-// backgroundMocksOf is backgroundMockNames (all), with, under the proven
-// switch, the names of its plain startup: mocks (startup,
+// backgroundMocksOf is backgroundMockNames (all), with, under exact matching,
+// the names of its plain startup: mocks (startup,
 // models.MockFilterParams.StartupMocks): its startup: mocks in no worker:
 // entry of the file, a worker-mock rule's included, and not in the worker
-// scope this run serves. A declared rule's recording is in worker: (a
-// startup: true rule's, moved there with its Rule set; a worker-mock rule's),
-// and so is one learned between tests, so neither is one; the agent leaves
-// out the ones a keploy.yaml sessionCalls entry names. A test's call
-// identical to a plain one is the test's own call, and its miss counts
-// against the test. nil startup with the switch off: every background
-// recording is then the background's in a test's window too, as before.
-// derive is true only when GetMapping checked for mappings.yaml and found no
-// file (nil, nil) and no CLI exact plan (r.exact) was built, so the agent may
-// derive outside-window background recordings from RecordedWindows without
-// overriding an explicit mappings.yaml (even one with empty worker:/startup:)
-// or an exact plan.
+// scope this run serves.
 func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all, startup []string, derive bool) {
 	all, startup, _, derive = r.backgroundAndWorkerMocksOf(ctx, testSetID)
 	return all, startup, derive
@@ -9085,20 +9103,48 @@ func (r *Replayer) backgroundMocksOf(ctx context.Context, testSetID string) (all
 // backgroundMocksOf plus the worker-rule mock names (equivalent to
 // defaultWorkerScope) for recordedSetShape without a second mappings read.
 func (r *Replayer) backgroundAndWorkerMocksOf(ctx context.Context, testSetID string) (all, startup, workerRule []string, derive bool) {
+	return r.backgroundAndWorkerMocksFor(ctx, testSetID, true)
+}
+
+func (r *Replayer) backgroundAndWorkerMocksFor(ctx context.Context, testSetID string, includeDerivedWorker bool) (all, startup, workerRule []string, derive bool) {
 	if r.mappingDB == nil {
 		return nil, nil, nil, false
 	}
+	if includeDerivedWorker && r.config != nil && r.config.DisableMapping {
+		return nil, nil, nil, true
+	}
 	var worker, fileWorker, startupEntries []models.MockEntry
+	var keployTestSource bool
 	if mr, ok := r.mappingDB.(mappingReader); ok {
 		m, err := mr.GetMapping(ctx, testSetID)
 		if err != nil {
 			r.logger.Debug("could not read the test set's background recordings from its mappings.yaml; every miss stays its test's",
 				zap.String("testSetID", testSetID), zap.Error(err))
-			return nil, nil, nil, false
+			return nil, nil, nil, r.exactServing() || (r.exact != nil && r.exact.stopsDerived)
 		}
-		if m != nil && (m.Source != models.MappingSourceKeployTest || r.exact == nil || !r.exact.stopsDerived) {
-			fileWorker, startupEntries = m.Worker, m.Startup
+		if m != nil {
+			keployTestSource = m.Source == models.MappingSourceKeployTest
+			fileWorker = m.Worker
 			worker = models.WithoutWorkerRuleEntries(m.Worker)
+			if keployTestSource && r.exact != nil && r.exact.stopsDerived {
+				// Reject only test entries of source: keploy-test; keep its
+				// worker: entries and any startup: entries not owned by a test
+				// window, plus derived outside-window entries for staging.
+				workerSet := make(map[string]bool, len(m.Worker))
+				for _, e := range m.Worker {
+					if e.Name != "" {
+						workerSet[e.Name] = true
+					}
+				}
+				ownedSet := exactOwnedSet(r.exact)
+				for _, e := range m.Startup {
+					if e.Name != "" && (workerSet[e.Name] || !ownedSet[e.Name]) {
+						startupEntries = append(startupEntries, e)
+					}
+				}
+			} else {
+				startupEntries = m.Startup
+			}
 			if !r.exactServing() && (r.config == nil || !r.config.DisableMapping) {
 				workerRule = m.WorkerRuleMockNames()
 			}
@@ -9110,14 +9156,23 @@ func (r *Replayer) backgroundAndWorkerMocksOf(ctx context.Context, testSetID str
 		if startupEntries, err = r.mappingDB.GetStartup(ctx, testSetID); err != nil {
 			r.logger.Debug("could not read the test set's startup recordings from its mappings.yaml; every miss stays its test's",
 				zap.String("testSetID", testSetID), zap.Error(err))
-			return nil, nil, nil, false
+			return nil, nil, nil, r.exactServing() || (r.exact != nil && r.exact.stopsDerived)
 		}
 	}
-	if r.exact != nil && !r.exact.stopsDerived {
-		worker = r.exact.worker
+	if r.exact != nil {
+		if !r.exact.stopsDerived {
+			worker = models.WithoutWorkerRuleEntries(r.exact.worker)
+		} else if keployTestSource {
+			if includeDerivedWorker {
+				worker = mergeKeptWorkerScope(worker, models.WithoutWorkerRuleEntries(r.exact.worker))
+			}
+			if len(worker) == 0 && len(startupEntries) == 0 {
+				derive = true
+			}
+		}
 	}
 	all = (&models.Mapping{Worker: worker, Startup: startupEntries}).BackgroundMockNames()
-	if !provenswitch.On() {
+	if !r.exactServing() && r.exact == nil {
 		return all, nil, workerRule, derive
 	}
 	covered := map[string]bool{}
@@ -9133,6 +9188,134 @@ func (r *Replayer) backgroundAndWorkerMocksOf(ctx context.Context, testSetID str
 		}
 	}
 	return all, startup, workerRule, derive
+}
+
+func exactOwnedSet(p *exactPlan) map[string]bool {
+	if p == nil || len(p.owned) == 0 {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, names := range p.owned {
+		for _, n := range names {
+			if n != "" {
+				out[n] = true
+			}
+		}
+	}
+	return out
+}
+
+func mergeKeptWorkerScope(base, extra []models.MockEntry) []models.MockEntry {
+	out := make([]models.MockEntry, 0, len(base)+len(extra))
+	idx := make(map[string]int, len(base)+len(extra))
+	for _, e := range base {
+		if e.Name == "" {
+			continue
+		}
+		if _, dup := idx[e.Name]; dup {
+			continue
+		}
+		idx[e.Name] = len(out)
+		out = append(out, e)
+	}
+	for _, e := range extra {
+		if e.Name == "" {
+			continue
+		}
+		if i, dup := idx[e.Name]; dup {
+			// Preserve explicit file worker-rule / curated / optional markers over bare derived entries.
+			if models.IsWorkerRuleEntry(e) || models.IsCuratedBackgroundEntry(e) || e.Optional || e.Place != "" {
+				out[i] = e
+			}
+			continue
+		}
+		idx[e.Name] = len(out)
+		out = append(out, e)
+	}
+	return out
+}
+
+// excludeKeptFileWorkerFromWindowMappings removes explicit hand-added worker:
+// entries (non-delivery) kept from a rejected source: keploy-test mappings.yaml
+// out of window-derived per-test ownership so they land in exactPlan.worker
+// rather than being trapped in a single test's owned list. Worker-rule and
+// curated-background entries remain governed by newExactPlanWithExcluded's
+// reusableWorker guard (which fails closed on deliveries and unmarked writes).
+func excludeKeptFileWorkerFromWindowMappings(mappings map[string][]models.MockEntry, fileWorker []models.MockEntry, stored ...[]*models.Mock) map[string][]models.MockEntry {
+	if len(mappings) == 0 || len(fileWorker) == 0 {
+		return mappings
+	}
+	storedByName := make(map[string]*models.Mock)
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk != nil && mk.Name != "" {
+				if _, seen := storedByName[mk.Name]; !seen {
+					storedByName[mk.Name] = mk
+				}
+			}
+		}
+	}
+	strip := make(map[string]bool, len(fileWorker))
+	for _, e := range fileWorker {
+		if e.Name == "" || e.Drift || e.Owner != "" || models.IsWorkerRuleEntry(e) || models.IsCuratedBackgroundEntry(e) {
+			continue
+		}
+		if mk, ok := storedByName[e.Name]; ok && models.IsMessageDelivery(mk) {
+			continue
+		}
+		strip[e.Name] = true
+	}
+	if len(strip) == 0 {
+		return mappings
+	}
+	out := make(map[string][]models.MockEntry, len(mappings))
+	for testID, entries := range mappings {
+		kept := make([]models.MockEntry, 0, len(entries))
+		for _, e := range entries {
+			if strip[e.Name] {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		out[testID] = kept
+	}
+	return out
+}
+
+func (r *Replayer) mappingFileBackgroundNames(ctx context.Context, testSetID string) []string {
+	if r.mappingDB == nil || (r.config != nil && r.config.DisableMapping) {
+		return nil
+	}
+	mr, ok := r.mappingDB.(mappingReader)
+	if !ok {
+		entries, err := r.mappingDB.GetStartup(ctx, testSetID)
+		if err != nil {
+			return nil
+		}
+		out := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.Name != "" {
+				out = append(out, e.Name)
+			}
+		}
+		return out
+	}
+	m, err := mr.GetMapping(ctx, testSetID)
+	if err != nil || m == nil {
+		return nil
+	}
+	out := make([]string, 0, len(m.Worker)+len(m.Startup))
+	for _, e := range m.Worker {
+		if e.Name != "" {
+			out = append(out, e.Name)
+		}
+	}
+	for _, e := range m.Startup {
+		if e.Name != "" {
+			out = append(out, e.Name)
+		}
+	}
+	return out
 }
 
 // workerRuleMockNames is the names of the mocks testSetID's worker-mock rules
@@ -9209,7 +9392,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		WorkerRuleMocks:             shape.workerRuleMocks,
 		SessionCalls:                shape.sessionCalls,
 		MockMapping:                 expectedMockMapping,
-		UseMappingBased:             useMappingBased,
+		UseMappingBased:             useMappingBased || r.exact != nil,
 		AgentOwnsConsumed:           agentOwnsConsumed,
 		TotalConsumedMocks:          consumedForAgent,
 		ConsumedRewinds:             consumed.Rewinds(),
@@ -9257,7 +9440,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 	}
 
 	r.logger.Debug("Successfully sent mock filter parameters to agent",
-		zap.Bool("useMappingBased", useMappingBased),
+		zap.Bool("useMappingBased", params.UseMappingBased),
 		zap.Int("mockMappingCount", len(expectedMockMapping)))
 
 	return nil
@@ -11152,14 +11335,17 @@ func (r *Replayer) openTestErrorCapture(ctx context.Context, plan *exactPlan, op
 	}
 	first := !*opened
 	*opened = true
-	var what string
-	var err error
-	if c, ok := r.instrumentation.(interface {
-		ContinueTestErrorCapture(context.Context) error
-	}); ok && !first {
-		what, err = "continue", c.ContinueTestErrorCapture(ctx)
-	} else {
-		what, err = "begin", r.beginTestErrorCapture(ctx)
+	openOnce := func() (string, error) {
+		if c, ok := r.instrumentation.(interface {
+			ContinueTestErrorCapture(context.Context) error
+		}); ok && !first {
+			return "continue", c.ContinueTestErrorCapture(ctx)
+		}
+		return "begin", r.beginTestErrorCapture(ctx)
+	}
+	what, err := openOnce()
+	if err != nil && plan != nil && ctx.Err() == nil {
+		what, err = openOnce()
 	}
 	if err == nil {
 		return nil

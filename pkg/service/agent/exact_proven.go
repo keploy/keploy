@@ -1204,16 +1204,25 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 	reachable := reachableWorker(a.testWorker, a.testReached, a.testReachAt, a.testBg, once)
 	has := len(a.testWorker) > 0
 	var reusable []string
+	var ruleReusable []string
 	if len(reachable) > 0 {
 		curated := make(map[string]bool)
+		rules := make(map[string]bool)
 		for _, e := range a.testWorker {
-			if models.IsCuratedBackgroundEntry(e) && e.Name != "" {
+			if e.Name == "" {
+				continue
+			}
+			if models.IsWorkerRuleEntry(e) {
+				rules[e.Name] = true
+			} else if models.IsCuratedBackgroundEntry(e) {
 				curated[e.Name] = true
 			}
 		}
-		if len(curated) > 0 {
+		if len(curated) > 0 || len(rules) > 0 {
 			for _, n := range reachable {
-				if curated[n] {
+				if rules[n] {
+					ruleReusable = append(ruleReusable, n)
+				} else if curated[n] {
 					reusable = append(reusable, n)
 				}
 			}
@@ -1226,6 +1235,11 @@ func (a *Agent) serveWorkerExactly(es coreAgent.ExactServer) error {
 			return errors.New("this keploy agent's proxy cannot serve a test set's worker scope, the calls no test case owns")
 		}
 		return nil
+	}
+	if len(ruleReusable) > 0 {
+		if rrs, ok := es.(coreAgent.ExactWorkerRuleReusableServer); ok {
+			return rrs.ServeExactWorkerReusableRules(reachable, reusable, ruleReusable)
+		}
 	}
 	if len(reusable) > 0 {
 		if rs, ok := es.(coreAgent.ExactWorkerReusableServer); ok {

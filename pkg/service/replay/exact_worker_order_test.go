@@ -233,7 +233,7 @@ func TestTheEndOfEachPassTellsTheAgentWhatTheRunPassed(t *testing.T) {
 				vi := &viewInstr{prInstr: h.instr,
 					failPool:   func(n int) bool { return n == tc.refusePool },
 					poolErr:    errors.New("dial tcp 172.18.0.3:8086: connect: connection refused"),
-					failOpen:   func(n int) bool { return n == tc.refuseOpen },
+					failOpen:   func(n int) bool { return tc.refuseOpen != 0 && n >= tc.refuseOpen },
 					refuseTest: tc.refuseTest}
 				h.replayer.instrumentation = vi
 				if tc.compose {
@@ -260,11 +260,10 @@ func TestTheEndOfEachPassTellsTheAgentWhatTheRunPassed(t *testing.T) {
 	}
 }
 
-// The proven switch serves the worker scope without the entries worker-mock
-// rules marked (models.WithoutWorkerRuleEntries): keploy test alone serves
-// those, to every test; under the switch the scope is what its own rules
-// placed there.
-func TestProvenMappingsLeaveOutTheWorkerRuleEntries(t *testing.T) {
+// provenMappings keeps worker-rule entries so newExactPlan can hand eligible
+// non-delivery worker-rule recordings to exact serving as reusable across
+// tests while failing closed on message deliveries.
+func TestProvenMappingsKeepWorkerRuleEntries(t *testing.T) {
 	r := &Replayer{logger: zap.NewNop(), mappingDB: &shMappingDB{prMappingDB: &prMappingDB{}, mapping: &models.Mapping{
 		TestCases: []models.MappedTestCase{{ID: "test-1", Mocks: []models.MockEntry{{Name: "jwks-1"}}}},
 		Worker:    []models.MockEntry{{Name: "poll-1"}, {Name: "jwks-1", Reason: models.WorkerRuleReason("jwks")}},
@@ -273,8 +272,8 @@ func TestProvenMappingsLeaveOutTheWorkerRuleEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(worker) != 1 || worker[0].Name != "poll-1" {
-		t.Fatalf("worker scope %+v; want only poll-1", worker)
+	if len(worker) != 2 || worker[0].Name != "poll-1" || worker[1].Name != "jwks-1" || !models.IsWorkerRuleEntry(worker[1]) {
+		t.Fatalf("worker scope %+v; want [poll-1, jwks-1(worker-rule)]", worker)
 	}
 	if got := mappings["test-1"]; len(got) != 1 || got[0].Name != "jwks-1" {
 		t.Fatalf("test-1 owns %+v; want jwks-1", got)
