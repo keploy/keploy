@@ -722,18 +722,14 @@ func TestGenericDynamicVal_VerdictUnclearAndFiveChecks(t *testing.T) {
 	if got := binEcoLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
 		t.Fatalf("binary v4 UUID echo-conflict Info notice count=%d, want 1", got)
 	}
-	// Point 6 (G1 binary frame fallback): binary frame without readable text
-	// with a 1-byte non-UUID diff beside a fresh UUID serves as Unclear with 1 notice.
+	// 1-byte non-UUID business diff (tail 0xaa -> 0xab) beside fresh UUID has
+	// binary similarity < 0.4 (Point 23 floor) -> MISS.
 	mmBinDiff := setupExactGenericMM(t, []*models.Mock{
 		mkGenericBinaryMock("bin-diff-1", mkBinFrame(0x01, binRecUUID, 0xaa), []byte("bin-diff-ok"), models.LifetimePerTest, true, recAt),
 	})
-	binDiffCore, binDiffLogs := observer.New(zapcore.DebugLevel)
-	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.New(binDiffCore), [][]byte{mkBinFrame(0x01, binLiveUUID, 0xab)}, mmBinDiff)
-	if err != nil || !ok || len(resp) == 0 {
-		t.Fatalf("binary frame without text runs must serve as unclear: ok=%v resp=%v err=%v", ok, resp, err)
-	}
-	if got := binDiffLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
-		t.Fatalf("binary frame unclear Info notice count=%d, want 1", got)
+	ok, _, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkBinFrame(0x01, binLiveUUID, 0xab)}, mmBinDiff)
+	if err != nil || ok {
+		t.Fatalf("binary 1-byte non-UUID business diff beside fresh UUID must miss under Point 23: ok=%v err=%v", ok, err)
 	}
 	// Point 6 (binary v3/v5 UUID parity with dynamicval text UUIDs):
 	// deterministic v5 binary UUID serves as Unclear with 1 notice.
@@ -3140,18 +3136,10 @@ func TestGenericDynamicVal_StructuralGuardsMultiKeyMapAndCrossTestIsolation(t *t
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`UPLOAD doc "%PDF-1.4 sample" tenant=globex`)}, mm); err != nil || ok {
 			t.Fatalf("UTF-8 command mentioning %%PDF- with changed trailing tenant MUST refuse: ok=%v err=%v", ok, err)
 		}
-		// Point 6 (G1 binary frame fallback): short binary RPC without readable
-		// text serves as Unclear with 1 notice (tested on its own store so the
-		// remaining mocks stay unused for the PDF/ZIP checks below).
-		mmRPC := setupExactGenericMM(t, []*models.Mock{
-			mkGenericBinaryMock("rpc-bin-only", []byte{0x01, 0x02, 0x1f, 0x8b, 0x00, 0x01}, []byte("rpc-ok"), models.LifetimePerTest, true, yesterday.Add(3*time.Second)),
-		})
-		rpcCore, rpcLogs := observer.New(zapcore.DebugLevel)
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(rpcCore), [][]byte{{0x01, 0x02, 0x1f, 0x8b, 0x99, 0xff}}, mmRPC); err != nil || !ok || len(resp) == 0 {
-			t.Fatalf("short binary RPC without text runs must serve as unclear: ok=%v resp=%v err=%v", ok, resp, err)
-		}
-		if got := rpcLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
-			t.Fatalf("short binary RPC unclear Info notice count=%d, want 1", got)
+		// Short binary RPC containing 0x1f 0x8b (non-GZIP) with changed payload
+		// has binary similarity 2/6 = 0.33 < 0.4 (Point 23 floor) -> MUST miss.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{{0x01, 0x02, 0x1f, 0x8b, 0x99, 0xff}}, mm); err != nil || ok {
+			t.Fatalf("short binary RPC with 0x1f 0x8b and changed payload MUST refuse: ok=%v err=%v", ok, err)
 		}
 		core, logs := observer.New(zapcore.DebugLevel)
 		// PDF arriving in 3 chunks (cut inside binary bytes) -> SERVED as UNCLEAR with 1 notice.
@@ -5199,6 +5187,31 @@ func TestGenericDynamicVal_G1_BinaryTimestampsCassandraProtobufMQTTLDAP(t *testi
 		if got := phLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
 			t.Fatalf("Cassandra EXECUTE phantom-word Info notice count=%d, want 1", got)
 		}
+
+		// Cassandra EXECUTE with phantom ASCII runs on BOTH sides (including
+		// head-offset "Cats" vs "Dogs" at offset 20 and extra phantom run on
+		// live) MUST serve as Unclear, never refuse.
+		uCats := [16]byte{0x00, 'C', 'a', 't', 's', '1', '2', '3', '4', 0x00, 0x8a, 0x12, 0x34, 0x56, 0x78, 0x04}
+		uDogs := [16]byte{0x00, 'D', 'o', 'g', 's', '5', '6', '7', '8', 0x00, 0x8a, 0x12, 0x34, 0x56, 0x78, 0x05}
+		// Bigint bytes encoding ASCII "Bird0000" creates a second phantom run on live.
+		birdBigint := binary.BigEndian.Uint64([]byte("Bird0000"))
+		recBothPhantom := buildCassExecBound(uCats, 1001, "order-status-paid", uint64(yesterday.UnixMicro()))
+		liveBothPhantom := buildCassExecBound(uDogs, birdBigint, "order-status-paid", uint64(now.UnixMicro()))
+		mmBothPhantom := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("cass-exec-both-phantom", recBothPhantom, []byte("rows-both-phantom"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveBothPhantom}, mmBothPhantom); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-both-phantom")) {
+			t.Fatalf("Cassandra EXECUTE with phantom ASCII runs on both sides MUST serve as unclear: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		// No-text Cassandra EXECUTE with 1 phantom run ("Cats1234") vs 2 phantom runs ("Dogs5678", "Bird0000").
+		recNoTextPhantom := buildCassExecBound(uCats, 1001, "", uint64(yesterday.UnixMicro()))
+		liveNoTextPhantom := buildCassExecBound(uDogs, birdBigint, "", uint64(now.UnixMicro()))
+		mmNoTextPhantom := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("cass-exec-notext-phantom", recNoTextPhantom, []byte("rows-notext-phantom"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveNoTextPhantom}, mmNoTextPhantom); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("rows-notext-phantom")) {
+			t.Fatalf("Cassandra EXECUTE no-text with phantom runs on both sides MUST serve as unclear: ok=%v resp=%v err=%v", ok, resp, err)
+		}
 	})
 
 	t.Run("rabbitmq_protobuf_publish_varint_and_nested_timestamp", func(t *testing.T) {
@@ -5263,6 +5276,92 @@ func TestGenericDynamicVal_G1_BinaryTimestampsCassandraProtobufMQTTLDAP(t *testi
 		}
 		if got := hexLogs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
 			t.Fatalf("RabbitMQ protobuf hex-ID Info notice count=%d, want 1", got)
+		}
+
+		// RabbitMQ protobuf publish with 2-3 random 8-char hex IDs + constant
+		// "paid" (run count 2 vs 3 with swapped order) and multiline run
+		// ["a\nb", "paid"] vs ["a", "paid", "extra"] MUST serve as Unclear.
+		mkPBMulti := func(fields ...string) []byte {
+			var out []byte
+			for idx, f := range fields {
+				out = append(out, byte(((idx+1)<<3)|2), byte(len(f)))
+				out = append(out, f...)
+			}
+			return out
+		}
+		recPB3Hex := buildAMQPPublishWireWithProps(1, props, mkPBMulti("a1b2c3d4", "order-paid", "1048297a"))
+		livePB3Hex := buildAMQPPublishWireWithProps(1, props, mkPBMulti("1048297a", "order-paid", "beefcafe", "deadbeef"))
+		mmPB3Hex := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("pb-3hex", recPB3Hex, []byte("ack-pb-3hex"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{livePB3Hex}, mmPB3Hex); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-pb-3hex")) {
+			t.Fatalf("RabbitMQ protobuf with 2-3 hex IDs run-count drift MUST serve as unclear: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		recPBLineRun := buildAMQPPublishWireWithProps(1, props, mkPBMulti("alpha123\nbeta4567", "order-paid"))
+		livePBLineRun := buildAMQPPublishWireWithProps(1, props, mkPBMulti("alpha123", "order-paid", "extra-run"))
+		mmPBLineRun := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("pb-linerun", recPBLineRun, []byte("ack-pb-linerun"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{livePBLineRun}, mmPBLineRun); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-pb-linerun")) {
+			t.Fatalf("binary frame [a\\nb, paid] vs [a, paid, extra] MUST serve as unclear (never fabricated refusal): ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		// Direct judge pair check for ["a\nb", "paid"] vs ["a", "paid", "extra"] outside AMQP.
+		bareRecRuns := append([]byte{0x08, 0x01, 0x12, 0x0b}, []byte("alpha1\nbeta\x00order-paid")...)
+		bareLiveRuns := append([]byte{0x08, 0x01, 0x12, 0x06}, []byte("alpha1\x00order-paid\x00extra-run1")...)
+		if kind, reason, _ := generic.JudgeGenericPairForTest(ctx, bareRecRuns, bareLiveRuns, dynamicval.Options{RecordedAt: yesterday, Now: now}); kind != "unclear" {
+			t.Fatalf("bare binary frame run-count drift judge kind=%q reason=%q, want unclear", kind, reason)
+		}
+
+		// Protobuf equal seconds + differing field 2 (e.g.
+		// {product_id: 1234567890, quantity: 5} vs quantity: 7) MUST emit an
+		// UNCLEAR notice (NOT silent AppMade).
+		buildTwoIntSubmsg := func(tag []byte, f1, f2 uint64) []byte {
+			var sub []byte
+			sub = append(sub, 0x08)
+			sub = binary.AppendUvarint(sub, f1)
+			sub = append(sub, 0x10)
+			sub = binary.AppendUvarint(sub, f2)
+			out := append([]byte{0x0a, 0x04, 'i', 't', 'e', 'm'}, tag...)
+			out = binary.AppendUvarint(out, uint64(len(sub)))
+			return append(out, sub...)
+		}
+		recProdQty := buildTwoIntSubmsg([]byte{0x12}, 1234567890, 5)
+		liveProdQty := buildTwoIntSubmsg([]byte{0x12}, 1234567890, 7)
+		mmProdQty := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("pb-prod-qty", recProdQty, []byte("ack-prod-qty"), models.LifetimePerTest, true, yesterday),
+		})
+		pqCore, pqLogs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(pqCore), [][]byte{liveProdQty}, mmProdQty); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-prod-qty")) {
+			t.Fatalf("protobuf equal-seconds differing field 2 must serve as unclear: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		pqInfo := pqLogs.FilterLevelExact(zapcore.InfoLevel).All()
+		if len(pqInfo) != 1 || !strings.Contains(pqInfo[0].Message, "served unclear changing value") {
+			t.Fatalf("protobuf equal-seconds differing field 2 Info logs = %v, want 1 UNCLEAR notice", pqInfo)
+		}
+
+		// 2-byte protobuf field tags (field >= 16) for nested
+		// google.protobuf.Timestamp (field 16 -> tag 0x82 0x01) and direct
+		// varint epoch timestamp (field 20 -> tag 0xa0 0x01).
+		recTag16 := buildTwoIntSubmsg([]byte{0x82, 0x01}, uint64(yesterday.Unix()), 300000000)
+		liveTag16 := buildTwoIntSubmsg([]byte{0x82, 0x01}, uint64(now.Unix()), 900000000)
+		mmTag16 := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("pb-tag16", recTag16, []byte("ack-tag16"), models.LifetimePerTest, true, yesterday),
+		})
+		t16Core, t16Logs := observer.New(zapcore.DebugLevel)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.New(t16Core), [][]byte{liveTag16}, mmTag16); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-tag16")) {
+			t.Fatalf("protobuf field 16 (2-byte tag) nested Timestamp MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		t16Info := t16Logs.FilterLevelExact(zapcore.InfoLevel).All()
+		if len(t16Info) != 1 || !strings.Contains(t16Info[0].Message, "matched call using dynamic value rules") {
+			t.Fatalf("protobuf field 16 nested Timestamp Info logs = %v, want 1 AppMade notice", t16Info)
+		}
+		recTag20 := append([]byte{0x0a, 0x04, 'i', 't', 'e', 'm', 0xa0, 0x01}, binary.AppendUvarint(nil, uint64(yesterday.Unix()))...)
+		liveTag20 := append([]byte{0x0a, 0x04, 'i', 't', 'e', 'm', 0xa0, 0x01}, binary.AppendUvarint(nil, uint64(now.Unix()))...)
+		mmTag20 := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("pb-tag20", recTag20, []byte("ack-tag20"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTag20}, mmTag20); err != nil || !ok || resp[0].Message[0].Data != base64.StdEncoding.EncodeToString([]byte("ack-tag20")) {
+			t.Fatalf("protobuf field 20 (2-byte tag) direct varint timestamp MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 
 		// Fix-along 1: protobuf string field whose 1-byte printable length byte
@@ -6172,6 +6271,120 @@ func TestGenericDynamicVal_Point58_OrderOfDoorsRealStore(t *testing.T) {
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"get","login":"alice","key":"other"}`)}, mm); err != nil || ok {
 			t.Fatalf("Point 16 changed unmasked key inside test MUST refuse: ok=%v err=%v", ok, err)
 		}
+
+		// Shared-prefix secrets across '=', ':', '/' and base64 trailing '='
+		// padding in BOTH startup (outside-test) AND in-test reads.
+		mEq := mkGenericTextMock("p16-shared-eq", "AUTH k=sk_live_1234567890abcdef", "eq-ok", models.LifetimeSession, false, yesterday)
+		mEq.Spec.Metadata["type"] = "config"
+		mEq.Noise = []string{"^sk_live_1234567890abcdef$"}
+		mSlash := mkGenericTextMock("p16-shared-slash", "GET /u/masked_user_000001", "slash-ok", models.LifetimeSession, false, yesterday.Add(time.Second))
+		mSlash.Spec.Metadata["type"] = "config"
+		mSlash.Noise = []string{"^masked_user_000001$"}
+		mColon := mkGenericTextMock("p16-shared-colon", "AUTH u:masked_pass_000001", "colon-ok", models.LifetimeSession, false, yesterday.Add(2*time.Second))
+		mColon.Spec.Metadata["type"] = "config"
+		mColon.Noise = []string{"^masked_pass_000001$"}
+		mB64 := mkGenericTextMock("p16-shared-b64", "AUTH b64=YWJjZGVm==", "b64-ok", models.LifetimeSession, false, yesterday.Add(3*time.Second))
+		mB64.Spec.Metadata["type"] = "config"
+		mB64.Noise = []string{"^YWJjZGVm==$"}
+
+		mmShared := proxy.NewMockManager(nil, nil, zap.NewNop())
+		defer mmShared.Close()
+		sharedNames := []string{mEq.Name, mSlash.Name, mColon.Name, mB64.Name}
+		mmShared.SetMocksWithWindow(nil, []*models.Mock{mEq, mSlash, mColon, mB64}, models.BaseTime, now.Add(time.Hour))
+		mmShared.ServeExactBackground(models.RecordedWithS12Routing, sharedNames, nil)
+		mmShared.ServeExactPool(models.PoolKeyNone, sharedNames)
+
+		sharedRows := []struct {
+			live string
+			want string
+		}{
+			{"AUTH k=sk_live_9", "eq-ok"},
+			{"GET /u/m1", "slash-ok"},
+			{"AUTH u:m1", "colon-ok"},
+			{"AUTH b64=YWJ4==", "b64-ok"},
+		}
+		// Outside-test (startup read): all 4 shared-prefix rows MUST serve!
+		for _, r := range sharedRows {
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(r.live)}, mmShared); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != r.want {
+				t.Fatalf("Point 16 startup shared-prefix %q: ok=%v resp=%v err=%v, want %s", r.live, ok, resp, err, r.want)
+			}
+		}
+		// Inside another test: all 4 shared-prefix rows MUST serve, and changed unmasked key MUST refuse!
+		mOwnShared := mkGenericTextMock("p16-shared-own", "GET /other", "other-ok", models.LifetimePerTest, true, yesterday.Add(4*time.Second))
+		mmShared.ServeExactTest("T-p16-shared", []*models.Mock{mOwnShared})
+		for _, r := range sharedRows {
+			if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(r.live)}, mmShared); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != r.want {
+				t.Fatalf("Point 16 in-test shared-prefix %q: ok=%v resp=%v err=%v, want %s", r.live, ok, resp, err, r.want)
+			}
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("SET k=sk_live_9")}, mmShared); err != nil || ok {
+			t.Fatalf("Point 16 shared-prefix changed unmasked command MUST refuse: ok=%v err=%v", ok, err)
+		}
+		mEqUser := mkGenericTextMock("p16-shared-eq-user", "AUTH k=sk_live_1234567890abcdef user=alice", "eq-user-ok", models.LifetimePerTest, true, yesterday)
+		mEqUser.Noise = []string{"^sk_live_1234567890abcdef$"}
+		mmEqUser := setupExactGenericMM(t, []*models.Mock{mEqUser})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("AUTH k=sk_live_9 user=bob")}, mmEqUser); err != nil || ok {
+			t.Fatalf("Point 16 shared-prefix changed unmasked field user=bob MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("AUTH k=sk_live_9 user=alice")}, mmEqUser); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "eq-user-ok" {
+			t.Fatalf("Point 16 shared-prefix same unmasked field user=alice MUST serve: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+
+		// Trailing coalesced variable-length masked piece after a dynamic JSON
+		// body or dynamic text prefix.
+		const recTrailUUID = "550e8400-e29b-41d4-a716-446655440001"
+		const liveTrailUUID = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+		mTrailJSON := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GENERIC,
+			Name:    "p16-trail-json",
+			Noise:   []string{"^" + maskedUser + "$"},
+			Spec: models.MockSpec{
+				ReqTimestampMock: yesterday,
+				ResTimestampMock: yesterday.Add(time.Second),
+				GenericRequests: []models.Payload{
+					{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf(`{"op":"create","id":"%s","status":"paid"}`, recTrailUUID)}}},
+					{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: maskedUser}}},
+				},
+				GenericResponses: []models.Payload{
+					{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "trail-json-ok"}}},
+				},
+			},
+			TestModeInfo: models.TestModeInfo{IsFiltered: true, Lifetime: models.LifetimePerTest},
+		}
+		mTrailText := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GENERIC,
+			Name:    "p16-trail-text",
+			Noise:   []string{"^" + maskedUser + "$"},
+			Spec: models.MockSpec{
+				ReqTimestampMock: yesterday.Add(time.Second),
+				ResTimestampMock: yesterday.Add(2 * time.Second),
+				GenericRequests: []models.Payload{
+					{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "AUTH trace_id=" + recTrailUUID + " "}}},
+					{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: maskedUser}}},
+				},
+				GenericResponses: []models.Payload{
+					{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "trail-text-ok"}}},
+				},
+			},
+			TestModeInfo: models.TestModeInfo{IsFiltered: true, Lifetime: models.LifetimePerTest},
+		}
+		mmTrail := setupExactGenericMM(t, []*models.Mock{mTrailJSON, mTrailText})
+		// Negative controls: changed unmasked business field MUST refuse.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"create","id":"%s","status":"void"}SHORT`, liveTrailUUID))}, mmTrail); err != nil || ok {
+			t.Fatalf("trailing masked JSON with changed status MUST refuse: ok=%v err=%v", ok, err)
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("DELETE trace_id=" + liveTrailUUID + " SHORT")}, mmTrail); err != nil || ok {
+			t.Fatalf("trailing masked text with changed command MUST refuse: ok=%v err=%v", ok, err)
+		}
+		// Positive rows: coalesced dynamic JSON/text + shorter variable-length masked tail -> SERVED.
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"create","id":"%s","status":"paid"}SHORT`, liveTrailUUID))}, mmTrail); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "trail-json-ok" {
+			t.Fatalf("trailing coalesced masked JSON + dynamic UUID: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("AUTH trace_id=" + liveTrailUUID + " SHORT")}, mmTrail); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "trail-text-ok" {
+			t.Fatalf("trailing coalesced masked text + dynamic UUID: ok=%v resp=%v err=%v", ok, resp, err)
+		}
 	})
 
 	// Point 18 (real-store rows): Door (b) files answered own calls under the
@@ -6225,6 +6438,327 @@ func TestGenericDynamicVal_Point58_OrderOfDoorsRealStore(t *testing.T) {
 		}
 		if got, ok := sendWire(t, mm, "get cfg"); !ok || got != "2" {
 			t.Fatalf("Point 18 outside call 2: ok=%v got=%q, want 2 (unused first in recorded order)", ok, got)
+		}
+	})
+
+	// Point 20 (all 6 rows (a)-(f), read AND write through real FuzzyMatchForTest
+	// + real proxy.MockManager): when a live call repeats, FIRST look for the
+	// next unused own recording whose RECORDED request equals the recorded
+	// request that answered it last time; only if none remains treat as repeat.
+	t.Run("point20_row_a_read_u_u_u_live_v_v_v_advances_1_2_3_and_4th_repeats_3", func(t *testing.T) {
+		recKey := fmt.Sprintf("get reports::export-status:acme:monthly:%d", yesterday.Unix())
+		liveKey := fmt.Sprintf("get reports::export-status:acme:monthly:%d", now.Unix())
+		m1 := mkGenericTextMock("p20a-r1", recKey, "1", models.LifetimePerTest, true, yesterday)
+		m2 := mkGenericTextMock("p20a-r2", recKey, "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		m3 := mkGenericTextMock("p20a-r3", recKey, "3", models.LifetimePerTest, true, yesterday.Add(2*time.Second))
+		mm := setupExactGenericMM(t, []*models.Mock{m1, m2, m3})
+
+		for i, want := range []string{"1", "2", "3", "3"} {
+			if got, ok := sendWire(t, mm, liveKey); !ok || got != want {
+				t.Fatalf("Point 20(a) read call %d: ok=%v got=%q, want %q", i+1, ok, got, want)
+			}
+		}
+	})
+
+	t.Run("point20_row_a_write_u_u_u_live_v_v_v_advances_1_2_3_and_4th_refuses", func(t *testing.T) {
+		// Both app-made write (fresh UUID) AND unclear write (same scheduled
+		// tomorrow-noon date) advance 1, 2, 3 and refuse on the 4th call.
+		const (
+			recUUID  = "550e8400-e29b-41d4-a716-446655440001"
+			liveUUID = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+		)
+		for _, tc := range []struct {
+			name string
+			rec  string
+			live string
+		}{
+			{"app_made_uuid", fmt.Sprintf(`{"op":"schedule","id":"%s"}`, recUUID), fmt.Sprintf(`{"op":"schedule","id":"%s"}`, liveUUID)},
+			{"unclear_date", `{"op":"schedule","run_at":"2026-06-10"}`, `{"op":"schedule","run_at":"2026-06-15"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m1 := mkGenericTextMock("p20a-w1-"+tc.name, tc.rec, "1", models.LifetimePerTest, true, yesterday)
+				m2 := mkGenericTextMock("p20a-w2-"+tc.name, tc.rec, "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+				m3 := mkGenericTextMock("p20a-w3-"+tc.name, tc.rec, "3", models.LifetimePerTest, true, yesterday.Add(2*time.Second))
+				mm := setupExactGenericMM(t, []*models.Mock{m1, m2, m3})
+
+				for i, want := range []string{"1", "2", "3"} {
+					if got, ok := sendWire(t, mm, tc.live); !ok || got != want {
+						t.Fatalf("Point 20(a) write %s call %d: ok=%v got=%q, want %q", tc.name, i+1, ok, got, want)
+					}
+				}
+				if got, ok := sendWire(t, mm, tc.live); ok {
+					t.Fatalf("Point 20(a) write %s call 4 MUST refuse, got %q", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("point20_row_b_read_and_write_u_w_u_live_v_x_v_returns_1_2_3", func(t *testing.T) {
+		const (
+			uUUID = "550e8400-e29b-41d4-a716-446655440001"
+			wUUID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+			vUUID = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+			xUUID = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+		)
+		// Read: recorded u, w, u = 1, 2, 3; live v, x, v = 1, 2, 3.
+		r1 := mkGenericTextMock("p20b-r1", "get job:"+uUUID, "1", models.LifetimePerTest, true, yesterday)
+		r2 := mkGenericTextMock("p20b-r2", "get job:"+wUUID, "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		r3 := mkGenericTextMock("p20b-r3", "get job:"+uUUID, "3", models.LifetimePerTest, true, yesterday.Add(2*time.Second))
+		mmR := setupExactGenericMM(t, []*models.Mock{r1, r2, r3})
+		for i, req := range []string{"get job:" + vUUID, "get job:" + xUUID, "get job:" + vUUID} {
+			want := fmt.Sprintf("%d", i+1)
+			if got, ok := sendWire(t, mmR, req); !ok || got != want {
+				t.Fatalf("Point 20(b) read call %d: ok=%v got=%q, want %q", i+1, ok, got, want)
+			}
+		}
+
+		// Write: recorded u, w, u = 1, 2, 3; live v, x, v = 1, 2, 3.
+		w1 := mkGenericTextMock("p20b-w1", fmt.Sprintf(`{"op":"emit","job":"%s"}`, uUUID), "1", models.LifetimePerTest, true, yesterday)
+		w2 := mkGenericTextMock("p20b-w2", fmt.Sprintf(`{"op":"emit","job":"%s"}`, wUUID), "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		w3 := mkGenericTextMock("p20b-w3", fmt.Sprintf(`{"op":"emit","job":"%s"}`, uUUID), "3", models.LifetimePerTest, true, yesterday.Add(2*time.Second))
+		mmW := setupExactGenericMM(t, []*models.Mock{w1, w2, w3})
+		for i, req := range []string{
+			fmt.Sprintf(`{"op":"emit","job":"%s"}`, vUUID),
+			fmt.Sprintf(`{"op":"emit","job":"%s"}`, xUUID),
+			fmt.Sprintf(`{"op":"emit","job":"%s"}`, vUUID),
+		} {
+			want := fmt.Sprintf("%d", i+1)
+			if got, ok := sendWire(t, mmW, req); !ok || got != want {
+				t.Fatalf("Point 20(b) write call %d: ok=%v got=%q, want %q", i+1, ok, got, want)
+			}
+		}
+	})
+
+	t.Run("point20_row_c_read_and_write_D_Dminus1_live_Dplus1_Dplus1_D", func(t *testing.T) {
+		dayD := yesterday.Format("2006-01-02")
+		dayDMinus1 := yesterday.AddDate(0, 0, -1).Format("2006-01-02")
+		dayDPlus1 := now.Format("2006-01-02")
+
+		// Read: recorded D, D-1; live D+1, D+1, D = 1, 1, 2.
+		r1 := mkGenericTextMock("p20c-r1", "get date="+dayD, "1", models.LifetimePerTest, true, yesterday)
+		r2 := mkGenericTextMock("p20c-r2", "get date="+dayDMinus1, "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		mmR := setupExactGenericMM(t, []*models.Mock{r1, r2})
+		if got, ok := sendWire(t, mmR, "get date="+dayDPlus1); !ok || got != "1" {
+			t.Fatalf("Point 20(c) read call 1 (D+1): ok=%v got=%q, want 1", ok, got)
+		}
+		if got, ok := sendWire(t, mmR, "get date="+dayDPlus1); !ok || got != "1" {
+			t.Fatalf("Point 20(c) read call 2 (repeat D+1): ok=%v got=%q, want 1", ok, got)
+		}
+		if got, ok := sendWire(t, mmR, "get date="+dayD); !ok || got != "2" {
+			t.Fatalf("Point 20(c) read call 3 (D): ok=%v got=%q, want 2", ok, got)
+		}
+
+		// Write: recorded D, D-1; live D+1, D+1, D = 1, refused, 2.
+		w1 := mkGenericTextMock("p20c-w1", "set date="+dayD+" val", "1", models.LifetimePerTest, true, yesterday)
+		w2 := mkGenericTextMock("p20c-w2", "set date="+dayDMinus1+" val", "2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		mmW := setupExactGenericMM(t, []*models.Mock{w1, w2})
+		if got, ok := sendWire(t, mmW, "set date="+dayDPlus1+" val"); !ok || got != "1" {
+			t.Fatalf("Point 20(c) write call 1 (D+1): ok=%v got=%q, want 1", ok, got)
+		}
+		if got, ok := sendWire(t, mmW, "set date="+dayDPlus1+" val"); ok {
+			t.Fatalf("Point 20(c) write call 2 (repeat D+1) MUST refuse, got %q", got)
+		}
+		if got, ok := sendWire(t, mmW, "set date="+dayD+" val"); !ok || got != "2" {
+			t.Fatalf("Point 20(c) write call 3 (D): ok=%v got=%q, want 2", ok, got)
+		}
+	})
+
+	t.Run("point20_row_d_two_ranges_of_one_file_distinct_live_keys", func(t *testing.T) {
+		r1 := mkGenericTextMock("p20d-r1", "GET /f HTTP/1.1\r\nRange: bytes=0-99\r\n\r\n", "chunk-0", models.LifetimePerTest, true, yesterday)
+		r2 := mkGenericTextMock("p20d-r2", "GET /f HTTP/1.1\r\nRange: bytes=100-199\r\n\r\n", "chunk-1", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		mm := setupExactGenericMM(t, []*models.Mock{r1, r2})
+
+		if got, ok := sendWire(t, mm, "GET /f HTTP/1.1\r\nRange: bytes=0-99\r\n\r\n"); !ok || got != "chunk-0" {
+			t.Fatalf("Point 20(d) range 0-99: ok=%v got=%q, want chunk-0", ok, got)
+		}
+		if got, ok := sendWire(t, mm, "GET /f HTTP/1.1\r\nRange: bytes=100-199\r\n\r\n"); !ok || got != "chunk-1" {
+			t.Fatalf("Point 20(d) range 100-199: ok=%v got=%q, want chunk-1", ok, got)
+		}
+		if got, ok := sendWire(t, mm, "GET /f HTTP/1.1\r\nRange: bytes=0-99\r\n\r\n"); !ok || got != "chunk-0" {
+			t.Fatalf("Point 20(d) repeat range 0-99: ok=%v got=%q, want chunk-0", ok, got)
+		}
+	})
+
+	t.Run("point20_row_e_two_users_on_one_url_distinct_live_keys", func(t *testing.T) {
+		r1 := mkGenericTextMock("p20e-u1", "GET /me HTTP/1.1\r\nAuthorization: Basic dXNlcjE=\r\n\r\n", "user-1", models.LifetimePerTest, true, yesterday)
+		r2 := mkGenericTextMock("p20e-u2", "GET /me HTTP/1.1\r\nAuthorization: Basic dXNlcjI=\r\n\r\n", "user-2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		mm := setupExactGenericMM(t, []*models.Mock{r1, r2})
+
+		if got, ok := sendWire(t, mm, "GET /me HTTP/1.1\r\nAuthorization: Basic dXNlcjE=\r\n\r\n"); !ok || got != "user-1" {
+			t.Fatalf("Point 20(e) user 1: ok=%v got=%q, want user-1", ok, got)
+		}
+		if got, ok := sendWire(t, mm, "GET /me HTTP/1.1\r\nAuthorization: Basic dXNlcjI=\r\n\r\n"); !ok || got != "user-2" {
+			t.Fatalf("Point 20(e) user 2: ok=%v got=%q, want user-2", ok, got)
+		}
+		if got, ok := sendWire(t, mm, "GET /me HTTP/1.1\r\nAuthorization: Basic dXNlcjE=\r\n\r\n"); !ok || got != "user-1" {
+			t.Fatalf("Point 20(e) repeat user 1: ok=%v got=%q, want user-1", ok, got)
+		}
+	})
+
+	t.Run("point20_row_f_webhook_recorded_twice_sent_twice_serves_both", func(t *testing.T) {
+		const (
+			recDeliv  = "550e8400-e29b-41d4-a716-446655440001"
+			liveDeliv = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+		)
+		recHook := fmt.Sprintf("POST /hook HTTP/1.1\r\nX-Delivery-Id: %s\r\n\r\n{\"event\":\"paid\"}", recDeliv)
+		liveHook := fmt.Sprintf("POST /hook HTTP/1.1\r\nX-Delivery-Id: %s\r\n\r\n{\"event\":\"paid\"}", liveDeliv)
+		w1 := mkGenericTextMock("p20f-h1", recHook, "hook-1", models.LifetimePerTest, true, yesterday)
+		w2 := mkGenericTextMock("p20f-h2", recHook, "hook-2", models.LifetimePerTest, true, yesterday.Add(time.Second))
+		mm := setupExactGenericMM(t, []*models.Mock{w1, w2})
+
+		if got, ok := sendWire(t, mm, liveHook); !ok || got != "hook-1" {
+			t.Fatalf("Point 20(f) webhook call 1: ok=%v got=%q, want hook-1", ok, got)
+		}
+		if got, ok := sendWire(t, mm, liveHook); !ok || got != "hook-2" {
+			t.Fatalf("Point 20(f) webhook call 2: ok=%v got=%q, want hook-2", ok, got)
+		}
+		if got, ok := sendWire(t, mm, liveHook); ok {
+			t.Fatalf("Point 20(f) webhook call 3 (exhausted) MUST refuse, got %q", got)
+		}
+	})
+}
+
+// TestGenericDynamicVal_Point23_ParallelBinaryFramesSimilarityAndFloor verifies
+// binary frame similarity ranking and the 0.4 similarity floor:
+//  1. Parallel binary memcached get "user:profile:42" + Cassandra EXECUTE
+//     (new UUID + driver timestamp) recorded [memcached, cassandra] and
+//     replayed in BOTH arrival orders -> each receives its OWN answer.
+//  2. Unrelated binary frames below v3.13.23's 0.4 Jaccard similarity floor
+//     (memcached vs only Cassandra, or two unrelated 4 KiB random binary
+//     bodies) MISS rather than serving an unrelated recording.
+//  3. Multiple qualifying binary_frame_diff candidates (> 0.4) rank by highest
+//     binary similarity (recorded order only on an exact tie), and structured
+//     non-binary_frame_diff fits always beat an opaque binary_frame_diff fit.
+func TestGenericDynamicVal_Point23_ParallelBinaryFramesSimilarityAndFloor(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+
+	buildMemcachedBinGet := func(key string, opaque uint32) []byte {
+		hdr := make([]byte, 24)
+		hdr[0] = 0x80 // request magic
+		hdr[1] = 0x00 // Get opcode
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(len(key)))
+		binary.BigEndian.PutUint32(hdr[8:12], uint32(len(key)))
+		binary.BigEndian.PutUint32(hdr[12:16], opaque)
+		return append(hdr, key...)
+	}
+
+	prepID := [16]byte{0x91, 0x82, 0x73, 0x64, 0x55, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x11, 0x22, 0x33, 0x44, 0x88}
+	buildCassExec := func(bindUUID [16]byte, tsMicros uint64) []byte {
+		var body []byte
+		body = append(body, 0x00, 0x10)
+		body = append(body, prepID[:]...)
+		body = append(body, 0x00, 0x01, 0x21, 0x00, 0x02)
+		body = append(body, 0x00, 0x00, 0x00, 0x10)
+		body = append(body, bindUUID[:]...)
+		body = append(body, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xe9)
+		var tsBuf [8]byte
+		binary.BigEndian.PutUint64(tsBuf[:], tsMicros)
+		body = append(body, tsBuf[:]...)
+		hdr := []byte{0x04, 0x00, 0x00, 0x01, 0x0a}
+		bLen := uint32(len(body))
+		hdr = append(hdr, byte(bLen>>24), byte(bLen>>16), byte(bLen>>8), byte(bLen))
+		return append(hdr, body...)
+	}
+
+	u1 := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01}
+	u2 := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x41, 0x23, 0x8a, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0x02}
+
+	recMem := buildMemcachedBinGet("user:profile:42", 1)
+	liveMem := buildMemcachedBinGet("user:profile:42", 99) // new driver opaque id
+	recCass := buildCassExec(u1, uint64(yesterday.UnixMicro()))
+	liveCass := buildCassExec(u2, uint64(now.UnixMicro()))
+
+	wantMem := base64.StdEncoding.EncodeToString([]byte("memcached-profile-ans"))
+	wantCass := base64.StdEncoding.EncodeToString([]byte("cassandra-insert-ans"))
+
+	t.Run("parallel_memcached_and_cassandra_both_arrival_orders", func(t *testing.T) {
+		for _, cassFirst := range []bool{false, true} {
+			name := "memcached_then_cassandra"
+			if cassFirst {
+				name = "cassandra_then_memcached"
+			}
+			t.Run(name, func(t *testing.T) {
+				mm := setupExactGenericMM(t, []*models.Mock{
+					mkGenericBinaryMock("mem-get", recMem, []byte("memcached-profile-ans"), models.LifetimePerTest, true, yesterday),
+					mkGenericBinaryMock("cass-exec", recCass, []byte("cassandra-insert-ans"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+				})
+				if cassFirst {
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCass}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantCass {
+						t.Fatalf("cassandra first: ok=%v resp=%v err=%v, want cassandra answer", ok, resp, err)
+					}
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveMem}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantMem {
+						t.Fatalf("memcached second: ok=%v resp=%v err=%v, want memcached answer", ok, resp, err)
+					}
+				} else {
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveMem}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantMem {
+						t.Fatalf("memcached first: ok=%v resp=%v err=%v, want memcached answer", ok, resp, err)
+					}
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCass}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantCass {
+						t.Fatalf("cassandra second: ok=%v resp=%v err=%v, want cassandra answer", ok, resp, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("unrelated_binary_frames_below_0_4_floor_miss", func(t *testing.T) {
+		// Live memcached against ONLY a Cassandra recording -> MISS.
+		mmOnlyCass := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("only-cass", recCass, []byte("cass-ans"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveMem}, mmOnlyCass); err != nil || ok {
+			t.Fatalf("memcached against only Cassandra MUST miss (sim < 0.4): ok=%v err=%v", ok, err)
+		}
+
+		// Live Cassandra against ONLY a memcached recording -> MISS.
+		mmOnlyMem := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("only-mem", recMem, []byte("mem-ans"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveCass}, mmOnlyMem); err != nil || ok {
+			t.Fatalf("Cassandra against only memcached MUST miss (sim < 0.4): ok=%v err=%v", ok, err)
+		}
+
+		// Two unrelated 4 KiB random binary bodies -> MISS.
+		randA := make([]byte, 4096)
+		randB := make([]byte, 4096)
+		rand.New(rand.NewSource(9001)).Read(randA)
+		rand.New(rand.NewSource(9002)).Read(randB)
+		mmRand := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("rand-a", randA, []byte("rand-a-ans"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{randB}, mmRand); err != nil || ok {
+			t.Fatalf("two unrelated 4 KiB random binary bodies MUST miss (sim < 0.4): ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("multiple_qualifying_binary_frames_rank_by_similarity_not_first_recorded", func(t *testing.T) {
+		// Two opaque binary frames (no text runs) sharing a common 48-byte prefix:
+		// frameB shares 56/64 bytes with liveB while frameA shares only 48/64.
+		base := make([]byte, 64)
+		for i := range base {
+			base[i] = byte(0x80 + (i % 64))
+		}
+		frameA := append([]byte(nil), base...)
+		for i := 48; i < 64; i++ {
+			frameA[i] = byte(0xc0 + i)
+		}
+		frameB := append([]byte(nil), base...)
+		for i := 48; i < 64; i++ {
+			frameB[i] = byte(0xe0 + i)
+		}
+		liveB := append([]byte(nil), frameB...)
+		liveB[62] ^= 0x01
+		liveB[63] ^= 0x02
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("opaque-a", frameA, []byte("ans-a"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("opaque-b", frameB, []byte("ans-b"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+		wantB := base64.StdEncoding.EncodeToString([]byte("ans-b"))
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveB}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantB {
+			t.Fatalf("more similar opaque binary frame MUST win over earlier recorded frame: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 	})
 }
@@ -6436,7 +6970,7 @@ func TestRefusalsHaveAReason(t *testing.T) {
 					}
 					rec = mkExec(uint64(randTime(yesterday).UnixMicro()), uint64(1000+rng.Intn(5000)))
 					live = mkExec(uint64(randTime(now).UnixMicro()), uint64(6000+rng.Intn(5000)))
-				default: // EXECUTE with text column + UUID whose bytes form ASCII word "FvEbp".
+				default: // EXECUTE with text column + phantom ASCII runs on both sides.
 					prep := [16]byte{0x91, 0x82, 0x73, 0x64, 0x55, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x11, 0x22, 0x33, 0x44, 0x88}
 					mkExecTxt := func(u [16]byte, ts uint64) []byte {
 						var b []byte
@@ -6455,7 +6989,7 @@ func TestRefusalsHaveAReason(t *testing.T) {
 						hdr = append(hdr, byte(bl>>24), byte(bl>>16), byte(bl>>8), byte(bl))
 						return append(hdr, b...)
 					}
-					uPlain := [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01}
+					uPlain := [16]byte{0x00, 'C', 'a', 't', 's', '1', '2', '3', '4', 0x00, 0x8a, 0x12, 0x34, 0x56, 0x78, 0x01}
 					uPhantom := [16]byte{0x00, 0x06, 'F', 'v', 'E', 'b', 'p', 0x00, 0x8a, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0x03}
 					rec = mkExecTxt(uPlain, uint64(randTime(yesterday).UnixMicro()))
 					live = mkExecTxt(uPhantom, uint64(randTime(now).UnixMicro()))
@@ -6528,6 +7062,14 @@ func TestRefusalsHaveAReason(t *testing.T) {
 			buildProtobufEventWire("paid", uint64(yesterday.Unix()), 0, false),
 			buildProtobufEventWire("void", uint64(now.Unix()), 0, false),
 			"dynamicval_different"},
+		{"ldap_vs_mqtt_frame_type",
+			append([]byte{0x30, 0x25, 0x02, 0x01, 0x02, 0x63, 0x20}, []byte("(whenChanged>=20261223100500.0Z)")...),
+			buildMQTTQoS1PublishWire("orders/events", 1, []byte(`{"status":"paid"}`)),
+			"command"},
+		{"ldap_bind_vs_search_opcode",
+			append([]byte{0x30, 0x25, 0x02, 0x01, 0x01, 0x60, 0x20}, []byte("(whenChanged>=20261223100500.0Z)")...),
+			append([]byte{0x30, 0x25, 0x02, 0x01, 0x01, 0x63, 0x20}, []byte("(whenChanged>=20261223100500.0Z)")...),
+			"command"},
 		{"oversized_proven_leading_diff",
 			[]byte(fmt.Sprintf(`{"op":"upload","blob":"%s"}`, bigPad)),
 			[]byte(fmt.Sprintf(`{"op":"delete","blob":"%s"}`, bigPad)),

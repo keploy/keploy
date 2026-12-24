@@ -12,12 +12,23 @@ func isMaskedAlnum(b byte) bool {
 	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9')
 }
 
-func isMaskedTokenChar(b byte) bool {
+func isMaskedInnerChar(b byte) bool {
 	if isMaskedAlnum(b) {
 		return true
 	}
 	switch b {
-	case '_', '-', '.', ':', '/', '+', '=', '[', ']':
+	case '_', '-', '.', '+', '[', ']':
+		return true
+	}
+	return false
+}
+
+func isMaskedTokenChar(b byte) bool {
+	if isMaskedInnerChar(b) {
+		return true
+	}
+	switch b {
+	case ':', '/', '=':
 		return true
 	}
 	return false
@@ -117,6 +128,9 @@ func maskedPieceChunksMatch(p models.Payload, chunks [][]byte) bool {
 		// Variable-length masked piece containing whitespace (e.g.
 		// "AUTH KEY_abc12345" vs "AUTH SHORT_KEY"): require the leading command
 		// token (when it is a plain command verb) to match.
+		if total > maxGenericDynamicValBytes {
+			return false
+		}
 		recFields := strings.Fields(msg.Data)
 		liveFields := strings.Fields(string(joinChunksBounded(chunks, total)))
 		if len(recFields) == 0 || len(liveFields) == 0 {
@@ -161,14 +175,37 @@ func inlineMaskedBytesMatch(rec, live []byte, nc *util.NoiseChecker) bool {
 		return false
 	}
 	if !nc.IsNoisy(string(rec[lo:hi])) {
-		for lo > 0 && isMaskedTokenChar(rec[lo-1]) {
-			lo--
+		// Expand first with inner token chars excluding structural delimiters
+		// ('=', ':', '/'), so shared prefixes/suffixes inside key=secret,
+		// user:secret, or /path/secret never cross into unmasked delimiters.
+		loIn, hiIn := lo, hi
+		for loIn > 0 && isMaskedInnerChar(rec[loIn-1]) {
+			loIn--
 		}
-		for hi < len(rec) && isMaskedTokenChar(rec[hi]) {
-			hi++
+		for hiIn < len(rec) && isMaskedInnerChar(rec[hiIn]) {
+			hiIn++
 		}
-		if !nc.IsNoisy(string(rec[lo:hi])) {
-			return false
+		if nc.IsNoisy(string(rec[loIn:hiIn])) {
+			lo, hi = loIn, hiIn
+		} else {
+			// Also allow trailing '=' base64 padding after inner token chars.
+			hiPad := hiIn
+			for hiPad < len(rec) && rec[hiPad] == '=' {
+				hiPad++
+			}
+			if hiPad > hiIn && nc.IsNoisy(string(rec[loIn:hiPad])) {
+				lo, hi = loIn, hiPad
+			} else {
+				for lo > 0 && isMaskedTokenChar(rec[lo-1]) {
+					lo--
+				}
+				for hi < len(rec) && isMaskedTokenChar(rec[hi]) {
+					hi++
+				}
+				if !nc.IsNoisy(string(rec[lo:hi])) {
+					return false
+				}
+			}
 		}
 	}
 	recSuffixLen := len(rec) - hi
@@ -184,11 +221,11 @@ func inlineMaskedBytesMatch(rec, live []byte, nc *util.NoiseChecker) bool {
 		return false
 	}
 	if lo > 0 && rec[lo-1] == '"' && hi < len(rec) && rec[hi] == '"' {
-		if bytes.IndexAny(lTok, "\"\r\n") >= 0 {
+		if bytes.ContainsAny(lTok, "\"\r\n") {
 			return false
 		}
 	} else if string(rTok) == "[REDACTED]" {
-		if bytes.IndexAny(lTok, "\r\n") >= 0 {
+		if bytes.ContainsAny(lTok, "\r\n") {
 			return false
 		}
 	} else if !hasASCIIWhitespace(string(rTok)) && hasASCIIWhitespace(string(lTok)) {
@@ -222,7 +259,11 @@ func (r *sentRequest) isRecordedMasked(recorded []models.Payload, nc *util.Noise
 			return true
 		}
 		if p.Message[0].Type == models.String && nc.IsNoisyWithin(p.Message[0].Data) {
-			return inlineMaskedBytesMatch([]byte(p.Message[0].Data), joinChunksBounded(chunks, totalBytes(chunks)), nc)
+			total := totalBytes(chunks)
+			if total > maxGenericDynamicValBytes {
+				return false
+			}
+			return inlineMaskedBytesMatch([]byte(p.Message[0].Data), joinChunksBounded(chunks, total), nc)
 		}
 		return false
 	}

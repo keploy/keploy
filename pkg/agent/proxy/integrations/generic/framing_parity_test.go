@@ -90,9 +90,9 @@ func TestFramingParityWithMain(t *testing.T) {
 
 	t.Run("header_then_body_never_split_prematurely", func(t *testing.T) {
 		hdr := []byte("HDR-PREFIX-0123456789\r\n")
-		body := append([]byte("status=paid\r\n"), parityRand(210, 4<<10)...)
+		body := parityRand(210, 4<<10)
 		full := append(append([]byte(nil), hdr...), body...)
-		unrecBody := append([]byte("status=void\r\n"), parityRand(211, 4<<10)...)
+		unrecBody := parityRand(211, 4<<10)
 		unrecFull := append(append([]byte(nil), hdr...), unrecBody...)
 
 		// Recorded H||body arrives in one write (or arriving whole): must match FULL, never split at H.

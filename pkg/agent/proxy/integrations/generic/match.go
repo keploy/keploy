@@ -379,10 +379,56 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// Door (b): answered own recording that previously served the
 				// SAME LIVE call bytes in this test (never outside a test, and
 				// never matching recorded bytes of a mock taken by a look-alike).
+				// First check for the next unused own recording whose recorded
+				// request equals the one that answered last time; only when
+				// none remains is the call a repeat (reads repeat lastOwn;
+				// writes/deliveries check app-made/reordered unused own before
+				// refusing).
 				if filteredIdx == -1 && ownUnfIdx == -1 && !outside && !integrations.OutsideTestView(mockDb) {
 					if lastOwn, ok := findAnsweredOwnEqual(mockDb, reqBuff, reqKey); ok {
 						if err := ctx.Err(); err != nil {
 							return false, nil, err
+						}
+						var nextOwn *models.Mock
+						for _, cand := range filteredMocks {
+							if cand == nil {
+								continue
+							}
+							if _, skip := refused[genericRefusedKey(cand)]; skip {
+								continue
+							}
+							if sameRequests(cand.Spec.GenericRequests, lastOwn.Spec.GenericRequests) {
+								nextOwn = cand
+								break
+							}
+						}
+						if nextOwn == nil {
+							for _, cand := range ownUnfiltered {
+								if cand == nil {
+									continue
+								}
+								if _, skip := refused[genericRefusedKey(cand)]; skip {
+									continue
+								}
+								if sameRequests(cand.Spec.GenericRequests, lastOwn.Spec.GenericRequests) {
+									nextOwn = cand
+									break
+								}
+							}
+						}
+						if nextOwn != nil {
+							responseMock := make([]models.Payload, len(nextOwn.Spec.GenericResponses))
+							copy(responseMock, nextOwn.Spec.GenericResponses)
+							updatedMock := *nextOwn
+							updatedMock.TestModeInfo.IsFiltered = false
+							updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+							if !consumeOwnAndRecordLive(serving, mockDb, nextOwn, &updatedMock, useOutsidePool, outside, reqBuff, reqKey) {
+								refused[genericRefusedKey(nextOwn)] = struct{}{}
+								continue
+							}
+							stateServed(ctx, nextOwn, reqBuff)
+							logger.Debug("Repeated live call advanced to next unused own recording", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
+							return true, responseMock, nil
 						}
 						if isGenericReadRequest(reqBuff) {
 							responseMock := make([]models.Payload, len(lastOwn.Spec.GenericResponses))
