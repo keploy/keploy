@@ -1383,14 +1383,14 @@ func TestStreamJSONDiffsMasked_LargeBodyWithLearnedNoise(t *testing.T) {
 	n := newHTTP().newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 
 	t.Run("strict_matches_changed_learned_ts_and_refuses_1byte_tail", func(t *testing.T) {
-		inMatch := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveMatch)}
+		inMatch := postCall("application/json", liveMatch)
 		if !strictFitsMock(context.Background(), inMatch, destination{}, m, n) {
 			t.Fatal("expected strictFitsMock to match when only learned body.ts changed")
 		}
 		if diffs := strictDiff(context.Background(), inMatch, destination{}, m, n); len(diffs) != 0 {
 			t.Fatalf("expected 0 strictDiff diffs when only learned body.ts changed, got %d", len(diffs))
 		}
-		inMut := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveMut)}
+		inMut := postCall("application/json", liveMut)
 		if strictFitsMock(context.Background(), inMut, destination{}, m, n) {
 			t.Fatal("expected strictFitsMock to refuse 1-byte change in unmasked body.tail")
 		}
@@ -1398,7 +1398,7 @@ func TestStreamJSONDiffsMasked_LargeBodyWithLearnedNoise(t *testing.T) {
 		if len(diffs) != 1 || diffs[0].diff.Path != "body.tail" {
 			t.Fatalf("got diffs=%+v, want single diff on body.tail", diffs)
 		}
-		inType := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveTypeFlip)}
+		inType := postCall("application/json", liveTypeFlip)
 		if strictFitsMock(context.Background(), inType, destination{}, m, n) {
 			t.Fatal("expected strictFitsMock to refuse type change on learned body.ts")
 		}
@@ -1411,14 +1411,14 @@ func TestStreamJSONDiffsMasked_LargeBodyWithLearnedNoise(t *testing.T) {
 	t.Run("learn_exactGroupFromEntriesFast_streams_without_DOM", func(t *testing.T) {
 		h := newHTTP()
 		ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
-		inMatch := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveMatch)}
+		inMatch := postCall("application/json", liveMatch)
 		live := liveParts(context.Background(), inMatch)
 		shapeCalled := false
 		liveShapeFn := func() learn.Shape {
 			shapeCalled = true
 			return ln.shape(live, sameDest)
 		}
-		entries := []learnEntry{{m: m, perTest: true, masked: ln.maskedPath("/item")}}
+		entries := []learnEntry{{m: m, perTest: true, masked: ln.maskedPath(live.path)}}
 		reads := scopeReads{
 			sieve:    ln.learnSieveOf(live),
 			answered: func(string) bool { return false },
@@ -1449,11 +1449,11 @@ func TestStrictCompare_BoolOnlyLargeEqualPrintReorderedKeysStreams(t *testing.T)
 	m := postItem("reordered-1m", "application/json", rec, 0)
 	n := newHTTP().newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 
-	inSame := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveSame)}
+	inSame := postCall("application/json", liveSame)
 	if !strictFitsMock(context.Background(), inSame, destination{}, m, n) {
 		t.Fatal("expected >=1MiB reordered-key JSON to match under strictFitsMock")
 	}
-	inDiff := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveDiff)}
+	inDiff := postCall("application/json", liveDiff)
 	if strictFitsMock(context.Background(), inDiff, destination{}, m, n) {
 		t.Fatal("expected >=1MiB reordered-key JSON with changed value to be refused")
 	}
@@ -1475,7 +1475,7 @@ func TestOrderMiss_ByteBounded65NestedArrays(t *testing.T) {
 	db := newViewDb([]*models.Mock{m}, nil)
 	ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
 
-	inMut := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveMut)}
+	inMut := postCall("application/json", liveMut)
 	skip, err := h.streamCanSkipOrderMiss(context.Background(), db, liveParts(context.Background(), inMut), ln)
 	if err != nil || !skip {
 		t.Fatalf("80 nested arrays with 1-byte non-reorder diff: streamCanSkipOrderMiss=(%v, %v), want (true, nil)", skip, err)
@@ -1484,7 +1484,7 @@ func TestOrderMiss_ByteBounded65NestedArrays(t *testing.T) {
 		t.Fatalf("80 nested arrays non-reorder diff wrongly produced orderMiss: %+v", miss.res)
 	}
 
-	inReord := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(liveReord)}
+	inReord := postCall("application/json", liveReord)
 	skipR, errR := h.streamCanSkipOrderMiss(context.Background(), db, liveParts(context.Background(), inReord), ln)
 	if errR != nil || skipR {
 		t.Fatalf("80 nested arrays with reordered array #70: streamCanSkipOrderMiss=(%v, %v), want (false, nil)", skipR, errR)
@@ -1574,7 +1574,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"2026-12-24T01:00:00Z"}}
 		h := newHTTP()
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
-		in := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(live)}
+		in := postCall("application/json", live)
 		measure("16MiB_learned_body_ts_strict", func() {
 			if !strictFitsMock(context.Background(), in, destination{}, m, n) {
 				t.Fatal("16MiB learned body.ts failed to match")
@@ -1590,7 +1590,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {"2026-12-24T01:00:00Z"}}
 		h := newHTTP()
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
-		in := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(live)}
+		in := postCall("application/json", live)
 		measure("64MiB_learned_body_ts_strict", func() {
 			if !strictFitsMock(context.Background(), in, destination{}, m, n) {
 				t.Fatal("64MiB learned body.ts failed to match")
@@ -1606,7 +1606,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		h := newHTTP()
 		db := newViewDb([]*models.Mock{m}, nil)
 		ln := h.newLearnNoise(models.OutgoingOptions{}, nil, nil)
-		in := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(live)}
+		in := postCall("application/json", live)
 		measure("16MiB_65arrays_refused_orderMiss", func() {
 			if miss := h.orderMiss(context.Background(), in, db, ln); miss != nil {
 				t.Fatalf("unexpected orderMiss: %+v", miss.res)
@@ -1623,7 +1623,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		h := newHTTP()
 		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
-		in := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(`{"id":1999,"kind":"plain"}`)}
+		in := postCall("application/json", `{"id":1999,"kind":"plain"}`)
 		measure("2k_plain_cold", func() {
 			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 			if err != nil || retry || served == nil || served.Name != "p-1999" {
@@ -1643,7 +1643,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		h := newHTTP()
 		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
-		in := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(`{"id":999999,"ts":"live"}`)}
+		in := postCall("application/json", `{"id":999999,"ts":"live"}`)
 		measure("2k_reqbodynoise_1B_flip", func() {
 			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 			if err != nil || retry || served != nil {
@@ -1662,7 +1662,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		h := newHTTP()
 		db := newViewDb(mocks, nil)
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
-		in := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(fmt.Sprintf(`{"id":1999,"pad":"%s"}`, pad))}
+		in := postCall("application/json", fmt.Sprintf(`{"id":1999,"pad":"%s"}`, pad))
 		measure("2k_64K_cold_last", func() {
 			served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 			if err != nil || retry || served == nil || served.Name != "k64-1999" {
@@ -1684,7 +1684,7 @@ func TestHTTP_GiveUpAndScaleBench(t *testing.T) {
 		n := h.newStrictNoiseFor(context.Background(), &req{method: "POST"}, nil, nil, nil)
 		measure("bulk100k_6call_strictIndexed", func() {
 			for i, b := range bodies {
-				in := &req{method: "POST", url: &url.URL{Path: "/item"}, header: http.Header{"Content-Type": {"application/json"}}, body: []byte(b)}
+				in := postCall("application/json", b)
 				served, retry, err := h.strictIndexed(context.Background(), in, db, db, n, nil, nil, nil, false)
 				if err != nil || retry || served == nil || served.Name != fmt.Sprintf("bulk-%d", i) {
 					t.Fatalf("bulk100k_6call call %d: served=%v retry=%v err=%v", i, served, retry, err)

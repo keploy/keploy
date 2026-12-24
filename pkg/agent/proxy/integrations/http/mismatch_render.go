@@ -537,7 +537,7 @@ func redactLargeFormPreview(body string, places redactedPlaces, limit int) strin
 			continue
 		}
 		out.WriteByte('=')
-		if isSensitiveHeader(key) || places.field(key) || places.noisy(val) || looksLikeSecretValue(val) || !utf8.ValidString(val) {
+		if isSensitiveHeader(key) || places.field(key) || places.noisy(val) || looksLikeSecretValue(val) || scrubSecretsInText(val) != val || !utf8.ValidString(val) {
 			out.WriteString(valueRedacted)
 		} else if len(rawVal) > limit {
 			out.WriteString(truncateValue(rawVal, limit))
