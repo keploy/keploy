@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
@@ -19,19 +20,22 @@ import (
 
 func roundTripMySQLMockYAML(t *testing.T, m *models.Mock) *models.Mock {
 	t.Helper()
+	origName := m.Name
 	db := mockdb.New(zap.NewNop(), t.TempDir(), "mocks")
 	if err := db.InsertMock(context.Background(), m, "test-set-0"); err != nil {
-		t.Fatalf("mockdb.InsertMock(%s): %v", m.Name, err)
+		t.Fatalf("mockdb.InsertMock(%s): %v", origName, err)
 	}
+	m.Name = origName
 	tsm, err := db.GetTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
 	if err != nil {
-		t.Fatalf("mockdb.GetTestSetMocks(%s): %v", m.Name, err)
+		t.Fatalf("mockdb.GetTestSetMocks(%s): %v", origName, err)
 	}
 	all := append(tsm.Filtered, tsm.Unfiltered...)
 	if len(all) != 1 {
-		t.Fatalf("mockdb round-trip(%s): got %d mocks, want 1", m.Name, len(all))
+		t.Fatalf("mockdb round-trip(%s): got %d mocks, want 1", origName, len(all))
 	}
 	out := all[0]
+	out.Name = origName
 	out.TestModeInfo = m.TestModeInfo
 	return out
 }
@@ -40,10 +44,10 @@ func makeFilledExactMySQLManager(t *testing.T, testID string, allMocks, ownMocks
 	t.Helper()
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mm.Close)
-	mm.SetMocksWithWindow(ownMocks, nil, winStart, winEnd)
-	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: testID, Start: winStart, End: winEnd}})
-	// Fill the set-wide origin index with EVERY recorded mock INCLUDING the
-	// recorded requests themselves and earlier answers (no empty-index stubs).
+	mm.ServeExactPool(models.PoolKeyNone, nil)
+	// Fill the set-wide origin index BEFORE initial SetMocksWithWindow so
+	// staging installs allStaged and bumps RecordedSetGen/StagingEpoch
+	// atomically under swapMu (matching real Agent set staging).
 	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		for _, mk := range allMocks {
 			m := mk
@@ -53,7 +57,9 @@ func makeFilledExactMySQLManager(t *testing.T, testID string, allMocks, ownMocks
 		}
 		return nil
 	})
-	mm.ServeExactPool(models.PoolKeyNone, nil)
+	mm.SetMocksWithWindow(ownMocks, nil, models.BaseTime, winEnd)
+	mm.SetMocksWithWindow(ownMocks, nil, winStart, winEnd)
+	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: testID, Start: winStart, End: winEnd}})
 	mm.ServeExactTest(testID, ownMocks)
 	return mm
 }
@@ -167,19 +173,23 @@ func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T)
 			{Type: uint16(mysql.FieldTypeVarString), Value: recUUID},
 			{Type: uint16(mysql.FieldTypeTimestamp), Value: recAt},
 			{Type: uint16(mysql.FieldTypeDouble), Value: recEpoch},
-			{Type: uint16(mysql.FieldTypeJSON), Value: []byte(recJSON)},
+			{Type: uint16(mysql.FieldTypeJSON), Value: recJSON},
 			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100)},
 		}, 1, recAt)
 		m = roundTripMySQLMockYAML(t, m)
 
 		mm := makeFilledExactMySQLManager(t, "tc-s20-appminted", []*models.Mock{earlierAnswer, m}, []*models.Mock{m}, winStart, winEnd)
+		dvOpts := integrations.DynamicValOptions(mm, recAt)
+		if dvOpts.IndexIncomplete {
+			t.Fatal("expected complete origin index with SetRecordedAll staged")
+		}
 
 		// 1. Two-differences rule: fresh UUID + changed business amount (100 -> 250) MUST be refused.
 		badReq, badCtx := mkMySQLExecLive(1, insertOrderSQL, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: liveUUID},
 			{Type: uint16(mysql.FieldTypeTimestamp), Value: now},
 			{Type: uint16(mysql.FieldTypeDouble), Value: liveEpoch},
-			{Type: uint16(mysql.FieldTypeJSON), Value: []byte(liveJSON)},
+			{Type: uint16(mysql.FieldTypeJSON), Value: liveJSON},
 			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(250)},
 		})
 		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), badReq, mm, badCtx, nil, false); ok {
@@ -191,7 +201,7 @@ func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T)
 			{Type: uint16(mysql.FieldTypeVarString), Value: carriedStrUUID},
 			{Type: uint16(mysql.FieldTypeTimestamp), Value: now},
 			{Type: uint16(mysql.FieldTypeDouble), Value: liveEpoch},
-			{Type: uint16(mysql.FieldTypeJSON), Value: []byte(liveJSON)},
+			{Type: uint16(mysql.FieldTypeJSON), Value: liveJSON},
 			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100)},
 		})
 		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), carriedReq, mm, carriedCtx, nil, false); ok {
@@ -203,12 +213,12 @@ func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T)
 			{Type: uint16(mysql.FieldTypeVarString), Value: liveUUID},
 			{Type: uint16(mysql.FieldTypeTimestamp), Value: now},
 			{Type: uint16(mysql.FieldTypeDouble), Value: liveEpoch},
-			{Type: uint16(mysql.FieldTypeJSON), Value: []byte(liveJSON)},
+			{Type: uint16(mysql.FieldTypeJSON), Value: liveJSON},
 			{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100)},
 		})
-		resp, ok, _, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), goodReq, mm, goodCtx, nil, false)
+		resp, ok, missTxt, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), goodReq, mm, goodCtx, nil, false)
 		if err != nil || !ok || resp == nil {
-			t.Fatalf("app-minted UUID + timestamp + decimal epoch + unordered JSON must serve: ok=%v err=%v", ok, err)
+			t.Fatalf("app-minted UUID + timestamp + decimal epoch + unordered JSON must serve: ok=%v err=%v miss=%s", ok, err, missTxt)
 		}
 	})
 
@@ -230,8 +240,8 @@ func TestMySQL_RealMockManager_S20DynamicValAllVerdictsAndRefusals(t *testing.T)
 			{Type: uint16(mysql.FieldTypeString), Value: base64.StdEncoding.EncodeToString(carriedBin16)},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "alpha"},
 		})
-		if _, ok, _, _ := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), carriedReq, mm, carriedCtx, nil, false); ok {
-			t.Fatal("carried-over BINARY(16) UUID from earlier MySQL answer must be refused")
+		if resp, ok, missTxt, err := replayer.MatchCommandForTest(context.Background(), zap.NewNop(), carriedReq, mm, carriedCtx, nil, false); ok {
+			t.Fatalf("carried-over BINARY(16) UUID from earlier MySQL answer must be refused (got resp=%+v miss=%s err=%v)", resp, missTxt, err)
 		}
 
 		// Fresh app-minted BINARY(16) UUID -> SERVED!
@@ -377,8 +387,6 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
-	mm.SetMocksWithWindow(own, []*models.Mock{sess}, t0.Add(-time.Second), t0.Add(10*time.Second))
-	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-s26", Start: t0.Add(-time.Second), End: t0.Add(10 * time.Second)}})
 	allRecorded := append(append([]*models.Mock(nil), sess), own...)
 	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		for _, mk := range allRecorded {
@@ -389,6 +397,9 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 		}
 		return nil
 	})
+	mm.SetMocksWithWindow(own, []*models.Mock{sess}, models.BaseTime, t0.Add(10*time.Second))
+	mm.SetMocksWithWindow(own, []*models.Mock{sess}, t0.Add(-time.Second), t0.Add(10*time.Second))
+	mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-s26", Start: t0.Add(-time.Second), End: t0.Add(10 * time.Second)}})
 	mm.ServeExactPool(models.PoolKeyNone, nil)
 	mm.ServeExactTest("tc-s26", own)
 

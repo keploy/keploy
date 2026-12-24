@@ -80,6 +80,10 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 		sPoll1 := mkQuery("startup-poll-1", qOutsidePoll, 101, startupAt.Add(2*time.Second), models.LifetimeSession, false)
 		sPoll2 := mkQuery("startup-poll-2", qOutsidePoll, 102, startupAt.Add(3*time.Second), models.LifetimeSession, false)
 		sPoll3 := mkQuery("startup-poll-3", qOutsidePoll, 103, startupAt.Add(4*time.Second), models.LifetimeSession, false)
+		for _, p := range []*models.Mock{sPoll1, sPoll2, sPoll3} {
+			p.TestModeInfo.LifetimeDerived = true
+			p.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		}
 		startupMocks = []*models.Mock{sRead, sWrite, sPoll1, sPoll2, sPoll3}
 
 		// Test T1 own recordings.
@@ -119,12 +123,12 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 		startupMocks, ownMocks, _, allMocks := buildCorpus()
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
-		mm.SetMocksWithWindow(ownMocks, startupMocks, winStart, winEnd)
-		mm.SeedRecordedWindows([]models.TestWindow{
-			{TestCase: "tc-1", Start: winStart, End: winEnd},
-			{TestCase: "tc-2", Start: nextWinStart, End: nextWinEnd},
-		})
+		startupNames := make([]string, len(startupMocks))
+		for i, sm := range startupMocks {
+			startupNames[i] = sm.Name
+		}
 		if strictDefault {
+			mm.ServeExactPool(models.PoolKeyNone, startupNames)
 			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 				for _, mk := range allMocks {
 					m := mk
@@ -134,7 +138,15 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 				}
 				return nil
 			})
-			mm.ServeExactPool(models.PoolKeyNone, nil)
+		}
+		mm.SetMocksWithWindow(ownMocks, startupMocks, models.BaseTime, nextWinEnd)
+		mm.SetMocksWithWindow(ownMocks, startupMocks, winStart, winEnd)
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: winStart, End: winEnd},
+			{TestCase: "tc-2", Start: nextWinStart, End: nextWinEnd},
+		})
+		if strictDefault {
+			mm.ServeExactBackground(models.RecordedWithS12Routing, startupNames, nil)
 		}
 		return mm
 	}
@@ -177,6 +189,7 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 			makeReq: func() (mysql.Request, *wire.DecodeContext) {
 				return mkLiveQuery(qOutsidePoll)
 			},
+			wantDiffReason: "OutsideTestPool: repeats latest startup poll answer (103) instead of wrapping to first (101)",
 		},
 		{
 			name:   "in_test_read_first_own",
@@ -292,7 +305,7 @@ func TestStrictOpt_RealDefaultExactDifferential(t *testing.T) {
 		diffs++
 		t.Logf("EXPLAINED_DIFF step=%s released=%s strict=%s reason=%s", st.name, gotR, gotS, st.wantDiffReason)
 	}
-	if diffs != 2 {
-		t.Fatalf("expected exactly 2 explained strict diffs (repeated WRITE + business value diff), got %d", diffs)
+	if diffs != 3 {
+		t.Fatalf("expected exactly 3 explained strict diffs (OutsideTestPool latest-repeat + repeated WRITE + business value diff), got %d", diffs)
 	}
 }

@@ -576,6 +576,37 @@ func lookupRawExecuteParam(bundle *mysql.PacketBundle, idx int) (mysql.Parameter
 // pair of 16-byte RFC 4122 dynamic UUIDs (v1/v4/v6/v7, e.g. MySQL BINARY(16))
 // is formatted to canonical UUID strings for dynamicval origin + class check.
 // Valid UTF-8 byte slices (e.g. MYSQL_TYPE_JSON sent as []byte) follow normal
+// normalizeEpochNumberPair converts a pair of decimal/scientific-notation JSON
+// numbers (e.g. "1.7980998000005e+12" from encoding/json float64 marshaling)
+// into integer 10-digit (epoch sec) or 13-digit (epoch ms) strings ONLY when
+// both sides parse cleanly as floats in the same epoch range. Ordinary numbers
+// and floats (e.g. prices 19.99 vs 29.99) are returned verbatim.
+func normalizeEpochNumberPair(recNum, liveNum string) (string, string) {
+	if !strings.ContainsAny(recNum, ".eE") && !strings.ContainsAny(liveNum, ".eE") {
+		return recNum, liveNum
+	}
+	rf, rErr := strconv.ParseFloat(recNum, 64)
+	lf, lErr := strconv.ParseFloat(liveNum, 64)
+	if rErr != nil || lErr != nil {
+		return recNum, liveNum
+	}
+	inEpochRange := func(f float64) int {
+		if f >= 1e9 && f < 1e10 {
+			return 10
+		}
+		if f >= 1e12 && f < 1e13 {
+			return 13
+		}
+		return 0
+	}
+	rKind, lKind := inEpochRange(rf), inEpochRange(lf)
+	if rKind != 0 && rKind == lKind {
+		return strconv.FormatInt(int64(rf), 10), strconv.FormatInt(int64(lf), 10)
+	}
+	return recNum, liveNum
+}
+
+// evaluateBinaryBytesPair evaluates raw binary bytes for RFC 4122 BINARY(16)
 // JSON / dynamicval evaluation.
 func evaluateBinaryBytesPair(path string, rb, lb []byte, allowJSON, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
 	if bytes.Equal(rb, lb) {
@@ -733,8 +764,11 @@ func (g *strictGate) allowsExcusedDriftVerdict(mock *models.Mock, verdicts *map[
 				if !lNum || leafEval == nil {
 					return false, dynamicval.VerdictDifferent, "", ""
 				}
-				// Supports integers AND decimal/float epoch ms.
-				fv, fr = leafEval(path, string(rn), string(ln))
+				// Supports integers AND decimal/float epoch ms (normalizing
+				// scientific notation from encoding/json float64 marshaling
+				// when both sides are valid 10-digit or 13-digit epoch values).
+				rs, ls := normalizeEpochNumberPair(string(rn), string(ln))
+				fv, fr = leafEval(path, rs, ls)
 			} else {
 				return false, dynamicval.VerdictDifferent, "", ""
 			}
@@ -768,9 +802,16 @@ func mysqlCandidatesDifferOnlyInAppMinted(g *strictGate, a, b *models.Mock, left
 	if a == nil || b == nil || len(a.Spec.MySQLRequests) != 1 || len(b.Spec.MySQLRequests) != 1 {
 		return false
 	}
+	// Both a and b have already been verified against the live request with the
+	// full IsKnownRecordedValue check. When checking whether two already-recorded
+	// candidates differ ONLY in app-minted values, b's own recorded request
+	// values are naturally present in IsKnownRecordedValue — clear that check
+	// here while preserving IsKnownValue (answers/inbound) and WasAnsweredBefore.
+	pairOpts := baseOpts
+	pairOpts.IsKnownRecordedValue = nil
 	pairGate := newStrictGate(g.engine, g.logger, g.requestType, &b.Spec.MySQLRequests[0].PacketBundle, g.liveParams, g.liveQuery, g.userBodyNoise)
 	pairVerdicts := make(map[*models.Mock]gateVerdict, 1)
-	eval := newMySQLDynamicValVerdictEvaluator(baseOpts, a, names, attrNames)
+	eval := newMySQLDynamicValVerdictEvaluator(pairOpts, a, names, attrNames)
 	fit, v, _, _ := pairGate.allowsExcusedDriftVerdict(a, &pairVerdicts, leftOut, true, true, eval)
 	return fit && v == dynamicval.VerdictAppMinted
 }
