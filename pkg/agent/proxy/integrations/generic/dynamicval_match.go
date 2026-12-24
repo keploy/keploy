@@ -816,6 +816,7 @@ func noteGenericDynamicValServe(logger *zap.Logger, db integrations.MockMemDb, m
 
 type genericDynamicFit struct {
 	idx                 int
+	mock                *models.Mock
 	recPrep             *preparedGenericPayload
 	recordedAt          time.Time
 	bindings            []genericDynamicBinding
@@ -827,98 +828,139 @@ type genericDynamicFit struct {
 	anyUnclear          bool
 	unclearField        string
 	unclearReason       string
+	opaqueBinaryDiff    bool
+	cassExecDiff        bool
+}
+
+func (f genericDynamicFit) isOpaqueBinaryDiff() bool {
+	return f.opaqueBinaryDiff || f.unclearReason == "binary_frame_diff"
+}
+
+func (f genericDynamicFit) isCassandraExecuteDiff() bool {
+	return !f.isOpaqueBinaryDiff() && (f.cassExecDiff || f.unclearReason == "cassandra_execute_diff")
 }
 
 const minBinaryFrameDiffSim = 0.4
 
-func pickMostSimilarBinaryFit(cands []genericDynamicFit, liveBytes []byte) (genericDynamicFit, bool) {
+func binaryFitSimilarity(f genericDynamicFit, liveBytes []byte, liveStream byteStream, req *sentRequest, reqBuffs [][]byte, minSim float64, scratch *[]byte, old *[][][]byte) float64 {
+	if f.mock != nil && len(f.mock.Spec.GenericRequests) > 0 && len(f.mock.Noise) > 0 && len(reqBuffs) > 0 {
+		recorded := f.mock.Spec.GenericRequests
+		nc := util.NewNoiseChecker(f.mock.Noise)
+		if *scratch == nil {
+			*scratch = make([]byte, streamScratchSize)
+		}
+		sim, noisy := bytesSimilarityWithThreshold(recorded, nc, req, minSim, *scratch)
+		if noisy {
+			if pieces := similarPieceSpans(recorded, reqBuffs, old); pieces != nil {
+				if s := pieceSimilaritySpans(recorded, nc, pieces, *scratch); s > sim {
+					sim = s
+				}
+			}
+			return sim
+		}
+	}
+	if f.recPrep == nil || len(f.recPrep.raw) == 0 {
+		return 0
+	}
+	return exactJaccardStreams(
+		len(f.recPrep.raw),
+		chunksByteStream([][]byte{f.recPrep.raw}),
+		len(liveBytes),
+		liveStream,
+		minSim,
+	)
+}
+
+func pickMostSimilarBinaryFitWithFloor(cands []genericDynamicFit, liveBytes []byte, reqBuffs [][]byte, minSim float64) (genericDynamicFit, bool) {
 	if len(cands) == 0 {
 		return genericDynamicFit{}, false
 	}
 	if len(liveBytes) == 0 {
 		return cands[0], true
 	}
+	if len(cands) == 1 && minSim < 0 {
+		return cands[0], true
+	}
 	liveStream := chunksByteStream([][]byte{liveBytes})
+	req := newSentRequest(reqBuffs)
+	var scratch []byte
+	var old [][][]byte
 	bestIdx := -1
-	bestSim := minBinaryFrameDiffSim
+	bestSim := minSim
 	for i, f := range cands {
-		if f.recPrep == nil || len(f.recPrep.raw) == 0 {
+		if (f.recPrep == nil || len(f.recPrep.raw) == 0) && (f.mock == nil || len(f.mock.Spec.GenericRequests) == 0) {
 			continue
 		}
-		sim := exactJaccardStreams(
-			len(f.recPrep.raw),
-			chunksByteStream([][]byte{f.recPrep.raw}),
-			len(liveBytes),
-			liveStream,
-			bestSim,
-		)
+		sim := binaryFitSimilarity(f, liveBytes, liveStream, req, reqBuffs, bestSim, &scratch, &old)
 		if sim > bestSim {
 			bestSim = sim
 			bestIdx = i
 		}
 	}
 	if bestIdx == -1 {
+		if minSim < 0 {
+			return cands[0], true
+		}
 		return genericDynamicFit{}, false
 	}
 	return cands[bestIdx], true
 }
 
-func pickBestGenericDynamicFit(fits []genericDynamicFit, liveBytes []byte) (genericDynamicFit, bool) {
+func pickTieredGenericDynamicFit(cands []genericDynamicFit, liveBytes []byte, reqBuffs [][]byte) (genericDynamicFit, bool) {
+	var cassFits, binFits []genericDynamicFit
+	for _, f := range cands {
+		switch {
+		case f.isOpaqueBinaryDiff():
+			binFits = append(binFits, f)
+		case f.isCassandraExecuteDiff():
+			cassFits = append(cassFits, f)
+		default:
+			return f, true
+		}
+	}
+	if len(cassFits) > 0 {
+		if best, ok := pickMostSimilarBinaryFitWithFloor(cassFits, liveBytes, reqBuffs, -1.0); ok {
+			return best, true
+		}
+	}
+	if len(binFits) > 0 {
+		return pickMostSimilarBinaryFitWithFloor(binFits, liveBytes, reqBuffs, minBinaryFrameDiffSim)
+	}
+	return genericDynamicFit{}, false
+}
+
+func pickBestGenericDynamicFit(fits []genericDynamicFit, liveBytes []byte, reqBuffs [][]byte) (genericDynamicFit, bool) {
 	if len(fits) == 0 {
 		return genericDynamicFit{}, false
 	}
-	if len(fits) == 1 && fits[0].unclearReason != "binary_frame_diff" {
+	if len(fits) == 1 && !fits[0].isOpaqueBinaryDiff() {
 		return fits[0], true
 	}
-	var boundStructured, boundBinary []genericDynamicFit
+	var bound, okFits, conflict []genericDynamicFit
 	for _, f := range fits {
-		if f.usedExistingBinding && !f.echoConflict {
-			if f.unclearReason == "binary_frame_diff" {
-				boundBinary = append(boundBinary, f)
-			} else {
-				boundStructured = append(boundStructured, f)
-			}
+		switch {
+		case f.usedExistingBinding && !f.echoConflict:
+			bound = append(bound, f)
+		case !f.echoConflict:
+			okFits = append(okFits, f)
+		default:
+			conflict = append(conflict, f)
 		}
 	}
-	if len(boundStructured) > 0 {
-		return boundStructured[0], true
-	}
-	if len(boundBinary) > 0 {
-		if best, ok := pickMostSimilarBinaryFit(boundBinary, liveBytes); ok {
+	if len(bound) > 0 {
+		if best, ok := pickTieredGenericDynamicFit(bound, liveBytes, reqBuffs); ok {
 			return best, true
 		}
 	}
-
-	var okStructured, okBinary []genericDynamicFit
-	for _, f := range fits {
-		if !f.echoConflict {
-			if f.unclearReason == "binary_frame_diff" {
-				okBinary = append(okBinary, f)
-			} else {
-				okStructured = append(okStructured, f)
-			}
-		}
-	}
-	if len(okStructured) > 0 {
-		return okStructured[0], true
-	}
-	if len(okBinary) > 0 {
-		if best, ok := pickMostSimilarBinaryFit(okBinary, liveBytes); ok {
+	if len(okFits) > 0 {
+		if best, ok := pickTieredGenericDynamicFit(okFits, liveBytes, reqBuffs); ok {
 			return best, true
 		}
 	}
-
-	var conflictBinary []genericDynamicFit
-	for _, f := range fits {
-		if !f.echoConflict {
-			continue
-		}
-		if f.unclearReason != "binary_frame_diff" {
-			return f, true
-		}
-		conflictBinary = append(conflictBinary, f)
+	if len(conflict) > 0 {
+		return pickTieredGenericDynamicFit(conflict, liveBytes, reqBuffs)
 	}
-	return pickMostSimilarBinaryFit(conflictBinary, liveBytes)
+	return genericDynamicFit{}, false
 }
 
 // findDynamicValMatchOutcomeWithOpts searches tcsMocks under exact matching for
@@ -1096,6 +1138,7 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 		}
 		fit := genericDynamicFit{
 			idx:                 idx,
+			mock:                mock,
 			recPrep:             recPrep,
 			recordedAt:          mock.Spec.ReqTimestampMock,
 			bindings:            res.bindings,
@@ -1107,6 +1150,8 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 			anyUnclear:          anyUnclear,
 			unclearField:        unclearField,
 			unclearReason:       unclearReason,
+			opaqueBinaryDiff:    res.opaqueBinaryDiff,
+			cassExecDiff:        res.cassExecDiff,
 		}
 		if anyUnclear {
 			unclearFits = append(unclearFits, fit)
@@ -1116,7 +1161,16 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 			orderedAppFits = append(orderedAppFits, fit)
 		}
 		if !useEcho {
-			break
+			if !fit.isOpaqueBinaryDiff() {
+				break
+			}
+			rankLiveBytes := liveBytes
+			if len(rankLiveBytes) == 0 {
+				rankLiveBytes = livePrefix
+			}
+			if _, ok := pickMostSimilarBinaryFitWithFloor([]genericDynamicFit{fit}, rankLiveBytes, reqBuffs, minBinaryFrameDiffSim); ok {
+				break
+			}
 		}
 		if !scopeHasBindings && len(orderedAppFits) >= 2 {
 			// When the scope holds no existing echo bindings, no later
@@ -1152,7 +1206,7 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 		// app-made values are served in recorded order (with any already-bound
 		// test pair winning over recorded order) and one notice per set --
 		// without pairwise comparison between recordings.
-		f, ok := pickBestGenericDynamicFit(pickAppFits, rankLiveBytes)
+		f, ok := pickBestGenericDynamicFit(pickAppFits, rankLiveBytes, reqBuffs)
 		if !ok {
 			return none
 		}
@@ -1172,10 +1226,11 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 		// Look-alike rule: one or more unused recordings differing only at
 		// app-made, unclear, or reordered places are served in recorded order
 		// (with any already-bound pair winning over recorded order, structured
-		// fits winning over opaque binary_frame_diff, and opaque
-		// binary_frame_diff candidates ranked by v3.13.23 binary similarity
-		// with the 0.4 floor) and one Info notice per set.
-		f, ok := pickBestGenericDynamicFit(unclearFits, rankLiveBytes)
+		// fits winning over cassandra_execute_diff and opaque
+		// binary_frame_diff, cassandra_execute_diff ranked by similarity with
+		// no floor, and opaque binary_frame_diff ranked by v3.13.23 binary
+		// similarity with the 0.4 floor) and one Info notice per set.
+		f, ok := pickBestGenericDynamicFit(unclearFits, rankLiveBytes, reqBuffs)
 		if !ok {
 			return none
 		}
@@ -1595,6 +1650,8 @@ type dynamicMatchResult struct {
 	anyUnclear          bool
 	unclearField        string
 	unclearReason       string
+	opaqueBinaryDiff    bool
+	cassExecDiff        bool
 }
 
 type dynamicMatchSession struct {
@@ -1617,6 +1674,8 @@ type dynamicMatchSession struct {
 	allowUnorderedArrays bool
 	unclearField         string
 	unclearReason        string
+	opaqueBinaryDiff     bool
+	cassExecDiff         bool
 	budget               *int
 	embeddedJSONDepth    int
 	noiseChecker         *util.NoiseChecker
@@ -1656,6 +1715,8 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		allowUnorderedArrays: s.allowUnorderedArrays,
 		unclearField:         s.unclearField,
 		unclearReason:        s.unclearReason,
+		opaqueBinaryDiff:     s.opaqueBinaryDiff,
+		cassExecDiff:         s.cassExecDiff,
 		budget:               s.budget,
 		embeddedJSONDepth:    s.embeddedJSONDepth,
 		noiseChecker:         s.noiseChecker,
@@ -1676,6 +1737,8 @@ func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
 	s.usedArrayReorder = other.usedArrayReorder
 	s.unclearField = other.unclearField
 	s.unclearReason = other.unclearReason
+	s.opaqueBinaryDiff = other.opaqueBinaryDiff
+	s.cassExecDiff = other.cassExecDiff
 }
 
 func (s *dynamicMatchSession) canceled() bool {
@@ -1707,6 +1770,9 @@ func (s *dynamicMatchSession) markUnclear(field, reason string) genericMatchVerd
 	s.usedDyn = true
 	s.anyUnclear = true
 	s.unclearCount++
+	if reason == "binary_frame_diff" {
+		s.opaqueBinaryDiff = true
+	}
 	if s.unclearReason == "" {
 		if field == "" {
 			field = "payload"
@@ -1891,6 +1957,8 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		anyUnclear:          sess.anyUnclear,
 		unclearField:        sess.unclearField,
 		unclearReason:       sess.unclearReason,
+		opaqueBinaryDiff:    sess.opaqueBinaryDiff,
+		cassExecDiff:        sess.cassExecDiff,
 	}
 }
 
@@ -2004,9 +2072,13 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 	lExecID, lExec := parseCassandraExecutePrepID(livePrep.raw)
 	sameCassExec := rExec && lExec && bytes.Equal(rExecID, lExecID)
 	if handled, v := matchBinaryFramedTextRuns(binSess, recPrep.raw, livePrep.raw); handled {
-		if !v.isRefused() && sameCassExec && binSess.unclearReason == "binary_frame_diff" {
-			binSess.unclearField = "cassandra_execute"
-			binSess.unclearReason = "cassandra_execute_diff"
+		if !v.isRefused() && sameCassExec && (binSess.opaqueBinaryDiff || binSess.unclearReason == "binary_frame_diff" || binSess.unclearReason == "binary_framed_text") {
+			binSess.opaqueBinaryDiff = false
+			binSess.cassExecDiff = true
+			if binSess.unclearReason == "binary_frame_diff" {
+				binSess.unclearField = "cassandra_execute"
+				binSess.unclearReason = "cassandra_execute_diff"
+			}
 		}
 		return makeDynamicMatchResult(binSess, v, false)
 	}
@@ -2015,6 +2087,7 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 		return makeDynamicMatchResult(binSess, uv, false)
 	}
 	if sameCassExec {
+		binSess.cassExecDiff = true
 		uv := binSess.markUnclear("cassandra_execute", "cassandra_execute_diff")
 		return makeDynamicMatchResult(binSess, uv, false)
 	}
@@ -3082,9 +3155,12 @@ func matchAMQP091Body(sess *dynamicMatchSession, recBody, liveBody []byte) gener
 		return v
 	}
 	if handled, v := matchBinaryFramedTextRuns(sess, recBody, liveBody); handled {
-		if !v.isRefused() && sess.unclearReason == "binary_frame_diff" {
-			sess.unclearField = "amqp_body"
-			sess.unclearReason = "binary_amqp_body"
+		if !v.isRefused() && (sess.opaqueBinaryDiff || sess.unclearReason == "binary_frame_diff") {
+			sess.opaqueBinaryDiff = false
+			if sess.unclearReason == "binary_frame_diff" {
+				sess.unclearField = "amqp_body"
+				sess.unclearReason = "binary_amqp_body"
+			}
 		}
 		return v
 	}
@@ -3268,7 +3344,7 @@ func isMeaningfulBinaryTextRun(run []byte) bool {
 		} else if c == '{' || c == '}' || c == '[' || c == ']' || c == '"' || c == ':' {
 			hasJSON = true
 			allWord = false
-		} else if !((c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/') {
+		} else if (c < '0' || c > '9') && c != '_' && c != '-' && c != '.' && c != '/' {
 			allWord = false
 		}
 	}
@@ -3283,7 +3359,7 @@ func isAllASCIILetters(b []byte) bool {
 		return false
 	}
 	for _, c := range b {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
 			return false
 		}
 	}
@@ -5691,7 +5767,7 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 	}
 	// Peel any shared delimited prefix/suffix to find echo pairs and app-made
 	// parts (guarded so a cut piece never refuses a whole Unclear value).
-	if !(isBareStandardBase64Binary(rv) && isBareStandardBase64Binary(lv)) {
+	if !isBareStandardBase64Binary(rv) || !isBareStandardBase64Binary(lv) {
 		if prefix, rMid, lMid, _, ok := splitSharedDelimitedCore(rv, lv); ok {
 			segField := fieldName
 			if segField == "" || isGenericContainerFieldName(segField) {
@@ -5937,7 +6013,7 @@ func isCanonicalUUID36(s string) bool {
 			continue
 		}
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}
@@ -6172,7 +6248,7 @@ func isBareStandardBase64Binary(s string) bool {
 	if bytes.HasPrefix(dec, []byte{0xff, 0xd8, 0xff}) {
 		return true
 	}
-	if !(hasUpper && hasLower && hasDigit && (hasPlus || hasPad)) {
+	if !hasUpper || !hasLower || !hasDigit || (!hasPlus && !hasPad) {
 		return false
 	}
 	if slashCount*10 > len(s) {

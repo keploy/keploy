@@ -6761,6 +6761,252 @@ func TestGenericDynamicVal_Point23_ParallelBinaryFramesSimilarityAndFloor(t *tes
 			t.Fatalf("more similar opaque binary frame MUST win over earlier recorded frame: ok=%v resp=%v err=%v", ok, resp, err)
 		}
 	})
+
+	t.Run("same_prepared_cassandra_execute_ranks_by_similarity_in_both_orders", func(t *testing.T) {
+		// Two Cassandra v4 EXECUTE frames for the same prepared statement ID
+		// (INSERT INTO reservations (sku, id, warehouse, qty) VALUES (?, ?, ?, ?)
+		// IF NOT EXISTS): sku=42 -> [applied]=true, sku=43 -> [applied]=false.
+		// Replay changes both the bound UUID and the driver microsecond
+		// timestamp and arrives in both [42, 43] and [43, 42] orders.
+		resPrepID := [16]byte{0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10, 0x20, 0x30, 0x40}
+		buildReservationExec := func(sku uint32, bindUUID [16]byte, warehouse string, qty uint32, tsMicros uint64) []byte {
+			var body []byte
+			body = append(body, 0x00, 0x10)
+			body = append(body, resPrepID[:]...)
+			body = append(body, 0x00, 0x01, 0x21, 0x00, 0x04) // ONE, VALUES|DEFAULT_TIMESTAMP, 4 values
+			// sku (int)
+			body = append(body, 0x00, 0x00, 0x00, 0x04)
+			var intBuf [4]byte
+			binary.BigEndian.PutUint32(intBuf[:], sku)
+			body = append(body, intBuf[:]...)
+			// id (uuid)
+			body = append(body, 0x00, 0x00, 0x00, 0x10)
+			body = append(body, bindUUID[:]...)
+			// warehouse (varchar)
+			binary.BigEndian.PutUint32(intBuf[:], uint32(len(warehouse)))
+			body = append(body, intBuf[:]...)
+			body = append(body, warehouse...)
+			// qty (int)
+			body = append(body, 0x00, 0x00, 0x00, 0x04)
+			binary.BigEndian.PutUint32(intBuf[:], qty)
+			body = append(body, intBuf[:]...)
+			// default timestamp (8-byte micros)
+			var tsBuf [8]byte
+			binary.BigEndian.PutUint64(tsBuf[:], tsMicros)
+			body = append(body, tsBuf[:]...)
+			hdr := []byte{0x04, 0x00, 0x00, 0x01, 0x0a}
+			binary.BigEndian.PutUint32(intBuf[:], uint32(len(body)))
+			hdr = append(hdr, intBuf[:]...)
+			return append(hdr, body...)
+		}
+
+		recU42 := [16]byte{0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x47, 0x88, 0x89, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x42}
+		recU43 := [16]byte{0x20, 0x31, 0x42, 0x53, 0x64, 0x75, 0x48, 0x99, 0x9a, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x43}
+		liveU42 := [16]byte{0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x41, 0x32, 0x8a, 0xbc, 0xcd, 0xde, 0xef, 0x01, 0x12, 0x42}
+		liveU43 := [16]byte{0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x42, 0x43, 0x9b, 0xcd, 0xde, 0xef, 0xf0, 0x11, 0x22, 0x43}
+
+		rec42 := buildReservationExec(42, recU42, "us-east-1", 1, uint64(yesterday.UnixMicro()))
+		rec43 := buildReservationExec(43, recU43, "us-east-1", 1, uint64(yesterday.Add(time.Second).UnixMicro()))
+		live42 := buildReservationExec(42, liveU42, "us-east-1", 1, uint64(now.UnixMicro()))
+		live43 := buildReservationExec(43, liveU43, "us-east-1", 1, uint64(now.Add(time.Second).UnixMicro()))
+
+		wantAppliedTrue := base64.StdEncoding.EncodeToString([]byte("[applied]=true"))
+		wantAppliedFalse := base64.StdEncoding.EncodeToString([]byte("[applied]=false"))
+
+		for _, tc := range []struct {
+			name  string
+			order []uint32
+		}{
+			{name: "order_42_then_43", order: []uint32{42, 43}},
+			{name: "order_43_then_42", order: []uint32{43, 42}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mm := setupExactGenericMM(t, []*models.Mock{
+					mkGenericBinaryMock("cass-sku-42", rec42, []byte("[applied]=true"), models.LifetimePerTest, true, yesterday),
+					mkGenericBinaryMock("cass-sku-43", rec43, []byte("[applied]=false"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+				})
+				for _, sku := range tc.order {
+					live := live42
+					want := wantAppliedTrue
+					if sku == 43 {
+						live = live43
+						want = wantAppliedFalse
+					}
+					if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+						t.Fatalf("sku=%d: ok=%v resp=%v err=%v, want %q", sku, ok, resp, err, want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("unclear_text_run_does_not_hide_opaque_binary_ranking_or_floor", func(t *testing.T) {
+		// Each frame starts with a short text run whose token changes to a new
+		// opaque value (VerdictUnclear in dynamicval), followed by mostly
+		// opaque binary bytes (> 50% of the frame). The earlier unclear text
+		// run must not hide binary_frame_diff ranking or the 0.4 floor.
+		mkFrame := func(tag string, body []byte) []byte {
+			out := []byte{0x80, 0x01, 0x00, 0x00}
+			out = append(out, tag...)
+			out = append(out, 0x00, 0xff)
+			return append(out, body...)
+		}
+
+		// Sub-case 1: two qualifying frames rank by similarity, not recorded order.
+		shared := make([]byte, 80)
+		for i := range shared {
+			shared[i] = byte(0x80 + (i % 64))
+		}
+		bodyA := append([]byte(nil), shared...)
+		for i := 56; i < 80; i++ {
+			bodyA[i] = byte(0xc0 + i)
+		}
+		bodyB := append([]byte(nil), shared...)
+		for i := 56; i < 80; i++ {
+			bodyB[i] = byte(0xe0 + i)
+		}
+		liveBodyB := append([]byte(nil), bodyB...)
+		liveBodyB[78] ^= 0x01
+		liveBodyB[79] ^= 0x02
+
+		frameA := mkFrame("tok_a1b2c3d4e5f6g7", bodyA)
+		frameB := mkFrame("tok_h8i9j0k1l2m3n4", bodyB)
+		liveB := mkFrame("tok_z9y8x7w6v5u4t3", liveBodyB)
+
+		// Confirm the text run itself is judged VerdictUnclear (so without
+		// separate opaqueBinaryDiff tracking, its unclearReason would mask
+		// the subsequent binary_frame_diff).
+		if v, _, _ := dynamicval.MatchFieldValueVerdict("", "tok_a1b2c3d4e5f6g7", "tok_z9y8x7w6v5u4t3", dynamicval.Options{RecordedAt: yesterday, Now: now}); v != dynamicval.VerdictUnclear {
+			t.Fatalf("test setup: want VerdictUnclear for text run, got %v", v)
+		}
+
+		mmRank := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("unclear-bin-a", frameA, []byte("ans-a"), models.LifetimePerTest, true, yesterday),
+			mkGenericBinaryMock("unclear-bin-b", frameB, []byte("ans-b"), models.LifetimePerTest, true, yesterday.Add(time.Second)),
+		})
+		wantB := base64.StdEncoding.EncodeToString([]byte("ans-b"))
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveB}, mmRank); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != wantB {
+			t.Fatalf("opaque binary frame with unclear text run MUST still rank by similarity: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+
+		// Sub-case 2: unrelated 4 KiB random binary body after an unclear text
+		// run MUST still miss below the 0.4 floor.
+		randRec := make([]byte, 4096)
+		randLive := make([]byte, 4096)
+		rand.New(rand.NewSource(9101)).Read(randRec)
+		rand.New(rand.NewSource(9102)).Read(randLive)
+		mmFloor := setupExactGenericMM(t, []*models.Mock{
+			mkGenericBinaryMock("unclear-bin-rand", mkFrame("tok_a1b2c3d4e5f6g7", randRec), []byte("rand-ans"), models.LifetimePerTest, true, yesterday),
+		})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkFrame("tok_z9y8x7w6v5u4t3", randLive)}, mmFloor); err != nil || ok {
+			t.Fatalf("opaque binary frame below 0.4 after unclear text run MUST miss: ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("masked_binary_exchange_ranked_with_piece_similarity", func(t *testing.T) {
+		// Piece 0 is a large 256-byte masked token; piece 1 is a small 48-byte
+		// binary frame. Comparing piece 1 against the full 304-byte live
+		// exchange yields < 0.25 (< 0.4), whereas pieceSimilaritySpans skips
+		// the noisy piece and scores piece 1 > 0.70.
+		recMask := strings.Repeat("MASKEDSECRET0123", 16)
+		liveMask := strings.Repeat("LIVEVALUE9876543", 16)
+
+		baseBin := make([]byte, 48)
+		for i := range baseBin {
+			baseBin[i] = byte(0x80 + (i % 48))
+		}
+		binA := append([]byte(nil), baseBin...)
+		for i := 32; i < 48; i++ {
+			binA[i] = byte(0xc0 + i)
+		}
+		binB := append([]byte(nil), baseBin...)
+		for i := 32; i < 48; i++ {
+			binB[i] = byte(0xe0 + i)
+		}
+		liveBinB := append([]byte(nil), binB...)
+		liveBinB[46] ^= 0x01
+		liveBinB[47] ^= 0x02
+
+		mkMaskedBinMock := func(name string, bin []byte, ans string, ts time.Time) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.GENERIC,
+				Name:    name,
+				Noise:   []string{"^" + recMask + "$"},
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+					GenericRequests: []models.Payload{
+						{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: recMask}}},
+						{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(bin)}}},
+					},
+					GenericResponses: []models.Payload{
+						{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: ans}}},
+					},
+				},
+				TestModeInfo: models.TestModeInfo{IsFiltered: true, Lifetime: models.LifetimePerTest},
+			}
+		}
+
+		mm := setupExactGenericMM(t, []*models.Mock{
+			mkMaskedBinMock("masked-bin-a", binA, "masked-ans-a", yesterday),
+			mkMaskedBinMock("masked-bin-b", binB, "masked-ans-b", yesterday.Add(time.Second)),
+		})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(liveMask), liveBinB}, mm); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "masked-ans-b" {
+			t.Fatalf("masked binary exchange MUST rank with pieceSimilaritySpans and pick masked-ans-b: ok=%v resp=%v err=%v", ok, resp, err)
+		}
+	})
+}
+
+// TestGenericDynamicVal_HasOwnDynamicValMatchSkipsSubFloorOpaque verifies that
+// hasOwnDynamicValMatch does not stop at an unrelated (< 0.4) opaque binary
+// own recording when a later own recording matches the live call, preventing a
+// startup mock from stealing the answer.
+func TestGenericDynamicVal_HasOwnDynamicValMatchSkipsSubFloorOpaque(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	yesterday := now.Add(-24 * time.Hour)
+
+	unrelated := make([]byte, 4096)
+	rand.New(rand.NewSource(9201)).Read(unrelated)
+
+	matchRec := make([]byte, 64)
+	for i := range matchRec {
+		matchRec[i] = byte(0x80 + (i % 64))
+	}
+	live := append([]byte(nil), matchRec...)
+	live[62] ^= 0x01
+	live[63] ^= 0x02
+
+	ownUnrelated := mkGenericBinaryMock("own-unrelated", unrelated, []byte("unrelated-ans"), models.LifetimePerTest, true, yesterday)
+	ownMatch := mkGenericBinaryMock("own-match", matchRec, []byte("own-match-ans"), models.LifetimePerTest, true, yesterday.Add(time.Second))
+	startupMatch := mkGenericBinaryMock("startup-match", live, []byte("startup-ans"), models.LifetimeSession, false, yesterday.Add(-time.Hour))
+	startupMatch.Spec.Metadata["type"] = "config"
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow([]*models.Mock{ownUnrelated, ownMatch}, []*models.Mock{startupMatch}, models.BaseTime, now.Add(time.Hour))
+	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{startupMatch.Name}, nil)
+	mm.ServeExactPool(models.PoolKeyNone, []string{startupMatch.Name})
+	mm.ServeExactTest("T-own-skip-subfloor", []*models.Mock{ownUnrelated, ownMatch})
+
+	if !generic.HasOwnDynamicValMatchForTest(ctx, mm, [][]byte{live}) {
+		t.Fatalf("hasOwnDynamicValMatch MUST skip sub-0.4 own mock 1 and find matching own mock 2")
+	}
+
+	// Negative check: when the only own mock is unrelated (< 0.4), it must
+	// return false rather than falsely claiming an own match.
+	mmOnlyUnrelated := proxy.NewMockManager(nil, nil, zap.NewNop())
+	defer mmOnlyUnrelated.Close()
+	mmOnlyUnrelated.SetMocksWithWindow([]*models.Mock{ownUnrelated}, []*models.Mock{startupMatch}, models.BaseTime, now.Add(time.Hour))
+	mmOnlyUnrelated.ServeExactBackground(models.RecordedWithS12Routing, []string{startupMatch.Name}, nil)
+	mmOnlyUnrelated.ServeExactPool(models.PoolKeyNone, []string{startupMatch.Name})
+	mmOnlyUnrelated.ServeExactTest("T-own-only-unrelated", []*models.Mock{ownUnrelated})
+
+	if generic.HasOwnDynamicValMatchForTest(ctx, mmOnlyUnrelated, [][]byte{live}) {
+		t.Fatalf("hasOwnDynamicValMatch MUST return false when only own mock is below 0.4")
+	}
 }
 
 // TestRefusalsHaveAReason proves Point 11 across 20,000 deterministic seeded
