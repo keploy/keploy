@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -432,15 +433,20 @@ func fieldsForm(ct string) bodyForm {
 	switch mediaTypeKey(ct) {
 	case "application/x-www-form-urlencoded":
 		return bodyFormURLEncoded
-	case "multipart/form-data":
+	case "multipart/form-data", "multipart/related":
 		return bodyMultipart
 	}
 	return bodyJSON
 }
 
-// addField adds the body field name, and its last key (keys).
+// addField adds the body field name, and its last key (keys). Synthetic
+// positional multipart/related names ("part[0]") are stored in fields alone so
+// they never pollute keys["0"].
 func (p redactedPlaces) addField(name string) {
 	p.fields[name] = true
+	if strings.HasPrefix(name, "part[") && strings.HasSuffix(name, "]") {
+		return
+	}
 	p.keys[lastKey(name)] = true
 }
 
@@ -698,10 +704,11 @@ func (p redactedPlaces) redactDiff(d *models.MockFieldDiff, livePath string) {
 // boundary with each field the recording redacted written valueRedacted.
 // It reports false when the body does not read as one.
 func (p redactedPlaces) redactMultipart(body, contentType string) (string, bool) {
-	_, params, err := mime.ParseMediaType(contentType)
+	mt, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return "", false
 	}
+	related := strings.EqualFold(mt, "multipart/related")
 	// A body cut before its close delimiter does not read as one, though
 	// the reader ends it as one that ended (io.EOF) when the cut is inside
 	// a part's header.
@@ -716,6 +723,7 @@ func (p redactedPlaces) redactMultipart(body, contentType string) (string, bool)
 	if err := w.SetBoundary(params["boundary"]); err != nil {
 		return "", false
 	}
+	idx := 0
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -728,8 +736,17 @@ func (p redactedPlaces) redactMultipart(body, contentType string) (string, bool)
 		if err != nil {
 			return "", false
 		}
-		if p.field(part.FormName()) || isSensitiveHeader(part.FormName()) || p.noisy(string(data)) || looksLikeSecretValue(string(data)) {
+		name := multipartPartName(related, part, idx)
+		idx++
+		if p.field(name) || isSensitiveHeader(name) || p.noisy(string(data)) || looksLikeSecretValue(string(data)) {
 			data = []byte(valueRedacted)
+		} else if related {
+			partCT := part.Header.Get("Content-Type")
+			if mediaTypeKey(partCT) == "application/json" {
+				data = []byte(redactBody(string(data), "application/json", p))
+			} else if utf8.Valid(data) {
+				data = []byte(scrubSecretsInText(string(data)))
+			}
 		}
 		pw, err := w.CreatePart(part.Header)
 		if err != nil {
@@ -788,7 +805,8 @@ func (p redactedPlaces) redactFields(body, contentType string) (string, bool) {
 		// redactQuery redacts a body that does not parse whole itself.
 		return redactQuery(body, p.values, p.field), true
 	case bodyMultipart:
-		if mediaTypeKey(contentType) != "multipart/form-data" {
+		mt := mediaTypeKey(contentType)
+		if mt != "multipart/form-data" && mt != "multipart/related" {
 			return "", false
 		}
 		return p.redactMultipart(body, contentType)

@@ -204,8 +204,17 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 					return nil, false, nil
 				}
 			}
-			hit, commitCursor, answered := h.pickHit(hits, own, mockDb, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
+			liveDest := liveDestination(ctx, input)
+			hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(input, liveDest, hits, mockDb, n)
+			chosenRef := hits[0].mock
+			baseMember := h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise)
+			hit, commitCursor, answered := h.pickHit(hits, own, mockDb, statefulMocks, func(m *models.Mock) bool {
+				return sameLoginHeaderValues(m, chosenRef, n) && baseMember(m)
+			})
 			if answered != nil {
+				if rollbackLogin != nil {
+					rollbackLogin()
+				}
 				return nil, false, nil
 			}
 			// The keyed read read no pool: the debug line of a bind reads
@@ -214,10 +223,16 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 				return storePlaces(mockDb, hit.mock, input.url.EscapedPath())
 			})
 			if err != nil || retry || problem != nil {
+				if rollbackLogin != nil {
+					rollbackLogin()
+				}
 				return nil, retry, err
 			}
 			if commitCursor != nil {
 				commitCursor()
+			}
+			if emitLoginNotice != nil {
+				emitLoginNotice()
 			}
 			return served, false, nil
 		}

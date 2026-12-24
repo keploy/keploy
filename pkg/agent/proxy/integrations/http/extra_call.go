@@ -6,7 +6,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/pkg/variables"
 )
 
@@ -46,6 +45,21 @@ func (h *HTTP) extraCallOf(ctx context.Context, input *req, mockDb integrations.
 	if len(answered) == 0 {
 		return 0, time.Time{}, nil
 	}
+	if livePairs := integrations.LoginHeaderPairsFor(mockDb); livePairs != nil && exactMatchingForCtx(ctx, mockDb) {
+		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		filtered := make([]*models.Mock, 0, len(answered))
+		for _, a := range answered {
+			if isLoginHeaderTakenByOther(input, liveDest, a, livePairs, n) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		answered = filtered
+		if len(answered) == 0 {
+			return 0, time.Time{}, nil
+		}
+	}
 	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
 	if !dry(answered) {
 		return 0, time.Time{}, nil
@@ -81,6 +95,21 @@ func (h *HTTP) skippedReadsOf(ctx context.Context, input *req, mockDb integratio
 	if len(reads) == 0 {
 		return nil
 	}
+	if livePairs := integrations.LoginHeaderPairsFor(mockDb); livePairs != nil && exactMatchingForCtx(ctx, mockDb) {
+		n := h.newStrictNoiseFor(ctx, input, headerNoise, bodyNoise, urlNoise).withSources(mockDb)
+		liveDest := liveDestination(ctx, input)
+		filtered := make([]*models.Mock, 0, len(reads))
+		for _, a := range reads {
+			if isLoginHeaderTakenByOther(input, liveDest, a, livePairs, n) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		reads = filtered
+		if len(reads) == 0 {
+			return nil
+		}
+	}
 	dry := h.answeredMatch(ctx, input, mockDb, headerNoise, bodyNoise, urlNoise, autoURLDynamic, schemaNoiseDetection, schemaNoiseStrict, mockCorrelation)
 	var names []string
 	for _, a := range reads {
@@ -115,9 +144,18 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 	if len(at) == 0 {
 		return false
 	}
-	mocks := make([]*models.Mock, len(at))
-	for i, p := range at {
-		mocks[i] = owned[p]
+	mocks := make([]*models.Mock, 0, len(at))
+	livePairs := integrations.LoginHeaderPairsFor(db)
+	liveDest := liveDestination(ctx, input)
+	for _, p := range at {
+		m := owned[p]
+		if livePairs != nil && isLoginHeaderTakenByOther(input, liveDest, m, livePairs, n) {
+			continue
+		}
+		mocks = append(mocks, m)
+	}
+	if len(mocks) == 0 {
+		return false
 	}
 	if !h.answeredMatch(ctx, input, db, headerNoise, bodyNoise, urlNoise, autoURLDynamic, false, schemaNoiseStrict, true)(mocks) {
 		return false
@@ -201,7 +239,7 @@ func (h *HTTP) answeredMatch(ctx context.Context, input *req, mockDb integration
 // that is what each reports. The caller leaves an extra call's diagnosis as
 // the match found it.
 func (h *HTTP) answeredDiag(ctx context.Context, input *req, mockDb integrations.MockMemDb, diag *matchDiag, headerNoise, bodyNoise map[string][]string, urlNoise []string) *matchDiag {
-	if !provenswitch.ExactMatching() || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
+	if !exactMatchingForCtx(ctx, mockDb) || (diag != nil && (diag.variable != nil || diag.answered != nil)) {
 		return diag
 	}
 	consumed, _ := integrations.ConsumedInCallView(mockDb)
@@ -300,11 +338,17 @@ func (answeredOnly) TolerateAbsentHeaderKeys() bool { return false }
 // fail-closed false on answeredOnly.
 func (answeredOnly) IsExplicitWorkerOrStartup(string) bool { return false }
 
+// LoginHeaderPairs implements integrations.LoginHeaderPairStore returning nil
+// so dry matches on answeredOnly never mutate live set-scoped pairings or emit
+// fallback notices.
+func (answeredOnly) LoginHeaderPairs() *models.LoginHeaderPairs { return nil }
+
 var (
 	_ integrations.AbsentPropagatedMatcher = answeredOnly{}
 	_ integrations.AbsentVerdictMatcher    = answeredOnly{}
 	_ integrations.AbsentNamesMatcher      = answeredOnly{}
 	_ integrations.Pass1AbsentTolerator    = answeredOnly{}
+	_ integrations.LoginHeaderPairStore    = answeredOnly{}
 )
 
 func (a answeredOnly) GetPerTestMocksInWindow() ([]*models.Mock, error) { return a.mocks, nil }

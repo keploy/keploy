@@ -181,7 +181,7 @@ func plainPrint(m *models.Mock) (uint64, bool) {
 		return 0, false
 	}
 	switch mediaTypeKey(headerValue(r.Header, "Content-Type")) {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	case "application/x-www-form-urlencoded", "multipart/form-data", "multipart/related":
 		return 0, false
 	}
 	k := strictKnown{values: util.NewNoiseChecker(m.Noise)}

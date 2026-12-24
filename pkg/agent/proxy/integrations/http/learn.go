@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -309,7 +310,7 @@ func (n learnNoise) shape(p httpParts, d string) learn.Shape {
 		for k, vs := range form {
 			add("body."+k, formValue(vs), strings.ContainsAny(k, ".[]"))
 		}
-	case p.mediaType == "multipart/form-data":
+	case p.mediaType == "multipart/form-data" || p.mediaType == "multipart/related":
 		if !multipartLeaves(p, s.Leaves, s.Fixed) {
 			s.Fixed["body"] = "text " + string(p.body)
 			break
@@ -444,17 +445,22 @@ func formValue(vs []string) string {
 	return strings.Join(vs, ", ")
 }
 
-// multipartLeaves reads a multipart/form-data body by its own boundary: each
-// field part is a leaf (body.<name>), each file part a fixed part (its file
-// name and bytes), so a boundary minted per request is no difference. It
-// reports false for a body it cannot read.
+// multipartLeaves reads a multipart/form-data or multipart/related body by its
+// own boundary so a boundary minted per request is never a difference. For
+// multipart/form-data each field part is a leaf (body.<name>) and each file
+// part is fixed. For multipart/related (mirroring strict_compare.go
+// multipartParts), unnamed parts take Content-ID or part[i], part media type
+// is recorded in fixed, JSON parts decompose via learn.JSONLeaves, and binary
+// parts stay fixed. Reports false for a body it cannot read.
 func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string]string) bool {
-	_, params, err := mime.ParseMediaType(p.header["content-type"])
+	mt, params, err := mime.ParseMediaType(p.header["content-type"])
 	if err != nil || params["boundary"] == "" {
 		return false
 	}
+	related := strings.EqualFold(mt, "multipart/related")
 	mr := multipart.NewReader(bytes.NewReader(p.body), params["boundary"])
 	seen := map[string]bool{}
+	idx := 0
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -467,17 +473,35 @@ func multipartLeaves(p httpParts, leaves map[string]learn.Leaf, fixed map[string
 		if err != nil {
 			return false
 		}
-		name := part.FormName()
+		name := multipartPartName(related, part, idx)
+		partMT := ""
+		if related {
+			partMT = mediaTypeKey(part.Header.Get("Content-Type"))
+		}
+		idx++
 		if seen[name] {
 			// A repeated part name has no place of its own.
 			return false
 		}
 		seen[name] = true
+		path := "body." + name
+		if related {
+			fixed[path+".mediaType"] = partMT
+		}
 		if part.FileName() != "" {
-			fixed["body."+name] = "file " + part.FileName() + "\x00" + string(data)
+			fixed[path] = "file " + part.FileName() + "\x00" + string(data)
 			continue
 		}
-		path := "body." + name
+		if related && partMT == "application/json" {
+			if v, ok := learn.DecodeJSON(data); ok {
+				learn.JSONLeaves(path, v, leaves)
+				continue
+			}
+		}
+		if related && !utf8.Valid(data) {
+			fixed[path] = "bin\x00" + string(data)
+			continue
+		}
 		leaves[path] = learn.Leaf{Path: path, Noise: path, Type: learn.String, Value: string(data), Unnamed: strings.ContainsAny(name, ".[]")}
 	}
 }
@@ -3267,6 +3291,9 @@ func (h *HTTP) declaredPlan(tracker *learn.Tracker, test uint64, m *models.Mock,
 // own: one no open test owns (a stated stateful recording of the pool) is
 // kept reusable, as the matcher keeps it (ownedKey).
 func (h *HTTP) claimLearned(ctx context.Context, m *models.Mock, mockDb integrations.MockMemDb, p pairing, owner func(*models.Mock) bool, written func(*models.Mock) *models.Mock) (served *models.Mock, claimed bool, why string, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, "", err
+	}
 	served, err = withResponse(m)
 	if err != nil {
 		return nil, false, "", err

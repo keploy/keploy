@@ -277,7 +277,7 @@ func redactBody(body, contentType string, places redactedPlaces) string {
 	if strings.Contains(ct, "x-www-form-urlencoded") {
 		return redactQuery(body, places.values, places.field)
 	}
-	if strings.Contains(ct, "multipart/form-data") {
+	if strings.Contains(ct, "multipart/form-data") || strings.Contains(ct, "multipart/related") {
 		if out, ok := places.redactMultipart(body, contentType); ok {
 			return out
 		}

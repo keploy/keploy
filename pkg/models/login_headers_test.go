@@ -157,3 +157,52 @@ func TestLoginHeaderPairs_ConcurrentTwoUsersStayDistinct(t *testing.T) {
 		t.Fatalf("concurrent users collided on same recorded candidate: got=%v", got)
 	}
 }
+
+func TestLoginHeaderPairs_NormalizesHeaderCaseInReserveAndRecordExact(t *testing.T) {
+	p := NewLoginHeaderPairs()
+	// RecordExact with mixed-case "Authorization" must reserve against
+	// lowercase "authorization" in Reserve.
+	_ = p.RecordExact("API.LOCAL:443", []LoginHeaderDiff{
+		{Header: "Authorization", Recorded: "Bearer exact-alice", Live: "Bearer exact-alice"},
+	})
+	idx, tier, _ := p.Reserve("api.local:443", [][]LoginHeaderDiff{
+		{{Header: "authorization", Recorded: "Bearer exact-alice", Live: "Bearer live-bob"}},
+		{{Header: "authorization", Recorded: "Bearer rec-bob", Live: "Bearer live-bob"}},
+	})
+	if tier != LoginHeaderTierFree || len(idx) != 1 || idx[0] != 1 {
+		t.Fatalf("mixed-case RecordExact failed to reserve against lowercase Reserve: idx=%v tier=%v", idx, tier)
+	}
+	// Existing pair looked up with mixed-case "X-API-Key" must match "x-api-key".
+	idx2, tier2, _ := p.Reserve("api.local:443", [][]LoginHeaderDiff{
+		{{Header: "X-API-Key", Recorded: "k-rec-1", Live: "k-live-1"}},
+		{{Header: "X-API-Key", Recorded: "k-rec-2", Live: "k-live-1"}},
+	})
+	if tier2 != LoginHeaderTierFree || len(idx2) != 1 || idx2[0] != 0 {
+		t.Fatalf("initial X-API-Key reserve: idx=%v tier=%v", idx2, tier2)
+	}
+	idx3, tier3, _ := p.Reserve("api.local:443", [][]LoginHeaderDiff{
+		{{Header: "x-api-key", Recorded: "k-rec-2", Live: "k-live-1"}},
+		{{Header: "x-api-key", Recorded: "k-rec-1", Live: "k-live-1"}},
+	})
+	if tier3 != LoginHeaderTierPaired || len(idx3) != 1 || idx3[0] != 1 {
+		t.Fatalf("lowercase lookup of mixed-case X-API-Key binding: idx=%v tier=%v, want [1] Paired", idx3, tier3)
+	}
+
+	// Bidirectional conflict check: live-1 is paired to k-rec-1, so pairing
+	// live-1 against an UNBOUND k-rec-99 must report conflict=true.
+	if !p.IsRecordedTakenByOther("api.local:443", "x-api-key", "k-rec-99", "k-live-1") {
+		t.Fatalf("expected liveToRec conflict when k-live-1 is already bound to k-rec-1")
+	}
+	// Outside-of-test notice emits once per LoginHeaderPairs instance.
+	if !p.EmitOutsideTestNoticeOnce() || p.EmitOutsideTestNoticeOnce() {
+		t.Fatalf("EmitOutsideTestNoticeOnce must return true once then false")
+	}
+	// Nil-receiver safety.
+	var nilPairs *LoginHeaderPairs
+	if nilPairs.EmitFallbackNoticeOnce() || nilPairs.EmitOutsideTestNoticeOnce() {
+		t.Fatalf("nil LoginHeaderPairs must return false for notice emitters")
+	}
+	if nilPairs.RecordExact("api.local", []LoginHeaderDiff{{Header: "authorization", Recorded: "a", Live: "a"}}) != nil {
+		t.Fatalf("nil RecordExact must return nil")
+	}
+}

@@ -48,13 +48,49 @@ func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMe
 		return nil, nil
 	}
 	m := pool[i]
-	if hasVariables(m) || len(strictDiff(ctx, input, liveDestination(ctx, input), m, n)) != 0 {
+	live := liveDestination(ctx, input)
+	if hasVariables(m) || len(strictDiff(ctx, input, live, m, n)) != 0 {
 		return nil, nil
+	}
+	livePairs := integrations.LoginHeaderPairsFor(db)
+	if livePairs != nil && isLoginHeaderTakenByOther(input, live, m, livePairs, n) {
+		return nil, nil
+	}
+	var rollbackLogin func()
+	if livePairs != nil {
+		scope := live.host
+		if scope == "" {
+			scope = liveHost(input)
+		}
+		var rbReserve func()
+		if diffs := loginHeaderDiffsFor(input, m, n); len(diffs) > 0 {
+			_, tier, rb := livePairs.Reserve(scope, [][]models.LoginHeaderDiff{diffs})
+			if tier != models.LoginHeaderTierPaired {
+				// Only an already-established fixed pair (or an exact token,
+				// len(diffs)==0 above) may short-circuit through once_chain;
+				// unbound or conflicting tokens must fall through to full-pool
+				// ranking so a shared keep-alive connection never steals an
+				// exact match in the pool.
+				if rb != nil {
+					rb()
+				}
+				return nil, nil
+			}
+			rbReserve = rb
+		}
+		var rbExact func()
+		if exactHdrs := exactLoginHeadersFor(input, m, n); len(exactHdrs) > 0 {
+			rbExact = livePairs.RecordExact(scope, exactHdrs)
+		}
+		rollbackLogin = chainRollbacks(rbReserve, rbExact)
 	}
 	// Consumed as the strict pass consumes what it picked (strictIndexed):
 	// the store tells whose the recording is.
 	served, claimed, err := h.claim(context.WithValue(ctx, ownedKey{}, openTestOwner(db, perTest)), m, db, nil, nil)
 	if !claimed {
+		if rollbackLogin != nil {
+			rollbackLogin()
+		}
 		return nil, err
 	}
 	if n.absent != nil {

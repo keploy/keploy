@@ -105,8 +105,13 @@ type MockManager struct {
 
 	// loginPairs holds the set-scoped bijective pairing table for explicit
 	// login headers (models.LoginHeaders), shared across HTTP/1.1, HTTP/2,
-	// and gRPC and reset on ResetForReplaySession.
-	loginPairs atomic.Pointer[models.LoginHeaderPairs]
+	// and gRPC and reset on ResetForReplaySession. loginPairsGen is an
+	// explicit monotonic session fence incremented BEFORE loginPairs.Store
+	// in ResetForReplaySession and checked AFTER loginPairs.Load in
+	// heldScope.LoginHeaderPairs so an in-flight Set 1 call can never mutate
+	// Set 2's table even before Set 2's SetMocksWithWindow bumps stagingEpoch.
+	loginPairs    atomic.Pointer[models.LoginHeaderPairs]
+	loginPairsGen atomic.Uint64
 
 	// legacy "all" trees (kept for compatibility with existing callers)
 	filtered   *TreeDb
@@ -1124,10 +1129,16 @@ func (m *MockManager) ResetForReplaySession() {
 	m.lockRound()
 	m.exact.fired.Store(false)
 	m.exact.last.Store(nil)
-	m.loginPairs.Store(models.NewLoginHeaderPairs())
 	m.exact.ended.Store(nil)
 	m.exact.round.bound = nil
 	m.startPassLocked()
+	// Increment loginPairsGen BEFORE installing the fresh LoginHeaderPairs
+	// table (paired with heldScope.LoginHeaderPairs loading the table BEFORE
+	// checking loginPairsGen != h.loginPairsGen) so any heldScope created
+	// before ResetForReplaySession immediately fails closed (returns nil)
+	// before Set 2's SetMocksWithWindow even runs.
+	m.loginPairsGen.Add(1)
+	m.loginPairs.Store(models.NewLoginHeaderPairs())
 	m.exact.round.mu.Unlock()
 	// Nor any of its worker scope (models.Mapping.Worker), or its recording
 	// source: names are unique only within a set, and the next set names its

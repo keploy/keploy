@@ -1094,7 +1094,36 @@ func (s *scopedMockDb) SequenceView() (integrations.SequenceView, bool) {
 	return integrations.SequenceViewOf(s.MockMemDb)
 }
 
-var _ integrations.SequenceViewer = (*scopedMockDb)(nil)
+// TrackerAhead implements integrations.TrackerAheadTeller, forwarding from the
+// underlying store when this view passes through.
+func (s *scopedMockDb) TrackerAhead() bool {
+	if !s.passThrough() {
+		return false
+	}
+	if t, ok := s.MockMemDb.(integrations.TrackerAheadTeller); ok {
+		return t.TrackerAhead()
+	}
+	return false
+}
+
+// OutsideTestView implements integrations.OutsideTestViewer, forwarding the
+// frozen call-start decision from the wrapped store when this view passes
+// through.
+func (s *scopedMockDb) OutsideTestView() (bool, bool) {
+	if !s.passThrough() {
+		return false, false
+	}
+	if v, ok := s.MockMemDb.(integrations.OutsideTestViewer); ok {
+		return v.OutsideTestView()
+	}
+	return false, false
+}
+
+var (
+	_ integrations.SequenceViewer     = (*scopedMockDb)(nil)
+	_ integrations.TrackerAheadTeller = (*scopedMockDb)(nil)
+	_ integrations.OutsideTestViewer  = (*scopedMockDb)(nil)
+)
 
 // resolveCursorScope resolves, for a peek, the scope its cursor key is in
 // (cursorKey), which the commit after it reuses.

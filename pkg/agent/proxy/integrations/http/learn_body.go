@@ -30,7 +30,7 @@ func learnPlainPrint(m *models.Mock, rp httpParts, n learnNoise) (uint64, bool) 
 		return 0, false
 	}
 	switch rp.mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	case "application/x-www-form-urlencoded", "multipart/form-data", "multipart/related":
 		return 0, false
 	}
 	return learnPartsPrint(rp, n)
@@ -46,7 +46,7 @@ func (n learnNoise) learnLivePrint(live httpParts) (uint64, bool) {
 		return 0, false
 	}
 	switch live.mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
+	case "application/x-www-form-urlencoded", "multipart/form-data", "multipart/related":
 		return 0, false
 	}
 	return learnPartsPrint(live, n)

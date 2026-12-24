@@ -95,10 +95,11 @@ type loginBindingRecord struct {
 //   - (c) nothing left over: recorded order as in v3.13.23, with at most ONE
 //     notice per set (header name only, never token values).
 type LoginHeaderPairs struct {
-	mu            sync.Mutex
-	liveToRec     map[loginPairKey]map[string]string
-	recToLive     map[loginPairKey]map[string]string
-	noticeEmitted bool
+	mu                   sync.Mutex
+	liveToRec            map[loginPairKey]map[string]string
+	recToLive            map[loginPairKey]map[string]string
+	noticeEmitted        bool
+	outsideNoticeEmitted bool
 }
 
 // NewLoginHeaderPairs creates an empty set-scoped login-header pair table.
@@ -143,6 +144,13 @@ func (p *LoginHeaderPairs) Reserve(scope string, diffsByCand [][]LoginHeaderDiff
 	}
 	if len(exact) > 0 {
 		return exact, LoginHeaderTierExact, nil
+	}
+	if p == nil {
+		all := make([]int, len(diffsByCand))
+		for i := range diffsByCand {
+			all[i] = i
+		}
+		return all, LoginHeaderTierFallback, nil
 	}
 
 	normScope := strings.ToLower(strings.TrimSpace(scope))
@@ -202,7 +210,7 @@ func (p *LoginHeaderPairs) Reserve(scope string, diffsByCand [][]LoginHeaderDiff
 // Returns a rollback function that undoes newly inserted identity pairings if
 // the claim fails.
 func (p *LoginHeaderPairs) RecordExact(scope string, exactHeaders []LoginHeaderDiff) func() {
-	if len(exactHeaders) == 0 {
+	if p == nil || len(exactHeaders) == 0 {
 		return nil
 	}
 	normScope := strings.ToLower(strings.TrimSpace(scope))
@@ -214,10 +222,11 @@ func (p *LoginHeaderPairs) RecordExact(scope string, exactHeaders []LoginHeaderD
 	}
 	var added []loginBindingRecord
 	for _, d := range exactHeaders {
-		if d.Header == "" || d.Recorded == "" || d.Recorded != d.Live {
+		nh := normLoginHeader(d.Header)
+		if nh == "" || d.Recorded == "" || d.Recorded != d.Live {
 			continue
 		}
-		k := loginPairKey{scope: normScope, header: d.Header}
+		k := loginPairKey{scope: normScope, header: nh}
 		if _, takenL := p.liveToRec[k][d.Live]; takenL {
 			continue
 		}
@@ -243,26 +252,36 @@ func (p *LoginHeaderPairs) RecordExact(scope string, exactHeaders []LoginHeaderD
 	return p.makeRollback(added)
 }
 
-// IsRecordedTakenByOther reports whether recorded is already paired to a
-// different live token (!= live) under (scope, header). Read-only.
+// IsRecordedTakenByOther reports whether pairing (live -> recorded) conflicts
+// with an existing bijective pair under (scope, header): either recorded is
+// already paired to a different live token (!= live), or live is already paired
+// to a different recorded token (!= recorded). Read-only.
 func (p *LoginHeaderPairs) IsRecordedTakenByOther(scope, header, recorded, live string) bool {
 	if p == nil || recorded == "" || live == "" || recorded == live {
 		return false
 	}
 	k := loginPairKey{
 		scope:  strings.ToLower(strings.TrimSpace(scope)),
-		header: strings.ToLower(strings.TrimSpace(header)),
+		header: normLoginHeader(header),
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	owner, ok := p.recToLive[k][recorded]
-	return ok && owner != live
+	if owner, ok := p.recToLive[k][recorded]; ok && owner != live {
+		return true
+	}
+	if boundRec, ok := p.liveToRec[k][live]; ok && boundRec != recorded {
+		return true
+	}
+	return false
 }
 
 // EmitFallbackNoticeOnce marks the set's one-time fallback notice as emitted
 // and returns true on the first call only (false on all subsequent calls in
 // this set).
 func (p *LoginHeaderPairs) EmitFallbackNoticeOnce() bool {
+	if p == nil {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.noticeEmitted {
@@ -272,9 +291,33 @@ func (p *LoginHeaderPairs) EmitFallbackNoticeOnce() bool {
 	return true
 }
 
+// EmitOutsideTestNoticeOnce marks the set's one-time outside-of-test Info
+// notice as emitted and returns true on the first call only (reset per set on
+// MockManager.ResetForReplaySession).
+func (p *LoginHeaderPairs) EmitOutsideTestNoticeOnce() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.outsideNoticeEmitted {
+		return false
+	}
+	p.outsideNoticeEmitted = true
+	return true
+}
+
+func normLoginHeader(header string) string {
+	return strings.ToLower(strings.TrimSpace(header))
+}
+
 func (p *LoginHeaderPairs) allPairedLocked(scope string, diffs []LoginHeaderDiff) bool {
 	for _, d := range diffs {
-		k := loginPairKey{scope: scope, header: d.Header}
+		nh := normLoginHeader(d.Header)
+		if nh == "" || d.Live == "" || d.Recorded == "" {
+			return false
+		}
+		k := loginPairKey{scope: scope, header: nh}
 		if rec, ok := p.liveToRec[k][d.Live]; !ok || rec != d.Recorded {
 			return false
 		}
@@ -284,7 +327,11 @@ func (p *LoginHeaderPairs) allPairedLocked(scope string, diffs []LoginHeaderDiff
 
 func (p *LoginHeaderPairs) allBijectivelyFreeLocked(scope string, diffs []LoginHeaderDiff) bool {
 	for _, d := range diffs {
-		k := loginPairKey{scope: scope, header: d.Header}
+		nh := normLoginHeader(d.Header)
+		if nh == "" || d.Live == "" || d.Recorded == "" {
+			return false
+		}
+		k := loginPairKey{scope: scope, header: nh}
 		if rec, ok := p.liveToRec[k][d.Live]; ok && rec != d.Recorded {
 			return false
 		}
@@ -298,7 +345,11 @@ func (p *LoginHeaderPairs) allBijectivelyFreeLocked(scope string, diffs []LoginH
 func (p *LoginHeaderPairs) bindLocked(scope string, diffs []LoginHeaderDiff) []loginBindingRecord {
 	var added []loginBindingRecord
 	for _, d := range diffs {
-		k := loginPairKey{scope: scope, header: d.Header}
+		nh := normLoginHeader(d.Header)
+		if nh == "" || d.Live == "" || d.Recorded == "" {
+			continue
+		}
+		k := loginPairKey{scope: scope, header: nh}
 		if p.liveToRec[k] == nil {
 			p.liveToRec[k] = make(map[string]string)
 		}
@@ -346,10 +397,17 @@ func sameLoginDiffs(a, b []LoginHeaderDiff) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	for i := range a {
-		if a[i].Header != b[i].Header || a[i].Recorded != b[i].Recorded {
+	if len(a) == 1 {
+		return normLoginHeader(a[0].Header) == normLoginHeader(b[0].Header) && a[0].Recorded == b[0].Recorded
+	}
+	seen := make(map[string]string, len(a))
+	for _, d := range a {
+		seen[normLoginHeader(d.Header)] = d.Recorded
+	}
+	for _, d := range b {
+		if rec, ok := seen[normLoginHeader(d.Header)]; !ok || rec != d.Recorded {
 			return false
 		}
 	}
-	return true
+	return len(seen) == len(b)
 }
