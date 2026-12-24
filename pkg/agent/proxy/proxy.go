@@ -2586,7 +2586,7 @@ func hostPortFromAuthority(authority, scheme string) (string, int) {
 // goroutine since MockManager owns a per-instance ticker that only
 // stops on Close().
 func (p *Proxy) setMockManager(m *MockManager) {
-	if provenswitch.ExactMatching() && m != nil {
+	if provenswitch.On() && m != nil {
 		// Every mock served in a test is an earlier place of its recording
 		// for the learn step (package matcher/learn), and each test's view
 		// carries the tracker's open test as it is installed.
@@ -2603,7 +2603,7 @@ func (p *Proxy) setMockManager(m *MockManager) {
 		// Where no test's view is in force m says it cannot tell, and a
 		// call's span then carries its test's begin as LiveSpan's does.
 		p.learnTracker.SetServeOwnerOf(m.ServeOwnerOf)
-	} else if provenswitch.ExactMatching() {
+	} else if provenswitch.On() {
 		// No manager serves: the tracker keeps no hold on the one it drops.
 		p.learnTracker.SetServeOwnerOf(nil)
 	} else if m != nil {
@@ -6248,7 +6248,7 @@ var _ agent.ClientTestsReader = (*Proxy)(nil)
 // learn.Tracker.SetCases), and the test's variables bound at them
 // (caseBinds), under the proven switch.
 func (p *Proxy) TakeClientCases(test string, cases []models.ClientCase) {
-	if !provenswitch.ExactMatching() {
+	if !provenswitch.On() {
 		return
 	}
 	cs := make([]learn.ClientCase, 0, len(cases))
@@ -6266,7 +6266,7 @@ var _ agent.ClientCasesTaker = (*Proxy)(nil)
 // or a variable of the test is bound at one not yet paired (caseBinds), under
 // the proven switch.
 func (p *Proxy) WantsIncoming() bool {
-	return provenswitch.ExactMatching() && (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
+	return provenswitch.On() && (p.learnTracker.WantsIncoming() || p.caseBinds.wants())
 }
 
 // TakeIncoming gives the learn step a request of the running client test
@@ -6277,7 +6277,7 @@ func (p *Proxy) WantsIncoming() bool {
 // unread says why keploy could not read it, "" where it could, and words
 // are the words of what it could not read (learn.Tracker.IncomingWords).
 func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.RequestWords, at time.Time) {
-	if provenswitch.ExactMatching() {
+	if provenswitch.On() {
 		p.learnTracker.IncomingWords(req, unread, words, at)
 		p.bindCase(req, unread, at)
 	}
@@ -6296,7 +6296,7 @@ func (p *Proxy) TakeIncoming(req *models.HTTPReq, unread string, words *learn.Re
 // it; words says whether the learn step took it, which alone reads a
 // body's words.
 func (p *Proxy) TakeComing(req *models.HTTPReq, at time.Time, passed func() *learn.RequestWords) (done func(*models.HTTPReq, string, *learn.RequestWords), words bool) {
-	if !provenswitch.ExactMatching() {
+	if !provenswitch.On() {
 		return nil, false
 	}
 	learned, bind := p.learnTracker.IncomingComing(req, at, passed), p.pairCase(req, learn.ComingUnread)

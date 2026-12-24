@@ -479,7 +479,7 @@ func (c *trackedConn) servedBy(t integrations.IntegrationType, parser any) {
 // flights is the learn step's tracker an accepted connection tells its
 // requests to (learn.Flight), under the proven switch; nil without it.
 func (p *Proxy) flights() *learn.Tracker {
-	if !provenswitch.ExactMatching() {
+	if !provenswitch.On() {
 		return nil
 	}
 	return p.learnTracker

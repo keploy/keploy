@@ -69,7 +69,7 @@ func MergeLearned(mock *models.Mock, st models.MockState, binds models.MockVaria
 		return nil
 	}
 	var added []string
-	if !provenswitch.ExactMatching() {
+	if !provenswitch.On() {
 		// Without the switch nothing learns variables, and noise merges as
 		// it always has.
 		for k := range st.ReqBodyNoise {

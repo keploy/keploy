@@ -17,7 +17,7 @@ import (
 // row L; package matcher/learn): record's full round, which the record that
 // runs it marks in memory (config.Test.Learn), under the proven switch.
 func (r *Replayer) learning() bool {
-	return provenswitch.ExactMatching() && r.config.Test.Learn
+	return provenswitch.On() && r.config.Test.Learn
 }
 
 // learningPool reports whether the learn step may pair the set's pool mocks

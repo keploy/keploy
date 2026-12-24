@@ -537,9 +537,7 @@ func TestMockReplayHandsTheAgentTheTestsItLearnsOnto(t *testing.T) {
 		{"learning onto no test", true, true, map[string]bool{}, map[string]bool{}, true},
 		{"learning onto every test", true, true, nil, nil, true},
 		{"not learning", true, false, map[string]bool{"o::TestA": true}, nil, false},
-		// ExactMatching is on by default on strict/keploy: Learn is handed
-		// through even without KEPLOY_PROVEN set.
-		{"without the switch", false, true, map[string]bool{"o::TestA": true}, map[string]bool{"o::TestA": true}, true},
+		{"without the switch", false, true, map[string]bool{"o::TestA": true}, nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.sw {

@@ -491,7 +491,7 @@ func TestRunTestSet_TheFullRoundSendsEachTestCasesRequest(t *testing.T) {
 			if len(sent) != 2 {
 				t.Fatalf("%d per-test filters, want 2", len(sent))
 			}
-			if !tc.learn {
+			if tc.proven != "1" || !tc.learn {
 				if sent[0] != nil || sent[1] != nil {
 					t.Fatalf("outside the full round: sent %+v, %+v", sent[0], sent[1])
 				}

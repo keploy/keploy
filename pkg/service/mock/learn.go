@@ -22,7 +22,7 @@ import (
 // row L; package matcher/learn): `keploy mock record`'s full round, which the
 // record marks in memory (config.Test.Learn), under the proven switch.
 func (m *mockService) learning() bool {
-	return provenswitch.ExactMatching() && m.config.Test.Learn
+	return provenswitch.On() && m.config.Test.Learn
 }
 
 // learningPool reports whether the learn step may pair pool mocks too: only
