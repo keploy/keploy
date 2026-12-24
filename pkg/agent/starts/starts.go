@@ -362,6 +362,22 @@ func (r *Registry) Scope(pid uint32) string {
 	return fmt.Sprintf("w%d", a.w.pid)
 }
 
+// OutsideTest reports whether a call from pid is outside every open test frame
+// (a.f == nil && err == nil), and whether the suite is an SDK-scoped suite
+// (pid belongs to a registered suite/worker a.w != nil, or a replay scope table
+// r.sets != nil is installed). Unlike View, it handles r.sets == nil as well as
+// r.sets != nil (external app servers and pid == 0), and returns outside=false
+// when two or more tests are open concurrently for an unattributed pid.
+func (r *Registry) OutsideTest(pid uint32) (outside, suiteScoped bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, err := r.attribute(pid)
+	if err != nil || a.f != nil {
+		return false, false
+	}
+	return true, a.w != nil || r.sets != nil
+}
+
 // Unattributed is why a call is served no recording: its process descends
 // from no process that began a test or the suite (an app server the tests did
 // not start, a call from a test process whose pid was sent from another pid

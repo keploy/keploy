@@ -24,15 +24,16 @@ import (
 // RAM is O(config/startup + the budget + one window) instead of the whole
 // delivered pool decoded.
 type DiskMocks struct {
-	mu       sync.Mutex
-	f        *os.File
-	path     string
-	offset   int64
-	entries  []diskEntry          // by place, then offset, after Finalize (sortRecorded)
-	byName   map[string]diskEntry // name -> entry, by value so it survives sorting entries
-	finalize bool
-	logger   *zap.Logger
-	closed   bool
+	mu             sync.Mutex
+	f              *os.File
+	path           string
+	offset         int64
+	entries        []diskEntry          // by place, then offset, after Finalize (sortRecorded)
+	byName         map[string]diskEntry // name -> entry, by value so it survives sorting entries
+	unnamedEntries []diskEntry          // entries added with m.Name == "" (non-compact mode only)
+	finalize       bool
+	logger         *zap.Logger
+	closed         bool
 
 	// carry indexes the carry-over entries (models.IsCarryOver at Add: a
 	// RegisterCarryOver kind's, a StagingRelease need's), sorted by request
@@ -440,6 +441,9 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 		}
 	} else {
 		d.byName[m.Name] = e
+		if m.Name == "" {
+			d.unnamedEntries = append(d.unnamedEntries, e)
+		}
 		d.entries = append(d.entries, e)
 		// Listed by kind (RangeKind) for the kinds diskListsKind names.
 		if diskListsKind(m.Kind) {
@@ -1615,6 +1619,61 @@ func (d *DiskMocks) RangeKind(kind models.Kind, visit func(name string, load fun
 	return nil
 }
 
+// RangeAll calls visit with every on-disk mock across ALL kinds, once each by
+// name, until visit returns false: its name, and load, which decodes it on
+// demand. Unlike RangeKind, RangeAll does not filter by kind or diskListsKind,
+// so set-wide origin indexing observes every parser's on-disk recordings.
+func (d *DiskMocks) RangeAll(visit func(name string, load func() (*models.Mock, error)) bool) error {
+	type candidate struct {
+		name string
+		e    diskEntry
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return fmt.Errorf("disk mocks: store closed")
+	}
+	if d.compact != nil && !d.finalize {
+		if err := d.finalizeLocked(); err != nil {
+			d.mu.Unlock()
+			return err
+		}
+	}
+	var cs []candidate
+	if d.compact != nil {
+		err := d.compact.rangeAllEntries(func(name string, de diskEntry) bool {
+			cs = append(cs, candidate{name: name, e: de})
+			return true
+		})
+		if err != nil {
+			d.mu.Unlock()
+			return err
+		}
+	} else {
+		// Emit every named mock once (using byName's latest entry) plus every
+		// truly unnamed entry (tracked explicitly in unnamedEntries so
+		// superseded duplicates of named mocks can never leak out).
+		cs = make([]candidate, 0, len(d.byName)+len(d.unnamedEntries))
+		for name, e := range d.byName {
+			if name == "" {
+				continue
+			}
+			cs = append(cs, candidate{name: name, e: e})
+		}
+		for _, e := range d.unnamedEntries {
+			cs = append(cs, candidate{name: fmt.Sprintf("__disk_%d", e.off), e: e})
+		}
+	}
+	d.mu.Unlock()
+	for _, c := range cs {
+		e := c.e
+		if !visit(c.name, func() (*models.Mock, error) { return d.readAt(e) }) {
+			return nil
+		}
+	}
+	return nil
+}
+
 // RangeTimes calls visit with every mock on disk, each once, in no order:
 // its name, its place (models.PlaceOf, as Add computed it; the zero time for
 // a mock with none, which bounds nothing), whether it is
@@ -2541,6 +2600,7 @@ func (d *DiskMocks) IndexBytes() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	aux := d.byKeyBytes +
+		d.kindCacheBytes +
 		int64(len(d.kindOf))*64 +
 		int64(len(d.phase))*48 +
 		int64(len(d.clockOf))*48

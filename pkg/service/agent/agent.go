@@ -2908,7 +2908,7 @@ type opening struct{ given []models.VariableBinding }
 // with (models.ClientTestsReadHeader).
 func (a *Agent) ReadsClientTests() bool {
 	c, ok := a.Proxy.(coreAgent.ClientTestsReader)
-	return ok && provenswitch.On() && c.ClientTests()
+	return ok && provenswitch.ExactMatching() && c.ClientTests()
 }
 
 // ReadsTestRequest reports whether OpenTestCase hands the learn step the
@@ -3029,6 +3029,22 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 				a.setOpenTestAbsentHeaders(openTestIDOf(params), params.AbsentPropagatedHeaders, params.AbsentHopMintedHeaders, params.AbsentMintedAgentKeys, params.ExcusedAbsentHeaderNames, params.TolerateAbsentHeaderKeys)
 			}
 		}()
+	}
+	if open != nil {
+		if is, ok := a.Proxy.(coreAgent.InboundTestRequestSetter); ok {
+			is.SetInboundTestRequest(nil)
+			inbReq := params.TestRequest
+			if inbReq == nil {
+				inbReq = params.OpenTestRequest
+			}
+			if inbReq != nil {
+				defer func() {
+					if retErr == nil {
+						is.SetInboundTestRequest(inbReq)
+					}
+				}()
+			}
+		}
 	}
 	if em, ok := a.Proxy.(coreAgent.ExactMatchingSetter); ok {
 		// Hold exactMatchingMu across arm -> pool publish -> rollback/disarm so

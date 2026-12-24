@@ -1104,6 +1104,17 @@ func (p *exactPlan) consumerOf() map[string]string {
 // replay can admit it. It returns the tests it charged so. The recordings
 // settleShares charged as matched by no call of the tests it shared them
 // between say so already, and are left as they are.
+// isConcurrentTest reports whether test was recorded while other tests'
+// requests were open (so post-loop annotateConcurrent will populate
+// Concurrent on its misses).
+func (p *exactPlan) isConcurrentTest(test string) bool {
+	if p == nil || p.share == nil || test == "" {
+		return false
+	}
+	with, unkept := p.share.conc.with(test)
+	return len(with) > 0 || unkept > 0
+}
+
 func (p *exactPlan) annotateConcurrent(keys *models.LogKeySession, results []models.TestResult, lookup map[string]mockDisplayInfo) []string {
 	if !provenswitch.ExactMatching() || p == nil || p.share == nil {
 		return nil

@@ -18,6 +18,8 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.keploy.io/server/v3/pkg/variables"
 	"go.uber.org/zap"
 )
 
@@ -277,20 +279,55 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	if ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
 		return nil, nil, false, errAmbiguousRedactedURL
 	}
+	var rollbackLogin func()
+	var emitLoginNotice func()
+	fits, rollbackLogin, emitLoginNotice = h.rankLoginHeaderFits(input, live, fits, mockDb, n)
+	chosenRef := fits[0]
+	// Narrow fits to chosenRef's login-header equivalence class so strictCursorPick's
+	// group and member predicate always agree under SequenceView / bandWalk.
+	if len(fits) > 1 {
+		sameGroup := make([]*models.Mock, 0, len(fits))
+		for _, m := range fits {
+			if sameLoginHeaderValues(m, chosenRef, n) {
+				sameGroup = append(sameGroup, m)
+			}
+		}
+		if len(sameGroup) > 0 {
+			fits = sameGroup
+		}
+	}
 	// A stateful walk is fixed by every recording the store stages that is
-	// this very call, those spent included (servedWalk).
+	// this very call, those spent included (servedWalk). Restrict the walk to
+	// recordings with the same recorded login-header values as chosenRef so
+	// two users with renewed tokens never share each other's stateful cursor.
 	member := func(m *models.Mock) bool {
-		return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && len(strictDiff(ctx, input, live, m, n)) == 0
+		return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && sameLoginHeaderValues(m, chosenRef, n) && len(strictDiff(ctx, input, live, m, n)) == 0
 	}
 	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
 	if answered != nil {
+		if rollbackLogin != nil {
+			rollbackLogin()
+		}
 		return nil, answered, false, nil
 	}
-	served, claimed, err := h.claim(ctx, picked, mockDb, nil, nil)
+	claimCtx := ctx
+	if !provenswitch.On() {
+		// Restore exact-only repeat for per-test stateful recordings
+		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery)
+		// while keeping KEPLOY_PROVEN=1 MissExtraCall semantics intact.
+		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
+	}
+	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
 	if err != nil {
+		if rollbackLogin != nil {
+			rollbackLogin()
+		}
 		return nil, nil, false, err
 	}
 	if !claimed {
+		if rollbackLogin != nil {
+			rollbackLogin()
+		}
 		return nil, nil, true, nil
 	}
 	if n.absent != nil {
@@ -308,7 +345,367 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	if commit != nil {
 		commit()
 	}
+	if emitLoginNotice != nil {
+		emitLoginNotice()
+	}
 	return served, nil, false, nil
+}
+
+// loginHeaderPairsFor returns the set-scoped LoginHeaderPairs table for mockDb.
+// When mockDb explicitly implements integrations.LoginHeaderPairStore (such as
+// MockManager, scopedMockDb, heldScope, or answeredOnly) and returns nil (a
+// moved heldScope or dry-match wrapper), loginHeaderPairsFor returns nil
+// without falling back to h.fallbackLoginPairs so moved/dry matches never
+// mutate live pairings or emit notices.
+func (h *HTTP) loginHeaderPairsFor(mockDb integrations.MockMemDb) *models.LoginHeaderPairs {
+	if integrations.HasLoginHeaderPairStore(mockDb) {
+		return integrations.LoginHeaderPairsFor(mockDb)
+	}
+	h.loginPairsOnce.Do(func() {
+		h.fallbackLoginPairs = models.NewLoginHeaderPairs()
+	})
+	return h.fallbackLoginPairs
+}
+
+// hasVariableAtHeader reports whether m declares a Spec.Variables bind or use
+// at request header lowerName (including pkg/variables step and word places
+// such as "header.Authorization|jwt.sub", "header.Authorization#1", and
+// scheme-step forms like "header.Authorization|bearer").
+func hasVariableAtHeader(m *models.Mock, lowerName string) bool {
+	if m == nil || len(m.Spec.Variables) == 0 {
+		return false
+	}
+	matchPlace := func(p string) bool {
+		if a, err := variables.ParseAddress(p); err == nil && a.Place.Part == variables.PartHeader {
+			name := a.Place.Name
+			if idx := strings.IndexAny(name, "|#."); idx >= 0 {
+				name = name[:idx]
+			}
+			return strings.EqualFold(name, lowerName)
+		}
+		return false
+	}
+	for _, v := range m.Spec.Variables {
+		if v.Bind != "" && matchPlace(v.Bind) {
+			return true
+		}
+		for _, u := range v.Use {
+			if matchPlace(u) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isLoginHeaderExempt reports whether login header name on m is already
+// governed by another mechanism (static/user header noise, pattern guard,
+// Spec.Variables, SigV4 Authorization, learned header noise, learned JWT
+// claims, or obfuscator-redacted placeholder) and therefore must NOT
+// participate in login-header fixed-pair discrimination or cursor splitting.
+func isLoginHeaderExempt(m *models.Mock, k strictKnown, name, rv string, n strictNoise) bool {
+	if n.header[name] || len(n.headerPats[name]) > 0 {
+		return true
+	}
+	if hasVariableAtHeader(m, name) {
+		return true
+	}
+	if name == "authorization" {
+		if _, recSigV4 := parseSigV4Authorization(rv); recSigV4 {
+			return true
+		}
+	}
+	path := "header." + name
+	if k.learnedAt(path, "") || k.redacted(rv) || len(k.claimsAt(path)) > 0 {
+		return true
+	}
+	return false
+}
+
+// loginHeaderDiffsFor returns the sorted list of explicit login headers
+// (models.LoginHeaders) present on both m and input whose value changed
+// (excluding exempt headers via isLoginHeaderExempt).
+func loginHeaderDiffsFor(input *req, m *models.Mock, n strictNoise) []models.LoginHeaderDiff {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(m.Spec.HTTPReq.Header) == 0 || len(input.header) == 0 {
+		return nil
+	}
+	k := newStrictKnown(m, n, nil)
+	recH := make(map[string]string)
+	for _, hk := range sortedStringKeys(m.Spec.HTTPReq.Header) {
+		v := m.Spec.HTTPReq.Header[hk]
+		lk := strings.ToLower(hk)
+		if _, seen := recH[lk]; seen {
+			continue
+		}
+		if !models.IsLoginHeader(lk) || isLoginHeaderExempt(m, k, lk, v, n) {
+			continue
+		}
+		recH[lk] = v
+	}
+	if len(recH) == 0 {
+		return nil
+	}
+	liveH := make(map[string][]string)
+	for _, hk := range sortedHeaderKeys(input.header) {
+		lk := strings.ToLower(hk)
+		if _, ok := recH[lk]; ok {
+			liveH[lk] = append(liveH[lk], input.header[hk]...)
+		}
+	}
+	if len(liveH) == 0 {
+		return nil
+	}
+	var diffs []models.LoginHeaderDiff
+	for _, name := range models.LoginHeaders {
+		rv, inRec := recH[name]
+		if !inRec {
+			continue
+		}
+		lvs, inLive := liveH[name]
+		if !inLive {
+			continue
+		}
+		if sameHeaderValue(name, rv, lvs) {
+			continue
+		}
+		diffs = append(diffs, models.LoginHeaderDiff{
+			Header:   name,
+			Recorded: rv,
+			Live:     strings.Join(lvs, ","),
+		})
+	}
+	return diffs
+}
+
+// exactLoginHeadersFor returns the non-exempt explicit login headers present on
+// both m and input with identical values (for RecordExact reservation).
+func exactLoginHeadersFor(input *req, m *models.Mock, n strictNoise) []models.LoginHeaderDiff {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(m.Spec.HTTPReq.Header) == 0 || len(input.header) == 0 {
+		return nil
+	}
+	k := newStrictKnown(m, n, nil)
+	recH := make(map[string]string)
+	for _, hk := range sortedStringKeys(m.Spec.HTTPReq.Header) {
+		v := m.Spec.HTTPReq.Header[hk]
+		lk := strings.ToLower(hk)
+		if _, seen := recH[lk]; seen {
+			continue
+		}
+		if !models.IsLoginHeader(lk) || isLoginHeaderExempt(m, k, lk, v, n) {
+			continue
+		}
+		recH[lk] = v
+	}
+	if len(recH) == 0 {
+		return nil
+	}
+	liveKeys := sortedHeaderKeys(input.header)
+	var exact []models.LoginHeaderDiff
+	for _, name := range models.LoginHeaders {
+		rv, inRec := recH[name]
+		if !inRec {
+			continue
+		}
+		var lvs []string
+		for _, hk := range liveKeys {
+			if strings.ToLower(hk) == name {
+				lvs = append(lvs, input.header[hk]...)
+			}
+		}
+		if len(lvs) == 0 {
+			continue
+		}
+		if sameHeaderValue(name, rv, lvs) {
+			exact = append(exact, models.LoginHeaderDiff{
+				Header:   name,
+				Recorded: rv,
+				Live:     rv,
+			})
+		}
+	}
+	return exact
+}
+
+func isLoginHeaderTakenByOther(input *req, live destination, m *models.Mock, pairs *models.LoginHeaderPairs, n strictNoise) bool {
+	if pairs == nil {
+		return false
+	}
+	diffs := loginHeaderDiffsFor(input, m, n)
+	if len(diffs) == 0 {
+		return false
+	}
+	scope := live.host
+	if scope == "" {
+		scope = liveHost(input)
+	}
+	for _, d := range diffs {
+		if pairs.IsRecordedTakenByOther(scope, d.Header, d.Recorded, d.Live) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedHeaderKeys(h http.Header) []string {
+	out := make([]string, 0, len(h))
+	for k := range h {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func recordedLoginHeaderValue(m *models.Mock, lowerName string) (string, bool) {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return "", false
+	}
+	for _, k := range sortedStringKeys(m.Spec.HTTPReq.Header) {
+		if strings.ToLower(k) == lowerName {
+			return m.Spec.HTTPReq.Header[k], true
+		}
+	}
+	return "", false
+}
+
+// sameLoginHeaderValues reports whether a and b recorded identical values for
+// every non-exempt explicit login header (skipping SigV4, Spec.Variables,
+// learned noise, learned JWT claims, redacted values, and header noise/pattern
+// guards).
+func sameLoginHeaderValues(a, b *models.Mock, n strictNoise) bool {
+	if a == b {
+		return true
+	}
+	ka := newStrictKnown(a, n, nil)
+	kb := newStrictKnown(b, n, nil)
+	for _, name := range models.LoginHeaders {
+		if n.header[name] || len(n.headerPats[name]) > 0 {
+			continue
+		}
+		va, oka := recordedLoginHeaderValue(a, name)
+		vb, okb := recordedLoginHeaderValue(b, name)
+		if oka && isLoginHeaderExempt(a, ka, name, va, n) {
+			oka = false
+		}
+		if okb && isLoginHeaderExempt(b, kb, name, vb, n) {
+			okb = false
+		}
+		if oka != okb || (oka && va != vb) {
+			return false
+		}
+	}
+	return true
+}
+
+// rankLoginHeaderFits ranks strict fits differing only in explicit login
+// headers: (a) exact value wins (reserving the exact value against renewed
+// tokens); (b) set-scoped fixed pair (existing pair > free recorded value,
+// with rollback on unserved claim); (c) recorded order with at most one
+// notice per set (header name only, never token values).
+func (h *HTTP) rankLoginHeaderFits(input *req, live destination, fits []*models.Mock, mockDb integrations.MockMemDb, n strictNoise) ([]*models.Mock, func(), func()) {
+	if len(fits) == 0 {
+		return fits, nil, nil
+	}
+	scope := live.host
+	if scope == "" {
+		scope = liveHost(input)
+	}
+	diffsByCand := make([][]models.LoginHeaderDiff, len(fits))
+	anyDiff := false
+	for i, m := range fits {
+		d := loginHeaderDiffsFor(input, m, n)
+		if len(d) > 0 {
+			anyDiff = true
+			diffsByCand[i] = d
+		}
+	}
+	pairs := h.loginHeaderPairsFor(mockDb)
+	if !anyDiff {
+		var rb func()
+		if pairs != nil {
+			if exactHdrs := exactLoginHeadersFor(input, fits[0], n); len(exactHdrs) > 0 {
+				rb = pairs.RecordExact(scope, exactHdrs)
+			}
+		}
+		return fits, rb, nil
+	}
+	if pairs == nil {
+		// Moved heldScope or dry-match answeredOnly: prefer exact-value fits
+		// without mutating any live table or emitting notices.
+		var exact []*models.Mock
+		for i, m := range fits {
+			if len(diffsByCand[i]) == 0 {
+				exact = append(exact, m)
+			}
+		}
+		if len(exact) > 0 {
+			return exact, nil, nil
+		}
+		return fits, nil, nil
+	}
+	indices, tier, rollback := pairs.Reserve(scope, diffsByCand)
+	if len(indices) == 0 {
+		return fits, nil, nil
+	}
+	ranked := make([]*models.Mock, len(indices))
+	for i, idx := range indices {
+		ranked[i] = fits[idx]
+	}
+	if exactHdrs := exactLoginHeadersFor(input, ranked[0], n); len(exactHdrs) > 0 {
+		rollback = chainRollbacks(rollback, pairs.RecordExact(scope, exactHdrs))
+	}
+	var emitNotice func()
+	if tier == models.LoginHeaderTierFallback {
+		headerName := diffsByCand[indices[0]][0].Header
+		emitNotice = func() {
+			if pairs.EmitFallbackNoticeOnce() && h.Logger != nil {
+				h.Logger.Info("http: login header had no free recorded value left; served in recorded order",
+					zap.String("header", headerName))
+			}
+		}
+	}
+	return ranked, rollback, emitNotice
+}
+
+func chainRollbacks(a, b func()) func() {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	default:
+		return func() {
+			b()
+			a()
+		}
+	}
+}
+
+// rankLoginHeaderVarHits applies the exact same login-header ranking to
+// variable-pass hits (variableStage, strictIndexed, keyedStrictRead).
+func (h *HTTP) rankLoginHeaderVarHits(input *req, live destination, hits []*varHit, mockDb integrations.MockMemDb, n strictNoise) ([]*varHit, func(), func()) {
+	if len(hits) == 0 {
+		return hits, nil, nil
+	}
+	mocks := make([]*models.Mock, len(hits))
+	byMock := make(map[*models.Mock]*varHit, len(hits))
+	for i, hit := range hits {
+		mocks[i] = hit.mock
+		byMock[hit.mock] = hit
+	}
+	rankedMocks, rollback, emitNotice := h.rankLoginHeaderFits(input, live, mocks, mockDb, n)
+	chosenRef := rankedMocks[0]
+	out := make([]*varHit, 0, len(rankedMocks))
+	for _, m := range rankedMocks {
+		if sameLoginHeaderValues(m, chosenRef, n) {
+			if hit, ok := byMock[m]; ok {
+				out = append(out, hit)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return hits, rollback, emitNotice
+	}
+	return out, rollback, emitNotice
 }
 
 // nearest is a recording the strict comparison found closest to a call: the

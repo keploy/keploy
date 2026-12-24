@@ -245,7 +245,11 @@ func liveReqToMock(input *req) *models.Mock {
 // assertion shares the underlying models list but not this function — it must
 // compare names exactly, not through a noise map.
 func flakyHeaderNoise() map[string][]string {
-	if provenswitch.ExactMatching() {
+	return flakyHeaderNoiseFor(provenswitch.ExactMatching())
+}
+
+func flakyHeaderNoiseFor(exact bool) map[string][]string {
+	if exact {
 		return models.ProvenFlakyPresenceExcusedHeaderNoise()
 	}
 	return models.FlakyPresenceExcusedHeaderNoise()
@@ -257,7 +261,11 @@ func flakyHeaderNoise() map[string][]string {
 // models.CredentialHeaders leave this list as well so both their presence and
 // values are compared.
 func flakyValueOnlyHeaderNoise() map[string][]string {
-	if provenswitch.ExactMatching() {
+	return flakyValueOnlyHeaderNoiseFor(provenswitch.ExactMatching())
+}
+
+func flakyValueOnlyHeaderNoiseFor(exact bool) map[string][]string {
+	if exact {
 		return models.ProvenFlakyValueOnlyHeaderNoise()
 	}
 	return models.FlakyValueOnlyHeaderNoise()

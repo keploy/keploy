@@ -87,16 +87,24 @@ func TestRunTestSetRunsAChunkedTextPlainJSONTestInItsRecordedOrder(t *testing.T)
 	}
 	if p, ok := windowOf(chunked); !ok {
 		t.Errorf("no mock window was sent for the chunked text/plain JSON test")
-	} else if p.Exact == nil && !p.BeforeTime.Equal(chunked.HTTPResp.Timestamp) {
-		t.Errorf("the chunked text/plain JSON test's mock window ends at %s, %s past its recorded response; want its recorded window",
-			p.BeforeTime.Format(time.RFC3339Nano), p.BeforeTime.Sub(chunked.HTTPResp.Timestamp))
+	} else if p.Exact == nil {
+		if !p.BeforeTime.Equal(chunked.HTTPResp.Timestamp) {
+			t.Errorf("the chunked text/plain JSON test's mock window ends at %s, %s past its recorded response; want its recorded window",
+				p.BeforeTime.Format(time.RFC3339Nano), p.BeforeTime.Sub(chunked.HTTPResp.Timestamp))
+		}
+	} else if !p.AfterTime.IsZero() || !p.BeforeTime.IsZero() {
+		t.Errorf("chunked exact open unexpectedly sent time window [%s, %s]", p.AfterTime, p.BeforeTime)
 	}
 	for _, stream := range []*models.TestCase{ndjson, sse} {
 		if p, ok := windowOf(stream); !ok {
 			t.Errorf("no mock window was sent for the %s stream test", stream.Name)
-		} else if p.Exact == nil && !p.BeforeTime.After(stream.HTTPResp.Timestamp) {
-			t.Errorf("the %s stream test's mock window ends at %s; want a stream's window, past it",
-				stream.Name, p.BeforeTime.Format(time.RFC3339Nano))
+		} else if p.Exact == nil {
+			if !p.BeforeTime.After(stream.HTTPResp.Timestamp) {
+				t.Errorf("the %s stream test's mock window ends at %s; want a stream's window, past it",
+					stream.Name, p.BeforeTime.Format(time.RFC3339Nano))
+			}
+		} else if !p.AfterTime.IsZero() || !p.BeforeTime.IsZero() {
+			t.Errorf("%s exact open unexpectedly sent time window [%s, %s]", stream.Name, p.AfterTime, p.BeforeTime)
 		}
 	}
 

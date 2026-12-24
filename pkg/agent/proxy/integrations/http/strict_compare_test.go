@@ -424,8 +424,8 @@ func TestStrictHasNoFuzzyFallback(t *testing.T) {
 // fields without values.
 func TestStrictMissReportNamesWhatDiffers(t *testing.T) {
 	ct := map[string]string{"Content-Type": "application/json"}
-	rec := recorded("charge", "/charge", map[string]string{"Content-Type": "application/json", "Authorization": "Bearer abcdefgh12345678"}, `{"amount":100,"currency":"USD"}`)
-	live := sent("/charge", map[string]string{"Content-Type": "application/json", "Authorization": "Bearer zzzzzzzz87654321"}, `{"amount":250,"currency":"USD"}`)
+	rec := recorded("charge", "/charge", map[string]string{"Content-Type": "application/json", "X-Client-Secret": "Bearer abcdefgh12345678"}, `{"amount":100,"currency":"USD"}`)
+	live := sent("/charge", map[string]string{"Content-Type": "application/json", "X-Client-Secret": "Bearer zzzzzzzz87654321"}, `{"amount":250,"currency":"USD"}`)
 	_ = ct
 	got, diag := strictMatch(t, live, nil, nil, nil, rec)
 	if got != nil {
@@ -435,11 +435,11 @@ func TestStrictMissReportNamesWhatDiffers(t *testing.T) {
 	if r.ClosestMock != "charge" || r.MatchPhase != models.MatchPhaseStrict {
 		t.Fatalf("report closest %q phase %q", r.ClosestMock, r.MatchPhase)
 	}
-	if strings.Join(r.Differs, ",") != "header.authorization,body.amount" {
+	if strings.Join(r.Differs, ",") != "header.x-client-secret,body.amount" {
 		t.Fatalf("Differs = %v", r.Differs)
 	}
 	for _, d := range r.FieldDiffs {
-		if d.Path == "header.authorization" && (strings.Contains(d.Expected, "abcdefgh") || strings.Contains(d.Actual, "zzzzzzzz")) {
+		if d.Path == "header.x-client-secret" && (strings.Contains(d.Expected, "abcdefgh") || strings.Contains(d.Actual, "zzzzzzzz")) {
 			t.Fatalf("a credential's value reached the report: %+v", d)
 		}
 	}

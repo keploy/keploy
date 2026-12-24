@@ -422,20 +422,17 @@ func (p *clientTestsProxy) ClientTests() bool { return p.reads }
 // that does.
 func TestTheAgentSaysItReadsClientTestsOnlyWhereItDoes(t *testing.T) {
 	for _, tc := range []struct {
-		on    string
 		proxy coreAgent.Proxy
 		want  bool
 	}{
-		{"1", &clientTestsProxy{reads: true}, true},
-		{"0", &clientTestsProxy{reads: true}, false},
-		{"1", &clientTestsProxy{reads: false}, false},
-		{"1", &openerProxy{}, false},
+		{&clientTestsProxy{reads: true}, true},
+		{&clientTestsProxy{reads: false}, false},
+		{&openerProxy{}, false},
 	} {
-		t.Setenv(provenswitch.Env, tc.on)
 		a := newReplayAgent()
 		a.Proxy = tc.proxy
 		if got := a.ReadsClientTests(); got != tc.want {
-			t.Errorf("KEPLOY_PROVEN=%s, %T: %v; want %v", tc.on, tc.proxy, got, tc.want)
+			t.Errorf("%T: %v; want %v", tc.proxy, got, tc.want)
 		}
 	}
 }

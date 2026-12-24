@@ -1,0 +1,1026 @@
+package dynamicval
+
+import (
+	"fmt"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+
+	originBitOutside      uint8 = 1 << 0 // seen in any recorded ANSWER or open test's INBOUND request
+	originBitRecorded     uint8 = 1 << 1 // seen in any recorded mock (request or answer)
+	originBitLegacyShared uint8 = 1 << 2 // legacy AddRecorded(mockName, v) seen in >=2 distinct mockNames
+)
+
+// KnownSet is a compact, hash-only origin index of values seen across a staged
+// test set and an open test's inbound request.
+//
+// Zero raw strings are retained on the heap: every value is normalized
+// (trimmed, ASCII-lowercased, and dashless-canonicalized for UUIDs) and hashed
+// into a 64-bit FNV-1a digest. Calling Freeze compacts the mutable maps into
+// sorted []uint64 slices (8 bytes per distinct hash, zero Go pointers) for
+// immutable, lock-free concurrent reads across the whole staged test set.
+//
+// Origin semantics (one-bit model):
+//   - FromOutside(v): true iff v appeared in ANY recorded answer (count >= 1)
+//     OR in the open test's inbound request. Values seen ONLY in outgoing
+//     requests — even across two or more outgoing calls — do NOT set
+//     FromOutside ("made by the app").
+//   - InRecordedSet(v): true iff v appeared anywhere in the recorded set
+//     (any recorded request or answer, count >= 1), so swapping a live value
+//     to another tenant's or another recorded call's value stays refused.
+//   - Token-answer origin: values extracted from credential/token fields of
+//     recorded answers also record hash(token) -> hash(endpointKey) so callers
+//     can allow rotation from the same token call while refusing cross-tenant
+//     swaps.
+type KnownSet struct {
+	// Mutable build-time tables (guarded by mu; cleared on Freeze to release
+	// map overhead). Once frozen is stored true, all read methods take the
+	// lock-free fast path over the immutable sorted []uint64 slices.
+	mu             sync.RWMutex
+	flags          map[uint64]uint8
+	firstMockHash  map[uint64]uint64
+	tokenEndpoints map[uint64]uint64
+
+	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
+	frozen        atomic.Bool
+	outsideHashes []uint64
+	recordHashes  []uint64
+	sharedHashes  []uint64
+	tokenKeys     []uint64
+	tokenVals     []uint64
+}
+
+// NewKnownSet returns an empty mutable KnownSet.
+func NewKnownSet() *KnownSet {
+	return &KnownSet{
+		flags: make(map[uint64]uint8),
+	}
+}
+
+// Reset clears a mutable KnownSet for reuse across mocks without reallocating
+// its backing maps. No-op on nil or frozen sets.
+func (s *KnownSet) Reset() {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	s.mu.Lock()
+	clear(s.flags)
+	clear(s.firstMockHash)
+	clear(s.tokenEndpoints)
+	s.mu.Unlock()
+}
+
+// MergeMockOrigin merges a single mock's request hashes (reqSet) and response
+// hashes (respSet) into s. Every value in reqSet or respSet is marked
+// InRecordedSet (originBitRecorded). A value in respSet is marked FromOutside
+// (originBitOutside) and keeps its token-endpoint origin ONLY when it did NOT
+// already appear in that same mock's own request (reqSet): a dependency
+// echoing an app-minted UUID, X-Request-Id, Idempotency-Key, or INSERT
+// RETURNING value back in the same call does not flip that value to outside
+// origin. If another mock's response (where it was not in that mock's request)
+// or the inbound test request introduced it, FromOutside stays true.
+func (s *KnownSet) MergeMockOrigin(reqSet, respSet *KnownSet) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frozen.Load() {
+		return
+	}
+	if s.flags == nil {
+		s.flags = make(map[uint64]uint8)
+	}
+	var reqFlags map[uint64]uint8
+	if reqSet != nil {
+		reqSet.mu.RLock()
+		reqFlags = reqSet.flags
+		for h := range reqFlags {
+			s.flags[h] |= originBitRecorded
+		}
+	}
+	if respSet != nil {
+		respSet.mu.RLock()
+		for h, f := range respSet.flags {
+			if _, echoed := reqFlags[h]; echoed {
+				s.flags[h] |= originBitRecorded
+			} else {
+				s.flags[h] |= f
+			}
+		}
+		if len(respSet.tokenEndpoints) > 0 {
+			if s.tokenEndpoints == nil {
+				s.tokenEndpoints = make(map[uint64]uint64, len(respSet.tokenEndpoints))
+			}
+			for tokH, epH := range respSet.tokenEndpoints {
+				if _, echoed := reqFlags[tokH]; echoed {
+					continue
+				}
+				if prev, exists := s.tokenEndpoints[tokH]; !exists {
+					s.tokenEndpoints[tokH] = epH
+				} else if prev != epH {
+					s.tokenEndpoints[tokH] = 0
+				}
+			}
+		}
+		respSet.mu.RUnlock()
+	}
+	if reqSet != nil {
+		reqSet.mu.RUnlock()
+	}
+}
+
+// Freeze compacts the KnownSet into sorted, pointer-free []uint64 slices and
+// releases the build-time maps. Once frozen, all read methods are lock-free
+// and safe for concurrent use without synchronization.
+func (s *KnownSet) Freeze() {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frozen.Load() {
+		return
+	}
+	var outside, recorded, shared []uint64
+	for h, f := range s.flags {
+		if f&originBitOutside != 0 {
+			outside = append(outside, h)
+		}
+		if f&originBitRecorded != 0 {
+			recorded = append(recorded, h)
+		}
+		if f&originBitLegacyShared != 0 {
+			shared = append(shared, h)
+		}
+	}
+	slices.Sort(outside)
+	slices.Sort(recorded)
+	slices.Sort(shared)
+	s.outsideHashes = outside
+	s.recordHashes = recorded
+	s.sharedHashes = shared
+
+	if len(s.tokenEndpoints) > 0 {
+		type kv struct{ k, v uint64 }
+		pairs := make([]kv, 0, len(s.tokenEndpoints))
+		for k, v := range s.tokenEndpoints {
+			pairs = append(pairs, kv{k: k, v: v})
+		}
+		slices.SortFunc(pairs, func(a, b kv) int {
+			if a.k < b.k {
+				return -1
+			}
+			if a.k > b.k {
+				return 1
+			}
+			return 0
+		})
+		s.tokenKeys = make([]uint64, len(pairs))
+		s.tokenVals = make([]uint64, len(pairs))
+		for i, p := range pairs {
+			s.tokenKeys[i] = p.k
+			s.tokenVals[i] = p.v
+		}
+	}
+
+	s.flags = nil
+	s.firstMockHash = nil
+	s.tokenEndpoints = nil
+	s.frozen.Store(true)
+}
+
+// HashCount returns the number of distinct hashes in the fromOutside and
+// inRecordedSet tables.
+func (s *KnownSet) HashCount() (outside, recorded int) {
+	if s == nil {
+		return 0, 0
+	}
+	if s.frozen.Load() {
+		return len(s.outsideHashes), len(s.recordHashes)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return len(s.outsideHashes), len(s.recordHashes)
+	}
+	for _, f := range s.flags {
+		if f&originBitOutside != 0 {
+			outside++
+		}
+		if f&originBitRecorded != 0 {
+			recorded++
+		}
+	}
+	return outside, recorded
+}
+
+func (s *KnownSet) addBit(v string, bit uint8) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.flags == nil {
+			s.flags = make(map[uint64]uint8)
+		}
+		s.flags[h] |= bit
+		if hasCanon {
+			s.flags[canonical] |= bit
+		}
+	}
+	s.mu.Unlock()
+}
+
+// Add marks v as a known outside/inbound value (always refused as dynamic).
+func (s *KnownSet) Add(v string) {
+	s.AddInbound(v)
+}
+
+// AddInbound marks v as originating from the open test's inbound request.
+func (s *KnownSet) AddInbound(v string) {
+	s.addBit(v, originBitOutside)
+}
+
+// AddAnswer marks v as originating from a recorded dependency answer (response
+// body, header, DB row, broker message, etc.). Sets both FromOutside and
+// InRecordedSet even on a single occurrence.
+func (s *KnownSet) AddAnswer(v string) {
+	s.addBit(v, originBitOutside|originBitRecorded)
+}
+
+// AddRequest marks v as appearing in a recorded outgoing request. Sets
+// InRecordedSet ONLY (never FromOutside), so app-minted values sent in two or
+// more outgoing calls are not misclassified as coming from outside.
+func (s *KnownSet) AddRequest(v string) {
+	s.addBit(v, originBitRecorded)
+}
+
+// AddOutgoingRequest is an alias of AddRequest marking v as appearing in a
+// recorded outgoing request (InRecordedSet only, never FromOutside).
+func (s *KnownSet) AddOutgoingRequest(v string) {
+	s.AddRequest(v)
+}
+
+// AddAnswerScalar marks a standalone scalar value (e.g. a response header or
+// decoded SQL/Mongo cell) in FromOutside and InRecordedSet, skipping short
+// scalars (< 6 bytes), over-long values, and recording timestamps/dates so
+// response Date headers and SQL date columns never poison timestamp matching.
+func (s *KnownSet) AddAnswerScalar(v string) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen || isTimestampOrDateScalar(trimmed) {
+		return
+	}
+	s.AddAnswer(trimmed)
+}
+
+// AddRequestScalar marks a standalone outgoing request scalar in InRecordedSet
+// only, skipping short scalars (< 6 bytes), over-long values, and timestamps.
+func (s *KnownSet) AddRequestScalar(v string) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	trimmed := trimASCIIWhitespace(v)
+	if len(trimmed) < 6 || len(trimmed) > MaxJWTLen || isTimestampOrDateScalar(trimmed) {
+		return
+	}
+	s.AddRequest(trimmed)
+}
+
+// MergeOutsideFrom merges all FromOutside hashes from other into mutable s
+// without retaining raw strings.
+func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
+	if s == nil || s.frozen.Load() || other == nil {
+		return
+	}
+	var src []uint64
+	if other.frozen.Load() {
+		src = other.outsideHashes
+	} else {
+		other.mu.RLock()
+		if other.frozen.Load() {
+			src = other.outsideHashes
+		} else {
+			src = make([]uint64, 0, len(other.flags))
+			for h, f := range other.flags {
+				if f&originBitOutside != 0 {
+					src = append(src, h)
+				}
+			}
+		}
+		other.mu.RUnlock()
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.flags == nil {
+			s.flags = make(map[uint64]uint8, len(src))
+		}
+		for _, h := range src {
+			s.flags[h] |= originBitOutside
+		}
+	}
+	s.mu.Unlock()
+}
+
+// AddTokenAnswer records that token appeared in a credential/token field of a
+// recorded answer from endpointKey (e.g. "POST:auth.example.com:/oauth/token").
+// Also marks token in both FromOutside and InRecordedSet.
+func (s *KnownSet) AddTokenAnswer(endpointKey, token string) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(token)
+	if !ok {
+		return
+	}
+	eh, _, _, okE := hashKnownValue(endpointKey)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frozen.Load() {
+		return
+	}
+	if s.flags == nil {
+		s.flags = make(map[uint64]uint8)
+	}
+	s.flags[h] |= originBitOutside | originBitRecorded
+	if hasCanon {
+		s.flags[canonical] |= originBitOutside | originBitRecorded
+	}
+	if !okE {
+		return
+	}
+	if s.tokenEndpoints == nil {
+		s.tokenEndpoints = make(map[uint64]uint64)
+	}
+	s.tokenEndpoints[h] = eh
+	if hasCanon {
+		s.tokenEndpoints[canonical] = eh
+	}
+}
+
+// AddRecorded records that value v appeared in recorded mock mockName.
+// Retained for compatibility with the frozen KnownSet API: marks v in
+// InRecordedSet, and if two distinct mockNames record v on a mutable set,
+// also marks it for ContainsSharedOrInbound. Staging origin indexing uses
+// AddAnswer / AddRequest directly so outgoing-only reuse never sets FromOutside.
+func (s *KnownSet) AddRecorded(mockName, v string) {
+	if s == nil || s.frozen.Load() {
+		return
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return
+	}
+	var mh uint64
+	if mockName != "" {
+		mh = hashStringASCIIFold(mockName)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frozen.Load() {
+		return
+	}
+	if s.flags == nil {
+		s.flags = make(map[uint64]uint8)
+	}
+	recordOne := func(th uint64) {
+		s.flags[th] |= originBitRecorded
+		if mockName == "" {
+			s.flags[th] |= originBitLegacyShared
+			return
+		}
+		if s.firstMockHash == nil {
+			s.firstMockHash = make(map[uint64]uint64)
+		}
+		if prev, seen := s.firstMockHash[th]; !seen {
+			s.firstMockHash[th] = mh
+		} else if prev != mh {
+			s.flags[th] |= originBitLegacyShared
+		}
+	}
+	recordOne(h)
+	if hasCanon {
+		recordOne(canonical)
+	}
+}
+
+// AddTokensFromText extracts structured/opaque tokens from text and adds them
+// as known outside/inbound values.
+func (s *KnownSet) AddTokensFromText(text string) {
+	s.AddInboundTokensFromText(text)
+}
+
+// AddInboundTokensFromText extracts tokens from inbound request text (URL,
+// headers, body) and marks them as FromOutside.
+func (s *KnownSet) AddInboundTokensFromText(text string) {
+	if s == nil || s.frozen.Load() || text == "" {
+		return
+	}
+	extractKnownTokens(text, false, func(tok string) {
+		s.AddInbound(tok)
+	})
+}
+
+// AddAnswerTokensFromText extracts tokens from recorded answer text (response
+// bodies, headers, DB rows, broker messages) with no size cap and marks them
+// in both FromOutside and InRecordedSet.
+func (s *KnownSet) AddAnswerTokensFromText(text string) {
+	if s == nil || s.frozen.Load() || text == "" {
+		return
+	}
+	extractKnownTokens(text, true, func(tok string) {
+		s.AddAnswer(tok)
+	})
+}
+
+// AddRequestTokensFromText extracts tokens from recorded outgoing request text
+// with no size cap and marks them in InRecordedSet only (never FromOutside).
+func (s *KnownSet) AddRequestTokensFromText(text string) {
+	if s == nil || s.frozen.Load() || text == "" {
+		return
+	}
+	extractKnownTokens(text, true, func(tok string) {
+		s.AddRequest(tok)
+	})
+}
+
+// AddOutgoingRequestTokensFromText is an alias of AddRequestTokensFromText.
+func (s *KnownSet) AddOutgoingRequestTokensFromText(text string) {
+	s.AddRequestTokensFromText(text)
+}
+
+// AddRecordedTokensFromText extracts tokens from recorded mock text and adds
+// them via AddRecorded(mockName, tok).
+func (s *KnownSet) AddRecordedTokensFromText(mockName, text string) {
+	if s == nil || s.frozen.Load() || text == "" {
+		return
+	}
+	extractKnownTokens(text, true, func(tok string) {
+		s.AddRecorded(mockName, tok)
+	})
+}
+
+// FromOutside reports whether v (or its canonical dashless UUID form) appeared
+// in any recorded answer or in the open test's inbound request.
+func (s *KnownSet) FromOutside(v string) bool {
+	if s == nil {
+		return false
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
+	}
+	if s.frozen.Load() {
+		if containsSortedUint64(s.outsideHashes, h) {
+			return true
+		}
+		return hasCanon && containsSortedUint64(s.outsideHashes, canonical)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if containsSortedUint64(s.outsideHashes, h) {
+			return true
+		}
+		return hasCanon && containsSortedUint64(s.outsideHashes, canonical)
+	}
+	if s.flags[h]&originBitOutside != 0 {
+		return true
+	}
+	return hasCanon && s.flags[canonical]&originBitOutside != 0
+}
+
+// InRecordedSet reports whether v (or its canonical dashless UUID form)
+// appeared in any recorded mock (request or answer, count >= 1).
+func (s *KnownSet) InRecordedSet(v string) bool {
+	if s == nil {
+		return false
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
+	}
+	if s.frozen.Load() {
+		if containsSortedUint64(s.recordHashes, h) {
+			return true
+		}
+		return hasCanon && containsSortedUint64(s.recordHashes, canonical)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if containsSortedUint64(s.recordHashes, h) {
+			return true
+		}
+		return hasCanon && containsSortedUint64(s.recordHashes, canonical)
+	}
+	if s.flags[h]&originBitRecorded != 0 {
+		return true
+	}
+	return hasCanon && s.flags[canonical]&originBitRecorded != 0
+}
+
+func (s *KnownSet) tokenEndpointOf(v string) (uint64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return 0, false
+	}
+	if s.frozen.Load() {
+		if idx, found := slices.BinarySearch(s.tokenKeys, h); found {
+			return s.tokenVals[idx], true
+		}
+		if hasCanon {
+			if idx, found := slices.BinarySearch(s.tokenKeys, canonical); found {
+				return s.tokenVals[idx], true
+			}
+		}
+		return 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if idx, found := slices.BinarySearch(s.tokenKeys, h); found {
+			return s.tokenVals[idx], true
+		}
+		if hasCanon {
+			if idx, found := slices.BinarySearch(s.tokenKeys, canonical); found {
+				return s.tokenVals[idx], true
+			}
+		}
+		return 0, false
+	}
+	if ep, found := s.tokenEndpoints[h]; found {
+		return ep, true
+	}
+	if hasCanon {
+		if ep, found := s.tokenEndpoints[canonical]; found {
+			return ep, true
+		}
+	}
+	return 0, false
+}
+
+// FromTokenAnswer reports whether v was seen in a credential/token field of a
+// recorded answer.
+func (s *KnownSet) FromTokenAnswer(v string) bool {
+	_, ok := s.tokenEndpointOf(v)
+	return ok
+}
+
+// SameTokenAnswerOrigin reports whether recVal came from a recorded token
+// answer and liveVal either came from a recorded token answer of the exact
+// same endpoint or is a freshly issued token not recorded elsewhere.
+func (s *KnownSet) SameTokenAnswerOrigin(recVal, liveVal string) bool {
+	if s == nil {
+		return false
+	}
+	recEP, ok := s.tokenEndpointOf(recVal)
+	if !ok {
+		return false
+	}
+	if liveEP, okLive := s.tokenEndpointOf(liveVal); okLive {
+		return liveEP == recEP
+	}
+	// If liveVal appeared anywhere else in the recorded set (e.g., another
+	// tenant's static key or another token endpoint's token), refuse.
+	return !s.InRecordedSet(liveVal)
+}
+
+// Contains reports whether v is known via FromOutside or legacy multi-mock
+// AddRecorded (alias of ContainsSharedOrInbound).
+func (s *KnownSet) Contains(v string) bool {
+	return s.ContainsSharedOrInbound(v)
+}
+
+// ContainsAny reports whether v appears anywhere in the KnownSet (inbound,
+// recorded answer, or recorded request).
+func (s *KnownSet) ContainsAny(v string) bool {
+	if s == nil {
+		return false
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
+	}
+	if s.frozen.Load() {
+		if containsSortedUint64(s.recordHashes, h) || containsSortedUint64(s.outsideHashes, h) {
+			return true
+		}
+		return hasCanon && (containsSortedUint64(s.recordHashes, canonical) || containsSortedUint64(s.outsideHashes, canonical))
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if containsSortedUint64(s.recordHashes, h) || containsSortedUint64(s.outsideHashes, h) {
+			return true
+		}
+		return hasCanon && (containsSortedUint64(s.recordHashes, canonical) || containsSortedUint64(s.outsideHashes, canonical))
+	}
+	if s.flags[h] != 0 {
+		return true
+	}
+	return hasCanon && s.flags[canonical] != 0
+}
+
+// ContainsSharedOrInbound reports whether v came from outside (any recorded
+// answer or inbound request) or, for legacy mutable AddRecorded callers, was
+// seen across two or more distinct recorded mocks.
+func (s *KnownSet) ContainsSharedOrInbound(v string) bool {
+	if s == nil {
+		return false
+	}
+	if s.FromOutside(v) {
+		return true
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
+	}
+	if s.frozen.Load() {
+		if containsSortedUint64(s.sharedHashes, h) {
+			return true
+		}
+		return hasCanon && containsSortedUint64(s.sharedHashes, canonical)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if containsSortedUint64(s.sharedHashes, h) {
+			return true
+		}
+		return hasCanon && containsSortedUint64(s.sharedHashes, canonical)
+	}
+	if s.flags[h]&originBitLegacyShared != 0 {
+		return true
+	}
+	return hasCanon && s.flags[canonical]&originBitLegacyShared != 0
+}
+
+// Len returns the number of distinct values tracked in KnownSet.
+func (s *KnownSet) Len() int {
+	if s == nil {
+		return 0
+	}
+	mergeCount := func() int {
+		a, b := s.outsideHashes, s.recordHashes
+		i, j, n := 0, 0, 0
+		for i < len(a) && j < len(b) {
+			switch {
+			case a[i] < b[j]:
+				n++
+				i++
+			case b[j] < a[i]:
+				n++
+				j++
+			default:
+				n++
+				i++
+				j++
+			}
+		}
+		return n + (len(a) - i) + (len(b) - j)
+	}
+	if s.frozen.Load() {
+		return mergeCount()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return mergeCount()
+	}
+	return len(s.flags)
+}
+
+func containsSortedUint64(sorted []uint64, target uint64) bool {
+	_, found := slices.BinarySearch(sorted, target)
+	return found
+}
+
+// hashKnownValue trims ASCII whitespace, computes the lowercase FNV-1a 64-bit
+// hash with zero allocations, and also returns a canonical dashless 32-hex
+// hash when the trimmed value is a 36-char dashed UUID (8-4-4-4-12).
+func hashKnownValue(v string) (h uint64, canonical uint64, hasCanon bool, ok bool) {
+	start, end := 0, len(v)
+	for start < end && isASCIIWhitespace(v[start]) {
+		start++
+	}
+	for end > start && isASCIIWhitespace(v[end-1]) {
+		end--
+	}
+	if start >= end {
+		return 0, 0, false, false
+	}
+	trimmed := v[start:end]
+	h = hashStringASCIIFold(trimmed)
+	if len(trimmed) == 36 && trimmed[8] == '-' && trimmed[13] == '-' && trimmed[18] == '-' && trimmed[23] == '-' {
+		ch, valid := hashDashedUUIDCanonical(trimmed)
+		if valid && ch != h {
+			return h, ch, true, true
+		}
+	}
+	return h, 0, false, true
+}
+
+func hashStringASCIIFold(s string) uint64 {
+	h := fnvOffset64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		h ^= uint64(c)
+		h *= fnvPrime64
+	}
+	return h
+}
+
+func hashDashedUUIDCanonical(s string) (uint64, bool) {
+	h := fnvOffset64
+	for i := 0; i < len(s); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if c >= 'A' && c <= 'F' {
+			c += 'a' - 'A'
+		}
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return 0, false
+		}
+		h ^= uint64(c)
+		h *= fnvPrime64
+	}
+	return h, true
+}
+
+func isASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func isTokenSplitByte(c byte) bool {
+	if c < 0x20 || c >= 0x7f {
+		return true
+	}
+	switch c {
+	case ' ', '"', '\'', ',', ';', '{', '}', '[', ']', '(', ')', '?', '&', '=', '<', '>':
+		return true
+	}
+	return false
+}
+
+// isFollowedByTimeOfDay reports whether text[pos:] begins with " HH:MM:SS"
+// (e.g. a SQL/Python space-separated datetime "2026-12-23 10:00:00"), so we
+// do NOT split the date prefix off as a standalone known plain date that would
+// poison same-day "today" matching across multiple recorded mocks.
+func isFollowedByTimeOfDay(text string, pos int) bool {
+	if pos+9 > len(text) || text[pos] != ' ' {
+		return false
+	}
+	t := text[pos+1 : pos+9]
+	return t[0] >= '0' && t[0] <= '9' &&
+		t[1] >= '0' && t[1] <= '9' &&
+		t[2] == ':' &&
+		t[3] >= '0' && t[3] <= '9' &&
+		t[4] >= '0' && t[4] <= '9' &&
+		t[5] == ':' &&
+		t[6] >= '0' && t[6] <= '9' &&
+		t[7] >= '0' && t[7] <= '9'
+}
+
+func trimASCIIWhitespace(v string) string {
+	start, end := 0, len(v)
+	for start < end && isASCIIWhitespace(v[start]) {
+		start++
+	}
+	for end > start && isASCIIWhitespace(v[end-1]) {
+		end--
+	}
+	return v[start:end]
+}
+
+func isASCIIHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isJSONEscapeSplit(text string, pos int) (int, bool) {
+	if text[pos] != '\\' {
+		return 0, false
+	}
+	if pos+1 < len(text) {
+		switch text[pos+1] {
+		case '"', '\\', '/', 'n', 'r', 't', 'b', 'f':
+			return 2, true
+		case 'u':
+			if pos+5 < len(text) &&
+				isASCIIHexByte(text[pos+2]) && isASCIIHexByte(text[pos+3]) &&
+				isASCIIHexByte(text[pos+4]) && isASCIIHexByte(text[pos+5]) {
+				return 6, true
+			}
+		}
+	}
+	return 1, true
+}
+
+// extractKnownTokens splits text on structural delimiters (with NO 64 KiB cap)
+// and emits full tokens plus embedded segments split by '/', ':', '_', '-', '.'
+// so UUIDs, ObjectIDs, ULIDs, KSUIDs, hex IDs, percent-encoded tokens, and
+// nested JSON-in-JSON payloads are captured in one streaming pass.
+func extractKnownTokens(text string, skipTimestamps bool, emit func(tok string)) {
+	i := 0
+	n := len(text)
+	for i < n {
+		for i < n {
+			if step, esc := isJSONEscapeSplit(text, i); esc {
+				i += step
+				continue
+			}
+			if isTokenSplitByte(text[i]) {
+				i++
+				continue
+			}
+			break
+		}
+		start := i
+		for i < n && !isTokenSplitByte(text[i]) && text[i] != '\\' {
+			i++
+		}
+		if i <= start {
+			continue
+		}
+		tok := strings.TrimLeft(text[start:i], ":")
+		// Preserve space-separated SQL/Python datetimes as a single token so
+		// recording-day timestamps don't emit bare "YYYY-MM-DD" into KnownSet,
+		// while still indexing the full datetime for inbound text (!skipTimestamps).
+		if isPlainDate(tok) && isFollowedByTimeOfDay(text, i) {
+			i++ // consume space
+			for i < n && !isTokenSplitByte(text[i]) && text[i] != '\\' {
+				i++
+			}
+			if !skipTimestamps {
+				emit(text[start:i])
+			}
+			continue
+		}
+		emitSingleToken(tok, skipTimestamps, emit)
+		if strings.IndexByte(tok, '%') >= 0 {
+			if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok {
+				emitSingleToken(decoded, skipTimestamps, emit)
+			}
+		}
+	}
+}
+
+func emitSingleToken(tok string, skipTimestamps bool, emit func(tok string)) {
+	if len(tok) < 6 || len(tok) > MaxJWTLen {
+		return
+	}
+	if skipTimestamps && isTimestampOrDateToken(tok) {
+		return
+	}
+	emit(tok)
+	emitEmbeddedSegments(tok, skipTimestamps, emit)
+}
+
+func isTimestampOrDateToken(tok string) bool {
+	if isPlainDate(tok) {
+		return true
+	}
+	_, fmtKind := parseTimestamp(tok, time.UTC)
+	// Never skip 19-digit Unix nanoseconds from recorded KnownSet indexing:
+	// two sequential mocks never collide at the exact same nanosecond, whereas
+	// 19-digit numbers collide with the entire Twitter/Discord/Instagram
+	// Snowflake ID space (Rule 1).
+	return fmtKind != tsFormatNone && fmtKind != tsFormatUnixNano
+}
+
+func isTimestampOrDateScalar(s string) bool {
+	if isTimestampOrDateToken(s) {
+		return true
+	}
+	// Space-separated SQL/Python datetimes ("2026-12-23 10:00:00",
+	// "2026-12-23 10:00:00.123456+00", etc.).
+	if len(s) >= 19 && isPlainDate(s[:10]) && (s[10] == ' ' || s[10] == 'T') && isFollowedByTimeOfDay(" "+s[11:], 0) {
+		return true
+	}
+	// Standard HTTP date headers (RFC1123 / RFC1123Z / RFC850 / ANSIC).
+	if len(s) >= 24 && len(s) <= 40 {
+		for _, layout := range [4]string{time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC} {
+			if _, err := time.Parse(layout, s); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func emitEmbeddedSegments(tok string, skipTimestamps bool, emit func(tok string)) {
+	if strings.IndexByte(tok, '/') >= 0 {
+		start := 0
+		for i := 0; i <= len(tok); i++ {
+			if i == len(tok) || tok[i] == '/' {
+				seg := tok[start:i]
+				if len(seg) >= 6 {
+					if !skipTimestamps || !isTimestampOrDateToken(seg) {
+						emit(seg)
+					}
+					emitPrefixSuffixInner(seg, skipTimestamps, emit)
+				}
+				start = i + 1
+			}
+		}
+		return
+	}
+	emitPrefixSuffixInner(tok, skipTimestamps, emit)
+}
+
+func emitPrefixSuffixInner(seg string, skipTimestamps bool, emit func(tok string)) {
+	// Collect delimiter positions so we capture single-sided wrappers
+	// ("cust_<uuid>", "<uuid>.json") AND two-sided wrappers without '/'
+	// ("cust_<uuid>.json", "req-<oid>-v1").
+	var delims [32]int
+	n := 0
+	for i := 0; i < len(seg) && n < len(delims); i++ {
+		c := seg[i]
+		if c == ':' || c == '_' || c == '-' || c == '.' {
+			delims[n] = i
+			n++
+		}
+	}
+	if n == 0 {
+		return
+	}
+	emitIfID := func(sub string) {
+		if len(sub) < 10 {
+			return
+		}
+		if isBareStructuredID(sub) || (!skipTimestamps && isPlainDate(sub)) {
+			emit(sub)
+		}
+	}
+	for a := 0; a < n; a++ {
+		idx := delims[a]
+		emitIfID(seg[:idx])
+		emitIfID(seg[idx+1:])
+		for b := a + 1; b < n; b++ {
+			emitIfID(seg[idx+1 : delims[b]])
+		}
+	}
+}
+
+// RefusalMessage returns a standardized diagnostic naming field and telling the
+// user how to mark it as changing in keploy.yml when dynamicval refuses a diff.
+func RefusalMessage(field string) string {
+	field = strings.TrimSpace(field)
+	if field == "" {
+		return "value changed and does not match any safe per-run dynamic class; if it intentionally changes on every run, add the field under noise in keploy.yml"
+	}
+	return fmt.Sprintf("field %q changed and does not match any safe per-run dynamic class; if it intentionally changes on every run, add %q under noise in keploy.yml", field, field)
+}
+
+func previewValue(v string) string {
+	const maxLen = 64
+	if len(v) <= maxLen {
+		return v
+	}
+	return v[:maxLen-3] + "..."
+}
+
+// RefusalMessageWithValues formats a standardized refusal diagnostic naming
+// field and bounded previews of both recorded and live values.
+func RefusalMessageWithValues(field, recVal, liveVal string) string {
+	field = strings.TrimSpace(field)
+	rv := previewValue(recVal)
+	lv := previewValue(liveVal)
+	if field == "" {
+		return fmt.Sprintf("value changed (recorded %q, live %q) and does not match any safe per-run dynamic class; if it intentionally changes on every run, add the field under noise in keploy.yml", rv, lv)
+	}
+	return fmt.Sprintf("field %q changed (recorded %q, live %q) and does not match any safe per-run dynamic class; if it intentionally changes on every run, add %q under noise in keploy.yml", field, rv, lv, field)
+}
+
+func knownRefusalMessageWithValues(field, recVal, liveVal string) string {
+	field = strings.TrimSpace(field)
+	rv := previewValue(recVal)
+	lv := previewValue(liveVal)
+	if field == "" {
+		return fmt.Sprintf("value (recorded %q, live %q) matches a known value from the recorded set or inbound request and is treated as exact; if it intentionally changes on every run, add the field under noise in keploy.yml", rv, lv)
+	}
+	return fmt.Sprintf("field %q (recorded %q, live %q) matches a known value from the recorded set or inbound request and is treated as exact; if it intentionally changes on every run, add %q under noise in keploy.yml", field, rv, lv, field)
+}

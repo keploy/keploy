@@ -3,7 +3,9 @@ package replay
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -26,8 +28,9 @@ func (r *Replayer) assertTestMocks() bool {
 
 // mocksCanFailTests reports whether mock/dependency differences themselves can
 // fail a test in this run (strict / proven / assert-dependencies /
-// schema-noise-strict mode). In default mode the verdict is the app's response
-// diff, never an outgoing payload diff.
+// schema-noise-strict mode). In default mode response-only failures keep
+// neutral response-diff wording unless a test actually failed with
+// models.CallUnmatched (see anyCallUnmatchedFailure in replay.go).
 func (r *Replayer) mocksCanFailTests() bool {
 	return provenswitch.On() || r.config.Test.AssertDependencies || r.config.Test.NoiseStrict()
 }
@@ -126,22 +129,938 @@ func failTestsWithMisses(results []models.TestResult) []string {
 }
 
 // hasRecordedValueMismatch reports whether calls contains a data-plane miss
-// refused because a recorded counterpart differed in a real value. An
-// unrecorded call with no recorded counterpart (empty ClosestMock, another
-// route, no mocks, or out-of-scope destination) stays as in v3.13.23 when the
-// application swallows the 502.
+// refused because a recorded counterpart differed in a real value.
 func hasRecordedValueMismatch(calls []models.UnmatchedCall) bool {
+	return recordedValueMismatchCount(calls) > 0
+}
+
+// recordedValueMismatchCount counts data-plane misses where a call has a
+// single, unambiguous recorded counterpart and an unexcused value differs in
+// it.
+//
+// Everything unclear stays as a report notice without failing a response-
+// matched test:
+//   - no counterpart (empty ClosestMock, ClosestOnAnotherRoute, NotOwned,
+//     no_mocks / no_schema_candidates / no_request, out-of-scope destination),
+//   - ambiguous/shared counterpart (Concurrent != nil),
+//   - extra/repeated/outside-test calls (MissExtraCall, MissOutsideTest,
+//     Repeat != nil, MatchPhaseExhausted),
+//   - protocol/decode error (MatchPhaseProtoError),
+//   - truncated diff list (len(FieldDiffs) >= 25 report cap),
+//   - empty field-diff evidence (no FieldDiffs and no Differs on non-variable
+//     phases), or
+//   - query/filter/key part asking for a different entity (not merely a
+//     changing clock/timestamp or tracked variable).
+func recordedValueMismatchCount(calls []models.UnmatchedCall) int {
+	n := 0
 	for _, c := range dataPlaneCalls(calls) {
-		if c.ClosestMock == "" || c.ClosestOnAnotherRoute {
+		if c.ClosestMock == "" || c.ClosestOnAnotherRoute || c.NotOwned || c.Concurrent != nil {
 			continue
 		}
-		if c.MatchPhase == models.MatchPhaseNoMocks || c.MatchPhase == models.MatchPhaseNoRequest {
+		if c.Kind == models.MissOutsideTest || c.Kind == models.MissExtraCall || c.Repeat != nil {
 			continue
 		}
 		if c.DestinationScope == models.DestinationScopeNotInComparedSet {
 			continue
 		}
+		switch c.MatchPhase {
+		case models.MatchPhaseVariable:
+			// The parser's variable stage already identified the single
+			// recorded counterpart and proved a tracked variable failed.
+			n++
+			continue
+		case models.MatchPhaseBody, models.MatchPhaseStrict:
+		default:
+			// no_mocks, no_schema_candidates, no_match (exhausted),
+			// protocol_error, no_request, or unspecified phase -> unclear.
+			continue
+		}
+		// Truncated FieldDiffs (report cap maxFieldDiffs = 25) or empty
+		// field-diff evidence -> unclear, keep as notice without failing.
+		if len(c.FieldDiffs) >= 25 || (len(c.FieldDiffs) == 0 && len(c.Differs) == 0) {
+			continue
+		}
+		if !hasUnexcusedCounterpartValueDiff(c) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// isMongoInsertCall reports whether c is a MongoDB insert command, which has
+// no query/selector part (OP_MSG Type 1 document sequences carry inserted
+// documents under body.docs.msgs.<idx>.*, so fields named "filter" or "q"
+// there are write payload fields, not query filters).
+func isMongoInsertCall(c models.UnmatchedCall) bool {
+	if !strings.Contains(strings.ToLower(c.Protocol), "mongo") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Command), "insert") {
 		return true
+	}
+	s := strings.ToLower(strings.TrimSpace(c.ActualSummary))
+	return s == "insert" || strings.HasPrefix(s, "insert ") || strings.HasPrefix(s, "op_msg insert ")
+}
+
+// hasUnexcusedCounterpartValueDiff reports whether c's differing fields prove
+// an unexcused non-changing value difference on the same counterpart:
+//   - returns false if any query/filter/selector/target path differs in a
+//     non-changing entity value (asking for a different entity or target),
+//   - returns false if EVERY differing field is only a changing timestamp/clock
+//     or variable place (e.g. an older recording with pure query/filter clock
+//     drift and zero payload diffs), or if an HTTP call differs solely in
+//     request headers with zero body differences.
+func hasUnexcusedCounterpartValueDiff(c models.UnmatchedCall) bool {
+	if len(c.FieldDiffs) == 0 && len(c.Differs) == 0 {
+		return false
+	}
+	mongoInsert := isMongoInsertCall(c)
+	sqlRead := isSQLReadQueryCall(c)
+	isHTTP := strings.Contains(strings.ToLower(strings.TrimSpace(c.Protocol)), "http")
+	// Separate exact/unwrapped/bracket-collapsed keys from lossy "{}"-holed
+	// models.FieldShape keys so concrete sibling keys (e.g. query.org_1 vs
+	// query.ts_1) never collide through a shared "{}" hole.
+	var clockExact, clockShaped map[string]bool
+	for _, fr := range c.FieldReasons {
+		why := strings.ToLower(fr.Why)
+		if strings.Contains(why, "clock") || strings.Contains(why, "learned as a time") {
+			exact, shaped := splitDiffPathKeys(fr.Field)
+			for _, k := range exact {
+				if clockExact == nil {
+					clockExact = make(map[string]bool, len(c.FieldReasons)*2)
+				}
+				clockExact[k] = true
+			}
+			for _, k := range shaped {
+				if clockShaped == nil {
+					clockShaped = make(map[string]bool, len(c.FieldReasons)*2)
+				}
+				clockShaped[k] = true
+			}
+		}
+	}
+	var varExact, varShaped map[string]bool
+	for _, vp := range c.VariablePlaces {
+		exact, shaped := splitDiffPathKeys(vp)
+		for _, k := range exact {
+			if varExact == nil {
+				varExact = make(map[string]bool, len(c.VariablePlaces)*2)
+			}
+			varExact[k] = true
+		}
+		for _, k := range shaped {
+			if varShaped == nil {
+				varShaped = make(map[string]bool, len(c.VariablePlaces)*2)
+			}
+			varShaped[k] = true
+		}
+	}
+
+	seenExact := make(map[string]struct{}, len(c.FieldDiffs)*3)
+	seenShaped := make(map[string]struct{}, len(c.FieldDiffs)*2)
+	hasNonChangingValueDiff := false
+
+	checkField := func(rawPath, norm string, d *models.MockFieldDiff) bool {
+		if norm == "" {
+			return true
+		}
+		if isHTTP && isHTTPHeaderDiffPath(norm) {
+			return true
+		}
+		isQuery := isQueryPartPath(c.Protocol, norm)
+		if !isQuery && sqlRead && isSQLParamOrLiteralPath(norm) {
+			isQuery = true
+		}
+		if !isQuery && isRedisFieldAddressedCall(c) && isRedisSecondArgPath(norm) {
+			isQuery = true
+		}
+		if mongoInsert && isQuery && !isMongoTargetPath(norm) {
+			// OP_MSG insert documents carry write payload fields under
+			// body.docs.msgs.<idx>.*, not query filters; target collection
+			// (body.cmd.insert) and database (body.cmd.$db) still count as
+			// target differences.
+			isQuery = false
+		}
+		changing := isChangingQueryPlace(rawPath, norm, d, clockExact, clockShaped, varExact, varShaped)
+		if isQuery {
+			if !changing {
+				return false
+			}
+			return true
+		}
+		// On non-query payload fields, a tracked variable mismatch
+		// (DiffKindVariable or VariablePlaces) is a broken variable value,
+		// not an excusable clock timestamp.
+		if !changing || (d != nil && d.Kind == models.DiffKindVariable) || isTrackedVariablePath(rawPath, varExact, varShaped) {
+			hasNonChangingValueDiff = true
+		}
+		return true
+	}
+
+	for i := range c.FieldDiffs {
+		d := &c.FieldDiffs[i]
+		rawPath := strings.TrimSpace(d.Path)
+		norm := strings.ToLower(rawPath)
+		exact, shaped := splitDiffPathKeys(rawPath)
+		for _, k := range exact {
+			seenExact[k] = struct{}{}
+		}
+		for _, k := range shaped {
+			seenShaped[k] = struct{}{}
+		}
+		if !checkField(rawPath, norm, d) {
+			return false
+		}
+	}
+	for _, raw := range c.Differs {
+		rawPath := strings.TrimSpace(raw)
+		norm := strings.ToLower(rawPath)
+		exact, shaped := splitDiffPathKeys(rawPath)
+		covered := false
+		for _, k := range exact {
+			if _, ok := seenExact[k]; ok {
+				covered = true
+				break
+			}
+		}
+		if !covered && strings.Contains(rawPath, "{}") {
+			for _, k := range shaped {
+				if _, ok := seenShaped[k]; ok {
+					covered = true
+					break
+				}
+			}
+		}
+		if covered {
+			continue
+		}
+		if !checkField(rawPath, norm, nil) {
+			return false
+		}
+	}
+	if !hasNonChangingValueDiff {
+		return false
+	}
+	return true
+}
+
+func isHTTPHeaderDiffPath(normPath string) bool {
+	return normPath == "header" || strings.HasPrefix(normPath, "header.") || strings.HasPrefix(normPath, "header[") ||
+		normPath == "headers" || strings.HasPrefix(normPath, "headers.") || strings.HasPrefix(normPath, "headers[")
+}
+
+func isMongoTargetPath(normPath string) bool {
+	segs := splitDiffSegments(normPath)
+	if len(segs) < 3 || segs[0] != "body" {
+		return false
+	}
+	rest := segs[1:]
+	if rest[0] == "frames" {
+		rest = rest[1:]
+		if len(rest) > 0 && isIndexLikeSegment(rest[0]) {
+			rest = rest[1:]
+		}
+	}
+	if len(rest) < 2 || rest[0] != "cmd" {
+		return false
+	}
+	switch rest[1] {
+	case "$db", "find", "insert", "update", "delete", "aggregate", "count", "distinct", "findandmodify", "getmore":
+		return len(rest) == 2
+	}
+	return false
+}
+
+// splitDiffPathKeys partitions canonical lookup keys for rawPath into:
+//   - exact: lowercased raw, extended-JSON unwrapped, and riskOf bracket-
+//     collapsed (.0. -> []) forms that never collapse distinct field names;
+//   - shaped: models.FieldShape forms containing a "{}" hole (such as
+//     "query.{}" or "body.docs.msgs[].q.seenat.{}").
+func splitDiffPathKeys(rawPath string) (exact, shaped []string) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return nil, nil
+	}
+	addUnique := func(dst *[]string, k string) {
+		if k == "" {
+			return
+		}
+		for _, existing := range *dst {
+			if existing == k {
+				return
+			}
+		}
+		*dst = append(*dst, k)
+	}
+	addKey := func(k string) {
+		if strings.Contains(k, "{}") {
+			addUnique(&shaped, k)
+		} else {
+			addUnique(&exact, k)
+		}
+	}
+	addVariant := func(raw string) {
+		if raw == "" {
+			return
+		}
+		norm := strings.ToLower(raw)
+		addKey(norm)
+		if uw := unwrapExtJSONPath(norm); uw != "" {
+			addKey(uw)
+		}
+		if rawUW := unwrapExtJSONPathRaw(raw); rawUW != "" && rawUW != raw {
+			addKey(strings.ToLower(rawUW))
+			if s := strings.ToLower(models.FieldShape(rawUW)); s != "" {
+				addKey(s)
+			}
+		}
+		if s := strings.ToLower(models.FieldShape(raw)); s != "" {
+			addKey(s)
+			if uwS := unwrapExtJSONPath(s); uwS != "" {
+				addKey(uwS)
+			}
+		}
+	}
+	addVariant(trimmed)
+	if collapsed := collapseNumericIndicesToBrackets(trimmed); collapsed != "" && collapsed != trimmed {
+		addVariant(collapsed)
+	}
+	return exact, shaped
+}
+
+// collapseNumericIndicesToBrackets rewrites dot-separated numeric path
+// segments (such as "body.docs.msgs.0.q.windowCursor" or
+// "body.frames.0.cmd.filter.ts") to bracket form ("body.docs.msgs[].q.windowCursor",
+// "body.frames[].cmd.filter.ts"), matching mongo/v2's riskOf path syntax so
+// FieldDiffs (.0.) and FieldReasons/Differs ([]) resolve to identical keys.
+func collapseNumericIndicesToBrackets(rawPath string) string {
+	parts := strings.Split(strings.TrimSpace(rawPath), ".")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		if isDigitsOnly(p) && len(out) > 0 {
+			out[len(out)-1] += "[]"
+			continue
+		}
+		out = append(out, p)
+	}
+	return strings.Join(out, ".")
+}
+
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// unwrapExtJSONPathRaw strips trailing canonical extended-JSON wrapper
+// segments while preserving the original casing and [] array suffixes of
+// earlier segments so models.FieldShape classifies camelCase and bracketed
+// paths identically to producers.
+func unwrapExtJSONPathRaw(rawPath string) string {
+	parts := strings.Split(strings.TrimSpace(rawPath), ".")
+	segs := parts[:0]
+	for _, s := range parts {
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	end := len(segs)
+	for end > 0 {
+		last := strings.ToLower(segs[end-1])
+		switch last {
+		case "$date", "$numberlong", "$numberint", "$numberdouble", "$numberdecimal",
+			"$oid", "$timestamp", "$binary", "$uuid", "$regex":
+			end--
+		case "t", "i":
+			if end >= 2 && strings.ToLower(segs[end-2]) == "$timestamp" {
+				end -= 2
+				continue
+			}
+			return strings.Join(segs[:end], ".")
+		default:
+			return strings.Join(segs[:end], ".")
+		}
+	}
+	return ""
+}
+
+// isQueryPartPath reports whether a normalized lower-case diff path lies in
+// the call's query/filter/selector/key part (as opposed to write/update/body
+// payload values). Recognition is scoped by protocol and structural position
+// so payload fields named "key", "filter", "query", or "q" in HTTP/gRPC/broker
+// request bodies or MongoDB update/insert documents are never misclassified as
+// query-part entity differences.
+func isQueryPartPath(protocol, normPath string) bool {
+	if normPath == "" {
+		return false
+	}
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	isSQL := strings.Contains(proto, "sql") || strings.Contains(proto, "postgres") || strings.Contains(proto, "pg")
+	isHTTP := strings.Contains(proto, "http")
+	isGRPC := strings.Contains(proto, "grpc")
+	isRedis := strings.Contains(proto, "redis") || strings.Contains(proto, "memcache")
+	isMongo := strings.Contains(proto, "mongo")
+
+	if isHTTP {
+		return isHTTPQueryPartPath(normPath)
+	}
+	if isRedis {
+		return isRedisQueryPartPath(normPath)
+	}
+	if isMongo {
+		return isMongoQueryPartPath(normPath)
+	}
+	if isSQL {
+		return isSQLQueryPartPath(normPath)
+	}
+	if isGRPC {
+		return normPath == "method" || normPath == "path"
+	}
+
+	// Unknown or other protocol (e.g. Pulsar, Kafka, SQS, Generic): accept
+	// only unambiguous transport/route/explicit-Mongo-filter paths, never
+	// generic body.key or body.query payload fields.
+	return isHTTPQueryPartPath(normPath) || isStrictMongoFilterPath(normPath)
+}
+
+func isSQLReadQueryCall(c models.UnmatchedCall) bool {
+	proto := strings.ToLower(strings.TrimSpace(c.Protocol))
+	if !strings.Contains(proto, "sql") && !strings.Contains(proto, "postgres") && !strings.Contains(proto, "pg") {
+		return false
+	}
+	for _, raw := range []string{c.Command, c.ActualSummary} {
+		tokens := strings.Fields(strings.ToLower(strings.TrimSpace(raw)))
+		for len(tokens) > 0 {
+			switch tokens[0] {
+			case "com_query", "com_stmt_execute", "com_stmt_prepare", "query", "execute", "parse", "bind":
+				tokens = tokens[1:]
+				continue
+			}
+			break
+		}
+		if len(tokens) == 0 {
+			continue
+		}
+		kw := strings.TrimLeft(tokens[0], "(")
+		switch kw {
+		case "select", "show", "describe", "desc", "explain", "with":
+			return true
+		case "insert", "update", "delete", "replace", "merge", "upsert":
+			return false
+		}
+	}
+	return false
+}
+
+func isRedisFieldAddressedCall(c models.UnmatchedCall) bool {
+	proto := strings.ToLower(strings.TrimSpace(c.Protocol))
+	if !strings.Contains(proto, "redis") && !strings.Contains(proto, "memcache") {
+		return false
+	}
+	for _, raw := range []string{c.Command, c.ActualSummary} {
+		fields := strings.Fields(strings.ToLower(strings.TrimSpace(raw)))
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "hget", "hexists", "hdel", "hgetall", "hmget", "hset", "hsetnx",
+			"hincrby", "hincrbyfloat", "sismember", "zscore", "zrank",
+			"zrevrank", "zrem", "lindex", "json.get", "json.set":
+			return true
+		}
+	}
+	return false
+}
+
+func isRedisSecondArgPath(normPath string) bool {
+	return normPath == "args.1" || strings.HasPrefix(normPath, "args.1.") || strings.HasPrefix(normPath, "args.1[") ||
+		normPath == "args[1]" || strings.HasPrefix(normPath, "args[1].")
+}
+
+func isTrackedVariablePath(rawPath string, varExact, varShaped map[string]bool) bool {
+	if len(varExact) == 0 && len(varShaped) == 0 {
+		return false
+	}
+	exactKeys, shapedKeys := splitDiffPathKeys(rawPath)
+	return hasAnyKeyIn(varExact, exactKeys) || (hasAnyKeyIn(varShaped, shapedKeys) && strings.Contains(rawPath, "{}"))
+}
+
+func isSQLParamOrLiteralPath(normPath string) bool {
+	return normPath == "body.query.literals" || strings.HasPrefix(normPath, "body.query.literals.") || strings.HasPrefix(normPath, "body.query.literals[") ||
+		normPath == "body.params" || strings.HasPrefix(normPath, "body.params.") || strings.HasPrefix(normPath, "body.params[") ||
+		normPath == "body.parameters" || strings.HasPrefix(normPath, "body.parameters.") || strings.HasPrefix(normPath, "body.parameters[")
+}
+
+func isSQLQueryPartPath(normPath string) bool {
+	return normPath == "method" || normPath == "path" ||
+		normPath == "body.query.template" || strings.HasPrefix(normPath, "body.query.template.")
+}
+
+func isHTTPQueryPartPath(normPath string) bool {
+	return normPath == "method" || normPath == "path" ||
+		normPath == "url.path" || strings.HasPrefix(normPath, "url.path.") || strings.HasPrefix(normPath, "url.path[") ||
+		normPath == "query" || strings.HasPrefix(normPath, "query.") || strings.HasPrefix(normPath, "query[") ||
+		normPath == "url.query" || strings.HasPrefix(normPath, "url.query.") || strings.HasPrefix(normPath, "url.query[")
+}
+
+func isRedisQueryPartPath(normPath string) bool {
+	return normPath == "cmd" || normPath == "command" ||
+		normPath == "key" || strings.HasPrefix(normPath, "key.") || strings.HasPrefix(normPath, "key[") ||
+		normPath == "body.key" || strings.HasPrefix(normPath, "body.key.") || strings.HasPrefix(normPath, "body.key[") ||
+		normPath == "field" || strings.HasPrefix(normPath, "field.") || strings.HasPrefix(normPath, "field[") ||
+		normPath == "body.field" || strings.HasPrefix(normPath, "body.field.") || strings.HasPrefix(normPath, "body.field[") ||
+		normPath == "args.0" || strings.HasPrefix(normPath, "args.0.") || strings.HasPrefix(normPath, "args.0[") ||
+		normPath == "args[0]" || strings.HasPrefix(normPath, "args[0].")
+}
+
+// isStrictMongoFilterPath matches unambiguous MongoDB OP_MSG filter/match
+// positions (excluding bare body.query which non-Mongo protocols may use for
+// payload fields).
+func isStrictMongoFilterPath(normPath string) bool {
+	return matchMongoSegments(splitDiffSegments(normPath), false)
+}
+
+// isMongoQueryPartPath matches only structural MongoDB filter/selector/match
+// positions (never update payloads u.* or insert documents.*). Supports both
+// indexed paths (.0.) and JSONFieldDiffs array paths ([]), as well as
+// multi-frame OP_MSG batches under body.frames.<idx>.*.
+func isMongoQueryPartPath(normPath string) bool {
+	return matchMongoSegments(splitDiffSegments(normPath), true)
+}
+
+func matchMongoSegments(segs []string, allowRootAndOPQuery bool) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	if allowRootAndOPQuery && (segs[0] == "q" || segs[0] == "filter" || segs[0] == "query") {
+		return true
+	}
+	if segs[0] != "body" || len(segs) < 2 {
+		return false
+	}
+	rest := segs[1:]
+	// Unwrap multi-frame batch prefix: body.frames.<idx>.* or body.frames[].*
+	if rest[0] == "frames" {
+		rest = rest[1:]
+		if len(rest) > 0 && isIndexLikeSegment(rest[0]) {
+			rest = rest[1:]
+		}
+		if len(rest) == 0 {
+			return false
+		}
+	}
+	// OP_QUERY: body.query.*
+	if rest[0] == "query" {
+		return allowRootAndOPQuery
+	}
+	// OP_MSG single command:
+	//   body.cmd.filter.*
+	//   body.cmd.query.*
+	//   body.cmd.updates[.<idx>].q.*
+	//   body.cmd.deletes[.<idx>].q.*
+	//   body.cmd.pipeline[.<idx>].$match.*
+	//   body.cmd.ops[.<idx>].filter.*
+	if rest[0] == "cmd" && len(rest) >= 2 {
+		switch rest[1] {
+		case "filter", "query", "$db", "getmore", "key":
+			return true
+		case "find", "insert", "update", "delete", "aggregate", "count", "distinct", "findandmodify":
+			return len(rest) == 2
+		case "updates", "deletes":
+			return hasOptionalIndexThen(rest[2:], "q")
+		case "pipeline":
+			return hasOptionalIndexThen(rest[2:], "$match", "$geonear")
+		case "ops":
+			return hasOptionalIndexThen(rest[2:], "filter", "q")
+		}
+		return false
+	}
+	// OP_MSG single document sequence: update/delete sequences carry selectors
+	// under body.docs.msgs[.<idx>].q.* (insert sequences carry document payloads,
+	// never filters).
+	if rest[0] == "docs" && len(rest) >= 3 && rest[1] == "msgs" {
+		return hasOptionalIndexThen(rest[2:], "q")
+	}
+	// OP_MSG multi-sequence (e.g. bulkWrite): body.seqs.<identifier>.msgs[.<idx>].{q|filter}.*
+	// keyed by section identifier string ("ops", "updates", "deletes") — never
+	// "documents" or "nsinfo".
+	if rest[0] == "seqs" && len(rest) >= 4 && rest[2] == "msgs" {
+		switch rest[1] {
+		case "updates", "deletes":
+			return hasOptionalIndexThen(rest[3:], "q")
+		case "ops", "{}", "*":
+			return hasOptionalIndexThen(rest[3:], "q", "filter")
+		default:
+			if isDigitsOnly(rest[1]) {
+				return hasOptionalIndexThen(rest[3:], "q", "filter")
+			}
+		}
+	}
+	return false
+}
+
+func isIndexLikeSegment(seg string) bool {
+	if seg == "{}" || seg == "*" {
+		return true
+	}
+	if seg == "" {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasOptionalIndexThen(segs []string, targets ...string) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	head := segs[0]
+	if isIndexLikeSegment(head) {
+		if len(segs) < 2 {
+			return false
+		}
+		head = segs[1]
+	}
+	for _, t := range targets {
+		if head == t {
+			return true
+		}
+	}
+	return false
+}
+
+func splitDiffSegments(normPath string) []string {
+	repl := strings.NewReplacer("[", ".", "]", ".")
+	parts := strings.Split(repl.Replace(normPath), ".")
+	out := parts[:0]
+	for _, s := range parts {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// unwrapExtJSONPath strips trailing canonical extended-JSON wrapper segments
+// ($date, $numberlong, $numberint, $oid, $timestamp.t, etc.) so wrapped
+// FieldDiffs paths match unwrapped Differs/FieldReasons paths.
+func unwrapExtJSONPath(normPath string) string {
+	segs := splitDiffSegments(normPath)
+	end := len(segs)
+	for end > 0 {
+		last := segs[end-1]
+		switch last {
+		case "$date", "$numberlong", "$numberint", "$numberdouble", "$numberdecimal",
+			"$oid", "$timestamp", "$binary", "$uuid", "$regex":
+			end--
+		case "t", "i":
+			if end >= 2 && segs[end-2] == "$timestamp" {
+				end -= 2
+				continue
+			}
+			return strings.Join(segs[:end], ".")
+		default:
+			return strings.Join(segs[:end], ".")
+		}
+	}
+	return ""
+}
+
+// isExtJSONDatePath reports whether normPath carries a canonical BSON date or
+// timestamp extended-JSON wrapper ($date or $timestamp).
+func isExtJSONDatePath(normPath string) bool {
+	for _, s := range splitDiffSegments(normPath) {
+		if s == "$date" || s == "$timestamp" {
+			return true
+		}
+	}
+	return false
+}
+
+// stripTypedDiffPrefix removes a DiffKindTypeChanged "<type>: " prefix (such
+// as "string: (redacted)" or "string: 2026-12-23T01:00:00Z" emitted by
+// pkg/matcher/risk.go and pkg/agent/proxy/integrations/mismatch/redact.go).
+func stripTypedDiffPrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, ": "); idx > 0 && idx < 16 {
+		switch strings.ToLower(s[:idx]) {
+		case "string", "number", "int", "int32", "int64", "float", "float64",
+			"bool", "boolean", "object", "array", "null", "bytes", "date", "timestamp":
+			return strings.TrimSpace(s[idx+2:])
+		}
+	}
+	return s
+}
+
+func isRedactedDiffValue(raw string) bool {
+	s := strings.ToLower(strings.Trim(stripTypedDiffPrefix(raw), `"'`))
+	switch s {
+	case "(redacted)", "(masked)", "<redacted>", "[redacted]", "redacted", "***", "<masked>", "[masked]":
+		return true
+	}
+	return strings.HasPrefix(s, "(redacted") || strings.HasPrefix(s, "<redacted") || strings.HasPrefix(s, "[redacted")
+}
+
+func hasAnyKeyIn(m map[string]bool, keys []string) bool {
+	if len(m) == 0 {
+		return false
+	}
+	for _, k := range keys {
+		if m[k] {
+			return true
+		}
+	}
+	return false
+}
+
+// isVariableURLPathDiff reports whether a "path" diff is fully explained by
+// URL path variable places (e.g. "url.path[1]"). When Expected and Actual are
+// present, every differing non-empty slash segment must be named in varPlaces
+// so an unrelated entity segment (e.g. /orgs/globex/orders/999 vs
+// /orgs/acme/orders/123 when only url.path[3] is a variable) still counts as
+// an entity difference.
+func isVariableURLPathDiff(normPath string, d *models.MockFieldDiff, varExact map[string]bool) bool {
+	if normPath != "path" || len(varExact) == 0 {
+		return false
+	}
+	hasAnyPathVar := false
+	for k := range varExact {
+		if k == "url.path" || strings.HasPrefix(k, "url.path[") || strings.HasPrefix(k, "url.path.") {
+			hasAnyPathVar = true
+			break
+		}
+	}
+	if !hasAnyPathVar {
+		return false
+	}
+	if d == nil || (d.Expected == "" && d.Actual == "") || isRedactedDiffValue(d.Expected) || isRedactedDiffValue(d.Actual) {
+		return true
+	}
+	expSegs := splitURLPathSegments(d.Expected)
+	actSegs := splitURLPathSegments(d.Actual)
+	if len(expSegs) != len(actSegs) {
+		return false
+	}
+	diffed := false
+	for i := range expSegs {
+		if expSegs[i] == actSegs[i] {
+			continue
+		}
+		diffed = true
+		kBracket := fmt.Sprintf("url.path[%d]", i)
+		kDot := fmt.Sprintf("url.path.%d", i)
+		if !varExact[kBracket] && !varExact[kDot] && !varExact["url.path"] {
+			return false
+		}
+	}
+	return diffed
+}
+
+func splitURLPathSegments(raw string) []string {
+	s := strings.Trim(stripTypedDiffPrefix(raw), `"'`)
+	if i := strings.IndexByte(s, '?'); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.Trim(s, "/")
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "/")
+}
+
+// isPlausiblyTimeBearingDiff reports whether a field matched only via a lossy
+// "{}"-holed FieldShape clock reason (e.g. "query.{}" or "body.docs.msgs[].q.{}")
+// is plausibly time-bearing (not a concrete sibling entity value like "acme"
+// vs "globex").
+func isPlausiblyTimeBearingDiff(normPath string, d *models.MockFieldDiff) bool {
+	if isExtJSONDatePath(normPath) || isTimeNamedQueryPath(normPath) {
+		return true
+	}
+	if d == nil || (d.Expected == "" && d.Actual == "") || isRedactedDiffValue(d.Expected) || isRedactedDiffValue(d.Actual) {
+		return true
+	}
+	return looksLikeTimeOrDateValue(d.Expected) || looksLikeTimeOrDateValue(d.Actual)
+}
+
+func looksLikeTimeOrDateValue(raw string) bool {
+	if looksLikeTimestampValue(raw) {
+		return true
+	}
+	s := strings.Trim(stripTypedDiffPrefix(raw), `"'`)
+	for _, layout := range []string{"2006-01-02", "2006/01/02", "15:04:05", "15:04:05.999999999"} {
+		if _, err := time.Parse(layout, s); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// isChangingQueryPlace is the single decision function for both FieldDiffs
+// (d != nil) and Differs (d == nil): it reports whether a query/filter/path
+// difference is a changing value (tracked variable or clock/timestamp) rather
+// than a different entity.
+func isChangingQueryPlace(rawPath, normPath string, d *models.MockFieldDiff, clockExact, clockShaped, varExact, varShaped map[string]bool) bool {
+	if d != nil && (d.Kind == models.DiffKindMissingInLive || d.Kind == models.DiffKindMissingInMock) {
+		return false
+	}
+	exactKeys, shapedKeys := splitDiffPathKeys(rawPath)
+	if (d != nil && d.Kind == models.DiffKindVariable) ||
+		hasAnyKeyIn(varExact, exactKeys) ||
+		hasAnyKeyIn(clockExact, exactKeys) ||
+		isVariableURLPathDiff(normPath, d, varExact) {
+		return true
+	}
+	if hasAnyKeyIn(clockShaped, shapedKeys) && isPlausiblyTimeBearingDiff(normPath, d) {
+		return true
+	}
+	if hasAnyKeyIn(varShaped, shapedKeys) && strings.Contains(rawPath, "{}") {
+		return true
+	}
+	if isExtJSONDatePath(normPath) {
+		return true
+	}
+	if d != nil && (d.Expected != "" || d.Actual != "") && !isRedactedDiffValue(d.Expected) && !isRedactedDiffValue(d.Actual) {
+		return looksLikeTimestampValue(d.Expected) && looksLikeTimestampValue(d.Actual)
+	}
+	return isTimeNamedQueryPath(normPath)
+}
+
+func isTimeNamedQueryPath(normPath string) bool {
+	segs := splitDiffSegments(normPath)
+	if len(segs) == 0 {
+		return false
+	}
+	// Strip trailing extended-JSON wrappers and MongoDB query comparison
+	// operators ($lt, $lte, $gt, $gte, $eq, $ne, $in, $nin, $not) so
+	// q.selfHostedSeenAt.$lt resolves to the semantic field selfhostedseenat.
+	end := len(segs)
+	for end > 0 {
+		last := segs[end-1]
+		switch last {
+		case "$date", "$timestamp", "$numberlong", "$numberint", "$numberdouble", "$numberdecimal",
+			"$oid", "$binary", "$uuid", "$regex",
+			"$lt", "$lte", "$gt", "$gte", "$eq", "$ne", "$in", "$nin", "$not",
+			"value":
+			end--
+		case "t", "i":
+			if end >= 2 && segs[end-2] == "$timestamp" {
+				end -= 2
+				continue
+			}
+			goto doneStrip
+		default:
+			goto doneStrip
+		}
+	}
+doneStrip:
+	if end == 0 {
+		return false
+	}
+	leaf := segs[end-1]
+	switch leaf {
+	case "timestamp", "ts",
+		"starttime", "start_time", "endtime", "end_time",
+		"startdate", "start_date", "enddate", "end_date",
+		"createdat", "created_at", "updatedat", "updated_at",
+		"deletedat", "deleted_at", "startedat", "started_at",
+		"endedat", "ended_at", "sentat", "sent_at",
+		"seenat", "seen_at", "expiresat", "expires_at",
+		"expiredat", "expired_at", "lastseen", "last_seen",
+		"lastseenat", "last_seen_at":
+		return true
+	}
+	return strings.HasSuffix(leaf, "seenat") ||
+		strings.HasSuffix(leaf, "_seen_at") ||
+		strings.HasSuffix(leaf, "timestamp")
+}
+
+// looksLikeTimestampValue reports whether raw is a clock/timestamp literal
+// (RFC3339/ISO-8601, RFC1123, Go time.Time.String, or 10-/13-/16-/19-digit
+// modern Unix epoch timestamps). Plain IDs, ObjectIDs, UUIDs, and strings
+// return false.
+func looksLikeTimestampValue(raw string) bool {
+	s := stripTypedDiffPrefix(raw)
+	s = strings.Trim(s, `"'`)
+	if s == "" {
+		return false
+	}
+	// Unwrap only canonical extended-JSON date/timestamp object wrappers like
+	// {"$date":"..."}, {"$date":{"$numberLong":"..."}}, or
+	// {"$timestamp":{"t":1766538000,"i":1}}, never arbitrary JSON objects such
+	// as {"company_id":"1766538000"}.
+	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+		if idx := strings.Index(s, ":"); idx >= 0 {
+			key := strings.ToLower(strings.Trim(strings.TrimSpace(s[1:idx]), `"'`))
+			if key == "$date" || key == "$numberlong" {
+				inner := strings.TrimSpace(strings.TrimSuffix(s[idx+1:], "}"))
+				inner = strings.Trim(inner, `"'`)
+				if inner != "" && inner != s {
+					return looksLikeTimestampValue(inner)
+				}
+			}
+			if key == "$timestamp" {
+				inner := strings.TrimSpace(strings.TrimSuffix(s[idx+1:], "}"))
+				if strings.HasPrefix(inner, "{") && strings.HasSuffix(inner, "}") {
+					for _, pair := range strings.Split(inner[1:len(inner)-1], ",") {
+						if ci := strings.Index(pair, ":"); ci >= 0 {
+							pk := strings.ToLower(strings.Trim(strings.TrimSpace(pair[:ci]), `"'`))
+							if pk == "t" {
+								return looksLikeTimestampValue(pair[ci+1:])
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		time.RFC1123Z,
+		time.RFC1123,
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+	} {
+		if _, err := time.Parse(layout, s); err == nil {
+			return true
+		}
+	}
+	switch len(s) {
+	case 10, 13, 16, 19:
+		v, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return false
+		}
+		switch len(s) {
+		case 10:
+			return v >= 1_500_000_000 && v <= 2_500_000_000
+		case 13:
+			return v >= 1_500_000_000_000 && v <= 2_500_000_000_000
+		case 16:
+			return v >= 1_500_000_000_000_000 && v <= 2_500_000_000_000_000
+		case 19:
+			return v >= 1_500_000_000_000_000_000 && v <= 2_500_000_000_000_000_000
+		}
 	}
 	return false
 }

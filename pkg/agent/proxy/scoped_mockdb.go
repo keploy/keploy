@@ -313,6 +313,62 @@ func (s *scopedMockDb) ExactServing() bool { return integrations.ExactServing(s.
 // without triggering exact-view pass-through.
 func (s *scopedMockDb) ExactMatchingArmed() bool { return integrations.ExactMatching(s.MockMemDb) }
 
+// unscopedOutsidePoolReader is implemented by *MockManager, *roundScope (via
+// promoted MockManager), and *heldScope so scopedMockDb.OutsideTestPool never
+// drops suiteScoped when s.MockMemDb is wrapped by ServingFor or HoldToRound.
+type unscopedOutsidePoolReader interface {
+	outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) ([]*models.Mock, bool)
+}
+
+// OutsideTestPool forwards the wrapped store's outside-of-test candidate pool
+// and next-test ahead recordings (integrations.OutsideTestPoolReader), honoring
+// per-worker and live-start scopes when ExactMatching is armed without an
+// exact view.
+func (s *scopedMockDb) OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
+	if s.passThrough() {
+		return integrations.OutsideTestPool(s.MockMemDb, kind)
+	}
+	if !s.ExactMatchingArmed() {
+		return nil, nil, false
+	}
+	var suiteScoped bool
+	if s.live {
+		outside, liveScoped := starts.Default.OutsideTest(s.pid)
+		if !outside {
+			return nil, nil, false
+		}
+		suiteScoped = liveScoped
+	} else if s.src != nil {
+		v := s.current()
+		if v.refused != "" || v.scope != "" || v.allow != nil {
+			return nil, nil, false
+		}
+		suiteScoped = v.universe != nil
+	}
+	if ur, okUR := s.MockMemDb.(unscopedOutsidePoolReader); okUR {
+		raw, ok := ur.outsideTestPoolUnscoped(kind, suiteScoped)
+		if !ok {
+			return nil, nil, false
+		}
+		kept, err := s.keep(raw, nil)
+		if err != nil {
+			return nil, nil, false
+		}
+		return kept, nil, true
+	}
+	pool, ahead, ok = integrations.OutsideTestPool(s.MockMemDb, kind)
+	if !ok {
+		return nil, nil, false
+	}
+	kept, err := s.keep(pool, nil)
+	if err != nil {
+		return nil, nil, false
+	}
+	return kept, ahead, true
+}
+
+var _ integrations.OutsideTestPoolReader = (*scopedMockDb)(nil)
+
 // Background, SpentBackground, PairingCandidates and ClaimPairing forward the
 // store's background serving (integrations.ExactBackground, Pairing): a
 // view made before exact serving began reads the bare manager's, nil and
@@ -559,6 +615,7 @@ var (
 	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
 	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
 	_ integrations.Pass1AbsentTolerator    = (*scopedMockDb)(nil)
+	_ integrations.LoginHeaderPairStore    = (*scopedMockDb)(nil)
 )
 
 // AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
@@ -614,6 +671,13 @@ func (s *scopedMockDb) TolerateAbsentHeaderKeys() bool {
 // scopedMockDb.
 func (s *scopedMockDb) IsExplicitWorkerOrStartup(name string) bool {
 	return integrations.IsExplicitWorkerOrStartupFor(s.MockMemDb, name)
+}
+
+// LoginHeaderPairs forwards integrations.LoginHeaderPairStore through
+// scopedMockDb so default-mode wrapped connections share the MockManager's
+// set-scoped pairing table and reset cleanly on ResetForReplaySession.
+func (s *scopedMockDb) LoginHeaderPairs() *models.LoginHeaderPairs {
+	return integrations.LoginHeaderPairsFor(s.MockMemDb)
 }
 
 // passThrough reports whether this view passes every read and consume
@@ -1086,7 +1150,36 @@ func (s *scopedMockDb) SequenceView() (integrations.SequenceView, bool) {
 	return integrations.SequenceViewOf(s.MockMemDb)
 }
 
-var _ integrations.SequenceViewer = (*scopedMockDb)(nil)
+// TrackerAhead implements integrations.TrackerAheadTeller, forwarding from the
+// underlying store when this view passes through.
+func (s *scopedMockDb) TrackerAhead() bool {
+	if !s.passThrough() {
+		return false
+	}
+	if t, ok := s.MockMemDb.(integrations.TrackerAheadTeller); ok {
+		return t.TrackerAhead()
+	}
+	return false
+}
+
+// OutsideTestView implements integrations.OutsideTestViewer, forwarding the
+// frozen call-start decision from the wrapped store when this view passes
+// through.
+func (s *scopedMockDb) OutsideTestView() (bool, bool) {
+	if !s.passThrough() {
+		return false, false
+	}
+	if v, ok := s.MockMemDb.(integrations.OutsideTestViewer); ok {
+		return v.OutsideTestView()
+	}
+	return false, false
+}
+
+var (
+	_ integrations.SequenceViewer     = (*scopedMockDb)(nil)
+	_ integrations.TrackerAheadTeller = (*scopedMockDb)(nil)
+	_ integrations.OutsideTestViewer  = (*scopedMockDb)(nil)
+)
 
 // resolveCursorScope resolves, for a peek, the scope its cursor key is in
 // (cursorKey), which the commit after it reuses.
@@ -1413,6 +1506,9 @@ func (s *scopedMockDb) StagingEpoch() uint64 {
 	if p, ok := s.MockMemDb.(integrations.WindowPacer); ok {
 		return p.StagingEpoch()
 	}
+	if r, ok := s.MockMemDb.(integrations.StagingEpochReader); ok {
+		return r.StagingEpoch()
+	}
 	return 0
 }
 
@@ -1570,6 +1666,7 @@ func (p *Proxy) SetWorkerScope(pid uint32, names []string) {
 	p.workerScope[pid] = workerScopeEntry{allow: set, scope: fmt.Sprintf("w%d.%d", pid, at)}
 	p.workerScopeMu.Unlock()
 	consumeRetained(ended)
+	p.setScopedSuiteOnManagers(true)
 }
 
 // RefuseWorker refuses every read of a connection worker pid, or a process
@@ -1783,6 +1880,7 @@ func (p *Proxy) ClearAllWorkerScopes() {
 	p.scopeSeq++
 	p.universeAt = p.scopeSeq
 	p.workerScopeMu.Unlock()
+	p.setScopedSuiteOnManagers(false)
 }
 
 // SetMappedUniverse records the union of every test's mapped mock names (from
@@ -1802,6 +1900,7 @@ func (p *Proxy) SetMappedUniverse(names []string) {
 	p.scopeSeq++
 	p.universeAt = p.scopeSeq
 	p.workerScopeMu.Unlock()
+	p.setScopedSuiteOnManagers(len(set) > 0)
 }
 
 // scopedFor returns a mock view for an outgoing call from kpid. In a run with

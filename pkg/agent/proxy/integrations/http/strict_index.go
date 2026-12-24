@@ -361,8 +361,17 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 					return nil, false, nil
 				}
 			}
-			hit, commitCursor, answered := h.pickHit(hits, own, db, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
+			liveDest := liveDestination(ctx, input)
+			hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(input, liveDest, hits, db, n)
+			chosenRef := hits[0].mock
+			baseMember := h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise)
+			hit, commitCursor, answered := h.pickHit(hits, own, db, statefulMocks, func(m *models.Mock) bool {
+				return sameLoginHeaderValues(m, chosenRef, n) && baseMember(m)
+			})
 			if answered != nil {
+				if rollbackLogin != nil {
+					rollbackLogin()
+				}
 				return nil, false, nil
 			}
 			// The indexed look read no pool: the debug line of a bind
@@ -371,10 +380,16 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 				return storePlaces(db, hit.mock, input.url.EscapedPath())
 			})
 			if err != nil || retry || problem != nil {
+				if rollbackLogin != nil {
+					rollbackLogin()
+				}
 				return nil, retry, err
 			}
 			if commitCursor != nil {
 				commitCursor()
+			}
+			if emitLoginNotice != nil {
+				emitLoginNotice()
 			}
 			return served, false, nil
 		}

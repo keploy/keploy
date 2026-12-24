@@ -103,6 +103,16 @@ type MockManager struct {
 	// (roundState.stagedSet).
 	trackerSetAt atomic.Pointer[func() uint64]
 
+	// loginPairs holds the set-scoped bijective pairing table for explicit
+	// login headers (models.LoginHeaders), shared across HTTP/1.1, HTTP/2,
+	// and gRPC and reset on ResetForReplaySession. loginPairsGen is an
+	// explicit monotonic session fence incremented BEFORE loginPairs.Store
+	// in ResetForReplaySession and checked AFTER loginPairs.Load in
+	// heldScope.LoginHeaderPairs so an in-flight Set 1 call can never mutate
+	// Set 2's table even before Set 2's SetMocksWithWindow bumps stagingEpoch.
+	loginPairs    atomic.Pointer[models.LoginHeaderPairs]
+	loginPairsGen atomic.Uint64
+
 	// legacy "all" trees (kept for compatibility with existing callers)
 	filtered   *TreeDb
 	unfiltered *TreeDb
@@ -951,6 +961,7 @@ func NewMockManager(filtered, unfiltered *TreeDb, logger *zap.Logger) *MockManag
 	}
 	mm.setGen.Store(1)
 	mm.answered.fence(1)
+	mm.loginPairs.Store(models.NewLoginHeaderPairs())
 	// The test variables keep what each ended test's scope bound, for the
 	// background calls the application makes for that test after it ended
 	// (variables.Table.EndedOf). The scope the next test's calls in flight
@@ -1061,6 +1072,7 @@ func (m *MockManager) IsClosed() bool {
 // references to the cleared trees still observe valid (empty) trees
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
+	m.ClearInboundOrigin()
 	m.bootPhase.Store(false)
 	m.resetStartupSummary()
 	m.startupLoggedMu.Lock()
@@ -1117,10 +1129,18 @@ func (m *MockManager) ResetForReplaySession() {
 	// previous session answers an application kept alive across them.
 	m.lockRound()
 	m.exact.fired.Store(false)
+	m.exact.scopedSuite.Store(false)
 	m.exact.last.Store(nil)
 	m.exact.ended.Store(nil)
 	m.exact.round.bound = nil
 	m.startPassLocked()
+	// Increment loginPairsGen BEFORE installing the fresh LoginHeaderPairs
+	// table (paired with heldScope.LoginHeaderPairs loading the table BEFORE
+	// checking loginPairsGen != h.loginPairsGen) so any heldScope created
+	// before ResetForReplaySession immediately fails closed (returns nil)
+	// before Set 2's SetMocksWithWindow even runs.
+	m.loginPairsGen.Add(1)
+	m.loginPairs.Store(models.NewLoginHeaderPairs())
 	m.exact.round.mu.Unlock()
 	// Nor any of its worker scope (models.Mapping.Worker), or its recording
 	// source: names are unique only within a set, and the next set names its
@@ -2359,6 +2379,7 @@ func (m *MockManager) SetScopeMocks(filtered, unfiltered []*models.Mock, open bo
 // replace (so carry-over mocks belonging to other tests never leak replacements
 // into the open test's background serving).
 func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.Mock, open bool, replaced map[string]struct{}) {
+	m.exact.scopedSuite.Store(true)
 	m.rearmMu.Lock()
 	defer m.rearmMu.Unlock()
 	defer m.signalWindowChange()
@@ -2373,6 +2394,7 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 		m.scopeOwned = nil
 		m.scopeReplaced = nil
 		m.scopeOwnedMu.Unlock()
+		m.ClearInboundOrigin()
 		return
 	}
 	ownForStaging(&filtered, &unfiltered)
@@ -3271,6 +3293,11 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		outgoingKinds[rt.mock.Kind] = struct{}{}
 	}
 	m.treesMu.Unlock()
+	if !isInitialStaging {
+		m.lockRound()
+		m.restoreStartupOutsideLocked()
+		m.exact.round.mu.Unlock()
+	}
 	if endedBootPhase && m.exactView() == nil {
 		// Written by signalWindowChange, once swapMu is released.
 		m.endStartupPhase()
@@ -5399,6 +5426,7 @@ func (m *MockManager) SetFilteredMocks(mocks []*models.Mock) {
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
+	m.bumpStagingEpoch()
 	m.stampSet(mocks)
 	m.publishFiltered(m.buildTier(mocks, true), true)
 }
@@ -5628,6 +5656,7 @@ func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
+	m.bumpStagingEpoch()
 	m.stampSet(mocks)
 	m.publishUnfiltered(m.buildTier(mocks, false), true)
 }
@@ -6059,7 +6088,7 @@ func (m *MockManager) updateUnFilteredMock(old *models.Mock, new *models.Mock, g
 	if served == nil {
 		served = old
 	}
-	return m.consumeAt(served, false, g,
+	return m.consumeAtOpt(served, false, restoreDoorUsage, g,
 		func() bool { return m.updateUnFilteredTier(old, new) },
 		func() { m.observeServed(new, g.flight()) })
 }
@@ -6258,7 +6287,7 @@ func (m *MockManager) DeleteFilteredMock(mock models.Mock) bool {
 // deleteFilteredMock is DeleteFilteredMock, settled under exact serving only
 // while the store is at g's round when g is set (WithinRound).
 func (m *MockManager) deleteFilteredMock(mock models.Mock, g *roundGuard) bool {
-	return m.consumeValueAt(mock, true, g, true, m.deleteFilteredTier)
+	return m.consumeValueAtOpt(mock, true, restoreDoorFiltered, g, true, m.deleteFilteredTier)
 }
 
 // deleteFilteredTier takes mock out of its tier, the per-test one first, and
@@ -6546,7 +6575,7 @@ func (m *MockManager) deleteStartupMock(mock models.Mock, g *roundGuard, observe
 		// The observer is told of no unnamed mock.
 		return false
 	}
-	return m.consumeValueAt(mock, true, g, observe, m.deleteStartupTier)
+	return m.consumeValueAtOpt(mock, true, restoreDoorStartup, g, observe, m.deleteStartupTier)
 }
 
 // deleteStartupTier takes mock out of the startup tier, and reports whether
@@ -7120,6 +7149,9 @@ func (m *MockManager) WindowChanged() <-chan struct{} {
 // from a staging snapshot — a per-set delivery queue — must be rebuilt when it
 // changes. Zero until the first staging call.
 func (m *MockManager) StagingEpoch() uint64 {
+	if m == nil || m.closed.Load() {
+		return 0
+	}
 	return m.stagingEpoch.Load()
 }
 
@@ -7376,7 +7408,7 @@ func (m *MockManager) markMockAsUsed(mock models.Mock, g *roundGuard) bool {
 	if provenswitch.ExactMatching() && m.exact.learnEnded.Load() {
 		m.prepareOutside()
 	}
-	return m.consumeValueAt(mock, false, g, true, m.markUsedTier)
+	return m.consumeValueAtOpt(mock, false, restoreDoorUsage, g, true, m.markUsedTier)
 }
 
 // markUsedTier records mock's use, and reports whether it was consumed. It
@@ -8899,6 +8931,21 @@ func (m *MockManager) TolerateAbsentHeaderKeys() bool {
 }
 
 var _ integrations.Pass1AbsentTolerator = (*MockManager)(nil)
+
+// LoginHeaderPairs implements integrations.LoginHeaderPairStore, returning the
+// set-scoped models.LoginHeaderPairs table shared across HTTP/1.1, HTTP/2, and gRPC.
+func (m *MockManager) LoginHeaderPairs() *models.LoginHeaderPairs {
+	if p := m.loginPairs.Load(); p != nil {
+		return p
+	}
+	fresh := models.NewLoginHeaderPairs()
+	if m.loginPairs.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return m.loginPairs.Load()
+}
+
+var _ integrations.LoginHeaderPairStore = (*MockManager)(nil)
 
 // AbsentVerdict implements integrations.AbsentVerdictMatcher.
 // Pure read: never mutates MockState and enforces models.IsProtectedHeader

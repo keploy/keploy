@@ -72,6 +72,10 @@ var FlakyHeaders = []string{
 	"x-datadog-origin",
 	"x-datadog-tags", // _dd.p.* propagation tags — emitted ONLY when the trace carries at least one (128-bit trace id, sampling decision). Absent whenever it carries none, so its very PRESENCE is per-request.
 
+	// ── Jaeger / Elastic APM ─────────────────────────────────────────
+	"uber-trace-id",           // Jaeger propagation ({trace}:{span}:{parent}:{flags})
+	"elastic-apm-traceparent", // Elastic APM trace propagation
+
 	// ── Conditionally-emitted propagation headers ────────────────────
 	// Same class as the entries above, and listed separately because the
 	// hazard is different: these are absent outright on some requests rather
@@ -312,6 +316,8 @@ var volatileResponseHeaders = map[string]struct{}{
 	"x-datadog-parent-id":           {},
 	"x-amzn-trace-id":               {},
 	"x-cloud-trace-context":         {},
+	"uber-trace-id":                 {},
+	"elastic-apm-traceparent":       {},
 	"sentry-trace":                  {},
 	"x-ratelimit-remaining":         {},
 	"x-ratelimit-reset":             {},

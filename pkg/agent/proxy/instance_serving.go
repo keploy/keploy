@@ -242,13 +242,23 @@ func (p *Proxy) ServeInstance(inst uint32) (agent.ExactServer, error) {
 	}
 	wm := p.shareWindows(NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), p.logger.With(zap.Uint32("workerInstance", inst))))
 	wm.shareCarryOverOverflow(run)
+	if clk := p.appClockWithZone(); clk != nil {
+		wm.SetAppClock(clk)
+	}
 	// No set's end read asks a worker's manager (Proxy.FileAtSetEnd).
 	wm.notAtSetEnd.Store(true)
 	for _, st := range s.staged {
 		st.apply(wm)
 	}
+	if run.exact.scopedSuite.Load() {
+		wm.SetScopedSuite(true)
+	}
+	wm.syncRecordedSources()
 	if run.exactView() != nil {
 		wm.ServeExactPool(models.PoolKeyNone, nil)
+	}
+	if inb, unread := run.InboundOrigin(); inb != nil || unread {
+		wm.SetInboundOrigin(inb, unread)
 	}
 	s.mu.Lock()
 	if s.mgrs == nil {
@@ -290,6 +300,21 @@ func (p *Proxy) StopServingInstance(inst uint32) error {
 	}
 	wm.Close()
 	return nil
+}
+
+// setScopedSuiteOnManagers applies SetScopedSuite(on) to the run manager and
+// every active worker instance manager without inserting a staging entry into
+// p.instances.staged (ServeInstance copies run.exact.scopedSuite on creation).
+func (p *Proxy) setScopedSuiteOnManagers(on bool) {
+	if m := p.getMockManager(); m != nil {
+		m.SetScopedSuite(on)
+	}
+	s := &p.instances
+	s.mu.RLock()
+	for _, wm := range s.mgrs {
+		wm.SetScopedSuite(on)
+	}
+	s.mu.RUnlock()
 }
 
 // totalConsumed returns the total mocks served across the run's mock manager
@@ -365,6 +390,19 @@ func (s instanceExact) GiveExactTest(test string, b models.VariableBinding) erro
 	}
 	return s.p.giveExactOn(m, test, b)
 }
+
+// SetInboundTestRequest implements agent.InboundTestRequestSetter scoped
+// strictly to this worker instance's MockManager so concurrent workers never
+// wipe or overwrite another worker's inbound origin.
+func (s instanceExact) SetInboundTestRequest(req *models.TestRequest) {
+	m, err := s.mgr()
+	if err != nil {
+		return
+	}
+	applyInboundTestRequest(m, req)
+}
+
+var _ agent.InboundTestRequestSetter = instanceExact{}
 
 func (s instanceExact) ServeExactPool(key string, names []string) error {
 	m, err := s.mgr()

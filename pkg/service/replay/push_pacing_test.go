@@ -232,6 +232,23 @@ func TestRunTestSetConsumesACarryOverMockConsumedBeforeTheFirstTestOnce(t *testi
 	h := newPartialRunHarness(t, 2, 0)
 	pinWindows(h)
 	h.replayer.config.Test.RemoveUnusedMocks = true
+	mockAt := func(name string, ms int) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    "TestPulsar",
+			Spec: models.MockSpec{
+				ReqTimestampMock: attrAt(ms),
+				ResTimestampMock: attrAt(ms + 1),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest},
+		}
+	}
+	h.mocks.filtered = []*models.Mock{
+		mockAt("boot-poll", 500),
+		mockAt("gate-select", 1050),
+		mockAt("crossed-send", 1500),
+	}
 	byTest := map[string][]models.MockState{
 		// The setup drain, before every window.
 		"": {
@@ -274,6 +291,19 @@ func TestRunTestSetConsumesACarryOverMockConsumedBeforeTheFirstTestOnce(t *testi
 		}
 		if _, ok := told["gate-select"]; ok {
 			t.Error("the readiness gate's consume was not re-armed for test-1, which owns it")
+		}
+	} else {
+		owned := map[string]bool{}
+		for _, n := range firstTest.Exact.Owned {
+			owned[n] = true
+		}
+		for _, n := range []string{"boot-poll", "crossed-send"} {
+			if owned[n] {
+				t.Errorf("%s was placed in test-1's exact owned mocks (%v): startup mocks must stay out of test-1's owned list", n, firstTest.Exact.Owned)
+			}
+		}
+		if !owned["gate-select"] {
+			t.Errorf("gate-select was not armed in test-1's exact owned mocks (%v)", firstTest.Exact.Owned)
 		}
 	}
 	for _, n := range []string{"boot-poll", "crossed-send"} {

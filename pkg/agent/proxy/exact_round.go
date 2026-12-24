@@ -1211,7 +1211,12 @@ const restagedWhy = "the staging moved: the test set was staged again"
 // staging call was marked in (heldScope). restaged reports whether a read or
 // a consume door of it found the staging moved since.
 func (m *MockManager) HoldToRound(call integrations.CallRound) (integrations.MockMemDb, func() bool) {
-	h := &heldScope{roundScope: roundScope{MockManager: m, g: roundGuard{at: integrations.RoundAt{Epoch: call.Epoch()}, staging: true}}, heldIn: m.exactView()}
+	h := &heldScope{
+		roundScope:    roundScope{MockManager: m, g: roundGuard{at: integrations.RoundAt{Epoch: call.Epoch()}, staging: true}},
+		heldIn:        m.exactView(),
+		loginPairsGen: m.loginPairsGen.Load(),
+		trackerAhead:  call.TrackerAhead(),
+	}
 	h.read.at, h.read.known = call.Round()
 	snapped := false
 	if c, mine := call.StoreView().(viewCursor); mine && c.m == m {
@@ -1276,6 +1281,15 @@ type heldScope struct {
 	// teaches across windows names that window only while the round is
 	// still there (learnElsewhereAt).
 	read callRead
+	// loginPairsGen snapshots MockManager.loginPairsGen when HoldToRound
+	// creates h so ResetForReplaySession immediately fences h off from the
+	// next session's LoginHeaderPairs table.
+	loginPairsGen uint64
+	// trackerAhead records call.TrackerAhead() when HoldToRound creates h so
+	// integrations.OutsideTestView(h) returns false even while MockManager's
+	// live view has not yet transitioned from the pool view to the opening
+	// test (eliminating the TrackerAhead TOCTOU split-brain).
+	trackerAhead bool
 	// hideBg says the call is one of them (HidesBackground): the set's
 	// background is in none of h's reads but KindBackground's, and its doors
 	// refuse it (hides).
@@ -1514,6 +1528,46 @@ func (h *heldScope) IsExplicitWorkerOrStartup(name string) bool {
 
 var _ integrations.Pass1AbsentTolerator = (*heldScope)(nil)
 
+// LoginHeaderPairs implements integrations.LoginHeaderPairStore on heldScope,
+// failing closed (returning nil) once either staging has moved or
+// ResetForReplaySession has rotated the session's LoginHeaderPairs table.
+// Loads the pointer BEFORE checking the fences (paired with
+// ResetForReplaySession incrementing loginPairsGen BEFORE storing the new
+// table) so an in-flight call from Set 1 can never observe or mutate Set 2's
+// table.
+func (h *heldScope) LoginHeaderPairs() *models.LoginHeaderPairs {
+	p := h.MockManager.LoginHeaderPairs()
+	if h.moved() || h.MockManager.loginPairsGen.Load() != h.loginPairsGen {
+		return nil
+	}
+	return p
+}
+
+// TrackerAhead implements integrations.TrackerAheadTeller so
+// integrations.OutsideTestView returns false for calls marked while the learn
+// tracker had already opened the next test ahead of the store's view.
+func (h *heldScope) TrackerAhead() bool {
+	return h.trackerAhead
+}
+
+// OutsideTestView implements integrations.OutsideTestViewer using the
+// immutable heldIn view and trackerAhead flag captured once at HoldToRound, so
+// a mid-call test open/close (settled(false) clearing h.g.readIn) never flips
+// the call's outside-of-test decision.
+func (h *heldScope) OutsideTestView() (bool, bool) {
+	if h.heldIn == nil {
+		return false, true
+	}
+	return !h.trackerAhead && h.heldIn.test == "", true
+}
+
+var (
+	_ integrations.LoginHeaderPairStore = (*heldScope)(nil)
+	_ integrations.TrackerAheadTeller   = (*heldScope)(nil)
+	_ integrations.OutsideTestViewer    = (*heldScope)(nil)
+	_ integrations.ExactMatchingReader  = (*heldScope)(nil)
+)
+
 func (h *heldScope) RevisionByKind(kind models.Kind) uint64 {
 	return h.generation(h.MockManager.RevisionByKind(kind))
 }
@@ -1658,6 +1712,50 @@ func (h *heldScope) GetStartupMocksByKind(kind models.Kind) ([]*models.Mock, err
 func (h *heldScope) GetStagedStartupMocksByKind(kind models.Kind) ([]*models.Mock, error) {
 	return h.held(h.MockManager.GetStagedStartupMocksByKind(kind))
 }
+
+// OutsideTestPool implements integrations.OutsideTestPoolReader on the view
+// h's call was read in (readView), preserving one rule for the call's whole
+// life even if a test opens mid-call, and delegating armed non-view
+// mock-replay stores (v == nil) cleanly.
+func (h *heldScope) OutsideTestPool(kind models.Kind) (pool, ahead []*models.Mock, ok bool) {
+	v := h.readView()
+	if v != nil && v.test != "" {
+		return nil, nil, false
+	}
+	if v == nil && h.g.at.Epoch == 0 {
+		return h.outsideTestPoolIn(nil, kind)
+	}
+	if h.moved() || h.viewGone() {
+		return nil, nil, v != nil
+	}
+	pool, ahead, ok = h.outsideTestPoolIn(v, kind)
+	if !ok {
+		return nil, nil, false
+	}
+	if h.moved() || h.viewGone() {
+		return nil, nil, v != nil
+	}
+	return h.unhidden(pool), h.unhidden(ahead), true
+}
+
+// outsideTestPoolUnscoped implements the unexported unscoped mock-replay
+// lookup on heldScope, preserving moved()/viewGone()/unhidden() guards when
+// wrapped inside scopedMockDb (e.g. HoldToRound over scopedMockDb).
+func (h *heldScope) outsideTestPoolUnscoped(kind models.Kind, suiteScoped bool) ([]*models.Mock, bool) {
+	if h.g.at.Epoch != 0 && (h.moved() || h.viewGone()) {
+		return nil, false
+	}
+	raw, ok := h.MockManager.outsideTestPoolUnscoped(kind, suiteScoped)
+	if !ok {
+		return nil, false
+	}
+	if h.g.at.Epoch != 0 && (h.moved() || h.viewGone()) {
+		return nil, false
+	}
+	return h.unhidden(raw), true
+}
+
+var _ integrations.OutsideTestPoolReader = (*heldScope)(nil)
 
 func (h *heldScope) StagedStartupGeneration() uint64 {
 	return h.generation(h.MockManager.StagedStartupGeneration())

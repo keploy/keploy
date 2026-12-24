@@ -34,14 +34,16 @@ import (
 func toSend(run *templates.Run, tc *models.TestCase) models.TestCase {
 	sent := *tc
 	sent.ExpectedRewrite = nil
-	switch tc.Kind {
-	case models.GRPC_EXPORT:
-		sent.GrpcReq = run.GRPCRequest(tc.GrpcReq)
-	default:
-		sent.HTTPReq = run.Request(tc.HTTPReq)
-		// Each value in a rendered URL is escaped for its place; the URL
-		// goes out as it stands (pkg.prepareHTTPRequest).
-		sent.HTTPReq.URLRendered = sent.HTTPReq.URL != tc.HTTPReq.URL
+	if run != nil {
+		switch tc.Kind {
+		case models.GRPC_EXPORT:
+			sent.GrpcReq = run.GRPCRequest(tc.GrpcReq)
+		default:
+			sent.HTTPReq = run.Request(tc.HTTPReq)
+			// Each value in a rendered URL is escaped for its place; the URL
+			// goes out as it stands (pkg.prepareHTTPRequest).
+			sent.HTTPReq.URLRendered = sent.HTTPReq.URL != tc.HTTPReq.URL
+		}
 	}
 	if tc.HTTPResp.Header != nil {
 		sent.HTTPResp.Header = make(map[string]string, len(tc.HTTPResp.Header))
@@ -766,6 +768,7 @@ type testOpening struct {
 	testID                   string
 	vars                     []models.VariableBinding
 	request                  *models.TestRequest
+	openRequest              *models.TestRequest
 	absentPropagated         map[string]string
 	absentHopMinted          map[string]string
 	absentMintedKeys         []string
@@ -819,8 +822,14 @@ func (r *Replayer) openingOf(run *templates.Run, testSetID string, tc *models.Te
 			o.vars = mergeOpeningVariables(r.logger, testSetID, tc.Name, o.vars, prov.OpeningVariables(testSetID, tc.Name))
 		}
 	}
+	keployPath := ""
+	if r.config != nil {
+		keployPath = r.config.Path
+	}
 	if r.learning() {
-		o.request = testRequestOf(run, tc, r.config.Path)
+		o.request = testRequestOf(run, tc, keployPath)
+	} else if provenswitch.ExactMatching() && tc != nil {
+		o.openRequest = testRequestOf(run, tc, keployPath)
 	}
 	return o
 }
@@ -929,7 +938,10 @@ func testRequestOf(run *templates.Run, tc *models.TestCase, keployPath string) *
 	case models.HTTP:
 		// As recorded: the text the recording held where each placeholder
 		// now is, not the placeholder (templates.Run.RecordedRequest).
-		rec, live := run.RecordedRequest(tc.HTTPReq), sent.HTTPReq
+		rec, live := tc.HTTPReq, sent.HTTPReq
+		if run != nil {
+			rec = run.RecordedRequest(tc.HTTPReq)
+		}
 		out.RawFormBody = rec.RawFormBody
 		add("url", rec.URL, live.URL)
 		headers("header.", rec.Header, live.Header)
@@ -978,7 +990,10 @@ func testRequestOf(run *templates.Run, tc *models.TestCase, keployPath string) *
 			add(name, r, l)
 		}
 	case models.GRPC_EXPORT:
-		rec, live := run.RecordedGRPCRequest(tc.GrpcReq), sent.GrpcReq
+		rec, live := tc.GrpcReq, sent.GrpcReq
+		if run != nil {
+			rec = run.RecordedGRPCRequest(tc.GrpcReq)
+		}
 		headers("header.", rec.Headers.PseudoHeaders, live.Headers.PseudoHeaders)
 		headers("header.", rec.Headers.OrdinaryHeaders, live.Headers.OrdinaryHeaders)
 		add("body", rec.Body.DecodedData, live.Body.DecodedData)
