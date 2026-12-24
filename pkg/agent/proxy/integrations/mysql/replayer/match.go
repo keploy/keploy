@@ -1769,6 +1769,12 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		lostExactOwnMock  *models.Mock
 		lostExactOwnCount int
 
+		// queryLiteralCands records same-statement COM_QUERY candidates
+		// rejected by strictGate.allowsLiterals during the walk so that if no
+		// exact or noise-excused candidate matches under sameStatementOnly,
+		// unique-fit JSON key-order (S5) or dynamicval (S20) excusal can run.
+		queryLiteralCands []*models.Mock
+
 		// COM_QUERY in-window preference (parity with the COM_STMT_EXECUTE
 		// branch from #4235). A parameterless statement (Spring
 		// JdbcTemplate without bind args → COM_QUERY, not a prepared
@@ -2046,6 +2052,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						// vitess cannot parse is compared whole, and a changed
 						// leading comment would refuse it.
 						if !gate.allows(mock) || (sameStatementOnly && liveReadsAttributes && !gate.allowsLiterals(mock)) {
+							if sameStatementOnly && liveReadsAttributes {
+								queryLiteralCands = append(queryLiteralCands, mock)
+							}
 							// A strict-rejected exact-text candidate is still the
 							// closest mock for the mismatch report (parity with
 							// the EXECUTE branch) — without this the miss diff
@@ -2123,6 +2132,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							// every literal that differs is noise
 							// (sameStatementOnly, allowsLiterals).
 							if sameStatementOnly && !gate.allowsLiterals(mock) {
+								queryLiteralCands = append(queryLiteralCands, mock)
 								continue
 							}
 							// Structure-matched-but-text-drifted candidate: under
@@ -2531,6 +2541,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		paramsOnlyRespWindow, paramsOnlyMockWindow = nil, nil
 		paramsOnlyResp, paramsOnlyMock = nil, nil
 		lostExactOwnResp, lostExactOwnMock, lostExactOwnCount = nil, nil, 0
+		queryLiteralCands = nil
 		queryExactResp, queryExactMock = nil, nil
 		unknownStatements = nil
 		mysqlCandidates = 0
@@ -2545,6 +2556,15 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// candidate rather than dropping to the score-based partial pick.
 	if req.Header.Type == sCOM_QUERY && !queryMatched && queryExactMock != nil {
 		matchedResp, matchedMock, queryMatched = queryExactResp, queryExactMock, true
+	}
+	// Unique-fit S5 JSON key-order excusal for COM_QUERY inline JSON literals
+	// and read query attributes when no exact or noise-covered match succeeded.
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && sameStatementOnly && len(queryLiteralCands) > 0 {
+		if unique := pickUniqueExcusedMock(ctx, queryLiteralCands, testsOwn, func(m *models.Mock) bool {
+			return gate.allowsExcusedDrift(m, &gate.literalVerdicts, literalsLeftOut, true, nil)
+		}); unique != nil {
+			matchedResp, matchedMock, queryMatched = &unique.Spec.MySQLResponses[0], unique, true
+		}
 	}
 	// Drifted DML reclaim: if a transactional/DML COM_QUERY (e.g. INSERT with a
 	// replay-generated UUID) found no unconsumed in-window match, reclaim a
@@ -2681,9 +2701,28 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			matchedResp, matchedMock = chosenResp, chosenMock
 		} else if matchedMock = fallbacks.scorePick(); matchedMock != nil {
 			matchedResp = recordedResponse(matchedMock)
-		} else if sameStatementOnly && lostExactOwnCount == 1 && lostExactOwnMock != nil {
-			matchedResp, matchedMock = lostExactOwnResp, lostExactOwnMock
-			noticeLostStatementOnce(logger, mockDb, lostExactOwnMock.Name, liveStmtQuery)
+		} else if sameStatementOnly {
+			// Unique-fit S5 JSON key-order excusal for COM_STMT_EXECUTE
+			// parameters when no exact or noise-covered match succeeded.
+			var execDriftCands []*models.Mock
+			for i := range fallbacks.list {
+				e := &fallbacks.list[i]
+				if !e.definitive && e.queryExact && e.mock != nil {
+					execDriftCands = append(execDriftCands, e.mock)
+				}
+			}
+			if unique := pickUniqueExcusedMock(ctx, execDriftCands, testsOwn, func(m *models.Mock) bool {
+				return gate.allowsExcusedDrift(m, &gate.driftVerdicts, nil, true, nil)
+			}); unique != nil {
+				matchedResp, matchedMock = recordedResponse(unique), unique
+			} else if lostExactOwnCount == 1 && lostExactOwnMock != nil {
+				matchedResp, matchedMock = lostExactOwnResp, lostExactOwnMock
+				noticeLostStatementOnce(logger, mockDb, lostExactOwnMock.Name, liveStmtQuery)
+			} else {
+				// A miss: its report reads the gate's diagnostics as the walk
+				// gave them.
+				fallbacks.diagnose()
+			}
 		} else {
 			// A miss: its report reads the gate's diagnostics as the walk
 			// gave them.
