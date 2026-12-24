@@ -111,8 +111,8 @@ func compareResponseBodies(status string, mockOperation, testOperation *models.O
 	// Score from the schemas, in both modes, so a mock's score never depends on
 	// which mode computed it.
 	score := schemaSimilarity(
-		mockOperation.Responses[status].Content["application/json"].Schema,
-		testResponse.Content["application/json"].Schema,
+		scoredRoot(mockOperation.Responses[status].Content["application/json"].Schema),
+		scoredRoot(testResponse.Content["application/json"].Schema),
 	)
 
 	validatedJSON, err := matcher.ValidateAndMarshalJSON(logger, &mockResponseBodyStr, &testResponseBodyStr)
@@ -138,6 +138,21 @@ func compareResponseBodies(status string, mockOperation, testOperation *models.O
 	}
 
 	return score, true, nil
+}
+
+// scoredRoot is the schema a response root is scored as: itself, except for a
+// recorded JSON null. That one is generated as a nullable string, since OpenAPI
+// 3.0 has no null type, but a null says nothing about the type the endpoint
+// returns otherwise, and keploy releases before that wrote it as an object with
+// no properties. `keploy contract download` copies the other service's schema
+// verbatim, so both spellings meet here; scoring both as that object keeps a
+// null from failing a contract over its placeholder type. Only a null root is
+// generated nullable.
+func scoredRoot(s models.Schema) models.Schema {
+	if s.Nullable && s.Type == "string" {
+		return models.Schema{Type: "object"}
+	}
+	return s
 }
 
 // schemaSimilarity reports the fraction of what the mock's response schema
