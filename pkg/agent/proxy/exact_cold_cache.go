@@ -48,21 +48,20 @@ func (c *coldCacheState) reset() {
 	c.ownedByTest = nil
 	c.byKind = nil
 	c.cacheRev = 0
+	c.rev.Add(1)
 	c.mu.Unlock()
 
 	c.noticesMu.Lock()
 	c.notices = nil
 	c.noticesMu.Unlock()
-
-	c.rev.Add(1)
 }
 
 func (c *coldCacheState) invalidateCache() {
 	c.mu.Lock()
 	c.byKind = nil
 	c.cacheRev = 0
-	c.mu.Unlock()
 	c.rev.Add(1)
+	c.mu.Unlock()
 }
 
 func (c *coldCacheState) setOwners(ownerByMock map[string]string, testOrder []string) {
@@ -88,13 +87,12 @@ func (c *coldCacheState) setOwners(ownerByMock map[string]string, testOrder []st
 	}
 	c.byKind = nil
 	c.cacheRev = 0
+	c.rev.Add(1)
 	c.mu.Unlock()
 
 	c.noticesMu.Lock()
 	c.notices = nil
 	c.noticesMu.Unlock()
-
-	c.rev.Add(1)
 }
 
 // noteTestOpened records a test's opening (even when it owns zero mocks) and
@@ -168,11 +166,9 @@ func (c *coldCacheState) noteTestOpened(test string, owned []*models.Mock) {
 	if needInvalidate {
 		c.byKind = nil
 		c.cacheRev = 0
-	}
-	c.mu.Unlock()
-	if needInvalidate {
 		c.rev.Add(1)
 	}
+	c.mu.Unlock()
 }
 
 // SetColdCacheOwners installs the staged set's mock->ownerTest map and
@@ -231,10 +227,10 @@ func (m *MockManager) coldCacheOpenStart(openTest string) time.Time {
 }
 
 func (m *MockManager) coldCacheSetFor(kind models.Kind, openTest string) (integrations.ColdCacheSet, bool) {
-	curRev := m.exact.coldCache.rev.Load() + 1
 	fallbackStart := m.coldCacheOpenStart(openTest)
 
 	m.exact.coldCache.mu.Lock()
+	curRev := m.exact.coldCache.rev.Load() + 1
 	if m.exact.coldCache.cacheRev == curRev {
 		if cached, ok := m.exact.coldCache.byKind[kind]; ok {
 			pivot := m.coldCachePivotLocked(cached, openTest, fallbackStart)
@@ -365,6 +361,9 @@ func (m *MockManager) coldCacheSetFor(kind models.Kind, openTest string) (integr
 	}
 
 	// Publish into cache only if rev did not advance while we built it.
+	// If rev advanced concurrently, keep the pre-advance curRev (< newRev) on
+	// the returned snapshot so callers keying an index by Rev never alias stale
+	// candidates under the newer revision.
 	m.exact.coldCache.mu.Lock()
 	if m.exact.coldCache.rev.Load()+1 == curRev {
 		if m.exact.coldCache.cacheRev != curRev || m.exact.coldCache.byKind == nil {
@@ -372,8 +371,6 @@ func (m *MockManager) coldCacheSetFor(kind models.Kind, openTest string) (integr
 			m.exact.coldCache.cacheRev = curRev
 		}
 		m.exact.coldCache.byKind[kind] = cands
-	} else {
-		curRev = m.exact.coldCache.rev.Load() + 1
 	}
 	pivot := m.coldCachePivotLocked(cands, openTest, fallbackStart)
 	m.exact.coldCache.mu.Unlock()
