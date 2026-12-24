@@ -2,6 +2,7 @@ package replayer
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -335,6 +336,52 @@ func TestExactExecuteAndQuery_JSONKeyOrderUniqueFitAndAmbiguityRefused(t *testin
 		resp, matched, _, err := matchCommand(context.Background(), zap.NewNop(), liveReordered, mm, dctx, nil, nil)
 		if err != nil || !matched || resp == nil {
 			t.Fatalf("unique JSON key-order COM_QUERY failed: matched=%v err=%v", matched, err)
+		}
+	})
+
+	t.Run("pick_first_ordered_filters_testsOwn_before_512_cap_and_lookalike_flag", func(t *testing.T) {
+		cands := make([]*models.Mock, 520)
+		for i := range cands {
+			cands[i] = &models.Mock{Name: "m-" + strconv.Itoa(i)}
+		}
+		testsOwn := func(m *models.Mock) bool {
+			return m.Name == "m-518"
+		}
+		picked, lookAlike := pickFirstOrderedExcusedMock(context.Background(), cands, testsOwn, true, func(m *models.Mock) bool {
+			return m.Name == "m-518"
+		})
+		if picked == nil || picked.Name != "m-518" {
+			t.Fatalf("owned candidate at index 518 past 512 non-owned must be served, got %v", picked)
+		}
+		if lookAlike {
+			t.Fatal("single fitting owned candidate must set lookAlike=false")
+		}
+
+		// Two fitting candidates out of 520 -> lookAlike=true, stops in O(1).
+		evals := 0
+		picked2, lookAlike2 := pickFirstOrderedExcusedMock(context.Background(), cands, nil, true, func(m *models.Mock) bool {
+			evals++
+			return m.Name == "m-0" || m.Name == "m-1"
+		})
+		if picked2 == nil || picked2.Name != "m-0" || !lookAlike2 {
+			t.Fatalf("two fitting candidates: got picked=%v lookAlike=%v, want m-0 & true", picked2, lookAlike2)
+		}
+		if evals != 2 {
+			t.Fatalf("expected O(1) stop after 2 evaluations, got %d", evals)
+		}
+
+		// Single fit at index 0 among 520 eligible candidates -> stops at 512
+		// and serves the best fit found so far (never hard-refuses).
+		evals3 := 0
+		picked3, lookAlike3 := pickFirstOrderedExcusedMock(context.Background(), cands, nil, true, func(m *models.Mock) bool {
+			evals3++
+			return m.Name == "m-0"
+		})
+		if picked3 == nil || picked3.Name != "m-0" || !lookAlike3 {
+			t.Fatalf("fit at 0 capped at 512: got picked=%v lookAlike=%v, want m-0 & true", picked3, lookAlike3)
+		}
+		if evals3 != maxUniqueFitCandidates {
+			t.Fatalf("expected cap stop at %d evaluations, got %d", maxUniqueFitCandidates, evals3)
 		}
 	})
 }
