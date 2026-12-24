@@ -120,8 +120,14 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				PacketBundle: *commandPkt,
 			}
 
-			// Match the request with the mock
-			resp, ok, miss, err := matchCommand(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise)
+			// Match the request with the mock.
+			// Thread record's active learn round (matching http/decode.go:539:
+			// opts.Learn && !integrations.LearnEnded(mockDb)) so Tier 3 dynamicval
+			// skips only during an active learn round, never during normal replay
+			// (where proxy.Proxy attaches learn.Tracker with opts.Learn=false) or
+			// cluster auto-replay detect-on-serve (opts.NoiseDetection()).
+			matchCtx := withMySQLLearnRound(ctx, opts.Learn && !integrations.LearnEnded(mockDb))
+			resp, ok, miss, err := matchCommand(matchCtx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise)
 			if err != nil {
 				if err == io.EOF {
 					logger.Debug("Connection closing due to EOF from matchCommand",

@@ -11,6 +11,7 @@ import (
 	"iter"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -20,8 +21,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
-	// vitesslog must load before any vitess code logs: see that package.
-	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
+	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog" // vitesslog must load before any vitess code logs: see that package.
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -210,12 +210,12 @@ func querySigOf(sig string) string {
 // learns MySQL noise there: the drifted recording is never served, so
 // detect-on-serve never sees it, and the proven switch's learn round does
 // not cover MySQL.
-const exactDriftNextSteps = "Each recording of this statement was made with other parameters (the listed fields), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, mark the listed field as noise, written as listed, in keploy.yml, under test.globalNoise.global.requestBody: {\"body.parameters.0.value\": []}. Or, for one recording, add it to the noise.req list of the recording's document in mocks.yaml. Otherwise the call changed since it was recorded: re-record the test."
+const exactDriftNextSteps = "Each recording of this statement was made with other parameters (the listed fields), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, first narrow noise to this recording by adding the listed field to the noise.req list of the recording's document in mocks.yaml (or use a value pattern such as a UUID regex). To ignore it globally, add it in keploy.yml, under test.globalNoise.global.requestBody: {\"body.parameters.0.value\": []} (note: global noise applies to every statement in every set). Otherwise the call changed since it was recorded: re-record the test."
 
 // exactLiteralNextSteps is the same, for a COM_QUERY whose inline literals,
 // or the query attributes its statement reads, drifted
 // (strictGate.allowsLiterals).
-const exactLiteralNextSteps = "Each recording of this statement was made with other inline literals or query attributes (the listed fields; literals by position), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, mark the listed field as noise, written as listed, in keploy.yml, under test.globalNoise.global.requestBody: {\"body.query.literals.0\": []}. Or, for one recording, add it to the noise.req list of the recording's document in mocks.yaml. Otherwise the call changed since it was recorded: re-record the test."
+const exactLiteralNextSteps = "Each recording of this statement was made with other inline literals or query attributes (the listed fields; literals by position), which are not noise: keploy does not answer a call with another call's rows. If the application sends a value that changes on every run, first narrow noise to this recording by adding the listed field to the noise.req list of the recording's document in mocks.yaml (or use a value pattern such as a UUID regex). To ignore it globally, add it in keploy.yml, under test.globalNoise.global.requestBody: {\"body.query.literals.0\": []} (note: global noise applies to every statement in every set). Otherwise the call changed since it was recorded: re-record the test."
 
 // sameQueryStructure reports whether two statements parse to the same tree
 // shape (getQueryStructure: identifier-blind). Neither parsing is no.
@@ -467,6 +467,19 @@ type matchOptions struct {
 	// served, when set, is written with the recording the command was
 	// answered with, for the connection rule (bindAfter).
 	served *servedRecording
+	// outsideSet / outsideTestView / useOutsidePool freeze the outside-of-test
+	// decision once at matchCommand entry across refusedConsume retries so a
+	// mid-match view close never reclassifies an in-test call. initOutsidePool
+	// / initOutsideAhead carry the initial OutsideTestPool snapshot so the first
+	// attempt avoids a second pool scan. isAhead identifies next-test ahead
+	// recordings held by a pool view.
+	outsideSet         bool
+	outsideTestView    bool
+	useOutsidePool     bool
+	outsideSnap        *mysqlOutsideSnapshot
+	outsideCache       *mysqlOutsideCache
+	hasInitOutsideSnap bool
+	isAhead            func(string) bool
 }
 
 // matchCommand matches one live command-phase request against the mock pool.
@@ -496,12 +509,27 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// test's own recordings answer never asks.
 	var own []*models.Mock
 	held := db
-	db = integrations.OwnRepeatRead(db, call, func() bool {
+	db = integrations.OwnRepeatCall(db, call, mysqlCommandIsWrite(req, decodeCtx), func() bool {
 		own = ownCommands.Of(held, commandType(req.PacketBundle))
 		return len(ownRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 1)) > 0
 	})
 	var served servedRecording
-	opts := matchOptions{restaged: restaged, served: &served}
+	initSnap, initCache, outside, useOutsidePool := mysqlOutsidePool(db)
+	var isAheadFn func(string) bool
+	if outside && !useOutsidePool && call.Read() {
+		isAheadFn = call.Held
+	}
+	opts := matchOptions{
+		restaged:           restaged,
+		served:             &served,
+		outsideSet:         true,
+		outsideTestView:    outside,
+		useOutsidePool:     useOutsidePool,
+		outsideSnap:        initSnap,
+		outsideCache:       initCache,
+		hasInitOutsideSnap: useOutsidePool,
+		isAhead:            isAheadFn,
+	}
 	resp, ok, miss, err := matchCommandWith(ctx, logger, req, db, decodeCtx, noiseEngine, userBodyNoise, opts)
 	// A consume the store refused (integrations.ConsumeRefused: under exact
 	// serving, a test mock that already answered, perhaps on another
@@ -523,6 +551,9 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			opts.refused = make(map[*models.Mock]struct{})
 		}
 		opts.refused[refused.mock] = struct{}{}
+		opts.hasInitOutsideSnap = false
+		opts.outsideSnap = nil
+		opts.outsideCache = nil
 		resp, ok, miss, err = matchCommandWith(ctx, logger, req, db, decodeCtx, noiseEngine, userBodyNoise, opts)
 	}
 	// A command that missed before the background could answer it asks now
@@ -532,6 +563,9 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 	// against the background.
 	hidden := miss != nil && integrations.OwnRepeat(db)
 	if hidden && err == nil {
+		opts.hasInitOutsideSnap = false
+		opts.outsideSnap = nil
+		opts.outsideCache = nil
 		resp, ok, miss, err = matchCommandWith(ctx, logger, req, db, decodeCtx, noiseEngine, userBodyNoise, opts)
 	}
 	// A store that marked the command's round but could not hold it read
@@ -555,10 +589,14 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		miss.places = miss.places.or(everyPlace)
 		miss.fieldDiffs = miss.places.fieldDiffs(miss.fieldDiffs, "")
 	}
-	if !ok && err == nil && !hidden && !restaged() && unheld == "" &&
-		(miss == nil || (miss.matchPhase != models.MatchPhaseStrict && miss.strictRejected == 0)) {
-		if rtResp, hit := tryReadThrough(logger, req, decodeCtx, held); hit {
-			return rtResp, true, nil, nil
+	if !ok && err == nil && !restaged() && unheld == "" {
+		if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise, restaged); hit {
+			return ccResp, true, nil, nil
+		}
+		if !hidden && (miss == nil || (miss.matchPhase != models.MatchPhaseStrict && miss.strictRejected == 0)) {
+			if rtResp, hit := tryReadThrough(logger, req, decodeCtx, held); hit {
+				return rtResp, true, nil, nil
+			}
 		}
 	}
 	if miss != nil {
@@ -612,9 +650,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		sCOM_STMT_SLD   = mysql.CommandStatusToString(mysql.COM_STMT_SEND_LONG_DATA)
 	)
 
-	// Fast path: QUIT may have no mock
+	// Fast path: QUIT always ends the connection cleanly (even if ctx was
+	// canceled during shutdown).
 	if req.Header.Type == sCOM_QUIT {
 		return nil, false, nil, io.EOF
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, nil, ctx.Err()
 	}
 
 	// Hold the in-flight window guard from before EnsureWindowCohort /
@@ -669,8 +711,31 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// pass nor the binding (boundRecording), and the first pass and the full
 	// scan agree.
 	winStart, winEnd := mockDb.CurrentTestWindow()
-	exactServing := integrations.ExactServing(mockDb)
-	if exactServing {
+	rawExactServing := integrations.ExactServing(mockDb)
+	outside := opts.outsideTestView
+	useOutsidePool := opts.useOutsidePool
+	var outsideSnap *mysqlOutsideSnapshot
+	var outsideCache *mysqlOutsideCache
+	var outsideAheadMocks []*models.Mock
+	var outsideAheadSet map[string]struct{}
+	if !opts.outsideSet {
+		outsideSnap, outsideCache, outside, useOutsidePool = mysqlOutsidePool(mockDb)
+	} else if useOutsidePool {
+		if opts.hasInitOutsideSnap {
+			outsideSnap, outsideCache = opts.outsideSnap, opts.outsideCache
+		} else {
+			outsideSnap, _, outsideCache = getMySQLOutsideSnapshot(mockDb)
+		}
+	}
+	if useOutsidePool {
+		giantMySQL = false
+		if outsideSnap != nil {
+			outsideAheadMocks = outsideSnap.ahead
+			outsideAheadSet = outsideSnap.aheadSet
+		}
+	}
+	exactServing := rawExactServing && !outside
+	if rawExactServing || useOutsidePool {
 		winStart, winEnd = time.Time{}, time.Time{}
 	}
 	windowActive := !winStart.IsZero() && !winEnd.IsZero()
@@ -799,7 +864,17 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// tier. A recording of another statement of another shape never
 	// scores, in either mode (matchStmtExecutePacketQueryAware,
 	// matchQueryLive).
-	sameStatementOnly := integrations.ExactMatching(mockDb)
+	sameStatementOnly := mysqlExactMatching(mockDb) && !outside
+	isAhead := func(mk *models.Mock) bool {
+		if !outside || mk == nil {
+			return false
+		}
+		if useOutsidePool {
+			_, hit := outsideAheadSet[mk.Name]
+			return hit
+		}
+		return opts.isAhead != nil && opts.isAhead(mk.Name)
+	}
 	// testsOwn reports whether an EXECUTE candidate is the open test's own,
 	// the one the EXECUTE ranking below prefers to every other recording.
 	// While a window is active that is a recording inside it. Under exact
@@ -1003,6 +1078,35 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 
 	// pool is the full merged pool; loadPool fills it on first need.
 	loadPool := func() error {
+		if useOutsidePool {
+			if !tiersRead {
+				var err error
+				if connectionTier, err = fetchConnectionTier(); err != nil {
+					return err
+				}
+				tiersRead = true
+			}
+			perTestTier = outsideAheadMocks
+			var orderedPool []*models.Mock
+			if sp := outsideSnap.sortedPool(); len(sp) > 0 {
+				orderedPool = make([]*models.Mock, 0, len(sp))
+				outsideCache.yieldOrdered(sp, func(mk *models.Mock) bool {
+					orderedPool = append(orderedPool, mk)
+					return true
+				})
+			}
+			var activeAhead []*models.Mock
+			for _, am := range outsideAheadMocks {
+				if am != nil && !outsideCache.isDeleted(am.Name) {
+					activeAhead = append(activeAhead, am)
+				}
+			}
+			pool = merge(activeAhead, orderedPool, connectionTier)
+			if len(pool) == 0 {
+				logger.Debug("the mysql mock pool is empty")
+			}
+			return nil
+		}
 		var sessionMocks []*models.Mock
 		var err error
 		if tiersRead {
@@ -1155,20 +1259,30 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// session tier through it, so that walk computes the keys of its own kind
 	// of command alone, once per staging.
 	keyReader, _ := mockDb.(integrations.SessionKeyReader)
-	if opts.fullScan || giantMySQL {
+	if opts.fullScan || giantMySQL || useOutsidePool {
 		keyReader = nil
 	}
-	windowPass := !opts.fullScan && windowActive &&
+	windowPass := !opts.fullScan && !useOutsidePool && windowActive &&
 		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC)
 	// liveExec is a live COM_STMT_EXECUTE's statement, as every candidate is
 	// compared with it.
 	var liveExec liveExecStatement
-	if act, _ := req.Message.(*mysql.StmtExecutePacket); act != nil && decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
-		liveExec = newLiveExecStatement(strings.TrimSpace(decodeCtx.StmtIDToQuery[act.StatementID]))
+	liveExecParams := -1
+	if act, _ := req.Message.(*mysql.StmtExecutePacket); act != nil && decodeCtx != nil {
+		if decodeCtx.StmtIDToQuery != nil {
+			liveExec = newLiveExecStatement(strings.TrimSpace(decodeCtx.StmtIDToQuery[act.StatementID]))
+		}
+		if prep := decodeCtx.PreparedStatements[act.StatementID]; prep != nil {
+			liveExecParams = int(prep.NumParams)
+		}
 	}
 	// scanKey is the key the keyed pass reads the session tier under, and
 	// scanIndex the index that files it.
 	scanKey, scanIndex := "", preparedIndex
+	execFallbackKey := ""
+	execParamKey := ""
+	execParamSkipKey := ""
+	keyedExecParam := false
 	switch req.Header.Type {
 	case sCOM_STMT_PREP:
 		scanKey = keyPrepare + liveStatement
@@ -1176,7 +1290,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		scanKey = keyClose
 	case sCOM_QUERY:
 		if qp, _ := req.Message.(*mysql.QueryPacket); !windowActive && qp != nil && !readsLegacy(qp) {
-			scanKey, scanIndex = keyQuery+liveStatement, queryIndex
+			scanKey, scanIndex = queryIndexKey(liveStatement), queryIndex
 		}
 	case sCOM_STMT_EXEC:
 		if !windowActive && liveExec.identity != "" && keyReader != nil {
@@ -1185,14 +1299,43 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				unnamed = true
 				return false
 			}); err == nil && !unnamed {
-				scanKey, scanIndex = keyExecute+foldKey(liveExec.identity), executeIndex
+				stmtFold := foldKey(liveExec.identity)
+				execKey := keyExecute + stmtFold
+				scanKey, scanIndex = execKey, executeIndex
+				if act, _ := req.Message.(*mysql.StmtExecutePacket); act != nil && !liveExec.readsAttributes && len(userBodyNoise) == 0 {
+					if pk, ok := executeParamKey(stmtFold, executeOwnParameters(act, liveExecParams)); ok {
+						execParamKey = pk
+						execParamSkipKey = executeParamSkipKey(stmtFold)
+						execFallbackKey = execKey
+					}
+				}
 			}
 		}
 	}
 	keyedPass := keyReader != nil && scanKey != ""
+	// outsideKeyedPass uses the OutsidePoolRevision-cached per-command index
+	// so start-up and gap calls do not scan or merge a large pool per call.
+	outsideScanKey, outsideIdxKind := "", mysqlOutsideIdxNone
+	if useOutsidePool && !opts.fullScan && outsideSnap != nil {
+		switch req.Header.Type {
+		case sCOM_STMT_PREP:
+			outsideScanKey, outsideIdxKind = keyPrepare+liveStatement, mysqlOutsideIdxPrepared
+		case sCOM_STMT_CLOSE:
+			outsideScanKey, outsideIdxKind = keyClose, mysqlOutsideIdxPrepared
+		case sCOM_QUERY:
+			if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && !readsLegacy(qp) {
+				outsideScanKey, outsideIdxKind = liveStatement, mysqlOutsideIdxQuery
+			}
+		case sCOM_STMT_EXEC:
+			if liveExec.identity != "" && !outsideSnap.hasUnnamedExec(outsideCache) {
+				outsideScanKey, outsideIdxKind = keyExecute+foldKey(liveExec.identity), mysqlOutsideIdxExecute
+			}
+		}
+	}
+	outsideKeyedPass := outsideScanKey != ""
 	// keyedExec is the keyed pass of a COM_STMT_EXECUTE (no window is active).
-	keyedExec := keyedPass && req.Header.Type == sCOM_STMT_EXEC
-	firstPass := windowPass || keyedPass
+	keyedExec := (keyedPass || outsideKeyedPass) && req.Header.Type == sCOM_STMT_EXEC
+	firstPass := windowPass || keyedPass || outsideKeyedPass
 	// walkErr is what the keyed walk of the session tier failed with, if it
 	// failed.
 	var walkErr error
@@ -1274,29 +1417,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		return slices.Values(pool)
 	}
 	windowReader, hasWindowReader := mockDb.(integrations.SessionWindowReader)
-	switch {
-	case keyedPass:
-		// A store that hands the per-test tier over one mock at a time
-		// (integrations.PerTestRanger) is read that way, and the walk stops
-		// where the command settles: under exact serving, at the open test's
-		// next recording, so a test that owns thousands of mocks costs each
-		// of its commands what a test that owns a few does. Another store's
-		// per-test tier is read whole, once per command.
-		ranger, ranges := mockDb.(integrations.PerTestRanger)
-		if ranges {
-			var err error
-			if connectionTier, err = fetchConnectionTier(); err != nil {
-				return nil, false, nil, err
-			}
-		} else if err := readTiers(); err != nil {
-			return nil, false, nil, err
-		}
-		key, index := scanKey, scanIndex
-		// The per-test and connection tiers are walked whole, unless the
-		// command settles first. Under exact serving the per-test tier leads
-		// with the open test's unanswered mocks, which the keyed walk of the
-		// session tier leaves out.
-		candidates = func(yield func(*models.Mock) bool) {
+	ranger, ranges := mockDb.(integrations.PerTestRanger)
+	makeKeyedCandidates := func(index *integrations.MockIndex, key string, tryExecParam bool) iter.Seq[*models.Mock] {
+		return func(yield func(*models.Mock) bool) {
 			stopped := false
 			if ranges {
 				if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
@@ -1316,12 +1439,47 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if stopped {
 				return
 			}
-			if err := keyReader.RangeSessionMocksWithKey(index, key, func(mk *models.Mock) bool {
-				stopped = !yield(mk)
-				return !stopped
-			}); err != nil {
-				walkErr = err
-				return
+			walkIndex, walkKey := index, key
+			if tryExecParam && execParamKey != "" {
+				hasExecHit := false
+				if err := keyReader.RangeSessionMocksWithKey(executeIndex, execFallbackKey, func(*models.Mock) bool {
+					hasExecHit = true
+					return false
+				}); err != nil {
+					walkErr = err
+					return
+				} else if !hasExecHit {
+					// No session mocks exist for this statement; skip straight
+					// to connectionTier without building executeParamIndex.
+					walkIndex = nil
+				} else {
+					hasSkip := false
+					if err := keyReader.RangeSessionMocksWithKey(executeParamIndex, execParamSkipKey, func(*models.Mock) bool {
+						hasSkip = true
+						return false
+					}); err != nil {
+						hasSkip = true
+					}
+					if !hasSkip {
+						hasParamHit := false
+						if err := keyReader.RangeSessionMocksWithKey(executeParamIndex, execParamKey, func(*models.Mock) bool {
+							hasParamHit = true
+							return false
+						}); err == nil && hasParamHit {
+							walkIndex, walkKey = executeParamIndex, execParamKey
+							keyedExecParam = true
+						}
+					}
+				}
+			}
+			if walkIndex != nil {
+				if err := keyReader.RangeSessionMocksWithKey(walkIndex, walkKey, func(mk *models.Mock) bool {
+					stopped = !yield(mk)
+					return !stopped
+				}); err != nil {
+					walkErr = err
+					return
+				}
 			}
 			if stopped {
 				return
@@ -1332,6 +1490,52 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 			}
 		}
+	}
+	switch {
+	case outsideKeyedPass:
+		if !tiersRead {
+			var err error
+			if connectionTier, err = fetchConnectionTier(); err != nil {
+				return nil, false, nil, err
+			}
+			perTestTier = outsideAheadMocks
+			tiersRead = true
+		}
+		singleMock, bucket := outsideSnap.lookup(outsideIdxKind, outsideScanKey, outsideCache)
+		candidates = func(yield func(*models.Mock) bool) {
+			for _, mk := range outsideAheadMocks {
+				if mk == nil || outsideCache.isDeleted(mk.Name) {
+					continue
+				}
+				if !yield(mk) {
+					return
+				}
+			}
+			if singleMock != nil {
+				if !outsideCache.isDeleted(singleMock.Name) {
+					if !yield(singleMock) {
+						return
+					}
+				}
+			} else if !outsideCache.yieldOrdered(bucket, yield) {
+				return
+			}
+			for _, mk := range connectionTier {
+				if !yield(mk) {
+					return
+				}
+			}
+		}
+	case keyedPass:
+		if ranges {
+			var err error
+			if connectionTier, err = fetchConnectionTier(); err != nil {
+				return nil, false, nil, err
+			}
+		} else if err := readTiers(); err != nil {
+			return nil, false, nil, err
+		}
+		candidates = makeKeyedCandidates(scanIndex, scanKey, execParamKey != "")
 	case windowPass && hasWindowReader:
 		readStart, readEnd := winStart, winEnd
 		if windowOwner != nil && !exactServing {
@@ -1437,7 +1641,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	}
 	if req.Header.Type == sCOM_STMT_EXEC && debugOn {
 		stmtMocks := []string{}
-		for _, mock := range pool {
+		for idx, mock := range pool {
+			if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+				return nil, false, nil, ctx.Err()
+			}
 			if mock.Kind != models.MySQL {
 				continue
 			}
@@ -1474,6 +1681,47 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		prepMemo           map[prepKey]string
 	)
 	recordedQuery := func(connID string, stmtID uint32) (string, error) {
+		if useOutsidePool && outsideSnap != nil {
+			k := prepKey{connID, stmtID}
+			if q, ok := prepMemo[k]; ok {
+				return q, nil
+			}
+			if prepMemo == nil {
+				if !tiersRead {
+					var err error
+					if connectionTier, err = fetchConnectionTier(); err != nil {
+						return "", err
+					}
+					perTestTier = outsideAheadMocks
+					tiersRead = true
+				}
+				tierPrep, connPrep = firstPrepEntries(perTestTier), firstPrepEntries(connectionTier)
+				prepMemo = map[prepKey]string{}
+			}
+			q, found := tierPrep[k]
+			if !found {
+				singlePrep, bucket := outsideSnap.lookup(mysqlOutsideIdxPrepared, prepEntryKey(connID, stmtID), outsideCache)
+				checkPrep := func(mk *models.Mock) bool {
+					if c, e, ok := recordedPrepEntry(mk); ok && c == connID && e.statementID == stmtID {
+						q, found = e.query, true
+						return false
+					}
+					return true
+				}
+				if singlePrep != nil {
+					if !outsideCache.isDeleted(singlePrep.Name) {
+						checkPrep(singlePrep)
+					}
+				} else {
+					outsideCache.yieldOrdered(bucket, checkPrep)
+				}
+				if !found {
+					q = connPrep[k]
+				}
+			}
+			prepMemo[k] = q
+			return q, nil
+		}
 		if keyReader == nil {
 			if prepByConn == nil {
 				if pool == nil {
@@ -1549,61 +1797,20 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// numbered from 0 by each run, and a later run's handshake or PREPARE
 	// says nothing of an earlier run's EXECUTE. A zero time says nothing and
 	// is taken.
-	type preparedAt struct {
-		id uint32
-		at time.Time
-	}
-	var (
-		evidenceRead bool
-		handshakeAt  map[string]time.Time
-		preparedOn   map[string][]preparedAt
-	)
-	precedes := func(evidence, exec time.Time) bool {
-		return evidence.IsZero() || exec.IsZero() || !evidence.After(exec)
-	}
+	var ev *prepEvidenceIndex
 	lostStatements := func(unknown []*models.Mock) ([]*models.Mock, error) {
-		if !evidenceRead {
+		if ev == nil {
 			if pool == nil {
 				if err := loadPool(); err != nil {
 					return nil, err
 				}
 			}
-			evidenceRead = true
-			handshakeAt = map[string]time.Time{}
-			preparedOn = map[string][]preparedAt{}
-			for _, m := range pool {
-				if c, e, ok := recordedPrepEntry(m); ok {
-					preparedOn[c] = append(preparedOn[c], preparedAt{e.statementID, m.Spec.ReqTimestampMock})
-				}
-				if c := m.Spec.Metadata["connID"]; m.Kind == models.MySQL && m.Spec.Metadata["type"] == "config" && c != "" {
-					if at, seen := handshakeAt[c]; !seen || m.Spec.ReqTimestampMock.Before(at) {
-						handshakeAt[c] = m.Spec.ReqTimestampMock
-					}
-				}
+			var err error
+			if ev, err = buildPrepEvidenceIndex(ctx, pool); err != nil {
+				return nil, err
 			}
 		}
-		var out []*models.Mock
-		for _, m := range unknown {
-			c, x := m.Spec.Metadata["connID"], m.Spec.ReqTimestampMock
-			if at, ok := handshakeAt[c]; ok && precedes(at, x) {
-				out = append(out, m)
-				continue
-			}
-		scan:
-			for _, r := range m.Spec.MySQLRequests {
-				exec, _ := r.Message.(*mysql.StmtExecutePacket)
-				if exec == nil {
-					continue
-				}
-				for _, p := range preparedOn[c] {
-					if p.id < exec.StatementID && precedes(p.at, x) {
-						out = append(out, m)
-						break scan
-					}
-				}
-			}
-		}
-		return out, nil
+		return ev.findLost(ctx, unknown)
 	}
 
 	// The whole prepared-statement index, for the debug log only.
@@ -1676,13 +1883,26 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		//                     (exact) match is found anywhere in the pool.
 		//   matchedMock     — the mock owning matchedResp; consumed/updated
 		//                     via updateMock once selected.
-		maxMatchedCount  int
-		matchedResp      *mysql.Response
-		matchedMock      *models.Mock
-		queryMatched     bool
-		stmtMatched      bool
-		bestPartialMock  *models.Mock // closest non-exact match for diff reporting
-		bestPartialQuery string       // query of the closest partial match
+		maxMatchedCount      int
+		matchedResp          *mysql.Response
+		matchedMock          *models.Mock
+		queryMatched         bool
+		stmtMatched          bool
+		maskedQueryOwnCount  int
+		maskedQueryPoolCount int
+		maskedQueryOwnLast   *models.Mock
+		maskedQueryPoolLast  *models.Mock
+		matchedQueryUsedMask bool
+		maskedExecOwnResp    *mysql.Response
+		maskedExecOwnMock    *models.Mock
+		maskedExecOwnCount   int
+		maskedExecPoolResp   *mysql.Response
+		maskedExecPoolMock   *models.Mock
+		maskedExecPoolCount  int
+		closeExactMatch      bool
+		initDbExactMatch     bool
+		bestPartialMock      *models.Mock // closest non-exact match for diff reporting
+		bestPartialQuery     string       // query of the closest partial match
 
 		// Reporting-only closeness, tracked SEPARATELY from the score above.
 		// The score is a correctness signal — a candidate that is not the same
@@ -1746,6 +1966,24 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		paramsOnlyMockWindow *models.Mock
 		paramsOnlyResp       *mysql.Response
 		paramsOnlyMock       *models.Mock
+
+		// lostExactOwn*: under exact matching, an older recording whose
+		// statement is lost (expectedQuery == "") is treated as unknown, not
+		// different: if no recording of the live statement fits and exactly
+		// one of the open test's own lost-statement recordings has equal
+		// parameters, it answers with one per-set notice; if two fit, refuse.
+		lostExactOwnResp  *mysql.Response
+		lostExactOwnMock  *models.Mock
+		lostExactOwnCount int
+
+		// queryLiteralCands records same-statement COM_QUERY candidates
+		// rejected by strictGate.allowsLiterals (or dynamic-table candidates)
+		// during the walk so that if no exact or noise-excused candidate
+		// matches under sameStatementOnly, JSON key-order or dynamicval
+		// excusal can run.
+		queryLiteralCands []*models.Mock
+		prepDynTableCands []*models.Mock
+		execDynTableCands []*models.Mock
 
 		// COM_QUERY in-window preference (parity with the COM_STMT_EXECUTE
 		// branch from #4235). A parameterless statement (Spring
@@ -1829,8 +2067,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		score int
 		// recorded is the recorded statement: its identity for COM_QUERY and
 		// COM_STMT_PREPARE, the query its PREPARE recorded for COM_STMT_EXECUTE.
-		recorded   string
-		queryExact bool // COM_STMT_EXECUTE's query-exact signal
+		recorded     string
+		queryExact   bool // COM_STMT_EXECUTE's query-exact signal
+		usedMask     bool // COM_STMT_EXECUTE matched via mock.Noise masked parameter
+		rejectedMask bool // COM_STMT_EXECUTE rejected because a masked parameter was empty
 	}
 	var evaluated map[evalKey]evalResult
 	if firstPass {
@@ -1853,7 +2093,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			}
 		}
 		ok, c, id := matchQueryLive(logger, recorded, req.PacketBundle, lq, getQuery)
-		if sameStatementOnly && !ok && c > 0 && maskSQLLiterals(id) != lq.maskedLiterals() {
+		if (sameStatementOnly || isAhead(mock)) && !ok && c > 0 && c != scoreQueryLiteralDrift && c != scoreQueryLiteralDrift+1 && !maskedLiteralsEqual(id, lq.maskedLiterals()) {
 			c = 0
 		}
 		if firstPass && evaluated != nil {
@@ -1988,9 +2228,22 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					if actClose, _ := req.PacketBundle.Message.(*mysql.StmtClosePacket); actClose != nil && decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
 						actualQuery = strings.TrimSpace(decodeCtx.StmtIDToQuery[actClose.StatementID])
 					}
+					exactClose := false
+					if expectedQuery != "" && actualQuery != "" {
+						exactClose = strings.EqualFold(sqlStatementIdentity(expectedQuery), sqlStatementIdentity(actualQuery))
+					} else if expectedQuery == "" && actualQuery == "" {
+						if expClose, _ := mockReq.Message.(*mysql.StmtClosePacket); expClose != nil {
+							if actClose, _ := req.Message.(*mysql.StmtClosePacket); actClose != nil {
+								exactClose = expClose.StatementID == actClose.StatementID
+							}
+						}
+					}
+					if isAhead(mock) && !exactClose {
+						continue
+					}
 					c := matchCloseWithQuery(mockReq.PacketBundle, req.PacketBundle, expectedQuery, actualQuery)
 					if c > maxMatchedCount {
-						maxMatchedCount, matchedResp, matchedMock = c, &mysql.Response{}, mock
+						maxMatchedCount, matchedResp, matchedMock, closeExactMatch = c, &mysql.Response{}, mock, exactClose
 					}
 					// Nothing later can beat the best score a CLOSE reaches.
 					// Only the first pass stops on it: the full scan also
@@ -2023,7 +2276,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						// depend on them), so it is not compared: a statement
 						// vitess cannot parse is compared whole, and a changed
 						// leading comment would refuse it.
-						if !gate.allows(mock) || (sameStatementOnly && liveReadsAttributes && !gate.allowsLiterals(mock)) {
+						if !gate.allows(mock) || ((sameStatementOnly || isAhead(mock)) && liveReadsAttributes && !gate.allowsLiterals(mock)) {
+							if sameStatementOnly && !isAhead(mock) && liveReadsAttributes {
+								queryLiteralCands = append(queryLiteralCands, mock)
+							}
 							// A strict-rejected exact-text candidate is still the
 							// closest mock for the mismatch report (parity with
 							// the EXECUTE branch) — without this the miss diff
@@ -2100,7 +2356,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							// made with other inline literals answers only when
 							// every literal that differs is noise
 							// (sameStatementOnly, allowsLiterals).
+							if isAhead(mock) {
+								continue
+							}
 							if sameStatementOnly && !gate.allowsLiterals(mock) {
+								if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
+									queryLiteralCands = append(queryLiteralCands, mock)
+								}
 								continue
 							}
 							// Structure-matched-but-text-drifted candidate: under
@@ -2109,18 +2371,51 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							if !gate.allows(mock) {
 								continue
 							}
+							usedMask := false
+							if sameStatementOnly && len(mock.Noise) > 0 {
+								liveSQL := live.identity
+								if !live.ready {
+									if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+										liveSQL = sqlStatementIdentity(qp.Query)
+									}
+								}
+								fit, reliedOnMask := queryMaskedLiteralsFit(recordedIdentity, liveSQL, util.NewNoiseChecker(mock.Noise))
+								if !fit {
+									continue
+								}
+								usedMask = reliedOnMask
+							}
 							scoreTop = max(scoreTop, c)
 							candOwn := testsOwn(mock)
+							if sameStatementOnly && usedMask {
+								if candOwn {
+									if maskedQueryOwnLast != mock {
+										maskedQueryOwnLast = mock
+										maskedQueryOwnCount++
+									}
+								} else if maskedQueryPoolLast != mock {
+									maskedQueryPoolLast = mock
+									maskedQueryPoolCount++
+								}
+							}
 							candOnBound := candOwn && !waitsForBound(mock)
 							candTxOk := candOwn && txAgrees(mock)
 							candRank := 0
 							if candOwn {
 								candRank = ownerRank(mock)
-								if windowReclaim != nil && !exactServing && windowActive && candTxOk && live.isDML && isConsumablePerTestMock(mock) && maskSQLLiterals(recordedIdentity) == live.maskedLiterals() {
+								if windowReclaim != nil && !exactServing && windowActive && candTxOk && live.isDML && isConsumablePerTestMock(mock) && maskedLiteralsEqual(recordedIdentity, live.maskedLiterals()) {
 									dmlWindowMatches = append(dmlWindowMatches, mock)
 								}
 							}
+							// Under exact matching, a non-masked match (e.g. literal match
+							// or globalNoise/req_body_noise) always takes priority over a
+							// mock.Noise-masked match so an ambiguous masked pair never
+							// shadows a valid non-masked candidate.
+							if sameStatementOnly && matchedMock != nil && !matchedQueryUsedMask && usedMask {
+								continue
+							}
 							better := matchedMock == nil ||
+								(sameStatementOnly && matchedQueryUsedMask && !usedMask) ||
 								(candOwn && !bestScoreOwn) ||
 								(candOwn && bestScoreOwn && candOnBound && !bestScoreOnBound) ||
 								(candOwn == bestScoreOwn && candOnBound == bestScoreOnBound && candTxOk && !bestScoreTxOk) ||
@@ -2129,6 +2424,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							if better {
 								bestScoreOwn, bestScoreOnBound, bestScoreTxOk, bestScoreRank, maxMatchedCount = candOwn, candOnBound, candTxOk, candRank, c
 								matchedResp, matchedMock = &mock.Spec.MySQLResponses[0], mock
+								matchedQueryUsedMask = usedMask
+							}
+						} else if sameStatementOnly && !isAhead(mock) && sqlCouldDifferInDynamicTable(recordedIdentity, live.identity) {
+							if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
+								queryLiteralCands = append(queryLiteralCands, mock)
 							}
 						}
 					}
@@ -2152,6 +2452,14 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						// Reporting only — see nearestMock.
 						if sp, spOk := mockReq.PacketBundle.Message.(*mysql.StmtPreparePacket); spOk {
 							trackNearest(mock, sp.Query, recordedIdentity)
+						}
+						if isAhead(mock) {
+							continue
+						}
+						if sameStatementOnly && sqlCouldDifferInDynamicTable(recordedIdentity, live.identity) {
+							if len(prepDynTableCands) < maxUniqueFitCandidates || testsOwn(mock) {
+								prepDynTableCands = append(prepDynTableCands, mock)
+							}
 						}
 						if c <= maxMatchedCount {
 							continue
@@ -2205,7 +2513,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 							logger.Debug("queries comparison", zap.String("expected_query", sqlLogShape(expectedQuery)), zap.String("actual_query", sqlLogShape(actualQuery)), zap.Uint32("mock_statement_id", expMsg.StatementID), zap.Uint32("actual_statment_id", actMsg.StatementID), zap.Any("connID", mock.Spec.Metadata["connID"]), zap.String("mock_name", mock.Name))
 						}
 
-						ev.ok, ev.score, ev.queryExact = matchStmtExecuteLive(logger, mockReq.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, mock.Name, util.NewNoiseChecker(mock.Noise))
+						ev.ok, ev.score, ev.queryExact, ev.usedMask, ev.rejectedMask = matchStmtExecuteLiveWithMask(logger, mockReq.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, mock.Name, util.NewNoiseChecker(mock.Noise), sameStatementOnly, isAhead(mock))
 						if sameStatementOnly && !ev.ok {
 							ev.score = 0
 						}
@@ -2260,15 +2568,49 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						if !gate.allows(mock) {
 							continue
 						}
+						if isAhead(mock) && ev.usedMask {
+							// Ahead recordings only answer exact literal calls.
+							continue
+						}
 						inWindow := testsOwn(mock)
+						if sameStatementOnly && ev.usedMask && (expectedQuery != "" || liveStmtQuery == "") {
+							// Defer masked-parameter EXECUTE matches so a literal
+							// match takes priority and >=2 ambiguous masked
+							// recordings in the same ownership tier refuse,
+							// including older recordings without a recorded PREPARE.
+							if inWindow {
+								if maskedExecOwnMock != mock {
+									if maskedExecOwnCount == 0 {
+										maskedExecOwnResp, maskedExecOwnMock = &mock.Spec.MySQLResponses[0], mock
+									}
+									maskedExecOwnCount++
+								}
+							} else {
+								if maskedExecPoolMock != mock {
+									if maskedExecPoolCount == 0 {
+										maskedExecPoolResp, maskedExecPoolMock = &mock.Spec.MySQLResponses[0], mock
+									}
+									maskedExecPoolCount++
+								}
+							}
+							continue
+						}
 						switch {
-						case expectedQuery == "" && sameStatementOnly && liveStmtQuery != "":
-							// Under exact serving a recording whose
-							// statement is lost does not answer a command
-							// whose statement is known: equal parameters
-							// do not make it the same statement
-							// (sameStatementOnly). It is the nearest for
-							// the miss report.
+						case expectedQuery == "" && (sameStatementOnly || isAhead(mock)) && liveStmtQuery != "":
+							// Older recording whose statement was lost: treat
+							// as unknown rather than different. Track the open
+							// test's own exact-parameter matches so a unique
+							// fit can answer if no known-statement recording
+							// fits (while >=2 fits stay refused as ambiguous).
+							// Ahead recordings never use lost-statement fallback.
+							if sameStatementOnly && !isAhead(mock) && inWindow {
+								if lostExactOwnMock == nil {
+									lostExactOwnResp, lostExactOwnMock = &mock.Spec.MySQLResponses[0], mock
+									lostExactOwnCount = 1
+								} else if mock != lostExactOwnMock && (mock.Name == "" || mock.Name != lostExactOwnMock.Name) {
+									lostExactOwnCount++
+								}
+							}
 							if bestPartialMock == nil {
 								bestPartialMock, bestPartialQuery = mock, ""
 							}
@@ -2342,14 +2684,27 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 						// (sameStatementOnly). The strict gate decides on
 						// them after the walk, when the selection reads its
 						// pick (execFallbacks).
-						if queryExact || c > 0 {
+						if !isAhead(mock) && (!sameStatementOnly || !ev.rejectedMask) && (queryExact || c > 0) {
 							fallbacks.add(mock, c, queryExact)
+						} else if sameStatementOnly && !isAhead(mock) && !ev.rejectedMask && !queryExact && sqlCouldDifferInDynamicTable(expectedQuery, liveStmtQuery) {
+							if len(execDynTableCands) < maxUniqueFitCandidates || testsOwn(mock) {
+								execDynTableCands = append(execDynTableCands, mock)
+							}
 						}
 					}
 
 				case sCOM_INIT_DB:
+					exactSchema := false
+					if expInit, _ := mockReq.Message.(*mysql.InitDBPacket); expInit != nil {
+						if actInit, _ := req.Message.(*mysql.InitDBPacket); actInit != nil {
+							exactSchema = expInit.Schema == actInit.Schema
+						}
+					}
+					if isAhead(mock) && !exactSchema {
+						continue
+					}
 					if c := matchInitDbPacket(ctx, logger, mockReq.PacketBundle, req.PacketBundle); c > maxMatchedCount {
-						maxMatchedCount, matchedResp, matchedMock = c, &mock.Spec.MySQLResponses[0], mock
+						maxMatchedCount, matchedResp, matchedMock, initDbExactMatch = c, &mock.Spec.MySQLResponses[0], mock, exactSchema
 					}
 				case sCOM_STATS:
 					if c := matchStatisticsPacket(ctx, logger, mockReq.PacketBundle, req.PacketBundle); c > maxMatchedCount {
@@ -2391,7 +2746,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if windowActive && !exactServing && windowReclaim != nil && opts.probed == nil {
 			if req.Header.Type == sCOM_QUERY && !queryMatched {
 				var cands []reclaimCand
-				for _, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+				for idx, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+					if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+						return nil, false, nil, ctx.Err()
+					}
 					if cand == nil || cand.Kind != models.MySQL || len(cand.Spec.MySQLResponses) == 0 || skippedAtCommandPhase(cand) {
 						continue
 					}
@@ -2410,7 +2768,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 			} else if req.Header.Type == sCOM_STMT_EXEC && !stmtMatched {
 				var cands []reclaimCand
-				for _, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+				for idx, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+					if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+						return nil, false, nil, ctx.Err()
+					}
 					if cand == nil || cand.Kind != models.MySQL || len(cand.Spec.MySQLResponses) == 0 || skippedAtCommandPhase(cand) {
 						continue
 					}
@@ -2442,6 +2803,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// See firstPass: the window's FIFO candidate, and its match on the
 			// parameters alone, outrank every other fallback.
 			(windowPass && req.Header.Type == sCOM_STMT_EXEC && (paramsOnlyMockWindow != nil || fallbacks.windowPick() != nil)) ||
+			// When executeParamIndex ran, perTestTier was walked whole in Pass 1
+			// so an owned Priority 1/2 fallback (paramsOnlyMockWindow or
+			// fallbacks.windowPick) or an exact session match (defExecMock)
+			// already settles the command without re-walking perTestTier.
+			(keyedExecParam && (defExecMock != nil || paramsOnlyMockWindow != nil || fallbacks.windowPick() != nil)) ||
 			// With no window, the keyed pass has compared every candidate of
 			// the live query and every mock the open test owns (exact
 			// serving: the per-test tier is the open test's unanswered mocks,
@@ -2451,7 +2817,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// on the parameters alone and its FIFO candidate rank above
 			// every unowned one, and the FIFO and definitive candidates of
 			// the live query above the rest.
-			(keyedExec && (defExecMock != nil || paramsOnlyMockWindow != nil ||
+			(keyedExec && !keyedExecParam && (defExecMock != nil || paramsOnlyMockWindow != nil ||
 				fallbacks.windowPick() != nil || fallbacks.anyPick() != nil)) ||
 			// A COM_QUERY's walk that stopped at an exact match the open test
 			// does not own (queryUnowned: exact serving alone, which zeroes the
@@ -2464,18 +2830,31 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if !firstPass || settled {
 			break
 		}
-		// The first pass did not settle the command: run the scan over the
-		// whole pool from clean state. The comparisons already made are in
-		// evaluated.
-		firstPass, windowPass = false, false
-		if pool == nil {
-			if err := loadPool(); err != nil {
-				return nil, false, nil, err
+		if keyedExecParam {
+			// Step down from executeParamIndex to executeIndex before ever
+			// scanning the full pool.
+			keyedExecParam = false
+			candidates = makeKeyedCandidates(executeIndex, execFallbackKey, false)
+		} else {
+			// The first pass did not settle the command: run the scan over the
+			// whole pool from clean state. The comparisons already made are in
+			// evaluated.
+			firstPass, windowPass = false, false
+			if pool == nil {
+				if err := loadPool(); err != nil {
+					return nil, false, nil, err
+				}
 			}
+			candidates = fullPoolCandidates()
 		}
-		candidates = fullPoolCandidates()
 		maxMatchedCount, matchedResp, matchedMock, scoreTop = 0, nil, nil, 0
 		queryMatched, stmtMatched, execDecided = false, false, false
+		maskedQueryOwnCount, maskedQueryPoolCount = 0, 0
+		maskedQueryOwnLast, maskedQueryPoolLast = nil, nil
+		matchedQueryUsedMask = false
+		maskedExecOwnResp, maskedExecOwnMock, maskedExecOwnCount = nil, nil, 0
+		maskedExecPoolResp, maskedExecPoolMock, maskedExecPoolCount = nil, nil, 0
+		closeExactMatch, initDbExactMatch = false, false
 		bestPartialMock, bestPartialQuery = nil, ""
 		nearestMock, nearestQuery, nearestPrefix = nil, "", 0
 		fallbacks.reset()
@@ -2483,6 +2862,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		defExecRespTest, defExecMockTest = nil, nil
 		paramsOnlyRespWindow, paramsOnlyMockWindow = nil, nil
 		paramsOnlyResp, paramsOnlyMock = nil, nil
+		lostExactOwnResp, lostExactOwnMock, lostExactOwnCount = nil, nil, 0
+		queryLiteralCands = nil
+		prepDynTableCands = nil
+		execDynTableCands = nil
 		queryExactResp, queryExactMock = nil, nil
 		unknownStatements = nil
 		mysqlCandidates = 0
@@ -2498,6 +2881,35 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if req.Header.Type == sCOM_QUERY && !queryMatched && queryExactMock != nil {
 		matchedResp, matchedMock, queryMatched = queryExactResp, queryExactMock, true
 	}
+	// Under exact matching, if multiple recordings in the winning ownership
+	// tier fit ONLY via masked (obfuscated) inline literals (ambiguous), refuse
+	// instead of picking one.
+	maskedQueryAmbiguous := false
+	if req.Header.Type == sCOM_QUERY && !queryMatched && sameStatementOnly && matchedMock != nil && matchedQueryUsedMask {
+		if (testsOwn(matchedMock) && maskedQueryOwnCount > 1) || (!testsOwn(matchedMock) && maskedQueryPoolCount > 1) {
+			matchedResp, matchedMock = nil, nil
+			maskedQueryAmbiguous = true
+		}
+	}
+	// Excused-drift matching for COM_QUERY inline literals & read attributes:
+	// Tier 2A/2B (JSON key-order / unordered array unique-fit) precedes Tier 3A
+	// (VerdictAppMinted dynamicval, incl. look-alikes in recorded order) and
+	// Tier 3B (VerdictUnclear unique-fit with 1 per-set notice). Ambiguous fits refuse.
+	if req.Header.Type == sCOM_QUERY && !queryMatched && !maskedQueryAmbiguous && matchedMock == nil && sameStatementOnly && len(queryLiteralCands) > 0 {
+		qp, _ := req.Message.(*mysql.QueryPacket)
+		var sqlText string
+		if qp != nil {
+			sqlText = qp.Query
+		}
+		if pick := pickExcusedMySQLMock(ctx, logger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, queryLiteralCands, testsOwn, sqlText, req); pick.mock != nil {
+			matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+		}
+	}
+	if req.Header.Type == sCOM_STMT_PREP && !queryMatched && matchedMock == nil && sameStatementOnly && len(prepDynTableCands) > 0 {
+		if pick := pickExcusedMySQLMock(ctx, logger, mockDb, gate, &gate.literalVerdicts, nil, prepDynTableCands, testsOwn, liveStatement, req); pick.mock != nil {
+			matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+		}
+	}
 	// Drifted DML reclaim: if a transactional/DML COM_QUERY (e.g. INSERT with a
 	// replay-generated UUID) found no unconsumed in-window match, reclaim a
 	// consumed same-masked-SQL DML mock in [winStart, winEnd] whose earlier
@@ -2512,12 +2924,15 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if live.isDML {
 			var cands []reclaimCand
 			wantMask := live.maskedLiterals()
-			for _, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+			for idx, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+				if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+					return nil, false, nil, ctx.Err()
+				}
 				if cand == nil || cand.Kind != models.MySQL || len(cand.Spec.MySQLResponses) == 0 || skippedAtCommandPhase(cand) {
 					continue
 				}
 				sqlText := queryMockSQL(cand)
-				if sqlText == "" || !sqlparser.IsDML(sqlText) || maskSQLLiterals(sqlText) != wantMask {
+				if sqlText == "" || !isDMLIdentity(sqlText) || !maskedLiteralsEqual(sqlText, wantMask) {
 					continue
 				}
 				if !gate.allows(cand) || (sameStatementOnly && !gate.allowsLiterals(cand)) {
@@ -2597,7 +3012,13 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		// read (execFallbacks): the walk only listed them.
 		chosenResp, chosenMock := paramsOnlyRespWindow, paramsOnlyMockWindow
 		inWindow := chosenMock != nil
-		if chosenMock == nil {
+		maskedExecAmbiguous := sameStatementOnly && (maskedExecOwnCount > 1 || (maskedExecOwnCount == 0 && maskedExecPoolCount > 1))
+		if chosenMock == nil && sameStatementOnly && maskedExecOwnCount == 1 {
+			// Prefer a unique masked-parameter match owned by the open test
+			// ahead of non-definitive FIFO fallbacks.
+			chosenResp, chosenMock, inWindow = maskedExecOwnResp, maskedExecOwnMock, true
+		}
+		if chosenMock == nil && !maskedExecAmbiguous {
 			chosenMock = fallbacks.windowPick()
 			chosenResp, inWindow = recordedResponse(chosenMock), chosenMock != nil
 		}
@@ -2607,11 +3028,14 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		if chosenMock == nil && defExecMockTest != nil {
 			chosenResp, chosenMock = defExecRespTest, defExecMockTest
 		}
-		if chosenMock == nil {
+		if chosenMock == nil && sameStatementOnly && !maskedExecAmbiguous && maskedExecOwnCount == 0 && maskedExecPoolCount == 1 {
+			chosenResp, chosenMock = maskedExecPoolResp, maskedExecPoolMock
+		}
+		if chosenMock == nil && !maskedExecAmbiguous {
 			chosenMock = fallbacks.anyPick()
 			chosenResp = recordedResponse(chosenMock)
 		}
-		if chosenMock == nil && paramsOnlyMock != nil {
+		if chosenMock == nil && !maskedExecAmbiguous && paramsOnlyMock != nil {
 			chosenResp, chosenMock = paramsOnlyResp, paramsOnlyMock
 		}
 		if chosenMock != nil {
@@ -2628,11 +3052,45 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 			}
 			matchedResp, matchedMock = chosenResp, chosenMock
-		} else if matchedMock = fallbacks.scorePick(); matchedMock != nil {
-			matchedResp = recordedResponse(matchedMock)
+		} else if !maskedExecAmbiguous {
+			if matchedMock = fallbacks.scorePick(); matchedMock != nil {
+				matchedResp = recordedResponse(matchedMock)
+			} else if sameStatementOnly {
+				// Excused-drift matching for COM_STMT_EXECUTE parameters:
+				// Tier 2A/2B (JSON key-order / unordered array unique-fit) precedes
+				// Tier 3A (VerdictAppMinted dynamicval, incl. look-alikes in recorded
+				// order) and Tier 3B (VerdictUnclear unique-fit with 1 per-set notice).
+				var execDriftCands []*models.Mock
+				for i := range fallbacks.list {
+					e := &fallbacks.list[i]
+					if !e.definitive && e.queryExact && e.mock != nil {
+						execDriftCands = append(execDriftCands, e.mock)
+					}
+				}
+				if len(execDriftCands) > 0 {
+					if pick := pickExcusedMySQLMock(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, execDriftCands, testsOwn, liveStmtQuery, req); pick.mock != nil {
+						matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+					}
+				}
+				if matchedMock == nil && len(execDynTableCands) > 0 {
+					if pick := pickExcusedMySQLExecDynamicTableMock(ctx, logger, mockDb, gate, &gate.driftVerdicts, execDynTableCands, testsOwn, liveStmtQuery, req); pick.mock != nil {
+						matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+					}
+				}
+				if matchedMock == nil && lostExactOwnCount == 1 && lostExactOwnMock != nil {
+					matchedResp, matchedMock = lostExactOwnResp, lostExactOwnMock
+					noticeLostStatementOnce(logger, mockDb, lostExactOwnMock.Name, liveStmtQuery)
+				} else if matchedMock == nil {
+					// A miss: its report reads the gate's diagnostics as the walk
+					// gave them.
+					fallbacks.diagnose()
+				}
+			} else {
+				// A miss: its report reads the gate's diagnostics as the walk
+				// gave them.
+				fallbacks.diagnose()
+			}
 		} else {
-			// A miss: its report reads the gate's diagnostics as the walk
-			// gave them.
 			fallbacks.diagnose()
 		}
 	}
@@ -2652,7 +3110,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// mock answers at all is the miss below, which names them too.)
 	var lost []*models.Mock
 	if req.Header.Type == sCOM_STMT_EXEC && !stmtMatched && len(unknownStatements) > 0 &&
-		(matchedMock == nil || (!mockInCurrentWindow(matchedMock) && matchedMock != defExecMock && matchedMock != defExecMockTest)) {
+		(matchedMock == nil || (!mockInCurrentWindow(matchedMock) && matchedMock != defExecMock && matchedMock != defExecMockTest && matchedMock != lostExactOwnMock)) {
 		var err error
 		if lost, err = lostStatements(unknownStatements); err != nil {
 			return nil, false, nil, err
@@ -2782,7 +3240,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// instead of a silent pass. Detection diffs the consumed chunk and
 			// learns the drift, so a later strict replay tolerates it.
 			var sldMock, sldMockWindow, sldClosest *models.Mock
-			for _, mock := range pool {
+			for idx, mock := range pool {
+				if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+					return nil, false, nil, ctx.Err()
+				}
 				if mock.Kind != models.MySQL {
 					continue
 				}
@@ -2794,6 +3255,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					}
 				}
 				if !isSLD {
+					continue
+				}
+				if isAhead(mock) && !sldExactBytes(mock, &req.PacketBundle) {
 					continue
 				}
 				if sldClosest == nil {
@@ -2836,16 +3300,29 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}, nil
 			}
 			if chosen != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, false, nil, err
+				}
 				var detected map[string][]string
 				if noiseEngine.DetectionEnabled() {
 					if liveBody, ok := gate.liveRequestBody(); ok {
 						detected, _ = noiseEngine.Detect(chosen, liveBody, userBodyNoise)
 					}
 				}
+				if ctx != nil && ctx.Err() != nil {
+					return nil, false, nil, ctx.Err()
+				}
 				// The server answers no SEND_LONG_DATA: F gave the
 				// application nothing back (stateServed).
-				if updateMock(ctx, logger, chosen, mockDb, detected) {
+				var oc *mysqlOutsideCache
+				if useOutsidePool {
+					oc = outsideCache
+				}
+				if updateMockWithOutside(ctx, logger, chosen, mockDb, detected, oc) {
 					stateServed(ctx, chosen, &req.PacketBundle, nil)
+					if outside && !sldExactBytes(chosen, &req.PacketBundle) && opts.probed == nil {
+						noteMySQLOutsideServe(logger, mockDb, chosen.Name)
+					}
 				}
 			}
 			logger.Debug("Accepting COM_STMT_SEND_LONG_DATA (no-response command)",
@@ -3116,12 +3593,33 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	// A reclaimed mock was already consumed by its earlier overlapping window
 	// and CommitWindowReclaim just consumed its unconsumed replacement.
 	if !reclaimed {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false, nil, ctx.Err()
+		}
 		if len(mysqlWinKeys) > 0 {
 			_ = integrations.AdmitWindowMock(mockDb, matchedMock)
 		}
-		if okk := updateMock(ctx, logger, matchedMock, mockDb, detectedNoise); !okk {
+		var oc *mysqlOutsideCache
+		if useOutsidePool {
+			oc = outsideCache
+		}
+		if okk := updateMockWithOutside(ctx, logger, matchedMock, mockDb, detectedNoise, oc); !okk {
 			logger.Debug("failed to update the matched mock")
 			return nil, false, nil, &refusedConsume{mock: matchedMock}
+		}
+		outsideExactMatch := true
+		switch req.Header.Type {
+		case sCOM_QUERY, sCOM_STMT_PREP:
+			outsideExactMatch = queryMatched
+		case sCOM_STMT_EXEC:
+			outsideExactMatch = stmtMatched || (matchedMock != nil && (matchedMock == defExecMock || matchedMock == defExecMockTest))
+		case sCOM_STMT_CLOSE:
+			outsideExactMatch = closeExactMatch
+		case sCOM_INIT_DB:
+			outsideExactMatch = initDbExactMatch
+		}
+		if outside && !outsideExactMatch && matchedMock != nil && opts.probed == nil {
+			noteMySQLOutsideServe(logger, mockDb, matchedMock.Name)
 		}
 		if !exactServing && windowActive && windowReclaim != nil && opts.probed == nil && isConsumablePerTestMock(matchedMock) && pointOwnerRank(matchedMock) != 0 {
 			var alts []*models.Mock
@@ -3137,7 +3635,10 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				}
 				// Also link already-consumed reclaimable exact matches inside
 				// this window so multi-hop augmenting paths remain connected.
-				for _, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+				for idx, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+					if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+						break
+					}
 					if cand == nil || cand == matchedMock || cand.Name == matchedMock.Name || cand.Kind != models.MySQL || !sameRecordedResponse(matchedMock, cand) {
 						continue
 					}
@@ -3177,11 +3678,14 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					addAlt(alt)
 				}
 				wantMask := live.maskedLiterals()
-				for _, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+				for idx, cand := range windowReclaim.ReclaimableInWindow(winStart, winEnd) {
+					if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+						break
+					}
 					if cand == nil || cand == matchedMock || cand.Name == matchedMock.Name || cand.Kind != models.MySQL || !sameRecordedResponse(matchedMock, cand) {
 						continue
 					}
-					if sqlText := queryMockSQL(cand); sqlText != "" && sqlparser.IsDML(sqlText) && maskSQLLiterals(sqlText) == wantMask {
+					if sqlText := queryMockSQL(cand); sqlText != "" && isDMLIdentity(sqlText) && maskedLiteralsEqual(sqlText, wantMask) {
 						if !gate.allows(cand) || (sameStatementOnly && !gate.allowsLiterals(cand)) {
 							continue
 						}
@@ -3482,7 +3986,7 @@ func matchQueryLive(log *zap.Logger, expected, actual mysql.PacketBundle, live *
 	// O(pool) match path the old code parsed each side 3-4x per candidate; compute
 	// each side ONCE and reuse. (Profiled: IsDML re-parsing is a measurable slice
 	// of replay agent CPU when the candidate pool is large.)
-	expectedIsDML := sqlparser.IsDML(expectedQuery)
+	expectedIsDML := isDMLIdentity(expectedQuery)
 	actualIsDML := live.isDML
 
 	// check if any of them the query is dml and other is not, then there is no match.
@@ -3509,7 +4013,7 @@ func matchQueryLive(log *zap.Logger, expected, actual mysql.PacketBundle, live *
 		// Not definitive: the recorded response belongs to a different row, so it
 		// only scores, and only wins when nothing matched exactly.
 		if !isSessionControlStatement(expectedQuery) && !isSessionControlStatement(actualQuery) &&
-			maskSQLLiterals(expectedQuery) == live.maskedLiterals() {
+			maskedLiteralsEqual(expectedQuery, live.maskedLiterals()) {
 			if ce := log.Check(zap.DebugLevel, "query matched with drifted inline literals"); ce != nil {
 				ce.Write(zap.String("expected query", sqlLogShape(expectedQuery)), zap.String("actual query", sqlLogShape(actualQuery)))
 			}
@@ -3820,11 +4324,16 @@ func newLiveExecStatement(query string) liveExecStatement {
 // matchStmtExecuteLive is matchStmtExecutePacketQueryAware with the live
 // statement's facts derived once (liveExecStatement).
 func matchStmtExecuteLive(logger *zap.Logger, expected, actual mysql.PacketBundle, expectedQuery string, live liveExecStatement, liveStatementParams int, mockName string, nc *util.NoiseChecker) (bool, int, bool) {
+	ok, score, queryExact, _, _ := matchStmtExecuteLiveWithMask(logger, expected, actual, expectedQuery, live, liveStatementParams, mockName, nc, false, false)
+	return ok, score, queryExact
+}
+
+func matchStmtExecuteLiveWithMask(logger *zap.Logger, expected, actual mysql.PacketBundle, expectedQuery string, live liveExecStatement, liveStatementParams int, mockName string, nc *util.NoiseChecker, strictMask, isAhead bool) (bool, int, bool, bool, bool) {
 	matchCount := 0
 
 	// Match the type and return zero if the types are not equal
 	if expected.Header.Type != actual.Header.Type {
-		return false, 0, false
+		return false, 0, false, false, false
 	}
 	// Match the header
 	if matchHeader(*expected.Header.Header, *actual.Header.Header) {
@@ -3881,6 +4390,8 @@ func matchStmtExecuteLive(logger *zap.Logger, expected, actual mysql.PacketBundl
 	typesSent := typesSentByBoth(expectedMessage, actualMessage)
 	var totalMatchedParams int
 	var allParamsMatched bool
+	var usedMask bool
+	var rejectedMask bool
 	if len(expParams) == len(actParams) {
 		for i := range expParams {
 			ep := expParams[i]
@@ -3891,7 +4402,15 @@ func matchStmtExecuteLive(logger *zap.Logger, expected, actual mysql.PacketBundl
 			unsignedEqual := !typesSent || ep.Unsigned == ap.Unsigned
 			valueEqual := false
 			if unsignedEqual { // initial check to avoid comparing signed vs unsigned values
-				valueEqual = paramValueEqual(ep.Value, ap.Value, nc)
+				var paramMasked bool
+				valueEqual, paramMasked = paramValueEqualWithMask(ep.Value, ap.Value, nc, strictMask, isAhead)
+				if paramMasked {
+					if valueEqual {
+						usedMask = true
+					} else {
+						rejectedMask = true
+					}
+				}
 			}
 			if typeEqual && nameEqual && unsignedEqual && valueEqual {
 				matchCount++
@@ -3913,9 +4432,13 @@ func matchStmtExecuteLive(logger *zap.Logger, expected, actual mysql.PacketBundl
 		// and so this one does for such a recording (LegacyParameters).
 		if !allParamsMatched && legacyRecorded(expectedMessage) && len(actualMessage.LegacyParameters) == len(expectedMessage.Parameters) {
 			legacy := 0
+			legacyMasked := false
 			for i, ep := range expectedMessage.Parameters {
-				if paramValueEqual(ep.Value, actualMessage.LegacyParameters[i].Value, nc) {
+				if eq, pm := paramValueEqualWithMask(ep.Value, actualMessage.LegacyParameters[i].Value, nc, strictMask, isAhead); eq {
 					legacy++
+					if pm {
+						legacyMasked = true
+					}
 				}
 			}
 			if legacy > totalMatchedParams {
@@ -3923,6 +4446,7 @@ func matchStmtExecuteLive(logger *zap.Logger, expected, actual mysql.PacketBundl
 				totalMatchedParams = legacy
 				if legacy == len(expectedMessage.Parameters) {
 					allParamsMatched = true
+					usedMask = legacyMasked
 					if ce := logger.Check(zap.DebugLevel, "all parameters matched as an older keploy read them"); ce != nil {
 						ce.Write(zap.String("mock-name", mockName))
 					}
@@ -3964,27 +4488,43 @@ func matchStmtExecuteLive(logger *zap.Logger, expected, actual mysql.PacketBundl
 			// never ran ("SELECT code FROM other WHERE ref = ? AND live =
 			// 1" with 5 got the rows of "SELECT id, name FROM small WHERE
 			// id = ?" with 7).
-			return false, 0, false
+			return false, 0, false, false, rejectedMask
 		}
 	}
 
 	if allParamsMatched && eq == "" && aq == "" {
-		return true, matchCount, queryExactMatched
+		return true, matchCount, queryExactMatched, usedMask, false
 	}
 
 	if allParamsMatched && eq == "" {
 		if ce := logger.Check(zap.DebugLevel, "EXECUTE matched on params alone (mock has no recorded PREPARE)"); ce != nil {
 			ce.Write(zap.String("mock-name", mockName), zap.String("actual_query", sqlLogShape(aq)))
 		}
-		return true, matchCount, queryExactMatched
+		return true, matchCount, queryExactMatched, usedMask, false
 	}
 
 	if !queryMatched || !allParamsMatched {
-		return false, matchCount, queryExactMatched
+		return false, matchCount, queryExactMatched, false, rejectedMask
 	}
 
 	// Both queryMatched and allParamsMatched must be true for a definitive match. Otherwise, return the best-effort score.
-	return (queryMatched && allParamsMatched), matchCount, queryExactMatched
+	return (queryMatched && allParamsMatched), matchCount, queryExactMatched, usedMask, false
+}
+
+func paramValueEqualWithMask(a, b interface{}, nc *util.NoiseChecker, strictMask, isAhead bool) (bool, bool) {
+	if paramValueEqual(a, b, nil) {
+		return true, false
+	}
+	if nc == nil || !nc.IsNoisyValue(a) {
+		return false, false
+	}
+	if isAhead {
+		return false, false
+	}
+	if strictMask {
+		return maskedMySQLParamMatch(a, b), true
+	}
+	return true, true
 }
 
 func paramValueEqual(a, b interface{}, nc *util.NoiseChecker) bool {
@@ -4265,6 +4805,13 @@ func matchResetConnectionPacket(_ context.Context, _ *zap.Logger, expected, actu
 // request (integrations.ServingIn), so a request aloft on another connection
 // that reads no recording leaves this one's serve in its order.
 func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string) bool {
+	return updateMockWithOutside(ctx, logger, matchedMock, mockDb, detectedNoise, nil)
+}
+
+func updateMockWithOutside(ctx context.Context, logger *zap.Logger, matchedMock *models.Mock, mockDb integrations.MockMemDb, detectedNoise map[string][]string, outsideCache *mysqlOutsideCache) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
 	mockDb = integrations.ServingIn(ctx, mockDb)
 	updatedMock := *matchedMock
 	updatedMock.TestModeInfo.IsFiltered = false
@@ -4306,6 +4853,8 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 			logger.Debug("failed to update matched session/connection mock",
 				zap.String("mock", updatedMock.Name),
 				zap.Stringer("lifetime", lifetime))
+		} else if outsideCache != nil {
+			outsideCache.markUsed(matchedMock.Name)
 		}
 		return updated
 	}
@@ -4336,9 +4885,15 @@ func updateMock(ctx context.Context, logger *zap.Logger, matchedMock *models.Moc
 		answeredNote(mockDb).add(mockDb, placesOf(matchedMock))
 	}
 	if mockDb.DeleteFilteredMock(deleteMock) {
+		if outsideCache != nil {
+			outsideCache.markDeleted(matchedMock.Name)
+		}
 		return true
 	}
 	if mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock) || usedOrRefused() {
+		if outsideCache != nil {
+			outsideCache.markUsed(matchedMock.Name)
+		}
 		return true
 	}
 	logger.Debug("failed to delete or update matched per-test mock",
@@ -4547,8 +5102,18 @@ func stripInertSQLComments(sql string) string {
 		return strings.TrimSpace(sql)
 	}
 
+	// Lazily allocate the builder ONLY when an actual inert comment outside
+	// quotes is encountered, so multi-MiB SQL payloads containing hyphens,
+	// slashes, or hashes inside string literals allocate 0 bytes.
 	var b strings.Builder
-	b.Grow(len(sql))
+	started := false
+	ensureBuilder := func(upTo int) {
+		if !started {
+			started = true
+			b.Grow(len(sql))
+			b.WriteString(sql[:upTo])
+		}
+	}
 
 	// writeGap appends a single separating space unless one is already there.
 	writeGap := func() {
@@ -4584,7 +5149,9 @@ func stripInertSQLComments(sql string) string {
 			if j > len(sql) {
 				j = len(sql)
 			}
-			b.WriteString(sql[i:j])
+			if started {
+				b.WriteString(sql[i:j])
+			}
 			i = j
 
 		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
@@ -4596,12 +5163,16 @@ func stripInertSQLComments(sql string) string {
 			if i+2 < len(sql) && (sql[i+2] == '!' || sql[i+2] == '+') {
 				if closeAt := strings.Index(sql[i+2:], "*/"); closeAt >= 0 {
 					end := i + 2 + closeAt + 2
-					b.WriteString(sql[i:end])
+					if started {
+						b.WriteString(sql[i:end])
+					}
 					i = end
 					continue
 				}
 				// Unterminated: the rest is all statement.
-				b.WriteString(sql[i:])
+				if started {
+					b.WriteString(sql[i:])
+				}
 				i = len(sql)
 				continue
 			}
@@ -4609,15 +5180,19 @@ func stripInertSQLComments(sql string) string {
 			closeAt := strings.Index(sql[i+2:], "*/")
 			if closeAt < 0 {
 				// Unterminated: copy the rest verbatim.
-				b.WriteString(sql[i:])
+				if started {
+					b.WriteString(sql[i:])
+				}
 				i = len(sql)
 				continue
 			}
+			ensureBuilder(i)
 			i = i + 2 + closeAt + 2
 			writeGap()
 			i = skipSQLWhitespace(sql, i)
 
 		case isLineCommentAt(sql, i):
+			ensureBuilder(i)
 			if nl := strings.IndexByte(sql[i:], '\n'); nl >= 0 {
 				i += nl + 1
 			} else {
@@ -4627,11 +5202,16 @@ func stripInertSQLComments(sql string) string {
 			i = skipSQLWhitespace(sql, i)
 
 		default:
-			b.WriteByte(c)
+			if started {
+				b.WriteByte(c)
+			}
 			i++
 		}
 	}
 
+	if !started {
+		return strings.TrimSpace(sql)
+	}
 	return strings.TrimSpace(b.String())
 }
 
@@ -4649,6 +5229,120 @@ func equalPayloadLength(expected, actual mysql.PacketBundle) int {
 		return 1
 	}
 	return 0
+}
+
+// isDMLIdentity reports whether a statement identity is a DML statement
+// (INSERT, REPLACE, UPDATE, DELETE) with exact parity to vitess
+// sqlparser.IsDML, avoiding per-candidate strings.ToLower allocations on the
+// hot ASCII path.
+func isDMLIdentity(sql string) bool {
+	i := 0
+	for i < len(sql) {
+		c := sql[i]
+		if c >= 0x80 || c == '/' || c == '-' {
+			return sqlparser.IsDML(sql)
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			break
+		}
+		i++
+	}
+	start := i
+	for i < len(sql) {
+		c := sql[i]
+		if c >= 0x80 {
+			return sqlparser.IsDML(sql)
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			break
+		}
+		i++
+	}
+	w := sql[start:i]
+	switch len(w) {
+	case 6:
+		return strings.EqualFold(w, "insert") || strings.EqualFold(w, "update") || strings.EqualFold(w, "delete")
+	case 7:
+		return strings.EqualFold(w, "replace")
+	default:
+		return false
+	}
+}
+
+// maskedLiteralsEqual reports whether maskSQLLiterals(sql) == targetMasked
+// without allocating a masked string copy and exiting at the first differing
+// byte.
+func maskedLiteralsEqual(sql, targetMasked string) bool {
+	pos := 0
+	matchStr := func(s string) bool {
+		if pos+len(s) > len(targetMasked) || targetMasked[pos:pos+len(s)] != s {
+			return false
+		}
+		pos += len(s)
+		return true
+	}
+	matchByte := func(c byte) bool {
+		if pos >= len(targetMasked) || targetMasked[pos] != c {
+			return false
+		}
+		pos++
+		return true
+	}
+
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case c == '`':
+			j := scanQuoted(sql, i, '`')
+			if !matchStr(sql[i:j]) {
+				return false
+			}
+			i = j
+		case c == '"':
+			j := scanQuoted(sql, i, '"')
+			if !matchStr(sql[i:j]) {
+				return false
+			}
+			i = j
+		case c == '\'':
+			i = scanQuoted(sql, i, c)
+			if !matchStr("?s") {
+				return false
+			}
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			if closeAt := strings.Index(sql[i+2:], "*/"); closeAt >= 0 {
+				end := i + 2 + closeAt + 2
+				if !matchStr(sql[i:end]) {
+					return false
+				}
+				i = end
+				continue
+			}
+			if !matchStr(sql[i:]) {
+				return false
+			}
+			i = len(sql)
+		case isNumericLiteralStart(sql, i):
+			j := scanNumericLiteral(sql, i)
+			if j < len(sql) && isIdentByte(sql[j]) {
+				if !matchByte(c) {
+					return false
+				}
+				i++
+				continue
+			}
+			if !matchStr("?n") {
+				return false
+			}
+			i = j
+		default:
+			if !matchByte(c) {
+				return false
+			}
+			i++
+		}
+	}
+	return pos == len(targetMasked)
 }
 
 // maskSQLLiterals returns the statement with every inline literal VALUE replaced
@@ -5079,5 +5773,140 @@ func buildSessionVarResponse(logger *zap.Logger, pool []*models.Mock, varName st
 			},
 			Message: trs,
 		},
+	}
+}
+
+type preparedAt struct {
+	id uint32
+	at time.Time
+}
+
+type prepEvidenceIndex struct {
+	handshakeAt map[string]time.Time
+	preparedOn  map[string][]preparedAt
+	prepMinAt   map[string][]time.Time
+}
+
+func precedesEvidence(evidence, exec time.Time) bool {
+	return evidence.IsZero() || exec.IsZero() || !evidence.After(exec)
+}
+
+func earlierEvidence(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return a
+	}
+	if b.IsZero() || b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// buildPrepEvidenceIndex indexes connection handshakes and prepared statement
+// IDs with prefix-minimum timestamps for O(N log N) lost-statement queries.
+func buildPrepEvidenceIndex(ctx context.Context, pool []*models.Mock) (*prepEvidenceIndex, error) {
+	ev := &prepEvidenceIndex{
+		handshakeAt: map[string]time.Time{},
+		preparedOn:  map[string][]preparedAt{},
+		prepMinAt:   map[string][]time.Time{},
+	}
+	for idx, m := range pool {
+		if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if c, e, ok := recordedPrepEntry(m); ok {
+			ev.preparedOn[c] = append(ev.preparedOn[c], preparedAt{e.statementID, m.Spec.ReqTimestampMock})
+		}
+		if c := m.Spec.Metadata["connID"]; m.Kind == models.MySQL && m.Spec.Metadata["type"] == "config" && c != "" {
+			if at, seen := ev.handshakeAt[c]; !seen || m.Spec.ReqTimestampMock.Before(at) {
+				ev.handshakeAt[c] = m.Spec.ReqTimestampMock
+			}
+		}
+	}
+	for c, ps := range ev.preparedOn {
+		sort.Slice(ps, func(i, j int) bool { return ps[i].id < ps[j].id })
+		mins := make([]time.Time, len(ps))
+		cur := ps[0].at
+		mins[0] = cur
+		for i := 1; i < len(ps); i++ {
+			cur = earlierEvidence(cur, ps[i].at)
+			mins[i] = cur
+		}
+		ev.prepMinAt[c] = mins
+	}
+	return ev, nil
+}
+
+// findLost returns the subset of unknown COM_STMT_EXECUTE mocks whose
+// connection holds a preceding handshake or a preceding PREPARE with a lower
+// statement ID.
+func (ev *prepEvidenceIndex) findLost(ctx context.Context, unknown []*models.Mock) ([]*models.Mock, error) {
+	var out []*models.Mock
+	for idx, m := range unknown {
+		if idx&0x3ff == 0 && ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		c, x := m.Spec.Metadata["connID"], m.Spec.ReqTimestampMock
+		if at, ok := ev.handshakeAt[c]; ok && precedesEvidence(at, x) {
+			out = append(out, m)
+			continue
+		}
+		ps := ev.preparedOn[c]
+		if len(ps) == 0 {
+			continue
+		}
+		mins := ev.prepMinAt[c]
+		for _, r := range m.Spec.MySQLRequests {
+			exec, _ := r.Message.(*mysql.StmtExecutePacket)
+			if exec == nil {
+				continue
+			}
+			pos := sort.Search(len(ps), func(i int) bool { return ps[i].id >= exec.StatementID }) - 1
+			if pos >= 0 && precedesEvidence(mins[pos], x) {
+				out = append(out, m)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+type lostStmtNoticeSlot struct{}
+
+type mysqlPerSetNoticeState struct {
+	noticed atomic.Bool
+}
+
+// noticeLostStatementOnce logs at most one Warn per test set when exact
+// matching answers a COM_STMT_EXECUTE from a unique older recording whose
+// prepared statement SQL was lost, and logs later serves at Debug.
+func noticeLostStatementOnce(logger *zap.Logger, mockDb integrations.MockMemDb, mockName, liveQuery string) {
+	if logger == nil {
+		return
+	}
+	first := true
+	if v, ok := integrations.Keep(mockDb, lostStmtNoticeSlot{}, func() any {
+		return &mysqlPerSetNoticeState{}
+	}); ok {
+		if st, ok := v.(*mysqlPerSetNoticeState); ok {
+			if st.noticed.CompareAndSwap(false, true) {
+				integrations.WhenRestaged(mockDb, lostStmtNoticeSlot{}, func() {
+					st.noticed.Store(false)
+				})
+				first = true
+			} else {
+				first = false
+			}
+		}
+	}
+	fields := []zap.Field{
+		zap.String("mockName", mockName),
+		zap.String("statement", sqlLogShape(liveQuery)),
+	}
+	if first {
+		logger.Warn("mysql replay notice: served older recording whose prepared statement SQL was lost (unique exact-parameter fit in open test; reported once per test set)", fields...)
+		return
+	}
+	if ce := logger.Check(zap.DebugLevel, "mysql replay: served older recording whose prepared statement SQL was lost"); ce != nil {
+		ce.Write(fields...)
 	}
 }

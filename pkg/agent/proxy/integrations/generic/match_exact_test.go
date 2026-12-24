@@ -286,44 +286,58 @@ func tokenMock(name string, filtered bool, answer string, tokenAt int, reqs ...s
 	return m
 }
 
-// Under exact serving a request buffer the obfuscator redacted is compared as
-// recorded, like any other: a recording whose one buffer is a redacted token
-// answers no other one-buffer request to its destination, nor does an
-// exchange whose token buffer changed get the recorded answer. keploy cannot
-// redact a live buffer as the recording was, so the recorded token misses
-// too (fail-closed). Before, the redaction matched any live buffer: under
-// exact serving a GitHub token's recording answered another token, and
-// "DELETE ALL ROWS". Without exact serving the redacted buffer is still not
-// compared, as before.
+// Under exact matching a recorded request buffer the obfuscator redacted
+// (listed in mock.Noise) is served when every non-masked piece matches byte
+// for byte, the live masked piece has the same byte length and character-class/
+// separator shape, AND exactly one recording fits.
+// A different-length or different-shape value ("DELETE ALL ROWS"), a 1-byte
+// change in another piece, or two ambiguous recordings differing only in the
+// masked piece are still refused.
 func TestUnderExactServingARedactedBufferIsNoExcuse(t *testing.T) {
 	ctx, logger := context.Background(), zap.NewNop()
 	changed := recordedToken[:len(recordedToken)-1] + "B"
 	for _, filtered := range []bool{true, false} {
-		for _, row := range []struct {
-			name    string
-			tokenAt int
-			rec     []string
-			live    [][]byte
-		}{
-			{"one buffer, another token", 0, []string{""}, [][]byte{[]byte(changed)}},
-			{"one buffer, another command", 0, []string{""}, [][]byte{[]byte("DELETE ALL ROWS")}},
-			{"one buffer, the recorded token", 0, []string{""}, [][]byte{[]byte(recordedToken)}},
-			{"hello then token, the token changed", 1, []string{"HELLO v1", "", "GET balance"}, [][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}},
-		} {
-			name := fmt.Sprintf("filtered=%v, %s", filtered, row.name)
-			on := true
-			var consumed []string
-			db := switchedStore{servedStore{mocks: []*models.Mock{tokenMock("mock-token", filtered, "OK-USER-42", row.tokenAt, row.rec...)}, consumed: &consumed}, &on}
-			ok, resp, err := fuzzyMatch(ctx, logger, row.live, db)
-			if err != nil || ok || resp != nil || len(consumed) != 0 {
-				t.Errorf("%s: served under exact serving: ok %v, %v, %v, consumed %v; want a miss", name, ok, resp, err, consumed)
-			}
-			// Switch off: the redacted buffer is skipped, as before.
-			on = false
-			ok, resp, err = fuzzyMatch(ctx, logger, row.live, db)
-			if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-42" || len(consumed) != 1 {
-				t.Errorf("%s, switch off: ok %v, %v, %v, consumed %v; want the recording, as before", name, ok, resp, err, consumed)
-			}
+		// 1. Different-length / different-shape command is still refused under exact matching.
+		on := true
+		var consumed []string
+		db := switchedStore{servedStore{mocks: []*models.Mock{tokenMock("mock-token", filtered, "OK-USER-42", 0, "")}, consumed: &consumed}, &on}
+		ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte("DELETE ALL ROWS")}, db)
+		if err != nil || ok || resp != nil || len(consumed) != 0 {
+			t.Errorf("filtered=%v wrong-shape command: served under exact: ok %v, %v, %v, consumed %v; want miss", filtered, ok, resp, err, consumed)
+		}
+		// Switch off: the redacted buffer is skipped, as before.
+		on = false
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("DELETE ALL ROWS")}, db)
+		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-42" || len(consumed) != 1 {
+			t.Errorf("filtered=%v wrong-shape switch off: ok %v, %v, %v, consumed %v; want recording", filtered, ok, resp, err, consumed)
+		}
+
+		// 2. Same recorded token (exact length & shape, unique recording) IS served under exact matching.
+		on = true
+		consumed = nil
+		db2 := switchedStore{servedStore{mocks: []*models.Mock{tokenMock("mock-token", filtered, "OK-USER-42", 1, "HELLO v1", "", "GET balance")}, consumed: &consumed}, &on}
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, db2)
+		if err != nil || !ok || len(resp) != 1 || resp[0].Message[0].Data != "OK-USER-42" || len(consumed) != 1 {
+			t.Errorf("filtered=%v same token under exact: ok %v, %v, %v, consumed %v; want OK-USER-42", filtered, ok, resp, err, consumed)
+		}
+
+		// 3. One changed byte in a non-masked piece is STILL refused under exact matching.
+		consumed = nil
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v2"), []byte(recordedToken), []byte("GET balance")}, db2)
+		if err != nil || ok || resp != nil || len(consumed) != 0 {
+			t.Errorf("filtered=%v non-masked piece changed: ok %v, %v, %v, consumed %v; want miss", filtered, ok, resp, err, consumed)
+		}
+
+		// 4. Two recordings differing ONLY in the masked piece are ambiguous -> refused.
+		consumed = nil
+		mA := tokenMock("mock-token-a", filtered, "OK-USER-A", 1, "HELLO v1", "", "GET balance")
+		mB := tokenMock("mock-token-b", filtered, "OK-USER-B", 1, "HELLO v1", "", "GET balance")
+		mB.Spec.GenericRequests[1].Message[0].Data = "xyz_9988776655abcdefghijABCDEFGHIJ123456"
+		mB.Noise = []string{"^xyz_9988776655abcdefghijABCDEFGHIJ123456$"}
+		dbAmb := switchedStore{servedStore{mocks: []*models.Mock{mA, mB}, consumed: &consumed}, &on}
+		ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(recordedToken), []byte("GET balance")}, dbAmb)
+		if err != nil || ok || resp != nil || len(consumed) != 0 {
+			t.Errorf("filtered=%v two ambiguous masked recordings: ok %v, %v, %v, consumed %v; want miss", filtered, ok, resp, err, consumed)
 		}
 	}
 	// The other buffers of a redacted exchange still decide: with the switch
@@ -334,14 +348,16 @@ func TestUnderExactServingARedactedBufferIsNoExcuse(t *testing.T) {
 	}
 }
 
-// Under exact serving an exchange whose redacted token buffer changed is a
-// changed exchange, not the answered one again: the extra-call check matches
-// as the pool does.
+// Under exact matching an exchange whose non-masked piece or masked-piece
+// length/shape differs is not an extra call; an identical-shape masked
+// exchange matching the unique answered recording is counted once.
 func TestAChangedRedactedBufferIsNotAnExtraCall(t *testing.T) {
-	changed := recordedToken[:len(recordedToken)-1] + "B"
 	db := answered{mocks: []*models.Mock{tokenMock("mock-token", false, "OK-USER-42", 1, "HELLO v1", "", "GET balance")}}
-	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte(changed), []byte("GET balance")}, db); n != 0 {
-		t.Fatalf("an exchange whose redacted token changed is an extra call recorded %d times", n)
+	if n := extraCall([][]byte{[]byte("HELLO v2"), []byte(recordedToken), []byte("GET balance")}, db); n != 0 {
+		t.Fatalf("an exchange with changed non-masked piece is an extra call recorded %d times", n)
+	}
+	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte("SHORT_TOKEN"), []byte("GET balance")}, db); n != 0 {
+		t.Fatalf("an exchange with wrong-length token is an extra call recorded %d times", n)
 	}
 	if n := extraCall([][]byte{[]byte("HELLO v1"), []byte(redactedToken), []byte("GET balance")}, db); n != 1 {
 		t.Fatalf("the answered exchange's own bytes again: %d, want an extra call recorded once", n)

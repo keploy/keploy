@@ -191,7 +191,7 @@ func CountStatementKeysForTest(f func()) (int, map[string]int) {
 			}
 		}
 	)
-	for _, ix := range []*integrations.MockIndex{preparedIndex, queryIndex, executeIndex} {
+	for _, ix := range []*integrations.MockIndex{preparedIndex, queryIndex, executeIndex, executeParamIndex} {
 		keys := ix.Keys
 		ix.Keys = counts(keys)
 		defer func() { ix.Keys = keys }()
@@ -200,6 +200,12 @@ func CountStatementKeysForTest(f func()) (int, map[string]int) {
 	mu.Lock()
 	defer mu.Unlock()
 	return calls, filed
+}
+
+// OutsideCacheBuildsForTest returns the number of outside-pool index builds
+// performed for db so tests can assert revision-keyed caching.
+func OutsideCacheBuildsForTest(db integrations.MockMemDb) int64 {
+	return mysqlOutsideCacheBuilds(db)
 }
 
 // CountUnnamedExecKeysForTest runs f and returns how many times a mock's
@@ -424,4 +430,24 @@ func MatchBoundForTest(ctx context.Context, logger *zap.Logger, req mysql.Reques
 		missText = fmt.Sprintf("%+v", *miss)
 	}
 	return resp, ok, missText, err
+}
+
+// WithLearnRoundForTest marks ctx as running inside an active learn round
+// (mirroring simulateCommandPhase's opts.Learn && !integrations.LearnEnded).
+func WithLearnRoundForTest(ctx context.Context, active bool) context.Context {
+	return withMySQLLearnRound(ctx, active)
+}
+
+// MySQLOutsideCacheRetainedForTest reports how many cached outside-pool
+// snapshots are currently retained on db so tests can assert WhenRestaged
+// drops per-set caches immediately on restage and Close().
+func MySQLOutsideCacheRetainedForTest(db integrations.MockMemDb) int {
+	return mysqlOutsideCacheRetained(db)
+}
+
+// MySQLZeroNoiseQuickLiteralMismatchForTest exposes
+// mysqlZeroNoiseQuickLiteralMismatch for unit testing its quote/escape/comment
+// bail-out guards directly.
+func MySQLZeroNoiseQuickLiteralMismatchForTest(recSQL, liveSQL string) bool {
+	return mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL)
 }
