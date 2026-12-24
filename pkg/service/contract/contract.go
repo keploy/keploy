@@ -189,6 +189,8 @@ func (s *contract) HTTPDocToOpenAPI(logger *zap.Logger, custom models.HTTPDoc) (
 	// Extract the URL path
 	parsedURL, hostName := ExtractURLPath(custom.Spec.Request.URL)
 	if parsedURL == "" {
+		// Only an unparsable URL gets here (a URL without a path is "/").
+		err := fmt.Errorf("failed to extract URL path from %q", custom.Spec.Request.URL)
 		utils.LogError(logger, err, "failed to extract URL path")
 		return models.OpenAPI{}, err
 	}
