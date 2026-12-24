@@ -1018,6 +1018,13 @@ type MockFilterParams struct {
 	// changed in the test.
 	TestRequest *TestRequest `json:"testRequest,omitempty"`
 
+	// OpenTestRequest carries the open test case's inbound request (recorded
+	// and as sent) for exact-mode origin indexing whenever keploy test opens a
+	// test case outside the learning round (when TestRequest is nil). Older
+	// agents ignore this omitempty field cleanly without altering
+	// BeginsTestVariables or TestRequestReadHeader accounting.
+	OpenTestRequest *TestRequest `json:"openTestRequest,omitempty"`
+
 	// LearnEnded is set, in record's full round (the learn step's round,
 	// under the proven switch), on every filter of a test set's cycle after
 	// its first: keploy replay's mock-consistency retry cycles

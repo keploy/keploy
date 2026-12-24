@@ -675,6 +675,18 @@ type MockManager struct {
 	// is valid for one epoch. Written under swapMu, read lock-free.
 	stagingEpoch atomic.Uint64
 
+	// recordedSetGen changes ONLY when the set's recordings change (initial
+	// set staging, SetFilteredMocks/SetUnFilteredMocks, ResetForReplaySession,
+	// StageExactBackground) — NOT when keploy mock replay opens or closes per-
+	// test scopes via SetScopeMocksWithReplaced. Keys set-wide derived indexes
+	// (such as dynamicval's origin index) so they build once per recorded set.
+	recordedSetGen atomic.Uint64
+
+	// inScopeClose is true while SetScopeMocksWithReplaced(!open) is restoring
+	// the between-tests pool via setMocksWithWindowLocked(BaseTime), so
+	// recordedSetGen stays unchanged across scope close. Guarded by swapMu.
+	inScopeClose bool
+
 	// windowReads is how many reads have begun of the misses window this
 	// manager's calls file their misses in (the run's, or the test worker's
 	// it serves): the proxy's getMockErrorsOn moves it as each read begins,
@@ -1069,6 +1081,7 @@ func (m *MockManager) IsClosed() bool {
 // references to the cleared trees still observe valid (empty) trees
 // rather than panicking.
 func (m *MockManager) ResetForReplaySession() {
+	m.ClearInboundOrigin()
 	m.bootPhase.Store(false)
 	m.resetStartupSummary()
 	m.startupLoggedMu.Lock()
@@ -1145,6 +1158,12 @@ func (m *MockManager) ResetForReplaySession() {
 	m.SetRecordingSource(nil)
 	m.SetRecordedBefore(nil)
 	m.SetRecordedOfKind(nil)
+	m.SetRecordedAll(nil)
+	m.exact.ofKind.mu.Lock()
+	m.exact.ofKind.allStaged = nil
+	m.exact.ofKind.mu.Unlock()
+	m.bumpRecordedSetGen()
+	m.letDerivedGo()
 	m.unfilteredWin.Store(nil)
 	// Nor its scope table's pool names (SetPoolNames), owners
 	// (SetPoolOwners) and tests (SetPoolTests): until the next session sends
@@ -2505,11 +2524,14 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 		served := m.scopeServed()
 		filtered, unfiltered = withoutScopeServed(filtered, served), withoutScopeServed(unfiltered, served)
 		ownForStaging(&filtered, &unfiltered)
+		m.inScopeClose = true
+		defer func() { m.inScopeClose = false }()
 		m.setMocksWithWindowLocked(filtered, unfiltered, nil, models.BaseTime, time.Now(), false)
 		m.scopeOwnedMu.Lock()
 		m.scopeOwned = nil
 		m.scopeReplaced = nil
 		m.scopeOwnedMu.Unlock()
+		m.ClearInboundOrigin()
 		return
 	}
 	ownForStaging(&filtered, &unfiltered)
@@ -2913,6 +2935,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		// Every staging call starts a new epoch, boundary or not: whatever a
 		// consumer built from the previous staging snapshot is stale now.
 		m.bumpStagingEpoch()
+		if !m.inScopeClose {
+			m.bumpRecordedSetGen()
+		}
 		// The carry-over tier and its lookahead bookkeeping belong to that
 		// snapshot too.
 		m.carry.reset()
@@ -5547,6 +5572,8 @@ func (m *MockManager) SetFilteredMocks(mocks []*models.Mock) {
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
+	m.bumpStagingEpoch()
+	m.bumpRecordedSetGen()
 	m.stampSet(mocks)
 	m.publishFiltered(m.buildTier(mocks, true), true)
 }
@@ -5778,6 +5805,8 @@ func (m *MockManager) SetUnFilteredMocks(mocks []*models.Mock) {
 	ownForStaging(&mocks)
 	m.noteBootEpochsLocked(mocks)
 	m.installRecordedOfKindLocked()
+	m.bumpStagingEpoch()
+	m.bumpRecordedSetGen()
 	m.stampSet(mocks)
 	m.publishUnfiltered(m.buildTier(mocks, false), true)
 }
@@ -7360,7 +7389,24 @@ func (m *MockManager) WindowChanged() <-chan struct{} {
 // from a staging snapshot — a per-set delivery queue — must be rebuilt when it
 // changes. Zero until the first staging call.
 func (m *MockManager) StagingEpoch() uint64 {
+	if m == nil || m.closed.Load() {
+		return 0
+	}
 	return m.stagingEpoch.Load()
+}
+
+// RecordedSetGen returns the set-change counter (integrations.RecordedSetGenReader).
+// Unlike StagingEpoch, it does not advance on keploy mock replay per-test scope
+// open/close transitions. Returns 0 when nil or closed.
+func (m *MockManager) RecordedSetGen() uint64 {
+	if m == nil || m.closed.Load() {
+		return 0
+	}
+	return m.recordedSetGen.Load()
+}
+
+func (m *MockManager) bumpRecordedSetGen() {
+	m.recordedSetGen.Add(1)
 }
 
 // WindowRewinds counts the test-window changes, over the manager's life, that

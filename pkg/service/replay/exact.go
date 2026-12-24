@@ -1027,6 +1027,7 @@ func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name str
 		OpenTestID:               name,
 		Variables:                open.vars,
 		TestRequest:              open.request,
+		OpenTestRequest:          open.openRequest,
 		AbsentPropagatedHeaders:  open.absentPropagated,
 		AbsentHopMintedHeaders:   open.absentHopMinted,
 		AbsentMintedAgentKeys:    open.absentMintedKeys,

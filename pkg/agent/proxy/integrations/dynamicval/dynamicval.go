@@ -1,0 +1,5397 @@
+// Package dynamicval provides the single shared closed-allowlist matcher for
+// per-run dynamic values across all Keploy protocol parsers (HTTP/1.1, HTTP/2,
+// gRPC, MongoDB, SQL, Redis, Kafka, generic).
+//
+// Origin and type rules:
+// 1. Origin decides first: a value seen "from outside" (the open test's own
+// inbound request or any recorded answer) is NEVER changing by nature, for
+// every kind, including inner IDs inside wrappers and headers. The sole
+// exception is credential rotation when both recorded and live credentials
+// come from answers of the same token call (opts.IsCredentialRotation).
+// 2. Headers: allow-list ONLY (date, correlation/tracing/webhook-signature,
+// and credential headers). Any other header is exact. Credentials enforce
+// same scheme, Basic keeps its user, Digest/SharedKey/OAuth/Signature keep
+// their identity fields, unknown parameterized schemes are refused, JWTs
+// enforce identical non-temporal claims, Cookies are per-name session/token
+// only, and non-JWT credentials/cookies require token shape (never words).
+// 3. No guessing in free text: bare 16..32-char hex IDs, opaque/Base64/NanoID
+// tokens, long hex tokens (32..512 hex), JWTs, and Snowflakes pass ONLY in
+// fields/headers whose name explicitly says so (or ObservedChanging).
+// Digest/hash/IBAN/entity-token field names (md5, sha*, hash, checksum,
+// digest, fingerprint, etag, commit, iban, payment_token, card_token,
+// device_token, customer_token, order.state) are always exact.
+// 4. Valid IBANs, bare MD5, dashed/dashless UUID v3/v5, Base64 of printable
+// text or differing JSON claims, git SHAs, counting/zero UUIDs, old entity
+// IDs whose embedded timestamp predates the run, words, versions, and
+// plain numbers are always exact.
+// 5. Times: plain dates and midnights pass only as "today" under one common
+// UTC offset (-12..+14h); otherwise same clock offset within 10 s, at most
+// 400 days (overflow-safe), same sign with a 2 s dead zone around zero.
+package dynamicval
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"math"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	// MinOpaqueTokenLen is the strict minimum length for a generic
+	// high-entropy opaque token (non-UUID/ULID/ObjectID/KSUID/hex-ID).
+	MinOpaqueTokenLen = 20
+
+	// MaxOpaqueTokenLen bounds generic opaque token scanning.
+	MaxOpaqueTokenLen = 256
+
+	// MaxJWTLen bounds JWT and long base64 credential token scanning (e.g.
+	// RS256/ES256 JWTs and AWS X-Amz-Security-Token).
+	MaxJWTLen = 16384
+
+	// MinOpaqueTokenEntropy is the minimum Shannon entropy (bits/char) for a
+	// generic opaque token.
+	MinOpaqueTokenEntropy = 3.5
+
+	// MinHexIDLen is the minimum length for a hex span ID / 8-byte nonce.
+	MinHexIDLen = 16
+
+	// MaxHexIDLen bounds bare hex ID matching to 32 hex chars (128-bit trace ID
+	// / dashless UUID). 40-char git SHAs and 64-char SHA-256 digests are exact
+	// outside explicitly allowed token/signature fields.
+	MaxHexIDLen = 32
+
+	// DefaultClockWindow is retained for Options compatibility. Timestamp
+	// matching enforces DefaultOffsetTolerance (10 s), same sign (with a 2 s
+	// dead zone around zero), and MaxRelativeTimeOffset (400 days).
+	DefaultClockWindow = 10 * time.Second
+
+	// DefaultOffsetTolerance is the allowed drift between (liveTime - Now) and
+	// (recTime - RecordedAt) so relative-offset timestamps like "expires in 24h"
+	// or "since 30 days" match while fixed dates or changed TTLs stay rejected.
+	DefaultOffsetTolerance = 10 * time.Second
+
+	// MaxRelativeTimeOffset caps how far any timestamp may sit from its clock
+	// anchor (RecordedAt / Now), preventing birthdates and multi-year static
+	// dates from ever matching.
+	MaxRelativeTimeOffset = 400 * 24 * time.Hour
+)
+
+// Verdict is the three-way outcome of a dynamicval check.
+type Verdict uint8
+
+const (
+	// VerdictDifferent means the live value is genuinely different from the
+	// recorded value (plain word, plain number, known value from an earlier
+	// answer / inbound test request / another recording, or failed class rule).
+	// The parser MUST refuse.
+	VerdictDifferent Verdict = iota
+
+	// VerdictAppMinted means the live value was minted by the app itself
+	// (origin check passed AND a recognized dynamic class matched).
+	// Legacy MatchValue / MatchFieldValue return ok=true ONLY for this verdict.
+	VerdictAppMinted
+
+	// VerdictUnclear means nothing proves the value is known or genuinely
+	// different AND no recognized class fits — OR the origin index is missing
+	// or incomplete, OR the recording has no request time when needed.
+	// Plain words, plain numbers, and known values NEVER return VerdictUnclear.
+	VerdictUnclear
+)
+
+// String returns the canonical lowercase label for a Verdict.
+func (v Verdict) String() string {
+	switch v {
+	case VerdictAppMinted:
+		return "app_minted"
+	case VerdictUnclear:
+		return "unclear"
+	default:
+		return "different"
+	}
+}
+
+// Kind identifies which closed-allowlist class matched both recorded and live
+// values.
+type Kind string
+
+const (
+	KindNone              Kind = ""
+	KindUUID              Kind = "uuid"
+	KindULID              Kind = "ulid"
+	KindObjectID          Kind = "objectid"
+	KindKSUID             Kind = "ksuid"
+	KindHexID             Kind = "hex_id"
+	KindPrefixedID        Kind = "prefixed_id"
+	KindOpaqueToken       Kind = "opaque_token"
+	KindBase64Token       Kind = "base64_token"
+	KindJWT               Kind = "jwt"
+	KindSnowflake         Kind = "snowflake"
+	KindTimestamp         Kind = "timestamp"
+	KindCorrelationHeader Kind = "correlation_header"
+	KindCredentialHeader  Kind = "credential_header"
+)
+
+// Options supplies the per-call context required for known-value refusal,
+// field-name gating, observed-change context, and timestamp proximity.
+type Options struct {
+	// RecordedAt is the recording's timestamp (e.g. mock.Spec.ReqTimestampMock).
+	// If zero, MatchTimestamp / timestamp matching always returns false so a
+	// plain number or static date can never match without a recording anchor.
+	RecordedAt time.Time
+
+	// Now is the replay clock (the app's own clock at call arrival when known).
+	// If zero, time.Now() is used with symmetric UTC/local/offset evaluation.
+	Now time.Time
+
+	// ClockWindow optionally tightens the offset tolerance when set in
+	// (0, DefaultOffsetTolerance). Values >= DefaultOffsetTolerance do NOT
+	// widen timestamp matching beyond DefaultOffsetTolerance (10 s).
+	ClockWindow time.Duration
+
+	// FieldName names the JSON/protobuf/query/SQL field or header being
+	// compared. Used for Rule 3 (field-name gating), digest/entity exclusions,
+	// time-field epoch handling, and user-facing refusal diagnostics.
+	FieldName string
+
+	// IsKnownValue, when non-nil, reports whether v came "from outside" (the
+	// open test's own inbound request or any recorded answer). Checked in ONE
+	// place for EVERY kind on both recVal and liveVal (and inner wrapped IDs).
+	IsKnownValue func(v string) bool
+
+	// IsKnownRecordedValue, when non-nil, reports whether v appears anywhere in
+	// the recorded set of mocks (any mock, including outgoing requests and
+	// other tenants' credentials). Checked on liveVal so another mock's value
+	// can never be swapped in without rejecting an app-minted recVal repeated
+	// across two outgoing calls.
+	IsKnownRecordedValue func(v string) bool
+
+	// IsCredentialRotation, when non-nil, reports whether recVal and liveVal
+	// are both credentials issued by answers of the SAME token call in the
+	// staged set (e.g. rotated OAuth/STS tokens). Checked ONLY in credential
+	// matching to permit rotation while keeping cross-tenant swaps refused.
+	IsCredentialRotation func(recVal, liveVal string) bool
+
+	// ObservedChanging, when true, indicates that two recordings of the same
+	// call already showed this field taking different values.
+	ObservedChanging bool
+
+	// IsObservedChanging, when non-nil, reports whether two recordings of the
+	// same call already showed fieldName taking different values.
+	IsObservedChanging func(fieldName string) bool
+
+	// SeenClear, when non-nil, reports whether liveVal was already observed in
+	// clear elsewhere in the replay run. Enforced across ALL kinds.
+	SeenClear func(liveVal string) bool
+
+	// RecClearCount, when non-nil, returns how many times recVal appeared in
+	// clear across the recorded request. A count > 1 refuses generic tokens.
+	RecClearCount func(recVal string) int
+
+	// LiveClearCount, when non-nil, returns how many times liveVal appeared in
+	// clear across the live request. A count > 1 refuses generic tokens.
+	LiveClearCount func(liveVal string) int
+
+	// IndexIncomplete is true when the set-wide origin index could not be built
+	// (missing source, load error, or unread inbound request). When true,
+	// MatchValueVerdict returns VerdictUnclear for unknown non-word/non-number
+	// values while plain words, plain numbers, and known values still return
+	// VerdictDifferent.
+	IndexIncomplete bool
+
+	// SkippedBodies lists mock names whose single body could not be decoded
+	// during origin-index construction (the rest of the set stays indexed; the
+	// parser emits one report line per set naming these).
+	SkippedBodies []string
+
+	// WasAnsweredBefore, when non-nil and RecordedAt is non-zero, reports
+	// whether recVal appeared in a non-echoed recorded answer whose request
+	// started at or before RecordedAt (covering both Create-List-Use and
+	// in-flight stream overlap). When true, a match that would otherwise be
+	// VerdictAppMinted is downgraded to VerdictUnclear (and legacy MatchValue
+	// returns false).
+	WasAnsweredBefore func(recVal string, recordedAt time.Time) bool
+}
+
+// correlationHeaders is the closed allowlist of standard request-ID,
+// distributed-tracing, SDK-invocation, idempotency, CSRF, webhook-signature,
+// and handshake headers (Rule 2, aligned with models.FlakyHeaders).
+var correlationHeaders = map[string]bool{
+	"x-request-id":           true,
+	"request-id":             true,
+	"x-correlation-id":       true,
+	"x-trace-id":             true,
+	"x-span-id":              true,
+	"traceparent":            true,
+	"tracestate":             true,
+	"baggage":                true,
+	"x-amzn-trace-id":        true,
+	"amz-sdk-invocation-id":  true,
+	"amz-sdk-request":        true,
+	"amz-sdk-retry":          true,
+	"x-ms-client-request-id": true,
+	"b3":                     true,
+	"x-b3-traceid":           true,
+	"x-b3-spanid":            true,
+	"x-b3-parentspanid":      true,
+	"sentry-trace":           true,
+	"x-datadog-trace-id":     true,
+	"x-datadog-parent-id":    true,
+	"x-datadog-tags":         true,
+	"x-cloud-trace-context":  true,
+	"uber-trace-id":          true,
+	"idempotency-key":        true,
+	"x-idempotency-key":      true,
+	"x-csrf-token":           true,
+	"x-xsrf-token":           true,
+	"sec-websocket-key":      true,
+	"webhook-id":             true,
+	"stripe-signature":       true,
+	"x-hub-signature-256":    true,
+	"x-hub-signature":        true,
+	"x-twilio-signature":     true,
+	"x-shopify-hmac-sha256":  true,
+	"x-slack-signature":      true,
+	"webhook-signature":      true,
+	"x-amz-signature":        true,
+	"x-amz-credential":       true,
+
+	// Elastic APM distributed trace header.
+	"elastic-apm-traceparent": true,
+}
+
+// credentialHeaders is the closed allowlist of credential headers.
+// Note: "cookie" is intentionally NOT in IsCredentialHeader so callers using
+// IsCredentialHeader alone cannot blindly ignore non-session cookies; cookies
+// are handled per-name in MatchHeader and MatchCredentialHeader.
+var credentialHeaders = map[string]bool{
+	"authorization":             true,
+	"proxy-authorization":       true,
+	"x-api-key":                 true,
+	"api-key":                   true,
+	"x-auth-token":              true,
+	"x-amz-security-token":      true,
+	"x-id-token":                true,
+	"x-access-token":            true,
+	"x-refresh-token":           true,
+	"x-vault-token":             true,
+	"x-goog-api-key":            true,
+	"ocp-apim-subscription-key": true,
+	"private-token":             true,
+}
+
+// dateHeaders is the closed allowlist of HTTP/cloud/webhook date headers
+// (Rule 2, aligned with models.FlakyHeaders).
+var dateHeaders = map[string]bool{
+	"date":                      true,
+	"x-amz-date":                true,
+	"x-ms-date":                 true,
+	"x-slack-request-timestamp": true,
+	"webhook-timestamp":         true,
+}
+
+// deniedDigestLabels blocks deterministic content hashes and commit digests
+// followed by any wrapper delimiter (':', '-', '_', '/', '.') from ever
+// matching as wrapped IDs.
+var deniedDigestLabels = []string{
+	"sha256", "sha1", "sha384", "sha512", "md5", "blake2b", "blake2s",
+	"commit", "git", "digest",
+}
+
+// IsCorrelationHeader reports whether headerName (case-insensitive) is in the
+// closed correlation/tracing header allowlist.
+func IsCorrelationHeader(headerName string) bool {
+	return correlationHeaders[strings.ToLower(strings.TrimSpace(headerName))]
+}
+
+// IsCredentialHeader reports whether headerName (case-insensitive) is in the
+// closed credential header allowlist. Call MatchCredentialHeader (or
+// MatchHeader) to enforce scheme, Basic/Digest/SharedKey/OAuth/Signature
+// identity, JWT identity, Cookie per-name, token shape, and known-value rules.
+func IsCredentialHeader(headerName string) bool {
+	return credentialHeaders[strings.ToLower(strings.TrimSpace(headerName))]
+}
+
+// MatchValue reports whether recVal and liveVal (non-empty and distinct)
+// belong to the SAME closed per-run dynamic class under Rules 1–5.
+func MatchValue(recVal, liveVal string, opts Options) (Kind, bool) {
+	k, ok, _ := MatchValueWithReason(recVal, liveVal, opts)
+	return k, ok
+}
+
+// MatchFieldValue is a convenience wrapper setting opts.FieldName = fieldName
+// before calling MatchValue.
+func MatchFieldValue(fieldName, recVal, liveVal string, opts Options) (Kind, bool) {
+	opts.FieldName = fieldName
+	return MatchValue(recVal, liveVal, opts)
+}
+
+// MatchValueVerdict returns the three-way Verdict (VerdictDifferent,
+// VerdictAppMinted, or VerdictUnclear) along with the matched Kind (non-empty
+// only for VerdictAppMinted) and a clear non-secret diagnostic reason.
+//
+// Legacy MatchValue and MatchFieldValue return ok=true ONLY when
+// MatchValueVerdict returns VerdictAppMinted.
+func MatchValueVerdict(recorded, live string, opts Options) (Verdict, Kind, string) {
+	return matchValueVerdictDepth(recorded, live, opts, 0)
+}
+
+// MatchFieldValueVerdict is a convenience wrapper setting
+// opts.FieldName = fieldName before calling MatchValueVerdict.
+func MatchFieldValueVerdict(fieldName, recorded, live string, opts Options) (Verdict, Kind, string) {
+	opts.FieldName = fieldName
+	return MatchValueVerdict(recorded, live, opts)
+}
+
+// MatchValueWithReason behaves like MatchValue and also returns a user-facing
+// refusal reason naming opts.FieldName, both values, and how to mark the field
+// as changing when ok is false.
+func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, string) {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+	// Constant-time size guard at the very top: no dynamic class accepts values
+	// over MaxJWTLen (16 KiB), so multi-MB fields never trigger lower-casing,
+	// KnownSet lookups, or time.Parse error-string copies.
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
+	if !rotated && isKnownPair(opts, recVal, liveVal) {
+		return KindNone, false, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+	if opts.IndexIncomplete {
+		return KindNone, false, "origin index is incomplete"
+	}
+	if !rotated && isAnsweredBeforeRec(opts, recVal) {
+		return KindNone, false, "recorded value appeared in an earlier or overlapping answer"
+	}
+	if kind, ok := MatchIDOrToken(recVal, liveVal, opts); ok {
+		return kind, true, ""
+	}
+	if opts.RecordedAt.IsZero() && looksLikeTimestampPair(recVal, liveVal) {
+		return KindNone, false, "this recording has no time, record it again"
+	}
+	if MatchTimestamp(recVal, liveVal, opts) {
+		return KindTimestamp, true, ""
+	}
+	return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+}
+
+// MatchIDOrToken checks only ID, token, and presigned-URL forms (no bare
+// timestamps), enforcing Rule 1 (known-value refusal for every kind), Rule 3
+// (field-name / ObservedChanging gating for hex IDs, opaque/Base64/NanoID
+// tokens, long hex tokens, JWTs, Snowflakes), and Rule 4 (exact IBANs, MD5s,
+// digests, SHAs, counting/v3/v5 UUIDs, old entity IDs, words, versions).
+func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return KindNone, false
+	}
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return KindNone, false
+	}
+	if opts.IndexIncomplete {
+		return KindNone, false
+	}
+	// Rule 1: known value is NEVER changing by nature, for EVERY kind
+	// (with the credential-rotation exception for credential fields when both
+	// values came from answers of the same token call).
+	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
+	if !rotated && isKnownPair(opts, recVal, liveVal) {
+		return KindNone, false
+	}
+	if !rotated && isAnsweredBeforeRec(opts, recVal) {
+		return KindNone, false
+	}
+	// Denied digest/hash/IBAN field names are always exact.
+	if isDeniedDigestFieldName(opts.FieldName) {
+		return KindNone, false
+	}
+	// Valid ISO 13616 IBANs (e.g. German/Belgian/UAE 16-32 hex-looking IBANs)
+	// are always exact in every field.
+	if isValidIBAN(recVal) || isValidIBAN(liveVal) {
+		return KindNone, false
+	}
+	// Deterministic dashless UUID v3/v5 (or any non-dynamic dashed UUID) MUST
+	// stop here and never fall through to hex ID or opaque token matching.
+	if bothDeterministicUUIDNoDash(recVal, liveVal) ||
+		(!allowsHexIDByContext(opts) && (isDeterministicUUIDNoDash(recVal) || isDeterministicUUIDNoDash(liveVal))) {
+		return KindNone, false
+	}
+	if (isAnyUUIDSyntax(recVal) && !IsUUID(recVal)) || (isAnyUUIDSyntax(liveVal) && !IsUUID(liveVal)) {
+		return KindNone, false
+	}
+
+	// 1. Bare structured dynamic IDs (UUID v1/v4/v6/v7, ULID, ObjectID, KSUID;
+	// and 16..32-char HexID ONLY when field/header context allows it).
+	if kind, ok := matchBareStructuredIDWithOpts(recVal, liveVal, opts); ok {
+		if checkEmbeddedIDTimestamps(kind, recVal, liveVal, opts) {
+			return kind, true
+		}
+		// A random 32-hex W3C trace_id in a hex-ID-allowed field (~0.22% of
+		// random pairs) can land on both sides having nibble[12] in {1,6,7}
+		// and nibble[16] in {8,9,a,b}. Only treat that as a failed UUID
+		// timestamp when it is dashed or outside hex-ID fields.
+		if kind == KindUUID && len(recVal) == 32 && len(liveVal) == 32 && allowsHexIDByContext(opts) &&
+			isHexIDPairAllowed(recVal, liveVal) && diffHexPositions(recVal, liveVal) >= 6 {
+			return KindHexID, true
+		}
+		// When the embedded time of a 24-hex value is NOT near the clock on
+		// either side (e.g. Sidekiq jid SecureRandom.hex(12) or AES-GCM
+		// 12-byte hex nonce), it is not a fresh ObjectID: evaluate as a plain
+		// hex token instead of stopping immediately.
+		if kind == KindObjectID && !isObjectIDNearClockOnEitherSide(recVal, liveVal, opts) &&
+			allowsHexIDByContext(opts) && isHexIDPairAllowed(recVal, liveVal) &&
+			commonPrefixLen(recVal, liveVal)+commonSuffixLen(recVal, liveVal) < len(recVal)/2 {
+			return KindHexID, true
+		}
+		return KindNone, false
+	}
+
+	// 2. Wrapped / prefixed / suffixed structured IDs (with delimiter backoff
+	// for UUID v7/v1 and braced {uuid}). Enforce Rule 1 on full string,
+	// intermediate wrapper segments, and inner IDs, plus embedded timestamps and
+	// Rule 3 context gating when the inner ID is KindHexID.
+	if recMid, liveMid, innerKind, ok := extractPrefixedStructuredID(recVal, liveVal); ok {
+		if innerKind == KindHexID && !allowsHexIDByContext(opts) {
+			return KindNone, false
+		}
+		if !checkEmbeddedIDTimestamps(innerKind, recMid, liveMid, opts) {
+			if innerKind != KindObjectID || isObjectIDNearClockOnEitherSide(recMid, liveMid, opts) ||
+				!allowsHexIDByContext(opts) || !isHexIDPairAllowed(recMid, liveMid) ||
+				commonPrefixLen(recMid, liveMid)+commonSuffixLen(recMid, liveMid) >= len(recMid)/2 {
+				return KindNone, false
+			}
+		}
+		if !rotated && (isKnownPair(opts, recMid, liveMid) || hasKnownWrappedSegment(opts, recVal, liveVal) || isAnsweredBeforeRec(opts, recMid)) {
+			return KindNone, false
+		}
+		return KindPrefixedID, true
+	}
+
+	// 3. Whole presigned URLs (AWS SigV4, GCS V4, Azure SAS) and standalone
+	// SigV4 / GCS credential scope strings.
+	if hasHTTPURLScheme(recVal) && hasHTTPURLScheme(liveVal) {
+		if kind, ok := MatchURL(recVal, liveVal, opts); ok {
+			return kind, true
+		}
+		return KindNone, false
+	}
+	if isCredentialScopeFieldName(opts.FieldName) {
+		if matchSigV4CredentialParam(recVal, liveVal, opts) || matchGCSCredentialParam(recVal, liveVal, opts) {
+			return KindCredentialHeader, true
+		}
+		return KindNone, false
+	}
+
+	// Check Rule 3 context FIRST so large free-text fields fail fast in O(1).
+	opaqueAllowed := allowsOpaqueByContext(opts)
+	credField := IsCredentialFieldName(opts.FieldName)
+	if !opaqueAllowed && !credField {
+		return KindNone, false
+	}
+
+	// Refuse snake_case/kebab-case dictionary word phrases (e.g.
+	// "awaiting_payment_step2" vs "refund_blocked_by_risk1") in every field.
+	if isWordPhrase(recVal) || isWordPhrase(liveVal) {
+		return KindNone, false
+	}
+
+	// Clear-count guards for generic tokens.
+	if opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1 {
+		return KindNone, false
+	}
+	if opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1 {
+		return KindNone, false
+	}
+
+	// 4. Long JWTs (in credential or token fields, or observed-changing).
+	// If either value looks like a JWT (even if oversized), never fall
+	// through to generic token matching.
+	if looksLikeJWT(recVal) || looksLikeJWT(liveVal) {
+		if IsJWT(recVal) && IsJWT(liveVal) && matchJWTAllowRotation(recVal, liveVal, opts, rotated) {
+			return KindJWT, true
+		}
+		return KindNone, false
+	}
+
+	// 5. Long pure-hex tokens (32..512 hex, e.g. randomBytes(20/32).hex,
+	// X-Amz-Signature, X-Goog-Signature, HMAC) ONLY in explicitly allowed
+	// token/nonce/signature/hmac/idempotency/request-id fields (never in
+	// etag/sha/digest/checksum/commit/md5/hash/fingerprint, blocked above).
+	if isTokenOrSignatureHexFieldName(opts.FieldName) || opts.ObservedChanging {
+		if isHexToken(recVal, 32, 1024) && isHexToken(liveVal, 32, 1024) && len(recVal) == len(liveVal) {
+			if hasEnoughHexDistinct(recVal, 6) && hasEnoughHexDistinct(liveVal, 6) && diffHexPositions(recVal, liveVal) >= 6 {
+				return KindHexID, true
+			}
+			return KindNone, false
+		}
+	}
+
+	// Never downgrade a structured ID or digest/SHA/v3/v5 UUID into a generic
+	// opaque token.
+	if isAnyStructuredOrDigest(recVal) || isAnyStructuredOrDigest(liveVal) {
+		return KindNone, false
+	}
+
+	// 6. Snowflake IDs — ONLY by dynamic field name or ObservedChanging.
+	if opaqueAllowed && IsSnowflake(recVal) && IsSnowflake(liveVal) {
+		return KindSnowflake, true
+	}
+
+	// 7. <epoch>-<random> correlation/idempotency IDs (e.g.
+	// "1798020000123-k3j5h2g9x1q" vs "1798020300456-p8w2m6n4z7r").
+	if opaqueAllowed && isEpochPrefixedRandomID(recVal, liveVal, opts) {
+		return KindOpaqueToken, true
+	}
+
+	// 8. Base64 & unpadded Base64URL tokens (decode JSON and compare
+	// non-volatile claims like JWT; refuse readable UTF-8 text and signed
+	// dot-delimited JSON/text payloads; accept non-text random bytes >= 15
+	// bytes with 0% random refusal).
+	if kind, handled, ok := matchBase64OrURLTokenRaw(recVal, liveVal, opts, rotated); handled {
+		if ok {
+			return kind, true
+		}
+		return KindNone, false
+	}
+
+	// 9. NanoID & high-entropy URL-safe opaque tokens (including 21-char NanoID
+	// where len%4 == 1; no >=3 '-'/'_' cap and no mandatory digit when mixed
+	// case is present, while rejecting versions, words, and shared business
+	// prefixes/suffixes).
+	if isNamedRandomOpaqueToken(recVal) && isNamedRandomOpaqueToken(liveVal) &&
+		tokensPairwiseIndependent(recVal, liveVal) &&
+		(rotated || !hasKnownWrappedSegment(opts, recVal, liveVal)) {
+		return KindOpaqueToken, true
+	}
+
+	// 10. Wrapped NanoID / CUID / CUID2 / Stripe IDs — ONLY by dynamic field
+	// name or ObservedChanging, with inner known-value check.
+	if opaqueAllowed && (rotated || !hasKnownWrappedSegment(opts, recVal, liveVal)) {
+		if recMid, liveMid, ok := extractWrappedOpaqueToken(recVal, liveVal); ok {
+			if rotated || (!isKnownPair(opts, recMid, liveMid) && !isAnsweredBeforeRec(opts, recMid)) {
+				return KindOpaqueToken, true
+			}
+		}
+	}
+
+	return KindNone, false
+}
+
+// MatchHeader checks a header value pair strictly by allow-list:
+// - Allow-listed date headers (date, x-amz-date, x-ms-date,
+// x-slack-request-timestamp, webhook-timestamp) require MatchTimestamp.
+// - Allow-listed correlation / tracing / SDK / webhook-signature headers
+// accept known formats, MatchIDOrToken, <epoch>-<random>, or short random
+// IDs (including 8-hex request IDs), enforcing Rule 1 on full and inner
+// segments.
+// - Credential headers and "cookie" are checked via MatchCredentialHeader.
+// - ANY OTHER HEADER (X-Amz-Target, Host, X-Tenant-Id, X-Amz-Content-Sha256,
+// X-Goog-Request-Params, etc.) is exact and returns (KindNone, false).
+func MatchHeader(headerName, recVal, liveVal string, opts Options) (Kind, bool) {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return KindNone, false
+	}
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return KindNone, false
+	}
+	if opts.IndexIncomplete {
+		return KindNone, false
+	}
+	hdrLower := strings.ToLower(strings.TrimSpace(headerName))
+	if hdrLower == "" {
+		return KindNone, false
+	}
+
+	// Date headers (Date, X-Amz-Date, X-Ms-Date, webhook/Slack timestamps).
+	if dateHeaders[hdrLower] {
+		if isKnownPair(opts, recVal, liveVal) {
+			return KindNone, false
+		}
+		hOpts := opts
+		hOpts.FieldName = hdrLower
+		if MatchTimestamp(recVal, liveVal, hOpts) {
+			return KindTimestamp, true
+		}
+		return KindNone, false
+	}
+
+	// Allow-listed correlation / tracing / SDK / webhook-signature headers.
+	if correlationHeaders[hdrLower] {
+		if (hdrLower != "x-amz-credential" || !isCredentialRotationAllowed(opts, recVal, liveVal)) && isKnownPair(opts, recVal, liveVal) {
+			return KindNone, false
+		}
+		if hasDedicatedCorrelationValidator(hdrLower) {
+			if isCorrelationTraceValue(hdrLower, recVal, liveVal, opts) {
+				if hdrLower != "x-amz-credential" && (hasKnownTraceSegment(opts, recVal, liveVal) || hasKnownWrappedSegment(opts, recVal, liveVal)) {
+					return KindNone, false
+				}
+				return KindCorrelationHeader, true
+			}
+			return KindNone, false
+		}
+		hOpts := opts
+		hOpts.FieldName = hdrLower
+		if kind, ok := MatchIDOrToken(recVal, liveVal, hOpts); ok {
+			return kind, true
+		}
+		if isEpochPrefixedRandomID(recVal, liveVal, hOpts) {
+			return KindCorrelationHeader, true
+		}
+		// Short random request/correlation/idempotency/CSRF IDs (including
+		// 8-hex uuid[:8] like "a1b2c3d4" vs "3f3a9f33" without entropy refusal)
+		// are allowed ONLY on explicit request/correlation ID headers.
+		if isShortCorrelationID(hdrLower, recVal, liveVal, opts) {
+			return KindCorrelationHeader, true
+		}
+		return KindNone, false
+	}
+
+	// Allow-listed credential headers and per-name Cookie matching.
+	if credentialHeaders[hdrLower] || hdrLower == "cookie" {
+		if MatchCredentialHeader(hdrLower, recVal, liveVal, opts) {
+			return KindCredentialHeader, true
+		}
+		return KindNone, false
+	}
+
+	// Rule 2: Any other header is exact.
+	return KindNone, false
+}
+
+// MatchCredentialHeader implements Rule 2 for credential headers and Cookie:
+// - Rule 1 known-value check (with optional IsCredentialRotation exception
+// when both values come from answers of the same token call).
+// - Authorization / Proxy-Authorization: same auth scheme required; Basic
+// keeps its user; Digest keeps username/realm/uri/algorithm/opaque;
+// SharedKey/SharedKeyLite keeps account; OAuth 1.0 keeps consumer_key/
+// token/method; Signature keeps keyId/algorithm/headers; Hawk keeps id;
+// AWS4-HMAC-SHA256 keeps region/service/SignedHeaders; unknown
+// parameterized schemes are refused; JWTs keep all non-temporal claims;
+// opaque credentials require token shape (never plain words like "admin").
+// - Cookie: exact same cookie names required; non-session/non-token cookies
+// must match literally; only session/token/csrf/nonce/state cookie names may
+// change, and BOTH values MUST have token shape (refusing state=CA vs NY).
+// - Other credential headers (x-api-key, x-auth-token, etc.): require token
+// shape (refusing viewer vs admin) or valid matching JWT.
+func MatchCredentialHeader(headerName, recVal, liveVal string, opts Options) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return false
+	}
+	if opts.IndexIncomplete {
+		return false
+	}
+	hdrLower := strings.ToLower(strings.TrimSpace(headerName))
+	if hdrLower != "cookie" && !credentialHeaders[hdrLower] {
+		return false
+	}
+	if hdrLower == "cookie" {
+		if !isCredentialRotationAllowed(opts, recVal, liveVal) && !cookieHeaderHasRotation(recVal, liveVal, opts) && isKnownPair(opts, recVal, liveVal) {
+			return false
+		}
+		return matchCookieHeader(recVal, liveVal, opts)
+	}
+	if hdrLower == "authorization" || hdrLower == "proxy-authorization" {
+		return matchAuthorizationHeader(recVal, liveVal, opts)
+	}
+	return matchCredentialTokenPair(recVal, liveVal, opts)
+}
+
+func isCredentialRotationAllowed(opts Options, recVal, liveVal string) bool {
+	if opts.IsCredentialRotation == nil || recVal == "" || liveVal == "" {
+		return false
+	}
+	return opts.IsCredentialRotation(recVal, liveVal)
+}
+
+func cookieHeaderHasRotation(recVal, liveVal string, opts Options) bool {
+	if opts.IsCredentialRotation == nil {
+		return false
+	}
+	recCookies, okR := parseCookiePairs(recVal)
+	liveCookies, okL := parseCookiePairs(liveVal)
+	if !okR || !okL || len(recCookies) != len(liveCookies) {
+		return false
+	}
+	for name, rVal := range recCookies {
+		lVal, exists := liveCookies[name]
+		if !exists {
+			return false
+		}
+		if rVal != lVal && isSessionOrTokenCookieName(name) && isCredentialRotationAllowed(opts, rVal, lVal) {
+			return true
+		}
+	}
+	return false
+}
+
+func unescapeIfPercentEncoded(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	u, err := url.PathUnescape(s)
+	if err != nil {
+		return s
+	}
+	return u
+}
+
+func matchCredentialTokenPair(recVal, liveVal string, opts Options) bool {
+	return matchCredentialTokenPairWithRotation(recVal, liveVal, opts, false)
+}
+
+func matchCredentialTokenPairWithRotation(recVal, liveVal string, opts Options, parentRotated bool) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	rotated := parentRotated || isCredentialRotationAllowed(opts, recVal, liveVal)
+	if !rotated && (isKnownPair(opts, recVal, liveVal) || hasKnownWrappedSegment(opts, recVal, liveVal)) {
+		return false
+	}
+	// Percent-unescape cookie/credential values (e.g. Express "s%3A..." or
+	// RFC 6265 "%3D"-padded Base64) before structured/Base64/colon checks.
+	uRec := unescapeIfPercentEncoded(recVal)
+	uLive := unescapeIfPercentEncoded(liveVal)
+	if uRec != recVal || uLive != liveVal {
+		rotated = rotated || isCredentialRotationAllowed(opts, uRec, uLive)
+		if !rotated && (isKnownPair(opts, uRec, uLive) || hasKnownWrappedSegment(opts, uRec, uLive)) {
+			return false
+		}
+		recVal, liveVal = uRec, uLive
+	}
+	if isValidIBAN(recVal) || isValidIBAN(liveVal) {
+		return false
+	}
+	if isDeterministicUUIDNoDash(recVal) || isDeterministicUUIDNoDash(liveVal) {
+		return false
+	}
+	// Dashed non-dynamic UUIDs (v3/v5) are always refused, and dashed dynamic
+	// UUIDs (v1/v4/v6/v7) must pass matchUUIDPair (rejecting counting UUIDs).
+	if (isAnyUUIDSyntax(recVal) && !IsUUID(recVal)) || (isAnyUUIDSyntax(liveVal) && !IsUUID(liveVal)) {
+		return false
+	}
+	if IsUUID(recVal) && IsUUID(liveVal) {
+		if !matchUUIDPair(recVal, liveVal) {
+			return false
+		}
+		return checkEmbeddedIDTimestamps(KindUUID, recVal, liveVal, opts)
+	}
+	if looksLikeJWT(recVal) || looksLikeJWT(liveVal) {
+		return IsJWT(recVal) && IsJWT(liveVal) && matchJWTAllowRotation(recVal, liveVal, opts, rotated)
+	}
+	// Express signed cookies ("s:<payload>.<sig>") and dot/Rails "--" Base64-JSON
+	// payloads must be checked before generic colon-separated <account>:<sig>
+	// so Express "s%3AeyJ...%3D.<sig>" never skips Base64-JSON verification.
+	if b64Kind, handled, ok := matchBase64OrURLTokenRaw(recVal, liveVal, opts, rotated); handled {
+		return ok && b64Kind != KindNone
+	}
+	// Colon-separated <account>:<sig> tokens must keep the account prefix exact.
+	if strings.ContainsRune(recVal, ':') || strings.ContainsRune(liveVal, ':') {
+		return matchSharedKeyAuthWithRotation(recVal, liveVal, opts, rotated)
+	}
+	// require genuine token shape on BOTH sides (refuses plain words like
+	// "viewer" vs "admin", "CA" vs "NY", "AdminUser1", "role_admin_v1",
+	// "user_1001", "ORD-100042", credit cards) AND pairwise independence on the
+	// varying inner portion (refuses 1-char sequential counters).
+	if !isCredentialTokenShape(recVal) || !isCredentialTokenShape(liveVal) {
+		return false
+	}
+	rVary, lVary := stripSharedDelimPrefixSuffix(recVal, liveVal)
+	if tokensPairwiseIndependent(rVary, lVary) {
+		return true
+	}
+	// Allow a short undelimited pure-alpha prefix (e.g. "sess" in
+	// "sess9f2K7pQxV3" vs "sess4tR8mWzL0c") when the differing tails are
+	// >= 10 chars, independently token-shaped, and pairwise independent.
+	lcp := commonPrefixLen(recVal, liveVal)
+	if lcp >= 2 && lcp <= 6 && isAllASCIIAlpha(recVal[:lcp]) {
+		rTail, lTail := recVal[lcp:], liveVal[lcp:]
+		if len(rTail) >= 10 && len(lTail) >= 10 &&
+			isCredentialTokenShape(rTail) && isCredentialTokenShape(lTail) &&
+			tokensPairwiseIndependent(rTail, lTail) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllASCIIAlpha(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+func stripSharedDelimPrefixSuffix(a, b string) (string, string) {
+	lcp := commonPrefixLen(a, b)
+	for lcp > 0 && !isWrapperDelim(a[lcp-1]) {
+		lcp--
+	}
+	ra, rb := a[lcp:], b[lcp:]
+	lcs := commonSuffixLen(ra, rb)
+	for lcs > 0 && !isWrapperDelim(ra[len(ra)-lcs]) {
+		lcs--
+	}
+	ra, rb = ra[:len(ra)-lcs], rb[:len(rb)-lcs]
+	if len(ra) < 6 || len(rb) < 6 {
+		return a, b
+	}
+	return ra, rb
+}
+
+func matchAuthorizationHeader(recVal, liveVal string, opts Options) bool {
+	recScheme, recCred, recHasScheme := splitAuthScheme(recVal)
+	liveScheme, liveCred, liveHasScheme := splitAuthScheme(liveVal)
+	if recHasScheme != liveHasScheme {
+		return false
+	}
+	if !recHasScheme {
+		return matchCredentialTokenPair(recVal, liveVal, opts)
+	}
+	// Same scheme required (e.g. Bearer != Basic).
+	if !strings.EqualFold(recScheme, liveScheme) {
+		return false
+	}
+	if recCred == "" || liveCred == "" || recCred == liveCred {
+		return false
+	}
+	rotated := isCredentialRotationAllowed(opts, recVal, liveVal) || isCredentialRotationAllowed(opts, recCred, liveCred)
+	// Rule 1 on BOTH full header and bare credential payload (e.g. User B's Bearer token).
+	if !rotated && (isKnownPair(opts, recVal, liveVal) || isKnownPair(opts, recCred, liveCred)) {
+		return false
+	}
+
+	schemeLower := strings.ToLower(recScheme)
+	switch schemeLower {
+	case "basic":
+		recUser, recPass, ok1 := decodeBasicAuth(recCred)
+		liveUser, livePass, ok2 := decodeBasicAuth(liveCred)
+		if !ok1 || !ok2 {
+			return false
+		}
+		// Rule 2: Basic keeps its user, and both passwords must be non-empty.
+		if recUser != liveUser || recPass == "" || livePass == "" || recPass == livePass {
+			return false
+		}
+		if !rotated && !isCredentialRotationAllowed(opts, recPass, livePass) &&
+			(isKnownPair(opts, recPass, livePass) || hasKnownWrappedSegment(opts, recPass, livePass)) {
+			return false
+		}
+		return true
+
+	case "aws4-hmac-sha256":
+		return matchAWSSigV4Auth(recCred, liveCred, opts)
+
+	case "digest":
+		return matchDigestAuth(recCred, liveCred, opts)
+
+	case "sharedkey", "sharedkeylite", "aws":
+		return matchSharedKeyAuthWithRotation(recCred, liveCred, opts, rotated)
+
+	case "oauth":
+		return matchOAuth1Auth(recCred, liveCred, opts)
+
+	case "signature":
+		return matchSignatureAuth(recCred, liveCred, opts)
+
+	case "hawk":
+		return matchHawkAuth(recCred, liveCred, opts)
+
+	case "bearer", "token", "bot", "apikey", "api-key", "jwt":
+		if looksLikeParameterizedAuth(recCred) || looksLikeParameterizedAuth(liveCred) {
+			return false
+		}
+		return matchCredentialTokenPairWithRotation(recCred, liveCred, opts, rotated)
+
+	default:
+		// refuse any unknown parameterized scheme (contains key=value).
+		if looksLikeParameterizedAuth(recCred) || looksLikeParameterizedAuth(liveCred) {
+			return false
+		}
+		// Colon-separated <account>:<sig> custom schemes (e.g. HMAC acct:sig)
+		// must keep the prefix before ':' identical.
+		if strings.ContainsRune(recCred, ':') || strings.ContainsRune(liveCred, ':') {
+			return matchSharedKeyAuthWithRotation(recCred, liveCred, opts, rotated)
+		}
+		return matchCredentialTokenPairWithRotation(recCred, liveCred, opts, rotated)
+	}
+}
+
+func splitAuthScheme(v string) (scheme, cred string, hasScheme bool) {
+	v = strings.TrimSpace(v)
+	idx := strings.IndexAny(v, " \t")
+	if idx <= 0 {
+		return "", v, false
+	}
+	return strings.TrimSpace(v[:idx]), strings.TrimSpace(v[idx+1:]), true
+}
+
+func decodeBasicAuth(encoded string) (user, pass string, ok bool) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(encoded))
+		if err != nil {
+			return "", "", false
+		}
+	}
+	s := string(raw)
+	colon := strings.IndexByte(s, ':')
+	if colon < 0 {
+		return "", "", false
+	}
+	return s[:colon], s[colon+1:], true
+}
+
+func matchAWSSigV4Auth(recCred, liveCred string, opts Options) bool {
+	recCredParam, recHeaders, recSig, ok1 := parseSigV4Parts(recCred)
+	liveCredParam, liveHeaders, liveSig, ok2 := parseSigV4Parts(liveCred)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if recHeaders == "" || recHeaders != liveHeaders {
+		return false
+	}
+	if recCredParam != liveCredParam {
+		if !matchSigV4CredentialParam(recCredParam, liveCredParam, opts) {
+			return false
+		}
+	}
+	if !isHexToken(recSig, 64, 128) || !isHexToken(liveSig, 64, 128) || len(recSig) != len(liveSig) {
+		return false
+	}
+	if recSig != liveSig {
+		if diffHexPositions(recSig, liveSig) < 6 || isKnownPair(opts, recSig, liveSig) {
+			return false
+		}
+	}
+	return recCredParam != liveCredParam || recSig != liveSig
+}
+
+func parseSigV4Parts(cred string) (credential, signedHeaders, signature string, ok bool) {
+	seenCred, seenHeaders, seenSig := false, false, false
+	for _, part := range strings.Split(cred, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return "", "", "", false
+		}
+		if val, cut := strings.CutPrefix(p, "Credential="); cut {
+			if seenCred {
+				return "", "", "", false
+			}
+			segs := strings.Split(strings.TrimSpace(val), "/")
+			if len(segs) != 5 || segs[0] == "" || segs[2] == "" || segs[3] == "" || segs[4] != "aws4_request" || plainDateKind(segs[1]) != plainDateCompact {
+				return "", "", "", false
+			}
+			credential = strings.TrimSpace(val)
+			seenCred = true
+		} else if val, cut := strings.CutPrefix(p, "SignedHeaders="); cut {
+			if seenHeaders {
+				return "", "", "", false
+			}
+			signedHeaders = strings.ToLower(strings.TrimSpace(val))
+			seenHeaders = true
+		} else if val, cut := strings.CutPrefix(p, "Signature="); cut {
+			if seenSig {
+				return "", "", "", false
+			}
+			signature = strings.TrimSpace(val)
+			seenSig = true
+		} else {
+			// Refuse unknown comma-separated SigV4 parameters.
+			return "", "", "", false
+		}
+	}
+	if !seenCred || !seenHeaders || !seenSig || signedHeaders == "" || signature == "" {
+		return "", "", "", false
+	}
+	return credential, signedHeaders, signature, true
+}
+
+func matchCookieHeader(recVal, liveVal string, opts Options) bool {
+	recPairs, ok1 := parseCookiePairs(recVal)
+	livePairs, ok2 := parseCookiePairs(liveVal)
+	if !ok1 || !ok2 || len(recPairs) == 0 || len(recPairs) != len(livePairs) {
+		return false
+	}
+	changed := false
+	for name, recV := range recPairs {
+		liveV, exists := livePairs[name]
+		if !exists {
+			return false
+		}
+		if recV == liveV {
+			continue
+		}
+		// Rule 2: only session/token cookie names may change.
+		if !isSessionOrTokenCookieName(name) {
+			return false
+		}
+		if recV == "" || liveV == "" {
+			return false
+		}
+		// Rule 1 + known values, plain words (e.g. state=CA vs NY),
+		// and mismatched JWTs/Base64-JSON are refused.
+		if !matchCredentialTokenPair(recV, liveV, opts) {
+			return false
+		}
+		changed = true
+	}
+	return changed
+}
+
+func parseCookiePairs(raw string) (map[string]string, bool) {
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ";") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		eq := strings.IndexByte(p, '=')
+		if eq <= 0 {
+			return nil, false
+		}
+		name := strings.TrimSpace(p[:eq])
+		val := strings.TrimSpace(p[eq+1:])
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			val = val[1 : len(val)-1]
+		}
+		if name == "" {
+			return nil, false
+		}
+		if prev, dup := out[name]; dup && prev != val {
+			return nil, false
+		}
+		out[name] = val
+	}
+	return out, len(out) > 0
+}
+
+func isSessionOrTokenCookieName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, "__host-") {
+		trimmed = trimmed[len("__host-"):]
+		low = low[len("__host-"):]
+	} else if strings.HasPrefix(low, "__secure-") {
+		trimmed = trimmed[len("__secure-"):]
+		low = low[len("__secure-"):]
+	}
+
+	switch low {
+	case "session", "sessionid", "session_id", "session-id", "sid",
+		"jsessionid", "phpsessid", "aspsessionid", "asp.net_sessionid",
+		"connect.sid", "rack.session", "express.sid", "laravel_session",
+		"csrf", "csrftoken", "csrf_token", "csrf-token", "_csrf",
+		"xsrf", "xsrftoken", "xsrf_token", "xsrf-token", "_xsrf",
+		"token", "auth_token", "auth-token", "access_token", "access-token",
+		"refresh_token", "refresh-token", "id_token", "id-token",
+		"session_token", "session-token", "remember_token", "jwt",
+		"nonce", "state", "oauth_state", "auth_state":
+		return true
+	}
+	words := splitIdentifierWords(trimmed)
+	if len(words) == 0 {
+		return false
+	}
+	if isStoredEntityTokenField(words) {
+		return false
+	}
+	last := words[len(words)-1]
+	switch last {
+	case "session", "sessionid", "jsessionid", "phpsessid", "sid",
+		"csrf", "xsrf", "jwt", "nonce":
+		return true
+	case "token":
+		// Allowlist explicit auth/session/csrf/oauth/jwt *_token cookie names
+		// rather than wildcard matching any business entity *_token cookie
+		// (e.g. order_token, cart_token, booking_token, invoice_token).
+		if len(words) == 1 {
+			return true
+		}
+		prev := words[len(words)-2]
+		switch prev {
+		case "auth", "access", "refresh", "id", "session", "sess",
+			"csrf", "xsrf", "antiforgery", "anti", "forgery",
+			"oauth", "oidc", "jwt", "bearer", "sso", "login", "remember",
+			"security", "api", "app", "service", "vault", "consul", "gitlab":
+			return true
+		}
+		return false
+	case "id":
+		if len(words) >= 2 && (words[len(words)-2] == "session" || words[len(words)-2] == "sess") {
+			return true
+		}
+	case "state":
+		if len(words) >= 2 {
+			prev := words[len(words)-2]
+			if prev == "oauth" || prev == "auth" || prev == "csrf" || prev == "pkce" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isNonRandomWordOrBusinessValue is the single shared guard blocking English
+// PascalCase/CamelCase words, delimited word phrases (snake_case, kebab-case,
+// Title_Case, word+digit entity IDs), and word+trailing-digit identifiers
+// across matchBase64OrURLTokenRaw, isNamedRandomOpaqueToken,
+// isCredentialTokenShape, and isShortCorrelationID.
+func isNonRandomWordOrBusinessValue(s string) bool {
+	return isWordPhrase(s) || isPascalOrCamelWordWithTrailingDigits(s)
+}
+
+// isCreditCardPANShape reports whether s is a 13..19-digit bare or dash-grouped
+// payment card / account number (always exact, never a random credential).
+func isCreditCardPANShape(s string) bool {
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c != '-' {
+			return false
+		}
+	}
+	return digits >= 13 && digits <= 19
+}
+
+// isCredentialTokenShape enforces a credential header or session/state
+// cookie value must look like a random/cryptographic token (UUID, hex, Base64,
+// or mixed letters+digits >= 8 chars), NEVER a plain word such as "CA", "NY",
+// "viewer", "admin", "true", a snake_case/TitleCase status word phrase, a
+// word+digit entity ID ("user_1001", "ORD-100042", "Admin123"), a credit card
+// PAN, an IBAN, or a non-dynamic UUID v3/v5.
+func isCredentialTokenShape(s string) bool {
+	if len(s) < 8 || len(s) > MaxJWTLen {
+		return false
+	}
+	if isNonRandomWordOrBusinessValue(s) || isVersionLike(s) || isValidIBAN(s) || isDeterministicUUIDNoDash(s) || isCreditCardPANShape(s) {
+		return false
+	}
+	if isAnyUUIDSyntax(s) && !IsUUID(s) {
+		return false
+	}
+	if isBareStructuredID(s) || IsUUID(s) || IsUUIDNoDash(s) {
+		return true
+	}
+	if isHexToken(s, 16, 1024) && hasEnoughHexDistinct(s, 5) {
+		return true
+	}
+	// Allow URL-encoded cookie prefixes like Express "s%3A..." and standard
+	// token characters [A-Za-z0-9._~+/=-%] (bare ':' is routed via matchSharedKeyAuth).
+	var hasUpper, hasLower, hasDigit, hasSym bool
+	var digits, transitions int
+	prevClass := 0 // 1=letter, 2=digit, 3=other
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		cls := 0
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+			cls = 1
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+			cls = 1
+		case c >= '0' && c <= '9':
+			hasDigit = true
+			digits++
+			cls = 2
+		case c == '-' || c == '_' || c == '.' || c == '~' || c == '+' || c == '/' || c == '=' || c == '%':
+			hasSym = true
+			cls = 3
+		default:
+			return false
+		}
+		if prevClass != 0 && cls != prevClass && cls != 3 && prevClass != 3 {
+			transitions++
+		}
+		if cls != 3 {
+			prevClass = cls
+		}
+	}
+	if !hasUpper && !hasLower {
+		// Pure digits / symbols only: require >= 20 chars (blocks 13..19-digit
+		// card/account numbers and small numeric IDs).
+		return len(s) >= 20 && digits >= 16 && shannonEntropy(s) >= 2.5
+	}
+	// Pure letters with no digits (e.g. "viewer", "admin", "administrator"):
+	// refuse unless >= 20 chars with BOTH uppercase & lowercase AND high entropy
+	// (e.g. a 22-char Base64URL random token that happened to draw zero digits).
+	if !hasDigit {
+		return len(s) >= 20 && hasUpper && hasLower && shannonEntropy(s) >= 3.3
+	}
+	// Reject single-transition "word + digits" / "PREFIX-digits" IDs regardless
+	// of capitalization (e.g. "Admin123", "Customer1001", "user_1001", "ORD-100042").
+	if transitions <= 1 && (!hasUpper || !hasLower) {
+		return false
+	}
+	// Short 8..11 char tokens (e.g. "a8f3k2p9", "sk_9f2K7"): require >= 2
+	// digit/letter transitions and >= 2 digits, blocking plain words + digits.
+	if len(s) < 12 {
+		return transitions >= 2 && digits >= 2
+	}
+	if transitions <= 1 && !hasSym {
+		return false
+	}
+	return shannonEntropy(s) >= 2.6
+}
+
+func isSinglePlainWord(s string) bool {
+	if len(s) < 3 {
+		return false
+	}
+	allLower, allUpper := true, true
+	titleCase := s[0] >= 'A' && s[0] <= 'Z'
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			allUpper = false
+		} else if c >= 'A' && c <= 'Z' {
+			allLower = false
+			if i > 0 {
+				titleCase = false
+			}
+		} else {
+			return false
+		}
+	}
+	return allLower || allUpper || titleCase
+}
+
+// isPascalOrCamelWordWithTrailingDigits detects plain CamelCase/PascalCase
+// words or single plain words optionally ending with [Vv] and/or digits
+// (e.g. "CustomerOrderPending", "AdminUser1", "Admin123", "OrderV20",
+// "OrderItemV12", "Customer1001", "AwaitingPaymentStep01") so they are never
+// accepted as random opaque tokens or credentials.
+func isPascalOrCamelWordWithTrailingDigits(s string) bool {
+	if strings.ContainsAny(s, "-_./+=") {
+		return false
+	}
+	end := len(s)
+	trailingDigits := 0
+	for end > 0 && s[end-1] >= '0' && s[end-1] <= '9' {
+		end--
+		trailingDigits++
+	}
+	if end < 3 {
+		return false
+	}
+	stem := s[:end]
+	if trailingDigits == 0 {
+		return isPascalOrCamelWord(stem)
+	}
+	if isSinglePlainWord(stem) || isPascalOrCamelWord(stem) {
+		return true
+	}
+	// Catch "<Word>V<digits>" / "<PascalWord>V<digits>" (e.g. "OrderV20", "OrderItemV12").
+	if len(stem) >= 4 && (stem[len(stem)-1] == 'V' || stem[len(stem)-1] == 'v') {
+		base := stem[:len(stem)-1]
+		return isSinglePlainWord(base) || isPascalOrCamelWord(base)
+	}
+	return false
+}
+
+// ── Known-value and field-name helpers (Rules 1 & 3) ───────────────────────
+
+func hasNonPrintableByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func formatUUID16Bytes(b []byte) string {
+	const hexDigits = "0123456789abcdef"
+	var buf [36]byte
+	dst := 0
+	for i := 0; i < 16; i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			buf[dst] = '-'
+			dst++
+		}
+		buf[dst] = hexDigits[b[i]>>4]
+		buf[dst+1] = hexDigits[b[i]&0x0f]
+		dst += 2
+	}
+	return string(buf[:])
+}
+
+func decodeBase64Exact16Val(s string) ([]byte, bool) {
+	if len(s) < 22 || len(s) > 24 {
+		return nil, false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isB64 := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' || c == '='
+		if !isB64 {
+			return nil, false
+		}
+	}
+	var dec []byte
+	var err error
+	if strings.ContainsAny(s, "-_") {
+		if strings.ContainsRune(s, '=') {
+			dec, err = base64.URLEncoding.DecodeString(s)
+		} else {
+			dec, err = base64.RawURLEncoding.DecodeString(s)
+		}
+	} else {
+		if strings.ContainsRune(s, '=') {
+			dec, err = base64.StdEncoding.DecodeString(s)
+		} else {
+			dec, err = base64.RawStdEncoding.DecodeString(s)
+		}
+	}
+	if err != nil || len(dec) != 16 {
+		return nil, false
+	}
+	return dec, true
+}
+
+func callKnownUUID16(fn func(string) bool, raw []byte) bool {
+	if len(raw) != 16 {
+		return false
+	}
+	// RFC 4122 big-endian order.
+	if u := formatUUID16Bytes(raw); fn(u) || fn(stripDashesLower32(u)) {
+		return true
+	}
+	// C#/.NET legacy UUID byte order.
+	var cs [16]byte
+	cs[0], cs[1], cs[2], cs[3] = raw[3], raw[2], raw[1], raw[0]
+	cs[4], cs[5] = raw[5], raw[4]
+	cs[6], cs[7] = raw[7], raw[6]
+	copy(cs[8:], raw[8:])
+	if u := formatUUID16Bytes(cs[:]); fn(u) || fn(stripDashesLower32(u)) {
+		return true
+	}
+	// Java legacy UUID byte order.
+	var jv [16]byte
+	for i := 0; i < 8; i++ {
+		jv[i] = raw[7-i]
+		jv[8+i] = raw[15-i]
+	}
+	if u := formatUUID16Bytes(jv[:]); fn(u) || fn(stripDashesLower32(u)) {
+		return true
+	}
+	return false
+}
+
+func callKnownFn(fn func(string) bool, v string) bool {
+	if fn == nil || v == "" || len(v) > MaxJWTLen {
+		return false
+	}
+	if fn(v) {
+		return true
+	}
+	if low := strings.ToLower(v); low != v && fn(low) {
+		return true
+	}
+	// Also probe canonical dashless form when v is a dashed UUID.
+	if isAnyUUIDSyntax(v) {
+		if fn(stripDashesLower32(v)) {
+			return true
+		}
+	}
+	// Probe 16-byte raw non-printable binary strings (MySQL BINARY(16) rows)
+	// and base64-encoded 16-byte values (MySQL COM_STMT_EXECUTE parameters).
+	if len(v) == 16 && hasNonPrintableByte(v) {
+		if callKnownUUID16(fn, []byte(v)) {
+			return true
+		}
+	} else if raw, ok := decodeBase64Exact16Val(v); ok {
+		if callKnownUUID16(fn, raw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownRec(opts Options, v string) bool {
+	return callKnownFn(opts.IsKnownValue, v)
+}
+
+func isKnownLive(opts Options, v string) bool {
+	if callKnownFn(opts.IsKnownValue, v) {
+		return true
+	}
+	if callKnownFn(opts.IsKnownRecordedValue, v) {
+		return true
+	}
+	if callKnownFn(opts.SeenClear, v) {
+		return true
+	}
+	return false
+}
+
+func isKnownPair(opts Options, recVal, liveVal string) bool {
+	return isKnownRec(opts, recVal) || isKnownLive(opts, liveVal)
+}
+
+func hasKnownWrappedSegment(opts Options, recVal, liveVal string) bool {
+	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil && opts.SeenClear == nil {
+		return false
+	}
+	lcp := commonPrefixLen(recVal, liveVal)
+	lcs := commonSuffixLen(recVal[lcp:], liveVal[lcp:])
+	recLo, recHi := lcp, len(recVal)-lcs
+	liveLo, liveHi := lcp, len(liveVal)-lcs
+	return hasKnownDelimitedInner(recVal, liveVal, recLo, recHi, func(sub string) bool { return isKnownRec(opts, sub) }) ||
+		hasKnownDelimitedInner(liveVal, recVal, liveLo, liveHi, func(sub string) bool { return isKnownLive(opts, sub) })
+}
+
+func hasKnownDelimitedInner(val, otherVal string, diffLo, diffHi int, check func(string) bool) bool {
+	if diffLo >= diffHi {
+		return false
+	}
+	scanStart := 0
+	backDelims := 0
+	for i := diffLo - 1; i >= 0; i-- {
+		if isWrapperDelim(val[i]) {
+			scanStart = i
+			backDelims++
+			if backDelims >= 8 {
+				break
+			}
+		}
+	}
+	var delims [32]int
+	n := 0
+	for i := scanStart; i < len(val) && n < len(delims); i++ {
+		if isWrapperDelim(val[i]) {
+			delims[n] = i
+			n++
+		}
+	}
+	if n == 0 {
+		return false
+	}
+	overlapsDiff := func(lo, hi int) bool {
+		return hi > diffLo && lo < diffHi
+	}
+	differs := func(sub string) bool {
+		return len(sub) <= MaxJWTLen && check(sub) && !strings.Contains(otherVal, sub)
+	}
+	for a := 0; a < n; a++ {
+		idx := delims[a]
+		if idx >= 4 && overlapsDiff(0, idx) && differs(val[:idx]) {
+			return true
+		}
+		if len(val)-(idx+1) >= 4 && overlapsDiff(idx+1, len(val)) && differs(val[idx+1:]) {
+			return true
+		}
+		for b := a + 1; b < n; b++ {
+			lo, hi := idx+1, delims[b]
+			if hi-lo >= 4 && overlapsDiff(lo, hi) && differs(val[lo:hi]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasKnownTraceSegment(opts Options, recVal, liveVal string) bool {
+	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil && opts.SeenClear == nil {
+		return false
+	}
+	parseMembers := func(val string) map[string]string {
+		out := make(map[string]string)
+		for _, item := range strings.FieldsFunc(val, func(r rune) bool { return r == ';' || r == ',' }) {
+			item = strings.TrimSpace(item)
+			if eq := strings.IndexByte(item, '='); eq > 0 && eq < len(item)-1 {
+				k := strings.TrimSpace(item[:eq])
+				v := strings.TrimSpace(item[eq+1:])
+				if k != "" && v != "" {
+					out[k] = v
+				}
+			}
+		}
+		return out
+	}
+	recKV := parseMembers(recVal)
+	liveKV := parseMembers(liveVal)
+	for k, rv := range recKV {
+		lv, exists := liveKV[k]
+		if !exists {
+			if len(rv) >= 6 && (isKnownRec(opts, rv) || hasKnownDelimitedInner(rv, liveVal, 0, len(rv), func(sub string) bool { return isKnownRec(opts, sub) })) {
+				return true
+			}
+			continue
+		}
+		if rv == lv {
+			continue
+		}
+		if isKnownPair(opts, rv, lv) || hasKnownWrappedSegment(opts, rv, lv) {
+			return true
+		}
+	}
+	for k, lv := range liveKV {
+		if _, exists := recKV[k]; !exists {
+			if len(lv) >= 6 && (isKnownLive(opts, lv) || hasKnownDelimitedInner(lv, recVal, 0, len(lv), func(sub string) bool { return isKnownLive(opts, sub) })) {
+				return true
+			}
+		}
+	}
+
+	extractSegs := func(val string) map[string]struct{} {
+		out := make(map[string]struct{})
+		segs := strings.FieldsFunc(val, func(r rune) bool {
+			return r == '-' || r == '_' || r == '/' || r == ':' || r == ';' || r == ',' || r == '='
+		})
+		for _, seg := range segs {
+			seg = strings.TrimSpace(seg)
+			if len(seg) >= 6 {
+				out[seg] = struct{}{}
+			}
+		}
+		return out
+	}
+	recSegs := extractSegs(recVal)
+	liveSegs := extractSegs(liveVal)
+	for s := range recSegs {
+		if _, same := liveSegs[s]; same {
+			continue
+		}
+		if isKnownRec(opts, s) {
+			return true
+		}
+	}
+	for s := range liveSegs {
+		if _, same := recSegs[s]; same {
+			continue
+		}
+		if isKnownLive(opts, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func allowsOpaqueByContext(opts Options) bool {
+	if opts.ObservedChanging {
+		return true
+	}
+	if opts.FieldName != "" && opts.IsObservedChanging != nil && opts.IsObservedChanging(opts.FieldName) {
+		return true
+	}
+	if opts.FieldName != "" && IsOpaqueTokenFieldName(opts.FieldName) {
+		return true
+	}
+	return false
+}
+
+// allowsHexIDByContext enforces Rule 3 on bare/wrapped 16..32-char hex IDs
+// : plain hex without a name saying request/trace/span/nonce/token/
+// idempotency/signature/session ID (or ObservedChanging) is exact.
+func allowsHexIDByContext(opts Options) bool {
+	if opts.ObservedChanging {
+		return true
+	}
+	if opts.FieldName != "" && opts.IsObservedChanging != nil && opts.IsObservedChanging(opts.FieldName) {
+		return true
+	}
+	if opts.FieldName == "" || isDeniedDigestFieldName(opts.FieldName) {
+		return false
+	}
+	return IsOpaqueTokenFieldName(opts.FieldName) || IsCredentialFieldName(opts.FieldName)
+}
+
+// isDeniedDigestFieldName refuses content-hash, checksum, commit, ETag, and
+// financial-account field names from ever matching dynamically.
+func isDeniedDigestFieldName(fieldName string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	low := strings.ToLower(leaf)
+	// Explicit allow-listed webhook HMAC headers contain "sha256" in their name
+	// ("x-hub-signature-256", "x-shopify-hmac-sha256") and are signatures, not
+	// content hashes.
+	if correlationHeaders[low] {
+		return false
+	}
+	for _, w := range splitIdentifierWords(leaf) {
+		switch w {
+		case "md5", "sha", "sha1", "sha256", "sha384", "sha512",
+			"hash", "checksum", "digest", "fingerprint", "etag",
+			"commit", "blake2", "blake2b", "blake2s", "crc", "crc32",
+			"iban", "swift", "bic":
+			return true
+		}
+	}
+	return false
+}
+
+// isStoredEntityTokenField reports whether words describe a stored customer/
+// payment/card/device/pagination token rather than a per-run auth/nonce token
+// .
+func isStoredEntityTokenField(words []string) bool {
+	for _, w := range words {
+		switch w {
+		case "payment", "card", "device", "customer", "bank", "source",
+			"instrument", "wallet", "billing", "merchant",
+			"order", "cart", "checkout", "booking", "invoice", "account",
+			"subscription", "coupon", "promo", "referral",
+			"push", "fcm", "apns",
+			"page", "cursor", "continuation":
+			return true
+		}
+	}
+	return false
+}
+
+func isAuthParentPath(fieldName string) bool {
+	s := strings.TrimSpace(fieldName)
+	idx := strings.LastIndexAny(s, "./")
+	if idx <= 0 {
+		// Bare "state" (no parent path): allowed only with token shape.
+		return true
+	}
+	parent := s[:idx]
+	for _, w := range splitIdentifierWords(parent) {
+		switch w {
+		case "oauth", "oauth2", "auth", "oidc", "pkce", "sso", "login", "authorize", "authorization", "csrf":
+			return true
+		}
+	}
+	return false
+}
+
+func isCredentialScopeFieldName(fieldName string) bool {
+	leaf := strings.ToLower(leafFieldName(fieldName))
+	return leaf == "x-amz-credential" || leaf == "x-goog-credential" || leaf == "credential"
+}
+
+func isTokenOrSignatureHexFieldName(fieldName string) bool {
+	if fieldName == "" || isDeniedDigestFieldName(fieldName) {
+		return false
+	}
+	leaf := leafFieldName(fieldName)
+	low := strings.ToLower(leaf)
+	if low == "x-amz-signature" || low == "x-goog-signature" {
+		return true
+	}
+	return IsOpaqueTokenFieldName(fieldName) || IsCredentialFieldName(fieldName)
+}
+
+// IsOpaqueTokenFieldName reports whether fieldName explicitly denotes a per-run
+// opaque token/nonce/signature/auth-state/csrf/idempotency/correlation/session/
+// jti/snowflake field, excluding digests/ETags, stored
+// payment/card/device/customer/page tokens, and non-auth nested "state"
+// fields such as "order.state".
+func IsOpaqueTokenFieldName(fieldName string) bool {
+	if isDeniedDigestFieldName(fieldName) {
+		return false
+	}
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	low := strings.ToLower(leaf)
+	if correlationHeaders[low] || credentialHeaders[low] {
+		return true
+	}
+	if low == "state" {
+		return isAuthParentPath(fieldName)
+	}
+	switch low {
+	case "token", "nonce", "signature", "sig", "csrf", "xsrf",
+		"jti", "jwt", "hmac", "snowflake", "snowflake_id",
+		"api_key", "apikey",
+		"idempotency_key", "idempotency-key", "idempotencykey",
+		"request_id", "request-id", "requestid", "req_id", "reqid",
+		"trace_id", "trace-id", "traceid", "span_id", "span-id", "spanid",
+		"correlation_id", "correlation-id", "correlationid",
+		"session_id", "session-id", "sessionid", "sid",
+		"oauth_state", "auth_state", "pkce_state",
+		"code_verifier", "code_challenge",
+		"x-goog-signature":
+		return true
+	}
+
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	last := words[len(words)-1]
+	if last == "token" {
+		return !isStoredEntityTokenField(words)
+	}
+	if last == "nonce" || last == "signature" || last == "jwt" || last == "hmac" || last == "jti" || last == "verifier" || last == "challenge" {
+		return true
+	}
+	for i, w := range words {
+		switch w {
+		case "csrf", "xsrf", "idempotency", "snowflake":
+			return true
+		case "state":
+			if i > 0 {
+				prev := words[i-1]
+				if prev == "oauth" || prev == "auth" || prev == "pkce" || prev == "csrf" {
+					return true
+				}
+			}
+		case "id":
+			if i > 0 {
+				switch words[i-1] {
+				case "request", "req", "trace", "span", "correlation", "session",
+					"invocation", "execution", "snowflake":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsCredentialFieldName reports whether fieldName denotes a credential/JWT
+// field (excluding stored payment/card/device/customer/page tokens ).
+func IsCredentialFieldName(fieldName string) bool {
+	if isDeniedDigestFieldName(fieldName) {
+		return false
+	}
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	low := strings.ToLower(leaf)
+	if credentialHeaders[low] || low == "api_key" || low == "apikey" {
+		return true
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	last := words[len(words)-1]
+	if last == "token" && isStoredEntityTokenField(words) {
+		return false
+	}
+	switch last {
+	case "token", "jwt", "bearer", "credential", "credentials", "assertion", "authorization":
+		return true
+	}
+	return false
+}
+
+func leafFieldName(fieldName string) string {
+	s := strings.TrimSpace(fieldName)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexAny(s, "./"); idx >= 0 && idx+1 < len(s) {
+		s = s[idx+1:]
+	}
+	if idx := strings.IndexByte(s, '['); idx > 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+func splitIdentifierWords(s string) []string {
+	var words []string
+	var cur []byte
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '_' || c == '-' || c == '.' || c == ':' || c == '/' || c == ' ':
+			flush()
+		case c >= 'A' && c <= 'Z':
+			if len(cur) > 0 {
+				prev := cur[len(cur)-1]
+				nextLower := i+1 < len(s) && s[i+1] >= 'a' && s[i+1] <= 'z'
+				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || (prev >= 'A' && prev <= 'Z' && nextLower) {
+					flush()
+				}
+			}
+			cur = append(cur, c)
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			cur = append(cur, c)
+		default:
+			flush()
+		}
+	}
+	flush()
+	return words
+}
+
+// ── IBAN & deterministic UUID v3/v5 guards ───────────────────────
+
+// ibanCountryLength maps every ISO 13616 IBAN country code to its exact
+// required character length so random hex trace/span IDs (e.g. "bc48...") are
+// never mistaken for IBANs while every real IBAN in the world is refused.
+var ibanCountryLength = map[string]int{
+	"AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16,
+	"BG": 22, "BH": 22, "BI": 27, "BR": 29, "BY": 28, "CH": 21, "CR": 22,
+	"CY": 28, "CZ": 24, "DE": 22, "DJ": 27, "DK": 18, "DO": 28, "EE": 20,
+	"EG": 29, "ES": 24, "FI": 18, "FK": 18, "FO": 18, "FR": 27, "GB": 22,
+	"GE": 22, "GI": 23, "GL": 18, "GR": 27, "GT": 28, "HR": 21, "HU": 28,
+	"IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27, "JO": 30, "KW": 30,
+	"KZ": 20, "LB": 28, "LC": 32, "LI": 21, "LT": 20, "LU": 20, "LV": 21,
+	"LY": 25, "MC": 27, "MD": 24, "ME": 22, "MK": 19, "MN": 20, "MR": 27,
+	"MT": 31, "MU": 30, "NI": 28, "NL": 18, "NO": 15, "OM": 23, "PK": 24,
+	"PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "RU": 33,
+	"SA": 24, "SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24, "SM": 27,
+	"SO": 23, "ST": 25, "SV": 28, "TL": 23, "TN": 24, "TR": 26, "UA": 29,
+	"VA": 22, "VG": 24, "XK": 20,
+}
+
+// isValidIBAN checks ISO 13616 structure (valid country code + exact country
+// length + 2 check digits + uniform/title-case BBAN) and ISO 7064 Mod-97-10
+// check digits (mod 97 == 1).
+func isValidIBAN(s string) bool {
+	if len(s) < 15 || len(s) > 34 {
+		return false
+	}
+	if !isASCIIAlpha(s[0]) || !isASCIIAlpha(s[1]) {
+		return false
+	}
+	cc := [2]byte{toUpperASCII(s[0]), toUpperASCII(s[1])}
+	if wantLen, ok := ibanCountryLength[string(cc[:])]; !ok || len(s) != wantLen {
+		return false
+	}
+	if s[2] < '0' || s[2] > '9' || s[3] < '0' || s[3] > '9' {
+		return false
+	}
+	var bbanUpper, bbanLower bool
+	for i := 4; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			bbanUpper = true
+		case c >= 'a' && c <= 'z':
+			bbanLower = true
+		case c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	// Reject random mixed-case Base64URL/NanoID strings while still catching
+	// uppercase, lowercase, and title-case-country IBANs (e.g. "De8937...").
+	if bbanUpper && bbanLower {
+		return false
+	}
+	c0Upper := s[0] >= 'A' && s[0] <= 'Z'
+	c1Upper := s[1] >= 'A' && s[1] <= 'Z'
+	if !c0Upper && c1Upper {
+		return false
+	}
+	if c0Upper && !c1Upper && bbanUpper {
+		return false
+	}
+	if !c0Upper && !c1Upper && bbanUpper {
+		return false
+	}
+	if c0Upper && c1Upper && bbanLower {
+		return false
+	}
+	rem := 0
+	for k := 0; k < len(s); k++ {
+		c := s[(k+4)%len(s)]
+		if c >= '0' && c <= '9' {
+			rem = (rem*10 + int(c-'0')) % 97
+		} else {
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			v := int(c-'A') + 10
+			rem = (rem*100 + v) % 97
+		}
+	}
+	return rem == 1
+}
+
+// isDeterministicUUIDNoDash reports whether s is a 32-hex dashless RFC 4122
+// version 3 (MD5) or version 5 (SHA-1) UUID.
+func isDeterministicUUIDNoDash(s string) bool {
+	return deterministicUUIDNoDashVersion(s) != 0
+}
+
+func deterministicUUIDNoDashVersion(s string) byte {
+	if len(s) != 32 {
+		return 0
+	}
+	for i := 0; i < 32; i++ {
+		if !isHexByte(s[i]) {
+			return 0
+		}
+	}
+	ver := toLowerASCII(s[12])
+	variant := toLowerASCII(s[16])
+	if (ver == '3' || ver == '5') && (variant == '8' || variant == '9' || variant == 'a' || variant == 'b') {
+		return ver
+	}
+	return 0
+}
+
+func bothDeterministicUUIDNoDash(a, b string) bool {
+	return deterministicUUIDNoDashVersion(a) != 0 && deterministicUUIDNoDashVersion(b) != 0
+}
+
+// isWordPhrase reports whether s is a human/enum/business phrase or
+// word+digit entity ID separated by '_', '-', or '.' (e.g.
+// "awaiting_payment_step2", "AWAITING_PAYMENT_STEP_1", "AWAITING_PAYMENT_2026",
+// "ORDER_1001_CONFIRMED", "Order_Payment_Pending", "Order_Pending_V1",
+// "role_admin_v1", "order-v12", "user_1001", "ORD-100042").
+func isWordPhrase(s string) bool {
+	if len(s) < 6 {
+		return false
+	}
+	sepCount := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' || c == '-' || c == '.' {
+			sepCount++
+		} else if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	if sepCount < 1 {
+		return false
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool { return r == '_' || r == '-' || r == '.' })
+	if len(parts) < 2 || len(parts) > 8 {
+		return false
+	}
+	wordParts := 0
+	digitOrVerParts := 0
+	for _, p := range parts {
+		if len(p) == 0 {
+			return false
+		}
+		if isAllDigits(p) {
+			digitOrVerParts++
+			continue
+		}
+		// Match uniform-case or TitleCase word + optional trailing digits,
+		// or short version segment like "v1", "V12", "s2".
+		letters := 0
+		digits := 0
+		allLower, allUpper := true, true
+		titleCase := p[0] >= 'A' && p[0] <= 'Z'
+		for j := 0; j < len(p); j++ {
+			c := p[j]
+			if c >= 'a' && c <= 'z' {
+				if digits > 0 {
+					return false
+				}
+				allUpper = false
+				letters++
+			} else if c >= 'A' && c <= 'Z' {
+				if digits > 0 {
+					return false
+				}
+				allLower = false
+				if j > 0 {
+					titleCase = false
+				}
+				letters++
+			} else if c >= '0' && c <= '9' {
+				digits++
+			} else {
+				return false
+			}
+		}
+		if !allLower && !allUpper && !titleCase {
+			return false
+		}
+		if letters == 1 && digits >= 1 && digits <= 3 && (p[0] == 'v' || p[0] == 'V' || p[0] == 's' || p[0] == 'S') {
+			digitOrVerParts++
+			continue
+		}
+		if letters < 2 {
+			return false
+		}
+		if letters >= 3 {
+			wordParts++
+		}
+	}
+	return wordParts >= 2 || (wordParts >= 1 && digitOrVerParts >= 1)
+}
+
+// ── Structured ID matchers ────────────────────────────────────────
+
+func matchBareStructuredID(recVal, liveVal string) (Kind, bool) {
+	return matchBareStructuredIDInner(recVal, liveVal, true)
+}
+
+func matchBareStructuredIDWithOpts(recVal, liveVal string, opts Options) (Kind, bool) {
+	return matchBareStructuredIDInner(recVal, liveVal, allowsHexIDByContext(opts))
+}
+
+func matchBareStructuredIDInner(recVal, liveVal string, allowHex bool) (Kind, bool) {
+	if isValidIBAN(recVal) || isValidIBAN(liveVal) {
+		return KindNone, false
+	}
+	if bothDeterministicUUIDNoDash(recVal, liveVal) || (!allowHex && (isDeterministicUUIDNoDash(recVal) || isDeterministicUUIDNoDash(liveVal))) {
+		return KindNone, false
+	}
+	if IsUUID(recVal) && IsUUID(liveVal) {
+		if matchUUIDPair(recVal, liveVal) {
+			return KindUUID, true
+		}
+		return KindNone, false
+	}
+	if IsUUIDNoDash(recVal) && IsUUIDNoDash(liveVal) {
+		if matchUUIDNoDashPair(recVal, liveVal) {
+			return KindUUID, true
+		}
+		return KindNone, false
+	}
+	if IsULID(recVal) && IsULID(liveVal) {
+		if commonPrefixLen(recVal, liveVal)+commonSuffixLen(recVal, liveVal) < 18 {
+			return KindULID, true
+		}
+		return KindNone, false
+	}
+	if IsObjectID(recVal) && IsObjectID(liveVal) {
+		if commonPrefixLen(recVal, liveVal)+commonSuffixLen(recVal, liveVal) < 20 {
+			return KindObjectID, true
+		}
+		return KindNone, false
+	}
+	if IsKSUID(recVal) && IsKSUID(liveVal) {
+		if commonPrefixLen(recVal, liveVal)+commonSuffixLen(recVal, liveVal) < 14 {
+			return KindKSUID, true
+		}
+		return KindNone, false
+	}
+	if allowHex && len(recVal) == len(liveVal) && isHexIDPairAllowed(recVal, liveVal) {
+		if len(recVal) == 32 {
+			// Hibernate uuid.hex shares IP + start-time + counter across
+			// ~17 of 32 chars; require >= 6 differing hex digits instead of
+			// prefix+suffix < half.
+			if diffHexPositions(recVal, liveVal) >= 6 {
+				return KindHexID, true
+			}
+			return KindNone, false
+		}
+		// Reject counting/sequential hex IDs sharing >= half their chars.
+		if commonPrefixLen(recVal, liveVal)+commonSuffixLen(recVal, liveVal) < len(recVal)/2 {
+			return KindHexID, true
+		}
+		return KindNone, false
+	}
+	return KindNone, false
+}
+
+// IsUUID reports whether s is a genuine per-run dynamic RFC 4122/9562 UUID
+// (version 1, 4, 6, or 7; RFC variant 8/9/a/b; non-zero/non-fixture entropy).
+// Nil/max UUIDs, counting/low-entropy fixtures, and deterministic v3/v5 UUIDs
+// return false.
+func IsUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	var hexBuf [32]byte
+	hi := 0
+	for i := 0; i < 36; i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			if !isHexByte(s[i]) {
+				return false
+			}
+			hexBuf[hi] = toLowerASCII(s[i])
+			hi++
+		}
+	}
+	return isDynamicUUIDHex(hexBuf[:])
+}
+
+// IsUUIDNoDash reports whether s is a 32-hex-character dynamic RFC 4122/9562
+// UUID without dashes (version 1/4/6/7, RFC variant, non-fixture entropy).
+func IsUUIDNoDash(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	var hexBuf [32]byte
+	for i := 0; i < 32; i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+		hexBuf[i] = toLowerASCII(s[i])
+	}
+	return isDynamicUUIDHex(hexBuf[:])
+}
+
+func isDynamicUUIDHex(hex32 []byte) bool {
+	ver := hex32[12]
+	if ver != '1' && ver != '4' && ver != '6' && ver != '7' {
+		return false
+	}
+	v := hex32[16]
+	if v != '8' && v != '9' && v != 'a' && v != 'b' {
+		return false
+	}
+	return hasHighHexEntropy(hex32, 2.4, 6, 14)
+}
+
+func matchUUIDPair(recVal, liveVal string) bool {
+	if recVal[14] != liveVal[14] {
+		return false
+	}
+	recHex := stripDashesLower32(recVal)
+	liveHex := stripDashesLower32(liveVal)
+	return matchUUIDHexPair(recHex, liveHex)
+}
+
+func matchUUIDNoDashPair(recVal, liveVal string) bool {
+	if toLowerASCII(recVal[12]) != toLowerASCII(liveVal[12]) {
+		return false
+	}
+	return matchUUIDHexPair(strings.ToLower(recVal), strings.ToLower(liveVal))
+}
+
+func matchUUIDHexPair(recHex, liveHex string) bool {
+	ver := recHex[12]
+	switch ver {
+	case '4':
+		return commonPrefixLen(recHex, liveHex)+commonSuffixLen(recHex, liveHex) < 20
+	case '7':
+		// First 12 hex chars are unix-ms timestamp (may be identical within 1ms).
+		// Check independence on the 16-hex random tail (indices 16..32).
+		recTail, liveTail := recHex[16:], liveHex[16:]
+		return commonPrefixLen(recTail, liveTail)+commonSuffixLen(recTail, liveTail) < 12
+	case '6':
+		// RFC 9562 UUID v6 places the 12-hex MAC/node at indices 20..32
+		// (constant on the same host). Judge on time + clock-seq (indices 0..20)
+		// just like v1 ignores its constant node.
+		recTC, liveTC := recHex[:20], liveHex[:20]
+		return recTC != liveTC && commonPrefixLen(recTC, liveTC)+commonSuffixLen(recTC, liveTC) < 16
+	case '1':
+		recLow, liveLow := recHex[:8], liveHex[:8]
+		return recLow != liveLow && commonPrefixLen(recLow, liveLow)+commonSuffixLen(recLow, liveLow) < 6
+	default:
+		return false
+	}
+}
+
+func stripDashesLower32(uuid string) string {
+	var b [32]byte
+	j := 0
+	for i := 0; i < len(uuid); i++ {
+		if uuid[i] == '-' {
+			continue
+		}
+		b[j] = toLowerASCII(uuid[i])
+		j++
+	}
+	return string(b[:])
+}
+
+// IsULID reports whether s is a 26-character Crockford base32 ULID.
+func IsULID(s string) bool {
+	if len(s) != 26 || s[0] != '0' {
+		return false
+	}
+	hasDigit, hasAlpha := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'):
+			u := c
+			if u >= 'a' {
+				u -= 'a' - 'A'
+			}
+			if u == 'I' || u == 'L' || u == 'O' || u == 'U' {
+				return false
+			}
+			hasAlpha = true
+		default:
+			return false
+		}
+	}
+	return hasDigit && hasAlpha && shannonEntropy(s) >= 2.8
+}
+
+// IsObjectID reports whether s is a non-trivial 24-hex MongoDB ObjectID
+// (rejecting all-zero / low-entropy fixture ObjectIDs and valid IBANs).
+func IsObjectID(s string) bool {
+	if len(s) != 24 || !isMixedHex(s) || isValidIBAN(s) {
+		return false
+	}
+	return hasHighHexEntropy([]byte(strings.ToLower(s)), 2.4, 6, 12)
+}
+
+// IsHexID reports whether s is a high-entropy hex identifier (span ID, 8-byte
+// nonce, 128-bit trace ID) of length 16..32 containing BOTH digits and hex
+// letters, excluding valid ISO 13616 IBANs and deterministic dashless
+// UUID v3/v5. Note: MatchIDOrToken additionally gates KindHexID by
+// field/header context.
+func IsHexID(s string) bool {
+	return isHexIDBase(s) && !isDeterministicUUIDNoDash(s)
+}
+
+func toUpperASCII(c byte) byte {
+	if c >= 'a' && c <= 'z' {
+		return c - ('a' - 'A')
+	}
+	return c
+}
+
+func isHexIDBase(s string) bool {
+	if len(s) < MinHexIDLen || len(s) > MaxHexIDLen {
+		return false
+	}
+	if !isMixedHex(s) || isValidIBAN(s) {
+		return false
+	}
+	// Do not apply a high Shannon-entropy floor on 16-char OpenTelemetry span IDs
+	// (~1% of genuine random 16-hex draws fall below 2.6 bits). Requiring mixed
+	// hex (digits + a..f), >= 4 distinct nibbles, and <= len/2 zeros blocks
+	// counting/fixture/all-zero strings while keeping random refusal ~0%.
+	return hasEnoughHexDistinct(s, 4)
+}
+
+func isHexIDPairAllowed(a, b string) bool {
+	if !isHexIDBase(a) || !isHexIDBase(b) {
+		return false
+	}
+	return !bothDeterministicUUIDNoDash(a, b)
+}
+
+func hasHighHexEntropy(lowerHex []byte, minEnt float64, minDistinct, maxZeros int) bool {
+	var seen [256]bool
+	distinct := 0
+	zeros := 0
+	for _, c := range lowerHex {
+		if c == '0' {
+			zeros++
+		}
+		if !seen[c] {
+			seen[c] = true
+			distinct++
+		}
+	}
+	if zeros > maxZeros || distinct < minDistinct {
+		return false
+	}
+	return shannonEntropy(string(lowerHex)) >= minEnt
+}
+
+func hasEnoughHexDistinct(s string, minDistinct int) bool {
+	var seen [256]bool
+	distinct := 0
+	zeros := 0
+	for i := 0; i < len(s); i++ {
+		c := toLowerASCII(s[i])
+		if c == '0' {
+			zeros++
+		}
+		if !seen[c] {
+			seen[c] = true
+			distinct++
+		}
+	}
+	return distinct >= minDistinct && zeros <= len(s)/2
+}
+
+func diffHexPositions(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	diff := 0
+	for i := 0; i < n; i++ {
+		if toLowerASCII(a[i]) != toLowerASCII(b[i]) {
+			diff++
+		}
+	}
+	if len(a) != len(b) {
+		if len(a) > len(b) {
+			diff += len(a) - len(b)
+		} else {
+			diff += len(b) - len(a)
+		}
+	}
+	return diff
+}
+
+func isMixedHex(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	hasDigit, hasHexAlpha := false, false
+	first := s[0]
+	allSame := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !isHexByte(c) {
+			return false
+		}
+		if c != first {
+			allSame = false
+		}
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		} else {
+			hasHexAlpha = true
+		}
+	}
+	return !allSame && hasDigit && hasHexAlpha
+}
+
+// IsKSUID reports whether s is a 27-character base62 KSUID.
+func IsKSUID(s string) bool {
+	if len(s) != 27 {
+		return false
+	}
+	if s[0] < '0' || s[0] > '4' {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit bool
+	for i := 0; i < 27; i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		default:
+			return false
+		}
+	}
+	return hasDigit && (hasLower || hasUpper) && shannonEntropy(s) >= 3.2
+}
+
+// ── Wrapped / prefixed structured IDs (with delimiter backoff for v7/v1) ───
+
+func isWrapperDelim(c byte) bool {
+	return c == '-' || c == '_' || c == '/' || c == '.' || c == ':'
+}
+
+func isPrefixDelim(c byte) bool {
+	return isWrapperDelim(c) || c == '{'
+}
+
+func isSuffixDelim(c byte) bool {
+	return isWrapperDelim(c) || c == '}'
+}
+
+func isDeniedDigestPrefix(prefix string) bool {
+	if len(prefix) < 4 || !isWrapperDelim(prefix[len(prefix)-1]) {
+		return false
+	}
+	tokens := strings.FieldsFunc(strings.ToLower(prefix), func(r rune) bool {
+		return r < 128 && (isWrapperDelim(byte(r)) || r == ' ')
+	})
+	for _, tok := range tokens {
+		for _, label := range deniedDigestLabels {
+			if tok == label {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDeniedDigestSuffix(suffix string) bool {
+	if len(suffix) < 4 || !isWrapperDelim(suffix[0]) {
+		return false
+	}
+	tokens := strings.FieldsFunc(strings.ToLower(suffix), func(r rune) bool {
+		return r < 128 && (isWrapperDelim(byte(r)) || r == ' ')
+	})
+	for _, tok := range tokens {
+		for _, label := range deniedDigestLabels {
+			if tok == label {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasLeadingDeniedDigestPrefix(s string) bool {
+	low := strings.ToLower(s)
+	for _, label := range deniedDigestLabels {
+		if len(low) > len(label)+1 && strings.HasPrefix(low, label) && isWrapperDelim(low[len(label)]) {
+			delim := low[len(label)]
+			if isNonB64URLDelim(delim) {
+				return true
+			}
+			// For '-'/'_' delimiters, require the following segment to be hex
+			// so "md5_d41d8cd98f..." is refused while a random Base64URL token
+			// starting with "md5_a-XEMG..." is not falsely treated as a digest.
+			rest := low[len(label)+1:]
+			if idx := strings.IndexAny(rest, "-_/:."); idx >= 0 {
+				rest = rest[:idx]
+			}
+			if isHexToken(rest, 8, 128) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsPrefixedStructuredID reports whether recVal and liveVal wrap a structured
+// ID (UUID v1/v4/v6/v7, dashless UUID, ULID, ObjectID, KSUID, or 16..32-char
+// HexID) with an identical static prefix, suffix, or both.
+func IsPrefixedStructuredID(recVal, liveVal string) bool {
+	_, _, _, ok := extractPrefixedStructuredID(recVal, liveVal)
+	return ok
+}
+
+func extractPrefixedStructuredID(recVal, liveVal string) (recMid, liveMid string, kind Kind, ok bool) {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return "", "", KindNone, false
+	}
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return "", "", KindNone, false
+	}
+	diffLen := len(recVal) - len(liveVal)
+	if diffLen < -20 || diffLen > 20 {
+		return "", "", KindNone, false
+	}
+	lcp := commonPrefixLen(recVal, liveVal)
+	lcpDelim := lcp
+	for lcpDelim > 0 && !isPrefixDelim(recVal[lcpDelim-1]) {
+		lcpDelim--
+	}
+	if lcpDelim > 0 && isDeniedDigestPrefix(recVal[:lcpDelim]) {
+		return "", "", KindNone, false
+	}
+	fullLCS := commonSuffixLen(recVal[lcp:], liveVal[lcp:])
+	lcsDelim := fullLCS
+	for lcsDelim > 0 && !isSuffixDelim(recVal[len(recVal)-lcsDelim]) {
+		lcsDelim--
+	}
+	if lcsDelim > 0 && isDeniedDigestSuffix(recVal[len(recVal)-lcsDelim:]) {
+		return "", "", KindNone, false
+	}
+	minP := lcp - 36
+	if minP < 0 {
+		minP = 0
+	}
+	for p := lcp; p >= minP; p-- {
+		if p > 0 && !isPrefixDelim(recVal[p-1]) {
+			continue
+		}
+		recRem, liveRem := recVal[p:], liveVal[p:]
+		lcs := fullLCS
+		if lcp == len(recVal) || lcp == len(liveVal) {
+			lcs = commonSuffixLen(recRem, liveRem)
+		}
+		minS := lcs - 36
+		if minS < 0 {
+			minS = 0
+		}
+		for s := lcs; s >= minS; s-- {
+			if s > 0 && !isSuffixDelim(recRem[len(recRem)-s]) {
+				continue
+			}
+			if p == 0 && s == 0 {
+				continue
+			}
+			rLen := len(recRem) - s
+			lLen := len(liveRem) - s
+			if rLen < MinHexIDLen || lLen < MinHexIDLen || rLen > 36 || lLen > 36 {
+				continue
+			}
+			openBrace := p > 0 && recVal[p-1] == '{'
+			closeBrace := s > 0 && recRem[len(recRem)-s] == '}'
+			if openBrace != closeBrace {
+				continue
+			}
+			rMid := recRem[:rLen]
+			lMid := liveRem[:lLen]
+			if rMid == lMid {
+				continue
+			}
+			if k, matched := matchBareStructuredID(rMid, lMid); matched {
+				return rMid, lMid, k, true
+			}
+		}
+	}
+	return "", "", KindNone, false
+}
+
+func extractWrappedOpaqueToken(recVal, liveVal string) (recMid, liveMid string, ok bool) {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return "", "", false
+	}
+	if len(recVal) > MaxJWTLen || len(liveVal) > MaxJWTLen {
+		return "", "", false
+	}
+	diffLen := len(recVal) - len(liveVal)
+	if diffLen < -(MaxOpaqueTokenLen-12) || diffLen > (MaxOpaqueTokenLen-12) {
+		return "", "", false
+	}
+	lcp := commonPrefixLen(recVal, liveVal)
+	lcpDelim := lcp
+	for lcpDelim > 0 && !isWrapperDelim(recVal[lcpDelim-1]) {
+		lcpDelim--
+	}
+	if lcpDelim > 0 && isDeniedDigestPrefix(recVal[:lcpDelim]) {
+		return "", "", false
+	}
+	fullLCS := commonSuffixLen(recVal[lcp:], liveVal[lcp:])
+	lcsDelim := fullLCS
+	for lcsDelim > 0 && !isWrapperDelim(recVal[len(recVal)-lcsDelim]) {
+		lcsDelim--
+	}
+	if lcsDelim > 0 && isDeniedDigestSuffix(recVal[len(recVal)-lcsDelim:]) {
+		return "", "", false
+	}
+	if len(recVal)-lcp-fullLCS > MaxOpaqueTokenLen || len(liveVal)-lcp-fullLCS > MaxOpaqueTokenLen {
+		return "", "", false
+	}
+	minP := lcp - MaxOpaqueTokenLen
+	if minP < 0 {
+		minP = 0
+	}
+	for p := lcp; p >= minP; p-- {
+		if p > 0 && !isWrapperDelim(recVal[p-1]) {
+			continue
+		}
+		recRem, liveRem := recVal[p:], liveVal[p:]
+		lcs := fullLCS
+		if len(recRem)-lcs > MaxOpaqueTokenLen || len(liveRem)-lcs > MaxOpaqueTokenLen {
+			break
+		}
+		minS := lcs - MaxOpaqueTokenLen
+		if minS < 0 {
+			minS = 0
+		}
+		for s := lcs; s >= minS; s-- {
+			if s > 0 && !isWrapperDelim(recRem[len(recRem)-s]) {
+				continue
+			}
+			if p == 0 && s == 0 {
+				continue
+			}
+			rLen := len(recRem) - s
+			lLen := len(liveRem) - s
+			if rLen < 12 || lLen < 12 || rLen > MaxOpaqueTokenLen || lLen > MaxOpaqueTokenLen {
+				continue
+			}
+			rMid := recRem[:rLen]
+			lMid := liveRem[:lLen]
+			if rMid == lMid {
+				continue
+			}
+			if isVersionLike(rMid) || isVersionLike(lMid) || isHexDigestLen(rMid) || isHexDigestLen(lMid) || isAnyUUIDSyntax(rMid) || isAnyUUIDSyntax(lMid) || isNonRandomWordOrBusinessValue(rMid) || isNonRandomWordOrBusinessValue(lMid) {
+				continue
+			}
+			// Never treat a prefixed Base64-JSON or Base64-text payload (e.g.
+			// tok_eyJ1c2VyIjoiYWxpY2UifQ) as a generic wrapped opaque token.
+			if dec, ok := tryDecodeBase64Segment(rMid); ok && (isJSONPayload(dec) || isPrintableASCIIText(dec) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
+				return "", "", false
+			}
+			if dec, ok := tryDecodeBase64Segment(lMid); ok && (isJSONPayload(dec) || isPrintableASCIIText(dec) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
+				return "", "", false
+			}
+			if isNamedOpaqueTokenInner(rMid) && isNamedOpaqueTokenInner(lMid) && tokensPairwiseIndependent(rMid, lMid) {
+				if isAnyStructuredOrDigest(rMid) || isAnyStructuredOrDigest(lMid) {
+					return "", "", false
+				}
+				return rMid, lMid, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func isNamedOpaqueTokenInner(s string) bool {
+	if len(s) < 12 || len(s) > MaxOpaqueTokenLen {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	classes := 0
+	if hasLower {
+		classes++
+	}
+	if hasUpper {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	return classes >= 2 && shannonEntropy(s) >= 2.8
+}
+
+func isRejectedDigestOrUUIDSegment(sub string) bool {
+	return isAnyUUIDSyntax(sub) || isDeterministicUUIDNoDash(sub) || isHexDigestLen(sub) || isValidIBAN(sub)
+}
+
+func isNonB64URLDelim(c byte) bool {
+	return c == '/' || c == ':' || c == '.'
+}
+
+func containsDeniedDigestLabel(s string) bool {
+	// Split on wrapper delimiters and check whether a denied digest label
+	// (md5, sha256, commit, digest, git, etc.) appears either alongside a
+	// non-Base64URL delimiter (':', '/', '.') OR adjacent to a >=8-char hex
+	// token (so "foo_md5_a8ef25c7e312" is refused while random Base64URL bytes
+	// containing "_gIt_" by chance are never falsely refused).
+	hasNonB64Delim := strings.ContainsAny(s, ":/ .")
+	tokens := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return r < 128 && (isWrapperDelim(byte(r)) || r == ' ')
+	})
+	if len(tokens) < 2 {
+		return false
+	}
+	for i, tok := range tokens {
+		for _, label := range deniedDigestLabels {
+			if tok != label {
+				continue
+			}
+			if hasNonB64Delim {
+				return true
+			}
+			if (i+1 < len(tokens) && isHexToken(tokens[i+1], 8, 128)) ||
+				(i > 0 && isHexToken(tokens[i-1], 8, 128)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAnyStructuredOrDigest(s string) bool {
+	if isBareStructuredID(s) || isRejectedDigestOrUUIDSegment(s) || hasLeadingDeniedDigestPrefix(s) {
+		return true
+	}
+	if len(s) > MaxOpaqueTokenLen {
+		return false
+	}
+	if containsDeniedDigestLabel(s) {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if !isWrapperDelim(s[i]) {
+			continue
+		}
+		nonB64 := isNonB64URLDelim(s[i])
+		checkSeg := func(sub string) bool {
+			if isRejectedDigestOrUUIDSegment(sub) {
+				return true
+			}
+			// Only reject wrapped ObjectID/ULID/KSUID/UUID on path/colon/dot
+			// boundaries or short prefix_<objectid> (never arbitrary '-'/'_'
+			// slices inside random 32B/64B Base64URL or NanoID tokens).
+			if nonB64 {
+				return isBareStructuredID(sub)
+			}
+			return IsObjectID(sub) && i <= 12
+		}
+		if i > 0 && i <= 128 && checkSeg(s[:i]) {
+			return true
+		}
+		if i+1 < len(s) && len(s)-(i+1) <= 128 && checkSeg(s[i+1:]) {
+			return true
+		}
+		limit := i + 1 + 129
+		if limit > len(s) {
+			limit = len(s)
+		}
+		for j := i + 1; j < limit; j++ {
+			if isWrapperDelim(s[j]) && j > i+1 {
+				sub := s[i+1 : j]
+				if isRejectedDigestOrUUIDSegment(sub) || ((nonB64 || isNonB64URLDelim(s[j])) && isBareStructuredID(sub)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isAnyUUIDSyntax(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			if !isHexByte(s[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHexDigestLen(s string) bool {
+	switch len(s) {
+	case 40, 64, 96, 128:
+		for i := 0; i < len(s); i++ {
+			if !isHexByte(s[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isBareStructuredID(s string) bool {
+	return IsUUID(s) || IsUUIDNoDash(s) || IsULID(s) || IsObjectID(s) || IsKSUID(s) || IsHexID(s)
+}
+
+// ── Opaque tokens, Base64 / Base64URL, JWTs, Snowflakes ────
+
+// IsHighEntropyOpaqueToken reports whether s satisfies the strict generic
+// opaque token predicate: length in [20, 256], digits AND letters (never
+// pure-letter CamelCase words like OrderPaymentCancelled), not a git SHA or
+// hex digest, not a SemVer/version string, not a word phrase, and Shannon
+// entropy >= 3.5 bits/char.
+func IsHighEntropyOpaqueToken(s string) bool {
+	if len(s) < MinOpaqueTokenLen || len(s) > MaxOpaqueTokenLen {
+		return false
+	}
+	if isHexDigestLen(s) || isVersionLike(s) || isWordPhrase(s) {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit bool
+	var dotCount int
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c == '-' || c == '_':
+		case c == '.':
+			dotCount++
+		default:
+			return false
+		}
+	}
+	if !hasDigit || (!hasLower && !hasUpper) {
+		return false
+	}
+	if dotCount >= 3 {
+		return false
+	}
+	return shannonEntropy(s) >= MinOpaqueTokenEntropy
+}
+
+// isNamedRandomOpaqueToken accepts NanoID (21 chars of [A-Za-z0-9_-]) and
+// random opaque tokens inside Rule-3 named token/nonce/id fields without
+// randomly refusing tokens that drew >= 3 '-'/'_' or zero digits, while
+// still refusing pure-lowercase/pure-uppercase words, word phrases,
+// versions, and hex digests.
+func isNamedRandomOpaqueToken(s string) bool {
+	if len(s) < MinOpaqueTokenLen || len(s) > MaxOpaqueTokenLen {
+		return false
+	}
+	if isHexDigestLen(s) || isVersionLike(s) || isWordPhrase(s) {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit bool
+	var dotCount int
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c == '-' || c == '_':
+		case c == '.':
+			dotCount++
+		default:
+			return false
+		}
+	}
+	if dotCount >= 3 {
+		return false
+	}
+	// Require at least 2 character classes (upper+lower, upper+digit, or
+	// lower+digit) so pure-lowercase/pure-uppercase words stay refused while
+	// random NanoIDs (21 chars of 64-char alphabet) have 0% random refusal.
+	classes := 0
+	if hasLower {
+		classes++
+	}
+	if hasUpper {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	if classes < 2 {
+		return false
+	}
+	// Reject PascalCase/camelCase English words (with or without trailing digits)
+	// and delimited word phrases while never rejecting genuine random NanoIDs
+	// or Base64URL tokens.
+	if isNonRandomWordOrBusinessValue(s) {
+		return false
+	}
+	return shannonEntropy(s) >= 2.5
+}
+
+func isWordVowel(c byte) bool {
+	switch c {
+	case 'a', 'e', 'i', 'o', 'u', 'y', 'A', 'E', 'I', 'O', 'U', 'Y':
+		return true
+	}
+	return false
+}
+
+func isShortConnectorOrTechWord(low string) bool {
+	switch low {
+	case "id", "is", "to", "by", "no", "ok", "in", "on", "of", "at", "or", "as",
+		"up", "go", "do", "my", "me", "us", "we", "it", "he", "be", "db", "ip",
+		"os", "vm", "io", "ui", "ux", "qa", "ci", "cd", "pr", "mr", "pk", "fk",
+		"tx", "tz", "v1", "v2", "v3", "v4", "v5", "s3",
+		"jwt", "http", "https", "html", "rpc", "grpc", "sql", "ssl", "tls", "mtls", "dns",
+		"xml", "json", "csv", "css", "pdf", "ssh", "sso", "mfa", "otp", "url", "uri", "cdn",
+		"sdk", "cli", "api", "aws", "gcp", "kms", "sts", "iam", "arn", "sqs",
+		"sns", "ecs", "eks", "rds", "vpc", "acl", "ttl", "qps", "rps", "cpu",
+		"ram", "k8s", "csrf", "xsrf", "hmac", "sha", "md5", "oauth", "oidc",
+		"saml", "ldap", "ntlm", "smtp", "sftp", "ftps", "imap", "mqtt", "amqp",
+		"snmp", "bgp", "dhcp", "hsm", "pki", "crm", "erp", "rbac", "abac",
+		"gdpr", "pii", "iban", "sepa", "ach", "sku", "pan", "cvv", "pin",
+		"sms", "mms", "usd", "eur", "gbp", "jpy", "inr", "aud", "cad", "chf", "cny",
+		"utc", "gmt", "pst", "est", "ist", "cet":
+		return true
+	}
+	return false
+}
+
+func isValidCamelSegment(seg string, isFirst bool) bool {
+	if len(seg) == 0 {
+		return false
+	}
+	// Strip at most 4 trailing digits (e.g. "V2", "OAuth2", "Key2", "Order2026").
+	letterEnd := len(seg)
+	for letterEnd > 0 && seg[letterEnd-1] >= '0' && seg[letterEnd-1] <= '9' {
+		letterEnd--
+	}
+	if len(seg)-letterEnd > 4 || letterEnd == 0 {
+		return false
+	}
+	letters := seg[:letterEnd]
+	// Reject internal digits inside the letter stem.
+	for i := 0; i < len(letters); i++ {
+		c := letters[i]
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	low := strings.ToLower(seg)
+	lowLetters := strings.ToLower(letters)
+	if isShortConnectorOrTechWord(low) || isShortConnectorOrTechWord(lowLetters) {
+		return true
+	}
+	if len(letters) < 3 {
+		return false
+	}
+	// Non-acronym segments must be strictly TitleCase (Upper followed by all
+	// lower) or, for segment 0 only, all lowercase (camelCase). This prevents
+	// random ALL-UPPERCASE chunks in Base64/NanoID tokens ("VUCE", "SIQ",
+	// "EAN", "KCUOR2") from being misclassified as words.
+	firstUpper := letters[0] >= 'A' && letters[0] <= 'Z'
+	if !firstUpper && !isFirst {
+		return false
+	}
+	for i := 1; i < len(letters); i++ {
+		if letters[i] < 'a' || letters[i] > 'z' {
+			return false
+		}
+	}
+	hasVowel := false
+	consRun := 0
+	for i := 0; i < len(lowLetters); i++ {
+		if isWordVowel(lowLetters[i]) {
+			hasVowel = true
+			consRun = 0
+		} else {
+			consRun++
+			if consRun > 4 {
+				// Allow 5-consonant English clusters only for real "-ngth-"/"-ghts"
+				// words (e.g. "Strengths", "Lengths"), never random gibberish.
+				if consRun > 5 || (!strings.Contains(lowLetters, "ngth") && !strings.Contains(lowLetters, "ghts")) {
+					return false
+				}
+			}
+		}
+	}
+	return hasVowel
+}
+
+func isPascalOrCamelWord(s string) bool {
+	if len(s) < 5 || strings.ContainsAny(s, "-_./+=") {
+		return false
+	}
+	// Real CamelCase / PascalCase identifiers always start with an ASCII letter.
+	if (s[0] < 'A' || s[0] > 'Z') && (s[0] < 'a' || s[0] > 'z') {
+		return false
+	}
+	// Split into CamelCase/PascalCase segments: a new segment begins at an
+	// uppercase letter when preceded by a lowercase letter or digit (or before
+	// an acronym-to-word boundary such as "OAuth2" -> "OAuth2" + "Access", or
+	// "HTTPStatus" -> "HTTP" + "Status").
+	var segs []string
+	start := 0
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		prev := s[i-1]
+		isUpper := c >= 'A' && c <= 'Z'
+		prevLower := prev >= 'a' && prev <= 'z'
+		prevDigit := prev >= '0' && prev <= '9'
+		prevUpper := prev >= 'A' && prev <= 'Z'
+		nextLower := i+1 < len(s) && s[i+1] >= 'a' && s[i+1] <= 'z'
+		// Split on lower->Upper, digit->Upper, or Upper->Upper+lower (except "OAuth").
+		if isUpper && (prevLower || prevDigit || (prevUpper && nextLower && (i != 1 || prev != 'O' || c != 'A'))) {
+			segs = append(segs, s[start:i])
+			start = i
+		}
+	}
+	segs = append(segs, s[start:])
+	if len(segs) < 2 || len(segs) > 8 {
+		return false
+	}
+	// Every segment must be a valid word/acronym/connector, at most 2 segments
+	// may carry trailing digits, and at least one segment must be a multi-letter
+	// word with a vowel (not just acronyms). At most one unlisted 3-4 letter
+	// acronym segment (ALL-CAPS e.g. "SGD"/"TCP" or TitleCase e.g. "Rdp"/"Vnc")
+	// is allowed structurally when accompanied by real multi-letter vowel words
+	// totaling >= 11 chars with at least one >= 7-char word and no >3-consonant
+	// gibberish in any other segment.
+	hasSubstantiveWord := false
+	vowelWordChars := 0
+	maxVowelWordLen := 0
+	hasHeavyConsCluster := false
+	acronymSegs := 0
+	digitSegs := 0
+	for idx, seg := range segs {
+		if seg[len(seg)-1] >= '0' && seg[len(seg)-1] <= '9' {
+			digitSegs++
+			if digitSegs > 2 {
+				return false
+			}
+		}
+		if isValidCamelSegment(seg, idx == 0) {
+			wordLen, maxCons, hasV := camelSegmentWordStats(seg)
+			if hasV && wordLen >= 3 {
+				vowelWordChars += wordLen
+				if wordLen > maxVowelWordLen {
+					maxVowelWordLen = wordLen
+				}
+				if wordLen >= 4 {
+					hasSubstantiveWord = true
+				}
+			}
+			if maxCons > 3 {
+				hasHeavyConsCluster = true
+			}
+			continue
+		}
+		if isStructuralCamelAcronym(seg) && acronymSegs == 0 {
+			acronymSegs++
+			continue
+		}
+		return false
+	}
+	if acronymSegs > 0 && (hasHeavyConsCluster || vowelWordChars < 11 || maxVowelWordLen < 7) {
+		return false
+	}
+	return hasSubstantiveWord
+}
+
+func isStructuralCamelAcronym(seg string) bool {
+	if len(seg) < 3 || len(seg) > 4 {
+		return false
+	}
+	if seg[0] < 'A' || seg[0] > 'Z' {
+		return false
+	}
+	allUpper := true
+	allLowerTail := true
+	for i := 1; i < len(seg); i++ {
+		if seg[i] < 'A' || seg[i] > 'Z' {
+			allUpper = false
+		}
+		if seg[i] < 'a' || seg[i] > 'z' {
+			allLowerTail = false
+		}
+	}
+	return allUpper || allLowerTail
+}
+
+func camelSegmentWordStats(seg string) (letterLen, maxCons int, hasVowel bool) {
+	end := len(seg)
+	for end > 0 && seg[end-1] >= '0' && seg[end-1] <= '9' {
+		end--
+	}
+	letters := seg[:end]
+	curCons := 0
+	for i := 0; i < len(letters); i++ {
+		c := toLowerASCII(letters[i])
+		if isWordVowel(c) {
+			hasVowel = true
+			curCons = 0
+		} else {
+			curCons++
+			if curCons > maxCons {
+				maxCons = curCons
+			}
+		}
+	}
+	return len(letters), maxCons, hasVowel
+}
+
+// IsBase64Token reports whether s is a standard or URL-safe Base64 token
+// (containing '+', '/', or '=') decoding to >= 16 non-text random bytes (// printable UTF-8 text and JSON payloads return false).
+func IsBase64Token(s string) bool {
+	if len(s) < 22 || len(s) > MaxJWTLen {
+		return false
+	}
+	if isHexDigestLen(s) || isVersionLike(s) {
+		return false
+	}
+	var hasPlus, hasSlash, hasEq bool
+	var hasUpper, hasLower, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '+':
+			hasPlus = true
+		case c == '/':
+			hasSlash = true
+		case c == '=':
+			hasEq = true
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	if !hasPlus && !hasSlash && !hasEq {
+		return false
+	}
+	if hasSlash {
+		slashOnly := !hasPlus && !hasEq
+		if slashOnly && (!hasUpper || !hasLower || !hasDigit) {
+			return false
+		}
+		if !base64SlashSegmentsAllowed(s, slashOnly) {
+			return false
+		}
+	}
+	decoded, ok := decodeBase64Flexible(s)
+	if !ok || len(decoded) < 16 {
+		return false
+	}
+	if isJSONPayload(decoded) || isPrintableUTF8Text(decoded) {
+		return false
+	}
+	return hasDistinctBytes(decoded, 4) && shannonEntropy(string(decoded)) >= 3.0
+}
+
+// matchBase64OrURLTokenRaw evaluates standard Base64 AND unpadded Base64URL pairs
+// inside Rule-3 named token fields:
+// - If EITHER decodes to JSON: compare both JSON objects like JWT claims
+// (refusing differing user/role/tenant/last_id, accepting identical
+// non-volatile claims).
+// - If EITHER decodes to readable printable UTF-8 text: REFUSE.
+// - If BOTH decode to >= 15 non-text random bytes: ACCEPT as KindBase64Token
+// with zero entropy-driven random refusals on 16B/32B/64B Base64URL.
+func matchBase64OrURLTokenRaw(recVal, liveVal string, opts Options, rotated bool) (Kind, bool, bool) {
+	// Percent-unescape (e.g. Express "s%3A..." or RFC 6265 "%3D"-padded Base64)
+	// before word/Base64/JSON classification.
+	recVal = unescapeIfPercentEncoded(recVal)
+	liveVal = unescapeIfPercentEncoded(liveVal)
+	// Never treat word phrases, PascalCase/CamelCase words, or word+digit
+	// entity IDs (e.g. CustomerOrderPending, AWAITING_PAYMENT_STEP2,
+	// Order_Payment_Pending, AwaitingPaymentStep1) as random Base64URL bytes.
+	if isNonRandomWordOrBusinessValue(recVal) || isNonRandomWordOrBusinessValue(liveVal) {
+		return KindNone, true, false
+	}
+	// Guard 2-part / multi-part signed dot-delimited, Rails "--"-delimited,
+	// Express "s:<payload>.<sig>", or short-prefix "tok_<base64_json>" payloads
+	// so differing JSON claims or readable text never slip past JWT/Base64
+	// checks into generic opaque token matching.
+	if handled, ok := matchDotSegmentedBase64(recVal, liveVal, opts, rotated); handled {
+		if ok {
+			return KindBase64Token, true, true
+		}
+		return KindNone, true, false
+	}
+	if handled, ok := matchPrefixedBase64JSONOrText(recVal, liveVal, opts, rotated); handled {
+		if ok {
+			return KindBase64Token, true, true
+		}
+		return KindNone, true, false
+	}
+	// Guard short Base64 strings (len 8..15) that decode to JSON or readable
+	// ASCII words (e.g. "YWRtaW4=" = "admin" vs "dmlld2Vy" = "viewer", or
+	// "eyJ1IjoiYSJ9" = {"u":"a"} vs "eyJ1IjoiYiJ9" = {"u":"b"}).
+	if handled, ok := matchShortBase64JSONOrText(recVal, liveVal, opts, rotated); handled {
+		if ok {
+			return KindBase64Token, true, true
+		}
+		return KindNone, true, false
+	}
+	rDec, rStd, rOk := tryDecodeBase64Candidate(recVal)
+	lDec, lStd, lOk := tryDecodeBase64Candidate(liveVal)
+	if !rOk && !lOk {
+		return KindNone, false, false
+	}
+	// If EITHER side decodes to JSON, handle strictly as Base64-JSON and
+	// NEVER fall through to generic opaque token matching!
+	if (rOk && isJSONPayload(rDec)) || (lOk && isJSONPayload(lDec)) {
+		if !rOk || !lOk || !isJSONPayload(rDec) || !isJSONPayload(lDec) {
+			return KindNone, true, false
+		}
+		if matchDecodedJSONBytes(rDec, lDec, opts, rotated) {
+			return KindBase64Token, true, true
+		}
+		return KindNone, true, false
+	}
+	// If EITHER side decodes to readable UTF-8 text (e.g. "user=alice" or
+	// "role:admin"), refuse and NEVER fall through to opaque token!
+	if (rOk && len(rDec) >= 8 && isPrintableUTF8Text(rDec)) || (lOk && len(lDec) >= 8 && isPrintableUTF8Text(lDec)) {
+		return KindNone, true, false
+	}
+	// Both decoded to >= 15 non-text random bytes (standard Base64 or unpadded
+	// Base64URL): accept cleanly with 0% random refusal!
+	if rOk && lOk && len(rDec) >= 15 && len(lDec) >= 15 {
+		// Require mixed case or digits/symbols on unpadded URL-safe strings so
+		// pure-lowercase English words never decode as "random bytes".
+		if (!rStd && !hasMixedTokenCharset(recVal)) || (!lStd && !hasMixedTokenCharset(liveVal)) {
+			return KindNone, false, false
+		}
+		if !hasDistinctBytes(rDec, 4) || !hasDistinctBytes(lDec, 4) {
+			return KindNone, true, false
+		}
+		if !tokensPairwiseIndependent(recVal, liveVal) {
+			if !rStd && !lStd {
+				// Let prefixed/wrapped tokens (e.g. tok_rot_<rand>) fall through to
+				// extractWrappedOpaqueToken when no standard Base64 markers are present.
+				return KindNone, false, false
+			}
+			return KindNone, true, false
+		}
+		if !rotated && hasKnownWrappedSegment(opts, recVal, liveVal) {
+			return KindNone, true, false
+		}
+		if rStd || lStd {
+			return KindBase64Token, true, true
+		}
+		return KindOpaqueToken, true, true
+	}
+	// If either had explicit standard Base64 markers (+, /, =), don't fall
+	// through to opaque token.
+	if rStd || lStd {
+		return KindNone, true, false
+	}
+	return KindNone, false, false
+}
+
+// tryDecodeBase64Candidate checks whether s is a syntactically valid standard
+// or URL-safe Base64 string (len >= 16, valid alphabet, not a slash-only URL
+// path) and returns its decoded bytes and whether it used standard markers.
+func tryDecodeBase64Candidate(s string) (decoded []byte, hasStdMarker bool, ok bool) {
+	if len(s) < 16 || len(s) > MaxJWTLen {
+		return nil, false, false
+	}
+	// Base64 strings cannot have len%4 == 1 (e.g. 21-char NanoIDs go to step 9).
+	if len(s)%4 == 1 {
+		return nil, false, false
+	}
+	var hasPlus, hasSlash, hasEq bool
+	var hasUpper, hasLower, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '+':
+			hasPlus = true
+		case c == '/':
+			hasSlash = true
+		case c == '=':
+			hasEq = true
+		case c == '-' || c == '_':
+		default:
+			return nil, false, false
+		}
+	}
+	if hasSlash {
+		slashOnly := !hasPlus && !hasEq
+		if slashOnly && (!hasUpper || !hasLower || !hasDigit) {
+			return nil, false, false
+		}
+		if !base64SlashSegmentsAllowed(s, slashOnly) {
+			return nil, false, false
+		}
+	}
+	raw, decOK := decodeBase64Flexible(s)
+	if !decOK {
+		return nil, false, false
+	}
+	return raw, hasPlus || hasSlash || hasEq, true
+}
+
+func tryDecodeShortBase64(s string) ([]byte, bool) {
+	if len(s) < 8 || len(s) >= 16 || len(s)%4 == 1 {
+		return nil, false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isB64 := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '=' || c == '-' || c == '_'
+		if !isB64 {
+			return nil, false
+		}
+	}
+	return decodeBase64Flexible(s)
+}
+
+func isPrintableASCIIText(b []byte) bool {
+	if len(b) < 4 {
+		return false
+	}
+	letters := 0
+	hasKVDelim := false
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			letters++
+		} else if c == '=' || c == ':' {
+			hasKVDelim = true
+		}
+	}
+	return letters*2 >= len(b) || (letters >= 1 && hasKVDelim)
+}
+
+func matchShortBase64JSONOrText(recVal, liveVal string, opts Options, rotated bool) (handled bool, matched bool) {
+	rDec, rOk := tryDecodeShortBase64(recVal)
+	lDec, lOk := tryDecodeShortBase64(liveVal)
+	if !rOk && !lOk {
+		return false, false
+	}
+	if (rOk && isJSONPayload(rDec)) || (lOk && isJSONPayload(lDec)) {
+		if !rOk || !lOk || !isJSONPayload(rDec) || !isJSONPayload(lDec) {
+			return true, false
+		}
+		return true, matchDecodedJSONBytes(rDec, lDec, opts, rotated)
+	}
+	if (rOk && isPrintableASCIIText(rDec)) || (lOk && isPrintableASCIIText(lDec)) {
+		return true, false
+	}
+	return false, false
+}
+
+func tryDecodeBase64Segment(seg string) ([]byte, bool) {
+	if len(seg) < 8 || len(seg) > MaxJWTLen || len(seg)%4 == 1 {
+		return nil, false
+	}
+	if len(seg) < 16 {
+		return tryDecodeShortBase64(seg)
+	}
+	raw, _, ok := tryDecodeBase64Candidate(seg)
+	return raw, ok
+}
+
+// matchPrefixedBase64JSONOrText catches wrapped Base64-JSON or Base64-text
+// tokens such as "tok_eyJ1c2VyIjoiYWxpY2UifQ" where a 1..16-char prefix ending
+// in '_' or '-' would otherwise decode as invalid UTF-8 bytes and bypass
+// isJSONPayload on the full string.
+func matchPrefixedBase64JSONOrText(recVal, liveVal string, opts Options, rotated bool) (handled bool, matched bool) {
+	splitPrefix := func(s string) (pfx, rest string, ok bool) {
+		idx := strings.IndexAny(s, "_-")
+		if idx <= 0 || idx > 16 || idx+8 > len(s) {
+			return "", "", false
+		}
+		return s[:idx+1], s[idx+1:], true
+	}
+	rPfx, rRest, rHas := splitPrefix(recVal)
+	lPfx, lRest, lHas := splitPrefix(liveVal)
+	rDec, rDecOk := []byte(nil), false
+	if rHas {
+		rDec, rDecOk = tryDecodeBase64Segment(rRest)
+	}
+	lDec, lDecOk := []byte(nil), false
+	if lHas {
+		lDec, lDecOk = tryDecodeBase64Segment(lRest)
+	}
+	rIsJSON := rDecOk && isJSONPayload(rDec)
+	lIsJSON := lDecOk && isJSONPayload(lDec)
+	// Always guard prefixed Base64-JSON (e.g. "tok_eyJ...") even if only one
+	// side has it; for plain printable ASCII/UTF-8 text after '-'/'_', require
+	// BOTH sides to share the same prefix so random Base64URL/NanoID tokens
+	// that happen to contain '-'/'_' never false-positive.
+	samePrefix := rHas && lHas && rPfx == lPfx
+	rIsText := samePrefix && rDecOk && ((len(rDec) >= 4 && isPrintableASCIIText(rDec)) || (len(rDec) >= 8 && isPrintableUTF8Text(rDec)))
+	lIsText := samePrefix && lDecOk && ((len(lDec) >= 4 && isPrintableASCIIText(lDec)) || (len(lDec) >= 8 && isPrintableUTF8Text(lDec)))
+	if !rIsJSON && !lIsJSON && !rIsText && !lIsText {
+		return false, false
+	}
+	if !samePrefix || !rDecOk || !lDecOk {
+		return true, false
+	}
+	if rIsJSON && lIsJSON {
+		return true, matchDecodedJSONBytes(rDec, lDec, opts, rotated)
+	}
+	return true, false
+}
+
+// matchDotSegmentedBase64 handles dot-delimited signed tokens such as
+// "<base64url_json>.<sig>", Express signed cookies ("s:<base64url_json>.<sig>"),
+// "v1.<base64url_json>.<sig>", and Rails MessageVerifier ("<base64_json>--<sig>").
+// If ANY segment decodes to JSON or readable UTF-8/ASCII text, it handles the
+// pair strictly (never falling through to opaque token matching).
+func matchDotSegmentedBase64(recVal, liveVal string, opts Options, rotated bool) (handled bool, matched bool) {
+	// Strip Express signed-cookie "s:" prefix if present on either side.
+	rExpress := strings.HasPrefix(recVal, "s:")
+	lExpress := strings.HasPrefix(liveVal, "s:")
+	rWork, lWork := recVal, liveVal
+	if rExpress {
+		rWork = recVal[2:]
+	}
+	if lExpress {
+		lWork = liveVal[2:]
+	}
+	sep := "."
+	if strings.Contains(rWork, "--") || strings.Contains(lWork, "--") {
+		// Rails MessageVerifier / MessageEncryptor cookies use 2-part or 3-part
+		// "--"-delimited tokens ("<base64_payload>--<sig>" or
+		// "<base64_payload>--<iv>--<tag>"). Treat "--" as a cookie separator when:
+		//  - either side has 2..3 parts with a Base64-JSON payload or 32..128-hex
+		//    HMAC digest, OR
+		//  - BOTH sides have the same 2..3 "--" part count and part[0] decodes
+		//    to readable ASCII/UTF-8 text (e.g. "dXNlcl9pZD0x--<b64sig>").
+		// Random Base64URL/NanoID tokens with an incidental single-side "--"
+		// never trigger this.
+		isRailsSingle := func(s string) bool {
+			parts := strings.Split(s, "--")
+			if (len(parts) != 2 && len(parts) != 3) || len(parts[0]) < 8 {
+				return false
+			}
+			if len(parts) == 2 && isHexToken(parts[1], 32, 128) {
+				return true
+			}
+			dec, ok := tryDecodeBase64Segment(parts[0])
+			return ok && isJSONPayload(dec)
+		}
+		isRailsPairedText := func(a, b string) bool {
+			if !strings.Contains(a, "--") || !strings.Contains(b, "--") {
+				return false
+			}
+			pa, pb := strings.Split(a, "--"), strings.Split(b, "--")
+			if len(pa) != len(pb) || (len(pa) != 2 && len(pa) != 3) {
+				return false
+			}
+			for _, p0 := range [2]string{pa[0], pb[0]} {
+				if dec, ok := tryDecodeBase64Segment(p0); ok &&
+					(isJSONPayload(dec) || (len(dec) >= 4 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
+					return true
+				}
+			}
+			return false
+		}
+		if !isRailsSingle(rWork) && !isRailsSingle(lWork) && !isRailsPairedText(rWork, lWork) {
+			if !strings.ContainsRune(rWork, '.') && !strings.ContainsRune(lWork, '.') {
+				return false, false
+			}
+		} else {
+			sep = "--"
+		}
+	} else if !strings.ContainsRune(rWork, '.') && !strings.ContainsRune(lWork, '.') {
+		return false, false
+	}
+	rParts := strings.Split(rWork, sep)
+	lParts := strings.Split(lWork, sep)
+	hasJSONOrText := false
+	for _, p := range rParts {
+		if dec, ok := tryDecodeBase64Segment(p); ok && (isJSONPayload(dec) || (len(dec) >= 4 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
+			hasJSONOrText = true
+			break
+		}
+	}
+	if !hasJSONOrText {
+		for _, p := range lParts {
+			if dec, ok := tryDecodeBase64Segment(p); ok && (isJSONPayload(dec) || (len(dec) >= 4 && isPrintableASCIIText(dec)) || (len(dec) >= 8 && isPrintableUTF8Text(dec))) {
+				hasJSONOrText = true
+				break
+			}
+		}
+	}
+	if !hasJSONOrText {
+		return false, false
+	}
+	if rExpress != lExpress || len(rParts) != len(lParts) {
+		return true, false
+	}
+	for i := range rParts {
+		rp, lp := rParts[i], lParts[i]
+		if rp == lp {
+			continue
+		}
+		rDec, rOk := tryDecodeBase64Segment(rp)
+		lDec, lOk := tryDecodeBase64Segment(lp)
+		if (rOk && isJSONPayload(rDec)) || (lOk && isJSONPayload(lDec)) {
+			if !rOk || !lOk || !isJSONPayload(rDec) || !isJSONPayload(lDec) {
+				return true, false
+			}
+			if !matchDecodedJSONBytes(rDec, lDec, opts, rotated) {
+				return true, false
+			}
+			continue
+		}
+		if (rOk && ((len(rDec) >= 4 && isPrintableASCIIText(rDec)) || (len(rDec) >= 8 && isPrintableUTF8Text(rDec)))) ||
+			(lOk && ((len(lDec) >= 4 && isPrintableASCIIText(lDec)) || (len(lDec) >= 8 && isPrintableUTF8Text(lDec)))) {
+			return true, false
+		}
+		// Non-JSON signature segment must be non-known random token shape.
+		if !rotated && isKnownPair(opts, rp, lp) {
+			return true, false
+		}
+		if !isCredentialTokenShape(rp) || !isCredentialTokenShape(lp) {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+func hasMixedTokenCharset(s string) bool {
+	var hasUpper, hasLower, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		}
+	}
+	classes := 0
+	if hasUpper {
+		classes++
+	}
+	if hasLower {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	return classes >= 2
+}
+
+func hasDistinctBytes(b []byte, minDistinct int) bool {
+	var seen [256]bool
+	d := 0
+	for _, x := range b {
+		if !seen[x] {
+			seen[x] = true
+			d++
+			if d >= minDistinct {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isJSONPayload(b []byte) bool {
+	t := bytes.TrimSpace(b)
+	if len(t) < 2 {
+		return false
+	}
+	if (t[0] == '{' && t[len(t)-1] == '}') || (t[0] == '[' && t[len(t)-1] == ']') {
+		return json.Valid(t)
+	}
+	return false
+}
+
+// isPrintableUTF8Text reports whether b is valid UTF-8 where every rune is
+// printable or ASCII whitespace (catching Base64-encoded text/KV/XML/SQL
+// tokens while having ~2e-7 collision probability on >=16 random binary bytes).
+func isPrintableUTF8Text(b []byte) bool {
+	if len(b) == 0 || !utf8.Valid(b) {
+		return false
+	}
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		if r == utf8.RuneError && size == 1 {
+			return false
+		}
+		if !unicode.IsPrint(r) && r != '\n' && r != '\r' && r != '\t' {
+			return false
+		}
+		b = b[size:]
+	}
+	return true
+}
+
+func matchDecodedJSONBytes(recBytes, liveBytes []byte, opts Options, rotated bool) bool {
+	var recObj, liveObj map[string]any
+	rDec := json.NewDecoder(bytes.NewReader(recBytes))
+	rDec.UseNumber()
+	if err := rDec.Decode(&recObj); err != nil || recObj == nil {
+		return false
+	}
+	lDec := json.NewDecoder(bytes.NewReader(liveBytes))
+	lDec.UseNumber()
+	if err := lDec.Decode(&liveObj); err != nil || liveObj == nil {
+		return false
+	}
+	changed := false
+	for k, rv := range recObj {
+		lv, exists := liveObj[k]
+		if !exists {
+			if jwtVolatileClaims[k] {
+				changed = true
+				continue
+			}
+			return false
+		}
+		rb, err1 := json.Marshal(rv)
+		lb, err2 := json.Marshal(lv)
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		if string(rb) == string(lb) {
+			continue
+		}
+		if !jwtVolatileClaims[k] {
+			return false
+		}
+		if !rotated {
+			rs, rOK := rv.(string)
+			ls, lOK := lv.(string)
+			if rOK && lOK && isKnownPair(opts, rs, ls) {
+				return false
+			}
+		}
+		changed = true
+	}
+	for k := range liveObj {
+		if _, exists := recObj[k]; !exists {
+			if jwtVolatileClaims[k] {
+				changed = true
+				continue
+			}
+			return false
+		}
+	}
+	return changed
+}
+
+func base64SlashSegmentsAllowed(s string, slashOnly bool) bool {
+	hasMixedAlphaDigitSeg := false
+	hasInternalUpper := false
+	for start := 0; start <= len(s); {
+		end := start
+		for end < len(s) && s[end] != '/' {
+			end++
+		}
+		seg := s[start:end]
+		if len(seg) > 0 {
+			if isHexDigestLen(seg) || isAnyUUIDSyntax(seg) {
+				return false
+			}
+			if slashOnly {
+				for _, label := range deniedDigestLabels {
+					if strings.EqualFold(seg, label) {
+						return false
+					}
+				}
+				var segLetter, segDigit bool
+				for j := 0; j < len(seg); j++ {
+					c := seg[j]
+					switch {
+					case c >= 'A' && c <= 'Z':
+						segLetter = true
+						if j > 0 {
+							hasInternalUpper = true
+						}
+					case c >= 'a' && c <= 'z':
+						segLetter = true
+					case c >= '0' && c <= '9':
+						segDigit = true
+					}
+				}
+				if segLetter && segDigit {
+					hasMixedAlphaDigitSeg = true
+				}
+			}
+		}
+		if end == len(s) {
+			break
+		}
+		start = end + 1
+	}
+	if slashOnly && (!hasMixedAlphaDigitSeg || !hasInternalUpper) {
+		return false
+	}
+	return true
+}
+
+func decodeBase64Flexible(s string) ([]byte, bool) {
+	var decoded []byte
+	var err error
+	if strings.ContainsAny(s, "+/") {
+		if strings.HasSuffix(s, "=") {
+			decoded, err = base64.StdEncoding.DecodeString(s)
+		} else {
+			decoded, err = base64.RawStdEncoding.DecodeString(s)
+		}
+	} else {
+		if strings.HasSuffix(s, "=") {
+			decoded, err = base64.StdEncoding.DecodeString(s)
+			if err != nil {
+				decoded, err = base64.URLEncoding.DecodeString(s)
+			}
+		} else {
+			decoded, err = base64.RawURLEncoding.DecodeString(s)
+			if err != nil {
+				decoded, err = base64.RawStdEncoding.DecodeString(s)
+			}
+		}
+	}
+	return decoded, err == nil
+}
+
+func looksLikeJWT(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	d1 := strings.IndexByte(s, '.')
+	if d1 < 8 {
+		return false
+	}
+	d2 := strings.IndexByte(s[d1+1:], '.')
+	if d2 < 2 {
+		return false
+	}
+	d2 += d1 + 1
+	if strings.IndexByte(s[d2+1:], '.') >= 0 {
+		return false
+	}
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(s[:d1])
+	if err != nil {
+		return false
+	}
+	var hdr map[string]any
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+		return false
+	}
+	alg, ok := hdr["alg"].(string)
+	return ok && alg != ""
+}
+
+// IsJWT reports whether s is a well-formed signed 3-segment JWS/JWT.
+func IsJWT(s string) bool {
+	if len(s) < 30 || len(s) > MaxJWTLen {
+		return false
+	}
+	if !looksLikeJWT(s) {
+		return false
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 || len(parts[2]) < 16 {
+		return false
+	}
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	var hdr map[string]any
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+		return false
+	}
+	if alg, ok := hdr["alg"].(string); !ok || alg == "" || strings.EqualFold(alg, "none") {
+		return false
+	}
+	payBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var pay map[string]any
+	if err := json.Unmarshal(payBytes, &pay); err != nil || pay == nil {
+		return false
+	}
+	if _, err := base64.RawURLEncoding.DecodeString(parts[2]); err != nil {
+		return false
+	}
+	return true
+}
+
+// jwtVolatileClaims is the closed set of per-run temporal/nonce/session JWT
+// claims permitted to change across record and replay, including Entra ID
+// (uti, aio, rh), Keycloak (session_state), and Cognito (origin_jti, event_id)
+// . Every other claim (sub, iss, aud, oid, tid, roles, groups, etc.)
+// MUST match identically.
+var jwtVolatileClaims = map[string]bool{
+	"iat":           true,
+	"exp":           true,
+	"nbf":           true,
+	"jti":           true,
+	"auth_time":     true,
+	"nonce":         true,
+	"sid":           true,
+	"updated_at":    true,
+	"c_hash":        true,
+	"at_hash":       true,
+	"s_hash":        true,
+	"uti":           true,
+	"aio":           true,
+	"rh":            true,
+	"session_state": true,
+	"origin_jti":    true,
+	"event_id":      true,
+}
+
+func matchJWTAllowRotation(recJWT, liveJWT string, opts Options, rotated bool) bool {
+	if !rotated && isKnownPair(opts, recJWT, liveJWT) {
+		return false
+	}
+	recPay, ok1 := decodeJWTPayload(recJWT)
+	livePay, ok2 := decodeJWTPayload(liveJWT)
+	if !ok1 || !ok2 {
+		return false
+	}
+	for k, rv := range recPay {
+		if jwtVolatileClaims[k] {
+			continue
+		}
+		lv, exists := livePay[k]
+		if !exists {
+			return false
+		}
+		rb, err1 := json.Marshal(rv)
+		lb, err2 := json.Marshal(lv)
+		if err1 != nil || err2 != nil || string(rb) != string(lb) {
+			return false
+		}
+	}
+	for k := range livePay {
+		if jwtVolatileClaims[k] {
+			continue
+		}
+		if _, exists := recPay[k]; !exists {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeJWTPayload(jwt string) (map[string]any, bool) {
+	parts := strings.Split(jwt, ".")
+	if len(parts) != 3 {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var pay map[string]any
+	if err := dec.Decode(&pay); err != nil || pay == nil {
+		return nil, false
+	}
+	return pay, true
+}
+
+// IsSnowflake reports whether s is an 18–19 digit 64-bit Snowflake ID.
+func IsSnowflake(s string) bool {
+	if len(s) != 18 && len(s) != 19 {
+		return false
+	}
+	if s[0] == '0' || !isAllDigits(s) {
+		return false
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < (1<<22) {
+		return false
+	}
+	return true
+}
+
+func tokensPairwiseIndependent(recVal, liveVal string) bool {
+	minLen := len(recVal)
+	if len(liveVal) < minLen {
+		minLen = len(liveVal)
+	}
+	if minLen == 0 {
+		return false
+	}
+	shared := commonPrefixLen(recVal, liveVal) + commonSuffixLen(recVal, liveVal)
+	return shared*4 <= minLen
+}
+
+func isVersionLike(s string) bool {
+	t := s
+	if len(t) > 1 && (t[0] == 'v' || t[0] == 'V') && t[1] >= '0' && t[1] <= '9' {
+		t = t[1:]
+	}
+	parts := strings.SplitN(t, ".", 3)
+	if len(parts) < 3 {
+		return false
+	}
+	if !isAllDigits(parts[0]) || !isAllDigits(parts[1]) {
+		return false
+	}
+	p2 := parts[2]
+	if len(p2) == 0 || p2[0] < '0' || p2[0] > '9' {
+		return false
+	}
+	return true
+}
+
+// ── Correlation, SDK, and webhook header validators ────
+
+func hasDedicatedCorrelationValidator(hdrLower string) bool {
+	switch hdrLower {
+	case "traceparent", "elastic-apm-traceparent", "x-amzn-trace-id", "b3",
+		"x-b3-traceid", "x-b3-spanid", "x-b3-parentspanid",
+		"sentry-trace", "x-datadog-trace-id", "x-datadog-parent-id",
+		"x-datadog-tags", "x-cloud-trace-context", "uber-trace-id",
+		"tracestate", "baggage", "sec-websocket-key",
+		"amz-sdk-request", "amz-sdk-retry",
+		"x-amz-credential", "x-amz-signature",
+		"stripe-signature", "x-hub-signature-256", "x-hub-signature",
+		"x-slack-signature", "x-twilio-signature", "x-shopify-hmac-sha256",
+		"webhook-signature":
+		return true
+	}
+	return false
+}
+
+func isCorrelationTraceValue(hdrLower, recVal, liveVal string, opts Options) bool {
+	switch hdrLower {
+	case "traceparent", "elastic-apm-traceparent":
+		return isW3CTraceparent(recVal) && isW3CTraceparent(liveVal)
+	case "x-amzn-trace-id":
+		return isAmznTraceID(recVal) && isAmznTraceID(liveVal)
+	case "b3":
+		return isSingleHeaderB3(recVal) && isSingleHeaderB3(liveVal)
+	case "x-b3-traceid", "x-b3-spanid", "x-b3-parentspanid":
+		return isNonZeroHexToken(recVal, 16, 32) && isNonZeroHexToken(liveVal, 16, 32)
+	case "sentry-trace":
+		return isSentryTrace(recVal) && isSentryTrace(liveVal)
+	case "x-datadog-trace-id", "x-datadog-parent-id":
+		return isDatadogTraceID(recVal) && isDatadogTraceID(liveVal)
+	case "x-datadog-tags":
+		return matchDatadogTags(recVal, liveVal)
+	case "x-cloud-trace-context":
+		return isCloudTraceContext(recVal) && isCloudTraceContext(liveVal)
+	case "uber-trace-id":
+		return isUberTraceID(recVal) && isUberTraceID(liveVal)
+	case "tracestate":
+		return isW3CTracestate(recVal) && isW3CTracestate(liveVal)
+	case "baggage":
+		return matchTracingBaggage(recVal, liveVal)
+	case "sec-websocket-key":
+		return isWebSocketKey(recVal) && isWebSocketKey(liveVal)
+	case "amz-sdk-request":
+		return isAmzSDKRequest(recVal) && isAmzSDKRequest(liveVal)
+	case "amz-sdk-retry":
+		return isAmzSDKRetry(recVal) && isAmzSDKRetry(liveVal)
+	case "x-amz-credential":
+		return matchSigV4CredentialParam(recVal, liveVal, opts)
+	case "x-amz-signature":
+		return len(recVal) == len(liveVal) && isHexToken(recVal, 64, 128) && isHexToken(liveVal, 64, 128) && diffHexPositions(recVal, liveVal) >= 6
+	case "stripe-signature":
+		return matchStripeSignature(recVal, liveVal, opts)
+	case "x-hub-signature-256":
+		return matchPrefixedHexSig(recVal, liveVal, "sha256=", 64)
+	case "x-hub-signature":
+		return matchPrefixedHexSig(recVal, liveVal, "sha1=", 40)
+	case "x-slack-signature":
+		return matchPrefixedHexSig(recVal, liveVal, "v0=", 64)
+	case "x-twilio-signature", "x-shopify-hmac-sha256":
+		return isBase64HMAC(recVal) && isBase64HMAC(liveVal)
+	case "webhook-signature":
+		return isStandardWebhookSignature(recVal) && isStandardWebhookSignature(liveVal)
+	}
+	return false
+}
+
+// isEpochPrefixedRandomID handles "<epoch_s_or_ms>-<random>" IDs (e.g.
+// "1798020000123-k3j5h2g9x1q" vs "1798020300456-p8w2m6n4z7r" in x-request-id
+// ) whose shared timestamp prefix would otherwise trip pairwise
+// independence.
+func isEpochPrefixedRandomID(recVal, liveVal string, opts Options) bool {
+	rSep := strings.IndexAny(recVal, "-_")
+	lSep := strings.IndexAny(liveVal, "-_")
+	if rSep <= 0 || lSep != rSep || recVal[rSep] != liveVal[lSep] {
+		return false
+	}
+	rTS, rRand := recVal[:rSep], recVal[rSep+1:]
+	lTS, lRand := liveVal[:lSep], liveVal[lSep+1:]
+	if len(rTS) != 10 && len(rTS) != 13 {
+		return false
+	}
+	if !isAllDigits(rTS) || !isAllDigits(lTS) {
+		return false
+	}
+	if len(rRand) < 6 || len(lRand) < 6 || rRand == lRand {
+		return false
+	}
+	if isKnownPair(opts, rRand, lRand) || hasKnownWrappedSegment(opts, recVal, liveVal) {
+		return false
+	}
+	// Verify timestamp prefix against clock (refuse zero RecordedAt when timestamp changed).
+	if rTS != lTS {
+		if opts.RecordedAt.IsZero() {
+			return false
+		}
+		tOpts := opts
+		tOpts.FieldName = "timestamp"
+		if !MatchTimestamp(rTS, lTS, tOpts) {
+			return false
+		}
+	}
+	return isShortRandomSuffix(rRand) && isShortRandomSuffix(lRand) && tokensPairwiseIndependent(rRand, lRand)
+}
+
+func isShortRandomSuffix(s string) bool {
+	if len(s) < 6 || len(s) > 64 {
+		return false
+	}
+	var hasAlpha, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasAlpha = true
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	return hasAlpha && hasDigit
+}
+
+func isShortCorrelationID(hdrLower, recVal, liveVal string, opts Options) bool {
+	switch hdrLower {
+	case "x-request-id", "request-id", "x-correlation-id", "x-trace-id", "x-span-id",
+		"x-ms-client-request-id", "amz-sdk-invocation-id", "webhook-id",
+		"idempotency-key", "x-idempotency-key", "x-csrf-token", "x-xsrf-token":
+	default:
+		return false
+	}
+	if len(recVal) > 64 || len(liveVal) > 64 {
+		return false
+	}
+	if isAnyStructuredOrDigest(recVal) || isAnyStructuredOrDigest(liveVal) {
+		return false
+	}
+	if isVersionLike(recVal) || isVersionLike(liveVal) {
+		return false
+	}
+
+	// Allow 8..32-hex request/correlation IDs (e.g. uuid[:8] "a1b2c3d4" vs
+	// "3f3a9f33") BEFORE word+digit filtering so random hex IDs like "ddc22690"
+	// are never misclassified as "<word><digits>", while still refusing credit
+	// card PANs, all-zero, all-same, low-entropy 16-hex, and small counting
+	// counters (|a - b| <= 100).
+	if len(recVal) == len(liveVal) && isHexToken(recVal, 8, 32) && isHexToken(liveVal, 8, 32) {
+		if isCreditCardPANShape(recVal) || isCreditCardPANShape(liveVal) {
+			return false
+		}
+		if !isNonZeroHexToken(recVal, 8, 32) || !isNonZeroHexToken(liveVal, 8, 32) {
+			return false
+		}
+		if isAllSameChar(recVal) || isAllSameChar(liveVal) {
+			return false
+		}
+		if len(recVal) >= 12 {
+			if !hasEnoughHexDistinct(recVal, 4) || !hasEnoughHexDistinct(liveVal, 4) {
+				return false
+			}
+			if diffHexPositions(recVal, liveVal) < 3 {
+				return false
+			}
+		}
+		if len(recVal) <= 16 {
+			v1, err1 := strconv.ParseUint(recVal, 16, 64)
+			v2, err2 := strconv.ParseUint(liveVal, 16, 64)
+			if err1 == nil && err2 == nil {
+				var diff uint64
+				if v1 > v2 {
+					diff = v1 - v2
+				} else {
+					diff = v2 - v1
+				}
+				if diff <= 100 {
+					return false
+				}
+			}
+		} else if diffHexPositions(recVal, liveVal) < 4 {
+			return false
+		}
+		return true
+	}
+
+	if isNonRandomWordOrBusinessValue(recVal) || isNonRandomWordOrBusinessValue(liveVal) {
+		return false
+	}
+	if handled, ok := matchShortBase64JSONOrText(recVal, liveVal, opts, false); handled {
+		return ok
+	}
+
+	if len(recVal) >= MinOpaqueTokenLen && len(liveVal) >= MinOpaqueTokenLen {
+		return false
+	}
+	if !isShortAlnumID(recVal) || !isShortAlnumID(liveVal) {
+		return false
+	}
+	lcp := commonPrefixLen(recVal, liveVal)
+	for lcp > 0 && !isWrapperDelim(recVal[lcp-1]) {
+		lcp--
+	}
+	rRem, lRem := recVal[lcp:], liveVal[lcp:]
+	lcs := commonSuffixLen(rRem, lRem)
+	for lcs > 0 && !isWrapperDelim(rRem[len(rRem)-lcs]) {
+		lcs--
+	}
+	rInner, lInner := rRem[:len(rRem)-lcs], lRem[:len(lRem)-lcs]
+	if len(rInner) < 6 || len(lInner) < 6 {
+		return false
+	}
+	if isKnownPair(opts, rInner, lInner) || hasKnownWrappedSegment(opts, recVal, liveVal) {
+		return false
+	}
+	return tokensPairwiseIndependent(rInner, lInner)
+}
+
+func isAllSameChar(s string) bool {
+	if len(s) == 0 {
+		return true
+	}
+	c := toLowerASCII(s[0])
+	for i := 1; i < len(s); i++ {
+		if toLowerASCII(s[i]) != c {
+			return false
+		}
+	}
+	return true
+}
+
+func isShortAlnumID(s string) bool {
+	if len(s) < 8 || len(s) > 32 {
+		return false
+	}
+	var digits, alphas, transitions int
+	prevKind := 0 // 1=digit, 2=alpha
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		kind := 0
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+			kind = 1
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			alphas++
+			kind = 2
+		case c == '-' || c == '_' || c == '.' || c == '+' || c == '/' || c == '=':
+		default:
+			return false
+		}
+		if kind != 0 {
+			if prevKind != 0 && prevKind != kind {
+				transitions++
+			}
+			prevKind = kind
+		}
+	}
+	return digits >= 2 && alphas >= 2 && transitions >= 3 && !isAllSameChar(s)
+}
+
+func isAmzSDKRequest(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	hasAttempt := false
+	for _, part := range strings.Split(s, ";") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return false
+		}
+		k, v, ok := strings.Cut(p, "=")
+		if !ok {
+			return false
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		switch k {
+		case "attempt":
+			if !isAllDigits(v) || len(v) == 0 || len(v) > 4 {
+				return false
+			}
+			hasAttempt = true
+		case "max", "retries":
+			if !isAllDigits(v) || len(v) == 0 || len(v) > 4 {
+				return false
+			}
+		case "ttl":
+			if len(v) != 16 || v[8] != 'T' || v[15] != 'Z' {
+				return false
+			}
+			if _, err := time.Parse("20060102T150405Z", v); err != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return hasAttempt
+}
+
+func isTracingBaggageKey(k string) bool {
+	low := strings.ToLower(strings.TrimSpace(k))
+	for _, pfx := range []string{"sentry-", "otel.", "otel-", "dd.", "trace", "correlation", "request_id", "request-id", "span_id", "span-id"} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchTracingBaggage enforces that W3C baggage headers have identical keys and
+// identical business baggage values (e.g. tenant/user/env), allowing ONLY
+// tracing/telemetry keys (sentry-*, otel*, dd.*, trace*, correlation*, request*)
+// to differ.
+func matchTracingBaggage(recVal, liveVal string) bool {
+	parse := func(s string) (map[string]string, bool) {
+		if s == "" || strings.ContainsAny(s, " \t\r\n") {
+			return nil, false
+		}
+		out := make(map[string]string)
+		for _, m := range strings.Split(s, ",") {
+			k, v, ok := strings.Cut(m, "=")
+			if !ok || k == "" || v == "" {
+				return nil, false
+			}
+			out[k] = v
+		}
+		return out, len(out) > 0
+	}
+	rp, ok1 := parse(recVal)
+	lp, ok2 := parse(liveVal)
+	if !ok1 || !ok2 || len(rp) != len(lp) {
+		return false
+	}
+	changed := false
+	for k, rv := range rp {
+		lv, exists := lp[k]
+		if !exists {
+			return false
+		}
+		if rv == lv {
+			continue
+		}
+		if !isTracingBaggageKey(k) {
+			return false
+		}
+		changed = true
+	}
+	return changed
+}
+
+func isAmzSDKRetry(s string) bool {
+	parts := strings.Split(strings.TrimSpace(s), "/")
+	if len(parts) != 3 {
+		return false
+	}
+	return isAllDigits(parts[0]) && isAllDigits(parts[1]) && isAllDigits(parts[2])
+}
+
+func matchDatadogTags(recVal, liveVal string) bool {
+	parse := func(s string) (map[string]string, bool) {
+		if s == "" || strings.ContainsAny(s, " \t\r\n") {
+			return nil, false
+		}
+		out := make(map[string]string)
+		for _, m := range strings.Split(s, ",") {
+			k, v, ok := strings.Cut(m, "=")
+			if !ok || k == "" || v == "" {
+				return nil, false
+			}
+			if prev, dup := out[k]; dup && prev != v {
+				return nil, false
+			}
+			out[k] = v
+		}
+		return out, len(out) > 0
+	}
+	rp, ok1 := parse(recVal)
+	lp, ok2 := parse(liveVal)
+	if !ok1 || !ok2 || len(rp) != len(lp) {
+		return false
+	}
+	changedDD := false
+	for k, rv := range rp {
+		lv, exists := lp[k]
+		if !exists {
+			return false
+		}
+		if rv == lv {
+			continue
+		}
+		if !strings.HasPrefix(k, "_dd.") {
+			return false
+		}
+		changedDD = true
+	}
+	return changedDD
+}
+
+func matchStripeSignature(recVal, liveVal string, opts Options) bool {
+	parse := func(v string) (ts, sig string, ok bool) {
+		seenTS, seenSig := false, false
+		for _, part := range strings.Split(v, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				return "", "", false
+			}
+			k, val, hasEq := strings.Cut(p, "=")
+			if !hasEq || val == "" {
+				return "", "", false
+			}
+			switch k {
+			case "t":
+				if seenTS || !isAllDigits(val) || (len(val) != 10 && len(val) != 13) {
+					return "", "", false
+				}
+				seenTS = true
+				ts = val
+			case "v1", "v0":
+				if !isHexToken(val, 64, 64) {
+					return "", "", false
+				}
+				if k == "v1" {
+					if seenSig {
+						return "", "", false
+					}
+					seenSig = true
+					sig = val
+				}
+			default:
+				return "", "", false
+			}
+		}
+		return ts, sig, seenTS && seenSig
+	}
+	rTS, rSig, ok1 := parse(recVal)
+	lTS, lSig, ok2 := parse(liveVal)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if rTS == lTS && rSig == lSig {
+		return false
+	}
+	if rTS != lTS {
+		if opts.RecordedAt.IsZero() {
+			return false
+		}
+		tOpts := opts
+		tOpts.FieldName = "timestamp"
+		if !MatchTimestamp(rTS, lTS, tOpts) {
+			return false
+		}
+	}
+	return rSig == lSig || diffHexPositions(rSig, lSig) >= 6
+}
+
+func matchPrefixedHexSig(recVal, liveVal, prefix string, hexLen int) bool {
+	r, ok1 := strings.CutPrefix(strings.TrimSpace(recVal), prefix)
+	l, ok2 := strings.CutPrefix(strings.TrimSpace(liveVal), prefix)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return isHexToken(r, hexLen, hexLen) && isHexToken(l, hexLen, hexLen) && diffHexPositions(r, l) >= 6
+}
+
+func isBase64HMAC(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 20 || len(s) > 128 {
+		return false
+	}
+	if isNonRandomWordOrBusinessValue(s) {
+		return false
+	}
+	raw, ok := decodeBase64Flexible(s)
+	if !ok || len(raw) < 16 {
+		return false
+	}
+	if isJSONPayload(raw) || isPrintableUTF8Text(raw) {
+		return false
+	}
+	return hasDistinctBytes(raw, 4)
+}
+
+func isStandardWebhookSignature(s string) bool {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return false
+	}
+	for _, f := range fields {
+		ver, b64, ok := strings.Cut(f, ",")
+		if !ok || len(ver) < 2 || ver[0] != 'v' || !isBase64HMAC(b64) {
+			return false
+		}
+	}
+	return true
+}
+
+func isW3CTraceparent(s string) bool {
+	parts := strings.Split(s, "-")
+	return len(parts) == 4 &&
+		isHexToken(parts[0], 2, 2) &&
+		isNonZeroHexToken(parts[1], 32, 32) &&
+		isNonZeroHexToken(parts[2], 16, 16) &&
+		isHexToken(parts[3], 2, 2)
+}
+
+func isW3CTracestate(s string) bool {
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	members := strings.Split(s, ",")
+	if len(members) == 0 {
+		return false
+	}
+	for _, m := range members {
+		eq := strings.IndexByte(m, '=')
+		if eq <= 0 || eq == len(m)-1 {
+			return false
+		}
+	}
+	return true
+}
+
+func isAmznTraceID(s string) bool {
+	for _, part := range strings.Split(s, ";") {
+		p := strings.TrimSpace(part)
+		rest, ok := strings.CutPrefix(p, "Root=1-")
+		if !ok {
+			continue
+		}
+		segs := strings.Split(rest, "-")
+		if len(segs) == 2 && isHexToken(segs[0], 8, 8) && isHexToken(segs[1], 24, 24) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSingleHeaderB3(s string) bool {
+	parts := strings.Split(s, "-")
+	if len(parts) < 2 || len(parts) > 4 {
+		return false
+	}
+	if !isNonZeroHexToken(parts[0], 16, 32) || (len(parts[0]) != 16 && len(parts[0]) != 32) {
+		return false
+	}
+	if !isNonZeroHexToken(parts[1], 16, 16) {
+		return false
+	}
+	if len(parts) >= 3 && parts[2] != "0" && parts[2] != "1" && parts[2] != "d" && parts[2] != "" {
+		return false
+	}
+	if len(parts) == 4 && !isNonZeroHexToken(parts[3], 16, 16) {
+		return false
+	}
+	return true
+}
+
+func isSentryTrace(s string) bool {
+	parts := strings.Split(s, "-")
+	if len(parts) != 2 && len(parts) != 3 {
+		return false
+	}
+	if !isNonZeroHexToken(parts[0], 32, 32) || !isNonZeroHexToken(parts[1], 16, 16) {
+		return false
+	}
+	if len(parts) == 3 && parts[2] != "0" && parts[2] != "1" {
+		return false
+	}
+	return true
+}
+
+func isDatadogTraceID(s string) bool {
+	if s == "" || s == "0" {
+		return false
+	}
+	if isAllDigits(s) && len(s) >= 6 && len(s) <= 20 {
+		_, err := strconv.ParseUint(s, 10, 64)
+		return err == nil
+	}
+	return isNonZeroHexToken(s, 16, 32)
+}
+
+func isCloudTraceContext(s string) bool {
+	slash := strings.IndexByte(s, '/')
+	if slash != 32 || !isNonZeroHexToken(s[:32], 32, 32) {
+		return false
+	}
+	rest := s[33:]
+	if semi := strings.IndexByte(rest, ';'); semi >= 0 {
+		rest = rest[:semi]
+	}
+	if rest == "" || !isAllDigits(rest) {
+		return false
+	}
+	_, err := strconv.ParseUint(rest, 10, 64)
+	return err == nil
+}
+
+func isUberTraceID(s string) bool {
+	parts := strings.Split(s, ":")
+	if len(parts) != 4 {
+		return false
+	}
+	return isNonZeroHexToken(parts[0], 8, 32) &&
+		isNonZeroHexToken(parts[1], 8, 16) &&
+		isHexToken(parts[2], 1, 16) &&
+		isHexToken(parts[3], 1, 2)
+}
+
+func isWebSocketKey(s string) bool {
+	if len(s) != 24 || !strings.HasSuffix(s, "==") {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(s)
+	return err == nil && len(raw) == 16
+}
+
+func isHexToken(s string, minLen, maxLen int) bool {
+	if len(s) < minLen || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonZeroHexToken(s string, minLen, maxLen int) bool {
+	if !isHexToken(s, minLen, maxLen) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return true
+		}
+	}
+	return false
+}
+
+// ── Small pure helpers ─────────────────────────────────────────────────────
+
+func commonPrefixLen(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func commonSuffixLen(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[len(a)-1-i] == b[len(b)-1-i] {
+		i++
+	}
+	return i
+}
+
+func toLowerASCII(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func shannonEntropy(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var freq [256]int
+	for i := 0; i < len(s); i++ {
+		freq[s[i]]++
+	}
+	n := float64(len(s))
+	var ent float64
+	for _, c := range freq {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		ent -= p * math.Log2(p)
+	}
+	return ent
+}
+
+// ── Three-way Verdict (VerdictDifferent / VerdictAppMinted / VerdictUnclear) ──
+
+const maxVerdictScanLen = 256 * 1024
+
+func isAnsweredBeforeRec(opts Options, v string) bool {
+	if opts.WasAnsweredBefore == nil || opts.RecordedAt.IsZero() || v == "" {
+		return false
+	}
+	return opts.WasAnsweredBefore(v, opts.RecordedAt)
+}
+
+func matchValueVerdictDepth(recVal, liveVal string, opts Options, depth int) (Verdict, Kind, string) {
+	// (1) Equal or empty values always stay VerdictDifferent.
+	if recVal == "" || liveVal == "" || recVal == liveVal {
+		return VerdictDifferent, KindNone, ""
+	}
+	// (2) Top-level KNOWN values stay VerdictDifferent, except credential
+	// rotation which passes through recognized matching below.
+	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
+	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
+		if !rotated && isKnownPair(opts, recVal, liveVal) {
+			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+	}
+
+	// (3) Recognized dynamic class matching when the origin index is complete.
+	// If a value would otherwise match as VerdictAppMinted but appeared in an
+	// earlier answer (or overlapping stream answer), downgrade it to
+	// VerdictUnclear.
+	if !opts.IndexIncomplete && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+		if kind, ok := MatchIDOrToken(recVal, liveVal, opts); ok {
+			return VerdictAppMinted, kind, ""
+		}
+		if MatchTimestamp(recVal, liveVal, opts) {
+			if !rotated && isAnsweredBeforeRec(opts, recVal) {
+				return VerdictUnclear, KindNone, "recorded value appeared in an earlier or overlapping answer"
+			}
+			return VerdictAppMinted, KindTimestamp, ""
+		}
+		if !rotated && opts.WasAnsweredBefore != nil && !opts.RecordedAt.IsZero() {
+			optsNoAns := opts
+			optsNoAns.WasAnsweredBefore = nil
+			if _, ok := MatchIDOrToken(recVal, liveVal, optsNoAns); ok {
+				return VerdictUnclear, KindNone, "recorded value appeared in an earlier or overlapping answer"
+			}
+		}
+	}
+
+	// (3b) Repeated clear-count values (checked after recognized UUID/token
+	// matching so a freshly minted ID repeated inside one request stays
+	// VerdictAppMinted).
+	if len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+		if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
+			(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
+			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+	}
+
+	// (4) Embedded KNOWN values inside wrappers, URLs, HTML mails (including
+	// repeated links and > 16 KiB mail HTML up to 256 KiB), JSON text, base64
+	// JSON, and JWT payloads stay VerdictDifferent ONLY when a known token
+	// appears on one side and not the other (comparing like-with-like sets).
+	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
+		if !rotated && (hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
+			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+		}
+	}
+
+	// (5) Valid ISO 13616 IBANs stay VerdictDifferent.
+	if isValidIBAN(recVal) || isValidIBAN(liveVal) {
+		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+
+	// (6) Any non-known date/time pair (including 10-digit or 13-digit epoch
+	// numbers within 400 days of their own clock regardless of field name)
+	// that did not fit MatchTimestamp returns VerdictUnclear.
+	if isRecentEpoch10Or13Pair(recVal, liveVal, opts) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "unrecognized epoch timestamp value"
+	}
+	if looksLikeTimestampPair(recVal, liveVal) {
+		if opts.RecordedAt.IsZero() {
+			return VerdictUnclear, KindNone, "recording has no request time"
+		}
+		if !isPlainNumber(recVal) || isTimeFieldName(opts.FieldName) {
+			if opts.IndexIncomplete {
+				return VerdictUnclear, KindNone, "origin index is incomplete"
+			}
+			return VerdictUnclear, KindNone, "unrecognized date or time value"
+		}
+	}
+
+	// (7) Plain numbers stay VerdictDifferent.
+	if isPlainNumber(recVal) || isPlainNumber(liveVal) {
+		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+
+	// (8) Plain words stay VerdictDifferent ONLY when BOTH sides are plain
+	// words (letters only, including camelCase/PascalCase, with optional
+	// space, '_' or '-' between words; zero digits on either side), dotted
+	// event names with equal part count and equal first part, or plain-word
+	// emails (letters only).
+	if (isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
+		isDottedEventPair(recVal, liveVal) ||
+		isStrictPlainWordEmailPair(recVal, liveVal) {
+		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+
+	// (9) Structured embedded payloads (JSON text, JWT, Base64 JSON / text):
+	// return VerdictDifferent ONLY when an embedded leaf is VerdictDifferent
+	// (known value, plain word, plain number, valid IBAN, or key/schema diff).
+	// A new unknown ID inside nested JSON, Base64 JSON, or JWT sub returns
+	// VerdictUnclear.
+	if depth < 4 && len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
+		if isJSONPayload([]byte(recVal)) && isJSONPayload([]byte(liveVal)) {
+			if jsonTextHasDifferentLeaf(recVal, liveVal, opts, false, false, depth+1) {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+		} else if looksLikeJWT(recVal) && looksLikeJWT(liveVal) {
+			if jwtPairHasDifferentClaim(recVal, liveVal, opts, rotated, depth+1) {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+		} else if len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+			if base64PayloadHasDifferentLeaf(recVal, liveVal, opts, rotated, depth+1) {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+		}
+	}
+
+	// (10) Incomplete origin index (after ruling out known, IBAN, plain
+	// numbers, and plain words).
+	if opts.IndexIncomplete {
+		return VerdictUnclear, KindNone, "origin index is incomplete"
+	}
+
+	// (11) Fallback is ALWAYS VerdictUnclear (never VerdictDifferent).
+	return VerdictUnclear, KindNone, "unrecognized changing value"
+}
+
+func isPlainNumber(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	i := 0
+	hasSign := false
+	if s[0] == '+' || s[0] == '-' {
+		hasSign = true
+		i = 1
+	}
+	if i >= len(s) {
+		return false
+	}
+	digits := 0
+	dots := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	if !hasSign && dots == 0 && digits >= 15 && digits <= 19 && s[0] != '0' {
+		return false
+	}
+	return digits <= 14 || hasSign || dots == 1 || s[0] == '0'
+}
+
+func isPlainAlphaWord(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	hasNonASCII := false
+	allLower, allUpper := true, true
+	titleCase := s[0] >= 'A' && s[0] <= 'Z'
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+		if c >= 'a' && c <= 'z' {
+			allUpper = false
+		} else if c >= 'A' && c <= 'Z' {
+			allLower = false
+			if i > 0 {
+				titleCase = false
+			}
+		} else {
+			return false
+		}
+	}
+	if !hasNonASCII {
+		return allLower || allUpper || titleCase || isPascalOrCamelWord(s)
+	}
+	if !utf8.ValidString(s) {
+		return false
+	}
+	allLower, allUpper, titleCase = true, true, true
+	idx := 0
+	for _, r := range s {
+		if !unicode.IsLetter(r) {
+			return false
+		}
+		if unicode.IsUpper(r) {
+			allLower = false
+			if idx > 0 {
+				titleCase = false
+			}
+		} else if unicode.IsLower(r) {
+			allUpper = false
+			if idx == 0 {
+				titleCase = false
+			}
+		}
+		idx++
+	}
+	return idx > 0 && (allLower || allUpper || titleCase)
+}
+
+func parseRecentEpoch10Or13(s string) (time.Time, int, bool) {
+	intPart, fracPart, hasDot := strings.Cut(s, ".")
+	if hasDot {
+		if len(fracPart) == 0 || len(fracPart) > 9 || !isAllDigits(fracPart) {
+			return time.Time{}, 0, false
+		}
+	}
+	if len(intPart) != 10 && len(intPart) != 13 {
+		return time.Time{}, 0, false
+	}
+	if !isAllDigits(intPart) {
+		return time.Time{}, 0, false
+	}
+	num, err := strconv.ParseInt(intPart, 10, 64)
+	if err != nil {
+		return time.Time{}, 0, false
+	}
+	if len(intPart) == 10 {
+		return time.Unix(num, 0).UTC(), 10, true
+	}
+	return time.UnixMilli(num).UTC(), 13, true
+}
+
+func isRecentEpoch10Or13Pair(recVal, liveVal string, opts Options) bool {
+	if opts.RecordedAt.IsZero() {
+		return false
+	}
+	rTime, rKind, ok1 := parseRecentEpoch10Or13(recVal)
+	lTime, lKind, ok2 := parseRecentEpoch10Or13(liveVal)
+	if !ok1 || !ok2 || rKind != lKind {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	const maxWindow = 400 * 24 * time.Hour
+	return !exceedsDuration(rTime.Sub(opts.RecordedAt), maxWindow) &&
+		!exceedsDuration(lTime.Sub(now), maxWindow)
+}
+
+func isDottedEventPair(recVal, liveVal string) bool {
+	if !strings.ContainsRune(recVal, '.') || !strings.ContainsRune(liveVal, '.') {
+		return false
+	}
+	rParts := strings.Split(recVal, ".")
+	lParts := strings.Split(liveVal, ".")
+	if len(rParts) < 2 || len(rParts) != len(lParts) {
+		return false
+	}
+	if rParts[0] != lParts[0] {
+		return false
+	}
+	for i := range rParts {
+		rp, lp := rParts[i], lParts[i]
+		if (!isPlainAlphaWord(rp) && !isStrictDelimitedAlphaPhrase(rp)) ||
+			(!isPlainAlphaWord(lp) && !isStrictDelimitedAlphaPhrase(lp)) {
+			return false
+		}
+	}
+	return true
+}
+
+// isStrictPlainWords reports whether s consists strictly of plain alphabetic
+// words separated by spaces, '_' or '-' (with zero digits anywhere). For
+// space-separated prose sentences, basic punctuation around words is allowed.
+func isStrictPlainWords(s string) bool {
+	if len(s) == 0 || len(s) > 1024 || !utf8.ValidString(s) {
+		return false
+	}
+	if isPlainAlphaWord(s) {
+		return true
+	}
+	hasSpace := strings.ContainsRune(s, ' ')
+	if hasSpace {
+		if strings.ContainsAny(s, "<>{}[]=`@#$%^&*\\|/~") {
+			return false
+		}
+		fields := strings.Fields(s)
+		if len(fields) < 2 {
+			return false
+		}
+		words := 0
+		for _, f := range fields {
+			w := strings.Trim(f, ".,!?;:'\"()")
+			if w == "" {
+				continue
+			}
+			if strings.ContainsAny(w, "_-") {
+				if !isStrictDelimitedAlphaPhrase(w) {
+					return false
+				}
+			} else if !isPlainAlphaWord(w) {
+				return false
+			}
+			words++
+		}
+		return words >= 2
+	}
+	return isStrictDelimitedAlphaPhrase(s)
+}
+
+func isStrictDelimitedAlphaPhrase(s string) bool {
+	if len(s) < 3 || len(s) > 128 {
+		return false
+	}
+	hasSep := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '_' || s[i] == '-' {
+			hasSep = true
+		}
+	}
+	if !hasSep {
+		return false
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool { return r == '_' || r == '-' })
+	if len(parts) < 2 || len(parts) > 8 {
+		return false
+	}
+	// Reject leading/trailing or consecutive separators.
+	if s[0] == '_' || s[0] == '-' || s[len(s)-1] == '_' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if (s[i] == '_' || s[i] == '-') && (s[i-1] == '_' || s[i-1] == '-') {
+			return false
+		}
+	}
+	for _, p := range parts {
+		if !isPlainAlphaWord(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictPlainWordEmailPair(recVal, liveVal string) bool {
+	if strings.ContainsAny(recVal, " \t\r\n") || strings.ContainsAny(liveVal, " \t\r\n") {
+		return false
+	}
+	isPlainEmail := func(s string) bool {
+		if len(s) > 128 || strings.Count(s, "@") != 1 {
+			return false
+		}
+		local, domain, ok := strings.Cut(s, "@")
+		if !ok || local == "" || !strings.ContainsRune(domain, '.') {
+			return false
+		}
+		localParts := strings.FieldsFunc(local, func(r rune) bool { return r == '.' || r == '_' || r == '-' })
+		if len(localParts) == 0 {
+			return false
+		}
+		for _, p := range localParts {
+			if !isPlainAlphaWord(p) {
+				return false
+			}
+		}
+		domParts := strings.Split(domain, ".")
+		if len(domParts) < 2 {
+			return false
+		}
+		for _, p := range domParts {
+			if !isStrictPlainWords(p) {
+				return false
+			}
+		}
+		return true
+	}
+	return isPlainEmail(recVal) && isPlainEmail(liveVal)
+}
+
+func splitKeyPieces(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		switch r {
+		case ':', '/', ';', ',', '|', ' ', '\t', '\r', '\n':
+			return true
+		}
+		return false
+	})
+}
+
+func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
+	if opts.IsKnownValue == nil && opts.IsKnownRecordedValue == nil && opts.SeenClear == nil {
+		return false
+	}
+	// When both values split into the same number of delimited pieces, compare
+	// piece by piece so swapped known IDs (e.g. follow:A:B vs follow:B:A) are
+	// detected even when both token sets are equal. Use set comparison when
+	// piece counts differ or when differing pieces contain nested encodings.
+	recPieces := splitKeyPieces(recVal)
+	livePieces := splitKeyPieces(liveVal)
+	if len(recPieces) >= 2 && len(recPieces) == len(livePieces) {
+		for i := range recPieces {
+			rp, lp := recPieces[i], livePieces[i]
+			if rp == lp {
+				continue
+			}
+			if len(rp) <= MaxJWTLen && isKnownRec(opts, rp) {
+				return true
+			}
+			if len(lp) <= MaxJWTLen && isKnownLive(opts, lp) {
+				return true
+			}
+		}
+	}
+	// Compare like with like: extract token sets from BOTH sides with the exact
+	// same extractKnownTokens function (which decodes percent-encoding, base64
+	// JSON, and JWT payloads identically on both sides). Preserve original-case
+	// token text for callKnownFn (base64 16B UUID probes are case-sensitive)
+	// while comparing set membership case-insensitively.
+	recToks := make(map[string]string, 16)
+	extractKnownTokens(recVal, false, func(tok string) {
+		if tok == "" || tok == recVal {
+			return
+		}
+		key := strings.ToLower(tok)
+		if _, exists := recToks[key]; !exists {
+			recToks[key] = tok
+		}
+	})
+	liveToks := make(map[string]string, 16)
+	extractKnownTokens(liveVal, false, func(tok string) {
+		if tok == "" || tok == liveVal {
+			return
+		}
+		key := strings.ToLower(tok)
+		if _, exists := liveToks[key]; !exists {
+			liveToks[key] = tok
+		}
+	})
+	for key, tok := range recToks {
+		if _, same := liveToks[key]; same {
+			continue
+		}
+		if isKnownRec(opts, tok) {
+			return true
+		}
+	}
+	for key, tok := range liveToks {
+		if _, same := recToks[key]; same {
+			continue
+		}
+		if isKnownLive(opts, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func tokenizeJSONScalarsForLimit(s string) map[string]string {
+	out := make(map[string]string, 16)
+	// Keep ALL non-empty tokens (>= 1 byte) split on JSON structural delimiters
+	// so short numbers (100/250), booleans (true/false), and short words
+	// (USD/EUR/alice/bob) are never dropped at the recursion/key cap.
+	fields := strings.FieldsFunc(s, func(r rune) bool {
+		switch r {
+		case '{', '}', '[', ']', ':', ',', '"', ' ', '\t', '\r', '\n':
+			return true
+		}
+		return false
+	})
+	for _, tok := range fields {
+		if tok == "" {
+			continue
+		}
+		key := strings.ToLower(tok)
+		if _, exists := out[key]; !exists {
+			out[key] = tok
+		}
+	}
+	extractKnownTokens(s, false, func(tok string) {
+		if tok == "" {
+			return
+		}
+		key := strings.ToLower(tok)
+		if _, exists := out[key]; !exists {
+			out[key] = tok
+		}
+	})
+	return out
+}
+
+func jsonLimitCompareAsText(rv, lv any, opts Options) bool {
+	rb, err1 := json.Marshal(rv)
+	lb, err2 := json.Marshal(lv)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rs, ls := string(rb), string(lb)
+	if rs == ls {
+		return false
+	}
+	rToks := tokenizeJSONScalarsForLimit(rs)
+	lToks := tokenizeJSONScalarsForLimit(ls)
+	var rDiff, lDiff []string
+	for key, tok := range rToks {
+		if _, same := lToks[key]; !same {
+			if isKnownRec(opts, tok) {
+				return true
+			}
+			rDiff = append(rDiff, tok)
+		}
+	}
+	for key, tok := range lToks {
+		if _, same := rToks[key]; !same {
+			if isKnownLive(opts, tok) {
+				return true
+			}
+			lDiff = append(lDiff, tok)
+		}
+	}
+	for _, rt := range rDiff {
+		if isPlainNumber(rt) || rt == "true" || rt == "false" {
+			return true
+		}
+	}
+	for _, lt := range lDiff {
+		if isPlainNumber(lt) || lt == "true" || lt == "false" {
+			return true
+		}
+	}
+	rHasWord, lHasWord := false, false
+	for _, rt := range rDiff {
+		if isStrictPlainWords(rt) {
+			rHasWord = true
+			break
+		}
+	}
+	for _, lt := range lDiff {
+		if isStrictPlainWords(lt) {
+			lHasWord = true
+			break
+		}
+	}
+	return rHasWord && lHasWord
+}
+
+func jsonTextHasDifferentLeaf(recVal, liveVal string, opts Options, isTokenClaims, skipVolatileKnown bool, depth int) bool {
+	var recAny, liveAny any
+	rDec := json.NewDecoder(strings.NewReader(recVal))
+	rDec.UseNumber()
+	if err := rDec.Decode(&recAny); err != nil || recAny == nil {
+		return false
+	}
+	lDec := json.NewDecoder(strings.NewReader(liveVal))
+	lDec.UseNumber()
+	if err := lDec.Decode(&liveAny); err != nil || liveAny == nil {
+		return false
+	}
+	return jsonValuesHaveDifferentLeaf(recAny, liveAny, opts.FieldName, opts, isTokenClaims, skipVolatileKnown, depth)
+}
+
+func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isTokenClaims, skipVolatileKnown bool, depth int) bool {
+	if depth > 32 {
+		return jsonLimitCompareAsText(rv, lv, opts)
+	}
+	switch r := rv.(type) {
+	case map[string]any:
+		l, ok := lv.(map[string]any)
+		if !ok {
+			return true
+		}
+		if len(r) > 4096 || len(l) > 4096 {
+			return jsonLimitCompareAsText(rv, lv, opts)
+		}
+		for k, rChild := range r {
+			lChild, exists := l[k]
+			if !exists {
+				if isTokenClaims && jwtVolatileClaims[k] {
+					continue
+				}
+				return true
+			}
+			if isTokenClaims && jwtVolatileClaims[k] {
+				if !skipVolatileKnown {
+					if rs, ok1 := jsonScalarToString(rChild); ok1 {
+						if ls, ok2 := jsonScalarToString(lChild); ok2 && rs != ls && isKnownPair(opts, rs, ls) {
+							return true
+						}
+					}
+				}
+				continue
+			}
+			if jsonValuesHaveDifferentLeaf(rChild, lChild, k, opts, isTokenClaims, skipVolatileKnown, depth+1) {
+				return true
+			}
+		}
+		for k := range l {
+			if _, exists := r[k]; !exists {
+				if isTokenClaims && jwtVolatileClaims[k] {
+					continue
+				}
+				return true
+			}
+		}
+		return false
+	case []any:
+		l, ok := lv.([]any)
+		if !ok || len(r) != len(l) {
+			return true
+		}
+		for i := range r {
+			if jsonValuesHaveDifferentLeaf(r[i], l[i], fieldName, opts, isTokenClaims, skipVolatileKnown, depth+1) {
+				return true
+			}
+		}
+		return false
+	case bool:
+		l, ok := lv.(bool)
+		return !ok || r != l
+	case nil:
+		return lv != nil
+	default:
+		rs, ok1 := jsonScalarToString(rv)
+		ls, ok2 := jsonScalarToString(lv)
+		if !ok1 || !ok2 {
+			return true
+		}
+		if rs == ls {
+			return false
+		}
+		subOpts := opts
+		subOpts.FieldName = fieldName
+		v, _, _ := matchValueVerdictDepth(rs, ls, subOpts, depth+1)
+		return v == VerdictDifferent
+	}
+}
+
+func decodeJWTHeader(jwt string) (map[string]any, bool) {
+	d1 := strings.IndexByte(jwt, '.')
+	if d1 < 4 {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(jwt[:d1])
+	if err != nil {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var hdr map[string]any
+	if err := dec.Decode(&hdr); err != nil || hdr == nil {
+		return nil, false
+	}
+	return hdr, true
+}
+
+func jwtPairHasDifferentClaim(recVal, liveVal string, opts Options, rotated bool, depth int) bool {
+	recHdr, okH1 := decodeJWTHeader(recVal)
+	liveHdr, okH2 := decodeJWTHeader(liveVal)
+	if okH1 && okH2 {
+		// Any JWT header algorithm change (e.g. HS256 -> none or RS256 -> HS256)
+		// is always a real difference.
+		if rAlg, _ := recHdr["alg"].(string); rAlg != "" {
+			if lAlg, _ := liveHdr["alg"].(string); lAlg != rAlg {
+				return true
+			}
+		}
+		if jsonValuesHaveDifferentLeaf(recHdr, liveHdr, opts.FieldName, opts, false, false, depth) {
+			return true
+		}
+	}
+	recPay, ok1 := decodeJWTPayload(recVal)
+	livePay, ok2 := decodeJWTPayload(liveVal)
+	if !ok1 || !ok2 {
+		return false
+	}
+	// Preserve IsKnownValue and IsKnownRecordedValue on identity claims (sub,
+	// tid, oid, tenant_id, etc.) even when rotated is true; only volatile JWT
+	// claims (iat, exp, nbf, jti, sid) skip known-value checks on rotation.
+	return jsonValuesHaveDifferentLeaf(recPay, livePay, opts.FieldName, opts, true, rotated, depth)
+}
+
+func tryDecodeShortBase64JSON(s string) ([]byte, bool) {
+	if len(s) < 8 || len(s) >= 16 || len(s)%4 == 1 {
+		return nil, false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isB64 := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' || c == '='
+		if !isB64 {
+			return nil, false
+		}
+	}
+	var dec []byte
+	var err error
+	if strings.ContainsAny(s, "-_") {
+		if strings.ContainsRune(s, '=') {
+			dec, err = base64.URLEncoding.DecodeString(s)
+		} else {
+			dec, err = base64.RawURLEncoding.DecodeString(s)
+		}
+	} else {
+		if strings.ContainsRune(s, '=') {
+			dec, err = base64.StdEncoding.DecodeString(s)
+		} else {
+			dec, err = base64.RawStdEncoding.DecodeString(s)
+		}
+	}
+	if err != nil || !isJSONPayload(dec) {
+		return nil, false
+	}
+	return dec, true
+}
+
+func base64PayloadHasDifferentLeaf(recVal, liveVal string, opts Options, rotated bool, depth int) bool {
+	uRec := unescapeIfPercentEncoded(recVal)
+	uLive := unescapeIfPercentEncoded(liveVal)
+	rDec, _, rOk := tryDecodeBase64Candidate(uRec)
+	rShort := false
+	if !rOk {
+		rDec, rOk = tryDecodeShortBase64JSON(uRec)
+		rShort = rOk
+	}
+	lDec, _, lOk := tryDecodeBase64Candidate(uLive)
+	lShort := false
+	if !lOk {
+		lDec, lOk = tryDecodeShortBase64JSON(uLive)
+		lShort = lOk
+	}
+	if !rOk || !lOk {
+		return false
+	}
+	if isJSONPayload(rDec) && isJSONPayload(lDec) {
+		return jsonTextHasDifferentLeaf(string(rDec), string(lDec), opts, true, rotated, depth)
+	}
+	if !rShort && !lShort && len(rDec) >= 4 && len(lDec) >= 4 && isPrintableUTF8Text(rDec) && isPrintableUTF8Text(lDec) {
+		v, _, _ := matchValueVerdictDepth(string(rDec), string(lDec), opts, depth)
+		return v == VerdictDifferent
+	}
+	return false
+}
+
+func jsonScalarToString(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case json.Number:
+		return x.String(), true
+	default:
+		return "", false
+	}
+}
