@@ -7795,7 +7795,7 @@ func (p *Proxy) openCaptureOn(ctx context.Context, w *missWindow, carry, awaits 
 					err = carryOver.error
 				}
 				err = lateInTestMiss{err}
-			case !provenswitch.ExactMatching() && closedAfter != "":
+			case closedAfter != "":
 				if isCarryOver {
 					err = carryOver.error
 				} else if madeInATestView(err) {
@@ -8689,7 +8689,7 @@ func (p *Proxy) sendMockNotFoundErrorFrom(ctx context.Context, err error, pid, i
 	if m != nil {
 		if w := p.missWindowOf(inst); w != nil && w.setStaged.Load() > 0 && !m.HasAnyTestOrScopeFired() {
 			toSend = asBeforeSet(proxyErr)
-		} else if !provenswitch.ExactMatching() && m.isCarryOverCandidate(proxyErr.MismatchReport) {
+		} else if m.exactView() == nil && m.isCarryOverCandidate(proxyErr.MismatchReport) {
 			toSend = carryOverMiss{proxyErr}
 		}
 	}

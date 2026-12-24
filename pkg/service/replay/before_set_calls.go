@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -65,10 +66,12 @@ type setCalls struct {
 
 // setsCall reports whether c is the set's, no test's: made before the set's
 // first test (models.UnmatchedCall.BeforeSet), held by a parser for a later
-// test's recording that none answered (models.UnmatchedCall.Held), or made
+// test's recording that none answered (models.UnmatchedCall.Held), made
 // between two tests (models.UnmatchedCall.Between), or made in an earlier
 // test and decided after its end was read (models.UnmatchedCall.Late).
-func setsCall(c models.UnmatchedCall) bool { return c.BeforeSet || c.Held || c.Between || c.Late }
+func setsCall(c models.UnmatchedCall) bool {
+	return c.BeforeSet || c.Held || c.Between || c.Late
+}
 
 // trailsAnotherTest reports whether c explicitly trails an earlier test via
 // TrailsOf (naming a test other than the one whose end is currently being
@@ -138,9 +141,35 @@ func (s *setCalls) takeOf(read []models.UnmatchedCall, test string) []models.Unm
 // takeOfSplit is takeOf returning both the test's own calls (rest) and the
 // outside-test calls taken into s (taken).
 func (s *setCalls) takeOfSplit(read []models.UnmatchedCall, test string) (rest, taken []models.UnmatchedCall) {
+	return s.takeOfSplitAt(read, test, time.Time{})
+}
+
+// takeOfSplitAt is takeOfSplit with answeredAt (when test's answer finished,
+// before serveExactPool moved the agent off test's view): an unflagged
+// MissOutsideTest recorded at or after answeredAt was made right after test's
+// answer (MadeAfter = test, MadeBefore = ""), never before test.
+func (s *setCalls) takeOfSplitAt(read []models.UnmatchedCall, test string, answeredAt time.Time) (rest, taken []models.UnmatchedCall) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range read {
+		// An unflagged MissOutsideTest arriving during a test's end read
+		// (test != "") was made outside every test: either right after test's
+		// own answer (when At >= answeredAt), or before test (between s.last
+		// and test, or before the first test when s.last == "").
+		if test != "" && !setsCall(c) && !trailsAnotherTest(c, test) && c.Kind == models.MissOutsideTest {
+			if !answeredAt.IsZero() && !c.At.IsZero() && !c.At.Before(answeredAt) {
+				c.Between = true
+				c.MadeAfter, c.MadeBefore = test, ""
+			} else if s.last != "" {
+				c.Between = true
+				c.MadeAfter, c.MadeBefore = s.last, test
+			} else {
+				c.BeforeSet = true
+			}
+			s.calls = append(s.calls, c)
+			taken = append(taken, c)
+			continue
+		}
 		if setsCall(c) || trailsAnotherTest(c, test) {
 			if trailsAnotherTest(c, test) {
 				if !c.BeforeSet && !c.Held && !c.Between {
@@ -272,6 +301,9 @@ func failedOutsideOnly(status models.TestSetStatus, unclaimed []models.Unmatched
 func betweenWhere(c models.UnmatchedCall) string {
 	if c.MadeAfter == "" {
 		return "made before test " + c.MadeBefore + " began"
+	}
+	if c.MadeBefore == "" {
+		return "made after test " + c.MadeAfter + " ended"
 	}
 	return "made after test " + c.MadeAfter + " ended and before test " + c.MadeBefore + " began"
 }

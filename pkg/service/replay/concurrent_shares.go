@@ -377,6 +377,16 @@ func (p *exactPlan) shareConcurrent(mappings map[string][]models.MockEntry) map[
 			}
 		}
 		p.owned[test] = owned
+		if p.ownedSet == nil {
+			p.ownedSet = make(map[string]map[string]bool, len(narrowed))
+		}
+		set := make(map[string]bool, len(owned))
+		for _, n := range owned {
+			if n != "" {
+				set[n] = true
+			}
+		}
+		p.ownedSet[test] = set
 	}
 	if len(shared) > 0 {
 		pool := p.pool[:0:0]
@@ -1111,6 +1121,24 @@ func (p *exactPlan) consumerOf() map[string]string {
 	return p.share.settled.Pins
 }
 
+// isConcurrentTest reports whether test was recorded while other tests'
+// requests were open — either via explicit mapping concurrency groups
+// (p.share.conc) or via recorded-window overlap when mappings.yaml carries no
+// groups (p.windowOverlap, e.g. agent-streamed cluster recordings).
+func (p *exactPlan) isConcurrentTest(test string) bool {
+	if p == nil || test == "" {
+		return false
+	}
+	if p.windowOverlap[test] {
+		return true
+	}
+	if p.share == nil {
+		return false
+	}
+	with, unkept := p.share.conc.with(test)
+	return len(with) > 0 || unkept > 0
+}
+
 // annotateConcurrent says, under the proven switch, on each miss and each
 // unconsumed recording of a test recorded while other tests' requests were
 // open (kept by the recording or not), what keploy knows of that: the tests
@@ -1129,6 +1157,22 @@ func (p *exactPlan) annotateConcurrent(keys *models.LogKeySession, results []mod
 		return nil
 	}
 	sp := p.share
+	// Pre-index ambiguous entries by owning test once per set (sorted once)
+	// rather than re-sorting sp.conc.entries for every test result.
+	var ambigByTest map[string][]string
+	if !sp.sharing && len(sp.conc.entries) > 0 {
+		for name, e := range sp.conc.entries {
+			if e.entry.Unresolved == models.MockEntryUnresolvedAmbiguous && e.listedBy != "" {
+				if ambigByTest == nil {
+					ambigByTest = make(map[string][]string)
+				}
+				ambigByTest[e.listedBy] = append(ambigByTest[e.listedBy], name)
+			}
+		}
+		for test := range ambigByTest {
+			sort.Strings(ambigByTest[test])
+		}
+	}
 	var charged []string
 	for i := range results {
 		r := &results[i]
@@ -1184,11 +1228,7 @@ func (p *exactPlan) annotateConcurrent(keys *models.LogKeySession, results []mod
 		if sp.sharing || r.Status == models.TestStatusIgnored {
 			continue
 		}
-		for _, name := range keysSorted(sp.conc.entries) {
-			e := sp.conc.entries[name]
-			if e.listedBy != test || e.entry.Unresolved != models.MockEntryUnresolvedAmbiguous {
-				continue
-			}
+		for _, name := range ambigByTest[test] {
 			s := &settlement{keys: keys, sp: sp, lookup: lookup}
 			note := s.note(test, name)
 			note.Case = models.ConcurrentCaseUnresolved

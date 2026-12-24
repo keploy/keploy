@@ -1191,6 +1191,7 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 	r.reportsTrackedSaid.Store(false)
 	r.failedTCsBySetID = make(map[string][]string)
 	r.passedTCsBySetID = make(map[string][]string)
+	callUnmatchedBySetID := make(map[string]bool)
 	r.mockMismatchFailures = NewTestFailureStore()
 	defer func() { r.armStartExitCode(stoppedByItsUser(parentCtx), err, testRunResult, verdictReached) }()
 
@@ -1793,6 +1794,14 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 			failedTcIDs := getFailedTCs(tcResults)
 			r.failedTCsBySetID[testSet] = failedTcIDs
 			r.passedTCsBySetID[testSet] = getPassedTCs(tcResults)
+			hasCallUnmatched := false
+			for _, tc := range tcResults {
+				if tc.Status == models.TestStatusFailed && slices.Contains(tc.FailureInfo.Category, models.CallUnmatched) {
+					hasCallUnmatched = true
+					break
+				}
+			}
+			callUnmatchedBySetID[testSet] = hasCallUnmatched
 
 			// checking for flakiness when --must-pass flag is not set
 			// else if --must-pass is set, delete the failed testcases and rerun
@@ -2068,7 +2077,14 @@ func (r *Replayer) Start(ctx context.Context) (err error) {
 					passedTests[[2]string{setID, id}] = true
 				}
 			}
-			mocksFailTests := r.mocksCanFailTests()
+			anyCallUnmatched := false
+			for _, had := range callUnmatchedBySetID {
+				if had {
+					anyCallUnmatched = true
+					break
+				}
+			}
+			mocksFailTests := r.mocksCanFailTests() || anyCallUnmatched
 			failedRows, tableUnmatched, mappingOnly := partitionRunMismatches(
 				r.mockMismatchFailures.GetFailures(),
 				failedTests,
@@ -2863,6 +2879,20 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// consumers are the tests that consumed each mock, by name: whose an
 	// unconsumed test mock went to, when a sibling's (markConsumedBy).
 	consumers := map[string][]string{}
+	// anyConsumedFetchErr records whether any GetConsumedMocks read failed
+	// during this set: in default mode, unreadable consumption must never turn
+	// a test red either in-loop or in the post-loop pass. Warn once per set.
+	anyConsumedFetchErr := false
+	noteConsumedFetchErr := func(err error) {
+		if !anyConsumedFetchErr {
+			anyConsumedFetchErr = true
+			if !provenswitch.On() && provenswitch.ExactMatching() && r.logger != nil {
+				r.logger.Warn("Could not read answered recordings for this test set; strict counterpart failure checks are skipped for the rest of the set and unmatched calls are kept as report notices",
+					zap.String("testSetID", testSetID),
+					zap.Error(err))
+			}
+		}
+	}
 	// learnedLate are, by test, the mocks it consumed that a parser learned
 	// on after the set's learn step ended (noteLearnedAfterEnd).
 	learnedLate := map[string][]string{}
@@ -3236,6 +3266,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
 			r.exact.noteAhead(servingMappings, testCases)
+			r.exact.noteWindowOverlaps(testCases, filtered, unfiltered)
 			r.exact.order, r.exact.mainPass = passOrder(testCases)
 			if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
 				return nil, nil, err
@@ -4037,6 +4068,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		consumedMocks, err = r.hookImpl.GetConsumedMocks(runTestSetCtx) // Getting mocks consumed during initial setup
 		if err != nil {
 			unreadDrain = "what the application consumed before the first test"
+			noteConsumedFetchErr(err)
 			if resolvedStatus, ok := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), err); ok {
 				testSetStatus = resolvedStatus
 				exitLoop = true
@@ -4758,8 +4790,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// No test's mapping reads this drain: its flagged mocks go
 					// to their owners by the release rule.
 					carryAttr.mapDrained(actualTestMockMappings, passingTotalConsumedMocks, drainedConsumed)
-					if drainErr != nil && unreadDrain == "" {
-						unreadDrain = "what " + testCase.Name + " consumed before its connection reset"
+					if drainErr != nil {
+						noteConsumedFetchErr(drainErr)
+						if unreadDrain == "" {
+							unreadDrain = "what " + testCase.Name + " consumed before its connection reset"
+						}
 					}
 				}
 			}
@@ -4786,6 +4821,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// asynchronous call of this test case's included, is the pool's.
 			// (Waiting for the test case's calls still in flight comes with
 			// the end count, stacked on the proxy's connection counter.)
+			answeredAt := time.Now()
 			exactEndErr := r.serveExactPool(runTestSetCtx, r.exact, nextExactTest(testsToRun[idx+1:], selectedTests, ignoredTests, refusedTests))
 			if r.exact == nil {
 				r.closeNonExactWindow(runTestSetCtx, testCase.Name)
@@ -4810,7 +4846,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					drainBeforeFiling(runTestSetCtx, testCase.Name, answeredInGap, gapReadErr)
 					currentFailures++
 					testSetStatus = models.TestSetStatusFailed
-					r.attachMockErrors(runTestSetCtx, testSetID, testCase.Name, testCaseResult)
+					r.attachMockErrorsAt(runTestSetCtx, testSetID, testCase.Name, testCaseResult, answeredAt)
 					recordVerdict(testCase, testCaseResult)
 					loopErr = insertNow(testCase.Name, testCaseResult)
 					if loopErr != nil {
@@ -4832,7 +4868,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				// Finalize the capture window even on this early exit, so a miss
 				// during this (failed) test attaches here and isn't carried to
 				// the next test or lost.
-				r.attachMockErrors(runTestSetCtx, testSetID, testCase.Name, testCaseResult)
+				r.attachMockErrorsAt(runTestSetCtx, testSetID, testCase.Name, testCaseResult, answeredAt)
 				recordVerdict(testCase, testCaseResult)
 				loopErr = insertNow(testCase.Name, testCaseResult)
 				if loopErr != nil {
@@ -4874,6 +4910,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// MockMapping) and the next iteration's filter params
 					// don't attribute the previous test's data to this one.
 					consumedMocks = nil
+					noteConsumedFetchErr(err)
 				}
 				logConsumedMocksDebug(r.logger, "consumed mocks after test case simulation", consumedMocks,
 					zap.String("testSetID", testSetID),
@@ -5040,15 +5077,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// whose mock set diverged from being demoted to OBSOLETE (missed):
 			// it got no answer to a call, which is no sign its recording is out
 			// of date, and the demotion would turn its failure into a green run.
-			read := r.readMockErrors(runTestSetCtx, testCase.Name)
+			read := r.readMockErrorsAt(runTestSetCtx, testCase.Name, answeredAt)
 			missed := dataPlaneMisses(read.calls)
 			earlyMissed := 0
 			if provenswitch.On() {
 				earlyMissed = missed
+			} else if provenswitch.ExactMatching() && r.exact != nil && !anyConsumedFetchErr {
+				earlyMissed = recordedValueMismatchCountForTest(r.exact, testCase.Name, read.calls, totalConsumedMocks.Map(), mockLookup)
 			}
 			attachMisses := func(res *models.TestResult) {
 				r.attachReadMockErrors(read, testSetID, testCase.Name, res)
-				if provenswitch.On() {
+				if provenswitch.On() || earlyMissed > 0 {
 					missCategory(res)
 				}
 				missedTests = noteMissed(missedTests, testCase.Name, res)
@@ -5217,7 +5256,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// answer fails it (earlyMissed, read before the comparison).
 			if earlyMissed > 0 {
 				outcome = failOnMisses(outcome)
-				r.logger.Error("calls this test made got no recorded answer; failing testcase (KEPLOY_PROVEN=1); the report lists each under unmatched_calls",
+				msg := "calls this test made got no recorded answer; failing testcase; the report lists each under unmatched_calls"
+				if provenswitch.On() {
+					msg = "calls this test made got no recorded answer; failing testcase (KEPLOY_PROVEN=1); the report lists each under unmatched_calls"
+				}
+				r.logger.Error(msg,
 					zap.String("testcase", testCase.Name),
 					zap.String("testset", testSetID),
 					zap.Int("unmatchedCalls", earlyMissed))
@@ -6029,6 +6072,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 				if err != nil {
 					streamConsumedErr = err
+					noteConsumedFetchErr(err)
 					utils.LogError(r.logger, err, "failed to get consumed filtered mocks for streaming test")
 					r.exact.noteShares(tc.Name, nil, err)
 				} else {
@@ -6239,6 +6283,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// Under exact serving the agent serves the pool from now, so the
 			// drain below reads all of the test case's consumption, and a
 			// call the application makes from here is the pool's.
+			streamAnsweredAt := time.Now()
 			if err := endStream(); err != nil && streamConsumedErr == nil {
 				streamConsumedErr = err
 			}
@@ -6255,6 +6300,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if streamConsumedErr == nil {
 						streamConsumedErr = drainErr
 					}
+					noteConsumedFetchErr(drainErr)
 					utils.LogError(r.logger, drainErr, "failed to get consumed filtered mocks for streaming test")
 				}
 				for _, m := range additionalMocks {
@@ -6321,16 +6367,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// proven switch a miss fails the test (streamMissed); with it off a
 			// miss keeps a test whose mock set diverged from being demoted to
 			// OBSOLETE (streamCallsMissed), as in the request-response path.
-			streamRead := r.readMockErrors(runTestSetCtx, tc.Name)
+			streamRead := r.readMockErrorsAt(runTestSetCtx, tc.Name, streamAnsweredAt)
 			streamCallsMissed := dataPlaneMisses(streamRead.calls)
 			streamMissed := 0
 			if provenswitch.On() {
-				if streamMissed = streamCallsMissed; streamMissed > 0 && !mockSetMismatch {
-					r.logger.Error("calls this streaming test made got no recorded answer; failing it (KEPLOY_PROVEN=1); the report lists each under unmatched_calls",
-						zap.String("testcase", tc.Name),
-						zap.String("testset", testSetID),
-						zap.Int("unmatchedCalls", streamMissed))
+				streamMissed = streamCallsMissed
+			} else if provenswitch.ExactMatching() && r.exact != nil && !anyConsumedFetchErr && streamConsumedErr == nil {
+				streamMissed = recordedValueMismatchCountForTest(r.exact, tc.Name, streamRead.calls, totalConsumedMocks.Map(), mockLookup)
+			}
+			if streamMissed > 0 && !mockSetMismatch {
+				msg := "calls this streaming test made got no recorded answer; failing it; the report lists each under unmatched_calls"
+				if provenswitch.On() {
+					msg = "calls this streaming test made got no recorded answer; failing it (KEPLOY_PROVEN=1); the report lists each under unmatched_calls"
 				}
+				r.logger.Error(msg,
+					zap.String("testcase", tc.Name),
+					zap.String("testset", testSetID),
+					zap.Int("unmatchedCalls", streamMissed))
 			}
 			// And what keploy's agent could not capture while it ran (or a
 			// test before it did): under the proven switch that fails it too.
@@ -6344,7 +6397,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// Every result written for this test below attaches that read.
 			attachStreamMisses := func(res *models.TestResult) {
 				r.attachReadMockErrors(streamRead, testSetID, tc.Name, res)
-				if provenswitch.On() {
+				if provenswitch.On() || streamMissed > 0 {
 					missCategory(res)
 				}
 			}
@@ -6684,7 +6737,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	sharesComplete := resultsComplete && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed)
 	r.logShares(testSetID, r.exact.settleShares(models.LogKeys(ctx), testCaseResults, consumers, sharesComplete, mockLookup))
 	if charged := r.exact.annotateConcurrent(models.LogKeys(ctx), testCaseResults, mockLookup); len(charged) > 0 {
-		r.logger.Error("tests failed: they list a call keploy record's full round could not give to one of the tests recorded beside them ("+provenswitch.Env+"=1); the report says why under unmatched_calls",
+		msg := "tests failed: they list a call recorded while multiple tests were open whose owner could not be determined; the report says why under unmatched_calls"
+		if provenswitch.On() {
+			msg = "tests failed: they list a call keploy record's full round could not give to one of the tests recorded beside them (" + provenswitch.Env + "=1); the report says why under unmatched_calls"
+		}
+		r.logger.Error(msg,
 			zap.String("test-set", testSetID), zap.Strings("tests", charged),
 			zap.String("next_step", "record these tests one request at a time"))
 	}
@@ -6692,16 +6749,23 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// Under the proven switch an unconsumed test mock a sibling consumed is
 	// named with that sibling.
 	if pairs := markConsumedBy(testCaseResults, consumers); len(pairs) > 0 {
-		r.logger.Warn("tests failed for a recorded call that a sibling test made instead: the order the shared mock pool served them in can decide this until each test's consumption is exact (KEPLOY_PROVEN=1); each is named under unconsumed_mocks.consumed_by",
+		msg := "tests had a recorded call that a sibling test consumed instead; each is named under unconsumed_mocks.consumed_by"
+		if provenswitch.On() {
+			msg = "tests failed for a recorded call that a sibling test made instead: the order the shared mock pool served them in can decide this until each test's consumption is exact (KEPLOY_PROVEN=1); each is named under unconsumed_mocks.consumed_by"
+		}
+		r.logger.Warn(msg,
 			zap.String("test-set", testSetID),
 			zap.Strings("tests", pairs))
 	}
-	// Under the proven switch a call no mock answered whose closest
-	// recording another test owns is named with that test: likely a call it
-	// recorded, such as a later exchange of a connection it opened (a
-	// Generic connection's handshake is recorded in the test that opened it).
+	// A call no mock answered whose closest recording another test owns is
+	// named with that test: likely a call it recorded, such as a later
+	// exchange of a connection it opened.
 	if named := markRecordedIn(testCaseResults, r.exact.ownersOf()); len(named) > 0 {
-		r.logger.Warn("tests made a call that another test recorded: likely, at record time that test made it on a connection it opened, whose handshake was recorded there (KEPLOY_PROVEN=1); each is named under unmatched_calls.recorded_in",
+		msg := "tests made a call that another test recorded: likely, at record time that test made it on a connection it opened, whose handshake was recorded there; each is named under unmatched_calls.recorded_in"
+		if provenswitch.On() {
+			msg = "tests made a call that another test recorded: likely, at record time that test made it on a connection it opened, whose handshake was recorded there (KEPLOY_PROVEN=1); each is named under unmatched_calls.recorded_in"
+		}
+		r.logger.Warn(msg,
 			zap.String("test-set", testSetID),
 			zap.Strings("calls", named[:min(len(named), 20)]),
 			zap.String("next_step", "record the test set again so each test opens the connections it uses, or keep the application's connection reuse as it was when recording"))
@@ -6715,7 +6779,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// A call no mock answered whose closest recording was given back to its
 	// owner (returnStaleMoves): the owner's quarantine no longer applies.
 	if back := r.exact.returnedMissed(testCaseResults); len(back) > 0 {
-		r.logger.Error("tests made a call that a recording moved to the background answered at record's judging, now its owner's own again: the move rested on the owner's quarantine, which no longer applies (KEPLOY_PROVEN=1)",
+		msg := "tests made a call that a recording moved to the background answered at record's judging, now its owner's own again: the move rested on the owner's quarantine, which no longer applies"
+		if provenswitch.On() {
+			msg += " (KEPLOY_PROVEN=1)"
+		}
+		r.logger.Error(msg,
 			zap.String("test-set", testSetID),
 			zap.Strings("calls", back[:min(len(back), 20)]),
 			zap.String("next_step", "record the test set again: a recording re-derives what each test owns, and its judging what moves"))
@@ -6757,14 +6825,27 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// before the hook, so the hook sees the verdicts it is to act on. The loop
 	// failed each already (earlyMissed, streamMissed); this finds one only if a
 	// path wrote a result without that verdict.
-	if missed := failTestsWithMisses(testCaseResults); len(missed) > 0 {
-		msg := "tests failed: a call they made got no recorded answer; the report lists each call under unmatched_calls"
-		if provenswitch.On() {
-			msg = "tests failed: a call they made got no recorded answer (KEPLOY_PROVEN=1); the report lists each call under unmatched_calls"
+	if provenswitch.On() || !anyConsumedFetchErr {
+		if missed := failTestsWithMissesForPlan(r.exact, testCaseResults, consumers, totalConsumedMocks.Map(), mockLookup); len(missed) > 0 {
+			// Persist flipped rows back to reportDB so Start()'s GetTestCaseResults
+			// read, failedTCsBySetID/passedTCsBySetID, flakiness checks, and
+			// --must-pass all observe the post-loop FAILED verdicts.
+			if r.reportDB != nil {
+				r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
+				for i := range testCaseResults {
+					if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+						utils.LogError(r.logger, insErr, "failed to sync updated test result after mock mismatch verdict")
+					}
+				}
+			}
+			msg := "tests failed: a call they made got no recorded answer; the report lists each call under unmatched_calls"
+			if provenswitch.On() {
+				msg = "tests failed: a call they made got no recorded answer (KEPLOY_PROVEN=1); the report lists each call under unmatched_calls"
+			}
+			r.logger.Error(msg,
+				zap.String("test-set", testSetID),
+				zap.Strings("tests", missed))
 		}
-		r.logger.Error(msg,
-			zap.String("test-set", testSetID),
-			zap.Strings("tests", missed))
 	}
 	// Read before any hook runs, as the evidence floor reads it: a loss while
 	// a test ran holds the prune and mappings.yaml below. The loop failed
@@ -6861,8 +6942,21 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				zap.String("test-set", testSetID),
 				zap.Strings("tests", held))
 		}
-		tally := tallyFromVerdicts(setTally{success, failure, obsolete, ignored, testSetStatus}, testCaseResults, resultsComplete)
-		success, failure, obsolete, ignored, testSetStatus = tally.success, tally.failure, tally.obsolete, tally.ignored, tally.status
+	}
+	// Derive TestReport header counts and judged set status from the result
+	// rows in ONE place so post-loop verdict transitions (such as
+	// failTestsWithMisses) are always reflected in header Success/Failure/
+	// Obsolete/Ignored. When KEPLOY_PROVEN is off, preHookResults preserves
+	// existing row-only BeforeTestResult hook semantics while keeping all
+	// pre-hook verdicts (including failTestsWithMisses) in sync with header
+	// counts.
+	verdictRows := preHookResults
+	if provenswitch.On() {
+		verdictRows = testCaseResults
+	}
+	tally := tallyFromVerdicts(setTally{success, failure, obsolete, ignored, testSetStatus}, verdictRows, resultsComplete)
+	success, failure, obsolete, ignored, testSetStatus = tally.success, tally.failure, tally.obsolete, tally.ignored, tally.status
+	if provenswitch.On() {
 		// The app keploy started for this set is stopped, and waited for,
 		// before the set's end reads what it did after its last test (what
 		// it reached of mock.real, the calls no mock answered, what keploy
@@ -8894,7 +8988,150 @@ func newMockLookup(perTest, session []*models.Mock) map[string]mockDisplayInfo {
 	lookup := make(map[string]mockDisplayInfo, len(perTest)+len(session))
 	addMockDisplayInfo(lookup, perTest)
 	addMockDisplayInfo(lookup, session)
+	resolveMySQLPreparedCallKeys(lookup, perTest, session)
 	return lookup
+}
+
+// resolveMySQLPreparedCallKeys resolves call keys for real in-memory MySQL
+// COM_STMT_EXECUTE recordings (which carry StatementID + connID without
+// repeating the SQL text) using the set's COM_STMT_PREPARE recordings.
+// If the same (connID, stmtID) is prepared with two different SQL strings
+// (StatementID reuse after COM_STMT_CLOSE), it is marked ambiguous and left
+// empty (fail-closed) so it can never cause a false red or false green.
+func resolveMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo, groups ...[]*models.Mock) {
+	type stmtRef struct {
+		connID string
+		stmtID uint32
+	}
+	var byConn map[stmtRef]string
+	var ambigConn map[stmtRef]bool
+	var byID map[uint32]string
+	var ambigID map[uint32]bool
+	for _, list := range groups {
+		for _, m := range list {
+			if m == nil || m.Kind != models.MySQL || m.PayloadOnDisk() {
+				continue
+			}
+			connID, stmtID, sqlText, isPrep, _ := models.MySQLPreparedStmtInfo(m)
+			if !isPrep || stmtID == 0 || sqlText == "" {
+				continue
+			}
+			if byConn == nil {
+				byConn = make(map[stmtRef]string)
+				ambigConn = make(map[stmtRef]bool)
+				byID = make(map[uint32]string)
+				ambigID = make(map[uint32]bool)
+			}
+			ref := stmtRef{connID: connID, stmtID: stmtID}
+			if prev, exists := byConn[ref]; exists && prev != sqlText {
+				ambigConn[ref] = true
+			} else {
+				byConn[ref] = sqlText
+			}
+			if prev, exists := byID[stmtID]; exists && prev != sqlText {
+				ambigID[stmtID] = true
+			} else {
+				byID[stmtID] = sqlText
+			}
+		}
+	}
+	if len(byConn) == 0 {
+		return
+	}
+	for _, list := range groups {
+		for _, m := range list {
+			if m == nil || m.Kind != models.MySQL || m.PayloadOnDisk() {
+				continue
+			}
+			info, ok := lookup[m.Name]
+			if !ok || info.callKey != "" {
+				continue
+			}
+			connID, stmtID, _, _, isExec := models.MySQLPreparedStmtInfo(m)
+			if !isExec || stmtID == 0 {
+				continue
+			}
+			ref := stmtRef{connID: connID, stmtID: stmtID}
+			var sqlText string
+			if !ambigConn[ref] {
+				sqlText = byConn[ref]
+			}
+			if sqlText == "" && ref.connID == "" && !ambigConn[ref] && !ambigID[stmtID] {
+				sqlText = byID[stmtID]
+			}
+			if key := models.MySQLStmtExecuteKey(sqlText); key != "" {
+				info.callKey = key
+				lookup[m.Name] = info
+			}
+		}
+	}
+}
+
+// resolveOnDiskMySQLPreparedCallKeys lazily resolves call keys for on-disk
+// MySQL COM_STMT_EXECUTE mocks (which carry StatementID + connID without
+// repeating SQL text) only when a MySQL miss actually needs a call key,
+// keeping the zero-miss path at zero disk reads. Reused (connID, stmtID)
+// pairs with distinct SQL fail closed to "".
+func resolveOnDiskMySQLPreparedCallKeys(lookup map[string]mockDisplayInfo) {
+	if len(lookup) == 0 {
+		return
+	}
+	type stmtRef struct {
+		connID string
+		stmtID uint32
+	}
+	var byConn map[stmtRef]string
+	var ambigConn map[stmtRef]bool
+	var byID map[uint32]string
+	var ambigID map[uint32]bool
+	var execNames []string
+	var execRefs []stmtRef
+	for name, info := range lookup {
+		if info.protocol != string(models.MySQL) || info.onDisk == nil {
+			continue
+		}
+		connID, stmtID, sqlText, isPrep, isExec := info.onDisk.MySQLPreparedStmtInfo()
+		if isPrep && stmtID != 0 && sqlText != "" {
+			if byConn == nil {
+				byConn = make(map[stmtRef]string)
+				ambigConn = make(map[stmtRef]bool)
+				byID = make(map[uint32]string)
+				ambigID = make(map[uint32]bool)
+			}
+			ref := stmtRef{connID: connID, stmtID: stmtID}
+			if prev, exists := byConn[ref]; exists && prev != sqlText {
+				ambigConn[ref] = true
+			} else {
+				byConn[ref] = sqlText
+			}
+			if prev, exists := byID[stmtID]; exists && prev != sqlText {
+				ambigID[stmtID] = true
+			} else {
+				byID[stmtID] = sqlText
+			}
+		} else if isExec && stmtID != 0 && info.callKey == "" {
+			execNames = append(execNames, name)
+			execRefs = append(execRefs, stmtRef{connID: connID, stmtID: stmtID})
+		}
+	}
+	if len(byConn) == 0 || len(execNames) == 0 {
+		return
+	}
+	for i, name := range execNames {
+		ref := execRefs[i]
+		var sqlText string
+		if !ambigConn[ref] {
+			sqlText = byConn[ref]
+		}
+		if sqlText == "" && ref.connID == "" && !ambigConn[ref] && !ambigID[ref.stmtID] {
+			sqlText = byID[ref.stmtID]
+		}
+		if key := models.MySQLStmtExecuteKey(sqlText); key != "" {
+			info := lookup[name]
+			info.callKey = key
+			lookup[name] = info
+		}
+	}
 }
 
 // addMockDisplayInfo adds each mock's display info to the lookup, keyed by
@@ -8917,6 +9154,7 @@ func addMockDisplayInfo(lookup map[string]mockDisplayInfo, mocks []*models.Mock)
 				recordedAt: mock.Spec.ReqTimestampMock,
 				lifetime:   mock.TestModeInfo.Lifetime,
 			}
+			info.callKey = models.MockCallKey(mock)
 		}
 		info.destination = mockDestinationHost(mock)
 		info.carryOver, info.place = models.IsCarryOver(mock), models.PlaceOf(mock)
@@ -11498,6 +11736,10 @@ func (r *Replayer) attachMockErrors(ctx context.Context, testSetID, testCaseName
 	r.attachReadMockErrors(r.readMockErrors(ctx, testCaseName), testSetID, testCaseName, result)
 }
 
+func (r *Replayer) attachMockErrorsAt(ctx context.Context, testSetID, testCaseName string, result *models.TestResult, answeredAt time.Time) {
+	r.attachReadMockErrors(r.readMockErrorsAt(ctx, testCaseName, answeredAt), testSetID, testCaseName, result)
+}
+
 // testMisses is one read of a test's misses (readMockErrors): the calls no
 // mock answered, and the read's error. asked is false when there was no agent
 // to ask (a base path).
@@ -11571,6 +11813,10 @@ func (r *Replayer) sayUnattributed() {
 // mock answered. Under the proven switch the main loop reads them before its
 // verdict, which they are part of, and attaches that read afterwards.
 func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
+	return r.readMockErrorsAt(ctx, test, time.Time{})
+}
+
+func (r *Replayer) readMockErrorsAt(ctx context.Context, test string, answeredAt time.Time) testMisses {
 	// A miss is the agent's to report. A base path has none, and no mocks.
 	if r.noAgent {
 		return testMisses{}
@@ -11598,7 +11844,7 @@ func (r *Replayer) readMockErrors(ctx context.Context, test string) testMisses {
 	// and a call made between the previous test and this one, are the set's,
 	// not this test's (before_set_calls.go).
 	var takenOutside []models.UnmatchedCall
-	calls, takenOutside = r.setCalls.takeOfSplit(calls, test)
+	calls, takenOutside = r.setCalls.takeOfSplitAt(calls, test, answeredAt)
 	r.keptInside.addOutsideTest(takenOutside)
 	r.keptInside.add(calls)
 	// An answered call is no miss: it is the test's answer (TestResult.Answers).
