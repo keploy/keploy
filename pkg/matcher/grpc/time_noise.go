@@ -9,6 +9,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -22,7 +23,7 @@ import (
 // field 2 of nanoseconds, nothing else).
 //
 // A body field is named by its field-number path ("body.3.1"), the key the
-// matcher reads protoscope noise by (protoscopeNoisePaths); one path names
+// matcher reads protoscope noise by (ParseNoise); one path names
 // the field in every message of a stream. A body the recorder kept as JSON
 // is named by its JSON path, as an HTTP body is.
 //
@@ -68,19 +69,19 @@ func TimeShapedNoise(resp models.GrpcResp) []string {
 // timeFields adds the field-number path of every time-shaped field of a
 // protoscope message to keys.
 func timeFields(s, prefix string, depth int, keys map[string]bool) {
-	if depth > maxCanonDepth || len(s) > maxCanonBytes {
+	if depth > protobuf.MaxCanonDepth || len(s) > protobuf.MaxCanonBytes {
 		return
 	}
-	for _, block := range splitTopLevelBlocks(strings.TrimSpace(s)) {
+	for _, block := range protobuf.SplitTopLevelBlocks(strings.TrimSpace(s)) {
 		block = strings.TrimLeft(block, " \t")
-		n := blockFieldNumber(block)
+		n := protobuf.BlockFieldNumber(block)
 		if n < 0 {
 			continue
 		}
-		path := fieldPath(prefix, n)
-		inner, nested := nestedMessage(block)
+		path := protobuf.FieldPath(prefix, n)
+		inner, nested := protobuf.NestedMessage(block)
 		if !nested {
-			if pkg.IsTime(protoscopeValue(block)) {
+			if pkg.IsTime(protobuf.FieldValue(block)) {
 				keys["body."+path] = true
 			}
 			continue
@@ -89,7 +90,7 @@ func timeFields(s, prefix string, depth int, keys map[string]bool) {
 			keys["body."+path] = true
 			continue
 		}
-		if text, ok := messageAsText(inner); ok && strings.TrimSpace(text) == text && pkg.IsTime(text) {
+		if text, ok := protobuf.MessageAsText(inner); ok && strings.TrimSpace(text) == text && pkg.IsTime(text) {
 			// A time string protoscope read as a message (its digits
 			// happened to parse as fields): a time by its text. A
 			// message whose tag and length bytes are spaces (a 10-byte
@@ -102,36 +103,18 @@ func timeFields(s, prefix string, depth int, keys map[string]bool) {
 	}
 }
 
-// nestedMessage is the inside of a block's braces when they hold a message,
-// not a string (protoscope writes a string as quoted pieces in braces).
-func nestedMessage(block string) (string, bool) {
-	open := indexFirstOpenBrace(block)
-	if open < 0 {
-		return "", false
-	}
-	closeIdx := findMatchingCloseBrace(block, open)
-	if closeIdx <= open {
-		return "", false
-	}
-	inner := block[open+1 : closeIdx]
-	if _, isString := joinQuotedPieces(strings.TrimSpace(inner)); isString {
-		return "", false
-	}
-	return inner, true
-}
-
 // isTimestampMessage reports whether a message reads as a
 // google.protobuf.Timestamp of now: field 1, seconds since the epoch within a
 // day of now, and at most a field 2 of nanoseconds beside it.
 func isTimestampMessage(inner string) bool {
 	var seconds, nanos *int64
-	for _, block := range splitTopLevelBlocks(strings.TrimSpace(inner)) {
+	for _, block := range protobuf.SplitTopLevelBlocks(strings.TrimSpace(inner)) {
 		block = strings.TrimLeft(block, " \t")
-		v, err := strconv.ParseInt(protoscopeValue(block), 10, 64)
+		v, err := strconv.ParseInt(protobuf.FieldValue(block), 10, 64)
 		if err != nil {
 			return false
 		}
-		switch blockFieldNumber(block) {
+		switch protobuf.BlockFieldNumber(block) {
 		case 1:
 			if seconds != nil {
 				return false

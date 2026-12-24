@@ -2,12 +2,12 @@ package grpc
 
 import (
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/matcher"
+	"go.keploy.io/server/v3/pkg/matcher/protobuf"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -318,45 +318,10 @@ func TestMatch_PackedListIgnoringOrder(t *testing.T) {
 			t.Errorf("%s: passed %v, want %v\n%s\n--\n%s", tc.name, decodedDataNormal(res), tc.pass, tc.rec, tc.act)
 		}
 		for _, b := range res.BodyResult {
-			if b.Type == models.GrpcData && len(tc.noise) > 0 && !strings.Contains(b.Expected, noiseMark) {
+			if b.Type == models.GrpcData && len(tc.noise) > 0 && !strings.Contains(b.Expected, protobuf.NoiseMark) {
 				t.Errorf("%s: the noise mark is gone from the compared text:\n%s", tc.name, b.Expected)
 			}
 		}
-	}
-}
-
-// A list of more elements than the budget, or lists whose elements would
-// be more blocks than canonicalization takes, are left as written, on both
-// sides when one side's are.
-func TestCanonicalizeLeavesAListOverItsBoundsAsWritten(t *testing.T) {
-	varints := models.GrpcFieldShape{Kind: models.GrpcFieldScalar, Repeated: true}
-	ord := canonOrder{packed: map[string]models.GrpcFieldShape{"3": varints, "4": varints, "5": varints, "6": varints, "7": varints}}
-	record := func(n, elements int) string { return strconv.Itoa(n) + ": {`" + strings.Repeat("01", elements) + "`}" }
-	if over := record(3, maxPackedElements+1); !strings.Contains(canonicalizeWith(over, false, ord), over) {
-		t.Errorf("a list of %d elements was split", maxPackedElements+1)
-	}
-	if under := record(3, maxPackedElements); strings.Contains(canonicalizeWith(under, false, ord), "`") {
-		t.Errorf("a list of %d elements was left as written", maxPackedElements)
-	}
-	var lists []string
-	for n := 3; n <= 7; n++ {
-		lists = append(lists, record(n, maxPackedElements))
-	}
-	if got := canonicalizeWith(strings.Join(lists, "\n"), false, ord); strings.Count(got, "`") != 10 {
-		t.Errorf("five lists of %d elements, %d blocks in all, were split", maxPackedElements, 5*maxPackedElements)
-	}
-	exp, act := record(3, maxPackedElements+1), record(3, maxPackedElements)
-	if _, got := canonicalizePair(exp, act, false, ord); got != act {
-		t.Errorf("a list the other side left as written was split on this one")
-	}
-	// Four lists fit in maxBlocks; with a fifth beside them, on the other
-	// side, none does.
-	four := strings.Join(lists[:4], "\n")
-	if _, got := canonicalizePair(strings.Join(lists, "\n"), four, false, ord); strings.Count(got, "`") != 8 {
-		t.Errorf("lists the other side left as written, past maxBlocks, were split on this one")
-	}
-	if got := canonicalizeWith("3: {`010203`}", false, ord); got != "3: 1\n3: 2\n3: 3" {
-		t.Fatalf("a short list: %q", got)
 	}
 }
 
