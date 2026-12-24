@@ -14,11 +14,29 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
-	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
 )
+
+type mysqlLearnRoundCtxKey struct{}
+
+// withMySQLLearnRound marks ctx as running inside an active record learn round
+// (opts.Learn && !integrations.LearnEnded(mockDb)).
+func withMySQLLearnRound(ctx context.Context, active bool) context.Context {
+	if !active {
+		return ctx
+	}
+	return context.WithValue(ctx, mysqlLearnRoundCtxKey{}, true)
+}
+
+func isMySQLLearnRound(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(mysqlLearnRoundCtxKey{}).(bool)
+	return v
+}
 
 const (
 	// maxJSONParamBytes bounds single JSON parameter/literal parsing so giant
@@ -206,6 +224,9 @@ func sameJSONValueVerdict(a, b any, key string, depth int, allowUnorderedArrays 
 		}
 		if av == bv {
 			return dynamicval.VerdictAppMinted, ""
+		}
+		if strings.EqualFold(av, bv) && isASCIIAlphaOnly(av) && isASCIIAlphaOnly(bv) {
+			return dynamicval.VerdictDifferent, "case_diff"
 		}
 		if leafEval != nil {
 			return leafEval("json:"+key, av, bv)
@@ -909,9 +930,11 @@ func pickExcusedMySQLMock(
 		}
 	}
 
-	// Skip Tier 3 dynamicval excuse during active learn / noise-detection rounds
-	// so auto-replay learning observes real differences instead of masking them.
-	if (gate.engine != nil && gate.engine.DetectionEnabled()) || learn.TrackerFrom(ctx) != nil {
+	// Skip Tier 3 dynamicval excuse ONLY during an active record learn round
+	// (opts.Learn && !integrations.LearnEnded(mockDb)), never during normal
+	// replay (where proxy.Proxy attaches learn.Tracker with opts.Learn=false)
+	// or detect-on-serve auto-replay (opts.NoiseDetection()).
+	if isMySQLLearnRound(ctx) {
 		return mysqlExcusedPick{}
 	}
 

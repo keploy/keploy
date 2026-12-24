@@ -433,9 +433,12 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 	if keyCalls > 2 {
 		t.Fatalf("expected session index keyed at most once across 1,000 calls (zero rebuilds on consume), got %d key computations", keyCalls)
 	}
-	// 5. Learn-round skip: while an active learn.Tracker is on ctx, Tier 3
-	// dynamicval must be skipped (refuse fresh UUID so learning sees the diff);
-	// once SetLearnEnded(true) is set, Tier 3 dynamicval resumes and serves it.
+	// 5. Learn-round skip vs normal replay with learn.Tracker attached:
+	//   - In normal keploy test (proxy.go:3696 attaches learn.Tracker with
+	//     opts.Learn=false), Tier 3 dynamicval MUST STILL SERVE fresh UUIDs.
+	//   - In an active record learn round (opts.Learn=true && !LearnEnded),
+	//     Tier 3 dynamicval MUST BE SKIPPED so learning sees the diff, and
+	//     resumes once LearnEnded flips true.
 	t.Run("learn_round_skips_dynamicval_until_learn_ended", func(t *testing.T) {
 		recUUID := "550e8400-e29b-41d4-a716-446655440111"
 		liveUUID := "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
@@ -443,20 +446,22 @@ func TestMySQL_RealMockManager_S26IndexBuildsS27ContentAndTwoTenants(t *testing.
 			{Type: uint16(mysql.FieldTypeVarString), Value: recUUID},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "login"},
 		}, 1, t0))
-		mm := makeFilledExactMySQLManager(t, "tc-learn", []*models.Mock{recMock}, []*models.Mock{recMock}, t0.Add(-time.Second), t0.Add(time.Minute))
-
 		liveReq, dctx := mkMySQLExecLive(1, "INSERT INTO audits (req_id, label) VALUES (?, ?)", []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: liveUUID},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "login"},
 		})
-		tr := learn.NewTracker()
-		learnCtx := learn.WithTracker(context.Background(), tr)
-		if _, ok, _, _ := replayer.MatchCommandForTest(learnCtx, zap.NewNop(), liveReq, mm, dctx, nil, false); ok {
-			t.Fatal("active learn round must skip Tier 3 dynamicval excuse")
+
+		// (a) Active learn round (opts.Learn=true && !LearnEnded): skipped.
+		mmLearn := makeFilledExactMySQLManager(t, "tc-learn", []*models.Mock{recMock}, []*models.Mock{recMock}, t0.Add(-time.Second), t0.Add(time.Minute))
+		learnCtx := replayer.WithLearnRoundForTest(learn.WithTracker(context.Background(), learn.NewTracker()), true)
+		if _, ok, _, _ := replayer.MatchCommandForTest(learnCtx, zap.NewNop(), liveReq, mmLearn, dctx, nil, false); ok {
+			t.Fatal("active learn round (opts.Learn && !LearnEnded) must skip Tier 3 dynamicval excuse")
 		}
-		tr.SetLearnEnded(true)
-		if resp, ok, miss, err := replayer.MatchCommandForTest(learnCtx, zap.NewNop(), liveReq, mm, dctx, nil, false); err != nil || !ok || resp == nil {
-			t.Fatalf("after SetLearnEnded(true), fresh UUID must be served by dynamicval: ok=%v err=%v miss=%s", ok, err, miss)
+
+		// (b) Normal keploy test with learn.Tracker attached (proxy.go:3696, opts.Learn=false): SERVED!
+		normalWithTrackerCtx := learn.WithTracker(context.Background(), learn.NewTracker())
+		if resp, ok, miss, err := replayer.MatchCommandForTest(normalWithTrackerCtx, zap.NewNop(), liveReq, mmLearn, dctx, nil, false); err != nil || !ok || resp == nil {
+			t.Fatalf("normal replay with learn.Tracker attached (opts.Learn=false) must still serve fresh UUID via dynamicval: ok=%v err=%v miss=%s", ok, err, miss)
 		}
 	})
 }

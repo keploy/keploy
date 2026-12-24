@@ -432,6 +432,12 @@ func MatchBoundForTest(ctx context.Context, logger *zap.Logger, req mysql.Reques
 	return resp, ok, missText, err
 }
 
+// WithLearnRoundForTest marks ctx as running inside an active learn round
+// (mirroring simulateCommandPhase's opts.Learn && !integrations.LearnEnded).
+func WithLearnRoundForTest(ctx context.Context, active bool) context.Context {
+	return withMySQLLearnRound(ctx, active)
+}
+
 // MySQLOutsideCacheRetainedForTest reports how many cached outside-pool
 // snapshots are currently retained on db so tests can assert WhenRestaged
 // drops per-set caches immediately on restage and Close().
