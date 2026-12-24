@@ -8,7 +8,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
-	"go.uber.org/zap"
 )
 
 // mysqlMaskedPairSlot is the store-scoped Keep/WhenRestaged slot for per-test
@@ -241,8 +240,9 @@ func extractMaskedExecPairs(expMsg, actMsg *mysql.StmtExecutePacket, expectedQue
 // pickMaskedQueryCand selects among multiple COM_QUERY masked look-alike
 // candidates: prefers a candidate with clean known-pair matches in the open
 // test (highest knownMatches, ties broken by recorded order), otherwise falls
-// back to the first unused recording in recorded order with one per-set notice.
-func pickMaskedQueryCand(logger *zap.Logger, mockDb integrations.MockMemDb, cands []maskedQueryCand, fallbackResp *mysql.Response, fallbackMock *models.Mock, liveSQL, sqlShape string) (*mysql.Response, *models.Mock) {
+// back to the first unused recording in recorded order. noteMySQLMaskedServe
+// emits the single per-set Info notice for masked serves.
+func pickMaskedQueryCand(mockDb integrations.MockMemDb, cands []maskedQueryCand, fallbackResp *mysql.Response, fallbackMock *models.Mock, liveSQL string) (*mysql.Response, *models.Mock) {
 	if len(cands) == 0 {
 		return fallbackResp, fallbackMock
 	}
@@ -253,28 +253,18 @@ func pickMaskedQueryCand(logger *zap.Logger, mockDb integrations.MockMemDb, cand
 		if st := getMySQLMaskedPairState(mockDb); st != nil {
 			bestIdx := -1
 			bestMatches := 0
-			tied := false
 			for i, c := range cands {
 				matches, conflicts := st.score(key, extractMaskedQueryPairs(c.recSQL, liveSQL, c.mock.Noise))
-				if matches > 0 && conflicts == 0 {
-					if matches > bestMatches {
-						bestIdx = i
-						bestMatches = matches
-						tied = false
-					} else if matches == bestMatches {
-						tied = true
-					}
+				if matches > 0 && conflicts == 0 && matches > bestMatches {
+					bestIdx = i
+					bestMatches = matches
 				}
 			}
 			if bestIdx >= 0 {
-				if tied {
-					noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlShape)
-				}
 				return cands[bestIdx].resp, cands[bestIdx].mock
 			}
 		}
 	}
-	noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlShape)
 	if fallbackMock != nil && fallbackResp != nil {
 		return fallbackResp, fallbackMock
 	}
@@ -284,8 +274,9 @@ func pickMaskedQueryCand(logger *zap.Logger, mockDb integrations.MockMemDb, cand
 // pickMaskedExecCand selects among multiple COM_STMT_EXECUTE masked look-alike
 // candidates: prefers a candidate with clean known-pair matches in the open
 // test (highest knownMatches, ties broken by recorded order), otherwise falls
-// back to the first unused recording in recorded order with one per-set notice.
-func pickMaskedExecCand(logger *zap.Logger, mockDb integrations.MockMemDb, cands []maskedExecCand, actMsg *mysql.StmtExecutePacket, liveExec liveExecStatement, liveStatementParams int, sqlShape string) (*mysql.Response, *models.Mock) {
+// back to the first unused recording in recorded order. noteMySQLMaskedServe
+// emits the single per-set Info notice for masked serves.
+func pickMaskedExecCand(mockDb integrations.MockMemDb, cands []maskedExecCand, actMsg *mysql.StmtExecutePacket, liveExec liveExecStatement, liveStatementParams int) (*mysql.Response, *models.Mock) {
 	if len(cands) == 0 {
 		return nil, nil
 	}
@@ -296,28 +287,18 @@ func pickMaskedExecCand(logger *zap.Logger, mockDb integrations.MockMemDb, cands
 		if st := getMySQLMaskedPairState(mockDb); st != nil {
 			bestIdx := -1
 			bestMatches := 0
-			tied := false
 			for i, c := range cands {
 				matches, conflicts := st.score(key, extractMaskedExecPairs(c.expMsg, actMsg, c.expectedQuery, liveExec, liveStatementParams, c.mock.Noise))
-				if matches > 0 && conflicts == 0 {
-					if matches > bestMatches {
-						bestIdx = i
-						bestMatches = matches
-						tied = false
-					} else if matches == bestMatches {
-						tied = true
-					}
+				if matches > 0 && conflicts == 0 && matches > bestMatches {
+					bestIdx = i
+					bestMatches = matches
 				}
 			}
 			if bestIdx >= 0 {
-				if tied {
-					noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlShape)
-				}
 				return cands[bestIdx].resp, cands[bestIdx].mock
 			}
 		}
 	}
-	noticeMySQLMaskedLookAlikeOnce(logger, mockDb, sqlShape)
 	return cands[0].resp, cands[0].mock
 }
 

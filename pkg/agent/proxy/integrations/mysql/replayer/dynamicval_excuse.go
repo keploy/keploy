@@ -367,18 +367,6 @@ func noticeMySQLDynamicLookAlikeOnce(logger *zap.Logger, mockDb integrations.Moc
 		zap.String("statement", sqlShape))
 }
 
-func noticeMySQLMaskedLookAlikeOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
-	if logger == nil {
-		return
-	}
-	key := "masked_lookalike:" + sqlShape
-	if !markMySQLDynamicNoticeOnce(mockDb, key) {
-		return
-	}
-	logger.Info("mysql replay notice: served masked look-alike MySQL recordings in recorded order (reported once per test set)",
-		zap.String("statement", sqlShape))
-}
-
 // newMySQLDynamicValVerdictEvaluator builds a per-candidate three-way verdict
 // evaluator from a pinned call-level baseOpts by copying baseOpts and setting
 // RecordedAt from cand.

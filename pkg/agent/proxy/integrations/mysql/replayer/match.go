@@ -2931,7 +2931,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					liveSQL = sqlStatementIdentity(qp.Query)
 				}
 			}
-			matchedResp, matchedMock = pickMaskedQueryCand(logger, mockDb, cands, matchedResp, matchedMock, liveSQL, sqlLogShape(liveStatement))
+			matchedResp, matchedMock = pickMaskedQueryCand(mockDb, cands, matchedResp, matchedMock, liveSQL)
 		}
 	}
 	// Excused-drift matching for COM_QUERY inline literals & read attributes:
@@ -3071,7 +3071,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			// known pair from this test and otherwise serve first unused in
 			// recorded order with one per-set notice.
 			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
-			chosenResp, chosenMock = pickMaskedExecCand(logger, mockDb, maskedExecOwnCands, actMsg, liveExec, liveStatementParams, sqlLogShape(liveStmtQuery))
+			chosenResp, chosenMock = pickMaskedExecCand(mockDb, maskedExecOwnCands, actMsg, liveExec, liveStatementParams)
 			inWindow = chosenMock != nil
 			matchedExecUsedMask = chosenMock != nil
 		}
@@ -3081,7 +3081,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 		}
 		if chosenMock == nil && sameStatementOnly && len(maskedExecOwnCands) == 0 && len(maskedExecPoolCands) >= 1 {
 			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
-			chosenResp, chosenMock = pickMaskedExecCand(logger, mockDb, maskedExecPoolCands, actMsg, liveExec, liveStatementParams, sqlLogShape(liveStmtQuery))
+			chosenResp, chosenMock = pickMaskedExecCand(mockDb, maskedExecPoolCands, actMsg, liveExec, liveStatementParams)
 			matchedExecUsedMask = chosenMock != nil
 		}
 		if chosenMock == nil {

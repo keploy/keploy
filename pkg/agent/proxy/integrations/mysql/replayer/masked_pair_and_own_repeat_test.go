@@ -358,17 +358,15 @@ func TestMySQLMaskedPair_OrderIsolationConflictAndLiteralWins(t *testing.T) {
 			}
 		}
 
-		// Notice for the SELECT statement must be emitted at most once per test set.
-		selNoticeCount := 0
-		for _, entry := range logs.All() {
-			if strings.Contains(entry.Message, "masked look-alike") {
-				if stmt, _ := entry.ContextMap()["statement"].(string); strings.HasPrefix(stmt, "SELECT") {
-					selNoticeCount++
-				}
-			}
+		// Exactly one per-set Info notice is emitted for the masked serves
+		// (recording name only, never live token values).
+		if got := logs.FilterLevelExact(zapcore.InfoLevel).Len(); got != 1 {
+			t.Fatalf("shared-fake masked Info notice count = %d, want 1", got)
 		}
-		if selNoticeCount != 1 {
-			t.Fatalf("shared-fake SELECT masked look-alike notice count = %d, want 1", selNoticeCount)
+		for _, entry := range logs.All() {
+			if strings.Contains(entry.Message, tokA) || strings.Contains(entry.Message, tokB) {
+				t.Fatalf("shared-fake masked log leaked live token: %q", entry.Message)
+			}
 		}
 	})
 
