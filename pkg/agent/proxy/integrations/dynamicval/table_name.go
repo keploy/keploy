@@ -153,9 +153,9 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 
 	// Case 2a: whole differing rest is one app-made token on both sides
 	// (UUID, ULID, CUID, 21-char NanoID, or compact 10..19-char NanoID with
-	// '_' / '-'), guarded against differing plain lowercase word edges such as
-	// cart_<nanoid> vs room_<nanoid>.
-	if !hasDifferingLowerWordEdge(recMid, liveMid) {
+	// '_' / '-'), guarded against differing plain word edges such as
+	// cart_<nanoid> vs room_<nanoid> (never applied to bare UUIDs like v6/v7).
+	if (IsUUID(recMid) && IsUUID(liveMid)) || !hasDifferingLowerWordEdge(recMid, liveMid) {
 		if mv, _, mr := MatchFieldValueVerdict("session_id", recMid, liveMid, opts); mv == VerdictAppMinted {
 			return VerdictAppMinted, mr
 		}
@@ -323,8 +323,8 @@ func hasDifferingLowerWordEdge(a, b string) bool {
 		}
 		// Shared-prefix named entity edge (e.g. "tenantA" vs "tenantB",
 		// "shard1" vs "shard2") where both sides are alpha+optional-suffix
-		// sharing >=3 leading letters.
-		if isAlphaNumOnly(x) && isAlphaNumOnly(y) && commonPrefixLen(x, y) >= 3 {
+		// sharing >=3 leading ASCII letters (never hex/epoch digit prefixes).
+		if isAlphaNumOnly(x) && isAlphaNumOnly(y) && commonASCIIAlphaPrefixLen(x, y) >= 3 {
 			return true
 		}
 		return false
@@ -346,14 +346,16 @@ func isPlainLowerOrTitleWord(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
-	allLower := true
+	allLower, allUpper := true, true
 	for i := 0; i < len(s); i++ {
 		if s[i] < 'a' || s[i] > 'z' {
 			allLower = false
-			break
+		}
+		if s[i] < 'A' || s[i] > 'Z' {
+			allUpper = false
 		}
 	}
-	if allLower {
+	if allLower || (allUpper && len(s) >= 2) {
 		return true
 	}
 	if len(s) >= 3 && s[0] >= 'A' && s[0] <= 'Z' {
@@ -367,13 +369,25 @@ func isPlainLowerOrTitleWord(s string) bool {
 	return false
 }
 
+func commonASCIIAlphaPrefixLen(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] && ((a[i] >= 'a' && a[i] <= 'z') || (a[i] >= 'A' && a[i] <= 'Z')) {
+		i++
+	}
+	return i
+}
+
 func isAlphaNumOnly(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
 			return false
 		}
 	}

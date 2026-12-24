@@ -1681,15 +1681,33 @@ func pickExcusedMySQLMock(
 			maskedState = getMySQLMaskedPairState(mockDb)
 		}
 		tablePairMem := getMySQLTablePairMemory(mockDb)
-		scoreTablePairs := func(m *models.Mock) (score int, hasDiffTable bool) {
+		liveTplForTable := sqlText
+		if isComQuery && sqlText != "" {
+			if ls := computeQueryShape(sqlText); ls != nil && ls.template != "" {
+				liveTplForTable = ls.template
+			}
+		}
+		extractTablePairsForMock := func(m *models.Mock) ([][2]string, bool) {
 			if !isComQueryOrPrepare || m == nil || sqlText == "" {
-				return 0, false
+				return nil, false
 			}
 			recSQL := queryOrPrepareSQL(m)
 			if recSQL == "" || recSQL == sqlText {
-				return 0, false
+				return nil, false
 			}
-			tps, ok := extractSQLDifferingTablePairs(recSQL, sqlText)
+			recCmp, liveCmp := recSQL, sqlText
+			if isComQuery {
+				if rs := computeQueryShape(recSQL); rs != nil && rs.template != "" && liveTplForTable != "" {
+					recCmp, liveCmp = rs.template, liveTplForTable
+				}
+			}
+			if recCmp == liveCmp {
+				return nil, false
+			}
+			return extractSQLDifferingTablePairs(recCmp, liveCmp)
+		}
+		scoreTablePairs := func(m *models.Mock) (score int, hasDiffTable bool) {
+			tps, ok := extractTablePairsForMock(m)
 			if !ok || len(tps) == 0 {
 				return 0, false
 			}
@@ -1891,9 +1909,19 @@ func pickExcusedMySQLMock(
 	if pick.mock != nil {
 		if mem := getMySQLTablePairMemory(mockDb); mem != nil && sqlText != "" && isComQueryOrPrepare {
 			if recSQL := queryOrPrepareSQL(pick.mock); recSQL != "" && recSQL != sqlText {
-				if tps, ok := extractSQLDifferingTablePairs(recSQL, sqlText); ok {
-					for _, tp := range tps {
-						mem.Record(tp[0], tp[1])
+				recCmp, liveCmp := recSQL, sqlText
+				if isComQuery {
+					if rs := computeQueryShape(recSQL); rs != nil && rs.template != "" {
+						if ls := computeQueryShape(sqlText); ls != nil && ls.template != "" {
+							recCmp, liveCmp = rs.template, ls.template
+						}
+					}
+				}
+				if recCmp != liveCmp {
+					if tps, ok := extractSQLDifferingTablePairs(recCmp, liveCmp); ok {
+						for _, tp := range tps {
+							mem.Record(tp[0], tp[1])
+						}
 					}
 				}
 			}

@@ -465,13 +465,14 @@ func mysqlPairIsKnown(opts dynamicval.Options, recVal, liveVal string) bool {
 }
 
 // evaluateMySQLCompoundOrIdentPair classifies a differing SQL identifier or
-// value pair. For SQL table identifiers (isIdent=true, structural AST rule),
-// only proven app-minted names (rounded time buckets or a single dynamicval
-// VerdictAppMinted segment such as tmp_work_<uuid>) are accepted; table names
-// never fall back to VerdictUnclear. For ordinary values (isIdent=false),
-// dynamicval's three-way verdict is propagated verbatim without post-dynamicval
-// value filters: only structural rules (JSON vs plain text, JSON type/field
-// mismatches) and rounded time-bucket upgrades apply.
+// value pair. For SQL table identifiers (isIdent=true), it delegates directly
+// to dynamicval.MatchTableNameVerdict (rounded time buckets and app-minted
+// tokens return VerdictAppMinted; 5+ digit non-calendar temp-table numbers
+// and >=8 alphanumeric hex parts return VerdictUnclear; words/short numbers/
+// static calendar stamps stay VerdictDifferent). For ordinary values
+// (isIdent=false), dynamicval's three-way verdict is propagated verbatim
+// without post-dynamicval value filters: only structural rules (JSON vs plain
+// text, JSON type/field mismatches) and rounded time-bucket upgrades apply.
 func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
@@ -630,7 +631,7 @@ func containsASCIIFold(s, sub string) bool {
 }
 
 func firstASCIIWordUpper(s string) string {
-	s = strings.TrimSpace(s)
+	s = skipLeadingSQLSpaceAndComments(s)
 	if s == "" {
 		return ""
 	}

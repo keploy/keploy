@@ -2775,10 +2775,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								initOpts := initDbOpts
 								initOpts.RecordedAt = mock.Spec.ReqTimestampMock
 								iv, ir := evaluateMySQLCompoundOrIdentPair(ctx, "schema", expInit.Schema, actInit.Schema, initOpts, true)
-								if iv == dynamicval.VerdictAppMinted {
+								switch iv {
+								case dynamicval.VerdictAppMinted:
 									initExcused = true
 									initRecSchema, initLiveSchema = expInit.Schema, actInit.Schema
-								} else if iv == dynamicval.VerdictUnclear {
+								case dynamicval.VerdictUnclear:
 									initExcused = true
 									initUnclearReason = ir
 									initRecSchema, initLiveSchema = expInit.Schema, actInit.Schema
