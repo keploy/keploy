@@ -1034,10 +1034,11 @@ func TestExactReadConsumeParityAcrossMidEpochRestaging(t *testing.T) {
 				mm := NewMockManager(nil, nil, zap.NewNop())
 				defer mm.Close()
 				mm.SetMocksWithWindow(nil, []*models.Mock{w0, w1}, models.BaseTime, win0End)
-				mm.ServeExactWorker([]string{"w-0", "w-1"})
+				mm.ServeExactWorkerSkipped([]string{"w-0", "w-1"}, []string{"w-0"})
 				mm.ServeExactTest("tA", nil)
 
-				// Consume w-0 in tA's window BEFORE it belongs to a once series.
+				// Consume skipped-read w-0 in tA's window BEFORE it belongs to
+				// a once series: skipped reads still spend into st.inTests.
 				if !mm.MarkMockAsUsed(*w0) {
 					t.Fatal("initial consume of w-0 in tA failed")
 				}

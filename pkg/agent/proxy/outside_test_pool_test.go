@@ -329,11 +329,16 @@ func TestOutsideTestPool_StartupRestoredAtNextStaging(t *testing.T) {
 			t.Fatal("boot-bg-upd must spend once via UpdateUnFilteredMock under ServeExactBackground")
 		}
 
-		// Test-1 opens -> background-routed (spendsAsPool) mocks answer at most
-		// once in the staging and must NOT be resurrected even with SeedStartupCutoff.
+		// Test-1 opens -> background-routed (spendsAsPool) mocks consumed at
+		// app start stay spent in the gap even with SeedStartupCutoff, while
+		// an ordinary write consumed inside test-1 spends in test-1's per-test
+		// view (refusing a second consume in test-1) without spending the gap.
 		mm.ServeExactTest("test-1", []*models.Mock{t1Owned})
 		if !mm.MarkMockAsUsed(*bootInTest) {
 			t.Fatal("precondition: boot-bg-intest must be consumable inside test-1")
+		}
+		if mm.MarkMockAsUsed(*bootInTest) {
+			t.Fatal("boot-bg-intest must refuse a second consume inside test-1")
 		}
 		mm.ServeExactPool(models.PoolKeyNone, poolNames)
 
@@ -341,20 +346,17 @@ func TestOutsideTestPool_StartupRestoredAtNextStaging(t *testing.T) {
 		if outsidePoolHasName(redisGap, "boot-bg-used") {
 			t.Fatalf("background-routed MarkMockAsUsed pool mock must stay spent across test-1: %v", mockNamesOf(redisGap))
 		}
-		if outsidePoolHasName(redisGap, "boot-bg-intest") {
-			t.Fatalf("background pool mock consumed INSIDE test-1 must NOT be restored in gap: %v", mockNamesOf(redisGap))
-		}
 		genGap, _, _ := integrations.OutsideTestPool(mm, models.GENERIC)
 		if outsidePoolHasName(genGap, "boot-bg-upd") {
 			t.Fatalf("background-routed UpdateUnFilteredMock pool mock must stay spent across test-1: %v", mockNamesOf(genGap))
 		}
 
-		// Next test boundary keeps all three spent for the whole staging.
+		// Next test boundary keeps the app-start spent mock spent in the gap.
 		mm.ServeExactTest("test-2", nil)
 		mm.ServeExactPool(models.PoolKeyNone, poolNames)
 		redisGap2, _, _ := integrations.OutsideTestPool(mm, models.REDIS)
-		if outsidePoolHasName(redisGap2, "boot-bg-used") || outsidePoolHasName(redisGap2, "boot-bg-intest") {
-			t.Fatalf("background pool mocks leaked back after test-2: %v", mockNamesOf(redisGap2))
+		if outsidePoolHasName(redisGap2, "boot-bg-used") {
+			t.Fatalf("app-start spent background pool mock leaked back after test-2: %v", mockNamesOf(redisGap2))
 		}
 	})
 
@@ -374,16 +376,19 @@ func TestOutsideTestPool_StartupRestoredAtNextStaging(t *testing.T) {
 		// Call starts inside test-1 (windowed == true), then test-1 ends before consume commits.
 		callInTest := mm.MarkCallRound()
 		heldInTest, _ := mm.HoldToRound(callInTest)
+		heldInTest2, _ := mm.HoldToRound(callInTest)
 		mm.ServeExactPool(models.PoolKeyNone, []string{"boot-bg-late"})
 		if !heldInTest.MarkMockAsUsed(*bootBG) {
 			t.Fatal("precondition: held in-test background consume failed")
 		}
-		// Next test boundary must NOT restore boot-bg-late because it was read inside test-1.
+		// A second held call read in test-1 sees test-1's per-test spend and is refused.
+		if heldInTest2.MarkMockAsUsed(*bootBG) {
+			t.Fatal("second held in-test background consume wrongly succeeded")
+		}
+		// Next test starts fresh per test.
 		mm.ServeExactTest("test-2", nil)
-		mm.ServeExactPool(models.PoolKeyNone, []string{"boot-bg-late"})
-		gapPool, _, _ := integrations.OutsideTestPool(mm, models.REDIS)
-		if outsidePoolHasName(gapPool, "boot-bg-late") {
-			t.Fatalf("in-test-boundary: in-test background consume settling after test end must NOT be restored: %v", mockNamesOf(gapPool))
+		if !mm.MarkMockAsUsed(*bootBG) || mm.MarkMockAsUsed(*bootBG) {
+			t.Fatal("test-2 must get boot-bg-late fresh once and refuse second")
 		}
 	})
 

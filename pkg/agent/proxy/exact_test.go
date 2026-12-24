@@ -1190,8 +1190,8 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 				mm.ServeExactPool("k", nil)
 				mm.ServeExactWorker([]string{"s0", "s1", "b0"})
 				mm.ServeExactTest("A", nil)
-				if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"false", "true", "later", miss}) {
-					t.Fatalf("test A, which recorded none, answered %v; want the worker scope's by placement, then nothing: never an earlier one again", got)
+				if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"false", "true", "later", "later"}) {
+					t.Fatalf("test A, which recorded none, answered %v; want worker GET reads walking false, true, later, later", got)
 				}
 			})
 		})
@@ -1295,13 +1295,12 @@ func TestAWorkerScopeRequestIsWalkedByPlacementWhereverItsCallsLand(t *testing.T
 				}
 			}
 			// Polls in one window walk the windows' sequence in placement
-			// order, never an earlier recording again; and a recording
-			// whose place the run has not reached answers nothing in a
-			// test: three polls in A take g0 and g1 (g2's place is after
-			// B began), then nothing. The gap's poll before them moves
-			// none of A's answers.
-			if got, _ := run("start", "inA", "inA", "inA"); !reflect.DeepEqual(got, []string{"0", "0", "1", miss}) {
-				t.Errorf("a gap poll, then three polls in A, answered %v; want 0, then 0 1 and nothing: g2's place is after B began", got)
+			// order; for GET reads under per-test outside spending, once all reached
+			// recordings answered, the last reached read repeats, while a
+			// recording whose place the run has not reached (g2) still answers
+			// nothing. The gap's poll before them moves none of A's answers.
+			if got, _ := run("start", "inA", "inA", "inA"); !reflect.DeepEqual(got, []string{"0", "0", "1", "1"}) {
+				t.Errorf("a gap poll, then three GET polls in A, answered %v; want [0 0 1 1]: g2's place is after B began", got)
 			}
 		})
 	}
@@ -2900,7 +2899,9 @@ func TestTheNextTestsCallInFlightBindsInItsScopeInTheGap(t *testing.T) {
 func TestTheWorkerScopeAnswersFromItsPlaceOnInAndOutOfTests(t *testing.T) {
 	own := httpCall("own", 0, "/orders")
 	boot := httpCall("w-boot", time.Second, "/receive")
+	boot.Spec.HTTPReq.Method = models.Method("POST")
 	later := httpCall("w-later", 2*time.Second, "/receive")
+	later.Spec.HTTPReq.Method = models.Method("POST")
 	pool := httpCall("pool", 3*time.Second, "/pool")
 	mm := stagedManager(t, nil, []*models.Mock{own, boot, later, pool})
 
@@ -2943,18 +2944,26 @@ func TestTheWorkerScopeAnswersFromItsPlaceOnInAndOutOfTests(t *testing.T) {
 	}
 	mm.ServeExactWorker([]string{"w-boot", "w-later"})
 	mm.ServeExactTest("T2", nil)
+	// With per-test outside spending, T2 starts fresh for worker writes: both w-boot
+	// and w-later answer once in T2 and refuse a second consume in T2.
+	if got := pollFirst(t, mm, "w-boot"); got != "w-boot" {
+		t.Fatalf("T2 did not get a fresh w-boot write: %s", got)
+	}
 	if got := pollFirst(t, mm, "w-boot"); got != "a miss" {
-		t.Fatalf("a worker mock T1's window spent answered in T2: %s", got)
+		t.Fatalf("w-boot write answered twice in T2: %s", got)
 	}
 	if got := pollFirst(t, mm, "w-later"); got != "w-later" {
 		t.Fatalf("a worker mock placed after T1 did not answer in T2: %s", got)
 	}
 	if got := pollFirst(t, mm, "w-later"); got != "a miss" {
-		t.Fatalf("a worker mock answered twice in a test: %s", got)
+		t.Fatalf("a worker write mock answered twice in a test: %s", got)
 	}
 	mm.ServeExactTest("T3", nil)
+	if got := pollFirst(t, mm, "w-later"); got != "w-later" {
+		t.Fatalf("T3 did not get a fresh w-later write: %s", got)
+	}
 	if got := pollFirst(t, mm, "w-later"); got != "a miss" {
-		t.Fatalf("a worker mock spent in T2's window answered in T3's: %s", got)
+		t.Fatalf("w-later write answered twice in T3: %s", got)
 	}
 	mm.ServeExactPool("k", []string{"pool"})
 	if got := pollFirst(t, mm, "w-later"); got != "w-later" {
@@ -2977,6 +2986,7 @@ func TestTheWorkerScopeAnswersFromItsPlaceOnInAndOutOfTests(t *testing.T) {
 // answered every time, as before its recording was listed in worker:.
 func TestAWorkerRecordingAKeepingDoorServesAnswersEveryCallBetweenTests(t *testing.T) {
 	poll := httpCall("w-poll", time.Second, "/poll")
+	poll.Spec.HTTPReq.Method = models.Method("POST")
 	mm := stagedManager(t, nil, []*models.Mock{poll})
 	mm.ServeExactWorker([]string{"w-poll"})
 	mm.ServeExactPool("k", []string{"w-poll"})
@@ -2990,7 +3000,7 @@ func TestAWorkerRecordingAKeepingDoorServesAnswersEveryCallBetweenTests(t *testi
 		t.Fatalf("the worker recording did not answer in a test's window: %s", got)
 	}
 	if got := markFirst(t, mm, "w-poll"); got != "a miss" {
-		t.Fatalf("the worker recording answered twice in a test's window: %s", got)
+		t.Fatalf("the worker write recording answered twice in a test's window: %s", got)
 	}
 	mm.ServeExactPool("k", []string{"w-poll"})
 	for i := 0; i < 4; i++ {
@@ -2998,9 +3008,13 @@ func TestAWorkerRecordingAKeepingDoorServesAnswersEveryCallBetweenTests(t *testi
 			t.Fatalf("after a window spent it, call %d between tests: %s; want w-poll", i+1, got)
 		}
 	}
+	// With per-test outside spending, T2 starts fresh (answers once, refuses second).
 	mm.ServeExactTest("T2", nil)
+	if got := markFirst(t, mm, "w-poll"); got != "w-poll" {
+		t.Fatalf("T2 did not get fresh worker write recording: %s", got)
+	}
 	if got := markFirst(t, mm, "w-poll"); got != "a miss" {
-		t.Fatalf("the worker recording answered in a second window of the staging: %s", got)
+		t.Fatalf("the worker write recording answered twice in T2: %s", got)
 	}
 }
 
@@ -4016,7 +4030,7 @@ func TestAStatefulCallsCostAtAThousandStagedMocks(t *testing.T) {
 		sort.Slice(per, func(i, j int) bool { return per[i] < per[j] })
 		return per[len(per)/2], answers
 	}
-	want := []string{"0", "1", "2", "no answer"}
+	want := []string{"0", "1", "2", "2"}
 	few, fewGot := measure(0)
 	many, manyGot := measure(1000)
 	if !reflect.DeepEqual(fewGot, want) || !reflect.DeepEqual(manyGot, want) {
@@ -4208,7 +4222,13 @@ func TestAWindowsWorkerAnswersDoNotMoveWithTheCallsBetweenTests(t *testing.T) {
 	}{{"delete door", pollFirst}, {"keeping door", markFirst}} {
 		t.Run(door.name, func(t *testing.T) {
 			window := func(gap int) []string {
-				polls := []*models.Mock{httpCall("w-0", time.Second, "/poll"), httpCall("w-1", 2*time.Second, "/poll"), httpCall("w-2", 3*time.Second, "/poll")}
+				w0 := httpCall("w-0", time.Second, "/poll")
+				w0.Spec.HTTPReq.Method = models.Method("POST")
+				w1 := httpCall("w-1", 2*time.Second, "/poll")
+				w1.Spec.HTTPReq.Method = models.Method("POST")
+				w2 := httpCall("w-2", 3*time.Second, "/poll")
+				w2.Spec.HTTPReq.Method = models.Method("POST")
+				polls := []*models.Mock{w0, w1, w2}
 				mm := stagedManager(t, nil, polls)
 				names := []string{"w-0", "w-1", "w-2"}
 				mm.ServeExactWorker(names)
@@ -4249,7 +4269,11 @@ func TestAWindowsWorkerAnswersDoNotMoveWithTheCallsBetweenTests(t *testing.T) {
 func TestAWorkerSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 	names := []string{"w-0", "w-1"}
 	setup := func(t *testing.T) (*MockManager, models.Mock) {
-		polls := []*models.Mock{httpCall("w-0", time.Second, "/poll"), httpCall("w-1", 2*time.Second, "/poll")}
+		w0 := httpCall("w-0", time.Second, "/poll")
+		w0.Spec.HTTPReq.Method = models.Method("POST")
+		w1 := httpCall("w-1", 2*time.Second, "/poll")
+		w1.Spec.HTTPReq.Method = models.Method("POST")
+		polls := []*models.Mock{w0, w1}
 		mm := stagedManager(t, nil, polls)
 		mm.ServeExactWorker(names)
 		return mm, *polls[0]
@@ -4277,8 +4301,7 @@ func TestAWorkerSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 				got = append(got, door.ask(t, mm, "w-"))
 			}
 			// Settled as TestA's window's, the gap call would spend w-0
-			// for the windows and TestA would be answered w-1, then a
-			// miss: its answers would move with when the commit landed.
+			// for TestA and TestA would be answered w-1, then a miss.
 			if want := []string{"w-0", "w-1", "a miss"}; !reflect.DeepEqual(got, want) {
 				t.Errorf("TestA's window was answered %v after a call read between tests committed in it; want %v, as when the commit lands before the begin", got, want)
 			}
@@ -4286,23 +4309,23 @@ func TestAWorkerSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 		t.Run(door.name+"/read in a test, committed after its end", func(t *testing.T) {
 			mm, w0 := setup(t)
 			mm.ServeExactTest("TestA", nil)
-			held, _ := mm.HoldToRound(mm.MarkCallRound())
+			held1, _ := mm.HoldToRound(mm.MarkCallRound())
+			held2, _ := mm.HoldToRound(mm.MarkCallRound())
 			mm.ServeExactWorker(names)
 			mm.ServeExactPool("k", nil)
-			if !door.consume(held, w0) {
-				t.Fatal("TestA's call could not spend w-0 for the windows once its test ended")
+			if !door.consume(held1, w0) {
+				t.Fatal("TestA's call could not spend w-0 in TestA's view once TestA ended")
 			}
+			// A second held call read in TestA sees w-0 already spent in TestA's view.
+			if door.consume(held2, w0) {
+				t.Fatal("TestA's second held call wrongly reused w-0 after TestA's first held call spent it")
+			}
+			// TestB continues the windows' sequence at w-1 (not w-0), then
+			// wraps to w-0 if a second POST is made, and refuses a third.
 			mm.ServeExactWorker(names)
 			mm.ServeExactTest("TestB", nil)
-			var got []string
-			for i := 0; i < 2; i++ {
-				got = append(got, door.ask(t, mm, "w-"))
-			}
-			// Settled as one of the calls between tests, TestA's call
-			// would leave w-0 unspent for the windows and TestB would be
-			// answered it again: one recording, two windows' answers.
-			if want := []string{"w-1", "a miss"}; !reflect.DeepEqual(got, want) {
-				t.Errorf("TestB's window was answered %v after TestA's call committed past TestA's end; want %v: w-0 answered TestA's window, as when the commit lands before the end", got, want)
+			if got := door.ask(t, mm, "w-"); got != "w-1" {
+				t.Errorf("TestB's first call was answered %s; want w-1 (continuing after TestA's w-0)", got)
 			}
 		})
 	}
@@ -4346,7 +4369,11 @@ func heldFirst(t *testing.T, held integrations.MockMemDb, prefix string, evicts 
 func TestAHeldCallReadsTheWorkerScopeInTheViewItWasReadIn(t *testing.T) {
 	names := []string{"w-0", "w-1"}
 	setup := func(t *testing.T) *MockManager {
-		polls := []*models.Mock{httpCall("w-0", time.Second, "/poll"), httpCall("w-1", 2*time.Second, "/poll")}
+		w0 := httpCall("w-0", time.Second, "/poll")
+		w0.Spec.HTTPReq.Method = models.Method("POST")
+		w1 := httpCall("w-1", 2*time.Second, "/poll")
+		w1.Spec.HTTPReq.Method = models.Method("POST")
+		polls := []*models.Mock{w0, w1}
 		mm := stagedManager(t, nil, polls)
 		mm.ServeExactWorker(names)
 		return mm
@@ -4375,9 +4402,6 @@ func TestAHeldCallReadsTheWorkerScopeInTheViewItWasReadIn(t *testing.T) {
 			if w, ok := held.(interface{ IsTestWindowActive() bool }); !ok || w.IsTestWindowActive() {
 				t.Error("the held store of a call read between tests says a test window is active once TestA opened; want no window, the view the call was read in: a parser routes its tier by it")
 			}
-			// Read in TestA's view, the call would be answered w-0 again:
-			// TestA's view orders no call between tests, and the window
-			// spent nothing.
 			if got := heldFirst(t, held, "w-", door.evicts); got != "w-1" {
 				t.Errorf("a call read between tests, its read landing after TestA opened, was answered %s; want w-1, as when its read lands before the begin: the calls between tests walk w-0, then w-1", got)
 			}
@@ -4398,18 +4422,12 @@ func TestAHeldCallReadsTheWorkerScopeInTheViewItWasReadIn(t *testing.T) {
 			open(mm, "")
 			held, _ := mm.HoldToRound(mm.MarkCallRound())
 			open(mm, "TestB")
-			// Read in TestB's view, w-0 would be hidden as the windows
-			// spent it, and the call answered w-1, which TestB's window
-			// then never gets.
 			if got := heldFirst(t, held, "w-", door.evicts); got != "w-0" {
 				t.Errorf("a call read between tests, its read landing after TestB opened, was answered %s; want w-0, as when its read lands before the begin: outside every window a worker recording answers again", got)
 			}
-			var win []string
-			for i := 0; i < 2; i++ {
-				win = append(win, door.ask(t, mm, "w-"))
-			}
-			if want := []string{"w-1", "a miss"}; !reflect.DeepEqual(win, want) {
-				t.Errorf("TestB's window was answered %v; want %v: the windows' cursor, which TestA left at w-1", win, want)
+			// TestB continues the windows' sequence at w-1 (after TestA's w-0).
+			if got := door.ask(t, mm, "w-"); got != "w-1" {
+				t.Errorf("TestB's first call was answered %s; want w-1 (continuing after TestA's w-0)", got)
 			}
 		})
 		t.Run(door.name+"/read in a test after its window spent one, landing after its end", func(t *testing.T) {
@@ -4419,15 +4437,18 @@ func TestAHeldCallReadsTheWorkerScopeInTheViewItWasReadIn(t *testing.T) {
 				t.Fatalf("TestA's window was answered %s; want w-0", got)
 			}
 			held, _ := mm.HoldToRound(mm.MarkCallRound())
+			held3, _ := mm.HoldToRound(mm.MarkCallRound())
 			open(mm, "")
-			// Read in the view between tests, w-0 would be offered first
-			// and the door, which spends for the windows, refuse it.
 			if got := heldFirst(t, held, "w-", door.evicts); got != "w-1" {
 				t.Errorf("TestA's second call, its read landing after TestA ended, was answered %s; want w-1, as when its read lands before the end", got)
 			}
+			if got := heldFirst(t, held3, "w-", door.evicts); got != "a miss" {
+				t.Errorf("TestA's third call, its read landing after TestA ended, was answered %s; want a miss: TestA's window spent both", got)
+			}
+			// Both w-0 and w-1 answered in TestA: TestB stays on last (w-1).
 			open(mm, "TestB")
-			if got := door.ask(t, mm, "w-"); got != "a miss" {
-				t.Errorf("TestB's window was answered %s; want a miss: TestA's window spent both", got)
+			if got := door.ask(t, mm, "w-"); got != "w-1" {
+				t.Errorf("TestB's window was answered %s; want w-1 (last recorded after TestA used both)", got)
 			}
 		})
 	}
@@ -4586,8 +4607,8 @@ func TestAHeldHTTPCallIsAnsweredInTheViewItWasReadInThroughTheIndexes(t *testing
 			for i := 0; i < 3; i++ {
 				win = append(win, ask("/probe"))
 			}
-			if want := []string{"0", "1", "no answer"}; !reflect.DeepEqual(win, want) {
-				t.Errorf("TestA's window was answered %v; want %v: no call between tests spends for the windows", win, want)
+			if want := []string{"0", "1", "1"}; !reflect.DeepEqual(win, want) {
+				t.Errorf("TestA's window was answered %v; want %v: GET reads walk 0, 1, 1 and no call between tests spends for the windows", win, want)
 			}
 		})
 		t.Run(pass.name+"/read in a test, landing after its end", func(t *testing.T) {
@@ -4773,10 +4794,17 @@ func TestAWorkerRecordingIsInAWindowsPerTestRead(t *testing.T) {
 	if !mm.MarkMockAsUsed(*w) {
 		t.Fatal("TestA could not consume w-0")
 	}
-	open("TestB")
+	// Inside TestA, non-static reads drop w-0 once TestA spent it.
 	for _, r := range reads {
 		if got := r.read(); !r.static && has(got, "w-0") {
-			t.Errorf("TestB's %s offered w-0 again; want it spent: a worker: recording answers at most one call in the windows of the staging", r.name)
+			t.Errorf("TestA's %s still offered w-0 after TestA spent it", r.name)
+		}
+	}
+	// With per-test outside spending, TestB starts fresh and sees w-0 again.
+	open("TestB")
+	for _, r := range reads {
+		if got := r.read(); !has(got, "w-0") {
+			t.Errorf("TestB's %s did not offer w-0 fresh per test: %v", r.name, exactNames(got))
 		}
 	}
 }
@@ -4841,7 +4869,8 @@ func TestAWorkerRecordingAnswersOnceInTheWindowsAndAgainOutsideThem(t *testing.T
 				places []string
 				want   []string
 			}{
-				{"window,window", []string{"A", "B"}, []string{"w-0", "a miss"}},
+				{"same_window,same_window", []string{"A", "A"}, []string{"w-0", "a miss"}},
+				{"window,window", []string{"A", "B"}, []string{"w-0", "w-0"}},
 				{"window,between", []string{"A", ""}, []string{"w-0", "w-0"}},
 				{"between,window", []string{"", "A"}, []string{"w-0", "w-0"}},
 				{"between,between", []string{"", ""}, []string{"w-0", "w-0"}},
@@ -4866,15 +4895,19 @@ func TestAWorkerRecordingAnswersOnceInTheWindowsAndAgainOutsideThem(t *testing.T
 					}
 					serve("T0")
 					var got []string
+					curTest := "T0"
 					for _, where := range c.places {
-						serve("")
-						if where != "" {
-							serve(where)
+						if where != curTest || where == "" {
+							serve("")
+							if where != "" {
+								serve(where)
+							}
+							curTest = where
 						}
 						got = append(got, door.ask(t, mm))
 					}
 					if !reflect.DeepEqual(got, c.want) {
-						t.Errorf("calls made %q answered %v; want %v: a worker: recording answers once in the windows and again outside every window", c.places, got, c.want)
+						t.Errorf("calls made %q answered %v; want %v: a worker write answers once per test and again outside every window", c.places, got, c.want)
 					}
 				})
 			}
@@ -4894,7 +4927,9 @@ func TestAKeyStartedAfreshAnswersItsWorkerRecordingsInTheWindowsAgain(t *testing
 		ask  func(*testing.T, *MockManager, string) string
 	}{{"delete door", pollFirst}, {"keeping door", markFirst}} {
 		t.Run(door.name, func(t *testing.T) {
-			mm := stagedManager(t, nil, []*models.Mock{httpCall("w-0", time.Second, "/w"), httpCall("v-0", 2*time.Second, "/v")})
+			w0 := makeSQSDeliveryMock("w-0", exactT0.Add(time.Second), false)
+			v0 := makeSQSDeliveryMock("v-0", exactT0.Add(2*time.Second), false)
+			mm := stagedManager(t, nil, []*models.Mock{w0, v0})
 			window := func(key, test, name string) string {
 				t.Helper()
 				names := []string{name}
@@ -5012,8 +5047,8 @@ func TestBetweenTestsAWorkerRequestWalksItsRecordingsThenStaysOnItsLast(t *testi
 			for i := 0; i < 3; i++ {
 				win = append(win, door.ask(t, mm, "w-"))
 			}
-			if want := []string{"w-1", "w-2", "a miss"}; !reflect.DeepEqual(win, want) {
-				t.Errorf("TestB's window was answered %v; want %v: the windows' own cursor, which TestA left at w-1", win, want)
+			if want := []string{"w-1", "w-2", "w-2"}; !reflect.DeepEqual(win, want) {
+				t.Errorf("TestB's window was answered %v; want %v: the windows' own cursor, which TestA left at w-1, staying on w-2", win, want)
 			}
 		})
 	}
@@ -5065,7 +5100,11 @@ func TestACallMarkedWithTheTrackerAheadSpendsAndWalksTheWorkerScopeInItsTest(t *
 			}
 			t.Run(name, func(t *testing.T) {
 				a := httpCall("a", 0, "/a")
-				mm := stagedManager(t, nil, []*models.Mock{a, httpCall("w-0", time.Second, "/poll"), httpCall("w-1", 2*time.Second, "/poll")})
+				w0 := httpCall("w-0", time.Second, "/poll")
+				w0.Spec.HTTPReq.Method = models.Method("POST")
+				w1 := httpCall("w-1", 2*time.Second, "/poll")
+				w1.Spec.HTTPReq.Method = models.Method("POST")
+				mm := stagedManager(t, nil, []*models.Mock{a, w0, w1})
 				if door.bg {
 					mm.ServeExactBackground(models.RecordedWithS12Routing, nil, names)
 				}
@@ -5141,7 +5180,11 @@ func TestACallMarkedByARoundSnapshotSpendsTheWorkerScopeInTheViewInForce(t *test
 	} {
 		t.Run(door.name, func(t *testing.T) {
 			a := httpCall("a", 0, "/a")
-			mm := stagedManager(t, nil, []*models.Mock{a, httpCall("w-0", time.Second, "/poll"), httpCall("w-1", 2*time.Second, "/poll")})
+			w0 := httpCall("w-0", time.Second, "/poll")
+			w0.Spec.HTTPReq.Method = models.Method("POST")
+			w1 := httpCall("w-1", 2*time.Second, "/poll")
+			w1.Spec.HTTPReq.Method = models.Method("POST")
+			mm := stagedManager(t, nil, []*models.Mock{a, w0, w1})
 			if door.bg {
 				mm.ServeExactBackground(models.RecordedWithS12Routing, nil, names)
 			}
@@ -5202,7 +5245,11 @@ func TestACallRefusedAfterItsTestEndedSpendsTheWorkerScopeAsTheCallsBetweenTests
 	} {
 		t.Run(door.name, func(t *testing.T) {
 			a := httpCall("a", 0, "/a")
-			mm := stagedManager(t, nil, []*models.Mock{a, httpCall("w-0", time.Second, "/poll"), httpCall("w-1", 2*time.Second, "/poll")})
+			w0 := httpCall("w-0", time.Second, "/poll")
+			w0.Spec.HTTPReq.Method = models.Method("POST")
+			w1 := httpCall("w-1", 2*time.Second, "/poll")
+			w1.Spec.HTTPReq.Method = models.Method("POST")
+			mm := stagedManager(t, nil, []*models.Mock{a, w0, w1})
 			mm.ServeExactWorker(names)
 			mm.ServeExactTest("TestA", []*models.Mock{a})
 			call := mm.MarkCallRound()

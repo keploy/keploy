@@ -72,6 +72,7 @@ func TestATakeIsServedBeforeTheReplaysCountOfIt(t *testing.T) {
 			s.mm.ServeExactTest("T2", []*models.Mock{s.ms["next"], s.ms["next2"]})
 		}},
 		{"a spend for the staging, then a test opens", "pool", true, func(s *roundStore) {
+			s.mm.SetPoolTrails(map[string]string{"pool": "T0"})
 			s.mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
 		}, (*roundStore).inTest},
 		{"a spend for the view alone, then the next test opens", "hs", false, (*roundStore).inTest, func(s *roundStore) {
@@ -221,6 +222,7 @@ func TestATakeSpentInItsStepIsNeverUnserved(t *testing.T) {
 			s.mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
 		}},
 		{"a spend for the staging in a test", "pool", func(s *roundStore) {
+			s.ms["pool"].Spec.HTTPReq.Method = models.Method("POST")
 			s.mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
 			s.inTest()
 		}},

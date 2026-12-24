@@ -230,11 +230,13 @@ func TestAStagingGenerationIndexIsTheReadUnderRandomChanges(t *testing.T) {
 			}
 			mk := shown[rng.Intn(len(shown))]
 			consume = !mk.IsProtocolPhase() && mm.exactView() != nil
-			if v := mm.exactView(); consume && v.test == "" && v.isWorker(mk.Name) && !v.usedBetween(mk.Name) {
-				// The first call between tests to consume one of the
-				// worker scope's spends nothing, and moves it after the
-				// rest in the reads between tests (gapOrder): the
-				// generation moves, so an index is built again.
+			if v := mm.exactView(); consume && ((v.test == "" && v.isWorker(mk.Name) && !v.usedBetween(mk.Name)) ||
+				(v.test != "" && (v.isWorker(mk.Name) || (v.inBackgroundPool(mk) && mk.Kind != models.HTTP && mk.Kind != models.DNS)) && !v.usedInWindow(mk.Name))) {
+				// The first call between tests (gapOrder) or in a test window
+				// (windowUsed orderUsedLast) to consume a worker or non-HTTP/DNS
+				// background recording spends nothing across the staging and
+				// moves it after unused recordings in reads: the generation
+				// moves once per staging so cached indexes stay in sync.
 				consume = false
 			}
 			var ok bool

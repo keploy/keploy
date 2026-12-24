@@ -621,7 +621,7 @@ func (m *MockManager) spentBackgroundTo(v *exactView, windowed bool, kind models
 	}
 	var out []*models.Mock
 	for _, mk := range m.stagedOfKind(kind) {
-		if v.isBackgroundRecordingTo(mk, windowed) && v.spentBackground(mk.Name) {
+		if v.isBackgroundRecordingTo(mk, windowed) && v.spentBackgroundIn(mk.Name, windowed) {
 			out = append(out, mk)
 		}
 	}
@@ -679,7 +679,7 @@ func (m *MockManager) kindBackgroundTo(v *exactView, windowed bool, kind models.
 		if !v.isBackgroundRecordingTo(mk, windowed) {
 			continue
 		}
-		if v.spentBackground(mk.Name) {
+		if v.spentBackgroundIn(mk.Name, windowed) {
 			spent = append(spent, mk)
 		} else {
 			unused = append(unused, mk)
@@ -716,7 +716,11 @@ func (m *MockManager) SpendByKind(mk *models.Mock) bool {
 func (m *MockManager) spendByKindAt(mk *models.Mock, g *roundGuard) (spent bool, why string) {
 	why = "it is no unused background recording of the set"
 	spent = settleInForce(m, false, func(v *exactView) (bool, <-chan struct{}) {
-		if v == nil || v.bg == nil || !v.isBackgroundRecordingTo(mk, g.windowed(v)) {
+		checkView := v
+		if target := relaxationTarget(v, g); target != nil {
+			checkView = target
+		}
+		if v == nil || checkView == nil || checkView.bg == nil || !checkView.isBackgroundRecordingTo(mk, g.windowed(v)) {
 			if g != nil && v == nil {
 				why = "exact serving is off"
 			}
@@ -767,14 +771,19 @@ func (m *MockManager) spendByKindIn(v *exactView, mk *models.Mock, g *roundGuard
 // mk is a read-only curated-background mock answered inside a test window, so
 // the caller records usage without bumping kind revisions or spending mk.
 func (m *MockManager) spendByKindInWithReuse(v *exactView, mk *models.Mock, g *roundGuard) (bool, bool, <-chan struct{}) {
-	if v == nil || v.bg == nil {
+	if v == nil {
 		return false, false, nil
 	}
 	windowed := g.windowed(v)
-	if !v.isBackgroundRecordingTo(mk, windowed) {
+	target := relaxationTarget(v, g)
+	checkView := v
+	if target != nil {
+		checkView = target
+	}
+	if checkView.bg == nil || !checkView.isBackgroundRecordingTo(mk, windowed) {
 		return false, false, nil
 	}
-	if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, windowed) {
+	if ((checkView.test == "" || windowed) && checkView.spentIn(mk.Name)) || checkView.spentOutsideIn(mk.Name, windowed) {
 		return false, false, nil
 	}
 	// The view's closed check and the spend are one step, as exactConsume's.
@@ -783,7 +792,7 @@ func (m *MockManager) spendByKindInWithReuse(v *exactView, mk *models.Mock, g *r
 		v.mu.Unlock()
 		return false, false, wait
 	}
-	if v.spendsBetween(mk, windowed) {
+	if checkView.spendsBetween(mk, windowed) {
 		// Outside every window one of the worker scope's answers again
 		// (consumeBetween): it is listed spent for the next by-kind answer
 		// between tests (spentBackground), which reuses it once its kind's
@@ -795,11 +804,29 @@ func (m *MockManager) spendByKindInWithReuse(v *exactView, mk *models.Mock, g *r
 		}
 		return verdict == exactServed, false, nil
 	}
-	if v.reusableInTests(mk, windowed) {
+	if checkView.reusableInTests(mk, windowed) {
 		v.mu.Unlock()
 		return true, true, nil
 	}
-	verdict := m.consumeOutside(mk, v.spendsInTests(mk, windowed))
+	if windowed && target != nil {
+		outcome, staged, firstWindowUse := m.consumeOutsideInWindow(target, mk, checkView.spendsInTests(mk, windowed), false)
+		v.mu.Unlock()
+		if firstWindowUse {
+			m.bumpWindowOrder(mk.Kind)
+		}
+		switch outcome {
+		case outsideWindowRefused:
+			return false, false, nil
+		case outsideWindowRead:
+			return true, true, nil
+		}
+		if staged == nil {
+			staged = m.stagedRecording(mk)
+		}
+		m.takeLocked(integrations.Take{Mock: staged, How: integrations.TakeSpent, Gen: target.round, Test: target.test, ForView: outcome == outsideWindowPerTest})
+		return true, false, nil
+	}
+	verdict := m.consumeOutside(mk, false)
 	v.mu.Unlock()
 	if verdict != exactServed {
 		return false, false, nil
@@ -813,7 +840,14 @@ var _ integrations.ByKindBackground = (*MockManager)(nil)
 // spentBackground reports whether name, one of the background's recordings,
 // is spent: consumed in the view, or for the staging.
 func (v *exactView) spentBackground(name string) bool {
-	return v.spentIn(name) || v.spentOutside(name) || v.usedBetween(name)
+	return v.spentBackgroundIn(name, v.test != "")
+}
+
+// spentBackgroundIn is spentBackground evaluated for a call read in a test's
+// window (windowed) or between tests, so a held call read between tests sees
+// staging-wide outside spends even after a test opened.
+func (v *exactView) spentBackgroundIn(name string, windowed bool) bool {
+	return (windowed && v.spentIn(name)) || v.spentOutsideIn(name, windowed) || v.usedBetweenIn(name, windowed)
 }
 
 // usedBetween reports whether name, one of the worker scope's, answered a
@@ -821,7 +855,15 @@ func (v *exactView) spentBackground(name string) bool {
 // open (outsideState.between): it is no spend, and orders the gap's reads
 // alone.
 func (v *exactView) usedBetween(name string) bool {
-	return v.test == "" && v.outside != nil && v.isWorker(name) && v.outside.consumedBetween(name, v.epoch.Load())
+	return v.usedBetweenIn(name, v.test != "")
+}
+
+func (v *exactView) usedBetweenIn(name string, windowed bool) bool {
+	return !windowed && v.outside != nil && v.isWorker(name) && v.outside.consumedBetween(name, v.epoch.Load())
+}
+
+func (v *exactView) usedInWindow(name string) bool {
+	return v.test != "" && v.outside != nil && v.outside.consumedInWindow(name, v.epoch.Load())
 }
 
 // BackgroundCursor is, under the background rules, the stateful cursor of
@@ -901,18 +943,32 @@ var _ integrations.BackgroundCursor = (*MockManager)(nil)
 // It is under the key of the pool view installed last, as the calls between
 // tests are, so a test process claimed again (RestartExactKey) starts it
 // over and two keys' windows never share a sequence.
-type windowsCursor struct{ m *MockManager }
+type windowsCursor struct {
+	m *MockManager
+	v *exactView
+}
 
 // windowsCursorTag sets the windows' cursors apart from the calls between
 // tests' under one pool key; no request key begins with a NUL.
 const windowsCursorTag = "\x00windows\x00"
 
+func (c windowsCursor) slot(key string) cursorSlot {
+	if c.v != nil && c.v.test != "" {
+		pk := c.v.poolKey
+		if pk == "" {
+			pk = models.PoolKeyNone
+		}
+		return cursorSlot{key: pk + "\x00" + windowsCursorTag + key}
+	}
+	return cursorSlot{key: c.m.backgroundCursorKey(windowsCursorTag + key)}
+}
+
 func (c windowsCursor) MockCursorIndex(key string, n int) int {
-	return c.m.cursorIndexAt(cursorSlot{key: c.m.backgroundCursorKey(windowsCursorTag + key)}, n)
+	return c.m.cursorIndexAt(c.slot(key), n)
 }
 
 func (c windowsCursor) AdvanceMockCursor(key string, servedIdx, n int) {
-	c.m.advanceCursorAt(cursorSlot{key: c.m.backgroundCursorKey(windowsCursorTag + key)}, servedIdx, n)
+	c.m.advanceCursorAt(c.slot(key), servedIdx, n)
 }
 
 // learns reports whether the running set's learn step is on: the session is

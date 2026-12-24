@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -880,6 +881,14 @@ type outsideState struct {
 	// The windows never read it (inTests is theirs).
 	between  sync.Map
 	betweenN atomic.Int64
+	// windowUsed holds the names of start-up and worker recordings that
+	// answered inside any test window of this staging, and windowUsedN counts
+	// them. For kinds without a stateful cursor (such as MySQL and Mongo),
+	// orderUsedLast places recordings no test window has used yet first and
+	// used ones last (latest placed first), so multiple equal recordings walk
+	// r1, r2, ..., rN across tests and within a test and stay on rN.
+	windowUsed  sync.Map
+	windowUsedN atomic.Int64
 	// keptBetween holds the names of non-worker pool recordings answered through
 	// a keeping door (MarkMockAsUsed / UpdateUnFilteredMock) outside any test,
 	// and keptBetweenN counts them. Unlike between (which reorders
@@ -1150,6 +1159,9 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			st.deliveryUsed.Delete(n)
 			if _, was := st.between.LoadAndDelete(n); was {
 				st.betweenN.Add(-1)
+			}
+			if _, was := st.windowUsed.LoadAndDelete(n); was {
+				st.windowUsedN.Add(-1)
 			}
 			if _, was := st.keptBetween.LoadAndDelete(n); was {
 				st.keptBetweenN.Add(-1)
@@ -1491,6 +1503,20 @@ func (o *outsideAnswers) anyBetween(epoch uint64) bool {
 	return st != nil && st.epoch == epoch && st.betweenN.Load() > 0
 }
 
+func (o *outsideAnswers) consumedInWindow(name string, epoch uint64) bool {
+	st := o.cur.Load()
+	if st == nil || st.epoch != epoch || st.windowUsedN.Load() == 0 {
+		return false
+	}
+	_, ok := st.windowUsed.Load(name)
+	return ok
+}
+
+func (o *outsideAnswers) anyWindowUsed(epoch uint64) bool {
+	st := o.cur.Load()
+	return st != nil && st.epoch == epoch && st.windowUsedN.Load() > 0
+}
+
 func (o *outsideAnswers) consumedOutsidePool(name string, epoch uint64) bool {
 	st := o.cur.Load()
 	if st == nil || st.epoch != epoch {
@@ -1523,16 +1549,37 @@ func (v *exactView) outsidePoolOrder(in []*models.Mock) []*models.Mock {
 }
 
 func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models.Mock {
-	if v.test != "" || v.outside == nil || len(in) < 2 {
+	if v.outside == nil || len(in) < 2 {
 		return in
 	}
 	e := v.epoch.Load()
-	if includeKept {
+	var isUsedFn func(mk *models.Mock) bool
+	if v.test != "" {
+		if !v.outside.anyWindowUsed(e) {
+			return in
+		}
+		// Non-owned recordings that already answered in any test window of
+		// this staging (st.windowUsed) move after unused ones (latest placed
+		// first), so start-up/worker sequences walk r1, r2, ..., rN across
+		// tests and within a test and then stay on rN. Only worker recordings
+		// and non-HTTP/DNS kinds are tracked in st.windowUsed, keeping HTTP
+		// background-pool SharedGeneration flat.
+		isUsedFn = func(mk *models.Mock) bool {
+			if _, own := v.index[mk.Name]; own {
+				return false
+			}
+			return v.outside.consumedInWindow(mk.Name, e)
+		}
+	} else if includeKept {
 		if !v.outside.anyOutsidePoolUsed(e) {
 			return in
 		}
-	} else if !v.outside.anyBetween(e) {
-		return in
+		isUsedFn = func(mk *models.Mock) bool { return v.outside.consumedOutsidePool(mk.Name, e) }
+	} else {
+		if !v.outside.anyBetween(e) {
+			return in
+		}
+		isUsedFn = func(mk *models.Mock) bool { return v.outside.consumedBetween(mk.Name, e) }
 	}
 	type usedEntry struct {
 		mk      *models.Mock
@@ -1541,17 +1588,9 @@ func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models
 	var rest []*models.Mock
 	var used []usedEntry
 	for idx, mk := range in {
-		if mk != nil {
-			var isUsed bool
-			if includeKept {
-				isUsed = v.outside.consumedOutsidePool(mk.Name, e)
-			} else {
-				isUsed = v.outside.consumedBetween(mk.Name, e)
-			}
-			if isUsed {
-				used = append(used, usedEntry{mk: mk, origIdx: idx})
-				continue
-			}
+		if mk != nil && isUsedFn(mk) {
+			used = append(used, usedEntry{mk: mk, origIdx: idx})
+			continue
 		}
 		rest = append(rest, mk)
 	}
@@ -1582,12 +1621,344 @@ func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models
 	return rest
 }
 
-// spendsInTests reports whether a consume of mk settled in v spends it for
-// the windows of the staging only: mk is one of the worker scope's, not a
-// reusable read-only curated mock (isReusableWorkerMock), not protocol-phase,
-// and the consume is a window's (windowed: its call was read in a test's view,
-// roundGuard.windowed). Outside every test the worker scope answers again
-// (spendsBetween, consumeBetween).
+// outsideWindowOutcome classifies how a start-up or worker recording settles
+// when consumed inside a test window.
+type outsideWindowOutcome uint8
+
+const (
+	outsideWindowRefused outsideWindowOutcome = iota
+	// outsideWindowStaging spent the recording staging-wide (message delivery,
+	// answersOnce trail/once series, declared pool series, or skipped read).
+	outsideWindowStaging
+	// outsideWindowPerTest spent the recording once for the open test's view
+	// (start-up/worker write or non-read, e.g. POST token refresh).
+	outsideWindowPerTest
+	// outsideWindowRead served a read-only start-up/worker recording without
+	// spending it, so repeated equal reads in the same test and later tests
+	// continue to answer.
+	outsideWindowRead
+)
+
+// isOutsideReadMock reports whether a start-up or worker recording mk is a
+// read-only call whose answer may be served more than once within the same
+// test window. Deliveries, registered write kinds,
+// mutating operations, and unrecognized shapes fail closed (return false, so
+// the recording answers at most once per test).
+func isOutsideReadMock(mk *models.Mock) bool {
+	if mk == nil || models.IsMessageDelivery(mk) {
+		return false
+	}
+	if _, isWrite := models.WriteKindOf(mk); isWrite {
+		return false
+	}
+	if models.IsCuratedReadOnlyMock(mk) {
+		return true
+	}
+	switch mk.Kind {
+	case models.HTTP:
+		if mk.Spec.HTTPReq == nil {
+			return false
+		}
+		method := strings.ToUpper(strings.TrimSpace(string(mk.Spec.HTTPReq.Method)))
+		switch method {
+		case "GET", "HEAD", "OPTIONS":
+			return true
+		}
+		if models.HTTPStoreReads(mk.Spec.HTTPReq) {
+			return true
+		}
+		return method == "POST" && isGraphQLReadBody(mk.Spec.HTTPReq.Body)
+	case models.HTTP2:
+		if mk.Spec.HTTP2Req == nil {
+			return false
+		}
+		switch strings.ToUpper(strings.TrimSpace(string(mk.Spec.HTTP2Req.Method))) {
+		case "GET", "HEAD", "OPTIONS":
+			return true
+		}
+		return false
+	case models.PostgresV3:
+		return mk.Spec.PostgresV3 != nil &&
+			mk.Spec.PostgresV3.Type == models.PostgresV3TypeQuery &&
+			mk.Spec.PostgresV3.Query != nil &&
+			strings.EqualFold(strings.TrimSpace(mk.Spec.PostgresV3.Query.Class), "read")
+	case models.MySQL, models.Mongo:
+		_, ok := models.ReadThroughRequestKey(mk)
+		return ok
+	default:
+		return false
+	}
+}
+
+// isGraphQLReadBody reports whether an HTTP POST body is a single GraphQL
+// query document (and not a mutation, subscription, batch, or unrecognized
+// operation). Unparseable or ambiguous documents fail closed (return false).
+func isGraphQLReadBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if len(trimmed) < 10 || trimmed[0] != '{' || !strings.Contains(trimmed, `"query"`) {
+		return false
+	}
+	var payload struct {
+		Query         string `json:"query"`
+		OperationName string `json:"operationName"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return false
+	}
+	q := payload.Query
+	if strings.TrimSpace(q) == "" {
+		return false
+	}
+	return isGraphQLReadDocument(q, strings.TrimSpace(payload.OperationName))
+}
+
+// isGraphQLReadDocument scans top-level operation definitions of a GraphQL
+// query string q. It returns true only when the selected operation (or every
+// operation when opName is empty) is a query (or anonymous shorthand { ... }).
+func isGraphQLReadDocument(q, opName string) bool {
+	i, n := 0, len(q)
+	skipIgnored := func() {
+		for i < n {
+			c := q[i]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' {
+				i++
+				continue
+			}
+			if c == '#' {
+				for i < n && q[i] != '\n' && q[i] != '\r' {
+					i++
+				}
+				continue
+			}
+			break
+		}
+	}
+	skipString := func() bool {
+		if i+2 < n && q[i] == '"' && q[i+1] == '"' && q[i+2] == '"' {
+			i += 3
+			for i+2 < n {
+				if q[i] == '\\' && i+3 < n && q[i+1] == '"' && q[i+2] == '"' && q[i+3] == '"' {
+					i += 4
+					continue
+				}
+				if q[i] == '"' && q[i+1] == '"' && q[i+2] == '"' {
+					i += 3
+					return true
+				}
+				i++
+			}
+			return false
+		}
+		i++ // opening '"'
+		for i < n {
+			if q[i] == '\\' {
+				i += 2
+				continue
+			}
+			if q[i] == '"' {
+				i++
+				return true
+			}
+			i++
+		}
+		return false
+	}
+	skipBalanced := func(open, closeCh byte) bool {
+		if i >= n || q[i] != open {
+			return false
+		}
+		depth := 0
+		for i < n {
+			switch q[i] {
+			case '#':
+				for i < n && q[i] != '\n' && q[i] != '\r' {
+					i++
+				}
+			case '"':
+				if !skipString() {
+					return false
+				}
+			case open:
+				depth++
+				i++
+			case closeCh:
+				depth--
+				i++
+				if depth == 0 {
+					return true
+				}
+			default:
+				i++
+			}
+		}
+		return false
+	}
+	readIdent := func() string {
+		start := i
+		for i < n {
+			c := q[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+				i++
+				continue
+			}
+			break
+		}
+		return q[start:i]
+	}
+
+	var sawQuery, sawNonRead, matchedQuery, matchedNonRead bool
+	for {
+		skipIgnored()
+		if i >= n {
+			break
+		}
+		if q[i] == '{' {
+			// Anonymous query shorthand.
+			if opName != "" {
+				return false
+			}
+			if !skipBalanced('{', '}') {
+				return false
+			}
+			sawQuery = true
+			continue
+		}
+		kw := readIdent()
+		switch kw {
+		case "fragment":
+			// Skip until the fragment's selection set '{ ... }'.
+			for i < n && q[i] != '{' {
+				skipIgnored()
+				if i < n && q[i] == '"' {
+					if !skipString() {
+						return false
+					}
+				} else if i < n && q[i] != '{' {
+					i++
+				}
+			}
+			if !skipBalanced('{', '}') {
+				return false
+			}
+		case "query", "mutation", "subscription":
+			skipIgnored()
+			name := ""
+			if i < n && q[i] != '(' && q[i] != '{' && q[i] != '@' {
+				name = readIdent()
+			}
+			// Advance past optional variable definitions '(...)' and directives '@...' to '{'.
+			for i < n && q[i] != '{' {
+				skipIgnored()
+				if i >= n {
+					return false
+				}
+				switch q[i] {
+				case '(':
+					if !skipBalanced('(', ')') {
+						return false
+					}
+				case '"':
+					if !skipString() {
+						return false
+					}
+				case '{':
+				default:
+					i++
+				}
+			}
+			if !skipBalanced('{', '}') {
+				return false
+			}
+			isQuery := kw == "query"
+			if isQuery {
+				sawQuery = true
+				if opName != "" && name == opName {
+					matchedQuery = true
+				}
+			} else {
+				sawNonRead = true
+				if opName != "" && name == opName {
+					matchedNonRead = true
+				}
+			}
+		default:
+			return false
+		}
+	}
+	if opName != "" {
+		return matchedQuery && !matchedNonRead
+	}
+	return sawQuery && !sawNonRead
+}
+
+// consumeOutsideInWindow settles an in-test consume of a start-up or worker
+// recording mk against target (the test view in which the call was read).
+// Message deliveries, answersOnce recordings, declared pool series, and
+// skipped-test reads stay staging-wide via consumeOutsideOpt; read-only
+// start-up/worker recordings answer repeatedly without spending; writes and
+// other non-read recordings (such as POST token refreshes) spend once per
+// test in target.spent so later tests and concurrent tests each receive their
+// own fresh answer while a second equal write in the same test is refused.
+func (m *MockManager) consumeOutsideInWindow(target *exactView, mk *models.Mock, worker, allowReadReuse bool) (outsideWindowOutcome, *models.Mock, bool) {
+	if target == nil || mk == nil {
+		return outsideWindowRefused, nil, false
+	}
+	st := m.outsideNow()
+	if st == nil {
+		return outsideWindowRefused, nil, false
+	}
+	staged := m.resolveOutsideStaged(st, mk)
+	if staged == nil || staged.Kind != mk.Kind || !staged.Spec.ReqTimestampMock.Equal(mk.Spec.ReqTimestampMock) ||
+		!staged.Spec.ResTimestampMock.Equal(mk.Spec.ResTimestampMock) {
+		return outsideWindowRefused, nil, false
+	}
+	series := m.exact.poolSeries.Load()
+	trails := m.exact.poolTrails.Load()
+	once := answersOnceIn(trails, series, mk.Name)
+	deliv := !series.has(mk.Name) && (models.IsMessageDelivery(staged) || models.IsMessageDelivery(mk))
+	if once || deliv || (worker && (series.has(mk.Name) || target.isSkippedRead(mk.Name))) {
+		if m.consumeOutsideOpt(mk, worker, restoreDoorNone) != exactServed {
+			return outsideWindowRefused, nil, false
+		}
+		return outsideWindowStaging, staged, false
+	}
+	if outsideSpent(st, series, trails, mk.Name, true, true) {
+		return outsideWindowRefused, nil, false
+	}
+	trackOrder := worker || (staged.Kind != models.HTTP && staged.Kind != models.DNS)
+	if allowReadReuse && isOutsideReadMock(staged) {
+		firstWindowUse := false
+		if trackOrder {
+			_, was := st.windowUsed.LoadOrStore(mk.Name, true)
+			if !was {
+				st.windowUsedN.Add(1)
+				firstWindowUse = true
+			}
+		}
+		return outsideWindowRead, staged, firstWindowUse
+	}
+	if _, dup := target.spent.LoadOrStore(mk.Name, true); dup {
+		return outsideWindowRefused, nil, false
+	}
+	firstWindowUse := false
+	if trackOrder {
+		_, was := st.windowUsed.LoadOrStore(mk.Name, true)
+		if !was {
+			st.windowUsedN.Add(1)
+			firstWindowUse = true
+		}
+	}
+	return outsideWindowPerTest, staged, firstWindowUse
+}
+
+// spendsInTests reports whether a consume of mk settled in v belongs to the
+// worker scope inside a test window (windowed: its call was read in a test's
+// view, roundGuard.windowed), excluding reusable curated/rule worker mocks
+// (isReusableWorkerMock) and protocol-phase recordings. Outside every test
+// the worker scope answers again (spendsBetween, consumeBetween). Inside a
+// test window, consumeOutsideInWindow keeps deliveries, answersOnce, pool
+// series, and skipped reads staging-wide, serves read-only recordings
+// repeatedly, and spends writes/non-reads once per test view.
 func (v *exactView) spendsInTests(mk *models.Mock, windowed bool) bool {
 	return windowed && v.isWorker(mk.Name) && !v.isReusableWorkerMock(mk) && !mk.IsProtocolPhase()
 }
@@ -3534,6 +3905,10 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		if last := m.exact.lastPool.Load(); last == nil || !maps.Equal(last.names, v.pool) {
 			m.exact.lastPool.Store(&poolSlice{names: v.pool})
 		}
+	} else if v.poolKey == "" {
+		if p := m.exact.poolCursor.Load(); p != nil {
+			v.poolKey = *p
+		}
 	}
 	// A pool view carries the slice the tests after it show too: it shows
 	// none of it in a test's way (sharesRest reads it in a test alone), but
@@ -4289,7 +4664,7 @@ func (v *exactView) showsTo(mk *models.Mock, windowed bool) bool {
 	if mk == nil {
 		return false
 	}
-	return !v.spentIn(mk.Name) && !v.spentOutsideIn(mk.Name, windowed) && v.showsStaticTo(mk, windowed)
+	return !((v.test == "" || windowed) && v.spentIn(mk.Name)) && !v.spentOutsideIn(mk.Name, windowed) && v.showsStaticTo(mk, windowed)
 }
 
 // inBackgroundPool reports whether mk, consumed in an open test, is one of
@@ -4383,7 +4758,7 @@ func (v *exactView) spentOutsideIn(name string, windowed bool) bool {
 	if v.trails != nil {
 		trails = v.trails.Load()
 	}
-	return outsideSpent(st, series, trails, name, v.isWorker(name), windowed)
+	return outsideSpent(st, series, trails, name, v.isWorker(name) || (windowed && v.bg.inPool(name)), windowed)
 }
 
 var _ integrations.StagingGenerations = (*MockManager)(nil)
@@ -5502,7 +5877,11 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 		sameEpochOutside := v != nil && v.test == "" && !g.windowed(v) && mk != nil && !mk.IsProtocolPhase() &&
 			((retried && (epochAtEntry == 0 || m.stagingEpoch.Load() == epochAtEntry)) ||
 				(epochAtEntry != 0 && m.stagingEpoch.Load() == epochAtEntry))
-		if v != nil && mk != nil && (openAtStop || evicts || sameEpochOutside || (v.atAppStart && v.isBootOffered(mk.Name)) || v.spendsInTests(mk, g.windowed(v)) || v.spendsBetween(mk, g.windowed(v)) || v.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
+		checkView := v
+		if target := relaxationTarget(v, g); target != nil {
+			checkView = target
+		}
+		if v != nil && mk != nil && (openAtStop || evicts || sameEpochOutside || (v.atAppStart && v.isBootOffered(mk.Name)) || checkView.spendsInTests(mk, g.windowed(v)) || checkView.spendsBetween(mk, g.windowed(v)) || checkView.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
 			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.ExactMatching() && m.exact.learnEnded.Load()) {
 				// What a spend reads (consumeOutside), and the staged
 				// recording its take names (stagedRecording), before the
@@ -5734,31 +6113,26 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		return exactServed, nil, func() { m.recordReadThroughHit(mk, false, relaxed, rtTest) }
 	}
 	windowed := g.windowed(v)
-	if !v.showsTo(mk, windowed) && !(!windowed && m.bootStagedVisible(v, mk)) {
+	target := relaxationTarget(v, g)
+	checkView := v
+	if target != nil {
+		checkView = target
+	}
+	if !checkView.showsTo(mk, windowed) && !(!windowed && m.bootStagedVisible(v, mk)) {
 		return exactRefused, nil, nil
 	}
-	// In a test's window one of the worker scope's answers at most one
-	// request in the windows of the staging, as a test's own mock does in
-	// its test, through whichever door a parser consumes it: a parser that
-	// keeps a session mock it serves (HTTP's MarkMockAsUsed) spends it too.
-	// Outside every test it answers again (above). One of the pool's under the background
-	// rules answers at most one request in the staging, in a test or between
-	// tests, through any door: a parser that consumes only through a door
-	// that never evicts (MarkMockAsUsed: enterprise Redis and Aerospike;
-	// UpdateUnFilteredMock: keploy's Generic) would else have one pool
-	// recording answer every identical call of the set. That spend is the
-	// pool's alone: the replay stages the worker scope apart from the pool
-	// (models.ExactServing.Worker), so a call the app makes more often
-	// between tests when replay is slower never spends a worker: recording
-	// a later test's window needs.
-	// Outside every window one of the worker scope's answers again, through
-	// any door (consumeBetween): a call read with no test open spends
-	// nothing, whatever view is in force as it settles, and only orders the
-	// next gap reads (gapOrder). A door that keeps the recording passes to
-	// its tier as before; a delete door's is served without leaving the
-	// tree. Either way the revisions move, so a parser that indexes what it
-	// read (Postgres's pool index) reads it again for the next call.
-	if v.spendsBetween(mk, windowed) {
+	// Outside every test window, a worker-scope recording answers again through
+	// any door (consumeBetween): a call read with no test open spends nothing,
+	// whatever view is in force as it settles, and only orders the next gap
+	// reads (gapOrder). Inside a test window, start-up and worker recordings
+	// follow per-test outside spending (consumeOutsideInWindow): message deliveries,
+	// answersOnce recordings, declared pool series, and skipped-test reads
+	// remain staging-wide; read-only recordings answer repeatedly within the
+	// test and across tests; writes and other non-reads (e.g. POST token
+	// refresh) answer once per test view (target.spent) so later tests and
+	// concurrent tests each get a fresh answer while a second equal write in
+	// the same test is refused.
+	if checkView.spendsBetween(mk, windowed) {
 		v.mu.Lock()
 		if wait := v.closedWait(); wait != nil {
 			v.mu.Unlock()
@@ -5779,7 +6153,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			}
 		}
 	}
-	if v.reusableInTests(mk, windowed) {
+	if checkView.reusableInTests(mk, windowed) {
 		v.mu.Lock()
 		if wait := v.closedWait(); wait != nil {
 			v.mu.Unlock()
@@ -5789,7 +6163,6 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		if !evicts {
 			return exactPass, nil, nil
 		}
-		target := relaxationTarget(v, g)
 		relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
 		if relaxed {
 			target.piiMaskedServed.Store(true)
@@ -5797,9 +6170,10 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		reusableTest := piiRelaxedTestName(relaxed, target)
 		return exactServed, nil, func() { m.noteExactReusableUsedRelaxed(mk, relaxed, reusableTest) }
 	}
-	worker := v.spendsInTests(mk, windowed)
+	worker := checkView.spendsInTests(mk, windowed)
+	inBgPool := checkView.inBackgroundPool(mk)
 	bootDelivery := v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk)
-	if !evicts && !worker && !v.spendsAsPool(mk) && !bootDelivery {
+	if !evicts && !worker && !checkView.spendsAsPool(mk) && !bootDelivery {
 		if v.test == "" && !windowed && !mk.IsProtocolPhase() {
 			v.mu.Lock()
 			if wait := v.closedWait(); wait != nil {
@@ -5837,21 +6211,77 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		}
 		return exactPass, nil, nil
 	}
+	if windowed && target != nil && (worker || inBgPool) && !mk.IsProtocolPhase() {
+		v.mu.Lock()
+		if wait := v.closedWait(); wait != nil {
+			v.mu.Unlock()
+			return exactRefused, wait, nil
+		}
+		outcome, staged, firstWindowUse := m.consumeOutsideInWindow(target, mk, worker, true)
+		skipped := outcome == outsideWindowStaging && target.isSkippedRead(mk.Name)
+		if skipped && target == v {
+			v.skippedSpent = append(v.skippedSpent, mk)
+		}
+		v.mu.Unlock()
+		if skipped && target != v {
+			target.mu.Lock()
+			target.skippedSpent = append(target.skippedSpent, mk)
+			target.mu.Unlock()
+		}
+		bumpOrder := firstWindowUse
+		switch outcome {
+		case outsideWindowRefused:
+			return exactRefused, nil, nil
+		case outsideWindowRead:
+			if !evicts {
+				if bumpOrder {
+					return exactPass, nil, func() { m.bumpWindowOrder(mk.Kind) }
+				}
+				return exactPass, nil, nil
+			}
+			relaxed := forcePII || m.isPIIMaskedAnswer(target, mk)
+			if relaxed {
+				target.piiMaskedServed.Store(true)
+			}
+			readTest := piiRelaxedTestName(relaxed, target)
+			return exactServed, nil, func() {
+				m.noteExactReusableUsedRelaxed(mk, relaxed, readTest)
+				if bumpOrder {
+					m.bumpWindowOrder(mk.Kind)
+				}
+			}
+		}
+		if staged == nil {
+			staged = m.stagedRecording(mk)
+		}
+		m.takeLocked(integrations.Take{Mock: staged, How: integrations.TakeSpent, Gen: target.round, Test: target.test, ForView: outcome == outsideWindowPerTest})
+		background := models.RepeatBackgroundPool
+		if worker {
+			background = models.RepeatBackgroundWorker
+		}
+		relaxed := forcePII || m.isPIIMaskedAnswer(target, mk)
+		if relaxed {
+			target.piiMaskedServed.Store(true)
+		}
+		bgTest := piiRelaxedTestName(relaxed, target)
+		return exactServed, nil, func() {
+			m.noteExactSpentRelaxed(mk, relaxed, bgTest)
+			if bumpOrder {
+				m.bumpWindowOrder(mk.Kind)
+			}
+			if skipped {
+				m.noteSkippedReadSpent(mk)
+				return
+			}
+			m.noteBackgroundSpent(mk, background)
+		}
+	}
 	// A data-plane recording consumed through a delete door with no test
-	// open is spent for the staging: it answers at most one request in the
-	// set. So is a message delivery, or one of the pool's under the background
-	// rules, in a test or between tests, through any door: the background is
-	// the set's, whoever's call it answers. Keeping doors (MarkMockAsUsed /
-	// UpdateUnFilteredMock) on ordinary recordings outside tests are handled
-	// above via checkOutsideKeeping so they never refuse and repeat the last
-	// answer once all copies have been used. One of the worker scope's a test
-	// consumes is spent for the windows of the staging (consumeOutside's
-	// inTest). Which of the two a worker-scope consume is follows the view its
-	// call was read in (windowed), not the one in force as it settles: a call
-	// read between tests whose commit lands after the next test opened is still
-	// one of the calls between tests (spendsBetween), and a test's call that
-	// commits after its end is still the window's.
-	if (v.test == "" || worker || v.spendsBetween(mk, windowed) || v.inBackgroundPool(mk)) && !mk.IsProtocolPhase() {
+	// open (or a background-pool recording read between tests that settles
+	// after the next test opened) is spent for the staging: it answers at
+	// most one request in the set (unless restored as startup-band at the
+	// next staging boundary).
+	if (v.test == "" || (!windowed && v.inBackgroundPool(mk))) && !mk.IsProtocolPhase() {
 		// The view's closed check and the spend are one step: no begin or
 		// end lands between them.
 		v.mu.Lock()
@@ -5860,50 +6290,18 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			return exactRefused, wait, nil
 		}
 		outsideDoor := restoreDoorNone
-		if v.test == "" && !windowed && !v.spendsAsPool(mk) {
+		if !windowed && !v.spendsAsPool(mk) {
 			outsideDoor = door
 		}
-		verdict := m.consumeOutsideOpt(mk, worker, outsideDoor)
-		// A skipped test's read the open test's call spent is a call of
-		// that test's its own recordings do not count: its extra-call miss
-		// counts it (SkippedReadsAnswered). A skipped read is one of the
-		// worker scope's, so it is spent here only by a call read in a
-		// test's window (one read between tests spends nothing, above); a
-		// pool view's list, a call in flight as its test ended, is read by
-		// no one.
-		skipped := verdict == exactServed && v.isSkippedRead(mk.Name)
-		if skipped {
-			v.skippedSpent = append(v.skippedSpent, mk)
-		}
+		verdict := m.consumeOutsideOpt(mk, false, outsideDoor)
 		v.mu.Unlock()
 		if verdict != exactServed {
 			return verdict, nil, nil
 		}
 		m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test})
-		// The spend is the background's: one of the worker scope's for the
-		// windows, else one of the pool's for the staging. A later identical
-		// call it no longer answers names it (noteBackgroundSpent). A
-		// skipped test's read is no background's: it is spent as that
-		// test's recording, and a later identical call, one past what the
-		// test recorded, stays the miss of the test that made it
-		// (noteSkippedReadSpent).
-		background := models.RepeatBackgroundPool
-		if worker {
-			background = models.RepeatBackgroundWorker
-		}
-		target := relaxationTarget(v, g)
-		relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
-		if relaxed {
-			target.piiMaskedServed.Store(true)
-		}
-		bgTest := piiRelaxedTestName(relaxed, target)
 		return verdict, nil, func() {
-			m.noteExactSpentRelaxed(mk, relaxed, bgTest)
-			if skipped {
-				m.noteSkippedReadSpent(mk)
-				return
-			}
-			m.noteBackgroundSpent(mk, background)
+			m.noteExactSpentRelaxed(mk, false, "")
+			m.noteBackgroundSpent(mk, models.RepeatBackgroundPool)
 		}
 	}
 	v.mu.Lock()
@@ -5917,7 +6315,6 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 	}
 	v.mu.Unlock()
 	m.takeLocked(integrations.Take{Mock: m.stagedRecording(mk), How: integrations.TakeSpent, Gen: v.round, Test: v.test, ForView: true})
-	target := relaxationTarget(v, g)
 	relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
 	if relaxed {
 		target.piiMaskedServed.Store(true)
@@ -6234,7 +6631,7 @@ func (m *MockManager) sequenceViewOf(v *exactView) integrations.SequenceView {
 	sv := integrations.SequenceView{Cursor: viewCursor{m: m, v: v}, Test: v.test, Start: v.winStart, End: v.winEnd}
 	if v.test != "" && len(v.worker) > 0 {
 		sv.Worker = func(mk *models.Mock) bool { return mk != nil && !mk.IsProtocolPhase() && v.isWorker(mk.Name) }
-		sv.Between = windowsCursor{m: m}
+		sv.Between = windowsCursor{m: m, v: v}
 	}
 	if v.declared != nil && len(v.declared.names) > 0 {
 		sv.Declared = func(mk *models.Mock) bool { return mk != nil && !mk.IsProtocolPhase() && v.declaredInPool(mk) }

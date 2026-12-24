@@ -1312,6 +1312,68 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 	return p
 }
 
+// promoteSyncStartupPool promotes unowned pre-first-test start-up recordings
+// from p.pool into p.worker (with Optional: true) for sets using explicit
+// test mappings (such as recordings made with --sync) without background
+// rules. Without this promotion, sharesRestTo hides pool entries inside test
+// windows, refusing boot calls (such as POST /oauth/token or GET /config)
+// that tests repeat during replay.
+func (p *exactPlan) promoteSyncStartupPool(firstTestStart time.Time, startupNames []string, excluded map[string]bool, stored ...[]*models.Mock) {
+	if p == nil || len(p.pool) == 0 {
+		return
+	}
+	var startupSet map[string]bool
+	if len(startupNames) > 0 {
+		startupSet = make(map[string]bool, len(startupNames))
+		for _, n := range startupNames {
+			if n != "" {
+				startupSet[n] = true
+			}
+		}
+	}
+	if firstTestStart.IsZero() && len(startupSet) == 0 {
+		return
+	}
+	byName := make(map[string]*models.Mock)
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk != nil && mk.Name != "" {
+				if _, seen := byName[mk.Name]; !seen {
+					byName[mk.Name] = mk
+				}
+			}
+		}
+	}
+	keptPool := make([]string, 0, len(p.pool))
+	for _, name := range p.pool {
+		mk := byName[name]
+		if mk == nil || mk.OutsideTestScopes() || excluded[name] || mk.IsAsync() || mk.DeclaredSessionCall() {
+			keptPool = append(keptPool, name)
+			continue
+		}
+		place := models.PlaceOf(mk)
+		isBoot := startupSet[name] || (!firstTestStart.IsZero() && !place.IsZero() && place.Before(firstTestStart))
+		if !isBoot {
+			keptPool = append(keptPool, name)
+			continue
+		}
+		p.worker = append(p.worker, models.MockEntry{
+			Name:     name,
+			Kind:     string(mk.Kind),
+			Optional: true,
+		})
+		if p.workerSet == nil {
+			p.workerSet = make(map[string]struct{})
+		}
+		p.workerSet[name] = struct{}{}
+		if p.optional == nil {
+			p.optional = make(map[string]bool)
+		}
+		p.optional[name] = true
+	}
+	p.pool = keptPool
+}
+
 // endLearning ends the set's learn step on the agent from the plan's next
 // filter on (models.MockFilterParams.LearnEnded): a retry cycle of record's
 // full round runs the passing test cases again out of their recorded order,

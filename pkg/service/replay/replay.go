@@ -3314,6 +3314,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+			if !s12Background && !fromWindows {
+				r.exact.promoteSyncStartupPool(firstRecordedTestStart(testCases), startupMockNames, passThroughMockNames, filtered, unfiltered)
+			}
 			r.exact.noteAhead(servingMappings, testCases)
 			r.exact.noteWindowOverlaps(testCases, filtered, unfiltered)
 			r.exact.order, r.exact.mainPass = passOrder(testCases)
