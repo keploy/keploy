@@ -73,9 +73,10 @@ type testSpan struct {
 // ("" when the run began no such set) and the attempt index into spans (-1
 // when no earlier set was recorded).
 type earlierSetCall struct {
-	set        string
-	attemptIdx int
-	call       models.UnmatchedCall
+	set          string
+	attemptIdx   int
+	call         models.UnmatchedCall
+	defaultFails bool
 }
 
 // begin notes that the run now reads set's calls, at the set's staging
@@ -91,14 +92,22 @@ func (e *earlierSetCalls) begin(set string) {
 	e.sets = append(e.sets, set)
 	e.spans = append(e.spans, map[string]testSpan{})
 	e.plans = append(e.plans, earlierSetPlan{})
+	// Keep plans only for the set that ended last (index len-2); clear older
+	// sets so memory stays O(1) across multi-set runs (an older call = notice).
+	for j := 0; j < len(e.plans)-2; j++ {
+		e.plans[j] = earlierSetPlan{}
+	}
 	e.running = set
 	e.mu.Unlock()
 }
 
 // noteSetPlan records the exact plan, consumed mocks, and display lookup for
-// the set attempt begun last. When a set had no plan or its consumed mocks
-// could not be read cleanly, callers leave the entry empty so default-mode
-// earlier-set calls from that set stay notice-only.
+// the set attempt begun last, releasing any earlier set's plan so at most one
+// set's plan is held at a time. Callers pass an exclusive per-set lookup map
+// no longer written after the set ends, so lookup is referenced directly
+// without cloning. When a set had no plan or its consumed mocks could not be
+// read cleanly, callers leave the entry empty so default-mode earlier-set calls
+// from that set stay notice-only.
 func (e *earlierSetCalls) noteSetPlan(set string, plan *exactPlan, consumed map[string]models.MockState, lookup map[string]mockDisplayInfo) {
 	if plan == nil {
 		return
@@ -106,10 +115,13 @@ func (e *earlierSetCalls) noteSetPlan(set string, plan *exactPlan, consumed map[
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if i := len(e.sets) - 1; i >= 0 && e.sets[i] == set {
+		for j := 0; j < i; j++ {
+			e.plans[j] = earlierSetPlan{}
+		}
 		e.plans[i] = earlierSetPlan{
 			plan:     plan,
 			consumed: maps.Clone(consumed),
-			lookup:   maps.Clone(lookup),
+			lookup:   lookup,
 		}
 	}
 }
@@ -163,7 +175,9 @@ func (e *earlierSetCalls) take(read []models.UnmatchedCall) (rest []models.Unmat
 			}
 			c.MadeAfter, c.MadeBefore = placeByTime(c.At, spans)
 		}
-		taken = append(taken, earlierSetCall{set: set, attemptIdx: i, call: c})
+		ec := earlierSetCall{set: set, attemptIdx: i, call: c}
+		ec.defaultFails = e.evalDefaultFailsLocked(ec)
+		taken = append(taken, ec)
 	}
 	if len(taken) == 0 {
 		return read, nil
@@ -239,18 +253,12 @@ func (e *earlierSetCalls) reading() string {
 	return e.running
 }
 
-// callFailsLocked reports whether an earlier-set call fails the run. Under the
-// proven switch every data-plane earlier-set call fails the run. In default
-// mode it follows the same rule as late calls: only a call with a proven
-// ArrivalAt strictly before its test's response minus clock uncertainty whose
-// recorded counterpart differed in a real value fails the run; everything else
-// is listed without failing.
-func (e *earlierSetCalls) callFailsLocked(c earlierSetCall, proven bool) bool {
+// evalDefaultFailsLocked evaluates the default-mode verdict for an earlier-set
+// call at take() time while the immediately preceding set's plan is still held.
+// Calls from sets whose plan has already been released stay notice-only.
+func (e *earlierSetCalls) evalDefaultFailsLocked(c earlierSetCall) bool {
 	if !c.call.CountsAgainstTest() {
 		return false
-	}
-	if proven {
-		return true
 	}
 	if !c.call.ArrivalAt || c.call.At.IsZero() || c.call.EarlierSetTest == "" {
 		return false
@@ -274,6 +282,19 @@ func (e *earlierSetCalls) callFailsLocked(c earlierSetCall, proven bool) bool {
 		return false
 	}
 	return c.call.At.Before(span.ended.Add(-span.unc))
+}
+
+// callFailsLocked reports whether an earlier-set call fails the run. Under the
+// proven switch every data-plane earlier-set call fails the run. In default
+// mode it returns the plan-backed verdict computed when the call was taken.
+func (e *earlierSetCalls) callFailsLocked(c earlierSetCall, proven bool) bool {
+	if !c.call.CountsAgainstTest() {
+		return false
+	}
+	if proven {
+		return true
+	}
+	return c.defaultFails
 }
 
 func (e *earlierSetCalls) callFails(c earlierSetCall, proven bool) bool {

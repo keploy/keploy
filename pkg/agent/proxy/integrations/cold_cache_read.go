@@ -223,10 +223,10 @@ type ColdCacheReadPoolReader interface {
 
 // ColdCacheReadPool returns the cold-cache READ candidates of kind matching
 // any of keys (from models.RequestKeys) while an open test is served under
-// exact matching. Returns (ColdCacheSet{}, false) when cold-cache fallback is
-// switched off, when keys is empty, for disallowed kinds (gRPC, Kafka,
-// Pulsar), outside a test (where OutsideTestPool applies), or when exact
-// matching is off.
+// exact matching. Returns (ColdCacheSet{}, false) when db is nil, when keys is
+// empty, for disallowed kinds (gRPC, Kafka, Pulsar), outside a test (where
+// OutsideTestPool applies), when exact matching is off, when ExactServing
+// Owners are absent, or when the backing store cannot read the key index.
 //
 // Parser contract (all four rules are mandatory):
 //  1. READ-only: gate strictly on READ / idempotent live calls; NEVER consult
@@ -244,11 +244,15 @@ type ColdCacheReadPoolReader interface {
 //  4. Notice & prune keep-set: after answering from candidate c, call
 //     RecordColdCacheRead(db, kind, callShape, c.OwnerTest, c.Name) so the
 //     report names the origin and --remove-unused-mocks keeps c.Name.
-//
-// Switched off in this interface commit: always returns (ColdCacheSet{}, false)
-// everywhere until the backing store pool is wired.
 func ColdCacheReadPool(db MockMemDb, kind models.Kind, keys []string) (ColdCacheSet, bool) {
-	return ColdCacheSet{}, false
+	if db == nil || len(keys) == 0 || IsColdCacheDisallowedKind(kind) {
+		return ColdCacheSet{}, false
+	}
+	r, ok := db.(ColdCacheReadPoolReader)
+	if !ok {
+		return ColdCacheSet{}, false
+	}
+	return r.ColdCacheReadPool(kind, keys)
 }
 
 // FormatColdCacheReadMessage returns the user-facing notice text for a
@@ -282,9 +286,13 @@ type ColdCacheReadRecorder interface {
 // (unbounded by any notice cardinality cap) without counting it as used.
 // Returns true the first time (kind, callShape) is recorded in the current set
 // so parsers can emit at most one log line per set and call shape.
-//
-// Switched off in this interface commit: always returns false everywhere until
-// the backing store pool is wired.
 func RecordColdCacheRead(db MockMemDb, kind models.Kind, callShape, ownerTest, mockName string) bool {
-	return false
+	if db == nil || (callShape == "" && mockName == "") {
+		return false
+	}
+	r, ok := db.(ColdCacheReadRecorder)
+	if !ok {
+		return false
+	}
+	return r.RecordColdCacheRead(kind, callShape, ownerTest, mockName)
 }

@@ -2975,6 +2975,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 	// read here instead.
 	composeOutcome, fromCompose := m.instrumentation.(ComposeOutcomeReader)
 	fromCompose = fromCompose && m.isDockerCompose()
+	var coldNotices []models.ColdCacheNotice
 	if fromCompose {
 		outcome, err := composeOutcome.ComposeAgentOutcome()
 		// The account is the run's end's read, added to what the run read
@@ -2982,6 +2983,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 		m.consumed.add(outcome.Consumed)
 		misses, consumedErr, missesErr = outcome.Missed, err, err
 		elsewhere = outcome.LearnedElsewhere
+		coldNotices = outcome.ColdCacheNotices
 		// The agent stopped with the project: its account carries no count
 		// of the series' repeats, and the RULE USED lines say so.
 		m.repeats = seriesRepeats{unread: "under docker compose the agent stops with the run, and its account of the run does not carry them"}
@@ -3018,7 +3020,9 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 					m.consumed.add(read)
 				}
 				if len(m.placed) > 0 {
-					m.repeats = readSeriesRepeats(outcomeCtx, m.instrumentation)
+					m.repeats, coldNotices = readMockStatsEpilogue(outcomeCtx, m.instrumentation)
+				} else {
+					_, coldNotices = readMockStatsEpilogue(outcomeCtx, m.instrumentation)
 				}
 				if consumedErr == nil && m.learning() {
 					elsewhere = learn.ReadLearnedElsewhere(outcomeCtx, m.instrumentation, m.logger)
@@ -3118,6 +3122,7 @@ func (m *mockService) reportOutcome(ctx context.Context, loaded int, detail repl
 		logMiss(m.logger, miss)
 	}
 	sayAnsweredAsAnother(m.logger, m.console, asAnother)
+	sayColdCacheReads(m.logger, m.console, coldNotices)
 	// Each call whole, beside the path tag the lines above name it by: on
 	// the console, the first missConsoleMax calls, and every one in
 	// MissesFile.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -263,8 +264,15 @@ func (s *scopedMockDb) DeleteFilteredMock(mock models.Mock) bool {
 	if !own {
 		if !s.passThrough() && (s.live || s.src != nil) {
 			outside, suiteScoped := s.outsideUnscopedStatus()
+			mode, piiScope := s.piiRelaxScope(outside)
 			if tr, ok := s.MockMemDb.(unscopedTracker); ok {
-				return tr.deleteFilteredMockTracked(mock, outside, suiteScoped)
+				if !tr.deleteFilteredMockTracked(mock, outside, suiteScoped, mode) {
+					return false
+				}
+				if mode == relaxModeWorker {
+					s.noteWorkerPIIRelaxedFor(piiScope, &mock, nil)
+				}
+				return true
 			}
 		}
 		return s.MockMemDb.DeleteFilteredMock(mock)
@@ -273,9 +281,12 @@ func (s *scopedMockDb) DeleteFilteredMock(mock models.Mock) bool {
 		return false // consumed already, as a delete of a deleted mock
 	}
 	if tr, ok := s.MockMemDb.(unscopedTracker); ok {
-		tr.markMockAsUsedTracked(mock, false, false)
+		tr.markMockAsUsedTracked(mock, false, true, relaxModeWorker)
 	} else {
 		s.MockMemDb.MarkMockAsUsed(mock)
+	}
+	if !s.live || strings.HasPrefix(scope, "t") {
+		s.noteWorkerPIIRelaxedFor(scope, &mock, nil)
 	}
 	if !s.live && s.src != nil {
 		s.src.noteRetained(scope, s.MockMemDb, mock)
@@ -288,8 +299,15 @@ func (s *scopedMockDb) DeleteFilteredMock(mock models.Mock) bool {
 func (s *scopedMockDb) DeleteUnFilteredMock(mock models.Mock) bool {
 	if !s.passThrough() && (s.live || s.src != nil) {
 		outside, suiteScoped := s.outsideUnscopedStatus()
+		mode, piiScope := s.piiRelaxScope(outside)
 		if tr, ok := s.MockMemDb.(unscopedTracker); ok {
-			return tr.deleteUnFilteredMockTracked(mock, outside, suiteScoped)
+			if !tr.deleteUnFilteredMockTracked(mock, outside, suiteScoped, mode) {
+				return false
+			}
+			if mode == relaxModeWorker {
+				s.noteWorkerPIIRelaxedFor(piiScope, &mock, nil)
+			}
+			return true
 		}
 	}
 	return s.MockMemDb.DeleteUnFilteredMock(mock)
@@ -300,8 +318,15 @@ func (s *scopedMockDb) DeleteUnFilteredMock(mock models.Mock) bool {
 func (s *scopedMockDb) DeleteStartupMock(mock models.Mock) bool {
 	if !s.passThrough() && (s.live || s.src != nil) {
 		outside, suiteScoped := s.outsideUnscopedStatus()
+		mode, piiScope := s.piiRelaxScope(outside)
 		if tr, ok := s.MockMemDb.(unscopedTracker); ok {
-			return tr.deleteStartupMockTracked(mock, outside, suiteScoped)
+			if !tr.deleteStartupMockTracked(mock, outside, suiteScoped, mode) {
+				return false
+			}
+			if mode == relaxModeWorker {
+				s.noteWorkerPIIRelaxedFor(piiScope, &mock, nil)
+			}
+			return true
 		}
 	}
 	if ds, ok := s.MockMemDb.(interface{ DeleteStartupMock(models.Mock) bool }); ok {
@@ -316,11 +341,53 @@ func (s *scopedMockDb) DeleteStartupMock(mock models.Mock) bool {
 // own repeatable in-test mocks, while honoring MockManager.scopedSuite identically
 // to outsideTestPoolUnscoped).
 type unscopedTracker interface {
-	deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool
-	deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool) bool
-	deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool) bool
-	markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool) bool
-	updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool) bool
+	deleteFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool
+	deleteUnFilteredMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool
+	deleteStartupMockTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool
+	markMockAsUsedTracked(mock models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool
+	updateUnFilteredMockTracked(old, new *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) bool
+	matchReadThroughTracked(live *models.Mock, outside, suiteScoped bool, mode unscopedRelaxMode) (*models.Mock, bool)
+}
+
+type workerPIIRelaxStore interface {
+	exactMatchingBaseArmed() bool
+	isPIIMaskedName(mk *models.Mock) bool
+	noteWorkerPIIRelaxed(scope string)
+	hasWorkerPIIRelaxed() bool
+	isWorkerPIIRelaxed(scope string) bool
+}
+
+// piiRelaxScope is the single funnel deciding PII-masked relaxation mode for
+// scopedMockDb (both starts.Default live workers and SetWorkerScope allow-mode
+// workers). It never returns relaxModeDefault, so a scoped worker can never
+// flip manager-wide m.exact.piiMaskedServed and contaminate concurrent workers.
+func (s *scopedMockDb) piiRelaxScope(outside bool) (unscopedRelaxMode, string) {
+	if outside {
+		return relaxModeOutside, ""
+	}
+	scope := s.scope()
+	if scope == "" {
+		return relaxModeOutside, ""
+	}
+	// In starts.Default live mode, only open test frames ("t<seq>") may relax;
+	// guard against a TOCTOU race with starts.Default.End returning "w<pid>".
+	if s.live && !strings.HasPrefix(scope, "t") {
+		return relaxModeOutside, ""
+	}
+	return relaxModeWorker, scope
+}
+
+func (s *scopedMockDb) noteWorkerPIIRelaxedFor(scope string, mk, alt *models.Mock) {
+	if scope == "" {
+		return
+	}
+	st, ok := s.MockMemDb.(workerPIIRelaxStore)
+	if !ok {
+		return
+	}
+	if (mk != nil && st.isPIIMaskedName(mk)) || (alt != nil && st.isPIIMaskedName(alt)) {
+		st.noteWorkerPIIRelaxed(scope)
+	}
 }
 
 // outsideUnscopedStatus reports whether this scoped view is currently outside
@@ -364,9 +431,13 @@ func (s *scopedMockDb) openScopeOwns(mock *models.Mock) (string, bool) {
 func (s *scopedMockDb) MarkMockAsUsed(mock models.Mock) bool {
 	if !s.passThrough() && (s.live || s.src != nil) {
 		outside, suiteScoped := s.outsideUnscopedStatus()
+		mode, piiScope := s.piiRelaxScope(outside)
 		if tr, ok := s.MockMemDb.(unscopedTracker); ok {
-			if !tr.markMockAsUsedTracked(mock, outside, suiteScoped) {
+			if !tr.markMockAsUsedTracked(mock, outside, suiteScoped, mode) {
 				return false
+			}
+			if mode == relaxModeWorker {
+				s.noteWorkerPIIRelaxedFor(piiScope, &mock, nil)
 			}
 		} else if !s.MockMemDb.MarkMockAsUsed(mock) {
 			return false
@@ -390,8 +461,15 @@ func (s *scopedMockDb) MarkMockAsUsed(mock models.Mock) bool {
 func (s *scopedMockDb) UpdateUnFilteredMock(old *models.Mock, new *models.Mock) bool {
 	if !s.passThrough() && (s.live || s.src != nil) {
 		outside, suiteScoped := s.outsideUnscopedStatus()
+		mode, piiScope := s.piiRelaxScope(outside)
 		if tr, ok := s.MockMemDb.(unscopedTracker); ok {
-			return tr.updateUnFilteredMockTracked(old, new, outside, suiteScoped)
+			if !tr.updateUnFilteredMockTracked(old, new, outside, suiteScoped, mode) {
+				return false
+			}
+			if mode == relaxModeWorker {
+				s.noteWorkerPIIRelaxedFor(piiScope, new, old)
+			}
+			return true
 		}
 	}
 	return s.MockMemDb.UpdateUnFilteredMock(old, new)
@@ -405,8 +483,41 @@ func (s *scopedMockDb) UpdateUnFilteredMock(old *models.Mock, new *models.Mock) 
 func (s *scopedMockDb) ExactServing() bool { return integrations.ExactServing(s.MockMemDb) }
 
 // ExactMatchingArmed forwards exact-matching status from the wrapped store
-// without triggering exact-view pass-through.
-func (s *scopedMockDb) ExactMatchingArmed() bool { return integrations.ExactMatching(s.MockMemDb) }
+// without triggering exact-view pass-through or leaking manager-wide
+// piiMaskedServed suppression across scoped parallel workers.
+func (s *scopedMockDb) ExactMatchingArmed() bool {
+	if !s.passThrough() && (s.live || s.src != nil) {
+		if s.ExactMatchingSuppressed() {
+			return false
+		}
+		if st, ok := s.MockMemDb.(workerPIIRelaxStore); ok {
+			return st.exactMatchingBaseArmed()
+		}
+	}
+	return integrations.ExactMatching(s.MockMemDb)
+}
+
+// ExactMatchingSuppressed reports per-worker-scope PII-masked relaxation when
+// scoped without falling through to manager-wide piiMaskedServed, or forwards
+// the wrapped store's suppression when pass-through / bare wrapper.
+func (s *scopedMockDb) ExactMatchingSuppressed() bool {
+	if !s.passThrough() && (s.live || s.src != nil) {
+		st, ok := s.MockMemDb.(workerPIIRelaxStore)
+		if !ok || !st.hasWorkerPIIRelaxed() {
+			return false
+		}
+		outside, _ := s.outsideUnscopedStatus()
+		if outside {
+			return false
+		}
+		if scope := s.scope(); scope != "" && (!s.live || strings.HasPrefix(scope, "t")) {
+			return st.isWorkerPIIRelaxed(scope)
+		}
+		return false
+	}
+	sup, ok := s.MockMemDb.(integrations.ExactMatchingSuppressedReader)
+	return ok && sup.ExactMatchingSuppressed()
+}
 
 // unscopedOutsidePoolReader is implemented by *MockManager, *roundScope (via
 // promoted MockManager), and *heldScope so scopedMockDb.OutsideTestPool never
@@ -430,11 +541,19 @@ func (s *scopedMockDb) IsOutsideTest() bool {
 	if s.passThrough() {
 		return integrations.IsOutsideTest(s.MockMemDb)
 	}
-	if !s.ExactMatchingArmed() {
-		return false
-	}
 	outside, suiteScoped := s.outsideUnscopedStatus()
 	if !outside {
+		return false
+	}
+	if s.live || s.src != nil {
+		if st, ok := s.MockMemDb.(workerPIIRelaxStore); ok {
+			if !st.exactMatchingBaseArmed() {
+				return false
+			}
+		} else if !s.ExactMatchingArmed() {
+			return false
+		}
+	} else if !s.ExactMatchingArmed() {
 		return false
 	}
 	if uc, okUC := s.MockMemDb.(unscopedOutsideTestChecker); okUC {
@@ -453,11 +572,19 @@ func (s *scopedMockDb) OutsideTestPool(kind models.Kind) (pool, ahead []*models.
 	if s.passThrough() {
 		return integrations.OutsideTestPool(s.MockMemDb, kind)
 	}
-	if !s.ExactMatchingArmed() {
-		return nil, nil, false
-	}
 	outside, suiteScoped := s.outsideUnscopedStatus()
 	if !outside {
+		return nil, nil, false
+	}
+	if s.live || s.src != nil {
+		if st, ok := s.MockMemDb.(workerPIIRelaxStore); ok {
+			if !st.exactMatchingBaseArmed() {
+				return nil, nil, false
+			}
+		} else if !s.ExactMatchingArmed() {
+			return nil, nil, false
+		}
+	} else if !s.ExactMatchingArmed() {
 		return nil, nil, false
 	}
 	if ur, okUR := s.MockMemDb.(unscopedOutsidePoolReader); okUR {
@@ -935,13 +1062,14 @@ func (s *scopedMockDb) HasUnservedRecording(kind models.Kind, match func(*models
 }
 
 var (
-	_ integrations.AnsweredRedactingReader = (*scopedMockDb)(nil)
-	_ integrations.AnsweredFinder          = (*scopedMockDb)(nil)
-	_ integrations.UnservedRecordingFinder = (*scopedMockDb)(nil)
-	_ integrations.ExactServingReader      = (*scopedMockDb)(nil)
-	_ integrations.ExactMatchingReader     = (*scopedMockDb)(nil)
-	_ integrations.ExactConsumedReader     = (*scopedMockDb)(nil)
-	_ integrations.ExactServedReader       = (*scopedMockDb)(nil)
+	_ integrations.AnsweredRedactingReader       = (*scopedMockDb)(nil)
+	_ integrations.AnsweredFinder                = (*scopedMockDb)(nil)
+	_ integrations.UnservedRecordingFinder       = (*scopedMockDb)(nil)
+	_ integrations.ExactServingReader            = (*scopedMockDb)(nil)
+	_ integrations.ExactMatchingReader           = (*scopedMockDb)(nil)
+	_ integrations.ExactMatchingSuppressedReader = (*scopedMockDb)(nil)
+	_ integrations.ExactConsumedReader           = (*scopedMockDb)(nil)
+	_ integrations.ExactServedReader             = (*scopedMockDb)(nil)
 )
 
 // ClaimantOf and ExactTakenCandidates forward what the store's open test's view says of the recordings it shares
@@ -1771,6 +1899,17 @@ func (s *scopedMockDb) MatchReadThrough(live *models.Mock) (*models.Mock, bool) 
 			return nil, false
 		}
 	}
+	if !s.passThrough() && (s.live || s.src != nil) {
+		outside, suiteScoped := s.outsideUnscopedStatus()
+		mode, piiScope := s.piiRelaxScope(outside)
+		if tr, ok := s.MockMemDb.(unscopedTracker); ok {
+			served, matched := tr.matchReadThroughTracked(live, outside, suiteScoped, mode)
+			if matched && mode == relaxModeWorker {
+				s.noteWorkerPIIRelaxedFor(piiScope, served, nil)
+			}
+			return served, matched
+		}
+	}
 	return integrations.MatchReadThrough(s.MockMemDb, live)
 }
 
@@ -1794,7 +1933,8 @@ func (p *Proxy) SetWorkerScope(pid uint32, names []string) {
 		p.workerScope = make(map[uint32]workerScopeEntry)
 	}
 	// The scope this one replaces ends here.
-	ended := p.takeRetainedLocked(p.workerScope[pid].scope)
+	oldScope := p.workerScope[pid].scope
+	ended := p.takeRetainedLocked(oldScope)
 	// Each registration is a new scope (the worker's next test, or a re-run of
 	// the same one), named by its place in the scope sequence, so its
 	// stateful cursors start over. Replace (never mutate) the entry so a set
@@ -1802,6 +1942,7 @@ func (p *Proxy) SetWorkerScope(pid uint32, names []string) {
 	at := p.stampWorkerLocked(pid)
 	p.workerScope[pid] = workerScopeEntry{allow: set, scope: fmt.Sprintf("w%d.%d", pid, at)}
 	p.workerScopeMu.Unlock()
+	p.clearWorkerPIIRelaxedOnManagers(oldScope)
 	consumeRetained(ended)
 	p.setScopedSuiteOnManagers(true)
 }
@@ -1820,10 +1961,12 @@ func (p *Proxy) RefuseWorker(pid uint32, why string) {
 	if p.workerScope == nil {
 		p.workerScope = make(map[uint32]workerScopeEntry)
 	}
-	ended := p.takeRetainedLocked(p.workerScope[pid].scope)
+	oldScope := p.workerScope[pid].scope
+	ended := p.takeRetainedLocked(oldScope)
 	at := p.stampWorkerLocked(pid)
 	p.workerScope[pid] = workerScopeEntry{refused: why, scope: fmt.Sprintf("w%d.%d", pid, at)}
 	p.workerScopeMu.Unlock()
+	p.clearWorkerPIIRelaxedOnManagers(oldScope)
 	consumeRetained(ended)
 }
 
@@ -1997,12 +2140,15 @@ func (p *Proxy) stampWorkerLocked(pid uint32) uint64 {
 func (p *Proxy) ClearWorkerScope(pid uint32) {
 	p.workerScopeMu.Lock()
 	var ended []retainedUse
+	var oldScope string
 	if e, ok := p.workerScope[pid]; ok {
-		ended = p.takeRetainedLocked(e.scope)
+		oldScope = e.scope
+		ended = p.takeRetainedLocked(oldScope)
 		delete(p.workerScope, pid)
 		p.stampWorkerLocked(pid)
 	}
 	p.workerScopeMu.Unlock()
+	p.clearWorkerPIIRelaxedOnManagers(oldScope)
 	consumeRetained(ended)
 }
 
@@ -2017,6 +2163,7 @@ func (p *Proxy) ClearAllWorkerScopes() {
 	p.scopeSeq++
 	p.universeAt = p.scopeSeq
 	p.workerScopeMu.Unlock()
+	p.clearAllWorkerPIIRelaxedOnManagers()
 	p.setScopedSuiteOnManagers(false)
 }
 
@@ -2220,4 +2367,58 @@ func (s *scopedMockDb) Keep(slot any, mk func() any) (any, bool) {
 	return integrations.Keep(s.MockMemDb, slot, mk)
 }
 
-var _ integrations.ParserKeep = (*scopedMockDb)(nil)
+// ColdCacheReadPool implements integrations.ColdCacheReadPoolReader on
+// scopedMockDb.
+func (s *scopedMockDb) ColdCacheReadPool(kind models.Kind, keys []string) (integrations.ColdCacheSet, bool) {
+	if s == nil || s.MockMemDb == nil || len(keys) == 0 || integrations.IsColdCacheDisallowedKind(kind) {
+		return integrations.ColdCacheSet{}, false
+	}
+	if s.passThrough() {
+		return integrations.ColdCacheReadPool(s.MockMemDb, kind, keys)
+	}
+	if !s.ExactMatchingArmed() {
+		return integrations.ColdCacheSet{}, false
+	}
+	if s.live {
+		openTest, processKey, ownNames, ok := starts.Default.ColdCacheScope(s.pid)
+		if !ok {
+			return integrations.ColdCacheSet{}, false
+		}
+		if sr, ok := s.MockMemDb.(scopedColdCacheReader); ok {
+			return sr.coldCachePoolScoped(kind, keys, openTest, processKey, ownNames)
+		}
+		return integrations.ColdCacheReadPool(s.MockMemDb, kind, keys)
+	}
+	if s.src != nil {
+		v := s.current()
+		if v.refused != "" {
+			return integrations.ColdCacheSet{}, false
+		}
+		if v.allow != nil {
+			if sr, ok := s.MockMemDb.(scopedColdCacheReader); ok {
+				return sr.coldCachePoolScoped(kind, keys, v.scope, "", v.allow)
+			}
+		}
+	}
+	return integrations.ColdCacheReadPool(s.MockMemDb, kind, keys)
+}
+
+// RecordColdCacheRead implements integrations.ColdCacheReadRecorder on
+// scopedMockDb.
+func (s *scopedMockDb) RecordColdCacheRead(kind models.Kind, callShape, ownerTest, mockName string) bool {
+	if s == nil || s.MockMemDb == nil {
+		return false
+	}
+	if !s.passThrough() && !s.live && s.src != nil {
+		if v := s.current(); v.refused != "" {
+			return false
+		}
+	}
+	return integrations.RecordColdCacheRead(s.MockMemDb, kind, callShape, ownerTest, mockName)
+}
+
+var (
+	_ integrations.ParserKeep              = (*scopedMockDb)(nil)
+	_ integrations.ColdCacheReadPoolReader = (*scopedMockDb)(nil)
+	_ integrations.ColdCacheReadRecorder   = (*scopedMockDb)(nil)
+)

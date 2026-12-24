@@ -10,8 +10,13 @@ import (
 
 type stubColdCacheStore struct {
 	MockMemDb
-	poolCalls   int
-	recordCalls int
+	poolCalls     int
+	recordCalls   int
+	lastKind      models.Kind
+	lastKeys      []string
+	lastCallShape string
+	lastOwnerTest string
+	lastMockName  string
 }
 
 var (
@@ -19,33 +24,60 @@ var (
 	_ ColdCacheReadRecorder   = (*stubColdCacheStore)(nil)
 )
 
-func (s *stubColdCacheStore) ColdCacheReadPool(models.Kind, []string) (ColdCacheSet, bool) {
+func (s *stubColdCacheStore) ColdCacheReadPool(kind models.Kind, keys []string) (ColdCacheSet, bool) {
 	s.poolCalls++
+	s.lastKind = kind
+	s.lastKeys = append([]string(nil), keys...)
 	return ColdCacheSet{Rev: 1}, true
 }
 
-func (s *stubColdCacheStore) RecordColdCacheRead(models.Kind, string, string, string) bool {
+func (s *stubColdCacheStore) RecordColdCacheRead(kind models.Kind, callShape, ownerTest, mockName string) bool {
 	s.recordCalls++
+	s.lastKind = kind
+	s.lastCallShape = callShape
+	s.lastOwnerTest = ownerTest
+	s.lastMockName = mockName
 	return true
 }
 
-func TestColdCacheReadPool_SwitchedOffReturnsFalseEverywhere(t *testing.T) {
+func TestColdCacheReadPool_ForwardsAndGuards(t *testing.T) {
 	store := &stubColdCacheStore{}
 
-	if set, ok := ColdCacheReadPool(store, models.HTTP, []string{"GET /items"}); ok || len(set.Candidates) != 0 || set.Rev != 0 {
-		t.Fatalf("ColdCacheReadPool = (%+v, %v), want (zero, false) while switched off", set, ok)
-	}
 	if set, ok := ColdCacheReadPool(nil, models.HTTP, []string{"GET /items"}); ok || set.Rev != 0 {
 		t.Fatalf("ColdCacheReadPool(nil) = (%+v, %v), want (zero, false)", set, ok)
 	}
 	if set, ok := ColdCacheReadPool(store, models.HTTP, nil); ok || set.Rev != 0 {
 		t.Fatalf("ColdCacheReadPool(empty keys) = (%+v, %v), want (zero, false)", set, ok)
 	}
-	if first := RecordColdCacheRead(store, models.HTTP, "GET /items", "test-1", "mock-1"); first {
-		t.Fatalf("RecordColdCacheRead = true, want false while switched off")
+	for _, disallowed := range []models.Kind{models.GRPC_EXPORT, models.KAFKA, models.Kind("pulsar")} {
+		if set, ok := ColdCacheReadPool(store, disallowed, []string{"k"}); ok || set.Rev != 0 {
+			t.Fatalf("ColdCacheReadPool(%q) = (%+v, %v), want (zero, false)", disallowed, set, ok)
+		}
 	}
-	if store.poolCalls != 0 || store.recordCalls != 0 {
-		t.Fatalf("switched-off interface invoked store (pool=%d record=%d), want 0, 0", store.poolCalls, store.recordCalls)
+	if store.poolCalls != 0 {
+		t.Fatalf("guarded calls invoked store %d times, want 0", store.poolCalls)
+	}
+
+	set, ok := ColdCacheReadPool(store, models.HTTP, []string{"GET /items"})
+	if !ok || set.Rev != 1 {
+		t.Fatalf("ColdCacheReadPool = (%+v, %v), want (Rev=1, true)", set, ok)
+	}
+	if store.poolCalls != 1 || store.lastKind != models.HTTP || !slices.Equal(store.lastKeys, []string{"GET /items"}) {
+		t.Fatalf("forwarded pool args = (calls=%d kind=%q keys=%v)", store.poolCalls, store.lastKind, store.lastKeys)
+	}
+
+	if first := RecordColdCacheRead(nil, models.HTTP, "GET /items", "test-1", "mock-1"); first {
+		t.Fatalf("RecordColdCacheRead(nil) = true, want false")
+	}
+	if first := RecordColdCacheRead(store, models.HTTP, "", "", ""); first {
+		t.Fatalf("RecordColdCacheRead(empty) = true, want false")
+	}
+	if first := RecordColdCacheRead(store, models.HTTP, "GET /items", "test-1", "mock-1"); !first {
+		t.Fatalf("RecordColdCacheRead = false, want true")
+	}
+	if store.recordCalls != 1 || store.lastCallShape != "GET /items" || store.lastOwnerTest != "test-1" || store.lastMockName != "mock-1" {
+		t.Fatalf("forwarded record args = (calls=%d shape=%q owner=%q mock=%q)",
+			store.recordCalls, store.lastCallShape, store.lastOwnerTest, store.lastMockName)
 	}
 }
 

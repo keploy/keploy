@@ -61,11 +61,15 @@ type exactPlan struct {
 	// mappings.yaml carries no explicit concurrency groups, e.g. agent-streamed
 	// cluster recordings).
 	windowOverlap map[string]bool
-	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeys
+	// onDiskMySQLPreparedResolved records that resolveOnDiskMySQLPreparedCallKeysCtx
 	// has already run once for this test set so missed tests never re-scan
 	// on-disk MySQL payloads repeatedly.
 	onDiskMySQLPreparedResolved bool
-	pool                        []string
+	// callKeyCache caches computed canonical call keys per recording name for
+	// this test set (including "" when no key can be extracted) so on-disk
+	// recordings are decoded at most once across all refused calls in the set.
+	callKeyCache map[string]string
+	pool         []string
 	// worker is the set's worker scope (models.Mapping.Worker): the mocks of
 	// it the agent holds, in recorded order, each with its place. The
 	// staging call hands it to the agent, which serves each from its place
@@ -406,6 +410,47 @@ func (p *exactPlan) stagedOrder() []string {
 		}
 	}
 	return nil
+}
+
+// stagedOwners returns the recording-name -> owning-test-ID map for the
+// staging call (ExactServing.Owners), iterating tests in p.order first for
+// determinism. Returns nil when no test owns any mock.
+func (p *exactPlan) stagedOwners() map[string]string {
+	if p == nil || len(p.owned) == 0 {
+		return nil
+	}
+	var owners map[string]string
+	addTest := func(testID string) {
+		for _, name := range p.owned[testID] {
+			if name == "" {
+				continue
+			}
+			if owners == nil {
+				owners = make(map[string]string)
+			}
+			if _, exists := owners[name]; !exists {
+				owners[name] = testID
+			}
+		}
+	}
+	seen := make(map[string]bool, len(p.order))
+	for _, t := range p.order {
+		seen[t] = true
+		addTest(t)
+	}
+	if len(seen) < len(p.owned) {
+		extra := make([]string, 0, len(p.owned))
+		for t := range p.owned {
+			if !seen[t] {
+				extra = append(extra, t)
+			}
+		}
+		sort.Strings(extra)
+		for _, t := range extra {
+			addTest(t)
+		}
+	}
+	return owners
 }
 
 // staged is the worker scope the agent stages: the entries of the mocks it
@@ -1724,4 +1769,14 @@ func keployTestMappingsDiffer(fileTests, windowTests map[string][]models.MockEnt
 		}
 	}
 	return false
+}
+
+// piiMaskedStrictNotice returns the set-level report notice emitted when at
+// least one test in the set was served an answer carrying PII-masked personal
+// data under strict matching.
+func (r *Replayer) piiMaskedStrictNotice(served bool) string {
+	if !served || !r.exactMatchingForSet() {
+		return ""
+	}
+	return models.PIIMaskedStrictNotice
 }

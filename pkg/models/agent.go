@@ -721,6 +721,16 @@ var ErrNoMappingStream = errors.New("this keploy agent has no mapping stream")
 // tests run (one that predates POST /agent/replay/gate).
 var ErrScopeGateUnsupported = errors.New("agent cannot gate which tests run")
 
+// ColdCacheNotice describes one once-per-set cold-cache READ fallback
+// answered from a start-up, between-test, or other-test recording.
+type ColdCacheNotice struct {
+	Kind      Kind   `json:"kind"`
+	CallShape string `json:"callShape"`
+	OwnerTest string `json:"ownerTest,omitempty"`
+	MockName  string `json:"mockName,omitempty"`
+	Message   string `json:"message"`
+}
+
 // MockStats is the body of GET /agent/mock/stats — a non-draining snapshot of
 // the mock session for the runner or the CLI end-of-run summary.
 type MockStats struct {
@@ -749,6 +759,20 @@ type MockStats struct {
 	// tests the series' last-placed recording answered past the series'
 	// recorded count. A series with none is left out.
 	SeriesRepeats map[string]int64 `json:"seriesRepeats,omitempty"`
+	// ColdCacheCounted says this agent tracks cold-cache READ fallback
+	// recordings and populates ColdCacheServed and ColdCacheNotices.
+	ColdCacheCounted bool `json:"coldCacheCounted,omitempty"`
+	// ColdCacheError is non-empty when an agent that tracks cold-cache READs
+	// could not read them from its proxy (for example, no active mock manager).
+	// Empty when read cleanly or on an older agent without cold-cache tracking.
+	ColdCacheError string `json:"coldCacheError,omitempty"`
+	// ColdCacheServed lists every recording name that answered a cold-cache
+	// READ in the current set (unbounded by any notice cap, never counted as
+	// consumed). --remove-unused-mocks retains every name listed here.
+	ColdCacheServed []string `json:"coldCacheServed,omitempty"`
+	// ColdCacheNotices lists the deduplicated cold-cache READ notices for the
+	// current set's report and console output.
+	ColdCacheNotices []ColdCacheNotice `json:"coldCacheNotices,omitempty"`
 }
 
 type SetMocksReq struct {
@@ -1225,6 +1249,14 @@ type ExactServing struct {
 	// (replay.RegisterS12Serving); empty for today's. An agent that predates
 	// it ignores it, and serves by today's rules: never looser.
 	Background string `json:"background,omitempty"`
+	// Owners maps each test-owned recording name to its owning test case ID on
+	// the staging call. Absent on staging calls from older strict replayers,
+	// in which case ColdCacheReadPool returns ok=false (fail-closed).
+	Owners map[string]string `json:"owners,omitempty"`
+	// OwnerOrder lists all test case IDs of the set in recorded order on the
+	// staging call (even when Order is omitted because no worker-scope mock
+	// carries a Place).
+	OwnerOrder []string `json:"ownerOrder,omitempty"`
 }
 
 // ExactConcurrentHeader is the /storemocks response header in which an agent

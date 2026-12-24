@@ -1230,6 +1230,10 @@ type MockOutcome struct {
 	// and does not judge it. Without the switch neither is set.
 	Settled     bool   `json:"settled,omitempty"`
 	SettleError string `json:"settleError,omitempty"`
+	// ColdCacheNotices lists the deduplicated cold-cache READ fallback notices
+	// recorded during the replay, written as the agent stops under docker
+	// compose so the CLI summary can display them after the container exits.
+	ColdCacheNotices []ColdCacheNotice `json:"coldCacheNotices,omitempty"`
 }
 
 // MockSummaryFromSpec builds a protocol-generic summary string from a mock's spec.

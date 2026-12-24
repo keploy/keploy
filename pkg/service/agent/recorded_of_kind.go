@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
 	proxyPkg "go.keploy.io/server/v3/pkg/agent/proxy"
@@ -24,6 +25,133 @@ func (a *Agent) readKindFromDisk() {
 	}
 	if ra, ok := a.Proxy.(coreAgent.RecordedAllSetter); ok {
 		_ = ra.SetRecordedAll(a.allRecordedForOriginIndex())
+	}
+	if cs, ok := a.Proxy.(coreAgent.ColdCacheSourceSetter); ok {
+		_ = cs.SetColdCacheSource(a.coldCacheSource())
+	}
+}
+
+// coldCacheSource returns a key-indexed metadata reader over the complete
+// staged set (on-disk stores via DiskMocks.RangeKeysMeta with zero body
+// decoding, plus any resident mocks in ClientMockStorage indexed lazily once).
+// Returns nil if no ClientMockStorage has been stored yet.
+func (a *Agent) coldCacheSource() coreAgent.ColdCacheSource {
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return nil
+	}
+	storage, _ := v.(*ClientMockStorage)
+	if storage == nil {
+		return nil
+	}
+	storage.mu.RLock()
+	var resident []*models.Mock
+	if n := len(storage.filtered) + len(storage.unfiltered); n > 0 {
+		resident = make([]*models.Mock, 0, n)
+		resident = append(resident, storage.filtered...)
+		resident = append(resident, storage.unfiltered...)
+	}
+	var disks []*proxyPkg.DiskMocks
+	if storage.diskMocks != nil {
+		disks = append(disks, storage.diskMocks)
+	}
+	if storage.unfilteredDisk != nil {
+		disks = append(disks, storage.unfilteredDisk)
+	}
+	storage.mu.RUnlock()
+	if len(disks) == 0 && len(resident) == 0 {
+		return nil
+	}
+
+	var resOnce sync.Once
+	var resIdx map[models.Kind]map[string][]*models.Mock
+	buildResIdx := func() {
+		if len(resident) == 0 {
+			return
+		}
+		idx := make(map[models.Kind]map[string][]*models.Mock)
+		for _, mk := range resident {
+			if mk == nil || mk.Name == "" || mk.IsProtocolPhase() || mk.IsUndelivered() || models.IsMessageDelivery(mk) || mk.IsAsync() || mk.TestModeInfo.IsAsyncLane {
+				continue
+			}
+			keys := models.RequestKeys(mk)
+			if len(keys) == 0 {
+				continue
+			}
+			byKey := idx[mk.Kind]
+			if byKey == nil {
+				byKey = make(map[string][]*models.Mock)
+				idx[mk.Kind] = byKey
+			}
+			seenK := make(map[string]struct{}, len(keys))
+			for _, k := range keys {
+				if k == "" {
+					continue
+				}
+				if _, dup := seenK[k]; dup {
+					continue
+				}
+				seenK[k] = struct{}{}
+				byKey[k] = append(byKey[k], mk)
+			}
+		}
+		resIdx = idx
+	}
+
+	return func(kind models.Kind, keys []string, visit func(coreAgent.ColdCacheEntry) bool) error {
+		seen := make(map[string]struct{})
+		stopped := false
+		for _, d := range disks {
+			if stopped {
+				break
+			}
+			err := d.RangeKeysMeta(kind, keys, func(e coreAgent.ColdCacheEntry) bool {
+				if e.Name == "" {
+					return true
+				}
+				if _, dup := seen[e.Name]; dup {
+					return true
+				}
+				seen[e.Name] = struct{}{}
+				if !visit(e) {
+					stopped = true
+					return false
+				}
+				return true
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if stopped || len(resident) == 0 {
+			return nil
+		}
+		resOnce.Do(buildResIdx)
+		byKey := resIdx[kind]
+		if len(byKey) == 0 {
+			return nil
+		}
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			for _, mk := range byKey[k] {
+				if _, dup := seen[mk.Name]; dup {
+					continue
+				}
+				seen[mk.Name] = struct{}{}
+				m := mk
+				if !visit(coreAgent.ColdCacheEntry{
+					Name:       m.Name,
+					RecordedAt: m.Spec.ReqTimestampMock,
+					Key:        k,
+					Load:       func() (*models.Mock, error) { return m, nil },
+				}) {
+					return nil
+				}
+			}
+		}
+		return nil
 	}
 }
 
