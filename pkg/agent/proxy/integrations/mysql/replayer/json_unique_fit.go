@@ -886,24 +886,27 @@ func pickExcusedMySQLMock(
 		return mysqlExcusedPick{}
 	}
 
-	// Tier 2A: pure JSON object key-order (strict array order).
-	if unique, n := pickUniqueExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
-		fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, false, nil)
-		return fit && v == dynamicval.VerdictAppMinted
-	}); n == 1 && unique != nil {
-		return mysqlExcusedPick{mock: unique, verdict: dynamicval.VerdictAppMinted}
-	} else if n > 1 {
-		return mysqlExcusedPick{}
-	}
+	// Tier 2A & 2B: pure JSON equivalence (key-order, then unordered arrays).
+	// Skip when COM_QUERY contains no JSON container characters ('{' or '[').
+	mayHaveJSON := req.Header == nil || req.Header.Type != comQuery || strings.ContainsAny(sqlText, "{[")
+	if mayHaveJSON {
+		if unique, n := pickUniqueExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
+			fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, false, nil)
+			return fit && v == dynamicval.VerdictAppMinted
+		}); n == 1 && unique != nil {
+			return mysqlExcusedPick{mock: unique, verdict: dynamicval.VerdictAppMinted}
+		} else if n > 1 {
+			return mysqlExcusedPick{}
+		}
 
-	// Tier 2B: pure JSON with unordered arrays.
-	if unique, n := pickUniqueExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
-		fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, true, nil)
-		return fit && v == dynamicval.VerdictAppMinted
-	}); n == 1 && unique != nil {
-		return mysqlExcusedPick{mock: unique, verdict: dynamicval.VerdictAppMinted}
-	} else if n > 1 {
-		return mysqlExcusedPick{}
+		if unique, n := pickUniqueExcusedMock(ctx, cands, testsOwn, func(m *models.Mock) bool {
+			fit, v, _, _ := gate.allowsExcusedDriftVerdict(m, verdicts, leftOut, true, true, nil)
+			return fit && v == dynamicval.VerdictAppMinted
+		}); n == 1 && unique != nil {
+			return mysqlExcusedPick{mock: unique, verdict: dynamicval.VerdictAppMinted}
+		} else if n > 1 {
+			return mysqlExcusedPick{}
+		}
 	}
 
 	// Skip Tier 3 dynamicval excuse during active learn / noise-detection rounds

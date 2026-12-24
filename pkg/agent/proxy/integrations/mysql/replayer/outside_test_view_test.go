@@ -1605,7 +1605,7 @@ func TestMySQLOutsideCache_WhenRestagedDropsInTestIsolationCrossTreeAnd1kInTest(
 
 	// Stale held handle from Set 1 (RestagedGeneration) misses, observes restage,
 	// and must NOT clobber Set 2's cached snapshot or trigger a rebuild on the next live call.
-	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT 'set1'"), heldDB, dctx); err != nil || ok {
+	if _, ok, _, err := replayer.MatchBoundForTest(ctx, zap.NewNop(), queryReq("SELECT 'set1'"), heldDB, dctx, false); err != nil || ok {
 		t.Fatalf("restaged held call must miss: ok=%v err=%v", ok, err)
 	}
 	if !moved() {

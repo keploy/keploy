@@ -2357,7 +2357,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 								continue
 							}
 							if sameStatementOnly && !gate.allowsLiterals(mock) {
-								queryLiteralCands = append(queryLiteralCands, mock)
+								if len(queryLiteralCands) < maxUniqueFitCandidates || testsOwn(mock) {
+									queryLiteralCands = append(queryLiteralCands, mock)
+								}
 								continue
 							}
 							// Structure-matched-but-text-drifted candidate: under

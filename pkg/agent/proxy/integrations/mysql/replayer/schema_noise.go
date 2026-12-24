@@ -495,9 +495,77 @@ var literalsLeftOut = []string{"query.comments"}
 // whatever others the client sends with it).
 // The statement's comments are left out (a traceparent changes on every
 // run). A statement that does not parse is compared whole (body.query).
+// mysqlZeroNoiseQuickLiteralMismatch reports whether recSQL and liveSQL are
+// guaranteed to differ in at least one inline SQL literal (string or numeric)
+// at the exact same token position, with no SQL comments present on either
+// side. When a recording has zero noise rules (Noise, ReqBodyNoise,
+// userBodyNoise, Clocks, Variables), allowsLiterals is guaranteed false
+// without building or diffing JSON request bodies.
+func mysqlZeroNoiseQuickLiteralMismatch(recSQL, liveSQL string) bool {
+	if recSQL == "" || liveSQL == "" || recSQL == liveSQL {
+		return false
+	}
+	if strings.Contains(recSQL, "/*") || strings.Contains(liveSQL, "/*") ||
+		strings.Contains(recSQL, "--") || strings.Contains(liveSQL, "--") ||
+		strings.ContainsRune(recSQL, '#') || strings.ContainsRune(liveSQL, '#') {
+		return false
+	}
+	n := len(recSQL)
+	if len(liveSQL) < n {
+		n = len(liveSQL)
+	}
+	inQuote := false
+	i := 0
+	for i < n && recSQL[i] == liveSQL[i] {
+		c := recSQL[i]
+		if c == '\\' && inQuote && i+1 < n && recSQL[i+1] == liveSQL[i+1] {
+			i += 2
+			continue
+		}
+		if c == '\'' {
+			inQuote = !inQuote
+		}
+		i++
+	}
+	if i == n {
+		return false
+	}
+	if inQuote {
+		return true
+	}
+	rc, lc := recSQL[i], liveSQL[i]
+	if rc >= '0' && rc <= '9' && lc >= '0' && lc <= '9' {
+		if i == 0 {
+			return true
+		}
+		prev := recSQL[i-1]
+		if prev == ' ' || prev == '\t' || prev == '=' || prev == ',' || prev == '(' || (prev >= '0' && prev <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *strictGate) allowsLiterals(mock *models.Mock) bool {
 	if !g.hasLiveBody() {
 		return false
+	}
+	// Fast zero-alloc reject when mock has no noise rules, a closest mock is
+	// already recorded (so miss diagnostics stay intact), and recSQL vs liveSQL
+	// differ directly inside an inline SQL literal.
+	if g.closestMock != "" && mock != nil &&
+		len(mock.Noise) == 0 && len(mock.Spec.ReqBodyNoise) == 0 &&
+		len(g.userBodyNoise) == 0 && len(mock.Spec.Clocks) == 0 && len(mock.Spec.Variables) == 0 &&
+		!g.comparesLegacy(mock) && g.live != nil && len(mock.Spec.MySQLRequests) == 1 {
+		if recQP, rOK := mock.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); rOK && recQP != nil {
+			if liveQP, lOK := g.live.Message.(*mysql.QueryPacket); lOK && liveQP != nil {
+				if mysqlZeroNoiseQuickLiteralMismatch(recQP.Query, liveQP.Query) {
+					g.rejected++
+					g.exactRejected++
+					return false
+				}
+			}
+		}
 	}
 	if g.compare(g.strictEngine(), &g.literalVerdicts, mock, literalsLeftOut...) {
 		return true
