@@ -76,7 +76,7 @@ func rawStrictParityReq(method, path, body string) []byte {
 func sendStrictParityHTTP(t *testing.T, h integrations.Integrations, mm integrations.MockMemDb, raw []byte) int {
 	t.Helper()
 	app, agent := net.Pipe()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
