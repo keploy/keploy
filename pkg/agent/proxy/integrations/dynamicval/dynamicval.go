@@ -3811,6 +3811,12 @@ var jwtVolatileClaims = map[string]bool{
 	"event_id":      true,
 }
 
+// IsJWTVolatileClaim reports whether claimName is in the closed set of
+// per-call temporal, nonce, or session JWT claims permitted to rotate.
+func IsJWTVolatileClaim(claimName string) bool {
+	return jwtVolatileClaims[claimName]
+}
+
 func matchJWTAllowRotation(recJWT, liveJWT string, opts Options, rotated bool) bool {
 	if !rotated && isKnownPair(opts, recJWT, liveJWT) {
 		return false
