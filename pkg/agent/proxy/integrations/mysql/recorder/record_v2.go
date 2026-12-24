@@ -2166,7 +2166,6 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		// The sequence id the response starts at: 1, or more after a command
 		// that continued over several packets.
 		var respFirst byte
-		joined := false
 		if firstCmd != nil {
 			// A command the post-TLS handshake pre-read off ClientStream to
 			// distinguish HandshakeResponse41 from a mid-stream command (see
@@ -2174,10 +2173,9 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			// reading the stream normally. It is a command by construction
 			// (the handshake hands one over only when its sequence id is 0).
 			cmdBuf, respFirst, firstCmd = firstCmd, firstCmdRespSeq, nil
-			joined = continues(cmdBuf)
 		} else if clientRealign {
 			clientRealign = false
-			cmdBuf, respFirst, joined, first, err = nextCommandAfterFault(ctx, logger, sess, walk)
+			cmdBuf, respFirst, first, err = nextCommandAfterFault(ctx, logger, sess, walk)
 			if err != nil {
 				if errors.Is(err, ErrFramingLost) {
 					warnFramingLost(logger, sess, "V2: mysql client stream cannot be taken up after a response left out; the connection is no longer recorded", err)
@@ -2203,7 +2201,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 			if first, err = sess.NextRequest(models.MySQL, held != nil || taken != nil || len(malformed) > 0 && !serverRealign); err == nil {
 				cmdBuf, err = readPacketChecked(logger, sess.ClientStream, cs.take)
 			}
-			respFirst, joined = cs.next, cs.joined
+			respFirst = cs.next
 			if err != nil {
 				if taken != nil && streamEnded(err) {
 					// The client's stream ended with the exchange taken up
@@ -2646,11 +2644,6 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		// the command arrival time since no server response exists.
 		if wire.IsNoResponseCommand(cmdPkt.Header.Type) {
 			lastEnd = reqTs
-			if joined {
-				// COM_STMT_SEND_LONG_DATA can carry 16 MiB or more.
-				leaveOut(sess, reqTs, reqTs, oversizedNotRecorded(cmdPkt.Header.Type, "command"))
-				continue
-			}
 			currentDB := decodeCtx.Database
 			currentDBUnknown := decodeCtx.DatabaseUnknown
 			emit := func() {
@@ -2748,15 +2741,6 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		carryBytes := int64(len(carry))
 		seq := responseSeq(cmdPkt.Header.Type, respFirst)
 		respBundle, resTs, err := collectResponseV2(ctx, logger, sess, decodeCtx, clientKey, lastOp, &seq, &carry)
-		if err == nil && (joined || seq.oversized) {
-			// Framed, so the connection's recording goes on; not replayable,
-			// so the exchange is left out.
-			what := "command"
-			if !joined {
-				what = "response packet"
-			}
-			err = oversizedNotRecorded(cmdPkt.Header.Type, what)
-		}
 		if errors.Is(err, errNotRecorded) {
 			if respBundle != nil {
 				sp, _ := respBundle.Message.(*mysql.StmtPrepareOkPacket)
@@ -2795,6 +2779,7 @@ func handleCommandsV2(ctx context.Context, logger *zap.Logger, sess *supervisor.
 		currentDB := decodeCtx.Database
 		currentDBUnknown := decodeCtx.DatabaseUnknown
 		decodeCtx.UpdateDatabaseFromCommand(cmdPkt, respBundle)
+		decodeCtx.ResetPreparedStatementsOnSessionReset(cmdPkt, respBundle)
 
 		mockType := "mocks"
 		if cmdPkt.Header.Type == mysql.CommandStatusToString(mysql.COM_STMT_PREPARE) {

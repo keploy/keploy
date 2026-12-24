@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -134,8 +135,11 @@ func DecodeColumn(_ context.Context, _ *zap.Logger, b []byte, framing mysql.Meta
 	pos += 2
 
 	// If more data, the command was COM_FIELD_LIST: a default value follows.
-	// pos counts the 4-byte header, PayloadLength does not.
-	if packet.Header.PayloadLength > uint32(pos-4) {
+	// pos counts the 4-byte header, PayloadLength does not. Only inspect len(b)
+	// beyond PayloadLength when PayloadLength == MaxPacketPayload (a joined
+	// multi-packet column), so concatenated buffers like [col][row][eof] never
+	// bleed into DefaultValue and truncated definitions still fail cleanly.
+	if packet.Header.PayloadLength > uint32(pos-4) || (packet.Header.PayloadLength == utils.MaxPacketPayload && len(b) > pos) {
 		//length of default value lenenc-int
 		defaultValueLength, _, n := utils.ReadLengthEncodedInteger(b[pos:])
 		if n == 0 {
@@ -181,95 +185,106 @@ func decodeExtendedMetadata(b []byte) ([]mysql.ColumnExtendedMetadata, int, erro
 	return ext, n + int(size), nil
 }
 
+// WriteColumn streams a single ColumnDefinition41 packet to w using its
+// recorded Header.SequenceID, splitting payloads >= 16 MiB - 1 across
+// sequential packets without mutating packet.
+func WriteColumn(ctx context.Context, logger *zap.Logger, w io.Writer, packet *mysql.ColumnDefinition41, framing mysql.MetadataFraming) (byte, int64, error) {
+	return WriteColumnWithSeq(ctx, logger, w, packet, packet.Header.SequenceID, framing)
+}
+
+// WriteColumnWithSeq streams a single ColumnDefinition41 packet to w starting
+// at seq, splitting payloads >= MaxPacketPayload across sequential packets.
+func WriteColumnWithSeq(_ context.Context, _ *zap.Logger, w io.Writer, packet *mysql.ColumnDefinition41, seq byte, framing mysql.MetadataFraming) (byte, int64, error) {
+	strLen := func(s string) int64 {
+		return int64(utils.LengthEncodedIntegerSize(uint64(len(s)))) + int64(len(s))
+	}
+	totalLen := strLen(packet.Catalog) +
+		strLen(packet.Schema) +
+		strLen(packet.Table) +
+		strLen(packet.OrgTable) +
+		strLen(packet.Name) +
+		strLen(packet.OrgName)
+
+	var extLen int64
+	if framing.ExtendedMetadata() {
+		for _, e := range packet.ExtendedMetadata {
+			extLen += 1 + strLen(e.Value)
+		}
+		totalLen += int64(utils.LengthEncodedIntegerSize(uint64(extLen))) + extLen
+	}
+	totalLen += columnFixedTailLen
+	if packet.DefaultValue != "" {
+		totalLen += strLen(packet.DefaultValue)
+	}
+
+	pw := utils.NewPacketChunkWriter(w, totalLen, seq)
+	writeStr := func(s, field string) error {
+		if err := utils.WriteLengthEncodedStringTo(pw, s); err != nil {
+			return fmt.Errorf("failed to write %s: %w", field, err)
+		}
+		return nil
+	}
+	if err := writeStr(packet.Catalog, "Catalog"); err != nil {
+		return 0, 0, err
+	}
+	if err := writeStr(packet.Schema, "Schema"); err != nil {
+		return 0, 0, err
+	}
+	if err := writeStr(packet.Table, "Table"); err != nil {
+		return 0, 0, err
+	}
+	if err := writeStr(packet.OrgTable, "OrgTable"); err != nil {
+		return 0, 0, err
+	}
+	if err := writeStr(packet.Name, "Name"); err != nil {
+		return 0, 0, err
+	}
+	if err := writeStr(packet.OrgName, "OrgName"); err != nil {
+		return 0, 0, err
+	}
+	if framing.ExtendedMetadata() {
+		if err := utils.WriteLengthEncodedIntegerTo(pw, uint64(extLen)); err != nil {
+			return 0, 0, fmt.Errorf("failed to write extended type information's length: %w", err)
+		}
+		for _, e := range packet.ExtendedMetadata {
+			if err := pw.WriteByte(e.Kind); err != nil {
+				return 0, 0, fmt.Errorf("failed to write extended type information: %w", err)
+			}
+			if err := utils.WriteLengthEncodedStringTo(pw, e.Value); err != nil {
+				return 0, 0, fmt.Errorf("failed to write extended type information: %w", err)
+			}
+		}
+	}
+
+	var tail [columnFixedTailLen]byte
+	tail[0] = packet.FixedLength
+	binary.LittleEndian.PutUint16(tail[1:3], packet.CharacterSet)
+	binary.LittleEndian.PutUint32(tail[3:7], packet.ColumnLength)
+	tail[7] = packet.Type
+	binary.LittleEndian.PutUint16(tail[8:10], packet.Flags)
+	tail[10] = packet.Decimals
+	if len(packet.Filler) == 2 {
+		tail[11] = packet.Filler[0]
+		tail[12] = packet.Filler[1]
+	}
+	if _, err := pw.Write(tail[:]); err != nil {
+		return 0, 0, fmt.Errorf("failed to write column fixed fields: %w", err)
+	}
+	if packet.DefaultValue != "" {
+		if err := writeStr(packet.DefaultValue, "DefaultValue"); err != nil {
+			return 0, 0, err
+		}
+	}
+	return pw.Finish()
+}
+
 // EncodeColumn encodes packet as a column definition packet (with its 4-byte
 // header) framed as the connection it is sent on negotiated: with its MariaDB
 // extended type information when framing says so (an empty one where it has
 // none), without it otherwise.
-func EncodeColumn(_ context.Context, _ *zap.Logger, packet *mysql.ColumnDefinition41, framing mysql.MetadataFraming) ([]byte, error) {
-	// Build the body first
-	body := new(bytes.Buffer)
-
-	// Catalog, Schema, Table, OrgTable, Name, OrgName
-	if err := utils.WriteLengthEncodedString(body, packet.Catalog); err != nil {
-		return nil, fmt.Errorf("failed to write Catalog: %w", err)
-	}
-	if err := utils.WriteLengthEncodedString(body, packet.Schema); err != nil {
-		return nil, fmt.Errorf("failed to write Schema: %w", err)
-	}
-	if err := utils.WriteLengthEncodedString(body, packet.Table); err != nil {
-		return nil, fmt.Errorf("failed to write Table: %w", err)
-	}
-	if err := utils.WriteLengthEncodedString(body, packet.OrgTable); err != nil {
-		return nil, fmt.Errorf("failed to write OrgTable: %w", err)
-	}
-	if err := utils.WriteLengthEncodedString(body, packet.Name); err != nil {
-		return nil, fmt.Errorf("failed to write Name: %w", err)
-	}
-	if err := utils.WriteLengthEncodedString(body, packet.OrgName); err != nil {
-		return nil, fmt.Errorf("failed to write OrgName: %w", err)
-	}
-
-	if framing.ExtendedMetadata() {
-		ext := new(bytes.Buffer)
-		for _, e := range packet.ExtendedMetadata {
-			ext.WriteByte(e.Kind)
-			if err := utils.WriteLengthEncodedString(ext, e.Value); err != nil {
-				return nil, fmt.Errorf("failed to write extended type information: %w", err)
-			}
-		}
-		if err := utils.WriteLengthEncodedInteger(body, uint64(ext.Len())); err != nil {
-			return nil, fmt.Errorf("failed to write extended type information's length: %w", err)
-		}
-		body.Write(ext.Bytes())
-	}
-
-	// Fixed-length fields length (always 0x0c)
-	if err := body.WriteByte(packet.FixedLength); err != nil {
-		return nil, fmt.Errorf("failed to write FixedLength: %w", err)
-	}
-
-	// CharacterSet, ColumnLength, Type, Flags, Decimals
-	if err := binary.Write(body, binary.LittleEndian, packet.CharacterSet); err != nil {
-		return nil, fmt.Errorf("failed to write CharacterSet: %w", err)
-	}
-	if err := binary.Write(body, binary.LittleEndian, packet.ColumnLength); err != nil {
-		return nil, fmt.Errorf("failed to write ColumnLength: %w", err)
-	}
-	if err := body.WriteByte(packet.Type); err != nil {
-		return nil, fmt.Errorf("failed to write Type: %w", err)
-	}
-	if err := binary.Write(body, binary.LittleEndian, packet.Flags); err != nil {
-		return nil, fmt.Errorf("failed to write Flags: %w", err)
-	}
-	if err := body.WriteByte(packet.Decimals); err != nil {
-		return nil, fmt.Errorf("failed to write Decimals: %w", err)
-	}
-
-	// Filler (2 bytes)
-	filler := packet.Filler
-	if len(filler) != 2 {
-		filler = []byte{0x00, 0x00}
-	}
-	if _, err := body.Write(filler); err != nil {
-		return nil, fmt.Errorf("failed to write Filler: %w", err)
-	}
-
-	// Optional DefaultValue (COM_FIELD_LIST case)
-	if packet.DefaultValue != "" {
-		if err := utils.WriteLengthEncodedString(body, packet.DefaultValue); err != nil {
-			return nil, fmt.Errorf("failed to write DefaultValue: %w", err)
-		}
-	}
-
-	// Prepend header with computed payload length
-	out := new(bytes.Buffer)
-	if err := utils.WriteUint24(out, uint32(body.Len())); err != nil {
-		return nil, fmt.Errorf("failed to write PayloadLength: %w", err)
-	}
-	if err := out.WriteByte(packet.Header.SequenceID); err != nil {
-		return nil, fmt.Errorf("failed to write SequenceID: %w", err)
-	}
-	if _, err := out.Write(body.Bytes()); err != nil {
+func EncodeColumn(ctx context.Context, logger *zap.Logger, packet *mysql.ColumnDefinition41, framing mysql.MetadataFraming) ([]byte, error) {
+	var out bytes.Buffer
+	if _, _, err := WriteColumn(ctx, logger, &out, packet, framing); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil

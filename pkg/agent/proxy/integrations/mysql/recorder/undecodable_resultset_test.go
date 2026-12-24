@@ -372,26 +372,25 @@ func TestRecordV2_UndecodableResponseIsLeftOut(t *testing.T) {
 
 // A COM_STMT_PREPARE whose exchange is left out takes the statement's executes
 // with it: an execute cannot replay without its prepare, so it is left out as
-// well, rather than saved to fail. The command after them is recorded. The
-// prepare is left out when its reply did not decode, or when its command is of
-// 16 MiB or more (framed, so the recording goes on, but not replayable). An
-// exchange left out between a whole prepare and its execute that prepared
-// nothing (a query of 16 MiB or more) forgets no statement.
+// well, rather than saved to fail. The command after them is recorded. A
+// COM_STMT_PREPARE of 16 MiB or more is now recorded along with its execute,
+// and an unrelated left-out exchange (a cursor COM_STMT_FETCH) between a whole
+// prepare and its execute forgets no statement.
 func TestRecordV2_ExecuteOfALeftOutPrepareIsLeftOut(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
-		name         string
-		whole, large bool
-		// largeQuery puts a query of 16 MiB or more, left out, between the
-		// prepare and its execute.
-		largeQuery bool
+		name               string
+		whole, large       bool
+		largeQuery         bool
+		leftOutBetweenStmt bool
 	}{
 		{name: "a whole prepare", whole: true},
 		{name: "a prepare whose reply did not decode"},
 		{name: "a prepare of 16 MiB or more", whole: true, large: true},
 		{name: "a whole prepare, then a query of 16 MiB or more", whole: true, largeQuery: true},
+		{name: "a whole prepare, then a left-out cursor fetch", whole: true, leftOutBetweenStmt: true},
 	} {
-		whole := c.whole && !c.large
+		whole := c.whole
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			col1 := columnPayload(t, undecodableColumns[1])
@@ -416,6 +415,12 @@ func TestRecordV2_ExecuteOfALeftOutPrepareIsLeftOut(t *testing.T) {
 					h.pushClient(splitPacket(append([]byte{mysql.COM_QUERY}, "SELECT '"+strings.Repeat("y", 17<<20)+"'"...), 0), at())
 					h.pushDest(okResponseWithAffectedRows(2, 0), at())
 				}
+				if c.leftOutBetweenStmt {
+					// COM_STMT_FETCH with an immediate EOF reply is framed and left out.
+					fetchCmd := []byte{comStmtFetch, byte(undecodableStmtID), byte(undecodableStmtID >> 8), byte(undecodableStmtID >> 16), byte(undecodableStmtID >> 24), 1, 0, 0, 0}
+					h.pushClient(wrapPacket(fetchCmd, 0), at())
+					h.pushDest(wrapPacket(eofPayload, 1), at())
+				}
 				h.pushClient(stmtExecuteCommand(0, undecodableStmtID), at())
 				for _, p := range resultSet(false, [][]byte{columnPayload(t, undecodableColumns[0]), columnPayload(t, undecodableColumns[1])},
 					[][]byte{binaryRowPayload(1, str("a@example.com"))}) {
@@ -427,13 +432,17 @@ func TestRecordV2_ExecuteOfALeftOutPrepareIsLeftOut(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RecordV2: %v", err)
 			}
-			if n := len(mocksOf(got, "COM_QUERY")); n != 1 {
-				t.Fatalf("the command after them recorded %d mocks, want 1", n)
+			wantQueries := 1
+			if c.largeQuery {
+				wantQueries = 2
+			}
+			if n := len(mocksOf(got, "COM_QUERY")); n != wantQueries {
+				t.Fatalf("COM_QUERY recorded %d mocks, want %d", n, wantQueries)
 			}
 			prepares, executes := len(mocksOf(got, "COM_STMT_PREPARE")), len(mocksOf(got, "COM_STMT_EXECUTE"))
 			if whole {
 				wantLeftOut := 0
-				if c.largeQuery {
+				if c.leftOutBetweenStmt {
 					wantLeftOut = 1
 				}
 				if prepares != 1 || executes != 1 || leftOut.count() != wantLeftOut {

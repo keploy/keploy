@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -60,16 +61,20 @@ func DecodeTextRow(_ context.Context, _ *zap.Logger, data []byte, columns []*mys
 
 // rowscols/textRowPacket.go
 
-func EncodeTextRow(_ context.Context, logger *zap.Logger, row *mysql.TextRow, columns []*mysql.ColumnDefinition41) ([]byte, error) {
-	body := new(bytes.Buffer)
+// WriteTextRow streams row as one or more MySQL wire packets using its
+// recorded SequenceID (splitting payloads >= 16 MiB - 1 across consecutive
+// sequence IDs and emitting a trailing 0-byte packet on exact boundaries)
+// directly to w without allocating a whole-row intermediate buffer.
+func WriteTextRow(ctx context.Context, logger *zap.Logger, w io.Writer, row *mysql.TextRow, columns []*mysql.ColumnDefinition41) (byte, int64, error) {
+	return WriteTextRowWithSeq(ctx, logger, w, row, columns, row.Header.SequenceID)
+}
 
-	// Write each column's value into the body
+// WriteTextRowWithSeq streams a TextRow packet to w starting at seq, splitting
+// payloads >= MaxPacketPayload across sequential packets without mutating row.
+func WriteTextRowWithSeq(_ context.Context, logger *zap.Logger, w io.Writer, row *mysql.TextRow, columns []*mysql.ColumnDefinition41, seq byte) (byte, int64, error) {
+	var totalLen int64
+	var fallback map[int]string
 	for i, col := range columns {
-		// Guard against rows whose Values slice is shorter than the column
-		// list (e.g. malformed mock fixture, or matched mock from a query
-		// that returned a different number of columns). Treat the missing
-		// entry as SQL NULL so the wire packet stays well-formed and the
-		// proxy connection isn't torn down by a recovered panic.
 		var v interface{}
 		if i < len(row.Values) {
 			v = row.Values[i].Value
@@ -82,43 +87,69 @@ func EncodeTextRow(_ context.Context, logger *zap.Logger, row *mysql.TextRow, co
 		}
 		switch x := v.(type) {
 		case nil:
-			// NULL is 0xfb
-			if err := body.WriteByte(0xfb); err != nil {
-				return nil, fmt.Errorf("failed to write NULL: %w", err)
-			}
-
+			totalLen++
 		case string:
-			if err := utils.WriteLengthEncodedString(body, x); err != nil {
-				return nil, fmt.Errorf("failed to write lenenc string: %w", err)
-			}
-
+			totalLen += int64(utils.LengthEncodedIntegerSize(uint64(len(x)))) + int64(len(x))
 		case []byte:
-			// allow blobs as raw bytes in text rows
-			if err := utils.WriteLengthEncodedInteger(body, uint64(len(x))); err != nil {
-				return nil, fmt.Errorf("failed to write len for bytes: %w", err)
-			}
-			if _, err := body.Write(x); err != nil {
-				return nil, fmt.Errorf("failed to write bytes: %w", err)
-			}
-
+			totalLen += int64(utils.LengthEncodedIntegerSize(uint64(len(x)))) + int64(len(x))
 		default:
-			// fall back to the textual form (keeps old recordings working)
 			s := fmt.Sprint(x)
-			if err := utils.WriteLengthEncodedString(body, s); err != nil {
-				return nil, fmt.Errorf("failed to write fallback string: %w", err)
+			if fallback == nil {
+				fallback = make(map[int]string)
+			}
+			fallback[i] = s
+			totalLen += int64(utils.LengthEncodedIntegerSize(uint64(len(s)))) + int64(len(s))
+		}
+	}
+
+	pw := utils.NewPacketChunkWriter(w, totalLen, seq)
+	for i := range columns {
+		var v interface{}
+		if i < len(row.Values) {
+			v = row.Values[i].Value
+		}
+		switch x := v.(type) {
+		case nil:
+			if err := pw.WriteByte(0xfb); err != nil {
+				return 0, 0, fmt.Errorf("failed to write NULL: %w", err)
+			}
+		case string:
+			if err := utils.WriteLengthEncodedIntegerTo(pw, uint64(len(x))); err != nil {
+				return 0, 0, fmt.Errorf("failed to write lenenc string: %w", err)
+			}
+			if len(x) > 0 {
+				if _, err := pw.WriteString(x); err != nil {
+					return 0, 0, fmt.Errorf("failed to write lenenc string: %w", err)
+				}
+			}
+		case []byte:
+			if err := utils.WriteLengthEncodedIntegerTo(pw, uint64(len(x))); err != nil {
+				return 0, 0, fmt.Errorf("failed to write len for bytes: %w", err)
+			}
+			if len(x) > 0 {
+				if _, err := pw.Write(x); err != nil {
+					return 0, 0, fmt.Errorf("failed to write bytes: %w", err)
+				}
+			}
+		default:
+			s := fallback[i]
+			if err := utils.WriteLengthEncodedIntegerTo(pw, uint64(len(s))); err != nil {
+				return 0, 0, fmt.Errorf("failed to write fallback string: %w", err)
+			}
+			if len(s) > 0 {
+				if _, err := pw.WriteString(s); err != nil {
+					return 0, 0, fmt.Errorf("failed to write fallback string: %w", err)
+				}
 			}
 		}
 	}
 
-	// Now prepend the header using the computed length
-	out := new(bytes.Buffer)
-	if err := utils.WriteUint24(out, uint32(body.Len())); err != nil {
-		return nil, fmt.Errorf("failed to write PayloadLength: %w", err)
-	}
-	if err := out.WriteByte(row.Header.SequenceID); err != nil {
-		return nil, fmt.Errorf("failed to write SequenceID: %w", err)
-	}
-	if _, err := out.Write(body.Bytes()); err != nil {
+	return pw.Finish()
+}
+
+func EncodeTextRow(ctx context.Context, logger *zap.Logger, row *mysql.TextRow, columns []*mysql.ColumnDefinition41) ([]byte, error) {
+	var out bytes.Buffer
+	if _, _, err := WriteTextRow(ctx, logger, &out, row, columns); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil

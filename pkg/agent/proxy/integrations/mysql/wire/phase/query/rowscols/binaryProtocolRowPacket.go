@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"strconv"
@@ -222,9 +223,17 @@ func isZeroDateString(s string) bool {
 	return strings.TrimSpace(s) == utils.ZeroDateString
 }
 
-func EncodeBinaryRow(_ context.Context, _ *zap.Logger, row *mysql.BinaryRow, columns []*mysql.ColumnDefinition41) ([]byte, error) {
-	body := new(bytes.Buffer)
+// WriteBinaryRow validates row up-front (before writing any bytes to w) and
+// streams it using its recorded SequenceID as one or more MySQL wire packets
+// (splitting payloads >= 16 MiB - 1 and emitting a trailing 0-byte packet on
+// exact boundaries) without allocating an intermediate row buffer.
+func WriteBinaryRow(ctx context.Context, logger *zap.Logger, w io.Writer, row *mysql.BinaryRow, columns []*mysql.ColumnDefinition41) (byte, int64, error) {
+	return WriteBinaryRowWithSeq(ctx, logger, w, row, columns, row.Header.SequenceID)
+}
 
+// WriteBinaryRowWithSeq streams a BinaryRow packet to w starting at seq,
+// splitting payloads >= MaxPacketPayload across sequential packets.
+func WriteBinaryRowWithSeq(_ context.Context, logger *zap.Logger, w io.Writer, row *mysql.BinaryRow, columns []*mysql.ColumnDefinition41, seq byte) (byte, int64, error) {
 	// The binary protocol null bitmap covers `len(columns)` flags plus a
 	// 2-bit reserved prefix, packed into ceil((len+2)/8) bytes. Validate
 	// up-front so the per-column isNull() lookup below cannot index past
@@ -232,185 +241,192 @@ func EncodeBinaryRow(_ context.Context, _ *zap.Logger, row *mysql.BinaryRow, col
 	// binaryProtocolRowPacket.go:74).
 	wantBitmapLen := (len(columns) + 7 + 2) / 8
 	if len(row.RowNullBuffer) < wantBitmapLen {
-		return nil, fmt.Errorf("encode: null bitmap too short: have %d bytes, need %d for %d columns", len(row.RowNullBuffer), wantBitmapLen, len(columns))
+		return 0, 0, fmt.Errorf("encode: null bitmap too short: have %d bytes, need %d for %d columns", len(row.RowNullBuffer), wantBitmapLen, len(columns))
 	}
 
-	// OK byte
-	if err := body.WriteByte(0x00); err != nil {
-		return nil, fmt.Errorf("failed to write OK byte: %w", err)
-	}
-	// NULL bitmap
-	if _, err := body.Write(row.RowNullBuffer); err != nil {
-		return nil, fmt.Errorf("failed to write NULL bitmap: %w", err)
-	}
-
-	// Values
+	// Pass 1: validate every non-null column and compute exact payload length
+	// before emitting any wire bytes so malformed rows fail cleanly before
+	// partial writes hit the socket.
+	totalLen := int64(1 + len(row.RowNullBuffer))
+	var encodedDates map[int][]byte
 	for i, col := range columns {
 		if isNull(row.RowNullBuffer, i) {
 			continue
 		}
-
-		// The null bitmap declares this column non-null, so we must have a
-		// matching ColumnEntry. Returning an error here lets the recovery
-		// path close the connection cleanly instead of taking the agent
-		// down via an index-out-of-range panic on a malformed mock.
 		if i >= len(row.Values) {
-			return nil, fmt.Errorf("encode: missing value for column %q (row has %d values, columns has %d)", col.Name, len(row.Values), len(columns))
+			return 0, 0, fmt.Errorf("encode: missing value for column %q (row has %d values, columns has %d)", col.Name, len(row.Values), len(columns))
 		}
-
 		ce := row.Values[i]
-
 		if ce.Value == nil {
-			return nil, fmt.Errorf("encode: value for %q is nil but NULL bit not set", columns[i].Name)
+			return 0, 0, fmt.Errorf("encode: value for %q is nil but NULL bit not set", columns[i].Name)
 		}
-
 		switch ce.Type {
 		case mysql.FieldTypeLong, mysql.FieldTypeInt24:
-			n, err := coerceToInt64(ce.Value)
-			if err != nil {
-				return nil, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
+			if _, err := coerceToInt64(ce.Value); err != nil {
+				return 0, 0, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
 			}
-			if ce.Unsigned {
-				if err := binary.Write(body, binary.LittleEndian, uint32(n)); err != nil {
-					return nil, err
-				}
-			} else {
-				if err := binary.Write(body, binary.LittleEndian, int32(n)); err != nil {
-					return nil, err
-				}
-			}
-
+			totalLen += 4
 		case mysql.FieldTypeString, mysql.FieldTypeVarString, mysql.FieldTypeVarChar,
 			mysql.FieldTypeNewDecimal, mysql.FieldTypeDecimal,
 			mysql.FieldTypeJSON, mysql.FieldTypeEnum, mysql.FieldTypeSet:
 			s, ok := ce.Value.(string)
 			if !ok {
-				return nil, fmt.Errorf("string-like field %q not a string", col.Name)
+				return 0, 0, fmt.Errorf("string-like field %q not a string", col.Name)
 			}
-			if err := utils.WriteLengthEncodedString(body, s); err != nil {
-				return nil, err
-			}
-
+			totalLen += int64(utils.LengthEncodedIntegerSize(uint64(len(s)))) + int64(len(s))
 		case mysql.FieldTypeBLOB, mysql.FieldTypeTinyBLOB, mysql.FieldTypeMediumBLOB, mysql.FieldTypeLongBLOB,
 			mysql.FieldTypeBit, mysql.FieldTypeGeometry, mysql.FieldTypeVector:
 			switch v := ce.Value.(type) {
 			case []byte:
-				if err := writeLenEncBytes(body, v); err != nil {
-					return nil, err
-				}
+				totalLen += int64(utils.LengthEncodedIntegerSize(uint64(len(v)))) + int64(len(v))
 			case string:
-				// Write the string's raw bytes. Do NOT try to base64-decode
-				// it: BLOB values are recorded as Go strings (readBinaryValue
-				// stores string(value)), and genuine binary round-trips
-				// through YAML !!binary as []byte (handled above). A plain
-				// text value that happens to be valid base64 (e.g. "high")
-				// would otherwise be silently decoded into garbage bytes,
-				// corrupting the replayed row.
-				if err := writeLenEncBytes(body, []byte(v)); err != nil {
-					return nil, err
-				}
+				totalLen += int64(utils.LengthEncodedIntegerSize(uint64(len(v)))) + int64(len(v))
 			default:
-				return nil, fmt.Errorf("blob-like field %q has unsupported type %T", col.Name, ce.Value)
+				return 0, 0, fmt.Errorf("blob-like field %q has unsupported type %T", col.Name, ce.Value)
 			}
-
 		case mysql.FieldTypeTiny:
-			n, err := coerceToInt64(ce.Value)
-			if err != nil {
-				return nil, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
+			if _, err := coerceToInt64(ce.Value); err != nil {
+				return 0, 0, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
 			}
-			if ce.Unsigned {
-				if err := body.WriteByte(uint8(n)); err != nil {
-					return nil, err
-				}
-			} else {
-				if err := body.WriteByte(byte(int8(n))); err != nil {
-					return nil, err
-				}
-			}
-
+			totalLen++
 		case mysql.FieldTypeShort, mysql.FieldTypeYear:
-			n, err := coerceToInt64(ce.Value)
-			if err != nil {
-				return nil, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
+			if _, err := coerceToInt64(ce.Value); err != nil {
+				return 0, 0, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
 			}
-			if ce.Unsigned {
-				if err := binary.Write(body, binary.LittleEndian, uint16(n)); err != nil {
-					return nil, err
-				}
-			} else {
-				if err := binary.Write(body, binary.LittleEndian, int16(n)); err != nil {
-					return nil, err
-				}
-			}
-
+			totalLen += 2
 		case mysql.FieldTypeLongLong:
-			n, err := coerceToInt64(ce.Value)
-			if err != nil {
-				return nil, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
+			if _, err := coerceToInt64(ce.Value); err != nil {
+				return 0, 0, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
 			}
-			if ce.Unsigned {
-				if err := binary.Write(body, binary.LittleEndian, uint64(n)); err != nil {
-					return nil, err
-				}
-			} else {
-				if err := binary.Write(body, binary.LittleEndian, n); err != nil {
-					return nil, err
-				}
-			}
-
+			totalLen += 8
 		case mysql.FieldTypeFloat:
-			f, err := coerceToFloat64(ce.Value)
-			if err != nil {
-				return nil, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
+			if _, err := coerceToFloat64(ce.Value); err != nil {
+				return 0, 0, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
 			}
-			if err := binary.Write(body, binary.LittleEndian, float32(f)); err != nil {
-				return nil, err
-			}
-
+			totalLen += 4
 		case mysql.FieldTypeDouble:
-			f, err := coerceToFloat64(ce.Value)
-			if err != nil {
-				return nil, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
+			if _, err := coerceToFloat64(ce.Value); err != nil {
+				return 0, 0, fmt.Errorf("column %q: %w", col.Name, kutils.WithholdInput(err))
 			}
-			if err := binary.Write(body, binary.LittleEndian, f); err != nil {
-				return nil, err
-			}
-
+			totalLen += 8
 		case mysql.FieldTypeDate, mysql.FieldTypeNewDate, mysql.FieldTypeTimestamp, mysql.FieldTypeDateTime, mysql.FieldTypeTime:
 			dt, err := encodeBinaryDateTime(ce.Type, ce.Value)
 			if err != nil {
-				return nil, err
+				return 0, 0, err
 			}
-			if _, err := body.Write(dt); err != nil {
-				return nil, err
+			if encodedDates == nil {
+				encodedDates = make(map[int][]byte)
 			}
-
+			encodedDates[i] = dt
+			totalLen += int64(len(dt))
 		default:
-			return nil, fmt.Errorf("unsupported column type: %v", ce.Type)
+			return 0, 0, fmt.Errorf("unsupported column type: %v", ce.Type)
 		}
 	}
 
-	// Prepend header with computed payload length
-	final := new(bytes.Buffer)
-	if err := utils.WriteUint24(final, uint32(body.Len())); err != nil {
-		return nil, fmt.Errorf("write header length: %w", err)
+	// Pass 2: stream row directly into PacketChunkWriter.
+	pw := utils.NewPacketChunkWriter(w, totalLen, seq)
+	if err := pw.WriteByte(0x00); err != nil {
+		return 0, 0, fmt.Errorf("failed to write OK byte: %w", err)
 	}
-	if err := final.WriteByte(row.Header.SequenceID); err != nil {
-		return nil, fmt.Errorf("write header seq: %w", err)
+	if _, err := pw.Write(row.RowNullBuffer); err != nil {
+		return 0, 0, fmt.Errorf("failed to write NULL bitmap: %w", err)
 	}
-	if _, err := final.Write(body.Bytes()); err != nil {
-		return nil, err
+
+	var numBuf [8]byte
+	for i := range columns {
+		if isNull(row.RowNullBuffer, i) {
+			continue
+		}
+		ce := row.Values[i]
+		switch ce.Type {
+		case mysql.FieldTypeLong, mysql.FieldTypeInt24:
+			n, _ := coerceToInt64(ce.Value)
+			binary.LittleEndian.PutUint32(numBuf[:4], uint32(n))
+			if _, err := pw.Write(numBuf[:4]); err != nil {
+				return 0, 0, err
+			}
+		case mysql.FieldTypeString, mysql.FieldTypeVarString, mysql.FieldTypeVarChar,
+			mysql.FieldTypeNewDecimal, mysql.FieldTypeDecimal,
+			mysql.FieldTypeJSON, mysql.FieldTypeEnum, mysql.FieldTypeSet:
+			s := ce.Value.(string)
+			if err := utils.WriteLengthEncodedIntegerTo(pw, uint64(len(s))); err != nil {
+				return 0, 0, err
+			}
+			if len(s) > 0 {
+				if _, err := pw.WriteString(s); err != nil {
+					return 0, 0, err
+				}
+			}
+		case mysql.FieldTypeBLOB, mysql.FieldTypeTinyBLOB, mysql.FieldTypeMediumBLOB, mysql.FieldTypeLongBLOB,
+			mysql.FieldTypeBit, mysql.FieldTypeGeometry, mysql.FieldTypeVector:
+			switch v := ce.Value.(type) {
+			case []byte:
+				if err := utils.WriteLengthEncodedIntegerTo(pw, uint64(len(v))); err != nil {
+					return 0, 0, err
+				}
+				if len(v) > 0 {
+					if _, err := pw.Write(v); err != nil {
+						return 0, 0, err
+					}
+				}
+			case string:
+				// Write the string's raw bytes directly without base64 decoding
+				// and without allocating a []byte(v) copy.
+				if err := utils.WriteLengthEncodedIntegerTo(pw, uint64(len(v))); err != nil {
+					return 0, 0, err
+				}
+				if len(v) > 0 {
+					if _, err := pw.WriteString(v); err != nil {
+						return 0, 0, err
+					}
+				}
+			}
+		case mysql.FieldTypeTiny:
+			n, _ := coerceToInt64(ce.Value)
+			if err := pw.WriteByte(byte(n)); err != nil {
+				return 0, 0, err
+			}
+		case mysql.FieldTypeShort, mysql.FieldTypeYear:
+			n, _ := coerceToInt64(ce.Value)
+			binary.LittleEndian.PutUint16(numBuf[:2], uint16(n))
+			if _, err := pw.Write(numBuf[:2]); err != nil {
+				return 0, 0, err
+			}
+		case mysql.FieldTypeLongLong:
+			n, _ := coerceToInt64(ce.Value)
+			binary.LittleEndian.PutUint64(numBuf[:8], uint64(n))
+			if _, err := pw.Write(numBuf[:8]); err != nil {
+				return 0, 0, err
+			}
+		case mysql.FieldTypeFloat:
+			f, _ := coerceToFloat64(ce.Value)
+			binary.LittleEndian.PutUint32(numBuf[:4], math.Float32bits(float32(f)))
+			if _, err := pw.Write(numBuf[:4]); err != nil {
+				return 0, 0, err
+			}
+		case mysql.FieldTypeDouble:
+			f, _ := coerceToFloat64(ce.Value)
+			binary.LittleEndian.PutUint64(numBuf[:8], math.Float64bits(f))
+			if _, err := pw.Write(numBuf[:8]); err != nil {
+				return 0, 0, err
+			}
+		case mysql.FieldTypeDate, mysql.FieldTypeNewDate, mysql.FieldTypeTimestamp, mysql.FieldTypeDateTime, mysql.FieldTypeTime:
+			if _, err := pw.Write(encodedDates[i]); err != nil {
+				return 0, 0, err
+			}
+		}
 	}
-	return final.Bytes(), nil
+
+	return pw.Finish()
 }
 
-// small helper used above
-func writeLenEncBytes(buf *bytes.Buffer, b []byte) error {
-	if err := utils.WriteLengthEncodedInteger(buf, uint64(len(b))); err != nil {
-		return err
+func EncodeBinaryRow(ctx context.Context, logger *zap.Logger, row *mysql.BinaryRow, columns []*mysql.ColumnDefinition41) ([]byte, error) {
+	var out bytes.Buffer
+	if _, _, err := WriteBinaryRow(ctx, logger, &out, row, columns); err != nil {
+		return nil, err
 	}
-	_, err := buf.Write(b)
-	return err
+	return out.Bytes(), nil
 }
 
 // coerceToInt64 / coerceToFloat64 exist because ce.Value is an

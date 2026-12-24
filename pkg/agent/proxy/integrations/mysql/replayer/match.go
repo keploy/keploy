@@ -2723,10 +2723,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					hasPrefixFold(q, "RELEASE SAVEPOINT "),
 					hasPrefixFold(q, "USE "):
 					// Build a minimal OK; encoder will set length from payload.
-					seq := byte(1)
-					if req.PacketBundle.Header != nil && req.PacketBundle.Header.Header != nil {
-						seq = req.PacketBundle.Header.Header.SequenceID + 1
-					}
+					seq := decodeCtx.NextResponseSeq(&req.PacketBundle)
 					generic := &mysql.Response{
 						PacketBundle: mysql.PacketBundle{
 							Header: &mysql.PacketInfo{
@@ -2868,10 +2865,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			if rp, ok := req.Message.(*mysql.StmtResetPacket); ok {
 				stmtID = rp.StatementID
 			}
-			seq := byte(1)
-			if req.PacketBundle.Header != nil && req.PacketBundle.Header.Header != nil {
-				seq = req.PacketBundle.Header.Header.SequenceID + 1
-			}
+			seq := decodeCtx.NextResponseSeq(&req.PacketBundle)
 			generic := &mysql.Response{
 				PacketBundle: mysql.PacketBundle{
 					Header: &mysql.PacketInfo{
@@ -2901,10 +2895,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				newStmtID := decodeCtx.NextStmtID
 				decodeCtx.NextStmtID++
 
-				seq := byte(1)
-				if req.Header != nil && req.Header.Header != nil {
-					seq = req.Header.Header.SequenceID + 1
-				}
+				seq := decodeCtx.NextResponseSeq(&req.PacketBundle)
 				var paramDefs []*mysql.ColumnDefinition41
 				// eofAfterParams ends the parameter definitions for a
 				// connection that did not negotiate CLIENT_DEPRECATE_EOF:
@@ -2963,14 +2954,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 					},
 				}
 
-				// Wire the synthetic stmtID into the runtime maps so
+				// Wire the synthetic stmtID into the bounded runtime maps so
 				// the subsequent EXECUTE can be resolved by query.
-				if decodeCtx.PreparedStatements != nil {
-					decodeCtx.PreparedStatements[newStmtID] = prepareOk
-				}
-				if decodeCtx.StmtIDToQuery != nil {
-					decodeCtx.StmtIDToQuery[newStmtID] = sp.Query
-				}
+				decodeCtx.RememberPreparedStatement(newStmtID, prepareOk, sp.Query)
 
 				logger.Info("Synthesized PREPARE_OK for unmocked statement (likely TiDB+JDBC cachePrepStmts caching pre-record stmtIDs)",
 					zap.String("query", sqlLogShape(sp.Query)),
@@ -3217,10 +3203,9 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			responseCopy.Message = &prepareOkRespCopy
 
 			if sp, ok := req.Message.(*mysql.StmtPreparePacket); ok && sp != nil {
-				// Store in the prepared statements map so that it can be used during EXEC/CLOSE
-				decodeCtx.PreparedStatements[prepareOkRespCopy.StatementID] = &prepareOkRespCopy
-				// maintain a runtime stmtID -> query map so EXEC/CLOSE can be matched by query.
-				decodeCtx.StmtIDToQuery[prepareOkRespCopy.StatementID] = sp.Query
+				// Store slim metadata + query under the per-connection cap so
+				// EXEC/CLOSE resolve by query without pinning ParamDefs/ColumnDefs.
+				decodeCtx.RememberPreparedStatement(prepareOkRespCopy.StatementID, &prepareOkRespCopy, sp.Query)
 				if debugOn {
 					logger.Debug("Recorded runtime PREP mapping with new statement ID",
 						zap.Uint32("original_stmt_id from mock ", originalStmtID),

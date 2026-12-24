@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -133,6 +134,290 @@ func ReadPacketBufferChecked(ctx context.Context, logger *zap.Logger, conn net.C
 			return packet, nil
 		}
 	}
+}
+
+// ReadCommandPacket reads a complete client command from conn, reassembling
+// any multi-packet command whose packets reach MaxPacketPayload (16 MiB - 1)
+// bytes and verifying that packet 0 carries sequence ID 0 and every
+// continuation packet increments sequence ID by 1.
+//
+// When idleTimeout > 0, the read deadline is armed only while waiting for the
+// initial 4-byte packet header and cleared immediately once that header arrives
+// so a multi-packet (>= 16 MiB) command over a slow or TLS socket never times
+// out mid-transfer. Returns the joined packet (first 4-byte header + full
+// payload) and nextRespSeq, the sequence ID the server's first response packet
+// must carry (lastClientSeq + 1).
+func ReadCommandPacket(ctx context.Context, logger *zap.Logger, conn net.Conn, idleTimeout time.Duration) ([]byte, byte, error) {
+	if idleTimeout > 0 {
+		if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
+			return nil, 0, err
+		}
+	}
+	var expectedSeq byte
+	var packet []byte
+	for {
+		header, err := util.ReadRequiredBytes(ctx, logger, conn, 4)
+		if err != nil {
+			return nil, 0, err
+		}
+		if header[3] != expectedSeq {
+			return nil, 0, fmt.Errorf("mysql command packet out of sequence: got seq %d, expected %d", header[3], expectedSeq)
+		}
+		expectedSeq++
+		payloadLength := GetPayloadLength(header[:3])
+		if packet == nil {
+			if idleTimeout > 0 && payloadLength >= 64<<10 {
+				if derr := conn.SetReadDeadline(time.Time{}); derr != nil {
+					return nil, 0, derr
+				}
+			}
+			packet = header
+		}
+		if payloadLength > 0 {
+			packet, err = util.AppendRequiredBytes(ctx, logger, conn, packet, int(payloadLength))
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if payloadLength < MaxPacketPayload {
+			return packet, expectedSeq, nil
+		}
+	}
+}
+
+// PacketChunkWriter streams one logical MySQL packet payload of known totalLen
+// onto w, splitting payloads >= MaxPacketPayload (16 MiB - 1) into consecutive
+// MySQL wire packets with incrementing sequence IDs and emitting the mandatory
+// trailing 0-byte packet when totalLen is a non-zero exact multiple of
+// MaxPacketPayload. Zero intermediate whole-packet buffers are allocated.
+type PacketChunkWriter struct {
+	w            io.Writer
+	bw           io.ByteWriter
+	rem          int64
+	inChunk      int
+	lastChunkLen int
+	seq          byte
+	wroteAny     bool
+	written      int64
+	hdr          [4]byte
+	one          [1]byte
+}
+
+// NewPacketChunkWriter returns a PacketChunkWriter for a logical MySQL packet
+// whose payload is exactly totalLen bytes, starting at sequence ID seq.
+func NewPacketChunkWriter(w io.Writer, totalLen int64, seq byte) *PacketChunkWriter {
+	bw, _ := w.(io.ByteWriter)
+	return &PacketChunkWriter{
+		w:   w,
+		bw:  bw,
+		rem: totalLen,
+		seq: seq,
+	}
+}
+
+func (p *PacketChunkWriter) writeHeader(chunkLen int) error {
+	if p.bw != nil {
+		if err := p.bw.WriteByte(byte(chunkLen)); err != nil {
+			return err
+		}
+		if err := p.bw.WriteByte(byte(chunkLen >> 8)); err != nil {
+			p.written++
+			return err
+		}
+		if err := p.bw.WriteByte(byte(chunkLen >> 16)); err != nil {
+			p.written += 2
+			return err
+		}
+		if err := p.bw.WriteByte(p.seq); err != nil {
+			p.written += 3
+			return err
+		}
+		p.written += 4
+		p.seq++
+		p.inChunk = chunkLen
+		p.lastChunkLen = chunkLen
+		p.wroteAny = true
+		return nil
+	}
+	p.hdr[0] = byte(chunkLen)
+	p.hdr[1] = byte(chunkLen >> 8)
+	p.hdr[2] = byte(chunkLen >> 16)
+	p.hdr[3] = p.seq
+	n, err := p.w.Write(p.hdr[:])
+	p.written += int64(n)
+	if err != nil {
+		return err
+	}
+	p.seq++
+	p.inChunk = chunkLen
+	p.lastChunkLen = chunkLen
+	p.wroteAny = true
+	return nil
+}
+
+// Write streams b across as many MaxPacketPayload wire packets as needed.
+func (p *PacketChunkWriter) Write(b []byte) (int, error) {
+	if int64(len(b)) > p.rem {
+		return 0, fmt.Errorf("mysql packet payload overflow: writing %d bytes with %d remaining", len(b), p.rem)
+	}
+	totalWritten := 0
+	for len(b) > 0 {
+		if p.inChunk == 0 {
+			chunk := int(min(p.rem, int64(MaxPacketPayload)))
+			if err := p.writeHeader(chunk); err != nil {
+				return totalWritten, err
+			}
+		}
+		take := min(len(b), p.inChunk)
+		n, err := p.w.Write(b[:take])
+		p.written += int64(n)
+		totalWritten += n
+		p.inChunk -= n
+		p.rem -= int64(n)
+		b = b[n:]
+		if err != nil {
+			return totalWritten, err
+		}
+	}
+	return totalWritten, nil
+}
+
+// WriteString streams s without allocating a []byte copy of s.
+func (p *PacketChunkWriter) WriteString(s string) (int, error) {
+	if int64(len(s)) > p.rem {
+		return 0, fmt.Errorf("mysql packet payload overflow: writing %d bytes with %d remaining", len(s), p.rem)
+	}
+	totalWritten := 0
+	for len(s) > 0 {
+		if p.inChunk == 0 {
+			chunk := int(min(p.rem, int64(MaxPacketPayload)))
+			if err := p.writeHeader(chunk); err != nil {
+				return totalWritten, err
+			}
+		}
+		take := min(len(s), p.inChunk)
+		n, err := io.WriteString(p.w, s[:take])
+		p.written += int64(n)
+		totalWritten += n
+		p.inChunk -= n
+		p.rem -= int64(n)
+		s = s[n:]
+		if err != nil {
+			return totalWritten, err
+		}
+	}
+	return totalWritten, nil
+}
+
+// WriteByte writes one payload byte without heap allocation.
+func (p *PacketChunkWriter) WriteByte(c byte) error {
+	p.one[0] = c
+	_, err := p.Write(p.one[:])
+	return err
+}
+
+// Finish verifies that all expected payload bytes were written and emits a
+// 0-byte packet when totalLen was 0 or ended on an exact MaxPacketPayload
+// boundary. Returns the next sequence ID and total wire bytes written.
+func (p *PacketChunkWriter) Finish() (byte, int64, error) {
+	if p.rem != 0 {
+		return p.seq, p.written, fmt.Errorf("mysql packet framing mismatch: %d payload bytes remaining", p.rem)
+	}
+	if !p.wroteAny || p.lastChunkLen == MaxPacketPayload {
+		if err := p.writeHeader(0); err != nil {
+			return p.seq, p.written, err
+		}
+	}
+	return p.seq, p.written, nil
+}
+
+// WriteFramedPayload writes payload to w using MySQL multi-packet framing
+// starting at seq, returning the next sequence ID and total wire bytes written.
+func WriteFramedPayload(w io.Writer, payload []byte, seq byte) (byte, int64, error) {
+	pw := NewPacketChunkWriter(w, int64(len(payload)), seq)
+	if len(payload) > 0 {
+		if _, err := pw.Write(payload); err != nil {
+			return pw.seq, pw.written, err
+		}
+	}
+	return pw.Finish()
+}
+
+// WriteLengthEncodedIntegerTo writes num as a MySQL length-encoded integer
+// directly to w without heap allocation on buffered writers.
+func WriteLengthEncodedIntegerTo(w io.Writer, num uint64) error {
+	if bw, ok := w.(io.ByteWriter); ok {
+		switch {
+		case num <= 250:
+			return bw.WriteByte(byte(num))
+		case num <= 0xFFFF:
+			if err := bw.WriteByte(0xFC); err != nil {
+				return err
+			}
+			if err := bw.WriteByte(byte(num)); err != nil {
+				return err
+			}
+			return bw.WriteByte(byte(num >> 8))
+		case num <= 0xFFFFFF:
+			if err := bw.WriteByte(0xFD); err != nil {
+				return err
+			}
+			if err := bw.WriteByte(byte(num)); err != nil {
+				return err
+			}
+			if err := bw.WriteByte(byte(num >> 8)); err != nil {
+				return err
+			}
+			return bw.WriteByte(byte(num >> 16))
+		default:
+			if err := bw.WriteByte(0xFE); err != nil {
+				return err
+			}
+			for i := 0; i < 8; i++ {
+				if err := bw.WriteByte(byte(num >> (8 * i))); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	var buf [9]byte
+	switch {
+	case num <= 250:
+		buf[0] = byte(num)
+		_, err := w.Write(buf[:1])
+		return err
+	case num <= 0xFFFF:
+		buf[0] = 0xFC
+		binary.LittleEndian.PutUint16(buf[1:3], uint16(num))
+		_, err := w.Write(buf[:3])
+		return err
+	case num <= 0xFFFFFF:
+		buf[0] = 0xFD
+		buf[1] = byte(num)
+		buf[2] = byte(num >> 8)
+		buf[3] = byte(num >> 16)
+		_, err := w.Write(buf[:4])
+		return err
+	default:
+		buf[0] = 0xFE
+		binary.LittleEndian.PutUint64(buf[1:9], num)
+		_, err := w.Write(buf[:9])
+		return err
+	}
+}
+
+// WriteLengthEncodedStringTo writes s as a MySQL length-encoded string to w
+// without allocating a []byte copy of s.
+func WriteLengthEncodedStringTo(w io.Writer, s string) error {
+	if err := WriteLengthEncodedIntegerTo(w, uint64(len(s))); err != nil {
+		return err
+	}
+	if len(s) == 0 {
+		return nil
+	}
+	_, err := io.WriteString(w, s)
+	return err
 }
 
 // BytesToMySQLPacket converts a byte slice to a MySQL packet

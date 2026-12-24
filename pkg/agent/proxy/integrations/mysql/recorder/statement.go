@@ -27,10 +27,7 @@ func rememberPrepared(decodeCtx *wire.DecodeContext, cmd, resp *mysql.PacketBund
 	if !ok {
 		return
 	}
-	if decodeCtx.StmtIDToQuery == nil {
-		decodeCtx.StmtIDToQuery = make(map[uint32]string)
-	}
-	decodeCtx.StmtIDToQuery[stmtID] = query
+	decodeCtx.RememberPreparedStatement(stmtID, nil, query)
 }
 
 // stampStatementQuery records, on a command that names a prepared statement,
@@ -46,7 +43,7 @@ func stampStatementQuery(decodeCtx *wire.DecodeContext, cmd *mysql.PacketBundle)
 	}
 	cmd.SetStoredQuery(decodeCtx.StmtIDToQuery[stmtID])
 	if _, closes := cmd.Message.(*mysql.StmtClosePacket); closes {
-		delete(decodeCtx.StmtIDToQuery, stmtID)
+		decodeCtx.ForgetPreparedStatement(stmtID)
 	}
 }
 
@@ -64,6 +61,5 @@ func forgetPrepared(decodeCtx *wire.DecodeContext, sp *mysql.StmtPrepareOkPacket
 	if sp == nil {
 		return
 	}
-	delete(decodeCtx.PreparedStatements, sp.StatementID)
-	delete(decodeCtx.StmtIDToQuery, sp.StatementID)
+	decodeCtx.ForgetPreparedStatement(sp.StatementID)
 }

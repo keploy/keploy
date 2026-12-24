@@ -1,6 +1,7 @@
 package replayer
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -47,6 +48,10 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 	// why the response "body" bucket must not soften request matching).
 	userBodyNoise := requestBodyNoise(opts.NoiseConfig)
 
+	// Reusable buffered writer for streaming responses (including multi-thousand-row
+	// and >= 16 MiB result sets) directly onto clientConn in O(1) memory.
+	bw := bufio.NewWriterSize(clientConn, 64<<10)
+
 	commandCount := 0
 	for {
 		select {
@@ -55,38 +60,20 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 		default:
 			commandCount++
 
-			// logger.Debug("Starting new command iteration",
-			// zap.Int("command_count", commandCount))
-
-			// Set a read deadline on the client connection.
-			// opts.SQLDelay is a time.Duration; multiplying by time.Second (the old
-			// code) either produced 0 when the caller sent SQLDelay=0 or overflowed
-			// int64 when the caller sent a real seconds-valued Duration — both cases
-			// expired the deadline immediately and hot-looped at 50ms/iter forever.
+			// Set a read deadline on the client connection while waiting for
+			// the next command's initial 4-byte header. ReadCommandPacket
+			// clears the deadline as soon as the header arrives so >= 16 MiB
+			// multi-packet commands never time out mid-body.
 			readTimeout := 2 * opts.SQLDelay
 			if readTimeout < time.Second {
 				readTimeout = 2 * time.Second
 			}
-			err := clientConn.SetReadDeadline(time.Now().Add(readTimeout))
-			if err != nil {
-				utils.LogError(logger, err, "failed to set read deadline on client conn")
-				return err
-			}
 
-			// logger.Debug("About to read next command from client",
-			// 	zap.Int("command_count", commandCount),
-			// 	zap.Duration("read_timeout", readTimeout))
-
-			// read the command from the client
-			command, err := mysqlUtils.ReadPacketBuffer(ctx, logger, clientConn)
+			command, nextRespSeq, err := mysqlUtils.ReadCommandPacket(ctx, logger, clientConn, readTimeout)
 			if err != nil {
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
 					// Idle wait: keep the connection open and continue polling
-					// logger.Debug("read timeout waiting for next client command; keeping connection open")
-					// Optional: back off a bit to avoid hot loop
 					time.Sleep(50 * time.Millisecond)
-					// Clear deadline or set another future deadline, then keep looping
-					_ = clientConn.SetReadDeadline(time.Now().Add(readTimeout))
 					continue
 				}
 				if err == io.EOF {
@@ -102,12 +89,8 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 					zap.Int("command_size_bytes", len(command)))
 			}
 
-			// reset the read deadline
-			err = clientConn.SetReadDeadline(time.Time{})
-			if err != nil {
-				utils.LogError(logger, err, "failed to reset read deadline on client conn")
-				return err
-			}
+			decodeCtx.LastRequestNextSeq = nextRespSeq
+			decodeCtx.HasLastRequestNextSeq = true
 
 			// Decode the command
 			commandPkt, err := wire.DecodePayload(ctx, logger, command, clientConn, decodeCtx)
@@ -236,7 +219,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				// The connection serves on after a miss: a statement the
 				// client closed is forgotten whether or not its close matched.
 				forgetClosedStatement(logger, commandPkt, decodeCtx)
-				answered, err := answerMiss(ctx, logger, clientConn, req, decodeCtx, missErr)
+				answered, err := answerMiss(ctx, logger, clientConn, bw, req, decodeCtx, missErr)
 				if !answered {
 					logger.Error("Connection closing due to no matching mock found.", missFields...)
 					return err
@@ -251,6 +234,7 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 			}
 
 			forgetClosedStatement(logger, commandPkt, decodeCtx)
+			decodeCtx.ResetPreparedStatementsOnSessionReset(commandPkt, &resp.PacketBundle)
 
 			// We could have just returned before matching the command for no response commands.
 			// But we need to remove the corresponding mock from the mockDb for no response commands.
@@ -264,33 +248,24 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				continue
 			}
 
-			//Encode the matched resp
-			buf, err := wire.EncodeToBinary(ctx, logger, &resp.PacketBundle, clientConn, decodeCtx)
-			if err != nil {
-				// The encoder's errors quote recorded values (a row's
-				// column it cannot write): withheld.
-				err = utils.WithholdInput(err)
-				utils.LogError(logger, err, "failed to encode the response", zap.String("response_type", responseKind(resp)))
-				return err
+			// Stream the matched response row-by-row onto the buffered connection
+			// writer so large result sets and >= 16 MiB rows serve in O(1) memory.
+			written, err := wire.WriteEncoded(ctx, logger, bw, &resp.PacketBundle, clientConn, decodeCtx)
+			if err == nil {
+				err = bw.Flush()
 			}
-
-			if ce := logger.Check(zap.DebugLevel, "About to write response to client"); ce != nil {
-				ce.Write(zap.String("request_type", req.Header.Type),
-					zap.String("response_type", resp.Header.Type),
-					zap.Int("response_size_bytes", len(buf)),
-					zap.Int("commands_processed", commandCount))
-			}
-
-			// Write the response to the client
-			_, err = clientConn.Write(buf)
 			if err != nil {
 				if ctx.Err() != nil {
 					logger.Debug("context done while writing the response to the client", zap.Error(ctx.Err()))
 					return ctx.Err()
 				}
+				// The encoder's errors quote recorded values (a row's
+				// column it cannot write): withheld.
+				err = utils.WithholdInput(err)
 				logger.Error("Failed to write response to client",
 					zap.Error(err),
 					zap.String("request_type", req.Header.Type),
+					zap.String("response_type", responseKind(resp)),
 					zap.Int("commands_processed", commandCount))
 				utils.LogError(logger, err, "failed to write the response to the client")
 				return err
@@ -299,14 +274,14 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 			if ce := logger.Check(zap.DebugLevel, "successfully wrote the response to the client"); ce != nil {
 				ce.Write(zap.Any("request", req.Header.Type),
 					zap.String("response_type", resp.Header.Type),
-					zap.Int("response_size_bytes", len(buf)),
+					zap.Int64("response_size_bytes", written),
 					zap.Int("commands_processed", commandCount))
 			}
 
 			// Check connection state after writing large response
-			if len(buf) > 1000 {
+			if written > 1000 {
 				if ce := logger.Check(zap.DebugLevel, "Large response written, checking connection state"); ce != nil {
-					ce.Write(zap.Int("response_size_bytes", len(buf)),
+					ce.Write(zap.Int64("response_size_bytes", written),
 						zap.String("request_type", req.Header.Type))
 				}
 			}
@@ -352,10 +327,7 @@ func forgetClosedStatement(logger *zap.Logger, commandPkt *mysql.PacketBundle, d
 	if !ok {
 		return
 	}
-	delete(decodeCtx.PreparedStatements, closePacket.StatementID)
-	if decodeCtx.StmtIDToQuery != nil {
-		delete(decodeCtx.StmtIDToQuery, closePacket.StatementID)
-	}
+	decodeCtx.ForgetPreparedStatement(closePacket.StatementID)
 	if ce := logger.Check(zap.DebugLevel, "Cleaned up prepared statement"); ce != nil {
 		ce.Write(zap.Uint32("StatementID", closePacket.StatementID))
 	}
@@ -403,18 +375,16 @@ const (
 // When the ERR packet cannot be written the connection ends: answered is
 // false, and err is the miss marked reported (models.MismatchReported), so the
 // proxy logs it and does not queue it a second time.
-func answerMiss(ctx context.Context, logger *zap.Logger, clientConn net.Conn, req mysql.Request, decodeCtx *wire.DecodeContext, missErr error) (answered bool, err error) {
+func answerMiss(ctx context.Context, logger *zap.Logger, clientConn net.Conn, bw *bufio.Writer, req mysql.Request, decodeCtx *wire.DecodeContext, missErr error) (answered bool, err error) {
 	if !models.ReportMockMismatch(ctx, missErr) {
 		return false, missErr
 	}
 	if wire.IsNoResponseCommand(req.Header.Type) {
 		return true, nil
 	}
-	// The answer's sequence id is one past the command's, as every answer's.
-	var seq uint8 = 1
-	if req.Header != nil && req.Header.Header != nil {
-		seq = req.Header.Header.SequenceID + 1
-	}
+	// The answer's sequence id is one past the command's last packet (1 for
+	// single-packet commands, 2+ after a >= 16 MiB multi-packet command).
+	seq := decodeCtx.NextResponseSeq(&req.PacketBundle)
 	errPkt := &mysql.PacketBundle{
 		Header: &mysql.PacketInfo{Type: mysql.StatusToString(mysql.ERR), Header: &mysql.Header{SequenceID: seq}},
 		Message: &mysql.ERRPacket{
@@ -425,9 +395,13 @@ func answerMiss(ctx context.Context, logger *zap.Logger, clientConn net.Conn, re
 			ErrorMessage:   missErrMessage,
 		},
 	}
-	buf, err := wire.EncodeToBinary(ctx, logger, errPkt, clientConn, decodeCtx)
-	if err == nil {
-		_, err = clientConn.Write(buf)
+	if bw != nil {
+		_, err = wire.WriteEncoded(ctx, logger, bw, errPkt, clientConn, decodeCtx)
+		if err == nil {
+			err = bw.Flush()
+		}
+	} else {
+		_, err = wire.WriteEncoded(ctx, logger, clientConn, errPkt, clientConn, decodeCtx)
 	}
 	if err != nil {
 		logger.Debug("could not answer a command with no matching mock with an error", zap.Error(err))

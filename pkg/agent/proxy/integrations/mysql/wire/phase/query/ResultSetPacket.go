@@ -3,7 +3,9 @@ package query
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire/phase/query/rowscols"
@@ -52,112 +54,208 @@ func ColumnCountPayloadLen(count uint64, framing mysql.MetadataFraming) int {
 	return n
 }
 
-// EncodeTextResultSet encodes resultSet framed as the connection it is sent on
-// negotiated (see mysql.MetadataFraming).
-func EncodeTextResultSet(ctx context.Context, logger *zap.Logger, resultSet *mysql.TextResultSet, framing mysql.MetadataFraming) ([]byte, error) {
-	buf := new(bytes.Buffer)
+// writeShiftedPacket writes a raw MySQL packet (4-byte header + payload) to w,
+// adding seqDelta (mod 256) to its SequenceID byte without mutating pkt.
+func writeShiftedPacket(w io.Writer, pkt []byte, seqDelta byte) (int64, error) {
+	if seqDelta == 0 || len(pkt) < 4 {
+		n, err := w.Write(pkt)
+		return int64(n), err
+	}
+	var hdr [4]byte
+	copy(hdr[:], pkt[:4])
+	hdr[3] += seqDelta
+	n1, err := w.Write(hdr[:])
+	if err != nil {
+		return int64(n1), err
+	}
+	if len(pkt) == 4 {
+		return int64(n1), nil
+	}
+	n2, err := w.Write(pkt[4:])
+	return int64(n1 + n2), err
+}
+
+// writeTextResultSetBody streams a TextResultSet's wire bytes (without the
+// initial 4-byte column-count header) directly to w, row by row, adding
+// seqDelta (mod 256) to every packet's sequence ID without mutating resultSet.
+func writeTextResultSetBody(ctx context.Context, logger *zap.Logger, w io.Writer, resultSet *mysql.TextResultSet, seqDelta byte, framing mysql.MetadataFraming) (int64, error) {
+	var written int64
 
 	// Encode the column count
-	if err := utils.WriteLengthEncodedInteger(buf, resultSet.ColumnCount); err != nil {
-		return nil, fmt.Errorf("failed to write column count for text resultset: %w", err)
+	if err := utils.WriteLengthEncodedIntegerTo(w, resultSet.ColumnCount); err != nil {
+		return written, fmt.Errorf("failed to write column count for text resultset: %w", err)
 	}
+	written += int64(utils.LengthEncodedIntegerSize(resultSet.ColumnCount))
 
 	// The metadata-follows byte: the definitions always follow here.
 	if framing.MetadataFollows() {
-		buf.WriteByte(1)
+		n, err := w.Write([]byte{1})
+		written += int64(n)
+		if err != nil {
+			return written, fmt.Errorf("failed to write metadata-follows byte for text resultset: %w", err)
+		}
 	}
 
-	// Encode the column definition packets
+	// Stream column definition packets
 	for _, column := range resultSet.Columns {
-		columnBytes, err := rowscols.EncodeColumn(ctx, logger, column, framing)
+		_, n, err := rowscols.WriteColumnWithSeq(ctx, logger, w, column, column.Header.SequenceID+seqDelta, framing)
+		written += n
 		if err != nil {
-			return nil, fmt.Errorf("failed to encode column for text resultset: %w", err)
-		}
-		if _, err := buf.Write(columnBytes); err != nil {
-			return nil, fmt.Errorf("failed to write column for text resultset: %w", err)
+			return written, fmt.Errorf("failed to encode column for text resultset: %w", err)
 		}
 	}
 
 	// Write the EOF packet after columns if present
 	if len(resultSet.EOFAfterColumns) != 0 {
-		if _, err := buf.Write(resultSet.EOFAfterColumns); err != nil {
-			return nil, fmt.Errorf("failed to write EOF packet after columns for text resultset: %w", err)
+		n, err := writeShiftedPacket(w, resultSet.EOFAfterColumns, seqDelta)
+		written += n
+		if err != nil {
+			return written, fmt.Errorf("failed to write EOF packet after columns for text resultset: %w", err)
 		}
 	}
 
-	// Encode each row data packet
+	// Stream each row data packet one by one
 	for _, row := range resultSet.Rows {
-		rowBytes, err := rowscols.EncodeTextRow(ctx, logger, row, resultSet.Columns)
+		_, n, err := rowscols.WriteTextRowWithSeq(ctx, logger, w, row, resultSet.Columns, row.Header.SequenceID+seqDelta)
+		written += n
 		if err != nil {
-			return nil, fmt.Errorf("failed to encode row for text resultset: %w", err)
-		}
-		if _, err := buf.Write(rowBytes); err != nil {
-			return nil, fmt.Errorf("failed to write row for text resultset: %w", err)
+			return written, fmt.Errorf("failed to encode row for text resultset: %w", err)
 		}
 	}
+
 	// Write the final response (EOF or OK-replacing-EOF) if present
 	if resultSet.FinalResponse != nil && (utils.IsEOFPacket(resultSet.FinalResponse.Data) || utils.IsOKReplacingEOF(resultSet.FinalResponse.Data)) {
-		if _, err := buf.Write(resultSet.FinalResponse.Data); err != nil {
-			return nil, fmt.Errorf("failed to write final response packet: %w", err)
+		n, err := writeShiftedPacket(w, resultSet.FinalResponse.Data, seqDelta)
+		written += n
+		if err != nil {
+			return written, fmt.Errorf("failed to write final response packet: %w", err)
 		}
 	}
 
+	return written, nil
+}
+
+// WriteTextResultSet streams a complete TextResultSet (including its initial
+// 4-byte column-count packet header) directly to w, row by row.
+func WriteTextResultSet(ctx context.Context, logger *zap.Logger, w io.Writer, resultSet *mysql.TextResultSet, firstSeq byte, framing mysql.MetadataFraming) (int64, error) {
+	return WriteTextResultSetWithSeqDelta(ctx, logger, w, resultSet, firstSeq, 0, framing)
+}
+
+// WriteTextResultSetWithSeqDelta streams a complete TextResultSet starting at
+// firstSeq and shifting every subsequent packet's sequence ID by seqDelta.
+func WriteTextResultSetWithSeqDelta(ctx context.Context, logger *zap.Logger, w io.Writer, resultSet *mysql.TextResultSet, firstSeq, seqDelta byte, framing mysql.MetadataFraming) (int64, error) {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(ColumnCountPayloadLen(resultSet.ColumnCount, framing)))
+	hdr[3] = firstSeq
+	n, err := w.Write(hdr[:])
+	if err != nil {
+		return int64(n), err
+	}
+	bodyN, err := writeTextResultSetBody(ctx, logger, w, resultSet, seqDelta, framing)
+	return int64(n) + bodyN, err
+}
+
+// EncodeTextResultSet encodes resultSet framed as the connection it is sent on
+// negotiated (see mysql.MetadataFraming).
+func EncodeTextResultSet(ctx context.Context, logger *zap.Logger, resultSet *mysql.TextResultSet, framing mysql.MetadataFraming) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, err := writeTextResultSetBody(ctx, logger, &buf, resultSet, 0, framing); err != nil {
+		return nil, err
+	}
 	return buf.Bytes(), nil
+}
+
+// writeBinaryResultSetBody streams a BinaryProtocolResultSet's wire bytes
+// (without the initial 4-byte column-count header) directly to w, row by row,
+// adding seqDelta (mod 256) to every packet's sequence ID without mutating resultSet.
+func writeBinaryResultSetBody(ctx context.Context, logger *zap.Logger, w io.Writer, resultSet *mysql.BinaryProtocolResultSet, seqDelta byte, framing mysql.MetadataFraming) (int64, error) {
+	var written int64
+
+	// Encode the column count
+	if err := utils.WriteLengthEncodedIntegerTo(w, resultSet.ColumnCount); err != nil {
+		return written, fmt.Errorf("failed to write column count: %w", err)
+	}
+	written += int64(utils.LengthEncodedIntegerSize(resultSet.ColumnCount))
+
+	// The metadata-follows byte: the definitions always follow here.
+	if framing.MetadataFollows() {
+		n, err := w.Write([]byte{1})
+		written += int64(n)
+		if err != nil {
+			return written, fmt.Errorf("failed to write metadata-follows byte: %w", err)
+		}
+	}
+
+	// Stream column definition packets
+	for _, column := range resultSet.Columns {
+		_, n, err := rowscols.WriteColumnWithSeq(ctx, logger, w, column, column.Header.SequenceID+seqDelta, framing)
+		written += n
+		if err != nil {
+			return written, fmt.Errorf("failed to encode column: %w", err)
+		}
+	}
+
+	// Write the EOF packet after columns if present
+	if len(resultSet.EOFAfterColumns) != 0 {
+		n, err := writeShiftedPacket(w, resultSet.EOFAfterColumns, seqDelta)
+		written += n
+		if err != nil {
+			return written, fmt.Errorf("failed to write EOF packet after columns: %w", err)
+		}
+	}
+
+	// Stream each row data packet one by one
+	for _, row := range resultSet.Rows {
+		_, n, err := rowscols.WriteBinaryRowWithSeq(ctx, logger, w, row, resultSet.Columns, row.Header.SequenceID+seqDelta)
+		written += n
+		if err != nil {
+			return written, fmt.Errorf("failed to encode row: %w", err)
+		}
+	}
+
+	// Write the final response (EOF or OK-replacing-EOF) if present
+	if resultSet.FinalResponse != nil && (utils.IsEOFPacket(resultSet.FinalResponse.Data) || utils.IsOKReplacingEOF(resultSet.FinalResponse.Data)) {
+		if logger != nil && logger.Core().Enabled(zap.DebugLevel) {
+			logger.Debug("Writing final response packet for BinaryProtocolResultSet",
+				zap.Int("final_response_length", len(resultSet.FinalResponse.Data)),
+				zap.Bool("is_ok_replacing_eof", utils.IsOKReplacingEOF(resultSet.FinalResponse.Data)))
+		}
+		n, err := writeShiftedPacket(w, resultSet.FinalResponse.Data, seqDelta)
+		written += n
+		if err != nil {
+			return written, fmt.Errorf("failed to write final response packet: %w", err)
+		}
+	}
+
+	return written, nil
+}
+
+// WriteBinaryResultSet streams a complete BinaryProtocolResultSet (including
+// its initial 4-byte column-count packet header) directly to w, row by row.
+func WriteBinaryResultSet(ctx context.Context, logger *zap.Logger, w io.Writer, resultSet *mysql.BinaryProtocolResultSet, firstSeq byte, framing mysql.MetadataFraming) (int64, error) {
+	return WriteBinaryResultSetWithSeqDelta(ctx, logger, w, resultSet, firstSeq, 0, framing)
+}
+
+// WriteBinaryResultSetWithSeqDelta streams a complete BinaryProtocolResultSet
+// starting at firstSeq and shifting every subsequent packet's sequence ID by seqDelta.
+func WriteBinaryResultSetWithSeqDelta(ctx context.Context, logger *zap.Logger, w io.Writer, resultSet *mysql.BinaryProtocolResultSet, firstSeq, seqDelta byte, framing mysql.MetadataFraming) (int64, error) {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(ColumnCountPayloadLen(resultSet.ColumnCount, framing)))
+	hdr[3] = firstSeq
+	n, err := w.Write(hdr[:])
+	if err != nil {
+		return int64(n), err
+	}
+	bodyN, err := writeBinaryResultSetBody(ctx, logger, w, resultSet, seqDelta, framing)
+	return int64(n) + bodyN, err
 }
 
 // EncodeBinaryResultSet encodes resultSet framed as the connection it is sent on
 // negotiated (see mysql.MetadataFraming).
 func EncodeBinaryResultSet(ctx context.Context, logger *zap.Logger, resultSet *mysql.BinaryProtocolResultSet, framing mysql.MetadataFraming) ([]byte, error) {
-	buf := new(bytes.Buffer)
-
-	// Encode the column count
-	if err := utils.WriteLengthEncodedInteger(buf, resultSet.ColumnCount); err != nil {
-		return nil, fmt.Errorf("failed to write column count: %w", err)
+	var buf bytes.Buffer
+	if _, err := writeBinaryResultSetBody(ctx, logger, &buf, resultSet, 0, framing); err != nil {
+		return nil, err
 	}
-
-	// The metadata-follows byte: the definitions always follow here.
-	if framing.MetadataFollows() {
-		buf.WriteByte(1)
-	}
-
-	// Encode the column definition packets
-	for _, column := range resultSet.Columns {
-		columnBytes, err := rowscols.EncodeColumn(ctx, logger, column, framing)
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode column: %w", err)
-		}
-		if _, err := buf.Write(columnBytes); err != nil {
-			return nil, fmt.Errorf("failed to write column: %w", err)
-		}
-	}
-
-	// Write the EOF packet after columns
-	if _, err := buf.Write(resultSet.EOFAfterColumns); err != nil {
-		return nil, fmt.Errorf("failed to write EOF packet after columns: %w", err)
-	}
-
-	// Encode each row data packet
-	for _, row := range resultSet.Rows {
-		rowBytes, err := rowscols.EncodeBinaryRow(ctx, logger, row, resultSet.Columns)
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode row: %w", err)
-		}
-		if _, err := buf.Write(rowBytes); err != nil {
-			return nil, fmt.Errorf("failed to write row: %w", err)
-		}
-	}
-
-	// Write the final response (EOF or OK-replacing-EOF) if present
-	if resultSet.FinalResponse != nil && (utils.IsEOFPacket(resultSet.FinalResponse.Data) || utils.IsOKReplacingEOF(resultSet.FinalResponse.Data)) {
-		if logger.Core().Enabled(zap.DebugLevel) {
-			logger.Debug("Writing final response packet for BinaryProtocolResultSet",
-				zap.Int("final_response_length", len(resultSet.FinalResponse.Data)),
-				zap.Bool("is_ok_replacing_eof", utils.IsOKReplacingEOF(resultSet.FinalResponse.Data)))
-		}
-		if _, err := buf.Write(resultSet.FinalResponse.Data); err != nil {
-			return nil, fmt.Errorf("failed to write final response packet: %w", err)
-		}
-	}
-
 	return buf.Bytes(), nil
 }

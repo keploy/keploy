@@ -54,12 +54,16 @@ func TestStampStatementQueryRecordsThePreparedQuery(t *testing.T) {
 	}
 
 	closer := &mysql.PacketBundle{Message: &mysql.StmtClosePacket{StatementID: 4}}
+	dctx.RememberPreparedStatement(4, &mysql.StmtPrepareOkPacket{StatementID: 4, NumParams: 1}, "")
 	stampStatementQuery(dctx, closer)
 	if got := closer.StoredQuery(); got != "SELECT ?" {
 		t.Errorf("the CLOSE's stored query %q, want %q", got, "SELECT ?")
 	}
 	if _, open := dctx.StmtIDToQuery[4]; open {
-		t.Error("the statement is still known after its COM_STMT_CLOSE")
+		t.Error("the statement is still known in StmtIDToQuery after its COM_STMT_CLOSE")
+	}
+	if _, open := dctx.PreparedStatements[4]; open {
+		t.Error("the statement is still retained in PreparedStatements after its COM_STMT_CLOSE")
 	}
 }
 

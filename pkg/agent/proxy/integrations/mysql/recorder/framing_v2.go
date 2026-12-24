@@ -274,10 +274,7 @@ func clearSkippedCommandState(decodeCtx *wire.DecodeContext, clientKey net.Conn,
 			delete(decodeCtx.LongDataParams, stmtID)
 		}
 	case mysql.COM_RESET_CONNECTION, mysql.COM_CHANGE_USER:
-		clear(decodeCtx.PreparedStatements)
-		clear(decodeCtx.StmtIDToQuery)
-		clear(decodeCtx.LongDataParams)
-		clear(decodeCtx.StmtParamTypes)
+		decodeCtx.ResetPreparedStatements()
 	}
 }
 
@@ -484,14 +481,14 @@ func commandByte(cmd []byte) byte {
 // NextRequest found and has not taken is whole). One that does not (in the
 // middle of a chunk) is not where the client's stream can be taken up again:
 // lost framing.
-func nextCommandAfterFault(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, walk *packetWalk) (cmdBuf []byte, respFirst byte, joined bool, first fakeconn.Chunk, err error) {
+func nextCommandAfterFault(ctx context.Context, logger *zap.Logger, sess *supervisor.Session, walk *packetWalk) (cmdBuf []byte, respFirst byte, first fakeconn.Chunk, err error) {
 	// prevSeq and prevData: the last packet passed over ended at sequence id
 	// prevSeq, and carried data (one has been passed over: passed).
 	var prevSeq byte
 	prevData, passed := false, false
 	for {
 		if first, err = sess.NextRequest(models.MySQL, false); err != nil {
-			return nil, 0, false, first, err
+			return nil, 0, first, err
 		}
 		atChunk := sess.ClientStream.AtChunkBoundary()
 		var cs commandSeq
@@ -508,7 +505,7 @@ func nextCommandAfterFault(ctx context.Context, logger *zap.Logger, sess *superv
 			return cs.take(header)
 		})
 		if err != nil {
-			return nil, 0, false, first, err
+			return nil, 0, first, err
 		}
 		if inExchange {
 			prevSeq, prevData, passed = lastSeq, len(buf) > 4, true
@@ -517,9 +514,9 @@ func nextCommandAfterFault(ctx context.Context, logger *zap.Logger, sess *superv
 			continue
 		}
 		if !atChunk {
-			return nil, 0, false, first, framingLost("the command after a response left out does not start a chunk of the capture: the client did not send it on its own")
+			return nil, 0, first, framingLost("the command after a response left out does not start a chunk of the capture: the client did not send it on its own")
 		}
-		return buf, cs.next, cs.joined, first, nil
+		return buf, cs.next, first, nil
 	}
 }
 
@@ -536,9 +533,6 @@ type packetSeq struct {
 	next byte
 	// what names the exchange in the error.
 	what string
-	// oversized is set once a packet of the response continued over several
-	// (a payload of 16 MiB or more): see oversizedNotRecorded.
-	oversized bool
 	// straddleFirst and straddleLast hold the capture-sequence span
 	// [first, last] of the most recent single response packet read whose bytes
 	// crossed from an earlier chunk into a later chunk (first < last).
@@ -571,9 +565,6 @@ func (s *packetSeq) take(buf []byte, part string) error {
 		return framingLost("the %s of the %s response has sequence id %d where %d comes next (header % x)", part, s.what, got, s.next, buf[:4])
 	}
 	s.next++
-	if continues(buf) {
-		s.oversized = true
-	}
 	return nil
 }
 
@@ -581,16 +572,6 @@ func (s *packetSeq) take(buf []byte, part string) error {
 // continues in the next packet: a payload of MaxPacketPayload bytes does.
 func continues(buf []byte) bool {
 	return mysqlUtils.GetPayloadLength(buf[:3]) == mysqlUtils.MaxPacketPayload
-}
-
-// oversizedNotRecorded is why an exchange with a packet of 16 MiB or more is
-// left out (errNotRecorded) once it is framed. The recorder joins such a
-// packet, so the connection's framing goes on past it, but the replayer can
-// serve neither: it reads a command one packet at a time, and its encoders
-// write a row's length in the 3 bytes of one header. A mock with one would
-// fail its test case on replay.
-func oversizedNotRecorded(command, what string) error {
-	return notRecorded("the %s exchange has a %s of 16 MiB or more, which the replayer cannot serve", command, what)
 }
 
 // framingWarnEvery is how often each of these warnings may be logged.
@@ -989,12 +970,10 @@ func anyFirst(byte) bool       { return true }
 
 // packetChain checks the headers of one client packet: a payload of 16 MiB or
 // more continues over packets numbered on from its first. next is then the
-// sequence id after its last packet, the one a response to it starts at, and
-// joined says it continued.
+// sequence id after its last packet, the one a response to it starts at.
 type packetChain struct {
 	next    byte
 	started bool
-	joined  bool
 }
 
 func (c *packetChain) take(header []byte) error {
@@ -1002,7 +981,6 @@ func (c *packetChain) take(header []byte) error {
 		if header[3] != c.next {
 			return framingLost("a continuation of a client packet has sequence id %d where %d comes next", header[3], c.next)
 		}
-		c.joined = true
 	}
 	c.started, c.next = true, header[3]+1
 	return nil

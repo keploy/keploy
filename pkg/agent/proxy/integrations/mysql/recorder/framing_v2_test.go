@@ -1624,13 +1624,10 @@ func TestRecordV2_RowBytesShapedLikeAnErrorAtSequenceIDZeroAreLostFraming(t *tes
 
 // A packet of 16 MiB - 1 bytes continues in the next one, and so on: a
 // command or a row of 16 MiB or more is one packet over several, and the
-// response to such a command starts at the sequence id after its last. Read
-// as separate packets, the command was recorded cut short and its rest as a
-// command of its own. Joined, it is framed, and the connection's recording
-// goes on past it; but the replayer reads a command one packet at a time and
-// writes a row's length in one header, so a mock of either exchange would
-// fail its test case on replay. Both are left out instead.
-func TestRecordV2_PacketsOf16MiBOrMoreAreFramedAndLeftOut(t *testing.T) {
+// response to such a command starts at the sequence id after its last. Both
+// the >= 16 MiB command and the >= 16 MiB response row are framed, decoded,
+// and recorded intact so replay can serve them byte-for-byte.
+func TestRecordV2_PacketsOf16MiBOrMoreAreFramedAndRecorded(t *testing.T) {
 	t.Parallel()
 	bigText := strings.Repeat("x", 17<<20)
 	insert := "INSERT INTO blobs VALUES ('" + bigText + "')"
@@ -1644,21 +1641,82 @@ func TestRecordV2_PacketsOf16MiBOrMoreAreFramedAndLeftOut(t *testing.T) {
 	selectCmd := cannedCOMQuery(t, 0, "SELECT b FROM blobs")
 	selectReply := append(append(append(wrapPacket([]byte{0x01}, 1), wrapPacket(col, 2)...), wrapPacket(eofPayload, 3)...), splitPacket(row, 4)...)
 	selectReply = append(selectReply, wrapPacket(eofPayload, 6)...)
-	s := layOut(xs)
-	client := append(append(append([]byte{}, insertCmd...), selectCmd...), s.client...)
-	server := append(append(append([]byte{}, okAt2...), selectReply...), s.server...)
-	rec := recordConn(t, chunked(client, 65536), chunked(server, 65536), true, 2*time.Minute)
-	requireRecordedOn(t, rec, 2, len(xs))
-	for _, m := range rec.mocks {
-		if qp, _ := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); qp != nil && strings.Contains(qp.Query, "blobs") {
-			t.Fatalf("recorded %q (%s): an exchange with a packet of 16 MiB or more must be left out", qp.Query[:min(len(qp.Query), 40)], describe(m))
+	all := make([]exchange, 0, len(xs)+2)
+	all = append(all,
+		exchange{command: insertCmd, reply: [][]byte{okAt2}},
+		exchange{command: selectCmd, reply: [][]byte{selectReply}},
+	)
+	all = append(all, xs...)
+	// Lay out each exchange in wire order (all 64 KiB chunks of a command
+	// followed by all 64 KiB chunks of its reply) so multi-chunk >= 16 MiB
+	// commands and responses are tested without unknown-provenance pipelining
+	// exceeding maxOverlapHoldBytes.
+	seq := uint64(handshakeChunks)
+	nextSeq := func() uint32 {
+		seq++
+		return fakeconn.ConnSeqOf(seq)
+	}
+	var clientChunks, serverChunks []fakeconn.Chunk
+	for _, x := range all {
+		for _, c := range chunked(x.command, 65536) {
+			clientChunks = append(clientChunks, fakeconn.Chunk{Dir: fakeconn.FromClient, ConnSeq: nextSeq(), Bytes: c})
 		}
+		for _, c := range chunked(bytes.Join(x.reply, nil), 65536) {
+			serverChunks = append(serverChunks, fakeconn.Chunk{Dir: fakeconn.FromDest, ConnSeq: nextSeq(), Bytes: c})
+		}
+	}
+	rec := recordChunks(t, clientChunks, serverChunks, true, 2*time.Minute)
+	if !rec.returned || rec.err != nil {
+		t.Fatalf("RecordV2 returned=%v err=%v: an exchange it can frame must not stop the connection's recording", rec.returned, rec.err)
+	}
+	if got := rec.leftOut.count(); got != 0 {
+		t.Fatalf("%d exchanges left out, want 0", got)
+	}
+	if n := rec.mgr.MocksLeftOut(); n != 0 {
+		t.Fatalf("%d mocks left out counted, want 0", n)
+	}
+	if got := queryMocks(rec.mocks); got != len(xs)+2 {
+		t.Fatalf("%d query mocks, want %d", got, len(xs)+2)
+	}
+	if want := int64(len(rec.mocks)); rec.cleared < want {
+		t.Fatalf("pending work cleared %d times, want at least %d", rec.cleared, want)
+	}
+	sawInsert, sawSelect := false, false
+	var kitOnly []*models.Mock
+	for _, m := range rec.mocks {
+		qp, _ := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+		if qp == nil {
+			kitOnly = append(kitOnly, m)
+			continue
+		}
+		if qp.Query == insert {
+			sawInsert = true
+			if gotSeq := m.Spec.MySQLResponses[0].Header.Header.SequenceID; gotSeq != 2 {
+				t.Fatalf("17 MiB INSERT OK response seq = %d, want 2", gotSeq)
+			}
+			continue
+		}
+		if qp.Query == "SELECT b FROM blobs" {
+			sawSelect = true
+			rs, _ := m.Spec.MySQLResponses[0].Message.(*mysql.TextResultSet)
+			if rs == nil || len(rs.Rows) != 1 || rs.Rows[0].Values[0].Value != bigText {
+				t.Fatalf("17 MiB SELECT response did not preserve full row payload")
+			}
+			continue
+		}
+		kitOnly = append(kitOnly, m)
+	}
+	if w := wrongMocks(t, kitOnly); len(w) > 0 {
+		t.Fatalf("%d wrong kit mock(s) recorded; the first: %s", len(w), w[0])
+	}
+	if !sawInsert || !sawSelect {
+		t.Fatalf("missing recorded 17 MiB mocks: sawInsert=%v sawSelect=%v", sawInsert, sawSelect)
 	}
 }
 
 // The first command on a TLS connection joined mid-stream is read by the
 // handshake, which tells it from a HandshakeResponse41. One of 16 MiB or more
-// is joined there too, and its response starts after its last packet.
+// is joined there too, answered after its last packet, and recorded cleanly.
 func TestRecordV2_PostTLS_AFirstCommandOf16MiBOrMoreIsFramed(t *testing.T) {
 	t.Parallel()
 	j := newJoinedMidStream(t)
@@ -1671,11 +1729,14 @@ func TestRecordV2_PostTLS_AFirstCommandOf16MiBOrMoreIsFramed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecordV2 = %v", err)
 	}
-	if len(mocks) != 1 || describe(mocks[0]) != "a OK" || leftOut.count() != 1 {
-		t.Fatalf("%d mock(s), %d exchange(s) left out; want the INSERT left out and SELECT 1 recorded", len(mocks), leftOut.count())
+	if len(mocks) != 2 || leftOut.count() != 0 {
+		t.Fatalf("%d mock(s), %d exchange(s) left out; want both 17 MiB INSERT and SELECT 1 recorded", len(mocks), leftOut.count())
 	}
-	if qp, _ := mocks[0].Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); qp == nil || qp.Query != "SELECT 1" {
-		t.Fatalf("recorded %v, want SELECT 1", mocks[0].Spec.MySQLRequests[0].Message)
+	if qp, _ := mocks[0].Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); qp == nil || qp.Query != insert {
+		t.Fatalf("first mock did not record full 17 MiB INSERT")
+	}
+	if qp, _ := mocks[1].Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); qp == nil || qp.Query != "SELECT 1" {
+		t.Fatalf("second mock = %v, want SELECT 1", mocks[1].Spec.MySQLRequests[0].Message)
 	}
 }
 
@@ -2298,5 +2359,51 @@ func TestEachConnectionWhoseRecordingStopsIsWarnedOf(t *testing.T) {
 	}()
 	if got, want := connectionsStopped.Load(), before+conns+1; got != want {
 		t.Fatalf("connectionsStopped = %d after a stop with no logger, want %d", got, want)
+	}
+}
+
+// TestRecordV2_CursorFetchWith16MiBRowFramedAndLeftOut proves that a cursor
+// COM_STMT_FETCH whose binary row spans >= 16 MiB (0xffffff + continuation
+// packet) is framed cleanly across the split, left out as COM_STMT_FETCH, and
+// does not disturb recording of subsequent commands on the same connection.
+func TestRecordV2_CursorFetchWith16MiBRowFramedAndLeftOut(t *testing.T) {
+	t.Parallel()
+	const maxPkt = 0xffffff
+	const remLen = 128
+	f := newCursorFixture(t, 1, false)
+	prepare := wrapPacket(append([]byte{mysql.COM_STMT_PREPARE}, "SELECT payload FROM blobs"...), 0)
+
+	// Build a two-packet >= 16 MiB binary row (seq 1 = 0xffffff, seq 2 = remLen)
+	// followed by EOF (seq 3). Binary row starts with 0x00 OK byte.
+	chunk1 := make([]byte, 4+maxPkt)
+	chunk1[0], chunk1[1], chunk1[2], chunk1[3] = 0xff, 0xff, 0xff, 1
+	chunk1[4] = 0x00 // binary row header byte
+	chunk2 := make([]byte, 4+remLen)
+	chunk2[0], chunk2[1], chunk2[2], chunk2[3] = byte(remLen), 0, 0, 2
+	eof := wrapPacket(f.end(statusAutocommit|statusLastRowSent), 3)
+
+	col := columnPayload(t, &mysql.ColumnDefinition41{Catalog: "def", Name: "1", OrgName: "1", FixedLength: 0x0c, CharacterSet: 0x3f, ColumnLength: 1, Type: byte(mysql.FieldTypeLongLong)})
+	mocks, leftOut, err := recordFramed(t, false, func(h *v2Harness, at func() time.Time) {
+		h.pushClient(prepare, at())
+		h.pushDest(bytes.Join(prepareOK(false, nil, f.defs), nil), at())
+		h.pushClient(cursorExecute, at())
+		h.pushDest(bytes.Join(f.executeReply(), nil), at())
+		h.pushClient(cursorFetch, at())
+		h.pushDest(chunk1, at())
+		h.pushDest(chunk2, at())
+		h.pushDest(eof, at())
+		h.pushClient(cannedCOMQuery(t, 0, "SELECT 1"), at())
+		h.pushDest(bytes.Join(resultSet(false, [][]byte{col}, [][]byte{textRowPayload("1")}), nil), at())
+	})
+	if err != nil {
+		t.Fatalf("RecordV2 = %v, want nil across >=16 MiB COM_STMT_FETCH row", err)
+	}
+	for _, op := range []string{"COM_STMT_PREPARE", "COM_STMT_EXECUTE", "COM_QUERY"} {
+		if n := len(mocksOf(mocks, op)); n != 1 {
+			t.Fatalf("%d %s mocks, want 1", n, op)
+		}
+	}
+	if leftOut.count() != 1 {
+		t.Fatalf("leftOut = %d, want 1 (the COM_STMT_FETCH)", leftOut.count())
 	}
 }

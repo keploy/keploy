@@ -231,8 +231,10 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 
 			// Do not change the last operation if the packet is a prepared statement, it will be changed when the prepared statement is fully received
 			setPacketInfo(ctx, parsedPacket, pkt, "COM_STMT_PREPARE_OK", clientConn, lastOp, decodeCtx)
-			// Store the prepared statement to use it later
-			decodeCtx.PreparedStatements[pkt.StatementID] = pkt
+			// Store slim statement metadata (StatementID/NumParams/NumColumns)
+			// under the per-connection cap so ParamDefs/ColumnDefs are never
+			// pinned in memory after the mock is emitted.
+			decodeCtx.RememberPreparedStatement(pkt.StatementID, pkt, "")
 
 		} else {
 			pkt, err := phase.DecodeOk(ctx, payload, sg.CapabilityFlags)
@@ -367,6 +369,7 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 
 	case payloadType == mysql.COM_STMT_EXECUTE:
 		stmtID := stmtIDFromExecute(payload)
+		decodeCtx.TouchPreparedStatement(stmtID)
 		longData := decodeCtx.LongDataParams[stmtID]
 		if len(payload) >= 10 {
 			// Execution consumes any long-data parameters buffered for this
@@ -411,6 +414,7 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 		// drop our record of it too — otherwise the next EXECUTE would skip a
 		// parameter whose value is genuinely in the payload.
 		delete(decodeCtx.LongDataParams, pkt.StatementID)
+		decodeCtx.TouchPreparedStatement(pkt.StatementID)
 
 		setPacketInfo(ctx, parsedPacket, pkt, mysql.CommandStatusToString(mysql.COM_STMT_RESET), clientConn, mysql.COM_STMT_RESET, decodeCtx)
 
@@ -422,13 +426,7 @@ func decodePacket(ctx context.Context, logger *zap.Logger, packet mysql.Packet, 
 
 		// Remember that this parameter's value travelled out of band, so the
 		// following COM_STMT_EXECUTE knows not to look for it in its payload.
-		if decodeCtx.LongDataParams == nil {
-			decodeCtx.LongDataParams = make(map[uint32]map[uint16]bool)
-		}
-		if decodeCtx.LongDataParams[pkt.StatementID] == nil {
-			decodeCtx.LongDataParams[pkt.StatementID] = make(map[uint16]bool)
-		}
-		decodeCtx.LongDataParams[pkt.StatementID][pkt.ParameterID] = true
+		decodeCtx.RememberLongDataParam(pkt.StatementID, pkt.ParameterID)
 
 		setPacketInfo(ctx, parsedPacket, pkt, mysql.CommandStatusToString(mysql.COM_STMT_SEND_LONG_DATA), clientConn, mysql.COM_STMT_SEND_LONG_DATA, decodeCtx)
 	default:
