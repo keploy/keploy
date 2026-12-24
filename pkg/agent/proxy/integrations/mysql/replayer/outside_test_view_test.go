@@ -1422,11 +1422,11 @@ func TestMySQLRealMockManager_OutsidePoolConsumeOnceRevisionStableAndStrictConte
 	// all 10 answered in recorded order, last answer repeats, revision stable.
 	mmPoll := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mmPoll.Close()
-	mp1 := diffMock("poll-1", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0, models.LifetimeSession, "mocks")
+	mp1 := diffMock("poll-1", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0, models.LifetimeSession, "config")
 	mp1.Spec.MySQLResponses[0].Payload = "poll-1"
-	mp2 := diffMock("poll-2", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0.Add(time.Millisecond), models.LifetimeSession, "mocks")
+	mp2 := diffMock("poll-2", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0.Add(time.Millisecond), models.LifetimeSession, "config")
 	mp2.Spec.MySQLResponses[0].Payload = "poll-2"
-	mp3 := diffMock("poll-3", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0.Add(2*time.Millisecond), models.LifetimeSession, "mocks")
+	mp3 := diffMock("poll-3", "c1", []mysql.Request{queryReq("SELECT val FROM feature_flags WHERE k = 'checkout'")}, t0.Add(2*time.Millisecond), models.LifetimeSession, "config")
 	mp3.Spec.MySQLResponses[0].Payload = "poll-3"
 	mmPoll.SetMocksWithWindow(nil, []*models.Mock{mp1, mp2, mp3}, models.BaseTime, t0.Add(time.Hour))
 	mmPoll.ServeExactPool(models.PoolKeyNone, []string{mp1.Name, mp2.Name, mp3.Name})
@@ -2016,7 +2016,7 @@ func TestMySQLOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testing
 	t.Run("elsewhere_generation_5_reads_1_2_3_3_3", func(t *testing.T) {
 		q := "SELECT state FROM poll_elsewhere WHERE id = 1"
 		mk := func(mockName, ans string, ts time.Time) *models.Mock {
-			m := diffMock(mockName, "c1", []mysql.Request{queryReq(q)}, ts, models.LifetimeSession, "mocks")
+			m := diffMock(mockName, "c1", []mysql.Request{queryReq(q)}, ts, models.LifetimeSession, "config")
 			m.Spec.MySQLResponses[0].Payload = ans
 			return m
 		}

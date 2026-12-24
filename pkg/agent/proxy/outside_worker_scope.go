@@ -50,7 +50,13 @@ func (h *heldScope) IsOutsidePoolUsed(name string) bool {
 		return false
 	}
 	v := h.readView()
-	if v == nil || v.outside == nil {
+	if v == nil {
+		if h.MockManager == nil {
+			return false
+		}
+		return h.MockManager.IsOutsidePoolUsed(name)
+	}
+	if v.outside == nil {
 		return false
 	}
 	e := v.epoch.Load()

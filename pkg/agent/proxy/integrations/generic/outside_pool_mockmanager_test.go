@@ -857,9 +857,9 @@ func TestGenericOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testi
 	t.Run("elsewhere_generation_5_reads_1_2_3_3_3", func(t *testing.T) {
 		req := []byte("POLL_STATE key=elsewhere")
 		mkEls := func() (*models.Mock, *models.Mock, *models.Mock) {
-			p1 := mkGenericMock("el-1", req, "ans-1", models.LifetimeSession, "mocks", false, t0.Add(1*time.Second))
-			p2 := mkGenericMock("el-2", req, "ans-2", models.LifetimeSession, "mocks", false, t0.Add(2*time.Second))
-			p3 := mkGenericMock("el-3", req, "ans-3", models.LifetimeSession, "mocks", false, t0.Add(3*time.Second))
+			p1 := mkGenericMock("el-1", req, "ans-1", models.LifetimeSession, "config", false, t0.Add(1*time.Second))
+			p2 := mkGenericMock("el-2", req, "ans-2", models.LifetimeSession, "config", false, t0.Add(2*time.Second))
+			p3 := mkGenericMock("el-3", req, "ans-3", models.LifetimeSession, "config", false, t0.Add(3*time.Second))
 			return p1, p2, p3
 		}
 		for _, tc := range []struct {
@@ -933,6 +933,96 @@ func TestGenericOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testi
 			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
 				t.Fatalf("RestartExactKey call %d/3: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
 			}
+		}
+	})
+
+	// Real Generic recorder format (Metadata["type"]="config", IsProtocolPhase()==true):
+	// 3 startup calls -> gap after test-1 stays on ans-3 -> RestartExactKey resets to ans-1.
+	t.Run("real_config_type_generic_gap_repeats_3_and_restart_resets_to_1", func(t *testing.T) {
+		req := []byte("CFG_POLL svc=edge")
+		c1 := mkGenericMock("gen-cfg-1", req, "cfg-1", models.LifetimeSession, "config", false, t0.Add(1*time.Second))
+		c2 := mkGenericMock("gen-cfg-2", req, "cfg-2", models.LifetimeSession, "config", false, t0.Add(2*time.Second))
+		c3 := mkGenericMock("gen-cfg-3", req, "cfg-3", models.LifetimeSession, "config", false, t0.Add(3*time.Second))
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		defer mm.Close()
+		mm.SetMocksWithWindow(nil, []*models.Mock{c1, c2, c3}, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{c1.Name, c2.Name, c3.Name})
+
+		for i, w := range []string{"cfg-1", "cfg-2", "cfg-3", "cfg-3"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
+				t.Fatalf("config startup call %d/4: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+			}
+		}
+		// Enter test-1 and return to gap: must stay on cfg-3 (never restart at cfg-1).
+		mm.ServeExactTest("test-cfg-1", nil)
+		mm.ServeExactPool(models.PoolKeyNone, []string{c1.Name, c2.Name, c3.Name})
+		for i := 0; i < 3; i++ {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "cfg-3" {
+				t.Fatalf("config gap call %d/3 after test-1: ok=%v resp=%v err=%v, want cfg-3", i+1, ok, resp, err)
+			}
+		}
+		// RestartExactKey resets st.keptBetween -> starts at cfg-1 again.
+		mm.RestartExactKey("pkg-cfg", []string{c1.Name, c2.Name, c3.Name})
+		for i, w := range []string{"cfg-1", "cfg-2", "cfg-3"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != w {
+				t.Fatalf("config RestartExactKey call %d/3: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, w)
+			}
+		}
+	})
+
+	// Real MockManager + ServeExactTest masked look-alike priority & per-set notice reset:
+	// literal in pool beats masked in own; masked pair serves in recorded order with
+	// 1 Info notice in Set 1, and Set 2 restage resets to 1 Info notice again.
+	t.Run("real_mockmanager_masked_lookalike_literal_priority_and_set2_notice_reset", func(t *testing.T) {
+		liveTok := "live_0123456789abcdefghijABCDEFGHIJ123456"
+		recTokA := "redA_9876543210zyxwvutsrqZYXWVUTSRQ654321"
+		recTokB := "redB_1122334455mnopqrstuvMNOPQRSTUV998877"
+		mkTok := func(name, tok, ans string, filtered bool, ts time.Time) *models.Mock {
+			m := mkGenericMock(name, []byte("HELLO v1"), ans, models.LifetimePerTest, "mocks", filtered, ts)
+			m.Spec.GenericRequests = []models.Payload{
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: "HELLO v1"}}},
+				{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: tok}}},
+			}
+			if tok != liveTok {
+				m.Noise = []string{"^" + tok + "$"}
+			}
+			return m
+		}
+
+		// A. Literal in pool beats masked in open test's own (0 Info notices).
+		mmLit := proxy.NewMockManager(nil, nil, logger)
+		ownMasked := mkTok("mm-own-masked", recTokA, "OWN-MASKED", true, t0)
+		poolLit := mkTok("mm-pool-lit", liveTok, "POOL-LITERAL", false, t0.Add(time.Second))
+		poolLit.TestModeInfo.Lifetime = models.LifetimeSession
+		poolLit.Spec.Metadata["type"] = "config"
+		mmLit.SetMocksWithWindow([]*models.Mock{ownMasked}, []*models.Mock{poolLit}, models.BaseTime, t0.Add(time.Hour))
+		mmLit.ServeExactTest("T-lit", []*models.Mock{ownMasked})
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmLit)
+		mmLit.Close()
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "POOL-LITERAL" {
+			t.Fatalf("real MockManager literal vs masked: ok=%v resp=%v err=%v, want POOL-LITERAL", ok, resp, err)
+		}
+
+		// B. Two masked writes -> served in recorded order (M1, M2), 3rd misses;
+		// Set 2 restage resets notice budget cleanly.
+		mmSet := proxy.NewMockManager(nil, nil, logger)
+		defer mmSet.Close()
+		m1 := mkTok("mm-m1", recTokA, "M1", true, t0)
+		m2 := mkTok("mm-m2", recTokB, "M2", true, t0.Add(time.Second))
+		mmSet.SetMocksWithWindow([]*models.Mock{m1, m2}, nil, models.BaseTime, t0.Add(time.Hour))
+		mmSet.ServeExactTest("T-set1", []*models.Mock{m1, m2})
+		for i, want := range []string{"M1", "M2"} {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("Set 1 masked call %d: ok=%v resp=%v err=%v, want %s", i+1, ok, resp, err, want)
+			}
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte("HELLO v1"), []byte(liveTok)}, mmSet); err != nil || ok {
+			t.Fatalf("Set 1 masked 3rd call (exhausted): ok=%v err=%v, want miss", ok, err)
 		}
 	})
 }
