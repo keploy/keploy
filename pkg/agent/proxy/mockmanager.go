@@ -1745,6 +1745,24 @@ func (m *MockManager) bumpGapOrder(kind models.Kind) {
 	m.bumpViewKind(kind)
 }
 
+// bumpWindowOrder moves the revisions, staging generations, and stored
+// generations for kind when a recording is first added to
+// outsideState.windowUsed (or when a cursor-continuation recording advances
+// its page order), keeping SharedMocks and read-order indexes in sync without
+// bumping on repeated non-cursor uses or HTTP background-pool reads.
+func (m *MockManager) bumpWindowOrder(kind models.Kind) {
+	atomic.AddUint64(&m.staged, 1)
+	atomic.AddUint64(&m.stored, 1)
+	atomic.AddUint64(&m.rev, 1)
+	if kind == "" {
+		return
+	}
+	rev, staged, stored := m.kindRevisions(kind)
+	atomic.AddUint64(rev, 1)
+	atomic.AddUint64(staged, 1)
+	atomic.AddUint64(stored, 1)
+}
+
 // bumpConsumed moves the revisions for a consume or a spend under exact
 // serving of a mock of kind: Revision and RevisionByKind move, so a parser
 // that keys what it read on them reads again, as before; the staging

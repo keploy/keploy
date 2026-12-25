@@ -93,6 +93,11 @@ type exactPlan struct {
 	// of p.pool) for background serving, but are not required by the set's end
 	// (MockEntry.Optional).
 	optional map[string]bool
+	// promotedGap names between-test gap mocks promoted from p.pool into
+	// p.worker by promoteSyncStartupPool so they can answer inside tests during
+	// replay without being artificially pinned against --remove-unused-mocks
+	// pruning when unconsumed.
+	promotedGap map[string]bool
 	// begun names the test cases of the set's run that have begun: the
 	// worker-scope mocks placed after one of them are due by the set's end.
 	// One placed after a test case the run passed over without beginning it
@@ -1310,6 +1315,124 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		}
 	}
 	return p
+}
+
+// promoteSyncStartupPool promotes unowned pre-first-test start-up recordings
+// and between-test gap recordings from p.pool into p.worker (with Optional:
+// true) for sets using explicit test mappings (such as recordings made with
+// --sync) without background rules.
+//
+// Start-up recordings (named in startupNames or placed before cutoff, where
+// cutoff is the earlier of the earliest remaining test and the set's earliest
+// ever-recorded test) get Place "" so they answer from app start. Recordings
+// placed strictly after the first remaining test and outside every remaining
+// test's window get Place set to the preceding remaining test, matching
+// DeriveWindowMappings. Recordings placed in [cutoff, firstRemaining) (such as
+// calls from early tests removed by deduplication) stay in p.pool so they do
+// not leak into remaining tests as start-up traffic.
+func (p *exactPlan) promoteSyncStartupPool(cutoff time.Time, testCases []*models.TestCase, startupNames []string, excluded map[string]bool, stored ...[]*models.Mock) {
+	if p == nil || len(p.pool) == 0 {
+		return
+	}
+	var startupSet map[string]bool
+	if len(startupNames) > 0 {
+		startupSet = make(map[string]bool, len(startupNames))
+		for _, n := range startupNames {
+			if n != "" {
+				startupSet[n] = true
+			}
+		}
+	}
+	firstRemaining := firstRecordedTestStart(testCases)
+	if cutoff.IsZero() && firstRemaining.IsZero() && len(startupSet) == 0 {
+		return
+	}
+	type winSpan struct {
+		id    string
+		start time.Time
+		end   time.Time
+	}
+	var wins []winSpan
+	for _, tc := range testCases {
+		w := models.RecordedWindow(tc)
+		if w.Start.IsZero() {
+			continue
+		}
+		end := w.End
+		if end.IsZero() || end.Before(w.Start) {
+			end = w.Start
+		}
+		wins = append(wins, winSpan{id: w.TestCase, start: w.Start, end: end})
+	}
+	sort.SliceStable(wins, func(i, j int) bool { return wins[i].start.Before(wins[j].start) })
+
+	byName := make(map[string]*models.Mock)
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk != nil && mk.Name != "" {
+				if _, seen := byName[mk.Name]; !seen {
+					byName[mk.Name] = mk
+				}
+			}
+		}
+	}
+	keptPool := make([]string, 0, len(p.pool))
+	for _, name := range p.pool {
+		mk := byName[name]
+		if mk == nil || mk.OutsideTestScopes() || excluded[name] || mk.IsAsync() || mk.DeclaredSessionCall() {
+			keptPool = append(keptPool, name)
+			continue
+		}
+		place := models.PlaceOf(mk)
+		isBoot := startupSet[name] || (!cutoff.IsZero() && !place.IsZero() && place.Before(cutoff))
+		workerPlace := ""
+		promote := isBoot
+		if !promote && !place.IsZero() && !firstRemaining.IsZero() && !place.Before(firstRemaining) && len(wins) > 0 {
+			// Check whether place falls strictly in a gap between remaining
+			// test windows (not inside any remaining window).
+			inWindow := false
+			prevID := ""
+			for _, w := range wins {
+				if w.start.After(place) {
+					break
+				}
+				if !w.end.Before(place) {
+					inWindow = true
+					break
+				}
+				prevID = w.id
+			}
+			if !inWindow && prevID != "" {
+				promote = true
+				workerPlace = prevID
+			}
+		}
+		if !promote {
+			keptPool = append(keptPool, name)
+			continue
+		}
+		p.worker = append(p.worker, models.MockEntry{
+			Name:     name,
+			Kind:     string(mk.Kind),
+			Place:    workerPlace,
+			Optional: true,
+		})
+		if p.workerSet == nil {
+			p.workerSet = make(map[string]struct{})
+		}
+		p.workerSet[name] = struct{}{}
+		if p.optional == nil {
+			p.optional = make(map[string]bool)
+		}
+		p.optional[name] = true
+		if !isBoot {
+			if p.promotedGap == nil {
+				p.promotedGap = make(map[string]bool)
+			}
+			p.promotedGap[name] = true
+		}
+	}
+	p.pool = keptPool
 }
 
 // endLearning ends the set's learn step on the agent from the plan's next

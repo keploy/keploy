@@ -3908,10 +3908,10 @@ func streamExactSequenceWalk(
 			memberNarrow = offers
 		}
 		if bg {
-			sv = integrations.SequenceView{Cursor: bcs}
+			sv = integrations.SequenceView{Cursor: bcs, WorkerBand: sv.Test != ""}
 		} else if sv.Worker != nil && liveCount > 0 && allWorker {
 			worker := sv.Worker
-			sv = integrations.SequenceView{Cursor: sv.Between}
+			sv = integrations.SequenceView{Cursor: sv.Between, WorkerBand: sv.Test != ""}
 			prev := memberNarrow
 			if prev == nil {
 				memberNarrow = worker
@@ -3920,7 +3920,7 @@ func streamExactSequenceWalk(
 			}
 		}
 	} else if bg {
-		sv = integrations.SequenceView{Cursor: bcs}
+		sv = integrations.SequenceView{Cursor: bcs, WorkerBand: sv.Test != ""}
 	}
 
 	// Step 2: Walk ALL staged members (live, spent, and unoffered) in exact
@@ -3935,6 +3935,7 @@ func streamExactSequenceWalk(
 		lastBeforeFullLive *models.Mock
 		spanCount          int
 		firstInSpan        *models.Mock
+		firstLiveInSpan    *models.Mock
 		lastInSpan         *models.Mock
 		lastInSpanLive     *models.Mock
 		picked             *models.Mock
@@ -4011,6 +4012,9 @@ func streamExactSequenceWalk(
 				firstInSpan = m
 			}
 			spanCount++
+			if firstLiveInSpan == nil && lm != nil {
+				firstLiveInSpan = lm
+			}
 			lastInSpan = m
 			lastInSpanLive = lm
 			if picked == nil && lm != nil {
@@ -4072,6 +4076,10 @@ func streamExactSequenceWalk(
 		}
 		return hiLastLive, nil, nil, nil
 	}
+	if sv.WorkerBand && spanCount > 0 && firstLiveInSpan != nil && hiLast != nil &&
+		models.ClassifyOutsideCall(hiLast) == models.OutsideCallWrite {
+		return firstLiveInSpan, nil, nil, nil
+	}
 	if held > 0 || fallback == nil {
 		a := &answeredSequence{test: sv.Test, held: held}
 		if held > 0 && hiLast != nil {
@@ -4131,25 +4139,60 @@ func servedWalk(live, full []*models.Mock, sv integrations.SequenceView) (int, f
 		at[m.Name] = i
 	}
 	lo, hi := sv.Span(len(full), func(i int) time.Time { return full[i].Spec.ReqTimestampMock })
-	for _, m := range full[lo:hi] {
-		i, ok := at[m.Name]
-		if !ok {
-			continue // spent, or not offered
-		}
+	if sv.WorkerBand && hi > lo {
 		if sv.Cursor == nil {
-			return i, nil, nil
+			for _, m := range full[lo:hi] {
+				if i, ok := at[m.Name]; ok {
+					return i, nil, nil
+				}
+			}
+		} else {
+			span := full[lo:hi]
+			isWrite := models.ClassifyOutsideCall(span[len(span)-1]) == models.OutsideCallWrite
+			used := func(k int) bool {
+				return sv.Cursor.MockCursorIndex(servedKey(span[k]), 2) > 0
+			}
+			chosen := -1
+			var commit func()
+			models.VisitOutsideOrder(len(span), used, isWrite, true, func(k int) bool {
+				m := span[k]
+				i, ok := at[m.Name]
+				if !ok {
+					return false
+				}
+				key := servedKey(m)
+				idx := sv.Cursor.MockCursorIndex(key, 2)
+				chosen = i
+				if idx == 0 {
+					commit = func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }
+				}
+				return true
+			})
+			if chosen >= 0 {
+				return chosen, commit, nil
+			}
 		}
-		key := servedKey(m)
-		switch idx := sv.Cursor.MockCursorIndex(key, 2); {
-		case idx < 0:
-			return i, nil, nil
-		case idx == 0:
-			return i, func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }, nil
+	} else {
+		for _, m := range full[lo:hi] {
+			i, ok := at[m.Name]
+			if !ok {
+				continue // spent, or not offered
+			}
+			if sv.Cursor == nil {
+				return i, nil, nil
+			}
+			key := servedKey(m)
+			switch idx := sv.Cursor.MockCursorIndex(key, 2); {
+			case idx < 0:
+				return i, nil, nil
+			case idx == 0:
+				return i, func() { sv.Cursor.AdvanceMockCursor(key, 0, 2) }, nil
+			}
 		}
-	}
-	if hi > lo {
-		if i, ok := at[full[hi-1].Name]; ok {
-			return i, nil, nil
+		if hi > lo {
+			if i, ok := at[full[hi-1].Name]; ok {
+				return i, nil, nil
+			}
 		}
 	}
 	a := &answeredSequence{test: sv.Test, held: hi - lo}

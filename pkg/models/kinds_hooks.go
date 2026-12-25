@@ -8,15 +8,19 @@ import (
 	"sync"
 )
 
-// WRITE KINDS AND EXACT KEYS.
+// WRITE KINDS, READ KINDS, AND EXACT KEYS.
 //
-// Two declarations a parser makes about its kind's recordings, for a test
+// Three declarations a parser makes about its kind's recordings, for a test
 // set's background (the worker scope and the pool), under the proven switch:
 //
 //   - a write kind (RegisterWriteKind): the recorded writes that may be
 //     answered by their kind alone, whatever the background recording they
 //     take, and that keploy record routes to the worker scope when one was
 //     sent before a test and answered inside it, on one trusted clock;
+//   - a read kind (RegisterReadKind): the recorded reads that answer again
+//     inside a test without being spent (counterpart of RegisterWriteKind),
+//     including protocol-specific reads such as prepared SELECTs,
+//     Redis GET commands, and read-only gRPC/ZooKeeper/Aerospike calls;
 //   - an exact key (RegisterExactKey): what makes two recordings identical
 //     siblings under the kind's exact-serving comparator, so that a
 //     background recording with no sibling may answer from the set's start.
@@ -45,6 +49,22 @@ func RegisterWriteKind(kind Kind, of func(*Mock) (writeKind string, ok bool)) (u
 // names a write "" names none.
 func WriteKindOf(m *Mock) (string, bool) {
 	return writeKinds.of(m)
+}
+
+// RegisterReadKind declares how kind's parser recognises a read-only
+// recording (the counterpart of RegisterWriteKind), so start-up and worker
+// reads answer again inside a test without being spent. of reads the mock
+// alone and must be cheap. Call it from an init function. One registration
+// per kind: a second panics, as does a nil of. The returned function removes
+// it (tests).
+func RegisterReadKind(kind Kind, of func(*Mock) bool) (unregister func()) {
+	return readKinds.register("RegisterReadKind", kind, of)
+}
+
+// ReadKindOf reports whether m's kind registered a read-only classifier and
+// it recognises m as a read.
+func ReadKindOf(m *Mock) bool {
+	return readKinds.of(m)
 }
 
 // RegisterExactKey declares one of kind's exact keys: two recordings of kind
@@ -118,8 +138,58 @@ func ExactSiblingClaims(m *Mock) []string {
 
 var (
 	writeKinds mockNamers
+	readKinds  readKindRegistry
 	exactKeys  exactKeyRegistry
 )
+
+// readKindRegistry is a registry of one boolean classifier per kind: the
+// RegisterReadKind registry.
+type readKindRegistry struct {
+	mu     sync.RWMutex
+	byKind map[Kind]*readKindEntry
+}
+
+type readKindEntry struct {
+	fn func(*Mock) bool
+}
+
+func (r *readKindRegistry) register(api string, kind Kind, fn func(*Mock) bool) (unregister func()) {
+	if fn == nil {
+		panic("models." + api + "(" + string(kind) + "): a nil function")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, taken := r.byKind[kind]; taken {
+		panic("models." + api + "(" + string(kind) + "): the kind is registered already")
+	}
+	if r.byKind == nil {
+		r.byKind = map[Kind]*readKindEntry{}
+	}
+	p := &readKindEntry{fn: fn}
+	r.byKind[kind] = p
+	mockRulesChanged()
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		defer mockRulesChanged()
+		if r.byKind[kind] == p {
+			delete(r.byKind, kind)
+		}
+	}
+}
+
+func (r *readKindRegistry) of(m *Mock) bool {
+	if m == nil {
+		return false
+	}
+	r.mu.RLock()
+	p := r.byKind[m.Kind]
+	r.mu.RUnlock()
+	if p == nil {
+		return false
+	}
+	return p.fn(m)
+}
 
 // mockNamers is a registry of one naming function per kind: the
 // RegisterWriteKind registry.
