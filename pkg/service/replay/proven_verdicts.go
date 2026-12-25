@@ -315,6 +315,14 @@ func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, tes
 		if c.DestinationScope == models.DestinationScopeNotInComparedSet {
 			continue
 		}
+		if !provenswitch.On() {
+			if info, ok := lookup[c.ClosestMock]; ok && info.protocol != "" && !models.IsStrictExactProtocol(info.protocol) {
+				continue
+			}
+			if c.Protocol != "" && !models.IsStrictExactProtocol(c.Protocol) {
+				continue
+			}
+		}
 		// Condition (a): closest recording must be this test's own, not a
 		// worker/background recording, and still free (unconsumed by any test).
 		if !plan.isOwnedByTest(testName, c.ClosestMock) || plan.isWorker(c.ClosestMock) || isConsumed(c.ClosestMock) {

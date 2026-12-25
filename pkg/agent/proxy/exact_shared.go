@@ -29,19 +29,20 @@ import (
 // worker scope show different shared parts. replaced is what the view leaves
 // out because its own derived mocks replace those sources (replacedShared).
 type sharedIdent struct {
-	worker   *reachedWorker
-	bg       *backgroundState
-	startup  *backgroundInstall
-	declared *poolSlice
-	kept     *keptLoad
-	own      string
-	replaced string
+	worker     *reachedWorker
+	bg         *backgroundState
+	startup    *backgroundInstall
+	declared   *poolSlice
+	bypassPool *poolSlice
+	kept       *keptLoad
+	own        string
+	replaced   string
 }
 
 // sharedIdentOf is v's ident now; w is the reached worker scope it was
 // installed with, bgIn the background install in force in its staging epoch.
 func sharedIdentOf(v *exactView, w *reachedWorker, bgIn *backgroundInstall) sharedIdent {
-	id := sharedIdent{worker: w, bg: v.bg, startup: bgIn, declared: v.declared, own: v.ownShared(), replaced: v.replacedShared()}
+	id := sharedIdent{worker: w, bg: v.bg, startup: bgIn, declared: v.declared, bypassPool: v.bypassPool, own: v.ownShared(), replaced: v.replacedShared()}
 	if v.kept != nil {
 		id.kept = v.kept.cur.Load()
 	}

@@ -8,7 +8,21 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
+
+// legacyExactBypassActive reports whether non-strict legacy bypass is enabled
+// (default mode with KEPLOY_PROVEN unset).
+func legacyExactBypassActive() bool {
+	return !provenswitch.On()
+}
+
+// legacyExactBypass reports whether kind keeps v3.13.23 store semantics while
+// exact serving is active in default mode (KEPLOY_PROVEN unset). Under
+// KEPLOY_PROVEN=1 every kind stays on strict exact serving.
+func legacyExactBypass(kind models.Kind) bool {
+	return legacyExactBypassActive() && !models.IsStrictExactKind(kind)
+}
 
 // keyedExamined counts the tree entries keyed walks examined (rangeKeyed,
 // exactView.rangeShownKeyed, and a view filing what it shows of a key,
@@ -63,6 +77,7 @@ type keyParts struct {
 // scope, its pool) without examining the rest.
 type keyPart struct {
 	phase  []keyedEntry
+	bypass []keyedEntry
 	rest   []keyedEntry
 	byName map[string][]int
 }
@@ -122,6 +137,10 @@ func (db *TreeDb) buildPartLocked(ix *integrations.MockIndex, key string) {
 		}
 		if e.mk.IsProtocolPhase() {
 			p.phase = append(p.phase, e)
+			continue
+		}
+		if legacyExactBypass(e.mk.Kind) {
+			p.bypass = append(p.bypass, e)
 			continue
 		}
 		p.byName[e.mk.Name] = append(p.byName[e.mk.Name], len(p.rest))
@@ -206,6 +225,9 @@ func (v *exactView) sharesRestTo(mk *models.Mock, windowed bool) bool {
 	if v.isWorker(mk.Name) {
 		return true
 	}
+	if legacyExactBypass(mk.Kind) {
+		return v.sharesBypass(mk)
+	}
 	if windowed && v.startupOwned(mk.Name) {
 		return false
 	}
@@ -217,6 +239,25 @@ func (v *exactView) sharesRestTo(mk *models.Mock, windowed bool) bool {
 	}
 	if _, ok := v.pool[mk.Name]; ok {
 		return true
+	}
+	return v.bg.inPool(mk.Name) && !mk.IsAsync()
+}
+
+// sharesBypass reports whether a non-strict bypass mock in a staged tree is
+// visible to v without leaking another test's per-test mocks under default
+// strictMockWindow=true: on a pool view, mocks in v.pool / v.bg are visible;
+// on a test view, mocks in v.bypassPool (unowned startup/session mocks under
+// strictMockWindow=true, or all bypass mocks when stageLaxBypassMocks added
+// them under strictMockWindow=false) or v.bg are visible.
+func (v *exactView) sharesBypass(mk *models.Mock) bool {
+	if v.test == "" {
+		if _, ok := v.pool[mk.Name]; ok {
+			return true
+		}
+		return v.bg.inPool(mk.Name) && !mk.IsAsync()
+	}
+	if v.bypassPool != nil {
+		return v.bypassPool.has(mk.Name)
 	}
 	return v.bg.inPool(mk.Name) && !mk.IsAsync()
 }
@@ -306,6 +347,33 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		for _, e := range p.rest {
 			if v.showsStaticRest(e.mk) {
 				extra = append(extra, e)
+			}
+		}
+	}
+	if len(p.bypass) > 0 {
+		var bypassExtra []keyedEntry
+		for _, e := range p.bypass {
+			if v.showsStaticRest(e.mk) {
+				bypassExtra = append(bypassExtra, e)
+			}
+		}
+		if len(bypassExtra) > 0 {
+			if len(extra) == 0 {
+				extra = bypassExtra
+			} else {
+				merged := make([]keyedEntry, 0, len(extra)+len(bypassExtra))
+				cmp := db.rbt.Comparator
+				i, j := 0, 0
+				for i < len(extra) || j < len(bypassExtra) {
+					if j >= len(bypassExtra) || (i < len(extra) && cmp(extra[i].key, bypassExtra[j].key) < 0) {
+						merged = append(merged, extra[i])
+						i++
+					} else {
+						merged = append(merged, bypassExtra[j])
+						j++
+					}
+				}
+				extra = merged
 			}
 		}
 	}

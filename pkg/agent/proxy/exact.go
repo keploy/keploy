@@ -170,6 +170,12 @@ type exactView struct {
 	// Either view tells the declared ones to a stateful walk
 	// (sequenceViewOf: integrations.SequenceView.Declared). nil otherwise.
 	declared *poolSlice
+	// bypassPool is, when KEPLOY_PROVEN is unset, the pool slice of the pool
+	// view installed last: in a test, non-strict bypass mocks (Couchbase,
+	// Memcached, HBase, unknown kinds) in this slice are shown from staged
+	// trees (sharesBypass), while another test's owned per-test bypass mocks
+	// stay isolated under default strictMockWindow=true.
+	bypassPool *poolSlice
 	// sourcesReplaced names, on a test view, the recordings the open test's
 	// derived mocks replace in it (models.ReplacedBy): the view never shows
 	// them, wherever they are staged, and every other view does.
@@ -4214,6 +4220,9 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 	if models.SessionCallsDeclared() {
 		v.declared = m.exact.lastPool.Load()
 	}
+	if legacyExactBypassActive() {
+		v.bypassPool = m.exact.lastPool.Load()
+	}
 	w := m.exact.worker.Load()
 	if w != nil {
 		v.worker, v.skippedReads, v.reusableWorker, v.reusableWorkerRules = w.set, w.skippedReads, w.reusable, w.reusableRules
@@ -5270,13 +5279,27 @@ func (v *exactView) perTest(kind models.Kind, staged, teardown []*models.Mock) [
 }
 
 // keepPerTest is what perTest hands after the test's own mocks: what v shows
-// of staged, then of teardown.
+// of staged, then of teardown. Inside an open test window, non-strict bypass
+// kinds (Couchbase, Memcached, HBase, unknown) are served in tierPerTest from
+// v.owned alone (via v.unanswered) while cross-test/startup bypass mocks stay
+// visible in the reusable session/startup tiers, preserving v3.13.23 priority.
 func (v *exactView) keepPerTest(staged, teardown []*models.Mock) []*models.Mock {
 	all := staged
 	if len(teardown) > 0 {
 		all = append(append(make([]*models.Mock, 0, len(staged)+len(teardown)), staged...), teardown...)
 	}
-	return v.keep(all)
+	kept := v.keep(all)
+	if v.test == "" || len(kept) == 0 {
+		return kept
+	}
+	out := kept[:0]
+	for _, mk := range kept {
+		if mk != nil && legacyExactBypass(mk.Kind) {
+			continue
+		}
+		out = append(out, mk)
+	}
+	return out
 }
 
 // afterTests reports whether a per-test read in v reads the set's teardown
@@ -6565,6 +6588,9 @@ func (m *MockManager) exactConsumeIn(v *exactView, mk *models.Mock, evicts bool,
 
 func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bool, door outsideRestoreDoor, g *roundGuard, forcePII bool, commitOut *func(bool) bool) (exactVerdict, <-chan struct{}, func()) {
 	if v == nil || mk == nil {
+		return exactPass, nil, nil
+	}
+	if !evicts && legacyExactBypass(mk.Kind) {
 		return exactPass, nil, nil
 	}
 	// An open-at-stop hold mock is never evicted or spent by exact views so a

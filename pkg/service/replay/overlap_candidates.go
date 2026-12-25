@@ -310,7 +310,7 @@ func (r *Replayer) planOverlapCandidates(
 			if mk == nil || mk.Name == "" {
 				continue
 			}
-			if mk.OutsideTestScopes() || models.IsIdleAnswer(mk) {
+			if mk.OutsideTestScopes() || models.IsIdleAnswer(mk) || legacyExactBypass(mk.Kind) {
 				continue
 			}
 			if excluded != nil && excluded[mk.Name] {

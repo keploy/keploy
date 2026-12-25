@@ -3327,6 +3327,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+			if !r.strictMockWindow() {
+				r.exact.stageLaxBypassMocks(filtered, unfiltered)
+			}
 			if !s12Background && !fromWindows {
 				syncCutoff := firstRecordedTestStart(testCases)
 				if recorded := r.recordedFirstTestStart(ctx, testSetID); !recorded.IsZero() && (syncCutoff.IsZero() || recorded.Before(syncCutoff)) {

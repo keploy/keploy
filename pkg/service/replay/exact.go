@@ -405,7 +405,7 @@ func (p *exactPlan) noteWindowOverlaps(testCases []*models.TestCase, stored ...[
 	stamps := make([]ownedStamp, 0, len(ownersOf))
 	for _, list := range stored {
 		for _, mk := range list {
-			if mk == nil || mk.Name == "" || mk.OutsideTestScopes() || p.isWorker(mk.Name) {
+			if mk == nil || mk.Name == "" || mk.OutsideTestScopes() || legacyExactBypass(mk.Kind) || p.isWorker(mk.Name) {
 				continue
 			}
 			owners := ownersOf[mk.Name]
@@ -1237,7 +1237,9 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 				continue
 			}
 			names = append(names, e.Name)
-			p.ownsTestMocks = p.ownsTestMocks || dataPlane
+			if mk := storedByName[e.Name]; mk == nil || !legacyExactBypass(mk.Kind) {
+				p.ownsTestMocks = p.ownsTestMocks || dataPlane
+			}
 		}
 		p.owned[test] = names
 		if len(names) > 0 {
@@ -1321,6 +1323,33 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 	return p
 }
 
+// stageLaxBypassMocks adds all non-strict bypass-kind mocks (Couchbase,
+// Memcached, HBase, unknown kinds) into p.pool when strictMockWindow is false,
+// matching v3.13.23 lax out-of-window promotion while keeping default
+// strictMockWindow=true isolated per test.
+func (p *exactPlan) stageLaxBypassMocks(stored ...[]*models.Mock) {
+	if p == nil || provenswitch.On() {
+		return
+	}
+	inPool := make(map[string]bool, len(p.pool))
+	for _, n := range p.pool {
+		inPool[n] = true
+	}
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" || inPool[mk.Name] || !legacyExactBypass(mk.Kind) {
+				continue
+			}
+			inPool[mk.Name] = true
+			p.pool = append(p.pool, mk.Name)
+		}
+	}
+}
+
+func legacyExactBypass(kind models.Kind) bool {
+	return !provenswitch.On() && !models.IsStrictExactKind(kind)
+}
+
 // promoteSyncStartupPool promotes unowned pre-first-test start-up recordings
 // and between-test gap recordings from p.pool into p.worker (with Optional:
 // true) for sets using explicit test mappings (such as recordings made with
@@ -1383,7 +1412,7 @@ func (p *exactPlan) promoteSyncStartupPool(cutoff time.Time, testCases []*models
 	keptPool := make([]string, 0, len(p.pool))
 	for _, name := range p.pool {
 		mk := byName[name]
-		if mk == nil || mk.OutsideTestScopes() || excluded[name] || mk.IsAsync() || mk.DeclaredSessionCall() {
+		if mk == nil || mk.OutsideTestScopes() || legacyExactBypass(mk.Kind) || excluded[name] || mk.IsAsync() || mk.DeclaredSessionCall() {
 			keptPool = append(keptPool, name)
 			continue
 		}

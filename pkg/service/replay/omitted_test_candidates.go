@@ -79,7 +79,7 @@ func (r *Replayer) planOmittedTestCandidates(
 				continue
 			}
 			seen[mk.Name] = true
-			if excluded[mk.Name] {
+			if excluded[mk.Name] || legacyExactBypass(mk.Kind) {
 				continue
 			}
 			wm := models.NewWindowedMock(mk)

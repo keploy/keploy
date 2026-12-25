@@ -6876,7 +6876,7 @@ func (m *MockManager) DeleteFilteredMock(mock models.Mock) bool {
 // evicted m.startup) and MockSpent immediately reports it spent.
 func (m *MockManager) recordUnscopedSpent(mk *models.Mock, trackUnscoped bool) {
 	if trackUnscoped && mk != nil && mk.Name != "" && m.exactView() == nil && m.exact.matching.Load() && !m.scopeIsOpen() &&
-		!mk.IsProtocolPhase() && mk.TestModeInfo.Lifetime == models.LifetimePerTest {
+		!mk.IsProtocolPhase() && !legacyExactBypass(mk.Kind) && mk.TestModeInfo.Lifetime == models.LifetimePerTest {
 		m.markUnscopedSpent(mk.Name)
 	}
 }
