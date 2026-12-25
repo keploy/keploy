@@ -38,6 +38,16 @@ type DockerConfigStruct struct {
 	// its own (RunVolume), mounted in the run's agent and application
 	// containers.
 	RunVolumes []RunVolume
+	// AgentExtraCaps are additional Linux capabilities (e.g. "SYS_ADMIN")
+	// passed ONLY to keploy's own agent container on Linux docker run and in
+	// the generated docker compose agent service, never to the user's
+	// application container.
+	AgentExtraCaps []string
+	// AgentExtraSecurityOpts are additional --security-opt / security_opt
+	// values passed ONLY to keploy's own agent container on Linux docker run
+	// and in the generated docker compose agent service, never to the user's
+	// application container.
+	AgentExtraSecurityOpts []string
 }
 
 var DockerConfig = DockerConfigStruct{
@@ -216,14 +226,134 @@ func linuxDockerClient(root bool) string {
 	return sudoKeepingToken + " " + cli
 }
 
-// agentSecurityOptFlags are the engine's --security-opt flags for keploy's
-// agent container, each with a leading space.
-func agentSecurityOptFlags() string {
-	var b strings.Builder
-	for _, opt := range engine.Active().AgentSecurityOpts {
-		b.WriteString(" --security-opt " + opt)
+// normalizeLinuxCap trims and validates a Linux capability name (ASCII
+// [A-Za-z0-9_] only), returning its canonical uppercase form without a leading
+// "CAP_" prefix so duplicates like "CAP_BPF"/"bpf" collapse to "BPF". Empty
+// strings return ("", nil) so callers can skip blank entries.
+func normalizeLinuxCap(raw string) (string, error) {
+	c := strings.TrimSpace(raw)
+	if c == "" {
+		return "", nil
 	}
-	return b.String()
+	for i := 0; i < len(c); i++ {
+		b := c[i]
+		isAlpha := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+		isDigit := b >= '0' && b <= '9'
+		if !isAlpha && !isDigit && b != '_' {
+			return "", fmt.Errorf("invalid agent capability %q: must contain only ASCII letters, digits, or '_'", raw)
+		}
+	}
+	canon := strings.TrimPrefix(strings.ToUpper(c), "CAP_")
+	if canon == "" {
+		return "", fmt.Errorf("invalid agent capability %q: missing capability name", raw)
+	}
+	return canon, nil
+}
+
+// securityOptDedupKey normalizes only the first ':' or '=' key/value separator
+// so equivalent forms like "seccomp:unconfined" and "seccomp=unconfined"
+// deduplicate without altering colons inside values (such as SELinux MCS labels).
+func securityOptDedupKey(opt string) string {
+	for i := 0; i < len(opt); i++ {
+		if opt[i] == '=' || opt[i] == ':' {
+			return opt[:i] + "=" + opt[i+1:]
+		}
+	}
+	return opt
+}
+
+// isSafeUnquotedFlagValue reports whether s contains only literal flag-value
+// characters that need no shell quoting (letters, digits, '_', '=', ':', '.',
+// '/', ',', '-'). Anything else (spaces, '$', quotes, ';', etc.) is routed
+// through aliasWord so it can never split or execute in sh -c.
+func isSafeUnquotedFlagValue(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isAlpha := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+		isDigit := b >= '0' && b <= '9'
+		switch {
+		case isAlpha || isDigit:
+		case b == '_' || b == '=' || b == ':' || b == '.' || b == '/' || b == ',' || b == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// agentCapAddFlags returns the Linux --cap-add= flags for keploy's own agent
+// container, each with a leading space: the baseline eBPF/network capabilities
+// plus any embedder-supplied DockerConfig.AgentExtraCaps (validated and
+// deduplicated, never applied to the user's application container).
+func agentCapAddFlags() (string, error) {
+	base := []string{"BPF", "PERFMON", "NET_ADMIN", "SYS_RESOURCE", "SYS_PTRACE"}
+	seen := make(map[string]struct{}, len(base)+len(DockerConfig.AgentExtraCaps))
+	var b strings.Builder
+	for _, c := range base {
+		seen[c] = struct{}{}
+		b.WriteString(" --cap-add=" + c)
+	}
+	for _, raw := range DockerConfig.AgentExtraCaps {
+		c, err := normalizeLinuxCap(raw)
+		if err != nil {
+			return "", err
+		}
+		if c == "" {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		b.WriteString(" --cap-add=" + c)
+	}
+	return b.String(), nil
+}
+
+// agentSecurityOptFlags are the engine's --security-opt flags plus any
+// embedder-supplied DockerConfig.AgentExtraSecurityOpts for keploy's own agent
+// container, each with a leading space (deduplicated across '=' and ':' key
+// separators and safely quoted for sh -c, never applied to the user's
+// application container).
+func agentSecurityOptFlags() (string, error) {
+	engOpts := engine.Active().AgentSecurityOpts
+	seen := make(map[string]struct{}, len(engOpts)+len(DockerConfig.AgentExtraSecurityOpts))
+	var b strings.Builder
+	appendOpt := func(raw string, quoteUnsafe bool) error {
+		opt := strings.TrimSpace(raw)
+		if opt == "" {
+			return nil
+		}
+		key := securityOptDedupKey(opt)
+		if _, dup := seen[key]; dup {
+			return nil
+		}
+		seen[key] = struct{}{}
+		rendered := opt
+		if quoteUnsafe && !isSafeUnquotedFlagValue(opt) {
+			var err error
+			rendered, err = aliasWord("agent security option", opt)
+			if err != nil {
+				return err
+			}
+		}
+		b.WriteString(" --security-opt " + rendered)
+		return nil
+	}
+	for _, opt := range engOpts {
+		if err := appendOpt(opt, false); err != nil {
+			return "", err
+		}
+	}
+	for _, opt := range DockerConfig.AgentExtraSecurityOpts {
+		if err := appendOpt(opt, true); err != nil {
+			return "", err
+		}
+	}
+	return b.String(), nil
 }
 
 func GetKeployDockerAlias(ctx context.Context, logger *zap.Logger, conf *config.Config, opts models.SetupOptions) (keployAlias string, err error) {
@@ -488,10 +618,18 @@ func getAlias(ctx context.Context, logger *zap.Logger, opts models.SetupOptions,
 	switch osName {
 	case "linux":
 
+		capFlags, err := agentCapAddFlags()
+		if err != nil {
+			return "", err
+		}
+		secOptFlags, err := agentSecurityOptFlags()
+		if err != nil {
+			return "", err
+		}
 		alias := linuxDockerClient(os.Geteuid() == 0) + " container run --name " + opts.KeployContainer + appNetworkStr + appHostsStr + " " + envs + "-e BINARY_TO_DOCKER=true" +
 			agentPortPublish(opts.AgentPort) +
 			appPortsStr +
-			" --cap-add=BPF --cap-add=PERFMON --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE --cap-add=SYS_PTRACE" + agentSecurityOptFlags() + " " + Volumes +
+			capFlags + secOptFlags + " " + Volumes +
 			" -e KEPLOY_LAUNCH_MODE=docker -v /sys/fs/cgroup:/sys/fs/cgroup -v /sys/kernel/debug:/sys/kernel/debug -v /sys/fs/bpf:/sys/fs/bpf -v /sys/fs/bpf:/run/keploy/host-bpffs " +
 			" --rm " + imgWord + " --client-pid " + fmt.Sprintf("%d", opts.ClientNSPID) + clientPIDNSSuffix() + " --mode " + string(opts.Mode) + " --dns-port " + fmt.Sprintf("%d", opts.DnsPort) + " --is-docker" + mockModeSuffix(opts) + settleReadsSuffix(opts) + provenSuffix() + rootSuffix(conf)
 

@@ -665,6 +665,31 @@ func TestModifyDockerRunRefusesAStart(t *testing.T) {
 	}
 }
 
+// AgentExtraCaps and AgentExtraSecurityOpts on DockerConfig belong ONLY to
+// keploy's own agent container and must never be injected into the user's
+// application container command.
+func TestModifyDockerRunNeverAddsAgentExtraCapsOrSecurityOpts(t *testing.T) {
+	prevCaps := docker.DockerConfig.AgentExtraCaps
+	prevOpts := docker.DockerConfig.AgentExtraSecurityOpts
+	t.Cleanup(func() {
+		docker.DockerConfig.AgentExtraCaps = prevCaps
+		docker.DockerConfig.AgentExtraSecurityOpts = prevOpts
+	})
+	docker.DockerConfig.AgentExtraCaps = []string{"SYS_ADMIN"}
+	docker.DockerConfig.AgentExtraSecurityOpts = []string{"seccomp=unconfined", "apparmor=unconfined"}
+
+	a := &App{logger: zap.NewNop(), cmd: utils.NewAppCommand("docker run --rm --name app img"), kind: utils.DockerRun, keployContainer: "keploy-v3-test"}
+	if err := a.modifyDockerRun(context.Background()); err != nil {
+		t.Fatalf("modifyDockerRun: %v", err)
+	}
+	got := a.cmd.WholeUnredacted()
+	for _, forbidden := range []string{"SYS_ADMIN", "seccomp=unconfined", "apparmor=unconfined", "--cap-add", "--security-opt"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("app container command leaked agent option %q: %s", forbidden, got)
+		}
+	}
+}
+
 // childStackOf is a ComposeChildOutput for the project name these rows record
 // their tails under.
 //

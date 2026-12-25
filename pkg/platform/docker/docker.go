@@ -1296,6 +1296,15 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 		capAdd = appendCapIfMissing(capAdd, "SYS_ADMIN",
 			"required to mount a cgroup2 hierarchy for eBPF hooks (host uses legacy cgroup v1)")
 	}
+	for _, raw := range DockerConfig.AgentExtraCaps {
+		c, err := normalizeLinuxCap(raw)
+		if err != nil {
+			return nil, err
+		}
+		if c != "" {
+			capAdd = appendCapIfMissing(capAdd, c, "")
+		}
+	}
 
 	// Create the service YAML node structure
 	serviceNode := &yaml.Node{
@@ -1319,8 +1328,25 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 	// The engine's own options first: on an SELinux host the agent cannot
 	// load eBPF without label=disable, whatever else it needs.
 	var securityOpts []*yaml.Node
+	seenSecOpts := make(map[string]struct{})
+	appendSecOpt := func(raw string, escapeCompose bool) {
+		opt := strings.TrimSpace(raw)
+		if opt == "" {
+			return
+		}
+		key := securityOptDedupKey(opt)
+		if _, dup := seenSecOpts[key]; dup {
+			return
+		}
+		seenSecOpts[key] = struct{}{}
+		val := opt
+		if escapeCompose {
+			val = composeLiteral(opt)
+		}
+		securityOpts = append(securityOpts, &yaml.Node{Kind: yaml.ScalarNode, Value: val})
+	}
 	for _, opt := range engine.Active().AgentSecurityOpts {
-		securityOpts = append(securityOpts, &yaml.Node{Kind: yaml.ScalarNode, Value: opt})
+		appendSecOpt(opt, false)
 	}
 	securityOptComment := "Required by keploy-agent to load eBPF under the container engine's security policy."
 	if needsCgroupV2Mount {
@@ -1329,8 +1355,11 @@ func (idc *Impl) GenerateKeployAgentService(opts models.SetupOptions) (*yaml.Nod
 		// seccomp need not be relaxed. Its default AppArmor profile, however,
 		// denies mount outright, so AppArmor must be unconfined for the agent to
 		// mount a cgroup2 hierarchy on a legacy cgroup v1 host.
-		securityOpts = append(securityOpts, &yaml.Node{Kind: yaml.ScalarNode, Value: "apparmor:unconfined"})
+		appendSecOpt("apparmor:unconfined", false)
 		securityOptComment += "\nAlso required to mount a cgroup2 hierarchy for eBPF hooks on a legacy cgroup v1 host."
+	}
+	for _, opt := range DockerConfig.AgentExtraSecurityOpts {
+		appendSecOpt(opt, true)
 	}
 	if len(securityOpts) > 0 {
 		serviceNode.Content = append(serviceNode.Content,

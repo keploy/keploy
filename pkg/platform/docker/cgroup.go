@@ -50,8 +50,9 @@ func scanForCgroupV2(r io.Reader) bool {
 // present, so a host-specific grant (e.g. SYS_ADMIN for the cgroup2 mount) does
 // not duplicate one added for another reason (e.g. the channel-binding shim).
 func appendCapIfMissing(caps []*yaml.Node, name, comment string) []*yaml.Node {
+	want := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(name)), "CAP_")
 	for _, c := range caps {
-		if c.Kind == yaml.ScalarNode && c.Value == name {
+		if c.Kind == yaml.ScalarNode && strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(c.Value)), "CAP_") == want {
 			return caps
 		}
 	}
