@@ -6071,6 +6071,11 @@ afterCompactDateCheck:
 	isMeasuredPair := !inboundFieldRec && isMeasuredNumberValue(recVal) && isMeasuredNumberValue(liveVal) &&
 		!isRecentEpoch10Or13Pair(recVal, liveVal, opts) &&
 		isMeasuredNumberFieldName(opts.FieldName, recVal, liveVal)
+	durTextClass := durationTextNone
+	if !inboundFieldRec && !isMeasuredPair {
+		durTextClass = classifyDurationTextDiff(opts.FieldName, recVal, liveVal)
+	}
+	isMeasuredDurationText := durTextClass == durationTextMeasured
 	isProcessIDPair := !inboundFieldRec && len(recVal) >= 1 && len(recVal) <= 10 &&
 		len(liveVal) >= 1 && len(liveVal) <= 10 &&
 		(len(recVal) == 1 || recVal[0] != '0') &&
@@ -6084,12 +6089,12 @@ afterCompactDateCheck:
 	// rotation (passes through recognized matching below), both-today plain
 	// dates (recorded and live are each TODAY of their own clock ->
 	// VerdictUnclear), near-clock own timestamps, measured runtime numbers,
-	// short (< 6 digits) OS process/thread IDs, ephemeral client ports, and
-	// multi-word (>= 5 words) free texts (never known as a whole; only their
-	// pieces are checked in Step 4).
+	// duration-only text diffs, short (< 6 digits) OS process/thread IDs,
+	// ephemeral client ports, and multi-word (>= 5 words) free texts (never
+	// known as a whole; only their pieces are checked in Step 4).
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (inboundFieldRec || (!isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
+		if !rotated && (inboundFieldRec || (!isMeasuredPair && !isMeasuredDurationText && !bypassProcessIDKnown && !isClientPortPair && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -6158,7 +6163,7 @@ afterCompactDateCheck:
 	// either side looks like JSON or both sides contain '=' or "://" so Step
 	// (3c) caller-addr checks and Step (4) format-mismatch checks still run.
 	checkedDifferingFreeText := false
-	if (len(recVal) > 128 || len(liveVal) > 128) &&
+	if !isMeasuredDurationText && (len(recVal) > 128 || len(liveVal) > 128) &&
 		!(hasJSONContainerPrefix(recVal) || hasJSONContainerPrefix(liveVal)) &&
 		!(strings.IndexByte(recVal, '=') >= 0 && strings.IndexByte(liveVal, '=') >= 0) &&
 		!(strings.Contains(recVal, "://") && strings.Contains(liveVal, "://")) {
@@ -6202,10 +6207,10 @@ afterCompactDateCheck:
 
 	// (3b) Repeated clear-count values (checked after recognized UUID/token
 	// matching so a freshly minted ID repeated inside one request stays
-	// VerdictAppMinted). Measured runtime numbers, process IDs, and ephemeral
-	// client ports skip clear-count refusal so small values matching another
-	// number in the request still serve.
-	if !isMeasuredPair && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+	// VerdictAppMinted). Measured runtime numbers, duration-only text diffs,
+	// process IDs, and ephemeral client ports skip clear-count refusal so small
+	// values matching another number in the request still serve.
+	if !isMeasuredPair && !isMeasuredDurationText && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
 		if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
 			(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
 			return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
@@ -6262,7 +6267,7 @@ afterCompactDateCheck:
 	eitherJSONText := bothJSONText ||
 		(hasJSONContainerPrefix(recVal) && len(recVal) <= maxVerdictScanLen && isJSONPayload([]byte(recVal))) ||
 		(hasJSONContainerPrefix(liveVal) && len(liveVal) <= maxVerdictScanLen && isJSONPayload([]byte(liveVal)))
-	if !checkedDifferingFreeText && !eitherJSONText && isDifferingMultiWordFreeText(recVal, liveVal) {
+	if !isMeasuredDurationText && !checkedDifferingFreeText && !eitherJSONText && isDifferingMultiWordFreeText(recVal, liveVal) {
 		if opts.IndexIncomplete {
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
@@ -6277,7 +6282,7 @@ afterCompactDateCheck:
 	// whole-string embedded refusal and let Step (9) judge every JSON leaf
 	// field-by-field (including known values and near-clock timestamps).
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && !isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
+		if !rotated && !isMeasuredPair && !isMeasuredDurationText && !bypassProcessIDKnown && !isClientPortPair && !bothJSONText &&
 			(hasKnownWrappedSegment(opts, recVal, liveVal) || hasKnownEmbeddedDiffToken(recVal, liveVal, opts)) {
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
@@ -6332,6 +6337,12 @@ afterCompactDateCheck:
 			return VerdictUnclear, KindMeasured, "origin index is incomplete"
 		}
 		return VerdictUnclear, KindMeasured, "measured runtime value"
+	}
+	if isMeasuredDurationText {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindMeasured, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindMeasured, "measured duration in text"
 	}
 	if isProcessIDPair {
 		if opts.IndexIncomplete {
@@ -6412,11 +6423,14 @@ afterCompactDateCheck:
 		return VerdictUnclear, KindNone, "reordered sort or field list"
 	}
 
-	// (8) Plain words, dotted events, plain emails, and static non-app-made
+	// (8) Plain words, dotted events, plain emails, setting/limit duration
+	// diffs, differing embedded currency amounts, and static non-app-made
 	// values (currency, cloud regions, versions, quarters, tenantA/B,
-	// delimited word-vs-number, short number lists) stay VerdictDifferent;
-	// numbered identifiers stay VerdictUnclear.
-	if (isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
+	// delimited word-vs-number, short number lists, number+unit quantities)
+	// stay VerdictDifferent; numbered identifiers stay VerdictUnclear.
+	if durTextClass == durationTextSetting ||
+		(!bothJSONText && hasDifferingEmbeddedCurrencyAmount(recVal, liveVal)) ||
+		(isStrictPlainWords(recVal) && isStrictPlainWords(liveVal)) ||
 		isDottedEventPair(recVal, liveVal) ||
 		isStrictPlainWordEmailPair(recVal, liveVal) ||
 		isStaticEntityOrCodePair(recVal, liveVal) {
@@ -10539,6 +10553,9 @@ func isStaticEntityOrCodePair(recVal, liveVal string) bool {
 		return true
 	}
 	if isPlainWordWithUUIDSuffixPair(recVal, liveVal) {
+		return true
+	}
+	if isQuantityWithSameUnitWordPair(recVal, liveVal) {
 		return true
 	}
 	return isDelimitedWordVsNumberPair(recVal, liveVal)
