@@ -575,6 +575,9 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 	if len(fits) == 0 {
 		return outCtx, nil, false, nil
 	}
+	if !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, mockDb) {
+		return outCtx, nil, false, nil
+	}
 	// When answered != nil, strictServeFits returns (nil, answered, false, nil),
 	// so returning (served, retry, err) falls back to the whole read.
 	served, _, retry, err = h.strictServeFits(ctx, input, live, fits, own, mockDb, n, statefulMocks)
