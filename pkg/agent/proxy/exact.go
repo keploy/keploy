@@ -6550,7 +6550,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			// Keep StagingGeneration stable across outside-test keeping uses.
 			return exactPass, nil, func() { m.bumpConsumed(mk.Kind) }
 		}
-		if v.test == "" && !windowed && mk.IsProtocolPhase() && mk != nil && mk.Name != "" {
+		if v.test == "" && !windowed && mk != nil && mk.Name != "" && mk.IsProtocolPhase() {
 			if st := m.outsideNow(); st != nil {
 				name := mk.Name
 				commit := func(_ bool) bool {

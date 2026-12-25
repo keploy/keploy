@@ -1974,9 +1974,9 @@ func TestMySQLOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testing
 	runOrder(t, "svc2_then_svc1_and_repeats", []string{"svc2", "svc1", "svc2", "svc1", "svc1"})
 	runOrder(t, "runner_first_then_svc1_then_svc2", []string{"runner", "svc1", "svc2", "runner", "svc1", "svc2"})
 
-	// Point 40: scoped mock replay (no snapshot index cached, !canCache) with
+	// Scoped mock replay (no snapshot index cached, !canCache) with
 	// 3 recordings split cross-tree (p1 t=1s, p2 t=2s in unfiltered; p3 t=3s
-	// in startup) called 5 times MUST give 1, 2, 3, 3, 3 — never 3, 1, 2, 2, 2.
+	// in startup) called 5 times MUST give 1, 2, 3, 3, 3 (never 3, 1, 2, 2, 2).
 	t.Run("scoped_mock_replay_cross_tree_5_reads_1_2_3_3_3", func(t *testing.T) {
 		orig := starts.Default
 		fp := &fakeMySQLProc{byPID: map[uint32]fakeMySQLProcEntry{
@@ -2022,7 +2022,7 @@ func TestMySQLOutsideTestPool_TwoProcessesMockReplayNoCrossProcessMix(t *testing
 		}
 	})
 
-	// Point 40 (ElsewhereGeneration on heldScope): when a held call crosses
+	// ElsewhereGeneration on heldScope: when a held call crosses
 	// into ElsewhereGeneration after T1 opens, it keeps nothing on
 	// MockManager.Keep and still follows exact store usage order: unused
 	// cross-tree serves ans-1, after 1 used serves ans-2, and after all 3 are

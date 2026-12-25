@@ -3,6 +3,7 @@ package replayer
 import (
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
@@ -140,5 +141,45 @@ func TestServedView_IsTheCommandAsSentAndTheAnswerAsWritten(t *testing.T) {
 		if load, key, asRecorded := servedView(tc.rec, &live, tc.written); load != nil || key != "" || asRecorded {
 			t.Errorf("%s: a view %v, key %q, as recorded %v; want one keploy cannot read", name, load != nil, key, asRecorded)
 		}
+	}
+}
+
+type mysqlFallbackCapDB struct {
+	integrations.MockMemDb
+}
+
+func TestMySQLFallbackMaskedNoticeCap256(t *testing.T) {
+	mysqlFallbackMaskedNotice.mu.Lock()
+	mysqlFallbackMaskedNotice.seen = make(map[mysqlFallbackNoticeKey]struct{})
+	mysqlFallbackMaskedNotice.mu.Unlock()
+	defer func() {
+		mysqlFallbackMaskedNotice.mu.Lock()
+		mysqlFallbackMaskedNotice.seen = make(map[mysqlFallbackNoticeKey]struct{})
+		mysqlFallbackMaskedNotice.mu.Unlock()
+	}()
+
+	st := &mysqlFallbackCapDB{}
+	for ep := uint64(1); ep <= 255; ep++ {
+		if !claimMySQLFallbackMaskedNotice(st, ep) {
+			t.Fatalf("epoch %d (<=255) first claim must return true", ep)
+		}
+		if claimMySQLFallbackMaskedNotice(st, ep) {
+			t.Fatalf("epoch %d duplicate claim must return false", ep)
+		}
+	}
+	if !claimMySQLFallbackMaskedNotice(st, 256) {
+		t.Fatal("epoch 256 first claim must return true")
+	}
+	if !claimMySQLFallbackMaskedNotice(st, 257) {
+		t.Fatal("epoch 257 after cap reset must return true")
+	}
+	if claimMySQLFallbackMaskedNotice(st, 257) {
+		t.Fatal("epoch 257 duplicate claim after cap reset must return false")
+	}
+	mysqlFallbackMaskedNotice.mu.Lock()
+	gotLen := len(mysqlFallbackMaskedNotice.seen)
+	mysqlFallbackMaskedNotice.mu.Unlock()
+	if gotLen > 256 {
+		t.Fatalf("fallback masked notice map exceeded 256 cap: len=%d", gotLen)
 	}
 }
