@@ -168,11 +168,25 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 	if tablePairIsKnown(opts, recName, liveName) {
 		return VerdictDifferent, "known_value"
 	}
-	if v, r := matchRoundedTimeBucketVerdict(recName, liveName, opts); v != VerdictDifferent {
+	if v, r := matchRoundedTimeBucketVerdict(recName, liveName, opts); v != VerdictDifferent || r == "static_calendar_stamp" {
 		return v, r
 	}
-	if v, r := matchDelimitedRoundedTimeBucketVerdict(recName, liveName, opts, false); v != VerdictDifferent {
+	if v, r := matchDelimitedRoundedTimeBucketVerdict(recName, liveName, opts, false); v != VerdictDifferent || r == "static_calendar_stamp" {
 		return v, r
+	}
+	// B3a: check whole-token JWT and standard base64 BEFORE trimTableDelimAffixes
+	// (because '.' and '/' are table delimiters that would slice off a shared
+	// JWT header like "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." or base64 prefix).
+	// Strip only a matching coarse namespace prefix up to ':', '|', '#', ',', '@'.
+	if rTok, lTok, ok := extractWholeTokenAfterCoarsePrefix(recName, liveName); ok {
+		if (looksLikeJWT(rTok) && looksLikeJWT(lTok)) ||
+			(isStdBase64WithSpecial(rTok) && isStdBase64WithSpecial(lTok)) {
+			mv, _, mr := MatchFieldValueVerdict("token", rTok, lTok, opts)
+			if mv == VerdictAppMinted || mv == VerdictUnclear {
+				return mv, mr
+			}
+			return VerdictDifferent, mr
+		}
 	}
 	prefix, recMid, liveMid, suffix := trimTableDelimAffixes(recName, liveName, false)
 	if prefix == "" && suffix == "" {
@@ -184,18 +198,29 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 	if tablePairIsKnown(opts, recMid, liveMid) {
 		return VerdictDifferent, "known_value"
 	}
-	if v, r := matchRoundedTimeBucketVerdict(recMid, liveMid, opts); v != VerdictDifferent {
+	if v, r := matchRoundedTimeBucketVerdict(recMid, liveMid, opts); v != VerdictDifferent || r == "static_calendar_stamp" {
 		return v, r
+	}
+
+	// B3a fallback on trimmed rest (e.g. underscore/dash-prefixed JWT or base64).
+	if (looksLikeJWT(recMid) && looksLikeJWT(liveMid)) ||
+		(isStdBase64WithSpecial(recMid) && isStdBase64WithSpecial(liveMid)) {
+		mv, _, mr := MatchFieldValueVerdict("token", recMid, liveMid, opts)
+		if mv == VerdictAppMinted || mv == VerdictUnclear {
+			return mv, mr
+		}
+		return VerdictDifferent, mr
 	}
 
 	// Case 2a: whole differing rest is one app-made token on both sides
 	// (UUID, ULID, CUID, 21/32/43/64-char NanoID/base64url, or compact
 	// 10..19-char NanoID with '_' / '-'), guarded against differing plain word
 	// edges such as cart_<nanoid> vs room_<nanoid> (never applied to bare
-	// UUIDs like v6/v7). Skip Case 2a for dot/colon/slash-qualified names or
-	// true composite '_' names carrying a UUID or calendar segment (e.g.
-	// sess_<uuid>_item_<uuid>, events_<uuid>_2020-01) so Case 2b inspects
-	// every segment individually.
+	// UUIDs like v6/v7) and against structured mixed-case word identifiers
+	// (Point 27 / T1, e.g. tblOrderItem / tblCustomerOrderDetails). Skip Case
+	// 2a for dot/colon/slash/secondary-delim-qualified names or true composite
+	// '_' names carrying a UUID or calendar segment so Case 2b inspects every
+	// segment individually.
 	if isUnderscoreUUID(recMid) && isUnderscoreUUID(liveMid) {
 		mv, _, mr := MatchFieldValueVerdict("session_id", strings.ReplaceAll(recMid, "_", "-"), strings.ReplaceAll(liveMid, "_", "-"), opts)
 		if mv == VerdictAppMinted || mv == VerdictUnclear {
@@ -204,8 +229,10 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 		return VerdictDifferent, mr
 	}
 
-	skipWholeToken := strings.ContainsAny(recMid, ".:/") || strings.ContainsAny(liveMid, ".:/") ||
-		isCompositeMidTable(recMid) || isCompositeMidTable(liveMid)
+	hasPrefixOrSuffix := prefix != "" || suffix != "" || depth > 0
+	skipWholeToken := strings.ContainsAny(recMid, ".:/|#,@") || strings.ContainsAny(liveMid, ".:/|#,@") ||
+		isCompositeMidTable(recMid) || isCompositeMidTable(liveMid) ||
+		isStructuredAlphaOrEdgeDigits(recMid) || isStructuredAlphaOrEdgeDigits(liveMid)
 	if !skipWholeToken && ((IsUUID(recMid) && IsUUID(liveMid)) || !hasDifferingLowerWordEdge(recMid, liveMid)) {
 		if mv, _, mr := MatchFieldValueVerdict("session_id", recMid, liveMid, opts); mv == VerdictAppMinted {
 			return VerdictAppMinted, mr
@@ -219,8 +246,50 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 		if isCompactNanoIDPair(recMid, liveMid) {
 			return VerdictUnclear, "incomplete_origin_index"
 		}
+		if isCompactAlnumDashTokenPair(recMid, liveMid) {
+			return VerdictUnclear, "compact_random_token"
+		}
 		if isShortRandomTokenPair(recMid, liveMid) {
 			return VerdictUnclear, "table_name_short_random_token"
+		}
+	}
+
+	// B1: short random codes (5..12 alnum after equal prefix, same length or
+	// base36 len >= 8 diff <= 1, at least one side mixes letters & digits) -> Unclear.
+	// Evaluated AFTER Case 2a so 10..12-char NanoIDs stay VerdictAppMinted (zero notice).
+	if isShortCodeRestPairWithAffix(recMid, liveMid, hasPrefixOrSuffix, prefix) {
+		return VerdictUnclear, "short_random_code"
+	}
+
+	// B3b: when both sides contain the same secondary delimiter ('|', '#',
+	// ',', '@'), split there and judge piece by piece with the same rules so
+	// "42|1766554800123" vs "42|1766641200456" serves while "42|..." vs
+	// "99|..." and "alice@example.com" vs "bob@example.com" stay Different.
+	if depth < 3 {
+		for _, sep := range []byte{'|', '#', ',', '@'} {
+			if strings.IndexByte(recMid, sep) >= 0 && strings.IndexByte(liveMid, sep) >= 0 {
+				rParts := strings.Split(recMid, string(sep))
+				lParts := strings.Split(liveMid, string(sep))
+				if len(rParts) != len(lParts) {
+					return VerdictDifferent, "table_name_segment_diff"
+				}
+				overall := VerdictAppMinted
+				reason := ""
+				for i := range rParts {
+					if rParts[i] == lParts[i] {
+						continue
+					}
+					v, r := matchTableNameVerdictDepth(rParts[i], lParts[i], opts, depth+1)
+					if v == VerdictDifferent {
+						return VerdictDifferent, r
+					}
+					if v == VerdictUnclear && overall != VerdictUnclear {
+						overall = VerdictUnclear
+						reason = r
+					}
+				}
+				return overall, reason
+			}
 		}
 	}
 
@@ -292,7 +361,11 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 		if rp == lp {
 			continue
 		}
-		v, r := classifySingleTablePart(rp, lp, opts)
+		partCtx := prefix
+		if i > 0 {
+			partCtx = prefix + ":" + recParts[i-1]
+		}
+		v, r := classifySingleTablePart(rp, lp, opts, hasPrefixOrSuffix || len(recParts) > 1, partCtx)
 		if v == VerdictDifferent {
 			return VerdictDifferent, r
 		}
@@ -304,15 +377,18 @@ func matchTableNameVerdictDepth(recName, liveName string, opts Options, depth in
 	return overall, reason
 }
 
-func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
+func classifySingleTablePart(rp, lp string, opts Options, hasAffix bool, keyCtx string) (Verdict, string) {
 	if rp == "" || lp == "" {
 		return VerdictDifferent, "table_name_segment_diff"
 	}
 	if tablePairIsKnown(opts, rp, lp) {
 		return VerdictDifferent, "known_value"
 	}
-	if v, r := matchRoundedTimeBucketVerdict(rp, lp, opts); v != VerdictDifferent {
+	if v, r := matchRoundedTimeBucketVerdict(rp, lp, opts); v != VerdictDifferent || r == "static_calendar_stamp" {
 		return v, r
+	}
+	if isStructuredAlphaOrEdgeDigits(rp) || isStructuredAlphaOrEdgeDigits(lp) {
+		return VerdictDifferent, "table_name_diff"
 	}
 	if mv, _, mr := MatchFieldValueVerdict("session_id", rp, lp, opts); mv == VerdictAppMinted {
 		return VerdictAppMinted, mr
@@ -327,9 +403,17 @@ func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
 	if isShortRandomTokenPair(rp, lp) {
 		return VerdictUnclear, "table_name_short_random_token"
 	}
+	if isShortCodeRestPairWithAffix(rp, lp, hasAffix, keyCtx) {
+		return VerdictUnclear, "short_random_code"
+	}
 	recNum := isPlainASCIIDigits(rp)
 	liveNum := isPlainASCIIDigits(lp)
 	if recNum || liveNum {
+		// B2: 1- or 2-digit clock unit (minute, hour, day, month, or ISO week)
+		// matching BOTH RecordedAt and Now on the same unit in one common zone.
+		if recNum && liveNum && len(rp) <= 2 && len(lp) <= 2 && isBothSidesClockUnit(rp, lp, keyCtx, opts) {
+			return VerdictUnclear, "clock_unit_part"
+		}
 		if recNum && liveNum && len(rp) >= 5 && len(lp) >= 5 {
 			// Static historical calendar stamps (e.g. 20200101 vs 20200102,
 			// 202001 vs 202002) that did not match RecordedAt/Now above stay
@@ -353,6 +437,61 @@ func classifySingleTablePart(rp, lp string, opts Options) (Verdict, string) {
 		return VerdictUnclear, "table_name_hex_part"
 	}
 	return VerdictDifferent, "table_name_diff"
+}
+
+// isStructuredAlphaOrEdgeDigits extends isStructuredAlphaPiece to also catch
+// structured mixed-case names carrying trailing/leading digits (e.g.
+// tblOrderItemQueue123) or known digit-bearing tech tokens (K8sPodEntry,
+// S3BktStore) so >=20-char mixed-case names never slip into random token rules.
+func isStructuredAlphaOrEdgeDigits(s string) bool {
+	if isStructuredAlphaPiece(s) {
+		return true
+	}
+	if len(s) < 10 {
+		return false
+	}
+	end := len(s)
+	for end > 0 && s[end-1] >= '0' && s[end-1] <= '9' {
+		end--
+	}
+	if end < len(s) && end >= 8 && isStructuredAlphaPiece(s[:end]) {
+		return true
+	}
+	for _, pref := range []string{"K8s", "k8s", "S3", "s3", "E2e", "e2e", "B2b", "B2c", "V1", "V2", "V3", "v1", "v2", "v3"} {
+		if strings.HasPrefix(s, pref) && len(s)-len(pref) >= 4 {
+			rest := s[len(pref):]
+			if isStructuredAlphaPiece(rest) || isCamelOrTitleIdentifier(rest) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// extractWholeTokenAfterCoarsePrefix strips an identical coarse namespace
+// prefix up to the last ':', '|', '#', ',', or '@' (never '.' or '/') so a
+// whole JWT ("refresh:eyJ...header.payload.sig") or standard base64 token is
+// inspected intact before trimTableDelimAffixes slices on '.' or '/'.
+func extractWholeTokenAfterCoarsePrefix(a, b string) (string, string, bool) {
+	maxPref := len(a)
+	if len(b) < maxPref {
+		maxPref = len(b)
+	}
+	prefEnd := 0
+	for i := 0; i < maxPref && a[i] == b[i]; i++ {
+		switch a[i] {
+		case ':', '|', '#', ',', '@':
+			prefEnd = i + 1
+		}
+	}
+	if prefEnd == 0 {
+		return a, b, true
+	}
+	rRest, lRest := a[prefEnd:], b[prefEnd:]
+	if rRest == "" || lRest == "" {
+		return "", "", false
+	}
+	return rRest, lRest, true
 }
 
 // isCompactNanoIDPair recognizes shorter NanoIDs (10..19 chars of
@@ -502,8 +641,9 @@ func isCompactNanoID(s string) bool {
 	if len(s) < 10 || len(s) >= MinOpaqueTokenLen {
 		return false
 	}
-	if isVersionLike(s) || isWordPhrase(s) || isPlainAlphaWord(s) ||
-		isNonRandomWordOrBusinessValue(s) || isHexWithAlphaAndDigit(s) {
+	if isVersionLike(s) || isWordPhrase(s) ||
+		isHexWithAlphaAndDigit(s) ||
+		isStructuredAlphaOrEdgeDigits(s) {
 		return false
 	}
 	var hasLower, hasUpper, hasDigit bool
@@ -658,49 +798,749 @@ func isStructuredAlphaPiece(p string) bool {
 		}
 	}
 	if allLower {
+		if isKnownShortTableAbbrev(p) || isShortConnectorOrTechWord(p) {
+			return true
+		}
+		if hasImpossibleWordBigram(p) {
+			return false
+		}
+		if !hasWordVowel(p) {
+			return false
+		}
 		return true
 	}
 	if allUpper {
-		return len(p) <= 6
+		if len(p) > 6 {
+			return false
+		}
+		low := strings.ToLower(p)
+		if isKnownShortTableAbbrev(low) || isShortConnectorOrTechWord(low) {
+			return true
+		}
+		if hasImpossibleWordBigram(low) {
+			return false
+		}
+		if !hasWordVowel(low) {
+			return false
+		}
+		return true
 	}
 	// Mixed-case identifier: walk word-by-word. First word must have >=2
 	// lowercase letters (after optional leading uppercase); every subsequent
-	// uppercase starts either a >=2-lowercase word or a final single-letter tag.
+	// uppercase starts either a >=2-lowercase word, a known short acronym/
+	// connector, or a final single/two-letter tag. To keep random consonant-
+	// soup NanoIDs (e.g. "fjlMyjhnQxaQmlWwkZlgC") from ever matching, every
+	// word chunk of >=4 letters must contain a vowel (a/e/i/o/u/y), at most
+	// two 3-letter chunks may be known vowel-less abbreviations (tbl, stg,
+	// fct, msg, txn, qty, cfg, dtl, trx, pmt, mgmt), and at most one unknown
+	// 3..4-letter TitleCase vowel-less abbreviation is allowed when another
+	// chunk is a >=4-letter vowel-bearing word (cc1 T1 fix).
+	noVowel3 := 0
+	unknownNoVowel := 0
+	hasLongVowelWord := false
+	checkChunk := func(seg string) bool {
+		low := strings.ToLower(seg)
+		if isKnownShortTableAbbrev(low) || isShortConnectorOrTechWord(low) {
+			if !hasWordVowel(seg) && len(seg) <= 4 {
+				noVowel3++
+				return noVowel3 <= 2
+			}
+			if hasWordVowel(seg) && len(seg) >= 4 {
+				hasLongVowelWord = true
+			}
+			return true
+		}
+		if !hasWordVowel(seg) {
+			// Allow at most one unknown 3..4-letter TitleCase abbreviation
+			// (e.g. Dtl, Trx, Pmt, Mgmt, Dept, Ctrl, Rcpt) provided it has no
+			// impossible bigram or rare random consonant (j/q/v/x/z) and
+			// another chunk is a >=4-letter vowel-bearing word.
+			if len(seg) >= 3 && len(seg) <= 4 && seg[0] >= 'A' && seg[0] <= 'Z' &&
+				unknownNoVowel == 0 && !hasImpossibleWordBigram(low) &&
+				!strings.ContainsAny(low, "jqvwxz") && low[0] != low[1] {
+				unknownNoVowel++
+				return true
+			}
+			return false
+		}
+		if hasImpossibleWordBigram(low) {
+			return false
+		}
+		// Reject 3-letter chunks whose only vowel is 'y' unless it is a common
+		// English/tech 3-letter word (prevents random NanoID chunks like "Cyb").
+		if len(low) == 3 && !strings.ContainsAny(low, "aeiou") {
+			switch low {
+			case "sys", "key", "day", "qty", "pay", "buy", "fly", "try", "dry", "sky", "way", "may", "say", "any", "cpy", "gym", "log":
+			default:
+				return false
+			}
+		}
+		// Reject chunks with 5+ consecutive non-vowel consonants (matching
+		// dynamicval.go:isValidCamelSegment so 4-consonant English words like
+		// Workflow, Workspace, Background, Subscription, Transcript stay recognized).
+		consRun := 0
+		for k := 0; k < len(low); k++ {
+			if isWordVowel(low[k]) {
+				consRun = 0
+			} else {
+				consRun++
+				if consRun >= 5 {
+					return false
+				}
+			}
+		}
+		if len(low) >= 4 && !isWordVowel(low[0]) && !isWordVowel(low[1]) && low[0] != low[1] {
+			switch low[:2] {
+			case "bl", "br", "ch", "cl", "cr", "dr", "dw", "fl", "fr", "gh", "gl", "gr",
+				"kn", "ph", "pl", "pr", "ps", "sc", "sh", "sk", "sl", "sm", "sn", "sp",
+				"sq", "st", "sw", "th", "tr", "tw", "wh", "wr", "db", "fk", "pk", "tx",
+				"tz", "ht", "js", "xm", "ss", "tl", "dn", "cs", "pd", "cd", "cf", "ct",
+				"mg", "sv", "sr", "ds", "tm", "us", "pw", "bt", "lb", "hd", "ft", "pt",
+				"rp", "fm", "lk", "mk", "mn", "cn", "nf", "rt", "bk", "qt",
+				"ld", "rb", "ng", "mq", "sf", "jd", "dh", "gd", "vl", "xl", "ws", "mt", "nt", "pg":
+			default:
+				return false
+			}
+		}
+		if len(seg) >= 4 {
+			hasLongVowelWord = true
+		}
+		return true
+	}
+
 	i := 0
-	if p[0] >= 'A' && p[0] <= 'Z' {
-		i = 1
-	}
-	firstLow := 0
-	for i < len(p) && p[i] >= 'a' && p[i] <= 'z' {
-		firstLow++
-		i++
-	}
-	if firstLow < 2 {
-		return false
+	if p[0] >= 'A' && p[0] <= 'Z' && len(p) >= 3 && p[1] >= 'A' && p[1] <= 'Z' {
+		// Allow a leading 2..4-letter known ALL-CAPS acronym followed by a
+		// TitleCase word (e.g. "SQLQueryLog", "JWTAuthLog", "APIKeyTable").
+		upEnd := 0
+		for upEnd < len(p) && p[upEnd] >= 'A' && p[upEnd] <= 'Z' {
+			upEnd++
+		}
+		if upEnd == len(p) {
+			return false
+		}
+		acroLen := upEnd - 1
+		if acroLen < 2 || acroLen > 4 || !isShortConnectorOrTechWord(strings.ToLower(p[:acroLen])) {
+			return false
+		}
+		i = acroLen // next loop iteration starts at the TitleCase word
+	} else {
+		if p[0] >= 'A' && p[0] <= 'Z' {
+			i = 1
+		}
+		firstStart := 0
+		firstLow := 0
+		for i < len(p) && p[i] >= 'a' && p[i] <= 'z' {
+			firstLow++
+			i++
+		}
+		firstChunk := p[firstStart:i]
+		if firstLow == 1 && len(firstChunk) == 2 {
+			switch strings.ToLower(firstChunk) {
+			case "my", "pg", "id", "db", "ip", "ui", "ux", "os", "vm", "io", "qa", "ci", "cd", "pr", "tx", "pk", "fk":
+				// Leading 2-letter known tech prefix (e.g. "MySQLTable", "PgSqlLog", "IdMappingTbl", "DbConfigTbl").
+			default:
+				return false
+			}
+		} else if firstLow < 2 || !checkChunk(firstChunk) {
+			return false
+		}
 	}
 	for i < len(p) {
 		if p[i] < 'A' || p[i] > 'Z' {
 			return false
 		}
-		// Allow a final 1- or 2-letter ALL-CAPS tail tag/acronym (e.g.
-		// "tenantA", "OrderV", "UserID", "ItemNO").
-		if i == len(p)-1 || (i == len(p)-2 && p[i+1] >= 'A' && p[i+1] <= 'Z') {
+		// Allow a final 1-letter tag (e.g. "tenantA", "OrderV") or a final
+		// 2-letter known ALL-CAPS acronym (e.g. "UserID", "ItemNO", "OrderDB").
+		if i == len(p)-1 || (i == len(p)-2 && p[i+1] >= 'A' && p[i+1] <= 'Z' && isShortConnectorOrTechWord(strings.ToLower(p[i:]))) {
 			return true
 		}
-		i++
+		// Allow an interior 2- or 3-letter known uppercase acronym followed by
+		// a TitleCase word (e.g. "UserIDMapping", "OrderXMLDetail").
+		upStart := i
+		for i < len(p) && p[i] >= 'A' && p[i] <= 'Z' {
+			i++
+		}
+		upLen := i - upStart
+		if upLen >= 2 {
+			if i == len(p) {
+				return upLen <= 4 && isShortConnectorOrTechWord(strings.ToLower(p[upStart:i]))
+			}
+			// Last uppercase letter starts the following TitleCase word (e.g. "ID" + "Mapping").
+			acronym := strings.ToLower(p[upStart : i-1])
+			if upLen-1 < 2 || upLen-1 > 4 || !isShortConnectorOrTechWord(acronym) {
+				return false
+			}
+			i-- // rewind to start of TitleCase word
+			upStart = i
+			i++ // consume its leading uppercase letter
+		}
 		lowRun := 0
 		for i < len(p) && p[i] >= 'a' && p[i] <= 'z' {
 			lowRun++
 			i++
 		}
 		// Allow a final 2-letter TitleCase tail word (e.g. "UserId", "ItemNo",
-		// "OrderDb") after an initial >=2-lowercase word; interior chunks still
-		// require >=2 lowercase letters so random mixed-case tokens stay false.
-		if lowRun == 0 || (lowRun == 1 && i < len(p)) {
+		// "OrderDb") or an interior 2-letter known connector/tech word (e.g.
+		// "OrderByIdCache", "UserInDbCache") after an initial >=2-lowercase
+		// word; other 1-lowercase chunks stay false so random mixed-case tokens
+		// are never misread as words.
+		if lowRun == 0 {
+			return false
+		}
+		if lowRun == 1 {
+			word2 := strings.ToLower(p[i-2 : i])
+			if i < len(p) {
+				if !isShortConnectorOrTechWord(word2) {
+					return false
+				}
+			} else if unknownNoVowel > 0 && !isShortConnectorOrTechWord(word2) {
+				return false
+			}
+			continue
+		}
+		if !checkChunk(p[upStart:i]) {
+			return false
+		}
+	}
+	if unknownNoVowel > 0 && !hasLongVowelWord {
+		return false
+	}
+	return true
+}
+
+func hasWordVowel(seg string) bool {
+	for k := 0; k < len(seg); k++ {
+		if isWordVowel(seg[k]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasImpossibleWordBigram(low string) bool {
+	// Reject 'q' not followed by 'u' unless it is a known tech abbreviation/word.
+	for i := 0; i < len(low); i++ {
+		if low[i] == 'q' && (i+1 >= len(low) || low[i+1] != 'u') {
+			switch low {
+			case "qty", "sql", "faq", "seq", "req", "qtr", "mq", "sqs", "mysql", "pgsql", "graphql", "ql":
+			default:
+				return true
+			}
+		}
+	}
+	// Keep only genuinely impossible English/tech bigrams so real words like
+	// Type/Crypto (yp), Workflow/Backfill (kf), Object/Subject (bj), Endpoint
+	// (dp), Adjust (dj), Keyword (yw), Hybrid (yb), Background (kg), Checkbox
+	// (kb), Upgrade/PgSql (pg), Subgroup/Subfolder/Subkey/Subpage (bg/bf/bk/bp)
+	// are never falsely rejected as random tokens.
+	for i := 0; i+1 < len(low); i++ {
+		a, b := low[i], low[i+1]
+		switch {
+		case a == 'j' && (b == 'x' || b == 'z' || b == 'f' || b == 'y' || b == 'k' || b == 'v' || b == 'w' || b == 'b' || b == 'c' || b == 'g' || b == 'h' || b == 'm' || b == 'n' || b == 'p' || b == 'r' || b == 's' || b == 't'):
+			return true
+		case a == 'v' && (b == 'x' || b == 'z' || b == 'w' || b == 'f' || b == 'k' || b == 'p' || b == 'g' || b == 'h' || b == 'm' || b == 'b'):
+			return true
+		case a == 'x' && (b == 'z' || b == 'j' || b == 'v' || b == 'w' || b == 'k' || b == 'g' || b == 'h' || b == 'f' || b == 'b'):
+			return true
+		case a == 'z' && (b == 'x' || b == 'j' || b == 'v' || b == 'f' || b == 'k' || b == 'g' || b == 'p' || b == 'b'):
+			return true
+		case a == 'f' && (b == 'v' || b == 'k' || b == 'z' || b == 'j' || b == 'x' || b == 'w' || b == 'b' || b == 'p'):
+			return true
+		case a == 'h' && (b == 'x' || b == 'z' || b == 'j' || b == 'v' || b == 'g' || b == 'p'):
+			return true
+		case a == 'k' && (b == 'x' || b == 'z' || b == 'j' || b == 'v'):
+			return true
+		case a == 'p' && (b == 'x' || b == 'z' || b == 'j' || b == 'v' || b == 'b'):
+			return true
+		case a == 'w' && (b == 'x' || b == 'z' || b == 'j' || b == 'v' || b == 'g' || b == 'k' || b == 'p' || b == 'f'):
+			return true
+		case a == 'g' && (b == 'x' || b == 'z' || b == 'j' || b == 'v' || b == 'k' || b == 'p' || b == 'f'):
+			return true
+		case a == 'b' && (b == 'x' || b == 'z' || b == 'v'):
+			return true
+		case a == 'm' && (b == 'x' || b == 'z' || b == 'j' || b == 'v' || b == 'k'):
+			return true
+		case a == 'c' && (b == 'x' || b == 'z' || b == 'j' || b == 'v' || b == 'g' || b == 'b'):
+			return true
+		case a == 'd' && (b == 'z' || b == 'k'):
+			return true
+		case a == 'y' && (b == 'x' || b == 'j' || b == 'v' || b == 'k' || b == 'g' || b == 'f'):
+			return true
+		}
+	}
+	return false
+}
+
+// isCompactAlnumDashTokenPair catches 10..19-char random NanoID/base64url
+// tokens that drew only single-case + digits (with or without '_'/'-'), e.g.
+// "4JID4BZLWU" or "-H56Z_NW70" or "6_t87pb23w", as VerdictUnclear while still
+// refusing plain words, structured identifiers, word+edge-digits, versions,
+// and hex.
+func isCompactAlnumDashTokenPair(a, b string) bool {
+	if !isCompactAlnumDashToken(a) || !isCompactAlnumDashToken(b) {
+		return false
+	}
+	return tokensPairwiseIndependent(a, b)
+}
+
+func isCompactAlnumDashToken(s string) bool {
+	if len(s) < 10 || len(s) >= MinOpaqueTokenLen {
+		return false
+	}
+	if isVersionLike(s) || isWordPhrase(s) || isPlainAlphaWord(s) ||
+		isNonRandomWordOrBusinessValue(s) || isHexWithAlphaAndDigit(s) ||
+		isStructuredAlphaOrEdgeDigits(s) || isWordWithEdgeDigits(s) ||
+		isLetterMarkedCalendarLike(s) || isNumericCalendarStamp(s) ||
+		hasMiddleWordSubpart(s) {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c == '_' || c == '-':
+		default:
+			return false
+		}
+	}
+	classes := 0
+	if hasLower {
+		classes++
+	}
+	if hasUpper {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	if classes < 2 {
+		return false
+	}
+	if strings.ContainsAny(s, "_-") && isAllStructuredWordPieces(s) {
+		return false
+	}
+	if !hasDigit && isCamelOrTitleIdentifier(s) {
+		return false
+	}
+	return shannonEntropy(s) >= 2.2
+}
+
+func hasMiddleWordSubpart(s string) bool {
+	if !strings.ContainsAny(s, "_-") {
+		return false
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool { return r == '_' || r == '-' })
+	if len(parts) < 3 {
+		return false
+	}
+	for _, mid := range parts[1 : len(parts)-1] {
+		if isShortVersionPiece(mid) || isShortVersionTag(mid) ||
+			isStructuredAlphaPiece(mid) || (isPlainASCIIDigits(mid) && len(mid) < 5) {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownShortTableAbbrev(low string) bool {
+	switch low {
+	case "tbl", "dim", "fct", "stg", "rel", "msg", "txn", "qty", "cfg", "inv",
+		"mgr", "svc", "src", "dst", "tmp", "usr", "pwd", "seq", "idx", "cnt",
+		"str", "btn", "lbl", "hdr", "ftr", "pkg", "ctx", "ptr", "rpt", "fmt",
+		"chk", "drv", "srv", "cls", "wrk", "grp", "lst", "tsk", "sch", "mnt",
+		"cnf", "ctl", "cmd", "trk", "prx", "nfy", "rtr", "bkt", "qtr", "yr",
+		"xml", "sql", "jwt", "ssl", "tls", "dns", "csv", "pdf", "ssh", "cdn",
+		"rpc", "sdk", "cli", "sqs", "sns", "k8s", "pg",
+		"dtl", "trx", "pmt", "mgmt", "ctrl", "dept", "rcpt", "addr", "acct":
+		return true
+	}
+	return false
+}
+
+func isShortVersionTag(s string) bool {
+	if len(s) < 4 || (s[0] != 'v' && s[0] != 'V') || s[1] < '0' || s[1] > '9' {
+		return false
+	}
+	i := 1
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if len(s)-i < 2 {
+		return false
+	}
+	for ; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
 			return false
 		}
 	}
 	return true
+}
+
+func isStdBase64WithSpecial(s string) bool {
+	if len(s) < 20 || len(s) > MaxOpaqueTokenLen {
+		return false
+	}
+	hasSpecial := false
+	hasUpper, hasLower, hasDigit := false, false, false
+	padCount := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '=' {
+			padCount++
+			hasSpecial = true
+			if padCount > 2 {
+				return false
+			}
+			continue
+		}
+		if padCount > 0 {
+			return false
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '+' || c == '/':
+			hasSpecial = true
+		default:
+			return false
+		}
+	}
+	if !hasSpecial {
+		return false
+	}
+	if padCount > 0 && len(s)%4 != 0 {
+		return false
+	}
+	// Never classify an all-lowercase slash-delimited word path (e.g.
+	// "users/profile/settings" or "api/v1/users/profile/settings") as base64.
+	classes := 0
+	if hasUpper {
+		classes++
+	}
+	if hasLower {
+		classes++
+	}
+	if hasDigit {
+		classes++
+	}
+	// When '/' is the only special char, require all three classes (upper,
+	// lower, digit — matching tryDecodeBase64Candidate) so plain slash paths
+	// like "cache:/api/customers/orders/recent" or "Users/Profile/Settings"
+	// never bypass the delimiter split (cc1 Fix-Along #3).
+	if classes < 2 || (!strings.ContainsAny(s, "+=") && classes < 3) {
+		return false
+	}
+	if strings.ContainsRune(s, '/') && !strings.ContainsAny(s, "+=") {
+		segs := strings.Split(strings.Trim(s, "/"), "/")
+		if len(segs) >= 2 {
+			allWordLike := true
+			for _, seg := range segs {
+				if seg == "" {
+					allWordLike = false
+					break
+				}
+				if !isPlainAlphaWord(seg) && !isWordWithEdgeDigits(seg) &&
+					!isStructuredAlphaOrEdgeDigits(seg) && !isShortVersionTag(seg) &&
+					!isShortVersionPiece(seg) && (!isPlainASCIIDigits(seg) || len(seg) > 4) {
+					allWordLike = false
+					break
+				}
+			}
+			if allWordLike {
+				return false
+			}
+		}
+	}
+	return shannonEntropy(s) >= 2.8
+}
+
+// isShortCodeRestPairWithAffix implements B1: after an equal prefix/suffix, both rests
+// are 5..12 ASCII letters/digits of the same length (or lowercase base36
+// len >= 8 differing by at most 1 in length, e.g. Math.random().toString(36).slice(2)),
+// and at least one side mixes letters and digits. Plain words, static calendar
+// stamps, versions, structured mixed-case identifiers, and shared-alpha-prefix
+// numbered entities (tenant1/tenant2, id1001/id1002) stay VerdictDifferent.
+func isShortCodeRestPairWithAffix(a, b string, hasAffix bool, prefix string) bool {
+	if !hasAffix {
+		return false
+	}
+	la, lb := len(a), len(b)
+	if la < 5 || la > 12 || lb < 5 || lb > 12 {
+		return false
+	}
+	isAlnum := func(s string) (ok, lowerOnly, hasAlpha, hasDigit bool) {
+		lowerOnly = true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			switch {
+			case c >= 'a' && c <= 'z':
+				hasAlpha = true
+			case c >= 'A' && c <= 'Z':
+				hasAlpha = true
+				lowerOnly = false
+			case c >= '0' && c <= '9':
+				hasDigit = true
+			default:
+				return false, false, false, false
+			}
+		}
+		return true, lowerOnly, hasAlpha, hasDigit
+	}
+	okA, lowA, alphaA, digA := isAlnum(a)
+	okB, lowB, alphaB, digB := isAlnum(b)
+	if !okA || !okB {
+		return false
+	}
+	minLen := la
+	if lb < minLen {
+		minLen = lb
+	}
+	if la != lb {
+		diff := la - lb
+		if diff < 0 {
+			diff = -diff
+		}
+		// Base36 Math.random().toString(36) ids (5..12 chars) may differ by 1
+		// in length (e.g. session:3k9fq vs session:x7m2pa); still refuse
+		// numbered word+digit pairs like "alpha1" vs "beta2" or "user1" vs "admin2".
+		if diff != 1 || !lowA || !lowB || isSequentialWordPlusDigitPair(a, b) {
+			return false
+		}
+	}
+	// At least one side must mix letters and digits.
+	if (!alphaA || !digA) && (!alphaB || !digB) {
+		return false
+	}
+	// Never treat structured mixed-case names, versions, or calendar stamps as
+	// short random codes. All-lowercase or all-uppercase 5..12 char codes ARE
+	// allowed here when the OTHER side mixes letters and digits (B1: e.g.
+	// job:mxprtw vs job:m4r8t1, room:K7P2QX vs room:ABCDEF, tok:deadbe vs
+	// tok:3fa9c1).
+	if (!isUniformCaseASCII(a) && isStructuredAlphaOrEdgeDigits(a)) ||
+		(!isUniformCaseASCII(b) && isStructuredAlphaOrEdgeDigits(b)) ||
+		isVersionLike(a) || isVersionLike(b) ||
+		(isShortVersionTag(a) && isShortVersionTag(b)) ||
+		isNumericCalendarStamp(a) || isNumericCalendarStamp(b) ||
+		isLetterMarkedCalendarLike(a) || isLetterMarkedCalendarLike(b) {
+		return false
+	}
+	if (la >= 8 && shannonEntropy(a) < 1.2) || (lb >= 8 && shannonEntropy(b) < 1.2) {
+		return false
+	}
+	// Never treat schema-qualified word+digit table names (e.g.
+	// "public.customers1" vs "public.inventory2") as short random codes.
+	if strings.HasSuffix(prefix, ".") && isWordWithEdgeDigits(a) && isWordWithEdgeDigits(b) {
+		return false
+	}
+	// Reject shared-alpha-prefix numbered entities such as "tenant1"/"tenant2",
+	// "order100"/"order101", and 1..2-letter sequential IDs ("id1001"/"id1002",
+	// "p00001"/"p00002", "u0001"/"u0002", "us1001"/"us1002") without falsely
+	// refusing unrelated 6-char random hex draws like "a68556" vs "a35122".
+	sharedAlpha := 0
+	for sharedAlpha < minLen && a[sharedAlpha] == b[sharedAlpha] &&
+		((a[sharedAlpha] >= 'a' && a[sharedAlpha] <= 'z') || (a[sharedAlpha] >= 'A' && a[sharedAlpha] <= 'Z')) {
+		sharedAlpha++
+	}
+	if sharedAlpha >= 1 && sharedAlpha < la && sharedAlpha < lb &&
+		isPlainASCIIDigits(a[sharedAlpha:]) && isPlainASCIIDigits(b[sharedAlpha:]) {
+		if sharedAlpha >= 3 {
+			return false
+		}
+		da, db := a[sharedAlpha:], b[sharedAlpha:]
+		sharedDigits := 0
+		for sharedDigits < len(da) && sharedDigits < len(db) && da[sharedDigits] == db[sharedDigits] {
+			sharedDigits++
+		}
+		if sharedDigits >= 2 {
+			return false
+		}
+	}
+	return true
+}
+
+func lastTableContextToken(ctx string) string {
+	end := len(ctx)
+	for end > 0 {
+		c := ctx[end-1]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			break
+		}
+		end--
+	}
+	start := end
+	for start > 0 {
+		c := ctx[start-1]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			break
+		}
+		start--
+	}
+	return strings.ToLower(ctx[start:end])
+}
+
+func isSequentialWordPlusDigitPair(a, b string) bool {
+	splitStemNum := func(s string) (string, int, bool) {
+		i := 0
+		for i < len(s) && s[i] >= 'a' && s[i] <= 'z' {
+			i++
+		}
+		if i < 3 || i >= len(s) || len(s)-i > 2 {
+			return "", 0, false
+		}
+		n := 0
+		for j := i; j < len(s); j++ {
+			if s[j] < '0' || s[j] > '9' {
+				return "", 0, false
+			}
+			n = n*10 + int(s[j]-'0')
+		}
+		stem := s[:i]
+		if !strings.ContainsAny(stem, "aeiou") || hasImpossibleWordBigram(stem) {
+			return "", 0, false
+		}
+		// Reject consonant-soup leading 3-consonant clusters (e.g. "ltcumm").
+		if len(stem) >= 3 && !isWordVowel(stem[0]) && !isWordVowel(stem[1]) && !isWordVowel(stem[2]) {
+			switch stem[:3] {
+			case "str", "scr", "spl", "spr", "shr", "thr", "sch", "chr":
+			default:
+				return "", 0, false
+			}
+		}
+		return stem, n, true
+	}
+	_, na, okA := splitStemNum(a)
+	_, nb, okB := splitStemNum(b)
+	if !okA || !okB {
+		return false
+	}
+	d := na - nb
+	if d < 0 {
+		d = -d
+	}
+	return na <= 20 && nb <= 20 && d <= 2
+}
+
+func hasRateLimitKeyHint(ctx string) bool {
+	low := strings.ToLower(ctx)
+	for _, kw := range []string{"ratelimit", "rate_limit", "rate-limit", "throttle", "quota"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	for _, tok := range strings.FieldsFunc(low, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	}) {
+		if tok == "rate" || tok == "rl" || tok == "limit" || tok == "limiter" {
+			return true
+		}
+	}
+	return false
+}
+
+func isEntityIDKeyContext(ctx string) bool {
+	if hasRateLimitKeyHint(ctx) {
+		return false
+	}
+	switch lastTableContextToken(ctx) {
+	case "user", "users", "item", "items", "shard", "shards", "tenant", "tenants",
+		"order", "orders", "acct", "account", "accounts", "cust", "customer", "customers",
+		"prod", "product", "products", "sku", "node", "nodes", "pod", "pods",
+		"worker", "workers", "part", "partition", "chunk", "page", "row", "col",
+		"step", "stage", "tier", "level", "ver", "version", "v", "id", "uid", "pid", "cid":
+		return true
+	}
+	return false
+}
+
+func hasHourKeyHint(ctx string) bool {
+	tok := lastTableContextToken(ctx)
+	switch tok {
+	case "hour", "hours", "hr", "hrs", "hh", "h", "hourly":
+		return true
+	}
+	low := strings.ToLower(ctx)
+	return strings.Contains(low, "hour") || strings.Contains(low, "hourly") ||
+		strings.Contains(low, ":hr:") || strings.Contains(low, "_hr_") ||
+		strings.Contains(low, ":h:") || strings.Contains(low, "_h_")
+}
+
+// isBothSidesClockUnit implements B2 for 1- or 2-digit numeric key parts:
+// returns true ONLY when recPart equals RecordedAt's minute, hour, day, month,
+// or ISO week AND livePart equals Now's SAME unit in ONE common timezone.
+// Entity/shard prefixes (user:12, item:5, shard_0, tenant_20) are never matched
+// as clock units, and 24-offset Hour() matching requires an hour hint so a
+// delta of +1h never swallows unrelated 0..23 numbers.
+func isBothSidesClockUnit(rp, lp, keyCtx string, opts Options) bool {
+	if opts.RecordedAt.IsZero() || rp == lp || len(rp) == 0 || len(rp) > 2 || len(lp) == 0 || len(lp) > 2 {
+		return false
+	}
+	if isEntityIDKeyContext(keyCtx) {
+		return false
+	}
+	parse2 := func(s string) (int, bool) {
+		v := 0
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
+			v = v*10 + int(s[i]-'0')
+		}
+		return v, true
+	}
+	rv, okR := parse2(rp)
+	lv, okL := parse2(lp)
+	if !okR || !okL || rv == lv {
+		return false
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	allowAllHourZones := hasHourKeyHint(keyCtx)
+	if !allowAllHourZones {
+		for _, loc := range []*time.Location{time.UTC, opts.RecordedAt.Location()} {
+			if loc == nil {
+				continue
+			}
+			if rv == opts.RecordedAt.In(loc).Hour() && lv == now.In(loc).Hour() {
+				return true
+			}
+		}
+	}
+	for _, loc := range commonTableUTCOffsets {
+		recAt := opts.RecordedAt.In(loc)
+		liveAt := now.In(loc)
+		if rv == recAt.Minute() && lv == liveAt.Minute() {
+			return true
+		}
+		if allowAllHourZones && rv == recAt.Hour() && lv == liveAt.Hour() {
+			return true
+		}
+		if rv == recAt.Day() && lv == liveAt.Day() {
+			return true
+		}
+		if rv == int(recAt.Month()) && lv == int(liveAt.Month()) {
+			return true
+		}
+		_, rw := recAt.ISOWeek()
+		_, lw := liveAt.ISOWeek()
+		if rv == rw && lv == lw {
+			return true
+		}
+	}
+	return false
 }
 
 // isCamelOrTitleIdentifier reports whether an ASCII-letter-only string has
@@ -720,6 +1560,9 @@ func isCamelOrTitleIdentifier(s string) bool {
 		}
 		isUp := c >= 'A' && c <= 'Z'
 		if isUp {
+			if prevUpper {
+				return false
+			}
 			upperCount++
 		}
 		if i > 0 && isUp != prevUpper {
@@ -1040,6 +1883,7 @@ func matchDelimitedRoundedTimeBucketVerdict(a, b string, opts Options, isIdent b
 		}
 	}
 	bestV, bestR := VerdictDifferent, ""
+	seenHistorical := false
 	for pi := len(prefBounds) - 1; pi >= 0; pi-- {
 		p := prefBounds[pi]
 		aRest, bRest := a[p:], b[p:]
@@ -1068,7 +1912,13 @@ func matchDelimitedRoundedTimeBucketVerdict(a, b string, opts Options, isIdent b
 			if v == VerdictUnclear && bestV == VerdictDifferent {
 				bestV, bestR = v, r
 			}
+			if v == VerdictDifferent && r == "static_calendar_stamp" {
+				seenHistorical = true
+			}
 		}
+	}
+	if bestV == VerdictDifferent && seenHistorical {
+		return VerdictDifferent, "static_calendar_stamp"
 	}
 	return bestV, bestR
 }
@@ -1089,13 +1939,16 @@ func parseISOWeekBucket(s string) (year, week int, ok bool) {
 	if len(s) > 0 && (s[0] == 'p' || s[0] == 'P') {
 		s = s[1:]
 	}
-	// Accept YYYYwWW, YYYY_wWW, YYYY-wWW (case-insensitive 'w').
+	// Accept YYYYwWW, YYYY_wWW, YYYY-wWW (case-insensitive 'w'), or YYYY:WW
+	// (B2 ISO week bucket such as leaderboard:2026:52 -> leaderboard:2027:01).
 	var yStr, wStr string
 	switch {
 	case len(s) == 7 && (s[4] == 'w' || s[4] == 'W'):
 		yStr, wStr = s[:4], s[5:]
 	case len(s) == 8 && (s[4] == '_' || s[4] == '-') && (s[5] == 'w' || s[5] == 'W'):
 		yStr, wStr = s[:4], s[6:]
+	case (len(s) == 6 || len(s) == 7) && s[4] == ':':
+		yStr, wStr = s[:4], s[5:]
 	default:
 		return 0, 0, false
 	}
@@ -1103,7 +1956,10 @@ func parseISOWeekBucket(s string) (year, week int, ok bool) {
 		return 0, 0, false
 	}
 	y := int(yStr[0]-'0')*1000 + int(yStr[1]-'0')*100 + int(yStr[2]-'0')*10 + int(yStr[3]-'0')
-	w := int(wStr[0]-'0')*10 + int(wStr[1]-'0')
+	w := 0
+	for i := 0; i < len(wStr); i++ {
+		w = w*10 + int(wStr[i]-'0')
+	}
 	if y < 1970 || y > 2100 || w < 1 || w > 53 {
 		return 0, 0, false
 	}
@@ -1161,7 +2017,7 @@ func finalizeCalendarVerdict(v Verdict, reason string, opts Options) (Verdict, s
 }
 
 func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdict, string) {
-	if recMid == "" || liveMid == "" || recMid == liveMid || len(recMid) != len(liveMid) || len(recMid) > 32 {
+	if recMid == "" || liveMid == "" || recMid == liveMid || len(recMid) > 32 || len(liveMid) > 32 {
 		return VerdictDifferent, ""
 	}
 	if opts.RecordedAt.IsZero() {
@@ -1175,30 +2031,54 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 		now = time.Now().UTC()
 	}
 
-	// ISO week partitions (YYYYwWW, pYYYYwWW, YYYY_wWW, YYYY-wWW).
+	// ISO week partitions (YYYYwWW, pYYYYwWW, YYYY_wWW, YYYY-wWW, YYYY:WW / YYYY:W).
+	// For YYYY:XX where both XX are 01..12, evaluate the YYYY:MM month bucket
+	// FIRST so "hits:2026:11" vs "hits:2026:12" returns VerdictAppMinted
+	// ("rounded_time_bucket") rather than a relative ISO week offset.
 	if ry, rw, okR := parseISOWeekBucket(recMid); okR {
 		if ly, lw, okL := parseISOWeekBucket(liveMid); okL {
+			if strings.ContainsRune(recMid, ':') && strings.ContainsRune(liveMid, ':') &&
+				len(recMid) == 7 && len(liveMid) == 7 && rw >= 1 && rw <= 12 && lw >= 1 && lw <= 12 {
+				if rt, err1 := time.ParseInLocation("2006:01", recMid, time.UTC); err1 == nil {
+					if lt, err2 := time.ParseInLocation("2006:01", liveMid, time.UTC); err2 == nil {
+						for _, loc := range commonTableUTCOffsets {
+							recAt := opts.RecordedAt.In(loc)
+							liveAt := now.In(loc)
+							recOff := (rt.Year()*12 + int(rt.Month())) - (recAt.Year()*12 + int(recAt.Month()))
+							liveOff := (lt.Year()*12 + int(lt.Month())) - (liveAt.Year()*12 + int(liveAt.Month()))
+							if recOff == 0 && liveOff == 0 {
+								return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
+							}
+						}
+					}
+				}
+			}
 			rMon, okRM := isoWeekMondayDayNum(ry, rw)
 			lMon, okLM := isoWeekMondayDayNum(ly, lw)
-			if !okRM || !okLM {
-				return VerdictDifferent, ""
-			}
-			sameRelWeek := false
-			for _, loc := range commonTableUTCOffsets {
-				recOff := (rMon - isoWeekStartDayNum(opts.RecordedAt.In(loc))) / 7
-				liveOff := (lMon - isoWeekStartDayNum(now.In(loc))) / 7
-				if recOff == 0 && liveOff == 0 {
-					return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
+			if okRM && okLM {
+				sameRelWeek := false
+				for _, loc := range commonTableUTCOffsets {
+					recOff := (rMon - isoWeekStartDayNum(opts.RecordedAt.In(loc))) / 7
+					liveOff := (lMon - isoWeekStartDayNum(now.In(loc))) / 7
+					if recOff == 0 && liveOff == 0 {
+						return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
+					}
+					if recOff == liveOff && recOff >= -104 && recOff <= 104 {
+						sameRelWeek = true
+					}
 				}
-				if recOff == liveOff && recOff >= -104 && recOff <= 104 {
-					sameRelWeek = true
+				if sameRelWeek {
+					return VerdictUnclear, "relative_week_bucket"
 				}
 			}
-			if sameRelWeek {
-				return VerdictUnclear, "relative_week_bucket"
+			if (!strings.ContainsRune(recMid, ':') || rw > 12 || lw > 12) &&
+				ry >= 1970 && ry <= 2100 && ly >= 1970 && ly <= 2100 {
+				return VerdictDifferent, "static_calendar_stamp"
 			}
-			return VerdictDifferent, ""
 		}
+	}
+	if len(recMid) != len(liveMid) {
+		return VerdictDifferent, ""
 	}
 
 	recNorm, liveNorm := normalizePartitionDatePair(recMid, liveMid)
@@ -1228,15 +2108,18 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 		{"2006-01-02_15", 2 * time.Hour},
 		{"2006_01_02_15", 2 * time.Hour},
 		{"2006/01/02/15", 2 * time.Hour},
+		{"2006:01:02:15", 2 * time.Hour},
 	}
 	for _, bl := range layouts {
 		if len(recNorm) != len(bl.layout) || len(liveNorm) != len(bl.layout) {
 			continue
 		}
-		if _, err := time.ParseInLocation(bl.layout, recNorm, time.UTC); err != nil {
+		rtUTC, err1 := time.ParseInLocation(bl.layout, recNorm, time.UTC)
+		if err1 != nil {
 			continue
 		}
-		if _, err := time.ParseInLocation(bl.layout, liveNorm, time.UTC); err != nil {
+		ltUTC, err2 := time.ParseInLocation(bl.layout, liveNorm, time.UTC)
+		if err2 != nil {
 			continue
 		}
 		for _, loc := range commonTableUTCOffsets {
@@ -1249,6 +2132,9 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 				return finalizeCalendarVerdict(VerdictAppMinted, "rounded_time_bucket", opts)
 			}
 		}
+		if rtUTC.Year() >= 1970 && rtUTC.Year() <= 2100 && ltUTC.Year() >= 1970 && ltUTC.Year() <= 2100 {
+			return VerdictDifferent, "static_calendar_stamp"
+		}
 		return VerdictDifferent, ""
 	}
 	// Calendar day formats (including dot-separated 2026.12.24, month-name
@@ -1258,7 +2144,7 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 	//   - same bounded relative day/month/week distance to own clock (up to 2
 	//     years ahead or behind) -> VerdictUnclear;
 	//   - another distance or older static date -> VerdictDifferent.
-	for _, layout := range []string{"2006-01-02", "2006_01_02", "2006.01.02", "2006/01/02", "20060102", "02-Jan-2006", "02_Jan_2006"} {
+	for _, layout := range []string{"2006-01-02", "2006_01_02", "2006.01.02", "2006/01/02", "2006:01:02", "20060102", "02-01-2006", "02_01_2006", "02.01.2006", "02/01/2006", "02-Jan-2006", "02_Jan_2006"} {
 		if len(recNorm) != len(layout) || len(liveNorm) != len(layout) {
 			continue
 		}
@@ -1314,6 +2200,9 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 		if sameRel {
 			return VerdictUnclear, "relative_date_bucket"
 		}
+		if rt.Year() >= 1970 && rt.Year() <= 2100 && lt.Year() >= 1970 && lt.Year() <= 2100 {
+			return VerdictDifferent, "static_calendar_stamp"
+		}
 		return VerdictDifferent, ""
 	}
 	// Month buckets (including dot-separated 2026.12, month-name 2026_Dec, and
@@ -1322,7 +2211,7 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 	// distance to own clock (up to +/-24 months, e.g. last/next month's period
 	// or 2 years ahead) -> VerdictUnclear; another distance or older static
 	// month (e.g. 2020_01 vs 2020_02, p2020_01 vs p2020_02) -> VerdictDifferent.
-	for _, layout := range []string{"200601", "2006_01", "2006-01", "2006.01", "2006/01", "2006_Jan", "2006-Jan", "2006.Jan"} {
+	for _, layout := range []string{"200601", "2006_01", "2006-01", "2006.01", "2006/01", "2006:01", "2006_Jan", "2006-Jan", "2006.Jan"} {
 		if len(recNorm) != len(layout) || len(liveNorm) != len(layout) {
 			continue
 		}
@@ -1346,6 +2235,9 @@ func matchRoundedTimeBucketVerdict(recMid, liveMid string, opts Options) (Verdic
 		}
 		if sameRelMonth {
 			return VerdictUnclear, "relative_month_bucket"
+		}
+		if rt.Year() >= 1970 && rt.Year() <= 2100 && lt.Year() >= 1970 && lt.Year() <= 2100 {
+			return VerdictDifferent, "static_calendar_stamp"
 		}
 		return VerdictDifferent, ""
 	}
