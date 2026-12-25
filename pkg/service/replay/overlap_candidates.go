@@ -141,28 +141,32 @@ type overlapPlan struct {
 	mockUncertain            []bool
 	winUngroupedToConcurrent []bool
 	mockGroup                []int32
+	mockGroupPos             []int32
 	mockExactGroup           []int32
 	releasedOwner            []int32
 	groups                   []overlapShapeGroup
 	exactGroups              []overlapExactGroup
+	compFinSegOff            []int32
+	compFinSegSize           []int32
 
-	mu             sync.Mutex
-	shapePlanned   []int32
-	exactPlanned   []int32
-	consumedBy     []int32
-	finished       []bool
-	shapeDirty     []bool
-	exactDirty     []bool
-	planScratch    []overlapPlanHeapItem
-	planHeapE      []overlapPlanHeapItem
-	planHeapS      []overlapPlanHeapItem
-	planDeferredE  []overlapPlanHeapItem
-	planDeferredS  []overlapPlanHeapItem
-	planCounts     []int32
-	statGen        uint32
-	shapeStatGen   []uint32
-	shapeInWinFree []int32
-	touchedShapes  []int32
+	mu               sync.Mutex
+	shapePlanned     []int32
+	exactPlanned     []int32
+	consumedBy       []int32
+	finished         []bool
+	finEndSeg        []int64
+	shapeDirty       []bool
+	exactDirty       []bool
+	planScratch      []overlapPlanHeapItem
+	planHeapE        []overlapPlanHeapItem
+	planHeapS        []overlapPlanHeapItem
+	planDeferredE    []overlapPlanHeapItem
+	planDeferredS    []overlapPlanHeapItem
+	planCounts       []int32
+	statGen          uint32
+	shapeStatGen     []uint32
+	shapeInWinStolen []int32
+	touchedShapes    []int32
 
 	winIdxOnce   sync.Once
 	winIdxByTest map[string]int32
@@ -303,6 +307,30 @@ func (r *Replayer) planOverlapCandidates(
 	if fromWindows {
 		pairs = make([]overlapMockPair, 0, totalStored)
 	}
+	// When ownership came from an explicit mappings.yaml (!fromWindows),
+	// exclude recordings owned solely by tests omitted from testCases (e.g.
+	// smart sets where a Failed partner test stays in mappings.yaml but is not
+	// in tests/) so they never leak into surviving overlapping tests.
+	var activeOwned map[string]struct{}
+	if !fromWindows {
+		hasOmittedOwner := false
+		for owner := range r.exact.owned {
+			if _, inSet := tcByName[owner]; !inSet {
+				hasOmittedOwner = true
+				break
+			}
+		}
+		if hasOmittedOwner {
+			activeOwned = make(map[string]struct{}, totalStored)
+			for tcID := range tcByName {
+				for _, n := range r.exact.owned[tcID] {
+					if n != "" {
+						activeOwned[n] = struct{}{}
+					}
+				}
+			}
+		}
+	}
 	mocksSorted := true
 	hasWorker := len(r.exact.workerSet) > 0
 	for _, list := range stored {
@@ -321,6 +349,11 @@ func (r *Replayer) planOverlapCandidates(
 			}
 			if poolSet != nil {
 				if _, inPool := poolSet[mk.Name]; inPool {
+					continue
+				}
+			}
+			if activeOwned != nil {
+				if _, ok := activeOwned[mk.Name]; !ok {
 					continue
 				}
 			}
