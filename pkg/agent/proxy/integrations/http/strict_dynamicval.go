@@ -797,6 +797,25 @@ func (h *HTTP) strictDynamicValServeMode(
 	appMadeOwnOnly bool,
 	outcome *dynamicValOutcome,
 ) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	return h.strictDynamicValServeModeWithMeta(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, appMadeOwnOnly, outcome, nil, "")
+}
+
+func (h *HTTP) strictDynamicValServeModeWithMeta(
+	ctx context.Context,
+	input *req,
+	live destination,
+	pool []*models.Mock,
+	own func(*models.Mock) bool,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	statefulMocks bool,
+	near *nearest,
+	cachedDiffs map[*models.Mock][]strictField,
+	appMadeOwnOnly bool,
+	outcome *dynamicValOutcome,
+	metaIx *dynamicPoolBucketIndex,
+	metaPK string,
+) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
 	if len(pool) == 0 {
 		return nil, nil, false, nil
 	}
@@ -825,8 +844,9 @@ func (h *HTTP) strictDynamicValServeMode(
 	var unclearCands []dynamicMatchCandidate
 	liveHasBound := bindings.hasAnyBoundLiveToken(input)
 	cs, hasCursor := mockDb.(integrations.MockCursor)
+	cursorStamp := effectiveCursorStamp(mockDb, testStamp)
 	var dynIx *dynamicPoolBucketIndex
-	if integrations.ExactServing(mockDb) || len(pool) == 0 || pool[0] == nil || pool[0].TestModeInfo.Lifetime != models.LifetimePerTest {
+	if metaIx == nil {
 		dynIx = h.dynPoolIx.get(mockDb, pool, n)
 	}
 
@@ -836,10 +856,15 @@ func (h *HTTP) strictDynamicValServeMode(
 	brokeEarly := false
 	evaluateCandidates := func(cands []*models.Mock, cursorKey string, allowFastBreak bool) error {
 		start := 0
-		if dynIx != nil && cursorKey != "" && !appMadeOwnOnly && !liveHasBound {
-			start = dynIx.getCursor(testStamp, cursorKey)
+		if dynIx != nil && cursorKey != "" && cursorStamp != 0 && !appMadeOwnOnly && !liveHasBound {
+			start = dynIx.getCursor(cursorStamp, cursorKey)
 			if start > len(cands) {
 				start = len(cands)
+			}
+			if start > 0 && hasCursor && len(cands) > 0 && cands[0] != nil &&
+				cands[0].TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+				cs.MockCursorIndex(servedKeyFor(cands[0], own == nil || own(cands[0])), 2) == 0 {
+				start = 0
 			}
 		}
 		var seen map[*models.Mock]struct{}
@@ -891,9 +916,11 @@ func (h *HTTP) strictDynamicValServeMode(
 				}
 				if skipServed && !cursorUnserved {
 					skippedAny = true
-					if dynIx != nil && cursorKey != "" && offset+i == start && len(appCands) == 0 && len(unclearCands) == 0 {
+					if offset+i == start && len(appCands) == 0 && len(unclearCands) == 0 {
 						start = offset + i + 1
-						dynIx.advanceCursor(testStamp, cursorKey, start)
+						if dynIx != nil && cursorKey != "" && cursorStamp != 0 {
+							dynIx.advanceCursor(cursorStamp, cursorKey, start)
+						}
 					}
 					continue
 				}
@@ -932,6 +959,7 @@ func (h *HTTP) strictDynamicValServeMode(
 				}
 				opts := baseOpts
 				opts.RecordedAt = recordedTimestampOf(m)
+				strictDynamicJudged.Add(1)
 				cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
 				if !ok {
 					continue
@@ -957,26 +985,54 @@ func (h *HTTP) strictDynamicValServeMode(
 						exactPathOK = true
 					}
 				}
+				ownerOK := isOwn
+				if !ownerOK && dynIx != nil && cursorKey != "" && len(dynIx.wildBucket(input.method)) == 0 {
+					ownerOK = dynIx.bucketHasNoOwned(strings.TrimPrefix(cursorKey, "dyn:"), own, mockDb)
+				} else if !ownerOK && metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 {
+					ownerOK = metaIx.bucketHasNoOwned(metaPK, own, mockDb)
+				}
 				if allowFastBreak &&
 					exactPathOK &&
-					len(pool) > 16 &&
+					(len(pool) > 16 || metaIx != nil) &&
 					!hasEnvRewrites &&
 					!liveHasBound &&
-					isOwn &&
+					ownerOK &&
 					cursorUnserved &&
 					offset+i == start &&
 					(m.TestModeInfo.Lifetime == models.LifetimePerTest || integrations.StartupCutoffOf(mockDb).IsZero()) &&
-					sameDestination(live, recordedDestination(m)) &&
-					singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
+					sameDestination(live, recordedDestination(m)) {
 					loginCls, maskedUnk, _, _ := classifyLoginDetail(input, m, n)
-					loginOK := loginCls == loginSameKnown
-					if !loginOK && loginCls == loginUnknown && maskedUnk {
-						pk := strings.TrimPrefix(cursorKey, "dyn:")
-						loginOK = h.dynPoolIx.poolHasNoKnownLogins(mockDb, cands, dynIx, pk, n)
+					hdrOK := singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n)
+					loginOK := false
+					if hdrOK {
+						loginOK = loginCls == loginSameKnown
+						if !loginOK && loginCls == loginUnknown && maskedUnk {
+							if dynIx != nil && cursorKey != "" && len(dynIx.wildBucket(input.method)) == 0 {
+								pk := strings.TrimPrefix(cursorKey, "dyn:")
+								loginOK = dynIx.bucketHasNoKnownLogins(pk, n)
+							} else if metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 {
+								loginOK = metaIx.bucketHasNoKnownLogins(metaPK, n)
+							} else if dynIx == nil && cursorKey == "" {
+								if sm := h.dynPoolIx.shrinkPoolLoginInfo(mockDb, cands, n); sm != nil {
+									loginOK = sm.noKnownLogins
+								}
+							}
+						}
+					} else if loginCls == loginSameKnown && singleFitNoDynamicHeaderRankWorkAllowRenewedLogin(input.header, m, n) {
+						if dynIx != nil && cursorKey != "" && len(dynIx.wildBucket(input.method)) == 0 {
+							pk := strings.TrimPrefix(cursorKey, "dyn:")
+							loginOK = !dynIx.bucketHasExactLoginValue(pk, input.header, n)
+						} else if metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 {
+							loginOK = !metaIx.bucketHasExactLoginValue(metaPK, input.header, n)
+						} else if dynIx == nil && cursorKey == "" {
+							if sm := h.dynPoolIx.shrinkPoolLoginInfo(mockDb, cands, n); sm != nil {
+								loginOK = !sm.hasExactLoginValue(input.header, n)
+							}
+						}
 					}
 					if loginOK {
-						if dynIx != nil && cursorKey != "" {
-							dynIx.advanceCursor(testStamp, cursorKey, start+1)
+						if dynIx != nil && cursorKey != "" && cursorStamp != 0 {
+							dynIx.advanceCursor(cursorStamp, cursorKey, start+1)
 						}
 						brokeEarly = true
 						break
@@ -985,7 +1041,7 @@ func (h *HTTP) strictDynamicValServeMode(
 			}
 			return nil
 		}
-		if err := scanRange(cands[start:], start, start > 0 || (dynIx != nil && cursorKey != "")); err != nil {
+		if err := scanRange(cands[start:], start, start > 0 || (statefulMocks && hasCursor)); err != nil {
 			return err
 		}
 		if len(appCands) == 0 && len(unclearCands) == 0 && (start > 0 || skippedAny) {
@@ -1152,7 +1208,7 @@ func (h *HTTP) strictDynamicValServeMode(
 		picked *models.Mock
 		commit func()
 	)
-	if statefulMocks && fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
+	if statefulMocks && len(fits) > 1 && fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
 		chosenRef := fits[0]
 		chosenDest := recordedDestination(chosenRef)
 		sameGroup := make([]*models.Mock, 0, len(fits))
@@ -1195,7 +1251,7 @@ func (h *HTTP) strictDynamicValServeMode(
 	}
 
 	claimCtx := ctx
-	if !provenswitch.On() && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)
@@ -2038,7 +2094,8 @@ func evalCandidateDynamicDiffsWithResult(
 		case path == "body":
 			needRawBodyEval = true
 		case strings.HasPrefix(path, "body."):
-			if (f.diff.Expected == "" && f.diff.Actual == "") ||
+			if f.arrayCount ||
+				(f.diff.Expected == "" && f.diff.Actual == "") ||
 				strings.Contains(path, "[") ||
 				isMultipartMediaType(mediaTypeKey(headerValue(m.Spec.HTTPReq.Header, "Content-Type"))) {
 				needRawBodyEval = true
@@ -3782,6 +3839,21 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 		lv, ok := l.([]interface{})
 		if !ok {
 			return s.refuse(refusePathShape, exact)
+		}
+		// Jackson Java LocalDate ([YYYY,M,D]) and LocalDateTime
+		// ([YYYY,M,D,h,m], [YYYY,M,D,h,m,s], [YYYY,M,D,h,m,s,nanos]) serialize
+		// as integer arrays and may omit trailing :00 seconds or 0 nanos.
+		if rISO, rKind, okR := formatJavaDateArray(rv); okR {
+			if lISO, lKind, okL := formatJavaDateArray(lv); okL && rKind == lKind {
+				if rISO == lISO {
+					return true
+				}
+				if !s.evalValuePair(exact, rISO, lISO, opts, bindings) {
+					return false
+				}
+				*matchedAny = true
+				return true
+			}
 		}
 		if len(rv) != len(lv) {
 			return s.refuse(refuseItemCount, exact)

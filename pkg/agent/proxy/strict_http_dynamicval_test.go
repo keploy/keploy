@@ -1638,10 +1638,10 @@ func TestStrictHTTP_DynamicVal_UnclearTableRandomTokensAndTextBinaryGuards(t *te
 		}
 
 		mocks := make([]*models.Mock, 0, len(servePairs)+len(refusePairs)+3)
-		// Seed a prior server answer with private IPv4 callback URL to verify
-		// Rule 1 refusal when that known callback host is rotated.
+		// Seed a prior server answer with a non-ephemeral service callback URL
+		// to verify refusal when that known callback URL is rotated.
 		mocks = append(mocks, makeDynHTTPMock("seed-known-cb", http.MethodGet, "api.local", "/v1/seed-cb", "", "",
-			`{"worker_callback":"http://10.0.10.5:8080/cb"}`, recAt.Add(-time.Second)))
+			`{"worker_callback":"https://hooks.tenant-a.example.com/cb"}`, recAt.Add(-time.Second)))
 		for i, sp := range servePairs {
 			ts := recAt.Add(time.Duration(i) * time.Millisecond)
 			if sp.name == "dated_upload_path" {
@@ -1653,7 +1653,7 @@ func TestStrictHTTP_DynamicVal_UnclearTableRandomTokensAndTextBinaryGuards(t *te
 			mocks = append(mocks, makeDynHTTPMock("refuse-"+rp.name, http.MethodPost, "api.local", rp.path, "application/json", rp.rec, `{"ok":true}`, recAt.Add(time.Duration(i)*time.Millisecond)))
 		}
 		mocks = append(mocks, makeDynHTTPMock("refuse-known-cb", http.MethodPost, "api.local", "/v1/refuse-known-cb", "application/json",
-			`{"callbackUrl":"http://10.0.10.5:8080/cb"}`, `{"ok":true}`, recAt.Add(time.Second)))
+			`{"callbackUrl":"https://hooks.tenant-a.example.com/cb"}`, `{"ok":true}`, recAt.Add(time.Second)))
 		mocks = append(mocks, makeDynHTTPMock("zero-digit-nanoid-path", http.MethodGet, "api.local", "/v1/items/aB-cDe_FgHiJkLmNoPqRs", "", "", `{"item":"ok"}`, recAt))
 
 		mm := stageFilledDynamicMM(t, "tc-unclear-table", mocks, recAt)
@@ -1671,8 +1671,8 @@ func TestStrictHTTP_DynamicVal_UnclearTableRandomTokensAndTextBinaryGuards(t *te
 			}
 		}
 		if st, _, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "api.local", "/v1/refuse-known-cb", "application/json",
-			`{"callbackUrl":"http://10.0.10.9:8080/cb"}`, nil)); st == http.StatusOK {
-			t.Fatalf("known private IPv4 callback URL from earlier answer must be refused when rotated, got 200")
+			`{"callbackUrl":"https://hooks.tenant-b.example.com/cb"}`, nil)); st == http.StatusOK {
+			t.Fatalf("known service callback URL from earlier answer must be refused when rotated, got 200")
 		}
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/items/zY-xWv_UtSrQpOnMlKjIh", "", "", nil)); st != http.StatusOK || b != `{"item":"ok"}` {
 			t.Fatalf("0-digit nanoid in URL path must be served: status=%d body=%q", st, b)
@@ -2639,21 +2639,28 @@ func TestStrictHTTP_CombinationsCalendarBinarySessionAndColdCache(t *testing.T) 
 			t.Fatalf("date folder logs_%s -> logs_%s must be served with one notice: status=%d body=%q", recDateSeg, liveDateSeg, st, b)
 		}
 
-		// Plain numeric year in JSON value stays refused by dynamicval (plain number),
-		// while year-prefixed path segments go to dynamicval and serve with one notice.
+		// Plain numeric year in a non-calendar business field stays refused by
+		// dynamicval, while calendar year fields and year-prefixed path
+		// segments move with the clock and serve with one notice.
 		recPrevYear := anchorMid.AddDate(-1, 0, 0)
 		recYearTok := recPrevYear.Format("2006")
 		curYearTok := t0.Format("2006")
 
 		hY := httpint.New(zap.NewNop())
 		mYearPath := makeDynHTTPMock("year-path", http.MethodGet, "analytics.local", "/reports/yr_"+recYearTok+"/annual", "", "", `{"annual":true}`, recPrevYear)
-		mYearVal := makeDynHTTPMock("year-json-val", http.MethodPost, "analytics.local", "/reports/filter", "application/json",
+		mYearBiz := makeDynHTTPMock("year-biz-val", http.MethodPost, "analytics.local", "/reports/model", "application/json",
+			fmt.Sprintf(`{"invoice_number":"%s"}`, recYearTok), `{"filtered":true}`, recPrevYear)
+		mYearCal := makeDynHTTPMock("year-cal-val", http.MethodPost, "analytics.local", "/reports/filter", "application/json",
 			fmt.Sprintf(`{"fiscal_year":"%s"}`, recYearTok), `{"filtered":true}`, recPrevYear)
-		mmY := stageFilledDynamicMM(t, "tc-cal-year", []*models.Mock{mYearPath, mYearVal}, recPrevYear)
+		mmY := stageFilledDynamicMM(t, "tc-cal-year", []*models.Mock{mYearPath, mYearBiz, mYearCal}, recPrevYear)
 
-		if st, _, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodPost, "analytics.local", "/reports/filter", "application/json",
-			fmt.Sprintf(`{"fiscal_year":"%s"}`, curYearTok), nil)); st == http.StatusOK {
-			t.Fatalf("changing plain number year in JSON business value must be refused by dynamicval, got 200")
+		if st, _, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodPost, "analytics.local", "/reports/model", "application/json",
+			fmt.Sprintf(`{"invoice_number":"%s"}`, curYearTok), nil)); st == http.StatusOK {
+			t.Fatalf("changing plain number in non-calendar JSON business field must be refused by dynamicval, got 200")
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodPost, "analytics.local", "/reports/filter", "application/json",
+			fmt.Sprintf(`{"fiscal_year":"%s"}`, curYearTok), nil)); st != http.StatusOK || b != `{"filtered":true}` {
+			t.Fatalf("calendar fiscal_year moving with clock must be served: status=%d body=%q", st, b)
 		}
 		stY, bY, _ := sendDynamicRawHTTP(t, hY, mmY, makeRawReq(http.MethodGet, "analytics.local", "/reports/yr_"+curYearTok+"/annual", "", "", nil))
 		if stY != http.StatusOK || bY != `{"annual":true}` {

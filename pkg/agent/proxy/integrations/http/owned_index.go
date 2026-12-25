@@ -205,6 +205,34 @@ type strictOwned struct {
 	// byKey[key] for O(1) sequential dynamic/binary matching within this test.
 	fastCursorMu sync.Mutex
 	fastCursors  map[string]int
+	// noKnownLoginsMu guards noKnownLogins, lazily caching whether byKey[key]
+	// contains zero recordings with a known (unmasked) login identity under a
+	// given header noise set.
+	noKnownLoginsMu sync.Mutex
+	noKnownLogins   map[string]bool
+}
+
+func (o *strictOwned) bucketHasNoKnownLogins(key string, entries []*models.Mock, n strictNoise) bool {
+	pos := o.byKey[key]
+	if len(pos) == 0 {
+		return true
+	}
+	cacheKey := key + "\x00" + headerNoiseKey(n.header)
+	o.noKnownLoginsMu.Lock()
+	if v, ok := o.noKnownLogins[cacheKey]; ok {
+		o.noKnownLoginsMu.Unlock()
+		return v
+	}
+	o.noKnownLoginsMu.Unlock()
+
+	noKnown := sliceHasNoKnownLogins(entries, pos, n)
+	o.noKnownLoginsMu.Lock()
+	if o.noKnownLogins == nil {
+		o.noKnownLogins = make(map[string]bool)
+	}
+	o.noKnownLogins[cacheKey] = noKnown
+	o.noKnownLoginsMu.Unlock()
+	return noKnown
 }
 
 func (o *strictOwned) getFastCursor(key string) int {

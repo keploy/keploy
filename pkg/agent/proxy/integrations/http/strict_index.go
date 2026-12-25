@@ -59,10 +59,18 @@ type strictIndex struct {
 	fastCursorStamp uint64
 	fastCursors     map[string]int
 	// uniformMu guards uniformPlain, lazily recording whether every mock in
-	// byPath[key] is an identical plain recording with identical consume/lifetime
-	// settings (enabling O(1) exact-fit verification on large homogeneous pools).
-	uniformMu    sync.Mutex
-	uniformPlain map[string]bool
+	// byPath[key] is an identical plain recording in recordedBefore order with
+	// identical consume/lifetime settings (enabling O(1) exact-fit checks).
+	uniformMu          sync.Mutex
+	uniformPlain       map[string]bool
+	uniformCursorMu    sync.Mutex
+	uniformCursorStamp uint64
+	uniformCursors     map[string]int
+	// noKnownLoginsMu guards noKnownLogins, lazily caching whether byPath[key]
+	// contains zero recordings with a known (unmasked) login identity under a
+	// given header noise set.
+	noKnownLoginsMu sync.Mutex
+	noKnownLogins   map[string]bool
 }
 
 func (ix *strictIndex) isUniformPlainBucket(key string) bool {
@@ -84,15 +92,18 @@ func (ix *strictIndex) isUniformPlainBucket(key string) bool {
 		uniform = false
 	}
 	if uniform {
+		prev := first
 		for _, p := range pos[1:] {
 			m := ix.entries[p]
 			if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
 				isOpenAtStop(m) || isExpectContinueRefused(m) || m.Spec.Metadata[models.BootEpochMetadataKey] != "" ||
 				m.TestModeInfo.Consume != first.TestModeInfo.Consume || m.TestModeInfo.Lifetime != first.TestModeInfo.Lifetime ||
+				recordedBefore(m, prev) ||
 				!sameRecordedHTTPPlainRequest(first, m) {
 				uniform = false
 				break
 			}
+			prev = m
 		}
 	}
 	ix.uniformMu.Lock()
@@ -102,6 +113,101 @@ func (ix *strictIndex) isUniformPlainBucket(key string) bool {
 	ix.uniformPlain[key] = uniform
 	ix.uniformMu.Unlock()
 	return uniform
+}
+
+// pickUniformPlain returns the single mock that strictServeFitsMode would
+// serve from a verified uniform plain bucket byPath[key], advancing a
+// per-route forward cursor in O(1) amortized time instead of copying and
+// scanning all N bucket entries on every call.
+func (ix *strictIndex) pickUniformPlain(key string, db integrations.MockMemDb, cs integrations.MockCursor, own func(*models.Mock) bool, mockSpent func(string) bool, spent func(*models.Mock) bool) (*models.Mock, bool) {
+	pos := ix.byPath[key]
+	if len(pos) == 0 {
+		return nil, false
+	}
+	stamp := effectiveCursorStamp(db, ix.gen)
+	ix.uniformCursorMu.Lock()
+	if ix.uniformCursorStamp != stamp {
+		ix.uniformCursorStamp = stamp
+		ix.uniformCursors = nil
+	}
+	idx := ix.uniformCursors[key]
+	if idx < 0 || idx >= len(pos) {
+		idx = 0
+	}
+	if idx > 0 {
+		prev := ix.entries[pos[idx-1]]
+		prevDone := mockSpent(prev.Name) || spent(prev)
+		if !prevDone && cs != nil {
+			prevDone = cs.MockCursorIndex(servedKeyFor(prev, own != nil && own(prev)), 2) > 0
+		}
+		if !prevDone {
+			idx = 0
+		}
+	}
+	spentSeen := idx > 0
+	var picked *models.Mock
+	for idx < len(pos) {
+		m := ix.entries[pos[idx]]
+		if mockSpent(m.Name) || spent(m) {
+			spentSeen = true
+			idx++
+			continue
+		}
+		if cs != nil {
+			cur := cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2)
+			if cur < 0 {
+				picked = m
+				break
+			}
+			if cur > 0 {
+				idx++
+				continue
+			}
+		}
+		picked = m
+		break
+	}
+	if picked == nil && cs != nil {
+		for j := len(pos) - 1; j >= 0; j-- {
+			m := ix.entries[pos[j]]
+			if mockSpent(m.Name) || spent(m) {
+				spentSeen = true
+				continue
+			}
+			picked = m
+			idx = j
+			break
+		}
+	}
+	if ix.uniformCursors == nil {
+		ix.uniformCursors = make(map[string]int)
+	}
+	ix.uniformCursors[key] = idx
+	ix.uniformCursorMu.Unlock()
+	return picked, spentSeen
+}
+
+func (ix *strictIndex) bucketHasNoKnownLogins(key string, n strictNoise) bool {
+	pos := ix.byPath[key]
+	if len(pos) == 0 {
+		return true
+	}
+	cacheKey := key + "\x00" + headerNoiseKey(n.header)
+	ix.noKnownLoginsMu.Lock()
+	if v, ok := ix.noKnownLogins[cacheKey]; ok {
+		ix.noKnownLoginsMu.Unlock()
+		return v
+	}
+	ix.noKnownLoginsMu.Unlock()
+
+	noKnown := sliceHasNoKnownLogins(ix.entries, pos, n)
+	ix.noKnownLoginsMu.Lock()
+	if ix.noKnownLogins == nil {
+		ix.noKnownLogins = make(map[string]bool)
+	}
+	ix.noKnownLogins[cacheKey] = noKnown
+	ix.noKnownLoginsMu.Unlock()
+	return noKnown
 }
 
 func (ix *strictIndex) getFastCursor(stamp uint64, key string) int {
@@ -583,6 +689,45 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		}
 	}
 	live := liveDestination(ctx, input)
+	verifying := h.verifying()
+	if !verifying && !envActive &&
+		(own == nil || look.shared) && len(look.owned) == 0 && look.singleOwned == nil &&
+		len(look.ix.wild[sieve.method]) == 0 && integrations.StartupCutoffOf(db).IsZero() {
+		if _, exactSeq := integrations.SequenceViewOf(db); !exactSeq {
+			pk := sieve.method + " " + sieve.masked
+			if pos := look.ix.byPath[pk]; len(pos) > 16 && look.ix.isUniformPlainBucket(pk) {
+				first := look.ix.entries[pos[0]]
+				nNoAbsent := n
+				nNoAbsent.absent = nil
+				nNoAbsent.absentVerdict = nil
+				nNoAbsent.absentNames = nil
+				nNoAbsent.absentBucket = models.RequestHeaderAbsentNoise{}
+				if (own == nil || !own(first)) &&
+					int64(len(input.body))+int64(len(recordedBody(first.Spec.HTTPReq))) <= heavyCallBytes &&
+					strictFitsMock(ctx, input, live, first, nNoAbsent) {
+					if n.noiseEngine != nil && !hasExactHostAndLoginFit([]*models.Mock{first}, input, live, n) {
+						return outCtx, nil, false, 0, 0, nil
+					}
+					var cs integrations.MockCursor
+					if statefulMocks && first.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+						if bg, s12 := integrations.BackgroundCursorOf(db); s12 && own != nil {
+							cs = bg
+						} else if c, ok := db.(integrations.MockCursor); ok {
+							cs = c
+						}
+					}
+					if picked, _ := look.ix.pickUniformPlain(pk, db, cs, own, mockSpent, spent); picked != nil {
+						strictVisits.Add(1)
+						served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, []*models.Mock{picked}, own, db, n, statefulMocks, true)
+						if answered != nil {
+							return outCtx, nil, false, 0, 0, err
+						}
+						return outCtx, served, retry, 0, 0, err
+					}
+				}
+			}
+		}
+	}
 	cands, spentSeen, err := look.candidates(ctx, sieve, input.body, livePrintFn, mockSpent, spent)
 	if err != nil {
 		return outCtx, nil, false, 0, 0, err
@@ -599,7 +744,6 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	strictVisits.Add(int64(len(cands)))
 	var fits []*models.Mock
 	const largeStreamPruneBytes = 64 << 10
-	verifying := h.verifying()
 	var (
 		firstFit     *models.Mock
 		firstFitOwn  bool

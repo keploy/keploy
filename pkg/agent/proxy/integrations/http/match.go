@@ -1386,7 +1386,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// answered from the recordings of that request alone (keyedExactBody),
 		// as the exact-body pass below would answer it; any other reads the
 		// whole pool. Never bypass OutsideTestPool or noteOutsideTestServe.
-		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant && !outsideTest && !hasOTPool {
+		if !openOnly && !refusedOnly && !fallbackOnly && !exactGiant && !outsideTest && !hasOTPool && !provenswitch.On() {
 			kh, err := h.keyedExactBody(ctx, input, mockDb, headerNoise, urlNoise, statefulMocks, endTurn == nil)
 			if kh.end != nil {
 				endTurn = kh.end
@@ -1494,7 +1494,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// and the keyed path misses, fall through to the full pool so mocks
 		// whose path/URL changed under an env rewrite can still match without
 		// disabling the keyed fast path for unaffected calls.
-		if !openOnly && !refusedOnly && !giantHTTP && !hasOTPool && !outsideTest {
+		if !openOnly && !refusedOnly && !giantHTTP && !hasOTPool && !outsideTest && !provenswitch.On() {
 			if rd, own, ok := h.keyedLaxReadCtx(ctx, input, mockDb, headerNoise, urlNoise); ok {
 				if rd.holdRearm {
 					return false, nil, nil, nil
@@ -1530,14 +1530,16 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// checked against the previous test's mocks never binds in the next
 		// test (variables.Table.BindAll).
 		var scope varScope
-		if exactMatch && !fallbackOnly {
+		if (exactMatch || provenswitch.On()) && !fallbackOnly {
 			scope = readVarScope(mockDb)
+		}
+		if exactMatch && !fallbackOnly {
 			// Under the switch with no exact view a call is compared with
 			// the recordings that may be it (keyedStrictRead), as the
 			// passes below compare the whole pool; one they do not answer
 			// reads it.
 			if !openOnly && !refusedOnly && !exactGiant {
-				nextCtx, served, retry, err := h.keyedStrictReadAdmit(ctx, input, mockDb, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, &endTurn)
+				nextCtx, served, retry, err := h.keyedStrictReadAdmit(ctx, input, mockDb, base, scope, strict, headerNoise, userBodyNoise, urlNoise, statefulMocks, &endTurn)
 				ctx = nextCtx
 				if err != nil {
 					return false, nil, nil, err
@@ -1547,6 +1549,22 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 				if served != nil {
 					return true, served, nil, nil
+				}
+				if !envActive && !outsideTest && !hasOTPool && !h.verifying() && !isDryMatch(ctx) && !reread {
+					fastServed, fastRetry, fastErr := h.tryShrinkingStrictFast(ctx, input, mockDb, base, strict, statefulMocks)
+					if errors.Is(fastErr, errClaimPreempted) {
+						return false, nil, nil, nil
+					}
+					if fastErr != nil {
+						return false, nil, nil, fastErr
+					}
+					if fastRetry {
+						reread = true
+						continue
+					}
+					if fastServed != nil {
+						return true, fastServed, nil, nil
+					}
 				}
 			}
 		}
@@ -1749,7 +1767,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// sees it, so it is never served on a call whose variables do not
 		// hold. With the switch off nothing here runs.
 		comparedPool := unfilteredMocks
-		if exactMatch && !fallbackOnly {
+		if (exactMatch || provenswitch.On()) && !fallbackOnly {
 			vs, err := h.variableStage(matchCtx, input, mockDb, scope, unfilteredMocks, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
@@ -1845,7 +1863,23 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					knownNoConsumed = indexedNoConsumedGen == curGen
 				}
 			}
+			var skEntry *shrinkingStrictEntry
+			if exactMatch && !fallbackOnly && !openOnly && !refusedOnly && !exactGiant && !outsideTest && !hasOTPool && !envActive && !h.verifying() && !isDryMatch(matchCtx) &&
+				!integrations.ExactServing(mockDb) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 64 {
+				if consumed, oneView := integrations.ConsumedInCallView(mockDb); !oneView || len(consumed) == 0 {
+					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
+						skEntry = h.shrinkingStrict.lookup(sk)
+						if skEntry == nil {
+							skEntry = h.shrinkingStrict.store(base, sk, unfilteredMocks, perTestMocks, strict)
+						}
+					}
+				}
+			}
 			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, knownNoConsumed, !fallbackOnly && !isDryMatch(matchCtx))
+			if served != nil && skEntry != nil && input.url != nil {
+				pk, _ := skEntry.dynIx.exactPathBucket(input.method, input.url.Path, strict)
+				skEntry.markConsumed(pk, served)
+			}
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
 			}
@@ -2121,6 +2155,21 @@ func (h *HTTP) matchGiantStrict(
 		if len(ch) == 0 {
 			return true
 		}
+		if !h.verifying() && !hasURLRedaction() && maxBootKnown && maxBootEpoch <= 0 && !hasLoginDiff && firstFit == nil {
+			for _, m := range ch {
+				if ctx.Err() != nil {
+					streamErr = ctx.Err()
+					return false
+				}
+				if m == nil || m.Spec.HTTPReq == nil || !sieve.mayBe(m) {
+					continue
+				}
+				if strictFitsMock(ctx, input, live, m, strict) && len(loginHeaderDiffsFor(input, m, strict)) == 0 {
+					firstFit = m
+					return false
+				}
+			}
+		}
 		fits, fErr := strictFits(ctx, input, live, ch, strict, h.verifying())
 		if fErr != nil {
 			streamErr = fErr
@@ -2277,7 +2326,7 @@ func (h *HTTP) matchGiantStrict(
 		}
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	sv, claimed, cErr := h.claim(claimCtx, picked, mockDb, nil, nil)

@@ -85,6 +85,15 @@ type HTTP struct {
 	// dynPoolIx caches per-(method, path) buckets and forward-only cursors for
 	// dynamic, binary, and masked-path strict matching on the current pool.
 	dynPoolIx dynamicPoolIndexCache
+	// uniformKeyed caches uniform plain session buckets per (store, key,
+	// sessionRev) for keyedStrictReadAdmit so large homogeneous startup pools
+	// avoid O(N) range/fit/rank walks per call.
+	uniformKeyed uniformKeyedSessionCache
+	// shrinkingStrict caches per-route buckets and monotonic cursors for
+	// non-exact-view DeleteFilteredMock pools keyed by
+	// (store, outsideRev, stagingEpoch, recordedSetGen, sessionRev, urlNoise),
+	// avoiding O(N) full-tree reads per write call.
+	shrinkingStrict shrinkingStrictCache
 	// outsidePoolIx caches the outside-of-test HTTP pool keyed by
 	// integrations.OutsidePoolRevision(models.HTTP), ordered by recordedBefore,
 	// so start-up and gap calls do not scan the whole pool on every call.

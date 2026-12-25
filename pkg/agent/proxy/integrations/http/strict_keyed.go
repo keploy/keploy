@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/binary"
+	"sort"
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -10,6 +11,97 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/utils"
 )
+
+type uniformKeyedSessionEntry struct {
+	store   integrations.MockMemDb
+	key     string
+	sessRev uint64
+	uniform bool
+	sorted  []*models.Mock
+	nextIdx int
+}
+
+type uniformKeyedSessionCache struct {
+	mu    sync.Mutex
+	entry *uniformKeyedSessionEntry
+}
+
+func (c *uniformKeyedSessionCache) release(store integrations.MockMemDb) {
+	c.mu.Lock()
+	if c.entry != nil && c.entry.store == store {
+		c.entry = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *uniformKeyedSessionCache) lookup(store integrations.MockMemDb, key string, sessRev uint64) (*uniformKeyedSessionEntry, bool) {
+	c.mu.Lock()
+	e := c.entry
+	if e != nil && e.store == store && e.sessRev != sessRev {
+		c.entry = nil
+		e = nil
+	}
+	c.mu.Unlock()
+	if e != nil && e.store == store && e.key == key && e.sessRev == sessRev {
+		return e, true
+	}
+	return nil, false
+}
+
+func (c *uniformKeyedSessionCache) pickNext(e *uniformKeyedSessionEntry, mockDb integrations.MockMemDb, statefulMocks bool) []*models.Mock {
+	if len(e.sorted) == 0 {
+		return nil
+	}
+	first := e.sorted[0]
+	if !statefulMocks || first.TestModeInfo.Consume != models.ConsumeCursorSaturate {
+		return e.sorted[:1]
+	}
+	cs, hasCursor := mockDb.(integrations.MockCursor)
+	if !hasCursor {
+		return e.sorted[:1]
+	}
+	c.mu.Lock()
+	idx := e.nextIdx
+	if idx >= len(e.sorted) {
+		idx = len(e.sorted) - 1
+	}
+	if idx > 0 && cs.MockCursorIndex(servedKeyFor(first, false), 2) == 0 {
+		idx = 0
+	}
+	for idx < len(e.sorted)-1 && cs.MockCursorIndex(servedKeyFor(e.sorted[idx], false), 2) > 0 {
+		idx++
+	}
+	e.nextIdx = idx
+	c.mu.Unlock()
+	return e.sorted[idx : idx+1]
+}
+
+func (c *uniformKeyedSessionCache) store(e *uniformKeyedSessionEntry) {
+	c.mu.Lock()
+	c.entry = e
+	c.mu.Unlock()
+}
+
+func isUniformPlainSlice(bucket []*models.Mock) bool {
+	if len(bucket) <= 16 {
+		return false
+	}
+	first := bucket[0]
+	if first == nil || first.Spec.HTTPReq == nil || first.TestModeInfo.Lifetime != models.LifetimeSession ||
+		len(first.Noise) > 0 || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
+		isOpenAtStop(first) || isExpectContinueRefused(first) || first.Spec.Metadata[models.BootEpochMetadataKey] != "" {
+		return false
+	}
+	for _, m := range bucket[1:] {
+		if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
+			isOpenAtStop(m) || isExpectContinueRefused(m) || m.Spec.Metadata[models.BootEpochMetadataKey] != "" ||
+			m.TestModeInfo.Consume != first.TestModeInfo.Consume || m.TestModeInfo.Lifetime != first.TestModeInfo.Lifetime ||
+			!sameRecordedHTTPPlainRequest(first, m) {
+			return false
+		}
+	}
+	return true
+}
 
 // strictKeyIndexes holds an index for each url noise a strict call read
 // through (strictKeyIndexOf), by its patterns, at most noiseIndexesCap of
@@ -126,11 +218,11 @@ func strictPrintKey(k string, sum uint64) string {
 // retry is true when another connection took the recording first, or a
 // variable's bind met another's, as the read retries then.
 func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrations.MockMemDb, scope varScope, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (served *models.Mock, retry bool, err error) {
-	_, served, retry, err = h.keyedStrictReadAdmit(ctx, input, mockDb, scope, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, nil)
+	_, served, retry, err = h.keyedStrictReadAdmit(ctx, input, mockDb, mockDb, scope, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, nil)
 	return served, retry, err
 }
 
-func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb integrations.MockMemDb, scope varScope, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, err error) {
+func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, scope varScope, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, err error) {
 	outCtx = ctx
 	if integrations.ExactServing(mockDb) {
 		return outCtx, nil, false, nil
@@ -170,6 +262,58 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb inte
 	}
 	sieve := newStrictSieve(input, n)
 	key := sieve.method + " " + sieve.masked
+	// Fast path for large homogeneous session-only buckets (e.g., 20,000
+	// identical startup GETs): keyed by SessionRevisionByKind (which never
+	// bumps on MarkMockAsUsed), skipping O(N) tree range, strictFits, and
+	// rankFitsWithLoginPolicy when no per-test mocks exist on this route.
+	var (
+		ukBase    integrations.MockMemDb
+		ukSessRev uint64
+		ukCanUse  bool
+	)
+	if !h.verifying() && !envrewrite.Active(ctx) && len(input.body) == 0 && base != nil {
+		if _, isMgr := base.(sessionRevisionByKindReader); isMgr {
+			if rev, okRev := integrations.OutsidePoolRevision(base, models.HTTP); okRev && integrations.KeptGeneration(rev) {
+				ukBase, ukSessRev, ukCanUse = base, rev, true
+				if cached, hit := h.uniformKeyed.lookup(ukBase, key, ukSessRev); hit && cached.uniform && len(cached.sorted) > 16 {
+					hasPT := false
+					checkPT := func(k string) bool {
+						var found bool
+						if err := pr.RangePerTestMocksWithKey(ix, k, func(mk *models.Mock) bool {
+							if mk != nil && mk.Kind == models.HTTP && !isOpenAtStop(mk) && !isExpectContinueRefused(mk) {
+								found = true
+								return false
+							}
+							return true
+						}); err != nil {
+							return true
+						}
+						return found
+					}
+					if checkPT(strictVarsKey) || checkPT(strictPathKey(key)) || checkPT(strictWildKey(sieve.method)) {
+						hasPT = true
+					}
+					if !hasPT {
+						if curRev, curOK := integrations.OutsidePoolRevision(ukBase, models.HTTP); curOK && curRev == ukSessRev {
+							live := liveDestination(ctx, input)
+							nNoAbsent := n
+							nNoAbsent.absent = nil
+							nNoAbsent.absentVerdict = nil
+							nNoAbsent.absentNames = nil
+							nNoAbsent.absentBucket = models.RequestHeaderAbsentNoise{}
+							if strictFitsMock(ctx, input, live, cached.sorted[0], nNoAbsent) {
+								own := openTestOwner(mockDb, nil)
+								ctx = context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
+								pick := h.uniformKeyed.pickNext(cached, mockDb, statefulMocks)
+								served, _, retry, err = h.strictServeFitsMode(ctx, input, live, pick, own, mockDb, n, statefulMocks, true)
+								return outCtx, served, retry, err
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	keys := []string{strictPathKey(key)}
 	if !envrewrite.Active(ctx) {
 		if sum, printed := livePrint(mockDb, n, input.body); printed {
@@ -260,6 +404,54 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb inte
 	}
 
 	live := liveDestination(ctx, input)
+	if ukCanUse && len(perTest) == 0 && len(vars[1]) == 0 && len(lists) >= 2 && len(lists[0][1]) > 16 {
+		otherNonEmpty := false
+		for _, l := range lists[1:] {
+			if len(l[0]) > 0 || len(l[1]) > 0 {
+				otherNonEmpty = true
+				break
+			}
+		}
+		if !otherNonEmpty {
+			if _, already := h.uniformKeyed.lookup(ukBase, key, ukSessRev); !already {
+				bucket := lists[0][1]
+				uniform := isUniformPlainSlice(bucket)
+				var sorted []*models.Mock
+				if uniform {
+					sorted = make([]*models.Mock, len(bucket))
+					copy(sorted, bucket)
+					sort.SliceStable(sorted, func(i, j int) bool { return recordedBefore(sorted[i], sorted[j]) })
+				}
+				if curRev, curOK := integrations.OutsidePoolRevision(ukBase, models.HTTP); curOK && curRev == ukSessRev {
+					h.uniformKeyed.store(&uniformKeyedSessionEntry{
+						store:   ukBase,
+						key:     key,
+						sessRev: ukSessRev,
+						uniform: uniform,
+						sorted:  sorted,
+					})
+					if againRev, againOK := integrations.OutsidePoolRevision(ukBase, models.HTTP); !againOK || againRev != ukSessRev {
+						h.uniformKeyed.release(ukBase)
+					}
+				}
+				if uniform {
+					nNoAbsent := n
+					nNoAbsent.absent = nil
+					nNoAbsent.absentVerdict = nil
+					nNoAbsent.absentNames = nil
+					nNoAbsent.absentBucket = models.RequestHeaderAbsentNoise{}
+					if strictFitsMock(ctx, input, live, sorted[0], nNoAbsent) {
+						pick := sorted[:1]
+						if cur, ok := h.uniformKeyed.lookup(ukBase, key, ukSessRev); ok {
+							pick = h.uniformKeyed.pickNext(cur, mockDb, statefulMocks)
+						}
+						served, _, retry, err = h.strictServeFitsMode(ctx, input, live, pick, own, mockDb, n, statefulMocks, true)
+						return outCtx, served, retry, err
+					}
+				}
+			}
+		}
+	}
 	var fits []*models.Mock
 	for t := range 2 {
 		var of [][]*models.Mock

@@ -801,7 +801,7 @@ func (h *HTTP) strictServeArrayOrderFits(ctx context.Context, input *req, live d
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)

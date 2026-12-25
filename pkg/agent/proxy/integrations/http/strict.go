@@ -239,18 +239,14 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 	)
 	if !knownNoFits || h.verifying() {
 		if !h.verifying() && allowDynamic && len(pool) > 16 {
-			// Skip building a per-generation pool index when !ExactServing
-			// on a LifetimePerTest pool (every consume deletes a mock and
-			// advances StagingGeneration); session-only pools stay flat.
-			buildDynIx := !isDryMatch(ctx) && (integrations.ExactServing(mockDb) || pool[0] == nil || pool[0].TestModeInfo.Lifetime != models.LifetimePerTest)
-			if buildDynIx {
+			if !isDryMatch(ctx) {
 				dynIx = h.dynPoolIx.get(mockDb, pool, n)
 			}
-			if dynIx != nil && !envrewrite.Active(ctx) && n.absent == nil && n.absentNames == nil && ownedBy(ctx) == nil && input != nil && input.url != nil && len(dynIx.wildBucket(input.method)) == 0 {
-				pk, bucket := dynIx.exactPathBucket(input.method, input.url.Path, n)
-				if len(bucket) > 16 && dynIx.isUniformPlainBucket(pk) {
-					if strictFitsMock(ctx, input, live, bucket[0], n) {
-						fits = bucket
+			if dynIx != nil && !envrewrite.Active(ctx) && n.absent == nil && n.absentNames == nil && input != nil && input.url != nil && len(dynIx.wildBucket(input.method)) == 0 {
+				pk, _ := dynIx.exactPathBucket(input.method, input.url.Path, n)
+				if sortedBucket, ok := dynIx.uniformPlainBucket(pk); ok && uniformBucketSameOwner(sortedBucket, ownedBy(ctx)) {
+					if strictFitsMock(ctx, input, live, sortedBucket[0], n) {
+						fits = sortedBucket
 						uniformPlain = true
 					}
 				} else {
@@ -288,7 +284,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		if isDryMatch(ctx) {
 			return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
 		}
-		if dynIx == nil && (integrations.ExactServing(mockDb) || len(pool) == 0 || pool[0] == nil || pool[0].TestModeInfo.Lifetime != models.LifetimePerTest) {
+		if dynIx == nil {
 			dynIx = h.dynPoolIx.get(mockDb, pool, n)
 		}
 		// Recordings differing only in JSON array element order represent the
@@ -336,7 +332,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			nextUnused := selectNextUnusedLiveRepeatMock(prevEntry.rec, pool, own, mockDb)
 			if nextUnused != nil {
 				claimCtx := ctx
-				if !provenswitch.On() && (input.method == "GET" || input.method == "HEAD") {
+				if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
 					claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 				}
 				servedNext, claimed, claimErr := h.claim(claimCtx, nextUnused, mockDb, nil, nil)
@@ -747,7 +743,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		// Restore exact-only repeat for per-test stateful READ recordings
 		// (ConsumeCursorSaturate && StatesLifetime && !IsMessageDelivery),
 		// never for writes (POST/PUT/PATCH/DELETE) or message deliveries,
@@ -1222,10 +1218,22 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 		}
 	}
 	strictVisits.Add(int64(len(pool)))
-	var liveSum uint64
-	livePrinted := false
-	if !hasEnv && len(input.body) > 0 {
-		liveSum, livePrinted = livePrint(db, n, input.body)
+	var (
+		liveSum     uint64
+		livePrinted bool
+		userMask    *bodyNoiseMask
+		maskKey     string
+		bareKeys    []string
+	)
+	if !hasEnv && len(input.body) > 0 && !integrations.DeclaresSources(db) {
+		if n.body.Empty() {
+			liveSum, livePrinted = bodyPrint(input.body, nil)
+		} else if m, mk, bks, ok := buildUserBodyNoiseMask(n); ok && m != nil && jsonBodyFlatExactKeys(input.body, bks) {
+			if sum, ok := streamBodyPrintMasked(input.body, m); ok {
+				liveSum, livePrinted = sum, true
+				userMask, maskKey, bareKeys = m, mk, bks
+			}
+		}
 	}
 	var fits []*models.Mock
 	for _, m := range pool {
@@ -1241,7 +1249,14 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 			}
 		}
 		if livePrinted && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
-			if rSum, rOK := plainPrint(m); rOK && rSum != liveSum {
+			var rSum uint64
+			var rOK bool
+			if userMask == nil {
+				rSum, rOK = recordedPlainPrint(m)
+			} else {
+				rSum, rOK = recordedMaskedPrint(m, userMask, maskKey, bareKeys)
+			}
+			if rOK && rSum != liveSum {
 				continue
 			}
 		}

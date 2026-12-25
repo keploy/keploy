@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 	"weak"
@@ -95,6 +98,144 @@ func recordedJSONDoc(r *models.HTTPReq) (interface{}, bool) {
 	return doc, ok
 }
 
+type cachedRecordedPrint struct {
+	req      weak.Pointer[models.HTTPReq]
+	ptr      uintptr
+	length   int
+	sample   [64]byte
+	plainSum uint64
+	plainOK  bool
+	maskedMu sync.Mutex
+	masked   map[string]cachedMaskedPrint
+}
+
+type cachedMaskedPrint struct {
+	sum uint64
+	ok  bool
+}
+
+type recordedPrintCleanupKey struct {
+	addr uintptr
+	req  weak.Pointer[models.HTTPReq]
+}
+
+var (
+	recordedBodyPrints  sync.Map // uintptr(*models.HTTPReq) -> *cachedRecordedPrint
+	strictDynamicJudged atomic.Int64
+)
+
+func forgetRecordedPrint(key recordedPrintCleanupKey) {
+	if v, ok := recordedBodyPrints.Load(key.addr); ok {
+		if c := v.(*cachedRecordedPrint); c.req == key.req {
+			recordedBodyPrints.CompareAndDelete(key.addr, c)
+		}
+	}
+}
+
+func getOrBuildRecordedPrint(r *models.HTTPReq) *cachedRecordedPrint {
+	if r == nil || r.BodyUndecoded || len(r.Body) == 0 || len(r.Body) > maxCachedRecordedJSONBytes {
+		return nil
+	}
+	body := r.Body
+	addr := uintptr(unsafe.Pointer(r))
+	ptr := uintptr(unsafe.Pointer(unsafe.StringData(body)))
+	sample := sampleStringBytes(body)
+	if v, ok := recordedBodyPrints.Load(addr); ok {
+		c := v.(*cachedRecordedPrint)
+		if c.req.Value() == r && c.ptr == ptr && c.length == len(body) && c.sample == sample {
+			return c
+		}
+	}
+	sum, ok := bodyPrint(recordedBody(r), nil)
+	wp := weak.Make(r)
+	entry := &cachedRecordedPrint{
+		req:      wp,
+		ptr:      ptr,
+		length:   len(body),
+		sample:   sample,
+		plainSum: sum,
+		plainOK:  ok,
+	}
+	if old, _ := recordedBodyPrints.Swap(addr, entry); old == nil || old.(*cachedRecordedPrint).req != wp {
+		runtime.AddCleanup(r, forgetRecordedPrint, recordedPrintCleanupKey{addr: addr, req: wp})
+	}
+	return entry
+}
+
+// recordedPlainPrint returns plainPrint(m), caching the canonical body print
+// weakly per *models.HTTPReq when the recording has no noise or body clocks.
+func recordedPlainPrint(m *models.Mock) (uint64, bool) {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return 0, false
+	}
+	r := m.Spec.HTTPReq
+	if r.BodyUndecoded || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) {
+		return plainPrint(m)
+	}
+	mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
+	if mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
+		return 0, false
+	}
+	if c := getOrBuildRecordedPrint(r); c != nil {
+		return c.plainSum, c.plainOK
+	}
+	return plainPrint(m)
+}
+
+// recordedMaskedPrint returns the flat-key user-body-noise masked print of m,
+// caching it weakly per (*models.HTTPReq, maskKey).
+func recordedMaskedPrint(m *models.Mock, userMask *bodyNoiseMask, maskKey string, bareKeys []string) (uint64, bool) {
+	if m == nil || m.Spec.HTTPReq == nil || userMask == nil {
+		return 0, false
+	}
+	r := m.Spec.HTTPReq
+	if r.BodyUndecoded || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) {
+		return 0, false
+	}
+	mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
+	if mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
+		return 0, false
+	}
+	if c := getOrBuildRecordedPrint(r); c != nil {
+		c.maskedMu.Lock()
+		if v, ok := c.masked[maskKey]; ok {
+			c.maskedMu.Unlock()
+			return v.sum, v.ok
+		}
+		c.maskedMu.Unlock()
+		recBytes := recordedBody(r)
+		var res cachedMaskedPrint
+		if jsonBodyFlatExactKeys(recBytes, bareKeys) {
+			res.sum, res.ok = streamBodyPrintMasked(recBytes, userMask)
+		}
+		c.maskedMu.Lock()
+		if c.masked == nil {
+			c.masked = make(map[string]cachedMaskedPrint, 2)
+		}
+		c.masked[maskKey] = res
+		c.maskedMu.Unlock()
+		return res.sum, res.ok
+	}
+	recBytes := recordedBody(r)
+	if !jsonBodyFlatExactKeys(recBytes, bareKeys) {
+		return 0, false
+	}
+	return streamBodyPrintMasked(recBytes, userMask)
+}
+
+func uniformBucketSameOwner(bucket []*models.Mock, own func(*models.Mock) bool) bool {
+	if own == nil || len(bucket) <= 1 {
+		return true
+	}
+	firstOwn := own(bucket[0])
+	for _, m := range bucket[1:] {
+		if own(m) != firstOwn {
+			return false
+		}
+	}
+	return true
+}
+
 func sampleStringBytes(s string) [64]byte {
 	var out [64]byte
 	n := len(s)
@@ -166,11 +307,22 @@ type dynamicPoolBucketIndex struct {
 	// while preserving original bucket order.
 	exactPrints map[string]*exactPrintBucket
 	// uniformPlain lazily caches whether every recording in byMethodPath[pk]
-	// is an identical plain recording with the same consume/lifetime settings.
-	uniformPlain map[string]bool
+	// is an identical plain recording with the same consume/lifetime settings;
+	// uniformSorted holds an immutable recordedBefore-sorted copy for uniform
+	// buckets so byMethodPath is never mutated after construction.
+	uniformPlain  map[string]bool
+	uniformSorted map[string][]*models.Mock
 	// noKnownLogins lazily caches whether byMethodPath[pk] contains zero
-	// recordings with a known (unmasked) login identity.
+	// recordings with a known (unmasked) login identity under a given header
+	// noise set.
 	noKnownLogins map[string]bool
+	// exactLoginVals lazily indexes recorded login header name/value pairs per
+	// bucket so renewed same-user tokens know in O(1) whether any recording in
+	// the bucket carries the live call's exact login header string.
+	exactLoginVals map[string]map[string]struct{}
+	// noOwned lazily caches whether zero recordings in byMethodPath[pk] are
+	// owned by the open test (when per-test pool is empty / session-only).
+	noOwned map[string]bool
 }
 
 type indexedPrintEntry struct {
@@ -183,50 +335,188 @@ type exactPrintBucket struct {
 	unprinted []indexedPrintEntry
 }
 
-type nonExactLoginMeta struct {
-	lastMock      *models.Mock
-	maxLen        int
-	noKnownLogins bool
+type shrinkPoolLoginMeta struct {
+	gen             uint64
+	length          int
+	headerKey       string
+	firstMock       weak.Pointer[models.Mock]
+	secondMock      weak.Pointer[models.Mock]
+	lastMock        weak.Pointer[models.Mock]
+	noKnownLogins   bool
+	exactLoginVals  map[string]struct{}
+	exactLoginOverf bool
+}
+
+type flatGenProbe struct {
+	gen   uint64
+	count int
 }
 
 type dynamicPoolIndexCache struct {
-	mu          sync.Mutex
-	byDB        map[integrations.MockMemDb]*dynamicPoolBucketIndex
-	nonExactLog map[integrations.MockMemDb]*nonExactLoginMeta
+	mu         sync.Mutex
+	byDB       map[integrations.MockMemDb]*dynamicPoolBucketIndex
+	shrinkMeta map[integrations.MockMemDb]*shrinkPoolLoginMeta
+	flatProbe  map[integrations.MockMemDb]flatGenProbe
 }
 
 func (c *dynamicPoolIndexCache) release(base integrations.MockMemDb) {
 	c.mu.Lock()
 	delete(c.byDB, base)
-	delete(c.nonExactLog, base)
+	delete(c.flatProbe, base)
 	c.mu.Unlock()
 }
 
-// poolHasNoKnownLogins reports whether every recording in cands has no known
-// login identity (e.g. secret-masked Authorization on all recordings). On
-// cached buckets it computes once per StagingGeneration; on shrinking non-exact
-// pools it computes once per (base, lastMock) and reuses monotonically while
-// len(cands) <= maxLen.
-func (c *dynamicPoolIndexCache) poolHasNoKnownLogins(mockDb integrations.MockMemDb, cands []*models.Mock, dynIx *dynamicPoolBucketIndex, pk string, n strictNoise) bool {
-	if len(cands) == 0 {
-		return true
-	}
-	if dynIx != nil && pk != "" {
-		return dynIx.bucketHasNoKnownLogins(pk, n)
+// shrinkPoolLoginInfo returns cached login-header summary metadata for a
+// shrinking non-exact ConsumeOnce pool. Monotonicity is strictly verified on
+// every step: the cached summary is reused ONLY if (a) StagingGeneration,
+// length, headerNoiseKey, firstMock, and lastMock are unchanged, OR (b)
+// StagingGeneration advanced by exactly 1, length shrank by exactly 1,
+// headerNoiseKey is unchanged, pool[0] == previous pool[1], and pool[last] ==
+// previous pool[last] (exact prefix consumption of a strictly shrinking subset).
+// All mock references are weak pointers so recordings are never retained.
+func (c *dynamicPoolIndexCache) shrinkPoolLoginInfo(mockDb integrations.MockMemDb, pool []*models.Mock, n strictNoise) *shrinkPoolLoginMeta {
+	if len(pool) <= 16 {
+		return nil
 	}
 	base, ok := cacheKeyBase(mockDb)
 	if !ok {
+		return nil
+	}
+	gen, genOK := integrations.StagingGenerationOf(mockDb, models.HTTP)
+	if !genOK || !integrations.KeptGeneration(gen) {
+		return nil
+	}
+	hk := headerNoiseKey(n.header)
+	firstM := pool[0]
+	secondM := pool[1]
+	lastM := pool[len(pool)-1]
+
+	c.mu.Lock()
+	meta := c.shrinkMeta[base]
+	if meta != nil && meta.headerKey == hk {
+		if meta.gen == gen && meta.length == len(pool) &&
+			meta.firstMock.Value() == firstM && meta.lastMock.Value() == lastM {
+			c.mu.Unlock()
+			return meta
+		}
+		if gen == meta.gen+1 && len(pool) == meta.length-1 &&
+			meta.secondMock.Value() == firstM && meta.lastMock.Value() == lastM {
+			meta.gen = gen
+			meta.length = len(pool)
+			meta.firstMock = weak.Make(firstM)
+			meta.secondMock = weak.Make(secondM)
+			c.mu.Unlock()
+			return meta
+		}
+	}
+	c.mu.Unlock()
+
+	noKnown := true
+	exactVals := make(map[string]struct{}, 4)
+	overflow := false
+	for _, m := range pool {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if noKnown {
+			var nc *util.NoiseChecker
+			if len(m.Noise) > 0 {
+				nc = util.NewNoiseChecker(m.Noise)
+			}
+			id, kind, _, present := primaryLoginIdentityFromHeaders(m.Spec.HTTPReq.Header, m.Noise, nc, n)
+			if present && kind != authid.KindUnknown && id != "" {
+				noKnown = false
+			}
+		}
+		if !overflow {
+			for k, rv := range m.Spec.HTTPReq.Header {
+				lk := strings.ToLower(k)
+				if !models.IsRequestLoginHeader(lk) {
+					continue
+				}
+				exactVals[lk+"\x00"+rv] = struct{}{}
+				if len(exactVals) > 64 {
+					overflow = true
+					exactVals = nil
+					break
+				}
+			}
+		}
+	}
+	fresh := &shrinkPoolLoginMeta{
+		gen:             gen,
+		length:          len(pool),
+		headerKey:       hk,
+		firstMock:       weak.Make(firstM),
+		secondMock:      weak.Make(secondM),
+		lastMock:        weak.Make(lastM),
+		noKnownLogins:   noKnown,
+		exactLoginVals:  exactVals,
+		exactLoginOverf: overflow,
+	}
+	c.mu.Lock()
+	if c.shrinkMeta == nil {
+		c.shrinkMeta = make(map[integrations.MockMemDb]*shrinkPoolLoginMeta, 2)
+	} else if len(c.shrinkMeta) > 8 {
+		clear(c.shrinkMeta)
+	}
+	c.shrinkMeta[base] = fresh
+	c.mu.Unlock()
+	return fresh
+}
+
+func (m *shrinkPoolLoginMeta) hasExactLoginValue(liveHeader http.Header, n strictNoise) bool {
+	if m == nil || m.exactLoginOverf {
+		return true
+	}
+	if len(m.exactLoginVals) == 0 {
 		return false
 	}
-	lastM := cands[len(cands)-1]
-	c.mu.Lock()
-	meta := c.nonExactLog[base]
-	c.mu.Unlock()
-	if meta != nil && meta.lastMock == lastM && len(cands) <= meta.maxLen {
-		return meta.noKnownLogins
+	for hk, lvs := range liveHeader {
+		lk := strings.ToLower(hk)
+		if !models.IsRequestLoginHeader(lk) || n.header[lk] {
+			continue
+		}
+		for _, lv := range lvs {
+			if _, hit := m.exactLoginVals[lk+"\x00"+lv]; hit {
+				return true
+			}
+		}
 	}
-	noKnown := true
-	for _, m := range cands {
+	return false
+}
+
+// effectiveCursorStamp returns a non-zero generation/test stamp for forward
+// bucket cursors. Under ExactServing it uses the active test stamp; otherwise
+// it uses the kept HTTP StagingGeneration tagged in the high bit so cursors
+// automatically reset whenever mocks are restaged.
+func effectiveCursorStamp(db integrations.MockMemDb, testStamp uint64) uint64 {
+	if testStamp != 0 {
+		return testStamp
+	}
+	if gen, ok := integrations.StagingGenerationOf(db, models.HTTP); ok && integrations.KeptGeneration(gen) {
+		return gen | (1 << 63)
+	}
+	return 0
+}
+
+func headerNoiseKey(header map[string]bool) string {
+	if len(header) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(header))
+	for k, v := range header {
+		if v {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, "\x00")
+}
+
+func sliceHasNoKnownLogins(entries []*models.Mock, pos []int, n strictNoise) bool {
+	for _, p := range pos {
+		m := entries[p]
 		if m == nil || m.Spec.HTTPReq == nil {
 			continue
 		}
@@ -236,18 +526,10 @@ func (c *dynamicPoolIndexCache) poolHasNoKnownLogins(mockDb integrations.MockMem
 		}
 		id, kind, _, present := primaryLoginIdentityFromHeaders(m.Spec.HTTPReq.Header, m.Noise, nc, n)
 		if present && kind != authid.KindUnknown && id != "" {
-			noKnown = false
-			break
+			return false
 		}
 	}
-	integrations.WhenRestaged(base, c, func() { c.release(base) })
-	c.mu.Lock()
-	if c.nonExactLog == nil {
-		c.nonExactLog = make(map[integrations.MockMemDb]*nonExactLoginMeta)
-	}
-	c.nonExactLog[base] = &nonExactLoginMeta{lastMock: lastM, maxLen: len(cands), noKnownLogins: noKnown}
-	c.mu.Unlock()
-	return noKnown
+	return true
 }
 
 func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*models.Mock, n strictNoise) *dynamicPoolBucketIndex {
@@ -276,6 +558,26 @@ func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*model
 		ix.mu.Unlock()
 		if same {
 			return ix
+		}
+	}
+
+	// On non-exact LifetimePerTest pools, avoid building a bucket index on the
+	// first call if every consume deletes a mock and bumps StagingGeneration;
+	// if StagingGeneration and pool length stay flat across two calls (such as
+	// ConsumeCursorSaturate writes kept in the store), build and cache it once.
+	if !integrations.ExactServing(mockDb) && firstM != nil && firstM.TestModeInfo.Lifetime == models.LifetimePerTest {
+		c.mu.Lock()
+		prev, seen := c.flatProbe[base]
+		isFlat := seen && prev.gen == gen && prev.count == len(pool)
+		if !isFlat {
+			if c.flatProbe == nil {
+				c.flatProbe = make(map[integrations.MockMemDb]flatGenProbe, 2)
+			}
+			c.flatProbe[base] = flatGenProbe{gen: gen, count: len(pool)}
+		}
+		c.mu.Unlock()
+		if !isFlat {
+			return nil
 		}
 	}
 
@@ -310,7 +612,10 @@ func buildDynamicPoolBucketIndex(gen uint64, urlKey string, pool []*models.Mock,
 		nextUnserved:     make(map[string]int),
 		exactPrints:      make(map[string]*exactPrintBucket),
 		uniformPlain:     make(map[string]bool),
+		uniformSorted:    make(map[string][]*models.Mock),
 		noKnownLogins:    make(map[string]bool),
+		exactLoginVals:   make(map[string]map[string]struct{}),
+		noOwned:          make(map[string]bool),
 	}
 	seen := make(map[*models.Mock]struct{}, len(pool))
 	for _, m := range pool {
@@ -381,21 +686,22 @@ func (ix *dynamicPoolBucketIndex) wildBucket(method string) []*models.Mock {
 	return ix.byMethodWild[method]
 }
 
-// isUniformPlainBucket reports whether every recording in byMethodPath[pk] is
-// an identical plain recording with identical consume/lifetime settings, and
-// ensures the bucket is in recordedBefore order once per StagingGeneration.
-func (ix *dynamicPoolBucketIndex) isUniformPlainBucket(pk string) bool {
+// uniformPlainBucket reports whether every recording in byMethodPath[pk] is an
+// identical plain recording with identical consume/lifetime settings, and
+// returns an immutable recordedBefore-sorted copy once per StagingGeneration.
+func (ix *dynamicPoolBucketIndex) uniformPlainBucket(pk string) ([]*models.Mock, bool) {
 	if ix == nil || pk == "" {
-		return false
+		return nil, false
 	}
 	bucket := ix.byMethodPath[pk]
 	if len(bucket) <= 16 {
-		return false
+		return nil, false
 	}
 	ix.mu.Lock()
 	if v, ok := ix.uniformPlain[pk]; ok {
+		sorted := ix.uniformSorted[pk]
 		ix.mu.Unlock()
-		return v
+		return sorted, v
 	}
 	ix.mu.Unlock()
 
@@ -416,22 +722,28 @@ func (ix *dynamicPoolBucketIndex) isUniformPlainBucket(pk string) bool {
 			}
 		}
 	}
+	var sorted []*models.Mock
+	if uniform {
+		sorted = make([]*models.Mock, len(bucket))
+		copy(sorted, bucket)
+		sort.SliceStable(sorted, func(i, j int) bool { return recordedBefore(sorted[i], sorted[j]) })
+	}
 	ix.mu.Lock()
 	if uniform {
-		sort.SliceStable(bucket, func(i, j int) bool { return recordedBefore(bucket[i], bucket[j]) })
-		ix.byMethodPath[pk] = bucket
+		ix.uniformSorted[pk] = sorted
 	}
 	ix.uniformPlain[pk] = uniform
 	ix.mu.Unlock()
-	return uniform
+	return sorted, uniform
 }
 
 func (ix *dynamicPoolBucketIndex) bucketHasNoKnownLogins(pk string, n strictNoise) bool {
 	if ix == nil || pk == "" {
 		return false
 	}
+	cacheKey := pk + "\x00" + headerNoiseKey(n.header)
 	ix.mu.Lock()
-	if v, ok := ix.noKnownLogins[pk]; ok {
+	if v, ok := ix.noKnownLogins[cacheKey]; ok {
 		ix.mu.Unlock()
 		return v
 	}
@@ -454,9 +766,125 @@ func (ix *dynamicPoolBucketIndex) bucketHasNoKnownLogins(pk string, n strictNois
 		}
 	}
 	ix.mu.Lock()
-	ix.noKnownLogins[pk] = noKnown
+	ix.noKnownLogins[cacheKey] = noKnown
 	ix.mu.Unlock()
 	return noKnown
+}
+
+// bucketHasExactLoginValue reports whether any recording in byMethodPath[pk]
+// carries an exact byte-equal login header value matching liveHeader.
+func (ix *dynamicPoolBucketIndex) bucketHasExactLoginValue(pk string, liveHeader http.Header, n strictNoise) bool {
+	if ix == nil || pk == "" {
+		return true
+	}
+	ix.mu.Lock()
+	vals, ok := ix.exactLoginVals[pk]
+	ix.mu.Unlock()
+	if !ok {
+		vals = make(map[string]struct{})
+		for _, m := range ix.byMethodPath[pk] {
+			if m == nil || m.Spec.HTTPReq == nil {
+				continue
+			}
+			for hk, rv := range m.Spec.HTTPReq.Header {
+				lk := strings.ToLower(hk)
+				if !models.IsRequestLoginHeader(lk) {
+					continue
+				}
+				vals[lk+"\x00"+rv] = struct{}{}
+			}
+		}
+		ix.mu.Lock()
+		ix.exactLoginVals[pk] = vals
+		ix.mu.Unlock()
+	}
+	if len(vals) == 0 {
+		return false
+	}
+	for hk, lvs := range liveHeader {
+		lk := strings.ToLower(hk)
+		if !models.IsRequestLoginHeader(lk) || n.header[lk] {
+			continue
+		}
+		for _, lv := range lvs {
+			if _, hit := vals[lk+"\x00"+lv]; hit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// bucketHasNoOwned reports whether every recording in byMethodPath[pk] is NOT
+// owned by the open test (own(m) == false for all m). Only cached when
+// !ExactServing (no per-test view swaps within a StagingGeneration).
+func (ix *dynamicPoolBucketIndex) bucketHasNoOwned(pk string, own func(*models.Mock) bool, db integrations.MockMemDb) bool {
+	if ix == nil || pk == "" || own == nil {
+		return false
+	}
+	if !integrations.ExactServing(db) {
+		ix.mu.Lock()
+		if v, ok := ix.noOwned[pk]; ok {
+			ix.mu.Unlock()
+			return v
+		}
+		ix.mu.Unlock()
+	}
+	noneOwned := true
+	for _, m := range ix.byMethodPath[pk] {
+		if m != nil && own(m) {
+			noneOwned = false
+			break
+		}
+	}
+	if !integrations.ExactServing(db) {
+		ix.mu.Lock()
+		ix.noOwned[pk] = noneOwned
+		ix.mu.Unlock()
+	}
+	return noneOwned
+}
+
+// singleFitNoDynamicHeaderRankWorkAllowRenewedLogin reports whether every
+// when m already passed loginSameKnown and no recording in the bucket carries
+// the live call's exact login header string).
+func singleFitNoDynamicHeaderRankWorkAllowRenewedLogin(live map[string][]string, m *models.Mock, n strictNoise) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	rec := m.Spec.HTTPReq.Header
+	for hk, rv := range rec {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		lvs := live[hk]
+		if len(lvs) == 0 {
+			for lhk, vs := range live {
+				if strings.EqualFold(lhk, hk) {
+					lvs = vs
+					break
+				}
+			}
+		}
+		if len(lvs) == 1 && lvs[0] == rv {
+			continue
+		}
+		if models.IsRequestLoginHeader(lk) && len(lvs) == 1 {
+			continue
+		}
+		return false
+	}
+	for hk := range live {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		if !outsideHasHeaderKeyCI(rec, lk) {
+			return false
+		}
+	}
+	return true
 }
 
 // singleFitNoDynamicHeaderRankWorkForMock reports whether every non-meaning
@@ -948,6 +1376,13 @@ func (h *HTTP) rankFitsWithLoginPolicy(input *req, live destination, fits []*mod
 	if emit == nil {
 		emit = emitOther
 	}
+	if emit == nil && mockDb != nil {
+		pairs := h.headerPreferencePairsFor(mockDb)
+		liveH := buildLiveHeaderLower(input.header)
+		emit = func(served *models.Mock) {
+			h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
+		}
+	}
 	return out, rbSame, emit
 }
 
@@ -1211,11 +1646,12 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	}
 	key := sieve.method + " " + sieve.masked
 	var (
-		entries     []*models.Mock
-		pos         []int
-		useOwned    bool
-		getCursorFn func(uint64, string) int
-		advCursorFn func(uint64, string, int)
+		entries            []*models.Mock
+		pos                []int
+		useOwned           bool
+		getCursorFn        func(uint64, string) int
+		advCursorFn        func(uint64, string, int)
+		bucketNoKnownLogin func() bool
 	)
 	if look.shared {
 		if look.ownedIx == nil || len(look.ownedIx.byURL[sieve.method]) > 0 {
@@ -1229,6 +1665,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		useOwned = true
 		getCursorFn = func(_ uint64, k string) int { return look.ownedIx.getFastCursor(k) }
 		advCursorFn = func(_ uint64, k string, next int) { look.ownedIx.advanceFastCursor(k, next) }
+		bucketNoKnownLogin = func() bool { return look.ownedIx.bucketHasNoKnownLogins(key, look.ownedAll, n) }
 	} else {
 		pos = look.ix.byPath[key]
 		if len(pos) <= 16 || len(look.ix.wild[sieve.method]) > 0 {
@@ -1237,6 +1674,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		entries = look.ix.entries
 		getCursorFn = look.ix.getFastCursor
 		advCursorFn = look.ix.advanceFastCursor
+		bucketNoKnownLogin = func() bool { return look.ix.bucketHasNoKnownLogins(key, n) }
 	}
 	// Door (b1): live repeat check in O(1).
 	bindingStore, testStamp, _ := dynamicValBindingsFor(db)
@@ -1288,11 +1726,18 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 
 	_, hasSeqView := integrations.SequenceViewOf(db)
 	cs, hasCursor := db.(integrations.MockCursor)
+	cursorStamp := effectiveCursorStamp(db, testStamp)
 	start := 0
-	if testStamp != 0 || useOwned {
-		start = getCursorFn(testStamp, key)
+	if cursorStamp != 0 || useOwned {
+		start = getCursorFn(cursorStamp, key)
 		if start > len(pos) {
 			start = len(pos)
+		}
+		if start > 0 && hasCursor && len(pos) > 0 {
+			if m0 := entries[pos[0]]; m0 != nil && m0.TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+				cs.MockCursorIndex(servedKeyFor(m0, useOwned || own == nil || own(m0)), 2) == 0 {
+				start = 0
+			}
 		}
 	}
 
@@ -1308,8 +1753,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if mockSpent(m.Name) || spent(m) || integrations.InBackground(db, m.Name) {
 				if idx == start {
 					start = idx + 1
-					if testStamp != 0 || useOwned {
-						advCursorFn(testStamp, key, start)
+					if cursorStamp != 0 || useOwned {
+						advCursorFn(cursorStamp, key, start)
 					}
 				}
 				continue
@@ -1328,8 +1773,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 				if hasCursor && cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) > 0 {
 					if idx == start {
 						start = idx + 1
-						if testStamp != 0 || useOwned {
-							advCursorFn(testStamp, key, start)
+						if cursorStamp != 0 || useOwned {
+							advCursorFn(cursorStamp, key, start)
 						}
 					}
 					continue
@@ -1348,7 +1793,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 				continue
 			}
 			claimCtx := ctx
-			if !provenswitch.On() && (input.method == http.MethodGet || input.method == http.MethodHead) {
+			if !provenswitch.On() && !integrations.ExactServing(db) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 				claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 			}
 			claimedMock, claimed, claimErr := h.claim(claimCtx, m, db, nil, nil)
@@ -1361,8 +1806,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
 				cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
 			}
-			if idx == start && (testStamp != 0 || useOwned) {
-				advCursorFn(testStamp, key, idx+1)
+			if idx == start && (cursorStamp != 0 || useOwned) {
+				advCursorFn(cursorStamp, key, idx+1)
 			}
 			if h.Logger != nil {
 				if pairs := h.headerPreferencePairsFor(db); pairs != nil {
@@ -1402,8 +1847,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if mockSpent(m.Name) || spent(m) || integrations.InBackground(db, m.Name) {
 			if idx == start {
 				start = idx + 1
-				if testStamp != 0 || useOwned {
-					advCursorFn(testStamp, key, start)
+				if cursorStamp != 0 || useOwned {
+					advCursorFn(cursorStamp, key, start)
 				}
 			}
 			continue
@@ -1422,8 +1867,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if hasCursor && cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) > 0 {
 				if idx == start {
 					start = idx + 1
-					if testStamp != 0 || useOwned {
-						advCursorFn(testStamp, key, start)
+					if cursorStamp != 0 || useOwned {
+						advCursorFn(cursorStamp, key, start)
 					}
 				}
 				continue
@@ -1434,22 +1879,11 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		cls, maskedUnk, _, _ := classifyLoginDetail(input, m, n)
 		if cls != loginSameKnown {
-			if !(cls == loginUnknown && maskedUnk) {
+			if cls != loginUnknown || !maskedUnk {
 				return nil, false, nil
 			}
-			for _, p := range pos[idx:] {
-				bm := entries[p]
-				if bm == nil || bm.Spec.HTTPReq == nil {
-					continue
-				}
-				var bnc *util.NoiseChecker
-				if len(bm.Noise) > 0 {
-					bnc = util.NewNoiseChecker(bm.Noise)
-				}
-				bid, bkind, _, bpres := primaryLoginIdentityFromHeaders(bm.Spec.HTTPReq.Header, bm.Noise, bnc, n)
-				if bpres && bkind != authid.KindUnknown && bid != "" {
-					return nil, false, nil
-				}
+			if !bucketNoKnownLogin() {
+				return nil, false, nil
 			}
 		}
 		if !singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
@@ -1471,6 +1905,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		}
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
+		strictDynamicJudged.Add(1)
 		cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings)
 		if !ok {
 			continue
@@ -1482,7 +1917,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			return nil, false, nil
 		}
 		claimCtx := ctx
-		if !provenswitch.On() && (input.method == http.MethodGet || input.method == http.MethodHead) {
+		if !provenswitch.On() && !integrations.ExactServing(db) && (input.method == http.MethodGet || input.method == http.MethodHead) {
 			claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 		}
 		claimedMock, claimed, claimErr := h.claim(claimCtx, m, db, nil, nil)
@@ -1495,8 +1930,8 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if statefulMocks && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && hasCursor {
 			cs.AdvanceMockCursor(servedKeyFor(m, isOwn), 0, 2)
 		}
-		if idx == start && (testStamp != 0 || useOwned) {
-			advCursorFn(testStamp, key, idx+1)
+		if idx == start && (cursorStamp != 0 || useOwned) {
+			advCursorFn(cursorStamp, key, idx+1)
 		}
 		if bindingStore != nil && len(cand.pairs) > 0 {
 			bindingStore.record(testStamp, cand.pairs)
@@ -1530,6 +1965,65 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		return claimedMock, false, nil
 	}
 	return nil, false, nil
+}
+
+// formatJavaDateArray recognizes Jackson-serialized Java LocalDate
+// ([YYYY,M,D]) and LocalDateTime ([YYYY,M,D,h,m], [YYYY,M,D,h,m,s],
+// [YYYY,M,D,h,m,s,nanos]) JSON number arrays and converts them to canonical
+// ISO-8601 strings so dynamicval evaluates them under its normal clock rules.
+func formatJavaDateArray(arr []interface{}) (iso string, kind int, ok bool) {
+	n := len(arr)
+	if n != 3 && (n < 5 || n > 7) {
+		return "", 0, false
+	}
+	var vals [7]int64
+	for i, elem := range arr {
+		switch v := elem.(type) {
+		case json.Number:
+			s := v.String()
+			if strings.ContainsAny(s, ".eE") {
+				return "", 0, false
+			}
+			iv, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				return "", 0, false
+			}
+			vals[i] = iv
+		case float64:
+			if float64(int64(v)) != v {
+				return "", 0, false
+			}
+			vals[i] = int64(v)
+		default:
+			return "", 0, false
+		}
+	}
+	year, month, day := int(vals[0]), int(vals[1]), int(vals[2])
+	if year < 1970 || year > 2200 || month < 1 || month > 12 || day < 1 || day > 31 {
+		return "", 0, false
+	}
+	check := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if check.Year() != year || int(check.Month()) != month || check.Day() != day {
+		return "", 0, false
+	}
+	if n == 3 {
+		return fmt.Sprintf("%04d-%02d-%02d", year, month, day), 1, true
+	}
+	hour, minVal := int(vals[3]), int(vals[4])
+	sec, nano := 0, 0
+	if n >= 6 {
+		sec = int(vals[5])
+	}
+	if n == 7 {
+		nano = int(vals[6])
+	}
+	if hour < 0 || hour > 23 || minVal < 0 || minVal > 59 || sec < 0 || sec > 59 || nano < 0 || nano > 999999999 {
+		return "", 0, false
+	}
+	if nano > 0 {
+		return fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%09d", year, month, day, hour, minVal, sec, nano), 2, true
+	}
+	return fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d", year, month, day, hour, minVal, sec), 2, true
 }
 
 // looksLikeSlashDate reports whether s is a slash-separated numeric calendar
@@ -1670,7 +2164,7 @@ func (h *HTTP) strictLastDoorServe(
 		}
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && !isWrite {
+	if !provenswitch.On() && !exactServing && !isWrite {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	claimedMock, claimed, claimErr := h.claim(claimCtx, picked, mockDb, nil, nil)
@@ -1704,4 +2198,236 @@ func (h *HTTP) strictLastDoorServe(
 		}
 	}
 	return claimedMock, false, nil
+}
+
+type shrinkingStrictKey struct {
+	store      integrations.MockMemDb
+	outsideRev uint64
+	epoch      uint64
+	setGen     uint64
+	sessRev    uint64
+	urlKey     string
+}
+
+type shrinkingStrictEntry struct {
+	key        shrinkingStrictKey
+	dynIx      *dynamicPoolBucketIndex
+	perTestSet map[*models.Mock]struct{}
+
+	mu            sync.Mutex
+	consumed      map[string]struct{}
+	consumedCount map[string]int
+	cursors       map[string]int
+}
+
+type shrinkingStrictCache struct {
+	mu    sync.Mutex
+	entry *shrinkingStrictEntry
+}
+
+func shrinkingStrictKeyFor(base integrations.MockMemDb, n strictNoise) (shrinkingStrictKey, bool) {
+	if base == nil {
+		return shrinkingStrictKey{}, false
+	}
+	sr, isMgr := base.(sessionRevisionByKindReader)
+	if !isMgr {
+		return shrinkingStrictKey{}, false
+	}
+	outsideRev, okOut := integrations.OutsidePoolRevision(base, models.HTTP)
+	if !okOut || !integrations.KeptGeneration(outsideRev) {
+		return shrinkingStrictKey{}, false
+	}
+	epoch, okEp := integrations.StagingEpochOf(base)
+	setGen, okSet := integrations.RecordedSetGenOf(base)
+	if !okEp || !okSet {
+		return shrinkingStrictKey{}, false
+	}
+	return shrinkingStrictKey{
+		store:      base,
+		outsideRev: outsideRev,
+		epoch:      epoch,
+		setGen:     setGen,
+		sessRev:    sr.SessionRevisionByKind(models.HTTP),
+		urlKey:     urlNoiseKey(n.url),
+	}, true
+}
+
+func (c *shrinkingStrictCache) lookup(k shrinkingStrictKey) *shrinkingStrictEntry {
+	c.mu.Lock()
+	e := c.entry
+	if e != nil && e.key.store == k.store && e.key != k {
+		c.entry = nil
+		e = nil
+	}
+	c.mu.Unlock()
+	if e != nil && e.key == k {
+		return e
+	}
+	return nil
+}
+
+func (c *shrinkingStrictCache) store(base integrations.MockMemDb, k shrinkingStrictKey, pool, perTest []*models.Mock, n strictNoise) *shrinkingStrictEntry {
+	dynIx := buildDynamicPoolBucketIndex(k.outsideRev, k.urlKey, pool, n)
+	if dynIx == nil {
+		return nil
+	}
+	ptSet := make(map[*models.Mock]struct{}, len(perTest))
+	for _, m := range perTest {
+		if m != nil {
+			ptSet[m] = struct{}{}
+		}
+	}
+	curKey, ok := shrinkingStrictKeyFor(base, n)
+	if !ok || curKey != k {
+		return nil
+	}
+	entry := &shrinkingStrictEntry{
+		key:           k,
+		dynIx:         dynIx,
+		perTestSet:    ptSet,
+		consumed:      make(map[string]struct{}),
+		consumedCount: make(map[string]int),
+		cursors:       make(map[string]int),
+	}
+	c.mu.Lock()
+	c.entry = entry
+	c.mu.Unlock()
+	if againKey, okAgain := shrinkingStrictKeyFor(base, n); !okAgain || againKey != k {
+		c.mu.Lock()
+		if c.entry == entry {
+			c.entry = nil
+		}
+		c.mu.Unlock()
+		return nil
+	}
+	return entry
+}
+
+func (e *shrinkingStrictEntry) tailFor(pk string, bucket []*models.Mock, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cur := e.cursors[pk]
+	for cur < len(bucket) {
+		m := bucket[cur]
+		if m == nil {
+			cur++
+			continue
+		}
+		if _, done := e.consumed[m.Name]; done {
+			cur++
+			continue
+		}
+		if mockSpent(m.Name) || spent(m) {
+			if m.Name != "" {
+				e.consumed[m.Name] = struct{}{}
+				e.consumedCount[pk]++
+			}
+			cur++
+			continue
+		}
+		break
+	}
+	e.cursors[pk] = cur
+	if cur >= len(bucket) {
+		return nil, false
+	}
+	// If every consumed mock on this route lies strictly before cur, bucket[cur:]
+	// contains zero consumed mocks and can be handed off with zero allocations.
+	if e.consumedCount[pk] != cur {
+		return nil, false
+	}
+	return bucket[cur:], true
+}
+
+func (e *shrinkingStrictEntry) markConsumed(pk string, m *models.Mock) {
+	if m == nil || m.Name == "" {
+		return
+	}
+	if m.TestModeInfo.Lifetime != models.LifetimePerTest || m.TestModeInfo.Consume == models.ConsumeReuse {
+		return
+	}
+	e.mu.Lock()
+	if _, already := e.consumed[m.Name]; !already {
+		e.consumed[m.Name] = struct{}{}
+		e.consumedCount[pk]++
+	}
+	e.mu.Unlock()
+}
+
+func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, base integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, retry bool, err error) {
+	if input == nil || input.url == nil || len(input.body) == 0 || bytes.IndexByte(input.body, '[') >= 0 {
+		return nil, false, nil
+	}
+	if n.noiseStrict || (n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) || integrations.ExactServing(mockDb) || integrations.S12Background(mockDb) {
+		return nil, false, nil
+	}
+	if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView && len(consumed) > 0 {
+		return nil, false, nil
+	}
+	k, ok := shrinkingStrictKeyFor(base, n)
+	if !ok {
+		return nil, false, nil
+	}
+	entry := h.shrinkingStrict.lookup(k)
+	if entry == nil || entry.dynIx == nil || entry.dynIx.hasPIIMasked || len(entry.dynIx.wildBucket(input.method)) > 0 {
+		return nil, false, nil
+	}
+	live := liveDestination(ctx, input)
+	bindingStore, testStamp, _ := dynamicValBindingsFor(mockDb)
+	liveKey, hasLiveKey := liveCallRepeatKey(input, live)
+	if _, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
+		return nil, false, nil
+	}
+	pk, bucket := entry.dynIx.exactPathBucket(input.method, input.url.Path, n)
+	if len(bucket) == 0 {
+		return nil, false, nil
+	}
+	tail, tailOK := entry.tailFor(pk, bucket, mockSpentOf(mockDb), spentReaderOf(mockDb))
+	if !tailOK || len(tail) == 0 {
+		return nil, false, nil
+	}
+	var own func(*models.Mock) bool
+	if to, okTO := mockDb.(integrations.TestOwner); okTO {
+		own = to.OwnedByOpenTest
+	} else {
+		own = func(m *models.Mock) bool {
+			_, ok := entry.perTestSet[m]
+			return ok
+		}
+	}
+	matchCtx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
+	if binFits, binErr := strictBinaryBodyFitsWithMeta(matchCtx, input, live, tail, own, mockDb, n, nil, entry.dynIx, pk); binErr != nil {
+		return nil, false, binErr
+	} else if len(binFits) > 0 {
+		binServed, binAnswered, binRetry, serveErr := h.strictServeBinaryBodyFits(matchCtx, input, live, binFits, own, mockDb, n, statefulMocks)
+		if serveErr != nil {
+			return nil, false, serveErr
+		}
+		if binAnswered != nil {
+			return nil, false, nil
+		}
+		if binRetry {
+			return nil, true, nil
+		}
+		if binServed != nil {
+			entry.markConsumed(pk, binServed)
+			return binServed, false, nil
+		}
+	}
+	var dynOut dynamicValOutcome
+	dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeModeWithMeta(matchCtx, input, live, tail, own, mockDb, n, statefulMocks, nil, nil, false, &dynOut, entry.dynIx, pk)
+	if dynErr != nil {
+		return nil, false, dynErr
+	}
+	if dynAnswered != nil {
+		return nil, false, nil
+	}
+	if dynRetry {
+		return nil, true, nil
+	}
+	if dynServed != nil {
+		entry.markConsumed(pk, dynServed)
+		return dynServed, false, nil
+	}
+	return nil, false, nil
 }

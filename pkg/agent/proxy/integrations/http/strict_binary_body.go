@@ -49,10 +49,17 @@ func isBinaryBody(mt string, body []byte) bool {
 // compared. Candidates matching method, path, query, media type, request-meaning
 // headers, clocks, and non-binary multipart parts are returned in recorded order.
 func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, dynIx *dynamicPoolBucketIndex) ([]*models.Mock, error) {
+	return strictBinaryBodyFitsWithMeta(ctx, input, live, pool, own, mockDb, n, dynIx, nil, "")
+}
+
+func strictBinaryBodyFitsWithMeta(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, dynIx, metaIx *dynamicPoolBucketIndex, metaPK string) ([]*models.Mock, error) {
 	if input == nil || len(input.body) == 0 {
 		return nil, nil
 	}
 	if dynIx != nil && !dynIx.hasBinaryBody {
+		return nil, nil
+	}
+	if metaIx != nil && !metaIx.hasBinaryBody {
 		return nil, nil
 	}
 	liveCT := input.header.Get("Content-Type")
@@ -75,10 +82,16 @@ func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destinati
 		}
 		cs, hasCursor := mockDb.(integrations.MockCursor)
 		_, testStamp, _ := dynamicValBindingsFor(mockDb)
+		cursorStamp := effectiveCursorStamp(mockDb, testStamp)
 		cursorKey := "bin:" + pk
-		start := dynIx.getCursor(testStamp, cursorKey)
+		start := dynIx.getCursor(cursorStamp, cursorKey)
 		if start > len(bucket) {
 			start = len(bucket)
+		}
+		if start > 0 && hasCursor && bucket[0] != nil &&
+			bucket[0].TestModeInfo.Consume == models.ConsumeCursorSaturate &&
+			cs.MockCursorIndex(servedKeyFor(bucket[0], own == nil || own(bucket[0])), 2) == 0 {
+			start = 0
 		}
 		scanSlice := func(sl []*models.Mock, offset int) ([]*models.Mock, error) {
 			var out []*models.Mock
@@ -93,16 +106,20 @@ func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destinati
 				if hasCursor && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) > 0 {
 					if offset+i == start && len(out) == 0 {
 						start = offset + i + 1
-						dynIx.advanceCursor(testStamp, cursorKey, start)
+						dynIx.advanceCursor(cursorStamp, cursorKey, start)
 					}
 					continue
 				}
 				if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
 					out = append(out, m)
-					if isOwn && offset+i == start && sameDestination(live, recordedDestination(m)) && singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
+					ownerOK := isOwn || dynIx.bucketHasNoOwned(pk, own, mockDb)
+					if ownerOK && offset+i == start &&
+						(m.TestModeInfo.Lifetime == models.LifetimePerTest || integrations.StartupCutoffOf(mockDb).IsZero()) &&
+						sameDestination(live, recordedDestination(m)) &&
+						singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
 						cls, _, _ := classifyLoginForMock(input, m, n)
 						if cls == loginSameKnown {
-							dynIx.advanceCursor(testStamp, cursorKey, start+1)
+							dynIx.advanceCursor(cursorStamp, cursorKey, start+1)
 							return out, nil
 						}
 					}
@@ -134,7 +151,7 @@ func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destinati
 	seen := make(map[*models.Mock]struct{}, len(pool))
 	var fits []*models.Mock
 
-	for _, m := range pool {
+	for i, m := range pool {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -154,7 +171,18 @@ func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destinati
 		}
 		if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
 			fits = append(fits, m)
-			if len(pool) > 16 && !hasEnv && len(fits) == 1 && (own == nil || own(m)) &&
+			isOwn := own == nil || own(m)
+			ownerOK := isOwn || (metaIx != nil && metaPK != "" && len(metaIx.wildBucket(input.method)) == 0 && metaIx.bucketHasNoOwned(metaPK, own, mockDb))
+			cursorOK := m.TestModeInfo.Consume != models.ConsumeCursorSaturate
+			if !cursorOK && metaIx != nil && i == 0 {
+				if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
+					cursorOK = cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) == 0
+				} else {
+					cursorOK = !integrations.ExactServing(mockDb) && m.TestModeInfo.Lifetime == models.LifetimePerTest
+				}
+			}
+			if (len(pool) > 16 || metaIx != nil) && !hasEnv && len(fits) == 1 && ownerOK && cursorOK &&
+				(m.TestModeInfo.Lifetime == models.LifetimePerTest || integrations.StartupCutoffOf(mockDb).IsZero()) &&
 				sameDestination(live, recordedDestination(m)) && singleFitNoDynamicHeaderRankWorkForMock(input.header, m, n) {
 				if cls, _, _ := classifyLoginForMock(input, m, n); cls == loginSameKnown {
 					return fits, nil
@@ -248,7 +276,7 @@ func (h *HTTP) strictServeBinaryBodyFits(ctx context.Context, input *req, live d
 		return nil, answered, false, nil
 	}
 	claimCtx := ctx
-	if !provenswitch.On() && (input.method == "GET" || input.method == "HEAD") {
+	if !provenswitch.On() && !integrations.ExactServing(mockDb) && (input.method == "GET" || input.method == "HEAD") {
 		claimCtx = context.WithValue(ctx, keepForRepeatsKey{}, true)
 	}
 	served, claimed, err := h.claim(claimCtx, picked, mockDb, nil, nil)

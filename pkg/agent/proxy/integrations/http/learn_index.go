@@ -104,6 +104,16 @@ type learnedSkipCache struct {
 	hasOwned         bool
 	ownedHasLearned  bool
 	ownedHasNoise    bool
+	hasSess          bool
+	sessStore        integrations.MockMemDb
+	sessRev          uint64
+	sessEpoch        uint64
+	sessSetGen       uint64
+	sessHasLearned   bool
+	sessHasNoise     bool
+	hasPT            bool
+	ptHasLearned     bool
+	ptHasNoise       bool
 }
 
 func (c *learnedSkipCache) release(store integrations.MockMemDb) {
@@ -117,6 +127,10 @@ func (c *learnedSkipCache) release(store integrations.MockMemDb) {
 		c.ownedKey = learnedOwnedSkipKey{}
 	}
 	c.mu.Unlock()
+}
+
+type sessionRevisionByKindReader interface {
+	SessionRevisionByKind(kind models.Kind) uint64
 }
 
 func mockNoiseTouchesURL(m *models.Mock) bool {
@@ -141,7 +155,7 @@ func mockNoiseTouchesURL(m *models.Mock) bool {
 // stores the shared part is cached per (base, SharedGen) across test opens
 // and the owned part is cached per (base, view), so replay skips
 // learnedMatchOf in O(1) without re-reading SharedMocks on each test open.
-func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
+func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb, learnMode bool) bool {
 	if base == nil || reflect.ValueOf(base).Kind() != reflect.Pointer {
 		return true
 	}
@@ -162,17 +176,100 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
 		}
 		return hasLearned, hasNoise
 	}
+	scanNonExactGen := func() bool {
+		if learnMode {
+			return true
+		}
+		// OutsidePoolRevision(base, models.HTTP) advances on every SetMocks,
+		// SetMocksWithWindow, SetKeptLearning, ResetForReplaySession, and
+		// Close, and stays flat across replay UpdateUnFilteredMock /
+		// MarkMockAsUsed calls when learnMode is false.
+		sessRev, okRev := integrations.OutsidePoolRevision(base, models.HTTP)
+		if !okRev || !integrations.KeptGeneration(sessRev) {
+			return true
+		}
+		epoch, okEp := integrations.StagingEpochOf(base)
+		setGen, okSet := integrations.RecordedSetGenOf(base)
+		_, isMgr := base.(sessionRevisionByKindReader)
+		canCachePT := isMgr && okEp && okSet
+		c := &h.learnIx.skip
+		c.mu.Lock()
+		sessHit := c.hasSess && c.sessStore == base && c.sessRev == sessRev
+		sL, sN := c.sessHasLearned, c.sessHasNoise
+		ptHit := canCachePT && sessHit && c.hasPT && c.sessEpoch == epoch && c.sessSetGen == setGen
+		ptL, ptN := c.ptHasLearned, c.ptHasNoise
+		c.mu.Unlock()
+		if !sessHit {
+			sess, errS := db.GetSessionMocks()
+			if errS != nil {
+				return true
+			}
+			if again, ok := integrations.OutsidePoolRevision(base, models.HTTP); !ok || again != sessRev {
+				return true
+			}
+			sL, sN = scan(sess)
+			c.mu.Lock()
+			c.hasSess, c.sessStore, c.sessRev, c.sessHasLearned, c.sessHasNoise = true, base, sessRev, sL, sN
+			c.hasPT = false
+			c.mu.Unlock()
+			if again, ok := integrations.OutsidePoolRevision(base, models.HTTP); !ok || again != sessRev {
+				c.mu.Lock()
+				if c.hasSess && c.sessStore == base && c.sessRev == sessRev {
+					c.hasSess, c.sessStore, c.sessRev, c.hasPT = false, nil, 0, false
+				}
+				c.mu.Unlock()
+			}
+		}
+		if sL || (hasURLRedaction() && sN) {
+			return true
+		}
+		if ptHit {
+			return ptL || (hasURLRedaction() && ptN)
+		}
+		pt, errPT := db.GetPerTestMocksInWindow()
+		if errPT != nil {
+			return true
+		}
+		if len(pt) == 0 {
+			ptL, ptN = false, false
+		} else {
+			ptL, ptN = scan(pt)
+		}
+		if canCachePT {
+			curRev, curRevOK := integrations.OutsidePoolRevision(base, models.HTTP)
+			curEp, curEpOK := integrations.StagingEpochOf(base)
+			curSet, curSetOK := integrations.RecordedSetGenOf(base)
+			if curRevOK && curRev == sessRev && curEpOK && curEp == epoch && curSetOK && curSet == setGen {
+				c.mu.Lock()
+				if c.hasSess && c.sessStore == base && c.sessRev == sessRev {
+					c.hasPT, c.sessEpoch, c.sessSetGen, c.ptHasLearned, c.ptHasNoise = true, epoch, setGen, ptL, ptN
+				}
+				c.mu.Unlock()
+				againRev, aRevOK := integrations.OutsidePoolRevision(base, models.HTTP)
+				againEp, aEpOK := integrations.StagingEpochOf(base)
+				againSet, aSetOK := integrations.RecordedSetGenOf(base)
+				if !aRevOK || againRev != sessRev || !aEpOK || againEp != epoch || !aSetOK || againSet != setGen {
+					c.mu.Lock()
+					if c.sessStore == base && c.sessRev == sessRev {
+						c.hasPT = false
+					}
+					c.mu.Unlock()
+				}
+			}
+		}
+		return ptL || (hasURLRedaction() && ptN)
+	}
 	sr, ok := db.(integrations.SharedReads)
 	if !ok {
-		return true
+		return scanNonExactGen()
 	}
 	sg, ok := sr.SharedGeneration(models.HTTP)
 	if !ok {
-		return true
+		return scanNonExactGen()
 	}
 	view, owned, ok := sr.OwnedRecordings()
 	if !ok {
-		return true
+		return scanNonExactGen()
 	}
 	sKey := learnedSharedSkipKey{store: base, shared: sg}
 	oKey := learnedOwnedSkipKey{store: base, view: view}
