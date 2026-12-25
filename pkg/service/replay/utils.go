@@ -1668,14 +1668,215 @@ func healthURLAddress(healthURL string) (host, port string, ok bool) {
 }
 
 type TestReportVerdict struct {
-	total     int
-	passed    int
-	failed    int
-	obsolete  int
-	ignored   int
-	status    bool
-	duration  time.Duration
-	timeTaken string
+	total            int
+	passed           int
+	failed           int
+	obsolete         int
+	ignored          int
+	uncertainAnswers int
+	status           bool
+	duration         time.Duration
+	timeTaken        string
+}
+
+// stripNoticeOnlyMocks removes synthetic NoticeOnly MockState carriers after
+// uncertain-answer notices have been extracted, so consumption history,
+// mappings.yaml, subset checks, and telemetry never see synthetic entries.
+func stripNoticeOnlyMocks(in []models.MockState) []models.MockState {
+	hasNoticeOnly := false
+	for i := range in {
+		if in[i].NoticeOnly {
+			hasNoticeOnly = true
+			break
+		}
+	}
+	if !hasNoticeOnly {
+		return in
+	}
+	out := make([]models.MockState, 0, len(in)-1)
+	for _, m := range in {
+		if !m.NoticeOnly {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// applyUncertainAnswersToReport attaches attributed uncertain-answer notices
+// from exact (when non-nil) onto testCaseResults and returns the set total.
+// When exact is non-nil it already absorbed every consumedMocks drain for the
+// set, so assigning exactNotices directly prevents doubling grouped counts.
+func applyUncertainAnswersToReport(exact *exactPlan, testCaseResults []models.TestResult, uncertainCountByTest map[string]int) int {
+	total := 0
+	for i := range testCaseResults {
+		testKey := testCaseResults[i].TestCaseID
+		if testKey == "" {
+			testKey = testCaseResults[i].Name
+		}
+		if exact != nil {
+			if exactNotices, exactCount := exact.uncertainAnswersForTest(testKey); exactCount > 0 || len(exactNotices) > 0 {
+				testCaseResults[i].UncertainAnswers = exactNotices
+				if uncertainCountByTest != nil {
+					uncertainCountByTest[testKey] = exactCount
+				}
+			}
+		}
+		c := 0
+		if uncertainCountByTest != nil {
+			c = uncertainCountByTest[testKey]
+		}
+		if s := models.SumUncertainNoticeCounts(testCaseResults[i].UncertainAnswers); s > c {
+			c = s
+		}
+		if c > 0 {
+			testCaseResults[i].UncertainAnswerCount = c
+		}
+		total += c
+	}
+	return total
+}
+
+func collectUncertainAnswersFromConsumedForTest(testName string, consumed []models.MockState) ([]models.UncertainAnswerNotice, int) {
+	var notices []models.UncertainAnswerNotice
+	total := 0
+	for _, m := range consumed {
+		if len(m.UncertainAnswers) == 0 && m.UncertainAnswerCount <= 0 && len(m.UncertainAnswerCounts) == 0 {
+			continue
+		}
+		matched := 0
+		for _, n := range m.UncertainAnswers {
+			if testName != "" && n.TestName != "" && n.TestName != testName {
+				continue
+			}
+			notices = models.AppendUncertainAnswerCapped(notices, n, models.MaxUncertainAnswersPerTest)
+			matched += models.UncertainNoticeCount(n)
+		}
+		if len(m.UncertainAnswerCounts) > 0 {
+			if testName != "" {
+				if c := m.UncertainAnswerCounts[testName]; c > 0 {
+					total += c
+				} else if matched > 0 {
+					total += matched
+				}
+			} else {
+				sum := 0
+				for _, c := range m.UncertainAnswerCounts {
+					if c > 0 {
+						sum += c
+					}
+				}
+				if m.UncertainAnswerCount > sum {
+					sum = m.UncertainAnswerCount
+				}
+				total += sum
+			}
+			continue
+		}
+		if matched > 0 {
+			c := matched
+			if models.SumUncertainNoticeCounts(m.UncertainAnswers) == matched && m.UncertainAnswerCount > c {
+				c = m.UncertainAnswerCount
+			}
+			total += c
+		} else if testName == "" && m.UncertainAnswerCount > 0 {
+			total += m.UncertainAnswerCount
+		}
+	}
+	if s := models.SumUncertainNoticeCounts(notices); total < s {
+		total = s
+	}
+	return notices, total
+}
+
+// formatTerminalUncertainLines renders the total uncertain call count, affected
+// test names (at most 5 names plus "and N more"), grouped per-(test, field)
+// lines, and the follow-up `keploy report` command for the test-set terminal
+// summary so even a green run tells the user exactly which tests and fields had
+// uncertain answers and how to inspect details.
+func formatTerminalUncertainLines(rep *models.TestReport) string {
+	totalCalls := models.ReportUncertainAnswerCount(rep)
+	if rep == nil || totalCalls <= 0 {
+		return ""
+	}
+	var sb strings.Builder
+	const (
+		maxNamedTests    = 5
+		maxTerminalLines = 10
+	)
+	var testNames []string
+	seenTests := make(map[string]struct{})
+	for i := range rep.Tests {
+		tc := &rep.Tests[i]
+		if models.TestUncertainAnswerCount(tc) <= 0 && len(tc.UncertainAnswers) == 0 {
+			continue
+		}
+		tid := tc.TestCaseID
+		if tid == "" {
+			tid = tc.Name
+		}
+		if tid == "" {
+			continue
+		}
+		if _, dup := seenTests[tid]; !dup {
+			seenTests[tid] = struct{}{}
+			testNames = append(testNames, tid)
+		}
+	}
+
+	callWord := "calls"
+	if totalCalls == 1 {
+		callWord = "call"
+	}
+	if len(testNames) > 0 {
+		if len(testNames) <= maxNamedTests {
+			fmt.Fprintf(&sb, "\t  %d %s in %s\n", totalCalls, callWord, strings.Join(testNames, ", "))
+		} else {
+			fmt.Fprintf(&sb, "\t  %d %s in %s and %d more\n",
+				totalCalls, callWord, strings.Join(testNames[:maxNamedTests], ", "), len(testNames)-maxNamedTests)
+		}
+	} else {
+		fmt.Fprintf(&sb, "\t  %d %s\n", totalCalls, callWord)
+	}
+
+	firstTestID := ""
+	shownSet := make(map[string]struct{}, maxNamedTests)
+	for i, tid := range testNames {
+		if i == 0 {
+			firstTestID = tid
+		}
+		if i < maxNamedTests {
+			shownSet[tid] = struct{}{}
+		}
+	}
+	shown := 0
+	for i := range rep.Tests {
+		tc := &rep.Tests[i]
+		if len(tc.UncertainAnswers) == 0 {
+			continue
+		}
+		tid := tc.TestCaseID
+		if tid == "" {
+			tid = tc.Name
+		}
+		if _, ok := shownSet[tid]; !ok {
+			continue
+		}
+		for _, u := range tc.UncertainAnswers {
+			if shown < maxTerminalLines {
+				fmt.Fprintf(&sb, "\t  - %s: %s\n", tid, models.FormatUncertainNoticeSummary(u))
+			}
+			shown++
+		}
+	}
+	if shown > maxTerminalLines {
+		fmt.Fprintf(&sb, "\t  ... and %d more uncertain notice groups\n", shown-maxTerminalLines)
+	}
+	if firstTestID != "" {
+		fmt.Fprintf(&sb, "\t  Details: keploy report (or keploy report --test-case %s)\n", firstTestID)
+	} else {
+		sb.WriteString("\t  Details: keploy report\n")
+	}
+	return sb.String()
 }
 
 func LeftJoinNoise(globalNoise config.GlobalNoise, tsNoise config.GlobalNoise) config.GlobalNoise {

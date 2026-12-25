@@ -97,6 +97,7 @@ func (h *HTTP) chainNext(ctx context.Context, input *req, db integrations.MockMe
 			n.absentNames.RecordExcusedAbsentHeaderNames(m, exc)
 		}
 	}
+	recordHTTPMarkedBodyFieldDiffs(db, input, served, n)
 	h.Logger.Info("a once series' chain answered a call: this connection made the series' earlier calls, so the series' next recording answered it ahead of any other recording of the call, the open test's own included",
 		zap.String("series", c.series), zap.String("mock", m.Name), zap.String("call", c.call), utils.PathTagField(c.tag), zap.Bool("the open test recorded this call too", owned()))
 	return served, nil

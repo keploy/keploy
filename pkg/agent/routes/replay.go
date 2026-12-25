@@ -104,6 +104,12 @@ func (a *Agent) GetConsumedMocks(w http.ResponseWriter, r *http.Request) {
 		// proven switch off (models.WithSetEndRead).
 		ctx = models.WithSetEndRead(ctx)
 	}
+	if r.URL.Query().Get(models.NoticeOnlyReadQuery) != "1" {
+		// Older runners do not understand MockState.NoticeOnly and would count
+		// synthetic notice carriers as consumed mocks; suppress them unless
+		// the caller explicitly advertised support via notice_only=1.
+		ctx = models.WithSuppressNoticeOnly(ctx)
+	}
 	consumedMocks, err := a.svc.GetConsumedMocks(ctx)
 	if err != nil {
 		// The CLI decodes a 200 here straight into []models.MockState, so

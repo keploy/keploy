@@ -122,6 +122,10 @@ type TestReport struct {
 	// AbsentHeaderNamesUnsupported is true when at least one /updatemockparams
 	// ack in this test set lacked X-Keploy-Absent-Header-Names: v1 (older agent).
 	AbsentHeaderNamesUnsupported bool `json:"absentHeaderNamesUnsupported,omitempty" yaml:"absent_header_names_unsupported,omitempty" bson:"absentheadernamesunsupported,omitempty"`
+	// UncertainAnswerCount is the total number of uncertain-answer and
+	// date-choice serves observed across this test set, including any events
+	// beyond the per-test UncertainAnswers cap.
+	UncertainAnswerCount int `json:"uncertain_answer_count,omitempty" yaml:"uncertain_answer_count,omitempty" bson:"uncertain_answer_count,omitempty"`
 }
 
 // Three-state values for TestReport.DroppedJavaAgentsState.
@@ -279,6 +283,13 @@ type TestResult struct {
 	// excused during this test case by the per-test list or the requestheader
 	// bucket, attributed at excusal time by open test ID.
 	ExcusedAbsentHeaderNames []ExcusedAbsentHeader `json:"excusedAbsentHeaderNames,omitempty" yaml:"excused_absent_header_names,omitempty" bson:"excusedabsentheadernames,omitempty"`
+	// UncertainAnswers lists redacted uncertain-answer and date-choice notices
+	// recorded during this test case (capped at MaxUncertainAnswersPerTest
+	// unique entries per test).
+	UncertainAnswers []UncertainAnswerNotice `json:"uncertain_answers,omitempty" yaml:"uncertain_answers,omitempty" bson:"uncertain_answers,omitempty"`
+	// UncertainAnswerCount records the total uncertain-answer events observed
+	// for this test case when events exceed the per-test UncertainAnswers cap.
+	UncertainAnswerCount int `json:"uncertain_answer_count,omitempty" yaml:"uncertain_answer_count,omitempty" bson:"uncertain_answer_count,omitempty"`
 	// Answers are the answered calls (UnmatchedCall.Answer) charged to this
 	// test's window, or to the gap before it, as misses are: under the
 	// proven switch a pairing record's full round made and a background

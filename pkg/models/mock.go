@@ -1459,6 +1459,25 @@ type MockState struct {
 	// absent recorded outgoing headers that were excused when this mock was
 	// selected and served. Populated only on served mocks.
 	ExcusedAbsentHeaders []string `json:"excusedAbsentHeaders,omitempty"`
+	// UncertainAnswers lists the redacted uncertain-answer and date-choice
+	// notices recorded while serving this mock during the current drain.
+	// Scoped to the current drain (never carried across tests via persistent
+	// state) and capped at MaxUncertainAnswersPerTest unique entries.
+	UncertainAnswers []UncertainAnswerNotice `json:"uncertainAnswers,omitempty" bson:"uncertain_answers,omitempty"`
+	// UncertainAnswerCount is the total number of uncertain-answer events
+	// recorded on this mock during the current drain, including any events
+	// beyond the UncertainAnswers slice cap.
+	UncertainAnswerCount int `json:"uncertainAnswerCount,omitempty" bson:"uncertain_answer_count,omitempty"`
+	// UncertainAnswerCounts tracks exact per-test uncertain-answer event counts
+	// recorded on this mock during the current drain so shared-mock overflows
+	// beyond MaxUncertainAnswersPerTest attribute accurately per test.
+	UncertainAnswerCounts map[string]int `json:"uncertainAnswerCounts,omitempty" bson:"uncertain_answer_counts,omitempty"`
+	// NoticeOnly marks a synthetic carrier synthesized solely to transport
+	// pending uncertain-answer notices when the mock was not itself added to
+	// consumedList in this drain (e.g., repeat reads or pre-consume notices).
+	// Replay callers extract UncertainAnswers first and strip NoticeOnly entries
+	// before consumption history, mapping, subset, or telemetry accounting.
+	NoticeOnly bool `json:"noticeOnly,omitempty" bson:"notice_only,omitempty"`
 	// ServedWithHeaderExcusal is true (scoped to the current drain) when this
 	// serve relied on a per-test ExcusedAbsentHeaderNames entry or the
 	// requestheader bucket. HTTP matchers suppress req_body_noise detection
