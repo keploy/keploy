@@ -2261,7 +2261,7 @@ func isConnFailureEntry(e models.MockEntry, mockKindByName map[string]models.Kin
 }
 
 type TestFailure struct {
-	TestSetID       string
+	TestSetID              string
 	TestID                 string
 	ExpectedMocks          []string
 	ActualMocks            []string
