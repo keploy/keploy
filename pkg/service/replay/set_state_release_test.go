@@ -128,6 +128,18 @@ func (d *cancelAfterInsertDB) InsertTestCaseResult(ctx context.Context, testRunI
 	return err
 }
 
+func (d *cancelAfterInsertDB) StageJudgedTestCaseResult(ctx context.Context, testRunID, testSetID string, result *models.TestResult) error {
+	err := d.TestReport.StageJudgedTestCaseResult(ctx, testRunID, testSetID, result)
+	d.mu.Lock()
+	d.inserted++
+	n := d.inserted
+	d.mu.Unlock()
+	if n == 1 && d.cancel != nil {
+		d.cancel()
+	}
+	return err
+}
+
 // TestReportDBEmptyOnEarlyExit verifies that an early return from the attempts
 // loop (e.g. context cancellation / user abort after a test result was
 // recorded) still clears reportDB so results do not stay live in memory.
@@ -180,6 +192,14 @@ type failFinalInsertReportDB struct {
 
 func (d *failFinalInsertReportDB) InsertTestCaseResult(ctx context.Context, testRunID, testSetID string, result *models.TestResult) error {
 	err := d.TestReport.InsertTestCaseResult(ctx, testRunID, testSetID, result)
+	d.mu.Lock()
+	d.insertedResults++
+	d.mu.Unlock()
+	return err
+}
+
+func (d *failFinalInsertReportDB) StageJudgedTestCaseResult(ctx context.Context, testRunID, testSetID string, result *models.TestResult) error {
+	err := d.TestReport.StageJudgedTestCaseResult(ctx, testRunID, testSetID, result)
 	d.mu.Lock()
 	d.insertedResults++
 	d.mu.Unlock()

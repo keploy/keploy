@@ -31,6 +31,10 @@ type inProcessResults struct {
 	// sets: by testRunID and testSetID, the inserts of each test case from
 	// its first insert with something kept on, in insert order.
 	sets map[[2]string]map[string][]inProcessResult
+	// staged: by testRunID and testSetID, the latest staged judged row's
+	// in-process fields per test case until committed via commitStaged or
+	// flushStaged.
+	staged map[[2]string]map[string]inProcessResult
 }
 
 // inProcessResult is one inserted test result's in-process fields; the zero
@@ -48,42 +52,37 @@ type inProcessBody struct {
 	unplaced []string
 }
 
-// keep records the in-process fields of res, as its test case's next
-// insert: a test case inserted more than once (an earlier retry cycle's row
-// then its last; a row rewritten) has one entry for each insert from the
-// first that kept something.
-func (k *inProcessResults) keep(testRunID, testSetID string, res *models.TestResult) {
-	if res == nil {
-		return
-	}
+func extractInProcessResult(res *models.TestResult) inProcessResult {
 	var kept inProcessResult
-	if res.Status != models.TestStatusPassed {
-		if d := res.Result.GrpcDecode; d != nil && (d.OpaqueFields != nil || d.OpaqueFieldsComplete || d.OpaqueFieldNumbers != nil || d.FieldShapes != nil) {
-			kept.decode = &models.GrpcDecodeInfo{
-				OpaqueFields:         d.OpaqueFields,
-				OpaqueFieldsComplete: d.OpaqueFieldsComplete,
-				OpaqueFieldNumbers:   d.OpaqueFieldNumbers,
-				FieldShapes:          d.FieldShapes,
-			}
-		}
-		for _, b := range res.Result.BodyResult {
-			if b.NoiseGuards != nil || b.UnplacedNoise != nil {
-				kept.bodies = make([]inProcessBody, len(res.Result.BodyResult))
-				for i, b := range res.Result.BodyResult {
-					kept.bodies[i] = inProcessBody{typ: b.Type, guards: b.NoiseGuards, unplaced: b.UnplacedNoise}
-				}
-				break
-			}
+	if res == nil || res.Status == models.TestStatusPassed {
+		return kept
+	}
+	if d := res.Result.GrpcDecode; d != nil && (d.OpaqueFields != nil || d.OpaqueFieldsComplete || d.OpaqueFieldNumbers != nil || d.FieldShapes != nil) {
+		kept.decode = &models.GrpcDecodeInfo{
+			OpaqueFields:         d.OpaqueFields,
+			OpaqueFieldsComplete: d.OpaqueFieldsComplete,
+			OpaqueFieldNumbers:   d.OpaqueFieldNumbers,
+			FieldShapes:          d.FieldShapes,
 		}
 	}
-	key := [2]string{testRunID, testSetID}
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	for _, b := range res.Result.BodyResult {
+		if b.NoiseGuards != nil || b.UnplacedNoise != nil {
+			kept.bodies = make([]inProcessBody, len(res.Result.BodyResult))
+			for i, b := range res.Result.BodyResult {
+				kept.bodies[i] = inProcessBody{typ: b.Type, guards: b.NoiseGuards, unplaced: b.UnplacedNoise}
+			}
+			break
+		}
+	}
+	return kept
+}
+
+func (k *inProcessResults) appendLocked(key [2]string, testCaseID string, kept inProcessResult) {
 	if kept.decode == nil && kept.bodies == nil {
 		// Nothing to keep: an entry only when an earlier insert of the
 		// test case kept something, to stand for this insert's row.
-		if set := k.sets[key]; set[res.TestCaseID] != nil {
-			set[res.TestCaseID] = append(set[res.TestCaseID], kept)
+		if set := k.sets[key]; set[testCaseID] != nil {
+			set[testCaseID] = append(set[testCaseID], kept)
 		}
 		return
 	}
@@ -93,7 +92,82 @@ func (k *inProcessResults) keep(testRunID, testSetID string, res *models.TestRes
 	if k.sets[key] == nil {
 		k.sets[key] = map[string][]inProcessResult{}
 	}
-	k.sets[key][res.TestCaseID] = append(k.sets[key][res.TestCaseID], kept)
+	k.sets[key][testCaseID] = append(k.sets[key][testCaseID], kept)
+}
+
+// keep records the in-process fields of res, as its test case's next
+// insert: a test case inserted more than once (an earlier retry cycle's row
+// then its last; a row rewritten) has one entry for each insert from the
+// first that kept something.
+func (k *inProcessResults) keep(testRunID, testSetID string, res *models.TestResult) {
+	if res == nil {
+		return
+	}
+	kept := extractInProcessResult(res)
+	key := [2]string{testRunID, testSetID}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.appendLocked(key, res.TestCaseID, kept)
+}
+
+// keepStaged records or replaces the in-process fields of a staged judged
+// row for res.TestCaseID without retaining any body strings.
+func (k *inProcessResults) keepStaged(testRunID, testSetID string, res *models.TestResult) {
+	if res == nil {
+		return
+	}
+	kept := extractInProcessResult(res)
+	key := [2]string{testRunID, testSetID}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if kept.decode == nil && kept.bodies == nil && k.sets[key][res.TestCaseID] == nil {
+		if st := k.staged[key]; st != nil {
+			delete(st, res.TestCaseID)
+		}
+		return
+	}
+	if k.staged == nil {
+		k.staged = map[[2]string]map[string]inProcessResult{}
+	}
+	if k.staged[key] == nil {
+		k.staged[key] = map[string]inProcessResult{}
+	}
+	k.staged[key][res.TestCaseID] = kept
+}
+
+// commitStaged moves a single staged test case's in-process fields into the
+// committed set when its staged row is taken and committed in-place.
+func (k *inProcessResults) commitStaged(testRunID, testSetID, testCaseID string) {
+	key := [2]string{testRunID, testSetID}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	st := k.staged[key]
+	if st == nil {
+		return
+	}
+	kept, ok := st[testCaseID]
+	if !ok {
+		return
+	}
+	delete(st, testCaseID)
+	k.appendLocked(key, testCaseID, kept)
+}
+
+// flushStaged moves all remaining staged test cases' in-process fields into
+// the committed set when staged rows are flushed after the retry loop.
+func (k *inProcessResults) flushStaged(testRunID, testSetID string) {
+	key := [2]string{testRunID, testSetID}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	st := k.staged[key]
+	if len(st) == 0 {
+		delete(k.staged, key)
+		return
+	}
+	for id, kept := range st {
+		k.appendLocked(key, id, kept)
+	}
+	delete(k.staged, key)
 }
 
 // restore puts the kept in-process fields back on results read back from
@@ -154,9 +228,11 @@ func restoreResult(res *models.Result, kept inProcessResult) {
 // forget drops what is kept for a test set of a run: its run of the set is
 // over (RunTestSet), so nothing reads its results back for it again.
 func (k *inProcessResults) forget(testRunID, testSetID string) {
+	key := [2]string{testRunID, testSetID}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	delete(k.sets, [2]string{testRunID, testSetID})
+	delete(k.sets, key)
+	delete(k.staged, key)
 }
 
 // insertTestCaseResult inserts res into the report store, keeping its

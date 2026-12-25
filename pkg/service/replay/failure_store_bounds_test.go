@@ -1,0 +1,350 @@
+package replay
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+// TestMismatchBuilderToFailureStoreMissStorm drives the real
+// mismatch.Builder.WithRenderedRequests -> models.UnmatchedCall ->
+// TestFailureStore.AddUnmatchedCallForTest path under a 10,000-miss storm with
+// 64 KiB UTF-8 payloads, verifying that:
+//   - mismatch.Builder preserves full rendered requests on the report;
+//   - TestFailureStore retains EVERY failure row (zero dropped rows for
+//     downstream callers building per-test mock report files);
+//   - past the console rendered-request budget, ONLY the two rendered request
+//     strings are elided so FailureBytes() stays bounded <= defaultMaxFailureBytes.
+func TestMismatchBuilderToFailureStoreMissStorm(t *testing.T) {
+	store := NewTestFailureStore()
+	const totalMisses = 10000
+
+	// 64 KiB payloads containing multi-byte UTF-8 near the 8 KiB CLI cap boundary.
+	mockBody := strings.Repeat("a", 8175) + strings.Repeat("\U0001f680", 16000)
+	liveBody := strings.Repeat("b", 8174) + strings.Repeat("\u65e5\u672c\u8a9e", 8000)
+
+	for i := 0; i < totalMisses; i++ {
+		summary := fmt.Sprintf("POST /orders/%d", i)
+		rep := mismatch.NewReport(mismatch.ProtocolHTTP, summary).
+			WithDestination("payments.internal:443").
+			WithPhase(models.MatchPhaseBody, 3).
+			WithClosest(fmt.Sprintf("mock-%d", i), []models.MockFieldDiff{{
+				Path:     "body.amount",
+				Kind:     models.DiffKindValueChanged,
+				Expected: "100",
+				Actual:   fmt.Sprintf("%d", i),
+			}}).
+			WithRenderedRequests(mockBody, liveBody).
+			Build()
+
+		if rep.ClosestMockReq != mockBody || rep.ReceivedReq != liveBody {
+			t.Fatalf("miss %d: mismatch.Builder truncated rendered requests on report", i)
+		}
+
+		call := models.UnmatchedCall{
+			Protocol:         rep.Protocol,
+			ActualSummary:    rep.ActualSummary,
+			Destination:      rep.Destination,
+			ClosestMock:      rep.ClosestMock,
+			Diff:             rep.Diff,
+			NextSteps:        rep.NextSteps,
+			MatchPhase:       rep.MatchPhase,
+			DestinationScope: rep.DestinationScope,
+			CandidateCount:   rep.CandidateCount,
+			FieldDiffs:       rep.FieldDiffs,
+			ClosestMockReq:   rep.ClosestMockReq,
+			ReceivedReq:      rep.ReceivedReq,
+		}
+		store.AddUnmatchedCallForTest("test-set-0", fmt.Sprintf("test-%d", i%50), call)
+	}
+
+	got := store.GetFailures()
+	if len(got) != totalMisses {
+		t.Fatalf("retained rows = %d, want all %d rows (must never drop rows)", len(got), totalMisses)
+	}
+	if store.DroppedFailures() != 0 || store.DroppedUnmatchedCalls() != 0 || store.DroppedMappingCount() != 0 {
+		t.Fatalf("expected 0 dropped rows, got failures=%d unmatched=%d mapping=%d",
+			store.DroppedFailures(), store.DroppedUnmatchedCalls(), store.DroppedMappingCount())
+	}
+	if store.FailureBytes() > defaultMaxFailureBytes {
+		t.Fatalf("retained rendered bytes %d exceeds byte budget %d", store.FailureBytes(), defaultMaxFailureBytes)
+	}
+	if store.DroppedRenderedRequests() == 0 {
+		t.Fatalf("expected non-zero DroppedRenderedRequests under %d-miss storm", totalMisses)
+	}
+	elided := 0
+	for i, f := range got {
+		if f.MismatchReport == nil {
+			t.Fatalf("retained[%d].MismatchReport is nil", i)
+		}
+		if len(f.MismatchReport.ClosestMockReq) > maxFailureStoreRenderedBytes || !utf8.ValidString(f.MismatchReport.ClosestMockReq) {
+			t.Fatalf("retained[%d].ClosestMockReq len=%d validUTF8=%v", i, len(f.MismatchReport.ClosestMockReq), utf8.ValidString(f.MismatchReport.ClosestMockReq))
+		}
+		if len(f.MismatchReport.ReceivedReq) > maxFailureStoreRenderedBytes || !utf8.ValidString(f.MismatchReport.ReceivedReq) {
+			t.Fatalf("retained[%d].ReceivedReq len=%d validUTF8=%v", i, len(f.MismatchReport.ReceivedReq), utf8.ValidString(f.MismatchReport.ReceivedReq))
+		}
+		if f.MismatchReport.ClosestMockReq == "" && f.MismatchReport.ReceivedReq == "" {
+			elided++
+		}
+	}
+	if elided != store.DroppedRenderedRequests() {
+		t.Fatalf("elided rendered rows (%d) != DroppedRenderedRequests (%d)", elided, store.DroppedRenderedRequests())
+	}
+}
+
+// TestFailureStoreKeepsAllRowsAcrossMultipleSets verifies that 2,500 misses
+// across two test sets keep EVERY row (including the last test of the last
+// set) so downstream callers never miss per-test mock report files, while
+// eliding only the two rendered request strings past the console budget.
+func TestFailureStoreKeepsAllRowsAcrossMultipleSets(t *testing.T) {
+	store := NewTestFailureStore()
+	big := strings.Repeat("X", 4096)
+	for i := 0; i < 2050; i++ {
+		store.AddUnmatchedCallForTest("test-set-1", fmt.Sprintf("test-%d", i), models.UnmatchedCall{
+			Protocol:       "HTTP",
+			ActualSummary:  fmt.Sprintf("POST /set1/%d", i),
+			ClosestMock:    fmt.Sprintf("mock-1-%d", i),
+			ClosestMockReq: big,
+			ReceivedReq:    big,
+		})
+	}
+	for i := 0; i < 450; i++ {
+		store.AddUnmatchedCallForTest("test-set-2", fmt.Sprintf("test-%d", i), models.UnmatchedCall{
+			Protocol:       "HTTP",
+			ActualSummary:  fmt.Sprintf("POST /set2/%d", i),
+			ClosestMock:    fmt.Sprintf("mock-2-%d", i),
+			ClosestMockReq: big,
+			ReceivedReq:    big,
+		})
+	}
+
+	got := store.GetFailures()
+	if len(got) != 2500 {
+		t.Fatalf("len(GetFailures()) = %d, want 2500", len(got))
+	}
+	last := got[len(got)-1]
+	if last.TestSetID != "test-set-2" || last.TestID != "test-449" {
+		t.Fatalf("last row = %s/%s, want test-set-2/test-449", last.TestSetID, last.TestID)
+	}
+	if last.MismatchReport == nil || last.MismatchReport.ClosestMock != "mock-2-449" {
+		t.Fatalf("last row metadata lost: %+v", last.MismatchReport)
+	}
+	if last.MismatchReport.ClosestMockReq != "" || last.MismatchReport.ReceivedReq != "" {
+		t.Fatal("expected rendered request strings past budget to be elided on last row")
+	}
+	if store.FailureBytes() > defaultMaxFailureBytes {
+		t.Fatalf("FailureBytes = %d, want <= %d", store.FailureBytes(), defaultMaxFailureBytes)
+	}
+}
+
+// TestFailureStoreComputesConsoleDiffBeforeCutting verifies that a 10 KiB JSON
+// document differing ONLY in its last field (past byte 8,192) still shows the
+// changed field in PrintFailuresTable rather than hiding it behind truncation.
+func TestFailureStoreComputesConsoleDiffBeforeCutting(t *testing.T) {
+	pad := strings.Repeat("p", 9500)
+	mockDoc := fmt.Sprintf("FIND items\n\n{\"pad\":%q,\"tail_flag\":\"expected-tail\"}", pad)
+	liveDoc := fmt.Sprintf("FIND items\n\n{\"pad\":%q,\"tail_flag\":\"actual-tail\"}", pad)
+	if len(mockDoc) <= maxFailureStoreRenderedBytes {
+		t.Fatalf("precondition failed: len(mockDoc)=%d <= %d", len(mockDoc), maxFailureStoreRenderedBytes)
+	}
+
+	store := NewTestFailureStore()
+	store.AddUnmatchedCallForTest("test-set-0", "test-1", models.UnmatchedCall{
+		Protocol:       "Mongo",
+		ActualSummary:  "find items",
+		ClosestMock:    "mock-mongo-1",
+		ClosestMockReq: mockDoc,
+		ReceivedReq:    liveDoc,
+	})
+
+	var out bytes.Buffer
+	store.PrintFailuresTable(&out)
+	rendered := out.String()
+	if !strings.Contains(rendered, "expected-tail") || !strings.Contains(rendered, "actual-tail") {
+		t.Fatalf("PrintFailuresTable lost field diff past 8 KiB cut:\n%s", rendered)
+	}
+}
+
+// TestFailureStoreDNSMissesDoNotUseBudgetOrPrintOnPassingRun verifies that
+// 2,500 DNS misses (CountsAgainstTest() == false) consume zero rendered budget
+// and produce zero console output or warnings on a passing run.
+func TestFailureStoreDNSMissesDoNotUseBudgetOrPrintOnPassingRun(t *testing.T) {
+	store := NewTestFailureStore()
+	for i := 0; i < 2500; i++ {
+		store.AddUnmatchedCallForTest("test-set-0", fmt.Sprintf("test-%d", i), models.UnmatchedCall{
+			Protocol:       "DNS",
+			ActualSummary:  fmt.Sprintf("A svc-%d.internal", i),
+			ClosestMockReq: strings.Repeat("D", 1024),
+			ReceivedReq:    strings.Repeat("E", 1024),
+		})
+	}
+	if store.FailureBytes() != 0 {
+		t.Fatalf("DNS misses consumed rendered budget: FailureBytes=%d, want 0", store.FailureBytes())
+	}
+	if store.DroppedRenderedRequests() != 0 || store.DroppedUnmatchedCalls() != 0 {
+		t.Fatalf("DNS misses incremented dropped counters: rendered=%d unmatched=%d",
+			store.DroppedRenderedRequests(), store.DroppedUnmatchedCalls())
+	}
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	var console bytes.Buffer
+	r := &Replayer{
+		logger:               zap.New(core),
+		config:               &config.Config{},
+		console:              &console,
+		mockMismatchFailures: store,
+		passedTCsBySetID:     map[string][]string{"test-set-0": {"test-0"}},
+		failedTCsBySetID:     map[string][]string{},
+	}
+	r.emitRunMismatches(true, 0)
+
+	if console.Len() != 0 {
+		t.Fatalf("passing run with DNS misses printed console output:\n%s", console.String())
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("passing run with DNS misses logged %d warning/info entries: %v", logs.Len(), logs.All())
+	}
+}
+
+// TestFailureStoreLargeRenderedRequestDoesNotMutateReport verifies that
+// mismatch.WithRenderedRequests keeps >4 KiB JSON intact on the report while
+// TestFailureStore caps only its own CLI copy and stays bounded.
+func TestFailureStoreLargeRenderedRequestDoesNotMutateReport(t *testing.T) {
+	largeVal := strings.Repeat("mongo-\u00e9-\u65e5-", 2048)
+	mockJSON := `{"find":"items","filter":{"val":"` + largeVal + `"}}`
+	liveJSON := `{"find":"items","filter":{"val":"live-` + largeVal + `"}}`
+	if len(mockJSON) <= 4096 || !json.Valid([]byte(mockJSON)) {
+		t.Fatalf("precondition failed: mockJSON len=%d valid=%v", len(mockJSON), json.Valid([]byte(mockJSON)))
+	}
+
+	rep := mismatch.NewReport(mismatch.ProtocolMongo, "find items").
+		WithRenderedRequests(mockJSON, liveJSON).
+		Build()
+
+	if rep.ClosestMockReq != mockJSON || rep.ReceivedReq != liveJSON {
+		t.Fatal("WithRenderedRequests truncated >4 KiB JSON payload")
+	}
+	if !json.Valid([]byte(rep.ClosestMockReq)) || !json.Valid([]byte(rep.ReceivedReq)) {
+		t.Fatal("report rendered JSON is not valid JSON")
+	}
+
+	store := NewTestFailureStore()
+	store.AddUnmatchedCallForTest("set-0", "test-1", models.UnmatchedCall{
+		Protocol:       rep.Protocol,
+		ActualSummary:  rep.ActualSummary,
+		ClosestMockReq: rep.ClosestMockReq,
+		ReceivedReq:    rep.ReceivedReq,
+	})
+	store.mu.Lock()
+	store.appendFailureLocked(TestFailure{
+		TestSetID:      "set-0",
+		TestID:         "test-2",
+		FailureReason:  models.ErrMockNotFound,
+		MismatchReport: rep,
+	}, true)
+	store.mu.Unlock()
+
+	if rep.ClosestMockReq != mockJSON || rep.ReceivedReq != liveJSON {
+		t.Fatal("TestFailureStore mutated caller's MockMismatchReport")
+	}
+
+	got := store.GetFailures()
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	for i, f := range got {
+		if len(f.MismatchReport.ClosestMockReq) > maxFailureStoreRenderedBytes || !utf8.ValidString(f.MismatchReport.ClosestMockReq) {
+			t.Fatalf("store[%d].ClosestMockReq len=%d validUTF8=%v", i, len(f.MismatchReport.ClosestMockReq), utf8.ValidString(f.MismatchReport.ClosestMockReq))
+		}
+		if len(f.MismatchReport.ReceivedReq) > maxFailureStoreRenderedBytes || !utf8.ValidString(f.MismatchReport.ReceivedReq) {
+			t.Fatalf("store[%d].ReceivedReq len=%d validUTF8=%v", i, len(f.MismatchReport.ReceivedReq), utf8.ValidString(f.MismatchReport.ReceivedReq))
+		}
+	}
+	if store.FailureBytes() > defaultMaxFailureBytes {
+		t.Fatalf("FailureBytes = %d, want <= %d", store.FailureBytes(), defaultMaxFailureBytes)
+	}
+}
+
+func TestUnmadeCallsBoundedAndDeterministic(t *testing.T) {
+	store := NewBoundedTestFailureStore(100, 1<<20, 5, 1<<20)
+	makeRow := func(setID, tcID, mockName string) TestFailure {
+		return TestFailure{
+			TestSetID:     setID,
+			TestID:        tcID,
+			FailureReason: unmadeCallReason,
+			MismatchReport: &models.MockMismatchReport{
+				Protocol:      "HTTP",
+				ActualSummary: "POST /emit/" + mockName,
+				ClosestMock:   mockName,
+			},
+		}
+	}
+
+	for i := 11; i >= 0; i-- {
+		tc := fmt.Sprintf("test-%02d", i)
+		store.SetUnmadeOutgoingCalls("set-0", tc, []TestFailure{
+			makeRow("set-0", tc, fmt.Sprintf("mock-%02d-a", i)),
+			makeRow("set-0", tc, fmt.Sprintf("mock-%02d-b", i)),
+		})
+	}
+
+	got := store.GetUnmadeOutgoingCalls()
+	if len(got) != 5 {
+		t.Fatalf("retained unmade calls = %d, want 5", len(got))
+	}
+	if dropped := store.DroppedUnmadeOutgoingCalls(); dropped != 19 {
+		t.Fatalf("DroppedUnmadeOutgoingCalls = %d, want 19", dropped)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i-1].TestSetID > got[i].TestSetID ||
+			(got[i-1].TestSetID == got[i].TestSetID && got[i-1].TestID > got[i].TestID) {
+			t.Fatalf("unmade calls out of order at %d: %s/%s after %s/%s",
+				i, got[i].TestSetID, got[i].TestID, got[i-1].TestSetID, got[i-1].TestID)
+		}
+	}
+	store.mu.Lock()
+	droppedKeysLen := len(store.unmadeDroppedByKey)
+	store.mu.Unlock()
+	if droppedKeysLen > 5 {
+		t.Fatalf("unmadeDroppedByKey grew to %d keys, want <= 5", droppedKeysLen)
+	}
+
+	var buf bytes.Buffer
+	store.PrintOutgoingDiffTable(&buf, got)
+	want := "(19 additional unmade outgoing call(s) omitted due to in-memory store limit)"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("PrintOutgoingDiffTable missing %q:\n%s", want, buf.String())
+	}
+
+	firstKey := got[0].TestID
+	store.SetUnmadeOutgoingCalls("set-0", firstKey, nil)
+	if len(store.GetUnmadeOutgoingCalls()) >= 5 {
+		t.Fatalf("expected clearing %s to reduce retained count below 5", firstKey)
+	}
+
+	beforeDrop := store.DroppedUnmadeOutgoingCalls()
+	remaining := store.GetUnmadeOutgoingCalls()
+	if len(remaining) == 0 {
+		t.Fatal("expected remaining unmade rows")
+	}
+	consumed := map[string]models.MockState{
+		remaining[0].MismatchReport.ClosestMock: {Name: remaining[0].MismatchReport.ClosestMock},
+	}
+	store.PruneConsumedUnmadeOutgoingCalls("set-0", consumed)
+	if len(store.GetUnmadeOutgoingCalls()) != len(remaining)-1 {
+		t.Fatalf("expected prune to remove 1 row, got %d want %d", len(store.GetUnmadeOutgoingCalls()), len(remaining)-1)
+	}
+	if store.DroppedUnmadeOutgoingCalls() != beforeDrop {
+		t.Fatalf("prune altered dropped count: got %d want %d", store.DroppedUnmadeOutgoingCalls(), beforeDrop)
+	}
+}
