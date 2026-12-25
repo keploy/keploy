@@ -8,7 +8,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -86,7 +85,7 @@ type keyedHit struct {
 // does; mayAdmit is false once the call holds one.
 func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integrations.MockMemDb, headerNoise map[string][]string, urlNoise []string, statefulMocks, mayAdmit bool) (keyedHit, error) {
 	hit := keyedHit{ctx: ctx}
-	if provenswitch.ExactMatching() || len(urlNoise) > 0 || integrations.ExactServing(mockDb) {
+	if exactMatchingForCtx(ctx, mockDb) || len(urlNoise) > 0 || integrations.ExactServing(mockDb) {
 		return hit, nil
 	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {
@@ -136,7 +135,7 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 		return hit, nil
 	}
 	liveKeyed := integrations.WithoutSpent(mockDb, keyed)
-	if shouldHoldOpenAtStopRearmFrom(input, liveKeyed, headerNoise) {
+	if shouldHoldOpenAtStopRearmFor(input, liveKeyed, headerNoise, exactMatchingForCtx(ctx, mockDb)) {
 		hit.holdRearm = true
 		return hit, nil
 	}

@@ -292,11 +292,14 @@ type exactView struct {
 	// always starts from pages unused in that test (in recorded order) even if
 	// an earlier test stopped mid-chain.
 	cursorUsed sync.Map
-	// bootOffered holds names of non-pool recordings explicitly handed out at
-	// app start (before the first test fired) by OutsideTestPool on THIS view
-	//, so exactConsumeIn accepts their consume only on the view that
-	// offered them without relaxing existing ServeExactPool consume rules.
-	bootOffered sync.Map
+	// bootOfferedKinds marks which models.Kind values OutsideTestPool offered
+	// at app start (before the first test fired) on THIS view, so
+	// exactConsumeIn accepts their consume only on this view without allocating
+	// a 100k-entry map. bootHeld records the small set of startup mocks that
+	// stTree.serves(mk) excluded during that offer.
+	bootOfferedMu    sync.RWMutex
+	bootOfferedKinds map[models.Kind]bool
+	bootHeld         map[string]struct{}
 	// outside is the manager's outsideAnswers, and epoch its stagingEpoch.
 	outside *outsideAnswers
 	epoch   *atomic.Uint64
@@ -4486,7 +4489,38 @@ func consumedTestMocksIn(v *exactView) []*models.Mock {
 	return out
 }
 
-var _ integrations.ExactConsumedReader = (*MockManager)(nil)
+// consumedTestMocksSinceIn returns v's view generation, total answered count,
+// and only the newly answered mocks starting at from (clamping out-of-range
+// from to 0 so callers detect resets cleanly).
+func consumedTestMocksSinceIn(v *exactView, from int) (uint64, int, []*models.Mock, bool) {
+	if v == nil || v.test == "" {
+		return 0, 0, nil, true
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	total := len(v.order)
+	if from < 0 || from > total {
+		from = 0
+	}
+	if from == total {
+		return v.gen, total, nil, true
+	}
+	out := make([]*models.Mock, 0, total-from)
+	for _, i := range v.order[from:] {
+		out = append(out, v.owned[i])
+	}
+	return v.gen, total, out, true
+}
+
+// ConsumedTestMocksSince implements integrations.ExactConsumedSinceReader.
+func (m *MockManager) ConsumedTestMocksSince(from int) (uint64, int, []*models.Mock, bool) {
+	return consumedTestMocksSinceIn(m.exactView(), from)
+}
+
+var (
+	_ integrations.ExactConsumedReader      = (*MockManager)(nil)
+	_ integrations.ExactConsumedSinceReader = (*MockManager)(nil)
+)
 
 // SkippedReadsAnswered implements integrations.ExactSkippedReadsReader: the
 // skipped tests' reads that answered a call in the open test's window, in
@@ -5955,22 +5989,52 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 		// kind across startup, filtered, and unfiltered trees, excluding any
 		// held post-boot answer-placed mocks and any ahead recordings.
 		stTree := m.startupTree()
-		held := map[string]struct{}{}
-		seenName := map[string]struct{}{}
-		seenPtr := map[*models.Mock]struct{}{}
+		var stVals, filtVals, unfiltVals []*models.Mock
+		if stTree != nil {
+			stVals = m.treeValues(stTree, kind)
+		}
+		filtVals = m.treeValues(m.filteredTree(), kind)
+		unfiltVals = m.treeValues(m.unfilteredTree(), kind)
+		est := len(stVals) + len(filtVals) + len(unfiltVals)
+		var onlyTree *TreeDb
+		nonEmptyTrees := 0
+		if len(stVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = stTree
+		}
+		if len(filtVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = m.filteredTree()
+		}
+		if len(unfiltVals) > 0 {
+			nonEmptyTrees++
+			onlyTree = m.unfilteredTree()
+		}
+		var held map[string]struct{}
+		var seenName map[string]struct{}
+		if nonEmptyTrees > 1 || (onlyTree != nil && onlyTree.hasDuplicateNames()) {
+			seenName = make(map[string]struct{}, est)
+		}
+		var seenPtr map[*models.Mock]struct{}
+		pool = make([]*models.Mock, 0, est)
 		appendBoot := func(mk *models.Mock, checkServes bool) {
 			if mk == nil || (kind != "" && mk.Kind != kind) {
 				return
 			}
 			if checkServes && stTree != nil && !stTree.serves(mk) {
 				if mk.Name != "" {
+					if held == nil {
+						held = make(map[string]struct{}, 8)
+					}
 					held[mk.Name] = struct{}{}
 				}
 				return
 			}
 			if mk.Name != "" {
-				if _, isHeld := held[mk.Name]; isHeld {
-					return
+				if held != nil {
+					if _, isHeld := held[mk.Name]; isHeld {
+						return
+					}
 				}
 				if v.holds(mk.Name) {
 					return
@@ -5981,11 +6045,16 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 				if v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, false) {
 					return
 				}
-				if _, dup := seenName[mk.Name]; dup {
-					return
+				if seenName != nil {
+					if _, dup := seenName[mk.Name]; dup {
+						return
+					}
+					seenName[mk.Name] = struct{}{}
 				}
-				seenName[mk.Name] = struct{}{}
 			} else {
+				if seenPtr == nil {
+					seenPtr = make(map[*models.Mock]struct{}, 8)
+				}
 				if _, dup := seenPtr[mk]; dup {
 					return
 				}
@@ -5994,22 +6063,31 @@ func (m *MockManager) outsideTestPoolIn(v *exactView, kind models.Kind) (pool, a
 			if m.bootConsumed(mk) {
 				return
 			}
-			if mk.Name != "" && !v.shows(mk) {
-				v.bootOffered.Store(mk.Name, struct{}{})
-			}
 			pool = append(pool, v.learned(mk))
 		}
-		if stTree != nil {
-			for _, mk := range m.treeValues(stTree, kind) {
-				appendBoot(mk, true)
+		for _, mk := range stVals {
+			appendBoot(mk, true)
+		}
+		for _, mk := range filtVals {
+			appendBoot(mk, false)
+		}
+		for _, mk := range unfiltVals {
+			appendBoot(mk, false)
+		}
+		v.bootOfferedMu.Lock()
+		if v.bootOfferedKinds == nil {
+			v.bootOfferedKinds = make(map[models.Kind]bool, 4)
+		}
+		v.bootOfferedKinds[kind] = true
+		if len(held) > 0 {
+			if v.bootHeld == nil {
+				v.bootHeld = make(map[string]struct{}, len(held))
+			}
+			for name := range held {
+				v.bootHeld[name] = struct{}{}
 			}
 		}
-		for _, mk := range m.treeValues(m.filteredTree(), kind) {
-			appendBoot(mk, false)
-		}
-		for _, mk := range m.treeValues(m.unfilteredTree(), kind) {
-			appendBoot(mk, false)
-		}
+		v.bootOfferedMu.Unlock()
 		return v.outsidePoolOrder(pool), ahead, true
 	}
 
@@ -6150,14 +6228,37 @@ func (m *MockManager) orderUnscopedUsedLast(in []*models.Mock) []*models.Mock {
 	return rest
 }
 
-// isBootOffered reports whether OutsideTestPool explicitly offered name on
+// isBootOffered reports whether OutsideTestPool explicitly offered mk on
 // this app-start view.
-func (v *exactView) isBootOffered(name string) bool {
-	if v == nil || name == "" {
+func (v *exactView) isBootOffered(mk *models.Mock) bool {
+	if v == nil || mk == nil || mk.Name == "" || !v.atAppStart {
 		return false
 	}
-	_, ok := v.bootOffered.Load(name)
-	return ok
+	v.bootOfferedMu.RLock()
+	offered := v.bootOfferedKinds[mk.Kind] || v.bootOfferedKinds[""]
+	_, isHeld := v.bootHeld[mk.Name]
+	v.bootOfferedMu.RUnlock()
+	if !offered || isHeld {
+		return false
+	}
+	if v.holds(mk.Name) || v.shows(mk) {
+		return false
+	}
+	return true
+}
+
+// OutsideUsedBetween implements integrations.OutsideUsedBetweenReader,
+// reporting whether name was already served outside tests in the current
+// staging epoch (exactView.gapOrder's consumedBetween set).
+func (m *MockManager) OutsideUsedBetween(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	v := m.exact.view.Load()
+	if v == nil || v.outside == nil {
+		return false
+	}
+	return v.outside.consumedOutsidePool(name, v.epoch.Load())
 }
 
 // bootStagedVisible reports whether mk is a staged recording explicitly
@@ -6169,7 +6270,7 @@ func (m *MockManager) bootStagedVisible(v *exactView, mk *models.Mock) bool {
 	if v == nil || !v.atAppStart || mk == nil {
 		return false
 	}
-	if !v.isBootOffered(mk.Name) {
+	if !v.isBootOffered(mk) {
 		return false
 	}
 	if v.holds(mk.Name) {
@@ -6324,7 +6425,7 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 		if target := relaxationTarget(v, g); target != nil {
 			checkView = target
 		}
-		if v != nil && mk != nil && (openAtStop || evicts || sameEpochOutside || (v.atAppStart && v.isBootOffered(mk.Name)) || checkView.spendsInTests(mk, g.windowed(v)) || checkView.spendsBetween(mk, g.windowed(v)) || checkView.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
+		if v != nil && mk != nil && (openAtStop || evicts || sameEpochOutside || (v.atAppStart && v.isBootOffered(mk)) || checkView.spendsInTests(mk, g.windowed(v)) || checkView.spendsBetween(mk, g.windowed(v)) || checkView.spendsAsPool(mk) || (v.test == "" && !mk.IsProtocolPhase() && models.IsMessageDelivery(mk))) {
 			if _, own := v.index[mk.Name]; !own || (openAtStop && provenswitch.ExactMatching() && m.exact.learnEnded.Load()) {
 				// What a spend reads (consumeOutside), and the staged
 				// recording its take names (stagedRecording), before the
@@ -6362,7 +6463,7 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 				target := relaxationTarget(v, g)
 				passRelaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
 				if !tier(passRelaxed, piiRelaxedTestName(passRelaxed, target)) {
-					if v != nil && v.test == "" && !g.windowed(v) && door == restoreDoorUpdate && mk != nil && !mk.IsProtocolPhase() && !m.stalePooled(mk) && (v.isBootOffered(mk.Name) || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
+					if v != nil && v.test == "" && !g.windowed(v) && door == restoreDoorUpdate && mk != nil && !mk.IsProtocolPhase() && !m.stalePooled(mk) && (v.isBootOffered(mk) || mk.TestModeInfo.Lifetime == models.LifetimePerTest) {
 						verdict = exactServed
 						advanceGapOrder = true
 						fallbackBumpGap = true

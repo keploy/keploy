@@ -126,7 +126,7 @@ func replayH1ViaDecodeHTTP(t *testing.T, db integrations.MockMemDb, cl int64, bo
 	}
 	req.ContentLength = cl
 	req.Header.Set("Expect", "100-continue")
-	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("replay client.Do: %v", err)
@@ -168,8 +168,8 @@ func (l *oneShotListener) Addr() net.Addr { return l.addr }
 //     it is recorded as expect_continue_refused and replays cleanly without
 //     hanging on a body read.
 func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
-	bodyA := []byte("payload-A-0123456789")
-	bodyB := []byte("payload-B-9876543210")
+	bodyA := []byte(`{"kind":"alpha"}`)
+	bodyB := []byte(`{"kind":"bravo"}`)
 
 	for _, chunked := range []bool{false, true} {
 		mode := "cl"
@@ -245,7 +245,7 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 			hdr.WriteString("POST /v1/upload HTTP/1.1\r\n")
 			hdr.WriteString("Host: upload.example.com:8080\r\n")
 			hdr.WriteString("Expect: 100-continue\r\n")
-			hdr.WriteString("Content-Type: application/octet-stream\r\n")
+			hdr.WriteString("Content-Type: application/json\r\n")
 			hdr.WriteString("User-Agent: Go-http-client/1.1\r\n")
 			hdr.WriteString("Accept-Encoding: gzip\r\n")
 			if chunked {
@@ -411,7 +411,7 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 		req.Host = "upload.example.com:8080"
 		req.ContentLength = int64(len(bodyA))
 		req.Header.Set("Expect", "100-continue")
-		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("client.Do: %v", err)
@@ -463,8 +463,8 @@ func TestRecordAndReplay_HTTP1_ExpectContinue_Live2xxFullDuplex(t *testing.T) {
 // status >= 300 refuses at response HEADERS; 2xx refuses only when the response
 // completes before any client body byte arrives.
 func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *testing.T) {
-	payloadA := []byte("payload-A-0123456789")
-	payloadB := []byte("payload-B-9876543210")
+	payloadA := []byte(`{"kind":"alpha"}`)
+	payloadB := []byte(`{"kind":"bravo"}`)
 	statuses := []int{200, 201, 204, 300, 307, 401, 413, 417, 503}
 
 	statusText := func(code int) string {
@@ -485,7 +485,7 @@ func TestRecordV2_HTTP1_ExpectContinue_StatusTimingKeepAliveFramingMatrix(t *tes
 		return []byte("POST /v1/upload HTTP/1.1\r\n" +
 			"Host: upload.example.com:8080\r\n" +
 			"Expect: 100-continue\r\n" +
-			"Content-Type: application/octet-stream\r\n" +
+			"Content-Type: application/json\r\n" +
 			"User-Agent: Go-http-client/1.1\r\n" +
 			"Accept-Encoding: gzip\r\n" +
 			framing +

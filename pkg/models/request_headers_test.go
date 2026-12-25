@@ -2,6 +2,7 @@ package models
 
 import (
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -269,6 +270,106 @@ func TestHeaderPreferencePairs_RankingRulesAndNoWall(t *testing.T) {
 		}
 		if !sameHeaderLoginDiffs(a, b) {
 			t.Fatal("sameHeaderLoginDiffs must be independent of slice/map order and header case")
+		}
+	})
+
+	t.Run("explicit_login_header_closed_list", func(t *testing.T) {
+		for _, h := range []string{
+			"authorization", "Authorization", "proxy-authorization",
+			"x-api-key", "api-key", "x-auth-token", "x-vault-token",
+			"x-consul-token", "private-token", "x-gitlab-token",
+			"x-goog-api-key", "x-amz-security-token",
+		} {
+			if !IsRequestLoginHeader(h) {
+				t.Errorf("IsRequestLoginHeader(%q) = false, want true", h)
+			}
+		}
+		for _, h := range []string{
+			"", "x-ms-continuation", "continuation-token", "x-page-token",
+			"x-next-token", "x-sync-token", "x-csrf-token", "cookie", "x-tenant-id",
+		} {
+			if IsRequestLoginHeader(h) {
+				t.Errorf("IsRequestLoginHeader(%q) = true, want false", h)
+			}
+		}
+	})
+
+	t.Run("unserved_saturation_advances_when_paired_exhausted_and_rollback", func(t *testing.T) {
+		p := NewHeaderPreferencePairs()
+		cands := []HeaderRankCandidate{
+			{OwnedByOpenTest: true, LoginDiffs: []HeaderLoginDiff{{Header: "authorization", Recorded: "Bearer rec-A1", Live: "Bearer live-L"}}},
+			{OwnedByOpenTest: true, LoginDiffs: []HeaderLoginDiff{{Header: "authorization", Recorded: "Bearer rec-A2", Live: "Bearer live-L"}}},
+		}
+		order1, _, walk1 := p.RankHeaderCandidatesWithUnserved("api.local", cands, []bool{true, true})
+		if walk1 || !reflect.DeepEqual(order1, []int{0, 1}) {
+			t.Fatalf("call 1 order = %v walk=%v, want [0 1] false", order1, walk1)
+		}
+		order2, rb2, walk2 := p.RankHeaderCandidatesWithUnserved("api.local", cands, []bool{false, true})
+		if walk2 || !reflect.DeepEqual(order2, []int{1, 0}) || rb2 == nil {
+			t.Fatalf("call 2 order = %v rb=%v walk=%v, want [1 0] non-nil false", order2, rb2 != nil, walk2)
+		}
+		rb2()
+		order2b, _, walk2b := p.RankHeaderCandidatesWithUnserved("api.local", cands, []bool{false, true})
+		if walk2b || !reflect.DeepEqual(order2b, []int{1, 0}) {
+			t.Fatalf("call 2b after rollback = %v walk=%v, want [1 0] false", order2b, walk2b)
+		}
+		order3, _, walk3 := p.RankHeaderCandidatesWithUnserved("api.local", cands, []bool{false, false})
+		if !walk3 || !reflect.DeepEqual(order3, []int{0, 1}) {
+			t.Fatalf("call 3 all served = %v walk=%v, want [0 1] true", order3, walk3)
+		}
+	})
+
+	t.Run("case_normalization_conflict_outside_notice_and_concurrent_users", func(t *testing.T) {
+		p := NewHeaderPreferencePairs()
+		_ = p.RecordExact("API.LOCAL:443", []HeaderLoginDiff{
+			{Header: "Authorization", Recorded: "Bearer exact-alice", Live: "Bearer exact-alice"},
+		})
+		if !p.IsRecordedTakenByOther("api.local:443", "authorization", "Bearer exact-alice", "Bearer live-bob") {
+			t.Fatal("mixed-case RecordExact must reserve against lowercase lookup")
+		}
+		order, _ := p.RankHeaderCandidates("api.local:443", []HeaderRankCandidate{
+			{OwnedByOpenTest: true, LoginDiffs: []HeaderLoginDiff{{Header: "X-API-Key", Recorded: "k-rec-1", Live: "k-live-1"}}},
+			{OwnedByOpenTest: true, LoginDiffs: []HeaderLoginDiff{{Header: "X-API-Key", Recorded: "k-rec-2", Live: "k-live-1"}}},
+		})
+		if !reflect.DeepEqual(order, []int{0, 1}) {
+			t.Fatalf("initial X-API-Key rank = %v, want [0 1]", order)
+		}
+		if !p.AllPaired("api.local:443", []HeaderLoginDiff{{Header: "x-api-key", Recorded: "k-rec-1", Live: "k-live-1"}}) {
+			t.Fatal("AllPaired must match case-insensitively")
+		}
+		if !p.IsRecordedTakenByOther("api.local:443", "x-api-key", "k-rec-99", "k-live-1") {
+			t.Fatal("liveToRec conflict must report true when k-live-1 is already bound")
+		}
+		if !p.EmitOutsideTestNoticeOnce() || p.EmitOutsideTestNoticeOnce() {
+			t.Fatal("EmitOutsideTestNoticeOnce must return true once then false")
+		}
+		var nilPairs *HeaderPreferencePairs
+		if nilPairs.EmitOutsideTestNoticeOnce() {
+			t.Fatal("nil EmitOutsideTestNoticeOnce must return false")
+		}
+		if nilPairs.RecordExact("api.local", []HeaderLoginDiff{{Header: "authorization", Recorded: "a", Live: "a"}}) != nil {
+			t.Fatal("nil RecordExact must return nil")
+		}
+
+		// Concurrent two users stay distinct.
+		pConc := NewHeaderPreferencePairs()
+		var wg sync.WaitGroup
+		got := make([]int, 2)
+		tokens := []string{"Bearer live-u1", "Bearer live-u2"}
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func(slot int) {
+				defer wg.Done()
+				ord, _ := pConc.RankHeaderCandidates("svc.local:80", []HeaderRankCandidate{
+					{OwnedByOpenTest: true, LoginDiffs: []HeaderLoginDiff{{Header: "authorization", Recorded: "Bearer rec-1", Live: tokens[slot]}}},
+					{OwnedByOpenTest: true, LoginDiffs: []HeaderLoginDiff{{Header: "authorization", Recorded: "Bearer rec-2", Live: tokens[slot]}}},
+				})
+				got[slot] = ord[0]
+			}(i)
+		}
+		wg.Wait()
+		if got[0] == got[1] {
+			t.Fatalf("concurrent users collided on same recorded candidate: got=%v", got)
 		}
 	})
 }

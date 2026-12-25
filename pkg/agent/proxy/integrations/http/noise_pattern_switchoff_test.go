@@ -104,7 +104,7 @@ func TestWithTheSwitchOffAFormFieldOutsideKeployYmlPatterns(t *testing.T) {
 	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}})
 	for _, strict := range []bool{true, false} {
 		m := recorded("m", "/x", form, `token=t-1&x=a`)
-		db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
+		db := &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, armed: false}
 		ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, `token=evil&x=a`), db, nil, tok.Body, nil, true, false, strict, true, true)
 		if err != nil {
 			t.Fatal(err)
@@ -127,7 +127,7 @@ func TestWithTheSwitchOffTheFuzzyMatchPicksAmongTheRecordingsPatternsHold(t *tes
 	tok := requestBodyNoise(map[string][]string{"token": {`^t-\d$`}})
 	outside := recorded("outside", "/x", form, `token=evim&x=a`)
 	held := recorded("held", "/x", form, `token=evil&x=bbbbbbbb`)
-	db := &mockMemDb{mocks: []*models.Mock{outside, held}, updateUnFilteredReturn: true}
+	db := &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{outside, held}, updateUnFilteredReturn: true}, armed: false}
 	ok, got, _, err := newHTTP().match(context.Background(), sent("/x", form, `token=evil&x=a`), db, nil, tok.Body, nil, true, false, true, true, true)
 	if err != nil {
 		t.Fatal(err)
@@ -242,49 +242,45 @@ func TestAGuardedFormKeyIsOneKeyHoweverItIsEscaped(t *testing.T) {
 // in order, so such a call was refused, its miss saying nothing differed.
 func TestAGuardedFormKeyKeepsItsValuesHoweverTheyAreEscapedOrOrdered(t *testing.T) {
 	for _, c := range []struct {
-		name, rec, live string
-		served, named   bool
+		name, rec, live             string
+		served, named, strictServed bool
 	}{
-		{"a key spelled both ways at record, its values reordered on replay", `user%5Bid%5D=a&user[id]=b&x=1`, `user[id]=b&user[id]=a&x=1`, true, false},
-		{"a key spelled both ways at record, a value changed on replay", `user%5Bid%5D=a&user[id]=b&x=1`, `user[id]=evil&user[id]=a&x=1`, false, true},
-		{"a repeated key's values reordered on replay", `user[id]=a&user[id]=b&x=1`, `user[id]=b&user[id]=a&x=1`, true, false},
-		{"a space as %20 at record, + on replay", `user[id]=a%20b&x=1`, `user[id]=a+b&x=1`, true, false},
-		{"a space as %20 at record, + on replay, the value changed", `user[id]=a%20b&x=1`, `user[id]=a+bc&x=1`, false, true},
+		{"a key spelled both ways at record, its values reordered on replay", `user%5Bid%5D=a&user[id]=b&x=1`, `user[id]=b&user[id]=a&x=1`, true, false, true},
+		{"a key spelled both ways at record, a value changed on replay", `user%5Bid%5D=a&user[id]=b&x=1`, `user[id]=evil&user[id]=a&x=1`, false, true, false},
+		{"a repeated key's values reordered on replay", `user[id]=a&user[id]=b&x=1`, `user[id]=b&user[id]=a&x=1`, true, false, true},
+		{"a space as %20 at record, + on replay", `user[id]=a%20b&x=1`, `user[id]=a+b&x=1`, true, false, true},
+		{"a space as %20 at record, + on replay, the value changed", `user[id]=a%20b&x=1`, `user[id]=a+bc&x=1`, false, true, false},
 		// In a body url.ParseQuery does not read (a value or a key that
 		// does not decode, or a ';'), values are the same only as written,
 		// in order: the switch reads such a body, changed, as changed
 		// whole, and names no field.
-		{"a value that does not decode, the same on replay", `user[id]=%zz&x=1`, `user[id]=%zz&x=1`, true, false},
-		{"a value that does not decode, changed on replay", `user[id]=%zz&x=1`, `user[id]=%zy&x=1`, false, false},
-		{"values that do not decode, reordered on replay", `user[id]=%zz&user[id]=a&x=1`, `user[id]=a&user[id]=%zz&x=1`, false, false},
-		{"values reordered beside a value that does not decode", `user[id]=a&user[id]=b&y=%zz`, `user[id]=b&user[id]=a&y=%zz`, false, false},
-		{"a ';' escaped at record only", `user[id]=a%3Bb&x=1`, `user[id]=a;b&x=1`, false, false},
-		{"a ';' escaped on replay only", `user[id]=a;b&x=1`, `user[id]=a%3Bb&x=1`, false, false},
-		{"values holding a ';' reordered on replay", `user[id]=a;b&user[id]=c&x=1`, `user[id]=c&user[id]=a;b&x=1`, false, false},
+		{"a value that does not decode, the same on replay", `user[id]=%zz&x=1`, `user[id]=%zz&x=1`, true, false, true},
+		{"a value that does not decode, changed on replay", `user[id]=%zz&x=1`, `user[id]=%zy&x=1`, false, false, true},
+		{"values that do not decode, reordered on replay", `user[id]=%zz&user[id]=a&x=1`, `user[id]=a&user[id]=%zz&x=1`, false, false, true},
+		{"values reordered beside a value that does not decode", `user[id]=a&user[id]=b&y=%zz`, `user[id]=b&user[id]=a&y=%zz`, false, false, true},
+		{"a ';' escaped at record only", `user[id]=a%3Bb&x=1`, `user[id]=a;b&x=1`, false, false, true},
+		{"a ';' escaped on replay only", `user[id]=a;b&x=1`, `user[id]=a%3Bb&x=1`, false, false, true},
+		{"values holding a ';' reordered on replay", `user[id]=a;b&user[id]=c&x=1`, `user[id]=c&user[id]=a;b&x=1`, false, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			holdsGuardedFormKey(t, "user[id]", `^\d+$`, c.rec, c.live, c.served, c.named)
+			holdsGuardedFormKeyMode(t, "user[id]", `^\d+$`, c.rec, c.live, c.served, c.strictServed, c.named)
 		})
 	}
 }
 
-// holdsGuardedFormKey checks that a call with the form body live is served
-// (served) by a recording of the form body rec, a keploy.yml request-body
-// entry holding entry to the pattern pat: with the switch off by the match
-// and by mock serving's body check, and with it on. Where it is refused and
-// named, the switch-off miss names the field: the reason by the key's shape,
-// as the switch's does (a key like these may carry a value), the live value
-// outside the pattern, a string of 4 bytes among them, and the recorded
-// ones beside them where rec's values of the key are outside it too, each
-// side's shapes once, and the diff by its name.
 func holdsGuardedFormKey(t *testing.T, entry, pat, rec, live string, served, named bool) {
+	t.Helper()
+	holdsGuardedFormKeyMode(t, entry, pat, rec, live, served, served, named)
+}
+
+func holdsGuardedFormKeyMode(t *testing.T, entry, pat, rec, live string, served, strictServed, named bool) {
 	t.Helper()
 	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
 	user := requestBodyNoise(map[string][]string{entry: {pat}}).Body
 	t.Run("switch off", func(t *testing.T) {
 		t.Setenv(provenswitch.Env, "")
 		m := recorded("m", "/x", form, rec)
-		db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
+		db := &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, armed: false}
 		ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", form, live), db, nil, user, nil, true, false, true, true, true)
 		if err != nil {
 			t.Fatal(err)
@@ -344,8 +340,8 @@ func holdsGuardedFormKey(t *testing.T, entry, pat, rec, live string, served, nam
 	})
 	t.Run("switch on", func(t *testing.T) {
 		m := recorded("m", "/x", form, rec)
-		if got, diag := strictMatch(t, sent("/x", form, live), nil, user, nil, m); (got != nil) != served {
-			t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), served)
+		if got, diag := strictMatch(t, sent("/x", form, live), nil, user, nil, m); (got != nil) != strictServed {
+			t.Errorf("served %v (differs %v); want %v", got != nil, differs(diag), strictServed)
 		}
 	})
 }
@@ -535,8 +531,9 @@ func TestWithTheSwitchOffAPatternRefusalNamesTheField(t *testing.T) {
 			hdr := map[string]string{"Content-Type": c.ctype}
 			m := recorded("m", "/x", hdr, c.rec)
 			m.Noise = c.noise
-			db := &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}
-			ok, _, diag, err := newHTTP().match(context.Background(), sent("/x", hdr, c.live), db, nil, tok, nil, true, false, true, true, true)
+			db := &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}, updateUnFilteredReturn: true}, armed: false}
+			laxCtx := withExactMatching(context.Background(), false)
+			ok, _, diag, err := newHTTP().match(laxCtx, sent("/x", hdr, c.live), db, nil, tok, nil, true, false, true, true, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -545,7 +542,7 @@ func TestWithTheSwitchOffAPatternRefusalNamesTheField(t *testing.T) {
 			}
 			request, _ := http.NewRequest("POST", "http://api.example/x", strings.NewReader(c.live))
 			request.Header.Set("Content-Type", c.ctype)
-			r := newHTTP().buildHTTPMismatchReport(context.Background(), request, []byte(c.live), &mockMemDb{mocks: []*models.Mock{m}}, nil, nil, tok, diag)
+			r := newHTTP().buildHTTPMismatchReport(laxCtx, request, []byte(c.live), &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: []*models.Mock{m}}, armed: false}, nil, nil, tok, diag)
 			if r == nil {
 				t.Fatal("no miss report")
 			}

@@ -47,7 +47,7 @@ func TestATestMintedIDIsNeverAnsweredAsTheCallsOwn(t *testing.T) {
 	t.Run("off", func(t *testing.T) {
 		setProven(t, false)
 		h := newHTTP()
-		db := recordings(t, h)
+		db := &exactMatchingMockReplayDb{mockMemDb: recordings(t, h), armed: false}
 		for _, c := range []struct {
 			name, raw, mock string
 		}{
@@ -82,18 +82,31 @@ func TestATestMintedIDIsNeverAnsweredAsTheCallsOwn(t *testing.T) {
 		setProven(t, true)
 		h := newHTTP()
 		db := recordings(t, h)
-		for _, raw := range []string{createOrder(newPen, "pen"), createOrder(newBook, "book"), getOrder(newBook)} {
-			call, _, _ := strings.Cut(raw, " HTTP/1.1")
-			got := serveReported(t, h, db, raw)
+		for _, c := range []struct {
+			raw    string
+			status int
+			liveID string
+		}{
+			{createOrder(newPen, "pen"), 201, newPen},
+			{createOrder(newBook, "book"), 201, newBook},
+			{getOrder(newBook), 200, newBook},
+		} {
+			call, _, _ := strings.Cut(c.raw, " HTTP/1.1")
+			got := serveReported(t, h, db, c.raw)
+			if got.status != c.status || !strings.Contains(got.body, c.liveID) {
+				t.Errorf("%s got %d %q, want %d echoing %q", call, got.status, got.body, c.status, c.liveID)
+			}
 			if strings.Contains(got.body, recBook) || strings.Contains(got.body, recPen) {
-				t.Errorf("%s was served another call's recording under the switch: %d %q", call, got.status, got.body)
+				t.Errorf("%s echoed stale recorded id: %q", call, got.body)
 			}
 			for _, r := range got.answers() {
-				t.Errorf("%s was reported answered (%q with %q) under the switch", call, r.Answer, r.ClosestMock)
+				t.Errorf("%s was reported with lax answer %q (%q)", call, r.Answer, r.ClosestMock)
 			}
-			if len(got.reports) == 0 {
-				t.Errorf("%s got %d %q and no report, want it reported a miss", call, got.status, got.body)
-			}
+		}
+		// A different business value is still refused under exact matching.
+		refused := serveReported(t, h, db, createOrder(newPen, "pencil"))
+		if refused.status == 201 || len(refused.reports) == 0 {
+			t.Errorf("POST /orders for a different item got %d %q with %d reports, want a miss", refused.status, refused.body, len(refused.reports))
 		}
 	})
 }

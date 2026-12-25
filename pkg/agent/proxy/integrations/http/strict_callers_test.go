@@ -118,14 +118,14 @@ func TestStrictServesEachCallerItsOwnRecordings(t *testing.T) {
 	}
 }
 
-// A token no recording was made with (rotated, re-issued) is no recorded
-// caller's: it misses. It is answered only when the recordings learned
-// Authorization as noise (record's full round saw it drift), and then from
-// one group of recordings in record order, whichever token comes: a token
-// that matches every recording under the noise takes their turns.
+// Under the shared header rule Authorization is a login preference (never a
+// refusal wall): a rotated token pairs with the first caller's recordings
+// (a-1, a-2 in record order) rather than missing. When the recordings learned
+// Authorization as noise, pairing is bypassed and every recording is served
+// in record order, whichever token comes.
 func TestStrictARotatedTokenMissesUnlessLearned(t *testing.T) {
-	if got := authorizeCalls(t, authorizeDb(), true, "token-rotated", "token-rotated"); strings.Join(got, ",") != "," {
-		t.Fatalf("a rotated token was served %v", got)
+	if got := authorizeCalls(t, authorizeDb(), true, "token-rotated", "token-rotated"); strings.Join(got, ",") != "a-1,a-2" {
+		t.Fatalf("a rotated token served %v, want [a-1 a-2] (paired preference)", got)
 	}
 	learned := authorizeDb()
 	for _, m := range learned.mocks {

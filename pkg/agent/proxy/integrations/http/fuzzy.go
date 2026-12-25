@@ -47,6 +47,8 @@ var heavyTurns = sync.OnceValue(func() chan struct{} {
 	return make(chan struct{}, runtime.GOMAXPROCS(0))
 })
 
+type admittedKey struct{}
+
 // admit gives a call that weighs over heavyCallBytes its turn: it waits until
 // a turn is free (heavyTurns), holding nothing but its request. A client that
 // times out and calls again would otherwise add a call beside each one still
@@ -60,12 +62,13 @@ var heavyTurns = sync.OnceValue(func() chan struct{} {
 // and must be called once the match is over. A lighter call takes no turn and
 // is not watched: it runs to its end, past its client if that one left.
 func admit(ctx context.Context, client net.Conn, weight int64) (_ context.Context, end func(), err error) {
-	if weight <= heavyCallBytes {
+	if weight <= heavyCallBytes || ctx.Value(admittedKey{}) != nil {
 		return ctx, func() {}, nil
 	}
 	ctx, stop := watchClient(ctx, client)
 	select {
 	case heavyTurns() <- struct{}{}:
+		ctx = context.WithValue(ctx, admittedKey{}, true)
 		var once sync.Once
 		return ctx, func() {
 			once.Do(func() {
@@ -114,6 +117,9 @@ func watchClient(ctx context.Context, client net.Conn) (_ context.Context, stop 
 func recordedBytes(mocks []*models.Mock, method models.Method) int64 {
 	var n int64
 	for _, m := range mocks {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
 		if method == "" || m.Spec.HTTPReq.Method == method {
 			n += int64(len(m.Spec.HTTPReq.EffectiveBody()))
 		}

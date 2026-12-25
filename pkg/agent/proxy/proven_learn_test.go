@@ -659,8 +659,10 @@ func TestALearnStepATraceIdNextToAFreshSpanIsRefused(t *testing.T) {
 	}
 	code, got := r3Send(t, p, mm, opts, "GET /orders/7 HTTP/1.1\r\nHost: deps.example\r\nContent-Type: application/json\r\nUber-Trace-Id: "+T2+":c7ad6b7169203332:0102030405060708:1\r\n\r\n")
 	st := r3States(mm) // GetConsumedMocks drains: read once
-	if _, noise := st["mock-b"].ReqBodyNoise["header.uber-trace-id"]; noise || code == http.StatusOK {
-		t.Fatalf("the trace id that flowed from mock-a was learned on mock-b (answered %d %s): mock-b noise %v", code, got, st["mock-b"].ReqBodyNoise)
+	// Tracing headers (non-meaning headers) are never refused under the shared
+	// HTTP header rule and must not be learned as noise onto the recording.
+	if _, noise := st["mock-b"].ReqBodyNoise["header.uber-trace-id"]; noise || code != http.StatusOK {
+		t.Fatalf("non-meaning trace header must serve without learning noise (got %d %s, mock-b noise %v)", code, got, st["mock-b"].ReqBodyNoise)
 	}
 }
 

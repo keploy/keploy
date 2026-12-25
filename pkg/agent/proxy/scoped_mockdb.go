@@ -902,13 +902,14 @@ var _ integrations.StartupOwner = (*scopedMockDb)(nil)
 func (s *scopedMockDb) Unheld() string { return integrations.UnheldWhy(s.MockMemDb) }
 
 var (
-	_ integrations.RoundHolder             = (*scopedMockDb)(nil)
-	_ integrations.UnheldTeller            = (*scopedMockDb)(nil)
-	_ integrations.TestOwner               = (*scopedMockDb)(nil)
-	_ integrations.AbsentPropagatedMatcher = (*scopedMockDb)(nil)
-	_ integrations.AbsentVerdictMatcher    = (*scopedMockDb)(nil)
-	_ integrations.AbsentNamesMatcher      = (*scopedMockDb)(nil)
-	_ integrations.Pass1AbsentTolerator    = (*scopedMockDb)(nil)
+	_ integrations.RoundHolder               = (*scopedMockDb)(nil)
+	_ integrations.UnheldTeller              = (*scopedMockDb)(nil)
+	_ integrations.TestOwner                 = (*scopedMockDb)(nil)
+	_ integrations.AbsentPropagatedMatcher   = (*scopedMockDb)(nil)
+	_ integrations.AbsentVerdictMatcher      = (*scopedMockDb)(nil)
+	_ integrations.AbsentNamesMatcher        = (*scopedMockDb)(nil)
+	_ integrations.Pass1AbsentTolerator      = (*scopedMockDb)(nil)
+	_ integrations.HeaderPreferencePairStore = (*scopedMockDb)(nil)
 )
 
 // AbsentOK forwards integrations.AbsentPropagatedMatcher through scopedMockDb.
@@ -966,6 +967,13 @@ func (s *scopedMockDb) IsExplicitWorkerOrStartup(name string) bool {
 	return integrations.IsExplicitWorkerOrStartupFor(s.MockMemDb, name)
 }
 
+// HeaderPreferencePairs forwards integrations.HeaderPreferencePairStore through
+// scopedMockDb so default-mode wrapped connections share the MockManager's
+// set-scoped pairing table and reset cleanly on ResetForReplaySession.
+func (s *scopedMockDb) HeaderPreferencePairs() *models.HeaderPreferencePairs {
+	return integrations.HeaderPreferencePairsFor(s.MockMemDb)
+}
+
 // passThrough reports whether this view passes every read and consume
 // straight to the store it wraps: while the store serves each test exactly
 // its own mocks (exact serving, the proven switch), it alone decides what
@@ -990,6 +998,15 @@ func (s *scopedMockDb) ConsumedTestMocks() []*models.Mock {
 		return er.ConsumedTestMocks()
 	}
 	return nil
+}
+
+// ConsumedTestMocksSince forwards integrations.ExactConsumedSinceReader when
+// the underlying store implements it.
+func (s *scopedMockDb) ConsumedTestMocksSince(from int) (uint64, int, []*models.Mock, bool) {
+	if sr, ok := s.MockMemDb.(integrations.ExactConsumedSinceReader); ok {
+		return sr.ConsumedTestMocksSince(from)
+	}
+	return 0, 0, nil, false
 }
 
 // AnswerRepeatRead forwards the store's answer to a call one more than the
@@ -1444,7 +1461,36 @@ func (s *scopedMockDb) SequenceView() (integrations.SequenceView, bool) {
 	return integrations.SequenceViewOf(s.MockMemDb)
 }
 
-var _ integrations.SequenceViewer = (*scopedMockDb)(nil)
+// TrackerAhead implements integrations.TrackerAheadTeller, forwarding from the
+// underlying store when this view passes through.
+func (s *scopedMockDb) TrackerAhead() bool {
+	if !s.passThrough() {
+		return false
+	}
+	if t, ok := s.MockMemDb.(integrations.TrackerAheadTeller); ok {
+		return t.TrackerAhead()
+	}
+	return false
+}
+
+// OutsideTestView implements integrations.OutsideTestViewer, forwarding the
+// frozen call-start decision from the wrapped store when this view passes
+// through.
+func (s *scopedMockDb) OutsideTestView() (bool, bool) {
+	if !s.passThrough() {
+		return false, false
+	}
+	if v, ok := s.MockMemDb.(integrations.OutsideTestViewer); ok {
+		return v.OutsideTestView()
+	}
+	return false, false
+}
+
+var (
+	_ integrations.SequenceViewer     = (*scopedMockDb)(nil)
+	_ integrations.TrackerAheadTeller = (*scopedMockDb)(nil)
+	_ integrations.OutsideTestViewer  = (*scopedMockDb)(nil)
+)
 
 // resolveCursorScope resolves, for a peek, the scope its cursor key is in
 // (cursorKey), which the commit after it reuses.
@@ -2367,6 +2413,12 @@ func (s *scopedMockDb) Keep(slot any, mk func() any) (any, bool) {
 	return integrations.Keep(s.MockMemDb, slot, mk)
 }
 
+// OutsideUsedBetween implements integrations.OutsideUsedBetweenReader by
+// forwarding to the underlying store.
+func (s *scopedMockDb) OutsideUsedBetween(name string) bool {
+	return integrations.OutsideUsedBetween(s.MockMemDb, name)
+}
+
 // ColdCacheReadPool implements integrations.ColdCacheReadPoolReader on
 // scopedMockDb.
 func (s *scopedMockDb) ColdCacheReadPool(kind models.Kind, keys []string) (integrations.ColdCacheSet, bool) {
@@ -2418,7 +2470,8 @@ func (s *scopedMockDb) RecordColdCacheRead(kind models.Kind, callShape, ownerTes
 }
 
 var (
-	_ integrations.ParserKeep              = (*scopedMockDb)(nil)
-	_ integrations.ColdCacheReadPoolReader = (*scopedMockDb)(nil)
-	_ integrations.ColdCacheReadRecorder   = (*scopedMockDb)(nil)
+	_ integrations.ParserKeep               = (*scopedMockDb)(nil)
+	_ integrations.ColdCacheReadPoolReader  = (*scopedMockDb)(nil)
+	_ integrations.ColdCacheReadRecorder    = (*scopedMockDb)(nil)
+	_ integrations.OutsideUsedBetweenReader = (*scopedMockDb)(nil)
 )
