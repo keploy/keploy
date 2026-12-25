@@ -277,7 +277,8 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			return served, nil, retry, err
 		}
 	}
-	if len(fits) > 0 && allowDynamic && !isDryMatch(ctx) && !n.noiseStrict && !envrewrite.Active(ctx) {
+	var markedExactFits []*models.Mock
+	if len(fits) > 0 && !isDryMatch(ctx) && !n.noiseStrict && !envrewrite.Active(ctx) {
 		hasMarkedFit := false
 		for _, fm := range fits {
 			if hasAnyNoiseMarks(fm, n) {
@@ -294,11 +295,24 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				}
 			}
 			if len(trueExact) == 0 {
-				// All Exact Door fits relied on noise marks; send the pool
-				// through ONE-DOOR ranking in strictDynamicValServe.
-				fits = nil
-				uniformPlain = false
-				cachedDiffs = make(map[*models.Mock][]strictField)
+				if allowDynamic {
+					// All Exact Door fits relied on noise marks; send the pool
+					// through ONE-DOOR ranking in strictDynamicValServe. Preserve
+					// non-own ExactServing fits (background/worker recordings
+					// matched via kept learned noise) as a fallback if dynamicval
+					// does not handle them.
+					if integrations.ExactServing(mockDb) {
+						own := ownedBy(ctx)
+						for _, fm := range fits {
+							if own == nil || !own(fm) {
+								markedExactFits = append(markedExactFits, fm)
+							}
+						}
+					}
+					fits = nil
+					uniformPlain = false
+					cachedDiffs = make(map[*models.Mock][]strictField)
+				}
 			} else {
 				fits = trueExact
 			}
@@ -639,6 +653,15 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				} else if ldServed != nil {
 					return ldServed, nil, false, nil
 				}
+			}
+		}
+		if len(markedExactFits) > 0 {
+			served, answered, retry, err := h.strictServeFits(ctx, input, live, markedExactFits, ownedBy(ctx), mockDb, n, statefulMocks)
+			if answered != nil {
+				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+			}
+			if served != nil || retry || err != nil {
+				return served, nil, retry, err
 			}
 		}
 		// A miss: if strictFitsAndNear already found a route-matching nearest

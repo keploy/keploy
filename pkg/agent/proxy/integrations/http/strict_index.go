@@ -980,7 +980,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		return outCtx, nil, false, noFitsGen, noConsumedGen, nil
 	}
 	singleMarkedFast := false
-	if mayAdmit && !isDryMatch(ctx) && !n.noiseStrict && !envActive {
+	if !isDryMatch(ctx) && !n.noiseStrict && !envActive {
 		hasMarkedFit := false
 		for _, fm := range fits {
 			if hasAnyNoiseMarks(fm, n) {

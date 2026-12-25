@@ -2005,7 +2005,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			}
 			var skEntry *shrinkingStrictEntry
 			if exactMatch && !fallbackOnly && !openOnly && !refusedOnly && !exactGiant && !outsideTest && !hasOTPool && !envActive && !h.verifying() && !isDryMatch(matchCtx) &&
-				!integrations.ExactServing(mockDb) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 16 {
+				!integrations.ExactServing(mockDb) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 64 {
 				if consumed, oneView := integrations.ConsumedInCallView(mockDb); !oneView || len(consumed) == 0 {
 					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
 						skEntry = h.shrinkingStrict.lookup(sk)
@@ -3556,7 +3556,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	if len(schemaMatched) == 0 {
 		return rd.miss(&matchDiag{phase: models.MatchPhaseSchema, keptOnly: true})
 	}
-	if outsideCall && isNarrowOutsideHTTPWrite(input) {
+	if outsideCall && isNarrowOutsideHTTPWrite(input) && !laxExact {
 		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		liveDest := liveDestination(ctx, input)
 		rawOutsideCands := schemaMatched
@@ -4773,9 +4773,6 @@ func sameCursorRequest(m, want *models.Mock) bool {
 // that opened first made its call second. With no shared one it is
 // recordedBefore.
 func servedBefore(a, b *models.Mock) bool {
-	if a.TestModeInfo.Concurrent != b.TestModeInfo.Concurrent {
-		return !a.TestModeInfo.Concurrent
-	}
 	if a.TestModeInfo.Concurrent || b.TestModeInfo.Concurrent {
 		if a.TestModeInfo.ID != b.TestModeInfo.ID {
 			return a.TestModeInfo.ID < b.TestModeInfo.ID

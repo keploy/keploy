@@ -2875,12 +2875,32 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			break
 		}
 	}
+	// Only recover non-lookalike consumed mocks on allChosenClockMismatch when
+	// record and replay run in different time zones (e.g. IST->UTC immediate
+	// today-first Call 2); in the same zone Date Rule V3 must consume the
+	// remaining unused recording instead of re-serving a consumed one.
+	crossZoneMismatchRecover := false
+	if allChosenClockMismatch {
+		_, nowOff := now.Zone()
+		for _, c := range chosen {
+			if c.mock == nil {
+				continue
+			}
+			if rt := recordedTimestampOf(c.mock); !rt.IsZero() {
+				_, recOff := rt.Zone()
+				if recOff != nowOff {
+					crossZoneMismatchRecover = true
+					break
+				}
+			}
+		}
+	}
 	if !appMadeOwnOnly && (len(chosen) == 0 || allChosenClockMismatch) {
 		var recPool []*models.Mock
 		if bindingStore != nil && testStamp != 0 {
 			if consumed, oneView := integrations.ConsumedInCallView(mockDb); oneView {
 				for _, cm := range FilterHTTPMocks(consumed) {
-					if cm != nil && (allChosenClockMismatch || bindingStore.wasLookalikeClaim(testStamp, cm.Name)) {
+					if cm != nil && (crossZoneMismatchRecover || bindingStore.wasLookalikeClaim(testStamp, cm.Name)) {
 						recPool = append(recPool, cm)
 					}
 				}
@@ -2893,7 +2913,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 				}
 				if servedTracker.wasServedByLookalike(pm.Name) && (bindingStore == nil || testStamp == 0 || bindingStore.wasLookalikeClaim(testStamp, pm.Name)) {
 					recPool = append(recPool, pm)
-				} else if allChosenClockMismatch && servedTracker.wasServedInReplay(pm.Name) {
+				} else if crossZoneMismatchRecover && servedTracker.wasServedInReplay(pm.Name) {
 					recPool = append(recPool, pm)
 				}
 			}
@@ -3202,8 +3222,14 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 	if commit != nil {
 		commit()
 	}
+	cand := candByMock[picked]
+	isExactMarkedNoiseFit := cand.hasMarkedNoiseExcuse && strictFitsMock(ctx, input, live, picked, n)
 	if servedTracker != nil {
-		servedTracker.recordServedByLookalikeWithDateSig(picked.Name, liveDateSig)
+		if isExactMarkedNoiseFit {
+			servedTracker.recordServedWithDateSig(picked.Name, liveDateSig)
+		} else {
+			servedTracker.recordServedByLookalikeWithDateSig(picked.Name, liveDateSig)
+		}
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
@@ -3226,7 +3252,6 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		}
 	}
 
-	cand := candByMock[picked]
 	if bindingStore != nil && len(cand.pairs) > 0 {
 		bindingStore.record(testStamp, cand.pairs)
 	}
@@ -3235,8 +3260,10 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 		served, echoed = applyDynamicEchoes(h.Logger, served, cand.pairs)
 	}
 	if served != nil {
-		lk, hasLK := liveCallRepeatKey(input, live)
-		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, lk, hasLK, picked, served, cand.pairs)
+		if !isExactMarkedNoiseFit {
+			lk, hasLK := liveCallRepeatKey(input, live)
+			bindingStore.recordLookalikeAnswer(testStamp, picked.Name, lk, hasLK, picked, served, cand.pairs)
+		}
 		if isRead {
 			bindingStore.recordLiveServedRead(testStamp, input, live, picked, served, cand.pairs, false, now)
 		}

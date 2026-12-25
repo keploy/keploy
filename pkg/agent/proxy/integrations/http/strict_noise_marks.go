@@ -287,7 +287,7 @@ func buildCallKindNoiseFromSlice(all []*models.Mock, urlNoise []*regexp.Regexp) 
 // staged recordings of the exact same call kind (same method, masked path,
 // query keys, and body field shape), cached per staging generation.
 func (h *HTTP) callKindUnionReqBodyNoise(mockDb integrations.MockMemDb, input *req, pool []*models.Mock, n strictNoise) map[string][]string {
-	if mockDb == nil || input == nil {
+	if mockDb == nil || input == nil || integrations.LearnEnded(mockDb) {
 		return nil
 	}
 	if base, ok := cacheKeyBase(mockDb); ok {

@@ -1195,7 +1195,13 @@ func (ix *dynamicPoolBucketIndex) exactPrintCandidates(method, livePath string, 
 	}
 	pk, bucket := ix.exactPathBucket(method, livePath, n)
 	wild := ix.wildBucket(method)
-	if len(bucket) == 0 && len(wild) == 0 {
+	if len(wild) > 0 {
+		// Wildcard-path recordings (e.g. url.path.*) can interleave with
+		// exact-path recordings in pool order; fall back to the pool scan so
+		// exact pool/tier order is never scrambled.
+		return nil, false
+	}
+	if len(bucket) == 0 {
 		return nil, true
 	}
 	cacheKey := pk + "\x00" + maskKey

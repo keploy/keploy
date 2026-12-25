@@ -592,12 +592,15 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 				}
 			}
 			if len(trueExact) == 0 {
-				return outCtx, nil, false, nil
+				if len(fits) != 1 || fits[0] == nil || fits[0].TestModeInfo.Concurrent || len(fits[0].Spec.ReqBodyNoise) > 0 || len(fits[0].Noise) > 0 {
+					return outCtx, nil, false, nil
+				}
+			} else {
+				fits = trueExact
 			}
-			fits = trueExact
 		}
 	}
-	if !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, mockDb) {
+	if !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, mockDb) && requestHasNearNowClockToken(input, mockDb) {
 		return outCtx, nil, false, nil
 	}
 	// When answered != nil, strictServeFits returns (nil, answered, false, nil),
