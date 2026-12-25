@@ -683,6 +683,60 @@ func (c *todayDatePairCache) matchEmbedded(sub, otherVal string) bool {
 	return false
 }
 
+// isBothNearOwnClockTimestampPair reports whether recVal and liveVal parse as
+// timestamps of the exact same format (excluding plain calendar dates and
+// midnight-only dates) that are BOTH within the 10 s clock tolerance
+// (DefaultOffsetTolerance, or opts.ClockWindow if tighter) of their own clocks
+// (opts.RecordedAt and opts.Now). Fixed past/future timestamps and booking
+// dates are outside the 10 s window and stay refused.
+func isBothNearOwnClockTimestampPair(recVal, liveVal string, opts Options) bool {
+	if opts.RecordedAt.IsZero() || recVal == "" || liveVal == "" || recVal == liveVal {
+		return false
+	}
+	if len(recVal) > maxTimestampLen || len(liveVal) > maxTimestampLen {
+		return false
+	}
+	if plainDateKind(recVal) != plainDateNone || plainDateKind(liveVal) != plainDateNone {
+		return false
+	}
+	origNowLoc := time.Local
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		origNowLoc = now.Location()
+	}
+	tol := DefaultOffsetTolerance
+	if opts.ClockWindow > 0 && opts.ClockWindow < tol {
+		tol = opts.ClockWindow
+	}
+	bothNear := func(rt, lt time.Time) bool {
+		if isMidnightTime(rt) || isMidnightTime(lt) {
+			return false
+		}
+		return withinDuration(rt.Sub(opts.RecordedAt), tol) && withinDuration(lt.Sub(now), tol)
+	}
+	if isNaiveDateTimeCandidate(recVal) && isNaiveDateTimeCandidate(liveVal) {
+		for _, loc := range candidateTimezonesWithOffsets(opts.RecordedAt.Location(), origNowLoc) {
+			rt, rfmt := parseTimestamp(recVal, loc)
+			lt, lfmt := parseTimestamp(liveVal, loc)
+			if rfmt == tsFormatNone || rfmt != lfmt {
+				continue
+			}
+			if bothNear(rt, lt) {
+				return true
+			}
+		}
+		return false
+	}
+	rt, rfmt := parseTimestamp(recVal, time.UTC)
+	lt, lfmt := parseTimestamp(liveVal, time.UTC)
+	if rfmt == tsFormatNone || rfmt != lfmt {
+		return false
+	}
+	return bothNear(rt, lt)
+}
+
 // isBothTodayPlainDatePair reports whether recVal and liveVal share a valid
 // plain calendar date format and equal today of opts.RecordedAt and now under
 // one consistent timezone. Compact YYYYMMDD dates are excluded for non-calendar

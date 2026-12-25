@@ -434,7 +434,7 @@ func TestInboundPairAndValueRules(t *testing.T) {
 
 		// HHmmss, day_of_year, epoch day: exact clock match AND a time word in name.
 		for _, tc := range []struct{ field, rec, live string }{
-			{"local_transaction_time", "101530", "111631"},
+			{"time_hhmmss", "101530", "111631"},
 			{"day_of_year", "358", "359"},
 			{"epoch_day", "20811", "20812"},
 			{"created_date", "20811", "20812"},
@@ -443,12 +443,12 @@ func TestInboundPairAndValueRules(t *testing.T) {
 			require.Equal(t, VerdictUnclear, v, "short time pos field=%q msg=%q", tc.field, msg)
 		}
 		for _, tc := range []struct{ field, rec, live string }{
-			{"amount", "101530", "111631"},                 // no time word
-			{"count", "358", "359"},                        // no time word
-			{"price", "20811", "20812"},                    // no time word
-			{"local_transaction_time", "101535", "111636"}, // off by 5s (not exact)
-			{"day_of_year", "100", "101"},                  // wrong day
-			{"epoch_day", "20800", "20801"},                // wrong epoch day
+			{"amount", "101530", "111631"},      // no time word
+			{"count", "358", "359"},             // no time word
+			{"price", "20811", "20812"},         // no time word
+			{"time_hhmmss", "101535", "111636"}, // off by 5s (not exact)
+			{"day_of_year", "100", "101"},       // wrong day
+			{"epoch_day", "20800", "20801"},     // wrong epoch day
 		} {
 			v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
 			require.Equal(t, VerdictDifferent, v, "short time neg field=%q msg=%q", tc.field, msg)
@@ -788,5 +788,67 @@ func TestInboundPairAndValueRules(t *testing.T) {
 			v, _, msg := MatchFieldValueVerdict(field, "100", "200", plainOpts)
 			require.Equal(t, VerdictUnclear, v, "%s must stay Unclear (msg=%q)", field, msg)
 		}
+
+		// Plain numbers under 10 integer digits in fields ending in _time, Time,
+		// or taken are Unclear whatever stands before them; bare "time" requires
+		// a decimal point or exponent (integer "time" stays Different).
+		for _, tc := range []struct{ field, rec, live string }{
+			{"time_taken", "12", "9"},
+			{"timeTaken", "41", "38"},
+			{"taken", "7", "11"},
+			{"total_time", "3.2", "2.9"},
+			{"total_working_time", "14", "19"},
+			{"load_time", "15", "22"},
+			{"request_time", "0.012", "0.019"},
+			{"renderTime", "8", "12"},
+			{"wall_time", "120", "145"},
+			{"cpu_time", "3", "5"},
+			{"api_audit.time_taken", "12", "9"},
+			{"time", "0.45", "0.51"},
+			{"time", "9.8e-05", "1.2e-04"},
+			{"response_time", "1234567890", "3512345"},
+			{"execution_time", "12345678901", "3512345"},
+			{"time_taken", "1234567890", "3512345"},
+			{"execution_time_nanos", "1234567890", "1345678901"},
+		} {
+			v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, plainOpts)
+			require.Equal(t, VerdictUnclear, v, "%s %q->%q must be Unclear (msg=%q)", tc.field, tc.rec, tc.live, msg)
+		}
+		// Integer bare "time" stays Different.
+		vIntTime, _, _ := MatchFieldValueVerdict("time", "12", "47", plainOpts)
+		require.Equal(t, VerdictDifferent, vIntTime, "integer bare time must stay Different")
+
+		// Known timestamp equal to a request header/body timestamp within 10 s of
+		// each clock (e.g. Stripe webhook received_at or IoT created_at) is Unclear,
+		// while known booking dates and known fixed timestamps stay Different
+		// (including a known 10-digit past epoch inside an *_time field).
+		recUnix := fmt.Sprintf("%d", recAt.Unix())
+		liveUnix := fmt.Sprintf("%d", now.Unix())
+		recRFC := recAt.Format(time.RFC3339)
+		liveRFC := now.Format(time.RFC3339)
+		ksClock := NewKnownSet()
+		ksClock.AddInbound(recUnix)
+		ksClock.AddInbound(recRFC)
+		ksClock.AddInbound("2026-12-28")
+		ksClock.AddInbound("2026-12-20T09:00:00Z")
+		ksClock.AddInbound("1700000000")
+		ksClock.Freeze()
+		optsClock := Options{
+			RecordedAt:   recAt,
+			Now:          now,
+			IsKnownValue: ksClock.FromOutside,
+		}
+		vStripe, _, msgStripe := MatchFieldValueVerdict("received_at", recUnix, liveUnix, optsClock)
+		require.Equal(t, VerdictUnclear, vStripe, "known unix sec matching own clock within 10s must be Unclear (msg=%q)", msgStripe)
+		vIoT, _, msgIoT := MatchFieldValueVerdict("created_at", recRFC, liveRFC, optsClock)
+		require.Equal(t, VerdictUnclear, vIoT, "known RFC3339 matching own clock within 10s must be Unclear (msg=%q)", msgIoT)
+		vBooking, _, _ := MatchFieldValueVerdict("booking_date", "2026-12-28", "2026-12-29", optsClock)
+		require.Equal(t, VerdictDifferent, vBooking, "known booking date must stay Different")
+		vFixedRFC, _, _ := MatchFieldValueVerdict("scheduled_at", "2026-12-20T09:00:00Z", "2026-12-21T09:00:00Z", optsClock)
+		require.Equal(t, VerdictDifferent, vFixedRFC, "known fixed RFC3339 timestamp must stay Different")
+		vFixedEpoch, _, _ := MatchFieldValueVerdict("scheduled_unix", "1700000000", "1700003600", optsClock)
+		require.Equal(t, VerdictDifferent, vFixedEpoch, "known fixed unix epoch must stay Different")
+		vFixedEpochInTimeField, _, _ := MatchFieldValueVerdict("event_time", "1700000000", "1700003600", optsClock)
+		require.Equal(t, VerdictDifferent, vFixedEpochInTimeField, "known fixed 10-digit past epoch in event_time must stay Different")
 	})
 }

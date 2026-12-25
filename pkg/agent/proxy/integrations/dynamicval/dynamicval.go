@@ -5900,6 +5900,12 @@ afterCompactDateCheck:
 				}
 				return VerdictUnclear, KindNone, "both dates match today of their own clock"
 			}
+			if isBothNearOwnClockTimestampPair(recVal, liveVal, opts) {
+				if opts.IndexIncomplete {
+					return VerdictUnclear, KindNone, "origin index is incomplete"
+				}
+				return VerdictUnclear, KindNone, "both timestamps match their own clock"
+			}
 			return VerdictDifferent, KindNone, knownRefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 		}
 	}
@@ -6547,12 +6553,19 @@ func isMeasuredTimeBaseWord(w string) bool {
 	return false
 }
 
-func isMeasuredTimeQualifierWord(w string) bool {
-	switch w {
-	case "execution", "response", "processing", "process", "cost", "elapsed", "run", "query":
-		return true
+func hasUnder10IntegerDigits(s string) bool {
+	i := 0
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
 	}
-	return false
+	digits := 0
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			break
+		}
+		digits++
+	}
+	return digits > 0 && digits < 10
 }
 
 func isMeasuredTimeUnitWord(w string) bool {
@@ -6642,6 +6655,20 @@ func isMeasuredNumberFieldName(fieldName, recVal, liveVal string) bool {
 	}
 	n := len(words)
 	last := words[n-1]
+	// Any plain non-timestamp number in a field ending in _time, Time, or taken
+	// is treated as a measured duration whatever stands before it (handling Go
+	// time.Duration nanoseconds >= 1 s while leaving 10-digit Unix epoch pairs
+	// in *_time fields to clock/known rules). Bare "time" requires a decimal
+	// point or exponent under 10 integer digits so integer "time" stays refused.
+	if last == "taken" || (last == "time" && n >= 2) {
+		if !looksLikeTimestampPair(recVal, liveVal) {
+			return true
+		}
+	} else if last == "time" && n == 1 {
+		if hasUnder10IntegerDigits(recVal) && hasUnder10IntegerDigits(liveVal) {
+			return strings.ContainsAny(recVal, ".eE") || strings.ContainsAny(liveVal, ".eE")
+		}
+	}
 	coreStart := -1
 	switch {
 	case isMeasuredTimeBaseWord(last) || last == "rss" ||
@@ -6681,8 +6708,9 @@ func isMeasuredNumberFieldName(fieldName, recVal, liveVal string) bool {
 	case n >= 2 && isMeasuredTimeUnitWord(last):
 		if isMeasuredTimeBaseWord(words[n-2]) || isMeasuredOneWordTimeName(words[n-2]) {
 			coreStart = n - 2
-		} else if n >= 3 && words[n-2] == "time" && isMeasuredTimeQualifierWord(words[n-3]) {
-			coreStart = n - 3
+		} else if n >= 3 && words[n-2] == "time" &&
+			(last == "ns" || last == "nanos" || last == "nanosecond" || last == "nanoseconds" || !looksLikeTimestampPair(recVal, liveVal)) {
+			return true
 		} else if last == "ms" || last == "ns" || last == "us" {
 			if words[n-2] == "quantity" || words[n-2] == "page" || words[n-2] == "offset" {
 				return false
@@ -6697,8 +6725,6 @@ func isMeasuredNumberFieldName(fieldName, recVal, liveVal string) bool {
 			}
 			return true
 		}
-	case n >= 2 && last == "time" && isMeasuredTimeQualifierWord(words[n-2]):
-		coreStart = n - 2
 	case n >= 2 && isMeasuredSizeUnitWord(last):
 		if isMeasuredMemoryBaseWord(words[n-2]) || isMeasuredOneWordMemoryName(words[n-2]) {
 			if words[n-2] == "external" && n >= 3 && !isMeasuredExternalQualifierWord(words[n-3]) {
