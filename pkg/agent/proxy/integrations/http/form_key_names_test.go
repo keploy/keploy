@@ -37,7 +37,7 @@ func TestAFormKeyIsNamedAndExcusedAsKeployYmlNamesIt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setProven(t, false)
 			h := newHTTP()
-			got := serveReportedWith(t, h, oneRecording(t, h, formSearchCall, tc.recorded), models.OutgoingOptions{}, formSearchCall(tc.call))
+			got := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: oneRecording(t, h, formSearchCall, tc.recorded), armed: false}, models.OutgoingOptions{}, formSearchCall(tc.call))
 			a := got.answers()
 			if got.status != 200 || len(a) != 1 || a[0].Answer != models.AnswerClosestBody || !slices.Equal(a[0].Differs, []string{tc.field}) {
 				t.Fatalf("%s against the one recording %s got %d with answer reports %+v, want it served and one %q naming %s", tc.call, tc.recorded, got.status, a, models.AnswerClosestBody, tc.field)
@@ -46,7 +46,7 @@ func TestAFormKeyIsNamedAndExcusedAsKeployYmlNamesIt(t *testing.T) {
 			for _, proven := range []bool{false, true} {
 				setProven(t, proven)
 				h := newHTTP()
-				again := serveReportedWith(t, h, oneRecording(t, h, formSearchCall, tc.recorded), next, formSearchCall(tc.call))
+				again := serveReportedWith(t, h, &exactMatchingMockReplayDb{mockMemDb: oneRecording(t, h, formSearchCall, tc.recorded), armed: proven}, next, formSearchCall(tc.call))
 				if again.status != 200 || again.body != `{"hit":1}` || len(again.answers()) != 0 {
 					t.Fatalf("proven %v: with the next step's keploy.yml noise %v, %s got %d %q with answer reports %+v, want the recording served as its own", proven, next.NoiseConfig, tc.call, again.status, again.body, again.answers())
 				}

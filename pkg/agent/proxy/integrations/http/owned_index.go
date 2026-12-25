@@ -27,11 +27,18 @@ import (
 // recordings' paths, never the recordings: each call reads the list of the
 // view open now (OwnedRecordings), so a test's recordings go with its view,
 // whatever the parser keeps until its next call.
+type pendingOwnedBuild[T any] struct {
+	done chan struct{}
+	ix   T
+	ok   bool
+}
+
 type ownedIndexes[T any] struct {
-	mu   sync.Mutex
-	key  ownedIndexKey
-	last T
-	has  bool
+	mu      sync.Mutex
+	key     ownedIndexKey
+	last    T
+	has     bool
+	pending map[ownedIndexKey]*pendingOwnedBuild[T]
 }
 
 // ownedIndexKey names what an ownedIndexes index is of: the store the reads
@@ -46,34 +53,109 @@ type ownedIndexKey struct {
 // of is the index of the open test's own recordings sr reads now, for base,
 // with url the url noise its paths are masked with, built from the view's
 // list where none is kept for it, the view's number, and its list, which the
-// index's positions are of; false while no test is open. The view's list is
-// the store's and is never changed here.
-func (x *ownedIndexes[T]) of(base integrations.MockMemDb, sr integrations.SharedReads, url string, build func(owned []*models.Mock) T) (T, uint64, []*models.Mock, bool) {
+// index's positions are of; false while no test is open or ctx ended.
+// Concurrent callers for the same view coalesce behind a single builder,
+// waiting on its completion or on their own context. The view's list is the
+// store's and is never changed here.
+func (x *ownedIndexes[T]) of(ctx context.Context, base integrations.MockMemDb, sr integrations.SharedReads, url string, build func(owned []*models.Mock) T) (T, uint64, []*models.Mock, bool) {
 	var none T
-	view, owned, ok := sr.OwnedRecordings()
-	if !ok {
-		return none, 0, nil, false
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	key := ownedIndexKey{store: base, view: view, url: url}
-	x.mu.Lock()
-	if x.has && x.key == key {
-		ix := x.last
+	for {
+		if ctx.Err() != nil {
+			return none, 0, nil, false
+		}
+		view, owned, ok := sr.OwnedRecordings()
+		if !ok {
+			return none, 0, nil, false
+		}
+		key := ownedIndexKey{store: base, view: view, url: url}
+		x.mu.Lock()
+		if x.has && x.key == key {
+			ix := x.last
+			x.mu.Unlock()
+			return ix, view, owned, true
+		}
+		if p := x.pending[key]; p != nil {
+			x.mu.Unlock()
+			select {
+			case <-p.done:
+			case <-ctx.Done():
+				return none, 0, nil, false
+			}
+			if p.ok {
+				if curView, curOwned, curOK := sr.OwnedRecordings(); curOK && curView == view {
+					return p.ix, curView, curOwned, true
+				}
+			}
+			continue
+		}
+		// The kept index is of another test's view: let go of it, and of the
+		// recordings it holds, now rather than at the next build.
+		x.last, x.key, x.has = none, ownedIndexKey{}, false
+		p := &pendingOwnedBuild[T]{done: make(chan struct{})}
+		if x.pending == nil {
+			x.pending = make(map[ownedIndexKey]*pendingOwnedBuild[T], 1)
+		}
+		x.pending[key] = p
 		x.mu.Unlock()
+
+		// And when base lets its recordings go (a staging, its Close), let go
+		// of what is kept of base then, rather than at the next call, which may
+		// come only in a later set, or never.
+		integrations.WhenRestaged(base, x, func() { x.release(base) })
+
+		var (
+			ix    T
+			built bool
+		)
+		func() {
+			defer func() {
+				stillCurrent := false
+				if built {
+					if curView, _, curOK := sr.OwnedRecordings(); curOK && curView == view {
+						stillCurrent = true
+					}
+				}
+				x.mu.Lock()
+				if built {
+					p.ix, p.ok = ix, true
+					if stillCurrent && (!x.has || x.key == key) {
+						x.last, x.key, x.has = ix, key, true
+					}
+				}
+				if x.pending[key] == p {
+					delete(x.pending, key)
+				}
+				close(p.done)
+				x.mu.Unlock()
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			ix = build(owned)
+			built = true
+		}()
+		if !built {
+			return none, 0, nil, false
+		}
+		if curView, _, curOK := sr.OwnedRecordings(); !curOK || curView != view {
+			x.releaseKey(key)
+		}
 		return ix, view, owned, true
 	}
-	// The kept index is of another test's view: let go of it, and of the
-	// recordings it holds, now rather than at the next build.
-	x.last, x.key, x.has = none, ownedIndexKey{}, false
-	x.mu.Unlock()
-	// And when base lets its recordings go (a staging, its Close), let go
-	// of what is kept of base then, rather than at the next call, which may
-	// come only in a later set, or never.
-	integrations.WhenRestaged(base, x, func() { x.release(base) })
-	ix := build(owned)
+}
+
+// releaseKey drops x.last only if it still holds key, never evicting a newer
+// view's index cached concurrently.
+func (x *ownedIndexes[T]) releaseKey(key ownedIndexKey) {
+	var none T
 	x.mu.Lock()
-	x.last, x.key, x.has = ix, key, true
+	if x.has && x.key == key {
+		x.last, x.key, x.has = none, ownedIndexKey{}, false
+	}
 	x.mu.Unlock()
-	return ix, view, owned, true
 }
 
 // release lets go of what x keeps of store.
@@ -119,6 +201,30 @@ type strictOwned struct {
 	byURL  map[string][]int
 	vars   []int
 	bodies *bodyFilings
+	// fastCursorMu guards fastCursors, a forward-only per-route cursor over
+	// byKey[key] for O(1) sequential dynamic/binary matching within this test.
+	fastCursorMu sync.Mutex
+	fastCursors  map[string]int
+}
+
+func (o *strictOwned) getFastCursor(key string) int {
+	o.fastCursorMu.Lock()
+	defer o.fastCursorMu.Unlock()
+	return o.fastCursors[key]
+}
+
+func (o *strictOwned) advanceFastCursor(key string, next int) {
+	if next <= 0 {
+		return
+	}
+	o.fastCursorMu.Lock()
+	defer o.fastCursorMu.Unlock()
+	if o.fastCursors == nil {
+		o.fastCursors = make(map[string]int)
+	}
+	if next > o.fastCursors[key] {
+		o.fastCursors[key] = next
+	}
 }
 
 func buildStrictOwned(owned []*models.Mock, n strictNoise) *strictOwned {
@@ -151,19 +257,30 @@ func (ix *strictOwned) at(s strictSieve) []int {
 	return ix.join(ix.byKey[s.method+" "+s.masked], ix.byURL[s.method])
 }
 
-// atBody is at for a call whose body has the print body where printed
-// (livePrint): of its method and masked path, only the recordings of that
-// print and those whose body does not compare plainly (plainPrint), of the
-// view's list owned, which the index is of.
-func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
+// atBody is at for a call whose body has the print returned lazily by
+// livePrintFn (livePrint): of its method and masked path, when the bucket has
+// more than one recording, only the recordings of that print, masked-print
+// matches (strictMaskedPrint), and those whose body does not compare plainly,
+// of the view's list owned, which the index is of. Single-recording buckets
+// skip printing so a large exact-byte match avoids scanning the body twice.
+func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*models.Mock, liveBody []byte, livePrintFn func() (uint64, bool)) ([]int, error) {
 	key := s.method + " " + s.masked
 	exact := ix.byKey[key]
-	if printed && len(exact) > 0 {
-		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(owned[p]) })
-		if err != nil {
-			return nil, err
+	if len(exact) > 1 {
+		if body, printed := livePrintFn(); printed {
+			b, err := ix.bodies.fileMasked(ctx, key, exact,
+				func(p int) (uint64, bool) { return plainPrint(owned[p]) },
+				func(p int, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+					return strictMaskedPrint(owned[p], cache)
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			exact = b.ofMasked(body, func(mask *bodyNoiseMask) (uint64, bool) {
+				return streamBodyPrintMasked(liveBody, mask)
+			})
 		}
-		exact = b.of(body)
 	}
 	return ix.join(exact, ix.byURL[s.method]), nil
 }
@@ -171,6 +288,9 @@ func (ix *strictOwned) atBody(ctx context.Context, s strictSieve, owned []*model
 // join is exact and wide, in the list's order, then those that declare
 // variables.
 func (ix *strictOwned) join(exact, wide []int) []int {
+	if len(wide) == 0 && len(ix.vars) == 0 {
+		return exact
+	}
 	out := make([]int, 0, len(exact)+len(wide)+len(ix.vars))
 	out = append(append(out, exact...), wide...)
 	if len(wide) > 0 && len(exact) > 0 {
@@ -239,33 +359,41 @@ func buildLearnOwned(owned []*models.Mock, n learnNoise) *learnOwned {
 	return ix
 }
 
-// filePath lazily files byPath[key] by learnPlainPrint, sharing the filed
-// bodyBucket between replay's ranksBody and record's full-round fast path.
+// filePath lazily files byPath[key] by learnPlainPrint and learnMaskedPrint,
+// sharing the filed bodyBucket between replay's ranksBody and record's
+// full-round fast path.
 func (ix *learnOwned) filePath(ctx context.Context, key string, exact []int, owned []*models.Mock) (*bodyBucket, error) {
 	ln := learnNoise{url: ix.url}
-	return ix.bodies.file(ctx, key, exact, func(r int) (uint64, bool) {
-		m := owned[ix.pos[r]]
-		return learnPlainPrint(m, recordedParts(m), ln)
-	})
+	return ix.bodies.fileMasked(ctx, key, exact,
+		func(r int) (uint64, bool) {
+			m := owned[ix.pos[r]]
+			return learnPlainPrint(m, recordedParts(m), ln)
+		},
+		func(r int, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+			m := owned[ix.pos[r]]
+			return learnMaskedPrint(m, recordedParts(m), ln, cache)
+		},
+	)
 }
 
 // ranksBody are the entries a call of method whose masked path is masked may
 // be, in recorded order: those of its method and masked path, and those of
 // its method and segment count a segment of whose path may be excused
-// (learnIndex.positions' rule). Where the call's request has the print body
-// (printed: learnLivePrint), of those of its method and masked path only the
-// recordings of that print and those whose request the learn step does not
-// compare plainly (learnPlainPrint), of the view's list owned, which the
-// index is of.
-func (ix *learnOwned) ranksBody(ctx context.Context, method, masked string, owned []*models.Mock, body uint64, printed bool) ([]int, error) {
+// (learnIndex.positions' rule). Where the bucket has more than one recording
+// and livePrintFn returns a print (learnLivePrint), only the recordings of
+// that print, matching masked groups (liveMaskedFn), and those whose request
+// the learn step does not compare plainly, of the view's list owned.
+func (ix *learnOwned) ranksBody(ctx context.Context, method, masked string, owned []*models.Mock, livePrintFn func() (uint64, bool), liveMaskedFn func(*bodyNoiseMask) (uint64, bool)) ([]int, error) {
 	key := method + " " + masked
 	exact := ix.byPath[key]
-	if printed && len(exact) > 1 {
-		b, err := ix.filePath(ctx, key, exact, owned)
-		if err != nil {
-			return nil, err
+	if len(exact) > 1 {
+		if body, printed := livePrintFn(); printed {
+			b, err := ix.filePath(ctx, key, exact, owned)
+			if err != nil {
+				return nil, err
+			}
+			exact = b.ofMasked(body, liveMaskedFn)
 		}
-		exact = b.of(body)
 	}
 	return joinWild(exact, ix.wild[method+" "+strconv.Itoa(segmentCount(masked))]), nil
 }

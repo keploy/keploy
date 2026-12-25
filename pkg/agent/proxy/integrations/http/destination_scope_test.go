@@ -366,7 +366,7 @@ func TestMatchDiagCarriesTheComparedPool(t *testing.T) {
 		httpMockOnHost("mock-1", "GET", "http://192.0.2.10/api/orders?id=90", "192.0.2.10"),
 		postMock,
 	}
-	db := &mockMemDb{mocks: pool}
+	db := &exactMatchingMockReplayDb{mockMemDb: &mockMemDb{mocks: pool}, armed: false}
 
 	// Both miss shapes: the no-schema-candidate return, and the
 	// schema-SURVIVOR return, which is the one the builder does not reload a

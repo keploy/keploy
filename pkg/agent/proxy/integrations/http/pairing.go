@@ -130,7 +130,7 @@ func (h *HTTP) pairExactlyIn(ctx context.Context, input *req, n strictNoise, can
 			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || m.IsProtocolPhase() || m.IsAsync() || hasVariables(m) || isOpenAtStop(m) || isExpectContinueRefused(m) {
 				continue
 			}
-			if len(strictDiff(ctx, input, live, m, n)) == 0 {
+			if strictFitsMock(ctx, input, live, m, n) {
 				out = append(out, m)
 			}
 		}

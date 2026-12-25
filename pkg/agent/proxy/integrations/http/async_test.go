@@ -202,9 +202,8 @@ func TestMatchesLanePathRegex(t *testing.T) {
 	}
 }
 
-// Under the proven switch an async lane's verdict holds a poll to the
-// recording's destination, with no path segment relaxed for its shape
-// (strict.go). Without the switch neither is checked, as before.
+// An async lane's verdict holds a poll to the recording's destination, with no
+// path segment relaxed for its shape, in both default and explicit proven mode.
 func TestMatchRequestShapeStrictUnderTheSwitch(t *testing.T) {
 	h := newHTTP()
 	recorded := httpMock("rec", "GET", "http://notify.internal.svc/v1/poll/1700000000000?cursor=1")
@@ -212,19 +211,15 @@ func TestMatchRequestShapeStrictUnderTheSwitch(t *testing.T) {
 	otherID := httpMock("live", "GET", "http://notify.internal.svc/v1/poll/1700000099999?cursor=1")
 	same := httpMock("live", "GET", "http://notify.internal.svc/v1/poll/1700000000000?cursor=7")
 
-	t.Setenv("KEPLOY_PROVEN", "")
-	for _, live := range []*models.Mock{otherHost, otherID, same} {
-		if ok, detail := h.MatchRequestShape(context.Background(), live, recorded, laneNotify()); !ok {
-			t.Fatalf("without the switch %s flagged: %s", live.Spec.HTTPReq.URL, detail)
+	for _, env := range []string{"", "1"} {
+		t.Setenv("KEPLOY_PROVEN", env)
+		for _, live := range []*models.Mock{otherHost, otherID} {
+			if ok, _ := h.MatchRequestShape(context.Background(), live, recorded, laneNotify()); ok {
+				t.Fatalf("env=%q: %s was not flagged", env, live.Spec.HTTPReq.URL)
+			}
 		}
-	}
-	t.Setenv("KEPLOY_PROVEN", "1")
-	for _, live := range []*models.Mock{otherHost, otherID} {
-		if ok, _ := h.MatchRequestShape(context.Background(), live, recorded, laneNotify()); ok {
-			t.Fatalf("under the switch %s was not flagged", live.Spec.HTTPReq.URL)
+		if ok, detail := h.MatchRequestShape(context.Background(), same, recorded, laneNotify()); !ok {
+			t.Fatalf("env=%q: the volatile cursor flagged: %s", env, detail)
 		}
-	}
-	if ok, detail := h.MatchRequestShape(context.Background(), same, recorded, laneNotify()); !ok {
-		t.Fatalf("under the switch the volatile cursor flagged: %s", detail)
 	}
 }

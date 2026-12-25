@@ -1,13 +1,17 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	nethttp "net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -49,6 +53,87 @@ type strictIndex struct {
 	// bodies are buckets of byPath filed by their recordings' bodies
 	// (plainPrint), each on the first call that reads it so.
 	bodies *bodyFilings
+	// fastCursorMu guards fastCursors, a forward-only per-route first-unused
+	// index into byPath[key] for O(1) sequential dynamic/binary matching.
+	fastCursorMu    sync.Mutex
+	fastCursorStamp uint64
+	fastCursors     map[string]int
+	// uniformMu guards uniformPlain, lazily recording whether every mock in
+	// byPath[key] is an identical plain recording with identical consume/lifetime
+	// settings (enabling O(1) exact-fit verification on large homogeneous pools).
+	uniformMu    sync.Mutex
+	uniformPlain map[string]bool
+}
+
+func (ix *strictIndex) isUniformPlainBucket(key string) bool {
+	pos := ix.byPath[key]
+	if len(pos) <= 16 {
+		return false
+	}
+	ix.uniformMu.Lock()
+	if v, ok := ix.uniformPlain[key]; ok {
+		ix.uniformMu.Unlock()
+		return v
+	}
+	ix.uniformMu.Unlock()
+
+	uniform := true
+	first := ix.entries[pos[0]]
+	if first == nil || first.Spec.HTTPReq == nil || len(first.Noise) > 0 || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
+		isOpenAtStop(first) || isExpectContinueRefused(first) || first.Spec.Metadata[models.BootEpochMetadataKey] != "" {
+		uniform = false
+	}
+	if uniform {
+		for _, p := range pos[1:] {
+			m := ix.entries[p]
+			if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
+				isOpenAtStop(m) || isExpectContinueRefused(m) || m.Spec.Metadata[models.BootEpochMetadataKey] != "" ||
+				m.TestModeInfo.Consume != first.TestModeInfo.Consume || m.TestModeInfo.Lifetime != first.TestModeInfo.Lifetime ||
+				!sameRecordedHTTPPlainRequest(first, m) {
+				uniform = false
+				break
+			}
+		}
+	}
+	ix.uniformMu.Lock()
+	if ix.uniformPlain == nil {
+		ix.uniformPlain = make(map[string]bool)
+	}
+	ix.uniformPlain[key] = uniform
+	ix.uniformMu.Unlock()
+	return uniform
+}
+
+func (ix *strictIndex) getFastCursor(stamp uint64, key string) int {
+	if stamp == 0 {
+		return 0
+	}
+	ix.fastCursorMu.Lock()
+	defer ix.fastCursorMu.Unlock()
+	if ix.fastCursorStamp != stamp {
+		ix.fastCursorStamp = stamp
+		clear(ix.fastCursors)
+		return 0
+	}
+	return ix.fastCursors[key]
+}
+
+func (ix *strictIndex) advanceFastCursor(stamp uint64, key string, next int) {
+	if next <= 0 || stamp == 0 {
+		return
+	}
+	ix.fastCursorMu.Lock()
+	defer ix.fastCursorMu.Unlock()
+	if ix.fastCursorStamp != stamp {
+		ix.fastCursorStamp = stamp
+		clear(ix.fastCursors)
+	}
+	if ix.fastCursors == nil {
+		ix.fastCursors = make(map[string]int)
+	}
+	if next > ix.fastCursors[key] {
+		ix.fastCursors[key] = next
+	}
 }
 
 // strictIndexBuilds counts the strict indexes built, and strictVisits the
@@ -59,6 +144,14 @@ var (
 	strictIndexBuilds atomic.Int64
 	strictVisits      atomic.Int64
 )
+
+// StrictIndexBuildCount returns the monotonic count of strict index builds
+// (read-only instrumentation for verifying no per-consume index rebuilds).
+func StrictIndexBuildCount() int64 { return strictIndexBuilds.Load() }
+
+// StrictBodyFilingCount returns the monotonic count of strict body-bucket
+// filings (read-only instrumentation for verifying no per-consume refilings).
+func StrictBodyFilingCount() int64 { return strictBodyFilings.Load() }
 
 // buildStrictIndex files the strict pool of the reads perTest and session.
 func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise) *strictIndex {
@@ -91,18 +184,28 @@ func buildStrictIndex(gen uint64, perTest, session []*models.Mock, n strictNoise
 }
 
 // positions are the entries a call of the sieve's method and masked path may
-// be (strictSieve.mayBe), in the pool's order: of its bucket, where the call's
-// body has a print (body, livePrint), only the recordings of that print and
-// those whose body does not compare plainly (plainPrint).
-func (ix *strictIndex) positions(ctx context.Context, s strictSieve, body uint64, printed bool) ([]int, error) {
+// be (strictSieve.mayBe), in the pool's order: of its bucket, when the bucket
+// has more than one recording and livePrintFn returns a print (livePrint),
+// only the recordings of that print, matching masked groups
+// (strictMaskedPrint), and those whose body does not compare plainly.
+func (ix *strictIndex) positions(ctx context.Context, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool)) ([]int, error) {
 	key := s.method + " " + s.masked
 	exact, wild := ix.byPath[key], ix.wild[s.method]
-	if printed && len(exact) > 0 {
-		b, err := ix.bodies.file(ctx, key, exact, func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) })
-		if err != nil {
-			return nil, err
+	if len(exact) > 1 {
+		if body, printed := livePrintFn(); printed {
+			b, err := ix.bodies.fileMasked(ctx, key, exact,
+				func(p int) (uint64, bool) { return plainPrint(ix.entries[p]) },
+				func(p int, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
+					return strictMaskedPrint(ix.entries[p], cache)
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			exact = b.ofMasked(body, func(mask *bodyNoiseMask) (uint64, bool) {
+				return streamBodyPrintMasked(liveBody, mask)
+			})
 		}
-		exact = b.of(body)
 	}
 	if len(wild) == 0 {
 		return exact, nil
@@ -138,23 +241,26 @@ type strictIndexes struct {
 // ownedVars are the test's unanswered ones that declare variables
 // (strictIndex.vars). gen is the staging generation the read is of.
 type strictLook struct {
-	ix        *strictIndex
-	shared    bool
-	owned     []*models.Mock
-	ownedVars []*models.Mock
-	gen       uint64
+	ix          *strictIndex
+	shared      bool
+	singleOwned *models.Mock
+	owned       []*models.Mock
+	ownedVars   []*models.Mock
+	ownedIx     *strictOwned
+	ownedAll    []*models.Mock
+	gen         uint64
 }
 
 // of is the strict pass's indexed read of what db reads now, for base, for a
-// call of the sieve's method and path whose body has the print body where
-// printed (livePrint), or false where the call reads the store instead
-// (learnIndexes.of's rule). err is ctx's, where it ends while the test's own
-// recordings are filed by their bodies.
-func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n strictNoise, s strictSieve, body uint64, printed bool) (strictLook, bool, error) {
+// call of the sieve's method and path whose body print is computed lazily by
+// livePrintFn (livePrint) when needed, or false where the call reads the store
+// instead (learnIndexes.of's rule). err is ctx's, where it ends while the
+// test's own recordings are filed by their bodies.
+func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb, n strictNoise, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool)) (strictLook, bool, error) {
 	url := urlNoiseKey(n.url)
 	if sr, ok := db.(integrations.SharedReads); ok {
 		var perTest, session []*models.Mock
-		ix, key, ok := x.shared.sharedOf(base, db, url, func() error {
+		ix, key, ok := x.shared.sharedOf(ctx, base, db, url, func() error {
 			var ok bool
 			if perTest, session, ok = sr.SharedMocks(); !ok {
 				return errNoSharedReads
@@ -164,11 +270,14 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			return buildStrictIndex(key.gen, perTest, session, n)
 		})
 		if ok {
-			own, view, owned, ok := x.owned.of(base, sr, url, func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
+			own, view, owned, ok := x.owned.of(ctx, base, sr, url, func(owned []*models.Mock) *strictOwned { return buildStrictOwned(owned, n) })
 			if !ok {
+				if err := ctx.Err(); err != nil {
+					return strictLook{}, false, err
+				}
 				return strictLook{}, false, nil
 			}
-			at, err := own.atBody(ctx, s, owned, body, printed)
+			at, err := own.atBody(ctx, s, owned, liveBody, livePrintFn)
 			if err != nil {
 				return strictLook{}, false, err
 			}
@@ -176,19 +285,30 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 			if !ok {
 				return strictLook{}, false, nil
 			}
-			look := strictLook{ix: ix, shared: true, gen: gen}
-			for _, p := range live {
-				if m := owned[p]; hasVariables(m) {
-					look.ownedVars = append(look.ownedVars, m)
+			look := strictLook{ix: ix, shared: true, ownedIx: own, ownedAll: owned, gen: gen}
+			if len(live) == 1 {
+				if m := owned[live[0]]; hasVariables(m) {
+					look.ownedVars = []*models.Mock{m}
 				} else {
-					look.owned = append(look.owned, m)
+					look.singleOwned = m
+				}
+			} else {
+				for _, p := range live {
+					if m := owned[p]; hasVariables(m) {
+						look.ownedVars = append(look.ownedVars, m)
+					} else {
+						look.owned = append(look.owned, m)
+					}
 				}
 			}
 			return look, true, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return strictLook{}, false, err
+		}
 	}
 	var perTest, session []*models.Mock
-	ix, ok := x.genIndexes.of(base, db, url, func() error {
+	ix, ok := x.genIndexes.of(ctx, base, db, url, func() error {
 		var err error
 		perTest, session, _, err = strictPool(db)
 		return err
@@ -196,6 +316,9 @@ func (x *strictIndexes) of(ctx context.Context, base, db integrations.MockMemDb,
 		return buildStrictIndex(key.gen, perTest, session, n)
 	})
 	if !ok {
+		if err := ctx.Err(); err != nil {
+			return strictLook{}, false, err
+		}
 		return strictLook{}, false, nil
 	}
 	return strictLook{ix: ix, gen: ix.gen}, true, nil
@@ -234,18 +357,35 @@ func (l strictLook) variables(mockSpent func(string) bool, spent func(*models.Mo
 // of an open test's shared part the pool is the per-test read (the test's
 // unanswered recordings, then the tier's shared part) then the session read
 // (the test's unanswered recordings, then the tier's shared part less those).
-// body and printed are the call's body's print (livePrint).
-func (l strictLook) candidates(ctx context.Context, s strictSieve, body uint64, printed bool, mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, error) {
-	ps, err := l.ix.positions(ctx, s, body, printed)
+// livePrintFn lazily computes the call's body print (livePrint) when needed.
+func (l strictLook) candidates(ctx context.Context, s strictSieve, liveBody []byte, livePrintFn func() (uint64, bool), mockSpent func(string) bool, spent func(*models.Mock) bool) ([]*models.Mock, bool, error) {
+	ps, err := l.ix.positions(ctx, s, liveBody, livePrintFn)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	if l.shared && l.singleOwned != nil && len(ps) == 0 {
+		if spent(l.singleOwned) {
+			return nil, true, nil
+		}
+		return []*models.Mock{l.singleOwned, l.singleOwned}, false, nil
+	}
+	spentSeen := false
 	var owned []*models.Mock
 	if l.shared {
 		// l.owned is the test's own the call may be already (strictOwned.at).
-		for _, m := range l.owned {
-			if !spent(m) {
-				owned = append(owned, m)
+		if l.singleOwned != nil {
+			if spent(l.singleOwned) {
+				spentSeen = true
+			} else {
+				owned = []*models.Mock{l.singleOwned}
+			}
+		} else {
+			for _, m := range l.owned {
+				if spent(m) {
+					spentSeen = true
+				} else {
+					owned = append(owned, m)
+				}
 			}
 		}
 	}
@@ -256,12 +396,13 @@ func (l strictLook) candidates(ctx context.Context, s strictSieve, body uint64, 
 		for ; i < len(ps) && (ps[i] < l.ix.split) == perTest; i++ {
 			m := l.ix.entries[ps[i]]
 			if mockSpent(m.Name) || spent(m) {
+				spentSeen = true
 				continue
 			}
 			out = append(out, m)
 		}
 	}
-	return out, nil
+	return out, spentSeen, nil
 }
 
 // spentReaderOf is db's account of the recordings a test kept for its
@@ -323,16 +464,57 @@ func storeReads(db integrations.MockMemDb) (perTest, session, combined []*models
 // recordings the variable pass read, are compared with those of a read while
 // the generation holds, and a difference panics.
 func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (served *models.Mock, retry bool, err error) {
+	var end func()
+	defer func() {
+		if end != nil {
+			end()
+		}
+	}()
+	_, served, retry, _, _, err = h.strictIndexedAdmit(ctx, input, db, base, n, headerNoise, userBodyNoise, urlNoise, statefulMocks, false, &end)
+	return served, retry, err
+}
+
+func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base integrations.MockMemDb, n strictNoise, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks, mayAdmit bool, endTurn *func()) (outCtx context.Context, served *models.Mock, retry bool, noFitsGen uint64, noConsumedGen uint64, err error) {
+	outCtx = ctx
 	owner, tells := db.(integrations.TestOwner)
 	if !tells {
-		return nil, false, nil
+		return outCtx, nil, false, 0, 0, nil
+	}
+	hasTurn := func() bool { return endTurn != nil && *endTurn != nil }
+	setTurn := func(turn context.Context, end func()) {
+		ctx, outCtx = turn, turn
+		if endTurn != nil {
+			*endTurn = end
+		}
+	}
+	if mayAdmit && !hasTurn() && int64(len(input.body)) > heavyCallBytes {
+		turn, end, aErr := admit(ctx, input.client, int64(len(input.body)))
+		if aErr != nil {
+			return outCtx, nil, false, 0, 0, aErr
+		}
+		setTurn(turn, end)
 	}
 	scope := readVarScope(db)
 	sieve := newStrictSieve(input, n)
-	body, printed := livePrint(db, n, input.body)
-	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, body, printed)
+	envActive := envrewrite.Active(ctx)
+	var (
+		printComputed bool
+		printSum      uint64
+		printOK       bool
+	)
+	livePrintFn := func() (uint64, bool) {
+		if envActive {
+			return 0, false
+		}
+		if !printComputed {
+			printSum, printOK = livePrint(db, n, input.body)
+			printComputed = true
+		}
+		return printSum, printOK
+	}
+	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, input.body, livePrintFn)
 	if err != nil || !ok {
-		return nil, false, err
+		return outCtx, nil, false, 0, 0, err
 	}
 	own := owner.OwnedByOpenTest
 	ctx = context.WithValue(ctx, ownedKey{}, own)
@@ -340,16 +522,25 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 	withVars := look.variables(mockSpent, spent)
 	if h.verifying() {
 		if err := verifyIndexedVariables(db, look.gen, withVars); err != nil {
-			return nil, false, err
+			return outCtx, nil, false, 0, 0, err
 		}
 	}
 	if len(withVars) > 0 {
+		if mayAdmit && !hasTurn() {
+			if weight := int64(len(input.body)) + recordedBytes(withVars, models.Method(input.method)); weight > heavyCallBytes {
+				turn, end, aErr := admit(ctx, input.client, weight)
+				if aErr != nil {
+					return outCtx, nil, false, 0, 0, aErr
+				}
+				setTurn(turn, end)
+			}
+		}
 		// A recording that fits the call but whose variables do not hold
 		// (the pass's problem) leaves the call to the strict pass alone, as
 		// exactOnly does after a read: the bucket below is that comparison.
 		hits, _, err := h.variablePass(ctx, input, withVars, scope, headerNoise, userBodyNoise, urlNoise)
 		if err != nil {
-			return nil, false, err
+			return outCtx, nil, false, 0, 0, err
 		}
 		if len(hits) > 0 {
 			if hasURLRedaction() {
@@ -358,12 +549,18 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 				if varMinSlots > 0 {
 					// Fall back to whole-pool variableStage so lower-slot plain
 					// mocks can preempt and ambiguous redacted hits fail closed.
-					return nil, false, nil
+					return outCtx, nil, false, 0, 0, nil
 				}
 			}
-			hit, commitCursor, answered := h.pickHit(hits, own, db, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
+			liveDest := liveDestination(ctx, input)
+			hits, rollbackLogin, emitLoginNotice := h.rankLoginHeaderVarHits(ctx, input, liveDest, hits, db, n)
+			baseMember := h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise)
+			hit, commitCursor, answered := h.pickRankedVarHit(hits, own, db, statefulMocks, n, baseMember)
 			if answered != nil {
-				return nil, false, nil
+				if rollbackLogin != nil {
+					rollbackLogin()
+				}
+				return outCtx, nil, false, 0, 0, nil
 			}
 			// The indexed look read no pool: the debug line of a bind
 			// reads the store's (storePlaces).
@@ -371,42 +568,239 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 				return storePlaces(db, hit.mock, input.url.EscapedPath())
 			})
 			if err != nil || retry || problem != nil {
-				return nil, retry, err
+				if rollbackLogin != nil {
+					rollbackLogin()
+				}
+				return outCtx, nil, retry, 0, 0, err
 			}
 			if commitCursor != nil {
 				commitCursor()
 			}
-			return served, false, nil
+			if emitLoginNotice != nil {
+				emitLoginNotice(served)
+			}
+			return outCtx, served, false, 0, 0, nil
 		}
 	}
 	live := liveDestination(ctx, input)
-	cands, err := look.candidates(ctx, sieve, body, printed, mockSpent, spent)
+	cands, spentSeen, err := look.candidates(ctx, sieve, input.body, livePrintFn, mockSpent, spent)
 	if err != nil {
-		return nil, false, err
+		return outCtx, nil, false, 0, 0, err
+	}
+	if mayAdmit && !hasTurn() && len(cands) > 0 {
+		if weight := int64(len(input.body)) + recordedBytes(cands, models.Method(input.method)); weight > heavyCallBytes {
+			turn, end, aErr := admit(ctx, input.client, weight)
+			if aErr != nil {
+				return outCtx, nil, false, 0, 0, aErr
+			}
+			setTurn(turn, end)
+		}
 	}
 	strictVisits.Add(int64(len(cands)))
 	var fits []*models.Mock
+	const largeStreamPruneBytes = 64 << 10
+	verifying := h.verifying()
+	var (
+		firstFit     *models.Mock
+		firstFitOwn  bool
+		firstFitSame bool
+		firstFitCan  bool
+		uniformHit   bool
+	)
+	if !verifying && !envActive && n.absent == nil && n.absentNames == nil && (own == nil || look.shared) &&
+		len(cands) > 16 && len(look.owned) == 0 && look.singleOwned == nil && len(look.ix.wild[sieve.method]) == 0 &&
+		look.ix.isUniformPlainBucket(sieve.method+" "+sieve.masked) {
+		if strictFitsMock(ctx, input, live, cands[0], n) {
+			fits = cands
+			uniformHit = true
+		}
+		cands = nil
+	}
+	if !verifying && !envActive && len(cands) > 16 && !n.body.Empty() && len(input.body) > 0 {
+		if userMask, _, bareKeys, maskOK := buildUserBodyNoiseMask(n); maskOK && userMask != nil && jsonBodyFlatExactKeys(input.body, bareKeys) {
+			if liveMaskedSum, liveOK := streamBodyPrintMasked(input.body, userMask); liveOK {
+				filtered := cands[:0]
+				for _, m := range cands {
+					r := m.Spec.HTTPReq
+					if r != nil && !r.BodyUndecoded && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && !bodyClock(m.Spec.Clocks) {
+						mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
+						if mt != "application/x-www-form-urlencoded" && !strings.HasPrefix(mt, "multipart/") {
+							recBytes := recordedBody(r)
+							if jsonBodyFlatExactKeys(recBytes, bareKeys) {
+								if rSum, rOK := streamBodyPrintMasked(recBytes, userMask); rOK && rSum != liveMaskedSum {
+									continue
+								}
+							}
+						}
+					}
+					filtered = append(filtered, m)
+				}
+				cands = filtered
+			}
+		}
+	}
 	for _, m := range cands {
 		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
+			return outCtx, nil, false, 0, 0, ctx.Err()
 		}
-		if len(strictDiff(ctx, input, live, m, n)) == 0 {
+		// Fast dedup: when we already found an open-test-owned non-cursor fit
+		// firstFit and a later candidate is also owned by the open test with
+		// the exact same destination, URL, body, and headers (with no extra
+		// noise/clocks), it has identical rank and a later index so it can
+		// never outrank firstFit in strictServeFits (never runs for unowned
+		// candidates, preserving preferLatestStartupBoot).
+		if firstFitCan && firstFitOwn && m != nil && m.Spec.HTTPReq != nil &&
+			m.TestModeInfo.Consume != models.ConsumeCursorSaturate &&
+			len(m.Noise) == 0 && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
+			own != nil && own(m) &&
+			sameRecordedHTTPPlainRequest(firstFit, m) {
+			continue
+		}
+		// On a large body or multi-entry same-route bucket where raw bytes
+		// differ, skip full JSON DOM decoding when cached canonical streaming
+		// body prints already prove the bodies cannot match (no noise, clocks,
+		// redaction, or envrewrite).
+		if !envActive && (len(input.body) >= largeStreamPruneBytes || len(cands) > 16) && len(input.body) > 0 && m.Spec.HTTPReq != nil && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
+			if bSum, ok := livePrintFn(); ok {
+				if rSum, rOK := plainPrint(m); rOK && rSum != bSum {
+					continue
+				}
+				if mask, rSum, rOK := strictMaskedPrint(m, nil); rOK {
+					if mask == nil {
+						if rSum != bSum {
+							continue
+						}
+					} else if mSum, mOK := streamBodyPrintMasked(input.body, mask); mOK && mSum != rSum {
+						continue
+					}
+				}
+			}
+		}
+		if strictFitsMock(ctx, input, live, m, n) {
 			fits = append(fits, m)
+			if !verifying && firstFit == nil && m != nil && m.Spec.HTTPReq != nil {
+				firstFit = m
+				firstFitOwn = own != nil && own(m)
+				firstFitSame = sameDestination(live, recordedDestination(m))
+				firstFitCan = firstFitOwn && m.TestModeInfo.Consume != models.ConsumeCursorSaturate &&
+					len(m.Noise) == 0 && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
+					(!hasURLRedaction() || len(m.Noise) == 0)
+				// Unbeatable fit: open test's own, same host, non-cursor, and
+				// bidirectional exact header match (no missing, changed, or
+				// extra live headers including login/non-meaning headers) ->
+				// no later candidate can outrank firstFit.
+				if firstFitCan && firstFitSame && outsideRawRequestExact(input, m) && headersExactBidirectional(input.header, m.Spec.HTTPReq.Header, n) {
+					break
+				}
+			}
 		}
 	}
 	if h.verifying() {
 		if err := verifyStrictIndexed(ctx, input, live, db, look.gen, fits, n); err != nil {
-			return nil, false, err
+			return outCtx, nil, false, 0, 0, err
 		}
 	}
 	if len(fits) == 0 {
-		return nil, false, nil
+		if !verifying && !isDryMatch(ctx) && !envActive && !n.noiseStrict && (n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled()) && len(withVars) == 0 {
+			if dynServed, dynRetry, dynErr := h.strictIndexedDynamicOrBinaryFast(ctx, input, live, db, look, sieve, own, n, statefulMocks, mockSpent, spent); dynErr != nil {
+				return outCtx, nil, false, 0, 0, dynErr
+			} else if dynRetry {
+				return outCtx, nil, true, 0, 0, nil
+			} else if dynServed != nil {
+				return outCtx, dynServed, false, 0, 0, nil
+			}
+		}
+		if len(withVars) == 0 && !envActive && integrations.KeptGeneration(look.gen) {
+			noFitsGen = look.gen
+			if !look.shared && !spentSeen {
+				noConsumedGen = look.gen
+			}
+		}
+		return outCtx, nil, false, noFitsGen, noConsumedGen, nil
 	}
-	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, db, n, statefulMocks)
+	if n.noiseEngine != nil && !hasExactHostAndLoginFit(fits, input, live, n) {
+		// Under --mock-noise-detection, a previously learned reusable session mock
+		// for another user or host can satisfy strictFitsMock while the live
+		// caller's own unlearned recording needs noise detection. Fall through to
+		// strictServeKnown so same-host / exact-login noise-detect fits outrank it.
+		return outCtx, nil, false, 0, 0, nil
+	}
+	served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, fits, own, db, n, statefulMocks, uniformHit)
 	if answered != nil {
-		return nil, false, err
+		return outCtx, nil, false, 0, 0, err
 	}
-	return served, retry, err
+	return outCtx, served, retry, 0, 0, err
+}
+
+// sameRecordedHTTPPlainRequest reports whether a and b have identical
+// destination, method, URL, body bytes, and header map entries (zero
+// allocations).
+func sameRecordedHTTPPlainRequest(a, b *models.Mock) bool {
+	if a == b {
+		return true
+	}
+	if !sameDestination(recordedDestination(a), recordedDestination(b)) {
+		return false
+	}
+	ra, rb := a.Spec.HTTPReq, b.Spec.HTTPReq
+	if ra == nil || rb == nil || ra.Method != rb.Method || ra.URL != rb.URL {
+		return false
+	}
+	if !bytes.Equal(recordedBody(ra), recordedBody(rb)) {
+		return false
+	}
+	if len(ra.Header) != len(rb.Header) {
+		return false
+	}
+	for k, va := range ra.Header {
+		if vb, ok := rb.Header[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+// headersExactBidirectional reports whether rec and live have identical values
+// for EVERY ranking/login/meaning header in BOTH directions (no changed
+// recorded header AND no extra live header such as Authorization or X-Tenant
+// absent from rec). Zero allocations.
+func headersExactBidirectional(live nethttp.Header, rec map[string]string, n strictNoise) bool {
+	for k, rv := range rec {
+		lk := strings.ToLower(k)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || isNonRankingHeader(lk) {
+			continue
+		}
+		lvs := live.Values(k)
+		if len(lvs) != 1 || lvs[0] != rv {
+			return false
+		}
+	}
+	for k, lvs := range live {
+		lk := strings.ToLower(k)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || isNonRankingHeader(lk) {
+			continue
+		}
+		if len(lvs) != 1 {
+			return false
+		}
+		rv, ok := rec[k]
+		if !ok {
+			found := false
+			for rk, v := range rec {
+				if strings.EqualFold(rk, k) {
+					rv, found = v, true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		if rv != lvs[0] {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyIndexedVariables compares the recordings the variable pass reads for

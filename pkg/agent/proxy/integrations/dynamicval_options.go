@@ -656,7 +656,7 @@ func indexHTTPRequest(ks *dynamicval.KnownSet, req *models.HTTPReq) (bodySkipped
 			if len(raw) == 0 && req.Body != "" {
 				raw = []byte(req.Body)
 			}
-			if decoded, ok := decodeAWSChunked(raw); ok {
+			if decoded, ok := DecodeAWSChunked(raw); ok {
 				if len(decoded) > 0 {
 					ks.AddRequestTokensFromText(string(decoded))
 				}
@@ -703,10 +703,29 @@ func isAWSChunkedOnly(headers map[string]string) bool {
 	return found
 }
 
-// decodeAWSChunked strips AWS SigV4 aws-chunked payload framing
+// HasAWSChunkedEncoding reports whether the Content-Encoding header names
+// aws-chunked framing.
+func HasAWSChunkedEncoding(headers map[string]string) bool {
+	if isAWSChunkedOnly(headers) {
+		return true
+	}
+	for k, v := range headers {
+		if !strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "aws-chunked") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// DecodeAWSChunked strips AWS SigV4 aws-chunked payload framing
 // ("<hex>[;chunk-signature=...]\r\n<payload>\r\n...0[;...]\r\n[trailers]")
 // and returns the concatenated plain payload bytes.
-func decodeAWSChunked(raw []byte) ([]byte, bool) {
+func DecodeAWSChunked(raw []byte) ([]byte, bool) {
 	if len(raw) == 0 {
 		return nil, false
 	}
@@ -733,7 +752,7 @@ func decodeAWSChunked(raw []byte) ([]byte, bool) {
 		if chunkSize == 0 {
 			return out, true
 		}
-		if chunkSize > int64(len(rem))-2 {
+		if int64(len(rem)) < 2 || chunkSize > int64(len(rem))-2 {
 			return nil, false
 		}
 		if rem[chunkSize] != '\r' || rem[chunkSize+1] != '\n' {
@@ -779,7 +798,7 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 			if len(raw) == 0 && resp.Body != "" {
 				raw = []byte(resp.Body)
 			}
-			if decoded, ok := decodeAWSChunked(raw); ok {
+			if decoded, ok := DecodeAWSChunked(raw); ok {
 				if len(decoded) > 0 {
 					bodyStr := string(decoded)
 					ks.AddAnswerTokensFromText(bodyStr)

@@ -157,7 +157,7 @@ func TestTheSchemaPassLogsThePathByItsShape(t *testing.T) {
 				answered = []*models.Mock{answeredRedacting()}
 			}
 			store := answeredStore{mockMemDb: &mockMemDb{mocks: pool}, answered: answered, complete: complete}
-			if ok, _, _, err := h.match(context.Background(), in, store, nil, nil, nil, true, false, true, true, true); err != nil || ok {
+			if ok, _, _, err := h.match(withExactMatching(context.Background(), false), in, store, nil, nil, nil, true, false, true, true, true); err != nil || ok {
 				t.Fatalf("served the call (%v)", err)
 			}
 			lines := logs.FilterMessageSnippet("The url path of mock and request aren't the same").All()

@@ -107,9 +107,9 @@ type endedDb struct{ *learnDb }
 
 func (endedDb) LearnEnded() bool { return true }
 
-// Outside record's full round (the switch off, a replay, or a set whose learn
-// step ended) the learn step does not run: nothing is answered, nothing is
-// missed, and the store is untouched.
+// Outside record's full round (a replay, or a set whose learn step ended) the
+// learn step does not run: nothing is answered, nothing is missed, and the
+// store is untouched.
 func TestLearnMatchRunsOnlyInRecordsFullRound(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -117,7 +117,6 @@ func TestLearnMatchRunsOnlyInRecordsFullRound(t *testing.T) {
 		learn bool
 		ended bool
 	}{
-		{"the switch off", "0", true, false},
 		{"a replay", "1", false, false},
 		{"the learn step ended", "1", true, true},
 	} {

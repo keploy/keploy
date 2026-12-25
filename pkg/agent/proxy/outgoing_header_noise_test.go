@@ -329,10 +329,16 @@ func TestHTTP_ExcusedAbsentHeaderNames_PerTestAndBucket(t *testing.T) {
 							"requestheader": {"x-vendor-span": {}},
 						},
 					}
-					// Header IS present with a DIFFERENT value: strict mode must still reject it.
+					// Under the shared header rule, a changed non-meaning header
+					// (X-Vendor-Span) never refuses alone (serves 200), while a changed
+					// RequestMeaningHeader (Content-Type) must still refuse with 502.
+					liveMeaningDiff := "POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: text/plain\r\nX-Vendor-Span: span-recorded\r\nContent-Length: 8\r\n\r\n{\"id\":1}"
+					if code, _ := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, opts, liveMeaningDiff); code != http.StatusBadGateway {
+						t.Fatalf("strict mode must refuse changed RequestMeaningHeader Content-Type, got %d want 502", code)
+					}
 					liveReq := "POST /v1/orders HTTP/1.1\r\nHost: orders.local\r\nContent-Type: application/json\r\nX-Vendor-Span: span-different\r\nContent-Length: 8\r\n\r\n{\"id\":1}"
-					if code, _ := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, opts, liveReq); code != http.StatusBadGateway {
-						t.Fatalf("strict mode must still compare value when header is present, got %d want 502", code)
+					if code, _ := r3SendVia(t, context.Background(), httpint.New(zap.NewNop()), p, mm, opts, liveReq); code != http.StatusOK {
+						t.Fatalf("changed non-meaning header X-Vendor-Span must serve 200 under the shared header rule, got %d", code)
 					}
 				})
 			}
@@ -366,10 +372,11 @@ func TestMockManager_ReusableMockAttributionAndServedWithHeaderExcusal(t *testin
 
 	h := httpint.New(zap.NewNop())
 
-	// Test 1 (strict serve with body drift on ts): learns req_body_noise for ts,
-	// records NO header excusals.
+	// Test 1 (strict serve with matching body): records NO header excusals and
+	// ServedWithHeaderExcusal=false. (Under strict matching by default, un-noised
+	// body drift is refused rather than served.)
 	mm.SetOpenTestAbsentHeaderNames("test-strict", nil, nil, nil, nil)
-	bodyStrict := `{"ts":2,"req_id":"r1"}`
+	bodyStrict := `{"ts":1,"req_id":"r1"}`
 	reqStrict := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nX-Vendor-Span: span-1\r\nContent-Length: %d\r\n\r\n%s", len(bodyStrict), bodyStrict)
 	if code, _ := r3SendVia(t, context.Background(), h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}, reqStrict); code != http.StatusOK {
 		t.Fatalf("strict serve got %d, want 200", code)
@@ -381,15 +388,12 @@ func TestMockManager_ReusableMockAttributionAndServedWithHeaderExcusal(t *testin
 	if len(consumed1) != 1 || consumed1[0].ServedWithHeaderExcusal {
 		t.Fatalf("strict serve consumed = %+v, want 1 mock with ServedWithHeaderExcusal=false", consumed1)
 	}
-	if _, hasTS := consumed1[0].ReqBodyNoise["body.ts"]; !hasTS {
-		t.Fatalf("strict serve should have learned body.ts noise, got %+v", consumed1[0].ReqBodyNoise)
-	}
 
-	// Test 2 (excused serve on the SAME reusable mock with new body drift on req_id):
+	// Test 2 (excused serve on the SAME reusable mock with absent X-Vendor-Span):
 	// MUST attribute excusal ONLY to test-excused, set ServedWithHeaderExcusal=true,
-	// and MUST NOT learn body.req_id while keeping prior body.ts.
+	// and MUST NOT learn body.req_id.
 	mm.SetOpenTestAbsentHeaderNames("test-excused", nil, nil, nil, []string{"x-vendor-span"})
-	bodyExcused := `{"ts":2,"req_id":"r2"}`
+	bodyExcused := `{"ts":1,"req_id":"r1"}`
 	reqExcused := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(bodyExcused), bodyExcused)
 	if code, _ := r3SendVia(t, context.Background(), h, p, mm, models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}, reqExcused); code != http.StatusOK {
 		t.Fatalf("excused serve got %d, want 200", code)
@@ -405,9 +409,6 @@ func TestMockManager_ReusableMockAttributionAndServedWithHeaderExcusal(t *testin
 	}
 	if _, learnedReqID := consumed2[0].ReqBodyNoise["body.req_id"]; learnedReqID {
 		t.Fatalf("ServedWithHeaderExcusal must stop req_body_noise learning, but body.req_id was learned: %+v", consumed2[0].ReqBodyNoise)
-	}
-	if _, keptTS := consumed2[0].ReqBodyNoise["body.ts"]; !keptTS {
-		t.Fatalf("prior strict serve's body.ts should be preserved, got %+v", consumed2[0].ReqBodyNoise)
 	}
 
 	// Test 3 (strict serve again on the SAME reusable mock): must NOT inherit test-excused's attribution.
@@ -616,7 +617,15 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		opts := models.OutgoingOptions{DisableAutoHeaderNoise: true, MockNoiseDetection: true}
 
 		mm.SetOpenTestAbsentHeaderNames("test-excused", nil, nil, nil, []string{"x-vendor-span"})
-		b := `{"ts":1,"req_id":"r2","tag":"alpha"}`
+		// Under strict matching by default, un-noised body drift is refused (502)
+		// and teaches no noise; an excused serve with matching body serves 200
+		// and also teaches no req_body_noise.
+		bDrift := `{"ts":1,"req_id":"r1","tag":"beta"}`
+		reqDrift := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(bDrift), bDrift)
+		if code, _ := r3SendVia(t, context.Background(), h, p, db, opts, reqDrift); code != http.StatusBadGateway {
+			t.Fatalf("un-noised body drift must be refused 502 under strict matching, got %d", code)
+		}
+		b := `{"ts":1,"req_id":"r1","tag":"alpha"}`
 		req := fmt.Sprintf("POST /v1/cfg HTTP/1.1\r\nHost: cfg.local\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(b), b)
 		if code, _ := r3SendVia(t, context.Background(), h, p, db, opts, req); code != http.StatusOK {
 			t.Fatalf("excused serve got %d, want 200", code)
@@ -651,6 +660,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
 
@@ -667,6 +677,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
 
@@ -686,6 +697,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
 
@@ -706,6 +718,7 @@ func TestHTTP_ExcusedServeTeachesTheRecordingNoNoise(t *testing.T) {
 		p := startedDrainProxy(t, 10)
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
 		p.setMockManager(mm)
 		t.Cleanup(func() { p.setMockManager(nil) })
 

@@ -1,0 +1,388 @@
+package http
+
+import (
+	nethttp "net/http"
+	"strings"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+// v31323FlakyPresence caches models.FlakyPresenceExcusedHeaderNoise once at
+// startup so per-call header comparison incurs zero map allocations when
+// checking missing recorded headers under the v3.13.23 rule.
+var v31323FlakyPresence = func() map[string]bool {
+	raw := models.FlakyPresenceExcusedHeaderNoise()
+	out := make(map[string]bool, len(raw))
+	for k := range raw {
+		out[strings.ToLower(k)] = true
+	}
+	return out
+}()
+
+// nonRankingChangedHeaders excludes trace/observability and RFC 9110
+// hop-by-hop headers from ChangedValueCount so a flipping sampling flag or
+// connection header never reorders a polling test (matching pkg/models
+// HeaderRankCandidate contract).
+func isNonRankingHeader(lk string) bool {
+	if v31323FlakyPresence[lk] {
+		return true
+	}
+	switch lk {
+	case "newrelic", "sw8",
+		"connection", "keep-alive", "proxy-connection",
+		"transfer-encoding", "te", "trailer", "upgrade":
+		return true
+	default:
+		return false
+	}
+}
+
+// singleFitNoHeaderRankWork reports whether a single-fit call has zero login
+// headers and zero changed/extra non-meaning headers (zero allocations).
+func singleFitNoHeaderRankWork(live nethttp.Header, rec map[string]string, n strictNoise) bool {
+	for hk, rv := range rec {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		if models.IsRequestLoginHeader(lk) {
+			return false
+		}
+		lvs := live.Values(hk)
+		if len(lvs) != 1 || lvs[0] != rv {
+			return false
+		}
+	}
+	for hk := range live {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		if models.IsRequestLoginHeader(lk) {
+			return false
+		}
+		if _, exact := rec[hk]; exact {
+			continue
+		}
+		if !outsideHasHeaderKeyCI(rec, lk) {
+			return false
+		}
+	}
+	return true
+}
+
+// buildLiveHeaderLower lowercases input.header once per call so ranking over N
+// candidate recordings never rescans or sorts live headers inside the loop.
+func buildLiveHeaderLower(hdr nethttp.Header) map[string]string {
+	if len(hdr) == 0 {
+		return nil
+	}
+	// Fast path: most HTTP requests have unique header keys.
+	out := make(map[string]string, len(hdr))
+	var multi map[string][]string
+	for k, vs := range hdr {
+		lk := strings.ToLower(k)
+		if _, exists := out[lk]; exists {
+			if multi == nil {
+				multi = make(map[string][]string, 2)
+			}
+			if _, ok := multi[lk]; !ok {
+				multi[lk] = []string{out[lk]}
+			}
+			multi[lk] = append(multi[lk], vs...)
+			continue
+		}
+		if len(vs) == 1 {
+			out[lk] = vs[0]
+		} else {
+			out[lk] = strings.Join(vs, ",")
+		}
+	}
+	for lk, vs := range multi {
+		out[lk] = strings.Join(vs, ",")
+	}
+	return out
+}
+
+// strictDestinationDiff returns only blocking container-identity diffs; a
+// changed host or port alone never refuses a call (it ranks candidates and
+// emits a one-per-set "host" notice instead).
+func strictDestinationDiff(live destination, m *models.Mock) []models.MockFieldDiff {
+	diffs := destinationDiff(live, m)
+	if len(diffs) == 0 {
+		return nil
+	}
+	var blocking []models.MockFieldDiff
+	for _, d := range diffs {
+		if d.Path == "host" {
+			continue
+		}
+		blocking = append(blocking, d)
+	}
+	return blocking
+}
+
+func headerRankCandidateFor(live destination, liveH map[string]string, m *models.Mock, own bool, n strictNoise) models.HeaderRankCandidate {
+	c := models.HeaderRankCandidate{
+		OwnedByOpenTest: own,
+		HostChanged:     !sameDestination(live, recordedDestination(m)),
+	}
+	if m == nil || m.Spec.HTTPReq == nil {
+		return c
+	}
+	recHdr := m.Spec.HTTPReq.Header
+	hasExemptMeta := len(m.Spec.Variables) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || mockMadeWithPIIMasking(m)
+	var k strictKnown
+	var kInit bool
+	ensureKnown := func() strictKnown {
+		if !kInit {
+			k = newStrictKnown(m, n, nil)
+			kInit = true
+		}
+		return k
+	}
+	matchedLiveKeys := 0
+	for hk, rv := range recHdr {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		lv, inLive := liveH[lk]
+		if !inLive {
+			continue
+		}
+		matchedLiveKeys++
+		if models.IsRequestLoginHeader(lk) {
+			exempt := len(n.headerPats[lk]) > 0
+			if !exempt && (hasExemptMeta || lk == "authorization" || strings.Contains(rv, "[REDACTED]") || authid.IsMasked(rv)) {
+				exempt = isLoginHeaderExempt(m, ensureKnown(), lk, rv, n)
+			}
+			if !exempt {
+				if rv == lv {
+					c.LoginExact = append(c.LoginExact, models.HeaderLoginDiff{Header: lk, Recorded: rv, Live: lv})
+				} else {
+					c.LoginDiffs = append(c.LoginDiffs, models.HeaderLoginDiff{Header: lk, Recorded: rv, Live: lv})
+				}
+				continue
+			}
+		}
+		if rv != lv {
+			c.ChangedValueCount++
+		}
+	}
+	// Count extra non-meaning live headers absent from recording for ranking
+	// so exact header sets still outrank candidates missing a live header.
+	if len(liveH) > matchedLiveKeys {
+		for lk := range liveH {
+			if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || isNonRankingHeader(lk) || models.IsRequestMeaningHeader(lk) {
+				continue
+			}
+			if !hasHeaderKeyCI(recHdr, lk) {
+				c.ChangedValueCount++
+			}
+		}
+	}
+	return c
+}
+
+func hasHeaderKeyCI(m map[string]string, lower string) bool {
+	if _, ok := m[lower]; ok {
+		return true
+	}
+	for k := range m {
+		if strings.ToLower(k) == lower {
+			return true
+		}
+	}
+	return false
+}
+
+// rankHeaderFits orders fits using the shared pkg/models header-ranking rule:
+// open test's recordings first -> equal header values & host first -> paired
+// login token as preference (never a wall) -> fewer changed headers ->
+// recorded order.
+func (h *HTTP) rankHeaderFits(input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise) ([]*models.Mock, func(), func(*models.Mock)) {
+	if len(fits) == 0 {
+		return fits, nil, nil
+	}
+	// Zero-allocation fast path for single-fit exact matches (no host change,
+	// no login headers, no changed/extra non-meaning headers): avoids
+	// allocating buildLiveHeaderLower and emitChangedHeadersOnce closure on
+	// every single-fit strict call.
+	if len(fits) == 1 && fits[0] != nil && fits[0].Spec.HTTPReq != nil &&
+		sameDestination(live, recordedDestination(fits[0])) &&
+		singleFitNoHeaderRankWork(input.header, fits[0].Spec.HTTPReq.Header, n) {
+		return fits, nil, nil
+	}
+	liveH := buildLiveHeaderLower(input.header)
+	pairs := h.headerPreferencePairsFor(mockDb)
+	scope := live.host
+	if scope == "" {
+		scope = liveHost(input)
+	}
+	isOwned := func(m *models.Mock) bool {
+		return own != nil && own(m)
+	}
+
+	// Fast path: single fit or non-stateful exact-match first fit in open test.
+	if len(fits) == 1 {
+		c0 := headerRankCandidateFor(live, liveH, fits[0], isOwned(fits[0]), n)
+		var rb func()
+		if pairs != nil && (len(c0.LoginExact) > 0 || len(c0.LoginDiffs) > 0) {
+			_, rb = pairs.RankHeaderCandidates(scope, []models.HeaderRankCandidate{c0})
+		}
+		return fits, rb, func(served *models.Mock) {
+			h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
+		}
+	}
+	if fits[0].TestModeInfo.Consume != models.ConsumeCursorSaturate && (own == nil || isOwned(fits[0])) {
+		c0 := headerRankCandidateFor(live, liveH, fits[0], isOwned(fits[0]), n)
+		liveHasLogin := false
+		for lk := range liveH {
+			if models.IsRequestLoginHeader(lk) {
+				liveHasLogin = true
+				break
+			}
+		}
+		if !c0.HostChanged && c0.ChangedValueCount == 0 && len(c0.LoginDiffs) == 0 && (!liveHasLogin || len(c0.LoginExact) > 0) {
+			var rb func()
+			if pairs != nil && len(c0.LoginExact) > 0 {
+				_, rb = pairs.RankHeaderCandidates(scope, []models.HeaderRankCandidate{c0})
+			}
+			return fits, rb, func(served *models.Mock) {
+				h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
+			}
+		}
+		// Fast path for repeated identical requests with a renewed, already-
+		// paired login token (e.g. 200 identical GETs with Authorization):
+		// when fits[0] is owned, same host, zero other changed headers, and
+		// already paired, and no later candidate carries an exact login match
+		// (checked without per-candidate allocations), fits[0] already wins.
+		if !c0.HostChanged && c0.ChangedValueCount == 0 && len(c0.LoginDiffs) > 0 && pairs != nil && pairs.AllPaired(scope, c0.LoginDiffs) && !anyFitHasExactLogin(fits[1:], liveH) {
+			return fits, nil, func(served *models.Mock) {
+				h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
+			}
+		}
+	}
+
+	cands := make([]models.HeaderRankCandidate, len(fits))
+	for i, m := range fits {
+		cands[i] = headerRankCandidateFor(live, liveH, m, isOwned(m), n)
+	}
+	order, rb := pairs.RankHeaderCandidates(scope, cands)
+	if len(order) == 0 {
+		return fits, rb, func(served *models.Mock) {
+			h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
+		}
+	}
+	ranked := make([]*models.Mock, len(order))
+	for i, idx := range order {
+		ranked[i] = fits[idx]
+	}
+	return ranked, rb, func(served *models.Mock) {
+		h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
+	}
+}
+
+// rankHeaderVarHits applies the exact same shared header-ranking rule to
+// variable-pass hits.
+func (h *HTTP) rankHeaderVarHits(input *req, live destination, hits []*varHit, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise) ([]*varHit, func(), func(*models.Mock)) {
+	if len(hits) == 0 {
+		return hits, nil, nil
+	}
+	mocks := make([]*models.Mock, len(hits))
+	byMock := make(map[*models.Mock]*varHit, len(hits))
+	for i, hit := range hits {
+		mocks[i] = hit.mock
+		byMock[hit.mock] = hit
+	}
+	rankedMocks, rb, emitNotice := h.rankHeaderFits(input, live, mocks, own, mockDb, n)
+	out := make([]*varHit, 0, len(rankedMocks))
+	for _, m := range rankedMocks {
+		if hit, ok := byMock[m]; ok {
+			out = append(out, hit)
+		}
+	}
+	if len(out) == 0 {
+		return hits, rb, emitNotice
+	}
+	return out, rb, emitNotice
+}
+
+// emitChangedHeadersOnce logs each changed non-meaning header name (and "host"
+// if host/port changed) at most once per test set, naming ONLY the header name
+// (plus secret-free recorded/live login labels when logins differ) and NEVER
+// any raw token or header value.
+func (h *HTTP) emitChangedHeadersOnce(pairs *models.HeaderPreferencePairs, input *req, live destination, liveH map[string]string, served *models.Mock, n strictNoise) {
+	if h.Logger == nil || pairs == nil || served == nil || served.Spec.HTTPReq == nil {
+		return
+	}
+	notices := pairs.ChangedNotices()
+	if notices == nil {
+		return
+	}
+	var changed []string
+	if !sameDestination(live, recordedDestination(served)) {
+		changed = append(changed, "host")
+	}
+	recHdr := served.Spec.HTTPReq.Header
+	for hk, rv := range recHdr {
+		lk := strings.ToLower(hk)
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		if lv, inLive := liveH[lk]; inLive && rv != lv {
+			changed = append(changed, lk)
+		}
+	}
+	for lk := range liveH {
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || isNonRankingHeader(lk) || models.IsRequestMeaningHeader(lk) {
+			continue
+		}
+		if !hasHeaderKeyCI(recHdr, lk) {
+			changed = append(changed, lk)
+		}
+	}
+	cls, recLbl, liveLbl := classifyLoginForMock(input, served, n)
+	crossLogin := cls == loginOtherKnown && recLbl != "" && liveLbl != "" && recLbl != liveLbl
+	if len(changed) == 0 {
+		if crossLogin {
+			emitCrossLoginNoticeOnce(h.Logger, pairs, input, served, recLbl, liveLbl)
+		}
+		return
+	}
+	for _, name := range notices.ClaimAll(changed) {
+		if crossLogin && models.IsRequestLoginHeader(name) {
+			h.Logger.Info("http: served recording with changed header value",
+				zap.String("header", name),
+				zap.String("recorded_login", recLbl),
+				zap.String("live_login", liveLbl))
+			continue
+		}
+		h.Logger.Info("http: served recording with changed header value",
+			zap.String("header", name))
+	}
+}
+
+// anyFitHasExactLogin reports with zero allocations whether any candidate in
+// fits has an exact login-header value matching liveH.
+func anyFitHasExactLogin(fits []*models.Mock, liveH map[string]string) bool {
+	for _, m := range fits {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		for hk, rv := range m.Spec.HTTPReq.Header {
+			lk := strings.ToLower(hk)
+			if !models.IsRequestLoginHeader(lk) {
+				continue
+			}
+			if lv, ok := liveH[lk]; ok && rv == lv {
+				return true
+			}
+		}
+	}
+	return false
+}

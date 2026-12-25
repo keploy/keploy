@@ -23,11 +23,26 @@ import (
 //     without crossing HTTP/HTTPS scheme boundaries.
 //   - Matches strictly by canonical request key (exact scheme, host, method,
 //     escaped path, sorted query params, and non-flaky headers).
+func strictMissOnlyMissingNonMeaningHeaders(diag *matchDiag) bool {
+	if diag == nil || len(diag.differs) == 0 {
+		return false
+	}
+	for _, f := range diag.differs {
+		if f.diff.Kind != models.DiffKindMissingInLive || !strings.HasPrefix(f.diff.Path, "header.") {
+			return false
+		}
+		if models.IsRequestMeaningHeader(strings.TrimPrefix(f.diff.Path, "header.")) {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *HTTP) tryReadThrough(ctx context.Context, input *req, mockDb integrations.MockMemDb, diag *matchDiag, lmiss *learnMiss) (*models.Mock, bool) {
 	if input == nil || mockDb == nil {
 		return nil, false
 	}
-	if diag != nil && (diag.answered != nil || diag.variable != nil || diag.phase == models.MatchPhaseStrict) {
+	if diag != nil && (diag.answered != nil || diag.variable != nil || (diag.phase == models.MatchPhaseStrict && !strictMissOnlyMissingNonMeaningHeaders(diag))) {
 		return nil, false
 	}
 	if lmiss != nil && (lmiss.moved || lmiss.answered != nil || lmiss.closest != nil || lmiss.res.Reason != models.MissUnmockedCall) {

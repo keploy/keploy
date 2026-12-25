@@ -22,10 +22,12 @@ import (
 // every moment in the open test's window) with the replay's variable table.
 type sharedNoiseDb struct {
 	learnDb
-	table variables.Table
+	table       variables.Table
+	disarmExact bool
 }
 
 func (d *sharedNoiseDb) Variables() *variables.Table { return &d.table }
+func (d *sharedNoiseDb) ExactMatchingArmed() bool    { return !d.disarmExact }
 
 // sharedNoiseOpts are a run's options with noise in every request bucket: two
 // headers (one with a value pattern), a request-body path and a URL pattern,
@@ -201,21 +203,35 @@ func TestNoServedCallWritesTheSharedRequestNoise(t *testing.T) {
 			opts.MockNoiseDetection, opts.MockNoiseStrict = row.mockNoise, row.mockNoise
 			given := cloneNoiseConfig(opts.NoiseConfig)
 			lastRequestNoise.Store(nil)
+			lastRequestNoiseReleased.Store(nil)
 			before := requestNoiseBuilds.Load()
 			for _, sc := range scenarios {
-				db := &sharedNoiseDb{learnDb: learnDb{perTest: sc.recs(t)}}
+				db := &sharedNoiseDb{learnDb: learnDb{perTest: sc.recs(t)}, disarmExact: row.proven == "0"}
 				for i, c := range sc.calls {
 					if got := serveOne(t, h, db, opts, c.raw); got != c.want[row.name] {
 						t.Errorf("%s, call %d: answered %d, want %d", sc.name, i+1, got, c.want[row.name])
 					}
 				}
 			}
-			if builds := requestNoiseBuilds.Load() - before; builds != 1 {
-				t.Fatalf("the calls of one options value built the request noise %d times, want once", builds)
+			maxBuilds := int64(1)
+			if row.proven == "0" {
+				// Disarmed stores build once into the released slot and at most
+				// once into the exact slot during mismatch reporting.
+				maxBuilds = 2
 			}
-			got := sortedRequestNoise(lastRequestNoise.Load().noise)
-			if want := sortedRequestNoise(NewRequestNoise(zap.NewNop(), opts)); !reflect.DeepEqual(got, want) {
-				t.Errorf("the request noise the calls were handed was written: %s", noiseDiff(got, want))
+			if builds := requestNoiseBuilds.Load() - before; builds < 1 || builds > maxBuilds {
+				t.Fatalf("the calls of one options value built the request noise %d times, want 1..%d", builds, maxBuilds)
+			}
+			if row.proven == "0" {
+				got := sortedRequestNoise(lastRequestNoiseReleased.Load().noise)
+				if want := sortedRequestNoise(newRequestNoiseFor(zap.NewNop(), opts, false)); !reflect.DeepEqual(got, want) {
+					t.Errorf("the released request noise the calls were handed was written: %s", noiseDiff(got, want))
+				}
+			} else {
+				got := sortedRequestNoise(lastRequestNoise.Load().noise)
+				if want := sortedRequestNoise(NewRequestNoise(zap.NewNop(), opts)); !reflect.DeepEqual(got, want) {
+					t.Errorf("the request noise the calls were handed was written: %s", noiseDiff(got, want))
+				}
 			}
 			if !sameNoiseConfig(opts.NoiseConfig, given) {
 				t.Errorf("the options' noise configuration is now %v, want %v as given", opts.NoiseConfig, given)

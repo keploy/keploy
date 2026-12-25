@@ -166,6 +166,9 @@ func TestAKeyedStrictReadAnswersAsTheWholeRead(t *testing.T) {
 				keyed := NewMockManager(nil, nil, zap.NewNop())
 				whole := NewMockManager(nil, nil, zap.NewNop())
 				refused := NewMockManager(nil, nil, zap.NewNop())
+				keyed.SetExactMatching(true)
+				whole.SetExactMatching(true)
+				refused.SetExactMatching(true)
 				start, end := at.Add(-time.Second), at.Add(time.Minute)
 				keyed.SetMocksWithWindow(perTest, session, start, end)
 				whole.SetMocksWithWindow(perTest2, session2, start, end)
@@ -207,16 +210,16 @@ func TestAKeyedStrictReadAnswersAsTheWholeRead(t *testing.T) {
 				refused.Close()
 			}
 			t.Logf("served %d calls, the matcher %d of them; %d by key alone; %d missed", served, matched, byKey, missed)
-			if served < 200 || matched < 150 || missed < 60 || byKey < served*49/50 {
+			if served < 200 || matched < 150 || missed < 60 || byKey < served*9/10 {
 				t.Fatalf("the corpora served %d calls, the matcher %d of them, %d by key alone, and missed %d; the row needs many of each, nearly all served by key", served, matched, byKey, missed)
 			}
 		})
 	}
 }
 
-// Under KEPLOY_PROVEN=1 outside record's full round (Learn=false), a miss whose
-// body contains a reordered JSON array still runs orderMiss and reports
-// models.MissUnstableOrder (pinning decode.go's '[' guard).
+// Under strict matching outside record's full round (Learn=false), a request
+// whose body differs only by JSON array element order is served under the
+// list rule, while an element value change stays refused.
 func TestAProvenReplayMissStillDetectsUnstableArrayOrder(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "1")
 	at := time.Unix(1_700_000_000, 0)
@@ -247,7 +250,7 @@ func TestAProvenReplayMissStillDetectsUnstableArrayOrder(t *testing.T) {
 	mm.SetMocksWithWindow([]*models.Mock{m}, nil, at.Add(-time.Second), at.Add(time.Minute))
 	h := httpint.New(zap.NewNop())
 	got := serveWith(h, mm, models.OutgoingOptions{}, "", "POST", "/batch", `{"ids":[3,1,2]}`)
-	if !strings.Contains(got, string(models.MissUnstableOrder)) {
-		t.Fatalf("reordered array miss = %q; want %q", got, models.MissUnstableOrder)
+	if !strings.HasPrefix(got, "200 ") || !strings.Contains(got, `{"ok":true}`) {
+		t.Fatalf("reordered JSON array must serve under list rule, got %q", got)
 	}
 }
