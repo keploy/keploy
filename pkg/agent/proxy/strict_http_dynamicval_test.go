@@ -4904,4 +4904,98 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 			}
 		}
 	})
+
+	// Part I: Shipped Agent.stageMocks default wiring (NO SetRecordingSource):
+	//  - I1 (disk set): SetRecordedOfKind(disk.RangeKind) + SetRecordedAll,
+	//    only tc-2 staged in RAM -> both GET (cold-cache off) and POST/DELETE
+	//    writes recorded in tc-1 on disk must be caught and refused in tc-2.
+	//  - I2 (resident set): SetMocksWithWindow(tc2Only) + SetRecordedAll, NO
+	//    SetRecordedOfKind, NO SetRecordingSource -> both GET and POST from
+	//    tc-1 must be caught and refused in tc-2.
+	t.Run("shipped_agent_wiring_disk_and_resident_without_recording_source", func(t *testing.T) {
+		h := httpint.New(zap.NewNop())
+
+		mGet1 := makeDynHTTPMock("i-t1-get", http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", `{"owner":"t1-get"}`, t1Start.Add(time.Second))
+		mGet2 := makeDynHTTPMock("i-t2-get", http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", `{"owner":"t2-get"}`, t2Start.Add(time.Second))
+		mPost1 := makeDynHTTPMock("i-t1-post", http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-0"}`, `{"owner":"t1-post"}`, t1Start.Add(2*time.Second))
+		mPost2 := makeDynHTTPMock("i-t2-post", http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-1"}`, `{"owner":"t2-post"}`, t2Start.Add(2*time.Second))
+		mDel1 := makeDynHTTPMock("i-t1-del", http.MethodDelete, "store.local", "/v1/items/mix-0", "", "", `{"owner":"t1-del"}`, t1Start.Add(3*time.Second))
+		mDel2 := makeDynHTTPMock("i-t2-del", http.MethodDelete, "store.local", "/v1/items/mix-1", "", "", `{"owner":"t2-del"}`, t2Start.Add(3*time.Second))
+
+		// I1: Disk set via SetRecordedOfKind(disk.RangeKind) + SetRecordedAll (no SetRecordingSource).
+		loadedDisk := writeAndLoadYAML(t, []*models.Mock{mGet1, mGet2, mPost1, mPost2, mDel1, mDel2})
+		diskI, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget(I1): %v", err)
+		}
+		t.Cleanup(func() { _ = diskI.Close() })
+		for _, m := range loadedDisk {
+			if err := diskI.Add(m); err != nil {
+				t.Fatalf("diskI.Add(%s): %v", m.Name, err)
+			}
+		}
+		diskI.Finalize()
+
+		mmDisk := NewMockManager(nil, nil, zap.NewNop())
+		defer mmDisk.Close()
+		mmDisk.SetExactMatching(true)
+		mmDisk.SetRecordedOfKind(diskI.RangeKind)
+		mmDisk.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			return diskI.RangeKind(models.HTTP, visit)
+		})
+		tc2Disk := []*models.Mock{loadedDisk[1], loadedDisk[3], loadedDisk[5]}
+		mmDisk.SetMocksWithWindow(tc2Disk, nil, models.BaseTime, t2End.Add(time.Hour))
+		mmDisk.ServeExactTest("tc-2", tc2Disk)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDisk, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("I1 disk GET mix-0 (cold-cache off, no SetRecordingSource) must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDisk, makeRawReq(http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-0"}`, nil)); st == http.StatusOK {
+			t.Fatalf("I1 disk POST mix-0 (no SetRecordingSource) must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDisk, makeRawReq(http.MethodDelete, "store.local", "/v1/items/mix-0", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("I1 disk DELETE mix-0 (no SetRecordingSource) must be refused, got 200 body=%q", b)
+		}
+		// Own tc-2 recordings must remain unspent and serve cleanly.
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDisk, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", nil)); st != http.StatusOK || b != `{"owner":"t2-get"}` {
+			t.Fatalf("I1 disk own GET mix-1 failed: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDisk, makeRawReq(http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-1"}`, nil)); st != http.StatusOK || b != `{"owner":"t2-post"}` {
+			t.Fatalf("I1 disk own POST mix-1 failed: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDisk, makeRawReq(http.MethodDelete, "store.local", "/v1/items/mix-1", "", "", nil)); st != http.StatusOK || b != `{"owner":"t2-del"}` {
+			t.Fatalf("I1 disk own DELETE mix-1 failed: status=%d body=%q", st, b)
+		}
+
+		// I2: Resident set via SetRecordedAll ONLY (SetRecordedOfKind=nil, SetRecordingSource=nil).
+		loadedRes := writeAndLoadYAML(t, []*models.Mock{mGet1, mGet2, mPost1, mPost2})
+		mmRes := NewMockManager(nil, nil, zap.NewNop())
+		defer mmRes.Close()
+		mmRes.SetExactMatching(true)
+		mmRes.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range loadedRes {
+				mc := m
+				if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		tc2Res := []*models.Mock{loadedRes[1], loadedRes[3]}
+		mmRes.SetMocksWithWindow(tc2Res, nil, models.BaseTime, t2End.Add(time.Hour))
+		mmRes.ServeExactTest("tc-2", tc2Res)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmRes, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("I2 resident GET mix-0 (SetRecordedAll only) must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmRes, makeRawReq(http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-0"}`, nil)); st == http.StatusOK {
+			t.Fatalf("I2 resident POST mix-0 (SetRecordedAll only) must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmRes, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", nil)); st != http.StatusOK || b != `{"owner":"t2-get"}` {
+			t.Fatalf("I2 resident own GET mix-1 failed: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmRes, makeRawReq(http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-1"}`, nil)); st != http.StatusOK || b != `{"owner":"t2-post"}` {
+			t.Fatalf("I2 resident own POST mix-1 failed: status=%d body=%q", st, b)
+		}
+	})
 }

@@ -397,6 +397,7 @@ type exactSetHolder struct {
 	diskFallback  map[string]struct{}
 	hooked        bool
 	readErrLogged bool
+	errGen        uint64
 }
 
 func (e *exactSetHolder) clearLocked() {
@@ -405,6 +406,21 @@ func (e *exactSetHolder) clearLocked() {
 	e.diskByFP = nil
 	e.diskFallback = nil
 	e.readErrLogged = false
+	e.errGen = 0
+}
+
+func (e *exactSetHolder) installSnapLocked(built *exactSetSnapshot) {
+	prevLogged := e.readErrLogged && e.errGen == built.gen
+	e.snap = built
+	e.diskChecked = nil
+	e.diskByFP = nil
+	e.diskFallback = nil
+	e.readErrLogged = prevLogged
+	if prevLogged {
+		e.errGen = built.gen
+	} else {
+		e.errGen = 0
+	}
 }
 
 func isExactLiteralRecording(m *models.Mock) bool {
@@ -589,16 +605,39 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 	if whole && built.readErr == nil {
 		built.coversDisk = true
 	} else if built.readErr == nil {
-		for _, m := range stagedOf(mockDb) {
-			addMock(m, true)
+		// Under shipped Agent.stageMocks for resident sets, SetRecordedOfKind
+		// is nil while SetRecordedAll holds the complete test set (all tests'
+		// recordings, not just the open test window). Consult it before
+		// falling back to StagedMocks.
+		wholeAll, allErr := integrations.RangeAllRecordedSet(mockDb, func(name string, load func() (*models.Mock, error)) bool {
+			m, err := load()
+			if err != nil {
+				built.readErr = err
+				return false
+			}
+			if m != nil && m.Kind == models.HTTP {
+				addMock(m, false)
+			}
+			return true
+		})
+		if allErr != nil {
+			built.readErr = allErr
+		}
+		if wholeAll && built.readErr == nil {
+			built.coversDisk = true
+		} else if built.readErr == nil {
+			for _, m := range stagedOf(mockDb) {
+				addMock(m, true)
+			}
 		}
 	}
 
 	if built.readErr != nil && h.Logger != nil {
 		holder.mu.Lock()
-		logNow := !holder.readErrLogged
+		logNow := !(holder.readErrLogged && holder.errGen == recGen)
 		if logNow {
 			holder.readErrLogged = true
+			holder.errGen = recGen
 		}
 		holder.mu.Unlock()
 		if logNow {
@@ -614,8 +653,7 @@ func (h *HTTP) getOrBuildExactSetSnapshot(mockDb integrations.MockMemDb) (*exact
 
 	holder.mu.Lock()
 	if holder.snap == nil || holder.snap.gen != recGen {
-		holder.clearLocked()
-		holder.snap = built
+		holder.installSnapLocked(built)
 	}
 	snap := holder.snap
 	needHook := !holder.hooked
@@ -740,6 +778,9 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 								pathFPs[mfp] = append(pathFPs[mfp], m.Name)
 								return true
 							})
+							if ctx.Err() != nil {
+								return false
+							}
 							if diskErr != nil {
 								if h.Logger != nil {
 									h.Logger.Warn("http: failed to read disk recordings for exact-value index; failing closed",
@@ -762,7 +803,7 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 								if holder.diskChecked == nil {
 									holder.diskChecked = make(map[string]bool)
 								}
-								if len(holder.diskChecked) < maxExactDiskPathCache {
+								if !holder.diskChecked[routeKey] && len(holder.diskChecked) < maxExactDiskPathCache {
 									holder.diskChecked[routeKey] = true
 									if pathFallback {
 										if holder.diskFallback == nil {
@@ -793,19 +834,29 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 
 	// Verify full strictFitsMock (destination, headers, login, clock) only on
 	// the matched candidate name(s) (or full bucket when custom URL/body noise
-	// or unindexed stores are active).
-	if len(wantNames) > 0 && (input.method == http.MethodGet || input.method == http.MethodHead) {
+	// or unindexed stores are active). Track remaining unverified names so
+	// shipped Agent.stageMocks disk/resident stores without SetRecordingSource
+	// still verify targeted names via RangeRecordedSet / RangeAllRecordedSet
+	// without decoding unrelated mocks.
+	var remaining map[string]struct{}
+	if len(wantNames) > 0 {
+		remaining = make(map[string]struct{}, len(wantNames))
+		for name := range wantNames {
+			remaining[name] = struct{}{}
+		}
+	}
+
+	if len(remaining) > 0 && (input.method == http.MethodGet || input.method == http.MethodHead) {
 		if set, ok := integrations.ColdCacheReadPool(mockDb, models.HTTP, reqKeys); ok && len(set.Candidates) > 0 {
 			found := false
-			checked := 0
 			set.ForEachOrdered(func(c integrations.ColdCacheCandidate) bool {
 				if ctx.Err() != nil {
 					return false
 				}
-				if _, want := wantNames[c.Name]; !want {
+				if _, want := remaining[c.Name]; !want {
 					return true
 				}
-				checked++
+				delete(remaining, c.Name)
 				m, err := c.Load()
 				if err != nil {
 					if h.Logger != nil {
@@ -820,33 +871,36 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 					found = true
 					return false
 				}
-				return true
+				return len(remaining) > 0
 			})
 			if found {
 				return true
 			}
-			if checked == len(wantNames) {
+			if len(remaining) == 0 {
 				return false
 			}
 		}
 	}
 
+	hadStagedReader := false
 	if r, okR := mockDb.(integrations.StagedRecordingReader); okR {
+		hadStagedReader = true
 		found := false
 		err := r.RangeStagedRecordings(models.HTTP, reqKeys, func(m *models.Mock) bool {
 			if ctx.Err() != nil {
 				return false
 			}
 			if len(wantNames) > 0 {
-				if _, want := wantNames[m.Name]; !want {
+				if _, want := remaining[m.Name]; !want {
 					return true
 				}
+				delete(remaining, m.Name)
 			}
 			if matchesExact(m) {
 				found = true
 				return false
 			}
-			return true
+			return len(wantNames) == 0 || len(remaining) > 0
 		})
 		if err != nil {
 			if h.Logger != nil {
@@ -856,20 +910,98 @@ func (h *HTTP) hasExactCallElsewhereInSet(ctx context.Context, input *req, live 
 			}
 			return true
 		}
-		return found
-	}
-
-	for _, m := range stagedOf(mockDb) {
-		if ctx.Err() != nil {
+		if found {
+			return true
+		}
+		if len(wantNames) > 0 && len(remaining) == 0 {
 			return false
 		}
-		if len(wantNames) > 0 {
-			if _, want := wantNames[m.Name]; !want {
-				continue
+	}
+
+	// Verify any remaining targeted names (or full recorded set when custom
+	// noise bypassed the fingerprint index) via RangeRecordedSet /
+	// RangeAllRecordedSet, calling load() ONLY for names still in remaining.
+	verifyViaRange := func(rangeFn func(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error), source string) (found, whole, failClosed bool) {
+		w, err := rangeFn(func(name string, load func() (*models.Mock, error)) bool {
+			if ctx.Err() != nil {
+				return false
 			}
+			if len(wantNames) > 0 {
+				if _, want := remaining[name]; !want {
+					return true
+				}
+				delete(remaining, name)
+			}
+			m, loadErr := load()
+			if loadErr != nil {
+				if h.Logger != nil {
+					h.Logger.Warn("http: failed to load recorded mock during exact-value verification; failing closed",
+						zap.String("source", source),
+						zap.String("mock", name),
+						zap.Error(loadErr))
+				}
+				failClosed = true
+				return false
+			}
+			if m != nil && m.Kind == models.HTTP && matchesExact(m) {
+				found = true
+				return false
+			}
+			return len(wantNames) == 0 || len(remaining) > 0
+		})
+		if err != nil {
+			if h.Logger != nil {
+				h.Logger.Warn("http: failed to range recorded mocks during exact-value verification; failing closed",
+					zap.String("source", source),
+					zap.Error(err))
+			}
+			return false, w, true
 		}
-		if matchesExact(m) {
+		return found, w, failClosed
+	}
+
+	if len(wantNames) == 0 || len(remaining) > 0 {
+		found, whole, failClosed := verifyViaRange(func(visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
+			return integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
+		}, "RangeRecordedSet")
+		if found || failClosed {
 			return true
+		}
+		if len(wantNames) > 0 && len(remaining) == 0 {
+			return false
+		}
+		if !whole || len(remaining) > 0 {
+			foundAll, wholeAll, failClosedAll := verifyViaRange(func(visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
+				return integrations.RangeAllRecordedSet(mockDb, visit)
+			}, "RangeAllRecordedSet")
+			if foundAll || failClosedAll {
+				return true
+			}
+			if len(wantNames) > 0 && len(remaining) == 0 {
+				return false
+			}
+			if wholeAll {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+
+	if !hadStagedReader {
+		for _, m := range stagedOf(mockDb) {
+			if ctx.Err() != nil {
+				return false
+			}
+			if len(wantNames) > 0 {
+				if _, want := remaining[m.Name]; !want {
+					continue
+				}
+				delete(remaining, m.Name)
+			}
+			if matchesExact(m) {
+				return true
+			}
 		}
 	}
 	return false

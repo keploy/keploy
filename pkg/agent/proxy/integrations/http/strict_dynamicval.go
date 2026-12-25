@@ -1053,7 +1053,7 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 					continue
 				}
 				if cand.anyUnclear {
-					if appMadeOwnOnly && !cand.allUnclearMeasured {
+					if appMadeOwnOnly && !cand.allUnclearMeasured && !cand.allTimeDiffs {
 						continue
 					}
 					// Outside-test / worker-scope recordings shown inside a test
