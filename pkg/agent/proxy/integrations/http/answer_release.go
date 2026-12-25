@@ -90,7 +90,8 @@ func (h *HTTP) heldAnswerOf(stub *models.Mock, call *http.Request, db integratio
 	if release(place, stub.Spec.ResTimestampMock) || !release(place, stub.Spec.ReqTimestampMock) {
 		return nil, nil
 	}
-	if awaitedTwin(stub, placer.OpenTestRecordings(), place, release, same) || !placer.ClaimHold(stub.Name) {
+	recs := placer.OpenTestRecordings()
+	if (len(recs) > 0 && !containsMockName(recs, stub.Name)) || awaitedTwin(stub, recs, place, release, same) || !placer.ClaimHold(stub.Name) {
 		return nil, nil
 	}
 	a, err := h.planHeld(stub, call)
