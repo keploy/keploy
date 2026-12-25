@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"hash/fnv"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -606,6 +607,7 @@ type overlapShapeGroup struct {
 	singleExact    bool
 	useExactRoute  bool
 	unplanned      bool            // true when a partly eligible group leaves a recording uncovered
+	preferStart    bool            // true when start-edge offsets have smaller L1 spread than end-edge offsets
 	eligibleRoutes map[string]bool // nil => all windows in comp are eligible (fast path)
 	mockIdxs       []int32         // indices into op.mocks, strictly ascending (recorded order)
 }
@@ -616,6 +618,7 @@ type overlapExactGroup struct {
 	isRead         bool
 	useExactRoute  bool
 	unplanned      bool            // true when len(mockIdxs) > eligible covering windows in a singleExact burst
+	preferStart    bool            // true when start-edge offsets have smaller L1 spread than end-edge offsets
 	eligibleRoutes map[string]bool // nil => all windows in comp are eligible
 	mockIdxs       []int32         // indices into op.mocks, strictly ascending (recorded order)
 }
@@ -1158,6 +1161,33 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	op.planScratch = make([]overlapPlanHeapItem, 0, overlapPlanLinearMaxWindows)
 	op.markUngroupedComponentsLocked(mockGroup)
 
+	// Decide per-group tie-break edge (start vs end) once on the full recorded
+	// group by comparing distinct assigned windows first, then L1 offset spread
+	// around the median (smaller spread wins; exact tie keeps earliest-end).
+	var tmpDst []int32
+	var offsets []int64
+	var winSeen []uint32
+	var seenGen uint32
+	ensureSpreadScratch := func() {
+		if tmpDst == nil {
+			tmpDst = make([]int32, nM)
+		}
+	}
+	for gID := range op.groups {
+		g := &op.groups[gID]
+		if !g.unplanned && len(g.mockIdxs) >= 2 {
+			ensureSpreadScratch()
+			g.preferStart = op.choosePreferStartLocked(g.comp, g.eligibleRoutes, g.useExactRoute, g.mockIdxs, tmpDst, &offsets, &winSeen, &seenGen)
+		}
+	}
+	for egID := range op.exactGroups {
+		eg := &op.exactGroups[egID]
+		if len(eg.mockIdxs) >= 2 && !eg.unplanned {
+			ensureSpreadScratch()
+			eg.preferStart = op.choosePreferStartLocked(eg.comp, eg.eligibleRoutes, eg.useExactRoute, eg.mockIdxs, tmpDst, &offsets, &winSeen, &seenGen)
+		}
+	}
+
 	for egID := range exactGroups {
 		if len(exactGroups[egID].mockIdxs) >= 2 {
 			op.planExactGroupLocked(int32(egID))
@@ -1338,28 +1368,113 @@ func (op *overlapPlan) computeEligibilityLocked(
 	return elig, allCovered, false
 }
 
+// choosePreferStartLocked evaluates both end-edge (preferStart=false) and
+// start-edge (preferStart=true) sweep-line assignments on the full group
+// mockIdxs and returns true when start-edge covers strictly more assigned
+// recordings, strictly more distinct windows (preventing long/short starvation),
+// or strictly smaller L1 offset spread around the median. Exact ties keep
+// earliest-end (false).
+func (op *overlapPlan) choosePreferStartLocked(
+	c int32,
+	elig map[string]bool,
+	useExactRoute bool,
+	mockIdxs []int32,
+	tmpDst []int32,
+	offsets *[]int64,
+	winSeen *[]uint32,
+	seenGen *uint32,
+) bool {
+	wStart := int(op.compWinStart[c])
+	wLen := int(op.compWinEnd[c]) - wStart
+	if cap(*winSeen) < wLen {
+		*winSeen = make([]uint32, wLen)
+	} else {
+		*winSeen = (*winSeen)[:wLen]
+	}
+	eval := func(preferStart bool) (assigned, distinct int, spread uint64) {
+		op.planMockSliceLocked(c, elig, useExactRoute, mockIdxs, preferStart, tmpDst)
+		*seenGen++
+		if *seenGen == 0 {
+			clear(*winSeen)
+			*seenGen = 1
+		}
+		gen := *seenGen
+		off := (*offsets)[:0]
+		for _, mIdx := range mockIdxs {
+			wIdx := tmpDst[mIdx]
+			if wIdx < 0 {
+				continue
+			}
+			assigned++
+			rel := int(wIdx) - wStart
+			if (*winSeen)[rel] != gen {
+				(*winSeen)[rel] = gen
+				distinct++
+			}
+			m := op.mocks[mIdx]
+			w := op.wins[wIdx]
+			var d int64
+			if preferStart {
+				d = m.at - w.start
+			} else {
+				endRef := m.resAt
+				if endRef < m.at {
+					endRef = m.at
+				}
+				d = w.end - endRef
+			}
+			if d < 0 {
+				d = 0
+			}
+			off = append(off, d)
+		}
+		*offsets = off
+		if len(off) >= 2 {
+			slices.Sort(off)
+			med := off[len(off)/2]
+			for _, v := range off {
+				if v >= med {
+					spread += uint64(v - med)
+				} else {
+					spread += uint64(med - v)
+				}
+			}
+		}
+		return assigned, distinct, spread
+	}
+	assignedE, distinctE, spreadE := eval(false)
+	assignedS, distinctS, spreadS := eval(true)
+	if assignedS != assignedE {
+		return assignedS > assignedE
+	}
+	if distinctS != distinctE {
+		return distinctS > distinctE
+	}
+	return spreadS < spreadE
+}
+
 // planMockSliceLocked assigns every unconsumed mock in mockIdxs (belonging to
 // overlap component c) to an unfinished eligible open test in recorded order,
 // preferring open tests whose own answer came AFTER the call's answer
 // (w.end >= m.resAt, falling back to any eligible open window if none is
 // left), picking the test with the fewest planned mocks so far. Among ties at
-// the minimum count, let S be the test with earliest start and E be the test
-// with earliest end: pick S when (at - S.start) < 1/2 * (E.end - resAt),
-// otherwise pick E.
+// the minimum count, picks earliest start when preferStart is true (chosen
+// per group when start offsets have smaller L1 spread around their median) or
+// earliest end otherwise.
 //
 // Uses a cache-local in-place linear sweep for small components (<= 32 windows)
 // and O((|W_c| + |mockIdxs|) log |active|) dual min-heaps for larger ones.
-func (op *overlapPlan) planMockSliceLocked(c int32, elig map[string]bool, useExactRoute bool, mockIdxs []int32, dst []int32) {
+func (op *overlapPlan) planMockSliceLocked(c int32, elig map[string]bool, useExactRoute bool, mockIdxs []int32, preferStart bool, dst []int32) {
 	wStart := int(op.compWinStart[c])
 	wEnd := int(op.compWinEnd[c])
 	if wEnd-wStart > overlapPlanLinearMaxWindows {
-		op.planMockSliceHeapLocked(wStart, wEnd, elig, useExactRoute, mockIdxs, dst)
+		op.planMockSliceHeapLocked(wStart, wEnd, elig, useExactRoute, mockIdxs, preferStart, dst)
 		return
 	}
-	op.planMockSliceLinearLocked(wStart, wEnd, elig, useExactRoute, mockIdxs, dst)
+	op.planMockSliceLinearLocked(wStart, wEnd, elig, useExactRoute, mockIdxs, preferStart, dst)
 }
 
-func (op *overlapPlan) planMockSliceLinearLocked(wStart, wEnd int, elig map[string]bool, useExactRoute bool, mockIdxs []int32, dst []int32) {
+func (op *overlapPlan) planMockSliceLinearLocked(wStart, wEnd int, elig map[string]bool, useExactRoute bool, mockIdxs []int32, preferStart bool, dst []int32) {
 	active := op.planScratch[:0]
 	wPtr := wStart
 
@@ -1429,16 +1544,8 @@ func (op *overlapPlan) planMockSliceLinearLocked(wStart, wEnd int, elig map[stri
 			bestE, bestS = bestPrefE, bestPrefS
 		}
 		pickIdx := bestE
-		if bestS != bestE {
-			endRef := resAt
-			if endRef < at {
-				endRef = at
-			}
-			dStart := at - active[bestS].start
-			dEnd := active[bestE].end - endRef
-			if dStart >= 0 && dEnd > 0 && dStart <= math.MaxInt64/2 && 2*dStart < dEnd {
-				pickIdx = bestS
-			}
+		if preferStart {
+			pickIdx = bestS
 		}
 		dst[mIdx] = active[pickIdx].wIdx
 		active[pickIdx].count++
@@ -1563,7 +1670,7 @@ func (h *overlapStartHeap) popTop() overlapPlanHeapItem {
 // planMockSliceLinearLocked in O((|W_c| + |mockIdxs|) log |active|) using dual
 // typed min-heaps (earliest-end and earliest-start) with lazy stale/expired
 // entry pruning.
-func (op *overlapPlan) planMockSliceHeapLocked(wStart, wEnd int, elig map[string]bool, useExactRoute bool, mockIdxs []int32, dst []int32) {
+func (op *overlapPlan) planMockSliceHeapLocked(wStart, wEnd int, elig map[string]bool, useExactRoute bool, mockIdxs []int32, preferStart bool, dst []int32) {
 	winLen := wEnd - wStart
 	if cap(op.planCounts) < winLen {
 		op.planCounts = make([]int32, winLen)
@@ -1708,16 +1815,8 @@ func (op *overlapPlan) planMockSliceHeapLocked(wStart, wEnd int, elig map[string
 		}
 
 		pick := bestE
-		if bestS.wIdx != bestE.wIdx {
-			endRef := resAt
-			if endRef < at {
-				endRef = at
-			}
-			dStart := at - bestS.start
-			dEnd := bestE.end - endRef
-			if dStart >= 0 && dEnd > 0 && dStart <= math.MaxInt64/2 && 2*dStart < dEnd {
-				pick = bestS
-			}
+		if preferStart {
+			pick = bestS
 		}
 		dst[mIdx] = pick.wIdx
 		nc := counts[int(pick.wIdx)-wStart] + 1
@@ -1746,7 +1845,7 @@ func (op *overlapPlan) planShapeGroupLocked(gID int32) {
 		op.shapeDirty[gID] = false
 		return
 	}
-	op.planMockSliceLocked(g.comp, g.eligibleRoutes, g.useExactRoute, g.mockIdxs, op.shapePlanned)
+	op.planMockSliceLocked(g.comp, g.eligibleRoutes, g.useExactRoute, g.mockIdxs, g.preferStart, op.shapePlanned)
 	op.shapeDirty[gID] = false
 }
 
@@ -1759,7 +1858,7 @@ func (op *overlapPlan) planExactGroupLocked(egID int32) {
 		op.exactDirty[egID] = false
 		return
 	}
-	op.planMockSliceLocked(eg.comp, eg.eligibleRoutes, eg.useExactRoute, eg.mockIdxs, op.exactPlanned)
+	op.planMockSliceLocked(eg.comp, eg.eligibleRoutes, eg.useExactRoute, eg.mockIdxs, eg.preferStart, op.exactPlanned)
 	op.exactDirty[egID] = false
 }
 

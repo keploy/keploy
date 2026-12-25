@@ -2354,14 +2354,15 @@ func TestOverlapPlan_EdgeTieBreak_StartVsEndRatioQuarter(t *testing.T) {
 		return mk
 	}
 
-	t.Run("picks_earliest_start_when_4x_dStart_lt_dEnd", func(t *testing.T) {
+	t.Run("picks_earliest_start_when_start_spread_is_smaller", func(t *testing.T) {
 		cases := []*models.TestCase{
 			makeCase(1, 0, 120*time.Millisecond),
-			makeCase(2, 2*time.Millisecond, 110*time.Millisecond),
+			makeCase(2, 5*time.Millisecond, 60*time.Millisecond),
 		}
+		// Start offsets [10, 10] (spread 0) vs end offsets [45, 95] (spread 50).
 		mocks := []*models.Mock{
-			makeWrite("m1", "00000000-0000-4000-8000-000000000001", 5*time.Millisecond, 15*time.Millisecond),
-			makeWrite("m2", "00000000-0000-4000-8000-000000000002", 25*time.Millisecond, 35*time.Millisecond),
+			makeWrite("m1", "00000000-0000-4000-8000-000000000001", 10*time.Millisecond, 15*time.Millisecond),
+			makeWrite("m2", "00000000-0000-4000-8000-000000000002", 15*time.Millisecond, 20*time.Millisecond),
 		}
 		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
 		wm, worker, _ := r.windowOwnershipOf("ts", cases, "no-mappings", nil, mocks, nil)
@@ -2379,14 +2380,15 @@ func TestOverlapPlan_EdgeTieBreak_StartVsEndRatioQuarter(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps_earliest_end_when_4x_dStart_ge_dEnd", func(t *testing.T) {
+	t.Run("keeps_earliest_end_when_end_spread_is_smaller", func(t *testing.T) {
 		cases := []*models.TestCase{
 			makeCase(1, 0, 120*time.Millisecond),
 			makeCase(2, 10*time.Millisecond, 80*time.Millisecond),
 		}
+		// End offsets [8, 8] (spread 0) vs start offsets [68, 108] (spread 40).
 		mocks := []*models.Mock{
-			makeWrite("m1", "00000000-0000-4000-8000-000000000001", 25*time.Millisecond, 30*time.Millisecond),
-			makeWrite("m2", "00000000-0000-4000-8000-000000000002", 40*time.Millisecond, 45*time.Millisecond),
+			makeWrite("m1", "00000000-0000-4000-8000-000000000001", 68*time.Millisecond, 72*time.Millisecond),
+			makeWrite("m2", "00000000-0000-4000-8000-000000000002", 108*time.Millisecond, 112*time.Millisecond),
 		}
 		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
 		wm, worker, _ := r.windowOwnershipOf("ts", cases, "no-mappings", nil, mocks, nil)
@@ -3033,11 +3035,13 @@ func TestOverlapPlan_DualHeapMatchesLinearBitForBit(t *testing.T) {
 	}
 	dstLinear := make([]int32, nM)
 	dstHeap := make([]int32, nM)
-	op.planMockSliceLinearLocked(0, nW, nil, false, mockIdxs, dstLinear)
-	op.planMockSliceHeapLocked(0, nW, nil, false, mockIdxs, dstHeap)
-	for i := 0; i < nM; i++ {
-		if dstLinear[i] != dstHeap[i] {
-			t.Fatalf("mismatch at mock %d: linear=%d heap=%d", i, dstLinear[i], dstHeap[i])
+	for _, preferStart := range []bool{false, true} {
+		op.planMockSliceLinearLocked(0, nW, nil, false, mockIdxs, preferStart, dstLinear)
+		op.planMockSliceHeapLocked(0, nW, nil, false, mockIdxs, preferStart, dstHeap)
+		for i := 0; i < nM; i++ {
+			if dstLinear[i] != dstHeap[i] {
+				t.Fatalf("preferStart=%v mismatch at mock %d: linear=%d heap=%d", preferStart, i, dstLinear[i], dstHeap[i])
+			}
 		}
 	}
 }
@@ -3077,7 +3081,7 @@ func BenchmarkOverlapPlan_Scale5000AllConcurrent(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		op.planMockSliceHeapLocked(0, N, nil, false, mockIdxs, dst)
+		op.planMockSliceHeapLocked(0, N, nil, false, mockIdxs, false, dst)
 	}
 }
 

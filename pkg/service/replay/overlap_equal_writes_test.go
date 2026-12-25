@@ -863,16 +863,18 @@ func TestOverlapPlan_EarlyWriteTieBreak_Factor2(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		nExtra    int // 0 -> small-active path; 35 -> dual-heap path (37 > overlapPlanLinearMaxWindows=32)
-		reqMS     int
-		resMS     int
+		req1MS    int
+		res1MS    int
+		req2MS    int
+		res2MS    int
 		wantFirst int32 // 0 -> T1 [0,187ms] (earliest start), 1 -> T2 [2,48ms] (earliest end)
 	}{
-		// dStart=12ms, dEnd=48-14=34ms: 2*12=24 < 34 (picks T1), whereas 4*12=48 >= 34.
-		{"early_12ms_small_active", 0, 12, 14, 0},
-		{"early_12ms_dual_heap", 35, 12, 14, 0},
-		// dStart=18ms, dEnd=48-20=28ms: 2*18=36 >= 28 (keeps earliest-end T2).
-		{"late_18ms_keeps_earliest_end_small", 0, 18, 20, 1},
-		{"late_18ms_keeps_earliest_end_heap", 35, 18, 20, 1},
+		// Early writes (~12ms after start): start offsets [12, 12] spread 0 vs end spread 121 -> picks T1.
+		{"early_12ms_small_active", 0, 12, 14, 14, 16, 0},
+		{"early_12ms_dual_heap", 35, 12, 14, 14, 16, 0},
+		// Late writes (~8ms before end): end offsets [8, 8] spread 0 vs start spread -> picks earliest-end T2.
+		{"late_near_end_small_active", 0, 38, 40, 177, 179, 1},
+		{"late_near_end_dual_heap", 35, 38, 40, 177, 179, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t1 := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/two", nil, `{"k":1}`, recorded(200, nil, "ok", nil))
@@ -881,14 +883,20 @@ func TestOverlapPlan_EarlyWriteTieBreak_Factor2(t *testing.T) {
 			t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(2), ms(48)
 			cases := []*models.TestCase{t1, t2}
 			mocks := []*models.Mock{
-				mkWrite("m1", 1, tc.reqMS, tc.resMS),
-				mkWrite("m2", 2, 30, 32),
+				mkWrite("m1", 1, tc.req1MS, tc.res1MS),
+				mkWrite("m2", 2, tc.req2MS, tc.res2MS),
 			}
 			for i := 0; i < tc.nExtra; i++ {
 				ex := tmplCase(i+3, "127.0.0.1:8080", http.MethodPost, "/two", nil, fmt.Sprintf(`{"k":%d}`, i+3), recorded(200, nil, "ok", nil))
-				ex.HTTPReq.Timestamp, ex.HTTPResp.Timestamp = ms(5+i), ms(200+i)
+				start := 5 + i*2
+				end := 200 + i*5
+				ex.HTTPReq.Timestamp, ex.HTTPResp.Timestamp = ms(start), ms(end)
 				cases = append(cases, ex)
-				mocks = append(mocks, mkWrite(fmt.Sprintf("mx-%d", i), i+3, 60+i, 62+i))
+				if tc.wantFirst == 0 {
+					mocks = append(mocks, mkWrite(fmt.Sprintf("mx-%d", i), i+3, start+12, start+14))
+				} else {
+					mocks = append(mocks, mkWrite(fmt.Sprintf("mx-%d", i), i+3, end-10, end-8))
+				}
 			}
 			op := overlapPlanOf(t, cases, mocks)
 			if op.shapePlanned[0] != tc.wantFirst {
@@ -1755,6 +1763,155 @@ func TestOverlapPlan_HeaderCallerScopeAndUniqueWindowProof_RealMocksYAML(t *test
 		gotCLong := append(append([]string(nil), p2.ownedServing(cLong.Name)...), p2.concurrentServing(cLong.Name)...)
 		if len(gotCLong) < 2 || gotCLong[0] != byL2["m90"] {
 			t.Fatalf("changing-cookies longshort: long offered %v, want %s first", gotCLong, byL2["m90"])
+		}
+	})
+}
+
+// TestOverlapPlan_EqualOffsetSpreadTieRule_One3AndLate_RealMocksYAML verifies
+// through real mocks.yaml that per-group tie-breaking picks whichever window
+// edge (start vs end) yields smaller offset spread (L1 deviation from median,
+// preferring more distinct assigned windows first):
+//   - one3 (SELECT) & one3write (INSERT ... RETURNING id): one caller, three
+//     overlapping requests A [0,100]@20, B [5,60]@25, C [90,130]@110 (all 20ms
+//     after start -> start spread 0 vs end spread 55) MUST assign A->m1, B->m2,
+//     C->m3 on both linear (<=32) and dual-heap (>32) paths.
+//   - late writes: A [0,120]@110, B [10,70]@60, C [5,115]@105 (all 8ms before
+//     end -> end spread 0 vs start spread 50) MUST assign B->m60, C->m105, A->m110.
+//   - early writes with one GC outlier: median L1 spread stays near 0 for start
+//     edge and still picks start edge.
+func TestOverlapPlan_EqualOffsetSpreadTieRule_One3AndLate_RealMocksYAML(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+	mkSQL := func(sql string, reqMS, resMS int) *models.Mock {
+		return &models.Mock{Version: models.GetVersion(), Kind: models.MySQL, Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", "lifetime": "perTest"}, ReqTimestampMock: ms(reqMS), ResTimestampMock: ms(resMS),
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: sql}}}}}}
+	}
+
+	type mockSpec struct {
+		logical string
+		sql     string
+		reqMS   int
+		resMS   int
+	}
+	loadAndPlan := func(t *testing.T, tsName string, cases []*models.TestCase, specs []mockSpec) (*exactPlan, map[string]string) {
+		t.Helper()
+		dir := t.TempDir()
+		ctx := context.Background()
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		for _, s := range specs {
+			if err := ys.InsertMock(ctx, mkSQL(s.sql, s.reqMS, s.resMS), tsName); err != nil {
+				t.Fatalf("InsertMock(%s): %v", s.logical, err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		set, err := ys.IndexTestSetMocks(models.WithOverlapRanges(ctx, models.OverlapRangesOf(cases)), tsName, models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		loaded := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+		byLogical := make(map[string]string, len(specs))
+		for _, s := range specs {
+			for _, mk := range loaded {
+				if mk.Spec.ReqTimestampMock.UnixNano() == ms(s.reqMS).UnixNano() {
+					byLogical[s.logical] = mk.Name
+				}
+			}
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf(tsName, cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
+		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
+		r.exact = p
+		r.planOverlapCandidates(tsName, cases, nil, true, set.Filtered, set.Unfiltered)
+		return p, byLogical
+	}
+
+	const selectSQL = "SELECT id, total FROM orders ORDER BY id LIMIT 50"
+	const insertSQL = "INSERT INTO orders (total) VALUES (10) RETURNING id"
+
+	// 1 & 2. one3 (SELECT) & one3write (INSERT ... RETURNING id): one caller,
+	// A [0,100]@20, B [5,60]@25, C [90,130]@110 -> A gets m1, B gets m2, C gets m3.
+	for _, row := range []struct {
+		name   string
+		sql    string
+		nExtra int
+	}{
+		{"one3_select_linear", selectSQL, 0},
+		{"one3write_insert_linear", insertSQL, 0},
+		{"one3write_insert_dual_heap", insertSQL, 35},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			a := tmplCase(1, "a.shop.test", http.MethodPost, "/orders", nil, `{"k":1}`, recorded(200, nil, "ok", nil))
+			b := tmplCase(2, "a.shop.test", http.MethodPost, "/orders", nil, `{"k":2}`, recorded(200, nil, "ok", nil))
+			c := tmplCase(3, "a.shop.test", http.MethodPost, "/orders", nil, `{"k":3}`, recorded(200, nil, "ok", nil))
+			a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+			b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+			c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(90), ms(130)
+			cases := []*models.TestCase{a, b, c}
+			specs := []mockSpec{
+				{"m1", row.sql, 20, 22},
+				{"m2", row.sql, 25, 27},
+				{"m3", row.sql, 110, 112},
+			}
+			for i := 0; i < row.nExtra; i++ {
+				start := 120 + i*10
+				ex := tmplCase(4+i, "a.shop.test", http.MethodPost, "/orders", nil, fmt.Sprintf(`{"k":%d}`, 4+i), recorded(200, nil, "ok", nil))
+				ex.HTTPReq.Timestamp, ex.HTTPResp.Timestamp = ms(start), ms(start+80+(i%5)*15)
+				cases = append(cases, ex)
+				specs = append(specs, mockSpec{fmt.Sprintf("mx-%d", i), row.sql, start + 20, start + 22})
+			}
+			p, byL := loadAndPlan(t, "ts-"+row.name, cases, specs)
+			p.noteOverlapBegin(a.Name)
+			gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+			if len(gotA) < 1 || gotA[0] != byL["m1"] {
+				t.Fatalf("%s: A offered %v, want %s first", row.name, gotA, byL["m1"])
+			}
+			p.noteOverlapBegin(b.Name)
+			gotB := append(append([]string(nil), p.ownedServing(b.Name)...), p.concurrentServing(b.Name)...)
+			if len(gotB) < 1 || gotB[0] != byL["m2"] {
+				t.Fatalf("%s: B offered %v, want %s first", row.name, gotB, byL["m2"])
+			}
+			p.noteOverlapBegin(c.Name)
+			gotC := append(append([]string(nil), p.ownedServing(c.Name)...), p.concurrentServing(c.Name)...)
+			if len(gotC) < 1 || gotC[0] != byL["m3"] {
+				t.Fatalf("%s: C offered %v, want %s first", row.name, gotC, byL["m3"])
+			}
+		})
+	}
+
+	// 3. late writes (random pause, write right before end):
+	// A [0,120]@110..112 (sole-covered), C [5,108]@98..100, B [10,70]@60..62 ->
+	// end offsets [8,8,8] spread 0 vs start offsets [60,93,110] -> B->m60, C->m98, A->m110.
+	t.Run("late_writes_near_end_spread_picks_end_edge", func(t *testing.T) {
+		a := tmplCase(1, "a.shop.test", http.MethodPost, "/late", nil, `{"k":1}`, recorded(200, nil, "ok", nil))
+		c := tmplCase(2, "a.shop.test", http.MethodPost, "/late", nil, `{"k":2}`, recorded(200, nil, "ok", nil))
+		b := tmplCase(3, "a.shop.test", http.MethodPost, "/late", nil, `{"k":3}`, recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(120)
+		c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(5), ms(108)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(10), ms(70)
+		p, byL := loadAndPlan(t, "ts-late-spread", []*models.TestCase{a, c, b}, []mockSpec{
+			{"m60", insertSQL, 60, 62},
+			{"m98", insertSQL, 98, 100},
+			{"m110", insertSQL, 110, 112},
+		})
+		p.noteOverlapBegin(a.Name)
+		gotA := append(append([]string(nil), p.ownedServing(a.Name)...), p.concurrentServing(a.Name)...)
+		if len(gotA) < 1 || gotA[0] != byL["m110"] {
+			t.Fatalf("late A offered %v, want %s first", gotA, byL["m110"])
+		}
+		p.noteOverlapBegin(b.Name)
+		gotB := append(append([]string(nil), p.ownedServing(b.Name)...), p.concurrentServing(b.Name)...)
+		if len(gotB) < 1 || gotB[0] != byL["m60"] {
+			t.Fatalf("late B offered %v, want %s first", gotB, byL["m60"])
+		}
+		p.noteOverlapBegin(c.Name)
+		gotC := append(append([]string(nil), p.ownedServing(c.Name)...), p.concurrentServing(c.Name)...)
+		if len(gotC) < 1 || gotC[0] != byL["m98"] {
+			t.Fatalf("late C offered %v, want %s first", gotC, byL["m98"])
 		}
 	})
 }
