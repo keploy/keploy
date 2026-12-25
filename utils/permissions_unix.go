@@ -54,6 +54,15 @@ func CheckKeployFolderPermissions(logger *zap.Logger, keployPath string) ([]Perm
 			return filepath.SkipDir
 		}
 
+		// A symlink is never probed: the ownership/open checks below
+		// work by path, so following the link would open files
+		// outside keployPath, and the link's own ownership says
+		// nothing about its target. WalkDir does not descend
+		// symlinked directories; this keeps symlinked files out too.
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+
 		// Get file info to check ownership
 		fileInfo, infoErr := d.Info()
 		if infoErr != nil {
