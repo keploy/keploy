@@ -68,6 +68,11 @@ type ColdCacheSet struct {
 	// (including spent own recordings) that must never be returned as
 	// cold-cache fallbacks.
 	SkipNames map[string]struct{}
+	// AllowNames optionally lists recording names already claimed by another
+	// test in the current staging (overlapping recorded tests) that remain
+	// eligible as read-only cold-cache repeat answers even when OwnerTest
+	// matches OpenTest.
+	AllowNames map[string]struct{}
 	// FirstRecordedFirst, when true (keploy mock replay), orders PickWinner
 	// and ForEachOrdered strictly first-recorded-first (0..len-1) to match
 	// released replay behavior instead of pivot-nearest ordering.
@@ -77,6 +82,11 @@ type ColdCacheSet struct {
 func (s ColdCacheSet) skips(c ColdCacheCandidate) bool {
 	if c.Load == nil {
 		return true
+	}
+	if len(s.AllowNames) > 0 && c.Name != "" {
+		if _, allow := s.AllowNames[c.Name]; allow {
+			return false
+		}
 	}
 	if s.OpenTest != "" && c.OwnerTest == s.OpenTest {
 		return true
