@@ -247,7 +247,7 @@ func TestMySQLSendLongDataReplayVerdict(t *testing.T) {
 
 		unclearNotices := 0
 		for _, entry := range logs.All() {
-			if entry.Message == "mysql replay notice: served unique MySQL recording for unclear changing value (reported once per test set)" {
+			if entry.Message == "mysql replay notice: served first fitting MySQL recording for unclear changing value (reported once per test set)" {
 				unclearNotices++
 			}
 		}
