@@ -695,7 +695,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						db = integrations.OwnRepeatRead(db, call, func() bool {
 							return h.ownCall(reqCtx, input, held, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, opts.NoiseStrict())
 						})
-						if h.verifying() || h.mayHaveLearnedMatch(db, mockDb, opts.Learn) {
+						if opts.Learn && (h.verifying() || h.mayHaveLearnedMatch(db, mockDb, opts.Learn)) {
 							stub, err = h.learnedMatchOf(reqCtx, input, db, mockDb, h.newLearnNoise(opts, bodyNoise, urlNoise).withSources(mockDb), opts)
 							ok = stub != nil
 						}
@@ -815,8 +815,17 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				}
 				if !ok && exactForCall && !opts.NoiseStrict() && reqCtx.Err() == nil &&
 					(input.method == http.MethodGet || input.method == http.MethodHead) {
-					if exactPrev := lookupExactLiveReadRepeat(input, liveDestination(reqCtx, input), db); exactPrev != nil {
+					liveDest := liveDestination(reqCtx, input)
+					if exactPrev := lookupExactLiveReadRepeat(input, liveDest, db); exactPrev != nil {
 						stub, ok, diag, lmiss, repeat = exactPrev, true, nil, nil, true
+					} else {
+						repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
+						if appPrev, hit := h.lookupAppMadeLiveReadRepeat(reqCtx, input, liveDest, db, repeatNoise); hit && appPrev.answered != nil {
+							remPool, _ := db.GetPerTestMocksInWindow()
+							if h.selectNextUnusedAppMadeRepeatMock(reqCtx, appPrev.rec, FilterHTTPMocks(remPool), nil, db, repeatNoise) == nil {
+								stub, ok, diag, lmiss, repeat = appPrev.answered, true, nil, nil, true
+							}
+						}
 					}
 				}
 				if !ok && exactForCall && !provenswitch.On() && !opts.NoiseStrict() && reqCtx.Err() == nil &&

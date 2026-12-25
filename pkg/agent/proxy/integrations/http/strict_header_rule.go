@@ -43,6 +43,9 @@ func isNonRankingHeader(lk string) bool {
 // singleFitNoHeaderRankWork reports whether a single-fit call has zero login
 // headers and zero changed/extra non-meaning headers (zero allocations).
 func singleFitNoHeaderRankWork(live nethttp.Header, rec map[string]string, n strictNoise) bool {
+	if n.unmaskMarks && !n.noiseStrict {
+		n = strictNoiseWithoutUserMarks(n)
+	}
 	for hk, rv := range rec {
 		lk := strings.ToLower(hk)
 		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
@@ -126,6 +129,10 @@ func strictDestinationDiff(live destination, m *models.Mock) []models.MockFieldD
 }
 
 func headerRankCandidateFor(live destination, liveH map[string]string, m *models.Mock, own bool, n strictNoise) models.HeaderRankCandidate {
+	nonLoginHeaderNoise := n.header
+	if !n.noiseStrict {
+		nonLoginHeaderNoise = strictNoiseWithoutUserMarks(n).header
+	}
 	c := models.HeaderRankCandidate{
 		OwnedByOpenTest: own,
 		HostChanged:     !sameDestination(live, recordedDestination(m)),
@@ -147,7 +154,14 @@ func headerRankCandidateFor(live destination, liveH map[string]string, m *models
 	matchedLiveKeys := 0
 	for hk, rv := range recHdr {
 		lk := strings.ToLower(hk)
-		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || n.header[lk] || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+		if lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "keploy") || models.IsRequestMeaningHeader(lk) || isNonRankingHeader(lk) {
+			continue
+		}
+		if models.IsRequestLoginHeader(lk) {
+			if n.header[lk] {
+				continue
+			}
+		} else if nonLoginHeaderNoise[lk] {
 			continue
 		}
 		lv, inLive := liveH[lk]

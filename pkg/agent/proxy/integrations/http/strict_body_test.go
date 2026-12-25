@@ -343,10 +343,10 @@ func TestAStrictPOSTOfARecordingThatComparesItsBodyOtherwiseIsServed(t *testing.
 	}
 }
 
-// Of two recordings a call fits, one whose body compares plainly and one
-// whose body learned noise, the one first in the pool is served through the
-// index, as a read serves it: the bucket's recordings of the call's print and
-// the others are read in the pool's order.
+// Of two recordings a call fits, one whose body compares plainly with 0 diffs
+// and one whose body learned noise with 1 differing marked field, the 0-diff
+// recording wins under ONE-DOOR ranking (marked fields count like any other
+// in fewest differing values).
 func TestAStrictPOSTFitsBothFiledAndUnfiledRecordingsInThePoolsOrder(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	verifyOff(t)
@@ -355,8 +355,8 @@ func TestAStrictPOSTFitsBothFiledAndUnfiledRecordingsInThePoolsOrder(t *testing.
 	plain := postItem("plain", "application/json", `{"id":"x2","t":1}`, time.Millisecond)
 	for _, view := range []bool{false, true} {
 		db := postStore(view, false, []*models.Mock{learned, plain})
-		if served := strictMatchOf(t, newHTTP(), postCall("application/json", `{"t":1,"id":"x2"}`), db, db, nil); served == nil || served.Name != "learned" {
-			t.Fatalf("view=%v: served %v; want learned, the first the call fits", view, served)
+		if served := strictMatchOf(t, newHTTP(), postCall("application/json", `{"t":1,"id":"x2"}`), db, db, nil); served == nil || served.Name != "plain" {
+			t.Fatalf("view=%v: served %v; want plain (0 diffs beats 1 marked diff)", view, served)
 		}
 	}
 }

@@ -1692,6 +1692,12 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					continue
 				}
 				if served != nil {
+					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
+						if skE := h.shrinkingStrict.lookup(sk); skE != nil && input.url != nil {
+							pk, _ := skE.dynIx.exactPathBucket(input.method, input.url.Path, strict)
+							skE.markConsumedForMethod(pk, served, nil, input.method, mockSpentOf(mockDb))
+						}
+					}
 					return true, served, nil, nil
 				}
 				if !envActive && !outsideTest && !hasOTPool && !h.verifying() && !isDryMatch(ctx) && !reread {
@@ -2015,7 +2021,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			}
 			var skEntry *shrinkingStrictEntry
 			if exactMatch && !fallbackOnly && !openOnly && !refusedOnly && !exactGiant && !outsideTest && !hasOTPool && !envActive && !h.verifying() && !isDryMatch(matchCtx) &&
-				!integrations.ExactServing(mockDb) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 64 {
+				!integrations.ExactServing(mockDb) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 16 {
 				if consumed, oneView := integrations.ConsumedInCallView(mockDb); !oneView || len(consumed) == 0 {
 					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
 						skEntry = h.shrinkingStrict.lookup(sk)
@@ -2035,9 +2041,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 			}
 			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, knownNoConsumed, !fallbackOnly && !isDryMatch(matchCtx))
-			if served != nil && skEntry != nil && input.url != nil && input.method != http.MethodGet && input.method != http.MethodHead {
-				pk, _ := skEntry.dynIx.exactPathBucket(input.method, input.url.Path, strict)
-				skEntry.markConsumed(pk, served, own, mockSpentOf(mockDb))
+			if served != nil && skEntry != nil && input.url != nil {
+				pk := ""
+				if served.Spec.HTTPReq != nil {
+					rp, _ := recordedStrictURL(served)
+					pk, _ = skEntry.dynIx.exactPathBucket(string(served.Spec.HTTPReq.Method), rp, strict)
+				}
+				skEntry.markConsumedForMethod(pk, served, own, input.method, mockSpentOf(mockDb))
 			}
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
@@ -4749,6 +4759,22 @@ func sameCursorRequest(m, want *models.Mock) bool {
 		m.Spec.HTTPReq.EffectiveBody() == want.Spec.HTTPReq.EffectiveBody()
 }
 
+// servedBefore orders two recordings the open test may be answered with. When
+// either is shared with a test whose request was open beside it
+// (TestModeInfo.Concurrent), the place each has in the open test's view decides:
+// its own first, then the shared ones in the order the overlap plan offers them.
+// Recorded order would hand a test its neighbour's recording whenever the test
+// that opened first made its call second. With no shared one it is
+// recordedBefore.
+func servedBefore(a, b *models.Mock) bool {
+	if a.TestModeInfo.Concurrent || b.TestModeInfo.Concurrent {
+		if a.TestModeInfo.ID != b.TestModeInfo.ID {
+			return a.TestModeInfo.ID < b.TestModeInfo.ID
+		}
+	}
+	return recordedBefore(a, b)
+}
+
 // recordedBefore orders recordings as they were recorded: the request
 // timestamp is stable across replay (SortOrder is mutated on every match, so
 // it cannot be used); the number mockdb gave each as it wrote it
@@ -7250,7 +7276,11 @@ func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.
 	if r == nil || !statesHTTPLifetimes(mockDb, httpMocks) {
 		return r, ""
 	}
-	return r, sessionCallHint(request, places, exactMatchingForCtx(ctx, mockDb))
+	var closest *models.Mock
+	if diag != nil {
+		closest = diag.closest
+	}
+	return r, sessionCallHint(request, places, exactMatchingForCtx(ctx, mockDb), r, closest)
 }
 
 // viewless makes r the miss of a call whose view a test's begin or end
@@ -7286,7 +7316,7 @@ func viewless(r *models.MockMismatchReport) {
 // no method the exact entry to declare. places are the report's
 // (poolPlaces): a path the hint names stops before the first segment a
 // recording of the pool redacted (redactedPlaces.pathPrefix).
-func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) string {
+func sessionCallHint(request *http.Request, places redactedPlaces, proven bool, report *models.MockMismatchReport, closest *models.Mock) string {
 	host := request.Host
 	if host == "" && request.URL != nil {
 		host = request.URL.Host
@@ -7295,6 +7325,9 @@ func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) 
 	path := "/"
 	if prefix := places.pathPrefix(request.URL.EscapedPath()); prefix != "" {
 		path = prefix
+	}
+	if trimmed := changedPathPrefix(report, closest, request.Method, path); trimmed != "" && len(trimmed) < len(path) {
+		path = trimmed
 	}
 	record := mismatch.RecordCommand()
 	if !proven {
@@ -7326,6 +7359,51 @@ func exactSessionCall(host, method, path string, cut bool) string {
 		return fmt.Sprintf("sessionCalls: [{host: %q, method: %q, pathPrefix: the call's whole path}], a path that begins %q and goes on with segments a recording redacted, which keploy does not show", host, method, path)
 	}
 	return fmt.Sprintf("sessionCalls: [{host: %q, method: %q, pathPrefix: %q}]", host, method, path)
+}
+
+// changedPathPrefix stops a sessionCalls pathPrefix before the first path
+// segment that differs from the closest recording on the same route, so the
+// hint never suggests a per-run dynamic ID segment.
+func changedPathPrefix(report *models.MockMismatchReport, closest *models.Mock, method, livePath string) string {
+	if livePath == "" || livePath == "/" {
+		return livePath
+	}
+	stopBeforeDiff := func(recPath string) string {
+		if recPath == "" || recPath == livePath {
+			return ""
+		}
+		recSegs := strings.Split(strings.TrimPrefix(recPath, "/"), "/")
+		liveSegs := strings.Split(strings.TrimPrefix(livePath, "/"), "/")
+		if len(recSegs) != len(liveSegs) {
+			return ""
+		}
+		for i := range liveSegs {
+			if recSegs[i] != liveSegs[i] {
+				if i == 0 {
+					return ""
+				}
+				return "/" + strings.Join(liveSegs[:i], "/") + "/"
+			}
+		}
+		return ""
+	}
+	if report != nil {
+		for _, fd := range report.FieldDiffs {
+			if fd.Path == "path" && fd.Expected != "" {
+				if p := stopBeforeDiff(fd.Expected); p != "" {
+					return p
+				}
+			}
+		}
+	}
+	if closest != nil && closest.Spec.HTTPReq != nil && strings.EqualFold(string(closest.Spec.HTTPReq.Method), method) {
+		if rp, _ := recordedStrictURL(closest); rp != "" {
+			if p := stopBeforeDiff(rp); p != "" {
+				return p
+			}
+		}
+	}
+	return livePath
 }
 
 // statesHTTPLifetimes reports whether the recording being replayed states its
