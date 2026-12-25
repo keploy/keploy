@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
 // In proxyless / low-latency mode (SetWindowsOpenLate), a request's window may
@@ -633,10 +634,7 @@ func TestLateStartupClaimBeforeFirstRequestSignaled(t *testing.T) {
 }
 
 func TestPreFirstRequestSignaled_Guardrails(t *testing.T) {
-	t.Parallel()
-
 	t.Run("classic_mode_without_SetWindowsOpenLate_does_not_rename_or_note", func(t *testing.T) {
-		t.Parallel()
 		out := make(chan *models.Mock, 16)
 		maps := make(chan models.TestMockMapping, 16)
 		mgr := preFirstReqManager(out, maps)
@@ -660,38 +658,56 @@ func TestPreFirstRequestSignaled_Guardrails(t *testing.T) {
 	})
 
 	t.Run("windowsOpenLate_skips_reusable_and_undelivered_mocks", func(t *testing.T) {
-		t.Parallel()
-		out := make(chan *models.Mock, 16)
-		maps := make(chan models.TestMockMapping, 16)
-		mgr := preFirstReqManager(out, maps)
-		mgr.SetWindowsOpenLate()
+		for _, proven := range []string{"", "1"} {
+			t.Run(provenswitch.Env+"="+proven, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, proven)
+				out := make(chan *models.Mock, 16)
+				maps := make(chan models.TestMockMapping, 16)
+				mgr := preFirstReqManager(out, maps)
+				mgr.SetWindowsOpenLate()
 
-		now := time.Now().Add(-100 * time.Millisecond)
-		mConn := httpMockAt(now)
-		mConn.TestModeInfo.Lifetime = models.LifetimeConnection
-		mConn.Spec.Metadata = map[string]string{"type": "config"}
-		mUndelivered := httpMockAt(now.Add(5 * time.Millisecond))
-		mUndelivered.TestModeInfo.Lifetime = models.LifetimePerTest
-		mUndelivered.MarkUndelivered()
-		mReusable := httpMockAt(now.Add(10 * time.Millisecond))
-		mReusable.TestModeInfo.Lifetime = models.LifetimeSession
-		mReusable.Spec.Metadata = map[string]string{"type": "config"}
+				now := time.Now().Add(-100 * time.Millisecond)
+				mConn := httpMockAt(now)
+				mConn.TestModeInfo.Lifetime = models.LifetimeConnection
+				mConn.Spec.Metadata = map[string]string{"type": "config"}
+				mUndelivered := httpMockAt(now.Add(5 * time.Millisecond))
+				mUndelivered.TestModeInfo.Lifetime = models.LifetimePerTest
+				mUndelivered.MarkUndelivered()
+				mReusable := httpMockAt(now.Add(10 * time.Millisecond))
+				mReusable.TestModeInfo.Lifetime = models.LifetimeSession
+				mReusable.Spec.Metadata = map[string]string{"type": "config"}
+				mSessionData := httpMockAt(now.Add(15 * time.Millisecond))
+				mSessionData.TestModeInfo.Lifetime = models.LifetimeSession
 
-		origConn, origUndel, origReusable := mConn.Name, mUndelivered.Name, mReusable.Name
-		mgr.AddMock(mConn)
-		mgr.AddMock(mUndelivered)
-		mgr.AddMock(mReusable)
-		waitOutQueue(t, mgr)
-		if mConn.Name != origConn || mUndelivered.Name != origUndel || mReusable.Name != origReusable {
-			t.Fatalf("connection/undelivered/session mocks should not be renamed: %q %q %q", mConn.Name, mUndelivered.Name, mReusable.Name)
-		}
-		if n := sentClaimCount(mgr); n != 0 {
-			t.Fatalf("connection/undelivered/session mocks should leave 0 sentClaimed notes, got %d", n)
+				origConn, origUndel, origReusable, origSessionData := mConn.Name, mUndelivered.Name, mReusable.Name, mSessionData.Name
+				mgr.AddMock(mConn)
+				mgr.AddMock(mUndelivered)
+				mgr.AddMock(mReusable)
+				mgr.AddMock(mSessionData)
+				waitOutQueue(t, mgr)
+				if mConn.Name != origConn || mUndelivered.Name != origUndel || mReusable.Name != origReusable {
+					t.Fatalf("proven=%q: connection/undelivered/config-session mocks should not be renamed: %q %q %q", proven, mConn.Name, mUndelivered.Name, mReusable.Name)
+				}
+				if proven == "1" {
+					if mSessionData.Name == origSessionData {
+						t.Fatalf("proven=%q: data-plane session-tier mock should be renamed, kept %q", proven, mSessionData.Name)
+					}
+					if n := sentClaimCount(mgr); n != 1 {
+						t.Fatalf("proven=%q: data-plane session-tier mock should leave 1 sentClaimed note, got %d", proven, n)
+					}
+				} else {
+					if mSessionData.Name != origSessionData {
+						t.Fatalf("proven=%q: data-plane session-tier mock should not be renamed, got %q", proven, mSessionData.Name)
+					}
+					if n := sentClaimCount(mgr); n != 0 {
+						t.Fatalf("proven=%q: connection/undelivered/session mocks should leave 0 sentClaimed notes, got %d", proven, n)
+					}
+				}
+			})
 		}
 	})
 
 	t.Run("capacity_drop_before_firstReqSeen_revokes_first_test_instead_of_mapping_missing_mock", func(t *testing.T) {
-		t.Parallel()
 		out := make(chan *models.Mock) // no reader: send drops on stalledOutClock budget
 		maps := make(chan models.TestMockMapping, 16)
 		mgr := preFirstReqManager(out, maps)
