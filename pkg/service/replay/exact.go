@@ -163,6 +163,10 @@ type exactPlan struct {
 	// (omitted_test_candidates.go). Served via models.ExactServing.Concurrent
 	// without removing them from pool or making them required.
 	omittedCands map[string][]string
+	// overlap holds compact sorted window/mock spans for tests whose recorded
+	// windows overlapped (overlap_candidates.go), computing each test's shared
+	// candidates on demand without materializing O(W*M) maps at plan time.
+	overlap *overlapPlan
 	// background says background serving serves the set (s12Serves): its
 	// staging says so to the agent, and its end does not require its worker
 	// scope answered (unansweredWorker).

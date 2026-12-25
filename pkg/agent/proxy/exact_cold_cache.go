@@ -676,22 +676,37 @@ func (m *MockManager) isColdCacheWorkerName(cfg *coldCacheOwnersConfig, name str
 	return false
 }
 
-// coldSkipNameSet returns the immutable set of recording names owned by v's
-// open test, constructed once per test view.
-func (v *exactView) coldSkipNameSet() map[string]struct{} {
-	if v == nil || len(v.index) == 0 {
-		return nil
+// coldNameSets returns the immutable skip-name and allow-name sets for v's
+// open test, constructed once per test view. Because tests replay sequentially
+// under exact serving, takenByOther(i) (captured in v.taken at install) does
+// not change while v is open, so caching via sync.Once is exact. Any recording
+// in v already taken by another test of an overlap group is placed in allow
+// (never skip) so ColdCacheReadPool can still answer a read repeat in both
+// forward and reverse replay orders.
+func (v *exactView) coldNameSets() (skip, allow map[string]struct{}) {
+	if v == nil || len(v.owned) == 0 {
+		return nil, nil
 	}
 	v.coldSkipOnce.Do(func() {
-		skip := make(map[string]struct{}, len(v.index))
-		for name := range v.index {
-			if name != "" {
-				skip[name] = struct{}{}
+		skipMap := make(map[string]struct{}, len(v.owned))
+		var allowMap map[string]struct{}
+		for i, mk := range v.owned {
+			if mk == nil || mk.Name == "" {
+				continue
 			}
+			if v.takenByOther(i) {
+				if allowMap == nil {
+					allowMap = make(map[string]struct{})
+				}
+				allowMap[mk.Name] = struct{}{}
+				continue
+			}
+			skipMap[mk.Name] = struct{}{}
 		}
-		v.coldSkipNames = skip
+		v.coldSkipNames = skipMap
+		v.coldAllowNames = allowMap
 	})
-	return v.coldSkipNames
+	return v.coldSkipNames, v.coldAllowNames
 }
 
 // scopeColdCacheIdentity returns the open test ID (explicitly set by
@@ -1337,6 +1352,7 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 
 	var openTest string
 	var skipNames map[string]struct{}
+	var allowNames map[string]struct{}
 	var explicitProcessKey string
 	var fallbackCursor string
 
@@ -1359,7 +1375,7 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 			return integrations.ColdCacheSet{}, false
 		}
 		openTest = v.test
-		skipNames = v.coldSkipNameSet()
+		skipNames, allowNames = v.coldNameSets()
 		explicitProcessKey = v.poolKey
 		if pk := m.exact.poolCursor.Load(); pk != nil {
 			fallbackCursor = *pk
@@ -1403,6 +1419,7 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 			OpenTest:           openTest,
 			Pivot:              pivot,
 			SkipNames:          skipNames,
+			AllowNames:         allowNames,
 			FirstRecordedFirst: cfg.firstRecordedFirst,
 		}, true
 	}
@@ -1444,6 +1461,7 @@ func (m *MockManager) coldCachePoolWithView(v *exactView, kind models.Kind, keys
 		OpenTest:           openTest,
 		Pivot:              pivot,
 		SkipNames:          skipNames,
+		AllowNames:         allowNames,
 		FirstRecordedFirst: cfg.firstRecordedFirst,
 	}, true
 }

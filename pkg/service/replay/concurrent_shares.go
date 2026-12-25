@@ -402,29 +402,49 @@ func (p *exactPlan) shareConcurrent(mappings map[string][]models.MockEntry) map[
 }
 
 // concurrentServing is what test name is served as non-required concurrent
-// candidates: its concurrency-group shares (when sharing) plus any unmapped
-// in-window candidates for a test omitted from mappings.yaml, in recorded
-// order and deduplicated.
+// candidates: its concurrency-group shares (when sharing), its overlap-window
+// candidates, and any unmapped in-window candidates for a test omitted from
+// mappings.yaml, in recorded order and deduplicated.
 func (p *exactPlan) concurrentServing(name string) []string {
 	if p == nil {
 		return nil
 	}
-	var out []string
+	var sources [][]string
 	if p.share != nil && p.share.sharing {
-		out = append(out, p.share.cands[name]...)
+		if s := p.share.cands[name]; len(s) > 0 {
+			sources = append(sources, s)
+		}
 	}
-	if cands := p.omittedCands[name]; len(cands) > 0 {
-		if len(out) == 0 {
-			return append([]string(nil), cands...)
-		}
-		seen := make(map[string]bool, len(out))
-		for _, n := range out {
-			seen[n] = true
-		}
-		for _, n := range cands {
-			if !seen[n] {
-				out = append(out, n)
+	if s := p.overlapCandidatesFor(name); len(s) > 0 {
+		sources = append(sources, s)
+	}
+	if s := p.omittedCands[name]; len(s) > 0 {
+		sources = append(sources, s)
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	if len(sources) == 1 && len(p.ownedSet[name]) == 0 {
+		return append([]string(nil), sources[0]...)
+	}
+	owned := p.ownedSet[name]
+	var out []string
+	var seen map[string]bool
+	for _, list := range sources {
+		for _, n := range list {
+			if n == "" || owned[n] {
+				continue
 			}
+			if len(sources) > 1 {
+				if seen == nil {
+					seen = make(map[string]bool, len(list))
+				}
+				if seen[n] {
+					continue
+				}
+				seen[n] = true
+			}
+			out = append(out, n)
 		}
 	}
 	return out

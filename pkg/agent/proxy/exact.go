@@ -203,6 +203,12 @@ type exactView struct {
 	// makes its call first (claims), and none is required of the test. nil
 	// for a view with none.
 	cand []bool
+	// taken snapshots the positions of owned already claimed by another test
+	// when this view was installed (valid while v.epoch matches
+	// v.installed.Epoch; nil when none). Allows liveList.firstLive to skip
+	// already-claimed entries in O(1) amortized without acquiring claims.mu on
+	// every read.
+	taken []bool
 	// claims is the manager's claims on the shared recordings.
 	claims *exactClaims
 	// follow says which of the view's recordings a parser answered for
@@ -367,10 +373,12 @@ type exactView struct {
 	// made of each tree, MockIndex and key, at the version of the tree's
 	// key index it made it at. Under shownMu.
 	walked map[shownAt]*verifyWalk
-	// coldSkipOnce / coldSkipNames lazily caches the set of recording names
-	// owned by this test view for ColdCacheSet.SkipNames (once per view).
-	coldSkipOnce  sync.Once
-	coldSkipNames map[string]struct{}
+	// coldSkipOnce / coldSkipNames / coldAllowNames lazily caches the sets of
+	// recording names for ColdCacheSet.SkipNames and ColdCacheSet.AllowNames
+	// (once per view).
+	coldSkipOnce   sync.Once
+	coldSkipNames  map[string]struct{}
+	coldAllowNames map[string]struct{}
 	// stamp is the learn tracker's open test (learn.Tracker.OpenEpoch) as
 	// the test's view was installed (exactState.stampTest), set before the
 	// view is published and never changed: 0 for a pool view, with no
@@ -667,71 +675,171 @@ func (e *exactState) stampTest(open *func() uint64, test string) uint64 {
 	return n
 }
 
-// exactClaims are, in one staging (stagingEpoch), the shared recordings
-// (models.ExactServing.Concurrent) the tests answered calls with, each by the
-// test that did: a shared recording answers at most once in the staging,
-// whichever of the tests it is shared with makes its call first. A staging
-// after it starts afresh.
+// exactClaim records which test consumed a recording in one staging and
+// whether it was consumed as a shared candidate (models.ExactServing.Concurrent)
+// or as an owned recording. Tracking both under one lock ensures a recording
+// shared across overlapping recorded tests answers at most once in the staging
+// regardless of which test (listed owner or overlapping sibling) runs first.
+type exactClaim struct {
+	test   string
+	shared bool
+}
+
+// exactClaims are, in one staging (stagingEpoch), the recordings the tests
+// answered calls with, each by the test that did: a recording shared across
+// overlapping tests answers at most once in the staging, whichever of the
+// tests it belongs to makes its call first. A staging after it starts afresh.
 type exactClaims struct {
 	mu    sync.Mutex
 	epoch uint64
-	by    map[string]string
+	by    map[string]exactClaim
 }
 
 // in is the claims of staging epoch, with mu held: emptied when they were
 // another staging's.
-func (c *exactClaims) in(epoch uint64) map[string]string {
+func (c *exactClaims) in(epoch uint64) map[string]exactClaim {
 	if c.by == nil || c.epoch != epoch {
-		c.epoch, c.by = epoch, map[string]string{}
+		c.epoch, c.by = epoch, map[string]exactClaim{}
 	}
 	return c.by
 }
 
-// claimant is the test that answered with name in staging epoch, if one did.
+// claimant is the test that answered with name as a shared candidate in staging
+// epoch, if one did.
 func (c *exactClaims) claimant(epoch uint64, name string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.epoch != epoch {
 		return "", false
 	}
-	t, ok := c.by[name]
-	return t, ok
+	cl, ok := c.by[name]
+	if !ok || !cl.shared {
+		return "", false
+	}
+	return cl.test, true
 }
 
-// claim gives name to test in staging epoch, and reports whether it is test's
-// now: it was no test's, or test's already.
+// claim gives shared recording name to test in staging epoch, and reports
+// whether it is test's now: it was no test's (neither owned nor shared), or
+// test's already.
 func (c *exactClaims) claim(epoch uint64, name, test string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	by := c.in(epoch)
-	if t, ok := by[name]; ok {
-		return t == test
+	if cl, ok := by[name]; ok {
+		return cl.test == test
 	}
-	by[name] = test
+	by[name] = exactClaim{test: test, shared: true}
 	return true
 }
 
-// release gives back every shared recording test answered with in staging
-// epoch: a test opened again (a retry) starts afresh, as with its own.
+// claimOwned records that test consumed its own listed recording name in
+// staging epoch, refusing if another test already claimed name as a shared
+// candidate. Overwriting a prior non-shared owned claim is intentional to
+// preserve legacy non-overlapping multi-owner test fixtures while preventing
+// any double-serve across overlapping tests' shared candidates.
+func (c *exactClaims) claimOwned(epoch uint64, name, test string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	by := c.in(epoch)
+	if cl, ok := by[name]; ok {
+		if cl.shared && cl.test != test {
+			return false
+		}
+		if cl.test == test {
+			return true
+		}
+	}
+	by[name] = exactClaim{test: test, shared: false}
+	return true
+}
+
+// isClaimed reports whether name was already consumed by any test (owned or
+// shared) in staging epoch. Used by pool-view Ahead consumes so a recording
+// already served to an earlier overlapping sibling cannot be served again in
+// the gap before the next test opens.
+func (c *exactClaims) isClaimed(epoch uint64, name string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch {
+		return false
+	}
+	_, ok := c.by[name]
+	return ok
+}
+
+// snapshotTaken returns a per-position slice marking entries of owned already
+// claimed by another test in staging epoch, taking claims.mu once at view
+// install. When test == "" (a pool view serving ahead recordings), any prior
+// claim in epoch hides the entry. Returns nil (zero allocations) when no entry
+// in owned is taken.
+func (c *exactClaims) snapshotTaken(epoch uint64, test string, owned []*models.Mock, cand []bool) []bool {
+	if c == nil || len(owned) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch || len(c.by) == 0 {
+		return nil
+	}
+	var taken []bool
+	for i, mk := range owned {
+		if mk == nil || mk.Name == "" {
+			continue
+		}
+		cl, ok := c.by[mk.Name]
+		if !ok || (test != "" && cl.test == test) {
+			continue
+		}
+		asCand := test == "" || (i < len(cand) && cand[i])
+		if asCand || cl.shared {
+			if taken == nil {
+				taken = make([]bool, len(owned))
+			}
+			taken[i] = true
+		}
+	}
+	return taken
+}
+
+// release gives back every recording test answered with in staging epoch:
+// a test opened again (a retry) starts afresh, as with its own.
 func (c *exactClaims) release(epoch uint64, test string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	by := c.in(epoch)
-	for n, t := range by {
-		if t == test {
+	for n, cl := range by {
+		if cl.test == test {
 			delete(by, n)
 		}
 	}
 }
 
-// takenByOther reports whether name was claimed in staging epoch by a test
-// other than test.
-func (c *exactClaims) takenByOther(epoch uint64, name, test string) bool {
+// takenByOther reports whether name was already consumed in staging epoch by a
+// test other than test. When asCand is true (a shared candidate slot) or
+// test == "" (a pool view serving ahead recordings), any prior consume by
+// another test (owned or shared) hides it. When asCand is false on a test view
+// (an owned slot), only a prior shared claim by another test hides it.
+func (c *exactClaims) takenByOther(epoch uint64, name, test string, asCand bool) bool {
 	if c == nil {
 		return false
 	}
-	t, ok := c.claimant(epoch, name)
-	return ok && t != test
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != epoch {
+		return false
+	}
+	cl, ok := c.by[name]
+	if !ok || (test != "" && cl.test == test) {
+		return false
+	}
+	if asCand || test == "" {
+		return true
+	}
+	return cl.shared
 }
 
 // reachedWorker is what ServeExactWorker last said: the worker-scope mocks
@@ -3219,8 +3327,26 @@ func (m *MockManager) serveExactTest(test string, owned, cands []*models.Mock, b
 			// (roundState.bindLocked), so no snapshot reads the tracker
 			// between the stamp's read and the view's start.
 			v.stamp = m.exact.stampTest(m.openTestEpoch.Load(), test)
-			epoch := m.stagingEpoch.Load()
+			epoch := v.installed.Epoch
 			m.exact.claims.release(epoch, test)
+			var rolledBack bool
+			for _, a := range answered {
+				if v.carried[a.owned.Name] {
+					if !m.exact.claims.claimOwned(epoch, a.owned.Name, test) {
+						if idx, ok := v.index[a.owned.Name]; ok {
+							v.consumed[idx] = false
+						}
+						delete(v.carried, a.owned.Name)
+						rolledBack = true
+					}
+				}
+			}
+			if rolledBack {
+				v.order = slices.DeleteFunc(v.order, func(idx int) bool {
+					return !v.consumed[idx]
+				})
+			}
+			v.taken = m.exact.claims.snapshotTaken(epoch, test, v.owned, v.cand)
 			m.reopenLocked(v)
 			m.exact.begun.add(epoch, owned)
 			m.restoreStartupOutsideLocked()
@@ -3327,10 +3453,20 @@ func (v *exactView) isCand(i int) bool {
 	return i < len(v.cand) && v.cand[i]
 }
 
-// takenByOther reports whether owned position i is a shared recording another
-// test answered with in the current staging.
+// takenValid reports whether the install-time v.taken snapshot is still valid
+// for the current staging epoch (false once stagingEpoch advances).
+func (v *exactView) takenValid() bool {
+	return v.taken != nil && (v.epoch == nil || v.epoch.Load() == v.installed.Epoch)
+}
+
+// takenByOther reports whether owned position i was already consumed by
+// another test in the current staging. Checks the install-time snapshot first
+// (lock-free while the staging epoch matches install), then live claims.
 func (v *exactView) takenByOther(i int) bool {
-	return v.isCand(i) && v.epoch != nil && v.claims.takenByOther(v.epoch.Load(), v.owned[i].Name, v.test)
+	if v.takenValid() && i >= 0 && i < len(v.taken) && v.taken[i] {
+		return true
+	}
+	return v.epoch != nil && v.claims.takenByOther(v.epoch.Load(), v.owned[i].Name, v.test, v.isCand(i))
 }
 
 // add files mocks into v as the mocks it answers, each at most once: the
@@ -3779,6 +3915,7 @@ func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*model
 		v.gen = m.exact.gen.Add(1)
 		v.index = make(map[string]int, len(ahead))
 		v.addOwned(ahead)
+		v.claims = &m.exact.claims
 		v.consumed = make([]bool, len(v.owned))
 		v.served = make([]*models.Mock, len(v.owned))
 		for _, a := range answered {
@@ -3809,6 +3946,9 @@ func (m *MockManager) ServeExactPool(key string, names []string, ahead ...*model
 	m.vars.InScope(func(scope uint64) {
 		v.scope, v.scoped = scope, true
 		m.installExactWith(v, func(r *roundState) {
+			if len(v.owned) > 0 {
+				v.taken = m.exact.claims.snapshotTaken(v.installed.Epoch, "", v.owned, nil)
+			}
 			m.settleAheadLocked(r, answered, v, func(name string) (bool, bool) { return false, kept[name] })
 		})
 	})
@@ -4264,7 +4404,7 @@ func (m *MockManager) ExactTakenCandidates(kind models.Kind) []*models.Mock {
 	}
 	var out []*models.Mock
 	for i, mk := range v.owned {
-		if (kind == "" || mk.Kind == kind) && v.takenByOther(i) {
+		if (kind == "" || mk.Kind == kind) && v.isCand(i) && v.takenByOther(i) {
 			out = append(out, mk)
 		}
 	}
@@ -4325,6 +4465,19 @@ func (m *MockManager) missMadeInStaging(r *models.MockMismatchReport) bool {
 	return m.exactMissStaging()
 }
 
+// takenForLiveLocked returns v.taken when still valid for the current staging
+// epoch, or clears l.skip once if stagingEpoch advanced since install. Under v.mu.
+func (v *exactView) takenForLiveLocked(l *liveList) []bool {
+	if v.takenValid() {
+		return v.taken
+	}
+	if l.hasTaken {
+		clear(l.skip)
+		l.hasTaken = false
+	}
+	return nil
+}
+
 // unanswered is the view's test mocks that have not answered, of kind (every
 // kind for ""), in recorded order; with sessionOnly, those staged in the
 // session tier. A pool view's are the next test's mocks in flight when it
@@ -4339,9 +4492,10 @@ func (v *exactView) unanswered(kind models.Kind, sessionOnly ...bool) []*models.
 	defer v.mu.Unlock()
 	k := liveKey{kind: kind, session: only}
 	l := v.liveListLocked(k)
+	taken := v.takenForLiveLocked(l)
 	var out []*models.Mock
 	visited := 0
-	for j := l.firstLive(0, v.consumed, &visited); j < len(l.at); j = l.firstLive(j+1, v.consumed, &visited) {
+	for j := l.firstLive(0, v.consumed, taken, &visited); j < len(l.at); j = l.firstLive(j+1, v.consumed, taken, &visited) {
 		visited++
 		if i := l.at[j]; !v.takenByOther(i) {
 			out = append(out, v.owned[i])
@@ -4423,8 +4577,9 @@ func (v *exactView) liveChunk(k liveKey, j, size int, got []*models.Mock) ([]*mo
 	if j < len(l.at) {
 		from = l.at[j]
 	}
+	taken := v.takenForLiveLocked(l)
 	for len(got) < size {
-		if j = l.firstLive(j, v.consumed, &visited); j >= len(l.at) {
+		if j = l.firstLive(j, v.consumed, taken, &visited); j >= len(l.at) {
 			break
 		}
 		visited++
@@ -4501,8 +4656,10 @@ func (k liveKey) what() string {
 // order so finds its next unanswered mock without walking the ones before.
 type liveList struct {
 	at []int
-	// skip[j] > j says each of at[j:skip[j]] is consumed; 0 says nothing.
-	skip []int32
+	// skip[j] > j says each of at[j:skip[j]] is consumed (or taken while
+	// stagingEpoch matches install, flagged by hasTaken); 0 says nothing.
+	skip     []int32
+	hasTaken bool
 }
 
 // liveListLocked is v's liveList for k, built on its first use. A keyed
@@ -4530,12 +4687,19 @@ func (v *exactView) liveListLocked(k liveKey) *liveList {
 	return l
 }
 
-// firstLive is the first j at or after from whose position consumed does not
-// mark, or len(at); it adds each consumed position it looks at to *visited.
-// Under the view's lock.
-func (l *liveList) firstLive(from int, consumed []bool, visited *int) int {
+// firstLive is the first j at or after from whose position neither consumed
+// nor taken marks, or len(at); it adds each skipped position it looks at to
+// *visited. Under the view's lock.
+func (l *liveList) firstLive(from int, consumed, taken []bool, visited *int) int {
 	r := from
-	for r < len(l.at) && consumed[l.at[r]] {
+	for r < len(l.at) {
+		pos := l.at[r]
+		if !consumed[pos] && (taken == nil || !taken[pos]) {
+			break
+		}
+		if taken != nil && !consumed[pos] && taken[pos] {
+			l.hasTaken = true
+		}
 		*visited++
 		if s := int(l.skip[r]); s > r && !liveReadsWalk.Load() {
 			r = s
@@ -6087,9 +6251,20 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 				v.mu.Unlock()
 				return exactRefused, nil, nil
 			}
-			// A shared recording answers once in the staging: for the
-			// first of the tests it is shared with to make its call.
-			if v.isCand(i) && !m.exact.claims.claim(m.stagingEpoch.Load(), mk.Name, v.test) {
+			// A recording shared across overlapping tests answers once in the
+			// staging: for whichever test (listed owner, overlapping sibling, or
+			// pool-view Ahead call) makes its call first.
+			if v.isCand(i) {
+				if !m.exact.claims.claim(m.stagingEpoch.Load(), mk.Name, v.test) {
+					v.mu.Unlock()
+					return exactRefused, nil, nil
+				}
+			} else if v.test != "" {
+				if !m.exact.claims.claimOwned(m.stagingEpoch.Load(), mk.Name, v.test) {
+					v.mu.Unlock()
+					return exactRefused, nil, nil
+				}
+			} else if m.exact.claims.isClaimed(m.stagingEpoch.Load(), mk.Name) {
 				v.mu.Unlock()
 				return exactRefused, nil, nil
 			}
