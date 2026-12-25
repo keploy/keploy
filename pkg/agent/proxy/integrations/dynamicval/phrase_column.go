@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -48,6 +49,14 @@ const (
 	maxPhraseLeavesPerText    = 512
 	maxPhraseWordsPerText     = 2048
 	maxPhraseDecodeInputBytes = maxDecodeInputBytes + len("Authorization: Bearer ")
+
+	phraseCutReasonTextSize    = "text exceeded 64 KiB"
+	phraseCutReasonLeafLimit   = "more than 512 strings in text"
+	phraseCutReasonWordLimit   = "more than 2048 words in long text"
+	phraseCutReasonJSONDepth   = "JSON depth exceeded 8"
+	phraseCutReasonJSONSyntax  = "invalid JSON syntax"
+	phraseCutReasonFormEscape  = "malformed form escape"
+	phraseCutReasonSkippedBody = "skipped or undecodable body"
 )
 
 func maxGeneratedPhraseRepeats(n int) int {
@@ -142,7 +151,7 @@ func hasASCIIDigit(s string) bool {
 }
 
 func isSkippedAnswerDateScalar(s string) bool {
-	if len(s) > 48 {
+	if len(s) > maxTimestampLen {
 		return false
 	}
 	if isSkippedAnswerDateWord(s) {
@@ -151,9 +160,7 @@ func isSkippedAnswerDateScalar(s string) bool {
 	if !hasASCIIDigit(s) {
 		return false
 	}
-	return isDateOrTimestampOnlyScalar(s) ||
-		isTimestampOrDateToken(s) ||
-		isKnownSetSkippedDate(s)
+	return isDateOrTimestampOnlyScalar(s)
 }
 
 func isSkippedAnswerDateWord(w string) bool {
@@ -265,10 +272,69 @@ func (b *phraseHashBatch) addRec(s *KnownSet, h uint64) {
 	}
 }
 
-// indexPhraseScalarIntoBatch hashes a trimmed <=MaxGeneratedPhraseLen scalar
-// and all of its >=3-letter words into batch. On pure ASCII strings it runs in
-// a single zero-allocation pass (fusing UTF-8 check, whole-string FNV-1a, and
-// word-run FNV-1a). Falls back to Unicode rune decoding on any byte >= 0x80.
+// isWholePhraseCandidate reports whether trimmed can ever be queried as a
+// whole generated phrase: 4..256 bytes, contains at least one ASCII space,
+// zero ASCII digits, valid UTF-8, and 2..4 plain alphabetic words.
+func isWholePhraseCandidate(trimmed string) bool {
+	if len(trimmed) < 4 || len(trimmed) > MaxGeneratedPhraseLen {
+		return false
+	}
+	if strings.IndexByte(trimmed, ' ') < 0 {
+		return false
+	}
+	return visitGeneratedPhraseWords(trimmed, nil)
+}
+
+func isShortCompoundPhraseWord(trimmed string) bool {
+	if len(trimmed) < 4 || len(trimmed) > 48 || strings.IndexByte(trimmed, ' ') >= 0 {
+		return false
+	}
+	if strings.IndexByte(trimmed, '-') < 0 && strings.IndexByte(trimmed, '\'') < 0 && !strings.ContainsRune(trimmed, '\u2019') {
+		return false
+	}
+	maxContig, ok := visitPhraseWordTokens(trimmed, nil)
+	return ok && maxContig < MinGeneratedPhraseKnownWordLetters
+}
+
+// isRandomTokenOrHexChunk reports whether an ASCII alphanumeric chunk that
+// mixes letters and digits looks like a hex ID / UUID segment (>= 6 hex chars)
+// or a long mixed alphanumeric token (>= 12 chars with >= 2 digits, such as
+// ULID, KSUID, NanoID, or Base64/JWT signature) rather than a human word.
+func isRandomTokenOrHexChunk(s string, wordStart, wordEnd int) bool {
+	n := len(s)
+	lo := wordStart
+	for lo > 0 && isASCIIAlnumByte(s[lo-1]) {
+		lo--
+	}
+	hi := wordEnd
+	for hi < n && isASCIIAlnumByte(s[hi]) {
+		hi++
+	}
+	chunkLen := hi - lo
+	if chunkLen < 6 {
+		return false
+	}
+	digits := 0
+	allHex := true
+	for i := lo; i < hi; i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if !((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			allHex = false
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	return allHex || (chunkLen >= 12 && digits >= 2)
+}
+
+// indexPhraseScalarIntoBatch hashes a trimmed <=MaxGeneratedPhraseLen scalar's
+// >=3-letter words and (only for whole-phrase candidates: 4..256 bytes, space,
+// zero digits, 2..4 alphabetic words) its whole-string digest into batch. On
+// pure ASCII strings it runs in a single zero-allocation pass. Falls back to
+// Unicode rune decoding on any byte >= 0x80.
 func (s *KnownSet) indexPhraseScalarIntoBatch(trimmed string, isInbound, isAnswer, isRequest bool, batch *phraseHashBatch) {
 	if !isInbound && isSkippedAnswerDateScalar(trimmed) {
 		return
@@ -277,12 +343,19 @@ func (s *KnownSet) indexPhraseScalarIntoBatch(trimmed string, isInbound, isAnswe
 	wordH := fnvOffset64
 	wordStart := -1
 	wordLen := 0
+	hasSpace := false
+	hasDigit := false
 	n := len(trimmed)
 	for i := 0; i < n; i++ {
 		c := trimmed[i]
 		if c >= utf8.RuneSelf {
 			s.indexPhraseScalarUnicodeIntoBatch(trimmed, isInbound, isAnswer, isRequest, batch)
 			return
+		}
+		if c == ' ' {
+			hasSpace = true
+		} else if c >= '0' && c <= '9' {
+			hasDigit = true
 		}
 		lc := c
 		if lc >= 'A' && lc <= 'Z' {
@@ -301,7 +374,10 @@ func (s *KnownSet) indexPhraseScalarIntoBatch(trimmed string, isInbound, isAnswe
 			wordLen++
 		} else if wordStart >= 0 {
 			if wordLen >= MinGeneratedPhraseKnownWordLetters {
-				if isInbound || !isSkippedAnswerDateWord(trimmed[wordStart:i]) {
+				skipRandom := !isInbound &&
+					((wordStart > 0 && trimmed[wordStart-1] >= '0' && trimmed[wordStart-1] <= '9') || (c >= '0' && c <= '9')) &&
+					isRandomTokenOrHexChunk(trimmed, wordStart, i)
+				if !skipRandom && (isInbound || !isSkippedAnswerDateWord(trimmed[wordStart:i])) {
 					batch.addWord(s, wordH)
 				}
 			}
@@ -310,24 +386,36 @@ func (s *KnownSet) indexPhraseScalarIntoBatch(trimmed string, isInbound, isAnswe
 		}
 	}
 	if wordStart >= 0 && wordLen >= MinGeneratedPhraseKnownWordLetters {
-		if isInbound || !isSkippedAnswerDateWord(trimmed[wordStart:]) {
+		skipRandom := !isInbound &&
+			wordStart > 0 && trimmed[wordStart-1] >= '0' && trimmed[wordStart-1] <= '9' &&
+			isRandomTokenOrHexChunk(trimmed, wordStart, n)
+		if !skipRandom && (isInbound || !isSkippedAnswerDateWord(trimmed[wordStart:])) {
 			batch.addWord(s, wordH)
 		}
 	}
-	batch.addWord(s, wholeH)
-	if isAnswer || isRequest {
-		batch.addRec(s, wholeH)
+	if !hasDigit {
+		if hasSpace && isWholePhraseCandidate(trimmed) {
+			batch.addWord(s, wholeH)
+			if isAnswer || isRequest {
+				batch.addRec(s, wholeH)
+			}
+		} else if !hasSpace && isShortCompoundPhraseWord(trimmed) {
+			batch.addWord(s, wholeH)
+		}
 	}
 }
 
 func (s *KnownSet) indexPhraseScalarUnicodeIntoBatch(trimmed string, isInbound, isAnswer, isRequest bool, batch *phraseHashBatch) {
-	if !utf8.ValidString(trimmed) {
-		return
-	}
-	if wholeH, ok := hashUnicodeLower(trimmed); ok {
-		batch.addWord(s, wholeH)
-		if isAnswer || isRequest {
-			batch.addRec(s, wholeH)
+	if isWholePhraseCandidate(trimmed) {
+		if wholeH, ok := hashUnicodeLower(trimmed); ok {
+			batch.addWord(s, wholeH)
+			if isAnswer || isRequest {
+				batch.addRec(s, wholeH)
+			}
+		}
+	} else if isShortCompoundPhraseWord(trimmed) {
+		if wholeH, ok := hashUnicodeLower(trimmed); ok {
+			batch.addWord(s, wholeH)
 		}
 	}
 	visitUnicodeLetterRuns(trimmed, MinGeneratedPhraseKnownWordLetters, func(w string) {
@@ -376,7 +464,7 @@ func decodeJWTOrBase64JSONPayload(s string) ([]byte, bool) {
 	return nil, false
 }
 
-func (s *KnownSet) markPhraseCut(isInbound, isAnswer, isRequest bool) {
+func (s *KnownSet) markPhraseCutReason(isInbound, isAnswer, isRequest bool, reason string) {
 	if s == nil || s.frozen.Load() {
 		return
 	}
@@ -388,8 +476,38 @@ func (s *KnownSet) markPhraseCut(isInbound, isAnswer, isRequest bool) {
 		if isRequest {
 			s.recordedPhraseCut = true
 		}
+		if s.phraseCutReason == "" && reason != "" {
+			s.phraseCutReason = reason
+		}
 	}
 	s.mu.Unlock()
+}
+
+// MarkPhraseCut marks the generated-phrase index on s as incomplete with a
+// fixed constant reason (never user payload data) so generated-phrase
+// promotion fails closed for this set.
+func (s *KnownSet) MarkPhraseCut(reason string) {
+	if reason == "" {
+		reason = phraseCutReasonSkippedBody
+	}
+	s.markPhraseCutReason(true, true, true, reason)
+}
+
+// PhraseCutReason returns the first fixed constant limit reason that cut the
+// phrase index on s, or "" if the phrase index is complete.
+func (s *KnownSet) PhraseCutReason() string {
+	if s == nil {
+		return ""
+	}
+	if s.frozen.Load() {
+		return s.frozenPhraseCutReason
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return s.frozenPhraseCutReason
+	}
+	return s.phraseCutReason
 }
 
 func (s *KnownSet) addLongTextWords(text string, isInbound, isAnswer, isRequest bool, wordsUsed *int) bool {
@@ -400,9 +518,11 @@ func (s *KnownSet) addLongTextWords(text string, isInbound, isAnswer, isRequest 
 		return false
 	}
 	cut := false
+	cutReason := ""
 	if len(text) > maxPhraseTextScanBytes {
 		text = text[:maxPhraseTextScanBytes]
 		cut = true
+		cutReason = phraseCutReasonTextSize
 	}
 	var bit uint8
 	switch {
@@ -423,6 +543,9 @@ func (s *KnownSet) addLongTextWords(text string, isInbound, isAnswer, isRequest 
 			}
 			if *wordsUsed >= maxPhraseWordsPerText {
 				cut = true
+				if cutReason == "" {
+					cutReason = phraseCutReasonWordLimit
+				}
 				return
 			}
 			if wh, ok := hashUnicodeLower(w); ok {
@@ -436,6 +559,9 @@ func (s *KnownSet) addLongTextWords(text string, isInbound, isAnswer, isRequest 
 			}
 			if isRequest {
 				s.recordedPhraseCut = true
+			}
+			if s.phraseCutReason == "" && cutReason != "" {
+				s.phraseCutReason = cutReason
 			}
 		}
 	}
@@ -459,8 +585,9 @@ func (s *KnownSet) addPhraseAndWordsDepthBatch(v string, isInbound, isAnswer, is
 		if dec, ok := decodeJWTOrBase64JSONPayload(trimmed); ok {
 			emitted := 0
 			wordsUsed := 0
-			_, decCut, _ := decodePhraseJSONLeaves(string(dec), func(leaf string) bool {
+			_, decCutReason, _ := decodePhraseJSONLeaves(string(dec), func(leaf string) bool {
 				if emitted >= maxPhraseLeavesPerText {
+					s.markPhraseCutReason(isInbound, isAnswer, isRequest, phraseCutReasonLeafLimit)
 					return false
 				}
 				t := trimASCIIWhitespace(leaf)
@@ -474,8 +601,8 @@ func (s *KnownSet) addPhraseAndWordsDepthBatch(v string, isInbound, isAnswer, is
 				s.addPhraseAndWordsDepthBatch(t, isInbound, isAnswer, isRequest, 1, batch)
 				return true
 			})
-			if decCut {
-				s.markPhraseCut(isInbound, isAnswer, isRequest)
+			if decCutReason != "" {
+				s.markPhraseCutReason(isInbound, isAnswer, isRequest, decCutReason)
 			}
 			return
 		}
@@ -667,13 +794,68 @@ func finishJSONValue(stack *[maxInboundFieldJSONDepth + 2]byte, depth int, parse
 	}
 }
 
+// scanJSONKeyIfHasSpace scans a JSON object key starting at s[pos] == '"'.
+// Schema keys without spaces (e.g. "garden_id", "table") return val="" with
+// zero heap allocations. Keys containing a space (e.g. "Alice Smith" in a
+// name-keyed map) are returned so they are indexed just like values.
+func scanJSONKeyIfHasSpace(s string, pos int) (val string, next int, ok bool, hitLimit bool) {
+	n := len(s)
+	hasEscape := false
+	hasSpace := false
+	hasUnicodeEsc := false
+	for i := pos + 1; i < n; {
+		b := s[i]
+		if b == '"' {
+			if !hasEscape {
+				if hasSpace {
+					return s[pos+1 : i], i + 1, true, false
+				}
+				return "", i + 1, true, false
+			}
+			if !hasSpace && !hasUnicodeEsc {
+				return "", i + 1, true, false
+			}
+			var out string
+			if err := json.Unmarshal([]byte(s[pos:i+1]), &out); err != nil {
+				return "", pos, false, false
+			}
+			if strings.IndexByte(out, ' ') >= 0 {
+				return out, i + 1, true, false
+			}
+			return "", i + 1, true, false
+		}
+		if b == ' ' {
+			hasSpace = true
+			i++
+			continue
+		}
+		if b == '\\' {
+			hasEscape = true
+			if i+1 >= n {
+				return "", pos, false, true
+			}
+			if s[i+1] == 'u' {
+				hasUnicodeEsc = true
+			}
+			i += 2
+			continue
+		}
+		if b < 0x20 {
+			return "", pos, false, false
+		}
+		i++
+	}
+	return "", pos, false, true
+}
+
 // decodePhraseJSONLeaves scans one or more top-level JSON objects/arrays
 // (including NDJSON) up to maxPhraseTextScanBytes with zero heap allocations
-// on unescaped JSON strings, skipping object keys and emitting string values.
-// It reports (isJSON, wasCut, syntaxErr). Whenever a work limit (64 KiB cap,
+// on unescaped JSON strings, skipping space-less object keys while emitting
+// string values and object keys containing spaces (e.g. name-keyed maps).
+// It reports (isJSON, cutReason, syntaxErr). Whenever a work limit (64 KiB cap,
 // leaf cap, depth > 8) or a syntax error mid-JSON (e.g. NaN) cuts a JSON
-// stream, wasCut is true so top-level callers fail closed.
-func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON bool, wasCut bool, syntaxErr bool) {
+// stream, cutReason is non-empty so top-level callers fail closed.
+func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON bool, cutReason string, syntaxErr bool) {
 	limit := len(jsonText)
 	truncated := false
 	if limit > maxPhraseTextScanBytes {
@@ -694,7 +876,10 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 		}
 		if depth == 0 {
 			if pos >= limit {
-				return parsedAny, parsedAny && truncated, false
+				if parsedAny && truncated {
+					return true, phraseCutReasonTextSize, false
+				}
+				return parsedAny, "", false
 			}
 			switch s[pos] {
 			case '{':
@@ -707,21 +892,21 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 				pos++
 			default:
 				if parsedAny {
-					return true, true, true
+					return true, phraseCutReasonJSONSyntax, true
 				}
-				return false, false, true
+				return false, "", true
 			}
 			continue
 		}
 
 		if pos >= limit {
 			if truncated && (startedValid || parsedAny) {
-				return true, true, false
+				return true, phraseCutReasonTextSize, false
 			}
 			if startedValid || parsedAny {
-				return true, true, true
+				return true, phraseCutReasonJSONSyntax, true
 			}
-			return false, false, true
+			return false, "", true
 		}
 
 		switch stack[depth-1] {
@@ -734,30 +919,33 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 			}
 			if s[pos] != '"' {
 				if parsedAny || startedValid {
-					return true, true, true
+					return true, phraseCutReasonJSONSyntax, true
 				}
-				return false, false, true
+				return false, "", true
 			}
-			_, next, ok, hitLim := scanJSONStringToken(s, pos, false)
+			keyVal, next, ok, hitLim := scanJSONKeyIfHasSpace(s, pos)
 			if !ok {
 				if truncated && hitLim && (startedValid || parsedAny || depth == 1) {
-					return true, true, false
+					return true, phraseCutReasonTextSize, false
 				}
 				if parsedAny || startedValid {
-					return true, true, true
+					return true, phraseCutReasonJSONSyntax, true
 				}
-				return false, false, true
+				return false, "", true
 			}
 			startedValid = true
 			pos = next
+			if keyVal != "" && !emit(keyVal) {
+				return true, phraseCutReasonLeafLimit, false
+			}
 			stack[depth-1] = jsonFrameObjExpectColon
 
 		case jsonFrameObjExpectColon:
 			if s[pos] != ':' {
 				if parsedAny || startedValid {
-					return true, true, true
+					return true, phraseCutReasonJSONSyntax, true
 				}
-				return false, false, true
+				return false, "", true
 			}
 			pos++
 			stack[depth-1] = jsonFrameObjExpectValue
@@ -772,7 +960,7 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 			switch s[pos] {
 			case '{':
 				if depth > maxInboundFieldJSONDepth {
-					return true, true, false
+					return true, phraseCutReasonJSONDepth, false
 				}
 				startedValid = true
 				stack[depth] = jsonFrameObjExpectKeyOrEnd
@@ -780,7 +968,7 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 				pos++
 			case '[':
 				if depth > maxInboundFieldJSONDepth {
-					return true, true, false
+					return true, phraseCutReasonJSONDepth, false
 				}
 				startedValid = true
 				stack[depth] = jsonFrameArrExpectValOrEnd
@@ -790,29 +978,29 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 				val, next, ok, hitLim := scanJSONStringToken(s, pos, true)
 				if !ok {
 					if truncated && hitLim && (startedValid || parsedAny) {
-						return true, true, false
+						return true, phraseCutReasonTextSize, false
 					}
 					if parsedAny || startedValid {
-						return true, true, true
+						return true, phraseCutReasonJSONSyntax, true
 					}
-					return false, false, true
+					return false, "", true
 				}
 				startedValid = true
 				pos = next
 				if val != "" && !emit(val) {
-					return true, true, false
+					return true, phraseCutReasonLeafLimit, false
 				}
 				finishJSONValue(&stack, depth, &parsedAny)
 			default:
 				next, ok, hitLim := skipJSONPrimitiveToken(s, pos)
 				if !ok {
 					if truncated && hitLim && (startedValid || parsedAny) {
-						return true, true, false
+						return true, phraseCutReasonTextSize, false
 					}
 					if parsedAny || startedValid {
-						return true, true, true
+						return true, phraseCutReasonJSONSyntax, true
 					}
-					return false, false, true
+					return false, "", true
 				}
 				startedValid = true
 				pos = next
@@ -827,12 +1015,12 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 				}
 				if pos >= limit {
 					if truncated {
-						return true, true, false
+						return true, phraseCutReasonTextSize, false
 					}
-					return true, true, true
+					return true, phraseCutReasonJSONSyntax, true
 				}
 				if s[pos] != '"' {
-					return true, true, true
+					return true, phraseCutReasonJSONSyntax, true
 				}
 				stack[depth-1] = jsonFrameObjExpectKeyOrEnd
 				continue
@@ -843,7 +1031,7 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 				finishJSONValue(&stack, depth, &parsedAny)
 				continue
 			}
-			return true, true, true
+			return true, phraseCutReasonJSONSyntax, true
 
 		case jsonFrameArrExpectCommaOrEnd:
 			if s[pos] == ',' {
@@ -853,12 +1041,12 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 				}
 				if pos >= limit {
 					if truncated {
-						return true, true, false
+						return true, phraseCutReasonTextSize, false
 					}
-					return true, true, true
+					return true, phraseCutReasonJSONSyntax, true
 				}
 				if s[pos] == ']' {
-					return true, true, true
+					return true, phraseCutReasonJSONSyntax, true
 				}
 				stack[depth-1] = jsonFrameArrExpectValOrEnd
 				continue
@@ -869,7 +1057,7 @@ func decodePhraseJSONLeaves(jsonText string, emit func(val string) bool) (isJSON
 				finishJSONValue(&stack, depth, &parsedAny)
 				continue
 			}
-			return true, true, true
+			return true, phraseCutReasonJSONSyntax, true
 		}
 	}
 }
@@ -939,16 +1127,64 @@ func looksLikeURLOrForm(trimmed string) bool {
 		return !strings.ContainsAny(trimmed, " \t\r\n")
 	}
 	if eq := strings.IndexByte(trimmed, '='); eq > 0 && !strings.ContainsAny(trimmed, " \t\r\n") {
-		// Do not classify trailing base64 padding ("...=" or "...==") as a
-		// form/KV string before JWT/base64-JSON decoding can run.
-		if eq+1 < len(trimmed) && trimmed[eq+1] != '=' && isValidInboundKVKey(trimmed[:eq]) {
+		// Reject trailing base64 padding ("...=" or "...==") before
+		// JWT/base64-JSON decoding can run, while accepting any form key
+		// characters (including '+', '$', '%', and non-ASCII).
+		if eq+1 < len(trimmed) && trimmed[eq+1] != '=' {
 			return true
+		}
+	}
+	// Multi-field form body whose keys contain spaces (e.g.
+	// "First Name=Alice&Last Name=Smith").
+	if !strings.ContainsAny(trimmed, "\r\n") {
+		if amp := strings.IndexByte(trimmed, '&'); amp > 0 {
+			if strings.IndexByte(trimmed[:amp], '=') > 0 && strings.IndexByte(trimmed[amp+1:], '=') > 0 {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func indexURLPathSegments(urlStr string, emit func(val string) bool) {
+// indexFormOrQueryValues splits a URL query string or form body on '&',
+// unescapes every value regardless of what characters appear in its key
+// ('+', '$', spaces, non-ASCII, >128 bytes), and indexes it. If any percent
+// escape cannot be unescaped (e.g. "%ZZ"), onCut is called so the index fails
+// closed.
+func indexFormOrQueryValues(s string, emit func(val string) bool, onCut func(reason string)) {
+	for len(s) > 0 {
+		var part string
+		if amp := strings.IndexByte(s, '&'); amp >= 0 {
+			part = s[:amp]
+			s = s[amp+1:]
+		} else {
+			part = s
+			s = ""
+		}
+		if part == "" {
+			continue
+		}
+		rawVal := part
+		if eq := strings.IndexByte(part, '='); eq >= 0 {
+			rawVal = part[eq+1:]
+		}
+		if rawVal == "" {
+			continue
+		}
+		val, err := url.QueryUnescape(rawVal)
+		if err != nil {
+			if onCut != nil {
+				onCut(phraseCutReasonFormEscape)
+			}
+			val = rawVal
+		}
+		if val != "" && !emit(val) {
+			return
+		}
+	}
+}
+
+func indexURLPathSegments(urlStr string, emit func(val string) bool, onCut func(reason string)) {
 	s, _ := stripOptionalHTTPMethodPrefix(urlStr)
 	if q := strings.IndexByte(s, '?'); q >= 0 {
 		s = s[:q]
@@ -981,7 +1217,11 @@ func indexURLPathSegments(urlStr string, emit func(val string) bool) {
 		}
 		if end > start {
 			seg := s[start:end]
-			if unesc, err := url.PathUnescape(seg); err == nil && unesc != "" {
+			if unesc, err := url.PathUnescape(seg); err != nil {
+				if onCut != nil {
+					onCut(phraseCutReasonFormEscape)
+				}
+			} else if unesc != "" {
 				seg = unesc
 			}
 			if !emit(seg) {
@@ -1132,7 +1372,7 @@ func (s *KnownSet) addPhraseLeavesFromText(text string, isInbound, isAnswer, isR
 	var emitLeafDepth func(v string, depth int) bool
 	emitLeafDepth = func(v string, depth int) bool {
 		if emitted >= maxPhraseLeavesPerText {
-			s.markPhraseCut(isInbound, isAnswer, isRequest)
+			s.markPhraseCutReason(isInbound, isAnswer, isRequest, phraseCutReasonLeafLimit)
 			return false
 		}
 		trimmed := trimASCIIWhitespace(v)
@@ -1146,18 +1386,18 @@ func (s *KnownSet) addPhraseLeavesFromText(text string, isInbound, isAnswer, isR
 		// "[10423] Alice Smith") report nestedSyntaxErr and fall through to
 		// normal word indexing instead of being dropped or falsely cut.
 		if depth == 0 && len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
-			nestedOK, nestedCut, nestedSyntaxErr := decodePhraseJSONLeaves(trimmed, func(inner string) bool {
+			nestedOK, nestedCutReason, nestedSyntaxErr := decodePhraseJSONLeaves(trimmed, func(inner string) bool {
 				return emitLeafDepth(inner, 1)
 			})
 			if nestedOK && !nestedSyntaxErr {
-				if nestedCut {
-					s.markPhraseCut(isInbound, isAnswer, isRequest)
+				if nestedCutReason != "" {
+					s.markPhraseCutReason(isInbound, isAnswer, isRequest, nestedCutReason)
 					return false
 				}
 				return true
 			}
-			if nestedCut && !nestedSyntaxErr {
-				s.markPhraseCut(isInbound, isAnswer, isRequest)
+			if nestedCutReason != "" && !nestedSyntaxErr {
+				s.markPhraseCutReason(isInbound, isAnswer, isRequest, nestedCutReason)
 				return false
 			}
 		}
@@ -1165,11 +1405,11 @@ func (s *KnownSet) addPhraseLeavesFromText(text string, isInbound, isAnswer, isR
 		if len(trimmed) > MaxGeneratedPhraseLen {
 			if depth == 0 && len(trimmed) <= maxPhraseDecodeInputBytes {
 				if dec, ok := decodeJWTOrBase64JSONPayload(trimmed); ok {
-					_, decCut, _ := decodePhraseJSONLeaves(string(dec), func(inner string) bool {
+					_, decCutReason, _ := decodePhraseJSONLeaves(string(dec), func(inner string) bool {
 						return emitLeafDepth(inner, 1)
 					})
-					if decCut {
-						s.markPhraseCut(isInbound, isAnswer, isRequest)
+					if decCutReason != "" {
+						s.markPhraseCutReason(isInbound, isAnswer, isRequest, decCutReason)
 						return false
 					}
 					return true
@@ -1183,6 +1423,9 @@ func (s *KnownSet) addPhraseLeavesFromText(text string, isInbound, isAnswer, isR
 	emitLeaf := func(v string) bool {
 		return emitLeafDepth(v, 0)
 	}
+	markCut := func(reason string) {
+		s.markPhraseCutReason(isInbound, isAnswer, isRequest, reason)
+	}
 
 	trimmed := trimASCIIWhitespace(text)
 	if trimmed == "" {
@@ -1194,23 +1437,24 @@ func (s *KnownSet) addPhraseLeavesFromText(text string, isInbound, isAnswer, isR
 	// (never indexing "SectionSingle", "SectionSequence", "identifier",
 	// "documents", "cursor", "firstBatch", or document keys).
 	if mongoJSON, ok := unwrapMongoSectionJSON(trimmed); ok {
-		if isJSON, wasCut, _ := decodePhraseJSONLeaves(mongoJSON, emitLeaf); isJSON {
-			if wasCut {
-				s.markPhraseCut(isInbound, isAnswer, isRequest)
+		if isJSON, cutReason, _ := decodePhraseJSONLeaves(mongoJSON, emitLeaf); isJSON {
+			if cutReason != "" {
+				markCut(cutReason)
 			}
 			return
 		}
 	}
 
 	// 2. JSON objects or arrays (including NDJSON, > 64 KiB JSON, and
-	// 0-string-leaf JSON like {"table":1,"chair":2}): walk string values only,
-	// skipping JSON object keys, and NEVER fall through to KV or raw text on
-	// valid JSON. If any limit or syntax error mid-JSON (e.g. NaN) cuts the
-	// stream, mark the phrase index cut so promotion fails closed.
+	// 0-string-leaf JSON like {"table":1,"chair":2}): walk string values and
+	// keys with spaces, skipping space-less JSON object keys, and NEVER fall
+	// through to KV or raw text on valid JSON. If any limit or syntax error
+	// mid-JSON (e.g. NaN) cuts the stream, mark the phrase index cut so
+	// promotion fails closed.
 	if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
-		if isJSON, wasCut, _ := decodePhraseJSONLeaves(trimmed, emitLeaf); isJSON {
-			if wasCut {
-				s.markPhraseCut(isInbound, isAnswer, isRequest)
+		if isJSON, cutReason, _ := decodePhraseJSONLeaves(trimmed, emitLeaf); isJSON {
+			if cutReason != "" {
+				markCut(cutReason)
 			}
 			return
 		}
@@ -1218,21 +1462,27 @@ func (s *KnownSet) addPhraseLeavesFromText(text string, isInbound, isAnswer, isR
 
 	if len(trimmed) > maxPhraseTextScanBytes {
 		trimmed = trimmed[:maxPhraseTextScanBytes]
-		s.markPhraseCut(isInbound, isAnswer, isRequest)
+		markCut(phraseCutReasonTextSize)
 	}
 
-	// 3. URLs and pure form-urlencoded / query strings: index URL path
-	// segments before '?' AND unescaped query/form values (never keys).
+	// 3. URLs and form-urlencoded / query strings: index URL path segments
+	// before '?' AND every unescaped query/form value regardless of key
+	// characters ('+', '$', spaces, non-ASCII, >128 bytes).
 	if looksLikeURLOrForm(trimmed) {
-		indexURLPathSegments(trimmed, emitLeaf)
-		if strings.IndexByte(trimmed, '=') >= 0 {
-			extractInboundKVFieldValues(trimmed, func(_, val string) bool {
-				if unesc, err := url.QueryUnescape(val); err == nil && unesc != "" {
-					val = unesc
+		urlRest, hasMethod := stripOptionalHTTPMethodPrefix(trimmed)
+		isURL := hasMethod || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://")
+		if isURL {
+			indexURLPathSegments(trimmed, emitLeaf, markCut)
+			if q := strings.IndexByte(urlRest, '?'); q >= 0 {
+				queryPart := urlRest[q+1:]
+				if frag := strings.IndexByte(queryPart, '#'); frag >= 0 {
+					queryPart = queryPart[:frag]
 				}
-				return emitLeaf(val)
-			})
+				indexFormOrQueryValues(queryPart, emitLeaf, markCut)
+			}
+			return
 		}
+		indexFormOrQueryValues(trimmed, emitLeaf, markCut)
 		return
 	}
 
@@ -1263,11 +1513,11 @@ func (s *KnownSet) addPhraseLeavesFromText(text string, isInbound, isAnswer, isR
 	}
 	if len(trimmed) <= maxPhraseDecodeInputBytes {
 		if dec, ok := decodeJWTOrBase64JSONPayload(trimmed); ok {
-			_, decCut, _ := decodePhraseJSONLeaves(string(dec), func(inner string) bool {
+			_, decCutReason, _ := decodePhraseJSONLeaves(string(dec), func(inner string) bool {
 				return emitLeafDepth(inner, 1)
 			})
-			if decCut {
-				s.markPhraseCut(isInbound, isAnswer, isRequest)
+			if decCutReason != "" {
+				markCut(decCutReason)
 			}
 			return
 		}
@@ -1275,39 +1525,27 @@ func (s *KnownSet) addPhraseLeavesFromText(text string, isInbound, isAnswer, isR
 	s.addLongTextWords(trimmed, isInbound, isAnswer, isRequest, &wordsUsed)
 }
 
-func (s *KnownSet) isPhraseWordOutsideMutableLocked(h uint64) bool {
+func (s *KnownSet) isPhraseWordOutsideMutableLocked(h uint64, beforeNanos int64) bool {
 	if s.phraseWordFlags[h]&originBitOutside != 0 {
 		return true
 	}
-	respOrd, hasResp := s.phraseWordFirstResp[h]
+	startOrd, hasResp := s.phraseWordFirstResp[h]
 	if !hasResp {
 		return false
 	}
-	reqOrd, hasReq := s.phraseWordFirstReq[h]
-	return !hasReq || respOrd < reqOrd
+	return beforeNanos <= 0 || startOrd <= 0 || startOrd <= beforeNanos
 }
 
-func (s *KnownSet) mergePhraseWordsLocked(reqSet, respSet *KnownSet, reqOrder, respOrder int64) {
+func (s *KnownSet) mergePhraseWordsLocked(reqSet, respSet *KnownSet, reqOrder, respOrder int64, isStream bool) {
 	var reqPW map[uint64]uint8
 	if reqSet != nil {
 		if reqSet.recordedPhraseCut || reqSet.phraseIndexCut {
 			s.recordedPhraseCut = true
+			if s.phraseCutReason == "" && reqSet.phraseCutReason != "" {
+				s.phraseCutReason = reqSet.phraseCutReason
+			}
 		}
 		reqPW = reqSet.phraseWordFlags
-		if len(reqPW) > 0 {
-			if s.phraseWordFlags == nil {
-				s.phraseWordFlags = make(map[uint64]uint8, len(reqPW))
-			}
-			if s.phraseWordFirstReq == nil {
-				s.phraseWordFirstReq = make(map[uint64]int64, len(reqPW))
-			}
-			for h := range reqPW {
-				s.phraseWordFlags[h] |= originBitRecorded
-				if prev, exists := s.phraseWordFirstReq[h]; !exists || reqOrder < prev {
-					s.phraseWordFirstReq[h] = reqOrder
-				}
-			}
-		}
 		if len(reqSet.recordedPhrases) > 0 {
 			if s.recordedPhrases == nil {
 				s.recordedPhrases = make(map[uint64]struct{}, len(reqSet.recordedPhrases))
@@ -1320,6 +1558,9 @@ func (s *KnownSet) mergePhraseWordsLocked(reqSet, respSet *KnownSet, reqOrder, r
 	if respSet != nil {
 		if respSet.phraseIndexCut {
 			s.phraseIndexCut = true
+			if s.phraseCutReason == "" && respSet.phraseCutReason != "" {
+				s.phraseCutReason = respSet.phraseCutReason
+			}
 		}
 		if len(respSet.recordedPhrases) > 0 {
 			if s.recordedPhrases == nil {
@@ -1330,11 +1571,13 @@ func (s *KnownSet) mergePhraseWordsLocked(reqSet, respSet *KnownSet, reqOrder, r
 			}
 		}
 		if len(respSet.phraseWordFlags) > 0 {
-			if s.phraseWordFlags == nil {
-				s.phraseWordFlags = make(map[uint64]uint8, len(respSet.phraseWordFlags))
+			var startOrd int64
+			if isStream && reqOrder > 0 {
+				startOrd = reqOrder
+			} else if respOrder > 0 {
+				startOrd = respOrder
 			}
 			for h, f := range respSet.phraseWordFlags {
-				s.phraseWordFlags[h] |= originBitRecorded
 				if _, echoed := reqPW[h]; echoed {
 					continue
 				}
@@ -1342,8 +1585,12 @@ func (s *KnownSet) mergePhraseWordsLocked(reqSet, respSet *KnownSet, reqOrder, r
 					if s.phraseWordFirstResp == nil {
 						s.phraseWordFirstResp = make(map[uint64]int64, len(respSet.phraseWordFlags))
 					}
-					if prev, exists := s.phraseWordFirstResp[h]; !exists || respOrder < prev {
-						s.phraseWordFirstResp[h] = respOrder
+					if prev, exists := s.phraseWordFirstResp[h]; !exists {
+						s.phraseWordFirstResp[h] = startOrd
+					} else if startOrd <= 0 {
+						s.phraseWordFirstResp[h] = 0
+					} else if prev > 0 && startOrd < prev {
+						s.phraseWordFirstResp[h] = startOrd
 					}
 				}
 			}
@@ -1355,10 +1602,21 @@ func (s *KnownSet) freezePhraseWordsLocked() {
 	var outsidePW []uint64
 	if len(s.phraseWordFlags) > 0 {
 		outsidePW = make([]uint64, 0, len(s.phraseWordFlags))
-		for h := range s.phraseWordFlags {
-			if s.isPhraseWordOutsideMutableLocked(h) {
+		for h, f := range s.phraseWordFlags {
+			if f&originBitOutside != 0 {
 				outsidePW = append(outsidePW, h)
 			}
+		}
+	}
+	type phraseRespEntry struct {
+		h     uint64
+		start int64
+	}
+	var respEntries []phraseRespEntry
+	if len(s.phraseWordFirstResp) > 0 {
+		respEntries = make([]phraseRespEntry, 0, len(s.phraseWordFirstResp))
+		for h, start := range s.phraseWordFirstResp {
+			respEntries = append(respEntries, phraseRespEntry{h: h, start: start})
 		}
 	}
 	var recPhrases []uint64
@@ -1369,25 +1627,100 @@ func (s *KnownSet) freezePhraseWordsLocked() {
 		}
 	}
 	s.phraseWordFlags = nil
-	s.phraseWordFirstReq = nil
 	s.phraseWordFirstResp = nil
 	s.recordedPhrases = nil
 	s.frozenPhraseCut = s.phraseIndexCut
 	s.frozenRecPhraseCut = s.recordedPhraseCut
+	s.frozenPhraseCutReason = s.phraseCutReason
 	s.phraseIndexCut = false
 	s.recordedPhraseCut = false
+	s.phraseCutReason = ""
+
 	slices.Sort(outsidePW)
 	slices.Sort(recPhrases)
 	s.outsidePhraseWordHashes = outsidePW
 	s.recordedPhraseHashes = recPhrases
+
+	if len(respEntries) > 0 {
+		slices.SortFunc(respEntries, func(a, b phraseRespEntry) int {
+			if a.h < b.h {
+				return -1
+			}
+			if a.h > b.h {
+				return 1
+			}
+			return 0
+		})
+		s.phraseRespKeys = make([]uint64, len(respEntries))
+		s.phraseRespStartNanos = make([]int64, len(respEntries))
+		for i, e := range respEntries {
+			s.phraseRespKeys[i] = e.h
+			s.phraseRespStartNanos[i] = e.start
+		}
+	}
+}
+
+func (s *KnownSet) hasFrozenPhraseRespBefore(h uint64, beforeNanos int64) bool {
+	if len(s.phraseRespKeys) == 0 {
+		return false
+	}
+	idx, found := slices.BinarySearch(s.phraseRespKeys, h)
+	if !found {
+		return false
+	}
+	return beforeNanos <= 0 || s.phraseRespStartNanos[idx] <= 0 || s.phraseRespStartNanos[idx] <= beforeNanos
+}
+
+func (s *KnownSet) anyFrozenPhraseRespBefore(sortedHashes []uint64, beforeNanos int64) bool {
+	keys := s.phraseRespKeys
+	starts := s.phraseRespStartNanos
+	if len(keys) == 0 || len(sortedHashes) == 0 {
+		return false
+	}
+	if len(sortedHashes)*8 < len(keys) {
+		for _, h := range sortedHashes {
+			if idx, found := slices.BinarySearch(keys, h); found {
+				if beforeNanos <= 0 || starts[idx] <= 0 || starts[idx] <= beforeNanos {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	i, j := 0, 0
+	for i < len(sortedHashes) && j < len(keys) {
+		switch {
+		case sortedHashes[i] < keys[j]:
+			i++
+		case keys[j] < sortedHashes[i]:
+			j++
+		default:
+			if beforeNanos <= 0 || starts[j] <= 0 || starts[j] <= beforeNanos {
+				return true
+			}
+			i++
+			j++
+		}
+	}
+	return false
 }
 
 // HasOutsideWordOrPhrase reports whether v (trimmed and Unicode-lowercased)
-// appeared as a whole leaf value or as a 3+-letter word in the open test's
-// inbound request or in an earlier non-echoed recorded answer. Fails closed
+// appeared as a whole candidate phrase or as a 3+-letter word in the open
+// test's inbound request or in any non-echoed recorded answer. Fails closed
 // (returns true) when a work limit cut any inbound or answer text during
 // indexing. Zero heap allocations on both ASCII and Unicode inputs.
 func (s *KnownSet) HasOutsideWordOrPhrase(v string) bool {
+	return s.HasOutsideWordOrPhraseAt(v, time.Time{})
+}
+
+// HasOutsideWordOrPhraseAt reports whether v (trimmed and Unicode-lowercased)
+// appeared in the open test's inbound request or in a non-echoed recorded
+// answer whose delivery started at or before at (stream START time for streams,
+// response end time for single-piece answers). When at is zero or the answer
+// had no timestamp, fails closed (returns true if answered at any time). Fails
+// closed when a work limit cut any inbound or answer text. Zero allocations.
+func (s *KnownSet) HasOutsideWordOrPhraseAt(v string, at time.Time) bool {
 	if s == nil {
 		return false
 	}
@@ -1395,19 +1728,27 @@ func (s *KnownSet) HasOutsideWordOrPhrase(v string) bool {
 	if !ok {
 		return false
 	}
+	var beforeNanos int64
+	if !at.IsZero() {
+		beforeNanos = at.UnixNano()
+	}
 	if s.frozen.Load() {
-		return s.frozenPhraseCut || containsSortedUint64(s.outsidePhraseWordHashes, h)
+		return s.frozenPhraseCut ||
+			containsSortedUint64(s.outsidePhraseWordHashes, h) ||
+			s.hasFrozenPhraseRespBefore(h, beforeNanos)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.frozen.Load() {
-		return s.frozenPhraseCut || containsSortedUint64(s.outsidePhraseWordHashes, h)
+		return s.frozenPhraseCut ||
+			containsSortedUint64(s.outsidePhraseWordHashes, h) ||
+			s.hasFrozenPhraseRespBefore(h, beforeNanos)
 	}
-	return s.phraseIndexCut || s.isPhraseWordOutsideMutableLocked(h)
+	return s.phraseIndexCut || s.isPhraseWordOutsideMutableLocked(h, beforeNanos)
 }
 
 // HasRecordedPhrase reports whether v (trimmed and Unicode-lowercased)
-// appeared as a whole leaf value in any recorded mock (request or answer,
+// appeared as a whole candidate phrase in any recorded mock (request or answer,
 // including token-indexed protocols such as MongoDB and SQL). Fails closed
 // (returns true) when a work limit cut any recorded text during indexing.
 // Zero heap allocations.
@@ -1472,22 +1813,39 @@ func sortedUint64SlicesIntersect(a, b []uint64) bool {
 // Runs in O(min(|s|, |sortedHashes|) * log max) with zero allocations when s
 // is frozen.
 func (s *KnownSet) AnyOutsideWordOrPhraseIn(sortedHashes []uint64) bool {
+	return s.AnyOutsideWordOrPhraseInAt(sortedHashes, time.Time{})
+}
+
+// AnyOutsideWordOrPhraseInAt reports whether any hash in sortedHashes matches
+// an inbound word/phrase or a non-echoed recorded answer word/phrase whose
+// delivery started at or before at (failing closed when at is zero, an answer
+// is untimed, or any work limit cut the index). Runs in
+// O(min(|s|, |sortedHashes|) * log max) with zero allocations when s is frozen.
+func (s *KnownSet) AnyOutsideWordOrPhraseInAt(sortedHashes []uint64, at time.Time) bool {
 	if s == nil || len(sortedHashes) == 0 {
 		return false
 	}
+	var beforeNanos int64
+	if !at.IsZero() {
+		beforeNanos = at.UnixNano()
+	}
 	if s.frozen.Load() {
-		return s.frozenPhraseCut || sortedUint64SlicesIntersect(s.outsidePhraseWordHashes, sortedHashes)
+		return s.frozenPhraseCut ||
+			sortedUint64SlicesIntersect(s.outsidePhraseWordHashes, sortedHashes) ||
+			s.anyFrozenPhraseRespBefore(sortedHashes, beforeNanos)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.frozen.Load() {
-		return s.frozenPhraseCut || sortedUint64SlicesIntersect(s.outsidePhraseWordHashes, sortedHashes)
+		return s.frozenPhraseCut ||
+			sortedUint64SlicesIntersect(s.outsidePhraseWordHashes, sortedHashes) ||
+			s.anyFrozenPhraseRespBefore(sortedHashes, beforeNanos)
 	}
 	if s.phraseIndexCut {
 		return true
 	}
 	for _, h := range sortedHashes {
-		if s.isPhraseWordOutsideMutableLocked(h) {
+		if s.isPhraseWordOutsideMutableLocked(h, beforeNanos) {
 			return true
 		}
 	}
@@ -1523,7 +1881,18 @@ func isPhraseEnumWord(w string) bool {
 		strings.EqualFold(w, "tier"),
 		strings.EqualFold(w, "plan"),
 		strings.EqualFold(w, "grade"),
-		strings.EqualFold(w, "severity"):
+		strings.EqualFold(w, "severity"),
+		strings.EqualFold(w, "city"),
+		strings.EqualFold(w, "location"),
+		strings.EqualFold(w, "destination"),
+		strings.EqualFold(w, "message"),
+		strings.EqualFold(w, "subject"),
+		strings.EqualFold(w, "note"),
+		strings.EqualFold(w, "label"),
+		strings.EqualFold(w, "department"),
+		strings.EqualFold(w, "job"),
+		strings.EqualFold(w, "nationality"),
+		strings.EqualFold(w, "language"):
 		return true
 	default:
 		return false
@@ -1786,7 +2155,7 @@ func isDisqualifiedLivePhrase(opts Options, live string) bool {
 // PrepareGeneratedPhraseColumn once per staging set (with set-wide options),
 // GeneratedPhraseColumn.ForTest per open test, and MatchLive per live write.
 func MatchGeneratedPhraseColumnVerdict(isWrite bool, recordedValues []string, live string, opts Options) (Verdict, string) {
-	if !isWrite || opts.IndexIncomplete || opts.IsKnownWordOrPhrase == nil || isDeniedRandomCodeFieldName(opts.FieldName) {
+	if !isWrite || opts.IndexIncomplete || len(opts.SkippedBodies) > 0 || opts.IsKnownWordOrPhrase == nil || isDeniedRandomCodeFieldName(opts.FieldName) {
 		return VerdictDifferent, ""
 	}
 	if len(recordedValues) < MinGeneratedPhraseColumnRecordings {
@@ -1840,6 +2209,7 @@ func MatchGeneratedPhraseColumnVerdict(isWrite bool, recordedValues []string, li
 // and 2,000+ recordings, with safe concurrent access across goroutines.
 type GeneratedPhraseColumn struct {
 	valid                bool
+	specializedForTest   bool
 	recCount             int
 	recordedFolded       map[uint64]struct{}
 	outsideCheckHashes   []uint64
@@ -1852,12 +2222,13 @@ type GeneratedPhraseColumn struct {
 // recorded-side rules of MatchGeneratedPhraseColumnVerdict and returns an
 // immutable GeneratedPhraseColumn.
 //
-// Pass opts.FieldName and opts.IsKnownWordOrPhrase (e.g. setIdx.HasOutsideWordOrPhrase
-// for set-wide preparation reused across tests via ForTest, or the open test's
-// combined DynamicValOptions for single-test use). Fails closed (Valid()==false)
-// when opts.IsKnownWordOrPhrase is nil or opts.IndexIncomplete is true.
+// Pass opts.FieldName and opts.IsKnownWordOrPhrase (e.g. from
+// DynamicValSetPhraseOptions for set-wide preparation reused across tests via
+// ForTest, or the open test's combined DynamicValOptions for single-test use).
+// Fails closed (Valid()==false) when opts.IsKnownWordOrPhrase is nil,
+// opts.IndexIncomplete is true, or len(opts.SkippedBodies) > 0.
 func PrepareGeneratedPhraseColumn(recordedValues []string, opts Options) GeneratedPhraseColumn {
-	if opts.IndexIncomplete || opts.IsKnownWordOrPhrase == nil || isDeniedRandomCodeFieldName(opts.FieldName) {
+	if opts.IndexIncomplete || len(opts.SkippedBodies) > 0 || opts.IsKnownWordOrPhrase == nil || isDeniedRandomCodeFieldName(opts.FieldName) {
 		return GeneratedPhraseColumn{}
 	}
 	if len(recordedValues) < MinGeneratedPhraseColumnRecordings {
@@ -1947,7 +2318,7 @@ func (c GeneratedPhraseColumn) Valid() bool {
 // with zero allocations, avoiding O(T*N) re-preparation across thousands of
 // tests.
 func (c GeneratedPhraseColumn) ForTest(testOpts Options) GeneratedPhraseColumn {
-	if !c.valid || testOpts.IndexIncomplete || testOpts.IsKnownWordOrPhrase == nil {
+	if !c.valid || testOpts.IndexIncomplete || len(testOpts.SkippedBodies) > 0 || testOpts.IsKnownWordOrPhrase == nil {
 		return GeneratedPhraseColumn{}
 	}
 	if testOpts.FieldName != c.prepFieldName {
@@ -1970,6 +2341,7 @@ func (c GeneratedPhraseColumn) ForTest(testOpts Options) GeneratedPhraseColumn {
 			}
 		}
 		out := c
+		out.specializedForTest = true
 		out.prepFieldName = testOpts.FieldName
 		out.checkedRecClearCount = testOpts.RecClearCount != nil
 		return out
@@ -1980,6 +2352,7 @@ func (c GeneratedPhraseColumn) ForTest(testOpts Options) GeneratedPhraseColumn {
 		}
 	}
 	out := c
+	out.specializedForTest = true
 	out.prepFieldName = testOpts.FieldName
 	out.checkedRecClearCount = testOpts.RecClearCount != nil
 	return out
@@ -1989,11 +2362,14 @@ func (c GeneratedPhraseColumn) ForTest(testOpts Options) GeneratedPhraseColumn {
 // GeneratedPhraseColumn. It enforces identical semantics to
 // MatchGeneratedPhraseColumnVerdict for the open test opts it was prepared
 // (or specialized via ForTest) with, and is safe for concurrent use from
-// multiple goroutines. If RecClearCount was omitted at Prepare/ForTest time
-// and supplied late at MatchLive time, MatchLive checks every exact recorded
-// value (including case variants) against it rather than silently skipping it.
+// multiple goroutines. If called on a column that was NOT passed through
+// ForTest, MatchLive also checks all recorded phrases and words against opts
+// so calling MatchLive without ForTest never serves a changed request name.
+// If RecClearCount was omitted at Prepare/ForTest time and supplied late at
+// MatchLive time, MatchLive checks every exact recorded value (including case
+// variants) against it rather than silently skipping it.
 func (c GeneratedPhraseColumn) MatchLive(isWrite bool, live string, opts Options) (Verdict, string) {
-	if !c.valid || !isWrite || opts.IndexIncomplete || opts.IsKnownWordOrPhrase == nil {
+	if !c.valid || !isWrite || opts.IndexIncomplete || len(opts.SkippedBodies) > 0 || opts.IsKnownWordOrPhrase == nil {
 		return VerdictDifferent, ""
 	}
 	if opts.FieldName != c.prepFieldName {
@@ -2002,6 +2378,19 @@ func (c GeneratedPhraseColumn) MatchLive(isWrite bool, live string, opts Options
 		}
 		if c.recCount < minUncheckedEnumPhraseRecordings && isDisallowedPhraseEnumFieldName(opts.FieldName) {
 			return VerdictDifferent, ""
+		}
+	}
+	if !c.specializedForTest {
+		if opts.AnyKnownWordOrPhraseIn != nil {
+			if opts.AnyKnownWordOrPhraseIn(c.outsideCheckHashes) {
+				return VerdictDifferent, ""
+			}
+		} else {
+			for _, r := range c.recorded {
+				if isDisqualifiedRecordedPhrase(opts, r) {
+					return VerdictDifferent, ""
+				}
+			}
 		}
 	}
 	liveFoldH, liveFoldOK := hashUnicodeLower(live)
