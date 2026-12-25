@@ -923,6 +923,9 @@ type genericDynamicEchoState struct {
 	setLastDoorNoticed    bool
 	setSpentBgNoticed     bool
 	setPagedBgNoticed     bool
+	wholeConsumedOwn      map[string]struct{}
+	claimedOutsideWrites  map[any]struct{}
+	outsideWriteNoticed   map[string]struct{}
 
 	bgLeafMu       sync.Mutex
 	writeCodeMu    sync.Mutex
@@ -1019,6 +1022,97 @@ func (s *genericDynamicEchoState) markSkippedFreeText(scopeKey genericDynamicSco
 	if len(sc.skippedFreeText) < 4096 {
 		sc.skippedFreeText[mockName] = struct{}{}
 	}
+}
+
+func (s *genericDynamicEchoState) markWholeOwnConsumed(epoch uint64, name string) {
+	if s == nil || name == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.epoch == epoch {
+		if s.wholeConsumedOwn == nil {
+			s.wholeConsumedOwn = make(map[string]struct{}, 16)
+		}
+		if len(s.wholeConsumedOwn) < 8192 {
+			s.wholeConsumedOwn[name] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *genericDynamicEchoState) isWholeOwnConsumed(epoch uint64, name string) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.wholeConsumedOwn[name]
+	ok = ok && s.epoch == epoch
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *genericDynamicEchoState) tryClaimOutsideWrite(epoch uint64, key any) bool {
+	if s == nil || key == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch {
+		return true
+	}
+	if s.claimedOutsideWrites == nil {
+		s.claimedOutsideWrites = make(map[any]struct{}, 16)
+	}
+	if _, exists := s.claimedOutsideWrites[key]; exists {
+		return false
+	}
+	if len(s.claimedOutsideWrites) < 8192 {
+		s.claimedOutsideWrites[key] = struct{}{}
+	}
+	return true
+}
+
+func (s *genericDynamicEchoState) releaseOutsideWriteClaim(epoch uint64, key any) {
+	if s == nil || key == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.epoch == epoch && s.claimedOutsideWrites != nil {
+		delete(s.claimedOutsideWrites, key)
+	}
+	s.mu.Unlock()
+}
+
+func (s *genericDynamicEchoState) isOutsideWriteClaimed(epoch uint64, key any) bool {
+	if s == nil || key == nil {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.claimedOutsideWrites[key]
+	ok = ok && s.epoch == epoch
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *genericDynamicEchoState) claimOutsideWriteNotice(epoch uint64, shapeKey string) bool {
+	if s == nil || shapeKey == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch {
+		return false
+	}
+	if s.outsideWriteNoticed == nil {
+		s.outsideWriteNoticed = make(map[string]struct{}, 8)
+	}
+	if _, exists := s.outsideWriteNoticed[shapeKey]; exists {
+		return false
+	}
+	if len(s.outsideWriteNoticed) < 512 {
+		s.outsideWriteNoticed[shapeKey] = struct{}{}
+	}
+	return true
 }
 
 func (s *genericDynamicEchoState) getNoiseChecker(patterns []string) *util.NoiseChecker {
@@ -1130,6 +1224,9 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setLastDoorNoticed = false
 		s.setSpentBgNoticed = false
 		s.setPagedBgNoticed = false
+		s.wholeConsumedOwn = nil
+		s.claimedOutsideWrites = nil
+		s.outsideWriteNoticed = nil
 		s.writeCodeMu.Lock()
 		s.writeCodeCache = nil
 		s.writeCodeMu.Unlock()
@@ -1154,6 +1251,9 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.setLastDoorNoticed = false
 		s.setSpentBgNoticed = false
 		s.setPagedBgNoticed = false
+		s.wholeConsumedOwn = nil
+		s.claimedOutsideWrites = nil
+		s.outsideWriteNoticed = nil
 		s.writeCodeMu.Lock()
 		s.writeCodeCache = nil
 		s.writeCodeMu.Unlock()
@@ -1220,6 +1320,9 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.setLastDoorNoticed = false
 		st.setSpentBgNoticed = false
 		st.setPagedBgNoticed = false
+		st.wholeConsumedOwn = nil
+		st.claimedOutsideWrites = nil
+		st.outsideWriteNoticed = nil
 		st.writeCodeMu.Lock()
 		st.writeCodeCache = nil
 		st.writeCodeMu.Unlock()
@@ -2070,6 +2173,9 @@ func consumeOwnAndRecordLive(serving, db integrations.MockMemDb, matched, update
 	defer st.inFlightLiveTakes.Add(-1)
 	if !consumeGenericMock(serving, db, matched, updated, useOutsidePool, false) {
 		return false
+	}
+	if matched != nil && matched.Name != "" {
+		st.markWholeOwnConsumed(epoch, matched.Name)
 	}
 	if total == 0 {
 		return true
@@ -8468,6 +8574,14 @@ func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep
 	recF, okR := parseSTOMPSendFrame(recPrep.raw)
 	liveF, okL := parseSTOMPSendFrame(livePrep.raw)
 	if !okR && !okL {
+		if startsWithSTOMPSendFrame(recPrep.raw) || startsWithSTOMPSendFrame(livePrep.raw) {
+			if _, okUR := splitSTOMPSendUnits(recPrep.raw); okUR {
+				return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
+			}
+			if _, okUL := splitSTOMPSendUnits(livePrep.raw); okUL {
+				return true, refuseGeneric(reasonCommand, "stomp_joined_defer")
+			}
+		}
 		return false, genericMatchVerdict{}
 	}
 	if okR != okL {
@@ -8778,6 +8892,69 @@ func findCompiledJSONScalarByKey(node any, key string, depth int) (string, bool)
 	return "", false
 }
 
+func isWhoOrBusinessPathSeg(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "tenant", "tenants", "org", "orgs", "organization", "organizations",
+		"account", "accounts", "workspace", "workspaces", "namespace", "namespaces",
+		"user", "users", "customer", "customers", "team", "teams",
+		"env", "environment", "region", "project", "projects",
+		"company", "owner", "role", "roles", "status", "state", "tier", "plan":
+		return true
+	}
+	return false
+}
+
+// isStrictTopicClientIDChange reports whether recSeg -> liveSeg is a generated
+// client/worker ID suffix change (e.g. python-mqtt-583 -> python-mqtt-912 or
+// client-a1b2c3d4 -> client-f9e8d7c6) sharing the same >=3-letter prefix under
+// a non-WHO parent segment, never matching short/tenant changes like t1 -> t2
+// or tenants/acme-1 -> tenants/beta-2.
+func isStrictTopicClientIDChange(prevSeg, recSeg, liveSeg string) bool {
+	if isWhoOrBusinessPathSeg(prevSeg) {
+		return false
+	}
+	rSep := strings.LastIndexAny(recSeg, "-_")
+	lSep := strings.LastIndexAny(liveSeg, "-_")
+	if rSep < 3 || rSep != lSep || recSeg[:rSep+1] != liveSeg[:lSep+1] {
+		return false
+	}
+	prefix := recSeg[:rSep]
+	letters := 0
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			letters++
+		}
+	}
+	if letters < 3 {
+		return false
+	}
+	rSuf := recSeg[rSep+1:]
+	lSuf := liveSeg[lSep+1:]
+	if len(rSuf) == 0 || len(lSuf) == 0 || rSuf == lSuf {
+		return false
+	}
+	isRandSuf := func(s string) bool {
+		if len(s) >= 2 && isAllASCIIDigits(s) {
+			return true
+		}
+		if len(s) >= 4 {
+			hasDigit := false
+			for i := 0; i < len(s); i++ {
+				c := s[i]
+				if c >= '0' && c <= '9' {
+					hasDigit = true
+				} else if !((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+					return false
+				}
+			}
+			return hasDigit
+		}
+		return false
+	}
+	return isRandSuf(rSuf) && isRandSuf(lSuf)
+}
+
 func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
 	if recPrep == nil || livePrep == nil {
 		return false, genericMatchVerdict{}
@@ -8785,6 +8962,14 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 	recPkt, okR := parseMQTTPublishPacket(stripTrailingMQTTPingReq(recPrep.raw))
 	livePkt, okL := parseMQTTPublishPacket(stripTrailingMQTTPingReq(livePrep.raw))
 	if !okR && !okL {
+		if startsWithMQTTPublishPacket(recPrep.raw) || startsWithMQTTPublishPacket(livePrep.raw) {
+			if _, _, okUR := splitMQTTPublishUnits(recPrep.raw); okUR {
+				return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
+			}
+			if _, _, okUL := splitMQTTPublishUnits(livePrep.raw); okUL {
+				return true, refuseGeneric(reasonCommand, "mqtt_joined_defer")
+			}
+		}
 		return false, genericMatchVerdict{}
 	}
 	if okR != okL {
@@ -8818,7 +9003,11 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 					return true, v
 				}
 				if v.isRefused() {
-					if v.fromUnclearWrite {
+					prevSeg := ""
+					if i > 0 {
+						prevSeg = rSegs[i-1]
+					}
+					if v.fromUnclearWrite && isStrictTopicClientIDChange(prevSeg, rSegs[i], lSegs[i]) {
 						// Random numbered client IDs in an MQTT topic segment
 						// (e.g. clients/python-mqtt-583/orders) are unclear
 						// rather than closed-list business-word refusals.
@@ -12148,7 +12337,11 @@ func matchSlashPathSegments(sess *dynamicMatchSession, fieldName, rPath, lPath s
 			}
 		}
 		if v := matchTokenOrSegmented(sess, segField, rSegs[i], lSegs[i]); v.isRefused() {
-			if v.fromUnclearWrite && !sess.aborted {
+			prevSeg := ""
+			if i > 0 {
+				prevSeg = rSegs[i-1]
+			}
+			if v.fromUnclearWrite && !sess.aborted && isStrictTopicClientIDChange(prevSeg, rSegs[i], lSegs[i]) {
 				sess.dynCount++
 				_ = sess.markUnclearLeaf(segField, "unrecognized changing value", lSegs[i])
 				continue

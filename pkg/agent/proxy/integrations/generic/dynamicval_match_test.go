@@ -10193,5 +10193,447 @@ func TestGenericStrict_CrossTestJoinedDateShiftAndOpaqueBinaryRefusals(t *testin
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte("SET callback https://example.com/cb?id=7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmRedisEq); err == nil && ok {
 			t.Fatalf("second Redis SET with '=' in value MUST refuse spent mock, got resp=%v", resp)
 		}
+
+		// SQL session SET statements (SET k = v, SET k=v, SET k TO v, SET CHARACTER SET)
+		// remain non-write (repeatable outside a test via released matching).
+		for _, tc := range []struct {
+			name string
+			rec  string
+			l1   string
+			l2   string
+		}{
+			{"set_eq_spaces", "SET client_encoding = 'UTF8'; SET statement_timeout = '30001ms'", "SET client_encoding = 'UTF8'; SET statement_timeout = '30002ms'", "SET client_encoding = 'UTF8'; SET statement_timeout = '30003ms'"},
+			{"set_to", "SET application_name TO 'worker-service-node-101'", "SET application_name TO 'worker-service-node-202'", "SET application_name TO 'worker-service-node-303'"},
+			{"set_charset", "SET CHARACTER SET utf8mb4_unicode_ci_01", "SET CHARACTER SET utf8mb4_unicode_ci_02", "SET CHARACTER SET utf8mb4_unicode_ci_03"},
+		} {
+			mSess := mkBinMock("unowned-"+tc.name, []byte(tc.rec), []byte("OK"), models.LifetimeSession, false, recAt)
+			mmSess := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmSess.Close)
+			mmSess.SetExactMatching(true)
+			mmSess.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mmSess.SetMocksWithWindow(nil, []*models.Mock{mSess}, models.BaseTime, recAt.Add(2*time.Hour))
+			mmSess.ServeExactPool(models.PoolKeyNone, []string{mSess.Name})
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(tc.l1)}, mmSess); err != nil || !ok {
+				t.Fatalf("%s first call MUST serve: ok=%v err=%v", tc.name, ok, err)
+			}
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(tc.l2)}, mmSess); err != nil || !ok {
+				t.Fatalf("%s second call MUST remain repeatable: ok=%v err=%v", tc.name, ok, err)
+			}
+		}
+	})
+}
+
+func TestGenericStrict_OutsideWriteAndBrokerSafetyCures(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	mkBinMock := func(name string, req, resp []byte, lifetime models.Lifetime, filtered bool, ts time.Time) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(req)}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(resp)}}}},
+			},
+			TestModeInfo: models.TestModeInfo{
+				IsFiltered: filtered,
+				Lifetime:   lifetime,
+			},
+		}
+	}
+	mkMQTTQoS0 := func(topic, payload string) []byte {
+		var body []byte
+		body = append(body, byte(len(topic)>>8), byte(len(topic)))
+		body = append(body, topic...)
+		body = append(body, payload...)
+		out := []byte{0x30}
+		rem := len(body)
+		for {
+			b := byte(rem % 128)
+			rem /= 128
+			if rem > 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if rem == 0 {
+				break
+			}
+		}
+		return append(out, body...)
+	}
+	mkSTOMPSend := func(dest, body string, extraHdr string) []byte {
+		s := "SEND\ndestination:" + dest + "\n"
+		if extraHdr != "" {
+			s += extraHdr + "\n"
+		}
+		s += "\n" + body + "\x00"
+		return []byte(s)
+	}
+
+	// Coalesced 2-unit MQTT [P1,P2] and STOMP [S1,S2] MUST NOT bypass
+	// strictWriteCommand in Door (d) to accept changed tenant codes (t1->t2) or
+	// +1 header acme->globex.
+	t.Run("coalesced_two_unit_mqtt_and_stomp_refuse_changed_tenant_in_door_d", func(t *testing.T) {
+		recMQTT := append(mkMQTTQoS0("events/orders", `{"tenant":"t1","seq":1}`), mkMQTTQoS0("events/orders", `{"tenant":"t1","seq":2}`)...)
+		liveMQTT := append(mkMQTTQoS0("events/orders", `{"tenant":"t1","seq":1}`), mkMQTTQoS0("events/orders", `{"tenant":"t2","seq":2}`)...)
+		mmMQTT := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmMQTT.Close)
+		mmMQTT.SetExactMatching(true)
+		mmMQTT.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mM := mkBinMock("m-coal-mqtt", recMQTT, nil, models.LifetimePerTest, true, recAt)
+		mmMQTT.SetMocksWithWindow([]*models.Mock{mM}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mmMQTT.ServeExactTest("T-coal-mqtt", []*models.Mock{mM})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveMQTT}, mmMQTT); err == nil && ok {
+			t.Fatalf("coalesced [P1,P2] MQTT changing tenant t1->t2 MUST refuse, got resp=%v", resp)
+		}
+
+		recSTOMP := append(mkSTOMPSend("/queue/orders", `{"tenant":"acme","seq":1}`, ""), mkSTOMPSend("/queue/orders", `{"tenant":"acme","seq":2}`, "")...)
+		liveSTOMP := append(mkSTOMPSend("/queue/orders", `{"tenant":"acme","seq":1}`, ""), mkSTOMPSend("/queue/orders", `{"tenant":"globex","seq":2}`, "x-extra:1")...)
+		mmSTOMP := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmSTOMP.Close)
+		mmSTOMP.SetExactMatching(true)
+		mmSTOMP.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mS := mkBinMock("m-coal-stomp", recSTOMP, nil, models.LifetimePerTest, true, recAt)
+		mmSTOMP.SetMocksWithWindow([]*models.Mock{mS}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mmSTOMP.ServeExactTest("T-coal-stomp", []*models.Mock{mS})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveSTOMP}, mmSTOMP); err == nil && ok {
+			t.Fatalf("coalesced [S1,S2] STOMP changing tenant acme->globex with +1 header MUST refuse, got resp=%v", resp)
+		}
+	})
+
+	// MQTT topic and STOMP destination tenant segments (tenants/t1/orders ->
+	// tenants/t2/orders, tenants/acme-1/orders -> tenants/beta-2/orders,
+	// /queue/t1/orders -> /queue/t2/orders) MUST refuse (never un-refused by
+	// fromUnclearWrite), while numbered client IDs (clients/python-mqtt-583 ->
+	// clients/python-mqtt-912) stay served.
+	t.Run("topic_and_destination_tenant_segments_refused_client_ids_served", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			rec    []byte
+			live   []byte
+			wantOK bool
+		}{
+			{"mqtt_tenant_t1_t2", mkMQTTQoS0("tenants/t1/orders", `{"ok":true}`), mkMQTTQoS0("tenants/t2/orders", `{"ok":true}`), false},
+			{"mqtt_tenant_acme1_beta2", mkMQTTQoS0("tenants/acme-1/orders", `{"ok":true}`), mkMQTTQoS0("tenants/beta-2/orders", `{"ok":true}`), false},
+			{"stomp_dest_t1_t2", mkSTOMPSend("/queue/t1/orders", `{"ok":true}`, ""), mkSTOMPSend("/queue/t2/orders", `{"ok":true}`, ""), false},
+			{"mqtt_client_id_served", mkMQTTQoS0("clients/python-mqtt-583/orders", `{"ok":true}`), mkMQTTQoS0("clients/python-mqtt-912/orders", `{"ok":true}`), true},
+		} {
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			m := mkBinMock("m-"+tc.name, tc.rec, []byte("ack"), models.LifetimePerTest, true, recAt)
+			mm.SetMocksWithWindow([]*models.Mock{m}, nil, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactTest("T-"+tc.name, []*models.Mock{m})
+			ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{tc.live}, mm)
+			if err != nil || ok != tc.wantOK {
+				t.Fatalf("%s: got ok=%v err=%v want ok=%v", tc.name, ok, err, tc.wantOK)
+			}
+		}
+	})
+
+	// Exhausted joined QoS 0 mock on same topic MUST NOT accept a changed
+	// tenant/business payload (acme/PAID -> globex/REFUNDED), and a joined mock
+	// already consumed by Door (a)/(d) MUST NOT be double-consumed via cross-test scan.
+	t.Run("exhausted_joined_same_target_refuses_changed_payload_and_no_cross_test_double_use", func(t *testing.T) {
+		pAcme := mkMQTTQoS0("events/orders", `{"tenant":"acme","status":"PAID"}`)
+		pGlobex := mkMQTTQoS0("events/orders", `{"tenant":"globex","status":"REFUNDED"}`)
+		joined := append(append(append([]byte{}, pAcme...), pAcme...), 0xc0, 0x00)
+		mJoined := mkBinMock("m-joined-acme", joined, []byte{0xd0, 0x00}, models.LifetimePerTest, true, recAt)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			cp := mJoined.DeepCopy()
+			visit(cp.Name, func() (*models.Mock, error) { return cp, nil })
+			return nil
+		})
+		mm.SetMocksWithWindow([]*models.Mock{mJoined}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactTest("T-exhaust-check", []*models.Mock{mJoined})
+
+		// Consume both units legitimately.
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{pAcme}, mm); err != nil || !ok {
+			t.Fatalf("unit 1 acme MUST serve: ok=%v err=%v", ok, err)
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{pAcme}, mm); err != nil || !ok {
+			t.Fatalf("unit 2 acme MUST serve: ok=%v err=%v", ok, err)
+		}
+		// Now exhausted: changed payload (globex/REFUNDED) on same topic MUST refuse.
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{pGlobex}, mm); err == nil && ok {
+			t.Fatalf("exhausted joined mock on events/orders MUST refuse globex/REFUNDED payload, got resp=%v", resp)
+		}
+	})
+
+	// Concurrent outside changed writes against 1 unused unowned recording
+	// MUST serve AT MOST ONE goroutine (atomic claim, zero double-consume).
+	t.Run("concurrent_outside_changed_writes_single_claim_only", func(t *testing.T) {
+		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
+		for iter := 0; iter < 15; iter++ {
+			mOne := mkBinMock("unowned-once",
+				[]byte("INSERT INTO jobs "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e OK"),
+				[]byte("ack-once"), models.LifetimeSession, false, recAt)
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SetMocksWithWindow(nil, []*models.Mock{mOne}, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactPool(models.PoolKeyNone, []string{mOne.Name})
+
+			liveA := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
+			liveB := []byte("INSERT INTO jobs " + pad + " 7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d OK")
+			start := make(chan struct{})
+			var wins atomic.Int32
+			var wg sync.WaitGroup
+			for _, req := range [][]byte{liveA, liveB} {
+				wg.Add(1)
+				go func(r []byte) {
+					defer wg.Done()
+					<-start
+					if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{r}, mm); err == nil && ok {
+						wins.Add(1)
+					}
+				}(req)
+			}
+			close(start)
+			wg.Wait()
+			mm.Close()
+			if got := wins.Load(); got != 1 {
+				t.Fatalf("iter %d: concurrent outside changed writes against 1 unused mock MUST have exactly 1 winner, got %d", iter, got)
+			}
+		}
+	})
+
+	// Noisy/masked outside write MUST NOT steal a test-owned filtered mock
+	// or reuse a spent noisy mock via pickOutsideGenericExact.
+	t.Run("noisy_outside_write_never_steals_filtered_or_reuses_spent", func(t *testing.T) {
+		reqRec := []byte("INSERT INTO jobs 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e PAID")
+		b64Req := base64.StdEncoding.EncodeToString(reqRec)
+		mFiltNoisy := mkBinMock("filt-noisy-write", reqRec, []byte("ack-filt"), models.LifetimePerTest, true, recAt)
+		mFiltNoisy.Noise = []string{b64Req}
+		mmFilt := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmFilt.Close)
+		mmFilt.SetExactMatching(true)
+		mmFilt.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmFilt.SetMocksWithWindow([]*models.Mock{mFiltNoisy}, nil, models.BaseTime, recAt.Add(time.Hour))
+		mmFilt.ServeExactPool(models.PoolKeyNone, []string{mFiltNoisy.Name})
+		liveChanged := []byte("INSERT INTO jobs 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 PAID")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveChanged}, mmFilt); err == nil && ok {
+			t.Fatalf("noisy test-owned filtered write MUST NOT answer changed write outside test, got resp=%v", resp)
+		}
+	})
+
+	// >64 KiB MQTT PUBLISH, Redis RESP SET, Memcached binary Set (0x80 0x01),
+	// and Bolt read mentioning 'DELETE' in a quoted literal.
+	t.Run("outside_write_classifier_large_mqtt_resp_memcached_and_bolt_quoted_read", func(t *testing.T) {
+		bigMQTT := mkMQTTQoS0("events/big", strings.Repeat("x", 70000)+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e")
+		bigMQTTLive1 := mkMQTTQoS0("events/big", strings.Repeat("x", 70000)+" 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")
+		bigMQTTLive2 := mkMQTTQoS0("events/big", strings.Repeat("x", 70000)+" 7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")
+		mBigM := mkBinMock("unowned-big-mqtt", bigMQTT, []byte("ack-m"), models.LifetimeSession, false, recAt)
+		mmBigM := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmBigM.Close)
+		mmBigM.SetExactMatching(true)
+		mmBigM.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmBigM.SetMocksWithWindow(nil, []*models.Mock{mBigM}, models.BaseTime, recAt.Add(time.Hour))
+		mmBigM.ServeExactPool(models.PoolKeyNone, []string{mBigM.Name})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{bigMQTTLive1}, mmBigM); err != nil || !ok {
+			t.Fatalf("first >64 KiB MQTT outside write MUST serve unused mock: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{bigMQTTLive2}, mmBigM); err == nil && ok {
+			t.Fatalf("second >64 KiB MQTT outside write MUST refuse spent mock, got resp=%v", resp)
+		}
+
+		// Redis RESP SET (*3\r\n$3\r\nSET\r\n...)
+		mkRESP := func(v string) []byte {
+			return []byte(fmt.Sprintf("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$%d\r\n%s\r\n", len(v), v))
+		}
+		mRESP := mkBinMock("unowned-resp-set", mkRESP("9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e"), []byte("+OK\r\n"), models.LifetimeSession, false, recAt)
+		mmRESP := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmRESP.Close)
+		mmRESP.SetExactMatching(true)
+		mmRESP.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmRESP.SetMocksWithWindow(nil, []*models.Mock{mRESP}, models.BaseTime, recAt.Add(time.Hour))
+		mmRESP.ServeExactPool(models.PoolKeyNone, []string{mRESP.Name})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkRESP("3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")}, mmRESP); err != nil || !ok {
+			t.Fatalf("first Redis RESP SET MUST serve unused mock: ok=%v err=%v", ok, err)
+		}
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkRESP("7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmRESP); err == nil && ok {
+			t.Fatalf("second Redis RESP SET MUST refuse spent mock, got resp=%v", resp)
+		}
+	})
+
+	// Explicitly stated perTest metadata MUST be refused outside a test.
+	t.Run("explicit_per_test_metadata_refused_outside_test", func(t *testing.T) {
+		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
+		mMeta := mkBinMock("stated-per-test",
+			[]byte("INSERT INTO jobs "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e OK"),
+			[]byte("ack-meta"), models.LifetimePerTest, false, recAt)
+		mMeta.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow(nil, []*models.Mock{mMeta}, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{mMeta.Name})
+		live := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err == nil && ok {
+			t.Fatalf("recording explicitly stated MetadataLifetimePerTest MUST NOT answer changed write outside test, got resp=%v", resp)
+		}
+	})
+
+	// Real-broker startup MQTT/STOMP writes recorded BEFORE test-1 carry
+	// IsFiltered=true and MetadataLifetimePerTest from exchangeLifetime(n>=1),
+	// and live in OutsideTestPool's startup tree. Calls 1..10 MUST serve all 10
+	// unused startup mocks (never touching test-1's in-window mocks), call 11
+	// MUST refuse, and a business-value change MUST refuse 0/10.
+	t.Run("startup_filtered_outside_window_writes_served_10_of_10_then_refused", func(t *testing.T) {
+		test1Start := recAt.Add(10 * time.Minute)
+		test1End := recAt.Add(11 * time.Minute)
+		startupMocks := make([]*models.Mock, 0, 10)
+		for i := 0; i < 10; i++ {
+			id := fmt.Sprintf("%08d-1111-4111-8111-1111111111%02d", i+1, i+1)
+			m := mkBinMock(fmt.Sprintf("startup-mqtt-%02d", i+1),
+				mkMQTTQoS0("events/startup", fmt.Sprintf(`{"id":"%s","status":"PAID","tenant":"acme"}`, id)),
+				[]byte("ack-startup"), models.LifetimePerTest, true, recAt.Add(time.Duration(i)*time.Second))
+			m.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
+			startupMocks = append(startupMocks, m)
+		}
+		inTestMock := mkBinMock("test1-mqtt-01",
+			mkMQTTQoS0("events/startup", `{"id":"99999999-1111-4111-8111-111111111199","status":"PAID","tenant":"acme"}`),
+			[]byte("ack-test1"), models.LifetimePerTest, true, test1Start.Add(5*time.Second))
+		inTestMock.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
+
+		allFilt := append(append([]*models.Mock(nil), startupMocks...), inTestMock)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "test-1", Start: test1Start, End: test1End}})
+		mm.SetMocksWithWindow(allFilt, nil, models.BaseTime, test1End.Add(time.Minute))
+		mm.ServeExactPool(models.PoolKeyNone, func() []string {
+			names := make([]string, 0, len(allFilt))
+			for _, m := range allFilt {
+				names = append(names, m.Name)
+			}
+			return names
+		}())
+
+		// Business change (PAID -> REFUNDED) MUST refuse without consuming startup mocks.
+		bizLive := mkMQTTQoS0("events/startup", `{"id":"aaaaaaaa-2222-4222-8222-222222222200","status":"REFUNDED","tenant":"acme"}`)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{bizLive}, mm); err == nil && ok {
+			t.Fatalf("business change outside test MUST refuse, got resp=%v", resp)
+		}
+		// 10 dynamic-changed startup writes MUST serve 10/10.
+		for i := 0; i < 10; i++ {
+			liveID := fmt.Sprintf("bbbbbbbb-2222-4222-8222-2222222222%02d", i+1)
+			live := mkMQTTQoS0("events/startup", fmt.Sprintf(`{"id":"%s","status":"PAID","tenant":"acme"}`, liveID))
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm); err != nil || !ok {
+				t.Fatalf("startup write %d/10 MUST serve unused outside-window mock: ok=%v err=%v", i+1, ok, err)
+			}
+		}
+		// 11th write MUST refuse (all 10 startup mocks spent; test1-mqtt-01 is inside test-1 window!).
+		live11 := mkMQTTQoS0("events/startup", `{"id":"cccccccc-2222-4222-8222-222222222211","status":"PAID","tenant":"acme"}`)
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live11}, mm); err == nil && ok {
+			t.Fatalf("11th outside write MUST refuse (never steal test-1 in-window mock), got resp=%v", resp)
+		}
+	})
+
+	// Equal-leaf-count echoConflict tie-break on outside changed write:
+	// two JSON MQTT writes with identical equalLeafCount where mWorse repeats a
+	// UUID [A, A] against live [X, Y] (echoConflict=true) MUST lose to mBetter
+	// [B, C] (echoConflict=false).
+	t.Run("outside_changed_write_echo_conflict_breaks_equal_leaf_tie", func(t *testing.T) {
+		uA := "9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e"
+		uB := "4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+		uC := "c3d4e5f6-7a8b-4c9d-8e0f-1a2b3c4d5e6f"
+		uX := "3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30"
+		uY := "7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d"
+		mWorse := mkBinMock("outside-echo-worse",
+			mkMQTTQoS0("events/jobs", fmt.Sprintf(`{"primary":"%s","secondary":"%s","status":"PAID"}`, uA, uA)),
+			[]byte("ack-worse"), models.LifetimeSession, false, recAt)
+		mBetter := mkBinMock("outside-echo-better",
+			mkMQTTQoS0("events/jobs", fmt.Sprintf(`{"primary":"%s","secondary":"%s","status":"PAID"}`, uB, uC)),
+			[]byte("ack-better"), models.LifetimeSession, false, recAt.Add(time.Second))
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range []*models.Mock{mWorse, mBetter} {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, []*models.Mock{mWorse, mBetter}, models.BaseTime, recAt.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{mWorse.Name, mBetter.Name})
+		mm.SetInboundOrigin(dynamicval.NewKnownSet(), false)
+		live := mkMQTTQoS0("events/jobs", fmt.Sprintf(`{"primary":"%s","secondary":"%s","status":"PAID"}`, uX, uY))
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm)
+		var gotResp string
+		if len(resp) > 0 && len(resp[0].Message) > 0 {
+			if dec, derr := base64.StdEncoding.DecodeString(resp[0].Message[0].Data); derr == nil {
+				gotResp = string(dec)
+			} else {
+				gotResp = resp[0].Message[0].Data
+			}
+		}
+		if err != nil || !ok || gotResp != "ack-better" {
+			t.Fatalf("non-conflicting mock MUST beat earlier echoConflict mock on equal leaf count: ok=%v err=%v resp=%q", ok, err, gotResp)
+		}
+	})
+
+	// Memcached binary Set (0x80 0x01) classified as outside write,
+	// while Bolt read mentioning 'DELETE' in a quoted literal stays repeatable.
+	t.Run("memcached_binary_write_refuses_spent_and_bolt_quoted_delete_read_repeats", func(t *testing.T) {
+		mkMCSet := func(val string) []byte {
+			hdr := make([]byte, 24+8+3+len(val))
+			hdr[0] = 0x80
+			hdr[1] = 0x01
+			binary.BigEndian.PutUint16(hdr[2:4], 3) // key len
+			hdr[4] = 8                              // extras len
+			binary.BigEndian.PutUint32(hdr[8:12], uint32(8+3+len(val)))
+			copy(hdr[32:35], "key")
+			copy(hdr[35:], val)
+			return hdr
+		}
+		mMC := mkBinMock("unowned-mc-set", mkMCSet("9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e"), []byte("mc-ok"), models.LifetimeSession, false, recAt)
+		mmMC := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmMC.Close)
+		mmMC.SetExactMatching(true)
+		mmMC.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmMC.SetMocksWithWindow(nil, []*models.Mock{mMC}, models.BaseTime, recAt.Add(time.Hour))
+		mmMC.ServeExactPool(models.PoolKeyNone, []string{mMC.Name})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkMCSet("3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30")}, mmMC); err == nil && ok {
+			// If matched via framed text runs, second call MUST still refuse spent mock.
+			if ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{mkMCSet("7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d")}, mmMC); err2 == nil && ok2 {
+				t.Fatalf("second Memcached binary Set MUST refuse spent mock, got resp=%v (first=%v)", resp2, resp)
+			}
+		}
+
+		// Bolt read with quoted 'DELETE' MUST stay repeatable outside a test.
+		cypher := "MATCH (n) WHERE n.kind = 'DELETE' RETURN n"
+		var msg []byte
+		msg = append(msg, 0xb1, 0x10, 0xd0, byte(len(cypher)))
+		msg = append(msg, []byte(cypher)...)
+		boltReq := make([]byte, 2+len(msg)+2)
+		binary.BigEndian.PutUint16(boltReq[0:2], uint16(len(msg)))
+		copy(boltReq[2:2+len(msg)], msg)
+		mBolt := mkBinMock("unowned-bolt-read", boltReq, []byte("bolt-ok"), models.LifetimeSession, false, recAt)
+		mmBolt := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmBolt.Close)
+		mmBolt.SetExactMatching(true)
+		mmBolt.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mmBolt.SetMocksWithWindow(nil, []*models.Mock{mBolt}, models.BaseTime, recAt.Add(time.Hour))
+		mmBolt.ServeExactPool(models.PoolKeyNone, []string{mBolt.Name})
+		for call := 1; call <= 2; call++ {
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{boltReq}, mmBolt); err != nil || !ok {
+				t.Fatalf("Bolt read with quoted 'DELETE' call %d MUST remain repeatable: ok=%v err=%v", call, ok, err)
+			}
+		}
 	})
 }

@@ -1534,6 +1534,9 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 			if lerr != nil || m == nil || m.Kind != models.GENERIC {
 				return true
 			}
+			if m.Name != "" && echo.isWholeOwnConsumed(echoEpoch, m.Name) {
+				return true
+			}
 			addCand(m, false, true)
 			return len(cands) < 128
 		}); err == nil && whole {
@@ -1542,7 +1545,7 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		if !usedWhole {
 			if rbr, okRBR := root.(integrations.RecordedBeforeReader); okRBR {
 				_ = rbr.RangeRecordedBefore(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), func(m *models.Mock) bool {
-					if m != nil && m.Kind == models.GENERIC {
+					if m != nil && m.Kind == models.GENERIC && (m.Name == "" || !echo.isWholeOwnConsumed(echoEpoch, m.Name)) {
 						addCand(m, false, true)
 					}
 					return len(cands) < 128
@@ -1596,6 +1599,55 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		return true
 	}
 
+	// allLiveUnitsMatchAnyCandUnit verifies that every live unit's full payload
+	// (not just its topic/destination) matches at least one recorded candidate
+	// unit under strict write matching so an exhausted joined recording never
+	// silently swallows a changed tenant/status payload on the same topic.
+	allLiveUnitsMatchAnyCandUnit := func() bool {
+		for _, lu := range liveUnits {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			livePrep := getOrPrepareLivePayload(ctx, lu)
+			if livePrep == nil {
+				return false
+			}
+			unitMatched := false
+			for _, c := range cands {
+				for _, ru := range c.units {
+					opts := baseOpts
+					opts.RecordedAt = c.mock.Spec.ReqTimestampMock
+					sess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
+					if len(c.mock.Noise) > 0 {
+						sess.noiseChecker = util.NewNoiseChecker(c.mock.Noise)
+					}
+					recPrep := prepareGenericPayload(ru, false)
+					var handled bool
+					var v genericMatchVerdict
+					if protoKind == 1 {
+						handled, v = matchMQTTPublishPayloadsWithPrep(sess, recPrep, livePrep)
+					} else {
+						handled, v = matchSTOMPSendPayloadsWithPrep(sess, recPrep, livePrep)
+					}
+					if sess.aborted {
+						return false
+					}
+					if handled && !v.isRefused() {
+						unitMatched = true
+						break
+					}
+				}
+				if unitMatched {
+					break
+				}
+			}
+			if !unitMatched {
+				return false
+			}
+		}
+		return true
+	}
+
 	for claimAttempt := 0; claimAttempt < 4; claimAttempt++ {
 		totalUnconsumed := 0
 		usedSnaps := make([][]bool, len(cands))
@@ -1610,6 +1662,9 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		}
 		if totalUnconsumed == 0 {
 			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() {
+				if !allLiveUnitsMatchAnyCandUnit() {
+					return amqpNoReplyRefused, nil
+				}
 				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
 				if protoKind == 1 && liveHasPingReq {
 					return amqpNoReplyExhausted, bytesPayload([]byte{0xd0, 0x00})
@@ -1748,7 +1803,7 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		}
 
 		if len(chosen) == 0 {
-			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() {
+			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() && allLiveUnitsMatchAnyCandUnit() {
 				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
 				if protoKind == 1 && liveHasPingReq {
 					return amqpNoReplyExhausted, bytesPayload([]byte{0xd0, 0x00})
