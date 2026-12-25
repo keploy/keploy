@@ -10906,6 +10906,9 @@ func (s *dynamicMatchSession) matchInlineMaskedValue(fieldName, rv, lv string) (
 		s.noteEqualLeaf(fieldName, rv)
 		return true, sameVerdict()
 	}
+	if len(lv) == 0 {
+		return true, refuseGeneric(reasonDynamicVal, fieldName)
+	}
 	if fieldName != "" && (dynamicval.IsCredentialHeader(fieldName) || strings.EqualFold(fieldName, "cookie") || dynamicval.IsCorrelationHeader(fieldName)) {
 		return true, s.markUnclear(fieldName, "masked_inline_value")
 	}
