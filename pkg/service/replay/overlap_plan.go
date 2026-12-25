@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"hash/fnv"
 	"math"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -1005,7 +1006,17 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	op.exactGroups = exactGroups
 	if len(exactGroups) > 0 && len(op.compSize) > 0 {
 		var compExactGroups [][]int32
+		mockExactPos := make([]int32, nM)
+		egFreeBits := make([][]uint64, len(exactGroups))
 		for egID, eg := range exactGroups {
+			if len(eg.mockIdxs) > 0 {
+				words := make([]uint64, (len(eg.mockIdxs)+63)>>6)
+				for pos, mIdx := range eg.mockIdxs {
+					mockExactPos[mIdx] = int32(pos)
+					words[pos>>6] |= 1 << (uint(pos) & 63)
+				}
+				egFreeBits[egID] = words
+			}
 			if eg.comp < 0 || int(eg.comp) >= len(op.compSize) || op.compSize[eg.comp] < 2 {
 				continue
 			}
@@ -1015,6 +1026,8 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			compExactGroups[eg.comp] = append(compExactGroups[eg.comp], int32(egID))
 		}
 		op.compExactGroups = compExactGroups
+		op.mockExactPos = mockExactPos
+		op.egFreeBits = egFreeBits
 	}
 	op.shapePlanned = shapePlanned
 	op.exactPlanned = exactPlanned
@@ -1656,8 +1669,14 @@ func (p *exactPlan) noteOverlapBegin(name string) {
 			if !op.hasGroups {
 				continue
 			}
-			if egID := op.mockExactGroup[mIdx]; egID >= 0 && len(op.exactGroups[egID].mockIdxs) >= 2 {
-				op.exactDirty[egID] = true
+			if egID := op.mockExactGroup[mIdx]; egID >= 0 {
+				if int(egID) < len(op.egFreeBits) && mIdx < len(op.mockExactPos) {
+					pos := op.mockExactPos[mIdx]
+					op.egFreeBits[egID][pos>>6] |= 1 << (uint(pos) & 63)
+				}
+				if len(op.exactGroups[egID].mockIdxs) >= 2 {
+					op.exactDirty[egID] = true
+				}
 			}
 			if gID := op.mockGroup[mIdx]; gID >= 0 && !op.groups[gID].singleExact {
 				op.shapeDirty[gID] = true
@@ -1713,9 +1732,15 @@ func (p *exactPlan) noteOverlapDone(name string, consumed []models.MockState) {
 		if !op.hasGroups {
 			continue
 		}
-		if egID := op.mockExactGroup[mIdx]; egID >= 0 && len(op.exactGroups[egID].mockIdxs) >= 2 {
-			if prev := op.exactPlanned[mIdx]; prev >= 0 && prev != wIdx && !op.finished[prev] {
-				op.exactDirty[egID] = true
+		if egID := op.mockExactGroup[mIdx]; egID >= 0 {
+			if int(egID) < len(op.egFreeBits) && int(mIdx) < len(op.mockExactPos) {
+				pos := op.mockExactPos[mIdx]
+				op.egFreeBits[egID][pos>>6] &^= 1 << (uint(pos) & 63)
+			}
+			if len(op.exactGroups[egID].mockIdxs) >= 2 {
+				if prev := op.exactPlanned[mIdx]; prev >= 0 && prev != wIdx && !op.finished[prev] {
+					op.exactDirty[egID] = true
+				}
 			}
 		}
 		if gID := op.mockGroup[mIdx]; gID >= 0 && !op.groups[gID].singleExact {
@@ -2078,7 +2103,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			}
 			continue
 		}
-		if op.mocks[i].noLend && !p.isOwnedByTest(name, op.mocks[i].name) {
+		if op.mocks[i].noLend && (op.consumedBy[i] >= 0 || (!p.isOwnedByTest(name, op.mocks[i].name) && !(op.mocks[i].reqAt >= w.start && op.mocks[i].resAt <= w.end))) {
 			continue
 		}
 		if op.fromWindows && (op.mockUncertain[i] || (int(wIdx) < len(op.winUngroupedToConcurrent) && op.winUngroupedToConcurrent[wIdx] && op.mockComp[i] == op.compID[wIdx] && p.isOwnedByTest(name, op.mocks[i].name))) {
@@ -2184,7 +2209,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				}
 				continue
 			}
-			if op.mocks[i].noLend && !p.isOwnedByTest(name, op.mocks[i].name) {
+			if op.mocks[i].noLend && (op.consumedBy[i] >= 0 || (!p.isOwnedByTest(name, op.mocks[i].name) && !(op.mocks[i].reqAt >= w.start && op.mocks[i].resAt <= w.end))) {
 				continue
 			}
 			if op.fromWindows && (op.mockUncertain[i] || (int(wIdx) < len(op.winUngroupedToConcurrent) && op.winUngroupedToConcurrent[wIdx] && op.mockComp[i] == op.compID[wIdx] && p.isOwnedByTest(name, op.mocks[i].name))) {
@@ -2378,6 +2403,43 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					}
 					hi := sort.Search(len(idxs), func(pos int) bool { return op.mocks[idxs[pos]].at >= w.start })
 					lo := sort.Search(hi, func(pos int) bool { return op.mocks[idxs[pos]].at >= minEarlierStart })
+					if lo >= hi {
+						continue
+					}
+					if int(egID) < len(op.egFreeBits) && len(op.egFreeBits[egID]) > 0 {
+						words := op.egFreeBits[egID]
+						firstW := lo >> 6
+						lastW := (hi - 1) >> 6
+						for wi := firstW; wi <= lastW; wi++ {
+							word := words[wi]
+							if word == 0 {
+								continue
+							}
+							if wi == firstW {
+								word &= ^uint64(0) << (uint(lo) & 63)
+							}
+							if wi == lastW {
+								rem := uint(hi) & 63
+								if rem != 0 {
+									word &= (uint64(1) << rem) - 1
+								}
+							}
+							for word != 0 {
+								b := bits.TrailingZeros64(word)
+								word &= word - 1
+								mIdx := idxs[wi<<6+b]
+								if !canLendPreWin(mIdx) {
+									continue
+								}
+								mName := op.mocks[mIdx].name
+								out = append(out, mName)
+								if emitted != nil {
+									emitted[mName] = struct{}{}
+								}
+							}
+						}
+						continue
+					}
 					for pos := lo; pos < hi; pos++ {
 						mIdx := idxs[pos]
 						if !canLendPreWin(mIdx) {
@@ -2388,7 +2450,6 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 						if emitted != nil {
 							emitted[mName] = struct{}{}
 						}
-						break
 					}
 				}
 			}
