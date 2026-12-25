@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,15 +41,12 @@ func selectClockPreferredDynamicCandidates(
 			return in
 		}
 		out := append([]dynamicMatchCandidate(nil), in...)
-		for i := 1; i < len(out); i++ {
-			cur := out[i]
-			j := i - 1
-			for j >= 0 && cur.equalLeaves == out[j].equalLeaves && servedBefore(cur.mock, out[j].mock) {
-				out[j+1] = out[j]
-				j--
+		sort.SliceStable(out, func(i, j int) bool {
+			if out[i].equalLeaves != out[j].equalLeaves {
+				return false
 			}
-			out[j+1] = cur
-		}
+			return servedBefore(out[i].mock, out[j].mock)
+		})
 		return out
 	}
 
@@ -56,6 +54,11 @@ func selectClockPreferredDynamicCandidates(
 		if noMismatch := filter(appCands, func(c dynamicMatchCandidate) bool {
 			return !c.hasClockMismatch
 		}); len(noMismatch) > 0 {
+			if rightDist := filter(noMismatch, func(c dynamicMatchCandidate) bool {
+				return !c.equalClockDateWrongDist
+			}); len(rightDist) > 0 {
+				noMismatch = rightDist
+			}
 			if exact := filter(noMismatch, func(c dynamicMatchCandidate) bool {
 				return !c.hasTimeDiff || c.allTimeDiffsExactTZ
 			}); len(exact) > 0 {
@@ -501,16 +504,25 @@ func floorDiv64HTTP(a, b int64) int64 {
 // timestamps) standing at the exact same whole-week or whole-month offset
 // relative to recAt and now in a single common timezone.
 func isSamePeriodStartDateHTTP(recVal, liveVal string, recAt, now time.Time) bool {
+	matched, _ := isSamePeriodStartDateHTTPInZones(recVal, liveVal, recAt, now)
+	return matched
+}
+
+// isSamePeriodStartDateHTTPInZones reports whether recVal and liveVal match
+// a whole-week or whole-month period boundary shift, and whether the match
+// holds in UTC or the clock's own location (exactTZ=true) vs only in another
+// timezone offset from the standard offset list (exactTZ=false).
+func isSamePeriodStartDateHTTPInZones(recVal, liveVal string, recAt, now time.Time) (matched, exactTZ bool) {
 	if recVal == liveVal || recAt.IsZero() || now.IsZero() {
-		return false
+		return false, false
 	}
 	rY, rMo, rD, rKind, okR := parsePeriodBoundaryDateHTTP(recVal)
 	if !okR {
-		return false
+		return false, false
 	}
 	lY, lMo, lD, lKind, okL := parsePeriodBoundaryDateHTTP(liveVal)
 	if !okL || rKind != lKind || (rY == lY && rMo == lMo && rD == lD) {
-		return false
+		return false, false
 	}
 	rDate := time.Date(rY, rMo, rD, 0, 0, 0, 0, time.UTC)
 	lDate := time.Date(lY, lMo, lD, 0, 0, 0, 0, time.UTC)
@@ -523,7 +535,7 @@ func isSamePeriodStartDateHTTP(recVal, liveVal string, recAt, now time.Time) boo
 	sameMonthStart := rD == lD && rD >= 1 && rD <= 28
 	sameMonthEnd := rD == daysInMonthHTTP(rY, int(rMo)) && lD == daysInMonthHTTP(lY, int(lMo))
 	if !sameWeekBoundary && !sameMonthStart && !sameMonthEnd {
-		return false
+		return false, false
 	}
 	rDayNum := floorDiv64HTTP(rDate.Unix(), 86400)
 	lDayNum := floorDiv64HTTP(lDate.Unix(), 86400)
@@ -590,17 +602,27 @@ func isSamePeriodStartDateHTTP(recVal, liveVal string, recAt, now time.Time) boo
 		return false
 	}
 	if checkOffset(0) {
-		return true
+		return true, true
+	}
+	for _, loc := range []*time.Location{recAt.Location(), now.Location()} {
+		if loc == nil || loc == time.UTC {
+			continue
+		}
+		_, offR := recAt.In(loc).Zone()
+		_, offL := now.In(loc).Zone()
+		if offR == offL && offR != 0 && checkOffset(int64(offR)) {
+			return true, true
+		}
 	}
 	for offMin := int64(-12 * 60); offMin <= 14*60; offMin += 30 {
 		if offMin == 0 {
 			continue
 		}
 		if checkOffset(offMin * 60) {
-			return true
+			return true, false
 		}
 	}
-	return false
+	return false, false
 }
 
 func allTimePairsNearClock(cand dynamicMatchCandidate, recAt, now time.Time, maxDist time.Duration) bool {

@@ -340,10 +340,21 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return nil, nil, false, aoErr
 			}
 			if !aoOK && !n.noiseStrict {
-				if markedAO, markedField, markedOK, markedErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); markedErr != nil {
-					return nil, nil, false, markedErr
-				} else if markedOK && len(markedAO) == 1 {
-					aoFits, aoField, aoOK = markedAO, markedField, true
+				hasPoolNoiseMarks := hasGlobalNoiseMarkings(n)
+				if !hasPoolNoiseMarks {
+					for _, pm := range pool {
+						if pm != nil && (len(pm.Spec.ReqBodyNoise) > 0 || len(pm.Noise) > 0) {
+							hasPoolNoiseMarks = true
+							break
+						}
+					}
+				}
+				if hasPoolNoiseMarks {
+					if markedAO, markedField, markedOK, markedErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); markedErr != nil {
+						return nil, nil, false, markedErr
+					} else if markedOK && len(markedAO) == 1 {
+						aoFits, aoField, aoOK = markedAO, markedField, true
+					}
 				}
 			}
 			if aoOK && !isKnownElsewhere() {

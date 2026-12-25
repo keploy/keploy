@@ -1,7 +1,6 @@
 package http
 
 import (
-	"context"
 	"net/url"
 	"regexp"
 	"sort"
@@ -127,6 +126,9 @@ func bodyFieldSignature(ct string, body []byte) string {
 		return ""
 	}
 	mt := mediaTypeKey(ct)
+	if len(body) > heavyCallBytes {
+		return "raw:" + mt
+	}
 	if mt == "application/x-www-form-urlencoded" {
 		if vals, err := url.ParseQuery(string(body)); err == nil && len(vals) > 0 {
 			keys := make([]string, 0, len(vals))
@@ -392,11 +394,26 @@ func (h *HTTP) buildMarkedFieldChecker(mockDb integrations.MockMemDb, input *req
 		}
 	}
 	hasMockNoise := false
+	var livePath string
+	var liveQuery url.Values
+	if input != nil && input.url != nil {
+		livePath = input.url.Path
+		liveQuery = input.url.Query()
+	}
 	for _, m := range pool {
-		if m != nil && (len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0) {
-			hasMockNoise = true
-			break
+		if m == nil || (len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0) {
+			continue
 		}
+		if input != nil && m.Spec.HTTPReq != nil {
+			if string(m.Spec.HTTPReq.Method) != input.method {
+				continue
+			}
+			if livePath != "" && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
+				continue
+			}
+		}
+		hasMockNoise = true
+		break
 	}
 	return markedFieldChecker{
 		callKindNoise:  h.callKindUnionReqBodyNoise(mockDb, input, pool, n),
@@ -763,8 +780,8 @@ func selectOneDoorDynamicCandidates(
 	}
 
 	// Step 0: prefer candidates without a clock-distance mismatch, keeping
-	// recorded order across tied non-mismatched candidates so raw-date leaf
-	// proposals never outrank an earlier same-clock/period recording.
+	// same-clock-distance fits ahead of wrong-distance raw-equal dates and
+	// preserving served order across tied candidates.
 	var noClock []dynamicMatchCandidate
 	for _, c := range all {
 		if !c.hasClockMismatch {
@@ -772,25 +789,30 @@ func selectOneDoorDynamicCandidates(
 		}
 	}
 	if len(noClock) > 0 {
-		if exact := make([]dynamicMatchCandidate, 0, len(noClock)); true {
-			for _, c := range noClock {
-				if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
-					exact = append(exact, c)
-				}
-			}
-			if len(exact) > 0 {
-				noClock = exact
+		var rightDist []dynamicMatchCandidate
+		for _, c := range noClock {
+			if !c.equalClockDateWrongDist {
+				rightDist = append(rightDist, c)
 			}
 		}
-		for i := 1; i < len(noClock); i++ {
-			cur := noClock[i]
-			j := i - 1
-			for j >= 0 && cur.equalLeaves == noClock[j].equalLeaves && servedBefore(cur.mock, noClock[j].mock) {
-				noClock[j+1] = noClock[j]
-				j--
-			}
-			noClock[j+1] = cur
+		if len(rightDist) > 0 {
+			noClock = rightDist
 		}
+		var exact []dynamicMatchCandidate
+		for _, c := range noClock {
+			if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
+				exact = append(exact, c)
+			}
+		}
+		if len(exact) > 0 {
+			noClock = exact
+		}
+		sort.SliceStable(noClock, func(i, j int) bool {
+			if noClock[i].equalLeaves != noClock[j].equalLeaves {
+				return false
+			}
+			return servedBefore(noClock[i].mock, noClock[j].mock)
+		})
 		all = noClock
 	}
 
@@ -821,16 +843,27 @@ func selectOneDoorDynamicCandidates(
 		all = appOnly
 	}
 	if len(all) > 1 && livePath != "" {
-		var samePath []dynamicMatchCandidate
-		for _, c := range all {
-			if c.mock != nil && c.mock.Spec.HTTPReq != nil {
-				if rp, _ := recordedStrictURL(c.mock); rp == livePath {
-					samePath = append(samePath, c)
+		skipSamePathForClockDate := false
+		if urlPathHasClockDateOrTime(livePath) {
+			for _, c := range all {
+				if c.hasTimeDiff && !c.equalClockDateWrongDist {
+					skipSamePathForClockDate = true
+					break
 				}
 			}
 		}
-		if len(samePath) > 0 {
-			all = samePath
+		if !skipSamePathForClockDate {
+			var samePath []dynamicMatchCandidate
+			for _, c := range all {
+				if c.mock != nil && c.mock.Spec.HTTPReq != nil {
+					if rp, _ := recordedStrictURL(c.mock); rp == livePath {
+						samePath = append(samePath, c)
+					}
+				}
+			}
+			if len(samePath) > 0 {
+				all = samePath
+			}
 		}
 	}
 
@@ -978,6 +1011,3 @@ func selectOneDoorDynamicCandidates(
 	}
 	return all, all[0].anyUnclear
 }
-
-// suppress unused import warning if context is used by callers
-var _ context.Context

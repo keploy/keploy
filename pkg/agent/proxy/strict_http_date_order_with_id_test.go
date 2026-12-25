@@ -11,7 +11,7 @@ import (
 )
 
 // TestStrictHTTP_DateOrderWithNewID_AndBuckets covers the four HTTP date/order
-// families with a new UUID per call (INBOX 26 Dec 00:14):
+// families with a new UUID per call:
 //  1. nightsfixpar_read & nightsfixpar_write: 7 far fixed dates (>31d from
 //     clock) with a new UUID per call asked in reverse order (N6..N0) 1d later.
 //  2. months@3d, months@cal31d (start + range), monthsi@3d, monthsi@cal31d:

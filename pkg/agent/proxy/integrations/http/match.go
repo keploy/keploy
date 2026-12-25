@@ -7254,7 +7254,11 @@ func (h *HTTP) buildHTTPMismatchReportHinted(ctx context.Context, request *http.
 	if r == nil || !statesHTTPLifetimes(mockDb, httpMocks) {
 		return r, ""
 	}
-	return r, sessionCallHint(request, places, exactMatchingForCtx(ctx, mockDb))
+	var closest *models.Mock
+	if diag != nil {
+		closest = diag.closest
+	}
+	return r, sessionCallHintForReport(request, places, exactMatchingForCtx(ctx, mockDb), r, closest)
 }
 
 // viewless makes r the miss of a call whose view a test's begin or end
@@ -7291,6 +7295,10 @@ func viewless(r *models.MockMismatchReport) {
 // (poolPlaces): a path the hint names stops before the first segment a
 // recording of the pool redacted (redactedPlaces.pathPrefix).
 func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) string {
+	return sessionCallHintForReport(request, places, proven, nil, nil)
+}
+
+func sessionCallHintForReport(request *http.Request, places redactedPlaces, proven bool, report *models.MockMismatchReport, closest *models.Mock) string {
 	host := request.Host
 	if host == "" && request.URL != nil {
 		host = request.URL.Host
@@ -7299,6 +7307,9 @@ func sessionCallHint(request *http.Request, places redactedPlaces, proven bool) 
 	path := "/"
 	if prefix := places.pathPrefix(request.URL.EscapedPath()); prefix != "" {
 		path = prefix
+	}
+	if trimmed := changedPathPrefix(report, closest, request.Method, path); trimmed != "" && len(trimmed) < len(path) {
+		path = trimmed
 	}
 	record := mismatch.RecordCommand()
 	if !proven {
@@ -7330,6 +7341,51 @@ func exactSessionCall(host, method, path string, cut bool) string {
 		return fmt.Sprintf("sessionCalls: [{host: %q, method: %q, pathPrefix: the call's whole path}], a path that begins %q and goes on with segments a recording redacted, which keploy does not show", host, method, path)
 	}
 	return fmt.Sprintf("sessionCalls: [{host: %q, method: %q, pathPrefix: %q}]", host, method, path)
+}
+
+// changedPathPrefix stops a sessionCalls pathPrefix before the first path
+// segment that differs from the closest recording on the same route, so the
+// hint never suggests a per-run dynamic ID segment.
+func changedPathPrefix(report *models.MockMismatchReport, closest *models.Mock, method, livePath string) string {
+	if livePath == "" || livePath == "/" {
+		return livePath
+	}
+	stopBeforeDiff := func(recPath string) string {
+		if recPath == "" || recPath == livePath {
+			return ""
+		}
+		recSegs := strings.Split(strings.TrimPrefix(recPath, "/"), "/")
+		liveSegs := strings.Split(strings.TrimPrefix(livePath, "/"), "/")
+		if len(recSegs) != len(liveSegs) {
+			return ""
+		}
+		for i := range liveSegs {
+			if recSegs[i] != liveSegs[i] {
+				if i == 0 {
+					return ""
+				}
+				return "/" + strings.Join(liveSegs[:i], "/") + "/"
+			}
+		}
+		return ""
+	}
+	if report != nil {
+		for _, fd := range report.FieldDiffs {
+			if fd.Path == "path" && fd.Expected != "" {
+				if p := stopBeforeDiff(fd.Expected); p != "" {
+					return p
+				}
+			}
+		}
+	}
+	if closest != nil && closest.Spec.HTTPReq != nil && strings.EqualFold(string(closest.Spec.HTTPReq.Method), method) {
+		if rp, _ := recordedStrictURL(closest); rp != "" {
+			if p := stopBeforeDiff(rp); p != "" {
+				return p
+			}
+		}
+	}
+	return livePath
 }
 
 // statesHTTPLifetimes reports whether the recording being replayed states its

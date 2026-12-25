@@ -296,6 +296,7 @@ func cacheKeyBase(db integrations.MockMemDb) (integrations.MockMemDb, bool) {
 // never scan unrelated recordings or reallocate per-call tracking maps.
 type dynamicPoolBucketIndex struct {
 	mu               sync.Mutex
+	ownerDB          integrations.MockMemDb
 	gen              uint64
 	sharedGen        integrations.SharedGen
 	hasSharedGen     bool
@@ -610,10 +611,11 @@ func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*model
 	if ix != nil {
 		ix.mu.Lock()
 		same := false
-		if ix.urlKey == urlKey {
+		sameScope := mockDb == base || ix.ownerDB == mockDb
+		if ix.urlKey == urlKey && sameScope {
 			if ix.gen == gen && ix.totalCount == len(pool) && ix.firstMock == firstM && ix.lastMock == lastM {
 				same = true
-			} else if exactServing && ix.gen == gen && ix.hasSharedGen == hasSharedGen && ix.sharedGen == sharedGen &&
+			} else if exactServing && mockDb == base && ix.gen == gen && ix.hasSharedGen == hasSharedGen && ix.sharedGen == sharedGen &&
 				len(pool) <= ix.totalCount {
 				_, okFirst := ix.members[firstM]
 				_, okLast := ix.members[lastM]
@@ -631,6 +633,7 @@ func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*model
 	}
 
 	built := buildDynamicPoolBucketIndex(gen, urlKey, pool, n)
+	built.ownerDB = mockDb
 	built.sharedGen = sharedGen
 	built.hasSharedGen = hasSharedGen
 	built.lastGen = gen
@@ -2209,6 +2212,18 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !isRead && cand.unclearInPath && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
 			continue
 		}
+		if cand.writePathDigitsDiff {
+			if !isOwn || (servedTracker != nil && servedTracker.wasServedInReplay(m.Name)) {
+				continue
+			}
+			if h.hasRoutePathInRecordedSet(input, livePath, db, look.owned) {
+				continue
+			}
+		} else if cand.pathLongIDExempt && !isRead && !cand.hasMarkedNoiseExcuse && !cand.allTimeDiffs && !cand.allUnclearMeasured {
+			if rp, _ := recordedStrictURL(m); rp != livePath && h.hasRoutePathInRecordedSet(input, livePath, db, look.owned) {
+				continue
+			}
+		}
 		if cand.anyLiveBound || cand.anyEarlierAnswerUnclear ||
 			(cand.unclearInURL && !cand.allUnclearMeasured && !cand.allTimeDiffs && integrations.InBackground(db, m.Name)) {
 			return nil, false, nil
@@ -2708,21 +2723,6 @@ func (e *shrinkingStrictEntry) isConsumed(m *models.Mock) bool {
 	return ok
 }
 
-func (e *shrinkingStrictEntry) markConsumed(pk string, m *models.Mock, own func(*models.Mock) bool, mockSpent func(string) bool) {
-	if m == nil || m.Name == "" {
-		return
-	}
-	if !willDeletePerTestOnClaim(m, own) && (mockSpent == nil || !mockSpent(m.Name)) {
-		return
-	}
-	e.mu.Lock()
-	if _, already := e.consumed[m.Name]; !already {
-		e.consumed[m.Name] = struct{}{}
-		e.consumedCount[pk]++
-	}
-	e.mu.Unlock()
-}
-
 func (e *shrinkingStrictEntry) markConsumedForMethod(pk string, m *models.Mock, own func(*models.Mock) bool, method string, mockSpent func(string) bool) {
 	if m == nil || m.Name == "" {
 		return
@@ -2745,6 +2745,9 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 		return nil, false, nil
 	}
 	if n.noiseStrict || (n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) || integrations.ExactServing(mockDb) || integrations.S12Background(mockDb) {
+		return nil, false, nil
+	}
+	if (input.method == http.MethodGet || input.method == http.MethodHead) && requestHasClockDateOrTime(input) {
 		return nil, false, nil
 	}
 	k, ok := shrinkingStrictKeyFor(base, n)

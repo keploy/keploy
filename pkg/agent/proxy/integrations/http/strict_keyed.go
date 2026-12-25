@@ -575,6 +575,28 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 	if len(fits) == 0 {
 		return outCtx, nil, false, nil
 	}
+	if !isDryMatch(ctx) && !n.noiseStrict && !envrewrite.Active(ctx) {
+		hasMarkedFit := false
+		for _, fm := range fits {
+			if hasAnyNoiseMarks(fm, n) {
+				hasMarkedFit = true
+				break
+			}
+		}
+		if hasMarkedFit {
+			unmaskedN := unmaskedStrictNoise(n)
+			trueExact := make([]*models.Mock, 0, len(fits))
+			for _, fm := range fits {
+				if !hasAnyNoiseMarks(fm, n) || strictFitsMock(ctx, input, live, fm, unmaskedN) {
+					trueExact = append(trueExact, fm)
+				}
+			}
+			if len(trueExact) == 0 {
+				return outCtx, nil, false, nil
+			}
+			fits = trueExact
+		}
+	}
 	if !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, mockDb) {
 		return outCtx, nil, false, nil
 	}

@@ -1035,7 +1035,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		// strictServeKnown so same-host / exact-login noise-detect fits outrank it.
 		return outCtx, nil, false, 0, 0, nil
 	}
-	if !isDryMatch(ctx) && !n.noiseStrict && !singleMarkedFast && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, db) {
+	if !isDryMatch(ctx) && !n.noiseStrict && requestHasClockDateOrTime(input) && clockMovedFromFits(fits, db) {
 		// When fits[0] is still unserved and stands ahead of every other
 		// unserved recording on this route, no earlier unserved same-distance
 		// recording can beat it, so serve it in O(1) without leaving the index.
