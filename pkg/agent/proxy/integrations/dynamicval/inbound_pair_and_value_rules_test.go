@@ -315,12 +315,14 @@ func TestInboundPairAndValueRules(t *testing.T) {
 			v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
 			require.Equal(t, VerdictUnclear, v, "nonce field=%q msg=%q", tc.field, msg)
 		}
-		// Hex vs all-digits from 4 characters under a code name.
+		// Hex vs all-digits from 4 characters in any field.
 		for _, tc := range []struct{ field, rec, live string }{
 			{"verificationCode", "3f9a2c", "482910"},
 			{"verificationCode", "3f9a", "4829"},
 			{"authcode", "ab12cd", "998877"},
 			{"nonce", "3f9a2c", "482910"},
+			{"amount", "3f9a2c", "482910"},
+			{"pinCode", "3f9a2c", "482910"},
 		} {
 			v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
 			require.Equal(t, VerdictUnclear, v, "hex-vs-digits field=%q msg=%q", tc.field, msg)
@@ -338,11 +340,9 @@ func TestInboundPairAndValueRules(t *testing.T) {
 			v, _, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
 			require.Equal(t, VerdictUnclear, v, "code pos field=%q msg=%q", tc.field, msg)
 		}
-		// Negatives: 3 chars, non-code field, business code names.
+		// Negatives: 3 chars, business code names.
 		for _, tc := range []struct{ field, rec, live string }{
 			{"verificationCode", "3f9", "482"},
-			{"amount", "3f9a2c", "482910"},
-			{"pinCode", "3f9a2c", "482910"},
 			{"pinCode", "560001", "110001"},
 			{"sort_code", "200415", "200416"},
 			{"hsn_code", "8471", "8517"},
