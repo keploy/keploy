@@ -104,6 +104,7 @@ type overlapWinSpan struct {
 	test       string
 	route      string
 	exactRoute string
+	maskedAuth bool
 	start      int64
 	end        int64
 }
@@ -252,7 +253,7 @@ func (r *Replayer) planOverlapCandidates(
 	}
 	for i := range wins {
 		if tc := tcByName[wins[i].test]; tc != nil {
-			wins[i].route, wins[i].exactRoute = overlapInboundRouteKeys(tc)
+			wins[i].route, wins[i].exactRoute, wins[i].maskedAuth = overlapInboundRouteInfo(tc)
 		}
 	}
 
