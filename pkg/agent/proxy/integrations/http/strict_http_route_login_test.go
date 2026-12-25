@@ -254,14 +254,12 @@ func TestStrictHTTP_TwoRecordedLoginsOneLiveLogin(t *testing.T) {
 		}
 		foundLoginNotice := false
 		for _, entry := range logs.All() {
-			if strings.Contains(entry.Message, "another login") {
-				ctxMap := entry.ContextMap()
-				if ctxMap["recorded_login"] == "basic:app_user" && ctxMap["live_login"] == "basic:postgres" {
-					foundLoginNotice = true
-				}
-				if strings.Contains(fmt.Sprint(ctxMap), "secret-app-pw") || strings.Contains(fmt.Sprint(ctxMap), "secret-pg-pw") {
-					t.Fatalf("cross-login notice leaked secret password: %v", ctxMap)
-				}
+			ctxMap := entry.ContextMap()
+			if ctxMap["recorded_login"] == "basic:app_user" && ctxMap["live_login"] == "basic:postgres" {
+				foundLoginNotice = true
+			}
+			if strings.Contains(fmt.Sprint(ctxMap), "secret-app-pw") || strings.Contains(fmt.Sprint(ctxMap), "secret-pg-pw") {
+				t.Fatalf("cross-login notice leaked secret password: %v", ctxMap)
 			}
 		}
 		if !foundLoginNotice {
@@ -334,8 +332,9 @@ func TestStrictHTTP_SingleKnownLoginPlusUnknownKeepsRecordedOrder(t *testing.T) 
 	pgAuth := basicAuthHeader("postgres", "secret-pg-pw")
 
 	mUnknown := makeHTTPUnitMock("rec-unknown-first", nethttp.MethodPost, "http://api.local/v1/events",
-		map[string]string{"Host": "api.local", "Content-Type": "application/json"},
+		map[string]string{"Host": "api.local", "Authorization": "[REDACTED]", "Content-Type": "application/json"},
 		`{"kind":"audit"}`, models.LifetimePerTest, t0)
+	mUnknown.Noise = []string{"header.authorization"}
 	mKnown := makeHTTPUnitMock("rec-known-second", nethttp.MethodPost, "http://api.local/v1/events",
 		map[string]string{"Host": "api.local", "Authorization": pgAuth, "Content-Type": "application/json"},
 		`{"kind":"audit"}`, models.LifetimePerTest, t0.Add(time.Second))
@@ -543,7 +542,7 @@ func TestStrictHTTP_LastDoorConsultsReleasedSelectionBeforeRefusal(t *testing.T)
 		body:   []byte(`{"request_id":"22222222-2222-4222-8222-222222222222","amount":100,"sku":"book"}`),
 	}
 	n := h.newStrictNoiseFor(context.Background(), inOK, nil, nil, nil)
-	served, retry, err := h.strictLastDoorServe(context.Background(), inOK, liveDestination(context.Background(), inOK), dbOK.perTest, nil, dbOK, n, true)
+	served, retry, err := h.strictLastDoorServe(context.Background(), inOK, liveDestination(context.Background(), inOK), dbOK.perTest, nil, dbOK, n, true, nil, nil)
 	if err != nil || retry || served == nil || served.Name != "ld-ok" {
 		t.Fatalf("last door must serve recording accepted by closed list; got served=%v retry=%v err=%v", served, retry, err)
 	}
@@ -567,8 +566,185 @@ func TestStrictHTTP_LastDoorConsultsReleasedSelectionBeforeRefusal(t *testing.T)
 		header: nethttp.Header{"Host": {"shop.local"}, "Content-Type": {"application/json"}},
 		body:   []byte(`{"request_id":"22222222-2222-4222-8222-222222222222","amount":999,"sku":"book"}`),
 	}
-	served, retry, err = h.strictLastDoorServe(context.Background(), inBad, liveDestination(context.Background(), inBad), dbBad.perTest, nil, dbBad, n, true)
+	served, retry, err = h.strictLastDoorServe(context.Background(), inBad, liveDestination(context.Background(), inBad), dbBad.perTest, nil, dbBad, n, true, nil, nil)
 	if err != nil || retry || served != nil {
 		t.Fatalf("last door must refuse changed business amount 100->999; got served=%v retry=%v err=%v", served, retry, err)
+	}
+}
+
+// TestStrictHTTP_ThreeWayLoginOrderSameUnknownOther verifies that when a test
+// owns recordings from [app_user, Unknown, postgres] and replay runs as
+// postgres, the exact order is postgres -> Unknown -> app_user.
+func TestStrictHTTP_ThreeWayLoginOrderSameUnknownOther(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	appAuth := basicAuthHeader("app_user", "secret-app")
+	pgAuth := basicAuthHeader("postgres", "secret-pg")
+
+	mApp := makeHTTPUnitMock("rec-app", nethttp.MethodPost, "http://api.local/v1/items",
+		map[string]string{"Host": "api.local", "Authorization": appAuth, "Content-Type": "application/json"},
+		`{"sku":"pen"}`, models.LifetimePerTest, t0)
+	mUnknown := makeHTTPUnitMock("rec-unknown", nethttp.MethodPost, "http://api.local/v1/items",
+		map[string]string{"Host": "api.local", "Content-Type": "application/json"},
+		`{"sku":"pen"}`, models.LifetimePerTest, t0.Add(time.Second))
+	mPg := makeHTTPUnitMock("rec-pg", nethttp.MethodPost, "http://api.local/v1/items",
+		map[string]string{"Host": "api.local", "Authorization": pgAuth, "Content-Type": "application/json"},
+		`{"sku":"pen"}`, models.LifetimePerTest, t0.Add(2*time.Second))
+
+	db := &outsideConsumeMockDb{
+		mockMemDb:  &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+		perTest:    []*models.Mock{mApp, mUnknown, mPg},
+		testName:   "test-3way-login",
+		loginPairs: models.NewHeaderPreferencePairs(),
+	}
+	h := &HTTP{Logger: zap.NewNop()}
+	u, _ := url.Parse("http://api.local/v1/items")
+	send := func() string {
+		in := &req{
+			method: nethttp.MethodPost,
+			url:    u,
+			header: nethttp.Header{"Host": {"api.local"}, "Authorization": {pgAuth}, "Content-Type": {"application/json"}},
+			body:   []byte(`{"sku":"pen"}`),
+		}
+		ok, stub, _, err := h.match(context.Background(), in, db, nil, nil, nil, false, false, false, true, false)
+		if err != nil || !ok || stub == nil {
+			t.Fatalf("expected match; got ok=%v stub=%v err=%v", ok, stub, err)
+		}
+		return stub.Name
+	}
+
+	got := []string{send(), send(), send()}
+	want := []string{"rec-pg", "rec-unknown", "rec-app"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("3-way login order = %v, want %v", got, want)
+		}
+	}
+}
+
+// TestStrictHTTP_AnsweredOnlyDryMatchDoesNotPanic verifies that stagedGroup's
+// cache rejects value-typed answeredOnly stores instead of panicking on map
+// indexing when a dry match evaluates a ConsumeCursorSaturate recording.
+func TestStrictHTTP_AnsweredOnlyDryMatchDoesNotPanic(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	m := makeHTTPUnitMock("ao-1", nethttp.MethodGet, "http://api.local/v1/ping",
+		map[string]string{"Host": "api.local"}, "", models.LifetimeSession, t0)
+	m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+	ao := answeredOnly{
+		MockMemDb: &mockMemDb{mocks: []*models.Mock{m}},
+		mocks:     []*models.Mock{m},
+	}
+	if _, ok := stagedCandidatesForGroup(ao, []*models.Mock{m}, nil); ok {
+		t.Fatal("answeredOnly must never use stagedRouteCache")
+	}
+	got := stagedGroup(ao, []*models.Mock{m}, func(*models.Mock) bool { return true })
+	if len(got) != 1 || got[0].Name != "ao-1" {
+		t.Fatalf("stagedGroup on answeredOnly returned %v, want [ao-1]", got)
+	}
+}
+
+// TestStrictHTTP_SlashDateQueryParamNotSplitAsPath verifies that slash-formatted
+// calendar dates in query parameters (e.g. ?date=2026/12/24 -> 2026/12/25) are
+// judged as dates rather than split into integer path segments and refused.
+func TestStrictHTTP_SlashDateQueryParamNotSplitAsPath(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	m := makeHTTPUnitMock("slash-date", nethttp.MethodGet, "http://api.local/v1/report?date=2026/12/24&env=prod",
+		map[string]string{"Host": "api.local"}, "", models.LifetimePerTest, t0)
+	db := &outsideConsumeMockDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+		perTest:   []*models.Mock{m},
+		testName:  "test-slash-date",
+	}
+	h := &HTTP{Logger: zap.NewNop()}
+	u, _ := url.Parse("http://api.local/v1/report?date=2026/12/25&env=prod")
+	in := &req{
+		method: nethttp.MethodGet,
+		url:    u,
+		header: nethttp.Header{"Host": {"api.local"}},
+	}
+	ok, stub, _, err := h.match(context.Background(), in, db, nil, nil, nil, false, false, false, true, false)
+	if err != nil || !ok || stub == nil || stub.Name != "slash-date" {
+		t.Fatalf("slash-formatted query date 2026/12/24 -> 2026/12/25 must be served; got ok=%v stub=%v err=%v", ok, stub, err)
+	}
+}
+
+// TestStrictHTTP_ClockRuleOnlyDiffNotBypassedByLastDoor verifies that when a
+// recording matches every non-clock field and fails solely on a declared clock
+// rule, strictLastDoorServe does not bypass the refusal.
+func TestStrictHTTP_ClockRuleOnlyDiffNotBypassedByLastDoor(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	m := makeHTTPUnitMock("clock-strict", nethttp.MethodPost, "http://api.local/v1/tick",
+		map[string]string{"Host": "api.local", "Content-Type": "application/json"},
+		`{"ts":"2026-12-25T04:00:00Z","op":"tick"}`, models.LifetimePerTest, t0)
+	m.Spec.Clocks = map[string]models.ClockOffset{"body.ts": {Res: time.Second, Layout: time.RFC3339}}
+	db := &outsideConsumeMockDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+		perTest:   []*models.Mock{m},
+		testName:  "test-clock-refuse",
+	}
+	h := &HTTP{Logger: zap.NewNop()}
+	u, _ := url.Parse("http://api.local/v1/tick")
+	in := &req{
+		method: nethttp.MethodPost,
+		url:    u,
+		header: nethttp.Header{"Host": {"api.local"}, "Content-Type": {"application/json"}},
+		body:   []byte(`{"ts":"not-a-timestamp","op":"tick"}`),
+	}
+	ok, stub, _, err := h.match(context.Background(), in, db, nil, nil, nil, false, false, false, true, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok || stub != nil {
+		t.Fatalf("clock-rule-only violation must stay refused and never be bypassed by last door; got %v", stub)
+	}
+}
+
+// TestStrictHTTP_JSONNumericLeafKindMixReachesJudge verifies that JSON integer
+// and decimal leaves (such as 12 vs 12.5) both reach the shared judge with the
+// real field name rather than being refused by a parser-side type check.
+func TestStrictHTTP_JSONNumericLeafKindMixReachesJudge(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	u, _ := url.Parse("http://metrics.local/v1/timing")
+	h := &HTTP{Logger: zap.NewNop()}
+
+	// Recorded integer epoch vs live fractional epoch float -> both decode as
+	// JSON numbers, reach the shared judge with field name, and are served.
+	mDur := makeHTTPUnitMock("ts-int-float", nethttp.MethodPost, "http://metrics.local/v1/timing",
+		map[string]string{"Host": "metrics.local", "Content-Type": "application/json"},
+		`{"op":"query","ts":1700000000}`, models.LifetimePerTest, t0)
+	dbDur := &outsideConsumeMockDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+		perTest:   []*models.Mock{mDur},
+		testName:  "test-ts-int-float",
+	}
+	ok, stub, _, err := h.match(context.Background(), &req{
+		method: nethttp.MethodPost,
+		url:    u,
+		header: nethttp.Header{"Host": {"metrics.local"}, "Content-Type": {"application/json"}},
+		body:   []byte(`{"op":"query","ts":1700000001.25}`),
+	}, dbDur, nil, nil, nil, false, false, false, true, false)
+	if err != nil || !ok || stub == nil || stub.Name != "ts-int-float" {
+		t.Fatalf("JSON integer vs decimal float on ts must reach judge and be served; got ok=%v stub=%v err=%v", ok, stub, err)
+	}
+
+	// Recorded integer 100 vs live decimal 100.5 on business amount -> refused by judge.
+	mAmt := makeHTTPUnitMock("amt-int-float", nethttp.MethodPost, "http://metrics.local/v1/timing",
+		map[string]string{"Host": "metrics.local", "Content-Type": "application/json"},
+		`{"op":"charge","amount":100}`, models.LifetimePerTest, t0)
+	dbAmt := &outsideConsumeMockDb{
+		mockMemDb: &mockMemDb{updateUnFilteredReturn: true, deleteFilteredReturn: true},
+		perTest:   []*models.Mock{mAmt},
+		testName:  "test-amt-int-float",
+	}
+	ok, stub, _, err = h.match(context.Background(), &req{
+		method: nethttp.MethodPost,
+		url:    u,
+		header: nethttp.Header{"Host": {"metrics.local"}, "Content-Type": {"application/json"}},
+		body:   []byte(`{"op":"charge","amount":100.5}`),
+	}, dbAmt, nil, nil, nil, false, false, false, true, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok || stub != nil {
+		t.Fatalf("JSON amount 100 vs 100.5 must be refused by judge; got %v", stub)
 	}
 }

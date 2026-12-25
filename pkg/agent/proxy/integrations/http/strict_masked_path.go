@@ -181,7 +181,7 @@ func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live d
 		}
 		return strictFitsMock(ctx, input, live, m, n) || strictMaskedPathMatchesMock(ctx, input, live, m, n)
 	}
-	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
+	picked, commit, answered := h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
 	if answered != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()

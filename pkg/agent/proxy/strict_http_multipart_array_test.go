@@ -511,11 +511,29 @@ func TestStrictHTTP_RealMockManager_SharedHeaderAndHostPortRule(t *testing.T) {
 		if s1 != http.StatusOK || b1 != `{"user":"bob"}` {
 			t.Fatalf("exact header value must rank first: status=%d body=%q", s1, b1)
 		}
-		// Now bob's recording is used up; a second call with bob's token still
-		// gets mA in recorded order (pairing is a preference, never a wall).
+		// Second GET with bob's login repeats bob's own answer instead of
+		// serving alice's rows across known logins.
 		s2, b2 := sendRawHTTPWithBody(t, h, mm, rawBob)
-		if s2 != http.StatusOK || b2 != `{"user":"alice"}` {
-			t.Fatalf("exhausted paired token must continue in recorded order (never a wall): status=%d body=%q", s2, b2)
+		if s2 != http.StatusOK || b2 != `{"user":"bob"}` {
+			t.Fatalf("repeated GET for known login must repeat own answer, not steal alice's rows: status=%d body=%q", s2, b2)
+		}
+
+		// For writes (POST), once bob's own recording is used up, a second live
+		// write still falls through to alice's unused own recording (login is an
+		// order, never a wall for writes).
+		wA := makeExactHTTPMock("write-a", http.MethodPost, "api.local", "/v1/me", "application/json", `{"op":"save"}`, `{"user":"alice"}`, t0)
+		wA.Spec.HTTPReq.Header["Authorization"] = "Bearer rec-alice"
+		wB := makeExactHTTPMock("write-b", http.MethodPost, "api.local", "/v1/me", "application/json", `{"op":"save"}`, `{"user":"bob"}`, t0.Add(time.Second))
+		wB.Spec.HTTPReq.Header["Authorization"] = "Bearer rec-bob"
+		mmW := stageExactTestMM(t, "t-rank-write", []*models.Mock{wA, wB}, t0)
+		rawPostBob := []byte("POST /v1/me HTTP/1.1\r\nHost: api.local\r\nUser-Agent: Go-http-client/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer rec-bob\r\nContent-Length: 13\r\n\r\n{\"op\":\"save\"}")
+		sw1, bw1 := sendRawHTTPWithBody(t, h, mmW, rawPostBob)
+		if sw1 != http.StatusOK || bw1 != `{"user":"bob"}` {
+			t.Fatalf("first POST must serve bob: status=%d body=%q", sw1, bw1)
+		}
+		sw2, bw2 := sendRawHTTPWithBody(t, h, mmW, rawPostBob)
+		if sw2 != http.StatusOK || bw2 != `{"user":"alice"}` {
+			t.Fatalf("exhausted paired token on write must continue in recorded order (never a wall): status=%d body=%q", sw2, bw2)
 		}
 	})
 }
@@ -694,13 +712,14 @@ func TestStrictHTTP_RealMockManager_PIIMaskedPathUniqueFit(t *testing.T) {
 		if s1 != http.StatusOK || b1 != `{"item":"seg"}` {
 			t.Fatalf("PII-masked 1-segment unique fit failed: status=%d body=%q", s1, b1)
 		}
-		// 1 differing query value on PII-masked unique fit -> SERVED, still 1 notice per set.
+		// 1 differing query value on distinct route -> SERVED with its own
+		// route-scoped notice so one endpoint never silences another.
 		s2, b2 := sendRawHTTPWithBody(t, h, mm, makeRawHTTPRequest(http.MethodGet, "storage.local", "/keploy-k8s-mocks/list?prefix=live-company-zzz&limit=10", "", ""))
 		if s2 != http.StatusOK || b2 != `{"item":"q"}` {
 			t.Fatalf("PII-masked 1-query-value unique fit failed: status=%d body=%q", s2, b2)
 		}
-		if n := len(logs.FilterMessage("http: served PII-masked recording with one differing URL segment or query value").All()); n != 1 {
-			t.Fatalf("expected 1 PII-masked path notice per set, got %d", n)
+		if n := len(logs.FilterMessage("http: served PII-masked recording with one differing URL segment or query value").All()); n != 2 {
+			t.Fatalf("expected 2 route-scoped PII-masked path notices across distinct routes, got %d", n)
 		}
 	})
 

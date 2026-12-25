@@ -4171,7 +4171,14 @@ func servedWalk(live, full []*models.Mock, sv integrations.SequenceView) (int, f
 // names and record times are read: none of them is handed out. member nil
 // reads none.
 func stagedGroup(mockDb integrations.MockMemDb, live []*models.Mock, member func(*models.Mock) bool) []*models.Mock {
-	if bucket, ok := stagedCandidatesForGroup(mockDb, live); ok {
+	return stagedGroupURL(mockDb, live, nil, member)
+}
+
+func stagedGroupURL(mockDb integrations.MockMemDb, live []*models.Mock, urlNoise []*regexp.Regexp, member func(*models.Mock) bool) []*models.Mock {
+	if bucket, ok := stagedCandidatesForGroup(mockDb, live, urlNoise); ok {
+		if slices.Equal(live, bucket) {
+			return live
+		}
 		return stagedGroupFrom(bucket, live, member)
 	}
 	return stagedGroupFrom(stagedOf(mockDb), live, member)

@@ -235,7 +235,7 @@ func (h *HTTP) rankHeaderFits(input *req, live destination, fits []*models.Mock,
 			_, rb = pairs.RankHeaderCandidates(scope, []models.HeaderRankCandidate{c0})
 		}
 		return fits, rb, func(served *models.Mock) {
-			h.emitChangedHeadersOnce(pairs, live, liveH, served, n)
+			h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
 		}
 	}
 	if fits[0].TestModeInfo.Consume != models.ConsumeCursorSaturate && (own == nil || isOwned(fits[0])) {
@@ -253,7 +253,7 @@ func (h *HTTP) rankHeaderFits(input *req, live destination, fits []*models.Mock,
 				_, rb = pairs.RankHeaderCandidates(scope, []models.HeaderRankCandidate{c0})
 			}
 			return fits, rb, func(served *models.Mock) {
-				h.emitChangedHeadersOnce(pairs, live, liveH, served, n)
+				h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
 			}
 		}
 		// Fast path for repeated identical requests with a renewed, already-
@@ -263,7 +263,7 @@ func (h *HTTP) rankHeaderFits(input *req, live destination, fits []*models.Mock,
 		// (checked without per-candidate allocations), fits[0] already wins.
 		if !c0.HostChanged && c0.ChangedValueCount == 0 && len(c0.LoginDiffs) > 0 && pairs != nil && pairs.AllPaired(scope, c0.LoginDiffs) && !anyFitHasExactLogin(fits[1:], liveH) {
 			return fits, nil, func(served *models.Mock) {
-				h.emitChangedHeadersOnce(pairs, live, liveH, served, n)
+				h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
 			}
 		}
 	}
@@ -275,7 +275,7 @@ func (h *HTTP) rankHeaderFits(input *req, live destination, fits []*models.Mock,
 	order, rb := pairs.RankHeaderCandidates(scope, cands)
 	if len(order) == 0 {
 		return fits, rb, func(served *models.Mock) {
-			h.emitChangedHeadersOnce(pairs, live, liveH, served, n)
+			h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
 		}
 	}
 	ranked := make([]*models.Mock, len(order))
@@ -283,7 +283,7 @@ func (h *HTTP) rankHeaderFits(input *req, live destination, fits []*models.Mock,
 		ranked[i] = fits[idx]
 	}
 	return ranked, rb, func(served *models.Mock) {
-		h.emitChangedHeadersOnce(pairs, live, liveH, served, n)
+		h.emitChangedHeadersOnce(pairs, input, live, liveH, served, n)
 	}
 }
 
@@ -314,8 +314,9 @@ func (h *HTTP) rankHeaderVarHits(input *req, live destination, hits []*varHit, o
 
 // emitChangedHeadersOnce logs each changed non-meaning header name (and "host"
 // if host/port changed) at most once per test set, naming ONLY the header name
-// and NEVER its value.
-func (h *HTTP) emitChangedHeadersOnce(pairs *models.HeaderPreferencePairs, live destination, liveH map[string]string, served *models.Mock, n strictNoise) {
+// (plus secret-free recorded/live login labels when logins differ) and NEVER
+// any raw token or header value.
+func (h *HTTP) emitChangedHeadersOnce(pairs *models.HeaderPreferencePairs, input *req, live destination, liveH map[string]string, served *models.Mock, n strictNoise) {
 	if h.Logger == nil || pairs == nil || served == nil || served.Spec.HTTPReq == nil {
 		return
 	}
@@ -345,10 +346,22 @@ func (h *HTTP) emitChangedHeadersOnce(pairs *models.HeaderPreferencePairs, live 
 			changed = append(changed, lk)
 		}
 	}
+	cls, recLbl, liveLbl := classifyLoginForMock(input, served, n)
+	crossLogin := cls == loginOtherKnown && recLbl != "" && liveLbl != "" && recLbl != liveLbl
 	if len(changed) == 0 {
+		if crossLogin {
+			emitCrossLoginNoticeOnce(h.Logger, pairs, input, served, recLbl, liveLbl)
+		}
 		return
 	}
 	for _, name := range notices.ClaimAll(changed) {
+		if crossLogin && models.IsRequestLoginHeader(name) {
+			h.Logger.Info("http: served recording with changed header value",
+				zap.String("header", name),
+				zap.String("recorded_login", recLbl),
+				zap.String("live_login", liveLbl))
+			continue
+		}
 		h.Logger.Info("http: served recording with changed header value",
 			zap.String("header", name))
 	}

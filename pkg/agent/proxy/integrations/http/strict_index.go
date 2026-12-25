@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -59,9 +58,56 @@ type strictIndex struct {
 	fastCursorMu    sync.Mutex
 	fastCursorStamp uint64
 	fastCursors     map[string]int
+	// uniformMu guards uniformPlain, lazily recording whether every mock in
+	// byPath[key] is an identical plain recording with identical consume/lifetime
+	// settings (enabling O(1) exact-fit verification on large homogeneous pools).
+	uniformMu    sync.Mutex
+	uniformPlain map[string]bool
+}
+
+func (ix *strictIndex) isUniformPlainBucket(key string) bool {
+	pos := ix.byPath[key]
+	if len(pos) <= 16 {
+		return false
+	}
+	ix.uniformMu.Lock()
+	if v, ok := ix.uniformPlain[key]; ok {
+		ix.uniformMu.Unlock()
+		return v
+	}
+	ix.uniformMu.Unlock()
+
+	uniform := true
+	first := ix.entries[pos[0]]
+	if first == nil || first.Spec.HTTPReq == nil || len(first.Noise) > 0 || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
+		isOpenAtStop(first) || isExpectContinueRefused(first) || first.Spec.Metadata[models.BootEpochMetadataKey] != "" {
+		uniform = false
+	}
+	if uniform {
+		for _, p := range pos[1:] {
+			m := ix.entries[p]
+			if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
+				isOpenAtStop(m) || isExpectContinueRefused(m) || m.Spec.Metadata[models.BootEpochMetadataKey] != "" ||
+				m.TestModeInfo.Consume != first.TestModeInfo.Consume || m.TestModeInfo.Lifetime != first.TestModeInfo.Lifetime ||
+				!sameRecordedHTTPPlainRequest(first, m) {
+				uniform = false
+				break
+			}
+		}
+	}
+	ix.uniformMu.Lock()
+	if ix.uniformPlain == nil {
+		ix.uniformPlain = make(map[string]bool)
+	}
+	ix.uniformPlain[key] = uniform
+	ix.uniformMu.Unlock()
+	return uniform
 }
 
 func (ix *strictIndex) getFastCursor(stamp uint64, key string) int {
+	if stamp == 0 {
+		return 0
+	}
 	ix.fastCursorMu.Lock()
 	defer ix.fastCursorMu.Unlock()
 	if ix.fastCursorStamp != stamp {
@@ -73,7 +119,7 @@ func (ix *strictIndex) getFastCursor(stamp uint64, key string) int {
 }
 
 func (ix *strictIndex) advanceFastCursor(stamp uint64, key string, next int) {
-	if next <= 0 {
+	if next <= 0 || stamp == 0 {
 		return
 	}
 	ix.fastCursorMu.Lock()
@@ -467,16 +513,8 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		return printSum, printOK
 	}
 	look, ok, err := h.strictIx.of(ctx, base, db, n, sieve, input.body, livePrintFn)
-	if err != nil {
+	if err != nil || !ok {
 		return outCtx, nil, false, 0, 0, err
-	}
-	if !ok && !h.verifying() && !integrations.ExactServing(db) && base != nil {
-		if neIx, neOK := h.nonExactStrictIx.of(base, db, n); neOK {
-			look, ok = strictLook{ix: neIx, gen: neIx.gen}, true
-		}
-	}
-	if !ok {
-		return outCtx, nil, false, 0, 0, nil
 	}
 	own := owner.OwnedByOpenTest
 	ctx = context.WithValue(ctx, ownedKey{}, own)
@@ -567,23 +605,28 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		firstFitOwn  bool
 		firstFitSame bool
 		firstFitCan  bool
+		uniformHit   bool
 	)
+	if !verifying && !envActive && len(cands) > 16 && len(look.owned) == 0 && look.singleOwned == nil && len(look.ix.wild[sieve.method]) == 0 &&
+		look.ix.isUniformPlainBucket(sieve.method+" "+sieve.masked) {
+		if strictFitsMock(ctx, input, live, cands[0], n) {
+			fits = cands
+			uniformHit = own == nil || (own(cands[0]) == own(cands[len(cands)-1]) && !own(cands[0]))
+		}
+		cands = nil
+	}
 	if !verifying && !envActive && len(cands) > 16 && !n.body.Empty() && len(input.body) > 0 {
-		if userMask, _, maskOK := buildUserBodyNoiseMask(n); maskOK && userMask != nil {
+		if userMask, _, bareKeys, maskOK := buildUserBodyNoiseMask(n); maskOK && userMask != nil && jsonBodyFlatExactKeys(input.body, bareKeys) {
 			if liveMaskedSum, liveOK := streamBodyPrintMasked(input.body, userMask); liveOK {
 				filtered := cands[:0]
 				for _, m := range cands {
 					r := m.Spec.HTTPReq
-					if r != nil && !r.BodyUndecoded && len(m.Spec.ReqBodyNoise) == 0 && !bodyClock(m.Spec.Clocks) {
+					if r != nil && !r.BodyUndecoded && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && !bodyClock(m.Spec.Clocks) {
 						mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
 						if mt != "application/x-www-form-urlencoded" && !strings.HasPrefix(mt, "multipart/") {
-							redacted := false
-							if len(m.Noise) > 0 {
-								k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
-								redacted = k.redacted(r.Body)
-							}
-							if !redacted {
-								if rSum, rOK := streamBodyPrintMasked(recordedBody(r), userMask); rOK && rSum != liveMaskedSum {
+							recBytes := recordedBody(r)
+							if jsonBodyFlatExactKeys(recBytes, bareKeys) {
+								if rSum, rOK := streamBodyPrintMasked(recBytes, userMask); rOK && rSum != liveMaskedSum {
 									continue
 								}
 							}
@@ -681,7 +724,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		// strictServeKnown so same-host / exact-login noise-detect fits outrank it.
 		return outCtx, nil, false, 0, 0, nil
 	}
-	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, db, n, statefulMocks)
+	served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, fits, own, db, n, statefulMocks, uniformHit)
 	if answered != nil {
 		return outCtx, nil, false, 0, 0, err
 	}

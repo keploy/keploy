@@ -598,7 +598,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 			groupMember := func(m *models.Mock) bool {
 				return sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) && baseMember(m)
 			}
-			picked, commit, answered = h.strictCursorPick(sameGroup, own, mockDb, statefulMocks, groupMember)
+			picked, commit, answered = h.strictCursorPickURL(sameGroup, own, mockDb, statefulMocks, n.url, groupMember)
 			if answered == nil {
 				pickedFromGroup = true
 				break
@@ -606,10 +606,10 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 			remaining = otherGroup
 		}
 		if !pickedFromGroup && !exactSeq {
-			picked, commit, answered = h.strictCursorPick(fits, own, mockDb, statefulMocks, baseMember)
+			picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, baseMember)
 		}
 	} else {
-		picked, commit, answered = h.strictCursorPick(fits, own, mockDb, statefulMocks, baseMember)
+		picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, baseMember)
 	}
 	if answered != nil {
 		if rollbackHeader != nil {

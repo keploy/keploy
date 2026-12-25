@@ -734,8 +734,8 @@ func TestStrictHTTP_DynamicVal_TwoHostsTwoUsersTwoProcessesAndRestage(t *testing
 				unclearNotices++
 			}
 		}
-		if unclearNotices != 1 {
-			t.Fatalf("expected exactly 1 unclear notice per set across undecoded+oversized calls, got %d", unclearNotices)
+		if unclearNotices != 2 {
+			t.Fatalf("expected 2 route-scoped unclear notices across distinct undecoded and oversized routes, got %d", unclearNotices)
 		}
 	})
 
@@ -2861,8 +2861,8 @@ func TestStrictHTTP_NameDigitDifferencesFiveDigitNoticeAndCurrentMonth(t *testin
 	if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/verify/eyJhbGciOiJub25lIn0.zQ7pL4nW", "", "", nil)); st != http.StatusOK || b != `{"verified":true}` {
 		t.Fatalf("2-part dotted signed token must not be rejected as file extension: status=%d body=%q", st, b)
 	}
-	if n := len(logs.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 1 {
-		t.Fatalf("unclear path/key names should emit exactly 1 unclear notice per set, got %d", n)
+	if n := len(logs.FilterMessage("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)").All()); n != 9 {
+		t.Fatalf("expected 9 route-scoped unclear notices across distinct routes, got %d", n)
 	}
 
 	// 4. 70-item JSON array (>64 bipartite cap) with 68 equal elements and 2

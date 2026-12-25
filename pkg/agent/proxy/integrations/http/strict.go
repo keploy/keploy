@@ -240,6 +240,9 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				dynIx = h.dynPoolIx.get(mockDb, pool, n)
 			}
 			fits, err = strictFitsFast(ctx, input, live, pool, mockDb, n, dynIx)
+			if len(fits) == 0 && err == nil {
+				cachedDiffs = make(map[*models.Mock][]strictField)
+			}
 		} else {
 			fits, near, cachedDiffs, err = strictFitsAndNear(ctx, input, live, pool, n, h.verifying(), allowDynamic)
 		}
@@ -336,7 +339,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return prevEntry.answered, nil, false, nil
 			}
 			if allowDynamic && !n.noiseStrict {
-				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true)
+				dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, nil, cachedDiffs, true, nil)
 				if dynErr != nil {
 					return nil, nil, false, dynErr
 				}
@@ -375,7 +378,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					// app-made values (new timestamp, UUID, token). Unclear or
 					// different recordings stay unspent and the write is refused.
 					if input.method != "GET" && input.method != "HEAD" && allowDynamic && !n.noiseStrict {
-						dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true)
+						dynServed, dynAnswered, dynRetry, dynErr := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, nil, cachedDiffs, true, nil)
 						if dynErr != nil {
 							return nil, nil, false, dynErr
 						}
@@ -451,7 +454,8 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 		}
 		if allowDynamic && !n.noiseStrict {
-			served, answered, retry, err := h.strictDynamicValServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, &near, cachedDiffs)
+			var dynOut dynamicValOutcome
+			served, answered, retry, err := h.strictDynamicValServeMode(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, &near, cachedDiffs, false, &dynOut)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -461,8 +465,8 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if served != nil || retry {
 				return served, nil, retry, nil
 			}
-			if !h.verifying() && !isDryMatch(ctx) {
-				if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks); ldErr != nil {
+			if !dynOut.clockRefused && !h.verifying() && !isDryMatch(ctx) {
+				if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
 					return nil, nil, false, ldErr
 				} else if ldRetry {
 					return nil, nil, true, nil
@@ -476,7 +480,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		// every route candidate; otherwise run strictClosest (which stops at
 		// the first single-difference route recording).
 		if !near.route {
-			near, err = strictClosest(ctx, input, live, pool, n, h.verifying())
+			near, err = strictClosestWithCache(ctx, input, live, pool, n, h.verifying(), cachedDiffs)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -521,50 +525,37 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 // has answered); retry is true when another connection took the recording
 // first.
 func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
-	fits, minRedactedSlots := preferFewerRedactedURLFits(input, fits, n.url)
-	fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
-	if ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
-		return nil, nil, false, errAmbiguousRedactedURL
-	}
-	if own != nil {
-		if len(fits) == 1 {
-			// Single fit: already owned or not owned, no slice copy needed.
-		} else {
-			var ownFits []*models.Mock
-			for _, m := range fits {
-				if own(m) {
-					ownFits = append(ownFits, m)
+	return h.strictServeFitsMode(ctx, input, live, fits, own, mockDb, n, statefulMocks, false)
+}
+
+func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool, uniformPlain bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
+	if !uniformPlain {
+		var minRedactedSlots int
+		fits, minRedactedSlots = preferFewerRedactedURLFits(input, fits, n.url)
+		fits = preferLatestStartupBoot(fits, own, integrations.StartupCutoffOf(mockDb))
+		if ambiguousRedactedURLFits(input, fits, n.url, minRedactedSlots) {
+			return nil, nil, false, errAmbiguousRedactedURL
+		}
+		if own != nil {
+			if len(fits) > 1 {
+				var ownFits []*models.Mock
+				for _, m := range fits {
+					if own(m) {
+						ownFits = append(ownFits, m)
+					}
 				}
-			}
-			if len(ownFits) > 0 {
-				fits = ownFits
+				if len(ownFits) > 0 {
+					fits = ownFits
+				}
 			}
 		}
 	}
 	var rollbackHeader func()
 	var emitHeaderNotice func(*models.Mock)
-	multiKnownLogins := hasMultipleKnownLogins(fits, n)
-	if !multiKnownLogins && len(fits) > 1 {
-		// When the candidate set holds at most one known login, recordings
-		// with an Unknown login keep their recorded order relative to it.
-		var hasUnknown, hasSameKnown bool
-		for _, m := range fits {
-			cls, _, _ := classifyLoginForMock(input, m, n)
-			if cls == loginUnknown {
-				hasUnknown = true
-			} else if cls == loginSameKnown {
-				hasSameKnown = true
-			}
-		}
-		if hasUnknown && hasSameKnown {
-			sort.SliceStable(fits, func(i, j int) bool {
-				return recordedBefore(fits[i], fits[j])
-			})
-		} else {
-			fits, rollbackHeader, emitHeaderNotice = h.rankHeaderFits(input, live, fits, own, mockDb, n)
-		}
+	if uniformPlain && len(fits) > 1 {
+		_, rollbackHeader, emitHeaderNotice = h.rankHeaderFits(input, live, fits[:1], own, mockDb, n)
 	} else {
-		fits, rollbackHeader, emitHeaderNotice = h.rankHeaderFits(input, live, fits, own, mockDb, n)
+		fits, rollbackHeader, emitHeaderNotice = h.rankFitsWithLoginPolicy(input, live, fits, own, mockDb, n)
 	}
 	// Own-test repeat BEFORE startup band, cross-host, or another known login:
 	// when every remaining unused fit belongs to another host, another known
@@ -610,115 +601,124 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 		commit func()
 	)
 	if statefulMocks && fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
-		_, exactSeq := integrations.SequenceViewOf(mockDb)
-		cs, hasCursor := mockDb.(integrations.MockCursor)
-		// Try the highest-ranked login-header preference group first; if its
-		// stateful recordings are already used up, fall through to remaining
-		// ranked candidates so login-token pairing stays a preference, never a
-		// wall (saturating on the last in recorded order when all are served).
-		remaining := fits
-		pickedFromGroup := false
-		for len(remaining) > 0 {
-			chosenRef := remaining[0]
-			chosenDest := recordedDestination(chosenRef)
-			sameGroup := make([]*models.Mock, 0, len(remaining))
-			var otherGroup []*models.Mock
-			for _, m := range remaining {
-				if sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) {
-					sameGroup = append(sameGroup, m)
-				} else {
-					otherGroup = append(otherGroup, m)
-				}
-			}
-			if !exactSeq && hasCursor && len(otherGroup) > 0 {
-				hasUnserved := false
-				for _, m := range sameGroup {
-					if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
-						hasUnserved = true
-						break
-					}
-				}
-				if !hasUnserved {
-					// Never skip an exhausted same-host recording to serve an
-					// unused recording of ANOTHER host (same host always comes
-					// first, including for repeated reads). Only advance across
-					// login-token groups within the SAME destination.
-					var sameDestOther []*models.Mock
-					otherHasUnserved := false
-					for _, m := range otherGroup {
-						if !sameDestination(recordedDestination(m), chosenDest) {
-							continue
-						}
-						sameDestOther = append(sameDestOther, m)
-						if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
-							otherHasUnserved = true
-						}
-					}
-					if otherHasUnserved {
-						// For a READ whose own known login was already answered,
-						// repeat that login's own last answer before ever
-						// crossing to another known login's unused recording.
-						isRead := input.method == http.MethodGet || input.method == http.MethodHead
-						chosenCls, _, _ := classifyLoginForMock(input, chosenRef, n)
-						if isRead && chosenCls == loginSameKnown {
-							var sameOrUnknown []*models.Mock
-							for _, m := range sameDestOther {
-								if cls, _, _ := classifyLoginForMock(input, m, n); cls != loginOtherKnown {
-									sameOrUnknown = append(sameOrUnknown, m)
-								}
-							}
-							if len(sameOrUnknown) > 0 {
-								remaining = sameOrUnknown
-								continue
-							}
-						} else {
-							remaining = sameDestOther
-							continue
-						}
-					}
-					// All groups on chosenDest are already served (saturation).
-					// When the live call's login header is NOT an exact match
-					// to chosenRef (a renewed/fresh token that walked across
-					// recorded tokens on the same destination), saturate on the
-					// last recording for chosenDest in recorded order.
-					if !hasExactLoginMatch(input, chosenRef) && len(sameDestOther) > 0 {
-						sameDest := make([]*models.Mock, 0, len(sameGroup)+len(sameDestOther))
-						sameDest = append(sameDest, sameGroup...)
-						sameDest = append(sameDest, sameDestOther...)
-						sort.SliceStable(sameDest, func(i, j int) bool {
-							ti, tj := sameDest[i].Spec.ReqTimestampMock, sameDest[j].Spec.ReqTimestampMock
-							if !ti.Equal(tj) {
-								return ti.Before(tj)
-							}
-							return sameDest[i].Name < sameDest[j].Name
-						})
-						picked = sameDest[len(sameDest)-1]
-						pickedFromGroup = true
-						break
-					}
-				}
-			}
-			member := func(m *models.Mock) bool {
-				return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) && strictFitsMock(ctx, input, live, m, n)
-			}
-			picked, commit, answered = h.strictCursorPick(sameGroup, own, mockDb, statefulMocks, member)
-			if answered == nil {
-				pickedFromGroup = true
-				break
-			}
-			remaining = otherGroup
-		}
-		if !pickedFromGroup && !exactSeq {
+		if uniformPlain {
 			member := func(m *models.Mock) bool {
 				return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 			}
-			picked, commit, answered = h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
+			picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+		} else {
+			_, exactSeq := integrations.SequenceViewOf(mockDb)
+			cs, hasCursor := mockDb.(integrations.MockCursor)
+			isRead := input.method == http.MethodGet || input.method == http.MethodHead
+			// Try the highest-ranked login-header preference group first; if its
+			// stateful recordings are already used up, fall through to remaining
+			// ranked candidates so login-token pairing stays a preference, never a
+			// wall (saturating on the last in recorded order when all are served).
+			remaining := fits
+			pickedFromGroup := false
+			for len(remaining) > 0 {
+				chosenRef := remaining[0]
+				chosenDest := recordedDestination(chosenRef)
+				chosenCls, _, _ := classifyLoginForMock(input, chosenRef, n)
+				sameGroup := make([]*models.Mock, 0, len(remaining))
+				var otherGroup []*models.Mock
+				for _, m := range remaining {
+					if sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) {
+						sameGroup = append(sameGroup, m)
+					} else {
+						otherGroup = append(otherGroup, m)
+					}
+				}
+				if !exactSeq && hasCursor && len(otherGroup) > 0 {
+					hasUnserved := false
+					for _, m := range sameGroup {
+						if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
+							hasUnserved = true
+							break
+						}
+					}
+					if !hasUnserved {
+						// Never skip an exhausted same-host recording to serve an
+						// unused recording of ANOTHER host (same host always comes
+						// first, including for repeated reads). Only advance across
+						// login-token groups within the SAME destination.
+						var sameDestOther []*models.Mock
+						otherHasUnserved := false
+						for _, m := range otherGroup {
+							if !sameDestination(recordedDestination(m), chosenDest) {
+								continue
+							}
+							if isRead && chosenCls == loginSameKnown {
+								if cls, _, _ := classifyLoginForMock(input, m, n); cls == loginOtherKnown {
+									continue
+								}
+							}
+							sameDestOther = append(sameDestOther, m)
+							if m.TestModeInfo.Consume != models.ConsumeCursorSaturate || cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) == 0 {
+								otherHasUnserved = true
+							}
+						}
+						if otherHasUnserved {
+							remaining = sameDestOther
+							continue
+						}
+						// All eligible groups on chosenDest are already served
+						// (saturation). When the live call's login header is NOT an
+						// exact match to chosenRef (a renewed/fresh token that
+						// walked across recorded tokens on the same destination),
+						// saturate on the last eligible recording for chosenDest in
+						// recorded order (never merging another known login for reads).
+						if !hasExactLoginMatch(input, chosenRef) && len(sameDestOther) > 0 {
+							sameDest := make([]*models.Mock, 0, len(sameGroup)+len(sameDestOther))
+							sameDest = append(sameDest, sameGroup...)
+							sameDest = append(sameDest, sameDestOther...)
+							sort.SliceStable(sameDest, func(i, j int) bool {
+								ti, tj := sameDest[i].Spec.ReqTimestampMock, sameDest[j].Spec.ReqTimestampMock
+								if !ti.Equal(tj) {
+									return ti.Before(tj)
+								}
+								return sameDest[i].Name < sameDest[j].Name
+							})
+							picked = sameDest[len(sameDest)-1]
+							pickedFromGroup = true
+							break
+						}
+					}
+				}
+				member := func(m *models.Mock) bool {
+					return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && sameDestination(recordedDestination(m), chosenDest) && sameLoginHeaderValues(m, chosenRef, n) && strictFitsMock(ctx, input, live, m, n)
+				}
+				picked, commit, answered = h.strictCursorPickURL(sameGroup, own, mockDb, statefulMocks, n.url, member)
+				if answered == nil {
+					pickedFromGroup = true
+					break
+				}
+				// Under exact serving, a repeated READ of a known login must
+				// never fall through to another known login's unused recordings.
+				if isRead && chosenCls == loginSameKnown {
+					var filteredOther []*models.Mock
+					for _, m := range otherGroup {
+						if cls, _, _ := classifyLoginForMock(input, m, n); cls != loginOtherKnown {
+							filteredOther = append(filteredOther, m)
+						}
+					}
+					remaining = filteredOther
+				} else {
+					remaining = otherGroup
+				}
+			}
+			if !pickedFromGroup && !exactSeq {
+				member := func(m *models.Mock) bool {
+					return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
+				}
+				picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+			}
 		}
 	} else {
 		member := func(m *models.Mock) bool {
 			return !hasVariables(m) && string(m.Spec.HTTPReq.Method) == input.method && strictFitsMock(ctx, input, live, m, n)
 		}
-		picked, commit, answered = h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
+		picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
 	}
 	if answered != nil {
 		if rollbackHeader != nil {
@@ -764,8 +764,7 @@ func (h *HTTP) strictServeFits(ctx context.Context, input *req, live destination
 	}
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
-	}
-	if cls, recLbl, liveLbl := classifyLoginForMock(input, served, n); cls == loginOtherKnown {
+	} else if cls, recLbl, liveLbl := classifyLoginForMock(input, served, n); cls == loginOtherKnown {
 		emitCrossLoginNoticeOnce(h.Logger, h.headerPreferencePairsFor(mockDb), input, served, recLbl, liveLbl)
 	}
 	return served, nil, false, nil
@@ -1430,6 +1429,10 @@ func strictCompare(ctx context.Context, input *req, live destination, pool []*mo
 // In verify mode (verify) every recording is also compared by strictCompare
 // and a difference panics.
 func strictClosest(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool) (nearest, error) {
+	return strictClosestWithCache(ctx, input, live, pool, n, verify, nil)
+}
+
+func strictClosestWithCache(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise, verify bool, cachedDiffs map[*models.Mock][]strictField) (nearest, error) {
 	sieve := newStrictSieve(input, n)
 	var near nearest
 	// Pass 1: recordings that may be of the call's route. Compare every
@@ -1462,7 +1465,17 @@ func strictClosest(ctx context.Context, input *req, live destination, pool []*mo
 				break
 			}
 		}
-		d, closer := strictDiffRouteLimited(ctx, input, live, m, n, limit)
+		var (
+			d      []strictField
+			closer bool
+		)
+		if cached, ok := cachedDiffs[m]; ok {
+			if len(cached) > 0 && routeMatches(cached) && (limit == 0 || len(cached) < limit) {
+				d, closer = cached, true
+			}
+		} else {
+			d, closer = strictDiffRouteLimited(ctx, input, live, m, n, limit)
+		}
 		if !closer || len(d) == 0 {
 			continue
 		}
@@ -1582,6 +1595,10 @@ func routeMatches(diffs []strictField) bool {
 // non-nil, is then the call's miss. commit marks the answer served once the
 // answer is; nil when no mark applies.
 func (h *HTTP) strictCursorPick(fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, member func(*models.Mock) bool) (*models.Mock, func(), *answeredSequence) {
+	return h.strictCursorPickURL(fits, own, mockDb, statefulMocks, nil, member)
+}
+
+func (h *HTTP) strictCursorPickURL(fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, statefulMocks bool, urlNoise []*regexp.Regexp, member func(*models.Mock) bool) (*models.Mock, func(), *answeredSequence) {
 	first := fits[0]
 	if !statefulMocks || first.TestModeInfo.Consume != models.ConsumeCursorSaturate {
 		return first, nil, nil
@@ -1599,7 +1616,7 @@ func (h *HTTP) strictCursorPick(fits []*models.Mock, own func(*models.Mock) bool
 	}
 	group, cs, bg, ofBand := statefulBand(first, group, own, mockDb, cs)
 	sort.SliceStable(group, func(i, j int) bool { return recordedBefore(group[i], group[j]) })
-	i, commit, answered := bandPick(group, cs, bg, own, mockDb, statefulMember(member, ofBand))
+	i, commit, answered := bandPickURL(group, cs, bg, own, mockDb, urlNoise, statefulMember(member, ofBand))
 	if answered != nil {
 		return nil, nil, answered
 	}
@@ -1621,8 +1638,12 @@ func statefulMember(member, ofBand func(*models.Mock) bool) func(*models.Mock) b
 // cs; under exact serving it is bandWalk's, over one view. answered is
 // servedWalk's miss.
 func bandPick(group []*models.Mock, cs integrations.MockCursor, bg bool, own func(*models.Mock) bool, mockDb integrations.MockMemDb, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
+	return bandPickURL(group, cs, bg, own, mockDb, nil, member)
+}
+
+func bandPickURL(group []*models.Mock, cs integrations.MockCursor, bg bool, own func(*models.Mock) bool, mockDb integrations.MockMemDb, urlNoise []*regexp.Regexp, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
 	if sv, exact := integrations.SequenceViewOf(mockDb); exact {
-		return bandWalk(group, cs, bg, sv, mockDb, member)
+		return bandWalkStagedURL(group, cs, bg, sv, mockDb, nil, urlNoise, member)
 	}
 	i, commit := servedPickFor(group, cs, own)
 	return i, commit, nil
@@ -1673,6 +1694,10 @@ func bandWalk(group []*models.Mock, cs integrations.MockCursor, bg bool, sv inte
 }
 
 func bandWalkStaged(group []*models.Mock, cs integrations.MockCursor, bg bool, sv integrations.SequenceView, mockDb integrations.MockMemDb, stagedOverride []*models.Mock, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
+	return bandWalkStagedURL(group, cs, bg, sv, mockDb, stagedOverride, nil, member)
+}
+
+func bandWalkStagedURL(group []*models.Mock, cs integrations.MockCursor, bg bool, sv integrations.SequenceView, mockDb integrations.MockMemDb, stagedOverride []*models.Mock, urlNoise []*regexp.Regexp, member func(*models.Mock) bool) (int, func(), *answeredSequence) {
 	if member != nil {
 		member = declaredMember(group, sv, member)
 	}
@@ -1690,7 +1715,7 @@ func bandWalkStaged(group []*models.Mock, cs integrations.MockCursor, bg bool, s
 	if stagedOverride != nil {
 		return servedWalk(group, stagedGroupFrom(stagedOverride, group, member), sv)
 	}
-	return servedWalk(group, stagedGroup(mockDb, group, member), sv)
+	return servedWalk(group, stagedGroupURL(mockDb, group, urlNoise, member), sv)
 }
 
 // declaredMember is member (non-nil) narrowed, for a band (group) that holds

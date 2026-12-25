@@ -763,6 +763,11 @@ func (b *dynamicValTestBindings) record(testStamp uint64, pairs []dynamicEchoPai
 //     test win over recorded order and match the same freshly minted value;
 //     matched non-credential, non-timestamp IDs are echoed into a fresh copy of
 //     the served response.
+type dynamicValOutcome struct {
+	clockRefused bool
+	judged       map[*models.Mock]struct{}
+}
+
 func (h *HTTP) strictDynamicValServe(
 	ctx context.Context,
 	input *req,
@@ -775,7 +780,7 @@ func (h *HTTP) strictDynamicValServe(
 	near *nearest,
 	cachedDiffs map[*models.Mock][]strictField,
 ) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
-	return h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, false)
+	return h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, false, nil)
 }
 
 func (h *HTTP) strictDynamicValServeMode(
@@ -790,6 +795,7 @@ func (h *HTTP) strictDynamicValServeMode(
 	near *nearest,
 	cachedDiffs map[*models.Mock][]strictField,
 	appMadeOwnOnly bool,
+	outcome *dynamicValOutcome,
 ) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
 	if len(pool) == 0 {
 		return nil, nil, false, nil
@@ -824,6 +830,7 @@ func (h *HTTP) strictDynamicValServeMode(
 	// evaluateCandidates walks a slice of candidate mocks in recorded order,
 	// optionally jumping past already-served ConsumeCursorSaturate entries via
 	// the forward-only bucket cursor and stopping on the first clean own fit.
+	brokeEarly := false
 	evaluateCandidates := func(cands []*models.Mock, cursorKey string, allowFastBreak bool) error {
 		start := 0
 		if dynIx != nil && cursorKey != "" && !appMadeOwnOnly && !liveHasBound {
@@ -833,6 +840,7 @@ func (h *HTTP) strictDynamicValServeMode(
 			}
 		}
 		var seen map[*models.Mock]struct{}
+		skippedAny := false
 		scanRange := func(slice []*models.Mock, offset int, skipServed bool) error {
 			for i, m := range slice {
 				if i&63 == 0 && ctx.Err() != nil {
@@ -879,23 +887,22 @@ func (h *HTTP) strictDynamicValServeMode(
 					}
 				}
 				if skipServed && !cursorUnserved {
-					if dynIx != nil && cursorKey != "" && offset+i >= start && len(appCands) == 0 && len(unclearCands) == 0 {
-						dynIx.advanceCursor(testStamp, cursorKey, offset+i+1)
+					skippedAny = true
+					if dynIx != nil && cursorKey != "" && offset+i == start && len(appCands) == 0 && len(unclearCands) == 0 {
+						start = offset + i + 1
+						dynIx.advanceCursor(testStamp, cursorKey, start)
 					}
 					continue
 				}
 				diffs, hasCached := cachedDiffs[m]
 				if !hasCached {
 					diffs = strictDiff(ctx, input, live, m, n)
+					if cachedDiffs != nil {
+						cachedDiffs[m] = diffs
+					}
 				}
 				if len(diffs) == 0 {
 					continue
-				}
-				if !hasCached && near != nil && routeMatches(diffs) {
-					c := nearest{mock: m, diffs: diffs, route: true}
-					if c.closerThan(*near) {
-						*near = c
-					}
 				}
 				// If a recording matched every non-clock field and was rejected solely
 				// for a declared clock-rule violation, refuse the call rather than
@@ -909,7 +916,16 @@ func (h *HTTP) strictDynamicValServeMode(
 					}
 				}
 				if onlyClockDiffs {
+					if outcome != nil {
+						outcome.clockRefused = true
+					}
 					return errClockRuleOnlyDiff
+				}
+				if outcome != nil {
+					if outcome.judged == nil {
+						outcome.judged = make(map[*models.Mock]struct{})
+					}
+					outcome.judged[m] = struct{}{}
 				}
 				opts := baseOpts
 				opts.RecordedAt = recordedTimestampOf(m)
@@ -928,22 +944,27 @@ func (h *HTTP) strictDynamicValServeMode(
 				} else {
 					appCands = append(appCands, cand)
 				}
-				// First-fit early stop in recorded order for sequential own calls
-				// (plain, with noise rules, with secret masking, or Unclear on
-				// large pools) when no live bound token or other-login ambiguity
-				// requires scanning further candidates.
+				// First-fit early stop in recorded order on large pools (>16)
+				// for sequential own calls at the leading unserved slot when no
+				// live bound token, header-ranking difference, or login-order
+				// ambiguity requires scanning further candidates.
 				if allowFastBreak &&
+					cursorKey != "" &&
+					len(pool) > 16 &&
 					!hasEnvRewrites &&
 					!liveHasBound &&
-					(isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.Lifetime == models.LifetimePerTest)) &&
+					isOwn &&
 					cursorUnserved &&
+					offset+i == start &&
 					(m.TestModeInfo.Lifetime == models.LifetimePerTest || integrations.StartupCutoffOf(mockDb).IsZero()) &&
-					sameDestination(live, recordedDestination(m)) {
+					sameDestination(live, recordedDestination(m)) &&
+					singleFitNoHeaderRankWork(input.header, m.Spec.HTTPReq.Header, n) {
 					loginCls, _, _ := classifyLoginForMock(input, m, n)
-					if loginCls != loginOtherKnown {
-						if dynIx != nil && cursorKey != "" && offset+i >= start {
-							dynIx.advanceCursor(testStamp, cursorKey, offset+i+1)
+					if loginCls == loginSameKnown {
+						if dynIx != nil && cursorKey != "" {
+							dynIx.advanceCursor(testStamp, cursorKey, start+1)
 						}
+						brokeEarly = true
 						break
 					}
 				}
@@ -953,7 +974,7 @@ func (h *HTTP) strictDynamicValServeMode(
 		if err := scanRange(cands[start:], start, start > 0 || (dynIx != nil && cursorKey != "")); err != nil {
 			return err
 		}
-		if len(appCands) == 0 && len(unclearCands) == 0 && (start > 0 || (dynIx != nil && cursorKey != "")) {
+		if len(appCands) == 0 && len(unclearCands) == 0 && (start > 0 || skippedAny) {
 			// Fallback pass over previously skipped/served entries (handles
 			// saturation, other-login, or other-host candidates cleanly).
 			if err := scanRange(cands, 0, false); err != nil {
@@ -973,18 +994,35 @@ func (h *HTTP) strictDynamicValServeMode(
 				return nil, nil, false, err
 			}
 		}
-		if len(appCands) == 0 && len(unclearCands) == 0 {
+		if len(appCands) == 0 && !brokeEarly {
 			segBucket := dynIx.segCountBucket(input.method, livePath)
 			if len(segBucket) > 0 {
-				if err := evaluateCandidates(segBucket, "", len(pool) > 16); err != nil {
-					if errors.Is(err, errClockRuleOnlyDiff) {
-						return nil, nil, false, nil
+				if len(exactBucket) > 0 {
+					liveMasked := strings.TrimPrefix(maskURLNoise(livePath, n.url), "/")
+					var diffPath []*models.Mock
+					for _, m := range segBucket {
+						if m == nil || m.Spec.HTTPReq == nil {
+							continue
+						}
+						rp, _ := recordedStrictURL(m)
+						if strings.TrimPrefix(maskURLNoise(rp, n.url), "/") == liveMasked {
+							continue
+						}
+						diffPath = append(diffPath, m)
 					}
-					return nil, nil, false, err
+					segBucket = diffPath
+				}
+				if len(segBucket) > 0 {
+					if err := evaluateCandidates(segBucket, "", len(pool) > 16); err != nil {
+						if errors.Is(err, errClockRuleOnlyDiff) {
+							return nil, nil, false, nil
+						}
+						return nil, nil, false, err
+					}
 				}
 			}
 		}
-		if len(appCands) == 0 && len(unclearCands) == 0 {
+		if len(appCands) == 0 && !brokeEarly {
 			wildBucket := dynIx.wildBucket(input.method)
 			if len(wildBucket) > 0 {
 				if err := evaluateCandidates(wildBucket, "", len(pool) > 16); err != nil {
@@ -1085,7 +1123,7 @@ func (h *HTTP) strictDynamicValServeMode(
 		return nil, nil, false, nil
 	}
 
-	fits, rollbackHeader, emitHeaderNotice := h.rankHeaderFits(input, live, fits, own, mockDb, n)
+	fits, rollbackHeader, emitHeaderNotice := h.rankFitsWithLoginPolicy(input, live, fits, own, mockDb, n)
 	if len(fits) == 0 {
 		if rollbackHeader != nil {
 			rollbackHeader()
@@ -1134,7 +1172,7 @@ func (h *HTTP) strictDynamicValServeMode(
 		return ok && c.anyUnclear == isUnclear
 	}
 
-	picked, commit, answered = h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
+	picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
 	if answered != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()
@@ -1195,7 +1233,7 @@ func (h *HTTP) strictDynamicValServeMode(
 		route := noticeRouteKey(input, served)
 		if isUnclear {
 			if pairsTracker.EmitNoticeOnce("dynamicval_unclear:" + route) {
-				h.Logger.Info("HTTP replay notice: served recording on unclear dynamic request value (reported once per route; values omitted)",
+				h.Logger.Info("HTTP replay notice: served recording on unclear dynamic request value (reported once per set; values omitted)",
 					zap.String("route", route),
 					zap.String("mock", served.Name),
 					zap.String("field", cand.unclearField),
@@ -1203,14 +1241,16 @@ func (h *HTTP) strictDynamicValServeMode(
 					zap.Strings("fields", cand.fields))
 			}
 		} else if pairsTracker.EmitNoticeOnce("dynamicval_app_minted:" + route) {
-			h.Logger.Info("HTTP replay notice: served recording matching app-minted dynamic request values (reported once per route; values omitted)",
+			h.Logger.Info("HTTP replay notice: served recording matching app-minted dynamic request values (reported once per set; values omitted)",
 				zap.String("route", route),
 				zap.String("mock", served.Name),
 				zap.Strings("fields", cand.fields),
 				zap.Int("echoedValues", echoed))
 		}
-		if cls, recLbl, liveLbl := classifyLoginForMock(input, served, n); cls == loginOtherKnown {
-			emitCrossLoginNoticeOnce(h.Logger, pairsTracker, input, served, recLbl, liveLbl)
+		if emitHeaderNotice == nil {
+			if cls, recLbl, liveLbl := classifyLoginForMock(input, served, n); cls == loginOtherKnown {
+				emitCrossLoginNoticeOnce(h.Logger, pairsTracker, input, served, recLbl, liveLbl)
+			}
 		}
 	}
 	return served, nil, false, nil
@@ -2376,7 +2416,8 @@ func (s *dynamicEvalState) evalQueryDiffs(
 		if urlNoiseClassMismatch(urlNoise, f.diff.Expected, f.diff.Actual) {
 			return s.refuse(refuseDynamicValDifferent, f.diff.Path)
 		}
-		if strings.Contains(f.diff.Expected, "/") && strings.Contains(f.diff.Actual, "/") {
+		if strings.Contains(f.diff.Expected, "/") && strings.Contains(f.diff.Actual, "/") &&
+			!looksLikeSlashDate(f.diff.Expected) && !looksLikeSlashDate(f.diff.Actual) {
 			if !s.evalPathSegmentsAt(s.ctx, f.diff.Path, f.diff.Expected, f.diff.Actual, nil, opts, bindings) {
 				return false
 			}
@@ -3864,6 +3905,9 @@ func (s *dynamicEvalState) evalJSONValues(exact, risk string, learned bool, r, l
 			remRec := make([]int, 0, len(unRec))
 			remLive := make([]int, 0, len(unLive))
 			for idx := range unRec {
+				if idx&63 == 0 && s.ctx != nil && s.ctx.Err() != nil {
+					return false
+				}
 				ri, li := unRec[idx], unLive[idx]
 				probe := &dynamicEvalState{
 					ctx:             s.ctx,

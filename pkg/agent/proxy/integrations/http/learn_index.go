@@ -104,10 +104,6 @@ type learnedSkipCache struct {
 	hasOwned         bool
 	ownedHasLearned  bool
 	ownedHasNoise    bool
-	genKey           learnedOwnedSkipKey
-	hasGen           bool
-	genHasLearned    bool
-	genHasNoise      bool
 }
 
 func (c *learnedSkipCache) release(store integrations.MockMemDb) {
@@ -119,10 +115,6 @@ func (c *learnedSkipCache) release(store integrations.MockMemDb) {
 	if c.hasOwned && c.ownedKey.store == store {
 		c.hasOwned = false
 		c.ownedKey = learnedOwnedSkipKey{}
-	}
-	if c.hasGen && c.genKey.store == store {
-		c.hasGen = false
-		c.genKey = learnedOwnedSkipKey{}
 	}
 	c.mu.Unlock()
 }
@@ -169,42 +161,6 @@ func (h *HTTP) mayHaveLearnedMatch(db, base integrations.MockMemDb) bool {
 			}
 		}
 		return hasLearned, hasNoise
-	}
-	if !integrations.ExactServing(db) {
-		gen, ok := integrations.StagingGenerationOf(db, models.HTTP)
-		if !ok {
-			return true
-		}
-		gKey := learnedOwnedSkipKey{store: base, view: gen}
-		c := &h.learnIx.skip
-		c.mu.Lock()
-		hit := c.hasGen && c.genKey == gKey
-		gLearned, gNoise := c.genHasLearned, c.genHasNoise
-		c.mu.Unlock()
-		if !hit {
-			integrations.WhenRestaged(base, c, func() { c.release(base) })
-			pt, err1 := db.GetPerTestMocksInWindow()
-			ss, err2 := db.GetSessionMocks()
-			if err1 != nil || err2 != nil {
-				return true
-			}
-			if again, ok := integrations.StagingGenerationOf(db, models.HTTP); !ok || again != gen {
-				return true
-			}
-			ptL, ptN := scan(pt)
-			sL, sN := false, false
-			if !ptL || !ptN {
-				sL, sN = scan(ss)
-			}
-			gLearned, gNoise = ptL || sL, ptN || sN
-			c.mu.Lock()
-			c.genKey, c.hasGen, c.genHasLearned, c.genHasNoise = gKey, true, gLearned, gNoise
-			c.mu.Unlock()
-			if again, ok := integrations.StagingGenerationOf(db, models.HTTP); !ok || again != gen {
-				c.release(base)
-			}
-		}
-		return gLearned || (hasURLRedaction() && gNoise)
 	}
 	sr, ok := db.(integrations.SharedReads)
 	if !ok {

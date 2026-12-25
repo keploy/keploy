@@ -793,7 +793,7 @@ func (h *HTTP) strictServeArrayOrderFits(ctx context.Context, input *req, live d
 		_, ok := strictArrayOrderMatchesMock(ctx, input, live, liveDoc, m, n)
 		return ok
 	}
-	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
+	picked, commit, answered := h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
 	if answered != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()

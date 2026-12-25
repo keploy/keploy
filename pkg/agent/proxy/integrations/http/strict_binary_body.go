@@ -55,10 +55,10 @@ func isBinaryBody(mt string, body []byte) bool {
 // differing binary bodies (such as ZIP archives with fresh timestamps) are
 // served in recorded order with one per-set notice ("binary body differs, not
 // compared").
-func strictBinaryBodyFits(ctx context.Context, input *req, live destination, pool []*models.Mock, n strictNoise) ([]*models.Mock, error) {
-	return strictBinaryBodyFitsIndexed(ctx, input, live, pool, nil, nil, n, nil)
-}
-
+// strictBinaryBodyFitsIndexed runs ONLY after the strict pass (and JSON
+// array-order pass) found zero fits. It handles opaque binary request bodies
+// (and multipart bodies containing an opaque binary part) on an exact route
+// without mutating or relaxing non-binary text/JSON matching.
 func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destination, pool []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, dynIx *dynamicPoolBucketIndex) ([]*models.Mock, error) {
 	if input == nil || len(input.body) == 0 {
 		return nil, nil
@@ -79,7 +79,7 @@ func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destinati
 
 	sieve := newStrictSieve(input, n)
 	hasEnv := envrewrite.Active(ctx)
-	if dynIx != nil && !hasEnv && input.url != nil && len(dynIx.wildBucket(input.method)) == 0 {
+	if dynIx != nil && len(pool) > 16 && !hasEnv && input.url != nil && len(dynIx.wildBucket(input.method)) == 0 {
 		pk, bucket := dynIx.exactPathBucket(input.method, input.url.Path, n)
 		if len(bucket) == 0 {
 			return nil, nil
@@ -102,19 +102,18 @@ func strictBinaryBodyFitsIndexed(ctx context.Context, input *req, live destinati
 				}
 				isOwn := own == nil || own(m)
 				if hasCursor && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && cs.MockCursorIndex(servedKeyFor(m, isOwn), 2) > 0 {
-					if offset+i >= start && len(out) == 0 {
-						dynIx.advanceCursor(testStamp, cursorKey, offset+i+1)
+					if offset+i == start && len(out) == 0 {
+						start = offset + i + 1
+						dynIx.advanceCursor(testStamp, cursorKey, start)
 					}
 					continue
 				}
 				if strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart) {
 					out = append(out, m)
-					if (isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.Lifetime == models.LifetimePerTest)) && sameDestination(live, recordedDestination(m)) {
+					if isOwn && offset+i == start && sameDestination(live, recordedDestination(m)) && singleFitNoHeaderRankWork(input.header, m.Spec.HTTPReq.Header, n) {
 						cls, _, _ := classifyLoginForMock(input, m, n)
-						if cls != loginOtherKnown {
-							if offset+i >= start {
-								dynIx.advanceCursor(testStamp, cursorKey, offset+i+1)
-							}
+						if cls == loginSameKnown {
+							dynIx.advanceCursor(testStamp, cursorKey, start+1)
 							return out, nil
 						}
 					}
@@ -246,7 +245,7 @@ func (h *HTTP) strictServeBinaryBodyFits(ctx context.Context, input *req, live d
 		}
 		return strictBinaryBodyMatchesMock(ctx, input, live, m, n, liveIsMultipart)
 	}
-	picked, commit, answered := h.strictCursorPick(fits, own, mockDb, statefulMocks, member)
+	picked, commit, answered := h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
 	if answered != nil {
 		if rollbackHeader != nil {
 			rollbackHeader()

@@ -231,8 +231,8 @@ func TestStrictHTTP_MockNoiseDetection_DynamicLearnedPersistedAndReplayedOff(t *
 		}
 
 		notices := logs.FilterMessage("http: learned dynamic request-body noise under --mock-noise-detection").All()
-		if len(notices) != 1 {
-			t.Fatalf("expected exactly 1 Info notice per set across distinct learned field subsets, got %d", len(notices))
+		if len(notices) != 2 {
+			t.Fatalf("expected 2 route-scoped Info notices across distinct routes (/v1/orders and /v1/audit), got %d", len(notices))
 		}
 		if gotFields, ok := notices[0].ContextMap()["fields"].([]interface{}); !ok || len(gotFields) != len(wantFields) {
 			t.Fatalf("notice must name learned fields without values, got context=%v", notices[0].ContextMap())
