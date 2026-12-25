@@ -7654,3 +7654,164 @@ func TestRefusalsHaveAReason(t *testing.T) {
 		}
 	}
 }
+
+func TestGenericStrict_STOMP12VariableLengthTextAndChangedField(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	buildSTOMP := func(dest, body string) []byte {
+		return []byte(fmt.Sprintf("SEND\ndestination:%s\ncontent-length:%d\n\n%s\x00", dest, len(body), body))
+	}
+
+	t.Run("stomp_json_long_text_50_exact_order_despite_length_collisions", func(t *testing.T) {
+		const n = 50
+		words := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "invoice", "ledger", "shipment", "receipt", "parcel", "freight"}
+		mkProse := func(seed, extra int) string {
+			var b strings.Builder
+			fmt.Fprintf(&b, "report-%d ", seed)
+			for i := 0; i < 40+extra; i++ {
+				b.WriteString(words[(seed*7+i*3)%len(words)])
+				b.WriteByte(' ')
+			}
+			return strings.TrimSpace(b.String())
+		}
+		mocks := make([]*models.Mock, n)
+		liveFrames := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			recBody := fmt.Sprintf(`{"op":"prose","text":"%s"}`, mkProse(i+1, i%11))
+			// Deliberately make live[0] have the same content-length as mocks[25]
+			// so any length-based tiebreak or similarity sort would pick wrong.
+			liveBody := fmt.Sprintf(`{"op":"prose","text":"%s"}`, mkProse(1000+i, (i+25)%11))
+			frame := buildSTOMP("/queue/rpc", recBody)
+			m := &models.Mock{
+				Name: fmt.Sprintf("stomp-prose-%03d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
+					GenericRequests: []models.Payload{{
+						Origin:  models.FromClient,
+						Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(frame)}},
+					}},
+					GenericResponses: []models.Payload{{
+						Origin:  models.FromServer,
+						Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("MESSAGE\n\nack:%03d\x00", i)}},
+					}},
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			mocks[i] = m
+			liveFrames[i] = buildSTOMP("/queue/rpc", liveBody)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow(mocks, nil, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+		mm.ServeExactTest("T-stomp-prose", mocks)
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("inbound-stomp-prose")
+		mm.SetInboundOrigin(ks, false)
+
+		for i := 0; i < n; i++ {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFrames[i]}, mm)
+			if err != nil || !ok || len(resp) == 0 {
+				t.Fatalf("STOMP prose call %d: ok=%v err=%v", i, ok, err)
+			}
+			want := fmt.Sprintf("MESSAGE\n\nack:%03d\x00", i)
+			if resp[0].Message[0].Data != want {
+				t.Fatalf("STOMP prose call %d out of order: got %q, want %q", i, resp[0].Message[0].Data, want)
+			}
+		}
+	})
+
+	t.Run("stomp_changed_business_field_and_known_code_refused", func(t *testing.T) {
+		recFrame := buildSTOMP("/queue/rpc", `{"op":"changed","status":"active","code":"A0001"}`)
+		m := &models.Mock{
+			Name: "stomp-chg-1",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(recFrame)}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: "MESSAGE\n\nack:ok\x00"}},
+				}},
+			},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow([]*models.Mock{m}, nil, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+		mm.ServeExactTest("T-stomp-chg", []*models.Mock{m})
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("A0001")
+		mm.SetInboundOrigin(ks, false)
+
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildSTOMP("/queue/rpc", `{"op":"changed","status":"suspended","code":"A0001"}`)}, mm); err == nil && ok {
+			t.Fatalf("STOMP changed status (active->suspended) MUST be refused")
+		}
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildSTOMP("/queue/rpc", `{"op":"changed","status":"active","code":"B0001"}`)}, mm); err == nil && ok {
+			t.Fatalf("STOMP changed known code (A0001->B0001) MUST be refused")
+		}
+	})
+}
+
+func TestGenericStrict_UsedRecordingNeverServesAnotherFixedDate(t *testing.T) {
+	ctx := context.Background()
+	for _, ageDays := range []int{1, 31} {
+		for _, pair := range [][2]string{
+			{"1990-04-12", "1990-05-12"},
+			{"1990-04-12", "1990-04-19"},
+			{"1990-04-12", "1990-04-26"},
+			{"2027-01-15", "2027-02-15"},
+		} {
+			name := fmt.Sprintf("age_%dd_%s_to_%s", ageDays, pair[0], pair[1])
+			t.Run(name, func(t *testing.T) {
+				liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+				recAt := liveNow.AddDate(0, 0, -ageDays)
+				req1 := []byte(fmt.Sprintf(`{"op":"get","due":"%s"}`, pair[0]))
+				req2 := []byte(fmt.Sprintf(`{"op":"get","due":"%s"}`, pair[1]))
+				m := &models.Mock{
+					Name: "fixed-date-1",
+					Kind: models.GENERIC,
+					Spec: models.MockSpec{
+						ReqTimestampMock: recAt,
+						GenericRequests: []models.Payload{{
+							Origin:  models.FromClient,
+							Message: []models.OutputBinary{{Type: models.String, Data: string(req1)}},
+						}},
+						GenericResponses: []models.Payload{{
+							Origin:  models.FromServer,
+							Message: []models.OutputBinary{{Type: models.String, Data: `{"ok":1}`}},
+						}},
+					},
+				}
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SetMocksWithWindow([]*models.Mock{m}, nil, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+				mm.ServeExactTest("T-fixed-date-"+name, []*models.Mock{m})
+				ks := dynamicval.NewKnownSet()
+				ks.AddInbound("inbound-fixed-date")
+				mm.SetInboundOrigin(ks, false)
+
+				ok1, resp1, err1 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{req1}, mm)
+				if err1 != nil || !ok1 || len(resp1) == 0 {
+					t.Fatalf("call 1 (exact fixed date %s) must succeed: ok=%v err=%v", pair[0], ok1, err1)
+				}
+				ok2, resp2, err2 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{req2}, mm)
+				if err2 == nil && ok2 && len(resp2) > 0 {
+					t.Fatalf("call 2 (different fixed date %s after used %s) MUST be refused, got %v", pair[1], pair[0], resp2)
+				}
+			})
+		}
+	}
+}
