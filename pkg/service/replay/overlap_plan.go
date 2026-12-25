@@ -687,14 +687,13 @@ type overlapPreWinEntry struct {
 }
 
 type overlapExactGroup struct {
-	shapeGroup           int32
-	comp                 int32
-	isRead               bool
-	useExactRoute        bool
-	unplanned            bool            // true when len(mockIdxs) > eligible covering windows in a singleExact burst
-	allowPreWinWithInWin bool            // true unless every mock in mockIdxs has the same known (database, user, destAddr)
-	eligibleRoutes       map[string]bool // nil => all windows in comp are eligible
-	mockIdxs             []int32         // indices into op.mocks, strictly ascending (recorded order)
+	shapeGroup     int32
+	comp           int32
+	isRead         bool
+	useExactRoute  bool
+	unplanned      bool            // true when len(mockIdxs) > eligible covering windows in a singleExact burst
+	eligibleRoutes map[string]bool // nil => all windows in comp are eligible
+	mockIdxs       []int32         // indices into op.mocks, strictly ascending (recorded order)
 }
 
 type overlapShapePlanStats struct {
@@ -1017,7 +1016,6 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				allSame = false
 			}
 		}
-		egStart := len(exactGroups)
 		if allSame {
 			g.singleExact = true
 			egID := int32(len(exactGroups))
@@ -1055,9 +1053,6 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 					mockExactGroup[mIdx] = egID
 				}
 			}
-		}
-		for egID := egStart; egID < len(exactGroups); egID++ {
-			exactGroups[egID].allowPreWinWithInWin = !exactGroupCanHidePreWin(mockObjs, exactGroups[egID].mockIdxs)
 		}
 
 		g.unplanned = true
@@ -1128,7 +1123,6 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	op.shapeDirty = make([]bool, len(compact))
 	op.exactDirty = make([]bool, len(exactGroups))
 	op.shapeStatGen = make([]uint32, len(compact))
-	op.egInWinVisFreeGen = make([]uint32, len(exactGroups))
 	op.shapeInWinStolen = make([]int32, len(compact))
 	op.planScratch = make([]overlapPlanHeapItem, 0, overlapPlanLinearMaxWindows)
 	op.markUngroupedComponentsLocked(mockGroup)
@@ -1154,58 +1148,6 @@ func (op *overlapPlan) winRoute(wIdx int32, useExact bool) string {
 		return op.wins[wIdx].exactRoute
 	}
 	return op.wins[wIdx].route
-}
-
-// mockTargetScope extracts the (database, user, serverAddr) scope of mk.
-// ok is true ONLY when all three fields are explicitly known and non-empty
-// (and databaseUnknown is not "true"). Unknown or partial metadata returns
-// ok=false so pre-window hiding fails closed for every protocol without any
-// protocol exception list.
-func mockTargetScope(mk *models.Mock) (db, user, addr string, ok bool) {
-	if mk == nil || len(mk.Spec.Metadata) == 0 {
-		return "", "", "", false
-	}
-	md := mk.Spec.Metadata
-	if strings.EqualFold(strings.TrimSpace(md["databaseUnknown"]), "true") {
-		return "", "", "", false
-	}
-	db = strings.TrimSpace(md["database"])
-	user = strings.TrimSpace(md["user"])
-	if un := strings.TrimSpace(md["username"]); un != "" {
-		if user != "" && user != un {
-			return "", "", "", false
-		}
-		if user == "" {
-			user = un
-		}
-	}
-	addr = strings.TrimSpace(md["destAddr"])
-	if db == "" || user == "" || addr == "" {
-		return "", "", "", false
-	}
-	return db, user, addr, true
-}
-
-// exactGroupCanHidePreWin reports whether every recording in mockIdxs carries
-// the exact same known (database, user, serverAddr) scope. Only when true may
-// an in-window free recording suppress pre-window recordings of the same exact
-// group; any unknown or differing database, user, or server address keeps
-// pre-window recordings visible across all protocols.
-func exactGroupCanHidePreWin(mockObjs []*models.Mock, mockIdxs []int32) bool {
-	if len(mockIdxs) == 0 {
-		return false
-	}
-	firstDB, firstUser, firstAddr, ok := mockTargetScope(mockObjs[mockIdxs[0]])
-	if !ok {
-		return false
-	}
-	for _, mIdx := range mockIdxs[1:] {
-		db, user, addr, mOK := mockTargetScope(mockObjs[mIdx])
-		if !mOK || db != firstDB || user != firstUser || addr != firstAddr {
-			return false
-		}
-	}
-	return true
 }
 
 // planMockSliceLocked assigns every unconsumed mock in mockIdxs (belonging to
@@ -2601,7 +2543,6 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	op.statGen++
 	if op.statGen == 0 {
 		clear(op.shapeStatGen)
-		clear(op.egInWinVisFreeGen)
 		op.statGen = 1
 	}
 	gen := op.statGen
@@ -2617,12 +2558,6 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	var promoteSoftTo1 map[int]bool
 
 	var n1, n2a, n2b, n2bForcedSoft, n2bForcedHard int
-	wComp := op.compID[wIdx]
-	markInWinVisFree := func(egID int32) {
-		if int(egID) < len(op.egInWinVisFreeGen) && op.exactGroups[egID].comp == wComp && !op.exactGroups[egID].allowPreWinWithInWin {
-			op.egInWinVisFreeGen[egID] = gen
-		}
-	}
 	for i := startIdx; i < endIdx; i++ {
 		gID := int32(-1)
 		if op.hasGroups {
@@ -2654,7 +2589,6 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if forced := op.forcedOwnerOf(i); forced >= 0 {
 				switch {
 				case forced == wIdx:
-					markInWinVisFree(egID)
 					if winHasOpen && groupSawEarlierOpen2a[gID] {
 						if deferForcedTo2a == nil {
 							deferForcedTo2a = make(map[int]bool)
@@ -2665,14 +2599,12 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 						n1++
 					}
 				case op.isForcedSoft(i) && !op.fileBlocksSoftPromote(name, op.mocks[i].name) && op.keepCrossEndpointEqualOrderLocked(wIdx, forced, int32(i)):
-					markInWinVisFree(egID)
 					if promoteSoftTo1 == nil {
 						promoteSoftTo1 = make(map[int]bool)
 					}
 					promoteSoftTo1[i] = true
 					n1++
 				case op.finished[forced]:
-					markInWinVisFree(egID)
 					n2a++
 				default:
 					// Recording is forced to another unfinished test: hide it
@@ -2690,7 +2622,6 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				}
 				continue
 			}
-			markInWinVisFree(egID)
 			who := op.shapePlanned[i]
 			if repeatedExact {
 				who = op.exactPlanned[i]
@@ -3026,10 +2957,6 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			}
 			if hasPreWinGrouped {
 				for _, egID := range op.compExactGroups[c] {
-					eg := &op.exactGroups[egID]
-					if !eg.allowPreWinWithInWin && int(egID) < len(op.egInWinVisFreeGen) && op.egInWinVisFreeGen[egID] == gen {
-						continue
-					}
 					if int(egID) >= len(op.egPreWin) || len(op.egPreWin[egID]) == 0 {
 						continue
 					}
@@ -3267,256 +3194,12 @@ func (op *overlapPlan) emitPreWinTreeLocked(out []string, entries []overlapPreWi
 	return out
 }
 
-type overlapIntMinHeap []int
-
-func (h *overlapIntMinHeap) pushVal(v int) {
-	*h = append(*h, v)
-	s := *h
-	j := len(s) - 1
-	for j > 0 {
-		p := (j - 1) / 2
-		if s[p] <= s[j] {
-			break
-		}
-		s[p], s[j] = s[j], s[p]
-		j = p
-	}
-}
-
-func (h *overlapIntMinHeap) popMin() int {
-	s := *h
-	top := s[0]
-	n := len(s) - 1
-	if n == 0 {
-		*h = s[:0]
-		return top
-	}
-	s[0] = s[n]
-	s = s[:n]
-	i := 0
-	for {
-		c := 2*i + 1
-		if c >= n {
-			break
-		}
-		if c+1 < n && s[c+1] < s[c] {
-			c++
-		}
-		if s[i] <= s[c] {
-			break
-		}
-		s[i], s[c] = s[c], s[i]
-		i = c
-	}
-	*h = s
-	return top
-}
-
-// orderOverlapTests returns the execution order for active tests when
-// window-derived overlap groups are present. It keeps the original recorded
-// order everywhere except when a strictly enclosed inner test owns a grouped
-// recording inside its enclosing outer test and either:
-//   - the outer test also owns a later recording of the same shape group
-//     (probe2, probe2u, auditin, slowget, seqin, longshort, stock, itemms,
-//     pagecount), OR
-//   - the outer test owns no recording of that shape group, the inner test
-//     owns >= 2 recordings of it, and the last recording ends closer to the
-//     inner window's end than the first recording starts after the inner
-//     window's start (bothin, bothin2t, nested pair cases; leaves early-write
-//     nested shapes like twoends and one3j in recorded order).
-//
-// Because every precedence edge runs strictly from a smaller window End to a
-// larger window End, the graph is guaranteed acyclic. A stable min-heap
-// topological sort keeps all unrelated tests in their exact recorded order.
-// The caller retains activeTestCases in runOrder so user-visible reports stay
-// in recorded order.
+// orderOverlapTests returns active in recorded start order (matching
+// v3.13.23). Steps (1), (2a), and (2b) enforce proven mock ownership via
+// candidate tiers without reordering tests; unproven Step (3) overlaps run
+// in recorded start order so cold-cache, multi-database, template-database,
+// and row-level-security state is never inverted by an inner-before-outer
+// guess.
 func (p *exactPlan) orderOverlapTests(active []*models.TestCase) []*models.TestCase {
-	if p == nil || p.overlap == nil || !p.overlap.fromWindows || !p.overlap.hasGroups || len(active) < 2 {
-		return active
-	}
-	op := p.overlap
-	if len(op.releasedOwner) == 0 {
-		return active
-	}
-	op.ensureWinIndex()
-
-	nW := len(op.wins)
-	winToActive := make([]int, nW)
-	for i := range winToActive {
-		winToActive[i] = -1
-	}
-	for pos, tc := range active {
-		if tc == nil || tc.Name == "" {
-			continue
-		}
-		if wIdx, ok := op.winIdxByTest[tc.Name]; ok && winToActive[wIdx] < 0 {
-			winToActive[wIdx] = pos
-		}
-	}
-
-	type edgeKey struct {
-		from int
-		to   int
-	}
-	var (
-		adj        [][]int
-		inDeg      []int
-		seen       map[edgeKey]struct{}
-		anyReverse bool
-	)
-	addEdge := func(from, to int) {
-		if from == to || from < 0 || to < 0 {
-			return
-		}
-		k := edgeKey{from: from, to: to}
-		if seen == nil {
-			seen = make(map[edgeKey]struct{}, 8)
-			adj = make([][]int, len(active))
-			inDeg = make([]int, len(active))
-		} else if _, dup := seen[k]; dup {
-			return
-		}
-		seen[k] = struct{}{}
-		adj[from] = append(adj[from], to)
-		inDeg[to]++
-		if from > to {
-			anyReverse = true
-		}
-	}
-
-	type ownerSpanStats struct {
-		count   int
-		firstAt int64
-		lastAt  int64
-		lastEnd int64
-	}
-	var compActive []int32
-	var innerOwners []int32
-	statsByWin := make([]ownerSpanStats, nW)
-	var touchedWins []int32
-
-	for gID := range op.groups {
-		g := &op.groups[gID]
-		if !g.unplanned || len(g.mockIdxs) < 2 {
-			continue
-		}
-		ws, we := int(op.compWinStart[g.comp]), int(op.compWinEnd[g.comp])
-		compActive = compActive[:0]
-		for wi := ws; wi < we; wi++ {
-			if winToActive[wi] >= 0 {
-				compActive = append(compActive, int32(wi))
-			}
-		}
-		if len(compActive) < 2 {
-			continue
-		}
-
-		touchedWins = touchedWins[:0]
-		for _, mIdx := range g.mockIdxs {
-			owner := op.releasedOwner[mIdx]
-			if forced := op.forcedOwnerOf(int(mIdx)); forced >= 0 {
-				// Skip hard-forced recordings whose owner has no remaining open
-				// calls; keep forced recordings of partially-open owners AND
-				// Step (2a) soft-forced recordings visible so Step (3) still
-				// orders a nested inner test before an outer test.
-				if !op.hasOpenForWin(forced) && !op.isForcedSoft(int(mIdx)) {
-					continue
-				}
-				owner = forced
-			}
-			if owner < 0 || winToActive[owner] < 0 {
-				continue
-			}
-			m := op.mocks[mIdx]
-			st := &statsByWin[owner]
-			if st.count == 0 {
-				touchedWins = append(touchedWins, owner)
-				st.firstAt = m.at
-			}
-			st.count++
-			st.lastAt = m.at
-			endAt := m.resAt
-			if endAt < m.at {
-				endAt = m.at
-			}
-			if endAt > st.lastEnd {
-				st.lastEnd = endAt
-			}
-		}
-		if len(touchedWins) == 0 {
-			continue
-		}
-
-		innerOwners = innerOwners[:0]
-		for _, wi := range compActive {
-			if statsByWin[wi].count > 0 {
-				innerOwners = append(innerOwners, wi)
-			}
-		}
-
-		for _, oIdx := range compActive {
-			wo := op.wins[oIdx]
-			os := statsByWin[oIdx]
-			startPos := sort.Search(len(innerOwners), func(k int) bool {
-				return op.wins[innerOwners[k]].start >= wo.start
-			})
-			for k := startPos; k < len(innerOwners); k++ {
-				iIdx := innerOwners[k]
-				if iIdx == oIdx {
-					continue
-				}
-				wi := op.wins[iIdx]
-				if wi.start >= wo.end {
-					break
-				}
-				if wi.end >= wo.end {
-					continue
-				}
-				is := statsByWin[iIdx]
-				if os.count > 0 {
-					if os.lastAt > is.firstAt {
-						addEdge(winToActive[iIdx], winToActive[oIdx])
-					}
-					continue
-				}
-				if is.count >= 2 {
-					dStart := is.firstAt - wi.start
-					dEnd := wi.end - is.lastEnd
-					if dStart >= 0 && dEnd >= 0 && dEnd < dStart {
-						addEdge(winToActive[iIdx], winToActive[oIdx])
-					}
-				}
-			}
-		}
-
-		for _, w := range touchedWins {
-			statsByWin[w] = ownerSpanStats{}
-		}
-	}
-
-	if !anyReverse {
-		return active
-	}
-
-	heap := make(overlapIntMinHeap, 0, len(active))
-	for pos, d := range inDeg {
-		if d == 0 {
-			heap.pushVal(pos)
-		}
-	}
-	out := make([]*models.TestCase, 0, len(active))
-	for len(heap) > 0 {
-		pos := heap.popMin()
-		out = append(out, active[pos])
-		for _, next := range adj[pos] {
-			inDeg[next]--
-			if inDeg[next] == 0 {
-				heap.pushVal(next)
-			}
-		}
-	}
-	if len(out) != len(active) {
-		return active
-	}
-	return out
+	return active
 }

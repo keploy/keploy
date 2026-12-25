@@ -163,27 +163,26 @@ type overlapPlan struct {
 	compFinSegOff            []int32
 	compFinSegSize           []int32
 
-	mu                sync.Mutex
-	shapePlanned      []int32
-	exactPlanned      []int32
-	consumedBy        []int32
-	egFreeBits        [][]uint64
-	finished          []bool
-	finEndSeg         []int64
-	selUnfinEndSeg    []int64
-	shapeDirty        []bool
-	exactDirty        []bool
-	planScratch       []overlapPlanHeapItem
-	planHeapE         []overlapPlanHeapItem
-	planHeapS         []overlapPlanHeapItem
-	planDeferredE     []overlapPlanHeapItem
-	planDeferredS     []overlapPlanHeapItem
-	planCounts        []int32
-	statGen           uint32
-	shapeStatGen      []uint32
-	egInWinVisFreeGen []uint32
-	shapeInWinStolen  []int32
-	touchedShapes     []int32
+	mu               sync.Mutex
+	shapePlanned     []int32
+	exactPlanned     []int32
+	consumedBy       []int32
+	egFreeBits       [][]uint64
+	finished         []bool
+	finEndSeg        []int64
+	selUnfinEndSeg   []int64
+	shapeDirty       []bool
+	exactDirty       []bool
+	planScratch      []overlapPlanHeapItem
+	planHeapE        []overlapPlanHeapItem
+	planHeapS        []overlapPlanHeapItem
+	planDeferredE    []overlapPlanHeapItem
+	planDeferredS    []overlapPlanHeapItem
+	planCounts       []int32
+	statGen          uint32
+	shapeStatGen     []uint32
+	shapeInWinStolen []int32
+	touchedShapes    []int32
 
 	preWinBuilt         bool
 	compUngroupedPreWin [][]overlapPreWinEntry

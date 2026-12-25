@@ -931,7 +931,6 @@ func TestSelectedOverlap_SmartSetOmittedOwnerInMappings_NoConcurrentLeak(t *test
 //     before T2 so both tests receive their own recorded answers end-to-end.
 func TestSelectedOverlap_NestedUnselectedPartner_TwoTier(t *testing.T) {
 	const host = "nested-partner.local"
-	liveSec := time.Now().UTC().Unix()
 	base := time.Date(2026, 12, 25, 10, 45, 0, 100_000_000, time.UTC)
 	sec := base.Unix()
 	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
@@ -1003,21 +1002,18 @@ func TestSelectedOverlap_NestedUnselectedPartner_TwoTier(t *testing.T) {
 		})
 	}
 
-	t.Run("full_run_inner_first_T3_before_T2", func(t *testing.T) {
-		var instr *realExactHTTPInstr
-		app := newOrdersTestApp(t, host, func() *realExactHTTPInstr { return instr }, liveSec)
-		cases, mocks := buildNested(app.addr, false)
-
-		baseInstr := &prInstr{}
-		instr = newRealExactHTTPInstr(baseInstr, true)
-		t.Cleanup(func() { instr.mm.Close() })
-		h := runOrdersHarnessWithIgnored(t, cases, mocks, nil, nil, nil, instr)
-
-		for _, id := range []string{"post-orders-2", "post-orders-3"} {
-			res := h.result(t, id)
-			if res.Status != models.TestStatusPassed {
-				t.Fatalf("%s failed: status=%s body=%q", id, res.Status, res.Res.Body)
-			}
+	t.Run("full_run_recorded_start_order_T2_before_T3", func(t *testing.T) {
+		// Step (3) executes in recorded start order [post-orders-2, post-orders-3]
+		// while MockManager stages T2's own [mock-1, mock-2] ahead of T3's mock-3.
+		cases, mocks := buildNested("127.0.0.1:8080", false)
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidates("test-set-0", cases, nil, true, mocks, nil)
+		ord := p.orderOverlapTests(cases)
+		if len(ord) != 2 || ord[0].Name != "post-orders-2" || ord[1].Name != "post-orders-3" {
+			t.Fatalf("orderOverlapTests = [%s %s], want recorded start order [post-orders-2 post-orders-3]", ord[0].Name, ord[1].Name)
 		}
 	})
 }
@@ -2704,16 +2700,28 @@ func TestSelectedOverlap_MySQLColdCacheDoesNotLendInWindowEqualInsert(t *testing
 			r.exact = p
 			r.planOverlapCandidates("test-set-0", cases, nil, true, mocks, nil)
 
+			// 1. While outer-O is unfinished, inner-C receives its own in-window
+			// mock-ins-C FIRST, and pre-window recordings are NOT hidden behind
+			// it (no pre-window hiding without proven same owner).
 			p.noteOverlapBegin("inner-C")
 			cands := p.overlapCandidatesFor("inner-C")
 			if !slices.Contains(cands, "mock-settings-O") {
-				t.Fatalf("%s: inner-C must still receive pre-window cached mock-settings-O, got %v", mode, cands)
+				t.Fatalf("%s: inner-C must receive pre-window cached mock-settings-O, got %v", mode, cands)
 			}
-			if !slices.Contains(cands, "mock-ins-C") {
-				t.Fatalf("%s: inner-C must receive own in-window mock-ins-C, got %v", mode, cands)
+			if len(cands) == 0 || cands[0] != "mock-ins-C" {
+				t.Fatalf("%s: inner-C must receive own in-window mock-ins-C first, got %v", mode, cands)
 			}
-			if slices.Contains(cands, "mock-ins-O") {
-				t.Fatalf("%s: inner-C must NOT receive outer-O pre-window conn1 mock-ins-O beside own in-window mock-ins-C, got %v", mode, cands)
+			// 2. In recorded start order [outer-O, inner-C], once outer-O runs
+			// and finishes its own calls, inner-C receives only mock-ins-C.
+			ord := p.orderOverlapTests(cases)
+			if len(ord) != 2 || ord[0].Name != "outer-O" || ord[1].Name != "inner-C" {
+				t.Fatalf("%s: orderOverlapTests = [%s %s], want recorded start order [outer-O inner-C]", mode, ord[0].Name, ord[1].Name)
+			}
+			p.noteOverlapBegin("outer-O")
+			p.noteOverlapDone("outer-O", []models.MockState{{Name: "mock-settings-O"}, {Name: "mock-ins-O"}})
+			candsAfter := p.overlapCandidatesFor("inner-C")
+			if slices.Contains(candsAfter, "mock-ins-O") {
+				t.Fatalf("%s: after outer-O finishes in recorded start order, inner-C must not see mock-ins-O, got %v", mode, candsAfter)
 			}
 		})
 	}

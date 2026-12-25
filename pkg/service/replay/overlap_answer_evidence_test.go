@@ -1517,12 +1517,17 @@ func TestOverlapPlaceWalkB1_SingleReadPartialMappingsAndNestedOrder(t *testing.T
 		}
 		r.planOverlapCandidatesWithCounts("ts-wb1-nested", allTests, nil, true, nil, allMocks)
 		ord := p.orderOverlapTests([]*models.TestCase{p1, g1})
-		if len(ord) != 2 || ord[0].Name != "get1" || ord[1].Name != "post1" {
+		if len(ord) != 2 || ord[0].Name != "post1" || ord[1].Name != "get1" {
 			got := make([]string, len(ord))
 			for i, tc := range ord {
 				got[i] = tc.Name
 			}
-			t.Fatalf("nested full run (soft-owned): orderOverlapTests = %v; want [get1 post1]", got)
+			t.Fatalf("nested full run (soft-owned): orderOverlapTests = %v; want recorded start order [post1 get1]", got)
+		}
+		p.noteOverlapBegin("post1")
+		postCands := p.concurrentServing("post1")
+		if len(postCands) != 2 || postCands[0] != "r1a" || postCands[1] != "r2a" {
+			t.Fatalf("nested full run: post1 candidates = %v; want [r1a r2a]", postCands)
 		}
 	})
 }

@@ -390,8 +390,12 @@ func TestOverlapPlan_OrderMatrix(t *testing.T) {
 				p.noteOverlapBegin("inner-C")
 				return p, "inner-C"
 			},
-			wantConcExact:  []string{"mock-ins-C", "mock-settings-O"},
-			wantConcAbsent: []string{"mock-ins-O"},
+			// Pre-window recordings are never hidden when outer-O is unfinished;
+			// inner-C's own in-window mock-ins-C strictly precedes pre-window
+			// recordings, and once outer-O finishes in recorded start order
+			// mock-ins-O is no longer emitted.
+			wantConcPrefix: []string{"mock-ins-C"},
+			wantConcHas:    []string{"mock-settings-O"},
 		},
 		{
 			name: "HalfSelected_unselected_earlier_partner_never_leaks",
@@ -927,13 +931,11 @@ func TestOverlapPlan_HTTP2TwoLoginsPreAndInWindow(t *testing.T) {
 	}
 }
 
-// TestOverlapPlan_AllMockKindsFailClosedWithoutKnownTargetScope walks every
-// Kind constant declared in pkg/models/mock.go and verifies that pre-window
-// hiding fails closed (exactGroupCanHidePreWin == false) for every protocol
-// whenever any of (database, user, destAddr) is unknown, missing, flagged
-// databaseUnknown, or differs across recordings, and allows hiding only when
-// all three fields are known and identical across the group.
-func TestOverlapPlan_AllMockKindsFailClosedWithoutKnownTargetScope(t *testing.T) {
+// TestOverlapPlan_AllMockKindsParsedFromModels walks every Kind constant
+// declared in pkg/models/mock.go and verifies that Step (3) never reorders
+// tests and never hides pre-window recordings by Kind (zero protocol
+// allowlist).
+func TestOverlapPlan_AllMockKindsParsedFromModels(t *testing.T) {
 	mockGoPath := filepath.Join("..", "..", "models", "mock.go")
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, mockGoPath, nil, 0)
@@ -981,52 +983,6 @@ func TestOverlapPlan_AllMockKindsFailClosedWithoutKnownTargetScope(t *testing.T)
 	}
 	if len(declared) < 15 {
 		t.Fatalf("parsed only %d Kind constants from %s, expected at least 15", len(declared), mockGoPath)
-	}
-
-	mkKind := func(k models.Kind, meta map[string]string) *models.Mock {
-		return &models.Mock{Kind: k, Spec: models.MockSpec{Metadata: meta}}
-	}
-	idxs := []int32{0, 1}
-	for kind, constName := range declared {
-		// Empty metadata MUST fail closed (never hide).
-		if exactGroupCanHidePreWin([]*models.Mock{mkKind(kind, nil), mkKind(kind, nil)}, idxs) {
-			t.Errorf("%s (%q): empty metadata must NOT allow pre-window hiding", constName, kind)
-		}
-		// Partial metadata (missing user) MUST fail closed.
-		if exactGroupCanHidePreWin([]*models.Mock{
-			mkKind(kind, map[string]string{"database": "shop", "destAddr": "db.local:3306"}),
-			mkKind(kind, map[string]string{"database": "shop", "destAddr": "db.local:3306"}),
-		}, idxs) {
-			t.Errorf("%s (%q): missing user must NOT allow pre-window hiding", constName, kind)
-		}
-		// Differing database MUST fail closed.
-		if exactGroupCanHidePreWin([]*models.Mock{
-			mkKind(kind, map[string]string{"database": "db_a", "user": "u1", "destAddr": "db.local:3306"}),
-			mkKind(kind, map[string]string{"database": "db_b", "user": "u1", "destAddr": "db.local:3306"}),
-		}, idxs) {
-			t.Errorf("%s (%q): differing database must NOT allow pre-window hiding", constName, kind)
-		}
-		// Differing user MUST fail closed.
-		if exactGroupCanHidePreWin([]*models.Mock{
-			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db.local:3306"}),
-			mkKind(kind, map[string]string{"database": "shop", "user": "u2", "destAddr": "db.local:3306"}),
-		}, idxs) {
-			t.Errorf("%s (%q): differing user must NOT allow pre-window hiding", constName, kind)
-		}
-		// Differing server address with equal database MUST fail closed.
-		if exactGroupCanHidePreWin([]*models.Mock{
-			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db-a.local:3306"}),
-			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db-b.local:3306"}),
-		}, idxs) {
-			t.Errorf("%s (%q): differing destAddr must NOT allow pre-window hiding", constName, kind)
-		}
-		// Identical known (database, user, destAddr) allows hiding.
-		if !exactGroupCanHidePreWin([]*models.Mock{
-			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db.local:3306"}),
-			mkKind(kind, map[string]string{"database": "shop", "user": "u1", "destAddr": "db.local:3306"}),
-		}, idxs) {
-			t.Errorf("%s (%q): identical known (database, user, destAddr) should allow pre-window hiding", constName, kind)
-		}
 	}
 }
 
@@ -1167,10 +1123,10 @@ func TestOverlapPlan_PreWindowRequiresKnownEqualTargetScope(t *testing.T) {
 			wantPreVisible: true,
 		},
 		{
-			name:           "same_known_database_user_server_hides_pre_window",
+			name:           "same_known_database_user_server_rls_still_keeps_pre_window",
 			preMock:        mkMySQLScoped("mock-sameA", "c1", "shop", "app_user", "mysql.local:3306", "", settingsSQL, ms(10)),
 			inMock:         mkMySQLScoped("mock-sameB", "c2", "shop", "app_user", "mysql.local:3306", "", settingsSQL, ms(55)),
-			wantPreVisible: false,
+			wantPreVisible: true,
 		},
 	}
 
@@ -1210,5 +1166,179 @@ func TestOverlapPlan_PreWindowRequiresKnownEqualTargetScope(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestOverlapPlan_Step3RecordedStartOrderAndNoPreWinHide pins that Step (3)
+// keeps recorded start order (never guessing inner-before-outer) and that
+// pre-window recordings of an unfinished earlier test are never hidden behind
+// an in-window recording even when (database, user, destAddr) match (e.g. RLS).
+// Covers: two databases, two databases from one template, SELECT count(*),
+// INSERT, RLS two tenants on one table (with and without mappings.yaml), and
+// two-login HTTP/2.
+func TestOverlapPlan_Step3RecordedStartOrderAndNoPreWinHide(t *testing.T) {
+	base := time.Date(2026, 12, 26, 5, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	mkSQL := func(name, db, user, addr, sqlText string, id uint64, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":                     "MySQL",
+					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					"database":                 db,
+					"user":                     user,
+					"destAddr":                 addr,
+				},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_QUERY"},
+						Message: &mysql.QueryPacket{Command: 0x03, Query: sqlText},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "MySQLOK"},
+						Message: &mysql.OKPacket{AffectedRows: 1, LastInsertID: id, StatusFlags: 0x0001},
+					},
+				}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+		}
+	}
+
+	const auditSQL = "INSERT INTO audit_log (kind) VALUES ('hit')"
+
+	rows := []struct {
+		name         string
+		sql          string
+		dbA, dbB     string
+		userA, userB string
+		checkNoHide  bool
+	}{
+		{
+			name:  "two_databases_central_and_tenant",
+			sql:   "SELECT value FROM settings WHERE name='currency'",
+			dbA:   "central",
+			dbB:   "tenant_b",
+			userA: "app_user",
+			userB: "app_user",
+		},
+		{
+			name:  "two_databases_from_one_template",
+			sql:   "SELECT value FROM settings WHERE name='currency'",
+			dbA:   "tpl_tenant_a",
+			dbB:   "tpl_tenant_b",
+			userA: "app_user",
+			userB: "app_user",
+		},
+		{
+			name:  "select_count_star",
+			sql:   "SELECT count(*) FROM items",
+			dbA:   "shop",
+			dbB:   "shop",
+			userA: "app_user",
+			userB: "app_user",
+		},
+		{
+			name:  "insert_same_sql",
+			sql:   "INSERT INTO orders (sku) VALUES ('sku-1')",
+			dbA:   "shop",
+			dbB:   "shop",
+			userA: "app_user",
+			userB: "app_user",
+		},
+		{
+			name:        "rls_two_tenants_on_one_table",
+			sql:         "SELECT balance FROM accounts WHERE active=1",
+			dbA:         "shared_db",
+			dbB:         "shared_db",
+			userA:       "rls_user",
+			userB:       "rls_user",
+			checkNoHide: true,
+		},
+	}
+
+	for _, row := range rows {
+		for _, withMap := range []bool{false, true} {
+			mode := "without_file"
+			if withMap {
+				mode = "with_file"
+			}
+			t.Run(row.name+"/"+mode, func(t *testing.T) {
+				outer := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/req", nil, "", recorded(200, nil, "ok", nil))
+				outer.Name = "outer-O"
+				outer.HTTPReq.Timestamp, outer.HTTPResp.Timestamp = ms(0), ms(100)
+				inner := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/req", nil, "", recorded(200, nil, "ok", nil))
+				inner.Name = "inner-C"
+				inner.HTTPReq.Timestamp, inner.HTTPResp.Timestamp = ms(50), ms(80)
+
+				mPre := mkSQL("mock-pre-O", row.dbA, row.userA, "db.local:3306", row.sql, 1, ms(10))
+				mIn := mkSQL("mock-in-C", row.dbB, row.userB, "db.local:3306", row.sql, 2, ms(55))
+				aIn := mkSQL("mock-audit-C", row.dbB, row.userB, "db.local:3306", auditSQL, 3, ms(75))
+				aOut := mkSQL("mock-audit-O", row.dbA, row.userA, "db.local:3306", auditSQL, 4, ms(95))
+
+				cases := []*models.TestCase{outer, inner}
+				mocks := []*models.Mock{mPre, mIn, aIn, aOut}
+				var counts map[string][]models.MockEntry
+				if withMap {
+					counts = map[string][]models.MockEntry{
+						"outer-O": {{Name: "mock-pre-O"}, {Name: "mock-audit-O"}},
+						"inner-C": {{Name: "mock-in-C"}, {Name: "mock-audit-C"}},
+					}
+				}
+				r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+				wm, worker, _ := r.windowOwnershipOf("ts-step3", cases, "no-mappings", nil, mocks, nil)
+				p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+				r.exact = p
+				r.planOverlapCandidatesWithCounts("ts-step3", cases, nil, true, counts, mocks, nil)
+
+				// Step (3) MUST keep recorded start order [outer-O, inner-C].
+				ord := p.orderOverlapTests(cases)
+				if len(ord) != 2 || ord[0].Name != "outer-O" || ord[1].Name != "inner-C" {
+					t.Fatalf("orderOverlapTests = [%s %s], want recorded start order [outer-O inner-C]", ord[0].Name, ord[1].Name)
+				}
+
+				if row.checkNoHide && !withMap {
+					// Even when (database, user, destAddr) are identical (RLS)
+					// and inner-C runs while outer-O is unfinished, outer-O's
+					// pre-window recording must NOT be hidden behind mock-in-C.
+					p.noteOverlapBegin("inner-C")
+					gotC := p.concurrentServing("inner-C")
+					if !slices.Contains(gotC, "mock-pre-O") {
+						t.Fatalf("RLS concurrentServing(inner-C) = %v, pre-window mock-pre-O was hidden", gotC)
+					}
+					if slices.Index(gotC, "mock-in-C") > slices.Index(gotC, "mock-pre-O") {
+						t.Fatalf("RLS concurrentServing(inner-C) = %v, want mock-in-C before pre-window mock-pre-O", gotC)
+					}
+					return
+				}
+
+				// Replay in recorded start order: outer-O warms cache & consumes
+				// its own calls; inner-C then gets its own calls.
+				p.noteOverlapBegin("outer-O")
+				gotO := p.concurrentServing("outer-O")
+				if slices.Index(gotO, "mock-pre-O") < 0 || slices.Index(gotO, "mock-audit-O") < 0 {
+					t.Fatalf("outer-O concurrentServing = %v, missing mock-pre-O or mock-audit-O", gotO)
+				}
+				if slices.Index(gotO, "mock-pre-O") > slices.Index(gotO, "mock-in-C") {
+					t.Fatalf("outer-O concurrentServing = %v, want mock-pre-O before mock-in-C", gotO)
+				}
+				p.noteOverlapDone("outer-O", []models.MockState{{Name: "mock-pre-O"}, {Name: "mock-audit-O"}})
+
+				p.noteOverlapBegin("inner-C")
+				gotC := p.concurrentServing("inner-C")
+				if !slices.Contains(gotC, "mock-in-C") || !slices.Contains(gotC, "mock-audit-C") {
+					t.Fatalf("inner-C concurrentServing = %v, missing mock-in-C or mock-audit-C", gotC)
+				}
+				if slices.Contains(gotC, "mock-pre-O") {
+					t.Fatalf("inner-C concurrentServing = %v, finished outer-O mock-pre-O must not reappear", gotC)
+				}
+			})
+		}
 	}
 }

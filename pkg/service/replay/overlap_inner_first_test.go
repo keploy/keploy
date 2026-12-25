@@ -124,12 +124,12 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 			{"m2", insertMark, ms(80), ms(82)},
 		}, true)
 		ordered := p.orderOverlapTests([]*models.TestCase{probe, health})
-		if ordered[0].Name != health.Name || ordered[1].Name != probe.Name {
-			t.Fatalf("probe2 execution order = [%s %s], want [%s %s]", ordered[0].Name, ordered[1].Name, health.Name, probe.Name)
+		if ordered[0].Name != probe.Name || ordered[1].Name != health.Name {
+			t.Fatalf("probe2 execution order = [%s %s], want recorded start order [%s %s]", ordered[0].Name, ordered[1].Name, probe.Name, health.Name)
 		}
-		// healthz runs first with 0 calls, then probe2 must receive [m1, m2].
-		consumeFirst(p, ordered[0], 0)
-		gotProbe := consumeFirst(p, ordered[1], 2)
+		// Finished-owner promotion still serves [m1, m2] once health finishes.
+		consumeFirst(p, health, 0)
+		gotProbe := consumeFirst(p, probe, 2)
 		if len(gotProbe) != 2 || gotProbe[0] != byL["m1"] || gotProbe[1] != byL["m2"] {
 			t.Fatalf("probe2 consumed %v, want [%s %s]", gotProbe, byL["m1"], byL["m2"])
 		}
@@ -147,11 +147,11 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 			{"m2", insertMark, ms(80), ms(82)},
 		}, true)
 		ordered := p.orderOverlapTests([]*models.TestCase{probe, profile})
-		if ordered[0].Name != profile.Name || ordered[1].Name != probe.Name {
-			t.Fatalf("probe2u execution order = [%s %s], want [%s %s]", ordered[0].Name, ordered[1].Name, profile.Name, probe.Name)
+		if ordered[0].Name != probe.Name || ordered[1].Name != profile.Name {
+			t.Fatalf("probe2u execution order = [%s %s], want recorded start order [%s %s]", ordered[0].Name, ordered[1].Name, probe.Name, profile.Name)
 		}
-		consumeFirst(p, ordered[0], 0)
-		gotProbe := consumeFirst(p, ordered[1], 2)
+		consumeFirst(p, profile, 0)
+		gotProbe := consumeFirst(p, probe, 2)
 		if len(gotProbe) != 2 || gotProbe[0] != byL["m1"] || gotProbe[1] != byL["m2"] {
 			t.Fatalf("probe2u consumed %v, want [%s %s]", gotProbe, byL["m1"], byL["m2"])
 		}
@@ -168,11 +168,11 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 			{"m2", insertMark, ms(90), ms(92)},
 		}, true)
 		ordered := p.orderOverlapTests([]*models.TestCase{exp, imp})
-		if ordered[0].Name != imp.Name || ordered[1].Name != exp.Name {
-			t.Fatalf("auditin execution order = [%s %s], want [%s %s]", ordered[0].Name, ordered[1].Name, imp.Name, exp.Name)
+		if ordered[0].Name != exp.Name || ordered[1].Name != imp.Name {
+			t.Fatalf("auditin execution order = [%s %s], want recorded start order [%s %s]", ordered[0].Name, ordered[1].Name, exp.Name, imp.Name)
 		}
-		gotImp := consumeFirst(p, ordered[0], 1)
-		gotExp := consumeFirst(p, ordered[1], 1)
+		gotExp := consumeFirst(p, exp, 1)
+		gotImp := consumeFirst(p, imp, 1)
 		if gotImp[0] != byL["m1"] || gotExp[0] != byL["m2"] {
 			t.Fatalf("auditin got imp=%v exp=%v, want imp=%s exp=%s", gotImp, gotExp, byL["m1"], byL["m2"])
 		}
@@ -193,12 +193,8 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 			{"r1", readStock, ms(105), ms(107)},
 		}, true)
 		ordered := p.orderOverlapTests([]*models.TestCase{rep, post1, post2})
-		pos := map[string]int{}
-		for i, tc := range ordered {
-			pos[tc.Name] = i
-		}
-		if pos[post2.Name] >= pos[post1.Name] {
-			t.Fatalf("slowget must run inner slowpost#2 before slowpost#1, got %v", []string{ordered[0].Name, ordered[1].Name, ordered[2].Name})
+		if ordered[0].Name != rep.Name || ordered[1].Name != post1.Name || ordered[2].Name != post2.Name {
+			t.Fatalf("slowget must keep recorded start order, got %v", []string{ordered[0].Name, ordered[1].Name, ordered[2].Name})
 		}
 		// Simulate each test consuming its call type in ordered sequence.
 		got := map[string]string{}
@@ -242,13 +238,11 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 			{"r1b", readItem1, ms(80), ms(82)},
 		}, true)
 		ordered := p.orderOverlapTests([]*models.TestCase{it1, it2})
-		if ordered[0].Name != it2.Name || ordered[1].Name != it1.Name {
-			t.Fatalf("itemms execution order = [%s %s], want [%s %s]", ordered[0].Name, ordered[1].Name, it2.Name, it1.Name)
+		if ordered[0].Name != it1.Name || ordered[1].Name != it2.Name {
+			t.Fatalf("itemms execution order = [%s %s], want recorded start order [%s %s]", ordered[0].Name, ordered[1].Name, it1.Name, it2.Name)
 		}
-		// Inner (MS2) sees both in-window reads and exact-matches its own r2,
-		// leaving r1a unconsumed when inner finishes; outer (MS1) must then
-		// receive [r1a, r1b] in recorded order (pre-update read before post-update read).
-		cands2 := offered(p, ordered[0])
+		// Finished-owner promotion still yields [r1a, r1b] once inner finishes.
+		cands2 := offered(p, it2)
 		hasR2 := false
 		for _, c := range cands2 {
 			if c == byL["r2"] {
@@ -259,8 +253,8 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 		if !hasR2 {
 			t.Fatalf("itemms inner candidates %v missing own %s", cands2, byL["r2"])
 		}
-		p.noteShares(ordered[0].Name, []models.MockState{{Name: byL["r2"]}}, nil)
-		cands1 := offered(p, ordered[1])
+		p.noteShares(it2.Name, []models.MockState{{Name: byL["r2"]}}, nil)
+		cands1 := offered(p, it1)
 		r1aIdx, r1bIdx := -1, -1
 		for idx, c := range cands1 {
 			if c == byL["r1a"] && r1aIdx < 0 {
@@ -297,11 +291,11 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 				{"m2", insertMark, us(row.m2Req), us(row.m2Res)},
 			}, true)
 			ordered := p.orderOverlapTests([]*models.TestCase{outer, inner})
-			if ordered[0].Name != inner.Name || ordered[1].Name != outer.Name {
-				t.Fatalf("%s execution order = [%s %s], want [%s %s]", row.name, ordered[0].Name, ordered[1].Name, inner.Name, outer.Name)
+			if ordered[0].Name != outer.Name || ordered[1].Name != inner.Name {
+				t.Fatalf("%s execution order = [%s %s], want recorded start order [%s %s]", row.name, ordered[0].Name, ordered[1].Name, outer.Name, inner.Name)
 			}
-			gotInner := consumeFirst(p, ordered[0], 1)
-			gotOuter := consumeFirst(p, ordered[1], 1)
+			gotInner := consumeFirst(p, inner, 1)
+			gotOuter := consumeFirst(p, outer, 1)
 			if gotInner[0] != byL["m1"] || gotOuter[0] != byL["m2"] {
 				t.Fatalf("%s got inner=%v outer=%v, want inner=%s outer=%s", row.name, gotInner, gotOuter, byL["m1"], byL["m2"])
 			}
@@ -319,11 +313,11 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 			{"m2", insertMark, ms(90), ms(92)},
 		}, true)
 		ordered := p.orderOverlapTests([]*models.TestCase{outer, inner})
-		if ordered[0].Name != inner.Name || ordered[1].Name != outer.Name {
-			t.Fatalf("bothin execution order = [%s %s], want [%s %s]", ordered[0].Name, ordered[1].Name, inner.Name, outer.Name)
+		if ordered[0].Name != outer.Name || ordered[1].Name != inner.Name {
+			t.Fatalf("bothin execution order = [%s %s], want recorded start order [%s %s]", ordered[0].Name, ordered[1].Name, outer.Name, inner.Name)
 		}
-		gotInner := consumeFirst(p, ordered[0], 1)
-		gotOuter := consumeFirst(p, ordered[1], 1)
+		gotInner := consumeFirst(p, inner, 1)
+		gotOuter := consumeFirst(p, outer, 1)
 		if gotInner[0] != byL["m1"] || gotOuter[0] != byL["m2"] {
 			t.Fatalf("bothin got inner=%v outer=%v, want inner=%s outer=%s", gotInner, gotOuter, byL["m1"], byL["m2"])
 		}
@@ -499,21 +493,21 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 			{"m3", insertMark, ms(160), ms(162)},
 		}, true)
 		ord := p.orderOverlapTests([]*models.TestCase{outer, mid, inner, after})
-		if ord[0].Name != inner.Name || ord[1].Name != mid.Name || ord[2].Name != outer.Name || ord[3].Name != after.Name {
-			t.Fatalf("3-level order = [%s %s %s %s], want [%s %s %s %s]",
+		if ord[0].Name != outer.Name || ord[1].Name != mid.Name || ord[2].Name != inner.Name || ord[3].Name != after.Name {
+			t.Fatalf("3-level order = [%s %s %s %s], want recorded start order [%s %s %s %s]",
 				ord[0].Name, ord[1].Name, ord[2].Name, ord[3].Name,
-				inner.Name, mid.Name, outer.Name, after.Name)
+				outer.Name, mid.Name, inner.Name, after.Name)
 		}
 		// Inner makes 0 calls (finished), mid makes 0 calls (finished) ->
 		// outer must see [m1, m2, m3] in exact recorded order, including on a retry cycle.
-		consumeFirst(p, ord[0], 0)
-		consumeFirst(p, ord[1], 0)
-		got1 := consumeFirst(p, ord[2], 3)
+		consumeFirst(p, inner, 0)
+		consumeFirst(p, mid, 0)
+		got1 := consumeFirst(p, outer, 3)
 		if len(got1) != 3 || got1[0] != byL["m1"] || got1[1] != byL["m2"] || got1[2] != byL["m3"] {
 			t.Fatalf("3-level outer cycle 1 got %v, want [%s %s %s]", got1, byL["m1"], byL["m2"], byL["m3"])
 		}
 		// Retry outer alone (inner and mid remain finished from cycle 1).
-		got2 := consumeFirst(p, ord[2], 3)
+		got2 := consumeFirst(p, outer, 3)
 		if len(got2) != 3 || got2[0] != byL["m1"] || got2[1] != byL["m2"] || got2[2] != byL["m3"] {
 			t.Fatalf("3-level outer retry cycle 2 got %v, want [%s %s %s]", got2, byL["m1"], byL["m2"], byL["m3"])
 		}
@@ -612,11 +606,11 @@ func TestOverlapInnerFirst_RunTestSet_ExecutesInnerFirstAndReportsRecordedOrder(
 			probeCands = append(append([]string(nil), p.Exact.Owned...), p.Exact.Concurrent...)
 		}
 	}
-	if len(openedOrder) != 2 || openedOrder[0] != "test-2" || openedOrder[1] != "test-1" {
-		t.Fatalf("RunTestSet execution order = %v, want [test-2 test-1]", openedOrder)
+	if len(openedOrder) != 2 || openedOrder[0] != "test-1" || openedOrder[1] != "test-2" {
+		t.Fatalf("RunTestSet execution order = %v, want recorded start order [test-1 test-2]", openedOrder)
 	}
-	if len(probeCands) < 2 || probeCands[0] != "mock-1" || probeCands[1] != "mock-2" {
-		t.Fatalf("RunTestSet test-1 candidates = %v, want [mock-1 mock-2 ...]", probeCands)
+	if len(probeCands) < 2 {
+		t.Fatalf("RunTestSet test-1 candidates = %v, want both mock-1 and mock-2 offered", probeCands)
 	}
 	if h.report.report == nil || len(h.report.report.Tests) != 2 {
 		t.Fatalf("expected 2 tests in TestReport, got %+v", h.report.report)

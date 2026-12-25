@@ -297,11 +297,11 @@ func TestOverlapExactMatch_ForcedOwnershipAndFallbacks(t *testing.T) {
 			t.Fatalf("missing mappings.yaml forced ownership; want hasForced=false")
 		}
 		ordered := p.orderOverlapTests(cases)
-		if ordered[0].Name != health.Name || ordered[1].Name != probe.Name {
-			t.Fatalf("nomap Step 3 order = [%s %s]; want [%s %s]",
-				ordered[0].Name, ordered[1].Name, health.Name, probe.Name)
+		if ordered[0].Name != probe.Name || ordered[1].Name != health.Name {
+			t.Fatalf("nomap Step 3 order = [%s %s]; want recorded start order [%s %s]",
+				ordered[0].Name, ordered[1].Name, probe.Name, health.Name)
 		}
-		// Inner runs first (0 calls), then outer gets both calls in recorded order.
+		// Finished-partner promotion still yields [p1, p2] once health finishes.
 		_ = consumeFirst(p, health, 0)
 		gotProbe := consumeFirst(p, probe, 2)
 		if len(gotProbe) != 2 || gotProbe[0] != byLogical["p1"] || gotProbe[1] != byLogical["p2"] {
@@ -480,13 +480,12 @@ func TestOverlapExactMatch_ForcedOwnershipAndFallbacks(t *testing.T) {
 			outer.Name: {"m2", "m4"},
 			inner.Name: {"m3"},
 		}
-		// Full run: inner I MUST run before outer O so O never steals I's call
-		// or reverses its own calls.
+		// Step (3) keeps recorded start order [outer, inner].
 		p, byLogical, _ := loadAndPlan(t, "ts-partial-full", cases, specs, mappings, nil, nil)
 		ordered := p.orderOverlapTests(cases)
-		if ordered[0].Name != inner.Name || ordered[1].Name != outer.Name {
-			t.Fatalf("full run order = [%s %s]; want inner-first [%s %s]",
-				ordered[0].Name, ordered[1].Name, inner.Name, outer.Name)
+		if ordered[0].Name != outer.Name || ordered[1].Name != inner.Name {
+			t.Fatalf("full run order = [%s %s]; want recorded start order [%s %s]",
+				ordered[0].Name, ordered[1].Name, outer.Name, inner.Name)
 		}
 		gotI := consumeFirst(p, inner, 1)
 		gotO := consumeFirst(p, outer, 2)
@@ -525,9 +524,9 @@ func TestOverlapExactMatch_ForcedOwnershipAndFallbacks(t *testing.T) {
 			t.Fatalf("ambiguous bothin forced ownership; want 0 forced by Step (1)")
 		}
 		ordered := p.orderOverlapTests(cases)
-		if ordered[0].Name != inner.Name || ordered[1].Name != outer.Name {
-			t.Fatalf("bothin Step 3 order = [%s %s]; want [%s %s]",
-				ordered[0].Name, ordered[1].Name, inner.Name, outer.Name)
+		if ordered[0].Name != outer.Name || ordered[1].Name != inner.Name {
+			t.Fatalf("bothin Step 3 order = [%s %s]; want recorded start order [%s %s]",
+				ordered[0].Name, ordered[1].Name, outer.Name, inner.Name)
 		}
 	})
 
