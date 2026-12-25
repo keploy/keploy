@@ -30,6 +30,15 @@ func TestContainerNameFromDockerRun(t *testing.T) {
 		{"equals form", "docker run --name=my-app img", "my-app"},
 		{"name mid-flags", "docker run -d --name x --network y img", "x"},
 		{"no name", "docker run --rm img", ""},
+		// A --name after the image belongs to the container's own command.
+		{"name in the container command", "docker run --rm img --name worker", ""},
+		{"name after end of options", "docker run --rm -- img --name worker", ""},
+		{"run name before the container command's", "docker run --name app img --name worker", "app"},
+		// An empty space-form value is not a value: keep scanning for a real one.
+		{"empty space form then a real name", `docker run --name "" --name app img`, "app"},
+		// An unmatched quote falls back to the whitespace split.
+		{"unmatched quote falls back", "docker run --name app img echo it's", "app"},
+		{"quoted value is decoded", "docker run --name 'app' img", "app"},
 		{"empty", "", ""},
 	}
 	for _, tc := range cases {
@@ -300,6 +309,9 @@ func TestNetworkNameFromDockerRun(t *testing.T) {
 		{"net alias, space form", "docker run --net keploy-network img", "keploy-network"},
 		{"net alias, equals form", "docker run --net=keploy-network img", "keploy-network"},
 		{"no network", "docker run --name app img", ""},
+		// A --network after the image belongs to the container's own command.
+		{"network in the container command", "docker run --name app img --network host", ""},
+		{"net in the container command", "docker run --name app img --net=host", ""},
 		// An empty "--flag=" must not be taken as the value and stop the scan.
 		{"empty equals then a real flag", "docker run --net= --network mynet img", "mynet"},
 		{"flag with no value", "docker run --network", ""},
