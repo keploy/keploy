@@ -2,7 +2,9 @@ package dynamicval
 
 import (
 	"encoding/base64"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -184,5 +186,175 @@ func TestKnownSet_SameTokenAnswerOrigin_ZeroAmbiguousEndpointRefused(t *testing.
 	}
 	if ks.SameTokenAnswerOrigin(tokA, fresh) {
 		t.Fatal("token with ambiguous endpoint hash 0 must NOT allow rotation")
+	}
+}
+
+func TestKnownSet_InboundFieldValueHashAndExtraction(t *testing.T) {
+	// 1. Direct AddInboundFieldValue / HasInboundFieldValue (mutable + frozen),
+	//    field-name normalization (camelCase vs snake_case), UUID canonical form,
+	//    and MergeOutsideFrom preservation.
+	direct := NewKnownSet()
+	uDashed := "a3f8c21e-9b4d-4e7a-8c1f-2d6e9a0b4c11"
+	uDashless := "a3f8c21e9b4d4e7a8c1f2d6e9a0b4c11"
+	direct.AddInboundFieldValue("seats_taken", "3")
+	direct.AddInboundFieldValue("threadId", "1")
+	direct.AddInboundFieldValue("retention_ms", "500")
+	direct.AddInboundFieldValue("request_id", uDashed)
+
+	checkDirect := func(phase string, s *KnownSet) {
+		if !s.HasInboundFieldValues() {
+			t.Fatalf("%s: expected HasInboundFieldValues=true", phase)
+		}
+		if !s.HasInboundFieldValue("seats_taken", "3") || !s.HasInboundFieldValue("seatsTaken", "3") || !s.HasInboundFieldValue("body.seats-taken", "3") {
+			t.Fatalf("%s: expected normalized seats_taken/seatsTaken=3 match", phase)
+		}
+		if s.HasInboundFieldValue("seats_taken", "4") || s.HasInboundFieldValue("other_field", "3") {
+			t.Fatalf("%s: unexpected match for different value or different field", phase)
+		}
+		if !s.HasInboundFieldValue("thread_id", "1") || !s.HasInboundFieldValue("threadId", "1") {
+			t.Fatalf("%s: expected thread_id/threadId=1 match", phase)
+		}
+		if !s.HasInboundFieldValue("retentionMs", "500") || !s.HasInboundFieldValue("retention_ms", "500") {
+			t.Fatalf("%s: expected retentionMs/retention_ms=500 match", phase)
+		}
+		if !s.HasInboundFieldValue("requestId", uDashless) {
+			t.Fatalf("%s: expected canonical dashless UUID match for requestId", phase)
+		}
+		if s.FromOutside("3") || s.FromOutside("1") || s.FromOutside("500") {
+			t.Fatalf("%s: short values from AddInboundFieldValue must NOT pollute global FromOutside", phase)
+		}
+	}
+
+	// Short JSON scalars (< 6 chars) must NOT pollute global FromOutside while
+	// still matching under their own field name.
+	shortKS := NewKnownSet()
+	shortKS.AddInboundTokensFromText(`{"page":1,"limit":10,"active":true,"country":"US"}`)
+	shortKS.Freeze()
+	for _, tok := range []string{"1", "10", "true", "US"} {
+		if shortKS.FromOutside(tok) {
+			t.Fatalf("short request token %q must not be marked FromOutside", tok)
+		}
+	}
+	if !shortKS.HasInboundFieldValue("limit", "10") || !shortKS.HasInboundFieldValue("country", "US") {
+		t.Fatal("short request scalars must still match under their own field name")
+	}
+
+	// Document-order determinism: >4096 JSON fields must keep the exact first
+	// 4096 fields in document order across 20 consecutive builds.
+	var big strings.Builder
+	big.WriteByte('{')
+	for i := 0; i < 5000; i++ {
+		if i > 0 {
+			big.WriteByte(',')
+		}
+		fmt.Fprintf(&big, `"k%d_taken":"%d"`, i, i)
+	}
+	big.WriteByte('}')
+	bigBody := big.String()
+	for build := 0; build < 20; build++ {
+		ksBig := NewKnownSet()
+		ksBig.AddInboundTokensFromText(bigBody)
+		ksBig.Freeze()
+		if !ksBig.HasInboundFieldValue("k0_taken", "0") ||
+			!ksBig.HasInboundFieldValue("k17_taken", "17") ||
+			!ksBig.HasInboundFieldValue("k4095_taken", "4095") {
+			t.Fatalf("build %d: first 4096 fields must always be retained deterministically", build)
+		}
+		if ksBig.HasInboundFieldValue("k4096_taken", "4096") || ksBig.HasInboundFieldValue("k4999_taken", "4999") {
+			t.Fatalf("build %d: fields past 4096 must always be excluded deterministically", build)
+		}
+	}
+
+	checkDirect("mutable", direct)
+	direct.Freeze()
+	checkDirect("frozen", direct)
+
+	// Writes after Freeze must be ignored.
+	direct.AddInboundFieldValue("after_freeze", "999")
+	if direct.HasInboundFieldValue("after_freeze", "999") {
+		t.Fatal("writes after Freeze must be ignored")
+	}
+
+	// MergeOutsideFrom preserves inbound field values across mutable/frozen merges.
+	merged := NewKnownSet()
+	merged.MergeOutsideFrom(direct)
+	merged.Freeze()
+	checkDirect("merged-frozen", merged)
+
+	// Concurrent lock-free reads after Freeze must be race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				if !direct.HasInboundFieldValue("seatsTaken", "3") || direct.HasInboundFieldValue("other", "3") {
+					t.Errorf("concurrent read mismatch")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 2. Automatic extraction via AddInboundTokensFromText: JSON (nested + scalars).
+	js := NewKnownSet()
+	js.AddInboundTokensFromText(`{"seats_taken":3,"start_time":100,"delivery_time":"12:30","size_us":9,"retention_ms":500,"thread_id":1,"code":"4711","nested":{"active":true}}`)
+	js.Freeze()
+	for _, tc := range [][2]string{
+		{"seats_taken", "3"},
+		{"seatsTaken", "3"},
+		{"start_time", "100"},
+		{"delivery_time", "12:30"},
+		{"size_us", "9"},
+		{"retention_ms", "500"},
+		{"retentionMs", "500"},
+		{"thread_id", "1"},
+		{"threadId", "1"},
+		{"code", "4711"},
+		{"active", "true"},
+	} {
+		if !js.HasInboundFieldValue(tc[0], tc[1]) {
+			t.Fatalf("JSON extraction missed (%q, %q)", tc[0], tc[1])
+		}
+	}
+	if js.HasInboundFieldValue("code", "4712") || js.HasInboundFieldValue("duration_ms", "500") {
+		t.Fatal("JSON extraction matched wrong value or wrong field name")
+	}
+
+	// 3. Automatic extraction via AddInboundTokensFromText: URL query string.
+	qs := NewKnownSet()
+	qs.AddInboundTokensFromText("http://app/book?seats_taken=3&code=4711&thread_id=1&delivery_time=12%3A30")
+	qs.Freeze()
+	for _, tc := range [][2]string{
+		{"seats_taken", "3"},
+		{"code", "4711"},
+		{"thread_id", "1"},
+		{"delivery_time", "12:30"},
+	} {
+		if !qs.HasInboundFieldValue(tc[0], tc[1]) {
+			t.Fatalf("URL query extraction missed (%q, %q)", tc[0], tc[1])
+		}
+	}
+	if qs.HasInboundFieldValue("thread_id", "2") || qs.HasInboundFieldValue("seats_taken", "1") {
+		t.Fatal("URL query extraction matched wrong value")
+	}
+
+	// 4. Automatic extraction via AddInboundTokensFromText: key=value / logfmt text.
+	kv := NewKnownSet()
+	kv.AddInboundTokensFromText(`delivery_time=100 retention_ms=500 note="hello world" code='4711'`)
+	kv.Freeze()
+	for _, tc := range [][2]string{
+		{"delivery_time", "100"},
+		{"retention_ms", "500"},
+		{"note", "hello world"},
+		{"code", "4711"},
+	} {
+		if !kv.HasInboundFieldValue(tc[0], tc[1]) {
+			t.Fatalf("key=value extraction missed (%q, %q)", tc[0], tc[1])
+		}
+	}
+	if kv.HasInboundFieldValue("retention_ms", "501") || kv.HasInboundFieldValue("size_us", "100") {
+		t.Fatal("key=value extraction matched wrong value or wrong field name")
 	}
 }

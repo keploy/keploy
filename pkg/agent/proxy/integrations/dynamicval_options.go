@@ -303,6 +303,15 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		opts.IndexIncomplete = true
 		if !unread && inboundIdx != nil {
 			opts.IsKnownValue = inboundIdx.FromOutside
+			if inboundIdx.HasInboundFieldValues() {
+				opts.IsInboundFieldValue = inboundIdx.HasInboundFieldValue
+			}
+			if inboundIdx.HasInboundPairs() {
+				opts.IsInboundPair = inboundIdx.HasInboundPair
+				opts.IsInboundFieldPair = inboundIdx.HasInboundFieldPair
+				opts.LookupInboundLiveHashes = inboundIdx.LookupInboundLiveHashes
+				opts.LookupInboundRecHashes = inboundIdx.LookupInboundRecHashes
+			}
 		}
 		return opts
 	}
@@ -321,6 +330,15 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 	if inboundIdx != nil {
 		opts.IsKnownValue = func(v string) bool {
 			return inboundIdx.FromOutside(v) || setIdx.FromOutside(v)
+		}
+		if inboundIdx.HasInboundFieldValues() {
+			opts.IsInboundFieldValue = inboundIdx.HasInboundFieldValue
+		}
+		if inboundIdx.HasInboundPairs() {
+			opts.IsInboundPair = inboundIdx.HasInboundPair
+			opts.IsInboundFieldPair = inboundIdx.HasInboundFieldPair
+			opts.LookupInboundLiveHashes = inboundIdx.LookupInboundLiveHashes
+			opts.LookupInboundRecHashes = inboundIdx.LookupInboundRecHashes
 		}
 		opts.IsCredentialRotation = func(recVal, liveVal string) bool {
 			// A live credential copied from the open test's inbound request
