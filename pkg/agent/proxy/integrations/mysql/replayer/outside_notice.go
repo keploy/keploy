@@ -2,13 +2,16 @@ package replayer
 
 import (
 	"bytes"
+	"context"
 	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -188,7 +191,7 @@ func (s *mysqlOutsideSnapshot) buildQueryBuckets() mysqlBucketIndex {
 			if !ok || qp == nil {
 				continue
 			}
-			k := fastSQLStatementIdentity(qp.Query)
+			k := queryIndexKey(fastSQLStatementIdentity(qp.Query))
 			if i > 0 && k == prevKey {
 				continue
 			}
@@ -314,7 +317,7 @@ func (s *mysqlOutsideSnapshot) lookup(kind mysqlOutsideIdxKind, key string, _ *m
 	switch kind {
 	case mysqlOutsideIdxQuery:
 		s.ensureQuery()
-		return s.byQuery.lookup(key)
+		return s.byQuery.lookup(queryIndexKey(key))
 	case mysqlOutsideIdxPrepared:
 		s.ensurePrepared()
 		return s.byPrep.lookup(key)
@@ -573,9 +576,13 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 	pool, ahead, ok := integrations.OutsideTestPool(db, models.MySQL)
 	var snap *mysqlOutsideSnapshot
 	if ok {
-		snap = buildMySQLOutsideSnapshot(pool, ahead, true, func(name string) bool {
-			return integrations.IsOutsidePoolUsed(db, name)
-		})
+		if _, canCheckUsed := db.(integrations.OutsidePoolUsedChecker); canCheckUsed {
+			snap = buildMySQLOutsideSnapshot(pool, ahead, true, func(name string) bool {
+				return integrations.IsOutsidePoolUsed(db, name)
+			})
+		} else {
+			snap = buildMySQLOutsideSnapshot(pool, ahead, false, nil)
+		}
 	}
 	return snap, ok, nil
 }
@@ -697,6 +704,61 @@ func sldExactBytes(mock *models.Mock, live *mysql.PacketBundle) bool {
 		}
 	}
 	return false
+}
+
+// sldAllowsExact verifies that a recorded COM_STMT_SEND_LONG_DATA candidate
+// matches live's ParameterID and Data under exact serving:
+//   - exact ParameterID + bytes match passes immediately (no notice);
+//   - differing ParameterID is always refused;
+//   - learned/configured body noise excuses drift (no notice);
+//   - binary payload (!utf8.Valid on either side, including a UTF-8 chunk split
+//     mid-character) is treated as UNCLEAR (served in recorded order with one
+//     per-set notice, matching S24 and EXECUTE BLOB handling);
+//   - valid UTF-8 diffs delegate to dynamicval: VerdictAppMinted serves without
+//     notice, and any other differing cut chunk is treated as UNCLEAR (served
+//     with one per-set notice) rather than refusing on a partial chunk.
+func sldAllowsExact(ctx context.Context, mock *models.Mock, live *mysql.PacketBundle, gate *strictGate, baseOpts *dynamicval.Options) (allowed bool, needsNotice bool, reason string) {
+	if sldExactBytes(mock, live) {
+		return true, false, ""
+	}
+	if mock == nil || live == nil {
+		return false, false, ""
+	}
+	actSLD, ok := live.Message.(*mysql.StmtSendLongDataPacket)
+	if !ok || actSLD == nil {
+		return false, false, ""
+	}
+	var expSLD *mysql.StmtSendLongDataPacket
+	for _, mr := range mock.Spec.MySQLRequests {
+		if p, ok := mr.Message.(*mysql.StmtSendLongDataPacket); ok && p != nil {
+			expSLD = p
+			break
+		}
+	}
+	if expSLD == nil || expSLD.ParameterID != actSLD.ParameterID {
+		return false, false, ""
+	}
+	if gate != nil && gate.allowsDrift(mock) {
+		return true, false, ""
+	}
+	if !utf8.Valid(expSLD.Data) || !utf8.Valid(actSLD.Data) {
+		return true, true, "binary_long_data"
+	}
+	if baseOpts != nil {
+		opts := *baseOpts
+		opts.RecordedAt = mock.Spec.ReqTimestampMock
+		v, r := evaluateMySQLCompoundOrIdentPair(ctx, "data", string(expSLD.Data), string(actSLD.Data), opts, false)
+		if v == dynamicval.VerdictAppMinted {
+			return true, false, ""
+		}
+		if v == dynamicval.VerdictUnclear {
+			return true, true, r
+		}
+	}
+	// A cut COM_STMT_SEND_LONG_DATA chunk never refuses on its own: serve
+	// with one per-set notice as Unclear (same-ParameterID chunk boundaries
+	// may split values across packets).
+	return true, true, "long_data_chunk_unclear"
 }
 
 type mysqlOutsideNoticeSlot struct{}

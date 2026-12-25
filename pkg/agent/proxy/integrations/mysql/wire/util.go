@@ -96,6 +96,11 @@ type DecodeContext struct {
 	// statement batch, or ran an unparseable USE statement.
 	Database        string
 	DatabaseUnknown bool
+	// Username tracks the connection's authenticated MySQL login user
+	// (initialized from HandshakeResponse41.Username and marked unknown on
+	// COM_CHANGE_USER) so cross-test cold-cache reads stay isolated per user.
+	Username        string
+	UsernameUnknown bool
 	// DestPort holds the destination TCP port of the MySQL server for replay
 	// read-through key scoping (extracted from dst host:port, omitting the
 	// ephemeral pod IP).
@@ -369,6 +374,8 @@ func (d *DecodeContext) UpdateDatabaseFromCommand(req, resp *mysql.PacketBundle)
 	switch msg := req.Message.(type) {
 	case *mysql.ChangeUserPacket, mysql.ChangeUserPacket:
 		d.MarkDatabaseUnknown()
+		d.Username = ""
+		d.UsernameUnknown = true
 	case *mysql.InitDBPacket:
 		if msg != nil {
 			d.Database = strings.TrimSpace(msg.Schema)

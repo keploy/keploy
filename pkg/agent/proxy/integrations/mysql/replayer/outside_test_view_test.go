@@ -226,9 +226,23 @@ func TestMySQLOutsideTestView_Differential1000Sequences(t *testing.T) {
 			t.Logf("in-test mysql diff probe[%d]: released=matched exactInTest=refused (reason: drifted SQL literal or bind param)", i)
 		}
 	}
-	// Probes 3 & 4 are exact matches, probe 9 is unmatchable in both; the other 7 are drifted.
-	if diffs != 7 {
-		t.Fatalf("in-test mysql diffs = %d, want 7 drifted probes refused", diffs)
+	// Probes 3 & 4 are exact matches, probe 9 is unmatchable in both; probes
+	// 0, 1, 2 differ only in fresh UUIDs (VerdictAppMinted); probes 6, 7, 8
+	// differ in hyphenated numbered tokens ('t-old-1..3' vs 't-new-7..9')
+	// which dynamicval classifies as VerdictUnclear (served with one notice);
+	// probe 5 differs in a plain-word business key ('unknown_key') which
+	// dynamicval refuses, plus explicit business-value drift on INSERT/EXECUTE
+	// MUST be refused.
+	if diffs != 1 {
+		t.Fatalf("in-test mysql diffs = %d, want 1 plain-word business-diff probe refused (probe 5 unknown_key)", diffs)
+	}
+	for _, bizProbe := range []mysql.Request{
+		queryReq("INSERT INTO roles (id, name) VALUES ('11111111-1111-1111-1111-111111111111', 'superadmin')"),
+		liveExec("t-1", "superadmin"),
+	} {
+		if _, extOK, _, _ := replayer.MatchForTest(ctx, logger, bizProbe, extIn, extCtx); extOK {
+			t.Fatal("in-test business-value drift must be refused under strict matching")
+		}
 	}
 }
 
@@ -245,7 +259,7 @@ func TestMySQLOutsideTestView_InTestStillRefusesDrift(t *testing.T) {
 
 	ctx := context.WithValue(context.Background(), models.ClientConnectionIDKey, "c1")
 	dctx := &wire.DecodeContext{PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}, StmtIDToQuery: map[uint32]string{}, NextStmtID: 100}
-	_, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('99999999-0000-0000-0000-000000000000', 'admin')"), mm, dctx)
+	_, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('11111111-1111-1111-1111-111111111111', 'superadmin')"), mm, dctx)
 	if err != nil || ok {
 		t.Fatalf("in-test drifted COM_QUERY: ok=%v err=%v, want miss", ok, err)
 	}
@@ -487,7 +501,7 @@ func (d *midCloseMySQLDb) MarkMockAsUsed(m models.Mock) bool {
 func TestMySQLOutsideTestView_MidMatchCloseStaysStrict(t *testing.T) {
 	t0 := diffBase.Add(time.Second)
 	mExact := makeRoleInsertMock("ins-exact", "11111111-1111-1111-1111-111111111111", "admin", t0, 0x0002)
-	mDrift := makeRoleInsertMock("ins-drift", "22222222-2222-2222-2222-222222222222", "admin", t0.Add(time.Millisecond), 0x0002)
+	mDrift := makeRoleInsertMock("ins-drift", "11111111-1111-1111-1111-111111111111", "superadmin", t0.Add(time.Millisecond), 0x0002)
 
 	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
@@ -836,7 +850,7 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 
 			// 3. Non-masked literal changed by 1 byte -> REFUSED.
 			db2, close2 := setup([]*models.Mock{makeMaskedQuery("masked-q2", "acme", redactedTokA, "row-acme")})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT id FROM users WHERE org = 'acmE' AND api_key = '"+liveToken+"'"), db2, dctx)
+			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), queryReq("SELECT id FROM users WHERE org = 'acmf' AND api_key = '"+liveToken+"'"), db2, dctx)
 			close2()
 			if err != nil || ok {
 				t.Fatalf("%s COM_QUERY non-masked 1-byte change: ok=%v err=%v, want refused", mode, ok, err)
@@ -978,7 +992,7 @@ func TestMySQLMaskedLiteralAndParam_ExactAndMockReplay(t *testing.T) {
 
 			// 7. COM_STMT_EXECUTE non-masked param changed by 1 byte -> REFUSED.
 			dbE2, closeE2 := setup([]*models.Mock{prep, makeMaskedExec("masked-e2", "acme", redactedTokA, "exec-acme")})
-			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acmE", liveToken), dbE2, dctx)
+			_, ok, _, err = replayer.MatchForTest(ctx, zap.NewNop(), makeExecPkt("acmf", liveToken), dbE2, dctx)
 			closeE2()
 			if err != nil || ok {
 				t.Fatalf("%s COM_STMT_EXECUTE non-masked 1-byte change: ok=%v err=%v, want refused", mode, ok, err)
@@ -1110,7 +1124,7 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 
 	// Open a test scope: drifted call is now refused.
 	mm.SetScopeMocks([]*models.Mock{t1Mock}, []*models.Mock{boot}, true)
-	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('99999999-9999-9999-9999-999999999999', 'admin')"), mm, dctx); err != nil || ok {
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('11111111-1111-1111-1111-111111111111', 'superadmin')"), mm, dctx); err != nil || ok {
 		t.Fatalf("scoped mock replay inside open scope: ok=%v err=%v, want refused", ok, err)
 	}
 
@@ -1127,7 +1141,7 @@ func TestMySQLOutsideTestPool_ScopedMockReplayStartupAndUnscopedStrict(t *testin
 	boot2 := makeRoleInsertMock("boot-mig-2", "2026-01-01T00:00:00Z", "001", t0, 0x0002)
 	mmUnscoped.SetMocksWithWindow(nil, []*models.Mock{boot2}, models.BaseTime, time.Now().Add(time.Hour))
 	mmUnscoped.SetExactMatching(true)
-	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:00:00Z', '001')"), mmUnscoped, dctx); err != nil || ok {
+	if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), queryReq("INSERT INTO roles (id, name) VALUES ('2026-12-24T09:00:00Z', '002')"), mmUnscoped, dctx); err != nil || ok {
 		t.Fatalf("unscoped mock replay: ok=%v err=%v, want refused", ok, err)
 	}
 }
