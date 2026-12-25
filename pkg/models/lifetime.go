@@ -155,7 +155,8 @@ func (c ConsumeMode) String() string {
 //     under lax. Gated off when KEPLOY_STRICT_MOCK_WINDOW is set to an
 //     enabling value so strict containment stays intact. Does NOT
 //     increment legacyKindFallbackFires (the counter measures pre-tag
-//     recordings, not tagged-but-lax-promoted ones).
+//     recordings, not tagged-but-lax-promoted ones). A MySQL data mock
+//     keeps LifetimePerTest instead (laxFallbackKeepsPerTest, #4818).
 //  6. Anything else                            → LifetimePerTest
 //
 // The kind-fallback preserves behaviour for recordings produced before
@@ -425,7 +426,7 @@ func (m *Mock) deriveLifetimeOf(count, fallback bool) {
 	// kind-based session fallback for any non-canonical tag when
 	// the kind is in the implicit-session list. Strict mode takes
 	// the narrow path above and returns before reaching here.
-	if fallback && !laxKindFallbackDisabled() && kindsWithImplicitSessionLifetime(m.Kind) {
+	if fallback && !laxKindFallbackDisabled() && kindsWithImplicitSessionLifetime(m.Kind) && !laxFallbackKeepsPerTest(m) {
 		m.TestModeInfo.Lifetime = LifetimeSession
 		// Same rationale as the untagged branch above: a non-canonical tag on a
 		// data-plane kind under lax mode is still a data mock whose repeated
@@ -436,6 +437,31 @@ func (m *Mock) deriveLifetimeOf(count, fallback bool) {
 		return
 	}
 	m.TestModeInfo.Lifetime = LifetimePerTest
+}
+
+// laxFallbackKeepsPerTest reports whether m keeps the per-test lifetime the
+// tag switch left it, instead of being promoted to the session pool by the lax
+// kind fallback (rule 5). It is true for MySQL data mocks: session mocks are
+// resident for the whole replay (they travel in the stream's unfiltered
+// section), so promoting every legacy result set there makes the agent's
+// memory grow with the length of the recording, and a long one can OOM it
+// before the app starts (#4818). As per-test mocks, they are parked on the
+// agent's on-disk store and loaded for their own test window.
+//
+// What is safe to reuse is decided before this: an input-independent command
+// (COM_PING, COM_STATISTICS, COM_DEBUG, COM_RESET_CONNECTION) is session, a
+// prepared statement's lifecycle is its connection's, and a config/connection
+// tag returned at the switch above. An untagged mock takes rule 4 first and
+// keeps the older fallback, so recordings made before the tag convention
+// derive as they did.
+//
+// HTTP and HTTP/2 data mocks are not demoted here: HTTP's large response
+// bodies already spill out of the resident pool (DiskMocks), and HTTP/2's
+// matcher lives outside this repository and reads only the session tier, so a
+// per-test HTTP/2 mock would be unreachable until that matcher reads the
+// per-test tier first.
+func laxFallbackKeepsPerTest(m *Mock) bool {
+	return m.Kind == MySQL
 }
 
 // kindSupportsCursor reports whether a data-plane kind's repeated identical

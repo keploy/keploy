@@ -57,22 +57,26 @@ func TestDeriveLifetimeTakesTheStatedLifetime(t *testing.T) {
 		})
 	}
 
-	// Without the key, the same mocks derive as they always did: reusable
-	// under the lax fallback (KEPLOY_STRICT_MOCK_WINDOW not enabling, the
-	// default), per-test with it enabled.
+	// Without the key, the same mocks derive as they always did, except a
+	// MySQL data mock: reusable under the lax fallback
+	// (KEPLOY_STRICT_MOCK_WINDOW not enabling, the default) for HTTP,
+	// per-test with it enabled, and per-test for MySQL in both (#4818).
 	legacy := LifetimeSession
 	if laxKindFallbackDisabled() {
 		legacy = LifetimePerTest
 	}
-	for _, m := range []*Mock{
-		{Kind: HTTP, Spec: MockSpec{Metadata: map[string]string{"type": string(HTTPClient)}}},
-		{Kind: MySQL, Spec: MockSpec{Metadata: map[string]string{"type": "mocks", "connID": "c1"}}},
+	for _, tc := range []struct {
+		m    *Mock
+		want Lifetime
+	}{
+		{&Mock{Kind: HTTP, Spec: MockSpec{Metadata: map[string]string{"type": string(HTTPClient)}}}, legacy},
+		{&Mock{Kind: MySQL, Spec: MockSpec{Metadata: map[string]string{"type": "mocks", "connID": "c1"}}}, LifetimePerTest},
 		// An unknown value is no statement: the mock derives as one without it.
-		stated(HTTP, string(HTTPClient), "someday", ""),
+		{stated(HTTP, string(HTTPClient), "someday", ""), legacy},
 	} {
-		m.DeriveLifetime()
-		if m.TestModeInfo.Lifetime != legacy {
-			t.Fatalf("%s %v without a stated lifetime derived %v, want %v as before", m.Kind, m.Spec.Metadata, m.TestModeInfo.Lifetime, legacy)
+		tc.m.DeriveLifetime()
+		if tc.m.TestModeInfo.Lifetime != tc.want {
+			t.Fatalf("%s %v without a stated lifetime derived %v, want %v", tc.m.Kind, tc.m.Spec.Metadata, tc.m.TestModeInfo.Lifetime, tc.want)
 		}
 	}
 
@@ -199,10 +203,10 @@ func TestALegacyPreparedStatementLifecycleIsItsConnections(t *testing.T) {
 			prev := laxKindFallbackDisabledCache
 			laxKindFallbackDisabledCache = strict
 			t.Cleanup(func() { laxKindFallbackDisabledCache = prev })
+			// A tagged MySQL data mock is per-test in both modes since
+			// #4818: the lax fallback no longer promotes it to the
+			// resident session pool.
 			data := LifetimePerTest
-			if !strict {
-				data = LifetimeSession // the lax kind fallback, as before
-			}
 			two := mysqlMock("mocks", "COM_STMT_PREPARE", "c1", "")
 			two.Spec.MySQLRequests = append(two.Spec.MySQLRequests, two.Spec.MySQLRequests[0])
 			for _, tc := range []struct {
