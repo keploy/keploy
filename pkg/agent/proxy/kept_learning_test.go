@@ -442,8 +442,9 @@ func TestAConsumeCarriesItsClockReadsAndSaysWhenTheyComeAfterTheLearnStep(t *tes
 		mm := stagedManager(t, nil, []*models.Mock{beatMock("beat")})
 		mm.ServeExactPool("-", []string{"beat"})
 		file(mm, map[string]models.ClockOffset{"body.at": plain})
-		if got := state(mm).Clocks; got != nil {
-			t.Fatalf("switch off: the consume carries clock reads %+v", got)
+		want := map[string]models.ClockOffset{"body.at": plain}
+		if got := state(mm).Clocks; !reflect.DeepEqual(got, want) {
+			t.Fatalf("default exact matching: the consume carries clock reads %+v, want %+v", got, want)
 		}
 	})
 	for _, order := range [][]models.ClockOffset{{plain, ttl}, {ttl, plain}} {

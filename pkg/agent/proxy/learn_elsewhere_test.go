@@ -172,7 +172,7 @@ func TestLearnElsewhereIsOffOutsideTheLearnStep(t *testing.T) {
 	equalNames(t, "precondition: the candidates once the set's background is named", mm.LearnElsewhereCandidates(models.HTTP, nil), "other")
 	t.Setenv(provenswitch.Env, "")
 	mm.SetPairing(true)
-	off("the switch off")
+	equalNames(t, "with KEPLOY_PROVEN unset under default exact matching", mm.LearnElsewhereCandidates(models.HTTP, nil), "other")
 	if got := mm.LearnedElsewhere(); len(got) != 0 {
 		t.Fatalf("learning kept outside the learn step: %v", learnedNames(got))
 	}

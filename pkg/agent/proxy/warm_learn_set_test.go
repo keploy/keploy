@@ -102,7 +102,7 @@ func TestAStagedSetIsReadForTheLearnStepInRecordsFullRoundAlone(t *testing.T) {
 		{"proven switch off", func(t *testing.T, r *warmRow) {
 			r.mm.SetPairing(true)
 			t.Setenv(provenswitch.Env, "")
-		}, false},
+		}, true},
 		{"not record's full round", func(t *testing.T, r *warmRow) { r.mm.SetPairing(false) }, false},
 		{"the set's learn step ended", func(t *testing.T, r *warmRow) {
 			r.mm.SetPairing(true)

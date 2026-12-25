@@ -164,8 +164,8 @@ func TestMockBeginsTheSetsVariablesUnderTheSwitch(t *testing.T) {
 		mm.Variables().BindAll(mm.Variables().Gen(), []models.VariableBinding{{Name: "session", Value: "S", Recorded: "s-1", Mock: "boot"}})
 		mm.StartVariables(nil)
 		_, kept := mm.Variables().Lookup("session")
-		if kept != on {
-			t.Fatalf("switch on %v: the start-up's binding is in the first test: %v", on, kept)
+		if !kept {
+			t.Fatalf("switch on %v: the start-up's binding is in the first test: %v; want true under default exact matching", on, kept)
 		}
 		if err := p.Mock(ctx, models.OutgoingOptions{Mocking: true, StartsTestSet: true}); err != nil {
 			t.Fatal(err)

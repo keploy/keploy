@@ -114,7 +114,7 @@ func TestLoadDestinations_KeepsTheFirstMockOfEachDestination(t *testing.T) {
 		on   string
 		want []string
 	}{
-		{"0", []string{"a-first", "b"}},
+		{"0", []string{"no-address", "a-first", "b"}},
 		{"1", []string{"no-address", "a-first", "b"}},
 	} {
 		t.Run("KEPLOY_PROVEN="+c.on, func(t *testing.T) {

@@ -1167,12 +1167,6 @@ func TestATestsOwnRecordingsAnswerInRecordOrderThenTheWorkerScope(t *testing.T) 
 				mm.ServeExactPool("k", nil)
 				mm.ServeExactWorker([]string{"s0", "s1"})
 				mm.ServeExactTest("A", []*models.Mock{own})
-				if pass.sw == "" {
-					if got := asks(mm, 4); !reflect.DeepEqual(got, []string{"mine", "false", "true", miss}) {
-						t.Fatalf("test A answered %v; want its own, then the worker scope's by placement, then nothing", got)
-					}
-					return
-				}
 				if got := asks(mm, 3); !reflect.DeepEqual(got, []string{"mine", miss, miss}) {
 					t.Fatalf("test A answered %v; want its own, then nothing: each call after it is one more than the test recorded", got)
 				}
