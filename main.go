@@ -30,7 +30,7 @@ import (
 	"go.keploy.io/server/v3/utils/log"
 	"go.uber.org/zap"
 
-	_ "net/http/pprof"
+	nethttppprof "net/http/pprof"
 	"runtime/pprof"
 
 	// Mozilla's root list, which pkg/agent/proxy/tls already links, as Go's
@@ -48,6 +48,35 @@ var version string
 var dsn string
 var apiServerURI = "http://localhost:8083"
 var gitHubClientID = "Iv23liFBvIVhL29i9BAp"
+
+// newPprofServer builds the PPROF_PORT server on a dedicated mux with
+// header/idle timeouts, instead of http.Serve(ln, nil) on the process-wide
+// DefaultServeMux with no timeouts (Slowloris-exposed). The routes mirror
+// net/http/pprof's own registrations (its init() still runs, but only this
+// mux is ever served on the pprof port). No Read/WriteTimeout: a
+// /debug/pprof/profile request legitimately runs for its full seconds
+// window, the same reason pkg/agent/routes sets none. Mirrors
+// newAgentHTTPServer's bounds in pkg/agent/routes/server.go.
+func newPprofServer() *http.Server {
+	mux := http.NewServeMux()
+	// GET-only patterns, mirroring net/http/pprof's own registrations:
+	// without the method prefix a POST would reach the handlers (and
+	// start a CPU profile) where the standard mux dispatch rejects it.
+	mux.HandleFunc("GET /debug/pprof/", nethttppprof.Index)
+	mux.HandleFunc("GET /debug/pprof/cmdline", nethttppprof.Cmdline)
+	mux.HandleFunc("GET /debug/pprof/profile", nethttppprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/symbol", nethttppprof.Symbol)
+	mux.HandleFunc("GET /debug/pprof/trace", nethttppprof.Trace)
+	for _, profile := range pprof.Profiles() {
+		mux.Handle("GET /debug/pprof/"+profile.Name(), nethttppprof.Handler(profile.Name()))
+	}
+	return &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       5 * time.Minute,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
 
 func main() {
 	// Load this process's TLS roots before anything can change what
@@ -164,7 +193,7 @@ func start(ctx context.Context) {
 				return
 			}
 			logger.Info("pprof server starting", zap.String("addr", ln.Addr().String()))
-			if err := http.Serve(ln, nil); err != nil {
+			if err := newPprofServer().Serve(ln); err != nil {
 				logger.Error("pprof server failed", zap.String("port", pprofPort), zap.Error(err))
 			}
 		}()
