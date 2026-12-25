@@ -16,6 +16,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
 )
 
 // DynamicValKnownProvider is an optional MockMemDb capability supplying known
@@ -36,6 +37,30 @@ type DynamicValKnownProvider interface {
 // changing (Rule 3).
 type DynamicValObservedChangingProvider interface {
 	DynamicValObservedChanging(fieldName string) bool
+}
+
+// DynamicValLoggerProvider is an optional MockMemDb capability supplying the
+// host proxy's *zap.Logger so set-level origin index notices (e.g. when a work
+// limit disables generated-phrase indexing) reach the real proxy logger instead
+// of relying on zap.L().
+type DynamicValLoggerProvider interface {
+	DynamicValLogger() *zap.Logger
+}
+
+func resolveOriginLogger(db MockMemDb) *zap.Logger {
+	if lp, ok := db.(DynamicValLoggerProvider); ok {
+		if l := lp.DynamicValLogger(); l != nil {
+			return l
+		}
+	}
+	if root := unwrapRootMockMemDb(db); root != nil && root != db {
+		if lp, ok := root.(DynamicValLoggerProvider); ok {
+			if l := lp.DynamicValLogger(); l != nil {
+				return l
+			}
+		}
+	}
+	return zap.L()
 }
 
 type dynamicValCacheSlot struct{}
@@ -333,14 +358,15 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 	}
 
 	if inboundIdx != nil {
+		opts.PhraseScopeOwner = inboundIdx
 		opts.IsKnownValue = func(v string) bool {
 			return inboundIdx.FromOutside(v) || setIdx.FromOutside(v)
 		}
 		opts.IsKnownWordOrPhrase = func(v string) bool {
-			return inboundIdx.HasOutsideWordOrPhrase(v) || setIdx.HasOutsideWordOrPhrase(v)
+			return inboundIdx.HasOutsideWordOrPhrase(v) || setIdx.HasOutsideWordOrPhraseAt(v, recordedAt)
 		}
 		opts.AnyKnownWordOrPhraseIn = func(hashes []uint64) bool {
-			return inboundIdx.AnyOutsideWordOrPhraseIn(hashes) || setIdx.AnyOutsideWordOrPhraseIn(hashes)
+			return inboundIdx.AnyOutsideWordOrPhraseIn(hashes) || setIdx.AnyOutsideWordOrPhraseInAt(hashes, recordedAt)
 		}
 		if inboundIdx.HasInboundFieldValues() {
 			opts.IsInboundFieldValue = inboundIdx.HasInboundFieldValue
@@ -361,13 +387,55 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		}
 	} else {
 		opts.IsKnownValue = setIdx.FromOutside
-		opts.IsKnownWordOrPhrase = setIdx.HasOutsideWordOrPhrase
-		opts.AnyKnownWordOrPhraseIn = setIdx.AnyOutsideWordOrPhraseIn
+		// No inbound index (e.g. keploy mock replay or pool serving with no
+		// open test): leave IsKnownWordOrPhrase and AnyKnownWordOrPhraseIn nil
+		// so generated-phrase promotion fails closed whenever there is no
+		// inbound request index. Set-wide PrepareGeneratedPhraseColumn callers
+		// use DynamicValSetPhraseOptions explicitly.
 		opts.IsCredentialRotation = setIdx.SameTokenAnswerOrigin
 	}
 	opts.IsKnownRecordedValue = setIdx.InRecordedSet
 	opts.IsKnownRecordedPhrase = setIdx.HasRecordedPhrase
 	opts.WasAnsweredBefore = setIdx.AnsweredBefore
+	return opts
+}
+
+// DynamicValSetPhraseOptions builds set-wide dynamicval.Options exclusively
+// for PrepareGeneratedPhraseColumn (prior to per-test ForTest specialization
+// with DynamicValOptions). It checks recorded answers started at or before at
+// (failing closed when at is zero, any answer is untimed, the set index is
+// incomplete, or any mock body was skipped). Callers MUST specialize the
+// prepared column per open test with DynamicValOptions (which requires an
+// inbound request index) before judging live writes.
+func DynamicValSetPhraseOptions(db MockMemDb, fieldName string, at time.Time) dynamicval.Options {
+	opts := dynamicval.Options{
+		FieldName:         fieldName,
+		RecordedAt:        at,
+		Now:               AppClockNow(db, time.Now()),
+		SetWidePhraseOnly: true,
+	}
+	if db == nil {
+		opts.IndexIncomplete = true
+		return opts
+	}
+	res, _, _, okExact := dynamicValOriginState(db)
+	if len(res.skippedBodies) > 0 {
+		opts.SkippedBodies = res.skippedBodies
+	}
+	if !okExact || res.incomplete || res.known == nil || len(res.skippedBodies) > 0 {
+		opts.IndexIncomplete = true
+		return opts
+	}
+	setIdx := res.known
+	opts.IsKnownValue = setIdx.FromOutside
+	opts.IsKnownRecordedValue = setIdx.InRecordedSet
+	opts.IsKnownRecordedPhrase = setIdx.HasRecordedPhrase
+	opts.IsKnownWordOrPhrase = func(v string) bool {
+		return setIdx.HasOutsideWordOrPhraseAt(v, at)
+	}
+	opts.AnyKnownWordOrPhraseIn = func(hashes []uint64) bool {
+		return setIdx.AnyOutsideWordOrPhraseInAt(hashes, at)
+	}
 	return opts
 }
 
@@ -416,10 +484,12 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 	reqScratch := dynamicval.NewKnownSet()
 	respScratch := dynamicval.NewKnownSet()
 	var (
-		loadErr         error
-		seq             int64
-		skippedBodies   []string
-		skippedOverflow int
+		loadErr              error
+		seq                  int64
+		skippedBodies        []string
+		skippedOverflow      int
+		firstPhraseCutMock   string
+		firstPhraseCutReason string
 	)
 	whole, err := RangeAllRecordedSet(db, func(visitName string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
@@ -443,27 +513,38 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 			}
 			seq++
 			reqOrd, respOrd := mockOriginOrders(m, seq)
+			name := m.Name
+			if name == "" {
+				name = visitName
+			}
+			if name == "" {
+				name = "(unnamed)"
+			}
 			if bodySkipped := indexMockOriginSplit(reqScratch, respScratch, m); bodySkipped {
-				name := m.Name
-				if name == "" {
-					name = visitName
-				}
-				if name == "" {
-					name = "(unnamed)"
-				}
 				if len(skippedBodies) < maxSkippedBodyNames {
 					skippedBodies = append(skippedBodies, name)
 				} else {
 					skippedOverflow++
 				}
+				ks.MarkPhraseCut("skipped or undecodable body")
+				if firstPhraseCutMock == "" {
+					firstPhraseCutMock = name
+					firstPhraseCutReason = "skipped or undecodable body"
+				}
 			}
 			ks.MergeMockOriginAtStream(reqScratch, respScratch, reqOrd, respOrd, isStreamingAnswerMock(m))
-			if reqScratch.Len() > maxScratchKnownSetLen {
+			if firstPhraseCutMock == "" {
+				if cutReason := ks.PhraseCutReason(); cutReason != "" {
+					firstPhraseCutMock = name
+					firstPhraseCutReason = cutReason
+				}
+			}
+			if reqScratch.Len()+reqScratch.PhraseLen() > maxScratchKnownSetLen {
 				reqScratch = dynamicval.NewKnownSet()
 			} else {
 				reqScratch.Reset()
 			}
-			if respScratch.Len() > maxScratchKnownSetLen {
+			if respScratch.Len()+respScratch.PhraseLen() > maxScratchKnownSetLen {
 				respScratch = dynamicval.NewKnownSet()
 			} else {
 				respScratch.Reset()
@@ -473,6 +554,12 @@ func buildOriginIndex(db MockMemDb) originBuildResult {
 	})
 	if err != nil || loadErr != nil || !whole {
 		return originBuildResult{incomplete: true}
+	}
+	if firstPhraseCutReason != "" {
+		resolveOriginLogger(db).Info("generated phrase index disabled for test set due to indexing limit",
+			zap.String("mock", firstPhraseCutMock),
+			zap.String("reason", firstPhraseCutReason),
+		)
 	}
 	ks.Freeze()
 	if skippedOverflow > 0 {
@@ -805,8 +892,7 @@ func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPR
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalar(v)
-		ks.AddAnswerTokensFromText(v)
+		ks.AddAnswerScalarAndTokens(v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for _, chunk := range resp.StreamBody {
@@ -859,8 +945,7 @@ func indexHTTP2Request(ks *dynamicval.KnownSet, req *models.HTTP2Req) {
 		ks.AddRequestScalar(req.Authority)
 	}
 	for _, v := range req.Headers {
-		ks.AddRequestScalar(v)
-		ks.AddRequestTokensFromText(v)
+		ks.AddRequestScalarAndTokens(v)
 	}
 	if req.Body != "" {
 		ks.AddRequestTokensFromText(req.Body)
@@ -872,16 +957,14 @@ func indexHTTP2Response(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalar(v)
-		ks.AddAnswerTokensFromText(v)
+		ks.AddAnswerScalarAndTokens(v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalar(v)
-		ks.AddAnswerTokensFromText(v)
+		ks.AddAnswerScalarAndTokens(v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	if resp.Body != "" {
@@ -892,12 +975,10 @@ func indexHTTP2Response(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP
 
 func indexGRPCRequest(ks *dynamicval.KnownSet, req *models.GrpcReq) {
 	for _, v := range req.Headers.PseudoHeaders {
-		ks.AddRequestScalar(v)
-		ks.AddRequestTokensFromText(v)
+		ks.AddRequestScalarAndTokens(v)
 	}
 	for _, v := range req.Headers.OrdinaryHeaders {
-		ks.AddRequestScalar(v)
-		ks.AddRequestTokensFromText(v)
+		ks.AddRequestScalarAndTokens(v)
 	}
 	if req.Body.DecodedData != "" {
 		ks.AddRequestTokensFromText(req.Body.DecodedData)
@@ -914,32 +995,28 @@ func indexGRPCResponse(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcR
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalar(v)
-		ks.AddAnswerTokensFromText(v)
+		ks.AddAnswerScalarAndTokens(v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Headers.OrdinaryHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalar(v)
-		ks.AddAnswerTokensFromText(v)
+		ks.AddAnswerScalarAndTokens(v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers.PseudoHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalar(v)
-		ks.AddAnswerTokensFromText(v)
+		ks.AddAnswerScalarAndTokens(v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	for k, v := range resp.Trailers.OrdinaryHeaders {
 		if isTimeResponseHeader(k) {
 			continue
 		}
-		ks.AddAnswerScalar(v)
-		ks.AddAnswerTokensFromText(v)
+		ks.AddAnswerScalarAndTokens(v)
 		indexResponseHeaderToken(ks, epKey, k, v)
 	}
 	if resp.Body.DecodedData != "" {
@@ -1329,8 +1406,7 @@ func indexPostgresV3(reqKS, respKS *dynamicval.KnownSet, pg3 *models.PostgresV3S
 	}
 	if s := pg3.Session; s != nil {
 		for _, v := range s.ParameterStatus {
-			respKS.AddAnswerScalar(v)
-			respKS.AddAnswerTokensFromText(v)
+			respKS.AddAnswerScalarAndTokens(v)
 		}
 	}
 }
@@ -1346,11 +1422,9 @@ func indexAnyDecoded(ks *dynamicval.KnownSet, v interface{}, isAnswer bool, dept
 			return
 		}
 		if isAnswer {
-			ks.AddAnswerScalar(s)
-			ks.AddAnswerTokensFromText(s)
+			ks.AddAnswerScalarAndTokens(s)
 		} else {
-			ks.AddRequestScalar(s)
-			ks.AddRequestTokensFromText(s)
+			ks.AddRequestScalarAndTokens(s)
 		}
 	}
 	switch x := v.(type) {

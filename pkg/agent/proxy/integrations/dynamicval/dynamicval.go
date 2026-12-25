@@ -275,6 +275,17 @@ type Options struct {
 	// Unicode-lowercased phrase/word digest in sortedHashes belongs to the
 	// open test's inbound request or an earlier non-echoed answer.
 	AnyKnownWordOrPhraseIn func(sortedHashes []uint64) bool
+
+	// SetWidePhraseOnly marks options built exclusively for set-wide
+	// PrepareGeneratedPhraseColumn (e.g. DynamicValSetPhraseOptions, which
+	// carries no open test's inbound request). MatchGeneratedPhraseColumnVerdict,
+	// ForTest, and MatchLive always fail closed when SetWidePhraseOnly is true.
+	SetWidePhraseOnly bool
+
+	// PhraseScopeOwner identifies the open test's inbound origin index (set by
+	// DynamicValOptions when an inbound index is present) so MatchLive detects
+	// a column specialized for another test and re-checks recorded phrases.
+	PhraseScopeOwner any
 }
 
 type inboundPairMatchKind uint8
