@@ -1791,6 +1791,9 @@ func TestSelectedOverlap_SpanningUnfinishedWithLateFinished_BorrowExact(t *testi
 		if slices.Contains(cands, "mock-span") {
 			t.Fatalf("test-1001 must NOT borrow unfinished test-span recording mock-span: len=%d", len(cands))
 		}
+		if slices.Contains(cands, "mock-500") {
+			t.Fatalf("test-1001 must NOT borrow non-overlapping earlier unfinished test-500 recording mock-500: len=%d", len(cands))
+		}
 		if slices.Contains(cands, "mock-2500") {
 			t.Fatalf("test-1001 must NOT borrow unfinished test-2500 recording mock-2500: len=%d", len(cands))
 		}
@@ -2402,4 +2405,312 @@ func TestSelectedOverlap_PreWindowExactGroupNotSuppressedByInWindow(t *testing.T
 			t.Fatalf("inner-C must still receive outer-O pre-window mock-c0-pre-1 beside mock-c0-in-2 and boundary mock-c1-edge-1, got %v", cands)
 		}
 	})
+}
+
+// TestSelectedOverlap_InWindowSoftForcedBeforePreWindow reproduces the
+// interaction where an inner test's in-window recording r2 is soft-picked by
+// Step 2a answer evidence for an unfinished outer test O that also recorded an
+// earlier pre-window call r0 of the same exact group. In-window soft-forced r2
+// must always rank strictly ahead of outer-O's pre-window r0 so inner C gets
+// [r1, r2, r0] (or [r1, r2] on SQL) instead of [r1, r0, r2].
+func TestSelectedOverlap_InWindowSoftForcedBeforePreWindow(t *testing.T) {
+	base := time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	// Pair 1 (0..100ms) and Pair 2 (200..300ms) provide the two agreeing tests
+	// required by Step 2a answer-place evidence: GET /wallet/events returns
+	// the balance produced by r2 while POST /wallet/spend returns {"ok":true}.
+	tcO1 := tmplCase(1, "127.0.0.1:8080", http.MethodGet, "/wallet/events", nil, "", recorded(200, nil, `{"balance":"80.00"}`, nil))
+	tcO1.Name = "outer-O1"
+	tcO1.HTTPReq.Timestamp, tcO1.HTTPResp.Timestamp = ms(0), ms(100)
+
+	tcC1 := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/wallet/spend", nil, `{"amt":40}`, recorded(200, nil, `{"ok":true}`, nil))
+	tcC1.Name = "inner-C1"
+	tcC1.HTTPReq.Timestamp, tcC1.HTTPResp.Timestamp = ms(40), ms(80)
+
+	tcO2 := tmplCase(3, "127.0.0.1:8080", http.MethodGet, "/wallet/events", nil, "", recorded(200, nil, `{"balance":"55.50"}`, nil))
+	tcO2.Name = "outer-O2"
+	tcO2.HTTPReq.Timestamp, tcO2.HTTPResp.Timestamp = ms(200), ms(300)
+
+	tcC2 := tmplCase(4, "127.0.0.1:8080", http.MethodPost, "/wallet/spend", nil, `{"amt":24.5}`, recorded(200, nil, `{"ok":true}`, nil))
+	tcC2.Name = "inner-C2"
+	tcC2.HTTPReq.Timestamp, tcC2.HTTPResp.Timestamp = ms(240), ms(280)
+
+	r0a := recordedHTTPPostMock("r0-a", "wallet.local", "/balance", `{"id":7}`, `{"balance":"120.00"}`, ms(5))
+	r1a := recordedHTTPPostMock("r1-a", "wallet.local", "/balance", `{"id":7}`, `{"balance":"120.00"}`, ms(45))
+	r2a := recordedHTTPPostMock("r2-a", "wallet.local", "/balance", `{"id":7}`, `{"balance":"80.00"}`, ms(60))
+
+	r0b := recordedHTTPPostMock("r0-b", "wallet.local", "/balance", `{"id":7}`, `{"balance":"80.00"}`, ms(205))
+	r1b := recordedHTTPPostMock("r1-b", "wallet.local", "/balance", `{"id":7}`, `{"balance":"80.00"}`, ms(245))
+	r2b := recordedHTTPPostMock("r2-b", "wallet.local", "/balance", `{"id":7}`, `{"balance":"55.50"}`, ms(260))
+
+	cases := []*models.TestCase{tcO1, tcC1, tcO2, tcC2}
+	mocks := []*models.Mock{r0a, r1a, r2a, r0b, r1b, r2b}
+
+	r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+	wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+	p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+	r.exact = p
+	r.planOverlapCandidates("test-set-0", cases, nil, true, mocks, nil)
+
+	op := p.overlap
+	op.ensureWinIndex()
+	op.ensureMockIndex()
+	r2aIdx := int(op.mockIdxByName["r2-a"])
+	if got := op.forcedOwnerOf(r2aIdx); got != op.winIdxByTest["outer-O1"] || !op.isForcedSoft(r2aIdx) {
+		t.Fatalf("expected Step 2a soft pick r2-a -> outer-O1, got owner=%d soft=%v", got, op.isForcedSoft(r2aIdx))
+	}
+
+	p.noteOverlapBegin("inner-C1")
+	cands := p.overlapCandidatesFor("inner-C1")
+	want := []string{"r1-a", "r2-a", "r0-a"}
+	if !slices.Equal(cands, want) {
+		t.Fatalf("inner-C1 candidates = %v, want exact %v (in-window soft-forced r2-a must precede pre-window r0-a)", cands, want)
+	}
+}
+
+// TestSelectedOverlap_PreWindowNoUnselectedLeakAndLinearReverseScale verifies
+// that pre-window exact-group lending:
+//  1. never leaks an unselected non-overlapping earlier partner's recording
+//     (unsel-A [10,50] nested under selected outer-O [0,1000] into inner-C [500,600]),
+//  2. stays O(N) with zero unselected leaks on half-selected Scale5000, and
+//  3. stays O(N) (never O(N^2)) on reverse-order Scale5000.
+func TestSelectedOverlap_PreWindowNoUnselectedLeakAndLinearReverseScale(t *testing.T) {
+	base := time.Date(2026, 12, 26, 2, 10, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	t.Run("unselected_earlier_partner_never_leaks", func(t *testing.T) {
+		tcO := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/outer", nil, "", recorded(200, nil, "ok", nil))
+		tcO.Name = "outer-O"
+		tcO.HTTPReq.Timestamp, tcO.HTTPResp.Timestamp = ms(0), ms(1000)
+
+		tcU := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/unsel", nil, "", recorded(200, nil, "ok", nil))
+		tcU.Name = "unsel-A"
+		tcU.HTTPReq.Timestamp, tcU.HTTPResp.Timestamp = ms(10), ms(50)
+
+		tcC := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/inner", nil, "", recorded(200, nil, "ok", nil))
+		tcC.Name = "inner-C"
+		tcC.HTTPReq.Timestamp, tcC.HTTPResp.Timestamp = ms(500), ms(600)
+
+		mU := recordedHTTPPostMock("mock-A", "svc.local", "/marks", `{"at":1}`, `{"value":"A"}`, ms(20))
+		mC := recordedHTTPPostMock("mock-C", "svc.local", "/marks", `{"at":1}`, `{"value":"C"}`, ms(550))
+
+		cases := []*models.TestCase{tcO, tcU, tcC}
+		mocks := []*models.Mock{mU, mC}
+
+		cfg := &config.Config{}
+		cfg.Test.SelectedTests = map[string][]string{"test-set-0": {"outer-O", "inner-C"}}
+
+		r := &Replayer{logger: zap.NewNop(), config: cfg, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidates("test-set-0", cases, nil, true, mocks, nil)
+
+		p.noteOverlapBegin("inner-C")
+		cands := p.overlapCandidatesFor("inner-C")
+		if slices.Contains(cands, "mock-A") {
+			t.Fatalf("inner-C leaked unselected earlier partner mock-A: %v", cands)
+		}
+		if !slices.Contains(cands, "mock-C") {
+			t.Fatalf("inner-C missing own mock-C: %v", cands)
+		}
+	})
+
+	t.Run("half_selected_and_reverse_scale5000_linear", func(t *testing.T) {
+		const nShort = 5000
+		cases := make([]*models.TestCase, 0, nShort+1)
+		mocks := make([]*models.Mock, 0, nShort+1)
+
+		tcSpan := tmplCase(0, "127.0.0.1:8080", http.MethodPost, "/span", nil, "", recorded(200, nil, "ok", nil))
+		tcSpan.Name = "test-span"
+		tcSpan.HTTPReq.Timestamp = base
+		tcSpan.HTTPResp.Timestamp = base.Add(10_000 * time.Millisecond)
+		cases = append(cases, tcSpan)
+		mocks = append(mocks, recordedHTTPPostMock("mock-span", "audit.local", "/track", `{"event":"click"}`, `{"ok":true}`, base.Add(1*time.Millisecond)))
+
+		selHalf := make([]string, 0, nShort/2+1)
+		selHalf = append(selHalf, "test-span")
+		for i := 0; i < nShort; i++ {
+			start := base.Add(time.Duration(i*2) * time.Millisecond)
+			end := start.Add(10 * time.Millisecond)
+			tc := tmplCase(i+1, "127.0.0.1:8080", http.MethodPost, "/req", nil, "", recorded(200, nil, "ok", nil))
+			tc.Name = fmt.Sprintf("test-%d", i+1)
+			tc.HTTPReq.Timestamp, tc.HTTPResp.Timestamp = start, end
+			cases = append(cases, tc)
+			mocks = append(mocks, recordedHTTPPostMock(fmt.Sprintf("mock-%d", i+1), "audit.local", "/track", `{"event":"click"}`, `{"ok":true}`, start.Add(5*time.Millisecond)))
+			if i+1 > nShort/2 {
+				selHalf = append(selHalf, tc.Name)
+			}
+		}
+
+		// 1. Half-selected: test-1..test-2500 unselected; test-3000 must not
+		// leak unselected mocks or blow up.
+		cfgHalf := &config.Config{}
+		cfgHalf.Test.SelectedTests = map[string][]string{"scale-half": selHalf}
+		rHalf := &Replayer{logger: zap.NewNop(), config: cfgHalf, instrumentation: servesConcurrent(true)}
+		wmH, workerH, _ := rHalf.windowOwnershipOf("scale-half", cases, "no-mappings", nil, mocks, nil)
+		pH := newExactPlanWithExcluded(wmH, workerH, nil, mocks, nil)
+		rHalf.exact = pH
+		rHalf.planOverlapCandidates("scale-half", cases, nil, true, mocks, nil)
+		pH.noteOverlapBegin("test-3000")
+		cands3000 := pH.overlapCandidatesFor("test-3000")
+		if len(cands3000) > 20 {
+			t.Fatalf("half-selected test-3000 returned %d candidates (quadratic leak), want <= 20", len(cands3000))
+		}
+		if slices.Contains(cands3000, "mock-500") || slices.Contains(cands3000, "mock-1500") {
+			t.Fatalf("half-selected test-3000 leaked unselected mocks: %v", cands3000)
+		}
+
+		// 2. Full run in reverse order (test-5000 down to test-1): total
+		// candidates across all 5000 tests must stay linear O(N), not O(N^2).
+		rRev := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wmR, workerR, _ := rRev.windowOwnershipOf("scale-rev", cases, "no-mappings", nil, mocks, nil)
+		pR := newExactPlanWithExcluded(wmR, workerR, nil, mocks, nil)
+		rRev.exact = pR
+		rRev.planOverlapCandidates("scale-rev", cases, nil, true, mocks, nil)
+		totalCands := 0
+		for i := nShort; i >= 1; i-- {
+			nm := fmt.Sprintf("test-%d", i)
+			pR.noteOverlapBegin(nm)
+			cands := pR.overlapCandidatesFor(nm)
+			totalCands += len(cands)
+			pR.noteOverlapDone(nm, []models.MockState{{Name: fmt.Sprintf("mock-%d", i)}})
+		}
+		if totalCands > 100_000 {
+			t.Fatalf("reverse-order Scale5000 emitted %d total candidates (quadratic blowup), want <= 100000", totalCands)
+		}
+	})
+}
+
+// TestSelectedOverlap_MySQLColdCacheDoesNotLendInWindowEqualInsert verifies
+// that when an inner MySQL test runs first with a cold settings cache, the
+// planner lends outer-O's pre-window settings SELECT (absent from inner-C's
+// window) while NOT lending outer-O's pre-window equal INSERT from conn 1
+// when inner-C already has its own free in-window INSERT on conn 2 (both
+// COM_QUERY and COM_STMT_EXECUTE).
+func TestSelectedOverlap_MySQLColdCacheDoesNotLendInWindowEqualInsert(t *testing.T) {
+	base := time.Date(2026, 12, 26, 2, 20, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	mkMySQLQuery := func(name, connID, sqlText string, insertID uint64, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":                     "MySQL",
+					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					"connID":                   connID,
+					"destAddr":                 "mysql.local:3306",
+				},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{
+							Header: &mysql.Header{SequenceID: 0},
+							Type:   "COM_QUERY",
+						},
+						Message: &mysql.QueryPacket{Command: 0x03, Query: sqlText},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{
+							Header: &mysql.Header{SequenceID: 1},
+							Type:   "MySQLOK",
+						},
+						Message: &mysql.OKPacket{AffectedRows: 1, LastInsertID: insertID, StatusFlags: 0x0001},
+					},
+				}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+		}
+	}
+
+	mkMySQLStmtExec := func(name, connID string, stmtID uint32, insertID uint64, at time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":                     "MySQL",
+					models.MetadataLifetimeKey: models.MetadataLifetimePerTest,
+					"connID":                   connID,
+					"destAddr":                 "mysql.local:3306",
+				},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{
+							Header: &mysql.Header{SequenceID: 0},
+							Type:   "COM_STMT_EXECUTE",
+						},
+						Message: &mysql.StmtExecutePacket{
+							StatementID: stmtID,
+							Parameters: []mysql.Parameter{
+								{Type: 0x03, Value: int32(7)},
+								{Type: 0x03, Value: int32(1)},
+							},
+						},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{
+							Header: &mysql.Header{SequenceID: 1},
+							Type:   "MySQLOK",
+						},
+						Message: &mysql.OKPacket{AffectedRows: 1, LastInsertID: insertID, StatusFlags: 0x0001},
+					},
+				}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+		}
+	}
+
+	for _, mode := range []string{"COM_QUERY", "COM_STMT_EXECUTE"} {
+		t.Run(mode, func(t *testing.T) {
+			tcO := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"id":101}`, nil))
+			tcO.Name = "outer-O"
+			tcO.HTTPReq.Timestamp, tcO.HTTPResp.Timestamp = ms(0), ms(100)
+
+			tcC := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"id":102}`, nil))
+			tcC.Name = "inner-C"
+			tcC.HTTPReq.Timestamp, tcC.HTTPResp.Timestamp = ms(40), ms(80)
+
+			mSettings := mkMySQLQuery("mock-settings-O", "c1", "SELECT k, v FROM settings", 0, ms(10))
+			var mInsO, mInsC *models.Mock
+			if mode == "COM_QUERY" {
+				mInsO = mkMySQLQuery("mock-ins-O", "c1", "INSERT INTO orders (product_id, qty) VALUES (7, 1)", 101, ms(15))
+				mInsC = mkMySQLQuery("mock-ins-C", "c2", "INSERT INTO orders (product_id, qty) VALUES (7, 1)", 102, ms(50))
+			} else {
+				mInsO = mkMySQLStmtExec("mock-ins-O", "c1", 1, 101, ms(15))
+				mInsC = mkMySQLStmtExec("mock-ins-C", "c2", 1, 102, ms(50))
+			}
+
+			cases := []*models.TestCase{tcO, tcC}
+			mocks := []*models.Mock{mSettings, mInsO, mInsC}
+
+			r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+			wm, worker, _ := r.windowOwnershipOf("test-set-0", cases, "no-mappings", nil, mocks, nil)
+			p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+			r.exact = p
+			r.planOverlapCandidates("test-set-0", cases, nil, true, mocks, nil)
+
+			p.noteOverlapBegin("inner-C")
+			cands := p.overlapCandidatesFor("inner-C")
+			if !slices.Contains(cands, "mock-settings-O") {
+				t.Fatalf("%s: inner-C must still receive pre-window cached mock-settings-O, got %v", mode, cands)
+			}
+			if !slices.Contains(cands, "mock-ins-C") {
+				t.Fatalf("%s: inner-C must receive own in-window mock-ins-C, got %v", mode, cands)
+			}
+			if slices.Contains(cands, "mock-ins-O") {
+				t.Fatalf("%s: inner-C must NOT receive outer-O pre-window conn1 mock-ins-O beside own in-window mock-ins-C, got %v", mode, cands)
+			}
+		})
+	}
 }

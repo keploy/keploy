@@ -680,14 +680,21 @@ func (g *overlapShapeGroup) nextUnconsumed(pos, maxPos int) int {
 	return maxPos + 1
 }
 
+type overlapPreWinEntry struct {
+	mIdx     int32
+	owner    int32
+	ownerEnd int64
+}
+
 type overlapExactGroup struct {
-	shapeGroup     int32
-	comp           int32
-	isRead         bool
-	useExactRoute  bool
-	unplanned      bool            // true when len(mockIdxs) > eligible covering windows in a singleExact burst
-	eligibleRoutes map[string]bool // nil => all windows in comp are eligible
-	mockIdxs       []int32         // indices into op.mocks, strictly ascending (recorded order)
+	shapeGroup           int32
+	comp                 int32
+	isRead               bool
+	useExactRoute        bool
+	unplanned            bool            // true when len(mockIdxs) > eligible covering windows in a singleExact burst
+	allowPreWinWithInWin bool            // true for HTTP/gRPC where unkeyed headers/metadata can differ inside one exactHash
+	eligibleRoutes       map[string]bool // nil => all windows in comp are eligible
+	mockIdxs             []int32         // indices into op.mocks, strictly ascending (recorded order)
 }
 
 type overlapShapePlanStats struct {
@@ -1014,11 +1021,12 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			g.singleExact = true
 			egID := int32(len(exactGroups))
 			exactGroups = append(exactGroups, overlapExactGroup{
-				shapeGroup: int32(gID),
-				comp:       g.comp,
-				isRead:     g.isRead,
-				unplanned:  true,
-				mockIdxs:   g.mockIdxs,
+				shapeGroup:           int32(gID),
+				comp:                 g.comp,
+				isRead:               g.isRead,
+				unplanned:            true,
+				allowPreWinWithInWin: mockKindHasUnkeyedHeaders(mockObjs[g.mockIdxs[0]]),
+				mockIdxs:             g.mockIdxs,
 			})
 			for _, mIdx := range g.mockIdxs {
 				mockExactGroup[mIdx] = egID
@@ -1038,11 +1046,12 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 					egID = int32(len(exactGroups))
 					exactIdxByHash[eh] = egID
 					exactGroups = append(exactGroups, overlapExactGroup{
-						shapeGroup: int32(gID),
-						comp:       g.comp,
-						isRead:     g.isRead,
-						unplanned:  true,
-						mockIdxs:   []int32{mIdx},
+						shapeGroup:           int32(gID),
+						comp:                 g.comp,
+						isRead:               g.isRead,
+						unplanned:            true,
+						allowPreWinWithInWin: mockKindHasUnkeyedHeaders(mockObjs[mIdx]),
+						mockIdxs:             []int32{mIdx},
 					})
 					mockExactGroup[mIdx] = egID
 				}
@@ -1117,6 +1126,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	op.shapeDirty = make([]bool, len(compact))
 	op.exactDirty = make([]bool, len(exactGroups))
 	op.shapeStatGen = make([]uint32, len(compact))
+	op.egInWinVisFreeGen = make([]uint32, len(exactGroups))
 	op.shapeInWinStolen = make([]int32, len(compact))
 	op.planScratch = make([]overlapPlanHeapItem, 0, overlapPlanLinearMaxWindows)
 	op.markUngroupedComponentsLocked(mockGroup)
@@ -1144,161 +1154,16 @@ func (op *overlapPlan) winRoute(wIdx int32, useExact bool) string {
 	return op.wins[wIdx].route
 }
 
-// anyAnswerInOneWindow reports whether any mock in mockIdxs (with a recorded
-// answer time strictly after its request time) was answered while exactly one
-// eligible open test window of comp remained open. Recordings without an answer
-// time (pre-3.13, resAt <= at) or streams ending after all open windows
-// (open == 0) return false and fall back to the minimum-size tie rule.
-func (op *overlapPlan) anyAnswerInOneWindow(comp int32, elig map[string]bool, useExactRoute bool, mockIdxs []int32) bool {
-	ws, we := int(op.compWinStart[comp]), int(op.compWinEnd[comp])
-	if elig != nil {
-		// Single O(|W_c| + |mockIdxs|) forward two-pointer sweep tracking the
-		// top-2 eligible window ends started at or before m.at.
-		wPtr := ws
-		top1End, top2End := int64(math.MinInt64), int64(math.MinInt64)
-		for _, mIdx := range mockIdxs {
-			m := op.mocks[mIdx]
-			if m.resAt <= m.at {
-				continue
-			}
-			for wPtr < we && op.wins[wPtr].start <= m.at {
-				if elig[op.winRoute(int32(wPtr), useExactRoute)] {
-					end := op.wins[wPtr].end
-					if end >= top1End {
-						top2End = top1End
-						top1End = end
-					} else if end > top2End {
-						top2End = end
-					}
-				}
-				wPtr++
-			}
-			if top1End >= m.resAt && top2End < m.resAt {
-				return true
-			}
-		}
+// mockKindHasUnkeyedHeaders reports whether mk belongs to a protocol whose
+// exactHash omits per-request identity/auth headers or metadata (HTTP
+// Authorization/Cookie/X-Tenant, gRPC metadata), so two distinct clients can
+// share one exactGroup and pre-window recordings must stay visible beside an
+// in-window recording of the same exactGroup.
+func mockKindHasUnkeyedHeaders(mk *models.Mock) bool {
+	if mk == nil {
 		return false
 	}
-	for _, mIdx := range mockIdxs {
-		m := op.mocks[mIdx]
-		if m.resAt <= m.at {
-			continue
-		}
-		// O(log W) fast path using prefix top-2 ends (disjoint components).
-		idx := sort.Search(we-ws, func(i int) bool {
-			return op.wins[ws+i].start > m.at
-		}) - 1
-		if idx < 0 {
-			continue
-		}
-		absIdx := ws + idx
-		if op.prefixEnd1[absIdx] >= m.resAt && (absIdx == 0 || op.prefixEnd2[absIdx] < m.resAt) {
-			return true
-		}
-	}
-	return false
-}
-
-// computeEligibilityLocked computes route eligibility for mockIdxs in component
-// comp in strict O(|W_c| + |mockIdxs|) time by tracking the top-2 distinct-route
-// maximum window ends as wPtr advances (zero inner active-window scans).
-// Returns (elig, allCovered, widenedToBase). When widenToBase widens a
-// non-empty exactRoute set that misses a recording, it returns eligBases
-// directly with widenedToBase=true (zero exactRoute map copying).
-func (op *overlapPlan) computeEligibilityLocked(
-	comp int32,
-	mockIdxs []int32,
-	useExactRoute bool,
-	widenToBase bool,
-	mockUncertain []bool,
-) (map[string]bool, bool, bool) {
-	elig := make(map[string]bool, 2)
-	var eligBases map[string]bool
-	ws, we := int(op.compWinStart[comp]), int(op.compWinEnd[comp])
-	wPtr := ws
-	top1Route, top1Base, top1End := "", "", int64(math.MinInt64)
-	top2Route, top2End := "", int64(math.MinInt64)
-	singleCoveringRoute := ""
-	singleCoveringBase := ""
-	coveringMixed := false
-	for _, mIdx := range mockIdxs {
-		at := op.mocks[mIdx].at
-		for wPtr < we && op.wins[wPtr].start <= at {
-			w := op.wins[wPtr]
-			rt := op.winRoute(int32(wPtr), useExactRoute)
-			if rt == top1Route {
-				if w.end > top1End {
-					top1End = w.end
-					top1Base = w.route
-				}
-			} else if w.end > top1End {
-				top2Route, top2End = top1Route, top1End
-				top1Route, top1Base, top1End = rt, w.route, w.end
-			} else if rt == top2Route {
-				if w.end > top2End {
-					top2End = w.end
-				}
-			} else if w.end > top2End {
-				top2Route, top2End = rt, w.end
-			}
-			wPtr++
-		}
-		if !mockUncertain[mIdx] && top1End >= at {
-			elig[top1Route] = true
-			if useExactRoute {
-				if eligBases == nil {
-					eligBases = make(map[string]bool, 2)
-				}
-				eligBases[top1Base] = true
-			}
-		}
-		if !coveringMixed {
-			if top2End >= at {
-				coveringMixed = true
-			} else if top1End >= at {
-				if singleCoveringRoute == "" {
-					singleCoveringRoute = top1Route
-					singleCoveringBase = top1Base
-				} else if singleCoveringRoute != top1Route {
-					coveringMixed = true
-				}
-			}
-		}
-	}
-	if !coveringMixed && singleCoveringRoute != "" {
-		elig[singleCoveringRoute] = true
-		if useExactRoute {
-			if eligBases == nil {
-				eligBases = make(map[string]bool, 2)
-			}
-			eligBases[singleCoveringBase] = true
-		}
-	}
-	checkCovered := func(routes map[string]bool, exact bool) bool {
-		wp := ws
-		var maxEnd int64 = math.MinInt64
-		for _, mIdx := range mockIdxs {
-			at := op.mocks[mIdx].at
-			for wp < we && op.wins[wp].start <= at {
-				if routes[op.winRoute(int32(wp), exact)] && op.wins[wp].end > maxEnd {
-					maxEnd = op.wins[wp].end
-				}
-				wp++
-			}
-			if maxEnd < at {
-				return false
-			}
-		}
-		return true
-	}
-	allCovered := false
-	if len(elig) > 0 {
-		allCovered = checkCovered(elig, useExactRoute)
-		if !allCovered && useExactRoute && widenToBase && len(eligBases) > 0 {
-			return eligBases, checkCovered(eligBases, false), true
-		}
-	}
-	return elig, allCovered, false
+	return mk.Kind == models.HTTP || mk.Kind == models.GRPC_EXPORT
 }
 
 // planMockSliceLocked assigns every unconsumed mock in mockIdxs (belonging to
@@ -1985,17 +1850,226 @@ func (p *exactPlan) ownedServing(name string) []string {
 	if wi, ok := op.winIdxByTest[name]; ok {
 		wIdx = wi
 	}
+	keepList := op.fileKeepOwned[name]
 	var out []string
+	var seen map[string]struct{}
 	for _, n := range raw {
-		if mIdx, ok := op.mockIdxByName[n]; ok && op.isMovedToConcurrentForTest(wIdx, mIdx) {
+		if mIdx, ok := op.mockIdxByName[n]; ok && op.isMovedToConcurrentForTest(wIdx, mIdx) && !op.isFileKeepOwned(name, n) {
 			continue
 		}
 		if out == nil {
-			out = make([]string, 0, len(raw))
+			out = make([]string, 0, len(raw)+len(keepList))
 		}
 		out = append(out, n)
+		if len(keepList) > 0 {
+			if seen == nil {
+				seen = make(map[string]struct{}, len(raw)+len(keepList))
+			}
+			seen[n] = struct{}{}
+		}
+	}
+	if len(keepList) > 0 {
+		added := false
+		for _, n := range keepList {
+			if _, ok := seen[n]; ok {
+				continue
+			}
+			out = append(out, n)
+			if seen == nil {
+				seen = make(map[string]struct{}, len(keepList))
+			}
+			seen[n] = struct{}{}
+			added = true
+		}
+		// Preserve ascending recorded order when windowOwnershipOf placed an
+		// earlier file-listed mock under a narrower unselected partner window.
+		if added && len(out) > 1 {
+			sort.SliceStable(out, func(i, j int) bool {
+				mi, oki := op.mockIdxByName[out[i]]
+				mj, okj := op.mockIdxByName[out[j]]
+				if !oki || !okj {
+					return false
+				}
+				return op.mocks[mi].at < op.mocks[mj].at
+			})
+		}
 	}
 	return out
+}
+
+// initFileKeepOwned retains file-listed recordings from a source: keploy test
+// mappings.yaml in Owned (unmarked, !Concurrent) for any selected test that
+// overlaps an unselected/ignored neighbour, provided no answer/count proved
+// another owner, no other selected test lists the same recording, and no
+// selected running neighbour competes for that shape group (or ungrouped mock)
+// inside the test's window. All-selected runs stay completely unchanged.
+func (op *overlapPlan) initFileKeepOwned(mappingEntries map[string][]models.MockEntry) {
+	if !op.fromWindows || len(mappingEntries) == 0 || len(op.winSelected) == 0 {
+		return
+	}
+	op.ensureWinIndex()
+	op.ensureMockIndex()
+
+	selectedListCount := make(map[string]int)
+	for testName, entries := range mappingEntries {
+		wIdx, ok := op.winIdxByTest[testName]
+		if !ok || !op.winIsSelected(wIdx) {
+			continue
+		}
+		seen := make(map[string]struct{}, len(entries))
+		for _, e := range entries {
+			if e.Name == "" {
+				continue
+			}
+			if _, dup := seen[e.Name]; dup {
+				continue
+			}
+			seen[e.Name] = struct{}{}
+			selectedListCount[e.Name]++
+		}
+	}
+
+	var keepOwned map[string][]string
+	var keepOwnedSet map[string]map[string]struct{}
+
+	for wIdx, w := range op.wins {
+		if !op.winIsSelected(int32(wIdx)) {
+			continue
+		}
+		entries := mappingEntries[w.test]
+		if len(entries) == 0 {
+			continue
+		}
+		c := op.compID[wIdx]
+		if c < 0 || int(c) >= len(op.compSize) || op.compSize[c] < 2 {
+			continue
+		}
+		ws, we := int(op.compWinStart[c]), int(op.compWinEnd[c])
+		hasUnselectedOverlap := false
+		var selOverlapping []int32
+		for u := ws; u < we; u++ {
+			if u == wIdx {
+				continue
+			}
+			uw := op.wins[u]
+			if uw.start >= w.end || w.start >= uw.end {
+				continue
+			}
+			if !op.winIsSelected(int32(u)) {
+				hasUnselectedOverlap = true
+			} else {
+				selOverlapping = append(selOverlapping, int32(u))
+			}
+		}
+		if !hasUnselectedOverlap {
+			continue
+		}
+
+		// Per-shape-group check: if any selected running neighbour covers a
+		// recording of shape group gID inside w's window, keep gID in
+		// Concurrent so active selected overlap stays window-planned and never
+		// reverses w's own calls within gID.
+		var groupHasSelComp map[int32]bool
+		if op.hasGroups && len(selOverlapping) > 0 {
+			groupHasSelComp = make(map[int32]bool)
+			for _, e := range entries {
+				mIdx, ok := op.mockIdxByName[e.Name]
+				if !ok || int(mIdx) >= len(op.mockGroup) {
+					continue
+				}
+				gID := op.mockGroup[mIdx]
+				if gID < 0 {
+					continue
+				}
+				if _, checked := groupHasSelComp[gID]; checked {
+					continue
+				}
+				comp := false
+				for _, gmIdx := range op.groups[gID].mockIdxs {
+					at := op.mocks[gmIdx].at
+					if at < w.start || at > w.end {
+						continue
+					}
+					for _, su := range selOverlapping {
+						sw := op.wins[su]
+						if sw.start <= at && at <= sw.end {
+							comp = true
+							break
+						}
+					}
+					if comp {
+						break
+					}
+				}
+				groupHasSelComp[gID] = comp
+			}
+		}
+
+		var kept []string
+		var keptSet map[string]struct{}
+		seen := make(map[string]struct{}, len(entries))
+		for _, e := range entries {
+			if e.Name == "" {
+				continue
+			}
+			if _, dup := seen[e.Name]; dup {
+				continue
+			}
+			seen[e.Name] = struct{}{}
+			mIdx, ok := op.mockIdxByName[e.Name]
+			if !ok {
+				continue
+			}
+			if selectedListCount[e.Name] > 1 {
+				continue
+			}
+			if f := op.forcedOwnerOf(int(mIdx)); f >= 0 && f != int32(wIdx) {
+				continue
+			}
+			if op.hasGroups && int(mIdx) < len(op.mockGroup) && op.mockGroup[mIdx] >= 0 {
+				if groupHasSelComp[op.mockGroup[mIdx]] {
+					continue
+				}
+			} else if len(selOverlapping) > 0 {
+				at := op.mocks[mIdx].at
+				selCovers := false
+				for _, su := range selOverlapping {
+					sw := op.wins[su]
+					if sw.start <= at && at <= sw.end {
+						selCovers = true
+						break
+					}
+				}
+				if selCovers {
+					continue
+				}
+			}
+			if keptSet == nil {
+				keptSet = make(map[string]struct{}, len(entries))
+			}
+			kept = append(kept, e.Name)
+			keptSet[e.Name] = struct{}{}
+		}
+		if len(kept) > 0 {
+			if keepOwned == nil {
+				keepOwned = make(map[string][]string)
+				keepOwnedSet = make(map[string]map[string]struct{})
+			}
+			keepOwned[w.test] = kept
+			keepOwnedSet[w.test] = keptSet
+		}
+	}
+
+	op.fileKeepOwned = keepOwned
+	op.fileKeepOwnedSet = keepOwnedSet
+}
+
+func (op *overlapPlan) isFileKeepOwned(test, mockName string) bool {
+	if op == nil || len(op.fileKeepOwnedSet) == 0 {
+		return false
+	}
+	_, ok := op.fileKeepOwnedSet[test][mockName]
+	return ok
 }
 
 func (op *overlapPlan) isMovedToConcurrentForTest(wIdx, mIdx int32) bool {
@@ -2018,6 +2092,9 @@ func (op *overlapPlan) isMovedToConcurrentForTest(wIdx, mIdx int32) bool {
 }
 
 func (p *exactPlan) isServedOwnedByTest(test, mockName string) bool {
+	if p != nil && p.overlap != nil && p.overlap.isFileKeepOwned(test, mockName) {
+		return true
+	}
 	if !p.isOwnedByTest(test, mockName) {
 		return false
 	}
@@ -2042,6 +2119,9 @@ func (p *exactPlan) hasServedOwnedByTest(test string) bool {
 	if p == nil || test == "" {
 		return false
 	}
+	if p.overlap != nil && len(p.overlap.fileKeepOwned[test]) > 0 {
+		return true
+	}
 	if len(p.ownedSet[test]) == 0 {
 		return false
 	}
@@ -2054,6 +2134,21 @@ func (p *exactPlan) hasServedOwnedByTest(test string) bool {
 		}
 	}
 	return false
+}
+
+// fileBlocksSoftPromote reports whether mappings.yaml per-test names forbid
+// promoting a soft-picked recording ahead of testName's later equal read:
+// blocked when mappings.yaml lists an entry for testName that omits mockName,
+// or when testName has no entry and mappings.yaml lists mockName under another
+// test. Returns false when no mappings.yaml was provided.
+func (op *overlapPlan) fileBlocksSoftPromote(testName, mockName string) bool {
+	if len(op.fileOwnedByTest) == 0 {
+		return false
+	}
+	if owned, hasEntry := op.fileOwnedByTest[testName]; hasEntry {
+		return len(owned) < 2 || !owned[mockName]
+	}
+	return op.fileListedMock[mockName]
 }
 
 // keepCrossEndpointEqualOrderLocked reports whether demoting mIdx behind a
@@ -2117,7 +2212,13 @@ func (op *overlapPlan) inPass1Locked(gID, wIdx, mIdx int32, repeatedExact bool, 
 			return false
 		}
 		owner := op.releasedOwner[mIdx]
-		return owner == wIdx || (owner >= 0 && op.finished[owner])
+		// When an inner window on a different route is unselected (not running
+		// in this selection) and neither Step 1 counts nor Step 2a answer
+		// evidence proved it owns mIdx, keep mIdx in recorded order in Pass 1
+		// (matching v3.13.23) instead of demoting an outer test's earlier read
+		// behind its own later read. Same-route nested partners keep their
+		// two-tier separation so an outer test skips the unselected inner call.
+		return owner == wIdx || (owner >= 0 && (op.finished[owner] || (!op.winIsSelected(owner) && op.winRoute(owner, false) != op.winRoute(wIdx, false))))
 	}
 	if g.singleExact {
 		return false
@@ -2378,13 +2479,20 @@ func (op *overlapPlan) coveredByFinishedLocked(c int32, mIdx int32, finMinStart,
 //     overlapComponentFallbackCap per shape group, O(k log W) via segment tree
 //     and bitset), opened as a yes/no hint only when another test already
 //     consumed a recording of that shape group inside wIdx's window.
-//   - In-window non-delivery recordings forced to another selected unfinished
-//     test (dead last in window so a reordered test is not refused a lazy call;
-//     unselected/ignored owners' forced recordings stay hidden).
-//   - Pre-window non-delivery recordings of earlier-started overlapping
-//     selected unfinished tests (ungrouped + unused recordings per distinct
-//     exact group absent from wIdx's window) so a reordered inner test can
-//     warm a lazy process cache.
+//   - In-window non-delivery recordings soft-forced by Step (2a) evidence to
+//     another unfinished test: emitted strictly ahead of pre-window recordings
+//     so an inner test's own in-window call always outranks an outer test's
+//     older pre-window recording.
+//   - Pre-window non-delivery recordings owned by earlier-started overlapping
+//     selected unfinished tests (queried in O(log M + K) via max-ownerEnd
+//     segment tree, nearest first), keeping HTTP/gRPC exact groups visible
+//     beside in-window recordings while skipping SQL/non-header exact groups
+//     when wIdx already has an unconsumed visible in-window recording of that
+//     exact group in the same component.
+//   - In-window non-delivery recordings hard-forced by Step (1) counts to
+//     another selected unfinished test (dead last so a reordered test is not
+//     refused a lazy call; unselected/ignored owners' hard-forced recordings
+//     stay hidden).
 func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	op := p.overlap
 	w := op.wins[wIdx]
@@ -2401,6 +2509,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	op.statGen++
 	if op.statGen == 0 {
 		clear(op.shapeStatGen)
+		clear(op.egInWinVisFreeGen)
 		op.statGen = 1
 	}
 	gen := op.statGen
@@ -2415,7 +2524,13 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	var deferForcedTo2a map[int]bool
 	var promoteSoftTo1 map[int]bool
 
-	var n1, n2a, n2b, n2bForced int
+	var n1, n2a, n2b, n2bForcedSoft, n2bForcedHard int
+	wComp := op.compID[wIdx]
+	markInWinVisFree := func(egID int32) {
+		if int(egID) < len(op.egInWinVisFreeGen) && op.exactGroups[egID].comp == wComp && !op.exactGroups[egID].allowPreWinWithInWin {
+			op.egInWinVisFreeGen[egID] = gen
+		}
+	}
 	for i := startIdx; i < endIdx; i++ {
 		gID := int32(-1)
 		if op.hasGroups {
@@ -2447,6 +2562,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if forced := op.forcedOwnerOf(i); forced >= 0 {
 				switch {
 				case forced == wIdx:
+					markInWinVisFree(egID)
 					if winHasOpen && groupSawEarlierOpen2a[gID] {
 						if deferForcedTo2a == nil {
 							deferForcedTo2a = make(map[int]bool)
@@ -2456,27 +2572,33 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 					} else {
 						n1++
 					}
-				case op.isForcedSoft(i) && op.keepCrossEndpointEqualOrderLocked(wIdx, forced, int32(i)):
+				case op.isForcedSoft(i) && !op.fileBlocksSoftPromote(name, op.mocks[i].name) && op.keepCrossEndpointEqualOrderLocked(wIdx, forced, int32(i)):
+					markInWinVisFree(egID)
 					if promoteSoftTo1 == nil {
 						promoteSoftTo1 = make(map[int]bool)
 					}
 					promoteSoftTo1[i] = true
 					n1++
 				case op.finished[forced]:
+					markInWinVisFree(egID)
 					n2a++
 				default:
 					// Recording is forced to another unfinished test: hide it
 					// when proven by Step (1) counts and that owner is
 					// unselected/ignored, or when it is a message delivery /
-					// answer-placed pop; otherwise (selected owner OR Step (2a)
-					// evidence-only pick) offer it dead last so it never hides
-					// a real caller's recording.
-					if (op.winIsSelected(forced) || op.isForcedSoft(i)) && !op.mocks[i].noLend {
-						n2bForced++
+					// answer-placed pop; otherwise soft Step (2a) picks emit
+					// before pre-window and hard Step (1) picks emit dead last.
+					if !op.mocks[i].noLend {
+						if op.isForcedSoft(i) {
+							n2bForcedSoft++
+						} else if op.winIsSelected(forced) {
+							n2bForcedHard++
+						}
 					}
 				}
 				continue
 			}
+			markInWinVisFree(egID)
 			who := op.shapePlanned[i]
 			if repeatedExact {
 				who = op.exactPlanned[i]
@@ -2516,13 +2638,17 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			case op.finished[forced]:
 				n2a++
 			default:
-				if (op.winIsSelected(forced) || op.isForcedSoft(i)) && !op.mocks[i].noLend {
-					n2bForced++
+				if !op.mocks[i].noLend {
+					if op.isForcedSoft(i) {
+						n2bForcedSoft++
+					} else if op.winIsSelected(forced) {
+						n2bForcedHard++
+					}
 				}
 			}
 			continue
 		}
-		if op.mocks[i].noLend && (op.consumedBy[i] >= 0 || (!p.isOwnedByTest(name, op.mocks[i].name) && !(op.mocks[i].resAt >= w.start && op.mocks[i].resAt <= w.end))) {
+		if op.mocks[i].noLend && (op.consumedBy[i] >= 0 || (!p.isOwnedByTest(name, op.mocks[i].name) && (op.mocks[i].resAt < w.start || op.mocks[i].resAt > w.end))) {
 			continue
 		}
 		if op.fromWindows && (op.mockUncertain[i] || (int(wIdx) < len(op.winUngroupedToConcurrent) && op.winUngroupedToConcurrent[wIdx] && op.mockComp[i] == op.compID[wIdx] && p.isOwnedByTest(name, op.mocks[i].name))) {
@@ -2546,7 +2672,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 		}
 	}
 
-	capHint := n1 + n2a + n2b + n2bForced
+	capHint := n1 + n2a + n2b + n2bForcedSoft + n2bForcedHard
 	if needFallback {
 		capHint += overlapComponentFallbackCap
 	}
@@ -2629,7 +2755,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				}
 				continue
 			}
-			if op.mocks[i].noLend && (op.consumedBy[i] >= 0 || (!p.isOwnedByTest(name, op.mocks[i].name) && !(op.mocks[i].resAt >= w.start && op.mocks[i].resAt <= w.end))) {
+			if op.mocks[i].noLend && (op.consumedBy[i] >= 0 || (!p.isOwnedByTest(name, op.mocks[i].name) && (op.mocks[i].resAt < w.start || op.mocks[i].resAt > w.end))) {
 				continue
 			}
 			if op.fromWindows && (op.mockUncertain[i] || (int(wIdx) < len(op.winUngroupedToConcurrent) && op.winUngroupedToConcurrent[wIdx] && op.mockComp[i] == op.compID[wIdx] && p.isOwnedByTest(name, op.mocks[i].name))) {
@@ -2757,113 +2883,13 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	}
 	postFallbackLen := len(out)
 
-	// Pre-window non-delivery recordings of earlier-started overlapping
-	// selected unfinished tests (e.g. a once-per-process lazy OAuth token POST,
-	// gRPC config fetch, or DynamoDB config GetItem recorded in an outer test
-	// before an inner test's window opened when inner-first runs inner first).
-	// Emits all ungrouped pre-window recordings plus all unused recordings per
-	// exact group in component c, strictly before n2bForced so an in-window
-	// recording forced to another selected unfinished test stays dead last,
-	// never handing out message deliveries or unselected owners' forced calls.
-	if hasPreWinSlot {
-		c := op.compID[wIdx]
-		if minEarlierStart, hasEarlierUnfinished := op.selUnfinEarlierBoundsLocked(c, wIdx, w.start); hasEarlierUnfinished {
-			// In-window tiers only emit mocks with at >= w.start, whereas the
-			// pre-window loops only visit disjoint mocks with at < w.start.
-			// Only Tier 2 component fallback can overlap pre-window recordings.
-			var emitted map[string]struct{}
-			if postFallbackLen > preFallbackLen {
-				emitted = make(map[string]struct{}, postFallbackLen-preFallbackLen)
-				for _, n := range out[preFallbackLen:postFallbackLen] {
-					emitted[n] = struct{}{}
-				}
-			}
-			canLendPreWin := func(mIdx int32) bool {
-				if op.consumedBy[mIdx] >= 0 || op.mocks[mIdx].noLend {
-					return false
-				}
-				if f := op.forcedOwnerOf(int(mIdx)); f >= 0 && !op.winIsSelected(f) && !op.isForcedSoft(int(mIdx)) {
-					return false
-				}
-				if emitted != nil {
-					_, dup := emitted[op.mocks[mIdx].name]
-					return !dup
-				}
-				return true
-			}
-			if hasPreWinUngrouped {
-				ug := op.compUngrouped[c]
-				hi := sort.Search(len(ug), func(pos int) bool { return op.mocks[ug[pos]].at >= w.start })
-				lo := sort.Search(hi, func(pos int) bool { return op.mocks[ug[pos]].at >= minEarlierStart })
-				for pos := lo; pos < hi; pos++ {
-					mIdx := ug[pos]
-					if !canLendPreWin(mIdx) {
-						continue
-					}
-					out = append(out, op.mocks[mIdx].name)
-				}
-			}
-			if hasPreWinGrouped {
-				for _, egID := range op.compExactGroups[c] {
-					idxs := op.exactGroups[egID].mockIdxs
-					if len(idxs) == 0 || op.mocks[idxs[0]].at >= w.start || op.mocks[idxs[len(idxs)-1]].at < minEarlierStart {
-						continue
-					}
-					hi := sort.Search(len(idxs), func(pos int) bool { return op.mocks[idxs[pos]].at >= w.start })
-					lo := sort.Search(hi, func(pos int) bool { return op.mocks[idxs[pos]].at >= minEarlierStart })
-					if lo >= hi {
-						continue
-					}
-					if int(egID) < len(op.egFreeBits) && len(op.egFreeBits[egID]) > 0 {
-						words := op.egFreeBits[egID]
-						firstW := lo >> 6
-						lastW := (hi - 1) >> 6
-						for wi := firstW; wi <= lastW; wi++ {
-							word := words[wi]
-							if word == 0 {
-								continue
-							}
-							if wi == firstW {
-								word &= ^uint64(0) << (uint(lo) & 63)
-							}
-							if wi == lastW {
-								rem := uint(hi) & 63
-								if rem != 0 {
-									word &= (uint64(1) << rem) - 1
-								}
-							}
-							for word != 0 {
-								b := bits.TrailingZeros64(word)
-								word &= word - 1
-								mIdx := idxs[wi<<6+b]
-								if !canLendPreWin(mIdx) {
-									continue
-								}
-								out = append(out, op.mocks[mIdx].name)
-							}
-						}
-						continue
-					}
-					for pos := lo; pos < hi; pos++ {
-						mIdx := idxs[pos]
-						if !canLendPreWin(mIdx) {
-							continue
-						}
-						out = append(out, op.mocks[mIdx].name)
-					}
-				}
-			}
-		}
-	}
-
-	// In-window non-delivery recordings forced to another selected unfinished
-	// test: emitted dead last (strictly after own, unplanned, open-planned,
-	// component fallback, and pre-window) so a reordered test needing a lazy
-	// once-per-process call is still answered while unselected/ignored owners'
-	// forced calls stay hidden.
-	if n2bForced > 0 {
+	// In-window non-delivery recordings soft-forced by Step (2a) evidence to
+	// another unfinished test: emitted strictly ahead of pre-window recordings
+	// so an inner test's own in-window call always outranks an outer test's
+	// older pre-window recording of the same exact group.
+	if n2bForcedSoft > 0 {
 		for i := startIdx; i < endIdx; i++ {
-			if op.mocks[i].noLend {
+			if op.mocks[i].noLend || !op.isForcedSoft(i) {
 				continue
 			}
 			gID := int32(-1)
@@ -2876,7 +2902,72 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			if gID < 0 && op.consumedBy[i] == wIdx {
 				continue
 			}
-			if forced := op.forcedOwnerOf(i); forced >= 0 && !promoteSoftTo1[i] && forced != wIdx && !op.finished[forced] && (op.winIsSelected(forced) || op.isForcedSoft(i)) {
+			if forced := op.forcedOwnerOf(i); forced >= 0 && !promoteSoftTo1[i] && forced != wIdx && !op.finished[forced] {
+				out = append(out, op.mocks[i].name)
+			}
+		}
+	}
+
+	// Pre-window non-delivery recordings owned by earlier-started overlapping
+	// selected unfinished tests (e.g. a once-per-process lazy OAuth token POST,
+	// gRPC config fetch, or cached settings read recorded in an outer test
+	// before an inner test's window opened when inner-first runs inner first).
+	// Queried in O(log M + K) via per-group max-ownerEnd segment trees so
+	// non-overlapping or unselected earlier partners never leak and reverse or
+	// half-selected spanning sets stay linear.
+	if hasPreWinSlot {
+		c := op.compID[wIdx]
+		if _, hasEarlierUnfinished := op.selUnfinEarlierBoundsLocked(c, wIdx, w.start); hasEarlierUnfinished {
+			op.ensurePreWinIndexLocked()
+			// In-window tiers only emit mocks with at >= w.start, whereas the
+			// pre-window trees only visit disjoint mocks with at < w.start.
+			// Only Tier 2 component fallback can overlap pre-window recordings.
+			var emitted map[string]struct{}
+			if postFallbackLen > preFallbackLen {
+				emitted = make(map[string]struct{}, postFallbackLen-preFallbackLen)
+				for _, n := range out[preFallbackLen:postFallbackLen] {
+					emitted[n] = struct{}{}
+				}
+			}
+			if hasPreWinUngrouped && int(c) < len(op.compUngroupedPreWin) && len(op.compUngroupedPreWin[c]) > 0 {
+				out = op.emitPreWinTreeLocked(out, op.compUngroupedPreWin[c], int(op.preWinUgSegOff[c]), int(op.preWinUgSegSize[c]), w.start, emitted)
+			}
+			if hasPreWinGrouped {
+				for _, egID := range op.compExactGroups[c] {
+					eg := &op.exactGroups[egID]
+					if !eg.allowPreWinWithInWin && int(egID) < len(op.egInWinVisFreeGen) && op.egInWinVisFreeGen[egID] == gen {
+						continue
+					}
+					if int(egID) >= len(op.egPreWin) || len(op.egPreWin[egID]) == 0 {
+						continue
+					}
+					out = op.emitPreWinTreeLocked(out, op.egPreWin[egID], int(op.preWinEgSegOff[egID]), int(op.preWinEgSegSize[egID]), w.start, emitted)
+				}
+			}
+		}
+	}
+
+	// In-window non-delivery recordings hard-forced by Step (1) counts to
+	// another selected unfinished test: emitted dead last (strictly after own,
+	// unplanned, open-planned, component fallback, soft-forced, and pre-window)
+	// so a reordered test needing a lazy once-per-process call is still
+	// answered while unselected/ignored owners' hard-forced calls stay hidden.
+	if n2bForcedHard > 0 {
+		for i := startIdx; i < endIdx; i++ {
+			if op.mocks[i].noLend || op.isForcedSoft(i) {
+				continue
+			}
+			gID := int32(-1)
+			if op.hasGroups {
+				gID = op.mockGroup[i]
+			}
+			if gID >= 0 && op.consumedBy[i] >= 0 {
+				continue
+			}
+			if gID < 0 && op.consumedBy[i] == wIdx {
+				continue
+			}
+			if forced := op.forcedOwnerOf(i); forced >= 0 && !promoteSoftTo1[i] && forced != wIdx && !op.finished[forced] && op.winIsSelected(forced) {
 				out = append(out, op.mocks[i].name)
 			}
 		}
@@ -2885,6 +2976,202 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	if len(out) == 0 {
 		return nil
 	}
+	return out
+}
+
+// ensurePreWinIndexLocked lazily builds selected-owner pre-window entry lists
+// and their flat max-ownerEnd segment tree for every overlap component's
+// ungrouped recordings and exact groups. Called under op.mu after Step (1)/(2a)
+// forced ownership is finalized.
+func (op *overlapPlan) ensurePreWinIndexLocked() {
+	if op.preWinBuilt {
+		return
+	}
+	op.preWinBuilt = true
+	nC := len(op.compWinStart)
+	nEG := len(op.exactGroups)
+	if nC == 0 && nEG == 0 {
+		return
+	}
+
+	var compSched []*models.WindowSchedule
+	ungroupedOwner := func(c, mIdx int32) int32 {
+		if f := op.forcedOwnerOf(int(mIdx)); f >= 0 {
+			return f
+		}
+		if c < 0 || int(c) >= nC {
+			return -1
+		}
+		if compSched == nil {
+			compSched = make([]*models.WindowSchedule, nC)
+		}
+		if compSched[c] == nil {
+			ws, we := int(op.compWinStart[c]), int(op.compWinEnd[c])
+			tws := make([]models.TestWindow, we-ws)
+			for i := ws; i < we; i++ {
+				w := op.wins[i]
+				tws[i-ws] = models.TestWindow{
+					TestCase: w.test,
+					Start:    time.Unix(0, w.start).UTC(),
+					End:      time.Unix(0, w.end).UTC(),
+				}
+			}
+			compSched[c] = models.NewWindowSchedule(tws)
+		}
+		ws := op.compWinStart[c]
+		m := op.mocks[mIdx]
+		atT := time.Unix(0, m.at).UTC()
+		var resT time.Time
+		if m.resAt > m.at {
+			resT = time.Unix(0, m.resAt).UTC()
+		}
+		if idx, ok := compSched[c].OwnerOfSpan(atT, resT); ok {
+			return ws + int32(idx)
+		}
+		if idx, _, ok := compSched[c].OwnerOf(atT, 0); ok {
+			return ws + int32(idx)
+		}
+		return -1
+	}
+
+	totalSeg := 0
+	if len(op.compUngrouped) > 0 {
+		op.compUngroupedPreWin = make([][]overlapPreWinEntry, len(op.compUngrouped))
+		op.preWinUgSegOff = make([]int32, len(op.compUngrouped))
+		op.preWinUgSegSize = make([]int32, len(op.compUngrouped))
+		for c, ug := range op.compUngrouped {
+			if len(ug) == 0 {
+				continue
+			}
+			var entries []overlapPreWinEntry
+			for _, mIdx := range ug {
+				if op.mocks[mIdx].noLend {
+					continue
+				}
+				owner := ungroupedOwner(int32(c), mIdx)
+				if owner < 0 || !op.winIsSelected(owner) {
+					continue
+				}
+				entries = append(entries, overlapPreWinEntry{
+					mIdx:     mIdx,
+					owner:    owner,
+					ownerEnd: op.wins[owner].end,
+				})
+			}
+			if len(entries) > 0 {
+				op.compUngroupedPreWin[c] = entries
+				op.preWinUgSegOff[c] = int32(totalSeg)
+				op.preWinUgSegSize[c] = int32(len(entries))
+				totalSeg += 4 * len(entries)
+			}
+		}
+	}
+
+	if nEG > 0 {
+		op.egPreWin = make([][]overlapPreWinEntry, nEG)
+		op.preWinEgSegOff = make([]int32, nEG)
+		op.preWinEgSegSize = make([]int32, nEG)
+		for egID := range op.exactGroups {
+			idxs := op.exactGroups[egID].mockIdxs
+			if len(idxs) == 0 {
+				continue
+			}
+			var entries []overlapPreWinEntry
+			for _, mIdx := range idxs {
+				if op.mocks[mIdx].noLend {
+					continue
+				}
+				owner := op.forcedOwnerOf(int(mIdx))
+				if owner < 0 && int(mIdx) < len(op.releasedOwner) {
+					owner = op.releasedOwner[mIdx]
+				}
+				if owner < 0 || !op.winIsSelected(owner) {
+					continue
+				}
+				entries = append(entries, overlapPreWinEntry{
+					mIdx:     mIdx,
+					owner:    owner,
+					ownerEnd: op.wins[owner].end,
+				})
+			}
+			if len(entries) > 0 {
+				op.egPreWin[egID] = entries
+				op.preWinEgSegOff[egID] = int32(totalSeg)
+				op.preWinEgSegSize[egID] = int32(len(entries))
+				totalSeg += 4 * len(entries)
+			}
+		}
+	}
+
+	if totalSeg == 0 {
+		return
+	}
+	seg := make([]int64, totalSeg)
+	var build func(entries []overlapPreWinEntry, off, node, l, r int) int64
+	build = func(entries []overlapPreWinEntry, off, node, l, r int) int64 {
+		if l == r {
+			v := entries[l].ownerEnd
+			seg[off+node] = v
+			return v
+		}
+		mid := (l + r) >> 1
+		lv := build(entries, off, node*2, l, mid)
+		rv := build(entries, off, node*2+1, mid+1, r)
+		if rv > lv {
+			lv = rv
+		}
+		seg[off+node] = lv
+		return lv
+	}
+	for c, entries := range op.compUngroupedPreWin {
+		if len(entries) > 0 {
+			build(entries, int(op.preWinUgSegOff[c]), 1, 0, len(entries)-1)
+		}
+	}
+	for egID, entries := range op.egPreWin {
+		if len(entries) > 0 {
+			build(entries, int(op.preWinEgSegOff[egID]), 1, 0, len(entries)-1)
+		}
+	}
+	op.preWinEndSeg = seg
+}
+
+// emitPreWinTreeLocked appends every unconsumed recording in entries[0..hi-1]
+// (at < wStart) whose selected owner is still unfinished and strictly overlaps
+// wStart (owner.end > wStart), visiting nearest (latest at) first in
+// O(log M + K) time.
+func (op *overlapPlan) emitPreWinTreeLocked(out []string, entries []overlapPreWinEntry, off, sz int, wStart int64, emitted map[string]struct{}) []string {
+	if sz == 0 || op.mocks[entries[0].mIdx].at >= wStart || op.preWinEndSeg[off+1] <= wStart {
+		return out
+	}
+	hi := sort.Search(sz, func(pos int) bool { return op.mocks[entries[pos].mIdx].at >= wStart })
+	if hi <= 0 {
+		return out
+	}
+	var walk func(node, l, r int)
+	walk = func(node, l, r int) {
+		if l >= hi || op.preWinEndSeg[off+node] <= wStart {
+			return
+		}
+		if l == r {
+			e := entries[l]
+			if op.consumedBy[e.mIdx] >= 0 || op.finished[e.owner] {
+				return
+			}
+			mName := op.mocks[e.mIdx].name
+			if emitted != nil {
+				if _, dup := emitted[mName]; dup {
+					return
+				}
+			}
+			out = append(out, mName)
+			return
+		}
+		mid := (l + r) >> 1
+		walk(node*2, l, mid)
+		walk(node*2+1, mid+1, r)
+	}
+	walk(1, 0, sz-1)
 	return out
 }
 
@@ -3036,11 +3323,11 @@ func (p *exactPlan) orderOverlapTests(active []*models.TestCase) []*models.TestC
 		for _, mIdx := range g.mockIdxs {
 			owner := op.releasedOwner[mIdx]
 			if forced := op.forcedOwnerOf(int(mIdx)); forced >= 0 {
-				// Skip forced recordings whose owner has no remaining open
-				// calls; keep forced recordings of partially-open owners
-				// visible so Step (3) still orders nested inner tests before
-				// an outer test that owns both earlier open and later forced calls.
-				if !op.hasOpenForWin(forced) {
+				// Skip hard-forced recordings whose owner has no remaining open
+				// calls; keep forced recordings of partially-open owners AND
+				// Step (2a) soft-forced recordings visible so Step (3) still
+				// orders a nested inner test before an outer test.
+				if !op.hasOpenForWin(forced) && !op.isForcedSoft(int(mIdx)) {
 					continue
 				}
 				owner = forced

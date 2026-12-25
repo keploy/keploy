@@ -141,6 +141,10 @@ type overlapPlan struct {
 	hasForced                bool
 	forcedOwner              []int32
 	forcedSoft               []bool
+	fileOwnedByTest          map[string]map[string]bool
+	fileListedMock           map[string]bool
+	fileKeepOwned            map[string][]string
+	fileKeepOwnedSet         map[string]map[string]struct{}
 	winHasOpen               []bool
 	winSelected              []bool
 	compUngrouped            [][]int32
@@ -159,26 +163,36 @@ type overlapPlan struct {
 	compFinSegOff            []int32
 	compFinSegSize           []int32
 
-	mu               sync.Mutex
-	shapePlanned     []int32
-	exactPlanned     []int32
-	consumedBy       []int32
-	egFreeBits       [][]uint64
-	finished         []bool
-	finEndSeg        []int64
-	selUnfinEndSeg   []int64
-	shapeDirty       []bool
-	exactDirty       []bool
-	planScratch      []overlapPlanHeapItem
-	planHeapE        []overlapPlanHeapItem
-	planHeapS        []overlapPlanHeapItem
-	planDeferredE    []overlapPlanHeapItem
-	planDeferredS    []overlapPlanHeapItem
-	planCounts       []int32
-	statGen          uint32
-	shapeStatGen     []uint32
-	shapeInWinStolen []int32
-	touchedShapes    []int32
+	mu                sync.Mutex
+	shapePlanned      []int32
+	exactPlanned      []int32
+	consumedBy        []int32
+	egFreeBits        [][]uint64
+	finished          []bool
+	finEndSeg         []int64
+	selUnfinEndSeg    []int64
+	shapeDirty        []bool
+	exactDirty        []bool
+	planScratch       []overlapPlanHeapItem
+	planHeapE         []overlapPlanHeapItem
+	planHeapS         []overlapPlanHeapItem
+	planDeferredE     []overlapPlanHeapItem
+	planDeferredS     []overlapPlanHeapItem
+	planCounts        []int32
+	statGen           uint32
+	shapeStatGen      []uint32
+	egInWinVisFreeGen []uint32
+	shapeInWinStolen  []int32
+	touchedShapes     []int32
+
+	preWinBuilt         bool
+	compUngroupedPreWin [][]overlapPreWinEntry
+	egPreWin            [][]overlapPreWinEntry
+	preWinUgSegOff      []int32
+	preWinUgSegSize     []int32
+	preWinEgSegOff      []int32
+	preWinEgSegSize     []int32
+	preWinEndSeg        []int64
 
 	winIdxOnce   sync.Once
 	winIdxByTest map[string]int32
@@ -542,6 +556,7 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 		bounds = *r.exact.overlapExactBounds
 	}
 	exactStats := op.initOverlapExactMatchWithSetFactory(testSetID, tcByName, mockObjs, mappingCounts, setFactory, ansResolver, tokResolver, bounds, r.logger)
+	op.initFileKeepOwned(mappingCounts)
 	r.exact.overlap = op
 	if r.logger != nil {
 		if op.hasGroups {

@@ -1393,3 +1393,136 @@ func TestOverlapPlaceFA2_NonSilentTruncationFlags(t *testing.T) {
 		t.Fatalf("undecodable Generic base64 payload must set truncated=true")
 	}
 }
+
+// TestOverlapPlaceWalkB1_SingleReadPartialMappingsAndNestedOrder pins walk-B1:
+//   - Row 1 (partial mappings.yaml missing 3rd test in group -> Step 1 counts
+//     dropped): POST /wallet/spend made ONE read (r2=80.00) listed in
+//     mappings.yaml while unselected GET /me made r1=120.00. Spend MUST still
+//     see r2 before r1 (never promote r1 ahead of r2 when mappings.yaml lists
+//     r2 for spend and not r1).
+//   - Row 2 (partial mappings.yaml with an unconsumed extra call -> count_mismatch):
+//     same single-read guarantee: spend MUST see r2 before r1.
+//   - Row 3 (nested full run, no mappings.yaml): outer POST (0..80ms, r2@60)
+//     encloses inner GET (4..40ms, r1@10, soft-owned by GET). orderOverlapTests
+//     MUST still order inner GET before outer POST so GET runs first and takes r1.
+func TestOverlapPlaceWalkB1_SingleReadPartialMappingsAndNestedOrder(t *testing.T) {
+	base := time.Date(2026, 12, 25, 22, 0, 0, 0, time.UTC)
+	ms := func(v int) time.Time { return base.Add(time.Duration(v) * time.Millisecond) }
+
+	assertOrder := func(t *testing.T, label string, cands []string, first, second string) {
+		t.Helper()
+		i1 := slices.Index(cands, first)
+		i2 := slices.Index(cands, second)
+		if i1 < 0 || i2 < 0 || i1 >= i2 {
+			t.Fatalf("%s: candidates = %v; want %s before %s (i1=%d, i2=%d)", label, cands, first, second, i1, i2)
+		}
+	}
+
+	t.Run("partial_file_missing_third_test", func(t *testing.T) {
+		// Group 1 (0..100ms): u1 (GET /me, 0..40), s1 (POST /wallet/spend, 10..100),
+		// plus a 3rd overlapping test t3 (50..90) omitted from mappings.yaml
+		// (failed on first 3.13.23 replay -> triggers missing_test_count).
+		u1 := makePlaceTestCase("u1", "GET", "http://app/me", "", `{"balance":"120.00"}`, nil, ms(0), ms(40))
+		s1 := makePlaceTestCase("s1", "POST", "http://app/wallet/spend", "", `{"balance":"80.00"}`, nil, ms(10), ms(100))
+		t3 := makePlaceTestCase("t3", "GET", "http://app/other", "", `{"ok":true}`, nil, ms(50), ms(90))
+		r1a := makePlacePGV3InsertMock("r1a", "SELECT balance FROM wallet WHERE pk=$1", "120.00", ms(20), ms(25))
+		r2a := makePlacePGV3InsertMock("r2a", "SELECT balance FROM wallet WHERE pk=$1", "80.00", ms(80), ms(85))
+
+		// Group 2 (300..400ms): second agreeing pair so Step 2a reaches agree=2.
+		u2 := makePlaceTestCase("u2", "GET", "http://app/me", "", `{"balance":"80.00"}`, nil, ms(300), ms(340))
+		s2 := makePlaceTestCase("s2", "POST", "http://app/wallet/spend", "", `{"balance":"55.50"}`, nil, ms(310), ms(400))
+		r1b := makePlacePGV3InsertMock("r1b", "SELECT balance FROM wallet WHERE pk=$1", "80.00", ms(320), ms(325))
+		r2b := makePlacePGV3InsertMock("r2b", "SELECT balance FROM wallet WHERE pk=$1", "55.50", ms(380), ms(385))
+
+		allTests := []*models.TestCase{u1, s1, t3, u2, s2}
+		allMocks := []*models.Mock{r1a, r2a, r1b, r2b}
+		mappingEntries := map[string][]models.MockEntry{
+			"u1": {{Name: "r1a"}},
+			"s1": {{Name: "r2a"}},
+			// t3 deliberately omitted!
+			"u2": {{Name: "r1b"}},
+			"s2": {{Name: "r2b"}},
+		}
+
+		cfg := &config.Config{}
+		cfg.Test.SelectedTests = map[string][]string{"ts-wb1-miss": {"s1"}}
+		p := newExactPlanWithExcluded(mappingEntries, nil, nil, allMocks)
+		r := &Replayer{
+			logger:          zap.NewNop(),
+			config:          cfg,
+			instrumentation: servesConcurrentInstr{serves: true},
+			exact:           p,
+		}
+		r.planOverlapCandidatesWithCounts("ts-wb1-miss", allTests, nil, true, mappingEntries, allMocks)
+		assertOrder(t, "partial file missing 3rd test", p.overlapCandidatesFor("s1"), "r2a", "r1a")
+	})
+
+	t.Run("partial_file_unconsumed_call", func(t *testing.T) {
+		u1 := makePlaceTestCase("u1", "GET", "http://app/me", "", `{"balance":"120.00"}`, nil, ms(0), ms(40))
+		s1 := makePlaceTestCase("s1", "POST", "http://app/wallet/spend", "", `{"balance":"80.00"}`, nil, ms(10), ms(100))
+		r1a := makePlacePGV3InsertMock("r1a", "SELECT balance FROM wallet WHERE pk=$1", "120.00", ms(20), ms(25))
+		r2a := makePlacePGV3InsertMock("r2a", "SELECT balance FROM wallet WHERE pk=$1", "80.00", ms(80), ms(85))
+		// Extra recorded call in group 1 not listed under any test -> count_mismatch.
+		extra := makePlaceHTTPMock("extra-unlisted", "GET", "http://dep/ping", `{"ok":true}`, ms(30), ms(35))
+
+		u2 := makePlaceTestCase("u2", "GET", "http://app/me", "", `{"balance":"80.00"}`, nil, ms(300), ms(340))
+		s2 := makePlaceTestCase("s2", "POST", "http://app/wallet/spend", "", `{"balance":"55.50"}`, nil, ms(310), ms(400))
+		r1b := makePlacePGV3InsertMock("r1b", "SELECT balance FROM wallet WHERE pk=$1", "80.00", ms(320), ms(325))
+		r2b := makePlacePGV3InsertMock("r2b", "SELECT balance FROM wallet WHERE pk=$1", "55.50", ms(380), ms(385))
+
+		allTests := []*models.TestCase{u1, s1, u2, s2}
+		allMocks := []*models.Mock{r1a, extra, r2a, r1b, r2b}
+		mappingEntries := map[string][]models.MockEntry{
+			"u1": {{Name: "r1a"}},
+			"s1": {{Name: "r2a"}},
+			"u2": {{Name: "r1b"}},
+			"s2": {{Name: "r2b"}},
+		}
+
+		cfg := &config.Config{}
+		cfg.Test.SelectedTests = map[string][]string{"ts-wb1-extra": {"s1"}}
+		r := &Replayer{
+			logger:          zap.NewNop(),
+			config:          cfg,
+			instrumentation: servesConcurrentInstr{serves: true},
+		}
+		wm, worker, _ := r.windowOwnershipOf("ts-wb1-extra", allTests, "keploy-recorded", nil, allMocks)
+		p := newExactPlanWithExcluded(wm, worker, nil, allMocks)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("ts-wb1-extra", allTests, nil, true, mappingEntries, allMocks)
+		assertOrder(t, "partial file unconsumed call", p.overlapCandidatesFor("s1"), "r2a", "r1a")
+	})
+
+	t.Run("nested_full_run_no_file_orders_inner_before_outer", func(t *testing.T) {
+		// Outer POST (0..80ms, r2@60) encloses inner GET (4..40ms, r1@10).
+		// Both calls are soft-owned via Step 2a (no mappings.yaml).
+		p1 := makePlaceTestCase("post1", "POST", "http://app/transfers", "", `{"balanceCents":"45000"}`, nil, ms(0), ms(80))
+		g1 := makePlaceTestCase("get1", "GET", "http://app/wallet", "", `{"balanceCents":"50000"}`, nil, ms(4), ms(40))
+		r1a := makePlacePGV3InsertMock("r1a", "SELECT balance_cents FROM wallets WHERE id=$1", "50000", ms(10), ms(15))
+		r2a := makePlacePGV3InsertMock("r2a", "SELECT balance_cents FROM wallets WHERE id=$1", "45000", ms(60), ms(65))
+
+		p2 := makePlaceTestCase("post2", "POST", "http://app/transfers", "", `{"balanceCents":"35000"}`, nil, ms(200), ms(280))
+		g2 := makePlaceTestCase("get2", "GET", "http://app/wallet", "", `{"balanceCents":"40000"}`, nil, ms(204), ms(240))
+		r1b := makePlacePGV3InsertMock("r1b", "SELECT balance_cents FROM wallets WHERE id=$1", "40000", ms(210), ms(215))
+		r2b := makePlacePGV3InsertMock("r2b", "SELECT balance_cents FROM wallets WHERE id=$1", "35000", ms(260), ms(265))
+
+		allTests := []*models.TestCase{p1, g1, p2, g2}
+		allMocks := []*models.Mock{r1a, r2a, r1b, r2b}
+		p := &exactPlan{ownsTestMocks: true}
+		r := &Replayer{
+			logger:          zap.NewNop(),
+			config:          &config.Config{},
+			instrumentation: servesConcurrentInstr{serves: true},
+			exact:           p,
+		}
+		r.planOverlapCandidatesWithCounts("ts-wb1-nested", allTests, nil, true, nil, allMocks)
+		ord := p.orderOverlapTests([]*models.TestCase{p1, g1})
+		if len(ord) != 2 || ord[0].Name != "get1" || ord[1].Name != "post1" {
+			got := make([]string, len(ord))
+			for i, tc := range ord {
+				got[i] = tc.Name
+			}
+			t.Fatalf("nested full run (soft-owned): orderOverlapTests = %v; want [get1 post1]", got)
+		}
+	})
+}

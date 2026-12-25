@@ -144,6 +144,27 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 		return st
 	}
 
+	// Preserve per-test names from mappings.yaml even when an overlap group's
+	// counts cannot be applied (e.g. a missing test or unconsumed call) so
+	// cross-endpoint soft-pick promotion never jumps a recording listed under
+	// another test or absent from this test's explicit file entry.
+	if len(mappingEntries) > 0 {
+		fileOwned := make(map[string]map[string]bool, len(mappingEntries))
+		fileListed := make(map[string]bool)
+		for testName, entries := range mappingEntries {
+			mSet := make(map[string]bool, len(entries))
+			for _, e := range entries {
+				if e.Name != "" {
+					mSet[e.Name] = true
+					fileListed[e.Name] = true
+				}
+			}
+			fileOwned[testName] = mSet
+		}
+		op.fileOwnedByTest = fileOwned
+		op.fileListedMock = fileListed
+	}
+
 	compMocks := make([][]int32, nC)
 	for mIdx, c := range op.mockComp {
 		if c >= 0 && int(c) < nC {
@@ -676,7 +697,16 @@ func (op *overlapPlan) initOverlapExactMatchWithSetFactory(
 					}
 					if len(remOpen) > 0 {
 						cascaded, possOut, feasible, limitHit := solveOverlapForcedOwnersWithPossible(remOpen, fitTests, remCap, &workBudget)
-						if limitHit || !feasible {
+						cascadesDelivery := false
+						if !limitHit && feasible {
+							for _, pair := range cascaded {
+								if op.mocks[mIdxs[pair.localM]].noLend {
+									cascadesDelivery = true
+									break
+								}
+							}
+						}
+						if limitHit || !feasible || cascadesDelivery {
 							copy(localForced, savedForced)
 							copy(remCap, savedCap)
 							if limitHit && !loggedWorkBound {

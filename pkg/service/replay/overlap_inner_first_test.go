@@ -406,26 +406,42 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 		}
 	})
 
-	// 10. Selected tests: when ONLY outer runs without inner,
-	// inner never finishes so inner's releasedOwner recording is NOT promoted
-	// ahead of outer's own recording.
+	// 10. Selected tests: when ONLY outer runs without inner (inner unselected)
+	// and neither Step (1) counts nor Step (2a) answer evidence proved inner
+	// owns m1, keep [m1, m2] in recorded order (matching v3.13.23 instead of
+	// guessing against outer's own window; changed intentionally for B3).
 	t.Run("selected_test_does_not_promote_unrun_owner", func(t *testing.T) {
 		exp := tmplCase(1, "127.0.0.1:8096", http.MethodPost, "/auditexp", nil, `{"qty":1}`, recorded(200, nil, "2", nil))
 		imp := tmplCase(2, "127.0.0.1:8096", http.MethodPost, "/auditimp", nil, `{"qty":1}`, recorded(200, nil, "1", nil))
 		exp.HTTPReq.Timestamp, exp.HTTPResp.Timestamp = ms(0), ms(100)
 		imp.HTTPReq.Timestamp, imp.HTTPResp.Timestamp = ms(20), ms(60)
-		p, byL := loadAndPlan(t, "ts-selected", []*models.TestCase{exp, imp}, []mockSpec{
+		cfg := &config.Config{}
+		cfg.Test.SelectedTests = map[string][]string{"ts-selected": {exp.Name}}
+		r := &Replayer{logger: zap.NewNop(), config: cfg, instrumentation: servesConcurrent(true)}
+		specs := []mockSpec{
 			{"m1", insertMark, ms(50), ms(52)},
 			{"m2", insertMark, ms(90), ms(92)},
-		}, true)
+		}
+		mocks := make([]*models.Mock, 0, len(specs))
+		byL := make(map[string]string, len(specs))
+		for _, sp := range specs {
+			mk := mkSQL(sp.sql, sp.reqT, sp.resT)
+			mk.Name = "mock-" + sp.logical
+			mocks = append(mocks, mk)
+			byL[sp.logical] = mk.Name
+		}
+		wm, worker, _ := r.windowOwnershipOf("ts-selected", []*models.TestCase{exp, imp}, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidates("ts-selected", []*models.TestCase{exp, imp}, nil, true, mocks, nil)
 		// Only exp selected: orderOverlapTests receives [exp].
 		ord := p.orderOverlapTests([]*models.TestCase{exp})
 		if len(ord) != 1 || ord[0].Name != exp.Name {
 			t.Fatalf("selected order = %v, want [%s]", ord, exp.Name)
 		}
 		got := offered(p, exp)
-		if len(got) < 2 || got[0] != byL["m2"] || got[1] != byL["m1"] {
-			t.Fatalf("selected outer offered %v, want own %s before unrun inner's %s", got, byL["m2"], byL["m1"])
+		if len(got) < 2 || got[0] != byL["m1"] || got[1] != byL["m2"] {
+			t.Fatalf("selected outer offered %v, want recorded order [%s %s] when inner is unselected", got, byL["m1"], byL["m2"])
 		}
 	})
 
