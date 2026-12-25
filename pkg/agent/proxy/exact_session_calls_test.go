@@ -277,6 +277,7 @@ func TestATestOpenedBeforeAnyPoolSliceIsServedNoDeclaredCall(t *testing.T) {
 func TestUnderTheBackgroundRulesADeclaredPoolCallIsNotSpent(t *testing.T) {
 	declareSessionCalls(t, declaredRule)
 	mm, ms := startupSet(t)
+	ms["cfg"].Spec.HTTPReq.Method = models.Method("PUT")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"rates", "cfg"}, nil)
 	mm.ServeExactPool(models.PoolKeyNone, []string{"rates", "cfg"})
 	if got := keepNamed(t, mm, "rates"); got != "rates" {

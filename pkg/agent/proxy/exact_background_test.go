@@ -68,12 +68,14 @@ func TestTodaysRulesShowNoBackground(t *testing.T) {
 	equalNames(t, "background rules with KEPLOY_PROVEN unset", mm.Background(models.HTTP), "w-boot", "pool")
 }
 
-// Under the background rules the pool answers in a test too, after the test's own and
-// the worker scope it reached; a pool recording a test consumes through a
-// delete door is spent for the staging, as the worker scope's is, and listed
-// spent (SpentBackground) until the next staging.
+// Under the background rules the pool answers in a test too, after the test's
+// own and the worker scope it reached; under per-test outside spending a pool write
+// recording a test consumes through a delete door is spent for that test's
+// view (and listed in SpentBackground during that test), while the next test
+// starts fresh.
 func TestS12ShowsThePoolInATestAfterOwnAndWorker(t *testing.T) {
 	mm, ms := s12Set(t)
+	ms["pool"].Spec.HTTPReq.Method = models.Method("PUT")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactWorker([]string{"w-boot"})
 	mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
@@ -85,14 +87,17 @@ func TestS12ShowsThePoolInATestAfterOwnAndWorker(t *testing.T) {
 		t.Fatalf("the pool did not answer in a test: %s", got)
 	}
 	if got := pollFirst(t, mm, "pool"); got != "a miss" {
-		t.Fatalf("a pool recording answered twice in a test: %s", got)
+		t.Fatalf("a pool write recording answered twice in a test: %s", got)
 	}
 	equalNames(t, "the background after the pool answered", mm.Background(models.HTTP), "w-boot")
 	equalNames(t, "the spent background", mm.SpentBackground(models.HTTP), "pool")
-	// The gap after: spent for the staging, not the view.
-	mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
+	// Next test starts fresh per test.
+	mm.ServeExactTest("T2", []*models.Mock{ms["other"]})
+	if got := pollFirst(t, mm, "pool"); got != "pool" {
+		t.Fatalf("T2 did not get a fresh pool write recording: %s", got)
+	}
 	if got := pollFirst(t, mm, "pool"); got != "a miss" {
-		t.Fatalf("a pool recording a test spent answered again in the gap after it: %s", got)
+		t.Fatalf("a pool write recording answered twice in T2: %s", got)
 	}
 	// Another test's recording is never background.
 	for _, mk := range mm.Background(models.HTTP) {
@@ -724,6 +729,7 @@ func TestAnswersAndMissesHaveRoomOfTheirOwn(t *testing.T) {
 // rules have none; a scoped view forwards it.
 func TestKindBackgroundIgnoresPlace(t *testing.T) {
 	mm, ms := s12Set(t)
+	ms["w-later"].Spec.HTTPReq.Method = models.Method("PUT")
 	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 	mm.ServeExactWorker([]string{"w-boot"})
 	mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
@@ -817,16 +823,23 @@ func TestAByKindSpendFollowsTheViewTheCallWasReadIn(t *testing.T) {
 	})
 	t.Run("read in a test, spent after its end", func(t *testing.T) {
 		mm, ms := s12Set(t)
+		ms["w-later"].Spec.HTTPReq.Method = models.Method("PUT")
 		serve(mm)
 		mm.ServeExactTest("T1", []*models.Mock{ms["own"]})
-		held, _ := mm.HoldToRound(mm.MarkCallRound())
+		held1, _ := mm.HoldToRound(mm.MarkCallRound())
+		held2, _ := mm.HoldToRound(mm.MarkCallRound())
 		mm.ServeExactWorker(worker)
 		mm.ServeExactPool(models.PoolKeyNone, []string{"pool"})
-		spend(t, held, ms["w-later"])
+		spend(t, held1, ms["w-later"])
+		// Second held call read in T1 sees T1's per-test spend and is refused.
+		if integrations.SpendByKind(held2, ms["w-later"]) {
+			t.Fatal("second T1 held call was answered after T1's first call spent w-later by kind")
+		}
+		// With per-test outside spending, T2 starts fresh.
 		mm.ServeExactWorker(worker)
 		mm.ServeExactTest("T2", []*models.Mock{ms["other"]})
-		if got := pollFirst(t, mm, "w-later"); got != "a miss" {
-			t.Fatalf("T2's window was answered %s after T1's call spent w-later by kind past T1's end; want a miss: w-later answered T1's window", got)
+		if got := pollFirst(t, mm, "w-later"); got != "w-later" {
+			t.Fatalf("T2's window was answered %s; want w-later fresh per test", got)
 		}
 	})
 }
@@ -1011,6 +1024,7 @@ func TestAConsumeInAClosedViewIsSettledInTheViewThatReplacesIt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mm, ms := s12Set(t)
+			ms["pool"].Spec.HTTPReq.Method = models.Method("PUT")
 			mm.ServeExactBackground(models.RecordedWithS12Routing, []string{"pool"}, []string{"w-boot", "w-later"})
 			mm.ServeExactWorker([]string{"w-boot"})
 			mm.ServeExactPool("k", []string{"pool"}, ms["own"])

@@ -492,6 +492,33 @@ func (m *MockManager) rangeSessionMocksWithKeyIn(v *exactView, ix *integrations.
 	m.treesMu.RLock()
 	startup, session := m.startup, m.unfiltered
 	m.treesMu.RUnlock()
+	if v != nil && v.outside != nil && ((v.test != "" && v.outside.anyWindowUsed(v.epoch.Load())) || (v.test == "" && v.outside.anyBetween(v.epoch.Load()))) {
+		var collected []*models.Mock
+		var seen map[*models.Mock]struct{}
+		collect := func(mk *models.Mock) bool {
+			if startup != nil && startup.size() > 0 {
+				if _, dup := seen[mk]; dup {
+					return true
+				}
+				if seen == nil {
+					seen = make(map[*models.Mock]struct{}, 8)
+				}
+				seen[mk] = struct{}{}
+			}
+			collected = append(collected, mk)
+			return true
+		}
+		if startup != nil && startup.size() > 0 {
+			walk(startup, collect)
+		}
+		walk(session, collect)
+		for _, mk := range v.gapOrder(collected) {
+			if !fn(mk) {
+				break
+			}
+		}
+		return nil
+	}
 	// GetSessionMocks dedups by pointer only when the startup tier holds
 	// anything, and then across both tiers.
 	if startup == nil || startup.size() == 0 {

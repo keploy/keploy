@@ -9,18 +9,13 @@ import (
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
-// A recording of the set's background answers at most one call in a
-// replay's test windows: one of the worker scope's (mappings.yaml worker:),
-// and, under the background rules, one of the pool's (a recording no test
-// lists). An application that makes such a call in the background (a timer,
-// a janitor's sweep) makes it as often as the replay's timing lets it, so a
-// later identical call can land in another test's window after the
-// recording answered one. That call misses, and its miss names the
-// recording, its scope and when it answered (models.RepeatNote.Background):
-// judging reads that the call is the background's, not the test's. Before,
-// a background spend was never noted as an answer, so the miss named
-// nothing ("no_mocks, candidates 0"), and the test whose window the call
-// landed in failed on a call it never made at record.
+// With per-test outside spending, a background write (e.g. POST) answers at most one
+// call per test window (and an answersOnce/delivery recording at most once
+// across the staging). When a second equal write lands in the same test window
+// — or a delivery/answersOnce lands in a later test window — it misses, and
+// its miss names the recording, its scope and when it answered
+// (models.RepeatNote.Background): judging reads that the call is the
+// background's, not the test's.
 func TestABackgroundRecordingsLaterIdenticalMissNamesIt(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
 	for _, c := range []struct {
@@ -39,6 +34,8 @@ func TestABackgroundRecordingsLaterIdenticalMissNamesIt(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bg := workerProbe("mock-bg-x", time.Second, "/x", "background")
+			bg.Spec.HTTPReq.Method = models.Method("PUT")
+			rawPost := "PUT /x HTTP/1.1\r\nHost: deps\r\nContent-Length: 0\r\n\r\n"
 			mm := stagedManager(t, nil, []*models.Mock{bg})
 			names := []string{bg.Name}
 			c.serve(mm, names)
@@ -46,21 +43,16 @@ func TestABackgroundRecordingsLaterIdenticalMissNamesIt(t *testing.T) {
 			if !mm.ExactServing() {
 				t.Fatal("precondition: test-a is not served exactly")
 			}
-			if got, miss := httpMissCall(t, mm, "/x"); got != "background" {
-				t.Fatalf("test-a's GET /x was answered %q (miss %+v); want the background's recording", got, miss)
+			if got, miss := httpMissSend(t, mm, rawPost); got != "background" {
+				t.Fatalf("test-a's first POST /x was answered %q (miss %+v); want the background's recording", got, miss)
 			}
-			if c.scope == models.RepeatBackgroundPool {
-				mm.ServeExactPool(models.PoolKeyNone, names)
-			} else {
-				mm.ServeExactPool(models.PoolKeyNone, nil)
-			}
-			mm.ServeExactTest("test-b", nil)
-			got, miss := httpMissCall(t, mm, "/x")
+			// Second equal write in the same test misses and names the background recording.
+			got, miss := httpMissSend(t, mm, rawPost)
 			if got != "" {
-				t.Fatalf("test-b's GET /x was answered %q by a background recording that already answered one call", got)
+				t.Fatalf("test-a's second POST /x was answered %q by a background write that already answered once in test-a", got)
 			}
 			if miss.Repeat == nil || miss.Repeat.Mock != bg.Name || miss.ClosestMock != bg.Name {
-				t.Fatalf("test-b's GET /x missed with closest %q and repeat note %+v; want both naming %s, the background recording that answered test-a's call", miss.ClosestMock, miss.Repeat, bg.Name)
+				t.Fatalf("test-a's second POST /x missed with closest %q and repeat note %+v; want both naming %s", miss.ClosestMock, miss.Repeat, bg.Name)
 			}
 			if miss.Repeat.Background != c.scope {
 				t.Fatalf("the note names %s's scope %q; want %q", bg.Name, miss.Repeat.Background, c.scope)
@@ -70,6 +62,16 @@ func TestABackgroundRecordingsLaterIdenticalMissNamesIt(t *testing.T) {
 			}
 			if !strings.Contains(miss.NextSteps, c.scope) || strings.Contains(miss.NextSteps, "a recording of an earlier test") {
 				t.Fatalf("the miss's next step does not name the recording's scope %q, or calls it a test's: %s", c.scope, miss.NextSteps)
+			}
+			// With per-test outside spending, test-b starts fresh for an equal write.
+			if c.scope == models.RepeatBackgroundPool {
+				mm.ServeExactPool(models.PoolKeyNone, names)
+			} else {
+				mm.ServeExactPool(models.PoolKeyNone, nil)
+			}
+			mm.ServeExactTest("test-b", nil)
+			if got, miss := httpMissSend(t, mm, rawPost); got != "background" {
+				t.Fatalf("test-b's POST /x was answered %q (miss %+v); want fresh per-test answer", got, miss)
 			}
 		})
 	}

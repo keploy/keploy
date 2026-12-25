@@ -31,8 +31,10 @@ func TestAMissRepeatingASpentBackgroundRecordingFailsNoTest(t *testing.T) {
 	p := newServingProxy()
 	a.Proxy = p
 	ctx := context.Background()
+	sweep := pingMock("mock-1", "/sweep", "swept", t0)
+	sweep.Spec.HTTPReq.Method = models.Method("PUT")
 	require.NoError(t, a.StoreMocks(ctx, nil, []*models.Mock{
-		pingMock("mock-1", "/sweep", "swept", t0),
+		sweep,
 		pingMock("mock-2", "/a", "a", t0.Add(time.Second)),
 		pingMock("mock-3", "/b", "b", t0.Add(2*time.Second)),
 	}))
@@ -40,31 +42,34 @@ func TestAMissRepeatingASpentBackgroundRecordingFailsNoTest(t *testing.T) {
 	require.NoError(t, a.SetScopeWorker(ctx, map[string][]string{"o": {"mock-1"}}))
 	require.NoError(t, a.SetScopePool(ctx, map[string][]string{"o": {"mock-1"}}))
 	claimSelf(t, a)
-	got, e := runTest(t, a, p, "TestA", "/a", "/sweep")
-	require.Equal(t, []string{"200 a", "200 swept"}, got, "the worker recording answers the sweep in TestA's window")
+	// With per-test outside spending, a background write answers once per test and
+	// refuses a second equal write in the same test (charged to no test).
+	got, e := runTest(t, a, p, "TestA", "/a", "PUT /sweep", "PUT /sweep")
+	t.Logf("TestA got %v action=%q reason=%q", got, e.Action, e.Reason)
+	require.Equal(t, []string{"200 a", "200 swept"}, got[:2], "the worker recording answers the first sweep in TestA's window")
+	require.True(t, strings.HasPrefix(got[2], "502"), "a spent worker write answered a second sweep in TestA: %s", got[2])
+	require.NotEqual(t, models.ScopeActionFail, e.Action, "the background's repeated sweep failed TestA: %s", e.Reason)
+	// With per-test outside spending, TestB starts fresh for the worker write.
+	got, e = runTest(t, a, p, "TestB", "/b", "PUT /sweep")
+	require.Equal(t, []string{"200 b", "200 swept"}, got, "TestB starts fresh per test")
 	require.NotEqual(t, models.ScopeActionFail, e.Action, e.Reason)
-	got, e = runTest(t, a, p, "TestB", "/b", "/sweep")
-	t.Logf("TestB got %v action=%q reason=%q", got, e.Action, e.Reason)
-	require.Equal(t, "200 b", got[0])
-	require.True(t, strings.HasPrefix(got[1], "502"), "a spent worker recording answered a second sweep: %s", got[1])
-	require.NotEqual(t, models.ScopeActionFail, e.Action, "the background's repeated sweep failed TestB: %s", e.Reason)
 	ws, err := a.GetScopeWindows(ctx)
 	require.NoError(t, err)
 	for _, w := range ws {
-		if w.Name == "o::TestB" && w.Evidence != nil {
-			require.Empty(t, w.Evidence.Misses, "TestB's evidence lists the background's sweep")
+		if w.Name == "o::TestA" && w.Evidence != nil {
+			require.Empty(t, w.Evidence.Misses, "TestA's evidence lists the background's sweep")
 		}
 	}
 	var sweeps []models.UnmatchedCall
 	for _, m := range a.takeChargedMisses() {
-		if m.ActualSummary == "GET /sweep" {
+		if m.ActualSummary == "PUT /sweep" {
 			sweeps = append(sweeps, m)
 		}
 	}
 	require.Len(t, sweeps, 1, "the run's misses do not list the repeated sweep once")
 	m := sweeps[0]
 	require.Empty(t, m.ChargedTo, "the repeated sweep is charged to %s", m.ChargedTo)
-	require.Equal(t, "o::TestB", m.WindowOf, "the run's misses do not say which test's window the sweep landed in")
+	require.Equal(t, "o::TestA", m.WindowOf, "the run's misses do not say which test's window the sweep landed in")
 	require.NotNil(t, m.Repeat)
 	require.Equal(t, "mock-1", m.Repeat.Mock)
 	require.Equal(t, models.RepeatBackgroundWorker, m.Repeat.Background)
