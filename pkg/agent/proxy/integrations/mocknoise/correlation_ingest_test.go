@@ -1,6 +1,7 @@
 package mocknoise
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -13,9 +14,25 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
+
+// flattenJSONBody is the legacy full-DOM reference (json.Unmarshal +
+// matcher.Flatten) kept in tests to hold the streaming detector to identical
+// output.
+func flattenJSONBody(body string) map[string][]string {
+	b := strings.TrimSpace(body)
+	if b == "" {
+		return nil
+	}
+	var j interface{}
+	if err := json.Unmarshal([]byte(b), &j); err != nil {
+		return nil
+	}
+	return matcher.Flatten(j)
+}
 
 // correlationsByFullParse is CorrelationsFromMock as it was before the
 // request was read first: it parses and flattens both bodies of every mock

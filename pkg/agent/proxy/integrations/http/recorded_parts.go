@@ -141,12 +141,38 @@ func recordedParts(m *models.Mock) httpParts {
 }
 
 // recordedBody is r's body as the parts read it: the recorded body's own
-// bytes, never a copy (parseRecordedParts).
+// bytes, never a copy (parseRecordedParts). Callers must treat the returned
+// slice as read-only.
 func recordedBody(r *models.HTTPReq) []byte {
+	if r == nil {
+		return nil
+	}
 	if r.BodyUndecoded {
 		return []byte(r.BodyRaw)
 	}
 	return unsafe.Slice(unsafe.StringData(r.Body), len(r.Body))
+}
+
+// recordedBodyLen returns the byte length of r's effective body without
+// copying BodyRaw when BodyUndecoded is set.
+func recordedBodyLen(r *models.HTTPReq) int {
+	if r == nil {
+		return 0
+	}
+	if r.BodyUndecoded {
+		return len(r.BodyRaw)
+	}
+	return len(r.Body)
+}
+
+// readOnlyBytesString returns a zero-copy string view of b for strictly
+// ephemeral read-only operations within a call where b is never mutated and
+// the returned string never outlives b.
+func readOnlyBytesString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
 // recordedStrictURL is the recorded request's path and query as the strict

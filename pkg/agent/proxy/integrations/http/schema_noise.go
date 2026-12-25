@@ -26,7 +26,7 @@ func (httpNoiseAdapter) RecordedBody(m *models.Mock) ([]byte, bool) {
 	if m == nil || m.Spec.HTTPReq == nil {
 		return nil, false
 	}
-	return m.Spec.HTTPReq.EffectiveBodyBytes(), true
+	return recordedBody(m.Spec.HTTPReq), true
 }
 
 // StoredNoise returns the noise learned on this mock (kind-agnostic

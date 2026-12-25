@@ -1,13 +1,18 @@
 package mocknoise
 
 import (
-	"encoding/json"
+	"bytes"
+	"encoding/json/jsontext"
+	"errors"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode/utf8"
+	"unsafe"
 
-	"go.keploy.io/server/v3/pkg/matcher"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -46,18 +51,28 @@ func CorrelationsFromMock(logger *zap.Logger, m *models.Mock) []models.FieldCorr
 	if strings.TrimSpace(m.Spec.HTTPResp.Body) == "" {
 		return nil
 	}
-	reqFlat := flattenJSONBody(m.Spec.HTTPReq.Body)
+
+	// Stream the request body in O(depth) memory, retaining only string scalars
+	// accepted by appRandomClass (with duplicate-key last-wins invalidation
+	// inside each object frame, matching json.Unmarshal + matcher.Flatten).
+	reqMatches, ok := streamJSONStrings(m.Spec.HTTPReq.Body, func(v string) bool {
+		_, match := appRandomClass(v)
+		return match
+	})
+	if !ok || len(reqMatches) == 0 {
+		return nil
+	}
 
 	// The request is read first, and the answer only for the app-random values
 	// the request writes. This runs for every HTTP mock at replay start: an
 	// answer to a call that writes none, or whose raw text cannot hold one, is
 	// never parsed, so a large answer costs a few raw scans, not a parse and a
 	// flatten of the whole document.
-	written := make(map[string]string) // app-random request value → its class
-	for _, vals := range reqFlat {
-		for _, v := range vals {
-			if class, ok := appRandomClass(v); ok {
-				written[v] = class
+	written := make(map[string]string, len(reqMatches)) // app-random request value -> its class
+	for _, e := range reqMatches {
+		if _, exists := written[e.value]; !exists {
+			if class, match := appRandomClass(e.value); match {
+				written[e.value] = class
 			}
 		}
 	}
@@ -65,56 +80,496 @@ func CorrelationsFromMock(logger *zap.Logger, m *models.Mock) []models.FieldCorr
 		return nil
 	}
 
-	// Index the answer's scalar values the request wrote → the body paths that
-	// carry them. Other values are never looked up, so they are not kept.
+	// Stream the answer body in O(depth) memory, retaining only string scalars
+	// that appear in written.
+	respMatches, ok := streamJSONStrings(m.Spec.HTTPResp.Body, func(v string) bool {
+		_, exists := written[v]
+		return exists
+	})
+	if !ok || len(respMatches) == 0 {
+		return nil
+	}
+
 	respByValue := make(map[string][]string, len(written))
-	for path, vals := range flattenJSONBody(m.Spec.HTTPResp.Body) {
-		for _, v := range vals {
-			if _, ok := written[v]; ok {
-				respByValue[v] = append(respByValue[v], "body."+path)
-			}
-		}
+	for _, e := range respMatches {
+		respByValue[e.value] = append(respByValue[e.value], "body."+e.path)
 	}
 
 	var out []models.FieldCorrelation
-	seen := make(map[string]struct{})
-	for path, vals := range reqFlat {
-		for _, v := range vals {
-			respPaths, echoed := respByValue[v] // only written values are indexed
-			if !echoed {
-				continue
-			}
-			reqPath := "body." + path
-			if _, dup := seen[reqPath]; dup {
-				continue
-			}
-			seen[reqPath] = struct{}{}
-			rp := append([]string(nil), respPaths...)
-			sort.Strings(rp)
-			out = append(out, models.FieldCorrelation{
-				RequestPath:   reqPath,
-				ResponsePaths: rp,
-				RecordedValue: v,
-				ValueClass:    written[v],
-			})
+	seen := make(map[string]struct{}, len(reqMatches))
+	for _, e := range reqMatches {
+		respPaths, echoed := respByValue[e.value] // only written values are indexed
+		if !echoed {
+			continue
 		}
+		reqPath := "body." + e.path
+		if _, dup := seen[reqPath]; dup {
+			continue
+		}
+		seen[reqPath] = struct{}{}
+		rp := make([]string, len(respPaths))
+		for i, p := range respPaths {
+			rp[i] = strings.Clone(p)
+		}
+		sort.Strings(rp)
+		out = append(out, models.FieldCorrelation{
+			RequestPath:   strings.Clone(reqPath),
+			ResponsePaths: rp,
+			RecordedValue: strings.Clone(e.value),
+			ValueClass:    written[e.value],
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].RequestPath < out[j].RequestPath })
 	return out
 }
 
-// flattenJSONBody parses a JSON body and returns matcher.Flatten's path→values
-// map; nil for an empty or non-JSON body.
-func flattenJSONBody(body string) map[string][]string {
+const (
+	corrJSONMaxDepth    = 10000
+	maxPooledCorrBytes  = 64 << 10
+	compactDeadMinCount = 1024
+)
+
+type pooledCorrDec struct {
+	buf     bytes.Buffer
+	dec     *jsontext.Decoder
+	keys    []string
+	pathBuf []byte
+	stack   []corrContainerFrame
+}
+
+var corrDecPool = sync.Pool{
+	New: func() any {
+		p := &pooledCorrDec{
+			keys:    make([]string, 0, 16),
+			pathBuf: make([]byte, 0, 128),
+			stack:   make([]corrContainerFrame, 0, 16),
+		}
+		p.dec = jsontext.NewDecoder(
+			&p.buf,
+			jsontext.AllowInvalidUTF8(true),
+			jsontext.AllowDuplicateNames(true),
+		)
+		return p
+	},
+}
+
+type corrContainerFrame struct {
+	isObject    bool
+	openSeq     int
+	deadInFrame int
+}
+
+type corrLiveRef struct {
+	idx int
+	seq int
+}
+
+type jsonStringMatch struct {
+	path  string
+	value string
+	seq   int
+	dead  bool
+}
+
+type entryRange struct {
+	start int
+	end   int
+}
+
+type jsonMatchWalker struct {
+	body       string
+	dec        *jsontext.Decoder
+	keep       func(string) bool
+	keys       []string
+	pathBuf    []byte
+	stack      []corrContainerFrame
+	seq        int
+	entries    []jsonStringMatch
+	liveByPath map[string][]corrLiveRef
+}
+
+// readOnlyBytes returns a read-only []byte view of s without copying.
+// Callers must never mutate the returned slice.
+func readOnlyBytes(s string) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
+
+// streamJSONStrings walks a single JSON document in O(depth) memory using
+// encoding/json/jsontext and returns every string scalar accepted by keep
+// together with its matcher.Flatten path, preserving document/array order,
+// json.Unmarshal's last-key-wins duplicate-object-key semantics, and
+// matcher.Flatten's sibling-key overwrite semantics for colliding dotted paths.
+// Any syntax error, nesting past 10000, float64 out-of-range number, or
+// trailing token after the root value returns (nil, false), identical to
+// json.Unmarshal.
+func streamJSONStrings(body string, keep func(string) bool) ([]jsonStringMatch, bool) {
 	b := strings.TrimSpace(body)
 	if b == "" {
-		return nil
+		return nil, false
 	}
-	var j interface{}
-	if err := json.Unmarshal([]byte(b), &j); err != nil {
-		return nil
+
+	var w jsonMatchWalker
+	w.body = b
+	w.keep = keep
+
+	if len(b) <= maxPooledCorrBytes {
+		p := corrDecPool.Get().(*pooledCorrDec)
+		p.buf = *bytes.NewBuffer(readOnlyBytes(b))
+		p.dec.Reset(
+			&p.buf,
+			jsontext.AllowInvalidUTF8(true),
+			jsontext.AllowDuplicateNames(true),
+		)
+		w.dec = p.dec
+		w.keys = p.keys[:0]
+		w.pathBuf = p.pathBuf[:0]
+		w.stack = p.stack[:0]
+		defer func() {
+			clear(w.keys[:cap(w.keys)])
+			if cap(w.keys) <= 64 {
+				p.keys = w.keys[:0]
+			} else {
+				clear(p.keys[:cap(p.keys)])
+				p.keys = p.keys[:0]
+			}
+			if cap(w.pathBuf) <= 4<<10 {
+				p.pathBuf = w.pathBuf[:0]
+			}
+			if cap(w.stack) <= 64 {
+				p.stack = w.stack[:0]
+			}
+			p.buf = bytes.Buffer{}
+			p.dec.Reset(&p.buf)
+			corrDecPool.Put(p)
+		}()
+	} else {
+		w.dec = jsontext.NewDecoder(
+			bytes.NewBuffer(readOnlyBytes(b)),
+			jsontext.AllowInvalidUTF8(true),
+			jsontext.AllowDuplicateNames(true),
+		)
+		w.keys = make([]string, 0, 16)
+		w.pathBuf = make([]byte, 0, 128)
+		w.stack = make([]corrContainerFrame, 0, 16)
 	}
-	return matcher.Flatten(j)
+
+	if !w.walkValue(0) {
+		return nil, false
+	}
+	if _, err := w.dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return w.entries, true
+}
+
+func skipCorrJSONWS(body string, off int) int {
+	for off < len(body) {
+		switch body[off] {
+		case ' ', '\t', '\r', '\n', ':', ',':
+			off++
+		default:
+			return off
+		}
+	}
+	return off
+}
+
+func (w *jsonMatchWalker) readString() (string, bool) {
+	start := skipCorrJSONWS(w.body, int(w.dec.InputOffset()))
+	tok, err := w.dec.ReadToken()
+	if err != nil || tok.Kind() != '"' {
+		return "", false
+	}
+	end := int(w.dec.InputOffset())
+	if end-start >= 2 && end <= len(w.body) && w.body[start] == '"' && w.body[end-1] == '"' {
+		inner := w.body[start+1 : end-1]
+		if strings.IndexByte(inner, '\\') < 0 && utf8.ValidString(inner) {
+			return inner, true
+		}
+	}
+	return tok.String(), true
+}
+
+func (w *jsonMatchWalker) currentPath() string {
+	keys := w.keys
+	for len(keys) > 0 && keys[len(keys)-1] == "" {
+		keys = keys[:len(keys)-1]
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	if len(keys) == 1 {
+		return keys[0]
+	}
+	w.pathBuf = w.pathBuf[:0]
+	for i, k := range keys {
+		if i > 0 {
+			w.pathBuf = append(w.pathBuf, '.')
+		}
+		w.pathBuf = append(w.pathBuf, k...)
+	}
+	return string(w.pathBuf)
+}
+
+func (w *jsonMatchWalker) findLCADepth(seq int) int {
+	lo, hi := 0, len(w.stack)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if w.stack[mid].openSeq < seq {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo - 1
+}
+
+// killPathCollisions invalidates earlier live entries with the same flattened
+// path whenever their lowest common ancestor with the current leaf is a JSON
+// object (sibling keys overwrite in matcher.Flatten; array elements append).
+func (w *jsonMatchWalker) killPathCollisions(path string) {
+	refs := w.liveByPath[path]
+	if len(refs) == 0 {
+		return
+	}
+	for len(refs) > 0 {
+		ref := refs[len(refs)-1]
+		if w.entries[ref.idx].dead {
+			refs = refs[:len(refs)-1]
+			continue
+		}
+		d := w.findLCADepth(ref.seq)
+		if d < 0 || !w.stack[d].isObject {
+			break
+		}
+		w.entries[ref.idx].dead = true
+		w.stack[d].deadInFrame++
+		refs = refs[:len(refs)-1]
+	}
+	if len(refs) == 0 {
+		delete(w.liveByPath, path)
+	} else {
+		w.liveByPath[path] = refs
+	}
+}
+
+func (w *jsonMatchWalker) dropLiveFrom(start int) {
+	for i := len(w.entries) - 1; i >= start; i-- {
+		p := w.entries[i].path
+		refs := w.liveByPath[p]
+		for len(refs) > 0 && refs[len(refs)-1].idx >= start {
+			refs = refs[:len(refs)-1]
+		}
+		if len(refs) == 0 {
+			delete(w.liveByPath, p)
+		} else {
+			w.liveByPath[p] = refs
+		}
+	}
+}
+
+func (w *jsonMatchWalker) compactDead(frameStart int) {
+	if len(w.liveByPath) > 0 {
+		w.dropLiveFrom(frameStart)
+	}
+	dst := frameStart
+	for i := frameStart; i < len(w.entries); i++ {
+		if !w.entries[i].dead {
+			w.entries[dst] = w.entries[i]
+			if w.liveByPath != nil {
+				p := w.entries[dst].path
+				w.liveByPath[p] = append(w.liveByPath[p], corrLiveRef{idx: dst, seq: w.entries[dst].seq})
+			}
+			dst++
+		}
+	}
+	clear(w.entries[dst:])
+	w.entries = w.entries[:dst]
+}
+
+func (w *jsonMatchWalker) compactFrame(frameStart int, keyRanges map[string]entryRange) {
+	if len(w.liveByPath) > 0 {
+		w.dropLiveFrom(frameStart)
+	}
+	n := len(w.entries) - frameStart
+	remap := make([]int, n+1)
+	dst := frameStart
+	for i := 0; i < n; i++ {
+		remap[i] = dst
+		if !w.entries[frameStart+i].dead {
+			w.entries[dst] = w.entries[frameStart+i]
+			if w.liveByPath != nil {
+				p := w.entries[dst].path
+				w.liveByPath[p] = append(w.liveByPath[p], corrLiveRef{idx: dst, seq: w.entries[dst].seq})
+			}
+			dst++
+		}
+	}
+	remap[n] = dst
+	clear(w.entries[dst:])
+	w.entries = w.entries[:dst]
+	for k, r := range keyRanges {
+		ns, ne := remap[r.start-frameStart], remap[r.end-frameStart]
+		if ns == ne {
+			delete(keyRanges, k)
+		} else {
+			keyRanges[k] = entryRange{start: ns, end: ne}
+		}
+	}
+}
+
+func (w *jsonMatchWalker) walkValue(depth int) bool {
+	switch w.dec.PeekKind() {
+	case '{':
+		if depth+1 > corrJSONMaxDepth {
+			return false
+		}
+		if _, err := w.dec.ReadToken(); err != nil {
+			return false
+		}
+		frameStart := len(w.entries)
+		frameDepth := len(w.stack)
+		w.stack = append(w.stack, corrContainerFrame{isObject: true, openSeq: w.seq})
+		var keyRanges map[string]entryRange
+		for w.dec.PeekKind() != '}' {
+			if w.dec.PeekKind() != '"' {
+				return false
+			}
+			key, ok := w.readString()
+			if !ok {
+				return false
+			}
+			if keyRanges != nil {
+				if prev, dup := keyRanges[key]; dup {
+					if prev.end == len(w.entries) {
+						for i := prev.start; i < len(w.entries); i++ {
+							if w.entries[i].dead {
+								w.stack[frameDepth].deadInFrame--
+							}
+						}
+						if len(w.liveByPath) > 0 {
+							w.dropLiveFrom(prev.start)
+						}
+						clear(w.entries[prev.start:])
+						w.entries = w.entries[:prev.start]
+					} else {
+						for i := prev.start; i < prev.end; i++ {
+							if !w.entries[i].dead {
+								w.entries[i].dead = true
+								w.stack[frameDepth].deadInFrame++
+							}
+						}
+					}
+					delete(keyRanges, key)
+					if w.stack[frameDepth].deadInFrame > compactDeadMinCount && w.stack[frameDepth].deadInFrame*2 >= len(w.entries)-frameStart {
+						w.compactFrame(frameStart, keyRanges)
+						w.stack[frameDepth].deadInFrame = 0
+					}
+				}
+			}
+			w.seq++
+			keyStart := len(w.entries)
+			w.keys = append(w.keys, key)
+			ok = w.walkValue(depth + 1)
+			w.keys = w.keys[:len(w.keys)-1]
+			if !ok {
+				return false
+			}
+			if len(w.entries) > keyStart {
+				if keyRanges == nil {
+					keyRanges = make(map[string]entryRange, 4)
+				}
+				keyRanges[key] = entryRange{start: keyStart, end: len(w.entries)}
+			}
+			if w.stack[frameDepth].deadInFrame > compactDeadMinCount && w.stack[frameDepth].deadInFrame*2 >= len(w.entries)-frameStart {
+				w.compactFrame(frameStart, keyRanges)
+				w.stack[frameDepth].deadInFrame = 0
+			}
+		}
+		if _, err := w.dec.ReadToken(); err != nil {
+			return false
+		}
+		if w.stack[frameDepth].deadInFrame > 0 {
+			w.compactDead(frameStart)
+		}
+		w.stack = w.stack[:frameDepth]
+		return true
+
+	case '[':
+		if depth+1 > corrJSONMaxDepth {
+			return false
+		}
+		if _, err := w.dec.ReadToken(); err != nil {
+			return false
+		}
+		frameDepth := len(w.stack)
+		w.stack = append(w.stack, corrContainerFrame{isObject: false, openSeq: w.seq})
+		for w.dec.PeekKind() != ']' {
+			w.seq++
+			if !w.walkValue(depth + 1) {
+				return false
+			}
+		}
+		if _, err := w.dec.ReadToken(); err != nil {
+			return false
+		}
+		w.stack = w.stack[:frameDepth]
+		return true
+
+	case '"':
+		v, ok := w.readString()
+		if !ok {
+			return false
+		}
+		keep := w.keep(v)
+		if keep || len(w.liveByPath) > 0 {
+			p := w.currentPath()
+			if len(w.liveByPath) > 0 {
+				w.killPathCollisions(p)
+			}
+			if keep {
+				idx := len(w.entries)
+				w.entries = append(w.entries, jsonStringMatch{
+					path:  p,
+					value: v,
+					seq:   w.seq,
+				})
+				if w.liveByPath == nil {
+					w.liveByPath = make(map[string][]corrLiveRef, 4)
+				}
+				w.liveByPath[p] = append(w.liveByPath[p], corrLiveRef{idx: idx, seq: w.seq})
+			}
+		}
+		return true
+
+	case '0':
+		tok, err := w.dec.ReadToken()
+		if err != nil {
+			return false
+		}
+		if _, err := tok.Float(); err != nil {
+			return false
+		}
+		if len(w.liveByPath) > 0 {
+			w.killPathCollisions(w.currentPath())
+		}
+		return true
+
+	case 't', 'f', 'n':
+		if _, err := w.dec.ReadToken(); err != nil {
+			return false
+		}
+		if len(w.liveByPath) > 0 {
+			w.killPathCollisions(w.currentPath())
+		}
+		return true
+
+	default:
+		return false
+	}
 }
 
 // answerMayHold reports, from a JSON answer's raw text and without parsing
@@ -179,7 +634,13 @@ var (
 // words (names, enum labels). A false positive here would wrongly wildcard a
 // field that must match exactly.
 func appRandomClass(v string) (string, bool) {
+	if len(v) < 16 {
+		return "", false
+	}
 	s := strings.TrimSpace(v)
+	if len(s) < 16 {
+		return "", false
+	}
 	switch {
 	case uuidRe.MatchString(s):
 		return "uuid", true

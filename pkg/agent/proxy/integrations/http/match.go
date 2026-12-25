@@ -722,7 +722,7 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(ctx context.Context, input *req, epo
 		if _, uerr := parseRecordedURL(op.Spec.HTTPReq.URL); uerr != nil || !openAtStopPathMatches(rawURLPathOnly(op.Spec.HTTPReq.URL), input.url.EscapedPath(), op.Noise) {
 			continue
 		}
-		if nonKeployQueryEqualWithRedacted(liveQ, queryOf(op.Spec.HTTPReq), op.Noise) && op.Spec.HTTPReq.Body == string(input.body) {
+		if nonKeployQueryEqualWithRedacted(liveQ, queryOf(op.Spec.HTTPReq), op.Noise) && bytes.Equal(readOnlyStringBytes(op.Spec.HTTPReq.Body), input.body) {
 			return true
 		}
 	}
@@ -841,7 +841,7 @@ func shouldHoldOpenAtStopRearmFor(input *req, candidates []*models.Mock, headerN
 		liveHdr[lk] = strings.Join(vals, ",")
 	}
 	liveQ := input.url.Query()
-	liveBody := string(input.body)
+	liveBody := readOnlyBytesString(input.body)
 
 	for _, op := range open {
 		outranksAll := true
@@ -4889,7 +4889,7 @@ func sameCursorRequest(m, want *models.Mock) bool {
 		isExpectContinueRefused(m) == isExpectContinueRefused(want) &&
 		m.Spec.HTTPReq.Method == want.Spec.HTTPReq.Method &&
 		m.Spec.HTTPReq.URL == want.Spec.HTTPReq.URL &&
-		m.Spec.HTTPReq.EffectiveBody() == want.Spec.HTTPReq.EffectiveBody()
+		bytes.Equal(recordedBody(m.Spec.HTTPReq), recordedBody(want.Spec.HTTPReq))
 }
 
 // servedBefore orders two recordings the open test may be answered with. When
@@ -6321,7 +6321,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 // byte: the exact-body pass's first answer (exactBodyMatch, keyedExactBody).
 func (h *HTTP) byteEqualBody(body []byte, mocks []*models.Mock) *models.Mock {
 	for _, mock := range mocks {
-		if mock.Spec.HTTPReq.EffectiveBody() == string(body) {
+		if bytes.Equal(recordedBody(mock.Spec.HTTPReq), body) {
 			if ce := h.Logger.Check(zap.DebugLevel, "http mock matched"); ce != nil {
 				ce.Write(zap.String("mock", mock.Name),
 					zap.Float64("match_percentage", 100.0),
@@ -6369,17 +6369,17 @@ func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched
 	// Auto-replay admission-rewritten env pass: match a unique body whose only
 	// differences are exact admission env rewrites, before mocknoise learns.
 	if envrewrite.Active(ctx) {
-		reqBodyStr := string(body)
+		reqBodyStr := readOnlyBytesString(body)
 		isJSON := pkg.IsJSON(body)
 		var envMatched *models.Mock
 		envMatches := 0
 		for _, mock := range schemaMatched {
-			mockBody := mock.Spec.HTTPReq.EffectiveBody()
+			mockBodyBytes := recordedBody(mock.Spec.HTTPReq)
 			matched := false
-			if isJSON && pkg.IsJSON([]byte(mockBody)) {
-				matched = envrewrite.MatchJSONBody(ctx, []byte(mockBody), body)
+			if isJSON && pkg.IsJSON(mockBodyBytes) {
+				matched = envrewrite.MatchJSONBody(ctx, mockBodyBytes, body)
 			} else {
-				_, matched = envrewrite.MatchValue(ctx, mockBody, reqBodyStr)
+				_, matched = envrewrite.MatchValue(ctx, readOnlyBytesString(mockBodyBytes), reqBodyStr)
 			}
 			if matched && held(mock) {
 				envMatched = mock
@@ -6392,11 +6392,31 @@ func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched
 	}
 
 	// Second pass: noise-aware match for mocks with obfuscated values.
+	// Stop the pre-scan at the first candidate with a valid NoiseChecker so we
+	// skip JSON unmarshaling and form heuristics when no candidate carries
+	// valid noise patterns, while building subsequent candidates' checkers
+	// lazily in the loop so candidates after a match never compile regexes.
+	firstNoiseIdx := -1
+	var firstNoiseChecker *util.NoiseChecker
+	for i, mock := range schemaMatched {
+		if len(mock.Noise) == 0 {
+			continue
+		}
+		if nc := util.NewNoiseChecker(mock.Noise); nc != nil {
+			firstNoiseIdx = i
+			firstNoiseChecker = nc
+			break
+		}
+	}
+	if firstNoiseIdx < 0 {
+		return false, nil
+	}
+
 	// Pre-compute request-side properties once so we don't re-derive them per
 	// candidate mock: JSON unmarshaling for the JSON-noise path, and the
 	// form-encoded heuristic (which itself runs url.ParseQuery) for the
 	// form-body path.
-	reqBodyStr := string(body)
+	reqBodyStr := readOnlyBytesString(body)
 	isReqJSON := pkg.IsJSON(body)
 	var reqData interface{}
 	if isReqJSON {
@@ -6406,13 +6426,23 @@ func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched
 	}
 	reqIsForm := !isReqJSON && looksLikeFormEncoded(reqBodyStr)
 
-	for _, mock := range schemaMatched {
-		nc := util.NewNoiseChecker(mock.Noise)
-		if nc == nil {
-			continue // no noise patterns → already checked in first pass
+	for i := firstNoiseIdx; i < len(schemaMatched); i++ {
+		mock := schemaMatched[i]
+		var nc *util.NoiseChecker
+		if i == firstNoiseIdx {
+			nc = firstNoiseChecker
+		} else {
+			if len(mock.Noise) == 0 {
+				continue
+			}
+			nc = util.NewNoiseChecker(mock.Noise)
+			if nc == nil {
+				continue // no noise patterns -> already checked in first pass
+			}
 		}
 
-		mockBody := mock.Spec.HTTPReq.EffectiveBody()
+		mockBodyBytes := recordedBody(mock.Spec.HTTPReq)
+		mockBody := readOnlyBytesString(mockBodyBytes)
 
 		// If the entire body is a single noisy value, auto-match
 		// (schema match already filtered by URL, method, headers)
@@ -6445,12 +6475,12 @@ func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched
 		}
 
 		// JSON-level comparison skipping noisy fields
-		if !isReqJSON || !pkg.IsJSON([]byte(mockBody)) {
+		if !isReqJSON || !pkg.IsJSON(mockBodyBytes) {
 			continue
 		}
 
 		var mockData interface{}
-		if err := json.Unmarshal([]byte(mockBody), &mockData); err != nil {
+		if err := json.Unmarshal(mockBodyBytes, &mockData); err != nil {
 			continue
 		}
 
@@ -6487,15 +6517,15 @@ func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched
 // Keeping unnoisedLit separate lets Pass 2 never steal a literal-URL mock
 // whose Mock.Noise is empty, without altering Pass 2 when no noised mock matches.
 func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, urlRes []*regexp.Regexp, schemaMatched []*models.Mock, held func(*models.Mock) bool) (pass1, pass2, unnoisedLit []*models.Mock) {
-	reqBodyStr := string(input.body)
 	for _, m := range schemaMatched {
-		if m != nil && m.Spec.HTTPReq != nil && m.Spec.HTTPReq.EffectiveBody() == reqBodyStr {
+		if m != nil && m.Spec.HTTPReq != nil && bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
 			pass1 = append(pass1, m)
 		}
 	}
 	if len(pass1) > 0 {
 		return pass1, nil, nil
 	}
+	reqBodyStr := readOnlyBytesString(input.body)
 	if envrewrite.Active(ctx) {
 		isJSON := pkg.IsJSON(input.body)
 		var envHits []*models.Mock
@@ -6503,12 +6533,12 @@ func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, ur
 			if m == nil || m.Spec.HTTPReq == nil {
 				continue
 			}
-			mockBody := m.Spec.HTTPReq.EffectiveBody()
+			mockBodyBytes := recordedBody(m.Spec.HTTPReq)
 			matched := false
-			if isJSON && pkg.IsJSON([]byte(mockBody)) {
-				matched = envrewrite.MatchJSONBody(ctx, []byte(mockBody), input.body)
+			if isJSON && pkg.IsJSON(mockBodyBytes) {
+				matched = envrewrite.MatchJSONBody(ctx, mockBodyBytes, input.body)
 			} else {
-				_, matched = envrewrite.MatchValue(ctx, mockBody, reqBodyStr)
+				_, matched = envrewrite.MatchValue(ctx, readOnlyBytesString(mockBodyBytes), reqBodyStr)
 			}
 			if matched && held(m) {
 				envHits = append(envHits, m)
@@ -6517,6 +6547,19 @@ func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, ur
 		if len(envHits) == 1 {
 			return envHits, nil, nil
 		}
+	}
+	needsPass2 := false
+	for _, m := range schemaMatched {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		if len(m.Noise) > 0 || httpURLRedactedSlots(input, m, urlRes) == 0 {
+			needsPass2 = true
+			break
+		}
+	}
+	if !needsPass2 {
+		return nil, nil, nil
 	}
 	isReqJSON := pkg.IsJSON(input.body)
 	var reqData interface{}
@@ -6530,7 +6573,8 @@ func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, ur
 		if mock == nil || mock.Spec.HTTPReq == nil {
 			continue
 		}
-		mockBody := mock.Spec.HTTPReq.EffectiveBody()
+		mockBodyBytes := recordedBody(mock.Spec.HTTPReq)
+		mockBody := readOnlyBytesString(mockBodyBytes)
 		nc := util.NewNoiseChecker(mock.Noise)
 		if nc == nil {
 			if httpURLRedactedSlots(input, mock, urlRes) == 0 {
@@ -6540,9 +6584,9 @@ func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, ur
 					}
 					continue
 				}
-				if isReqJSON && pkg.IsJSON([]byte(mockBody)) {
+				if isReqJSON && pkg.IsJSON(mockBodyBytes) {
 					var mockData interface{}
-					if json.Unmarshal([]byte(mockBody), &mockData) == nil && reflect.DeepEqual(mockData, reqData) && held(mock) {
+					if json.Unmarshal(mockBodyBytes, &mockData) == nil && reflect.DeepEqual(mockData, reqData) && held(mock) {
 						unnoisedLit = append(unnoisedLit, mock)
 					}
 				}
@@ -6559,11 +6603,11 @@ func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, ur
 			}
 			continue
 		}
-		if !isReqJSON || !pkg.IsJSON([]byte(mockBody)) {
+		if !isReqJSON || !pkg.IsJSON(mockBodyBytes) {
 			continue
 		}
 		var mockData interface{}
-		if err := json.Unmarshal([]byte(mockBody), &mockData); err != nil {
+		if err := json.Unmarshal(mockBodyBytes, &mockData); err != nil {
 			continue
 		}
 		matched, total, _ := util.JSONBodyMatchScore(mockData, reqData, nc)
@@ -6598,7 +6642,7 @@ func (h *HTTP) exactBodyMatchesForRedactionCtx(ctx context.Context, input *req, 
 // of mock's recorded body. A body that does not read as a JSON object is
 // logged by its size alone.
 func (h *HTTP) bodyMatch(mock *models.Mock, reqBody []byte) (bool, error) {
-	mockBody := mock.Spec.HTTPReq.EffectiveBodyBytes()
+	mockBody := recordedBody(mock.Spec.HTTPReq)
 	var mockData map[string]any
 	var reqData map[string]any
 	err := json.Unmarshal(mockBody, &mockData)
@@ -8950,7 +8994,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 	// Value redaction runs inside the diff builder BEFORE the 256-byte cut so
 	// placeholders and secrets of any length are never truncated before
 	// anchored noise patterns or secret regexes inspect them.
-	if len(diffBody) > 0 && pkg.IsJSON([]byte(mockReq.Body)) && pkg.IsJSON(diffBody) {
+	if len(diffBody) > 0 && pkg.IsJSON(readOnlyStringBytes(mockReq.Body)) && pkg.IsJSON(diffBody) {
 		ignore, typeStrict := mocknoise.StrictNoise(userBodyNoise, closestMock.Spec.ReqBodyNoise)
 		fieldDiffs = append(fieldDiffs, mismatch.JSONBodyDiffsWithTypeStrictRedacted(mockReq.Body, string(diffBody), ignore, typeStrict, places.shouldRedactValue)...)
 	}
@@ -9015,7 +9059,7 @@ func (h *HTTP) buildHTTPMismatchReportOf(ctx context.Context, request *http.Requ
 		// against a JSON recording differs whole, which names no field.)
 		// A field only one side holds is named missing on the other
 		// (sides.kind), any other as changed in value.
-		if pkg.IsJSON([]byte(mockReq.Body)) {
+		if pkg.IsJSON(readOnlyStringBytes(mockReq.Body)) {
 			live := mocknoise.NewJSONBody(diffBody)
 			recorded, _ := h.ownBodies.read(closestMock) // mockReq is its request
 			oneSide := fieldsOnOneSide(closestMock, recorded.json(), live)

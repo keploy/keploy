@@ -33,7 +33,13 @@ func requestKeys(m *models.Mock) []string {
 	if !ok {
 		return nil
 	}
-	return []string{requestKey(string(m.Spec.HTTPReq.Method), path, maphash.String(requestSeed, m.Spec.HTTPReq.EffectiveBody()))}
+	var bodyHash uint64
+	if m.Spec.HTTPReq.BodyUndecoded {
+		bodyHash = maphash.Bytes(requestSeed, m.Spec.HTTPReq.BodyRaw)
+	} else {
+		bodyHash = maphash.String(requestSeed, m.Spec.HTTPReq.Body)
+	}
+	return []string{requestKey(string(m.Spec.HTTPReq.Method), path, bodyHash)}
 }
 
 // requestKey is the key of a request by its method, its path and its body's

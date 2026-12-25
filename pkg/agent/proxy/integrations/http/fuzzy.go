@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -121,7 +122,7 @@ func recordedBytes(mocks []*models.Mock, method models.Method) int64 {
 			continue
 		}
 		if method == "" || m.Spec.HTTPReq.Method == method {
-			n += int64(len(m.Spec.HTTPReq.EffectiveBody()))
+			n += int64(recordedBodyLen(m.Spec.HTTPReq))
 		}
 	}
 	return n
@@ -131,7 +132,7 @@ func recordedBytes(mocks []*models.Mock, method models.Method) int64 {
 // redacted padding doesn't skew a score. A ranking reads it candidate by
 // candidate and keeps none: with noise it is a copy of each.
 func fuzzyBody(m *models.Mock) string {
-	return util.StripNoisyJSON(m.Spec.HTTPReq.EffectiveBody(), util.NewNoiseChecker(m.Noise))
+	return util.StripNoisyJSON(readOnlyBytesString(recordedBody(m.Spec.HTTPReq)), util.NewNoiseChecker(m.Noise))
 }
 
 // trimCommonEnds cuts what a and b share at their start and then at their
@@ -300,9 +301,8 @@ func (h *HTTP) performFuzzyMatch(ctx context.Context, tcsMocks []*models.Mock, b
 		ce.Write(zap.Strings("mock names", mockNamesOf(tcsMocks)))
 	}
 
-	req := string(body)
 	for _, mock := range tcsMocks {
-		if mock.Spec.HTTPReq.EffectiveBody() == req {
+		if bytes.Equal(recordedBody(mock.Spec.HTTPReq), body) {
 			if ce := h.Logger.Check(zap.DebugLevel, "http mock matched"); ce != nil {
 				ce.Write(zap.String("mock", mock.Name),
 					zap.Float64("match_percentage", 100.0),
@@ -311,6 +311,8 @@ func (h *HTTP) performFuzzyMatch(ctx context.Context, tcsMocks []*models.Mock, b
 			return true, mock, nil
 		}
 	}
+
+	req := readOnlyBytesString(body)
 
 	// String-based fuzzy matching (Levenshtein distance)
 	if util.IsASCII(req) && levenshteinFits(ctx, req, tcsMocks) {
