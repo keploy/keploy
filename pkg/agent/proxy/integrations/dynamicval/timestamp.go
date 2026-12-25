@@ -2751,25 +2751,65 @@ func isTimeOrDateWordFieldName(fieldName string) bool {
 	return hasTimeWord
 }
 
+func fieldNameHasClockUnitWord(fieldName string, targets ...string) bool {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	words := splitIdentifierWords(leaf)
+	if len(words) == 0 {
+		return false
+	}
+	last := words[len(words)-1]
+	switch last {
+	case "id", "ids", "code", "status", "state", "type", "kind", "name", "email", "phone":
+		return false
+	}
+	matched := false
+	for _, w := range words {
+		switch w {
+		case "amount", "price", "cost", "balance", "qty", "quantity", "count",
+			"limit", "max", "min", "avg", "sum", "rate", "per", "timeout",
+			"ttl", "duration", "age", "fee", "tax", "discount", "score",
+			"weight", "size", "offset", "page", "retries", "retry":
+			return false
+		}
+		for _, t := range targets {
+			if w == t {
+				matched = true
+			}
+		}
+	}
+	return matched
+}
+
 func calendarEpochDay(t time.Time) int {
 	return int(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400)
 }
 
 // isExactClockShortTimePair matches HHmmss (6 digits), day_of_year (1..3
-// digits, 1..366), and epoch day (5 digits, days since 1970-01-01) ONLY when
-// both sides are an exact match for their own clocks in one common zone AND
-// fieldName contains a time/date word.
+// digits, 1..366), epoch day (5 digits, days since 1970-01-01), epoch hour
+// (6 digits under an "hour"/"hours" field name), and epoch minute (8 digits
+// under a "minute"/"minutes" field name) ONLY when both sides match their own
+// clocks (or share the exact same distance from their clocks for epoch
+// hour/minute) AND fieldName carries the matching time word.
 func isExactClockShortTimePair(recVal, liveVal string, opts Options) bool {
 	if opts.RecordedAt.IsZero() || opts.FieldName == "" {
 		return false
 	}
 	rl, ll := len(recVal), len(liveVal)
-	validLen := (rl == 6 && ll == 6) || (rl == 5 && ll == 5) ||
+	validLen := (rl == 8 && ll == 8) || (rl == 6 && ll == 6) || (rl == 5 && ll == 5) ||
 		(rl >= 1 && rl <= 3 && ll >= 1 && ll <= 3)
 	if !validLen || !isAllDigits(recVal) || !isAllDigits(liveVal) {
 		return false
 	}
-	if !isTimeOrDateWordFieldName(opts.FieldName) {
+	hasTimeName := isTimeOrDateWordFieldName(opts.FieldName)
+	hasHourName := rl == 6 && ll == 6 && fieldNameHasClockUnitWord(opts.FieldName, "hour", "hours")
+	hasMinuteName := rl == 8 && ll == 8 && fieldNameHasClockUnitWord(opts.FieldName, "minute", "minutes")
+	if !hasTimeName && !hasHourName && !hasMinuteName {
 		return false
 	}
 	origNowLoc := time.Local
@@ -2779,29 +2819,71 @@ func isExactClockShortTimePair(recVal, liveVal string, opts Options) bool {
 	} else {
 		origNowLoc = now.Location()
 	}
-	// 1. HHmmss (6 digits).
-	if len(recVal) == 6 && len(liveVal) == 6 {
-		parseHMS := func(s string) (h, m, sec int, ok bool) {
-			h = int(s[0]-'0')*10 + int(s[1]-'0')
-			m = int(s[2]-'0')*10 + int(s[3]-'0')
-			sec = int(s[4]-'0')*10 + int(s[5]-'0')
-			if h > 23 || m > 59 || sec > 59 {
-				return 0, 0, 0, false
+	// 1. 6 digits: HHmmss (under a time/date name) or epoch hour since 1970
+	//    (under an "hour"/"hours" name, own clock or same distance within 1y).
+	if rl == 6 && ll == 6 {
+		if hasTimeName {
+			parseHMS := func(s string) (h, m, sec int, ok bool) {
+				h = int(s[0]-'0')*10 + int(s[1]-'0')
+				m = int(s[2]-'0')*10 + int(s[3]-'0')
+				sec = int(s[4]-'0')*10 + int(s[5]-'0')
+				if h > 23 || m > 59 || sec > 59 {
+					return 0, 0, 0, false
+				}
+				return h, m, sec, true
 			}
-			return h, m, sec, true
+			if rh, rm, rs, ok1 := parseHMS(recVal); ok1 {
+				if lh, lm, ls, ok2 := parseHMS(liveVal); ok2 {
+					if matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+						return recT.Hour() == rh && recT.Minute() == rm && recT.Second() == rs &&
+							liveT.Hour() == lh && liveT.Minute() == lm && liveT.Second() == ls
+					}) {
+						return true
+					}
+				}
+			}
 		}
-		if rh, rm, rs, ok1 := parseHMS(recVal); ok1 {
-			if lh, lm, ls, ok2 := parseHMS(liveVal); ok2 {
-				return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
-					return recT.Hour() == rh && recT.Minute() == rm && recT.Second() == rs &&
-						liveT.Hour() == lh && liveT.Minute() == lm && liveT.Second() == ls
-				})
+		if hasHourName {
+			rv, err1 := strconv.ParseInt(recVal, 10, 64)
+			lv, err2 := strconv.ParseInt(liveVal, 10, 64)
+			if err1 == nil && err2 == nil && rv >= 262800 && rv <= 999999 && lv >= 262800 && lv <= 999999 && rv != lv {
+				recHour := opts.RecordedAt.UTC().Unix() / 3600
+				liveHour := now.UTC().Unix() / 3600
+				if rv == recHour && lv == liveHour {
+					return true
+				}
+				const maxHourDist = 24 * 366
+				rd, ld := rv-recHour, lv-liveHour
+				if rd == ld && rd >= -maxHourDist && rd <= maxHourDist {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// 1b. 8 digits: epoch minute since 1970 (under a "minute"/"minutes" name,
+	//     own clock or same distance within 1y).
+	if rl == 8 && ll == 8 {
+		if hasMinuteName {
+			rv, err1 := strconv.ParseInt(recVal, 10, 64)
+			lv, err2 := strconv.ParseInt(liveVal, 10, 64)
+			if err1 == nil && err2 == nil && rv >= 15768000 && rv <= 60000000 && lv >= 15768000 && lv <= 60000000 && rv != lv {
+				recMin := opts.RecordedAt.UTC().Unix() / 60
+				liveMin := now.UTC().Unix() / 60
+				if rv == recMin && lv == liveMin {
+					return true
+				}
+				const maxMinDist = 60 * 24 * 366
+				rd, ld := rv-recMin, lv-liveMin
+				if rd == ld && rd >= -maxMinDist && rd <= maxMinDist {
+					return true
+				}
 			}
 		}
 		return false
 	}
 	// 2. epoch day (5 digits, 10000..50000).
-	if len(recVal) == 5 && len(liveVal) == 5 {
+	if hasTimeName && rl == 5 && ll == 5 {
 		rv, err1 := strconv.Atoi(recVal)
 		lv, err2 := strconv.Atoi(liveVal)
 		if err1 == nil && err2 == nil && rv >= 10000 && rv <= 50000 && lv >= 10000 && lv <= 50000 && rv != lv {
@@ -2812,8 +2894,8 @@ func isExactClockShortTimePair(recVal, liveVal string, opts Options) bool {
 		return false
 	}
 	// 3. day_of_year (1..3 digits, 1..366).
-	if len(recVal) >= 1 && len(recVal) <= 3 && len(liveVal) >= 1 && len(liveVal) <= 3 {
-		if len(recVal) != len(liveVal) && (recVal[0] == '0' || liveVal[0] == '0') {
+	if hasTimeName && rl >= 1 && rl <= 3 && ll >= 1 && ll <= 3 {
+		if rl != ll && (recVal[0] == '0' || liveVal[0] == '0') {
 			return false
 		}
 		rv, err1 := strconv.Atoi(recVal)

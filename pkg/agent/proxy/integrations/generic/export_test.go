@@ -15,6 +15,10 @@ func FuzzyMatchForTest(ctx context.Context, logger *zap.Logger, reqBuff [][]byte
 	return fuzzyMatch(ctx, logger, reqBuff, mockDb)
 }
 
+func FindDynamicValMatchIndexWithOptsForTest(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, baseOpts dynamicval.Options) int {
+	return findDynamicValMatchOutcomeWithOpts(ctx, tcsMocks, reqBuffs, nil, baseOpts, zap.NewNop()).index
+}
+
 // OutsideCacheBuildsForTest returns the number of outside-pool index builds
 // performed for db so tests can assert revision-keyed caching.
 func OutsideCacheBuildsForTest(db integrations.MockMemDb) int64 {
@@ -99,11 +103,4 @@ func MatchBipartiteForTest(
 func JudgeGenericPairForTest(ctx context.Context, recRaw, liveRaw []byte, opts dynamicval.Options) (kind, reason, place string) {
 	v := judgeGenericPair(ctx, recRaw, liveRaw, opts)
 	return v.kind.String(), string(v.reason), v.place
-}
-
-// HasOwnDynamicValMatchForTest exposes hasOwnDynamicValMatch so tests can
-// verify OwnRepeatRead hides startup mocks when a repeated dynamic-ID call
-// matches an already-consumed recording owned by the open test.
-func HasOwnDynamicValMatchForTest(ctx context.Context, db integrations.MockMemDb, reqBuffs [][]byte) bool {
-	return hasOwnDynamicValMatch(ctx, db, reqBuffs)
 }

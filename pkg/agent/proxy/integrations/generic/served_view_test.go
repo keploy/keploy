@@ -321,37 +321,29 @@ func TestEveryGenericServeStatesTheViewItGave(t *testing.T) {
 	}
 }
 
-// With the proven switch off the generic parser states nothing, and serves
-// as it did: the same answer, a connection's first exchange only like its
-// recording (the similarity match) and one other than its obfuscated
-// recorded piece included (TestEveryGenericServeStatesTheViewItGave's
-// first-exchange misses, which only exact serving refuses), and the
-// recording read as a serve no adapter stated (which no learn step reads
-// with the switch off). With the switch off serving keeps every generic
-// exchange session (DeriveLifetime, models/protocol_phase.go), so these
-// rows are the switch-off control for the later-exchange misses too: the
-// same requests. This harness does not serve a test's own exchange without
-// an exact view.
-func TestAGenericServeStatesNothingWithTheSwitchOff(t *testing.T) {
+// Under default exact matching (provenswitch.ExactMatching always on), generic
+// serves still state the recorded or live view even when KEPLOY_PROVEN=0.
+func TestAGenericServeStatesUnderDefaultExact(t *testing.T) {
 	t.Setenv("KEPLOY_PROVEN", "0")
 	at := servedBase.Add(time.Millisecond)
 	bin := binLookup()
 	for _, tc := range []struct {
-		rec, live string
-		noisy     bool // the recording's piece is obfuscated
+		rec, live  string
+		noisy      bool // the recording's piece is obfuscated
+		asRecorded bool
 	}{
-		{lookup + "1\r\n", lookup + "1\r\n", false},
-		{"\xff\x01" + lookup + "1\r\n", "\xff\x01" + lookup + "1\r\n", false},
-		{bin + "1\r\n", bin + "4242\r\n", false},
-		{lookup + "1\r\n", lookup + "4242\r\n", true},
+		{lookup + "1\r\n", lookup + "1\r\n", false, true},
+		{"\xff\x01" + lookup + "1\r\n", "\xff\x01" + lookup + "1\r\n", false, true},
+		{bin + "1\r\n", bin + "4242\r\n", false, false},
+		{lookup + "1\r\n", lookup + "4242\r\n", true, false},
 	} {
 		served := exchange("mocks-lookup", at, false, "+balance=17 currency=EUR\r\n", tc.rec)
 		if tc.noisy {
 			served.Noise = []string{regexp.QuoteMeta(served.Spec.GenericRequests[0].Message[0].Data)}
 		}
 		r := servedOn(t, learn.NewTracker(), []*models.Mock{served}, served, tc.live)
-		if r.AsRecorded() || r.Live() {
-			t.Fatalf("with the switch off %s read as recorded %v, with a view %v; want neither: nothing stated", served.Name, r.AsRecorded(), r.Live())
+		if r.AsRecorded() != tc.asRecorded || r.Live() == tc.asRecorded {
+			t.Fatalf("under default exact %s read as recorded %v, with a view %v; want as recorded %v", served.Name, r.AsRecorded(), r.Live(), tc.asRecorded)
 		}
 	}
 }

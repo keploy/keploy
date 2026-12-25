@@ -234,6 +234,26 @@ func inlineMaskedBytesMatch(rec, live []byte, nc *util.NoiseChecker) bool {
 	return true
 }
 
+// hasWholeMaskedBinaryPiece reports whether recorded contains any whole binary
+// piece (Type == binaryPayload) marked noisy by nc (fail-closed binary secret
+// whole-payload redaction). Such recordings are never matched eagerly at Pass 2;
+// they are treated as Unclear and ranked last in Door (d).
+func hasWholeMaskedBinaryPiece(recorded []models.Payload, nc *util.NoiseChecker) bool {
+	if len(recorded) == 0 || nc == nil {
+		return false
+	}
+	for _, p := range recorded {
+		if len(p.Message) != 1 {
+			continue
+		}
+		msg := p.Message[0]
+		if msg.Type == binaryPayload && nc.IsNoisy(msg.Data) {
+			return true
+		}
+	}
+	return false
+}
+
 // isRecordedMasked reports whether r matches recorded under exact matching when
 // some recorded pieces (or inline values) were masked by secret masking
 // (nc.IsNoisy / nc.IsNoisyWithin): every non-masked piece matches byte-for-byte
