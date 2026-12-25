@@ -728,8 +728,22 @@ func noticeMySQLDynamicOriginOnce(logger *zap.Logger, mockDb integrations.MockMe
 		zap.Strings("skippedBodies", opts.SkippedBodies))
 }
 
-func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, fieldPath, reason, sqlShape string) {
-	if logger == nil || isProbeMockDb(mockDb) {
+func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, mockName, fieldPath, reason, sqlShape string) {
+	if isProbeMockDb(mockDb) {
+		return
+	}
+	field := fieldPath
+	if field == "" {
+		field = sqlShape
+	}
+	integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+		Protocol: "mysql",
+		Kind:     integrations.UncertainKindChangedValue,
+		MockName: mockName,
+		Field:    field,
+		Reason:   integrations.UncertainReasonChangingValue,
+	})
+	if logger == nil {
 		return
 	}
 	key := "unclear:" + sqlShape + ":" + fieldPath + ":" + reason
@@ -742,8 +756,22 @@ func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, f
 		zap.String("statement", sqlShape))
 }
 
-func noticeMySQLSpentReadFallbackOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
-	if logger == nil || isProbeMockDb(mockDb) {
+func noticeMySQLSpentReadFallbackOnce(logger *zap.Logger, mockDb integrations.MockMemDb, mockName, sqlShape string) {
+	if isProbeMockDb(mockDb) {
+		return
+	}
+	field := sqlShape
+	if field == "" {
+		field = "query"
+	}
+	integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+		Protocol: "mysql",
+		Kind:     integrations.UncertainKindChangedValue,
+		MockName: mockName,
+		Field:    field,
+		Reason:   integrations.UncertainReasonChangingValue,
+	})
+	if logger == nil {
 		return
 	}
 	key := "spent_read:" + sqlShape

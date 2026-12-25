@@ -558,6 +558,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								snap.markGone(maskedFiltered)
 								stateServed(ctx, maskedFiltered, reqBuff)
 								noteGenericMaskedServe(logger, mockDb, updatedMock.Name)
+								noteGenericMarkedFieldDiff(mockDb, maskedFiltered, reqBuff, 1, 1)
 								return true, responseMock, nil
 							}
 							if maskedOwnUnf != nil {
@@ -577,6 +578,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								snap.markGone(maskedOwnUnf)
 								stateServed(ctx, maskedOwnUnf, reqBuff)
 								noteGenericMaskedServe(logger, mockDb, updatedMock.Name)
+								noteGenericMarkedFieldDiff(mockDb, maskedOwnUnf, reqBuff, 1, 1)
 								return true, responseMock, nil
 							}
 							if maskedBg := snap.pickMasked(snap.maskedBgUnfByPiece, snap.maskedBgUnfFall, snap.maskedBgUnfAll, snap.maskedBgPieceMask, snap.hasNoiseBgUnf, len(snap.bgUnf), reqBuff, sentReq, refused); maskedBg != nil {
@@ -599,6 +601,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								stateServed(ctx, maskedBg, reqBuff)
 								noteGenericBgServed(logger, mockDb, maskedBg)
 								noteGenericMaskedServe(logger, mockDb, updatedMock.Name)
+								noteGenericMarkedFieldDiff(mockDb, maskedBg, reqBuff, 1, 1)
 								return true, responseMock, nil
 							}
 

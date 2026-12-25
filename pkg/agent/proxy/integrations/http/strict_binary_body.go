@@ -310,11 +310,22 @@ func (h *HTTP) strictServeBinaryBodyFits(ctx context.Context, input *req, live d
 	if emitHeaderNotice != nil {
 		emitHeaderNotice(served)
 	}
-	h.emitBinaryBodyNoticeOnce(mockDb, input)
+	h.emitBinaryBodyNoticeOnce(mockDb, input, served)
 	return served, nil, false, nil
 }
 
-func (h *HTTP) emitBinaryBodyNoticeOnce(mockDb integrations.MockMemDb, input *req) {
+func (h *HTTP) emitBinaryBodyNoticeOnce(mockDb integrations.MockMemDb, input *req, served *models.Mock) {
+	mockName := ""
+	if served != nil {
+		mockName = served.Name
+	}
+	integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     integrations.UncertainKindUncomparedPayload,
+		MockName: mockName,
+		Field:    "body",
+		Reason:   integrations.UncertainReasonUncomparedPayload,
+	})
 	if h.Logger == nil {
 		return
 	}

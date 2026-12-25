@@ -7520,6 +7520,20 @@ func (p *Proxy) GetConsumedMocks(ctx context.Context) ([]models.MockState, error
 		return nil, fmt.Errorf("mock manager not found to get consumed filtered mocks")
 	}
 	consumed := m.GetConsumedMocks()
+	if models.SuppressNoticeOnly(ctx) {
+		for i := range consumed {
+			if consumed[i].NoticeOnly {
+				filtered := make([]models.MockState, 0, len(consumed)-1)
+				for _, st := range consumed {
+					if !st.NoticeOnly {
+						filtered = append(filtered, st)
+					}
+				}
+				consumed = filtered
+				break
+			}
+		}
+	}
 	if models.SetEndRead(ctx) {
 		m.logSetOwnership()
 	}

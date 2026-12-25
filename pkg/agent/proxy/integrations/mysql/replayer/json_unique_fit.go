@@ -2793,7 +2793,11 @@ func pickExcusedMySQLMockWithOpts(
 			}
 		}
 		if pick.verdict == dynamicval.VerdictUnclear {
-			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
+			mockName := ""
+			if pick.mock != nil {
+				mockName = pick.mock.Name
+			}
+			noticeMySQLUnclearOnce(logger, mockDb, mockName, pick.unclearPath, pick.unclearReason, shape)
 		} else if pick.lookAlike || appMadeOrOrderOnly {
 			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 		}
@@ -3146,7 +3150,11 @@ func pickExcusedMySQLExecDynamicTableMock(
 			}
 		}
 		if pick.verdict == dynamicval.VerdictUnclear {
-			noticeMySQLUnclearOnce(logger, mockDb, pick.unclearPath, pick.unclearReason, shape)
+			mockName := ""
+			if pick.mock != nil {
+				mockName = pick.mock.Name
+			}
+			noticeMySQLUnclearOnce(logger, mockDb, mockName, pick.unclearPath, pick.unclearReason, shape)
 		} else if pick.lookAlike || appMadeOrOrderOnly {
 			noticeMySQLDynamicLookAlikeOnce(logger, mockDb, shape)
 		}

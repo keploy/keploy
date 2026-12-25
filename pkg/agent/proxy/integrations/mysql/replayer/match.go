@@ -716,7 +716,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 							default:
 								readSQL = req.Header.Type
 							}
-							noticeMySQLSpentReadFallbackOnce(logger, held, sqlLogShape(readSQL))
+							noticeMySQLSpentReadFallbackOnce(logger, held, r.Name, sqlLogShape(readSQL))
 							return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &r.Spec.MySQLResponses[0], decodeCtx), true, nil, nil
 						}
 					}
@@ -3868,7 +3868,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 				chosenNotice, chosenReason = sldFallbackNotice, sldFallbackReason
 			}
 			if chosen != nil && chosenNotice {
-				noticeMySQLUnclearOnce(logger, mockDb, "body.data", chosenReason, "COM_STMT_SEND_LONG_DATA")
+				noticeMySQLUnclearOnce(logger, mockDb, chosen.Name, "body.data", chosenReason, "COM_STMT_SEND_LONG_DATA")
 			}
 			if chosen == nil && sldClosest != nil {
 				// Recorded SLD mocks exist but strict rejected every one:
@@ -4343,7 +4343,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 			initDbTableMem.Record(initDbRecSchema, initDbLiveSchema)
 		}
 		if initDbUnclearReason != "" {
-			noticeMySQLUnclearOnce(logger, mockDb, "body.schema", initDbUnclearReason, "COM_INIT_DB")
+			noticeMySQLUnclearOnce(logger, mockDb, matchedMock.Name, "body.schema", initDbUnclearReason, "COM_INIT_DB")
 		}
 	}
 	if matchedMock != nil && len(matchedMock.Noise) > 0 && opts.probed == nil {
