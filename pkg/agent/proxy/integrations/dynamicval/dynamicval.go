@@ -278,6 +278,23 @@ type Options struct {
 	// outside recordings are refused when the live call asks for a day
 	// originating from the test's own request.
 	HasInboundDay func(year, month, day int) bool
+
+	// IsKnownWordOrPhrase, when non-nil, reports whether a whole phrase or a
+	// word of 3+ Unicode letters came from the open test's inbound request or
+	// an earlier non-echoed answer (including short 3..5-char and non-ASCII
+	// words skipped by IsKnownValue). Required by generated-phrase matching
+	// (fails closed when nil).
+	IsKnownWordOrPhrase func(v string) bool
+
+	// IsKnownRecordedPhrase, when non-nil, reports whether a whole phrase
+	// appeared anywhere in the recorded set (including token-indexed protocols
+	// such as MongoDB).
+	IsKnownRecordedPhrase func(v string) bool
+
+	// AnyKnownWordOrPhraseIn, when non-nil, reports whether any sorted
+	// Unicode-lowercased phrase/word digest in sortedHashes belongs to the
+	// open test's inbound request or an earlier non-echoed answer.
+	AnyKnownWordOrPhraseIn func(sortedHashes []uint64) bool
 }
 
 type inboundPairMatchKind uint8
