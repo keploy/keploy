@@ -409,13 +409,13 @@ func TestOriginIndex_EveryParserKind(t *testing.T) {
 		},
 		{
 			parser: "DNS",
-			ansVal: "10.20.30.40",
+			ansVal: "198.51.100.40",
 			reqVal: "svc-alpha.prod.internal",
 			mock: &models.Mock{
 				Name: "dns-1", Kind: models.DNS,
 				Spec: models.MockSpec{
 					DNSReq:  &models.DNSReq{Name: "svc-alpha.prod.internal"},
-					DNSResp: &models.DNSResp{Answers: []string{"svc-alpha.prod.internal. 60 IN A 10.20.30.40"}},
+					DNSResp: &models.DNSResp{Answers: []string{"svc-alpha.prod.internal. 60 IN A 198.51.100.40"}},
 				},
 			},
 		},
@@ -444,6 +444,23 @@ func TestOriginIndex_EveryParserKind(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("DNS_skips_private_container_IP", func(t *testing.T) {
+		db := newExactOriginDB(&models.Mock{
+			Name: "dns-private-1", Kind: models.DNS,
+			Spec: models.MockSpec{
+				DNSReq:  &models.DNSReq{Name: "svc-alpha.prod.internal"},
+				DNSResp: &models.DNSResp{Answers: []string{"svc-alpha.prod.internal. 60 IN A 10.20.30.40"}},
+			},
+		})
+		opts := DynamicValOptions(db, recAt)
+		if opts.IsKnownValue("10.20.30.40") {
+			t.Fatalf("DNS private container IP 10.20.30.40 MUST be skipped as ephemeral")
+		}
+		if opts.IsKnownRecordedValue("10.20.30.40") {
+			t.Fatalf("DNS private container IP 10.20.30.40 MUST NOT enter InRecordedSet")
+		}
+	})
 }
 
 // TestOriginIndex_AppMintedReusedAcrossOutgoingCallsIsMadeByApp proves the
