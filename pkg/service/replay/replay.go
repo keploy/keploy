@@ -2205,81 +2205,44 @@ func (r *Replayer) emitRunMismatches(testRunResult bool, failedTestCount int) {
 		r.config.DisableMapping,
 		mocksFailTests,
 	)
-	droppedUnmatched := r.mockMismatchFailures.DroppedUnmatchedCalls()
-	if len(failedRows) > 0 || (len(failedTests) > 0 && droppedUnmatched > 0) {
+	if len(failedRows) > 0 {
 		msg := "Failed tests also made outgoing calls that did not match the recorded mocks (see each test's response diff for why it failed)."
 		if mocksFailTests {
 			msg = "Some testsets failed due to mock differences."
 		}
 		testSets := joinSortedTestSets(failedRows)
-		if testSets == "" {
-			testSets = joinSortedSetIDsFromTests(failedTests)
-		}
-		infoFields := []zap.Field{
+		r.logger.Info(msg,
 			zap.String("test_sets", testSets),
 			zap.String("next_step", failedMismatchNextStepFor(failedRows, r.isK8sPlatformReplay())),
-		}
-		if droppedUnmatched > 0 {
-			infoFields = append(infoFields, zap.Int("omitted_failures", droppedUnmatched))
-		}
-		r.logger.Info(msg, infoFields...)
+		)
 		r.mockMismatchFailures.PrintFailuresTableRows(r.console, failedRows)
 	}
 	unmadeRows := filterUnmadeNotCoveredByDrifted(r.mockMismatchFailures.GetUnmadeOutgoingCalls(), tableUnmatched)
 	if len(unmadeRows) > 0 {
 		tableUnmatched = append(tableUnmatched, unmadeRows...)
 	}
-	droppedUnmade := r.mockMismatchFailures.DroppedUnmadeOutgoingCalls()
-	if len(tableUnmatched) > 0 || (len(passedTests) > 0 && droppedUnmatched > 0) || droppedUnmade > 0 {
+	if len(tableUnmatched) > 0 {
 		warnMsg := outgoingDiffTableWarnMessage(tableUnmatched, passedTests, testRunResult, failedTestCount)
-		warnTestSets := joinSortedTestSets(tableUnmatched)
-		if warnTestSets == "" {
-			warnTestSets = joinSortedSetIDsFromTests(passedTests)
-		}
-		if warnTestSets == "" {
-			warnTestSets = joinSortedSetIDsFromTests(failedTests)
-		}
 		warnFields := []zap.Field{
-			zap.String("test_sets", warnTestSets),
+			zap.String("test_sets", joinSortedTestSets(tableUnmatched)),
 			zap.String("next_step", "Review the outgoing call diffs table below. Add drifting dynamic fields as noise (test.globalNoise), or re-record the test-set with 'keploy record' if the request structure changed."),
 		}
 		if len(unmadeRows) > 0 {
 			warnFields = append(warnFields, zap.Strings("unmade_calls", unmadeCallDescriptions(unmadeRows)))
 		}
-		if droppedUnmatched > 0 {
-			warnFields = append(warnFields, zap.Int("omitted_unmatched_calls", droppedUnmatched))
-		}
-		if droppedUnmade > 0 {
-			warnFields = append(warnFields, zap.Int("omitted_unmade_calls", droppedUnmade))
-		}
 		r.logger.Warn(warnMsg, warnFields...)
 		r.printOutgoingDiffTable(tableUnmatched)
 	}
-	droppedMapping := 0
-	if !r.config.DisableMapping {
-		droppedMapping = r.mockMismatchFailures.DroppedMappingCount()
-	}
-	if len(mappingOnly) > 0 || droppedMapping > 0 {
+	if len(mappingOnly) > 0 {
 		if len(tableUnmatched) == 0 {
 			mapMsg := "Tests passed, but some recorded mock mappings diverged."
 			if !testRunResult {
 				mapMsg = "Some recorded mock mappings diverged."
 			}
-			mapTestSets := joinSortedTestSets(mappingOnly)
-			if mapTestSets == "" {
-				mapTestSets = joinSortedSetIDsFromTests(passedTests)
-			}
-			if mapTestSets == "" {
-				mapTestSets = joinSortedSetIDsFromTests(failedTests)
-			}
-			mapFields := []zap.Field{
-				zap.String("test_sets", mapTestSets),
+			r.logger.Warn(mapMsg,
+				zap.String("test_sets", joinSortedTestSets(mappingOnly)),
 				zap.String("next_step", "Review the mock mapping differences below, or re-record the test-set with 'keploy record' if the outgoing calls changed."),
-			}
-			if droppedMapping > 0 {
-				mapFields = append(mapFields, zap.Int("omitted_mapping_failures", droppedMapping))
-			}
-			r.logger.Warn(mapMsg, mapFields...)
+			)
 		}
 		r.mockMismatchFailures.PrintMappingDiffs(r.console, mappingOnly)
 	}

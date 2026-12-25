@@ -24,9 +24,7 @@ const unmadeCallFieldsText = "not seen in this test's window"
 
 // SetUnmadeOutgoingCalls replaces the recorded-but-unmade outgoing-call rows
 // for (testSetID, testID). Calling with an empty slice clears the entry so a
-// --retry-passing cycle that recovers leaves no stale row. Retention is
-// bounded by the store's unmade entry and byte budgets while preserving exact
-// dropped counts for summary output.
+// --retry-passing cycle that recovers leaves no stale row.
 func (tfs *TestFailureStore) SetUnmadeOutgoingCalls(testSetID, testID string, rows []TestFailure) {
 	if tfs == nil {
 		return
@@ -34,77 +32,32 @@ func (tfs *TestFailureStore) SetUnmadeOutgoingCalls(testSetID, testID string, ro
 	key := [2]string{testSetID, testID}
 	tfs.mu.Lock()
 	defer tfs.mu.Unlock()
-
-	if prev, ok := tfs.unmadeCalls[key]; ok {
-		tfs.unmadeEntryCount -= len(prev)
-		for _, r := range prev {
-			tfs.unmadeByteCount -= estimateTestFailureBytes(r)
-		}
-		delete(tfs.unmadeCalls, key)
-	}
-	delete(tfs.unmadeDroppedByKey, key)
-
 	if len(rows) == 0 {
+		delete(tfs.unmadeCalls, key)
 		return
 	}
-
-	maxEntries, maxBytes := tfs.unmadeLimits()
-	var kept []TestFailure
-	dropped := 0
-	for _, row := range rows {
-		sz := estimateTestFailureBytes(row)
-		if tfs.unmadeEntryCount >= maxEntries || tfs.unmadeByteCount+sz > maxBytes {
-			dropped++
-			continue
-		}
-		kept = append(kept, row)
-		tfs.unmadeEntryCount++
-		tfs.unmadeByteCount += sz
+	if tfs.unmadeCalls == nil {
+		tfs.unmadeCalls = make(map[[2]string][]TestFailure)
 	}
+	cp := make([]TestFailure, len(rows))
+	copy(cp, rows)
+	tfs.unmadeCalls[key] = cp
+}
 
-	if len(kept) > 0 {
-		if tfs.unmadeCalls == nil {
-			tfs.unmadeCalls = make(map[[2]string][]TestFailure)
-		}
-		tfs.unmadeCalls[key] = kept
-		if dropped > 0 {
-			if tfs.unmadeDroppedByKey == nil {
-				tfs.unmadeDroppedByKey = make(map[[2]string]int)
-			}
-			tfs.unmadeDroppedByKey[key] = dropped
-		}
+// AppendUnmadeOutgoingCalls merges additional unmade outgoing-call rows into
+// (testSetID, testID) without overwriting existing rows recorded during the
+// per-test loop.
+func (tfs *TestFailureStore) AppendUnmadeOutgoingCalls(testSetID, testID string, rows []TestFailure) {
+	if tfs == nil || len(rows) == 0 {
 		return
 	}
-	// None of this key's rows fit in the store; fold the exact dropped count
-	// into the overflow counter so unmadeDroppedByKey itself cannot grow
-	// unboundedly across distinct (testSetID, testID) keys.
-	tfs.unmadeDroppedOverflow += dropped
-}
-
-// DroppedUnmadeOutgoingCalls reports the exact number of unmade outgoing-call
-// rows omitted due to the store's entry or byte budget.
-func (tfs *TestFailureStore) DroppedUnmadeOutgoingCalls() int {
-	if tfs == nil {
-		return 0
-	}
+	key := [2]string{testSetID, testID}
 	tfs.mu.Lock()
 	defer tfs.mu.Unlock()
-	total := tfs.unmadeDroppedOverflow
-	for _, n := range tfs.unmadeDroppedByKey {
-		total += n
+	if tfs.unmadeCalls == nil {
+		tfs.unmadeCalls = make(map[[2]string][]TestFailure)
 	}
-	return total
-}
-
-// UnmadeBytes reports the estimated byte size currently retained in the
-// unmade-calls map.
-func (tfs *TestFailureStore) UnmadeBytes() int {
-	if tfs == nil {
-		return 0
-	}
-	tfs.mu.Lock()
-	defer tfs.mu.Unlock()
-	return tfs.unmadeByteCount
+	tfs.unmadeCalls[key] = append(tfs.unmadeCalls[key], rows...)
 }
 
 // GetUnmadeOutgoingCalls returns all recorded-but-unmade outgoing-call rows in
@@ -119,8 +72,10 @@ func (tfs *TestFailureStore) GetUnmadeOutgoingCalls() []TestFailure {
 		return nil
 	}
 	keys := make([][2]string, 0, len(tfs.unmadeCalls))
-	for k := range tfs.unmadeCalls {
+	total := 0
+	for k, rows := range tfs.unmadeCalls {
 		keys = append(keys, k)
+		total += len(rows)
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i][0] != keys[j][0] {
@@ -128,7 +83,7 @@ func (tfs *TestFailureStore) GetUnmadeOutgoingCalls() []TestFailure {
 		}
 		return keys[i][1] < keys[j][1]
 	})
-	out := make([]TestFailure, 0, tfs.unmadeEntryCount)
+	out := make([]TestFailure, 0, total)
 	for _, k := range keys {
 		out = append(out, tfs.unmadeCalls[k]...)
 	}
@@ -153,8 +108,6 @@ func (tfs *TestFailureStore) PruneConsumedUnmadeOutgoingCalls(testSetID string, 
 		for _, row := range rows {
 			if row.MismatchReport != nil && row.MismatchReport.ClosestMock != "" {
 				if _, wasConsumed := consumed[row.MismatchReport.ClosestMock]; wasConsumed {
-					tfs.unmadeEntryCount--
-					tfs.unmadeByteCount -= estimateTestFailureBytes(row)
 					continue
 				}
 			}
@@ -162,10 +115,6 @@ func (tfs *TestFailureStore) PruneConsumedUnmadeOutgoingCalls(testSetID string, 
 		}
 		if len(kept) == 0 {
 			delete(tfs.unmadeCalls, key)
-			if n := tfs.unmadeDroppedByKey[key]; n > 0 {
-				tfs.unmadeDroppedOverflow += n
-				delete(tfs.unmadeDroppedByKey, key)
-			}
 		} else {
 			tfs.unmadeCalls[key] = kept
 		}
