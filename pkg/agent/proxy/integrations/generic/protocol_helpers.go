@@ -188,7 +188,7 @@ func genericColdCacheKeysFromRaw(raw []byte) []string {
 	keys := []string{sha256HexKey("g:eq:", raw)}
 	// AMQP 0-9-1 handshake/setup frames (channel zeroed; start-ok sorted
 	// without connection_name while preserving exact mechanism/credentials).
-	if isGenericBinaryReadRequest(raw) {
+	if isGenericBinaryReadRequest(raw, nil) {
 		if norm, ok := normalizeAMQPSetupForColdCache(raw); ok && !bytes.Equal(norm, raw) {
 			keys = append(keys, sha256HexKey("g:amqp:", norm))
 		}
@@ -350,6 +350,7 @@ func tryMatchColdCacheRead(
 				if len(recCQLTS) == 8 && len(liveCQLTS) == 8 && !bytes.Equal(recCQLTS, liveCQLTS) {
 					tsOpts := baseOpts
 					tsOpts.RecordedAt = m.Spec.ReqTimestampMock
+					tsOpts = normalizeGenericClockOpts(tsOpts)
 					_, _, matched = isBinaryEpochWindowValid(recCQLTS, liveCQLTS, true, tsOpts)
 				} else {
 					matched = len(recCQLTS) == len(liveCQLTS)
@@ -1535,7 +1536,7 @@ func fitIDMatchScore(recRaw, liveRaw []byte) int {
 //   - SQL Server TDS PreLogin (0x12), Login7 (0x10), Attention (0x06), and
 //     SQL_BATCH/RPC UTF-16LE SELECT
 //   - AMQP 0-9-1 protocol header and connection/channel/queue setup
-func isGenericBinaryReadRequest(buf []byte) bool {
+func isGenericBinaryReadRequest(buf []byte, reqBuff [][]byte) bool {
 	// MQTT PINGREQ (2-byte fixed header 0xC0 0x00) is an idempotent keep-alive.
 	if len(buf) == 2 && buf[0] == 0xc0 && buf[1] == 0x00 {
 		return true
@@ -1632,44 +1633,14 @@ func isGenericBinaryReadRequest(buf []byte) bool {
 	//    COMMIT/ROLLBACK, and read-only MATCH/RETURN RUN). A repeated write
 	//    transaction is still refused at its write RUN.
 	if msgs, ok := parseBoltPackStreamMessages(buf); ok && len(msgs) > 0 {
-		allRead := true
-		for _, m := range msgs {
-			switch m.tag {
-			case 0x01, // HELLO
-				0x0f, // RESET
-				0x12, // COMMIT
-				0x13, // ROLLBACK
-				0x2f, // DISCARD
-				0x3f, // PULL
-				0x54, // TELEMETRY
-				0x66, // ROUTE
-				0x6a: // LOGON
-			case 0x11: // BEGIN (read-only when extra map has mode="r")
-				readTx := false
-				if len(m.fields) >= 1 {
-					if extra, okMap := m.fields[0].(packStreamMap); okMap {
-						if modeVal, okMode := extra.entries["mode"].(string); okMode && strings.EqualFold(strings.TrimSpace(modeVal), "r") {
-							readTx = true
-						}
-					}
-				}
-				if !readTx {
-					allRead = false
-				}
-			case 0x10: // RUN
-				if len(m.fields) == 0 {
-					allRead = false
-				} else if cypher, okStr := m.fields[0].(string); !okStr || !isBoltReadOnlyMatch(cypher) {
-					allRead = false
-				}
-			default:
-				allRead = false
-			}
-			if !allRead {
-				break
-			}
+		if areBoltMessagesAllReads(msgs) {
+			return true
 		}
-		if allRead {
+	} else if len(reqBuff) > 0 && totalBytes(reqBuff) > len(buf) {
+		// Multi-chunk >64 KiB Bolt frame: walk EVERY Bolt message's chunk
+		// headers across all of reqBuff so a write RUN after a 70 KB read RUN
+		// is never misclassified as a read.
+		if isLargeBoltAllReads(reqBuff) {
 			return true
 		}
 	}
@@ -2140,6 +2111,8 @@ type normalizedLiveReadProbe struct {
 	hasCQLNorm  bool
 	ldapNorm    []byte
 	hasLDAPNorm bool
+	boltNorm    []byte
+	hasBoltNorm bool
 }
 
 func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, bool) {
@@ -2154,6 +2127,7 @@ func prepareNormalizedLiveReadProbe(reqBuff [][]byte) (normalizedLiveReadProbe, 
 	if op, okOp := parseLDAPBERRequestOp(liveRaw); okOp && (op == 0x60 || op == 0x63 || op == 0x6e) {
 		p.ldapNorm, p.hasLDAPNorm = normalizeLDAPMessageID(liveRaw)
 	}
+	p.boltNorm, p.hasBoltNorm = normalizeBoltBookmarksForColdCache(liveRaw)
 	return p, true
 }
 
@@ -2174,6 +2148,7 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 			if len(recCQLTS) == 8 && len(p.cqlTS) == 8 && !bytes.Equal(recCQLTS, p.cqlTS) {
 				tsOpts := baseOpts
 				tsOpts.RecordedAt = recAt
+				tsOpts = normalizeGenericClockOpts(tsOpts)
 				_, _, okTS := isBinaryEpochWindowValid(recCQLTS, p.cqlTS, true, tsOpts)
 				return okTS
 			}
@@ -2185,13 +2160,19 @@ func (p *normalizedLiveReadProbe) matchesRaw(recRaw []byte, recAt time.Time, bas
 			return true
 		}
 	}
+	if p.hasBoltNorm {
+		if recBoltNorm, okB := normalizeBoltBookmarksForColdCache(recRaw); okB && bytes.Equal(recBoltNorm, p.boltNorm) {
+			return true
+		}
+	}
 	return false
 }
 
 // findNormalizedReadMatch searches cands in recorded order for the first
 // unconsumed recording equal to reqBuff under protocol framing normalization
 // (exact bytes, AMQP setup without channel/connection_name, CQL without stream
-// ID & verified client timestamp, LDAP without message ID). Used for Door (a)
+// ID & verified client timestamp, LDAP without message ID, Bolt without
+// RUN/BEGIN extra-map bookmarks). Used for Door (a)
 // own reads and Door (c) background reads BEFORE spent-background or cross-test
 // lookups so a test's own unused recording always wins.
 func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dynamicval.Options, skipFn func(*models.Mock) bool) (*models.Mock, bool) {
@@ -2204,7 +2185,7 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 	}
 	// Only needed when protocol framing normalization applies (exact byte
 	// equality was already checked in Pass 1).
-	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm {
+	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm {
 		return nil, false
 	}
 	var firstMatch *models.Mock
@@ -4054,7 +4035,11 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 					}
 				}
 			}
-			v := matchPackStreamValues(sess, fieldName, r.fields[i], l.fields[i], depth+1)
+			childField := fieldName
+			if (r.tag == 0x10 && i == 2) || (r.tag == 0x11 && i == 0) {
+				childField = "bolt_extra"
+			}
+			v := matchPackStreamValues(sess, childField, r.fields[i], l.fields[i], depth+1)
 			if sess.aborted {
 				return genericMatchVerdict{}
 			}
@@ -4068,11 +4053,46 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 		if !ok {
 			return refuseGeneric(reasonKeyMismatch, fieldName)
 		}
-		if len(r.entries) != len(l.entries) {
+		// Neo4j Bolt driver bookmarks (marks carried from earlier server
+		// answers) in RUN/BEGIN extra maps only (never user parameters) may
+		// appear on one side or carry updated bookmark tokens on repeated
+		// execute_query reads. Record as a soft notice (like softDateUnclear)
+		// without incrementing unclearCount so repeated reads and leaf-index
+		// early-stop still succeed.
+		isBoltExtra := fieldName == "bolt_extra"
+		rBM, rHasBM := r.entries["bookmarks"]
+		lBM, lHasBM := l.entries["bookmarks"]
+		skipBM := false
+		if isBoltExtra && (rHasBM || lHasBM) {
+			if rHasBM != lHasBM || canonicalPackStreamKey(rBM, 0) != canonicalPackStreamKey(lBM, 0) {
+				skipBM = true
+				sess.softBoltBookmarks = true
+				if sess.unclearField == "" {
+					sess.unclearField = "bookmarks"
+				}
+				if sess.unclearReason == "" {
+					sess.unclearReason = "bolt_bookmarks_presence"
+				}
+			}
+		}
+		rEffLen := len(r.entries)
+		lEffLen := len(l.entries)
+		if skipBM {
+			if rHasBM {
+				rEffLen--
+			}
+			if lHasBM {
+				lEffLen--
+			}
+		}
+		if rEffLen != lEffLen {
 			return refuseGeneric(reasonKeyMismatch, fieldName)
 		}
-		keys := make([]string, 0, len(r.entries))
+		keys := make([]string, 0, rEffLen)
 		for k := range r.entries {
+			if skipBM && k == "bookmarks" {
+				continue
+			}
 			keys = append(keys, k)
 		}
 		slices.Sort(keys)
@@ -4092,8 +4112,12 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			}
 		}
 		if len(recOnly) > 0 {
+			sess.usedDynamicKeyRename = true
 			liveOnly := make([]string, 0, len(recOnly))
 			for k := range l.entries {
+				if skipBM && k == "bookmarks" {
+					continue
+				}
 				if _, exists := r.entries[k]; !exists {
 					liveOnly = append(liveOnly, k)
 				}
@@ -4183,6 +4207,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			for i := range r.order {
 				if r.order[i] != l.order[i] {
 					sess.usedArrayReorder = true
+					sess.usedUnorderedList = true
 					break
 				}
 			}
@@ -4215,6 +4240,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			prevDynCount := ordered.dynCount
 			prevAnyUnclear := ordered.anyUnclear
 			prevSoftDateUnclear := ordered.softDateUnclear
+			prevSoftBoltBM := ordered.softBoltBookmarks
 			prevUnclearCount := ordered.unclearCount
 			prevSameDist := ordered.sameDistDateCount
 			prevDiffBareDate := ordered.diffBareDateCount
@@ -4247,6 +4273,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 				ordered.dynCount = prevDynCount
 				ordered.anyUnclear = prevAnyUnclear
 				ordered.softDateUnclear = prevSoftDateUnclear
+				ordered.softBoltBookmarks = prevSoftBoltBM
 				ordered.unclearCount = prevUnclearCount
 				ordered.sameDistDateCount = prevSameDist
 				ordered.diffBareDateCount = prevDiffBareDate
@@ -4350,6 +4377,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 				}
 			}
 			subWork.usedArrayReorder = true
+			subWork.usedUnorderedList = true
 			sess.adopt(subWork)
 			return appMadeVerdict()
 		}
@@ -4408,6 +4436,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 		}
 		if len(remRec) == 0 {
 			sess.usedArrayReorder = true
+			sess.usedUnorderedList = true
 			return appMadeVerdict()
 		}
 		if len(remRec) == 1 {
@@ -4429,6 +4458,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 				return appMadeVerdict()
 			}
 			probe.usedArrayReorder = true
+			probe.usedUnorderedList = true
 			sess.adopt(probe)
 			return appMadeVerdict()
 		}
@@ -4512,6 +4542,7 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 			return appMadeVerdict()
 		}
 		work.usedArrayReorder = true
+		work.usedUnorderedList = true
 		sess.adopt(work)
 		return appMadeVerdict()
 	case packStreamBytes:
@@ -4536,33 +4567,6 @@ func matchPackStreamValues(sess *dynamicMatchSession, fieldName string, rv, lv a
 		}
 		return refuseGeneric(reasonKeyMismatch, fieldName)
 	}
-}
-
-// matchBoltPackStreamMessage compares two Neo4j Bolt PackStream message
-// sequences, ignoring map key iteration order on RUN/LOGON/HELLO maps.
-func matchBoltPackStreamMessage(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
-	rMsgs, rOK := parseBoltPackStreamMessages(recRaw)
-	if !rOK {
-		return false, genericMatchVerdict{}
-	}
-	lMsgs, lOK := parseBoltPackStreamMessages(liveRaw)
-	if !lOK {
-		return false, genericMatchVerdict{}
-	}
-	if len(rMsgs) != len(lMsgs) {
-		return false, genericMatchVerdict{}
-	}
-	probe := sess.clone()
-	for i := range rMsgs {
-		if v := matchPackStreamValues(probe, "bolt_message", rMsgs[i], lMsgs[i], 0); v.isRefused() {
-			return true, v
-		}
-	}
-	sess.adopt(probe)
-	if probe.anyUnclear {
-		return true, unclearVerdict(probe.unclearField)
-	}
-	return true, appMadeVerdict()
 }
 
 // matchProtobufStringMapPayload parses Go protobuf wire-encoded
@@ -4608,6 +4612,7 @@ func matchProtobufStringMapPayload(sess *dynamicMatchSession, recRaw, liveRaw []
 		for i := range rOrder {
 			if rOrder[i] != lOrder[i] {
 				probe.usedArrayReorder = true
+				probe.usedUnorderedList = true
 				break
 			}
 		}
@@ -4754,6 +4759,259 @@ func matchUnorderedBinaryTextRuns(sess *dynamicMatchSession, recRuns, liveRuns [
 	}
 	probe.usedDyn = true
 	probe.usedArrayReorder = true
+	sess.adopt(probe)
+	if probe.anyUnclear {
+		return true, unclearVerdict(probe.unclearField)
+	}
+	return true, appMadeVerdict()
+}
+
+func areBoltMessagesAllReads(msgs []packStreamStruct) bool {
+	if len(msgs) == 0 {
+		return false
+	}
+	for _, m := range msgs {
+		switch m.tag {
+		case 0x01, // HELLO
+			0x0f, // RESET
+			0x12, // COMMIT
+			0x13, // ROLLBACK
+			0x2f, // DISCARD
+			0x3f, // PULL
+			0x54, // TELEMETRY
+			0x66, // ROUTE
+			0x6a: // LOGON
+		case 0x11: // BEGIN (read-only when extra map has mode="r")
+			readTx := false
+			if len(m.fields) >= 1 {
+				if extra, okMap := m.fields[0].(packStreamMap); okMap {
+					if modeVal, okMode := extra.entries["mode"].(string); okMode && strings.EqualFold(strings.TrimSpace(modeVal), "r") {
+						readTx = true
+					}
+				}
+			}
+			if !readTx {
+				return false
+			}
+		case 0x10: // RUN
+			if len(m.fields) == 0 {
+				return false
+			}
+			if cypher, okStr := m.fields[0].(string); !okStr || !isBoltReadOnlyMatch(cypher) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isLargeBoltAllReads streams Bolt 2-byte chunk headers across all of reqBuff
+// without copying >64 KiB payloads, checking EVERY Bolt message in the frame
+// (so a write RUN after a 70 KiB read RUN is never misclassified as a read).
+func isLargeBoltAllReads(reqBuff [][]byte) bool {
+	total := totalBytes(reqBuff)
+	if total < 4 {
+		return false
+	}
+	ci, co := 0, 0
+	rem := total
+	readExact := func(dst []byte) bool {
+		if len(dst) > rem {
+			return false
+		}
+		got := 0
+		for got < len(dst) {
+			for ci < len(reqBuff) && co >= len(reqBuff[ci]) {
+				ci++
+				co = 0
+			}
+			if ci >= len(reqBuff) {
+				return false
+			}
+			n := copy(dst[got:], reqBuff[ci][co:])
+			got += n
+			co += n
+			rem -= n
+		}
+		return true
+	}
+	skipExact := func(n int) bool {
+		if n > rem {
+			return false
+		}
+		for n > 0 {
+			for ci < len(reqBuff) && co >= len(reqBuff[ci]) {
+				ci++
+				co = 0
+			}
+			if ci >= len(reqBuff) {
+				return false
+			}
+			avail := len(reqBuff[ci]) - co
+			if avail > n {
+				avail = n
+			}
+			co += avail
+			rem -= avail
+			n -= avail
+		}
+		return true
+	}
+
+	const maxMsgHead = 8192
+	var hdr [2]byte
+	msgCount := 0
+	for rem > 0 {
+		var head []byte
+		msgBytes := 0
+		gotEnd := false
+		for rem > 0 {
+			if !readExact(hdr[:]) {
+				return false
+			}
+			cLen := int(binary.BigEndian.Uint16(hdr[:]))
+			if cLen == 0 {
+				gotEnd = true
+				break
+			}
+			if cLen > rem {
+				return false
+			}
+			msgBytes += cLen
+			if len(head) < maxMsgHead {
+				want := maxMsgHead - len(head)
+				if want > cLen {
+					want = cLen
+				}
+				buf := make([]byte, want)
+				if !readExact(buf) {
+					return false
+				}
+				head = append(head, buf...)
+				if cLen > want && !skipExact(cLen-want) {
+					return false
+				}
+			} else if !skipExact(cLen) {
+				return false
+			}
+		}
+		if !gotEnd || msgBytes < 2 || len(head) < 2 {
+			return false
+		}
+		if (head[0] & 0xf0) != 0xb0 {
+			return false
+		}
+		tag := head[1]
+		msgCount++
+		switch tag {
+		case 0x01, 0x0f, 0x12, 0x13, 0x2f, 0x3f, 0x54, 0x66, 0x6a:
+		case 0x11: // BEGIN: must have mode="r" in extra map
+			if len(head) != msgBytes {
+				return false
+			}
+			v, _, ok := decodePackStreamValue(head, 0, 0)
+			if !ok {
+				return false
+			}
+			st, ok := v.(packStreamStruct)
+			if !ok || !areBoltMessagesAllReads([]packStreamStruct{st}) {
+				return false
+			}
+		case 0x10: // RUN: decode leading Cypher string
+			cypherVal, _, ok := decodePackStreamValue(head, 2, 0)
+			if !ok {
+				return false
+			}
+			cypher, okStr := cypherVal.(string)
+			if !okStr || !isBoltReadOnlyMatch(cypher) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return msgCount > 0
+}
+
+// normalizeBoltBookmarksForColdCache produces a canonical byte representation
+// of a Bolt PackStream frame with "bookmarks" removed from RUN (0x10 field 2)
+// and BEGIN (0x11 field 0) extra maps so repeated reads up to 64 KiB whose only
+// difference is driver-attached bookmarks match deterministically.
+func normalizeBoltBookmarksForColdCache(raw []byte) ([]byte, bool) {
+	msgs, ok := parseBoltPackStreamMessages(raw)
+	if !ok || len(msgs) == 0 {
+		return nil, false
+	}
+	hasExtraMap := false
+	var b strings.Builder
+	b.Grow(len(raw) + 32)
+	for _, m := range msgs {
+		b.WriteString("S:")
+		b.WriteString(strconv.Itoa(int(m.tag)))
+		b.WriteByte('[')
+		for i, f := range m.fields {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if (m.tag == 0x10 && i == 2) || (m.tag == 0x11 && i == 0) {
+				if mp, okMap := f.(packStreamMap); okMap {
+					hasExtraMap = true
+					keys := make([]string, 0, len(mp.entries))
+					for k := range mp.entries {
+						if k == "bookmarks" {
+							continue
+						}
+						keys = append(keys, k)
+					}
+					slices.Sort(keys)
+					b.WriteString("M{")
+					for ki, k := range keys {
+						if ki > 0 {
+							b.WriteByte(',')
+						}
+						b.WriteString(strconv.Quote(k))
+						b.WriteByte('=')
+						b.WriteString(canonicalPackStreamKey(mp.entries[k], 0))
+					}
+					b.WriteByte('}')
+					continue
+				}
+			}
+			b.WriteString(canonicalPackStreamKey(f, 0))
+		}
+		b.WriteString("];")
+	}
+	if !hasExtraMap {
+		return nil, false
+	}
+	return []byte(b.String()), true
+}
+
+// matchBoltPackStreamMessageWithPrep compares two Neo4j Bolt PackStream message
+// sequences using cached parsed structs on preparedGenericPayload.
+func matchBoltPackStreamMessageWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
+	if recPrep == nil || livePrep == nil {
+		return false, genericMatchVerdict{}
+	}
+	rMsgs, rOK := recPrep.getBoltMessages()
+	if !rOK {
+		return false, genericMatchVerdict{}
+	}
+	lMsgs, lOK := livePrep.getBoltMessages()
+	if !lOK {
+		return false, genericMatchVerdict{}
+	}
+	if len(rMsgs) != len(lMsgs) {
+		return false, genericMatchVerdict{}
+	}
+	probe := sess.clone()
+	for i := range rMsgs {
+		if v := matchPackStreamValues(probe, "bolt_message", rMsgs[i], lMsgs[i], 0); v.isRefused() {
+			return true, v
+		}
+	}
 	sess.adopt(probe)
 	if probe.anyUnclear {
 		return true, unclearVerdict(probe.unclearField)
