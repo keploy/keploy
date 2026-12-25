@@ -8408,8 +8408,19 @@ func TestGenericStrict_STOMPSendTemplateChangeAndMQTTHeaderPrefixedProse(t *test
 		mm.SetInboundOrigin(ks, false)
 
 		// Changed header (Schema: v2 -> v3) MUST still refuse before serving any prose.
+		// Verify on an independent store so the refused call does not advance the
+		// 50-call positional free-text sequence below.
+		badMocks := []*models.Mock{mocks[0].DeepCopy()}
+		mmBad := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mmBad.Close)
+		mmBad.SetExactMatching(true)
+		mmBad.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		setRecordedAll(mmBad, badMocks)
+		mmBad.SetMocksWithWindow(nil, badMocks, models.BaseTime, recAt.Add(time.Hour))
+		mmBad.ServeExactTest("T-mqtt-digest-badhdr", badMocks)
+		mmBad.SetInboundOrigin(ks, false)
 		badHdr := strings.Replace(mkBody(liveDict, 999, 43), "Schema: v2", "Schema: v3", 1)
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/text/digest", badHdr)}, mm); err == nil && ok {
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("req/text/digest", badHdr)}, mmBad); err == nil && ok {
 			t.Fatalf("changed header in MQTT header-prefixed prose MUST be refused, got %v", resp)
 		}
 
@@ -8609,6 +8620,412 @@ func TestGenericStrict_STOMPSendTemplateChangeAndMQTTHeaderPrefixedProse(t *test
 					t.Fatalf("%s call 2 (%s): got ok=%v err=%v resp=%v, want ack:tomorrow", tc.name, tc.live2, ok2, err2, resp2)
 				}
 			})
+		}
+	})
+}
+
+func TestGenericStrict_ReviewBlockersAndRefusedProseCursor(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	buildMQTTPub := func(topic, payload string) []byte {
+		var body []byte
+		body = append(body, byte(len(topic)>>8), byte(len(topic)))
+		body = append(body, topic...)
+		body = append(body, payload...)
+		var out []byte
+		out = append(out, 0x30)
+		rem := len(body)
+		for {
+			b := byte(rem & 0x7f)
+			rem >>= 7
+			if rem > 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if rem == 0 {
+				break
+			}
+		}
+		out = append(out, body...)
+		return out
+	}
+
+	buildSTOMPSend := func(headers, body string) []byte {
+		return []byte(fmt.Sprintf("SEND\n%s\n\n%s\x00", headers, body))
+	}
+
+	setupMM := func(t *testing.T, now time.Time, mocks []*models.Mock, inbound []string) *proxy.MockManager {
+		t.Helper()
+		all := make([]*models.Mock, len(mocks))
+		for i, m := range mocks {
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			all[i] = m.DeepCopy()
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recAt.Add(24*time.Hour))
+		mm.ServeExactTest("T-"+t.Name(), mocks)
+		ks := dynamicval.NewKnownSet()
+		for _, v := range inbound {
+			ks.AddInbound(v)
+		}
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	t.Run("joined_mqtt_publish_with_pingreq_or_second_publish_served", func(t *testing.T) {
+		p1 := buildMQTTPub("events/orders", `{"event":"order_created","order_id":"11111111-1111-4111-8111-111111111111","status":"active","region":"us-east-1","padding":"abcdefghijklmnopqrstuvwxyz0123456789"}`)
+		p2 := buildMQTTPub("events/orders", `{"event":"order_updated","order_id":"22222222-2222-4222-8222-222222222222","status":"active","region":"us-east-1","padding":"abcdefghijklmnopqrstuvwxyz0123456789"}`)
+		pingreq := []byte{0xc0, 0x00}
+		joinedPing := append(append([]byte(nil), p1...), pingreq...)
+		joinedTwo := append(append(append([]byte(nil), p1...), p2...), pingreq...)
+
+		liveP1 := buildMQTTPub("events/orders", `{"event":"order_created","order_id":"99999999-9999-4999-8999-999999999999","status":"active","region":"us-east-1","padding":"abcdefghijklmnopqrstuvwxyz0123456789"}`)
+		m1 := &models.Mock{
+			Name: "mqtt-joined-ping",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(joinedPing)}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "ack:joined-ping"}}}},
+			},
+		}
+		mm1 := setupMM(t, liveNow, []*models.Mock{m1}, []string{"1"})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveP1}, mm1); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack:joined-ping" {
+			t.Fatalf("[P1,PINGREQ] -> P1 refused: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+
+		m2 := &models.Mock{
+			Name: "mqtt-joined-two",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(joinedTwo)}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "ack:joined-two"}}}},
+			},
+		}
+		mm2 := setupMM(t, liveNow, []*models.Mock{m2}, []string{"1"})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveP1}, mm2); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack:joined-two" {
+			t.Fatalf("[P1,P2,PINGREQ] -> P1 refused: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+	})
+
+	t.Run("random_code_column_4_of_4_and_prefixed_codes_served", func(t *testing.T) {
+		recCodes := []string{"K9M2P7", "X4T8Q1", "R3W6N5", "B7V2H8"}
+		liveCodes := []string{"M2P9K4", "T8Q1X6", "W6N5R9", "V2H8B3"}
+		mocks := make([]*models.Mock, len(recCodes))
+		for i, c := range recCodes {
+			mocks[i] = &models.Mock{
+				Name: fmt.Sprintf("invite-%d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("invites/bulk", fmt.Sprintf(`{"invite_code":%q,"plan":"pro"}`, c)))}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:invite:%d", i)}}}},
+				},
+			}
+		}
+		mm := setupMM(t, liveNow, mocks, []string{"1"})
+		for i, c := range liveCodes {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("invites/bulk", fmt.Sprintf(`{"invite_code":%q,"plan":"pro"}`, c))}, mm)
+			want := fmt.Sprintf("ack:invite:%d", i)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("random code call %d (%s) failed: ok=%v err=%v resp=%v want=%s", i, c, ok, err, resp, want)
+			}
+		}
+
+		// Prefixed random codes (ORD-XXXXXX) across 4 calls.
+		pRec := []string{"ORD-8F3K2A", "ORD-4B9P1Q", "ORD-7X2M6W", "ORD-3N5R8T"}
+		pLive := []string{"ORD-2K8F3M", "ORD-9P1Q4C", "ORD-6W7X2N", "ORD-5R8T3J"}
+		pmocks := make([]*models.Mock, len(pRec))
+		for i, c := range pRec {
+			pmocks[i] = &models.Mock{
+				Name: fmt.Sprintf("pref-code-%d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("orders/codes", fmt.Sprintf(`{"order_code":%q,"plan":"pro"}`, c)))}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:pref:%d", i)}}}},
+				},
+			}
+		}
+		mm2 := setupMM(t, liveNow, pmocks, []string{"1"})
+		for i, c := range pLive {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub("orders/codes", fmt.Sprintf(`{"order_code":%q,"plan":"pro"}`, c))}, mm2)
+			want := fmt.Sprintf("ack:pref:%d", i)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("prefixed random code call %d (%s) failed: ok=%v err=%v resp=%v want=%s", i, c, ok, err, resp, want)
+			}
+		}
+	})
+
+	t.Run("opaque_random_ids_reset_link_jwt_pod_served_while_business_values_refused", func(t *testing.T) {
+		pad := strings.Repeat("steady-context-field-", 30)
+		cases := []struct {
+			name     string
+			topicRec string
+			topicLiv string
+			recJSON  string
+			liveJSON string
+			wantOK   bool
+		}{
+			{
+				name:     "nanoid_21_served",
+				topicRec: "events/nanoid", topicLiv: "events/nanoid",
+				recJSON:  fmt.Sprintf(`{"id":"V1StGXR8_Z5jdHi6B-myT","kind":"order","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"id":"k9Lm2Qp4-x7Rz8Wn1_vB3","kind":"order","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "prisma_cuid_served",
+				topicRec: "events/cuid", topicLiv: "events/cuid",
+				recJSON:  fmt.Sprintf(`{"id":"clx9k2m4p000008l5a1b2c3d4","kind":"order","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"id":"cm18p7q3r000009k2x4y5z6w8","kind":"order","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "hex8_served",
+				topicRec: "events/hex8", topicLiv: "events/hex8",
+				recJSON:  fmt.Sprintf(`{"id":"a3f90b1c","kind":"order","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"id":"7d2e4f80","kind":"order","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "base36_9_served",
+				topicRec: "events/b36", topicLiv: "events/b36",
+				recJSON:  fmt.Sprintf(`{"id":"k7m2p9x1q","kind":"order","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"id":"m4n8r2t5v","kind":"order","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "prefixed_random_id_served",
+				topicRec: "events/pref", topicLiv: "events/pref",
+				recJSON:  fmt.Sprintf(`{"id":"ord_a3f90c12","kind":"order","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"id":"ord_7b4e2d81","kind":"order","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "prefixed_epoch_ms_served",
+				topicRec: "events/epoch", topicLiv: "events/epoch",
+				recJSON:  fmt.Sprintf(`{"order_no":"ORD-1766570400123","kind":"order","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"order_no":"ORD-1766570405999","kind":"order","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "k8s_pod_name_served",
+				topicRec: "events/pod", topicLiv: "events/pod",
+				recJSON:  fmt.Sprintf(`{"pod":"api-server-7b9d4c6f5-xk2p9","kind":"order","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"pod":"api-server-7b9d4c6f5-mn8q4","kind":"order","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "base64_json_cursor_served",
+				topicRec: "events/b64", topicLiv: "events/b64",
+				recJSON:  fmt.Sprintf(`{"cursor":"eyJvcmRlcklkIjoib3JkXzlmMks3cFF4VjNuQjZtTDEiLCJ0ZW5hbnQiOiJhY21lIn0=","kind":"sync","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"cursor":"eyJvcmRlcklkIjoib3JkX3pYOVc4ck52UDJrTTN0UTciLCJ0ZW5hbnQiOiJhY21lIn0=","kind":"sync","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "reset_mail_html_link_served",
+				topicRec: "events/mail", topicLiv: "events/mail",
+				recJSON:  fmt.Sprintf(`{"html":"<p>Reset: <a href=\"https://app.example.com/reset?token=recTok111aaa\">Reset</a></p>","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"html":"<p>Reset: <a href=\"https://app.example.com/reset?token=liveTok222bbb\">Reset</a></p>","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "comma_id_permutation_served",
+				topicRec: "events/perm", topicLiv: "events/perm",
+				recJSON:  fmt.Sprintf(`{"location_ids":"10021065,237774","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"location_ids":"237774,10021065","pad":%q}`, pad),
+				wantOK:   true,
+			},
+			{
+				name:     "business_word_changed_refused",
+				topicRec: "events/biz", topicLiv: "events/biz",
+				recJSON:  fmt.Sprintf(`{"status":"active","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"status":"paused","pad":%q}`, pad),
+				wantOK:   false,
+			},
+			{
+				name:     "business_number_changed_refused",
+				topicRec: "events/num", topicLiv: "events/num",
+				recJSON:  fmt.Sprintf(`{"amount":100,"pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"amount":250,"pad":%q}`, pad),
+				wantOK:   false,
+			},
+			{
+				name:     "short_code_changed_refused",
+				topicRec: "events/code", topicLiv: "events/code",
+				recJSON:  fmt.Sprintf(`{"code":"A0001","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"code":"B0001","pad":%q}`, pad),
+				wantOK:   false,
+			},
+			{
+				name:     "mqtt_topic_tenant_changed_refused",
+				topicRec: "tenants/acme/orders", topicLiv: "tenants/globex/orders",
+				recJSON:  fmt.Sprintf(`{"status":"active","pad":%q}`, pad),
+				liveJSON: fmt.Sprintf(`{"status":"active","pad":%q}`, pad),
+				wantOK:   false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := &models.Mock{
+					Name: "opaque-" + tc.name,
+					Kind: models.GENERIC,
+					Spec: models.MockSpec{
+						ReqTimestampMock: recAt,
+						GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub(tc.topicRec, tc.recJSON))}}}},
+						GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "ack:" + tc.name}}}},
+					},
+				}
+				mm := setupMM(t, liveNow, []*models.Mock{m}, []string{"1"})
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{buildMQTTPub(tc.topicLiv, tc.liveJSON)}, mm)
+				if tc.wantOK {
+					if err != nil || !ok || len(resp) == 0 {
+						t.Fatalf("%s: expected serve, got ok=%v err=%v resp=%v", tc.name, ok, err, resp)
+					}
+				} else if err == nil && ok {
+					t.Fatalf("%s: expected refusal, got resp=%v", tc.name, resp)
+				}
+			})
+		}
+	})
+
+	t.Run("distinct_prose_with_embedded_known_inbound_value_refused", func(t *testing.T) {
+		recFrame := buildSTOMPSend("destination:/queue/notify", "Dispatch confirmation for alice@example.com regarding parcel alpha.")
+		liveFrame := buildSTOMPSend("destination:/queue/notify", "Billing notification to charlie@example.com about invoice beta.")
+		m := &models.Mock{
+			Name: "stomp-known-prose",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(recFrame)}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "MESSAGE\n\nack:known\x00"}}}},
+			},
+		}
+		mm := setupMM(t, liveNow, []*models.Mock{m}, []string{"charlie@example.com"})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFrame}, mm); err == nil && ok {
+			t.Fatalf("distinct prose carrying embedded known inbound email MUST be refused, got %v", resp)
+		}
+	})
+
+	t.Run("los_angeles_evening_same_local_day_equal_beats_shifted_utc_day", func(t *testing.T) {
+		la, err := time.LoadLocation("America/Los_Angeles")
+		if err != nil {
+			t.Fatalf("load America/Los_Angeles: %v", err)
+		}
+		recLA := time.Date(2026, 12, 25, 10, 0, 0, 0, la)  // 18:00 UTC Dec 25
+		liveLA := time.Date(2026, 12, 25, 17, 0, 0, 0, la) // 01:00 UTC Dec 26 (still Dec 25 in LA!)
+		m1 := &models.Mock{
+			Name: "la-yesterday",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recLA.UTC(),
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: `{"date":"2026-12-24"}`}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "ans-yesterday"}}}},
+			},
+		}
+		m2 := &models.Mock{
+			Name: "la-today",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recLA.UTC().Add(time.Millisecond),
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: models.String, Data: `{"date":"2026-12-25"}`}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "ans-today"}}}},
+			},
+		}
+		mm := setupMM(t, liveLA, []*models.Mock{m1, m2}, []string{"1"})
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"date":"2026-12-25"}`)}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ans-today" {
+			t.Fatalf("LA 17:00 PST same local day equal match stolen: ok=%v err=%v resp=%v want=ans-today", ok, err, resp)
+		}
+	})
+
+	t.Run("stomp_headers_reordered_served", func(t *testing.T) {
+		recFrame := buildSTOMPSend("destination:/queue/orders\nx-tenant:acme\ncontent-type:application/json", `{"id":1}`)
+		liveFrame := buildSTOMPSend("x-tenant:acme\ndestination:/queue/orders\ncontent-type:application/json", `{"id":1}`)
+		m := &models.Mock{
+			Name: "stomp-hdr-order",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(recFrame)}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "MESSAGE\n\nack:hdr-order\x00"}}}},
+			},
+		}
+		mm := setupMM(t, liveNow, []*models.Mock{m}, []string{"1"})
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFrame}, mm); err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("reordered STOMP headers MUST be served, got ok=%v err=%v resp=%v", ok, err, resp)
+		}
+	})
+
+	t.Run("mqtt_50_texts_item15_changed_refused_and_16_to_50_not_shifted", func(t *testing.T) {
+		const n = 50
+		recDict := []string{"branch", "source", "command", "packet", "cluster", "service", "worker", "replica", "digest", "record", "socket", "broker"}
+		liveDict := []string{"kernel", "router", "module", "buffer", "client", "server", "reader", "writer", "stream", "parser", "metric", "report"}
+		mkBody := func(dict []string, seed, nWords int, schema string) string {
+			var b strings.Builder
+			b.WriteString("Subject: Weekly Fleet Reliability Digest\nChannel: prod-telemetry-alerts\nSchema: ")
+			b.WriteString(schema)
+			b.WriteString("\n---\n")
+			for w := 0; w < nWords; w++ {
+				if w > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(dict[(seed*7+w*5)%len(dict)])
+				if w%9 == 8 {
+					b.WriteByte('.')
+				}
+			}
+			return b.String()
+		}
+		mocks := make([]*models.Mock, n)
+		lives := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			recText := mkBody(recDict, i+1, 40+(i%19)*3, "v2")
+			schema := "v2"
+			if i == 14 {
+				schema = "v3" // #15 really changed -> MUST be refused and consume its slot
+			}
+			liveText := mkBody(liveDict, 500+i, 40+((i+17)%19)*3, schema)
+			mocks[i] = &models.Mock{
+				Name: fmt.Sprintf("cursor-onesub-%03d", i),
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
+					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub("req/text/cursor", recText))}}}},
+					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:cursor:%03d", i)}}}},
+				},
+			}
+			lives[i] = buildMQTTPub("req/text/cursor", liveText)
+		}
+		mm := setupMM(t, liveNow, mocks, []string{"1"})
+		for i := 0; i < n; i++ {
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{lives[i]}, mm)
+			if i == 14 {
+				if err == nil && ok {
+					t.Fatalf("call 15 with changed Schema: v3 MUST be refused, got %v", resp)
+				}
+				continue
+			}
+			want := fmt.Sprintf("ack:cursor:%03d", i)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != want {
+				t.Fatalf("call %d shifted or refused after #15 refusal: ok=%v err=%v resp=%v want=%s", i+1, ok, err, resp, want)
+			}
 		}
 	})
 }

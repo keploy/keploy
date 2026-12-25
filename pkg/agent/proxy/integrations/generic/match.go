@@ -181,7 +181,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// calendar date, use the date-order scorer (respecting
 				// already-served status) instead of letting a wrong-distance
 				// literal exact or binary fuzzy match steal the call.
-				nowClock := integrations.AppClockNow(mockDb, time.Now()).UTC()
+				nowClock := integrations.AppClockNow(mockDb, time.Now())
 				outsideClockDate := reqBuffContainsDateCandidate(reqBuff) &&
 					(poolHasClockShiftedDate(snap.filtered, reqBuff, nowClock) || poolHasClockShiftedDate(snap.unfiltered, reqBuff, nowClock))
 				sentReq := newSentRequest(reqBuff)
@@ -328,7 +328,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							attempt++
 							sentReqVal := sentRequest{pieces: reqBuff, total: totalBytes(reqBuff)}
 							sentReq := &sentReqVal
-							nowClock := integrations.AppClockNow(mockDb, time.Now()).UTC()
+							nowClock := integrations.AppClockNow(mockDb, time.Now())
 							// Door (a) literal exact O(1): filtered -> ownUnf.
 							// When the clock moved to another day and reqBuff
 							// carries a calendar date, defer literal exact to
@@ -704,7 +704,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							var matched *models.Mock
 							var dynOut genericDynamicMatchOutcome
 							inBg := false
-							echoState, echoEp, _, _ := getGenericDynamicEcho(mockDb)
+							echoState, echoEp, echoScope, echoHasScope := getGenericDynamicEcho(mockDb)
 							if fa < len(snap.ownAll) {
 								dynOut = findDynamicValMatchOutcomeWithOptsSkippingBucket(ctx, snap.ownAll[fa:], reqBuff, mockDb, dynBaseOpts, logger, !snap.hasUnmaskedOwn, skipFn, snap.ownLeafHint(fa, echoState, echoEp))
 								if dynOut.index != -1 {
@@ -714,7 +714,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							if matched == nil && fb < len(snap.bgUnf) {
 								dynOut = findDynamicValMatchOutcomeWithOptsSkippingServedBucket(ctx, snap.bgUnf[fb:], reqBuff, mockDb, dynBaseOpts, logger, false, skipFn, func(m *models.Mock) bool {
 									return wasBgMockServed(mockDb, m)
-								}, echoState.bgLeafHint(snap.bgUnf, fb, echoEp))
+								}, echoState.bgLeafHint(snap.bgUnf, fb, echoEp, echoScope, echoHasScope))
 								if dynOut.index != -1 {
 									matched = snap.bgUnf[fb+dynOut.index]
 									inBg = true
@@ -912,7 +912,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 
-				nowClock := integrations.AppClockNow(mockDb, time.Now()).UTC()
+				nowClock := integrations.AppClockNow(mockDb, time.Now())
 				filteredIdx, filteredUsedMask := findExactMatchOutcome(filteredMocks, reqBuff, true)
 				ownUnfIdx, ownUnfUsedMask := findExactMatchOutcome(ownUnfiltered, reqBuff, true)
 				bgIdx, bgUsedMask := findExactMatchOutcome(bgUnfiltered, reqBuff, true)
@@ -1603,6 +1603,17 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// [heartbeat, basic.deliver M] is always delivered first.
 				if isAMQP091PureHeartbeat(reqBuff) {
 					return true, amqp091HeartbeatPayload(), nil
+				}
+				if !outside && len(ownExact) >= 2 {
+					if echoSt, echoEp, echoSc, echoHasSc := getGenericDynamicEcho(mockDb); echoSt != nil && echoHasSc {
+						total := totalBytes(reqBuff)
+						if total > 0 && total <= maxGenericDynamicValBytes {
+							lp := getOrPrepareLivePayload(ctx, joinChunksBounded(reqBuff, total))
+							if lp != nil {
+								advanceSkippedFreeTextCursor(ownExact, echoSt, echoEp, echoSc, echoHasSc, lp, nil)
+							}
+						}
+					}
 				}
 				return false, nil, nil
 			}
