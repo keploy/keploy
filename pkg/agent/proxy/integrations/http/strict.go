@@ -293,20 +293,19 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		// claims the remaining unused own recording instead of being refused.
 		var deferredAOFits []*models.Mock
 		var deferredAOField string
-		exactReadElsewhereChecked := false
-		exactReadElsewhere := false
-		isKnownReadElsewhere := func() bool {
-			if !exactReadElsewhereChecked {
-				exactReadElsewhereChecked = true
-				exactReadElsewhere = (input.method == http.MethodGet || input.method == http.MethodHead) &&
-					hasExactReadElsewhereInSet(ctx, input, live, mockDb, n)
+		exactElsewhereChecked := false
+		exactElsewhere := false
+		isKnownElsewhere := func() bool {
+			if !exactElsewhereChecked {
+				exactElsewhereChecked = true
+				exactElsewhere = h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n)
 			}
-			return exactReadElsewhere
+			return exactElsewhere
 		}
-		if (dynIx == nil || dynIx.hasArrayBody) && !(len(input.body) > 0 && isKnownReadElsewhere()) {
+		if dynIx == nil || dynIx.hasArrayBody {
 			if aoFits, aoField, aoOK, aoErr := strictArrayOrderUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); aoErr != nil {
 				return nil, nil, false, aoErr
-			} else if aoOK {
+			} else if aoOK && !isKnownElsewhere() {
 				own := ownedBy(ctx)
 				if own == nil || own(aoFits[0]) {
 					served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, aoFits, aoField, own, mockDb, n, statefulMocks)
@@ -459,15 +458,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				}
 			}
 		}
-		// Known recorded value rule for reads: when an exact recording of this
-		// read exists anywhere in the set (another test, outside a test, or
-		// already used), never answer it via an Unclear/app-made look-alike fit
-		// to another recording. Returning miss here lets decodeHTTP serve that
-		// exact recording via tryColdCacheRead (when allowed) or refuse cleanly.
-		if isKnownReadElsewhere() {
-			return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
-		}
-		if len(deferredAOFits) > 0 {
+		if len(deferredAOFits) > 0 && !isKnownElsewhere() {
 			served, answered, retry, err := h.strictServeArrayOrderFits(ctx, input, live, deferredAOFits, deferredAOField, ownedBy(ctx), mockDb, n, statefulMocks)
 			if answered != nil {
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
@@ -476,7 +467,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		}
 		if binFits, binErr := strictBinaryBodyFitsIndexed(ctx, input, live, pool, ownedBy(ctx), mockDb, n, dynIx); binErr != nil {
 			return nil, nil, false, binErr
-		} else if len(binFits) > 0 {
+		} else if len(binFits) > 0 && !isKnownElsewhere() {
 			served, answered, retry, err := h.strictServeBinaryBodyFits(ctx, input, live, binFits, ownedBy(ctx), mockDb, n, statefulMocks)
 			if answered != nil {
 				return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
@@ -486,7 +477,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		if dynIx == nil || dynIx.hasPIIMasked {
 			if mpFits, mpOK, mpErr := strictMaskedPathUniqueFits(ctx, input, live, pool, ownedBy(ctx), n); mpErr != nil {
 				return nil, nil, false, mpErr
-			} else if mpOK {
+			} else if mpOK && !isKnownElsewhere() {
 				served, answered, retry, err := h.strictServeMaskedPathFits(ctx, input, live, mpFits, ownedBy(ctx), mockDb, n, statefulMocks)
 				if answered != nil {
 					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
@@ -497,7 +488,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		if n.noiseEngine != nil {
 			if ndFits, ndErr := strictNoiseDetectFits(ctx, input, live, pool, mockDb, n); ndErr != nil {
 				return nil, nil, false, ndErr
-			} else if len(ndFits) > 0 {
+			} else if len(ndFits) > 0 && !isKnownElsewhere() {
 				served, answered, retry, err := h.strictServeNoiseDetectFits(ctx, input, live, ndFits, ownedBy(ctx), mockDb, n, statefulMocks)
 				if answered != nil {
 					return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
@@ -517,7 +508,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			if served != nil || retry {
 				return served, nil, retry, nil
 			}
-			if !dynOut.clockRefused && !h.verifying() && !isDryMatch(ctx) {
+			if !dynOut.clockRefused && !h.verifying() && !isDryMatch(ctx) && !isKnownElsewhere() {
 				if ldServed, ldRetry, ldErr := h.strictLastDoorServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n, statefulMocks, dynOut.judged, cachedDiffs); ldErr != nil {
 					return nil, nil, false, ldErr
 				} else if ldRetry {

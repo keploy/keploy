@@ -13,6 +13,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -55,6 +56,7 @@ type dynamicMatchCandidate struct {
 	anyLiveBound       bool
 	anyUnclear         bool
 	allUnclearMeasured bool
+	allTimeDiffs       bool
 	unclearField       string
 	unclearReason      string
 }
@@ -84,6 +86,9 @@ type dynamicValTestBindings struct {
 	testStamp      uint64
 	lastEpoch      uint64
 	lastTest       string
+	lastCursor     integrations.MockCursor
+	hasLastCursor  bool
+	viewStamps     map[any]uint64
 	curStamp       uint64
 	recToLive      map[string]string
 	liveToRec      map[string]string
@@ -582,6 +587,17 @@ func (s dynamicBindingSnapshot) lookup(recVal, liveVal string) (bound, conflict 
 	return false, false
 }
 
+func sameMockCursor(a, b integrations.MockCursor) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
 func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindings, uint64, bool) {
 	if mockDb == nil || !integrations.ExactServing(mockDb) {
 		return nil, 0, false
@@ -590,7 +606,7 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 	if !hasEpoch || epoch == 0 || !integrations.KeptGeneration(epoch) {
 		return nil, 0, false
 	}
-	sv, _ := integrations.SequenceViewOf(mockDb)
+	sv, hasSV := integrations.SequenceViewOf(mockDb)
 	v, kept := integrations.Keep(mockDb, dynamicValBindingSlot{}, func() any {
 		return &dynamicValTestBindings{}
 	})
@@ -606,12 +622,41 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 		st.mu.Unlock()
 		return nil, 0, false
 	}
-	if st.curStamp == 0 || epoch > st.lastEpoch || sv.Test != st.lastTest {
+	if epoch > st.lastEpoch {
 		st.lastEpoch = epoch
-		st.lastTest = sv.Test
-		st.curStamp++
+		st.lastTest = ""
+		st.lastCursor = nil
+		st.hasLastCursor = false
+		st.viewStamps = nil
 	}
-	stamp := st.curStamp
+	var stamp uint64
+	if hasSV && sv.Cursor != nil && reflect.TypeOf(sv.Cursor).Comparable() {
+		if existing, ok := st.viewStamps[sv.Cursor]; ok {
+			stamp = existing
+		} else {
+			st.curStamp++
+			stamp = st.curStamp
+			if st.viewStamps == nil || len(st.viewStamps) >= 64 {
+				st.viewStamps = make(map[any]uint64, 8)
+			}
+			st.viewStamps[sv.Cursor] = stamp
+			st.lastTest = sv.Test
+			st.lastCursor = sv.Cursor
+			st.hasLastCursor = true
+		}
+	} else {
+		cursorChanged := false
+		if hasSV && sv.Cursor != nil {
+			cursorChanged = !st.hasLastCursor || !sameMockCursor(st.lastCursor, sv.Cursor)
+		}
+		if st.curStamp == 0 || sv.Test != st.lastTest || cursorChanged {
+			st.lastTest = sv.Test
+			st.lastCursor = sv.Cursor
+			st.hasLastCursor = hasSV && sv.Cursor != nil
+			st.curStamp++
+		}
+		stamp = st.curStamp
+	}
 	needHook := !st.hooked
 	if needHook {
 		st.hooked = true
@@ -623,6 +668,9 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 			st.testStamp = 0
 			st.lastEpoch = 0
 			st.lastTest = ""
+			st.lastCursor = nil
+			st.hasLastCursor = false
+			st.viewStamps = nil
 			st.recToLive = nil
 			st.liveToRec = nil
 			st.lookalikeMocks = nil
@@ -996,6 +1044,13 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 					if appMadeOwnOnly && !cand.allUnclearMeasured {
 						continue
 					}
+					// Outside-test / worker-scope recordings shown inside a test
+					// accept only app-made-by-type differences (fresh UUID,
+					// timestamp, renewed startup token), never Unclear text
+					// look-alikes (e.g. mix-2 stealing mix-1 on DELETE/GET).
+					if integrations.InBackground(mockDb, m.Name) {
+						continue
+					}
 					unclearCands = append(unclearCands, cand)
 					if !allowFastBreak || len(pool) <= 16 || cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" {
 						continue
@@ -1186,6 +1241,40 @@ func (h *HTTP) strictDynamicValServeModeWithMeta(
 		isUnclear = true
 	} else {
 		return nil, nil, false, nil
+	}
+
+	// Known recorded value rule (reads and writes):
+	//  - For GET/HEAD: when an exact literal recording exists elsewhere in the
+	//    set, never answer via another recording's look-alike match UNLESS the
+	//    open test has an unused own recording differing solely in date/time
+	//    values that moved with the clock (e.g. yesterday moved 1 day later to
+	//    equal another test's recorded today).
+	//  - For writes: app-made-by-type differences (UUID, timestamp, measured)
+	//    may still take the next unused own recording; Unclear look-alike
+	//    matches must never answer a known recorded write with another recording.
+	isRead := input.method == "GET" || input.method == "HEAD"
+	if isRead {
+		allOwnMovedTime := len(chosen) > 0
+		for _, c := range chosen {
+			if !c.allTimeDiffs || (own != nil && !own(c.mock)) {
+				allOwnMovedTime = false
+				break
+			}
+		}
+		if !allOwnMovedTime && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
+			return nil, nil, false, nil
+		}
+	} else if isUnclear {
+		allMeasured := len(chosen) > 0
+		for _, c := range chosen {
+			if !c.allUnclearMeasured {
+				allMeasured = false
+				break
+			}
+		}
+		if !allMeasured && h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, n) {
+			return nil, nil, false, nil
+		}
 	}
 
 	// A pair already remembered in this test (recorded -> live) wins over
@@ -1398,7 +1487,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 		}
 		if m == nil || m.Spec.HTTPReq == nil || m.Spec.HTTPResp == nil ||
 			hasVariables(m) || models.IsMessageDelivery(m) ||
-			integrations.InBackground(mockDb, m.Name) {
+			(integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name)) {
 			continue
 		}
 		if string(m.Spec.HTTPReq.Method) != input.method {
@@ -1435,6 +1524,9 @@ func (h *HTTP) strictDynamicRepeatRead(
 			continue
 		}
 		if cand.anyUnclear {
+			if integrations.InBackground(mockDb, m.Name) {
+				continue
+			}
 			unclearCands = append(unclearCands, cand)
 		} else {
 			appCands = append(appCands, cand)
@@ -1877,6 +1969,8 @@ type dynamicEvalState struct {
 	anyLiveBound       bool
 	anyUnclear         bool
 	unclearNonMeasured bool
+	hasTimeDiff        bool
+	hasNonTimeDiff     bool
 	unclearField       string
 	unclearReason      string
 	refusalReason      dynRefusalReason
@@ -1929,6 +2023,13 @@ func (s *dynamicEvalState) addPairWithBind(recVal, liveVal string, bind bool) {
 }
 
 func (s *dynamicEvalState) addField(path, recVal string) {
+	s.hasNonTimeDiff = true
+	s.fields = append(s.fields, path)
+	s.recVals = append(s.recVals, recVal)
+}
+
+func (s *dynamicEvalState) addTimeField(path, recVal string) {
+	s.hasTimeDiff = true
 	s.fields = append(s.fields, path)
 	s.recVals = append(s.recVals, recVal)
 }
@@ -1946,6 +2047,57 @@ func (s *dynamicEvalState) noteUnclearKind(field, reason string, kind dynamicval
 		s.unclearField = field
 		s.unclearReason = reason
 	}
+}
+
+func isMovedClockTimePair(fieldPath, recVal, liveVal string, opts dynamicval.Options) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal || opts.RecordedAt.IsZero() {
+		return false
+	}
+	clockOpts := opts
+	if clockOpts.FieldName == "" {
+		clockOpts.FieldName = fieldPath
+	}
+	if dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
+		return true
+	}
+	// Unix epoch seconds (10 digits) or milliseconds (13 digits): compare by
+	// converting both sides to UTC RFC3339 instants and delegating to
+	// dynamicval.SameClockDistance so Stripe-style created[gte]=<midnight>
+	// queries moved by one day match the open test's own recording.
+	if len(recVal) == len(liveVal) && (len(recVal) == 10 || len(recVal) == 13) && isAllASCIIDigits(recVal) && isAllASCIIDigits(liveVal) {
+		rv, err1 := strconv.ParseInt(recVal, 10, 64)
+		lv, err2 := strconv.ParseInt(liveVal, 10, 64)
+		if err1 == nil && err2 == nil {
+			var rt, lt time.Time
+			if len(recVal) == 10 {
+				if rv >= 1_000_000_000 && rv <= 4_102_444_800 && lv >= 1_000_000_000 && lv <= 4_102_444_800 {
+					rt = time.Unix(rv, 0).UTC()
+					lt = time.Unix(lv, 0).UTC()
+				}
+			} else {
+				if rv >= 1_000_000_000_000 && rv <= 4_102_444_800_000 && lv >= 1_000_000_000_000 && lv <= 4_102_444_800_000 {
+					rt = time.UnixMilli(rv).UTC()
+					lt = time.UnixMilli(lv).UTC()
+				}
+			}
+			if !rt.IsZero() && !lt.IsZero() {
+				return dynamicval.SameClockDistance(rt.Format(time.RFC3339), lt.Format(time.RFC3339), clockOpts)
+			}
+		}
+	}
+	return false
+}
+
+func isAllASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // evalValuePair evaluates a single (recVal, liveVal) pair against per-test
@@ -1981,7 +2133,11 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		if shouldEchoDynamicKind(fieldPath, kind) {
 			s.addPair(recVal, liveVal)
 		}
-		s.addField(fieldPath, recVal)
+		if kind == dynamicval.KindTimestamp {
+			s.addTimeField(fieldPath, recVal)
+		} else {
+			s.addField(fieldPath, recVal)
+		}
 		return true
 	case dynamicval.VerdictUnclear:
 		// Structure rule 1: JSON vs plain text is a structure mismatch and is
@@ -2044,7 +2200,11 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			!isPHCPasswordHash(recVal) {
 			s.addEchoOnlyPair(recVal, liveVal)
 		}
-		s.addField(fieldPath, recVal)
+		if isMovedClockTimePair(fieldPath, recVal, liveVal, opts) {
+			s.addTimeField(fieldPath, recVal)
+		} else {
+			s.addField(fieldPath, recVal)
+		}
 		return true
 	default:
 		// Never override dynamicval's VerdictDifferent.
@@ -2201,6 +2361,7 @@ func evalCandidateDynamicDiffsWithResult(
 		anyLiveBound:       st.anyLiveBound,
 		anyUnclear:         st.anyUnclear,
 		allUnclearMeasured: st.anyUnclear && !st.unclearNonMeasured,
+		allTimeDiffs:       st.hasTimeDiff && !st.hasNonTimeDiff,
 		unclearField:       st.unclearField,
 		unclearReason:      st.unclearReason,
 	}, dynJudgeResult{kind: kind}
@@ -3114,7 +3275,11 @@ func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal s
 		if shouldEchoDynamicKind(fieldPath, kind) {
 			s.addPair(recVal, liveVal)
 		}
-		s.addField(fieldPath, recVal)
+		if kind == dynamicval.KindTimestamp {
+			s.addTimeField(fieldPath, recVal)
+		} else {
+			s.addField(fieldPath, recVal)
+		}
 		return true
 	default:
 		if !s.allowUnclear {

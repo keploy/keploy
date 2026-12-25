@@ -1679,88 +1679,6 @@ func stagedCandidatesForGroup(mockDb integrations.MockMemDb, live []*models.Mock
 	return out, true
 }
 
-// stagedCandidatesForExactRead looks up all staged HTTP recordings matching
-// (method, rawPath) from the generation-cached stagedRouteIndex so checking
-// whether a live read matches a recorded request elsewhere in the set stays
-// O(bucket) instead of scanning every staged mock.
-func stagedCandidatesForExactRead(mockDb integrations.MockMemDb, method, rawPath string, urlNoise []*regexp.Regexp) ([]*models.Mock, bool) {
-	if mockDb == nil || method == "" {
-		return nil, false
-	}
-	base, ok := cacheKeyBase(mockDb)
-	if !ok {
-		return nil, false
-	}
-	gen, genOK := integrations.StagingGenerationOf(base, models.HTTP)
-	if !genOK || !integrations.KeptGeneration(gen) {
-		return nil, false
-	}
-	rawHolder, kept := integrations.Keep(base, stagedRouteSlot{}, func() any {
-		return &stagedRouteHolder{byURL: make(map[string]*stagedRouteIndex)}
-	})
-	if !kept {
-		return nil, false
-	}
-	holder := rawHolder.(*stagedRouteHolder)
-	uKey := urlNoiseKey(urlNoise)
-
-	holder.mu.Lock()
-	ix := holder.byURL[uKey]
-	holder.mu.Unlock()
-
-	if ix == nil || ix.gen != gen {
-		all := stagedOf(mockDb)
-		afterGen, afterOK := integrations.StagingGenerationOf(base, models.HTTP)
-		if !afterOK || afterGen != gen || !integrations.KeptGeneration(afterGen) {
-			return nil, false
-		}
-		built := &stagedRouteIndex{
-			gen:          gen,
-			byMethodPath: make(map[string][]*models.Mock),
-			byMethodWild: make(map[string][]*models.Mock),
-		}
-		for _, m := range all {
-			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
-				continue
-			}
-			mm := string(m.Spec.HTTPReq.Method)
-			if learnsURL(m) || hasVariables(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0 {
-				built.byMethodWild[mm] = append(built.byMethodWild[mm], m)
-				continue
-			}
-			rp, _ := recordedStrictURL(m)
-			masked := strings.TrimPrefix(maskURLNoise(rp, urlNoise), "/")
-			pk := mm + "\x00" + masked
-			built.byMethodPath[pk] = append(built.byMethodPath[pk], m)
-		}
-		for pk, b := range built.byMethodPath {
-			if len(b) > 1 {
-				sort.SliceStable(b, func(i, j int) bool { return recordedBefore(b[i], b[j]) })
-				built.byMethodPath[pk] = b
-			}
-		}
-		integrations.WhenRestaged(base, stagedRouteSlot{}, func() { holder.clear() })
-		holder.mu.Lock()
-		holder.byURL[uKey] = built
-		holder.mu.Unlock()
-		if again, ok := integrations.StagingGenerationOf(base, models.HTTP); !ok || again != gen {
-			holder.clear()
-		}
-		ix = built
-	}
-
-	masked := strings.TrimPrefix(maskURLNoise(rawPath, urlNoise), "/")
-	bucket := ix.byMethodPath[method+"\x00"+masked]
-	wild := ix.byMethodWild[method]
-	if len(wild) == 0 {
-		return bucket, true
-	}
-	out := make([]*models.Mock, 0, len(bucket)+len(wild))
-	out = append(out, bucket...)
-	out = append(out, wild...)
-	return out, true
-}
-
 // strictIndexedDynamicOrBinaryFast answers large homogeneous dynamic or binary
 // route buckets directly from the cached strictIndex (or strictOwned under
 // ExactServing) without re-reading the full store trees on every call. Door
@@ -1825,9 +1743,6 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 	bindingStore, testStamp, _ := dynamicValBindingsFor(db)
 	liveKey, hasLiveKey := liveCallRepeatKey(input, live)
 	if _, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
-		return nil, false, nil
-	}
-	if (input.method == http.MethodGet || input.method == http.MethodHead) && hasExactReadElsewhereInSet(ctx, input, live, db, n) {
 		return nil, false, nil
 	}
 	// Door (b2): check ConsumedInCallView so an exact repeat (read or write)
@@ -1898,7 +1813,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 				continue
 			}
-			if mockSpent(m.Name) || spent(m) || integrations.InBackground(db, m.Name) {
+			if mockSpent(m.Name) || spent(m) || (integrations.S12Background(db) && integrations.InBackground(db, m.Name)) {
 				if idx == start {
 					start = idx + 1
 					if cursorStamp != 0 || useOwned {
@@ -1939,6 +1854,9 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			}
 			if !strictBinaryBodyMatchesMock(ctx, input, live, m, n, false) {
 				continue
+			}
+			if h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
+				return nil, false, nil
 			}
 			claimCtx := ctx
 			if !provenswitch.On() && !integrations.ExactServing(db) && (input.method == http.MethodGet || input.method == http.MethodHead) {
@@ -1992,7 +1910,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 			continue
 		}
-		if mockSpent(m.Name) || spent(m) || integrations.InBackground(db, m.Name) {
+		if mockSpent(m.Name) || spent(m) || (integrations.S12Background(db) && integrations.InBackground(db, m.Name)) {
 			if idx == start {
 				start = idx + 1
 				if cursorStamp != 0 || useOwned {
@@ -2058,11 +1976,21 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if !ok {
 			continue
 		}
-		if cand.anyUnclear && (cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer") {
+		if cand.anyUnclear && (cand.anyLiveBound || cand.unclearReason == "recorded value appeared in an earlier or overlapping answer" || integrations.InBackground(db, m.Name)) {
 			return nil, false, nil
 		}
 		if m.TestModeInfo.Lifetime != models.LifetimePerTest && !integrations.StartupCutoffOf(db).IsZero() {
 			return nil, false, nil
+		}
+		isRead := input.method == http.MethodGet || input.method == http.MethodHead
+		if isRead {
+			if !(isOwn && cand.allTimeDiffs) && h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
+				return nil, false, nil
+			}
+		} else if cand.anyUnclear && !cand.allUnclearMeasured {
+			if h.hasExactCallElsewhereInSet(ctx, input, live, db, n) {
+				return nil, false, nil
+			}
 		}
 		claimCtx := ctx
 		if !provenswitch.On() && !integrations.ExactServing(db) && (input.method == http.MethodGet || input.method == http.MethodHead) {
@@ -2578,9 +2506,6 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	if _, hit := bindingStore.lookupLiveAnswer(testStamp, liveKey, hasLiveKey); hit {
 		return nil, false, nil
 	}
-	if (input.method == http.MethodGet || input.method == http.MethodHead) && hasExactReadElsewhereInSet(ctx, input, live, mockDb, n) {
-		return nil, false, nil
-	}
 	pk, bucket := entry.dynIx.exactPathBucket(input.method, input.url.Path, n)
 	if len(bucket) == 0 {
 		return nil, false, nil
@@ -2611,7 +2536,7 @@ func (h *HTTP) tryShrinkingStrictFast(ctx context.Context, input *req, mockDb, b
 	matchCtx := context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
 	if binFits, binErr := strictBinaryBodyFitsWithMeta(matchCtx, input, live, tail, own, mockDb, n, nil, entry.dynIx, pk); binErr != nil {
 		return nil, false, binErr
-	} else if len(binFits) > 0 {
+	} else if len(binFits) > 0 && !h.hasExactCallElsewhereInSet(matchCtx, input, live, mockDb, n) {
 		binServed, binAnswered, binRetry, serveErr := h.strictServeBinaryBodyFits(matchCtx, input, live, binFits, own, mockDb, n, statefulMocks)
 		if serveErr != nil {
 			return nil, false, serveErr

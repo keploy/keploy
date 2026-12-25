@@ -4329,26 +4329,395 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 					t.Fatalf("[%s] B1 own read Y in tc-2 must stay unspent and serve: status=%d body=%q, want 200 %q", tc.label, st, b, wantT2)
 				}
 
-				// Subcase B2: cross-test cold-cache read NOT allowed (no cold-cache pool) ->
-				// must refuse X in tc-2 (502), never answer X with tc-2's Y recording!
+				// Subcase B2: cross-test cold-cache read NOT allowed AND tc-1's recording
+				// lives ONLY on disk in DiskMocks (slim replay: not staged in RAM) ->
+				// RangeStagedRecordings must still see X on disk and refuse X in tc-2
+				// (502), never answer X with tc-2's Y recording.
 				loaded2 := writeAndLoadYAML(t, []*models.Mock{mT1, mT2})
+				disk2, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget(B2): %v", err)
+				}
+				t.Cleanup(func() { _ = disk2.Close() })
+				for _, m := range loaded2 {
+					if err := disk2.Add(m); err != nil {
+						t.Fatalf("disk2.Add(%s): %v", m.Name, err)
+					}
+				}
+				disk2.Finalize()
+
 				mmRefuse := NewMockManager(nil, nil, zap.NewNop())
 				defer mmRefuse.Close()
 				mmRefuse.SetExactMatching(true)
+				mmRefuse.SetRecordingSource(disk2.RangeKeys)
 				mmRefuse.SeedRecordedWindows([]models.TestWindow{
 					{TestCase: "tc-1", Start: t1Start, End: t1End},
 					{TestCase: "tc-2", Start: t2Start, End: t2End},
 				})
-				mmRefuse.SetMocksWithWindow(loaded2, nil, models.BaseTime, t2End.Add(time.Hour))
+				// Stage ONLY tc-2's recording in RAM; tc-1's mT1 stays on disk only.
+				mmRefuse.SetMocksWithWindow([]*models.Mock{loaded2[1]}, nil, models.BaseTime, t2End.Add(time.Hour))
 				mmRefuse.ServeExactTest("tc-2", []*models.Mock{loaded2[1]})
 
 				if st, b, _ := sendDynamicRawHTTP(t, h, mmRefuse, makeRawReq(http.MethodGet, "store.local", tc.pathX, "", "", nil)); st == http.StatusOK {
-					t.Fatalf("[%s] B2 disallowed cross-test read X in tc-2 must be refused, got 200 body=%q", tc.label, b)
+					t.Fatalf("[%s] B2 disallowed slim on-disk cross-test read X in tc-2 must be refused, got 200 body=%q", tc.label, b)
 				}
 				if st, b, _ := sendDynamicRawHTTP(t, h, mmRefuse, makeRawReq(http.MethodGet, "store.local", tc.pathY, "", "", nil)); st != http.StatusOK || b != wantT2 {
 					t.Fatalf("[%s] B2 own read Y in tc-2 must still serve after X refusal: status=%d body=%q, want 200 %q", tc.label, st, b, wantT2)
 				}
 			})
+		}
+	})
+
+	// Part C: Known recorded value rule for WRITES.
+	//  - Same test: POST mix-0 and POST mix-1 recorded once each; live asks
+	//    mix-0, mix-0, mix-1 -> own (mix-0), refused (502), own (mix-1).
+	//  - Cross-test slim on-disk: test 1 records POST mix-0 (stored only on disk
+	//    via DiskMocks), test 2 records POST mix-1; test 2 asks POST mix-0 ->
+	//    refused (502), never test 2's mix-1; test 2 asks POST mix-1 -> own.
+	t.Run("writes_known_value_never_answered_with_another_recording", func(t *testing.T) {
+		mW0 := makeDynHTTPMock("w-mix-0", http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-0"}`, `{"saved":"mix-0"}`, t1Start.Add(time.Second))
+		mW1 := makeDynHTTPMock("w-mix-1", http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-1"}`, `{"saved":"mix-1"}`, t1Start.Add(2*time.Second))
+		loadedSame := writeAndLoadYAML(t, []*models.Mock{mW0, mW1})
+
+		h := httpint.New(zap.NewNop())
+		mmSame := NewMockManager(nil, nil, zap.NewNop())
+		defer mmSame.Close()
+		mmSame.SetExactMatching(true)
+		mmSame.SetMocksWithWindow(loadedSame, nil, models.BaseTime, t1End.Add(time.Hour))
+		mmSame.ServeExactTest("tc-1", loadedSame)
+
+		reqMix0 := makeRawReq(http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-0"}`, nil)
+		reqMix1 := makeRawReq(http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-1"}`, nil)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSame, reqMix0); st != http.StatusOK || b != `{"saved":"mix-0"}` {
+			t.Fatalf("same-test write #1 mix-0: status=%d body=%q, want 200 mix-0", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSame, reqMix0); st == http.StatusOK {
+			t.Fatalf("same-test write #2 repeated mix-0 must be refused (never served mix-1), got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmSame, reqMix1); st != http.StatusOK || b != `{"saved":"mix-1"}` {
+			t.Fatalf("same-test write #3 mix-1 must still serve own recording: status=%d body=%q", st, b)
+		}
+
+		// Cross-test slim on-disk write: tc-1 owns mix-0 on disk only; tc-2 owns mix-1.
+		mCross0 := makeDynHTTPMock("cw-mix-0", http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-0"}`, `{"saved":"t1-mix-0"}`, t1Start.Add(time.Second))
+		mCross1 := makeDynHTTPMock("cw-mix-1", http.MethodPost, "store.local", "/v1/items", "application/json", `{"code":"mix-1"}`, `{"saved":"t2-mix-1"}`, t2Start.Add(time.Second))
+		loadedCross := writeAndLoadYAML(t, []*models.Mock{mCross0, mCross1})
+		diskW, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget(write): %v", err)
+		}
+		t.Cleanup(func() { _ = diskW.Close() })
+		for _, m := range loadedCross {
+			if err := diskW.Add(m); err != nil {
+				t.Fatalf("diskW.Add(%s): %v", m.Name, err)
+			}
+		}
+		diskW.Finalize()
+
+		mmCross := NewMockManager(nil, nil, zap.NewNop())
+		defer mmCross.Close()
+		mmCross.SetExactMatching(true)
+		mmCross.SetRecordingSource(diskW.RangeKeys)
+		mmCross.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: t1Start, End: t1End},
+			{TestCase: "tc-2", Start: t2Start, End: t2End},
+		})
+		// Only tc-2's mix-1 is in RAM; tc-1's mix-0 lives only on disk.
+		mmCross.SetMocksWithWindow([]*models.Mock{loadedCross[1]}, nil, models.BaseTime, t2End.Add(time.Hour))
+		mmCross.ServeExactTest("tc-2", []*models.Mock{loadedCross[1]})
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmCross, reqMix0); st == http.StatusOK {
+			t.Fatalf("cross-test slim on-disk write mix-0 in tc-2 must be refused (never answered with mix-1), got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmCross, reqMix1); st != http.StatusOK || b != `{"saved":"t2-mix-1"}` {
+			t.Fatalf("cross-test own write mix-1 in tc-2 must stay unspent and serve: status=%d body=%q", st, b)
+		}
+	})
+
+	// Part D: A date/time moved one day later (recorded 24 Dec: tc-1=today,
+	// tc-2=yesterday; replayed 25 Dec: tc-2 asks yesterday = 24 Dec = tc-1's
+	// recorded value) must still serve tc-2's own unused recording for Unix
+	// seconds, ISO instants, and /YYYY/MM/DD/ folder paths, both when
+	// cross-test cold-cache is allowed and when it is disallowed.
+	t.Run("moved_date_one_day_later_serves_own_recording", func(t *testing.T) {
+		recDay := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+		replayDay := recDay.Add(24 * time.Hour)
+		todayUnix := fmt.Sprintf("%d", time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC).Unix())
+		yestUnix := fmt.Sprintf("%d", time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC).Unix())
+
+		dateCases := []struct {
+			label  string
+			t1Path string
+			t2Path string
+			liveT2 string
+		}{
+			{
+				label:  "unix_seconds",
+				t1Path: "/v1/charges?created%5Bgte%5D=" + todayUnix,
+				t2Path: "/v1/charges?created%5Bgte%5D=" + yestUnix,
+				liveT2: "/v1/charges?created%5Bgte%5D=" + todayUnix,
+			},
+			{
+				label:  "iso_instant",
+				t1Path: "/v1/events?timeMin=2026-12-24T00:00:00Z",
+				t2Path: "/v1/events?timeMin=2026-12-23T00:00:00Z",
+				liveT2: "/v1/events?timeMin=2026-12-24T00:00:00Z",
+			},
+			{
+				label:  "dated_folder",
+				t1Path: "/reports/2026/12/24/summary",
+				t2Path: "/reports/2026/12/23/summary",
+				liveT2: "/reports/2026/12/24/summary",
+			},
+		}
+
+		for _, dc := range dateCases {
+			for _, allowCold := range []bool{true, false} {
+				name := fmt.Sprintf("%s_cold_%v", dc.label, allowCold)
+				t.Run(name, func(t *testing.T) {
+					dT1Start := recDay
+					dT1End := recDay.Add(10 * time.Second)
+					dT2Start := recDay.Add(20 * time.Second)
+					dT2End := recDay.Add(30 * time.Second)
+
+					m1 := makeDynHTTPMock("dt1-"+dc.label, http.MethodGet, "api.local", dc.t1Path, "", "", `{"owner":"tc1-today"}`, dT1Start.Add(time.Second))
+					m2 := makeDynHTTPMock("dt2-"+dc.label, http.MethodGet, "api.local", dc.t2Path, "", "", `{"owner":"tc2-yesterday"}`, dT2Start.Add(time.Second))
+					loaded := writeAndLoadYAML(t, []*models.Mock{m1, m2})
+
+					diskD, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+					if err != nil {
+						t.Fatalf("NewDiskMocksWithBudget: %v", err)
+					}
+					t.Cleanup(func() { _ = diskD.Close() })
+					for _, m := range loaded {
+						if err := diskD.Add(m); err != nil {
+							t.Fatalf("diskD.Add: %v", err)
+						}
+					}
+					diskD.Finalize()
+
+					h := httpint.New(zap.NewNop())
+					mm := NewMockManager(nil, nil, zap.NewNop())
+					defer mm.Close()
+					mm.ResetForReplaySession()
+					mm.ArmSetFence()
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return replayDay, true })
+					mm.SetRecordingSource(diskD.RangeKeys)
+					mm.SeedRecordedWindows([]models.TestWindow{
+						{TestCase: "tc-1", Start: dT1Start, End: dT1End},
+						{TestCase: "tc-2", Start: dT2Start, End: dT2End},
+					})
+					if allowCold {
+						mm.SetColdCacheSource(diskD.RangeKeysMeta)
+						mm.SetColdCacheOwners(map[string]string{
+							loaded[0].Name: "tc-1",
+							loaded[1].Name: "tc-2",
+						}, []string{"tc-1", "tc-2"}, nil, false)
+					}
+					mm.SetMocksWithWindow([]*models.Mock{loaded[1]}, nil, models.BaseTime, dT2End.Add(time.Hour))
+					mm.ServeExactTest("tc-2", []*models.Mock{loaded[1]})
+
+					st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", dc.liveT2, "", "", nil))
+					if st != http.StatusOK || b != `{"owner":"tc2-yesterday"}` {
+						t.Fatalf("[%s] moved date one day later must serve tc-2's own recording: status=%d body=%q", name, st, b)
+					}
+				})
+			}
+		}
+	})
+
+	// Part E: Another test's secret-redacted or noisy URL recording must never
+	// trigger the known-value refusal on an open test's look-alike read; and a
+	// spilled (>8 KiB) cross-test cold-cache read must hydrate cleanly.
+	t.Run("redacted_or_noisy_other_test_never_blocks_and_spilled_cold_read_hydrates", func(t *testing.T) {
+		mRedacted := makeDynHTTPMock("t1-redacted", http.MethodGet, "store.local", "/v1/docs/[REDACTED]", "", "", `{"doc":"redacted"}`, t1Start.Add(time.Second))
+		mRedacted.Noise = []string{"[REDACTED]"}
+		mOwn := makeDynHTTPMock("t2-own-uuid", http.MethodGet, "store.local", "/v1/docs/11111111-1111-4111-8111-111111111111", "", "", `{"doc":"t2-own"}`, t2Start.Add(time.Second))
+		loaded := writeAndLoadYAML(t, []*models.Mock{mRedacted, mOwn})
+
+		h := httpint.New(zap.NewNop())
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(loaded, nil, models.BaseTime, t2End.Add(time.Hour))
+		mm.ServeExactTest("tc-2", []*models.Mock{loaded[1]})
+
+		st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "store.local", "/v1/docs/22222222-2222-4222-8222-222222222222", "", "", nil))
+		if st != http.StatusOK || b != `{"doc":"t2-own"}` {
+			t.Fatalf("redacted/noisy other test must not cause 502 on own look-alike: status=%d body=%q", st, b)
+		}
+
+		// Spilled >10 KiB response cross-test cold-cache read.
+		bigBody := `{"payload":"` + strings.Repeat("A", 12*1024) + `"}`
+		mBig1 := makeDynHTTPMock("t1-spilled", http.MethodGet, "store.local", "/v1/blob/item-x", "", "", bigBody, t1Start.Add(time.Second))
+		mBig2 := makeDynHTTPMock("t2-spilled", http.MethodGet, "store.local", "/v1/blob/item-y", "", "", `{"payload":"t2-y"}`, t2Start.Add(time.Second))
+		loadedBig := writeAndLoadYAML(t, []*models.Mock{mBig1, mBig2})
+
+		diskBig, err := NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget(spilled): %v", err)
+		}
+		t.Cleanup(func() { _ = diskBig.Close() })
+		for _, m := range loadedBig {
+			if err := diskBig.Add(m); err != nil {
+				t.Fatalf("diskBig.Add(%s): %v", m.Name, err)
+			}
+		}
+		diskBig.Finalize()
+
+		mmBig := NewMockManager(nil, nil, zap.NewNop())
+		defer mmBig.Close()
+		mmBig.ResetForReplaySession()
+		mmBig.ArmSetFence()
+		mmBig.SetExactMatching(true)
+		mmBig.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "tc-1", Start: t1Start, End: t1End},
+			{TestCase: "tc-2", Start: t2Start, End: t2End},
+		})
+		mmBig.SetColdCacheSource(diskBig.RangeKeysMeta)
+		mmBig.SetColdCacheOwners(map[string]string{
+			loadedBig[0].Name: "tc-1",
+			loadedBig[1].Name: "tc-2",
+		}, []string{"tc-1", "tc-2"}, nil, false)
+		mmBig.SetMocksWithWindow([]*models.Mock{loadedBig[1]}, nil, models.BaseTime, t2End.Add(time.Hour))
+		mmBig.ServeExactTest("tc-2", []*models.Mock{loadedBig[1]})
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmBig, makeRawReq(http.MethodGet, "store.local", "/v1/blob/item-x", "", "", nil)); st != http.StatusOK || b != bigBody {
+			t.Fatalf("spilled >10 KiB cross-test cold-cache read must hydrate and serve: status=%d len=%d want len=%d", st, len(b), len(bigBody))
+		}
+	})
+
+	// Part F: Re-opening the same test via ServeExactTest without restaging
+	// (as --retry-passing-test does) must start fresh per-test bindings so
+	// fresh app-minted UUIDs on attempt 2 never collide with attempt 1.
+	t.Run("same_test_retried_without_restage_gets_fresh_bindings", func(t *testing.T) {
+		mPost := makeDynHTTPMock("retry-post", http.MethodPost, "orders.local", "/v1/orders", "application/json", `{"id":"11111111-1111-4111-8111-111111111111"}`, `{"ok":true,"id":"11111111-1111-4111-8111-111111111111"}`, t1Start.Add(time.Second))
+		loaded := writeAndLoadYAML(t, []*models.Mock{mPost})
+
+		h := httpint.New(zap.NewNop())
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		defer mm.Close()
+		mm.SetExactMatching(true)
+		mm.SetMocksWithWindow(loaded, nil, models.BaseTime, t1End.Add(time.Hour))
+
+		// Attempt 1: binds recorded UUID -> L1.
+		mm.ServeExactTest("tc-1", []*models.Mock{loaded[0].ShallowCopy()})
+		l1 := "22222222-2222-4222-8222-222222222222"
+		st1, b1, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "orders.local", "/v1/orders", "application/json", fmt.Sprintf(`{"id":%q}`, l1), nil))
+		if st1 != http.StatusOK || !strings.Contains(b1, l1) {
+			t.Fatalf("retry attempt 1 failed: status=%d body=%q", st1, b1)
+		}
+
+		// Attempt 2: re-open tc-1 WITHOUT SetMocksWithWindow; send fresh L2.
+		mm.ServeExactTest("tc-1", []*models.Mock{loaded[0].ShallowCopy()})
+		l2 := "33333333-3333-4333-8333-333333333333"
+		st2, b2, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodPost, "orders.local", "/v1/orders", "application/json", fmt.Sprintf(`{"id":%q}`, l2), nil))
+		if st2 != http.StatusOK || !strings.Contains(b2, l2) {
+			t.Fatalf("retry attempt 2 without restage must not collide with attempt 1 bindings: status=%d body=%q", st2, b2)
+		}
+	})
+
+	// Part G: Outside-test recordings (ServeExactWorker) shown inside an open
+	// test (ServeExactTest):
+	//  - short.newfirst: GET mix-2 (new), mix-0, mix-1 -> refused, own, own
+	//    (and inside a test where mix-2 claimed mix-0's recording, mix-0 still
+	//    counts as a known recorded value and never receives mix-1's answer).
+	//  - short.write: DELETE mix-0, mix-0, mix-1 -> own, refused, own.
+	//  - short.writenew: DELETE mix-0, mix-2 (new), mix-0 -> own, refused, refused.
+	t.Run("outside_worker_short_reads_and_deletes_never_cross_serve", func(t *testing.T) {
+		tStart := models.BaseTime.Add(time.Second)
+		// G1: GET mix-2, mix-0, mix-1 against outside-test recordings (ServeExactWorker).
+		mG0 := makeDynHTTPMock("out-get-0", http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", `{"row":"mix-0"}`, tStart.Add(time.Second))
+		mG1 := makeDynHTTPMock("out-get-1", http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", `{"row":"mix-1"}`, tStart.Add(2*time.Second))
+		loadedG := writeAndLoadYAML(t, []*models.Mock{mG0, mG1})
+		for _, m := range loadedG {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+		}
+		h := httpint.New(zap.NewNop())
+		mmG := NewMockManager(nil, nil, zap.NewNop())
+		defer mmG.Close()
+		mmG.SetExactMatching(true)
+		mmG.SetMocksWithWindow(nil, loadedG, models.BaseTime, t2End.Add(time.Hour))
+		mmG.ServeExactWorker([]string{loadedG[0].Name, loadedG[1].Name})
+		mmG.ServeExactTest("tc-1", nil)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmG, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-2", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("G1 outside GET mix-2 must be refused, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmG, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st != http.StatusOK || b != `{"row":"mix-0"}` {
+			t.Fatalf("G1 outside GET mix-0 must serve own: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmG, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", nil)); st != http.StatusOK || b != `{"row":"mix-1"}` {
+			t.Fatalf("G1 outside GET mix-1 must serve own: status=%d body=%q", st, b)
+		}
+
+		// G1b: Inside a test (own mocks): GET mix-2 claims mix-0's recording as
+		// look-alike; then known mix-0 MUST NOT steal mix-1, and mix-1 gets own!
+		mIn0 := makeDynHTTPMock("in-get-0", http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", `{"row":"in-mix-0"}`, t1Start.Add(time.Second))
+		mIn1 := makeDynHTTPMock("in-get-1", http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", `{"row":"in-mix-1"}`, t1Start.Add(2*time.Second))
+		loadedIn := writeAndLoadYAML(t, []*models.Mock{mIn0, mIn1})
+		mmIn := NewMockManager(nil, nil, zap.NewNop())
+		defer mmIn.Close()
+		mmIn.SetExactMatching(true)
+		mmIn.SetMocksWithWindow(loadedIn, nil, models.BaseTime, t2End.Add(time.Hour))
+		mmIn.ServeExactTest("tc-1", loadedIn)
+
+		_, _, _ = sendDynamicRawHTTP(t, h, mmIn, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-2", "", "", nil))
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmIn, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-0", "", "", nil)); st == http.StatusOK && b == `{"row":"in-mix-1"}` {
+			t.Fatalf("G1b known GET mix-0 must never receive mix-1's answer after mix-2 claimed mix-0's recording: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmIn, makeRawReq(http.MethodGet, "store.local", "/v1/vals?k=mix-1", "", "", nil)); st != http.StatusOK || b != `{"row":"in-mix-1"}` {
+			t.Fatalf("G1b GET mix-1 must still serve own recording: status=%d body=%q", st, b)
+		}
+
+		// G2: DELETE mix-0, mix-0, mix-1 against outside-test recordings.
+		mD0 := makeDynHTTPMock("out-del-0", http.MethodDelete, "store.local", "/v1/vals/mix-0", "", "", `{"del":"mix-0"}`, tStart.Add(time.Second))
+		mD1 := makeDynHTTPMock("out-del-1", http.MethodDelete, "store.local", "/v1/vals/mix-1", "", "", `{"del":"mix-1"}`, tStart.Add(2*time.Second))
+		loadedD := writeAndLoadYAML(t, []*models.Mock{mD0, mD1})
+		for _, m := range loadedD {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+		}
+		mmD := NewMockManager(nil, nil, zap.NewNop())
+		defer mmD.Close()
+		mmD.SetExactMatching(true)
+		mmD.SetMocksWithWindow(nil, loadedD, models.BaseTime, t2End.Add(time.Hour))
+		mmD.ServeExactWorker([]string{loadedD[0].Name, loadedD[1].Name})
+		mmD.ServeExactTest("tc-1", nil)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodDelete, "store.local", "/v1/vals/mix-0", "", "", nil)); st != http.StatusOK || b != `{"del":"mix-0"}` {
+			t.Fatalf("G2 DELETE #1 mix-0: status=%d body=%q, want 200 mix-0", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodDelete, "store.local", "/v1/vals/mix-0", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("G2 DELETE #2 repeated mix-0 must be refused (never served mix-1), got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmD, makeRawReq(http.MethodDelete, "store.local", "/v1/vals/mix-1", "", "", nil)); st != http.StatusOK || b != `{"del":"mix-1"}` {
+			t.Fatalf("G2 DELETE #3 mix-1 must serve own: status=%d body=%q", st, b)
+		}
+
+		// G3: DELETE mix-0, mix-2 (new), mix-0 against outside-test recordings.
+		loadedDN := writeAndLoadYAML(t, []*models.Mock{mD0, mD1})
+		for _, m := range loadedDN {
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.Consume = models.ConsumeReuse
+		}
+		mmDN := NewMockManager(nil, nil, zap.NewNop())
+		defer mmDN.Close()
+		mmDN.SetExactMatching(true)
+		mmDN.SetMocksWithWindow(nil, loadedDN, models.BaseTime, t2End.Add(time.Hour))
+		mmDN.ServeExactWorker([]string{loadedDN[0].Name, loadedDN[1].Name})
+		mmDN.ServeExactTest("tc-1", nil)
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDN, makeRawReq(http.MethodDelete, "store.local", "/v1/vals/mix-0", "", "", nil)); st != http.StatusOK || b != `{"del":"mix-0"}` {
+			t.Fatalf("G3 DELETE #1 mix-0: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDN, makeRawReq(http.MethodDelete, "store.local", "/v1/vals/mix-2", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("G3 DELETE #2 new mix-2 must be refused (never served mix-1), got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmDN, makeRawReq(http.MethodDelete, "store.local", "/v1/vals/mix-0", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("G3 DELETE #3 repeated mix-0 must be refused, got 200 body=%q", b)
 		}
 	})
 }
