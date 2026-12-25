@@ -345,6 +345,22 @@ func buildGenericBucketLeafIndex(ctx context.Context, bucket []*models.Mock, ech
 					idx.indexComplete = false
 				}
 			}
+		} else if sf, ok := parseSTOMPSendFrame(prep.raw); ok {
+			for _, hdr := range sf.headers {
+				addLeaf(hdr.val, i, seenLong)
+			}
+			if len(sf.body) > 0 {
+				pp := prepareGenericPayload(sf.body, false)
+				if pp.isJSON {
+					if !walkJSON(pp.jsonVal, 0, i, seenLong) {
+						idx.indexComplete = false
+					}
+				} else if pp.isUTF8 {
+					addLeaf(string(pp.raw), i, seenLong)
+				} else {
+					idx.indexComplete = false
+				}
+			}
 		} else {
 			// Unstructured text or binary recording cannot be safely ruled out
 			// by structured leaf hashes alone.
@@ -630,6 +646,18 @@ func extractLiveLeafIndexSignals(livePrep *preparedGenericPayload, snapIdx *gene
 				walkJSON("mqtt_payload", pp.jsonVal, 0)
 			} else if pp.isUTF8 {
 				inspectLeaf("mqtt_payload", string(pp.raw), false)
+			}
+		}
+	} else if sf, ok := parseSTOMPSendFrame(livePrep.raw); ok {
+		for _, hdr := range sf.headers {
+			inspectLeaf(hdr.name, hdr.val, false)
+		}
+		if len(sf.body) > 0 {
+			pp := prepareGenericPayload(sf.body, true)
+			if pp.isJSON {
+				walkJSON("stomp_body", pp.jsonVal, 0)
+			} else if pp.isUTF8 {
+				inspectLeaf("stomp_body", string(pp.raw), false)
 			}
 		}
 	}

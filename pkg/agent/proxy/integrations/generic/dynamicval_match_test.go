@@ -7815,3 +7815,414 @@ func TestGenericStrict_UsedRecordingNeverServesAnotherFixedDate(t *testing.T) {
 		}
 	}
 }
+
+func TestGenericStrict_MQTTPublishAndSTOMPSendWriteRefusalAndProseAndRandomCode(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	buildMQTTPub := func(topic, payload string) []byte {
+		var body []byte
+		body = append(body, byte(len(topic)>>8), byte(len(topic)))
+		body = append(body, topic...)
+		body = append(body, payload...)
+		var out []byte
+		out = append(out, 0x30)
+		rem := len(body)
+		for {
+			b := byte(rem & 0x7f)
+			rem >>= 7
+			if rem > 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if rem == 0 {
+				break
+			}
+		}
+		out = append(out, body...)
+		return out
+	}
+
+	buildSTOMPSend := func(dest, body string) []byte {
+		return []byte(fmt.Sprintf("SEND\ndestination:%s\ncontent-length:%d\n\n%s\x00", dest, len(body), body))
+	}
+	setRecordedAll := func(mm *proxy.MockManager, mocks []*models.Mock) {
+		all := make([]*models.Mock, len(mocks))
+		for i, m := range mocks {
+			all[i] = m.DeepCopy()
+		}
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+	}
+
+	t.Run("mqtt_publish_single_recording_changed_unknown_code_refused", func(t *testing.T) {
+		recFrame := buildMQTTPub("req/chg-mut-1", `{"op":"check","account":"acct-1001","region":"us-east-1","status":"active"}`)
+		liveFrame := buildMQTTPub("req/chg-mut-1", `{"op":"check","account":"acct-9001","region":"us-east-1","status":"active"}`)
+		for _, withRecordedAll := range []bool{true, false} {
+			m := &models.Mock{
+				Name: "mqtt-chg-1",
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt,
+					GenericRequests: []models.Payload{{
+						Origin:  models.FromClient,
+						Message: []models.OutputBinary{{Type: models.String, Data: string(recFrame)}},
+					}},
+					GenericResponses: []models.Payload{{
+						Origin:  models.FromServer,
+						Message: []models.OutputBinary{{Type: models.String, Data: "ack:chg-mut-1"}},
+					}},
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			if withRecordedAll {
+				setRecordedAll(mm, []*models.Mock{m})
+			}
+			mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactTest("T-mqtt-chg", []*models.Mock{m})
+			ks := dynamicval.NewKnownSet()
+			ks.AddInbound("1")
+			mm.SetInboundOrigin(ks, false)
+
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFrame}, mm); err == nil && ok {
+				t.Fatalf("withRecordedAll=%v: MQTT PUBLISH changed unknown short code (acct-1001->acct-9001) MUST be refused", withRecordedAll)
+			}
+		}
+	})
+
+	t.Run("stomp_send_single_recording_changed_unknown_code_refused", func(t *testing.T) {
+		recFrame := buildSTOMPSend("/queue/chg", `{"op":"changed","code":"A0001"}`)
+		liveFrame := buildSTOMPSend("/queue/chg", `{"op":"changed","code":"B0001"}`)
+		for _, withRecordedAll := range []bool{true, false} {
+			m := &models.Mock{
+				Name: "stomp-chg-unknown-1",
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt,
+					GenericRequests: []models.Payload{{
+						Origin:  models.FromClient,
+						Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(recFrame)}},
+					}},
+					GenericResponses: []models.Payload{{
+						Origin:  models.FromServer,
+						Message: []models.OutputBinary{{Type: models.String, Data: "MESSAGE\n\nack:chg\x00"}},
+					}},
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			if withRecordedAll {
+				setRecordedAll(mm, []*models.Mock{m})
+			}
+			mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactTest("T-stomp-chg-unk", []*models.Mock{m})
+			ks := dynamicval.NewKnownSet()
+			ks.AddInbound("1")
+			mm.SetInboundOrigin(ks, false)
+
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFrame}, mm); err == nil && ok {
+				t.Fatalf("withRecordedAll=%v: STOMP SEND changed unknown short code (A0001->B0001) MUST be refused", withRecordedAll)
+			}
+		}
+	})
+
+	t.Run("mqtt_and_stomp_single_recording_app_made_values_stay_served", func(t *testing.T) {
+		recBody := `{"op":"check","request_id":"3f7a9c12-4b8e-4d21-9a5f-8c0e1d2b3a4f","sent_at":"2026-12-24T10:00:00Z","latency_ms":"14"}`
+		liveBody := `{"op":"check","request_id":"9b4e1d78-6c2a-4f39-b81e-5d7a2c9f0e13","sent_at":"2026-12-25T10:00:00Z","latency_ms":"27"}`
+		for _, proto := range []string{"mqtt", "stomp"} {
+			var rFrame, lFrame []byte
+			if proto == "mqtt" {
+				rFrame = buildMQTTPub("req/appmade", recBody)
+				lFrame = buildMQTTPub("req/appmade", liveBody)
+			} else {
+				rFrame = buildSTOMPSend("/queue/appmade", recBody)
+				lFrame = buildSTOMPSend("/queue/appmade", liveBody)
+			}
+			m := &models.Mock{
+				Name: proto + "-appmade-1",
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt,
+					GenericRequests: []models.Payload{{
+						Origin:  models.FromClient,
+						Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(rFrame)}},
+					}},
+					GenericResponses: []models.Payload{{
+						Origin:  models.FromServer,
+						Message: []models.OutputBinary{{Type: models.String, Data: "ack:appmade"}},
+					}},
+				},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			setRecordedAll(mm, []*models.Mock{m})
+			mm.SetMocksWithWindow(nil, []*models.Mock{m}, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactTest("T-appmade-"+proto, []*models.Mock{m})
+			ks := dynamicval.NewKnownSet()
+			ks.AddInbound("1")
+			mm.SetInboundOrigin(ks, false)
+
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{lFrame}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack:appmade" {
+				t.Fatalf("%s single-recording app-made values (uuid/timestamp/measured) must stay served: ok=%v err=%v resp=%v", proto, ok, err, resp)
+			}
+		}
+	})
+
+	t.Run("mqtt_and_stomp_multiline_prose_50_exact_order", func(t *testing.T) {
+		const n = 50
+		recWords := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "invoice", "ledger", "shipment", "receipt", "parcel", "freight"}
+		liveWords := []string{"hotel", "india", "juliet", "kilo", "lima", "mike", "dispatch", "voucher", "manifest", "docket", "carrier", "transit"}
+		mkMultiLineProse := func(dict []string, seed, lines int) string {
+			var b strings.Builder
+			for l := 0; l < lines; l++ {
+				if l > 0 {
+					b.WriteByte('\n')
+				}
+				for w := 0; w < 12; w++ {
+					if w > 0 {
+						b.WriteByte(' ')
+					}
+					b.WriteString(dict[(seed*7+l*5+w*3)%len(dict)])
+				}
+			}
+			return b.String()
+		}
+		for _, proto := range []string{"mqtt", "stomp"} {
+			mocks := make([]*models.Mock, n)
+			lives := make([][]byte, n)
+			for i := 0; i < n; i++ {
+				recText := mkMultiLineProse(recWords, i+1, 2+(i%5))
+				liveText := mkMultiLineProse(liveWords, 500+i, 2+((i+3)%5))
+				var rFrame, lFrame []byte
+				if proto == "mqtt" {
+					rFrame = buildMQTTPub("req/text/prose", recText)
+					lFrame = buildMQTTPub("req/text/prose", liveText)
+				} else {
+					rFrame = buildSTOMPSend("/queue/text/prose", recText)
+					lFrame = buildSTOMPSend("/queue/text/prose", liveText)
+				}
+				m := &models.Mock{
+					Name: fmt.Sprintf("%s-mlprose-%03d", proto, i),
+					Kind: models.GENERIC,
+					Spec: models.MockSpec{
+						ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
+						GenericRequests: []models.Payload{{
+							Origin:  models.FromClient,
+							Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(rFrame)}},
+						}},
+						GenericResponses: []models.Payload{{
+							Origin:  models.FromServer,
+							Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:%03d", i)}},
+						}},
+					},
+				}
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				mocks[i] = m
+				lives[i] = lFrame
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SetMocksWithWindow(mocks, nil, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+			mm.ServeExactTest("T-mlprose-"+proto, mocks)
+			ks := dynamicval.NewKnownSet()
+			ks.AddInbound("1")
+			mm.SetInboundOrigin(ks, false)
+
+			for i := 0; i < n; i++ {
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{lives[i]}, mm)
+				if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != fmt.Sprintf("ack:%03d", i) {
+					t.Fatalf("%s multi-line prose call %d out of order: ok=%v err=%v resp=%v", proto, i, ok, err, resp)
+				}
+			}
+		}
+	})
+
+	t.Run("mqtt_and_stomp_random_code_column_served_by_evidence", func(t *testing.T) {
+		recCodes := []string{"K7P2QX", "M9R4TZ", "B3W8VN", "D5L6YC"}
+		liveCode := "F2H9JM"
+		for _, proto := range []string{"mqtt", "stomp"} {
+			mocks := make([]*models.Mock, len(recCodes))
+			for i, code := range recCodes {
+				body := fmt.Sprintf(`{"op":"issue","invite_code":"%s"}`, code)
+				var frame []byte
+				if proto == "mqtt" {
+					frame = buildMQTTPub("req/invite", body)
+				} else {
+					frame = buildSTOMPSend("/queue/invite", body)
+				}
+				m := &models.Mock{
+					Name: fmt.Sprintf("%s-rc-%d", proto, i),
+					Kind: models.GENERIC,
+					Spec: models.MockSpec{
+						ReqTimestampMock: recAt.Add(time.Duration(i) * time.Millisecond),
+						GenericRequests: []models.Payload{{
+							Origin:  models.FromClient,
+							Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(frame)}},
+						}},
+						GenericResponses: []models.Payload{{
+							Origin:  models.FromServer,
+							Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:rc-%d", i)}},
+						}},
+					},
+				}
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				mocks[i] = m
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			setRecordedAll(mm, mocks)
+			mm.SetMocksWithWindow(nil, mocks, models.BaseTime, recAt.Add(time.Hour))
+			mm.ServeExactTest("T-rc-"+proto, mocks)
+			ks := dynamicval.NewKnownSet()
+			ks.AddInbound("1")
+			mm.SetInboundOrigin(ks, false)
+
+			liveBody := fmt.Sprintf(`{"op":"issue","invite_code":"%s"}`, liveCode)
+			var liveFrame []byte
+			if proto == "mqtt" {
+				liveFrame = buildMQTTPub("req/invite", liveBody)
+			} else {
+				liveFrame = buildSTOMPSend("/queue/invite", liveBody)
+			}
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveFrame}, mm)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack:rc-0" {
+				t.Fatalf("%s random-code column with 4 distinct recordings must serve ack:rc-0: ok=%v err=%v resp=%v", proto, ok, err, resp)
+			}
+		}
+	})
+
+	t.Run("ldap_ber_search_read_keeps_unclear_notice_behavior", func(t *testing.T) {
+		recLDAP, err := base64.StdEncoding.DecodeString("MFACAQJjSwQab3U9dXNlcnMsZGM9ZXhhbXBsZSxkYz1vcmcKAQIKAQACAQACAQABAQCjDwQDdWlkBAh1c2VyLTEwMTANBAtkZXNjcmlwdGlvbg==")
+		if err != nil {
+			t.Fatalf("decode rec LDAP: %v", err)
+		}
+		liveLDAP := bytes.Replace(append([]byte(nil), recLDAP...), []byte("user-101"), []byte("user-901"), 1)
+		m := &models.Mock{
+			Name: "ldap-read-1",
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(recLDAP)}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: "ldap-ok"}},
+				}},
+			},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow([]*models.Mock{m}, nil, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+		mm.ServeExactTest("T-ldap-read", []*models.Mock{m})
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("1")
+		mm.SetInboundOrigin(ks, false)
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveLDAP}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ldap-ok" {
+			t.Fatalf("LDAP BER search read must remain served with notice (not mis-parsed as MQTT PUBLISH): ok=%v err=%v resp=%v", ok, err, resp)
+		}
+	})
+}
+
+func TestGenericStrict_MaskedBodyValueNewAndUnchangedServed(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	t.Run("new_masked_body_value_served", func(t *testing.T) {
+		m := &models.Mock{
+			Name:  "masked-new-1",
+			Kind:  models.GENERIC,
+			Noise: []string{"[REDACTED_CARD]"},
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: models.String, Data: `{"op":"charge","card_token":"[REDACTED_CARD]","amount":50}`}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: `{"charged":true}`}},
+				}},
+			},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow([]*models.Mock{m}, nil, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+		mm.ServeExactTest("T-masked-new", []*models.Mock{m})
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("card-live-9999")
+		mm.SetInboundOrigin(ks, false)
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"charge","card_token":"card-live-9999","amount":50}`)}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != `{"charged":true}` {
+			t.Fatalf("new masked body value must be served (never refused): ok=%v err=%v resp=%v", ok, err, resp)
+		}
+	})
+
+	t.Run("unchanged_masked_body_value_under_length_floor_served_as_equal", func(t *testing.T) {
+		m := &models.Mock{
+			Name:  "masked-unchanged-1",
+			Kind:  models.GENERIC,
+			Noise: []string{"123"},
+			Spec: models.MockSpec{
+				ReqTimestampMock: recAt,
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: models.String, Data: `{"op":"charge","cvv":"123","amount":50}`}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: `{"charged":true}`}},
+				}},
+			},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow([]*models.Mock{m}, nil, recAt.Add(-time.Minute), recAt.Add(time.Hour))
+		mm.ServeExactTest("T-masked-unchanged", []*models.Mock{m})
+		ks := dynamicval.NewKnownSet()
+		ks.AddInbound("123")
+		mm.SetInboundOrigin(ks, false)
+
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(`{"op":"charge","cvv":"123","amount":50}`)}, mm)
+		if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != `{"charged":true}` {
+			t.Fatalf("unchanged masked body value (cvv=123) must be served as equal: ok=%v err=%v resp=%v", ok, err, resp)
+		}
+	})
+}

@@ -177,11 +177,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// 2. Filtered exact O(1) lookup, then rare/noisy unkeyed exact,
 				// then binary fuzzy fallback (skipping mocks already promoted
 				// to unfiltered via UpdateUnFilteredMock).
-				// DECISION-DATES-ORDER-1225 v2: when the clock moved to another
-				// day and reqBuff carries a calendar date, use the date-order
-				// scorer (respecting already-served status) instead of letting
-				// a wrong-distance literal exact or binary fuzzy match steal
-				// the call.
+				// When the clock moved to another day and reqBuff carries a
+				// calendar date, use the date-order scorer (respecting
+				// already-served status) instead of letting a wrong-distance
+				// literal exact or binary fuzzy match steal the call.
 				nowClock := integrations.AppClockNow(mockDb, time.Now()).UTC()
 				outsideClockDate := reqBuffContainsDateCandidate(reqBuff) &&
 					(poolHasClockShiftedDate(snap.filtered, reqBuff, nowClock) || poolHasClockShiftedDate(snap.unfiltered, reqBuff, nowClock))
@@ -331,10 +330,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							sentReq := &sentReqVal
 							nowClock := integrations.AppClockNow(mockDb, time.Now()).UTC()
 							// Door (a) literal exact O(1): filtered -> ownUnf.
-							// DECISION-DATES-ORDER-1225: when the clock moved to
-							// another day and reqBuff carries a calendar date,
-							// defer literal exact to Door (d) so any recording at
-							// the same clock distance beats a wrong-distance equal.
+							// When the clock moved to another day and reqBuff
+							// carries a calendar date, defer literal exact to
+							// Door (d) so any recording at the same clock
+							// distance beats a wrong-distance equal.
 							if matched := snap.pickLiteral(snap.filteredSingle, snap.filteredMulti, reqKey, sentReq, refused); matched != nil && !deferLiteralExactForClockShift(matched, reqBuff, nowClock) {
 								if err := ctx.Err(); err != nil {
 									return false, nil, err

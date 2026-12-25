@@ -2950,13 +2950,13 @@ func TestGenericStrict_ColdCacheReadPoolAndNeo4jReadTx(t *testing.T) {
 // TestGenericStrict_KnownValueRealMocksYAML proves the real mocks.yaml ->
 // shipped yamlmockdb -> DiskMocks (0-byte budget slim spill) -> MockManager
 // loading path for:
-//  1. INBOX 15:40: two values X and Y recorded once outside a test (mix-0/mix-1,
+//  1. Two values X and Y recorded once outside a test (mix-0/mix-1,
 //     UUIDs, emails, names), asked X X X Y Y Y and X Y X Y -> never another
 //     value's answer;
-//  2. INBOX 15:40: a value recorded only in Test 1 asked in Test 2 (while Test 2
+//  2. A value recorded only in Test 1 asked in Test 2 (while Test 2
 //     has its own unused look-alike Y2) -> returns Test 1's answer, never Y2's;
-//  3. INBOX 15:35: repeated read outside a test asked 3 times through mocks.yaml;
-//  4. INBOX 15:26 / Point 82: legacy v3.13.23 recording (LifetimeUnknown, no
+//  3. Repeated read outside a test asked 3 times through mocks.yaml;
+//  4. Legacy recording (LifetimeUnknown, no
 //     lifetime metadata) with app's own new UUID + now(), one request at a time.
 func TestGenericStrict_KnownValueRealMocksYAML(t *testing.T) {
 	ctx := context.Background()
@@ -4648,7 +4648,7 @@ func TestGenericStrict_DateOrderDecision1225(t *testing.T) {
 
 		// C. Outside a test: nightsfixeq round 1 (7 fixed consecutive dates,
 		// NO UUID, asked in order, +1d) -> F1..F7 (already-served F1 does not
-		// beat unserved equal F2; INBOX 18:19 #1).
+		// beat unserved equal F2).
 		fixedEq := make([]*models.Mock, 7)
 		for k := 1; k <= 7; k++ {
 			d := yesterday.AddDate(0, 0, k).Format("2006-01-02")
@@ -5158,8 +5158,8 @@ func TestGenericStrict_DateOrderDecision1225(t *testing.T) {
 			}
 
 			// 2. Direct dynamicval moving nights on CQL v4/v5 frames (normalized
-			// read door stays ungated per INBOX 19:42; moving nights are verified
-			// at the dynamicval ranking layer).
+			// read door stays ungated; moving nights are verified at the
+			// dynamicval ranking layer).
 			movRecs := make([]*models.Mock, 3)
 			for i := 0; i < 3; i++ {
 				k := "EUR:" + yesterday.AddDate(0, 0, i).Format("2006-01-02")

@@ -1629,6 +1629,34 @@ func (s *genericDynamicEchoState) liveReferencesBoundValue(scopeKey genericDynam
 			}
 		}
 		return found
+	} else if sf, ok := parseSTOMPSendFrame(livePrep.raw); ok {
+		for _, hdr := range sf.headers {
+			checkTokenWithSubparts(hdr.val)
+			if found {
+				return true
+			}
+		}
+		if len(sf.body) > 0 {
+			bp := prepareGenericPayload(sf.body, true)
+			if bp.isJSON {
+				if !walkJSON(bp.jsonVal, 0) {
+					return true
+				}
+			} else if bp.isUTF8 {
+				for _, line := range bp.getLines() {
+					toks, _ := splitLineTokens(line.body)
+					for _, tok := range toks {
+						checkTokenWithSubparts(tok)
+					}
+					if found {
+						return true
+					}
+				}
+			} else {
+				return true
+			}
+		}
+		return found
 	} else if livePrep.isUTF8 {
 		for _, line := range livePrep.getLines() {
 			if _, hVal, ok := splitHeaderLine(line.body); ok {
@@ -3153,6 +3181,11 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			(!liveHasTieID || first.idMatchScore >= liveMaxTieID)
 	}
 
+	var writeRandomCodeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool
+	if livePrep != nil && !liveOversized {
+		writeRandomCodeLookup = newGenericWriteRandomCodeLookup(tcsMocks, matchEcho, echoEpoch, livePrep)
+	}
+
 	evalCand := func(idx int, mock *models.Mock, allowOrderedStop, allowUnclearStop bool) (stop bool, aborted bool) {
 		if ctx != nil && ctx.Err() != nil {
 			return false, true
@@ -3377,7 +3410,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		}
 		opts := baseOpts
 		opts.RecordedAt = mock.Spec.ReqTimestampMock
-		res := matchGenericDynamicPreparedWithArraysNoise(ctx, recPrep, candLivePrep, opts, matchEcho, scopeKey, matchHasScope, true, candNoise, &totalWork)
+		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, candLivePrep, opts, matchEcho, scopeKey, matchHasScope, true, candNoise, writeRandomCodeLookup, &totalWork)
 		if res.aborted {
 			return false, true
 		}
@@ -4328,6 +4361,8 @@ type dynamicMatchSession struct {
 	budget                    *int
 	embeddedJSONDepth         int
 	noiseChecker              *util.NoiseChecker
+	strictWriteCommand        bool
+	writeRandomCodeLookup     func(fieldName, liveVal string, opts dynamicval.Options) bool
 }
 
 func newDynamicMatchSession(ctx context.Context, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool) *dynamicMatchSession {
@@ -4389,6 +4424,8 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		budget:                    s.budget,
 		embeddedJSONDepth:         s.embeddedJSONDepth,
 		noiseChecker:              s.noiseChecker,
+		strictWriteCommand:        s.strictWriteCommand,
+		writeRandomCodeLookup:     s.writeRandomCodeLookup,
 	}
 }
 
@@ -5058,9 +5095,9 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		}
 		return appMadeVerdict()
 	case dynamicval.VerdictUnclear:
-		// DECISION-DATES-ORDER-1225 Version 3: calendar/time leaves accepted by
-		// dynamicval.SameClockDistance do NOT count as unclear leaves, while
-		// retaining unclear notice metadata for noteGenericDynamicValServe.
+		// Calendar/time leaves accepted by dynamicval.SameClockDistance do NOT
+		// count as unclear leaves, while retaining unclear notice metadata for
+		// noteGenericDynamicValServe.
 		if dynamicval.SameClockDistance(recVal, liveVal, s.opts) {
 			s.usedDyn = true
 			s.dynCount++
@@ -5112,12 +5149,35 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 			s.adopt(sub)
 			return s.markUnclear(fieldName, reason)
 		}
+		if s.strictWriteCommand && !isGenericMultiWordProse(recVal, liveVal) {
+			isUnknownCode := reason == "unrecognized changing value"
+			if !isUnknownCode && reason == "origin index is incomplete" {
+				probeOpts := s.opts
+				probeOpts.IndexIncomplete = false
+				pv, _, pr := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, probeOpts)
+				isUnknownCode = pv == dynamicval.VerdictUnclear && pr == "unrecognized changing value"
+			}
+			if isUnknownCode {
+				if s.noiseChecker != nil && s.noiseChecker.IsNoisy(recVal) {
+					return s.markUnclear(fieldName, "masked_inline_value")
+				}
+				if s.writeRandomCodeLookup != nil && s.writeRandomCodeLookup(fieldName, liveVal, s.opts) {
+					s.dynCount++
+					return s.markUnclearLeaf(fieldName, "random_code_column", liveVal)
+				}
+				return refuseGeneric(reasonDynamicVal, fieldName)
+			}
+		}
 		s.dynCount++
 		// Never bind VerdictUnclear values in local echo maps.
 		return s.markUnclearLeaf(fieldName, reason, liveVal)
 	default:
-		if s.noiseChecker != nil && s.noiseChecker.IsNoisy(recVal) && len(liveVal) > 0 {
+		if s.noiseChecker != nil && s.noiseChecker.IsNoisy(recVal) {
 			return s.markUnclear(fieldName, "masked_inline_value")
+		}
+		if s.strictWriteCommand && s.writeRandomCodeLookup != nil && s.writeRandomCodeLookup(fieldName, liveVal, s.opts) {
+			s.dynCount++
+			return s.markUnclearLeaf(fieldName, "random_code_column", liveVal)
 		}
 		return refuseGeneric(reasonDynamicVal, fieldName)
 	}
@@ -5178,6 +5238,10 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 }
 
 func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, totalWork *int) dynamicMatchResult {
+	return matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, allowUnorderedArrays, noiseChecker, nil, totalWork)
+}
+
+func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, writeRandomCodeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool, totalWork *int) dynamicMatchResult {
 	if ctx != nil && ctx.Err() != nil {
 		return dynamicMatchResult{aborted: true}
 	}
@@ -5218,6 +5282,18 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 					_ = matchJSONNodes(sess, "mqtt_payload", pp.jsonVal, pp.jsonVal, 0)
 				} else if pp.isUTF8 {
 					sess.noteEqualLeaf("mqtt_payload", string(pp.raw))
+				}
+			}
+		} else if sf, ok := parseSTOMPSendFrame(livePrep.raw); ok {
+			for _, hdr := range sf.headers {
+				sess.noteEqualLeaf(hdr.name, hdr.val)
+			}
+			if len(sf.body) > 0 {
+				pp := prepareGenericPayload(sf.body, true)
+				if pp.isJSON {
+					_ = matchJSONNodes(sess, "stomp_body", pp.jsonVal, pp.jsonVal, 0)
+				} else if pp.isUTF8 {
+					sess.noteEqualLeaf("stomp_body", string(pp.raw))
 				}
 			}
 		} else {
@@ -5296,6 +5372,7 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 	binSess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
 	binSess.allowUnorderedArrays = allowUnorderedArrays
 	binSess.noiseChecker = noiseChecker
+	binSess.writeRandomCodeLookup = writeRandomCodeLookup
 	defer func() {
 		if totalWork != nil && binSess.budget != nil {
 			*totalWork += *binSess.budget + 1
@@ -5314,6 +5391,9 @@ func matchGenericDynamicPreparedWithArraysNoise(ctx context.Context, recPrep, li
 		return makeDynamicMatchResult(binSess, v, false)
 	}
 	if handled, v := matchMQTTPublishPayloadsWithPrep(binSess, recPrep, livePrep); handled {
+		return makeDynamicMatchResult(binSess, v, false)
+	}
+	if handled, v := matchSTOMPSendPayloadsWithPrep(binSess, recPrep, livePrep); handled {
 		return makeDynamicMatchResult(binSess, v, false)
 	}
 	if handled, v := matchBinaryUUIDSegments(binSess, recPrep.raw, livePrep.raw); handled {
@@ -7671,23 +7751,355 @@ func parseMQTTPublishPacket(raw []byte) (mqttPublishPacket, bool) {
 	}, true
 }
 
-func isMQTTFreeTextPayload(b []byte) bool {
-	if len(b) < 16 || bytes.ContainsAny(b, "\r\n") {
+func isGenericMultiWordProse(recVal, liveVal string) bool {
+	return hasAtLeastThreeWords(recVal) && hasAtLeastThreeWords(liveVal)
+}
+
+func hasAtLeastThreeWords(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	words := 0
+	inWord := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isWS := c == ' ' || c == '\t' || c == '\n' || c == '\r'
+		if isWS {
+			inWord = false
+		} else if !inWord {
+			inWord = true
+			words++
+			if words >= 3 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGenericFreeTextPayload(b []byte) bool {
+	if len(b) < 16 {
 		return false
 	}
 	s := string(b)
-	if _, _, isHdr := splitHeaderLine(s); isHdr {
+	firstLine := s
+	if nl := strings.IndexAny(s, "\r\n"); nl >= 0 {
+		firstLine = s[:nl]
+	}
+	if _, _, isHdr := splitHeaderLine(firstLine); isHdr {
 		return false
 	}
-	sp1 := strings.IndexByte(s, ' ')
-	if sp1 <= 0 || sp1 >= len(s)-1 {
+	if !hasAtLeastThreeWords(s) {
 		return false
 	}
-	if strings.IndexByte(s[sp1+1:], ' ') < 0 {
-		return false
+	trimmed := strings.TrimLeft(firstLine, " \t")
+	if sp := strings.IndexAny(trimmed, " \t"); sp > 0 {
+		if isKnownOrUpperCommandVerb(trimmed[:sp]) {
+			return false
+		}
 	}
-	firstTok := s[:sp1]
-	return !isKnownOrUpperCommandVerb(firstTok)
+	return true
+}
+
+type stompHeaderPair struct {
+	name string
+	val  string
+}
+
+type stompSendFrame struct {
+	destination string
+	headers     []stompHeaderPair
+	body        []byte
+}
+
+func parseSTOMPSendFrame(raw []byte) (stompSendFrame, bool) {
+	var rest []byte
+	switch {
+	case bytes.HasPrefix(raw, []byte("SEND\n")):
+		rest = raw[5:]
+	case bytes.HasPrefix(raw, []byte("SEND\r\n")):
+		rest = raw[6:]
+	default:
+		return stompSendFrame{}, false
+	}
+	// STOMP 1.2 frame ends with NUL (0x00) optionally followed by EOLs.
+	end := len(rest)
+	for end > 0 && (rest[end-1] == '\n' || rest[end-1] == '\r') {
+		end--
+	}
+	if end == 0 || rest[end-1] != 0x00 {
+		return stompSendFrame{}, false
+	}
+	rest = rest[:end-1]
+	// Split headers and body at the first blank line (\n\n or \r\n\r\n).
+	hdrBytes, bodyBytes, sepOK := splitSTOMPHeaderBody(rest)
+	if !sepOK {
+		return stompSendFrame{}, false
+	}
+	var hdrs []stompHeaderPair
+	dest := ""
+	for len(hdrBytes) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(hdrBytes, '\n'); nl >= 0 {
+			line = hdrBytes[:nl]
+			hdrBytes = hdrBytes[nl+1:]
+		} else {
+			line = hdrBytes
+			hdrBytes = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
+			continue
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			return stompSendFrame{}, false
+		}
+		name := string(line[:colon])
+		val := string(line[colon+1:])
+		if strings.EqualFold(name, "content-length") && isPlainNumericWord(strings.TrimSpace(val)) {
+			continue
+		}
+		if strings.EqualFold(name, "destination") && dest == "" {
+			dest = val
+		}
+		hdrs = append(hdrs, stompHeaderPair{name: name, val: val})
+	}
+	return stompSendFrame{
+		destination: dest,
+		headers:     hdrs,
+		body:        bodyBytes,
+	}, true
+}
+
+func splitSTOMPHeaderBody(b []byte) (hdr, body []byte, ok bool) {
+	if len(b) > 0 && b[0] == '\n' {
+		return nil, b[1:], true
+	}
+	if len(b) > 1 && b[0] == '\r' && b[1] == '\n' {
+		return nil, b[2:], true
+	}
+	iLF := bytes.Index(b, []byte("\n\n"))
+	iCRLF := bytes.Index(b, []byte("\r\n\r\n"))
+	switch {
+	case iLF >= 0 && (iCRLF < 0 || iLF < iCRLF):
+		return b[:iLF], b[iLF+2:], true
+	case iCRLF >= 0:
+		return b[:iCRLF], b[iCRLF+4:], true
+	default:
+		return nil, nil, false
+	}
+}
+
+func matchGenericFreeTextBody(sess *dynamicMatchSession, fieldName, recStr, liveStr string) genericMatchVerdict {
+	if sess.opts.IsKnownValue != nil && (sess.opts.IsKnownValue(recStr) || sess.opts.IsKnownValue(liveStr)) {
+		return sess.matchDynamicValue(fieldName, recStr, liveStr)
+	}
+	v := sess.matchDynamicValue(fieldName, recStr, liveStr)
+	if !v.isRefused() {
+		return v
+	}
+	if isGenericMultiWordProse(recStr, liveStr) {
+		if sess.opts.IsKnownRecordedValue != nil && sess.opts.IsKnownRecordedValue(liveStr) {
+			return v
+		}
+		sess.dynCount++
+		return sess.markUnclearLeaf(fieldName, "free_text_body", liveStr)
+	}
+	return v
+}
+
+func matchSTOMPSendPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
+	if recPrep == nil || livePrep == nil {
+		return false, genericMatchVerdict{}
+	}
+	recF, okR := parseSTOMPSendFrame(recPrep.raw)
+	liveF, okL := parseSTOMPSendFrame(livePrep.raw)
+	if !okR && !okL {
+		return false, genericMatchVerdict{}
+	}
+	if okR != okL {
+		return true, refuseGeneric(reasonCommand, "stomp_frame_type")
+	}
+	sess.strictWriteCommand = true
+	if len(recF.headers) != len(liveF.headers) {
+		return true, refuseGeneric(reasonKeyMismatch, "stomp_headers")
+	}
+	for i := range recF.headers {
+		rh, lh := recF.headers[i], liveF.headers[i]
+		if !strings.EqualFold(rh.name, lh.name) {
+			return true, refuseGeneric(reasonKeyMismatch, rh.name)
+		}
+		if rh.val == lh.val {
+			sess.noteEqualLeaf(rh.name, lh.val)
+			continue
+		}
+		if strings.EqualFold(rh.name, "receipt") {
+			sess.usedDyn = true
+			sess.dynCount++
+			continue
+		}
+		if v := matchTokenOrSegmented(sess, rh.name, rh.val, lh.val); v.isRefused() || sess.aborted {
+			return true, v
+		}
+	}
+	if bytes.Equal(recF.body, liveF.body) {
+		if len(liveF.body) > 0 {
+			if !reqBytesContainDateCandidate(liveF.body) {
+				sess.equalLeafCount++
+			} else {
+				pp := prepareGenericPayload(liveF.body, true)
+				if pp.isJSON {
+					_ = matchJSONNodes(sess, "stomp_body", pp.jsonVal, pp.jsonVal, 0)
+				} else if pp.isUTF8 {
+					sess.noteEqualLeaf("stomp_body", string(pp.raw))
+				}
+			}
+		}
+		if sess.anyUnclear {
+			return true, unclearVerdict(sess.unclearField)
+		}
+		if sess.usedDyn {
+			return true, appMadeVerdict()
+		}
+		return true, sameVerdict()
+	}
+	if len(recF.body) == 0 || len(liveF.body) == 0 {
+		return true, refuseGeneric(reasonKeyMismatch, "stomp_body")
+	}
+	rp := prepareGenericPayload(recF.body, false)
+	lp := prepareGenericPayload(liveF.body, true)
+	if rp.isJSON && lp.isJSON {
+		return true, matchJSONNodes(sess, "stomp_body", rp.jsonVal, lp.jsonVal, 0)
+	}
+	if rp.isJSON != lp.isJSON {
+		return true, refuseGeneric(reasonKeyMismatch, "stomp_body")
+	}
+	if rp.isUTF8 && lp.isUTF8 {
+		if isGenericFreeTextPayload(rp.raw) && isGenericFreeTextPayload(lp.raw) {
+			return true, matchGenericFreeTextBody(sess, "stomp_body", string(rp.raw), string(lp.raw))
+		}
+		if !bytes.ContainsAny(rp.raw, " \t\r\n") && !bytes.ContainsAny(lp.raw, " \t\r\n") {
+			return true, matchTokenOrSegmented(sess, "stomp_body", string(rp.raw), string(lp.raw))
+		}
+		return true, matchStructuredLinesPreparedWithMode(sess, rp.getLines(), lp.getLines(), true)
+	}
+	if rp.isUTF8 != lp.isUTF8 {
+		return true, refuseGeneric(reasonCommand, "text_vs_binary")
+	}
+	if handled, v := matchBinaryFramedTextRuns(sess, rp.raw, lp.raw); handled {
+		return true, v
+	}
+	return true, sess.markUnclear("stomp_body", "binary_frame_diff")
+}
+
+func newGenericWriteRandomCodeLookup(tcsMocks []*models.Mock, echo *genericDynamicEchoState, echoEpoch uint64, livePrep *preparedGenericPayload) func(fieldName, liveVal string, opts dynamicval.Options) bool {
+	if livePrep == nil || len(tcsMocks) < dynamicval.MinRandomCodeColumnRecordings {
+		return nil
+	}
+	var protoKind uint8 // 1 = MQTT PUBLISH, 2 = STOMP SEND
+	var targetKey string
+	if pkt, ok := parseMQTTPublishPacket(livePrep.raw); ok {
+		protoKind = 1
+		targetKey = pkt.topic
+	} else if sf, ok := parseSTOMPSendFrame(livePrep.raw); ok {
+		protoKind = 2
+		targetKey = sf.destination
+	} else {
+		return nil
+	}
+	cache := make(map[string][]string, 4)
+	const maxCollectMocks = 256
+	collectFieldVals := func(fieldName string) []string {
+		if vals, ok := cache[fieldName]; ok {
+			return vals
+		}
+		vals := make([]string, 0, 16)
+		seen := 0
+		for _, m := range tcsMocks {
+			if seen >= maxCollectMocks {
+				break
+			}
+			if m == nil || len(m.Spec.GenericRequests) == 0 {
+				continue
+			}
+			rp := echo.getOrPrepareCandidate(m, echoEpoch)
+			if rp == nil || len(rp.raw) == 0 {
+				continue
+			}
+			var body []byte
+			if protoKind == 1 {
+				pkt, ok := parseMQTTPublishPacket(rp.raw)
+				if !ok || pkt.topic != targetKey {
+					continue
+				}
+				body = pkt.payload
+			} else {
+				sf, ok := parseSTOMPSendFrame(rp.raw)
+				if !ok || sf.destination != targetKey {
+					continue
+				}
+				body = sf.body
+			}
+			seen++
+			if len(body) == 0 {
+				continue
+			}
+			if fieldName == "mqtt_payload" || fieldName == "stomp_body" {
+				if utf8.Valid(body) && !bytes.ContainsAny(body, " \t\r\n") {
+					vals = append(vals, string(body))
+				}
+				continue
+			}
+			bp := prepareGenericPayload(body, false)
+			if bp != nil && bp.isJSON {
+				if sv, ok := findCompiledJSONScalarByKey(bp.jsonVal, fieldName, 0); ok {
+					vals = append(vals, sv)
+				}
+			}
+		}
+		cache[fieldName] = vals
+		return vals
+	}
+	return func(fieldName, liveVal string, opts dynamicval.Options) bool {
+		recVals := collectFieldVals(fieldName)
+		if len(recVals) < dynamicval.MinRandomCodeColumnRecordings {
+			return false
+		}
+		fOpts := opts
+		fOpts.FieldName = fieldName
+		v, _ := dynamicval.MatchRandomCodeColumnVerdict(true, recVals, liveVal, fOpts)
+		return v == dynamicval.VerdictUnclear
+	}
+}
+
+func findCompiledJSONScalarByKey(node any, key string, depth int) (string, bool) {
+	if depth > 4 || node == nil {
+		return "", false
+	}
+	if dot := strings.LastIndexByte(key, '.'); dot >= 0 && dot+1 < len(key) {
+		key = key[dot+1:]
+	}
+	switch n := node.(type) {
+	case *compiledJSONObj:
+		if v, exists := n.byKey[key]; exists {
+			if s, ok := jsonScalarToString(v); ok {
+				return s, true
+			}
+		}
+		for _, c := range n.containers {
+			if s, ok := findCompiledJSONScalarByKey(c.val, key, depth+1); ok {
+				return s, true
+			}
+		}
+	case []any:
+		if len(n) == 1 {
+			return findCompiledJSONScalarByKey(n[0], key, depth+1)
+		}
+	}
+	return "", false
 }
 
 func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
@@ -7705,6 +8117,7 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 	if recPkt.qos != livePkt.qos || recPkt.retain != livePkt.retain {
 		return true, refuseGeneric(reasonCommand, "mqtt_flags")
 	}
+	sess.strictWriteCommand = true
 	if recPkt.topic == livePkt.topic {
 		sess.noteEqualLeaf("mqtt_topic", livePkt.topic)
 	} else {
@@ -7749,8 +8162,8 @@ func matchMQTTPublishPayloadsWithPrep(sess *dynamicMatchSession, recPrep, livePr
 		return true, refuseGeneric(reasonKeyMismatch, "mqtt_payload")
 	}
 	if rp.isUTF8 && lp.isUTF8 {
-		if isMQTTFreeTextPayload(rp.raw) && isMQTTFreeTextPayload(lp.raw) {
-			return true, sess.matchDynamicValue("mqtt_payload", string(rp.raw), string(lp.raw))
+		if isGenericFreeTextPayload(rp.raw) && isGenericFreeTextPayload(lp.raw) {
+			return true, matchGenericFreeTextBody(sess, "mqtt_payload", string(rp.raw), string(lp.raw))
 		}
 		if !bytes.ContainsAny(rp.raw, " \t\r\n") && !bytes.ContainsAny(lp.raw, " \t\r\n") {
 			return true, matchTokenOrSegmented(sess, "mqtt_payload", string(rp.raw), string(lp.raw))
