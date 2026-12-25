@@ -64,6 +64,10 @@ func Root(ctx context.Context, logger *zap.Logger, svcFactory ServiceFactory, cm
 
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
 
+	if rootCmd.PersistentFlags().Lookup("verbose") == nil {
+		rootCmd.PersistentFlags().Bool("verbose", false, "Enable verbose debug logging (alias for --debug)")
+	}
+
 	rootCmd.SetHelpTemplate(provider.RootCustomHelpTemplate)
 
 	rootCmd.SetVersionTemplate(provider.VersionTemplate)

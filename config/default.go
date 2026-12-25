@@ -27,6 +27,8 @@ proxyPort: 16789
 incomingProxyPort: %d
 dnsPort: 26789
 debug: false
+# verbose enables debug-level logs, like debug, for verbose CLI output.
+verbose: false
 disableANSI: false
 disableTele: false
 generateGithubActions: false

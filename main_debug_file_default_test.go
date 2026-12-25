@@ -142,6 +142,19 @@ func TestTheAgentWritesNoDebugFileUnlessDebugIsAsked(t *testing.T) {
 	}
 }
 
+// --verbose is --debug's alias, so a verbose run asked for its debug log too.
+func TestVerboseAttachesDebugFile(t *testing.T) {
+	debugPath := filepath.Join(t.TempDir(), "agent-debug.log")
+	t.Setenv("KEPLOY_DEBUG_FILE", debugPath)
+	t.Cleanup(func() { log.SetDebugFileSink(nil) })
+
+	f, sink := maybeAttachDebugFileSink(zap.NewNop(), []string{"agent", "--verbose=true"})
+	if f == nil || sink == nil {
+		t.Fatal("maybeAttachDebugFileSink with --verbose=true did not attach")
+	}
+	_ = f.Close()
+}
+
 // In a real git repository, both keploy/agent-debug.log and the rotated
 // keploy/test-set-0/agent-debug.log are ignored by git once --debug attaches
 // the debug file.
