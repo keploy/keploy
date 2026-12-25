@@ -26,6 +26,7 @@ type genericCallMode struct {
 	exact          bool
 	outsideSnap    *genericOutsideSnapshot
 	outsideCache   *genericOutsideCache
+	amqpConfirmed  map[uint16]bool
 }
 
 type genericOutsideCacheSlot struct{}
