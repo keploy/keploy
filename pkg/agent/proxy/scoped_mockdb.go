@@ -955,6 +955,23 @@ func (s *scopedMockDb) RecordExcusedAbsentHeaderNames(mk *models.Mock, excusals 
 	integrations.RecordExcusedAbsentHeaderNames(s.MockMemDb, mk, excusals)
 }
 
+// RecordUncertainAnswer forwards integrations.UncertainAnswerRecorder through
+// scopedMockDb.
+func (s *scopedMockDb) RecordUncertainAnswer(notice models.UncertainAnswerNotice) {
+	integrations.RecordUncertainAnswer(s.MockMemDb, notice)
+}
+
+// RecordUncertainAnswerWithRefTimes forwards
+// integrations.UncertainAnswerRecorderWithRefTimes through scopedMockDb.
+func (s *scopedMockDb) RecordUncertainAnswerWithRefTimes(notice models.UncertainAnswerNotice, refTimes []time.Time) {
+	integrations.RecordUncertainAnswerWithRefTimes(s.MockMemDb, notice, refTimes)
+}
+
+var (
+	_ integrations.UncertainAnswerRecorder             = (*scopedMockDb)(nil)
+	_ integrations.UncertainAnswerRecorderWithRefTimes = (*scopedMockDb)(nil)
+)
+
 // TolerateAbsentHeaderKeys forwards integrations.Pass1AbsentTolerator through
 // scopedMockDb.
 func (s *scopedMockDb) TolerateAbsentHeaderKeys() bool {

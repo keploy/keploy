@@ -2421,7 +2421,7 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 			}
 		}
 	}
-	rv, rok := recordedJSONDoc(r)
+	rv, rok := input.recordedJSONDocFor(r)
 	lv, lok := input.decodedJSON()
 	if rok && lok {
 		var out []strictField

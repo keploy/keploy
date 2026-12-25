@@ -371,6 +371,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 					bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, prevEntry.pairs)
 				}
+				recordHTTPMarkedBodyFieldDiffs(mockDb, input, servedNext, n)
 				return servedNext, nil, false, nil
 			}
 			isReusableStartup := prevEntry.rec != nil && (own == nil || !own(prevEntry.rec)) &&
@@ -812,6 +813,7 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	} else if cls, recLbl, liveLbl := classifyLoginForMock(input, served, n); cls == loginOtherKnown {
 		emitCrossLoginNoticeOnce(h.Logger, h.headerPreferencePairsFor(mockDb), input, served, recLbl, liveLbl)
 	}
+	recordHTTPMarkedBodyFieldDiffs(mockDb, input, served, n)
 	return served, nil, false, nil
 }
 
