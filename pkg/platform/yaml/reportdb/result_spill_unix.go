@@ -22,7 +22,7 @@ func openSpillFile(_ string) (*os.File, string, error) {
 
 func checkSpillFileFreeSpace(_ *os.File, _, _ int64, _ *int64) error { return nil }
 
-func paceSpillPageCache(_ *os.File, _ int64, _ *int64) {}
+func paceSpillPageCache(_ *os.File, _ int64, _, _ *int64) {}
 
 func evictSpillReadPages(_ *os.File, _ int64, _ *int64, _ bool) {}
 

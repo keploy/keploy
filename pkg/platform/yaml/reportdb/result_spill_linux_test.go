@@ -168,3 +168,49 @@ func TestResultSpill_TmpfsFallbackAndDiskFullRollback(t *testing.T) {
 		}
 	})
 }
+
+func TestPaceSpillPageCache_ThrottlesPressureChecksAndPreservesEvictionBase(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "pace-throttle-*.spill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	var checks int
+	high := false
+	spillPressureHookMu.Lock()
+	prev := spillPressureHook
+	spillPressureHook = func() bool {
+		checks++
+		return high
+	}
+	spillPressureHookMu.Unlock()
+	defer func() {
+		spillPressureHookMu.Lock()
+		spillPressureHook = prev
+		spillPressureHookMu.Unlock()
+	}()
+
+	var evictedOff, pressureCheckedOff int64
+	// Simulate 1,000 sequential 32 KiB writes (~32 MiB) under low cgroup pressure.
+	const step = 32 << 10
+	for i := int64(1); i <= 1000; i++ {
+		paceSpillPageCache(f, i*step, &evictedOff, &pressureCheckedOff)
+	}
+	// Must only check pressure once per spillPageEvictStep (8 MiB), not per write.
+	if checks > 5 {
+		t.Fatalf("expected <= 5 throttled pressure checks across 32 MiB of writes, got %d", checks)
+	}
+	if evictedOff != 0 {
+		t.Fatalf("expected evictedOff to remain 0 below 128 MiB under low pressure, got %d", evictedOff)
+	}
+
+	// Once pressure turns high on the next 8 MiB boundary, eviction must start
+	// from offset 0 and advance evictedOff to writtenEnd.
+	high = true
+	nextEnd := pressureCheckedOff + spillPageEvictStep
+	paceSpillPageCache(f, nextEnd, &evictedOff, &pressureCheckedOff)
+	if evictedOff != nextEnd {
+		t.Fatalf("expected evictedOff=%d once pressure became high, got %d", nextEnd, evictedOff)
+	}
+}

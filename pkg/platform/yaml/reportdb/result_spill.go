@@ -120,11 +120,12 @@ type spillWriteOpts struct {
 // offsetWriter writes at an explicit offset using WriteAt so concurrent
 // readers using ReadAt never contend on or disturb the file offset.
 type offsetWriter struct {
-	f          *os.File
-	off        int64
-	opts       spillWriteOpts
-	checkedOff *int64
-	evictedOff *int64
+	f                  *os.File
+	off                int64
+	opts               spillWriteOpts
+	checkedOff         *int64
+	evictedOff         *int64
+	pressureCheckedOff *int64
 }
 
 func (w *offsetWriter) Write(p []byte) (int, error) {
@@ -149,7 +150,7 @@ func (w *offsetWriter) Write(p []byte) (int, error) {
 		}
 		p = p[n:]
 	}
-	paceSpillPageCache(w.f, w.off, w.evictedOff)
+	paceSpillPageCache(w.f, w.off, w.evictedOff, w.pressureCheckedOff)
 	return written, nil
 }
 
@@ -577,6 +578,7 @@ type resultBucket struct {
 	spillBytes          int64
 	freeSpaceCheckedOff int64
 	pageEvictedOff      int64
+	pressureCheckedOff  int64
 	spillDisabled       bool
 	warnedSpill         bool
 
@@ -604,10 +606,12 @@ func (b *resultBucket) ensureSpillHandle(reportDir string, logger *zap.Logger) e
 	b.handle = h
 	b.freeSpaceCheckedOff = 0
 	b.pageEvictedOff = 0
+	b.pressureCheckedOff = 0
 	b.bwTarget = &offsetWriter{
-		f:          h.f,
-		checkedOff: &b.freeSpaceCheckedOff,
-		evictedOff: &b.pageEvictedOff,
+		f:                  h.f,
+		checkedOff:         &b.freeSpaceCheckedOff,
+		evictedOff:         &b.pageEvictedOff,
+		pressureCheckedOff: &b.pressureCheckedOff,
 	}
 	return nil
 }
@@ -688,6 +692,7 @@ func (b *resultBucket) rollbackSpillToMemory(logger *zap.Logger) {
 	b.spillBytes = 0
 	b.freeSpaceCheckedOff = 0
 	b.pageEvictedOff = 0
+	b.pressureCheckedOff = 0
 }
 
 // tryOffloadRow writes row's bodies to b.handle and clears them from row ONLY
