@@ -1887,6 +1887,16 @@ func callKnownUUID16(fn func(string) bool, raw []byte) bool {
 	return false
 }
 
+func hasUpperOrNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
 func callKnownFn(fn func(string) bool, v string) bool {
 	if fn == nil || v == "" || len(v) > MaxJWTLen {
 		return false
@@ -1894,8 +1904,10 @@ func callKnownFn(fn func(string) bool, v string) bool {
 	if fn(v) {
 		return true
 	}
-	if low := strings.ToLower(v); low != v && fn(low) {
-		return true
+	if hasUpperOrNonASCII(v) {
+		if low := strings.ToLower(v); low != v && fn(low) {
+			return true
+		}
 	}
 	// Also probe canonical dashless form when v is a dashed UUID.
 	if isAnyUUIDSyntax(v) {
@@ -6068,6 +6080,25 @@ afterCompactDateCheck:
 		return v, k, msg
 	}
 
+	// (2c) Fast-path long (> 128 byte) multi-word free texts differing in more
+	// than half their words before Step (3) MatchIDOrToken (after Step 2 whole-
+	// value known check and clear-count check), avoiding redundant field-name
+	// parsing and token extraction on multi-kilobyte differing texts.
+	if (len(recVal) > 128 || len(liveVal) > 128) &&
+		!(hasJSONContainerPrefix(recVal) && hasJSONContainerPrefix(liveVal)) &&
+		isDifferingMultiWordFreeText(recVal, liveVal) {
+		if !isMeasuredPair && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
+			if (opts.RecClearCount != nil && opts.RecClearCount(recVal) > 1) ||
+				(opts.LiveClearCount != nil && opts.LiveClearCount(liveVal) > 1) {
+				return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+			}
+		}
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "unrecognized changing value"
+	}
+
 	// (3) Recognized dynamic class matching when the origin index is complete.
 	// If a value would otherwise match as VerdictAppMinted but appeared in an
 	// earlier answer (or overlapping stream answer), downgrade it to
@@ -6141,6 +6172,18 @@ afterCompactDateCheck:
 			}
 			return VerdictUnclear, KindNone, "caller address value"
 		}
+	}
+
+	// (3d) Multi-word free texts (5+ whitespace-separated words on both sides)
+	// that differ in more than half of their words return VerdictUnclear as a
+	// whole, skipping embedded known-token scans, plain-word refusal, and
+	// base64/JWT decoding. Shared templates differing in at most half their
+	// words and short phrases (< 5 words) continue through Steps (4)-(9).
+	if !bothJSONText && isDifferingMultiWordFreeText(recVal, liveVal) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "unrecognized changing value"
 	}
 
 	// (4) Embedded KNOWN values inside wrappers, URLs, HTML mails (including
@@ -6255,11 +6298,9 @@ afterCompactDateCheck:
 
 	// (7) Plain numbers stay VerdictDifferent, except when one side is an
 	// unsigned ASCII digit string paired with an equal-length hex ID/code
-	// containing at least one hex letter (>= 7 chars in any field, or >= 4
-	// chars under a code/nonce field name).
+	// containing at least one hex letter (>= 4 chars in any field).
 	if (isPlainNumber(recVal) || isPlainNumber(liveVal)) &&
-		!isHexIDDigitsOnlyPair(recVal, liveVal) &&
-		!isHexCodeDigitsOnlyPair(recVal, liveVal, opts.FieldName) {
+		!isHexIDDigitsOnlyPair(recVal, liveVal) {
 		return VerdictDifferent, KindNone, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
 	}
 
@@ -7380,20 +7421,10 @@ func MatchDateArrayVerdict(rec, live []any, opts Options) (Verdict, Kind, string
 }
 
 // isHexIDDigitsOnlyPair reports whether one side is an unsigned ASCII digit
-// string of length >= 7 and the other side has the exact same length and is
+// string of length >= 4 and the other side has the exact same length and is
 // valid ASCII hex containing at least one hex letter (a-f or A-F).
 func isHexIDDigitsOnlyPair(a, b string) bool {
-	return isHexDigitsOnlyPairMinLen(a, b, 7)
-}
-
-// isHexCodeDigitsOnlyPair allows equal-length hex-vs-all-digits pairs from 4
-// characters under a numeric code or nonce field name (e.g. verificationCode
-// "3f9a2c" vs "482910").
-func isHexCodeDigitsOnlyPair(a, b, fieldName string) bool {
-	if !isHexDigitsOnlyPairMinLen(a, b, 4) {
-		return false
-	}
-	return isNumericCodeFieldName(fieldName) || isNumericNonceFieldName(fieldName)
+	return isHexDigitsOnlyPairMinLen(a, b, 4)
 }
 
 func isHexDigitsOnlyPairMinLen(a, b string, minLen int) bool {
@@ -7531,6 +7562,183 @@ func isDottedEventPair(recVal, liveVal string) bool {
 		}
 	}
 	return true
+}
+
+func hasJSONContainerPrefix(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isFreeTextSpace(s[i]) {
+			return s[i] == '{' || s[i] == '['
+		}
+	}
+	return false
+}
+
+func isFreeTextSpace(c byte) bool {
+	return c == ' ' || (c <= '\r' && (c == '\t' || c == '\n' || c == '\r'))
+}
+
+func isFreeTextTrimPunct(c byte) bool {
+	switch c {
+	case '.', ',', '!', '?', ';', ':', '\'', '"', '(', ')':
+		return true
+	}
+	return false
+}
+
+func nextFreeTextWord(s string, pos int) (lo, hi int, hasEq bool, nextPos int, ok bool) {
+	n := len(s)
+	for pos < n {
+		for pos < n && isFreeTextSpace(s[pos]) {
+			pos++
+		}
+		if pos >= n {
+			return 0, 0, false, n, false
+		}
+		start := pos
+		eq := false
+		for pos < n {
+			c := s[pos]
+			if c <= ' ' && isFreeTextSpace(c) {
+				break
+			}
+			if c == '=' {
+				eq = true
+			}
+			pos++
+		}
+		end := pos
+		for start < end && isFreeTextTrimPunct(s[start]) {
+			start++
+		}
+		for end > start && isFreeTextTrimPunct(s[end-1]) {
+			end--
+		}
+		if start < end {
+			return start, end, eq, pos, true
+		}
+	}
+	return 0, 0, false, n, false
+}
+
+func hasAtLeastFreeTextWords(s string, need int) bool {
+	pos := 0
+	count := 0
+	for count < need {
+		_, _, _, nextPos, ok := nextFreeTextWord(s, pos)
+		if !ok {
+			return false
+		}
+		count++
+		pos = nextPos
+	}
+	return true
+}
+
+func hashFreeTextWordLowerFNV64(s string, lo, hi int) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := lo; i < hi; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		h ^= uint64(c)
+		h *= prime64
+	}
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
+
+// isDifferingMultiWordFreeText reports whether both recVal and liveVal are
+// multi-word free texts (at least 5 whitespace-separated words on each side,
+// excluding HTML/XML markup and predominantly key=value lists) that differ in
+// more than half of their words (matched*2 < max(recWords, liveWords)).
+func isDifferingMultiWordFreeText(recVal, liveVal string) bool {
+	if !strings.ContainsAny(recVal, " \t\r\n") || !strings.ContainsAny(liveVal, " \t\r\n") {
+		return false
+	}
+	if strings.Contains(recVal, "</") || strings.Contains(liveVal, "</") {
+		return false
+	}
+	const minWords = 5
+	if !hasAtLeastFreeTextWords(recVal, minWords) || !hasAtLeastFreeTextWords(liveVal, minWords) {
+		return false
+	}
+	return differingMultiWordFreeTextOverlap(recVal, liveVal)
+}
+
+func differingMultiWordFreeTextOverlap(recVal, liveVal string) bool {
+	const (
+		maxScanWords = 512
+		tableSize    = 1024
+		tableMask    = tableSize - 1
+	)
+	var keys [tableSize]uint64
+	var counts [tableSize]uint16
+
+	recWords := 0
+	recKV := 0
+	pos := 0
+	for recWords < maxScanWords {
+		lo, hi, hasEq, nextPos, ok := nextFreeTextWord(recVal, pos)
+		if !ok {
+			break
+		}
+		pos = nextPos
+		recWords++
+		if hasEq {
+			recKV++
+		}
+		h := hashFreeTextWordLowerFNV64(recVal, lo, hi)
+		slot := h & tableMask
+		for keys[slot] != 0 && keys[slot] != h {
+			slot = (slot + 1) & tableMask
+		}
+		keys[slot] = h
+		counts[slot]++
+	}
+
+	liveWords := 0
+	liveKV := 0
+	matched := 0
+	pos = 0
+	for liveWords < maxScanWords {
+		lo, hi, hasEq, nextPos, ok := nextFreeTextWord(liveVal, pos)
+		if !ok {
+			break
+		}
+		pos = nextPos
+		liveWords++
+		if hasEq {
+			liveKV++
+		}
+		h := hashFreeTextWordLowerFNV64(liveVal, lo, hi)
+		slot := h & tableMask
+		for keys[slot] != 0 {
+			if keys[slot] == h {
+				if counts[slot] > 0 {
+					counts[slot]--
+					matched++
+				}
+				break
+			}
+			slot = (slot + 1) & tableMask
+		}
+	}
+
+	if recKV*2 >= recWords && liveKV*2 >= liveWords {
+		return false
+	}
+	maxWords := recWords
+	if liveWords > maxWords {
+		maxWords = liveWords
+	}
+	return matched*2 < maxWords
 }
 
 // isStrictPlainWords reports whether s consists strictly of plain alphabetic
@@ -9369,6 +9577,7 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 	recPieces := splitKeyPieces(recVal)
 	livePieces := splitKeyPieces(liveVal)
 	if len(recPieces) >= 2 && len(recPieces) == len(livePieces) {
+		hasWhitespace := strings.ContainsAny(recVal, " \t\r\n") && strings.ContainsAny(liveVal, " \t\r\n")
 		for i := range recPieces {
 			rp, lp := recPieces[i], livePieces[i]
 			if rp == lp {
@@ -9411,12 +9620,13 @@ func hasKnownEmbeddedDiffToken(recVal, liveVal string, opts Options) bool {
 					continue
 				}
 			}
-			// Do not refuse a cut-out short key=value piece (< 6 bytes) simply
-			// because its value matches a short header/request token (e.g.
-			// took=1->took=3 under Upgrade-Insecure-Requests: 1, or took=12->47
-			// under Content-Length: 47). Disallowed weak learned pairs already
+			// Do not refuse a short (< 6 bytes) piece inside a whitespace-
+			// separated text or key=value pair simply because its value matches
+			// a short header/request token (e.g. "1" under Cf-Ray: 1, took=1->
+			// took=3 under Upgrade-Insecure-Requests: 1, or took=12->47 under
+			// Content-Length: 47). Disallowed weak learned pairs already
 			// returned true above.
-			if kvKey != "" && (len(rp) < 6 || len(lp) < 6) {
+			if (kvKey != "" || hasWhitespace) && (len(rp) < 6 || len(lp) < 6) {
 				continue
 			}
 			initClock()
@@ -9670,6 +9880,11 @@ func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isT
 	case nil:
 		return lv != nil
 	default:
+		_, rIsNum := rv.(json.Number)
+		_, lIsNum := lv.(json.Number)
+		if rIsNum != lIsNum {
+			return true
+		}
 		rs, ok1 := jsonScalarToString(rv)
 		ls, ok2 := jsonScalarToString(lv)
 		if !ok1 || !ok2 {
