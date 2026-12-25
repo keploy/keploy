@@ -136,6 +136,8 @@ type overlapPlan struct {
 	compSize                 []int32
 	fromWindows              bool
 	hasGroups                bool
+	hasForced                bool
+	forcedOwner              []int32
 	shapeStats               overlapShapePlanStats
 	mockComp                 []int32
 	mockUncertain            []bool
@@ -182,6 +184,17 @@ func (r *Replayer) planOverlapCandidates(
 	testCases []*models.TestCase,
 	excluded map[string]bool,
 	fromWindows bool,
+	stored ...[]*models.Mock,
+) {
+	r.planOverlapCandidatesWithCounts(testSetID, testCases, excluded, fromWindows, nil, stored...)
+}
+
+func (r *Replayer) planOverlapCandidatesWithCounts(
+	testSetID string,
+	testCases []*models.TestCase,
+	excluded map[string]bool,
+	fromWindows bool,
+	mappingCounts map[string][]models.MockEntry,
 	stored ...[]*models.Mock,
 ) {
 	if r.exact == nil || len(testCases) < 2 || !r.agentServesConcurrent() {
@@ -419,6 +432,16 @@ func (r *Replayer) planOverlapCandidates(
 	}
 	shapeStats := op.initOverlapShapePlan(fromWindows, mockObjs)
 	op.shapeStats = shapeStats
+	ansResolver := overlapAnswerEvidenceResolver
+	if r.exact.overlapAnswerEvidence != nil {
+		ansResolver = r.exact.overlapAnswerEvidence
+	}
+	tokResolver := overlapTokenChainResolver
+	bounds := defaultOverlapExactMatchBounds()
+	if r.exact.overlapExactBounds != nil {
+		bounds = *r.exact.overlapExactBounds
+	}
+	exactStats := op.initOverlapExactMatch(testSetID, tcByName, mockObjs, mappingCounts, ansResolver, tokResolver, bounds, r.logger)
 	r.exact.overlap = op
 	if r.logger != nil {
 		if op.hasGroups {
@@ -434,7 +457,9 @@ func (r *Replayer) planOverlapCandidates(
 				zap.Int("exactGroups", shapeStats.exactGroupCount),
 				zap.Int("groupedRecordings", shapeStats.groupedCount),
 				zap.Int("uniqueRecordings", shapeStats.uniqueCount),
-				zap.Int("noKeyRecordings", shapeStats.noKeyCount))
+				zap.Int("noKeyRecordings", shapeStats.noKeyCount),
+				zap.Int("exactForcedRecordings", exactStats.forcedCount),
+				zap.Int("exactSolvedComponents", exactStats.componentsSolved))
 		} else {
 			logFn := r.logger.Info
 			if shapeStats.noKeyCount > 0 {
@@ -446,7 +471,9 @@ func (r *Replayer) planOverlapCandidates(
 				zap.Int("ownedRecordings", len(mocks)),
 				zap.String("shapePlanReason", shapeStats.reason),
 				zap.Int("overlapRecordings", shapeStats.overlapCount),
-				zap.Int("noKeyRecordings", shapeStats.noKeyCount))
+				zap.Int("noKeyRecordings", shapeStats.noKeyCount),
+				zap.Int("exactForcedRecordings", exactStats.forcedCount),
+				zap.Int("exactSolvedComponents", exactStats.componentsSolved))
 		}
 	}
 }
@@ -598,7 +625,7 @@ func (p *exactPlan) overlapCandidatesFor(name string) []string {
 	if !ok {
 		return nil
 	}
-	if op.hasGroups {
+	if op.hasGroups || op.hasForced {
 		return p.overlapCandidatesPlanned(name, wIdx)
 	}
 	w := op.wins[wIdx]
@@ -644,6 +671,9 @@ func (p *exactPlan) isOverlapShared(mockName string) bool {
 	if !ok {
 		return false
 	}
+	if op.hasForced && int(mIdx) < len(op.forcedOwner) && op.forcedOwner[mIdx] >= 0 {
+		return true
+	}
 	if op.hasGroups && int(mIdx) < len(op.mockGroup) && op.mockGroup[mIdx] >= 0 {
 		return true
 	}
@@ -688,6 +718,9 @@ func (p *exactPlan) inOverlapGroup(mockName, testID string) bool {
 	wIdx, ok := op.winIdxByTest[testID]
 	if !ok {
 		return false
+	}
+	if op.hasForced && int(mIdx) < len(op.forcedOwner) && op.forcedOwner[mIdx] >= 0 && op.mockComp[mIdx] >= 0 && op.compID[wIdx] == op.mockComp[mIdx] {
+		return true
 	}
 	if op.hasGroups && int(mIdx) < len(op.mockGroup) && op.mockGroup[mIdx] >= 0 && op.mockComp[mIdx] >= 0 && op.compID[wIdx] == op.mockComp[mIdx] {
 		return true

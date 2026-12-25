@@ -3152,11 +3152,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		var s12Background bool
 		var returnedMoves map[string]string
 		var recordedWith []string
+		var keployTestMappings map[string][]models.MockEntry
 		if r.exactServing() {
 			// Under exact serving the mapping decides what each test case
 			// owns; a missing, disabled, or unreadable mapping falls back to
 			// test-window ownership (with one warning when unreadable).
-			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, err = r.provenMappingsOf(ctx, testSetID); err != nil {
+			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, keployTestMappings, err = r.provenMappingsWithCounts(ctx, testSetID); err != nil {
 				return nil, nil, err
 			}
 			s12Background = r.s12Serves(testSetID, recordedWith)
@@ -3349,7 +3350,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// recorded ownership whole.
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
-			r.planOverlapCandidates(testSetID, testCases, passThroughMockNames, fromWindows, filtered, unfiltered)
+			r.planOverlapCandidatesWithCounts(testSetID, testCases, passThroughMockNames, fromWindows, keployTestMappings, filtered, unfiltered)
 			if len(conf.Template) == 0 && len(conf.Secret) == 0 {
 				r.exact.order, r.exact.mainPass = passOrder(r.exact.orderOverlapTests(testCases))
 			}
