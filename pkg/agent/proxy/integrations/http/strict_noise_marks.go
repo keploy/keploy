@@ -762,7 +762,9 @@ func selectOneDoorDynamicCandidates(
 		return nil, false
 	}
 
-	// Step 0: prefer candidates without a clock-distance mismatch.
+	// Step 0: prefer candidates without a clock-distance mismatch, keeping
+	// recorded order across tied non-mismatched candidates so raw-date leaf
+	// proposals never outrank an earlier same-clock/period recording.
 	var noClock []dynamicMatchCandidate
 	for _, c := range all {
 		if !c.hasClockMismatch {
@@ -770,6 +772,25 @@ func selectOneDoorDynamicCandidates(
 		}
 	}
 	if len(noClock) > 0 {
+		if exact := make([]dynamicMatchCandidate, 0, len(noClock)); true {
+			for _, c := range noClock {
+				if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
+					exact = append(exact, c)
+				}
+			}
+			if len(exact) > 0 {
+				noClock = exact
+			}
+		}
+		for i := 1; i < len(noClock); i++ {
+			cur := noClock[i]
+			j := i - 1
+			for j >= 0 && cur.equalLeaves == noClock[j].equalLeaves && recordedBefore(cur.mock, noClock[j].mock) {
+				noClock[j+1] = noClock[j]
+				j--
+			}
+			noClock[j+1] = cur
+		}
 		all = noClock
 	}
 
