@@ -1,0 +1,229 @@
+# The connection of libmysqlclient-mysql-8.4.txt as the recorder of keploy v3.13.23 wrote it.
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: config
+spec:
+    metadata:
+        connID: "1"
+        destAddr: 10.0.0.5:3306
+        destPort: "3306"
+        lifetime: session
+        requestOperation: HandshakeV10
+        responseOperation: OK
+        type: config
+    requests:
+        - header:
+            header:
+                payload_length: 180
+                sequence_id: 1
+            packet_type: HandshakeResponse41
+          message:
+            capability_flags: 431989389
+            max_packet_size: 1073741824
+            character_set: 255
+            filler: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            username: root
+            auth_response: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            database: demo
+            auth_plugin_name: caching_sha2_password
+            connection_attributes:
+                _client_name: libmysql
+                _client_version: 8.0.46
+                _os: Linux
+                _pid: "7036"
+                _platform: x86_64
+            zstdcompressionlevel: 0
+    responses:
+        - header:
+            header:
+                payload_length: 74
+                sequence_id: 0
+            packet_type: HandshakeV10
+          message:
+            protocol_version: 10
+            server_version: 8.4.13
+            connection_id: 15
+            auth_plugin_data: [38, 117, 60, 74, 94, 22, 68, 76, 32, 17, 90, 76, 104, 108, 79, 68, 73, 122, 40, 64, 0]
+            filler: 0
+            capability_flags: 2684352511
+            character_set: 255
+            status_flags: 2
+            auth_plugin_name: caching_sha2_password
+        - header:
+            header:
+                payload_length: 2
+                sequence_id: 2
+            packet_type: AuthMoreData
+          message:
+            status_tag: 1
+            data: FastAuthSuccess
+        - header:
+            header:
+                payload_length: 16
+                sequence_id: 3
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 0
+            last_insert_id: 0
+            status_flags: 16386
+            warnings: 0
+            info: "\0\a\x01\x05\x04demo"
+    created: 1798178464
+    reqtimestampmock: 2026-11-03T19:00:00Z
+    restimestampmock: 2026-11-03T19:00:00.003Z
+connectionId: "1"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mocks
+spec:
+    metadata:
+        connID: "1"
+        database: demo
+        destAddr: 10.0.0.5:3306
+        destPort: "3306"
+        lifetime: session
+        requestOperation: COM_QUERY
+        responseOperation: OK
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 19
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: set autocommit=0
+    responses:
+        - header:
+            header:
+                payload_length: 26
+                sequence_id: 1
+            packet_type: OK
+          message:
+            header: 0
+            affected_rows: 0
+            last_insert_id: 0
+            status_flags: 16384
+            warnings: 0
+            info: "\0\x11\0\x0F\nautocommit\x03OFF"
+    created: 1798178464
+    reqtimestampmock: 2026-11-03T19:00:00.004Z
+    restimestampmock: 2026-11-03T19:00:00.005Z
+connectionId: "1"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mocks
+spec:
+    metadata:
+        connID: "1"
+        database: demo
+        destAddr: 10.0.0.5:3306
+        destPort: "3306"
+        lifetime: perTest
+        requestOperation: COM_QUERY
+        responseOperation: TextResultSet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 16
+                sequence_id: 0
+            packet_type: COM_QUERY
+          message:
+            command: 3
+            parameter_count: 0
+            null_bitmap: []
+            new_params_bind_flag: 0
+            parameters: []
+            query: SELECT 41 + 1
+    responses:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 1
+            packet_type: TextResultSet
+          message:
+            columnCount: 1
+            columns:
+                - header:
+                    payload_length: 28
+                    sequence_id: 2
+                  catalog: def
+                  schema: ""
+                  table: ""
+                  org_table: ""
+                  name: 41 + 1
+                  org_name: ""
+                  fixed_length: 12
+                  character_set: 63
+                  column_length: 4
+                  type: 8
+                  flags: 129
+                  decimals: 0
+                  filler:
+                    - 0
+                    - 0
+                  defaultValue: ""
+            eofAfterColumns: []
+            rows:
+                - header:
+                    payload_length: 3
+                    sequence_id: 3
+                  values:
+                    - type: 8
+                      name: 41 + 1
+                      value: "42"
+                      unsigned: false
+            FinalResponse:
+                data:
+                    - 7
+                    - 0
+                    - 0
+                    - 4
+                    - 254
+                    - 0
+                    - 0
+                    - 0
+                    - 0
+                    - 0
+                    - 0
+                type: OK
+    created: 1798178464
+    reqtimestampmock: 2026-11-03T19:00:00.006Z
+    restimestampmock: 2026-11-03T19:00:00.01Z
+connectionId: "1"
+---
+version: api.keploy.io/v1beta1
+kind: MySQL
+name: mocks
+spec:
+    metadata:
+        connID: "1"
+        database: demo
+        destAddr: 10.0.0.5:3306
+        destPort: "3306"
+        lifetime: session
+        requestOperation: COM_QUIT
+        responseOperation: NO Response Packet
+        type: mocks
+    requests:
+        - header:
+            header:
+                payload_length: 1
+                sequence_id: 0
+            packet_type: COM_QUIT
+          message:
+            command: 1
+    responses: []
+    created: 1798178464
+    reqtimestampmock: 2026-11-03T19:00:00.011Z
+    restimestampmock: 2026-11-03T19:00:00.011Z
+connectionId: "1"
