@@ -3239,6 +3239,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 						}
 					}
 				}
+				if r.exactMatchingForSet() {
+					expandSelectedOverlapMocks(testCases, selectedTests, expectedTestMockMappings, mocksWeNeed)
+				}
 			} else {
 				// Running all tests: every mapped mock is needed. Copy rather
 				// than alias — mocksWeNeed was already seeded with the startup
@@ -3258,8 +3261,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 			}
 		}
+		// Attach overlap component ranges so IndexTestSetMocks computes the
+		// 16-byte call-shape key once during decode ONLY for recordings that
+		// fall inside an overlap component (before LeavePayloadOnDisk drops
+		// payloads from memory).
+		loadCtx := ctx
+		if r.exactServing() {
+			if overlapRanges := models.OverlapRangesOf(testCases); len(overlapRanges) > 0 {
+				loadCtx = models.WithOverlapRanges(ctx, overlapRanges)
+			}
+		}
 		// Get all mocks for mapping-based filtering
-		filtered, unfiltered, payloads, lookup, skipped, err := r.loadTestSetMocks(ctx, testSetID, mocksThatHaveMappings, mocksWeNeed)
+		filtered, unfiltered, payloads, lookup, skipped, err := r.loadTestSetMocks(loadCtx, testSetID, mocksThatHaveMappings, mocksWeNeed)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -3336,6 +3349,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// recorded ownership whole.
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
+			r.planOverlapCandidates(testSetID, testCases, passThroughMockNames, fromWindows, filtered, unfiltered)
 			r.exact.background = s12Background
 			r.exact.returned = returnedMoves
 			r.exact.stopsDerived = fromWindows
@@ -5103,10 +5117,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// written out inline here and again in the writer; see the
 			// function's doc comment for what a one-sided widening of those
 			// two copies did to the report.
-			eligibleExpected := eligibleExpectedEntries(expectedMocks, mockKindByName, reusableMockNames)
+			loopExpectedMocks := r.exact.withoutOverlapSharedEntries(expectedMocks)
+			eligibleExpected := eligibleExpectedEntries(loopExpectedMocks, mockKindByName, reusableMockNames)
 			filteredExpectedNames := make([]string, 0, len(eligibleExpected))
 			for _, m := range eligibleExpected {
 				filteredExpectedNames = append(filteredExpectedNames, m.Name)
+			}
+			allEligibleExpectedCount := len(filteredExpectedNames)
+			if r.exact.hasOverlapShared() && len(loopExpectedMocks) != len(expectedMocks) {
+				allEligibleExpectedCount = len(eligibleExpectedEntries(expectedMocks, mockKindByName, reusableMockNames))
 			}
 
 			// consumedOutsideAssertion is the consumed-side twin of
@@ -5145,7 +5164,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// Under the proven switch a test that owns test mocks has no verdict
 			// when what it consumed could not be read: whether it made every
 			// recorded call is unknown.
-			testMocksUnread := testMocksUnknown(r.instrument && useMappingBased && isMappingEnabled, len(filteredExpectedNames), instrumentConsumedFetchErr)
+			testMocksUnread := testMocksUnknown(r.instrument && useMappingBased && isMappingEnabled, allEligibleExpectedCount, instrumentConsumedFetchErr)
 			if testMocksUnread {
 				consumedUnread = appendOnce(consumedUnread, testCase.Name)
 			} else {
@@ -5175,7 +5194,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// Computed from the SAME two lists the assertion itself uses
 			// (expectedMocks, filteredExpectedNames), so the warning cannot
 			// claim something buildDepResults disagrees with.
-			noEligibleDeps := len(expectedMocks) > 0 && len(filteredExpectedNames) == 0
+			noEligibleDeps := len(loopExpectedMocks) > 0 && len(filteredExpectedNames) == 0
 
 			// One WARN per test set when the knob was asked for but cannot be
 			// honoured. Without it --assert-dependencies in CI against a
@@ -5737,7 +5756,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					// This is a read-only projection of bookkeeping the replay
 					// loop already computes — no new capture path, and mock
 					// matching / serving is untouched.
-					depAssert := buildDepResults(expectedMocks, perTestConsumed, depAssertionValid && perTestConsumedKnown, reusableMockNames, mockKindByName, mockLookup)
+					depAssert := buildDepResults(loopExpectedMocks, perTestConsumed, depAssertionValid && perTestConsumedKnown, reusableMockNames, mockKindByName, mockLookup)
 					_, depLevel := attachDepResults(testCaseResult, testStatus, depAssert, r.assertTestMocks())
 					recordUnexercised(depMissingTests, testCase.Name, testStatus, depLevel)
 					recordUnexercisedMocks(r.unexercisedMocksByTest, testCase.Name, depAssert.Missing, depLevel)
@@ -6288,8 +6307,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			expectedMocks := deferred.expectedMocks
 			mockSetMismatch := false
 			hasExpectedMocks := len(expectedMocks) > 0
+			streamLoopExpected := r.exact.withoutOverlapSharedNames(expectedMocks)
 			if r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks {
-				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), expectedMocks)
+				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), streamLoopExpected)
 			}
 			// NOTE: with the proven switch off models.Result.DepResult is
 			// deliberately NOT populated on the deferred streaming path, for
@@ -6536,7 +6556,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// already forced emitFailureLogs=false on a streaming body
 			// mismatch, it stays suppressed: that mismatch was logged.
 			if r.instrument && useMappingBased && isMappingEnabled && hasExpectedMocks {
-				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), expectedMocks)
+				mockSetMismatch = !isMockSubsetWithConfig(streamAssertedConsumption(carryAttr.withoutStartupTraffic(consumedMocks, backgroundExcluded, tc.Name), reusableMockNames), streamLoopExpected)
 			}
 
 			// Each use place is asserted on its own: the headers', and each
@@ -6564,11 +6584,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			// nothing says it passed.
 			streamArmed := r.instrument && useMappingBased && isMappingEnabled
 			streamTestMocksUnread := false
-			streamOwned, streamUnconsumed := unconsumedTestMocks(streamArmed, expectedTestMockMappings[tc.Name], consumedMocks, mockKindByName, reusableMockNames)
+			streamExpectedAll := expectedTestMockMappings[tc.Name]
+			streamExpectedLoop := r.exact.withoutOverlapSharedEntries(streamExpectedAll)
+			streamOwned, streamUnconsumed := unconsumedTestMocks(streamArmed, streamExpectedLoop, consumedMocks, mockKindByName, reusableMockNames)
+			streamAllOwned := streamOwned
+			if r.exact.hasOverlapShared() && len(streamExpectedLoop) != len(streamExpectedAll) {
+				streamAllOwned = len(eligibleExpectedEntries(streamExpectedAll, mockKindByName, reusableMockNames))
+			}
 			if streamConsumedErr != nil {
 				consumptionUnread = appendOnce(consumptionUnread, tc.Name)
 			}
-			if testMocksUnknown(streamArmed, streamOwned, streamConsumedErr) {
+			if testMocksUnknown(streamArmed, streamAllOwned, streamConsumedErr) {
 				// Not judged rather than failed on a partial read.
 				consumedUnread = appendOnce(consumedUnread, tc.Name)
 				streamUnconsumed = nil
@@ -6901,14 +6927,6 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// producer flushed after the test's HTTP response was written).
 	r.mockMismatchFailures.PruneConsumedUnmadeOutgoingCalls(testSetID, allConsumedAcrossCycles)
 
-	// ONE summary line per test set for dependencies that were recorded but
-	// not observed, in the default (knob off) mode. Per-test this is logged
-	// at Debug: it is the routine condition the OBSOLETE demotion tolerates,
-	// and a Warn per test would add hundreds of lines per run to any suite
-	// with a drifting mock pool — a CLI-output regression for users who never
-	// opted into the assertion. The count and a sample still surface here.
-	r.warnUnexercisedDependencies(testSetID, depMissingTests)
-
 	timeTaken := time.Since(startTime)
 
 	testCaseResults, resultsErr := r.reportDB.GetTestCaseResults(runTestSetCtx, testRunID, testSetID)
@@ -6952,6 +6970,37 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// be, FAILED, with evidence every reader holds. Every other replay says,
 	// on each miss and unconsumed recording of a test recorded beside others,
 	// what keploy knows of that.
+	// Reconcile overlap-shared recordings before concurrent annotations,
+	// markConsumedBy, evidence snapshotting, and header tallies: a listed
+	// recording answered to another test of its overlap group is not red and is
+	// summarized in one report line; one consumed by no test of the group is
+	// charged back to its listed test.
+	overlapNotice, overlapMutated := r.reconcileOverlapUnconsumed(
+		testSetID,
+		testCaseResults,
+		expectedTestMockMappings,
+		consumers,
+		r.instrument && !anyConsumedFetchErr,
+		r.instrument && useMappingBased && isMappingEnabled && !anyConsumedFetchErr,
+		reusableMockNames,
+		mockKindByName,
+		mockLookup,
+		depMissingTests,
+	)
+	if overlapMutated && r.reportDB != nil {
+		r.reportDB.ClearTestCaseResults(runTestSetCtx, testRunID, testSetID)
+		for i := range testCaseResults {
+			if insErr := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, &testCaseResults[i]); insErr != nil {
+				utils.LogError(r.logger, insErr, "failed to sync updated test result after overlap unconsumed reconciliation")
+			}
+		}
+	}
+
+	// ONE summary line per test set for dependencies that were recorded but
+	// not observed, in the default (knob off) mode (emitted after overlap
+	// reconciliation so genuinely unconsumed overlap mocks are included).
+	r.warnUnexercisedDependencies(testSetID, depMissingTests)
+
 	sharesComplete := resultsComplete && (testSetStatus == models.TestSetStatusPassed || testSetStatus == models.TestSetStatusFailed)
 	r.logShares(testSetID, r.exact.settleShares(models.LogKeys(ctx), testCaseResults, consumers, sharesComplete, mockLookup))
 	if charged := r.exact.annotateConcurrent(models.LogKeys(ctx), testCaseResults, mockLookup); len(charged) > 0 {
@@ -7851,6 +7900,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		r.logger.Info("test-set replay relaxed strict matching after a PII-masked answer",
 			zap.String("test-set", testSetID),
 			zap.String("notice", piiNotice))
+	}
+	if overlapNotice != "" {
+		captureWarnings = append(captureWarnings, overlapNotice)
+		r.logger.Info(overlapNotice, zap.String("test-set", testSetID))
 	}
 	// captureUnverifiedLog is captureUnverified as a log line carries it: a
 	// loss's hosts by their shape (models.CaptureLosses.NotJudgedLogText).

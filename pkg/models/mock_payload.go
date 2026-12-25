@@ -183,6 +183,14 @@ type payloadOnDisk struct {
 	// request.
 	httpSequence    string
 	hasHTTPSequence bool
+	// overlapShape and overlapExact are the compact 16-byte overlap identity
+	// (8-byte structural shape hash + 8-byte exact-request hash) computed once
+	// while the payload is in memory (LeavePayloadOnDiskForOverlap) ONLY for
+	// recordings inside an overlap component. Zero extra heap allocations.
+	overlapShape   uint64
+	overlapExact   uint64
+	hasOverlapKeys bool
+	overlapIsRead  bool
 	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
 	// Fetch/OffsetCommit) reads the payload's requests.
 	consumerLoop ConsumerLoopInfo
@@ -220,11 +228,22 @@ func predicateBit(r *mockPredicates) uint8 {
 // whose lifetime is derived (DeriveLifetime), and nothing else holds its
 // payload.
 func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
+	m.LeavePayloadOnDiskForOverlap(src, at, false)
+}
+
+// LeavePayloadOnDiskForOverlap is LeavePayloadOnDisk that, when computeShape
+// is true (the recording lies in an overlap component), also computes and
+// retains the 16-byte canonical call-shape key and read-only class before the
+// payload is dropped from memory.
+func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, computeShape bool) {
 	d := &payloadOnDisk{
 		src:                     src,
 		at:                      at,
 		mysqlStatementLifecycle: m.IsMySQLStatementLifecycle(),
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
+	}
+	if computeShape {
+		d.overlapShape, d.overlapExact, d.overlapIsRead, d.hasOverlapKeys = computeOverlapKeys(m)
 	}
 	d.fingerprint = requestFingerprint(m)
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
