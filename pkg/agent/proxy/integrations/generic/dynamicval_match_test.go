@@ -9825,28 +9825,38 @@ func TestGenericStrict_OutsideTestChangedWriteOnlyUnusedUnownedClearWinner(t *te
 	t.Run("fewest_differing_values_serves_and_tie_or_business_change_refuses", func(t *testing.T) {
 		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
 		m1Diff := mkOutsideMock("unowned-1diff",
-			"INSERT INTO jobs "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e 2026-12-25T10:00:00Z OK",
-			"ack-1diff", models.LifetimeSession, false, recAt)
+			"INSERT INTO jobs "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e d4e5f6a7-8b9c-4d0e-9f1a-2b3c4d5e6f7a OK",
+			"ack-1diff", models.LifetimeSession, false, recAt.Add(time.Second))
 		m2Diff := mkOutsideMock("unowned-2diff",
-			"INSERT INTO jobs "+pad+" 4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d 2026-12-24T10:00:00Z OK",
-			"ack-2diff", models.LifetimeSession, false, recAt.Add(time.Second))
+			"INSERT INTO jobs "+pad+" 4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d c3d4e5f6-7a8b-4c9d-8e0f-1a2b3c4d5e6f OK",
+			"ack-2diff", models.LifetimeSession, false, recAt)
 		mmClear := setupOutsideMM(t, []*models.Mock{m2Diff, m1Diff})
-		liveClear := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 2026-12-25T10:00:00Z OK")
+		liveClear := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 d4e5f6a7-8b9c-4d0e-9f1a-2b3c4d5e6f7a OK")
 		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveClear}, mmClear); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-1diff" {
 			t.Fatalf("clear fewest-differing-values winner MUST serve ack-1diff, got ok=%v err=%v resp=%v", ok, err, resp)
 		}
 
-		// Ambiguous tie: two unused unowned writes each differing in 1 field -> REFUSE.
+		// Tied unused unowned writes (passed in reverse order): earliest unused
+		// in recorded order serves first, then the second, then refuses once all
+		// unused recordings are spent.
 		mTie1 := mkOutsideMock("unowned-tie-1",
 			"INSERT INTO jobs "+pad+" 9f2c4e1a-7b3d-4c8f-9a2e-5d1b8f0c3a4e OK",
 			"ack-tie-1", models.LifetimeSession, false, recAt)
 		mTie2 := mkOutsideMock("unowned-tie-2",
 			"INSERT INTO jobs "+pad+" 4a1b2c3d-5e6f-4a7b-8c9d-0e1f2a3b4c5d OK",
 			"ack-tie-2", models.LifetimeSession, false, recAt.Add(time.Second))
-		mmTie := setupOutsideMM(t, []*models.Mock{mTie1, mTie2})
-		liveTie := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
-		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie}, mmTie); err == nil && ok {
-			t.Fatalf("ambiguous tie between two unused unowned writes MUST refuse, got resp=%v", resp)
+		mmTie := setupOutsideMM(t, []*models.Mock{mTie2, mTie1})
+		liveTie1 := []byte("INSERT INTO jobs " + pad + " 3e8a1c6f-2d9b-4a7e-8c1f-6b4d2e9a7c30 OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie1}, mmTie); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-tie-1" {
+			t.Fatalf("first tied outside write MUST serve earliest unused ack-tie-1, got ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		liveTie2 := []byte("INSERT INTO jobs " + pad + " 7c4d9a2b-1e5f-4b8c-9d3a-2f6e8c1b4a5d OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie2}, mmTie); err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "ack-tie-2" {
+			t.Fatalf("second tied outside write MUST serve next unused ack-tie-2, got ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		liveTie3 := []byte("INSERT INTO jobs " + pad + " 1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5e OK")
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveTie3}, mmTie); err == nil && ok {
+			t.Fatalf("third tied outside write MUST refuse once all unused unowned mocks are spent, got resp=%v", resp)
 		}
 
 		// Changed business value (PAID -> REFUNDED) on unused unowned write -> REFUSE.
@@ -9950,3 +9960,146 @@ func (d *outsideDoor2DateDB) ExactMatchingArmed() bool                { return t
 func (d *outsideDoor2DateDB) OutsideTestView() (bool, bool)           { return true, true }
 func (d *outsideDoor2DateDB) InBackground(string) bool                { return true }
 func (d *outsideDoor2DateDB) AppClockNow(time.Time) (time.Time, bool) { return d.now, true }
+
+func TestGenericStrict_CrossTestJoinedDateShiftAndOpaqueBinaryRefusals(t *testing.T) {
+	ctx := context.Background()
+	recAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	mkBinMock := func(name string, req, resp []byte, lifetime models.Lifetime, filtered bool, ts time.Time) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.GENERIC,
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(req)}}}},
+				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(resp)}}}},
+			},
+			TestModeInfo: models.TestModeInfo{
+				IsFiltered: filtered,
+				Lifetime:   lifetime,
+			},
+		}
+	}
+
+	// Cross-test joined QoS 0 MQTT mock in RangeAllRecordedSet MUST NOT
+	// swallow a changed tenant (acme -> globex) when the open test has an unused
+	// 1-unit own publish mock.
+	t.Run("cross_test_joined_never_swallows_changed_tenant_with_unused_own", func(t *testing.T) {
+		mkQoS0 := func(topic, payload string) []byte {
+			var body []byte
+			body = append(body, byte(len(topic)>>8), byte(len(topic)))
+			body = append(body, topic...)
+			body = append(body, payload...)
+			out := []byte{0x30}
+			rem := len(body)
+			for {
+				b := byte(rem % 128)
+				rem /= 128
+				if rem > 0 {
+					b |= 0x80
+				}
+				out = append(out, b)
+				if rem == 0 {
+					break
+				}
+			}
+			return append(out, body...)
+		}
+		pGlobex := mkQoS0("tenants/globex/orders", `{"status":"PAID","id":"ord-1"}`)
+		pAcme := mkQoS0("tenants/acme/orders", `{"status":"PAID","id":"ord-1"}`)
+		pingReq := []byte{0xc0, 0x00}
+		pingResp := []byte{0xd0, 0x00}
+
+		joinedGlobex := append(append(append([]byte{}, pGlobex...), pGlobex...), pingReq...)
+		mJoined := mkBinMock("t1-joined-globex", joinedGlobex, pingResp, models.LifetimePerTest, true, recAt)
+		mOwnAcme := mkBinMock("t2-own-acme", pAcme, nil, models.LifetimePerTest, true, recAt.Add(time.Second))
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range []*models.Mock{mJoined, mOwnAcme} {
+				cp := m.DeepCopy()
+				if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+					break
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow([]*models.Mock{mOwnAcme}, nil, models.BaseTime, recAt.Add(2*time.Hour))
+		mm.ServeExactTest("T2-tenant-regression", []*models.Mock{mOwnAcme})
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{pGlobex}, mm); err == nil && ok {
+			t.Fatalf("cross-test joined QoS 0 mock MUST NOT swallow acme->globex tenant regression when own publish is unused, got resp=%v", resp)
+		}
+	})
+
+	// Outside-test clock-shifted write: same-clock-distance recording
+	// (2026-12-24 -> 2026-12-25) MUST beat wrong-distance literal exact match
+	// (2026-12-25 recorded on 2026-12-24).
+	t.Run("outside_write_clock_shift_same_distance_beats_wrong_distance_literal", func(t *testing.T) {
+		pad := "tok01 tok02 tok03 tok04 tok05 tok06 tok07 tok08 tok09 tok10"
+		mToday := mkBinMock("unowned-today",
+			[]byte("INSERT INTO daily_log "+pad+" 2026-12-24 OK"),
+			[]byte("ack-today"), models.LifetimeSession, false, recAt)
+		mTomorrow := mkBinMock("unowned-tomorrow",
+			[]byte("INSERT INTO daily_log "+pad+" 2026-12-25 OK"),
+			[]byte("ack-tomorrow"), models.LifetimeSession, false, recAt.Add(time.Second))
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow(nil, []*models.Mock{mTomorrow, mToday}, models.BaseTime, recAt.Add(2*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{mTomorrow.Name, mToday.Name})
+
+		live := []byte("INSERT INTO daily_log " + pad + " 2026-12-25 OK")
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{live}, mm)
+		if err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("same-clock-distance outside write MUST serve ack-today, got ok=%v err=%v resp=%v", ok, err, resp)
+		}
+		gotBytes, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+		if string(gotBytes) != "ack-today" {
+			t.Fatalf("same-clock-distance outside write MUST pick ack-today over wrong-distance literal ack-tomorrow, got=%q", string(gotBytes))
+		}
+	})
+
+	// Outside-test CQL INSERT write MUST NOT match an unrelated
+	// non-CQL binary recording via opaque binary_frame_diff fallback.
+	t.Run("outside_cql_write_refuses_unrelated_opaque_binary_recording", func(t *testing.T) {
+		unrelatedBin := []byte{0x80, 0x0b, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfe, 0x01, 0x02}
+		mBin := mkBinMock("unowned-unrelated-bin", unrelatedBin, []byte("wrong-bin-ack"), models.LifetimeSession, false, recAt)
+
+		q := "INSERT INTO orders (id, status) VALUES ('ord-1', 'PAID')"
+		cqlBody := make([]byte, 4+len(q)+3)
+		cqlBody[0] = byte(len(q) >> 24)
+		cqlBody[1] = byte(len(q) >> 16)
+		cqlBody[2] = byte(len(q) >> 8)
+		cqlBody[3] = byte(len(q))
+		copy(cqlBody[4:], q)
+		cqlBody[4+len(q)] = 0x00
+		cqlBody[4+len(q)+1] = 0x01
+		cqlBody[4+len(q)+2] = 0x00
+		cqlFrame := make([]byte, 9+len(cqlBody))
+		cqlFrame[0] = 0x04 // CQL v4 request
+		cqlFrame[4] = 0x07 // QUERY
+		cqlFrame[5] = byte(len(cqlBody) >> 24)
+		cqlFrame[6] = byte(len(cqlBody) >> 16)
+		cqlFrame[7] = byte(len(cqlBody) >> 8)
+		cqlFrame[8] = byte(len(cqlBody))
+		copy(cqlFrame[9:], cqlBody)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SetMocksWithWindow(nil, []*models.Mock{mBin}, models.BaseTime, recAt.Add(2*time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, []string{mBin.Name})
+
+		if ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{cqlFrame}, mm); err == nil && ok {
+			t.Fatalf("outside CQL INSERT MUST NOT match unrelated opaque binary recording, got resp=%v", resp)
+		}
+	})
+}

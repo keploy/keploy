@@ -1466,84 +1466,20 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 			emptyReply: emptyReply,
 		})
 	}
-	for _, m := range ownMocks {
-		addCand(m, false, false)
-	}
-	for _, m := range bgMocks {
-		addCand(m, true, false)
-	}
-	if allLiveNoReply && mockDb != nil {
-		root := unwrapGenericRootDB(mockDb)
-		usedWhole := false
-		if whole, err := integrations.RangeAllRecordedSet(root, func(_ string, load func() (*models.Mock, error)) bool {
-			m, lerr := load()
-			if lerr != nil || m == nil || m.Kind != models.GENERIC {
-				return true
-			}
-			addCand(m, false, true)
-			return len(cands) < 128
-		}); err == nil && whole {
-			usedWhole = true
-		}
-		if !usedWhole {
-			if rbr, okRBR := root.(integrations.RecordedBeforeReader); okRBR {
-				_ = rbr.RangeRecordedBefore(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), func(m *models.Mock) bool {
-					if m != nil && m.Kind == models.GENERIC {
-						addCand(m, false, true)
-					}
-					return len(cands) < 128
-				})
-			}
-		}
-	}
-	if len(cands) == 0 {
-		return amqpNoReplyNotApplicable, nil
-	}
-
 	prefix := "mqtt:"
 	protoLabel := "mqtt"
 	if protoKind == 2 {
 		prefix = "stomp:"
 		protoLabel = "stomp"
 	}
-	candShared := func(c joinedCand) bool {
-		// Joined no-reply MQTT/STOMP recordings may span multiple tests in one
-		// batched recording ([P1,P2,P3,PINGREQ] -> PINGRESP), so share their
-		// claim bitmap across the staged set so Test 1's claim is visible to
-		// Tests 2 and 3 (each recorded publish claimed at most once). Single-
-		// unit own mocks stay scoped to the open test.
-		return c.inBg || c.crossTest || (c.emptyReply && len(c.units) >= 2)
-	}
-	candUnitKey := func(c joinedCand) string {
-		return amqpUnitMapKey(scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c))
-	}
-	candUsed := func(c joinedCand) []bool {
-		return echo.getAMQPUnitUsed(echoEpoch, scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c), len(c.units))
-	}
-
-	// anyCandHasTarget reports whether any joined candidate unit (consumed or
-	// unconsumed) carried liveTarget so an unrelated joined mock elsewhere in
-	// the set can never swallow a changed topic/destination as exhausted.
-	anyCandHasTarget := func(liveTarget string) bool {
-		if liveTarget == "" {
-			return false
-		}
-		for _, c := range cands {
-			for _, ru := range c.units {
-				if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == liveTarget {
-					return true
-				}
-			}
-		}
-		return false
-	}
 
 	// hasUnusedOwnPublish checks ALL unused ownMocks (including 1-unit
 	// publishes not eligible for joined splitting): when targetFilter is
 	// non-empty, checks whether any unused own unit targets targetFilter; when
 	// targetFilter is empty, checks whether ANY unused own MQTT/STOMP publish
-	// exists at all (so an exhausted or unrelated joined mock elsewhere in the
-	// set never swallows a changed topic/destination on an unused own publish).
+	// exists at all (so an exhausted or cross-test joined mock elsewhere in the
+	// set never swallows a changed topic/destination or business regression on
+	// an unused own publish).
 	hasUnusedOwnPublish := func(targetFilter string) bool {
 		for _, m := range ownMocks {
 			if m == nil || len(m.Spec.GenericRequests) == 0 {
@@ -1583,6 +1519,73 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		}
 		return false
 	}
+
+	for _, m := range ownMocks {
+		addCand(m, false, false)
+	}
+	for _, m := range bgMocks {
+		addCand(m, true, false)
+	}
+	if allLiveNoReply && mockDb != nil && !hasUnusedOwnPublish("") {
+		root := unwrapGenericRootDB(mockDb)
+		usedWhole := false
+		if whole, err := integrations.RangeAllRecordedSet(root, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lerr := load()
+			if lerr != nil || m == nil || m.Kind != models.GENERIC {
+				return true
+			}
+			addCand(m, false, true)
+			return len(cands) < 128
+		}); err == nil && whole {
+			usedWhole = true
+		}
+		if !usedWhole {
+			if rbr, okRBR := root.(integrations.RecordedBeforeReader); okRBR {
+				_ = rbr.RangeRecordedBefore(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), func(m *models.Mock) bool {
+					if m != nil && m.Kind == models.GENERIC {
+						addCand(m, false, true)
+					}
+					return len(cands) < 128
+				})
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return amqpNoReplyNotApplicable, nil
+	}
+
+	candShared := func(c joinedCand) bool {
+		// Joined no-reply MQTT/STOMP recordings may span multiple tests in one
+		// batched recording ([P1,P2,P3,PINGREQ] -> PINGRESP), so share their
+		// claim bitmap across the staged set so Test 1's claim is visible to
+		// Tests 2 and 3 (each recorded publish claimed at most once). Single-
+		// unit own mocks stay scoped to the open test.
+		return c.inBg || c.crossTest || (c.emptyReply && len(c.units) >= 2)
+	}
+	candUnitKey := func(c joinedCand) string {
+		return amqpUnitMapKey(scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c))
+	}
+	candUsed := func(c joinedCand) []bool {
+		return echo.getAMQPUnitUsed(echoEpoch, scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c), len(c.units))
+	}
+
+	// anyCandHasTarget reports whether any joined candidate unit (consumed or
+	// unconsumed) carried liveTarget so an unrelated joined mock elsewhere in
+	// the set can never swallow a changed topic/destination as exhausted.
+	anyCandHasTarget := func(liveTarget string) bool {
+		if liveTarget == "" {
+			return false
+		}
+		for _, c := range cands {
+			for _, ru := range c.units {
+				if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == liveTarget {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	allLiveTargetsInCands := func() bool {
 		for _, lu := range liveUnits {
 			_, lt, okT := extractStrictWriteTarget(lu)
