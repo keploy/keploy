@@ -1063,37 +1063,9 @@ func (h *HTTP) strictClockDistanceOverrideFits(
 	}
 	eqOwn := own != nil && own(eq)
 
-	eqIdx := -1
-	for idx, pm := range pool {
-		if pm == eq {
-			eqIdx = idx
-			break
-		}
-	}
-	scanLimit := len(pool)
-	if !eqServedInReplay && eqIdx >= 0 {
-		// Date Rule V3: when the literal equal recording is still unserved and
-		// record and replay share the same zone offset (without a local-day
-		// rollover inside the same UTC day), only an unserved same-clock-distance
-		// recording standing EARLIER in recorded order can win ahead of it.
-		// Across different zone offsets or when a new local day began inside
-		// the same UTC day, scan the full pool so a later exact-distance
-		// recording overrides a stale equal date.
-		_, recOff := eqRecAt.Zone()
-		_, nowOff := now.Zone()
-		utcDayEq := eqRecAt.UTC().YearDay() == now.UTC().YearDay() && eqRecAt.UTC().Year() == now.UTC().Year()
-		locDayEq := eqRecAt.YearDay() == now.YearDay() && eqRecAt.Year() == now.Year()
-		if recOff == nowOff && !(utcDayEq && !locDayEq) {
-			scanLimit = eqIdx
-		}
-	}
-	if scanLimit == 0 {
-		return nil, nil, false, nil
-	}
-
 	var exactClockCands []dynamicMatchCandidate
 	var fallbackClockCands []dynamicMatchCandidate
-	for i := 0; i < scanLimit; i++ {
+	for i := 0; i < len(pool); i++ {
 		m := pool[i]
 		if i&63 == 0 && ctx.Err() != nil {
 			return nil, nil, false, ctx.Err()

@@ -2103,7 +2103,7 @@ func isSensitiveQueryHintParam(param string) bool {
 		"password", "passwd", "pwd", "key", "session", "session_id", "sessionid", "jwt":
 		return true
 	}
-	return strings.Contains(lp, "secret") || strings.Contains(lp, "password") || strings.Contains(lp, "passwd") || strings.Contains(lp, "api_key") || strings.Contains(lp, "apikey")
+	return mismatch.IsSensitiveKey(lp) || strings.Contains(lp, "secret") || strings.Contains(lp, "password") || strings.Contains(lp, "passwd") || strings.Contains(lp, "api_key") || strings.Contains(lp, "apikey")
 }
 
 func strictQueryMarkHint(r *models.MockMismatchReport, phase string, request *http.Request, closest *models.Mock, diffs []models.MockFieldDiff) string {

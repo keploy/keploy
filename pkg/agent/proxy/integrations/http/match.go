@@ -7631,6 +7631,9 @@ func (h *HTTP) filterOutsideChangedWriteCandidates(
 		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
 			continue
 		}
+		if !sameDestination(live, recordedDestination(m)) {
+			continue
+		}
 		if !outsideWriteWHOHeadersEqual(input, m, n) {
 			continue
 		}
@@ -7859,6 +7862,9 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 			continue
 		}
 		if !outsideMockBelongsToNoTest(m, owner, pools, windows) {
+			continue
+		}
+		if !sameDestination(live, recordedDestination(m)) {
 			continue
 		}
 		if !outsideWriteWHOHeadersEqual(input, m, n) {

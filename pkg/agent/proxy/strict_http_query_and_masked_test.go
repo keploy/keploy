@@ -446,6 +446,26 @@ func TestStrictHTTP_OutsideTestChangedWriteOnlyFromUnusedUnowned(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("different_destination_host_refused", func(t *testing.T) {
+		mAnalytics := makeDynHTTPMock("outside-analytics", http.MethodPost, "analytics.local", "/v1/events", "application/json",
+			`{"seq":1,"kind":"metric"}`, `{"host":"analytics"}`, t0.Add(3*time.Second))
+		mAnalytics.TestModeInfo.Lifetime = models.LifetimeSession
+		mAnalytics.TestModeInfo.LifetimeDerived = true
+		mm := NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SetMocksWithWindow(nil, []*models.Mock{mAnalytics}, models.BaseTime, testEnd.Add(time.Hour))
+
+		h := httpint.New(zap.NewNop())
+		st, body := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "billing.local", "/v1/events", "application/json",
+			`{"seq":2,"kind":"metric"}`, nil)
+		if st != http.StatusBadGateway {
+			t.Fatalf("outside changed write to billing.local must not consume analytics.local recording: status=%d body=%q", st, body)
+		}
+	})
 }
 
 func TestStrictHTTP_OutsideTestChangedWriteReceiptCondition(t *testing.T) {
