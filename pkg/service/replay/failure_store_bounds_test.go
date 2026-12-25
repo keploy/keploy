@@ -72,10 +72,6 @@ func TestMismatchBuilderToFailureStoreMissStorm(t *testing.T) {
 	if len(got) != totalMisses {
 		t.Fatalf("retained rows = %d, want all %d rows (must never drop rows)", len(got), totalMisses)
 	}
-	if store.DroppedFailures() != 0 || store.DroppedUnmatchedCalls() != 0 || store.DroppedMappingCount() != 0 {
-		t.Fatalf("expected 0 dropped rows, got failures=%d unmatched=%d mapping=%d",
-			store.DroppedFailures(), store.DroppedUnmatchedCalls(), store.DroppedMappingCount())
-	}
 	if store.FailureBytes() > defaultMaxFailureBytes {
 		t.Fatalf("retained rendered bytes %d exceeds byte budget %d", store.FailureBytes(), defaultMaxFailureBytes)
 	}
@@ -191,9 +187,8 @@ func TestFailureStoreDNSMissesDoNotUseBudgetOrPrintOnPassingRun(t *testing.T) {
 	if store.FailureBytes() != 0 {
 		t.Fatalf("DNS misses consumed rendered budget: FailureBytes=%d, want 0", store.FailureBytes())
 	}
-	if store.DroppedRenderedRequests() != 0 || store.DroppedUnmatchedCalls() != 0 {
-		t.Fatalf("DNS misses incremented dropped counters: rendered=%d unmatched=%d",
-			store.DroppedRenderedRequests(), store.DroppedUnmatchedCalls())
+	if store.DroppedRenderedRequests() != 0 {
+		t.Fatalf("DNS misses incremented DroppedRenderedRequests: %d", store.DroppedRenderedRequests())
 	}
 
 	core, logs := observer.New(zapcore.InfoLevel)
@@ -275,8 +270,8 @@ func TestFailureStoreLargeRenderedRequestDoesNotMutateReport(t *testing.T) {
 	}
 }
 
-func TestUnmadeCallsBoundedAndDeterministic(t *testing.T) {
-	store := NewBoundedTestFailureStore(100, 1<<20, 5, 1<<20)
+func TestUnmadeCallsRetainedDeterministicAndPrunable(t *testing.T) {
+	store := NewTestFailureStore()
 	makeRow := func(setID, tcID, mockName string) TestFailure {
 		return TestFailure{
 			TestSetID:     setID,
@@ -299,11 +294,8 @@ func TestUnmadeCallsBoundedAndDeterministic(t *testing.T) {
 	}
 
 	got := store.GetUnmadeOutgoingCalls()
-	if len(got) != 5 {
-		t.Fatalf("retained unmade calls = %d, want 5", len(got))
-	}
-	if dropped := store.DroppedUnmadeOutgoingCalls(); dropped != 19 {
-		t.Fatalf("DroppedUnmadeOutgoingCalls = %d, want 19", dropped)
+	if len(got) != 24 {
+		t.Fatalf("retained unmade calls = %d, want 24", len(got))
 	}
 	for i := 1; i < len(got); i++ {
 		if got[i-1].TestSetID > got[i].TestSetID ||
@@ -312,39 +304,154 @@ func TestUnmadeCallsBoundedAndDeterministic(t *testing.T) {
 				i, got[i].TestSetID, got[i].TestID, got[i-1].TestSetID, got[i-1].TestID)
 		}
 	}
-	store.mu.Lock()
-	droppedKeysLen := len(store.unmadeDroppedByKey)
-	store.mu.Unlock()
-	if droppedKeysLen > 5 {
-		t.Fatalf("unmadeDroppedByKey grew to %d keys, want <= 5", droppedKeysLen)
-	}
-
-	var buf bytes.Buffer
-	store.PrintOutgoingDiffTable(&buf, got)
-	want := "(19 additional unmade outgoing call(s) omitted due to in-memory store limit)"
-	if !strings.Contains(buf.String(), want) {
-		t.Fatalf("PrintOutgoingDiffTable missing %q:\n%s", want, buf.String())
-	}
 
 	firstKey := got[0].TestID
 	store.SetUnmadeOutgoingCalls("set-0", firstKey, nil)
-	if len(store.GetUnmadeOutgoingCalls()) >= 5 {
-		t.Fatalf("expected clearing %s to reduce retained count below 5", firstKey)
+	afterClear := store.GetUnmadeOutgoingCalls()
+	if len(afterClear) != 22 {
+		t.Fatalf("expected clearing %s to leave 22 rows, got %d", firstKey, len(afterClear))
 	}
 
-	beforeDrop := store.DroppedUnmadeOutgoingCalls()
-	remaining := store.GetUnmadeOutgoingCalls()
-	if len(remaining) == 0 {
-		t.Fatal("expected remaining unmade rows")
-	}
 	consumed := map[string]models.MockState{
-		remaining[0].MismatchReport.ClosestMock: {Name: remaining[0].MismatchReport.ClosestMock},
+		afterClear[0].MismatchReport.ClosestMock: {Name: afterClear[0].MismatchReport.ClosestMock},
 	}
 	store.PruneConsumedUnmadeOutgoingCalls("set-0", consumed)
-	if len(store.GetUnmadeOutgoingCalls()) != len(remaining)-1 {
-		t.Fatalf("expected prune to remove 1 row, got %d want %d", len(store.GetUnmadeOutgoingCalls()), len(remaining)-1)
+	if len(store.GetUnmadeOutgoingCalls()) != 21 {
+		t.Fatalf("expected prune to remove 1 row, got %d want 21", len(store.GetUnmadeOutgoingCalls()))
 	}
-	if store.DroppedUnmadeOutgoingCalls() != beforeDrop {
-		t.Fatalf("prune altered dropped count: got %d want %d", store.DroppedUnmadeOutgoingCalls(), beforeDrop)
+}
+
+// TestUnmadeCalls_AppendSetNilAppendGetNoPanic verifies the multi-attempt
+// sequence AppendUnmadeOutgoingCalls -> SetUnmadeOutgoingCalls(nil) ->
+// AppendUnmadeOutgoingCalls -> GetUnmadeOutgoingCalls never panics and returns
+// exact deterministic rows.
+func TestUnmadeCalls_AppendSetNilAppendGetNoPanic(t *testing.T) {
+	store := NewTestFailureStore()
+	rowA := TestFailure{
+		TestSetID:     "set-0",
+		TestID:        "test-1",
+		FailureReason: unmadeCallReason,
+		MismatchReport: &models.MockMismatchReport{
+			Protocol:      "HTTP",
+			ActualSummary: "POST /shared/a",
+			ClosestMock:   "mock-shared-a",
+		},
+	}
+	rowB := TestFailure{
+		TestSetID:     "set-0",
+		TestID:        "test-1",
+		FailureReason: unmadeCallReason,
+		MismatchReport: &models.MockMismatchReport{
+			Protocol:      "HTTP",
+			ActualSummary: "POST /shared/b",
+			ClosestMock:   "mock-shared-b",
+		},
+	}
+
+	store.AppendUnmadeOutgoingCalls("set-0", "test-1", []TestFailure{rowA})
+	store.SetUnmadeOutgoingCalls("set-0", "test-1", nil)
+	store.AppendUnmadeOutgoingCalls("set-0", "test-1", []TestFailure{rowA})
+
+	got := store.GetUnmadeOutgoingCalls()
+	if len(got) != 1 || got[0].MismatchReport.ClosestMock != "mock-shared-a" {
+		t.Fatalf("after Append/Set(nil)/Append/Get got %+v, want [mock-shared-a]", got)
+	}
+
+	// Verify Set + Append + Prune + Get preserves non-consumed rows cleanly.
+	store.SetUnmadeOutgoingCalls("set-0", "test-1", []TestFailure{rowA})
+	store.AppendUnmadeOutgoingCalls("set-0", "test-1", []TestFailure{rowB})
+	store.PruneConsumedUnmadeOutgoingCalls("set-0", map[string]models.MockState{
+		"mock-shared-a": {Name: "mock-shared-a"},
+	})
+	got = store.GetUnmadeOutgoingCalls()
+	if len(got) != 1 || got[0].MismatchReport.ClosestMock != "mock-shared-b" {
+		t.Fatalf("after Set/Append/Prune/Get got %+v, want [mock-shared-b]", got)
+	}
+}
+
+// TestPrintFailuresTableRowsReportsOmittedRequestDiffs verifies that when
+// failed-test rows had their rendered requests elided by the console budget,
+// PrintFailuresTableRows prints one summary line with the exact omitted count
+// for the printed rows, and prints no such line when none of the printed rows
+// were elided.
+func TestPrintFailuresTableRowsReportsOmittedRequestDiffs(t *testing.T) {
+	store := NewBoundedTestFailureStore(2, 1<<20)
+	for i := 0; i < 5; i++ {
+		store.AddUnmatchedCallForTest("test-set-0", fmt.Sprintf("test-%d", i), models.UnmatchedCall{
+			Protocol:       "HTTP",
+			ActualSummary:  fmt.Sprintf("POST /items/%d", i),
+			ClosestMock:    fmt.Sprintf("mock-%d", i),
+			ClosestMockReq: "POST /items\n\n{\"v\":1}",
+			ReceivedReq:    "POST /items\n\n{\"v\":2}",
+		})
+	}
+	if store.DroppedRenderedRequests() != 3 {
+		t.Fatalf("DroppedRenderedRequests = %d, want 3", store.DroppedRenderedRequests())
+	}
+
+	allRows := store.GetFailures()
+	var withOmitted bytes.Buffer
+	store.PrintFailuresTableRows(&withOmitted, allRows)
+	wantLine := "... (3 additional request diff(s) omitted due to in-memory console limit)"
+	if !strings.Contains(withOmitted.String(), wantLine) {
+		t.Fatalf("PrintFailuresTableRows missing %q:\n%s", wantLine, withOmitted.String())
+	}
+
+	// Printing only the first two non-elided rows must not claim omitted diffs.
+	var withoutOmitted bytes.Buffer
+	store.PrintFailuresTableRows(&withoutOmitted, allRows[:2])
+	if strings.Contains(withoutOmitted.String(), "omitted due to in-memory console limit") {
+		t.Fatalf("PrintFailuresTableRows printed omitted line for non-elided rows:\n%s", withoutOmitted.String())
+	}
+}
+
+// TestUnmadeCalls_3000PassingTestsLateKafkaProduceNoFalseWarning verifies that
+// 3,000 passing tests, each with one recorded Kafka Produce sent only after
+// the test response (so all 3,000 mocks are pruned as consumed at end of set),
+// emit ZERO warnings and ZERO console diff output.
+func TestUnmadeCalls_3000PassingTestsLateKafkaProduceNoFalseWarning(t *testing.T) {
+	store := NewTestFailureStore()
+	passedIDs := make([]string, 0, 3000)
+	consumed := make(map[string]models.MockState, 3000)
+	for i := 0; i < 3000; i++ {
+		tcID := fmt.Sprintf("test-%04d", i)
+		mockName := fmt.Sprintf("mock-kafka-produce-%04d", i)
+		passedIDs = append(passedIDs, tcID)
+		consumed[mockName] = models.MockState{Name: mockName}
+		store.SetUnmadeOutgoingCalls("test-set-0", tcID, []TestFailure{{
+			TestSetID:     "test-set-0",
+			TestID:        tcID,
+			FailureReason: unmadeCallReason,
+			MismatchReport: &models.MockMismatchReport{
+				Protocol:      "KAFKA",
+				ActualSummary: "Produce events",
+				Destination:   "kafka.internal:9092",
+				ClosestMock:   mockName,
+			},
+		}})
+	}
+
+	store.PruneConsumedUnmadeOutgoingCalls("test-set-0", consumed)
+	if got := store.GetUnmadeOutgoingCalls(); len(got) != 0 {
+		t.Fatalf("expected 0 unmade rows after pruning all 3000 consumed mocks, got %d", len(got))
+	}
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	var console bytes.Buffer
+	r := &Replayer{
+		logger:               zap.New(core),
+		config:               &config.Config{},
+		console:              &console,
+		mockMismatchFailures: store,
+		passedTCsBySetID:     map[string][]string{"test-set-0": passedIDs},
+		failedTCsBySetID:     map[string][]string{},
+	}
+	r.emitRunMismatches(true, 0)
+
+	if logs.Len() != 0 {
+		t.Fatalf("passing run with 3000 late-consumed Kafka produces logged %d warning(s): %v", logs.Len(), logs.All())
+	}
+	if console.Len() != 0 {
+		t.Fatalf("passing run with 3000 late-consumed Kafka produces printed console output:\n%s", console.String())
 	}
 }
