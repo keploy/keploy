@@ -2,9 +2,12 @@ package dynamicval
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"slices"
 	"strings"
@@ -102,32 +105,45 @@ func isCompactCalNearClock(s string, clock time.Time) bool {
 // sequence counters (1, 2, ...) and untimed negative order sentinels.
 const minRecordedOrderNano int64 = 946684800_000_000_000
 
+type inboundPairEdge struct {
+	from [32]byte
+	to   [32]byte
+}
+
 type KnownSet struct {
 	// Mutable build-time tables (guarded by mu; cleared on Freeze to release
 	// map overhead). Once frozen is stored true, all read methods take the
 	// lock-free fast path over the immutable sorted []uint64 slices.
-	mu             sync.RWMutex
-	flags          map[uint64]uint8
-	firstMockHash  map[uint64]uint64
-	tokenEndpoints map[uint64]uint64
-	firstReqOrder  map[uint64]int64
-	firstRespOrder map[uint64]respTimeSpan
-	compactCal     map[uint64]compactCalToken
-	answerDates    map[uint64]struct{}
-	reqDates       map[uint64]struct{}
-	recordedAt     time.Time
-	mergeSeq       int64
+	mu                sync.RWMutex
+	flags             map[uint64]uint8
+	firstMockHash     map[uint64]uint64
+	tokenEndpoints    map[uint64]uint64
+	firstReqOrder     map[uint64]int64
+	firstRespOrder    map[uint64]respTimeSpan
+	compactCal        map[uint64]compactCalToken
+	answerDates       map[uint64]struct{}
+	reqDates          map[uint64]struct{}
+	inboundPairs      map[[32]byte]struct{}
+	inboundFieldPairs map[[32]byte]struct{}
+	inboundByRec      map[[32]byte][][32]byte
+	inboundByLive     map[[32]byte][][32]byte
+	recordedAt        time.Time
+	mergeSeq          int64
 
 	// Immutable post-Freeze tables: sorted []uint64 (8 bytes/entry, noscan).
-	frozen           atomic.Bool
-	outsideHashes    []uint64
-	recordHashes     []uint64
-	sharedHashes     []uint64
-	answerDateHashes []uint64
-	tokenKeys        []uint64
-	tokenVals        []uint64
-	respStartKeys    []uint64
-	respStartNanos   []int64
+	frozen                  atomic.Bool
+	outsideHashes           []uint64
+	recordHashes            []uint64
+	sharedHashes            []uint64
+	answerDateHashes        []uint64
+	tokenKeys               []uint64
+	tokenVals               []uint64
+	respStartKeys           []uint64
+	respStartNanos          []int64
+	frozenInboundPairs      [][32]byte
+	frozenInboundFieldPairs [][32]byte
+	frozenInboundByRec      []inboundPairEdge
+	frozenInboundByLive     []inboundPairEdge
 }
 
 // NewKnownSet returns an empty mutable KnownSet.
@@ -195,6 +211,10 @@ func (s *KnownSet) Reset() {
 	clear(s.compactCal)
 	clear(s.answerDates)
 	clear(s.reqDates)
+	clear(s.inboundPairs)
+	clear(s.inboundFieldPairs)
+	clear(s.inboundByRec)
+	clear(s.inboundByLive)
 	s.recordedAt = time.Time{}
 	s.mergeSeq = 0
 	s.mu.Unlock()
@@ -517,6 +537,50 @@ func (s *KnownSet) Freeze() {
 		}
 	}
 
+	var frozenPairs [][32]byte
+	if len(s.inboundPairs) > 0 {
+		frozenPairs = make([][32]byte, 0, len(s.inboundPairs))
+		for d := range s.inboundPairs {
+			frozenPairs = append(frozenPairs, d)
+		}
+		slices.SortFunc(frozenPairs, func(a, b [32]byte) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+
+	var frozenFieldPairs [][32]byte
+	if len(s.inboundFieldPairs) > 0 {
+		frozenFieldPairs = make([][32]byte, 0, len(s.inboundFieldPairs))
+		for d := range s.inboundFieldPairs {
+			frozenFieldPairs = append(frozenFieldPairs, d)
+		}
+		slices.SortFunc(frozenFieldPairs, func(a, b [32]byte) int {
+			return bytes.Compare(a[:], b[:])
+		})
+	}
+
+	var frozenByRec []inboundPairEdge
+	if len(s.inboundByRec) > 0 {
+		for k, vals := range s.inboundByRec {
+			for _, v := range vals {
+				frozenByRec = append(frozenByRec, inboundPairEdge{from: k, to: v})
+			}
+		}
+		slices.SortFunc(frozenByRec, compareInboundPairEdge)
+		frozenByRec = dedupSortedInboundPairEdges(frozenByRec)
+	}
+
+	var frozenByLive []inboundPairEdge
+	if len(s.inboundByLive) > 0 {
+		for k, vals := range s.inboundByLive {
+			for _, v := range vals {
+				frozenByLive = append(frozenByLive, inboundPairEdge{from: k, to: v})
+			}
+		}
+		slices.SortFunc(frozenByLive, compareInboundPairEdge)
+		frozenByLive = dedupSortedInboundPairEdges(frozenByLive)
+	}
+
 	// Release mutable build maps before sorting so peak memory stays lean.
 	s.flags = nil
 	s.firstMockHash = nil
@@ -526,6 +590,10 @@ func (s *KnownSet) Freeze() {
 	s.compactCal = nil
 	s.answerDates = nil
 	s.reqDates = nil
+	s.inboundPairs = nil
+	s.inboundFieldPairs = nil
+	s.inboundByRec = nil
+	s.inboundByLive = nil
 	s.recordedAt = time.Time{}
 
 	slices.Sort(outside)
@@ -536,6 +604,10 @@ func (s *KnownSet) Freeze() {
 	s.recordHashes = recorded
 	s.sharedHashes = shared
 	s.answerDateHashes = answerDates
+	s.frozenInboundPairs = frozenPairs
+	s.frozenInboundFieldPairs = frozenFieldPairs
+	s.frozenInboundByRec = frozenByRec
+	s.frozenInboundByLive = frozenByLive
 	s.frozen.Store(true)
 }
 
@@ -593,6 +665,593 @@ func (s *KnownSet) Add(v string) {
 // AddInbound marks v as originating from the open test's inbound request.
 func (s *KnownSet) AddInbound(v string) {
 	s.addBit(v, originBitOutside|originBitInbound)
+}
+
+func compareInboundPairEdge(a, b inboundPairEdge) int {
+	if c := bytes.Compare(a.from[:], b.from[:]); c != 0 {
+		return c
+	}
+	return bytes.Compare(a.to[:], b.to[:])
+}
+
+func dedupSortedInboundPairEdges(edges []inboundPairEdge) []inboundPairEdge {
+	if len(edges) <= 1 {
+		return edges
+	}
+	out := edges[:1]
+	for i := 1; i < len(edges); i++ {
+		if edges[i] != out[len(out)-1] {
+			out = append(out, edges[i])
+		}
+	}
+	return out
+}
+
+func appendUniqueSHA256(dst [][32]byte, v [32]byte) [][32]byte {
+	for _, existing := range dst {
+		if existing == v {
+			return dst
+		}
+	}
+	return append(dst, v)
+}
+
+func lookupSortedInboundEdges(sorted []inboundPairEdge, key [32]byte, out [][32]byte) [][32]byte {
+	idx, _ := slices.BinarySearchFunc(sorted, key, func(e inboundPairEdge, k [32]byte) int {
+		return bytes.Compare(e.from[:], k[:])
+	})
+	for i := idx; i < len(sorted) && sorted[i].from == key; i++ {
+		out = appendUniqueSHA256(out, sorted[i].to)
+	}
+	return out
+}
+
+// AddInboundPair records a directed (recorded, sent) pair from the open test's
+// templatized inbound request using SHA-256 digests only (zero plaintext kept).
+// Equal, empty, or oversized (> MaxJWTLen) values are ignored.
+func (s *KnownSet) AddInboundPair(rec, sent string) {
+	if s == nil || s.frozen.Load() || len(rec) > MaxJWTLen || len(sent) > MaxJWTLen {
+		return
+	}
+	primary, canon, hasCanon, ok := hashInboundPair(rec, sent)
+	if !ok {
+		return
+	}
+	rH, rCanon, rHasCanon, okR := hashInboundToken(rec)
+	lH, lCanon, lHasCanon, okL := hashInboundToken(sent)
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.inboundPairs == nil {
+			s.inboundPairs = make(map[[32]byte]struct{}, 4)
+		}
+		s.inboundPairs[primary] = struct{}{}
+		if hasCanon {
+			s.inboundPairs[canon] = struct{}{}
+		}
+		if okR && okL {
+			if s.inboundByRec == nil {
+				s.inboundByRec = make(map[[32]byte][][32]byte, 4)
+				s.inboundByLive = make(map[[32]byte][][32]byte, 4)
+			}
+			s.inboundByRec[rH] = appendUniqueSHA256(s.inboundByRec[rH], lH)
+			s.inboundByLive[lH] = appendUniqueSHA256(s.inboundByLive[lH], rH)
+			if rHasCanon && lHasCanon {
+				s.inboundByRec[rCanon] = appendUniqueSHA256(s.inboundByRec[rCanon], lCanon)
+				s.inboundByLive[lCanon] = appendUniqueSHA256(s.inboundByLive[lCanon], rCanon)
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
+func normalizeInboundFieldName(fieldName string) string {
+	leaf := leafFieldName(fieldName)
+	if leaf == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(leaf, ':'); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	leaf = strings.TrimSpace(leaf)
+	if len(leaf) >= 2 && ((leaf[0] == '"' && leaf[len(leaf)-1] == '"') ||
+		(leaf[0] == '\'' && leaf[len(leaf)-1] == '\'') ||
+		(leaf[0] == '`' && leaf[len(leaf)-1] == '`')) {
+		leaf = strings.TrimSpace(leaf[1 : len(leaf)-1])
+	}
+	if len(leaf) > 128 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(leaf))
+	for i := 0; i < len(leaf); i++ {
+		c := leaf[i]
+		if c == '_' || c == '-' {
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func hashInboundFieldPair(normField, rec, sent string) (primary [32]byte, canon [32]byte, hasCanon bool, ok bool) {
+	if normField == "" || len(rec) > MaxJWTLen || len(sent) > MaxJWTLen {
+		return primary, canon, false, false
+	}
+	r := trimASCIIWhitespace(rec)
+	l := trimASCIIWhitespace(sent)
+	if r == "" || l == "" || asciiEqualFold(r, l) {
+		return primary, canon, false, false
+	}
+	hashTriple := func(f, a, b string) [32]byte {
+		h := sha256.New()
+		var lenBuf [16]byte
+		binary.BigEndian.PutUint64(lenBuf[:8], uint64(len(f)))
+		binary.BigEndian.PutUint64(lenBuf[8:16], uint64(len(a)))
+		_, _ = h.Write(lenBuf[:])
+		writeASCIIFolded(h, f)
+		writeASCIIFolded(h, a)
+		writeASCIIFolded(h, b)
+		var out [32]byte
+		h.Sum(out[:0])
+		return out
+	}
+	primary = hashTriple(normField, r, l)
+	if cr, ok1 := canonicalUUID32Lower(r); ok1 {
+		if cl, ok2 := canonicalUUID32Lower(l); ok2 && cr != cl {
+			canon = hashTriple(normField, string(cr[:]), string(cl[:]))
+			if canon != primary {
+				hasCanon = true
+			}
+		}
+	}
+	return primary, canon, hasCanon, true
+}
+
+// AddInboundFieldPair records a directed (recorded, sent) inbound pair
+// together with a hash-only binding to the field name it came from (zero
+// plaintext kept).
+func (s *KnownSet) AddInboundFieldPair(fieldName, rec, sent string) {
+	if s == nil || s.frozen.Load() || len(rec) > MaxJWTLen || len(sent) > MaxJWTLen {
+		return
+	}
+	s.AddInboundPair(rec, sent)
+	normField := normalizeInboundFieldName(fieldName)
+	if normField == "" {
+		return
+	}
+	primary, canon, hasCanon, ok := hashInboundFieldPair(normField, rec, sent)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if !s.frozen.Load() {
+		if s.inboundFieldPairs == nil {
+			s.inboundFieldPairs = make(map[[32]byte]struct{}, 4)
+		}
+		s.inboundFieldPairs[primary] = struct{}{}
+		if hasCanon {
+			s.inboundFieldPairs[canon] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+}
+
+// HasInboundFieldPair reports whether the directed pair (rec, sent) was
+// learned from a field with the same normalized leaf name as fieldName.
+func (s *KnownSet) HasInboundFieldPair(fieldName, rec, sent string) bool {
+	if s == nil || len(rec) > MaxJWTLen || len(sent) > MaxJWTLen {
+		return false
+	}
+	normField := normalizeInboundFieldName(fieldName)
+	if normField == "" {
+		return false
+	}
+	if s.frozen.Load() {
+		if len(s.frozenInboundFieldPairs) == 0 {
+			return false
+		}
+		primary, canon, hasCanon, ok := hashInboundFieldPair(normField, rec, sent)
+		if !ok {
+			return false
+		}
+		if containsSortedSHA256(s.frozenInboundFieldPairs, primary) {
+			return true
+		}
+		return hasCanon && containsSortedSHA256(s.frozenInboundFieldPairs, canon)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if len(s.frozenInboundFieldPairs) == 0 {
+			return false
+		}
+		primary, canon, hasCanon, ok := hashInboundFieldPair(normField, rec, sent)
+		if !ok {
+			return false
+		}
+		if containsSortedSHA256(s.frozenInboundFieldPairs, primary) {
+			return true
+		}
+		return hasCanon && containsSortedSHA256(s.frozenInboundFieldPairs, canon)
+	}
+	if len(s.inboundFieldPairs) == 0 {
+		return false
+	}
+	primary, canon, hasCanon, ok := hashInboundFieldPair(normField, rec, sent)
+	if !ok {
+		return false
+	}
+	if _, exists := s.inboundFieldPairs[primary]; exists {
+		return true
+	}
+	if hasCanon {
+		_, exists := s.inboundFieldPairs[canon]
+		return exists
+	}
+	return false
+}
+
+// LookupInboundLiveHashes returns the SHA-256 digests of all sent/live tokens
+// paired with rec, hashing rec once (O(log P) on a frozen set).
+func (s *KnownSet) LookupInboundLiveHashes(rec string) [][32]byte {
+	if s == nil || len(rec) > MaxJWTLen {
+		return nil
+	}
+	if s.frozen.Load() {
+		if len(s.frozenInboundByRec) == 0 {
+			return nil
+		}
+		h, canon, hasCanon, ok := hashInboundToken(rec)
+		if !ok {
+			return nil
+		}
+		out := lookupSortedInboundEdges(s.frozenInboundByRec, h, nil)
+		if hasCanon {
+			out = lookupSortedInboundEdges(s.frozenInboundByRec, canon, out)
+		}
+		return out
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if len(s.frozenInboundByRec) == 0 {
+			return nil
+		}
+		h, canon, hasCanon, ok := hashInboundToken(rec)
+		if !ok {
+			return nil
+		}
+		out := lookupSortedInboundEdges(s.frozenInboundByRec, h, nil)
+		if hasCanon {
+			out = lookupSortedInboundEdges(s.frozenInboundByRec, canon, out)
+		}
+		return out
+	}
+	if len(s.inboundByRec) == 0 {
+		return nil
+	}
+	h, canon, hasCanon, ok := hashInboundToken(rec)
+	if !ok {
+		return nil
+	}
+	var out [][32]byte
+	for _, v := range s.inboundByRec[h] {
+		out = appendUniqueSHA256(out, v)
+	}
+	if hasCanon {
+		for _, v := range s.inboundByRec[canon] {
+			out = appendUniqueSHA256(out, v)
+		}
+	}
+	return out
+}
+
+// LookupInboundRecHashes returns the SHA-256 digests of all recorded tokens
+// paired with live, hashing live once (O(log P) on a frozen set).
+func (s *KnownSet) LookupInboundRecHashes(live string) [][32]byte {
+	if s == nil || len(live) > MaxJWTLen {
+		return nil
+	}
+	if s.frozen.Load() {
+		if len(s.frozenInboundByLive) == 0 {
+			return nil
+		}
+		h, canon, hasCanon, ok := hashInboundToken(live)
+		if !ok {
+			return nil
+		}
+		out := lookupSortedInboundEdges(s.frozenInboundByLive, h, nil)
+		if hasCanon {
+			out = lookupSortedInboundEdges(s.frozenInboundByLive, canon, out)
+		}
+		return out
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if len(s.frozenInboundByLive) == 0 {
+			return nil
+		}
+		h, canon, hasCanon, ok := hashInboundToken(live)
+		if !ok {
+			return nil
+		}
+		out := lookupSortedInboundEdges(s.frozenInboundByLive, h, nil)
+		if hasCanon {
+			out = lookupSortedInboundEdges(s.frozenInboundByLive, canon, out)
+		}
+		return out
+	}
+	if len(s.inboundByLive) == 0 {
+		return nil
+	}
+	h, canon, hasCanon, ok := hashInboundToken(live)
+	if !ok {
+		return nil
+	}
+	var out [][32]byte
+	for _, v := range s.inboundByLive[h] {
+		out = appendUniqueSHA256(out, v)
+	}
+	if hasCanon {
+		for _, v := range s.inboundByLive[canon] {
+			out = appendUniqueSHA256(out, v)
+		}
+	}
+	return out
+}
+
+// HasInboundPairs reports whether s holds at least one directed inbound pair.
+func (s *KnownSet) HasInboundPairs() bool {
+	if s == nil {
+		return false
+	}
+	if s.frozen.Load() {
+		return len(s.frozenInboundPairs) > 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return len(s.frozenInboundPairs) > 0
+	}
+	return len(s.inboundPairs) > 0
+}
+
+// HasInboundPair reports whether the directed pair (rec, sent) was recorded
+// from the open test's templatized inbound request.
+func (s *KnownSet) HasInboundPair(rec, sent string) bool {
+	if s == nil || len(rec) > MaxJWTLen || len(sent) > MaxJWTLen {
+		return false
+	}
+	if s.frozen.Load() {
+		if len(s.frozenInboundPairs) == 0 {
+			return false
+		}
+		primary, canon, hasCanon, ok := hashInboundPair(rec, sent)
+		if !ok {
+			return false
+		}
+		if containsSortedSHA256(s.frozenInboundPairs, primary) {
+			return true
+		}
+		return hasCanon && containsSortedSHA256(s.frozenInboundPairs, canon)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		if len(s.frozenInboundPairs) == 0 {
+			return false
+		}
+		primary, canon, hasCanon, ok := hashInboundPair(rec, sent)
+		if !ok {
+			return false
+		}
+		if containsSortedSHA256(s.frozenInboundPairs, primary) {
+			return true
+		}
+		return hasCanon && containsSortedSHA256(s.frozenInboundPairs, canon)
+	}
+	if len(s.inboundPairs) == 0 {
+		return false
+	}
+	primary, canon, hasCanon, ok := hashInboundPair(rec, sent)
+	if !ok {
+		return false
+	}
+	if _, exists := s.inboundPairs[primary]; exists {
+		return true
+	}
+	if hasCanon {
+		_, exists := s.inboundPairs[canon]
+		return exists
+	}
+	return false
+}
+
+func containsSortedSHA256(sorted [][32]byte, target [32]byte) bool {
+	_, found := slices.BinarySearchFunc(sorted, target, func(a, b [32]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	return found
+}
+
+func writeASCIIFolded(w io.Writer, s string) {
+	var chunk [256]byte
+	for off := 0; off < len(s); {
+		n := len(s) - off
+		if n > len(chunk) {
+			n = len(chunk)
+		}
+		for i := 0; i < n; i++ {
+			c := s[off+i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			chunk[i] = c
+		}
+		_, _ = w.Write(chunk[:n])
+		off += n
+	}
+}
+
+// sha256PairDigest computes an unambiguous SHA-256 digest of (a, b) with an
+// 8-byte big-endian length prefix for a and ASCII case folding consistent with
+// KnownSet.FromOutside.
+func sha256PairDigest(a, b string) [32]byte {
+	n := 8 + len(a) + len(b)
+	if n <= 512 {
+		var buf [512]byte
+		binary.BigEndian.PutUint64(buf[:8], uint64(len(a)))
+		for i := 0; i < len(a); i++ {
+			c := a[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[8+i] = c
+		}
+		off := 8 + len(a)
+		for i := 0; i < len(b); i++ {
+			c := b[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[off+i] = c
+		}
+		return sha256.Sum256(buf[:n])
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(a)))
+	_, _ = h.Write(lenBuf[:])
+	writeASCIIFolded(h, a)
+	writeASCIIFolded(h, b)
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func canonicalUUID32Lower(s string) ([32]byte, bool) {
+	var out [32]byte
+	switch len(s) {
+	case 36:
+		if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+			return out, false
+		}
+		j := 0
+		for i := 0; i < 36; i++ {
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				continue
+			}
+			c := s[i]
+			if c >= 'A' && c <= 'F' {
+				c += 'a' - 'A'
+			}
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return out, false
+			}
+			out[j] = c
+			j++
+		}
+		return out, true
+	case 32:
+		for i := 0; i < 32; i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'F' {
+				c += 'a' - 'A'
+			}
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return out, false
+			}
+			out[i] = c
+		}
+		return out, true
+	default:
+		return out, false
+	}
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func sha256SingleDigest(a string) [32]byte {
+	if len(a) <= 512 {
+		var buf [512]byte
+		for i := 0; i < len(a); i++ {
+			c := a[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		return sha256.Sum256(buf[:len(a)])
+	}
+	h := sha256.New()
+	writeASCIIFolded(h, a)
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func hashInboundToken(v string) (primary [32]byte, canon [32]byte, hasCanon bool, ok bool) {
+	if len(v) > MaxJWTLen {
+		return primary, canon, false, false
+	}
+	s := trimASCIIWhitespace(v)
+	if s == "" {
+		return primary, canon, false, false
+	}
+	primary = sha256SingleDigest(s)
+	if c, isUUID := canonicalUUID32Lower(s); isUUID {
+		canon = sha256.Sum256(c[:])
+		if canon != primary {
+			hasCanon = true
+		}
+	}
+	return primary, canon, hasCanon, true
+}
+
+func hashInboundPair(rec, sent string) (primary [32]byte, canon [32]byte, hasCanon bool, ok bool) {
+	if len(rec) > MaxJWTLen || len(sent) > MaxJWTLen {
+		return primary, canon, false, false
+	}
+	r := trimASCIIWhitespace(rec)
+	l := trimASCIIWhitespace(sent)
+	if r == "" || l == "" || asciiEqualFold(r, l) {
+		return primary, canon, false, false
+	}
+	primary = sha256PairDigest(r, l)
+	if cr, ok1 := canonicalUUID32Lower(r); ok1 {
+		if cl, ok2 := canonicalUUID32Lower(l); ok2 && cr != cl {
+			var buf [8 + 32 + 32]byte
+			binary.BigEndian.PutUint64(buf[:8], 32)
+			copy(buf[8:40], cr[:])
+			copy(buf[40:72], cl[:])
+			canon = sha256.Sum256(buf[:])
+			if canon != primary {
+				hasCanon = true
+			}
+		}
+	}
+	return primary, canon, hasCanon, true
 }
 
 func (s *KnownSet) addAnswerDate(v string) {
@@ -761,24 +1420,62 @@ func (s *KnownSet) AddRequestScalar(v string) {
 	s.AddRequest(trimmed)
 }
 
-// MergeOutsideFrom merges all FromOutside hashes from other into mutable s
-// without retaining raw strings.
+// MergeOutsideFrom merges all FromOutside hashes and directed inbound pairs
+// from other into mutable s without retaining raw strings.
 func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 	if s == nil || s.frozen.Load() || other == nil {
 		return
 	}
 	var src []uint64
+	var srcPairs [][32]byte
+	var srcFieldPairs [][32]byte
+	var srcByRec []inboundPairEdge
+	var srcByLive []inboundPairEdge
 	if other.frozen.Load() {
 		src = other.outsideHashes
+		srcPairs = other.frozenInboundPairs
+		srcFieldPairs = other.frozenInboundFieldPairs
+		srcByRec = other.frozenInboundByRec
+		srcByLive = other.frozenInboundByLive
 	} else {
 		other.mu.RLock()
 		if other.frozen.Load() {
 			src = other.outsideHashes
+			srcPairs = other.frozenInboundPairs
+			srcFieldPairs = other.frozenInboundFieldPairs
+			srcByRec = other.frozenInboundByRec
+			srcByLive = other.frozenInboundByLive
 		} else {
 			src = make([]uint64, 0, len(other.flags))
 			for h := range other.flags {
 				if other.isHashOutsideMutableLocked(h) {
 					src = append(src, h)
+				}
+			}
+			if len(other.inboundPairs) > 0 {
+				srcPairs = make([][32]byte, 0, len(other.inboundPairs))
+				for d := range other.inboundPairs {
+					srcPairs = append(srcPairs, d)
+				}
+			}
+			if len(other.inboundFieldPairs) > 0 {
+				srcFieldPairs = make([][32]byte, 0, len(other.inboundFieldPairs))
+				for d := range other.inboundFieldPairs {
+					srcFieldPairs = append(srcFieldPairs, d)
+				}
+			}
+			if len(other.inboundByRec) > 0 {
+				for k, vals := range other.inboundByRec {
+					for _, v := range vals {
+						srcByRec = append(srcByRec, inboundPairEdge{from: k, to: v})
+					}
+				}
+			}
+			if len(other.inboundByLive) > 0 {
+				for k, vals := range other.inboundByLive {
+					for _, v := range vals {
+						srcByLive = append(srcByLive, inboundPairEdge{from: k, to: v})
+					}
 				}
 			}
 		}
@@ -791,6 +1488,38 @@ func (s *KnownSet) MergeOutsideFrom(other *KnownSet) {
 		}
 		for _, h := range src {
 			s.flags[h] |= originBitOutside | originBitInbound
+		}
+		if len(srcPairs) > 0 {
+			if s.inboundPairs == nil {
+				s.inboundPairs = make(map[[32]byte]struct{}, len(srcPairs))
+			}
+			for _, d := range srcPairs {
+				s.inboundPairs[d] = struct{}{}
+			}
+		}
+		if len(srcFieldPairs) > 0 {
+			if s.inboundFieldPairs == nil {
+				s.inboundFieldPairs = make(map[[32]byte]struct{}, len(srcFieldPairs))
+			}
+			for _, d := range srcFieldPairs {
+				s.inboundFieldPairs[d] = struct{}{}
+			}
+		}
+		if len(srcByRec) > 0 {
+			if s.inboundByRec == nil {
+				s.inboundByRec = make(map[[32]byte][][32]byte, len(srcByRec))
+			}
+			for _, e := range srcByRec {
+				s.inboundByRec[e.from] = appendUniqueSHA256(s.inboundByRec[e.from], e.to)
+			}
+		}
+		if len(srcByLive) > 0 {
+			if s.inboundByLive == nil {
+				s.inboundByLive = make(map[[32]byte][][32]byte, len(srcByLive))
+			}
+			for _, e := range srcByLive {
+				s.inboundByLive[e.from] = appendUniqueSHA256(s.inboundByLive[e.from], e.to)
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -1512,7 +2241,7 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 
 func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string)) {
 	if len(tok) < 6 {
-		if skipTimestamps && emitSkippedDate != nil && len(tok) >= 3 && (isBareCalendarYear(tok) || isEnglishMonthName(tok)) {
+		if skipTimestamps && emitSkippedDate != nil && len(tok) >= 3 && (isBareCalendarYear(tok) || isEnglishMonthName(tok) || isEnglishWeekdayName(tok)) {
 			emitSkippedDate(tok)
 		}
 		return
@@ -1677,6 +2406,18 @@ func isEnglishMonthName(s string) bool {
 	return false
 }
 
+func isEnglishWeekdayName(s string) bool {
+	if len(s) < 3 || len(s) > 9 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "sun", "mon", "tue", "wed", "thu", "fri", "sat",
+		"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday":
+		return true
+	}
+	return false
+}
+
 func isBareCalendarYear(s string) bool {
 	if len(s) != 4 || !isAllDigits(s) {
 		return false
@@ -1698,7 +2439,7 @@ func isTimestampOrDateToken(tok string) bool {
 	if _, _, _, _, ok := parseYearISOWeek(tok); ok {
 		return true
 	}
-	if isEnglishMonthName(tok) || isBareCalendarYear(tok) {
+	if isEnglishMonthName(tok) || isEnglishWeekdayName(tok) || isBareCalendarYear(tok) {
 		return true
 	}
 	_, fmtKind := parseTimestamp(tok, time.UTC)
