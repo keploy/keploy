@@ -418,10 +418,60 @@ func TestOverlapExactMatch_ForcedOwnershipAndFallbacks(t *testing.T) {
 			t2.Name: {"m3"},
 		}
 		p, byLogical, _ := loadAndPlan(t, "ts-orders-sel", cases, specs, mappings, nil, nil)
-		// Run ONLY t2 (t1 is unselected and never finishes).
+		// B1: When ONLY t2 runs (t1 unselected), t2 gets m3 in Pass 1 AND t1's
+		// forced recording m2 must NOT be exposed in offered(p, t2) at all.
+		candsT2 := offered(p, t2)
+		for _, c := range candsT2 {
+			if c == byLogical["m2"] {
+				t.Fatalf("B1: unselected T1's forced recording %s was exposed in T2's candidates %v", byLogical["m2"], candsT2)
+			}
+		}
 		gotT2 := consumeFirst(p, t2, 1)
 		if len(gotT2) != 1 || gotT2[0] != byLogical["m3"] {
 			t.Fatalf("selected T2 alone got %v; want [%s] (must not steal T1's %s)", gotT2, byLogical["m3"], byLogical["m2"])
+		}
+	})
+
+	// 6b. B2: Partial Step (1) forcing + Step (3) must NOT reverse outer test's
+	// calls. Outer O [0,100ms] cap=2, nested inner I [10,90ms] cap=1, 3 same-shape
+	// calls: m2 (30..31ms) fits O,I (open), m3 (40..41ms) fits O,I (open),
+	// m4 (95..96ms) fits ONLY O (forced to O).
+	t.Run("partial_forced_outer_preserves_inner_first_and_call_order", func(t *testing.T) {
+		outer := tmplCase(1, "shop.test", http.MethodPost, "/outer", nil, `{"id":1}`, recorded(200, nil, "o", nil))
+		inner := tmplCase(2, "shop.test", http.MethodPost, "/inner", nil, `{"id":2}`, recorded(200, nil, "i", nil))
+		outer.HTTPReq.Timestamp, outer.HTTPResp.Timestamp = ms(0), ms(100)
+		inner.HTTPReq.Timestamp, inner.HTTPResp.Timestamp = ms(10), ms(90)
+		cases := []*models.TestCase{outer, inner}
+		specs := []mockSpec{
+			{logical: "m2", sql: insertMark, reqT: ms(30), resT: ms(31)},
+			{logical: "m3", sql: insertMark, reqT: ms(40), resT: ms(41)},
+			{logical: "m4", sql: insertMark, reqT: ms(95), resT: ms(96)},
+		}
+		mappings := map[string][]string{
+			outer.Name: {"m2", "m4"},
+			inner.Name: {"m3"},
+		}
+		// Full run: inner I MUST run before outer O so O never steals I's call
+		// or reverses its own calls.
+		p, byLogical, _ := loadAndPlan(t, "ts-b2-full", cases, specs, mappings, nil, nil)
+		ordered := p.orderOverlapTests(cases)
+		if ordered[0].Name != inner.Name || ordered[1].Name != outer.Name {
+			t.Fatalf("B2 full run order = [%s %s]; want inner-first [%s %s]",
+				ordered[0].Name, ordered[1].Name, inner.Name, outer.Name)
+		}
+		gotI := consumeFirst(p, inner, 1)
+		gotO := consumeFirst(p, outer, 2)
+		if len(gotI) != 1 || len(gotO) != 2 || gotO[1] != byLogical["m4"] {
+			t.Fatalf("B2 full run: inner=%v outer=%v; want outer[1]=%s (later forced call second)", gotI, gotO, byLogical["m4"])
+		}
+
+		// Selected outer O alone: earlier open calls (30ms, 40ms) MUST come
+		// before late forced call m4 (95ms).
+		pAlone, byLogicalAlone, _ := loadAndPlan(t, "ts-b2-alone", cases, specs, mappings, nil, nil)
+		gotOAlone := offered(pAlone, outer)
+		if len(gotOAlone) < 3 || gotOAlone[0] == byLogicalAlone["m4"] {
+			t.Fatalf("B2 selected outer alone offered %v; late forced %s must NOT jump ahead of earlier open calls",
+				gotOAlone, byLogicalAlone["m4"])
 		}
 	})
 
@@ -558,10 +608,209 @@ func TestOverlapExactMatch_ForcedOwnershipAndFallbacks(t *testing.T) {
 		if len(gotT1) != 2 || gotT1[0] != byLogical["m1"] || gotT1[1] != byLogical["m2"] {
 			t.Fatalf("ungrouped T1 got %v; want [%s %s]", gotT1, byLogical["m1"], byLogical["m2"])
 		}
+		// B3 / RetryPassing: running T2 and T1 a second cycle on the same plan
+		// MUST reset consumed state in noteOverlapBegin and return identical lists.
+		gotT2Retry := consumeFirst(p, t2, 1)
+		if len(gotT2Retry) != 1 || gotT2Retry[0] != byLogical["m3"] {
+			t.Fatalf("B3 ungrouped T2 retry cycle got %v; want [%s]", gotT2Retry, byLogical["m3"])
+		}
+		gotT1Retry := consumeFirst(p, t1, 2)
+		if len(gotT1Retry) != 2 || gotT1Retry[0] != byLogical["m1"] || gotT1Retry[1] != byLogical["m2"] {
+			t.Fatalf("B3 ungrouped T1 retry cycle got %v; want [%s %s]", gotT1Retry, byLogical["m1"], byLogical["m2"])
+		}
 	})
 
-	// 9. Bounds guard: component exceeding maxTests falls back cleanly to today,
-	// never refuses, logged once at debug level.
+	// 8c. B7: Answer-placed mock whose ReqTimestampMock precedes a window's start
+	// must NOT fit that window (start <= reqAt && resAt <= end).
+	t.Run("answer_placed_mock_uses_req_timestamp_for_fit", func(t *testing.T) {
+		unregister := models.RegisterAnswerPlaced(models.GENERIC, func(m *models.Mock) bool {
+			return m != nil && m.Spec.Metadata["operation"] == "FetchAnswerPlacedTest"
+		})
+		t.Cleanup(unregister)
+
+		t1 := tmplCase(1, "shop.test", http.MethodPost, "/a", nil, `{"id":1}`, recorded(200, nil, "1", nil))
+		t2 := tmplCase(2, "shop.test", http.MethodPost, "/b", nil, `{"id":2}`, recorded(200, nil, "2", nil))
+		t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(0), ms(100)
+		t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(20), ms(120)
+		cases := []*models.TestCase{t1, t2}
+		// m1 is answer-placed (Req=5ms < T2.Start=20ms, Res=50ms).
+		// Using PlaceOf (=50ms) would falsely say m1 fits T2; using reqAt (=5ms)
+		// proves m1 fits ONLY T1, forcing m1->T1 and m2->T2.
+		m1 := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GENERIC,
+			Name:    "mock-1",
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks", "lifetime": "perTest", "operation": "FetchAnswerPlacedTest"},
+				ReqTimestampMock: ms(5),
+				ResTimestampMock: ms(50),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+		}
+		if !models.IsAnswerPlaced(m1) {
+			t.Fatalf("test setup error: expected m1 to be IsAnswerPlaced")
+		}
+		m2 := recordedHTTPPostMock("mock-2", "shop.local", "/mark", `{"k":"m"}`, `{"ok":2}`, ms(60))
+		m2.Spec.ResTimestampMock = ms(65)
+		mocks := []*models.Mock{m1, m2}
+		mappings := map[string][]models.MockEntry{
+			t1.Name: {{Name: "mock-1"}},
+			t2.Name: {{Name: "mock-2"}},
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts-b7", cases, "test", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("ts-b7", cases, nil, true, mappings, mocks, nil)
+		p.overlap.ensureMockIndex()
+		if got := p.overlap.forcedOwnerOf(int(p.overlap.mockIdxByName["mock-1"])); got != 0 {
+			t.Fatalf("B7 answer-placed mock-1 (reqAt=5ms < T2.Start=20ms) forcedOwner = %d; want 0 (T1)", got)
+		}
+	})
+
+	// 8d. Large connected chains (300 and 2,000 overlapping tests in one chain,
+	// 10 concurrent at a time): both Step (1) and Step (2) must run cleanly.
+	t.Run("large_chain_300_and_2000_tests_both_steps_run", func(t *testing.T) {
+		for _, nTests := range []int{300, 2000} {
+			t.Run(fmt.Sprintf("chain_%d", nTests), func(t *testing.T) {
+				cases := make([]*models.TestCase, 0, nTests)
+				mocks := make([]*models.Mock, 0, nTests)
+				mappings := make(map[string][]models.MockEntry, nTests)
+				// Sliding 10-wide overlap chain: test i is [i*10ms, i*10ms + 95ms],
+				// with 1 call at [i*10ms + 2ms, i*10ms + 4ms].
+				// Test 0's call at [2,4ms] fits ONLY test 0 -> cascades across
+				// all nTests! Leave last pair ambiguous if needed; here test 0..n-1
+				// each uniquely peel off, AND verify Step (2) hook runs when an
+				// ambiguous pair sits at the end.
+				for i := 0; i < nTests; i++ {
+					tc := tmplCase(i+1, "shop.test", http.MethodPost, "/load", nil, `{"id":`+strconv.Itoa(i+1)+`}`, recorded(200, nil, "ok", nil))
+					start := ms(float64(i * 10))
+					end := ms(float64(i*10 + 95))
+					tc.HTTPReq.Timestamp, tc.HTTPResp.Timestamp = start, end
+					cases = append(cases, tc)
+					mName := fmt.Sprintf("mock-%d", i+1)
+					at := ms(float64(i*10 + 2))
+					res := ms(float64(i*10 + 4))
+					if i == nTests-2 {
+						// Make last two tests share an ambiguous pair so Step (2) runs too!
+						at = ms(float64((nTests-1)*10 + 1))
+						res = ms(float64((nTests-1)*10 + 2))
+					}
+					mk := recordedHTTPPostMock(mName, "shop.local", "/mark", `{"k":"m"}`, `{"ok":1}`, at)
+					mk.Spec.ResTimestampMock = res
+					mocks = append(mocks, mk)
+					mappings[tc.Name] = []models.MockEntry{{Name: mName}}
+				}
+				step2Calls := 0
+				step2 := func(openCalls []OverlapOpenCall, _ []OverlapFixedCall, _ []*models.TestCase) map[int32]int {
+					step2Calls++
+					if len(openCalls) > 0 && len(openCalls[0].FitTestIdxs) > 0 {
+						return map[int32]int{openCalls[0].MockIdx: openCalls[0].FitTestIdxs[0]}
+					}
+					return nil
+				}
+				r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+				wm, worker, _ := r.windowOwnershipOf("ts-large", cases, "test", nil, mocks, nil)
+				p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+				p.overlapAnswerEvidence = step2
+				r.exact = p
+				t0 := time.Now()
+				r.planOverlapCandidatesWithCounts("ts-large", cases, nil, true, mappings, mocks, nil)
+				elapsed := time.Since(t0)
+				t.Logf("chain_%d: forced=%v step2Calls=%d elapsed=%v", nTests, p.overlap.hasForced, step2Calls, elapsed)
+				if !p.overlap.hasForced {
+					t.Fatalf("chain_%d: Step (1) did not force ownership on %d-test chain", nTests, nTests)
+				}
+				if step2Calls == 0 {
+					t.Fatalf("chain_%d: Step (2) was not invoked on remaining open calls", nTests)
+				}
+			})
+		}
+	})
+
+	// 8e. B6: Set-level OverlapAnswerEvidenceFactory is invoked ONCE per set
+	// and can hydrate slim on-disk mocks (IndexTestSetMocks) via models.WithPayloads.
+	t.Run("set_level_factory_and_slim_mock_hydration", func(t *testing.T) {
+		dir := t.TempDir()
+		ctx := context.Background()
+		outer := tmplCase(1, "shop.test", http.MethodPost, "/bothin", nil, `{"id":1}`, recorded(200, nil, "o", nil))
+		inner := tmplCase(2, "shop.test", http.MethodPost, "/bothin", nil, `{"id":2}`, recorded(200, nil, "i", nil))
+		outer.HTTPReq.Timestamp, outer.HTTPResp.Timestamp = ms(0), ms(100)
+		inner.HTTPReq.Timestamp, inner.HTTPResp.Timestamp = ms(10), ms(90)
+		cases := []*models.TestCase{outer, inner}
+
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		for _, spec := range []mockSpec{
+			{logical: "m1", sql: insertMark, reqT: ms(40), resT: ms(45)},
+			{logical: "m2", sql: insertMark, reqT: ms(65), resT: ms(70)},
+		} {
+			if err := ys.InsertMock(ctx, mkSQL(spec.sql, spec.reqT, spec.resT, "perTest"), "ts-factory"); err != nil {
+				t.Fatalf("InsertMock: %v", err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		set, err := ys.IndexTestSetMocks(models.WithOverlapRanges(ctx, models.OverlapRangesOf(cases)), "ts-factory", models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		loaded := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+		if len(loaded) != 2 || !loaded[0].PayloadOnDisk() || !loaded[1].PayloadOnDisk() {
+			t.Fatalf("expected 2 slim on-disk mocks from IndexTestSetMocks")
+		}
+		factoryCalls := 0
+		hydratedSQL := 0
+		factory := func(allTests []*models.TestCase, allMocks []*models.Mock) OverlapAnswerEvidenceResolver {
+			factoryCalls++
+			if len(allTests) != 2 || len(allMocks) != 2 {
+				t.Errorf("factory received tests=%d mocks=%d; want 2, 2", len(allTests), len(allMocks))
+			}
+			return func(openCalls []OverlapOpenCall, _ []OverlapFixedCall, _ []*models.TestCase) map[int32]int {
+				raw := make([]*models.Mock, len(openCalls))
+				for i, oc := range openCalls {
+					raw[i] = oc.Mock
+				}
+				full, _, herr := models.WithPayloads(context.Background(), raw)
+				if herr != nil {
+					t.Errorf("WithPayloads: %v", herr)
+					return nil
+				}
+				for _, fm := range full {
+					if len(fm.Spec.MySQLRequests) > 0 {
+						hydratedSQL++
+					}
+				}
+				if len(openCalls) == 2 {
+					return map[int32]int{openCalls[1].MockIdx: 1}
+				}
+				return nil
+			}
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts-factory", cases, "test", nil, set.Filtered, set.Unfiltered)
+		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
+		p.overlapAnswerEvidenceFactory = factory
+		r.exact = p
+		mappings := map[string][]models.MockEntry{
+			outer.Name: {{Name: loaded[0].Name}},
+			inner.Name: {{Name: loaded[1].Name}},
+		}
+		r.planOverlapCandidatesWithCounts("ts-factory", cases, nil, true, mappings, set.Filtered, set.Unfiltered)
+		if factoryCalls != 1 {
+			t.Fatalf("factory called %d times; want 1", factoryCalls)
+		}
+		if hydratedSQL != 2 {
+			t.Fatalf("hydrated %d slim mocks via WithPayloads; want 2", hydratedSQL)
+		}
+		if !p.overlap.hasForced {
+			t.Fatalf("expected factory resolver + Step 1 cascade to force ownership")
+		}
+	})
+
+	// 9. Bounds guard (deterministic maxTests and maxWorkSteps — never wall
+	// clock): exceeding any bound falls back cleanly to today, never refuses,
+	// logged once at debug level + one Info summary line per set.
 	t.Run("bounds_guard_falls_back_never_refuses", func(t *testing.T) {
 		r1 := tmplCase(1, "shop.test", http.MethodPost, "/mixed", nil, `{"id":1}`, recorded(200, nil, "1,3", nil))
 		r2 := tmplCase(2, "shop.test", http.MethodPost, "/mixed", nil, `{"id":2}`, recorded(200, nil, "2", nil))
@@ -581,14 +830,29 @@ func TestOverlapExactMatch_ForcedOwnershipAndFallbacks(t *testing.T) {
 			r2.Name: {"m3"},
 			r3.Name: {"m4"},
 		}
-		tight := &overlapExactMatchBounds{maxTests: 2, maxCalls: 2048, maxEdges: 32768, timeBudget: 25 * time.Millisecond}
-		p, _, logs := loadAndPlan(t, "ts-bounds", cases, specs, mappings, nil, tight)
+		tightTests := &overlapExactMatchBounds{maxTests: 2, maxCalls: 8192, maxEdges: 65536, maxWorkSteps: 2_000_000}
+		p, _, logs := loadAndPlan(t, "ts-bounds", cases, specs, mappings, nil, tightTests)
 		if p.overlap.hasForced {
 			t.Fatalf("exceeded maxTests bound still forced ownership; want fallback")
 		}
 		debugLogs := logs.FilterLevelExact(zapcore.DebugLevel).FilterMessageSnippet("overlap exact-count matching").All()
 		if len(debugLogs) != 1 {
 			t.Fatalf("expected exactly 1 debug log for bound fallback, got %d: %+v", len(debugLogs), debugLogs)
+		}
+		infoLogs := logs.FilterLevelExact(zapcore.InfoLevel).FilterMessageSnippet("overlap exact-count matching").All()
+		if len(infoLogs) != 1 {
+			t.Fatalf("expected exactly 1 info summary log for fallback set, got %d: %+v", len(infoLogs), infoLogs)
+		}
+
+		// Deterministic work-step bound (B4): exhausts work steps cleanly without
+		// wall-clock dependence.
+		tightWork := &overlapExactMatchBounds{maxTests: 2048, maxCalls: 8192, maxEdges: 65536, maxWorkSteps: 2}
+		pWork, _, logsWork := loadAndPlan(t, "ts-work-bound", cases, specs, mappings, nil, tightWork)
+		if pWork.overlap.hasForced {
+			t.Fatalf("exceeded maxWorkSteps bound still forced ownership; want deterministic fallback")
+		}
+		if n := len(logsWork.FilterLevelExact(zapcore.DebugLevel).FilterMessageSnippet("overlap exact-count matching").All()); n != 1 {
+			t.Fatalf("expected 1 debug log for work_step_bound fallback, got %d", n)
 		}
 	})
 }
@@ -689,6 +953,107 @@ func TestOverlapExactMatch_RunTestSet_Mixed_EndToEnd(t *testing.T) {
 				t.Fatalf("execution order = %q; want recorded \"1,2,3\" (no Step 3 reorder when Step 1 forces all)", got)
 			}
 		})
+	}
+}
+
+// TestOverlapExactMatch_RunTestSet_RetryPassing_UngroupedForced exercises B3:
+// two overlapping tests making distinct (ungrouped, hasGroups=false) calls with
+// exact mappings.yaml counts (hasForced=true) under --retry-passing-test.
+// Both cycles must pass without losing forced recordings on cycle 2.
+func TestOverlapExactMatch_RunTestSet_RetryPassing_UngroupedForced(t *testing.T) {
+	const host = "overlap-retry-ungrouped.local"
+	t.Setenv(provenswitch.Env, "1")
+	base := time.Date(2026, 12, 25, 14, 15, 0, 0, time.UTC)
+	ms := func(v float64) time.Time { return base.Add(time.Duration(v * float64(time.Millisecond))) }
+
+	var instr *realExactHTTPInstr
+	callHits := map[string]int{}
+	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+		mux.HandleFunc("/profile", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			callHits["profile"]++
+			status, body, err := instr.callUpstreamThroughStrictHTTP(r.Context(), host, "/svc/profile")
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, "refused:"+err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		})
+		mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			callHits["orders"]++
+			status, body, err := instr.callUpstreamThroughStrictHTTP(r.Context(), host, "/svc/orders")
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, "refused:"+err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		})
+		mux.HandleFunc("/fail-trigger", func(w http.ResponseWriter, r *http.Request) {
+			a.record(r)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"trigger":"mismatch"}`)
+		})
+	})
+
+	t1 := tmplCase(1, app.addr, http.MethodGet, "/profile", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"profile":"ok"}`, nil))
+	t2 := tmplCase(2, app.addr, http.MethodGet, "/orders", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"orders":"ok"}`, nil))
+	// t3 fails cycle 1 on purpose, causing RetryPassing to re-run passing t1 and t2.
+	t3 := tmplCase(3, app.addr, http.MethodGet, "/fail-trigger", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"trigger":"expected"}`, nil))
+	t1.HTTPReq.Timestamp, t1.HTTPResp.Timestamp = ms(0), ms(100)
+	t2.HTTPReq.Timestamp, t2.HTTPResp.Timestamp = ms(20), ms(120)
+	t3.HTTPReq.Timestamp, t3.HTTPResp.Timestamp = ms(500), ms(550)
+	cases := []*models.TestCase{t1, t2, t3}
+
+	m1 := recordedHTTPMock("mock-1", host, "/svc/profile", `{"profile":"ok"}`, ms(10))
+	m1.Spec.ResTimestampMock = ms(12)
+	m2 := recordedHTTPMock("mock-2", host, "/svc/orders", `{"orders":"ok"}`, ms(60))
+	m2.Spec.ResTimestampMock = ms(62)
+	mocks := []*models.Mock{m1, m2}
+
+	h := newTmplHarness(t, &tmplConf{}, cases, nil)
+	h.r.config.RetryPassing = true
+	h.r.mockDB = &prMockDB{filtered: mocks}
+	h.r.mappingDB = &shMappingDB{
+		prMappingDB: &prMappingDB{},
+		mapping: &models.Mapping{
+			TestSetID: "test-set-0",
+			Source:    models.MappingSourceKeployTest,
+			TestCases: []models.MappedTestCase{
+				{ID: t1.Name, Mocks: []models.MockEntry{{Name: "mock-1"}}},
+				{ID: t2.Name, Mocks: []models.MockEntry{{Name: "mock-2"}}},
+				{ID: t3.Name, Mocks: []models.MockEntry{}},
+			},
+		},
+	}
+	instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+	t.Cleanup(func() { instr.mm.Close() })
+	instr.cases = cases
+	h.r.instrumentation = instr
+	h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+	h.run(t)
+
+	for _, tc := range []*models.TestCase{t1, t2} {
+		res := h.result(t, tc.Name)
+		if res.Status != models.TestStatusPassed {
+			t.Fatalf("%s failed under RetryPassing: status=%s body=%q unconsumed=%+v",
+				tc.Name, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
+		}
+	}
+	if h.r.exact.overlap.hasGroups || !h.r.exact.overlap.hasForced {
+		t.Fatalf("expected hasGroups=false hasForced=true; got hasGroups=%v hasForced=%v",
+			h.r.exact.overlap.hasGroups, h.r.exact.overlap.hasForced)
+	}
+	if callHits["profile"] < 2 || callHits["orders"] < 2 {
+		t.Fatalf("expected RetryPassing to run multiple cycles; got hits=%+v", callHits)
 	}
 }
 

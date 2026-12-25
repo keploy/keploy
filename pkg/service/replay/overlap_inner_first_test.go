@@ -406,7 +406,7 @@ func TestOverlapInnerFirst_NestedAndFinishedOwnerPromotion(t *testing.T) {
 		}
 	})
 
-	// 10. Selected tests (SELF-REVIEW #93): when ONLY outer runs without inner,
+	// 10. Selected tests: when ONLY outer runs without inner,
 	// inner never finishes so inner's releasedOwner recording is NOT promoted
 	// ahead of outer's own recording.
 	t.Run("selected_test_does_not_promote_unrun_owner", func(t *testing.T) {

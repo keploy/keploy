@@ -1622,7 +1622,7 @@ func (op *overlapPlan) planExactGroupLocked(egID int32) {
 // noteOverlapBegin clears prior finished/consumed state when test is retried
 // so a retried test receives the same deterministic plan as its first run.
 func (p *exactPlan) noteOverlapBegin(name string) {
-	if p == nil || p.overlap == nil || !p.overlap.hasGroups || name == "" {
+	if p == nil || p.overlap == nil || (!p.overlap.hasGroups && !p.overlap.hasForced) || name == "" {
 		return
 	}
 	op := p.overlap
@@ -1640,6 +1640,9 @@ func (p *exactPlan) noteOverlapBegin(name string) {
 	for mIdx, by := range op.consumedBy {
 		if by == wIdx {
 			op.consumedBy[mIdx] = -1
+			if !op.hasGroups {
+				continue
+			}
 			if egID := op.mockExactGroup[mIdx]; egID >= 0 && len(op.exactGroups[egID].mockIdxs) >= 2 {
 				op.exactDirty[egID] = true
 			}
@@ -1647,6 +1650,9 @@ func (p *exactPlan) noteOverlapBegin(name string) {
 				op.shapeDirty[gID] = true
 			}
 		}
+	}
+	if !op.hasGroups {
+		return
 	}
 	// Also dirty any group containing unconsumed grouped mocks inside wIdx's
 	// window (handles retry after a 0-mock failed first attempt).
@@ -1895,13 +1901,15 @@ func (op *overlapPlan) inPass1Locked(gID, wIdx, mIdx int32, repeatedExact bool, 
 }
 
 // overlapCandidatesPlanned computes the ordered candidate list for test wIdx
-// when op.hasGroups is true:
-//   - Planned in-window recordings for wIdx (both unique-exact shape-planned
-//     and repeated-exact exact-planned), emitted in a single pass in ascending
-//     recorded order.
+// when op.hasGroups or op.hasForced is true:
+//   - Planned / forced in-window recordings for wIdx (emitted in a single pass
+//     in ascending recorded order; when wIdx still has open calls in a shape
+//     group, a late forced recording stays in recorded order after any earlier
+//     unconsumed open call of the same shape group).
 //   - Unplanned / finished-test leftover recordings in wIdx's window.
 //   - Remaining in-window recordings planned for still-to-come tests (uncapped,
-//     ordering only, so no unconsumed in-window recording is ever dropped).
+//     ordering only; recordings proven forced to another unfinished/unselected
+//     test are NOT exposed to wIdx until that owner finishes).
 //   - Nearest unused recordings of low-free shape groups in the same connected
 //     overlap component outside [w.start, w.end].
 func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
@@ -1924,6 +1932,14 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	}
 	gen := op.statGen
 	touched := op.touchedShapes[:0]
+
+	// When wIdx has remaining open calls (partial Step 1 forcing), track any
+	// shape group that already saw an unconsumed Pass-2a open recording earlier
+	// in wIdx's window so a later forced recording of the same shape group stays
+	// in recorded order instead of jumping ahead of wIdx's earlier open calls.
+	winHasOpen := op.hasOpenForWin(wIdx)
+	var groupSawEarlierOpen2a map[int32]bool
+	var deferForcedTo2a map[int]bool
 
 	var n1, n2a, n2b int
 	for i := startIdx; i < endIdx; i++ {
@@ -1951,18 +1967,29 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				continue
 			}
 
-			op.shapeInWinFree[gID]++
 			if forced := op.forcedOwnerOf(i); forced >= 0 {
 				switch {
 				case forced == wIdx:
-					n1++
+					op.shapeInWinFree[gID]++
+					if winHasOpen && groupSawEarlierOpen2a[gID] {
+						if deferForcedTo2a == nil {
+							deferForcedTo2a = make(map[int]bool)
+						}
+						deferForcedTo2a[i] = true
+						n2a++
+					} else {
+						n1++
+					}
 				case op.finished[forced]:
+					op.shapeInWinFree[gID]++
 					n2a++
 				default:
-					n2b++
+					// Recording is proven forced to another unfinished/unselected
+					// test: neither exposed in Pass 2b nor counted as free for wIdx.
 				}
 				continue
 			}
+			op.shapeInWinFree[gID]++
 			who := op.shapePlanned[i]
 			if repeatedExact {
 				who = op.exactPlanned[i]
@@ -1972,6 +1999,12 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			case inPass1:
 				n1++
 			case who < 0 || op.finished[who]:
+				if winHasOpen {
+					if groupSawEarlierOpen2a == nil {
+						groupSawEarlierOpen2a = make(map[int32]bool)
+					}
+					groupSawEarlierOpen2a[gID] = true
+				}
 				n2a++
 			default:
 				n2b++
@@ -1988,7 +2021,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 			case op.finished[forced]:
 				n2a++
 			default:
-				n2b++
+				// Proven forced to another unfinished/unselected test: never exposed.
 			}
 			continue
 		}
@@ -2032,7 +2065,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				continue
 			}
 			if forced := op.forcedOwnerOf(i); forced >= 0 {
-				if forced == wIdx {
+				if forced == wIdx && !deferForcedTo2a[i] {
 					out = append(out, op.mocks[i].name)
 				}
 				continue
@@ -2063,7 +2096,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 				continue
 			}
 			if forced := op.forcedOwnerOf(i); forced >= 0 {
-				if forced != wIdx && op.finished[forced] {
+				if (forced == wIdx && deferForcedTo2a[i]) || (forced != wIdx && op.finished[forced]) {
 					out = append(out, op.mocks[i].name)
 				}
 				continue
@@ -2097,21 +2130,11 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 		}
 	}
 
-	// In-window recordings forced or planned for another unfinished test
-	// (uncapped: ordering only, so no unconsumed in-window recording is ever
-	// dropped).
+	// In-window recordings planned (not forced) for another unfinished test
+	// (uncapped: ordering only, so no unconsumed open recording is dropped).
 	if n2b > 0 {
 		for i := startIdx; i < endIdx; i++ {
-			if op.consumedBy[i] >= 0 {
-				continue
-			}
-			if forced := op.forcedOwnerOf(i); forced >= 0 {
-				if forced != wIdx && !op.finished[forced] {
-					out = append(out, op.mocks[i].name)
-				}
-				continue
-			}
-			if !op.hasGroups {
+			if op.consumedBy[i] >= 0 || op.forcedOwnerOf(i) >= 0 || !op.hasGroups {
 				continue
 			}
 			gID := op.mockGroup[i]
@@ -2335,10 +2358,17 @@ func (p *exactPlan) orderOverlapTests(active []*models.TestCase) []*models.TestC
 
 		touchedWins = touchedWins[:0]
 		for _, mIdx := range g.mockIdxs {
-			if op.forcedOwnerOf(int(mIdx)) >= 0 {
-				continue
-			}
 			owner := op.releasedOwner[mIdx]
+			if forced := op.forcedOwnerOf(int(mIdx)); forced >= 0 {
+				// Skip forced recordings whose owner has no remaining open
+				// calls; keep forced recordings of partially-open owners
+				// visible so Step (3) still orders nested inner tests before
+				// an outer test that owns both earlier open and later forced calls.
+				if !op.hasOpenForWin(forced) {
+					continue
+				}
+				owner = forced
+			}
 			if owner < 0 || winToActive[owner] < 0 {
 				continue
 			}

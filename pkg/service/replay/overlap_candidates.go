@@ -113,6 +113,7 @@ type overlapWinSpan struct {
 type overlapTimedMock struct {
 	name  string
 	at    int64
+	reqAt int64
 	resAt int64
 }
 
@@ -138,6 +139,7 @@ type overlapPlan struct {
 	hasGroups                bool
 	hasForced                bool
 	forcedOwner              []int32
+	winHasOpen               []bool
 	shapeStats               overlapShapePlanStats
 	mockComp                 []int32
 	mockUncertain            []bool
@@ -345,13 +347,20 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 				continue
 			}
 			at := ts.UnixNano()
+			reqAt := at
+			if !mk.Spec.ReqTimestampMock.IsZero() {
+				reqAt = mk.Spec.ReqTimestampMock.UnixNano()
+			}
 			resAt := at
 			if !mk.Spec.ResTimestampMock.IsZero() {
 				if r := mk.Spec.ResTimestampMock.UnixNano(); r > resAt {
 					resAt = r
 				}
 			}
-			tm := overlapTimedMock{name: mk.Name, at: at, resAt: resAt}
+			if resAt < reqAt {
+				resAt = reqAt
+			}
+			tm := overlapTimedMock{name: mk.Name, at: at, reqAt: reqAt, resAt: resAt}
 			if mocksSorted && len(mocks) > 0 {
 				prev := mocks[len(mocks)-1]
 				if at < prev.at {
@@ -435,8 +444,19 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 	ansResolver := overlapAnswerEvidenceResolver
 	if r.exact.overlapAnswerEvidence != nil {
 		ansResolver = r.exact.overlapAnswerEvidence
+	} else {
+		factory := overlapAnswerEvidenceFactory
+		if r.exact.overlapAnswerEvidenceFactory != nil {
+			factory = r.exact.overlapAnswerEvidenceFactory
+		}
+		if factory != nil && fromWindows {
+			ansResolver = factory(testCases, mockObjs)
+		}
 	}
 	tokResolver := overlapTokenChainResolver
+	if r.exact.overlapTokenChain != nil {
+		tokResolver = r.exact.overlapTokenChain
+	}
 	bounds := defaultOverlapExactMatchBounds()
 	if r.exact.overlapExactBounds != nil {
 		bounds = *r.exact.overlapExactBounds

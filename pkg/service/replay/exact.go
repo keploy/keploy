@@ -167,10 +167,16 @@ type exactPlan struct {
 	// windows overlapped (overlap_candidates.go), computing each test's shared
 	// candidates on demand without materializing O(W*M) maps at plan time.
 	overlap *overlapPlan
-	// overlapAnswerEvidence overrides the package-level Step (2) resolver for
-	// this plan (nil uses overlapAnswerEvidenceResolver).
+	// overlapAnswerEvidenceFactory overrides the package-level Step (2a)
+	// set-scoped factory for this plan (nil uses overlapAnswerEvidenceFactory).
+	overlapAnswerEvidenceFactory OverlapAnswerEvidenceFactory
+	// overlapAnswerEvidence overrides the package-level Step (2a) resolver for
+	// this plan (nil uses factory or overlapAnswerEvidenceResolver).
 	overlapAnswerEvidence OverlapAnswerEvidenceResolver
-	// overlapExactBounds overrides the Step (1) component/time bounds for tests
+	// overlapTokenChain overrides the package-level Step (2b) resolver for this
+	// plan (nil uses overlapTokenChainResolver).
+	overlapTokenChain OverlapAnswerEvidenceResolver
+	// overlapExactBounds overrides the Step (1) component/work bounds for tests
 	// (nil uses defaultOverlapExactMatchBounds).
 	overlapExactBounds *overlapExactMatchBounds
 	// background says background serving serves the set (s12Serves): its
