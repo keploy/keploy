@@ -27,7 +27,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
@@ -2238,9 +2237,6 @@ func recordHTTPUncertainAnswer(mockDb integrations.MockMemDb, mockName string, c
 	if reason == "" {
 		reason = cand.unclearReason
 	}
-	if reason == "" {
-		reason = "unclear dynamic request value"
-	}
 	kind := kindOverride
 	if kind == "" {
 		kind = httpUncertainKind(reason)
@@ -2251,8 +2247,8 @@ func recordHTTPUncertainAnswer(mockDb integrations.MockMemDb, mockName string, c
 		places := placesFor(cand.mock.Spec.HTTPReq, cand.mock.Noise)
 		extraRedactors = append(extraRedactors, places.shouldRedactValue)
 		if places.urlUnread || (field != "" && isRedactedPlaceField(places, field)) {
-			recVal = mismatch.ValueRedacted
-			liveVal = mismatch.ValueRedacted
+			recVal = ""
+			liveVal = ""
 		}
 	}
 	integrations.RecordUncertainAnswerWithRedactors(mockDb, models.UncertainAnswerNotice{
@@ -2321,14 +2317,10 @@ func httpUncertainValuePair(cand dynamicMatchCandidate, field string) (recorded,
 func httpUncertainKind(reason string) string {
 	low := strings.ToLower(reason)
 	switch {
-	case strings.Contains(low, "date") && strings.Contains(low, "ambigu"):
-		return "date_ambiguity"
-	case strings.Contains(low, "date") && strings.Contains(low, "fallback"):
-		return "date_fallback"
 	case strings.Contains(low, "clock distance") || strings.Contains(low, "date"):
-		return "date_choice"
+		return integrations.UncertainKindDateChoice
 	default:
-		return "unclear_value"
+		return integrations.UncertainKindChangedValue
 	}
 }
 

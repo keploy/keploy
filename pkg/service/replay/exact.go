@@ -354,8 +354,8 @@ func (p *exactPlan) addUncertainCount(test string, delta int) {
 		p.uncertainCounts = make(map[string]int)
 	}
 	p.uncertainCounts[test] += delta
-	if len(p.uncertainNotices[test]) > p.uncertainCounts[test] {
-		p.uncertainCounts[test] = len(p.uncertainNotices[test])
+	if s := models.SumUncertainNoticeCounts(p.uncertainNotices[test]); s > p.uncertainCounts[test] {
+		p.uncertainCounts[test] = s
 	}
 	p.uncertainMu.Unlock()
 }
@@ -428,7 +428,7 @@ func (p *exactPlan) noteUncertainAnswers(test string, states []models.MockState)
 				continue
 			}
 			p.addUncertainNoticeForTest(target, n)
-			namedSeen[target]++
+			namedSeen[target] += models.UncertainNoticeCount(n)
 		}
 		fallback := ""
 		if test != "" && !p.isOwnedExclusivelyByOtherTest(test, st.Name) {
@@ -456,7 +456,7 @@ func (p *exactPlan) noteUncertainAnswersNamed(states []models.MockState) {
 				continue
 			}
 			p.addUncertainNoticeForTest(n.TestName, n)
-			namedSeen[n.TestName]++
+			namedSeen[n.TestName] += models.UncertainNoticeCount(n)
 		}
 		p.applyUncertainStateCounts(st, "", namedSeen, true)
 	}
@@ -484,7 +484,7 @@ func (p *exactPlan) noteUncertainAnswersOwned(test string, states []models.MockS
 				continue
 			}
 			p.addUncertainNoticeForTest(target, n)
-			namedSeen[target]++
+			namedSeen[target] += models.UncertainNoticeCount(n)
 		}
 		fallback := ""
 		if test != "" && p.isOwnedByTest(test, st.Name) {
@@ -521,8 +521,8 @@ func (p *exactPlan) uncertainAnswersForTest(test string) ([]models.UncertainAnsw
 	}
 	out := make([]models.UncertainAnswerNotice, len(src))
 	copy(out, src)
-	if len(out) > cnt {
-		cnt = len(out)
+	if s := models.SumUncertainNoticeCounts(out); s > cnt {
+		cnt = s
 	}
 	return out, cnt
 }

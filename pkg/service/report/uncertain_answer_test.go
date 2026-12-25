@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.keploy.io/server/v3/config"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/platform/yaml"
 	"go.keploy.io/server/v3/pkg/platform/yaml/reportdb"
@@ -20,6 +21,52 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 	reportDir := filepath.Join(tmp, "reports")
 	db := reportdb.NewWithFormat(zap.NewNop(), reportDir, yaml.FormatYAML)
 
+	// Build sanitized notices matching real runtime flow:
+	// - email, phone, OTP, PIN, person name, birth-date MUST NEVER appear in YAML or text.
+	// - 50 calls on body.ref collapse into ONE grouped line ("body.ref differed in 50 calls").
+	var grouped []models.UncertainAnswerNotice
+	for i := 0; i < 50; i++ {
+		n := integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+			Protocol: "http",
+			Kind:     "unclear_value",
+			MockName: "mock-ref",
+			Field:    "body.recipients.jane.doe@acme.com.ref",
+			Recorded: "user1@example.com",
+			Live:     "user2@example.com",
+			Reason:   "origin index is incomplete",
+		})
+		grouped = models.AppendUncertainAnswerCapped(grouped, n, 0)
+	}
+	for _, pii := range []struct {
+		field, rec, live string
+	}{
+		{"body.phone", "+1-555-019-2834", "+1-555-019-9999"},
+		{"body.otp", "483920", "128374"},
+		{"body.pin", "1234", "9876"},
+		{"body.full_name", "Jane Doe", "John Smith"},
+		{"body.dob", "1990-05-14", "1991-06-15"},
+	} {
+		n := integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+			Protocol: "http",
+			Kind:     "unclear_value",
+			Field:    pii.field,
+			Recorded: pii.rec,
+			Live:     pii.live,
+			Reason:   "unordered_limit_exceeded",
+		})
+		grouped = models.AppendUncertainAnswerCapped(grouped, n, 0)
+	}
+
+	dateNotice := integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+		Protocol: "http",
+		Kind:     integrations.UncertainKindDateChoice,
+		MockName: "mock-date",
+		Field:    "query.date",
+		Recorded: "2026-12-24",
+		Live:     "2026-12-25",
+		Reason:   "clock distance matched another recording",
+	})
+
 	orig := &models.TestReport{
 		Version:              models.GetVersion(),
 		Name:                 "test-set-0-report",
@@ -28,43 +75,25 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 		Total:                2,
 		TestSet:              "test-set-0",
 		TimeTaken:            "120ms",
-		UncertainAnswerCount: 2,
+		UncertainAnswerCount: 56,
 		Tests: []models.TestResult{
 			{
-				Kind:       models.HTTP,
-				Name:       "test-set-0",
-				TestCaseID: "test-1",
-				Status:     models.TestStatusPassed,
-				TimeTaken:  "50ms",
-				UncertainAnswers: []models.UncertainAnswerNotice{
-					{
-						Protocol: "http",
-						Kind:     "unclear_value",
-						MockName: "mock-keepword",
-						Field:    "body.keepword",
-						Recorded: "mailorderold",
-						Live:     "mailordernew",
-						Reason:   "unclear dynamic request value",
-					},
-				},
+				Kind:                 models.HTTP,
+				Name:                 "test-set-0",
+				TestCaseID:           "test-1",
+				Status:               models.TestStatusPassed,
+				TimeTaken:            "50ms",
+				UncertainAnswerCount: 55,
+				UncertainAnswers:     grouped,
 			},
 			{
-				Kind:       models.HTTP,
-				Name:       "test-set-0",
-				TestCaseID: "test-2",
-				Status:     models.TestStatusPassed,
-				TimeTaken:  "70ms",
-				UncertainAnswers: []models.UncertainAnswerNotice{
-					{
-						Protocol: "http",
-						Kind:     "date_choice",
-						MockName: "mock-date",
-						Field:    "query.date",
-						Recorded: "2026-12-24",
-						Live:     "2026-12-25",
-						Reason:   "clock distance matched another recording instead of an equal date or time from an earlier day",
-					},
-				},
+				Kind:                 models.HTTP,
+				Name:                 "test-set-0",
+				TestCaseID:           "test-2",
+				Status:               models.TestStatusPassed,
+				TimeTaken:            "70ms",
+				UncertainAnswerCount: 1,
+				UncertainAnswers:     []models.UncertainAnswerNotice{dateNotice},
 			},
 		},
 	}
@@ -76,18 +105,14 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetReport failed: %v", err)
 	}
-	if loaded.UncertainAnswerCount != 2 {
-		t.Fatalf("loaded.UncertainAnswerCount = %d, want 2", loaded.UncertainAnswerCount)
+	if loaded.UncertainAnswerCount != 56 {
+		t.Fatalf("loaded.UncertainAnswerCount = %d, want 56", loaded.UncertainAnswerCount)
 	}
-	if len(loaded.Tests) != 2 || len(loaded.Tests[0].UncertainAnswers) != 1 || len(loaded.Tests[1].UncertainAnswers) != 1 {
-		t.Fatalf("loaded per-test UncertainAnswers lost on YAML round-trip: %+v", loaded.Tests)
-	}
-	got0 := loaded.Tests[0].UncertainAnswers[0]
-	if got0.Field != "body.keepword" || got0.Recorded != "mailorderold" || got0.Live != "mailordernew" || got0.Reason != "unclear dynamic request value" {
-		t.Fatalf("loaded notice mismatch: %+v", got0)
+	if len(loaded.Tests[0].UncertainAnswers) != 6 || loaded.Tests[0].UncertainAnswers[0].Count != 50 {
+		t.Fatalf("expected grouped count=50 on YAML round-trip, got %+v", loaded.Tests[0].UncertainAnswers)
 	}
 
-	// Verify keploy report summary (2 answers weren't certain).
+	// Verify keploy report summary (56 answers weren't certain).
 	var sumBuf bytes.Buffer
 	rep := &Report{
 		logger: zap.NewNop(),
@@ -97,9 +122,8 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 	if err := rep.printSummary(map[string]*models.TestReport{"test-set-0": loaded}); err != nil {
 		t.Fatalf("printSummary failed: %v", err)
 	}
-	sumOut := sumBuf.String()
-	if !strings.Contains(sumOut, "2 answers weren't certain") {
-		t.Fatalf("summary missing uncertain count:\n%s", sumOut)
+	if !strings.Contains(sumBuf.String(), "56 answers weren't certain") {
+		t.Fatalf("summary missing uncertain count:\n%s", sumBuf.String())
 	}
 
 	// Verify singular wording ("1 answer wasn't certain").
@@ -110,7 +134,7 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 		Total:                1,
 		TestSet:              "test-set-1",
 		UncertainAnswerCount: 1,
-		Tests:                loaded.Tests[:1],
+		Tests:                loaded.Tests[1:],
 	}
 	var oneBuf bytes.Buffer
 	rep.out = bufio.NewWriter(&oneBuf)
@@ -121,7 +145,7 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 		t.Fatalf("summary missing singular uncertain wording:\n%s", oneBuf.String())
 	}
 
-	// Verify 0-notice suite stays completely clean.
+	// Verify 0-notice suite stays completely clean and default keploy report admits none.
 	cleanRep := &models.TestReport{
 		Name:    "test-set-clean-report",
 		Status:  string(models.TestSetStatusPassed),
@@ -132,46 +156,42 @@ func TestUncertainAnswerReportRoundTripAndRendering(t *testing.T) {
 			{Kind: models.HTTP, Name: "test-set-clean", TestCaseID: "test-1", Status: models.TestStatusPassed},
 		},
 	}
-	var cleanBuf bytes.Buffer
-	rep.out = bufio.NewWriter(&cleanBuf)
-	if err := rep.printSummary(map[string]*models.TestReport{"test-set-clean": cleanRep}); err != nil {
-		t.Fatalf("printSummary (0) failed: %v", err)
-	}
-	if strings.Contains(cleanBuf.String(), "certain") {
-		t.Fatalf("clean summary should not mention uncertain answers:\n%s", cleanBuf.String())
+	if got := rep.extractFailedTestsFromResults(cleanRep.Tests); len(got) != 0 {
+		t.Fatalf("clean passed suite should admit 0 tests to default report, got %d", len(got))
 	}
 
-	// Verify per-test output (even for PASSED tests) includes field, recorded, live, reason,
-	// and honors TestResult.UncertainAnswerCount when capped above 64.
-	capped := models.TestResult{
-		Kind:                 models.HTTP,
-		Name:                 "test-set-0",
-		TestCaseID:           "test-capped",
-		Status:               models.TestStatusPassed,
-		UncertainAnswerCount: 200,
-		UncertainAnswers:     loaded.Tests[0].UncertainAnswers,
+	// Fix 4: default `keploy report` MUST admit passed tests that carry notices
+	// and head them as "Testrun passed (with notices)", NOT "Testrun failed".
+	admitted := rep.extractFailedTestsFromResults(loaded.Tests)
+	if len(admitted) != 2 {
+		t.Fatalf("default report must admit both passed tests with notices, got %d", len(admitted))
 	}
-	if line := uncertainAnswerLines(capped); !strings.Contains(line, "200 answers weren't certain") {
-		t.Fatalf("per-test capped count mismatch: %s", line)
+	var defBuf bytes.Buffer
+	rep.out = bufio.NewWriter(&defBuf)
+	if err := rep.printFailedTestReports(context.Background(), admitted); err != nil {
+		t.Fatalf("printFailedTestReports failed: %v", err)
 	}
-	var testsBuf bytes.Buffer
-	rep.out = bufio.NewWriter(&testsBuf)
-	if err := rep.printTests(context.Background(), loaded.Tests); err != nil {
-		t.Fatalf("printTests failed: %v", err)
-	}
-	testsOut := testsBuf.String()
+	defOut := defBuf.String()
 	for _, want := range []string{
-		"1 answer wasn't certain",
-		"field=body.keepword",
-		"recorded=mailorderold",
-		"live=mailordernew",
-		"reason=unclear dynamic request value",
-		"field=query.date",
-		"recorded=2026-12-24",
-		"live=2026-12-25",
+		"Testrun passed (with notices) for test-set-0/test-1",
+		"body.recipients.<key>.ref differed in 50 calls",
+		"query.date differed in 1 call (recorded 2026-12-24, live 2026-12-25)",
+		"Check this field;",
 	} {
-		if !strings.Contains(testsOut, want) {
-			t.Fatalf("per-test output missing %q:\n%s", want, testsOut)
+		if !strings.Contains(defOut, want) {
+			t.Fatalf("default report output missing %q:\n%s", want, defOut)
+		}
+	}
+	for _, forbidden := range []string{
+		"Testrun failed",
+		"user1@example.com", "user2@example.com",
+		"jane.doe@acme.com",
+		"+1-555-019-2834", "483920", "128374", "1234", "9876",
+		"Jane Doe", "John Smith", "1990-05-14", "1991-06-15",
+		"origin index", "unordered_limit", "unclear", "presigned", "reordered",
+	} {
+		if strings.Contains(defOut, forbidden) {
+			t.Fatalf("default report leaked forbidden string %q:\n%s", forbidden, defOut)
 		}
 	}
 }

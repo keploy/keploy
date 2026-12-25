@@ -5832,7 +5832,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					if excused := r.drainExcusedAbsentHeaderNamesForTest(runTestSetCtx, testSetID, testCase.Name, opening); len(excused) > 0 {
 						testCaseResult.ExcusedAbsentHeaderNames = excused
 					}
-					if perTestConsumedKnown {
+					if perTestConsumedKnown && r.exact == nil {
 						uncertainSrc := perTestUncertainRaw
 						if len(uncertainSrc) == 0 {
 							uncertainSrc = perTestConsumed
@@ -8312,33 +8312,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	shape.unclaimedWhy = ownWhy
 	outsideOnly := failedOutsideOnly(testSetStatus, unclaimed, failedBySetCalls || failure > 0,
 		withUnchecked(uncheckedFirst, withCaptureIncomplete(captureIncomplete, describeTestSetFailure(testSetStatus, testCaseResults, shape))))
-	totalUncertainAnswers := 0
-	for i := range testCaseResults {
-		testKey := testCaseResults[i].TestCaseID
-		if testKey == "" {
-			testKey = testCaseResults[i].Name
-		}
-		if r.exact != nil {
-			if exactNotices, exactCount := r.exact.uncertainAnswersForTest(testKey); exactCount > 0 || len(exactNotices) > 0 {
-				testCaseResults[i].UncertainAnswers = models.MergeUncertainAnswersCapped(
-					testCaseResults[i].UncertainAnswers,
-					exactNotices,
-					models.MaxUncertainAnswersPerTest,
-				)
-				if exactCount > uncertainCountByTest[testKey] {
-					uncertainCountByTest[testKey] = exactCount
-				}
-			}
-		}
-		c := uncertainCountByTest[testKey]
-		if len(testCaseResults[i].UncertainAnswers) > c {
-			c = len(testCaseResults[i].UncertainAnswers)
-		}
-		if c > len(testCaseResults[i].UncertainAnswers) {
-			testCaseResults[i].UncertainAnswerCount = c
-		}
-		totalUncertainAnswers += c
-	}
+	totalUncertainAnswers := applyUncertainAnswersToReport(r.exact, testCaseResults, uncertainCountByTest)
 	testReport = &models.TestReport{
 		Version:       models.GetVersion(),
 		TestSet:       testSetID,
@@ -9191,6 +9165,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				if uncertain := models.ReportUncertainAnswerCount(testReport); uncertain > 0 {
 					summaryFormat += "\tUncertain answers:  %s\n"
 					args = append(args, models.FormatUncertainAnswersCount(uncertain))
+					if details := formatTerminalUncertainLines(testReport); details != "" {
+						// Embed directly into summaryFormat rather than as a pp.Fprintf
+						// string arg, which pp v3 quotes via strconv.Quote.
+						summaryFormat += strings.ReplaceAll(details, "%", "%%")
+					}
 				}
 
 				summaryFormat += "\tTime Taken:         %s\n <=========================================> \n\n"
@@ -9217,6 +9196,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 
 				if uncertain := models.ReportUncertainAnswerCount(testReport); uncertain > 0 {
 					sb.WriteString(fmt.Sprintf("\tUncertain answers:  %s\n", models.FormatUncertainAnswersCount(uncertain)))
+					sb.WriteString(formatTerminalUncertainLines(testReport))
 				}
 
 				sb.WriteString(fmt.Sprintf("\tTime Taken:         %s\n", timeTakenStr))

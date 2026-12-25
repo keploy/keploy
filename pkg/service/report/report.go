@@ -1144,7 +1144,7 @@ func (r *Report) extractFailedTestsFromResults(tests []models.TestResult) []mode
 // OBSOLETE (FailureInfo.MappingStale) is admitted too: it is not judged, and
 // fails its run.
 func shouldRenderDiff(result models.TestResult) bool {
-	return result.Status == models.TestStatusFailed || result.Result.HasMissingDeps() || demotedWrongAnswer(result)
+	return result.Status == models.TestStatusFailed || result.Result.HasMissingDeps() || demotedWrongAnswer(result) || models.TestUncertainAnswerCount(&result) > 0
 }
 
 // demotedWrongAnswer reports whether t is a wrong answer keploy test demoted to
@@ -1240,6 +1240,9 @@ func (r *Report) printFailedTestReports(ctx context.Context, admitted []models.T
 		if err := r.writeDepNoticeSummary(notices, admitted); err != nil {
 			return err
 		}
+		if err := r.writeUncertainNoticeSummary(notices); err != nil {
+			return err
+		}
 		err := r.out.Flush()
 		if err != nil {
 			return fmt.Errorf("failed while flushing in printFailedTestReports (full body mode): %w", err)
@@ -1279,6 +1282,9 @@ func (r *Report) printFailedTestReports(ctx context.Context, admitted []models.T
 	if err := r.writeDepNoticeSummary(notices, admitted); err != nil {
 		return err
 	}
+	if err := r.writeUncertainNoticeSummary(notices); err != nil {
+		return err
+	}
 	err := r.out.Flush()
 	if err != nil {
 		return fmt.Errorf("failed while flushing in printFailedTestReports: %w", err)
@@ -1296,6 +1302,53 @@ func (r *Report) writeDepNoticeSummary(notices, admitted []models.TestResult) er
 		return fmt.Errorf("failed to write dependency notice summary: %w", err)
 	}
 	return nil
+}
+
+// writeUncertainNoticeSummary appends grouped uncertain-answer notices for
+// admitted non-FAILED tests (such as PASSED tests that carry notices) without
+// wrapping them in a failure diff block.
+func (r *Report) writeUncertainNoticeSummary(notices []models.TestResult) error {
+	const maxNoticeTests = 64
+	var sb strings.Builder
+	rendered := 0
+	omitted := 0
+	for _, t := range notices {
+		lines := uncertainAnswerLines(t)
+		if lines == "" {
+			continue
+		}
+		if rendered >= maxNoticeTests {
+			omitted++
+			continue
+		}
+		rendered++
+		sb.WriteString(uncertainNoticeHeading(t) + "\n")
+		sb.WriteString(lines)
+		sb.WriteString("\n--------------------------------------------------------------------\n")
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&sb, "... and %d more tests with notices (run `keploy report --summary` or `keploy report --test-case <id>`)\n", omitted)
+	}
+	if sb.Len() == 0 {
+		return nil
+	}
+	if _, err := r.out.WriteString(sb.String()); err != nil {
+		return fmt.Errorf("failed to write uncertain answer summary: %w", err)
+	}
+	return nil
+}
+
+func uncertainNoticeHeading(test models.TestResult) string {
+	switch test.Status {
+	case models.TestStatusPassed:
+		return fmt.Sprintf("Testrun passed (with notices) for %s/%s", test.Name, test.TestCaseID)
+	case models.TestStatusObsolete:
+		return fmt.Sprintf("Testrun obsolete (with notices) for %s/%s", test.Name, test.TestCaseID)
+	case models.TestStatusIgnored:
+		return fmt.Sprintf("Testrun ignored (with notices) for %s/%s", test.Name, test.TestCaseID)
+	default:
+		return fmt.Sprintf("Testrun %s (with notices) for %s/%s", strings.ToLower(string(test.Status)), test.Name, test.TestCaseID)
+	}
 }
 
 // renderSingleFailedTest writes the failed test report into sb (non-full-body mode).
@@ -1741,6 +1794,9 @@ func failedTestHeading(test models.TestResult) string {
 	if demotedWrongAnswer(test) {
 		return fmt.Sprintf("Testrun not judged for %s/%s", test.Name, test.TestCaseID)
 	}
+	if test.Status == models.TestStatusPassed {
+		return fmt.Sprintf("Testrun passed (with notices) for %s/%s", test.Name, test.TestCaseID)
+	}
 	return fmt.Sprintf("Testrun failed for %s/%s", test.Name, test.TestCaseID)
 }
 
@@ -1773,8 +1829,9 @@ func notJudgedLines(test models.TestResult) string {
 	return sb.String()
 }
 
-// uncertainAnswerLines renders per-test uncertain-answer and date-choice
-// notices showing field, recorded, live, and reason. Returns "" when none.
+// uncertainAnswerLines renders grouped per-test uncertain-answer and
+// date-choice notices ("body.ref differed in 50 calls" + plain guidance).
+// Non-date values are never printed. Returns "" when none.
 func uncertainAnswerLines(test models.TestResult) string {
 	count := models.TestUncertainAnswerCount(&test)
 	if count == 0 && len(test.UncertainAnswers) == 0 {
@@ -1783,23 +1840,16 @@ func uncertainAnswerLines(test models.TestResult) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "  Uncertain answers (%s):\n", models.FormatUncertainAnswersCount(count))
 	for _, u := range test.UncertainAnswers {
-		var parts []string
-		if u.Field != "" {
-			parts = append(parts, "field="+u.Field)
-		}
-		if u.Recorded != "" {
-			parts = append(parts, "recorded="+u.Recorded)
-		}
-		if u.Live != "" {
-			parts = append(parts, "live="+u.Live)
-		}
+		summary := models.FormatUncertainNoticeSummary(u)
 		if u.Reason != "" {
-			parts = append(parts, "reason="+u.Reason)
+			fmt.Fprintf(&sb, "    - %s — %s\n", summary, u.Reason)
+		} else {
+			fmt.Fprintf(&sb, "    - %s\n", summary)
 		}
-		if len(parts) == 0 && u.Kind != "" {
-			parts = append(parts, "kind="+u.Kind)
-		}
-		fmt.Fprintf(&sb, "    - %s\n", strings.Join(parts, " | "))
+	}
+	shown := models.SumUncertainNoticeCounts(test.UncertainAnswers)
+	if count > shown {
+		fmt.Fprintf(&sb, "    - ... and %d more calls\n", count-shown)
 	}
 	return sb.String()
 }

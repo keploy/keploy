@@ -716,7 +716,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 							default:
 								readSQL = req.Header.Type
 							}
-							noticeMySQLSpentReadFallbackOnce(logger, held, sqlLogShape(readSQL))
+							noticeMySQLSpentReadFallbackOnce(logger, held, r.Name, sqlLogShape(readSQL))
 							return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &r.Spec.MySQLResponses[0], decodeCtx), true, nil, nil
 						}
 					}

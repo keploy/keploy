@@ -390,6 +390,14 @@ func recordMySQLMaskedPairs(mockDb integrations.MockMemDb, req mysql.Request, ma
 	if len(pairs) == 0 {
 		return
 	}
+	for _, p := range pairs {
+		if p.rec != p.live {
+			// Emit the shared marked-field diff notice (field name only;
+			// non-date values are never stored) for >=5-word differing masked
+			// text right after consume succeeds.
+			integrations.RecordMarkedFieldDiffNotice(mockDb, "mysql", matchedMock.Name, "query", p.rec, p.live, 1, 1)
+		}
+	}
 	if st.record(key, pairs) {
 		integrations.WhenRestaged(mockDb, mysqlMaskedPairSlot{}, func() {
 			st.clear()

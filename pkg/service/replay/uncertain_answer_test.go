@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k0kubun/pp/v3"
 	"go.keploy.io/server/v3/config"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -30,7 +31,7 @@ func TestUncertainAnswerReplayCollectAndSummary(t *testing.T) {
 			Reason:   "unclear dynamic request value",
 		})
 	}
-	collected, total := collectUncertainAnswersFromConsumed([]models.MockState{
+	collected, total := collectUncertainAnswersFromConsumedForTest("", []models.MockState{
 		{
 			Name:                 "mock-1",
 			Kind:                 models.HTTP,
@@ -270,38 +271,55 @@ func TestUncertainAnswerAttributionSharedMockLateAnswerRetryAndSerialization(t *
 		t.Fatalf("retry must leave only cycle-2 notice once, got %+v", t1Notices)
 	}
 
-	// 4. Blocker 5 serialization check: positional MySQL and Generic passwords
-	//    ("hunter2") MUST be absent from YAML and JSON report output.
-	mysqlNotice := integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
-		TestName: "test-1",
-		Protocol: "mysql",
-		Kind:     "unclear_value",
-		MockName: "mysql-1",
-		Field:    "?",
-		Recorded: "hunter2",
-		Live:     "hunter3",
-		Reason:   "unclear positional param",
-	})
-	genericNotice := integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
-		TestName: "test-1",
-		Protocol: "generic",
-		Kind:     "unclear_value",
-		MockName: "redis-1",
-		Field:    "cmd.args[1]",
-		Recorded: "hunter2",
-		Live:     "hunter3",
-		Reason:   "unclear command arg",
-	})
+	// 4. Blocker 1 + Fix 2 + Fix 3 + Fix 4 serialization & terminal check:
+	//    email, phone, OTP, PIN, person name, birth-date, and map-key email
+	//    MUST be absent from YAML, JSON, and terminal output; 50 calls collapse
+	//    into 1 grouped line; green terminal names test, field, count, and command.
+	var grouped50 []models.UncertainAnswerNotice
+	for i := 0; i < 50; i++ {
+		n := integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+			TestName: "test-1",
+			Protocol: "http",
+			Kind:     "unclear_value",
+			MockName: fmt.Sprintf("mock-%d", i),
+			Field:    "body.recipients.jane.doe@acme.com.ref",
+			Recorded: "user1@example.com",
+			Live:     "user2@example.com",
+			Reason:   "origin index is incomplete",
+		})
+		grouped50 = models.AppendUncertainAnswerCapped(grouped50, n, 0)
+	}
+	for _, pii := range []struct {
+		field, rec, live string
+	}{
+		{"body.phone", "+1-555-019-2834", "+1-555-019-9999"},
+		{"body.otp", "483920", "128374"},
+		{"body.pin", "1234", "9876"},
+		{"body.full_name", "Jane Doe", "John Smith"},
+		{"body.dob", "1990-05-14", "1991-06-15"},
+	} {
+		n := integrations.SanitizeUncertainAnswerNotice(models.UncertainAnswerNotice{
+			TestName: "test-1",
+			Protocol: "http",
+			Kind:     "unclear_value",
+			Field:    pii.field,
+			Recorded: pii.rec,
+			Live:     pii.live,
+			Reason:   "unordered_limit_exceeded",
+		})
+		grouped50 = models.AppendUncertainAnswerCapped(grouped50, n, 0)
+	}
 	rep := models.TestReport{
 		TestSet:              "test-set-0",
 		Status:               string(models.TestSetStatusPassed),
-		UncertainAnswerCount: 2,
+		UncertainAnswerCount: 55,
 		Tests: []models.TestResult{
 			{
-				Name:             "test-1",
-				TestCaseID:       "test-1",
-				Status:           models.TestStatusPassed,
-				UncertainAnswers: []models.UncertainAnswerNotice{mysqlNotice, genericNotice},
+				Name:                 "test-1",
+				TestCaseID:           "test-1",
+				Status:               models.TestStatusPassed,
+				UncertainAnswerCount: 55,
+				UncertainAnswers:     grouped50,
 			},
 		},
 	}
@@ -313,12 +331,143 @@ func TestUncertainAnswerAttributionSharedMockLateAnswerRetryAndSerialization(t *
 	if err != nil {
 		t.Fatalf("json.Marshal failed: %v", err)
 	}
-	for label, blob := range map[string]string{"YAML": string(yamlBytes), "JSON": string(jsonBytes)} {
-		if strings.Contains(blob, "hunter2") || strings.Contains(blob, "hunter3") {
-			t.Fatalf("%s report leaked positional password:\n%s", label, blob)
+	termLines := formatTerminalUncertainLines(&rep)
+	for _, want := range []string{
+		"test-1: body.recipients.<key>.ref differed in 50 calls",
+		"keploy report",
+	} {
+		if !strings.Contains(termLines, want) {
+			t.Fatalf("green terminal uncertain lines missing %q:\n%s", want, termLines)
 		}
-		if !strings.Contains(blob, "(redacted)") {
-			t.Fatalf("%s report missing (redacted) marker:\n%s", label, blob)
+	}
+	for label, blob := range map[string]string{"YAML": string(yamlBytes), "JSON": string(jsonBytes), "TERMINAL": termLines} {
+		for _, forbidden := range []string{
+			"user1@example.com", "user2@example.com",
+			"jane.doe@acme.com",
+			"+1-555-019-2834", "483920", "128374", "1234", "9876",
+			"Jane Doe", "John Smith", "1990-05-14", "1991-06-15",
+			"origin index", "unordered_limit", "unclear", "presigned", "reordered",
+		} {
+			if strings.Contains(blob, forbidden) {
+				t.Fatalf("%s output leaked forbidden value/word %q:\n%s", label, forbidden, blob)
+			}
 		}
+	}
+}
+
+func TestUncertainAnswerExactPlanDoesNotDoubleCountGroupedCalls(t *testing.T) {
+	// Regression for R1 Blocker 2 + cc Blocker 1: when r.exact != nil, a single
+	// consumedMocks drain feeds r.exact.noteUncertainAnswers and the final
+	// report assigns exactNotices directly (never merging perTestUncertainRaw
+	// with exactNotices, which previously doubled 1 -> 2 and 50 -> 100).
+	for _, wantCalls := range []int{1, 50} {
+		plan := &exactPlan{}
+		drain := []models.MockState{
+			{
+				Name:       "mock-post-ref",
+				NoticeOnly: true,
+				UncertainAnswers: []models.UncertainAnswerNotice{
+					{
+						TestName: "test-1",
+						Protocol: "http",
+						Kind:     integrations.UncertainKindChangedValue,
+						Field:    "body.ref",
+						Reason:   integrations.UncertainReasonChangingValue,
+						Count:    wantCalls,
+					},
+				},
+				UncertainAnswerCount:  wantCalls,
+				UncertainAnswerCounts: map[string]int{"test-1": wantCalls},
+			},
+		}
+		plan.noteUncertainAnswers("test-1", drain)
+
+		exactNotices, exactCount := plan.uncertainAnswersForTest("test-1")
+		if exactCount != wantCalls || len(exactNotices) != 1 || exactNotices[0].Count != wantCalls {
+			t.Fatalf("calls=%d: exactPlan returned count=%d notices=%+v", wantCalls, exactCount, exactNotices)
+		}
+
+		// Exercise the real production applyUncertainAnswersToReport function
+		// even if testCaseResults already held notices from an earlier pass.
+		testCaseResults := []models.TestResult{
+			{
+				Name:                 "test-1",
+				TestCaseID:           "test-1",
+				Status:               models.TestStatusPassed,
+				UncertainAnswers:     drain[0].UncertainAnswers,
+				UncertainAnswerCount: wantCalls,
+			},
+		}
+		uncertainCountByTest := map[string]int{"test-1": wantCalls}
+		totalUncertain := applyUncertainAnswersToReport(plan, testCaseResults, uncertainCountByTest)
+		rep := &models.TestReport{
+			TestSet:              "test-set-0",
+			Status:               string(models.TestSetStatusPassed),
+			UncertainAnswerCount: totalUncertain,
+			Tests:                testCaseResults,
+		}
+		if got := testCaseResults[0].UncertainAnswers[0].Count; got != wantCalls {
+			t.Fatalf("calls=%d: grouped notice Count = %d, want %d (must not double)", wantCalls, got, wantCalls)
+		}
+		if got := models.TestUncertainAnswerCount(&testCaseResults[0]); got != wantCalls {
+			t.Fatalf("calls=%d: TestUncertainAnswerCount = %d, want %d", wantCalls, got, wantCalls)
+		}
+		if got := models.ReportUncertainAnswerCount(rep); got != wantCalls {
+			t.Fatalf("calls=%d: ReportUncertainAnswerCount = %d, want %d", wantCalls, got, wantCalls)
+		}
+		if rep.UncertainAnswerCount != wantCalls {
+			t.Fatalf("calls=%d: rep.UncertainAnswerCount = %d, want %d", wantCalls, rep.UncertainAnswerCount, wantCalls)
+		}
+	}
+
+	// Verify terminal summary names total calls and at most 5 test names + "and N more".
+	var eightTests []models.TestResult
+	for i := 1; i <= 8; i++ {
+		tid := fmt.Sprintf("test-%d", i)
+		eightTests = append(eightTests, models.TestResult{
+			Name:                 tid,
+			TestCaseID:           tid,
+			Status:               models.TestStatusPassed,
+			UncertainAnswerCount: 2,
+			UncertainAnswers: []models.UncertainAnswerNotice{
+				{
+					TestName: tid,
+					Protocol: "http",
+					Kind:     integrations.UncertainKindChangedValue,
+					Field:    "body.ref",
+					Reason:   integrations.UncertainReasonChangingValue,
+					Count:    2,
+				},
+			},
+		})
+	}
+	termMany := formatTerminalUncertainLines(&models.TestReport{
+		TestSet:              "test-set-many",
+		Status:               string(models.TestSetStatusPassed),
+		UncertainAnswerCount: 16,
+		Tests:                eightTests,
+	})
+	wantHeader := "16 calls in test-1, test-2, test-3, test-4, test-5 and 3 more"
+	if !strings.Contains(termMany, wantHeader) {
+		t.Fatalf("terminal summary missing %q:\n%s", wantHeader, termMany)
+	}
+	for _, hidden := range []string{"test-6", "test-7", "test-8"} {
+		if strings.Contains(termMany, hidden) {
+			t.Fatalf("terminal summary must list at most 5 test names, leaked %q:\n%s", hidden, termMany)
+		}
+	}
+	// Verify default ANSI color branch (pp.Fprintf) embeds details unquoted
+	// (no literal "\n" or "\t" escape sequences from strconv.Quote).
+	var colorBuf bytes.Buffer
+	colorFmt := "\tUncertain answers:  %s\n" + strings.ReplaceAll(termMany, "%", "%%")
+	if _, err := pp.Fprintf(&colorBuf, colorFmt, models.FormatUncertainAnswersCount(16)); err != nil {
+		t.Fatalf("pp.Fprintf failed: %v", err)
+	}
+	colorOut := colorBuf.String()
+	if strings.Contains(colorOut, `\n`) || strings.Contains(colorOut, `\t`) {
+		t.Fatalf("pp.Fprintf quoted terminal uncertain details instead of rendering lines:\n%s", colorOut)
+	}
+	if !strings.Contains(colorOut, wantHeader) {
+		t.Fatalf("pp.Fprintf output missing header %q:\n%s", wantHeader, colorOut)
 	}
 }

@@ -676,12 +676,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 // never request values). Dry-match / moved heldScope stores return nil from
 // headerPreferencePairsFor and emit nothing.
 func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, input *req, served *models.Mock, detected map[string][]string) {
-	if h.Logger == nil || len(detected) == 0 {
-		return
-	}
-	pairs := h.headerPreferencePairsFor(mockDb)
-	route := noticeRouteKey(input, served)
-	if pairs == nil || !pairs.EmitNoticeOnce("noise_detect:"+route) {
+	if len(detected) == 0 {
 		return
 	}
 	fields := make([]string, 0, len(detected))
@@ -689,6 +684,21 @@ func (h *HTTP) emitNoiseDetectNoticeOnce(mockDb integrations.MockMemDb, input *r
 		fields = append(fields, k)
 	}
 	sort.Strings(fields)
+	mockName := ""
+	if served != nil {
+		mockName = served.Name
+	}
+	for _, f := range fields {
+		integrations.RecordMarkedFieldDiffNotice(mockDb, "http", mockName, f, "", "", 0, 1)
+	}
+	if h.Logger == nil {
+		return
+	}
+	pairs := h.headerPreferencePairsFor(mockDb)
+	route := noticeRouteKey(input, served)
+	if pairs == nil || !pairs.EmitNoticeOnce("noise_detect:"+route) {
+		return
+	}
 	h.Logger.Info("http: learned dynamic request-body noise under --mock-noise-detection",
 		zap.String("route", route),
 		zap.Strings("fields", fields))

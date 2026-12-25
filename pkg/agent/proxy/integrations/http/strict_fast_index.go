@@ -1899,6 +1899,15 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if idx == start && (cursorStamp != 0 || useOwned) {
 				advCursorFn(cursorStamp, key, idx+1)
 			}
+			if claimedMock != nil {
+				integrations.RecordUncertainAnswer(db, models.UncertainAnswerNotice{
+					Protocol: "http",
+					Kind:     integrations.UncertainKindUncomparedPayload,
+					MockName: claimedMock.Name,
+					Field:    "body",
+					Reason:   integrations.UncertainReasonUncomparedPayload,
+				})
+			}
 			if h.Logger != nil {
 				if pairs := h.headerPreferencePairsFor(db); pairs != nil {
 					shape := noticeRouteKey(input, claimedMock)
@@ -2378,6 +2387,22 @@ func (h *HTTP) strictLastDoorServe(
 	if claimedMock != nil {
 		liveKey, hasLiveKey := liveCallRepeatKey(input, live)
 		bindingStore.recordLookalikeAnswer(testStamp, picked.Name, liveKey, hasLiveKey, picked, claimedMock, cand.pairs)
+	}
+	if claimedMock != nil {
+		fallbackField := cand.unclearField
+		if fallbackField == "" && len(cand.fields) > 0 {
+			fallbackField = cand.fields[0]
+		}
+		if fallbackField == "" {
+			fallbackField = "request"
+		}
+		integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+			Protocol: "http",
+			Kind:     integrations.UncertainKindUncomparedPayload,
+			MockName: claimedMock.Name,
+			Field:    fallbackField,
+			Reason:   integrations.UncertainReasonUncomparedPayload,
+		})
 	}
 	if h.Logger != nil && claimedMock != nil {
 		if pairs := h.headerPreferencePairsFor(mockDb); pairs != nil {

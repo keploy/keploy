@@ -9422,12 +9422,12 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 		mock.PIIMaskedRelaxedTests = unionTestNames(m.consumedList[idx].PIIMaskedRelaxedTests, mock.PIIMaskedRelaxedTests)
 		if len(m.consumedList[idx].UncertainAnswers) > 0 || m.consumedList[idx].UncertainAnswerCount > 0 || len(m.consumedList[idx].UncertainAnswerCounts) > 0 {
 			prevCount := m.consumedList[idx].UncertainAnswerCount
-			if prevCount < len(m.consumedList[idx].UncertainAnswers) {
-				prevCount = len(m.consumedList[idx].UncertainAnswers)
+			if s := models.SumUncertainNoticeCounts(m.consumedList[idx].UncertainAnswers); prevCount < s {
+				prevCount = s
 			}
 			curCount := mock.UncertainAnswerCount
-			if curCount < len(mock.UncertainAnswers) {
-				curCount = len(mock.UncertainAnswers)
+			if s := models.SumUncertainNoticeCounts(mock.UncertainAnswers); curCount < s {
+				curCount = s
 			}
 			mock.UncertainAnswers = models.MergeUncertainAnswersCapped(
 				m.consumedList[idx].UncertainAnswers,
@@ -9615,8 +9615,8 @@ func attachUncertainBucketToMockState(st *models.MockState, b *uncertainAnswerBu
 	}
 	st.UncertainAnswers = models.MergeUncertainAnswersCapped(st.UncertainAnswers, b.notices, models.MaxUncertainAnswersPerTest)
 	count := b.total
-	if count < len(b.notices) {
-		count = len(b.notices)
+	if s := models.SumUncertainNoticeCounts(b.notices); count < s {
+		count = s
 	}
 	st.UncertainAnswerCount += count
 	if len(b.byTest) > 0 {
@@ -9628,13 +9628,14 @@ func attachUncertainSingleToMockState(st *models.MockState, n models.UncertainAn
 	if st == nil {
 		return
 	}
+	addCnt := models.UncertainNoticeCount(n)
 	st.UncertainAnswers = models.AppendUncertainAnswerCapped(st.UncertainAnswers, n, models.MaxUncertainAnswersPerTest)
-	st.UncertainAnswerCount++
+	st.UncertainAnswerCount += addCnt
 	if n.TestName != "" {
 		if st.UncertainAnswerCounts == nil {
 			st.UncertainAnswerCounts = make(map[string]int)
 		}
-		st.UncertainAnswerCounts[n.TestName]++
+		st.UncertainAnswerCounts[n.TestName] += addCnt
 	}
 }
 

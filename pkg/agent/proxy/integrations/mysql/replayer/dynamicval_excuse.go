@@ -736,16 +736,12 @@ func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, m
 	if field == "" {
 		field = sqlShape
 	}
-	why := reason
-	if why == "" {
-		why = "unclear changing request value"
-	}
 	integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
 		Protocol: "mysql",
-		Kind:     "unclear_value",
+		Kind:     integrations.UncertainKindChangedValue,
 		MockName: mockName,
 		Field:    field,
-		Reason:   why,
+		Reason:   integrations.UncertainReasonChangingValue,
 	})
 	if logger == nil {
 		return
@@ -760,8 +756,22 @@ func noticeMySQLUnclearOnce(logger *zap.Logger, mockDb integrations.MockMemDb, m
 		zap.String("statement", sqlShape))
 }
 
-func noticeMySQLSpentReadFallbackOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
-	if logger == nil || isProbeMockDb(mockDb) {
+func noticeMySQLSpentReadFallbackOnce(logger *zap.Logger, mockDb integrations.MockMemDb, mockName, sqlShape string) {
+	if isProbeMockDb(mockDb) {
+		return
+	}
+	field := sqlShape
+	if field == "" {
+		field = "query"
+	}
+	integrations.RecordUncertainAnswer(mockDb, models.UncertainAnswerNotice{
+		Protocol: "mysql",
+		Kind:     integrations.UncertainKindChangedValue,
+		MockName: mockName,
+		Field:    field,
+		Reason:   integrations.UncertainReasonChangingValue,
+	})
+	if logger == nil {
 		return
 	}
 	key := "spent_read:" + sqlShape
