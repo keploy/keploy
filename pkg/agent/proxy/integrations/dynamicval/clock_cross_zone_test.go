@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.keploy.io/server/v3/pkg/models"
+	"gopkg.in/yaml.v3"
 )
 
 func TestSameClockDistanceAcrossZones(t *testing.T) {
@@ -248,9 +251,9 @@ func TestSameClockDistanceAcrossZones(t *testing.T) {
 			live: "/h/02", now: nowDec26IST, want: true,
 		},
 		{
-			name:     "row37c/IST/standalone_bare_hour",
+			name:     "row37c/IST/standalone_bare_hour_rejected_without_label",
 			recorded: "20", recordedAt: recDec24NightUTC,
-			live: "02", now: nowDec26IST, want: true,
+			live: "02", now: nowDec26IST, want: false,
 		},
 		{
 			name:     "row37c/IST/wrong_hour_compact",
@@ -613,7 +616,6 @@ func TestUTCToUTCOnlySameDistance(t *testing.T) {
 	}
 }
 
-// Both clocks in India (+05:30): only the same distance from the clock may fit.
 func TestISTToISTOnlySameDistance(t *testing.T) {
 	ist := time.FixedZone("IST", 5*3600+30*60)
 	at := func(s string) time.Time {
@@ -641,6 +643,194 @@ func TestISTToISTOnlySameDistance(t *testing.T) {
 		t.Logf("ROW %-52s got %-5v want %-5v same=%v", r.name, got, r.want, got == r.want)
 		if got != r.want {
 			t.Errorf("%s: got %v, want %v", r.name, got, r.want)
+		}
+	}
+}
+
+func TestSameNonUTCZoneOnlySameDistance(t *testing.T) {
+	cet := time.FixedZone("CET", 1*3600)
+	eat := time.FixedZone("EAT", 3*3600)
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	est := time.FixedZone("EST", -5*3600)
+
+	at := func(s string, loc *time.Location) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.In(loc)
+	}
+
+	rows := []struct {
+		name, rec string
+		recAt     time.Time
+		live      string
+		now       time.Time
+		want      bool
+	}{
+		// Berlin (+01:00)
+		{"CET control: this hour", "2026-12-25:14", at("2026-12-25T14:20:00+01:00", cet), "2026-12-26:14", at("2026-12-26T14:50:00+01:00", cet), true},
+		{"CET wrong: recorded this hour, asked 1h ago", "2026-12-25:14", at("2026-12-25T14:20:00+01:00", cet), "2026-12-26:13", at("2026-12-26T14:50:00+01:00", cet), false},
+		{"CET wrong: hour label swapped", "hour:13", at("2026-12-25T14:20:00+01:00", cet), "hour:14", at("2026-12-26T14:50:00+01:00", cet), false},
+		{"CET wrong: same day 5 min later repeat", "stats:2026-12-25:14", at("2026-12-25T14:20:00+01:00", cet), "stats:2026-12-25:13", at("2026-12-25T14:25:00+01:00", cet), false},
+		{"CET wrong: JS toISOString recorded -1h, asked now", "2026-12-25T12:20:00Z", at("2026-12-25T14:20:00+01:00", cet), "2026-12-26T13:50:00Z", at("2026-12-26T14:50:00+01:00", cet), false},
+		// Nairobi (+03:00)
+		{"EAT control: this hour", "2026-12-25:14", at("2026-12-25T14:20:00+03:00", eat), "2026-12-26:14", at("2026-12-26T14:50:00+03:00", eat), true},
+		{"EAT wrong: recorded this hour, asked 3h ago", "2026-12-25:14", at("2026-12-25T14:20:00+03:00", eat), "2026-12-26:11", at("2026-12-26T14:50:00+03:00", eat), false},
+		{"EAT wrong: SQL datetime recorded now, asked 3h ago", "2026-12-25 14:20:00", at("2026-12-25T14:20:00+03:00", eat), "2026-12-26 11:50:00", at("2026-12-26T14:50:00+03:00", eat), false},
+		// New York (-05:00)
+		{"EST control: this hour", "2026-12-25:14", at("2026-12-25T14:20:00-05:00", est), "2026-12-26:14", at("2026-12-26T14:50:00-05:00", est), true},
+		{"EST wrong: recorded this hour, asked 5h ago", "2026-12-25:14", at("2026-12-25T14:20:00-05:00", est), "2026-12-26:09", at("2026-12-26T14:50:00-05:00", est), false},
+		// India (+05:30) night & 5h offset
+		{"IST night control: today to today at 02:20", "2026-12-25", at("2026-12-25T02:20:00+05:30", ist), "2026-12-26", at("2026-12-26T02:20:00+05:30", ist), true},
+		{"IST night wrong: yesterday to today at 02:20", "2026-12-24", at("2026-12-25T02:20:00+05:30", ist), "2026-12-26", at("2026-12-26T02:20:00+05:30", ist), false},
+		{"IST wrong: recorded this hour, asked 5h ago", "2026-12-25:14", at("2026-12-25T14:20:00+05:30", ist), "2026-12-26:09", at("2026-12-26T14:50:00+05:30", ist), false},
+	}
+	for _, r := range rows {
+		got := SameClockDistanceAcrossZones(r.rec, r.recAt, r.live, r.now)
+		t.Logf("ROW %-52s got %-5v want %-5v same=%v", r.name, got, r.want, got == r.want)
+		if got != r.want {
+			t.Errorf("%s: got %v, want %v", r.name, got, r.want)
+		}
+	}
+}
+
+func TestCrossZoneBareTwoDigitAndLayoutsAndBounds(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	utc10 := time.Date(2026, 12, 25, 10, 15, 0, 0, time.UTC)
+	utc12 := time.Date(2026, 12, 26, 12, 30, 0, 0, time.UTC)
+	utc20 := time.Date(2026, 12, 26, 20, 40, 0, 0, time.UTC)
+
+	rows := []struct {
+		name, rec string
+		recAt     time.Time
+		live      string
+		now       time.Time
+		want      bool
+	}{
+		// Bare two-digit numbers without field name/label must NEVER match.
+		{"bare_two_digit/limit_10_vs_20", "10", utc10, "20", utc20, false},
+		{"bare_two_digit/type_id_10_vs_12", "10", utc10, "12", utc12, false},
+		{"bare_two_digit/page_10_vs_11", "10", utc10, "11", time.Date(2026, 12, 26, 11, 20, 0, 0, time.UTC), false},
+		// US & Indian ambiguous numeric dates try all layouts.
+		{"us_date/jan_2_to_jan_4_utc_to_ist", "01/02/2027", time.Date(2027, 1, 2, 20, 57, 0, 0, time.UTC), "01/04/2027", time.Date(2027, 1, 3, 20, 57, 0, 0, time.UTC).In(ist), true},
+		{"us_date/dec_5_to_dec_6_utc", "12/05/2026", time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC), "12/06/2026", time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC), true},
+		{"indian_date/unpadded_5_1_to_6_1_ist", "5/1/2027", time.Date(2027, 1, 5, 14, 0, 0, 0, ist), "6/1/2027", time.Date(2027, 1, 6, 14, 0, 0, 0, ist), true},
+		{"us_date/wrong_distance_rejected", "01/01/2027", time.Date(2027, 1, 2, 20, 57, 0, 0, time.UTC), "01/04/2027", time.Date(2027, 1, 3, 20, 57, 0, 0, time.UTC).In(ist), false},
+		// End-of-day (23:59:59) and local-midnight UTC (18:30:00Z = 00:00:00+05:30).
+		{"bounds/laravel_end_of_day_utc", "2026-12-25 23:59:59", time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC), "2026-12-26 23:59:59", time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC), true},
+		{"bounds/mongo_start_of_day_ist_in_utc", "2026-12-24T18:30:00Z", time.Date(2026, 12, 25, 10, 0, 0, 0, ist), "2026-12-25T18:30:00Z", time.Date(2026, 12, 26, 16, 0, 0, 0, ist), true},
+		{"bounds/mongo_start_of_day_ist_wrong_day_rejected", "2026-12-23T18:30:00Z", time.Date(2026, 12, 25, 10, 0, 0, 0, ist), "2026-12-25T18:30:00Z", time.Date(2026, 12, 26, 16, 0, 0, 0, ist), false},
+		// Explicit Z strings compare true instant offsets (never stripped to naive wall clocks).
+		{"explicit_z/utc_to_ist_future_5h30m_rejected", "2026-12-24T20:57:00Z", time.Date(2026, 12, 24, 20, 57, 0, 0, time.UTC), "2026-12-26T02:27:00Z", time.Date(2026, 12, 25, 20, 57, 0, 0, time.UTC).In(ist), false},
+		{"explicit_z/ist_to_utc_mirror_wrong_instant_rejected", "2026-12-25T02:27:00Z", time.Date(2026, 12, 25, 2, 27, 0, 0, ist), "2026-12-25T20:57:00Z", time.Date(2026, 12, 25, 20, 57, 0, 0, time.UTC), false},
+		// Time-of-day HH:MM and HH:MM:SS bounded to +/-3h so fixed business hours 11h away are rejected.
+		{"tod_bound/fixed_business_hhmm_11h_away_rejected", "09:00", time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC), "14:30", time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC).In(ist), false},
+		{"tod_bound/fixed_business_hhmmss_11h_away_rejected", "09:00:00", time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC), "14:30:00", time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC).In(ist), false},
+		// DST EDT (-04:00) -> EST (-05:00) fits; same-offset +/-1h is rejected.
+		{"dst/fixed_edt_to_est_fits", "2026-07-15T14", time.Date(2026, 7, 15, 14, 10, 0, 0, time.FixedZone("EDT", -4*3600)), "2026-12-25T13", time.Date(2026, 12, 25, 13, 10, 0, 0, time.FixedZone("EST", -5*3600)), true},
+		{"dst/same_offset_plus1h_rejected", "2026-12-25T14", time.Date(2026, 12, 25, 14, 10, 0, 0, time.FixedZone("EST", -5*3600)), "2026-12-25T15", time.Date(2026, 12, 25, 14, 10, 0, 0, time.FixedZone("EST", -5*3600)), false},
+	}
+	for _, r := range rows {
+		got := SameClockDistanceAcrossZones(r.rec, r.recAt, r.live, r.now)
+		if got != r.want {
+			t.Errorf("%s: got %v, want %v", r.name, got, r.want)
+		}
+	}
+}
+
+func TestPrbatchZonesRightAndWrongDistance(t *testing.T) {
+	ist := time.FixedZone("", 5*3600+1800)
+	ny := time.FixedZone("", -5*3600)
+	at := func(s string, z *time.Location) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.In(z)
+	}
+	rows := []struct {
+		name, rec string
+		recAt     time.Time
+		live      string
+		now       time.Time
+		want      bool
+	}{
+		{"IST->UTC this hour", "2026-12-25:17", at("2026-12-25T17:20:00+05:30", ist), "2026-12-26:12", at("2026-12-26T12:50:00Z", time.UTC), true},
+		{"IST->UTC recorded now, asked 3h ago", "2026-12-25:17", at("2026-12-25T17:20:00+05:30", ist), "2026-12-26:09", at("2026-12-26T12:50:00Z", time.UTC), false},
+		{"IST->UTC 3h ago both", "2026-12-25:14", at("2026-12-25T17:20:00+05:30", ist), "2026-12-26:09", at("2026-12-26T12:50:00Z", time.UTC), true},
+		{"UTC->IST this hour", "2026-12-25:11", at("2026-12-25T11:50:00Z", time.UTC), "2026-12-26:18", at("2026-12-26T18:20:00+05:30", ist), true},
+		{"UTC->IST recorded now, asked 3h ago", "2026-12-25:11", at("2026-12-25T11:50:00Z", time.UTC), "2026-12-26:15", at("2026-12-26T18:20:00+05:30", ist), false},
+		{"IST->IST this hour", "2026-12-25:17", at("2026-12-25T17:20:00+05:30", ist), "2026-12-26:18", at("2026-12-26T18:20:00+05:30", ist), true},
+		{"IST->IST recorded now, asked 2h ago", "2026-12-25:17", at("2026-12-25T17:20:00+05:30", ist), "2026-12-26:16", at("2026-12-26T18:20:00+05:30", ist), false},
+		{"IST->IST night, today", "2026-12-25", at("2026-12-25T03:20:00+05:30", ist), "2026-12-26", at("2026-12-26T03:20:00+05:30", ist), true},
+		{"UTC->NY yesterday both", "2026-12-24", at("2026-12-25T14:20:00Z", time.UTC), "2026-12-25", at("2026-12-26T09:50:00-05:00", ny), true},
+		{"UTC->NY recorded yesterday, asked today", "2026-12-24", at("2026-12-25T14:20:00Z", time.UTC), "2026-12-26", at("2026-12-26T09:50:00-05:00", ny), false},
+		{"NY->UTC this hour", "2026-12-25:09", at("2026-12-25T09:20:00-05:00", ny), "2026-12-26:14", at("2026-12-26T14:50:00Z", time.UTC), true},
+		{"NY->UTC recorded now, asked 1h ago", "2026-12-25:09", at("2026-12-25T09:20:00-05:00", ny), "2026-12-26:13", at("2026-12-26T14:50:00Z", time.UTC), false},
+		{"night IST->UTC, today->today", "2026-12-25", at("2026-12-25T03:20:00+05:30", ist), "2026-12-26", at("2026-12-26T14:50:00Z", time.UTC), true},
+		{"zone lost: never guess", "2026-12-25:17", at("2026-12-25T17:20:00+05:30", time.UTC), "2026-12-26:12", at("2026-12-26T12:50:00Z", time.UTC), false},
+		{"in a key, UTC->IST this hour", "rate:7:2026-12-25:11", at("2026-12-25T11:50:00Z", time.UTC), "rate:7:2026-12-26:18", at("2026-12-26T18:20:00+05:30", ist), true},
+		{"in a key, UTC->IST 1h ago asked", "rate:7:2026-12-25:11", at("2026-12-25T11:50:00Z", time.UTC), "rate:7:2026-12-26:17", at("2026-12-26T18:20:00+05:30", ist), false},
+		{"other user in the key", "rate:7:2026-12-25:11", at("2026-12-25T11:50:00Z", time.UTC), "rate:8:2026-12-26:18", at("2026-12-26T18:20:00+05:30", ist), false},
+		{"date+time UTC->UTC, other time", "2026-12-25 14:20:00", at("2026-12-25T14:20:00Z", time.UTC), "2026-12-26 13:50:00", at("2026-12-26T14:50:00Z", time.UTC), false},
+		{"date+time UTC->IST now", "2026-12-25 11:50:00", at("2026-12-25T11:50:00Z", time.UTC), "2026-12-26 18:20:00", at("2026-12-26T18:20:00+05:30", ist), true},
+	}
+	for _, r := range rows {
+		got := SameClockDistanceAcrossZones(r.rec, r.recAt, r.live, r.now)
+		t.Logf("ROW %-44s got %-5v want %-5v same=%v", r.name, got, r.want, got == r.want)
+		if got != r.want {
+			t.Errorf("%s: got %v, want %v", r.name, got, r.want)
+		}
+	}
+}
+
+func TestCrossZoneYAMLOffsetRoundTrip(t *testing.T) {
+	const rawYAML = "reqTimestampMock: 2026-12-26T02:32:21.578489851+05:30\n"
+	var hs models.HTTPSchema
+	if err := yaml.Unmarshal([]byte(rawYAML), &hs); err != nil {
+		t.Fatalf("yaml.Unmarshal HTTPSchema: %v", err)
+	}
+	if hs.ReqTimestampMock.IsZero() {
+		t.Fatalf("expected non-zero ReqTimestampMock after YAML load")
+	}
+	if _, off := hs.ReqTimestampMock.Zone(); off != 5*3600+30*60 {
+		t.Fatalf("expected +05:30 offset preserved after YAML load (got %s, off=%d)", hs.ReqTimestampMock.Format(time.RFC3339Nano), off)
+	}
+	nowUTC := time.Date(2026, 12, 25, 21, 5, 0, 0, time.UTC)
+	if !SameClockDistanceAcrossZones("2026-12-25", hs.ReqTimestampMock, "2026-12-24", nowUTC) {
+		t.Fatalf("expected YAML-loaded +05:30 recordedAt to match yesterday in UTC")
+	}
+}
+
+func TestClockDayMoved(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+	est := time.FixedZone("EST", -5*3600)
+	must := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	cases := []struct {
+		name  string
+		recAt time.Time
+		now   time.Time
+		want  bool
+	}{
+		{"zero_recAt", time.Time{}, must("2026-12-26T00:00:00Z"), false},
+		{"row37_utc_to_ist_next_day", must("2026-12-24T20:48:00Z"), must("2026-12-25T20:48:00Z").In(ist), true},
+		{"row37b_ist_rollover_same_utc_day", must("2026-12-25T06:22:00+05:30"), must("2026-12-26T02:22:00+05:30").In(ist), true},
+		{"row37_mirror_at_once_same_day", must("2026-12-26T02:33:00+05:30"), must("2026-12-25T21:05:00Z"), false},
+		{"row37d_ist_daytime_to_same_utc_day_ist_rolled", must("2026-12-25T14:30:00+05:30"), must("2026-12-25T21:12:00Z"), true},
+		{"mongo_b1_ist_midnight_plus30s", must("2026-12-25T19:29:00Z"), must("2026-12-25T19:29:30Z").In(ist), false},
+		{"mongo_b1_ny_0030_est_plus30s", must("2026-12-26T05:30:00Z"), must("2026-12-26T05:30:30Z").In(est), false},
+		{"mongo_b1_ny_2330_est_plus30s", must("2026-12-26T04:30:00Z"), must("2026-12-26T04:30:30Z").In(est), false},
+	}
+	for _, tc := range cases {
+		if got := ClockDayMoved(tc.recAt, tc.now); got != tc.want {
+			t.Errorf("%s: ClockDayMoved(%s, %s) = %v, want %v", tc.name, tc.recAt, tc.now, got, tc.want)
 		}
 	}
 }
