@@ -36,11 +36,16 @@ var (
 	// floor required for spilling test results.
 	ErrSpillLowDiskSpace = errors.New("report spill: available disk space below safety floor")
 
-	spillStatfsHookMu   sync.RWMutex
-	spillStatfsDirHook  func(dir string) (isTmpfs bool, availBytes, totalBytes int64, ok bool)
-	spillStatfsFileHook func(f *os.File) (availBytes, totalBytes int64, ok bool)
-	spillCgroupCurOnce  sync.Once
-	spillCgroupCurPath  string
+	spillStatfsHookMu     sync.RWMutex
+	spillStatfsDirHook    func(dir string) (isTmpfs bool, availBytes, totalBytes int64, ok bool)
+	spillStatfsFileHook   func(f *os.File) (availBytes, totalBytes int64, ok bool)
+	spillPressureHookMu   sync.RWMutex
+	spillPressureHook     func() bool
+	spillCgroupCurOnce    sync.Once
+	spillCgroupCurPath    string
+	spillCgroupLimitOnce  sync.Once
+	spillCgroupLimitBytes int64
+	spillCgroupLimitOK    bool
 )
 
 // SetSpillStatfsForTest overrides Linux statfs/fstatfs queries in unit tests
@@ -257,11 +262,29 @@ func resolveSpillCgroupCurrentPath() string {
 	return spillCgroupCurPath
 }
 
+func resolveSpillCgroupLimit() (int64, bool) {
+	if raw := strings.TrimSpace(os.Getenv(memoryguard.EnvMemoryLimitBytes)); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			return n, true
+		}
+	}
+	spillCgroupLimitOnce.Do(func() {
+		spillCgroupLimitBytes, _, spillCgroupLimitOK = memoryguard.ReadContainerMemoryLimit()
+	})
+	return spillCgroupLimitBytes, spillCgroupLimitOK
+}
+
 // spillCgroupPressureHigh reports whether the current container cgroup is at
 // or above 75% of its memory limit, so paceSpillPageCache only blocks on
 // SYNC_FILE_RANGE_WAIT_BEFORE when memory headroom is tight.
 func spillCgroupPressureHigh() bool {
-	limit, _, ok := memoryguard.ReadContainerMemoryLimit()
+	spillPressureHookMu.RLock()
+	hook := spillPressureHook
+	spillPressureHookMu.RUnlock()
+	if hook != nil {
+		return hook()
+	}
+	limit, ok := resolveSpillCgroupLimit()
 	if !ok || limit <= 0 {
 		return false
 	}
@@ -285,12 +308,20 @@ func spillCgroupPressureHigh() bool {
 // past spillPageEvictMinBytes (128 MiB). Below that size with ample headroom,
 // letting the short-lived unlinked spill file stay in RAM page cache avoids
 // forcing physical disk writeback and cold read-back on busy disks before the
-// file is closed at set end.
-func paceSpillPageCache(f *os.File, writtenEnd int64, evictedOff *int64) {
+// file is closed at set end. pressureCheckedOff throttles cgroup pressure
+// checks to at most once per spillPageEvictStep without advancing evictedOff,
+// so any later eviction still drains from offset 0.
+func paceSpillPageCache(f *os.File, writtenEnd int64, evictedOff, pressureCheckedOff *int64) {
 	if f == nil || evictedOff == nil || writtenEnd-*evictedOff < spillPageEvictStep {
 		return
 	}
+	if writtenEnd < spillPageEvictMinBytes && pressureCheckedOff != nil && writtenEnd-*pressureCheckedOff < spillPageEvictStep {
+		return
+	}
 	pressureHigh := spillCgroupPressureHigh()
+	if pressureCheckedOff != nil {
+		*pressureCheckedOff = writtenEnd
+	}
 	if !pressureHigh && writtenEnd < spillPageEvictMinBytes {
 		return
 	}

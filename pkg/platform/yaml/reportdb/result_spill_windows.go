@@ -134,7 +134,7 @@ func checkSpillFileFreeSpace(f *os.File, fileOff, writeLen int64, checkedOff *in
 	return nil
 }
 
-func paceSpillPageCache(_ *os.File, _ int64, _ *int64) {}
+func paceSpillPageCache(_ *os.File, _ int64, _, _ *int64) {}
 
 func evictSpillReadPages(_ *os.File, _ int64, _ *int64, _ bool) {}
 
