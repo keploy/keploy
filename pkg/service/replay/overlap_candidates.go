@@ -402,12 +402,16 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 			if resAt < reqAt {
 				resAt = reqAt
 			}
+			noLend := models.IsMessageDelivery(mk) || models.IsAnswerPlaced(mk)
+			if noLend {
+				at = resAt
+			}
 			tm := overlapTimedMock{
 				name:   mk.Name,
 				at:     at,
 				reqAt:  reqAt,
 				resAt:  resAt,
-				noLend: models.IsMessageDelivery(mk) || models.IsAnswerPlaced(mk),
+				noLend: noLend,
 			}
 			if mocksSorted && len(mocks) > 0 {
 				prev := mocks[len(mocks)-1]

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1685,6 +1686,17 @@ func TestOverlapExactMatch_QueueDeliveryNotLentToReorderedInner(t *testing.T) {
 				},
 				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
 			}
+			mAfterPop := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.GENERIC,
+				Name:    "mock-after-brpop",
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks", "lifetime": "perTest", "operation": "BRPOPTest"},
+					ReqTimestampMock: ms(70),
+					ResTimestampMock: ms(95),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+			}
 			mkAudit := func(mName string, at, res time.Time) *models.Mock {
 				m := recordedHTTPPostMock(mName, "audit.local", "/audit", `{"op":"audit"}`, `{"ok":true}`, at)
 				m.Spec.ResTimestampMock = res
@@ -1695,13 +1707,14 @@ func TestOverlapExactMatch_QueueDeliveryNotLentToReorderedInner(t *testing.T) {
 				mkAudit("mock-audit-1", ms(30), ms(32)),
 				mInPop,
 				mkAudit("mock-audit-2", ms(40), ms(42)),
+				mAfterPop,
 				mkAudit("mock-audit-3", ms(95), ms(97)),
 			}
 
 			var mappings map[string][]models.MockEntry
 			if withMap {
 				mappings = map[string][]models.MockEntry{
-					tO.Name: {{Name: "mock-pre-brpop"}, {Name: "mock-audit-1"}, {Name: "mock-in-brpop"}, {Name: "mock-audit-3"}},
+					tO.Name: {{Name: "mock-pre-brpop"}, {Name: "mock-audit-1"}, {Name: "mock-in-brpop"}, {Name: "mock-after-brpop"}, {Name: "mock-audit-3"}},
 					tC.Name: {{Name: "mock-audit-2"}},
 				}
 			}
@@ -1713,10 +1726,20 @@ func TestOverlapExactMatch_QueueDeliveryNotLentToReorderedInner(t *testing.T) {
 
 			p.noteOverlapBegin(tC.Name)
 			candsC := append(append([]string(nil), p.ownedServing(tC.Name)...), p.concurrentServing(tC.Name)...)
+			hasInPop := false
 			for _, c := range candsC {
-				if c == "mock-pre-brpop" || c == "mock-in-brpop" {
-					t.Fatalf("%s: queue delivery %s was lent to reordered inner C; cands=%v", name, c, candsC)
+				if c == "mock-pre-brpop" || c == "mock-after-brpop" {
+					t.Fatalf("%s: out-of-window delivery %s was lent to reordered inner C; cands=%v", name, c, candsC)
 				}
+				if c == "mock-in-brpop" {
+					hasInPop = true
+				}
+			}
+			if withMap && hasInPop {
+				t.Fatalf("%s: explicitly mapped forced delivery mock-in-brpop was lent to inner C; cands=%v", name, candsC)
+			}
+			if !withMap && !hasInPop {
+				t.Fatalf("%s: unmapped delivery answered inside C (35ms in [25,90]) should be visible to C; cands=%v", name, candsC)
 			}
 		})
 	}
@@ -2542,6 +2565,438 @@ func TestOverlapExactMatch_PreWindowOffersAllUnusedInExactGroup(t *testing.T) {
 		}
 		if !has1 || !has2 {
 			t.Fatalf("expected BOTH mock-client-1 and mock-client-2 offered to C; got has1=%v has2=%v cands=%v", has1, has2, candsC)
+		}
+	})
+}
+
+// TestOverlapExactMatch_DeliveryAnswerTimeDecides verifies that for every
+// delivered message (IsMessageDelivery / IsAnswerPlaced), the ANSWER timestamp
+// (resAt) decides visibility: visible to every open test in whose window the
+// answer lies until consumed, and hidden from all others — covering background
+// Kafka Fetch, Redis BRPOP / XREAD BLOCK, and SQS ReceiveMessage long polls.
+func TestOverlapExactMatch_DeliveryAnswerTimeDecides(t *testing.T) {
+	const host = "delivery-answer.local"
+	base := time.Date(2026, 12, 26, 1, 30, 0, 0, time.UTC)
+	ms := func(v float64) time.Time { return base.Add(time.Duration(v * float64(time.Millisecond))) }
+	mkPost := func(name, path, reqBody, respBody string, reqTS, resTS time.Time) *models.Mock {
+		m := recordedHTTPPostMock(name, host, path, reqBody, respBody, reqTS)
+		m.Spec.ResTimestampMock = resTS
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.LifetimeDerived = true
+		return m
+	}
+
+	// Row 1 (RunTestSet E2E): Kafka listener Fetch asked before O and C (-300ms)
+	// and answered at 45ms inside C (PUT /prices/7, [20,80]) while O (GET /report,
+	// [0,100]) is open, followed by G (GET /prices/7, [85,95]) reading the updated
+	// in-memory price map. Must pass in both KEPLOY_PROVEN=0/1 and nomap/withmap.
+	t.Run("kafka_listener_put_get_prices", func(t *testing.T) {
+		unregister := models.RegisterAnswerPlaced(models.HTTP, func(m *models.Mock) bool {
+			return m != nil && m.Spec.Metadata["operation"] == "KafkaFetchAnswerPlaced"
+		})
+		t.Cleanup(unregister)
+
+		for _, proven := range []string{"0", "1"} {
+			for _, withMap := range []bool{false, true} {
+				label := fmt.Sprintf("proven=%s/withmap=%v", proven, withMap)
+				t.Run(label, func(t *testing.T) {
+					t.Setenv(provenswitch.Env, proven)
+					var (
+						instr    *realExactHTTPInstr
+						priceMu  sync.Mutex
+						priceVal = "old"
+					)
+					app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+						mux.HandleFunc("/report", func(w http.ResponseWriter, r *http.Request) {
+							a.record(r)
+							s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+							if err != nil || s != http.StatusOK {
+								w.WriteHeader(http.StatusBadGateway)
+								_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v", s, err))
+								return
+							}
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_, _ = io.WriteString(w, b)
+						})
+						mux.HandleFunc("/prices/7", func(w http.ResponseWriter, r *http.Request) {
+							a.record(r)
+							if r.Method == http.MethodPut {
+								// Produce event + background Kafka listener receives its Fetch answer.
+								s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/kafka/fetch", `{"topic":"price.updated"}`)
+								if e1 != nil || s1 != http.StatusOK {
+									w.WriteHeader(http.StatusBadGateway)
+									_, _ = io.WriteString(w, fmt.Sprintf("fetch err %d/%v", s1, e1))
+									return
+								}
+								priceMu.Lock()
+								priceVal = b1
+								priceMu.Unlock()
+								s2, b2, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+								if e2 != nil || s2 != http.StatusOK {
+									w.WriteHeader(http.StatusBadGateway)
+									_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v", s2, e2))
+									return
+								}
+								w.Header().Set("Content-Type", "application/json")
+								w.WriteHeader(http.StatusOK)
+								_, _ = io.WriteString(w, b2)
+								return
+							}
+							// GET /prices/7 reads map updated by listener + writes audit.
+							s, _, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+							if err != nil || s != http.StatusOK {
+								w.WriteHeader(http.StatusBadGateway)
+								_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v", s, err))
+								return
+							}
+							priceMu.Lock()
+							v := priceVal
+							priceMu.Unlock()
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_, _ = io.WriteString(w, v)
+						})
+					})
+
+					tO := tmplCase(1, app.addr, http.MethodGet, "/report", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+					tC := tmplCase(2, app.addr, http.MethodPut, "/prices/7", nil, `{"price":42}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+					tG := tmplCase(3, app.addr, http.MethodGet, "/prices/7", nil, "", recorded(200, map[string]string{"Content-Type": "application/json"}, `{"price":42}`, nil))
+					tO.HTTPReq.Timestamp, tO.HTTPResp.Timestamp = ms(0), ms(100)
+					tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(20), ms(80)
+					tG.HTTPReq.Timestamp, tG.HTTPResp.Timestamp = ms(85), ms(95)
+					cases := []*models.TestCase{tO, tC, tG}
+
+					mFetch := mkPost("mock-kafka-fetch", "/kafka/fetch", `{"topic":"price.updated"}`, `{"price":42}`, ms(-300), ms(45))
+					mFetch.Spec.Metadata["operation"] = "KafkaFetchAnswerPlaced"
+					if !models.IsAnswerPlaced(mFetch) {
+						t.Fatalf("test setup: expected mFetch to satisfy models.IsAnswerPlaced")
+					}
+					mocks := []*models.Mock{
+						mFetch,
+						mkPost("mock-audit-c", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(60), ms(62)),
+						mkPost("mock-audit-g", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(90), ms(92)),
+						mkPost("mock-audit-o", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(98), ms(99)),
+					}
+
+					h := newTmplHarness(t, &tmplConf{}, cases, nil)
+					h.r.mockDB = &prMockDB{filtered: mocks}
+					if withMap {
+						h.r.mappingDB = &shMappingDB{
+							prMappingDB: &prMappingDB{},
+							mapping: &models.Mapping{
+								TestSetID: "test-set-0",
+								Source:    models.MappingSourceKeployTest,
+								TestCases: []models.MappedTestCase{
+									{ID: tO.Name, Mocks: []models.MockEntry{{Name: "mock-kafka-fetch"}, {Name: "mock-audit-o"}}},
+									{ID: tC.Name, Mocks: []models.MockEntry{{Name: "mock-audit-c"}}},
+									{ID: tG.Name, Mocks: []models.MockEntry{{Name: "mock-audit-g"}}},
+								},
+							},
+						}
+					}
+					instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+					t.Cleanup(func() { instr.mm.Close() })
+					instr.cases = cases
+					h.r.instrumentation = instr
+					h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+					h.run(t)
+
+					for _, tc := range cases {
+						res := h.result(t, tc.Name)
+						if res.Status != models.TestStatusPassed {
+							t.Fatalf("%s (%s) failed: status=%s body=%q unconsumed=%+v",
+								tc.Name, label, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	// Row 2: Redis BRPOP and XREAD BLOCK background workers asked before O/C
+	// (-300ms) and answered at 45ms inside both O [0,100] and C [20,80]:
+	// visible to C until consumed, never visible to G [85,95], never lent
+	// after consumption, and a BRPOP answered at 15ms (before C opened) stays
+	// hidden from C.
+	for _, opName := range []string{"RedisBRPOPWorker", "RedisXReadBlockWorker"} {
+		t.Run(opName, func(t *testing.T) {
+			unregister := models.RegisterAnswerPlaced(models.GENERIC, func(m *models.Mock) bool {
+				return m != nil && m.Spec.Metadata["operation"] == opName
+			})
+			t.Cleanup(unregister)
+
+			for _, withMap := range []bool{false, true} {
+				t.Run(fmt.Sprintf("withmap=%v", withMap), func(t *testing.T) {
+					tO := tmplCase(1, "shop.test", http.MethodGet, "/report", nil, "", recorded(200, nil, "o", nil))
+					tC := tmplCase(2, "shop.test", http.MethodPost, "/orders", nil, `{"id":1}`, recorded(200, nil, "c", nil))
+					tG := tmplCase(3, "shop.test", http.MethodGet, "/orders/1", nil, "", recorded(200, nil, "g", nil))
+					tO.HTTPReq.Timestamp, tO.HTTPResp.Timestamp = ms(0), ms(100)
+					tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(20), ms(80)
+					tG.HTTPReq.Timestamp, tG.HTTPResp.Timestamp = ms(85), ms(95)
+					cases := []*models.TestCase{tO, tC, tG}
+
+					mInC := &models.Mock{
+						Version: models.GetVersion(),
+						Kind:    models.GENERIC,
+						Name:    "mock-pop-in-c",
+						Spec: models.MockSpec{
+							Metadata:         map[string]string{"type": "mocks", "lifetime": "perTest", "operation": opName},
+							ReqTimestampMock: ms(-300),
+							ResTimestampMock: ms(45),
+						},
+						TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+					}
+					mBeforeC := &models.Mock{
+						Version: models.GetVersion(),
+						Kind:    models.GENERIC,
+						Name:    "mock-pop-before-c",
+						Spec: models.MockSpec{
+							Metadata:         map[string]string{"type": "mocks", "lifetime": "perTest", "operation": opName},
+							ReqTimestampMock: ms(-300),
+							ResTimestampMock: ms(15),
+						},
+						TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+					}
+					mocks := []*models.Mock{
+						mBeforeC,
+						mInC,
+						mkPost("mock-audit-c", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(60), ms(62)),
+						mkPost("mock-audit-g", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(90), ms(92)),
+						mkPost("mock-audit-o", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(98), ms(99)),
+					}
+
+					r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+					var (
+						wm          map[string][]models.MockEntry
+						worker      []models.MockEntry
+						fromWindows bool
+					)
+					if withMap {
+						wm = map[string][]models.MockEntry{
+							tO.Name: {{Name: "mock-pop-before-c"}, {Name: "mock-pop-in-c"}, {Name: "mock-audit-o"}},
+							tC.Name: {{Name: "mock-audit-c"}},
+							tG.Name: {{Name: "mock-audit-g"}},
+						}
+					} else {
+						wm, worker, _ = r.windowOwnershipOf("ts-redis-worker", cases, "test", nil, mocks, nil)
+						fromWindows = true
+					}
+					p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+					r.exact = p
+					var mappingCounts map[string][]models.MockEntry
+					if withMap {
+						mappingCounts = wm
+					}
+					r.planOverlapCandidatesWithCounts("ts-redis-worker", cases, nil, fromWindows, mappingCounts, mocks, nil)
+
+					p.noteOverlapBegin(tC.Name)
+					candsC := append(append([]string(nil), p.ownedServing(tC.Name)...), p.concurrentServing(tC.Name)...)
+					hasInC, hasBeforeC := false, false
+					for _, c := range candsC {
+						if c == "mock-pop-in-c" {
+							hasInC = true
+						}
+						if c == "mock-pop-before-c" {
+							hasBeforeC = true
+						}
+					}
+					if !hasInC {
+						t.Fatalf("%s (withmap=%v): answer-in-window pop (-300..45ms) hidden from C [20,80]; cands=%v", opName, withMap, candsC)
+					}
+					if hasBeforeC {
+						t.Fatalf("%s (withmap=%v): pop answered before C (-300..15ms) must stay hidden from C [20,80]; cands=%v", opName, withMap, candsC)
+					}
+
+					// Mark consumed by C; neither G nor O should receive it via overlap candidates.
+					p.noteOverlapDone(tC.Name, []models.MockState{
+						{Name: "mock-pop-in-c"},
+						{Name: "mock-audit-c"},
+					})
+					p.noteOverlapBegin(tG.Name)
+					for _, c := range p.concurrentServing(tG.Name) {
+						if c == "mock-pop-in-c" || c == "mock-pop-before-c" {
+							t.Fatalf("%s (withmap=%v): G [85,95] must not see earlier delivery %s", opName, withMap, c)
+						}
+					}
+					p.noteOverlapDone(tG.Name, []models.MockState{{Name: "mock-audit-g"}})
+					p.noteOverlapBegin(tO.Name)
+					for _, c := range p.concurrentServing(tO.Name) {
+						if c == "mock-pop-in-c" {
+							t.Fatalf("%s (withmap=%v): consumed delivery mock-pop-in-c must not be re-offered to O", opName, withMap)
+						}
+					}
+				})
+			}
+		})
+	}
+
+	// Row 3 (RunTestSet E2E): SQS ReceiveMessage long-poll asked BEFORE C
+	// and answered INSIDE C (45ms, C=[20,80], O=[0,100]), plus an SQS
+	// ReceiveMessage asked INSIDE C (70ms) and answered AFTER C (85ms, inside O)
+	// which MUST stay hidden from C and be answered for O. Tested both with
+	// production-like AnswerPlaced registration (poll asked before O at -300ms)
+	// and with plain IsMessageDelivery only (poll asked inside O at 10ms).
+	t.Run("sqs_long_poll_answer_time_decides", func(t *testing.T) {
+		for _, answerPlaced := range []bool{true, false} {
+			for _, proven := range []string{"0", "1"} {
+				label := fmt.Sprintf("answerPlaced=%v/KEPLOY_PROVEN=%s", answerPlaced, proven)
+				t.Run(label, func(t *testing.T) {
+					if answerPlaced {
+						unregister := models.RegisterAnswerPlaced(models.HTTP, func(m *models.Mock) bool {
+							return models.IsMessageDelivery(m)
+						})
+						t.Cleanup(unregister)
+					}
+					t.Setenv(provenswitch.Env, proven)
+					var instr *realExactHTTPInstr
+					app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+						mux.HandleFunc("/outer-worker", func(w http.ResponseWriter, r *http.Request) {
+							a.record(r)
+							s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/sqs/queue?Action=ReceiveMessage", `Action=ReceiveMessage&WaitTimeSeconds=20`)
+							if e1 != nil || s1 != http.StatusOK {
+								w.WriteHeader(http.StatusBadGateway)
+								_, _ = io.WriteString(w, fmt.Sprintf("outer sqs err %d/%v", s1, e1))
+								return
+							}
+							s2, b2, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+							if e2 != nil || s2 != http.StatusOK {
+								w.WriteHeader(http.StatusBadGateway)
+								_, _ = io.WriteString(w, fmt.Sprintf("outer audit err %d/%v", s2, e2))
+								return
+							}
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_, _ = io.WriteString(w, b1+"|"+b2)
+						})
+						mux.HandleFunc("/inner-worker", func(w http.ResponseWriter, r *http.Request) {
+							a.record(r)
+							s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/sqs/queue?Action=ReceiveMessage", `Action=ReceiveMessage&WaitTimeSeconds=20`)
+							if e1 != nil || s1 != http.StatusOK {
+								w.WriteHeader(http.StatusBadGateway)
+								_, _ = io.WriteString(w, fmt.Sprintf("inner sqs err %d/%v", s1, e1))
+								return
+							}
+							s2, b2, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+							if e2 != nil || s2 != http.StatusOK {
+								w.WriteHeader(http.StatusBadGateway)
+								_, _ = io.WriteString(w, fmt.Sprintf("inner audit err %d/%v", s2, e2))
+								return
+							}
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_, _ = io.WriteString(w, b1+"|"+b2)
+						})
+					})
+
+					const (
+						msgC = `<ReceiveMessageResponse><ReceiveMessageResult><Message><MessageId>msg-c</MessageId></Message></ReceiveMessageResult></ReceiveMessageResponse>`
+						msgO = `<ReceiveMessageResponse><ReceiveMessageResult><Message><MessageId>msg-o</MessageId></Message></ReceiveMessageResult></ReceiveMessageResponse>`
+					)
+					tO := tmplCase(1, app.addr, http.MethodPost, "/outer-worker", nil, `{"id":"O"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, msgO+`|{"ok":true}`, nil))
+					tC := tmplCase(2, app.addr, http.MethodPost, "/inner-worker", nil, `{"id":"C"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, msgC+`|{"ok":true}`, nil))
+					tO.HTTPReq.Timestamp, tO.HTTPResp.Timestamp = ms(0), ms(100)
+					tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(20), ms(80)
+					cases := []*models.TestCase{tO, tC}
+
+					reqC := ms(10)
+					if answerPlaced {
+						reqC = ms(-300)
+					}
+					mSQSC := mkPost("mock-sqs-c", "/sqs/queue?Action=ReceiveMessage", `Action=ReceiveMessage&WaitTimeSeconds=20`, msgC, reqC, ms(45))
+					mSQSO := mkPost("mock-sqs-o", "/sqs/queue?Action=ReceiveMessage", `Action=ReceiveMessage&WaitTimeSeconds=20`, msgO, ms(70), ms(85))
+					if !models.IsMessageDelivery(mSQSC) || !models.IsMessageDelivery(mSQSO) {
+						t.Fatalf("test setup: expected SQS mocks to satisfy models.IsMessageDelivery")
+					}
+					mocks := []*models.Mock{
+						mSQSC,
+						mkPost("mock-audit-c", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(60), ms(62)),
+						mSQSO,
+						mkPost("mock-audit-o", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(95), ms(97)),
+					}
+
+					h := newTmplHarness(t, &tmplConf{}, cases, nil)
+					h.r.mockDB = &prMockDB{filtered: mocks}
+					instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+					t.Cleanup(func() { instr.mm.Close() })
+					instr.cases = cases
+					h.r.instrumentation = instr
+					h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+					h.run(t)
+
+					for _, tc := range cases {
+						res := h.result(t, tc.Name)
+						if res.Status != models.TestStatusPassed {
+							t.Fatalf("%s (%s) failed: status=%s body=%q unconsumed=%+v",
+								tc.Name, label, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	// Row 4 (worker.late): a delivered message owned by O in mappings.yaml whose
+	// answer arrives 5ms AFTER O's HTTP 202 response (80..105ms vs O=[0,100])
+	// MUST stay with its owner O via ownedServing(O) and stay hidden from C [20,80].
+	t.Run("worker_late_owned_by_mapping_after_window", func(t *testing.T) {
+		unregister := models.RegisterAnswerPlaced(models.GENERIC, func(m *models.Mock) bool {
+			return m != nil && m.Spec.Metadata["operation"] == "WorkerLatePop"
+		})
+		t.Cleanup(unregister)
+
+		tO := tmplCase(1, "shop.test", http.MethodPost, "/jobs", nil, `{"id":"O"}`, recorded(202, nil, "accepted", nil))
+		tC := tmplCase(2, "shop.test", http.MethodGet, "/report", nil, "", recorded(200, nil, "c", nil))
+		tO.HTTPReq.Timestamp, tO.HTTPResp.Timestamp = ms(0), ms(100)
+		tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(20), ms(80)
+		cases := []*models.TestCase{tO, tC}
+
+		mLate := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GENERIC,
+			Name:    "mock-late-pop",
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks", "lifetime": "perTest", "operation": "WorkerLatePop"},
+				ReqTimestampMock: ms(80),
+				ResTimestampMock: ms(105),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+		}
+		mocks := []*models.Mock{
+			mkPost("mock-audit-c", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(50), ms(52)),
+			mkPost("mock-audit-o", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(95), ms(97)),
+			mLate,
+		}
+		wm := map[string][]models.MockEntry{
+			tO.Name: {{Name: "mock-audit-o"}, {Name: "mock-late-pop"}},
+			tC.Name: {{Name: "mock-audit-c"}},
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		p := newExactPlanWithExcluded(wm, nil, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("ts-worker-late", cases, nil, false, wm, mocks, nil)
+
+		p.noteOverlapBegin(tC.Name)
+		for _, c := range append(append([]string(nil), p.ownedServing(tC.Name)...), p.concurrentServing(tC.Name)...) {
+			if c == "mock-late-pop" {
+				t.Fatalf("worker.late: C [20,80] must not receive O's late delivery mock-late-pop")
+			}
+		}
+		p.noteOverlapDone(tC.Name, []models.MockState{{Name: "mock-audit-c"}})
+
+		p.noteOverlapBegin(tO.Name)
+		ownedO := p.ownedServing(tO.Name)
+		hasLate := false
+		for _, c := range ownedO {
+			if c == "mock-late-pop" {
+				hasLate = true
+				break
+			}
+		}
+		if !hasLate {
+			t.Fatalf("worker.late: owner O must keep its mapped late delivery mock-late-pop in ownedServing; got %v", ownedO)
 		}
 	})
 }
