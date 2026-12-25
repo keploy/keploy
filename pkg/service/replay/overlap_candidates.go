@@ -111,10 +111,11 @@ type overlapWinSpan struct {
 }
 
 type overlapTimedMock struct {
-	name  string
-	at    int64
-	reqAt int64
-	resAt int64
+	name   string
+	at     int64
+	reqAt  int64
+	resAt  int64
+	noLend bool
 }
 
 // overlapPlan stores compact sorted test-window spans (with prefix top-2 end
@@ -142,6 +143,7 @@ type overlapPlan struct {
 	winHasOpen               []bool
 	winSelected              []bool
 	compUngrouped            [][]int32
+	compExactGroups          [][]int32
 	shapeStats               overlapShapePlanStats
 	mockComp                 []int32
 	mockUncertain            []bool
@@ -362,7 +364,13 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 			if resAt < reqAt {
 				resAt = reqAt
 			}
-			tm := overlapTimedMock{name: mk.Name, at: at, reqAt: reqAt, resAt: resAt}
+			tm := overlapTimedMock{
+				name:   mk.Name,
+				at:     at,
+				reqAt:  reqAt,
+				resAt:  resAt,
+				noLend: models.IsMessageDelivery(mk) || models.IsAnswerPlaced(mk),
+			}
 			if mocksSorted && len(mocks) > 0 {
 				prev := mocks[len(mocks)-1]
 				if at < prev.at {

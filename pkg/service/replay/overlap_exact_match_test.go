@@ -452,11 +452,11 @@ func TestOverlapExactMatch_ForcedOwnershipAndFallbacks(t *testing.T) {
 			t.Fatalf("selected T2 alone got %v; want [%s] (must not steal T1's %s)", gotT2Sel, byLogical["m3"], byLogical["m2"])
 		}
 		// When BOTH t1 and t2 ARE selected, t2 still gets its own m3 first, and
-		// selected-unfinished t1's in-window forced m2 is offered right after
-		// (before any outside-window component fallback).
+		// selected-unfinished t1's in-window forced m2 is offered dead last
+		// (strictly after outside-window component fallback).
 		candsT2Full := offered(pFull, t2)
-		if len(candsT2Full) < 2 || candsT2Full[0] != byLogical["m3"] || candsT2Full[1] != byLogical["m2"] {
-			t.Fatalf("full-selection T2 candidates = %v; want %s first and %s second", candsT2Full, byLogical["m3"], byLogical["m2"])
+		if len(candsT2Full) < 2 || candsT2Full[0] != byLogical["m3"] || candsT2Full[len(candsT2Full)-1] != byLogical["m2"] {
+			t.Fatalf("full-selection T2 candidates = %v; want %s first and %s last", candsT2Full, byLogical["m3"], byLogical["m2"])
 		}
 	})
 
@@ -686,10 +686,10 @@ func TestOverlapExactMatch_ForcedOwnershipAndFallbacks(t *testing.T) {
 			t2.Name: {{Name: "mock-2"}},
 		}
 		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
-		wm, worker, _ := r.windowOwnershipOf("ts-b7", cases, "test", nil, mocks, nil)
+		wm, worker, _ := r.windowOwnershipOf("ts-answer-placed", cases, "test", nil, mocks, nil)
 		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
 		r.exact = p
-		r.planOverlapCandidatesWithCounts("ts-b7", cases, nil, true, mappings, mocks, nil)
+		r.planOverlapCandidatesWithCounts("ts-answer-placed", cases, nil, true, mappings, mocks, nil)
 		p.overlap.ensureMockIndex()
 		if got := p.overlap.forcedOwnerOf(int(p.overlap.mockIdxByName["mock-1"])); got != 0 {
 			t.Fatalf("answer-placed mock-1 (reqAt=5ms < T2.Start=20ms) forcedOwner = %d; want 0 (T1)", got)
@@ -1162,130 +1162,134 @@ func TestOverlapExactMatch_RunTestSet_RetryPassing_UngroupedForced(t *testing.T)
 // populates the process cache and all three tests pass (3/3 green).
 func TestOverlapExactMatch_RunTestSet_LazyOAuthTokenPostReordered(t *testing.T) {
 	const host = "oauth-lazy.local"
-	t.Setenv(provenswitch.Env, "1")
-	base := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
-	ms := func(v float64) time.Time { return base.Add(time.Duration(v * float64(time.Millisecond))) }
+	for _, proven := range []string{"0", "1"} {
+		t.Run("KEPLOY_PROVEN="+proven, func(t *testing.T) {
+			t.Setenv(provenswitch.Env, proven)
+			base := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+			ms := func(v float64) time.Time { return base.Add(time.Duration(v * float64(time.Millisecond))) }
 
-	var (
-		instr       *realExactHTTPInstr
-		cachedToken string
-	)
-	ensureToken := func(ctx context.Context) (string, error) {
-		if cachedToken != "" {
-			return cachedToken, nil
-		}
-		status, body, err := instr.callUpstreamPostThroughStrictHTTP(ctx, host, "/oauth/token", `grant_type=client_credentials`)
-		if err != nil || status != http.StatusOK {
-			return "", fmt.Errorf("token status=%d err=%v", status, err)
-		}
-		cachedToken = body
-		return cachedToken, nil
-	}
+			var (
+				instr       *realExactHTTPInstr
+				cachedToken string
+			)
+			ensureToken := func(ctx context.Context) (string, error) {
+				if cachedToken != "" {
+					return cachedToken, nil
+				}
+				status, body, err := instr.callUpstreamPostThroughStrictHTTP(ctx, host, "/oauth/token", `grant_type=client_credentials`)
+				if err != nil || status != http.StatusOK {
+					return "", fmt.Errorf("token status=%d err=%v", status, err)
+				}
+				cachedToken = body
+				return cachedToken, nil
+			}
 
-	app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
-		mux.HandleFunc("/a", func(w http.ResponseWriter, r *http.Request) {
-			a.record(r)
-			if _, err := ensureToken(r.Context()); err != nil {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, err.Error())
-				return
+			app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+				mux.HandleFunc("/a", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					if _, err := ensureToken(r.Context()); err != nil {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, err.Error())
+						return
+					}
+					s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+					s2, b2, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+					if e1 != nil || s1 != http.StatusOK || e2 != nil || s2 != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v %d/%v", s1, e1, s2, e2))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, b1+"|"+b2)
+				})
+				mux.HandleFunc("/b", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					if _, err := ensureToken(r.Context()); err != nil {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, err.Error())
+						return
+					}
+					s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/other", `{"op":"other"}`)
+					if err != nil || s != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, fmt.Sprintf("other err %d/%v", s, err))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, b)
+				})
+				mux.HandleFunc("/c", func(w http.ResponseWriter, r *http.Request) {
+					a.record(r)
+					if _, err := ensureToken(r.Context()); err != nil {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, err.Error())
+						return
+					}
+					s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+					if err != nil || s != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v", s, err))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, b)
+				})
+			})
+
+			tA := tmplCase(1, app.addr, http.MethodPost, "/a", nil, `{"id":"A"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}|{"ok":true}`, nil))
+			tB := tmplCase(2, app.addr, http.MethodPost, "/b", nil, `{"id":"B"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"done":true}`, nil))
+			tC := tmplCase(3, app.addr, http.MethodPost, "/c", nil, `{"id":"C"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+			tA.HTTPReq.Timestamp, tA.HTTPResp.Timestamp = ms(0), ms(200)
+			tB.HTTPReq.Timestamp, tB.HTTPResp.Timestamp = ms(20), ms(230)
+			tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(50), ms(150)
+			cases := []*models.TestCase{tA, tB, tC}
+
+			mkPost := func(name, path, reqBody, respBody string, reqT, resT time.Time) *models.Mock {
+				m := recordedHTTPPostMock(name, host, path, reqBody, respBody, reqT)
+				m.Spec.ResTimestampMock = resT
+				return m
 			}
-			s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
-			s2, b2, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
-			if e1 != nil || s1 != http.StatusOK || e2 != nil || s2 != http.StatusOK {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v %d/%v", s1, e1, s2, e2))
-				return
+			mocks := []*models.Mock{
+				mkPost("mock-1", "/oauth/token", `grant_type=client_credentials`, `{"token":"tok-1"}`, ms(25), ms(30)),
+				mkPost("mock-2", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(60), ms(65)),
+				mkPost("mock-3", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(70), ms(75)),
+				mkPost("mock-4", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(170), ms(175)),
+				mkPost("mock-5", "/other", `{"op":"other"}`, `{"done":true}`, ms(210), ms(215)),
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, b1+"|"+b2)
+
+			h := newTmplHarness(t, &tmplConf{}, cases, nil)
+			h.r.mockDB = &prMockDB{filtered: mocks}
+			h.r.mappingDB = &shMappingDB{
+				prMappingDB: &prMappingDB{},
+				mapping: &models.Mapping{
+					TestSetID: "test-set-0",
+					Source:    models.MappingSourceKeployTest,
+					TestCases: []models.MappedTestCase{
+						{ID: tA.Name, Mocks: []models.MockEntry{{Name: "mock-1"}, {Name: "mock-2"}, {Name: "mock-4"}}},
+						{ID: tB.Name, Mocks: []models.MockEntry{{Name: "mock-5"}}},
+						{ID: tC.Name, Mocks: []models.MockEntry{{Name: "mock-3"}}},
+					},
+				},
+			}
+			instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+			t.Cleanup(func() { instr.mm.Close() })
+			instr.cases = cases
+			h.r.instrumentation = instr
+			h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+			h.run(t)
+
+			for _, tc := range cases {
+				res := h.result(t, tc.Name)
+				if res.Status != models.TestStatusPassed {
+					t.Fatalf("%s (proven=%s) failed: status=%s body=%q unconsumed=%+v",
+						tc.Name, proven, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
+				}
+			}
 		})
-		mux.HandleFunc("/b", func(w http.ResponseWriter, r *http.Request) {
-			a.record(r)
-			if _, err := ensureToken(r.Context()); err != nil {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, err.Error())
-				return
-			}
-			s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/other", `{"op":"other"}`)
-			if err != nil || s != http.StatusOK {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, fmt.Sprintf("other err %d/%v", s, err))
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, b)
-		})
-		mux.HandleFunc("/c", func(w http.ResponseWriter, r *http.Request) {
-			a.record(r)
-			if _, err := ensureToken(r.Context()); err != nil {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, err.Error())
-				return
-			}
-			s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
-			if err != nil || s != http.StatusOK {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v", s, err))
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, b)
-		})
-	})
-
-	tA := tmplCase(1, app.addr, http.MethodPost, "/a", nil, `{"id":"A"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}|{"ok":true}`, nil))
-	tB := tmplCase(2, app.addr, http.MethodPost, "/b", nil, `{"id":"B"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"done":true}`, nil))
-	tC := tmplCase(3, app.addr, http.MethodPost, "/c", nil, `{"id":"C"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
-	tA.HTTPReq.Timestamp, tA.HTTPResp.Timestamp = ms(0), ms(200)
-	tB.HTTPReq.Timestamp, tB.HTTPResp.Timestamp = ms(20), ms(230)
-	tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(50), ms(150)
-	cases := []*models.TestCase{tA, tB, tC}
-
-	mkPost := func(name, path, reqBody, respBody string, reqT, resT time.Time) *models.Mock {
-		m := recordedHTTPPostMock(name, host, path, reqBody, respBody, reqT)
-		m.Spec.ResTimestampMock = resT
-		return m
-	}
-	mocks := []*models.Mock{
-		mkPost("mock-1", "/oauth/token", `grant_type=client_credentials`, `{"token":"tok-1"}`, ms(25), ms(30)),
-		mkPost("mock-2", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(60), ms(65)),
-		mkPost("mock-3", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(70), ms(75)),
-		mkPost("mock-4", "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(170), ms(175)),
-		mkPost("mock-5", "/other", `{"op":"other"}`, `{"done":true}`, ms(210), ms(215)),
-	}
-
-	h := newTmplHarness(t, &tmplConf{}, cases, nil)
-	h.r.mockDB = &prMockDB{filtered: mocks}
-	h.r.mappingDB = &shMappingDB{
-		prMappingDB: &prMappingDB{},
-		mapping: &models.Mapping{
-			TestSetID: "test-set-0",
-			Source:    models.MappingSourceKeployTest,
-			TestCases: []models.MappedTestCase{
-				{ID: tA.Name, Mocks: []models.MockEntry{{Name: "mock-1"}, {Name: "mock-2"}, {Name: "mock-4"}}},
-				{ID: tB.Name, Mocks: []models.MockEntry{{Name: "mock-5"}}},
-				{ID: tC.Name, Mocks: []models.MockEntry{{Name: "mock-3"}}},
-			},
-		},
-	}
-	instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
-	t.Cleanup(func() { instr.mm.Close() })
-	instr.cases = cases
-	h.r.instrumentation = instr
-	h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
-
-	h.run(t)
-
-	for _, tc := range cases {
-		res := h.result(t, tc.Name)
-		if res.Status != models.TestStatusPassed {
-			t.Fatalf("%s failed: status=%s body=%q unconsumed=%+v",
-				tc.Name, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
-		}
 	}
 }
 
@@ -1631,4 +1635,505 @@ func BenchmarkOverlapPlan_49Tests_ExactMatch(b *testing.B) {
 	})
 	_ = wm
 	_ = worker
+}
+
+// TestOverlapExactMatch_QueueDeliveryNotLentToReorderedInner verifies that an
+// outer test's message delivery / answer-placed pop recording (e.g. Redis BRPOP,
+// Kafka Fetch, SQS ReceiveMessage) is NEVER lent to a reordered inner test via
+// the pre-window or selected-forced fallback lists (both with and without mappings).
+func TestOverlapExactMatch_QueueDeliveryNotLentToReorderedInner(t *testing.T) {
+	unregister := models.RegisterAnswerPlaced(models.GENERIC, func(m *models.Mock) bool {
+		return m != nil && m.Spec.Metadata["operation"] == "BRPOPTest"
+	})
+	t.Cleanup(unregister)
+
+	base := time.Date(2026, 12, 25, 18, 20, 0, 0, time.UTC)
+	ms := func(v float64) time.Time { return base.Add(time.Duration(v * float64(time.Millisecond))) }
+
+	for _, withMap := range []bool{false, true} {
+		name := "nomap"
+		if withMap {
+			name = "withmap"
+		}
+		t.Run(name, func(t *testing.T) {
+			tO := tmplCase(1, "shop.test", http.MethodPost, "/orders", nil, `{"id":1}`, recorded(200, nil, "ok", nil))
+			tC := tmplCase(2, "shop.test", http.MethodGet, "/report", nil, "", recorded(200, nil, "ok", nil))
+			tO.HTTPReq.Timestamp, tO.HTTPResp.Timestamp = ms(0), ms(100)
+			tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(25), ms(90)
+			cases := []*models.TestCase{tO, tC}
+
+			// Pre-window answer-placed BRPOP at 8ms + in-window forced message delivery at 35ms.
+			mPrePop := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.GENERIC,
+				Name:    "mock-pre-brpop",
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks", "lifetime": "perTest", "operation": "BRPOPTest"},
+					ReqTimestampMock: ms(4),
+					ResTimestampMock: ms(8),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+			}
+			mInPop := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.GENERIC,
+				Name:    "mock-in-brpop",
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks", "lifetime": "perTest", "operation": "BRPOPTest"},
+					ReqTimestampMock: ms(5),
+					ResTimestampMock: ms(35),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+			}
+			mkAudit := func(mName string, at, res time.Time) *models.Mock {
+				m := recordedHTTPPostMock(mName, "audit.local", "/audit", `{"op":"audit"}`, `{"ok":true}`, at)
+				m.Spec.ResTimestampMock = res
+				return m
+			}
+			mocks := []*models.Mock{
+				mPrePop,
+				mkAudit("mock-audit-1", ms(30), ms(32)),
+				mInPop,
+				mkAudit("mock-audit-2", ms(40), ms(42)),
+				mkAudit("mock-audit-3", ms(95), ms(97)),
+			}
+
+			var mappings map[string][]models.MockEntry
+			if withMap {
+				mappings = map[string][]models.MockEntry{
+					tO.Name: {{Name: "mock-pre-brpop"}, {Name: "mock-audit-1"}, {Name: "mock-in-brpop"}, {Name: "mock-audit-3"}},
+					tC.Name: {{Name: "mock-audit-2"}},
+				}
+			}
+			r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+			wm, worker, _ := r.windowOwnershipOf("ts-queue-nolend", cases, "test", nil, mocks, nil)
+			p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+			r.exact = p
+			r.planOverlapCandidatesWithCounts("ts-queue-nolend", cases, nil, true, mappings, mocks, nil)
+
+			p.noteOverlapBegin(tC.Name)
+			candsC := append(append([]string(nil), p.ownedServing(tC.Name)...), p.concurrentServing(tC.Name)...)
+			for _, c := range candsC {
+				if c == "mock-pre-brpop" || c == "mock-in-brpop" {
+					t.Fatalf("%s: queue delivery %s was lent to reordered inner C; cands=%v", name, c, candsC)
+				}
+			}
+		})
+	}
+}
+
+// TestOverlapExactMatch_RunTestSet_PreWindowGroupedAndOver16Triggers exercises
+// the three grouped/cap pre-window lazy-cache triggers through RunTestSet in
+// both KEPLOY_PROVEN=0 and KEPLOY_PROVEN=1, with and without mappings.yaml:
+//   - Trigger A: two parallel initial tests both fetch POST /oauth/token (grouped).
+//   - Trigger B: DynamoDB-style POST config row beside 8 same-path POST calls in C.
+//   - Trigger C: 17 distinct SELECTs before POST /oauth/token in O (past cap 16).
+func TestOverlapExactMatch_RunTestSet_PreWindowGroupedAndOver16Triggers(t *testing.T) {
+	base := time.Date(2026, 12, 25, 18, 25, 0, 0, time.UTC)
+	ms := func(v float64) time.Time { return base.Add(time.Duration(v * float64(time.Millisecond))) }
+
+	mkPost := func(name, host, path, reqBody, respBody string, reqT, resT time.Time) *models.Mock {
+		m := recordedHTTPPostMock(name, host, path, reqBody, respBody, reqT)
+		m.Spec.ResTimestampMock = resT
+		return m
+	}
+
+	// Trigger A: O1 [0,110] + O2 [2,100] each fetch POST /oauth/token (grouped),
+	// C [25,90] runs first on cold cache and needs POST /oauth/token.
+	t.Run("trigger_a_two_parallel_token_fetches_grouped", func(t *testing.T) {
+		const host = "trigger-a.local"
+		for _, proven := range []string{"0", "1"} {
+			for _, withMap := range []bool{false, true} {
+				label := fmt.Sprintf("proven=%s/withmap=%v", proven, withMap)
+				t.Run(label, func(t *testing.T) {
+					t.Setenv(provenswitch.Env, proven)
+					var (
+						instr       *realExactHTTPInstr
+						cachedToken string
+					)
+					ensureToken := func(ctx context.Context) error {
+						if cachedToken != "" {
+							return nil
+						}
+						st, body, err := instr.callUpstreamPostThroughStrictHTTP(ctx, host, "/oauth/token", `grant_type=client_credentials`)
+						if err != nil || st != http.StatusOK {
+							return fmt.Errorf("token status=%d err=%v", st, err)
+						}
+						cachedToken = body
+						return nil
+					}
+					app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+						handle := func(tag string) http.HandlerFunc {
+							return func(w http.ResponseWriter, r *http.Request) {
+								a.record(r)
+								if err := ensureToken(r.Context()); err != nil {
+									w.WriteHeader(http.StatusBadGateway)
+									_, _ = io.WriteString(w, err.Error())
+									return
+								}
+								s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"who":"`+tag+`"}`)
+								if err != nil || s != http.StatusOK {
+									w.WriteHeader(http.StatusBadGateway)
+									_, _ = io.WriteString(w, fmt.Sprintf("audit %s err %d/%v", tag, s, err))
+									return
+								}
+								w.Header().Set("Content-Type", "application/json")
+								w.WriteHeader(http.StatusOK)
+								_, _ = io.WriteString(w, b)
+							}
+						}
+						mux.HandleFunc("/report", handle("o1"))
+						mux.HandleFunc("/orders", handle("o2"))
+						mux.HandleFunc("/me", handle("c"))
+					})
+
+					tO1 := tmplCase(1, app.addr, http.MethodPost, "/report", nil, `{"id":"O1"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"a":"o1"}`, nil))
+					tO2 := tmplCase(2, app.addr, http.MethodPost, "/orders", nil, `{"id":"O2"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"a":"o2"}`, nil))
+					tC := tmplCase(3, app.addr, http.MethodPost, "/me", nil, `{"id":"C"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"a":"c"}`, nil))
+					tO1.HTTPReq.Timestamp, tO1.HTTPResp.Timestamp = ms(0), ms(110)
+					tO2.HTTPReq.Timestamp, tO2.HTTPResp.Timestamp = ms(2), ms(100)
+					tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(25), ms(90)
+					cases := []*models.TestCase{tO1, tO2, tC}
+
+					mocks := []*models.Mock{
+						mkPost("mock-1", host, "/oauth/token", `grant_type=client_credentials`, `{"token":"tok-a"}`, ms(5), ms(8)),
+						mkPost("mock-2", host, "/oauth/token", `grant_type=client_credentials`, `{"token":"tok-a"}`, ms(6), ms(9)),
+						mkPost("mock-3", host, "/audit", `{"who":"c"}`, `{"a":"c"}`, ms(80), ms(82)),
+						mkPost("mock-4", host, "/audit", `{"who":"o2"}`, `{"a":"o2"}`, ms(95), ms(97)),
+						mkPost("mock-5", host, "/audit", `{"who":"o1"}`, `{"a":"o1"}`, ms(105), ms(107)),
+					}
+					h := newTmplHarness(t, &tmplConf{}, cases, nil)
+					h.r.mockDB = &prMockDB{filtered: mocks}
+					if withMap {
+						h.r.mappingDB = &shMappingDB{
+							prMappingDB: &prMappingDB{},
+							mapping: &models.Mapping{
+								TestSetID: "test-set-0",
+								Source:    models.MappingSourceKeployTest,
+								TestCases: []models.MappedTestCase{
+									{ID: tO1.Name, Mocks: []models.MockEntry{{Name: "mock-1"}, {Name: "mock-5"}}},
+									{ID: tO2.Name, Mocks: []models.MockEntry{{Name: "mock-2"}, {Name: "mock-4"}}},
+									{ID: tC.Name, Mocks: []models.MockEntry{{Name: "mock-3"}}},
+								},
+							},
+						}
+					}
+					instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+					t.Cleanup(func() { instr.mm.Close() })
+					instr.cases = cases
+					h.r.instrumentation = instr
+					h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+					h.run(t)
+
+					for _, tc := range cases {
+						res := h.result(t, tc.Name)
+						if res.Res.StatusCode != http.StatusOK {
+							t.Fatalf("%s (%s) refused/wrong status: status=%s code=%d body=%q",
+								tc.Name, label, res.Status, res.Res.StatusCode, res.Res.Body)
+						}
+						if proven == "0" && res.Status != models.TestStatusPassed {
+							t.Fatalf("%s (%s) failed: status=%s body=%q unconsumed=%+v",
+								tc.Name, label, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
+						}
+						if proven == "1" && res.Status != models.TestStatusPassed {
+							// Under KEPLOY_PROVEN=1 (--assert-dependencies), the
+							// second raced token recording (mock-2) is legitimately
+							// never made during sequential replay once C caches mock-1.
+							if len(res.FailureInfo.UnconsumedMocks) != 1 || res.FailureInfo.UnconsumedMocks[0].Name != "mock-2" {
+								t.Fatalf("%s (%s) failed for unexpected reason: status=%s body=%q unconsumed=%+v",
+									tc.Name, label, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
+							}
+						}
+					}
+				})
+			}
+		}
+	})
+
+	// Trigger B: O [0,100] calls POST /ddb (config row) at 5ms and /put at 95ms;
+	// C [25,90] calls 8 POST /ddb (order lines, >=8 free in-window so fallback
+	// stays off!) + /put at 80ms. C runs first and needs the config POST /ddb.
+	t.Run("trigger_b_grouped_config_row_with_8_same_shape_in_window", func(t *testing.T) {
+		const host = "trigger-b.local"
+		for _, withMap := range []bool{false, true} {
+			label := fmt.Sprintf("withmap=%v", withMap)
+			t.Run(label, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, "1")
+				var (
+					instr  *realExactHTTPInstr
+					cfgVal string
+				)
+				ensureCfg := func(ctx context.Context) error {
+					if cfgVal != "" {
+						return nil
+					}
+					st, body, err := instr.callUpstreamPostThroughStrictHTTP(ctx, host, "/ddb", `{"table":"cfg"}`)
+					if err != nil || st != http.StatusOK {
+						return fmt.Errorf("cfg status=%d err=%v", st, err)
+					}
+					cfgVal = body
+					return nil
+				}
+				app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+					mux.HandleFunc("/outer", func(w http.ResponseWriter, r *http.Request) {
+						a.record(r)
+						if err := ensureCfg(r.Context()); err != nil {
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = io.WriteString(w, err.Error())
+							return
+						}
+						s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/put", `{"op":"put"}`)
+						if err != nil || s != http.StatusOK {
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = io.WriteString(w, fmt.Sprintf("put err %d/%v", s, err))
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = io.WriteString(w, b)
+					})
+					mux.HandleFunc("/inner", func(w http.ResponseWriter, r *http.Request) {
+						a.record(r)
+						if err := ensureCfg(r.Context()); err != nil {
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = io.WriteString(w, err.Error())
+							return
+						}
+						for i := 1; i <= 8; i++ {
+							s, _, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/ddb", fmt.Sprintf(`{"line":%d}`, i))
+							if err != nil || s != http.StatusOK {
+								w.WriteHeader(http.StatusBadGateway)
+								_, _ = io.WriteString(w, fmt.Sprintf("line %d err %d/%v", i, s, err))
+								return
+							}
+						}
+						s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/put", `{"op":"put"}`)
+						if err != nil || s != http.StatusOK {
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = io.WriteString(w, fmt.Sprintf("put err %d/%v", s, err))
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = io.WriteString(w, b)
+					})
+				})
+
+				tO := tmplCase(1, app.addr, http.MethodPost, "/outer", nil, `{"id":"O"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+				tC := tmplCase(2, app.addr, http.MethodPost, "/inner", nil, `{"id":"C"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+				tO.HTTPReq.Timestamp, tO.HTTPResp.Timestamp = ms(0), ms(100)
+				tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(25), ms(90)
+				cases := []*models.TestCase{tO, tC}
+
+				mocks := []*models.Mock{
+					mkPost("mock-cfg", host, "/ddb", `{"table":"cfg"}`, `{"cfg":1}`, ms(5), ms(7)),
+				}
+				cEntries := make([]models.MockEntry, 0, 9)
+				for i := 1; i <= 8; i++ {
+					mName := fmt.Sprintf("mock-line-%d", i)
+					tAt := ms(float64(30 + i*4))
+					mocks = append(mocks, mkPost(mName, host, "/ddb", fmt.Sprintf(`{"line":%d}`, i), `{"row":1}`, tAt, tAt.Add(time.Millisecond)))
+					cEntries = append(cEntries, models.MockEntry{Name: mName})
+				}
+				mocks = append(mocks,
+					mkPost("mock-put-c", host, "/put", `{"op":"put"}`, `{"ok":true}`, ms(80), ms(82)),
+					mkPost("mock-put-o", host, "/put", `{"op":"put"}`, `{"ok":true}`, ms(95), ms(97)),
+				)
+				cEntries = append(cEntries, models.MockEntry{Name: "mock-put-c"})
+
+				h := newTmplHarness(t, &tmplConf{}, cases, nil)
+				h.r.mockDB = &prMockDB{filtered: mocks}
+				if withMap {
+					h.r.mappingDB = &shMappingDB{
+						prMappingDB: &prMappingDB{},
+						mapping: &models.Mapping{
+							TestSetID: "test-set-0",
+							Source:    models.MappingSourceKeployTest,
+							TestCases: []models.MappedTestCase{
+								{ID: tO.Name, Mocks: []models.MockEntry{{Name: "mock-cfg"}, {Name: "mock-put-o"}}},
+								{ID: tC.Name, Mocks: cEntries},
+							},
+						},
+					}
+				}
+				instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+				t.Cleanup(func() { instr.mm.Close() })
+				instr.cases = cases
+				h.r.instrumentation = instr
+				h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+				h.run(t)
+
+				for _, tc := range cases {
+					res := h.result(t, tc.Name)
+					if res.Status != models.TestStatusPassed {
+						t.Fatalf("%s (%s) failed: status=%s body=%q unconsumed=%+v",
+							tc.Name, label, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
+					}
+				}
+			})
+		}
+	})
+
+	// Trigger C: O [0,100] makes 17 distinct GET calls before POST /oauth/token
+	// at 22ms (past the old 16-item cap); C [25,90] runs first and needs token.
+	t.Run("trigger_c_token_after_17_earlier_calls", func(t *testing.T) {
+		const host = "trigger-c.local"
+		t.Setenv(provenswitch.Env, "1")
+		var (
+			instr       *realExactHTTPInstr
+			cachedToken string
+		)
+		ensureToken := func(ctx context.Context) error {
+			if cachedToken != "" {
+				return nil
+			}
+			st, body, err := instr.callUpstreamPostThroughStrictHTTP(ctx, host, "/oauth/token", `grant_type=client_credentials`)
+			if err != nil || st != http.StatusOK {
+				return fmt.Errorf("token status=%d err=%v", st, err)
+			}
+			cachedToken = body
+			return nil
+		}
+		app := newTmplApp(t, func(a *tmplApp, mux *http.ServeMux) {
+			mux.HandleFunc("/outer", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				for i := 1; i <= 17; i++ {
+					s, _, err := instr.callUpstreamThroughStrictHTTP(r.Context(), host, fmt.Sprintf("/pre/%d", i))
+					if err != nil || s != http.StatusOK {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = io.WriteString(w, fmt.Sprintf("pre %d err %d/%v", i, s, err))
+						return
+					}
+				}
+				if err := ensureToken(r.Context()); err != nil {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, err.Error())
+					return
+				}
+				s1, b1, e1 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+				s2, b2, e2 := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+				if e1 != nil || s1 != http.StatusOK || e2 != nil || s2 != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v %d/%v", s1, e1, s2, e2))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, b1+"|"+b2)
+			})
+			mux.HandleFunc("/inner", func(w http.ResponseWriter, r *http.Request) {
+				a.record(r)
+				if err := ensureToken(r.Context()); err != nil {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, err.Error())
+					return
+				}
+				s, b, err := instr.callUpstreamPostThroughStrictHTTP(r.Context(), host, "/audit", `{"op":"audit"}`)
+				if err != nil || s != http.StatusOK {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, fmt.Sprintf("audit err %d/%v", s, err))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, b)
+			})
+		})
+
+		tO := tmplCase(1, app.addr, http.MethodPost, "/outer", nil, `{"id":"O"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}|{"ok":true}`, nil))
+		tC := tmplCase(2, app.addr, http.MethodPost, "/inner", nil, `{"id":"C"}`, recorded(200, map[string]string{"Content-Type": "application/json"}, `{"ok":true}`, nil))
+		tO.HTTPReq.Timestamp, tO.HTTPResp.Timestamp = ms(0), ms(100)
+		tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(25), ms(90)
+		cases := []*models.TestCase{tO, tC}
+
+		mocks := make([]*models.Mock, 0, 21)
+		for i := 1; i <= 17; i++ {
+			m := recordedHTTPMock(fmt.Sprintf("mock-pre-%d", i), host, fmt.Sprintf("/pre/%d", i), `{"ok":1}`, ms(float64(i)))
+			m.Spec.ResTimestampMock = ms(float64(i) + 0.5)
+			mocks = append(mocks, m)
+		}
+		mocks = append(mocks,
+			mkPost("mock-tok", host, "/oauth/token", `grant_type=client_credentials`, `{"token":"tok-18"}`, ms(20), ms(22)),
+			mkPost("mock-audit-1", host, "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(30), ms(32)),
+			mkPost("mock-audit-2", host, "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(40), ms(42)),
+			mkPost("mock-audit-3", host, "/audit", `{"op":"audit"}`, `{"ok":true}`, ms(95), ms(97)),
+		)
+
+		h := newTmplHarness(t, &tmplConf{}, cases, nil)
+		h.r.mockDB = &prMockDB{filtered: mocks}
+		instr = newRealExactHTTPInstr(h.r.instrumentation.(*prInstr), true)
+		t.Cleanup(func() { instr.mm.Close() })
+		instr.cases = cases
+		h.r.instrumentation = instr
+		h.r.hookImpl = newHooks(prLogger(), h.r.config, instr, false)
+
+		h.run(t)
+
+		for _, tc := range cases {
+			res := h.result(t, tc.Name)
+			if res.Status != models.TestStatusPassed {
+				t.Fatalf("%s failed: status=%s body=%q unconsumed=%+v",
+					tc.Name, res.Status, res.Res.Body, res.FailureInfo.UnconsumedMocks)
+			}
+		}
+	})
+
+	// Trigger A (gRPC): two parallel initial gRPC config calls in O1/O2 form one
+	// exact group; reordered inner C is offered one unused pre-window gRPC mock.
+	t.Run("trigger_a_grpc_config_grouped_offered_last", func(t *testing.T) {
+		tO1 := tmplCase(1, "shop.test", http.MethodPost, "/report", nil, `{"id":"O1"}`, recorded(200, nil, "o1", nil))
+		tO2 := tmplCase(2, "shop.test", http.MethodPost, "/orders", nil, `{"id":"O2"}`, recorded(200, nil, "o2", nil))
+		tC := tmplCase(3, "shop.test", http.MethodPost, "/me", nil, `{"id":"C"}`, recorded(200, nil, "c", nil))
+		tO1.HTTPReq.Timestamp, tO1.HTTPResp.Timestamp = ms(0), ms(110)
+		tO2.HTTPReq.Timestamp, tO2.HTTPResp.Timestamp = ms(2), ms(100)
+		tC.HTTPReq.Timestamp, tC.HTTPResp.Timestamp = ms(25), ms(90)
+		cases := []*models.TestCase{tO1, tO2, tC}
+
+		mkGRPC := func(name string, reqT, resT time.Time) *models.Mock {
+			return &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.GRPC_EXPORT,
+				Name:    name,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "mocks", "lifetime": "perTest"},
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{PseudoHeaders: map[string]string{":path": "/cfg.Service/GetConfig", ":authority": "cfg.local"}},
+						Body:    models.GrpcLengthPrefixedMessage{DecodedData: `{"env":"prod"}`},
+					},
+					GRPCResp: &models.GrpcResp{
+						Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"flag":true}`},
+					},
+					ReqTimestampMock: reqT,
+					ResTimestampMock: resT,
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimePerTest, LifetimeDerived: true},
+			}
+		}
+		mocks := []*models.Mock{
+			mkGRPC("mock-grpc-1", ms(5), ms(8)),
+			mkGRPC("mock-grpc-2", ms(6), ms(9)),
+			mkPost("mock-audit-c", "audit.local", "/audit", `{"who":"c"}`, `{"a":"c"}`, ms(80), ms(82)),
+			mkPost("mock-audit-o2", "audit.local", "/audit", `{"who":"o2"}`, `{"a":"o2"}`, ms(95), ms(97)),
+			mkPost("mock-audit-o1", "audit.local", "/audit", `{"who":"o1"}`, `{"a":"o1"}`, ms(105), ms(107)),
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts-grpc-trigger-a", cases, "test", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("ts-grpc-trigger-a", cases, nil, true, nil, mocks, nil)
+
+		p.noteOverlapBegin(tC.Name)
+		candsC := append(append([]string(nil), p.ownedServing(tC.Name)...), p.concurrentServing(tC.Name)...)
+		found := 0
+		for _, c := range candsC {
+			if c == "mock-grpc-1" || c == "mock-grpc-2" {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Fatalf("expected exactly 1 unused pre-window gRPC config mock offered last to C; got found=%d cands=%v", found, candsC)
+		}
+	})
 }
