@@ -3350,6 +3350,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
 			r.planOverlapCandidates(testSetID, testCases, passThroughMockNames, fromWindows, filtered, unfiltered)
+			if len(conf.Template) == 0 && len(conf.Secret) == 0 {
+				r.exact.order, r.exact.mainPass = passOrder(r.exact.orderOverlapTests(testCases))
+			}
 			r.exact.background = s12Background
 			r.exact.returned = returnedMoves
 			r.exact.stopsDerived = fromWindows
@@ -4453,6 +4456,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	testsToRun := activeTestCases
+	if len(conf.Template) == 0 && len(conf.Secret) == 0 && r.exact != nil {
+		testsToRun = r.exact.orderOverlapTests(activeTestCases)
+	}
 	// Each pass's template values: a RetryPassing cycle that skips a test
 	// case still gives later ones the value a whole pass gives them.
 	tmplPass := newPassValues(tmplRun, activeTestCases)
@@ -5897,7 +5903,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		testsToRun = nextTestsToRun
 		r.logger.Info("Retrying passing test cases to validate mock consistency", zap.Int("replay", replay+1), zap.Int("remaining_tests", len(testsToRun)))
 	}
-	for _, tcResult := range finalTestCaseResults.inRunOrder() {
+	finalRows := finalTestCaseResults.inRunOrder()
+	runOrder.sortPtrs(finalRows)
+	for _, tcResult := range finalRows {
 		insertStart := time.Now()
 		err := r.insertTestCaseResult(runTestSetCtx, testRunID, testSetID, tcResult)
 		if time.Since(insertStart) > 50*time.Millisecond {

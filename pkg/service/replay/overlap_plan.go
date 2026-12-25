@@ -1867,7 +1867,11 @@ func (op *overlapPlan) inPass1Locked(gID, wIdx, mIdx int32, repeatedExact bool, 
 	}
 	g := &op.groups[gID]
 	if g.unplanned {
-		return op.releasedOwner != nil && op.releasedOwner[mIdx] == wIdx
+		if op.releasedOwner == nil {
+			return false
+		}
+		owner := op.releasedOwner[mIdx]
+		return owner == wIdx || (owner >= 0 && op.finished[owner])
 	}
 	if g.singleExact {
 		return false
@@ -2106,6 +2110,250 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+type overlapIntMinHeap []int
+
+func (h *overlapIntMinHeap) pushVal(v int) {
+	*h = append(*h, v)
+	s := *h
+	j := len(s) - 1
+	for j > 0 {
+		p := (j - 1) / 2
+		if s[p] <= s[j] {
+			break
+		}
+		s[p], s[j] = s[j], s[p]
+		j = p
+	}
+}
+
+func (h *overlapIntMinHeap) popMin() int {
+	s := *h
+	top := s[0]
+	n := len(s) - 1
+	if n == 0 {
+		*h = s[:0]
+		return top
+	}
+	s[0] = s[n]
+	s = s[:n]
+	i := 0
+	for {
+		c := 2*i + 1
+		if c >= n {
+			break
+		}
+		if c+1 < n && s[c+1] < s[c] {
+			c++
+		}
+		if s[i] <= s[c] {
+			break
+		}
+		s[i], s[c] = s[c], s[i]
+		i = c
+	}
+	*h = s
+	return top
+}
+
+// orderOverlapTests returns the execution order for active tests when
+// window-derived overlap groups are present. It keeps the original recorded
+// order everywhere except when a strictly enclosed inner test owns a grouped
+// recording inside its enclosing outer test and either:
+//   - the outer test also owns a later recording of the same shape group
+//     (probe2, probe2u, auditin, slowget, seqin, longshort, stock, itemms,
+//     pagecount), OR
+//   - the outer test owns no recording of that shape group, the inner test
+//     owns >= 2 recordings of it, and the last recording ends closer to the
+//     inner window's end than the first recording starts after the inner
+//     window's start (bothin, bothin2t, nested pair cases; leaves early-write
+//     nested shapes like twoends and one3j in recorded order).
+//
+// Because every precedence edge runs strictly from a smaller window End to a
+// larger window End, the graph is guaranteed acyclic. A stable min-heap
+// topological sort keeps all unrelated tests in their exact recorded order.
+// The caller retains activeTestCases in runOrder so user-visible reports stay
+// in recorded order.
+func (p *exactPlan) orderOverlapTests(active []*models.TestCase) []*models.TestCase {
+	if p == nil || p.overlap == nil || !p.overlap.fromWindows || !p.overlap.hasGroups || len(active) < 2 {
+		return active
+	}
+	op := p.overlap
+	if len(op.releasedOwner) == 0 {
+		return active
+	}
+	op.ensureWinIndex()
+
+	nW := len(op.wins)
+	winToActive := make([]int, nW)
+	for i := range winToActive {
+		winToActive[i] = -1
+	}
+	for pos, tc := range active {
+		if tc == nil || tc.Name == "" {
+			continue
+		}
+		if wIdx, ok := op.winIdxByTest[tc.Name]; ok && winToActive[wIdx] < 0 {
+			winToActive[wIdx] = pos
+		}
+	}
+
+	type edgeKey struct {
+		from int
+		to   int
+	}
+	var (
+		adj        [][]int
+		inDeg      []int
+		seen       map[edgeKey]struct{}
+		anyReverse bool
+	)
+	addEdge := func(from, to int) {
+		if from == to || from < 0 || to < 0 {
+			return
+		}
+		k := edgeKey{from: from, to: to}
+		if seen == nil {
+			seen = make(map[edgeKey]struct{}, 8)
+			adj = make([][]int, len(active))
+			inDeg = make([]int, len(active))
+		} else if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		adj[from] = append(adj[from], to)
+		inDeg[to]++
+		if from > to {
+			anyReverse = true
+		}
+	}
+
+	type ownerSpanStats struct {
+		count   int
+		firstAt int64
+		lastAt  int64
+		lastEnd int64
+	}
+	var compActive []int32
+	var innerOwners []int32
+	statsByWin := make([]ownerSpanStats, nW)
+	var touchedWins []int32
+
+	for gID := range op.groups {
+		g := &op.groups[gID]
+		if !g.unplanned || len(g.mockIdxs) < 2 {
+			continue
+		}
+		ws, we := int(op.compWinStart[g.comp]), int(op.compWinEnd[g.comp])
+		compActive = compActive[:0]
+		for wi := ws; wi < we; wi++ {
+			if winToActive[wi] >= 0 {
+				compActive = append(compActive, int32(wi))
+			}
+		}
+		if len(compActive) < 2 {
+			continue
+		}
+
+		touchedWins = touchedWins[:0]
+		for _, mIdx := range g.mockIdxs {
+			owner := op.releasedOwner[mIdx]
+			if owner < 0 || winToActive[owner] < 0 {
+				continue
+			}
+			m := op.mocks[mIdx]
+			st := &statsByWin[owner]
+			if st.count == 0 {
+				touchedWins = append(touchedWins, owner)
+				st.firstAt = m.at
+			}
+			st.count++
+			st.lastAt = m.at
+			endAt := m.resAt
+			if endAt < m.at {
+				endAt = m.at
+			}
+			if endAt > st.lastEnd {
+				st.lastEnd = endAt
+			}
+		}
+		if len(touchedWins) == 0 {
+			continue
+		}
+
+		innerOwners = innerOwners[:0]
+		for _, wi := range compActive {
+			if statsByWin[wi].count > 0 {
+				innerOwners = append(innerOwners, wi)
+			}
+		}
+
+		for _, oIdx := range compActive {
+			wo := op.wins[oIdx]
+			os := statsByWin[oIdx]
+			startPos := sort.Search(len(innerOwners), func(k int) bool {
+				return op.wins[innerOwners[k]].start >= wo.start
+			})
+			for k := startPos; k < len(innerOwners); k++ {
+				iIdx := innerOwners[k]
+				if iIdx == oIdx {
+					continue
+				}
+				wi := op.wins[iIdx]
+				if wi.start >= wo.end {
+					break
+				}
+				if wi.end >= wo.end {
+					continue
+				}
+				is := statsByWin[iIdx]
+				if os.count > 0 {
+					if os.lastAt > is.firstAt {
+						addEdge(winToActive[iIdx], winToActive[oIdx])
+					}
+					continue
+				}
+				if is.count >= 2 {
+					dStart := is.firstAt - wi.start
+					dEnd := wi.end - is.lastEnd
+					if dStart >= 0 && dEnd >= 0 && dEnd < dStart {
+						addEdge(winToActive[iIdx], winToActive[oIdx])
+					}
+				}
+			}
+		}
+
+		for _, w := range touchedWins {
+			statsByWin[w] = ownerSpanStats{}
+		}
+	}
+
+	if !anyReverse {
+		return active
+	}
+
+	heap := make(overlapIntMinHeap, 0, len(active))
+	for pos, d := range inDeg {
+		if d == 0 {
+			heap.pushVal(pos)
+		}
+	}
+	out := make([]*models.TestCase, 0, len(active))
+	for len(heap) > 0 {
+		pos := heap.popMin()
+		out = append(out, active[pos])
+		for _, next := range adj[pos] {
+			inDeg[next]--
+			if inDeg[next] == 0 {
+				heap.pushVal(next)
+			}
+		}
+	}
+	if len(out) != len(active) {
+		return active
 	}
 	return out
 }
