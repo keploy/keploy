@@ -766,12 +766,20 @@ func (r *Replayer) provenMappingsOf(ctx context.Context, testSetID string) (map[
 // tests explicitly listed with 0 mocks) so Step (1) overlap matching can read
 // each test's exact call count while ownership itself stays window-derived.
 func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, map[string][]models.MockEntry, error) {
+	mappings, worker, conc, recordedWith, why, countEntries, _, err := r.provenMappingsWithMarks(ctx, testSetID)
+	return mappings, worker, conc, recordedWith, why, countEntries, err
+}
+
+// provenMappingsWithMarks extends provenMappingsWithCounts by also returning
+// per-test entries whose ExactVerified digest matches their ordered mock list.
+// Unmarked entries and entries with mismatched digests are omitted.
+func (r *Replayer) provenMappingsWithMarks(ctx context.Context, testSetID string) (map[string][]models.MockEntry, []models.MockEntry, *setConcurrency, []string, string, map[string][]models.MockEntry, map[string][]models.MockEntry, error) {
 	const absent = "the test set has no mappings.yaml"
 	if r.config != nil && r.config.DisableMapping {
-		return map[string][]models.MockEntry{}, nil, nil, nil, "mapping is disabled (disableMapping)", nil, nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, "mapping is disabled (disableMapping)", nil, nil, nil
 	}
 	if r.mappingDB == nil {
-		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil, nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, absent, nil, nil, nil
 	}
 	mappingFile := filepath.Join(testSetID, "mappings.yaml")
 	if r.config != nil && strings.TrimSpace(r.config.Path) != "" {
@@ -784,13 +792,28 @@ func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID strin
 				zap.String("testSetID", testSetID),
 				zap.String("file", mappingFile),
 				zap.Error(err))
-			return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil
+			return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil, nil
+		}
+		var verifiedMarks map[string][]models.MockEntry
+		if m != nil {
+			for _, tc := range m.TestCases {
+				if tc.ExactVerified == "" || len(tc.Mocks) == 0 {
+					continue
+				}
+				if tc.ExactVerified != models.ExactVerifiedDigest(tc.Mocks) {
+					continue
+				}
+				if verifiedMarks == nil {
+					verifiedMarks = make(map[string][]models.MockEntry)
+				}
+				verifiedMarks[tc.ID] = tc.Mocks
+			}
 		}
 		if m != nil && m.Source == models.MappingSourceKeployTest {
 			// Reject only the file's test entries for direct ownership; keep
 			// its worker: entries alongside window-derived background entries,
 			// and expose its listed per-test entries for exact-count overlap
-			// matching.
+			// matching and verified tie-break hints.
 			var countEntries map[string][]models.MockEntry
 			if len(m.TestCases) > 0 {
 				countEntries = make(map[string][]models.MockEntry, len(m.TestCases))
@@ -798,7 +821,7 @@ func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID strin
 					countEntries[tc.ID] = tc.Mocks
 				}
 			}
-			return map[string][]models.MockEntry{}, append([]models.MockEntry(nil), m.Worker...), nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", countEntries, nil
+			return map[string][]models.MockEntry{}, append([]models.MockEntry(nil), m.Worker...), nil, nil, "the test set's mappings.yaml was written by keploy test, from what a replay consumed, not by keploy record", countEntries, verifiedMarks, nil
 		}
 		mappings := map[string][]models.MockEntry{}
 		var worker []models.MockEntry
@@ -825,7 +848,7 @@ func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID strin
 			conc = concurrencyOf(m.Groups, mappings, m.Shared)
 			recordedWith = m.RecordedWith
 		}
-		return mappings, worker, conc, recordedWith, absent, nil, nil
+		return mappings, worker, conc, recordedWith, absent, nil, verifiedMarks, nil
 	}
 	mappings, _, err := r.mappingDB.Get(ctx, testSetID)
 	if err != nil {
@@ -833,12 +856,12 @@ func (r *Replayer) provenMappingsWithCounts(ctx context.Context, testSetID strin
 			zap.String("testSetID", testSetID),
 			zap.String("file", mappingFile),
 			zap.Error(err))
-		return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil
+		return map[string][]models.MockEntry{}, nil, nil, nil, fmt.Sprintf("its mappings.yaml (%s) could not be read: %v", mappingFile, err), nil, nil, nil
 	}
 	if mappings == nil {
 		mappings = map[string][]models.MockEntry{}
 	}
-	return mappings, nil, nil, nil, absent, nil, nil
+	return mappings, nil, nil, nil, absent, nil, nil, nil
 }
 
 // s12Serves reports, under the proven switch (the caller's), whether background

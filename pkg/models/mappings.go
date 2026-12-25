@@ -1,9 +1,12 @@
 package models
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -821,6 +824,39 @@ type MappedTestCase struct {
 	// off, and for a test whose harness drives no browser. Read and kept by
 	// each rewrite, whatever the switch, as Key.
 	Seed string `json:"seed,omitempty" yaml:"seed,omitempty" bson:"seed,omitempty"`
+	// ExactVerified is a digest bound to the ordered (Name, Kind,
+	// ReqTimestampMock) list of Mocks written by an exact-matching replay
+	// whose pre-hook comparison passed with zero data-plane misses. A reader
+	// honours it only when it still matches ExactVerifiedDigest(Mocks) and the
+	// loaded mocks' timestamps, so stale marks copied across a rewrite by an
+	// older keploy or left over after hand edits are ignored automatically.
+	ExactVerified string `json:"exact_verified,omitempty" yaml:"exact_verified,omitempty" bson:"exact_verified,omitempty"`
+}
+
+// ExactVerifiedDigest computes a deterministic digest bound to the ordered
+// (Name, Kind, ReqTimestampMock) list of entries. Returns "" when entries is
+// empty so an empty mock list is never marked verified.
+func ExactVerifiedDigest(entries []MockEntry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, e := range entries {
+		_, _ = h.Write([]byte(e.Name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(e.Kind))
+		_, _ = h.Write([]byte{0})
+		if e.ReqTimestampMock != "" {
+			if t, err := time.Parse(time.RFC3339Nano, e.ReqTimestampMock); err == nil {
+				_, _ = h.Write([]byte(strconv.FormatInt(t.UnixNano(), 10)))
+			} else {
+				_, _ = h.Write([]byte(e.ReqTimestampMock))
+			}
+		}
+		_, _ = h.Write([]byte{'\n'})
+	}
+	sum := h.Sum(nil)
+	return "v1:" + hex.EncodeToString(sum[:8])
 }
 
 type persistedTestFormat struct {
@@ -846,6 +882,7 @@ type writtenTestFormat struct {
 	Variables           MockVariables `json:"variables,omitempty" yaml:"variables,omitempty"`
 	Key                 string        `json:"key,omitempty" yaml:"key,omitempty"`
 	Seed                string        `json:"seed,omitempty" yaml:"seed,omitempty"`
+	ExactVerified       string        `json:"exact_verified,omitempty" yaml:"exact_verified,omitempty"`
 }
 
 type structuredTestFormat struct {
@@ -860,11 +897,11 @@ type stringSliceTestFormat struct {
 }
 
 func (tc MappedTestCase) MarshalYAML() (interface{}, error) {
-	return writtenTestFormat{persistedTestFormat: tc.persistedFormat(), At: tc.At, End: tc.End, Real: tc.Real, Given: tc.Given, Variables: tc.Variables, Key: tc.Key, Seed: tc.Seed}, nil
+	return writtenTestFormat{persistedTestFormat: tc.persistedFormat(), At: tc.At, End: tc.End, Real: tc.Real, Given: tc.Given, Variables: tc.Variables, Key: tc.Key, Seed: tc.Seed, ExactVerified: tc.ExactVerified}, nil
 }
 
 func (tc MappedTestCase) MarshalJSON() ([]byte, error) {
-	return json.Marshal(writtenTestFormat{persistedTestFormat: tc.persistedFormat(), At: tc.At, End: tc.End, Real: tc.Real, Given: tc.Given, Variables: tc.Variables, Key: tc.Key, Seed: tc.Seed})
+	return json.Marshal(writtenTestFormat{persistedTestFormat: tc.persistedFormat(), At: tc.At, End: tc.End, Real: tc.Real, Given: tc.Given, Variables: tc.Variables, Key: tc.Key, Seed: tc.Seed, ExactVerified: tc.ExactVerified})
 }
 
 // errRecordedBegin is a test entry whose at: is not a time.
@@ -1119,6 +1156,35 @@ func recordedSeedJSON(data []byte) (string, error) {
 	return k.Seed, nil
 }
 
+// errRecordedExactVerified is a test entry whose exact_verified: is not a string.
+const errRecordedExactVerified = "a test's exact_verified mark is not a string: %w"
+
+func recordedExactVerifiedYAML(node *yaml.Node) (string, error) {
+	if !nodeHasField(node, "exact_verified") {
+		return "", nil
+	}
+	var k struct {
+		ExactVerified string `yaml:"exact_verified"`
+	}
+	if err := node.Decode(&k); err != nil {
+		return "", fmt.Errorf(errRecordedExactVerified, err)
+	}
+	return k.ExactVerified, nil
+}
+
+func recordedExactVerifiedJSON(data []byte) (string, error) {
+	if !jsonContainsField(data, "exact_verified") {
+		return "", nil
+	}
+	var k struct {
+		ExactVerified string `json:"exact_verified"`
+	}
+	if err := json.Unmarshal(data, &k); err != nil {
+		return "", fmt.Errorf(errRecordedExactVerified, err)
+	}
+	return k.ExactVerified, nil
+}
+
 // recordedBeginJSON is recordedBeginYAML for a JSON entry.
 func recordedBeginJSON(data []byte) (time.Time, error) {
 	if !jsonContainsField(data, "at") {
@@ -1180,10 +1246,14 @@ func (tc *MappedTestCase) UnmarshalYAML(node *yaml.Node) error {
 	if err != nil {
 		return err
 	}
+	exactVerified, err := recordedExactVerifiedYAML(node)
+	if err != nil {
+		return err
+	}
 	if err := tc.unmarshalYAMLEntry(node); err != nil {
 		return err
 	}
-	tc.At, tc.End, tc.Real, tc.Given, tc.Variables, tc.Key, tc.Seed = at, end, rl, gv, vars, key, seed
+	tc.At, tc.End, tc.Real, tc.Given, tc.Variables, tc.Key, tc.Seed, tc.ExactVerified = at, end, rl, gv, vars, key, seed, exactVerified
 	return nil
 }
 
@@ -1287,10 +1357,14 @@ func (tc *MappedTestCase) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
+	exactVerified, err := recordedExactVerifiedJSON(data)
+	if err != nil {
+		return err
+	}
 	if err := tc.unmarshalJSONEntry(data); err != nil {
 		return err
 	}
-	tc.At, tc.End, tc.Real, tc.Given, tc.Variables, tc.Key, tc.Seed = at, end, rl, gv, vars, key, seed
+	tc.At, tc.End, tc.Real, tc.Given, tc.Variables, tc.Key, tc.Seed, tc.ExactVerified = at, end, rl, gv, vars, key, seed, exactVerified
 	return nil
 }
 

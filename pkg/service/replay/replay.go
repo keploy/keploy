@@ -3154,11 +3154,12 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		var returnedMoves map[string]string
 		var recordedWith []string
 		var keployTestMappings map[string][]models.MockEntry
+		var verifiedOverlapMarks map[string][]models.MockEntry
 		if r.exactServing() {
 			// Under exact serving the mapping decides what each test case
 			// owns; a missing, disabled, or unreadable mapping falls back to
 			// test-window ownership (with one warning when unreadable).
-			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, keployTestMappings, err = r.provenMappingsWithCounts(ctx, testSetID); err != nil {
+			if expectedTestMockMappings, workerScope, conc, recordedWith, windowsWhy, keployTestMappings, verifiedOverlapMarks, err = r.provenMappingsWithMarks(ctx, testSetID); err != nil {
 				return nil, nil, err
 			}
 			s12Background = r.s12Serves(testSetID, recordedWith)
@@ -3352,6 +3353,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			expectedTestMockMappings = r.planShares(testSetID, expectedTestMockMappings)
 			r.planOmittedTestCandidates(testSetID, testCases, servingMappings, passThroughMockNames, fromWindows, recordedWith, filtered, unfiltered)
 			r.planOverlapCandidatesWithCounts(testSetID, testCases, passThroughMockNames, fromWindows, keployTestMappings, filtered, unfiltered)
+			r.exact.setVerifiedOverlapMarks(verifiedOverlapMarks, filtered, unfiltered)
 			if len(conf.Template) == 0 && len(conf.Secret) == 0 {
 				r.exact.order, r.exact.mainPass = passOrder(r.exact.orderOverlapTests(testCases))
 			}
@@ -6932,12 +6934,18 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// (a selected-test list, a selection loop cut short) and which leaves out
 	// the streaming tests.
 	toScore := 0
+	selectedToScore := 0
 	for _, tc := range testCases {
-		if _, ok := ignoredTests[tc.Name]; !ok {
-			toScore++
+		if _, ok := ignoredTests[tc.Name]; ok {
+			continue
+		}
+		toScore++
+		if len(selectedTests) == 0 || selectedTests[tc.Name] {
+			selectedToScore++
 		}
 	}
 	allTestsGotAVerdict := success+failure+obsolete == toScore
+	allSelectedGotAVerdict := len(missing) == 0 && selectedToScore > 0 && success+failure+obsolete == selectedToScore
 	// The selected test cases not on disk are verdicts too, after that
 	// count: a run that leaves a test on disk unrun is a subset, however many
 	// names it selected that are not on disk.
@@ -8895,7 +8903,19 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		// test's entry.
 		holdMappings = "keploy could not read all the set's tests read, so a mock it served unread may be in no test's entry: " + unchecked
 	case !allTestsGotAVerdict:
-		holdMappings = "not every loaded test got a verdict"
+		// Under --update-test-mapping on an existing mappings.yaml, a subset
+		// run where every selected test got a verdict may merge those passing
+		// tests' entries into the file (leaving unselected tests untouched);
+		// pruning and creating a new file still require every loaded test.
+		allowSubsetUpdate := false
+		if r.config.Test.UpdateTestMapping && allSelectedGotAVerdict {
+			if exists, existsErr := mappingExists(); existsErr == nil && exists {
+				allowSubsetUpdate = true
+			}
+		}
+		if !allowSubsetUpdate {
+			holdMappings = "not every loaded test got a verdict"
+		}
 	case pidVerdict.unverified != "":
 		// The same, unproven either way: the agent's count could not be read.
 		holdMappings = "keploy could not read whether the agent tracked every process the application ran, so the calls of an untracked one may be in no test's entry"
@@ -9020,6 +9040,17 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				keepConnFailureMappings(mappingDoc, onDisk, onDiskStartup, mockKindByName)
 			} else {
 				r.logger.Debug("could not read the mapping file to keep its connection-failure entries", zap.String("testSetID", testSetID), zap.Error(err))
+			}
+		}
+		// Stamp ExactVerified only when this replay ran with exact serving
+		// active (never against an older legacy agent), after any final list
+		// adjustment above, and only for tests that passed on keploy's own
+		// pre-hook comparison with zero data-plane misses.
+		if r.exactServing() && r.mocksDependencies() && r.exact != nil {
+			markExactVerifiedEntries(mappingDoc, preHookResults, testCaseResults, passing, leftAsRecorded)
+		} else {
+			for i := range mappingDoc.TestCases {
+				mappingDoc.TestCases[i].ExactVerified = ""
 			}
 		}
 		logKept := func() {

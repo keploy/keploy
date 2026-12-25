@@ -290,6 +290,10 @@ func entryOver(o, w models.MappedTestCase) models.MappedTestCase {
 	if w.Seed != "" {
 		o.Seed = w.Seed
 	}
+	// ExactVerified vouches for the exact mock list written by w; take w's
+	// value verbatim (empty included) so a passing-but-unmarkable rewrite
+	// clears any stale mark over the replaced list.
+	o.ExactVerified = w.ExactVerified
 	return o
 }
 
@@ -426,6 +430,7 @@ func (db *MappingDb) UpsertBatch(ctx context.Context, testSetID string, byTest m
 	for testID := range byTest {
 		if i, ok := at[testID]; ok {
 			mapping.TestCases[i].Mocks = mergeMockEntries(mapping.TestCases[i].Mocks, byTest[testID])
+			mapping.TestCases[i].ExactVerified = ""
 			continue
 		}
 		newIDs = append(newIDs, testID)
@@ -706,6 +711,7 @@ func placeWorker(mapping *models.Mapping, mv models.MockEntry) bool {
 		}
 		if len(kept) != len(mapping.TestCases[i].Mocks) {
 			mapping.TestCases[i].Mocks = kept
+			mapping.TestCases[i].ExactVerified = ""
 		}
 	}
 	if entry == nil {
@@ -1006,6 +1012,7 @@ func (db *MappingDb) UpsertCases(ctx context.Context, testSetID string, byTest m
 			i = len(mapping.TestCases) - 1
 		}
 		tc := &mapping.TestCases[i]
+		tc.ExactVerified = ""
 		tc.Cases = mergeNames(tc.Cases, in.Cases)
 		tc.CaseMocks = mergeMaps(tc.CaseMocks, in.CaseMocks)
 		tc.CaseSteps = mergeMaps(tc.CaseSteps, in.CaseSteps)

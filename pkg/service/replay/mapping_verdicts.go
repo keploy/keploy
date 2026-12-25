@@ -226,6 +226,38 @@ func markWrittenByKeployTest(doc *models.Mapping) {
 	}
 }
 
+// markExactVerifiedEntries stamps ExactVerified on each test entry of doc that
+// passed on keploy's own comparison before any BeforeTestResult hook, remained
+// a valid pass after hooks, had zero data-plane misses across every result row,
+// is not in leftAsRecorded, and maps at least one mock. Every other entry in
+// doc has ExactVerified explicitly cleared so an unmarkable rewrite never
+// carries over a stale mark.
+func markExactVerifiedEntries(doc *models.Mapping, preHookResults, postHookResults []models.TestResult, passing map[string]bool, leftAsRecorded map[string]struct{}) {
+	if doc == nil || len(doc.TestCases) == 0 {
+		return
+	}
+	cleanOwnPass := make(map[string]bool, len(preHookResults))
+	for _, r := range preHookResults {
+		ok := passedWithAVerdict(r) && dataPlaneMisses(r.FailureInfo.UnmatchedCalls) == 0
+		prev, seen := cleanOwnPass[r.TestCaseID]
+		cleanOwnPass[r.TestCaseID] = (prev || !seen) && ok
+	}
+	for _, r := range postHookResults {
+		if !passedWithAVerdict(r) || dataPlaneMisses(r.FailureInfo.UnmatchedCalls) > 0 {
+			cleanOwnPass[r.TestCaseID] = false
+		}
+	}
+	for i := range doc.TestCases {
+		tc := &doc.TestCases[i]
+		_, left := leftAsRecorded[tc.ID]
+		if len(tc.Mocks) > 0 && passing[tc.ID] && cleanOwnPass[tc.ID] && !left {
+			tc.ExactVerified = models.ExactVerifiedDigest(tc.Mocks)
+		} else {
+			tc.ExactVerified = ""
+		}
+	}
+}
+
 // addConsumedNothingEntries gives every passing test that has no entry in doc
 // an entry with no mock: it passed, and consumed nothing but, if anything, the
 // startup section's mocks, which the same file lists. none names the tests

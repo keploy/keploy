@@ -2885,7 +2885,7 @@ func (p *exactPlan) overlapCandidatesPlanned(name string, wIdx int32) []string {
 	if len(out) == 0 {
 		return nil
 	}
-	return out
+	return op.promoteVerifiedMarks(wIdx, out)
 }
 
 type overlapIntMinHeap []int

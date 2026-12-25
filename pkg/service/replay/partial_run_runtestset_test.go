@@ -1173,13 +1173,16 @@ func TestRunTestSetSubsetRunDoesNotPruneOrWriteMappings(t *testing.T) {
 		failInsertOf  map[string]error
 		updateMapping bool
 		fileExists    bool
-		want          int // UpdateMocks calls, and mappings.yaml writes
+		wantPrune     int // UpdateMocks calls
+		wantWrite     int // mappings.yaml writes
 		quiet         bool
 	}{
 		{name: "selected tests narrow the set", selected: []string{"test-1", "test-2"}},
 		{name: "a rerun of the failed test", selected: []string{"test-3"}},
-		{name: "a subset with --update-test-mapping", selected: []string{"test-1", "test-2"},
-			updateMapping: true, fileExists: true},
+		{name: "a subset with --update-test-mapping on existing file", selected: []string{"test-1", "test-2"},
+			updateMapping: true, fileExists: true, wantPrune: 0, wantWrite: 1},
+		{name: "a subset with --update-test-mapping when no file exists", selected: []string{"test-1", "test-2"},
+			updateMapping: true, fileExists: false, wantPrune: 0, wantWrite: 0},
 		{name: "a subset on a set that has mappings.yaml", selected: []string{"test-1", "test-2"},
 			fileExists: true, quiet: true},
 		// The selection loop inserts the ignored test's result and breaks when that
@@ -1191,9 +1194,9 @@ func TestRunTestSetSubsetRunDoesNotPruneOrWriteMappings(t *testing.T) {
 			failInsertOf: map[string]error{"test-2": errors.New("report store is unwritable")}},
 		// Controls. A selection that covers the set is not a subset, and an
 		// ignored test is out of the count.
-		{name: "every test selected", selected: []string{"test-1", "test-2", "test-3", "test-4"}, want: 1},
-		{name: "an ignored test", ignored: []string{"test-2"}, want: 1},
-		{name: "a complete run with --update-test-mapping", updateMapping: true, fileExists: true, want: 1},
+		{name: "every test selected", selected: []string{"test-1", "test-2", "test-3", "test-4"}, wantPrune: 1, wantWrite: 1},
+		{name: "an ignored test", ignored: []string{"test-2"}, wantPrune: 1, wantWrite: 1},
+		{name: "a complete run with --update-test-mapping", updateMapping: true, fileExists: true, wantPrune: 1, wantWrite: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			core, logs := observer.New(zap.WarnLevel)
@@ -1216,19 +1219,19 @@ func TestRunTestSetSubsetRunDoesNotPruneOrWriteMappings(t *testing.T) {
 			if rep == nil || rep.Success == 0 || rep.Failure != 0 || rep.Obsolete != 0 {
 				t.Fatalf("precondition: want every test that ran to pass, got %+v", rep)
 			}
-			if got := h.mocks.pruneCalls(); got != tc.want {
+			if got := h.mocks.pruneCalls(); got != tc.wantPrune {
 				t.Fatalf("%d of the set's %d non-ignored tests got a verdict and the run made %d UpdateMocks calls; want %d",
-					rep.Success, 4-len(tc.ignored), got, tc.want)
+					rep.Success, 4-len(tc.ignored), got, tc.wantPrune)
 			}
-			if got := h.mappings.insertCalls(); got != tc.want {
+			if got := h.mappings.insertCalls(); got != tc.wantWrite {
 				t.Fatalf("%d of the set's %d non-ignored tests got a verdict and the run wrote mappings.yaml %d times; want %d",
-					rep.Success, 4-len(tc.ignored), got, tc.want)
+					rep.Success, 4-len(tc.ignored), got, tc.wantWrite)
 			}
 			if h.mappings.existsCalls > 1 {
 				t.Fatalf("the run asked whether mappings.yaml exists %d times; once is enough", h.mappings.existsCalls)
 			}
 			held := len(logs.FilterMessage("not writing mappings.yaml").All())
-			if wantHeld := tc.want == 0 && !tc.quiet; (held == 1) != wantHeld || held > 1 {
+			if wantHeld := tc.wantWrite == 0 && !tc.quiet; (held == 1) != wantHeld || held > 1 {
 				t.Fatalf("\"not writing mappings.yaml\" warnings = %d, want %v", held, wantHeld)
 			}
 		})

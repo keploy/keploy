@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -158,6 +159,12 @@ type overlapPlan struct {
 	exactGroups              []overlapExactGroup
 	compFinSegOff            []int32
 	compFinSegSize           []int32
+	// verifiedMarkByWin maps window index -> mock name -> ReqTimestampMock
+	// (UnixNano) for entries carrying a valid ExactVerified digest whose
+	// timestamps match the loaded mocks and that are not claimed by more than
+	// one marked test. Used solely to stably reorder candidates already chosen
+	// for that test; never adds a candidate or touches Owned.
+	verifiedMarkByWin map[int32]map[string]int64
 
 	mu               sync.Mutex
 	shapePlanned     []int32
@@ -749,6 +756,142 @@ func (p *exactPlan) overlapCandidatesFor(name string) []string {
 			out = append(out, m.name)
 		}
 	}
+	return op.promoteVerifiedMarks(wIdx, out)
+}
+
+// setVerifiedOverlapMarks attaches validated per-test ExactVerified hints from
+// mappings.yaml to the overlap plan. Each marked test's entries are checked
+// against the loaded mocks' ReqTimestampMock (any mismatch invalidates that
+// test's mark), and any mock name claimed by two different valid marked tests
+// is ignored. Marks only stably reorder candidates already produced for a test.
+func (p *exactPlan) setVerifiedOverlapMarks(verifiedMarks map[string][]models.MockEntry, stored ...[]*models.Mock) {
+	if p == nil || p.overlap == nil || len(verifiedMarks) == 0 {
+		return
+	}
+	op := p.overlap
+	op.ensureWinIndex()
+	op.ensureMockIndex()
+
+	loadedReqAt := make(map[string]int64, len(op.mocks))
+	for _, list := range stored {
+		for _, mk := range list {
+			if mk == nil || mk.Name == "" {
+				continue
+			}
+			if !mk.Spec.ReqTimestampMock.IsZero() {
+				loadedReqAt[mk.Name] = mk.Spec.ReqTimestampMock.UnixNano()
+			}
+		}
+	}
+	for _, m := range op.mocks {
+		if _, ok := loadedReqAt[m.name]; !ok && m.reqAt != 0 {
+			loadedReqAt[m.name] = m.reqAt
+		}
+	}
+
+	validByTest := make(map[string][]models.MockEntry, len(verifiedMarks))
+	claimCount := make(map[string]int)
+	for testID, entries := range verifiedMarks {
+		if len(entries) == 0 {
+			continue
+		}
+		stale := false
+		seenInTest := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			if e.Name == "" {
+				continue
+			}
+			if e.ReqTimestampMock != "" {
+				parsed, err := time.Parse(time.RFC3339Nano, e.ReqTimestampMock)
+				if err != nil {
+					stale = true
+					break
+				}
+				if loaded, ok := loadedReqAt[e.Name]; ok && loaded != 0 && parsed.UnixNano() != loaded {
+					stale = true
+					break
+				}
+			}
+			seenInTest[e.Name] = true
+		}
+		if stale {
+			continue
+		}
+		validByTest[testID] = entries
+		for nm := range seenInTest {
+			claimCount[nm]++
+		}
+	}
+	if len(validByTest) == 0 {
+		return
+	}
+
+	byWin := make(map[int32]map[string]int64, len(validByTest))
+	for testID, entries := range validByTest {
+		wIdx, ok := op.winIdxByTest[testID]
+		if !ok {
+			continue
+		}
+		var perWin map[string]int64
+		for _, e := range entries {
+			if e.Name == "" || claimCount[e.Name] > 1 {
+				continue
+			}
+			mIdx, inOverlap := op.mockIdxByName[e.Name]
+			if !inOverlap {
+				continue
+			}
+			at := op.mocks[mIdx].reqAt
+			if at == 0 {
+				at = op.mocks[mIdx].at
+			}
+			if perWin == nil {
+				perWin = make(map[string]int64, len(entries))
+			}
+			perWin[e.Name] = at
+		}
+		if len(perWin) > 0 {
+			byWin[wIdx] = perWin
+		}
+	}
+	if len(byWin) > 0 {
+		op.mu.Lock()
+		op.verifiedMarkByWin = byWin
+		op.mu.Unlock()
+	}
+}
+
+// promoteVerifiedMarks stably moves candidate names already present in out
+// that belong to wIdx's validated ExactVerified set to the front of out,
+// ordered by ReqTimestampMock ascending (tie-breaking on existing out order).
+// Never adds a candidate name not already in out. Safe to call with or without
+// op.mu held because verifiedMarkByWin is immutable once attached during setup.
+func (op *overlapPlan) promoteVerifiedMarks(wIdx int32, out []string) []string {
+	if len(out) <= 1 || len(op.verifiedMarkByWin) == 0 {
+		return out
+	}
+	marks := op.verifiedMarkByWin[wIdx]
+	if len(marks) == 0 {
+		return out
+	}
+	var marked, rest []string
+	for _, nm := range out {
+		if _, ok := marks[nm]; ok {
+			marked = append(marked, nm)
+		} else {
+			rest = append(rest, nm)
+		}
+	}
+	if len(marked) == 0 {
+		return out
+	}
+	if len(marked) > 1 {
+		sort.SliceStable(marked, func(i, j int) bool {
+			return marks[marked[i]] < marks[marked[j]]
+		})
+	}
+	copy(out, marked)
+	copy(out[len(marked):], rest)
 	return out
 }
 
