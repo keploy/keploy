@@ -1145,8 +1145,10 @@ func TestMySQL_RealMockManager_ListOrderLookAlikesMaskedAndOwnRepeatRerun(t *tes
 		}
 		d300 := time.Since(start300)
 
-		// 5,000 sequential calls with new UUIDs against 1 reusable look-alike recording.
-		sessMock := mkMySQLExecMock("la-5k-base", sqlText, []mysql.Parameter{
+		// 5,000 sequential read calls with new UUIDs against 1 reusable outside-test
+		// recording (changed WRITEs outside a test only consume unused recordings).
+		const readSQL5k = "SELECT id FROM events WHERE req_id = ? AND kind = ?"
+		sessMock := mkMySQLExecMock("la-5k-base", readSQL5k, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: "550e8400-e29b-41d4-a716-446655440000"},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "click"},
 		}, 1, t0)
@@ -1164,7 +1166,7 @@ func TestMySQL_RealMockManager_ListOrderLookAlikesMaskedAndOwnRepeatRerun(t *tes
 		start5k := time.Now()
 		for i := 0; i < 5000; i++ {
 			liveID := "6ba7b810-9dad-41d1-80b4-" + strconv.FormatInt(300000000000+int64(i), 10)
-			req, dctx := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			req, dctx := mkMySQLExecLive(1, readSQL5k, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: liveID},
 				{Type: uint16(mysql.FieldTypeVarString), Value: "click"},
 			})
@@ -2395,7 +2397,7 @@ func alphaWordIdx(i int) string {
 }
 
 // TestMySQL_RealMockManager_Point49EightEverydayShapes exercises all eight
-// everyday shapes of SELF-REVIEW Point 49 through the real MockManager and
+// everyday dynamic-value shapes through the real MockManager and
 // MySQL entry function, each once app-made (SERVED) and once really different
 // (REFUSED).
 func TestMySQL_RealMockManager_Point49EightEverydayShapes(t *testing.T) {

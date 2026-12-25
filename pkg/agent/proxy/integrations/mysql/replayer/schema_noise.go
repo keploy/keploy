@@ -289,6 +289,75 @@ type strictGate struct {
 	liveJSONCache   map[string]cachedJSONVal
 	recJSONLocal    map[recJSONCacheKey]cachedJSONVal
 	recJSONCache    *mysqlRecJSONCache
+
+	shapeReqBodyNoise map[string][]string
+	shapeNoiseFn      func() map[string][]string
+	shapeNoiseLoaded  bool
+}
+
+func (g *strictGate) shapeNoise() map[string][]string {
+	if g == nil {
+		return nil
+	}
+	if !g.shapeNoiseLoaded {
+		g.shapeNoiseLoaded = true
+		if g.shapeNoiseFn != nil {
+			g.shapeReqBodyNoise = g.shapeNoiseFn()
+		}
+	}
+	return g.shapeReqBodyNoise
+}
+
+func (g *strictGate) mockWithShapeNoise(mock *models.Mock) *models.Mock {
+	shapeNoise := g.shapeNoise()
+	if mock == nil || len(shapeNoise) == 0 {
+		return mock
+	}
+	if len(mock.Spec.ReqBodyNoise) == 0 {
+		cp := *mock
+		cp.Spec.ReqBodyNoise = shapeNoise
+		return &cp
+	}
+	needsMerge := false
+	for k, pats := range shapeNoise {
+		existing, ok := mock.Spec.ReqBodyNoise[k]
+		if !ok {
+			needsMerge = true
+			break
+		}
+		if len(existing) == 0 {
+			continue
+		}
+		if len(pats) == 0 {
+			needsMerge = true
+			break
+		}
+		for _, p := range pats {
+			found := false
+			for _, ep := range existing {
+				if ep == p {
+					found = true
+					break
+				}
+			}
+			if !found {
+				needsMerge = true
+				break
+			}
+		}
+		if needsMerge {
+			break
+		}
+	}
+	if !needsMerge {
+		return mock
+	}
+	merged := make(map[string][]string, len(mock.Spec.ReqBodyNoise)+len(shapeNoise))
+	mergeMySQLReqBodyNoise(merged, mock.Spec.ReqBodyNoise)
+	mergeMySQLReqBodyNoise(merged, shapeNoise)
+	cp := *mock
+	cp.Spec.ReqBodyNoise = merged
+	return &cp
 }
 
 func (g *strictGate) liveBodyMapFor(mock *models.Mock) (map[string]any, bool) {
@@ -558,7 +627,7 @@ func (g *strictGate) recordedReading(mock *models.Mock) (bundle *mysql.PacketBun
 func (g *strictGate) mysqlZeroNoiseQuickExecParamMismatch(mock *models.Mock) bool {
 	if g.closestMock == "" || mock == nil ||
 		len(mock.Noise) > 0 || len(mock.Spec.ReqBodyNoise) > 0 ||
-		len(g.userBodyNoise) > 0 || len(mock.Spec.Clocks) > 0 || len(mock.Spec.Variables) > 0 ||
+		len(g.userBodyNoise) > 0 || len(g.shapeNoise()) > 0 || len(mock.Spec.Clocks) > 0 || len(mock.Spec.Variables) > 0 ||
 		g.comparesLegacy(mock) || g.live == nil || len(mock.Spec.MySQLRequests) != 1 {
 		return false
 	}
@@ -734,7 +803,7 @@ func (g *strictGate) allowsLiterals(mock *models.Mock) bool {
 	// differ directly inside an inline SQL literal.
 	if g.closestMock != "" && mock != nil &&
 		len(mock.Noise) == 0 && len(mock.Spec.ReqBodyNoise) == 0 &&
-		len(g.userBodyNoise) == 0 && len(mock.Spec.Clocks) == 0 && len(mock.Spec.Variables) == 0 &&
+		len(g.userBodyNoise) == 0 && len(g.shapeNoise()) == 0 && len(mock.Spec.Clocks) == 0 && len(mock.Spec.Variables) == 0 &&
 		!g.comparesLegacy(mock) && g.live != nil && len(mock.Spec.MySQLRequests) == 1 {
 		if recQP, rOK := mock.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); rOK && recQP != nil {
 			if liveQP, lOK := g.live.Message.(*mysql.QueryPacket); lOK && liveQP != nil {
@@ -774,7 +843,7 @@ func (g *strictGate) compare(engine *mocknoise.Engine, verdicts *map[*models.Moc
 	body := g.bodyDocFor(mock)
 	if !seen {
 		recorded, recordedOK := g.recordedJSONBody(mock)
-		v.allowed, v.drift = engine.StrictRejectRecordedJSONBody(mock, recorded, recordedOK, body, noise)
+		v.allowed, v.drift = engine.StrictRejectRecordedJSONBody(g.mockWithShapeNoise(mock), recorded, recordedOK, body, noise)
 		if g.compared != nil {
 			*g.compared++
 		}

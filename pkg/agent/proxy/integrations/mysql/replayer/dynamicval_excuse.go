@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -19,13 +20,23 @@ import (
 )
 
 type sqlFieldNames struct {
-	paramCols      []string
-	litCols        []string
-	paramInGroups  [][]int
-	litInGroups    [][]int
-	paramRowGroups [][][]int
-	litRowGroups   [][][]int
+	paramCols        []string
+	litCols          []string
+	paramUnnamedExpr []bool
+	litUnnamedExpr   []bool
+	paramWriteCol    []bool
+	litWriteCol      []bool
+	paramInGroups    [][]int
+	litInGroups      [][]int
+	paramRowGroups   [][][]int
+	litRowGroups     [][][]int
 }
+
+// mysqlRandomCodeLookup checks whether a differing value in a direct written
+// SQL column qualifies as a per-run random code via dynamicval's shared helper.
+type mysqlRandomCodeLookup func(slotIdx int, isLit bool, fieldName, liveVal string, opts dynamicval.Options) (dynamicval.Verdict, string)
+
+type mysqlRandomCodeLeafCheck func(fieldName, liveVal string, opts dynamicval.Options) (dynamicval.Verdict, string)
 
 // mysqlLeafEvaluator judges one differing value pair (recVal, liveVal) at
 // fieldPath and returns a three-way dynamicval.Verdict and a non-secret reason.
@@ -86,6 +97,8 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	// hashable pointer nodes (*sqlparser.Literal and *sqlparser.Argument);
 	// ValTuple is a slice type and panics as a map key.
 	nodeCol := make(map[sqlparser.SQLNode]string)
+	nodeUnnamedExpr := make(map[sqlparser.SQLNode]bool)
+	nodeWriteCol := make(map[sqlparser.SQLNode]bool)
 	nodeInGroup := make(map[sqlparser.SQLNode]int)
 	nextInGroup := 1
 	type insertRowCell struct {
@@ -95,6 +108,63 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 	nodeRowCell := make(map[sqlparser.SQLNode]insertRowCell)
 	nextRowGroup := 1
 	rowGroupCounts := make(map[int]int)
+	markDirectWriteCol := func(expr sqlparser.Expr) {
+		switch e := expr.(type) {
+		case *sqlparser.Literal, *sqlparser.Argument:
+			nodeWriteCol[e] = true
+		case *sqlparser.UnaryExpr:
+			if e.Operator == sqlparser.UMinusOp {
+				switch inner := e.Expr.(type) {
+				case *sqlparser.Literal, *sqlparser.Argument:
+					nodeWriteCol[inner] = true
+				}
+			}
+		}
+	}
+	var markUnnamedExpr func(expr sqlparser.Expr)
+	markUnnamedExpr = func(expr sqlparser.Expr) {
+		if expr == nil {
+			return
+		}
+		switch e := expr.(type) {
+		case *sqlparser.Literal, *sqlparser.Argument:
+			nodeUnnamedExpr[e] = true
+		case *sqlparser.UnaryExpr:
+			if e.Operator == sqlparser.UMinusOp {
+				markUnnamedExpr(e.Expr)
+			}
+		case sqlparser.ValTuple:
+			for _, elem := range e {
+				markUnnamedExpr(elem)
+			}
+		}
+	}
+	isValueOnlyExpr := func(expr sqlparser.Expr) bool {
+		switch e := expr.(type) {
+		case *sqlparser.Literal, *sqlparser.Argument:
+			return true
+		case *sqlparser.UnaryExpr:
+			if e.Operator == sqlparser.UMinusOp {
+				switch e.Expr.(type) {
+				case *sqlparser.Literal, *sqlparser.Argument:
+					return true
+				}
+			}
+		case sqlparser.ValTuple:
+			if len(e) == 0 {
+				return false
+			}
+			for _, elem := range e {
+				switch elem.(type) {
+				case *sqlparser.Literal, *sqlparser.Argument:
+				default:
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
 	var bindExpr func(expr sqlparser.Expr, col string)
 	bindExpr = func(expr sqlparser.Expr, col string) {
 		if expr == nil || col == "" {
@@ -111,6 +181,51 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 			for _, elem := range e {
 				bindExpr(elem, col)
 			}
+		case *sqlparser.BinaryExpr:
+			bindExpr(e.Left, col)
+			bindExpr(e.Right, col)
+		case *sqlparser.FuncExpr:
+			for _, a := range e.Exprs {
+				bindExpr(a, col)
+			}
+		case *sqlparser.CaseExpr:
+			bindExpr(e.Expr, col)
+			for _, w := range e.Whens {
+				if w != nil {
+					bindExpr(w.Cond, col)
+					bindExpr(w.Val, col)
+				}
+			}
+			bindExpr(e.Else, col)
+		case *sqlparser.ConvertExpr:
+			bindExpr(e.Expr, col)
+		case *sqlparser.JSONValueModifierExpr:
+			bindExpr(e.JSONDoc, col)
+			for _, p := range e.Params {
+				if p == nil {
+					continue
+				}
+				targetCol := col
+				if lit, isLit := p.Key.(*sqlparser.Literal); isLit && lit.Type == sqlparser.StrVal {
+					if key := lastJSONPathField(lit.Val); key != "" {
+						targetCol = key
+					}
+				}
+				bindExpr(p.Value, targetCol)
+			}
+		case *sqlparser.JSONObjectExpr:
+			for _, p := range e.Params {
+				if p == nil {
+					continue
+				}
+				targetCol := col
+				if lit, isLit := p.Key.(*sqlparser.Literal); isLit && lit.Type == sqlparser.StrVal {
+					if key := lastJSONPathField(lit.Val); key != "" {
+						targetCol = key
+					}
+				}
+				bindExpr(p.Value, targetCol)
+			}
 		}
 	}
 
@@ -123,7 +238,19 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 						for i, expr := range row {
 							if i < len(n.Columns) {
 								bindExpr(expr, n.Columns[i].String())
+								markDirectWriteCol(expr)
 							}
+						}
+					}
+				} else {
+					// Positional-values trap: INSERT INTO t VALUES (...) without a column
+					// list still writes to positional table columns; bind a
+					// non-empty synthetic column name so changed amounts stay
+					// refused rather than falling into the unnamed-number rule.
+					for _, row := range vals {
+						for i, expr := range row {
+							bindExpr(expr, "col_"+strconv.Itoa(i))
+							markDirectWriteCol(expr)
 						}
 					}
 				}
@@ -275,12 +402,23 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 		case *sqlparser.UpdateExpr:
 			if n.Name != nil {
 				bindExpr(n.Expr, n.Name.Name.String())
+				markDirectWriteCol(n.Expr)
 			}
 		case *sqlparser.ComparisonExpr:
 			if lh := exprFieldHint(n.Left); lh != "" {
 				bindExpr(n.Right, lh)
 			} else if rh := exprFieldHint(n.Right); rh != "" {
 				bindExpr(n.Left, rh)
+			} else if ah := arithmeticColHint(n.Left); ah != "" {
+				bindExpr(n.Left, ah)
+				bindExpr(n.Right, ah)
+			} else if ah := arithmeticColHint(n.Right); ah != "" {
+				bindExpr(n.Right, ah)
+				bindExpr(n.Left, ah)
+			} else if !isValueOnlyExpr(n.Left) && isValueOnlyExpr(n.Right) {
+				markUnnamedExpr(n.Right)
+			} else if !isValueOnlyExpr(n.Right) && isValueOnlyExpr(n.Left) {
+				markUnnamedExpr(n.Left)
 			}
 			if (n.Operator == sqlparser.InOp || n.Operator == sqlparser.NotInOp) && n.Right != nil {
 				if vt, ok := n.Right.(sqlparser.ValTuple); ok && len(vt) >= 2 {
@@ -364,6 +502,44 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 			if h := exprFieldHint(n.Left); h != "" {
 				bindExpr(n.From, h)
 				bindExpr(n.To, h)
+			} else if ah := arithmeticColHint(n.Left); ah != "" {
+				bindExpr(n.Left, ah)
+				bindExpr(n.From, ah)
+				bindExpr(n.To, ah)
+			} else if !isValueOnlyExpr(n.Left) {
+				markUnnamedExpr(n.From)
+				markUnnamedExpr(n.To)
+			}
+		case *sqlparser.IntervalDateExpr:
+			if n.Interval != nil {
+				markUnnamedExpr(n.Interval)
+			}
+		case *sqlparser.FuncExpr:
+			if strings.EqualFold(n.Name.String(), "rand") && len(n.Exprs) == 1 {
+				markUnnamedExpr(n.Exprs[0])
+			}
+		case *sqlparser.Limit:
+			if n.Rowcount != nil {
+				bindExpr(n.Rowcount, "sql_limit")
+			}
+			if n.Offset != nil {
+				bindExpr(n.Offset, "sql_offset")
+			}
+		case *sqlparser.Order:
+			if n.Expr != nil {
+				switch n.Expr.(type) {
+				case *sqlparser.Literal, *sqlparser.Argument:
+					bindExpr(n.Expr, "sql_order_by")
+				}
+			}
+		case *sqlparser.Select:
+			if n.GroupBy != nil {
+				for _, ge := range n.GroupBy.Exprs {
+					switch ge.(type) {
+					case *sqlparser.Literal, *sqlparser.Argument:
+						bindExpr(ge, "sql_group_by")
+					}
+				}
 			}
 		}
 		return true, nil
@@ -380,6 +556,8 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 		case *sqlparser.Literal:
 			idx := len(res.litCols)
 			res.litCols = append(res.litCols, nodeCol[n])
+			res.litUnnamedExpr = append(res.litUnnamedExpr, nodeCol[n] == "" && nodeUnnamedExpr[n])
+			res.litWriteCol = append(res.litWriteCol, nodeWriteCol[n])
 			if gid := nodeInGroup[n]; gid > 0 {
 				if litGroupByID == nil {
 					litGroupByID = make(map[int][]int)
@@ -398,6 +576,8 @@ func extractSQLValueFieldNames(sqlText string) (res sqlFieldNames) {
 		case *sqlparser.Argument:
 			idx := len(res.paramCols)
 			res.paramCols = append(res.paramCols, nodeCol[n])
+			res.paramUnnamedExpr = append(res.paramUnnamedExpr, nodeCol[n] == "" && nodeUnnamedExpr[n])
+			res.paramWriteCol = append(res.paramWriteCol, nodeWriteCol[n])
 			if gid := nodeInGroup[n]; gid > 0 {
 				if paramGroupByID == nil {
 					paramGroupByID = make(map[int][]int)
@@ -463,10 +643,26 @@ func exprFieldHint(expr sqlparser.Expr) string {
 			return "week"
 		case "year":
 			return "year"
+		case "json_unquote":
+			if len(e.Exprs) >= 1 {
+				return exprFieldHint(e.Exprs[0])
+			}
+		case "json_extract", "json_value":
+			if len(e.Exprs) >= 2 {
+				if lit, isLit := e.Exprs[1].(*sqlparser.Literal); isLit && lit.Type == sqlparser.StrVal {
+					if key := lastJSONPathField(lit.Val); key != "" {
+						return key
+					}
+				}
+			}
+			if len(e.Exprs) >= 1 {
+				return exprFieldHint(e.Exprs[0])
+			}
 		}
 	}
 	s := strings.TrimSpace(sqlparser.String(expr))
-	if len(s) > 8 && strings.EqualFold(s[:8], "extract(") {
+	low := strings.ToLower(s)
+	if _, isExtract := expr.(*sqlparser.ExtractFuncExpr); isExtract && len(s) > 8 && strings.HasPrefix(low, "extract(") {
 		rest := strings.TrimSpace(s[8:])
 		if sp := strings.IndexAny(rest, " \t\r\n"); sp > 0 {
 			switch strings.ToLower(rest[:sp]) {
@@ -487,43 +683,203 @@ func exprFieldHint(expr sqlparser.Expr) string {
 			}
 		}
 	}
+	// Vitess parses JSON_EXTRACT / JSON_UNQUOTE / col->'$.key' / col->>'$.key'
+	// into dedicated AST node types (not FuncExpr); extract the trailing JSON
+	// path key (or base column) so numeric JSON comparisons keep a column name.
+	if strings.HasPrefix(low, "json_extract(") || strings.HasPrefix(low, "json_unquote(") ||
+		strings.HasPrefix(low, "json_value(") || strings.Contains(s, "->") {
+		for _, marker := range []string{"'$.", `"$.`} {
+			if idx := strings.Index(s, marker); idx >= 0 {
+				q := marker[0]
+				rest := s[idx+1:]
+				if end := strings.IndexByte(rest, q); end > 0 {
+					if key := lastJSONPathField(rest[:end]); key != "" {
+						return key
+					}
+				}
+			}
+		}
+		return "json_value"
+	}
 	return ""
 }
 
-// resolveMySQLDynamicFieldName maps a strictGate drift path (or JSON interior
-// key prefixed with "json:") to the best field name for
-// dynamicval.MatchFieldValueVerdict.
-func resolveMySQLDynamicFieldName(fieldPath string, names sqlFieldNames, attrNames []string) string {
+// isCalendarSQLFuncName reports whether fnName is a calendar/date/time SQL
+// function whose compound expressions (e.g. WEEKDAY(start) + 1 or
+// EXTRACT(DAY FROM start) + 1) produce unnamed derived numbers.
+func isCalendarSQLFuncName(fnName string) bool {
+	switch strings.ToLower(fnName) {
+	case "weekday", "dayofweek", "dayofmonth", "dayofyear", "month", "hour",
+		"minute", "second", "day", "week", "weekofyear", "year", "quarter",
+		"extract", "date_part", "timestampdiff", "datediff", "unix_timestamp",
+		"to_days", "from_days", "time_to_sec", "sec_to_time":
+		return true
+	default:
+		return false
+	}
+}
+
+// arithmeticColHint extracts a column or aggregate name from a non-calendar
+// comparison expression (e.g. "balance - 100", "ABS(balance)", "COALESCE(balance, 0)",
+// "ROUND(price, 2)", "CAST(amount AS SIGNED)", or "COUNT(*)") while returning ""
+// for compound calendar/time expressions such as "WEEKDAY(start) + 1" or
+// "EXTRACT(DAY FROM start) + 1" so unnamed expression numbers become
+// Unclear while real column arithmetic, scalar transforms, and aggregates stay
+// named and refused.
+func arithmeticColHint(expr sqlparser.Expr) string {
+	if expr == nil {
+		return ""
+	}
+	col := ""
+	hasCalendarFunc := false
+	hasAggregate := false
+	_ = sqlparser.Walk(func(n sqlparser.SQLNode) (bool, error) {
+		switch x := n.(type) {
+		case *sqlparser.ExtractFuncExpr:
+			hasCalendarFunc = true
+			return false, nil
+		case *sqlparser.FuncExpr:
+			if x != nil {
+				fn := strings.ToLower(x.Name.String())
+				if isCalendarSQLFuncName(fn) {
+					hasCalendarFunc = true
+					return false, nil
+				}
+				switch fn {
+				case "count", "sum", "avg", "min", "max":
+					hasAggregate = true
+				}
+			}
+		case *sqlparser.CountStar, *sqlparser.Count, *sqlparser.Sum, *sqlparser.Avg, *sqlparser.Min, *sqlparser.Max:
+			hasAggregate = true
+		case *sqlparser.ColName:
+			if col == "" && x != nil {
+				col = x.Name.String()
+			}
+		}
+		return true, nil
+	}, expr)
+	if hasCalendarFunc {
+		return ""
+	}
+	if col != "" {
+		return col
+	}
+	if hasAggregate {
+		return "sql_aggregate"
+	}
+	return ""
+}
+
+// lastJSONPathField extracts the trailing property name from a MySQL JSON path
+// literal such as "$.price" or "$.meta.duration_ms".
+func lastJSONPathField(path string) string {
+	s := strings.TrimSpace(path)
+	s = strings.TrimPrefix(s, "$")
+	s = strings.TrimPrefix(s, ".")
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(s, '.'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if b := strings.IndexByte(s, '['); b >= 0 {
+		s = s[:b]
+	}
+	s = strings.Trim(s, `"'`+"` ")
+	return s
+}
+
+func isMySQLPlainNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '-' || s[0] == '+' {
+		i = 1
+	}
+	if i >= len(s) {
+		return false
+	}
+	digits := 0
+	dots := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' && dots == 0 {
+			dots++
+		} else {
+			return false
+		}
+	}
+	return digits > 0
+}
+
+func mySQLNumberDigitCount(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			n++
+		}
+	}
+	return n
+}
+
+func isMySQLKnown6DigitNumber(recVal, liveVal string, opts dynamicval.Options) bool {
+	if opts.IsKnownValue != nil &&
+		((mySQLNumberDigitCount(recVal) >= 6 && opts.IsKnownValue(recVal)) ||
+			(mySQLNumberDigitCount(liveVal) >= 6 && opts.IsKnownValue(liveVal))) {
+		return true
+	}
+	if opts.IsKnownRecordedValue != nil && mySQLNumberDigitCount(liveVal) >= 6 && opts.IsKnownRecordedValue(liveVal) {
+		return true
+	}
+	if opts.SeenClear != nil &&
+		((mySQLNumberDigitCount(recVal) >= 6 && opts.SeenClear(recVal)) ||
+			(mySQLNumberDigitCount(liveVal) >= 6 && opts.SeenClear(liveVal))) {
+		return true
+	}
+	return false
+}
+
+// resolveMySQLDynamicField also reports whether the drift path is an unnamed
+// SQL comparison expression value (e.g. WEEKDAY(start) + 1 = 4 -> 5).
+// JSON leaves, raw unparsed SQL, INSERT VALUES, LIMIT/OFFSET, ORDER/GROUP BY,
+// and named column/aggregate expressions always return allowUnnamedNum=false.
+func resolveMySQLDynamicField(fieldPath string, names sqlFieldNames, attrNames []string) (string, bool) {
 	if key, isJSON := strings.CutPrefix(fieldPath, "json:"); isJSON {
-		return key
+		return key, false
 	}
 	if rest, ok := strings.CutPrefix(fieldPath, "body.query.literals."); ok {
 		if idx, err := strconv.Atoi(rest); err == nil && idx >= 0 && idx < len(names.litCols) {
-			return names.litCols[idx]
+			unnamed := idx < len(names.litUnnamedExpr) && names.litUnnamedExpr[idx]
+			return names.litCols[idx], unnamed
 		}
-		return ""
+		return "", false
 	}
 	if rest, ok := strings.CutPrefix(fieldPath, "body.parameters."); ok {
 		dot := strings.IndexByte(rest, '.')
 		if dot > 0 {
 			if idx, err := strconv.Atoi(rest[:dot]); err == nil && idx >= 0 && idx < len(names.paramCols) {
-				return names.paramCols[idx]
+				unnamed := idx < len(names.paramUnnamedExpr) && names.paramUnnamedExpr[idx]
+				return names.paramCols[idx], unnamed
 			}
 		}
-		return ""
+		return "", false
 	}
 	if rest, ok := strings.CutPrefix(fieldPath, "body.attributes."); ok {
 		dot := strings.IndexByte(rest, '.')
 		if dot > 0 {
 			name := rest[:dot]
 			if idx, err := strconv.Atoi(name); err == nil && idx >= 0 && idx < len(attrNames) {
-				return attrNames[idx]
+				return attrNames[idx], false
 			}
-			return name
+			return name, false
 		}
-		return ""
+		return "", false
 	}
-	return ""
+	return "", false
 }
 
 func extractLiveAttrNames(req mysql.Request) []string {
@@ -562,8 +918,64 @@ const maxMySQLNoticeKeysPerSet = 64
 
 type mysqlDynamicNoticeState struct {
 	mu               sync.Mutex
+	setKey           uint64
+	outsideSetGen    uint64
+	scopeViewKey     uint64
 	seen             map[string]struct{}
 	overflowNotified bool
+	served           map[string]struct{}
+	outsideServed    map[string]struct{}
+	servedWrites     []*models.Mock
+}
+
+func mysqlCrossZoneOffsetsDiffer(recAt, now time.Time) bool {
+	if recAt.IsZero() {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	_, recOff := recAt.Zone()
+	_, nowOff := now.Zone()
+	return recOff != nowOff
+}
+
+// mysqlServedScopeKey returns the current (setKey, viewKey) pair used to scope
+// replay-served tracking. viewKey changes on every ServeExactTest (including a
+// retry of the same test), test close, or set restage while remaining constant
+// across calls within the same open test or outside-test period.
+func mysqlServedScopeKey(target integrations.MockMemDb) (uint64, uint64) {
+	setKey := mysqlNoticeSetKey(target)
+	if target == nil {
+		return setKey, 0
+	}
+	if sr, ok := target.(integrations.SharedReads); ok {
+		if view, _, hasOwned := sr.OwnedRecordings(); hasOwned && view != 0 {
+			return setKey, (uint64(1) << 63) | view
+		}
+	}
+	if gen, ok := integrations.StagingGenerationOf(target, models.MySQL); ok && gen != 0 && integrations.KeptGeneration(gen) {
+		return setKey, gen
+	}
+	if gen, ok := integrations.StagingGenerationOf(target, ""); ok && gen != 0 && integrations.KeptGeneration(gen) {
+		return setKey, gen
+	}
+	return setKey, setKey
+}
+
+const (
+	maxMySQLReplayServedTracked = 65536
+	maxMySQLOutsideWritesCached = 256
+)
+
+// mysqlSpentClockWriteMemo memoizes mysqlHasSpentOwnClockWrite and its
+// reordered sibling once per live call (outside candidate loops) to avoid
+// O(N^3) rescans on multi-row fixed-date writes.
+type mysqlSpentClockWriteMemo struct {
+	checked          bool
+	result           bool
+	reorderedChecked bool
+	reorderedResult  bool
 }
 
 type mysqlNoticeMark uint8
@@ -574,9 +986,44 @@ const (
 	mysqlNoticeOverflow
 )
 
-func (s *mysqlDynamicNoticeState) markOnce(key string) mysqlNoticeMark {
+func mysqlRecordedSetGenOnly(mockDb integrations.MockMemDb) uint64 {
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return 0
+	}
+	if gen, ok := integrations.RecordedSetGenOf(target); ok && gen != 0 && integrations.KeptGeneration(gen) {
+		return gen
+	}
+	return 0
+}
+
+func mysqlNoticeSetKey(mockDb integrations.MockMemDb) uint64 {
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return 0
+	}
+	if gen, ok := integrations.RecordedSetGenOf(target); ok && gen != 0 && integrations.KeptGeneration(gen) {
+		return gen
+	}
+	if epoch, ok := integrations.StagingEpochOf(target); ok && epoch != 0 {
+		return epoch
+	}
+	return 0
+}
+
+func (s *mysqlDynamicNoticeState) markOnceForSet(setKey uint64, key string) mysqlNoticeMark {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if setKey != 0 && s.setKey != 0 && setKey != s.setKey {
+		s.seen = nil
+		s.overflowNotified = false
+		s.served = nil
+		s.servedWrites = nil
+		s.scopeViewKey = 0
+	}
+	if setKey != 0 {
+		s.setKey = setKey
+	}
 	if s.seen == nil {
 		s.seen = make(map[string]struct{}, 8)
 	}
@@ -594,11 +1041,321 @@ func (s *mysqlDynamicNoticeState) markOnce(key string) mysqlNoticeMark {
 	return mysqlNoticeEmit
 }
 
-func (s *mysqlDynamicNoticeState) clear() {
-	s.mu.Lock()
-	s.seen = nil
-	s.overflowNotified = false
-	s.mu.Unlock()
+func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb, armedKey uint64) {
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(target, mysqlDynamicNoticeSlot{}, func() {
+		curKey := mysqlNoticeSetKey(target)
+		curGen := mysqlRecordedSetGenOnly(target)
+		s.mu.Lock()
+		sameSet := curKey != 0 && s.setKey != 0 && curKey == s.setKey
+		if !sameSet {
+			s.seen = nil
+			s.overflowNotified = false
+			s.served = nil
+			s.servedWrites = nil
+			s.setKey = 0
+			s.scopeViewKey = 0
+		}
+		if curGen != 0 && s.outsideSetGen != 0 && curGen != s.outsideSetGen {
+			s.outsideServed = nil
+			s.outsideSetGen = 0
+		}
+		s.mu.Unlock()
+		if sameSet && !inArm.Load() {
+			s.armWhenRestaged(target, curKey)
+		}
+	})
+	inArm.Store(false)
+	// Post-arm staleness check: if ResetForReplaySession or a new test set
+	// fired between markOnceForSet and WhenRestaged registration, clear stale
+	// prior-set entries immediately.
+	if curKey := mysqlNoticeSetKey(target); armedKey != 0 && curKey != armedKey {
+		curGen := mysqlRecordedSetGenOnly(target)
+		s.mu.Lock()
+		if s.setKey == armedKey {
+			s.seen = nil
+			s.overflowNotified = false
+			s.served = nil
+			s.servedWrites = nil
+			s.setKey = 0
+			s.scopeViewKey = 0
+		}
+		if curGen != 0 && s.outsideSetGen != 0 && curGen != s.outsideSetGen {
+			s.outsideServed = nil
+			s.outsideSetGen = 0
+		}
+		s.mu.Unlock()
+	}
+}
+
+func isMySQLMockServedInReplay(mockDb integrations.MockMemDb, mockName string) bool {
+	if mockDb == nil || mockName == "" {
+		return false
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return false
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return false
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return false
+	}
+	curSet, curView := mysqlServedScopeKey(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if curSet != 0 && state.setKey != 0 && curSet != state.setKey {
+		return false
+	}
+	if curView != 0 && state.scopeViewKey != 0 && curView != state.scopeViewKey {
+		return false
+	}
+	_, served := state.served[mockName]
+	return served
+}
+
+// isMySQLOutsideMockUsed reports whether mockName has already been served
+// outside a test during the current test set, checking both the store-level
+// outside-pool usage markers (which persist across test/gap transitions) and
+// MySQL's set-scoped outside-served record.
+func isMySQLOutsideMockUsed(mockDb integrations.MockMemDb, mockName string) bool {
+	if mockDb == nil || mockName == "" {
+		return false
+	}
+	if integrations.IsOutsidePoolUsed(mockDb, mockName) || integrations.OutsideUsedBetween(mockDb, mockName) {
+		return true
+	}
+	if isMySQLMockServedInReplay(mockDb, mockName) {
+		return true
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return false
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return false
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return false
+	}
+	curGen := mysqlRecordedSetGenOnly(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
+		return false
+	}
+	_, used := state.outsideServed[mockName]
+	return used
+}
+
+// claimMySQLOutsideMock atomically claims mockName for an outside-test changed
+// write so two concurrent outside connections never serve the same recording.
+func claimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) bool {
+	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
+		return true
+	}
+	if integrations.IsOutsidePoolUsed(mockDb, mockName) || integrations.OutsideUsedBetween(mockDb, mockName) {
+		return false
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return true
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return true
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return true
+	}
+	setKey, viewKey := mysqlServedScopeKey(target)
+	curGen := mysqlRecordedSetGenOnly(target)
+	state.mu.Lock()
+	if setKey != 0 && state.setKey != 0 && setKey != state.setKey {
+		state.seen = nil
+		state.overflowNotified = false
+		state.served = nil
+		state.servedWrites = nil
+		state.scopeViewKey = 0
+	} else if viewKey != 0 && state.scopeViewKey != 0 && viewKey != state.scopeViewKey {
+		state.served = nil
+		state.servedWrites = nil
+	}
+	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
+		state.outsideServed = nil
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	if curGen != 0 {
+		state.outsideSetGen = curGen
+	}
+	if viewKey != 0 {
+		state.scopeViewKey = viewKey
+	}
+	if _, already := state.outsideServed[mockName]; already {
+		state.mu.Unlock()
+		return false
+	}
+	if _, already := state.served[mockName]; already {
+		state.mu.Unlock()
+		return false
+	}
+	if state.outsideServed == nil {
+		state.outsideServed = make(map[string]struct{}, 16)
+	}
+	if len(state.outsideServed) < maxMySQLReplayServedTracked {
+		state.outsideServed[mockName] = struct{}{}
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
+	return true
+}
+
+func unclaimMySQLOutsideMock(mockDb integrations.MockMemDb, mockName string) {
+	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
+		return
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return
+	}
+	state.mu.Lock()
+	delete(state.outsideServed, mockName)
+	state.mu.Unlock()
+}
+
+func servedOutsideWriteMocks(mockDb integrations.MockMemDb) []*models.Mock {
+	if mockDb == nil {
+		return nil
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return nil
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return nil
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return nil
+	}
+	curSet, curView := mysqlServedScopeKey(target)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if curSet != 0 && state.setKey != 0 && curSet != state.setKey {
+		return nil
+	}
+	if curView != 0 && state.scopeViewKey != 0 && curView != state.scopeViewKey {
+		return nil
+	}
+	if len(state.servedWrites) == 0 {
+		return nil
+	}
+	cp := make([]*models.Mock, len(state.servedWrites))
+	copy(cp, state.servedWrites)
+	return cp
+}
+
+func markMySQLMockServedInReplay(mockDb integrations.MockMemDb, m *models.Mock, isWrite, isOutside, outsideView bool) {
+	if mockDb == nil || m == nil || m.Name == "" || isProbeMockDb(mockDb) {
+		return
+	}
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return
+	}
+	v, ok := integrations.Keep(target, mysqlDynamicNoticeSlot{}, func() any {
+		return &mysqlDynamicNoticeState{}
+	})
+	if !ok {
+		return
+	}
+	state, ok := v.(*mysqlDynamicNoticeState)
+	if !ok || state == nil {
+		return
+	}
+	setKey, viewKey := mysqlServedScopeKey(target)
+	curGen := mysqlRecordedSetGenOnly(target)
+	state.mu.Lock()
+	if setKey != 0 && state.setKey != 0 && setKey != state.setKey {
+		state.seen = nil
+		state.overflowNotified = false
+		state.served = nil
+		state.servedWrites = nil
+		state.scopeViewKey = 0
+	} else if viewKey != 0 && state.scopeViewKey != 0 && viewKey != state.scopeViewKey {
+		state.served = nil
+		state.servedWrites = nil
+	}
+	if curGen != 0 && state.outsideSetGen != 0 && curGen != state.outsideSetGen {
+		state.outsideServed = nil
+	}
+	needArm := len(state.served) == 0 && len(state.seen) == 0 && len(state.outsideServed) == 0
+	if setKey != 0 {
+		state.setKey = setKey
+	}
+	if curGen != 0 {
+		state.outsideSetGen = curGen
+	}
+	if viewKey != 0 {
+		state.scopeViewKey = viewKey
+	}
+	if state.served == nil {
+		state.served = make(map[string]struct{}, 16)
+	}
+	_, already := state.served[m.Name]
+	if len(state.served) < maxMySQLReplayServedTracked {
+		state.served[m.Name] = struct{}{}
+	}
+	if outsideView {
+		if state.outsideServed == nil {
+			state.outsideServed = make(map[string]struct{}, 16)
+		}
+		if len(state.outsideServed) < maxMySQLReplayServedTracked {
+			state.outsideServed[m.Name] = struct{}{}
+		}
+	}
+	if isWrite && isOutside && !already && len(state.servedWrites) < maxMySQLOutsideWritesCached {
+		state.servedWrites = append(state.servedWrites, m)
+	}
+	state.mu.Unlock()
+	if needArm {
+		state.armWhenRestaged(target, setKey)
+	}
 }
 
 func (s *mysqlDynamicNoticeState) count() int {
@@ -657,17 +1414,14 @@ func markMySQLDynamicNoticeOnce(logger *zap.Logger, mockDb integrations.MockMemD
 	if !ok || st == nil {
 		return true
 	}
-	mark := st.markOnce(key)
+	curKey := mysqlNoticeSetKey(mockDb)
+	mark := st.markOnceForSet(curKey, key)
 	if mark == mysqlNoticeEmit {
-		integrations.WhenRestaged(mockDb, mysqlDynamicNoticeSlot{}, func() {
-			st.clear()
-		})
+		st.armWhenRestaged(mockDb, curKey)
 		return true
 	}
 	if mark == mysqlNoticeOverflow {
-		integrations.WhenRestaged(mockDb, mysqlDynamicNoticeSlot{}, func() {
-			st.clear()
-		})
+		st.armWhenRestaged(mockDb, curKey)
 		if logger != nil {
 			logger.Info("mysql replay notice: more than 64 distinct MySQL replay notice shapes in this test set (and more)",
 				zap.Int("limit", maxMySQLNoticeKeysPerSet))
@@ -754,6 +1508,28 @@ func noticeMySQLSpentReadFallbackOnce(logger *zap.Logger, mockDb integrations.Mo
 		zap.String("statement", sqlShape))
 }
 
+func noticeMySQLAllNullParamsOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
+	if logger == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, "all_null_params") {
+		return
+	}
+	logger.Info("mysql replay notice: prepared statement recorded all parameters as NULL (known mysql-connector-python driver issue); serving each own recording once in order without repeating or lending; record again with a fixed version",
+		zap.String("statement", sqlShape))
+}
+
+func noticeMySQLClockDistanceOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
+	if logger == nil || isProbeMockDb(mockDb) {
+		return
+	}
+	if !markMySQLDynamicNoticeOnce(logger, mockDb, "clock_distance") {
+		return
+	}
+	logger.Info("mysql replay notice: served MySQL recording at the same clock distance instead of an equal recording at another distance from the clock (reported once per test set)",
+		zap.String("statement", sqlShape))
+}
+
 func noticeMySQLDynamicLookAlikeOnce(logger *zap.Logger, mockDb integrations.MockMemDb, sqlShape string) {
 	if logger == nil {
 		return
@@ -796,10 +1572,136 @@ func noticeMySQLUserDiffOnce(logger *zap.Logger, mockDb integrations.MockMemDb, 
 		zap.String("statement", sqlShape))
 }
 
+// mysqlUnclearTracker tracks whether every VerdictUnclear leaf evaluated for a
+// candidate came exclusively from dynamicval.KindMeasured fields, plus how
+// many differing date/time leaves satisfied dynamicval.SameClockDistance.
+type mysqlUnclearTracker struct {
+	sawMeasured              bool
+	sawNonMeasured           bool
+	sawShortUnrecognizedCode bool
+	diffLeaves               int
+	unclearLeaves            int
+	sameClockDates           int
+	strictClockDates         int
+	samePeriodDates          int
+	sameMonthDates           int
+	sameWeekDates            int
+}
+
+func (t *mysqlUnclearTracker) note(v dynamicval.Verdict, kind dynamicval.Kind) {
+	if t == nil || v != dynamicval.VerdictUnclear {
+		return
+	}
+	if kind == dynamicval.KindMeasured {
+		t.sawMeasured = true
+		return
+	}
+	t.unclearLeaves++
+	t.sawNonMeasured = true
+}
+
+func (t *mysqlUnclearTracker) noteSameClockDate() {
+	if t != nil {
+		t.sameClockDates++
+		t.strictClockDates++
+	}
+}
+
+func (t *mysqlUnclearTracker) noteSamePeriodDate(kind uint8) {
+	if t != nil {
+		t.sameClockDates++
+		t.samePeriodDates++
+		switch kind {
+		case mysqlPeriodMonth:
+			t.sameMonthDates++
+		case mysqlPeriodWeek:
+			t.sameWeekDates++
+		}
+	}
+}
+
+func (t *mysqlUnclearTracker) weekPeriodOnly() bool {
+	return t != nil && t.sameWeekDates > 0 && t.strictClockDates == 0 && t.sameMonthDates == 0
+}
+
+func (t *mysqlUnclearTracker) noteNonMeasured() {
+	if t != nil {
+		t.sawNonMeasured = true
+		t.unclearLeaves++
+	}
+}
+
+// effectiveUnclear returns the number of unclear leaves excluding
+// SameClockDistance-accepted calendar/time leaves and KindMeasured timing
+// fields (0 when every unclear leaf was accepted at the same clock distance
+// or came exclusively from KindMeasured fields such as duration_ms).
+func (t *mysqlUnclearTracker) effectiveUnclear() int {
+	if t == nil {
+		return 1
+	}
+	if t.unclearLeaves > 0 {
+		return t.unclearLeaves
+	}
+	if t.sameClockDates > 0 || t.onlyMeasured() {
+		return 0
+	}
+	return 1
+}
+
+func (t *mysqlUnclearTracker) onlyMeasured() bool {
+	return t != nil && t.sawMeasured && !t.sawNonMeasured
+}
+
+// isMySQLStructuralUnclearReason identifies internal MySQL structural/budget
+// fallback reasons (non-measured) returned by JSON/binary/IN-list helpers.
+func isMySQLStructuralUnclearReason(reason string) bool {
+	switch reason {
+	case "json_over_limit",
+		"invalid_recorded_json",
+		"invalid_live_json",
+		"json_depth_limit",
+		"json_node_limit",
+		"unordered_limit_exceeded",
+		"json_array_unclear",
+		"binary_blob_unclear",
+		"binary_over_limit":
+		return true
+	default:
+		return false
+	}
+}
+
 // newMySQLDynamicValVerdictEvaluator builds a per-candidate three-way verdict
 // evaluator from a pinned call-level baseOpts by copying baseOpts and setting
 // RecordedAt from cand.
 func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval.Options, cand *models.Mock, names sqlFieldNames, attrNames []string) mysqlLeafEvaluator {
+	return newMySQLDynamicValVerdictEvaluatorWithTracker(ctx, baseOpts, cand, names, attrNames, nil)
+}
+
+func resolveMySQLWriteRandomCodeSlot(fieldPath string, names sqlFieldNames) (int, bool, bool) {
+	if rest, ok := strings.CutPrefix(fieldPath, "body.query.literals."); ok {
+		if idx, err := strconv.Atoi(rest); err == nil && idx >= 0 && idx < len(names.litWriteCol) && names.litWriteCol[idx] {
+			return idx, true, true
+		}
+		return 0, false, false
+	}
+	if rest, ok := strings.CutPrefix(fieldPath, "body.parameters."); ok {
+		dot := strings.IndexByte(rest, '.')
+		if dot > 0 {
+			if idx, err := strconv.Atoi(rest[:dot]); err == nil && idx >= 0 && idx < len(names.paramWriteCol) && names.paramWriteCol[idx] {
+				return idx, false, true
+			}
+		}
+		return 0, false, false
+	}
+	return 0, false, false
+}
+
+func newMySQLDynamicValVerdictEvaluatorWithTracker(ctx context.Context, baseOpts dynamicval.Options, cand *models.Mock, names sqlFieldNames, attrNames []string, tracker *mysqlUnclearTracker) mysqlLeafEvaluator {
+	return newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, cand, names, attrNames, tracker, nil)
+}
+
+func newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx context.Context, baseOpts dynamicval.Options, cand *models.Mock, names sqlFieldNames, attrNames []string, tracker *mysqlUnclearTracker, rcLookup mysqlRandomCodeLookup) mysqlLeafEvaluator {
 	if cand == nil {
 		return nil
 	}
@@ -807,10 +1709,18 @@ func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval
 	opts.RecordedAt = cand.Spec.ReqTimestampMock
 	return func(fieldPath, recVal, liveVal string) (dynamicval.Verdict, string) {
 		if fieldPath == "body.query.template" {
-			return evaluateMySQLCompoundOrIdentPair(ctx, "table_name", recVal, liveVal, opts, true)
+			return evaluateMySQLCompoundOrIdentPairWithMode(ctx, "table_name", recVal, liveVal, opts, true, false, tracker, nil)
 		}
-		fieldName := resolveMySQLDynamicFieldName(fieldPath, names, attrNames)
-		return evaluateMySQLCompoundOrIdentPair(ctx, fieldName, recVal, liveVal, opts, false)
+		fieldName, allowUnnamedNum := resolveMySQLDynamicField(fieldPath, names, attrNames)
+		var rcCheck mysqlRandomCodeLeafCheck
+		if rcLookup != nil {
+			if slotIdx, isLit, ok := resolveMySQLWriteRandomCodeSlot(fieldPath, names); ok {
+				rcCheck = func(fn, lv string, callOpts dynamicval.Options) (dynamicval.Verdict, string) {
+					return rcLookup(slotIdx, isLit, fn, lv, callOpts)
+				}
+			}
+		}
+		return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, false, allowUnnamedNum, tracker, rcCheck)
 	}
 }
 
@@ -824,6 +1734,14 @@ func newMySQLDynamicValVerdictEvaluator(ctx context.Context, baseOpts dynamicval
 // without pre- or post-dynamicval known-value filters so dynamicval owns every
 // known-value, list-order, and date/time decision in one place.
 func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool) (dynamicval.Verdict, string) {
+	return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, isIdent, false, nil, nil)
+}
+
+func evaluateMySQLCompoundOrIdentPairWithRandomCode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
+	return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, opts, false, false, tracker, rcCheck)
+}
+
+func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
 	}
@@ -836,9 +1754,13 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 		lJSON := isJSONContainerString(liveVal)
 		if rJSON && lJSON {
 			leafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
-				return evaluateMySQLCompoundOrIdentPair(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false)
+				return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, tracker, nil)
 			}
-			return sameJSONStringValueVerdict(ctx, recVal, liveVal, true, leafEval)
+			jv, jr := sameJSONStringValueVerdict(ctx, recVal, liveVal, true, leafEval)
+			if jv == dynamicval.VerdictUnclear && isMySQLStructuralUnclearReason(jr) {
+				tracker.noteNonMeasured()
+			}
+			return jv, jr
 		}
 		if rJSON != lJSON {
 			if rJSON {
@@ -855,13 +1777,91 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 
 	// SQL table/identifier names delegate directly to the shared dynamicval
 	// helper (shared with PostgreSQL so both SQL parsers apply identical rules).
+	if tracker != nil {
+		tracker.diffLeaves++
+	}
 	if isIdent {
-		return dynamicval.MatchTableNameVerdict(recVal, liveVal, opts)
+		sqlOpts := opts
+		sqlOpts.SQLName = true
+		v, reason := dynamicval.MatchTableNameVerdict(recVal, liveVal, sqlOpts)
+		if v != dynamicval.VerdictAppMinted && !opts.RecordedAt.IsZero() &&
+			mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) &&
+			!(opts.IsKnownValue != nil && opts.IsKnownValue(liveVal)) &&
+			!(opts.IsKnownDate != nil && opts.IsKnownDate(liveVal)) &&
+			dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
+			tracker.noteSameClockDate()
+			return dynamicval.VerdictAppMinted, ""
+		}
+		tracker.note(v, dynamicval.KindNone)
+		return v, reason
 	}
 
-	v, _, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, opts)
-	if v == dynamicval.VerdictAppMinted || v == dynamicval.VerdictDifferent {
+	v, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, opts)
+	if v != dynamicval.VerdictAppMinted && !opts.RecordedAt.IsZero() &&
+		mysqlCrossZoneOffsetsDiffer(opts.RecordedAt, opts.Now) &&
+		!(opts.IsKnownValue != nil && opts.IsKnownValue(liveVal)) &&
+		!(opts.IsKnownDate != nil && opts.IsKnownDate(liveVal)) &&
+		!(opts.WasAnsweredBefore != nil && opts.WasAnsweredBefore(liveVal, opts.RecordedAt)) &&
+		mysqlCanUseCrossZoneClockHelper(recVal, liveVal, fieldName) &&
+		dynamicval.SameClockDistanceAcrossZones(recVal, opts.RecordedAt, liveVal, opts.Now) {
+		tracker.noteSameClockDate()
+		return dynamicval.VerdictAppMinted, ""
+	}
+	if v == dynamicval.VerdictDifferent && allowUnnamedNum && fieldName == "" &&
+		isMySQLPlainNumber(recVal) && isMySQLPlainNumber(liveVal) &&
+		!isMySQLKnown6DigitNumber(recVal, liveVal, opts) {
+		tracker.noteNonMeasured()
+		return dynamicval.VerdictUnclear, "unnamed_number"
+	}
+	if v == dynamicval.VerdictDifferent && rcCheck != nil {
+		if rv, rr := rcCheck(fieldName, liveVal, opts); rv == dynamicval.VerdictUnclear {
+			tracker.noteNonMeasured()
+			return rv, rr
+		}
+	}
+	if v == dynamicval.VerdictAppMinted {
+		if mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal) {
+			if mysqlNearClockExactDistance(recVal, liveVal, opts) {
+				tracker.noteSameClockDate()
+			} else if pk := mysqlSamePeriodKind(recVal, liveVal, opts.RecordedAt, opts.Now); pk != mysqlPeriodNone {
+				if pk == mysqlPeriodWeek && mysqlIsCalendarWeekStartToday(recVal, liveVal, opts.Now) {
+					pk = mysqlPeriodMonth
+				}
+				tracker.noteSamePeriodDate(pk)
+			} else if _, ok := mysqlRoundedSlotOffsetWithinStep(recVal, liveVal, opts); ok {
+				tracker.noteSameClockDate()
+			} else if tracker != nil {
+				tracker.unclearLeaves++
+			}
+		} else if kind == dynamicval.KindTimestamp {
+			tracker.noteSameClockDate()
+		}
 		return v, reason
+	}
+	if v == dynamicval.VerdictDifferent {
+		return v, reason
+	}
+
+	// Calendar/time leaves accepted at the exact clock distance or within one
+	// rounded hour/half-hour slot step do not count as unclear leaves in
+	// candidate ranking (Step 1 & Step 2), while keeping VerdictUnclear so
+	// notices and repeat-write refusals remain intact.
+	if !isIdent && mysqlValueLooksLikeClockDateOrTime(recVal) && mysqlValueLooksLikeClockDateOrTime(liveVal) {
+		if mysqlNearClockExactDistance(recVal, liveVal, opts) {
+			tracker.noteSameClockDate()
+			return v, reason
+		}
+		if pk := mysqlSamePeriodKind(recVal, liveVal, opts.RecordedAt, opts.Now); pk != mysqlPeriodNone {
+			if pk == mysqlPeriodWeek && mysqlIsCalendarWeekStartToday(recVal, liveVal, opts.Now) {
+				pk = mysqlPeriodMonth
+			}
+			tracker.noteSamePeriodDate(pk)
+			return dynamicval.VerdictAppMinted, ""
+		}
+		if _, ok := mysqlRoundedSlotOffsetWithinStep(recVal, liveVal, opts); ok {
+			tracker.noteSameClockDate()
+			return v, reason
+		}
 	}
 
 	// Ordinary values where dynamicval returned VerdictUnclear: upgrade ONLY
@@ -870,9 +1870,545 @@ func evaluateMySQLCompoundOrIdentPair(ctx context.Context, fieldName, recVal, li
 	// VerdictAppMinted; NEVER override dynamicval's VerdictUnclear into a
 	// refusal.
 	if dynamicval.MatchDelimitedRoundedTimeBucket(recVal, liveVal, opts, false) {
+		tracker.noteSameClockDate()
 		return dynamicval.VerdictAppMinted, ""
 	}
+	const maxShortCodeLen = 8
+	if tracker != nil && reason == "unrecognized changing value" &&
+		len(recVal) > 0 && len(liveVal) > 0 && len(recVal) <= maxShortCodeLen && len(liveVal) <= maxShortCodeLen &&
+		(!isMySQLHexToken8(recVal) || !isMySQLHexToken8(liveVal)) {
+		tracker.sawShortUnrecognizedCode = true
+	}
+	tracker.note(v, kind)
 	return v, reason
+}
+
+// isMySQLHexToken8 reports whether s is an 8-character pure hexadecimal ID
+// (e.g. Python uuid4().hex[:8] worker IDs), which must not be refused as a
+// short business code in background writes.
+func isMySQLHexToken8(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for i := 0; i < 8; i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+// mysqlCandRank orders fitting candidates per the strict date-order rule:
+//  1. Fewer unclear leaves (a date or time leaf that fits - equal or at the
+//     same clock distance - is never unclear)
+//  2. Live date or time stood in the open test's own request (compared as an
+//     instant): the equal recording wins
+//  3. More equal leaves, NOT counting date and time leaves that fit
+//  4. Earliest unserved recording in recorded order wins
+type mysqlCandRank struct {
+	unclear            int
+	diffLeaves         int
+	knownReqDateEqual  int
+	sameMonthDates     int
+	strictClockDates   int
+	weekPeriodFallback bool
+	equalNonDateLeaves int
+	served             bool
+	orderIdx           int
+}
+
+func (a mysqlCandRank) betterThan(b mysqlCandRank) bool {
+	if a.unclear != b.unclear {
+		return a.unclear < b.unclear
+	}
+	if a.knownReqDateEqual != b.knownReqDateEqual {
+		return a.knownReqDateEqual > b.knownReqDateEqual
+	}
+	if a.equalNonDateLeaves != b.equalNonDateLeaves {
+		return a.equalNonDateLeaves > b.equalNonDateLeaves
+	}
+	if a.strictClockDates > 0 && b.weekPeriodFallback {
+		return true
+	}
+	if b.strictClockDates > 0 && a.weekPeriodFallback {
+		return false
+	}
+	if a.served != b.served {
+		return !a.served
+	}
+	return a.orderIdx < b.orderIdx
+}
+
+// outsideWriteBetter compares two unused, test-unowned outside-test write
+// candidates strictly by fewest differing values (after fewer unclear leaves),
+// reporting tied=true when neither is strictly clearer.
+func (a mysqlCandRank) outsideWriteBetter(b mysqlCandRank) (better bool, tied bool) {
+	if a.unclear != b.unclear {
+		return a.unclear < b.unclear, false
+	}
+	if a.diffLeaves != b.diffLeaves {
+		return a.diffLeaves < b.diffLeaves, false
+	}
+	if a.knownReqDateEqual != b.knownReqDateEqual {
+		return a.knownReqDateEqual > b.knownReqDateEqual, false
+	}
+	if a.equalNonDateLeaves != b.equalNonDateLeaves {
+		return a.equalNonDateLeaves > b.equalNonDateLeaves, false
+	}
+	if a.strictClockDates > 0 && b.weekPeriodFallback {
+		return true, false
+	}
+	if b.strictClockDates > 0 && a.weekPeriodFallback {
+		return false, false
+	}
+	if a.strictClockDates != b.strictClockDates {
+		return a.strictClockDates > b.strictClockDates, false
+	}
+	return false, true
+}
+
+func countMySQLLiveDateSlots(req mysql.Request, liveSQL string, liveStatementParams int) int {
+	if req.Header == nil {
+		return 0
+	}
+	n := 0
+	switch req.Header.Type {
+	case comQuery:
+		if liveSQL == "" {
+			if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+				liveSQL = sqlStatementIdentity(qp.Query)
+			}
+		}
+		shape := extractQueryShape(liveSQL)
+		if shape == nil || !shape.ok {
+			return 0
+		}
+		for _, lit := range shape.literals {
+			if mysqlValueLooksLikeClockDateOrTime(lit) {
+				n++
+			}
+		}
+	case comStmtExecute:
+		ep, _ := req.Message.(*mysql.StmtExecutePacket)
+		if ep == nil {
+			return 0
+		}
+		for _, p := range executeOwnParameters(ep, liveStatementParams) {
+			if ls, ok := rawMySQLParamScalarText(p.Value); ok && mysqlValueLooksLikeClockDateOrTime(ls) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func countMySQLLiveReqDateSlots(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	liveStatementParams int,
+	baseOpts dynamicval.Options,
+) int {
+	if req.Header == nil || mockDb == nil {
+		return 0
+	}
+	n := 0
+	switch req.Header.Type {
+	case comQuery:
+		if liveSQL == "" {
+			if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+				liveSQL = sqlStatementIdentity(qp.Query)
+			}
+		}
+		shape := extractQueryShape(liveSQL)
+		if shape == nil || !shape.ok {
+			return 0
+		}
+		for _, lit := range shape.literals {
+			if mysqlValueLooksLikeClockDateOrTime(lit) && mysqlLiveValueKnownFromInbound(mockDb, baseOpts, lit) {
+				n++
+			}
+		}
+	case comStmtExecute:
+		ep, _ := req.Message.(*mysql.StmtExecutePacket)
+		if ep == nil {
+			return 0
+		}
+		for _, p := range executeOwnParameters(ep, liveStatementParams) {
+			if ls, ok := rawMySQLParamScalarText(p.Value); ok && mysqlValueLooksLikeClockDateOrTime(ls) && mysqlLiveValueKnownFromInbound(mockDb, baseOpts, ls) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+type mysqlParsedDateInstant struct {
+	unixSec         int64
+	hasInstant      bool
+	dayKey          string
+	isDayOrMidnight bool
+}
+
+var mysqlInstantLayouts = []string{
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02 15:04:05.999999999-07:00",
+	"2006-01-02 15:04:05.999999999-0700",
+	"2006-01-02 15:04:05.999999999-07",
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02 15:04:05-07:00",
+	"2006-01-02 15:04:05-0700",
+	"2006-01-02 15:04:05-07",
+	"2006-01-02 15:04:05",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02T15:04:05",
+}
+
+func parseMySQLDateInstant(raw string) mysqlParsedDateInstant {
+	s := strings.TrimSpace(strings.TrimSuffix(raw, "%"))
+	if len(s) < 8 || len(s) > 40 {
+		return mysqlParsedDateInstant{}
+	}
+	if d, ok := parseMySQLCalendarDate(s); ok {
+		du := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC)
+		return mysqlParsedDateInstant{
+			unixSec:         du.Unix(),
+			hasInstant:      true,
+			dayKey:          du.Format("2006-01-02"),
+			isDayOrMidnight: true,
+		}
+	}
+	for _, layout := range mysqlInstantLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			u := t.UTC()
+			mid := u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0
+			dk := ""
+			if mid {
+				dk = u.Format("2006-01-02")
+			}
+			return mysqlParsedDateInstant{
+				unixSec:         u.Unix(),
+				hasInstant:      true,
+				dayKey:          dk,
+				isDayOrMidnight: mid,
+			}
+		}
+	}
+	return mysqlParsedDateInstant{}
+}
+
+func mysqlDateInstantSpellings(val string, loc *time.Location) []string {
+	trimmed := strings.TrimSpace(strings.TrimSuffix(val, "%"))
+	out := make([]string, 0, 14)
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		for _, prev := range out {
+			if prev == s {
+				return
+			}
+		}
+		out = append(out, s)
+	}
+	add(val)
+	add(trimmed)
+	p := parseMySQLDateInstant(trimmed)
+	if !p.hasInstant {
+		return out
+	}
+	u := time.Unix(p.unixSec, 0).UTC()
+	add(u.Format(time.RFC3339))
+	add(u.Format("2006-01-02T15:04:05+00:00"))
+	add(u.Format("2006-01-02 15:04:05"))
+	add(u.Format("2006-01-02 15:04:05+00"))
+	add(u.Format("2006-01-02 15:04:05+00:00"))
+	add(u.Format("2006-01-02 15:04:05.000000"))
+	add(u.Format("2006-01-02T15:04:05"))
+	add(u.Format("2006-01-02T15:04:05.000Z"))
+	add(u.Format("2006-01-02T15:04:05.000000Z"))
+	if loc != nil && loc != time.UTC {
+		lt := u.In(loc)
+		add(lt.Format(time.RFC3339))
+		add(lt.Format("2006-01-02 15:04:05-07:00"))
+		add(lt.Format("2006-01-02 15:04:05"))
+	}
+	if p.isDayOrMidnight && p.dayKey != "" {
+		add(p.dayKey)
+	}
+	return out
+}
+
+// isMySQLMeasuredEqualLeaf reports whether an equal non-date column leaf is a
+// measured runtime value (e.g. duration_ms, latency_ms, elapsed_ns). Measured
+// columns fluctuate from run to run and must not break ranking ties in favor
+// of a later recording whose measurement coincidentally equals the live value.
+func isMySQLMeasuredEqualLeaf(colName, val string) bool {
+	if colName == "" || val == "" {
+		return false
+	}
+	alt := "999"
+	if val == "999" {
+		alt = "998"
+	}
+	if len(val) >= 2 {
+		last := val[len(val)-1]
+		if last == 's' || last == 'm' || last == 'h' {
+			alt = "999ms"
+			if val == "999ms" {
+				alt = "998ms"
+			}
+		}
+	}
+	_, kind, _ := dynamicval.MatchFieldValueVerdict(colName, val, alt, dynamicval.Options{IndexIncomplete: true})
+	return kind == dynamicval.KindMeasured
+}
+
+func mysqlCandidateEqualAndDateStats(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	m *models.Mock,
+	liveSQL string,
+	liveStatementParams int,
+	baseOpts dynamicval.Options,
+) (knownReqDateEqual int, equalNonDateLeaves int) {
+	if m == nil || req.Header == nil || len(m.Spec.MySQLRequests) == 0 {
+		return 0, 0
+	}
+	cOpts := baseOpts
+	cOpts.RecordedAt = m.Spec.ReqTimestampMock
+	switch req.Header.Type {
+	case comQuery:
+		if liveSQL == "" {
+			if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+				liveSQL = sqlStatementIdentity(qp.Query)
+			}
+		}
+		liveShape := extractQueryShape(liveSQL)
+		if liveShape == nil || !liveShape.ok {
+			return 0, 0
+		}
+		var expQ *mysql.QueryPacket
+		for j := range m.Spec.MySQLRequests {
+			if qp, ok := m.Spec.MySQLRequests[j].Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
+				expQ = qp
+				break
+			}
+		}
+		if expQ == nil {
+			return 0, 0
+		}
+		recShape := extractQueryShape(sqlStatementIdentity(expQ.Query))
+		if recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
+			return 0, 0
+		}
+		fnames := extractSQLValueFieldNames(liveSQL)
+		for k := range liveShape.literals {
+			if recShape.literals[k] == liveShape.literals[k] {
+				if mysqlValueLooksLikeClockDateOrTime(liveShape.literals[k]) {
+					if mysqlLiveValueKnownFromInbound(mockDb, cOpts, liveShape.literals[k]) {
+						knownReqDateEqual++
+					}
+				} else {
+					colName := ""
+					if k < len(fnames.litCols) {
+						colName = fnames.litCols[k]
+					}
+					if !isMySQLMeasuredEqualLeaf(colName, liveShape.literals[k]) {
+						equalNonDateLeaves++
+					}
+				}
+			}
+		}
+	case comStmtExecute:
+		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
+		if actExec == nil {
+			return 0, 0
+		}
+		liveParams := executeOwnParameters(actExec, liveStatementParams)
+		var expExec *mysql.StmtExecutePacket
+		for j := range m.Spec.MySQLRequests {
+			if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+				expExec = ep
+				break
+			}
+		}
+		if expExec == nil {
+			return 0, 0
+		}
+		recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
+		if len(recParams) != len(liveParams) {
+			return 0, 0
+		}
+		fnames := extractSQLValueFieldNames(liveSQL)
+		for k := range liveParams {
+			rs, rOK := rawMySQLParamScalarText(recParams[k].Value)
+			ls, lOK := rawMySQLParamScalarText(liveParams[k].Value)
+			colName := ""
+			if k < len(fnames.paramCols) {
+				colName = fnames.paramCols[k]
+			}
+			if rOK && lOK {
+				if rs == ls {
+					if mysqlValueLooksLikeClockDateOrTime(ls) {
+						if mysqlLiveValueKnownFromInbound(mockDb, cOpts, ls) {
+							knownReqDateEqual++
+						}
+					} else if !isMySQLMeasuredEqualLeaf(colName, ls) {
+						equalNonDateLeaves++
+					}
+				}
+			} else if !rOK && !lOK && paramValueEqual(recParams[k].Value, liveParams[k].Value, nil) {
+				equalNonDateLeaves++
+			}
+		}
+	}
+	return knownReqDateEqual, equalNonDateLeaves
+}
+
+func mysqlBuildCandRank(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	m *models.Mock,
+	liveSQL string,
+	liveStatementParams int,
+	baseOpts dynamicval.Options,
+	v dynamicval.Verdict,
+	tracker *mysqlUnclearTracker,
+	orderIdx int,
+) mysqlCandRank {
+	u := 0
+	if v == dynamicval.VerdictUnclear {
+		u = tracker.effectiveUnclear()
+	} else if tracker != nil && tracker.unclearLeaves > 0 {
+		u = tracker.unclearLeaves
+	}
+	sameMonth := 0
+	strictClock := 0
+	diffLeaves := 0
+	weekOnly := false
+	if tracker != nil {
+		sameMonth = tracker.sameMonthDates
+		strictClock = tracker.strictClockDates
+		diffLeaves = tracker.diffLeaves
+		weekOnly = tracker.weekPeriodOnly()
+	}
+	if diffLeaves == 0 {
+		diffLeaves = mysqlCountDifferingSlots(req, m, liveSQL, liveStatementParams)
+	}
+	knownReqDateEq, eqNonDate := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts)
+	alreadyServed := m != nil && isMySQLMockServedInReplay(mockDb, m.Name)
+	return mysqlCandRank{
+		unclear:            u,
+		diffLeaves:         diffLeaves,
+		knownReqDateEqual:  knownReqDateEq,
+		sameMonthDates:     sameMonth,
+		strictClockDates:   strictClock,
+		weekPeriodFallback: weekOnly,
+		equalNonDateLeaves: eqNonDate,
+		served:             alreadyServed,
+		orderIdx:           orderIdx,
+	}
+}
+
+func mysqlCountDifferingSlots(req mysql.Request, m *models.Mock, liveSQL string, liveStatementParams int) int {
+	const fallbackDiff = 1 << 18
+	if m == nil || req.Header == nil || len(m.Spec.MySQLRequests) == 0 {
+		return fallbackDiff
+	}
+	switch req.Header.Type {
+	case comQuery:
+		if liveSQL == "" {
+			if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+				liveSQL = sqlStatementIdentity(qp.Query)
+			}
+		}
+		liveShape := extractQueryShape(liveSQL)
+		if liveShape == nil || !liveShape.ok {
+			return fallbackDiff
+		}
+		var expQ *mysql.QueryPacket
+		for j := range m.Spec.MySQLRequests {
+			if qp, ok := m.Spec.MySQLRequests[j].Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
+				expQ = qp
+				break
+			}
+		}
+		if expQ == nil {
+			return fallbackDiff
+		}
+		recShape := extractQueryShape(sqlStatementIdentity(expQ.Query))
+		if recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
+			return fallbackDiff
+		}
+		diffs := 0
+		for k := range liveShape.literals {
+			if recShape.literals[k] != liveShape.literals[k] {
+				diffs++
+			}
+		}
+		return diffs
+	case comStmtExecute:
+		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
+		if actExec == nil {
+			return fallbackDiff
+		}
+		liveParams := executeOwnParameters(actExec, liveStatementParams)
+		var expExec *mysql.StmtExecutePacket
+		for j := range m.Spec.MySQLRequests {
+			if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+				expExec = ep
+				break
+			}
+		}
+		if expExec == nil {
+			return fallbackDiff
+		}
+		recParams := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, len(liveParams))]
+		if len(recParams) != len(liveParams) {
+			return fallbackDiff
+		}
+		checkTypes := typesSentByBoth(expExec, actExec)
+		diffs := 0
+		for k := range liveParams {
+			if !sameMySQLParamExact(recParams[k], liveParams[k], checkTypes) {
+				diffs++
+			}
+		}
+		return diffs
+	}
+	return fallbackDiff
+}
+
+// mysqlBuildNoiseAdmittedRank ranks a noise-admitted candidate whose differing
+// non-dynamicval fields are outside dynamicval acceptance using the same rank
+// dimensions as unmarked candidates: fewest differing values first, then most
+// known-request dates, most equal non-date leaves, unused before served, and
+// recorded order.
+func mysqlBuildNoiseAdmittedRank(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	m *models.Mock,
+	liveSQL string,
+	liveStatementParams int,
+	baseOpts dynamicval.Options,
+	orderIdx int,
+) mysqlCandRank {
+	diffs := mysqlCountDifferingSlots(req, m, liveSQL, liveStatementParams)
+	knownReqDateEq, eqNonDate := mysqlCandidateEqualAndDateStats(mockDb, req, m, liveSQL, liveStatementParams, baseOpts)
+	alreadyServed := m != nil && isMySQLMockServedInReplay(mockDb, m.Name)
+	return mysqlCandRank{
+		unclear:            (1 << 19) + diffs,
+		diffLeaves:         diffs,
+		knownReqDateEqual:  knownReqDateEq,
+		equalNonDateLeaves: eqNonDate,
+		served:             alreadyServed,
+		orderIdx:           orderIdx,
+	}
 }
 
 type mysqlTablePairSlot struct{}
@@ -1157,7 +2693,7 @@ func tablePairCouldBeDynamic(recTbl, liveTbl string) bool {
 	if hasASCIIDigitStr(recTbl) && hasASCIIDigitStr(liveTbl) {
 		return true
 	}
-	v, _ := dynamicval.MatchTableNameVerdict(recTbl, liveTbl, dynamicval.Options{})
+	v, _ := dynamicval.MatchTableNameVerdict(recTbl, liveTbl, dynamicval.Options{SQLName: true})
 	return v != dynamicval.VerdictDifferent
 }
 
