@@ -44,10 +44,14 @@ func (r *AsyncRecorder) AfterTestCaseInsert(_ context.Context, info *TestCaseCon
 	if info == nil || info.TestCase == nil {
 		return nil
 	}
+	// The window START is read by kind: a gRPC test case's is its
+	// GrpcReq.Timestamp, as its HTTPReq is empty (TestCaseWindow). Reading
+	// HTTPReq alone dated every gRPC test before every async completion.
+	start, _ := models.TestCaseWindow(info.TestCase)
 	r.mu.Lock()
 	r.tests = append(r.tests, testWindow{
 		id:        info.TestCase.Name,
-		startedAt: info.TestCase.HTTPReq.Timestamp.UnixNano(), // window START
+		startedAt: start.UnixNano(),
 	})
 	r.mu.Unlock()
 	return nil
