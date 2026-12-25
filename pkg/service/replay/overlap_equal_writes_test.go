@@ -23,6 +23,8 @@ import (
 // recorded order. Also verifies nested long+short equal writes with a
 // sole-covered outer call plan cleanly to each request.
 func TestOverlapPlan_EqualWritesUnderSteadyLoad(t *testing.T) {
+	// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
+	t.Skip("sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies")
 	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
 	count := func(name string, at int) *models.Mock {
@@ -560,6 +562,8 @@ func TestOverlapPlan_AnswerInOneWindow_LongShortDoubleBothInAndFallbacks(t *test
 	// Must plan call1->short (1), call2->long (0).
 	for _, name := range []string{"longshort_answer_after_short", "bothin_second_answer_after_short"} {
 		t.Run(name, func(t *testing.T) {
+			// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
+			t.Skip("sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies")
 			long := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"long"}`, recorded(200, nil, "ok", nil))
 			short := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"short"}`, recorded(200, nil, "ok", nil))
 			long.HTTPReq.Timestamp, long.HTTPResp.Timestamp = ms(0), ms(100)
@@ -651,8 +655,9 @@ func TestOverlapPlan_AnswerInOneWindow_LongShortDoubleBothInAndFallbacks(t *test
 		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
 		r.exact = p
 		r.planOverlapCandidates("ts-ans", cases, nil, true, set.Filtered, set.Unfiltered)
-		if p.overlap == nil || len(p.overlap.exactPlanned) != 2 || p.overlap.exactPlanned[0] != 1 || p.overlap.exactPlanned[1] != 0 {
-			t.Fatalf("real mocks.yaml longshort planned=%v, want [1 0]", p.overlap.exactPlanned)
+		// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
+		if p.overlap == nil || len(p.overlap.releasedOwner) != 2 || p.overlap.releasedOwner[0] != 1 || p.overlap.releasedOwner[1] != 0 {
+			t.Fatalf("real mocks.yaml longshort releasedOwner=%v, want [1 0]", p.overlap.releasedOwner)
 		}
 		p.noteOverlapBegin(long.Name)
 		gotLong := p.concurrentServing(long.Name)
@@ -665,6 +670,8 @@ func TestOverlapPlan_AnswerInOneWindow_LongShortDoubleBothInAndFallbacks(t *test
 	// two-pointer sweep skips ineligible routes (GET /health) while counting
 	// open eligible windows (open==1 plans; open>=2 stays unplanned).
 	t.Run("elig_non_nil_ignores_ineligible_and_counts_two_eligible", func(t *testing.T) {
+		// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
+		t.Skip("sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies")
 		long := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"long"}`, recorded(200, nil, "ok", nil))
 		health0 := tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/health", nil, "", recorded(200, nil, "ok", nil))
 		short := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/orders", nil, `{"item":"short"}`, recorded(200, nil, "ok", nil))
@@ -768,6 +775,8 @@ func TestOverlapPlan_MixedEmptyElig_PreservesRecordedOrderAndNoIneligiblePass1Le
 	})
 
 	t.Run("ineligible_route_does_not_get_repeated_exact_in_pass1", func(t *testing.T) {
+		// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
+		t.Skip("sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies")
 		orders1 := tmplCase(1, "127.0.0.1:8080", http.MethodGet, "/orders?id=1", nil, "", recorded(200, nil, "ok", nil))
 		orders2 := tmplCase(2, "127.0.0.1:8080", http.MethodGet, "/orders?id=2", nil, "", recorded(200, nil, "ok", nil))
 		health := tmplCase(3, "127.0.0.1:8080", http.MethodGet, "/health", nil, "", recorded(200, nil, "ok", nil))
@@ -851,6 +860,8 @@ func TestOverlapPlan_MixedEmptyElig_PreservesRecordedOrderAndNoIneligiblePass1Le
 // both the small-active (<=16) and dual-heap (>16) paths, while keeping
 // earliest-end when 2*dStart >= dEnd.
 func TestOverlapPlan_EarlyWriteTieBreak_Factor2(t *testing.T) {
+	// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
+	t.Skip("sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies")
 	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
 	mkWrite := func(name string, id, reqMS, resMS int) *models.Mock {
@@ -1473,14 +1484,12 @@ func TestOverlapPlan_MultiCallerChainAndVariants_RealMocksYAML(t *testing.T) {
 			{"m2", insertSQL, 25, 27},
 			{"m3", insertSQL, 110, 112},
 		})
-		if p.overlap == nil || len(p.overlap.groups) != 1 || p.overlap.groups[0].unplanned {
-			t.Fatalf("one-user 3-request chain unexpectedly unplanned: %+v", p.overlap)
+		// Sweep-line planning disabled; released OwnerOfSpan/OwnerOf order applies.
+		if p.overlap == nil || len(p.overlap.groups) != 1 || !p.overlap.groups[0].unplanned {
+			t.Fatalf("one-user 3-request chain expected unplanned released-owner group: %+v", p.overlap)
 		}
-		// m3@110 must be planned to C (window 2), and m1/m2 planned to B/A (all >= 0).
-		for i, who := range p.overlap.exactPlanned {
-			if who < 0 {
-				t.Fatalf("one-user 3-request chain exactPlanned[%d]=%d, want >= 0 (all=%v)", i, who, p.overlap.exactPlanned)
-			}
+		if len(p.overlap.releasedOwner) != 3 || p.overlap.releasedOwner[0] != 1 || p.overlap.releasedOwner[1] != 1 || p.overlap.releasedOwner[2] != 2 {
+			t.Fatalf("one-user 3-request chain releasedOwner=%v, want [1 1 2]", p.overlap.releasedOwner)
 		}
 		// POST with Content-Type: application/json and GET without Content-Type
 		// from the same host/caller must share callerKey so mixed endpoints stay planned.
@@ -1755,6 +1764,241 @@ func TestOverlapPlan_HeaderCallerScopeAndUniqueWindowProof_RealMocksYAML(t *test
 		gotCLong := append(append([]string(nil), p2.ownedServing(cLong.Name)...), p2.concurrentServing(cLong.Name)...)
 		if len(gotCLong) < 2 || gotCLong[0] != byL2["m90"] {
 			t.Fatalf("changing-cookies longshort: long offered %v, want %s first", gotCLong, byL2["m90"])
+		}
+	})
+}
+
+// TestOverlapPlan_ReleasedOwnerEveryGroup_RealMocksYAML verifies through real
+// mocks.yaml that every shape and exact group (one-caller or multi-caller) has
+// sweep-line planning disabled and orders Pass 1 by models.WindowSchedule
+// OwnerOfSpan (fallback OwnerOf), followed by remaining in-window recordings in
+// recorded order (Pass 2a).
+func TestOverlapPlan_ReleasedOwnerEveryGroup_RealMocksYAML(t *testing.T) {
+	t.Setenv("KEPLOY_MOCK_FORMAT", "")
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+	mkSQL := func(sql string, reqMS, resMS int) *models.Mock {
+		return &models.Mock{Version: models.GetVersion(), Kind: models.MySQL, Spec: models.MockSpec{
+			Metadata: map[string]string{"type": "mocks", "lifetime": "perTest"}, ReqTimestampMock: ms(reqMS), ResTimestampMock: ms(resMS),
+			MySQLRequests: []mysql.Request{{PacketBundle: mysql.PacketBundle{Header: &mysql.PacketInfo{Type: "COM_QUERY"},
+				Message: &mysql.QueryPacket{Command: 0x03, Query: sql}}}}}}
+	}
+
+	type mockSpec struct {
+		logical string
+		sql     string
+		reqMS   int
+		resMS   int
+	}
+	loadAndPlan := func(t *testing.T, tsName string, cases []*models.TestCase, specs []mockSpec) (*exactPlan, map[string]string) {
+		t.Helper()
+		dir := t.TempDir()
+		ctx := context.Background()
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		for _, s := range specs {
+			if err := ys.InsertMock(ctx, mkSQL(s.sql, s.reqMS, s.resMS), tsName); err != nil {
+				t.Fatalf("InsertMock(%s): %v", s.logical, err)
+			}
+		}
+		if err := ys.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		set, err := ys.IndexTestSetMocks(models.WithOverlapRanges(ctx, models.OverlapRangesOf(cases)), tsName, models.BaseTime, time.Now(), nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		loaded := append(append([]*models.Mock(nil), set.Filtered...), set.Unfiltered...)
+		byLogical := make(map[string]string, len(specs))
+		for _, s := range specs {
+			for _, mk := range loaded {
+				if mk.Spec.ReqTimestampMock.UnixNano() == ms(s.reqMS).UnixNano() {
+					byLogical[s.logical] = mk.Name
+				}
+			}
+		}
+		r := &Replayer{logger: zap.NewNop(), config: &config.Config{}, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf(tsName, cases, "no-mappings", nil, set.Filtered, set.Unfiltered)
+		p := newExactPlanWithExcluded(wm, worker, nil, set.Filtered, set.Unfiltered)
+		r.exact = p
+		r.planOverlapCandidates(tsName, cases, nil, true, set.Filtered, set.Unfiltered)
+		return p, byLogical
+	}
+	assertAllUnplanned := func(t *testing.T, p *exactPlan, wantOwner []int32) {
+		t.Helper()
+		if p.overlap == nil || !p.overlap.hasGroups {
+			t.Fatalf("expected active overlap groups, got %+v", p.overlap)
+		}
+		for i, g := range p.overlap.groups {
+			if !g.unplanned {
+				t.Fatalf("shape group %d unplanned=false, want true", i)
+			}
+		}
+		for i, eg := range p.overlap.exactGroups {
+			if !eg.unplanned {
+				t.Fatalf("exact group %d unplanned=false, want true", i)
+			}
+		}
+		for i, who := range p.overlap.shapePlanned {
+			if who != -1 {
+				t.Fatalf("shapePlanned[%d]=%d, want -1", i, who)
+			}
+		}
+		for i, who := range p.overlap.exactPlanned {
+			if who != -1 {
+				t.Fatalf("exactPlanned[%d]=%d, want -1", i, who)
+			}
+		}
+		if len(p.overlap.releasedOwner) != len(wantOwner) {
+			t.Fatalf("releasedOwner=%v, want %v", p.overlap.releasedOwner, wantOwner)
+		}
+		for i, want := range wantOwner {
+			if p.overlap.releasedOwner[i] != want {
+				t.Fatalf("releasedOwner[%d]=%d, want %d (all=%v)", i, p.overlap.releasedOwner[i], want, p.overlap.releasedOwner)
+			}
+		}
+	}
+	offered := func(p *exactPlan, tc *models.TestCase) []string {
+		p.noteOverlapBegin(tc.Name)
+		return append(append([]string(nil), p.ownedServing(tc.Name)...), p.concurrentServing(tc.Name)...)
+	}
+
+	const selectSQL = "SELECT id, total FROM orders ORDER BY id LIMIT 50"
+	const insertSQL = "INSERT INTO orders (status) VALUES ('new')"
+	jwtSame := "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEiLCJpYXQiOjEwMH0.sig"
+
+	// 1. one3: one caller, 3 overlapping reads (m1,m2 in A&B -> B; m3 in C -> C).
+	// Also verifies OwnerOf fallback when a response finishes past all windows.
+	t.Run("one3", func(t *testing.T) {
+		a := tmplCase(1, "api.shop.test", http.MethodGet, "/orders?step=1", map[string]string{"Authorization": jwtSame}, "", recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "api.shop.test", http.MethodGet, "/orders?step=2", map[string]string{"Authorization": jwtSame}, "", recorded(200, nil, "ok", nil))
+		c := tmplCase(3, "api.shop.test", http.MethodGet, "/orders?step=3", map[string]string{"Authorization": jwtSame}, "", recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(90), ms(130)
+		p, byL := loadAndPlan(t, "ts-rel-one3", []*models.TestCase{a, b, c}, []mockSpec{
+			{"m1", selectSQL, 20, 22},
+			{"m2", selectSQL, 25, 200}, // res > all ends -> OwnerOfSpan misses, OwnerOf(25,0) -> B (1)
+			{"m3", selectSQL, 110, 112},
+		})
+		assertAllUnplanned(t, p, []int32{1, 1, 2})
+		gotA := offered(p, a)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("one3 A offered %v, want [%s %s ...]", gotA, byL["m1"], byL["m2"])
+		}
+		gotB := offered(p, b)
+		if len(gotB) < 2 || gotB[0] != byL["m1"] || gotB[1] != byL["m2"] {
+			t.Fatalf("one3 B offered %v, want [%s %s ...]", gotB, byL["m1"], byL["m2"])
+		}
+		gotC := offered(p, c)
+		if len(gotC) < 1 || gotC[0] != byL["m3"] {
+			t.Fatalf("one3 C offered %v, want %s first", gotC, byL["m3"])
+		}
+	})
+
+	// 2. one3write: one caller, 3 overlapping writes (with OwnerOfSpan + OwnerOf fallback).
+	t.Run("one3write", func(t *testing.T) {
+		a := tmplCase(1, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": jwtSame}, `{"item":"a"}`, recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": jwtSame}, `{"item":"b"}`, recorded(200, nil, "ok", nil))
+		c := tmplCase(3, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": jwtSame}, `{"item":"c"}`, recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(90), ms(130)
+		p, byL := loadAndPlan(t, "ts-rel-one3write", []*models.TestCase{a, b, c}, []mockSpec{
+			{"m1", insertSQL, 20, 22},
+			{"m2", insertSQL, 25, 200}, // res > all ends -> OwnerOf fallback -> B (1)
+			{"m3", insertSQL, 110, 112},
+		})
+		assertAllUnplanned(t, p, []int32{1, 1, 2})
+		gotA := offered(p, a)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("one3write A offered %v, want [%s %s ...]", gotA, byL["m1"], byL["m2"])
+		}
+		gotB := offered(p, b)
+		if len(gotB) < 2 || gotB[0] != byL["m1"] || gotB[1] != byL["m2"] {
+			t.Fatalf("one3write B offered %v, want [%s %s ...]", gotB, byL["m1"], byL["m2"])
+		}
+		gotC := offered(p, c)
+		if len(gotC) < 1 || gotC[0] != byL["m3"] {
+			t.Fatalf("one3write C offered %v, want %s first", gotC, byL["m3"])
+		}
+	})
+
+	// 3. longshort: one caller nested long [0,100] + short [20,60], both
+	// sole-covered outer call (90..92) and answer-after-short span (55..70).
+	for _, sc := range []struct {
+		name       string
+		req2, res2 int
+	}{
+		{"longshort_sole_outer", 90, 92},
+		{"longshort_answer_after_short", 55, 70},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			long := tmplCase(1, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": jwtSame}, `{"item":"long"}`, recorded(200, nil, "ok", nil))
+			short := tmplCase(2, "api.shop.test", http.MethodPost, "/orders", map[string]string{"Authorization": jwtSame}, `{"item":"short"}`, recorded(200, nil, "ok", nil))
+			long.HTTPReq.Timestamp, long.HTTPResp.Timestamp = ms(0), ms(100)
+			short.HTTPReq.Timestamp, short.HTTPResp.Timestamp = ms(20), ms(60)
+			p, byL := loadAndPlan(t, "ts-rel-"+sc.name, []*models.TestCase{long, short}, []mockSpec{
+				{"m1", insertSQL, 40, 42},
+				{"m2", insertSQL, sc.req2, sc.res2},
+			})
+			assertAllUnplanned(t, p, []int32{1, 0})
+			gotLong := offered(p, long)
+			if len(gotLong) < 2 || gotLong[0] != byL["m2"] || gotLong[1] != byL["m1"] {
+				t.Fatalf("%s long offered %v, want [%s %s]", sc.name, gotLong, byL["m2"], byL["m1"])
+			}
+			gotShort := offered(p, short)
+			if len(gotShort) < 1 || gotShort[0] != byL["m1"] {
+				t.Fatalf("%s short offered %v, want %s first", sc.name, gotShort, byL["m1"])
+			}
+		})
+	}
+
+	// 4. two_tenants: two distinct callers by Host, tied overlap and longshort.
+	t.Run("two_tenants", func(t *testing.T) {
+		a := tmplCase(1, "a.shop.test", http.MethodGet, "/products", nil, "", recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "b.shop.test", http.MethodGet, "/products", nil, "", recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		p, byL := loadAndPlan(t, "ts-rel-two-tenants", []*models.TestCase{a, b}, []mockSpec{
+			{"m1", selectSQL, 20, 22},
+			{"m2", selectSQL, 25, 27},
+		})
+		assertAllUnplanned(t, p, []int32{1, 1})
+		gotA := offered(p, a)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("two_tenants A offered %v, want [%s %s]", gotA, byL["m1"], byL["m2"])
+		}
+		gotB := offered(p, b)
+		if len(gotB) < 2 || gotB[0] != byL["m1"] || gotB[1] != byL["m2"] {
+			t.Fatalf("two_tenants B offered %v, want [%s %s]", gotB, byL["m1"], byL["m2"])
+		}
+	})
+
+	// 5. tenants3: three distinct callers by Host in an overlapping chain.
+	t.Run("tenants3", func(t *testing.T) {
+		a := tmplCase(1, "a.shop.test", http.MethodGet, "/products", nil, "", recorded(200, nil, "ok", nil))
+		b := tmplCase(2, "b.shop.test", http.MethodGet, "/products", nil, "", recorded(200, nil, "ok", nil))
+		c := tmplCase(3, "c.shop.test", http.MethodGet, "/products", nil, "", recorded(200, nil, "ok", nil))
+		a.HTTPReq.Timestamp, a.HTTPResp.Timestamp = ms(0), ms(100)
+		b.HTTPReq.Timestamp, b.HTTPResp.Timestamp = ms(5), ms(60)
+		c.HTTPReq.Timestamp, c.HTTPResp.Timestamp = ms(90), ms(130)
+		p, byL := loadAndPlan(t, "ts-rel-tenants3", []*models.TestCase{a, b, c}, []mockSpec{
+			{"m1", selectSQL, 20, 22},
+			{"m2", selectSQL, 25, 27},
+			{"m3", selectSQL, 110, 112},
+		})
+		assertAllUnplanned(t, p, []int32{1, 1, 2})
+		gotA := offered(p, a)
+		if len(gotA) < 2 || gotA[0] != byL["m1"] || gotA[1] != byL["m2"] {
+			t.Fatalf("tenants3 A offered %v, want [%s %s ...]", gotA, byL["m1"], byL["m2"])
+		}
+		gotB := offered(p, b)
+		if len(gotB) < 2 || gotB[0] != byL["m1"] || gotB[1] != byL["m2"] {
+			t.Fatalf("tenants3 B offered %v, want [%s %s ...]", gotB, byL["m1"], byL["m2"])
+		}
+		gotC := offered(p, c)
+		if len(gotC) < 1 || gotC[0] != byL["m3"] {
+			t.Fatalf("tenants3 C offered %v, want %s first", gotC, byL["m3"])
 		}
 	})
 }

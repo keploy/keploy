@@ -884,59 +884,21 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 		return st
 	}
 
-	// Mark multi-route (baseRoute, exactRoute), multi-caller (callerKey), and
-	// masked-auth components. Single-route/single-caller components keep
-	// eligibleRoutes == nil for zero overhead; multi-caller or masked-auth
-	// components leave all groups unplanned in recorded order so distinct
-	// tenants or users never swap answers.
-	compMultiRoute := make([]bool, nC)
-	compMultiExactRoute := make([]bool, nC)
-	compMultiCaller := make([]bool, nC)
-	compHasMaskedAuth := make([]bool, nC)
-	for c := 0; c < nC; c++ {
-		if compSize[c] < 2 {
-			continue
-		}
-		ws, we := int(compWinStart[c]), int(compWinEnd[c])
-		firstRoute := op.wins[ws].route
-		firstExact := op.wins[ws].exactRoute
-		firstCaller := op.wins[ws].callerKey
-		if op.wins[ws].maskedAuth {
-			compHasMaskedAuth[c] = true
-		}
-		for i := ws + 1; i < we; i++ {
-			if op.wins[i].route != firstRoute {
-				compMultiRoute[c] = true
-			}
-			if op.wins[i].exactRoute != firstExact {
-				compMultiExactRoute[c] = true
-			}
-			if op.wins[i].callerKey != firstCaller {
-				compMultiCaller[c] = true
-			}
-			if op.wins[i].maskedAuth {
-				compHasMaskedAuth[c] = true
-			}
-			if compMultiRoute[c] && compMultiExactRoute[c] && compMultiCaller[c] && compHasMaskedAuth[c] {
-				break
-			}
-		}
-	}
-
 	mockGroup := make([]int32, nM)
 	mockExactGroup := make([]int32, nM)
 	shapePlanned := make([]int32, nM)
 	exactPlanned := make([]int32, nM)
 	consumedBy := make([]int32, nM)
+	releasedOwner := make([]int32, nM)
 	for i := 0; i < nM; i++ {
 		mockGroup[i] = -1
 		mockExactGroup[i] = -1
 		shapePlanned[i] = -1
 		exactPlanned[i] = -1
 		consumedBy[i] = -1
+		releasedOwner[i] = -1
 	}
 
-	var releasedOwner []int32
 	var compSched []*models.WindowSchedule
 	getCompSched := func(c int32) *models.WindowSchedule {
 		if compSched == nil {
@@ -960,8 +922,11 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 	}
 
 	// Partition each shape group into exact-request subgroups by exactHash
-	// FIRST (so g.singleExact is known), then determine route-aware eligibility
-	// in strict O(|W_c| + |M_g|) time.
+	// and mark every group unplanned so sweep-line planning is inactive.
+	// Populate releasedOwner for every grouped recording using
+	// models.WindowSchedule (OwnerOfSpan, fallback OwnerOf) so Pass 1 offers
+	// the test's own recordings first and Pass 2a offers remaining in-window
+	// recordings in recorded order.
 	exactGroups := make([]overlapExactGroup, 0, len(compact))
 	var exactIdxByHash map[uint64]int32
 	for gID := range compact {
@@ -982,6 +947,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 				shapeGroup: int32(gID),
 				comp:       g.comp,
 				isRead:     g.isRead,
+				unplanned:  true,
 				mockIdxs:   g.mockIdxs,
 			})
 			for _, mIdx := range g.mockIdxs {
@@ -1005,6 +971,7 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 						shapeGroup: int32(gID),
 						comp:       g.comp,
 						isRead:     g.isRead,
+						unplanned:  true,
 						mockIdxs:   []int32{mIdx},
 					})
 					mockExactGroup[mIdx] = egID
@@ -1012,131 +979,20 @@ func (op *overlapPlan) initOverlapShapePlan(fromWindows bool, mockObjs []*models
 			}
 		}
 
-		// Shape-group eligibility:
-		//   - Multi-caller or masked-auth components leave every group
-		//     unplanned and fall back to the released owner rule (OwnerOfSpan,
-		//     else OwnerOf) followed by remaining in-window recordings in
-		//     recorded order so distinct tenants/users never swap and nested
-		//     long/short recordings keep released-version accuracy.
-		//   - Read shape groups (e.g. SELECT ... hold_until < now() under
-		//     POST /hold {"show":7} vs {"show":8}) try exactRoute first and
-		//     keep it when non-empty and covering every recording of g; else
-		//     fall back to baseRoute (so parallel distinct-body GETs stay planned).
-		//   - Write shape groups use baseRoute (method+path + GraphQL
-		//     operationName / JSON-RPC method / error status, or gRPC :path).
-		//   - If a non-empty eligible set leaves any recording of g uncovered
-		//     by eligible windows (e.g. two endpoints making the same INSERT
-		//     where only one endpoint had a sole-covered call), leave the whole
-		//     group unplanned in recorded order so a later endpoint's call is
-		//     never ordered ahead of an earlier test's own call.
-		if compMultiCaller[g.comp] || compHasMaskedAuth[g.comp] {
-			g.unplanned = true
-			if releasedOwner == nil {
-				releasedOwner = make([]int32, nM)
-				for i := range releasedOwner {
-					releasedOwner[i] = -1
-				}
+		g.unplanned = true
+		sched := getCompSched(g.comp)
+		ws := compWinStart[g.comp]
+		for _, mIdx := range g.mockIdxs {
+			m := op.mocks[mIdx]
+			atT := time.Unix(0, m.at).UTC()
+			var resT time.Time
+			if m.resAt > m.at {
+				resT = time.Unix(0, m.resAt).UTC()
 			}
-			sched := getCompSched(g.comp)
-			ws := compWinStart[g.comp]
-			for _, mIdx := range g.mockIdxs {
-				m := op.mocks[mIdx]
-				atT := time.Unix(0, m.at).UTC()
-				var resT time.Time
-				if m.resAt > m.at {
-					resT = time.Unix(0, m.resAt).UTC()
-				}
-				if idx, ok := sched.OwnerOfSpan(atT, resT); ok {
-					releasedOwner[mIdx] = ws + int32(idx)
-				} else if idx, _, ok := sched.OwnerOf(atT, 0); ok {
-					releasedOwner[mIdx] = ws + int32(idx)
-				}
-			}
-			continue
-		}
-		if g.isRead && compMultiExactRoute[g.comp] {
-			exactElig, exactCovered, _ := op.computeEligibilityLocked(g.comp, g.mockIdxs, true, false, mockUncertain)
-			if len(exactElig) > 0 && exactCovered {
-				g.useExactRoute = true
-				g.eligibleRoutes = exactElig
-				continue
-			}
-		}
-		if compMultiRoute[g.comp] {
-			elig, covered, _ := op.computeEligibilityLocked(g.comp, g.mockIdxs, false, false, mockUncertain)
-			if len(elig) > 0 && !covered {
-				g.unplanned = true
-			} else {
-				g.eligibleRoutes = elig
-			}
-		}
-	}
-
-	// Exact-subgroup eligibility (len >= 2 equal recordings):
-	//   - Equal READ subgroups (eg.isRead) are decided per subgroup using
-	//     zero-placeholder exactRoute (widening strictly to eligBases without
-	//     copying exactRoutes, never falling back to nil; if any recording
-	//     remains uncovered, leave the subgroup unplanned in recorded order).
-	//   - Equal WRITE subgroups (!eg.isRead) inherit their shape group's
-	//     baseRoute eligibility (so distinct-body requests on one endpoint stay
-	//     planned when sole-covered or under steady load), while all-uncertain
-	//     singleExact bursts (len > eligWins) or small/under-filled multi-exact
-	//     groups stay unplanned in recorded order so one test's two calls are
-	//     never reversed.
-	for egID := range exactGroups {
-		eg := &exactGroups[egID]
-		if len(eg.mockIdxs) < 2 {
-			continue
-		}
-		g := &compact[eg.shapeGroup]
-		if eg.isRead {
-			if g.unplanned || compHasMaskedAuth[eg.comp] {
-				eg.unplanned = true
-				continue
-			}
-			if compMultiExactRoute[eg.comp] {
-				elig, covered, widened := op.computeEligibilityLocked(eg.comp, eg.mockIdxs, true, true, mockUncertain)
-				eg.eligibleRoutes = elig
-				eg.useExactRoute = !widened
-				if len(elig) > 0 && !covered {
-					eg.unplanned = true
-				}
-			}
-			continue
-		}
-		eg.eligibleRoutes = g.eligibleRoutes
-		eg.useExactRoute = g.useExactRoute
-		eg.unplanned = g.unplanned
-		if !eg.unplanned && g.singleExact {
-			allUncertain := true
-			for _, mIdx := range eg.mockIdxs {
-				if !mockUncertain[mIdx] {
-					allUncertain = false
-					break
-				}
-			}
-			if allUncertain {
-				ws, we := int(compWinStart[eg.comp]), int(compWinEnd[eg.comp])
-				firstAt := op.mocks[eg.mockIdxs[0]].at
-				lastAt := op.mocks[eg.mockIdxs[len(eg.mockIdxs)-1]].at
-				eligWins := 0
-				for wi := ws; wi < we; wi++ {
-					w := op.wins[wi]
-					if w.start > lastAt {
-						break
-					}
-					if w.end < firstAt {
-						continue
-					}
-					if eg.eligibleRoutes == nil || eg.eligibleRoutes[op.winRoute(int32(wi), eg.useExactRoute)] {
-						eligWins++
-					}
-				}
-				if eligWins >= 2 && len(eg.mockIdxs) > eligWins {
-					eg.unplanned = true
-				} else if compMultiExactRoute[eg.comp] && (len(eg.mockIdxs) != eligWins || (len(eg.mockIdxs) < overlapSteadyMinCalls && !op.anyAnswerInOneWindow(eg.comp, eg.eligibleRoutes, eg.useExactRoute, eg.mockIdxs))) {
-					eg.unplanned = true
-				}
+			if idx, ok := sched.OwnerOfSpan(atT, resT); ok {
+				releasedOwner[mIdx] = ws + int32(idx)
+			} else if idx, _, ok := sched.OwnerOf(atT, 0); ok {
+				releasedOwner[mIdx] = ws + int32(idx)
 			}
 		}
 	}
