@@ -346,3 +346,20 @@ func TestRangesInterleavedWithStagingsEachSeeOneSet(t *testing.T) {
 		t.Fatal(msg)
 	}
 }
+
+func TestMockManager_DynamicValLogger(t *testing.T) {
+	if (*MockManager)(nil).DynamicValLogger() != nil {
+		t.Fatalf("nil MockManager must return nil logger")
+	}
+	l := zap.NewExample()
+	mm := NewMockManager(nil, nil, l)
+	t.Cleanup(mm.Close)
+	var db integrations.MockMemDb = mm
+	lp, ok := db.(integrations.DynamicValLoggerProvider)
+	if !ok {
+		t.Fatalf("MockManager must implement integrations.DynamicValLoggerProvider")
+	}
+	if lp.DynamicValLogger() != l {
+		t.Fatalf("DynamicValLogger() did not return the configured proxy logger")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 type inboundOriginState struct {
@@ -17,6 +18,18 @@ type inboundOriginState struct {
 type originIndexHooks struct {
 	inbound  atomic.Pointer[inboundOriginState]
 	appClock atomic.Pointer[func(time.Time) (time.Time, bool)]
+}
+
+var _ integrations.DynamicValLoggerProvider = (*MockManager)(nil)
+
+// DynamicValLogger implements integrations.DynamicValLoggerProvider so
+// set-level origin-index notices (such as phrase-index work-limit cuts) reach
+// the proxy's configured logger instead of zap.L().
+func (m *MockManager) DynamicValLogger() *zap.Logger {
+	if m == nil {
+		return nil
+	}
+	return m.logger
 }
 
 // RangeRecordedSet implements integrations.RecordedSetRanger: the recordings
