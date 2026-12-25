@@ -303,6 +303,8 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		opts.IndexIncomplete = true
 		if !unread && inboundIdx != nil {
 			opts.IsKnownValue = inboundIdx.FromOutside
+			opts.IsKnownWordOrPhrase = inboundIdx.HasOutsideWordOrPhrase
+			opts.AnyKnownWordOrPhraseIn = inboundIdx.AnyOutsideWordOrPhraseIn
 			if inboundIdx.HasInboundFieldValues() {
 				opts.IsInboundFieldValue = inboundIdx.HasInboundFieldValue
 			}
@@ -324,12 +326,21 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		opts.IndexIncomplete = true
 		opts.IsKnownValue = setIdx.FromOutside
 		opts.IsKnownRecordedValue = setIdx.InRecordedSet
+		opts.IsKnownWordOrPhrase = setIdx.HasOutsideWordOrPhrase
+		opts.IsKnownRecordedPhrase = setIdx.HasRecordedPhrase
+		opts.AnyKnownWordOrPhraseIn = setIdx.AnyOutsideWordOrPhraseIn
 		return opts
 	}
 
 	if inboundIdx != nil {
 		opts.IsKnownValue = func(v string) bool {
 			return inboundIdx.FromOutside(v) || setIdx.FromOutside(v)
+		}
+		opts.IsKnownWordOrPhrase = func(v string) bool {
+			return inboundIdx.HasOutsideWordOrPhrase(v) || setIdx.HasOutsideWordOrPhrase(v)
+		}
+		opts.AnyKnownWordOrPhraseIn = func(hashes []uint64) bool {
+			return inboundIdx.AnyOutsideWordOrPhraseIn(hashes) || setIdx.AnyOutsideWordOrPhraseIn(hashes)
 		}
 		if inboundIdx.HasInboundFieldValues() {
 			opts.IsInboundFieldValue = inboundIdx.HasInboundFieldValue
@@ -350,9 +361,12 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		}
 	} else {
 		opts.IsKnownValue = setIdx.FromOutside
+		opts.IsKnownWordOrPhrase = setIdx.HasOutsideWordOrPhrase
+		opts.AnyKnownWordOrPhraseIn = setIdx.AnyOutsideWordOrPhraseIn
 		opts.IsCredentialRotation = setIdx.SameTokenAnswerOrigin
 	}
 	opts.IsKnownRecordedValue = setIdx.InRecordedSet
+	opts.IsKnownRecordedPhrase = setIdx.HasRecordedPhrase
 	opts.WasAnsweredBefore = setIdx.AnsweredBefore
 	return opts
 }
