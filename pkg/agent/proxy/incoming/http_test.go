@@ -1345,3 +1345,135 @@ func TestBothIngressLoopsCountAnExchangeAPauseCutMidBody(t *testing.T) {
 		}
 	}
 }
+
+// A filtered request (such as a kubelet probe) forwarded while the memory guard
+// has paused recording must NOT increment NotRecordedUnderPressure in either
+// the zero-copy or synchronous ingress loop, while a non-filtered request on
+// the same paused forwarder still increments it once.
+func TestPausedForwarderDoesNotCountFilteredKubeProbe(t *testing.T) {
+	for _, synchronous := range []bool{false, true} {
+		name := "zero-copy"
+		if synchronous {
+			name = "synchronous"
+		}
+		t.Run(name, func(t *testing.T) {
+			stubIngressPaused(t, func() bool { return true })
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("ok"))
+			}))
+			t.Cleanup(upstream.Close)
+			app := strings.TrimPrefix(upstream.URL, "http://")
+
+			mgr := syncMock.New(zap.NewNop())
+			pm := &IngressProxyManager{logger: zap.NewNop(), tcChan: make(chan *models.TestCase, 4), synchronous: synchronous}
+			opts := models.IncomingOptions{
+				Filters: []models.Filter{{
+					Headers: map[string]string{"User-Agent": "^kube-probe/"},
+				}},
+			}
+			pm.incomingOpts.Store(&opts)
+
+			sendRaw := func(rawReq string) {
+				ctx, cancel := context.WithTimeout(syncMock.NewContext(context.Background(), mgr), 10*time.Second)
+				defer cancel()
+				client, done := ingressPipeOn(t, ctx, pm, app, make(chan struct{}, 1), nil)
+				if _, err := client.Write([]byte(rawReq)); err != nil {
+					t.Fatal(err)
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+				if err != nil {
+					t.Fatalf("ReadResponse: %v", err)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				<-done
+				pm.captures.Wait()
+			}
+
+			// 1. Kubelet health probe while paused: must NOT be counted as lost.
+			sendRaw("GET /healthz HTTP/1.1\r\nHost: app.local\r\nUser-Agent: kube-probe/1.28\r\nConnection: close\r\n\r\n")
+			if got := mgr.NotRecordedUnderPressure(); got.Total != 0 {
+				t.Fatalf("kube-probe while paused counted %+v, want 0", got)
+			}
+
+			// 2. Real application request while paused: MUST be counted once.
+			sendRaw("GET /api/orders HTTP/1.1\r\nHost: app.local\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n")
+			if got := mgr.NotRecordedUnderPressure(); got.Total != 1 {
+				t.Fatalf("non-filtered request while paused counted %+v, want 1", got)
+			}
+		})
+	}
+}
+
+// Host-header filter rules (both exclude and include) must work on the paused
+// HTTP forwarder in both loops even though http.ReadRequest moves the wire
+// Host header to req.Host and removes it from req.Header.
+func TestPausedForwarderAppliesHostHeaderFilters(t *testing.T) {
+	cases := []struct {
+		name         string
+		filter       models.Filter
+		excludedHost string
+		includedHost string
+	}{
+		{
+			name:         "exclude-host-header",
+			filter:       models.Filter{Headers: map[string]string{"Host": "^internal\\.app$"}, FilterPolicy: models.Exclude},
+			excludedHost: "internal.app",
+			includedHost: "public.app",
+		},
+		{
+			name:         "include-host-header",
+			filter:       models.Filter{Headers: map[string]string{"Host": "^public\\.app$"}, FilterPolicy: models.Include},
+			excludedHost: "internal.app",
+			includedHost: "public.app",
+		},
+	}
+	for _, tc := range cases {
+		for _, synchronous := range []bool{false, true} {
+			loop := "zero-copy"
+			if synchronous {
+				loop = "synchronous"
+			}
+			t.Run(tc.name+"/"+loop, func(t *testing.T) {
+				stubIngressPaused(t, func() bool { return true })
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write([]byte("ok"))
+				}))
+				t.Cleanup(upstream.Close)
+				app := strings.TrimPrefix(upstream.URL, "http://")
+
+				mgr := syncMock.New(zap.NewNop())
+				pm := &IngressProxyManager{logger: zap.NewNop(), tcChan: make(chan *models.TestCase, 4), synchronous: synchronous}
+				opts := models.IncomingOptions{Filters: []models.Filter{tc.filter}}
+				pm.incomingOpts.Store(&opts)
+
+				sendRaw := func(host string) {
+					ctx, cancel := context.WithTimeout(syncMock.NewContext(context.Background(), mgr), 10*time.Second)
+					defer cancel()
+					client, done := ingressPipeOn(t, ctx, pm, app, make(chan struct{}, 1), nil)
+					rawReq := fmt.Sprintf("GET /api/orders HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host)
+					if _, err := client.Write([]byte(rawReq)); err != nil {
+						t.Fatal(err)
+					}
+					resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+					if err != nil {
+						t.Fatalf("ReadResponse: %v", err)
+					}
+					_, _ = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					<-done
+					pm.captures.Wait()
+				}
+
+				sendRaw(tc.excludedHost)
+				if got := mgr.NotRecordedUnderPressure(); got.Total != 0 {
+					t.Fatalf("host %s with %s while paused counted %+v, want 0", tc.excludedHost, tc.name, got)
+				}
+				sendRaw(tc.includedHost)
+				if got := mgr.NotRecordedUnderPressure(); got.Total != 1 {
+					t.Fatalf("host %s with %s while paused counted %+v, want 1", tc.includedHost, tc.name, got)
+				}
+			})
+		}
+	}
+}
