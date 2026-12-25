@@ -5166,6 +5166,9 @@ afterCompactDateCheck:
 		if !recentEpoch {
 			subOpts.IsInboundPair = nil
 		}
+		if isProcessIDFieldName(opts.FieldName) {
+			subOpts.FieldName = ""
+		}
 		v, k, msg := matchValueVerdictDepth(recVal[1:], liveVal[1:], subOpts, depth)
 		if v == VerdictAppMinted && recentEpoch && k == KindID {
 			k = KindTimestamp
@@ -5262,11 +5265,12 @@ afterCompactDateCheck:
 	}
 
 	// (6b) Numeric one-time / verification / trace codes (same length, 4 to 8
-	// digits, code-like field or key name without business qualifiers) and
+	// digits, code-like field or key name without business qualifiers),
 	// measured runtime numbers (duration, elapsed, latency, took, rtt, uptime,
-	// rss, with optional time-unit suffix) return VerdictUnclear after Step (2)
-	// known checks and Step (3b) repeated clear-count checks, before Step (7)
-	// plain-number refusal.
+	// rss, with optional time-unit suffix), and OS process IDs (pid, processId,
+	// process_id) return VerdictUnclear after Step (2) known checks and
+	// Step (3b) repeated clear-count checks, before Step (7) plain-number
+	// refusal.
 	if len(recVal) == len(liveVal) && len(recVal) >= 4 && len(recVal) <= 8 &&
 		isAllDigits(recVal) && isAllDigits(liveVal) &&
 		isNumericCodeFieldName(opts.FieldName) {
@@ -5281,6 +5285,15 @@ afterCompactDateCheck:
 			return VerdictUnclear, KindNone, "origin index is incomplete"
 		}
 		return VerdictUnclear, KindNone, "measured runtime value"
+	}
+	if len(recVal) >= 1 && len(recVal) <= 10 &&
+		len(liveVal) >= 1 && len(liveVal) <= 10 &&
+		isAllDigits(recVal) && isAllDigits(liveVal) &&
+		isProcessIDFieldName(opts.FieldName) {
+		if opts.IndexIncomplete {
+			return VerdictUnclear, KindNone, "origin index is incomplete"
+		}
+		return VerdictUnclear, KindNone, "process id value"
 	}
 
 	// (7) Plain numbers stay VerdictDifferent, except when one side is an
@@ -5558,6 +5571,46 @@ func isMeasuredNumberFieldName(fieldName string) bool {
 		return true
 	}
 	if len(words) >= 2 && isMeasuredTimeUnitWord(last) && isMeasuredBaseWord(words[len(words)-2]) {
+		return true
+	}
+	return false
+}
+
+// isProcessIDFieldName reports whether the leaf field or key name of fieldName
+// is an exact OS process identifier name ("pid", "processid", "process_id", or
+// "process-id", case-insensitive), stripping dot/slash/colon/bracket prefixes
+// and surrounding quotes.
+func isProcessIDFieldName(fieldName string) bool {
+	s := strings.TrimSpace(fieldName)
+	if s == "" {
+		return false
+	}
+	if strings.HasSuffix(s, "]") {
+		if open := strings.LastIndexByte(s, '['); open >= 0 {
+			inner := strings.TrimSpace(s[open+1 : len(s)-1])
+			if inner == "" || isAllDigits(inner) {
+				s = strings.TrimSpace(s[:open])
+				if idx := strings.LastIndexAny(s, "./:"); idx >= 0 {
+					s = s[idx+1:]
+				}
+			} else {
+				s = inner
+			}
+		}
+	} else if idx := strings.LastIndexAny(s, "./:"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') ||
+		(s[0] == '\'' && s[len(s)-1] == '\'') ||
+		(s[0] == '`' && s[len(s)-1] == '`')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if len(s) < 3 || len(s) > 10 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "pid", "processid", "process_id", "process-id":
 		return true
 	}
 	return false

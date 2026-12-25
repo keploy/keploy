@@ -489,6 +489,35 @@ func matchConsistentClock(recAt, now time.Time, extraLoc *time.Location, pred fu
 	return false
 }
 
+// matchOneCommonZone evaluates pred(recAt.In(loc), now.In(loc)) using the same
+// single location on both clocks across UTC, recAt.Location(), extraLoc, and
+// all standard IANA UTC offsets (-12:00..+14:00, including fractional offsets).
+func matchOneCommonZone(recAt, now time.Time, extraLoc *time.Location, pred func(recT, liveT time.Time) bool) bool {
+	if pred(recAt.UTC(), now.UTC()) {
+		return true
+	}
+	recLoc := recAt.Location()
+	if recLoc != nil && recLoc != time.UTC {
+		if pred(recAt.In(recLoc), now.In(recLoc)) {
+			return true
+		}
+	}
+	if extraLoc != nil && extraLoc != time.UTC && extraLoc != recLoc {
+		if pred(recAt.In(extraLoc), now.In(extraLoc)) {
+			return true
+		}
+	}
+	for _, loc := range commonUTCOffsets {
+		if loc == time.UTC {
+			continue
+		}
+		if pred(recAt.In(loc), now.In(loc)) {
+			return true
+		}
+	}
+	return false
+}
+
 func isPlainDateTodayConsistent(recDate, liveDate string, kind plainDateFmt, recAt, now time.Time, extraLoc *time.Location) bool {
 	layout := kind.layout()
 	if layout == "" {
@@ -1117,6 +1146,109 @@ func parseEnglishMonthName(s string) (int, monthNameStyle, monthCaseStyle, bool)
 	}
 }
 
+type weekdayNameStyle uint8
+
+const (
+	weekdayStyleNone weekdayNameStyle = iota
+	weekdayStyleFull
+	weekdayStyleAbbrev
+)
+
+// parseEnglishWeekdayName parses a full or 3-letter English weekday name with
+// zero allocations and reports its time.Weekday, length style, and casing style.
+func parseEnglishWeekdayName(s string) (time.Weekday, weekdayNameStyle, monthCaseStyle, bool) {
+	n := len(s)
+	if n < 3 || n > 9 {
+		return 0, weekdayStyleNone, monthCaseNone, false
+	}
+	allLower, allUpper := true, true
+	titleCase := s[0] >= 'A' && s[0] <= 'Z'
+	var low [9]byte
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			allUpper = false
+			low[i] = c
+		} else if c >= 'A' && c <= 'Z' {
+			allLower = false
+			if i > 0 {
+				titleCase = false
+			}
+			low[i] = c + ('a' - 'A')
+		} else {
+			return 0, weekdayStyleNone, monthCaseNone, false
+		}
+	}
+	var cs monthCaseStyle
+	switch {
+	case allLower:
+		cs = monthCaseLower
+	case allUpper:
+		cs = monthCaseUpper
+	case titleCase:
+		cs = monthCaseTitle
+	default:
+		return 0, weekdayStyleNone, monthCaseNone, false
+	}
+	switch string(low[:n]) {
+	case "sun":
+		return time.Sunday, weekdayStyleAbbrev, cs, true
+	case "mon":
+		return time.Monday, weekdayStyleAbbrev, cs, true
+	case "tue":
+		return time.Tuesday, weekdayStyleAbbrev, cs, true
+	case "wed":
+		return time.Wednesday, weekdayStyleAbbrev, cs, true
+	case "thu":
+		return time.Thursday, weekdayStyleAbbrev, cs, true
+	case "fri":
+		return time.Friday, weekdayStyleAbbrev, cs, true
+	case "sat":
+		return time.Saturday, weekdayStyleAbbrev, cs, true
+	case "sunday":
+		return time.Sunday, weekdayStyleFull, cs, true
+	case "monday":
+		return time.Monday, weekdayStyleFull, cs, true
+	case "tuesday":
+		return time.Tuesday, weekdayStyleFull, cs, true
+	case "wednesday":
+		return time.Wednesday, weekdayStyleFull, cs, true
+	case "thursday":
+		return time.Thursday, weekdayStyleFull, cs, true
+	case "friday":
+		return time.Friday, weekdayStyleFull, cs, true
+	case "saturday":
+		return time.Saturday, weekdayStyleFull, cs, true
+	default:
+		return 0, weekdayStyleNone, monthCaseNone, false
+	}
+}
+
+func matchWeekdayNumberPair(recWD, liveWD time.Weekday, rw, lw int) bool {
+	if recWD == liveWD {
+		return false
+	}
+	rSun0, lSun0 := int(recWD), int(liveWD)
+	// 0..6, Sunday = 0 .. Saturday = 6 (Go, JS, PG EXTRACT(DOW), SQLite %w).
+	if rw == rSun0 && lw == lSun0 {
+		return true
+	}
+	// 1..7, Sunday = 1 .. Saturday = 7 (MySQL DAYOFWEEK, Oracle, SQL Server).
+	if rw == rSun0+1 && lw == lSun0+1 {
+		return true
+	}
+	rMon0, lMon0 := (rSun0+6)%7, (lSun0+6)%7
+	// 0..6, Monday = 0 .. Sunday = 6 (Python weekday(), MySQL WEEKDAY()).
+	if rw == rMon0 && lw == lMon0 {
+		return true
+	}
+	// 1..7, Monday = 1 .. Sunday = 7 (ISO-8601, Java DayOfWeek, PG ISODOW).
+	if rw == rMon0+1 && lw == lMon0+1 {
+		return true
+	}
+	return false
+}
+
 func isCalendarUnitWord(w string) bool {
 	switch w {
 	case "year", "quarter", "qtr", "month", "mm", "week", "day", "dd", "mday", "date", "period":
@@ -1125,15 +1257,208 @@ func isCalendarUnitWord(w string) bool {
 	return false
 }
 
+func isClockSubUnitWord(w string) bool {
+	switch w {
+	case "weekday", "dayofweek", "dow", "isodow", "wday",
+		"hour", "hourofday", "minute", "minuteofhour":
+		return true
+	}
+	return false
+}
+
+func isClockSubUnitDisqualifier(w string) bool {
+	switch w {
+	case "price", "cost", "amount", "total", "limit", "count", "rate", "qty", "max", "min",
+		"avg", "average", "sum", "mean", "median", "std", "stddev", "per",
+		"duration", "elapsed", "latency", "timeout", "ttl", "delay", "wait",
+		"backoff", "interval", "retry", "cooldown", "lease", "lock", "keepalive",
+		"work", "worked", "billable", "billed", "overtime", "labor", "labour",
+		"credit", "paid", "unpaid", "free", "remaining", "left", "used", "spent":
+		return true
+	}
+	return false
+}
+
+func hasClockSubUnitDisqualifier(words []string, prefixEnd int) bool {
+	for _, w := range words[:prefixEnd] {
+		if isClockSubUnitDisqualifier(w) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHourShortPrefix(w string) bool {
+	if isCalendarShortUnitPrefix(w) {
+		return true
+	}
+	switch w {
+	case "clock", "extract", "stat", "stats", "hit", "hits", "metric",
+		"log", "req", "request", "call", "query", "ts", "time", "record", "recorded":
+		return true
+	}
+	return false
+}
+
+func stripBalancedOuterParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		depth := 1
+		var quote byte
+		balanced := true
+		for i := 1; i < len(s)-1; i++ {
+			c := s[i]
+			if quote != 0 {
+				if c == '\\' && i+1 < len(s)-1 {
+					i++
+					continue
+				}
+				if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			switch c {
+			case '\'', '"', '`':
+				quote = c
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth <= 0 {
+					balanced = false
+				}
+			}
+			if !balanced {
+				break
+			}
+		}
+		if !balanced || quote != 0 || depth != 1 {
+			break
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func isBalancedSingleSQLCall(s string, open int) bool {
+	if open <= 0 || !strings.HasSuffix(s, ")") {
+		return false
+	}
+	fn := strings.TrimSpace(s[:open])
+	if fn == "" {
+		return false
+	}
+	for i := 0; i < len(fn); i++ {
+		c := fn[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.') {
+			return false
+		}
+	}
+	depth := 1
+	var quote byte
+	for i := open + 1; i < len(s)-1; i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s)-1 {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth <= 0 {
+				return false
+			}
+		}
+	}
+	return quote == 0 && depth == 1
+}
+
+func extractSQLCalendarUnit(fieldName string) (bareCalendarUnit, bool) {
+	s := stripBalancedOuterParens(fieldName)
+	open := strings.IndexByte(s, '(')
+	if !isBalancedSingleSQLCall(s, open) {
+		return bareCalendarUnitNone, false
+	}
+	fn := strings.ToLower(strings.TrimSpace(s[:open]))
+	inner := strings.TrimSpace(s[open+1 : len(s)-1])
+	if inner == "" {
+		return bareCalendarUnitNone, false
+	}
+	mapUnit := func(u string) (bareCalendarUnit, bool) {
+		switch strings.ToLower(strings.Trim(strings.TrimSpace(u), "'\"`")) {
+		case "month", "mon":
+			return bareCalendarUnitMonth, true
+		case "day", "dayofmonth":
+			return bareCalendarUnitDay, true
+		case "week", "weekofyear":
+			return bareCalendarUnitWeek, true
+		case "quarter":
+			return bareCalendarUnitQuarter, true
+		case "dow", "isodow", "weekday", "dayofweek", "wday":
+			return bareCalendarUnitWeekday, true
+		case "hour":
+			return bareCalendarUnitHour, true
+		case "minute":
+			return bareCalendarUnitMinute, true
+		}
+		return bareCalendarUnitNone, false
+	}
+	switch fn {
+	case "extract":
+		fields := strings.Fields(inner)
+		if len(fields) >= 3 && strings.EqualFold(fields[1], "from") {
+			return mapUnit(fields[0])
+		}
+		return bareCalendarUnitNone, false
+	case "date_part", "datepart":
+		if arg, _, ok := strings.Cut(inner, ","); ok {
+			return mapUnit(arg)
+		}
+		return bareCalendarUnitNone, false
+	case "month":
+		return bareCalendarUnitMonth, true
+	case "day", "dayofmonth":
+		return bareCalendarUnitDay, true
+	case "week", "weekofyear":
+		return bareCalendarUnitWeek, true
+	case "quarter":
+		return bareCalendarUnitQuarter, true
+	case "dayofweek", "weekday":
+		return bareCalendarUnitWeekday, true
+	case "hour":
+		return bareCalendarUnitHour, true
+	case "minute":
+		return bareCalendarUnitMinute, true
+	}
+	return bareCalendarUnitNone, false
+}
+
 // isNonCalendarFieldName reports whether fieldName denotes a price, cost,
 // amount, total, limit, max, min, count, rate, qty, "per" before a calendar
 // unit, or an identifier ending in id, no, or number, where calendar period
 // and compact-date rules do not apply. A calendar unit directly before
-// "id"/"no"/"number" (e.g. month_id, period_id, monthNumber, week_no) or as
-// the last word after a metric qualifier (e.g. maxYear, minMonth, rate_month,
-// price_month, cost_month) remains a calendar field unless another
-// disqualifier such as "per" before a calendar unit applies.
+// "id"/"no"/"number" (e.g. month_id, period_id, monthNumber, week_no), a clock
+// sub-unit directly before "no"/"number" (e.g. hour_no, weekday_number), or a
+// calendar unit as the last word after a metric qualifier (e.g. maxYear,
+// minMonth, rate_month, price_month, cost_month) remains a calendar field
+// unless another disqualifier such as "per" before a calendar unit applies.
 func isNonCalendarFieldName(fieldName string) bool {
+	if strings.ContainsAny(fieldName, "()") {
+		if _, ok := extractSQLCalendarUnit(fieldName); ok {
+			return false
+		}
+	}
 	leaf := leafFieldName(fieldName)
 	if leaf == "" {
 		return false
@@ -1144,8 +1469,12 @@ func isNonCalendarFieldName(fieldName string) bool {
 	}
 	last := words[len(words)-1]
 	switch last {
-	case "id", "no", "number":
+	case "id":
 		if len(words) < 2 || !isCalendarUnitWord(words[len(words)-2]) {
+			return true
+		}
+	case "no", "number":
+		if len(words) < 2 || (!isCalendarUnitWord(words[len(words)-2]) && !isClockSubUnitWord(words[len(words)-2])) {
 			return true
 		}
 	}
@@ -1172,6 +1501,9 @@ const (
 	bareCalendarUnitDay
 	bareCalendarUnitWeek
 	bareCalendarUnitQuarter
+	bareCalendarUnitWeekday
+	bareCalendarUnitHour
+	bareCalendarUnitMinute
 )
 
 func isCalendarIndexSuffix(w string) bool {
@@ -1196,6 +1528,29 @@ func isCalendarShortUnitPrefix(w string) bool {
 }
 
 func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
+	if strings.ContainsAny(fieldName, "()") {
+		if u, ok := extractSQLCalendarUnit(fieldName); ok {
+			return u
+		}
+		stripped := stripBalancedOuterParens(fieldName)
+		open := strings.IndexByte(stripped, '(')
+		if !isBalancedSingleSQLCall(stripped, open) {
+			return bareCalendarUnitNone
+		}
+		// Unknown single SQL function calls (e.g. MAX(month)) fall back to the
+		// legacy month/day/week/quarter word rules only, never matching clock
+		// sub-units (weekday/hour/minute) or multi-expression SQL arithmetic.
+		u := bareCalendarUnitFromWords(fieldName)
+		switch u {
+		case bareCalendarUnitMonth, bareCalendarUnitDay, bareCalendarUnitWeek, bareCalendarUnitQuarter:
+			return u
+		}
+		return bareCalendarUnitNone
+	}
+	return bareCalendarUnitFromWords(fieldName)
+}
+
+func bareCalendarUnitFromWords(fieldName string) bareCalendarUnit {
 	if isNonCalendarFieldName(fieldName) {
 		return bareCalendarUnitNone
 	}
@@ -1207,15 +1562,6 @@ func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
 	if len(words) == 0 {
 		return bareCalendarUnitNone
 	}
-	// Reject weekday compounds ("week_day", "weekDay", "week-day", "weekday").
-	for i, w := range words {
-		if w == "weekday" || w == "weekdays" {
-			return bareCalendarUnitNone
-		}
-		if w == "week" && i+1 < len(words) && words[i+1] == "day" {
-			return bareCalendarUnitNone
-		}
-	}
 	n := len(words)
 	effLen := n
 	if effLen >= 2 && isCalendarIndexSuffix(words[effLen-1]) {
@@ -1225,7 +1571,12 @@ func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
 		switch {
 		case words[effLen-3] == "day" && words[effLen-1] == "month":
 			return bareCalendarUnitDay
-		case words[effLen-3] == "day" && (words[effLen-1] == "week" || words[effLen-1] == "year"):
+		case words[effLen-3] == "day" && words[effLen-1] == "week":
+			if hasClockSubUnitDisqualifier(words, effLen-3) {
+				return bareCalendarUnitNone
+			}
+			return bareCalendarUnitWeekday
+		case words[effLen-3] == "day" && words[effLen-1] == "year":
 			return bareCalendarUnitNone
 		case words[effLen-3] == "month" && words[effLen-1] == "year":
 			return bareCalendarUnitMonth
@@ -1233,9 +1584,45 @@ func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
 			return bareCalendarUnitWeek
 		case (words[effLen-3] == "quarter" || words[effLen-3] == "qtr") && words[effLen-1] == "year":
 			return bareCalendarUnitQuarter
+		case (words[effLen-3] == "hour" || words[effLen-3] == "hr") && words[effLen-1] == "day":
+			if words[effLen-3] == "hr" && effLen > 3 && !isHourShortPrefix(words[effLen-4]) {
+				return bareCalendarUnitNone
+			}
+			if hasClockSubUnitDisqualifier(words, effLen-3) {
+				return bareCalendarUnitNone
+			}
+			return bareCalendarUnitHour
+		case words[effLen-3] == "minute" && words[effLen-1] == "hour":
+			if hasClockSubUnitDisqualifier(words, effLen-3) {
+				return bareCalendarUnitNone
+			}
+			return bareCalendarUnitMinute
+		default:
+			return bareCalendarUnitNone
 		}
 	}
-	last := words[effLen-1]
+	if effLen >= 2 && words[effLen-2] == "week" && words[effLen-1] == "day" {
+		if hasClockSubUnitDisqualifier(words, effLen-2) {
+			return bareCalendarUnitNone
+		}
+		return bareCalendarUnitWeekday
+	}
+	// Reject weekday compounds in non-trailing positions (e.g. "weekday_flag",
+	// "weekday_day") so they never fall through to bareCalendarUnitDay.
+	for i, w := range words[:effLen-1] {
+		if w == "weekday" || w == "weekdays" {
+			return bareCalendarUnitNone
+		}
+		if w == "week" && i+1 < effLen-1 && words[i+1] == "day" {
+			return bareCalendarUnitNone
+		}
+	}
+	unitIdx := effLen - 1
+	if effLen >= 2 && (words[effLen-1] == "bucket" || words[effLen-1] == "slot") &&
+		(words[effLen-2] == "hour" || words[effLen-2] == "minute") {
+		unitIdx = effLen - 2
+	}
+	last := words[unitIdx]
 	switch last {
 	case "month":
 		return bareCalendarUnitMonth
@@ -1245,6 +1632,28 @@ func bareCalendarUnitFromFieldName(fieldName string) bareCalendarUnit {
 		return bareCalendarUnitWeek
 	case "quarter", "qtr":
 		return bareCalendarUnitQuarter
+	case "weekday", "dayofweek", "dow", "isodow", "wday":
+		if hasClockSubUnitDisqualifier(words, unitIdx) {
+			return bareCalendarUnitNone
+		}
+		return bareCalendarUnitWeekday
+	case "hour", "hourofday":
+		if hasClockSubUnitDisqualifier(words, unitIdx) {
+			return bareCalendarUnitNone
+		}
+		return bareCalendarUnitHour
+	case "hr":
+		if effLen == n && (n == 1 || isHourShortPrefix(words[n-2])) {
+			if hasClockSubUnitDisqualifier(words, unitIdx) {
+				return bareCalendarUnitNone
+			}
+			return bareCalendarUnitHour
+		}
+	case "minute", "minuteofhour":
+		if hasClockSubUnitDisqualifier(words, unitIdx) {
+			return bareCalendarUnitNone
+		}
+		return bareCalendarUnitMinute
 	case "mm":
 		if effLen == n && (n == 1 || isCalendarShortUnitPrefix(words[n-2])) {
 			return bareCalendarUnitMonth
@@ -1459,10 +1868,18 @@ func matchBareWeekPairInConv(recT, liveT time.Time, rw, lw int, conv weekConvent
 
 // isCalendarPeriodClockPair checks the unified calendar-period rule across
 // years, compact/delimited year-months, quarters, weeks (ISO, Jan-1 Sunday,
-// MySQL mode 0, Python %U/%W including week 0), English month names, and bare
-// calendar units, respecting non-calendar field exclusions and the same-period
-// guard.
+// MySQL mode 0, Python %U/%W including week 0), English month and weekday
+// names, and bare calendar/clock units, respecting non-calendar field
+// exclusions and the same-period guard.
 func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
+	return matchCalendarPeriodClockPair(recVal, liveVal, opts, true)
+}
+
+func hasMixedSingleDigitPadding(recVal, liveVal string, rv, lv int) bool {
+	return rv < 10 && lv < 10 && len(recVal) != len(liveVal)
+}
+
+func matchCalendarPeriodClockPair(recVal, liveVal string, opts Options, includeClockSubUnits bool) bool {
 	if opts.RecordedAt.IsZero() {
 		return false
 	}
@@ -1687,10 +2104,27 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 			}
 			return false
 		}
+		// 5b. English weekday names in the same style and casing ("FRIDAY" ->
+		//     "SATURDAY", "Friday" -> "Saturday", "friday" -> "saturday",
+		//     "Fri" -> "Sat", "FRI" -> "SAT", "fri" -> "sat") matching the
+		//     recording and live clock weekdays in one common zone.
+		if includeClockSubUnits && rLen <= 9 && lLen <= 9 {
+			if rw, rStyle, rCase, ok1 := parseEnglishWeekdayName(recVal); ok1 {
+				if lw, lStyle, lCase, ok2 := parseEnglishWeekdayName(liveVal); ok2 {
+					if rStyle != lStyle || rCase != lCase || rw == lw || isNonCalendarFieldName(opts.FieldName) {
+						return false
+					}
+					return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+						return recT.Weekday() == rw && liveT.Weekday() == lw
+					})
+				}
+				return false
+			}
+		}
 	}
 
-	// 6. Bare month, day, week, or quarter number ONLY when field name explicitly
-	//    says so (and is not a non-calendar field).
+	// 6. Bare month, day, week, quarter, weekday, hour, or minute number ONLY
+	//    when field name explicitly says so (and is not a non-calendar field).
 	if rLen > 2 || lLen > 2 || opts.FieldName == "" {
 		return false
 	}
@@ -1773,6 +2207,42 @@ func isCalendarPeriodClockPair(recVal, liveVal string, opts Options) bool {
 			}
 			return false
 		})
+	case bareCalendarUnitWeekday:
+		if !includeClockSubUnits {
+			return false
+		}
+		rw, ok1 := parseBareCalendarInt(recVal, 0, 7)
+		lw, ok2 := parseBareCalendarInt(liveVal, 0, 7)
+		if !ok1 || !ok2 || rw == lw || hasMixedSingleDigitPadding(recVal, liveVal, rw, lw) {
+			return false
+		}
+		return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+			return matchWeekdayNumberPair(recT.Weekday(), liveT.Weekday(), rw, lw)
+		})
+	case bareCalendarUnitHour:
+		if !includeClockSubUnits {
+			return false
+		}
+		rh, ok1 := parseBareCalendarInt(recVal, 0, 23)
+		lh, ok2 := parseBareCalendarInt(liveVal, 0, 23)
+		if !ok1 || !ok2 || rh == lh || hasMixedSingleDigitPadding(recVal, liveVal, rh, lh) {
+			return false
+		}
+		return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+			return recT.Hour() == rh && liveT.Hour() == lh
+		})
+	case bareCalendarUnitMinute:
+		if !includeClockSubUnits {
+			return false
+		}
+		rmin, ok1 := parseBareCalendarInt(recVal, 0, 59)
+		lmin, ok2 := parseBareCalendarInt(liveVal, 0, 59)
+		if !ok1 || !ok2 || rmin == lmin || hasMixedSingleDigitPadding(recVal, liveVal, rmin, lmin) {
+			return false
+		}
+		return matchOneCommonZone(opts.RecordedAt, now, origNowLoc, func(recT, liveT time.Time) bool {
+			return recT.Minute() == rmin && liveT.Minute() == lmin
+		})
 	}
 	return false
 }
@@ -1826,14 +2296,16 @@ func isISODateTimeFormat(f tsFormat) bool {
 }
 
 // SameClockDistance reports whether recorded and live are distinct valid
-// calendar values of the same form (calendar period, compact YYYYMMDD, plain
-// ISO/slash/dot/named date, or ISO/SQL date-time cut to the calendar day) that
-// stand the exact same distance (or both first/last period of their clock's
-// year/month) from opts.RecordedAt and replay now under one consistent
-// timezone, when the clock moved by at least one period/day and live is not
-// known in this test. Non-calendar field-name exclusions apply only to
-// calendar-period and compact YYYYMMDD forms, never to ISO/slash/dot/named
-// dates or ISO/SQL date-times.
+// calendar values of the same form (calendar period for year/quarter/month/
+// week/day/compact YYYYMMDDHH, compact YYYYMMDD, plain ISO/slash/dot/named
+// date, or ISO/SQL date-time cut to the calendar day) that stand the exact
+// same distance (or both first/last period of their clock's year/month) from
+// opts.RecordedAt and replay now under one consistent timezone, when the clock
+// moved by at least one period/day and live is not known in this test.
+// Clock sub-units (weekday names/numbers, hours, and minutes) are excluded
+// here so parallel weekday/hour/minute queries cannot swap rows. Non-calendar
+// field-name exclusions apply only to calendar-period and compact YYYYMMDD
+// forms, never to ISO/slash/dot/named dates or ISO/SQL date-times.
 func SameClockDistance(recorded, live string, opts Options) bool {
 	if recorded == "" || live == "" || recorded == live {
 		return false
@@ -1858,10 +2330,11 @@ func SameClockDistance(recorded, live string, opts Options) bool {
 		origNowLoc = now.Location()
 	}
 
-	// 1. All calendar-period forms (YYYY, YYYYMM, delimited YYYY-MM/YYYY/MM/
-	//    YYYY.MM, YYYYQn, bare quarter/month/day/week under matching field
-	//    names, YYYYWW / YYYYW##, and same-style English month names).
-	if isCalendarPeriodClockPair(recorded, live, opts) {
+	// 1. Calendar-period forms (YYYY, YYYYMM, delimited YYYY-MM/YYYY/MM/
+	//    YYYY.MM, YYYYMMDDHH, YYYYQn, bare quarter/month/day/week under
+	//    matching field names, YYYYWW / YYYYW##, and same-style English month
+	//    names), excluding weekday/hour/minute clock sub-units.
+	if matchCalendarPeriodClockPair(recorded, live, opts, false) {
 		return true
 	}
 

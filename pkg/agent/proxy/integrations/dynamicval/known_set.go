@@ -1782,7 +1782,7 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 
 func emitSingleTokenDepth(tok string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string)) {
 	if len(tok) < 6 {
-		if skipTimestamps && emitSkippedDate != nil && len(tok) >= 3 && (isBareCalendarYear(tok) || isEnglishMonthName(tok)) {
+		if skipTimestamps && emitSkippedDate != nil && len(tok) >= 3 && (isBareCalendarYear(tok) || isEnglishMonthName(tok) || isEnglishWeekdayName(tok)) {
 			emitSkippedDate(tok)
 		}
 		return
@@ -1947,6 +1947,18 @@ func isEnglishMonthName(s string) bool {
 	return false
 }
 
+func isEnglishWeekdayName(s string) bool {
+	if len(s) < 3 || len(s) > 9 {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "sun", "mon", "tue", "wed", "thu", "fri", "sat",
+		"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday":
+		return true
+	}
+	return false
+}
+
 func isBareCalendarYear(s string) bool {
 	if len(s) != 4 || !isAllDigits(s) {
 		return false
@@ -1968,7 +1980,7 @@ func isTimestampOrDateToken(tok string) bool {
 	if _, _, _, _, ok := parseYearISOWeek(tok); ok {
 		return true
 	}
-	if isEnglishMonthName(tok) || isBareCalendarYear(tok) {
+	if isEnglishMonthName(tok) || isEnglishWeekdayName(tok) || isBareCalendarYear(tok) {
 		return true
 	}
 	_, fmtKind := parseTimestamp(tok, time.UTC)
