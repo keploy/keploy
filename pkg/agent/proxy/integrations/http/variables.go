@@ -1748,6 +1748,7 @@ func (h *HTTP) renderAnswers(served *models.Mock, hit *varHit, table *variables.
 		return table.Lookup(name)
 	}
 	header := maps.Clone(resp.Header)
+	respBody := resp.BodyText()
 	var edits []variables.Edit
 	var words []wordPut
 	changed := map[string]bool{}
@@ -1758,7 +1759,7 @@ func (h *HTTP) renderAnswers(served *models.Mock, hit *varHit, table *variables.
 			_, ok := headerKey(resp.Header, p.Name)
 			return ok
 		}
-		_, ok := variables.JSONLeafAt(resp.Body, p.Path)
+		_, ok := variables.JSONLeafAt(respBody, p.Path)
 		return p.Part == variables.PartBody && ok
 	}
 	for _, d := range hit.decls {
@@ -1780,7 +1781,7 @@ func (h *HTTP) renderAnswers(served *models.Mock, hit *varHit, table *variables.
 			}
 			switch vp.place.Part {
 			case variables.PartBody:
-				e, why := variables.AnswerEdit(resp.Body, vp.place.Path, d.recorded, b.Value)
+				e, why := variables.AnswerEdit(respBody, vp.place.Path, d.recorded, b.Value)
 				if why != "" {
 					return nil, &varProblem{mock: served.Name, name: d.name, place: vp.raw, expected: d.recorded, actual: b.Value,
 						why: fmt.Sprintf("its answer place %s cannot hold variable %s: %s", vp.raw, d.name, why), next: "re-record the test"}
@@ -1802,18 +1803,18 @@ func (h *HTTP) renderAnswers(served *models.Mock, hit *varHit, table *variables.
 		return nil, &varProblem{mock: served.Name, name: w.name, place: w.vp.raw, expected: w.recorded, actual: w.value,
 			why: fmt.Sprintf("its answer place %s cannot hold variable %s: %s", w.vp.raw, w.name, why), next: "re-record the test"}
 	}
-	body, ok := variables.ApplyEdits(resp.Body, edits)
+	body, ok := variables.ApplyEdits(respBody, edits)
 	if !ok {
 		return nil, &varProblem{mock: served.Name, why: "two of its answer places overlap", next: "re-record the test"}
 	}
 	note := served.Spec.Metadata[models.MetadataBodyDigestsKey]
-	if body != resp.Body {
+	if body != respBody {
 		for k, v := range resp.Header {
 			lk := strings.ToLower(k)
 			if changed[lk] || !bodydigest.IsHeader(lk) {
 				continue
 			}
-			if of, ok := bodydigest.Form(lk, v, resp.Body); ok {
+			if of, ok := bodydigest.Form(lk, v, respBody); ok {
 				header[k] = of(body)
 				continue
 			}
@@ -1828,10 +1829,14 @@ func (h *HTTP) renderAnswers(served *models.Mock, hit *varHit, table *variables.
 		}
 	}
 	out := served.ShallowCopy()
-	rc := *resp
-	rc.Body = body
+	rc := resp.Clone()
+	if body != respBody {
+		rc.SetBody(body)
+	} else {
+		rc.SyncBody()
+	}
 	rc.Header = header
-	out.Spec.HTTPResp = &rc
+	out.Spec.HTTPResp = rc
 	// A digest header a variable set holds the variable's value, which the
 	// serializer must not recompute over the body.
 	if trimmed := bodydigest.Without(note, changed); trimmed != note {
@@ -1877,6 +1882,7 @@ type wordedText struct {
 // returns edits with the body's words, header with theirs, or the word and
 // why it cannot be answered.
 func answerWords(resp *models.HTTPResp, header map[string]string, changed map[string]bool, edits []variables.Edit, words []wordPut) ([]variables.Edit, wordPut, string) {
+	body := resp.BodyText()
 	texts := map[string]*wordedText{}
 	var order []string
 	for _, w := range words {
@@ -1884,11 +1890,11 @@ func answerWords(resp *models.HTTPResp, header map[string]string, changed map[st
 		t := &wordedText{}
 		switch w.vp.place.Part {
 		case variables.PartBody:
-			l, ok := variables.JSONLeafAt(resp.Body, w.vp.place.Path)
+			l, ok := variables.JSONLeafAt(body, w.vp.place.Path)
 			if !ok || l.Kind != templates.LeafString {
 				return nil, w, "the recorded response holds no string there to hold a word of"
 			}
-			id, orig, t.leaf = "body "+strconv.Itoa(l.Start), l.Value(resp.Body), l
+			id, orig, t.leaf = "body "+strconv.Itoa(l.Start), l.Value(body), l
 		case variables.PartHeader:
 			key, ok := headerKey(resp.Header, w.vp.place.Name)
 			if !ok || len(resp.HeaderLineLengths[key]) > 1 {
@@ -1956,7 +1962,7 @@ func answerWords(resp *models.HTTPResp, header map[string]string, changed map[st
 			continue
 		}
 		// Every recorded byte outside the words is kept as recorded.
-		raw, ok := variables.SpliceJSONString(t.leaf.Raw(resp.Body), t.text)
+		raw, ok := variables.SpliceJSONString(t.leaf.Raw(body), t.text)
 		if !ok {
 			return nil, t.puts[0], "keploy cannot write it as JSON"
 		}

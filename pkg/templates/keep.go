@@ -30,11 +30,19 @@ import (
 //
 // An expected response with no placeholder comes back as the answer itself.
 func (r *Run) Keep(onDisk, resolved, answer models.HTTPResp) (models.HTTPResp, []string) {
+	if len(onDisk.StreamBody) > 0 && !onDisk.BodyUndecoded {
+		onDisk.SyncBody()
+	}
+	if len(answer.StreamBody) > 0 && !answer.BodyUndecoded {
+		answer.SyncBody()
+	}
 	out := answer
 	out.Header = copyStringMap(answer.Header)
 	var dropped []string
 	if Contains(onDisk.Body) {
-		out.Body, dropped = keepBody(onDisk.Body, resolved.Body, answer.Body)
+		body, drops := keepBody(onDisk.Body, resolved.BodyText(), answer.BodyText())
+		dropped = drops
+		out.SetBody(body)
 	}
 	for _, name := range sortedKeys(onDisk.Header) {
 		v := onDisk.Header[name]
@@ -69,15 +77,15 @@ func (r *Run) Keep(onDisk, resolved, answer models.HTTPResp) (models.HTTPResp, [
 		}
 		out.Header[name] = v
 	}
-	if out.Body != answer.Body {
-		recorded := r.recordedBody(out.Body, nil)
+	if out.BodyText() != answer.BodyText() {
+		recorded := r.recordedBody(out.BodyText(), nil)
 		for _, name := range sortedKeys(out.Header) {
 			v := out.Header[name]
 			lower := strings.ToLower(name)
 			if !bodydigest.IsHeader(lower) || Contains(v) {
 				continue
 			}
-			if form, ok := bodydigest.Form(lower, v, answer.Body); ok {
+			if form, ok := bodydigest.Form(lower, v, answer.BodyText()); ok {
 				out.Header[name] = form(recorded)
 			}
 		}
