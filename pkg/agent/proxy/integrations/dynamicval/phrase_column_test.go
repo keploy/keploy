@@ -1172,30 +1172,74 @@ func TestGeneratedPhraseColumn_RealInboundTokensAndMongoOrigin(t *testing.T) {
 		manyWordsKS.Freeze()
 		assertGeneratedPhraseVerdict(t, "over_2048_words_fails_closed", true, recNames, "Smith Alice", phraseOpts("full_name", manyWordsKS), VerdictDifferent)
 
-		// Direct oversized AddInboundFieldValue (>MaxJWTLen) and AddAnswerScalar
-		// (>MaxGeneratedPhraseLen) index words or mark cut cleanly.
+		// Invalid UTF-8 inside JSON (e.g. legacy Windows-1252 "Jos\xe9 Smith")
+		// must still index surrounding ASCII words ("Smith") instead of
+		// dropping the leaf.
+		win1252KS := NewKnownSet()
+		win1252KS.AddInboundTokensFromText("{\"customer\":\"Jos\xe9 Smith\"}")
+		win1252KS.Freeze()
+		if !win1252KS.HasOutsideWordOrPhrase("Smith") {
+			t.Fatalf("Windows-1252 invalid UTF-8 JSON leaf dropped Smith")
+		}
+		assertGeneratedPhraseVerdict(t, "win1252_invalid_utf8_smith_refused", true, recNames, "Smith Alice", phraseOpts("full_name", win1252KS), VerdictDifferent)
+
+		// Long answer timestamps up to maxTimestampLen (96 bytes), such as Node
+		// Date.prototype.toString() and Java ZonedDateTime with [Region/Zone],
+		// must be skipped as dates so "Standard", "Time", "New", and "York" do
+		// not poison phrase words.
+		longDateAnsKS := NewKnownSet()
+		longDateAnsKS.AddAnswerScalar("Fri Dec 25 2026 01:05:00 GMT+0530 (India Standard Time)")
+		longDateAnsKS.AddAnswerScalar("2026-12-25T10:15:30.123456789-05:00[America/New_York]")
+		longDateAnsKS.AddAnswerTokensFromText(`{"nodeDate":"Fri Dec 25 2026 01:05:00 GMT+0530 (India Standard Time)","javaDate":"2026-12-25T10:15:30.123456789-05:00[America/New_York]"}`)
+		longDateAnsKS.Freeze()
+		for _, leaked := range []string{"India", "Standard", "Time", "America", "New", "York"} {
+			if longDateAnsKS.HasOutsideWordOrPhrase(leaked) {
+				t.Fatalf("long answer date word %q leaked into outsidePhraseWordHashes", leaked)
+			}
+		}
+		assertGeneratedPhraseVerdict(t, "long_node_java_dates_do_not_poison_standard_new", true, recClean, "Standard New Desk", phraseOpts("product_name", longDateAnsKS), VerdictUnclear)
+
+		// Direct oversized AddInboundFieldValue (>MaxJWTLen), paired long DB
+		// cell (AddAnswerScalar + AddAnswerTokensFromText), and >64 KiB direct
+		// AddInbound/AddAnswer/AddRequest calls index words or mark cut cleanly.
 		bigFldKS := NewKnownSet()
 		bigFldKS.AddInboundFieldValue("x-blob", strings.Repeat("x", MaxJWTLen+64)+" Alice")
 		bigFldKS.Freeze()
 		if !bigFldKS.HasOutsideWordOrPhrase("Alice") {
 			t.Fatalf("oversized AddInboundFieldValue dropped Alice")
 		}
+		longCell := strings.Repeat("word ", 60) + "Alice"
 		bigAnsKS := NewKnownSet()
-		bigAnsKS.AddAnswerScalar(strings.Repeat("word ", 60) + "Alice")
+		bigAnsKS.AddAnswerScalar(longCell)
+		bigAnsKS.AddAnswerTokensFromText(longCell)
 		bigAnsKS.Freeze()
 		if !bigAnsKS.HasOutsideWordOrPhrase("Alice") {
-			t.Fatalf("long AddAnswerScalar dropped Alice")
+			t.Fatalf("paired long DB cell dropped Alice")
+		}
+		over64DirectIn := NewKnownSet()
+		over64DirectIn.AddInbound(photoBody)
+		over64DirectIn.Freeze()
+		assertGeneratedPhraseVerdict(t, "direct_add_inbound_over_64kib_fails_closed", true, recClean, "Maple Forest Desk", phraseOpts("product_name", over64DirectIn), VerdictDifferent)
+		over64DirectAns := NewKnownSet()
+		over64DirectAns.AddAnswer(photoBody)
+		over64DirectAns.Freeze()
+		assertGeneratedPhraseVerdict(t, "direct_add_answer_over_64kib_fails_closed", true, recClean, "Maple Forest Desk", phraseOpts("product_name", over64DirectAns), VerdictDifferent)
+		over64DirectReq := NewKnownSet()
+		over64DirectReq.AddRequest(photoBody)
+		over64DirectReq.Freeze()
+		if !over64DirectReq.HasRecordedPhrase("Maple Forest Desk") {
+			t.Fatalf("direct AddRequest >64KiB did not mark recordedPhraseCut")
 		}
 
 		// Reset clears both phraseIndexCut and recordedPhraseCut.
 		resetKS := NewKnownSet()
 		resetKS.AddInboundTokensFromText(photoBody)
 		resetKS.AddRequestTokensFromText(photoBody)
-		if !resetKS.HasOutsideWordOrPhrase("Maple") || !resetKS.HasRecordedPhrase("Maple") {
+		if !resetKS.HasOutsideWordOrPhrase("Maple") || !resetKS.HasRecordedPhrase("Maple Desk") {
 			t.Fatalf("expected cut flags to fail closed before Reset")
 		}
 		resetKS.Reset()
-		if resetKS.HasOutsideWordOrPhrase("Maple") || resetKS.HasRecordedPhrase("Maple") {
+		if resetKS.HasOutsideWordOrPhrase("Maple") || resetKS.HasRecordedPhrase("Maple Desk") {
 			t.Fatalf("Reset did not clear phraseIndexCut / recordedPhraseCut")
 		}
 	})
@@ -1271,7 +1315,21 @@ func TestGeneratedPhraseColumn_RealInboundTokensAndMongoOrigin(t *testing.T) {
 			}
 		}
 
-		opts := phraseOpts("name", ks)
+		// At base+1s (before the first SELECT at base+2s), app-generated
+		// inserts are allowed while other recorded phrases and pre-existing
+		// answers (Partner, Leo at base) stay refused.
+		tBeforeSelect := base.Add(time.Second)
+		opts := Options{
+			FieldName:             "name",
+			RecordedAt:            tBeforeSelect,
+			IsKnownValue:          ks.FromOutside,
+			IsKnownRecordedValue:  ks.InRecordedSet,
+			IsKnownWordOrPhrase:   func(v string) bool { return ks.HasOutsideWordOrPhraseAt(v, tBeforeSelect) },
+			IsKnownRecordedPhrase: ks.HasRecordedPhrase,
+			AnyKnownWordOrPhraseIn: func(h []uint64) bool {
+				return ks.AnyOutsideWordOrPhraseInAt(h, tBeforeSelect)
+			},
+		}
 		assertGeneratedPhraseVerdict(t, "interleaved_mongo_fresh_live", true, recPhrases, "Maple Forest Desk", opts, VerdictUnclear)
 		assertGeneratedPhraseVerdict(t, "mongo_section_single_msg_with_msgs_in_note_refused", true, recPhrases, "Other Desk Lamp", opts, VerdictDifferent)
 		assertGeneratedPhraseVerdict(t, "mongo_section_single_msgs_other_phrase_refused", true, recPhrases, "Batch Floor Mirror", opts, VerdictDifferent)
@@ -1280,6 +1338,16 @@ func TestGeneratedPhraseColumn_RealInboundTokensAndMongoOrigin(t *testing.T) {
 		assertGeneratedPhraseVerdict(t, "mysql_update_n_literal_other_phrase_refused", true, recPhrases, "Carved Maple Shelf", opts, VerdictDifferent)
 		assertGeneratedPhraseVerdict(t, "answer_word_partner_refused", true, recPhrases, "Partner Forest Desk", opts, VerdictDifferent)
 		assertGeneratedPhraseVerdict(t, "answer_3byte_scalar_leo_refused", true, recPhrases, "Leo Forest Desk", opts, VerdictDifferent)
+
+		// At base+3s (AFTER the first SELECT at base+2s returned "Blue Garden
+		// Chair"), querying the column fails closed because a phrase word was
+		// answered before this write.
+		tAfterSelect := base.Add(3 * time.Second)
+		optsAfter := opts
+		optsAfter.RecordedAt = tAfterSelect
+		optsAfter.IsKnownWordOrPhrase = func(v string) bool { return ks.HasOutsideWordOrPhraseAt(v, tAfterSelect) }
+		optsAfter.AnyKnownWordOrPhraseIn = func(h []uint64) bool { return ks.AnyOutsideWordOrPhraseInAt(h, tAfterSelect) }
+		assertGeneratedPhraseVerdict(t, "after_select_refused", true, recPhrases, "Maple Forest Desk", optsAfter, VerdictDifferent)
 	})
 }
 
@@ -1615,4 +1683,390 @@ func BenchmarkKnownSet_AddAnswerTokensFromText_50KB(b *testing.B) {
 		ks.AddAnswerTokensFromText(body)
 		ks.Freeze()
 	}
+}
+
+func makeRealistic1MBJSONBody() string {
+	var b strings.Builder
+	b.Grow(1024*1024 + 4096)
+	b.WriteString(`{"batch_id":"b-99210","items":[`)
+	for i := 0; i < 4000; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"id":"%08x-9b4d-4e7a-8c1f-2d6e9a0b%04x","sku":"SKU-%05d","name":"Blue Garden Chair","note":"Standard warehouse line item batch %05d ready for dispatch padding %s"}`,
+			i+1, i, i, i, strings.Repeat("x", 80))
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
+
+func BenchmarkKnownSet_AddAnswerTokensFromText_1MB(b *testing.B) {
+	body := makeRealistic1MBJSONBody()
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ks := NewKnownSet()
+		ks.AddAnswerTokensFromText(body)
+		ks.Freeze()
+	}
+}
+
+func BenchmarkKnownSet_AddAnswer200Rows10Cols(b *testing.B) {
+	rows := make([][10]string, 200)
+	for r := 0; r < 200; r++ {
+		rows[r] = [10]string{
+			fmt.Sprintf("%08x-9b4d-4e7a-8c1f-2d6e9a0b%04x", r+1, r),
+			fmt.Sprintf("SKU-%05d", r),
+			"Blue Garden Chair",
+			"2026-12-25T10:00:00Z",
+			"USD",
+			"199.99",
+			"active",
+			fmt.Sprintf("warehouse-%d", r%8),
+			fmt.Sprintf("order-%06d", r),
+			"Standard item note ready for dispatch",
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ks := NewKnownSet()
+		for r := range rows {
+			for c := range rows[r] {
+				ks.AddAnswerScalarAndTokens(rows[r][c])
+			}
+		}
+		ks.Freeze()
+	}
+}
+
+func BenchmarkKnownSet_AddAnswer10000SmallStrings(b *testing.B) {
+	var sb strings.Builder
+	sb.Grow(160 * 1024)
+	for i := 0; i < 10000; i++ {
+		fmt.Fprintf(&sb, "k%05d=val%05d ", i, i)
+	}
+	payload := sb.String()
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ks := NewKnownSet()
+		ks.AddAnswerTokensFromText(payload)
+		ks.Freeze()
+	}
+}
+
+func TestGeneratedPhraseColumn_OriginBoundariesAndFailClosed(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	products := []string{
+		"Blue Garden Chair",
+		"Red Velvet Sofa",
+		"Oak Dining Table",
+		"Silver Coffee Maker",
+		"Bright Solar Lamp",
+		"Warm Cedar Bench",
+	}
+
+	t.Run("products_then_order_items_and_long_stream_start", func(t *testing.T) {
+		t.Parallel()
+		ks := NewKnownSet()
+		// Tests 1..6 (t=1..6s): INSERT INTO products.
+		for i, p := range products {
+			ts := base.Add(time.Duration(i+1) * time.Second)
+			req := NewKnownSet()
+			req.AddRequestTokensFromText(fmt.Sprintf(`INSERT INTO products (name) VALUES (%q)`, p))
+			resp := NewKnownSet()
+			resp.AddAnswerTokensFromText(`{"ok":1}`)
+			ks.MergeMockOriginAt(req, resp, ts.UnixNano(), ts.Add(10*time.Millisecond).UnixNano())
+		}
+		// Tests 7..12 (t=7..12s): SELECT returns the product name, then INSERT INTO order_items.
+		for i, p := range products {
+			selTS := base.Add(time.Duration(i+7) * time.Second)
+			selReq := NewKnownSet()
+			selReq.AddRequestTokensFromText(fmt.Sprintf(`SELECT name FROM products WHERE id = %d`, i+1))
+			selResp := NewKnownSet()
+			selResp.AddAnswerScalarAndTokens(p)
+			ks.MergeMockOriginAt(selReq, selResp, selTS.UnixNano(), selTS.Add(5*time.Millisecond).UnixNano())
+
+			insTS := selTS.Add(10 * time.Millisecond)
+			insReq := NewKnownSet()
+			insReq.AddRequestTokensFromText(fmt.Sprintf(`INSERT INTO order_items (product_name) VALUES (%q)`, p))
+			ks.MergeMockOriginAt(insReq, nil, insTS.UnixNano(), insTS.Add(5*time.Millisecond).UnixNano())
+		}
+		// Long streaming answer started at t=20s, ended at t=60s carrying "Violet Maple Stool".
+		streamStart := base.Add(20 * time.Second)
+		streamEnd := base.Add(60 * time.Second)
+		streamReq := NewKnownSet()
+		streamReq.AddRequestTokensFromText(`{"topic":"catalog"}`)
+		streamResp := NewKnownSet()
+		streamResp.AddAnswerTokensFromText(`{"name":"Violet Maple Stool"}`)
+		ks.MergeMockOriginAtStream(streamReq, streamResp, streamStart.UnixNano(), streamEnd.UnixNano(), true)
+		ks.Freeze()
+
+		makeOptsAt := func(field string, at time.Time) Options {
+			return Options{
+				FieldName:             field,
+				RecordedAt:            at,
+				IsKnownValue:          ks.FromOutside,
+				IsKnownRecordedValue:  ks.InRecordedSet,
+				IsKnownWordOrPhrase:   func(v string) bool { return ks.HasOutsideWordOrPhraseAt(v, at) },
+				IsKnownRecordedPhrase: ks.HasRecordedPhrase,
+				AnyKnownWordOrPhraseIn: func(h []uint64) bool {
+					return ks.AnyOutsideWordOrPhraseInAt(h, at)
+				},
+			}
+		}
+
+		// Judging products write at t=6s (before SELECT at t=7s): allowed.
+		assertGeneratedPhraseVerdict(t, "products_before_select", true, products, "Maple Forest Desk", makeOptsAt("name", base.Add(6*time.Second)), VerdictUnclear)
+
+		// Judging order_items write at t=7.01s (after SELECT at t=7s): MUST refuse "Garden Furniture Set".
+		assertGeneratedPhraseVerdict(t, "order_items_after_select", true, products, "Garden Furniture Set", makeOptsAt("product_name", base.Add(7*time.Second+10*time.Millisecond)), VerdictDifferent)
+
+		// Judging a write mid-stream at t=25s (stream started at 20s, ended at 60s): MUST refuse.
+		streamCol := append(append([]string{}, products[:5]...), "Violet Maple Stool")
+		assertGeneratedPhraseVerdict(t, "mid_stream_write_refused", true, streamCol, "Fresh Pine Desk", makeOptsAt("product_name", base.Add(25*time.Second)), VerdictDifferent)
+
+		// Judging with zero timestamp: fails closed.
+		assertGeneratedPhraseVerdict(t, "zero_recorded_at_fails_closed", true, products, "Maple Forest Desk", makeOptsAt("name", time.Time{}), VerdictDifferent)
+	})
+
+	t.Run("skipped_bodies_refused_everywhere", func(t *testing.T) {
+		t.Parallel()
+		emptyKS := NewKnownSet()
+		emptyKS.Freeze()
+		opts := phraseOpts("product_name", emptyKS)
+		opts.SkippedBodies = []string{"mock-catalogue-deflate"}
+
+		if v, _ := MatchGeneratedPhraseColumnVerdict(true, products, "Maple Forest Desk", opts); v != VerdictDifferent {
+			t.Fatalf("one-shot with SkippedBodies = %v, want VerdictDifferent", v)
+		}
+		if col := PrepareGeneratedPhraseColumn(products, opts); col.Valid() {
+			t.Fatalf("Prepare with SkippedBodies must be invalid")
+		}
+		cleanCol := PrepareGeneratedPhraseColumn(products, phraseOpts("product_name", emptyKS))
+		if !cleanCol.Valid() {
+			t.Fatalf("expected clean prepared column")
+		}
+		if tc := cleanCol.ForTest(opts); tc.Valid() {
+			t.Fatalf("ForTest with SkippedBodies must be invalid")
+		}
+		if v, _ := cleanCol.MatchLive(true, "Maple Forest Desk", opts); v != VerdictDifferent {
+			t.Fatalf("MatchLive with SkippedBodies = %v, want VerdictDifferent", v)
+		}
+	})
+
+	t.Run("form_keys_plus_dollar_space_nonascii_and_bad_escape", func(t *testing.T) {
+		t.Parallel()
+		joined := []string{
+			"Alice Smith",
+			"Carol White",
+			"David Brown",
+			"Emma Clark",
+			"Frank Lewis",
+			"Henry Adams",
+		}
+		cases := []struct {
+			name string
+			body string
+			rec  []string
+			live string
+		}{
+			{
+				name: "plus_in_key",
+				body: "csrf_token=ab12&First+Name=Alice&Last+Name=Smith",
+				rec:  joined,
+				live: "Smith Alice",
+			},
+			{
+				name: "aspnet_encoded_dollar_key",
+				body: "__VIEWSTATE=x&ctl00%24Main%24txtName=Alice+Smith",
+				rec:  joined,
+				live: "Smith Alice",
+			},
+			{
+				name: "raw_dollar_key",
+				body: "__VIEWSTATE=x&ctl00$Main$txtName=Alice+Smith",
+				rec:  joined,
+				live: "Smith Alice",
+			},
+			{
+				name: "space_in_key",
+				body: "First Name=Alice&Last Name=Smith",
+				rec:  joined,
+				live: "Smith Alice",
+			},
+			{
+				name: "raw_non_ascii_value",
+				body: "name=Jos\xc3\xa9+Garc\xc3\xada&x=1",
+				rec:  []string{"Jos\xc3\xa9 Garc\xc3\xada", "Carol White", "David Brown", "Emma Clark", "Frank Lewis", "Henry Adams"},
+				live: "Garc\xc3\xada Jos\xc3\xa9",
+			},
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ks := NewKnownSet()
+				ks.AddInboundTokensFromText(tc.body)
+				ks.Freeze()
+				assertGeneratedPhraseVerdict(t, tc.name, true, tc.rec, tc.live, phraseOpts("full_name", ks), VerdictDifferent)
+			})
+		}
+
+		// Malformed percent escape sets cut flag and fails closed.
+		badEsc := NewKnownSet()
+		badEsc.AddInboundTokensFromText("name=%ZZbad&x=1")
+		badEsc.Freeze()
+		if badEsc.PhraseCutReason() == "" {
+			t.Fatalf("expected PhraseCutReason on malformed form escape")
+		}
+		assertGeneratedPhraseVerdict(t, "malformed_form_escape_cut", true, products, "Maple Forest Desk", phraseOpts("product_name", badEsc), VerdictDifferent)
+	})
+
+	t.Run("json_object_keys_with_spaces", func(t *testing.T) {
+		t.Parallel()
+		seats := `{"seats":{"Alice Smith":"12A","Bob Jones":"12B"}}`
+		passengers := []string{
+			"Alice Smith",
+			"Carol White",
+			"David Brown",
+			"Emma Clark",
+			"Frank Lewis",
+			"Henry Adams",
+		}
+		inKS := NewKnownSet()
+		inKS.AddInboundTokensFromText(seats)
+		inKS.Freeze()
+		assertGeneratedPhraseVerdict(t, "inbound_seat_map_key", true, passengers, "Smith Alicia", phraseOpts("passenger_name", inKS), VerdictDifferent)
+
+		ansKS := NewKnownSet()
+		ansKS.AddAnswerTokensFromText(seats)
+		ansKS.Freeze()
+		assertGeneratedPhraseVerdict(t, "answer_seat_map_key", true, passengers, "Smith Alicia", phraseOpts("passenger_name", ansKS), VerdictDifferent)
+
+		// Escaped JSON key with space (\u0020 or Unicode escape) is also indexed.
+		escKS := NewKnownSet()
+		escKS.AddInboundTokensFromText(`{"Jos\u00e9 Garc\u00eda":"12A","Alice\u0020Smith":"12B"}`)
+		escKS.Freeze()
+		if !escKS.HasOutsideWordOrPhrase("Jos\xc3\xa9") || !escKS.HasOutsideWordOrPhrase("Alice") {
+			t.Fatalf("expected escaped JSON keys with spaces to be indexed")
+		}
+
+		// Space-less schema keys (garden_id, table, chair) remain unindexed.
+		schemaKS := NewKnownSet()
+		schemaKS.AddInboundTokensFromText(`{"garden_id":7,"table":1,"chair":2}`)
+		schemaKS.Freeze()
+		for _, k := range []string{"garden", "table", "chair"} {
+			if schemaKS.HasOutsideWordOrPhrase(k) {
+				t.Fatalf("space-less JSON key %q must not be indexed", k)
+			}
+		}
+	})
+
+	t.Run("binary_40byte_cache_answer_invalid_utf8", func(t *testing.T) {
+		t.Parallel()
+		// 40-byte binary cache answer with 0xff length byte before "Alice Smith".
+		binAns := "\x00\x01\xfe\xffAlice Smith\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+		if len(binAns) != 40 {
+			t.Fatalf("expected 40-byte payload, got %d", len(binAns))
+		}
+		ks := NewKnownSet()
+		ks.AddAnswerScalarAndTokens(binAns)
+		ks.Freeze()
+		if !ks.HasOutsideWordOrPhrase("Alice") || !ks.HasOutsideWordOrPhrase("Smith") {
+			t.Fatalf("invalid UTF-8 byte 0xff dropped words Alice/Smith from 40-byte cache answer")
+		}
+		rec := []string{"Alice Smith", "Carol White", "David Brown", "Emma Clark", "Frank Lewis", "Henry Adams"}
+		assertGeneratedPhraseVerdict(t, "binary_cache_answer_refused", true, rec, "Smith Alicia", phraseOpts("cached_name", ks), VerdictDifferent)
+	})
+
+	t.Run("match_live_without_for_test_refuses", func(t *testing.T) {
+		t.Parallel()
+		emptyKS := NewKnownSet()
+		emptyKS.Freeze()
+		rec := []string{
+			"Alice Smith",
+			"Bob Jones",
+			"Carol White",
+			"David Brown",
+			"Emma Clark",
+			"Frank Lewis",
+		}
+		setCol := PrepareGeneratedPhraseColumn(rec, phraseOpts("full_name", emptyKS))
+		if !setCol.Valid() {
+			t.Fatalf("expected set-wide column to be valid")
+		}
+
+		openIn := NewKnownSet()
+		openIn.AddInboundTokensFromText(`{"name":"Alice Smith"}`)
+		openIn.Freeze()
+		openOpts := phraseOpts("full_name", openIn)
+
+		// One-shot refuses because recorded "Alice Smith" is in the open request.
+		if v, _ := MatchGeneratedPhraseColumnVerdict(true, rec, "Grace Miller", openOpts); v != VerdictDifferent {
+			t.Fatalf("one-shot = %v, want VerdictDifferent", v)
+		}
+		// MatchLive WITHOUT ForTest MUST also refuse (both with and without AnyKnownWordOrPhraseIn).
+		if v, _ := setCol.MatchLive(true, "Grace Miller", openOpts); v != VerdictDifferent {
+			t.Fatalf("setCol.MatchLive without ForTest = %v, want VerdictDifferent", v)
+		}
+		openOptsNoAny := openOpts
+		openOptsNoAny.AnyKnownWordOrPhraseIn = nil
+		if v, _ := setCol.MatchLive(true, "Grace Miller", openOptsNoAny); v != VerdictDifferent {
+			t.Fatalf("setCol.MatchLive without ForTest (nil AnyKnownWordOrPhraseIn) = %v, want VerdictDifferent", v)
+		}
+	})
+
+	t.Run("whole_hash_only_for_candidate_phrases", func(t *testing.T) {
+		t.Parallel()
+		ks := NewKnownSet()
+		req := NewKnownSet()
+		req.AddRequestTokensFromText(`{"id":"550e8400-e29b-41d4-a716-446655440000","hex":"9f8e7d6c5b4a3f2e1d0c","num":"9921044","word":"Single","sentence":"This sentence has more than four words.","name":"Blue Garden Chair"}`)
+		ks.MergeMockOriginAt(req, nil, base.UnixNano(), base.UnixNano())
+		ks.Freeze()
+
+		if !ks.HasRecordedPhrase("Blue Garden Chair") {
+			t.Fatalf("expected valid 2-4 word candidate phrase in recordedPhraseHashes")
+		}
+		for _, nonCand := range []string{
+			"550e8400-e29b-41d4-a716-446655440000",
+			"9f8e7d6c5b4a3f2e1d0c",
+			"9921044",
+			"Single",
+			"This sentence has more than four words.",
+		} {
+			if ks.HasRecordedPhrase(nonCand) {
+				t.Fatalf("non-candidate %q should not be stored in recordedPhraseHashes", nonCand)
+			}
+		}
+	})
+
+	t.Run("under20_guard_additions_and_title_description_allowed", func(t *testing.T) {
+		t.Parallel()
+		emptyKS := NewKnownSet()
+		emptyKS.Freeze()
+
+		cities := []string{"New York", "Los Angeles", "San Francisco", "Las Vegas", "San Diego", "New Orleans"}
+		assertGeneratedPhraseVerdict(t, "city_refused", true, cities, "Salt Lake City", phraseOpts("city", emptyKS), VerdictDifferent)
+
+		msgs := []string{"User Created", "Order Placed", "Invoice Sent", "Payment Retried", "Account Locked", "Token Revoked"}
+		assertGeneratedPhraseVerdict(t, "message_refused", true, msgs, "Payment Failed Now", phraseOpts("message", emptyKS), VerdictDifferent)
+
+		for _, field := range []string{
+			"city", "location", "destination", "message", "subject",
+			"note", "label", "department", "job", "nationality", "language",
+		} {
+			assertGeneratedPhraseVerdict(t, "guard_"+field, true, products, "Maple Forest Desk", phraseOpts(field, emptyKS), VerdictDifferent)
+		}
+
+		// title and description MUST stay allowed at 6 recordings.
+		for _, allowed := range []string{"title", "description"} {
+			assertGeneratedPhraseVerdict(t, "allowed_"+allowed, true, products, "Maple Forest Desk", phraseOpts(allowed, emptyKS), VerdictUnclear)
+		}
+	})
 }
