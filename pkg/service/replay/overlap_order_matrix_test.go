@@ -449,3 +449,379 @@ func TestOverlapPlan_OrderMatrix(t *testing.T) {
 		})
 	}
 }
+
+// TestFileKeepOwned_ProofContradiction pins the per-shape-group contradiction
+// rules for initFileKeepOwned: when proof contradicts a selected test's
+// mappings.yaml entries for a shape group (rule (a): a listed recording is
+// proven to another test; rule (b): an unlisted in-window recording is proven
+// to this test), the file rule is skipped for that shape group while other
+// groups, ungrouped recordings, and uncontradicted groups keep their file-owned
+// order (including equal-timestamp recorded tie-breaks).
+func TestFileKeepOwned_ProofContradiction(t *testing.T) {
+	base := time.Date(2026, 12, 26, 3, 30, 0, 0, time.UTC)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	type proofRow struct {
+		name              string
+		build             func(t *testing.T) (p *exactPlan, target string)
+		wantOwned         []string
+		wantConcOrder     []string // expected relative order in concurrentServing(target)
+		wantConcPrefix    []string
+		wantConcHas       []string
+		wantConcAbsent    []string
+		checkPrecondition func(t *testing.T, op *overlapPlan)
+	}
+
+	buildPlan := func(t *testing.T, cases []*models.TestCase, mocks []*models.Mock, counts map[string][]models.MockEntry, selected []string) *exactPlan {
+		t.Helper()
+		cfg := &config.Config{}
+		cfg.Test.SelectedTests = map[string][]string{"ts-fk": selected}
+		r := &Replayer{logger: zap.NewNop(), config: cfg, instrumentation: servesConcurrent(true)}
+		wm, worker, _ := r.windowOwnershipOf("ts-fk", cases, "no-mappings", nil, mocks, nil)
+		p := newExactPlanWithExcluded(wm, worker, nil, mocks, nil)
+		r.exact = p
+		r.planOverlapCandidatesWithCounts("ts-fk", cases, nil, true, counts, mocks, nil)
+		p.noteOverlapBegin(selected[0])
+		return p
+	}
+
+	rows := []proofRow{
+		{
+			name: "rule_a_alone_listed_proven_to_neighbour",
+			build: func(t *testing.T) (*exactPlan, string) {
+				// Outer does NOT echo o1/o2 (so rule (b) cannot fire); inner
+				// echoes n1 so Step 2a proves n1 belongs to inner. Outer's
+				// file lists [n1a, o2a] (neighbour's + own second), so rule
+				// (a) alone must drop the shape group from Owned.
+				outerA := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"status":"done"}`, nil))
+				outerA.Name = "outer-a"
+				outerA.HTTPReq.Timestamp, outerA.HTTPResp.Timestamp = ms(0), ms(100)
+				innerA := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"token":"tok-in-101"}`, nil))
+				innerA.Name = "inner-a"
+				innerA.HTTPReq.Timestamp, innerA.HTTPResp.Timestamp = ms(5), ms(95)
+				outerB := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"status":"done"}`, nil))
+				outerB.Name = "outer-b"
+				outerB.HTTPReq.Timestamp, outerB.HTTPResp.Timestamp = ms(200), ms(300)
+				innerB := tmplCase(4, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"token":"tok-in-202"}`, nil))
+				innerB.Name = "inner-b"
+				innerB.HTTPReq.Timestamp, innerB.HTTPResp.Timestamp = ms(205), ms(295)
+
+				o1a := recordedHTTPPostMock("o1a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-101"}`, ms(10))
+				n1a := recordedHTTPPostMock("n1a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-101"}`, ms(40))
+				o2a := recordedHTTPPostMock("o2a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-101"}`, ms(80))
+				o1b := recordedHTTPPostMock("o1b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-202"}`, ms(210))
+				n1b := recordedHTTPPostMock("n1b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-202"}`, ms(240))
+				o2b := recordedHTTPPostMock("o2b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-202"}`, ms(280))
+
+				counts := map[string][]models.MockEntry{
+					"outer-a": {{Name: "n1a"}, {Name: "o2a"}},
+					"outer-b": {{Name: "n1b"}, {Name: "o2b"}},
+				}
+				return buildPlan(t, []*models.TestCase{outerA, innerA, outerB, innerB}, []*models.Mock{o1a, n1a, o2a, o1b, n1b, o2b}, counts, []string{"outer-a"}), "outer-a"
+			},
+			checkPrecondition: func(t *testing.T, op *overlapPlan) {
+				op.ensureWinIndex()
+				op.ensureMockIndex()
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["n1a"])); f != op.winIdxByTest["inner-a"] {
+					t.Fatalf("precondition failed: n1a forcedOwner=%d, want inner-a (%d)", f, op.winIdxByTest["inner-a"])
+				}
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["o1a"])); f >= 0 {
+					t.Fatalf("precondition failed: o1a should have no proof (rule a alone), got forcedOwner=%d", f)
+				}
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["o2a"])); f >= 0 {
+					t.Fatalf("precondition failed: o2a should have no proof (rule a alone), got forcedOwner=%d", f)
+				}
+			},
+			wantOwned:      []string{},
+			wantConcPrefix: []string{"o1a", "o2a"},
+		},
+		{
+			name: "rule_b_alone_unlisted_in_window_proven_to_self",
+			build: func(t *testing.T) (*exactPlan, string) {
+				// Outer echoes o1 and o2, so Step 2a proves both belong to
+				// outer; inner echoes nothing and outer's file lists ONLY
+				// [o2a] (no foreign recording listed, so rule (a) cannot fire
+				// and rule (b) alone must drop the shape group from Owned).
+				outerA := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"first":"tok-o1-101","second":"tok-o2-101"}`, nil))
+				outerA.Name = "outer-a"
+				outerA.HTTPReq.Timestamp, outerA.HTTPResp.Timestamp = ms(0), ms(100)
+				innerA := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"status":"ok"}`, nil))
+				innerA.Name = "inner-a"
+				innerA.HTTPReq.Timestamp, innerA.HTTPResp.Timestamp = ms(30), ms(60)
+				outerB := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"first":"tok-o1-202","second":"tok-o2-202"}`, nil))
+				outerB.Name = "outer-b"
+				outerB.HTTPReq.Timestamp, outerB.HTTPResp.Timestamp = ms(200), ms(300)
+				innerB := tmplCase(4, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"status":"ok"}`, nil))
+				innerB.Name = "inner-b"
+				innerB.HTTPReq.Timestamp, innerB.HTTPResp.Timestamp = ms(230), ms(260)
+
+				o1a := recordedHTTPPostMock("o1a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-101"}`, ms(10))
+				n1a := recordedHTTPPostMock("n1a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-101"}`, ms(40))
+				o2a := recordedHTTPPostMock("o2a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-101"}`, ms(80))
+				o1b := recordedHTTPPostMock("o1b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-202"}`, ms(210))
+				n1b := recordedHTTPPostMock("n1b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-202"}`, ms(240))
+				o2b := recordedHTTPPostMock("o2b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-202"}`, ms(280))
+
+				counts := map[string][]models.MockEntry{
+					"outer-a": {{Name: "o2a"}},
+					"outer-b": {{Name: "o2b"}},
+				}
+				return buildPlan(t, []*models.TestCase{outerA, innerA, outerB, innerB}, []*models.Mock{o1a, n1a, o2a, o1b, n1b, o2b}, counts, []string{"outer-a"}), "outer-a"
+			},
+			checkPrecondition: func(t *testing.T, op *overlapPlan) {
+				op.ensureWinIndex()
+				op.ensureMockIndex()
+				wOut := op.winIdxByTest["outer-a"]
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["o1a"])); f != wOut {
+					t.Fatalf("precondition failed: o1a forcedOwner=%d, want outer-a (%d)", f, wOut)
+				}
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["o2a"])); f != wOut {
+					t.Fatalf("precondition failed: o2a forcedOwner=%d, want outer-a (%d)", f, wOut)
+				}
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["n1a"])); f >= 0 {
+					t.Fatalf("precondition failed: n1a should have no proof (rule b alone), got forcedOwner=%d", f)
+				}
+			},
+			wantOwned:     []string{},
+			wantConcOrder: []string{"o1a", "o2a"},
+		},
+		{
+			name: "both_a_and_b_listed_neighbour_plus_own_second",
+			build: func(t *testing.T) (*exactPlan, string) {
+				// Partial/skewed file lists [n1a, o2a] for outer-a and [o1a]
+				// for inner-a while Step 2a proves o1a/o2a belong to outer-a
+				// and n1a belongs to inner-a. Both (a) and (b) fire, so
+				// outer-a gets O1 then O2 in Concurrent.
+				outerA := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"first":"tok-o1-101","second":"tok-o2-101"}`, nil))
+				outerA.Name = "outer-a"
+				outerA.HTTPReq.Timestamp, outerA.HTTPResp.Timestamp = ms(0), ms(100)
+				innerA := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"inner":"tok-in-101"}`, nil))
+				innerA.Name = "inner-a"
+				innerA.HTTPReq.Timestamp, innerA.HTTPResp.Timestamp = ms(30), ms(60)
+				outerB := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"first":"tok-o1-202","second":"tok-o2-202"}`, nil))
+				outerB.Name = "outer-b"
+				outerB.HTTPReq.Timestamp, outerB.HTTPResp.Timestamp = ms(200), ms(300)
+				innerB := tmplCase(4, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"inner":"tok-in-202"}`, nil))
+				innerB.Name = "inner-b"
+				innerB.HTTPReq.Timestamp, innerB.HTTPResp.Timestamp = ms(230), ms(260)
+
+				o1a := recordedHTTPPostMock("o1a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-101"}`, ms(10))
+				n1a := recordedHTTPPostMock("n1a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-101"}`, ms(40))
+				o2a := recordedHTTPPostMock("o2a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-101"}`, ms(80))
+				o1b := recordedHTTPPostMock("o1b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-202"}`, ms(210))
+				n1b := recordedHTTPPostMock("n1b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-202"}`, ms(240))
+				o2b := recordedHTTPPostMock("o2b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-202"}`, ms(280))
+
+				counts := map[string][]models.MockEntry{
+					"outer-a": {{Name: "n1a"}, {Name: "o2a"}},
+					"inner-a": {{Name: "o1a"}},
+					"outer-b": {{Name: "n1b"}, {Name: "o2b"}},
+					"inner-b": {{Name: "o1b"}},
+				}
+				return buildPlan(t, []*models.TestCase{outerA, innerA, outerB, innerB}, []*models.Mock{o1a, n1a, o2a, o1b, n1b, o2b}, counts, []string{"outer-a"}), "outer-a"
+			},
+			checkPrecondition: func(t *testing.T, op *overlapPlan) {
+				op.ensureWinIndex()
+				op.ensureMockIndex()
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["n1a"])); f != op.winIdxByTest["inner-a"] {
+					t.Fatalf("precondition failed: n1a forcedOwner=%d, want inner-a", f)
+				}
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["o1a"])); f != op.winIdxByTest["outer-a"] {
+					t.Fatalf("precondition failed: o1a forcedOwner=%d, want outer-a", f)
+				}
+			},
+			wantOwned:      []string{},
+			wantConcPrefix: []string{"o1a", "o2a"},
+		},
+		{
+			name: "no_proof_countercase_keeps_file_list",
+			build: func(t *testing.T) (*exactPlan, string) {
+				// Counter-case without any proof: file list [o1a, o2a] remains
+				// Owned ahead of Concurrent n1a.
+				outerA := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"ok":true}`, nil))
+				outerA.Name = "outer-a"
+				outerA.HTTPReq.Timestamp, outerA.HTTPResp.Timestamp = ms(0), ms(100)
+				innerA := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"ok":true}`, nil))
+				innerA.Name = "inner-a"
+				innerA.HTTPReq.Timestamp, innerA.HTTPResp.Timestamp = ms(10), ms(90)
+
+				o1a := recordedHTTPPostMock("o1a", "svc.local", "/orders", `{"op":"seq"}`, `{"v":1}`, ms(30))
+				n1a := recordedHTTPPostMock("n1a", "svc.local", "/orders", `{"op":"seq"}`, `{"v":2}`, ms(40))
+				o2a := recordedHTTPPostMock("o2a", "svc.local", "/orders", `{"op":"seq"}`, `{"v":3}`, ms(80))
+
+				counts := map[string][]models.MockEntry{
+					"outer-a": {{Name: "o1a"}, {Name: "o2a"}},
+					"inner-a": {{Name: "n1a"}},
+				}
+				return buildPlan(t, []*models.TestCase{outerA, innerA}, []*models.Mock{o1a, n1a, o2a}, counts, []string{"outer-a"}), "outer-a"
+			},
+			checkPrecondition: func(t *testing.T, op *overlapPlan) {
+				if op.hasForced {
+					t.Fatalf("precondition failed: expected no forced owners")
+				}
+			},
+			wantOwned:   []string{"o1a", "o2a"},
+			wantConcHas: []string{"n1a"},
+		},
+		{
+			name: "two_groups_in_one_test_only_contradicting_group_drops",
+			build: func(t *testing.T) (*exactPlan, string) {
+				// Group 1 (/orders) contradicts proof (drops out of Owned);
+				// Group 2 (/audit) has no contradiction and ungrouped (/meta)
+				// is ungrouped: both stay in Owned.
+				outerA := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"first":"tok-o1-101","second":"tok-o2-101"}`, nil))
+				outerA.Name = "outer-a"
+				outerA.HTTPReq.Timestamp, outerA.HTTPResp.Timestamp = ms(0), ms(120)
+				innerA := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"inner":"tok-in-101"}`, nil))
+				innerA.Name = "inner-a"
+				innerA.HTTPReq.Timestamp, innerA.HTTPResp.Timestamp = ms(30), ms(70)
+				outerB := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"first":"tok-o1-202","second":"tok-o2-202"}`, nil))
+				outerB.Name = "outer-b"
+				outerB.HTTPReq.Timestamp, outerB.HTTPResp.Timestamp = ms(200), ms(320)
+				innerB := tmplCase(4, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"inner":"tok-in-202"}`, nil))
+				innerB.Name = "inner-b"
+				innerB.HTTPReq.Timestamp, innerB.HTTPResp.Timestamp = ms(230), ms(270)
+
+				// Group 1 (/orders): contradicting
+				o1a := recordedHTTPPostMock("o1a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-101"}`, ms(10))
+				n1a := recordedHTTPPostMock("n1a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-101"}`, ms(40))
+				o2a := recordedHTTPPostMock("o2a", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-101"}`, ms(80))
+				o1b := recordedHTTPPostMock("o1b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-202"}`, ms(210))
+				n1b := recordedHTTPPostMock("n1b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-202"}`, ms(240))
+				o2b := recordedHTTPPostMock("o2b", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-202"}`, ms(280))
+				// Group 2 (/audit): no proof, no contradiction
+				a1a := recordedHTTPPostMock("a1a", "svc.local", "/audit", `{"op":"log"}`, `{"ok":1}`, ms(35))
+				an1a := recordedHTTPPostMock("an1a", "svc.local", "/audit", `{"op":"log"}`, `{"ok":2}`, ms(50))
+				a2a := recordedHTTPPostMock("a2a", "svc.local", "/audit", `{"op":"log"}`, `{"ok":3}`, ms(95))
+				// Ungrouped (/meta): unique shape
+				u1a := recordedHTTPPostMock("u1a", "svc.local", "/meta", `{"op":"meta"}`, `{"ok":4}`, ms(60))
+
+				counts := map[string][]models.MockEntry{
+					"outer-a": {{Name: "n1a"}, {Name: "o2a"}, {Name: "a1a"}, {Name: "u1a"}, {Name: "a2a"}},
+					"outer-b": {{Name: "n1b"}, {Name: "o2b"}},
+				}
+				mocks := []*models.Mock{o1a, a1a, n1a, an1a, u1a, o2a, a2a, o1b, n1b, o2b}
+				return buildPlan(t, []*models.TestCase{outerA, innerA, outerB, innerB}, mocks, counts, []string{"outer-a"}), "outer-a"
+			},
+			checkPrecondition: func(t *testing.T, op *overlapPlan) {
+				op.ensureWinIndex()
+				op.ensureMockIndex()
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["n1a"])); f != op.winIdxByTest["inner-a"] {
+					t.Fatalf("precondition failed: n1a forcedOwner=%d, want inner-a", f)
+				}
+				if f := op.forcedOwnerOf(int(op.mockIdxByName["o1a"])); f != op.winIdxByTest["outer-a"] {
+					t.Fatalf("precondition failed: o1a forcedOwner=%d, want outer-a", f)
+				}
+			},
+			wantOwned:     []string{"a1a", "u1a", "a2a"},
+			wantConcOrder: []string{"o1a", "o2a", "n1a"},
+		},
+		{
+			name: "equal_timestamps_boundary_rule_b_and_same_ts_order",
+			build: func(t *testing.T) (*exactPlan, string) {
+				// Equal timestamps: mock-1 and mock-2 share at == w.start (10ms).
+				// Both are proven to outer-a; file lists only mock-2, so rule
+				// (b) must catch mock-1 at boundary at == w.start and emit
+				// [mock-1, mock-2] in Concurrent.
+				outerA := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"first":"tok-o1-101","second":"tok-o2-101"}`, nil))
+				outerA.Name = "outer-a"
+				outerA.HTTPReq.Timestamp, outerA.HTTPResp.Timestamp = ms(10), ms(100)
+				innerA := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"status":"ok"}`, nil))
+				innerA.Name = "inner-a"
+				innerA.HTTPReq.Timestamp, innerA.HTTPResp.Timestamp = ms(30), ms(60)
+				outerB := tmplCase(3, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"first":"tok-o1-202","second":"tok-o2-202"}`, nil))
+				outerB.Name = "outer-b"
+				outerB.HTTPReq.Timestamp, outerB.HTTPResp.Timestamp = ms(210), ms(300)
+				innerB := tmplCase(4, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"status":"ok"}`, nil))
+				innerB.Name = "inner-b"
+				innerB.HTTPReq.Timestamp, innerB.HTTPResp.Timestamp = ms(230), ms(260)
+
+				o1a := recordedHTTPPostMock("mock-1", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-101"}`, ms(10))
+				o2a := recordedHTTPPostMock("mock-2", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-101"}`, ms(10))
+				n1a := recordedHTTPPostMock("mock-3", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-101"}`, ms(40))
+				o1b := recordedHTTPPostMock("mock-4", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o1-202"}`, ms(210))
+				o2b := recordedHTTPPostMock("mock-5", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-o2-202"}`, ms(210))
+				n1b := recordedHTTPPostMock("mock-6", "svc.local", "/orders", `{"op":"seq"}`, `{"token":"tok-in-202"}`, ms(240))
+
+				counts := map[string][]models.MockEntry{
+					"outer-a": {{Name: "mock-2"}},
+					"outer-b": {{Name: "mock-5"}},
+				}
+				return buildPlan(t, []*models.TestCase{outerA, innerA, outerB, innerB}, []*models.Mock{o1a, o2a, n1a, o1b, o2b, n1b}, counts, []string{"outer-a"}), "outer-a"
+			},
+			wantOwned:      []string{},
+			wantConcPrefix: []string{"mock-1", "mock-2"},
+		},
+		{
+			name: "equal_timestamps_no_proof_owned_preserves_recorded_order",
+			build: func(t *testing.T) (*exactPlan, string) {
+				// Equal timestamps without proof: inner-a starts earlier so
+				// windowOwnershipOf assigns mock-1 and mock-2 (both at 30ms)
+				// to inner-a; outer-a's mappings.yaml lists [mock-2, mock-1],
+				// so ownedServing must sort by canonical recorded index
+				// (mi < mj) and serve [mock-1, mock-2].
+				innerA := tmplCase(1, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"ok":true}`, nil))
+				innerA.Name = "inner-a"
+				innerA.HTTPReq.Timestamp, innerA.HTTPResp.Timestamp = ms(0), ms(60)
+				outerA := tmplCase(2, "127.0.0.1:8080", http.MethodPost, "/order", nil, "", recorded(200, nil, `{"ok":true}`, nil))
+				outerA.Name = "outer-a"
+				outerA.HTTPReq.Timestamp, outerA.HTTPResp.Timestamp = ms(10), ms(100)
+
+				o1a := recordedHTTPPostMock("mock-1", "svc.local", "/orders", `{"op":"seq"}`, `{"v":1}`, ms(30))
+				o2a := recordedHTTPPostMock("mock-2", "svc.local", "/orders", `{"op":"seq"}`, `{"v":2}`, ms(30))
+				n1a := recordedHTTPPostMock("mock-3", "svc.local", "/orders", `{"op":"seq"}`, `{"v":3}`, ms(40))
+
+				counts := map[string][]models.MockEntry{
+					"outer-a": {{Name: "mock-2"}, {Name: "mock-1"}},
+					"inner-a": {{Name: "mock-3"}},
+				}
+				return buildPlan(t, []*models.TestCase{innerA, outerA}, []*models.Mock{o1a, o2a, n1a}, counts, []string{"outer-a"}), "outer-a"
+			},
+			wantOwned:   []string{"mock-1", "mock-2"},
+			wantConcHas: []string{"mock-3"},
+		},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			p, target := row.build(t)
+			if row.checkPrecondition != nil {
+				row.checkPrecondition(t, p.overlap)
+			}
+			gotOwned := p.ownedServing(target)
+			gotConc := p.concurrentServing(target)
+
+			if row.wantOwned != nil && !slices.Equal(gotOwned, row.wantOwned) {
+				t.Fatalf("ownedServing(%s) = %v, want %v (conc=%v)", target, gotOwned, row.wantOwned, gotConc)
+			}
+			if row.wantConcPrefix != nil {
+				if len(gotConc) < len(row.wantConcPrefix) || !slices.Equal(gotConc[:len(row.wantConcPrefix)], row.wantConcPrefix) {
+					t.Fatalf("concurrentServing(%s) = %v, want prefix %v (owned=%v)", target, gotConc, row.wantConcPrefix, gotOwned)
+				}
+			}
+			if len(row.wantConcOrder) > 0 {
+				prev := -1
+				for _, nm := range row.wantConcOrder {
+					idx := slices.Index(gotConc, nm)
+					if idx < 0 {
+						t.Fatalf("concurrentServing(%s) = %v, missing %q (owned=%v)", target, gotConc, nm, gotOwned)
+					}
+					if idx <= prev {
+						t.Fatalf("concurrentServing(%s) = %v, %q at %d should appear after index %d (want order %v)", target, gotConc, nm, idx, prev, row.wantConcOrder)
+					}
+					prev = idx
+				}
+			}
+			for _, nm := range row.wantConcHas {
+				if !slices.Contains(gotConc, nm) {
+					t.Fatalf("concurrentServing(%s) = %v, missing %q", target, gotConc, nm)
+				}
+			}
+			for _, nm := range row.wantConcAbsent {
+				if slices.Contains(gotConc, nm) {
+					t.Fatalf("concurrentServing(%s) = %v, must NOT contain %q", target, gotConc, nm)
+				}
+			}
+		})
+	}
+}

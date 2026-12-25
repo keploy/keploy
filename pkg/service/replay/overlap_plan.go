@@ -1837,20 +1837,23 @@ func (p *exactPlan) ownedServing(name string) []string {
 		return nil
 	}
 	raw := p.owned[name]
-	if len(raw) == 0 {
-		return nil
-	}
 	if p.overlap == nil || !p.overlap.fromWindows {
+		if len(raw) == 0 {
+			return nil
+		}
 		return append([]string(nil), raw...)
 	}
 	op := p.overlap
+	keepList := op.fileKeepOwned[name]
+	if len(raw) == 0 && len(keepList) == 0 {
+		return nil
+	}
 	op.ensureWinIndex()
 	op.ensureMockIndex()
 	wIdx := int32(-1)
 	if wi, ok := op.winIdxByTest[name]; ok {
 		wIdx = wi
 	}
-	keepList := op.fileKeepOwned[name]
 	var out []string
 	var seen map[string]struct{}
 	for _, n := range raw {
@@ -1881,8 +1884,10 @@ func (p *exactPlan) ownedServing(name string) []string {
 			seen[n] = struct{}{}
 			added = true
 		}
-		// Preserve ascending recorded order when windowOwnershipOf placed an
-		// earlier file-listed mock under a narrower unselected partner window.
+		// Preserve canonical ascending recorded order (at, recordedNumber, name)
+		// when windowOwnershipOf placed an earlier file-listed mock under a
+		// narrower or earlier-starting unselected partner window, including
+		// equal-timestamp tie-breaks.
 		if added && len(out) > 1 {
 			sort.SliceStable(out, func(i, j int) bool {
 				mi, oki := op.mockIdxByName[out[i]]
@@ -1890,7 +1895,7 @@ func (p *exactPlan) ownedServing(name string) []string {
 				if !oki || !okj {
 					return false
 				}
-				return op.mocks[mi].at < op.mocks[mj].at
+				return mi < mj
 			})
 		}
 	}
@@ -1899,10 +1904,17 @@ func (p *exactPlan) ownedServing(name string) []string {
 
 // initFileKeepOwned retains file-listed recordings from a source: keploy test
 // mappings.yaml in Owned (unmarked, !Concurrent) for any selected test that
-// overlaps an unselected/ignored neighbour, provided no answer/count proved
-// another owner, no other selected test lists the same recording, and no
-// selected running neighbour competes for that shape group (or ungrouped mock)
-// inside the test's window. All-selected runs stay completely unchanged.
+// overlaps an unselected/ignored neighbour, provided no other selected test
+// lists the same recording, no selected running neighbour competes for that
+// shape group (or ungrouped mock) inside the test's window, and proof does not
+// contradict the file within that shape group:
+//   - rule (a): a listed recording in the shape group is proven to another test
+//   - rule (b): a recording proven to this test lies in its window and is not
+//     listed for this test
+//
+// When a shape group contradicts proof, that group falls back to Concurrent
+// planning while ungrouped recordings, other non-contradicting groups of the
+// same test, and all-selected runs remain unchanged.
 func (op *overlapPlan) initFileKeepOwned(mappingEntries map[string][]models.MockEntry) {
 	if !op.fromWindows || len(mappingEntries) == 0 || len(op.winSelected) == 0 {
 		return
@@ -1965,43 +1977,81 @@ func (op *overlapPlan) initFileKeepOwned(mappingEntries map[string][]models.Mock
 			continue
 		}
 
-		// Per-shape-group check: if any selected running neighbour covers a
-		// recording of shape group gID inside w's window, keep gID in
-		// Concurrent so active selected overlap stays window-planned and never
-		// reverses w's own calls within gID.
-		var groupHasSelComp map[int32]bool
-		if op.hasGroups && len(selOverlapping) > 0 {
-			groupHasSelComp = make(map[int32]bool)
-			for _, e := range entries {
-				mIdx, ok := op.mockIdxByName[e.Name]
-				if !ok || int(mIdx) >= len(op.mockGroup) {
+		// Collect listed mocks and referenced shape groups for w, applying
+		// rule (a) immediately if any listed recording in a shape group is
+		// proven to belong to another test.
+		listedMock := make(map[int32]struct{}, len(entries))
+		var listedGroups map[int32]struct{}
+		var groupBlocked map[int32]bool
+		for _, e := range entries {
+			if e.Name == "" {
+				continue
+			}
+			mIdx, ok := op.mockIdxByName[e.Name]
+			if !ok {
+				continue
+			}
+			listedMock[mIdx] = struct{}{}
+			if op.hasGroups && int(mIdx) < len(op.mockGroup) {
+				if gID := op.mockGroup[mIdx]; gID >= 0 {
+					if listedGroups == nil {
+						listedGroups = make(map[int32]struct{})
+					}
+					listedGroups[gID] = struct{}{}
+					if f := op.forcedOwnerOf(int(mIdx)); f >= 0 && f != int32(wIdx) {
+						if groupBlocked == nil {
+							groupBlocked = make(map[int32]bool)
+						}
+						groupBlocked[gID] = true
+					}
+				}
+			}
+		}
+
+		// Per-shape-group checks for every group listed by w:
+		//   1. Rule (b): any recording of gID inside w's window proven to w
+		//      and absent from w's file list contradicts the file for gID.
+		//   2. Active selected-neighbour competition inside w's window keeps
+		//      gID in Concurrent so window planning stays in control.
+		if len(listedGroups) > 0 && (len(selOverlapping) > 0 || op.hasForced) {
+			for gID := range listedGroups {
+				if groupBlocked[gID] {
 					continue
 				}
-				gID := op.mockGroup[mIdx]
-				if gID < 0 {
-					continue
-				}
-				if _, checked := groupHasSelComp[gID]; checked {
-					continue
-				}
-				comp := false
-				for _, gmIdx := range op.groups[gID].mockIdxs {
+				gm := op.groups[gID].mockIdxs
+				startPos := sort.Search(len(gm), func(i int) bool {
+					return op.mocks[gm[i]].at >= w.start
+				})
+				blocked := false
+				for i := startPos; i < len(gm); i++ {
+					gmIdx := gm[i]
 					at := op.mocks[gmIdx].at
-					if at < w.start || at > w.end {
-						continue
+					if at > w.end {
+						break
+					}
+					if op.hasForced && op.forcedOwnerOf(int(gmIdx)) == int32(wIdx) {
+						if _, listed := listedMock[gmIdx]; !listed {
+							blocked = true
+							break
+						}
 					}
 					for _, su := range selOverlapping {
 						sw := op.wins[su]
 						if sw.start <= at && at <= sw.end {
-							comp = true
+							blocked = true
 							break
 						}
 					}
-					if comp {
+					if blocked {
 						break
 					}
 				}
-				groupHasSelComp[gID] = comp
+				if blocked {
+					if groupBlocked == nil {
+						groupBlocked = make(map[int32]bool)
+					}
+					groupBlocked[gID] = true
+				}
 			}
 		}
 
@@ -2027,7 +2077,7 @@ func (op *overlapPlan) initFileKeepOwned(mappingEntries map[string][]models.Mock
 				continue
 			}
 			if op.hasGroups && int(mIdx) < len(op.mockGroup) && op.mockGroup[mIdx] >= 0 {
-				if groupHasSelComp[op.mockGroup[mIdx]] {
+				if groupBlocked[op.mockGroup[mIdx]] {
 					continue
 				}
 			} else if len(selOverlapping) > 0 {
