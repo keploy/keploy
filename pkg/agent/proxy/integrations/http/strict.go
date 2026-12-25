@@ -346,6 +346,20 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					servedNext, _ = applyDynamicEchoes(h.Logger, servedNext, prevEntry.pairs)
 				}
 				if servedNext != nil {
+					if cs, hasCursor := mockDb.(integrations.MockCursor); hasCursor {
+						if prevEntry.rec != nil && (prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate || prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse) {
+							pk := servedKeyFor(prevEntry.rec, own != nil && own(prevEntry.rec))
+							if cs.MockCursorIndex(pk, 2) == 0 {
+								cs.AdvanceMockCursor(pk, 0, 2)
+							}
+						}
+						if nextUnused.TestModeInfo.Consume == models.ConsumeCursorSaturate || nextUnused.TestModeInfo.Consume == models.ConsumeReuse {
+							nk := servedKeyFor(nextUnused, own != nil && own(nextUnused))
+							if cs.MockCursorIndex(nk, 2) == 0 {
+								cs.AdvanceMockCursor(nk, 0, 2)
+							}
+						}
+					}
 					bindingStore.recordLookalikeAnswer(testStamp, nextUnused.Name, liveKey, hasLiveKey, nextUnused, servedNext, prevEntry.pairs)
 				}
 				return servedNext, nil, false, nil

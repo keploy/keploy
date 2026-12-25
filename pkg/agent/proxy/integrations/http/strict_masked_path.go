@@ -30,9 +30,10 @@ func mockMadeWithPIIMasking(m *models.Mock) bool {
 }
 
 // mockMayHaveMaskedURL reports whether m was recorded with PII masking that
-// may have altered its URL path or query. When keployPIIFields explicitly lists
-// only non-URL fields (for example header.authorization or body.email), the
-// URL was not masked and must not widen route matching.
+// may have altered its URL path or query. Real recorder labels use the form
+// "<kind>: <place>" (for example "phone: request.url" or
+// "email: request.header.X"), so this fails open (returns true) unless every
+// listed entry is a known non-URL location.
 func mockMayHaveMaskedURL(m *models.Mock) bool {
 	if !mockMadeWithPIIMasking(m) {
 		return false
@@ -41,16 +42,34 @@ func mockMayHaveMaskedURL(m *models.Mock) bool {
 	if fields == "" {
 		return true
 	}
+	sawEntry := false
 	for _, part := range strings.Split(fields, ",") {
 		f := strings.ToLower(strings.TrimSpace(part))
 		if f == "" {
 			continue
 		}
-		if strings.HasPrefix(f, "url") || strings.HasPrefix(f, "path") || strings.HasPrefix(f, "query") {
+		sawEntry = true
+		if strings.Contains(f, "...") || strings.Contains(f, "\u2026") || strings.Contains(f, "and more") {
+			return true
+		}
+		if idx := strings.IndexByte(f, ':'); idx >= 0 {
+			f = strings.TrimSpace(f[idx+1:])
+		}
+		if !isKnownNonURLPIIField(f) {
 			return true
 		}
 	}
-	return false
+	return !sawEntry
+}
+
+func isKnownNonURLPIIField(f string) bool {
+	return f == "request.header" || strings.HasPrefix(f, "request.header.") ||
+		f == "request.body" || strings.HasPrefix(f, "request.body.") ||
+		f == "request.form" || strings.HasPrefix(f, "request.form.") ||
+		f == "response" || strings.HasPrefix(f, "response.") ||
+		f == "header" || strings.HasPrefix(f, "header.") ||
+		f == "body" || strings.HasPrefix(f, "body.") ||
+		f == "resp" || strings.HasPrefix(f, "resp.")
 }
 
 // strictMaskedPathUniqueFits runs ONLY after the strict pass finds zero fits

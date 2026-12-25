@@ -3870,9 +3870,16 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		mStartupTok2.TestModeInfo.LifetimeDerived = true
 		mStartupTok2.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
 
+		mStartupTok3 := makeDynHTTPMock("startup-oauth-3", http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
+			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_recorded_11111111", `{"access_token":"tok-3"}`, t1Start.Add(-3*time.Second))
+		mStartupTok3.TestModeInfo.Lifetime = models.LifetimeSession
+		mStartupTok3.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		mStartupTok3.TestModeInfo.LifetimeDerived = true
+		mStartupTok3.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+
 		mm := NewMockManager(nil, nil, zap.NewNop())
 		mm.SetExactMatching(true)
-		mm.SetMocksWithWindow([]*models.Mock{mPut, mList, mInv, mBodyURL, mUserNum}, []*models.Mock{mStartupTok, mStartupTok2}, t1Start, t1End)
+		mm.SetMocksWithWindow([]*models.Mock{mPut, mList, mInv, mBodyURL, mUserNum}, []*models.Mock{mStartupTok, mStartupTok2, mStartupTok3}, t1Start, t1End)
 		defer mm.Close()
 
 		// 1) YYYY/MM/DD path folder + fresh UUID filename.
@@ -3895,8 +3902,8 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/v1/users/25", "", "", nil)); st == http.StatusOK {
 			t.Fatalf("plain numeric path /v1/users/25 must stay refused, got 200 body=%q", b)
 		}
-		// 6) Reusable startup OAuth token POST with changed client_secret: two
-		//    recordings advance 1 -> 2 before repeating 2 cleanly.
+		// 6) Reusable startup OAuth token POST with changed client_secret: three
+		//    recordings advance 1 -> 2 -> 3 before repeating 3 cleanly.
 		liveTokReq := makeRawReq(http.MethodPost, "auth.local", "/oauth/token", "application/x-www-form-urlencoded",
 			"grant_type=client_credentials&client_id=svc-a&client_secret=sec_live_99999999", nil)
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-1"}` {
@@ -3905,8 +3912,40 @@ func TestStrictHTTP_RealMockManagerCachesWindowSwitchAndClaimRefusal(t *testing.
 		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-2"}` {
 			t.Fatalf("startup token POST #2 must advance to unused tok-2: status=%d body=%q", st, b)
 		}
-		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-2"}` {
-			t.Fatalf("startup token POST #3 must repeat tok-2 cleanly: status=%d body=%q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-3"}` {
+			t.Fatalf("startup token POST #3 must advance to unused tok-3: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mm, liveTokReq); st != http.StatusOK || b != `{"access_token":"tok-3"}` {
+			t.Fatalf("startup token POST #4 must repeat tok-3 cleanly: status=%d body=%q", st, b)
+		}
+
+		// 8) Real recorder PII field labels ("<kind>: <place>"):
+		//    URL/query labels serve masked numbers; header/body-only labels never widen routes.
+		mPIIURL := makeDynHTTPMock("pii-real-url", http.MethodGet, "pii.local", "/orders/9876543210", "", "", `{"order":"ok"}`, t1Start.Add(6*time.Millisecond))
+		mPIIURL.Spec.Metadata = map[string]string{"keployPII": "v1:1", "keployPIIFields": "phone: request.url"}
+		mPIIQuery := makeDynHTTPMock("pii-real-query", http.MethodGet, "pii.local", "/lookup?mobile=9876543210", "", "", `{"mobile":"ok"}`, t1Start.Add(7*time.Millisecond))
+		mPIIQuery.Spec.Metadata = map[string]string{"keployPII": "v1:1", "keployPIIFields": "phone: request.query.mobile"}
+		mPIIHdr := makeDynHTTPMock("pii-real-hdr", http.MethodGet, "pii.local", "/v1/cfg-h", "", "", `{"hdr":"ok"}`, t1Start.Add(8*time.Millisecond))
+		mPIIHdr.Spec.Metadata = map[string]string{"keployPII": "v1:1", "keployPIIFields": "email: request.header.X"}
+		mPIIBody := makeDynHTTPMock("pii-real-body", http.MethodPost, "pii.local", "/v1/cfg-b", "application/json", `{"email":"masked@example.com"}`, `{"body":"ok"}`, t1Start.Add(9*time.Millisecond))
+		mPIIBody.Spec.Metadata = map[string]string{"keployPII": "v1:1", "keployPIIFields": "email: request.body.email"}
+		mmPII := NewMockManager(nil, nil, zap.NewNop())
+		mmPII.SetExactMatching(true)
+		mmPII.SetFilteredMocks([]*models.Mock{mPIIURL, mPIIQuery, mPIIHdr, mPIIBody})
+		mmPII.SetCurrentTestWindow(t1Start, t1End)
+		defer mmPII.Close()
+
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmPII, makeRawReq(http.MethodGet, "pii.local", "/orders/9123456780", "", "", nil)); st != http.StatusOK || b != `{"order":"ok"}` {
+			t.Fatalf("real label 'phone: request.url' must serve masked path number: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmPII, makeRawReq(http.MethodGet, "pii.local", "/lookup?mobile=9123456780", "", "", nil)); st != http.StatusOK || b != `{"mobile":"ok"}` {
+			t.Fatalf("real label 'phone: request.query.mobile' must serve masked query number: status=%d body=%q", st, b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmPII, makeRawReq(http.MethodGet, "pii.local", "/v1/other-h", "", "", nil)); st == http.StatusOK {
+			t.Fatalf("real label 'email: request.header.X' must not widen URL path, got 200 body=%q", b)
+		}
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmPII, makeRawReq(http.MethodPost, "pii.local", "/v1/other-b", "application/json", `{"email":"masked@example.com"}`, nil)); st == http.StatusOK {
+			t.Fatalf("real label 'email: request.body.email' must not widen URL path, got 200 body=%q", b)
 		}
 
 		// 7) X-Amz-Copy-Source dated folder (/2026/12/24/ -> /2026/12/25/).

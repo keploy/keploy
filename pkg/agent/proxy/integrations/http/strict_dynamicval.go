@@ -392,7 +392,7 @@ func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, o
 			if m.Name == prevRec.Name {
 				continue
 			}
-			if hasCursor && m.TestModeInfo.Consume == models.ConsumeCursorSaturate && cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) > 0 {
+			if hasCursor && (m.TestModeInfo.Consume == models.ConsumeCursorSaturate || m.TestModeInfo.Consume == models.ConsumeReuse) && cs.MockCursorIndex(servedKeyFor(m, own != nil && own(m)), 2) > 0 {
 				continue
 			}
 		}
@@ -452,7 +452,7 @@ func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, o
 		if m == nil || hasVariables(m) || integrations.InBackground(mockDb, m.Name) {
 			continue
 		}
-		if own != nil && !own(m) {
+		if prevOwned && own != nil && !own(m) {
 			continue
 		}
 		checkMock(m)
@@ -462,7 +462,7 @@ func selectNextUnusedLiveRepeatMock(prevRec *models.Mock, pool []*models.Mock, o
 			if cm == nil || hasVariables(cm) {
 				continue
 			}
-			if own != nil && !own(cm) {
+			if prevOwned && own != nil && !own(cm) {
 				continue
 			}
 			checkMock(cm)
