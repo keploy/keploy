@@ -1670,6 +1670,12 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					continue
 				}
 				if served != nil {
+					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
+						if skE := h.shrinkingStrict.lookup(sk); skE != nil && input.url != nil {
+							pk, _ := skE.dynIx.exactPathBucket(input.method, input.url.Path, strict)
+							skE.markConsumedForMethod(pk, served, nil, input.method, mockSpentOf(mockDb))
+						}
+					}
 					return true, served, nil, nil
 				}
 				if !envActive && !outsideTest && !hasOTPool && !h.verifying() && !isDryMatch(ctx) && !reread {
@@ -1993,7 +1999,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			}
 			var skEntry *shrinkingStrictEntry
 			if exactMatch && !fallbackOnly && !openOnly && !refusedOnly && !exactGiant && !outsideTest && !hasOTPool && !envActive && !h.verifying() && !isDryMatch(matchCtx) &&
-				!integrations.ExactServing(mockDb) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 64 {
+				!integrations.ExactServing(mockDb) && !integrations.S12Background(mockDb) && len(comparedPool) == len(unfilteredMocks) && len(unfilteredMocks) > 16 {
 				if consumed, oneView := integrations.ConsumedInCallView(mockDb); !oneView || len(consumed) == 0 {
 					if sk, okSK := shrinkingStrictKeyFor(base, strict); okSK {
 						skEntry = h.shrinkingStrict.lookup(sk)
@@ -2013,9 +2019,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 			}
 			served, diag, retry, err := h.strictServeKnown(matchCtx, input, unfilteredMocks, comparedPool, mockDb, strict, statefulMocks, knownNoFits, knownNoConsumed, !fallbackOnly && !isDryMatch(matchCtx))
-			if served != nil && skEntry != nil && input.url != nil && input.method != http.MethodGet && input.method != http.MethodHead {
-				pk, _ := skEntry.dynIx.exactPathBucket(input.method, input.url.Path, strict)
-				skEntry.markConsumed(pk, served, own, mockSpentOf(mockDb))
+			if served != nil && skEntry != nil && input.url != nil {
+				pk := ""
+				if served.Spec.HTTPReq != nil {
+					rp, _ := recordedStrictURL(served)
+					pk, _ = skEntry.dynIx.exactPathBucket(string(served.Spec.HTTPReq.Method), rp, strict)
+				}
+				skEntry.markConsumedForMethod(pk, served, own, input.method, mockSpentOf(mockDb))
 			}
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
