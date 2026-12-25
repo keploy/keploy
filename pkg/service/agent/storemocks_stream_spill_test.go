@@ -39,56 +39,97 @@ func encodeBatchMocks(t *testing.T, mocks []*models.Mock) *gob.Decoder {
 }
 
 func TestStoreMocksStream_LaxHTTPSpillsInPlaceAndHydrates(t *testing.T) {
-	t.Setenv("TMPDIR", t.TempDir())
-	a := strictAgent(true)
-
 	base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	body := strings.Repeat(`{"items":[1,2,3,4],"ok":true}`, 2048) // ~58 KiB
-	filtered := make([]*models.Mock, 16)
-	for i := range filtered {
-		ts := base.Add(time.Duration(i) * time.Millisecond)
-		filtered[i] = &models.Mock{
-			Name: fmt.Sprintf("stream-http-%02d", i),
-			Kind: models.HTTP,
-			Spec: models.MockSpec{
-				Metadata:         map[string]string{"type": "mocks"},
-				HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://svc/items/%d", i), ProtoMajor: 1, ProtoMinor: 1},
-				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: fmt.Sprintf("%02d:%s", i, body)},
-				ReqTimestampMock: ts,
-				ResTimestampMock: ts.Add(time.Millisecond),
-			},
+	makeLegacyHTTPMocks := func(n int) []*models.Mock {
+		filtered := make([]*models.Mock, n)
+		for i := range filtered {
+			ts := base.Add(time.Duration(i) * time.Millisecond)
+			filtered[i] = &models.Mock{
+				Name: fmt.Sprintf("stream-http-%02d", i),
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					// Legacy pre-v3.6.128 recording without stated lifetime (LifetimeSession -> EligibleForDisk=false).
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://svc/items/%d", i), ProtoMajor: 1, ProtoMinor: 1},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: fmt.Sprintf("%02d:%s", i, body)},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
 		}
+		return filtered
 	}
 
-	raw := encodeStreamBody(t, filtered, nil)
-	dec := gob.NewDecoder(bytes.NewReader(raw))
-	var hdr models.MockStreamHeader
-	require.NoError(t, dec.Decode(&hdr))
-	require.NoError(t, a.StoreMocksStream(context.Background(), hdr, dec))
+	t.Run("shipped strict mode on unbounded host keeps legacy HTTP answers in RAM", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", "")
+		t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "")
+		prevLimit := debug.SetMemoryLimit(-1)
+		debug.SetMemoryLimit(1<<63 - 1)
+		t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
 
-	storedIface, ok := a.clientMocks.Load(uint64(0))
-	require.True(t, ok)
-	storage := storedIface.(*ClientMockStorage)
-	defer func() {
-		if storage.diskMocks != nil {
-			_ = storage.diskMocks.Close()
+		a := strictAgent(true)
+		filtered := makeLegacyHTTPMocks(16)
+		raw := encodeStreamBody(t, filtered, nil)
+		dec := gob.NewDecoder(bytes.NewReader(raw))
+		var hdr models.MockStreamHeader
+		require.NoError(t, dec.Decode(&hdr))
+		require.NoError(t, a.StoreMocksStream(context.Background(), hdr, dec))
+
+		storedIface, ok := a.clientMocks.Load(uint64(0))
+		require.True(t, ok)
+		storage := storedIface.(*ClientMockStorage)
+		defer func() {
+			if storage.diskMocks != nil {
+				_ = storage.diskMocks.Close()
+			}
+		}()
+
+		require.Equal(t, 0, storage.diskMocks.SpilledResponses(),
+			"shipped strict mode must NOT eagerly park legacy session HTTP answers on an unbounded host")
+		require.Len(t, storage.filtered, 16)
+		for i, m := range storage.filtered {
+			require.NotNil(t, m.Spec.HTTPResp, "legacy mock %d must remain resident on unbounded host", i)
+			require.False(t, m.HasSpilledResponse())
 		}
-	}()
+	})
 
-	require.NotNil(t, storage.diskMocks)
-	require.Equal(t, 16, storage.diskMocks.SpilledResponses(),
-		"all 16 lax-mode HTTP filtered mocks must spill responses in place")
-	require.Len(t, storage.filtered, 16)
+	t.Run("shipped strict mode with explicit budget parks legacy HTTP answers and hydrates cleanly", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "512KiB") // trigger = 256 KiB < 16*58 KiB
+		a := strictAgent(true)
+		filtered := makeLegacyHTTPMocks(16)
+		raw := encodeStreamBody(t, filtered, nil)
+		dec := gob.NewDecoder(bytes.NewReader(raw))
+		var hdr models.MockStreamHeader
+		require.NoError(t, dec.Decode(&hdr))
+		require.NoError(t, a.StoreMocksStream(context.Background(), hdr, dec))
 
-	for i, m := range storage.filtered {
-		require.Nil(t, m.Spec.HTTPResp, "stored mock %d must remain parked without resident HTTPResp", i)
-		require.True(t, m.HasSpilledResponse())
-		cp := m.ShallowCopy()
-		require.NoError(t, cp.HydrateResponse())
-		require.NotNil(t, cp.Spec.HTTPResp)
-		require.Equal(t, fmt.Sprintf("%02d:%s", i, body), cp.Spec.HTTPResp.Body)
-		require.Nil(t, m.Spec.HTTPResp, "hydrating copy must not mutate stored mock")
-	}
+		storedIface, ok := a.clientMocks.Load(uint64(0))
+		require.True(t, ok)
+		storage := storedIface.(*ClientMockStorage)
+		defer func() {
+			if storage.diskMocks != nil {
+				_ = storage.diskMocks.Close()
+			}
+		}()
+
+		require.NotNil(t, storage.diskMocks)
+		require.Equal(t, 16, storage.diskMocks.SpilledResponses(),
+			"all 16 legacy HTTP mocks must spill once trigger passes under explicit budget")
+		require.Len(t, storage.filtered, 16)
+
+		for i, m := range storage.filtered {
+			require.Nil(t, m.Spec.HTTPResp, "stored mock %d must remain parked without resident HTTPResp", i)
+			require.True(t, m.HasSpilledResponse())
+			cp := m.ShallowCopy()
+			require.NoError(t, cp.HydrateResponse())
+			require.NotNil(t, cp.Spec.HTTPResp)
+			require.Equal(t, fmt.Sprintf("%02d:%s", i, body), cp.Spec.HTTPResp.Body)
+			require.Nil(t, m.Spec.HTTPResp, "hydrating copy must not mutate stored mock")
+		}
+	})
 }
 
 func TestStoreMocksStream_UnwritableTmpOverBudgetFailsFast(t *testing.T) {
@@ -225,11 +266,15 @@ func TestStoreMocksBatch_LaxModeSpillCleanupTTLRefreshAndConcurrentReuse(t *test
 		require.Nil(t, parked.Spec.HTTPResp, "repeated concurrent serving must keep stored mock unhydrated")
 		require.True(t, parked.HasSpilledResponse())
 
-		// Replacing committed storage with a new StoreMocks closes old DiskMocks.
+		// Replacing committed storage with a new StoreMocks retires the old
+		// DiskMocks until the next UpdateMockParams or graceful shutdown so
+		// in-flight background serves on set 1 do not fail with "store closed".
 		id2, err := a.BeginStoreMocks(context.Background(), models.StoreMocksBeginReq{FilteredCount: 0})
 		require.NoError(t, err)
 		require.NoError(t, a.CommitStoreMocks(context.Background(), id2))
-		require.Error(t, parked.ShallowCopy().HydrateResponse(), "replaced DiskMocks must be closed")
+		require.NoError(t, parked.ShallowCopy().HydrateResponse(), "retired DiskMocks stays open until pool swap or shutdown")
+		a.closeAllRetiredDisks()
+		require.Error(t, parked.ShallowCopy().HydrateResponse(), "retired DiskMocks must be closed on shutdown")
 
 		entries, err := os.ReadDir(tmpDir)
 		require.NoError(t, err)
@@ -239,6 +284,7 @@ func TestStoreMocksBatch_LaxModeSpillCleanupTTLRefreshAndConcurrentReuse(t *test
 	t.Run("AbortStoreMocks and TTL expiry close DiskMocks and leave zero temp files", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		t.Setenv("TMPDIR", tmpDir)
+		t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "64KiB")
 
 		a := strictAgent(true)
 		a.stagingTTL = 250 * time.Millisecond
@@ -953,41 +999,58 @@ func TestStoreMocks_UnlimitedHostNever507s(t *testing.T) {
 			}},
 		},
 	}
+	unboundedBudget := hardResidentBudgetBytes(unbounded)
 	for i := 0; i < 3000; i++ { // ~192 MiB > old 153.6 MiB default-1GiB ceiling
-		require.NoError(t, checkResidentMockBudget(&resident, hardResidentBudgetBytes(unbounded), big, nil))
+		require.NoError(t, checkResidentMockBudget(&resident, &unboundedBudget, big, nil))
 	}
 	require.Greater(t, resident, int64(160<<20))
 
-	// Bounded host without an explicit KEPLOY_MOCK_RESIDENT_BUDGET override
-	// decouples the hard HTTP 507 ceiling (95% of effective GOMEMLIMIT when no
-	// container limit is set) from the 30% cache-sizing budget used to trigger
-	// lazy spilling, so workloads below 95% pass just like main while
-	// OOM-imminent corpora (>95%) still fail fast with HTTP 507.
-	bounded := proxyPkg.MockMemoryBudget{
-		BudgetBytes: 3 << 20,
-		LimitBytes:  10 << 20,
-		Source:      "gomemlimit(30%)",
-		Bounded:     true,
+	// GOMEMLIMIT without a container memory limit MUST never refuse with HTTP 507
+	// because GOMEMLIMIT is a soft GC target and main replays with extra GC.
+	goMemOnly := proxyPkg.MockMemoryBudget{
+		BudgetBytes:     3 << 20,
+		LimitBytes:      10 << 20,
+		GoMemLimitBytes: 10 << 20,
+		ContainerBytes:  0,
+		Source:          "gomemlimit(30%)",
+		Bounded:         true,
 	}
-	wantOOMCeiling := (int64(10<<20) * 95) / 100
+	require.Equal(t, int64(0), hardResidentBudgetBytes(goMemOnly),
+		"GOMEMLIMIT alone without a container limit must never impose a hard 507 ceiling")
+
+	// Bounded container enforces max(90%, limit - 256 MiB) and names
+	// KEPLOY_MEMORY_LIMIT_BYTES in the refusal error. Pin KEPLOY_MEMORY_LIMIT_BYTES
+	// to the synthetic 10 MiB container so a larger host cgroup does not override
+	// the live re-read right before 507 refusal.
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(10<<20))
+	bounded := proxyPkg.MockMemoryBudget{
+		BudgetBytes:    3 << 20,
+		LimitBytes:     7 << 20,
+		ContainerBytes: 10 << 20,
+		Source:         "cgroup-v2(30%)",
+		Bounded:        true,
+	}
+	wantOOMCeiling := (int64(10<<20) * 90) / 100
 	require.Equal(t, wantOOMCeiling, hardResidentBudgetBytes(bounded))
-	// 5 MiB of non-spillable MySQL mocks (> 3 MiB 30% cache budget, < 9.5 MiB 95% ceiling)
+	// 5 MiB of non-spillable MySQL mocks (> 3 MiB 30% cache budget, < 9 MiB 90% ceiling)
 	// MUST pass (no regression vs main).
 	var resMid int64
+	midBudget := hardResidentBudgetBytes(bounded)
 	for i := 0; i < 80; i++ {
-		require.NoError(t, checkResidentMockBudget(&resMid, hardResidentBudgetBytes(bounded), big, nil))
+		require.NoError(t, checkResidentMockBudget(&resMid, &midBudget, big, nil))
 	}
-	// Exceeding the 95% OOM ceiling MUST fail fast with ErrStoreMocksSpillBudgetExceeded.
+	// Exceeding the 90% OOM ceiling MUST fail fast with ErrStoreMocksSpillBudgetExceeded.
 	var resBounded int64
+	boundedBudget := hardResidentBudgetBytes(bounded)
 	var bErr error
 	for i := 0; i < 200; i++ {
-		if err := checkResidentMockBudget(&resBounded, hardResidentBudgetBytes(bounded), big, nil); err != nil {
+		if err := checkResidentMockBudget(&resBounded, &boundedBudget, big, nil); err != nil {
 			bErr = err
 			break
 		}
 	}
 	require.ErrorIs(t, bErr, ErrStoreMocksSpillBudgetExceeded)
-	require.Contains(t, bErr.Error(), "container")
+	require.Contains(t, bErr.Error(), "KEPLOY_MEMORY_LIMIT_BYTES")
 
 	// Explicit KEPLOY_MOCK_RESIDENT_BUDGET keeps its old cache-only meaning:
 	// it never imposes a hard 507 ceiling on an unbounded host and never lowers
@@ -1484,4 +1547,189 @@ func TestStoreMocks_AutomaticContainerTwoStageLaxSpill(t *testing.T) {
 		require.Nil(t, st.storage.filtered[0].Spec.HTTPResp)
 		require.Zero(t, st.laxResidentRespBytes)
 	})
+}
+
+// TestStoreMocks_ShippedStrictModeMatchesTwoStageTriggerForLegacyHTTP verifies
+// that in shipped default mode (strictMockWindow: true) with an already-open
+// strict disk store, legacy pre-v3.6.128 HTTP recordings (EligibleForDisk=false)
+// follow the exact same LaxSpillTriggerBytes and two-stage spill rules as lax
+// mode instead of parking eagerly from the first mock.
+func TestStoreMocks_ShippedStrictModeMatchesTwoStageTriggerForLegacyHTTP(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	a := strictAgent(true)
+
+	d, err := proxyPkg.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+	require.NoError(t, err)
+	defer func() { _ = d.Close() }()
+
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	body := strings.Repeat("S", 64*1024)
+	makeLegacy := func(i int) *models.Mock {
+		ts := base.Add(time.Duration(i) * time.Millisecond)
+		m := &models.Mock{
+			Name: fmt.Sprintf("strict-legacy-%02d", i),
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://svc/legacy/%d", i), ProtoMajor: 1, ProtoMinor: 1},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+		m.DeriveLifetime()
+		require.False(t, proxyPkg.EligibleForDisk(m))
+		return m
+	}
+
+	// 2 MiB container + 1.8 MiB GOMEMLIMIT => trigger = 1 MiB (16 * 64 KiB).
+	st := mockIngestState{
+		storage:           &ClientMockStorage{diskMocks: d},
+		disk:              d,
+		strictDisk:        true,
+		diskInitAttempted: true,
+		resBudget: proxyPkg.MockMemoryBudget{
+			ContainerBytes:  2 << 20,
+			GoMemLimitBytes: 1800 << 10,
+			BudgetBytes:     540 << 10,
+			Bounded:         true,
+		},
+		resBudgetBytes: 1800 << 10,
+	}
+
+	// First 12 legacy mocks (~768 KiB < 1 MiB trigger) stay 100% in RAM even
+	// though strict st.disk is already open!
+	for i := 0; i < 12; i++ {
+		require.NoError(t, a.routeAndBoundMock(&st, makeLegacy(i), true))
+	}
+	require.NoError(t, a.flushPendingSpills(&st))
+	require.Equal(t, 0, d.SpilledResponses(), "shipped strict mode must not park legacy answers below trigger")
+	for i := 0; i < 12; i++ {
+		require.NotNil(t, st.storage.filtered[i].Spec.HTTPResp)
+	}
+
+	// 6 more legacy mocks cross the 1 MiB trigger -> Stage 1 parks only the
+	// overflow mocks while keeping the initial 1 MiB resident.
+	for i := 12; i < 18; i++ {
+		require.NoError(t, a.routeAndBoundMock(&st, makeLegacy(i), true))
+	}
+	require.NoError(t, a.flushPendingSpills(&st))
+	require.Greater(t, d.SpilledResponses(), 0)
+	require.Less(t, d.SpilledResponses(), 18)
+	require.NotNil(t, st.storage.filtered[0].Spec.HTTPResp)
+	require.Nil(t, st.storage.filtered[17].Spec.HTTPResp)
+}
+
+// TestStoreMocks_ReReadsRaisedContainerLimitBeforeRefusing507 verifies that
+// when the live container limit (KEPLOY_MEMORY_LIMIT_BYTES) is raised in place
+// above the stale budget cached at session begin, checkResidentMockBudget
+// re-reads it before refusing with HTTP 507.
+func TestStoreMocks_ReReadsRaisedContainerLimitBeforeRefusing507(t *testing.T) {
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(16<<20))
+	var resident int64 = 9 << 20
+	big := &models.Mock{
+		Name: "resized-pod-mysql",
+		Kind: models.MySQL,
+		Spec: models.MockSpec{
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Message: &mysql.TextResultSet{
+						ColumnCount: 1,
+						Rows: []*mysql.TextRow{{
+							Values: []mysql.ColumnEntry{{Name: "v", Value: strings.Repeat("R", 2<<20)}},
+						}},
+					},
+				},
+			}},
+		},
+	}
+	// Stale ceiling from an earlier 10 MiB limit (9 MiB), but live limit is now
+	// 16 MiB (90% = 14.4 MiB) -> 11 MiB MUST succeed without 507 and update the
+	// caller's cached budget in place.
+	budget := int64(9 << 20)
+	require.NoError(t, checkResidentMockBudget(&resident, &budget, big, nil))
+	require.Equal(t, (int64(16<<20)*90)/100, budget)
+}
+
+// TestFinalizeClientMocks_DefersClosingSupersededStoreUntilNextFilterUpdate
+// verifies that storing set 2 keeps set 1's on-disk store open until set 2's
+// first UpdateMockParams replaces the proxy pool, so a kept-alive app polling
+// between sets never fails with "disk mocks: store closed".
+func TestFinalizeClientMocks_DefersClosingSupersededStoreUntilNextFilterUpdate(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("KEPLOY_MOCK_RESIDENT_BUDGET", "128KiB")
+	a := strictAgent(true)
+	mm := proxyPkg.NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	a.Proxy = &nonRetainingWindowedProxy{mm: mm}
+
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	body1 := strings.Repeat("1", 96*1024)
+	body2 := strings.Repeat("2", 96*1024)
+	makeSet := func(prefix, body string) []*models.Mock {
+		out := make([]*models.Mock, 4)
+		for i := range out {
+			ts := base.Add(time.Duration(i) * time.Millisecond)
+			out[i] = &models.Mock{
+				Name: fmt.Sprintf("%s-%d", prefix, i),
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					HTTPReq:          &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("http://svc/%s/%d", prefix, i), ProtoMajor: 1, ProtoMinor: 1},
+					HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: body},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
+		}
+		return out
+	}
+
+	raw1 := encodeStreamBody(t, makeSet("set1", body1), nil)
+	dec1 := gob.NewDecoder(bytes.NewReader(raw1))
+	var hdr1 models.MockStreamHeader
+	require.NoError(t, dec1.Decode(&hdr1))
+	require.NoError(t, a.StoreMocksStream(context.Background(), hdr1, dec1))
+	st1 := func() *ClientMockStorage {
+		v, ok := a.clientMocks.Load(uint64(0))
+		require.True(t, ok)
+		return v.(*ClientMockStorage)
+	}()
+	require.NotEmpty(t, st1.filtered)
+	set1Parked := st1.filtered[len(st1.filtered)-1]
+	require.True(t, set1Parked.HasSpilledResponse())
+
+	// Store set 2: set 1's store must remain open until set 2's first filter update.
+	raw2 := encodeStreamBody(t, makeSet("set2", body2), nil)
+	dec2 := gob.NewDecoder(bytes.NewReader(raw2))
+	var hdr2 models.MockStreamHeader
+	require.NoError(t, dec2.Decode(&hdr2))
+	require.NoError(t, a.StoreMocksStream(context.Background(), hdr2, dec2))
+	st2 := func() *ClientMockStorage {
+		v, ok := a.clientMocks.Load(uint64(0))
+		require.True(t, ok)
+		return v.(*ClientMockStorage)
+	}()
+	defer func() {
+		if st2.diskMocks != nil {
+			_ = st2.diskMocks.Close()
+		}
+		a.closeAllRetiredDisks()
+	}()
+
+	// Before UpdateMockParams for set 2, a background call reading set 1's parked
+	// answer MUST still hydrate cleanly (no "store closed").
+	cpBefore := set1Parked.ShallowCopy()
+	require.NoError(t, cpBefore.HydrateResponse())
+	require.NotNil(t, cpBefore.Spec.HTTPResp)
+	require.Equal(t, body1, cpBefore.Spec.HTTPResp.Body)
+
+	// After set 2's first UpdateMockParams replaces the proxy pool, set 1's
+	// retired store MUST be closed cleanly (no FD leak).
+	require.NoError(t, a.UpdateMockParams(context.Background(), models.MockFilterParams{
+		AfterTime:  base.Add(-time.Second),
+		BeforeTime: base.Add(time.Minute),
+	}))
+	cpAfter := set1Parked.ShallowCopy()
+	require.ErrorContains(t, cpAfter.HydrateResponse(), "store closed")
 }

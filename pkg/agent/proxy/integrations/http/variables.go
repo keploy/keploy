@@ -1832,6 +1832,7 @@ func (h *HTTP) renderAnswers(served *models.Mock, hit *varHit, table *variables.
 	rc.Body = body
 	rc.Header = header
 	out.Spec.HTTPResp = &rc
+	out.ClearSpilledOrigin()
 	// A digest header a variable set holds the variable's value, which the
 	// serializer must not recompute over the body.
 	if trimmed := bodydigest.Without(note, changed); trimmed != note {

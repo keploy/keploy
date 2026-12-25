@@ -126,7 +126,13 @@ type Agent struct {
 	stagedUnf     stagedUnfilteredState
 	stagedStartup stagedStartupState
 	pass2Win      pass2WindowState
-	Ip            string
+	// retiredDisksMu holds the superseded set's on-disk stores open until the
+	// first filter update of the newly published storage swaps the proxy's pool,
+	// so a kept-alive app polling between sets never hits "store closed".
+	retiredDisksMu      sync.Mutex
+	retiredDisks        []*proxyPkg.DiskMocks
+	retiredForStorageID uint64
+	Ip                  string
 
 	// stagingMu guards active staged batched storemocks uploads (storemocks_staged.go).
 	stagingMu              sync.Mutex
@@ -431,6 +437,7 @@ func (a *Agent) Setup(ctx context.Context, startCh chan int) error {
 	tearDown := func() error {
 		stop()
 		a.closeAllStaging()
+		a.closeAllRetiredDisks()
 		a.logger.Debug("waiting for the agent's teardown before Setup returns")
 		return errGrp.Wait()
 	}
@@ -611,6 +618,7 @@ func (a *Agent) SetGracefulShutdown(ctx context.Context) error {
 				st.metrics.emitSummaryOnce(a.logger, st)
 			}
 		}
+		a.closeAllRetiredDisks()
 	}
 
 	// The recorder (k8s-proxy / keploy CLI) closes its /agent/incoming
@@ -1551,7 +1559,7 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 		if m != nil {
 			m.DeriveLifetime()
 			mocknoise.MaterializeCorrelations(a.logger, m)
-			if err := checkResidentMockBudget(&residentBytes, hardBudget, m, nil); err != nil {
+			if err := checkResidentMockBudget(&residentBytes, &hardBudget, m, nil); err != nil {
 				return err
 			}
 		}
@@ -1566,7 +1574,7 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 			if isUnfilteredModeSensitive(m) {
 				storage.unfilteredModeSensitive = true
 			}
-			if err := checkResidentMockBudget(&residentBytes, hardBudget, m, nil); err != nil {
+			if err := checkResidentMockBudget(&residentBytes, &hardBudget, m, nil); err != nil {
 				return err
 			}
 		}
@@ -1585,6 +1593,52 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 	return nil
 }
 
+func (a *Agent) retireSupersededDisks(newStorageID uint64, disks ...*proxyPkg.DiskMocks) {
+	var next []*proxyPkg.DiskMocks
+	for _, d := range disks {
+		if d != nil {
+			next = append(next, d)
+		}
+	}
+	if len(next) == 0 {
+		return
+	}
+	a.retiredDisksMu.Lock()
+	a.retiredDisks = append(a.retiredDisks, next...)
+	if newStorageID > a.retiredForStorageID {
+		a.retiredForStorageID = newStorageID
+	}
+	a.retiredDisksMu.Unlock()
+}
+
+func (a *Agent) closeRetiredDisksForStorage(activeStorageID uint64) {
+	if activeStorageID == 0 {
+		return
+	}
+	a.retiredDisksMu.Lock()
+	var toClose []*proxyPkg.DiskMocks
+	if len(a.retiredDisks) > 0 && activeStorageID >= a.retiredForStorageID {
+		toClose = a.retiredDisks
+		a.retiredDisks = nil
+		a.retiredForStorageID = 0
+	}
+	a.retiredDisksMu.Unlock()
+	for _, d := range toClose {
+		_ = d.Close()
+	}
+}
+
+func (a *Agent) closeAllRetiredDisks() {
+	a.retiredDisksMu.Lock()
+	toClose := a.retiredDisks
+	a.retiredDisks = nil
+	a.retiredForStorageID = 0
+	a.retiredDisksMu.Unlock()
+	for _, d := range toClose {
+		_ = d.Close()
+	}
+}
+
 // finalizeClientMocks publishes a fully-built storage as the active client mock
 // pool (one sync.Map store, so a concurrent UpdateMockParams never sees a
 // half-built pool) and seeds the freeze anchor. Shared by StoreMocks and
@@ -1592,23 +1646,27 @@ func (a *Agent) StoreMocks(ctx context.Context, filtered []*models.Mock, unfilte
 func (a *Agent) finalizeClientMocks(ctx context.Context, storage *ClientMockStorage) {
 	storage.id = a.nextStorageID.Add(1)
 	a.invalidateStagedUnfiltered()
-	// Close the superseded generation's on-disk store files (temp-file leak otherwise).
+	// Defer closing the superseded generation's on-disk stores until the first
+	// filter update of the new set replaces the proxy's pool so a kept-alive app
+	// polling between sets can still read parked answers from the outgoing set.
+	var toRetire []*proxyPkg.DiskMocks
 	if prev, ok := a.clientMocks.Load(uint64(0)); ok {
 		if ps, _ := prev.(*ClientMockStorage); ps != nil {
 			if ps.metrics != nil {
 				ps.metrics.emitSummaryOnce(a.logger, ps)
 			}
 			if ps.diskMocks != nil && ps.diskMocks != storage.diskMocks {
-				_ = ps.diskMocks.Close()
+				toRetire = append(toRetire, ps.diskMocks)
 			}
 			if ps.unfilteredDisk != nil && ps.unfilteredDisk != storage.unfilteredDisk {
 				ps.decodedUnfMu.Lock()
 				ps.decodedUnf = nil
 				ps.decodedUnfMu.Unlock()
-				_ = ps.unfilteredDisk.Close()
+				toRetire = append(toRetire, ps.unfilteredDisk)
 			}
 		}
 	}
+	a.retireSupersededDisks(storage.id, toRetire...)
 	a.clientMocks.Store(uint64(0), storage)
 	a.seedStatementCatalog(storage)
 	a.seedRecordedDestinations(storage)
@@ -1748,6 +1806,9 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			if capBytes := resBudget.BudgetBytes / 4; capBytes > 0 && capBytes < (128<<20) {
 				d.SetStartupCacheBudget(capBytes)
 			}
+			if resBudget.Bounded && resBudget.ContainerBytes > 0 {
+				d.SetPageCacheContainerLimit(resBudget.ContainerBytes)
+			}
 			disk = d
 		}
 	}
@@ -1770,6 +1831,9 @@ func (a *Agent) StoreMocksStream(ctx context.Context, header models.MockStreamHe
 			ud.SetIndexBudget(resBudget.IndexBudgetBytes)
 			ud.SetSortByReqTime()
 			ud.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			if resBudget.Bounded && resBudget.ContainerBytes > 0 {
+				ud.SetPageCacheContainerLimit(resBudget.ContainerBytes)
+			}
 			unfilteredDisk = ud
 		}
 	}
@@ -2991,6 +3055,9 @@ func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, 
 	}
 	retainedUnf := false
 	defer func() {
+		if retErr == nil && activeStorage != nil {
+			a.closeRetiredDisksForStorage(activeStorage.id)
+		}
 		if activeStorage != nil && activeStorage.metrics != nil && !params.AfterTime.Equal(models.BaseTime) {
 			activeStorage.metrics.recordStage(time.Since(stageStart), retainedUnf)
 		}

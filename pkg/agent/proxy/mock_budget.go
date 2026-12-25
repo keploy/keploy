@@ -44,31 +44,36 @@ const (
 	// mock residency fail-safe shrinks caches/windows to protect against OOM.
 	failSafeGoMemLimitPercent = 85
 
-	// hardResidentContainerCapPercent is the fraction of the container memory
-	// limit used as the hard HTTP 507 resident-mock ceiling whenever a
-	// container limit is known. Decoupled from soft GOMEMLIMIT so k8s-proxy's
-	// min(70%, limit - 512 MiB) GOMEMLIMIT cliff at 576..768 MiB never lowers
-	// the ceiling and workloads that fit inside the container are not refused.
-	hardResidentContainerCapPercent = 90
-
-	// hardResidentGoMemPercent is the fraction of explicit GOMEMLIMIT used as
-	// the hard HTTP 507 resident-mock ceiling when no container limit is known.
-	hardResidentGoMemPercent = 95
+	// hardResidentContainerCapPercent and hardResidentMaxMarginBytes define the
+	// hard HTTP 507 resident-mock ceiling whenever a container memory limit is
+	// known: max(90% of containerBytes, containerBytes - 256 MiB). Decoupled
+	// from soft GOMEMLIMIT so GOMEMLIMIT alone never refuses a set and larger
+	// containers (>= 4 GiB) do not refuse while > 256 MiB of headroom remains.
+	hardResidentContainerCapPercent       = 90
+	hardResidentMaxMarginBytes      int64 = 256 << 20
 
 	// laxSpillContainerWithGoMemPercent is the fraction of the container limit
-	// at which lax-mode lazy response spilling starts when GOMEMLIMIT is set
-	// (50% = 256 MiB at 512 MiB, 1,200 MiB at 2,400 MiB), so sets that main
-	// safely holds in RAM under GOMEMLIMIT pay zero disk I/O cost.
+	// at which lazy in-place response spilling starts for small containers
+	// (< 1 GiB) when GOMEMLIMIT is set (50% = 256 MiB at 512 MiB), so sets that
+	// main safely holds in RAM under GOMEMLIMIT pay zero disk I/O cost.
 	laxSpillContainerWithGoMemPercent = 50
 
+	// laxSpillLargeContainerBytes and laxSpillLargeContainerWithGoMemPercent
+	// raise the lazy spill trigger to 70% for containers >= 1 GiB with
+	// GOMEMLIMIT set (716.8 MiB at 1 GiB, 1,680 MiB at 2,400 MiB) so workloads
+	// that fit comfortably in RAM (e.g. 700 MiB in 1 GiB, 1.25 GiB in 2,400 MiB)
+	// stay in memory at <= 1.10x of main.
+	laxSpillLargeContainerBytes            int64 = 1 << 30
+	laxSpillLargeContainerWithGoMemPercent       = 70
+
 	// laxSpillContainerNoGoMemPercent is the fraction of the container limit at
-	// which lax-mode lazy response spilling starts when GOMEMLIMIT is unset
+	// which lazy in-place response spilling starts when GOMEMLIMIT is unset
 	// (35% = 179.2 MiB at 512 MiB), spilling before GOGC=100's 2x heap growth
 	// can OOM-kill the container.
 	laxSpillContainerNoGoMemPercent = 35
 
 	// laxSpillGoMemOnlyPercent is the fraction of explicit GOMEMLIMIT at which
-	// lax-mode lazy response spilling starts when no container limit is known.
+	// lazy in-place response spilling starts when no container limit is known.
 	laxSpillGoMemOnlyPercent = 55
 )
 
@@ -115,57 +120,62 @@ func scalePercent(v int64, pct int64) int64 {
 
 // deriveHardResidentLimit computes a smooth, strictly monotonic hard HTTP 507
 // resident ceiling from raw (goMemBytes, containerBytes), decoupled from soft
-// GOMEMLIMIT whenever containerBytes is known:
-//   - when containerBytes > 0: 90% of containerBytes (immune to k8s-proxy's
-//     GOMEMLIMIT = min(70%, limit - 512 MiB) cliff at 576..768 MiB);
-//   - when containerBytes == 0 && goMemBytes > 0: 95% of goMemBytes;
-//   - otherwise: 0 (unbounded).
-//
-// Increasing containerBytes (e.g. 512 -> 513 -> 575 -> 576 -> 600 -> 768 ->
-// 1024 -> 1536 -> 2400 MiB) strictly increases the returned ceiling regardless
-// of how GOMEMLIMIT is set.
-func deriveHardResidentLimit(goMemBytes, containerBytes int64) int64 {
-	if containerBytes > 0 {
-		return scalePercent(containerBytes, hardResidentContainerCapPercent)
+// GOMEMLIMIT:
+//   - when containerBytes > 0: max(90% of containerBytes, containerBytes - 256 MiB)
+//     (immune to k8s-proxy's GOMEMLIMIT cliff and avoids refusing large
+//     containers that still have > 256 MiB headroom);
+//   - when containerBytes <= 0: 0 (GOMEMLIMIT alone is a soft GC target and
+//     never refuses a set with HTTP 507).
+func deriveHardResidentLimit(_ int64, containerBytes int64) int64 {
+	if containerBytes <= 0 {
+		return 0
 	}
-	if goMemBytes > 0 {
-		return scalePercent(goMemBytes, hardResidentGoMemPercent)
+	pctLimit := scalePercent(containerBytes, hardResidentContainerCapPercent)
+	if containerBytes > hardResidentMaxMarginBytes {
+		if marginLimit := containerBytes - hardResidentMaxMarginBytes; marginLimit > pctLimit {
+			return marginLimit
+		}
 	}
-	return 0
+	return pctLimit
+}
+
+// ReadCurrentHardResidentLimit re-reads the live container memory limit right
+// before a hard HTTP 507 refusal so an in-place container limit resize or
+// removal is honoured instead of refusing against a stale value read at
+// session begin. Returns (limit, true) when a container memory limit is
+// active, or (0, false) when the container has no memory limit.
+func ReadCurrentHardResidentLimit() (int64, bool) {
+	containerBytes, _, ok := memoryguard.ReadContainerMemoryLimit()
+	if !ok || containerBytes <= 0 {
+		return 0, false
+	}
+	return deriveHardResidentLimit(0, containerBytes), true
 }
 
 // HardResidentBudgetBytes returns the enforced HTTP 507 resident-mock ceiling:
-//   - 0 (unbounded) on unlimited hosts (!Bounded), even if
-//     KEPLOY_MOCK_RESIDENT_BUDGET is set (which sizes caches/windows and lax
-//     spill thresholds only, keeping its original meaning);
-//   - otherwise the monotonic OOM-imminent ceiling derived from real container
-//     or GOMEMLIMIT limits (90% of container limit when known, else 95% of
-//     explicit GOMEMLIMIT).
+//   - 0 (unbounded) when no container memory limit is known (!Bounded or
+//     ContainerBytes <= 0), even if GOMEMLIMIT or KEPLOY_MOCK_RESIDENT_BUDGET
+//     is set (those size caches/windows and lazy spill thresholds only);
+//   - otherwise max(90% of ContainerBytes, ContainerBytes - 256 MiB).
 func (b MockMemoryBudget) HardResidentBudgetBytes() int64 {
-	if !b.Bounded {
+	if !b.Bounded || b.ContainerBytes <= 0 {
 		return 0
 	}
 	if b.HardLimitBytes > 0 {
 		return b.HardLimitBytes
 	}
-	if b.GoMemLimitBytes > 0 || b.ContainerBytes > 0 {
-		return deriveHardResidentLimit(b.GoMemLimitBytes, b.ContainerBytes)
-	}
-	if b.LimitBytes > 0 {
-		return scalePercent(b.LimitBytes, hardResidentGoMemPercent)
-	}
-	return 0
+	return deriveHardResidentLimit(b.GoMemLimitBytes, b.ContainerBytes)
 }
 
 // LaxSpillTriggerBytes returns the resident-response byte threshold at which
-// lax mode (StrictMockWindow=false) lazily opens DiskMocks and spills HTTP and
-// Mongo responses to disk:
+// lazy in-place response spilling opens DiskMocks (if not already open) and
+// parks non-EligibleForDisk HTTP and Mongo responses on disk:
 //   - when KEPLOY_MOCK_RESIDENT_BUDGET is explicitly set (FromEnv): BudgetBytes/2;
 //   - when unbounded (!Bounded): 0 (never lazily spills on unlimited hosts);
-//   - when a container memory limit is known: 50% of ContainerBytes if
-//     GOMEMLIMIT is set (avoiding disk I/O for sets main safely holds in RAM
-//     and staying immune to k8s-proxy's GOMEMLIMIT cliff), or 35% of
-//     ContainerBytes if GOMEMLIMIT is unset (spilling before GOGC=100 OOM);
+//   - when a container memory limit is known: 70% of ContainerBytes for
+//     containers >= 1 GiB with GOMEMLIMIT set, 50% of ContainerBytes for
+//     containers < 1 GiB with GOMEMLIMIT set, or 35% of ContainerBytes if
+//     GOMEMLIMIT is unset (spilling before GOGC=100 OOM);
 //   - when only explicit GOMEMLIMIT is set: 55% of GoMemLimitBytes.
 func (b MockMemoryBudget) LaxSpillTriggerBytes() int64 {
 	if b.FromEnv {
@@ -176,6 +186,9 @@ func (b MockMemoryBudget) LaxSpillTriggerBytes() int64 {
 	}
 	if b.ContainerBytes > 0 {
 		if b.GoMemLimitBytes > 0 {
+			if b.ContainerBytes >= laxSpillLargeContainerBytes {
+				return scalePercent(b.ContainerBytes, laxSpillLargeContainerWithGoMemPercent)
+			}
 			return scalePercent(b.ContainerBytes, laxSpillContainerWithGoMemPercent)
 		}
 		return scalePercent(b.ContainerBytes, laxSpillContainerNoGoMemPercent)

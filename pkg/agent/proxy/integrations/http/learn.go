@@ -2160,7 +2160,8 @@ func (h *HTTP) learnMatchIn(ctx context.Context, input *req, mockDb integrations
 				}
 			}
 			if len(plan.vars) == 0 && len(plan.binds) == 0 {
-				out, claimed, err = h.claim(context.WithValue(ctx, ownedKey{}, sc.owner()), picked, claimDb, nil, nil)
+				claimCtx := context.WithValue(context.WithValue(ctx, ownedKey{}, sc.owner()), needHydratedResponseKey{}, true)
+				out, claimed, err = h.claim(claimCtx, picked, claimDb, nil, nil)
 			}
 			if err != nil || !claimed {
 				if own {

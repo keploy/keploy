@@ -219,9 +219,17 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 		return pct70
 	}
 
-	t.Run("cgroup only without GOMEMLIMIT is strictly monotonic at 90% container", func(t *testing.T) {
+	wantHardFor := func(lim int64) int64 {
+		w := scalePercent(lim, 90)
+		if lim > hardResidentMaxMarginBytes && lim-hardResidentMaxMarginBytes > w {
+			w = lim - hardResidentMaxMarginBytes
+		}
+		return w
+	}
+
+	t.Run("cgroup only without GOMEMLIMIT is strictly monotonic at max(90%, limit-256MiB)", func(t *testing.T) {
 		var prev int64
-		for _, mib := range sizesMiB {
+		for _, mib := range append(append([]int64(nil), sizesMiB...), 4096, 8192) {
 			lim := mib << 20
 			b := resolveMockMemoryBudgetWith(
 				"",
@@ -230,7 +238,7 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 				nil,
 			)
 			hard := b.HardResidentBudgetBytes()
-			want := scalePercent(lim, 90)
+			want := wantHardFor(lim)
 			if hard != want {
 				t.Fatalf("%dMiB (no GOMEMLIMIT): HardResidentBudgetBytes=%d (%s), want %d (%s)",
 					mib, hard, FormatMiB(hard), want, FormatMiB(want))
@@ -240,9 +248,14 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 			}
 			prev = hard
 		}
+		// Large container (8 GiB) uses limit - 256 MiB (7936 MiB > 90% = 7372.8 MiB).
+		b8g := resolveMockMemoryBudgetWith("", func() (int64, string, bool) { return 8 << 30, "cgroup-v2", true }, noGoMem, nil)
+		if got, want := b8g.HardResidentBudgetBytes(), int64(8<<30)-int64(256<<20); got != want {
+			t.Fatalf("8GiB HardResidentBudgetBytes=%d, want %d (limit-256MiB)", got, want)
+		}
 	})
 
-	t.Run("cgroup with constant GOMEMLIMIT=460MiB is decoupled and strictly monotonic at 90% container", func(t *testing.T) {
+	t.Run("cgroup with constant GOMEMLIMIT=460MiB is decoupled and strictly monotonic", func(t *testing.T) {
 		goMem := int64(460) << 20
 		var prev int64
 		for _, mib := range sizesMiB {
@@ -254,7 +267,7 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 				nil,
 			)
 			hard := b.HardResidentBudgetBytes()
-			want := scalePercent(lim, 90)
+			want := wantHardFor(lim)
 			if hard != want {
 				t.Fatalf("%dMiB (GOMEMLIMIT=460MiB): HardResidentBudgetBytes=%d (%s), want %d (%s)",
 					mib, hard, FormatMiB(hard), want, FormatMiB(want))
@@ -278,7 +291,7 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 				nil,
 			)
 			hard := b.HardResidentBudgetBytes()
-			want := scalePercent(lim, 90)
+			want := wantHardFor(lim)
 			if hard != want {
 				t.Fatalf("%dMiB (k8s-proxy GOMEMLIMIT=%d): HardResidentBudgetBytes=%d (%s), want %d (%s)",
 					mib, gm, hard, FormatMiB(hard), want, FormatMiB(want))
@@ -290,14 +303,16 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit GOMEMLIMIT without container limit uses 95% of GOMEMLIMIT", func(t *testing.T) {
+	t.Run("explicit GOMEMLIMIT without container limit never refuses (returns 0)", func(t *testing.T) {
 		noCgroup := func() (int64, string, bool) { return 0, "", false }
 		goMem := int64(400) << 20
 		b := resolveMockMemoryBudgetWith("", noCgroup, func() int64 { return goMem }, nil)
-		want := scalePercent(goMem, 95)
-		if got := b.HardResidentBudgetBytes(); got != want {
-			t.Fatalf("GOMEMLIMIT-only HardResidentBudgetBytes=%d (%s), want %d (%s)",
-				got, FormatMiB(got), want, FormatMiB(want))
+		if got := b.HardResidentBudgetBytes(); got != 0 {
+			t.Fatalf("GOMEMLIMIT-only HardResidentBudgetBytes=%d (%s), want 0 (never refuses without container limit)",
+				got, FormatMiB(got))
+		}
+		if got, want := b.LaxSpillTriggerBytes(), scalePercent(goMem, 55); got != want {
+			t.Fatalf("GOMEMLIMIT-only LaxSpillTriggerBytes=%d, want %d", got, want)
 		}
 	})
 
@@ -343,7 +358,11 @@ func TestHardResidentBudgetBytes_MonotonicAcrossContainerSizes(t *testing.T) {
 			trig := b.LaxSpillTriggerBytes()
 			wantPct := int64(35)
 			if gm != math.MaxInt64 {
-				wantPct = 50
+				if lim >= laxSpillLargeContainerBytes {
+					wantPct = 70
+				} else {
+					wantPct = 50
+				}
 			}
 			want := scalePercent(lim, wantPct)
 			if trig != want {

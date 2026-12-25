@@ -685,6 +685,7 @@ func runFullReplayPeak25k(t *testing.T, strictMockWindow bool, label string) {
 // (commit), and Phase C (serving + concurrent re-hydration across all 25,620
 // mocks + 2nd-pass repeated LifetimeSession serves).
 func TestStoreMocks_LaxHTTPFilteredSpillsInPlace_BoundedAgentHeap(t *testing.T) {
+	t.Setenv("KEPLOY_MEMORY_LIMIT_BYTES", strconv.Itoa(1<<30))
 	runFullReplayPeak25k(t, true, "INPLACE_SPILL_STRICT_DEFAULT")
 }
 

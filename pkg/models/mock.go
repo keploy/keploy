@@ -336,7 +336,7 @@ type Mock struct {
 	// serve time and carries pre-computed served-body byte length and digest;
 	// set only for spilled mocks by the agent disk store. Unexported so gob
 	// ignores it — never crosses the wire or a recording.
-	spilled *spilledResp
+	spilled *SpilledResp
 
 	// storedSize is the bytes the agent's disk store keeps the mock in, its
 	// record and its parked response together, set by the store as it reads
@@ -378,7 +378,7 @@ func (m *Mock) SetResponseHydrator(fn func() (*HTTPResp, []MongoResponse, error)
 		m.spilled = &cp
 		return
 	}
-	next := &spilledResp{hydrate: fn}
+	next := &SpilledResp{hydrate: fn}
 	if m.spilled != nil && (m.spilled.hasSize || m.spilled.hasDigest) {
 		next.bytes = m.spilled.bytes
 		next.digest = m.spilled.digest
@@ -400,7 +400,7 @@ func (m *Mock) SetSpilledSize(fn func() (*HTTPResp, []MongoResponse, error), siz
 		m.spilled = nil
 		return
 	}
-	next := &spilledResp{
+	next := &SpilledResp{
 		hydrate: fn,
 	}
 	if size >= 0 {
@@ -426,6 +426,48 @@ func (m *Mock) HasSpilledResponse() bool {
 	return m != nil && m.spilled != nil && m.spilled.hydrate != nil
 }
 
+// SpilledResponseKey returns the immutable *SpilledResp identity shared across
+// ShallowCopy and post-hydration copies of a spilled mock (nil if this mock did
+// not originate from a spilled response). Callers may key weak pointers on it
+// so kept wire bytes for small parked answers are reclaimed automatically when
+// the owning mock is collected.
+func (m *Mock) SpilledResponseKey() *SpilledResp {
+	if m == nil || m.spilled == nil {
+		return nil
+	}
+	if m.spilled.origin != nil {
+		return m.spilled.origin
+	}
+	if m.spilled.hydrate != nil {
+		return m.spilled
+	}
+	return nil
+}
+
+// ClearSpilledOrigin detaches any retained spilled-response identity from m
+// (for example after rewriting m.Spec.HTTPResp on a shallow copy) so callers
+// never mistake the rewritten response for the original parked answer. Size
+// and digest metadata are preserved on a copy.
+func (m *Mock) ClearSpilledOrigin() {
+	if m == nil || m.spilled == nil {
+		return
+	}
+	s := m.spilled
+	if s.hydrate == nil && s.origin == nil {
+		return
+	}
+	if s.hasSize || s.hasDigest {
+		m.spilled = &SpilledResp{
+			bytes:     s.bytes,
+			digest:    s.digest,
+			hasSize:   s.hasSize,
+			hasDigest: s.hasDigest,
+		}
+		return
+	}
+	m.spilled = nil
+}
+
 // MarkMessageDelivery records that m carries a broker message delivery
 // (IsMessageDelivery), preserved when the agent's on-disk store spills m's
 // response body out of memory.
@@ -444,6 +486,17 @@ func (m *Mock) IsAsync() bool { return m.Spec.Async != nil }
 // HydrateResponse loads an elided response into Spec; no-op if not spilled, so
 // serve paths can call it unconditionally before reading the response.
 func (m *Mock) HydrateResponse() error {
+	return m.hydrateResponse(false)
+}
+
+// HydrateResponseKeepingOrigin loads an elided response into Spec while
+// retaining the originating *SpilledResp identity on m so HTTP answer-byte
+// caching can recognize subsequent serves of the same small parked mock.
+func (m *Mock) HydrateResponseKeepingOrigin() error {
+	return m.hydrateResponse(true)
+}
+
+func (m *Mock) hydrateResponse(keepOrigin bool) error {
 	if m == nil || m.spilled == nil || m.spilled.hydrate == nil {
 		return nil
 	}
@@ -457,8 +510,16 @@ func (m *Mock) HydrateResponse() error {
 	if mongoResp != nil {
 		m.Spec.MongoResponses = mongoResp
 	}
-	if s := m.spilled; s != nil && (s.hasSize || s.hasDigest) {
-		m.spilled = &spilledResp{
+	if s := m.spilled; s != nil && (keepOrigin || s.hasSize || s.hasDigest) {
+		var orig *SpilledResp
+		if keepOrigin {
+			orig = s.origin
+			if orig == nil {
+				orig = s
+			}
+		}
+		m.spilled = &SpilledResp{
+			origin:    orig,
 			bytes:     s.bytes,
 			digest:    s.digest,
 			hasSize:   s.hasSize,

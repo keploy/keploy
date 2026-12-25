@@ -175,7 +175,7 @@ func (k *compactKeyIndex) ensureRawFile() error {
 	if k.rawFile != nil {
 		return nil
 	}
-	f, err := os.CreateTemp("", "keploy-keyidx-raw-*.bin")
+	f, err := CreateRealDiskTempFile("keploy-keyidx-raw-*.bin")
 	if err != nil {
 		return fmt.Errorf("key index: create raw file: %w", err)
 	}
@@ -330,7 +330,7 @@ func (k *compactKeyIndex) finalize(seqToGlobal []uint32, budget int64) error {
 	// Disk-bucketed mode: write 1,024 sorted hash buckets in keyBucketPasses
 	// streaming passes so finalize peak RAM stays a small fraction of total
 	// postings even at 1M+ mocks.
-	f, err := os.CreateTemp("", "keploy-keyidx-seg-*.bin")
+	f, err := CreateRealDiskTempFile("keploy-keyidx-seg-*.bin")
 	if err != nil {
 		return fmt.Errorf("key index: create segment file: %w", err)
 	}

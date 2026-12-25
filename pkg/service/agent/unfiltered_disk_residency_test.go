@@ -683,14 +683,26 @@ func TestUpdateMockParams_UnfilteredRetentionSemanticsAndInvalidation(t *testing
 			t.Fatalf("after TOCTOU fallback: unfiltered count = %d, want 2 (full pool restored)", len(gotUnf))
 		}
 
-		// Publishing set 2 must close set 1's unfilteredDisk and invalidate retention.
+		// Publishing set 2 defers closing set 1's unfilteredDisk until set 2's
+		// first UpdateMockParams swaps the proxy pool (so background serves on
+		// set 1 never see "store closed"), then closes it and invalidates retention.
 		oldUnfDisk := st1.unfilteredDisk
 		header2, dec2 := readHeaderAndDecoder(t, encodeStreamBody(t, nil, []*models.Mock{u2}))
 		if err := a.StoreMocksStream(ctx, header2, dec2); err != nil {
 			t.Fatalf("set 2 StoreMocksStream: %v", err)
 		}
+		if _, err := oldUnfDisk.LoadAll(); err != nil {
+			t.Fatalf("expected superseded unfilteredDisk to stay open until next UpdateMockParams: %v", err)
+		}
+		if err := a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:        base.Add(25 * time.Second),
+			BeforeTime:       base.Add(30 * time.Second),
+			StrictMockWindow: true,
+		}); err != nil {
+			t.Fatalf("set 2 first UpdateMockParams: %v", err)
+		}
 		if _, err := oldUnfDisk.LoadAll(); err == nil {
-			t.Fatalf("expected superseded unfilteredDisk to be closed")
+			t.Fatalf("expected superseded unfilteredDisk to be closed after set 2 UpdateMockParams")
 		}
 	})
 

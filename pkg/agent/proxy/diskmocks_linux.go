@@ -3,6 +3,8 @@
 package proxy
 
 import (
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +15,16 @@ import (
 )
 
 const (
+	// diskMocksMinFreeSpaceBytes is the minimum available disk space floor
+	// required before creating or continuing to write an on-disk mock spill
+	// file so spilling never exhausts the filesystem.
+	diskMocksMinFreeSpaceBytes int64 = 64 << 20
+
+	// diskMocksFreeSpaceCheckStep throttles mid-stream fstatfs free-space
+	// checks to once per 4 MiB written so steady-state writes pay negligible
+	// syscall overhead.
+	diskMocksFreeSpaceCheckStep int64 = 4 << 20
+
 	// pageCacheWritebackStep starts non-blocking async writeback every 8 MiB
 	// from byte 0 when running inside a memory-limited Linux container so
 	// dirty pages stream out continuously instead of piling up until direct
@@ -40,7 +52,166 @@ var (
 
 	cgroupMemCurOnce sync.Once
 	cgroupMemCurPath string
+
+	diskMocksStatfsHookMu   sync.RWMutex
+	diskMocksStatfsDirHook  func(dir string) (isTmpfs bool, availBytes int64, ok bool)
+	diskMocksStatfsFileHook func(f *os.File) (availBytes int64, ok bool)
 )
+
+// SetDiskMocksStatfsForTest overrides Linux statfs/fstatfs checks for unit
+// tests (simulating tmpfs temp dirs and low free-space floors) and returns a
+// restore function.
+func SetDiskMocksStatfsForTest(
+	dirFn func(dir string) (isTmpfs bool, availBytes int64, ok bool),
+	fileFn func(f *os.File) (availBytes int64, ok bool),
+) func() {
+	diskMocksStatfsHookMu.Lock()
+	prevDir, prevFile := diskMocksStatfsDirHook, diskMocksStatfsFileHook
+	diskMocksStatfsDirHook, diskMocksStatfsFileHook = dirFn, fileFn
+	diskMocksStatfsHookMu.Unlock()
+	return func() {
+		diskMocksStatfsHookMu.Lock()
+		diskMocksStatfsDirHook, diskMocksStatfsFileHook = prevDir, prevFile
+		diskMocksStatfsHookMu.Unlock()
+	}
+}
+
+func statfsAvailBytes(bavail uint64, bsize int64) int64 {
+	if bsize <= 0 || bavail == 0 {
+		return 0
+	}
+	ub := uint64(bsize)
+	if bavail > uint64(math.MaxInt64)/ub {
+		return math.MaxInt64
+	}
+	return int64(bavail * ub)
+}
+
+func statfsDirInfo(dir string) (isTmpfs bool, availBytes int64, ok bool) {
+	diskMocksStatfsHookMu.RLock()
+	hook := diskMocksStatfsDirHook
+	diskMocksStatfsHookMu.RUnlock()
+	if hook != nil {
+		return hook(dir)
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return false, 0, false
+	}
+	return st.Type == unix.TMPFS_MAGIC || st.Type == unix.RAMFS_MAGIC, statfsAvailBytes(st.Bavail, int64(st.Bsize)), true
+}
+
+func statfsFileAvail(f *os.File) (availBytes int64, ok bool) {
+	diskMocksStatfsHookMu.RLock()
+	hook := diskMocksStatfsFileHook
+	diskMocksStatfsHookMu.RUnlock()
+	if hook != nil {
+		return hook(f)
+	}
+	if f == nil {
+		return 0, false
+	}
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return 0, false
+	}
+	var st unix.Statfs_t
+	var serr error
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		serr = unix.Fstatfs(int(fd), &st)
+	}); ctrlErr != nil || serr != nil {
+		return 0, false
+	}
+	return statfsAvailBytes(st.Bavail, int64(st.Bsize)), true
+}
+
+func isWritableRealDiskDir(dir string) (isTmpfs bool, lowSpace bool, ok bool) {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false, false, false
+	}
+	tmpfs, avail, statOK := statfsDirInfo(dir)
+	if !statOK {
+		return false, false, false
+	}
+	if tmpfs {
+		return true, false, false
+	}
+	if avail < diskMocksMinFreeSpaceBytes {
+		return false, true, false
+	}
+	return false, false, true
+}
+
+// CreateRealDiskTempFile creates a temporary file matching pattern in a
+// disk-backed directory that is NOT on tmpfs and has at least
+// diskMocksMinFreeSpaceBytes (64 MiB) free. If os.TempDir() is on tmpfs
+// (memory-backed), it tries disk-backed fallbacks (/var/tmp, then current
+// working directory) and skips unwritable fallback directories; if no real-disk
+// directory with sufficient free space is available, it returns
+// ErrDiskMocksTmpfsUnavailable or ErrDiskMocksLowDiskSpace so callers keep
+// mocks in memory rather than spilling into RAM-backed tmpfs or filling a disk.
+func CreateRealDiskTempFile(pattern string) (*os.File, error) {
+	primary := os.TempDir()
+	tmpfs, avail, statOK := statfsDirInfo(primary)
+	if !statOK {
+		// Let os.CreateTemp report the exact OS error (e.g. ENOTDIR/ENOENT)
+		// when TMPDIR itself is broken or non-existent.
+		return os.CreateTemp(primary, pattern)
+	}
+	if !tmpfs {
+		if avail < diskMocksMinFreeSpaceBytes {
+			return nil, fmt.Errorf("%w: %s has %d bytes free (floor %d bytes)", ErrDiskMocksLowDiskSpace, primary, avail, diskMocksMinFreeSpaceBytes)
+		}
+		return os.CreateTemp(primary, pattern)
+	}
+	// Primary temp dir is tmpfs: never use tmpfs as "disk"; try disk-backed fallbacks.
+	sawLowSpace := false
+	var lastCreateErr error
+	for _, cand := range []string{"/var/tmp", "."} {
+		if filepath.Clean(cand) == filepath.Clean(primary) {
+			continue
+		}
+		cTmpfs, cLow, cOK := isWritableRealDiskDir(cand)
+		if cOK {
+			f, err := os.CreateTemp(cand, pattern)
+			if err == nil {
+				return f, nil
+			}
+			lastCreateErr = err
+			continue
+		}
+		if !cTmpfs && cLow {
+			sawLowSpace = true
+		}
+	}
+	if sawLowSpace {
+		return nil, fmt.Errorf("%w: tmpfs primary %s and fallback disk below %d bytes floor", ErrDiskMocksLowDiskSpace, primary, diskMocksMinFreeSpaceBytes)
+	}
+	if lastCreateErr != nil {
+		return nil, fmt.Errorf("%w: %s is tmpfs (fallback create failed: %v)", ErrDiskMocksTmpfsUnavailable, primary, lastCreateErr)
+	}
+	return nil, fmt.Errorf("%w: %s is tmpfs", ErrDiskMocksTmpfsUnavailable, primary)
+}
+
+func (d *DiskMocks) checkDiskFreeSpaceLocked(fileOff, writeLen int64) error {
+	if d.f == nil || writeLen <= 0 {
+		return nil
+	}
+	endOff := fileOff + writeLen
+	if d.freeSpaceCheckedOff > 0 && endOff-d.freeSpaceCheckedOff < diskMocksFreeSpaceCheckStep {
+		return nil
+	}
+	avail, ok := statfsFileAvail(d.f)
+	if !ok {
+		return nil
+	}
+	if avail-writeLen < diskMocksMinFreeSpaceBytes {
+		return fmt.Errorf("%w: %d bytes available after write (floor %d bytes)", ErrDiskMocksLowDiskSpace, avail-writeLen, diskMocksMinFreeSpaceBytes)
+	}
+	d.freeSpaceCheckedOff = endOff
+	return nil
+}
 
 func resolveCgroupMemoryCurrentPath() string {
 	cgroupMemCurOnce.Do(func() {

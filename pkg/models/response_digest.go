@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 )
 
-// spilledResp holds the lazy loader and pre-computed response body metadata
+// SpilledResp holds the lazy loader and pre-computed response body metadata
 // for a mock whose response payload was elided/spilled to disk. Instances are
 // immutable once installed on a Mock so ShallowCopy/DeepCopy can share the
 // pointer safely without races, while keeping Mock within its 640-byte size
 // class (replacing the 8-byte hydrator func field with an 8-byte pointer).
-type spilledResp struct {
+type SpilledResp struct {
 	hydrate   func() (*HTTPResp, []MongoResponse, error)
+	origin    *SpilledResp
 	bytes     int64
 	digest    [32]byte
 	hasSize   bool
@@ -21,12 +22,12 @@ type spilledResp struct {
 
 // SetSpilled installs the lazy response hydrator together with the
 // pre-computed recorded response body byte length and SHA-256 digest in a
-// single immutable spilledResp allocation.
+// single immutable SpilledResp allocation.
 func (m *Mock) SetSpilled(fn func() (*HTTPResp, []MongoResponse, error), size int64, digest [32]byte) {
 	if m == nil {
 		return
 	}
-	m.spilled = &spilledResp{
+	m.spilled = &SpilledResp{
 		hydrate:   fn,
 		bytes:     size,
 		digest:    digest,
@@ -42,7 +43,7 @@ func (m *Mock) SetResponseDigest(size int64, digest [32]byte) {
 	if m == nil {
 		return
 	}
-	next := &spilledResp{
+	next := &SpilledResp{
 		bytes:     size,
 		digest:    digest,
 		hasSize:   true,
@@ -50,6 +51,7 @@ func (m *Mock) SetResponseDigest(size int64, digest [32]byte) {
 	}
 	if m.spilled != nil {
 		next.hydrate = m.spilled.hydrate
+		next.origin = m.spilled.origin
 	}
 	m.spilled = next
 }

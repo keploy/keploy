@@ -1446,7 +1446,7 @@ func withResponse(m *models.Mock) (*models.Mock, error) {
 		return m, nil
 	}
 	loaded := m.ShallowCopy()
-	if err := loaded.HydrateResponse(); err != nil {
+	if err := loaded.HydrateResponseKeepingOrigin(); err != nil {
 		return nil, fmt.Errorf("http: load the recorded response of mock %q: %w", m.Name, err)
 	}
 	return loaded, nil
@@ -1477,6 +1477,10 @@ func (h *HTTP) buildMockResponseBytes(stub *models.Mock) ([]byte, error) {
 func (h *HTTP) buildAnswer(stub *models.Mock, rewrite answerRewrite) ([]byte, error) {
 	if rewrite == nil && keepsAnswer(stub) {
 		return keptAnswers.serve(stub, h.encodeRecordedAnswer)
+	}
+	if rewrite == nil && keepsSpilledAnswer(stub) {
+		wire, _, err := keptAnswers.serveSpilled(stub, h.encodeSpilledRecordedAnswer)
+		return wire, err
 	}
 	name := ""
 	if stub != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -131,6 +132,7 @@ type DiskMocks struct {
 	pageCacheContainerLimit int64 // optional Linux container memory limit (bytes); 0 disables writeback/eviction hints
 	pageCacheSyncedOff      int64 // last file offset submitted to async writeback (Linux)
 	pageCacheEvictedOff     int64 // last file offset evicted from page cache (Linux)
+	freeSpaceCheckedOff     int64 // last file offset checked against free-space floor (Linux)
 
 	// records decodes what the store reads, with decoders that live as long
 	// as it does (gobRecords).
@@ -321,10 +323,20 @@ func NewDiskMocksWithBudget(logger *zap.Logger, budget int64) (*DiskMocks, error
 	return newDiskMocks(logger, budget)
 }
 
+var (
+	// ErrDiskMocksTmpfsUnavailable reports that the temp directory is on tmpfs
+	// (memory-backed) and no real-disk fallback directory is available.
+	ErrDiskMocksTmpfsUnavailable = errors.New("disk mocks: temp directory is on tmpfs and no disk-backed fallback is available")
+
+	// ErrDiskMocksLowDiskSpace reports that available space on the spill file's
+	// filesystem fell below the safety floor.
+	ErrDiskMocksLowDiskSpace = errors.New("disk mocks: available disk space below safety floor")
+)
+
 // newDiskMocks is NewDiskMocks keeping up to budget bytes of records in
 // memory.
 func newDiskMocks(logger *zap.Logger, budget int64) (*DiskMocks, error) {
-	f, err := os.CreateTemp("", "keploy-diskmocks-*.gob")
+	f, err := CreateRealDiskTempFile("keploy-diskmocks-*.gob")
 	if err != nil {
 		return nil, fmt.Errorf("disk mocks: create temp file: %w", err)
 	}
@@ -1318,6 +1330,9 @@ func SetDiskMocksWriteAtForTest(fn func(f *os.File, b []byte, off int64) (int, e
 }
 
 func (d *DiskMocks) writeAtFileLocked(b []byte, fileOff int64) (int, error) {
+	if err := d.checkDiskFreeSpaceLocked(fileOff, int64(len(b))); err != nil {
+		return 0, err
+	}
 	diskMocksWriteHookMu.RLock()
 	hook := diskMocksWriteHook
 	diskMocksWriteHookMu.RUnlock()
