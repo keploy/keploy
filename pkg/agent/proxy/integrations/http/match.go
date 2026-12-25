@@ -4737,6 +4737,22 @@ func sameCursorRequest(m, want *models.Mock) bool {
 		m.Spec.HTTPReq.EffectiveBody() == want.Spec.HTTPReq.EffectiveBody()
 }
 
+// servedBefore orders two recordings the open test may be answered with. When
+// either is shared with a test whose request was open beside it
+// (TestModeInfo.Concurrent), the place each has in the open test's view decides:
+// its own first, then the shared ones in the order the overlap plan offers them.
+// Recorded order would hand a test its neighbour's recording whenever the test
+// that opened first made its call second. With no shared one it is
+// recordedBefore.
+func servedBefore(a, b *models.Mock) bool {
+	if a.TestModeInfo.Concurrent || b.TestModeInfo.Concurrent {
+		if a.TestModeInfo.ID != b.TestModeInfo.ID {
+			return a.TestModeInfo.ID < b.TestModeInfo.ID
+		}
+	}
+	return recordedBefore(a, b)
+}
+
 // recordedBefore orders recordings as they were recorded: the request
 // timestamp is stable across replay (SortOrder is mutated on every match, so
 // it cannot be used); the number mockdb gave each as it wrote it

@@ -785,7 +785,7 @@ func selectOneDoorDynamicCandidates(
 		for i := 1; i < len(noClock); i++ {
 			cur := noClock[i]
 			j := i - 1
-			for j >= 0 && cur.equalLeaves == noClock[j].equalLeaves && recordedBefore(cur.mock, noClock[j].mock) {
+			for j >= 0 && cur.equalLeaves == noClock[j].equalLeaves && servedBefore(cur.mock, noClock[j].mock) {
 				noClock[j+1] = noClock[j]
 				j--
 			}
@@ -970,10 +970,10 @@ func selectOneDoorDynamicCandidates(
 		}
 	}
 
-	// Step 4: recorded order.
+	// Step 4: served order (plan order when shared/concurrent, else recorded order).
 	if len(all) > 1 {
 		sort.SliceStable(all, func(i, j int) bool {
-			return recordedBefore(all[i].mock, all[j].mock)
+			return servedBefore(all[i].mock, all[j].mock)
 		})
 	}
 	return all, all[0].anyUnclear

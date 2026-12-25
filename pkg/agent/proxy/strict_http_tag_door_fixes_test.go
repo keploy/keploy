@@ -505,3 +505,127 @@ func TestStrictHTTP_LastWeekFirstThenThisWeekPlain3d(t *testing.T) {
 		}
 	})
 }
+
+func TestStrictHTTP_ConcurrentPlanOrderBeatsRecordedTimestamp(t *testing.T) {
+	recAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	replayNow := recAt.Add(24 * time.Hour)
+
+	openConcurrent := func(t *testing.T, owned, shared []*models.Mock) (*MockManager, integrations.Integrations) {
+		t.Helper()
+		all := append(append([]*models.Mock(nil), owned...), shared...)
+		mm, h, _ := runSingleOpenTestMM(t, all, replayNow, "")
+		mm.ServeExactTestConcurrent("tc-equal-leaf", owned, shared)
+		return mm, h
+	}
+
+	t.Run("unmarked_shared_plan_order_beats_older_recorded_timestamp", func(t *testing.T) {
+		// Overlap plan places this test's own recording first (ID=0) even
+		// though the shared neighbour's recording (ID=1) has an earlier
+		// ReqTimestampMock.
+		mOwn := makeDynHTTPMock("pair-own", http.MethodPost, "pair.local", "/orders", "application/json",
+			fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("pair-own", 1)),
+			`{"from":"own"}`,
+			recAt.Add(50*time.Millisecond),
+		)
+		mOwn.TestModeInfo.IsFiltered = true
+		mOwn.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		mNeighbor := makeDynHTTPMock("pair-neighbor", http.MethodPost, "pair.local", "/orders", "application/json",
+			fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("pair-nbr", 1)),
+			`{"from":"neighbor"}`,
+			recAt,
+		)
+		mNeighbor.TestModeInfo.IsFiltered = true
+		mNeighbor.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		mm, h := openConcurrent(t, nil, []*models.Mock{mOwn, mNeighbor})
+		liveBody := fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("pair-live", 1))
+		if st, b := sendOneDoorHTTP(t, h, mm, http.MethodPost, "pair.local", "/orders", "application/json", liveBody, nil, models.OutgoingOptions{}); st != http.StatusOK || b != `{"from":"own"}` {
+			t.Fatalf("unmarked shared concurrent pair: status=%d body=%q, want 200 own", st, b)
+		}
+	})
+
+	t.Run("marked_shared_plan_order_beats_older_recorded_timestamp", func(t *testing.T) {
+		mOwn := makeDynHTTPMock("mpair-own", http.MethodPost, "pair.local", "/orders", "application/json",
+			fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("mpair-own", 1)),
+			`{"from":"own"}`,
+			recAt.Add(50*time.Millisecond),
+		)
+		mOwn.TestModeInfo.IsFiltered = true
+		mOwn.TestModeInfo.Lifetime = models.LifetimePerTest
+		mOwn.Spec.ReqBodyNoise = map[string][]string{"body.order_id": {}}
+
+		mNeighbor := makeDynHTTPMock("mpair-neighbor", http.MethodPost, "pair.local", "/orders", "application/json",
+			fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("mpair-nbr", 1)),
+			`{"from":"neighbor"}`,
+			recAt,
+		)
+		mNeighbor.TestModeInfo.IsFiltered = true
+		mNeighbor.TestModeInfo.Lifetime = models.LifetimePerTest
+		mNeighbor.Spec.ReqBodyNoise = map[string][]string{"body.order_id": {}}
+
+		mm, h := openConcurrent(t, nil, []*models.Mock{mOwn, mNeighbor})
+		liveBody := fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("mpair-live", 1))
+		if st, b := sendOneDoorHTTP(t, h, mm, http.MethodPost, "pair.local", "/orders", "application/json", liveBody, nil, models.OutgoingOptions{}); st != http.StatusOK || b != `{"from":"own"}` {
+			t.Fatalf("marked shared concurrent pair: status=%d body=%q, want 200 own", st, b)
+		}
+	})
+
+	t.Run("marked_shared_18_mocks_does_not_early_stop_on_older_neighbor", func(t *testing.T) {
+		// More than 16 candidates triggers the fast-index / canUnbeatableStop
+		// path where the oldest neighbour recording is visited before the
+		// open test's newer planned recording (ID=0).
+		shared := make([]*models.Mock, 0, 18)
+		mOwn := makeDynHTTPMock("bigpair-own", http.MethodPost, "pair.local", "/orders", "application/json",
+			fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("bigpair-own", 1)),
+			`{"from":"own"}`,
+			recAt.Add(200*time.Millisecond),
+		)
+		mOwn.TestModeInfo.IsFiltered = true
+		mOwn.TestModeInfo.Lifetime = models.LifetimePerTest
+		mOwn.Spec.ReqBodyNoise = map[string][]string{"body.order_id": {}}
+		shared = append(shared, mOwn)
+
+		for i := 0; i < 17; i++ {
+			mNbr := makeDynHTTPMock(fmt.Sprintf("bigpair-nbr-%02d", i), http.MethodPost, "pair.local", "/orders", "application/json",
+				fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("bigpair-nbr", i+1)),
+				fmt.Sprintf(`{"from":"neighbor-%02d"}`, i),
+				recAt.Add(time.Duration(i)*time.Millisecond),
+			)
+			mNbr.TestModeInfo.IsFiltered = true
+			mNbr.TestModeInfo.Lifetime = models.LifetimePerTest
+			mNbr.Spec.ReqBodyNoise = map[string][]string{"body.order_id": {}}
+			shared = append(shared, mNbr)
+		}
+
+		mm, h := openConcurrent(t, nil, shared)
+		liveBody := fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("bigpair-live", 1))
+		if st, b := sendOneDoorHTTP(t, h, mm, http.MethodPost, "pair.local", "/orders", "application/json", liveBody, nil, models.OutgoingOptions{}); st != http.StatusOK || b != `{"from":"own"}` {
+			t.Fatalf("marked shared 18 concurrent mocks: status=%d body=%q, want 200 own", st, b)
+		}
+	})
+
+	t.Run("non_shared_same_test_still_uses_recorded_order", func(t *testing.T) {
+		mLater := makeDynHTTPMock("nonshared-later", http.MethodPost, "pair.local", "/orders", "application/json",
+			fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("ns-later", 1)),
+			`{"from":"later"}`,
+			recAt.Add(50*time.Millisecond),
+		)
+		mLater.TestModeInfo.IsFiltered = true
+		mLater.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		mEarlier := makeDynHTTPMock("nonshared-earlier", http.MethodPost, "pair.local", "/orders", "application/json",
+			fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("ns-earlier", 1)),
+			`{"from":"earlier"}`,
+			recAt,
+		)
+		mEarlier.TestModeInfo.IsFiltered = true
+		mEarlier.TestModeInfo.Lifetime = models.LifetimePerTest
+
+		mm, h, _ := runSingleOpenTestMM(t, []*models.Mock{mLater, mEarlier}, replayNow, "")
+		liveBody := fmt.Sprintf(`{"order_id":%q,"kind":"pair"}`, deterministicTestUUIDv4("ns-live", 1))
+		if st, b := sendOneDoorHTTP(t, h, mm, http.MethodPost, "pair.local", "/orders", "application/json", liveBody, nil, models.OutgoingOptions{}); st != http.StatusOK || b != `{"from":"earlier"}` {
+			t.Fatalf("non-shared same test: status=%d body=%q, want 200 earlier", st, b)
+		}
+	})
+}

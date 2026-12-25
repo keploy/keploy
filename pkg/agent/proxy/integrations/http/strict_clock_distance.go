@@ -43,7 +43,7 @@ func selectClockPreferredDynamicCandidates(
 		for i := 1; i < len(out); i++ {
 			cur := out[i]
 			j := i - 1
-			for j >= 0 && cur.equalLeaves == out[j].equalLeaves && recordedBefore(cur.mock, out[j].mock) {
+			for j >= 0 && cur.equalLeaves == out[j].equalLeaves && servedBefore(cur.mock, out[j].mock) {
 				out[j+1] = out[j]
 				j--
 			}

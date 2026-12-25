@@ -1904,7 +1904,7 @@ func (h *HTTP) strictDynamicValServeModeWithMetaAndPrev(
 			return nil
 		}
 		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int) bool {
-			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved {
+			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
 				return false
 			}
 			// When field marks are present, a 1-diff own candidate is
