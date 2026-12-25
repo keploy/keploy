@@ -163,6 +163,10 @@ type exactPlan struct {
 	// (omitted_test_candidates.go). Served via models.ExactServing.Concurrent
 	// without removing them from pool or making them required.
 	omittedCands map[string][]string
+	// overlap holds compact sorted window/mock spans for tests whose recorded
+	// windows overlapped (overlap_candidates.go), computing each test's shared
+	// candidates on demand without materializing O(W*M) maps at plan time.
+	overlap *overlapPlan
 	// background says background serving serves the set (s12Serves): its
 	// staging says so to the agent, and its end does not require its worker
 	// scope answered (unansweredWorker).
@@ -1516,8 +1520,9 @@ func carriesLearning(states map[string]models.MockState) []models.MockState {
 // mocks, with what its opening carries (testOpening).
 func (r *Replayer) serveExactTest(ctx context.Context, plan *exactPlan, name string, open testOpening) error {
 	plan.begin(name)
+	plan.noteOverlapBegin(name)
 	plan.testView = name
-	ex := &models.ExactServing{Test: name, Owned: append([]string(nil), plan.owned[name]...)}
+	ex := &models.ExactServing{Test: name, Owned: plan.ownedServing(name)}
 	// keploy record's full round: the recordings it shares with the tests
 	// that ran beside it, after its own.
 	ex.Concurrent = plan.concurrentServing(name)
