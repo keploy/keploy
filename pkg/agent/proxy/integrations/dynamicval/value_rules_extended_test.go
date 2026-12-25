@@ -22,7 +22,6 @@ func TestNumericCodesRule(t *testing.T) {
 	}{
 		{"otp_6", "otp", "483920", "128374"},
 		{"code_6", "code", "483920", "128374"},
-		{"pin_4", "pin", "1234", "9876"},
 		{"passcode_8", "passcode", "48392012", "91827364"},
 		{"token_6", "token", "483920", "739104"},
 		{"verification_code_6", "verification_code", "551920", "884102"},
@@ -33,7 +32,6 @@ func TestNumericCodesRule(t *testing.T) {
 		{"trace_6", "trace", "612904", "398120"},
 		{"key_otp_phone", "otp:+919800000001", "483920", "128374"},
 		{"key_otp_email", "OTP:alice@example.com", "483920", "128374"},
-		{"key_auth_pin_id", "auth:pin:42", "1234", "9876"},
 		{"key_mfa_uuid", "mfa:verification_code:550e8400-e29b-41d4-a716-446655440001", "551920", "884102"},
 		{"camel_sms_code", "smsCode", "483920", "128374"},
 		{"nested_array_otp", "items[0].otp", "483920", "128374"},
@@ -41,6 +39,15 @@ func TestNumericCodesRule(t *testing.T) {
 		{"auth_colon_token_id", "auth:token:42", "483920", "739104"},
 		{"mfa_dot_token", "mfa.token", "483920", "739104"},
 		{"order_verification_token", "order.verification_token", "483920", "739104"},
+		{"captcha_4", "captcha", "4821", "9317"},
+		{"vcode_6", "vcode", "483920", "128374"},
+		{"smscode_6", "smscode", "483920", "128374"},
+		{"verifycode_6", "verifycode", "483920", "128374"},
+		{"authcode_6", "authcode", "483920", "128374"},
+		{"one_time_code_6", "one_time_code", "483920", "128374"},
+		{"one_time_password_6", "one_time_password", "483920", "128374"},
+		{"totp_code_6", "totp_code", "483920", "128374"},
+		{"2fa_code_6", "2fa_code", "483920", "128374"},
 	}
 	for _, tc := range positive {
 		t.Run("pos/"+tc.name, func(t *testing.T) {
@@ -71,6 +78,15 @@ func TestNumericCodesRule(t *testing.T) {
 		{"error_code", "error_code", "5001", "5002"},
 		{"zip_code", "zip_code", "94107", "10001"},
 		{"postal_code", "postal_code", "560001", "110001"},
+		{"pin_4", "pin", "1234", "9876"},
+		{"pin_code", "pin_code", "560001", "110001"},
+		{"pinCode", "pinCode", "560001", "110001"},
+		{"key_auth_pin_id", "auth:pin:42", "1234", "9876"},
+		{"sort_code", "sort_code", "200415", "200416"},
+		{"hsn_code", "hsn_code", "8471", "8517"},
+		{"merchant_category_code", "merchant_category_code", "5411", "5812"},
+		{"companyCode", "companyCode", "1000", "2000"},
+		{"result_code", "result_code", "0000", "5100"},
 		{"area_code", "area_code", "4151", "2121"},
 		{"promo_code", "promo_code", "102030", "998877"},
 		{"coupon_code", "coupon_code", "102030", "998877"},
@@ -286,11 +302,13 @@ func TestMeasuredNumbersRule(t *testing.T) {
 		})
 	}
 
-	t.Run("known_measured_stays_different", func(t *testing.T) {
+	t.Run("measured_runs_before_known_check", func(t *testing.T) {
 		opts := baseOpts
-		opts.IsKnownValue = func(v string) bool { return v == "12" }
-		v, _, _ := MatchFieldValueVerdict("duration_ms", "12", "47", opts)
-		require.Equal(t, VerdictDifferent, v)
+		opts.IsKnownValue = func(v string) bool { return v == "12" || v == "47" || v == "1" }
+		v1, _, msg1 := MatchFieldValueVerdict("durationMs", "12", "47", opts)
+		require.Equal(t, VerdictUnclear, v1, "msg=%q", msg1)
+		v2, _, msg2 := MatchFieldValueVerdict("took", "1", "3", opts)
+		require.Equal(t, VerdictUnclear, v2, "msg=%q", msg2)
 	})
 }
 
@@ -462,6 +480,9 @@ func TestInboundPairsAndKnownSet(t *testing.T) {
 	ks.AddInbound("100")
 	ks.AddInbound("200")
 	ks.AddInboundPair("100", "200")
+	ks.AddInbound("100000")
+	ks.AddInbound("200000")
+	ks.AddInboundPair("100000", "200000")
 	// Non-UUID hex token (e.g. Mongo ObjectID) to verify ASCII case folding.
 	ks.AddInbound("507f1f77bcf86cd799439011")
 	ks.AddInbound("507f1f77bcf86cd799439022")
@@ -512,15 +533,34 @@ func TestInboundPairsAndKnownSet(t *testing.T) {
 		{"repeated_segment", "/orders/" + recUUID + "/copy/" + recUUID, "/orders/" + sentUUID + "/copy/" + sentUUID},
 		{"query_kv_multi_occurrence", "a=" + recUUID + "&b=" + recUUID, "a=" + sentUUID + "&b=" + sentUUID},
 		{"semicolon_kv_multi_occurrence", "session=" + recUUID + "; ref=" + recUUID, "session=" + sentUUID + "; ref=" + sentUUID},
-		{"exact_numeric_pair", "100", "200"},
-		{"composite_numeric_colon", "order:100", "order:200"},
-		{"composite_numeric_file", "/orders/100.json", "/orders/200.json"},
+		{"exact_long_6digit_numeric_pair", "100000", "200000"},
 		{"non_uuid_hex_case_fold", "507F1F77BCF86CD799439011", "507F1F77BCF86CD799439022"},
 	} {
 		t.Run("pos/"+tc.name, func(t *testing.T) {
 			v, k, msg := MatchFieldValueVerdict("key", tc.rec, tc.live, opts)
 			require.Equal(t, VerdictAppMinted, v, "msg=%q", msg)
 			require.Equal(t, KindID, k)
+		})
+	}
+
+	// Weak numeric inbound pairs (< 6 digits) return VerdictUnclear / KindNone
+	// (no echo, no binding) in id-like fields and VerdictDifferent in business fields.
+	for _, tc := range []struct {
+		name string
+		rec  string
+		live string
+	}{
+		{"exact_numeric_pair", "100", "200"},
+		{"composite_numeric_colon", "order:100", "order:200"},
+		{"composite_numeric_file", "/orders/100.json", "/orders/200.json"},
+	} {
+		t.Run("weak_id_field/"+tc.name, func(t *testing.T) {
+			v, k, msg := MatchFieldValueVerdict("key", tc.rec, tc.live, opts)
+			require.Equal(t, VerdictUnclear, v, "msg=%q", msg)
+			require.Equal(t, KindNone, k)
+			require.Equal(t, "same change as in the test's own request", msg)
+			_, legacyOK := MatchFieldValue("key", tc.rec, tc.live, opts)
+			require.False(t, legacyOK)
 		})
 	}
 
@@ -809,10 +849,13 @@ func TestInboundPairGuardsAndChainedRanges(t *testing.T) {
 			{"hyphen_order_id", "key", "order-100", "order-200"},
 		} {
 			t.Run("preserve/"+tc.name, func(t *testing.T) {
-				require.True(t, opts.IsInboundPairMatch(tc.rec, tc.live))
+				// Weak pairs (< 6 digits) return false for strong-only IsInboundPairMatch
+				// while still classifying as inboundPairWeak and returning VerdictUnclear.
+				require.False(t, opts.IsInboundPairMatch(tc.rec, tc.live))
+				require.Equal(t, inboundPairWeak, opts.classifyInboundPairMatch(tc.rec, tc.live))
 				v, k, msg := MatchFieldValueVerdict(tc.field, tc.rec, tc.live, opts)
-				require.Equal(t, VerdictAppMinted, v, "msg=%q", msg)
-				require.Equal(t, KindID, k)
+				require.Equal(t, VerdictUnclear, v, "msg=%q", msg)
+				require.Equal(t, KindNone, k)
 			})
 		}
 	})

@@ -355,4 +355,90 @@ func TestInboundHyphenatedUUIDAndMultiIDBodies(t *testing.T) {
 	if negOpts.IsInboundPairMatch("1", "2") {
 		t.Fatalf("signed query param delta=-1 -> delta=-2 MUST NOT leak positive pair (1, 2)")
 	}
+
+	// Cut-out pieces under 6 digits MUST NOT be stored regardless of separator
+	// (slash 24/12/2026, dot 24.12.2026, colon 10:15, version 1.2.3).
+	for _, tc := range []struct {
+		name     string
+		partName string
+		rec      string
+		sent     string
+		fullRec  string
+		fullSent string
+		leakRec  string
+		leakSent string
+	}{
+		{"slash_date", "url", "http://app.local/reports?date=24/12/2026", "http://app.local/reports?date=25/12/2026", "24/12/2026", "25/12/2026", "24", "25"},
+		{"dot_date", "url", "http://app.local/reports?date=24.12.2026", "http://app.local/reports?date=25.12.2026", "24.12.2026", "25.12.2026", "24", "25"},
+		{"colon_time", "url", "http://app.local/slots?at=10:15", "http://app.local/slots?at=11:15", "10:15", "11:15", "10", "11"},
+		{"semver", "url", "http://app.local/release?ver=1.2.3", "http://app.local/release?ver=1.2.4", "1.2.3", "1.2.4", "3", "4"},
+		{"text_body_slash_date", "text.body", "date 24/12/2026 ok", "date 25/12/2026 ok", "date 24/12/2026 ok", "date 25/12/2026 ok", "24", "25"},
+	} {
+		req := &models.TestRequest{
+			Parts: []models.TestRequestPart{
+				{Name: tc.partName, Recorded: tc.rec, Sent: tc.sent},
+			},
+		}
+		applyInboundTestRequest(mm, req)
+		sOpts := integrations.DynamicValOptions(mm, time.Now().UTC())
+		if sOpts.IsInboundPair == nil || !sOpts.IsInboundPair(tc.fullRec, tc.fullSent) {
+			t.Errorf("%s: expected full pair (%q, %q) to be stored", tc.name, tc.fullRec, tc.fullSent)
+		}
+		if sOpts.IsInboundPair != nil && sOpts.IsInboundPair(tc.leakRec, tc.leakSent) {
+			t.Errorf("%s: MUST NOT store cut-out piece (%q, %q)", tc.name, tc.leakRec, tc.leakSent)
+		}
+		if sOpts.IsInboundPairMatch(tc.leakRec, tc.leakSent) {
+			t.Errorf("%s: IsInboundPairMatch MUST stay false for cut-out piece (%q, %q)", tc.name, tc.leakRec, tc.leakSent)
+		}
+		vQty, _, msgQty := dynamicval.MatchFieldValueVerdict("quantity", tc.leakRec, tc.leakSent, sOpts)
+		if vQty != dynamicval.VerdictDifferent {
+			t.Errorf("%s: quantity %q->%q MUST stay VerdictDifferent, got (%v, %q)", tc.name, tc.leakRec, tc.leakSent, vQty, msgQty)
+		}
+	}
+
+	// End-to-end weak inbound pair scoping: short numeric pair from test request
+	// (order_id: 1->2, custom_slot: 7->8, invoice_id: 100->200) returns
+	// VerdictUnclear (NO echo/binding) ONLY in id-like or learned field;
+	// quantity, page, limit, price, amount stay VerdictDifferent.
+	weakReq := &models.TestRequest{
+		Parts: []models.TestRequestPart{
+			{
+				Name:     "body",
+				Recorded: `{"order_id":1,"invoice_id":100,"custom_slot":7}`,
+				Sent:     `{"order_id":2,"invoice_id":200,"custom_slot":8}`,
+			},
+		},
+	}
+	applyInboundTestRequest(mm, weakReq)
+	wOpts := integrations.DynamicValOptions(mm, time.Now().UTC())
+	if wOpts.IsInboundFieldPair == nil || wOpts.LookupInboundLiveHashes == nil || wOpts.LookupInboundRecHashes == nil {
+		t.Fatal("expected DynamicValOptions to wire IsInboundFieldPair and hash lookup callbacks")
+	}
+	for _, tc := range []struct {
+		field string
+		rec   string
+		live  string
+		want  dynamicval.Verdict
+	}{
+		{"order_id", "1", "2", dynamicval.VerdictUnclear},
+		{"user_id", "1", "2", dynamicval.VerdictUnclear},
+		{"body.custom_slot", "7", "8", dynamicval.VerdictUnclear},
+		{"quantity", "1", "2", dynamicval.VerdictDifferent},
+		{"page", "1", "2", dynamicval.VerdictDifferent},
+		{"limit", "1", "2", dynamicval.VerdictDifferent},
+		{"price", "1", "2", dynamicval.VerdictDifferent},
+		{"amount", "100", "200", dynamicval.VerdictDifferent},
+		{"other_num", "1", "2", dynamicval.VerdictDifferent},
+	} {
+		v, k, msg := dynamicval.MatchFieldValueVerdict(tc.field, tc.rec, tc.live, wOpts)
+		if v != tc.want {
+			t.Errorf("weak pair field=%q %q->%q: got (%v, %v, %q), want %v", tc.field, tc.rec, tc.live, v, k, msg, tc.want)
+		}
+		if v == dynamicval.VerdictUnclear && k != dynamicval.KindNone {
+			t.Errorf("weak pair field=%q must have KindNone (no echo/binding), got %v", tc.field, k)
+		}
+		if _, legacyOK := dynamicval.MatchFieldValue(tc.field, tc.rec, tc.live, wOpts); legacyOK {
+			t.Errorf("weak pair field=%q must return legacy ok=false", tc.field)
+		}
+	}
 }

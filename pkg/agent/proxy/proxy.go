@@ -6352,7 +6352,12 @@ func buildInboundTestRequestKnownSet(req *models.TestRequest) *dynamicval.KnownS
 			ks.AddInbound(part.Sent)
 			ks.AddInboundTokensFromText(part.Sent)
 			if part.Recorded != "" {
-				ks.AddInboundPair(part.Recorded, part.Sent)
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(part.Name)), "header.") {
+					hdrName := strings.TrimSpace(part.Name[len("header."):])
+					ks.AddInboundFieldPair(hdrName, part.Recorded, part.Sent)
+				} else {
+					ks.AddInboundPair(part.Recorded, part.Sent)
+				}
 				addAlignedInboundPairs(ks, part.Name, part.Recorded, part.Sent)
 			}
 		}
@@ -6375,7 +6380,7 @@ func addAlignedInboundPairs(ks *dynamicval.KnownSet, partName, rec, sent string)
 	if nameLow == "header.cookie" {
 		addAlignedInboundCookiePairs(ks, rec, sent)
 	} else if isHeader {
-		addAlignedInboundHeaderPairs(ks, rec, sent)
+		addAlignedInboundHeaderPairs(ks, strings.TrimPrefix(nameLow, "header."), rec, sent)
 	}
 	recTrim := strings.TrimSpace(rec)
 	sentTrim := strings.TrimSpace(sent)
@@ -6439,6 +6444,32 @@ func extractInboundBodyTokens(s string) []string {
 	return toks
 }
 
+func isShortInboundNumberUnder6(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+	}
+	digits := 0
+	dots := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+	return digits > 0 && digits < 6
+}
+
 // addAlignedInboundTokenPairs pairs differing tokens strictly by position for
 // non-JSON/non-form bodies (gRPC/protobuf, XML, plain text) when both sides
 // extract the exact same number of tokens, never cross-pairing unrelated IDs.
@@ -6453,6 +6484,9 @@ func addAlignedInboundTokenPairs(ks *dynamicval.KnownSet, rec, sent string) {
 	}
 	for i := range rToks {
 		if rToks[i] != lToks[i] {
+			if isShortInboundNumberUnder6(rToks[i]) || isShortInboundNumberUnder6(lToks[i]) {
+				continue
+			}
 			ks.AddInboundPair(rToks[i], lToks[i])
 			addAlignedInboundDelimDiff(ks, rToks[i], lToks[i])
 		}
@@ -6498,7 +6532,7 @@ func addAlignedInboundQueryPairs(ks *dynamicval.KnownSet, recQuery, sentQuery st
 		}
 		for i := range rVals {
 			if rVals[i] != "" && lVals[i] != "" && rVals[i] != lVals[i] {
-				ks.AddInboundPair(rVals[i], lVals[i])
+				ks.AddInboundFieldPair(k, rVals[i], lVals[i])
 				addAlignedInboundDelimDiff(ks, rVals[i], lVals[i])
 			}
 		}
@@ -6528,32 +6562,32 @@ func addAlignedInboundCookiePairs(ks *dynamicval.KnownSet, rec, sent string) {
 		if !ok || rv == "" || lv == "" || rv == lv {
 			continue
 		}
-		ks.AddInboundPair(rv, lv)
+		ks.AddInboundFieldPair(k, rv, lv)
 		addAlignedInboundDelimDiff(ks, rv, lv)
 		ur := strings.Trim(rv, `"`)
 		ul := strings.Trim(lv, `"`)
 		if ur != rv || ul != lv {
-			ks.AddInboundPair(ur, ul)
+			ks.AddInboundFieldPair(k, ur, ul)
 			addAlignedInboundDelimDiff(ks, ur, ul)
 		}
 		if strings.IndexByte(ur, '%') >= 0 || strings.IndexByte(ul, '%') >= 0 {
 			dr, err1 := url.QueryUnescape(ur)
 			dl, err2 := url.QueryUnescape(ul)
 			if err1 == nil && err2 == nil && dr != dl {
-				ks.AddInboundPair(dr, dl)
+				ks.AddInboundFieldPair(k, dr, dl)
 				addAlignedInboundDelimDiff(ks, dr, dl)
 			}
 		}
 	}
 }
 
-func addAlignedInboundHeaderPairs(ks *dynamicval.KnownSet, rec, sent string) {
+func addAlignedInboundHeaderPairs(ks *dynamicval.KnownSet, hdrName, rec, sent string) {
 	rFields := strings.Fields(rec)
 	lFields := strings.Fields(sent)
 	if len(rFields) >= 2 && len(rFields) == len(lFields) && strings.EqualFold(rFields[0], lFields[0]) {
 		for i := 1; i < len(rFields); i++ {
 			if rFields[i] != lFields[i] {
-				ks.AddInboundPair(rFields[i], lFields[i])
+				ks.AddInboundFieldPair(hdrName, rFields[i], lFields[i])
 				addAlignedInboundDelimDiff(ks, rFields[i], lFields[i])
 			}
 		}
@@ -6578,14 +6612,19 @@ func addAlignedInboundHeaderPairs(ks *dynamicval.KnownSet, rec, sent string) {
 		lk := parseKV(sent)
 		for k, rv := range rk {
 			if lv, ok := lk[k]; ok && rv != "" && lv != "" && rv != lv {
-				ks.AddInboundPair(rv, lv)
+				ks.AddInboundFieldPair(k, rv, lv)
 				addAlignedInboundDelimDiff(ks, rv, lv)
 			}
 		}
 	}
 }
 
+const maxInboundJSONPairDecodeLen = 2 * 1024 * 1024
+
 func addAlignedInboundJSONPairs(ks *dynamicval.KnownSet, rec, sent string) {
+	if len(rec) > maxInboundJSONPairDecodeLen || len(sent) > maxInboundJSONPairDecodeLen {
+		return
+	}
 	var recAny, sentAny any
 	rDec := json.NewDecoder(strings.NewReader(rec))
 	rDec.UseNumber()
@@ -6597,10 +6636,10 @@ func addAlignedInboundJSONPairs(ks *dynamicval.KnownSet, rec, sent string) {
 	if err := lDec.Decode(&sentAny); err != nil {
 		return
 	}
-	walkAlignedInboundJSON(ks, recAny, sentAny, 0)
+	walkAlignedInboundJSON(ks, "", recAny, sentAny, 0)
 }
 
-func walkAlignedInboundJSON(ks *dynamicval.KnownSet, rec, sent any, depth int) {
+func walkAlignedInboundJSON(ks *dynamicval.KnownSet, fieldName string, rec, sent any, depth int) {
 	if depth > 16 || rec == nil || sent == nil {
 		return
 	}
@@ -6612,7 +6651,7 @@ func walkAlignedInboundJSON(ks *dynamicval.KnownSet, rec, sent any, depth int) {
 		}
 		for k, rv := range r {
 			if lv, exists := l[k]; exists {
-				walkAlignedInboundJSON(ks, rv, lv, depth+1)
+				walkAlignedInboundJSON(ks, k, rv, lv, depth+1)
 			}
 		}
 	case []any:
@@ -6621,18 +6660,26 @@ func walkAlignedInboundJSON(ks *dynamicval.KnownSet, rec, sent any, depth int) {
 			return
 		}
 		for i := range r {
-			walkAlignedInboundJSON(ks, r[i], l[i], depth+1)
+			walkAlignedInboundJSON(ks, fieldName, r[i], l[i], depth+1)
 		}
 	case string:
 		l, ok := sent.(string)
 		if ok && r != "" && l != "" && r != l {
-			ks.AddInboundPair(r, l)
+			if fieldName != "" {
+				ks.AddInboundFieldPair(fieldName, r, l)
+			} else {
+				ks.AddInboundPair(r, l)
+			}
 			addAlignedInboundDelimDiff(ks, r, l)
 		}
 	case json.Number:
 		l, ok := sent.(json.Number)
 		if ok && r.String() != "" && l.String() != "" && r.String() != l.String() {
-			ks.AddInboundPair(r.String(), l.String())
+			if fieldName != "" {
+				ks.AddInboundFieldPair(fieldName, r.String(), l.String())
+			} else {
+				ks.AddInboundPair(r.String(), l.String())
+			}
 		}
 	}
 }
@@ -6799,6 +6846,12 @@ func addAlignedInboundDelimDiff(ks *dynamicval.KnownSet, rec, sent string) {
 		rm := rec[p : len(rec)-s]
 		lm := sent[p : len(sent)-s]
 		if rm == "" || lm == "" || rm == lm {
+			return
+		}
+		// Never store a cut-out piece that is a plain number under 6 digits,
+		// whatever the separator (e.g. 24/12/2026 -> 25/12/2026,
+		// 24.12.2026 -> 25.12.2026, 10:15 -> 11:15, 1.2.3 -> 1.2.4).
+		if isShortInboundNumberUnder6(rm) || isShortInboundNumberUnder6(lm) {
 			return
 		}
 		// Never emit short hyphen-split fragments (e.g. "24" -> "25" from a

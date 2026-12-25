@@ -305,6 +305,9 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 			opts.IsKnownValue = inboundIdx.FromOutside
 			if inboundIdx.HasInboundPairs() {
 				opts.IsInboundPair = inboundIdx.HasInboundPair
+				opts.IsInboundFieldPair = inboundIdx.HasInboundFieldPair
+				opts.LookupInboundLiveHashes = inboundIdx.LookupInboundLiveHashes
+				opts.LookupInboundRecHashes = inboundIdx.LookupInboundRecHashes
 			}
 		}
 		return opts
@@ -327,6 +330,9 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		}
 		if inboundIdx.HasInboundPairs() {
 			opts.IsInboundPair = inboundIdx.HasInboundPair
+			opts.IsInboundFieldPair = inboundIdx.HasInboundFieldPair
+			opts.LookupInboundLiveHashes = inboundIdx.LookupInboundLiveHashes
+			opts.LookupInboundRecHashes = inboundIdx.LookupInboundRecHashes
 		}
 		opts.IsCredentialRotation = func(recVal, liveVal string) bool {
 			// A live credential copied from the open test's inbound request
