@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -579,4 +580,145 @@ func TestLateStartupClaimPendingInIgnoresUntakenNote(t *testing.T) {
 	if mgr.PendingIn(start, start.Add(30*time.Millisecond)) {
 		t.Fatal("PendingIn waits on an untaken owner-less note")
 	}
+}
+
+func preFirstReqManager(out chan *models.Mock, mapping chan models.TestMockMapping) *SyncMockManager {
+	mgr := &SyncMockManager{buffer: make([]*models.Mock, 0, defaultMockBufferCapacity)}
+	mgr.SetOutputChannel(out)
+	mgr.SetMappingChannel(context.Background(), mapping)
+	return mgr
+}
+
+// In proxyless / low-latency mode (SetWindowsOpenLate), the very first test
+// case's egress call can reach AddMock while firstReqSeen is still false
+// (before the newly spawned ingress goroutine finishes parsing headers and
+// calls SetFirstRequestSignaled). AddMock sends it immediately, so it must
+// still get a correlation Name and a sentClaimed note; otherwise Test #1
+// resolves with no mapping entry in mappings.yaml while Tests #2..N map fine.
+func TestLateStartupClaimBeforeFirstRequestSignaled(t *testing.T) {
+	t.Parallel()
+	out := make(chan *models.Mock, 32)
+	maps := make(chan models.TestMockMapping, 32)
+	mgr := preFirstReqManager(out, maps)
+	mgr.SetWindowsOpenLate()
+
+	base := time.Now().Add(-500 * time.Millisecond)
+	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+	// Boot call before Test #1 and Test #1's own egress call both arrive while
+	// firstReqSeen is still false.
+	mBoot := httpMockAt(at(10))
+	mFirst := httpMockAt(at(110))
+	mgr.AddMock(mBoot)
+	mgr.AddMock(mFirst)
+	sent := sentMocks(out)
+	if !hasMock(sent, mBoot) || !hasMock(sent, mFirst) {
+		t.Fatalf("fixture: expected both pre-firstReqSeen mocks sent immediately, got %d", len(sent))
+	}
+
+	// Test #1's ingress parser catches up after mFirst already arrived.
+	mgr.SetFirstRequestSignaled()
+	w1 := mgr.OpenWindow(at(100), nil)
+	w1.Keep()
+	mgr.ResolveKept(w1, at(100), at(130), "get-count-a-1", true)
+	w1.Close()
+
+	got := allMapped(maps)
+	if !got["get-count-a-1"][mFirst.Name] {
+		t.Fatalf("get-count-a-1 missing pre-firstReqSeen mock %q in mappings: %v", mFirst.Name, got)
+	}
+	if got["get-count-a-1"][mBoot.Name] {
+		t.Fatalf("get-count-a-1 mapped pre-request boot mock %q: %v", mBoot.Name, got)
+	}
+}
+
+func TestPreFirstRequestSignaled_Guardrails(t *testing.T) {
+	t.Parallel()
+
+	t.Run("classic_mode_without_SetWindowsOpenLate_does_not_rename_or_note", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock, 16)
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+
+		now := time.Now().Add(-100 * time.Millisecond)
+		// Even with an open window (classic async HTTP/gRPC opens windows while
+		// firstReqSeen stays false), classic mode must not rename or note mocks.
+		w := mgr.OpenWindow(now.Add(-10*time.Millisecond), nil)
+		defer w.Close()
+
+		m := httpMockAt(now)
+		origName := m.Name
+		mgr.AddMock(m)
+		waitOutQueue(t, mgr)
+		if m.Name != origName {
+			t.Fatalf("classic pre-firstReqSeen mock should keep original Name %q, got %q", origName, m.Name)
+		}
+		if n := sentClaimCount(mgr); n != 0 {
+			t.Fatalf("classic pre-firstReqSeen should leave 0 sentClaimed notes, got %d", n)
+		}
+	})
+
+	t.Run("windowsOpenLate_skips_reusable_and_undelivered_mocks", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock, 16)
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+
+		now := time.Now().Add(-100 * time.Millisecond)
+		mConn := httpMockAt(now)
+		mConn.TestModeInfo.Lifetime = models.LifetimeConnection
+		mConn.Spec.Metadata = map[string]string{"type": "config"}
+		mUndelivered := httpMockAt(now.Add(5 * time.Millisecond))
+		mUndelivered.TestModeInfo.Lifetime = models.LifetimePerTest
+		mUndelivered.MarkUndelivered()
+		mReusable := httpMockAt(now.Add(10 * time.Millisecond))
+		mReusable.TestModeInfo.Lifetime = models.LifetimeSession
+		mReusable.Spec.Metadata = map[string]string{"type": "config"}
+
+		origConn, origUndel, origReusable := mConn.Name, mUndelivered.Name, mReusable.Name
+		mgr.AddMock(mConn)
+		mgr.AddMock(mUndelivered)
+		mgr.AddMock(mReusable)
+		waitOutQueue(t, mgr)
+		if mConn.Name != origConn || mUndelivered.Name != origUndel || mReusable.Name != origReusable {
+			t.Fatalf("connection/undelivered/session mocks should not be renamed: %q %q %q", mConn.Name, mUndelivered.Name, mReusable.Name)
+		}
+		if n := sentClaimCount(mgr); n != 0 {
+			t.Fatalf("connection/undelivered/session mocks should leave 0 sentClaimed notes, got %d", n)
+		}
+	})
+
+	t.Run("capacity_drop_before_firstReqSeen_revokes_first_test_instead_of_mapping_missing_mock", func(t *testing.T) {
+		t.Parallel()
+		out := make(chan *models.Mock) // no reader: send drops on stalledOutClock budget
+		maps := make(chan models.TestMockMapping, 16)
+		mgr := preFirstReqManager(out, maps)
+		mgr.SetWindowsOpenLate()
+		stalledOutClock(mgr)
+
+		base := time.Now().Add(-200 * time.Millisecond)
+		at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+		mDropped := httpMockAt(at(110))
+		mgr.AddMock(mDropped)
+		waitOutQueue(t, mgr)
+		if mgr.DropCount() != 1 {
+			t.Fatalf("fixture: %d mocks dropped, want 1", mgr.DropCount())
+		}
+
+		mgr.SetFirstRequestSignaled()
+		w1 := mgr.OpenWindow(at(100), nil)
+		w1.Keep()
+		mgr.ResolveKept(w1, at(100), at(130), "get-count-a-1", true)
+		w1.Close()
+
+		if !mgr.WasMockDroppedForTC("get-count-a-1") {
+			t.Fatal("expected WasMockDroppedForTC(get-count-a-1) == true after pre-firstReqSeen capacity drop")
+		}
+		if mappedIDs(maps, "get-count-a-1")[mDropped.Name] {
+			t.Fatalf("dropped pre-firstReqSeen mock %q must not appear in mappings", mDropped.Name)
+		}
+	})
 }
