@@ -141,8 +141,11 @@ type shownAt struct {
 // shownExtra is what a view shows of a keyPart's rest at one tree
 // generation, in tree order.
 type shownExtra struct {
-	gen   uint64
-	extra []keyedEntry
+	gen          uint64
+	extra        []keyedEntry
+	merged       []*models.Mock
+	mergedDelGen uint64
+	hasCursor    bool
 }
 
 // showsStatic is shows less the spends: what the view shows of mk for what mk
@@ -504,21 +507,45 @@ func (v *exactView) shownOf(db *TreeDb, kind models.Kind) []*models.Mock {
 	key := string(kind)
 	p := db.rlockPart(kindIndex, key)
 	extra := v.extraLocked(db, kindIndex, key, p, db.gen)
-	out := make([]*models.Mock, 0, len(p.phase)+len(extra))
-	cmp := db.rbt.Comparator
-	i, j := 0, 0
-	for i < len(p.phase) || j < len(extra) {
-		var e keyedEntry
-		if j >= len(extra) || (i < len(p.phase) && cmp(p.phase[i].key, extra[j].key) < 0) {
-			e = p.phase[i]
-			i++
-		} else {
-			e = extra[j]
-			j++
+	at := shownAt{db, kindIndex, key}
+	v.shownMu.Lock()
+	se := v.shown[at]
+	var out []*models.Mock
+	if se != nil && se.gen == db.gen && se.merged != nil && se.mergedDelGen == db.delGen {
+		out = se.merged
+	}
+	v.shownMu.Unlock()
+	if out == nil {
+		out = make([]*models.Mock, 0, len(p.phase)+len(extra))
+		cmp := db.rbt.Comparator
+		checkLive := db.hasDeletes
+		hasCursor := false
+		i, j := 0, 0
+		for i < len(p.phase) || j < len(extra) {
+			var e keyedEntry
+			if j >= len(extra) || (i < len(p.phase) && cmp(p.phase[i].key, extra[j].key) < 0) {
+				e = p.phase[i]
+				i++
+			} else {
+				e = extra[j]
+				j++
+			}
+			if !checkLive || db.liveLocked(e) {
+				out = append(out, e.mk)
+				if !hasCursor && models.MayBeOutsideCursor(e.mk) {
+					hasCursor = true
+				}
+			}
 		}
-		if db.liveLocked(e) {
-			out = append(out, e.mk)
+		out = out[:len(out):len(out)]
+		v.shownMu.Lock()
+		if cur := v.shown[at]; cur != nil && cur.gen == db.gen {
+			cur.merged = out
+			cur.mergedDelGen = db.delGen
+			cur.hasCursor = hasCursor
+			v.reusableUnion = nil
 		}
+		v.shownMu.Unlock()
 	}
 	var want []*models.Mock
 	verify := exactViewVerify.Load()

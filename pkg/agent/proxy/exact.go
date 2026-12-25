@@ -361,8 +361,12 @@ type exactView struct {
 	// (keyPart.rest) the view shows, at the tree's generation they were
 	// filed at: rebuilt only when that moves, never on a call. Under
 	// shownMu.
-	shownMu sync.Mutex
-	shown   map[shownAt]*shownExtra
+	shownMu       sync.Mutex
+	shown         map[shownAt]*shownExtra
+	reusableUnion map[reusableUnionKey]reusableUnionEntry
+	spentMu       sync.RWMutex
+	spentNames    map[string]struct{}
+	spentMapN     atomic.Int64
 	// walked is, in the verify mode only, the walk recomputeShownLocked
 	// made of each tree, MockIndex and key, at the version of the tree's
 	// key index it made it at. Under shownMu.
@@ -385,6 +389,95 @@ type exactView struct {
 // only), and the start-up's and the gaps' serves would each build an entry
 // kept until the view is replaced. A replaced view's account is read by no
 // one either; a serve read in it before it was replaced is filed there.
+type reusableUnionKey struct {
+	kind models.Kind
+	p0   **models.Mock
+	n0   int
+	p1   **models.Mock
+	n1   int
+}
+
+type reusableUnionEntry struct {
+	mocks     []*models.Mock
+	hasCursor bool
+}
+
+func (v *exactView) markSpent(name string) bool {
+	v.spentMu.Lock()
+	if _, dup := v.spent.LoadOrStore(name, true); dup {
+		v.spentMu.Unlock()
+		return false
+	}
+	if v.spentNames == nil {
+		v.spentNames = make(map[string]struct{}, 32)
+	}
+	v.spentNames[name] = struct{}{}
+	v.spentMapN.Add(1)
+	v.spentMu.Unlock()
+	return true
+}
+
+func (v *exactView) cachedReusableUnion(kind models.Kind, s0, s1 []*models.Mock) ([]*models.Mock, bool) {
+	key := reusableUnionKey{
+		kind: kind,
+		p0:   &s0[0],
+		n0:   len(s0),
+		p1:   &s1[0],
+		n1:   len(s1),
+	}
+	v.shownMu.Lock()
+	if cached, ok := v.reusableUnion[key]; ok {
+		v.shownMu.Unlock()
+		return cached.mocks, cached.hasCursor
+	}
+	v.shownMu.Unlock()
+
+	seen := make(map[*models.Mock]struct{}, len(s0))
+	dedup := make([]*models.Mock, 0, len(s0))
+	hasCursor := false
+	for _, list := range [2][]*models.Mock{s0, s1} {
+		for _, mk := range list {
+			if kind != "" && mk.Kind != kind {
+				continue
+			}
+			if _, dup := seen[mk]; dup {
+				continue
+			}
+			seen[mk] = struct{}{}
+			dedup = append(dedup, mk)
+			if !hasCursor && models.MayBeOutsideCursor(mk) {
+				hasCursor = true
+			}
+		}
+	}
+	dedup = dedup[:len(dedup):len(dedup)]
+	v.shownMu.Lock()
+	if v.reusableUnion == nil || len(v.reusableUnion) >= 16 {
+		v.reusableUnion = make(map[reusableUnionKey]reusableUnionEntry, 4)
+	}
+	v.reusableUnion[key] = reusableUnionEntry{mocks: dedup, hasCursor: hasCursor}
+	v.shownMu.Unlock()
+	return dedup, hasCursor
+}
+
+func (v *exactView) shownSliceMeta(s []*models.Mock) (matched, hasCursor bool) {
+	if len(s) == 0 {
+		return false, false
+	}
+	p0 := &s[0]
+	n := len(s)
+	v.shownMu.Lock()
+	for _, se := range v.shown {
+		if se != nil && len(se.merged) == n && len(se.merged) > 0 && &se.merged[0] == p0 {
+			hc := se.hasCursor
+			v.shownMu.Unlock()
+			return true, hc
+		}
+	}
+	v.shownMu.Unlock()
+	return false, true
+}
+
 func (v *exactView) hear(mk *models.Mock) {
 	if v == nil || v.test == "" {
 		return
@@ -912,6 +1005,8 @@ type outsideState struct {
 	windowUsed   sync.Map
 	windowUsedN  atomic.Int64
 	windowUseSeq atomic.Uint64
+	usedMu       sync.RWMutex
+	usedNames    map[string]struct{}
 	// unknownNoticed deduplicates the one-time warning emitted per staging
 	// epoch when a start-up/worker recording of unknown read/write class
 	// repeats its last answer inside a test.
@@ -946,11 +1041,57 @@ type outsideState struct {
 	unstaged sync.Map
 }
 
-// outsideSpent is the single read/consume predicate for whether name is
-// already spent in st for a call with the given (isWorker, windowed) scope.
-// Both exactView.spentOutsideIn (reads) and consumeOutside/consumeBetween
-// (consumes) evaluate this exact function before mutating any spend set, so a
-// read and a consume never disagree and a refused consume never spends.
+// markWindowUsed records name as used in st's outside-window set, keeping
+// windowUsed, windowUsedN, and usedNames in lockstep under usedMu.
+func (st *outsideState) markWindowUsed(name string, seq uint64, updateExisting bool) bool {
+	st.usedMu.Lock()
+	_, was := st.windowUsed.LoadOrStore(name, seq)
+	if !was {
+		st.windowUsedN.Add(1)
+		if st.usedNames == nil {
+			st.usedNames = make(map[string]struct{}, 64)
+		}
+		st.usedNames[name] = struct{}{}
+		st.usedMu.Unlock()
+		return true
+	}
+	if updateExisting {
+		st.windowUsed.Store(name, seq)
+		st.usedMu.Unlock()
+		return true
+	}
+	st.usedMu.Unlock()
+	return false
+}
+
+func (st *outsideState) unmarkWindowUsed(name string) {
+	st.usedMu.Lock()
+	if _, was := st.windowUsed.LoadAndDelete(name); was {
+		st.windowUsedN.Add(-1)
+		delete(st.usedNames, name)
+	}
+	st.usedMu.Unlock()
+}
+
+func syncMapNonEmpty(m *sync.Map) bool {
+	nonEmpty := false
+	m.Range(func(_, _ any) bool {
+		nonEmpty = true
+		return false
+	})
+	return nonEmpty
+}
+
+func (st *outsideState) anySpent() bool {
+	if st == nil {
+		return false
+	}
+	return syncMapNonEmpty(&st.inTests) ||
+		syncMapNonEmpty(&st.spent) ||
+		syncMapNonEmpty(&st.trailUsed) ||
+		syncMapNonEmpty(&st.deliveryUsed)
+}
+
 func outsideSpent(st *outsideState, series *seriesIndex, trails *map[string]string, name string, isWorker, windowed bool) bool {
 	if st == nil {
 		return false
@@ -1187,9 +1328,7 @@ func (m *MockManager) RestartExactKey(key string, names []string) {
 			if _, was := st.between.LoadAndDelete(n); was {
 				st.betweenN.Add(-1)
 			}
-			if _, was := st.windowUsed.LoadAndDelete(n); was {
-				st.windowUsedN.Add(-1)
-			}
+			st.unmarkWindowUsed(n)
 			if _, was := st.keptBetween.LoadAndDelete(n); was {
 				st.keptBetweenN.Add(-1)
 			}
@@ -1294,12 +1433,10 @@ func (m *MockManager) consumeOutsideOptAtStart(mk *models.Mock, inTest bool, doo
 		st.spent.Store(mk.Name, true)
 		if !once && !deliv && atAppStart && staged.Kind != models.HTTP && staged.Kind != models.DNS {
 			seq := st.windowUseSeq.Add(1)
-			_, wasW := st.windowUsed.LoadOrStore(mk.Name, seq)
-			if !wasW {
-				st.windowUsedN.Add(1)
+			if st.markWindowUsed(mk.Name, seq, false) {
 				firstWindow = true
 			} else if st.classifyOutside(staged) == models.OutsideCallCursor {
-				st.windowUsed.Store(mk.Name, seq)
+				st.markWindowUsed(mk.Name, seq, true)
 				firstWindow = true
 			}
 		}
@@ -1464,10 +1601,8 @@ func (m *MockManager) checkOutsideKeeping(mk *models.Mock, atAppStart bool) (ver
 		}
 		if trackStart {
 			seq := st.windowUseSeq.Add(1)
-			if _, wasW := st.windowUsed.LoadOrStore(name, seq); !wasW {
-				st.windowUsedN.Add(1)
-			} else if st.classifyOutside(staged) == models.OutsideCallCursor {
-				st.windowUsed.Store(name, seq)
+			if !st.markWindowUsed(name, seq, false) && st.classifyOutside(staged) == models.OutsideCallCursor {
+				st.markWindowUsed(name, seq, true)
 			}
 		}
 		firstBetween := false
@@ -1527,11 +1662,10 @@ func (m *MockManager) consumeBetweenIn(mk *models.Mock, atAppStart bool) (verdic
 	}
 	if atAppStart && staged.Kind != models.HTTP && staged.Kind != models.DNS {
 		seq := st.windowUseSeq.Add(1)
-		if _, wasW := st.windowUsed.LoadOrStore(mk.Name, seq); !wasW {
-			st.windowUsedN.Add(1)
+		if st.markWindowUsed(mk.Name, seq, false) {
 			firstWindow = true
 		} else if st.classifyOutside(staged) == models.OutsideCallCursor {
-			st.windowUsed.Store(mk.Name, seq)
+			st.markWindowUsed(mk.Name, seq, true)
 			firstWindow = true
 		}
 	}
@@ -1608,11 +1742,11 @@ func (o *outsideAnswers) anyOutsidePoolUsed(epoch uint64) bool {
 }
 
 func (v *exactView) gapOrder(in []*models.Mock) []*models.Mock {
-	return v.orderUsedLast(in, false)
+	return v.orderUsedLastWithCursorHint(in, false, true)
 }
 
 func (v *exactView) outsidePoolOrder(in []*models.Mock) []*models.Mock {
-	return v.orderUsedLast(in, true)
+	return v.orderUsedLastWithCursorHint(in, true, true)
 }
 
 func (st *outsideState) classifyOutside(mk *models.Mock) models.OutsideCallClass {
@@ -1649,6 +1783,10 @@ func (st *outsideState) classifyOutside(mk *models.Mock) models.OutsideCallClass
 }
 
 func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models.Mock {
+	return v.orderUsedLastWithCursorHint(in, includeKept, true)
+}
+
+func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept bool, mayHaveCursor bool) []*models.Mock {
 	if v.outside == nil || len(in) < 2 {
 		return in
 	}
@@ -1698,15 +1836,21 @@ func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models
 	var usedWrites []*models.Mock
 	var usedCursors []cursorEntry
 	var usedNonWrites []*models.Mock
+	var usedNames map[string]struct{}
+	if inTest {
+		st.usedMu.RLock()
+		usedNames = st.usedNames
+	}
+	usedCapHint := int(st.windowUsedN.Load())
 	for idx, mk := range in {
 		used := false
 		unusedCursor := false
 		if mk != nil {
 			if inTest {
 				if _, own := v.index[mk.Name]; !own {
-					if _, ok := st.windowUsed.Load(mk.Name); ok {
+					if _, ok := usedNames[mk.Name]; ok {
 						used = true
-					} else if (mk.Kind == models.Mongo || mk.Kind == models.PostgresV3 || mk.Kind == models.MySQL) &&
+					} else if mayHaveCursor && models.MayBeOutsideCursor(mk) &&
 						st.classifyOutside(mk) == models.OutsideCallCursor {
 						unusedCursor = true
 					}
@@ -1754,7 +1898,11 @@ func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models
 					usedCursors = append(usedCursors, ce)
 				default:
 					if usedNonWrites == nil {
-						usedNonWrites = make([]*models.Mock, 0, len(in)-idx)
+						capNW := usedCapHint
+						if capNW <= 0 || capNW > len(in)-idx {
+							capNW = len(in) - idx
+						}
+						usedNonWrites = make([]*models.Mock, 0, capNW)
 					}
 					usedNonWrites = append(usedNonWrites, mk)
 				}
@@ -1769,6 +1917,9 @@ func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models
 		if rest != nil {
 			rest = append(rest, mk)
 		}
+	}
+	if inTest {
+		st.usedMu.RUnlock()
 	}
 	if rest == nil {
 		return in
@@ -1919,22 +2070,14 @@ func (m *MockManager) consumeOutsideInWindow(target *exactView, mk *models.Mock,
 			firstWindowUse := false
 			if trackOrder {
 				seq := st.windowUseSeq.Add(1)
-				_, was := st.windowUsed.LoadOrStore(mk.Name, seq)
-				if !was {
-					st.windowUsedN.Add(1)
-					firstWindowUse = true
-				}
+				firstWindowUse = st.markWindowUsed(mk.Name, seq, false)
 			}
 			return outsideWindowRead, staged, firstWindowUse
 		case models.OutsideCallCursor:
 			movedOrder := false
 			if trackOrder {
 				seq := st.windowUseSeq.Add(1)
-				if _, was := st.windowUsed.LoadOrStore(mk.Name, seq); !was {
-					st.windowUsedN.Add(1)
-				} else {
-					st.windowUsed.Store(mk.Name, seq)
-				}
+				st.markWindowUsed(mk.Name, seq, true)
 				target.cursorUsed.Store(mk.Name, seq)
 				movedOrder = true
 			}
@@ -1943,11 +2086,7 @@ func (m *MockManager) consumeOutsideInWindow(target *exactView, mk *models.Mock,
 			firstWindowUse := false
 			if trackOrder {
 				seq := st.windowUseSeq.Add(1)
-				_, was := st.windowUsed.LoadOrStore(mk.Name, seq)
-				if !was {
-					st.windowUsedN.Add(1)
-					firstWindowUse = true
-				}
+				firstWindowUse = st.markWindowUsed(mk.Name, seq, false)
 			}
 			if _, dup := target.unknownSeen.LoadOrStore(mk.Name, true); dup {
 				m.noteOutsideUnknownReuse(st, staged)
@@ -1955,17 +2094,13 @@ func (m *MockManager) consumeOutsideInWindow(target *exactView, mk *models.Mock,
 			return outsideWindowRead, staged, firstWindowUse
 		}
 	}
-	if _, dup := target.spent.LoadOrStore(mk.Name, true); dup {
+	if !target.markSpent(mk.Name) {
 		return outsideWindowRefused, nil, false
 	}
 	firstWindowUse := false
 	if trackOrder {
 		seq := st.windowUseSeq.Add(1)
-		_, was := st.windowUsed.LoadOrStore(mk.Name, seq)
-		if !was {
-			st.windowUsedN.Add(1)
-			firstWindowUse = true
-		}
+		firstWindowUse = st.markWindowUsed(mk.Name, seq, false)
 	}
 	return outsideWindowPerTest, staged, firstWindowUse
 }
@@ -5428,12 +5563,132 @@ func (v *exactView) reusable(kind models.Kind, staged ...[]*models.Mock) []*mode
 	// Between tests a pool view's ahead (per-test mocks, in flight when the
 	// next test began) is in every reusable read too: a tier-routing parser
 	// reads only the reusable tiers while no test is open.
-	return v.reusableWith(kind, v.unanswered(kind, v.test != ""), v.shows, staged...)
+	return v.reusableWithMode(kind, v.unanswered(kind, v.test != ""), v.shows, true, staged...)
 }
 
 // reusableWith is reusable led by out, with show in place of shows
 // (keepWith): SharedMocks reads it led by nothing, with showsStatic.
 func (v *exactView) reusableWith(kind models.Kind, out []*models.Mock, show func(*models.Mock) bool, staged ...[]*models.Mock) []*models.Mock {
+	return v.reusableWithMode(kind, out, show, false, staged...)
+}
+
+func (v *exactView) reusableWithMode(kind models.Kind, out []*models.Mock, show func(*models.Mock) bool, fromShownShows bool, staged ...[]*models.Mock) []*models.Mock {
+	if v.bg == nil && len(out) == 0 {
+		var nonEmptyLists [2][]*models.Mock
+		nonEmpty := 0
+		for _, list := range staged {
+			if len(list) > 0 {
+				if nonEmpty < 2 {
+					nonEmptyLists[nonEmpty] = list
+				}
+				nonEmpty++
+			}
+		}
+		if nonEmpty == 0 {
+			return nil
+		}
+		if nonEmpty == 1 || (nonEmpty == 2 && fromShownShows && !tierReadsWalk.Load()) {
+			var only []*models.Mock
+			var kindFiltered bool
+			verifiedShown := false
+			mayHaveCursor := true
+			if nonEmpty == 1 {
+				only = nonEmptyLists[0]
+				if fromShownShows && !tierReadsWalk.Load() {
+					verifiedShown, mayHaveCursor = v.shownSliceMeta(only)
+				}
+				if verifiedShown {
+					viewNarrowed.Add(uint64(len(only)))
+				}
+			} else {
+				ok0, _ := v.shownSliceMeta(nonEmptyLists[0])
+				ok1, _ := v.shownSliceMeta(nonEmptyLists[1])
+				if ok0 && ok1 {
+					verifiedShown = true
+					viewNarrowed.Add(uint64(len(nonEmptyLists[0]) + len(nonEmptyLists[1])))
+					only, mayHaveCursor = v.cachedReusableUnion(kind, nonEmptyLists[0], nonEmptyLists[1])
+					kindFiltered = true
+				}
+			}
+			if verifiedShown {
+				spentMapN := v.spentMapN.Load()
+				hasSpent := spentMapN > 0 || syncMapNonEmpty(&v.spent)
+				useSpentMap := spentMapN > 0
+				var st *outsideState
+				if v.outside != nil && v.epoch != nil {
+					if cur := v.outside.cur.Load(); cur != nil && cur.epoch == v.epoch.Load() {
+						st = cur
+					}
+				}
+				hasOutsideSpent := st.anySpent()
+				hasLearned := v.kept != nil && v.kept.cur.Load() != nil
+				if !hasSpent && !hasOutsideSpent && !hasLearned && (kind == "" || kindFiltered) {
+					res := v.orderUsedLastWithCursorHint(only, false, mayHaveCursor)
+					if len(res) > 0 && &res[0] == &only[0] {
+						cp := make([]*models.Mock, len(res))
+						copy(cp, res)
+						return cp
+					}
+					return res
+				}
+				windowed := v.test != ""
+				var series *seriesIndex
+				var trails *map[string]string
+				if hasOutsideSpent {
+					if v.series != nil {
+						series = v.series.Load()
+					}
+					if v.trails != nil {
+						trails = v.trails.Load()
+					}
+				}
+				out = make([]*models.Mock, 0, len(only))
+				if useSpentMap {
+					v.spentMu.RLock()
+				}
+				for _, mk := range only {
+					if !kindFiltered && kind != "" && mk.Kind != kind {
+						continue
+					}
+					if hasSpent {
+						if useSpentMap {
+							if _, spent := v.spentNames[mk.Name]; spent {
+								continue
+							}
+						} else if v.spentIn(mk.Name) {
+							continue
+						}
+					}
+					if hasOutsideSpent && outsideSpent(st, series, trails, mk.Name, v.isWorker(mk.Name), windowed) {
+						continue
+					}
+					if hasLearned {
+						mk = v.learned(mk)
+					}
+					out = append(out, mk)
+				}
+				if useSpentMap {
+					v.spentMu.RUnlock()
+				}
+				return v.orderUsedLastWithCursorHint(out, false, mayHaveCursor)
+			}
+			if nonEmpty == 1 {
+				viewNarrowed.Add(uint64(len(only)))
+				out = make([]*models.Mock, 0, len(only))
+				for _, mk := range only {
+					if !show(mk) {
+						continue
+					}
+					mk = v.learned(mk)
+					if kind != "" && mk.Kind != kind {
+						continue
+					}
+					out = append(out, mk)
+				}
+				return v.gapOrder(out)
+			}
+		}
+	}
 	seen := make(map[*models.Mock]struct{}, len(out))
 	if v.bg != nil {
 		// One order across the tiers (backgroundOrder), each mock once.
@@ -6344,7 +6599,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		v.mu.Unlock()
 		return exactRefused, wait, nil
 	}
-	if _, dup := v.spent.LoadOrStore(mk.Name, true); dup {
+	if !v.markSpent(mk.Name) {
 		v.mu.Unlock()
 		return exactRefused, nil, nil
 	}

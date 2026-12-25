@@ -60,8 +60,11 @@ type TreeDb struct {
 	// resets it to false. When !hasDeletes, insert skips the overwrite Get if
 	// key.ID is absent from idIndex.
 	hasDeletes bool
-	byName     map[string]*models.Mock
-	byNameDup  map[string][]*models.Mock
+	// delGen increments on every rbt removal or clear under mu so exactView's
+	// cached shownOf slice stays valid across reads until a deletion occurs.
+	delGen    uint64
+	byName    map[string]*models.Mock
+	byNameDup map[string][]*models.Mock
 	// bootBuilt marks a startup tier a staging built before the set's first
 	// test fired: what it serves is consumed as the app starts
 	// (MockManager.carryTaken). Set before the tree is published, read-only
@@ -329,6 +332,7 @@ func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
 		}
 		db.rbt.Remove(k)
 		db.hasDeletes = true
+		db.delGen++
 		db.byNameRemoveLocked(cur)
 		delete(db.idIndex, k.ID)
 		if mk, ok := cur.(*models.Mock); ok && mk != nil {
@@ -489,6 +493,7 @@ func (db *TreeDb) delete(key interface{}) bool {
 	}
 	db.rbt.Remove(key)
 	db.hasDeletes = true
+	db.delGen++
 	db.byNameRemoveLocked(v)
 	// Remove from ID index
 	if info, ok := key.(models.TestModeInfo); ok {
@@ -528,6 +533,7 @@ func (db *TreeDb) deleteMockReturning(key interface{}, want models.Mock) (bool, 
 	}
 	db.rbt.Remove(key)
 	db.hasDeletes = true
+	db.delGen++
 	db.byNameRemoveLocked(v)
 	if info, ok := key.(models.TestModeInfo); ok {
 		delete(db.idIndex, info.ID)
@@ -554,6 +560,7 @@ func (db *TreeDb) deleteByName(name string) bool {
 		key := it.Key()
 		db.rbt.Remove(key)
 		db.hasDeletes = true
+		db.delGen++
 		db.byNameRemoveLocked(mk)
 		if info, ok := key.(models.TestModeInfo); ok {
 			delete(db.idIndex, info.ID)
@@ -611,6 +618,7 @@ func (db *TreeDb) removeValue(key models.TestModeInfo, old *models.Mock) bool {
 	}
 	db.rbt.Remove(key)
 	db.hasDeletes = true
+	db.delGen++
 	db.byNameRemoveLocked(cur)
 	delete(db.idIndex, key.ID)
 	return true
@@ -668,6 +676,7 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 		db.storedLocked()
 		db.rbt.Remove(oldKey)
 		db.hasDeletes = true
+		db.delGen++
 		db.byNameRemoveLocked(cur)
 		if db.trackByName {
 			if prev, overwrote := db.rbt.Get(newKey); overwrote {
@@ -719,6 +728,7 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 	db.storedLocked()
 	db.rbt.Remove(currentKey)
 	db.hasDeletes = true
+	db.delGen++
 	db.byNameRemoveLocked(cur)
 	if db.trackByName {
 		if prev, overwrote := db.rbt.Get(newKey); overwrote {
@@ -740,6 +750,7 @@ func (db *TreeDb) deleteAll() {
 	db.rbt.Clear()
 	db.idIndex = make(map[int]models.TestModeInfo) // Reset ID index
 	db.hasDeletes = false
+	db.delGen++
 	if db.trackByName {
 		db.byName = make(map[string]*models.Mock)
 	} else {
