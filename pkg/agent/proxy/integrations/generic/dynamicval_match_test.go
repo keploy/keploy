@@ -9497,9 +9497,10 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 		return mm
 	}
 
-	// B1: Cross-test joined QoS 0 MQTT or STOMP recording in the set MUST NOT
-	// swallow a changed business value (PAID -> REFUNDED) on an unused own
-	// single-unit QoS 0 MQTT PUBLISH or STOMP SEND (including with receipt).
+	// Cross-test or same-test joined QoS 0 MQTT or STOMP recording in the set
+	// MUST NOT swallow a changed business value (PAID -> REFUNDED) or changed
+	// tenant topic (acme -> globex) on an unused own publish, nor drop an
+	// unmatched unit in a coalesced reverse-glued write.
 	t.Run("cross_test_joined_recording_never_swallows_own_single_refusal", func(t *testing.T) {
 		joinedAudit := append(
 			buildMQTTPub(0x30, "events/audit", 0, []byte(`{"event":"a1","status":"OK"}`)),
@@ -9515,6 +9516,41 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 			t.Fatalf("unused own 1-unit MQTT QoS 0 PAID->REFUNDED MUST stay refused even when another joined mock exists")
 		}
 
+		// Changed MQTT tenant topic (acme -> globex) MUST stay refused even when
+		// another joined QoS 0 recording exists in the set.
+		mTenant := mkBinMock("own-tenant-acme", recAt.Add(time.Second),
+			buildMQTTPub(0x30, "tenants/acme/orders", 0, []byte(`{"status":"PAID"}`)), nil)
+		mmT := setupMM(t, "T-tenant-vs-joined", []*models.Mock{mTenant}, []*models.Mock{mJoined, mTenant}, []string{"1"})
+		liveGlobex := buildMQTTPub(0x30, "tenants/globex/orders", 0, []byte(`{"status":"PAID"}`))
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveGlobex}, mmT); err == nil && ok {
+			t.Fatalf("changed MQTT topic tenants/acme->globex MUST stay refused when an unrelated joined mock exists")
+		}
+
+		// Same-test joined QoS 0 recording with changed tenant topic MUST stay refused.
+		joinedAcme := append(
+			buildMQTTPub(0x30, "tenants/acme/orders", 0, []byte(`{"status":"PAID"}`)),
+			buildMQTTPub(0x30, "tenants/acme/orders", 0, []byte(`{"status":"SHIPPED"}`))...,
+		)
+		joinedAcme = append(joinedAcme, 0xc0, 0x00)
+		mJoinedAcme := mkBinMock("joined-acme", recAt, joinedAcme, []byte{0xd0, 0x00})
+		mmJA := setupMM(t, "T-same-joined-tenant", []*models.Mock{mJoinedAcme}, nil, []string{"1"})
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveGlobex}, mmJA); err == nil && ok {
+			t.Fatalf("same-test joined recording with changed topic acme->globex MUST stay refused")
+		}
+
+		// Reverse-glued QoS 0 [P1, P2] where P1 matches and P2 changes tenant topic
+		// MUST refuse atomically without consuming P1 or silently dropping P2.
+		mRev1 := mkBinMock("rev-acme-orders", recAt, buildMQTTPub(0x30, "tenants/acme/orders", 0, []byte(`{"status":"PAID"}`)), nil)
+		mRev2 := mkBinMock("rev-acme-audit", recAt.Add(time.Millisecond), buildMQTTPub(0x30, "tenants/acme/audit", 0, []byte(`{"status":"OK"}`)), nil)
+		mmRev := setupMM(t, "T-rev-partial-refuse", []*models.Mock{mRev1, mRev2}, nil, []string{"1"})
+		livePartialBad := append(
+			buildMQTTPub(0x30, "tenants/acme/orders", 0, []byte(`{"status":"PAID"}`)),
+			buildMQTTPub(0x30, "tenants/globex/audit", 0, []byte(`{"status":"OK"}`))...,
+		)
+		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{livePartialBad}, mmRev); err == nil && ok {
+			t.Fatalf("reverse-glued [P1, P2] with P2 topic changed acme->globex MUST refuse atomically")
+		}
+
 		// STOMP SEND with receipt header MUST NOT be treated as no-reply exhausted.
 		stompJoined := []byte("SEND\ndestination:/queue/audit\n\n{\"k\":\"1\"}\x00SEND\ndestination:/queue/audit\n\n{\"k\":\"2\"}\x00")
 		stompSingle := []byte("SEND\ndestination:/queue/orders\nreceipt:r-1\n\n{\"status\":\"PAID\"}\x00")
@@ -9527,9 +9563,9 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 		}
 	})
 
-	// B2: Reverse gluing (singly-recorded [P1],[P2] arriving coalesced [P1,P2]
-	// or [S1],[S2] arriving [S1,S2]) MUST serve, and live [P2,PINGREQ] MUST
-	// receive PINGRESP (0xD0 0x00).
+	// Reverse gluing (singly-recorded [P1],[P2] arriving coalesced [P1,P2]
+	// or [S1],[S2] arriving [S1,S2]) MUST serve with all per-unit replies, and
+	// live [P,PINGREQ] (QoS 0 or QoS 1) MUST include PINGRESP (0xD0 0x00).
 	t.Run("reverse_glued_single_recordings_served_and_live_pingreq_gets_pingresp", func(t *testing.T) {
 		p1 := buildMQTTPub(0x32, "events/order", 1, []byte(`{"id":"11111111-1111-4111-8111-111111111111","status":"PAID"}`))
 		p2 := buildMQTTPub(0x32, "events/order", 2, []byte(`{"id":"22222222-2222-4222-8222-222222222222","status":"PAID"}`))
@@ -9549,15 +9585,36 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 			t.Fatalf("reverse-glued MQTT [P1,P2] MUST return two PUBACKs, got %x", ackBytes)
 		}
 
-		// Reverse-glued STOMP [S1,S2] against single recordings.
-		s1 := []byte("SEND\ndestination:/queue/orders\n\n{\"id\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"PAID\"}\x00")
-		s2 := []byte("SEND\ndestination:/queue/orders\n\n{\"id\":\"22222222-2222-4222-8222-222222222222\",\"status\":\"PAID\"}\x00")
-		ms1 := mkBinMock("single-s1", recAt, s1, nil)
-		ms2 := mkBinMock("single-s2", recAt.Add(time.Millisecond), s2, nil)
+		// Live [P1(QoS 1), PINGREQ] against joined QoS 1 MUST return PUBACK + PINGRESP.
+		q1Joined := append(p1, p2...)
+		mq1 := mkBinMock("joined-q1-hb", recAt, q1Joined, append(buildMQTTPubAck(1), buildMQTTPubAck(2)...))
+		mmQ1 := setupMM(t, "T-q1-pingresp", []*models.Mock{mq1}, nil, []string{"1"})
+		liveQ1Ping := append(buildMQTTPub(0x32, "events/order", 21, []byte(`{"id":"55555555-5555-4555-8555-555555555555","status":"PAID"}`)), 0xc0, 0x00)
+		okQ1, respQ1, errQ1 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveQ1Ping}, mmQ1)
+		if errQ1 != nil || !okQ1 || len(respQ1) == 0 {
+			t.Fatalf("live [P1(QoS 1), PINGREQ] MUST serve PUBACK + PINGRESP: ok=%v err=%v", okQ1, errQ1)
+		}
+		q1AckPing, _ := base64.StdEncoding.DecodeString(respQ1[0].Message[0].Data)
+		if len(q1AckPing) != 6 || q1AckPing[0] != 0x40 || !bytes.Equal(q1AckPing[4:], []byte{0xd0, 0x00}) {
+			t.Fatalf("live [P1(QoS 1), PINGREQ] MUST return PUBACK + 0xD0 0x00 PINGRESP, got %x", q1AckPing)
+		}
+
+		// Reverse-glued STOMP [S1,S2] with receipt headers MUST return BOTH RECEIPT frames.
+		s1 := []byte("SEND\ndestination:/queue/orders\nreceipt:r-1\n\n{\"id\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"PAID\"}\x00")
+		s2 := []byte("SEND\ndestination:/queue/orders\nreceipt:r-2\n\n{\"id\":\"22222222-2222-4222-8222-222222222222\",\"status\":\"PAID\"}\x00")
+		r1 := []byte("RECEIPT\nreceipt-id:r-1\n\n\x00")
+		r2 := []byte("RECEIPT\nreceipt-id:r-2\n\n\x00")
+		ms1 := mkBinMock("single-s1", recAt, s1, r1)
+		ms2 := mkBinMock("single-s2", recAt.Add(time.Millisecond), s2, r2)
 		mmS := setupMM(t, "T-rev-stomp", []*models.Mock{ms1, ms2}, nil, []string{"1"})
-		liveStomp := []byte("SEND\ndestination:/queue/orders\n\n{\"id\":\"33333333-3333-4333-8333-333333333333\",\"status\":\"PAID\"}\x00SEND\ndestination:/queue/orders\n\n{\"id\":\"44444444-4444-4444-8444-444444444444\",\"status\":\"PAID\"}\x00")
-		if okS, _, errS := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveStomp}, mmS); errS != nil || !okS {
-			t.Fatalf("reverse-glued STOMP [S1,S2] against single recordings MUST serve: ok=%v err=%v", okS, errS)
+		liveStomp := []byte("SEND\ndestination:/queue/orders\nreceipt:r-11\n\n{\"id\":\"33333333-3333-4333-8333-333333333333\",\"status\":\"PAID\"}\x00SEND\ndestination:/queue/orders\nreceipt:r-12\n\n{\"id\":\"44444444-4444-4444-8444-444444444444\",\"status\":\"PAID\"}\x00")
+		okS, respS, errS := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveStomp}, mmS)
+		if errS != nil || !okS || len(respS) == 0 {
+			t.Fatalf("reverse-glued STOMP [S1(receipt),S2(receipt)] MUST serve: ok=%v err=%v", okS, errS)
+		}
+		receiptBytes, _ := base64.StdEncoding.DecodeString(respS[0].Message[0].Data)
+		if !bytes.Contains(receiptBytes, r1) || !bytes.Contains(receiptBytes, r2) {
+			t.Fatalf("reverse-glued STOMP [S1,S2] MUST return both RECEIPT frames, got %q", string(receiptBytes))
 		}
 
 		// Live [P2, PINGREQ] against joined [P1, P2, PINGREQ] -> PINGRESP MUST return PINGRESP.
@@ -9579,7 +9636,7 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 		}
 	})
 
-	// B3: bindingConflict + VerdictDifferent on MQTT topic MUST stay refused
+	// Echo bindingConflict + VerdictDifferent on MQTT topic MUST stay refused
 	// (never masked by fromUnclearWrite); leading-slash STOMP numbered client
 	// destination served while changed tenant refused.
 	t.Run("binding_conflict_verdict_different_refused_and_stomp_slash_client_id_served", func(t *testing.T) {
@@ -9620,12 +9677,12 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 		}
 	})
 
-	// B4: Lazy leaf-index build site after stagedSnaps invalidation MUST NOT
+	// Lazy leaf-index build site after stagedSnaps invalidation MUST NOT
 	// early-stop on a skipped free-text mock in a >=33 mock pool.
 	t.Run("refused_prose_cursor_lazy_leaf_index_build_does_not_early_stop_on_skipped", func(t *testing.T) {
 		const otherCount = 9
 		const proseAfter = 32
-		mocks := make([]*models.Mock, 0, 1+otherCount+proseAfter)
+		mocks := make([]*models.Mock, 0, 2+otherCount+proseAfter)
 		mkProse := func(idx int, prefix string) string {
 			return fmt.Sprintf("%s entry %03d discussing regional warehouse inventory throughput and shipment routing across depots.", prefix, idx)
 		}
@@ -9638,12 +9695,17 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 				GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: "ack:000"}}}},
 			},
 		})
+		// Joined 2-publish mock whose full consumption calls
+		// invalidateGenericStagedSnapshotForDB so Call 3 builds leafIdx lazily.
+		otherJ1 := buildMQTTPub(0x32, "req/other/joined", 2, []byte(`{"id":"11111111-1111-4111-8111-111111111111","tag":"j1"}`))
+		otherJ2 := buildMQTTPub(0x32, "req/other/joined", 3, []byte(`{"id":"22222222-2222-4222-8222-222222222222","tag":"j2"}`))
+		mocks = append(mocks, mkBinMock("other-joined", recAt.Add(time.Millisecond), append(otherJ1, otherJ2...), append(buildMQTTPubAck(2), buildMQTTPubAck(3)...)))
 		for i := 0; i < otherCount; i++ {
 			mocks = append(mocks, &models.Mock{
 				Name: fmt.Sprintf("other-%02d", i),
 				Kind: models.GENERIC,
 				Spec: models.MockSpec{
-					ReqTimestampMock: recAt.Add(time.Duration(i+1) * time.Millisecond),
+					ReqTimestampMock: recAt.Add(time.Duration(i+2) * time.Millisecond),
 					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub(0x32, "req/other/topic", uint16(i+10), []byte(fmt.Sprintf(`{"other_id":%d}`, i+1))))}}}},
 					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("other:%02d", i)}}}},
 				},
@@ -9654,7 +9716,7 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 				Name: fmt.Sprintf("prose-%03d", i),
 				Kind: models.GENERIC,
 				Spec: models.MockSpec{
-					ReqTimestampMock: recAt.Add(time.Duration(otherCount+i+1) * time.Millisecond),
+					ReqTimestampMock: recAt.Add(time.Duration(otherCount+i+2) * time.Millisecond),
 					GenericRequests:  []models.Payload{{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "binary", Data: base64.StdEncoding.EncodeToString(buildMQTTPub(0x32, "req/plain/cursor", uint16(100+i), []byte(mkProse(i, "Recorded"))))}}}},
 					GenericResponses: []models.Payload{{Origin: models.FromServer, Message: []models.OutputBinary{{Type: models.String, Data: fmt.Sprintf("ack:%03d", i)}}}},
 				},
@@ -9667,15 +9729,19 @@ func TestGenericStrict_JoinedRefusalReverseGlueBindingConflictAndLazyCursor(t *t
 		}, mm); err == nil && ok {
 			t.Fatalf("call 1 with known inbound email MUST be refused")
 		}
-		// Call 2: match other-00 -> invalidates stagedSnaps so Call 3 builds leafIdx lazily.
-		if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
-			buildMQTTPub(0x32, "req/other/topic", 501, []byte(`{"other_id":1}`)),
-		}, mm); err != nil || !ok {
-			t.Fatalf("call 2 other-00 MUST serve: ok=%v err=%v", ok, err)
+		// Call 2a & 2b: consume both units of other-joined -> invalidates
+		// stagedSnaps so Call 3 enters with leafIdxLoaded == false.
+		for _, liveJ := range [][]byte{
+			buildMQTTPub(0x32, "req/other/joined", 501, []byte(`{"id":"33333333-3333-4333-8333-333333333333","tag":"j1"}`)),
+			buildMQTTPub(0x32, "req/other/joined", 502, []byte(`{"id":"44444444-4444-4444-8444-444444444444","tag":"j2"}`)),
+		} {
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{liveJ}, mm); err != nil || !ok {
+				t.Fatalf("call 2 joined consume MUST serve: ok=%v err=%v", ok, err)
+			}
 		}
 		// Call 3: live prose MUST skip prose-000 and serve prose-001 (ack:001), NOT ack:000!
 		ok3, resp3, err3 := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{
-			buildMQTTPub(0x32, "req/plain/cursor", 502, []byte("Live narrative covering fleet telemetry dashboards and quarterly fulfillment reliability benchmarks.")),
+			buildMQTTPub(0x32, "req/plain/cursor", 503, []byte("Live narrative covering fleet telemetry dashboards and quarterly fulfillment reliability benchmarks.")),
 		}, mm)
 		if err3 != nil || !ok3 || len(resp3) == 0 || resp3[0].Message[0].Data != "ack:001" {
 			t.Fatalf("call 3 after lazy leafIdx build MUST serve ack:001 (skipping prose-000), got ok=%v err=%v resp=%v", ok3, err3, resp3)

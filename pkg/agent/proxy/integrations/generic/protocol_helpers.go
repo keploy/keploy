@@ -1510,8 +1510,9 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		// Joined no-reply MQTT/STOMP recordings may span multiple tests in one
 		// batched recording ([P1,P2,P3,PINGREQ] -> PINGRESP), so share their
 		// claim bitmap across the staged set so Test 1's claim is visible to
-		// Tests 2 and 3 (each recorded publish claimed at most once).
-		return c.inBg || c.crossTest || c.emptyReply
+		// Tests 2 and 3 (each recorded publish claimed at most once). Single-
+		// unit own mocks stay scoped to the open test.
+		return c.inBg || c.crossTest || (c.emptyReply && len(c.units) >= 2)
 	}
 	candUnitKey := func(c joinedCand) string {
 		return amqpUnitMapKey(scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c))
@@ -1520,14 +1521,30 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		return echo.getAMQPUnitUsed(echoEpoch, scopeKey, hasScope, genericUnitMockKey(prefix, c.mock), candShared(c), len(c.units))
 	}
 
-	// hasUnusedOwnTargetMock checks ALL unused ownMocks (including 1-unit
-	// publishes not eligible for joined splitting) so an exhausted or unrelated
-	// joined recording elsewhere in the set can never swallow a changed
-	// business value (e.g. PAID -> REFUNDED) on an unused own publish.
-	hasUnusedOwnTargetMock := func(liveTarget string) bool {
+	// anyCandHasTarget reports whether any joined candidate unit (consumed or
+	// unconsumed) carried liveTarget so an unrelated joined mock elsewhere in
+	// the set can never swallow a changed topic/destination as exhausted.
+	anyCandHasTarget := func(liveTarget string) bool {
 		if liveTarget == "" {
 			return false
 		}
+		for _, c := range cands {
+			for _, ru := range c.units {
+				if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == liveTarget {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// hasUnusedOwnPublish checks ALL unused ownMocks (including 1-unit
+	// publishes not eligible for joined splitting): when targetFilter is
+	// non-empty, checks whether any unused own unit targets targetFilter; when
+	// targetFilter is empty, checks whether ANY unused own MQTT/STOMP publish
+	// exists at all (so an exhausted or unrelated joined mock elsewhere in the
+	// set never swallows a changed topic/destination on an unused own publish).
+	hasUnusedOwnPublish := func(targetFilter string) bool {
 		for _, m := range ownMocks {
 			if m == nil || len(m.Spec.GenericRequests) == 0 {
 				continue
@@ -1556,12 +1573,24 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 				if ui < len(used) && used[ui] {
 					continue
 				}
-				if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == liveTarget {
+				if targetFilter == "" {
+					return true
+				}
+				if _, rt, okT := extractStrictWriteTarget(ru); okT && rt == targetFilter {
 					return true
 				}
 			}
 		}
 		return false
+	}
+	allLiveTargetsInCands := func() bool {
+		for _, lu := range liveUnits {
+			_, lt, okT := extractStrictWriteTarget(lu)
+			if !okT || !anyCandHasTarget(lt) {
+				return false
+			}
+		}
+		return true
 	}
 
 	for claimAttempt := 0; claimAttempt < 4; claimAttempt++ {
@@ -1577,13 +1606,11 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 			}
 		}
 		if totalUnconsumed == 0 {
-			for _, lu := range liveUnits {
-				if _, lt, okT := extractStrictWriteTarget(lu); okT && hasUnusedOwnTargetMock(lt) {
-					return amqpNoReplyRefused, nil
-				}
-			}
-			if allLiveNoReply {
+			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() {
 				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
+				if protoKind == 1 && liveHasPingReq {
+					return amqpNoReplyExhausted, bytesPayload([]byte{0xd0, 0x00})
+				}
 				return amqpNoReplyExhausted, nil
 			}
 			return amqpNoReplyNotApplicable, nil
@@ -1671,6 +1698,18 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 				}
 			}
 			if bestCI == -1 {
+				// If no joined candidate even targets liveTarget and this is a
+				// single live unit, let normal matching / refused-prose cursor
+				// handle it rather than swallowing or short-circuiting.
+				targetInCands := anyCandHasTarget(liveTarget)
+				if !targetInCands && len(liveUnits) == 1 {
+					return amqpNoReplyNotApplicable, nil
+				}
+				// Multi-unit coalesced writes MUST match atomically (never
+				// partially consume unit 1 while silently dropping unit 2).
+				if len(liveUnits) >= 2 || !targetInCands || !allLiveNoReply || hasUnusedOwnPublish("") {
+					return amqpNoReplyRefused, nil
+				}
 				// Check whether any remaining unused unit on the same target
 				// really differed (so PAID -> REFUNDED is refused instead of
 				// silently ignored).
@@ -1688,10 +1727,7 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 						break
 					}
 				}
-				if !anyRefusedOwnTarget && hasUnusedOwnTargetMock(liveTarget) {
-					anyRefusedOwnTarget = true
-				}
-				if anyRefusedOwnTarget || !allLiveNoReply {
+				if anyRefusedOwnTarget {
 					return amqpNoReplyRefused, nil
 				}
 				continue
@@ -1701,12 +1737,19 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 			chosenBindings = append(chosenBindings, bestBindings...)
 			if c := cands[bestCI]; len(c.unitAcks) == len(c.units) {
 				combinedAckBytes = append(combinedAckBytes, c.unitAcks[bestUI]...)
+			} else if len(c.units) == 1 && !c.emptyReply && len(c.mock.Spec.GenericResponses) > 0 {
+				if rawResp, okResp := recordedPayloadsBytes(c.mock.Spec.GenericResponses, maxGenericDynamicValBytes); okResp && len(rawResp) > 0 {
+					combinedAckBytes = append(combinedAckBytes, rawResp...)
+				}
 			}
 		}
 
 		if len(chosen) == 0 {
-			if allLiveNoReply {
+			if allLiveNoReply && !hasUnusedOwnPublish("") && allLiveTargetsInCands() {
 				noteGenericMQTTNoReplyExhausted(logger, mockDb, protoLabel)
+				if protoKind == 1 && liveHasPingReq {
+					return amqpNoReplyExhausted, bytesPayload([]byte{0xd0, 0x00})
+				}
 				return amqpNoReplyExhausted, nil
 			}
 			return amqpNoReplyRefused, nil
@@ -1757,11 +1800,11 @@ func tryMatchMQTTOrSTOMPJoinedPublish(
 		}
 		first := cands[chosen[0].candIdx]
 		stateServed(ctx, first.mock, reqBuff)
+		if protoKind == 1 && liveHasPingReq {
+			combinedAckBytes = append(combinedAckBytes, 0xd0, 0x00)
+		}
 		if len(combinedAckBytes) > 0 {
 			return amqpNoReplyMatched, bytesPayload(combinedAckBytes)
-		}
-		if protoKind == 1 && liveHasPingReq {
-			return amqpNoReplyMatched, bytesPayload([]byte{0xd0, 0x00})
 		}
 		if first.emptyReply {
 			return amqpNoReplyMatched, nil
